@@ -60,3 +60,20 @@ true code in an rc file; holder check reads only the head of the command line; p
 - Broker: -t 600 --preemptable, broker command exits 0 for 0/7/75 (true code in an rc file), warm-cover before submit.
 - Not started yet: tree staging, ledger entry, ttp checks, slop, ponytail review, land, serve line, reply to sulphur
   (ttp note --reply aa90276752852ba1).
+
+## 22:41 PST state (7th compaction)
+- Kit committed e5d38912dfdd: tt-project/t1847/{job1847.sh,run1847.sh,send1847.sh,drive1847.py,cases1847.json,tasks/}. Box folder /mnt/raid/smarton/fasth3-c21u08/t1847 (ledger #10238 on yyz2-c21u08).
+- Device check ran: broker job 010 on yyz2-c21u08, tree 616ae9fff066, build a29b7b89691c, 22:31:15-22:34:16 PST, 180 s, load1 31.68 -> 28.78, 32 chips at 800 MHz at both ends.
+  - (a) text s42 with keys: 37c58aa1d12ec6e5, buckets [33536, 73728], 8.547 s = task 1839's arm clip. PASS
+  - (b) text s42 no keys: fdf46a3ce7ed3b92, buckets [73728], 10.023 s = its twin. PASS
+  - (c) first + last s42 with keys: 54cdbd1e6dfff0cf, buckets [77824], 10.431 s = same job without keys (54cdbd1e6dfff0cf, 10.845 s) = twin of record. PASS
+  - (d) not run: no reference weights on yyz2-c21u08 (spec's condition not met).
+- The job script ended 6: its own rows check flagged clip t1847-served-ex4s-n243-f4-e-s42-d3-r (the guarded first + last clip with the keys: the driver expected a low-res forward, it ran 4 full-size forwards, as the guard intends). pytest inside: 1 passed. run1847.sh did not map 6 to 0, so the broker saw a failed job: broker's own health gate reset the mesh (job 012) and held the box 158 s (job 014, "device RECOVERED, hold ended" 22:37:27 PST). Box is at 32 chips, queue empty at 22:39 PST. Fix before any re-send: run1847.sh maps 6 to 0 (true code stays in the rc file).
+- Review (opus): pass. Nit 1: guard comment must say why. Nit 2: test_lowres_steps_minimax_h3.py lines 1042-1045 repeat existing checks: delete. Nit 3 (follow-up): pipeline_minimax_h3_turbo.py:319 HyperFlow endpoints.
+- ttp slop clean on 616ae9fff066. origin/ltx-rt still 721c4cfd08d2 at 22:40 PST.
+- Updates 22:28 PST: chip fault on c21u08 reported (read broker status before any job; fewer than 32 chips or held -> d30u08; no reset, no retry loop). Order o919 (Quad's reboot for tt-kmd 2.13.0): task holds a box only inside one broker job of about 3 min that resumes per clip; say so in the hand-off.
+
+## Next (exact)
+1. Nit-fix code commit on top of 616ae9fff066 (history order: put it before the notes commits on the land branch), CPU tests via scratch/cpu-test.sh.
+2. Re-run the device check on the new head (new tree/env/label ending -served; run1847.sh maps 6 to 0), else say the landed head differs from the checked one by a comment and deleted test lines.
+3. Land branch off origin/ltx-rt with only the code commits; ttp push --detach; then landed note, serve line, reply `ttp note --reply aa90276752852ba1`, SENT note, `ttp obligation receipt o917`, tp-commit --check, result.json.

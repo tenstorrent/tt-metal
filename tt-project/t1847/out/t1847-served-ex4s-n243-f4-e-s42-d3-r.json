@@ -1,0 +1,439 @@
+{
+ "job": "t1847a",
+ "tree": "616ae9fff066f8534c36f7ef63d93fc6fab169fe",
+ "clip": "t1847-served-ex4s-n243-f4-e-s42-d3-r",
+ "case": "ex4",
+ "mode": "start + last frame (image=, last_image=)",
+ "end_picture": "/mnt/raid/smarton/fasth3-c21u08/in/frames/ex4-last.png",
+ "decode_geometry": [
+  72,
+  48,
+  84,
+  2016
+ ],
+ "seed": 42,
+ "forwards": 4,
+ "steps_passed": 7,
+ "steps_job_env": "4",
+ "steps_by_key": true,
+ "grid": [
+  1.0,
+  0.681872,
+  0.205019,
+  0.036496,
+  0.0
+ ],
+ "model": "flash",
+ "adapter": null,
+ "rendered_by": "MiniMaxH3FlashPipeline",
+ "sol_schedule": "SolSchedule(tau=1.25, dense_steps=1, dense_layers=0, sinks=True, max_frames=None, pooled=True)",
+ "vsa_sparsity": null,
+ "extra_rungs": null,
+ "bucket": 77824,
+ "buckets_seen": [
+  77824
+ ],
+ "packed": [
+  [
+   77690,
+   77824
+  ]
+ ],
+ "packed_lines": [
+  "packed sequence 77690 -> bucket 77824, 9728 rows/device, 2016 condition rows"
+ ],
+ "rows": 77690,
+ "padded": 77824,
+ "served_load": true,
+ "dynamic_length": false,
+ "events_denoise": 4,
+ "sigmas": [
+  0.0,
+  0.03742414712905884,
+  0.244218111038208,
+  0.6875021457672119
+ ],
+ "step_t": [
+  2.483,
+  4.639,
+  6.796,
+  8.947
+ ],
+ "marks": {
+  "encoder:start": 0.002,
+  "encoder:end": 0.021,
+  "vae_encode:start": 0.12,
+  "vae_encode:end": 0.125,
+  "denoising:start": 0.129,
+  "denoising:end": 8.962,
+  "audio:start": 8.963,
+  "audio:end": 9.02,
+  "vae:start": 9.021,
+  "vae:end": 10.424
+ },
+ "noise_sha256": {
+  "video": "86f4a49fd5b0211e64e8a6424a547a9babceef4760b04b80db643536c0fd905c",
+  "audio": "0373310fab9b8f55dd36ae255201ae83b4621eca15c6a0e0b4544a16d3feb345"
+ },
+ "noise_error": null,
+ "request": {
+  "num_frames": 243,
+  "height": 768,
+  "width": 1344
+ },
+ "start_picture": "/mnt/raid/smarton/fasth3-c21u08/in/frames/ex4-first.png",
+ "first_clip_of_process": false,
+ "first_of_kind_in_process": true,
+ "first_of_grid_in_process": false,
+ "warm_up_clip": false,
+ "call_s": 10.431,
+ "overlap_env": null,
+ "decode_tile_overlap": 64,
+ "decode_profile": {
+  "host_prep": 0.1856,
+  "upload": 0.0365,
+  "device": 0.7757,
+  "readback": 0.0668,
+  "readback_mb": 606.9289,
+  "unpatchify": 0.0,
+  "tiling": 0.0028,
+  "stitch": 0.0,
+  "blend": 0.0121,
+  "waves": 13.0,
+  "units": 392.0,
+  "page_faults": 5710.0,
+  "system_s": 0.2671,
+  "readback_join": 0.2959,
+  "concat": 0.0,
+  "residual": 0.0068,
+  "total": 1.3822,
+  "device_synced": 0.0
+ },
+ "qkv_env": null,
+ "agmm_mode_env": null,
+ "arm": "served",
+ "sdpa_lofi_forwards_env": null,
+ "sdpa_pv_fidelity_env": null,
+ "sdpa_mm_fidelity_env": null,
+ "sdpa_steps": [
+  [
+   0,
+   null,
+   null
+  ],
+  [
+   1,
+   null,
+   null
+  ],
+  [
+   2,
+   null,
+   null
+  ],
+  [
+   3,
+   null,
+   null
+  ]
+ ],
+ "sdpa_stages": [
+  [
+   0,
+   77824,
+   [
+    48,
+    84
+   ],
+   4,
+   0,
+   false
+  ],
+  [
+   1,
+   77824,
+   [
+    48,
+    84
+   ],
+   4,
+   1,
+   false
+  ],
+  [
+   2,
+   77824,
+   [
+    48,
+    84
+   ],
+   4,
+   2,
+   false
+  ],
+  [
+   3,
+   77824,
+   [
+    48,
+    84
+   ],
+   4,
+   3,
+   false
+  ]
+ ],
+ "forward_start_t": [
+  0.335,
+  2.483,
+  4.64,
+  6.797
+ ],
+ "sdpa_arm_ok": false,
+ "sdpa_steps_error": null,
+ "expected_lofi_forwards": [],
+ "lowres_clip": true,
+ "lowres_env": {
+  "MINIMAX_H3_LOWRES_STEPS": "1",
+  "MINIMAX_H3_LOWRES_SCALE": "2/3",
+  "MINIMAX_H3_LOWRES_UPSCALE": null
+ },
+ "force_lofi": [],
+ "force_lofi_env": null,
+ "block_lofi_env": null,
+ "block": null,
+ "block_ordinal": null,
+ "first_after_key_change": false,
+ "build": "a29b7b89691c",
+ "overlay_commit": "616ae9fff066f8534c36f7ef63d93fc6fab169fe",
+ "pins": {
+  "agmm attn K5376 N5376 rows5120": {
+   "class_pin": false,
+   "compute_kernel_config": {
+    "math_fidelity": "MathFidelity.HiFi2",
+    "fp32_dest_acc_en": "True",
+    "packer_l1_acc": "True",
+    "math_approx_mode": "True"
+   },
+   "default_block_size": "(4, 6, 16)"
+  },
+  "agmm attn K7168 N1344 rows5120": {
+   "class_pin": false,
+   "compute_kernel_config": {
+    "math_fidelity": "MathFidelity.HiFi2",
+    "fp32_dest_acc_en": "True",
+    "packer_l1_acc": "True",
+    "math_approx_mode": "True"
+   },
+   "default_block_size": "(8, 8, 6)"
+  },
+  "agmm attn K5376 N5376 rows9216": {
+   "class_pin": true,
+   "compute_kernel_config": {
+    "math_fidelity": "MathFidelity.HiFi2",
+    "fp32_dest_acc_en": "True",
+    "packer_l1_acc": "True",
+    "math_approx_mode": "True"
+   },
+   "default_block_size": "(4, 6, 16)"
+  },
+  "agmm attn K7168 N1344 rows9216": {
+   "class_pin": false,
+   "compute_kernel_config": {
+    "math_fidelity": "MathFidelity.HiFi2",
+    "fp32_dest_acc_en": "True",
+    "packer_l1_acc": "True",
+    "math_approx_mode": "True"
+   },
+   "default_block_size": "(6, 8, 8)"
+  },
+  "agmm ff1 K5376 N7168 rows9216": {
+   "class_pin": true,
+   "compute_kernel_config": {
+    "math_fidelity": "MathFidelity.HiFi2",
+    "fp32_dest_acc_en": "True",
+    "packer_l1_acc": "True",
+    "math_approx_mode": "True"
+   },
+   "default_block_size": "(4, 3, 16)"
+  },
+  "mmrs ff2 M9216 K3584 N5376": {
+   "reduce_scatter_core_grid_offset": "0-8",
+   "num_links": 2,
+   "config": {
+    "M_block_size": "6",
+    "K_block_size": "4",
+    "N_block_size": "8",
+    "subblock_h": "2",
+    "subblock_w": "2",
+    "compute_with_storage_grid_size": "12-8"
+   },
+   "num_buffers_per_channel": null,
+   "chunk_width_in_mm_blocks": 1,
+   "num_workers_per_link": 5,
+   "mm_window_blocks": 2
+  },
+  "agmm attn K5376 N5376 rows4192": {
+   "class_pin": true,
+   "compute_kernel_config": {
+    "math_fidelity": "MathFidelity.HiFi2",
+    "fp32_dest_acc_en": "True",
+    "packer_l1_acc": "True",
+    "math_approx_mode": "True"
+   },
+   "default_block_size": "(4, 6, 16)"
+  },
+  "agmm attn K7168 N1344 rows4192": {
+   "class_pin": false,
+   "compute_kernel_config": {
+    "math_fidelity": "MathFidelity.HiFi2",
+    "fp32_dest_acc_en": "True",
+    "packer_l1_acc": "True",
+    "math_approx_mode": "True"
+   },
+   "default_block_size": "(6, 8, 6)"
+  },
+  "agmm ff1 K5376 N7168 rows4192": {
+   "class_pin": true,
+   "compute_kernel_config": {
+    "math_fidelity": "MathFidelity.HiFi2",
+    "fp32_dest_acc_en": "True",
+    "packer_l1_acc": "True",
+    "math_approx_mode": "True"
+   },
+   "default_block_size": "(4, 6, 14)"
+  },
+  "mmrs ff2 M4192 K3584 N5376": {
+   "reduce_scatter_core_grid_offset": "0-8",
+   "num_links": 2,
+   "config": {
+    "M_block_size": "6",
+    "K_block_size": "4",
+    "N_block_size": "8",
+    "subblock_h": "2",
+    "subblock_w": "2",
+    "compute_with_storage_grid_size": "12-8"
+   },
+   "num_buffers_per_channel": null,
+   "chunk_width_in_mm_blocks": 1,
+   "num_workers_per_link": 5,
+   "mm_window_blocks": 2
+  },
+  "agmm attn K5376 N5376 rows9728": {
+   "class_pin": true,
+   "matmul_config": {
+    "M_block_size": "8",
+    "K_block_size": "7",
+    "N_block_size": "12",
+    "subblock_h": "4",
+    "subblock_w": "2",
+    "compute_with_storage_grid_size": "12-9"
+   },
+   "num_workers_per_link": "6",
+   "transpose_core_grid": "True",
+   "compute_kernel_config": {
+    "math_fidelity": "MathFidelity.HiFi2",
+    "fp32_dest_acc_en": "False",
+    "packer_l1_acc": "True",
+    "math_approx_mode": "True"
+   }
+  },
+  "agmm attn K7168 N1344 rows9728": {
+   "class_pin": false,
+   "compute_kernel_config": {
+    "math_fidelity": "MathFidelity.HiFi2",
+    "fp32_dest_acc_en": "True",
+    "packer_l1_acc": "True",
+    "math_approx_mode": "True"
+   },
+   "default_block_size": "(6, 8, 8)"
+  },
+  "agmm ff1 K5376 N7168 rows9728": {
+   "class_pin": true,
+   "matmul_config": {
+    "M_block_size": "8",
+    "K_block_size": "6",
+    "N_block_size": "16",
+    "subblock_h": "4",
+    "subblock_w": "2",
+    "compute_with_storage_grid_size": "12-9"
+   },
+   "num_workers_per_link": "6",
+   "transpose_core_grid": "True",
+   "compute_kernel_config": {
+    "math_fidelity": "MathFidelity.HiFi2",
+    "fp32_dest_acc_en": "False",
+    "packer_l1_acc": "True",
+    "math_approx_mode": "True"
+   }
+  },
+  "mmrs ff2 M9728 K3584 N5376": {
+   "reduce_scatter_core_grid_offset": "0-8",
+   "num_links": 2,
+   "config": {
+    "M_block_size": "6",
+    "K_block_size": "4",
+    "N_block_size": "8",
+    "subblock_h": "2",
+    "subblock_w": "2",
+    "compute_with_storage_grid_size": "12-8"
+   },
+   "num_buffers_per_channel": null,
+   "chunk_width_in_mm_blocks": 1,
+   "num_workers_per_link": 5,
+   "mm_window_blocks": 2
+  }
+ },
+ "ff_up_env": null,
+ "fps": 24,
+ "sampling_rate": 32000,
+ "video_format": "yuv420",
+ "frames_shape": [
+  243,
+  1152,
+  1344
+ ],
+ "frames_dtype": "uint8",
+ "frames_sha256": "54cdbd1e6dfff0cfd186d5b9814922d2cb861bd3c267f2ffd6985d66c3049554",
+ "host": {
+  "load1": 28.84375,
+  "mem_available_mb": 475817,
+  "mem_free_mb": 97548
+ },
+ "sol_all": true,
+ "sol_handed": [
+  {
+   "blocks": 47,
+   "dense": [],
+   "sparse": 47,
+   "request": [
+    9728,
+    77690,
+    5114
+   ],
+   "tau": 1.25,
+   "pooled": true,
+   "tree_dense_layers": 0,
+   "t": 1797230039.295
+  }
+ ],
+ "dense_tail": 3,
+ "sol_dense_set": [
+  true,
+  true,
+  true,
+  true
+ ],
+ "sol_dense_ok": true,
+ "audio_shape": [
+  2,
+  324000
+ ],
+ "audio_sha256": "3c59ef95f68994aa5430ebe0e18147d0901ab68fcb4c826219710a50de7a6875",
+ "latent_sha256": "cd2619ce58d26edb",
+ "latent_shape": [
+  74592,
+  96
+ ],
+ "export_s": 0.303
+}
