@@ -1,0 +1,64 @@
+#!/bin/bash
+# tt-project/t1893/box/r1893.sh <job> <plan file> <fl|ref>: one fresh-input timing job of task 1893 on yyz2-d30u08.
+# The broker kit runs it (templates/broker-box/send.sh -> job.sh -> quiet.sh job -> this); it opens the device only
+# inside that broker job. One model load (HyperFlow H3 Flash, tree bd5ff4ccf50e over build a29b7b89691c, 10 s
+# 1344x768, 4 forwards dense, tree defaults), the clips of the plan file (drive1893.py), then the kit's fresh rows
+# (fresh_rows.py). From task 1842's job1842.sh and task 1868's r2.sh; no lock or holder check of its own (job.sh's).
+# Codes: 0 all clips; 7 stopped on time (rows so far are kept; a re-send starts the plan again); 75 nothing opened.
+set -u
+T=/mnt/raid/smarton/fasth3-d30u08
+K=$T/t1893 W=$T/tree-bd5ff4ccf50e B=$T/build-a29b7b89691c F=/mnt/raid/smarton/fasth3-t1793/flash
+JOB=${1:?job name} PLAN=$K/${2:?plan file} MODE=${3:?fl or ref}
+JOB=${JOB//[!A-Za-z0-9._-]/}
+[ "$(hostname -s)" = bh-glx-803-d30u08 ] || { echo "r1893: host $(hostname -s) is not yyz2-d30u08: nothing opened"; exit 75; }
+for f in "$PLAN" $K/drive1893.py $K/stage_marks.py $K/fresh_rows.py $W/COMMIT $W/pytest.ini $B/build_Release/lib "$F"; do
+  [ -e "$f" ] || { echo "r1893: $f is missing: nothing opened"; exit 75; }
+done
+case $MODE in
+  fl) extra="T1809_FORWARDS=4" ;;
+  ref) extra="MINIMAX_H3_LOWRES_STEPS=0 H3_SOL_ATTN=0 T1809_FORWARDS=4" ;;
+  *) echo "r1893: mode $MODE: fl or ref"; exit 75 ;;
+esac
+if [ -n "${TT_VISIBLE_DEVICES+x}" ]; then
+  [ -n "$TT_VISIBLE_DEVICES" ] || { echo "r1893: the devices are hidden from this shell; nothing opened"; exit 75; }
+  MASK="TT_VISIBLE_DEVICES=$TT_VISIBLE_DEVICES"
+else MASK=; fi
+now=$(date +%s)
+left=$((${BROKER_JOB_DEADLINE:-$((now + 560))} - now - 8))
+[ $left -le 560 ] || left=560
+[ $left -ge 150 ] || { echo "r1893: $left s left of the budget: nothing opened"; exit 75; }
+O=$K/out/$JOB RUNLOG=$K/jobs/$JOB.log SHA=$(cut -c1-12 $W/COMMIT)
+mkdir -p $K/out $K/jobs $K/cwd $K/home $T/tmp/job || exit 75
+[ ! -e $O ] || mv $O $O.old-$now
+mkdir -p $O
+echo "r1893 $JOB: tree $SHA build $(basename $B) mode $MODE plan $(basename $PLAN) left $left s load1 $(cut -d' ' -f1 /proc/loadavg) aiclk $(cat /sys/class/tenstorrent/*/tt_aiclk 2> /dev/null | sort -n | sed -n '1p;$p' | tr '\n' ' ')quiet ${QUIET_SH:+yes}"
+cd $K/cwd || exit 75
+env -i PATH=$T/venv/bin:/usr/local/bin:/usr/bin:/bin HOME=$K/home TMPDIR=$T/tmp/job LANG=C.UTF-8 \
+  LD_LIBRARY_PATH=$B/build_Release/lib TT_METAL_HOME=$B TT_METAL_KERNEL_PATH=$W PYTHONPATH=$W:$B/ttnn:$B/tools PYTHONDONTWRITEBYTECODE=1 \
+  HF_HUB_OFFLINE=1 TT_METAL_CACHE=$T/cache/jit TT_DIT_CACHE_DIR=$T/cache/dit $MASK \
+  MINIMAX_H3_MODEL_PATH=$T/models/minimax-h3 MINIMAX_H3_DYNAMIC_LENGTH=0 LTX_TRACED=1 MINIMAX_H3_WARMUP_SKIP_DECODE_WARM=1 $extra \
+  MINIMAX_H3_FLASH_PATH=$F T1809_FLASH=$F T1809_ROOT=$O T1809_MODE=$MODE T1809_ARM=$JOB T1893_PLAN=$PLAN \
+  T1809_DEADLINE=$((now + left - 30)) T1809_SHA=$SHA T1809_JOB=${BROKER_JOB_TAG:-$JOB} \
+  QUIET_SH=${QUIET_SH:-} QUIET_DIR=${QUIET_DIR:-} QUIET_TAG=${QUIET_TAG:-} \
+  nice -n 5 timeout --foreground -k 10 $((left + 25)) $T/venv/bin/python -u -m pytest -c $W/pytest.ini --rootdir=$W -p conftest \
+  -sv -p no:cacheprovider $K/drive1893.py -k test_t1893 --timeout=$((left + 20)) > $RUNLOG 2>&1 &
+CH=$!
+trap 'echo "r1893: asked to end: SIGTERM to the run (pid $CH)"; kill -TERM $CH 2> /dev/null' TERM INT HUP
+i=0
+while kill -0 $CH 2> /dev/null; do # a line every 20 s: the broker reaps a job that is silent for 300 s
+  sleep 5 &
+  wait $!
+  i=$((i + 1))
+  [ $((i % 4)) -ne 0 ] || echo "hb $(($(date +%s) - now)) s load1 $(cut -d' ' -f1 /proc/loadavg): $(tail -n 1 $RUNLOG 2> /dev/null | tr -d '\r' | cut -c1-120)"
+done
+wait $CH
+rc=$?
+trap - TERM INT HUP
+echo "r1893 $JOB: run ended rc $rc after $(($(date +%s) - now)) s; log $RUNLOG"
+grep -a -E 'T1893 (LOAD|STOP|FAILED|TRACE)' $RUNLOG | cut -c1-700 | tail -n 6
+[ ! -s $O/results.jsonl ] || $T/venv/bin/python -I $K/fresh_rows.py $O/results.jsonl 2>&1 | cut -c1-240
+if [ -e $O/done ]; then exit 0; fi
+if [ -e $O/stopped ]; then echo "r1893: $(head -c 200 $O/stopped)"; exit 7; fi
+tail -n 20 $RUNLOG | cut -c1-300
+[ $rc -ne 0 ] || rc=6
+exit $rc

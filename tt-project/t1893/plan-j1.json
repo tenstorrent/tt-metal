@@ -1,0 +1,37 @@
+{
+  "what": "task 1893 job 1: Flash t2va worker, text kind then first + last kind; our own test prompts and pictures only",
+  "sets": {
+    "t0": {"prompt": "@/mnt/raid/smarton/fasth3-t1793/in/voice/prompt.txt"},
+    "t1": {"prompt": "A woman in a yellow raincoat stands on a wooden pier at dawn and looks out over a calm grey lake. Mist drifts low across the water and a small red boat rocks gently beside her. She turns to the camera, smiles and says: \"The early ferry leaves at seven, so we should walk down to the dock now.\" Soft morning light, handheld camera, natural colors."},
+    "t1b": {"prompt": "A woman in a red raincoat stands on a wooden pier at dawn and looks out over a calm grey lake. Mist drifts low across the water and a small yellow boat rocks gently beside her. She turns to the camera, smiles and says: \"The early ferry leaves at seven, so we should walk down to the dock now.\" Soft morning light, handheld camera, natural colors."},
+    "t2": {"prompt": "An old man in a green wool sweater sits at a workbench in a small clock shop and holds a brass pocket watch up to the lamp. Dozens of clocks tick on the wall behind him. He looks into the camera and says: \"This one has kept good time for ninety years and it will keep it for ninety more.\" Warm lamp light, slow push in, shallow depth of field."},
+    "f0": {"prompt": "@/mnt/raid/smarton/fasth3-t1793/in/voice/prompt.txt",
+           "first": "/mnt/raid/smarton/fasth3-t1793/in/voice/first.png", "last": "/mnt/raid/smarton/fasth3-t1793/in/voice/last.png"},
+    "f1": {"prompt": "A cat sits beside a red postbox on a cobbled old-town street and watches people walk past. It stands up, stretches and trots along the pavement toward a bakery door while a bicycle rolls by in the background. A passerby says: \"Look at that, the cat is off to buy its own breakfast again.\" Late afternoon sun, steady tracking shot.",
+           "first": "/mnt/raid/smarton/fasth3-d30u08/t1857/in-B/first.png", "last": "/mnt/raid/smarton/fasth3-d30u08/t1857/in-B/last.png"},
+    "f1b": {"prompt": "A cat sits beside a cobbled postbox on a red old-town street and watches people walk past. It stands up, stretches and trots along the pavement toward a bakery door while a bicycle rolls by in the background. A passerby says: \"Look at that, the cat is off to buy its own breakfast again.\" Late afternoon sun, steady tracking shot.",
+            "first": "/mnt/raid/smarton/fasth3-d30u08/t1857/in-B/first.png", "last": "/mnt/raid/smarton/fasth3-d30u08/t1857/in-B/last.png"},
+    "f2": {"prompt": "A cat walks slowly between rows of potted plants in a garden center and stops to sniff a tall fern. Sunlight falls through the glass roof and a watering can drips beside the path. A gardener off screen says: \"Mind the seedlings, little one, they only came in this morning.\" The cat looks up and then walks on. Bright daylight, slow dolly shot.",
+           "first": "/mnt/raid/smarton/fasth3-d30u08/t1857/in-A/first.png", "last": "/mnt/raid/smarton/fasth3-d30u08/t1857/in-A/last.png"}
+  },
+  "clips": [
+    {"kind": "text", "tag": "warm", "set": "t0", "seed": 41},
+    {"kind": "text", "tag": "warm", "set": "t0", "seed": 41},
+    {"kind": "text", "tag": "warm_timed", "set": "t0", "seed": 42},
+    {"kind": "text", "tag": "warm_sync", "set": "t0", "seed": 42, "sync": 1},
+    {"kind": "text", "tag": "fresh", "set": "t1", "seed": 42, "sync": 1, "export": 1},
+    {"kind": "text", "tag": "repeat", "set": "t1", "seed": 42, "sync": 1},
+    {"kind": "text", "tag": "repeat2", "set": "t1", "seed": 42, "sync": 1},
+    {"kind": "text", "tag": "fresh_len", "set": "t1b", "seed": 42, "sync": 1},
+    {"kind": "text", "tag": "fresh_nosync", "set": "t2", "seed": 42},
+    {"kind": "fl", "tag": "warm", "set": "f0", "seed": 41},
+    {"kind": "fl", "tag": "warm", "set": "f0", "seed": 41},
+    {"kind": "fl", "tag": "warm_timed", "set": "f0", "seed": 42},
+    {"kind": "fl", "tag": "warm_sync", "set": "f0", "seed": 42, "sync": 1},
+    {"kind": "fl", "tag": "fresh", "set": "f1", "seed": 42, "sync": 1, "export": 1},
+    {"kind": "fl", "tag": "repeat", "set": "f1", "seed": 42, "sync": 1},
+    {"kind": "fl", "tag": "repeat2", "set": "f1", "seed": 42, "sync": 1},
+    {"kind": "fl", "tag": "fresh_len", "set": "f1b", "seed": 42, "sync": 1},
+    {"kind": "fl", "tag": "fresh_nosync", "set": "f2", "seed": 42}
+  ]
+}

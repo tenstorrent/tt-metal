@@ -1,0 +1,32 @@
+{
+  "what": "task 1893 job 2: Flash ref2va worker, first + last + voice kind; our own test prompts, pictures and voice files only",
+  "sets": {
+    "v0": {"prompt": "@/mnt/raid/smarton/fasth3-t1793/in/voice/prompt.txt",
+           "first": "/mnt/raid/smarton/fasth3-t1793/in/voice/first.png", "last": "/mnt/raid/smarton/fasth3-t1793/in/voice/last.png",
+           "voice": "/mnt/raid/smarton/fasth3-t1793/in/voice/voice.wav"},
+    "v1": {"prompt": "A cat sits beside a red postbox on an old-town street as evening falls and the street lamps come on. It turns its head toward the camera and a calm voice says: \"The last letters are collected at six, and after that the street belongs to the cats.\" The cat blinks slowly and walks out of frame. Soft evening light, fixed camera.",
+           "first": "/mnt/raid/smarton/fasth3-d30u08/t1857/in-B/first.png", "last": "/mnt/raid/smarton/fasth3-d30u08/t1857/in-B/last.png",
+           "voice": "/mnt/raid/smarton/fasth3-d30u08/t1749/in/voiceB-ref.wav"},
+    "v1b": {"prompt": "A cat sits beside a red postbox on an old-town street as evening falls and the street letters come on. It turns its head toward the camera and a calm voice says: \"The last lamps are collected at six, and after that the street belongs to the cats.\" The cat blinks slowly and walks out of frame. Soft evening light, fixed camera.",
+            "first": "/mnt/raid/smarton/fasth3-d30u08/t1857/in-B/first.png", "last": "/mnt/raid/smarton/fasth3-d30u08/t1857/in-B/last.png",
+            "voice": "/mnt/raid/smarton/fasth3-d30u08/t1749/in/voiceB-ref.wav"},
+    "v2": {"prompt": "A cat sits on a wooden bench in a garden center between trays of flowers and watches a butterfly circle above the leaves. A friendly voice says: \"Every plant on this table needs water twice a week and a place in the morning sun.\" The cat lifts a paw toward the butterfly and then settles down again. Bright daylight, gentle handheld camera.",
+           "first": "/mnt/raid/smarton/fasth3-d30u08/t1857/in-A/first.png", "last": "/mnt/raid/smarton/fasth3-d30u08/t1857/in-A/last.png",
+           "voice": "/mnt/raid/smarton/fasth3-d30u08/t1749/in/voiceA-2nd.wav"},
+    "v1v": {"prompt": "A cat sits beside a red postbox on an old-town street as evening falls and the street lamps come on. It turns its head toward the camera and a calm voice says: \"The last letters are collected at six, and after that the street belongs to the cats.\" The cat blinks slowly and walks out of frame. Soft evening light, fixed camera.",
+            "first": "/mnt/raid/smarton/fasth3-d30u08/t1857/in-B/first.png", "last": "/mnt/raid/smarton/fasth3-d30u08/t1857/in-B/last.png",
+            "voice": "/mnt/raid/smarton/fasth3-d30u08/t1749/in/voiceA-ref.wav"}
+  },
+  "clips": [
+    {"kind": "voice", "tag": "warm", "set": "v0", "seed": 41},
+    {"kind": "voice", "tag": "warm", "set": "v0", "seed": 41},
+    {"kind": "voice", "tag": "warm_timed", "set": "v0", "seed": 42},
+    {"kind": "voice", "tag": "warm_sync", "set": "v0", "seed": 42, "sync": 1},
+    {"kind": "voice", "tag": "fresh", "set": "v1", "seed": 42, "sync": 1, "export": 1},
+    {"kind": "voice", "tag": "repeat", "set": "v1", "seed": 42, "sync": 1},
+    {"kind": "voice", "tag": "repeat2", "set": "v1", "seed": 42, "sync": 1},
+    {"kind": "voice", "tag": "fresh_len", "set": "v1b", "seed": 42, "sync": 1},
+    {"kind": "voice", "tag": "fresh_nosync", "set": "v2", "seed": 42},
+    {"kind": "voice", "tag": "fresh_voice", "set": "v1v", "seed": 42, "sync": 1}
+  ]
+}
