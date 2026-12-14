@@ -124,7 +124,7 @@ pytest models/experimental/ops/quasar/tests/oft_ops/ -m emulator -v
     or MXFP8P (`ttnn.mxfp8_e4m3`), weights included. The max_pool2d stem cases are expected
     failures here on WH/BH in addition to Quasar: Quasar pool2d rejects MX input and its
     DRAM-slice path can't write MX output, and WH/BH have no MX formats at all.
-    The bf16 + bfloat8_b residual add fails on Quasar here (not marked xfail): Quasar binary_ng
+    The bf16 + bfloat8_b residual add is an expected failure on Quasar here: Quasar binary_ng
     refuses a bf16 and an MX operand with a fused ReLU (#69692).
 
   With no switch set, those cases are expected failures on Quasar. The switches also apply on

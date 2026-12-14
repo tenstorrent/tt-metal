@@ -126,6 +126,7 @@ def _pcc(*dts):
 def test_add_residual_relu_sharded(ttnn_mesh_device, reset_seeds, a_shape, b_shape, a_dt, b_dt, a_mem, b_mem, out_mem):
     """BasicBlock ``out + identity`` with ReLU fused (PACK_RELU), model shard specs."""
     U.xfail_bf8_on_quasar(a_dt, b_dt)
+    U.xfail_bf16_mx_activation_on_quasar(a_dt, b_dt)
     U.run_binary(
         ttnn_mesh_device,
         U.op("add"),
@@ -146,6 +147,7 @@ def test_add_residual_relu_sharded(ttnn_mesh_device, reset_seeds, a_shape, b_sha
 @pytest.mark.parametrize(_RES_ARGS, RESIDUAL_SMALL_CASES)
 def test_add_residual_relu(ttnn_mesh_device, reset_seeds, a_shape, b_shape, a_dt, b_dt, a_mem, b_mem, out_mem):
     U.xfail_bf8_on_quasar(a_dt, b_dt)
+    U.xfail_bf16_mx_activation_on_quasar(a_dt, b_dt)
     U.run_binary(
         ttnn_mesh_device,
         U.op("add"),

@@ -76,6 +76,8 @@ INTERLEAVED_CASES = [
 @pytest.mark.parametrize("a_shape, b_shape, a_dt, b_dt, a_mem, b_mem, out_mem, relu", SHARDED_CASES)
 def test_add_sharded(ttnn_mesh_device, reset_seeds, a_shape, b_shape, a_dt, b_dt, a_mem, b_mem, out_mem, relu):
     U.xfail_bf8_on_quasar(a_dt, b_dt)
+    if relu:
+        U.xfail_bf16_mx_activation_on_quasar(a_dt, b_dt)
     pcc = 0.99 if "bfp8" in (a_dt, b_dt) else 0.999
     U.run_binary(
         ttnn_mesh_device,

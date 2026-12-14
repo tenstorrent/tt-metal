@@ -200,6 +200,15 @@ def xfail_bf8_on_quasar(*names: str) -> None:
         )
 
 
+def xfail_bf16_mx_activation_on_quasar(a_dt: str, b_dt: str) -> None:
+    """xfail on Quasar for a bf16 + bfloat8_b binary op with a fused activation when bfloat8_b runs as MX.
+
+    Quasar binary_ng refuses a bf16 and an MX operand with an activation (#69692).
+    """
+    if BF8_STAND_IN in (ttnn.mxfp8_e5m2, ttnn.mxfp8_e4m3) and sorted((a_dt, b_dt)) == ["bf16", "bfp8"]:
+        xfail_on_quasar("Quasar binary_ng refuses a bf16 + MX pair with a fused activation (#69692)")
+
+
 # =============================================================================
 # uint32 stand-in (Quasar has no uint32 format)
 # =============================================================================
