@@ -38,7 +38,7 @@ enc)
   done; ls -l flick/$n-*.mp4 | cut -c1-120" ;;
 fetch)
   mkdir -p $F
-  $TTP copy -- "${RS[@]}" --include='*.mp4' --exclude='*' $A:$TB/flick/ $F/
+  $TTP copy -- "${RS[@]}" --exclude='*.part.mp4' --include='*.mp4' --exclude='*' $A:$TB/flick/ $F/
   ls -l $F | cut -c1-140 ;;
 read)
   mkdir -p $O

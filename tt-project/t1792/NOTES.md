@@ -544,3 +544,38 @@ Next wakes, in order:
   `ttp lock --cpu yyz2-c21u08 -- bash tt-project/t1792/flick1792.sh enc bf16 ref-text-s42-f4-bf16`, `fetch`, `read`,
   `console`; note `ROWS flash bf16 flicker:`; then the fl4 rows (d35u02 forward 4 done 23:55 PST, decode to about
   00:30 PST, relay1792.sh brings it), the d35u02 reply to Quad, the 6-step fl CHECKPOINT / DUE lines.
+
+## Addendum at 00:10 PST 12-14 (run 7256, after the 4th compaction)
+
+Done since 00:02 PST:
+- Authors' own code in bf16 against their fp32, 4 steps, text, seed 42 (rows/text4bf16f4.cmpref.txt; note sent):
+  video velocity PCC 0.999563 0.977664 0.967141 0.957256 | latent after f1..f4 0.999998 0.997112 0.963342 0.950516;
+  audio final latent 0.996517. bf16 alone = 0.050 (1 - PCC) of the final latent; our port = 0.124. About 40 % is bf16.
+- 6-step text flicker on one encode (chain `six`, six1792.sh; rc 0 at 00:06:51 PST; rows/bf16-flicker/six-*.txt), grey
+  levels, ratio to the authors' fp32:
+  no codec loss: fp32 0.413; ours 0.556 (1.34) pick ref, 0.446 / 0.468 (1.05) pick all, 0.413 / 0.449 (1.09) pick own
+  our encode (ultrafast crf 20): fp32 0.069; ours 0.159 (2.29) ref, 0.086 / 0.096 (1.12) all, 0.069 / 0.088 (1.26) own
+  crf 23 beside Console: ours 0.089 (2.10) ref, 0.095 (1.09) all, 0.051 (1.19) own; Console 0.190 own (4.48 x fp32's own)
+- Page, first version: /home/smarton/fasth3/private/flash-authors-ref/TABLE.md (sections 1-4; open: bf16 clip, first + last).
+- Notes sent: the `update:` ack of the 00:01 PST update (DUE 4-step first + last rows about 01:25 PST), the bf16-vs-fp32
+  ROWS note, three CHECKPOINT notes.
+
+Running:
+- chain `bf16flick` (bf16flick1792.sh; tt-project/state/runs/7256/bf16flick.{log,rc}): waits for
+  ref-text-s42-f4-bf16/DONE on yyz2-c21u08 (decode pid 2875882, expected about 00:20 PST), then enc bf16 -> fetch ->
+  read -> console. Tables then carry the `authors bf16` line: rows/bf16-flicker/{one-encode,lossless,console}.txt.
+- yyz2-d35u02: the 4-step first + last render pid 1432159 is in SIGSTOP since 23:54:45 PST by the coordinator (order
+  5706, the serving project's stream timing). Not a failure, never relaunch. Coordinator sends SIGCONT by 00:45 PST;
+  after 00:50 PST still in state T: `kill -CONT 1432159` and note the time. No new CPU render on that box.
+- yyz2-c21u08: mid1792.sh (pid 4073892) starts the 6-step first + last fp32 render on CPUs 8-31 after the bf16 control
+  ends; ends about 04:00 PST. Decision: it stays on c21u08 (yyz2-d26u08 holds no rig of mine).
+
+Next step, in order:
+1. `ttp detach --check tt-project/state/runs/7256/bf16flick.rc`; when it passes read the three tables and send
+   `ROWS flash bf16 flicker:` (their fp32, their bf16, ours; one encode and no codec loss; ratios; Console's figure at
+   crf 23 own blocks; one-line reading; the old 3.85 x mixed two encodes). DUE told: 00:35 PST.
+2. A ROWS note for the 6-step flicker (figures above) and the page.
+3. Confirm the 6-step first + last render started; DUE line after its first forward.
+4. d35u02 after 00:50 PST as above; when rows/fl4.made exists: ROWS 4-step first + last; reply to Quad's
+   6dc2febfbef76978 once nothing of FastH3 runs there; receipt o900.
+5. Final ROWS and MISSING notes, the page, receipts (o879, o893, o923), result.json in run dir 7256.
