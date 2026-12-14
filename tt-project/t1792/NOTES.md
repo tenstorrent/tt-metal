@@ -566,7 +566,8 @@ Running:
   read -> console. Tables then carry the `authors bf16` line: rows/bf16-flicker/{one-encode,lossless,console}.txt.
 - yyz2-d35u02: the 4-step first + last render pid 1432159 is in SIGSTOP since 23:54:45 PST by the coordinator (order
   5706, the serving project's stream timing). Not a failure, never relaunch. Coordinator sends SIGCONT by 00:45 PST;
-  after 00:50 PST still in state T: `kill -CONT 1432159` and note the time. No new CPU render on that box.
+  CHANGED by the 00:12 PST update: never send SIGCONT to it yourself, also not after 00:50 PST; the coordinator
+  resumes it at the serving project's done note and writes the time. Then write a DUE line. No new CPU render there.
 - yyz2-c21u08: mid1792.sh (pid 4073892) starts the 6-step first + last fp32 render on CPUs 8-31 after the bf16 control
   ends; ends about 04:00 PST. Decision: it stays on c21u08 (yyz2-d26u08 holds no rig of mine).
 
@@ -576,6 +577,15 @@ Next step, in order:
    crf 23 own blocks; one-line reading; the old 3.85 x mixed two encodes). DUE told: 00:35 PST.
 2. A ROWS note for the 6-step flicker (figures above) and the page.
 3. Confirm the 6-step first + last render started; DUE line after its first forward.
-4. d35u02 after 00:50 PST as above; when rows/fl4.made exists: ROWS 4-step first + last; reply to Quad's
+4. d35u02: no signal from me (see above); when rows/fl4.made exists: ROWS 4-step first + last; reply to Quad's
    6dc2febfbef76978 once nothing of FastH3 runs there; receipt o900.
 5. Final ROWS and MISSING notes, the page, receipts (o879, o893, o923), result.json in run dir 7256.
+
+## Addendum at 00:15 PST 12-14 (run 7256)
+- Chains launched detached from run 7256: `fl4flick` and `flflick` (flflick1792.sh fl4 | fl): each waits for
+  rows/<case>.made, then encodes the authors' fp32 frames and our dense arm's raw frames three ways and reads the
+  flicker tables rows/bf16-flicker/<case>-{lossless,one-enc,crf23}.txt. rc: tt-project/state/runs/7256/{fl4flick,flflick}.rc
+- Wake probe: `bash tt-project/t1792/wake1792.sh` (exit 0 when one of those chains ended and rows/<case>flick.read is
+  not there, or a queue failed). After reading a case's tables: `touch rows/<case>flick.read` (and rows/<case>.read).
+- 6-step text flicker ROWS note sent 00:09 PST. o924 progress filed 00:09 PST.
+- No TT Console clip of the first + last scene (ex4) is on record: Console's figure is beside the text clips only.
