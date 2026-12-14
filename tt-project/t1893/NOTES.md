@@ -60,3 +60,40 @@ Obligation o933: `ttp obligation progress o933 "<evidence>"` at each job; receip
 - Box script box/r1893.sh = t1868 r2.sh frame + job1842.sh run line (no flock, no holders check), folder $T/t1893.
 - Reader: kit `templates/broker-box/fresh_rows.py` prints per kind the fresh row beside the warm row, gap to 8.0 s, stage split.
 - Next: write drive1893.py, plan-j1.json, plan-j2.json, box/r1893.sh, fresh_rows.py; py_compile; commit; stage on the box (+ ledger entry); send Job 1 quiet under ttp detach.
+
+## State 07:35 PST 12-14 (run 7393 hand-off: waiting on broker job 219)
+
+Done:
+- Kit change committed in the harness repo: cf5b9c79 (`templates/broker-box/stage_marks.py`, `fresh_rows.py`;
+  send.sh, job.sh, quiet.sh untouched). `fresh_rows.py <results.jsonl>` prints per kind `FRESH kind=...` (fresh and
+  warm seconds, gap to 8.0 s for both), the stage split before forward 1, the reconcile lines and `FRESH_JSON {...}`.
+- Driver, plans, box script: fasth3-opt 4be7d1a50d0a (`drive1893.py`, `plan-j1.json`, `plan-j2.json`, `box/r1893.sh`).
+- Box folder `/mnt/raid/smarton/fasth3-d30u08/t1893` staged (job.env copied from t1868: TT_METAL_HOME only; the six
+  files, sha256 equal to ours); ledger entry #10455 (expires 2026-12-21).
+- o933: progress recorded 07:31 PST. No receipt yet. TIME note sent 07:33 PST (Flash text/fl rows about 08:10 PST,
+  voice about 08:40 PST, table about 10:00 PST).
+- Job 1 sent 07:32 PST: broker job 219 on yyz2-d30u08 (tag j1, quiet, 570 s), queued behind task 1891's hang job
+  218 (g2). Detached as `t1893-j1`: log and rc in `tt-project/state/runs/7393/t1893-j1.{log,rc}`; local broker state
+  `tt-project/t1893/broker/j1.*`. Broker jobs used: 1 of 5.
+
+Next (in order):
+1. `tail -n 60 tt-project/state/runs/7393/t1893-j1.log` (or `send.sh collect yyz2-d30u08 1893 j1`): the QUIET row
+   (clean: yes|no, loads, aiclk), the `FRESH kind=text` / `FRESH kind=fl` blocks, the code (0 all clips, 7 stopped on
+   time, other = failed: quote the last 20 lines and the first error line).
+   On the box: `$K/out/j1/setup.jsonl` (`marks_missing`: any name there has no bucket; say so), `$K/out/j1/results.jsonl`,
+   `$K/jobs/j1.log`.
+   Unknowns this first job answers: does pytest find conftest and the driver outside the tree; do all mark names exist;
+   do 18 clips fit 570 s (if code 7 before the fl kind: send the fl kind alone as its own job with a plan of clips 10-18).
+2. `ttp note "FIRST fresh input: ..."` with the text kind's row.
+3. Job 2 (after a non-zero end wait 4 min for the broker's hold; check `ssh yyz2-d30u08 tt-device-mcp status | head`
+   that task 1891's chain has no job waiting):
+   `ttp detach --step none t1893-j2 --idle-ok "waits on the yyz2-d30u08 broker" -- env BROKER_BOX_QUIET=1 /home/smarton/fasth3/tt-metal/tt-project/harness/templates/broker-box/send.sh run yyz2-d30u08 1893 j2 570 "Flash first+last+voice, fresh beside warm" -- bash /mnt/raid/smarton/fasth3-d30u08/t1893/r1893.sh j2 plan-j2.json ref`
+4. Jobs 3 and 4 (LightX2V first + last; ErosMax stream recipe 4 small + 2 full, new start picture): not written yet.
+   Start from `tt-project/t1857/drive1857.py` (box `$T/t1857/drive1857.py`, `tt-project/t1868/box/box1868r4.sh`) and
+   the ErosMax kit `bash $T/bin/job1856.sh run <name> <left> <name> <procs file>`; reuse stage_marks.install and the
+   same row fields so fresh_rows.py reads them. At most 5 broker jobs in all.
+5. Table `/home/smarton/fasth3/private/best-timings/FRESH-INPUT.md` (spec step 5; ab-check rows; the marks' sync cost
+   as a bucket; differences to a served job; 6 forwards: same stages before forward 1, no run; what is not measured).
+6. `ROWS fresh input:` notes (parts under 1500 characters); `ttp note --reply e507442db34a726d` to ltx-rt-mac
+   ([Authored by AI], check the exit code, keep the id); `ttp obligation receipt o933 "<evidence>"`;
+   `tp-commit --check`; result.json with `message` for the chat.
