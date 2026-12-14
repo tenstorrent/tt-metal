@@ -8,10 +8,10 @@ Host side: ``layer_state_dict`` reads one decoder layer through the ML4 checkpoi
 hands it out in the ``TtPrefillBlock`` state-dict layout the shared modules read (the reader refuses a tensor set that
 differs from the layer's schedule). The routed experts stay lazy: one expert is read when it is indexed.
 
-Device side: ``build_layer_cache`` writes the layer's tensorbins through the shared modules' own converters, under
+Device side: ``_build_layer_cache`` writes the layer's tensorbins through the shared modules' own converters, under
 the same stems as ``TtPrefillBlock.build_ttnn_cache`` and placed for the stage mesh; ``layer_cache_complete`` checks
 them with the runtime's own start-up check (``TtPrefillBlock.check_cache_complete`` given the config), so the build
-and the start-up cannot disagree. ``build_embedding_cache`` writes the token-embedding table a first stage loads.
+and the start-up cannot disagree. ``build_missing_embedding_cache`` writes the token-embedding table a first stage loads.
 What is cached is what the model's device path reads from a cache today:
 
     embed_weight                              TtParallelEmbedding (first stage)
@@ -35,6 +35,7 @@ LeRoPE has no per-layer weight (``ML4Checkpoint.lerope_alpha`` is model-level; t
 
 from __future__ import annotations
 
+import json
 from collections.abc import Sequence
 from pathlib import Path
 
@@ -55,6 +56,61 @@ ROUTED_EXPERT_WEIGHTS_DTYPE = DEFAULT_ROUTED_EXPERT_WEIGHTS_DTYPE
 
 # The reader's HF names whose TtIndexer state-dict key differs; every other attention name is already the key.
 _INDEXER_KEYS = {"indexer.k_norm.bias": "indexer.k_norm_bias.weight"}
+
+# Bump whenever conversion, dtypes or tensorbin layout change the cached weights.
+CACHE_VERSION = 1
+# This published cache predates the identity file. Only this directory can serve that exact download and
+# format without one. Never extend or relabel it. The identity includes the consolidated index SHA-256.
+_PUBLISHED_CACHE = Path(
+    "/mnt/weka/model-cache/scratch/mistralai/Mistral-Large-4-Cache/prefill/mistral_large_4_bh_16dev/4x4"
+)
+_PUBLISHED_SOURCE = (
+    "hf:f12dabdc0c1e99e7f7924461a6f308859b05af4d:dda188a5487ea7eaf23d71c8eee21d83cf1c88b3558a8198e00a5a1507d62b70"
+)
+
+
+def check_cache_identity(
+    checkpoint: ML4Checkpoint, cache_path: Path, mesh_device, sp_axis: int, *, initialize: bool = False
+) -> None:
+    """Require one source and layout for the whole mesh directory, even during a partial build."""
+    identity = {
+        "checkpoint": checkpoint.identity,
+        "version": CACHE_VERSION,
+        "arch": str(mesh_device.arch()),
+        "mesh": list(mesh_device.shape),
+        "sp_axis": sp_axis,
+    }
+    marker = cache_path / "identity.json"
+    if cache_path.resolve() == _PUBLISHED_CACHE and not marker.exists():
+        stored = {
+            "checkpoint": _PUBLISHED_SOURCE,
+            "version": 1,
+            "arch": str(ttnn.Arch.BLACKHOLE),
+            "mesh": [4, 4],
+            "sp_axis": 0,
+        }
+    elif initialize and not marker.exists() and not any(cache_path.iterdir()):
+        # Claim an empty directory before the first tensorbin. A racing writer cannot replace this claim.
+        with marker.open("x") as stream:
+            json.dump(identity, stream)
+        return
+    else:
+        try:
+            stored = json.loads(marker.read_text())
+        except (FileNotFoundError, ValueError) as exc:
+            raise RuntimeError(
+                f"Missing or invalid ML4 cache identity at {cache_path}. Use a new --cache-root."
+            ) from exc
+    if stored != identity:
+        raise RuntimeError(
+            f"ML4 cache identity mismatch at {cache_path}: expected {identity}, found {stored}. "
+            "Select the matching checkpoint or prepare a new --cache-root."
+        )
+
+
+def _require_writable(cache_path: Path) -> None:
+    if cache_path.resolve() == _PUBLISHED_CACHE:
+        raise RuntimeError(f"Published ML4 cache {cache_path} is read-only. Use a new --cache-root.")
 
 
 def mla_weights(attention: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
@@ -100,7 +156,7 @@ def _mla_flags(hf_config, mesh_device, tp_axis: int) -> dict:
     }
 
 
-def build_layer_cache(
+def _build_layer_cache(
     state_dict: dict,
     layer_idx: int,
     cache_path: Path,
@@ -168,7 +224,7 @@ def build_layer_cache(
 def layer_cache_complete(cache_path: Path, layer_idx: int, mesh_device, hf_config, *, sp_axis: int = 0) -> bool:
     """Whether the layer's cache is complete, from one listing: what the runtime's start-up check
     (``TtPrefillBlock.check_cache_complete`` with the config) asks for, which is the one rule for this cache, plus the
-    ``mla_repl.*`` replicas ``build_layer_cache`` writes beside the TP-sharded wkv_b files."""
+    ``mla_repl.*`` replicas ``_build_layer_cache`` writes beside the TP-sharded wkv_b files."""
     from models.demos.deepseek_v3_d_p.reference.mistral_large_4_config import MistralLarge4Config
     from models.demos.deepseek_v3_d_p.tt.tt_prefill_block import TtPrefillBlock
 
@@ -196,14 +252,23 @@ def layer_cache_complete(cache_path: Path, layer_idx: int, mesh_device, hf_confi
         report_and_clear()
 
 
-def build_embedding_cache(checkpoint: ML4Checkpoint, cache_path: Path, mesh_device, hf_config, *, sp_axis: int = 0):
-    """Write the token-embedding table's tensorbin (what a first stage loads, ``TtParallelEmbedding``) host-side."""
+def build_missing_embedding_cache(
+    checkpoint: ML4Checkpoint, cache_path: Path, mesh_device, hf_config, *, sp_axis: int = 0
+) -> bool:
+    """Write a missing first-stage token-embedding table host-side. Return whether it was built."""
     from models.demos.deepseek_v3_d_p.tt.tt_parallel_embedding import TtParallelEmbedding
 
+    check_cache_identity(checkpoint, cache_path, mesh_device, sp_axis, initialize=True)
+    if embedding_cache_complete(cache_path):
+        return False
+    _require_writable(cache_path)
     weight = checkpoint.tensor("tok_embeddings.weight")
     TtParallelEmbedding.build_ttnn_cache(
         weight, hf_config.vocab_size, hf_config.hidden_size, mesh_device, Path(cache_path), tp_axis=1 - sp_axis
     )
+    if not embedding_cache_complete(cache_path):
+        raise RuntimeError(f"embedding: cache still incomplete at {cache_path} after the build")
+    return True
 
 
 def embedding_cache_complete(cache_path: Path) -> bool:
@@ -231,14 +296,16 @@ def build_missing_layer_caches(
 ) -> list[int]:
     """Build the cache of every layer in ``layers`` whose cache is incomplete, one layer in host memory at a time.
     Returns the layers built."""
+    check_cache_identity(checkpoint, cache_path, mesh_device, sp_axis, initialize=True)
     built = []
     for layer_idx in layers:
         if layer_cache_complete(cache_path, layer_idx, mesh_device, hf_config, sp_axis=sp_axis):
             logger.info(f"layer {layer_idx}: cache complete at {cache_path}")
             continue
         logger.info(f"layer {layer_idx}: reading the checkpoint and building the cache at {cache_path}")
+        _require_writable(cache_path)
         state_dict = layer_state_dict(checkpoint, layer_idx)
-        build_layer_cache(state_dict, layer_idx, cache_path, mesh_device, hf_config, sp_axis=sp_axis)
+        _build_layer_cache(state_dict, layer_idx, cache_path, mesh_device, hf_config, sp_axis=sp_axis)
         del state_dict
         if not layer_cache_complete(cache_path, layer_idx, mesh_device, hf_config, sp_axis=sp_axis):
             raise RuntimeError(f"layer {layer_idx}: cache still incomplete at {cache_path} after the build")
