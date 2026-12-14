@@ -309,14 +309,23 @@ class MiniMaxH3TransformerBlock(Module):
         return ttnn.to_layout(projected, ttnn.ROW_MAJOR_LAYOUT)
 
     def prepare_modulation(self, temb_steps: ttnn.Tensor) -> None:
-        """Project every denoising step's temb at once; a forward looks up its step's rows by `modulation_row_indices`.
+        """Project every denoising step's temb before the denoise; a forward looks up its step's rows by
+        `modulation_row_indices`.
 
         `temb_steps` is [1, 1, rows, time_embed_dim], the rows of all steps (and any padding). temb depends on the
-        timesteps only, which the scheduler fixes before the first step, so one projection (and one FSDP gather of
-        the 2688 x 24192 weight a device) serves the whole denoise instead of one a step.
+        timesteps only, which the scheduler fixes before the first step, so the forwards project nothing.
         """
         self.release_modulation()
-        projected = self._compute_adaln_projection(temb_steps)
+        # A tile row a call, as a forward and the resident-table write (`WRITE_SLOTS`) project theirs: the linear
+        # picks its matmul op by the row count, and the two ops round a few cells one bf16 step apart, which a
+        # few-step denoise grows into another clip. So a step's rows have the same bytes on every path.
+        tile = ttnn.TILE_SIZE
+        rows, width = temb_steps.shape[2], temb_steps.shape[3]
+        parts = [
+            self._compute_adaln_projection(ttnn.slice(temb_steps, [0, 0, r, 0], [1, 1, min(r + tile, rows), width]))
+            for r in range(0, rows, tile)
+        ]
+        projected = ttnn.concat(parts, dim=2) if len(parts) > 1 else parts[0]
         self._precomputed_adaln_projections = ttnn.reshape(projected, (projected.shape[2], projected.shape[3]))
 
     def release_modulation(self) -> None:

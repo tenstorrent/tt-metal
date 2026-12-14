@@ -381,3 +381,23 @@ def test_pipeline_routes_a_slot_subset_onto_the_full_roles(monkeypatch):
     assert subset == full and transformer.writes == [1]
     # A request without levels for every pinned role stays on device.
     assert pm.MiniMaxH3Pipeline._adaln_segment(fake, transformer, ("video", "audio"), _levels([[0.9, 0.8]])) is None
+
+
+def test_prepared_table_is_projected_a_write_at_a_time(monkeypatch):
+    """`prepare_modulation` hands the projection no more rows a call than a resident-table write does: the device
+    linear picks its matmul op by the row count and the ops' bytes differ, so the same request would give another
+    clip on a worker whose tables could not be allocated."""
+    monkeypatch.setattr(ttnn, "slice", lambda t, begins, ends: t[:, :, begins[2] : ends[2]])
+    monkeypatch.setattr(ttnn, "concat", lambda parts, dim: torch.cat(parts, dim=dim))
+    monkeypatch.setattr(ttnn, "reshape", lambda t, shape: t.reshape(shape))
+    rows_a_call = []
+
+    def project(temb):
+        rows_a_call.append(temb.shape[2])
+        return temb * 2
+
+    block = SimpleNamespace(release_modulation=lambda: None, _compute_adaln_projection=project)
+    temb = torch.randn(1, 1, pm.ADALN_PREPARED_ROWS, TEMB_DIM)
+    tm.MiniMaxH3TransformerBlock.prepare_modulation(block, temb)
+    assert max(rows_a_call) <= schedule_module.WRITE_SLOTS
+    assert torch.equal(block._precomputed_adaln_projections, temb.reshape(-1, TEMB_DIM) * 2)
