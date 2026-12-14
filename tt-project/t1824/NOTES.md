@@ -18,17 +18,22 @@ Builds nothing (no_push).
 - Sources: /home/smarton/fasth3/data/split-voice/out/{sv1,sv2,sv5}/results.jsonl,
   /home/smarton/fasth3/data/split-voice-warmup/out1814/wu1/results.jsonl.
 
-## Step 2 (one device job): being built
-- Box yyz2-d30u08 under its lock, tree-9d749251aa44 already there, label nr1, body 570 s, must end before 20:40 PST.
-- Scripts here are copies of task 1814's (branch ttp/t1814-warm-up-for-the-split-recipe-with-a-voic) with new names
-  and folders: go1824.sh, stage1824.sh, chain1824.sh, job1824.sh, drive1824.py, read1824.py, job.procs.
-- Plan (job.procs): card ref2va process: 1 all new (c), 2 steady, 3 new voice same pictures (b), 4 steady,
-  5 same voice new pictures (a), 6 steady, 7 (a) again, 8 and 9 controls (all kept). Plain process: warm-up,
-  same pictures, new pictures (d), same, new pictures (d).
-- Results: /home/smarton/fasth3/data/split-voice-newrefs/out1824/nr1/ ; chain logs .../chain1824/.
+## Step 2 (one device job): launched 19:52 PST, waiting in the lock of yyz2-d30u08
+- Launched: `ttp detach go1824 --idle-ok "waits on the yyz2-d30u08 lock" -- env TTP=<ttp> /home/smarton/fasth3/data/split-voice-newrefs/run/go1824.sh nr1 job.procs`
+  (log and rc: tt-project/state/runs/7160/go1824.log, go1824.rc). At launch the lock was held by task 1809's job,
+  2 more ahead. No start after 20:29 PST (guards in go1824.sh and chain1824.sh); then the answer comes from records.
+- Scripts here are copies of task 1814's (branch ttp/t1814-warm-up-for-the-split-recipe-with-a-voic) with new names,
+  folders and plan; stage1824.sh copies only the inputs (the tree of 9d749251aa44 is on the box).
+- Plan (job.procs): card ref2va process: 1 all new, 2 steady, 3 new voice only, 4 steady, 5 new pictures only,
+  6 steady, 7 new pictures only, 8 and 9 all kept. Plain process: warm-up, same pictures, new pictures, same, new.
+- Results: /home/smarton/fasth3/data/split-voice-newrefs/out1824/nr1/ ; chain logs .../chain1824/ ;
+  `python3 tt-project/t1824/read1824.py nr1` prints the rows and the differences.
+- The chain adds the box-hours row itself and removes the job's lossless frames on the box when rc is 0.
+- Code check done: the plain path (`_encode_keyframes`, pipeline_minimax_h3.py:2993 on ltx-rt) keeps nothing: it
+  encodes 2 full + 2 small pictures on every clip (0.274 s).
 
 ## Next step
-Launch `ttp detach go1824 ... go1824.sh nr1 job.procs` from /home/smarton/fasth3/data/split-voice-newrefs/run/,
-read rows with read1824.py, send the ROWS note, write result.json with gap / reconcile / conclusion lines.
-If the box cannot take the job before 20:29 PST: report from records, device-split in cells_unrunnable
-(blx04 fallback only as the spec words it).
+When go1824.rc exists: read rows with read1824.py, send the ROWS note, write
+/home/smarton/fasth3/data/split-voice-newrefs/README.md and result.json (gap / reconcile / conclusion lines,
+cells records-split and device-split). rc 4 (past 20:29 PST) or 75: report from records, device-split in
+cells_unrunnable with the reason (blx04 fallback only as the spec words it).
