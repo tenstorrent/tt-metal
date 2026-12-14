@@ -618,3 +618,54 @@ Host plumbing copies force_legacy_compute (sdpa_config.hpp:39, transformer_nanob
 
 Next: host plumbing, then the kernel helpers, mock compile on yyz2-d30u08, L1 table, short matched job behind an idle
 broker. Stop for the hand-off at about 07:15 PST with a `continue:` follow-up.
+
+## 07:00 PST 12-14 (run 7384, hand-off): op change for control (a) committed, NOT compiled, NOT run
+
+Code commit 781538504b35 (19 files, +282 -20, on notes head 2b8ceffd62e5; code base d78d8d7873da). Written by two
+subagents from the 06:10 design, read by nobody else yet, no build, no mock compile, no device job.
+- Host: field `carried_stats_fp32` (sdpa_config.hpp, nanobind kwarg / def_rw / repr; the program config is hashed
+  whole by reflection, so no extra cache code); refusal line in the ten other SDPA device operations; ring joint
+  validation block (streaming only: refuses global fp32 and force_legacy_compute; causal, chunked, cross, balanced,
+  joint tokens, shared V, sink, split KV, rotation, sliding window, circular KV cache, segmented accumulation;
+  matmul_math_fidelity stays allowed); stats TensorSpec FLOAT32 only with the option; PF: Float32 for cb_sum_A/B and
+  cb_sum_in/out, define SDPA_CARRIED_STATS_FP32=1, UnpackToDestFp32 on those four; writer: sum save / restore sized by
+  the sum buffer under #ifdef (max half keeps 2048 B at the start of its 4096 B page). Tests added in
+  models/tt_dit/tests/unit/test_sdpa_force_legacy_compute.py (about twice the cases; mock1874.sh has a 250 s timeout).
+- Kernel (all behind the define; #error if not Blackhole): SC helper `sdpa_pack_fp32_src(cb)`; SC salad_correct_fused:
+  sum never fused, per tile in the bracket copy_tile<true>, unary_bcast<COL,true>, mul_binary_tile<true>,
+  pack_tile<true,true> with L1 accumulation, restore; SC normalize_row_streaming: copy_tile<true>, sfpu_reduce SUM
+  REDUCE_ROW Float32, fp32 recip on column 0, pack to the bf16 scratch (the only fp32 to bf16 narrowing); CS
+  sub_exp_block_bcast_cols: pack reconfig to the sum buffer and back; RJ static_assert (streaming, no K split, no
+  segmented accumulation, no sink).
+- Risks the subagents named: UnpackToDestFp32 with global fp32 off may assert on the host (a comment elsewhere in the
+  repo); not in the fixture: unary_bcast<COL,true> of a bf16 buffer, SFPU row reduce and fp32 recip in the run-time
+  bracket, packer switching bf16 / Float32 destinations in one DST section, L1 accumulation onto a Float32 page after
+  a reconfig; dynamic_local_n is not refused; sentinel builds are not handled.
+- Commit used `SKIP=check-models-do-not-import-tests`: that hook fails on models/tt_dit/tools/diffvae_bench.py:756,
+  a file this task does not touch.
+
+ltx-rt-mac's answer of 06:07 PST (note af5d2fe7af06b47e; supplement, read only:
+/home/smarton/work/ltx-rt-mac/t469/run2502/arithmetic-fixture-supplement.md) asks for more than is built:
+- three identities: off / storage-only / arithmetic, with an off / storage / arithmetic / off replay;
+- the smaller bundle first: SFPU multiply + Float32 packer-L1 add, exp accumulation unchanged; an SFPU add or a
+  changed exp / reduction is a separately named wider contrast. The built denominator (SFPU row sum + fp32 recip) is
+  that wider contrast. The narrow arm needs: in the bracket copy the Float32 sum tile to DST and pack it to a bf16
+  scratch, then the unchanged FPU matmul reduction and recip on it.
+- receipts with the op result: remaining broker terminal receipt, loaded-library hashes and paths, build / staging /
+  toolchain bindings, real-QKV and oracle identities; rows by condition / audio / video, twice per legal geometry.
+Reply sent 06:58 PST: note 94d961144c6bc2b7 (text in tt-project/t1874/note-op-built.txt, 923 bytes).
+Chat was told 06:04 PST: real Q/K/V rows at about 11:00 PST at the earliest.
+
+Exact next step (continuation):
+1. Read the diff `git diff 2b8ceffd62e5..781538504b35` once (kernel part first).
+2. Stage to yyz2-d30u08 (`$W` = /mnt/raid/smarton/fasth3-t1874/w) and build in a NEW folder beside
+   /mnt/raid/smarton/fasth3-t1874/b/a29b7b89691c (keep that one: it is the base for the bit-equal check), recipe in
+   the first sections of this file (nogen.ninja, targets ttnn ttnncpp, nice 19, -j16); change-ledger entry.
+3. Mock compile and the refusal tests with the option on; fix what the kernel compile says.
+4. Add the storage-only identity and the narrow denominator; name the SFPU reduction as the wider contrast.
+5. L1 table (measured, all scratch and aliases), then the short matched job behind an idle broker (fxsend.sh pattern;
+   orders o932 and o933 have the way): q 256 / k 256, k 512 only if it fits, each arm twice, off / storage /
+   arithmetic / off, default bit-equal to base on the anchor, same fp32 oracle, AICLK and load1 beside the rows.
+6. `ROWS flash sdpa accum:` to the chat and to ltx-rt-mac (reply on af5d2fe7af06b47e, at most 960 bytes).
+7. The two second-stage controls (oracle logits at QK, oracle weights at PV), the independent review, `ttp checks
+   --target origin/ltx-rt`.
