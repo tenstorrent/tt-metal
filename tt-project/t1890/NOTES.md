@@ -42,3 +42,26 @@ Run 7369 started 04:59 PST 12-14. no_push: nothing of this goes on ltx-rt. Hand-
   (sp -> dim 0, tp -> dim 1); read before `_sol_attention` frees it; also `constants.tensors["const_or"]` and `["valid_blocks"]`.
 - Identities in meta.json: weights, inputs sha256, tree commit, build key, sha256 of loaded libs (/proc/self/maps), box, AICLK, noise sha.
 - Sending: `FASTH3_HARNESS=$PWD/tt-project/harness tt-project/harness/templates/broker-box/send.sh run yyz2-d30u08 1890 <tag> 570 "<what>" -- bash /mnt/raid/smarton/fasth3-d30u08/t1890/bin/arm1890.sh <arm>` under `ttp detach --step none`.
+
+## State 05:38 PST 12-14 (run 7369, after the 6th compaction)
+- `drive1890.py` and `arm1890.sh` are written and compile (`py_compile`, `bash -n`, `ttp killscan` clean). Not yet run on the box.
+- Checked against the tree at bd5ff4ccf50e: `SolPrepass.mask_reuse` defaults to 1 (the route runs on every sparse
+  call); Flash with 6 forwards and `H3_SOL_DENSE_STEPS=2` runs forwards 1-2 dense, 3-6 sparse by the base rule (no
+  patch like 1882's for 4 forwards needed); the request tuple is `(rung // sp, logical_n, sink_tokens)`.
+- Arms: `t6` = first + last (fl2va_bf16, edge kept index 45), `v6` = first + last + voice (ref2va_bf16, edge kept 47).
+  Env: `H3_SOL_ATTN=1 H3_SOL_TAU=1.25 H3_SOL_DENSE_STEPS=2 H3_SOL_DENSE_LAYERS=2 T1882_EDGE_LAST=2`,
+  `T1890_FORWARD=3 T1890_INTERIOR=2 T1890_EDGE=<45|47>`.
+- Dump folder on the box: `/mnt/raid/smarton/fasth3-d30u08/t1890/out/<arm>/dump/`: `f3-k002-{q,k}.u16.npy` and
+  `f3-k<edge>-{q,k}.u16.npy` (bf16 bit patterns, [1,56,rung,128]), `-sum.f32.npy` (block sums over real rows),
+  `-tail.u16.npy`, `f3-k002-{qbar,kc}.u16.npy` (device centroids), `f3-k002-mask.u8.npy` + `.bits.npy` (the device
+  mask, [8,56,160,1280]), `f3-k002-hostvec-*.npy` / `-const-*.npy`, `layout-*.npy`, `calls.jsonl` (one row per
+  attention call), `meta.json` (identities, hashes, errors), then `DONE` or `INCOMPLETE`.
+- Order o932 (05:33 PST update) is for task 1891 (hang of 33060df8d39f): it touches no cell here; nothing changed for it.
+
+## Exact next step
+1. Stage `/mnt/raid/smarton/fasth3-d30u08/t1890/` (bin/drive1890.py, bin/arm1890.sh by `ttp copy -- rsync`; on the
+   box copy `t1870/bin/drive1842.py` and `t1870/in/hedgehog`; write `DEV.sha256`, `job.env`); ledger entry.
+2. `ssh yyz2-d30u08 bash /mnt/raid/smarton/fasth3-d30u08/t1890/bin/arm1890.sh t6 collect` (import check, no device).
+3. `FASTH3_HARNESS=$PWD/tt-project/harness tt-project/harness/templates/broker-box/send.sh run yyz2-d30u08 1890 t6a 570
+   "<what>" -- bash /mnt/raid/smarton/fasth3-d30u08/t1890/bin/arm1890.sh t6` under `ttp detach --step none`; read
+   `out/t6/dump/meta.json`; then v6; FIRST note; parts B and C on CPU.
