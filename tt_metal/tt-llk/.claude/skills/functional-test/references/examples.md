@@ -310,6 +310,7 @@ its normal operation family remains paired through
 | Need | Functional | Perf | Why |
 |---|---|---|---|
 | Shared sweep and runner | `test_pack_l1_acc.py` | `perf_pack_l1_acc.py` | Functional owns `PACK_L1_ACC_SWEEP`; regression stays separate |
+| Timed per-block reconfig with a functional twin | `test_pack_l1_acc.py::test_pack_l1_acc_reconfig` | `perf_pack_l1_acc.py::test_perf_pack_l1_acc_reconfig` | The kernel issues production's L1-accumulate sequence (0 on the first block, then 1, reset after); functional seeds block 0 with -golden and later blocks with golden, so a missing write, an accumulating block 0 and a correct run all differ |
 | Several named families in one module | `test_eltwise_binary.py` | `perf_eltwise_binary.py` | Shows normalized per-function peers and shared runners |
 | Same-stem modules sharing a helper | `test_pack_tiny_tile_reconfig.py` | `perf_pack_tiny_tile_reconfig.py` | Same-stem sweep ownership with common tiny-tile setup in `helpers/pack_tiny_tile.py` |
 | Functional kernel used by every perf mode | `test_transpose_dest.py` | `perf_transpose_dest.py` | Float and Int32 peers share `_run_transpose_dest` and `transpose_dest_test.cpp`; Int8 haloize regressions remain functional-only |

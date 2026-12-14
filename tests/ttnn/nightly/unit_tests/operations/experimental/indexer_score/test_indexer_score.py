@@ -303,6 +303,33 @@ def _run_and_check(device, heads, dim, sq, t, chunk_start, q_chunk, k_chunk, hea
     assert_indexer_match(out, ref, sq, t, check_neg=True)
 
 
+def test_indexer_score_dsa_gate_sign_patterns(device):
+    """Gate sign patterns per head on the packer-gate path (16 heads resident, QC=2, KC=10 -> two 5-column
+    passes per head): random, all positive, all negative, row-alternating, zero, and a sign flip at the
+    face boundary (rows 0-15 vs 16-31), so each signed-row sum is skipped, packed whole, or row-selected."""
+    heads, dim, sq, t = 16, 128, 128, 640
+    chunk_start = t - sq
+    cfg = ttnn.IndexerScoreProgramConfig(q_chunk_size=64, k_chunk_size=320, head_group_size=0)
+    q, k, w = make_inputs(heads, dim, sq, t)
+    rows = torch.arange(sq)
+    for head in range(heads):
+        magnitude = w[0, 0, :, head].abs()
+        pattern = head % 6
+        if pattern == 1:
+            w[0, 0, :, head] = magnitude
+        elif pattern == 2:
+            w[0, 0, :, head] = -magnitude
+        elif pattern == 3:
+            w[0, 0, :, head] = torch.where(rows % 2 == 0, magnitude, -magnitude)
+        elif pattern == 4:
+            w[0, 0, :, head] = 0
+        elif pattern == 5:
+            w[0, 0, :, head] = torch.where(rows % 32 < 16, magnitude, -magnitude)
+    out = run_dsa(q, k, w, chunk_start, device, program_config=cfg)
+    ref = indexer_score_dsa_ref(q, k, w, chunk_start)
+    assert_indexer_match(out, ref, sq, t, check_neg=True)
+
+
 def test_indexer_score_dsa_compressed_key_ratio4(device):
     """Query positions stay in token units while K/output are compressed rows."""
     heads, dim, sq, t = 8, 128, 64, 64
@@ -1182,7 +1209,7 @@ _MATH_UTIL_CASES = [
         "glm5",
         lambda device: run_indexer_sp7(device, 8),
         lambda: indexer_mm_flops(sp7_valid_tiles(), 8),
-        37.0,
+        39.4,
         "LoFi",
         0.04,
     ),
@@ -1202,7 +1229,7 @@ _MATH_UTIL_CASES = [
         "glm5_tp1",
         lambda device: run_indexer_short(device, 32),
         lambda: indexer_mm_flops(short_valid_tiles(), 32),
-        65.2,
+        66.0,
         "LoFi",
         INDEXER_PERF_MARGIN,
     ),

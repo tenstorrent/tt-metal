@@ -220,10 +220,12 @@
 
 - name: "ttnn quasar yolo ops smoke"
   cmd: >-
+    TT_METAL_CORE_GRID_OVERRIDE_TODEPRECATE="3,2" pytest --timeout 240 -v
+    tests/ttnn/nightly/unit_tests/operations/eltwise/test_unary_interleaved_threads.py &&
     TT_METAL_CORE_GRID_OVERRIDE_TODEPRECATE="3,2" pytest --timeout 600 -v -n 0 -m emulator models/experimental/ops/quasar/tests/yolo_ops/ --ignore=models/experimental/ops/quasar/tests/yolo_ops/test_conv2d.py --ignore=models/experimental/ops/quasar/tests/yolo_ops/test_concat.py
   skus:
     sim_quasar:
-      timeout: 5
+      timeout: 7
   team: ttnn
   budget_type: merge_gate
   owner_id: U084B1CES7M # Borys Bradel

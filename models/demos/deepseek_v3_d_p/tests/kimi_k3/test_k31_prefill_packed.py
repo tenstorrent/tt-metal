@@ -45,6 +45,7 @@ from loguru import logger
 
 import ttnn
 from models.demos.common.prefill.media.stub_keys import stub_media_key
+from models.demos.common.prefill.media.stub_reader import StubEmbeddingReader
 from models.demos.common.prefill.prefill_chunk import (
     INVALID_SLOT,
     MediaRef,
@@ -71,7 +72,6 @@ from models.demos.deepseek_v3_d_p.tests.kimi_k3.synthetic import (
 )
 from models.demos.deepseek_v3_d_p.tests.kimi_k3.test_k3_prefill_multiuser import _PlainK3Runtime, _read_d2h_records
 from models.demos.deepseek_v3_d_p.tt.kda.state_adapter import deallocate_state
-from models.demos.deepseek_v3_d_p.tt.kimi_k3.media_stub_reader import StubEmbeddingReader
 from models.demos.deepseek_v3_d_p.tt.kimi_k3.residual import PlainResidualStream
 from models.demos.deepseek_v3_d_p.tt.kimi_k3.runtime import TtKimiK3Runtime
 from models.demos.deepseek_v3_d_p.tt.moe.init_helpers import mesh_shard_dims
@@ -83,6 +83,7 @@ from models.demos.deepseek_v3_d_p.tt.tt_ccl import per_axis_topology
 from models.demos.deepseek_v3_d_p.tt.tt_prefill_runtime import TtPrefillRuntimeConfig
 from models.demos.deepseek_v3_d_p.utils.kv_cache_utils import MlaKvCacheFormat
 from models.demos.deepseek_v3_d_p.utils.test_utils import gather_cache_natural
+from models.experimental.kimi_k3_moonvit_v2.service import format as media_format
 from tt_py_test_utils_common.utils_for_testing import comp_pcc
 
 # Layers 0-7: KDA 0-2 and 4-6, DSA 3 and 7 (two DSA layers, so the index cache has two layer slots per user).
@@ -637,7 +638,7 @@ def _traced_matches_eager(mesh_device, device_params, schedule, num_layers, mode
     forward_chunks = len(forwards[0])
     num_users = len(lengths)
     num_slots = (3 if media else 2) * num_users
-    reader = StubEmbeddingReader(hf_config().hidden_size) if media else None
+    reader = StubEmbeddingReader(media_format, hf_config().hidden_size) if media else None
 
     def refs_of(chunks, user_of):
         return {"media_refs": _media_refs(chunks, images, user_of)} if media else {}
