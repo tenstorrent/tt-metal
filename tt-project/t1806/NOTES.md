@@ -38,3 +38,20 @@ State at 17:42 PST, 2026-12-13 (hand-off `waiting` of run 7118).
    9 proof figure off). A pull may be rerun only before 20:15 PST. A venv that does not run is fixed inside our
    folder on c21u08 only, with no package download onto the box. Rerun `chain1806.sh <new run dir>` after copying
    sums-c31.txt there and writing `0` to its pull1806b.rc once the relay is whole.
+
+## Final state, 18:25 PST 2026-12-13 (run 7131): done
+- Copy: sha256 of the relay and of yyz2-c21u08 equal the source list (20651 files each; chain1806.log 17:55 and 18:14 PST).
+  Sizes on yyz2-c21u08 (MB): venv 1573, dl-ecapa 86, dl-whisper 1460, scripts 1, set 22. The relay on blx04 is removed.
+- The chain's proof failed first (exit 8): the measure's ECAPA load reads its four checkpoints through the Hugging Face
+  cache (dl-ecapa/hyperparams.yaml has pretrained_path speechbrain/spkrec-ecapa-voxceleb). On yyz2-c31u02 that is the
+  login's ~/.cache/huggingface (snapshot 0f99f2d0ebe8…), which is outside the copied folder. Its four files have the
+  same sha256 as dl-ecapa's own.
+- Fix, in our folder only and with no download (`fix1806.sh`): /mnt/raid/smarton/fasth3-t1735/hf-home holds the same
+  cache entry as links to dl-ecapa's files; the run line sets HF_HOME to it.
+- Proof on yyz2-c21u08: ec-manfl-10-f2r2-2p-va-s42 sA 0.7694, record 0.7694 (diff 0.0000); 34 s with the model
+  load, host load 36-40 of 64 (runs/7131/fix1806.log, measures-proof.jsonl).
+- Path reply to the serving project's note d29da41849af1b4f: 42682abd72788e14 (18:22 PST). First reply: 9662a98e6326a4d6.
+- Ledger entry #10112 on yyz2-c21u08 covers the folder (hf-home and proof-t1806 are inside it).
+- Run line: cd $W && HF_HOME=$R/hf-home HF_HUB_OFFLINE=1 OMP_NUM_THREADS=8 nice -n 19 $R/venv/bin/python -I
+  $R/scripts/measure1735.py clips $R/set $R/dl-ecapa $R/dl-whisper $W <label dir> $W/measures.jsonl
+  (R=/mnt/raid/smarton/fasth3-t1735; under `ttp lock --cpu yyz2-c21u08`).
