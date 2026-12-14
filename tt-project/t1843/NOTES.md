@@ -29,7 +29,11 @@ manifest lists 8 `.pyc` files. I did not look for 80 minutes (the session sat in
 (`grep -v __pycache__` in the check), relaunched 22:43 PST. Corrected due times posted: bf16 first signal
 about 23:55 PST, per-block compare about 00:45 PST (latest 01:00 PST).
 
-## Next steps (in order)
+## Next steps
+
+Start with step 3 (the device job) at once: it needs nothing from the CPU runs (forward 1 starts from the
+staged noise, forward 2 from `ref-text-s42-fp32/forward01.pt`). Steps 1-2 as soon as their files exist
+(forward 2 of both CPU runs about 23:50 PST to 00:05 PST).
 
 1. On the box, after bf16 `forward01.pt` exists:
    `cd /mnt/raid/smarton/fasth3-t1843 && nice -n 19 venv/bin/python -I bin1843/cmpref1843.py ref-text-s42-fp32 ref-text-s42-bf16`
