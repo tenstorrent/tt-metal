@@ -16,8 +16,8 @@ namespace handshake {
  * Fabric-specific handshake functions with termination signal support.
  * These extend the base EDM handshake with the ability to exit early
  * when the host requests immediate termination, enabling graceful
- * recovery during fabric init/teardown. `abort` ends the wait early too (an inter-domain connect given up), and the
- * sends' waits for the TX queue.
+ * recovery during fabric init/teardown. Outside Wormhole, `abort` can interrupt both
+ * the handshake wait and waits for a busy TX queue.
  */
 
 template <bool RISC_CPU_DATA_CACHE_ENABLED, typename Abort = NeverAbort>

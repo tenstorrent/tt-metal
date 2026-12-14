@@ -49,8 +49,7 @@
 #endif
 #define ETH_RXQ_REGS_SIZE 0x1000
 #ifdef ARCH_BLACKHOLE
-// Read-only. An upper bound, in 96-byte units, on what this RX queue has received and not yet committed to L1. The
-// Wormhole documentation gives no offset for it.
+// Read-only upper bound on outstanding RX writes to L1, in 96-byte units.
 #define ETH_RXQ_OUTSTANDING_WR_CNT 0x50
 #endif
 

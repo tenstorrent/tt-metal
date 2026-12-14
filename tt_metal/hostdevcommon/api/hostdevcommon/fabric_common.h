@@ -1155,9 +1155,7 @@ using ::InterDomainCommand;
 using ::InterDomainRouterControl;
 using ::InterDomainState;
 
-// A host request, as InterDomainRouterControl::command holds it: bits 7..0 the InterDomainCommand, bits 31..8 a request
-// number. The host makes a request by one 4-byte store of a word whose number is one above the number of the word it
-// replaces.
+// The low 8 bits encode the command. Each host request increments the upper 24 bits modulo 2^24.
 constexpr InterDomainCommand inter_domain_command_of(std::uint32_t request) {
     return static_cast<InterDomainCommand>(request & 0xFFu);
 }

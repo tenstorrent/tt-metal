@@ -95,8 +95,7 @@ void set_split(const InterDomainPort& port, bool enabled) {
         port.eth_chan);
 }
 
-// A request for `command` over the router's request word `replaced` (only the host writes it, so any read of the block
-// gives it): one 4-byte store of a word numbered one above it. Returns the word.
+// Writes and flushes the next request word and returns it. The caller must serialize updates to this port.
 uint32_t send_command(const InterDomainPort& port, uint32_t replaced, InterDomainCommand command) {
     const uint32_t request = next_inter_domain_request(replaced, command);
     write_words(port, control_offset(port, ControlBlock::Field::command), {request});
@@ -121,9 +120,8 @@ std::optional<InterDomainRouterControl> wait_for(const InterDomainPort& port, Cl
     }
 }
 
-// Whether `request` was finished, and with `in_drain` the router rests in DRAIN, by `deadline`. A block read is not
-// atomic: one that shows the request finished can hold a state sampled before the router stored its final one, so a
-// caller that decides by the state reads the block again once this returns.
+// Polls for the matching acknowledgment and, when requested, DRAIN. Returns false if a poll fails after
+// `deadline`. A single read can sample state before acknowledgment, so reread the block to decide the outcome.
 bool wait_finished(const InterDomainPort& port, uint32_t request, Clock::time_point deadline, bool in_drain) {
     return wait_for(
                port,
@@ -181,8 +179,7 @@ uint32_t layout_fingerprint(const InterDomainPort& port) {
     return h;
 }
 
-// A drain-marker wave: marker_target 0 is none; it is confirmed when marker_count reaches the target. Throws on a count
-// above its target, which no wave produces.
+// A zero target disables the wave. Otherwise a count below target is pending and a count above target throws.
 bool wave_pending(const InterDomainPort& port, const InterDomainRouterControl& c) {
     TT_FATAL(
         c.marker_target == 0 || c.marker_count <= c.marker_target,
@@ -194,7 +191,7 @@ bool wave_pending(const InterDomainPort& port, const InterDomainRouterControl& c
     return c.marker_target != 0 && c.marker_count < c.marker_target;
 }
 
-// A confirmed wave whose drop counters no longer read as recorded: a sender had not stopped.
+// Whether either drop count differs from the values recorded for a completed wave.
 bool drops_moved_since_confirmed(const InterDomainPort& port, const InterDomainRouterControl& c) {
     return c.marker_target != 0 && !wave_pending(port, c) &&
            (c.sender_drained_packets != c.confirmed_sender_drained_packets ||
@@ -374,7 +371,7 @@ void disconnect_inter_domain(const InterDomainPort& port, std::chrono::milliseco
         "inter-domain: {} eth channel {} has no connectable router (its link is down or it has none)",
         port.node,
         port.eth_chan);
-    // nothing more splits onto it: what already did is sent, or dropped and counted once the router is in DRAIN
+    // Disable new splits before checking DRAIN, even when no disconnect request is needed.
     set_split(port, false);
     const auto c = get_inter_domain_control(port);
     if (drained(c)) {
@@ -400,10 +397,8 @@ std::vector<InterDomainPort> force_disconnect_inter_domain_peer(
     const tt::tt_metal::distributed::MeshDevice& mesh_device,
     uint32_t peer_domain_id,
     std::chrono::milliseconds timeout) {
-    // The exit chip's count is the host's, set before any marker can land: its service sends no marker, and a host
-    // write is not an atomic increment. Nothing here posts the other chips' markers, so a domain of more than one chip
-    // is confirmed only when something else counts them, and otherwise ends in the timeout below. A router's wave is
-    // written before it is forced, so every router forced has one.
+    // Seed each wave with the exit chip's count before forcing the router. The host replaces the entire counter
+    // line, so other chips must contribute only after initialization. This call waits for those counts.
     const auto target = static_cast<uint32_t>(mesh_device.num_devices());
     std::vector<InterDomainPort> wave;
     for (const auto& port : get_inter_domain_ports(mesh_device)) {

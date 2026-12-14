@@ -37,7 +37,7 @@ constexpr bool is_receive_relay_channel() {
     return runs_receive_relay && RX == ReceiverChannel<kReceiveRelayKey>::rx;
 }
 
-// Passes until the DRAINED sync is requested and one pass after it: what arrived before the request is counted.
+// Count and discard arrivals on non-relay channels through one final pass after observing DRAINED.
 FORCE_INLINE void drain() {
     bool requested;
     do {
@@ -93,9 +93,8 @@ static_assert(
     !is_inter_domain_router || !is_teardown_master || is_sender_role,
     "the inter-domain life cycle's ERISC drains the forwarding channels");
 
-// A forwarding channel's held packets, dropped unread: its free-slots register raised back to its slot count, the
-// upstream router credited, the next slot to send from moved past them, and the count added to sender_drained_packets.
-// One copy for every channel.
+// Drop the packets observed on one forwarding channel. Advance the slot cursor, return local slots, credit
+// the upstream router if present and add the number dropped to sender_drained_packets.
 __attribute__((noinline, cold)) void drop_held_packets(
     uint32_t free_slots_stream,
     uint32_t num_slots,
@@ -140,10 +139,9 @@ FORCE_INLINE void drop_forwarded_packets() {
     });
 }
 
-// DRAIN: the forwarding channels are dropped on every pass, before the command word is read, so no packet held when
-// CONNECT is read is sent into the connection. A pending request other than CONNECT is finished where it is read: the
-// router is already where it asks it to be. Returns the pending CONNECT request word, in state CONNECT, or 0 on
-// termination.
+// Scan forwarding channels before each request check. Packets arriving after their channel's scan can remain
+// queued through CONNECT. Acknowledge other requests in DRAIN. Return the pending CONNECT word after entering
+// CONNECT, or zero on termination.
 FORCE_INLINE uint32_t drain() {
     auto* c = inter_domain_control();
     set_inter_domain_state(InterDomainState::DRAIN);
@@ -177,8 +175,7 @@ constexpr uint32_t most_slots_to_send = [] {
     return most;
 }();
 
-// Every write the RX queue paired with the peer's TX queue `txq` has accepted is committed to L1. TX queue N reaches
-// the peer's RX queue N (tt-isa-documentation BlackholeA0/EthernetTile/EthernetTxRx.md).
+// Check for zero outstanding writes on the local RX queue with the same index as the peer's TX queue.
 FORCE_INLINE bool rx_queue_committed(uint32_t txq) {
 #ifdef ARCH_BLACKHOLE
     return eth_rxq_reg_read(txq, ETH_RXQ_OUTSTANDING_WR_CNT) == 0;
@@ -201,16 +198,12 @@ FORCE_INLINE bool wait_until(Done done, Aborted aborted) {
     return true;
 }
 
-// A flag word (InterDomainRouterControl::peer_flag): `echo` in bits 15..0, `own` in bits 31..16, each attempt number
-// mapped into 1..65535, so a flag word is never 0. A stale flag is taken for current only if it is a multiple of 65535
-// attempts old.
+// Bits 15..0 encode the echoed attempt and bits 31..16 encode the local attempt. Each half is nonzero.
+// Two attempt pairs produce the same flag when both corresponding values match modulo 65535.
 FORCE_INLINE uint32_t flag_word(uint32_t echo, uint32_t own) { return (echo % 65535 + 1) | ((own % 65535 + 1) << 16); }
 
-// This end's flag, carrying the peer's attempt number `peer_attempt` and this end's `attempt`, on the receiver's
-// queue, which carried every credit frame of its last session; then the peer's flag carrying the same two numbers the
-// other way round, and every write the RX queue paired with the peer's receiver queue has accepted committed to L1, the
-// peer's last credit frames among them. False when `aborted` ends the send or the wait. The receiver ERISC sends
-// nothing during connect, so this is the receiver queue's only writer.
+// Send the attempt pair on the credit queue. Accept the reversed pair only if it matches both before and after
+// the RX queue reports zero outstanding writes. Cancellation can return false even after the local flag was sent.
 template <typename Aborted>
 FORCE_INLINE bool exchange_flags(uint32_t peer_attempt, uint32_t attempt, Aborted aborted) {
     auto* c = inter_domain_control();
@@ -224,8 +217,6 @@ FORCE_INLINE bool exchange_flags(uint32_t peer_attempt, uint32_t attempt, Aborte
                PACKET_WORD_SIZE_BYTES,
                aborted) &&
            wait_until(
-               // the register is read only once the flag is seen; the word is read again after it reads 0, when every
-               // unit the queue had accepted is in L1
                [flag_landed] { return flag_landed() && rx_queue_committed(receiver_txq_id) && flag_landed(); },
                aborted);
 }
@@ -233,16 +224,14 @@ FORCE_INLINE bool exchange_flags(uint32_t peer_attempt, uint32_t attempt, Aborte
 // The attempt at the CONNECT request `request` is given up when the host makes a newer request, or on termination.
 FORCE_INLINE bool abandoned(uint32_t request) { return terminating() || inter_domain_request() != request; }
 
-// The attempt's number, new for every attempt until relaunch; 0 once per 2^32 attempts (flag_word maps it into
-// 1..65535).
+// One plus the number of completed attempts, modulo 2^32. A peer treats a wrapped zero as a failed handshake.
 FORCE_INLINE uint32_t attempt_number() {
     auto* c = inter_domain_control();
     return c->connects + c->connect_failures + 1;
 }
 
-// A connect attempt's first half, in state CONNECT, before the DRAINED sync: the peer parameters checked, the
-// handshake, and the RX queue paired with the peer's sender queue quiet. Returns the peer's attempt number, or 0 when
-// the attempt failed or was given up (abandoned) at any wait.
+// Validate the peer parameters and complete the handshake while the receiver drains. Return the peer's attempt
+// number after the sender queue's corresponding RX queue reports no outstanding writes, or zero on failure.
 __attribute__((noinline, cold)) uint32_t meet_peer(uint32_t request) {
     using namespace erisc::datamover::handshake;
     auto* c = inter_domain_control();
@@ -277,31 +266,28 @@ __attribute__((noinline, cold)) uint32_t meet_peer(uint32_t request) {
             DEFAULT_HANDSHAKE_CONTEXT_SWITCH_TIMEOUT,
             aborted);
     }
-    // a handshake given up as the peer's frame landed leaves MAGIC here and none at the peer
+    // The peer's frame can arrive during cancellation, so a local magic value alone cannot establish success.
     if (info->local_value != MAGIC_HANDSHAKE_VALUE || aborted()) {
         return 0;
     }
     telemetry_block()->static_info.neighbor_mesh_id = info->neighbor_mesh_id;
     telemetry_block()->static_info.neighbor_device_id = info->neighbor_device_id;
-    // the peer's earlier sender-queue writes, its marker among them, can commit after its handshake frame
+    // Wait for outstanding sender-queue writes, including any old disconnect marker, before clearing peer_marker.
     if (!wait_until([] { return rx_queue_committed(sender_txq_id); }, aborted)) {
         return 0;
     }
     return info->padding[0];
 }
 
-// A connect attempt's second half, after the DRAINED sync (the receiver ERISC's last drain pass counted what the peer
-// sent before its handshake frame): the flags, given up (abandoned) until this end's flag is sent and after it only
-// while the peer's flag has not landed. An older flag frame still being re-sent can carry this attempt's flag word
-// before the send. `peer_attempt` 0: the first half failed. Ends in SERVICE_TRAFFIC (true) or
-// DRAIN (false), with `request` finished.
+// After DRAINED, a nonzero peer attempt allows the flag exchange. Acknowledge `request` after publishing
+// SERVICE_TRAFFIC on local success (true) or DRAIN on failure (false). The peer can still abort its own wait.
 __attribute__((noinline, cold)) bool connect(uint32_t request, uint32_t peer_attempt) {
     auto* c = inter_domain_control();
     const auto aborted = [request] { return abandoned(request); };
     c->peer_marker = 0;
     const bool connected = peer_attempt != 0 && !aborted() && exchange_flags(peer_attempt, attempt_number(), aborted);
     if (connected) {
-        // the peer's last credit frames are in L1 (exchange_flags), and its next ones follow this end's packets
+        // Clear the local credit counters after checking the peer flag on the credit queue.
         zero_credit_counters(to_sender_remote_ack_counters_base_address);
         zero_credit_counters(to_sender_remote_completion_counters_base_address);
         c->connects++;
@@ -327,8 +313,8 @@ FORCE_INLINE bool forced(uint32_t request) {
            inter_domain_request_pending(request, inter_domain_control()->command_ack);
 }
 
-// DISCONNECT and WAIT_PEER_MARKER: the marker is sent when the request word read on entry is DISCONNECT, and the
-// wait ends on the peer's marker, a pending FORCE_DISCONNECT or termination. Finishes the request word last read.
+// For DISCONNECT, attempt to send a marker and wait for a nonzero peer marker, a pending FORCE_DISCONNECT
+// or termination. Acknowledge the request captured on entry or updated by the wait.
 __attribute__((noinline, cold)) void exchange_markers() {
     auto* c = inter_domain_control();
     uint32_t request = inter_domain_request();

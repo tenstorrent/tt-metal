@@ -37,8 +37,8 @@ public:
     // Issue resume (RUN) command to all routers
     void resume_routers() const;
 
-    // Writes `router_command` to the command word of the router on `channel_id` of `fabric_node_id`, any router
-    // including an inter-domain one. Does not wait: read_router_state shows when the router has taken it.
+    // Writes the router command without waiting for a state change. read_router_state samples the current state
+    // and cannot distinguish repeated commands with the same result.
     void issue_command_to_router(
         const FabricNodeId& fabric_node_id, chan_id_t channel_id, RouterCommand router_command) const;
 

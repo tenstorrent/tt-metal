@@ -553,10 +553,8 @@ FORCE_INLINE uint32_t channels_with_packets(uint32_t* connection_semaphores = nu
     return channels_holding_packets<MASK>(registers);
 }
 
-// The credits a remote counter reports beyond the `taken` already credited, of the `sent` packets (all counts of one
-// sender channel, mod 2^32). The counters are absolute and rise within a session. On an inter-domain router a count
-// more than `sent - taken` beyond `taken` is from a stale frame and gives no credit: the difference would corrupt
-// RemoteProgress. Other routers' peers do not reset under them.
+// Return the increase since `taken` modulo 2^32. Inter-domain routers reject increases larger than the
+// outstanding packet count. A stale count within that range is indistinguishable from a valid update.
 FORCE_INLINE uint32_t credits_since(uint32_t reported, uint32_t taken, uint32_t sent) {
     const uint32_t n = reported - taken;
     if constexpr (is_inter_domain_router) {

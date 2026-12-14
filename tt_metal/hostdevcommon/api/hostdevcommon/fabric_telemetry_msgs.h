@@ -131,24 +131,22 @@ struct InterDomainRouterControl {
     uint32_t peer_marker;
     uint32_t padding1[3];
     uint32_t marker[4];
-    // A drain-marker wave, in a line of its own: written by the host and by marker completions over the NoC, never by
-    // the router's core, whose write-through L1 cache could otherwise overwrite a NoC increment. marker_target 0: no
-    // wave. The wave is confirmed when marker_count equals a nonzero marker_target; the host then records both drop
-    // counters beside it.
+    // The host initializes this line with one count for the exit chip. A zero target disables the wave.
+    // When marker_count reaches a nonzero target, the host records both drop counts here. Keep the router's
+    // own writes on separate lines so they cannot overwrite a marker increment.
     uint32_t marker_count;
     uint32_t marker_target;
     uint32_t confirmed_sender_drained_packets;
     uint32_t confirmed_drained_packets;
-    uint32_t marker_payload[4];  // where a marker's 16 bytes land; never read
-    // The peer's connect flag, in a line of its own: written only by the peer over the link (the line of its marker).
+    uint32_t marker_payload[4];  // Reserved for a 16-byte marker payload.
+    // The peer writes its marker line here. The local sender clears peer_flag before the handshake.
     uint32_t peer_flag_reserved;  // the peer's marker[0], whatever it holds when its flag is sent; never read
-    // Bits 15..0: this end's attempt number as the peer read it from the handshake; bits 31..16: the peer's own; each
-    // in 1..65535. 0: no flag (cleared by the sender ERISC before the handshake).
+    // Bits 15..0 encode the echoed local attempt and bits 31..16 the peer's attempt. Each half holds
+    // (attempt % 65535) + 1. A zero word means no flag.
     uint32_t peer_flag;
     uint32_t padding2[2];
-    // a router owning a plane with a same-side aux router (scenario 3): nonzero while it splits onto the aux router,
-    // which the host sets when the aux router connects and clears before it disconnects. In a line of its own: written
-    // only by the host.
+    // The host sets this word on the owner to enable splitting onto a same-side auxiliary router.
+    // It clears the word before disconnecting that router. Keep it on a separate line.
     uint32_t split_enabled;
     uint32_t padding3[3];
 };

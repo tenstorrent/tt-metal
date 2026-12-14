@@ -9,9 +9,9 @@
 #     its scatter check needs bandwidth telemetry (it skips without, and the full set overflows the router binary):
 #     TT_METAL_FABRIC_TELEMETRY="chips=all;eth=all;erisc=all;stats=BANDWIDTH".
 #     One domain on fewer planes: MGD_1=tests/tt_metal/tt_fabric/inter_domain/p300_3_link_mesh_graph_descriptor.textproto
-# TEST=Cleanup<Case> runs test_inter_domain_cleanup.cpp, one mesh per domain; TT_INTER_DOMAIN_FAILED_ID names the
-# domain that hangs (default 2).
-# Fails unless each domain's log shows at least one test run, an OK line for every test run, and no test skipped.
+# Select a test by name, e.g. TEST=CleanupIdle. Cleanup tests require one process per domain.
+# TT_INTER_DOMAIN_FAILED_ID selects the simulated failed domain (default 2).
+# Each log must contain at least one RUN line, as many OK lines as RUN lines, and no SKIPPED lines.
 set -u
 : "${TT_METAL_HOME:?}"
 A=$1

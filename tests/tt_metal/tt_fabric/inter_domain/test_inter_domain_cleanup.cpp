@@ -40,11 +40,9 @@
 #include "tt_metal/fabric/fabric_context.hpp"
 #include "tests/tt_metal/tt_fabric/common/fabric_command_interface.hpp"
 
-// Cleanup towards a failed peer domain: two processes, one domain each, launched by run_inter_domain_sanity.sh with
-// TEST=Cleanup<Case>. The test plays both hosts: it decides when the peer has failed, carries the news between the
-// processes through files in TT_INTER_DOMAIN_DIR, hangs the failed domain by parking its inter-domain routers with
-// the router command PAUSE, and writes a router's marker counter where no service sends the markers.
-// TT_INTER_DOMAIN_FAILED_ID names the failed domain, the higher of the two by default.
+// Two processes coordinate through files in TT_INTER_DOMAIN_DIR, one per domain. Tests can simulate a hung
+// peer by pausing its routers and simulate marker completion by writing the target count directly.
+// TT_INTER_DOMAIN_FAILED_ID selects the failed domain and defaults to the higher domain ID.
 namespace tt::tt_fabric::inter_domain_cleanup_test {
 namespace {
 
@@ -108,8 +106,7 @@ public:
 
     bool is_failed() const { return id == failed; }
 
-    // Domain `domain`'s file for `what`, named per test: the tests of one gtest run share the directory, and a file
-    // never goes away.
+    // Include the test name because rendezvous files persist across tests in the same run.
     fs::path file(uint32_t domain, const std::string& what) const {
         return dir / fmt::format("d{}.{}.{}", domain, test, what);
     }
@@ -199,7 +196,7 @@ public:
         }
     }
 
-    // A sender still blocked would hang the close, so the process ends with the failures already reported.
+    // Exit with failure if the queue is still busy, since closing the mesh can block on pending work.
     void close() {
         if (finish.valid() && finish.wait_for(std::chrono::seconds(0)) != std::future_status::ready) {
             log_error(tt::LogTest, "domain {}: enqueued work never finished; exiting without closing the device", id);
@@ -212,7 +209,7 @@ public:
         SetFabricConfig(FabricConfig::DISABLED);
     }
 
-    // The peer's end of `port`'s cable, if the peer has a router there.
+    // The peer's matching live port for local index `i`, or nullopt if no record matches.
     std::optional<PortRecord> peer_end(size_t i) const {
         for (const auto& q : theirs) {
             if (q.asic == mine[i].peer_asic && q.chan == mine[i].peer_chan) {
@@ -222,8 +219,8 @@ public:
         return std::nullopt;
     }
 
-    // One cable per pair of chips, the lowest channel of the lower domain, as test_inter_domain.cpp picks; both
-    // processes list them in the same order, so each connect finds its peer's.
+    // Choose the lowest channel on the lower domain for each chip pair. Both processes sort by the same chip
+    // pairs so that each blocking connect meets its peer.
     std::vector<size_t> cables() const {
         std::map<std::pair<uint64_t, uint64_t>, std::pair<uint32_t, size_t>> best;
         const bool lower = id < peer;
@@ -259,7 +256,7 @@ public:
         return tt_cxy_pair(chip, MetalContext::instance().get_cluster().get_virtual_eth_core_from_channel(chip, port.eth_chan));
     }
 
-    // M-hang: parks both ERISCs of each router in `cables`, or lets them run again.
+    // Issue PAUSE or RUN to each selected router and wait for the corresponding router state.
     void set_routers(const std::vector<size_t>& cables, RouterCommand command) const {
         FabricCommandInterface routers(MetalContext::instance().get_control_plane());
         for (size_t i : cables) {
@@ -290,8 +287,7 @@ public:
         cluster.l1_barrier(core.chip, {CoreCoord(core.x, core.y)});
     }
 
-    // A request for `command` written as the host calls write it, numbered one above the router's request word, and not
-    // waited on. Returns the request word.
+    // Publish the next numbered request for `command` and return its word without waiting for acknowledgment.
     uint32_t request(const InterDomainPort& port, InterDomainCommand command) const {
         const uint32_t word = next_inter_domain_request(get_inter_domain_control(port).command, command);
         write_control(port, offsetof(InterDomainRouterControl, command), word);
@@ -315,7 +311,7 @@ public:
         }
     }
 
-    // M-marker: once a router has a target, completes its wave by writing the counter, `delay` after the call starts.
+    // After `delay`, poll for up to `within` and set the first pending wave's count to its target.
     void supply_markers(
         const InterDomainPort& port, std::chrono::milliseconds within, std::chrono::milliseconds delay) const {
         std::this_thread::sleep_for(delay);
@@ -330,9 +326,8 @@ public:
         }
     }
 
-    // The completion counters the peer feeds `port`'s sender ERISC: every word of the array written with `value` when
-    // it is given, then the counts read back, one per sender channel. The array is padded past them, and the router
-    // never touches the padding.
+    // If `value` is set, fill the entire completion counter block, including padding. Return the readings for
+    // the configured sender channels only.
     std::vector<uint32_t> peer_fed_completions(const InterDomainPort& port, std::optional<uint32_t> value) const {
         const auto& config = MetalContext::instance()
                                  .get_control_plane()
@@ -359,8 +354,8 @@ public:
         return words;
     }
 
-    // The cleanup call, with the markers supplied on a domain of more than one chip, where no service sends them.
-    // `marker_delay` holds the markers back until the call is waiting on a wave an earlier call left pending.
+    // Run peer cleanup and join any marker threads before returning or rethrowing. On multi-chip meshes,
+    // `mock_markers` starts one thread per live port. Each waits `marker_delay` before polling for a wave.
     std::vector<InterDomainPort> cleanup(
         uint32_t failed_peer,
         bool mock_markers = true,
@@ -389,11 +384,9 @@ public:
         return out;
     }
 
-    // Starts one sender on every chip of this domain but the exit chip, each through its VC0 routers to the exit
-    // chip and out the cable, so every packet passes a forwarding channel of the cable's router. The exit chip sends
-    // nothing: the router's own worker channel is not drained. With `from_exit_chip`, the exit chip alone sends,
-    // through that worker channel. Each sends kPacketsPerSender packets to the peer's first chip, into the slot of its
-    // chip's index, tagged with `batch`. Not waited on. Returns the packets started.
+    // By default every chip except the exit chip sends through a forwarding channel. With `from_exit_chip`,
+    // only the exit chip sends, through its worker channel. Each sender targets its own slot on the first peer
+    // chip. Return the total packet count without waiting for completion.
     uint32_t start_senders(size_t cable, uint32_t batch, bool from_exit_chip = false) {
         const auto& control_plane = MetalContext::instance().get_control_plane();
         const auto& port = ports[cable];
@@ -489,7 +482,7 @@ public:
         tt::tt_metal::detail::WriteToDeviceL1(device_of.at(rx.asic), kRxCore, rx.addr, zeros);
     }
 
-    // Packets landed once delivery has stopped changing.
+    // Return the count of intact packets after five consecutive polls with no change in the count.
     uint32_t landed_when_still(const std::vector<uint64_t>& from, uint32_t batch) const {
         uint32_t n = landed(from, batch);
         for (int still = 0; still < 5;) {
@@ -502,7 +495,7 @@ public:
     }
 };
 
-// Starts the domain this process plays, or skips without a peer process.
+// Build the domain configuration, or return nullopt if a domain ID or rendezvous directory is missing.
 std::optional<Domain> start() {
     const auto id = env_u32("TT_INTER_DOMAIN_ID");
     const auto peer = env_u32("TT_INTER_DOMAIN_PEER_ID");
@@ -562,7 +555,7 @@ std::set<std::pair<FabricNodeId, chan_id_t>> keys(const Domain& d, const std::ve
     return out;
 }
 
-// Every router in `cables` rests in DRAIN with its wave confirmed over every chip of the domain.
+// Expect DRAIN, one count per chip and recorded drop counts matching both live counters.
 void expect_confirmed(const Domain& d, const std::vector<size_t>& cables) {
     for (size_t i : cables) {
         const auto c = get_inter_domain_control(d.ports[i]);
@@ -575,11 +568,9 @@ void expect_confirmed(const Domain& d, const std::vector<size_t>& cables) {
     }
 }
 
-// The healthy domain sends to the failed one, which hangs under back-pressure; the healthy domain cleans up. The
-// failed domain then resumes and cleans up too, so every packet either landed or was dropped and counted. A repeated
-// cleanup finds nothing. Packets sent after the confirmation move the drop counter: the connect call refuses the
-// router and a new cleanup confirms it again. Both domains then reconnect under the same ids and traffic flows.
-// TT_INTER_DOMAIN_FAILED_ID swaps the roles. Needs a chip besides the exit chip in the healthy domain.
+// A paused receiver stalls forwarded sends. Cleanup must release the senders and account for every packet
+// as delivered or dropped. Late drops invalidate the confirmation and require another cleanup before reconnect.
+// The healthy domain needs a sender outside the exit chip.
 TEST(InterDomain, CleanupAfterReceiverHang) {
     START_OR_SKIP(d);
     const size_t healthy_chips = d.is_failed() ? d.peer_rx.size() : d.my_rx.size();
@@ -609,7 +600,6 @@ TEST(InterDomain, CleanupAfterReceiverHang) {
         const uint32_t peer_slots = d.peer_end(cable)->md.vc2_receiver_channel_slots;
         log_info(tt::LogTest, "domain {}: {} packets started, peer VC2 channel {} slots", d.id, sent, peer_slots);
         ASSERT_GT(sent, 2 * peer_slots) << "too few packets to fill both ends of the cable";
-        // M-detect: the sends stop completing.
         EXPECT_FALSE(d.finished_within(kSettle)) << "nothing stalled: the peer still consumes";
         const auto before = get_inter_domain_control(d.ports[cable]);
         EXPECT_EQ(before.state, InterDomainState::SERVICE_TRAFFIC);
@@ -618,7 +608,7 @@ TEST(InterDomain, CleanupAfterReceiverHang) {
         expect_confirmed(d, cables);
         EXPECT_TRUE(d.finished_within(kFinishDeadline)) << "the senders' work never finished after the cleanup";
 
-        // Nothing landed while the peer was parked; what its VC2 channel holds is lost to this side, uncounted.
+        // Packets already sent to the peer can occupy its VC2 slots without contributing to local drops.
         const uint32_t dropped = get_inter_domain_control(d.ports[cable]).sender_drained_packets -
                                  before.sender_drained_packets;
         EXPECT_LE(dropped, sent);
@@ -626,8 +616,7 @@ TEST(InterDomain, CleanupAfterReceiverHang) {
     }
     d.step("cleaned");
 
-    // The failed domain's host was alive after all: it lets its routers run, which deliver what their VC2 channels
-    // hold, and cleans up its side.
+    // Count packets delivered after the peer resumes and before it cleans up.
     uint32_t landed = 0;
     if (d.is_failed()) {
         d.set_routers(cables, RouterCommand::RUN);
@@ -643,7 +632,6 @@ TEST(InterDomain, CleanupAfterReceiverHang) {
         EXPECT_EQ(landed + c.sender_drained_packets, sent)
             << "landed " << landed << ", dropped " << c.sender_drained_packets;
 
-        // A repeated call finds nothing to do and changes nothing.
         std::vector<InterDomainRouterControl> was;
         for (const auto& port : d.ports) {
             was.push_back(get_inter_domain_control(port));
@@ -653,7 +641,6 @@ TEST(InterDomain, CleanupAfterReceiverHang) {
             EXPECT_TRUE(same_block(was[i], get_inter_domain_control(d.ports[i]))) << d.ports[i].node;
         }
 
-        // Traffic after the confirmation is dropped and counted; the connect call then refuses the router.
         const uint32_t late = d.start_senders(cable, 1);
         EXPECT_TRUE(d.finished_within(kFinishDeadline)) << "senders into a router in DRAIN never finished";
         const auto moved = get_inter_domain_control(d.ports[cable]);
@@ -664,13 +651,11 @@ TEST(InterDomain, CleanupAfterReceiverHang) {
             HasSubstr("dropped packets after its drain was confirmed"));
         EXPECT_TRUE(same_block(moved, get_inter_domain_control(d.ports[cable]))) << "a refused connect changed it";
 
-        // A new cleanup gives the moved router a new wave.
         EXPECT_EQ(keys(d.cleanup(d.peer)), keys(d, {cable}));
         expect_confirmed(d, cables);
     }
     d.step("reconfirmed");
 
-    // Both reconnect under the same ids; every packet sent now lands.
     d.clear_rx();
     d.step("cleared");
     d.connect_all(cables);
@@ -697,12 +682,8 @@ TEST(InterDomain, CleanupAfterReceiverHang) {
     d.close();
 }
 
-// A count from an earlier session left in a sender's peer-fed completion counters when it connects, as a peer's late
-// credit frame leaves it: the connect replaces it with the peer's zeroed counts. Both domains clean up from idle, the
-// healthy domain's host writes the count while its router rests in DRAIN, and both reconnect. The failed domain parks
-// its routers before the healthy one sends, so any credit taken from the stale count sends past the peer's VC2 slots
-// and overwrites packets not yet delivered. Every packet lands. Needs a chip besides the exit chip in the healthy
-// domain.
+// Reconnect must clear stale completion counts in the local sender before traffic starts. With the peer
+// paused, excess credits could let the sender overwrite undelivered packets in the peer's VC2 slots.
 TEST(InterDomain, ReconnectAfterStaleCredit) {
     constexpr uint32_t kStaleCount = 8;
     START_OR_SKIP(d);
@@ -785,13 +766,9 @@ TEST(InterDomain, ReconnectAfterStaleCredit) {
     d.close();
 }
 
-// A peer-fed completion count that is not the peer's: `count` below what a sender in service already took, or above
-// what it has in flight. A first batch lands, so the channel has taken credits; the peer parks its routers, so no
-// credit frame overwrites the host's write; a second batch stalls with packets in flight; the host writes `count` into
-// the sender router's peer-fed completion counters. A sender that took credit from it would send past the peer's VC2
-// slots at shifted addresses. Once the peer runs again, its credit frames carry its true counts: every packet lands and
-// the senders finish. `from_exit_chip` sends from the exit chip through the router's worker channel; otherwise the test
-// needs a chip besides the exit chip in the healthy domain.
+// Inject an out-of-range completion count while the peer is paused and a second batch is stalled. Incorrect
+// credits can let the sender overwrite undelivered packets. Check every packet after the peer resumes.
+// Use the exit chip's worker channel for `from_exit_chip` and forwarding channels otherwise.
 void sender_ignores_credit_count(bool from_exit_chip, uint32_t count) {
     START_OR_SKIP(d);
     const size_t healthy_chips = d.is_failed() ? d.peer_rx.size() : d.my_rx.size();
@@ -866,9 +843,8 @@ TEST(InterDomain, SenderIgnoresHigherCreditCount) { sender_ignores_credit_count(
 
 TEST(InterDomain, WorkerSenderIgnoresHigherCreditCount) { sender_ignores_credit_count(true, kHigherCount); }
 
-// The peer hangs with nothing in flight: the cleanup drops nothing. A connect that passes its checks and then fails,
-// for want of the hung peer, keeps the confirmed wave. A marker count above its target, which no wave produces, makes
-// the call throw.
+// An idle cleanup must leave drop counts unchanged. A failed reconnect must preserve the confirmed wave,
+// and cleanup must reject a marker count above its target.
 TEST(InterDomain, CleanupIdle) {
     START_OR_SKIP(d);
     const auto cables = d.cables();
@@ -914,8 +890,7 @@ TEST(InterDomain, CleanupIdle) {
     d.close();
 }
 
-// No router names the peer, or none has connected to it: nothing is disconnected and nothing changes, before the
-// routers connect and while they are connected to another peer.
+// Cleanup must leave every control block unchanged when the requested peer has no active or pending work.
 TEST(InterDomain, CleanupUnknownPeer) {
     START_OR_SKIP(d);
     const auto cables = d.cables();
@@ -974,8 +949,7 @@ TEST(InterDomain, CleanupAfterHealthyDisconnect) {
     d.close();
 }
 
-// The peer hangs during a healthy disconnect: the disconnect throws after its timeout and leaves the router waiting for
-// the peer's marker, which the connect call refuses. The cleanup call then forces the router and confirms its drain.
+// A timed-out disconnect must leave the router waiting for a marker and reject reconnect until cleanup.
 TEST(InterDomain, CleanupAfterHealthyDisconnectTimesOut) {
     START_OR_SKIP(d);
     const auto cables = d.cables();
@@ -1000,7 +974,7 @@ TEST(InterDomain, CleanupAfterHealthyDisconnectTimesOut) {
     }
     d.step("cleaned");
     if (d.is_failed()) {
-        // Its router may have taken the healthy side's marker once running again, so only the end state is fixed.
+        // The resumed router can still be serving traffic when cleanup starts. Check its final state.
         d.set_routers(cables, RouterCommand::RUN);
         d.cleanup(d.peer);
         for (size_t i : cables) {
@@ -1011,10 +985,8 @@ TEST(InterDomain, CleanupAfterHealthyDisconnectTimesOut) {
     d.close();
 }
 
-// One of the healthy domain's own routers does not take the forced command: the cleanup call throws at it, with its
-// wave written, and forces no router after it. Run again, the router reaches DRAIN, and a repeated call resumes its
-// wave, forces the others and confirms every router. The first call gets no markers. Needs a domain of more than one
-// chip and more than one cable, so that a router follows the stuck one.
+// A stuck router must retain its pending wave and stop cleanup before the next cable. A retry must
+// complete the pending wave and clean up the remaining cables.
 TEST(InterDomain, CleanupStopsAtAStuckRouter) {
     START_OR_SKIP(d);
     const size_t healthy_chips = d.is_failed() ? d.peer_rx.size() : d.my_rx.size();
@@ -1046,8 +1018,7 @@ TEST(InterDomain, CleanupStopsAtAStuckRouter) {
                 EXPECT_EQ(c.marker_target, 0u) << d.ports[i].node << ": given a wave after the stuck one";
             }
         }
-        // RUN unparks it, but it never reports RUNNING: the pending forced command ends its traffic loop before the
-        // router state is written, so this does not wait on that state
+        // The pending force request can end service before the router reports RUNNING. Resume without waiting.
         FabricCommandInterface(MetalContext::instance().get_control_plane())
             .issue_command_to_router(d.ports[stuck].node, d.ports[stuck].eth_chan, RouterCommand::RUN);
         EXPECT_EQ(keys(d.cleanup(d.peer, true, std::chrono::seconds(30), std::chrono::seconds(1))), keys(d, cables));
@@ -1062,10 +1033,8 @@ TEST(InterDomain, CleanupStopsAtAStuckRouter) {
     d.close();
 }
 
-// The markers are withheld: the wave times out, the routers stay in DRAIN with the wave pending, and the connect
-// call refuses them. A later call resumes the same wave: a count it did not write stays, here a host-written 0, where a
-// restarted wave would read 1. With the markers then supplied, a last call confirms it. Needs a domain of more than one
-// chip, where the exit chip's own count does not confirm the wave.
+// Missing markers must leave a pending wave that blocks reconnect. A zero count distinguishes a resumed
+// wave from a new wave seeded with the exit chip's count of one.
 TEST(InterDomain, CleanupWaveTimeout) {
     START_OR_SKIP(d);
     const size_t healthy_chips = d.is_failed() ? d.peer_rx.size() : d.my_rx.size();
@@ -1126,9 +1095,8 @@ TEST(InterDomain, CleanupWaveTimeout) {
     d.close();
 }
 
-// The markers reach one router's wave and not the others': the call throws naming the others only, and the confirmed
-// router has its drop counts recorded, so a later call leaves it alone and resumes only the others. The drop counts are
-// host writes, nonzero so that their record shows. Needs a domain of more than one chip and more than one cable.
+// Partial completion must record the confirmed router's nonzero drop count and report only missing
+// routers. A retry must skip the confirmed router.
 TEST(InterDomain, CleanupConfirmsSomeWaves) {
     constexpr uint32_t kDropped = 5;
     START_OR_SKIP(d);
@@ -1182,11 +1150,8 @@ TEST(InterDomain, CleanupConfirmsSomeWaves) {
     d.close();
 }
 
-// The failed domain resumes after the healthy one has cleaned up, and sends: its packets reach the healthy domain's
-// router in DRAIN, whose receiver drops and counts them. The connect call then refuses that router on the receiver's
-// count alone, and a new cleanup confirms it again with that count recorded. The failed domain's own cleanup drops what
-// its routers still hold, so every packet it sent is counted by one side or the other. TT_INTER_DOMAIN_FAILED_ID swaps
-// the roles. Needs a chip besides the exit chip in the failed domain.
+// Receiver drops alone must invalidate a confirmed drain. Check that receiver and sender drops together
+// account for the entire batch sent by the failed domain.
 TEST(InterDomain, CleanupCountsPacketsFromTheFailedDomain) {
     START_OR_SKIP(d);
     const size_t failed_chips = d.is_failed() ? d.my_rx.size() : d.peer_rx.size();
@@ -1247,10 +1212,8 @@ TEST(InterDomain, CleanupCountsPacketsFromTheFailedDomain) {
     d.close();
 }
 
-// A disconnect on a router at rest in DRAIN, never connected and after a completed disconnect, returns with nothing
-// written. A FORCE_DISCONNECT request that reaches a router already in DRAIN, as a cleanup's does when the router got
-// there between the call's read and its request, is finished there. Each leaves the router connectable, and the session
-// after them carries traffic through the cable router's worker channel.
+// A disconnect in idle DRAIN leaves the port's own control block unchanged. A FORCE_DISCONNECT request
+// in DRAIN must still be acknowledged. Check that the router can reconnect and carry direct worker traffic.
 TEST(InterDomain, DisconnectInDrainLeavesThePortConnectable) {
     START_OR_SKIP(d);
     const auto cables = d.cables();
@@ -1312,9 +1275,7 @@ TEST(InterDomain, DisconnectInDrainLeavesThePortConnectable) {
     d.close();
 }
 
-// A router left in CONNECT by a caller that went away: the peer's parameters and a CONNECT request written as the
-// connect call writes them, and never waited on, while the peer does not connect. The cleanup call for the peer gives
-// up the attempt and brings the router to DRAIN, and a connect after it succeeds at both ends.
+// Cleanup must cancel an outstanding CONNECT without a cooperating peer and allow both ends to reconnect.
 TEST(InterDomain, CleanupRecoversARouterLeftConnecting) {
     START_OR_SKIP(d);
     const auto cables = d.cables();
@@ -1351,9 +1312,8 @@ TEST(InterDomain, CleanupRecoversARouterLeftConnecting) {
     d.close();
 }
 
-// A connect that times out, here towards a domain id no router answers, leaves the router in DRAIN with no unfinished
-// request, its peer_domain_id as before the call and one more connect failure; a connect to the real peer right after
-// succeeds.
+// With the peer idle, a timed-out connect must restore the previous peer ID, acknowledge ABORT and count
+// one failed attempt. Verify that a subsequent connect succeeds.
 TEST(InterDomain, ConnectTimeoutRestoresThePeer) {
     START_OR_SKIP(d);
     const auto cables = d.cables();
@@ -1393,9 +1353,8 @@ TEST(InterDomain, ConnectTimeoutRestoresThePeer) {
     d.close();
 }
 
-// Every host call leaves its last request finished, and numbers its requests one above the last: a connect one, or two
-// when it times out and aborts; a refused connect none; a disconnect one, or none on a router in DRAIN; a cleanup one
-// per router it forces, none on a router already confirmed.
+// Check request numbers and acknowledgments after successful calls, rejected connects and acknowledged
+// timeouts. A timed-out CONNECT followed by ABORT consumes two request numbers.
 TEST(InterDomain, RequestsAreNumberedAndFinished) {
     START_OR_SKIP(d);
     const auto cables = d.cables();
@@ -1459,12 +1418,8 @@ TEST(InterDomain, RequestsAreNumberedAndFinished) {
     d.close();
 }
 
-// A marker of the previous session reaches a router after its next connect began: the healthy domain forces its
-// routers and connects again while the failed domain, still in the old session, disconnects, so its marker lands while
-// the healthy domain's connect waits; its disconnect times out, it cleans up and connects. In the new session the
-// healthy domain's disconnect waits for the failed domain's marker of that session: while the failed domain still
-// serves, the call has not returned and the router waits in WAIT_PEER_MARKER. Then the failed domain disconnects and
-// both calls succeed. TT_INTER_DOMAIN_FAILED_ID swaps the roles.
+// The first router reconnects while the peer disconnects from the old session. Its next disconnect must
+// wait for a fresh marker even if the old marker arrived during the handshake.
 TEST(InterDomain, DisconnectIgnoresAnOldSessionMarker) {
     START_OR_SKIP(d);
     const auto cables = d.cables();
@@ -1540,12 +1495,8 @@ TEST(InterDomain, DisconnectIgnoresAnOldSessionMarker) {
     d.close();
 }
 
-// Packets of the old session reach a router while its next connect waits: the failed domain parks its routers with a
-// batch queued, the healthy domain cleans up and connects again, and the failed domain then runs its routers, which
-// send that batch from the old session into the connecting router. The healthy domain counts what arrives as drops; the
-// failed domain cleans up, which drops the rest, and connects. Nothing of the old batch is delivered in the new
-// session, and a batch each domain then sends lands whole. TT_INTER_DOMAIN_FAILED_ID swaps the roles. Needs a chip
-// besides the exit chip in each domain.
+// While one router is connecting, its peer resumes sending an old batch. Account for that batch through
+// receiver and sender drops, check that no intact old packet landed, then verify new traffic in both directions.
 TEST(InterDomain, ReconnectWhileThePeerStillSends) {
     START_OR_SKIP(d);
     if (d.my_rx.size() < 2 || d.peer_rx.size() < 2) {

@@ -11,9 +11,9 @@
 // Interface:
 //   is_busy()                        - transport can't accept a new command yet
 //   send_packet(src, dest, bytes)    - send bytes to the remote address. Requires !is_busy()
-//   send_with_context_switch(...)    - same, but blocks (context switching) until the transport accepts it, or
-//                                      gives up, sending nothing, once `abort` returns true; returns whether it
-//                                      sent. For the handshake and other cold paths.
+//   send_with_context_switch(...)    - context switches while the TX queue is busy. Returns false without
+//                                      sending if `abort` fires during that wait. Otherwise queues the send
+//                                      and returns true. Addresses and byte count must be 16-byte aligned.
 //   remote_update_ptr_val<id>(val)   - increment remote stream reg. Requires !is_busy()
 //   remote_update_ptr_val(id, val)   - same, runtime stream id
 

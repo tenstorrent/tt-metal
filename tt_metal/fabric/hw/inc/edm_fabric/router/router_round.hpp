@@ -59,13 +59,11 @@ FORCE_INLINE volatile tt_l1_ptr InterDomainRouterControl* inter_domain_control()
 
 constexpr bool is_teardown_master = MY_ERISC_ID == 0 || NUM_ACTIVE_ERISCS == 1;  // a single ERISC may be ERISC 1
 
-// Inter-domain, in SERVICE_TRAFFIC: the request word this ERISC serves, set at the start of the service (the finished
-// CONNECT request) and by ends_service.
+// The last request this ERISC has handled in SERVICE_TRAFFIC, initialized from command_ack.
 uint32_t served_request;
 
-// A request word newer than served_request: true for DISCONNECT and FORCE_DISCONNECT. Any other request, an ABORT or
-// NONE whose connect is over, is finished by the teardown master (the one writer of command_ack) and served from then
-// on.
+// DISCONNECT and FORCE_DISCONNECT end service. For every other request, each ERISC updates served_request
+// and only the teardown master writes command_ack.
 __attribute__((noinline, cold)) bool ends_service(uint32_t request) {
     const InterDomainCommand command = inter_domain_command_of(request);
     if (command == InterDomainCommand::DISCONNECT || command == InterDomainCommand::FORCE_DISCONNECT) {
@@ -78,8 +76,7 @@ __attribute__((noinline, cold)) bool ends_service(uint32_t request) {
     return false;
 }
 
-// The request word compared with served_request; ends_service runs once per newer request, and for a DISCONNECT or
-// FORCE_DISCONNECT at every check until the service loops have unwound.
+// A disconnect remains visible on repeated checks because ends_service leaves served_request unchanged.
 FORCE_INLINE bool disconnect_requested() {
     if constexpr (is_inter_domain_router) {
         const uint32_t request = inter_domain_control()->command;
@@ -95,9 +92,8 @@ FORCE_INLINE uint32_t inter_domain_request() {
     router_invalidate_l1_cache<ENABLE_RISC_CPU_DATA_CACHE>();
     return inter_domain_control()->command;
 }
-// Stores `value` to `word` and returns once a load of it reads `value`, so the store is in L1 before any later store
-// (a sync request another ERISC answers by reading it, a TX queue command that sends it). A load whose result is not
-// used, or a fence, does not order them.
+// Wait for a matching readback before signaling another ERISC or submitting a TX queue command that uses
+// the word. The caller must prevent competing writes until the readback completes.
 template <typename T>
 FORCE_INLINE void store_in_l1(volatile T& word, T value) {
     word = value;
