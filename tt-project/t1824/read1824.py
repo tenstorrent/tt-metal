@@ -5,6 +5,7 @@ each kind of clip against the steady clips of its process: all new, new voice on
 twin with the same and with new pictures. Exit 0 when every clip of the plan is there.
 """
 import json
+import re
 import sys
 from pathlib import Path
 
@@ -55,7 +56,8 @@ for i, r in enumerate(rows(D / "results.jsonl"), 1):
     c = cols(r)
     by.setdefault((proc, what), []).append(c)
     s = r.get("stages") or {}
-    miss = sum((r.get("program_cache_misses") or {}).values())
+    miss = r.get("program_cache_misses")
+    miss = sum(miss.values()) if isinstance(miss, dict) else sum(int(n) for n in re.findall(r": (\d+)", str(miss)))
     print(f"{i:2d} {r['clip']} [{proc}: {what}]: {line(c)}, reference encode {s.get('reference_encode_s')}, "
           f"compiles {miss}, load {round(r.get('load1') or 0, 1)}")  # fmt: skip
 print()
