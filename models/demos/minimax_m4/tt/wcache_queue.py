@@ -18,7 +18,8 @@ Every host runs this against the same --out (a shared filesystem, e.g. weka) and
     renamed into place on H (ssh with --ssh-key), then the local copy is deleted.
   * publish: the staged layer<l> (with its .complete) is renamed into <ROOT>/<key>/layer<l>. A partial final dir left
     by an older non-queue build is renamed aside first. Then the staging root and the claim are removed.
-  * --min-avail-gb: a worker only starts a layer when MemAvailable is at least this (one layer needs ~100 GB).
+  * memory: a worker only starts a layer when MemAvailable >= --peak-gb (+ --min-avail-gb headroom) plus what the
+    host's running builds still need to reach --peak-gb (one layer peaks at ~120-125 GB RSS, measured 2026-12-14).
 
 A host exits when no layer is left that it could claim; the cache is done when every layer has layer<l>/.complete.
 Per-user NPROC in srun steps is 512: launch with `ulimit -u 1024 && srun --propagate=NPROC ...`.
@@ -52,6 +53,28 @@ def mem_avail_gb() -> float:
         if line.startswith("MemAvailable:"):
             return int(line.split()[1]) / 1e6
     return 0.0
+
+
+def child_rss_gb() -> list[float]:
+    """RSS (GB) of each running layer build: one entry per wcache_builder child, summed over its process tree."""
+    page = os.sysconf("SC_PAGE_SIZE")
+    kids: dict[int, list[int]] = {}
+    rss: dict[int, int] = {}
+    for d in Path("/proc").iterdir():
+        if not d.name.isdigit():
+            continue
+        try:
+            st = (d / "stat").read_text().rsplit(")", 1)[1].split()
+        except (OSError, IndexError):
+            continue
+        pid = int(d.name)
+        kids.setdefault(int(st[1]), []).append(pid)  # st[1] = ppid (fields after the comm)
+        rss[pid] = int(st[21]) * page  # st[21] = rss pages
+
+    def tree(pid: int) -> int:
+        return rss.get(pid, 0) + sum(tree(c) for c in kids.get(pid, []))
+
+    return [tree(c) / 1e9 for c in kids.get(os.getpid(), [])]
 
 
 def log(msg: str) -> None:
@@ -187,7 +210,7 @@ def build_layer(q: Queue, l: int, args, out_root: Path) -> bool:
     if args.config:
         cmd += ["--config", args.config]
     t0 = time.time()
-    lf = open(q.staging / f"{HOST}-{os.getpid()}-L{l}.log", "w")
+    lf = open(q.staging / f"{HOST}-{os.getpid()}-L{l}-{time.strftime('%H%M%S', time.gmtime())}.log", "w")
     p = subprocess.Popen(cmd, stdout=lf, stderr=subprocess.STDOUT)
     p.wait()
     lf.close()
@@ -215,7 +238,9 @@ def worker(q: Queue, layers: list[int], args, out_root: Path, slot: int, stats: 
             return
         got = None
         with lock:  # one claim attempt at a time per host (the RAM check below is per host)
-            if mem_avail_gb() < args.min_avail_gb:
+            # A running build keeps growing to ~--peak-gb; count what the running ones still need.
+            need = args.min_avail_gb + sum(max(0.0, args.peak_gb - rss) for rss in child_rss_gb())
+            if mem_avail_gb() < need:
                 got = -1
             else:
                 for l in todo:
@@ -259,7 +284,8 @@ def main(argv=None) -> int:
     ap.add_argument("--layers", required=True, help="global layers, e.g. 4-67 (non-MoE layers are skipped)")
     ap.add_argument("--out", required=True, help="shared cache root (PREFILL_TTNN_CACHE)")
     ap.add_argument("--workers", type=int, default=4, help="layers built at once on this host")
-    ap.add_argument("--min-avail-gb", type=float, default=110.0)
+    ap.add_argument("--min-avail-gb", type=float, default=20.0, help="headroom kept free beyond the builds' peaks")
+    ap.add_argument("--peak-gb", type=float, default=130.0, help="one layer build's peak RSS (measured ~120-125 GB)")
     ap.add_argument("--stale-s", type=float, default=900.0)
     ap.add_argument("--heartbeat-s", type=float, default=30.0)
     ap.add_argument("--stagger-s", type=float, default=60.0)
