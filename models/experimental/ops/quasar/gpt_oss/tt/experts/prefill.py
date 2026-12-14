@@ -3,7 +3,10 @@
 
 """Prefill forward pass for experts (seq_len>1)."""
 
+import os
+
 import ttnn
+from models.common.utility_functions import is_quasar
 from models.experimental.ops.quasar.gpt_oss.config import Mode
 
 from models.experimental.ops.quasar.gpt_oss.tt import prefetch
@@ -17,6 +20,118 @@ from .operations import (
     reduce_experts,
 )
 from .weights import ExpertWeights
+
+ROUTED_PREFILL_ENV = "GPT_OSS_ROUTED_PREFILL"
+EXPERT_PREFILL_CHUNK_ENV = "GPT_OSS_EXPERT_PREFILL_CHUNK_SIZE"
+EXPERT_DOWN_SPLIT_ENV = "GPT_OSS_EXPERT_DOWN_SPLIT_SIZE"
+_QUASAR_DEFAULT_EXPERT_CHUNK_SIZE = 1024
+
+
+def routed_prefill_enabled(quasar: bool | None = None) -> bool:
+    """Whether prefill builds dynamic per-32-token-group sparsity masks from router weights.
+
+    Defaults to enabled on Quasar (skips unrouted experts in sparse_matmul for both 20B and 120B
+    when ep == 1); set ``GPT_OSS_ROUTED_PREFILL=0`` to force the dense all-ones mask.
+    """
+    raw = os.getenv(ROUTED_PREFILL_ENV, "").strip().lower()
+    if raw:
+        return raw in {"1", "true", "yes"}
+    return is_quasar() if quasar is None else quasar
+
+
+def resolve_expert_prefill_chunk_size(program_config: ProgramConfig, quasar: bool | None = None) -> int:
+    """Resolve the MoE prefill sub-chunk size (positive multiple of 32)."""
+    raw = os.getenv(EXPERT_PREFILL_CHUNK_ENV, "").strip()
+    if raw:
+        chunk = int(raw)
+        if chunk <= 0 or chunk % 32 != 0:
+            raise ValueError(f"{EXPERT_PREFILL_CHUNK_ENV} must be a positive multiple of 32, got {chunk}")
+        return chunk
+    on_quasar = is_quasar() if quasar is None else quasar
+    if on_quasar:
+        return min(program_config.sequence_chunk_size, _QUASAR_DEFAULT_EXPERT_CHUNK_SIZE)
+    return program_config.sequence_chunk_size
+
+
+def resolve_expert_down_split_size(program_config: ProgramConfig, seq_len: int) -> int:
+    """Resolve the MoE prefill down-projection split size (positive multiple of 32)."""
+    raw = os.getenv(EXPERT_DOWN_SPLIT_ENV, "").strip()
+    if raw:
+        split = int(raw)
+        if split <= 0 or split % 32 != 0:
+            raise ValueError(f"{EXPERT_DOWN_SPLIT_ENV} must be a positive multiple of 32, got {split}")
+        return split
+    return program_config.get_down_split_size(seq_len)
+
+
+def estimate_prefill_peak_intermediate_bytes(
+    *,
+    prefill_chunk_tokens: int,
+    expert_chunk_tokens: int,
+    down_split_tokens: int,
+    num_experts: int,
+    intermediate_per_device: int,
+    hidden_size: int,
+    local_qkv_dim: int,
+    activation_tile_bytes: int,
+) -> dict[str, int]:
+    """Estimate peak prefill intermediate tensor bytes for attention and MoE stages.
+
+    Used by Saturn L1+L3 (37 MiB) memory budget contract tests.
+    """
+    tile = 32
+
+    def _tiles(rows: int, cols: int) -> int:
+        return (-(-rows // tile)) * (-(-cols // tile))
+
+    # Attention peak: input hidden_states + xqkv + split (q, k, v) before K/V fill.
+    attn_bytes = (
+        _tiles(prefill_chunk_tokens, hidden_size) + 2 * _tiles(prefill_chunk_tokens, local_qkv_dim)
+    ) * activation_tile_bytes
+
+    # MoE gate+up peak: glu (from gate) + up live together before SwiGLU consumes them.
+    moe_gate_up_bytes = 2 * num_experts * _tiles(expert_chunk_tokens, intermediate_per_device) * activation_tile_bytes
+
+    # MoE down peak: one split of down_input + down output live together before reduction.
+    eff_split = min(expert_chunk_tokens, down_split_tokens)
+    moe_down_bytes = (
+        num_experts
+        * (_tiles(eff_split, intermediate_per_device) + _tiles(eff_split, hidden_size))
+        * activation_tile_bytes
+    )
+
+    return {
+        "attention_bytes": attn_bytes,
+        "moe_gate_up_bytes": moe_gate_up_bytes,
+        "moe_down_bytes": moe_down_bytes,
+        "peak_bytes": max(attn_bytes, moe_gate_up_bytes, moe_down_bytes),
+    }
+
+
+def _build_group_sparsity(routing_weights, group_size: int, num_experts: int):
+    """Build per-32-token-group active-expert mask [1, 1, group_size, num_experts] (ROW_MAJOR bf16).
+
+    ``routing_weights`` holds non-negative softmax weights (0 for unrouted experts), so summing across
+    each 32-token tile group is strictly positive iff at least one token in the group routed to that expert.
+    """
+    rw_4d = ttnn.reshape(routing_weights, (1, group_size, 32, num_experts))
+    group_sum = ttnn.sum(rw_4d, dim=2, keepdim=True)  # [1, group_size, 1, num_experts] TILE_LAYOUT
+    group_mask_rm = ttnn.to_layout(group_sum, ttnn.ROW_MAJOR_LAYOUT)
+    group_mask_rm = ttnn.reshape(group_mask_rm, (1, 1, group_size, num_experts))
+    return group_sum, group_mask_rm
+
+
+def _build_down_split_sparsity(group_sum, g_start: int, g_end: int, num_experts: int):
+    """Build [1, 1, 1, num_experts] ROW_MAJOR bf16 active-expert mask for one down-projection split."""
+    split_groups = ttnn.slice(group_sum, (0, g_start, 0, 0), (1, g_end, 1, num_experts))
+    if g_end - g_start > 1:
+        down_sum = ttnn.experimental.fast_reduce_nc(split_groups, dims=[1])
+        split_groups.deallocate(True)
+    else:
+        down_sum = split_groups
+    down_mask_rm = ttnn.to_layout(down_sum, ttnn.ROW_MAJOR_LAYOUT)
+    down_sum.deallocate(True)
+    return ttnn.reshape(down_mask_rm, (1, 1, 1, num_experts))
 
 
 def _reshard_for_sequence_parallel(hidden_states, routing_weights, mesh_config, ccl_manager):
@@ -82,21 +197,28 @@ def _process_prefill_chunk(
     hidden_states_4D = ttnn.reshape(hidden_states_4D, (1, seq_len // TILE_SIZE, TILE_SIZE, config.hidden_size))
     group_size = seq_len // TILE_SIZE
 
-    # Prepare sparsity
-    # Note: prefill_sparsity is cached and reused, don't deallocate it
-    # The repeated mask also lives in L1, for the reason given in Experts._create_prefill_sparsity. It holds one row
-    # of num_experts bfloat16 values per 32 tokens of this chunk (at most sequence_chunk_size tokens: 8 KiB at 4k).
-    sparsity_repeated = ttnn.repeat(prefill_sparsity, (1, 1, group_size, 1), memory_config=ttnn.L1_MEMORY_CONFIG)
-    sparsity_layout = sparsity_repeated
+    # Prepare sparsity: when dynamic routed prefill is active (ep == 1), build a per-32-token-group
+    # active-expert mask from routing_weights and let sparse_matmul infer nnz at runtime so unrouted
+    # experts are skipped. Otherwise use the static all-local-experts mask.
+    use_routed = routed_prefill_enabled() and ep == 1
+    group_sum = None
+    if use_routed:
+        group_sum, sparsity_layout = _build_group_sparsity(routing_weights, group_size, config.num_experts)
+        gate_up_nnz = None
+    else:
+        # Note: prefill_sparsity is cached and reused, don't deallocate it
+        # The repeated mask also lives in L1, for the reason given in Experts._create_prefill_sparsity. It holds one row
+        # of num_experts bfloat16 values per 32 tokens of this chunk (at most sequence_chunk_size tokens: 8 KiB at 4k).
+        sparsity_layout = ttnn.repeat(prefill_sparsity, (1, 1, group_size, 1), memory_config=ttnn.L1_MEMORY_CONFIG)
+        gate_up_nnz = (config.num_experts // ep) * group_size
 
-    num_experts_per_tok = (config.num_experts // ep) * group_size
     output_tile = ttnn.Tile([32, 32])
     # Gate projection
     gate = prefetch.sparse_matmul(
         hidden_states_4D,
         weights.gate_proj,
         sparsity=sparsity_layout,
-        nnz=num_experts_per_tok,
+        nnz=gate_up_nnz,
         memory_config=ttnn.DRAM_MEMORY_CONFIG,
         output_tile=output_tile,
         program_config=program_config.get_prefill_gate_up_config(
@@ -125,7 +247,7 @@ def _process_prefill_chunk(
         hidden_states_4D,
         weights.up_proj,
         sparsity=sparsity_layout,
-        nnz=num_experts_per_tok,
+        nnz=gate_up_nnz,
         memory_config=ttnn.DRAM_MEMORY_CONFIG,
         output_tile=output_tile,
         program_config=program_config.get_prefill_gate_up_config(
@@ -134,8 +256,10 @@ def _process_prefill_chunk(
         dtype=activation_dtype,
     )
     hidden_states_4D.deallocate(True)
-    # Note: sparsity_layout is created from repeat(prefill_sparsity), and prefill_sparsity
-    # is reused later (line 123, 151). Don't deallocate as repeat may return a view/alias.
+    if use_routed:
+        sparsity_layout.deallocate(True)
+    # When not routed, sparsity_layout is created from repeat(prefill_sparsity), and prefill_sparsity
+    # is reused later. Don't deallocate as repeat may return a view/alias.
 
     # Note: transpose/reshape operations return views - do not deallocate originals
     up = ttnn.transpose(up, 1, 3)
@@ -171,7 +295,7 @@ def _process_prefill_chunk(
     routing_weights = ttnn.reshape(routing_weights, (batch_size, config.num_experts, seq_len, 1))
 
     # Process down projection in splits if needed
-    split_size = program_config.get_down_split_size(seq_len)
+    split_size = resolve_expert_down_split_size(program_config, seq_len)
     if seq_len > split_size:
         down_input_list = ttnn.split(down_input, split_size, dim=2)
         down_input.deallocate(True)
@@ -183,12 +307,25 @@ def _process_prefill_chunk(
 
     # Process each split and stream-concatenate to avoid holding all split outputs.
     next_states_reduced_acc = None
+    group_offset = 0
     for i, down_input_split in enumerate(down_input_list):
+        split_seq_len = down_input_split.shape[2]
+        split_groups = split_seq_len // TILE_SIZE
+        if use_routed:
+            down_sparsity = _build_down_split_sparsity(
+                group_sum, group_offset, group_offset + split_groups, config.num_experts
+            )
+            down_nnz = None
+        else:
+            down_sparsity = prefill_sparsity
+            down_nnz = num_experts_per_tok
+        group_offset += split_groups
+
         down = prefetch.sparse_matmul(
             down_input_split,
             weights.down_proj,
-            sparsity=prefill_sparsity,
-            nnz=num_experts_per_tok,
+            sparsity=down_sparsity,
+            nnz=down_nnz,
             memory_config=ttnn.DRAM_MEMORY_CONFIG,
             output_tile=output_tile,
             is_input_a_sparse=True,
@@ -198,9 +335,10 @@ def _process_prefill_chunk(
             dtype=activation_dtype,
         )
         down_input_split.deallocate(True)
+        if use_routed:
+            down_sparsity.deallocate(True)
 
         # Apply bias and routing weights
-        split_seq_len = seq_len if seq_len < split_size else split_size
         # Note: reshape returns a view - do not deallocate original
         next_states = ttnn.reshape(down, (batch_size, config.num_experts, split_seq_len, config.hidden_size))
         bias_transposed = ttnn.transpose(weights.down_proj_bias, 1, 0)
@@ -220,6 +358,9 @@ def _process_prefill_chunk(
             next_states_reduced.deallocate(True)
             next_states_reduced_acc = next_states_concat
         routing_weights_list[i].deallocate(True)
+
+    if group_sum is not None:
+        group_sum.deallocate(True)
 
     return next_states_reduced_acc
 
@@ -284,7 +425,7 @@ def prefill_forward(
         )
 
     # Chunk processing for very long sequences
-    chunk_size = program_config.sequence_chunk_size
+    chunk_size = resolve_expert_prefill_chunk_size(program_config)
     if hidden_states.shape[seq_dim] > chunk_size:
         hidden_states_chunks = ttnn.split(hidden_states, chunk_size, dim=seq_dim)
         hidden_states.deallocate(True)

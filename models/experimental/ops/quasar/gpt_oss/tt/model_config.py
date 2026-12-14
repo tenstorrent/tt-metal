@@ -26,6 +26,27 @@ from models.tt_transformers.tt.common import (
 from models.tt_transformers.tt.load_checkpoints import convert_hf_qkv_to_meta_format
 
 
+_MAX_PREFILL_CHUNK_ENV = "GPT_OSS_MAX_PREFILL_CHUNK_SIZE"
+_QUASAR_DEFAULT_PREFILL_CHUNK_SIZE = 1024
+
+
+def resolve_max_prefill_chunk_size(quasar: bool | None = None) -> int:
+    """Resolve max prefill chunk size (tokens per chunk).
+
+    Defaults to 1024 on Quasar so long-context prefill (up to 128K) keeps attention/MLP
+    intermediates inside Saturn's 37 MiB L1+L3 envelope while leaving <=1024 prompts single-chunk.
+    Override with ``GPT_OSS_MAX_PREFILL_CHUNK_SIZE`` (positive multiple of 32).
+    """
+    raw = os.getenv(_MAX_PREFILL_CHUNK_ENV, "").strip()
+    if raw:
+        chunk = int(raw)
+        if chunk <= 0 or chunk % 32 != 0:
+            raise ValueError(f"{_MAX_PREFILL_CHUNK_ENV} must be a positive multiple of 32, got {chunk}")
+        return chunk
+    on_quasar = is_quasar() if quasar is None else quasar
+    return _QUASAR_DEFAULT_PREFILL_CHUNK_SIZE if on_quasar else 128 * 1024
+
+
 class ModelArgs:
     """GPT-OSS ModelArgs compatible with tt_transformers create_tt_model interface"""
 
@@ -96,7 +117,7 @@ class ModelArgs:
             self.rope_scaling = None  # Keep simple like original GPT-OSS
 
         # Add missing attributes that Generator expects
-        self.max_prefill_chunk_size = 128 * 1024
+        self.max_prefill_chunk_size = resolve_max_prefill_chunk_size()
         self.model_name = Path(self.model_path).name
         assert self.model_name in [
             "gpt-oss-20b",

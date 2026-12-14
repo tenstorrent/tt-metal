@@ -13,7 +13,10 @@ import pytest
 import ttnn
 from models.experimental.ops.quasar.gpt_oss.tt import prefetch
 from models.experimental.ops.quasar.gpt_oss.tt.experts import decode as experts_decode
+from models.experimental.ops.quasar.gpt_oss.tt.experts import prefill as experts_prefill
+from models.experimental.ops.quasar.gpt_oss.tt.experts.config import ProgramConfig as ExpertProgramConfig
 from models.experimental.ops.quasar.gpt_oss.tt.experts.weights import _pad_sharded_dim
+from models.experimental.ops.quasar.gpt_oss.tt.model_config import resolve_max_prefill_chunk_size
 from models.experimental.ops.quasar.gpt_oss.utils import quasar_dtype
 
 _MIB = 1 << 20
@@ -460,3 +463,94 @@ def test_topk_router_keeps_interleaved_weight_when_fused_op_enabled(monkeypatch)
     router_32 = TopKRouter(fake_dev, hf_32, state_dict=None)
     assert router_32.use_fused_op is False
     assert as_tensor_mem_cfgs[0] is fake_nd_mem
+
+
+def test_prefill_chunk_and_routed_env_resolution(monkeypatch, expect_error):
+    for var in (
+        "GPT_OSS_MAX_PREFILL_CHUNK_SIZE",
+        "GPT_OSS_ROUTED_PREFILL",
+        "GPT_OSS_EXPERT_PREFILL_CHUNK_SIZE",
+        "GPT_OSS_EXPERT_DOWN_SPLIT_SIZE",
+    ):
+        monkeypatch.delenv(var, raising=False)
+
+    # Defaults: Quasar caps prefill chunks to 1024 and enables dynamic group-sparse MoE prefill.
+    assert resolve_max_prefill_chunk_size(quasar=True) == 1024
+    assert resolve_max_prefill_chunk_size(quasar=False) == 128 * 1024
+    assert experts_prefill.routed_prefill_enabled(quasar=True) is True
+    assert experts_prefill.routed_prefill_enabled(quasar=False) is False
+
+    cfg = ExpertProgramConfig(sequence_chunk_size=4096, base_down_split_size=1024)
+    assert experts_prefill.resolve_expert_prefill_chunk_size(cfg, quasar=True) == 1024
+    assert experts_prefill.resolve_expert_prefill_chunk_size(cfg, quasar=False) == 4096
+    assert experts_prefill.resolve_expert_down_split_size(cfg, seq_len=1024) == 1024
+
+    # Explicit overrides take precedence.
+    monkeypatch.setenv("GPT_OSS_MAX_PREFILL_CHUNK_SIZE", "256")
+    monkeypatch.setenv("GPT_OSS_ROUTED_PREFILL", "0")
+    monkeypatch.setenv("GPT_OSS_EXPERT_PREFILL_CHUNK_SIZE", "128")
+    monkeypatch.setenv("GPT_OSS_EXPERT_DOWN_SPLIT_SIZE", "64")
+    assert resolve_max_prefill_chunk_size(quasar=True) == 256
+    assert experts_prefill.routed_prefill_enabled(quasar=True) is False
+    assert experts_prefill.resolve_expert_prefill_chunk_size(cfg, quasar=True) == 128
+    assert experts_prefill.resolve_expert_down_split_size(cfg, seq_len=1024) == 64
+
+    # Non-multiple of 32 is rejected.
+    monkeypatch.setenv("GPT_OSS_MAX_PREFILL_CHUNK_SIZE", "50")
+    with expect_error(ValueError, "multiple of 32"):
+        resolve_max_prefill_chunk_size(quasar=True)
+
+    monkeypatch.setenv("GPT_OSS_EXPERT_PREFILL_CHUNK_SIZE", "48")
+    with expect_error(ValueError, "multiple of 32"):
+        experts_prefill.resolve_expert_prefill_chunk_size(cfg, quasar=True)
+
+    monkeypatch.setenv("GPT_OSS_EXPERT_DOWN_SPLIT_SIZE", "0")
+    with expect_error(ValueError, "multiple of 32"):
+        experts_prefill.resolve_expert_down_split_size(cfg, seq_len=1024)
+
+
+def test_saturn_prefill_37mib_intermediate_budget():
+    """Verify 1K-chunked attention + sub-chunked 120B TP=8 MoE prefill stay within Saturn's 37 MiB L1+L3 budget."""
+    saturn_l1_l3_budget = 37 * _MIB
+    bf16_tile_bytes = 2048
+    mxfp8_tile_bytes = 1056
+
+    # GPT-OSS-120B TP=8 per-device dims: hidden=2880, intermediate=384 (360 padded to tile),
+    # local_qkv = (64 + 2*8) * 64 / 8 = 640, E=128 experts.
+    budget_bf16 = experts_prefill.estimate_prefill_peak_intermediate_bytes(
+        prefill_chunk_tokens=1024,
+        expert_chunk_tokens=128,
+        down_split_tokens=32,
+        num_experts=128,
+        intermediate_per_device=384,
+        hidden_size=2880,
+        local_qkv_dim=640,
+        activation_tile_bytes=bf16_tile_bytes,
+    )
+    assert budget_bf16["attention_bytes"] < 10 * _MIB
+    assert budget_bf16["peak_bytes"] <= saturn_l1_l3_budget
+
+    budget_mxfp8 = experts_prefill.estimate_prefill_peak_intermediate_bytes(
+        prefill_chunk_tokens=1024,
+        expert_chunk_tokens=256,
+        down_split_tokens=64,
+        num_experts=128,
+        intermediate_per_device=384,
+        hidden_size=2880,
+        local_qkv_dim=640,
+        activation_tile_bytes=mxfp8_tile_bytes,
+    )
+    assert budget_mxfp8["peak_bytes"] <= saturn_l1_l3_budget
+
+    # Sanity check: legacy unchunked 4096-token MoE chunk overflows Saturn's 37 MiB envelope.
+    legacy_4k = experts_prefill.estimate_prefill_peak_intermediate_bytes(
+        prefill_chunk_tokens=4096,
+        expert_chunk_tokens=4096,
+        down_split_tokens=1024,
+        num_experts=128,
+        intermediate_per_device=384,
+        hidden_size=2880,
+        local_qkv_dim=640,
+        activation_tile_bytes=mxfp8_tile_bytes,
+    )
+    assert legacy_4k["peak_bytes"] > saturn_l1_l3_budget

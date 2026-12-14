@@ -353,6 +353,8 @@ class Model:
         batch_size=1,
         skip_lm_head=False,
         page_tables_per_layer=None,
+        chunk_page_table=None,
+        chunk_start_idx=None,
     ):
         """
         Shared forward pass through decoder layers and final projection.
@@ -400,6 +402,8 @@ class Model:
                 is_decode=is_decode,
                 user_id=user_id,
                 batch_size=batch_size,
+                chunk_page_table=chunk_page_table,
+                chunk_start_idx=chunk_start_idx,
             )
         logits = hidden_states
 
@@ -597,10 +601,11 @@ class Model:
         if rot_mats_global is not None:
             rope_mats = rot_mats_global
         else:
-            # Slice cos/sin matrices for prefill sequence length (matches tt-transformers model.py lines 156-159)
+            # Slice cos/sin matrices for prefill sequence length starting at chunk_start_idx if chunked
+            rope_start = int(chunk_start_idx) if isinstance(chunk_start_idx, int) else 0
             rope_mats = [
-                self.rope_setup.cos_matrix_prefill[:, :, :seq_len, :],
-                self.rope_setup.sin_matrix_prefill[:, :, :seq_len, :],
+                self.rope_setup.cos_matrix_prefill[:, :, rope_start : rope_start + seq_len, :],
+                self.rope_setup.sin_matrix_prefill[:, :, rope_start : rope_start + seq_len, :],
             ]
 
         # Forward through layers and head (shared with decode)
@@ -616,6 +621,8 @@ class Model:
             batch_size=batch_size,
             skip_lm_head=skip_lm_head,
             page_tables_per_layer=page_tables_per_layer,
+            chunk_page_table=chunk_page_table,
+            chunk_start_idx=chunk_start_idx,
         )
 
         return logits
@@ -1129,13 +1136,15 @@ class Model:
         # prefill that allocation happens with the trace live -- and is then discarded, since the replay
         # uses the matrices that were bound when the trace was captured.
         seq_len = self.args.max_seq_len if trace_enabled else tokens_embd.shape[-2]
-        rot_mats_global = self._prefill_rope_slices.get(seq_len)
+        rope_start = int(chunk_start_idx) if isinstance(chunk_start_idx, int) else int(start_pos)
+        rope_key = (rope_start, seq_len)
+        rot_mats_global = self._prefill_rope_slices.get(rope_key)
         if rot_mats_global is None:
             rot_mats_global = [
-                self.rope_setup.cos_matrix_prefill[:, :, :seq_len, :],
-                self.rope_setup.sin_matrix_prefill[:, :, :seq_len, :],
+                self.rope_setup.cos_matrix_prefill[:, :, rope_start : rope_start + seq_len, :],
+                self.rope_setup.sin_matrix_prefill[:, :, rope_start : rope_start + seq_len, :],
             ]
-            self._prefill_rope_slices[seq_len] = rot_mats_global
+            self._prefill_rope_slices[rope_key] = rot_mats_global
         rot_mats_local = None
 
         # Prepare page tables if provided
@@ -1188,7 +1197,11 @@ class Model:
 
         if chunk_page_table is not None:
             tt_chunk_page_table = ttnn.from_torch(
-                chunk_page_table, device=device, dtype=ttnn.int32, layout=ttnn.ROW_MAJOR_LAYOUT
+                chunk_page_table,
+                device=device,
+                mesh_mapper=ttnn.ReplicateTensorToMesh(self.mesh_device),
+                dtype=ttnn.int32,
+                layout=ttnn.ROW_MAJOR_LAYOUT,
             )
 
         if chunk_start_idx is not None:
