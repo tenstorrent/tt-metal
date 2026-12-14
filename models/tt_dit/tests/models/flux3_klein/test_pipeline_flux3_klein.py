@@ -17,12 +17,20 @@ import ttnn
 
 from ....pipelines.flux3_klein import dp_processes as dp
 from ....pipelines.flux3_klein.dbcache_flux3_klein import flux3_klein_dbcache_config
-from ....pipelines.flux3_klein.pipeline_flux3_klein import SIZES, Flux3KleinPipeline, Flux3KleinRequest, _plan_key
-from ....utils.test import ring_params_8k
+from ....pipelines.flux3_klein.pipeline_flux3_klein import (
+    SIZES,
+    TRACE_REGION_BYTES,
+    Flux3KleinPipeline,
+    Flux3KleinRequest,
+    _plan_key,
+)
+from ....utils.test import line_params_8k, ring_params_8k
 
 PROMPT = "A man in a red jacket walks a golden retriever along a snowy forest path at sunrise, photorealistic"
 # A traced image vs the eager one where they are not bit-identical
 TRACE_MIN_PSNR_DB = 40.0
+# precision "reordered" / "reduced" images vs "exact" ones (bf16 linears at HiFi4 instead of HiFi2 reach 29.8 dB at 2048)
+PRECISION_MIN_PSNR_DB = 27.0
 
 
 def test_free_other_plans_keeps_the_request_layout():
@@ -110,3 +118,53 @@ def test_traced_request_matches_eager(pcie_ids: tuple[int, ...], group_shape: tu
         for pipeline in pipelines:
             pipeline.close()
         ttnn.close_mesh_device(mesh)
+
+
+# "exact" images from the first case of test_pipeline_4chip_precision, compared against by the later cases.
+_EXACT_IMAGES = {}
+
+
+@pytest.mark.timeout(3600)
+@pytest.mark.parametrize(
+    "device_params",
+    [{**line_params_8k, "l1_small_size": 65536, "trace_region_size": TRACE_REGION_BYTES}],
+    indirect=True,
+)
+@pytest.mark.parametrize("mesh_device", [dp.LINE_GROUP_SHAPE], indirect=True)
+@pytest.mark.parametrize("precision", ["exact", "reordered", "reduced"])
+def test_pipeline_4chip_precision(mesh_device: ttnn.MeshDevice, precision: str) -> None:
+    """A 4-chip Blackhole box (QuietBox: 4x p150, QuietBox 2: 2x p300c) as one (2, 2) mesh on a line, the DP8 group
+    layout: text-only requests are deterministic at 1024 and 2048, traced 1024 matches eager, and "reordered" /
+    "reduced" images are within PRECISION_MIN_PSNR_DB of the "exact" ones when the "exact" case ran first. Each
+    precision gets its own mesh device, as a deployment would."""
+    sp_axis, tp_axis = dp.GROUP_AXES[dp.LINE_GROUP_SHAPE]
+    pipeline = Flux3KleinPipeline.create(
+        mesh_device,
+        sp_axis=sp_axis,
+        tp_axis=tp_axis,
+        topology=ttnn.Topology.Linear,
+        free_other_sizes=True,
+        trace=True,
+        precision=precision,
+    )
+    try:
+        for size in (1024, 2048):
+            request = Flux3KleinRequest(PROMPT, width=size, height=size, seed=0)
+            pipeline._trace = False
+            result = pipeline.generate(request)
+            assert result.image.size == (size, size)
+            assert float(np.asarray(result.image, dtype=np.float32).std()) >= 10, "flat image"
+            assert pipeline.generate(request).image.tobytes() == result.image.tobytes()
+            if size == 1024:
+                pipeline._trace = True
+                traced = pipeline.generate(request).image
+                assert _psnr(traced, result.image) >= TRACE_MIN_PSNR_DB
+            logger.info(f"{precision} {size}: {result.timings}")
+            if precision == "exact":
+                _EXACT_IMAGES[size] = result.image
+            elif size in _EXACT_IMAGES:
+                psnr = _psnr(result.image, _EXACT_IMAGES[size])
+                logger.info(f"{precision} {size}: {psnr:.2f} dB vs exact")
+                assert psnr >= PRECISION_MIN_PSNR_DB, (precision, size)
+    finally:
+        pipeline.close()
