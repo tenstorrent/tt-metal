@@ -24,7 +24,6 @@ jobs:
           run:
             - |
               if (( $(find tt_metal/kernels/ -type f | wc -l) > 8 )); then exit 1; fi
-  # Grep/count of ttnn, tt_lib, and tt_eager under tests/tt_metal. Separate from the AST import checkers.
   - id: check-forbidden-imports
     name: Check forbidden imports
     description: Check ttnn and tt_eager constructs are not used in tt_metal tests

@@ -11,7 +11,6 @@ REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 GITHUB = os.path.join(REPO, ".github", "workflows", "all-static-checks.yaml")
 TORRENT = os.path.join(REPO, ".torrentci", "jobs", "Lint", "static-checks.yaml")
 GATE = os.path.join(REPO, ".torrentci", "jobs", "Gates", "shadow-merge-gate.yaml")
-NOTE = "Grep/count of ttnn, tt_lib, and tt_eager under tests/tt_metal. Separate from the AST import checkers."
 COUNTS = (
     "grep -Rnw 'tests/tt_metal' -e 'ttnn' | wc -l ) > 32",
     "grep -Rnw 'tests/tt_metal' -e 'tt_lib' | wc -l ) > 0",
@@ -55,7 +54,6 @@ def _assert_count_job(body, path):
 
 def test_github_job_counts_tt_metal_names():
     text = _read(GITHUB)
-    assert text.count("\n  # " + NOTE + "\n") == 1
     body = _block(text, "  check-forbidden-imports:", r"^  [A-Za-z0-9-]+:$")
     assert body.startswith("  check-forbidden-imports:")
     assert "check-interleaved-addr-gen-usage" not in body
@@ -64,7 +62,6 @@ def test_github_job_counts_tt_metal_names():
 
 def test_torrentci_job_counts_tt_metal_names():
     text = _read(TORRENT)
-    assert text.count("\n  # " + NOTE + "\n") == 1
     body = _block(text, "  - id: check-forbidden-imports", r"^  - id:")
     assert "check-symlinks-valid" not in body
     _assert_count_job(body, TORRENT)
