@@ -11,8 +11,6 @@ The num_key_heads cases run K != V (the sequence-parallel GDN fold: H = 2, HV = 
 fused and phased paths and check that the host wrapper rejects a num_key_heads that does not fit the inputs.
 """
 
-import os
-
 import pytest
 import torch
 
@@ -22,9 +20,6 @@ from tt_py_test_utils_common.utility_functions import is_blackhole
 pytestmark = pytest.mark.skipif(
     not is_blackhole(), reason="the fused and phased chunk_gated_delta_rule paths are Blackhole-only"
 )
-
-# The simulator runs much slower than silicon, so it covers the fp32 gates only.
-_hw_only = pytest.mark.skipif(bool(os.environ.get("TT_METAL_SIMULATOR")), reason="hardware test only")
 
 CHUNK = 32
 DIM = 128  # K == V: the flat q/k path assumes it unless num_key_heads is given
@@ -115,9 +110,7 @@ def _check_flat(device, B, T, H, HV, K, V, gate_dtype, seed, num_key_heads=None,
     assert pcc_s > 0.999, f"final state PCC {pcc_s}"
 
 
-@pytest.mark.parametrize(
-    "gate_dtype", [ttnn.float32, pytest.param(ttnn.bfloat16, marks=_hw_only)], ids=["g_fp32", "g_bf16"]
-)
+@pytest.mark.parametrize("gate_dtype", [ttnn.float32, ttnn.bfloat16], ids=["g_fp32", "g_bf16"])
 @pytest.mark.parametrize(
     "batch, num_k_heads, num_v_heads, seq",
     [
@@ -140,7 +133,7 @@ def test_flat_gates_vs_golden(device, batch, num_k_heads, num_v_heads, seq, gate
 
 @pytest.mark.parametrize(
     "path",
-    ["auto", pytest.param("fused", marks=_hw_only), pytest.param("phased", marks=_hw_only)],
+    ["auto", "fused", "phased"],
 )
 def test_flat_key_heads_k_ne_v(device, path):
     """K != V through the flat path (H = 2, HV = 6, K = 128, V = 256: one TP8 device of the sequence-parallel fold)."""

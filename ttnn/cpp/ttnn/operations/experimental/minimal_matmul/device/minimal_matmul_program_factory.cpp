@@ -95,22 +95,22 @@ void append_accessors(
     const std::optional<const Tensor>& ag_input_tensor = std::nullopt,
     const std::optional<const Tensor>& ternary_a_tensor = std::nullopt,
     const std::optional<const Tensor>& ternary_b_tensor = std::nullopt) {
-    tt::tt_metal::TensorAccessorArgs(*main_tensor.buffer()).append_to(args);
+    tt::tt_metal::TensorAccessorArgs(main_tensor.mesh_tensor()).append_to(args);
     for (const auto& output_tensor : output_tensors) {
-        tt::tt_metal::TensorAccessorArgs(*output_tensor.buffer()).append_to(args);
+        tt::tt_metal::TensorAccessorArgs(output_tensor.mesh_tensor()).append_to(args);
     }
     if (bias_tensor.has_value()) {
-        tt::tt_metal::TensorAccessorArgs(*bias_tensor.value().buffer()).append_to(args);
+        tt::tt_metal::TensorAccessorArgs(bias_tensor.value().mesh_tensor()).append_to(args);
     }
     // AG input must come before ternary to match kernel accessor order
     if (ag_input_tensor.has_value()) {
-        tt::tt_metal::TensorAccessorArgs(*ag_input_tensor.value().buffer()).append_to(args);
+        tt::tt_metal::TensorAccessorArgs(ag_input_tensor.value().mesh_tensor()).append_to(args);
     }
     if (ternary_a_tensor.has_value()) {
-        tt::tt_metal::TensorAccessorArgs(*ternary_a_tensor.value().buffer()).append_to(args);
+        tt::tt_metal::TensorAccessorArgs(ternary_a_tensor.value().mesh_tensor()).append_to(args);
     }
     if (ternary_b_tensor.has_value()) {
-        tt::tt_metal::TensorAccessorArgs(*ternary_b_tensor.value().buffer()).append_to(args);
+        tt::tt_metal::TensorAccessorArgs(ternary_b_tensor.value().mesh_tensor()).append_to(args);
     }
 }
 
@@ -763,12 +763,12 @@ MinimalMatmulProgramFactory::shared_variables_t minimal_matmul_factory_helper_co
         push_buffer(args, ternary_a_buffer);
         push_buffer(args, ternary_b_buffer);
         for (const auto& output_tensor : output_tensors) {
-            args.push_back(output_tensor.buffer());
+            args.push_back(output_tensor.mesh_tensor());
         }
         if (fuse_srs) {
             // OpSignaler's core-invariant args: the kernels read them at Crta::Dm::signaler_base(N_chunks), right after
             // the N_chunks outputs (the slots before them are fixed by the static_assert above).
-            TT_ASSERT(
+            TT_FATAL(
                 output_tensors.size() == N_chunks,
                 "minimal_matmul: {} outputs for {} chunks",
                 output_tensors.size(),
@@ -894,7 +894,6 @@ MinimalMatmulProgramFactory::shared_variables_t minimal_matmul_factory_helper_co
             in0_args.append(fused_args);
         }
         if (fuse_srs) {
-            // The signaler's core lists are the same on every core: they ride in the common args (dm_common_args).
             in0_args.push_back(static_cast<uint32_t>(core_id));
             // Per-core signaling: L1 base of the RS cores' per-MM-core progress counter array
             in0_args.push_back(srs_fused_op_signaler->mm_progress_counters_buffer);
@@ -934,7 +933,6 @@ MinimalMatmulProgramFactory::shared_variables_t minimal_matmul_factory_helper_co
             in1_args.append(fused_args);
         }
         if (fuse_srs) {
-            // The signaler's core lists are the same on every core: they ride in the common args (dm_common_args).
             in1_args.push_back(static_cast<uint32_t>(core_id));
             // Per-core signaling: L1 base of the RS cores' per-MM-core progress counter array
             in1_args.push_back(srs_fused_op_signaler->mm_progress_counters_buffer);

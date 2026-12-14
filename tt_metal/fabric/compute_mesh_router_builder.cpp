@@ -20,7 +20,7 @@
 #include "impl/kernels/kernel.hpp"
 #include "llrt/rtoptions.hpp"
 #include "llrt/tt_cluster.hpp"
-#include <tt-metalium/experimental/fabric/control_plane.hpp>
+#include "tt_metal/fabric/control_plane.hpp"
 #include <tt-metalium/workload/legacy/host_api.hpp>
 #include "llrt/metal_soc_descriptor.hpp"
 #include "tt-metalium/execution/slow_dispatch.hpp"
@@ -757,6 +757,25 @@ void ComputeMeshRouterBuilder::connect_to_downstream_channel(
         channel);
 }
 
+void ComputeMeshRouterBuilder::connect_inter_domain_relay(
+    ComputeMeshRouterBuilder& target, uint32_t channel, bool split) {
+    auto* target_builder = dynamic_cast<FabricEriscDatamoverBuilder*>(target.get_builder_for_vc_channel(0, channel));
+    TT_FATAL(target_builder != nullptr, "inter-domain relay into a router that is not an ERISC router");
+    erisc_builder_->setup_inter_domain_relay(*target_builder, target.vc_shape_.flat_sender_id(0, channel), channel);
+    erisc_builder_->inter_domain_relay_->split = split;
+}
+
+void ComputeMeshRouterBuilder::connect_inter_domain_scatter(ComputeMeshRouterBuilder& downstream, uint32_t channel) {
+    // the scatter bank is listed as VC0's downstream connections (a perimeter router has no VC0 receiver)
+    erisc_builder_->setup_downstream_vc_connection(
+        downstream.get_builder_for_vc_channel(2, channel), 0, 2, downstream.vc_shape_.flat_sender_id(2, channel), channel);
+    erisc_builder_->inter_domain_scatter_ = true;
+}
+
+void ComputeMeshRouterBuilder::connect_inter_domain_receive_relay(ComputeMeshRouterBuilder& owner) {
+    erisc_builder_->setup_inter_domain_receive_relay(*owner.erisc_builder_);
+}
+
 void ComputeMeshRouterBuilder::establish_connections_to_router(ComputeMeshRouterBuilder& downstream_router) {
     // Establish VC connections between this router and the specified downstream router
     // This function does NOT iterate through targets - it connects to the single downstream_router passed in.
@@ -988,14 +1007,11 @@ void ComputeMeshRouterBuilder::create_kernel(tt::tt_metal::Program& program, con
     // Configure for host signal wait
     erisc_builder_->set_wait_for_host_signal(true);
 
-    // Get runtime args (same for all RISC cores)
-    const std::vector<uint32_t> rt_args = erisc_builder_->get_runtime_args();
-
     const auto num_enabled_risc_cores = get_configured_risc_count();
 
     for (uint32_t risc_id = 0; risc_id < num_enabled_risc_cores; risc_id++) {
-        // Get compile-time args (positional + named) and append cluster-wide coordination info
-        auto [ct_args, named_ct_args] = erisc_builder_->get_compile_time_args(risc_id);
+        // Get the named compile-time args and append cluster-wide coordination info
+        auto named_ct_args = erisc_builder_->get_compile_time_args(risc_id);
 
         const auto is_master_risc_core = (eth_chan == ctx.master_router_chan) && (risc_id == 0);
         named_ct_args["IS_LOCAL_HANDSHAKE_MASTER"] = is_master_risc_core;
@@ -1021,12 +1037,12 @@ void ComputeMeshRouterBuilder::create_kernel(tt::tt_metal::Program& program, con
             tt::tt_metal::EthernetConfig{
                 .noc = erisc_builder_->config.risc_configs[risc_id].get_configured_noc(),
                 .processor = proc,
-                .compile_args = ct_args,
+                .compile_args = {},
                 .defines = defines,
                 .named_compile_args = named_ct_args,
                 .opt_level = opt_level});
 
-        tt::tt_metal::SetRuntimeArgs(program, kernel, eth_logical_core, rt_args);
+        tt::tt_metal::SetRuntimeArgs(program, kernel, eth_logical_core, erisc_builder_->get_runtime_args(risc_id));
     }
 
     log_debug(

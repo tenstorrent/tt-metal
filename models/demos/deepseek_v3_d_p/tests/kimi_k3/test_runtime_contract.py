@@ -3,7 +3,7 @@
 
 """The seam between the shared prefill runtime and Kimi-K3's own transformer.
 
-`TtPrefillRuntime._build_model` calls `self.MODEL_CLS(...)` with a fixed keyword list. Kimi-K3's
+`TtPrefillRuntime._build_model` constructs `MODEL_CLS` through `_new_model` with a fixed keyword list. Kimi-K3's
 transformer names the model-level knobs it understands and forwards the rest to `TtKimiK3Block` as
 `**block_kwargs`, so a knob added upstream and NOT named here does not fail at the seam -- it
 silently becomes a block argument and raises `TypeError` on the first layer, after mesh bringup and
@@ -13,8 +13,9 @@ weight load. That is a long way to travel for a signature mismatch, and it is on
 `tp_shard_kv` did exactly this: it arrived with GLM-5.3's 2D KV sharding (#51968), after the branch's
 merge-base, and broke every runner construction until it was named.
 
-Hardware-free: this reads the call site's keyword list out of the source and binds it against the two
-signatures. No mesh, no weights, no checkpoint.
+Hardware-free: this records the keywords that reach `MODEL_CLS` from the real build path, reads the
+other call sites' keyword lists out of the source, and binds them against the signatures. No mesh, no
+weights, no checkpoint.
 """
 
 from __future__ import annotations
@@ -51,14 +52,14 @@ from models.demos.deepseek_v3_d_p.tt.kimi_k3.transformer import TtKimiK3Transfor
 _RUNTIME_SRC = Path(__file__).parents[2] / "tt" / "tt_prefill_runtime.py"
 
 
-def _call_sites(callee: str, expected: int = 1) -> list[ast.Call]:
-    """The calls to `callee` in `TtPrefillRuntime`, read off the source."""
+def _call_sites(callee: str, expected: int = 1, *, bindable: bool = True) -> list[ast.Call]:
+    """The calls to `callee` in `TtPrefillRuntime`, read off the source; `bindable=False` only counts them."""
     tree = ast.parse(_RUNTIME_SRC.read_text(encoding="utf-8"))
     calls = [node for node in ast.walk(tree) if isinstance(node, ast.Call) and ast.unparse(node.func) == callee]
     assert (
         len(calls) == expected
     ), f"expected {expected} {callee} call site(s), found {len(calls)}; the test needs updating, not deleting"
-    for call in calls:
+    for call in calls if bindable else ():
         assert not any(isinstance(arg, ast.Starred) for arg in call.args) and all(
             kw.arg or ast.unparse(kw.value).startswith("self._seed_kwargs(") for kw in call.keywords
         ), f"{callee} is called with */** expansion, which this test cannot bind; the test needs updating"
@@ -70,8 +71,24 @@ def _bind(func, call: ast.Call, *leading) -> None:
 
 
 def _model_cls_kwargs() -> list[str]:
-    """The keywords `_build_model` passes to `MODEL_CLS`."""
-    return [kw.arg for kw in _call_sites("self.MODEL_CLS")[0].keywords]
+    """The keywords Kimi-K3's runtime passes to `MODEL_CLS`, recorded at the constructor.
+
+    `_new_model` forwards its keywords with `**`, so they cannot be read off one call site; the real
+    `_build_model_layers` runs on a bare runtime with a recording `MODEL_CLS` instead, through whatever
+    `_new_model` Kimi-K3 resolves. The source checks keep that the only build path.
+    """
+    from models.demos.deepseek_v3_d_p.tt.kimi_k3.runtime import TtKimiK3Runtime
+
+    _call_sites("self.MODEL_CLS", bindable=False)
+    _call_sites("self._new_model")
+    runtime = object.__new__(TtKimiK3Runtime)
+    runtime.config = Mock(mtp_levels=0)
+    runtime.mesh_device = runtime.hf_config = runtime.mtp_predictor = None
+    runtime.MODEL_CLS = Mock()
+    runtime._build_model_layers(None, {})
+    runtime.MODEL_CLS.assert_called_once()
+    assert not runtime.MODEL_CLS.call_args.args, "MODEL_CLS takes keywords only; the test needs updating"
+    return list(runtime.MODEL_CLS.call_args.kwargs)
 
 
 def test_every_runtime_kwarg_binds_to_the_transformer_or_the_block():
@@ -206,29 +223,29 @@ def test_the_block_kwargs_that_are_swept_through_are_genuinely_block_level():
     )
 
 
-@pytest.mark.parametrize("sp_axis,tp_axis", [(0, 1), (1, 0)])
-def test_kda_construction_passes_global_and_local_geometry(monkeypatch, sp_axis, tp_axis):
+@pytest.mark.parametrize("mesh_shape,summary_group_chunks", [((8, 4), 10), ((4, 4), 20)], ids=["8x4", "4x4"])
+def test_kda_construction_passes_global_and_local_geometry(monkeypatch, mesh_shape, summary_group_chunks):
     constructor = create_autospec(ttKDA)
     constructor.return_value.convolution_page_channels = KDA_CONVOLUTION_PAGE_CHANNELS
     monkeypatch.setattr("models.demos.deepseek_v3_d_p.tt.kda.kda.ttKDA", constructor)
     monkeypatch.setattr("models.demos.deepseek_v3_d_p.tt.tt_ccl.get_tt_ccl", lambda device: None)
     build_attention(
-        SimpleNamespace(shape=(8, 4)),
+        SimpleNamespace(shape=mesh_shape),
         None,
         None,
         {},
         1,
         SimpleNamespace(is_mla=lambda layer: False),
         seq_len=2560,
-        sp_axis=sp_axis,
-        tp_axis=tp_axis,
+        sp_axis=0,
+        tp_axis=1,
         topology=(ttnn.Topology.Linear, ttnn.Topology.Linear),
     )
     kwargs = constructor.call_args.kwargs
     assert kwargs["active_seq_len"] == 2560
     assert kwargs["program_config"].convolution_page_channels == KDA_CONVOLUTION_PAGE_CHANNELS
     # SP8 owns 320 rows (10 chunks); SP4 owns 640 rows (20 chunks).
-    assert kwargs["program_config"].recurrence.summary_group_chunks == (10 if sp_axis == 0 else 20)
+    assert kwargs["program_config"].recurrence.summary_group_chunks == summary_group_chunks
 
 
 @pytest.mark.parametrize("host_start,host_end", [(None, None), (672, None), (672, 704), (0, 32)])
@@ -496,8 +513,8 @@ def test_build_runtime_hands_the_forward_budget_to_the_runtime(monkeypatch, adap
         gate_mode_name="DEVICE_FP32",
         kv_only_last_layer=False,
         weight_cache_path=None,
-        sp_axis=1,
-        tp_axis=0,
+        sp_axis=0,
+        tp_axis=1,
         use_trace=True,
         forward_chunks=2,
     )

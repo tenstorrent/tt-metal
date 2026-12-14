@@ -168,6 +168,39 @@ std::span<const ElementType> src_data(size_t num_elements) {
     return {data.data() + first, num_elements};
 }
 
+// Holding one full-size host copy per device does not fit in host memory on a 32-device mesh with
+// the 12 GB case, so devices are read back this many at a time into reused host buffers.
+constexpr size_t max_devices_per_readback = 8;
+
+// Reads `mesh_buffer` back from every device of `mesh_device` and checks that each holds `src`.
+void read_back_and_check(
+    MeshDevice& mesh_device, const std::shared_ptr<MeshBuffer>& mesh_buffer, std::span<const ElementType> src) {
+    std::vector<MeshCoordinate> coords;
+    for (const auto& coord : MeshCoordinateRange(mesh_device.shape())) {
+        coords.push_back(coord);
+    }
+    std::vector<std::vector<ElementType>> dst(std::min(coords.size(), max_devices_per_readback));
+    for (size_t first = 0; first < coords.size(); first += dst.size()) {
+        const size_t count = std::min(dst.size(), coords.size() - first);
+        std::vector<ShardDataTransfer> output_shards;
+        output_shards.reserve(count);
+        for (size_t i = 0; i < count; ++i) {
+            // Zero the buffer before every read, so a read that wrote nothing cannot pass on the previous batch's data.
+            dst[i].assign(src.size(), 0);
+            output_shards.emplace_back(ShardDataTransfer{coords[first + i]}.host_data(dst[i].data()));
+        }
+        mesh_device.mesh_command_queue(0).enqueue_read_shards(output_shards, mesh_buffer, true);
+
+        for (size_t i = 0; i < count; ++i) {
+            const MeshCoordinate& coord = coords[first + i];
+            const std::string context =
+                "Device coord (" + std::to_string(coord[0]) + "," + std::to_string(coord[1]) + ")";
+            print_mismatch_ranges<ElementType>(src, dst[i], context);
+            EXPECT_TRUE(std::ranges::equal(dst[i], src)) << context;
+        }
+    }
+}
+
 bool validate_interleaved_test_inputs(size_t size, MeshDevice& mesh_device) {
     const size_t num_dram_channels = mesh_device.num_dram_channels();
     const DeviceAddr available_size_per_bank = mesh_device.allocator()->get_bank_size(BufferType::DRAM);
@@ -228,23 +261,8 @@ TEST_P(InterleavedMeshBufferTestSuite, NIGHTLY_DRAMReadback) {
             distributed::ShardDataTransfer{coord}.host_data(const_cast<ElementType*>(src.data())));
     }
 
-    std::unordered_map<distributed::MeshCoordinate, std::vector<ElementType>> dst_vec = {};
-    std::vector<distributed::ShardDataTransfer> output_shards = {};
-    output_shards.reserve(mesh_size);
-    for (const auto& coord : coord_range) {
-        dst_vec[coord] = std::vector<ElementType>(num_elements, 0);
-        output_shards.emplace_back(distributed::ShardDataTransfer{coord}.host_data(dst_vec[coord].data()));
-    }
-
-    mesh_device_->mesh_command_queue().enqueue_write_shards(mesh_buffer, input_shards, false);
-    mesh_device_->mesh_command_queue().enqueue_read_shards(output_shards, mesh_buffer, true);
-
-    for (auto& dst : dst_vec) {
-        std::string context =
-            "Device coord (" + std::to_string(dst.first[0]) + "," + std::to_string(dst.first[1]) + ")";
-        print_mismatch_ranges<ElementType>(src, dst.second, context);
-        EXPECT_TRUE(std::ranges::equal(dst.second, src));
-    }
+    mesh_device_->mesh_command_queue(0).enqueue_write_shards(mesh_buffer, input_shards, false);
+    read_back_and_check(*mesh_device_, mesh_buffer, src);
 }
 
 INSTANTIATE_TEST_SUITE_P(
@@ -493,23 +511,8 @@ TEST_P(ShardedMeshBufferTestSuite, NIGHTLY_DRAMReadback) {
             distributed::ShardDataTransfer{coord}.host_data(const_cast<ElementType*>(src.data())));
     }
 
-    std::unordered_map<distributed::MeshCoordinate, std::vector<ElementType>> dst_vec = {};
-    std::vector<distributed::ShardDataTransfer> output_shards = {};
-    output_shards.reserve(mesh_size);
-    for (const auto& coord : coord_range) {
-        dst_vec[coord] = std::vector<ElementType>(device_tensor_size / ElementSize, 0);
-        output_shards.emplace_back(distributed::ShardDataTransfer{coord}.host_data(dst_vec[coord].data()));
-    }
-
-    mesh_device_->mesh_command_queue().enqueue_write_shards(mesh_buffer, input_shards, false);
-    mesh_device_->mesh_command_queue().enqueue_read_shards(output_shards, mesh_buffer, true);
-
-    for (auto& dst : dst_vec) {
-        std::string context =
-            "Device coord (" + std::to_string(dst.first[0]) + "," + std::to_string(dst.first[1]) + ")";
-        print_mismatch_ranges<ElementType>(src, dst.second, context);
-        EXPECT_TRUE(std::ranges::equal(dst.second, src));
-    }
+    mesh_device_->mesh_command_queue(0).enqueue_write_shards(mesh_buffer, input_shards, false);
+    read_back_and_check(*mesh_device_, mesh_buffer, src);
 }
 
 INSTANTIATE_TEST_SUITE_P(

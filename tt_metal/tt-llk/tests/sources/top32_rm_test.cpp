@@ -120,6 +120,8 @@ inline std::uint32_t chunk_num_faces(std::uint32_t first, std::uint32_t row_elem
 static constexpr std::uint32_t ELEMENTS_PER_TILE = 32 * 32;
 
 static constexpr bool PRE_SORTED_MODE = (TOP32_MODE == 1);
+// Held mode programs ADDR_MOD_6 once per row, so every SFPU step runs with own_addrmod = false.
+static constexpr bool OWN_ADDRMOD = !TOP32_HELD_ADDRMOD;
 
 // Through the Metal wrappers the unpack branch is the wrapper's choice (Int32 src to Dest, the
 // rest through SrcA) while the math thread branches on unpack_to_dest. For the non-Int32 formats
@@ -268,7 +270,6 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const FormatConfig& formats = params.formats;
 #endif
 #ifndef SPEED_OF_LIGHT
-    const std::uint32_t LOOP_FACTOR = params.LOOP_FACTOR;
     const Operand& buffer_A         = params.buffer_A;
     const Operand& buffer_B         = params.buffer_B;
     const std::uint32_t top32_row_elements = params.TOP32_ROW_ELEMENTS;
@@ -378,17 +379,20 @@ void run_kernel(RUNTIME_PARAMETERS params)
                 {
                     // The row-major Top32 tail leaves specialized unpack geometry behind.
                     // Restore the canonical transpose configuration before the next row.
-                    if (loop + 1 < LOOP_FACTOR && tail_first < top32_row_elements)
+                    if constexpr (LOOP_FACTOR > 1)
                     {
-                        _llk_unpack_hw_configure_<is_fp32_dest_acc_en>(
-                            formats.unpack_A_src,
-                            formats.unpack_B_src,
-                            formats.unpack_A_dst,
-                            formats.unpack_B_dst,
-                            FACE_R_DIM,
-                            FACE_R_DIM,
-                            TILE_NUM_FACES,
-                            TILE_NUM_FACES);
+                        if (loop + 1 < LOOP_FACTOR && tail_first < top32_row_elements)
+                        {
+                            _llk_unpack_hw_configure_<is_fp32_dest_acc_en>(
+                                formats.unpack_A_src,
+                                formats.unpack_B_src,
+                                formats.unpack_A_dst,
+                                formats.unpack_B_dst,
+                                FACE_R_DIM,
+                                FACE_R_DIM,
+                                TILE_NUM_FACES,
+                                TILE_NUM_FACES);
+                        }
                     }
                 }
             }
@@ -452,10 +456,10 @@ static constexpr bool ASCENDING  = true;
 inline void top32_phases_steps(std::uint32_t dst_tile, bool direction)
 {
 #if TOP32_VIA_WRAPPERS
-    llk_math_deepseek_top32_rm_local_sort<false /* APPROXIMATE */, is_fp32_dest_acc_en>(dst_tile, static_cast<int>(direction));
+    llk_math_deepseek_top32_rm_local_sort<false /* APPROXIMATE */, is_fp32_dest_acc_en, OWN_ADDRMOD>(dst_tile, static_cast<int>(direction));
 #else
     _llk_math_eltwise_unary_sfpu_params_(
-        ckernel::sfpu::_bitonic_top32_phases_steps_<false /* APPROXIMATION_MODE */, is_fp32_dest_acc_en>,
+        ckernel::sfpu::_bitonic_top32_phases_steps_<false /* APPROXIMATION_MODE */, is_fp32_dest_acc_en, OWN_ADDRMOD>,
         dst_tile,
         VectorMode::RC_custom,
         static_cast<int>(direction));
@@ -478,10 +482,14 @@ inline void top32_merge(std::uint32_t dst_tile, bool across_tiles)
 inline void top32_rebuild(std::uint32_t dst_tile, bool direction, bool skip_second)
 {
 #if TOP32_VIA_WRAPPERS
-    llk_math_deepseek_top32_rm_rebuild<false /* APPROXIMATE */, is_fp32_dest_acc_en>(dst_tile, direction, skip_second);
+    llk_math_deepseek_top32_rm_rebuild<false /* APPROXIMATE */, is_fp32_dest_acc_en, OWN_ADDRMOD>(dst_tile, direction, skip_second);
 #else
     _llk_math_eltwise_unary_sfpu_params_(
-        ckernel::sfpu::_bitonic_top32_rebuild_<false /* APPROXIMATION_MODE */, is_fp32_dest_acc_en>, dst_tile, VectorMode::RC_custom, direction, skip_second);
+        ckernel::sfpu::_bitonic_top32_rebuild_<false /* APPROXIMATION_MODE */, is_fp32_dest_acc_en, OWN_ADDRMOD>,
+        dst_tile,
+        VectorMode::RC_custom,
+        direction,
+        skip_second);
 #endif
 }
 
@@ -493,10 +501,10 @@ template <bool top_min>
 inline void top32_pre_sorted_prep(std::uint32_t dst_tile)
 {
 #if TOP32_VIA_WRAPPERS
-    llk_math_deepseek_top32_of_1024_rm_pre_sorted_prep<false /* APPROXIMATE */, is_fp32_dest_acc_en, top_min>(dst_tile);
+    llk_math_deepseek_top32_of_1024_rm_pre_sorted_prep<false /* APPROXIMATE */, is_fp32_dest_acc_en, top_min, OWN_ADDRMOD>(dst_tile);
 #else
     _llk_math_eltwise_unary_sfpu_params_(
-        ckernel::sfpu::_bitonic_top32_of_1024_rm_pre_sorted_prep_<false /* APPROXIMATION_MODE */, is_fp32_dest_acc_en, top_min>,
+        ckernel::sfpu::_bitonic_top32_of_1024_rm_pre_sorted_prep_<false /* APPROXIMATION_MODE */, is_fp32_dest_acc_en, top_min, OWN_ADDRMOD>,
         dst_tile,
         VectorMode::RC_custom,
         dst_tile);
@@ -506,10 +514,10 @@ inline void top32_pre_sorted_prep(std::uint32_t dst_tile)
 inline void top32_pre_sorted_combine(std::uint32_t dst_tile)
 {
 #if TOP32_VIA_WRAPPERS
-    llk_math_deepseek_top32_of_1024_rm_pre_sorted_combine<false /* APPROXIMATE */, is_fp32_dest_acc_en>(dst_tile);
+    llk_math_deepseek_top32_of_1024_rm_pre_sorted_combine<false /* APPROXIMATE */, is_fp32_dest_acc_en, OWN_ADDRMOD>(dst_tile);
 #else
     _llk_math_eltwise_unary_sfpu_params_(
-        ckernel::sfpu::_bitonic_top32_of_1024_rm_pre_sorted_combine_<false /* APPROXIMATION_MODE */, is_fp32_dest_acc_en>,
+        ckernel::sfpu::_bitonic_top32_of_1024_rm_pre_sorted_combine_<false /* APPROXIMATION_MODE */, is_fp32_dest_acc_en, OWN_ADDRMOD>,
         dst_tile,
         VectorMode::RC_custom,
         dst_tile);
@@ -519,10 +527,10 @@ inline void top32_pre_sorted_combine(std::uint32_t dst_tile)
 inline void top32_pre_sorted_final(std::uint32_t dst_tile)
 {
 #if TOP32_VIA_WRAPPERS
-    llk_math_deepseek_top32_of_1024_rm_pre_sorted_final<false /* APPROXIMATE */, is_fp32_dest_acc_en>(dst_tile);
+    llk_math_deepseek_top32_of_1024_rm_pre_sorted_final<false /* APPROXIMATE */, is_fp32_dest_acc_en, OWN_ADDRMOD>(dst_tile);
 #else
     _llk_math_eltwise_unary_sfpu_params_(
-        ckernel::sfpu::_bitonic_top32_of_1024_rm_pre_sorted_final_<false /* APPROXIMATION_MODE */, is_fp32_dest_acc_en>,
+        ckernel::sfpu::_bitonic_top32_of_1024_rm_pre_sorted_final_<false /* APPROXIMATION_MODE */, is_fp32_dest_acc_en, OWN_ADDRMOD>,
         dst_tile,
         VectorMode::RC_custom,
         dst_tile);
@@ -570,6 +578,31 @@ inline void copy_chunk_to_dest(std::uint32_t dst_tile, std::uint32_t num_faces, 
     else
     {
         _llk_math_top32_rm_<DST_SYNC, is_fp32_dest_acc_en, false /* unpack_to_dest */>(dst_tile, src_format, dst_format, num_faces);
+    }
+}
+
+// Held mode: ADDR_MOD_6 is programmed once after the init and restored once at the end of the row.
+inline void top32_hold_addrmod()
+{
+    if constexpr (!OWN_ADDRMOD)
+    {
+#if TOP32_VIA_WRAPPERS
+        llk_math_deepseek_top32_rm_configure_addrmod();
+#else
+        ckernel::sfpu::_top32_rm_configure_addrmod_();
+#endif
+    }
+}
+
+inline void top32_release_addrmod()
+{
+    if constexpr (!OWN_ADDRMOD)
+    {
+#if TOP32_VIA_WRAPPERS
+        llk_math_deepseek_top32_rm_restore_addrmod();
+#else
+        ckernel::sfpu::_top32_rm_restore_addrmod_();
+#endif
     }
 }
 
@@ -639,7 +672,6 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const FormatConfig& formats = params.formats;
 #endif
 #ifndef SPEED_OF_LIGHT
-    const std::uint32_t LOOP_FACTOR = params.LOOP_FACTOR;
     const std::uint32_t top32_row_elements = params.TOP32_ROW_ELEMENTS;
 #else
     constexpr std::uint32_t top32_row_elements = TOP32_ROW_ELEMENTS;
@@ -693,6 +725,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
         _llk_math_eltwise_unary_sfpu_init_<SfpuType::unused>();
         ckernel::sfpu::_top32_rm_init_();
 #endif
+        top32_hold_addrmod();
 
         top32_pre_sorted_prep<false /* top_min: descending */>(VALUE_TILE);
 
@@ -741,6 +774,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
                     _llk_math_eltwise_unary_sfpu_init_<SfpuType::unused>();
                     ckernel::sfpu::_top32_rm_init_();
 #endif
+                    top32_hold_addrmod();
 
                     for (std::uint32_t first = 0; first < top32_row_elements; first += ELEMENTS_PER_CHUNK)
                     {
@@ -773,6 +807,8 @@ void run_kernel(RUNTIME_PARAMETERS params)
                     }
                 }
 
+                top32_release_addrmod();
+
                 if constexpr (PERF_RUN_TYPE == PerfRunType::L1_TO_L1)
                 {
                     _llk_math_dest_section_done_<DST_SYNC, is_fp32_dest_acc_en>();
@@ -800,7 +836,6 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const FormatConfig& formats = params.formats;
 #endif
 #ifndef SPEED_OF_LIGHT
-    const std::uint32_t LOOP_FACTOR         = params.LOOP_FACTOR;
     const Operand& buffer_Res               = params.buffer_Res;
     const std::uint32_t top32_result_stride = params.TOP32_RESULT_STRIDE;
 #else

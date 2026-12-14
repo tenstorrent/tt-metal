@@ -88,6 +88,10 @@ def test_declares_the_contract_rail(adapter):
     assert caps["supports_chunked_prefill"] is True
     assert caps["supports_async_decode"] is False
     assert caps["supports_async_spec_decode"] is False
+    # Device grammar is the plain class's; neither spec rail takes a grammar mask.
+    assert adapter.Gemma4ForCausalLM.model_capabilities["supports_device_grammar"] is True
+    assert caps["supports_device_grammar"] is False
+    assert adapter.Gemma4MTPContractForCausalLM.model_capabilities["supports_device_grammar"] is False
 
     # -- the MTP rail: declares the contract rail
     caps = adapter.Gemma4MTPContractForCausalLM.model_capabilities
@@ -2532,6 +2536,8 @@ def test_sampled_request_after_greedy_completion_uses_the_real_decode_contract(
     monkeypatch.setattr(model, "_clear_sequential_batch_page_tables", lambda: None, raising=False)
     monkeypatch.setattr(model, "mode", "prefill", raising=False)
     monkeypatch.setattr(model, "data_parallel", 1, raising=False)
+    monkeypatch.setattr(model, "_deferred_decode_sampling_failed", False, raising=False)
+    monkeypatch.setattr(model, "_pending_deferred_decode_sampling", None, raising=False)
     monkeypatch.setattr(model.model[0], "switch_mode", lambda mode: None, raising=False)
     monkeypatch.setattr(model, "_decode_forward_trace_text", trace, raising=False)
     monkeypatch.setattr(model, "sample_decode_on_device", sample, raising=False)

@@ -9,7 +9,6 @@
 #include <tt-metalium/workload/legacy/program_descriptors.hpp>
 #include <tt-metalium/workload/legacy/workload_descriptor.hpp>
 #include <array>
-#include <span>
 #include <vector>
 #include <tt-metalium/utils/work_split.hpp>
 #include <tt-metalium/utils/math.hpp>
@@ -118,8 +117,7 @@ uint32_t counter_address(const std::optional<const Tensor>& counters) {
     return static_cast<uint32_t>(counters->mesh_buffer().address());
 }
 
-// Every per-core slot of the caller-owned progress and credit counters, in the order the full override writes them:
-// visit(counter, args, index).
+// Every per-core slot of the caller-owned progress and credit counters: visit(counter, args, index).
 template <typename Visit>
 void for_each_counter_slot(
     tt::tt_metal::Program& program,
@@ -220,7 +218,6 @@ MinimalMatmulStridedReduceScatterAsyncMeshWorkloadFactory::create_mesh_workload(
     const ttnn::MeshCoordinateRangeSet& tensor_coords,
     const MinimalMatmulStridedReduceScatterAsyncInputs& tensor_args,
     std::vector<Tensor>& tensor_return_value) {
-    // override_runtime_arguments patches values that are the same on every chip, so it handles merged ranges.
     auto adapted = descriptor_adapter_t::create_mesh_workload(
         operation_attributes, tensor_coords, tensor_args, tensor_return_value, ttnn::MergePerDevicePrograms{});
     std::unordered_map<ttnn::MeshCoordinateRange, shared_variables_t> shared_variables;
@@ -241,7 +238,8 @@ void MinimalMatmulStridedReduceScatterAsyncMeshWorkloadFactory::override_runtime
         // Every tensor address is a common runtime arg, rewritten here; the caller-owned counters are per-core args,
         // rewritten below, and the op-owned counter scratch never moves. On a merged range these writes reach every
         // chip only while none of these words lies in a per-device field (where a device's values win, see
-        // SetRuntimeArgsPerDevice): they are the same on every chip when the program is built.
+        // SetRuntimeArgsPerDevice): they are the same on every chip when the program is built. my_chip_id, the one
+        // common arg that differs per chip, is a per-device field and is never rewritten here.
         override_common_runtime_arguments(program, operation_attributes, tensor_args, tensor_return_value);
         auto& counters = shared.counters;
         // Recorded once: counter presence, mm_window_blocks and the RS intermediate's memory config are in the program
@@ -416,7 +414,6 @@ FusedProgram minimal_matmul_strided_reduce_scatter_async_program(
         mm_optional_input_tensor);
 
     // override_runtime_arguments addresses the kernels by these fixed indices.
-    using Factory = MinimalMatmulStridedReduceScatterAsyncProgramFactory;
     TT_FATAL(
         rs_shared_variables.reader_kernel_id == Factory::kReaderKernelIdx &&
             rs_shared_variables.writer_kernel_id == Factory::kWriterKernelIdx &&
