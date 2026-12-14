@@ -111,6 +111,16 @@ def split_clip(clip, chunk_num_frames: int, frame_pre_padding: int, token_drop: 
     return pieces[0], (pieces[1] if len(pieces) > 1 else None)
 
 
+def kept_frame_ranges(num_frames: int, chunk_num_frames: int, frame_pre_padding: int, token_drop: int) -> tuple:
+    """The ``(start, stop)`` frame ranges of a ``num_frames`` clip that `split_clip` keeps.
+
+    A clip of only those frames, in order, splits into the same pieces with
+    ``chunk_num_frames - frame_pre_padding`` frames a chunk and no pre-padding.
+    """
+    starts = range(frame_pre_padding, num_frames, chunk_num_frames)[: int(token_drop > 0) + 1]
+    return tuple((start, min(start - frame_pre_padding + chunk_num_frames, num_frames)) for start in starts)
+
+
 # Temporaries the size of a seam are fresh memory on every decode, and on a serving box whose RAM
 # is mostly page cache those faults stall for seconds. The seam goes frame by frame through two
 # frames each joining thread keeps, and the threads stay.

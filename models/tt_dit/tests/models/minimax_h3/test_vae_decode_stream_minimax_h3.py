@@ -12,11 +12,7 @@ import pytest
 import torch
 
 from ....models.vae.minimax_h3 import vae_minimax_h3 as vm
-from ....models.vae.minimax_h3.temporal_minimax_h3 import (
-    assemble_clip_parts,
-    clip_frames,
-    clip_num_frames,
-)
+from ....models.vae.minimax_h3.temporal_minimax_h3 import assemble_clip_parts, clip_frames, clip_num_frames
 
 
 def _vae(decode_clips, assemble_beside_decode=False):
@@ -24,6 +20,7 @@ def _vae(decode_clips, assemble_beside_decode=False):
     vae.config = vm.MiniMaxH3VaeConfig()
     vae.decoder = None
     vae.device_stitch = True
+    vae.stitch_exchange = "gather"
     vae.assemble_beside_decode = assemble_beside_decode
     vae.weight_loader = lambda module: None
     vae.reserve_decode_output = lambda *latent_key: None
@@ -110,7 +107,8 @@ def test_a_decode_with_no_consumer_can_assemble_beside_the_device_decode(latent_
     recorded = []
     fake = _fake_clips("yuv420", 2 * _chunk_frames(config), seed=latent_frames)
 
-    def decode_clips(chunk_latents, output_type_arg="float", on_clip=None):
+    def decode_clips(chunk_latents, output_type_arg="float", on_clip=None, kept_frames=None):
+        assert kept_frames is None  # the gather stitch reads whole clips
         assert (on_clip is not None) == assemble_beside_decode  # beside: each clip reaches the assembly as it lands
         clips = fake(chunk_latents, output_type_arg, on_clip)
         recorded.extend(clips)
@@ -118,6 +116,29 @@ def test_a_decode_with_no_consumer_can_assemble_beside_the_device_decode(latent_
 
     vae = _vae(decode_clips, assemble_beside_decode)
     result = vae._decode(torch.zeros(1, 1, latent_frames, 2, 2), "yuv420")
+    np.testing.assert_array_equal(result, _reference(recorded, config, latent_frames))
+
+
+@pytest.mark.parametrize("latent_frames", [7, 16, 31])
+def test_the_strips_are_asked_for_only_the_frames_the_assembly_keeps(latent_frames):
+    config = vm.MiniMaxH3VaeConfig()
+    recorded, asked = [], []
+    decoded_frames = (config.tokens_chunk_size + config.token_overlap) * config.temporal_compression_ratio
+    fake = _fake_clips("yuv420", decoded_frames, seed=latent_frames)
+
+    def decode_clips(chunk_latents, output_type_arg="float", on_clip=None, kept_frames=None):
+        asked.append(kept_frames)
+        clips = fake(chunk_latents, output_type_arg)
+        recorded.extend(clips)
+        for clip in clips:
+            on_clip(np.concatenate([clip[start:stop] for start, stop in kept_frames]))
+
+    vae = _vae(decode_clips, assemble_beside_decode=True)
+    vae.stitch_exchange = "strips"
+    vae._strips_unserved = lambda latent_h, latent_w, output_type: None
+    result = vae._decode(torch.zeros(1, 1, latent_frames, 2, 2), "yuv420")
+    pre_padding, chunk_frames = config.frame_pre_padding, _chunk_frames(config)
+    assert asked == [((pre_padding, chunk_frames), (chunk_frames + pre_padding, decoded_frames))]
     np.testing.assert_array_equal(result, _reference(recorded, config, latent_frames))
 
 
@@ -170,7 +191,7 @@ def test_the_streamed_decode_hands_each_clip_to_the_assembly(fake_stream):
     config = vm.MiniMaxH3VaeConfig()
     seen = {}
 
-    def decode_clips(chunk_latents, output_type="float", on_clip=None):
+    def decode_clips(chunk_latents, output_type="float", on_clip=None, kept_frames=None):
         seen["on_clip"] = on_clip
         return _fake_clips("yuv420", 2 * _chunk_frames(config), seed=0)(chunk_latents, output_type, on_clip)
 
@@ -188,7 +209,7 @@ def test_the_streamed_decode_hands_each_clip_to_the_assembly(fake_stream):
 
 
 def test_the_streamed_decode_closes_the_assembly_when_the_device_raises(fake_stream):
-    def decode_clips(chunk_latents, output_type="float", on_clip=None):
+    def decode_clips(chunk_latents, output_type="float", on_clip=None, kept_frames=None):
         raise RuntimeError("device gone")
 
     vae = _vae(decode_clips)

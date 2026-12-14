@@ -56,6 +56,7 @@ from .temporal_minimax_h3 import (
     clip_frames,
     clip_num_frames,
     concat_clip_frames,
+    kept_frame_ranges,
     split_clip,
 )
 
@@ -944,14 +945,19 @@ class MiniMaxH3Vae:
             yield from read_wave(*pending)
 
     def _decode_clips_device_stitched(
-        self, chunk_latents: list[torch.Tensor], output_type: str = "float", on_clip: Callable | None = None
+        self,
+        chunk_latents: list[torch.Tensor],
+        output_type: str = "float",
+        on_clip: Callable | None = None,
+        kept_frames: tuple | None = None,
     ) -> list:
+        """``kept_frames``: the frame ranges of a clip to read back, for a caller that knows the strips serve."""
         if self.stitch_exchange == "neighbor":
             return self._decode_clips_neighbor_stitched(chunk_latents, output_type, on_clip)
         if self.stitch_exchange == "strips":
             reason = self._strips_unserved(chunk_latents[0].shape[-2], chunk_latents[0].shape[-1], output_type)
             if reason is None:
-                return self._decode_clips_strip_stitched(chunk_latents, output_type, on_clip)
+                return self._decode_clips_strip_stitched(chunk_latents, output_type, on_clip, kept_frames)
             if not getattr(self, "_warned_strips_fallback", False):
                 self._warned_strips_fallback = True
                 logger.warning(f"strips stitch: {reason}; using the gather stitch")
@@ -1138,9 +1144,13 @@ class MiniMaxH3Vae:
         return canvases
 
     def _decode_clips_strip_stitched(
-        self, chunk_latents: list[torch.Tensor], output_type: str = "float", on_clip: Callable | None = None
+        self,
+        chunk_latents: list[torch.Tensor],
+        output_type: str = "float",
+        on_clip: Callable | None = None,
+        kept_frames: tuple | None = None,
     ) -> list:
-        """Each device blends only the tiles it reads back."""
+        """Each device blends only the tiles it reads back, and of a yuv420 clip only its ``kept_frames``."""
         from .stitch_device_minimax_h3 import StripTileStitcher
 
         (y_starts, y_lengths, y_overlaps), (x_starts, x_lengths, x_overlaps) = self._decode_tile_grid(
@@ -1256,7 +1266,10 @@ class MiniMaxH3Vae:
             rows_shape = tuple(canvas_rows.shape)
             canvas_shape = (*rows_shape[:-2], canvas_h, rows_shape[-1])
             if output_type == "yuv420":
-                finish = self._read_canvas_yuv(canvas_rows, rows_partitioned=True)
+                if kept_frames is not None:
+                    read_frames = sum(stop - start for start, stop in kept_frames)
+                    canvas_shape = (*canvas_shape[:-3], read_frames, *canvas_shape[-2:])
+                finish = self._read_canvas_yuv(canvas_rows, rows_partitioned=True, kept_frames=kept_frames)
                 ttnn.deallocate(canvas_rows)
                 read_bytes = canvas_shape[-3] * canvas_shape[-2] * canvas_shape[-1] * 3 // 2
                 pending.append(self._yuv_finish_pool.submit(finish))
@@ -1543,7 +1556,9 @@ class MiniMaxH3Vae:
             self._yuv_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="h3_yuv_finish")
         return self._yuv_pool
 
-    def _read_canvas_yuv(self, canvas: ttnn.Tensor, *, rows_partitioned: bool = False):
+    def _read_canvas_yuv(
+        self, canvas: ttnn.Tensor, *, rows_partitioned: bool = False, kept_frames: tuple | None = None
+    ):
         """Convert the replicated canvas to YUV 4:2:0 on device and read it back as planar uint8.
 
         Two things earn their keep here. The `clamp` is the reference's post-stitch `clamp(0, 1)`,
@@ -1554,17 +1569,28 @@ class MiniMaxH3Vae:
 
         ``rows_partitioned`` is the strip stitch's case: each device already holds its
         ``1/mesh_rows`` of the rows (of every column), so only the columns are split here, and the
-        clamp and cast run after the split, on the patch a device keeps rather than on a canvas it
-        mostly discards. Both are elementwise, so the bytes are the same either way.
+        cast runs after the split, on the patch a device keeps rather than on a canvas it mostly
+        discards. The clamp there is the one `fast_device_to_host_yuv` applies to the bfloat16 patch:
+        the cast is monotone and keeps -1 and 1 exact, so a float32 clamp before it changes no byte.
+        ``kept_frames`` are the frame ranges the host keeps of the clip: only those are converted and
+        read.
         """
         if rows_partitioned:
             mesh_rows = tuple(self.mesh_device.shape)[0]
             rows, width = int(canvas.shape[-2]), int(canvas.shape[-1])
             height = rows * mesh_rows
             canvas = ttnn.mesh_partition(canvas, dim=-1, cluster_axis=1)
-            canvas = ttnn.clamp(canvas, min=-1.0, max=1.0)
             canvas = ttnn.typecast(canvas, ttnn.bfloat16)
             canvas = ttnn.to_layout(canvas, ttnn.ROW_MAJOR_LAYOUT)
+            if kept_frames is not None:
+                shape = list(canvas.shape)
+                canvas = ttnn.concat(
+                    [
+                        ttnn.slice(canvas, [0, 0, start, 0, 0], [*shape[:2], stop, *shape[3:]])
+                        for start, stop in kept_frames
+                    ],
+                    dim=2,
+                )
             planar = fast_device_to_host_yuv(
                 canvas,
                 self.mesh_device,
@@ -1741,17 +1767,28 @@ class MiniMaxH3Vae:
         if on_frames is None and self.assemble_beside_decode and output_type == "yuv420":
             on_frames = lambda frames: None
         if on_frames is not None and chunk_latents:
+            # The strips' yuv420 read leaves out the frames `split_clip` throws away.
+            kept, pre_padding = None, config.frame_pre_padding
+            latent_hw = chunk_latents[0].shape[-2:]
+            if (
+                output_type == "yuv420"
+                and self.stitch_exchange == "strips"
+                and self._strips_unserved(*latent_hw, output_type) is None
+            ):
+                clip_frames_decoded = chunk_latents[0].shape[2] * temporal_ratio
+                kept = kept_frame_ranges(clip_frames_decoded, chunk_num_frames, pre_padding, config.token_drop)
+                pre_padding = 0
             stream = StreamingClipAssembly(
                 num_chunks,
-                chunk_num_frames=chunk_num_frames,
-                frame_pre_padding=config.frame_pre_padding,
+                chunk_num_frames=chunk_num_frames - config.frame_pre_padding + pre_padding,
+                frame_pre_padding=pre_padding,
                 token_drop=config.token_drop,
                 frame_overlap=config.frame_overlap,
                 trim=pad_frames,
                 on_frames=on_frames,
             )
             try:
-                self._decode_clips_device_stitched(chunk_latents, output_type, stream.add)
+                self._decode_clips_device_stitched(chunk_latents, output_type, stream.add, kept)
                 assemble_mark = time.perf_counter()
                 result = stream.result()
             finally:
