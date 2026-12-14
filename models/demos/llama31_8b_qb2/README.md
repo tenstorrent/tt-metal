@@ -25,15 +25,11 @@ The model supports batches up to 32, 128-token cache pages, and a shared
 131,072 tokens for each of 32 requests. Prefix caching and scheduler-driven
 chunked prefill are disabled. The decoder handles prompt chunks internally.
 
-Device sampling considers the top 32 candidates. The plugin routes penalties,
-logprobs, and other unsupported sampling options through its host sampler.
-Host and device sampling use different random streams, so seeded output is not
-guaranteed to stay identical when a request changes sampling mode.
+The vLLM adapter uses two device sampling traces. Greedy requests and batches with at most 64 candidates per row use the short trace. A larger or unrestricted draw selects the general trace for the batch. The plugin handles penalties, requested log probabilities and positive `min_p` on the host. With `sample_on_device_mode=decode_only`, the host also chooses the first token.
 
-Explicit seeds are reduced modulo `2**31 - 131072 - 1` before adding the
-absolute token position. This accepts signed 64-bit request seeds and leaves
-room for device increments throughout the supported context. The resulting
-device seed cannot reach the reserved value that skips reseeding.
+The vLLM adapter hashes each request seed and stores the absolute token position in a separate draw counter. When the scheduler moves a request to a different row, the adapter loads the seed and current position together. If only sampling parameters change, the adapter preserves the live counters. Host and device sampling use different random streams. A fixed seed need not reproduce the sequence from the older 32-candidate sampler.
+
+The standalone generator still uses up to 32 candidates. Its original seed handling reduces explicit seeds modulo `2**31 - 131072 - 1` before adding the absolute position.
 
 ## Run
 
