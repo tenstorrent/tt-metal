@@ -80,6 +80,11 @@ struct AllGatherMinimalMatmulAsyncParams {
     bool gather_in1 = false;
     // With gather_in1: the caller's shard is in1's transpose, [N, K / ring_size].
     bool transpose_b = false;
+    // FSDP fusion: true (default) = the skewed sharding the kernels were written for, device (tp=a, fsdp=b) holds
+    // K-stripe (a+b) mod N of both operands. False = the natural sharding (activation stripe a, weight stripe b),
+    // ring size 2 only: in1 walks K in in0's order, waits for the remote weight stripe wherever it falls, and
+    // relays its local stripe when it consumes it.
+    bool fsdp_skewed = true;
 
     AllGatherMinimalMatmulAsyncParams(
         std::optional<const MinimalMatmulConfig> config,
@@ -113,7 +118,8 @@ struct AllGatherMinimalMatmulAsyncParams {
         bool transpose_b = false,
         bool swiglu_last_chunk = false,
         std::optional<float> situ_beta = std::nullopt,
-        std::optional<float> situ_linear_beta = std::nullopt) :
+        std::optional<float> situ_linear_beta = std::nullopt,
+        bool fsdp_skewed = true) :
         config(config),
         fused_activation(std::move(fused_activation)),
         output_mem_config(std::move(output_mem_config)),
@@ -145,7 +151,8 @@ struct AllGatherMinimalMatmulAsyncParams {
         use_mcast(use_mcast),
         swiglu_last_chunk(swiglu_last_chunk),
         gather_in1(gather_in1),
-        transpose_b(transpose_b) {}
+        transpose_b(transpose_b),
+        fsdp_skewed(fsdp_skewed) {}
 
     // Structural fields that affect program-cache key.
     static constexpr auto attribute_names = std::make_tuple(
@@ -172,6 +179,7 @@ struct AllGatherMinimalMatmulAsyncParams {
         "fused_activation",
         "output_dtype",
         "swiglu_last_chunk",
+        "fsdp_skewed",
         // Selects DST_SYNC_MODE and the other compile-time compute settings.
         "compute_kernel_config");
 
@@ -200,6 +208,7 @@ struct AllGatherMinimalMatmulAsyncParams {
             this->fused_activation,
             this->output_dtype,
             this->swiglu_last_chunk,
+            this->fsdp_skewed,
             this->compute_kernel_config);
     }
 };

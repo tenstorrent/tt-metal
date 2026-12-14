@@ -254,6 +254,14 @@ class ColParallelLinear(Module):
 
         self._mesh_axis_size = self.mesh_device.shape[self.mesh_axis] if self.mesh_axis is not None else 1
 
+        # Linear-topology fused all-gather + matmul (opt-in per layer; Ring always fuses). A model sets
+        # `allow_linear_agmm` on the layers whose TP gather it wants fused, and may pin the op's config per
+        # activation row count in `agmm_overrides`: {rows: AgmmOverride}. Unset keeps the unfused path.
+        self.allow_linear_agmm = False
+        self.agmm_overrides = None
+        # With allow_linear_agmm on a 2x2 FSDP mesh: gather the weight's K stripes inside the same op.
+        self.allow_linear_fsdp_agmm = False
+
     def _prepare_torch_state(self, state: dict[str, torch.Tensor]) -> None:
         weight = state.pop("weight", None)
         bias = state.pop("bias", None)
@@ -406,7 +414,25 @@ class ColParallelLinear(Module):
         if self.pin_output_bf16:
             dtype = resolve_output_dtype(dtype, x)
 
-        if self.fsdp_mesh_axis is not None and self.mesh_device.shape[self.fsdp_mesh_axis] > 1:
+        parallel_config_tp = parallel_config.tensor_parallel.factor if parallel_config is not None else 1
+        topology = self.ccl_manager.topology if self.ccl_manager is not None else None
+        fused_topology = topology == ttnn.Topology.Ring or (topology == ttnn.Topology.Linear and self.allow_linear_agmm)
+        # FSDP weight gather fused into the all-gather-matmul (natural shards, fsdp ring of 2): the op gathers the
+        # weight's K stripes on the fsdp axis itself, beside the activation gather.
+        fsdp_n = self.mesh_device.shape[self.fsdp_mesh_axis] if self.fsdp_mesh_axis is not None else 1
+        fsdp_in_agmm = (
+            self.allow_linear_fsdp_agmm
+            and topology == ttnn.Topology.Linear
+            and self.allow_linear_agmm
+            and parallel_config_tp == 2
+            and fsdp_n == 2
+            and self.chunk_sizes is None
+            and x.padded_shape[-1] != self.weight.data.padded_shape[-2] * fsdp_n
+        )
+
+        if fsdp_in_agmm:
+            weight = self.weight.data  # local K stripe; the op gathers the rest
+        elif self.fsdp_mesh_axis is not None and self.mesh_device.shape[self.fsdp_mesh_axis] > 1:
             unsqueezed_weight = ttnn.unsqueeze_to_4D(self.weight.data)
             weight = self.ccl_manager.all_gather_persistent_buffer(
                 unsqueezed_weight, dim=2, mesh_axis=self.fsdp_mesh_axis
@@ -416,12 +442,12 @@ class ColParallelLinear(Module):
         else:
             weight = self.weight.data
 
-        parallel_config_tp = parallel_config.tensor_parallel.factor if parallel_config is not None else 1
-        needs_gather = x.padded_shape[-1] != weight.padded_shape[-2]  # If gathered, switch to non fused AGMM
-        if parallel_config_tp > 1 and self.ccl_manager.topology == ttnn.Topology.Ring and needs_gather:
+        weight_k = weight.padded_shape[-2] * (fsdp_n if fsdp_in_agmm else 1)
+        needs_gather = x.padded_shape[-1] != weight_k  # If gathered, switch to non fused AGMM
+        if parallel_config_tp > 1 and fused_topology and needs_gather:
             if not use_persistent_buffer:
                 ttnn.synchronize_device(self.mesh_device)
-            M, K, N = x.padded_shape[-2], weight.padded_shape[-2], weight.padded_shape[-1]
+            M, K, N = x.padded_shape[-2], weight_k, weight.padded_shape[-1]
             full_grid = self.mesh_device.compute_with_storage_grid_size()
 
             # Fabric-bound path: known shapes route to the optimized strided all-gather-matmul op.
@@ -430,7 +456,9 @@ class ColParallelLinear(Module):
             # path below. The op gathers on dim 3 of a rank-4 input, so every dim above the matmul's
             # (M, K) must be unit; _forward_fabric_agmm widens rank-3 activations to satisfy that.
             fabric_cfg = (
-                None if matmul_config is not None else get_fabric_agmm_config(M, K, N, (self.chunks or 1), full_grid)
+                None
+                if matmul_config is not None or topology != ttnn.Topology.Ring or fsdp_in_agmm
+                else get_fabric_agmm_config(M, K, N, (self.chunks or 1), full_grid)
             )
             has_unit_batch = len(x.padded_shape) <= 4 and all(d == 1 for d in list(x.padded_shape)[:-2])
             if (
@@ -451,6 +479,14 @@ class ColParallelLinear(Module):
             # get_agmm_config resolves grid, blocking and workers together: an explicit core_grid /
             # default_block_size and swept (M, K, N) table entries keep the legacy derivation,
             # unswept shapes go through the v3 rule engine (see utils/agmm_rules.py).
+            use_mcast = False
+            override = (self.agmm_overrides or {}).get(M) if matmul_config is None else None
+            if override is not None:
+                matmul_config = override.matmul_config()
+                num_workers_per_link = override.num_workers_per_link
+                transpose_core_grid = override.transpose
+                force_transpose = override.transpose
+                use_mcast = override.use_mcast
             if matmul_config is None:
                 core_grid, matmul_config, num_workers_per_link = get_agmm_config(
                     M,
@@ -478,6 +514,17 @@ class ColParallelLinear(Module):
             ag_global_semaphores = self.ccl_manager.get_ag_ping_pong_semaphore(
                 parallel_config.tensor_parallel.mesh_axis
             )
+            fsdp_kwargs = {}
+            if fsdp_in_agmm:
+                fsdp_kwargs = dict(
+                    fsdp_cluster_axis=self.fsdp_mesh_axis,
+                    fsdp_multi_device_global_semaphore=self.ccl_manager.get_ag_ping_pong_semaphore(self.fsdp_mesh_axis),
+                    persistent_weight_buffer=self.ccl_manager.get_ag_ping_pong_buffer(
+                        weight.shape, 0, self.fsdp_mesh_axis, dtype=weight.get_dtype()
+                    ),
+                    fsdp_topology=ttnn.Topology.Linear,
+                    fsdp_skewed=False,
+                )
             outputs = ttnn.experimental.all_gather_minimal_matmul_async(
                 input_tensor=x,
                 weight_tensor=weight,
@@ -497,6 +544,7 @@ class ColParallelLinear(Module):
                 transpose_core_grid=transpose_core_grid,
                 num_workers_per_link=num_workers_per_link,
                 num_buffers_per_channel=48 if not is_blackhole() else 24,
+                use_mcast=use_mcast,
                 chunks=self.chunks if self.chunks is not None else 1,
                 # Op's N is per-device, so pass per-device widths (each global width is % TP == 0).
                 chunk_sizes=(
@@ -507,6 +555,7 @@ class ColParallelLinear(Module):
                 scalar=addcmul_scalar if addcmul_a is not None else None,
                 addcmul_input_tensor1=addcmul_a,
                 addcmul_input_tensor2=addcmul_b,
+                **fsdp_kwargs,
             )
 
             if self.chunks is not None and (self.chunks > 1):
@@ -794,10 +843,16 @@ class RowParallelLinear(Module):
         # array is the RS->MM return path that lets the matmul recycle window slots. A config
         # with mm_window_blocks=None opts out and falls back to self.mm_memory_config (the op
         # rejects an L1 MM output without a window).
+        num_links = self.ccl_manager.num_links
+        if self.ccl_manager.topology == ttnn.Topology.Linear:
+            # Two-device Linear axis: the op runs the ring algorithm with both directions toward the one peer,
+            # each direction on its own physical link, so it takes half the links per direction.
+            assert self._mesh_axis_size == 2, "fused MM+RS on Linear needs a two-device axis"
+            num_links = max(1, num_links // 2)
         if mmrs_config is not None:
-            mmrs_params = mmrs_config.get_params(core_grid, self.ccl_manager.num_links, M=M)
+            mmrs_params = mmrs_config.get_params(core_grid, num_links, M=M)
         else:
-            mmrs_params = get_fused_mmrs_config(M, K, N, core_grid, self.ccl_manager.num_links)
+            mmrs_params = get_fused_mmrs_config(M, K, N, core_grid, num_links)
         use_l1_handoff = mmrs_params["mm_window_blocks"] is not None
         _, output = ttnn.experimental.minimal_matmul_strided_reduce_scatter_async(
             input_tensor=[x, x_second] if x_second is not None else x,

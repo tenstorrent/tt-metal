@@ -4,6 +4,7 @@
 
 import math
 import os
+from dataclasses import dataclass
 from typing import NamedTuple
 
 from loguru import logger
@@ -1336,3 +1337,31 @@ def register_fabric_agmm_configs(configs: dict) -> None:
     """
     for core_grid, entries in configs.items():
         fabric_agmm_configs.setdefault(core_grid, {}).update(entries)
+
+
+@dataclass(frozen=True)
+class AgmmOverride:
+    """A pinned `all_gather_minimal_matmul_async` configuration for one layer shape.
+
+    `grid` is the matmul worker grid (x, y); `blocks` (M, K, N) and `subblock` (h, w) in tiles; `transpose`
+    is the op's core-grid orientation (True: M along x, muxes on the last row; False: M along y, muxes on the
+    last column); `num_workers_per_link` must split the in0 sender axis into exactly num_links groups;
+    `use_mcast` multicasts input blocks along the grid instead of relaying them core to core.
+    """
+
+    grid: tuple
+    blocks: tuple
+    subblock: tuple
+    transpose: bool
+    num_workers_per_link: int
+    use_mcast: bool = False
+
+    def matmul_config(self):
+        return ttnn.MinimalMatmulConfig(
+            M_block_size=self.blocks[0],
+            K_block_size=self.blocks[1],
+            N_block_size=self.blocks[2],
+            subblock_h=self.subblock[0],
+            subblock_w=self.subblock[1],
+            compute_with_storage_grid_size=ttnn.CoreCoord(*self.grid),
+        )

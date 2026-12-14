@@ -357,6 +357,17 @@ tt::tt_metal::WorkloadDescriptor MinimalMatmulStridedReduceScatterAsyncProgramFa
 
         std::optional<MeshCoordinate> backward_coord = ttnn::ccl::get_physical_neighbor_from_physical_coord(
             tensor_args.input_tensor, mesh_coordinate, -1, attributes.topology, attributes.cluster_axis);
+        // Two-device Linear axis: the ring's two directions both target the one peer (as on a two-device
+        // Ring); the RS builder sends each direction over its own physical link.
+        if (attributes.topology == ttnn::ccl::Topology::Linear && attributes.ring_size == 2) {
+            TT_FATAL(
+                forward_coord.has_value() != backward_coord.has_value(), "Linear pair: expected exactly one neighbor");
+            if (!forward_coord.has_value()) {
+                forward_coord = backward_coord;
+            } else {
+                backward_coord = forward_coord;
+            }
+        }
 
         // output_tensor[0] = MM output (= RS input)
         // output_tensor[1] = RS intermediate

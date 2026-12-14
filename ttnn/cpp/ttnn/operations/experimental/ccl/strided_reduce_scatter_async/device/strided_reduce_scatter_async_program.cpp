@@ -272,6 +272,12 @@ StridedReduceScatterProgramArtifacts build_ring_strided_reduce_scatter_async_pro
 
     // op hyperparams
     uint32_t num_directions_per_link = 2;
+    // Linear axis of two devices driven by the ring algorithm (fused MM+RS): forward and backward are the
+    // same peer, set by the caller.
+    const bool linear_pair = topology == ccl::Topology::Linear && ring_size == 2;
+    TT_FATAL(
+        !linear_pair || (forward_coord.has_value() && backward_coord.has_value() && *forward_coord == *backward_coord),
+        "strided RS on a Linear pair needs forward == backward == the peer");
     uint32_t num_mux_cores_per_direction_per_link = 1;
     uint64_t input_data_size_bytes = input_tensor.mesh_buffer().device_local_size();
     uint32_t num_workers_per_direction =
@@ -889,14 +895,17 @@ StridedReduceScatterProgramArtifacts build_ring_strided_reduce_scatter_async_pro
 
                 std::vector<uint32_t> mux_rt_args = {};
                 const auto src_node_id = mesh_device->get_fabric_node_id(sender_device_coord);
+                // Two-device Linear axis: both directions reach the same peer over the same fabric
+                // direction, so each direction needs its own physical link (one producer per EDM channel).
+                const uint32_t fabric_link = linear_pair ? (link * num_directions_per_link) + dir : link;
                 if (dir) {  // forward
                     const auto dst_node_id = mesh_device->get_fabric_node_id(forward_coord.value());
                     mux_rt_args = mux_kernel_config.get_fabric_mux_run_time_args(
-                        *mesh_device, src_node_id, dst_node_id, link, program, {mux_logical_core});
+                        *mesh_device, src_node_id, dst_node_id, fabric_link, program, {mux_logical_core});
                 } else {
                     const auto dst_node_id = mesh_device->get_fabric_node_id(backward_coord.value());
                     mux_rt_args = mux_kernel_config.get_fabric_mux_run_time_args(
-                        *mesh_device, src_node_id, dst_node_id, link, program, {mux_logical_core});
+                        *mesh_device, src_node_id, dst_node_id, fabric_link, program, {mux_logical_core});
                 }
                 KernelDescriptor::RTArgList mux_args;
                 mux_args.append(mux_rt_args);
