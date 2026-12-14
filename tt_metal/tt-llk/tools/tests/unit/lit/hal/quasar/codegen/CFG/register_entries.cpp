@@ -21,10 +21,10 @@ namespace cfg = hal::cfg;
 //--- codegen.cpp
 #include "common.h"
 
-static_assert(cfg::RiscDestAccessCtrl[cfg::CurrentThread].Fmt.addr32() == RISC_DEST_ACCESS_CTRL_SEC1_fmt_ADDR32);
-static_assert(cfg::AddrModAb[cfg::CurrentThread][0].SrcAIncr.addr32() == ADDR_MOD_AB_SEC8_SrcAIncr_ADDR32);
+static_assert(cfg::RiscDestAccessCtrl[hal::CurrentThread].Fmt.addr32() == RISC_DEST_ACCESS_CTRL_SEC1_fmt_ADDR32);
+static_assert(cfg::AddrModAb[hal::CurrentThread][0].SrcAIncr.addr32() == ADDR_MOD_AB_SEC8_SrcAIncr_ADDR32);
 static_assert(cfg::BufferDescriptorTable[31].TileYDim.addr32() == BUFFER_DESCRIPTOR_TABLE_REG31_TILE_Y_DIM_ADDR32);
-static_assert(cfg::Scratch[cfg::CurrentThread].addr32() == SCRATCH_SEC1_val_ADDR32);
+static_assert(cfg::Scratch[hal::CurrentThread].addr32() == SCRATCH_SEC1_val_ADDR32);
 static_assert(cfg::IntDescaleValues[15].addr32() == INT_DESCALE_VALUES_SEC15_Value_ADDR32);
 
 constexpr bool same_field(const cfg::Field a, const cfg::Field b)
@@ -109,10 +109,10 @@ extern "C" __attribute__((noinline, used)) void reference_for_each_packer_format
 #include "common.h"
 
 // TRISC3 exercises the highest per-TRISC section and the RISC_DEST_ACCESS_CTRL SEC3_fmt wrap to word 7.
-static_assert(cfg::RiscDestAccessCtrl[cfg::CurrentThread].NoSwizzle.addr32() == RISC_DEST_ACCESS_CTRL_SEC3_no_swizzle_ADDR32);
-static_assert(cfg::RiscDestAccessCtrl[cfg::CurrentThread].NoSwizzle.shamt == RISC_DEST_ACCESS_CTRL_SEC3_no_swizzle_SHAMT);
-static_assert(cfg::RiscDestAccessCtrl[cfg::CurrentThread].Fmt.addr32() == RISC_DEST_ACCESS_CTRL_SEC3_fmt_ADDR32);
-static_assert(cfg::RiscDestAccessCtrl[cfg::CurrentThread].Fmt.shamt == RISC_DEST_ACCESS_CTRL_SEC3_fmt_SHAMT);
-static_assert(cfg::AddrModAb[cfg::CurrentThread][7].SrcBClear.addr32() == ADDR_MOD_AB_SEC31_SrcBClear_ADDR32);
-static_assert(cfg::AddrModDst[cfg::CurrentThread][7].FidelityClear.addr32() == ADDR_MOD_DST_SEC31_FidelityClear_ADDR32);
-static_assert(cfg::Fp16aForce[cfg::CurrentThread].addr32() == FP16A_FORCE_SEC3_Enable_ADDR32);
+static_assert(cfg::RiscDestAccessCtrl[hal::CurrentThread].NoSwizzle.addr32() == RISC_DEST_ACCESS_CTRL_SEC3_no_swizzle_ADDR32);
+static_assert(cfg::RiscDestAccessCtrl[hal::CurrentThread].NoSwizzle.shamt == RISC_DEST_ACCESS_CTRL_SEC3_no_swizzle_SHAMT);
+static_assert(cfg::RiscDestAccessCtrl[hal::CurrentThread].Fmt.addr32() == RISC_DEST_ACCESS_CTRL_SEC3_fmt_ADDR32);
+static_assert(cfg::RiscDestAccessCtrl[hal::CurrentThread].Fmt.shamt == RISC_DEST_ACCESS_CTRL_SEC3_fmt_SHAMT);
+static_assert(cfg::AddrModAb[hal::CurrentThread][7].SrcBClear.addr32() == ADDR_MOD_AB_SEC31_SrcBClear_ADDR32);
+static_assert(cfg::AddrModDst[hal::CurrentThread][7].FidelityClear.addr32() == ADDR_MOD_DST_SEC31_FidelityClear_ADDR32);
+static_assert(cfg::Fp16aForce[hal::CurrentThread].addr32() == FP16A_FORCE_SEC3_Enable_ADDR32);

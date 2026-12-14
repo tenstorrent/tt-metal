@@ -92,7 +92,7 @@ void test(std::uint32_t v)
 
 void test(std::uint32_t v)
 {
-    cfg::rv_write32<cfg::Scratch[cfg::Thread::Unpack], 0u>(v);
+    cfg::rv_write32<cfg::Scratch[hal::Thread::Unpack], 0u>(v);
 }
 
 //--- rv-odd-64b.cpp
@@ -165,7 +165,7 @@ void test()
 
 void test()
 {
-    cfg::write<cfg::Access::TensixCfgUnit, cfg::Scratch[cfg::Thread::Unpack]>(hal::gpr<64>());
+    cfg::write<cfg::Access::TensixCfgUnit, cfg::Scratch[hal::Thread::Unpack]>(hal::gpr<64>());
 }
 
 //--- wrcfg-gpr-unaligned.cpp
@@ -197,7 +197,7 @@ void test()
 
 void test()
 {
-    cfg::shift_mask<cfg::Scratch[cfg::Thread::Unpack], cfg::ShiftMaskOp::Or, cfg::ScratchSec::S0, cfg::OldValueMask::ClearMasked, 0u>();
+    cfg::shift_mask<cfg::Scratch[hal::Thread::Unpack], cfg::ShiftMaskOp::Or, cfg::ScratchSec::S0, cfg::OldValueMask::ClearMasked, 0u>();
 }
 
 //--- shiftmask-shift-oob.cpp
@@ -205,7 +205,7 @@ void test()
 
 void test()
 {
-    cfg::shift_mask<cfg::Scratch[cfg::Thread::Unpack], cfg::ShiftMaskOp::Or, cfg::ScratchSec::S0, cfg::OldValueMask::ClearMasked, 8u, 32u>();
+    cfg::shift_mask<cfg::Scratch[hal::Thread::Unpack], cfg::ShiftMaskOp::Or, cfg::ScratchSec::S0, cfg::OldValueMask::ClearMasked, 8u, 32u>();
 }
 
 //--- write-indexed-uneven.cpp

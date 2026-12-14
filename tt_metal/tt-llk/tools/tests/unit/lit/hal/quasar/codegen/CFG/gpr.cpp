@@ -17,9 +17,9 @@ namespace cfg = hal::cfg;
 
 extern "C" __attribute__((noinline, used)) void gpr_compile_time_transfers()
 {
-    cfg::read<cfg::Access::TensixCfgUnit, cfg::Scratch[cfg::CurrentThread]>(hal::gpr<4>());
+    cfg::read<cfg::Access::TensixCfgUnit, cfg::Scratch[hal::CurrentThread]>(hal::gpr<4>());
     cfg::read<cfg::Access::TensixCfgUnit, cfg::BufferDescriptorTable[2], 1u /*WordOffset*/>(hal::gpr<6>());
-    cfg::write<cfg::Access::TensixCfgUnit, cfg::Scratch[cfg::Thread::Pack]>(hal::gpr<5>());
+    cfg::write<cfg::Access::TensixCfgUnit, cfg::Scratch[hal::Thread::Pack]>(hal::gpr<5>());
     cfg::write<cfg::Access::TensixCfgUnit, cfg::Packer0.Reg0.SrcAddrOffset>(hal::gpr<7>());
     cfg::write<cfg::Access::TensixCfgUnit, cfg::BufferDescriptorTable[2], cfg::GprTransferSize::Bits32, cfg::Completion::Deferred, 1u /*WordOffset*/>(
         hal::gpr<6>());
@@ -41,7 +41,7 @@ extern "C" __attribute__((noinline, used)) void gpr_heterogeneous_batch()
 {
     cfg::write<cfg::Access::TensixCfgUnit>(
         cfg::set<cfg::AluAccCtrl::Fp32_enabled, 1u>(),
-        cfg::from_gpr<cfg::Scratch[cfg::Thread::Unpack], cfg::GprTransferSize::Bits32, cfg::Completion::Wait>(hal::gpr<3>()),
+        cfg::from_gpr<cfg::Scratch[hal::Thread::Unpack], cfg::GprTransferSize::Bits32, cfg::Completion::Wait>(hal::gpr<3>()),
         cfg::set<cfg::AluAccCtrl::SFPU_Fp32_enabled, 1u>());
 }
 

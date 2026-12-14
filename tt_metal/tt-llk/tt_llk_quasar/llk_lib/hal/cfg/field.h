@@ -8,9 +8,9 @@
 #include <cstdint>
 #include <type_traits>
 
+#include "../trisc.h"
 #include "../utils/helpers.h"
 #include "../utils/validate.h"
-#include "ckernel_trisc_id.h"
 #include "detail/for_each.h"
 
 namespace hal::cfg
@@ -18,21 +18,6 @@ namespace hal::cfg
 
 /** @brief Bit width of every Quasar CFG register word. */
 inline constexpr std::uint32_t CfgWordBits = 32u;
-
-/** @brief Number of compute TRISC threads per Quasar Tensix NEO core. */
-inline constexpr std::uint32_t TriscThreadCount = 4u;
-
-/** @brief Identifies one of the four compute TRISC threads within a Quasar NEO core. */
-enum class Thread : std::uint8_t
-{
-    Unpack = 0,
-    Math   = 1,
-    Pack   = 2,
-    Sfpu   = 3
-};
-
-/** @brief NEO-local thread enumerator of the TRISC being compiled. */
-inline constexpr Thread CurrentThread = static_cast<Thread>(ckernel::TRISC_ID);
 
 /**
  * @brief A self-contained Quasar 32-bit CFG field or multi-word Raw anchor descriptor.
