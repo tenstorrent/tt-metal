@@ -500,3 +500,34 @@ broker job 251, started 08:51:13 PST. Hanging jobs so far: g4, g5, v1, g6 = 4 of
   against B for Device 3 from `out/g6/inspector`; a line_params / line_params_8k row only if the coordinator
   wants it: line + default payload + split on can hang and would be the 5th hanging job).
 - Hanging jobs used: 4 of at most 5 (224, 231, 237 unplanned, 238). None planned.
+
+## State at 09:25 PST 12-14 (run 7437): s1 read, cause confirmed in code, FIX hang note sent, hand-off `done`
+
+- s1 (broker job 255, yyz2-d30u08, rc 0, 333 s, tree c1386094baad, split off, voice male0 seed 42, 2 clips a
+  process; rows in `/mnt/raid/smarton/fasth3-d30u08/t1891/out/s1/rows.jsonl`):
+  - process offd (transformer only): both clips sha cb3e5994dbb0, sound 6de36759eb4e;
+  - process off (audio decode traces warmed and captured first): both clips sha b35bb38b3559, sound 029f0b54195d;
+  - stage hashes equal between the two: ref_rows 3fcf53d598, ref_audio_rows 3ecedce776, start_prompt_embeds
+    2df912d519, start_video_rows 30635cbfc6, start_audio_rows 711dc9e00b;
+  - first stage that differs: the denoise output (final_video_rows ca9c9d8472 / 2ed1f4ef6d, final_audio_rows
+    2fef054b69 / 96c960cd52). Inside a process clip 0 = clip 1. Which forward and why: not read.
+- Cause in code: NeighborPadAsync's writer kernel
+  (`ttnn/cpp/ttnn/operations/experimental/ccl/neighbor_pad_async/device/kernels/minimal_default_writer.cpp`
+  lines 379-391) sends one row (stick = aligned page, factory line 243; one row a packet, line 383) as one fabric
+  packet, no split, no check against the payload. The encoder's last conv (k3, input 2048 channels float32,
+  `encoder_minimax_h3_audio.py` line 226) has 8192 B rows; all other halo rows are <= 4096 B (residual units and
+  strided convs take dim // 2). Default payload 4352 B, so only that one exchange overruns.
+- Halo helper: `_t_neighbor_pad` in `models/tt_dit/layers/audio_ops.py` lines 268-330; the op's output buffer is
+  a ping-pong pair keyed by shape (`models/tt_dit/parallel/manager.py` line 1012), so two same-shape pieces in a
+  row get different buffers; more than two pieces need a copy or non-persistent buffers.
+- Denoise traces dropped when the voice encoder loads after a warm-up: by design, `_prepare_audio_encoder`
+  (`pipeline_minimax_h3.py` lines 2688-2698).
+- Notes sent: `ROWS clip set-up dependence:` (plain note; sulphur ccf95fa82c8f3db3, reply to a2e78dbb34ced74c);
+  `FIX hang:` (plain note; sulphur 91329f3aa6be21ee; tt-buddy 025d39e21eb8a899). Texts in `scratch/note-*.txt`.
+  Pick: (1a) pieces in `_t_neighbor_pad`. Nothing lands without the coordinator's word.
+- Box hours for job 255 recorded (333 s). Receipt filed on o932.
+- Hanging jobs used: 4 of 5 (224, 231, 237, 238). None sent in this run.
+- Next step (a follow-up, on the coordinator's word): write (1a) with its CPU test, then one job with serving's
+  sequence on a line (new `T1891_MESH` option: line_params, l1_small 32768, 640 MiB) at 4352 B with the split on
+  (the fifth hanging job if the reading is wrong) and one at 8192 B; then the preset back on (base pipeline
+  file: tell-first note to ltx-rt-mac by `ttp note --reply e507442db34a726d` before the push).
