@@ -18,11 +18,21 @@ Hardware:
         models/demos/deepseek_v3_d_p/tests/run_4x4_stage_tests.sh -- \\
             models/demos/deepseek_v3_d_p/tests/test_mistral_large_4_media_splice.py -k 4x4
 
-test_mistral_large_4_media_host.py runs host_setup and the host emulation of the same splice without a device.
+test_mistral_large_4_traced_splice_matches_the_eager_one runs the traced path as the runtime does at one chunk a
+forward: the transformer's fixed buffers (enable_traced_media) allocated first, the embed + splice warmed and captured
+once, then single-chunk forwards staged through TtMediaPrefillRuntime._stage_traced_media and replayed. Each replay must
+equal the eager splice of that chunk (computed before the capture) and the torch reference bit for bit, a text-only
+replay right after an image replay must leave every token embedding as it is, and no replay may compile a program.
+Same hardware and commands (``-k traced``); with TT_METAL_TRACE_ALLOC_TRACKING=1 a buffer allocated while the trace is
+live and read by a replay raises.
+
+test_mistral_large_4_media_host.py runs host_setup and the host emulation of the same splice without a device, and
+the traced staging and replay sequence on host.
 """
 
 from __future__ import annotations
 
+from dataclasses import replace
 from types import SimpleNamespace
 
 import numpy as np
@@ -47,6 +57,7 @@ from models.demos.deepseek_v3_d_p.tests.mistral_large_4_media import (
     pixtral_stored_rows,
     stored_value,
 )
+from models.demos.deepseek_v3_d_p.tt.media_prefill_runtime import TtMediaPrefillRuntime
 from models.demos.deepseek_v3_d_p.tt.moe.init_helpers import mesh_shard_dims
 from models.demos.deepseek_v3_d_p.tt.tt_parallel_embedding import TtParallelEmbedding
 from models.demos.deepseek_v3_d_p.tt.tt_prefill_transformer import TtPrefillTransformer
@@ -54,6 +65,7 @@ from models.experimental.kimi_k3_moonvit_v2.service import format as media_forma
 from models.experimental.kimi_k3_moonvit_v2.service.format import embeddings
 
 HIDDEN = MistralLarge4Config.EMB_SIZE  # 6144
+TRACE_REGION_SIZE = 16 * 1024 * 1024  # one embed + splice capture
 VOCAB = 64  # small: the splice reads no vocabulary row past the image token ids
 CASES = {
     # mesh: (chunk size, the images as (first position, rows, cols), two chunks of one slot)
@@ -183,3 +195,112 @@ def test_mistral_large_4_embed_splice_is_bit_exact(mesh_device, pixtral):
     assert model.media_failures == {}
     ttnn.deallocate(hidden)
     ttnn.deallocate(ids)
+
+
+def _chunk_ids(mesh_device, s, chunk) -> ttnn.Tensor:
+    """One chunk's ids as the first rank's H2D drain lays them out: [sp, 1, chunk_local] chip-major, on host."""
+    positions = chip_major_positions([chunk], s.sp, s.chunk_local)
+    return ttnn.from_torch(
+        s.seq[positions.reshape(-1)].reshape(s.sp, 1, -1).to(torch.int32),
+        dtype=ttnn.uint32,
+        layout=ttnn.ROW_MAJOR_LAYOUT,
+        mesh_mapper=ttnn.ShardTensor2dMesh(
+            mesh_device, mesh_shape=tuple(mesh_device.shape), dims=mesh_shard_dims(0, SP_AXIS)
+        ),
+    )
+
+
+def _chip_major(mesh_device, t, s) -> torch.Tensor:
+    """[1, 1, chunk_local, hidden/tp] per chip -> [sp, chunk_local, hidden] bf16, chip-major."""
+    mesh_shape = tuple(mesh_device.shape)
+    got = ttnn.to_torch(
+        t, mesh_composer=ttnn.ConcatMesh2dToTensor(mesh_device, mesh_shape=mesh_shape, dims=composer_dims())
+    )
+    return got.reshape(s.sp, s.chunk_local, HIDDEN).to(torch.bfloat16)
+
+
+@pytest.mark.parametrize("pixtral", [False, True], ids=["stub", "pixtral"])
+@pytest.mark.parametrize(
+    "mesh_device, device_params",
+    [
+        pytest.param((1, 1), {"fabric_config": None, "trace_region_size": TRACE_REGION_SIZE}, id="1x1"),
+        pytest.param(
+            (4, 4),
+            torus_x_device_params(l1_small_size=MistralLarge4Config.L1_SMALL_SIZE, trace_region_size=TRACE_REGION_SIZE),
+            marks=pytest.mark.requires_mesh_topology(mesh_shape=(4, 4), topology="mesh-4x4"),
+            id="4x4",
+        ),
+    ],
+    indirect=True,
+)
+def test_mistral_large_4_traced_splice_matches_the_eager_one(mesh_device, pixtral):
+    mesh_shape = tuple(mesh_device.shape)
+    s = host_setup(mesh_shape, pixtral)
+    mesh_device.enable_program_cache()
+    embed = TtParallelEmbedding(
+        mesh_device, vocab_size=VOCAB, emb_dim=HIDDEN, torch_weight=s.table, sp_axis=SP_AXIS, tp_axis=TP_AXIS
+    )
+    chunk_size = s.chunks[0].actual_end
+    # Each chunk's own refs renumbered to chunk 0, as the runner hands prefill_chunk a chunk of a forward.
+    refs_of = [[replace(r, chunk_index=0) for r in s.refs if r.chunk_index == k] for k in range(len(s.chunks))]
+    assert all(refs_of), "both chunks carry an image"
+    # (chunk, refs) per single-chunk forward: images, the image resumed across the chunk boundary, text right after an
+    # image replay (the same positions without refs), images again, text again.
+    forwards = [(0, refs_of[0]), (1, refs_of[1]), (0, []), (1, refs_of[1]), (1, []), (0, refs_of[0])]
+
+    # Persistent buffers first (the traced splice's, the ids the capture reads), as TtMediaPrefillRuntime.compile
+    # orders them ahead of the shared compile's warm passes and capture.
+    traced_model = bare_transformer(mesh_device, embed, s.reader)
+    traced_model.enable_traced_media(chunk_size)
+    ids = ttnn.to_device(_chunk_ids(mesh_device, s, s.chunks[0]), mesh_device, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+    runtime = object.__new__(TtMediaPrefillRuntime)
+    runtime.model, runtime.media_embedding_reader = traced_model, s.reader
+
+    # The eager splice of every forward, before the capture, so its own buffers are not allocated while a trace is live.
+    eager_model = bare_transformer(mesh_device, embed, s.reader)
+    eager = []
+    for k, refs in forwards:
+        eager_ids = ttnn.to_device(
+            _chunk_ids(mesh_device, s, s.chunks[k]), mesh_device, memory_config=ttnn.DRAM_MEMORY_CONFIG
+        )
+        h = ttnn.unsqueeze_to_4D(embed(eager_ids))
+        out = eager_model._splice_media(h, [s.chunks[k]], refs)
+        eager.append(_chip_major(mesh_device, out, s))
+        if out is not h:
+            ttnn.deallocate(h)
+        ttnn.deallocate(out)
+        ttnn.deallocate(eager_ids)
+
+    def forward():  # what TtPrefillTransformer.forward records on a traced first rank: embed, then the splice
+        return traced_model._splice_traced(ttnn.unsqueeze_to_4D(embed(ids)))
+
+    ttnn.deallocate(forward())  # warm: compiles every program the capture records
+    ttnn.synchronize_device(mesh_device)
+    programs = mesh_device.num_program_cache_entries()
+    tid = ttnn.begin_trace_capture(mesh_device, cq_id=0)
+    out = forward()
+    ttnn.end_trace_capture(mesh_device, tid, cq_id=0)
+    assert mesh_device.num_program_cache_entries() == programs, "the capture compiled a program"
+
+    try:
+        for f, ((k, refs), want_eager) in enumerate(zip(forwards, eager)):
+            chunk = s.chunks[k]
+            ttnn.copy_host_to_device_tensor(_chunk_ids(mesh_device, s, chunk), ids, cq_id=0)
+            runtime._stage_traced_media(traced_model.traced_media, [chunk], refs)  # prefill_chunk's staging
+            ttnn.execute_trace(mesh_device, tid, cq_id=0, blocking=False)
+            ttnn.synchronize_device(mesh_device)
+            got = _chip_major(mesh_device, out, s)
+            assert torch.equal(got.view(torch.int16), want_eager.view(torch.int16)), f"forward {f}: traced != eager"
+            positions = chip_major_positions([chunk], s.sp, s.chunk_local)
+            if refs:
+                want = s.want[positions]
+            else:  # the token embeddings, image placeholders included: nothing of the last replay's images is left
+                want = s.table[s.seq[positions].long()]
+            assert torch.equal(got.view(torch.int16), want.view(torch.int16)), f"forward {f}: (chunk {k}, refs {refs})"
+        assert mesh_device.num_program_cache_entries() == programs, "a replay compiled a program"
+        assert traced_model.media_failures == {}
+    finally:
+        ttnn.release_trace(mesh_device, tid)
+        traced_model.release_traced_media()  # after the trace that reads its buffers
+        ttnn.deallocate(out)
+        ttnn.deallocate(ids)

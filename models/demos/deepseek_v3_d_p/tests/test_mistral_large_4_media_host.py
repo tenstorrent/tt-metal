@@ -181,16 +181,21 @@ def test_the_warm_up_load_is_the_tallest_table_one_rank_can_need():
         assert calls == []
 
 
-# --- The adapter: media on, traced media off, the reader ------------------------------------------------------------
+# --- The adapter: media on, eager and traced at one chunk a forward, the reader ---------------------------------------
 
 
-def test_mistral_large_4_takes_media_eagerly_only():
+def test_mistral_large_4_takes_media_eager_and_traced_one_chunk_a_forward():
     adapter = get_adapter("mistral_large_4")
-    assert adapter.supports_media
-    assert not getattr(adapter, "supports_traced_media", False)
-    # The other MLA models keep the plain runtime and refuse media.
+    assert adapter.supports_media and adapter.supports_traced_one_chunk_media
+    # Kimi-K3.1's packed traced media is not this model's: it runs one chunk a forward.
+    assert not getattr(adapter, "supports_traced_media", False) and not adapter.supports_packed_forward
+    # The other MLA models keep the plain runtime and refuse media, traced or not.
     for name in ("glm_5_3", "deepseek_v3_d_p", "mistral_small_4"):
-        assert not get_adapter(name).supports_media, name
+        other = get_adapter(name)
+        assert not other.supports_media and not other.supports_traced_one_chunk_media, name
+    # Kimi's adapters keep their own traced media flag only.
+    for name in ("kimi_k3", "kimi_k3_1"):
+        assert not get_adapter(name).supports_traced_one_chunk_media, name
 
 
 def _runner_gate(name):
@@ -206,27 +211,53 @@ def _runner_gate(name):
 
 
 @pytest.mark.parametrize(
-    "media, trace, passes",
-    [(0, True, True), (4, False, True), (4, True, False)],
+    "media, trace, forward_chunks, d2h, passes",
+    [
+        (0, True, 1, "0", True),  # traced text
+        (4, False, 1, "0", True),  # eager media
+        (4, True, 1, "0", True),  # traced media, host completion sink (the manifest's transport)
+        (4, True, 1, "1", True),  # traced media, D2H acks
+        (4, True, 2, "1", False),  # a forward of two chunks runs prefill_chunk per chunk: not traced (and refused)
+    ],
 )
-def test_runner_takes_media_eagerly_and_refuses_it_traced(media, trace, passes):
-    """The runner's import gates, for this model at its one chunk a forward: media refs pass, media with trace is
-    refused (supports_traced_media is off, and traced media needs packed forwards)."""
+def test_runner_takes_media_eager_and_traced_at_one_chunk_a_forward(media, trace, forward_chunks, d2h, passes):
+    """The runner's import gates for this model: media refs pass; under trace only at one chunk a forward
+    (supports_traced_one_chunk_media), with either ack transport."""
     env = {
         "MEDIA_MAX_REFS": media,
         "USE_TRACE": trace,
-        "FORWARD_CHUNKS": 1,
+        "FORWARD_CHUNKS": forward_chunks,
         "ADAPTER": get_adapter("mistral_large_4"),
-        "os": SimpleNamespace(environ={"PREFILL_LAYER_ACK_D2H": "1"}),
+        "os": SimpleNamespace(environ={"PREFILL_LAYER_ACK_D2H": d2h}),
     }
     assert eval(_runner_gate("ADAPTER.supports_media"), env)
     assert bool(eval(_runner_gate("supports_traced_media"), env)) is passes
 
 
-def test_the_traced_manifest_refuses_media():
+@pytest.mark.parametrize(
+    "model, media, trace, forward_chunks, d2h, passes",
+    [
+        ("kimi_k3_1", 4, True, 4, "1", True),
+        ("kimi_k3_1", 4, True, 1, "1", False),  # Kimi's traced media stays packed-only
+        ("kimi_k3_1", 4, True, 4, "0", False),
+        ("kimi_k3", 4, True, 1, "1", False),
+        ("glm_5_3", 4, True, 1, "1", False),
+    ],
+)
+def test_the_one_chunk_gate_leaves_the_other_models_as_they_were(model, media, trace, forward_chunks, d2h, passes):
+    env = {
+        "MEDIA_MAX_REFS": media,
+        "USE_TRACE": trace,
+        "FORWARD_CHUNKS": forward_chunks,
+        "ADAPTER": get_adapter(model),
+        "os": SimpleNamespace(environ={"PREFILL_LAYER_ACK_D2H": d2h}),
+    }
+    assert bool(eval(_runner_gate("supports_traced_media"), env)) is passes
+
+
+def test_the_traced_manifest_takes_media():
     """KV sharing keeps this model at one chunk a forward (TtPrefillTransformer refuses forward_chunks > 1), so its
-    media is spliced per chunk through prefill_chunk. The manifest runs traced, so media needs PREFILL_USE_TRACE=0 on
-    top of PREFILL_MEDIA_MAX_REFS: the runner refuses the two together for this model."""
+    media is spliced per chunk through prefill_chunk, and under the manifest's trace (host completion sink) too."""
     env = json.loads(MANIFEST.read_text())["env"]
     budget = int(env.get("PREFILL_FORWARD_TOKENS_BUDGET", env["PREFILL_CHUNK_SIZE"]))
     assert budget == int(env["PREFILL_CHUNK_SIZE"]) == CHUNK
@@ -239,7 +270,7 @@ def test_the_traced_manifest_refuses_media():
         "ADAPTER": get_adapter(env["PREFILL_MODEL"]),
         "os": SimpleNamespace(environ={"PREFILL_LAYER_ACK_D2H": env.get("PREFILL_LAYER_ACK_D2H", "0")}),
     }
-    assert not eval(_runner_gate("supports_traced_media"), gate)
+    assert eval(_runner_gate("supports_traced_media"), gate)
 
 
 def _params(**overrides):
@@ -341,8 +372,8 @@ def test_runtime_pops_media_refs_into_the_hook_and_refuses_them_where_they_canno
     runtime = _runtime(is_first_rank=False)
     with expect_error(ValueError, "non-first rank"):
         runtime._arm_media((ref,))
-    runtime = _runtime(use_trace=True)
-    with expect_error(ValueError, "eagerly only"):
+    runtime = _runtime(use_trace=True)  # traced, but compile() allocated no traced splice
+    with expect_error(ValueError, "traced splice's buffers"):
         runtime._arm_media((ref,))
     runtime = _runtime()
     runtime.media_embedding_reader = None
@@ -513,3 +544,375 @@ def test_the_device_test_setup_matches_the_models_scatter():
             image_ids = torch.tensor([IMG, IMG_BREAK, IMG_END])
             assert bool(torch.isin(s.seq[covered], image_ids).all())
             assert not bool(torch.isin(s.seq[~covered], image_ids).any())
+
+
+# --- Traced media at one chunk a forward: the model's fixed buffers, staged by prefill_chunk before each replay -------
+
+T_HIDDEN, T_TP, T_CHUNK_LOCAL = 8, 4, 32  # small stand-ins: 4 x 4 mesh, 128-position chunks
+T_CHUNK = SP * T_CHUNK_LOCAL
+
+
+class _DeviceTensor:
+    """A device buffer on host: its value and declared topology."""
+
+    def __init__(self, value, topology=None):
+        self.value, self.topology = value, topology
+
+    def tensor_topology(self):
+        return self.topology
+
+    def update_tensor_topology(self, topology):
+        self.topology = topology
+
+
+def _host_traced_splice(monkeypatch):
+    """A traced KimiMediaSplice (the model's ``traced_media``) on a real MediaSpliceBuffers for one ML4 chunk, with
+    ttnn's transfers kept on host. Returns it, the log of its device writes, and replay(chunk, emb): what the captured
+    embedding + where computes from the buffers as they stand, by absolute position of the chunk's rows."""
+    import ttnn
+    from models.demos.common.prefill.runners.runner_utils import SP_AXIS, TP_AXIS
+    from models.demos.deepseek_v3_d_p.tests.mistral_large_4_media import chip_major_positions
+    from models.demos.deepseek_v3_d_p.tt.kimi_k3.media_splice import KimiMediaSplice
+
+    writes = []
+    shape = [0, 0]
+    shape[SP_AXIS], shape[TP_AXIS] = SP, T_TP
+
+    def allocate(shape_, dtype, layout, mesh_device, memory_config):
+        _, height, cols = shape_
+        return _DeviceTensor({c: np.full((height, cols), 7, np.int16) for c in np.ndindex(*mesh_device.shape)})
+
+    def write_regions(table, regions):
+        writes.append(("table", regions))
+        for coord, offset, rows in regions:
+            chip = table.value[coord]
+            row, rest = divmod(offset, chip.shape[1] * 2)
+            assert rest == 0
+            chip[row : row + len(rows)] = rows.view(np.int16)
+
+    def copy(host, dst):
+        writes.append((dst.name, host.value))
+        dst.value = host.value
+
+    monkeypatch.setattr(ttnn, "ShardTensor2dMesh", lambda mesh_device, dims, mesh_shape: dims, raising=False)
+    monkeypatch.setattr(ttnn, "from_torch", lambda t, mesh_mapper, **kw: _DeviceTensor(t.clone(), mesh_mapper))
+    monkeypatch.setattr(ttnn, "Shape", list, raising=False)
+    monkeypatch.setattr(ttnn, "MeshCoordinate", lambda *coord: coord, raising=False)
+    monkeypatch.setattr(ttnn, "allocate_tensor_on_device", allocate, raising=False)
+    monkeypatch.setattr(ttnn, "copy_host_to_device_tensor_regions", write_regions, raising=False)
+    monkeypatch.setattr(ttnn, "copy_host_to_device_tensor", copy, raising=False)
+    splice = KimiMediaSplice(
+        SimpleNamespace(shape=tuple(shape)),
+        hidden=T_HIDDEN,
+        sp=SP,
+        mesh_shape=tuple(shape),
+        sp_axis=SP_AXIS,
+        tp_axis=TP_AXIS,
+        reader=None,
+        s_total=T_CHUNK,
+    )
+    b = splice.buffers
+    b.lookup.name, b.is_img.name = "lookup", "is_img"
+    writes.clear()  # the constructor's zero row
+
+    def chip(r, t):
+        coord = [0, 0]
+        coord[SP_AXIS], coord[TP_AXIS] = r, t
+        return tuple(coord)
+
+    def replay(chunk, emb):
+        positions = chip_major_positions([chunk], SP, T_CHUNK_LOCAL)
+        lookup = b.lookup.value.reshape(SP, -1)
+        is_img = b.is_img.value.reshape(SP, -1).bool()
+        out = {}
+        for r in range(SP):
+            table = np.concatenate([b.table.value[chip(r, t)] for t in range(T_TP)], axis=1)
+            for i, pos in enumerate(positions[r].tolist()):
+                out[pos] = table[int(lookup[r, i])] if is_img[r, i] else emb[pos]
+        return out
+
+    return splice, writes, replay
+
+
+def _traced_runtime(monkeypatch, splice, sink=None):
+    """TtMediaPrefillRuntime on a traced first rank with ``splice`` as the model's traced_media and the stub reader;
+    the shared prefill_chunk replaced by a recorder of what it was handed."""
+    from models.demos.deepseek_v3_d_p.tt.media_prefill_runtime import TtMediaPrefillRuntime
+    from models.demos.deepseek_v3_d_p.tt.tt_prefill_runtime import TtPrefillRuntime
+
+    replays = []
+
+    def shared(self, *args, **kwargs):
+        assert "media_refs" not in kwargs and self.model.media_refs_hook is None
+        replays.append((args, kwargs))
+
+    monkeypatch.setattr(TtPrefillRuntime, "prefill_chunk", shared)
+    runtime = object.__new__(TtMediaPrefillRuntime)
+    runtime.model = SimpleNamespace(
+        media_refs_hook=None, traced_media=splice, chunk_failure_sink=sink, media_failures=Counter()
+    )
+    runtime.media_embedding_reader = StubEmbeddingReader(media_format, T_HIDDEN)
+    runtime.config = SimpleNamespace(
+        is_first_rank=True, use_trace=True, chunk_size=T_CHUNK, sp_factor=SP, forward_chunks=1, mtp_levels=0
+    )
+    return runtime, replays
+
+
+def test_traced_one_chunk_replays_equal_the_eager_splice_and_a_refless_replay_keeps_the_tokens(monkeypatch):
+    """A sequence of single-chunk traced forwards of one slot, each staged by prefill_chunk then replayed (simulated
+    from the persistent buffers): every replay equals the eager splice of that chunk alone (emulate_splice, the eager
+    path's plan and table), a refless replay after an image replay keeps every token embedding, and only the first
+    refless forward after a splice writes (is_img), once."""
+    splice, writes, replay = _host_traced_splice(monkeypatch)
+    sink = Mock()
+    runtime, replays = _traced_runtime(monkeypatch, splice, sink)
+    reader = runtime.media_embedding_reader
+    rng = np.random.default_rng(3)
+    natural = torch.from_numpy(rng.integers(1, 1 << 14, (8 * T_CHUNK, T_HIDDEN)).astype(np.int16)).view(torch.bfloat16)
+    emb = natural.view(torch.int16).numpy()
+    across = (T_CHUNK - 20, 60, 2)  # crosses into the next chunk
+    steps = [
+        # (chunk, images as (start, n, seed), writes expected: "splice" | "clear" | "none")
+        (PrefillChunk(0, 0, T_CHUNK), [(10, 30, 1), across], "splice"),
+        (PrefillChunk(0, T_CHUNK, 2 * T_CHUNK), [across], "splice"),  # the image resumed from the last forward
+        (PrefillChunk(0, 2 * T_CHUNK, 3 * T_CHUNK), [], "clear"),
+        (PrefillChunk(0, 3 * T_CHUNK, 4 * T_CHUNK), [], "none"),
+        (PrefillChunk(0, 4 * T_CHUNK, 4 * T_CHUNK + 90), [(4 * T_CHUNK + 5, 70, 3)], "splice"),  # a ragged last chunk
+        (PrefillChunk(0, 5 * T_CHUNK, 6 * T_CHUNK), [(5 * T_CHUNK, T_CHUNK, 4)], "splice"),  # every position
+        (PrefillChunk(0, 6 * T_CHUNK, 7 * T_CHUNK), [], "clear"),
+    ]
+    for step, (chunk, images, expect) in enumerate(steps):
+        refs = [MediaRef(0, lo, lo + n, stub_media_key(n, seed)) for lo, n, seed in sorted(images)]
+        writes.clear()
+        runtime.prefill_chunk(
+            "tokens",
+            "kv",
+            chunk.slot_id,
+            chunk.actual_start,
+            chunk.actual_end,
+            metadata_msg="record",
+            **({"media_refs": refs} if refs else {}),
+        )
+        assert replays[-1] == (("tokens", "kv", 0, chunk.actual_start, chunk.actual_end), {"metadata_msg": "record"})
+        names = [name for name, _ in writes]
+        assert names == {"splice": ["table", "lookup", "is_img"], "clear": ["is_img"], "none": []}[expect], step
+        got = replay(chunk, emb)
+        if refs:
+            fetched, rows_of, failed = fetch_media(reader, refs, image_rows(media_format, T_HIDDEN))
+            assert not failed
+            want = emulate_splice(natural, fetched, [chunk], rows_of, SP, T_CHUNK_LOCAL).view(torch.int16).numpy()
+        else:
+            want = emb
+        for pos, row in got.items():
+            np.testing.assert_array_equal(row, want[pos], err_msg=f"step {step} position {pos}")
+        if not refs:  # the token embeddings, untouched, at every position of the chunk
+            assert all(np.array_equal(row, emb[pos]) for pos, row in got.items())
+    sink.chunk_failed.assert_not_called()
+
+
+def test_a_traced_chunk_whose_media_cannot_be_served_fails_alone_and_keeps_its_tokens(monkeypatch):
+    splice, writes, replay = _host_traced_splice(monkeypatch)
+    sink = Mock()
+    runtime, replays = _traced_runtime(monkeypatch, splice, sink)
+    emb = np.random.default_rng(4).integers(1, 1 << 14, (2 * T_CHUNK, T_HIDDEN)).astype(np.int16)
+    runtime.prefill_chunk("t", "kv", 3, 0, T_CHUNK, media_refs=[MediaRef(0, 4, 20, stub_media_key(16, 0))])
+    writes.clear()
+    second = PrefillChunk(3, T_CHUNK, 2 * T_CHUNK)
+    good, bad = MediaRef(0, T_CHUNK, T_CHUNK + 8, stub_media_key(8, 1)), MediaRef(
+        0, T_CHUNK + 9, T_CHUNK + 12, b"m" * 32
+    )
+    runtime.prefill_chunk("t", "kv", 3, T_CHUNK, 2 * T_CHUNK, media_refs=[good, bad])
+    # Its refs are dropped: the buffers are cleared of the first chunk's image, then the failure is reported; the
+    # replay still runs (its layers are acked as for any chunk).
+    assert [name for name, _ in writes] == ["is_img"] and len(replays) == 2
+    sink.chunk_failed.assert_called_once_with(3, T_CHUNK, 2 * T_CHUNK)
+    assert runtime.model.media_failures == Counter({"Missing": 1})
+    assert all(np.array_equal(row, emb[pos]) for pos, row in replay(second, emb).items())
+
+
+def test_traced_prefill_chunk_refuses_refs_it_cannot_place_before_any_device_write(monkeypatch, expect_error):
+    splice, writes, _ = _host_traced_splice(monkeypatch)
+    runtime, replays = _traced_runtime(monkeypatch, splice)
+    ref = MediaRef(0, 4, 20, stub_media_key(16, 0))
+    with expect_error(ValueError, "host bounds"):
+        runtime.prefill_chunk("t", "kv", None, None, None, metadata_msg="record", media_refs=[ref])
+    with expect_error(ValueError, "does not overlap"):
+        runtime.prefill_chunk("t", "kv", 0, T_CHUNK, 2 * T_CHUNK, media_refs=[ref])
+    assert writes == [] and replays == []
+    # Without refs the device-only bounds are fine: nothing to place, nothing staged before, nothing written.
+    runtime.prefill_chunk("t", "kv", None, None, None, metadata_msg="record")
+    assert writes == [] and len(replays) == 1
+
+
+def test_traced_media_is_allocated_before_the_shared_compile_on_a_traced_first_rank_with_a_reader(
+    monkeypatch, expect_error
+):
+    from models.demos.deepseek_v3_d_p.tt.media_prefill_runtime import TtMediaPrefillRuntime
+    from models.demos.deepseek_v3_d_p.tt.tt_prefill_runtime import TtPrefillRuntime
+
+    events = []
+    monkeypatch.setattr(TtPrefillRuntime, "compile", lambda self, kv: events.append("compile"))
+
+    def runtime_for(**config):
+        runtime = object.__new__(TtMediaPrefillRuntime)
+        runtime.model = SimpleNamespace(
+            enable_traced_media=lambda s_total: events.append(("enable", s_total)),
+            warm_media=lambda *a: events.append("warm"),
+        )
+        runtime.media_embedding_reader = object()
+        cfg = dict(is_first_rank=True, use_trace=True, chunk_size=CHUNK, sp_factor=SP, forward_chunks=1, mtp_levels=0)
+        runtime.config = SimpleNamespace(**{**cfg, **config})
+        return runtime
+
+    runtime_for().compile("kv")
+    assert events == [("enable", CHUNK), "compile"]  # before the warm passes and capture; no eager warm
+    for config in ({"use_trace": False}, {"is_first_rank": False}):
+        events.clear()
+        runtime_for(**config).compile("kv")
+        assert ("enable", CHUNK) not in events, config
+    events.clear()
+    runtime = runtime_for()
+    runtime.media_embedding_reader = None  # PREFILL_MEDIA_MAX_REFS=0: no buffer, no op in the captures
+    runtime.compile("kv")
+    assert events == ["compile"]
+    with expect_error(ValueError, "MTP"):
+        runtime_for(mtp_levels=1).compile("kv")
+
+
+def test_a_traced_chunk_record_wider_than_the_persistent_one_is_refused_on_host(monkeypatch, expect_error):
+    from models.demos.deepseek_v3_d_p.tt.tt_prefill_runtime import TtPrefillRuntime
+
+    copied = []
+    monkeypatch.setattr(TtPrefillRuntime, "_metadata_from_msg", lambda self, msg: copied.append(msg))
+    splice, _, _ = _host_traced_splice(monkeypatch)
+    runtime, _ = _traced_runtime(monkeypatch, splice)
+    runtime._trace_metadata_msg = SimpleNamespace(shape=(1, 1, 1, 3))
+    with expect_error(ValueError, "without the refs"):
+        runtime._metadata_from_msg(SimpleNamespace(shape=(1, 1, 1, 3 + 4 * 11)))  # the H2D record with refs
+    record = SimpleNamespace(shape=(1, 1, 1, 3))
+    runtime._metadata_from_msg(record)
+    assert copied == [record]
+    runtime.model.traced_media = None  # no traced media: the shared copy, unchecked
+    wide = SimpleNamespace(shape=(1, 1, 1, 9))
+    runtime._metadata_from_msg(wide)
+    assert copied == [record, wide]
+
+
+def test_release_trace_frees_the_traced_buffers_after_the_traces_then_closes_the_reader(monkeypatch):
+    from models.demos.deepseek_v3_d_p.tt.media_prefill_runtime import TtMediaPrefillRuntime
+    from models.demos.deepseek_v3_d_p.tt.tt_prefill_runtime import TtPrefillRuntime
+
+    events = []
+    monkeypatch.setattr(TtPrefillRuntime, "release_trace", lambda self: events.append("traces"))
+    runtime = object.__new__(TtMediaPrefillRuntime)
+    model = SimpleNamespace(traced_media="buffers")
+    model.release_traced_media = lambda: events.append("buffers") or setattr(model, "traced_media", None)
+    runtime.model = model
+    runtime.media_embedding_reader = SimpleNamespace(close=lambda: events.append("reader"))
+    runtime.release_trace()
+    runtime.release_trace()
+    assert events == ["traces", "buffers", "reader", "traces"]
+
+
+def test_the_transformer_records_the_traced_splice_only_when_enabled(monkeypatch, expect_error):
+    """_splice_traced (what a traced forward / forward_packed runs after its embedding) is the identity without
+    traced_media, so GLM, DeepSeek and a model without media capture no extra op; enable_traced_media builds the
+    buffers once, on a block-cyclic first rank only."""
+    import ttnn
+    from models.demos.deepseek_v3_d_p.tt import media_splice as media_splice_module
+
+    model = _bare_transformer()
+    assert model._splice_traced("embedded") == "embedded"
+
+    built, freed = [], []
+    monkeypatch.setattr(ttnn, "deallocate", lambda t: freed.append(t))
+
+    class FakeSplice:
+        def __init__(self, mesh_device, **kwargs):
+            built.append(kwargs)
+
+        def splice(self, emb):
+            return ("spliced", emb)
+
+        def release(self):
+            freed.append("buffers")
+
+    monkeypatch.setattr(media_splice_module, "KimiMediaSplice", FakeSplice)
+    model = _bare_transformer(
+        mesh_device=SimpleNamespace(shape=(SP, 4)), sp_axis=0, tp_axis=1, embed=SimpleNamespace(emb_dim=HIDDEN)
+    )
+    model.media_embedding_reader = "reader"
+    model.enable_traced_media(CHUNK)
+    model.enable_traced_media(CHUNK)
+    assert built == [
+        dict(hidden=HIDDEN, sp=SP, mesh_shape=(SP, 4), sp_axis=0, tp_axis=1, reader="reader", s_total=CHUNK)
+    ]
+    assert model._splice_traced("embedded") == ("spliced", "embedded") and freed == ["embedded"]
+    model.release_traced_media()
+    model.release_traced_media()
+    assert model.traced_media is None and freed == ["embedded", "buffers"]
+    for attrs, message in (({"is_first_rank": False}, "first rank only"), ({"is_balanced": True}, "is_balanced")):
+        with expect_error(ValueError, message):
+            _bare_transformer(**attrs).enable_traced_media(CHUNK)
+
+
+def test_a_traced_first_rank_gets_the_chunk_record_without_the_refs(monkeypatch):
+    """prefill_runner._ack_metadata at one chunk a forward: a traced first rank with media gets its pre-allocated
+    12 B record refilled with the chunk's words whatever the ack transport (the runtime copies it into the persistent
+    record the capture's ack and send read); an eager first rank without D2H acks still gets the received metadata."""
+    from models.demos.common.prefill.prefill_chunk import forward_metadata_words, metadata_size_bytes
+    from models.demos.common.prefill.runners import prefill_runner as runner
+
+    assert metadata_size_bytes(1) == 12
+    monkeypatch.setattr(runner, "MEDIA_MAX_REFS", 4)
+    monkeypatch.setattr(runner, "FORWARD_CHUNKS", 1)
+    filled = []
+    monkeypatch.setattr(runner, "_fill_record", lambda record, words: filled.append((record, words.flatten().tolist())))
+
+    def no_alloc(*a, **k):
+        raise AssertionError("allocated a device record after the capture")
+
+    monkeypatch.setattr(runner, "_device_record", no_alloc)
+    record = SimpleNamespace(is_allocated=lambda: True)
+    sockets = runner.SocketBuffers(metadata="received record with refs", ack_record=record)
+    meta = {"chunks": [PrefillChunk(0, CHUNK, 2 * CHUNK)]}
+    traced = SimpleNamespace(config=SimpleNamespace(is_first_rank=True, use_trace=True), mesh_device=None)
+    for d2h in (None, object()):
+        assert runner._ack_metadata(traced, sockets, meta, d2h_service=d2h) is record
+        assert filled[-1] == (record, forward_metadata_words(meta["chunks"], 1))
+    eager = SimpleNamespace(config=SimpleNamespace(is_first_rank=True, use_trace=False), mesh_device=None)
+    plain = runner.SocketBuffers(metadata="received record with refs")
+    assert runner._ack_metadata(eager, plain, meta, d2h_service=None) == "received record with refs"
+    later = SimpleNamespace(config=SimpleNamespace(is_first_rank=False, use_trace=True), mesh_device=None)
+    assert runner._ack_metadata(later, plain, meta, d2h_service=None) == "received record with refs"
+
+
+def test_a_traced_packed_forward_stages_its_chunks_before_the_replay(monkeypatch):
+    """prefill_forward (packed, not this model's runner path) stages the forward's refs against its chunks, refless
+    forwards included, and hands the shared forward no refs."""
+    from models.demos.deepseek_v3_d_p.tt.media_prefill_runtime import TtMediaPrefillRuntime
+    from models.demos.deepseek_v3_d_p.tt.tt_prefill_runtime import TtPrefillRuntime
+
+    staged, seen = [], []
+
+    class Traced:
+        hidden = T_HIDDEN
+
+        def stage(self, chunks, refs, rows_of=None):
+            staged.append((list(chunks), list(refs)))
+
+    monkeypatch.setattr(
+        TtPrefillRuntime, "prefill_forward", lambda self, *a, **kw: seen.append(("media_refs" in kw, a[2]))
+    )
+    runtime = object.__new__(TtMediaPrefillRuntime)
+    runtime.model = SimpleNamespace(
+        media_refs_hook=None, traced_media=Traced(), chunk_failure_sink=None, media_failures=Counter()
+    )
+    runtime.media_embedding_reader = StubEmbeddingReader(media_format, T_HIDDEN)
+    runtime.config = SimpleNamespace(is_first_rank=True, use_trace=True)
+    chunks = [PrefillChunk(0, 0, T_CHUNK), PrefillChunk(1, 0, T_CHUNK)]
+    ref = MediaRef(1, 4, 12, stub_media_key(8, 0))
+    runtime.prefill_forward("t", "kv", chunks, media_refs=[ref])
+    runtime.prefill_forward("t", "kv", chunks)
+    assert staged == [(chunks, [ref]), (chunks, [])]
+    assert seen == [(False, chunks), (False, chunks)]
