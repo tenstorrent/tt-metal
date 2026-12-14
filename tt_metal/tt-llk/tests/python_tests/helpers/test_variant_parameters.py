@@ -1201,14 +1201,17 @@ class BCAST_DEST_REUSE(TemplateParameter):
 
 
 @dataclass
-class REDUCE_BLOCK_CT_DIM(TemplateParameter):
-    """Compile-time block width (in tiles) for the block-based reduce_block_max_row LLKs.
+class REDUCE_BLOCK_CT_DIM(TemplateParameter, RuntimeParameter):
+    """Block width (in tiles) for the block-based reduce_block_max_row LLKs.
+
+    Passed in ``templates`` it is a constexpr (Wormhole/Blackhole); in ``runtimes`` a
+    RuntimeParams field (Quasar, whose LLK takes the width at runtime).
 
     A standalone one-line constant, deliberately *not* routed through the matmul-centric
     ``INPUT_DIMENSIONS`` bundle: this pure block-reduce test has no use for that bundle's
     other fields (``FULL_RT_DIM`` / ``FULL_CT_DIM`` / ``BLOCK_RT_DIM``) or its
-    ``generate_input_dim`` tile-shape validation, and it needs only a plain compile-time
-    block width. The distinct name (``REDUCE_BLOCK_CT_DIM``, not ``BLOCK_CT_DIM``) also
+    ``generate_input_dim`` tile-shape validation, and it needs only a plain block width.
+    The distinct name (``REDUCE_BLOCK_CT_DIM``, not ``BLOCK_CT_DIM``) also
     preempts a redefinition clash if ``INPUT_DIMENSIONS`` — the sole emitter of
     ``BLOCK_CT_DIM`` — is ever added to this test: the header generator concatenates every
     param's ``convert_to_cpp()`` with no de-dup, so two same-named ``constexpr`` lines would
@@ -1221,6 +1224,9 @@ class REDUCE_BLOCK_CT_DIM(TemplateParameter):
         return (
             f"constexpr std::uint32_t REDUCE_BLOCK_CT_DIM = {self.reduce_block_ct_dim};"
         )
+
+    def convert_to_struct_fields(self) -> tuple[str, str]:
+        return "std::uint32_t REDUCE_BLOCK_CT_DIM;", "I"
 
 
 @dataclass
