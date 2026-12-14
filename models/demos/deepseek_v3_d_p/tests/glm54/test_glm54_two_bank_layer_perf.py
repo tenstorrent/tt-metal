@@ -1,33 +1,13 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 # SPDX-License-Identifier: Apache-2.0
 
-"""GLM-5.4 two-bank DECODER-LAYER perf: the whole layer (attn norm, two-bank attention, FFN norm, MoE, residuals) through
-``TtPrefillBlock`` with ``TtGlm54LoopMLA`` as its MLA, on one 5,120-token chunk at several prior-KV depths of the GLM-5.3
-real prompt, beside the GLM-5.3 block of the same layer (pass 1) measured in the same process.
+"""Compare GLM-5.4 pass-2 decoder blocks with GLM-5.3 blocks at the same cache depth.
 
-Layer tests, the two-bank counterparts of tests/glm54/test_glm54_two_bank_mla_perf.py's MLA tests (same conventions: shared
-``measure_host``, ``gate``, 5.3 metric keys, ``PERF_TARGETS_MS`` keyed (case, box, scenario, mode), scenarios
-``real_<layer>_<depth>``, gated at 64k and 512k, L58 median and L42 max, the others report only):
+Full layers use GLM-5.3 weights, captured inputs and pass-1 top-k. The shared layer
+reuses the full layer's input and indices. Its random weights can change MoE routing,
+so its timing may differ from a trained model.
 
-* ``test_glm54_two_bank_layer_first_full_and_shared_perf`` (case = one top-k group, layers L and L+1 of the prompt):
-  - (7) ``glm_5_4-two_bank_layer_first_full``: the FIRST two-bank layer, pretrained weights of layer L (TTNN cache), the
-    captured input of L (decoder_output_layer_{L-1}), the real top-k of L (its pass 1 at setup, ``TwoBankSparseSdpaPerfCase``). Adds
-    ``start_chunk`` to the joint list.
-  - (5) ``glm_5_4-two_bank_layer_shared``: a two-bank SHARED layer after it, RANDOM weights (GLM-5.3's shared MLA is random
-    too), input = the captured input of the full layer before it (no shared layer's input is captured), the same top-k.
-* ``test_glm54_two_bank_layer_full_perf`` (case = two groups, layers 1, 2, then L and L+1):
-  - (6) ``glm_5_4-two_bank_layer_full``: the full layer L (pretrained, captured input, its pass-1 top-k) as the
-    first layer of the SECOND group: no ``start_chunk``, its own joint list, after the first group's two layers.
-  - and, from the same setup (one run serves both), the MLA-only measurement of that layer
-    (``glm_5_4-two_bank_mla_full``, the item the MLA perf file also runs alone).
-
-Random weights route the MoE differently from the real ones (the router sees a random projection, so tokens spread over the
-experts unlike the trained router's), so the shared-layer layer time (5) may not match real MoE time; the pretrained
-layers (6, 7) carry the real routing. The MoE is the production one (the MoE block, ``glm54_moe_impl``).
-
-Baseline in the same process: the GLM-5.3 block pass 1 at the same depth (``glm_5_3-block``: the pretrained full layer on the
-real prompt, one block forward per earlier chunk filling its caches; ``glm_5_3-no_indexer-block``: a shared block with
-the same random weights as (5), reusing the full block's top-k). The two-bank / pass-1 ratios are logged.
+Both L58 (median) and L42 (max) have timing targets at 64k and 512k.
 """
 
 import copy
@@ -85,8 +65,8 @@ from tt_py_test_utils_common.perf.cpu_clock import hold_full_cpu_clock
 NUM_LINKS = 2
 LAYER_CASE = {role: f"glm_5_4-two_bank_layer_{role}" for role in ("first_full", "shared", "full")}
 BASELINE_CASE = {"full": "glm_5_3-block", "shared": "glm_5_3-no_indexer-block"}
-# Fastest untraced sample / traced replay (ms), as test_sparse_mla_perf.py's _REAL_TARGETS_MS: per case and layer
-# (64k untraced, 64k traced, 512k untraced, 512k traced); mean of two 14 kW host runs (some after bank A went real).
+# Mean ms over two 14 kW runs (64k untraced, 64k traced, 512k untraced, 512k traced).
+# Only some targets were measured after switching bank A to captured data.
 _REAL_TARGETS_MS = {
     LAYER_CASE["first_full"]: {"L58-median": (6.773, 3.485, 7.341, 3.928), "L42-max": (6.992, 3.441, 8.787, 5.365)},
     LAYER_CASE["shared"]: {"L58-median": (3.861, 2.755, 4.912, 3.83), "L42-max": (3.982, 2.851, 4.408, 3.268)},
@@ -100,7 +80,7 @@ PERF_TARGETS_MS = {
 }
 MARGIN_OVERRIDES: dict = {}
 
-_RANDOM_EXPERTS: dict = {}  # one random routed / shared expert set per process (about 19 GB of host RAM)
+_RANDOM_EXPERTS: dict = {}  # Reuse ~19 GB of expert weights per process.
 
 
 def weight_cache_path() -> Path:
@@ -118,8 +98,7 @@ def _random_experts():
 
 
 def _block(mesh_device, config, model_cfg, layer, *, kind, capacity, first_layer, layer_num, mla_cls, topology):
-    """A decoder block of layer ``layer``: ``pretrained`` (TTNN cache and checkpoint, by the layer's number) or ``random``
-    (host weights of the MoE block's synthetic path, one expert set shared by every random layer)."""
+    """Load a pretrained block by layer ID or reuse one random expert set across synthetic blocks."""
     if kind == "pretrained":
         cache = weight_cache_path()
         init_checker(cache)
@@ -157,8 +136,7 @@ def _block(mesh_device, config, model_cfg, layer, *, kind, capacity, first_layer
 
 
 def two_bank_block_factory(kinds: dict):
-    """``build_two_bank_sparse_sdpa_perf_case(layer_factory=...)``: the layers in ``kinds`` ({layer: "pretrained" | "random"}) are decoder blocks
-    around ``TtGlm54LoopMLA``, the others bare MLAs."""
+    """Build decoder blocks for the layers in ``kinds`` and bare attention modules for the rest."""
 
     def factory(layer, weights, stage):
         if layer not in kinds:
@@ -181,10 +159,7 @@ def two_bank_block_factory(kinds: dict):
 
 
 def _glm53_blocks(mesh_device, device_params, config_only, real_data, prior, depth_x, shared_random: bool):
-    """Fastest untraced / traced ms of the GLM-5.3 block pass 1 at ``prior`` on the real prompt: the pretrained full layer
-    (``full``; one block forward per earlier chunk fills its KV and index-key caches) and, ``shared_random``, a shared block
-    after it with random weights reusing the full block's real top-k (``shared``). A stage of the layer's predecessor full
-    layer to its successor, as tests/sparse_mla/perf_cases.py lays the GLM-5.3 layers out."""
+    """Time the GLM-5.3 full block and optional shared block after filling the prefix caches."""
     layer = real_data.layer
     config = copy.deepcopy(config_only)
     config.max_seq_len = prior + CHUNK_TOKENS
@@ -316,8 +291,7 @@ def _glm53_blocks(mesh_device, device_params, config_only, real_data, prior, dep
 def _report_layer_roles(
     request, mesh_device, device_params, variant, stage, *, roles, scenario, prior, baseline, weights, distinct
 ):
-    """Time each role's decoder layer (``role_steps(role, "layer")``) untraced and traced, gate (report only) and emit the
-    metrics; the baseline pair says which GLM-5.3 block each role is compared with."""
+    """Check each role against its timing targets and report its ratio to the GLM-5.3 baseline."""
     gated = scenario in GATED_SCENARIOS
     pair = {"first_full": "full", "full": "full", "shared": "shared"}
     failures = []
@@ -397,8 +371,7 @@ def _setup(request, mesh_device, layer, data):
 def test_glm54_two_bank_layer_first_full_and_shared_perf(
     request, mesh_device, device_params, variant, config_only, layer, data
 ):
-    """(7) the first two-bank layer (pretrained) and (5) a two-bank shared layer (random weights) after it, as decoder
-    layers; module docstring."""
+    """Time the first full block and its shared successor separately."""
     real_data = _setup(request, mesh_device, layer, data)
     prior = REAL_DATA_CASES[data]
     stage = build_two_bank_sparse_sdpa_perf_case(
@@ -436,8 +409,7 @@ def test_glm54_two_bank_layer_first_full_and_shared_perf(
 @pytest.mark.parametrize("data", list(REAL_DATA_CASES))
 @pytest.mark.parametrize("layer", list(REAL_DATA_LAYERS))
 def test_glm54_two_bank_layer_full_perf(request, mesh_device, device_params, variant, config_only, layer, data):
-    """(6) the full layer that is not the first of the loop, as a decoder layer (pretrained), and from the same setup its MLA
-    alone; module docstring. The first group runs the L58 top-k, the second group's full layer is ``layer``."""
+    """Run the L58 group during setup, then time the next full block and its MLA separately."""
     real_data = _setup(request, mesh_device, layer, data)
     first_data = real_data_for("glm_5_3", "L58-median")
     prior = REAL_DATA_CASES[data]

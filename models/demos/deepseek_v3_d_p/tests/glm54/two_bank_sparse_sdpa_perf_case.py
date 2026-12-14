@@ -1,16 +1,7 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Shared setup of the GLM-5.4 two-bank perf tests, as tests/sparse_mla/perf_cases.py is GLM-5.3's:
-``TwoBankSparseSdpaPerfCase`` (the two-bank loop layers over one cache slot of bank A plus the window ring, with their
-top-k sets) and its builder ``build_two_bank_sparse_sdpa_perf_case``, the synthetic top-k (``synthetic_topk``), the top-k
-layout helpers (``topk_to_device`` / ``topk_from_device``), the scenario constants (``PRIOR_SCENARIO``,
-``GATED_SCENARIOS``) and the 8x4 torus-xy mesh parameters (``_mesh_params``).
-
-Used by test_glm54_two_bank_mla_perf.py (MLA-level tests, whose docstring says how bank A is filled per case),
-test_glm54_two_bank_index_perf.py (index build), test_glm54_two_bank_layer_perf.py (decoder layer),
-and test_glm54_two_bank_dispatch.py.
-"""
+"""Shared fixtures for GLM-5.4 two-bank attention, decoder, index and dispatch benchmarks."""
 
 import functools
 import gc
@@ -57,13 +48,12 @@ from models.demos.deepseek_v3_d_p.utils.kv_cache_utils import init_kvpe_cache, i
 from models.demos.deepseek_v3_d_p.utils.test_utils import read_sharded_rows
 
 SENTINEL = 0xFFFFFFFF
-FIRST_GROUP = (1, 2)  # the first top-k group: L1 full (owns the set), L2 shared (reuses it, pass1_index_set)
-LOOP_LAYERS = FIRST_GROUP  # the first group: the layers of the first_full / shared roles and of the dispatch test
-CACHE_LAYERS = 5  # four loop layers' slots and one spare past them (the cache every case allocates, two groups or not)
+FIRST_GROUP = (1, 2)  # L1 owns the top-k set and L2 reuses it.
+LOOP_LAYERS = FIRST_GROUP
+CACHE_LAYERS = 5  # Two pairs plus a spare slot for every case.
 KV_FORMAT = "scaled_fp8"
-FILL_VARIANTS = 4  # distinct seeded chunks the bank A fill cycles through
-# Prior KV in bank A (whole chunks) -> scenario name: GLM-5.3's warm and long (SCENARIO_CACHE_TOKENS), the other depths
-# "prior<N>", report only. GLM_1M_START + one chunk is SC4's 1,044,480-token request.
+FILL_VARIANTS = 4  # Cycle through seeded chunks when filling bank A.
+# Only warm and long have synthetic timing targets. The 1M request ends at 1,044,480 tokens.
 PRIOR_SCENARIO = dict(
     sorted(
         (
@@ -73,20 +63,15 @@ PRIOR_SCENARIO = dict(
     )
 )
 PRIOR_KV = list(PRIOR_SCENARIO)
-# The gated scenarios, as GLM-5.3's: warm, long, and the real prompt at REAL_GATED (L58 median, L42 max).
 GATED_SCENARIOS = frozenset(
     list(SCENARIO_CACHE_TOKENS) + [f"real_{layer}_{data}" for layer in REAL_DATA_LAYERS for data in REAL_GATED]
 )
 ROLES = ("first_full", "shared")
 
 
-# Synthetic top-k profiles, calibrated on the GLM-5.3 1M request's real top-k (kv_dispatch_test_data.glm_1m_topk, rows of
-# the last 5,120-token chunk, per chip of an 8x4 mesh: 160 query rows x 2,048 entries):
-#   median: layer 14: 7.6k-9.5k distinct rows per chip (mean 8.3k), 47% of the entries in the chunk itself;
-#   max:    layer 62: 35k-55k distinct rows per chip (mean 46.5k), 18% in the chunk.
-# chunk: fraction of a row's entries drawn from the chunk's own rows [start, p]; rand: of the rest, the fraction drawn
-# uniformly from all history; the remainder come from a per-set "hot" pool of ``hot`` history rows shared by every query
-# row, which sets the number of distinct rows. (Seeded: a profile and a seed give the same set.)
+# Calibrated on the last GLM-5.3 1M chunk (160 queries per chip, 2,048 entries each).
+# L14 averaged 8.3k distinct rows per chip (47% of picks in chunk) and L62 averaged 46.5k (18%).
+# After sampling the current chunk, draw a fraction ``rand`` from all history and the rest from a shared pool.
 TOPK_PROFILES = {
     "median": dict(chunk=0.5, rand=0.0, hot=5500),
     "max": dict(chunk=0.18, rand=0.02, hot=38000),
@@ -94,9 +79,10 @@ TOPK_PROFILES = {
 
 
 def synthetic_topk(start: int, sp: int, tp: int, rows: int, topk: int, profile: str, seed: int) -> np.ndarray:
-    """A causal synthetic first-pass (indexer) top-k set for the chunk at ``start``: uint32 [sp, tp, rows, topk], chip (s, t)'s query
-    row r at position p of the rotated layout (``rotated_chunk_positions``) holding min(topk, p + 1) distinct positions
-    <= p (ascending) then sentinels, as the indexer's. Statistics: ``TOPK_PROFILES``."""
+    """Generate causal top-k indices in rotated chip order, uint32 [sp, tp, rows, topk].
+
+    Each query at p gets min(topk, p + 1) distinct sorted positions through p, then sentinels.
+    """
     prof = TOPK_PROFILES[profile]
     positions = np.array(rotated_chunk_positions(start, sp, CHUNK_TOKENS // sp))
     hot = (
@@ -150,9 +136,7 @@ def _device_tensors(t: ttnn.Tensor) -> list[torch.Tensor]:
 
 
 def two_bank_config(capacity: int, layer_ids=FIRST_GROUP):
-    """The hf config of a two-bank stage over ``layer_ids`` (the loop layers, in order: a full layer then its shared ones,
-    per top-k group). The reduced stack already contains the L1/L2 pair. Cases with pretrained layer ids use the
-    GLM-5.4 config with the stage's layers marked full / shared and the loop spanning them."""
+    """Use the reduced stack for L1/L2. For pretrained IDs, set the loop bounds and roles to match the test groups."""
     if layer_ids == FIRST_GROUP:
         return glm54_reduced_config(capacity)
     config = glm_5_4_hf_config(capacity)
@@ -165,14 +149,12 @@ def two_bank_config(capacity: int, layer_ids=FIRST_GROUP):
 
 
 def _flat_chip_order(sp: int, start: int) -> torch.Tensor:
-    """Natural-row index (within the chunk) of every row of the chunk's rotated SP layout, chip-major."""
+    """Map chip-major rows to their original positions in the chunk."""
     return torch.tensor(rotated_chunk_positions(start, sp, CHUNK_TOKENS // sp)).flatten() - start
 
 
 def natural_from_chips(per_chip: np.ndarray, start: int, sp: int) -> np.ndarray:
-    """The chunk's top-k in natural row order, [CHUNK_TOKENS, topk] int32, from the chips' ``per_chip`` [sp, tp, rows, topk]
-    (chip (s, t) query row r is the rotated-layout position ``rotated_chunk_positions(start, sp, CHUNK_TOKENS // sp)[s][t * rows
-    + r]``)."""
+    """Restore natural row order from rotated chip shards, preserving the index bits as int32."""
     _, tp, rows, topk = per_chip.shape
     positions = np.array(rotated_chunk_positions(start, sp, CHUNK_TOKENS // sp)) - start
     natural = np.empty((CHUNK_TOKENS, topk), dtype=np.int32)
@@ -187,7 +169,7 @@ def natural_from_chips(per_chip: np.ndarray, start: int, sp: int) -> np.ndarray:
 
 
 def chips_from_natural(natural: np.ndarray, start: int, sp: int, tp: int) -> np.ndarray:
-    """Inverse of ``natural_from_chips``: uint32 [sp, tp, rows, topk] (the injected top-k's layout)."""
+    """Split natural-order top-k into rotated uint32 shards [sp, tp, rows, topk]."""
     rows = CHUNK_TOKENS // (sp * tp)
     positions = np.array(rotated_chunk_positions(start, sp, CHUNK_TOKENS // sp)) - start
     return np.stack(
@@ -196,8 +178,7 @@ def chips_from_natural(natural: np.ndarray, start: int, sp: int, tp: int) -> np.
 
 
 def topk_to_device(mesh_device, natural: np.ndarray, start: int) -> ttnn.Tensor:
-    """A chunk's top-k in natural row order ([CHUNK_TOKENS, topk] int32 bits) as the per-chip uint32 tensor the two-bank layers
-    take: chip (s, t) holds the rows at its rotated positions."""
+    """Upload natural-order int32 indices as rotated uint32 shards."""
     sp, tp = mesh_device.shape[SP_AXIS], mesh_device.shape[TP_AXIS]
     host = chips_from_natural(natural, start, sp, tp)
     return ttnn.from_torch(
@@ -211,7 +192,7 @@ def topk_to_device(mesh_device, natural: np.ndarray, start: int) -> ttnn.Tensor:
 
 
 def topk_from_device(mesh_device, topk: ttnn.Tensor, start: int) -> np.ndarray:
-    """Inverse of ``topk_to_device``: the per-chip top-k as natural-row-order [CHUNK_TOKENS, topk] int32 bits."""
+    """Read the per-chip top-k back as natural-order int32 indices."""
     host = ttnn.to_torch(
         topk, mesh_composer=ttnn.ConcatMesh2dToTensor(mesh_device, dims=(0, 1), mesh_shape=tuple(mesh_device.shape))
     )
@@ -220,36 +201,16 @@ def topk_from_device(mesh_device, topk: ttnn.Tensor, start: int) -> np.ndarray:
 
 
 class TwoBankSparseSdpaPerfCase:
-    """Two-bank loop layers (``TtGlm54LoopMLA``) over one cache of one user slot at ``prior`` bank-A positions: the first
-    top-k group (``layer_ids`` = its full and shared layer, ``FIRST_GROUP``), or two groups (four ids: the second group's
-    full layer is the ``full`` role, a full layer that is not the first of the loop). The GLM-5.4 counterpart of
-    perf_cases.py's ``SparsePerfCase``; build it with ``build_two_bank_sparse_sdpa_perf_case``.
+    """Set up one or two full/shared pairs over a single user's KV cache.
 
-    Set up as GLM-5.3 sets up its cases (``tests/sparse_mla/perf_cases.py``). Bank A (``_fill_bank_a``): in a group with
-    real data the full layer's slot is filled by that layer's pass 1, run for real as ``fill_prefix`` runs it on real
-    data (full forwards, with the indexer and its index key cache) over the captured input of every chunk before the
-    timed one, then one pass-1 forward at the timed chunk that writes the chunk's own bank-A rows and returns the
-    group's top-k (``return_indexer_indices``, as perf_cases.py does). The shared layer's slot is left as the cache was
-    allocated (zeros), as GLM-5.3 leaves its shared layer's cache on real data. Every other slot (synthetic depths, the
-    1M staged top-k, the spare slot) holds seeded synthetic rows: about 200 forwards per layer per case is not
-    affordable at 1M, and no real input exists past 517k. The window ring and the input of the layers without real data
-    are seeded synthetic. The top-k comes from one of
+    Each pair shares a pass-1 top-k set. The last pair supplies the timed input.
+    For GLM-5.3 captures, the full layer uses pretrained weights. Its captured input
+    stands in for both pass-2 inputs. Shared layers use random weights.
 
-    * ``topk_profile`` (default): a seeded synthetic set, ``synthetic_topk``;
-    * ``staged_topk_layer`` (14 or 62): the staged real top-k of that GLM-5.3 layer for the 1M request's last chunk
-      (kv_dispatch_test_data.glm_1m_topk), over a seeded synthetic input and weights;
-    * ``real_data`` (a ``RealData`` full layer of the GLM-5.3 real prompt, as tests/sparse_mla/test_sparse_mla_perf.py's
-      real-data gate uses): the layer's real top-k from its pass 1 above, and its pretrained weights for the first
-      group's full layer (the pass-1 layer and the two-bank layer take the same weights); the two-bank input is the
-      captured layer input of the timed chunk (the loop's real two-bank input, pass 1's output after the gate, is not
-      captured).
-    * ``second_real_data`` (four ids): the same for the second group's full layer, which is the one the timed
-      ``full`` role runs, so its input is the timed chunk's.
-
-    The weights of every layer that has no real data are seeded random (no indexer runs in two-bank layers).
-    ``layer_factory``
-    (``(layer, mla weights, stage) -> (mla, block or None)``) builds a layer other than as a bare ``TtGlm54LoopMLA``: the
-    layer tests build a ``TtPrefillBlock`` around it (``blocks``); ``hidden_raw`` is then the block's input."""
+    Synthetic cases use seeded inputs and weights with generated top-k or recorded
+    1M top-k. The window history is synthetic. Decoder blocks take the raw input
+    before normalization.
+    """
 
     def __init__(
         self,
@@ -271,7 +232,7 @@ class TwoBankSparseSdpaPerfCase:
         assert len(self.ids) in (2, 4), self.ids
         self.groups = [self.ids[i : i + 2] for i in range(0, len(self.ids), 2)]
         self.group_of = {layer: g for g, group in enumerate(self.groups) for layer in group}
-        self.timed_group = len(self.groups) - 1  # the group of the layer a role times last
+        self.timed_group = len(self.groups) - 1
         if staged_topk_layer is not None:
             assert real_data is None and prior == GLM_1M_START, "the staged 1M top-k is the last chunk of the request"
             self.profile = f"GLM-5.3 1M L{staged_topk_layer}"
@@ -279,7 +240,7 @@ class TwoBankSparseSdpaPerfCase:
             self.profile = f"real {real_data.layer}" + (f", {second_real_data.layer}" if second_real_data else "")
         assert (second_real_data is None) or len(self.ids) == 4
         self.sp, self.tp = mesh_device.shape[SP_AXIS], mesh_device.shape[TP_AXIS]
-        self.max_positions = prior + CHUNK_TOKENS  # bank A: the prior chunks and the timed chunk's own first-pass rows
+        self.max_positions = prior + CHUNK_TOKENS  # Bank A includes the timed chunk.
         self.capacity = pass2_kv_cache_seq_len(self.max_positions, CHUNK_TOKENS)
         self.ring_base = self.max_positions
         self.config = two_bank_config(self.capacity, self.ids)
@@ -299,7 +260,7 @@ class TwoBankSparseSdpaPerfCase:
             first_layer_idx=self.ids[0],
             sparse_kv_cache_format=self.kv_format,
         )
-        self.p2 = stage_config(self.config, (2,))  # G2's map: the loop layers shared
+        self.p2 = stage_config(self.config, (2,))  # Pass 2 reuses pass-1 indices.
         self.group_data = [real_data, second_real_data][: len(self.groups)]
         weights = {L: glm_random_mla_weights(self.config, L, GLM54_SYNTHETIC_SEED) for L in self.ids}
         for group, data in zip(self.groups, self.group_data):
@@ -338,7 +299,7 @@ class TwoBankSparseSdpaPerfCase:
         }  # a group's top-k set number, its key in the held list
         self.topk_rows = tuple(self.layers[self.ids[0]].indexer_indices_shape()[2:])
         self.topks = {g: self._make_topk(g) for g, data in enumerate(self.group_data) if data is None}
-        self.pass1_natural = {}  # a real group's pass-1 top-k, natural row order [CHUNK_TOKENS, topk] int32
+        self.pass1_natural = {}  # Natural order, int32 [CHUNK_TOKENS, topk].
         self._pass1_weights = {group[0]: weights[group[0]] for group, data in zip(self.groups, self.group_data) if data}
         timed_data = self.group_data[self.timed_group]
         if timed_data is None:
@@ -360,10 +321,9 @@ class TwoBankSparseSdpaPerfCase:
         return self.topks[self.timed_group]
 
     def _make_topk(self, group: int) -> ttnn.Tensor:
-        """A group without real data's top-k set: the staged 1M one, or a seeded synthetic one."""
+        """Use recorded 1M indices or generate a seeded top-k set."""
         rows, topk = self.topk_rows
         if self.staged_layer is not None:
-            # staged in the chunk's natural row order; chip (s, t) holds the rows at its rotated positions
             return topk_to_device(
                 self.mesh, glm_1m_topk(self.staged_layer).reshape(CHUNK_TOKENS, topk).astype(np.int32), self.prior
             )
@@ -388,29 +348,26 @@ class TwoBankSparseSdpaPerfCase:
         )
 
     def _chunk_input(self, data: RealData, start: int) -> ttnn.Tensor:
-        """The real prompt's layer input (normalized as the layer's attention reads it) of the chunk at ``start``:
-        GLM-5.3's ``prefix_chunk_input``. Its plain SP shard is the device's rotated layout here, since every chunk
-        starts on a whole chunk (``rotated_chunk_positions`` is then the natural order)."""
+        """Load normalized MLA input. At whole-chunk boundaries, SP shards are already in device order."""
         assert start % CHUNK_TOKENS == 0, start
         return prefix_chunk_input(
             self.mesh, self.config, start, chunk=CHUNK_TOKENS, shard_dims=self.shard_dims, real_data=data
         )
 
     def _raw_chunk_input(self, data: RealData | None, start: int) -> ttnn.Tensor:
-        """The captured decoder input (the previous layer's output, before the layer's input norm) of the chunk, rotated:
-        what a ``TtPrefillBlock`` takes."""
+        """Load the decoder input before normalization and rotate it into chip order."""
         assert data is not None, "a block's input is the real prompt's captured layer input"
         h = read_sharded_rows(data.captured, data.captured.name, start, start + CHUNK_TOKENS)
         return self._to_device(h.reshape(1, 1, CHUNK_TOKENS, -1)[:, :, _flat_chip_order(self.sp, start)])
 
     def distinct_rows_chip0(self, group: int | None = None) -> int:
-        """Distinct historical bank-A rows (positions before the chunk) chip 0's top-k lists name: what the dispatch moves."""
+        """Count distinct historical bank-A rows requested by chip 0."""
         topk = self.topks[self.timed_group if group is None else group]
         host = ttnn.to_torch(ttnn.get_device_tensors(topk)[0]).to(torch.int64) & 0xFFFFFFFF
         return int(host[(host < self.prior)].unique().numel())
 
     def _packed_rows(self, seed: int) -> ttnn.Tensor:
-        """One chunk's per-chip rows of the cache (160 rows of scaled FP8), seeded, every chip writing the same ones."""
+        """Generate one chunk of scaled-FP8 rows, identical on each chip."""
         storage = self.cache.storage
         rows = seeded_kvpe_cache(
             self.mesh,
@@ -436,11 +393,9 @@ class TwoBankSparseSdpaPerfCase:
             )
 
     def _fill_bank_a(self) -> None:
-        """Bank A (positions [0, prior + chunk) of every layer slot). In a group that has real data (``real_data`` /
-        ``second_real_data``) the full layer's slot is filled by its pass 1 over the captured prompt, which also gives
-        the group's top-k (``_fill_bank_a_real``), and the shared layer's slot is left as the cache was allocated
-        (zeros), as GLM-5.3 leaves its shared layer's cache on real data. Every other slot (the groups without real
-        data, the spare slot) is seeded synthetic (``_fill_bank_a_synthetic``)."""
+        """Fill bank A through the timed chunk. For captured groups, pass 1 fills the full
+        layer's slot and the shared slot stays zero. Seed all other slots.
+        """
         real_groups = [g for g in range(len(self.groups)) if self.group_data[g] is not None]
         real_slots = {self.ids.index(layer) for g in real_groups for layer in self.groups[g]}
         self._fill_bank_a_synthetic([slot for slot in range(self.cache_layers) if slot not in real_slots])
@@ -449,7 +404,7 @@ class TwoBankSparseSdpaPerfCase:
             self.topks[g] = topk_to_device(self.mesh, self.pass1_natural[g], self.prior)
 
     def _fill_bank_a_synthetic(self, slots) -> None:
-        """Seeded synthetic scaled-FP8 rows in every position of bank A of ``slots``, by the cache's own chunk write."""
+        """Fill the selected slots through the normal cache write path."""
         if not slots:
             return
         variants = [self._packed_rows(1000 + v) for v in range(FILL_VARIANTS)]
@@ -458,16 +413,13 @@ class TwoBankSparseSdpaPerfCase:
         free(variants)
 
     def _fill_bank_a_real(self, layer: int, data: RealData) -> np.ndarray:
-        """Pass 1 of a full layer, as GLM-5.3's real-data case runs it, with its code (perf_cases.py's ``fill_prefix``
-        over ``prefix_chunk_input``, then ``chunk_topk``, the forward that returns the indexer's indices): a ``ttMLA``
-        full layer with the indexer (``self.config`` marks ``layer`` full) and the same weights as the two-bank layer,
-        writing into the layer's slot of the case's cache, with its own index key cache. One full forward per chunk of
-        the captured prompt before the timed one, then one at the timed chunk (whose bank-A rows pass 1 writes before
-        pass 2 runs) that returns the top-k. Returns that top-k in natural row order [CHUNK_TOKENS, topk] int32. The pass-1
-        layer and its index cache are freed after."""
+        """Replay the captured prefix and timed chunk with the full layer's pass-1 weights.
+
+        The final forward writes the current KV rows and returns the group's top-k
+        in natural row order as int32 [CHUNK_TOKENS, topk].
+        """
         slot = self.ids.index(layer)
-        # first_layer_idx such that the layer's stage-local slot is its slot here: its pre-send for the next (shared)
-        # layer, which the full layer of a GLM-5.3 stage makes, then goes to the next slot
+        # Align the stage offset with the cache slot so the pre-send reads the shared layer's slot.
         mla = ttMLA(
             self.config,
             self._pass1_weights[layer],
@@ -505,14 +457,14 @@ class TwoBankSparseSdpaPerfCase:
         free([x, idx])
         ttnn.synchronize_device(self.mesh)
         if mla._dispatch is not None:
-            mla._dispatch.invalidate()  # no plan or pre-send record of pass 1 reaches the two-bank layers
+            mla._dispatch.invalidate()  # Keep pass-1 plans and pre-sends out of pass 2.
         free(index_cache)
         del mla
         gc.collect()
         return natural
 
     def _fill_ring(self) -> None:
-        """The previous chunk's two-bank rows at their canonical ring rows (none before the first chunk)."""
+        """Seed the ring with the previous chunk, if any."""
         if not self.prior:
             return
         period = RING_PERIOD_CHUNKS * CHUNK_TOKENS
@@ -521,9 +473,7 @@ class TwoBankSparseSdpaPerfCase:
         free(rows)
 
     def _step_kwargs(self, layer: int, presend: bool):
-        """What a two-bank layer's forward takes, MLA or block: the group's top-k set, the metadata path (as traced), the
-        attention core and the pre-send (a group's first layer pre-sends the next layer's bank-A rows; the last layer of a
-        group, whose next layer reads another set, pre-sends nothing)."""
+        """Only the full layer in each pair pre-sends bank-A rows to its shared successor."""
         group = self.group_of[layer]
         presend = presend and layer == self.groups[group][0]
         return dict(
@@ -536,30 +486,22 @@ class TwoBankSparseSdpaPerfCase:
         )
 
     def forward(self, layer: int, *, presend: bool = True) -> ttnn.Tensor:
-        """One two-bank layer's MLA forward on the chunk (metadata path, as traced)."""
+        """Run pass-2 attention with device metadata for trace replay."""
         return self.layers[layer].forward(self.hidden, self.rope, self.cache, **self._step_kwargs(layer, presend))
 
     def forward_block(self, layer: int, *, presend: bool = True) -> ttnn.Tensor:
-        """One two-bank decoder layer (``TtPrefillBlock``, built by ``layer_factory``) on the chunk's captured input."""
+        """Run the pass-2 decoder block on the raw captured input."""
         out, _ = self.blocks[layer].forward(self.hidden_raw, self.rope, self.cache, **self._step_kwargs(layer, presend))
         return out
 
     def role_steps(self, role: str, level: str = "mla"):
-        """The timed step of a layer role at ``level`` ("mla": the MLA alone; "layer": the decoder block), set up as
-        GLM-5.3 sets up its shared layer (perf_cases.py: the full layer runs once at setup, and its pre-send record is
-        restored on the host before every timed forward; the previous layer is not re-run). The host state a role
-        consumes is restored inside the step, so it holds for every eager call and for the trace's capture alike:
+        """Prepare one timed call and check its dispatch and list reuse before measurement.
 
-        * ``first_full``: none (it starts the chunk, builds its set's joint list and dispatches ALL).
-        * ``shared``: the first layer runs once here (builds the set's joint list, which stays held, and pre-sends the
-          shared layer's bank-A rows); its pre-send record for the shared layer is saved and written back before every
-          call, so the shared layer reuses the list and the plan and dispatches only the REST.
-        * ``full``: the first group's two layers run once here; before every call no joint list is held (so
-          its set's list is built and the planner's cached plan dropped, as after the other group in production) and
-          no pre-send record waits for it (in production the previous layer is in the other group and pre-sends
-          nothing to it), so it dispatches ALL.
-
-        One eager call is checked to take that path (``_check_production_path``) before the step is returned."""
+        The first full layer starts the chunk itself. For a shared layer, run its full
+        layer once and restore the pre-send record before each call. For a later full
+        layer, run the first pair once and clear cached state before each call so it
+        builds a fresh list. This setup applies to eager calls and trace capture.
+        """
         run = self.forward if level == "mla" else self.forward_block
         first, shared = self.ids[:2]
         if role == "first_full":
@@ -584,7 +526,7 @@ class TwoBankSparseSdpaPerfCase:
 
             def step():
                 index = mla._two_bank
-                if index._joint is not None:  # the held list: the other set's, or this layer's from its last call
+                if index._joint is not None:  # May still hold this layer's list from the last call.
                     ttnn.deallocate(index._joint[1])
                     index._joint = None
                 mla._dispatch.prefetched.pop(mla.layer_idx, None)
@@ -594,9 +536,7 @@ class TwoBankSparseSdpaPerfCase:
         return step
 
     def _check_production_path(self, role: str, step) -> None:
-        """One eager call of ``step`` takes the production path of ``role``: the layer's own dispatch part (the first
-        send of its forward; a pre-send it makes for the next layer comes after) and whether it built its joint list.
-        first_full: ALL, built; shared: REST (it consumed the pre-send record), reused; full: ALL, built."""
+        """Check list reuse and the first dispatch, which precedes any send for the next layer."""
         layer = {"first_full": self.ids[0], "shared": self.ids[1], "full": self.ids[-2]}[role]
         want = {
             "first_full": (SparseKvDispatchPart.ALL, True),
@@ -628,7 +568,7 @@ class TwoBankSparseSdpaPerfCase:
         assert got == want, f"{role}: dispatch / joint list built {got}, production takes {want}"
 
     def attach(self, controller) -> None:
-        """Layers that pre-send load a sub-device manager mid-forward: the trace controller must know them."""
+        """Register layers that switch sub-device managers during a pre-send."""
         for mla in self.layers.values():
             mla.set_trace_controller(controller)
 
@@ -643,8 +583,7 @@ class TwoBankSparseSdpaPerfCase:
 
 
 def build_two_bank_sparse_sdpa_perf_case(mesh_device, prior: int, **kwargs) -> TwoBankSparseSdpaPerfCase:
-    """The two-bank case at ``prior`` bank-A positions, as perf_cases.py's ``build_sparse_perf_case`` builds GLM-5.3's;
-    ``kwargs`` are ``TwoBankSparseSdpaPerfCase``'s (top-k source, layer ids, real data, layer factory)."""
+    """Build a two-bank case with ``prior`` cached tokens per layer."""
     return TwoBankSparseSdpaPerfCase(mesh_device, prior, **kwargs)
 
 
