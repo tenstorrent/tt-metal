@@ -62,7 +62,10 @@ Args ChipProgram::reduce_scatter_block(XDirection direction, uint32_t link) cons
     for (const auto& [core_x, core_y] : cores) {
         const auto engine_core = model.engine_virtual_core(core_x, core_y);
         const uint32_t core_index = reduce_scatter.core_index(core_x, core_y);
-        const uint32_t piece_columns = reduce_scatter.pass_major ? reduce_scatter.piece_columns[core_x] : 0;
+        const uint32_t piece_columns =
+            reduce_scatter.pass_major
+                ? reduce_scatter.piece_columns[reduce_scatter.block_column(core_x, units.front().block)]
+                : 0;
         TT_FATAL(
             core_index < words::kMaxPortCores && piece_columns < words::kCorePassColumns.limit(),
             "moe_head: a core word's k {} < {}, pn {} < {}",

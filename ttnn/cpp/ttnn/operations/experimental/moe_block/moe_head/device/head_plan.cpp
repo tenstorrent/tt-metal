@@ -520,14 +520,7 @@ std::pair<double, Parts> head_cost(
         gate_up_width = std::max<int64_t>(
             gate_up_width, 2 * sizing.column_pairs[column] + (shape.latent ? sizing.latent_column_tiles[column] : 0));
     }
-    int64_t down_width = 0;
-    for (const auto& pass_widths : sizing.down_pass_widths) {
-        int64_t sum = 0;
-        for (uint32_t width : pass_widths) {
-            sum += width;
-        }
-        down_width = std::max(down_width, sum);
-    }
+    const int64_t down_width = sizing.max_down_column_tiles;
     const double gate_up_us =
         double(row_chunks * row_tiles_per_core * hidden_tiles * gate_up_width) * cost.tile_cycles / cost.clock_mhz +
         double(row_chunks * sizing.gate_up_passes * sizing.num_k_steps) * cost.round_us;

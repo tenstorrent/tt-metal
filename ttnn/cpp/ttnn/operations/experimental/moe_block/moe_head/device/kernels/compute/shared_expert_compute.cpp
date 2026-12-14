@@ -2,7 +2,7 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-// The shared expert's matmul cores' compute kernel (one kernel a column group): the router's logits matmul, then per
+// The shared expert's matrix cores compute the router's logits, then per
 // row chunk gate / up with the activation (h), down + the reduce-scatter's adds, and the dispatch prep's untilize.
 #include "ttnn/cpp/ttnn/operations/experimental/moe_block/moe_head/device/kernels/row_block.hpp"
 #include "ttnn/cpp/ttnn/operations/experimental/moe_block/moe_head/device/kernels/shared_expert.hpp"
@@ -134,11 +134,9 @@ struct ReduceScatterEntry {
     uint32_t final_block_offset;  // its tiles in reduce_scatter_final_block_cb (relayed)
 };
 
-// This core's args, read once (kernel_main): the column group's block (head_engine_program.cpp: the gate / up pass
-// widths, the down pass widths, the h columns' first K tiles, the shared expert's tiles), then the core's program
-// (prep_compute: its ops, the down passes' tables, the reduce-scatter entries, the dispatch prep's units) - the page
-// the core's BRISC hands over from its block of the DRAM table (head_workload.cpp head_args_to_dram). The tables are
-// read in place: views of the args in L1.
+// All columns run the same kernel. Each core reads its gate/up pass words followed by
+// its operations, down-pass widths and pack bases, reduce-scatter entries and dispatch prep units.
+// BRISC loads this page from the DRAM table. The pointers below are views into that page in L1.
 struct SharedExpertComputeArgs {
     const volatile tt_l1_ptr uint32_t* all_args;                // the full list (a prep op's table index is absolute)
     const volatile tt_l1_ptr uint32_t* gate_up_pass_widths;     // [gate_up_passes]: the column's pass widths (tiles)
@@ -862,7 +860,7 @@ void process_row_block(const SharedExpertComputeArgs& args, uint32_t& output_til
 
 // This core's args (SharedExpertComputeArgs), once: the views' places in the full list
 SharedExpertComputeArgs read_shared_expert_compute_args() {
-    constexpr uint32_t operations_at = gate_up_passes + down_passes;
+    constexpr uint32_t operations_at = gate_up_passes;
     const uint32_t num_operations = moe_block_args::arg(operations_at);
     const uint32_t down_pass_table_at = operations_at + 1 + num_operations;
     const uint32_t entries_at = down_pass_table_at + down_passes * (1 + row_tiles_per_core);

@@ -148,12 +148,33 @@ std::pair<uint32_t, uint32_t> subsets(uint32_t family_steps, uint32_t engine_col
     return best;
 }
 
-std::string nested_list_string(const std::vector<std::vector<uint32_t>>& lists) {
-    std::string text = "[";
-    for (size_t i = 0; i < lists.size(); ++i) {
-        text += (i ? ", " : "") + list_string(lists[i]);
+// Packet alignment can leave some producers with full passes for every destination.
+// Rotate the same widths across destinations to minimize the busiest producer's total
+// output width. Break ties by the largest per-row link payload.
+uint32_t scatter_rotation(const std::vector<uint32_t>& widths, uint32_t blocks, uint32_t links) {
+    const uint32_t columns = widths.size();
+    uint32_t best = 0;
+    auto best_cost = std::make_pair(blocks * max_of(widths), 0u);
+    std::vector<uint32_t> work(columns), stripe(links);
+    for (uint32_t shift = 1; shift < columns; ++shift) {
+        std::fill(work.begin(), work.end(), 0);
+        uint32_t busiest = 0;
+        for (uint32_t block = 0; block < blocks; ++block) {
+            std::fill(stripe.begin(), stripe.end(), 0);
+            for (uint32_t x = 0; x < columns; ++x) {
+                const uint32_t width = widths[(x + block * shift) % columns];
+                work[x] += width;
+                stripe[x % links] += width;
+            }
+            busiest = std::max(busiest, max_of(stripe));
+        }
+        const auto cost = std::make_pair(max_of(work), busiest);
+        if (cost < best_cost) {
+            best = shift;
+            best_cost = cost;
+        }
     }
-    return text + "]";
+    return best;
 }
 
 void set_region(Regions& regions, const std::string& name, int64_t bytes) {
@@ -389,6 +410,12 @@ ReduceScatterPlan::ReduceScatterPlan(
             passes_per_block = std::max<uint32_t>(passes_per_block, ceil_div(width, max_pass_width));
         }
         core_block_tiles = row_tiles_per_core * max_of(block_column_widths);
+        // Only move whole columns when each row lies in one reduction half and
+        // the link stripes repeat exactly across the grid. Preserve the even split.
+        if (overlap_ring_relay() && engine_rows % 2 == 0 && std::gcd(engine_columns, links) == 1 &&
+            engine_rows % links == 0 && max_of(block_column_widths) > min_of(block_column_widths) + 1) {
+            column_rotation = scatter_rotation(block_column_widths, tp_size, links);
+        }
     } else {
         if (chunk_row_tiles % tp_size) {
             fail("");
@@ -468,7 +495,7 @@ std::pair<uint32_t, uint32_t> ReduceScatterPlan::rows_in(uint32_t core_y, uint32
 
 uint32_t ReduceScatterPlan::count(uint32_t core_x, uint32_t core_y, uint32_t block) const {
     if (scatter == -1) {
-        return row_tiles_per_core * block_column_widths[core_x];
+        return row_tiles_per_core * block_column_widths[block_column(core_x, block)];
     }
     return rows_in(core_y, block).second * column_widths[core_x];
 }
@@ -489,8 +516,9 @@ std::vector<ReduceScatterPlan::Pass> ReduceScatterPlan::column_passes(uint32_t p
         for (uint32_t i = 0; i < chip_entries.size(); ++i) {
             const bool neighbor = i > 0 && i + 1 < tp_size;
             const uint32_t entry = reverse_neighbors && neighbor ? tp_size - 1 - i : i;
-            uint32_t first_column = chip_entries[entry] * block_columns + block_column_starts[core_x];
-            for (uint32_t width : split_even(block_column_widths[core_x], passes_per_block)) {
+            const uint32_t column = block_column(core_x, chip_entries[entry]);
+            uint32_t first_column = chip_entries[entry] * block_columns + block_column_starts[column];
+            for (uint32_t width : split_even(block_column_widths[column], passes_per_block)) {
                 out.push_back({first_column, width, entry});
                 first_column += width;
             }
@@ -665,7 +693,8 @@ std::vector<std::pair<ReduceScatterPlan::Operation, uint32_t>> ReduceScatterPlan
     std::vector<uint32_t> piece_entries;
     for (ReduceScatterDirection direction : {ReduceScatterDirection::Forward, ReduceScatterDirection::Backward}) {
         auto piece = piece_entry(position, half_index, direction);
-        if (piece && piece_columns[core_x] != 0 && count(core_x, core_y, chip_entries[*piece])) {
+        if (piece && piece_columns[block_column(core_x, chip_entries[*piece])] != 0 &&
+            count(core_x, core_y, chip_entries[*piece])) {
             piece_entries.push_back(*piece);
         }
     }
@@ -940,10 +969,11 @@ std::vector<std::pair<uint32_t, uint32_t>> ReduceScatterPlan::port_cores(uint32_
 std::tuple<uint32_t, uint32_t, uint32_t> ReduceScatterPlan::final_map(
     uint32_t position, uint32_t core_x, uint32_t core_y) const {
     if (scatter == -1) {
+        const uint32_t column = block_column(core_x, position);
         return {
-            core_y * row_tiles_per_core * block_columns + block_column_starts[core_x],
+            core_y * row_tiles_per_core * block_columns + block_column_starts[column],
             block_columns,
-            block_column_widths[core_x]};
+            block_column_widths[column]};
     }
     const auto [first_row, row_count] = rows_in(core_y, position);
     if (row_count == 0) {
@@ -1024,12 +1054,13 @@ std::vector<std::pair<uint32_t, std::vector<uint32_t>>> ReduceScatterPlan::pass_
         std::vector<uint32_t> bases;
         if (scatter == -1) {
             const uint32_t entry = *pass.entry, block = chip_entries[entry];
-            const uint32_t offset_in_block = pass.first_column - block * block_columns - block_column_starts[core_x];
+            const uint32_t column = block_column(core_x, block);
+            const uint32_t offset_in_block = pass.first_column - block * block_columns - block_column_starts[column];
             for (uint32_t row = 0; row < row_tiles_per_core; ++row) {
                 bases.push_back(base_of(
                     entry,
                     pass_major ? row_tiles_per_core * offset_in_block + row * pass.width
-                               : row * block_column_widths[core_x] + offset_in_block));
+                               : row * block_column_widths[column] + offset_in_block));
             }
         } else {
             for (uint32_t row = 0; row < row_tiles_per_core; ++row) {
@@ -1266,15 +1297,7 @@ SharedExpertSizing::SharedExpertSizing(const SharedExpertArgs& sizing_args) :
     latent_pages = sizing_args.latent
                        ? int64_t(row_chunks > 1 ? sizing_args.shards : 1) * row_tiles_per_core * max_latent_column_tiles
                        : 0;
-    const auto down_column_tiles = column_split(hidden_tiles, engine_columns, 1);
-    max_down_pass_width = kWidePassTiles / row_tiles_per_core;
-    down_passes = 0;
-    for (uint32_t column_tiles : down_column_tiles) {
-        down_passes = std::max<uint32_t>(down_passes, ceil_div(column_tiles, max_down_pass_width));
-    }
-    for (uint32_t column_tiles : down_column_tiles) {
-        down_pass_widths.push_back(split_units(column_tiles, down_passes, 1));
-    }
+    const uint32_t max_down_pass_width = kWidePassTiles / row_tiles_per_core;
     const ReduceScatterPlan* reduce_scatter = sizing_args.reduce_scatter;
     if (reduce_scatter == nullptr) {
         fail("moe_head shared expert: no reduce-scatter plan");
@@ -1293,21 +1316,8 @@ SharedExpertSizing::SharedExpertSizing(const SharedExpertArgs& sizing_args) :
                 " row_tiles_per_core " + std::to_string(row_tiles_per_core) + " pwmax " +
                 std::to_string(max_down_pass_width) + ")");
         }
-        down_pass_widths.clear();
-        for (uint32_t column = 0; column < engine_columns; ++column) {
-            std::vector<uint32_t> widths;
-            for (const auto& pass : reduce_scatter->column_passes(0, column)) {
-                widths.push_back(pass.width);
-            }
-            down_pass_widths.push_back(widths);
-        }
-        down_passes = down_pass_widths[0].size();
-        for (const auto& widths : down_pass_widths) {
-            if (widths.size() != down_passes) {
-                fail("moe_head shared expert: uneven down passes " + nested_list_string(down_pass_widths));
-            }
-        }
     }
+    down_passes = reduce_scatter->column_passes(0, 0).size();
     down_k_step_tiles = 1;
     for (uint32_t divisor = 1; divisor <= 8; ++divisor) {
         if (shared_expert_tiles % divisor == 0) {
@@ -1327,25 +1337,39 @@ SharedExpertSizing::SharedExpertSizing(const SharedExpertArgs& sizing_args) :
     for (const auto& widths : gate_up_pass_widths) {
         max_gate_up_width = std::max(max_gate_up_width, max_of(widths));
     }
-    for (const auto& widths : down_pass_widths) {
-        max_down_width = std::max(max_down_width, max_of(widths));
-    }
-    w_slot_tiles = std::max(k_step_tiles * max_gate_up_width, down_k_step_tiles * max_down_width);
     switch (sizing_args.w_dtype) {
         case WeightDtype::Bf8: w_tile_bytes = tt::tile_size(tt::DataFormat::Bfp8_b); break;
         case WeightDtype::Bf4: w_tile_bytes = tt::tile_size(tt::DataFormat::Bfp4_b); break;
         case WeightDtype::Bf16: w_tile_bytes = tt::tile_size(tt::DataFormat::Float16_b); break;
     }
-    w_own_tiles = 0;
-    for (uint32_t column = 0; column < engine_columns; ++column) {
-        for (uint32_t core_y = 0; core_y < engine_rows; ++core_y) {
-            int64_t sum = 0;
-            for (uint32_t block = core_y; block < w_blocks_per_chunk; block += engine_rows) {
-                sum += w_block_tiles(column, block);
+    // A rotation changes the down-pass widths in stream order on each rank.
+    // Size every DRAM region and multicast slot for the largest assignment.
+    const uint32_t positions = reduce_scatter->column_rotation ? reduce_scatter->tp_size : 1;
+    const uint32_t gate_up_blocks = gate_up_passes * num_k_steps;
+    for (uint32_t position = 0; position < positions; ++position) {
+        for (uint32_t column = 0; column < engine_columns; ++column) {
+            const auto passes = reduce_scatter->column_passes(position, column);
+            if (passes.size() != down_passes) {
+                fail("moe_head shared expert: uneven down pass count");
             }
-            w_own_tiles = std::max(w_own_tiles, sum);
+            uint32_t column_tiles = 0;
+            for (const auto& pass : passes) {
+                column_tiles += pass.width;
+                max_down_width = std::max(max_down_width, pass.width);
+            }
+            max_down_column_tiles = std::max(max_down_column_tiles, column_tiles);
+            for (uint32_t core_y = 0; core_y < engine_rows; ++core_y) {
+                int64_t sum = 0;
+                for (uint32_t block = core_y; block < w_blocks_per_chunk; block += engine_rows) {
+                    sum += block < gate_up_blocks
+                               ? k_step_tiles * gate_up_pass_widths[column][block / num_k_steps]
+                               : down_k_step_tiles * passes[(block - gate_up_blocks) / down_k_steps].width;
+                }
+                w_own_tiles = std::max(w_own_tiles, sum);
+            }
         }
     }
+    w_slot_tiles = std::max(k_step_tiles * max_gate_up_width, down_k_step_tiles * max_down_width);
     uint32_t owned_steps_per_chunk = 0;
     for (uint32_t column = 0; column < engine_columns; ++column) {
         owned_steps_per_chunk = std::max(owned_steps_per_chunk, owned_slots(column));
@@ -1588,16 +1612,6 @@ SharedExpertSizing::SharedExpertSizing(const SharedExpertArgs& sizing_args) :
     if (arena_end > arena_max) {
         throw ArenaTooLarge("moe_head shared expert: arena too large", arena_end, arena_max);
     }
-    for (uint32_t column = 0; column < engine_columns; ++column) {
-        auto widths_key = std::make_pair(gate_up_pass_words(column), down_pass_widths[column]);
-        auto found =
-            std::find_if(groups.begin(), groups.end(), [&](const auto& group) { return group.first == widths_key; });
-        if (found == groups.end()) {
-            groups.push_back({widths_key, {column}});
-        } else {
-            found->second.push_back(column);
-        }
-    }
 }
 
 int64_t SharedExpertSizing::at(const std::string& region_name) const { return region_bytes(offsets, region_name); }
@@ -1649,12 +1663,6 @@ std::pair<uint32_t, uint32_t> SharedExpertSizing::latent_rows(uint32_t core_y, u
         }
     }
     return {row_count ? first_row : 0, row_count};
-}
-
-uint32_t SharedExpertSizing::w_block_tiles(uint32_t column, uint32_t block) const {
-    return block < gate_up_passes * num_k_steps
-               ? k_step_tiles * gate_up_pass_widths[column][block / num_k_steps]
-               : down_k_step_tiles * down_pass_widths[column][(block - gate_up_passes * num_k_steps) / down_k_steps];
 }
 
 bool SharedExpertSizing::final_rows() const {

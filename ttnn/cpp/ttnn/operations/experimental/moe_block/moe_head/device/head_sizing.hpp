@@ -146,7 +146,7 @@ public:
     ReduceScatterTransport transport;
     uint32_t core_block_tiles = 0;
     // scatter -1
-    uint32_t block_columns = 0, passes_per_block = 0;
+    uint32_t block_columns = 0, passes_per_block = 0, column_rotation = 0;
     std::vector<uint32_t> block_column_widths, block_column_starts;
     // scatter -2
     uint32_t block_row_tiles = 0;
@@ -172,6 +172,10 @@ public:
                passes_per_block > 1;
     }
     bool backward_neighbor_first(uint32_t core_x) const { return core_x >= engine_columns / 2; }
+    // Every rank uses the same producer for a given destination block.
+    uint32_t block_column(uint32_t core_x, uint32_t block) const {
+        return (core_x + block * column_rotation) % engine_columns;
+    }
     uint32_t final_block_tiles(uint32_t core_x, uint32_t core_y) const;
     // (offsets by entry, HOLD tiles used)
     std::pair<std::map<uint32_t, uint32_t>, uint32_t> hold_offsets(
@@ -244,13 +248,13 @@ struct SharedExpertSizing {
     uint32_t row_chunks, hidden_tiles, shared_expert_tiles, k_step_tiles, num_k_steps, k_steps_per_shard, family0_size,
         family1_size, gate_up_passes, down_passes, down_k_step_tiles, down_k_steps, w_blocks_per_chunk, w_slot_tiles,
         w_tile_bytes;
-    uint32_t max_column_pairs, max_down_pass_width, gate_up_pass_width,
-        max_latent_column_tiles = 0, latent_tiles = 0, w_ring_slots = 0, h_slots = 1, prep_full_column_tiles = 0,
-        prep_block_column_tiles = 0;
+    uint32_t max_column_pairs, max_down_column_tiles = 0, gate_up_pass_width, max_latent_column_tiles = 0,
+                               latent_tiles = 0, w_ring_slots = 0, h_slots = 1, prep_full_column_tiles = 0,
+                               prep_block_column_tiles = 0;
     int64_t latent_pages = 0, x_own_tiles = 0, w_own_tiles = 0, accumulator_pages = 0;
     std::vector<uint32_t> family0_columns, family1_columns;  // the x families' owner columns
     std::vector<uint32_t> column_pairs, column_first_pair, latent_column_tiles, latent_column_first_tile;
-    std::vector<std::vector<uint32_t>> gate_up_pass_widths, down_pass_widths;
+    std::vector<std::vector<uint32_t>> gate_up_pass_widths;
     // a gate / up pass's latent tiles: its last ones (the rest gate / up pairs - a pass may hold both)
     std::vector<std::vector<uint32_t>> gate_up_pass_latent;
     // the kernels' gate / up pass words: width | latent tiles << 8
@@ -273,8 +277,6 @@ struct SharedExpertSizing {
     int64_t arena_bytes = 0;
     Regions offsets;  // region offsets, arena order
     Regions sizes;    // each region's bytes (overlays share their host's)
-    // compute kernel groups: columns with the same (gate / up widths, down widths), in first-column order
-    std::vector<std::pair<std::pair<std::vector<uint32_t>, std::vector<uint32_t>>, std::vector<uint32_t>>> groups;
 
     int64_t dram_w_bytes() const {
         return int64_t(hidden_tiles * 2 * shared_expert_tiles + shared_expert_tiles * hidden_tiles) * w_tile_bytes;
@@ -293,7 +295,6 @@ struct SharedExpertSizing {
     uint32_t global_row_tile(uint32_t chunk, uint32_t local_row_tile) const;
     // (first local row, rows) of core row core_y's row_tiles_per_core row tiles in owner block `block` (latent / prep)
     std::pair<uint32_t, uint32_t> latent_rows(uint32_t core_y, uint32_t block) const;
-    uint32_t w_block_tiles(uint32_t column, uint32_t block) const;
     int64_t latent_ready_bytes() const { return 16 * int64_t(std::max<uint32_t>(4, row_chunks)); }
     bool final_rows() const;
 };

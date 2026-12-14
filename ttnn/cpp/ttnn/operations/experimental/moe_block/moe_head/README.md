@@ -134,7 +134,7 @@ and the watcher, head_router_program.cpp for the router and planner cores):
 |---|---|---|---|
 | `dataflow/shared_expert_row_dataflow.cpp` | matmul cores | RISCV_0 (BRISC), NoC 0 | loads this core's steps of the chip's x shard from DRAM into x-own L1; multicasts x steps, the router's x (row lead) and h along the row; hands the latent and the reduce-scatter sub-blocks to the port cores |
 | `dataflow/shared_expert_column_dataflow.cpp` | matmul cores | RISCV_1 (NCRISC), NoC 1 | reads W_r^T (column lead) and its W blocks from DRAM and multicasts them down the column; sends the partial logits to the router cores / ports; feeds the reduce-scatter arrivals to the compute and writes y; writes the dispatch prep's rows to DRAM |
-| `compute/shared_expert_compute.cpp` | matmul cores | compute | gate / up, the GLU, down, the router's partial logits, the dispatch prep's untilize (one kernel a column group) |
+| `compute/shared_expert_compute.cpp` | matmul cores | compute | gate / up, the GLU, down, the router's partial logits, the dispatch prep's untilize |
 | `dataflow/fabric_port_stager.cpp` | port cores (a direction and link each) | RISCV_0 (BRISC), NoC 1 | stages what the port sends into CB 0 from the matmul cores' L1: the chip's own and the relayed x shards, the reduce-scatter sub-blocks (FINB), the latent rows |
 | `dataflow/fabric_port_sender.cpp` | port cores | RISCV_1 (NCRISC), NoC 0 | sends CB 0 over the fabric (x into the neighbour's matmul cores, reduce-scatter zones, latent rows), the router's logits partials and the routing exchange's X packets; fabric fences and credits |
 | `dataflow/x_gather_watcher.cpp` | the watcher core | RISCV_1 (NCRISC), NoC 1 | counts the fabric-landed shards and raises XREADY on every matmul core; with a second Y direction, that direction's routing exchange send |
@@ -162,8 +162,19 @@ A packet cannot span producers. The planner groups output columns so each block 
 where possible. It keeps the even split unless the new one saves packets, keeps the same maximum
 width and pass count, and does not increase the busiest link's payload per row. With two tile rows and
 three tiles per packet, a width of three fills two packets. For 56 columns across 11 producers this
-reduces the packet count per row of cores from 44 to 38. Weight packing and output addressing use
-the same column boundaries, so prepare the weights with the target fabric's packet capacity.
+reduces the packet count per row of cores from 44 to 38.
+
+On a four-rank ring, packet alignment can give the same producers the widest blocks on every
+destination. When each row stays within one reduction half and the link assignment repeats evenly
+across rows, the planner tries rotating the widths by a fixed number of columns per destination.
+It keeps the original assignment unless rotation reduces the busiest producer's total width.
+Ties between improvements favor the smallest peak link payload within a row.
+
+For 56 output tiles per destination across 11 columns, the busiest producer handles 21 tiles
+per row across all four destinations, down from 24. Every rank uses the same column for a given
+destination slice. The total number of packets stays the same, though the per-direction split can change. The down
+weights, matrix passes, port handoffs and output writes follow that assignment. Prepare weights
+with the target fabric's packet capacity and the same planner as the consuming head.
 
 A producer with multiple latent-only passes can run those passes first while other columns
 compute gate and up. The packer publishes the contiguous latent group once the last K shard

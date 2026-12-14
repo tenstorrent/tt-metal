@@ -439,6 +439,7 @@ std::vector<KernelDescriptor> ChipProgram::engine(std::vector<CBDescriptor>& cbs
         return it != columns.end() ? u32(it - columns.begin()) : engine_columns;
     };
     for (uint32_t core_x = 0; core_x < engine_columns; ++core_x) {
+        const auto down_passes = reduce_scatter.column_passes(position, core_x);
         const uint32_t family0_index = family_index(sizing.family0_columns, core_x),
                        family1_index = family_index(sizing.family1_columns, core_x);
         for (uint32_t core_y = 0; core_y < engine_rows; ++core_y) {
@@ -482,7 +483,9 @@ std::vector<KernelDescriptor> ChipProgram::engine(std::vector<CBDescriptor>& cbs
                 (core_x * engine_rows + core_y) % num_dram_banks};
             add(ncrisc_args, router_logits_args);
             add(ncrisc_args, sizing.gate_up_pass_words(core_x));
-            add(ncrisc_args, sizing.down_pass_widths[core_x]);
+            for (const auto& pass : down_passes) {
+                ncrisc_args.push_back(pass.width);
+            }
             add(ncrisc_args,
                 Args{
                     u32(model.engine_virtual_core(core_x, 0).y),
@@ -658,7 +661,7 @@ std::vector<KernelDescriptor> ChipProgram::engine(std::vector<CBDescriptor>& cbs
     // (the activation: common/kernels/expert_activation.hpp - its kind and its constants named compile-time args)
     const uint32_t activation_code = expert_activation_code(model.config.activation.kind);
     const auto activation_constant_args = expert_activation_constant_args(model.config.activation);
-    for (const auto& [key, columns] : sizing.groups) {
+    {
         ComputeConfigDescriptor compute_config{
             .math_fidelity = model.config.fidelity,
             .fp32_dest_acc_en = true,
@@ -668,28 +671,23 @@ std::vector<KernelDescriptor> ChipProgram::engine(std::vector<CBDescriptor>& cbs
         compute_config.unpack_to_dest_mode.assign(NUM_CIRCULAR_BUFFERS, tt::tt_metal::UnpackToDestMode::Default);
         compute_config.unpack_to_dest_mode[SHARED_EXPERT_CB_PARTIAL_SUMS] =
             tt::tt_metal::UnpackToDestMode::UnpackToDestFp32;
-        std::vector<uint32_t> prefix_args = key.first;
-        prefix_args.insert(prefix_args.end(), key.second.begin(), key.second.end());
-        // each core's full list: prefix_args + its own (SharedExpertComputeArgs' indices)
-        std::vector<std::pair<CoreCoord, Args>> core_args;
-        for (uint32_t column : columns) {
-            for (uint32_t core_y = 0; core_y < engine_rows; ++core_y) {
-                Args full;
-                add(full, prefix_args);
-                add(full,
-                    prep_compute(
-                        reduce_scatter.compute_args(position, column, core_y), prefix_args.size(), column, core_y));
-                core_args.emplace_back(CoreCoord(column, core_y), std::move(full));
-            }
-        }
-        auto compute = kernel("compute/shared_expert_compute.cpp", model.column_cores(columns), compute_config);
+        auto compute = kernel("compute/shared_expert_compute.cpp", all_cores, compute_config);
         set_engine_named_args(compute);
         compute.named_compile_time_args.emplace_back(kExpertActivationArgName, activation_code);
         compute.named_compile_time_args.insert(
             compute.named_compile_time_args.end(), activation_constant_args.begin(), activation_constant_args.end());
 
-        for (const auto& [core, args] : core_args) {
-            set_runtime_args(compute, core, args);
+        // Gate/up widths and rank-specific down passes are per-core runtime arguments.
+        for (uint32_t column = 0; column < engine_columns; ++column) {
+            const auto gate_up = sizing.gate_up_pass_words(column);
+            for (uint32_t core_y = 0; core_y < engine_rows; ++core_y) {
+                Args full;
+                add(full, gate_up);
+                add(full,
+                    prep_compute(
+                        reduce_scatter.compute_args(position, column, core_y), gate_up.size(), column, core_y));
+                set_runtime_args(compute, CoreCoord(column, core_y), full);
+            }
         }
         skip_padding_args(compute, skip_padding() ? std::optional<uint32_t>(0) : std::nullopt);
         if (skip_padding()) {  // (the live chunks from ewords: its address, common arg 0)

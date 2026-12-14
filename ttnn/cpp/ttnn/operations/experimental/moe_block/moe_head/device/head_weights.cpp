@@ -81,7 +81,6 @@ HeadDeviceWeights prepare_head_weights(
         std::vector<float> host(size_t(host_rows) * host_columns, 0.0f);
         for (uint32_t core_x = 0; core_x < sizing.engine_columns; ++core_x) {
             // the column's blocks in stream order: a block = [K tiles][width tiles] of 32 x 32
-            std::vector<std::function<float(uint32_t, uint32_t)>> sources;
             std::vector<std::tuple<uint32_t, uint32_t, uint32_t, uint32_t>>
                 blocks;  // (source, first K row tile, K tiles, first column) + width
             std::vector<uint32_t> widths;
@@ -115,10 +114,9 @@ HeadDeviceWeights prepare_head_weights(
                 }
                 latent_column += latent_width;
             }
-            for (uint32_t down_pass = 0; down_pass < sizing.down_pass_widths[core_x].size(); ++down_pass) {
-                const uint32_t pass_width = sizing.down_pass_widths[core_x][down_pass];
-                const uint32_t first_column =
-                    model.reduce_scatter->column_passes(ring_position, core_x)[down_pass].first_column;
+            for (const auto& pass : model.reduce_scatter->column_passes(ring_position, core_x)) {
+                const uint32_t pass_width = pass.width;
+                const uint32_t first_column = pass.first_column;
                 for (uint32_t i = 0; i < sizing.down_k_steps; ++i) {
                     blocks.emplace_back(1, i * sizing.down_k_step_tiles, sizing.down_k_step_tiles, first_column);
                     widths.push_back(pass_width);
