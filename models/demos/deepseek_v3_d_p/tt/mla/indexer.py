@@ -1047,6 +1047,7 @@ class TtIndexerBase:
             kv,
             valid,
             layer_idx=cache_layer_idx,
+            round_bfp4=os.getenv("GLM53_COMPARE") == "rounded",
             rope_tensors=rope_tensors if self._index_rope_dim != 0 else None,
             **self._fused_args,
         )

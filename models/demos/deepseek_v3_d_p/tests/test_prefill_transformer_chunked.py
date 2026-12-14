@@ -1713,6 +1713,15 @@ def test_glm_prefill_transformer_chunked(
     topology = per_axis_topology(device_params["fabric_config"])
     selection = os.getenv("GLM53_COMPARE")
     arms = selection.split(",") if selection else [None]
+    long_probe = os.getenv("GLM53_LONG")
+    if long_probe:
+        # A single variant per process. Keep the 1M cache capacity even for early
+        # probes, except for a two-chunk audit against a complete short readback.
+        assert selection in ("baseline", "rounded", "bfp4")
+        assert long_probe in ("short", "capacity", "full")
+        assert not preload_isl and not use_trace and not os.getenv("TT_PREFILL_DUMP_LAYERS")
+        assert num_layers == (78 if long_probe == "full" else 1)
+        n_chunks = 204 if long_probe == "full" else 2
     for arm in arms:
         # Multiple comparison arms can reuse immutable weights. The runner always
         # allocates fresh, zero-filled KVPE and index buffers before chunk zero.
@@ -1733,11 +1742,14 @@ def test_glm_prefill_transformer_chunked(
             1,  # num_iters: accuracy, not timing
             routing_use_l1_small_for_semaphores=True,
             preload_isl=preload_isl,
-            check_pcc=True,
-            check_layer_pcc=not use_trace,  # per-layer PCC needs a host readback, impossible under capture
+            # The long trace only has a golden for the last window. Evaluate
+            # the paired dumps offline instead of comparing to unrelated rows.
+            check_pcc=not long_probe,
+            check_layer_pcc=not use_trace and not long_probe,
             use_trace=use_trace,
             kv_pcc_threshold=KV_CACHE_PCC_THRESHOLD_SCALED_FP8,
-            seq_cache=SEQ_CACHE,  # golden-trace length; changing it moves the indexer's key width
+            seq_cache=(2 if long_probe == "short" else 204) * CHUNK if long_probe else SEQ_CACHE,
+            long_probe=long_probe,
             kv_cache_format=GLM_KV_CACHE_FORMAT,
             sp_axis=sp_axis,
             compare=arm,
@@ -1846,6 +1858,7 @@ def run_chunked_transformer_updated(
     sp_axis=0,
     chunk_size=CHUNK,
     compare=None,
+    long_probe=None,
 ):
     """No-PCC perf/smoke variant of run_chunked_transformer: build the transformer ONCE, then drive the
     full n_chunks-chunk prefill `num_iters` times with return_intermediates=False (no per-layer host
@@ -2080,8 +2093,18 @@ def run_chunked_transformer_updated(
 
     final_only = compare is not None and num_layers in (1, GLM53Config.NUM_LAYERS)
     if compare is not None:
-        assert compare in ("baseline", "repeat", "layout", "bfp4")
-        assert check_pcc and check_layer_pcc and not use_trace and not preload_isl
+        if long_probe:
+            from safetensors.torch import load_file
+
+            ids = load_file(trace_dir / "input" / "prompt_token_ids.safetensors")["prompt_token_ids"].long()
+            assert ids.shape == (1044480,) and torch.equal(token_ids_full, ids[:total_len])
+            assert trace_native_len == total_len
+            probe_windows = (11, 25, 50, 100, 204) if long_probe == "full" else (1, 2)
+            logger.info(f"GLM53_LONG={long_probe} windows={probe_windows} PCC evaluated offline")
+        else:
+            assert compare in ("baseline", "repeat", "layout", "bfp4")
+            assert check_pcc and check_layer_pcc
+        assert not use_trace and not preload_isl
         assert num_iters == 1 and trace_native_len >= total_len
         assert tuple(mesh_shape) == (8, 4) and sp_axis == 0 and tp_shard_kv
         output_dir = Path(os.environ["GLM53_DUMP"]) / compare
@@ -2248,8 +2271,8 @@ def run_chunked_transformer_updated(
             tp_axis=tp_axis if tp_shard_kv else None,
             num_kvpe_cache_layers=full_indexer_rank(config, num_layers),
             num_users=1,
-            dtype=ttnn.bfloat4_b if compare == "bfp4" else ttnn.bfloat8_b,
-            interleaved=compare in ("layout", "bfp4"),
+            dtype=ttnn.bfloat4_b if compare in ("bfp4", "rounded") else ttnn.bfloat8_b,
+            interleaved=bool(long_probe) or compare in ("layout", "bfp4"),
         )
         if compare:
             logger.info(
@@ -2496,6 +2519,7 @@ def run_chunked_transformer_updated(
             # no norm / LM-head / sampling tail.
             # L78 (also checked by L1): collect every cache, but only the final block's hidden states.
             # Avoid synchronizing and transferring all 858 intermediate activations.
+            tap_final = final_only and (not long_probe or c + 1 in probe_windows)
             tapped = {}
 
             def save_final(layer_idx, hidden):
@@ -2512,13 +2536,30 @@ def run_chunked_transformer_updated(
                 actual_end=kv_actual + chunk_size,
                 cache_user_id=0,
                 return_intermediates=(check_layer_pcc and not final_only) or (capture is not None and it == 0),
-                on_layer_hidden=save_final if final_only else None,
+                on_layer_hidden=save_final if tap_final else None,
                 index_kv_cache=tt_index_kv_cache,
             )
             ttnn.synchronize_device(mesh_device)
-            if final_only:
+            if tap_final:
                 assert set(tapped) == {f"layer_{num_layers - 1}"}
                 layer_outputs = tapped
+                if long_probe:
+                    from models.demos.deepseek_v3_d_p.tests.glm53_cache_probe import dump_window
+
+                    natural = torch.empty(chunk_size, emb_dim, dtype=torch.float32)
+                    natural[chunk_local_pos[c]] = tapped[f"layer_{num_layers - 1}"][0].float()
+                    dump_window(
+                        output_dir,
+                        tt_kvpe_cache,
+                        tt_index_kv_cache,
+                        mesh_device,
+                        config,
+                        num_layers,
+                        c + 1,
+                        chunk_size,
+                        natural,
+                        verify_short=long_probe == "short",
+                    )
             if capture and it == 0:
                 capture.record(c * chunk_size, chunk_local_pos[c], layer_outputs)
             if check_layer_pcc:
