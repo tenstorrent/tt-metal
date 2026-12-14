@@ -25,7 +25,16 @@ from models.demos.common.prefill.media.fetch import fetch_media, image_rows
 from models.demos.common.prefill.media.plan import plan_media_splice
 from models.demos.common.prefill.media.stub_keys import stub_media_key
 from models.demos.common.prefill.media.stub_reader import StubEmbeddingReader
-from models.demos.common.prefill.prefill_chunk import MediaRef, PrefillChunk, validate_media_refs
+from models.demos.common.prefill.prefill_chunk import (
+    MediaRef,
+    PrefillChunk,
+    decode_media_refs,
+    media_refs_capacity,
+    metadata_size_bytes,
+    pack_forward_metadata,
+    validate_media_refs,
+)
+from models.demos.common.prefill.runners.runner_utils import h2d_row_len
 from models.demos.deepseek_v3_d_p.reference.mistral_large_4_config import MistralLarge4Config
 from models.demos.deepseek_v3_d_p.tests.mistral_large_4_media import (
     IMG,
@@ -163,6 +172,32 @@ def test_plan_places_an_image_across_the_chunk_boundary_on_the_stage():
     # Each rank's slots are 1..count, so its lookup's largest slot is its image-row count.
     for rank in range(SP):
         assert int(plan.lookup[rank].max()) == per_rank[rank]
+
+
+# --- PREFILL_MEDIA_MAX_REFS at one ref per line --------------------------------------------------------------------
+
+
+def test_a_forward_over_the_ref_cap_is_refused_before_it_is_sent(expect_error):
+    """The manifest's H2D page (2560 / 4 ids of 4 B) holds 57 refs at one chunk a forward. One image has at most 55
+    lines, so a chunk of one image always fits; two 55-line images in one chunk do not. The sender's pack refuses
+    such a forward with the count before anything reaches the device, and a received count over the cap is a
+    protocol error the runner stops on (decode_media_refs)."""
+    cap = media_refs_capacity(1, h2d_row_len(CHUNK, SP) * 4)
+    assert cap == 57
+    chunk = [PrefillChunk(0, 0, CHUNK)]
+    n = MAX_IMAGE_TOKENS_A_SIDE
+    fits = line_refs(chunk, [(span, stub_media_key(n - 10, r)) for r, span in enumerate(line_spans(0, n, n - 10))])
+    validate_media_refs(fits, chunk)
+    assert decode_media_refs(pack_forward_metadata(chunk, 1, fits, cap), 1, cap) == fits
+    tall = line_spans(0, n, 1) + line_spans(2 * n, n, 1)  # two 28 x 1540 px images, 110 lines in 220 positions
+    over = line_refs(chunk, [(span, stub_media_key(1, r)) for r, span in enumerate(tall)])
+    validate_media_refs(over, chunk)
+    with expect_error(ValueError, f"110 media refs, the metadata holds {cap}"):
+        pack_forward_metadata(chunk, 1, over, cap)
+    raw = bytearray(pack_forward_metadata(chunk, 1, over[:cap], cap))
+    raw[metadata_size_bytes(1) : metadata_size_bytes(1) + 4] = (cap + 1).to_bytes(4, "little")
+    with expect_error(ValueError, f"n_refs={cap + 1}, the metadata holds {cap}"):
+        decode_media_refs(bytes(raw), 1, cap)
 
 
 def test_the_warm_up_load_is_the_tallest_table_one_rank_can_need():
