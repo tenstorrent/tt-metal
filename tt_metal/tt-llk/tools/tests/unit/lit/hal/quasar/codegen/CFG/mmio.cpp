@@ -28,7 +28,7 @@ namespace cfg = hal::cfg;
 extern "C" __attribute__((noinline, used)) std::uint32_t read_fields_mmio()
 {
     const std::uint32_t a = cfg::read<cfg::Access::MMIO, cfg::AluFormatSpecReg::SrcB_val>();
-    const std::uint32_t b = cfg::read<cfg::Access::MMIO, cfg::FidelityBase[cfg::CurrentThread].Phase>();
+    const std::uint32_t b = cfg::read<cfg::Access::MMIO, cfg::FidelityBase[hal::CurrentThread].Phase>();
     const std::uint32_t c = cfg::read_word<cfg::Access::MMIO, cfg::BufferDescriptorTable[2], 1 /*WordOffset*/>();
     return a ^ b ^ c;
 }
@@ -45,7 +45,7 @@ extern "C" __attribute__((noinline, used)) std::uint32_t reference_read_fields_m
 extern "C" __attribute__((noinline, used)) void write_single_and_grouped_mmio(const std::uint32_t base, const std::uint32_t fmt)
 {
     // Full 32-bit word: direct store.
-    cfg::write<cfg::Access::MMIO, cfg::Scratch[cfg::CurrentThread]>(base);
+    cfg::write<cfg::Access::MMIO, cfg::Scratch[hal::CurrentThread]>(base);
     // All defined fields of BufferDescriptorTable[0] word 0 (bits 0..27, bits 28..31 unused): direct store (no RMW).
     cfg::write<cfg::Access::MMIO>(cfg::set<cfg::BufferDescriptorTable[0].L1BaseAddr>(base), cfg::set<cfg::BufferDescriptorTable[0].TileFormat>(fmt));
     // Partial update of unshadowed BufferDescriptorTable[1] word 0: RMW preserves TileFormat.
@@ -131,7 +131,7 @@ extern "C" __attribute__((noinline, used)) void reference_write_indexed_shadowed
 
 extern "C" void reject_mmio_width(const std::uint32_t val)
 {
-    cfg::write<cfg::Access::MMIO, cfg::FidelityBase[cfg::CurrentThread].Phase>(val);
+    cfg::write<cfg::Access::MMIO, cfg::FidelityBase[hal::CurrentThread].Phase>(val);
 }
 
 // ASSERT-LABEL: <reject_mmio_width>:

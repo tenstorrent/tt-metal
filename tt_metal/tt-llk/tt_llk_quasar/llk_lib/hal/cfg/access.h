@@ -383,6 +383,24 @@ inline constexpr std::uint32_t shadow_slot_mask()
 } // namespace detail
 
 /**
+ * @brief Encode COMMIT_SHADOW(0) to commit only this thread's valid pending shadowed 32-bit words.
+ *
+ * @note Commits only words written to shadow by this thread without touching sibling words (when
+ *       CHICKEN_BITS.DISABLE_AUTOMATIC_SHADOW_REG_COMMITTING == 0; if set, hardware skips per-word
+ *       valid bits so use commit_shadow / commit_shadow_slots instead).
+ */
+inline constexpr hal::Operation commit_pending_shadow_operation()
+{
+    return hal::detail::make_operation(TT_OP_COMMIT_SHADOW(0u));
+}
+
+/** @brief Commit only this thread's valid pending shadowed 32-bit words (COMMIT_SHADOW(0)). */
+inline __attribute__((always_inline)) void commit_pending_shadow()
+{
+    hal::detail::run_immediate<commit_pending_shadow_operation()>();
+}
+
+/**
  * @brief Encode COMMIT_SHADOW for an explicit 20-bit 128-bit-slot mask.
  *
  * @note Each set bit unconditionally copies all four 32-bit words of that 128-bit shadow slot
@@ -399,7 +417,7 @@ inline constexpr hal::Operation commit_shadow_slots_operation()
 template <std::uint32_t SlotMask>
 inline __attribute__((always_inline)) void commit_shadow_slots()
 {
-    hal::run(commit_shadow_slots_operation<SlotMask>());
+    hal::detail::run_immediate<commit_shadow_slots_operation<SlotMask>()>();
 }
 
 /**
@@ -437,7 +455,7 @@ inline constexpr hal::Operation commit_shadow_operation()
 template <auto Anchor>
 inline __attribute__((always_inline)) void commit_shadow()
 {
-    hal::run(commit_shadow_operation<Anchor>());
+    hal::detail::run_immediate<commit_shadow_operation<Anchor>()>();
 }
 
 } // namespace hal::cfg

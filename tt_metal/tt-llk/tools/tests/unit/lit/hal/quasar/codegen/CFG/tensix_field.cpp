@@ -29,10 +29,10 @@ extern "C" __attribute__((noinline, used)) void write_constant_low_and_high()
     // Word 2 (< 256): byte 1
     cfg::write<cfg::Access::TensixCfgUnit, cfg::AluAccCtrl::Fp32_enabled, 1u>();
     // Word 261 (>= 256, CurrentThread on MATH = T1 -> word 261): byte 0 via bit-8 alias
-    cfg::write<cfg::Access::TensixCfgUnit, cfg::FidelityBase[cfg::CurrentThread].Phase, 2u>();
+    cfg::write<cfg::Access::TensixCfgUnit, cfg::FidelityBase[hal::CurrentThread].Phase, 2u>();
     // Word 272 (>= 256, AddrModAb[T1][0]): grouped across bytes 0 and 1 via bit-8 alias
     cfg::write<cfg::Access::TensixCfgUnit>(
-        cfg::set<cfg::AddrModAb[cfg::CurrentThread][0].SrcAIncr, 8u>(), cfg::set<cfg::AddrModAb[cfg::CurrentThread][0].SrcBIncr, 16u>());
+        cfg::set<cfg::AddrModAb[hal::CurrentThread][0].SrcAIncr, 8u>(), cfg::set<cfg::AddrModAb[hal::CurrentThread][0].SrcBIncr, 16u>());
 }
 
 extern "C" __attribute__((noinline, used)) void reference_write_constant_low_and_high()
@@ -48,7 +48,7 @@ extern "C" __attribute__((noinline, used)) void write_runtime_and_mixed_low_and_
     // Word 12 (< 256): mixed runtime byte 0 + constant byte 1
     cfg::write<cfg::Access::TensixCfgUnit>(cfg::set<cfg::Unpacker0.Reg0.OutDataFormat>(fmt), cfg::set<cfg::Unpacker0.Reg0.Transpose, 1u>());
     // Word 336 (>= 256, AddrModDst[T1][0]): runtime across bytes 0 and 1 via bit-8 alias
-    cfg::write<cfg::Access::TensixCfgUnit, cfg::AddrModDst[cfg::CurrentThread][0].DestIncr>(incr);
+    cfg::write<cfg::Access::TensixCfgUnit, cfg::AddrModDst[hal::CurrentThread][0].DestIncr>(incr);
 }
 
 extern "C" __attribute__((noinline, used)) void reference_write_runtime_and_mixed_low_and_high(const std::uint32_t fmt, const std::uint32_t incr)

@@ -70,9 +70,9 @@ extern "C" __attribute__((noinline, used)) void rv_wrcfg_grouped_32b_and_coalesc
     // Scratch[0] (word 100) + Scratch[1] (word 101): even/odd pair coalesces into one 64-bit RV_WRCFG (mask 0xff).
     cfg::write<cfg::Access::RvWrcfg>(
         cfg::set<cfg::Unpacker0.Reg1.UnpackStrideRowMask[0]>(m0),
-        cfg::set<cfg::Scratch[cfg::Thread::Unpack]>(s0),
+        cfg::set<cfg::Scratch[hal::Thread::Unpack]>(s0),
         cfg::set<cfg::Unpacker0.Reg1.UnpackStrideRowMask[1]>(m1),
-        cfg::set<cfg::Scratch[cfg::Thread::Math]>(s1));
+        cfg::set<cfg::Scratch[hal::Thread::Math]>(s1));
 }
 
 extern "C" __attribute__((noinline, used)) void reference_rv_wrcfg_grouped_32b_and_coalesced_64b(
