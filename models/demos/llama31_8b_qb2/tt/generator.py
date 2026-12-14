@@ -465,6 +465,10 @@ class LlamaGenerator:
     def replay_sampling(self):
         ttnn.execute_trace(self.mesh_device, self.sampling_traces[self.sampling_mode], cq_id=0, blocking=False)
         self.stats["sampling_trace_replays"] += 1
+        wide=self.sampler.full_vocab
+        if wide is not None and any(abs(t-0.71875)<1e-5 for t in wide.temperature):
+            check_qb(self)
+
 
     def _read_replicated(self, tensor):
         return ttnn.to_torch(ttnn.get_device_tensors(tensor)[0])
@@ -955,3 +959,61 @@ class LlamaGenerator:
 
     def teardown(self):
         self.release_traces()
+
+def reference(scores, params, uniforms):
+    """Draw in descending score order, breaking ties by ascending token ID."""
+    if len(scores) != len(params) or len(params) != len(uniforms):
+        raise ValueError("Supply one parameter tuple and one uniform per row")
+    result = []
+    for logits, (k, p, temperature, min_p), uniform in zip(scores, params, uniforms):
+        p, temperature, min_p = torch.tensor([p, temperature, min_p], dtype=torch.float32).tolist()
+        u = float(uniform)
+        if not (0 <= u < 1 and 0 < p <= 1 and 0 <= min_p <= 1 and temperature >= 0):
+            raise ValueError("Invalid sampling parameter or uniform")
+        x = logits.double()
+        maximum, winner = x.max(dim=0)
+        if not torch.isfinite(maximum):
+            raise ValueError("Expected finite scores or negative infinity with at least one valid token")
+        if temperature == 0 or k == 1:
+            result.append(int(winner))
+            continue
+        weights = torch.exp((x - maximum) / temperature)
+        valid = torch.where(torch.isfinite(x) & (weights >= min_p))[0]
+        # torch.where emits ascending IDs. The stable sort preserves that order for equal logits.
+        ids = valid[torch.argsort(x[valid], descending=True, stable=True)]
+        if 1 < k < len(ids):
+            ids = ids[x[ids] >= x[ids[k - 1]]]
+        cdf = weights[ids].cumsum(0)
+        if p < 1:
+            end = int(torch.searchsorted(cdf, cdf[-1] * p, right=False))
+            cdf = cdf[: end + 1]
+        index = int(torch.searchsorted(cdf, cdf[-1] * u, right=True))
+        result.append(int(ids[index]))
+    return torch.tensor(result, dtype=torch.int64)
+
+def draws(word: int, count: int) -> float:
+    """Reconstruct the uniform in math.hpp from the pre-draw state."""
+    mask = 2**32 - 1
+    x = (word + count * 0x9E3779B9) & mask
+    x = ((x ^ (x >> 16)) * 0x7FEB352D) & mask
+    x = ((x ^ (x >> 15)) * 0x846CA68B) & mask
+    return (x ^ (x >> 16)) / 2**32
+
+def check_qb(self):
+    wide=self.sampler.full_vocab
+    pos=self._read_replicated(self.positions).view(-1).int()
+    active=(pos>0).nonzero().flatten().tolist()
+    assert len(active)==1, active
+    i=active[0]
+    shards=[ttnn.to_torch(x).reshape(32,-1) for x in ttnn.get_device_tensors(self.logits)]
+    logits=torch.cat(shards,dim=-1)[i:i+1,:128256]
+    pages=[ttnn.to_torch(x).reshape(-1,16).long()[:32] % 2**32 for x in ttnn.get_device_tensors(wide.state.controls)]
+    assert len(pages)==4 and all(torch.equal(x,pages[0]) for x in pages)
+    w=pages[0][i]
+    assert int(w[5]) == int(pos[i]), (int(w[5]), int(pos[i]))
+    assert w[13]==0 and w[7]==0
+    u=draws(int(w[4]),int(w[5])-1)
+    want=reference(logits,[(wide.k[i],0.9,0.71875,0.0)],[u])
+    tokens=ttnn.get_device_tensors(self.tokens)
+    assert len(tokens)==4 and all(int(ttnn.to_torch(x).flatten()[i])==int(want[0]) for x in tokens)
+    print("QB2_CHECK_OK",wide.k[i],wide.state.short,flush=True)
