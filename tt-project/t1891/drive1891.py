@@ -53,6 +53,7 @@ UNTIMED = int(os.environ.get("T1891_UNTIMED", "1"))  # the first clips compile a
 QUIET = [os.environ.get(k, "") for k in ("QUIET_SH", "QUIET_DIR", "QUIET_TAG")]
 HANG_MARGIN = float(os.environ.get("TT_METAL_OPERATION_TIMEOUT_SECONDS", "60")) + 15
 KEEP = os.environ.get("T1891_KEEP", "0") == "1"  # keep_audio_encoder=True, as the serving worker sets it
+SEMRESET = os.environ.get("T1891_SEMRESET", "0") == "1"  # reset the audio CCL semaphores before each clip
 NEWVOICE = os.environ.get("T1891_NEWVOICE", "0") == "1"  # a level no kept row has: each clip encodes its voice
 TAIL = int(os.environ.get("T1891_TAIL", "0"))  # request-path tries stopped before the pack, a new voice each
 TAIL_WHOLE = int(os.environ.get("T1891_TAIL_WHOLE", "0"))  # every n-th tail try runs its whole clip
@@ -164,6 +165,9 @@ def _clips(pipeline, stacks):
             _quiet("mark", "start")
         row = {"kind": "clip", "n": n, "timed": timed, "voice": voice, "new": bool(new), "seed": seed, **_host()}
         logger.info(f"T1891 CLIP {ARM} {n} voice={voice} seed={seed} start")
+        if SEMRESET:  # the candidate cause: counts left on the audio manager's semaphores by a replayed decode trace
+            ttnn.synchronize_device(pipeline.mesh_device)
+            pipeline.audio_ccl_manager.reset_global_semaphores(all_pools=True)
         st.update(open={}, sec={}, steps=[], t1=time.perf_counter())
         _watch(stacks, True, 45)
         try:
