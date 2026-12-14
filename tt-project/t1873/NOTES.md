@@ -48,3 +48,28 @@ where the camera can truly stay still.
   yyz2-d30u08:/mnt/raid/smarton/fasth3-d30u08/t1873/out/ /home/smarton/fasth3/data/t1873/out/`, then
   `python tt-project/t1873/read1873.py /home/smarton/fasth3/data/t1873/out B-fl tw,s7` (and `B-start s7`), the look,
   the post step (equal encodes and pairs), the section in `/home/smarton/fasth3/private/fl2v-ref/CELLS-base.md`.
+
+## State at 02:14 PST 2026-12-14 (after the job)
+
+- Job 102 on yyz2-d30u08 (broker, tag bfla): RC 0, 381 s, ended 02:10:46 PST. All seven clips are there: B-fl tw and s7 on
+  seeds 42-44, and B-start s7 seed 42 (the start-only clip fit). No further device job for this read.
+- Rows and look frames copied to `/home/smarton/fasth3/data/t1873/out/` (frames.yuv stay on the box; ledger #10303 open).
+- Rows (luma lines are read on raw clips; the serving host corrects them for users; P 131.2, last picture 103.1; host load
+  44-53, chip clock 1350 MHz: seconds not clean):
+  - B-fl tw s42: f8 -13.2 f24 -28.4 f120 -42.2 M-P -42.2 kept no | last -3.9 ok | flash 0.25 jump 7.79 fade -0.3 none bad | 12.9 s
+  - B-fl tw s43: f8 -11.2 f24 -22.5 f120 -41.9 M-P -49.8 kept no | last -3.8 ok | flash 0.20 jump 2.55 fade +0.6 none bad | 12.5 s
+  - B-fl tw s44: f8 -9.2 f24 -32.6 f120 -46.7 M-P -48.6 kept no | last -3.6 ok | flash 7.60 jump 31.82 fade +53.0 all bad | 12.5 s
+  - B-fl s7 s42: f8 -14.2 f24 -20.3 f120 -37.1 M-P -38.0 kept no | sharp/tw 1.06 1.11 | last -2.5 ok | flash 0.29 jump 10.54 (m 4.55) fade +0.7 none bad | 23.6 s
+  - B-fl s7 s43: f8 -12.1 f24 -17.5 f120 -33.2 M-P -32.6 kept no | sharp/tw 1.13 1.07 | last -3.5 ok | flash 0.17 jump 2.50 fade +0.2 none bad | 23.2 s
+  - B-fl s7 s44: f8 -9.8 f24 -17.1 f120 -34.8 M-P -32.5 kept no | sharp/tw 0.97 1.13 | last -3.0 ok | flash 0.49 jump 9.68 fade +1.9 none bad | 23.0 s
+  - B-start s7 s42 (start picture only): f8 -7.6 f24 -14.0 f120 -20.5 M-P -19.7 kept yes | 24.9 s (first clip of its shape)
+- 'level kept' fails on all three s7 seeds in B-fl, so s7 passes 0 of 3 there by RULE-fl.txt whatever the look says:
+  the end sentence is 'holds on scene A only; no fix known for LightX2V with picture references and first + last'.
+- First look (small frame): tw s42 frame 120 has the reference sheet laid over the street (panels, black bars).
+- Written and committed, not yet run: `post1873.py` (box CPU post step, pairs), `page1873.py` (table + page; needs
+  `look1873.json` beside it).
+- Next: (1) post step on the box's CPUs, detached, then copy `post/` here; (2) the look per seed by subagents on
+  `out/B-fl/<arm>/s<seed>/full-fNNN.jpg`, then `look1873.json`; (3) page under
+  `/home/smarton/fasth3/private/fl2v-ref/s7-still/`; (4) section in CELLS-base.md, ROWS note; (5) retry
+  `fasth3-score-bean up` for Part 1 (down at 02:05 PST: no parity file for yyz2-d30u08, yyz2-c21u08 silent);
+  (6) result.json.
