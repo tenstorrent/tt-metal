@@ -19,7 +19,7 @@ from ttnn.stream_hang_detection import StreamHangDetector
 import ttnn
 from models.common.utility_functions import is_blackhole
 from models.demos.common.prefill.adapter import DEFAULT_MODEL, PrefillRunParams, get_adapter
-from models.demos.common.prefill.prefill_chunk import CHUNK_BYTES
+from models.demos.common.prefill.prefill_chunk import CHUNK_BYTES, H2D_METADATA_MAX_BYTES
 from models.demos.common.prefill.prefill_chunk import SHUTDOWN_WORD as SHUTDOWN_METADATA_WORD
 from models.demos.common.prefill.prefill_chunk import WARMUP_WORD as WARMUP_METADATA_WORD
 from models.demos.common.prefill.prefill_chunk import (
@@ -359,15 +359,13 @@ assert not (
     f"PREFILL_FORWARD_TOKENS_BUDGET = PREFILL_CHUNK_SIZE"
 )
 assert not (MEDIA_MAX_REFS and MTP_LEVELS), "PREFILL_MEDIA_MAX_REFS>0 does not support PREFILL_MTP_LEVELS>0"
-# The H2D metadata is its own socket transfer to a fixed L1 address, not part of the token page; it only has to fit
-# one page. The service refuses a larger one at construction, and this check names PREFILL_MEDIA_MAX_REFS first.
-_H2D_PAGE_BYTES = (
-    int(make_h2d_spec(GLOBAL_MESH_SHAPE, FORWARD_TOKENS_BUDGET, MTP_LEVELS, SP_AXIS, FORWARD_CHUNKS).shape[-1])
-    * TOKEN_ID_BYTES
-)
-assert MEDIA_MAX_REFS <= media_refs_capacity(FORWARD_CHUNKS, _H2D_PAGE_BYTES), (
-    f"PREFILL_MEDIA_MAX_REFS={MEDIA_MAX_REFS}: the H2D metadata must fit one {_H2D_PAGE_BYTES} B socket page, "
-    f"which holds at most {media_refs_capacity(FORWARD_CHUNKS, _H2D_PAGE_BYTES)} refs"
+# The H2D metadata is its own transfer to a fixed L1 address, not part of the token page: the service sends it as
+# ceil(size / socket page) trailing socket pages. Its L1 bounds it (H2D_METADATA_MAX_BYTES); this check names
+# PREFILL_MEDIA_MAX_REFS before the service is built.
+assert MEDIA_MAX_REFS <= media_refs_capacity(FORWARD_CHUNKS), (
+    f"PREFILL_MEDIA_MAX_REFS={MEDIA_MAX_REFS}: the H2D metadata ({H2D_METADATA_SIZE_BYTES} B) must fit "
+    f"{H2D_METADATA_MAX_BYTES} B of L1, which holds at most {media_refs_capacity(FORWARD_CHUNKS)} refs at "
+    f"{FORWARD_CHUNKS} chunk(s) a forward"
 )
 
 check_packed_forward_support(

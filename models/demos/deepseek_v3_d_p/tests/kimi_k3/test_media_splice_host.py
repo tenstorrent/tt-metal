@@ -73,7 +73,8 @@ def test_media_manifest_is_kimi_k3_1_packed_with_media_on():
 
 def test_media_manifest_passes_the_runner_gates():
     """What prefill_runner.py checks at import, for the media manifest: K3.1 takes media, traced, and packs with D2H
-    acks, and the forward's media refs fit the first rank's one H2D page."""
+    acks, and the forward's media refs fit the runner's metadata cap, and also one H2D page (its metadata goes as one
+    socket page, as before larger metadata could go as several)."""
     from models.demos.common.prefill.adapter import get_adapter
     from models.demos.common.prefill.prefill_chunk import (
         media_refs_capacity,
@@ -103,7 +104,7 @@ def test_media_manifest_passes_the_runner_gates():
     # make_h2d_spec(...).shape[-1] * TOKEN_ID_BYTES, as prefill_runner.py sizes the page: with no MTP the row is
     # h2d_row_len(budget, sp) uint32 ids. make_h2d_spec builds a ttnn.TensorSpec, so the host test takes the row length.
     page_bytes = h2d_row_len(budget, int(env["PREFILL_SP"])) * 4
-    assert max_refs <= media_refs_capacity(forward_chunks, page_bytes)
+    assert max_refs <= media_refs_capacity(forward_chunks, page_bytes) <= media_refs_capacity(forward_chunks)
 
 
 def _forward_of_image_requests(image_tokens, chunk: int, forward_chunks: int, text: int = 8) -> tuple:

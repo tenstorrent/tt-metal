@@ -19,6 +19,12 @@ Hardware:
     lines across it.
         models/demos/deepseek_v3_d_p/tests/run_4x4_stage_tests.sh -- \\
             models/demos/deepseek_v3_d_p/tests/test_mistral_large_4_media_splice.py -k 4x4
+  * ``4x2``: an 8-chip LoudBox (8x p150b) as SP 4 x TP 2, Fabric2D: the stage's SP and chunk size on half its TP.
+        pytest models/demos/deepseek_v3_d_p/tests/test_mistral_large_4_media_splice.py -k 4x2
+
+``lines`` swaps the images for the most refs a chunk can take: one-token-wide images (55 rows of 1 [IMG], the tallest)
+back to back from position 0, one [IMG] line per two positions, so the first chunk carries chunk / 2 refs (1280 at
+2560, the media manifest's PREFILL_MEDIA_MAX_REFS) and the last image runs on into the second chunk.
 
 test_mistral_large_4_traced_splice_matches_the_eager_one runs the traced path as the runtime does at one chunk a
 forward: the transformer's fixed buffers (enable_traced_media) allocated first, the embed + splice warmed and captured
@@ -47,7 +53,7 @@ from models.demos.common.prefill.media.stub_reader import StubEmbeddingReader
 from models.demos.common.prefill.prefill_chunk import PrefillChunk, validate_media_refs
 from models.demos.common.prefill.runners.runner_utils import SP_AXIS, TP_AXIS
 from models.demos.deepseek_v3_d_p.reference.mistral_large_4_config import MistralLarge4Config
-from models.demos.deepseek_v3_d_p.tests.fabric_profiles import torus_x_device_params
+from models.demos.deepseek_v3_d_p.tests.fabric_profiles import fabric2d_device_params, torus_x_device_params
 from models.demos.deepseek_v3_d_p.tests.mistral_large_4_media import (
     IMG,
     IMG_BREAK,
@@ -77,14 +83,29 @@ CASES = {
     (1, 1): (256, [(20, 4, 6), (200, 3, 30)]),  # the second's line [231, 261) crosses the chunk boundary at 256
     # 3080 positions; line 9, [2514, 2569), crosses 2560
     (4, 4): (2560, [(8, 2, 3), (2010, MAX_IMAGE_TOKENS_A_SIDE, MAX_IMAGE_TOKENS_A_SIDE)]),
+    (4, 2): (2560, [(8, 2, 3), (2010, MAX_IMAGE_TOKENS_A_SIDE, MAX_IMAGE_TOKENS_A_SIDE)]),
 }
+LAYOUTS = ["images", "lines"]
 
 
-def host_setup(mesh_shape, pixtral: bool) -> SimpleNamespace:
+def dense_line_images(chunk: int) -> list:
+    """One-token-wide images of the most lines (55 x 1 tokens, 110 positions each) back to back from position 0, until
+    one runs past ``chunk``: every other position of the first chunk is an [IMG] line of its own."""
+    span = len(pixtral_image_tokens(MAX_IMAGE_TOKENS_A_SIDE, 1))
+    return [(start, MAX_IMAGE_TOKENS_A_SIDE, 1) for start in range(0, chunk + 1, span)]
+
+
+def case_images(mesh_shape, layout: str = "images") -> tuple:
+    """(chunk size, images) of a case."""
+    chunk, images = CASES[tuple(mesh_shape)]
+    return chunk, images if layout == "images" else dense_line_images(chunk)
+
+
+def host_setup(mesh_shape, pixtral: bool, layout: str = "images") -> SimpleNamespace:
     """Everything a case builds before device work: two chunks of slot 0, the images in the Pixtral layout, one ref per
     (chunk, [IMG] line) it overlaps, each line under its own key, the reader, the table, and the expected embedding."""
     sp = mesh_shape[SP_AXIS]
-    chunk, images = CASES[tuple(mesh_shape)]
+    chunk, images = case_images(mesh_shape, layout)
     chunk_local = chunk // sp
     torch.manual_seed(5)
     table = (torch.randn(VOCAB, HIDDEN) * 0.02).to(torch.bfloat16)
@@ -100,7 +121,7 @@ def host_setup(mesh_shape, pixtral: bool) -> SimpleNamespace:
             image = (torch.randn(rows * cols, HIDDEN, generator=g) * 0.02).to(torch.bfloat16)
             features.append(image)
             for r, (span, line) in enumerate(zip(spans, line_rows(image, cols))):
-                key = bytes([i + 1, r]) * 16
+                key = bytes([i + 1, r]) * 16  # distinct for up to 255 images of up to 256 lines
                 values[key] = stored_value(line)
                 lines.append((span, key))
         else:
@@ -151,6 +172,7 @@ def composer_dims() -> tuple:
     return tuple(dims)
 
 
+@pytest.mark.parametrize("layout", LAYOUTS)
 @pytest.mark.parametrize("pixtral", [False, True], ids=["stub", "pixtral"])
 @pytest.mark.parametrize(
     "mesh_device, device_params",
@@ -162,14 +184,21 @@ def composer_dims() -> tuple:
             marks=pytest.mark.requires_mesh_topology(mesh_shape=(4, 4), topology="mesh-4x4"),
             id="4x4",
         ),
+        pytest.param(
+            (4, 2),
+            fabric2d_device_params(l1_small_size=MistralLarge4Config.L1_SMALL_SIZE),
+            marks=pytest.mark.requires_mesh_topology(mesh_shape=(4, 2), topology="mesh-4x2"),
+            id="4x2",
+        ),
     ],
     indirect=True,
 )
-def test_mistral_large_4_embed_splice_is_bit_exact(mesh_device, pixtral):
+def test_mistral_large_4_embed_splice_is_bit_exact(mesh_device, pixtral, layout):
     mesh_shape = tuple(mesh_device.shape)
-    s = host_setup(mesh_shape, pixtral)
-    assert int((s.seq == IMG_BREAK).sum()) and int((s.seq == IMG_END).sum()) == len(CASES[mesh_shape][1])
-    assert len({r.media_key for r in s.refs}) == sum(rows for _, rows, _ in CASES[mesh_shape][1])
+    s = host_setup(mesh_shape, pixtral, layout)
+    images = case_images(mesh_shape, layout)[1]
+    assert int((s.seq == IMG_BREAK).sum()) and int((s.seq == IMG_END).sum()) == len(images)
+    assert len({r.media_key for r in s.refs}) == sum(rows for _, rows, _ in images)
     assert not any(bool((s.seq[r.start_pos : r.end_pos] != IMG).any()) for r in s.refs)
 
     embed = TtParallelEmbedding(
@@ -226,6 +255,7 @@ def _chip_major(mesh_device, t, s) -> torch.Tensor:
     return got.reshape(s.sp, s.chunk_local, HIDDEN).to(torch.bfloat16)
 
 
+@pytest.mark.parametrize("layout", LAYOUTS)
 @pytest.mark.parametrize("pixtral", [False, True], ids=["stub", "pixtral"])
 @pytest.mark.parametrize(
     "mesh_device, device_params",
@@ -237,12 +267,20 @@ def _chip_major(mesh_device, t, s) -> torch.Tensor:
             marks=pytest.mark.requires_mesh_topology(mesh_shape=(4, 4), topology="mesh-4x4"),
             id="4x4",
         ),
+        pytest.param(
+            (4, 2),
+            fabric2d_device_params(
+                l1_small_size=MistralLarge4Config.L1_SMALL_SIZE, trace_region_size=TRACE_REGION_SIZE
+            ),
+            marks=pytest.mark.requires_mesh_topology(mesh_shape=(4, 2), topology="mesh-4x2"),
+            id="4x2",
+        ),
     ],
     indirect=True,
 )
-def test_mistral_large_4_traced_splice_matches_the_eager_one(mesh_device, pixtral):
+def test_mistral_large_4_traced_splice_matches_the_eager_one(mesh_device, pixtral, layout):
     mesh_shape = tuple(mesh_device.shape)
-    s = host_setup(mesh_shape, pixtral)
+    s = host_setup(mesh_shape, pixtral, layout)
     mesh_device.enable_program_cache()
     embed = TtParallelEmbedding(
         mesh_device, vocab_size=VOCAB, emb_dim=HIDDEN, torch_weight=s.table, sp_axis=SP_AXIS, tp_axis=TP_AXIS

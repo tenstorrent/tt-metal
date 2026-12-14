@@ -10,8 +10,10 @@ the adapter's reader). No device, no encoder, no checkpoint.
 from __future__ import annotations
 
 import importlib.util
+import itertools
 import json
 from collections import Counter
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -26,6 +28,7 @@ from models.demos.common.prefill.media.plan import plan_media_splice
 from models.demos.common.prefill.media.stub_keys import stub_media_key
 from models.demos.common.prefill.media.stub_reader import StubEmbeddingReader
 from models.demos.common.prefill.prefill_chunk import (
+    H2D_METADATA_MAX_BYTES,
     MediaRef,
     PrefillChunk,
     decode_media_refs,
@@ -177,27 +180,151 @@ def test_plan_places_an_image_across_the_chunk_boundary_on_the_stage():
 # --- PREFILL_MEDIA_MAX_REFS at one ref per line --------------------------------------------------------------------
 
 
-def test_a_forward_over_the_ref_cap_is_refused_before_it_is_sent(expect_error):
-    """The manifest's H2D page (2560 / 4 ids of 4 B) holds 57 refs at one chunk a forward. One image has at most 55
-    lines, so a chunk of one image always fits; two 55-line images in one chunk do not. The sender's pack refuses
-    such a forward with the count before anything reaches the device, and a received count over the cap is a
-    protocol error the runner stops on (decode_media_refs)."""
-    cap = media_refs_capacity(1, h2d_row_len(CHUNK, SP) * 4)
-    assert cap == 57
-    chunk = [PrefillChunk(0, 0, CHUNK)]
-    n = MAX_IMAGE_TOKENS_A_SIDE
-    fits = line_refs(chunk, [(span, stub_media_key(n - 10, r)) for r, span in enumerate(line_spans(0, n, n - 10))])
-    validate_media_refs(fits, chunk)
-    assert decode_media_refs(pack_forward_metadata(chunk, 1, fits, cap), 1, cap) == fits
-    tall = line_spans(0, n, 1) + line_spans(2 * n, n, 1)  # two 28 x 1540 px images, 110 lines in 220 positions
-    over = line_refs(chunk, [(span, stub_media_key(1, r)) for r, span in enumerate(tall)])
-    validate_media_refs(over, chunk)
-    with expect_error(ValueError, f"110 media refs, the metadata holds {cap}"):
-        pack_forward_metadata(chunk, 1, over, cap)
-    raw = bytearray(pack_forward_metadata(chunk, 1, over[:cap], cap))
+MEDIA_MANIFEST = MANIFEST.with_name("mistral_large_4_4x4_media.json")
+WORST_CASE_REFS = CHUNK // 2  # one-token-wide lines: [IMG] then [IMG_BREAK] / [IMG_END], two positions a line
+
+
+def _dense_lines(chunks) -> list:
+    """test_mistral_large_4_media_splice.py's ``lines`` layout over ``chunks``: 55 x 1-token images back to back from
+    position 0, each line under its own key."""
+    from models.demos.deepseek_v3_d_p.tests.test_mistral_large_4_media_splice import dense_line_images
+
+    lines = []
+    for i, (start, rows, cols) in enumerate(dense_line_images(chunks[0].actual_end)):
+        lines += [(span, bytes([i + 1, r]) * 16) for r, span in enumerate(line_spans(start, rows, cols))]
+    return line_refs(chunks, lines)
+
+
+def test_the_ref_cap_is_the_metadata_l1_bound_not_the_token_page():
+    """The H2D metadata goes as several socket pages when it outgrows one, so the cap comes from
+    H2D_METADATA_MAX_BYTES (64 KiB), not the 2560 B token page that held 57 refs."""
+    page = h2d_row_len(CHUNK, SP) * 4
+    assert page == 2560 and media_refs_capacity(1, page) == 57
+    assert H2D_METADATA_MAX_BYTES == 65536
+    assert media_refs_capacity(1) == (65536 - 12 - 4) // 44 == 1489
+    assert media_refs_capacity(4) == (65536 - 56 - 4) // 44 == 1488
+    # The manifest's worst case: 12 B chunk record, 4 B count, 1280 refs of 44 B; 23 socket pages of 2560 B.
+    assert metadata_size_bytes(1, WORST_CASE_REFS) == 12 + 4 + 1280 * 44 == 56336 <= H2D_METADATA_MAX_BYTES
+    assert -(-metadata_size_bytes(1, WORST_CASE_REFS) // page) == 23
+    assert media_refs_capacity(1, metadata_size_bytes(1, WORST_CASE_REFS)) == WORST_CASE_REFS
+
+
+def test_the_media_manifest_is_the_stage_manifest_with_the_worst_case_cap():
+    """mistral_large_4_4x4_media.json is mistral_large_4_4x4.json with PREFILL_MEDIA_MAX_REFS = 1280, the most lines a
+    2560-token chunk can hold, and it passes the runner's import-time cap and traced-media gates."""
+    base, media = (json.loads(p.read_text())["env"] for p in (MANIFEST, MEDIA_MANIFEST))
+    assert media == {**base, "PREFILL_MEDIA_MAX_REFS": str(WORST_CASE_REFS)}
+    env = {"media_refs_capacity": media_refs_capacity, "FORWARD_CHUNKS": 1}
+    cap = _runner_gate("media_refs_capacity")
+    assert eval(cap, {**env, "MEDIA_MAX_REFS": int(media["PREFILL_MEDIA_MAX_REFS"])})
+    assert eval(cap, {**env, "MEDIA_MAX_REFS": 1489}) and not eval(cap, {**env, "MEDIA_MAX_REFS": 1490})
+    gate = {
+        "MEDIA_MAX_REFS": WORST_CASE_REFS,
+        "USE_TRACE": media["PREFILL_USE_TRACE"] == "1",
+        "FORWARD_CHUNKS": 1,
+        "ADAPTER": get_adapter(media["PREFILL_MODEL"]),
+        "os": SimpleNamespace(environ={"PREFILL_LAYER_ACK_D2H": media.get("PREFILL_LAYER_ACK_D2H", "0")}),
+    }
+    assert eval(_runner_gate("supports_traced_media"), gate)
+
+
+def test_no_chunk_holds_more_lines_than_the_cap():
+    """A line is at least one [IMG] and its [IMG_BREAK] / [IMG_END], so a chunk's refs are at most CHUNK / 2, all from
+    one-token-wide images back to back; a line across the boundary counts in both chunks but takes positions of
+    each."""
+    chunks = [PrefillChunk(0, 0, CHUNK), PrefillChunk(0, CHUNK, 2 * CHUNK)]
+    refs = _dense_lines(chunks)
+    validate_media_refs(refs, chunks)
+    per_chunk = Counter(r.chunk_index for r in refs)
+    assert per_chunk[0] == WORST_CASE_REFS and per_chunk[1] == MAX_IMAGE_TOKENS_A_SIDE - 15
+    # The widest image's 55 lines, and any mix of widths, take fewer.
+    for cols in (2, 30, MAX_IMAGE_TOKENS_A_SIDE):
+        span = len(pixtral_image_tokens(MAX_IMAGE_TOKENS_A_SIDE, cols))
+        lines = [
+            (line, bytes([i, r]) * 16)
+            for i, start in enumerate(range(0, CHUNK, span))
+            for r, line in enumerate(line_spans(start, MAX_IMAGE_TOKENS_A_SIDE, cols))
+        ]
+        assert len(line_refs(chunks[:1], lines)) <= CHUNK // (cols + 1) + 1 < WORST_CASE_REFS
+
+
+def _round_trip_and_plan(chunk, refs, cap):
+    raw = pack_forward_metadata([chunk], 1, refs, cap)
+    assert len(raw) == metadata_size_bytes(1, cap)
+    assert decode_media_refs(raw, 1, cap) == refs
+    plan = plan_media_splice(refs, [chunk], _rows, SP, CHUNK_LOCAL, by_position=True)
+    in_chunk = sum(min(r.end_pos, chunk.actual_end) - max(r.start_pos, chunk.actual_start) for r in refs)
+    assert int(plan.is_img.sum()) == in_chunk
+    return plan
+
+
+def test_the_worst_case_forward_packs_decodes_and_plans_at_the_manifest_cap(expect_error):
+    """A one-chunk forward of 1280 one-token lines (the first chunk of the dense layout) fills the manifest's cap:
+    it packs into the 56,336 B metadata, decodes to the same refs, and plans one image row per line, spread over the
+    four SP ranks. One ref more is refused before it is sent, and a received count over the cap stops the run."""
+    cap = WORST_CASE_REFS
+    chunks = [PrefillChunk(0, 0, CHUNK), PrefillChunk(0, CHUNK, 2 * CHUNK)]
+    refs = [r for r in _dense_lines(chunks) if r.chunk_index == 0]
+    assert len(refs) == cap
+    plan = _round_trip_and_plan(chunks[0], refs, cap)
+    assert sorted(Counter(rank for rank, _, _ in plan.runs).values()) == [cap // SP] * SP
+    extra = MediaRef(0, CHUNK - 1, CHUNK, bytes(32))
+    with expect_error(ValueError, f"{cap + 1} media refs, the metadata holds {cap}"):
+        pack_forward_metadata(chunks[:1], 1, refs + [extra], cap)
+    raw = bytearray(pack_forward_metadata(chunks[:1], 1, refs, cap))
     raw[metadata_size_bytes(1) : metadata_size_bytes(1) + 4] = (cap + 1).to_bytes(4, "little")
     with expect_error(ValueError, f"n_refs={cap + 1}, the metadata holds {cap}"):
         decode_media_refs(bytes(raw), 1, cap)
+
+
+def test_a_realistic_mix_of_portrait_images_fits_the_cap_with_room():
+    """Several portrait images 30 tokens wide (840 px) and 55 tall, text between them, over three chunks: every
+    chunk's refs pack, decode and plan at the manifest's cap, the lines across a boundary in both chunks."""
+    cap = WORST_CASE_REFS
+    chunks = [PrefillChunk(0, k * CHUNK, (k + 1) * CHUNK) for k in range(3)]
+    lines, start = [], 40
+    for i in range(4):
+        lines += [(span, bytes([i + 1, r]) * 16) for r, span in enumerate(line_spans(start, 55, 30))]
+        start += 55 * 31 + 17  # the image, then a caption
+    refs = line_refs(chunks, lines)
+    validate_media_refs(refs, chunks)
+    assert any(r.start_pos < CHUNK < r.end_pos for r in refs)
+    for k, chunk in enumerate(chunks):
+        own = [replace(r, chunk_index=0) for r in refs if r.chunk_index == k]
+        assert 0 < len(own) <= 2 * 55 < cap
+        _round_trip_and_plan(chunk, own, cap)
+
+
+def test_the_h2d_service_is_built_as_before_and_only_its_metadata_grows(monkeypatch):
+    """build_h2d_service passes the token page as the socket page bound and 8 pages of FIFO whatever the metadata: a
+    text-only run builds the service with the same arguments as before (12 B metadata), a media run only with a larger
+    metadata_size_bytes."""
+    from models.demos.common.prefill.runners import runner_utils
+
+    built = []
+    fake = SimpleNamespace(
+        create_mesh_mapper=lambda mesh_device, config: ("mapper", config),
+        H2DStreamService=lambda **kw: built.append(kw) or SimpleNamespace(**kw),
+    )
+    monkeypatch.setattr(runner_utils, "ttnn", fake)
+    spec = SimpleNamespace(shape=(SP, 1, h2d_row_len(CHUNK, SP)))
+    for max_refs in (0, WORST_CASE_REFS):
+        runner_utils.build_h2d_service(
+            "mesh",
+            global_spec=spec,
+            mapper_config="cfg",
+            worker_cores="core-0-0",
+            metadata_size_bytes=metadata_size_bytes(1, max_refs),
+        )
+    base = dict(
+        mesh_device="mesh",
+        global_spec=spec,
+        fifo_size_bytes=8 * 2560,
+        max_socket_page_size_bytes=2560,
+        mapper=("mapper", "cfg"),
+        worker_cores="core-0-0",
+    )
+    assert built == [{**base, "metadata_size_bytes": 12}, {**base, "metadata_size_bytes": 56336}]
 
 
 def test_the_warm_up_load_is_the_tallest_table_one_rank_can_need():
@@ -579,21 +706,24 @@ def test_the_device_test_setup_matches_the_models_scatter():
     model's [IMG]-only scatter, the stub case writes the stub's rows over every [IMG] line its refs cover."""
     from models.demos.deepseek_v3_d_p.tests import test_mistral_large_4_media_splice as device_test
 
-    for mesh in ((1, 1), (4, 4)):
-        for pixtral in (False, True):
-            s = device_test.host_setup(mesh, pixtral)
-            refs, rows_of, failed = fetch_media(s.reader, s.refs, image_rows(media_format, device_test.HIDDEN))
-            assert not failed
-            natural = s.table[s.seq.long()]
-            got = emulate_splice(natural, refs, s.chunks, rows_of, s.sp, s.chunk_local)
-            assert torch.equal(got.view(torch.int16), s.want.view(torch.int16)), (mesh, pixtral)
-            # The refs cover exactly the [IMG] positions, one ref per line (two for a line across the boundary).
-            covered = torch.zeros_like(s.seq, dtype=torch.bool)
-            for ref in s.refs:
-                covered[ref.start_pos : ref.end_pos] = True
-            assert torch.equal(covered, s.seq == IMG), (mesh, pixtral)
-            assert len({r.media_key for r in s.refs}) == sum(rows for _, rows, _ in device_test.CASES[mesh][1])
+    for mesh, pixtral, layout in itertools.product(((1, 1), (4, 4), (4, 2)), (False, True), device_test.LAYOUTS):
+        s = device_test.host_setup(mesh, pixtral, layout)
+        refs, rows_of, failed = fetch_media(s.reader, s.refs, image_rows(media_format, device_test.HIDDEN))
+        assert not failed
+        natural = s.table[s.seq.long()]
+        got = emulate_splice(natural, refs, s.chunks, rows_of, s.sp, s.chunk_local)
+        assert torch.equal(got.view(torch.int16), s.want.view(torch.int16)), (mesh, pixtral)
+        # The refs cover exactly the [IMG] positions, one ref per line (two for a line across the boundary).
+        covered = torch.zeros_like(s.seq, dtype=torch.bool)
+        for ref in s.refs:
+            covered[ref.start_pos : ref.end_pos] = True
+        assert torch.equal(covered, s.seq == IMG), (mesh, pixtral)
+        images = device_test.case_images(mesh, layout)[1]
+        assert len({r.media_key for r in s.refs}) == sum(rows for _, rows, _ in images)
+        if layout == "images":  # a line across the chunk boundary
             assert any(r.start_pos < s.chunks[1].actual_start < r.end_pos for r in s.refs), (mesh, pixtral)
+        else:  # the first chunk at the cap: one ref per two positions
+            assert sum(r.chunk_index == 0 for r in s.refs) == s.chunks[0].actual_end // 2, (mesh, pixtral)
 
 
 # --- Traced media at one chunk a forward: the model's fixed buffers, staged by prefill_chunk before each replay -------
