@@ -148,9 +148,10 @@ def _clips(pipeline, stacks):
             return n
         voice, seed = VOICES[n % len(VOICES)], SEEDS[n % len(SEEDS)]
         wave_, rate = decode_reference_audio(str(IN / f"{voice}.wav"))
-        new = NEWVOICE and n >= len(VOICES) and n % 4 != 3  # every fourth clip is a voice the process has seen
+        again = n // len(VOICES)  # a later pass of the leg order: the same voices at a level no kept row has
+        new = NEWVOICE and again > 0
         if new:
-            wave_ = wave_ * (1.0 - 0.003 * n)
+            wave_ = wave_ * (1.0 - 0.003 * again)
         refs = [
             MiniMaxH3Reference(image=first, anchor="first"),
             MiniMaxH3Reference(image=last, anchor="last"),

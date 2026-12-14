@@ -219,3 +219,50 @@ Next:
   (047's hang was the encoder's first load + first encode; 061's came after a change of weights and back).
 - Open: ROWS hang repro note; the fix or design; follow-up: the split returns to the 4x8 preset once the cause is
   fixed and serving's sequence runs clean repeatedly.
+
+## State at 07:32 PST 12-14 (run 7389, step (g): reproduction with the split on)
+
+- Job g1 (yyz2-d30u08 broker job 212, 07:12-07:19 PST, arm on1, tree c1386094baad, timeout 180 s, LOAD dit,vaewarm,traces):
+  rc 0, 440 s, **no clip ran**: create_pipeline 161 s + VAE warm 24 s + audio decode warm of all 9 lengths 197 s +
+  trace capture 34 s = 424 s, 112 s left, under the 200 s a clip plus the timeout needs. Not a hanging job (0 of 5 used).
+  Detach name g1b (first `ttp detach g1` waited on blx04's occupancy: use `--step none` after my own
+  `ttp occupancy yyz2-d30u08 --step test`).
+- 07:05 PST update from the coordinator: serving worker 061's leg order (notes 4c81e7fac9f0035d, 852d7bfed4361236):
+  video_206 seed 41 female6 (first voice after load), 207 seed 42 male0, 208 seed 42 male0 again, 209 seed 42 female0,
+  210 seed 43 male1 (stalled). Rows /home/smarton/sulphur/ltx-server/tt-project/state/runs/34134/vr7/rows.jsonl, voices
+  .../runs/33347/vr/in (read only). Count: split on 3 of 4 workers hung (046, 047, 061; 052 clean), split off 0 (059).
+  Use that order, and a second pass in the same worker if the first is clean. Acked 07:27 PST with the serve-line check
+  (line 1 names c1386094baad; note 9022c5b2de19fd46 told serving).
+- Job g2 (sent 07:26 PST, detach g2, rc $RD/g2.rc, box out t1891/out/g2): arm on1, tree c1386094baad, LOAD dit only,
+  timeout 120 s (180 s leaves under 2 passes in a 600 s job), T1891_SEEDS=41,42,42,42,43,
+  T1891_VOICES=female6,male0,male0,female0,male1 (female6.wav copied to the box's t1891/in, sha256 2c3abfbcb092fda6...),
+  KEEP=1, NEWVOICE=1 (driver change: pass k of the leg order scales the voice by 1 - 0.003 k, so every pass encodes
+  fresh voices and leg 3 still reuses leg 2's kept row), TAIL=40 request-path tries at the end. The first clip captures
+  the audio trace of its own length; the 8 other lengths the serving worker captures at start are not in the job.
+- Read of serving's log 061 (d35u02, data): jobs 204, 206-210 ref2va h3-fast-r2v, audio+image+image; reference encode
+  5.34 s (204, encoder load), 0.18, 0.01, 0.01, 0.12 s, 210 none. Job 205 was fl2va with weights r1, 9 steps: weights
+  switch to r1 and back with release_traces and a retrace before 206. 30 s host gap before 210. Job 210: 'prompt encode
+  reused' 14:31:31.920 UTC, then only alive lines, timeout 14:34:32 UTC. Timeout lines: `Timeout detected
+  (metal_context.cpp:822)`, `Serializing Inspector RPC data (metal_context.cpp:825)`, the TT_THROW
+  (system_memory_manager.cpp:670). Broker: 32 chips at the busy AI clock, all ARC and eth heartbeats advancing, then its
+  reset. Nothing in the log names the device, core or queue. Log 047's job 192 hung at the same stage right after the
+  encoder's first load.
+- Where chip and core can come from: `MetalContext::on_dispatch_timeout_detected()` (tt_metal/impl/context/
+  metal_context.cpp:817-831) serializes Inspector RPC data under `<logs dir>/generated/inspector` when the rtoption is
+  on (it was in serving's runs: ask serving for that folder of jobs 046, 047, 061) and runs the command in
+  TT_METAL_DISPATCH_TIMEOUT_COMMAND_TO_EXECUTE (meant for tools/tt-triage.py; tools/triage/ has
+  dump_running_operations.py, dump_callstacks.py, dump_fast_dispatch.py). ttexalens is not in the box's venv
+  (a `pip install --target /mnt/raid/smarton/fasth3-d30u08/t1891/pylib ttexalens` and a wrapper would be needed; untried).
+- Code read of the split (subagent, data; the three facts below checked by grep):
+  with the split on each voice encode runs about 22 `neighbor_pad_async` halo exchanges and one `all_gather_async`
+  through `audio_ccl_manager` (pipeline :1268), the same manager and mesh axis 1 the traced audio decoder uses;
+  `_audio_ccl_transient()` (:4116-4130) is a no-op when trace_audio is on (4x8); H3 never calls
+  `reset_global_semaphores` (parallel/manager.py:1036, only from release_shape_buffers :454). Trace replays reuse the
+  semaphores fixed at capture and do not advance the host's ping-pong indices, the kernels wait for a count and then
+  clear it (neighbor_pad_async kernels/minimal_default_writer.cpp:196, :244): a lost increment hangs the op at its
+  first barrier. **Candidate cause (not proven):** the eager T-split encoder and the replayed decoder trace share the
+  axis-1 semaphores. Candidate fix: a CCLManager of its own for the reference voice encoder (built at init beside
+  :1268); smallest test: `ttnn.synchronize_device` + `audio_ccl_manager.reset_global_semaphores(all_pools=True)` right
+  before the encode (:3223), split on, many whole clips, against the same count without it.
+- Next: read g2 (rows.jsonl, job.log, stacks-on.txt; box hours); on a hang the FIRST note, the stack, the reset check;
+  ROWS hang repro note (plain and `ttp note --reply 852d7bfed4361236`); hand-off by 08:05 PST.
