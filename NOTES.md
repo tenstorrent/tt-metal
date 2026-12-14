@@ -501,7 +501,7 @@ broker job 251, started 08:51:13 PST. Hanging jobs so far: g4, g5, v1, g6 = 4 of
   wants it: line + default payload + split on can hang and would be the 5th hanging job).
 - Hanging jobs used: 4 of at most 5 (224, 231, 237 unplanned, 238). None planned.
 
-## State at 09:25 PST 12-14 (run 7437): s1 read, cause confirmed in code, FIX hang note sent, hand-off `done`
+## State at 09:20 PST 12-14 (run 7437): s1 read, cause confirmed in code, FIX hang note sent, hand-off `done`
 
 - s1 (broker job 255, yyz2-d30u08, rc 0, 333 s, tree c1386094baad, split off, voice male0 seed 42, 2 clips a
   process; rows in `/mnt/raid/smarton/fasth3-d30u08/t1891/out/s1/rows.jsonl`):
