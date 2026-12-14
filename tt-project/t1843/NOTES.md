@@ -596,3 +596,27 @@ After the table: step-value line (equal), then the control's forwards 3-6 (`cmp/
 - Next: FIRST / ROWS note lines, the note to ltx-rt-mac (path, sha256, five lines, no fix), obligation progress;
   the order's weights check of to_qkv (job 108 saved only shape and dtype: one short broker job with a readback
   hook, or a follow-up); the step-value line (equal); the control's forwards 3-6 once `$Q/cmp/OK-refend` exists.
+
+## State at 02:36 PST 12-14 (run 7302): weights readback job 129 queued
+
+- Order 5751 step 3 owes the weights of the rule's first op (to_v = the `to_qkv` matmul) as held on the device
+  against the checkpoint. Kit change for it: `T1843_WREAD=1` (drive1843.py `_b0_weights`, devjob1843.sh and
+  send1843.sh pass it through); it only reads `ttnn.get_device_tensors(part.weight.data)` and saves one file per
+  distinct device copy plus `b0weights.json`.
+- Broker job 129 on yyz2-d30u08, OUTNAME `dev-b0w`, sent 02:32:13 PST, queued at 02:33 PST (expected 200-230 s
+  once it starts). Its files: `/mnt/raid/smarton/fasth3-t1843/dev-b0w/blocks-f1/` (`b0weights.json`,
+  `block00.w.<role>.<weight|bias>.devNN.pt`). Hours NOT booked yet:
+  `tt-project/harness/bin/fasth3-box-hours add yyz2-d30u08 1843 <seconds> "t1843 job 129 to_qkv weights readback"`.
+- Compare script: `tt-project/t1843/wcmp1843.py` (on the box in `bin1843/`). Run, CPU only:
+  `cd /mnt/raid/smarton/fasth3-t1843 && nice -n 19 venv/bin/python -I bin1843/wcmp1843.py --dev dev-b0w/blocks-f1 --weights weights --out cmp/b0weights`
+  It writes `cmp/b0weights.txt` and `.json`: channels bit-equal to the checkpoint row cast to bf16, the layout,
+  bias present or not.
+- Coordinator update of 02:30 PST (user order o928, user msg 5771: one LightX2V device job, forward 1 against the
+  kept CPU forward, read per block like the Flash table): task 1876 holds it and copies this folder's kit. Nothing in
+  this task's plan changes for it; the kit is committed here so it can copy it.
+- Next, in order: (1) job 129 done -> book hours, run wcmp1843.py, post the line and a short reply to ltx-rt-mac
+  (thread 099500074bcf7011, under 1000 characters, no fix proposed); (2) note line: step values at forward 2 equal
+  (message id 5667); (3) once `cmp/OK-refend` exists (`tt-project/t1843/probe1843c.sh`, about 03:03 PST): read
+  `cmp/ref-bf16-vs-fp32-end.txt`, post `ROWS flash authors bf16 vs fp32:`, rsync `cmp/*.txt` to
+  `/home/smarton/fasth3/data/flash-drift/t1843/cmp/`; (4) `ttp obligation progress o913` / `receipt`; result.json
+  by about 03:18 PST.

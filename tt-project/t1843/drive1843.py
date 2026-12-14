@@ -83,6 +83,8 @@ _slots = os.environ.get("T1843_SLOTS", "").strip()
 SLOTS = None if not _slots else {int(v) for v in _slots.split(",")}
 # T1843_B0STEPS=1: every readable step inside the block of slot 0 (block00.s.*.pt), order 5751
 B0STEPS = os.environ.get("T1843_B0STEPS") == "1"
+# T1843_WREAD=1 (with T1843_B0STEPS=1): to_qkv and the norms' weights as the device holds them, order 5751 step 3
+WREAD = os.environ.get("T1843_WREAD") == "1"
 SEED, FRAMES, W, H = 42, 107, 1344, 768
 FORWARDS = 6
 READ_MARGIN_S = 6.0  # no read starts this close to the deadline
@@ -583,6 +585,41 @@ def _patch_b0(cls, attr):
     setattr(cls, attr, wrapped)
 
 
+def _b0_weights(L, parts):
+    """The weights and bias of to_qkv and of the block's norms as each device holds them: one file per distinct
+    device copy, the sha1 of every copy in b0weights.json. Reads only."""
+    import hashlib
+
+    f = L["fwd"]
+    out = {}
+    for part, _a, role in parts:
+        if role not in ("to_qkv", "norm1", "norm2", "norm_q", "norm_k"):
+            continue
+        for wname in ("weight", "bias"):
+            w = getattr(part, wname, None)
+            data = getattr(w, "data", None)
+            rec = out[f"{role}.{wname}"] = {"present": data is not None}
+            if data is None:
+                rec["attr"] = "None" if w is None else type(w).__name__
+                continue
+            t0 = time.time()
+            devs = ttnn.get_device_tensors(data)
+            seen = {}
+            rec.update(n_devices=len(devs), dtype=str(data.dtype), shape=list(data.shape), copies=[])
+            for i, dt in enumerate(devs):
+                raw = ttnn.to_torch(dt).cpu().contiguous()
+                view = raw.view(torch.int16) if raw.dtype == torch.bfloat16 else raw.float()
+                key = hashlib.sha1(view.numpy().tobytes()).hexdigest()
+                if key not in seen:
+                    seen[key] = i
+                    torch.save(raw, f["dir"] / f"block00.w.{role}.{wname}.dev{i:02d}.pt")
+                rec["copies"].append({"dev": i, "sha1": key[:16], "file_of": seen[key]})
+            rec.update(torch_dtype=str(raw.dtype), torch_shape=list(raw.shape), read_s=round(time.time() - t0, 2))
+            _log(f"block 0 weights: {role}.{wname} {rec['shape']} {rec['dtype']}: {len(devs)} copies, {len(seen)} distinct, "
+                 f"{rec['read_s']} s")
+    (f["dir"] / "b0weights.json").write_text(json.dumps(out, indent=1))
+
+
 def _b0_arm(L, blk):
     attn, ff = blk.attn, blk.ff
     parts = [(blk.norm1, "forward", "norm1"), (blk.norm2, "forward", "norm2"), (attn.to_qkv, "forward", "to_qkv"),
@@ -615,6 +652,8 @@ def _b0_arm(L, blk):
                     pass
     L["fwd"]["b0steps"] = facts
     L["b0roles"] = roles
+    if WREAD:
+        _guard(L, "block00.w", lambda: _b0_weights(L, parts))
     saved = {}
     for fname in ("exp_ring_joint_scaled_dot_product_attention", "ring_joint_scaled_dot_product_attention",
                   "scaled_dot_product_attention"):
