@@ -729,7 +729,8 @@ def test_float_reduce_specials(request, mathop, pool_type, edge_class, formats):
     fold returns a zero. Every lane is compared exactly, so a wrong finite lane fails too. Cells
     where Quasar departs from the golden are xfailed; see _QUASAR_SPECIALS_DIVERGENCES.
 
-    dest_acc follows the format, the one legal unpack-to-dest width, and both cells carry specials.
+    dest_acc follows the format (a 32-bit Dest for Float32, a 16-bit Dest for Float16_b); both formats
+    reach Dest through SrcA (see get_reduce_variant), and both cells carry specials.
     """
     divergence = _QUASAR_SPECIALS_DIVERGENCES.get(
         (formats.input_format, pool_type, edge_class)
