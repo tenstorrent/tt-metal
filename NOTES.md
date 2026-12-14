@@ -43,3 +43,19 @@ Next steps, in order:
    (only if my commit is the tip of origin/ltx-rt) and `ttp note 'SERVE line: <old> -> <new> at <HH:MM> PST'`.
    A hash differs: no push; `ttp note 'DIFF flash 4-step dense guard: <what>'`.
 5. result.json (message for the chat, self_check, conclusion line, cells, gap line, no_push naming the landed commit).
+
+## State at 19:50 PST 12-13 (after the device job)
+
+- Device job t1823g1-034423 on yyz2-c21u08: rc 0, 132 s on the device, `COMPARE EQUAL`.
+  - key 4 alone under the worker's sparse 2-4, no dense key: frames and audio equal the 4-step dense record
+    (fdf46a3ce7ed / a34c716221f1), dense set [T,T,T,T], 9.738 s at load 22.9 (record 9.79 s at load 38.2).
+  - 6 forwards, same worker env: frames and audio equal its twin (2f6c61037810 / 41bef797424c),
+    dense set [T,F,F,F,T,T], 11.607 s at load 23.4 (record 11.536 s at load 24.5).
+  - Results: /home/smarton/fasth3/data/flash-4dense-guard/ (compare.json, chain/chain.log, out/t1823-served/).
+  - Box hours row added (132 s). Box folder ledger entry #10164.
+- Checks passed on ec4e4c36866e ($TTP_RUN_DIR/checks.log). Ponytail review: pass ($TTP_RUN_DIR/ponytail.json).
+- Next, in this order: land branch at ec4e4c36866e -> `ttp push --detach`; `ttp note 'landed: ...'`; note to
+  sulphur (commit, key 4 alone is dense, its two keys stay harmless, the seconds, serve line, tests commit
+  38482fb60f57, the +31.6 s upper bound and the ask for its own seconds); `ttp note 'SENT ...'`; serve line 1 of
+  /home/smarton/fasth3/private/serve/LTX-RT-SERVE.txt (only if my commit is the tip); `ttp note 'SERVE line: ...'`;
+  `tp-commit --check`; result.json.
