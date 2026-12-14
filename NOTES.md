@@ -935,3 +935,23 @@ device timeout): stop, send nothing more, write what the Inspector shows, never 
   line 1 by rename, the replies (7879e336769ab439, aeee52ee9f426306), one 18-clip line job on the landed head with
   the new build, the receipt for o932; then the Flash rows and the packet; then the second commit (`tmp/land2`,
   Flash split stays off until its row passes). A job that hung: stop, send nothing more, never reset the box.
+
+## State at 12:40 PST (run 7495, after the notes of 12:30 PST)
+
+- Fix chain t1891-fix6: f2 was sent at about 12:33 PST (broker job 320) once task 1908's job 319 ended; then f2b, w8, w8b,
+  f4, f5. Flash chain t1891-flash5 waits for `CHAINFIX done`.
+- `tmp/land2` is rebased onto 6bcc62170da2: new head 027d73290431 (the 4x8 preset's split on again; a DRAFT message:
+  the device rows and the Flash line are still to fill in; Flash split stays off until its row passes).
+- The box's proof tree `t1891/tree-07f7fdc43340` was checked against the land head: 643 `models/tt_dit/**/*.py` files,
+  each sha256-equal to 6bcc62170da2's; only the new CPU test file is not on the box. So the device rows are for the land
+  head's Python on build a29b7b89691c (the C++ before 91b739f8f40b's MeshDevice close change).
+- The build of key 91b739f8f40b (the land head's key) runs on blx04 (`t1891-build91`), and `t1891-stage91`
+  (`tt-project/t1891/stagebuild1891.sh 91b739f8f40b`) copies it to the box when it is finished (last line `STAGED build-91b739f8f40b`).
+- `tt-project/t1891/chainpost.sh <landed commit> 91b739f8f40b <git dir>` is the job on the landed head: it stages
+  `t1891/tree-<sha12>` on the box (hard-link copy of the proof tree + `git archive` of models/tt_dit, lists compared),
+  then p0 (kernel cache job, split off, one clip), then p1 (the 18 clips, split on by key, line fabric set).
+  `chainh.sh` takes the build from `CHAINH_BUILD` now (default as before). Launch after the landing:
+  `ttp detach t1891-post --idle-ok "waits on the yyz2-d30u08 broker" -- bash tt-project/t1891/chainpost.sh <sha> 91b739f8f40b $PWD/tmp/land`
+- Checks on 6bcc62170da2 (`t1891-checks2`) still wait at blx04's load gate (1-min load 40-56, ceiling 24).
+- Next step: unchanged from the 12:30 PST section (read the rows with `sum1891.py f3c f2 f2b f4 f5 w1b` once the chain's
+  rc file is there; ROWS note; tell-first note; push; landed note; chainpost; serve file; receipt; Flash packet; second commit).

@@ -4,7 +4,7 @@
 set -u
 K=/home/smarton/fasth3/tt-metal/tt-project/harness/templates/broker-box/send.sh
 L=/mnt/raid/smarton/fasth3-d30u08
-B=$L/build-a29b7b89691c
+B=${CHAINH_BUILD:-$L/build-a29b7b89691c}
 TAG=$1 TREE=$2 SHA=$3 ARM=$4 TRIES=$5 TITLE=$6; shift 6
 BROKER_BOX_QUIET=${CHAINH_QUIET:-1} "$K" run yyz2-d30u08 1891 "$TAG" 570 "$TITLE" -- \
   env "$@" bash $L/t1891/bin/job1891.sh "$TREE" "$SHA" $B "$ARM" "$TRIES"
