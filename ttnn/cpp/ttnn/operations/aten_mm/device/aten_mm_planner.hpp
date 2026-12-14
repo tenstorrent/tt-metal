@@ -70,6 +70,7 @@ struct PlanInputs {
     bool transpose_a = false;
     bool transpose_b = false;
     bool has_bias = false;
+    bool has_residual = false;  // the epilogue adds a residual (the K-streamed B ring stays on the reader)
     uint32_t tile_a = 0;
     uint32_t tile_b = 0;
     uint32_t tile_out = 0;
