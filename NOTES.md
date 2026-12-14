@@ -230,3 +230,22 @@ rc: /home/smarton/fasth3/tt-metal/tt-project/state/runs/7154/dec1812l2.rc
 retry_when: /home/smarton/fasth3/tt-metal/tt-project/harness/bin/ttp detach --check /home/smarton/fasth3/tt-metal/tt-project/state/runs/7154/dec1812l2.rc
 Next: the same steps 1-3 as above with out/l2 (fetch to /home/smarton/fasth3/data/decode-bundle/l2/). If l2 also stops
 before its last row (rc 7), judge the rows it has: the keep rows (fresh/miss/hit) come first in the plan.
+
+## 20:02 PST 12-13 (run 7154): l2 passed, landed, notes sent; only the hand-off is left
+
+l2 (LightX2V first+last, exact head 232250cdd29c, yyz2-d35u02, 19:47:51-19:51 PST, 180 s, rc 0, load1 4.3-5.9):
+- `l-fl-fresh` (key=0) wall 12.488 enc 0.401 kf 0.159 den 10.429 vae 1.390; `l-fl-miss` 12.209 enc 0.017 kf 0.164;
+  `l-fl-hit` 12.049 enc 0.018 kf 0.005 den 10.509 vae 1.385; `l-fl-hit-2` 12.135 kf 0.006; frames sha 738d98ff0329…
+  on cold, fresh (key off), miss, hit, hit-2; `l-fl-hit-newprompt` 12.381 enc 0.345 kf 0.005.
+- exports base-a = head-a: file 6cad90b9c226…, 5,323,695 bytes; decodes 6 of 6 equal (1.3700 / 1.3668 s).
+- reconcile: `l-fl-hit` step ends [2.776, 5.379, 7.985, 10.592] (2.60 s a forward), sections 11.974 of 12.049, residue 0.075.
+- results: /home/smarton/fasth3/data/decode-bundle/l2/ (results.jsonl sha256 60b7421e8dd5…). Box time 180 s recorded.
+
+Landed: 232250cdd29cbf23905d86a26fb348bb2b500962 on origin/ltx-rt, about 19:53 PST (my own `ttp push`; marker
+tt-project/state/pushes/t1812-20261214-035125-3736772.json). `landed:` note sent. Gap row: `fasth3-gap-row beyond-list
+0.158 232250cdd29c… 1812` (the keep has no row of its own).
+New tests on base 29a2f8f5d5cc: 3 failed (AttributeError `_KEYFRAME_REUSE_ENV`). Ponytail lane on the final diff: pass, no block.
+Note to sulphur: 8264b251454679ab (20:00 PST; nothing to set on its side). `SENT decode bundle:` and `ROWS decode bundle:` notes sent.
+
+Next (only this): `tp-commit --check`, then write $TTP_RUN_DIR/result.json: status done, `no_push` naming 232250cdd29c,
+follow-up for the kernel-level fold of small decode ops (estimate 0.03-0.10 s) and the picture-prep keep (about 0.06 s).
