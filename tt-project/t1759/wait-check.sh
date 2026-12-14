@@ -7,7 +7,7 @@
 AFTER="--after e4a5316811038be3 --after 642319252cb3a092 --after 0a2999830b360b92"
 T0=1797203040     # the serving project's note 19850624f2ff5b9a, 15:03 PST 12-13 (the newest one read)
 LATE=1797222600   # 20:30 PST 12-13 (its driver starts no leg after 20:00 PST)
-READ=""           # sets already read, for rows-check.py: "<box>:<tag>=<N>" (tag lx or em) and "end"
+READ="blx04:lx=3"         # sets already read, for rows-check.py: "<box>:<tag>=<N>" (tag lx or em) and "end"
 RUN=33364
 HERE=$(dirname "$0")
 ttp ack-wait probe --from sulphur --hash 47c67a735ecb116d $AFTER --peer-task 10640 --peer-task 10744 >/dev/null 2>&1

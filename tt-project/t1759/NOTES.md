@@ -249,3 +249,29 @@ PST 12-13.
      gets `end` too, or the task is done).
    result.json `message`: one chat line (no AI tag): does the 1.0 s line hold on a served worker,
    first-after-load and warm apart, naming b81e9c0ca24f (or the tree and release the rows name) and the box.
+
+## Run 7153 (19:11-19:25 PST 12-13): first read, set blx04:lx (3 ok voice rows)
+
+Woken by wait-check.sh: "blx04:lx has 3 ok voice rows (0 read) beside 3 plain". Read only; no job, no note sent.
+- Rows read: `runs/33364/vr/rows.jsonl` (282 lines, 10 clip rows), `vr2.log`, rollout records
+  `~/.local/state/sulphur-rollout/t10872-blx04-20261214T011950Z/rollout.log` (release b07b9574d5e4 at 18:07 PST,
+  H3 tree 54bc1bd94258, no tree change) and `t10905-blx04-20261214T031111Z` (a new rollout holds blx04 since
+  19:11 PST).
+- Written: STAGE-TABLE-1707.md, new block '#### State 19:15 PST 12-13' at the end of section 'Served rows', and
+  'State 19:15 PST 12-13' lines in four served-worker bullets of 'Not known'.
+- Result (LightX2V, blx04's serving worker, OLD tree 54bc1bd94258, no cuts, no keep_audio_encoder): first voice
+  job after the twin's load `gen_s` 37.4 s (load 143.2 s, kernel cache cold) and 36.1 s (second load 161.1 s,
+  kernel cache warm; lx-male-rep-s42 fell after a reload) against 15.0 / 15.1 s warm: +21.0 to +22.4 s, the
+  1.0 s line misses. Warm voice against plain first+last (12.3-12.7, mean 12.5): +2.5 / +2.6 s, the 0.5 s line
+  misses. Not a warmed 79872 path. Code read (release b07b9574d5e4, ltx_server/worker.py): the padded-length warm
+  fix (ec4f141e5, its task 10755) and an audio-ref first+last warm clip (`h3_audio_ref_warm_references`) are in
+  the release, so the warm either did not run on these job-started loads or does not cover the first job; its
+  worker's `PERF|load|h3_shape_warm ... audio_ref=` line would say (not in the rows).
+- Open: seeds 43, 44 (lx), the whole em block, a clean repeated-voice row; no row on a tree with the cuts
+  (driver takes no f201 leg); keep_audio_encoder not confirmed; woman scene not in the driver.
+- wait-check.sh: READ="blx04:lx=3". It fires on 3 more ok voice rows of a set, on the driver's end, or at
+  20:30 PST (LATE).
+Next step on wake: read the new rows (or the driver's end state: `ttp task sulphur show 10744`, `vr2.log` tail),
+add them as a dated block after 'State 19:15 PST 12-13' in the table. If the driver has ended: READ gets `end`,
+hand off `done` with one chat line on what the later rows add, and a `continue:` follow-up that waits for a
+served row on a tree with the cuts (f201 on b81e9c0ca24f, or a box moved to it); no ask to the serving project.
