@@ -24,7 +24,7 @@ counterparts of `test_k3_prefill_multiuser.py`, with the index cache compared be
   four chunks per forward; the handoff rank 0 sends for a forward with an empty tail is compared too. No indexer
   indices cross the boundary.
 * test_k31_packed_traced_media_matches_eager: the traced-against-eager check with images spliced on the first rank
-  (TracedMediaSplice, stub image rows): images inside a chunk, across a chunk boundary inside one forward and across
+  (KimiMediaSplice, stub image rows): images inside a chunk, across a chunk boundary inside one forward and across
   two forwards (the second resumes mid-image), in a partial chunk, filling a whole chunk, and text-only forwards in
   between. Traced media must leave the caches and carries eager media leaves, bit for bit, and differ from a text-only
   eager run of the same tokens (the image rows reached the model).
@@ -45,6 +45,7 @@ from loguru import logger
 
 import ttnn
 from models.demos.common.prefill.media.stub_keys import stub_media_key
+from models.demos.common.prefill.media.stub_reader import StubEmbeddingReader
 from models.demos.common.prefill.prefill_chunk import (
     INVALID_SLOT,
     MediaRef,
@@ -71,7 +72,6 @@ from models.demos.deepseek_v3_d_p.tests.kimi_k3.synthetic import (
 )
 from models.demos.deepseek_v3_d_p.tests.kimi_k3.test_k3_prefill_multiuser import _PlainK3Runtime, _read_d2h_records
 from models.demos.deepseek_v3_d_p.tt.kda.state_adapter import deallocate_state
-from models.demos.deepseek_v3_d_p.tt.kimi_k3.media_stub_reader import StubEmbeddingReader
 from models.demos.deepseek_v3_d_p.tt.kimi_k3.residual import PlainResidualStream
 from models.demos.deepseek_v3_d_p.tt.kimi_k3.runtime import TtKimiK3Runtime
 from models.demos.deepseek_v3_d_p.tt.moe.init_helpers import mesh_shard_dims
@@ -83,6 +83,7 @@ from models.demos.deepseek_v3_d_p.tt.tt_ccl import per_axis_topology
 from models.demos.deepseek_v3_d_p.tt.tt_prefill_runtime import TtPrefillRuntimeConfig
 from models.demos.deepseek_v3_d_p.utils.kv_cache_utils import MlaKvCacheFormat
 from models.demos.deepseek_v3_d_p.utils.test_utils import gather_cache_natural
+from models.experimental.kimi_k3_moonvit_v2.service import format as media_format
 from tt_py_test_utils_common.utils_for_testing import comp_pcc
 
 # Layers 0-7: KDA 0-2 and 4-6, DSA 3 and 7 (two DSA layers, so the index cache has two layer slots per user).
@@ -561,7 +562,7 @@ def _count_moe_picks(monkeypatch):
         block = self._block(int(x.shape[-2]) * sp, forward_chunks if forward_chunks is not None else len(chunks))
         assert block.splits == 1, f"layer {self.layer_idx}: the MoE block ran as {block.splits} splits"
         epc = self.dims.num_experts // chips
-        # Device i holds the block's chip order[i] (transposed on the 4x4 stage, SP on axis 1), experts
+        # Device i holds the block's chip order[i] (the identity with SP on axis 0), experts
         # [order[i] * epc, (order[i] + 1) * epc).
         order = to_mesh_order(list(range(chips)), self.mesh.shape, self.options.sp_axis)
         total = 0
@@ -628,16 +629,16 @@ def _traced_matches_eager(mesh_device, device_params, schedule, num_layers, mode
     splits), and each eager forward's MoE calls must count exactly its real rows' picks (real rows x
     NUM_EXPERTS_PER_TOKEN): a routed pad or empty-position row, or a dropped real row, changes the total.
 
-    ``images`` (`_schedule4_images`): splice stub image rows on the first rank, traced (TracedMediaSplice, staged
-    before each replay) and eager (KimiMediaSplice) alike, then also run the eager forwards text-only into slots
-    8..11: each user with an image must hold KV that differs from its text-only run."""
+    ``images`` (`_schedule4_images`): splice stub image rows on the first rank, traced (staged before each replay)
+    and eager alike (KimiMediaSplice), then also run the eager forwards text-only into slots 8..11: each user with
+    an image must hold KV that differs from its text-only run."""
     real_moe = model_cfg is not DENSE_FFN_CONFIG
     media = images is not None
     lengths, forwards = schedule(mesh_device)
     forward_chunks = len(forwards[0])
     num_users = len(lengths)
     num_slots = (3 if media else 2) * num_users
-    reader = StubEmbeddingReader(hf_config().hidden_size) if media else None
+    reader = StubEmbeddingReader(media_format, hf_config().hidden_size) if media else None
 
     def refs_of(chunks, user_of):
         return {"media_refs": _media_refs(chunks, images, user_of)} if media else {}

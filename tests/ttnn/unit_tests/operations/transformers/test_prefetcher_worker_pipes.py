@@ -133,10 +133,10 @@ def _make_pipes(device, layout, ring_size, mapping=None, receiver_domain=None):
     return space, space.create_pipes(mapping)
 
 
-def _ring_size(entry_sizes):
+def _ring_size(device, entry_sizes):
     """Two and a half of the largest entry: the matmul needs two resident K-blocks, and the half block
     makes the ring a non-multiple of every entry size, so each wrap skips a gap."""
-    return round_up(5 * max(entry_sizes) // 2, ttnn.get_l1_alignment())
+    return round_up(5 * max(entry_sizes) // 2, ttnn.get_l1_alignment(device))
 
 
 def _make_weights(device, layout, tensor_kinds, num_layers, seed=0):
@@ -204,7 +204,7 @@ def test_worker_pipes_completion(device, num_tensors, num_layers):
     layout = _Layout(device, recv_per_reader=2)
     tensor_kinds = _TWO_TENSORS[:num_tensors]
     entry_sizes = [layout.entry_size(dtype, per_core_n) for dtype, per_core_n in tensor_kinds]
-    _space, pipes = _make_pipes(device, layout, _ring_size(entry_sizes))
+    _space, pipes = _make_pipes(device, layout, _ring_size(device, entry_sizes))
     _pt, tt_weights, tt_addrs = _make_weights(device, layout, tensor_kinds, num_layers)
 
     with _prefetcher_sub_devices(device, layout) as worker_sub_device_id:
@@ -279,7 +279,7 @@ def _check_matmuls(device, layout, num_layers, enable_performance_mode, recarve=
     its cache hits must rebind the programs to the replacements as well.
     """
     entry_sizes = [layout.entry_size(dtype, per_core_n) for dtype, per_core_n in _TWO_TENSORS]
-    space, pipes = _make_pipes(device, layout, _ring_size(entry_sizes))
+    space, pipes = _make_pipes(device, layout, _ring_size(device, entry_sizes))
     runs = [_make_weights(device, layout, _TWO_TENSORS, num_layers, seed=run) for run in range(2)]
 
     M = ttnn.TILE_SIZE
@@ -361,7 +361,7 @@ def test_worker_pipes_gather_in0_matmul_senders_inside_ring(device):
     num_layers = 2
     dtype, per_core_n = _TWO_TENSORS[0]
     ring_size = round_up(
-        (2 * layout.num_blocks + 3) * layout.entry_size(dtype, per_core_n) // 2, ttnn.get_l1_alignment()
+        (2 * layout.num_blocks + 3) * layout.entry_size(dtype, per_core_n) // 2, ttnn.get_l1_alignment(device)
     )
     _space, pipes = _make_pipes(device, layout, ring_size)
     pt_weights, tt_weights, tt_addrs = _make_weights(device, layout, [(dtype, per_core_n)], num_layers)
@@ -495,7 +495,7 @@ def test_worker_pipes_rejects_too_few_pipes(device, expect_error):
 
 def test_worker_pipes_rejects_block_larger_than_ring(device, expect_error):
     layout, tensors, _ring, entry_size = _rejection_setup(device)
-    _space, pipes = _make_pipes(device, layout, entry_size - ttnn.get_l1_alignment())
+    _space, pipes = _make_pipes(device, layout, entry_size - ttnn.get_l1_alignment(device))
     with expect_error(RuntimeError, "but the pipes' ring is only"):
         ttnn.dram_prefetcher(tensors, 1, prefetcher_pipes=pipes)
 
@@ -532,6 +532,6 @@ def test_worker_pipes_rejects_partial_tile_split(device, expect_error):
     weight = make_krow_major_weight(
         device, torch.randn(1, 1, K, layout.num_banks * shard_width), layout.num_banks, ttnn.bfloat16
     )
-    _space, pipes = _make_pipes(device, layout, _ring_size([layout.entry_size(ttnn.bfloat16, 2)]))
+    _space, pipes = _make_pipes(device, layout, _ring_size(device, [layout.entry_size(ttnn.bfloat16, 2)]))
     with expect_error(RuntimeError, "does not split evenly over the 2 receiver cores per sender"):
         ttnn.dram_prefetcher([weight, _make_addrs(device, [weight], layout.sender_cores)], 1, prefetcher_pipes=pipes)

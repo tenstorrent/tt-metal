@@ -53,9 +53,9 @@ int main() {
             ComputeConfig{.defines = defines});
         workload.add_program(distributed::MeshCoordinateRange(mesh_device->shape()), std::move(program));
         for (int i = 0; i < LAUNCHES; i++) {
-            distributed::EnqueueMeshWorkload(mesh_device->mesh_command_queue(), workload, false);
+            distributed::EnqueueMeshWorkload(mesh_device->mesh_command_queue(0), workload, false);
         }
-        distributed::Finish(mesh_device->mesh_command_queue());
+        distributed::Finish(mesh_device->mesh_command_queue(0));
         ReadMeshDeviceProfilerResults(*mesh_device);
         pass &= mesh_device->close();
     } catch (const std::exception& e) {

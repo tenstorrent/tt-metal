@@ -207,18 +207,18 @@ Before running in distributed mode, set the `TT_MESH_GRAPH_DESC_PATH`
 environment variable to point to the MGD file that matches your hardware:
 
 ```bash
-export TT_MESH_GRAPH_DESC_PATH="$TT_METAL_HOME/tests/tt_metal/tt_fabric/custom_mesh_descriptors/t3k_1x8_mesh_graph_descriptor.textproto"
+export TT_MESH_GRAPH_DESC_PATH="$TT_METAL_HOME/tt-train/configs/mgd/bh_1_8_line_line.textproto"
 ```
 
 Common MGD files (relative to `$TT_METAL_HOME`):
 
 | Topology | MGD file |
 |----------|----------|
-| T3K 1×8 | `tests/tt_metal/tt_fabric/custom_mesh_descriptors/t3k_1x8_mesh_graph_descriptor.textproto` |
-| Galaxy 1×32 | `tests/tt_metal/tt_fabric/custom_mesh_descriptors/galaxy_1x32_mesh_graph_descriptor.textproto` |
+| LoudBox 1×8 | `tt-train/configs/mgd/bh_1_8_line_line.textproto` |
+| Galaxy 4×8 | `tt-train/configs/mgd/bh_galaxy_4_8_ring_ring.textproto` |
 
-If `TT_MESH_GRAPH_DESC_PATH` is **not** set, `enable_fabric` will attempt
-automatic selection for 8 or 32 devices, but this may not match your hardware.
+If `TT_MESH_GRAPH_DESC_PATH` is **not** set, tt-metal discovers the topology
+itself and builds a plain 2D mesh, without torus links or submeshes.
 The script prints a large warning in this case.
 
 > **Warning:** An incorrect or mismatched `TT_MESH_GRAPH_DESC_PATH` does not

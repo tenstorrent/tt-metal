@@ -87,12 +87,9 @@ jobs:
             ephemeral-storage: 4Gi
     env:
       # The owners check is left out: it needs a GitHub token.
-      - name: CHECKS
-        value: files,duppatterns,syntax
-      - name: EXPERIMENTAL_CHECKS
-        value: avoid-shadowing
-      - name: REPOSITORY_PATH
-        value: .
+      CHECKS: files,duppatterns,syntax
+      EXPERIMENTAL_CHECKS: avoid-shadowing
+      REPOSITORY_PATH: .
     steps:
       - id: validate
         kind: shell
@@ -127,10 +124,8 @@ jobs:
             memory: 16Gi
             ephemeral-storage: 40Gi
     env:
-      - name: ARCH_NAME
-        value: wormhole_b0
-      - name: CMAKE_GENERATOR
-        value: Ninja
+      ARCH_NAME: wormhole_b0
+      CMAKE_GENERATOR: Ninja
     steps:
       - id: configure
         kind: shell

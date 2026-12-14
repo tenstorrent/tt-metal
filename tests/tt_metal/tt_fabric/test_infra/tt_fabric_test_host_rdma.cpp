@@ -10,12 +10,12 @@
 #include <fmt/format.h>
 #include <tt-logger/tt-logger.hpp>
 #include <tt_stl/assert.hpp>
-#include <tt-metalium/experimental/fabric/control_plane.hpp>
 #include <tt-metalium/mesh/multihost/distributed_context.hpp>
 
 #include "impl/context/metal_context.hpp"
 #include "kernels/tt_fabric_test_pattern.hpp"
 #include "llrt/hal.hpp"
+#include "tt_metal/fabric/control_plane.hpp"
 #include "tt_metal/fabric/erisc_datamover_builder.hpp"
 #include "tt_metal/fabric/fabric_builder_context.hpp"
 #include "tt_metal/fabric/fabric_context.hpp"

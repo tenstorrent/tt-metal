@@ -207,3 +207,35 @@ constexpr std::uint32_t nop_insn_for_unused_unpacker_engine()
     constexpr auto unpacr_engine = UNP_SEL == p_unpacr::UNP_A ? p_unpacr::UNP_B : p_unpacr::UNP_A;
     return TT_OP_UNPACR_NOP(unpacr_engine, 1 /*Set_Dvalid*/, 0 /*Stall_Cntrl*/, 0 /*Bank_Clr_Ctrl*/, p_unpacr::UNP_CLRSRC_ZERO, p_unpacr::UNP_CLRSRC);
 }
+
+/**
+ * @brief Returns an instruction that retags SrcB before a 32-bit Dest copy clears it.
+ *
+ * Src banks keep the format of their last write, and CLRSRC/ZEROSRC only zero the data. If SrcB was last written
+ * packed (e.g. MxFp4_2x_B from a 2x matmul), non-matmul ops like ELWADD decode the cleared bank as packed and read
+ * non-zero values. The implied format from the clear, the ALU formats and a separate CLEARDVALID don't help (TEN-4935).
+ * A one-row unpack (no dvalid, no index bump) resets the tag to unpacker 1's output format, then the clear zeroes the
+ * row. SrcA is fine without this, only matmul uses its packed path. Cost: one extra row unpack per tile on the idle
+ * unpacker 1, 32-bit Dest only.
+ *
+ * Also points unpacker 1's tile counters at tile 0 of buf_desc_id. Unary and tilize unpacks only set UNP_SEL's
+ * counters and the retag never bumps them, so the read stays inside this op's buffer.
+ *
+ * @param buf_desc_id: buffer descriptor the op unpacks from
+ * @note SrcA unpacks only (UNP_SEL == p_unpacr::UNP_A). Issue right before the SrcB clear
+ * (@ref nop_insn_for_unused_unpacker_engine), once per tile.
+ */
+inline std::uint32_t retag_insn_for_cleared_srcb(const std::uint32_t buf_desc_id)
+{
+    TTI_SET_SRC_TILE_FACE_ROW_IDX(p_set_inc_sel::TILE_SEL, p_unpacr::UNP_B, 0 /*Value*/);
+    TTI_SET_DST_TILE_FACE_ROW_IDX(p_set_inc_sel::TILE_SEL, p_unpacr::UNP_B, 0 /*Value*/);
+    return TT_OP_UNPACR1_ROW(
+        0 /*Dst_Row_Idx*/,
+        0 /*Src_Row_Idx*/,
+        0 /*Dst_Face_Idx*/,
+        0 /*Src_Face_Idx*/,
+        0 /*Dst_Tile_Offset_Idx_Inc*/,
+        0 /*Src_Tile_Offset_Idx_Inc*/,
+        buf_desc_id,
+        0 /*SetDatValid*/);
+}
