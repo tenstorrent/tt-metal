@@ -49,7 +49,7 @@ def marker(name):
     return os.path.join(DATA, "sent." + name)
 
 
-SETUP = ("The clips were rendered before the clip set-up dependence on ltx-rt was found (FastH3 task 1908, open): "
+SETUP = ("The clips were rendered before the clip set-up dependence on ltx-rt was found (FastH3 task #1908, open): "
          "the same request can give two different clips, depending on what the process did before its first forward. "
          "Where an arm and its twin came from processes with different set-ups, part of their difference is that "
          "fault's and not the arm's; these rows cannot tell the two apart.")
@@ -233,7 +233,7 @@ def main():
         "Case A-fl: %s. Case B-fl: %s. For scale in case B-fl, %s. imaging_quality is not on the protocol's list. "
         "Both cases went to ltx-rt-mac as answers to its note; it decides, we give no verdict. Rows with the arm and "
         "dense values: last section of %s.\n\n"
-        "**Flash first + last with a voice (task 1870's clips).** Voice arm minus its twin without a voice:\n\n%s\n\n"
+        "**Flash first + last with a voice (task #1870's clips).** Voice arm minus its twin without a voice:\n\n%s\n\n"
         "Arm and twin values: %s.\n\n"
         "**Scoring route.** yyz2-d26u08 is the scoring host: its parity clip gave the same three fast dimensions as "
         "blx04 (difference 0.0), and `fasth3-score-bean up` now gives up on a locked host after a bounded wait "
