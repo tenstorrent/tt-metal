@@ -12,7 +12,9 @@ directories from live models (:func:`export`) or offline from DCP checkpoints (:
 from ._spec import (
     BlockTransform,
     ConfigPatcher,
+    HfLayoutProvider,
     HfSpec,
+    HfSpecProvider,
     HfTensor,
     HfTensors,
     check_canonical_shape,
@@ -23,8 +25,6 @@ from ._writer import (
     HF_CONFIG_FILES,
     WEIGHTS_INDEX_NAME,
     WEIGHTS_NAME,
-    HfLayoutProvider,
-    HfSpecProvider,
     export,
     export_from_checkpoint,
     write,

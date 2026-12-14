@@ -12,8 +12,9 @@ the model's config, so it serves both live models and offline DCP checkpoints.
 
 from __future__ import annotations
 
+import operator
 from dataclasses import dataclass
-from typing import Any, Callable, Mapping, Sequence
+from typing import Any, Callable, Iterable, Mapping, Protocol, Sequence
 
 import numpy as np
 
@@ -32,7 +33,16 @@ class HfTensor:
     shape: tuple[int, ...]  # its HF shape: 1-D for norm weights and biases, [out, in] otherwise
 
     def __post_init__(self) -> None:
-        shape = tuple(int(dim) for dim in self.shape)
+        if not isinstance(self.name, str):
+            raise TypeError(f"HfTensor.name must be str, got {type(self.name).__name__}")
+        if not self.name:
+            raise ValueError("HfTensor.name must be non-empty")
+        dims: list[int] = []
+        for dim in self.shape:
+            if isinstance(dim, bool):
+                raise TypeError(f"{self.name}: HF tensor shape dims must be int, not bool")
+            dims.append(operator.index(dim))
+        shape = tuple(dims)
         object.__setattr__(self, "shape", shape)
         if len(shape) not in (1, 2):
             raise ValueError(f"{self.name}: expected a 1-D or 2-D HF tensor shape, got {shape}")
@@ -104,16 +114,108 @@ class HfSpec:
             raise TypeError(
                 f"HfSpec.layout must be a mapping of parameter names to HfTensors, got {type(self.layout).__name__}"
             )
+        if not self.layout:
+            raise ValueError("HfSpec.layout must map at least one parameter")
+        seen_hf_names: set[str] = set()
         for key, value in self.layout.items():
             if not isinstance(key, str) or not isinstance(value, HfTensors):
                 raise TypeError(
                     "HfSpec.layout must map str parameter names to HfTensors, "
                     f"got ({type(key).__name__}, {type(value).__name__})"
                 )
+            for tensor in value.tensors:
+                if tensor.name in seen_hf_names:
+                    raise ValueError(f"duplicate HF tensor name in HfSpec.layout: {tensor.name}")
+                seen_hf_names.add(tensor.name)
         if self.patch_hf_config is not None and not callable(self.patch_hf_config):
             raise TypeError(
                 f"HfSpec.patch_hf_config must be callable or None, got {type(self.patch_hf_config).__name__}"
             )
+
+
+class HfSpecProvider(Protocol):
+    def hf_spec(self, parameter_names: Iterable[str] | None = None) -> HfSpec:
+        ...
+
+
+class HfLayoutProvider(Protocol):
+    def hf_layout(self, parameter_names: Iterable[str] | None = None) -> Mapping[str, HfTensors]:
+        ...
+
+
+def _resolve_config_patch(obj: Any) -> ConfigPatcher | None:
+    patch = getattr(obj, "patch_hf_config", None)
+    if callable(patch):
+        return patch
+    patch = getattr(getattr(obj, "config", None), "patch_hf_config", None)
+    return patch if callable(patch) else None
+
+
+def _coerce_spec(value: Any, *, source: str = "spec", fallback_patch_owner: Any = None) -> HfSpec:
+    """Coerce an ``HfSpec`` or plain layout mapping into an ``HfSpec``.
+
+    An explicit ``HfSpec`` is authoritative for ``patch_hf_config`` (even when ``None``); a plain layout mapping
+    inherits ``patch_hf_config`` from *fallback_patch_owner* if one exists.
+    """
+    if isinstance(value, HfSpec):
+        return value
+    if isinstance(value, Mapping):
+        patch = _resolve_config_patch(fallback_patch_owner) if fallback_patch_owner is not None else None
+        return HfSpec(layout=value, patch_hf_config=patch)
+    raise TypeError(
+        f"{source} must resolve to an HfSpec or a mapping of parameter names to HfTensors, got {type(value).__name__}"
+    )
+
+
+def check_spec_kind(model: Any, spec: Any) -> None:
+    """Fail fast on invalid *spec* or missing model protocol before touching device state."""
+    if spec is None:
+        if not (callable(getattr(model, "hf_spec", None)) or callable(getattr(model, "hf_layout", None))):
+            raise TypeError(f"{type(model).__name__} does not define hf_spec() or hf_layout(); pass spec explicitly")
+        return
+    if not (
+        isinstance(spec, (HfSpec, Mapping))
+        or callable(getattr(spec, "hf_spec", None))
+        or callable(getattr(spec, "hf_layout", None))
+        or callable(spec)
+    ):
+        raise TypeError(
+            "spec must be an HfSpec, a mapping, a callable, or provide hf_spec(parameter_names) / "
+            f"hf_layout(parameter_names); got {type(spec).__name__}"
+        )
+
+
+def resolve_spec(
+    spec: Any,
+    parameter_names: tuple[str, ...],
+    *,
+    fallback_patch_owner: Any = None,
+) -> HfSpec:
+    """Resolve an ``HfSpec``, provider (``hf_spec``/``hf_layout``), plain layout mapping, or callable into an
+    :class:`HfSpec`."""
+    if isinstance(spec, HfSpec):
+        return spec
+    if callable(spec_fn := getattr(spec, "hf_spec", None)):
+        result = spec_fn(parameter_names)
+        if not isinstance(result, HfSpec):
+            raise TypeError(f"{type(spec).__name__}.hf_spec() must return an HfSpec, got {type(result).__name__}")
+        return result
+    if callable(layout_fn := getattr(spec, "hf_layout", None)):
+        result = layout_fn(parameter_names)
+        if not isinstance(result, Mapping):
+            raise TypeError(
+                f"{type(spec).__name__}.hf_layout() must return a mapping of parameter names to HfTensors, "
+                f"got {type(result).__name__}"
+            )
+        return _coerce_spec(result, source=f"{type(spec).__name__}.hf_layout()", fallback_patch_owner=spec)
+    if isinstance(spec, Mapping):
+        return _coerce_spec(spec, source="spec", fallback_patch_owner=fallback_patch_owner)
+    if callable(spec):
+        return _coerce_spec(spec(parameter_names), source="spec", fallback_patch_owner=fallback_patch_owner)
+    raise TypeError(
+        "spec must be an HfSpec, a mapping, a callable, or provide hf_spec(parameter_names) / "
+        f"hf_layout(parameter_names); got {type(spec).__name__}"
+    )
 
 
 def check_canonical_shape(name: str, held: HfTensors, canonical_shape: Sequence[int]) -> None:

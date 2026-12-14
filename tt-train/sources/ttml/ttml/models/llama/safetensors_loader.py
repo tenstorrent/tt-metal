@@ -21,7 +21,7 @@ import ttml
 from ttml.common.utils import permute_proj_rows, resolve_padded_load_shape, unpermute_proj_rows
 
 if TYPE_CHECKING:
-    from ttml.distributed_checkpointing.formats.hf import BlockTransform, HfSpec, HfTensor, HfTensors
+    from ttml.distributed_checkpointing.formats.hf import BlockTransform, HfSpec, HfTensors
 
 from .. import WeightTyingType
 from . import Llama, LlamaConfig, compute_swiglu_intermediate_size
