@@ -122,3 +122,7 @@ def test_bounded_gather_is_read_from_this_models_full_layers(monkeypatch):
     assert not rt._full_layer_gather_buffer_bounded()  # a shared layer's smaller buffer does not count
     rt.model.layers.append(layer(4))
     assert rt._full_layer_gather_buffer_bounded()
+    # Kimi K3: the block's attention wraps the ttMLA (TtK3MlaAttention.mla)
+    kimi = SimpleNamespace(attention=SimpleNamespace(mla=layer(4).attention))
+    rt.model.layers = [layer(8), kimi]
+    assert rt._full_layer_gather_buffer_bounded()

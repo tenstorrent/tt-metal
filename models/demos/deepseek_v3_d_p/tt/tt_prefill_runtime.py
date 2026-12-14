@@ -1436,6 +1436,7 @@ class TtPrefillRuntime:
             return False
         for block in getattr(self.model, "layers", ()):
             mla = getattr(block, "mla", None) or getattr(block, "attention", None)  # (Kimi K3 blocks: attention)
+            mla = getattr(mla, "mla", mla)  # (Kimi K3's TtK3MlaAttention wraps the ttMLA)
             if getattr(mla, "_full_layers_from", None) is None:
                 continue
             if mla._sparse_kv_gather_buffer.shape[2] < mla._sparse_kv_gather_spec["seq_len"]:
