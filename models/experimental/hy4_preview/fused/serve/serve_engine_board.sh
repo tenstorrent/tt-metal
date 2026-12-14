@@ -13,11 +13,19 @@
 #   serve_engine_board.sh g50e_serve 18760 --engine-arg layers=78 --engine-arg max_positions=262144 \
 #       --engine-arg check_every=512 --set policy=ratio --set policy_k=4 --out $HY4_HOST_ROOT/hy4/serve_runs/<dir>
 #   kill -TERM <pid>          the loop finishes the pass it is in, ends its requests, closes the device and exits; the
-#                             lock is free when the process is gone. Never kill -9.
+#                             lock is free when the process is gone. While the expert files are built (below) it ends
+#                             that build and this script, before the lock is taken. Never kill -9.
 # Ready when /health answers 200 (nothing listens while the engine is built: 4 minutes at 6 layers, 18 at 78); a
 # waiter must also watch the pid (kill -0): a failed build ends the process.
 # The log is $HY4_HOST_ROOT/hy4/logs/<log-name>.log (appended).
 # Env: HY4_KTREE, HY4_KBUILD, HY4_LOCK_WAIT; tests only: HY4_LOGS, HY4_LOCK, HY4_QUIET_CMD.
+# The expert files of the model the --engine-arg arguments describe (prepare_on_start.py), under the roots the caller
+# exported (serve_r30.sh sets all three; a root not set is not looked at), are checked, and built where missing, BEFORE
+# the Galaxy lock is taken, as serve_vllm.sh does; BoardEngine.open only checks them again. The step assumes the
+# default engine (PrefillDecodeModel) and reads the options spelled exactly --engine-arg KEY=VALUE or
+# --engine-arg=KEY=VALUE.
+# HY4_PREPARE_EXPERTS=0: only checked (an error names what is missing); rebuild: also a layer of another container
+# stamp, in place; HY4_PREPARE_WORKERS (3), HY4_PREPARE_LAYER_TIMEOUT_S (1800), HY4_PREPARE_LOCK_TIMEOUT_S (7200).
 # HY4_SERVE_MOCK=1: the simulated 32-chip mesh (TT_METAL_MOCK_CLUSTER_DESC_PATH): no board, no lock; for a dry run of
 # a life's scripts. The engine has to be one that builds there (--engine-class / HY4_ENGINE_CLASS: PrefillDecodeModel
 # builds no prefill stack on the simulated mesh and takes its workbench from the caller).
@@ -33,7 +41,7 @@
 #   HY4_MLP2_PRE_TABLE      the pick counts behind HY4_MLP2_PRE (a file)
 : "${HY4_HOST_ROOT:?set HY4_HOST_ROOT to the directory that holds the work area of this host}"
 set -u
-[ $# -ge 1 ] || { sed -n '5,18p' "$0" | sed 's/^# \{0,1\}//'; exit 2; }
+[ $# -ge 1 ] || { sed -n '5,19p' "$0" | sed 's/^# \{0,1\}//'; exit 2; }
 name=$1; PORT=${2:-18760}
 shift $(( $# >= 2 ? 2 : 1 ))
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
@@ -61,6 +69,37 @@ if [ "$MOCK" = 1 ]; then
     LOCK="none (mock)"
 else
 unset TT_METAL_MOCK_CLUSTER_DESC_PATH
+
+# The prepared expert files, before the lock (a first start: about 30 minutes for 432 GB, with the board free for
+# others). In the background with a trap that passes a SIGTERM / SIGINT / SIGHUP on (bash runs no trap while a
+# FOREGROUND child runs): a SIGTERM ends the build (prepare_on_start ends its builders and releases its locks) and this
+# script.
+PREP=(--model-args '{}'); prev=
+for a in "$@"; do  # (the model's arguments: the server's --engine-arg KEY=VALUE, as it parses them)
+    case "$a" in --engine-arg=*) PREP+=("$a") ;; esac
+    [ "$prev" = --engine-arg ] && PREP+=(--engine-arg "$a")
+    prev=$a
+done
+echo "[serve] the expert files: checked, and built where missing (log $log)"
+prep_stop=0; prep=
+trap '[ $prep_stop = 1 ] || { prep_stop=1; [ -z "$prep" ] || kill -TERM "$prep" 2>/dev/null; }' TERM INT HUP
+python -m models.experimental.hy4_preview.fused.serve.prepare_on_start "${PREP[@]}" >> "$log" 2>&1 &
+prep=$!
+[ $prep_stop = 0 ] || kill -TERM "$prep" 2>/dev/null  # (a signal before its pid was known)
+wait "$prep"; prep_rc=$?
+while [ $prep_stop = 1 ] && kill -0 "$prep" 2>/dev/null; do wait "$prep"; prep_rc=$?; done
+trap - TERM INT HUP
+if [ $prep_stop = 1 ]; then
+    echo "==== $(date -u +%FT%TZ) serve_engine_board.sh: SIGTERM while the expert files were checked or built: the build is ended (status $prep_rc); nothing was started" >> "$log"
+    echo "[serve] stopped while the expert files were checked or built; nothing was started (exit 143)"
+    exit 143
+fi
+if [ $prep_rc != 0 ]; then
+    echo "[serve] the expert files are not ready; not starting (exit 2; the step's status $prep_rc):"
+    # (the step's error; the end of the log when it ended without one, e.g. no python on PATH)
+    grep "HY4_PREPARE error" -A8 "$log" 2>/dev/null | tail -9 | grep . || tail -5 "$log" 2>/dev/null
+    exit 2
+fi
 
 exec 9>"$LOCK"
 if ! flock -n 9; then

@@ -46,15 +46,18 @@ exactly the frames that are not current and copies out after every pass, so noth
 Rows. The class is front-packed and holds no per-request state: a decode row is the batch row, its conversation is
 its page-table row; ``slot_remap`` / ``empty_slots`` / ``release_request`` have nothing to move or free.
 
-Sampling. The model's own choice is argmax (ids). With ``keep_logits`` in the model's arguments the pass's logits can
-be read ([8, vocab] from DRAM, about 9 ms more a pass) and vLLM's host sampler serves temperature, top_p, penalties,
-logprobs. Without it (the default) the model has no logits, and two things follow:
+Sampling. The model's own choice is argmax (ids). By default ``initialize_vllm_model`` builds with ``keep_logits=True``
+so the pass's logits can be read ([8, vocab] from DRAM) on host-sampled steps and vLLM's host sampler serves
+temperature, top_p, penalties, and logprobs from real logits. When explicitly built with ``keep_logits=False``
+(requiring the ``vllm-tt-plugin-hy4`` fork for ``greedy_tokens_only`` admission, or explicit ``HY4_VLLM_ONE_HOT=1``),
+the model has no logits, and two things follow:
   the class DECLARES it (``model_capabilities["greedy_tokens_only"]``, from HY4_VLLM_MODEL_ARGS: the plugin reads the
-      class before the model exists), and the plugin refuses at admission, with a 400 for that request alone, what
-      needs the model's logits on the host: logprobs / top_logprobs, logprob_token_ids, structured output, logit_bias,
-      bad_words, allowed_token_ids, min_tokens, the penalties, n > 1 (the plugin's docs/MODEL_CAPABILITIES.md).
-      A request with a temperature, top_p, top_k, min_p or a seed is NOT refused: it is answered with the model's
-      greedy tokens, as the serving class (generator_vllm_board.py with the plugin's loop) answers it;
+      class before the model exists), and the fork's plugin refuses at admission, with a 400 for that request alone,
+      what needs the model's logits on the host: logprobs / top_logprobs, logprob_token_ids, structured output,
+      logit_bias, bad_words, allowed_token_ids, min_tokens, the penalties, n > 1 (the plugin's
+      docs/MODEL_CAPABILITIES.md). A request with a temperature, top_p, top_k, min_p or a seed is NOT refused: it is
+      answered with the model's greedy tokens, as the serving class (generator_vllm_board.py with the plugin's loop)
+      answers it;
   a step the plugin still samples on the host gets ONE-HOT logits of the model's argmax (1e4 on the token, -1e4 on
       the others): a PREFILL step with an intermediate chunk in it (the plugin samples it on the host for greedy
       requests too), and a prefill or DECODE step with a request of the kind above in it (a temperature with top-k
@@ -145,8 +148,70 @@ def mock_bench(mesh_device, layers: int, max_positions: int):
 
 def keeps_logits() -> bool:
     """Whether the launch builds its model with logits (``keep_logits`` in HY4_VLLM_MODEL_ARGS): what is known of it
-    before the model exists, when the plugin reads the class's capabilities."""
-    return bool(json.loads(os.environ.get(MODEL_ARGS_ENV, "{}")).get("keep_logits", False))
+    before the model exists, when the plugin reads the class's capabilities. Defaults to True so standard
+    vllm-tt-plugin launches (which have no ``greedy_tokens_only`` admission gate) serve real logprobs and
+    stochastic sampling instead of synthetic one-hot logits."""
+    return bool(json.loads(os.environ.get(MODEL_ARGS_ENV, "{}")).get("keep_logits", True))
+
+
+def _configured_prefill_grid() -> int:
+    """The configured prefill continuation grid from HY4_VLLM_MODEL_ARGS / HY4_PREFILL_* (default 4,096)."""
+    args = json.loads(os.environ.get(MODEL_ARGS_ENV, "{}"))
+    if args.get("prefill_grid") is not None:
+        return int(args["prefill_grid"])
+    short_raw = args.get("prefill_short")
+    prefill_long = args.get("prefill_long", True)
+    if short_raw is None:
+        env_short = os.environ.get("HY4_PREFILL_SHORT", "")
+        if env_short:
+            short_raw = env_short
+            prefill_long = os.environ.get("HY4_PREFILL_LONG", "1") != "0"
+    if not bool(prefill_long) and short_raw:
+        if isinstance(short_raw, str):
+            short = [int(v) for v in short_raw.split(",") if v and int(v)]
+        elif isinstance(short_raw, (list, tuple)):
+            short = [int(v) for v in short_raw if int(v)]
+        else:
+            short = [int(short_raw)]
+        if short:
+            return max(short)
+    return 4096
+
+
+def _hy4_fork_import_error() -> str | None:
+    """Return None if ``vllm_tt_plugin.hy4`` is available (without mutating ``sys.path``), else a reason string."""
+    import importlib.util
+    from pathlib import Path
+
+    spec = importlib.util.find_spec("vllm_tt_plugin")
+    here = [Path(p).parent for p in (spec.submodule_search_locations or [])] if spec is not None else []
+    for src in here:
+        if (src / "vllm_tt_plugin" / "hy4" / "scheduler.py").is_file():
+            return None
+    tree = Path(__file__).resolve().parents[5]
+    env = os.environ.get("HY4_PLUGIN")
+    candidates = ([Path(env) / "src"] if env else []) + [
+        tree.parent / "vllm-tt-plugin-hy4" / "src",
+        tree.parent.parent / "vllm-tt-plugin-hy4" / "src",
+    ]
+    for src in candidates:
+        if (src / "vllm_tt_plugin" / "hy4" / "scheduler.py").is_file():
+            if "vllm_tt_plugin" in __import__("sys").modules:
+                return f"vllm_tt_plugin is already imported from {here} without vllm_tt_plugin.hy4"
+            return None
+    return "package vllm_tt_plugin.hy4 (from tenstorrent/vllm-tt-plugin-hy4) was not found"
+
+
+def _wants_logprobs(sampling_params) -> bool:
+    """Whether ``sampling_params`` asks the model for sampled-token logprobs (e.g. ``logprobs=0``)."""
+    flags = getattr(sampling_params, "enable_log_probs", None)
+    if flags is None:
+        return False
+    if isinstance(flags, torch.Tensor):
+        return bool(flags.any().item())
+    if isinstance(flags, (list, tuple)):
+        return any(bool(v) for v in flags)
+    return bool(flags)
 
 
 class HostSamplingRefused(RuntimeError):
@@ -165,10 +230,9 @@ class HYV4EngineForCausalLM:
         "supports_device_penalties": False,
         "supports_device_logprobs": False,
         "supports_device_grammar": False,
-        # a model built without keep_logits has its argmax and no logits: the plugin refuses at admission what needs
-        # them on the host (logprobs, penalties, token filters, structured output, n > 1) and a temperature is
-        # answered greedily (the module docstring: Sampling). Read from the launch's model arguments when this
-        # module is imported; the built model is held against it (__init__)
+        # default keep_logits=True sets greedy_tokens_only=False so standard vllm-tt-plugin serves real logits; an
+        # explicit keep_logits=False in HY4_VLLM_MODEL_ARGS sets greedy_tokens_only=True for vllm-tt-plugin-hy4
+        # admission (verified against the built model in __init__)
         "greedy_tokens_only": not keeps_logits(),
         "supports_async_decode": False,  # every decode carries the host's tokens, positions and page table
         "output_tokens_per_step": 1,
@@ -198,6 +262,12 @@ class HYV4EngineForCausalLM:
             max_seq_len <= self.max_positions
         ), f"--max-model-len {max_seq_len}: a conversation holds {self.max_positions}"
         assert FRAME % self.grid == 0 and self.chunk <= FRAME
+        declared_grid = _configured_prefill_grid()
+        if declared_grid % self.grid != 0:
+            raise ValueError(
+                f"HY4_VLLM engine class: get_prefill_chunk_alignment() declared {declared_grid}, which is not a "
+                f"multiple of the built model's prefill_grid {self.grid}."
+            )
         self.max_batch_size, self.max_seq_len = int(max_batch_size), int(max_seq_len)
         self.supports_logits = bool(getattr(getattr(model, "dm", None), "supports_logits", False))
         self.model_capabilities = dict(type(self).model_capabilities)
@@ -222,6 +292,13 @@ class HYV4EngineForCausalLM:
         self.one_hot = os.environ.get(ONE_HOT_ENV, "1") != "0"  # (host-sampled decode steps without logits: greedy)
         # verify blocks: rows of the widest block (1: the model has no drafts)
         self.max_block = int(getattr(model, "max_block", 1))
+        if self.max_block > 1:
+            fork_err = _hy4_fork_import_error()
+            if fork_err is not None:
+                raise RuntimeError(
+                    f"HYV4EngineForCausalLM with draft_steps (max_block={self.max_block}) requires "
+                    f"vllm_tt_plugin.hy4 (absent in this plugin installation): {fork_err}"
+                )
         self._cap = (
             self.max_block - 1
         )  # drafts a conversation: the model's, cut to the launch's K at the first proposal
@@ -268,17 +345,37 @@ class HYV4EngineForCausalLM:
         frames = pool_frames_env()
         args.setdefault("max_positions", -(-int(max_seq_len) // FRAME) * FRAME)
         args.setdefault("pool_frames", frames)
+        args.setdefault("keep_logits", True)
+        fork_err = _hy4_fork_import_error()
+        # Absence of vllm_tt_plugin.hy4 stands in for absence of the fork's greedy_tokens_only admission gate:
+        # require real logits on standard vllm-tt-plugin so logprobs and stochastic sampling never get fake scores.
+        if not args["keep_logits"] and fork_err is not None:
+            raise ValueError(
+                "HY4_VLLM engine class: keep_logits=False requires a plugin with greedy_tokens_only admission "
+                "(vllm-tt-plugin-hy4); leave keep_logits=True on standard vllm-tt-plugin so logprobs and "
+                "stochastic sampling use real logits."
+            )
+        if args.get("draft_steps") is not None and fork_err is not None:
+            raise RuntimeError(
+                f"HYV4EngineForCausalLM with draft_steps={args['draft_steps']} requires "
+                f"vllm_tt_plugin.hy4 (absent in this plugin installation): {fork_err}"
+            )
         if os.environ.get("TT_METAL_MOCK_CLUSTER_DESC_PATH") and MODEL_ENV not in os.environ:
             args.setdefault("stores", mock_bench(mesh_device, int(args.get("layers", 78)), args["max_positions"]))
             args["shared_layers"] = ()  # (the mock loads no shared expert tensors)
         t0 = time.perf_counter()
         model = factory(mesh_device, **args)
-        logger.info(
-            f"HY4_VLLM engine class: model built in {time.perf_counter() - t0:.0f} s: pool {model.pool_frames} frames, "
-            f"workbench {model.bench_frames} frames, {model.max_positions} positions a conversation, arguments "
-            f"{ {k: v for k, v in args.items() if k != 'stores'} }"
-        )
-        return cls(model, int(max_batch_size), int(max_seq_len), frames)
+        try:
+            logger.info(
+                f"HY4_VLLM engine class: model built in {time.perf_counter() - t0:.0f} s: pool {model.pool_frames} frames, "
+                f"workbench {model.bench_frames} frames, {model.max_positions} positions a conversation, arguments "
+                f"{ {k: v for k, v in args.items() if k != 'stores'} }"
+            )
+            return cls(model, int(max_batch_size), int(max_seq_len), frames)
+        except BaseException:
+            if callable(getattr(model, "close", None)):
+                model.close()
+            raise
 
     @classmethod
     def get_max_tokens_all_users(
@@ -301,6 +398,12 @@ class HYV4EngineForCausalLM:
             return SpecReject(
                 reason=f"the model is built without drafts ({MODEL_ARGS_ENV} has no draft_steps)", supported_k=()
             )
+        fork_err = _hy4_fork_import_error()
+        if fork_err is not None:
+            return SpecReject(
+                reason=f"draft_steps requires vllm_tt_plugin.hy4 (absent in this plugin installation): {fork_err}",
+                supported_k=(),
+            )
         k = min(int(requested_k), 1 + int(steps))
         return SpecPlan(
             effective_k=k,
@@ -312,6 +415,38 @@ class HYV4EngineForCausalLM:
             supports_narrow_decode=True,
         )
 
+    @classmethod
+    def get_prefill_chunk_alignment(cls, vllm_config) -> int:
+        """Multi-token prefill continuations must start on Hy4's configured prefill grid."""
+        return _configured_prefill_grid()
+
+    @classmethod
+    def get_kv_cache_spec(cls, vllm_config):
+        """One logical MLA KV layer for the packed frame-major latent + index pool (Option A)."""
+        from vllm.utils.torch_utils import STR_DTYPE_TO_TORCH_DTYPE
+        from vllm.v1.kv_cache_interface import MLAAttentionSpec
+
+        cache_config = vllm_config.cache_config
+        if int(cache_config.block_size) != FRAME:
+            raise ValueError(
+                f"HYV4EngineForCausalLM requires --block-size {FRAME} (one pool frame), "
+                f"got {cache_config.block_size}."
+            )
+        model_config = vllm_config.model_config
+        dtype = (
+            model_config.dtype
+            if cache_config.cache_dtype == "auto"
+            else STR_DTYPE_TO_TORCH_DTYPE[cache_config.cache_dtype]
+        )
+        return {
+            "model.hy4.kv_pool": MLAAttentionSpec(
+                block_size=cache_config.block_size,
+                num_kv_heads=1,
+                head_size=model_config.get_head_size(),
+                dtype=dtype,
+            )
+        }
+
     def allocate_kv_cache(self, shape, dtype, num_layers):
         """shape = (num_blocks, heads, block_size, head_size): the blocks are the pool's frames, already allocated
         by the model. Checked here: the block size is a frame and every block id is a frame of the pool."""
@@ -321,7 +456,54 @@ class HYV4EngineForCausalLM:
         logger.info(
             f"HY4_VLLM engine class: {num_blocks} KV blocks of {block_size} positions on a pool of {self.pool_frames} frames"
         )
+        pool = getattr(self.model, "pool", None)
+        if isinstance(pool, (list, tuple)) and len(pool) == 2 and isinstance(pool[0], tuple):
+            return (pool[0][0], pool[1][0])
         return [None] * int(num_layers)
+
+    def get_kv_transfer_layout(self, kv_caches, kv_cache_config):
+        """Describe the packed frame-major latent and index-key pool tensors for KV connectors (Option A)."""
+        pool = getattr(self.model, "pool", None)
+        if not (isinstance(pool, (list, tuple)) and len(pool) == 2 and isinstance(pool[0], tuple)):
+            raise ValueError("HYV4EngineForCausalLM.get_kv_transfer_layout requires PrefillDecodeModel.pool")
+        (lat_tensor, lat_store), (idx_tensor, idx_store) = pool
+        for label, store in (("latent", lat_store), ("index", idx_store)):
+            if store.geometry.slot_stride != 1:
+                raise ValueError(
+                    f"HYV4EngineForCausalLM.get_kv_transfer_layout requires a frame-major {label} pool "
+                    f"(slot_stride == 1), got slot_stride={store.geometry.slot_stride} "
+                    f"(slots={store.slots}, cap={store.cap}). Pass key_slots='frame' in {MODEL_ARGS_ENV} "
+                    "or set HY4_KEY_SLOTS=frame for direct-DRAM KV transfer."
+                )
+        layer_names = [name for g in kv_cache_config.kv_cache_groups for name in g.layer_names]
+        if len(layer_names) != 1:
+            raise ValueError(
+                f"HYV4EngineForCausalLM.get_kv_transfer_layout expects 1 logical KV layer, got {layer_names}."
+            )
+        chips = int(lat_tensor.device().get_num_devices())
+        if int(idx_tensor.device().get_num_devices()) != chips:
+            raise ValueError(
+                f"Latent pool has {chips} devices, index pool has {idx_tensor.device().get_num_devices()}."
+            )
+        shards = tuple((i,) for i in range(chips))
+        return {
+            layer_names[0]: [
+                (lat_tensor, lat_store.kind.frame_bytes_per_chip, shards),
+                (idx_tensor, idx_store.kind.frame_bytes_per_chip, shards),
+            ]
+        }
+
+    def note_kv_blocks_loaded(self, block_ids) -> None:
+        """External KV connector wrote into local pool frames: bump each frame's version so any subsequent local
+        prefill copies it from the pool instead of reusing stale workbench rows. ``None`` conservatively invalidates
+        the whole workbench when a custom connector does not report overwritten block IDs."""
+        if block_ids is None:
+            self._bench.clear()
+            return
+        for block in block_ids:
+            frame = int(block)
+            if 0 < frame < self.pool_frames:
+                self._version[frame] += 1
 
     # ---- warmup and shutdown -----------------------------------------------------------------------------------
     def warmup_model_prefill(self, kv_cache=None, enable_trace=False, can_sample_on_device=False, **kwargs):
@@ -682,16 +864,21 @@ class HYV4EngineForCausalLM:
         for i in range(B):
             start, end = starts[i], ends[i]
             assert 0 <= start < end <= self.max_positions, f"row {i}: chunk [{start}, {end}) of {self.max_positions}"
-            assert start % self.grid == 0, (
-                f"row {i}: a chunk from {start}: the prefill stack starts at multiples of {self.grid} "
-                f"(--block-size {FRAME}, tt.prefill_chunk_alignment {self.grid})"
-            )
+            # D-side disaggregated prefill resumes at the last prompt token (start == end - 1, arbitrary N - 1) and
+            # runs only the decode pass below without invoking the prefill stack.
+            if not (final[i] and start == end - 1):
+                assert start % self.grid == 0, (
+                    f"row {i}: a chunk from {start}: the prefill stack starts at multiples of {self.grid} "
+                    f"(--block-size {FRAME}, tt.prefill_chunk_alignment {self.grid})"
+                )
             frames = self._frames(page_table[i], -(-end // FRAME))
-            ids = tokens[i, :end].tolist()
+            ids = None
             position = start
             while position < end:
                 if final[i] and position == end - 1:
                     break  # only the last prompt token is left: the decode pass below runs it
+                if ids is None:
+                    ids = tokens[i, :end].tolist()
                 stop = min(position + self.chunk, end)
                 self._prefill_pass(frames, ids, position, stop)
                 position = stop
@@ -702,6 +889,12 @@ class HYV4EngineForCausalLM:
                 self._dealt = None  # (a conversation joins: the rows are dealt again at the next block pass)
         self.count["prefill_steps"] += 1
         on_device = sampling_params is not None
+        want_lp = on_device and _wants_logprobs(sampling_params)
+        if want_lp and not self.supports_logits:
+            raise HostSamplingRefused(
+                "HY4_VLLM engine class: device-sampled prefill requested logprobs (enable_log_probs) on a model "
+                "built without keep_logits."
+            )
         ids, logits = {}, None
         if firsts:
             if not on_device and not self.supports_logits:
@@ -711,13 +904,20 @@ class HYV4EngineForCausalLM:
                     "temperature) and the model was built without keep_logits: a prompt's first token of such a "
                     "step is returned as one-hot logits of the model's argmax (the greedy token)",
                 )
-            ids, logits = self._step(firsts, not on_device)
+            ids, logits = self._step(firsts, (not on_device) or want_lp)
             self.count["first_token_passes"] += 1
         self.busy_s["prefill_call"] += time.perf_counter() - t_call
         self._write_stats()
         if on_device:
             assert all(final), "a device-sampled prefill step with an intermediate chunk"
-            return torch.tensor([ids[slots[i]] for i in range(B)], dtype=torch.int32)
+            out_ids = torch.tensor([ids[slots[i]] for i in range(B)], dtype=torch.int32)
+            if want_lp:
+                out_lp = torch.tensor(
+                    [float(torch.log_softmax(logits[slots[i]], dim=-1)[ids[slots[i]]]) for i in range(B)],
+                    dtype=torch.float32,
+                )
+                return out_ids, out_lp
+            return out_ids
         out = torch.zeros(B, 1, self._vocab(), dtype=torch.float32)
         for i in range(B):
             if final[i]:
@@ -760,9 +960,15 @@ class HYV4EngineForCausalLM:
             steps[row] = (self._frames(page_table[row], position // FRAME + 1), int(tokens[row, 0]), position)
         assert steps, "a decode without a live row"
         on_device = sampling_params is not None or spec_mode is not None
+        want_lp = (sampling_params is not None) and _wants_logprobs(sampling_params)
+        if want_lp and not self.supports_logits:
+            raise HostSamplingRefused(
+                "HY4_VLLM engine class: device-sampled decode requested logprobs (enable_log_probs) on a model "
+                "built without keep_logits."
+            )
         if not on_device:
             self._host_sampled_decode()
-        if self._drafting(steps, on_device):
+        if not want_lp and self._drafting(steps, on_device):
             given = {}
             if spec_mode is not None:
                 counts = _ints(num_valid_drafts, B)
@@ -792,7 +998,7 @@ class HYV4EngineForCausalLM:
         for row in steps:  # (a plain pass: no drafts are taken from it; the drafter's entries go on through it,
             self._kept[row] = None  # the tail runs on every live row of every pass)
         self._dealt = None
-        ids, logits = self._step(steps, not on_device)
+        ids, logits = self._step(steps, (not on_device) or want_lp)
         self.count["decode_steps"] += 1
         self.busy_s["decode_call"] += time.perf_counter() - t_call
         self._write_stats()
@@ -810,6 +1016,11 @@ class HYV4EngineForCausalLM:
             out = torch.zeros(B, dtype=torch.int32)
             for row, token in ids.items():
                 out[row] = token
+            if want_lp:
+                out_lp = torch.zeros(B, dtype=torch.float32)
+                for row, token in ids.items():
+                    out_lp[row] = float(torch.log_softmax(logits[row], dim=-1)[token])
+                return out, out_lp
             return out
         out = torch.zeros(B, 1, self._vocab(), dtype=torch.float32)
         for row in ids:

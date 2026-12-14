@@ -189,19 +189,25 @@ def moe_defaults(arena: bool) -> dict:
     # N slots are fixed before the router runs (the plain slot where there is one, then guessed experts of the
     # chip's group); their gate|up partial sums are computed between x's arrival and the release. The guesses of a
     # layer: the most picked experts of each group in HY4_MLP2_PRE_TABLE (a torch file: [layers + 1, 256] pick counts
-    # by checkpoint layer number), else the group's first experts.
+    # by checkpoint layer number; unset: PRE_TABLE, the one in this tree), else the group's first experts.
     if int(os.environ.get("HY4_MLP2_PRE", "0")):
         out["pre_slots"] = int(os.environ["HY4_MLP2_PRE"])
     return out
 
 
 _PRE_TABLES = {}
+# the pick counts of the serving form (fused/serve/agentx/pre_table.py says how they were made): what HY4_MLP2_PRE
+# reads when HY4_MLP2_PRE_TABLE is not set
+PRE_TABLE = str(Path(__file__).resolve().parents[1] / "serve" / "agentx" / "pre_table.pt")
 
 
 def pre_guesses(layer, groups=4, table=None):
     """[groups][E / groups]: the local expert ids of each group, most picked first, for checkpoint layer ``layer``
-    (HY4_MLP2_PRE_TABLE or ``table``: pick counts [layers + 1, 256]); None without a table or for a layer it lacks."""
+    (``table``, else HY4_MLP2_PRE_TABLE, else PRE_TABLE when HY4_MLP2_PRE is on: pick counts [layers + 1, 256]);
+    None without a table or for a layer it lacks."""
     path = table or os.environ.get("HY4_MLP2_PRE_TABLE")
+    if not path and int(os.environ.get("HY4_MLP2_PRE", "0")):
+        path = PRE_TABLE
     if not path or not isinstance(layer, int):  # (a layer of another kind: the MTP layer's key)
         return None
     if path not in _PRE_TABLES:

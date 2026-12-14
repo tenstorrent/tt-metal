@@ -257,11 +257,11 @@ def test_the_strict_switch_refuses_a_host_sampled_decode_step(monkeypatch):
 
 def test_the_class_declares_a_model_without_logits(monkeypatch):
     """``greedy_tokens_only`` is what the plugin's admission goes by, and the plugin reads the CLASS before the
-    model exists: the declaration follows keep_logits in the launch's model arguments, and the model that is built
-    is held against it (declared with logits and built without: no admission would refuse, so the build fails)."""
+    model exists: the declaration follows keep_logits in the launch's model arguments (default True so standard
+    vllm-tt-plugin serves real logits), and the model that is built is held against it."""
     monkeypatch.delenv(MODEL_ARGS_ENV, raising=False)
-    assert keeps_logits() is False
-    monkeypatch.setenv(MODEL_ARGS_ENV, '{"layers": 78, "draft_steps": 2}')
+    assert keeps_logits() is True
+    monkeypatch.setenv(MODEL_ARGS_ENV, '{"layers": 78, "keep_logits": false}')
     assert keeps_logits() is False
     monkeypatch.setenv(MODEL_ARGS_ENV, '{"layers": 78, "keep_logits": true}')
     assert keeps_logits() is True
@@ -271,7 +271,11 @@ def test_the_class_declares_a_model_without_logits(monkeypatch):
         "from models.experimental.hy4_preview.fused.serve.generator_vllm_engine import HYV4EngineForCausalLM as E; "
         "print('declared', E.model_capabilities['greedy_tokens_only'], T.model_capabilities['greedy_tokens_only'])"
     )
-    for args, want in (('{"layers": 78}', "declared True True"), ('{"keep_logits": true}', "declared False False")):
+    for args, want in (
+        ('{"layers": 78, "keep_logits": false}', "declared True True"),
+        ('{"layers": 78}', "declared False False"),
+        ('{"keep_logits": true}', "declared False False"),
+    ):
         # (SAST: the command is this test's own (a helper it built or the tree's launcher); no outside input reaches it)
         # bearer:disable python_lang_os_command_injection
         run = subprocess.run(
@@ -575,3 +579,324 @@ def test_the_output_budgets_reach_the_deal_and_cut_a_block():
     m._dealt = None
     step(with_budgets=False)
     assert m.deals["young"] == 1
+
+
+@pytest.mark.parametrize("prompt_len", [1, 5000, FRAME, FRAME + 1, 20000])
+def test_decode_side_one_token_tail_prefill_bypasses_prefill_stack(prompt_len):
+    """D-side disaggregated prefill arrives with start == end - 1 at arbitrary N - 1 after RDMA loaded [0, N - 1)."""
+    m, blocks = make()
+    rng = random.Random(100 + prompt_len)
+    prompt = rand(rng, prompt_len)
+    frames = frames_for(blocks, len(prompt))
+    # Simulate P's RDMA transfer having populated [0, prompt_len - 1) in D's pool frames.
+    for pos, tok in enumerate(prompt[:-1]):
+        m.model.pool[frames[pos // FRAME]][pos % FRAME] = tok
+    m.note_kv_blocks_loaded(frames)
+
+    first = chunk(m, prompt, frames, slot=0, start=prompt_len - 1, end=prompt_len)
+    out = generate(m, {0: (frames, prompt, first)}, 6)[0]
+    assert out == expected(prompt, 6)
+    assert m.count["prefill_passes"] == 0 and m.count["copy_in"] == 0 and m.count["copy_out"] == 0
+    assert m.count["first_token_passes"] == 1
+
+
+def test_note_kv_blocks_loaded_invalidates_workbench_after_failed_load_and_rdma_reuse():
+    """Failed load -> local prefill caches frame f in _bench -> RDMA overwrites f -> later local prefill copies in f."""
+    m, blocks = make()
+    rng = random.Random(202)
+    prompt_a = rand(rng, 9000)
+    prompt_b = rand(rng, 12000)
+    frames = frames_for(blocks, len(prompt_b))
+
+    # 1. Local prefill of prompt A (e.g. after a failed load on D): caches frame frames[0] in _bench[0].
+    prefill(m, prompt_a, frames, slot=0)
+    assert m._bench[0] == (frames[0], m._version[frames[0]])
+
+    # 2. vLLM frees frames[0] and RDMA loads prompt B's first 8,192 tokens directly into frames[0].
+    for pos in range(FRAME):
+        m.model.pool[frames[0]][pos] = prompt_b[pos]
+    m.note_kv_blocks_loaded([frames[0]])
+
+    # 3. A subsequent local prefill starting at FRAME must copy_in frames[0] instead of reading prompt A from _bench[0].
+    copy_in_before = m.count["copy_in"]
+    first_b = prefill(m, prompt_b, frames, slot=1, start=FRAME)
+    assert m.count["copy_in"] == copy_in_before + 1
+    out_b = generate(m, {1: (frames, prompt_b, first_b)}, 6)[1]
+    assert out_b == expected(prompt_b, 6)
+
+
+def test_allocate_kv_cache_and_get_kv_transfer_layout_with_frame_major_pool():
+    """Option A: one logical layer carrying frame-major latent (78L) and index (21L) pool tensors across 32 chips."""
+    from types import SimpleNamespace
+
+    from models.experimental.hy4_preview.fused.kv_store import frames as kv_frames
+
+    class FakeTensor:
+        def __init__(self, chips=32):
+            self._chips = chips
+
+        def device(self):
+            return SimpleNamespace(get_num_devices=lambda: self._chips)
+
+    pool_frames = 16
+    lat_store = kv_frames.Store(kv_frames.LATENT, pool_frames, 1)
+    idx_store = kv_frames.Store(kv_frames.INDEX, pool_frames, 1)
+    lat_tensor, idx_tensor = FakeTensor(32), FakeTensor(32)
+    model = ScriptedPoolModel(max_positions=WIDTH * FRAME, pool_frames=pool_frames)
+    model.pool = [(lat_tensor, lat_store), (idx_tensor, idx_store)]
+    engine = HYV4EngineForCausalLM(model, 8, WIDTH * FRAME, pool_frames)
+
+    allocated = engine.allocate_kv_cache((pool_frames, 1, FRAME, 576), torch.bfloat16, 78)
+    assert allocated == (lat_tensor, idx_tensor)
+
+    kv_cache_config = SimpleNamespace(
+        kv_cache_groups=[SimpleNamespace(layer_names=["model.hy4.kv_pool"])]
+    )
+    layout = engine.get_kv_transfer_layout(allocated, kv_cache_config)
+    assert list(layout) == ["model.hy4.kv_pool"]
+    (lat_part, idx_part) = layout["model.hy4.kv_pool"]
+    assert lat_part == (lat_tensor, 14_057_472, tuple((i,) for i in range(32)))
+    assert idx_part == (idx_tensor, 731_136, tuple((i,) for i in range(32)))
+
+    # Slot-major index store (cap > 1) must be refused loudly.
+    slot_major_idx = kv_frames.Store(kv_frames.INDEX, 2, 8)
+    model.pool = [(lat_tensor, lat_store), (idx_tensor, slot_major_idx)]
+    with pytest.raises(ValueError, match="frame-major index pool"):
+        engine.get_kv_transfer_layout(allocated, kv_cache_config)
+
+
+def test_get_kv_cache_spec_declares_single_mla_logical_layer():
+    """Option A: one logical MLAAttentionSpec layer for the packed frame-major pool."""
+    from types import SimpleNamespace
+
+    vllm_kv = pytest.importorskip("vllm.v1.kv_cache_interface")
+    vllm_config = SimpleNamespace(
+        cache_config=SimpleNamespace(block_size=FRAME, cache_dtype="auto"),
+        model_config=SimpleNamespace(dtype=torch.bfloat16, get_head_size=lambda: 576),
+    )
+    spec_map = HYV4EngineForCausalLM.get_kv_cache_spec(vllm_config)
+    assert list(spec_map) == ["model.hy4.kv_pool"]
+    spec = spec_map["model.hy4.kv_pool"]
+    assert isinstance(spec, vllm_kv.MLAAttentionSpec)
+    assert spec.block_size == FRAME and spec.num_kv_heads == 1 and spec.head_size == 576
+
+    bad_config = SimpleNamespace(
+        cache_config=SimpleNamespace(block_size=128, cache_dtype="auto"),
+        model_config=SimpleNamespace(dtype=torch.bfloat16, get_head_size=lambda: 576),
+    )
+    with pytest.raises(ValueError, match="8192"):
+        HYV4EngineForCausalLM.get_kv_cache_spec(bad_config)
+
+
+def test_default_initialize_enables_real_logits_and_keeps_auto_key_slots(monkeypatch):
+    """initialize_vllm_model defaults keep_logits=True and leaves key_slots unset (PrefillDecodeModel 'auto')."""
+    from models.experimental.hy4_preview.fused.serve.generator_vllm_engine import MODEL_ENV, POOL_ENV
+
+    monkeypatch.delenv(MODEL_ARGS_ENV, raising=False)
+    monkeypatch.delenv("HY4_KEY_SLOTS", raising=False)
+    monkeypatch.delenv(ONE_HOT_ENV, raising=False)
+    monkeypatch.setenv(MODEL_ENV, "models.experimental.hy4_preview.fused.serve.scripted_pool:ScriptedPoolModel.on_mesh")
+    monkeypatch.setenv(POOL_ENV, "40")
+    monkeypatch.setattr(
+        HYV4EngineForCausalLM,
+        "model_capabilities",
+        dict(HYV4EngineForCausalLM.model_capabilities, greedy_tokens_only=False),
+    )
+
+    eng = HYV4EngineForCausalLM.initialize_vllm_model(
+        hf_config=None, mesh_device=None, max_batch_size=8, max_seq_len=WIDTH * FRAME
+    )
+    assert eng.supports_logits is True
+    assert "key_slots" not in eng.model.ignored
+    # Host-sampled prefill returns real logits (10.0 vs 9.0 in ScriptedPoolModel), not synthetic +1e4/-1e4.
+    prompt = rand(random.Random(303), 100)
+    frames = [1]
+    logits = eng.prefill_forward(
+        tokens=torch.tensor([prompt], dtype=torch.int32),
+        start_pos=np.array([0]),
+        prompt_lens=np.array([len(prompt)]),
+        page_table=page([frames]),
+        empty_slots=[0],
+        sampling_params=None,
+        next_token_ids=torch.tensor([-1], dtype=torch.int64),
+    )
+    top2 = torch.topk(torch.log_softmax(logits[0, 0], dim=-1), 2).values.tolist()
+    assert top2[0] > -5.0 and top2[1] > -5.0 and abs((top2[0] - top2[1]) - 1.0) < 1e-4
+
+    # Explicit keep_logits=False without vllm_tt_plugin.hy4 is refused even with HY4_VLLM_ONE_HOT=1.
+    monkeypatch.setenv(MODEL_ARGS_ENV, '{"keep_logits": false}')
+    monkeypatch.setenv(ONE_HOT_ENV, "1")
+    monkeypatch.setattr(
+        "models.experimental.hy4_preview.fused.serve.generator_vllm_engine._hy4_fork_import_error",
+        lambda: "missing vllm_tt_plugin.hy4",
+    )
+    with pytest.raises(ValueError, match="keep_logits=False"):
+        HYV4EngineForCausalLM.initialize_vllm_model(
+            hf_config=None, mesh_device=None, max_batch_size=8, max_seq_len=WIDTH * FRAME
+        )
+
+    # Device-sampled logprobs=0 (enable_log_probs=[True]) returns (token_ids, sampled_logprobs) on prefill and decode.
+    from types import SimpleNamespace
+
+    sp = SimpleNamespace(enable_log_probs=[True])
+    pf_out = eng.prefill_forward(
+        tokens=torch.tensor([prompt], dtype=torch.int32),
+        start_pos=np.array([0]),
+        prompt_lens=np.array([len(prompt)]),
+        page_table=page([frames]),
+        empty_slots=[0],
+        sampling_params=sp,
+        next_token_ids=torch.tensor([-1], dtype=torch.int64),
+    )
+    assert isinstance(pf_out, tuple) and len(pf_out) == 2
+    pf_ids, pf_lp = pf_out
+    assert int(pf_ids[0]) == expected(prompt, 1)[0]
+    assert abs(float(pf_lp[0]) - top2[0]) < 1e-4
+
+    B = 8
+    dec_tokens = torch.zeros(B, 1, dtype=torch.int32)
+    dec_pos = torch.full((B,), -1, dtype=torch.int32)
+    dec_tokens[0, 0], dec_pos[0] = int(pf_ids[0]), len(prompt)
+    dec_tables = [[] for _ in range(B)]
+    dec_tables[0] = frames
+    dec_out = eng.decode_forward(
+        tokens=dec_tokens,
+        start_pos=dec_pos,
+        page_table=page(dec_tables),
+        sampling_params=SimpleNamespace(enable_log_probs=[True] + [False] * (B - 1)),
+    )
+    assert isinstance(dec_out, tuple) and len(dec_out) == 2
+    dec_ids, dec_lp = dec_out
+    assert int(dec_ids[0]) == expected(prompt, 2)[1]
+    assert abs(float(dec_lp[0]) - top2[0]) < 1e-4
+
+
+def test_initialize_checks_draft_steps_before_build_and_closes_on_init_failure(monkeypatch):
+    """draft_steps fails before factory runs; if __init__ raises after build, model.close() runs."""
+    from models.experimental.hy4_preview.fused.serve.generator_vllm_engine import MODEL_ENV, POOL_ENV
+
+    built = []
+
+    def tracking_factory(mesh_device, **kw):
+        m = ScriptedPoolModel(mesh_device=mesh_device, **kw)
+        built.append(m)
+        return m
+
+    monkeypatch.setattr(
+        "models.experimental.hy4_preview.fused.serve.scripted_pool.ScriptedPoolModel.on_mesh",
+        staticmethod(tracking_factory),
+    )
+    monkeypatch.setenv(MODEL_ENV, "models.experimental.hy4_preview.fused.serve.scripted_pool:ScriptedPoolModel.on_mesh")
+    monkeypatch.setenv(POOL_ENV, "40")
+    monkeypatch.setattr(
+        "models.experimental.hy4_preview.fused.serve.generator_vllm_engine._hy4_fork_import_error",
+        lambda: "missing vllm_tt_plugin.hy4",
+    )
+
+    # 1. draft_steps=0 fails BEFORE factory is called.
+    monkeypatch.setenv(MODEL_ARGS_ENV, '{"draft_steps": 0}')
+    with pytest.raises(RuntimeError, match="vllm_tt_plugin.hy4"):
+        HYV4EngineForCausalLM.initialize_vllm_model(
+            hf_config=None, mesh_device=None, max_batch_size=8, max_seq_len=WIDTH * FRAME
+        )
+    assert len(built) == 0
+
+    # 2. If __init__ fails after factory constructs the model (e.g. max_batch_size > 8), close() runs.
+    monkeypatch.delenv(MODEL_ARGS_ENV, raising=False)
+    with pytest.raises(AssertionError, match="max-num-seqs"):
+        HYV4EngineForCausalLM.initialize_vllm_model(
+            hf_config=None, mesh_device=None, max_batch_size=16, max_seq_len=WIDTH * FRAME
+        )
+    assert len(built) == 1 and built[0].closed == 1
+
+
+def test_get_prefill_chunk_alignment_tracks_configured_grid(monkeypatch):
+    monkeypatch.delenv(MODEL_ARGS_ENV, raising=False)
+    monkeypatch.delenv("HY4_PREFILL_SHORT", raising=False)
+    monkeypatch.delenv("HY4_PREFILL_LONG", raising=False)
+    assert HYV4EngineForCausalLM.get_prefill_chunk_alignment(None) == 4096
+    monkeypatch.setenv(MODEL_ARGS_ENV, '{"prefill_grid": 512}')
+    assert HYV4EngineForCausalLM.get_prefill_chunk_alignment(None) == 512
+    # prefill_short with prefill_long=False or 0 (and via env vars).
+    monkeypatch.setenv(MODEL_ARGS_ENV, '{"prefill_long": false, "prefill_short": 1024}')
+    assert HYV4EngineForCausalLM.get_prefill_chunk_alignment(None) == 1024
+    monkeypatch.setenv(MODEL_ARGS_ENV, '{"prefill_long": 0, "prefill_short": "1024,2048"}')
+    assert HYV4EngineForCausalLM.get_prefill_chunk_alignment(None) == 2048
+    # A model whose real prefill_grid does not divide the declared alignment fails at __init__.
+    with pytest.raises(ValueError, match="2048.*4096"):
+        make()
+    monkeypatch.delenv(MODEL_ARGS_ENV, raising=False)
+    monkeypatch.setenv("HY4_PREFILL_SHORT", "1024")
+    monkeypatch.setenv("HY4_PREFILL_LONG", "0")
+    assert HYV4EngineForCausalLM.get_prefill_chunk_alignment(None) == 1024
+
+
+def test_draft_steps_rejected_without_hy4_fork(monkeypatch):
+    """Draft builds fail loudly at spec_plan / __init__ when vllm_tt_plugin.hy4 is absent."""
+    monkeypatch.setattr(
+        "models.experimental.hy4_preview.fused.serve.generator_vllm_engine._hy4_fork_import_error",
+        lambda: "missing vllm_tt_plugin.hy4",
+    )
+    monkeypatch.setenv(MODEL_ARGS_ENV, '{"draft_steps": 0}')
+    with pytest.raises(RuntimeError, match="vllm_tt_plugin.hy4"):
+        make(draft_steps=0)
+    spec_mod = pytest.importorskip("vllm_tt_plugin.spec_decode")
+    plan = HYV4EngineForCausalLM.spec_plan(None, max_num_seqs=8, requested_k=1)
+    assert isinstance(plan, spec_mod.SpecReject) and "vllm_tt_plugin.hy4" in plan.reason
+
+
+def test_note_kv_blocks_loaded_none_invalidates_workbench_conservatively():
+    """Custom connectors passing None invalidate _bench so reused frames copy in fresh pool data."""
+    m, blocks = make()
+    rng = random.Random(404)
+    prompt_a = rand(rng, 9000)
+    prompt_b = rand(rng, 12000)
+    frames = frames_for(blocks, len(prompt_b))
+
+    prefill(m, prompt_a, frames, slot=0)
+    assert 0 in m._bench
+
+    for pos in range(FRAME):
+        m.model.pool[frames[0]][pos] = prompt_b[pos]
+    m.note_kv_blocks_loaded(None)
+    assert m._bench == {}
+
+    copy_in_before = m.count["copy_in"]
+    first_b = prefill(m, prompt_b, frames, slot=1, start=FRAME)
+    assert m.count["copy_in"] == copy_in_before + 1
+    assert generate(m, {1: (frames, prompt_b, first_b)}, 6)[1] == expected(prompt_b, 6)
+
+
+def test_topup_note_kv_blocks_loaded_invalidates_recorded_halves():
+    """HYV4EngineTopUp must not copy a lower half that an external KV connector overwrote."""
+    from models.experimental.hy4_preview.fused.serve.generator_vllm_topup import HYV4EngineTopUp
+
+    model = ScriptedPoolModel(max_positions=WIDTH * FRAME, pool_frames=40)
+    m = HYV4EngineTopUp(model, 8, WIDTH * FRAME, 40)
+    blocks = Blocks(40)
+    rng = random.Random(505)
+    prompt_a = rand(rng, 5000)
+    prompt_b = rand(rng, 5000)
+    frames = frames_for(blocks, len(prompt_a))
+
+    # 1. Local prefill of prompt A records lower half of frames[0].
+    prefill(m, prompt_a, frames, slot=0)
+    assert m.count["halves_recorded"] == 1 and m.count["topups"] == 0
+
+    # 2. External KV connector overwrites frames[0] with prompt B's tokens.
+    for pos in range(len(prompt_b)):
+        model.pool[frames[0]][pos] = prompt_b[pos]
+    m.note_kv_blocks_loaded([frames[0]])
+
+    # 3. Prompt C sharing prompt A's first 4,096 tokens must run the prefill stack, NOT top up from frames[0].
+    prompt_c = prompt_a[:CHUNK] + rand(rng, 900)
+    frames_c = blocks.take(1)
+    passes_before = m.count["prefill_passes"]
+    first_c = prefill(m, prompt_c, frames_c, slot=1)
+    assert m.count["topups"] == 0 and m.count["prefill_passes"] > passes_before
+    assert generate(m, {1: (frames_c, prompt_c, first_c)}, 6)[1] == expected(prompt_c, 6)
+
+    # 4. Conservative None invalidation clears _halves completely.
+    assert len(m._halves) > 0
+    m.note_kv_blocks_loaded(None)
+    assert len(m._halves) == 0
