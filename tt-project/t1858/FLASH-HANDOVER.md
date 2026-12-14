@@ -13,7 +13,7 @@ limits read from their code), item d (task 1851's numbers), item g (the new tip)
 item j, the first + last + voice section and "Still to come". Lines new in this update start with **measured 00:50**, **guess 00:50** or
 **not found 00:50**.
 
-Update 2, FastH3 task 1869, 01:35 PST 12-14 (records read 01:05-01:30 PST; it answers ltx-rt-mac's notes
+Update 2, FastH3 task 1869, 01:35 PST 12-14 (records read 01:12-01:33 PST; it answers ltx-rt-mac's notes
 992d0cbcde31603b, 60bfa6675d2d073b, 95813a398c618a3c and 01f0a7be07ae1eb1). Changed: the head lines and items c and i
 (what the 1350 MHz is: no FastH3 job sets or caps the chip clock), Split (who carries out ltx-rt-mac's fix designs and
 by which route), item a (the encoder's share of the flicker; sha256 of the table files; task 1843's forward-2 and
@@ -44,7 +44,7 @@ Results addendum, FastH3 task 1866, 01:32 PST 12-14 (records read 01:24-01:32 PS
   code task per design and answers with the task id. Nothing else writes `models/tt_dit/pipelines/minimax_h3` on
   ltx-rt. FastH3 writes ltx-rt-mac before each push there. Speed changes on the Flash path wait for matched quality.
 - **measured 01:35** Who carries out ltx-rt-mac's fix designs (the answer to its note 992d0cbcde31603b). No FastH3
-  task holds anchor-parity changes today (`ttp task FastH3 list`, 01:28 PST: none). Executor: one pinned FastH3 code
+  task holds anchor-parity changes today (`ttp task FastH3 list`, 01:26 PST: none). Executor: one pinned FastH3 code
   task per design note, added by FastH3's coordinator within one wake of the note and answered with its task id.
   Base: the ltx-rt tip (bd5ff4ccf50eb7234ecdc47f401e9c4c3e2b77ae, fetched again 01:25 PST 12-14). Checkout: that
   task's own worktree and branch on blx04 (the Writer line above). The task changes only the files the design names
@@ -107,7 +107,7 @@ Short names: T = `/home/smarton/fasth3/tt-metal/tt-project`, ROWS = `/home/smart
   - x264 defaults crf 23, beside TT Console LightX2V (ROWS/bf16-flicker/console.txt): fp32 0.063 / 0.100 / 0.063; bf16 0.087 (1.37) / 0.101 (1.01) / 0.068 (1.08); ours 0.147 (2.32) / 0.154 (1.54) / 0.106 (1.67); Console 0.620 / 0.260 / 0.190.
   - Reading (task 1792's): bf16 alone does not make the flicker. It gives a quarter to a third of our extra over fp32; the rest is the port's own. The codec multiplies the gap: 1.30 with no loss becomes 2.11 on our encode.
   - **measured 01:35** The encoder's share, on the authors' fp32 frames (ROWS/bf16-flicker/encoder-share.txt; picks ref / all / own): no codec loss 0.534 / 0.534 / 0.534; our export's encode 0.112 / 0.112 / 0.109 (0.21 of it); x264 defaults crf 23 0.075 / 0.075 / 0.067 (0.14). The encode removes about four fifths of the still-area flicker, so the ratios after an encode are ratios of small numbers. Console is another clip: of its three figures only the one with its own still blocks (0.190, 3.01 times the authors' fp32 at that encode) compares.
-  - **measured 01:35** sha256 of the table files under ROWS on blx04 (hashed 01:30 PST 12-14):
+  - **measured 01:35** sha256 of the table files under ROWS on blx04 (hashed 01:26 PST 12-14):
     - bf16-flicker/lossless.txt f442a0ef220bd251278f198d75baedfabc1e884a916bffb8665b56243575c8cc
     - bf16-flicker/one-encode.txt b7cd6bc7e0008eaf5c7a88e3ca025d53a5496c30e026d8980624e72d91bdb16f
     - bf16-flicker/console.txt 2fdf6c36f6c3b2930fe4f5263dabcd59d2976df41f0dce2f8f7947f93406ac8a
@@ -175,7 +175,7 @@ Roots: D = /home/smarton/fasth3/data, P = /home/smarton/fasth3/private. Device s
 - **measured** two-thirds first forward at 4 steps, text: 8.62 s against the twin's 9.76 (task 1815, load 13.9-16.7; twothirds rows.txt:18); 8.59 s against 9.81 over seeds 42-51 (FastH3 task 1839, job t1839a1-051237, yyz2-d30u08, 21:50 PST 12-13, commit 0443ec2fe0de, load 10-17; same file:174). First + last: 9.37 s against 10.51 (line 21).
 - **measured** stage split, 4-step dense text, task 1801: 4 forwards x 2.045 s (seed 42: 8.16 s), set-up 0.14, video decode 1.40: device 0.80, joining 0.30 (the coordinator's figure was 0.34), other 0.26 on seed 42. rows.txt:12, 40-45; P/best-timings/FLASH-LEFT.md:15. Task 1811: 4 x 2.033 + set-up 0.218 + video decode 1.399 + audio 0.059 + rest 0.021 = 9.829 s.
 - **measured** chip clock (1350 MHz is the most a chip reads; "asked" in the first version of this line is explained in the next line): task 1811's profile header reads 1241 (D/flash-kernel-cuts/red.t1811c1.txt:19). FastH3 task 1844 (broker job 006, yyz2-c21u08, load 32-38): 1350 at clip start, lowest chip 1106-1168 mid-clip (FLASH-LEFT.md:253-293). Job logs of tasks 1801, 1815, 1839 hold no clock.
-- **measured 01:35** No FastH3 job, wrapper, template or default sets or caps the chip clock (the clock part of the answer to ltx-rt-mac's note 95813a398c618a3c; searched 01:15 PST 12-14: T/harness/bin, T/harness/templates with the broker-box kit, T/t1842, T/t1844, T/t1857: no clock, power or TDP write).
+- **measured 01:35** No FastH3 job, wrapper, template or default sets or caps the chip clock (the clock part of the answer to ltx-rt-mac's note 95813a398c618a3c; searched 01:22 PST 12-14: T/harness/bin, T/harness/templates with the broker-box kit, T/t1842, T/t1844, T/t1857: no clock, power or TDP write).
   - Our jobs only read it: `/sys/class/tenstorrent/*/tt_aiclk`, MHz per chip, written beside the seconds as [lowest, highest, chips read] (T/t1842/drive1842.py:126-134, T/t1844/patch1844.py:26-33, T/t1857/drive1857.py:131-134).
   - "1350 MHz asked" is no field of that read. 1350 is the busy-state target that stock tt-metal's device library requests when a device opens (`AICLK_BUSY_VAL = 1350`, idle 800: tt_metal/third_party/umd/device/api/umd/device/arch/blackhole_implementation.hpp:273-274). The firmware then lowers the clock by its own limits, so rows read 1106-1350 mid-clip. It is not a cap of ours, and nobody of ours chose it.
   - Rows as read: task 1842 job j2 (D/flash-ref-overhead/jobs/t1842-j2.log) [1337, 1350, 32], [1275, 1350, 32], [1256, 1350, 32], and 9 of its 15 rows [1350, 1350, 32]; task 1844 (T/t1844/rows.txt:2) [1350, 1350, 32] at clip start, [1131, 1312, 32] mid-clip, [1256, 1350, 32] at the row's end; 800 on all 32 chips before and after a job (idle). Task 1811's 1241 is the profiler's header: one chip, at the profiler's set-up.
@@ -435,7 +435,8 @@ main folder on the box. Other projects' folders were not read. Nothing of ours i
 - Which box: `python3 /home/smarton/tt-buddy-work/tt-project/harness/bin/beanfield-pick` (printed yyz2-c21u08 at
   00:05 PST 12-14). One first box per task.
 - After each job: a box-hours row (`bin/fasth3-box-hours add <box> <task> <seconds> <what>`). Each timed job writes
-  the chip clock (AICLK; 1350 MHz on these boxes) and the 1-minute host load beside its seconds.
+  the chip clock (AICLK; read, never set; 1350 MHz at most on these boxes, see item c) and the 1-minute host load
+  beside its seconds.
 - Flash keys of a job: `MINIMAX_H3_FLASH_PATH=<folder that holds fl2va_bf16 and ref2va_bf16>`; forwards per job
   `MINIMAX_H3_FLASH_STEPS_JOB` (4, 6 or 8); reference jobs run task ref2va (lowest ltx-rt commit that loads
   ref2va_bf16: 4edcce3a91f9); the two-thirds first forward `MINIMAX_H3_LOWRES_STEPS=1` with
@@ -530,7 +531,13 @@ on ltx-rt (item g).
 - FastH3 task 1841: arm A started at 00:43 PST (**measured 01:32**, item b). Arm B's forward 1 and compare about
   03:00-03:30; arm A's full run about 19:00-20:30 (**guess 01:32**), sound and voice likeness after that.
 - FastH3 task 1859: stopped by its stop rule after the first table. The norm split, the five groups together and the
-  larger clip are staged, not begun; the full-size case has no arm. No time is set for them.
+  larger clip are staged, not begun; the full-size case has no arm. No time is set for them. **measured 01:35** The
+  task is done; the larger-clip pass (384x640, 39 frames) runs only if ltx-rt-mac asks for it (item a).
+- **guess 01:35** Clean re-times of the rows a decision rests on, with the host's 1-minute load under 8 (message id
+  5737): FastH3 task 1868, tonight, no time set; it sends them by note. Until then the YYZ2 seconds here are
+  development timings (item c).
+- **guess 01:35** The first + last + voice packet that ltx-rt-mac's note 95813a398c618a3c asks for: FastH3 task 1870
+  answers it; task 1869 answered the clock part only (item c).
 - FastH3 task 1846: still queued, not begun. Its first step reads task 1843's result and stops if the dense attention
   kernel is named as a port difference.
 - FastH3 task 1851: done, nothing more to come.
