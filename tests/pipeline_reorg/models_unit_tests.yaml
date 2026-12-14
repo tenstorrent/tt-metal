@@ -1846,8 +1846,6 @@
 - name: TT-DiT Wan2.2-T2V-A14B unit tests
   cmd: |
     export TT_METAL_WATCHER=30
-    # HF_HUB_OFFLINE stays at the workflow's 1: the Wan2.2 checkpoint is in the read-only HF cache,
-    # and the job's Hugging Face OIDC token ends 60 min after it is issued.
     export TT_DIT_CACHE_DIR=/tmp/TT_DIT_CACHE
     pytest --timeout 1000 models/tt_dit/tests/models/wan2_2/test_rope.py
     pytest --timeout 1000 models/tt_dit/tests/models/wan2_2/test_attention_wan.py
@@ -1871,8 +1869,6 @@
 - name: TT-DiT Wan2.2-I2V-A14B unit tests
   cmd: |
     export TT_METAL_WATCHER=45
-    # HF_HUB_OFFLINE stays at the workflow's 1: the Wan2.2 checkpoint is in the read-only HF cache,
-    # and the job's Hugging Face OIDC token ends 60 min after it is issued.
     # The VBench gate is off: the device scorer is not ported to Wormhole.
     export NO_PROMPT=1 RUN_VBENCH=0 VBENCH_CACHE_DIR=/mnt/MLPerf/vbench TORCH_HOME=/mnt/MLPerf/vbench/torch_hub
     pytest --timeout 10000 models/tt_dit/tests/models/wan2_2/test_pipeline_wan.py -k "i2v and is_fsdp1"
