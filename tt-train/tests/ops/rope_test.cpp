@@ -5,6 +5,9 @@
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
+#include <cmath>
+#include <xtensor/core/xmath.hpp>
+
 #include "autograd/auto_context.hpp"
 #include "autograd/tensor.hpp"
 #include "core/random.hpp"
@@ -47,6 +50,48 @@ ops::RotaryEmbeddingPositions consecutive_positions(const std::vector<uint32_t>&
         ttnn::Shape({static_cast<uint32_t>(starts.size()), seq_len}),
         &autograd::ctx().get_device(),
         ttnn::Layout::ROW_MAJOR)));
+}
+
+// Channels [begin, end) of the last axis of a 2-D table or a 4-D tensor.
+xt::xarray<float> channels(const xt::xarray<float>& t, uint32_t begin, uint32_t end) {
+    if (t.dimension() == 2U) {
+        return xt::view(t, xt::all(), xt::range(begin, end));
+    }
+    return xt::view(t, xt::all(), xt::all(), xt::all(), xt::range(begin, end));
+}
+
+// Normal values on the bf16 grid, so a channel that passes through RoPE comes back unchanged.
+xt::xarray<float> random_bf16(const std::vector<size_t>& shape) {
+    xt::xarray<float> data = xt::empty<float>(shape);
+    core::parallel_generate<float>(
+        data, []() { return std::normal_distribution<float>(0.0F, 1.0F); }, autograd::ctx().get_generator()());
+    return core::to_xtensor(core::from_xtensor(data, &autograd::ctx().get_device()));
+}
+
+// RoPE on the host with the given tables: in batch row b, the channel pair (i, i + 1) at sequence position j turns by
+// the angle in table row starts[b] + j. With inverse it turns back, which is what the backward pass does.
+xt::xarray<float> host_rope(
+    const xt::xarray<float>& x,
+    const xt::xarray<float>& cos_table,
+    const xt::xarray<float>& sin_table,
+    const std::vector<uint32_t>& starts,
+    bool inverse) {
+    xt::xarray<float> out = x;
+    const float sign = inverse ? -1.0F : 1.0F;
+    for (size_t b = 0; b < x.shape(0); ++b) {
+        for (size_t h = 0; h < x.shape(1); ++h) {
+            for (size_t j = 0; j < x.shape(2); ++j) {
+                const size_t row = starts[b] + j;
+                for (size_t i = 0; i + 1 < x.shape(3); i += 2) {
+                    const float even = x(b, h, j, i);
+                    const float odd = x(b, h, j, i + 1);
+                    out(b, h, j, i) = even * cos_table(0, 0, row, i) - sign * odd * sin_table(0, 0, row, i);
+                    out(b, h, j, i + 1) = odd * cos_table(0, 0, row, i + 1) + sign * even * sin_table(0, 0, row, i + 1);
+                }
+            }
+        }
+    }
+    return out;
 }
 
 }  // namespace
@@ -617,20 +662,12 @@ TEST_F(RoPETest, PartialRotaryDimRotatesOnlyLeadingChannels) {
     constexpr uint32_t head_dim = 128U;
     constexpr uint32_t rotary_dim = 64U;
     constexpr float theta = 1.0e7F;
-    auto* device = &autograd::ctx().get_device();
 
     const auto partial = ops::build_rope_params(max_seq_len, head_dim, theta, ops::RopeScalingParams{}, rotary_dim);
     const auto reference = ops::build_rope_params(max_seq_len, rotary_dim, theta);
     EXPECT_EQ(partial.rotary_dim, rotary_dim);
     EXPECT_EQ(reference.rotary_dim, rotary_dim);  // defaults to head_dim
 
-    // Channels [begin, end) of the last axis of a 2-D table or a 4-D tensor.
-    const auto channels = [](const xt::xarray<float>& t, uint32_t begin, uint32_t end) -> xt::xarray<float> {
-        if (t.dimension() == 2U) {
-            return xt::view(t, xt::all(), xt::range(begin, end));
-        }
-        return xt::view(t, xt::all(), xt::all(), xt::all(), xt::range(begin, end));
-    };
     const auto check_table = [&](const ttnn::Tensor& table, const ttnn::Tensor& reference_table, float rest) {
         const auto actual = core::to_xtensor(table);
         EXPECT_TRUE(channels(actual, 0U, rotary_dim) == core::to_xtensor(reference_table));
@@ -642,15 +679,8 @@ TEST_F(RoPETest, PartialRotaryDimRotatesOnlyLeadingChannels) {
     check_table(partial.cos_table, reference.cos_table, 1.0F);
     check_table(partial.sin_table, reference.sin_table, 0.0F);
 
-    // Values on the bf16 grid, so a channel that passes through comes back unchanged.
-    const auto random_bf16 = [&]() {
-        xt::xarray<float> data = xt::empty<float>({batch, num_heads, seq_len, head_dim});
-        core::parallel_generate<float>(
-            data, []() { return std::normal_distribution<float>(0.0F, 1.0F); }, autograd::ctx().get_generator()());
-        return core::to_xtensor(core::from_xtensor(data, device));
-    };
-    const auto x = random_bf16();
-    const auto dout = random_bf16();
+    const auto x = random_bf16({batch, num_heads, seq_len, head_dim});
+    const auto dout = random_bf16({batch, num_heads, seq_len, head_dim});
 
     const auto check = [&](auto rope_partial, auto rope_reference) {
         const auto [out, grad] = rope_and_grad(x, dout, rope_partial);
@@ -675,6 +705,67 @@ TEST_F(RoPETest, PartialRotaryDimRotatesOnlyLeadingChannels) {
     check(
         [&](const autograd::TensorPtr& in) { return ops::rope(in, partial, ids); },
         [&](const autograd::TensorPtr& in) { return ops::rope(in, reference, ids); });
+}
+
+// A rotary_dim that ends inside a tile (48: the second tile holds channels 32-63). The angles follow rotary_dim, the
+// pairs below 48 turn by them, and channel 48 on passes through bit for bit: forward and backward, with scalar and
+// per-row positions.
+TEST_F(RoPETest, RotaryDimEndingInsideATile) {
+    constexpr uint32_t batch = 2U;
+    constexpr uint32_t num_heads = 2U;
+    constexpr uint32_t seq_len = 32U;
+    constexpr uint32_t max_seq_len = 64U;
+    constexpr uint32_t head_dim = 128U;
+    constexpr uint32_t rotary_dim = 48U;
+    // A small theta, so that the last turned pairs (channels 32-47) turn by angles that are easy to see.
+    constexpr float theta = 100.0F;
+
+    const auto params = ops::build_rope_params(max_seq_len, head_dim, theta, ops::RopeScalingParams{}, rotary_dim);
+    const auto cos_cache = core::to_xtensor(params.cos_cache);
+    const auto sin_cache = core::to_xtensor(params.sin_cache);
+
+    // Angle position * theta^(-2 floor(i / 2) / rotary_dim) below rotary_dim, up to bf16 rounding; 0 from it on.
+    xt::xarray<float> angles = xt::zeros<float>({1U, 1U, max_seq_len, head_dim});
+    for (uint32_t position = 0; position < max_seq_len; ++position) {
+        for (uint32_t i = 0; i < rotary_dim; ++i) {
+            const float exponent = 2.0F * static_cast<float>(i / 2U) / static_cast<float>(rotary_dim);
+            angles(0, 0, position, i) = static_cast<float>(position) * std::pow(theta, -exponent);
+        }
+    }
+    EXPECT_TRUE(xt::allclose(cos_cache, xt::cos(angles), 0.0, 1.0 / 128.0));
+    EXPECT_TRUE(xt::allclose(sin_cache, xt::sin(angles), 0.0, 1.0 / 128.0));
+    for (const auto& [table, rest] :
+         {std::pair{&params.cos_cache, 1.0F},
+          std::pair{&params.sin_cache, 0.0F},
+          std::pair{&params.neg_sin_cache, 0.0F},
+          std::pair{&params.cos_table, 1.0F},
+          std::pair{&params.sin_table, 0.0F}}) {
+        EXPECT_TRUE(xt::all(xt::equal(channels(core::to_xtensor(*table), rotary_dim, head_dim), rest)));
+    }
+
+    const auto x = random_bf16({batch, num_heads, seq_len, head_dim});
+    const auto dout = random_bf16({batch, num_heads, seq_len, head_dim});
+
+    // The device rounds the products and their sum to bf16: a few bf16 steps at the largest values.
+    const auto check = [&](auto rope_fn, const std::vector<uint32_t>& starts) {
+        const auto [out, grad] = rope_and_grad(x, dout, rope_fn);
+        const auto want_out = host_rope(x, cos_cache, sin_cache, starts, /*inverse=*/false);
+        const auto want_grad = host_rope(dout, cos_cache, sin_cache, starts, /*inverse=*/true);
+        EXPECT_TRUE(xt::allclose(channels(out, 0U, rotary_dim), channels(want_out, 0U, rotary_dim), 2e-2, 5e-2));
+        EXPECT_TRUE(xt::allclose(channels(grad, 0U, rotary_dim), channels(want_grad, 0U, rotary_dim), 2e-2, 5e-2));
+        EXPECT_TRUE(channels(out, rotary_dim, head_dim) == channels(x, rotary_dim, head_dim));
+        EXPECT_TRUE(channels(grad, rotary_dim, head_dim) == channels(dout, rotary_dim, head_dim));
+    };
+
+    // Position 0 uses the caches as they are; 17 slices them.
+    for (uint32_t start : {0U, 17U}) {
+        SCOPED_TRACE(fmt::format("token_position={}", start));
+        check([&](const autograd::TensorPtr& in) { return ops::rope(in, params, start); }, {start, start});
+    }
+
+    SCOPED_TRACE("rope_positions");
+    const auto ids = consecutive_positions({3U, 17U}, seq_len);
+    check([&](const autograd::TensorPtr& in) { return ops::rope(in, params, ids); }, {3U, 17U});
 }
 
 TEST_F(RoPETest, RotaryDimMustBeEvenNonZeroAndAtMostHeadDim) {
