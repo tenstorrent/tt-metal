@@ -107,7 +107,8 @@ to the model's config. DeepSeek has no HuggingFace loader yet: train it from a d
 
 A model type `from_hf` doesn't build registers an `HfArchitecture`: the config from `config.json`, the model class,
 the HF layout (the one table the checks, the load and the HF and PEFT exports read), the tensor-parallel check (none:
-no tensor parallel), and optionally its own loader (by default `ttml.models.hf_layout.load_hf` over the layout). See
+no tensor parallel), and optionally its own loader (by default `ttml.distributed_checkpointing.formats.hf.load` over
+the layout). See
 [Bringing up a model](#bringing-up-a-model).
 
 ### The data
@@ -208,7 +209,7 @@ transformer_config: {max_sequence_length: 512}
 
 A HuggingFace model of a type ttml doesn't build yet:
 
-1. Write the ttml model and its HF layout: each parameter's HF tensors (`ttml.models.hf.HfTensors`), in the row order
+1. Write the ttml model and its HF layout: each parameter's HF tensors (`ttml.distributed_checkpointing.formats.hf.HfTensors`), in the row order
    the model holds them. Llama's (`ttml.models.llama.hf_layout`) and Qwen3's are examples.
 2. Register it: `ttml.models.register_hf_model("<model_type>", HfArchitecture(...))`, from a plug-in. A second
    implementation of an architecture ttml has registers under its own name; `transformer_config.model_type` picks it.
@@ -304,9 +305,9 @@ The pieces the `hf` provider and the checkpoints use work on their own:
   LoRA, and its HF layout; `model_type` picks a registered implementation other than the checkpoint's own. Every base weight comes from the checkpoint: a load that would leave one at its initial value is refused.
 - `ttml.models.register_hf_model(model_type, HfArchitecture(...))`, `hf_model_types()`, `hf_architecture(model_type)`:
   the model types `from_hf` builds.
-- `ttml.export.export_hf(model, layout, out_dir)`: any DP/FSDP/TP model as a HuggingFace directory.
+- `ttml.distributed_checkpointing.formats.hf.export(model, out_dir)`: any DP/FSDP/TP model as a HuggingFace directory.
 - `ttml.models.peft.export_peft(model, layout, out_dir, base_model_name_or_path=...)` and `load_peft(...)`: PEFT
   adapters.
-- `export_hf_checkpoint(ckpt_dir, config, out_dir)` (per model): a dcp checkpoint as HF, on the host with no device.
+- `ttml.distributed_checkpointing.formats.hf.export_from_checkpoint(ckpt_dir, config, out_dir)`: a dcp checkpoint as HF, on the host with no device.
 - `ttml.models.peft.export_peft_from_checkpoint(ckpt_dir, layout, out_dir, ...)`: a LoRA run's dcp checkpoint as a
   PEFT adapter, on the host with no device.
