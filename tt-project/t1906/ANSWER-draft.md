@@ -24,7 +24,7 @@ Agreed with the serving project for H3 workers: FABRIC_1D_RING, 8192 B, l1_small
 
 **Open**
 
-- The voice rows (LightX2V first + last + voice, both sets) are the serving project's. Its job was queued on yyz2-d35u02 at 12:09 PST and had not ended at 12:21 PST. Its worker moves to the new set only after they pass. I asked it for its full table, the commit and the day (note 181ed48e3cee25e5).
+- The voice rows (LightX2V first + last + voice, both sets) are the serving project's. Its job was queued on yyz2-d35u02 at 12:09 PST and had not ended at 12:24 PST. Its worker moves to the new set only after they pass. I asked it for its full table, the commit and the day (note 181ed48e3cee25e5).
 - FastH3's kit and proofs move the day the serving worker does. Until then every FastH3 proof of a tree for serving runs on serving's set of today (`T1901_MESH=serving`), the voice path included. FastH3's other drivers already open with 8192 B and l1_small 65536; the move adds the 640 MiB trace region.
 - Not settled: the serving project's record names its stream recipe as 3 small + 1 full; FastH3's stream rows are 4 small + 2 full. Asked in the same note.
 - The tree's reference gate still opens with l1_small 16384 and a comment that more clashes with the video VAE encoder. Serving renders references at 32768 and FastH3's reference cells ran at 65536, so the comment is out of date.

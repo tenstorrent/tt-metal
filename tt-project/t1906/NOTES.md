@@ -169,7 +169,7 @@ Until this task's driver lands: tt-project/t1901/drive1901.py with `T1901_MESH=s
   4. result.json `message` from ANSWER-draft.md with the `gap:`, `reconcile:`, `ab-check:` and `conclusion:` lines;
      `ttp obligation receipt o938`; close ledger entry 10547 on yyz2-d30u08 if the staged folder is no longer needed.
 
-## 10. The 12:13 PST update (run 7496, written 12:30 PST 12-14): no duplicate jobs; the report uses the serving project's rows
+## 10. The 12:13 PST update (run 7496, written 12:24 PST 12-14): no duplicate jobs; the report uses the serving project's rows
 
 - 12:13 PST update (turn 7494.3): the serving project measures the three cells at both sets on yyz2-d35u02 itself (its
   note 29b59f3e15810926, its task 11110). So: `t1906-chain4` stopped with `ttp detach --stop` before it sent anything
@@ -183,14 +183,14 @@ Until this task's driver lands: tt-project/t1901/drive1901.py with `T1901_MESH=s
   Flash first + last, 79872 rows, 14.92 s (broker job 116) -> 14.86 s (broker job 123); worker seconds a clip; no hang;
   clips byte-identical per seed; H3 traces about 45 MB a device of 640 MiB. No stage split, load or chip clock in its
   record. Its spec names the stream recipe 3 small + 1 full (ours: 4 small + 2 full): not settled, asked.
-- Its voice cell (driver t11110v, run 34399): leg voice-A sent 12:09 PST, not ended at 12:21 PST. Its worker moves to
+- Its voice cell (driver t11110v, run 34399): leg voice-A sent 12:09 PST, not ended at 12:24 PST. Its worker moves to
   the agreed set only after the voice rows pass; it sends them to FastH3 by note.
 - Sent 12:19-12:21 PST: reply 3 to the serving project, note 181ed48e3cee25e5 on 29b59f3e15810926 (reply3.txt: asks for
   its rows table, recipe, stage split, load, chip clock, voice rows, the commit and the day; states the dropped jobs and
   that our kit and proofs move the day its worker does); outcome to ltx-rt-mac, note 55544bdb6e07ac79 (reply-mac2.txt).
   Notes `ROWS device set:` and `TIME device set:` posted; obligation o938 progress recorded.
 - Ledger entry 10547 (staged folder on yyz2-d30u08): rows and logs were already here (out/, jobs/; the clip digests are
-  in results.jsonl, 4 of 4 equal), no job of this task in the broker; folder removed and the entry closed 12:26 PST.
+  in results.jsonl, 4 of 4 equal), no job of this task in the broker; folder removed and the entry closed 12:23 PST.
 - The final chat answer is ANSWER-draft.md (the `message` of run 7496's result.json).
 - Left for a later task (follow-ups in the hand-off): move FastH3's proofs for serving from `T1901_MESH=serving` to
   the agreed set the day the serving worker moves; the out-of-date l1_small 16384 comment and value of the tree's
