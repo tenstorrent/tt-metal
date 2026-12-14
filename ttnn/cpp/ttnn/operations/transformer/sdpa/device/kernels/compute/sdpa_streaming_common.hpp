@@ -10,6 +10,13 @@
 
 #if defined(ARCH_BLACKHOLE) || defined(ARCH_WORMHOLE)
 #include "api/compute/experimental/matmul_custom.h"
+
+// t1874 PV hook v3: the merge and the last step keep the production mul_tiles_bcast_cols, with the op's ones column
+// (bf16 1.0 in column 0 of every row, written once by the writer's generate_bcast_col_scalar) as the factor in place
+// of exp(max diff) and of 1 / sum. The ring joint kernel names that CB before it includes this header.
+#ifndef T1874_PV_ONES_CB
+#error "t1874 PV hook: this tree builds the ring joint SDPA kernel only"
+#endif
 #include "api/compute/experimental/sdpa_sub_custom.h"
 #endif
 #include "api/compute/eltwise_binary_sfpu.h"
@@ -346,8 +353,10 @@ void salad_correct_fused(
     const uint32_t sum_row_base = sum_q_subblock * tiles_per_row;
     const uint32_t write_row_base = write_q_subblock * tiles_per_row;
 
-    // t1874 PV hook: plain copy of the previous out (factor 1); the caller's L1 accumulation adds it to out_out_cb.
-    copy_init(out_in_cb);
+    // t1874 PV hook v3: previous out times the ones column (factor exactly 1.0), same LLK as production; the caller's
+    // L1 accumulation adds it to out_out_cb.
+    CircularBuffer(T1874_PV_ONES_CB).wait_front(1);
+    mul_bcast_cols_init(out_in_cb, T1874_PV_ONES_CB);
 
     CircularBuffer(out_in_cb).wait_front((ob_q_subblock + 1) * tiles_per_row * tiles_per_column);
     CircularBuffer(sum_in_cb).wait_front((sum_q_subblock + 1) * tiles_per_row);
@@ -365,7 +374,7 @@ void salad_correct_fused(
         for (uint32_t i = 0; i < tiles_per_row; i++) {
             for (uint32_t j = 0; j < cur_cols; j++) {
                 uint32_t in0_tile_index = (ob_row_base + i) * tiles_per_column + col_base + j;
-                copy_tile(out_in_cb, in0_tile_index, dst_index++);  // t1874 PV hook
+                mul_tiles_bcast_cols(out_in_cb, T1874_PV_ONES_CB, in0_tile_index, 0, dst_index++);  // t1874 PV hook v3
             }
         }
         if (fuse_sum_here) {
@@ -676,7 +685,7 @@ static __attribute__((noinline, noclone)) void normalize_row_streaming(
         {
             MaybeDeviceZoneScopedN(profiling_enabled, "NORM_MUL_BCAST");
             constexpr uint32_t batch = (head_dim_t_ < dst_size) ? head_dim_t_ : dst_size;
-            copy_init(cur_out_cb);  // t1874 PV hook: the out is written as it is, no multiply by 1/sum
+            mul_bcast_cols_init(cur_out_cb, col_identity_cb);  // t1874 PV hook v3: times the ones column, not 1 / sum
             // Pack output to normalized_out_cb; old/new skips when it has the same format as scratch.
             sdpa_maybe_pack_reconfig_data_format<scratch_cb, normalized_out_cb>();
             CircularBuffer(cur_out_cb).wait_front(head_dim_t_);
@@ -688,7 +697,7 @@ static __attribute__((noinline, noclone)) void normalize_row_streaming(
                 const uint32_t cur_batch = (base + batch <= head_dim_t_) ? batch : last_batch;
                 tile_regs_acquire();
                 for (uint32_t j = 0; j < cur_batch; ++j) {
-                    copy_tile(cur_out_cb, base + j, j);  // t1874 PV hook
+                    mul_tiles_bcast_cols(cur_out_cb, col_identity_cb, base + j, 0, j);  // t1874 PV hook v3
                 }
                 tile_regs_commit();
                 tile_regs_wait();

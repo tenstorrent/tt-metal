@@ -15,6 +15,8 @@
 #include "api/compute/compute_kernel_hw_startup.h"
 #include "api/compute/pack.h"
 #include "api/tile_constants.h"
+// t1874 PV hook v3: the ones column CB (cb_col_identity below) for the factor of the merge.
+#define T1874_PV_ONES_CB get_compile_time_arg_val(49 + 8)
 #include "compute_common.hpp"
 #include "compute_streaming.hpp"
 #include "cpp/ttnn/operations/transformer/sdpa/device/kernels/ring_mla_packing_plan.hpp"
@@ -223,6 +225,7 @@ void kernel_main() {
     constexpr uint32_t cb_lse_in = cb_max_in;                                    // eager norm: LSE
     constexpr uint32_t cb_prev_out = get_compile_time_arg_val(cb_arg_offset + 7);
     constexpr uint32_t cb_col_identity = get_compile_time_arg_val(cb_arg_offset + 8);
+    static_assert(T1874_PV_ONES_CB == cb_col_identity, "t1874 PV hook: the ones column CB");
     constexpr uint32_t cb_recip_scratch =
         get_compile_time_arg_val(cb_arg_offset + 9);  // 1-tile scratch for normalize_row_streaming
     constexpr uint32_t cb_sum_out = get_compile_time_arg_val(cb_arg_offset + 10);
