@@ -65,3 +65,48 @@ Run 7369 started 04:59 PST 12-14. no_push: nothing of this goes on ltx-rt. Hand-
 3. `FASTH3_HARNESS=$PWD/tt-project/harness tt-project/harness/templates/broker-box/send.sh run yyz2-d30u08 1890 t6a 570
    "<what>" -- bash /mnt/raid/smarton/fasth3-d30u08/t1890/bin/arm1890.sh t6` under `ttp detach --step none`; read
    `out/t6/dump/meta.json`; then v6; FIRST note; parts B and C on CPU.
+
+## State 05:43 PST 12-14 (run 7369, after the 7th compaction)
+
+- Rig staged on yyz2-d30u08: `/mnt/raid/smarton/fasth3-d30u08/t1890/` (bin/drive1890.py sha256 c616888b0d6d…,
+  bin/arm1890.sh a821e5deb0c1…, bin/drive1842.py 873c0df36ae7…, in/hedgehog, job.env, DEV.sha256). Ledger entry
+  #10392 (undo: rm -rf of that folder; expires 2026-12-21). After an edit of a staged file: copy again with
+  `ttp copy -- rsync`, then on the box `cd $Q && find bin in job.env -type f | sort | xargs sha256sum > DEV.sha256`.
+- Import check passed (`arm1890.sh t6 collect`: 1 test collected, rc 0).
+- t6 capture sent 05:39 PST: broker job 183, tag `t6a`, detached wrapper `cap1890-t6a`
+  (log and rc under tt-project/state/runs/7369/). At 05:40 PST queued behind job 182 (task 1886).
+- Layout rows from the packet index (`/home/smarton/fasth3/data/flash-fl-voice-packet/index/tokens-layout.json`):
+  v6 tag runs [0,11) text, [11,1021) picture 1 placeholders, [1021,1027) text, [1027,2037) picture 2, [2037,2293) prompt,
+  [2293,2803) sound (reference voice), [2803,4819) picture-condition rows, [4819,5629) sound (target), [5629,78205) video.
+  t6: [0,6) [6,1016) [1016,1022) [1022,2032) [2032,2288) text prefix, [2288,4304) picture-condition rows,
+  [4304,5114) target sound, [5114,77690) video.
+  So the text_audio sink of v6 = rows [0,2293) + [2293,2803) + [4819,5629) = 3613 rows.
+
+## CPU script design (iso1890.py, not written yet)
+
+Inputs per arm (compact files only, fetched with `ttp copy -- rsync` to /home/smarton/fasth3/data/t1890/<arm>/):
+f3-k002-{q,k}-sum.f32.npy, f3-k002-qbar.u16.npy, f3-k002-kc.u16.npy, f3-k002-mask.bits.npy, layout-*.npy, meta.json,
+calls.jsonl. Reuse tt-project/t1880/route_cmp1880.py as a module (set its NB / L2S globals per case).
+1. Device mask [8,56,160,1280] to real block indices r = s*nb + b; everything at b >= nb or at pad K blocks is zero;
+   pad centroids are exactly 0.
+2. Device-mask check: our route on CPU (torch_reference formulas of test_sol_prepass_minimax_h3.py:48-74) from the
+   device centroids and from the block sums; mismatches split into threshold pairs (arithmetic; margin) and policy
+   pairs (band, sink, force, full_row, q_row: must be zero or listed).
+3. Isolation with hits fixed: base = ours; switch singly to NVIDIA's sink set, tail (ragged last block a normal key
+   block), forced first key block (none); D_sink, D_tail, D_force, the pair and triple intersections, the union.
+4. Apart: centroid rounding (fp32 against bf16 key centroids), arithmetic.
+5. The same on the saved 1880 fixture.
+6. Part C on CPU: text_audio sink blocks (blocks holding a row of text_indices or of a sound span) against the prefix
+   sink with hits fixed; acceptance checks.
+
+## Exact next step
+
+1. Read job 183: `tail tt-project/state/runs/7369/cap1890-t6a.log`, on the box `out/t6/dump/meta.json`
+   (DONE / INCOMPLETE, errors, targets_ok, kept_blocks, calls by forward, mask ones). Failed: quote the last 20 log lines
+   and the first error line, fix, stage again, send as t6b.
+2. Send v6 (tag v6a, wrapper cap1890-v6a), `ttp note "FIRST flash route capture: ..."`.
+3. Write and run iso1890.py, `ttp note "ROWS flash route capture: ..."`, reply to ltx-rt-mac with
+   `ttp note --reply 6efd183ceb90cfcc`.
+4. Part C device patch only if small (read SolRouteConstants.set, the factorized constants and the cache identity in
+   sol_prepass.py at bd5ff4ccf50e first); else send ltx-rt-mac the exact change.
+5. Hand off by 06:29 PST or at the 8th compaction. Order o932 (task 1891's) changed nothing here.
