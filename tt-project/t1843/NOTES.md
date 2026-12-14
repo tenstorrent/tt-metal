@@ -514,3 +514,7 @@ Exact next steps:
    rsync `cmp/*.txt` to `/home/smarton/fasth3/data/flash-drift/t1843/cmp/`; hand-off `done`, `no_push`, with the fix
    as `kind: code` follow-ups (proj_out / norm_out at HiFi4; SDPA fp32 accumulation and exact exp behind a switch,
    each with its measured cost and the split that proves it).
+
+01:42 PST: step 1 of the next steps is done (two ROWS notes; note a9f5d620d0cbc305 to ltx-rt-mac; o913 progress at
+01:41 PST, next by 03:41 PST). Control at forward 5, block 32 of 50 at 01:38 PST (forward 6 ends about 02:22 PST, then
+the decode). Run 7289 handed off `waiting` on `tt-project/t1843/probe1843c.sh`. Left: step 2 only.
