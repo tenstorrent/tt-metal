@@ -682,6 +682,8 @@ class Qwen3VlAttention(Module):
 
     def _prepare_torch_state(self, state: dict[str, torch.Tensor]) -> None:
         if self._fused_rope:
+            # The q/k rows, the q/k norm weights and create_rope_tensors change layout together: mixing the two
+            # layouts regresses PCC silently.
             perm = rope_halfsplit_to_interleaved_perm(self._head_dim)
             for key in ("q_proj.weight", "k_proj.weight"):
                 if key in state:
