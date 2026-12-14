@@ -29,3 +29,10 @@ Hand-off file: $TTP_RUN_DIR/result.json. Obligation o942: progress every 2 h (fi
 2. Start CPU runs detached (R3 bf16 lxr-fl; R4 fp32 + bf16 107 frames) on idle cores of c21u08 / c31u02 / d26u08.
 3. Stage /mnt/raid/smarton/fasth3-d30u08/t1917, device-lint, two broker reads 40 s apart (task 1916 first), send R1+R2.
 4. Notes: FIRST:, ROWS per-forward read R<n>: (under 900 chars), each also `ttp note --reply e507442db34a726d`.
+
+## State at 14:00 PST (after compaction 5)
+- Adapter mismatch VERIFIED: job 325 (0.6741) loaded fl2v v1.3; the fp32 run (t1542/bean/job1542.sh line 13) and task 1524's 12-03 device rows (0.7521; run1524.sh line 6) loaded ref2v v1.0. Sent to chat and ltx-rt-mac (note id 6edb6149eaefb97b).
+- Box folder made: yyz2-d30u08:/mnt/raid/smarton/fasth3-d30u08/t1917 (bin in/cpu out home); ledger entry 10659 (expires 12-21). fp32 files forward00-03.pt + final-latent-video.pt copied to in/cpu (rc 0).
+- torch.load of text-state.pt in blx04 python_env fails (pickled class of the authors' Diffusers branch); forwardNN.pt keys: x, xa, timestep, v, va.
+- Driver design (to write): tt-project/t1917/drive1917.py from t1908's drive1908.py: transformer.forward instance wrapper (reads v, va before Euler scale), pipeline._before_step override (fed-in upload of CPU x[2016:], xa), on_event DenoiseStep (latent after step), _denoise wrapper (condition rows, prompt embeds). Arms: B = ref2v v1.0 (free, fed, fedall), A = fl2v v1.3 (free; must give 0.6741/0.852).
+- Next: write drive1917.py, job1917.sh, cmp1917.py; stage; device-lint; two broker reads 40 s apart (task 1916 first); send with send.sh run ... 570. In parallel start CPU runs (R3 bf16 lxr-fl, R4 107-frame fp32 + bf16).
