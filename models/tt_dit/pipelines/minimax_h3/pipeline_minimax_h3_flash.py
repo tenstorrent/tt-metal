@@ -425,7 +425,7 @@ class MiniMaxH3FlashPipeline(MiniMaxH3Pipeline):
         return super().__call__(prompt, num_inference_steps=num_inference_steps, **kwargs)
 
     def _lowres_stage(self, *request: int) -> tuple[int, int, int] | str | None:
-        # The owner's agent's rule: a low-res first stage is for text jobs of the fast setting (4 forwards) alone.
+        # Only a text job of 4 forwards: with first + last pictures the smaller first forward made sign edges swim.
         return super()._lowres_stage(*request) if self._all_dense and self._text_job else None
 
     def _is_sol_dense_step(self, step: int, first_stage: bool = False, **kwargs) -> bool:
