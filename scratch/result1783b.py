@@ -82,7 +82,9 @@ res = {
         "/home/smarton/fasth3/data/split-voice/RULE-1783-fullsound.txt",
         RUN + "/checks.log",
         RUN + "/ponytail.json",
-        "branch " + BRANCH + ": code af29dda7adec, 264031bf5552, 6555128dbd4f, 3eac3ce13fc9; notes head 6d4088cd9380",
+        "branch "
+        + BRANCH
+        + ": code af29dda7adec, 264031bf5552, 6555128dbd4f, 3eac3ce13fc9; notes and drivers on the same branch",
     ],
     "metrics": {
         "seconds_served_2p2_voice_first_pass_sound": 8.04,
