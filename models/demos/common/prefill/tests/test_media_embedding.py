@@ -7,7 +7,7 @@ import pytest
 import torch
 
 from models.demos.common.prefill.chunk_layout import pack_forward_tokens, rotated_chunk_positions
-from models.demos.common.prefill.media.plan import _positions, plan_media_splice, table_height, warm_media_refs
+from models.demos.common.prefill.media.plan import _positions, plan_media_splice
 from models.demos.common.prefill.prefill_chunk import EMPTY_CHUNK, MediaRef, PrefillChunk
 
 SP, LOCAL, HIDDEN = 4, 32, 8
@@ -23,7 +23,7 @@ def u16(t):
 
 
 def table_of(height, runs):
-    """The logical [SP, height, HIDDEN] table the runs describe, row 0 zeros."""
+    """The logical [SP, height, HIDDEN] table the runs describe, row 0 zeros. A run past height raises."""
     table = torch.zeros(SP, height, HIDDEN, dtype=torch.bfloat16)
     for sp_row, slot, rows in runs:
         table[sp_row, slot : slot + len(rows)] = torch.from_numpy(rows.view("int16")).view(torch.bfloat16)
@@ -72,10 +72,10 @@ def test_positions_match_the_chunk_layout(sp, chunk_local):
 @pytest.mark.parametrize("by_position", [False, True], ids=["summed_2d", "by_position_1d"])
 def test_plan_delivers_the_image_rows(chunks, refs, by_position):
     """2D: summing every SP row's lookup over all positions gives the image rows. 1D: each SP row's lookup over its own
-    positions does."""
+    positions does. Either way the rows fit a table of one slot per position an SP row holds, plus row 0."""
     embs = {r.media_key: torch.randn(r.num_tokens, HIDDEN).to(torch.bfloat16) for r in refs}
     plan = plan_media_splice(refs, chunks, lambda r: u16(embs[r.media_key]), SP, LOCAL, by_position)
-    table, lookup, is_img = table_of(plan.height, plan.runs), plan.lookup, plan.is_img
+    table, lookup, is_img = table_of(len(chunks) * LOCAL + 1, plan.runs), plan.lookup, plan.is_img
     want_rows, want_mask = expected(chunks, refs, embs)
 
     gathered = torch.stack([table[r][lookup[r].long()] for r in range(SP)])
@@ -89,8 +89,7 @@ def test_plan_delivers_the_image_rows(chunks, refs, by_position):
 
 @pytest.mark.parametrize("by_position", [False, True], ids=["2d", "1d"])
 def test_plan_gives_contiguous_blocks_per_sp_row(by_position):
-    """Each SP row's slots are 1..k with no holes, so filling it is one copy, and the table holds the
-    fullest row."""
+    """Each SP row's slots are 1..k with no holes, so filling it is one copy."""
     chunks, refs = [PrefillChunk(0, 0, C)], [ref(0, 0, SP * 4, 1)]
     embs = {refs[0].media_key: torch.randn(refs[0].num_tokens, HIDDEN).to(torch.bfloat16)}
     plan = plan_media_splice(refs, chunks, lambda r: u16(embs[r.media_key]), SP, LOCAL, by_position)
@@ -98,38 +97,16 @@ def test_plan_gives_contiguous_blocks_per_sp_row(by_position):
     for r in range(SP):
         slots = sorted(lookup[r][lookup[r] > 0].tolist())
         assert slots == list(range(1, len(slots) + 1)), (r, slots)
-    assert max((lookup[r] > 0).sum().item() for r in range(SP)) + 1 <= plan.height
-
-
-@pytest.mark.parametrize(
-    "rows,want", [(1, 32), (32, 32), (33, 64), (73, 96), (289, 384), (577, 608), (1153, 1216), (2561, 3008)]
-)
-def test_table_height_snaps_to_the_ladder(rows, want):
-    assert table_height(rows) == want
 
 
 @pytest.mark.parametrize("by_position", [False, True], ids=["2d", "1d"])
-def test_table_is_bucketed_and_row_zero_is_never_written(by_position):
+def test_row_zero_is_never_written(by_position):
     """Row 0 is the "not this row's" sentinel and is read, so no run may write it. Rows above the slots in
-    use are not read — lookup never points at them — so the persistent host table may leave them stale."""
+    use are not read — lookup never points at them — so the table may leave them stale."""
     chunks, refs = [PrefillChunk(0, 0, C)], [ref(0, 10, 40, 1)]
     embs = {refs[0].media_key: torch.randn(refs[0].num_tokens, HIDDEN).to(torch.bfloat16)}
     plan = plan_media_splice(refs, chunks, lambda r: u16(embs[r.media_key]), SP, LOCAL, by_position)
-    assert plan.height == table_height(int(plan.lookup.max()) + 1)
     assert min(run.slot for run in plan.runs) == 1, "the sentinel row must not be written"
-
-
-@pytest.mark.parametrize("by_position", [False, True], ids=["2d", "1d"])
-@pytest.mark.parametrize("n_chunks", [1, 2, 3])
-def test_warm_plan_reaches_the_tallest_table(n_chunks, by_position):
-    """compile() warms the heights warm_media_refs names: each plan lands in its height, and the last is
-    the tallest table images filling every chunk of a packed forward can need."""
-    chunks = [PrefillChunk(k, 0, C) for k in range(n_chunks)]
-    zeros = lambda r: u16(torch.zeros(r.num_tokens, HIDDEN, dtype=torch.bfloat16))
-    plan = warm_media_refs(SP, C, n_chunks, by_position)
-    for height, refs in plan:
-        assert plan_media_splice(refs, chunks, zeros, SP, LOCAL, by_position).height == height
-    assert plan[-1][0] == table_height(n_chunks * C // SP + 1)
 
 
 @pytest.mark.parametrize("n", [15, 17])
@@ -137,10 +114,3 @@ def test_a_value_of_the_wrong_length_is_refused(n, expect_error):
     rows = u16(torch.zeros(n, HIDDEN, dtype=torch.bfloat16))
     with expect_error(ValueError, f"rows_of returned {n} rows"):
         plan_media_splice([ref(0, 10, 16, 1)], [PrefillChunk(0, 0, C)], lambda r: rows, SP, LOCAL)
-
-
-@pytest.mark.parametrize("by_position", [False, True], ids=["2d", "1d"])
-def test_no_refs_plans_no_image_rows(by_position):
-    plan = plan_media_splice([], [PrefillChunk(0, 0, C)], None, SP, LOCAL, by_position)
-    assert plan.height == table_height(1) and plan.runs == []
-    assert not plan.lookup.any() and not plan.is_img.any()

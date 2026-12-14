@@ -550,8 +550,7 @@ def _run_chunked_prefill(
 ):
     """Unified chunked-prefill scenario, decoupled from the reference.
 
-    `sp_axis` is the mesh axis the sequence is split over; TP takes the other one. 1 is the
-    4x4-stage layout, where SP's ring is mesh axis 1.
+    `sp_axis` is the mesh axis the sequence is split over; TP takes the other one.
 
     `reference` selects how inputs + ground truth are produced -- independent of prefill_len / env:
       * "cpu"   -> synthetic inputs + torch MLA reference (k_pe in Meta basis). Partial-chunk iters
@@ -1339,20 +1338,20 @@ _CHUNKED_SCENARIOS = (
         # fallback fragments general L1 enough that a later op's static circular buffers collide.
         #
         pytest.param((8, 4), torus_xy_device_params(**_CHUNKED_DEVICE_PARAMS), 0, id="torus-xy-8x4"),
-        # One 4x4 prefill stage (a Galaxy tray half): SP=4 on the axis-1 ring, TP=4 on the axis-0 line.
+        # One 4x4 prefill stage (a Galaxy tray half): SP=4 on the axis-0 line, TP=4 on the axis-1 ring.
         pytest.param(
             (4, 4),
             torus_x_device_params(**_CHUNKED_DEVICE_PARAMS),
-            1,
+            0,
             marks=pytest.mark.requires_mesh_topology(mesh_shape=(4, 4), topology="mesh-4x4"),
-            id="torus-x-4x4-sp1",
+            id="torus-x-4x4",
         ),
         pytest.param(
             (4, 4),
             torus_xy_device_params(l1_small_size=1152),
-            1,
+            0,
             marks=pytest.mark.requires_mesh_topology(mesh_shape=(4, 4), topology="mesh-4x4"),
-            id="torus-xy-4x4-sp1",
+            id="torus-xy-4x4",
         ),
     ],
     indirect=["mesh_device", "device_params"],

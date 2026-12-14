@@ -22,7 +22,7 @@
 #include <gtest/gtest.h>
 #include <tt-logger/tt-logger.hpp>
 #include <tt-metalium/mesh/legacy/device.hpp>
-#include <tt-metalium/experimental/fabric/control_plane.hpp>
+#include "tt_metal/fabric/control_plane.hpp"
 #include <tt-metalium/experimental/fabric/fabric.hpp>
 #include <tt-metalium/experimental/fabric/mesh_graph.hpp>
 #include <tt-metalium/workload/legacy/host_api.hpp>

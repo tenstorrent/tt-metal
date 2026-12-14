@@ -46,8 +46,9 @@ def nd_sharded_dram_config(device, rows_per_shard, width):
 
 def kv_staging_supported(device):
     """Whether the op can stage an interleaved (not block-cyclic) scaled-FP8 cache on this device: kv_stage::supported
-    needs whole groups of num_banks x MAX_RUN_ROWS (8) pages per 2048-row block, which 7-bank P100 does not have."""
-    return 2048 % (device.dram_grid_size().x * 8) == 0
+    needs whole groups of num_banks x MAX_RUN_ROWS (8) pages per 2^BLOCK_SHIFT (1024) row block, which 7-bank P100 does
+    not have."""
+    return 1024 % (device.dram_grid_size().x * 8) == 0
 
 
 def unstaged_kv(device, tt_kv):

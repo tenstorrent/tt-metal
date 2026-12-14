@@ -67,7 +67,8 @@ def tensor_pages(t: ttnn.Tensor):
     (DRAM 64 B on Blackhole / 32 B on Wormhole, L1 16 B)."""
     mc = t.memory_config()
     assert mc.memory_layout == ttnn.TensorMemoryLayout.INTERLEAVED, f"interleaved tensors only ({mc})"
-    align = ttnn.get_dram_alignment() if mc.buffer_type == ttnn.BufferType.DRAM else ttnn.get_l1_alignment()
+    device = t.device()
+    align = ttnn.get_dram_alignment(device) if mc.buffer_type == ttnn.BufferType.DRAM else ttnn.get_l1_alignment(device)
     shape = [int(d) for d in t.padded_shape]
     if t.layout == ttnn.ROW_MAJOR_LAYOUT:
         page = shape[-1] * _ELEM_BYTES[t.dtype]
@@ -165,7 +166,7 @@ class _FabricPlan:
         ), "the dispatch group (the mesh rows) needs more than one chip"
         self.axis, self.num_links, self.topology = int(cluster_axis), int(num_links), topology
         self.is_2d = is_2d_fabric(mesh_device)
-        self.l1_alignment = int(ttnn.get_l1_alignment())
+        self.l1_alignment = int(ttnn.get_l1_alignment(mesh_device))
         self.packet_header_bytes = int(ttnn.get_tt_fabric_packet_header_size_bytes())
         self.fabric_max_packet = int(ttnn.get_tt_fabric_max_payload_size_bytes())
         self.dest_mesh_id, self.dest_chip_id = [], []

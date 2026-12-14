@@ -666,15 +666,6 @@ def _resolve_quasar_typecast_variant(
     if requires_32bit_dest != (dest_acc == DestAccumulation.Yes):
         return None
 
-    unpack_dst_format = _quasar_effective_sfpu_format(input_format)
-    if not is_valid_quasar_unpack_to_dest(
-        input_format,
-        unpack_dst_format,
-        dest_acc,
-        allow_narrow_in_32bit_dest=True,
-    ):
-        return None
-
     if (
         output_format in (DataFormat.Int8, DataFormat.UInt8)
         and dest_acc == DestAccumulation.Yes
@@ -688,6 +679,34 @@ def _resolve_quasar_typecast_variant(
         pack_src = DataFormat.Float32
     else:
         pack_src = output_format
+
+    # A bf16 operand never unpacks straight to a 32-bit Dest in a real kernel
+    # (operand_fits_unpack_to_dest): copy_tile stages it through SrcA plus a datacopy, which widens
+    # it to fp32. Stage it the same way, so the SFPU reads the fp32 Dest it reads in tt-metal.
+    if input_format == DataFormat.Float16_b and dest_acc == DestAccumulation.Yes:
+        fpu_source = _quasar_fpu_source_format(input_format)
+        if not is_valid_quasar_fpu_path(
+            input_format, fpu_source, DataFormat.Float32, dest_acc
+        ):
+            return None
+        return _make_quasar_sfpu_variant(
+            formats,
+            dest_acc,
+            unpack_to_dest=False,
+            unpack_dst=fpu_source,
+            sfpu_src=input_format,
+            sfpu_dst=output_format,
+            pack_src=pack_src,
+        )
+
+    unpack_dst_format = _quasar_effective_sfpu_format(input_format)
+    if not is_valid_quasar_unpack_to_dest(
+        input_format,
+        unpack_dst_format,
+        dest_acc,
+        allow_narrow_in_32bit_dest=True,
+    ):
+        return None
 
     # SFPU consumes the narrow input representation and overwrites Dest with
     # the converted output, so widening before SFPU is not required.

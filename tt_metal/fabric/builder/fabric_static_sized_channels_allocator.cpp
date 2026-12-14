@@ -11,6 +11,9 @@
 #include <tt_stl/assert.hpp>
 #include <tt_stl/fmt.hpp>
 #include <algorithm>
+#include <string>
+#include <string_view>
+#include <unordered_map>
 #include <numeric>
 
 namespace tt::tt_fabric {
@@ -846,62 +849,106 @@ void FabricStaticSizedChannelsAllocator::configure_staged_buffer_slots(
     }
 }
 
-void FabricStaticSizedChannelsAllocator::emit_ct_args(std::vector<uint32_t>& ct_args) const {
-    // Emit sender channel args for all VCs
-    for (size_t vc = 0; vc < builder_config::MAX_NUM_VCS; ++vc) {
-        for (size_t i = 0; i < this->num_used_sender_channels_per_vc[vc]; ++i) {
-            ct_args.push_back(static_cast<uint32_t>(this->sender_channels_base_address[vc][i]));
-            ct_args.push_back(this->sender_channels_num_buffers[vc][i]);
-        }
-    }
+namespace {
 
-    // Emit receiver channel args for all VCs
-    for (size_t vc = 0; vc < builder_config::MAX_NUM_VCS; ++vc) {
-        for (size_t i = 0; i < this->num_used_receiver_channels_per_vc[vc]; ++i) {
-            ct_args.push_back(static_cast<uint32_t>(this->receiver_channels_base_address[vc][i]));
-            ct_args.push_back(this->receiver_channels_num_buffers[vc][i]);
-        }
+// One block of channel allocations as named compile-time args; the kernel reads them back with ChannelAllocations
+// (fabric_static_channels_ct_args.hpp). `entries` are (base address, slot count) pairs, and `sender_channel_entries`
+// and `receiver_channel_entries` are the channel indices used to index into `entries`.
+void emit_allocation_block(
+    std::unordered_map<std::string, uint32_t>& named_args,
+    std::string_view alloc_prefix,
+    std::string_view channel_prefix,
+    const std::vector<std::pair<uint32_t, uint32_t>>& entries,
+    const std::vector<uint32_t>& sender_channel_entries,
+    const std::vector<uint32_t>& receiver_channel_entries) {
+    named_args[fmt::format("{}NUM_ENTRIES", alloc_prefix)] = static_cast<uint32_t>(entries.size());
+    for (size_t i = 0; i < entries.size(); ++i) {
+        named_args[fmt::format("{}ENTRY_{}_BASE", alloc_prefix, i)] = entries[i].first;
+        named_args[fmt::format("{}ENTRY_{}_SLOTS", alloc_prefix, i)] = entries[i].second;
+    }
+    for (size_t c = 0; c < sender_channel_entries.size(); ++c) {
+        named_args[fmt::format("{}SENDER_CH_{}_ALLOC_ENTRY", channel_prefix, c)] = sender_channel_entries[c];
+    }
+    for (size_t c = 0; c < receiver_channel_entries.size(); ++c) {
+        named_args[fmt::format("{}RECEIVER_CH_{}_ALLOC_ENTRY", channel_prefix, c)] = receiver_channel_entries[c];
     }
 }
 
+}  // namespace
+
 void FabricStaticSizedChannelsAllocator::emit_channel_allocations_ct_args(
-    std::vector<uint32_t>& ct_args, size_t num_sender_channels, size_t num_used_receiver_channels) const {
-    const size_t num_senders = get_num_sender_channels();
-    const size_t num_receivers = get_num_receiver_channels();
+    std::unordered_map<std::string, uint32_t>& named_args,
+    const std::array<size_t, builder_config::MAX_NUM_VCS>& kernel_sender_channels_per_vc,
+    size_t num_kernel_sender_positions,
+    size_t num_kernel_receiver_channels) const {
+    // The kernel numbers the senders it services compactly, VC0's then VC1's then VC2's, by its per-VC counts; the
+    // entries below list the allocated senders in the same order. Kernel channel i uses entry i only if each VC has
+    // as many allocated senders as the kernel services.
+    for (size_t vc = 0; vc < builder_config::MAX_NUM_VCS; ++vc) {
+        TT_FATAL(
+            get_num_sender_channels(vc) == kernel_sender_channels_per_vc[vc],
+            "The allocator has {} VC{} sender channels, but the router kernel services {}",
+            get_num_sender_channels(vc),
+            vc,
+            kernel_sender_channels_per_vc[vc]);
+    }
+    const size_t num_allocated_sender_channels = get_num_sender_channels();
+    const size_t num_allocated_receiver_channels = get_num_receiver_channels();
+    // Every allocated sender needs a kernel position; positions past them are unserviced padding (empty entries).
     TT_FATAL(
-        num_senders <= num_sender_channels,
-        "The kernel has {} sender channels, fewer than the router's {}",
-        num_sender_channels,
-        num_senders);
-    // Kernel positions past the router's own senders are never serviced; they get an empty entry, not a live one.
-    const bool needs_empty_entry = num_senders < num_sender_channels;
-    const size_t empty_entry = num_senders + num_receivers;
+        num_allocated_sender_channels <= num_kernel_sender_positions,
+        "The allocator has {} sender channels, more than the router kernel's {} sender positions",
+        num_allocated_sender_channels,
+        num_kernel_sender_positions);
+    // Kernel receiver r uses entry num_allocated_sender_channels + r, so the counts must match exactly.
+    TT_FATAL(
+        num_allocated_receiver_channels == num_kernel_receiver_channels,
+        "The allocator has {} receiver channels, but the router kernel has {}",
+        num_allocated_receiver_channels,
+        num_kernel_receiver_channels);
 
-    ct_args.push_back(0xabcd1234);
-    ct_args.push_back(static_cast<uint32_t>(num_senders + num_receivers + (needs_empty_entry ? 1 : 0)));
-    emit_ct_args(ct_args);
-    if (needs_empty_entry) {
-        ct_args.push_back(0);
-        ct_args.push_back(0);
+    // Entries: the allocated senders in (VC0, VC1, VC2) order, then the allocated receivers in the same order.
+    std::vector<std::pair<uint32_t, uint32_t>> entries;
+    for (size_t vc = 0; vc < builder_config::MAX_NUM_VCS; ++vc) {
+        for (size_t i = 0; i < this->num_used_sender_channels_per_vc[vc]; ++i) {
+            entries.emplace_back(
+                static_cast<uint32_t>(this->sender_channels_base_address[vc][i]),
+                static_cast<uint32_t>(this->sender_channels_num_buffers[vc][i]));
+        }
+    }
+    for (size_t vc = 0; vc < builder_config::MAX_NUM_VCS; ++vc) {
+        for (size_t i = 0; i < this->num_used_receiver_channels_per_vc[vc]; ++i) {
+            entries.emplace_back(
+                static_cast<uint32_t>(this->receiver_channels_base_address[vc][i]),
+                static_cast<uint32_t>(this->receiver_channels_num_buffers[vc][i]));
+        }
+    }
+    // Sender channel positions past the allocated senders are never serviced; they get an empty entry, not a live one.
+    const uint32_t empty_entry = static_cast<uint32_t>(entries.size());
+    if (num_allocated_sender_channels < num_kernel_sender_positions) {
+        entries.emplace_back(0, 0);
     }
 
-    // Sender channel-to-entry index: the router's senders are its entries in (VC0, VC1, VC2) order.
-    for (size_t i = 0; i < num_sender_channels; ++i) {
-        ct_args.push_back(static_cast<uint32_t>(i < num_senders ? i : empty_entry));
+    // Fill the indexing arrays with the channel indices used to index into `entries`.
+    std::vector<uint32_t> sender_channel_entries(num_kernel_sender_positions);
+    for (size_t i = 0; i < num_kernel_sender_positions; ++i) {
+        sender_channel_entries[i] = i < num_allocated_sender_channels ? static_cast<uint32_t>(i) : empty_entry;
     }
-    // Receiver channel-to-entry index (receivers start after all sender entries)
-    for (size_t i = 0; i < num_used_receiver_channels; ++i) {
-        ct_args.push_back(static_cast<uint32_t>(num_senders + i));
+    std::vector<uint32_t> receiver_channel_entries(num_kernel_receiver_channels);
+    for (size_t i = 0; i < num_kernel_receiver_channels; ++i) {
+        receiver_channel_entries[i] = static_cast<uint32_t>(num_allocated_sender_channels + i);
     }
+
+    // Emit the router's channel allocations as named CT args.
+    emit_allocation_block(named_args, "LOCAL_ALLOC_", "", entries, sender_channel_entries, receiver_channel_entries);
 }
 
 void emit_peer_receiver_allocations_ct_args(
-    std::vector<uint32_t>& ct_args,
+    std::unordered_map<std::string, uint32_t>& named_args,
     const RouterChannelLayout& peer_layout,
     const FabricStaticSizedChannelsAllocator& local_allocator,
-    size_t num_receiver_channels) {
-    ct_args.push_back(0xabcd1234);
-    ct_args.push_back(static_cast<uint32_t>(local_allocator.get_num_receiver_channels()));
+    size_t num_kernel_receiver_channels) {
+    std::vector<std::pair<uint32_t, uint32_t>> entries;
     for (size_t vc = 0; vc < builder_config::MAX_NUM_VCS; ++vc) {
         const auto& receivers = peer_layout.receivers[vc];
         TT_FATAL(
@@ -911,14 +958,15 @@ void emit_peer_receiver_allocations_ct_args(
             vc,
             local_allocator.get_num_receiver_channels(vc));
         for (const auto& receiver : receivers) {
-            ct_args.push_back(receiver.base_address);
-            ct_args.push_back(receiver.num_slots);
+            entries.emplace_back(receiver.base_address, receiver.num_slots);
         }
     }
-    // Receiver channel-to-entry index (identity)
-    for (size_t i = 0; i < num_receiver_channels; ++i) {
-        ct_args.push_back(static_cast<uint32_t>(i));
+    // Receiver channel c uses entry c
+    std::vector<uint32_t> receiver_channel_entries(num_kernel_receiver_channels);
+    for (size_t i = 0; i < num_kernel_receiver_channels; ++i) {
+        receiver_channel_entries[i] = static_cast<uint32_t>(i);
     }
+    emit_allocation_block(named_args, "REMOTE_ALLOC_", "REMOTE_", entries, {}, receiver_channel_entries);
 }
 
 };  // namespace tt::tt_fabric
