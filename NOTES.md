@@ -92,12 +92,12 @@ Next step, exactly:
 - Next: finish send1856.sh + rows1856.py, stage, lint, send detached (`ttp detach t1856-ab --step none --idle-ok ...`),
   hand off `waiting`; then rows -> stop rule (< 0.03 s: no push) -> checks, ponytail, note to ltx-rt-mac, `ttp push`.
 
-## 23:57 PST 12-13: job sent (second try), checks queued
+## 23:56 PST 12-13: job sent (second try), checks queued
 
 - First send (detach `t1856-ab`, 23:50 PST) ended with exit 75 before any broker job: my sender carried task 1833's
   `fasth3-checks-spill-pre` gate, and it refused on host load (73.1 on 64 cores; line 48). The spec says "no load bar",
   so the sender now treats the load line as a log line only (all other reasons still stop it). Nothing ran on the box.
-- Second send: `ttp detach ... t1856-ab2 -- tt-project/t1856/send1856.sh` at 23:56 PST.
+- Second send: `ttp detach ... t1856-ab2 -- tt-project/t1856/send1856.sh` at 23:55 PST.
   log `tt-project/state/runs/7242/t1856-ab2.log`, rc `.../t1856-ab2.rc`
   retry_when: `/home/smarton/fasth3/tt-metal/tt-project/harness/bin/ttp detach --check /home/smarton/fasth3/tt-metal/tt-project/state/runs/7242/t1856-ab2.rc`
   results land in `/home/smarton/fasth3/data/t1856/out/ab/` (`read.txt` has the ROWS lines; `sent` has "TAG ID").
@@ -111,7 +111,7 @@ Next step, exactly:
   0.03 s on changed clips, or a byte difference: no push); else note to ltx-rt-mac, then `ttp push --detach` from the
   land branch (switch only after the sender ended), serve line, note to sulphur, gap row, clean-up, result.json.
 
-## 00:01 PST 12-14: hand-off `waiting` on broker job 066
+## 23:59 PST 12-13: hand-off `waiting` on broker job 066
 
 - Broker job 066 on yyz2-d30u08 (tag t1856-ab-075512) was sent 23:55:13 PST and is queued third: behind job 059 (task
   1842, running), 062 (Quad's t15904) and 065 (task 1857), each up to 10 minutes. Expected start about 00:20 PST, end

@@ -26,7 +26,7 @@ All <N> clips of the job are byte-equal between the two arms (frames, sound, lat
 - `git fetch origin ltx-rt`; if origin/ltx-rt is not dc803793a692: `git rebase origin/ltx-rt` (one commit), rerun the
   CPU test, and say in the hand-off that the device job ran on bd5ff4ccf50e, the same diff on the older tip.
 - `ttp push --detach`; switch back to the notes branch; hand off `waiting` on its retry_when if it is not done.
-- serve line: line 1 was `serve: 6c3371f0f70ef86914da767fe1308e5be81759dc  # moved 23:30 PST 12-13 ...` at 00:00 PST;
+- serve line: line 1 was `serve: 6c3371f0f70ef86914da767fe1308e5be81759dc  # moved 23:30 PST 12-13 ...` at 23:58 PST 12-13;
   move it only if the device job ran on the pushed head (same sha).
 - gap row: no row of `bin/fasth3-rows-owners.json` lists 1856; try `bin/fasth3-gap-row ref2va-setup <saved> <sha> 1856`,
   and if it refuses say so in the hand-off.
