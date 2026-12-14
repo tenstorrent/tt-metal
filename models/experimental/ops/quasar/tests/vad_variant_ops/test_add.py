@@ -109,9 +109,6 @@ def test_add(ttnn_mesh_device, reset_seeds, a_shape, b_shape, a_dt, b_dt, a_mem,
     [pytest.param((1, 300, 2), id="B19-fp32-rowmajor-971191")],
 )
 def test_add_fp32_row_major(ttnn_mesh_device, reset_seeds, a_shape):
-    U.xfail_on_quasar(
-        "Quasar binary_ng add: ROW_MAJOR layout unsupported (gate requires TILE; QUASAR_PARITY_GAPS.md §1)"
-    )
     U.run_binary(
         ttnn_mesh_device,
         _add(),

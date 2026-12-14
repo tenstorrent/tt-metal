@@ -17,17 +17,17 @@ _MGD_WARNING = """
 ================================================================================
   WARNING: TT_MESH_GRAPH_DESC_PATH is NOT set!
 
-  Distributed mode requires a Mesh Graph Descriptor (MGD) file.
-  enable_fabric() will attempt automatic selection for 8 or 32 devices,
-  but this may not match your hardware topology.
+  Without a Mesh Graph Descriptor (MGD) file, tt-metal discovers the
+  topology itself and builds a plain 2D mesh, without torus links or
+  submeshes.
 
-  For reliable operation, set the environment variable explicitly:
+  To choose the topology, set the environment variable explicitly:
 
       export TT_MESH_GRAPH_DESC_PATH="/path/to/your/mesh_graph_descriptor.textproto"
 
   Common MGD files (relative to $TT_METAL_HOME):
-      tests/tt_metal/tt_fabric/custom_mesh_descriptors/t3k_1x8_mesh_graph_descriptor.textproto
-      tests/tt_metal/tt_fabric/custom_mesh_descriptors/galaxy_1x32_mesh_graph_descriptor.textproto
+      tt-train/configs/mgd/bh_1_8_line_line.textproto
+      tt-train/configs/mgd/bh_galaxy_4_8_ring_ring.textproto
 
   See: https://github.com/tenstorrent/tt-metal/blob/main/tt-train/docs/DISTRIBUTED_TRAINING.md#setting-mgd-files-via-environment-variable
 ================================================================================
