@@ -175,3 +175,28 @@ was opened. Next: tt-project/t1809/post1809.sh (measures of lines 2-5, 7 under f
 fasth3-score --list (line 6), the looks (lines 9, 10), then the verdict. Pass on both cells: rebase the land branch
 onto origin/ltx-rt, fix the test's ladder, CPU tests, ponytail on the exact head, ttp checks --target origin/ltx-rt,
 ttp push, notes (landed, sulphur, SENT, ROWS). Miss: nothing lands; ROWS names the miss.
+
+## 19:50 PST 12-13 state (run 7152, after the 4th compaction)
+
+Done this stretch
+- Job 5 (head tree 01eb7c1234e5, rc 0, 390 s): d2 voice + floor + BALANCED pins 15.54 s (pins save 0.42 s, leave +0.74 s over
+  the twin; pair PSNR 25.5-30.1 dB against as served, so not exact, not built); d2s sheet + pins 15.85 s (save 0.44 s, leave
+  +1.05 s); ck4 voice with MINIMAX_H3_FLASH_STEPS_JOB=4 11.26 s, a clip on 3 of 3 seeds. Note `ROWS flash ref 4-step` sent.
+- Five `SPLIT flash refs left:` notes sent (update 19:17 PST).
+- Rule rows: `tt-project/t1809/post1809.sh` + `judge1809.py` (tp-commit 6dd67fbc3307) -> $D/ROWS-floor.md, measures.jsonl,
+  audio.jsonl; the look -> $D/looks.json, $D/LOOK-1809.md. Both cells stand at "open (line 6)": every other line passes.
+- Line 6: VBench job `t1809-vb` detached (rc file in run dir 7152), list $D/vb/t1809.list, logs $D/vb/logs/.
+- Land branch `ttp/t1809-flash-ref-floor-land` = origin/ltx-rt 29a2f8f5d5cc + 72b95fa855b1 (the floor line at 79872 for
+  ref2va, +30 -7, test ladder fixed). CPU tests: test_flash_minimax_h3.py 76 passed (build a29b7b89691c).
+- Device check of the exact head: tree-72b95fa855b1 staged on yyz2-d30u08 (ledger #10165; hard links to tree-01eb7c1234e5
+  plus the 6 files that differ, sha256 checked), job `t1809-j6` detached (arms c cs a, T1809_CLOSE 20:30 PST), waits on the
+  box lock (task #1818 held it at 19:45 PST). Expect the hashes of job 4's c / cs / a... no: c and cs on the head tree read
+  the floor now, so expect job 4's d / ds hashes for c / cs and the twin's hash for a.
+
+Exact next step
+1. `ttp detach --check <run dir>/t1809-vb.rc` passes -> `python3 tt-project/t1809/judge1809.py` (project root), read
+   `grep "^| 6\|VERDICT" $D/ROWS-floor.md`. Both cells pass -> land; a miss -> nothing lands, ROWS names it.
+2. `ttp detach --check <run dir>/t1809-j6.rc` passes -> compare hashes in $D/jobs/t1809-j6.log / $D/out against job 4.
+3. Land: fetch origin/ltx-rt, rebase the land branch if the tip moved, CPU tests, ponytail on the exact head, `ttp push`,
+   then notes `landed:`, sulphur note, `SENT flash ref overhead:`, `ROWS flash ref overhead:`.
+4. Nothing of ours on yyz2-d30u08 after 20:40 PST.
