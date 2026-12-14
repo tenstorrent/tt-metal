@@ -41,3 +41,19 @@
 - Next: when chain DONE-LINE says rc=0, run the post kit detached, look at the sheets (LOOK.txt), post ROWS / FASTEST /
   PATHS notes, the `FLASH4 tree:` note for task 1792, one note to sulphur, close machine change 10084 after removing
   the box folder, obligation receipt o885, result.json (no_push).
+
+## State at 16:47 PST 12-13
+- Chain done rc 0: job t1801t1-001803 273 s, job t1801e1-002639 293 s on the device (16:18-16:32 PST); 17 clips per
+  label fetched to /home/smarton/fasth3/data/flash-4step/out/<label>/ (30 arm clips + 2x2 warm-ups).
+- Seconds from the records (median of 3; rows1801.py): text f6-dense 13.89, f6-t2 11.52, f4-dense 9.79, f4-s23 8.23,
+  f4-s24 7.46; first + last 14.80, 12.75, 10.51, 9.13, 8.47. Twins inside 3 % of their records.
+- Post kit committed (baf853d583f4): post1801.sh, rows1801.py, vb1801.sh, pair1801.py, audio1801.py; uses
+  enc1781a.py, fine1781a.py, luma1781b.py, sheet1781a.py from the t1781 worktree in place.
+- Running detached in run 7097: `t1801-post` (post1801.sh; log /home/smarton/fasth3/data/flash-4step/post.log or the
+  run's t1801-post.log) and `t1801-vb` (fasth3-score --device --list .../vb/t1801-dev.list, logs vb/logs-dev/).
+- Notes posted: FIRST, CARD, RULE, JOBS, FLASH4 tree.
+- Next: when t1801-post.rc is 0: sheets in /home/smarton/fasth3/private/flash-4step/sheets looked at (24; one line
+  per clip `<label>-<token> ok|miss <what>` into /home/smarton/fasth3/data/flash-4step/rows/LOOK.txt), when t1801-vb.rc
+  is 0: `bash tt-project/t1801/post1801.sh rows`; CPU scoring (`vb1801.sh cpu`) for CPU-NEED lines; then notes ROWS x2,
+  FASTEST, PATHS; one note to sulphur (<= 1000 chars) + `SENT flash 4-step:`; remove box folder
+  /mnt/raid/smarton/fasth3-c21u08/t1801 and close machine change 10084; `ttp obligation receipt o885`; result.json.
