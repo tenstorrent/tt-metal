@@ -188,3 +188,41 @@ and `EMBEDS_PCC <v> rows=<n>`, `fede` now replaces rows [0, true length); `T1917
 Next: times note (firmed) by 16:15 PST; send j2a through the broker (device-lint, two broker reads 40 s apart, task 1916 first);
 `ttp obligation progress o942` by 16:50 PST; R3 forward-1 row at about 18:06 PST (cmp against `$Q/out/j1/fed-ref2v.pt`); hand off
 `waiting` on forward00.pt.
+
+## 16:00 PST 12-14: state after compaction 7 of run 7531 (read this first)
+- Order o943 (15:48 PST, owner's agent, messages 6105/6106): protect R3 against a power cycle of yyz2-c21u08 (chip 0 hung
+  15:30 PST, broker recovery). Done: second copy of R3 started 15:55 PST on yyz2-d35u02 as remote detach `t1917-r3c`
+  (pid 1279961), `T=/mnt/raid/smarton/fasth3-d35u02/cpu1917`, `LANE=/mnt/raid/smarton/fasth3-d35u02`, OUT
+  `ref-lxr-fl-s44-bf16`, CPUS 40-63, 24 threads, nice 19, DTYPE bfloat16, REQ lxr, FRAMES 243, VENV
+  `/mnt/raid/smarton/fasth3-t1792/venv`, TEXT_STATE `$T/in/text-state-lxr-fp32run.pt`. bin/ and in/ staged with ttp copy,
+  sha256 of the 12 files equal. Ledger 10690. Serving told first: note eb802870b047f10f (reply to 3fc85c266a05ed85): if it
+  says its timed stream's seconds are spoiled, stop the copy at once (`touch $T/stop`, or kill pid of my own run).
+  Never yyz2-c31u08. Keep both copies until one `forward00.pt` is saved, then end only my own slower copy
+  (`touch <its T>/stop`: it leaves after its next saved block, exit 75).
+  Check: `ttp detach --check --host yyz2-d35u02 --mirror <run dir> /mnt/raid/smarton/fasth3-d35u02/cpu1917/detach/t1917-r3c`.
+  STILL TO CHECK on r3c: set-up passed, the bf16 guard line, noise sha256 equal to the device arm's, seconds a block.
+- R3b (yyz2-c21u08): block 10 of 50 at 15:49:36 PST, 207 s a block, load 54: forward 1 about 18:08 PST.
+- Serving's adapter answer (its note a8c3d6c873f0090e): reference jobs run ref2v v1.0 at 4 forwards, video shift 12, audio 3;
+  plain first+last and start-picture jobs run fl2v v1.3 at 4 forwards, video shift 6. Arm B and R3 match (12 / 3).
+  R4 did NOT: the rig forced video shift 12 everywhere. Fixed: cpu1917.sh takes `VSHIFT` / `ASHIFT` (default 12 / 3);
+  job1917.sh takes the video shift as arg 4 (default 12.0): the fl107 device arm must be sent as
+  `T1917_FL_PROMPT=ex4-prompt.txt T1917_FL_FIRST=first.png T1917_FL_LAST=last.png bash $Q/bin/job1917.sh fl2v=free,fed fl 107 6.0`
+  (job1917.sh on yyz2-d30u08 `$Q/bin` is NOT yet restaged with arg 4: restage and check sha256 before that send; j2a/j2b
+  use the old copy at shift 12, which is right for ref2v).
+- R4 fp32 moved to video shift 6 without losing forward 1 (pure noise at sigma 1.0 under both shifts, the block key is the
+  hash of the forward's input): `relaunch1917.sh` (new) started 15:57 PST on yyz2-d26u08 as remote detach
+  `t1917-r4-fp32-s6` (pid 993430): it writes `$T/stop`, waits for `detach/t1917-r4-fp32.rc` (75), removes the stop file and
+  starts cpu1917.sh again with `$T/bin/r4-shift6.env` (the same settings plus VSHIFT=6). R4 was at block 10 of 50 at
+  15:54 PST, about 150 s a block, load 47: forward 1 about 17:40 PST. STILL TO CHECK: the relaunch log says
+  `forward 1: goes on after block N from block-ckpt.pt` and the run's sigmas are the shift-6 ones.
+  Check: `ttp detach --check --host yyz2-d26u08 --mirror <run dir> /home/smarton/fasth3-t1917/detach/t1917-r4-fp32-s6`.
+- Device job j2: `sendj2.sh` runs detached as `t1917-j2` (run 7531 folder: t1917-j2.log / .rc): sends j2a
+  (`ref2v=first,fed,fede`) then j2b (`ref2v-off=fed`) once two broker reads 40 s apart list no job of task 1916.
+  Read: cmp1917.py on yyz2-d30u08 at nice 19 (`--cpu $Q/in/cpu --out $Q/out/j2a --arm ref2v --passes first,fed,fede`;
+  `--out $Q/out/j2b --arm ref2v-off --passes fed`), plus `PROMPT_LEN` and `EMBEDS_PCC` lines of j2a's log.
+- Notes this stretch: times note 15:47 (times3.txt), serving eb802870b047f10f, times note 16:00 (times4.txt).
+- Next: (1) the checks above; (2) R3 forward-1 row the minute a `forward00.pt` exists on either box: copy it to
+  yyz2-d30u08 `$Q/in/cpu-bf16/`, compare against fp32 `$Q/in/cpu/forward00.pt` (v, va; overall and latent frames
+  0 / 1-11 / 12-42 / 43-70 / 71) and against the device's `$Q/out/j1/fed-ref2v.pt` forward 1; a CPU-against-CPU compare
+  script is still to write; (3) j2 rows; (4) R4 rows after its forward 1 (copy to `$Q/in/cpu-fl107`, send the fl107 arm at
+  shift 6); (5) `ttp obligation progress o942` by 16:50 PST.

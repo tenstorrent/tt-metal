@@ -159,7 +159,7 @@ if [ -z "${NEED_GB:-}" ]; then  # on record: float32 243 frames peaks at 166 to 
 fi
 avail() { awk '/MemAvailable/ {print int($2 / 1048576)}' /proc/meminfo; }
 RUN="nice -n 19 taskset -c $CPUS env -i PATH=/usr/bin:/bin HOME=$T/home LANG=C.UTF-8 OMP_NUM_THREADS=$THREADS MKL_NUM_THREADS=$THREADS GLIBC_TUNABLES=glibc.malloc.hugetlb=1 $V/bin/python -I $T/bin/ref1917.py"
-ARGS="--prompt-file $PROMPT --model $T/model --weights $WL --seed $SEED --height 768 --width 1344 --num-frames $FRAMES --first $FIRST --last $LAST --workflow $WF --transformer-dtype $DT --lx-shift 12 --audio-shift 3 --cap-gb $CAP_GB --threads $THREADS --stop-file $T/stop"
+ARGS="--prompt-file $PROMPT --model $T/model --weights $WL --seed $SEED --height 768 --width 1344 --num-frames $FRAMES --first $FIRST --last $LAST --workflow $WF --transformer-dtype $DT --lx-shift ${VSHIFT:-12} --audio-shift ${ASHIFT:-3} --cap-gb $CAP_GB --threads $THREADS --stop-file $T/stop"
 [ $FRAMES -lt 120 ] && ARGS="$ARGS --lift-min-duration"
 [ $REQ = lxr ] && [ $SEED = 44 ] && [ $FRAMES = 243 ] && [ -e $T/in/arm.json ] && ARGS="$ARGS --arm-json $T/in/arm.json"
 [ $REQ = fl ] && [ -n "${NOISE_DIR:-}" ] && ARGS="$ARGS --noise-dir $NOISE_DIR"

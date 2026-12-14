@@ -11,7 +11,7 @@ set -uo pipefail
 T=/mnt/raid/smarton/fasth3-d30u08; Q=$T/t1917
 W=$T/t1908/tree-c1386094baad; WANT=c1386094baad; B=$T/build-a29b7b89691c
 KP=$W # kernel sources path: the kernel cache is keyed by this path and warm here
-SPEC=${1:?arms}; REQ=${2:-a44}; FRAMES=${3:-243}
+SPEC=${1:?arms}; REQ=${2:-a44}; FRAMES=${3:-243}; VSHIFT=${4:-12.0}   # arg 4: the video shift (served: ref2v 12, fl2v v1.3 6)
 DRV=$Q/bin/drive1917.py; IN=$T/t1908/in
 CPU=$Q/in/cpu; [ "$REQ" = a44 ] || CPU=$Q/in/cpu-$REQ$FRAMES
 L=$T/models/lightx2v-h3-turbo
@@ -59,7 +59,7 @@ exec > >(tee -a $O/job.log) 2>&1
 echo "job1917 $SPEC req $REQ frames $FRAMES tree $SHA left $left s load $(cut -d" " -f1 /proc/loadavg)${FLENV:+ fl files:$FLENV}"
 STOP=0; PID=; trap 'STOP=1; touch $O/stop; [ -n "$PID" ] && kill -TERM $PID 2> /dev/null' TERM INT HUP; trap ":" PIPE
 PYT="$T/venv/bin/python -u -X faulthandler -m pytest -c $W/pytest.ini --rootdir=$W -p conftest -sv -p no:cacheprovider $DRV -k test_t1917"
-MENV="MINIMAX_H3_LOWRES_STEPS=0 MINIMAX_H3_VIDEO_SHIFT=12.0 MINIMAX_H3_AUDIO_SHIFT=3.0"
+MENV="MINIMAX_H3_LOWRES_STEPS=0 MINIMAX_H3_VIDEO_SHIFT=$VSHIFT MINIMAX_H3_AUDIO_SHIFT=3.0"
 bad=0
 for A in $(echo $SPEC | tr + " "); do
   [ $STOP = 0 ] || break
