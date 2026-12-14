@@ -86,3 +86,33 @@ added to /home/smarton/fasth3/private/best-timings/FRESH-INPUT.md section 9 and 
 Until this task's driver lands: tt-project/t1901/drive1901.py with `T1901_MESH=serving` (last argument
 `serving` of t1901/box/r1901.sh): `pytest.param((4, 8), {**ring_params, "trace_region_size": 640 << 20,
 "l1_small_size": 32768}, id="4x8_serving")`.
+
+## 7. Coordinator update 10:35 PST: the serving project's proposal; the three sets (written 10:50 PST, run 7455)
+- The serving project's note 1ade5085a29d15d0 (reply route `ttp note --reply 1ade5085a29d15d0`): proposes one H3 set:
+  FABRIC_1D_RING, 8192 B payload, l1_small 65536, trace region 640 MiB (= the tree's `4x8_audio_trace` row,
+  test_pipeline_minimax_h3.py:496-498). LTX workers keep 4352/32768/640 MiB. Serving moves only after its own before/after
+  on d35u02. Until then FastH3's serving-tree proofs run on serving's set (ring, 4352 B, 32768, 640 MiB), voice included.
+- Sets and their names in the jobs: `tree` (8192 B, 65536, no trace region; job fl2 only), `proposed` (8192 B, 65536,
+  640 MiB; `T1901_MESH=proposed`, drive1906.py), `serving` (4352 B, 32768, 640 MiB; `T1901_MESH=serving`).
+  `box/r1906.sh <job> <plan> <fl|ref> <model> [proposed|tree]` runs the first set (default proposed), then serving.
+  Committed d7933fa1a6ce; restaged on the box by rename at 10:41 PST (sha256 equal: drive1906.py 397b5c5c8807ebde,
+  r1906.sh 3b45ec83fd984edb), before er2 was sent.
+- Job fl2 (broker job 283, 10:33-10:37 PST, code 0, 196 s): Flash Fast first + last, tree then serving. Rows in
+  out/fl2-tree, out/fl2-serving (`python3 -I read1906.py out/fl2-tree/results.jsonl out/fl2-serving/results.jsonl tree`):
+  tree 10.82 / 10.85 / 10.85 s, serving 10.86 / 10.84 / 10.88 s; pairs +0.04 / -0.01 / +0.04 s; forwards 2.13-2.17 s,
+  VAE 1.39-1.41, before forward 1 0.72-0.78; frames and sound of all 4 pairs equal; clean yes only tree warm and fl_1
+  (load 6.2-10.3 on the others); aiclk 1350; trace region used 3.1 MiB of 80 MiB a bank on serving's set; DRAM free per
+  bank 1894.2 (tree) against 1817.4 MiB (serving: 80 MiB less, the region). `ROWS device set:` note sent 10:46 PST.
+- In flight: chain `t1906-chain` (run 7455) waits on task 1891's job 284, then sends er2 (ErosMax stream) and vo2 (voice),
+  both proposed then serving. Chain `t1906-chain2` waits for the first chain's rc file, then sends fl3 (Flash, proposed
+  then serving). Wait check: `harness/bin/ttp detach --check state/runs/7455/t1906-chain2.rc`.
+- Update (a) checks done: `_ring_8k` from f941b98652e8 (common.py:127; comment 122-123 "4x32 additionally takes the 8 KB
+  router payload, matching Wan's 4x32 rows": the 4x8 row took it with the same row); `_L1_SMALL = 65536` common.py:125;
+  ref2va gate `_L1_SMALL = 16384` with the comment "the video VAE's taps=3 encoder (only ref2va reaches it) clashes with L1
+  above it" (test_pipeline_ref2va_minimax_h3.py:54-55, from the first H3 commit 9c96923d1bb7, 08-13): out of date, since
+  serving renders references at 32768 and FastH3's sheet (picture reference) cells ran on the tree's 65536 row
+  (t1809/drive1809.py:323 `GALAXY_MESHES[:1]`). The bench kit opens with the driver's row: 65536, no trace region.
+- Next step when the chains end: fetch `out/<job>-{proposed,serving}/*.jsonl` and `jobs/<job>-*.log` from
+  yyz2-d30u08:/mnt/raid/smarton/fasth3-d30u08/t1906/, `python3 -I read1906.py out/<job>-proposed/results.jsonl
+  out/<job>-serving/results.jsonl proposed`; notes `ROWS device set:`, `TIME device set:`; reply to 1ade5085a29d15d0 and
+  to ltx-rt-mac (`--reply e507442db34a726d`); step 5 wording (section 5 + `T1901_MESH=proposed`); result.json.
