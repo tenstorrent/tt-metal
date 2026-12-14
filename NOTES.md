@@ -43,3 +43,17 @@ Next step: write the two scripts, `ttp killscan` all three, tp-commit, stage to 
 `ttp detach t1913-job --idle-ok "waits on the yyz2-d30u08 broker" -- tt-project/t1913/wait-send.sh` from the root.
 While it waits: step 5 (saved evidence from job 317's files) and the two note drafts. The landing needs only the
 five cases (bit-equal as in job 317, rc 0, no hang); the clip is best effort.
+
+## State at 13:38 PST (after the 5th compaction)
+
+- Staged on yyz2-d30u08: `tree-866e64f2e43c` and kit `/mnt/raid/smarton/fasth3-d30u08/t1913` (ledger entry #10645, open while the evidence is on the box). Kit files tp-committed in the root as 607ebc2ced8f.
+- Device job: broker job 330 (tag land1, budget 570 s), sent 13:26:34 PST by detached `t1913-job`
+  (log `tt-project/state/runs/7509/t1913-job.log`). It ended `RC 7 SECONDS 280` (stopped on time or by the broker: read
+  `$Q/out/land1/loc.jsonl`, `$Q/out/land1/done`, `clip/rows.jsonl` and the run log on the box to see which part ended).
+  A 7 with the five cases done: the same tag may be sent again (`wait-send.sh 7200 land1`), it goes on with the clip.
+- Step 5 (saved evidence of job 317): written by a subagent to `tt-project/t1913/evidence/` (README.md, loaded modules 162
+  lines, manifests, bindings present/absent, isfinite: 5 files, 80 tensors, 371712 values, 0 NaN, 0 inf). Not yet
+  tp-committed, reply to 93374bac1f7430fe not yet sent.
+- Next: read job 330's rows; compare with `tt-project/t1909/proj1.loc.jsonl`; tell-first note (reply 93374bac1f7430fe);
+  ponytail lane; slop; land branch + `ttp push --detach`; `superseded 1909`; `landed:` note; serving note
+  (reply 7879e336769ab439); tp-commit evidence and broker files; result.json.
