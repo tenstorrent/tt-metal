@@ -20,6 +20,8 @@
 //                             # 2 x N/2 for Mesh / Torus); sets num_modules
 //       common_queue: false   # router common queue (spill) on
 //       delay_max_steps: 0    # mock DMA seeded random per-queue delays (0 = off)
+//       api: a2a              # API surface the worker kernels call: a2a (default) or fabric; TT_FABRIC_SATURN_MOCK_API
+//       overrides it
 //
 // and the whole YAML file must then be saturn_mock (main() hands such a file to run_saturn_mock_tests() before the
 // normal fabric fixture is touched, so normal runs are unchanged).
@@ -42,23 +44,25 @@
 // - Routers come from build_saturn_router() (router on DM0 / mock DMA on DM1 of each module's pretend DE) instead of
 //   the normal fabric init; the program is enqueued non-blocking, the host polls every worker's done word and then
 //   raises the router teardown (host-issued only, as in test_saturn_router_sim.cpp).
-// - Each module's first worker cores send (tt_fabric_saturn_mock_{producer,sender}.cpp: the header-less a2a API,
-//   tt_metal/fabric/hw/inc/a2a/api.h, one fabric_multicast_noc_* call per packet to the config's peers, through
-//   SaturnWorkerSender::publish(), the one Saturn publish path), the rest receive
+// - Each module's first worker cores send (tt_fabric_saturn_mock_{producer,sender}.cpp: with api: a2a the header-less
+//   a2a API, tt_metal/fabric/hw/inc/a2a/api.h, one fabric_multicast_noc_* call per packet to the config's peers; with
+//   api: fabric the Fabric worker API of fabric_pull.hpp on FabricDataflowBuffer entries; both go through
+//   SaturnWorkerSender::publish(), the one Saturn publish path),
+//   the rest receive
 //   (tt_fabric_saturn_mock_receiver.cpp: the infra receiver's poll -> validate -> advance checks). A sender config of
 //   the built test stays on one sender core; configs share sender cores round-robin when there are more than cores.
 // - Without flow control every receive ring holds all of its config's packets. With the infra's
 //   `enable_flow_control: true` the ring holds allocation_policies.default_payload_chunk_size bytes (16 KiB if unset)
-//   and wraps; receivers return credits (the infra's sizing: ring capacity, returned half a ring at a time) by a2a
-//   atomic inc through the Saturn router to 16 B-aligned counters in the sender's L1, and the sender waits for them
-//   before reusing a slot. The host prefills each slot with the inverse of its first packet's bytes and, after the
-//   run, reads every ring (last lap), semaphore and guard back and compares it byte for byte with the expected image,
-//   besides the receivers' own verdicts, router status and mock DMA faults.
+//   and wraps; receivers return credits (the infra's sizing: ring capacity, returned half a ring at a time) by fabric
+//   atomic inc (through the same API as the senders) through the Saturn router to 16 B-aligned counters in the sender's
+//   L1, and the sender waits for them before reusing a slot. The host prefills each slot with the inverse of its first
+//   packet's bytes and, after the run, reads every ring (last lap), semaphore and guard back and compares it byte for
+//   byte with the expected image, besides the receivers' own verdicts, router status and mock DMA faults.
 //
 // Not supported (the group is skipped with the reason, or the YAML is rejected): bandwidth / latency modes, sync,
 // telemetry, host_rdma, explicit cores or addresses, scatter writes with atomic_inc (Saturn scatter has no fused
 // atomic chunk), patterns that need neighbors / rings / lines under AllToAll (use a Linear / Ring / Mesh / Torus
-// arrangement), num_links > 1, multi-mesh.
+// arrangement), the Fabric API outside AllToAll, num_links > 1, multi-mesh.
 
 #include <cstdint>
 #include <optional>

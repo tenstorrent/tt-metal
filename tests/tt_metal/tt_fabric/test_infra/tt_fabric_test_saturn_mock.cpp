@@ -36,6 +36,7 @@
 #include "tt_fabric_test_interfaces.hpp"
 #include "kernels/tt_fabric_saturn_mock_common.hpp"
 #include "tt_metal/fabric/saturn/saturn_router_builder.hpp"
+#include "hostdev/saturn_packet_header.hpp"
 
 namespace tt::tt_fabric::fabric_tests {
 
@@ -1370,7 +1371,11 @@ private:
         const uint32_t result_addr = scratch_base_ + kResultOffset;
 
         const DFBSpecName kPayloadDfb{"payload"};
+        const ScratchpadSpecName kRequests{"fabric_requests"};
         const KernelSpec::CompileTimeArgs ct = {{"max_configs", kMaxConfigsPerCore}};
+        const bool use_a2a = setup_.api == "a2a";
+        KernelSpec::CompileTimeArgs worker_ct = ct;
+        worker_ct["use_a2a"] = use_a2a ? 1 : 0;
         KernelSpec producer{
             .unique_id = KernelSpecName{"saturn_mock_producer"},
             .source = std::filesystem::path(kProducerKernel),
@@ -1386,8 +1391,15 @@ private:
             .num_threads = 1,
             .hw_config = DataMovementHardwareConfig{},
         };
+        if (!use_a2a) {
+            // FabricDataflowBuffer returns each entry's producer credit itself, once the router has read it.
+            sender.hw_config = DataMovementHardwareConfig{
+                .config_2xx =
+                    DataMovementHardwareConfig::DataMovement2XXConfig{.disable_dfb_implicit_sync_for = {kPayloadDfb}}};
+        }
         sender.dfb_bindings = {ConsumerOf(kPayloadDfb, "payload")};
-        sender.compile_time_args = ct;
+        sender.scratchpad_bindings = {{.scratchpad_spec_name = kRequests, .accessor_name = "fabric_requests"}};
+        sender.compile_time_args = worker_ct;
         for (const auto& [k, v] : tt::tt_fabric::saturn::saturn_worker_defines()) {
             sender.compiler_options.defines[k] = v;
         }
@@ -1398,9 +1410,10 @@ private:
             .num_threads = 1,
             .hw_config = DataMovementHardwareConfig{},
         };
-        receiver.compile_time_args = ct;
+        receiver.compile_time_args = worker_ct;
         receiver.advanced_options.num_runtime_varargs = 2;
         // Receivers return flow-control credits through the Saturn router like any other worker.
+        receiver.scratchpad_bindings = {{.scratchpad_spec_name = kRequests, .accessor_name = "fabric_requests"}};
         for (const auto& [k, v] : tt::tt_fabric::saturn::saturn_worker_defines()) {
             receiver.compiler_options.defines[k] = v;
         }
@@ -1410,6 +1423,12 @@ private:
             .entry_size = entry_bytes,
             .num_entries = kPayloadDfbEntries,
             .data_format_metadata = tt::DataFormat::Float16_b,  // raw bytes; the format is only metadata
+        });
+        spec.scratchpads.push_back({
+            .unique_id = kRequests,
+            .size_per_node = sizeof(tt::tt_fabric::FabricPullRequestSet<
+                                    tt::tt_fabric::SaturnPacketHeader,
+                                    tt::tt_fabric::fabric_max_routes<tt::tt_fabric::Topology::AllToAll>>),
         });
 
         std::set<CoreRange> sender_ranges;
@@ -1643,6 +1662,9 @@ std::optional<std::string> unsupported_pattern(const ParsedTestConfig& config) {
                 return fmt::format("pattern '{}' needs neighbors / lines / rings (none in AllToAll)", p.type);
             }
         }
+    }
+    if (!all_to_all && config.fabric_setup.saturn_mock->api != "a2a") {
+        return "the pull API serves AllToAll only (1D / 2D arrangements send through the linear / mesh APIs)";
     }
     if (config.performance_test_mode != PerformanceTestMode::NONE) {
         return "bandwidth / latency modes have no meaning on the TT-sim mock";

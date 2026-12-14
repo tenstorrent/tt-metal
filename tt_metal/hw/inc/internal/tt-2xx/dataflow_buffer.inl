@@ -31,6 +31,9 @@ template <dfb::AccessPattern Pap, dfb::AccessPattern Cap>
 inline DataflowBuffer<Pap, Cap>::DataflowBuffer(uint16_t logical_dfb_id)
     : logical_dfb_id_(logical_dfb_id), local_dfb_interface_(get_local_dfb_interface(logical_dfb_id)) {
     dfb_ensure_ready(g_dfb_config_base_addr, static_cast<uint8_t>(logical_dfb_id));
+#if !defined(COMPILE_FOR_TRISC)
+    fabric_ack_tc_idx_ = local_dfb_interface_.tc_idx;
+#endif
     if constexpr (!pattern_known) {
         // UNKNOWN (raw id) only supports rings with no BLOCKED side.
         ASSERT(local_dfb_interface_.block_size <= 1u);
@@ -482,6 +485,51 @@ inline void DataflowBuffer<Pap, Cap>::pop_front_impl(uint16_t num_entries) {
 }
 
 #if !defined(COMPILE_FOR_TRISC)
+template <dfb::AccessPattern Pap, dfb::AccessPattern Cap>
+inline uint8_t DataflowBuffer<Pap, Cap>::get_num_tcs_to_rr() const {
+    return local_dfb_interface_.num_tcs_to_rr;
+}
+
+template <dfb::AccessPattern Pap, dfb::AccessPattern Cap>
+inline void DataflowBuffer<Pap, Cap>::advance_read_ptr() {
+    advance_read_ptr_impl();
+}
+
+template <dfb::AccessPattern Pap, dfb::AccessPattern Cap>
+inline void DataflowBuffer<Pap, Cap>::acknowledge_front() {
+    acknowledge_front_impl();
+}
+
+// pop_front(1) without the credit: the same cursor step and TC rotation as the
+// non-split pop_front_impl path, with the acked increment deferred to
+// acknowledge_front().
+template <dfb::AccessPattern Pap, dfb::AccessPattern Cap>
+inline void DataflowBuffer<Pap, Cap>::advance_read_ptr_impl() {
+    ASSERT(!local_dfb_interface_.broadcast_tc);
+    ASSERT(local_dfb_interface_.num_tcs_to_rr > 0);
+
+    dfb_dm_advance_slot(local_dfb_interface_, 1);
+}
+
+template <dfb::AccessPattern Pap, dfb::AccessPattern Cap>
+inline void DataflowBuffer<Pap, Cap>::acknowledge_front_impl() {
+    ASSERT(!local_dfb_interface_.broadcast_tc);
+    ASSERT(local_dfb_interface_.num_tcs_to_rr > 0);
+    ASSERT(fabric_ack_tc_idx_ < local_dfb_interface_.num_tcs_to_rr);
+
+    const auto packed_tc = local_dfb_interface_.tc_slots[fabric_ack_tc_idx_].packed_tile_counter;
+    const uint8_t tensix_id = dfb::get_tensix_id(packed_tc);
+    const uint8_t tc_id = dfb::get_counter_id(packed_tc);
+
+    ASSERT(overlay::llk_intf_get_occupancy(tensix_id, tc_id) > 0);
+    overlay::llk_intf_inc_acked(tensix_id, tc_id, 1);
+
+    fabric_ack_tc_idx_++;
+    if (fabric_ack_tc_idx_ == local_dfb_interface_.num_tcs_to_rr) {
+        fabric_ack_tc_idx_ = 0;
+    }
+}
+
 inline void dfb_dm_wait_relay_consumer_caught_up(const LocalDFBInterface& local) {
     // Same posted==acked drain as finish()'s DM path; scoped for PrefetcherPipe relay handoff.
     bool all_acked = false;

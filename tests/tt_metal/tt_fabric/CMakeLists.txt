@@ -313,6 +313,36 @@ set_target_properties(
             ${PROJECT_BINARY_DIR}/test/tt_metal/tt_fabric
 )
 
+# Saturn fabric router on the Quasar TT-sim (skips without TT_METAL_SIMULATOR; needs TT_METAL_QUASAR_IP_VARIANT=saturn).
+# PullAllGather3Modules drives the pull all-gather's own program builder (tt-metalium only, shared with the ttnn
+# factory), so its source is compiled in here rather than linking ttnn.
+add_executable(
+    test_saturn_router_sim
+    ${CMAKE_CURRENT_SOURCE_DIR}/saturn/test_saturn_router_sim.cpp
+    ${PROJECT_SOURCE_DIR}/ttnn/cpp/ttnn/operations/ccl/pull_all_gather/device/pull_all_gather_program.cpp
+)
+target_link_libraries(
+    test_saturn_router_sim
+    PRIVATE
+        tt_metal
+        test_common_libs
+)
+target_include_directories(
+    test_saturn_router_sim
+    PRIVATE
+        ${UMD_HOME}
+        ${PROJECT_SOURCE_DIR}
+        ${PROJECT_SOURCE_DIR}/tests
+        ${PROJECT_SOURCE_DIR}/tt_metal
+        ${CMAKE_CURRENT_SOURCE_DIR}/common
+)
+set_target_properties(
+    test_saturn_router_sim
+    PROPERTIES
+        RUNTIME_OUTPUT_DIRECTORY
+            ${PROJECT_BINARY_DIR}/test/tt_metal/tt_fabric
+)
+
 # Saturn a2a API over the Saturn router on the Quasar TT-sim (skips without TT_METAL_SIMULATOR; needs
 # TT_METAL_QUASAR_IP_VARIANT=saturn).
 add_executable(test_saturn_a2a_sim ${CMAKE_CURRENT_SOURCE_DIR}/saturn/test_saturn_a2a_sim.cpp)

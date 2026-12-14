@@ -455,6 +455,15 @@ public:
     }
 #endif
 
+#if defined(ARCH_QUASAR) && !defined(COMPILE_FOR_TRISC)
+    // Pull-Fabric consumer primitives. Issuing a pull advances the FIFO read
+    // pointer without returning a producer credit; source-DMA completion
+    // returns that credit later, in FIFO order.
+    uint8_t get_num_tcs_to_rr() const;
+    void advance_read_ptr();
+    void acknowledge_front();
+#endif
+
 #ifndef ARCH_QUASAR
     // WH/BH only — mutate FIFO cursor state (rewind / jump / hold-wr style surgery).
     // Not for peeks: use get_*_ptr. Not declared on Quasar (redesign Classes 2–5).
@@ -519,6 +528,8 @@ private:
     void write_barrier_impl(const Noc& noc) const;
 #ifdef ARCH_QUASAR
     void write_barrier_impl(uint8_t noc_id) const;
+    void advance_read_ptr_impl();
+    void acknowledge_front_impl();
 #endif
 #endif
 
@@ -537,6 +548,9 @@ private:
     friend class Noc;  // grants Noc::async_read/write access to prepare_*/commit_*
     // PrefetcherPipe::pop_front waits on relay consumer acks by calling wait_relay_consumer_caught_up
     friend class experimental::PrefetcherPipe;
+    // The pull-Fabric sender hands the DE the read pointer as a NoC source, so it needs the
+    // cached (NoC) address rather than the uncached alias get_read_ptr() returns.
+    friend class FabricDataflowBuffer;
 
     uint32_t prepare_implicit_read(uint32_t num_tiles);
     void commit_implicit_read(uint32_t num_tiles);
@@ -597,6 +611,10 @@ private:
     // Implicit-sync progress is kept per DFB per hart, not per object, so every copy and temporary built
     // from this id advances the same count (see DFBImplicitProgress).
     DFBImplicitProgress& implicit_progress() const { return g_dfb_progress[logical_dfb_id_]; }
+
+    // Pull-Fabric credits complete in the same TC round-robin order in which
+    // advance_read_ptr() issued pages.
+    uint8_t fabric_ack_tc_idx_ = 0;
 #endif
 };
 
