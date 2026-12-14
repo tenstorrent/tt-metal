@@ -296,6 +296,20 @@ TEST_F(Mesh1x2ClipGradNormTpTest, MixedMatchesHostReference) {
     clip_and_verify(grads);
 }
 
+// The same at p = 3, where each device's sums come from the SFPU power and the norm from the 1/p root of the gathered
+// sums, rather than the square and the square root.
+TEST_F(Mesh1x2ClipGradNormTpTest, MixedMatchesHostReferenceP3) {
+    auto grads = make_grads(2, 4);
+    add_grad(
+        grads,
+        "sharded_unaligned",
+        scale_second_half(random_bf16_exact({1U, 1U, 20U, 56U * kTpSize}), kShardDim, 2.0F),
+        *shard_mapper(kShardDim));
+    poison_padding(grads.params);
+
+    clip_and_verify(grads, /*max_norm_ratio=*/0.5F, /*p=*/3.0F);
+}
+
 // Second call with fresh gradient buffers of the same shapes must hit the program cache and still be correct.
 TEST_F(Mesh1x2ClipGradNormTpTest, ProgramCacheHit) {
     auto* device = &autograd::ctx().get_device();
@@ -440,6 +454,13 @@ TEST_F(Mesh1x2ClipGradNormTpTest, RejectsInvalidArguments) {
 
     for (float p : {0.0F, -1.0F, kInf, kNan}) {
         EXPECT_THROW(clip(params, 1.0F, p), std::logic_error) << "p_norm_type " << p;
+    }
+    // A negative max_norm would flip the gradients' signs.
+    for (float max_norm : {-1.0F, kInf, kNan}) {
+        EXPECT_THAT(
+            [&] { clip(params, max_norm); },
+            ThrowsMessage<std::logic_error>(HasSubstr("max_norm must be finite and non-negative")))
+            << "max_norm " << max_norm;
     }
     EXPECT_THROW(clip({}, 1.0F), std::logic_error) << "no params";
 

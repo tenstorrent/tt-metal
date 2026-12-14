@@ -93,6 +93,11 @@ autograd::TensorPtr clip_grad_norm(
     if (!std::isfinite(p_norm_type) || p_norm_type <= 0.0F) {
         throw std::logic_error("clip_grad_norm: p_norm_type must be finite and positive");
     }
+    // A negative max_norm would flip the gradients' signs, and a NaN one would make them NaN.
+    if (!std::isfinite(max_norm) || max_norm < 0.0F) {
+        throw std::logic_error(
+            fmt::format("clip_grad_norm: max_norm must be finite and non-negative, got {}", max_norm));
+    }
     const auto groups = group_by_sharding(parameters);
     if (groups.empty()) {
         throw std::logic_error("clip_grad_norm: no gradients to clip");

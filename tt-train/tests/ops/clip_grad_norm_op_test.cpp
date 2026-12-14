@@ -200,6 +200,16 @@ TEST_F(ClipGradNormOpTest, ClipGradsRejectsInvalidInputs) {
         2.0F,
         "partial sum tiles must be 32x32, got 16x32");
     expect_throw({sum}, 0.0F, "p must be finite and positive");
+
+    // max_norm is not in the program cache key, so its check must hold on a cache hit too: a valid call first.
+    metal::clip_grads(grads, {sum}, 1.0F, 2.0F);
+    for (const float max_norm :
+         {-1.0F, std::numeric_limits<float>::infinity(), std::numeric_limits<float>::quiet_NaN()}) {
+        EXPECT_THAT(
+            [&] { metal::clip_grads(grads, {sum}, max_norm, 2.0F); },
+            ThrowsMessage<std::runtime_error>(HasSubstr("max_norm must be finite and non-negative")))
+            << "max_norm " << max_norm;
+    }
 }
 
 // A non-finite total must give a non-finite norm for every p, so that clip_grad_norm can refuse it: the SFPU power

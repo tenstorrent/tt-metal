@@ -4,7 +4,6 @@
 
 #include "clip_grads_program_factory.hpp"
 
-#include <algorithm>
 #include <bit>
 #include <cstdint>
 #include <tt-metalium/utils/work_split.hpp>
@@ -50,17 +49,6 @@ TTML_ASSERT_DESCRIPTOR_OVERRIDE(ClipGradsDeviceOperation, ClipGradsProgramFactor
 
 namespace {
 
-// for_each_core_segments, except that with no gradient tiles core 0 still runs: it computes the norm.
-template <typename Fn>
-void for_each_clip_core(const GradSplit& split, Fn&& fn) {
-    if (split.work.num_cores == 0U) {
-        fn(CoreWork{.core = {0, 0}, .index = 0U, .num_units = 0U, .start = 0U, .in_group_1 = true},
-           std::vector<GradSegment>{});
-        return;
-    }
-    for_each_core_segments(split, fn);
-}
-
 uint32_t reader_segments_idx(const ClipGradsTensorArgs& tensor_args) {
     return kReaderFirstSumAddrIdx + 2U * static_cast<uint32_t>(tensor_args.pow_sums.size());
 }
@@ -74,8 +62,7 @@ tt::tt_metal::ProgramDescriptor ClipGradsProgramFactory::create_descriptor(
     auto* device = pow_sums.front().device();
     const auto grid = device->compute_with_storage_grid_size();
     const GradSplit split = split_grads(grads, grid);
-    const auto cores =
-        tt::tt_metal::num_cores_to_corerangeset(std::max(split.work.num_cores, 1U), grid, /*row_wise=*/false);
+    const auto cores = tt::tt_metal::num_cores_to_corerangeset(num_running_cores(split), grid, /*row_wise=*/false);
 
     uint32_t num_partials = 0U;
     for (const auto& pow_sum : pow_sums) {
@@ -119,7 +106,7 @@ tt::tt_metal::ProgramDescriptor ClipGradsProgramFactory::create_descriptor(
             NUM_CIRCULAR_BUFFERS, tt::tt_metal::UnpackToDestMode::UnpackToDestFp32));
 
     const uint32_t max_norm_bits = std::bit_cast<uint32_t>(args.max_norm);
-    for_each_clip_core(split, [&](const CoreWork& work, const std::vector<GradSegment>& segments) {
+    for_each_core_segments(split, [&](const CoreWork& work, const std::vector<GradSegment>& segments) {
         // The reader and the writer each carry the segments; their words are checked together.
         check_runtime_args(
             "clip_grads",
@@ -166,7 +153,7 @@ void ClipGradsProgramFactory::override_runtime_arguments(
     auto& compute_rt = tt::tt_metal::GetRuntimeArgs(program, kComputeKernel);
     const uint32_t norm_address = norm.buffer()->address();
     const uint32_t max_norm_bits = std::bit_cast<uint32_t>(args.max_norm);
-    for_each_clip_core(split, [&](const CoreWork& work, const std::vector<GradSegment>& segments) {
+    for_each_core_segments(split, [&](const CoreWork& work, const std::vector<GradSegment>& segments) {
         const auto& core = work.core;
         auto& reader_args = reader_rt[core.x][core.y];
         for (uint32_t i = 0; i < pow_sums.size(); ++i) {

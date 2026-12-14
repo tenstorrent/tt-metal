@@ -9,7 +9,7 @@
 
 namespace ttml::core {
 
-// Clip the gradients of the parameters up to a given maximum norm. If
+// Clip the gradients of the parameters up to a given maximum norm, finite and non-negative. If
 // error_if_nonfinite is true, an error is thrown if the norm of the gradients
 // is in {nan,inf,-inf}; checking reads the norm back to the host. p_norm_type
 // specifies which p-norm (https://en.wikipedia.org/wiki/Norm_(mathematics)#p-norm)
