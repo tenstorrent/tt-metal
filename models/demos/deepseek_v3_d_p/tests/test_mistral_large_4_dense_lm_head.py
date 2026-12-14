@@ -1,13 +1,11 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Mistral Large 4's LM head final logit soft cap (30), against the vLLM golden trace ``vllm-97854ebb-8193tok`` (bf16,
-H200): ``topk_indices`` / ``topk_logprobs`` (after the soft cap). Layer 0's accuracy, dense FFN included, is
-test_mistral_large_4_trace.py's.
+"""Check Mistral Large 4's final logit soft cap against the vLLM trace ``vllm-97854ebb-8193tok`` (bf16, H200).
 
-Soft cap: the device LM head (TtLMHead, the model's vocab 204800 column-parallel on the 4x4 ring, the checkpoint's
-weight) on the trace's last-layer hidden states. Top-1 does not depend on the cap (tanh is monotonic), so the gate is the error of the log-probabilities at the
-trace's top-100 tokens. The mutation (no cap) must fail it: 16-30 nats mean error, against 0.016-0.05 on the host and 0.11 on the device.
+ML4 prefill ends at the KV cache, so this standalone test applies the cap to the device LM head's output.
+The cap is monotonic and preserves top-1. The trace's top-100 log-probabilities distinguish the capped logits
+from the uncapped control.
 """
 
 from __future__ import annotations
@@ -130,10 +128,8 @@ def _checkpoint():
 @needs_trace
 @pytest.mark.timeout(900)
 def test_ml4_lm_head_softcap_vs_trace(mesh_device, device_params):
-    """TtLMHead at the model's vocab (204800, column-parallel on the TP ring, as TtPrefillTransformer builds it) with
-    the checkpoint's weight and the config's cap, on one tile of the trace's last-layer hidden states (32 steps, the
-    host final norm): its log-probabilities meet the trace's top-100 gate. The same head without the cap (the code path
-    of a model without one) must fail it."""
+    """Project one tile of final hidden states with the checkpoint's column-parallel head on a 4x4 mesh.
+    Only the capped logits should meet the trace's log-probability gate."""
     from models.demos.deepseek_v3_d_p.tt.tt_lm_head import TtLMHead
 
     if MOCK:
@@ -154,9 +150,7 @@ def test_ml4_lm_head_softcap_vs_trace(mesh_device, device_params):
         num_links=NUM_LINKS,
         topology=per_axis_topology(device_params["fabric_config"])[TP_AXIS],
         is_column_parallel=True,
-        final_logit_softcapping=CONFIG.final_logit_softcapping,
     )
-    assert head.final_logit_softcapping == 30.0
     tt_x = ttnn.from_torch(
         normed[None, None],
         mesh_mapper=ttnn.ShardTensor2dMesh(mesh_device, mesh_shape=mesh_device.shape, dims=(None, -1)),
@@ -165,18 +159,18 @@ def test_ml4_lm_head_softcap_vs_trace(mesh_device, device_params):
         dtype=ttnn.bfloat16,
     )
 
-    def run() -> torch.Tensor:
-        out, _ = head(tt_x, None)
+    def read_logits(out: ttnn.Tensor) -> torch.Tensor:
         logits = head.logit_to_host(out, device_id=0).reshape(steps, CONFIG.vocab_size).float()
         ttnn.deallocate(out)
         return logits
 
-    capped_logits = run()
-    head.final_logit_softcapping = None  # the mutation: the uncapped path every other model takes
-    uncapped_logits = run()
+    cap = CONFIG.final_logit_softcapping
+    assert cap == 30.0
+    tt_logits, _ = head(tt_x, None)
+    capped_logits = read_logits(ttnn.softcap(tt_logits, cap))
+    uncapped_logits = read_logits(tt_logits)
     capped, uncapped = (_logprob_error(x, reader, steps) for x in (capped_logits, uncapped_logits))
     # The cap op alone: the device's capped logits against the host cap of the device's own uncapped logits.
-    cap = CONFIG.final_logit_softcapping
     exact_cap = torch.tanh(uncapped_logits / cap) * cap
     cap_op_error = (capped_logits - exact_cap).abs().max().item()
     # The device matmul with an exact cap: capped minus this is the cap op's share of the error against the trace.
@@ -186,5 +180,5 @@ def test_ml4_lm_head_softcap_vs_trace(mesh_device, device_params):
         f"device matmul + exact cap {matmul_floor}; softcap op max |error| {cap_op_error:.4f}"
     )
     assert capped[0] <= LOGPROB_MEAN_ERROR_GATE and capped[2] >= TOP1_AGREEMENT_GATE, capped
-    assert uncapped[0] > LOGPROB_MEAN_ERROR_GATE, f"the uncapped mutation passed the gate: {uncapped}"
+    assert uncapped[0] > LOGPROB_MEAN_ERROR_GATE, f"the uncapped control passed the gate: {uncapped}"
     assert cap_op_error <= SOFTCAP_OP_MAX_ERROR, cap_op_error
