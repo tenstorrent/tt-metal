@@ -265,6 +265,18 @@ def prepare_conv3d_weight_state(
         state["weight"] = _prepare(w_hi)
 
 
+def _row_pieces(channels: int, value_bytes: int, payload_bytes: int) -> int:
+    """How many equal channel pieces a halo row is cut into so that each fits one fabric packet."""
+    for pieces in range(-(-channels * value_bytes // payload_bytes), channels + 1):
+        # The pieces are joined by a last-dim concat, which is bit-exact in fp32 only for rows of whole 64 B.
+        if pieces == 1 or (channels % pieces == 0 and (channels // pieces * value_bytes) % 64 == 0):
+            return pieces
+    raise ValueError(
+        f"a halo row of {channels} channels x {value_bytes} B has no equal cut into 64 B-aligned pieces "
+        f"within the {payload_bytes} B fabric payload"
+    )
+
+
 def _t_neighbor_pad(
     x_BTC: ttnn.Tensor,
     *,
@@ -290,6 +302,33 @@ def _t_neighbor_pad(
             )
             x_BTC = ttnn.concat([x_BTC, zr], dim=1)
         return x_BTC
+
+    B, T, C = x_BTC.shape
+    pieces = _row_pieces(C, x_BTC.element_size(), ttnn.get_tt_fabric_max_payload_size_bytes())
+    if pieces > 1:
+        # neighbor_pad_async sends a row as one fabric packet without checking its size, and a row wider than
+        # the payload hangs the mesh: exchange such a row in pieces that fit and join them.
+        step, joined = C // pieces, None
+        for start in range(0, C, step):
+            piece = ttnn.slice(x_BTC, [0, 0, start], [B, T, start + step])
+            padded = _t_neighbor_pad(
+                piece,
+                pad_left=pad_left,
+                pad_right=pad_right,
+                parallel_config=parallel_config,
+                ccl_manager=ccl_manager,
+                padding_mode=padding_mode,
+            )
+            ttnn.deallocate(piece)
+            if joined is None:
+                joined = padded
+                continue
+            # A padded piece is a ping-pong buffer that the piece after next overwrites: join it before that.
+            grown = ttnn.concat([joined, padded], dim=2)
+            if start > step:
+                ttnn.deallocate(joined)
+            joined = grown
+        return joined
 
     outer_dims = x_BTC.shape[0]
     num_links = max(1, min(outer_dims, ccl_manager.num_links))
