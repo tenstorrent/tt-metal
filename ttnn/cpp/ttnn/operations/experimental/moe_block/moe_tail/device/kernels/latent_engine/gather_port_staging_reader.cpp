@@ -13,26 +13,11 @@
 
 #include "ttnn/cpp/ttnn/operations/experimental/moe_block/common/kernels/moe_block_args.hpp"
 #include "ttnn/cpp/ttnn/operations/experimental/moe_block/moe_tail/device/kernels/latent_engine/gather_port_common.hpp"
-#include "ttnn/cpp/ttnn/operations/experimental/moe_block/moe_tail/device/kernels/latent_engine/short_ports.hpp"
 #include "api/debug/kernel_profiler.hpp"
-
-namespace short_ports = moe_tail_short_ports;
-
-// Check the last incoming pair needed by each relay batch (pairs 0..2
-// then 3..4). Only the four-step backward port reorders its local rows.
-// The eight-step ports both send 0,1,2,3,4 for each of two distinct steps.
-constexpr uint32_t relay_batch_end(uint32_t part, uint32_t pair) {
-    if (pair < 3) {
-        return 2;
-    }
-    return row_tiles_per_chunk == 5 && part == 2 ? 3 : 4;
-}
 
 void kernel_main() {
     moe_block_args::load();  // (my args: this chip's block of the DRAM table, common/args_table.hpp)
     const uint32_t landing_base = get_write_ptr(landing_cb), poll = get_write_ptr(poll_cb);
-    constexpr bool direct_start = get_named_compile_time_arg_val(moe_tail_named_args::kDirectStart) != 0;
-    StagingCursor staging;
     size_t arg_index = 0;
     const uint32_t words_base = get_write_ptr(CB_STEP_WORDS);  // (the owners' landed words: counted per block)
     const uint32_t num_units = moe_block_args::arg(arg_index++);
@@ -48,7 +33,6 @@ void kernel_main() {
     // (two groups in flight: a group's pages pushed once its reads are issued, its packet count (what the sender waits
     // for first) once they landed - its transaction id's barrier, after the next group's reads went out: a barrier a
     // group was the reader's - and the gather's - pace, ~16 GB/s a link of 23.7)
-    bool first_group = small_groups || direct_start;
     uint32_t packets = 0, group_l1 = 0, transaction_id = 1, pending_packets = 0, pending_transaction_id = 0;
     auto land_pending = [&]() {
         if (pending_transaction_id) {
@@ -60,8 +44,7 @@ void kernel_main() {
         }
     };
     auto flush = [&]() {
-        cb_push_back(staging.cb(), staging.pages());
-        staging.advance();
+        cb_push_back(staging_cb, group_pages);
         land_pending();
         pending_packets = packets, pending_transaction_id = transaction_id, transaction_id = 3 - transaction_id,
         packets = 0;
@@ -114,37 +97,25 @@ void kernel_main() {
                 share_k_ranges,
                 [&](uint32_t pair, uint32_t step, uint32_t column, uint32_t offset, uint32_t bytes, bool) {
                     const uint32_t coord = moe_block_args::arg(column_xs + column);
-                    const uint32_t y = split_relay && pair == num_pairs ? 0 : moe_block_args::arg(pair_ys + pair);
+                    const uint32_t y = finish_workers && pair == num_pairs ? 0 : moe_block_args::arg(pair_ys + pair);
                     const uint32_t owner_x = !finish_workers || y ? coord & 255 : (coord >> 8) & 255;
                     const uint32_t owner_y = !finish_workers || y ? y : coord >> 24;
                     // Interleaved panels may belong to different rows. Refresh
                     // each panel's counters on its first nonempty share.
                     const uint32_t share = moe_block_args::arg(share_k_ranges + 2 * column);
                     // Each relay starts partway through one of the two panels.
-                    const bool paired = split_relay && part != 0;
-                    const bool start = paired            ? share % 14 == 0
-                                       : pipeline_panels ? (share == 0 || share == 28)
-                                                         : column == first_column;
-                    constexpr bool four_steps = transport_mask == moe_tail_transport::kRectangular &&
-                                                landed_group_columns == 1 && max_steps == 4 &&
-                                                row_tiles_per_chunk == 5 && num_pairs == 5 && engine_columns == 11;
-                    constexpr bool eight_steps = alternate_staging && landed_group_columns == 1;
-                    const bool relay = (four_steps || eight_steps) && part != 0;
-                    if (offset == 0 && start && !relay && !paired) {
-                        const uint32_t end = pipeline_panels && share == 0 ? engine_columns / 2 : end_column;
+                    const bool paired = finish_workers && part != 0;
+                    const bool start = paired           ? share % 14 == 0
+                                       : finish_workers ? (share == 0 || share == 28)
+                                                        : column == first_column;
+                    if (offset == 0 && start && !paired) {
+                        const uint32_t end = finish_workers && share == 0 ? engine_columns / 2 : end_column;
                         poll_row(step, y, column, end);
                         noc_async_read_barrier_with_trid(poll_id);
                     }
-                    // For local input the first poll fills the counters for the remaining
-                    // owners. Only the local prefix bypasses the staging queue.
-                    if (direct_start && part == 0 && short_ports::pushes(pair, column)) {
-                        return;
-                    }
-                    const bool probe =
-                        offset == 0 && (paired  ? start
-                                        : relay ? start && (pair == 0 || pair == 3)
-                                                : *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(
-                                                      poll_buffer + STEP_WORD_BYTES * column) < expected);
+                    const bool probe = offset == 0 && (paired ? start
+                                                              : *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(
+                                                                    poll_buffer + STEP_WORD_BYTES * column) < expected);
                     if (probe) {
                         // All shares in each relay group came over one ordered link. The
                         // final packet of a share flushes the link's preceding writes
@@ -160,9 +131,6 @@ void kernel_main() {
                             const uint32_t xy = moe_block_args::arg(column_xs + column + 1);
                             x = y ? xy & 255 : (xy >> 8) & 255;
                             row = y ? y : xy >> 24;
-                        } else if (relay) {
-                            x = moe_block_args::arg(column_xs + (part == 1 ? 4 : 10)) & 255;
-                            row = moe_block_args::arg(pair_ys + relay_batch_end(part, pair));
                         }
                         const uint64_t counter = get_noc_addr(x, row, step_words + STEP_WORD_BYTES * step);
                         auto landed = [&]() {
@@ -182,22 +150,16 @@ void kernel_main() {
                         }
                     }
                     if (packets == 0) {
-                        cb_reserve_back(staging.cb(), staging.pages());
-                        group_l1 = get_write_ptr(staging.cb());
+                        cb_reserve_back(staging_cb, group_pages);
+                        group_l1 = get_write_ptr(staging_cb);
                     }
                     noc_async_read_set_trid(transaction_id);
                     noc_async_read(
                         get_noc_addr(owner_x, owner_y, landing + step * max_share_tiles * tile_bytes + offset),
-                        group_l1 + packets * staging_pages * tile_bytes + payload_start,
+                        group_l1 + packets * staging_pages * tile_bytes,
                         bytes);
                     if (++packets == packets_per_group) {
                         flush();
-                        // Let the sender start without waiting for a second group.
-                        // Later groups overlap reads on the two transaction IDs.
-                        if (first_group) {
-                            land_pending();
-                            first_group = false;
-                        }
                     }
                 });
         }

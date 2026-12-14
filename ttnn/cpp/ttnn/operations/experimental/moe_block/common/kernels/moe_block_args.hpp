@@ -124,37 +124,21 @@ FORCE_INLINE uint32_t block_l1_address() {
     }
 }
 
-// The six table descriptor words precede the per-launch source addresses.
-FORCE_INLINE uint32_t source_address(uint32_t index) { return get_common_arg_val<uint32_t>(kCommonIndex + 6 + index); }
-
-// Dataflow kernels may overlap independent reads with the argument page.
-// Use a separate, nonzero transaction ID for the page. The callback must
-// switch to its own ID before reading and fence its data before consuming it.
-// Table-backed arguments become available only after this function returns.
-template <uint32_t TableTrid, typename Work>
-FORCE_INLINE void load_with_work(Work&& work) {
+inline void load() {
     if constexpr (kEnabled) {
         constexpr uint32_t a = kCommonIndex;
         const uint32_t table = get_common_arg_val<uint32_t>(a), block = get_common_arg_val<uint32_t>(a + 1);
         const uint32_t banks = get_common_arg_val<uint32_t>(a + 2), gx = get_common_arg_val<uint32_t>(a + 3);
         const uint32_t l1 = block_l1_address();
         const uint32_t page = get_absolute_logical_y() * gx + get_absolute_logical_x();
-        if constexpr (TableTrid != 0) {
-            noc_async_read_set_trid(TableTrid);
-        }
         noc_async_read(get_noc_addr_from_bank_id<true>(page % banks, table + (page / banks) * block), l1, block);
-        if constexpr (TableTrid != 0) {
-            work();
-            noc_async_read_barrier_with_trid(TableTrid);
-        } else {
-            noc_async_read_barrier();
-        }
+        noc_async_read_barrier();
         g_block = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(l1);
         g_base = 0;
         const uint32_t n = g_block[kFixupsAt];
         for (uint32_t k = 0; k < n; ++k) {  // (this launch's buffer addresses onto their args' offsets)
             const uint32_t e = g_block[kFixupsAt + 1 + k];
-            g_block[e & 0xFFFF] += source_address(e >> 16);
+            g_block[e & 0xFFFF] += get_common_arg_val<uint32_t>(a + 6 + (e >> 16));
         }
         if constexpr (kPeerPageSender) {
             // (the compute kernel's args, from word kPeerAt of this block: one page of its CB, fixups applied)
@@ -166,10 +150,6 @@ FORCE_INLINE void load_with_work(Work&& work) {
             cb_push_back(kPeerCb, 1);
         }
     }
-}
-
-inline void load() {
-    load_with_work<0>([]() {});
 }
 
 // (set_base offsets the args of a kernel with several blocks)

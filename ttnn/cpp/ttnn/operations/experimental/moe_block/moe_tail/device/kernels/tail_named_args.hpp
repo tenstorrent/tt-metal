@@ -10,11 +10,11 @@
 // Which kernel takes which names:
 //   latent engine, engine_dram_reader / engine_row_exchange_writer (engine_common.hpp): the engine group, the row
 //     blocks and kTransportMask; the reader also kRowsBlockStrideBytes, kSharedExpertBlockStrideBytes, kMaxShareTiles
-//     and kOutputBlockStrideBytes and kShiftLowerHalf; the writer also kReductionColumn and kDirectStart
+//     and kOutputBlockStrideBytes and kShiftLowerHalf; the writer also kReductionColumn
 //   latent engine, engine_norm_projection_compute: kKHalfTiles, kEngineColumns, kMaxShareTiles,
 //     kInverseLatentDimBits, kNormEpsBits, kExchangeTiles, kRowBlocks, kMaxSteps
 //   latent engine, gather_port_staging_reader / gather_port_fabric_sender (gather_port_common.hpp): the gather port
-//     group, kRowBlocks and kDirectStart
+//     group, kRowBlocks
 //   all-to-all, the workers: kWorkerColumns, kHasSharedExpert (writer and compute), kRowBlocks and the block strides of
 //     the buffers the kernel addresses, kSkipPadding, kOutputSlots (worker writer and port reader)
 //   all-to-all, port_staging_reader / port_fabric_sender (port_common.hpp): the all-to-all port group, kRowBlocks (the
@@ -60,10 +60,8 @@ inline constexpr const char* kInverseLatentDimBits = "inverse_latent_dim_bits"; 
 inline constexpr const char* kNormEpsBits = "norm_eps_bits";                     // the rmsnorm's eps, fp32 bits
 
 // ---- the latent engine's gather ports (gather_port_common.hpp) ----
-inline constexpr const char* kDirectStart = "direct_start";
 inline constexpr const char* kTransportMask = "transport_mask";  // 0 uses the standard whole-tile schedule
 inline constexpr const char* kTilesPerPacket = "tiles_per_packet";
-inline constexpr const char* kPacketsPerGroup = "packets_per_group";
 inline constexpr const char* kLandedGroupColumns = "landed_group_columns";
 inline constexpr const char* kStagingCb = "staging_cb";
 inline constexpr const char* kPacketCountCb = "packet_count_cb";
@@ -74,8 +72,6 @@ inline constexpr const char* kLandingCb = "landing_cb";
 inline constexpr const char* kOutputSlots = "output_slots";
 inline constexpr const char* kRecycleSlots = "recycle_slots";
 inline constexpr const char* kReadyWords = "ready_words";
-inline constexpr const char* kPacketsPerDestination = "packets_per_destination";
-inline constexpr const char* kPacketSlots = "packet_slots";
 inline constexpr const char* kTailLinks = "tail_links";
 inline constexpr const char* kWorkerColumns = "worker_columns";
 inline constexpr const char* kHasSharedExpert = "has_shared_expert";  // 1: the workers add the shared expert

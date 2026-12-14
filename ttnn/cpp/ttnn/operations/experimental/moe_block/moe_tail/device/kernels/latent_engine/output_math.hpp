@@ -5,6 +5,8 @@
 #pragma once
 
 #include "api/compute/compute_kernel_api.h"
+#include "api/compute/reconfig_data_format.h"
+#include "api/compute/tile_move_copy.h"
 #include "api/compute/eltwise_unary/binop_with_scalar.h"
 #include "api/compute/eltwise_unary/rsqrt.h"
 #include "ttnn/cpp/ttnn/operations/experimental/moe_block/moe_tail/device/kernels/tail_named_args.hpp"
@@ -14,8 +16,6 @@ constexpr uint32_t inverse_latent_dim_bits = get_named_compile_time_arg_val(moe_
 constexpr uint32_t norm_eps_bits = get_named_compile_time_arg_val(moe_tail_named_args::kNormEpsBits);
 // the output step's DEST: 0 the scale, 1 .. my finished columns (at most exchange_tiles - 1 = 3), 4 the partner's sum
 // of squares then the shared expert's tiles, 5 .. the partner's partials
-// For a two-tile group the shared expert fits in tiles 3 and 4 after forming the mean.
-constexpr uint32_t dest_shared_pair = 3;
 constexpr uint32_t dest_scale = 0, dest_mine = 1, dest_partner_sum = 4, dest_shared_expert = 4, dest_partner = 5;
 
 #ifdef TRISC_MATH
@@ -30,7 +30,7 @@ constexpr uint32_t vectors_per_scale = 2;
 constexpr uint32_t vectors_per_scale = 1;
 #endif
 
-template <uint32_t Count, bool Grouped, bool AddShared = false>
+template <uint32_t Count, bool Grouped>
 inline void tail_scale() {
     constexpr uint32_t stride = Grouped ? vectors_per_scale : 1;
 #pragma GCC unroll 8
@@ -52,23 +52,7 @@ inline void tail_scale() {
                     const uint32_t index = offset + face * 8 + parity;
                     const sfpi::vFloat mine = sfpi::dst_reg[(dest_mine + i) * 32 + index];
                     const sfpi::vFloat other = sfpi::dst_reg[(dest_partner + i) * 32 + index];
-#ifdef ARCH_BLACKHOLE
-                    if constexpr (AddShared) {
-                        static_assert(Grouped && Count == 2);
-                        // Round the product before adding the shared expert, as in the separate passes.
-                        const sfpi::vFloat sum = mine + other;
-                        sfpi::vFloat product;
-                        product = __builtin_rvtt_sfpmul(sum.get(), scale.get(), SFPMAD_MOD1_OFFSET_NONE);
-                        const sfpi::vFloat shared = sfpi::dst_reg[(dest_shared_pair + i) * 32 + index];
-                        const sfpi::vFloat one = 1.0f;
-                        sfpi::vFloat result;
-                        result = __builtin_rvtt_sfpmad(product.get(), one.get(), shared.get(), SFPMAD_MOD1_OFFSET_NONE);
-                        sfpi::dst_reg[(dest_mine + i) * 32 + index] = result;
-                    } else
-#endif
-                    {
-                        sfpi::dst_reg[(dest_mine + i) * 32 + index] = (mine + other) * scale;
-                    }
+                    sfpi::dst_reg[(dest_mine + i) * 32 + index] = (mine + other) * scale;
                 }
             }
         }
@@ -103,14 +87,14 @@ inline void tail_residual() {
 }  // namespace ckernel::sfpu
 #endif
 
-template <uint32_t Count, bool Grouped, bool AddShared = false>
+template <uint32_t Count, bool Grouped>
 ALWI void tail_scale_tile() {
     if constexpr (Grouped) {
         rsqrt_tile_init();
     } else {
         MATH((SFPU_UNARY_INIT(unused)));
     }
-    MATH((SFPU_UNARY_CALL(DST_SYNC_MODE, DST_ACCUM_MODE, tail_scale, (Count, Grouped, AddShared), 0, VectorMode::C)));
+    MATH((SFPU_UNARY_CALL(DST_SYNC_MODE, DST_ACCUM_MODE, tail_scale, (Count, Grouped), 0, VectorMode::C)));
 }
 
 ALWI void tail_mean_tile() {
@@ -229,7 +213,7 @@ inline void scale_vectors() {
 #endif
 #endif
 
-template <uint32_t Count, bool Grouped, bool Scheduled>
+template <uint32_t Count, bool Scheduled>
 ALWI void scaled_tile(bool reuse_scale = false) {
 #if defined(ARCH_BLACKHOLE) && !defined(DISABLE_SFPLOADMACRO)
     if constexpr (Scheduled) {
@@ -244,18 +228,38 @@ ALWI void scaled_tile(bool reuse_scale = false) {
         return;
     }
 #endif
-    tail_scale_tile<Count, Grouped>();
+    tail_scale_tile<Count, true>();
 }
 
-template <uint32_t Count, bool Scheduled>
+template <uint32_t Count>
 ALWI void add_residual_tile() {
 #if defined(ARCH_BLACKHOLE) && !defined(DISABLE_SFPLOADMACRO)
-    if constexpr (Scheduled && (Count == 2 || Count == 3)) {
-        MATH((SFPU_UNARY_INIT(unused)));
-        MATH((ckernel::sfpu::init_add_macros()));
-        MATH((SFPU_UNARY_CALL(DST_SYNC_MODE, DST_ACCUM_MODE, add_vectors, (Count), 0, VectorMode::RC)));
-        return;
-    }
-#endif
+
+    MATH((SFPU_UNARY_INIT(unused)));
+    MATH((ckernel::sfpu::init_add_macros()));
+    MATH((SFPU_UNARY_CALL(DST_SYNC_MODE, DST_ACCUM_MODE, add_vectors, (Count), 0, VectorMode::RC)));
+#else
     tail_residual_tile<Count>();
+#endif
+}
+
+// Each half of a five- or six-tile column owns two or three output tiles.
+// Projection cores and finish workers use the same FP32 rounding order.
+template <bool Scheduled>
+ALWI void finish_group(uint32_t count, uint32_t shared_cb, bool reuse_scale = false) {
+    if (count == 2) {
+        scaled_tile<2, Scheduled>(reuse_scale);
+    } else {
+        scaled_tile<3, Scheduled>(reuse_scale);
+    }
+    reconfig_data_format_srca(shared_cb);
+    copy_init(shared_cb);
+    for (uint32_t j = 0; j < count; ++j) {
+        copy_tile(shared_cb, j, dest_shared_expert + j);
+    }
+    if (count == 2) {
+        add_residual_tile<2>();
+    } else {
+        add_residual_tile<3>();
+    }
 }

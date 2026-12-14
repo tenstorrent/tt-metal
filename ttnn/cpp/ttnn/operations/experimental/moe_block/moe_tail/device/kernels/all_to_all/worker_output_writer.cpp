@@ -35,23 +35,7 @@ void kernel_main() {
             noc_async_read(shared.get_noc_addr(first_tile + col), dest + col * tile_bytes, tile_bytes);
         }
     };
-    constexpr bool early_shared = has_shared && !skip_padding && moe_block_args::kEnabled;
-    if constexpr (early_shared) {
-        // Source 1 in sources_of is the shared expert, refreshed on a cache hit. Only
-        // the starting column and delay are needed before the table arrives. The normal
-        // read barrier below still precedes publication of the first row.
-        moe_block_args::load_with_work<3>([&]() {
-            noc_async_read_set_trid(1);
-            const uint32_t address = moe_block_args::source_address(1);
-            const uint32_t start_delay = get_arg_val<uint32_t>(1);
-            if (start_delay != 0) {
-                riscv_wait(start_delay);
-            }
-            read_shared(address, get_arg_val<uint32_t>(0));
-        });
-    } else {
-        moe_block_args::load();
-    }
+    moe_block_args::load();
     size_t arg_index = 0;
     const uint32_t output_address = moe_block_args::arg(arg_index++), aux_address = moe_block_args::arg(arg_index++);
     const uint32_t first_column = moe_block_args::arg(arg_index++), start_delay = moe_block_args::arg(arg_index++);
@@ -85,9 +69,10 @@ void kernel_main() {
     uint32_t slot = 0;
     for (uint32_t block = 0; block < row_blocks; ++block) {
         if constexpr (has_shared && !skip_padding) {
-            if (block != 0 || !early_shared) {
-                read_shared(aux_address + block * shared_stride, first_column);
+            if (block == 0 && start_delay != 0) {
+                riscv_wait(start_delay);
             }
+            read_shared(aux_address + block * shared_stride, first_column);
         }
         const auto output = TensorAccessor(output_args, output_address + block * output_block_stride_bytes, tile_bytes);
         if (block == 0) {

@@ -32,7 +32,7 @@ def cases():
         ("xy4", MODELS["mistral_large_4"], 2560, 4, 2, True),
         ("xy4", MODELS["minimax_m4"], 2560, 3, 3, True),
         ("xy4", uneven, 2560, 2, 1, True),
-        ("4x4-y", glm, 4096, 3, 3, True),  # TP line, 48 packet slots and a recycled worker window
+        ("4x4-y", glm, 4096, 3, 3, True),  # TP line with a recycled worker window
     ]:
         shape, device_config, topology = MESHES[stage]
         yield pytest.param(

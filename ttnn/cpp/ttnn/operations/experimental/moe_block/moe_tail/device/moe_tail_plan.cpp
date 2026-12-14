@@ -9,8 +9,6 @@
 #include "moe_tail_plan.hpp"
 #include "kernels/latent_engine/transport.hpp"
 
-#include "kernels/latent_engine/short_ports.hpp"
-
 #include <algorithm>
 #include <numeric>
 
@@ -284,43 +282,13 @@ std::shared_ptr<const TailAllToAllPlan> make_tail_all_to_all_plan(
     }
     plan->port_union = CoreRangeSet(ranges);
     const auto grid = mesh.compute_with_storage_grid_size();
-    // Wide single-pass rings benefit from fewer workers. On lines and multi-pass rings,
-    // spread the first reads over at least 32 workers when the grid and tile divisors permit.
-    const uint32_t tiles_per_pass = geometry.pages_per_run * geometry.num_dram_banks;
-    if (!plan->ring || geometry.block_tiles > tiles_per_pass) {
-        constexpr uint32_t target_workers = 32;
-        for (uint32_t columns = geometry.worker_columns; columns > 0; --columns) {
-            const uint32_t workers = geometry.hidden_tiles / columns;
-            if (workers >= target_workers && geometry.block_tiles % columns == 0 &&
-                grid.x * grid.y >= taken.size() + workers) {
-                plan->geometry.worker_columns = columns;
-                plan->geometry.num_workers = workers;
-                break;
-            }
-        }
-    }
-
-    // A full bank pass sends one packet per bank. Choose a common slot count for the whole mesh
-    // that repeats each port's routes and allows the sender to release eight packets at a time.
-    if (geometry.block_tiles % tiles_per_pass == 0 && geometry.num_dram_banks % plan->num_links == 0) {
-        plan->packets_per_destination = geometry.block_tiles / (geometry.pages_per_run * plan->num_links);
-        constexpr uint32_t max_slots = 48, max_pages = 192;
-        uint32_t period = moe_tail_all_to_all::kFlushRuns;
-        for (uint32_t source = 0; source < tp_size; ++source) {
-            for (auto dir : {TailDirection::Forward, TailDirection::Backward}) {
-                const auto count = static_cast<uint32_t>(plan->schedule.destinations(source, dir).size());
-                if (count > 0 && period <= max_slots) {
-                    period = std::lcm(period, count * plan->packets_per_destination);
-                }
-            }
-        }
-        // Bound storage for large periods. Such ports keep a route template per destination.
-        const uint32_t slots = std::max(plan->packet_slots, period);
-        if (slots <= max_slots && slots * (geometry.pages_per_run + 1) <= max_pages) {
-            plan->packet_slots = slots;
-        } else {
-            plan->packets_per_destination = 0;
-        }
+    // With two destinations the widest workers leave too few concurrent DRAM readers.
+    // Keep a whole number of workers per destination and respect the free grid.
+    constexpr uint32_t tp2_columns = 6;
+    if (tp_size == 2 && geometry.worker_columns > tp2_columns && geometry.block_tiles % tp2_columns == 0 &&
+        geometry.hidden_tiles / tp2_columns + taken.size() <= grid.x * grid.y) {
+        plan->geometry.worker_columns = tp2_columns;
+        plan->geometry.num_workers = geometry.hidden_tiles / tp2_columns;
     }
     for (uint32_t y = 0; y < grid.y && plan->workers.size() < geometry.num_workers; ++y) {
         for (uint32_t x = 0; x < grid.x && plan->workers.size() < geometry.num_workers; ++x) {
@@ -600,7 +568,6 @@ std::shared_ptr<const TailEnginePlan> make_tail_engine_plan(
         if (wide.arena_bytes <= capacity_bytes) {
             // Bit i selects logical column i, counting from the low bit.
             plan->transport_mask = split_finish ? moe_tail_transport::kFolded : moe_tail_transport::kRectangular;
-            plan->packets_per_group = split_finish ? 8 : 4;
             // Each rectangular owner can start when its second packet arrives.
             // Folded streams amortize one flushed increment across two owners.
             plan->landed_group_columns = split_finish ? 2 : 1;
@@ -629,7 +596,7 @@ std::shared_ptr<const TailEnginePlan> make_tail_engine_plan(
                 allowed.emplace_back(x, 0);
             }
         }
-        const auto cores = place_ports(mesh, row_plan, allowed, &resources.first_hops(), /*joint_row=*/true);
+        const auto cores = place_ports(mesh, row_plan, allowed, &resources.first_hops());
         std::set<std::pair<size_t, size_t>> taken;
         std::vector<CoreRange> ranges;
         for (const auto& [key, core] : cores) {
@@ -651,12 +618,7 @@ std::shared_ptr<const TailEnginePlan> make_tail_engine_plan(
                             plan->geometry.finished_ring_pages == 6 &&
                             capacity_bytes >= 14 * 8 * kFp32TileBytes + 48 * kBf16TileBytes;
         const uint32_t half_rows = engine_rows / 2;
-        namespace short_ports = moe_tail_short_ports;
-        const std::array<uint32_t, 4> edge_rows = {
-            short_ports::forward_row(false),
-            short_rows ? short_ports::forward_row(true) : 8u,
-            short_ports::backward_row(false),
-            short_ports::backward_row(true)};
+        const std::array<uint32_t, 4> edge_rows = {0, short_rows ? 9u : 8u, 5, 2};
         const std::array<uint32_t, 4> port_rows =
             plan->shift_lower_half
                 ? edge_rows
@@ -666,7 +628,8 @@ std::shared_ptr<const TailEnginePlan> make_tail_engine_plan(
         for (uint32_t direction_index = 0; direction_index < 2; ++direction_index) {
             for (uint32_t link = 0; link < 2; ++link) {
                 const uint32_t row = port_rows[2 * direction_index + link];
-                const CoreCoord core(plan->shift_lower_half ? short_ports::port_column(row) : engine_columns, row);
+                const CoreCoord core(
+                    plan->shift_lower_half ? (row < half_rows ? engine_columns : 0) : engine_columns, row);
                 plan->ports[{direction_index == 0 ? TailDirection::Forward : TailDirection::Backward, link}] = core;
                 ranges.emplace_back(core, core);
             }
@@ -682,12 +645,12 @@ std::shared_ptr<const TailEnginePlan> make_tail_engine_plan(
         }
     }
     const auto& geometry = plan->geometry;
-    // (a port core holds the landing CB (its base names the engine's landing slots), its staging (three groups: one
-    // sending, one landing, one being issued), the group counts and the poll words)
-    const uint32_t port_bytes = moe_tail_transport::step_words_bytes(geometry.max_steps, geometry.engine_columns) +
-                                geometry.max_steps * geometry.max_share_tiles * kBf16TileBytes +
-                                3 * plan->packets_per_group * plan->staging_pages_per_packet() * kBf16TileBytes + 64 +
-                                plan->poll_bytes();
+    // Ports reserve the same landing addresses as the engine, plus a packet ring and polling scratch.
+    const uint32_t port_bytes =
+        moe_tail_transport::step_words_bytes(geometry.max_steps, geometry.engine_columns) +
+        geometry.max_steps * geometry.max_share_tiles * kBf16TileBytes +
+        moe_tail_transport::kStagingPackets * plan->staging_pages_per_packet() * kBf16TileBytes + 64 +
+        plan->poll_bytes();
     TT_FATAL(
         port_bytes <= capacity_bytes,
         "moe_tail (engine): a port core's L1 {} KB > {} KB",
