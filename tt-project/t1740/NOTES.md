@@ -854,7 +854,7 @@ NEXT (the wake after the wait; read the on-pass output tail first):
   safe to run twice): it sends ttproject the render-ended note once and notes `SENT render-ended: <id>`. The rest of
   NEXT above holds unchanged; "read the on-pass output" there means the output of that command.
 
-## Run 7146, 19:00-19:25 PST 12-13: the forwards ended, a detached driver takes the end of the render
+## Run 7146, 19:00-19:15 PST 12-13: the forwards ended, a detached driver takes the end of the render
 
 - Woken because the probe `wait1770.sh` exited 255 on a short ssh drop (19:00 PST; ssh answered again 19:01 PST).
   The probe now answers a failing ssh with its waiting line and exit 1 (it is no longer the wait's probe, see below).
@@ -869,7 +869,7 @@ NEXT (the wake after the wait; read the on-pass output tail first):
 - Our folder on the box (looked at 19:10 PST): 66 G, 63 G of it `dl` (the downloaded model files), all files ours,
   `lnk/venv` and `model/*` are links (rm does not follow them).
 - Copies from the box run at about 1.4 MB/s through `ttp copy -- rsync` (the bridge copy lane).
-- Detached driver `tt-project/t1740/end1770.sh` (started 19:17 PST, job end1770 of run 7146, log
+- Detached driver `tt-project/t1740/end1770.sh` (started 19:12 PST, job end1770 of run 7146; stage 0 passed 19:13:11 PST: 8 files equal to the box's sha256, log
   tt-project/state/runs/7146/end1770.log, stage files in /home/smarton/fasth3/data/t1740/lx243/end/): 0 the early
   copy; 1 a look a minute at the render's rc file (still running at 20:20 PST: exit 5); 2 `FETCH_ONLY=1 lx243.sh`
   (frames.tar, final latents, record; FILES.sha256); 3 `ended1770.sh` (note to ttproject, `SENT render-ended:`);
@@ -877,7 +877,7 @@ NEXT (the wake after the wait; read the on-pass output tail first):
   mark `end/GONE`); 5 if no process with fasth3 in its command line runs there: the reply to Quad's note
   dab26b34338cddb6 (id in lx243/quad-note.id) and `SENT render-ended quad:`; 6 `lx243.sh` (encode, dark96.py,
   darkL.py rows). Exit 0 all stages ran; 4 render failed or gone; 5 slip; 7 fetch not complete.
-- hb1770b: stop file touched 19:19 PST (it ends at its next round, about 19:20 PST), so nothing of ours looks at the
+- hb1770b: stop file touched 19:12 PST (it ends at its next round, about 19:20 PST), so nothing of ours looks at the
   box after the notes.
 
 NEXT (the wake after `ttp detach --check tt-project/state/runs/7146/end1770.rc`):
