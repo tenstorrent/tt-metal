@@ -93,3 +93,26 @@ video [1,24,32,48,84], audio [356,32]. Prompt: cases.json key ex4, field video_p
 ## Exact next step
 
 Launch the authors'-side subagent; write and stage the device kit; send the forward-1 dump job.
+
+## State at 04:20 PST (run 7342, after compaction 3)
+
+Done since 04:10 PST:
+- pkghop1876.sh rc `0 0 0 0` (04:11:52 PST): the authors' fp32 block 0 inputs are on yyz2-d30u08 `in/b0-authors/`
+  (proj_in.pt rebuilt there by mkproj1876.py, rel L2 1.8e-07 against the authors' own).
+- Fed arm: broker job 161 on yyz2-d30u08 (`dev-fed`, sent 04:12:26 PST, rc 0 after 77 s, chip clock 1350 MHz on 32 chips
+  inside the job, load1 9.12). Box seconds recorded. Row subset written there (73 points, 04:15 PST).
+- `fedchain` (detached, fedchain1876.sh): back1876.sh dev-fed brought v.pt, va.pt, scalars.json, points.json, job.rc,
+  job.log to blx04 `dev/dev-fed/` (04:17:57 PST); then `HOP_ROUNDS=1 hop1876.sh dev-fed` copies the subset (round 1:
+  inputs, blocks 0-5, velocity) to yyz2-d26u08 `sub-dev-fed/`.
+- The authors' bf16 run ended rc 0 (04:13 PST); the authors' fp32 run is at about block 16 (191 s a block: block 29
+  about 05:02 PST, block 49 about 06:06 PST, then `detach/blk-fp32.rc`).
+- hop-ptext round 2 (device rows of blocks 6-49 of job 152) to yyz2-d26u08 `sub-dev-f1-ptext/` still copying.
+
+Next steps:
+1. When `sub-dev-fed/` on yyz2-d26u08 has rows.json, packed.pt and block00.pt: compare with
+   `--ours-fed sub-dev-fed` (out `logs/T-blocks.md`), read the fed block 0 row, copy the table to blx04 `tables/`,
+   post a note line.
+2. Fed arm's velocity against the authors' fp32: tmp/vfirst1876.py with the folder as argument (fasth3-cpu on blx04).
+3. Wait (hand off `waiting`) for the authors' fp32 block 29 (rule's blocks 0..29), then the full compare, RULE.txt,
+   tables + RESULT.md, `ROWS lightx2v block read:` lines, the reply to ltx-rt-mac (`ttp note --reply e507442db34a726d`),
+   obligation o928 receipt, result.json.

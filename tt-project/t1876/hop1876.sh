@@ -14,6 +14,7 @@ mkdir -p "$L"
 CP "${FIRST[@]}" "$S" "$L"; a=$?
 CP "${FIRST[@]}" "$L" "$R"; b=$?
 echo "[hop1876 $TAG $(TZ=America/Los_Angeles date '+%H:%M:%S PST')] round 1 rc $a $b"
+[ "${HOP_ROUNDS:-2}" = 1 ] && { [ $a = 0 ] && [ $b = 0 ]; exit; }
 CP "$S" "$L"; a=$?
 CP "$L" "$R"; b=$?
 echo "[hop1876 $TAG $(TZ=America/Los_Angeles date '+%H:%M:%S PST')] round 2 rc $a $b: $(ls "$L" | wc -l) files"
