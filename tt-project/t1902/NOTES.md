@@ -16,3 +16,16 @@ State 09:20 PST 12-14 (run 7426):
 Next step: write drive1902.py and box/flash1902.sh here, stage, ledger entry, send the one job, tell ltx-rt-mac.
 After the job: fetch rows to /home/smarton/fasth3/data/t1902/, CPU run of the first differing layer (authors'
 module) to say which shape moved, replies to cfc436bdf20ece2b, `ROWS voice encode first layer:` note, result.json.
+
+## 09:35 PST: driver written
+
+- `tt-project/t1902/drive1902.py` (test `test_t1902loc`) is written and compiles. Not yet staged on the box.
+  Rows go to `<out>/loc.jsonl`: prov (before the device opens), input, load, plain A1/B1 (against task 1892's saved
+  bytes), cap per tap, hooked, cmp per tap, first, tensor (sha256 per saved tensor), prov_end. Tensors under `<out>/t/<arm>/`.
+  Env beyond drive1886par.py: `T1902_IN` (saved case file), `T1902_SUMS` (tree sums file), `MINIMAX_H3_AUDIO_T_SHARD=0`.
+- Next: write `tt-project/t1902/box/flash1902.sh` (copy of the guard/run part of `tt-project/t1886/flash1886.sh`,
+  Q=$T/t1902, tree-0ef5cfaa8ead, `-k test_t1902loc`), build `in/randn60800.pt` from
+  `/home/smarton/fasth3/data/t1886/edge/edge0a/par.pt`, stage on the box under `/mnt/raid/smarton/fasth3-d30u08/t1902/`
+  (bin/ with drive1902.py, drive1842.py and vae_audio_mod.py copied from `../t1886/bin/`, job.env, cwd/, home/, out/, in/),
+  ledger entry, then ONE job: `send.sh run yyz2-d30u08 1902 loc1 570 ...` under `ttp detach t1902-job`. Tell ltx-rt-mac when sent.
+- The job is NOT sent yet.
