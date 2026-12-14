@@ -483,3 +483,43 @@ Exact next step:
    `ttp detach` on the CPU box with the cores (not blx04, not yyz2-d30u08), nice 19, at most 24 threads;
    E_D / E_R rows; `ROWS voice matched ref:` note; rows to ltx-rt-mac (`ttp note --reply e507442db34a726d`).
 5. Correct MATCHED-REF-DUMP.md section 2.3 (a hash match is a cross-check, never proof of the historical bytes).
+
+## 15:33 PST 12-14 (run 7529, after the 8th compaction: hand-off `waiting`)
+
+State:
+- Kit on yyz2-d30u08 is `STAGED bb219f4866548a74` (not 3be8e54924189aa5: the driver's `_sources` was hardened after
+  that, commit ffd897bcee65, then restaged; self-test, selfbreak 1-3 and collect pass on it).
+- The one contract job is launched detached: `ttp detach --step none t1870-p1 --idle-ok "waits on the yyz2-d30u08
+  broker" -- bash tt-project/t1870/send-p1.sh`, started about 15:28 PST, pid 2244529, log
+  `tt-project/state/runs/7529/t1870-p1.log` (empty until the gate opens or gives up), rc file
+  `tt-project/state/runs/7529/t1870-p1.rc`. Its gate waits up to 90 min (to about 16:58 PST) while a job of task 1908
+  or 1916 runs or waits in the broker's queue. At 15:32 PST: job 366 (task 1891) running, queued 367 (1891), 368
+  (1918), 369 / 374 / 375 (task 1916), 370-372 (another owner's). Host load on the box 16. No `rc/p1`, no
+  `p/forwards-p.log` on the box: nothing sent yet.
+- A read-only review of the real-device path of `drive1870p.py` (subagent, tree 0ef5cfaa8ead) found no blocker.
+- `MATCHED-REF-DUMP.md` corrected (commit 857664137f55): a hash equal to job 259's is a regression cross-check, never
+  proof; only the new bound pair is scored.
+- The constructed CPU reference is rendered by `tt-project/t1870/ref1870.py` (not `gen1870.py`, which writes the
+  packet's README). Its hooks: `before_forward` (line 758, keeps `start-rows.pt`), `after_forward` (780, writes
+  `forward<NN>.pt` with x, xa, timestep, r, v, va), `forward_or_replay` (813). The matched forward 0 is NOT written yet.
+
+Exact next step (the wake):
+1. `tail -n 30 tt-project/state/runs/7529/t1870-p1.log` and the rc file.
+   - rc 75 and "nothing sent": the gate gave up (1916 still in the queue). Launch the same detach again (a new name
+     in the new run folder), hand off `waiting` on its check.
+   - The job ran: `RC <code> SECONDS <s>` and the `QUIET` row are in the log; on the box read
+     `/mnt/raid/smarton/fasth3-d30u08/t1870/p/out/p1/` (`run-*.log`, `dump/meta.json`, `dump/SHA256SUMS`) and
+     `p/forwards-p.log` (2 lines expected). A refusal before the forward (ledger 0 of 2): quote the first error line
+     and the last 20 lines; NO automatic second job.
+2. `ttp note "TIME voice matched ref: ..."` (seconds, AICLK, 1-minute host load, the QUIET row's clean flag).
+3. Pull the dump (`ttp copy -- rsync`) to `/home/smarton/fasth3/data/flash-fl-voice-cpu-ref/job-dump/`; cross-check
+   against job 259's hashes (list in the section of 15:22 PST; regression only; list each mismatch; a velocity or
+   saved hash that differs: no second job, write what differs and the set-up of each).
+4. One matched CPU forward 0: a variant of `ref1870.py` fed from the dump (`prompt-embeds-v0.npy`,
+   `text-token-tags.npy`, request rows, endpoint rows as consumed, `D-/R-in-v.npy`, `-in-a.npy`, the R voice rows
+   widened to fp32, t and r, the index arrays; no text / endpoint re-encoding, no noise redraw), on the CPU box with
+   the cores (read load / memory / disk of yyz2-d26u08, yyz2-c31u02, yyz2-c21u08; never blx04, no new render on
+   yyz2-d30u08), nice 19, at most 24 threads, `ttp detach --remote`; about 4 to 5.5 h: hand off `waiting` on its check.
+5. E_D = RMS(v_D - A), E_R = RMS(v_R - A) in float64; the two inequalities of the contract; `ROWS voice matched ref:`
+   note and the same to ltx-rt-mac (`ttp note --reply e507442db34a726d`, at most 1000 characters, the box, tree
+   commit, device set, AICLK, `[Authored by AI]`).
