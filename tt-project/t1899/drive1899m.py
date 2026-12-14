@@ -155,7 +155,10 @@ def _run(mesh_device):
 
         image = Image.open(ins["first"]).convert("RGB")
         read_s = time.perf_counter() - t
-        out = pipeline(prompt, seed=seed, on_event=on_event, image=image, num_frames=FRAMES, height=H, width=W)
+        # ef845e9eb28a keeps the base default of 50 steps for a plain Turbo adapter; the main Console's runner
+        # is written against defaults the step count to the adapter's (4 forwards = 5 grid points).
+        out = pipeline(prompt, seed=seed, on_event=on_event, image=image, num_frames=FRAMES, height=H, width=W,
+                       num_inference_steps=5)  # fmt: skip
         call_s = time.perf_counter() - t
         video = out.video
         video = video.result() if hasattr(video, "result") else video
