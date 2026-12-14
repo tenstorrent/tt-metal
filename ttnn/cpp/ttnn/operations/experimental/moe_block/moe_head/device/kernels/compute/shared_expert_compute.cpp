@@ -180,6 +180,7 @@ void router_logits() {
     DeviceZoneScopedN("SE-RTRMM");
     // (every core the same count; past the experts: unused tiles)
     constexpr uint32_t expert_tiles = router_expert_tiles_per_column;
+    constexpr bool x_by_step = get_named_compile_time_arg_val(names::kRouterXByStep);
     // (router_iterations of them: router_core_row_tiles of my rows each)
     for (uint32_t iteration = 0; iteration < router_iterations; ++iteration) {
         // (a K chunk's expert_tiles x row tiles partials in DEST, then fp32 into router_out_cb with the packer's L1
@@ -202,14 +203,14 @@ void router_logits() {
             pack_reconfig_l1_acc(k_chunk > 0 ? 1 : 0);
             for (uint32_t row_group = 0; row_group < router_core_row_tiles; row_group += router_row_tiles_per_group) {
                 tile_regs_acquire();
-                // W is [expert, K] and X is [K, row]. Reuse one X tile across the
+                // W is [expert, K]. Reuse one X tile across the
                 // entire expert block while accumulating each score in increasing K order.
                 for (uint32_t k = 0; k < router_k_chunk_tiles; ++k) {
                     matmul_block_at<router_logits_fidelity>(
                         router_w_cb,
                         router_x_cb,
                         k,
-                        k * router_core_row_tiles + row_group,
+                        x_by_step ? row_group * router_k_chunk_tiles + k : k * router_core_row_tiles + row_group,
                         0,
                         /*transpose=*/1,
                         router_row_tiles_per_group,

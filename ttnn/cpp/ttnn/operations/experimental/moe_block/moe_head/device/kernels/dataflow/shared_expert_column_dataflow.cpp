@@ -409,12 +409,18 @@ void process_row_block(const ColumnDataflowArgs& args, uint32_t block, uint32_t&
                     }
                 }
             };
-            if (prefetch && is_router_w_lead && iteration == 0) {
-                for (uint32_t k_chunk = 0; k_chunk < router_k_chunks; ++k_chunk) {
-                    noc_async_read_set_trid(k_chunk + 1);
-                    read_weights(k_chunk, args.w_own_address + k_chunk * router_w_round_bytes);
-                }
+            // Give the first X step a head start on DRAM. In this layout the first
+            // router round can run before the row finishes loading the other steps.
+            constexpr bool stagger = get_named_compile_time_arg_val(names::kRouterXByStep);
+            auto prefetch_weights = [&](uint32_t k_chunk) {
+                noc_async_read_set_trid(k_chunk + 1);
+                read_weights(k_chunk, args.w_own_address + k_chunk * router_w_round_bytes);
                 noc_async_read_set_trid(0);
+            };
+            if (prefetch && is_router_w_lead && iteration == 0) {
+                for (uint32_t k_chunk = 0; k_chunk < (stagger ? 1 : router_k_chunks); ++k_chunk) {
+                    prefetch_weights(k_chunk);
+                }
             }
             // (two buffers: past two rounds a buffer is reused - every receiver acks a round once its compute popped it
             // (its next reserve went through): +1 on the row's x lead and the column's W lead, who wait for all of
@@ -470,6 +476,9 @@ void process_row_block(const ColumnDataflowArgs& args, uint32_t block, uint32_t&
                             router_w_buffer_address),
                         args.router_expert_tiles * router_k_chunk_tiles * moe_block_tiles::kBf16TileBytes,
                         engine_rows);
+                    if (stagger && prefetch && iteration == 0 && k_chunk + 1 < router_k_chunks) {
+                        prefetch_weights(k_chunk + 1);
+                    }
                     noc_async_writes_flushed();
                     *args.phase_word(router_w_ready_flag_id) = round + 1;
                     noc_semaphore_set_multicast_loopback_src(

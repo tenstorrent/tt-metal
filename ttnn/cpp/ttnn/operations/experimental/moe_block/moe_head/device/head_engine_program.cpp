@@ -578,6 +578,11 @@ std::vector<KernelDescriptor> ChipProgram::engine(std::vector<CBDescriptor>& cbs
         {names::kRouterOutDeferred, sizing.router_out_deferred},
         {names::kRouterXSentFlagId, kRouterXSentFlag},
         {names::kCacheRouterWeights, router_weight_bytes <= router_scratch_bytes},
+        // When each round consumes exactly one local X step, keep its [row, K]
+        // layout. A single-row matmul can address the tiles in either order.
+        {names::kRouterXByStep,
+         sizing.router_k_chunk_tiles == sizing.k_step_tiles && router_core_row_tiles == row_tiles_per_core &&
+             sizing.router_row_tiles_per_group == 1},
         {names::kRouterKChunkTiles, sizing.router_k_chunk_tiles},
         {names::kXReadLocalFlagId, kXReadLocalFlag},
         {names::kRouterAccessorOffset, router_accessor_offset},
