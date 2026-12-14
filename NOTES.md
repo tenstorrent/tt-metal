@@ -55,3 +55,23 @@ Next step, exactly:
    and task 1833's split-recipe driver (tt-project/t1833/drive1833.py): arms tip 721c4cfd08d2 and my code commit,
    kinds steady / new prompt / new voice / new pictures, 3 measured clips each, first clip of each arm dropped.
 2. device-lint, send detached (`ttp detach <name> --step none --idle-ok ...`), hand off waiting.
+
+## State at 23:42 PST 12-13 (after compaction 5)
+
+- Code + test committed: 106b669d162b (`_rope_tables` helper: trig once per distinct coordinate per axis,
+  `index_select(out=)` straight into the final tables; nothing kept). Test fails on the base (2 failed at
+  `sum(trig_rows) < padded_len // 10`), passes on the head (81 passed, 5 skipped over prompt_reuse + trace_release + packing).
+- Helper timings on blx04 (4 threads, load 33), bit-equal everywhere: 79872 rows 0.04-0.10 s -> 0.010-0.029 s;
+  36864 rows 0.016-0.019 -> 0.004-0.005 s. Estimate on the box: 0.03-0.05 s saved per changed clip.
+- Box: picker at 23:37 PST says yyz2-c21u08 (0 s), d35u02 660 s, d30u08 303 s. But the 40 GB card file, its weight
+  cache, the voices, build-a29b7b89691c and tree-721c4cfd08d2 are only on yyz2-d30u08. Reason line:
+  "box yyz2-d30u08: the 40 GB card file, its weight cache, the voices and the staged tip tree are only there;
+  yyz2-c21u08 (picker: 0 s) would need the 40 GB copy and a one-time weight build, over 10 minutes; yyz2-d35u02 has
+  no build and no card and a busy serving worker (660 s)."
+- Job design: ONE broker job, ONE process, both arms. Tree = the land commit (origin/ltx-rt tip + cherry-pick of
+  106b669d162b), staged with --link-dest against $T/tree-721c4cfd08d2 (pattern: t1850's send1850.sh stage()).
+  Driver = patched copy of tt-project/t1833/drive1833.py: token carries an arm letter, clip name differs per arm,
+  before render() `pm._rope_tables` is set to the tip's two calls (arm t) or the committed helper (arm h).
+  Rows: between_forwards_s, call_s, _device_metadata seconds, load1, aiclk, per kind and arm; sha compare across arms.
+- Next step: build tt-project/t1856/{patch1856.py,job1856.sh,send1856.sh,job.procs,rows1856.py}, stage, device-lint,
+  send detached (`ttp detach t1856-ab --step none --idle-ok "waits on the yyz2-d30u08 broker" -- ...`), hand off waiting.
