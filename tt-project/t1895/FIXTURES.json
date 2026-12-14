@@ -1,0 +1,127 @@
+{
+ "made_by": "tt-project/t1895/prep1895.py",
+ "prep_sha256": "d09c9137354e8b6f0853e43c53f38707b37a692b65ea5c37f80f315363cb0bd9",
+ "size": [
+  1344,
+  768
+ ],
+ "cover_crop": "sulphur ltx_server/h3.py cover_crop (LANCZOS resize to cover, centre crop)",
+ "cases_file": "cases1895.json",
+ "cases_sha256": "d29d2ab5f46c49af1954237d46c2ff7da767baca9160cda8c7270a7bdfe404ba",
+ "scenes": {
+  "ex4": {
+   "source_dir": "/home/smarton/sulphur/ltx-server/deploy/monitor/mode_matrix_inputs/ex4",
+   "pictures": {
+    "first": {
+     "source": "first.jpg",
+     "source_size": [
+      1920,
+      1088
+     ],
+     "source_sha256": "809c50a1d4167126175bbf92ba88f73f6009f121f8e3293f38a33346df16d0ec",
+     "png": "frames/ex4-first.png",
+     "png_sha256": "fa775f75695ceac3a41b5248808690089600e5eb3661428791af86c8fcee7ba9",
+     "pixels_sha256": "8329736bfdb8ab307a3e0f26561a354584f1a43e13e56cefe0f48f9fb9579876",
+     "same_bytes_as": "/home/smarton/fasth3/data/t1444/frames/ex4-first.png"
+    },
+    "last": {
+     "source": "last.jpg",
+     "source_size": [
+      1920,
+      1088
+     ],
+     "source_sha256": "9308663fa998c937e40e25eba8e30af38bbcded13cd6e9545afd2285f6408407",
+     "png": "frames/ex4-last.png",
+     "png_sha256": "b7ceefb82f790081cc00572c36b60cd274b034db8b5a6bef3ae2a62183aa927e",
+     "pixels_sha256": "2d7abd8d6034b2dfe2c28354bc8259e7856c553f778adf61aa3276dfb09328a7",
+     "same_bytes_as": "/home/smarton/fasth3/data/t1444/frames/ex4-last.png"
+    }
+   },
+   "prompt": {
+    "source": "prompt.txt",
+    "source_sha256": "ca4869a6d15677059b7a34cfa0bb75894c0094409289147ae223074104da4b48",
+    "video_prompt_chars": 1215,
+    "video_prompt_sha256": "f5588a0c87f713f742cd9410839738e18497f71f04b85a602cc29cbedc48c085"
+   },
+   "source_manifest": "/home/smarton/sulphur/ltx-server/deploy/monitor/mode_matrix_inputs/MANIFEST.sha256",
+   "source_manifest_sha256": "ef8b74af9c5da21072b4efba66223bd3403802d05e0ac325b8b9e145537c994b",
+   "asset_id": "ex4"
+  },
+  "ex2": {
+   "source_dir": "/home/smarton/sulphur/ltx-server/deploy/monitor/mode_matrix_inputs/ex2",
+   "pictures": {
+    "first": {
+     "source": "first.jpg",
+     "source_size": [
+      1920,
+      1088
+     ],
+     "source_sha256": "cd3aee99351e603ea564fef0cd5f817280084b2aa5b5b6593beaa4d563e95553",
+     "png": "frames/ex2-first.png",
+     "png_sha256": "b4c94e901edf2b22ccccb113e48fdb1161449e90775b38335cd4a34c92946df8",
+     "pixels_sha256": "91108411a968182103b2909cebb5e0814850a9bcdd711a559cde5d01260fcccc",
+     "same_bytes_as": null
+    },
+    "last": {
+     "source": "last.jpg",
+     "source_size": [
+      1920,
+      1088
+     ],
+     "source_sha256": "75e88599f0a354d0a5f7c68a46a08995c77d8314a0815398726522589dd8fd2c",
+     "png": "frames/ex2-last.png",
+     "png_sha256": "1fcb70131aafb5e79cfd8ffc08d4050cb278d3ea5ac733c558bc001def9083a7",
+     "pixels_sha256": "337a56ce0686d4dfa33a269b8d743cb7a2005c02f9f162fe05ae853fd5e63d6c",
+     "same_bytes_as": null
+    }
+   },
+   "prompt": {
+    "source": "prompt.txt",
+    "source_sha256": "bc74af14e07dcf02de131e7ad47b446c81d9c4f0ff7d2a73241eca3e8aeca333",
+    "video_prompt_chars": 1352,
+    "video_prompt_sha256": "9add9ef79edb2e915ef8bf5140776c030e84875ea4f8a1a877517afcf13c4364"
+   },
+   "source_manifest": "/home/smarton/sulphur/ltx-server/deploy/monitor/mode_matrix_inputs/MANIFEST.sha256",
+   "source_manifest_sha256": "ef8b74af9c5da21072b4efba66223bd3403802d05e0ac325b8b9e145537c994b",
+   "asset_id": "ex2"
+  },
+  "ex5": {
+   "source_dir": "/home/smarton/sulphur/ltx-server/deploy/monitor/mode_matrix_inputs/ex5",
+   "pictures": {
+    "first": {
+     "source": "first.jpg",
+     "source_size": [
+      1920,
+      1088
+     ],
+     "source_sha256": "251183d6a4a4b3f95d73e1230683be253b31f5e536b523fb7d1bdac3917005a2",
+     "png": "frames/ex5-first.png",
+     "png_sha256": "e66e4a0f0d3f1e08619f27b6273e1bea555210daf27fd3a3fb544a062932b235",
+     "pixels_sha256": "018f34b4a76552b7d517f70ac42008c6779f3bc274f88007804255869ccf702c",
+     "same_bytes_as": null
+    },
+    "last": {
+     "source": "last.jpg",
+     "source_size": [
+      1920,
+      1088
+     ],
+     "source_sha256": "268b659ba73db554289c2a428d8b12ffe2aa2de835a80d2aecb9ff68163f8f22",
+     "png": "frames/ex5-last.png",
+     "png_sha256": "69e94d25f205b25c93d29909b67f0cbe30505692dd72af7b27cb902356acf870",
+     "pixels_sha256": "a0db8233d6a362663e4be1267d07ebdd4f434420ea2ca95a2ad2c2f7b274baab",
+     "same_bytes_as": null
+    }
+   },
+   "prompt": {
+    "source": "prompt.txt",
+    "source_sha256": "df31d5d2f4769acf56ebf20f8918c1b2151d7626526b37ccd9ad9a2d125ebeae",
+    "video_prompt_chars": 1308,
+    "video_prompt_sha256": "efd49cd849ec1890b1e2355015d890d5b5bd59f855e6e67969603dd96c1139da"
+   },
+   "source_manifest": "/home/smarton/sulphur/ltx-server/deploy/monitor/mode_matrix_inputs/MANIFEST.sha256",
+   "source_manifest_sha256": "ef8b74af9c5da21072b4efba66223bd3403802d05e0ac325b8b9e145537c994b",
+   "asset_id": "ex5"
+  }
+ }
+}

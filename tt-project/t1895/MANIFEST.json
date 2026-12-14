@@ -1,0 +1,265 @@
+{
+ "what": "fixture manifest of the acceptance cohort for Flash arm A first + last (task 1895), frozen before any A clip of it",
+ "protocol": "ltx-rt-mac's note 5bcf94692d604a20 (07:04 PST 2026-12-14); ltx-rt-mac judges, FastH3 gives no verdict",
+ "fail_rule": "any missing result is pending; any failed case fails the protocol; no seed replacement, no threshold retuning",
+ "cases": [
+  {
+   "case": "ex4-s45",
+   "scene": "ex4",
+   "seed": 45,
+   "dense_clip": "t1895ex4-served-ex4s-n243-f6-e-s45-d5",
+   "arm_clip": "t1895ex4-served-ex4s-n243-f6-e-s45-d0"
+  },
+  {
+   "case": "ex4-s46",
+   "scene": "ex4",
+   "seed": 46,
+   "dense_clip": "t1895ex4-served-ex4s-n243-f6-e-s46-d5",
+   "arm_clip": "t1895ex4-served-ex4s-n243-f6-e-s46-d0"
+  },
+  {
+   "case": "ex2-s45",
+   "scene": "ex2",
+   "seed": 45,
+   "dense_clip": "t1895ex2-served-ex2s-n243-f6-e-s45-d5",
+   "arm_clip": "t1895ex2-served-ex2s-n243-f6-e-s45-d0"
+  },
+  {
+   "case": "ex2-s46",
+   "scene": "ex2",
+   "seed": 46,
+   "dense_clip": "t1895ex2-served-ex2s-n243-f6-e-s46-d5",
+   "arm_clip": "t1895ex2-served-ex2s-n243-f6-e-s46-d0"
+  },
+  {
+   "case": "ex5-s45",
+   "scene": "ex5",
+   "seed": 45,
+   "dense_clip": "t1895ex5-served-ex5s-n243-f6-e-s45-d5",
+   "arm_clip": "t1895ex5-served-ex5s-n243-f6-e-s45-d0"
+  },
+  {
+   "case": "ex5-s46",
+   "scene": "ex5",
+   "seed": 46,
+   "dense_clip": "t1895ex5-served-ex5s-n243-f6-e-s46-d5",
+   "arm_clip": "t1895ex5-served-ex5s-n243-f6-e-s46-d0"
+  }
+ ],
+ "scenes": {
+  "ex4": {
+   "source_dir": "/home/smarton/sulphur/ltx-server/deploy/monitor/mode_matrix_inputs/ex4",
+   "pictures": {
+    "first": {
+     "source": "first.jpg",
+     "source_size": [
+      1920,
+      1088
+     ],
+     "source_sha256": "809c50a1d4167126175bbf92ba88f73f6009f121f8e3293f38a33346df16d0ec",
+     "png": "frames/ex4-first.png",
+     "png_sha256": "fa775f75695ceac3a41b5248808690089600e5eb3661428791af86c8fcee7ba9",
+     "pixels_sha256": "8329736bfdb8ab307a3e0f26561a354584f1a43e13e56cefe0f48f9fb9579876",
+     "same_bytes_as": "/home/smarton/fasth3/data/t1444/frames/ex4-first.png"
+    },
+    "last": {
+     "source": "last.jpg",
+     "source_size": [
+      1920,
+      1088
+     ],
+     "source_sha256": "9308663fa998c937e40e25eba8e30af38bbcded13cd6e9545afd2285f6408407",
+     "png": "frames/ex4-last.png",
+     "png_sha256": "b7ceefb82f790081cc00572c36b60cd274b034db8b5a6bef3ae2a62183aa927e",
+     "pixels_sha256": "2d7abd8d6034b2dfe2c28354bc8259e7856c553f778adf61aa3276dfb09328a7",
+     "same_bytes_as": "/home/smarton/fasth3/data/t1444/frames/ex4-last.png"
+    }
+   },
+   "prompt": {
+    "source": "prompt.txt",
+    "source_sha256": "ca4869a6d15677059b7a34cfa0bb75894c0094409289147ae223074104da4b48",
+    "video_prompt_chars": 1215,
+    "video_prompt_sha256": "f5588a0c87f713f742cd9410839738e18497f71f04b85a602cc29cbedc48c085"
+   },
+   "source_manifest": "/home/smarton/sulphur/ltx-server/deploy/monitor/mode_matrix_inputs/MANIFEST.sha256",
+   "source_manifest_sha256": "ef8b74af9c5da21072b4efba66223bd3403802d05e0ac325b8b9e145537c994b",
+   "asset_id": "ex4"
+  },
+  "ex2": {
+   "source_dir": "/home/smarton/sulphur/ltx-server/deploy/monitor/mode_matrix_inputs/ex2",
+   "pictures": {
+    "first": {
+     "source": "first.jpg",
+     "source_size": [
+      1920,
+      1088
+     ],
+     "source_sha256": "cd3aee99351e603ea564fef0cd5f817280084b2aa5b5b6593beaa4d563e95553",
+     "png": "frames/ex2-first.png",
+     "png_sha256": "b4c94e901edf2b22ccccb113e48fdb1161449e90775b38335cd4a34c92946df8",
+     "pixels_sha256": "91108411a968182103b2909cebb5e0814850a9bcdd711a559cde5d01260fcccc",
+     "same_bytes_as": null
+    },
+    "last": {
+     "source": "last.jpg",
+     "source_size": [
+      1920,
+      1088
+     ],
+     "source_sha256": "75e88599f0a354d0a5f7c68a46a08995c77d8314a0815398726522589dd8fd2c",
+     "png": "frames/ex2-last.png",
+     "png_sha256": "1fcb70131aafb5e79cfd8ffc08d4050cb278d3ea5ac733c558bc001def9083a7",
+     "pixels_sha256": "337a56ce0686d4dfa33a269b8d743cb7a2005c02f9f162fe05ae853fd5e63d6c",
+     "same_bytes_as": null
+    }
+   },
+   "prompt": {
+    "source": "prompt.txt",
+    "source_sha256": "bc74af14e07dcf02de131e7ad47b446c81d9c4f0ff7d2a73241eca3e8aeca333",
+    "video_prompt_chars": 1352,
+    "video_prompt_sha256": "9add9ef79edb2e915ef8bf5140776c030e84875ea4f8a1a877517afcf13c4364"
+   },
+   "source_manifest": "/home/smarton/sulphur/ltx-server/deploy/monitor/mode_matrix_inputs/MANIFEST.sha256",
+   "source_manifest_sha256": "ef8b74af9c5da21072b4efba66223bd3403802d05e0ac325b8b9e145537c994b",
+   "asset_id": "ex2"
+  },
+  "ex5": {
+   "source_dir": "/home/smarton/sulphur/ltx-server/deploy/monitor/mode_matrix_inputs/ex5",
+   "pictures": {
+    "first": {
+     "source": "first.jpg",
+     "source_size": [
+      1920,
+      1088
+     ],
+     "source_sha256": "251183d6a4a4b3f95d73e1230683be253b31f5e536b523fb7d1bdac3917005a2",
+     "png": "frames/ex5-first.png",
+     "png_sha256": "e66e4a0f0d3f1e08619f27b6273e1bea555210daf27fd3a3fb544a062932b235",
+     "pixels_sha256": "018f34b4a76552b7d517f70ac42008c6779f3bc274f88007804255869ccf702c",
+     "same_bytes_as": null
+    },
+    "last": {
+     "source": "last.jpg",
+     "source_size": [
+      1920,
+      1088
+     ],
+     "source_sha256": "268b659ba73db554289c2a428d8b12ffe2aa2de835a80d2aecb9ff68163f8f22",
+     "png": "frames/ex5-last.png",
+     "png_sha256": "69e94d25f205b25c93d29909b67f0cbe30505692dd72af7b27cb902356acf870",
+     "pixels_sha256": "a0db8233d6a362663e4be1267d07ebdd4f434420ea2ca95a2ad2c2f7b274baab",
+     "same_bytes_as": null
+    }
+   },
+   "prompt": {
+    "source": "prompt.txt",
+    "source_sha256": "df31d5d2f4769acf56ebf20f8918c1b2151d7626526b37ccd9ad9a2d125ebeae",
+    "video_prompt_chars": 1308,
+    "video_prompt_sha256": "efd49cd849ec1890b1e2355015d890d5b5bd59f855e6e67969603dd96c1139da"
+   },
+   "source_manifest": "/home/smarton/sulphur/ltx-server/deploy/monitor/mode_matrix_inputs/MANIFEST.sha256",
+   "source_manifest_sha256": "ef8b74af9c5da21072b4efba66223bd3403802d05e0ac325b8b9e145537c994b",
+   "asset_id": "ex5"
+  }
+ },
+ "scenes_from": "serving's mode matrix inputs (test inputs, no user data); held-out scenes ex2 and ex5 named by the serving project (its note e764a91075fdb228); ex4 is the case of task 1882",
+ "fixtures_file": {
+  "name": "FIXTURES.json",
+  "sha256": "e0e64669f06fa81a7eba01d1031b61644e7a6d9be86c3b1d1749aa9e8ceb3044"
+ },
+ "prompts_file": {
+  "name": "cases1895.json",
+  "sha256": "d29d2ab5f46c49af1954237d46c2ff7da767baca9160cda8c7270a7bdfe404ba"
+ },
+ "seeds": [
+  45,
+  46
+ ],
+ "noise": "the driver's seeded start noise; D and A of a case run from the same noise, and each clip's sidecar records noise_sha256 (equal for the two is a check of every case). The hash exists only once a job has made the noise: D of a case is rendered before its A, so it is on record before that A",
+ "clip": {
+  "model": "HyperFlow Flash, fl2va_bf16",
+  "seconds": 10,
+  "frames": 243,
+  "fps": 24,
+  "size": [
+   1344,
+   768
+  ],
+  "padded_tokens": 77824,
+  "forwards": 6,
+  "conditioning": "first + last picture, no voice, no reference",
+  "sound": "the generated sound track is kept with every clip (raw samples and in the delivered mp4)"
+ },
+ "arms": {
+  "D": "6 forwards dense (clip token -d5)",
+  "A": "NVIDIA's Sol schedule: forwards 1-2 dense, 3-6 sparse, tau 1.25, 64-token blocks, dense edge blocks 0, 1, 45, 46 of 47 (clip token -d0)",
+  "differ_only_by": "the schedule: both clips of a case come from one process (one model load), the same weights, noise, pictures, prompt and keys file; the driver switches the schedule per clip"
+ },
+ "keys": {
+  "file": "nvsched-bd5ff4ccf50e-a29b7b89691c.env",
+  "sha256": "6b68f60ac47eaf92fbab9a5822e04f707d89eb4297e5ad704c8fdc8fde717b32",
+  "lines": [
+   "T1593_TREE=tree-bd5ff4ccf50e",
+   "T1700_BUILD=a29b7b89691c",
+   "H3_SOL_ATTN=1",
+   "H3_SOL_TAU=1.25",
+   "H3_SOL_DENSE_STEPS=2",
+   "H3_SOL_DENSE_LAYERS=2",
+   "T1882_EDGE_LAST=2"
+  ]
+ },
+ "source": {
+  "retained_commit": "bd5ff4ccf50eb7234ecdc47f401e9c4c3e2b77ae",
+  "tree_on_box": "/mnt/raid/smarton/fasth3-d30u08/t1847/tree-bd5ff4ccf50e (its COMMIT file reads bd5ff4ccf50eb7234ecdc47f401e9c4c3e2b77ae)",
+  "build": "/mnt/raid/smarton/fasth3-d30u08/build-a29b7b89691c",
+  "override": "the driver only: drive1895.py = task 1882's drive1882.py (sha256 610210d7204563f47e3d1710f7ba883dc60f3c465a6b7476dd2e0fd3745c77eb, the driver of 1882's A first + last rows) with the scene list of the clip token widened and one mark line; no model or tree file is changed",
+  "kit_sha256": {
+   "drive1895.py": "799b55cc512e75ab52837139a4653a27e5d5e41863724f778666c80a27cb2605",
+   "job1895.sh": "32f231e817376acaed99101f892a19fe80091654116f515787f00bcfb2fd2a1c",
+   "r1895.sh": "59eed18f41181b08e0434c4943347b781d08cd0ea89dd33eaccfd8805fc922f1",
+   "libs1895.sh": "62b84f06a847582e1c339c151eccfdb03ab8dbe7e74f225764383f73a8a68a11",
+   "watch.sh": "02f7012be2d1bcbb7ffc076dc4eb35bfb6744bfdd98eb346b03adbb005d31f8a",
+   "rows1895.sh": "1091f2834ce4007831175be6bf23e4c60655d877598494973038c42bc33fa698"
+  },
+  "kit_builder": {
+   "name": "mk1895.py",
+   "sha256": "92b68360a32d1ba6bc790442e3480ec6fb12bc759398b70a067a0ca99472ab57"
+  }
+ },
+ "weights": {
+  "folder_on_box": "/mnt/raid/smarton/fasth3-d30u08/models/flash/fl2va_bf16",
+  "sha256": {
+   "fl2va_bf16/config.json": "c2bf235def9d93533087ed8decebe6664bcb26fc98c5a944fd0e5338cb67f968",
+   "fl2va_bf16/diffusion_pytorch_model-00001-of-00006.safetensors": "2ecbdc09128a86d2764478e1aeea4551bb97b418370cfdc58fd61273d814ba9b",
+   "fl2va_bf16/diffusion_pytorch_model-00002-of-00006.safetensors": "5eab76f555488d4cd0a61f32a3bcfce34c7a777a739a641e97ca52e02f190350",
+   "fl2va_bf16/diffusion_pytorch_model-00003-of-00006.safetensors": "1f7e46fbefdd9fbc6fcbdb54f36c9776d4642220107ffb3c6e3cd387fb0e163e",
+   "fl2va_bf16/diffusion_pytorch_model-00004-of-00006.safetensors": "f3084fd43a292377243e0bf14e606af7ec243935083f98c7cfb8a46bdf3f8495",
+   "fl2va_bf16/diffusion_pytorch_model-00005-of-00006.safetensors": "e94b4b44531fff80440eb728dd5e800961cbea2a82d389b6dc688ac82261658c",
+   "fl2va_bf16/diffusion_pytorch_model-00006-of-00006.safetensors": "ead01b7b1c4785caa7cd1bd10d329afa8bab0c6ca0ee3dd8f55d47f7c6f5e7e8",
+   "fl2va_bf16/diffusion_pytorch_model.safetensors.index.json": "43e7e17c9c303087297b8bcaf027fa66ca86da94ec91c9ecaa038600a76d8ef4",
+   "fl2va_bf16/hyperflow_h3_flash_transformer.py": "e03d07005cacd8d662625678aeadd85746ed301b5354ca92b40d0d7aa9e7d8d8"
+  },
+  "checked": "sha256sum of the nine files on yyz2-d30u08 on 2026-12-14 08:20 PST: equal to our list"
+ },
+ "exports": {
+  "lossless": "frames/<clip>.yuv (yuv420p planes as the model's decode gave them, 243 frames) and frames/<clip>.audio.npy (raw samples, 32 kHz stereo)",
+  "delivered": "the job's own <clip>.mp4 from the tree's export_video_audio_yuv: libx264 preset ultrafast crf 20 yuv420p, AAC stereo 32 kHz (calibration: an encode of the kept frames gives the same bytes)"
+ },
+ "rule": {
+  "name": "RULE.json",
+  "sha256": "bb774f6ca2124189afe378adb87fc7c3920637da624831a4ef58a1865ad08887",
+  "epsilons": "all 0 (calibration: every repeat gave identical bytes)"
+ },
+ "box": "yyz2-d30u08, every job through tt-buddy's broker (-t 600, preemptable), one scene per job: a warm clip (arm schedule, seed 45, no row), then s45 D, s45 A, s46 D, s46 A",
+ "per_job_record": [
+  "broker job id and rc",
+  "AICLK and 1-minute host load at start (jobs/<name>.clk)",
+  "sha256 of kit files, pictures, prompts file, keys file and the tree's COMMIT (jobs/<name>.ident)",
+  "sha256 of every file the job's processes have mapped executable, read after the warm clip and before the first row clip (jobs/<name>.libs; the three jobs' lists must be equal)",
+  "per clip sidecar: noise_sha256, frames_sha256, audio_sha256, build, forwards, edge check"
+ ],
+ "made_by": {
+  "name": "mkman1895.py",
+  "sha256": "056cabd1e0658f33a3ccbd4dd44e855e12ee407819e2cf19f7adb2fe681445fb"
+ }
+}
