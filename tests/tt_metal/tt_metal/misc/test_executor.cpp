@@ -3,7 +3,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include <gtest/gtest.h>
-#include <algorithm>
+#include <sched.h>
 #include <cstdlib>
 #include <exception>
 #include <string>
@@ -61,10 +61,9 @@ TEST(ExecutorTest, ThreadsEnvVar) {
         }
         std::exit(detail::GetExecutor().num_workers() == want ? 0 : 1);
     };
-    EXPECT_EXIT(
-        exit_with_threads(nullptr, std::max<size_t>(1, std::thread::hardware_concurrency())),
-        testing::ExitedWithCode(0),
-        "");
+    cpu_set_t mask;
+    ASSERT_EQ(sched_getaffinity(0, sizeof(mask), &mask), 0);
+    EXPECT_EXIT(exit_with_threads(nullptr, static_cast<size_t>(CPU_COUNT(&mask))), testing::ExitedWithCode(0), "");
     EXPECT_EXIT(exit_with_threads("8", 8), testing::ExitedWithCode(0), "");
     EXPECT_EXIT(exit_with_threads("1", 1), testing::ExitedWithCode(0), "");
 
