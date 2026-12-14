@@ -74,3 +74,11 @@
 - Ledger: #10319 covers the R2-R4 files on the box.
 - Left: notes R3 and R4, their rows into STAGE-TABLE-1707.md (section "Re-times with the quiet kit"), R3 clips removed on
   the box, `ttp obligation receipt o926`, result.json with the `message` table.
+
+## State 03:16 PST (after the 5th compaction)
+- r3a = broker job 150, on the device since 03:13:22 PST; r4a is sent by chain234 when it ends (queues behind jobs 146 and 151).
+- Hand-off builder: `python3 -I /home/smarton/fasth3/data/t1868/mkresult.py <status> <r3 text file or -> <r4 text file or ->` writes
+  `$TTP_RUN_DIR/result.json` with the rows table of R1 and R2 as the chat message (RES_EXTRA=<json file> adds fields: waiting_for,
+  retry_when, wake_tier, next_step, followups, cells, metrics).
+- Next: `bash tt-project/t1868/collect.sh r3` -> note `ROWS clean timing R3:` -> "### R3" in STAGE-TABLE-1707.md -> remove R3 clips on
+  the box -> obligation progress o926 -> the same for r4 -> receipt o926 -> result.json.
