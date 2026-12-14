@@ -296,7 +296,8 @@ def ecapa(rows, model):
     from speechbrain.inference.speaker import EncoderClassifier
     rows = Path(rows)
     torch.set_num_threads(4)
-    m = EncoderClassifier.from_hparams(source=str(model), savedir=str(rows / "ecapa-run"), run_opts={"device": "cpu"})
+    m = EncoderClassifier.from_hparams(source=str(model), savedir=str(rows / "ecapa-run"), run_opts={"device": "cpu"},
+                                       overrides={"pretrained_path": str(model)})  # the files of <model dir>, no hub call
 
     def emb(x):
         if x.size < 8000:
