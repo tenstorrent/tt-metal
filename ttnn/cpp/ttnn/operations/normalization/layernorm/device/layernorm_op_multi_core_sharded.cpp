@@ -246,10 +246,9 @@ ttnn::device_operation::ProgramArtifacts LayerNormShardedProgramFactory::create_
         .skip_write_back = skip_write_back};
     auto dfb_sizes = dfb_size_params.compute();
 
-    // Get kernel paths using helper
+    // Row-major gamma or beta is tilized on the device, by a different writer build.
     bool use_row_major_kernel = (gamma.has_value() && gamma.value().layout() == Layout::ROW_MAJOR) ||
                                 (beta.has_value() && beta.value().layout() == Layout::ROW_MAJOR);
-    auto kernel_paths = KernelPaths::get(is_pre_all_gather, is_post_all_gather, use_row_major_kernel, use_welford);
 
     // NOC selection
     tt::tt_metal::NOC reader_noc = tt::tt_metal::detail::preferred_noc_for_dram_read(device->arch());
@@ -326,10 +325,6 @@ ttnn::device_operation::ProgramArtifacts LayerNormShardedProgramFactory::create_
     //                      Spec configuration
     ////////////////////////////////////////////////////////////////////////////
     SpecConfig config{
-        .reader_sender_path = kernel_paths.reader_sender,
-        .reader_receiver_path = kernel_paths.reader_receiver,
-        .writer_path = kernel_paths.writer,
-        .compute_path = kernel_paths.compute,
         .is_pre_all_gather = is_pre_all_gather,
         .is_post_all_gather = is_post_all_gather,
         .rms_norm = rms_norm,
@@ -420,7 +415,6 @@ ttnn::device_operation::ProgramArtifacts LayerNormShardedProgramFactory::create_
         .Kt = Kt,
         .logical_K = logical_K,
         .last_core_width_index = last_core_width_index,
-        .is_post_all_gather = is_post_all_gather,
         .writes_back = writes_back,
         .interleaved_io = interleaved_input || interleaved_output,
         .block_ht = block_ht,
@@ -428,11 +422,11 @@ ttnn::device_operation::ProgramArtifacts LayerNormShardedProgramFactory::create_
         .reader_noc = reader_noc,
         .num_storage_cores = (std::uint32_t)all_storage_cores.num_cores()};
 
-    // The write-back segment block's length is measured per node while the run args are built, and
-    // the kernel specs declare it, so the run args come first.
-    auto [run_args, writer_num_varargs] =
-        build_run_args(cores, rt_ctx, config, *device, a, b, gamma, beta, stats, recip_tensor, output);
-    add_kernel_and_work_unit_specs(spec, core_ranges, workers, grid, config, writer_num_varargs);
+    // The kernel specs say which runtime arguments exist; the run args are then filled in from them.
+    const auto write_back = WriteBackSegments::compute(cores.size(), rt_ctx);
+    add_kernel_and_work_unit_specs(spec, core_ranges, workers, grid, config, write_back.num_varargs);
+    auto run_args =
+        build_run_args(spec, cores, rt_ctx, write_back, *device, a, b, gamma, beta, stats, recip_tensor, output);
 
     return ttnn::device_operation::ProgramArtifacts{
         .spec = std::move(spec),

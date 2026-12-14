@@ -11,7 +11,10 @@
 #include "ttnn/operations/eltwise/unary/common/unary_op_utils.hpp"
 
 #include <algorithm>
+#include <array>
 #include <bit>
+#include <ranges>
+#include <string_view>
 
 using namespace tt::constants;
 using namespace tt::tt_metal;
@@ -477,41 +480,8 @@ CoreRanges CoreRanges::compute(const GridParams& grid, const WorkerDistribution&
 }
 
 //////////////////////////////////////////////////////////////////////////////
-// Kernel paths and dataflow buffer sizes
+// Dataflow buffer sizes
 //////////////////////////////////////////////////////////////////////////////
-
-KernelPaths KernelPaths::get(
-    bool is_pre_all_gather, bool is_post_all_gather, bool use_row_major_kernel, bool use_welford) {
-    KernelPaths paths;
-
-    constexpr const char* base_path = "ttnn/cpp/ttnn/operations/normalization/layernorm/device/kernels/";
-
-    if (is_pre_all_gather) {
-        paths.reader_sender =
-            std::string(base_path) + "dataflow/reader_mcast_sender_unary_sharded_ln_pre_allgather.cpp";
-        paths.reader_receiver =
-            std::string(base_path) + "dataflow/reader_mcast_receiver_unary_sharded_ln_pre_allgather.cpp";
-        paths.writer = std::string(base_path) + "dataflow/writer_unary_sharded_ln_pre_all_gather.cpp";
-        paths.compute = std::string(base_path) + "compute/layernorm_sharded_pre_allgather.cpp";
-    } else if (is_post_all_gather) {
-        paths.reader_sender =
-            std::string(base_path) + "dataflow/reader_mcast_sender_unary_sharded_ln_post_allgather.cpp";
-        paths.reader_receiver =
-            std::string(base_path) + "dataflow/reader_mcast_receiver_unary_sharded_ln_post_allgather.cpp";
-        paths.writer = use_row_major_kernel ? std::string(base_path) + "dataflow/writer_unary_sharded_ln_rm_gb.cpp"
-                                            : std::string(base_path) + "dataflow/writer_unary_sharded_ln.cpp";
-        paths.compute = std::string(base_path) + "compute/layernorm_sharded_post_allgather.cpp";
-    } else {
-        paths.reader_sender = std::string(base_path) + "dataflow/reader_mcast_sender_unary_sharded_ln.cpp";
-        paths.reader_receiver = std::string(base_path) + "dataflow/reader_mcast_receiver_unary_sharded_ln.cpp";
-        paths.writer = use_row_major_kernel ? std::string(base_path) + "dataflow/writer_unary_sharded_ln_rm_gb.cpp"
-                                            : std::string(base_path) + "dataflow/writer_unary_sharded_ln.cpp";
-        paths.compute = use_welford ? std::string(base_path) + "compute/layernorm_sharded_welford.cpp"
-                                    : std::string(base_path) + "compute/layernorm_sharded.cpp";
-    }
-
-    return paths;
-}
 
 DFBSizeParams::Sizes DFBSizeParams::compute() const {
     Sizes sizes;
@@ -575,10 +545,18 @@ DFBSizeParams::Sizes DFBSizeParams::compute() const {
 }
 
 //////////////////////////////////////////////////////////////////////////////
-// Dataflow buffer specs
+// Spec building
 //////////////////////////////////////////////////////////////////////////////
+//
+// The three stages (non-distributed, pre-all-gather, post-all-gather) run different kernel sources
+// over different buffers. Each stage therefore has its own namespace below that states its buffers
+// and its kernels outright; what they have in common comes first.
 
 namespace {
+
+//--------------------------------------------------------------------------
+// Dataflow buffers: shared pieces
+//--------------------------------------------------------------------------
 
 // A dataflow buffer's total size in Metal 2.0 is entry_size * num_entries. Every buffer in this
 // factory is sized in bytes by DFBSizeParams and paged by one tile, so the entry count follows from
@@ -621,70 +599,331 @@ std::optional<tt::DataFormat> data_format_of(const m2::ProgramSpec& spec, const 
     return std::nullopt;
 }
 
-// After the all-gather, layer norm squares the reduced mean for the variance term. RMS norm has no
-// mean, so it has no read-back and no buffer for one. The condition is the compute kernel's RMSNORM
-// define negated, Welford term included, so the buffers always match what the kernel names.
-bool post_all_gather_reads_mean_back(const SpecConfig& c) {
-    return c.is_post_all_gather && !(c.rms_norm && !c.use_welford);
-}
-
-// After the all-gather, x only holds the normalised block on its way to gamma or beta. With neither,
-// the compute kernel packs straight to the output and never touches x.
-// The Welford compute kernel exists only for the non-distributed stage.
-bool compute_is_welford(const SpecConfig& c) { return c.use_welford && !c.is_pre_all_gather && !c.is_post_all_gather; }
-
-bool compute_uses_x(const SpecConfig& c) {
-    return !c.is_post_all_gather || c.has_gamma || c.has_beta;
-}
-
-}  // namespace
-
-void add_dataflow_buffer_specs(m2::ProgramSpec& spec, const SpecConfig& c) {
-    const bool nd = !c.is_pre_all_gather && !c.is_post_all_gather;
-    const auto& sizes = c.sizes;
-
-    // Input shard. The compute kernel reads it in place; nothing streams into it. An interleaved input has no shard
-    // to borrow: the writer reads this core's block into it.
+// Input shard. The compute kernel reads it in place; nothing streams into it. An interleaved input
+// has no shard to borrow: the writer reads this core's block into it.
+void add_input_dfb(m2::ProgramSpec& spec, const SpecConfig& c) {
     add_dfb(
         spec,
         IN0,
-        sizes.in0_dfb_size,
+        c.sizes.in0_dfb_size,
         c.in_single_tile_size,
         c.in_data_format,
         c.interleaved_input ? std::nullopt : std::optional<m2::TensorParamName>(INPUT));
+}
 
-    // Residual shard for the fused pre-add. The post-all-gather compute kernel has no pre-add, so it
-    // never reads a residual even when one is supplied.
-    if (c.has_b && !c.is_post_all_gather) {
-        // The residual may have its own dtype (validation and the docs allow it); declare the view with the
-        // residual's format and tile size, not the input's, or the unpacker misreads its shard.
-        add_dfb(spec, IN1, sizes.in1_dfb_size, c.residual_single_tile_size, c.residual_data_format, RESIDUAL);
+// Residual shard for the fused pre-add. The residual may have its own dtype (validation and the docs
+// allow it); declare the view with the residual's format and tile size, not the input's, or the
+// unpacker misreads its shard.
+void add_residual_dfb(m2::ProgramSpec& spec, const SpecConfig& c) {
+    add_dfb(spec, IN1, c.sizes.in1_dfb_size, c.residual_single_tile_size, c.residual_data_format, RESIDUAL);
+}
+
+// Global reduce scaler: Float32 when the intermediates are Float32, otherwise bfloat16.
+void add_scaler_global_dfb(m2::ProgramSpec& spec, const SpecConfig& c) {
+    const tt::DataFormat format =
+        c.dfb_data_format == tt::DataFormat::Float32 ? tt::DataFormat::Float32 : tt::DataFormat::Float16_b;
+    const uint32_t tile_size = tt::tile_size(format);
+    add_dfb(spec, SCALER_GLOBAL, tile_size, tile_size, format);
+}
+
+// Writer-generated column mask, block_wt tiles (one tile-row), always in bfloat16: the mask holds
+// only 1.0 or 0.0, which is exact in that format. The writer fills it per core from the core's width
+// position; compute waits on it and reads by tile index.
+void add_col_mask_dfb(m2::ProgramSpec& spec, const SpecConfig& c) {
+    add_dfb(spec, COL_MASK, c.col_mask_gen_dfb_size_bytes, c.bfloat16_tile_size, tt::DataFormat::Float16_b);
+}
+
+// Output. When the writer reshards or writes an interleaved output, this buffer is a plain
+// intermediate and the output tensor is reached through its own binding instead.
+void add_output_dfb(m2::ProgramSpec& spec, const SpecConfig& c) {
+    add_dfb(
+        spec,
+        OUT,
+        c.sizes.out_dfb_size,
+        c.out_single_tile_size,
+        c.out_data_format,
+        c.writes_back || c.interleaved_output ? std::nullopt : std::optional<m2::TensorParamName>(OUTPUT));
+}
+
+// The distributed stages have no Welford kernels and no interleaved-input path; validation rejects
+// both before a program is built. Their builders rely on that rather than carrying the cases.
+void assert_distributed_stage_config(const SpecConfig& c) {
+    TT_FATAL(!c.use_welford, "Sharded layernorm has no Welford kernels for the distributed stages");
+    TT_FATAL(!c.interleaved_input, "Sharded layernorm reads an interleaved input only when not distributed");
+}
+
+//--------------------------------------------------------------------------
+// Kernels: shared pieces
+//--------------------------------------------------------------------------
+
+constexpr const char* KERNEL_DIR = "ttnn/cpp/ttnn/operations/normalization/layernorm/device/kernels/";
+
+// What the stages' kernel builders work from.
+struct KernelContext {
+    // The spec under construction, for the formats of the buffers already declared in it.
+    const m2::ProgramSpec& spec;
+    const GridParams& grid;
+    const WorkerDistribution& workers;
+    const CoreRanges& core_ranges;
+    const SpecConfig& c;
+    m2::DataMovementHardwareConfig reader_hw;
+    m2::DataMovementHardwareConfig writer_hw;
+    // Length of the coordinate block a gathering reader walks: one X coordinate per multicast column
+    // followed by one Y coordinate per multicast row. It is a compile-time property of the kernel,
+    // but the kernel indexes into it, so it stays a vararg block.
+    uint32_t gather_num_coords = 0;
+    // Length of the writer's write-back segment block (see WriteBackSegments).
+    uint32_t writer_num_varargs = 0;
+};
+
+void define(m2::KernelSpec& kernel, const char* name) { kernel.compiler_options.defines.emplace(name, "1"); }
+
+void bind_dfb(m2::KernelSpec& kernel, const m2::DFBSpecName& dfb, std::string accessor_name, m2::DFBEndpointType role) {
+    kernel.dfb_bindings.push_back(m2::DFBBinding{
+        .dfb_spec_name = dfb,
+        .accessor_name = std::move(accessor_name),
+        .endpoint_type = role,
+    });
+}
+
+// Bind a buffer the kernel both fills and drains. One accessor name serves both directions, so
+// the kernel builds a single DataflowBuffer object for the FIFO.
+void bind_self_loop(m2::KernelSpec& kernel, const m2::DFBSpecName& dfb, std::string accessor_name) {
+    bind_dfb(kernel, dfb, accessor_name, m2::DFBEndpointType::PRODUCER);
+    bind_dfb(kernel, dfb, std::move(accessor_name), m2::DFBEndpointType::CONSUMER);
+}
+
+void bind_tensor(m2::KernelSpec& kernel, const m2::TensorParamName& tensor, std::string accessor_name) {
+    kernel.tensor_bindings.push_back(m2::TensorBinding{
+        .tensor_parameter_name = tensor,
+        .accessor_name = std::move(accessor_name),
+    });
+}
+
+void bind_semaphore(m2::KernelSpec& kernel, const m2::SemaphoreSpecName& sem, std::string accessor_name) {
+    kernel.semaphore_bindings.push_back(m2::SemaphoreBinding{
+        .semaphore_spec_name = sem,
+        .accessor_name = std::move(accessor_name),
+    });
+}
+
+// Preprocessor flags every kernel of every stage takes. Each one gates a buffer that is absent in
+// some configurations, so it has to reach the preprocessor: an `if constexpr` still looks up the
+// binding token in its discarded branch.
+void add_common_defines(m2::KernelSpec& kernel, const SpecConfig& c) {
+    if (c.has_b) {
+        define(kernel, "FUSE_PRE_ADD");
     }
+    if (c.has_gamma) {
+        define(kernel, "FUSE_GAMMA");
+    }
+    if (c.has_beta) {
+        define(kernel, "FUSE_BETA");
+    }
+    if (c.rms_norm) {
+        define(kernel, "RMSNORM");
+    }
+}
 
-    // Pre-all-gather pre-add destination. It borrows the *input* tensor, so a + b is written back
-    // over a's own shard.
-    if (c.is_pre_all_gather && c.has_b) {
-        add_dfb(spec, IN_PRE_ADD, sizes.in0_dfb_size, c.in_single_tile_size, c.in_data_format, INPUT);
+// A reader of any stage. Only config_1xx is set on the hardware config (see
+// add_kernel_and_work_unit_specs).
+m2::KernelSpec reader_kernel(const KernelContext& k, const m2::KernelSpecName& name, const std::string& source) {
+    m2::KernelSpec kernel{
+        .unique_id = name,
+        .source = KERNEL_DIR + source,
+        .hw_config = k.reader_hw,
+    };
+    add_common_defines(kernel, k.c);
+    // Gates the ex2 binding token, which exists only with a two-stage reduce.
+    if (k.c.use_two_stage_reduce) {
+        define(kernel, "TWO_STAGE_REDUCE");
+    }
+    bind_semaphore(kernel, REDUCE_RECEIVER, "reduce_receiver");
+    bind_semaphore(kernel, REDUCE_SENDER, "reduce_sender");
+    bind_semaphore(kernel, REDUCE_SECOND_STAGE, "reduce_second_stage");
+    return kernel;
+}
+
+// The multicast range a sender covers.
+m2::KernelSpec::RuntimeArgSchema mcast_range_schema() {
+    return {
+        .runtime_arg_names = {
+            "mcast_dest_noc_start_x", "mcast_dest_noc_start_y", "mcast_dest_noc_end_x", "mcast_dest_noc_end_y"}};
+}
+
+// What a reader that gathers the other cores' partials needs to know about the grid it walks.
+void add_gather_compile_time_args(m2::KernelSpec& kernel, const KernelContext& k) {
+    kernel.compile_time_args.emplace("row_major", static_cast<uint32_t>(k.grid.row_wise));
+    kernel.compile_time_args.emplace("num_x", k.core_ranges.num_cores_x_mcast);
+    kernel.compile_time_args.emplace("num_y", k.core_ranges.num_cores_y_mcast);
+    kernel.compile_time_args.emplace("use_two_stage_reduce", static_cast<uint32_t>(k.grid.use_two_stage_reduce));
+    kernel.compile_time_args.emplace("num_blocks_first_stage", k.workers.num_blocks_first_stage);
+    kernel.compile_time_args.emplace("num_blocks_second_stage", k.workers.num_blocks_second_stage);
+}
+
+// The receiver kernel runs both on the all-to-all workers, which gather the other cores' partials,
+// and on the workers that only wait for the multicast. Only the gathering build (IS_ALLGATHER_WORKER)
+// reads the arguments that describe the gather; the waiting build needs one coordinate pair, the
+// sender's.
+void set_receiver_role(m2::KernelSpec& kernel, const KernelContext& k, bool gathers) {
+    if (!gathers) {
+        kernel.advanced_options.num_runtime_varargs = 2;
+        return;
+    }
+    define(kernel, "IS_ALLGATHER_WORKER");
+    add_gather_compile_time_args(kernel, k);
+    kernel.runtime_arg_schema.runtime_arg_names = {
+        "is_last_all_to_all_worker", "all_to_all_tile_offset_bytes", "is_second_stage_reader", "start_x", "start_y"};
+    kernel.advanced_options.num_runtime_varargs = k.gather_num_coords;
+}
+
+// A writer of any stage. `is_all_to_all_worker` gates the scalar_c read: only the all-to-all group,
+// which combines across cores, is given the cross-core scaler.
+m2::KernelSpec writer_kernel(
+    const KernelContext& k, const m2::KernelSpecName& name, const std::string& source, bool is_all_to_all_worker) {
+    m2::KernelSpec kernel{
+        .unique_id = name,
+        .source = KERNEL_DIR + source,
+        .hw_config = k.writer_hw,
+    };
+    kernel.advanced_options.num_runtime_varargs = k.writer_num_varargs;
+    add_common_defines(kernel, k.c);
+    if (is_all_to_all_worker) {
+        define(kernel, "IS_ALLGATHER_WORKER");
+    }
+    return kernel;
+}
+
+// The writer that feeds gamma and beta: the tile-layout build, or the one that tilizes row-major
+// weights.
+std::string gamma_beta_writer_source(const SpecConfig& c) {
+    return c.use_row_major_kernel ? "dataflow/writer_unary_sharded_ln_rm_gb.cpp"
+                                  : "dataflow/writer_unary_sharded_ln.cpp";
+}
+
+// Compile-time args of the gamma/beta writer that do not depend on the stage.
+void add_gamma_beta_writer_compile_time_args(m2::KernelSpec& kernel, const SpecConfig& c) {
+    auto& args = kernel.compile_time_args;
+    args.emplace("block_w", c.block_wt);
+    if (c.use_row_major_kernel) {
+        args.emplace("gamma_is_float32", static_cast<uint32_t>(c.gamma_dfb_data_format == tt::DataFormat::Float32));
+        args.emplace("beta_is_float32", static_cast<uint32_t>(c.beta_dfb_data_format == tt::DataFormat::Float32));
+    }
+    // The kernel branches on these at compile time, so it reads them whether or not either is set.
+    args.emplace("in0_interleaved", static_cast<uint32_t>(c.interleaved_input));
+    args.emplace("out_interleaved", static_cast<uint32_t>(c.interleaved_output));
+    args.emplace("io_Kt", c.K / c.tile_width);
+    args.emplace("io_block_ht", c.block_ht);
+}
+
+void bind_gamma_beta_sources(m2::KernelSpec& kernel, const SpecConfig& c) {
+    if (c.has_gamma) {
+        bind_dfb(kernel, GAMMA, "gamma", m2::DFBEndpointType::PRODUCER);
+        bind_tensor(kernel, GAMMA_T, "gamma");
+    }
+    if (c.has_beta) {
+        bind_dfb(kernel, BETA, "beta", m2::DFBEndpointType::PRODUCER);
+        bind_tensor(kernel, BETA_T, "beta");
+    }
+}
+
+// A compute kernel of any stage.
+m2::KernelSpec compute_kernel(
+    const KernelContext& k, const m2::KernelSpecName& name, const std::string& source, bool is_all_to_all_worker) {
+    const auto& c = k.c;
+    m2::KernelSpec kernel{
+        .unique_id = name,
+        .source = KERNEL_DIR + source,
+        // Legacy defaults opt_level on the per-kernel-type config struct, where a compute kernel
+        // gets O3; Metal 2.0's single type-agnostic CompilerOptions defaults to O2 for both
+        // kinds, so the level has to be stated to keep the compile and the link where they were.
+        .compiler_options = {.opt_level = KernelBuildOptLevel::O3},
+        .compile_time_args =
+            {
+                {"block_h", c.block_ht},
+                {"block_w", c.block_wt},
+                {"subblock_w", c.subblock_wt},
+                {"num_subblocks_w", c.block_wt / c.subblock_wt},
+                {"num_tiles_per_block", c.block_ht * c.block_wt},
+            },
+        .hw_config = c.compute_hw,
+    };
+    add_common_defines(kernel, c);
+    // Only the two-stage reduce has cores that hand Var[x] to the reader through ex2 instead of keeping it,
+    // so only then does the kernel pick its Var[x] buffer per core at run time.
+    if (c.use_two_stage_reduce) {
+        define(kernel, "TWO_STAGE_REDUCE");
+    }
+    // The all-to-all workers read runtime arguments the other workers are not given and touch extra
+    // buffers, so the distinction has to be visible to the preprocessor rather than to `if constexpr`
+    // alone.
+    if (is_all_to_all_worker) {
+        define(kernel, "IS_ALLGATHER_WORKER");
+    }
+    for (const auto& [key, value] : c.activation_defines) {
+        kernel.compiler_options.defines.emplace(key, value);
+    }
+    return kernel;
+}
+
+// With an FP32 accumulator, every Float32 buffer the kernel consumes is read through the
+// FPU-compatible UnpackToSrc mode, unless the stage already chose a mode for it.
+void set_float32_consumers_to_unpack_to_src(m2::KernelSpec& kernel, const KernelContext& k) {
+    if (!k.c.fp32_dest_acc_en) {
+        return;
+    }
+    auto& modes = std::get<m2::ComputeHardwareConfig>(kernel.hw_config).unpack_modes;
+    for (const auto& binding : kernel.dfb_bindings) {
+        if (binding.endpoint_type != m2::DFBEndpointType::CONSUMER) {
+            continue;
+        }
+        if (data_format_of(k.spec, binding.dfb_spec_name) != tt::DataFormat::Float32) {
+            continue;
+        }
+        modes.emplace(binding.dfb_spec_name, UnpackMode::UnpackToSrc);
+    }
+}
+
+// The kernel a hole in the multicast bounding box runs: the given worker kernel with its body
+// compiled out. It takes no arguments; its buffers land on the node through the bindings alone.
+m2::KernelSpec idle(m2::KernelSpec kernel) {
+    define(kernel, "IDLE_CORE");
+    kernel.compile_time_args = {};
+    kernel.runtime_arg_schema = {};
+    kernel.advanced_options.num_runtime_varargs = 0;
+    return kernel;
+}
+
+// The kernels one stage supplies. The receiver, writer and compute builders are called once per node
+// group they cover, with the name of the kernel for that group.
+struct StageKernels {
+    m2::KernelSpec (*reader_sender)(const KernelContext&);
+    m2::KernelSpec (*reader_receiver)(const KernelContext&, const m2::KernelSpecName&, bool is_all_to_all_worker);
+    m2::KernelSpec (*writer)(const KernelContext&, const m2::KernelSpecName&, bool is_all_to_all_worker);
+    m2::KernelSpec (*compute)(const KernelContext&, const m2::KernelSpecName&, bool is_all_to_all_worker);
+};
+
+//--------------------------------------------------------------------------
+// Non-distributed stage
+//--------------------------------------------------------------------------
+// The whole normalization on one device: the cores reduce their own blocks, the all-to-all group
+// gathers and combines the partials, the sender multicasts the result and every core applies it.
+// This is the only stage with a Welford build, an interleaved input and idle cores.
+
+namespace not_distributed {
+
+void add_dataflow_buffers(m2::ProgramSpec& spec, const SpecConfig& c) {
+    const auto& sizes = c.sizes;
+
+    add_input_dfb(spec, c);
+    if (c.has_b) {
+        add_residual_dfb(spec, c);
     }
 
     if (!c.use_welford) {
-        // After the all-gather the compute kernel reduces the gathered statistics with the global
-        // scaler alone, so that stage has no per-core scaler.
-        if (!c.is_post_all_gather) {
-            add_dfb(spec, SCALER, sizes.in2_dfb_size, c.bfloat16_tile_size, tt::DataFormat::Float16_b);
-        }
-
-        // The pre-all-gather compute kernel folds epsilon into the post-all-gather stage instead, so
-        // it never reads an epsilon tile.
-        if (!c.is_pre_all_gather) {
-            add_dfb(spec, EPS, sizes.in3_dfb_size, c.bfloat16_tile_size, tt::DataFormat::Float16_b);
-        }
-
-        // Global reduce scaler: Float32 when the intermediates are Float32, otherwise bfloat16.
-        const tt::DataFormat scaler_global_format =
-            c.dfb_data_format == tt::DataFormat::Float32 ? tt::DataFormat::Float32 : tt::DataFormat::Float16_b;
-        const uint32_t scaler_global_tile_size = tt::tile_size(scaler_global_format);
-        add_dfb(spec, SCALER_GLOBAL, scaler_global_tile_size, scaler_global_tile_size, scaler_global_format);
+        add_dfb(spec, SCALER, sizes.in2_dfb_size, c.bfloat16_tile_size, tt::DataFormat::Float16_b);
+        add_dfb(spec, EPS, sizes.in3_dfb_size, c.bfloat16_tile_size, tt::DataFormat::Float16_b);
+        add_scaler_global_dfb(spec, c);
 
         // Scratch holding the masked input for the LayerNorm E[x] reduction, so the input buffer stays
         // intact for the (x - E[x]) pass. The mask itself is the writer-generated COL_MASK below.
@@ -692,61 +931,39 @@ void add_dataflow_buffer_specs(m2::ProgramSpec& spec, const SpecConfig& c) {
             add_dfb(spec, MASK_SCRATCH, sizes.xmm_dfb_size, c.single_tile_size, c.dfb_data_format);
         }
         if (c.do_col_mask) {
-            // Writer-generated column mask, block_wt tiles (one tile-row), always in bfloat16: the mask
-            // holds only 1.0 or 0.0, which is exact in that format. The writer fills it per core from
-            // the core's width position; compute waits on it and reads by tile index.
-            add_dfb(spec, COL_MASK, c.col_mask_gen_dfb_size_bytes, c.bfloat16_tile_size, tt::DataFormat::Float16_b);
+            add_col_mask_dfb(spec, c);
         }
 
-        // The Var[x] reduce chain. Only the non-distributed stage runs the second half of it on-core;
-        // after the all-gather the partials arrive already reduced.
-        if (!c.is_post_all_gather) {
-            add_dfb(spec, EX_PARTIAL2, sizes.ex_partial_dfb_size, c.single_tile_size, c.dfb_data_format);
-            add_dfb(spec, EX_EXTERNAL2, sizes.ex_external_dfb_size, c.single_tile_size, c.dfb_data_format);
-        }
-        // The non-distributed stage keeps Var[x] in ex2_local wherever compute reads it back; ex2 only carries
-        // a first-stage result to the reader, so it exists only with a two-stage reduce.
-        if (!nd || c.use_two_stage_reduce) {
+        // The Var[x] reduce chain. Var[x] stays in ex2_local wherever compute reads it back; ex2 only
+        // carries a first-stage result to the reader, so it exists only with a two-stage reduce.
+        add_dfb(spec, EX_PARTIAL2, sizes.ex_partial_dfb_size, c.single_tile_size, c.dfb_data_format);
+        add_dfb(spec, EX_EXTERNAL2, sizes.ex_external_dfb_size, c.single_tile_size, c.dfb_data_format);
+        if (c.use_two_stage_reduce) {
             add_dfb(spec, EX2, sizes.ex_dfb_size, c.single_tile_size, c.dfb_data_format);
         }
-        if (nd) {
-            add_dfb(spec, EX2PE, sizes.ex2pe_dfb_size, c.single_tile_size, c.dfb_data_format);
-            add_dfb(spec, EX2_LOCAL, sizes.ex_dfb_size, c.single_tile_size, c.dfb_data_format);
-        }
+        add_dfb(spec, EX2PE, sizes.ex2pe_dfb_size, c.single_tile_size, c.dfb_data_format);
+        add_dfb(spec, EX2_LOCAL, sizes.ex_dfb_size, c.single_tile_size, c.dfb_data_format);
     }
 
-    // The E[x] reduce chain. RMSNorm normalizes by the mean of squares and has no mean to reduce, and
-    // the distributed stages carry E[x] through the statistics tensor rather than these buffers.
-    if (!c.rms_norm && nd) {
+    // The E[x] reduce chain. RMSNorm normalizes by the mean of squares and has no mean to reduce.
+    if (!c.rms_norm) {
         add_dfb(spec, EX_PARTIAL, sizes.ex_partial_dfb_size, c.single_tile_size, c.dfb_data_format);
         add_dfb(spec, EX, sizes.ex_dfb_size, c.single_tile_size, c.dfb_data_format);
         add_dfb(spec, EX_EXTERNAL, sizes.ex_external_dfb_size, c.single_tile_size, c.dfb_data_format);
     }
 
-    if (c.has_gamma && !c.is_pre_all_gather) {
+    if (c.has_gamma) {
         add_dfb(spec, GAMMA, sizes.in5_dfb_size, c.gamma_single_tile_size, c.gamma_dfb_data_format);
     }
-    if (c.has_beta && !c.is_pre_all_gather) {
+    if (c.has_beta) {
         add_dfb(spec, BETA, sizes.in6_dfb_size, c.beta_single_tile_size, c.beta_dfb_data_format);
     }
 
-    // x: the pre-add result before the all-gather, x itself in the middle stage, and the block awaiting
-    // gamma or beta after it.
-    if (compute_uses_x(c)) {
-        add_dfb(spec, X, sizes.x_dfb_size, c.single_tile_size, c.dfb_data_format);
-    }
-
-    // x - E[x], and the gamma/beta streaming intermediate. The pre-all-gather stage produces
-    // statistics only and never forms either.
-    if (!c.is_pre_all_gather) {
-        add_dfb(spec, XMM, sizes.xmm_dfb_size, c.single_tile_size, c.dfb_data_format);
-    }
-
-    // The multicast landing buffer for the final statistics. The pre-all-gather stage sends its
-    // statistics off-device instead of broadcasting them back.
-    if (!c.is_pre_all_gather) {
-        add_dfb(spec, EX_GLOBAL, sizes.ex_global_dfb_size, c.single_tile_size, c.dfb_data_format);
-    }
+    // x itself, then x - E[x] and the gamma/beta streaming intermediate, then the multicast landing
+    // buffer for the final statistics.
+    add_dfb(spec, X, sizes.x_dfb_size, c.single_tile_size, c.dfb_data_format);
+    add_dfb(spec, XMM, sizes.xmm_dfb_size, c.single_tile_size, c.dfb_data_format);
+    add_dfb(spec, EX_GLOBAL, sizes.ex_global_dfb_size, c.single_tile_size, c.dfb_data_format);
 
     if (c.use_welford) {
         // transpose_dest is currently unusable, so the Welford statistics are transposed back to
@@ -761,15 +978,7 @@ void add_dataflow_buffer_specs(m2::ProgramSpec& spec, const SpecConfig& c) {
             RECIP);
     }
 
-    // Output. When the writer reshards or writes an interleaved output, this buffer is a plain intermediate and the
-    // output tensor is reached through its own binding instead.
-    add_dfb(
-        spec,
-        OUT,
-        sizes.out_dfb_size,
-        c.out_single_tile_size,
-        c.out_data_format,
-        c.writes_back || c.interleaved_output ? std::nullopt : std::optional<m2::TensorParamName>(OUTPUT));
+    add_output_dfb(spec, c);
 
     // Welford-fp32 alias: a second index over the primary buffer's SRAM, same total size. Alias group
     // members must agree on whether they borrow their memory, so the non-fused alias borrows the input
@@ -783,22 +992,586 @@ void add_dataflow_buffer_specs(m2::ProgramSpec& spec, const SpecConfig& c) {
             alias_pair(spec, IN0, X_WELFORD);
         }
     }
+}
+
+// Both reduce chains pass through the reader: it gathers the other cores' partials and hands the
+// combined result back to compute, then the final statistics arrive by multicast.
+m2::KernelSpec reader(const KernelContext& k, const m2::KernelSpecName& name, const std::string& source) {
+    const auto& c = k.c;
+    auto kernel = reader_kernel(k, name, source);
+    if (!c.rms_norm) {
+        bind_dfb(kernel, EX_PARTIAL, "ex_partial", m2::DFBEndpointType::CONSUMER);
+        bind_dfb(kernel, EX_EXTERNAL, "ex_external", m2::DFBEndpointType::PRODUCER);
+        bind_dfb(kernel, EX, "ex", m2::DFBEndpointType::CONSUMER);
+    }
+    if (c.use_welford) {
+        // Welford carries Var[x] with E[x], so the second chain does not exist.
+        define(kernel, "USE_WELFORD");
+    } else {
+        bind_dfb(kernel, EX_PARTIAL2, "ex_partial2", m2::DFBEndpointType::CONSUMER);
+        bind_dfb(kernel, EX_EXTERNAL2, "ex_external2", m2::DFBEndpointType::PRODUCER);
+        bind_dfb(kernel, EX2PE, "ex2pe", m2::DFBEndpointType::CONSUMER);
+        if (c.use_two_stage_reduce) {
+            bind_dfb(kernel, EX2, "ex2", m2::DFBEndpointType::CONSUMER);
+        }
+    }
+    bind_dfb(kernel, EX_GLOBAL, "ex_global", m2::DFBEndpointType::PRODUCER);
+    return kernel;
+}
+
+m2::KernelSpec reader_sender(const KernelContext& k) {
+    auto kernel = reader(k, READER_SENDER, "dataflow/reader_mcast_sender_unary_sharded_ln.cpp");
+    kernel.compile_time_args = {
+        {"num_blocks", k.grid.num_blocks},
+        {"block_h", k.c.block_ht},
+        {"num_tiles_per_worker", k.workers.num_rows_per_all_to_all_worker},
+        {"num_all_to_all_workers_first_stage", k.workers.num_cores_all_to_all_first_stage},
+        {"num_tiles_per_worker_bytes", k.workers.num_rows_per_all_to_all_worker * k.c.single_tile_size},
+        {"num_tiles_per_worker_last_bytes", k.workers.num_rows_per_all_to_all_worker_last * k.c.single_tile_size},
+        {"num_mcast_dests", k.core_ranges.num_mcast_dests},
+    };
+    add_gather_compile_time_args(kernel, k);
+    kernel.runtime_arg_schema = mcast_range_schema();
+    kernel.advanced_options.num_runtime_varargs = k.gather_num_coords;
+    return kernel;
+}
+
+m2::KernelSpec reader_receiver(const KernelContext& k, const m2::KernelSpecName& name, bool is_all_to_all_worker) {
+    auto kernel = reader(k, name, "dataflow/reader_mcast_receiver_unary_sharded_ln.cpp");
+    kernel.compile_time_args = {
+        {"block_h", k.c.block_ht},
+        {"num_tiles_per_worker", k.workers.num_rows_per_all_to_all_worker},
+        {"num_tiles_per_worker_last", k.workers.num_rows_per_all_to_all_worker_last},
+        {"num_all_to_all_workers", k.workers.num_cores_all_to_all_first_stage},
+    };
+    set_receiver_role(kernel, k, /*gathers=*/is_all_to_all_worker);
+    return kernel;
+}
+
+// Generates the scalers, epsilon and the column mask, feeds gamma and beta, and moves an interleaved
+// input or output by tile id.
+m2::KernelSpec writer(const KernelContext& k, const m2::KernelSpecName& name, bool is_all_to_all_worker) {
+    const auto& c = k.c;
+    auto kernel = writer_kernel(k, name, gamma_beta_writer_source(c), is_all_to_all_worker);
+    auto& schema = kernel.runtime_arg_schema;
+    // Only the post-all-gather stage reshards its output.
+    define(kernel, "SKIP_WRITE_BACK");
+    add_gamma_beta_writer_compile_time_args(kernel, c);
+
+    if (c.use_welford) {
+        // Welford takes no scalers and no epsilon tile.
+        define(kernel, "USE_WELFORD");
+    } else {
+        // The width scaler and epsilon are the same on every node, so they are common; the cross-core
+        // scaler differs on a two-stage reduce's second-stage cores.
+        if (is_all_to_all_worker) {
+            schema.runtime_arg_names.push_back("scalar_c");
+        }
+        schema.common_runtime_arg_names = {"scalar_w", "eps"};
+        bind_dfb(kernel, SCALER, "scaler", m2::DFBEndpointType::PRODUCER);
+        bind_dfb(kernel, EPS, "eps", m2::DFBEndpointType::PRODUCER);
+        bind_dfb(kernel, SCALER_GLOBAL, "scaler_global", m2::DFBEndpointType::PRODUCER);
+    }
+    if (c.do_col_mask) {
+        define(kernel, "DO_COL_MASK");
+        kernel.compile_time_args.emplace("logical_K", c.logical_K);
+        bind_dfb(kernel, COL_MASK, "col_mask", m2::DFBEndpointType::PRODUCER);
+    }
+    schema.runtime_arg_names.push_back("width_shard_tile_start_id");
+    schema.runtime_arg_names.push_back("tile_row_start");  // interleaved input/output blocks only
+
+    bind_gamma_beta_sources(kernel, c);
+    if (c.interleaved_output) {
+        bind_dfb(kernel, OUT, "out", m2::DFBEndpointType::CONSUMER);
+        // The writer moves nothing through a buffer here: it addresses this binding by tile id and
+        // issues its own writes.
+        bind_tensor(kernel, OUTPUT, "dst");
+    }
+    if (c.interleaved_input) {
+        bind_dfb(kernel, IN0, "in0", m2::DFBEndpointType::PRODUCER);
+        bind_tensor(kernel, INPUT, "src");
+    }
+    return kernel;
+}
+
+void add_welford_compile_time_args(m2::KernelSpec& kernel, const KernelContext& k) {
+    const auto& c = k.c;
+    // Number of valid (logical) columns in the final tile of the width. The kernel uses this
+    // both to bound the partial Welford tile and, via last_block_w, to weight the final width
+    // shard in the cross-core combine, so it must reflect the logical width, not padded K.
+    const uint32_t last_tile_w = (c.logical_K % c.tile_width == 0) ? c.tile_width : (c.logical_K % c.tile_width);
+    const uint32_t logical_Kt = (c.logical_K + c.tile_width - 1) / c.tile_width;
+    // Number of valid (logical) tiles the final width block reduces. The other width blocks each own
+    // block_wt tiles; the final block owns the remainder. Each block spans a whole number of tiles
+    // (block_w columns), so when the logical width does not fill them evenly the final core owns
+    // fewer than block_wt tiles, and the cross-core combine must weight it by its true width, not
+    // block_w. A partial boundary tile is counted as a valid tile here; its valid-column count is
+    // carried separately in last_tile_w and combined into last_block_w.
+    // For example, w=96 gives 3 tiles, which sharded on two cores leaves two real tiles on the
+    // first core and one real tile plus one padding tile on the second. For w=80 (also 3 tiles),
+    // the second core owns last_block_wt = 1 tile that is itself partial (last_tile_w = 16 valid
+    // columns) plus one padding tile.
+    // The subtraction below does not underflow: validate_sharded_input requires the trailing width pad
+    // to be strictly less than one shard, i.e. (num_blocks - 1) * block_wt < Kt, and the padded width
+    // Kt equals logical_Kt (padded_shape rounds the logical width up to a whole tile). So
+    // (num_blocks - 1) * block_wt is strictly less than logical_Kt, and the final width block always
+    // owns at least one logical tile: last_block_wt >= 1.
+    const uint32_t last_block_wt = logical_Kt - (k.grid.num_blocks - 1) * c.block_wt;
+
+    auto& args = kernel.compile_time_args;
+    args.emplace("tile_width", c.tile_width);
+    args.emplace("last_tile_w", last_tile_w);
+    args.emplace("eps", std::bit_cast<uint32_t>(c.eps));
+    args.emplace("per_core_recip_lut_size", c.per_core_recip_lut_size);
+    args.emplace("last_block_wt", last_block_wt);
+}
+
+m2::KernelSpec compute(const KernelContext& k, const m2::KernelSpecName& name, bool is_all_to_all_worker) {
+    const auto& c = k.c;
+    auto kernel = compute_kernel(
+        k,
+        name,
+        c.use_welford ? "compute/layernorm_sharded_welford.cpp" : "compute/layernorm_sharded.cpp",
+        is_all_to_all_worker);
+    auto& args = kernel.compile_time_args;
+    auto& schema = kernel.runtime_arg_schema;
+
+    args.emplace("num_blocks_first_stage", k.workers.num_blocks_first_stage);
+    args.emplace("num_blocks_second_stage", k.workers.num_blocks_second_stage);
+    args.emplace("float32_dtype", static_cast<uint32_t>(c.fp32_dest_acc_en));
+
+    // The input shard is read in place, so compute owns both ends of it; an interleaved input is
+    // streamed in by the writer.
+    if (c.interleaved_input) {
+        bind_dfb(kernel, IN0, "in0", m2::DFBEndpointType::CONSUMER);
+    } else {
+        bind_self_loop(kernel, IN0, "in0");
+    }
+    if (c.has_b) {
+        bind_self_loop(kernel, IN1, "in1");
+    }
+    if (c.has_gamma) {
+        bind_dfb(kernel, GAMMA, "gamma", m2::DFBEndpointType::CONSUMER);
+    }
+    if (c.has_beta) {
+        bind_dfb(kernel, BETA, "beta", m2::DFBEndpointType::CONSUMER);
+    }
+    bind_self_loop(kernel, X, "x");
+    bind_self_loop(kernel, XMM, "xmm");
+    bind_dfb(kernel, EX_GLOBAL, "ex_global", m2::DFBEndpointType::CONSUMER);
+    // Where the writer writes an interleaved output, it drains this buffer and compute is the producer
+    // alone. Otherwise compute holds both ends and must pop it.
+    if (c.interleaved_output) {
+        bind_dfb(kernel, OUT, "out", m2::DFBEndpointType::PRODUCER);
+    } else {
+        bind_self_loop(kernel, OUT, "out");
+        define(kernel, "OUT_SELF_LOOP");
+    }
+
+    // The reduce pipeline's buffers all leave this kernel for the reader, so compute holds the
+    // producer side of each even where it reads its own result back on the way.
+    if (!c.rms_norm) {
+        bind_dfb(kernel, EX_PARTIAL, "ex_partial", m2::DFBEndpointType::PRODUCER);
+        bind_dfb(kernel, EX, "ex", m2::DFBEndpointType::PRODUCER);
+        bind_dfb(kernel, EX_EXTERNAL, "ex_external", m2::DFBEndpointType::CONSUMER);
+    }
+    if (!c.use_welford) {
+        // Welford does not support an interleaved input, so only this build asks.
+        args.emplace("in0_streamed", static_cast<uint32_t>(c.interleaved_input));
+        schema.runtime_arg_names.push_back("num_reduce_tiles_per_block_h");
+        bind_dfb(kernel, SCALER, "scaler", m2::DFBEndpointType::CONSUMER);
+        bind_dfb(kernel, EPS, "eps", m2::DFBEndpointType::CONSUMER);
+        bind_dfb(kernel, SCALER_GLOBAL, "scaler_global", m2::DFBEndpointType::CONSUMER);
+        bind_dfb(kernel, EX_PARTIAL2, "ex_partial2", m2::DFBEndpointType::PRODUCER);
+        if (c.use_two_stage_reduce) {
+            bind_dfb(kernel, EX2, "ex2", m2::DFBEndpointType::PRODUCER);
+        }
+        bind_dfb(kernel, EX_EXTERNAL2, "ex_external2", m2::DFBEndpointType::CONSUMER);
+        bind_dfb(kernel, EX2PE, "ex2pe", m2::DFBEndpointType::PRODUCER);
+        // On the cores that turn Var[x] into 1/sqrt(Var[x] + eps), the combined Var[x] never leaves
+        // compute, so it goes into this buffer rather than ex2, whose consumer is the reader.
+        bind_self_loop(kernel, EX2_LOCAL, "ex2_local");
+        if (c.do_legacy_layernorm_col_mask) {
+            bind_self_loop(kernel, MASK_SCRATCH, "mask_scratch");
+        }
+        if (c.do_col_mask) {
+            define(kernel, "DO_COL_MASK");
+            bind_dfb(kernel, COL_MASK, "col_mask", m2::DFBEndpointType::CONSUMER);
+        }
+    }
+    if (is_all_to_all_worker) {
+        schema.runtime_arg_names.push_back("num_rows_per_all_to_all_worker");
+        schema.common_runtime_arg_names.push_back("use_two_stage_reduce");
+        schema.runtime_arg_names.push_back("is_second_stage_reader");
+    }
+    if (c.use_welford) {
+        add_welford_compile_time_args(kernel, k);
+        // Welford reduces by column count rather than by tile count.
+        schema.runtime_arg_names.push_back("welford_reduce_w");
+        if (is_all_to_all_worker) {
+            schema.common_runtime_arg_names.push_back("boundary_width_index");
+            schema.runtime_arg_names.push_back("my_width_index");
+        }
+        bind_self_loop(kernel, TRANSPOSE, "transpose");
+        bind_self_loop(kernel, RECIPROCALS, "reciprocals");
+    }
+    if (c.welford_fp32_alias) {
+        define(kernel, "WELFORD_FP32_ALIAS");
+        bind_self_loop(kernel, X_WELFORD, "x_welford");
+        // Keep FP32 residuals and statistics out of TF32 SrcA: rounding a large mean before either
+        // the cross-core merge or normalisation destroys its low bits.
+        auto& modes = std::get<m2::ComputeHardwareConfig>(kernel.hw_config).unpack_modes;
+        modes.emplace(X_WELFORD, UnpackMode::UnpackToDest);
+        modes.emplace(EX_EXTERNAL, UnpackMode::UnpackToDest);
+        modes.emplace(EX_GLOBAL, UnpackMode::UnpackToDest);
+        modes.emplace(TRANSPOSE, UnpackMode::UnpackToDest);
+        if (c.has_b) {
+            modes.emplace(IN0, UnpackMode::UnpackToDest);
+            modes.emplace(IN1, UnpackMode::UnpackToDest);
+        }
+    }
+    set_float32_consumers_to_unpack_to_src(kernel, k);
+    return kernel;
+}
+
+constexpr StageKernels KERNELS{reader_sender, reader_receiver, writer, compute};
+
+}  // namespace not_distributed
+
+//--------------------------------------------------------------------------
+// Pre-all-gather stage
+//--------------------------------------------------------------------------
+// Produces this device's statistics and nothing else: the cores reduce E[x^2] (and E[x]), the
+// all-to-all group combines them, and the result leaves the device through the all-gather. Nothing
+// is multicast back and nothing is normalized.
+
+namespace pre_all_gather {
+
+void add_dataflow_buffers(m2::ProgramSpec& spec, const SpecConfig& c) {
+    assert_distributed_stage_config(c);
+    const auto& sizes = c.sizes;
+
+    add_input_dfb(spec, c);
+    if (c.has_b) {
+        add_residual_dfb(spec, c);
+        // Pre-add destination. It borrows the *input* tensor, so a + b is written back over a's own
+        // shard.
+        add_dfb(spec, IN_PRE_ADD, sizes.in0_dfb_size, c.in_single_tile_size, c.in_data_format, INPUT);
+    }
+
+    // No epsilon tile: epsilon is folded in after the all-gather.
+    add_dfb(spec, SCALER, sizes.in2_dfb_size, c.bfloat16_tile_size, tt::DataFormat::Float16_b);
+    add_scaler_global_dfb(spec, c);
+    if (c.do_col_mask) {
+        add_col_mask_dfb(spec, c);
+    }
+
+    add_dfb(spec, EX_PARTIAL2, sizes.ex_partial_dfb_size, c.single_tile_size, c.dfb_data_format);
+    add_dfb(spec, EX_EXTERNAL2, sizes.ex_external_dfb_size, c.single_tile_size, c.dfb_data_format);
+    add_dfb(spec, EX2, sizes.ex_dfb_size, c.single_tile_size, c.dfb_data_format);
+
+    // x holds the pre-add result.
+    add_dfb(spec, X, sizes.x_dfb_size, c.single_tile_size, c.dfb_data_format);
+    add_output_dfb(spec, c);
+}
+
+// The reader only serves the E[x^2] chain: it gathers the other cores' partials and hands the
+// combined result back to compute.
+m2::KernelSpec reader(const KernelContext& k, const m2::KernelSpecName& name, const std::string& source) {
+    auto kernel = reader_kernel(k, name, source);
+    bind_dfb(kernel, EX_PARTIAL2, "ex_partial2", m2::DFBEndpointType::CONSUMER);
+    bind_dfb(kernel, EX_EXTERNAL2, "ex_external2", m2::DFBEndpointType::PRODUCER);
+    bind_dfb(kernel, EX2, "ex2", m2::DFBEndpointType::CONSUMER);
+    return kernel;
+}
+
+// The sender gathers but multicasts nothing.
+m2::KernelSpec reader_sender(const KernelContext& k) {
+    auto kernel = reader(k, READER_SENDER, "dataflow/reader_mcast_sender_unary_sharded_ln_pre_allgather.cpp");
+    kernel.compile_time_args = {
+        {"num_blocks", k.grid.num_blocks},
+        {"block_h", k.c.block_ht},
+        {"num_tiles_per_worker", k.workers.num_rows_per_all_to_all_worker},
+    };
+    add_gather_compile_time_args(kernel, k);
+    kernel.runtime_arg_schema = mcast_range_schema();
+    kernel.advanced_options.num_runtime_varargs = k.gather_num_coords;
+    return kernel;
+}
+
+m2::KernelSpec reader_receiver(const KernelContext& k, const m2::KernelSpecName& name, bool is_all_to_all_worker) {
+    auto kernel = reader(k, name, "dataflow/reader_mcast_receiver_unary_sharded_ln_pre_allgather.cpp");
+    kernel.compile_time_args = {{"block_h", k.c.block_ht}};
+    // Nothing is multicast back, so only the gather needs the block and row counts.
+    if (is_all_to_all_worker) {
+        kernel.compile_time_args.emplace("num_blocks", k.grid.num_blocks);
+        kernel.compile_time_args.emplace("num_tiles_per_worker", k.workers.num_rows_per_all_to_all_worker);
+        kernel.compile_time_args.emplace("num_tiles_per_worker_last", k.workers.num_rows_per_all_to_all_worker_last);
+    }
+    set_receiver_role(kernel, k, /*gathers=*/is_all_to_all_worker);
+    return kernel;
+}
+
+// Generates the scalers and, with a column mask, that mask.
+m2::KernelSpec writer(const KernelContext& k, const m2::KernelSpecName& name, bool is_all_to_all_worker) {
+    const auto& c = k.c;
+    auto kernel = writer_kernel(k, name, "dataflow/writer_unary_sharded_ln_pre_all_gather.cpp", is_all_to_all_worker);
+    auto& schema = kernel.runtime_arg_schema;
+    define(kernel, "SKIP_WRITE_BACK");
+
+    if (is_all_to_all_worker) {
+        schema.runtime_arg_names.push_back("scalar_c");
+    }
+    schema.common_runtime_arg_names.push_back("scalar_w");
+    bind_dfb(kernel, SCALER, "scaler", m2::DFBEndpointType::PRODUCER);
+    bind_dfb(kernel, SCALER_GLOBAL, "scaler_global", m2::DFBEndpointType::PRODUCER);
+    if (c.do_col_mask) {
+        define(kernel, "DO_COL_MASK");
+        kernel.compile_time_args = {{"logical_K", c.logical_K}, {"block_w", c.block_wt}};
+        // The mask depends on where this core's shard starts along the width.
+        schema.runtime_arg_names.push_back("width_shard_tile_start_id");
+        bind_dfb(kernel, COL_MASK, "col_mask", m2::DFBEndpointType::PRODUCER);
+    }
+    return kernel;
+}
+
+m2::KernelSpec compute(const KernelContext& k, const m2::KernelSpecName& name, bool is_all_to_all_worker) {
+    const auto& c = k.c;
+    auto kernel = compute_kernel(k, name, "compute/layernorm_sharded_pre_allgather.cpp", is_all_to_all_worker);
+    auto& schema = kernel.runtime_arg_schema;
+
+    kernel.compile_time_args.emplace("num_blocks_first_stage", k.workers.num_blocks_first_stage);
+    kernel.compile_time_args.emplace("num_blocks_second_stage", k.workers.num_blocks_second_stage);
+    schema.runtime_arg_names.push_back("num_reduce_tiles_per_block_h");
+    if (is_all_to_all_worker) {
+        schema.runtime_arg_names.push_back("num_rows_per_all_to_all_worker");
+        schema.common_runtime_arg_names.push_back("use_two_stage_reduce");
+        schema.runtime_arg_names.push_back("is_second_stage_reader");
+    }
+
+    bind_self_loop(kernel, IN0, "in0");
+    if (c.has_b) {
+        bind_self_loop(kernel, IN1, "in1");
+    }
+    bind_self_loop(kernel, X, "x");
+    if (c.has_b) {
+        bind_self_loop(kernel, IN_PRE_ADD, "in_pre_add");
+    }
+    bind_dfb(kernel, SCALER, "scaler", m2::DFBEndpointType::CONSUMER);
+    bind_dfb(kernel, SCALER_GLOBAL, "scaler_global", m2::DFBEndpointType::CONSUMER);
+    bind_dfb(kernel, EX_PARTIAL2, "ex_partial2", m2::DFBEndpointType::PRODUCER);
+    bind_dfb(kernel, EX_EXTERNAL2, "ex_external2", m2::DFBEndpointType::CONSUMER);
+    if (c.do_col_mask) {
+        define(kernel, "DO_COL_MASK");
+        bind_dfb(kernel, COL_MASK, "col_mask", m2::DFBEndpointType::CONSUMER);
+    }
+    // The combine writes its result into ex2 or out, and only the cores that gather run it. Both
+    // endpoints are declared on every compute instance regardless: the buffers exist on every node
+    // the reader spans, so each instance needs its producer side even where nothing writes it. The
+    // statistics leave the device through the all-gather rather than through a kernel, so the output
+    // has no reader and compute holds both of its ends.
+    bind_dfb(kernel, EX2, "ex2", m2::DFBEndpointType::PRODUCER);
+    bind_self_loop(kernel, OUT, "out");
+
+    set_float32_consumers_to_unpack_to_src(kernel, k);
+    return kernel;
+}
+
+constexpr StageKernels KERNELS{reader_sender, reader_receiver, writer, compute};
+
+}  // namespace pre_all_gather
+
+//--------------------------------------------------------------------------
+// Post-all-gather stage
+//--------------------------------------------------------------------------
+// Normalizes with the gathered statistics: the all-to-all group reduces them, the sender multicasts
+// the result and every core applies it. No reader gathers across cores, so the receivers take no
+// arguments at all. This is the only stage whose writer reshards the output.
+
+namespace post_all_gather {
+
+void add_dataflow_buffers(m2::ProgramSpec& spec, const SpecConfig& c) {
+    assert_distributed_stage_config(c);
+    const auto& sizes = c.sizes;
+
+    // No residual: the pre-add belongs to the pre-all-gather stage. No per-core scaler either: the
+    // gathered statistics are reduced with the global scaler alone.
+    add_input_dfb(spec, c);
+    add_dfb(spec, EPS, sizes.in3_dfb_size, c.bfloat16_tile_size, tt::DataFormat::Float16_b);
+    add_scaler_global_dfb(spec, c);
+    add_dfb(spec, EX2, sizes.ex_dfb_size, c.single_tile_size, c.dfb_data_format);
+
+    if (c.has_gamma) {
+        add_dfb(spec, GAMMA, sizes.in5_dfb_size, c.gamma_single_tile_size, c.gamma_dfb_data_format);
+    }
+    if (c.has_beta) {
+        add_dfb(spec, BETA, sizes.in6_dfb_size, c.beta_single_tile_size, c.beta_dfb_data_format);
+    }
+    // x only holds the normalised block on its way to gamma or beta. With neither, the compute kernel
+    // packs straight to the output and never touches x.
+    if (c.has_gamma || c.has_beta) {
+        add_dfb(spec, X, sizes.x_dfb_size, c.single_tile_size, c.dfb_data_format);
+    }
+    add_dfb(spec, XMM, sizes.xmm_dfb_size, c.single_tile_size, c.dfb_data_format);
+    add_dfb(spec, EX_GLOBAL, sizes.ex_global_dfb_size, c.single_tile_size, c.dfb_data_format);
+    add_output_dfb(spec, c);
 
     // These are the only buffers this op places on a subset of its cores: the all-to-all compute
     // kernel binds them alone, so they exist on the all-to-all cores only. A buffer's device-facing slot
     // is the lowest one no buffer sharing a core with it has taken, so declaring them here, after every
     // all-core buffer, keeps each core's occupied slots a gap-free run starting at zero.
-    if (c.is_post_all_gather) {
-        add_dfb(spec, STATS, sizes.stats_dfb_size, c.stats_single_tile_size, c.stats_dfb_data_format, STATS_T);
-        add_dfb(spec, STATS_REDUCED, sizes.stats_reduced_dfb_size, c.single_tile_size, c.dfb_data_format);
-        if (post_all_gather_reads_mean_back(c)) {
-            // One page: compute's own copy of E[x]. stats_reduced has the reader as its consumer, so
-            // compute cannot wait on or pop it. Var[x] itself never leaves the registers.
-            add_dfb(spec, MEAN_LOCAL, c.single_tile_size, c.single_tile_size, c.dfb_data_format);
+    add_dfb(spec, STATS, sizes.stats_dfb_size, c.stats_single_tile_size, c.stats_dfb_data_format, STATS_T);
+    add_dfb(spec, STATS_REDUCED, sizes.stats_reduced_dfb_size, c.single_tile_size, c.dfb_data_format);
+    if (c.rms_norm) {
+        // RMS norm reduces straight to E[x^2] and reads it back from here.
+        add_dfb(spec, VAR, sizes.ex_global_dfb_size, c.single_tile_size, c.dfb_data_format);
+    } else {
+        // Layer norm squares the reduced mean for the variance term. One page: compute's own copy of
+        // E[x]. stats_reduced has the reader as its consumer, so compute cannot wait on or pop it.
+        // Var[x] itself never leaves the registers.
+        add_dfb(spec, MEAN_LOCAL, c.single_tile_size, c.single_tile_size, c.dfb_data_format);
+    }
+}
+
+// Every reader receives the multicast statistics; only the all-to-all nodes carry the
+// reduced-statistics buffer the sender reads them from.
+m2::KernelSpec reader(
+    const KernelContext& k, const m2::KernelSpecName& name, const std::string& source, bool is_all_to_all_worker) {
+    auto kernel = reader_kernel(k, name, source);
+    kernel.compile_time_args = {{"block_h", k.c.block_ht}};
+    bind_dfb(kernel, EX_GLOBAL, "ex_global", m2::DFBEndpointType::PRODUCER);
+    if (is_all_to_all_worker) {
+        bind_dfb(kernel, STATS_REDUCED, "stats_reduced", m2::DFBEndpointType::CONSUMER);
+    }
+    return kernel;
+}
+
+m2::KernelSpec reader_sender(const KernelContext& k) {
+    auto kernel = reader(
+        k,
+        READER_SENDER,
+        "dataflow/reader_mcast_sender_unary_sharded_ln_post_allgather.cpp",
+        /*is_all_to_all_worker=*/true);
+    kernel.compile_time_args.emplace("num_blocks", k.grid.num_blocks);
+    kernel.compile_time_args.emplace(
+        "num_tiles_per_worker_bytes", k.workers.num_rows_per_all_to_all_worker * k.c.single_tile_size);
+    kernel.runtime_arg_schema = mcast_range_schema();
+    return kernel;
+}
+
+m2::KernelSpec reader_receiver(const KernelContext& k, const m2::KernelSpecName& name, bool is_all_to_all_worker) {
+    return reader(k, name, "dataflow/reader_mcast_receiver_unary_sharded_ln_post_allgather.cpp", is_all_to_all_worker);
+}
+
+// Generates epsilon and the global scaler, feeds gamma and beta, and reshards the output when its
+// shard spec differs from the input's.
+m2::KernelSpec writer(const KernelContext& k, const m2::KernelSpecName& name, bool is_all_to_all_worker) {
+    const auto& c = k.c;
+    auto kernel = writer_kernel(k, name, gamma_beta_writer_source(c), is_all_to_all_worker);
+    auto& args = kernel.compile_time_args;
+    auto& schema = kernel.runtime_arg_schema;
+    // There is no per-core scaler to generate.
+    define(kernel, "SKIP_LOCAL_SCALER");
+    add_gamma_beta_writer_compile_time_args(kernel, c);
+
+    if (is_all_to_all_worker) {
+        schema.runtime_arg_names.push_back("scalar_c");
+    }
+    schema.common_runtime_arg_names.push_back("eps");
+    schema.runtime_arg_names.push_back("width_shard_tile_start_id");
+    bind_dfb(kernel, EPS, "eps", m2::DFBEndpointType::PRODUCER);
+    bind_dfb(kernel, SCALER_GLOBAL, "scaler_global", m2::DFBEndpointType::PRODUCER);
+    bind_gamma_beta_sources(kernel, c);
+
+    if (c.writes_back) {
+        args.emplace("worker_core_stride_w_bytes", c.block_wt * c.out_single_tile_size);
+        args.emplace("storage_core_stride_w_bytes", c.block_wt_resharded * c.out_single_tile_size);
+        args.emplace("block_ht", c.block_ht);
+        // The segment block's length varies per node, and the kernel copies it into a local array, so
+        // it needs a compile-time bound: the longest block any node was given. A zero bound would
+        // give the kernel a zero-length array to copy into, so a caller that has not measured the
+        // block is a construction error rather than a degenerate configuration.
+        TT_FATAL(
+            k.writer_num_varargs > 0,
+            "Writer write-back segment block length is 0, but this configuration writes back. The "
+            "length comes from WriteBackSegments::compute, which must run before the kernel specs are built.");
+        args.emplace("max_write_back_segments", k.writer_num_varargs / 2);
+        schema.runtime_arg_names.push_back("num_segments_to_write_back");
+        schema.runtime_arg_names.push_back("storage_core_start_offset");
+    } else {
+        define(kernel, "SKIP_WRITE_BACK");
+    }
+    schema.runtime_arg_names.push_back("tile_row_start");  // interleaved output blocks only
+    if (c.writes_back || c.interleaved_output) {
+        bind_dfb(kernel, OUT, "out", m2::DFBEndpointType::CONSUMER);
+        // The write-back moves nothing through a buffer: it addresses this binding by shard (or,
+        // interleaved, by tile id) and issues its own writes.
+        bind_tensor(kernel, OUTPUT, "dst");
+    }
+    return kernel;
+}
+
+m2::KernelSpec compute(const KernelContext& k, const m2::KernelSpecName& name, bool is_all_to_all_worker) {
+    const auto& c = k.c;
+    auto kernel = compute_kernel(k, name, "compute/layernorm_sharded_post_allgather.cpp", is_all_to_all_worker);
+    auto& schema = kernel.runtime_arg_schema;
+
+    bind_self_loop(kernel, IN0, "in0");
+    if (c.has_gamma) {
+        bind_dfb(kernel, GAMMA, "gamma", m2::DFBEndpointType::CONSUMER);
+    }
+    if (c.has_beta) {
+        bind_dfb(kernel, BETA, "beta", m2::DFBEndpointType::CONSUMER);
+    }
+    if (c.has_gamma || c.has_beta) {
+        bind_self_loop(kernel, X, "x");
+    }
+    bind_self_loop(kernel, XMM, "xmm");
+    bind_dfb(kernel, EX_GLOBAL, "ex_global", m2::DFBEndpointType::CONSUMER);
+    // Where the writer reshards or writes an interleaved output, it drains this buffer and compute is
+    // the producer alone. Otherwise compute holds both ends and must pop it.
+    if (c.writes_back || c.interleaved_output) {
+        bind_dfb(kernel, OUT, "out", m2::DFBEndpointType::PRODUCER);
+    } else {
+        bind_self_loop(kernel, OUT, "out");
+        define(kernel, "OUT_SELF_LOOP");
+    }
+    bind_dfb(kernel, EPS, "eps", m2::DFBEndpointType::CONSUMER);
+    bind_dfb(kernel, SCALER_GLOBAL, "scaler_global", m2::DFBEndpointType::CONSUMER);
+    bind_self_loop(kernel, EX2, "ex2");
+
+    // The statistics reduction runs only on the cores that gather, and its buffers are placed with it.
+    if (is_all_to_all_worker) {
+        schema.common_runtime_arg_names = {"use_two_stage_reduce", "num_distributed_blocks"};
+        schema.runtime_arg_names.push_back("is_second_stage_reader");
+        bind_self_loop(kernel, STATS, "stats");
+        // The reader drains the reduced statistics to multicast them, so compute is the producer
+        // alone. The mean it squares for the variance term comes from its own copy in mean_local.
+        bind_dfb(kernel, STATS_REDUCED, "stats_reduced", m2::DFBEndpointType::PRODUCER);
+        if (c.rms_norm) {
+            bind_self_loop(kernel, VAR, "var");
         } else {
-            // RMS norm reduces straight to E[x^2] and reads it back from here.
-            add_dfb(spec, VAR, sizes.ex_global_dfb_size, c.single_tile_size, c.dfb_data_format);
+            bind_self_loop(kernel, MEAN_LOCAL, "mean_local");
         }
+    }
+
+    set_float32_consumers_to_unpack_to_src(kernel, k);
+    return kernel;
+}
+
+constexpr StageKernels KERNELS{reader_sender, reader_receiver, writer, compute};
+
+}  // namespace post_all_gather
+
+}  // namespace
+
+void add_dataflow_buffer_specs(m2::ProgramSpec& spec, const SpecConfig& c) {
+    if (c.is_pre_all_gather) {
+        pre_all_gather::add_dataflow_buffers(spec, c);
+    } else if (c.is_post_all_gather) {
+        post_all_gather::add_dataflow_buffers(spec, c);
+    } else {
+        not_distributed::add_dataflow_buffers(spec, c);
     }
 }
 
@@ -834,521 +1607,6 @@ void add_tensor_parameter_specs(
     }
 }
 
-//////////////////////////////////////////////////////////////////////////////
-// Kernel specs
-//////////////////////////////////////////////////////////////////////////////
-
-namespace {
-
-void bind_dfb(m2::KernelSpec& kernel, const m2::DFBSpecName& dfb, std::string accessor_name, m2::DFBEndpointType role) {
-    kernel.dfb_bindings.push_back(m2::DFBBinding{
-        .dfb_spec_name = dfb,
-        .accessor_name = std::move(accessor_name),
-        .endpoint_type = role,
-    });
-}
-
-// Bind a buffer the kernel both fills and drains. One accessor name serves both directions, so
-// the kernel builds a single DataflowBuffer object for the FIFO.
-void bind_self_loop(m2::KernelSpec& kernel, const m2::DFBSpecName& dfb, std::string accessor_name) {
-    bind_dfb(kernel, dfb, accessor_name, m2::DFBEndpointType::PRODUCER);
-    bind_dfb(kernel, dfb, std::move(accessor_name), m2::DFBEndpointType::CONSUMER);
-}
-
-void bind_tensor(m2::KernelSpec& kernel, const m2::TensorParamName& tensor, std::string accessor_name) {
-    kernel.tensor_bindings.push_back(m2::TensorBinding{
-        .tensor_parameter_name = tensor,
-        .accessor_name = std::move(accessor_name),
-    });
-}
-
-void bind_semaphore(m2::KernelSpec& kernel, const m2::SemaphoreSpecName& sem, std::string accessor_name) {
-    kernel.semaphore_bindings.push_back(m2::SemaphoreBinding{
-        .semaphore_spec_name = sem,
-        .accessor_name = std::move(accessor_name),
-    });
-}
-
-// Preprocessor flags shared by every kernel role. Each one gates a buffer that is absent in some
-// configurations, so it has to reach the preprocessor: an `if constexpr` still looks up the binding
-// token in its discarded branch.
-void add_shared_defines(m2::KernelSpec& kernel, const SpecConfig& c) {
-    if (c.has_b) {
-        kernel.compiler_options.defines.emplace("FUSE_PRE_ADD", "1");
-    }
-    if (c.has_gamma) {
-        kernel.compiler_options.defines.emplace("FUSE_GAMMA", "1");
-    }
-    if (c.has_beta) {
-        kernel.compiler_options.defines.emplace("FUSE_BETA", "1");
-    }
-}
-
-//--------------------------------------------------------------------------
-// Reader
-//--------------------------------------------------------------------------
-
-m2::KernelSpec::CompileTimeArgs reader_sender_compile_time_args(
-    const GridParams& grid, const WorkerDistribution& workers, const CoreRanges& core_ranges, const SpecConfig& c) {
-    // After the all-gather the sender only multicasts the reduced statistics.
-    if (c.is_post_all_gather) {
-        return {
-            {"num_blocks", grid.num_blocks},
-            {"block_h", c.block_ht},
-            {"num_tiles_per_worker_bytes", workers.num_rows_per_all_to_all_worker * c.single_tile_size},
-        };
-    }
-    m2::KernelSpec::CompileTimeArgs args{
-        {"num_blocks", grid.num_blocks},
-        {"block_h", c.block_ht},
-        {"num_tiles_per_worker", workers.num_rows_per_all_to_all_worker},
-        {"row_major", static_cast<uint32_t>(grid.row_wise)},
-        {"num_x", core_ranges.num_cores_x_mcast},
-        {"num_y", core_ranges.num_cores_y_mcast},
-        {"use_two_stage_reduce", static_cast<uint32_t>(grid.use_two_stage_reduce)},
-        {"num_blocks_first_stage", workers.num_blocks_first_stage},
-        {"num_blocks_second_stage", workers.num_blocks_second_stage},
-    };
-    // Before the all-gather the sender gathers but multicasts nothing.
-    if (!c.is_pre_all_gather) {
-        args.emplace("num_all_to_all_workers_first_stage", workers.num_cores_all_to_all_first_stage);
-        args.emplace("num_tiles_per_worker_bytes", workers.num_rows_per_all_to_all_worker * c.single_tile_size);
-        args.emplace(
-            "num_tiles_per_worker_last_bytes", workers.num_rows_per_all_to_all_worker_last * c.single_tile_size);
-        args.emplace("num_mcast_dests", core_ranges.num_mcast_dests);
-    }
-    return args;
-}
-
-// The receiver kernel runs both on the all-to-all workers, which gather the other cores' partials, and
-// on the workers that only wait for the multicast. Only the gathering build (IS_ALLGATHER_WORKER)
-// reads the arguments that describe the gather.
-m2::KernelSpec::CompileTimeArgs reader_receiver_compile_time_args(
-    const GridParams& grid,
-    const WorkerDistribution& workers,
-    const CoreRanges& core_ranges,
-    const SpecConfig& c,
-    bool gathers) {
-    m2::KernelSpec::CompileTimeArgs args{{"block_h", c.block_ht}};
-    if (c.is_post_all_gather) {
-        return args;
-    }
-    // Before the all-gather nothing is multicast back, so only the gather needs the row counts.
-    if (gathers || !c.is_pre_all_gather) {
-        args.emplace("num_tiles_per_worker", workers.num_rows_per_all_to_all_worker);
-        args.emplace("num_tiles_per_worker_last", workers.num_rows_per_all_to_all_worker_last);
-    }
-    if (c.is_pre_all_gather) {
-        if (gathers) {
-            args.emplace("num_blocks", grid.num_blocks);
-        }
-    } else {
-        args.emplace("num_all_to_all_workers", workers.num_cores_all_to_all_first_stage);
-    }
-    if (gathers) {
-        args.emplace("row_major", static_cast<uint32_t>(grid.row_wise));
-        args.emplace("num_x", core_ranges.num_cores_x_mcast);
-        args.emplace("num_y", core_ranges.num_cores_y_mcast);
-        args.emplace("use_two_stage_reduce", static_cast<uint32_t>(grid.use_two_stage_reduce));
-        args.emplace("num_blocks_first_stage", workers.num_blocks_first_stage);
-        args.emplace("num_blocks_second_stage", workers.num_blocks_second_stage);
-    }
-    return args;
-}
-
-// `is_all_to_all_worker` is true for the reader instances placed on the all-to-all group: after the
-// all-gather only those nodes carry the reduced-statistics buffer, so only they bind it.
-void bind_reader_resources(m2::KernelSpec& kernel, const SpecConfig& c, bool is_all_to_all_worker) {
-    bind_semaphore(kernel, REDUCE_RECEIVER, "reduce_receiver");
-    bind_semaphore(kernel, REDUCE_SENDER, "reduce_sender");
-    bind_semaphore(kernel, REDUCE_SECOND_STAGE, "reduce_second_stage");
-
-    if (c.is_pre_all_gather) {
-        // Before the all-gather the reader only serves the E[x^2] chain: it gathers the other cores'
-        // partials and hands the combined result back to compute.
-        bind_dfb(kernel, EX_PARTIAL2, "ex_partial2", m2::DFBEndpointType::CONSUMER);
-        bind_dfb(kernel, EX_EXTERNAL2, "ex_external2", m2::DFBEndpointType::PRODUCER);
-        bind_dfb(kernel, EX2, "ex2", m2::DFBEndpointType::CONSUMER);
-        return;
-    }
-    if (c.is_post_all_gather) {
-        // After the all-gather there is nothing to gather across cores: the sender multicasts the
-        // reduced statistics and every reader receives them.
-        bind_dfb(kernel, EX_GLOBAL, "ex_global", m2::DFBEndpointType::PRODUCER);
-        if (is_all_to_all_worker) {
-            bind_dfb(kernel, STATS_REDUCED, "stats_reduced", m2::DFBEndpointType::CONSUMER);
-        }
-        return;
-    }
-
-    if (!c.rms_norm) {
-        bind_dfb(kernel, EX_PARTIAL, "ex_partial", m2::DFBEndpointType::CONSUMER);
-        bind_dfb(kernel, EX_EXTERNAL, "ex_external", m2::DFBEndpointType::PRODUCER);
-        bind_dfb(kernel, EX, "ex", m2::DFBEndpointType::CONSUMER);
-    }
-    if (!c.use_welford) {
-        bind_dfb(kernel, EX_PARTIAL2, "ex_partial2", m2::DFBEndpointType::CONSUMER);
-        bind_dfb(kernel, EX_EXTERNAL2, "ex_external2", m2::DFBEndpointType::PRODUCER);
-        bind_dfb(kernel, EX2PE, "ex2pe", m2::DFBEndpointType::CONSUMER);
-        if (c.use_two_stage_reduce) {
-            bind_dfb(kernel, EX2, "ex2", m2::DFBEndpointType::CONSUMER);
-        }
-    }
-    bind_dfb(kernel, EX_GLOBAL, "ex_global", m2::DFBEndpointType::PRODUCER);
-}
-
-void add_reader_defines(m2::KernelSpec& kernel, const SpecConfig& c) {
-    add_shared_defines(kernel, c);
-    // Both flags decide which halves of the reduce chain exist, so they gate binding tokens rather
-    // than arithmetic.
-    if (c.rms_norm) {
-        kernel.compiler_options.defines.emplace("RMSNORM", "1");
-    }
-    if (c.use_welford) {
-        kernel.compiler_options.defines.emplace("USE_WELFORD", "1");
-    }
-    // Gates the ex2 binding token, which exists only with a two-stage reduce.
-    if (c.use_two_stage_reduce) {
-        kernel.compiler_options.defines.emplace("TWO_STAGE_REDUCE", "1");
-    }
-}
-
-//--------------------------------------------------------------------------
-// Writer
-//--------------------------------------------------------------------------
-
-m2::KernelSpec::CompileTimeArgs writer_compile_time_args(const SpecConfig& c, uint32_t writer_num_varargs) {
-    m2::KernelSpec::CompileTimeArgs args;
-    if (c.do_col_mask) {
-        args.emplace("logical_K", c.logical_K);
-    }
-    // The pre-all-gather writer only generates scalers and, with a column mask, that mask.
-    if (c.is_pre_all_gather) {
-        if (c.do_col_mask) {
-            args.emplace("block_w", c.block_wt);
-        }
-        return args;
-    }
-    args.emplace("block_w", c.block_wt);
-    if (c.use_row_major_kernel) {
-        args.emplace("gamma_is_float32", static_cast<uint32_t>(c.gamma_dfb_data_format == tt::DataFormat::Float32));
-        args.emplace("beta_is_float32", static_cast<uint32_t>(c.beta_dfb_data_format == tt::DataFormat::Float32));
-    }
-    // The kernel branches on these at compile time, so it reads them whether or not either is set.
-    args.emplace("in0_interleaved", static_cast<uint32_t>(c.interleaved_input));
-    args.emplace("out_interleaved", static_cast<uint32_t>(c.interleaved_output));
-    args.emplace("io_Kt", c.K / c.tile_width);
-    args.emplace("io_block_ht", c.block_ht);
-    if (c.writes_back) {
-        args.emplace("worker_core_stride_w_bytes", c.block_wt * c.out_single_tile_size);
-        args.emplace("storage_core_stride_w_bytes", c.block_wt_resharded * c.out_single_tile_size);
-        args.emplace("block_ht", c.block_ht);
-        // The segment block's length varies per node, and the kernel copies it into a local array, so
-        // it needs a compile-time bound: the longest block any node was given. A zero bound would
-        // give the kernel a zero-length array to copy into, so a caller that has not measured the
-        // block yet is a construction error rather than a degenerate configuration.
-        TT_FATAL(
-            writer_num_varargs > 0,
-            "Writer write-back segment block length is 0, but this configuration writes back. The "
-            "length is measured by build_run_args, which must run before the kernel specs are built.");
-        args.emplace("max_write_back_segments", writer_num_varargs / 2);
-    }
-    return args;
-}
-
-void bind_writer_resources(m2::KernelSpec& kernel, const SpecConfig& c) {
-    if (c.is_pre_all_gather) {
-        bind_dfb(kernel, SCALER, "scaler", m2::DFBEndpointType::PRODUCER);
-        bind_dfb(kernel, SCALER_GLOBAL, "scaler_global", m2::DFBEndpointType::PRODUCER);
-        if (c.do_col_mask) {
-            bind_dfb(kernel, COL_MASK, "col_mask", m2::DFBEndpointType::PRODUCER);
-        }
-        return;
-    }
-
-    if (!c.use_welford) {
-        // The post-all-gather stage has no per-core scaler (see add_dfb_specs).
-        if (!c.is_post_all_gather) {
-            bind_dfb(kernel, SCALER, "scaler", m2::DFBEndpointType::PRODUCER);
-        }
-        bind_dfb(kernel, EPS, "eps", m2::DFBEndpointType::PRODUCER);
-        bind_dfb(kernel, SCALER_GLOBAL, "scaler_global", m2::DFBEndpointType::PRODUCER);
-        if (c.do_col_mask) {
-            bind_dfb(kernel, COL_MASK, "col_mask", m2::DFBEndpointType::PRODUCER);
-        }
-    }
-    if (c.has_gamma) {
-        bind_dfb(kernel, GAMMA, "gamma", m2::DFBEndpointType::PRODUCER);
-        bind_tensor(kernel, GAMMA_T, "gamma");
-    }
-    if (c.has_beta) {
-        bind_dfb(kernel, BETA, "beta", m2::DFBEndpointType::PRODUCER);
-        bind_tensor(kernel, BETA_T, "beta");
-    }
-    if (c.writes_back || c.interleaved_output) {
-        bind_dfb(kernel, OUT, "out", m2::DFBEndpointType::CONSUMER);
-        // The write-back moves nothing through a buffer: it addresses this binding by shard (or, interleaved, by
-        // tile id) and issues its own writes.
-        bind_tensor(kernel, OUTPUT, "dst");
-    }
-    if (c.interleaved_input) {
-        bind_dfb(kernel, IN0, "in0", m2::DFBEndpointType::PRODUCER);
-        bind_tensor(kernel, INPUT, "src");
-    }
-}
-
-void add_writer_defines(m2::KernelSpec& kernel, const SpecConfig& c) {
-    add_shared_defines(kernel, c);
-    if (c.rms_norm) {
-        kernel.compiler_options.defines.emplace("RMSNORM", "1");
-    }
-    if (c.use_welford) {
-        kernel.compiler_options.defines.emplace("USE_WELFORD", "1");
-    }
-    // The write-back reads runtime arguments only the post-all-gather stage supplies, so the build
-    // that compiles it is the build where those arguments exist.
-    if (!c.writes_back) {
-        kernel.compiler_options.defines.emplace("SKIP_WRITE_BACK", "1");
-    }
-    // Matches bind_writer_resources: after the all-gather there is no per-core scaler to generate.
-    if (c.is_post_all_gather && !c.use_welford) {
-        kernel.compiler_options.defines.emplace("SKIP_LOCAL_SCALER", "1");
-    }
-    if (c.do_col_mask) {
-        kernel.compiler_options.defines.emplace("DO_COL_MASK", "1");
-    }
-}
-
-//--------------------------------------------------------------------------
-// Compute
-//--------------------------------------------------------------------------
-
-m2::KernelSpec::CompileTimeArgs compute_compile_time_args(
-    const GridParams& grid, const WorkerDistribution& workers, const SpecConfig& c) {
-    m2::KernelSpec::CompileTimeArgs args{
-        {"block_h", c.block_ht},
-        {"block_w", c.block_wt},
-        {"subblock_w", c.subblock_wt},
-        {"num_subblocks_w", c.block_wt / c.subblock_wt},
-        {"num_tiles_per_block", c.block_ht * c.block_wt},
-    };
-    // After the all-gather the reduction covers the gathered statistics, not the other cores' blocks.
-    if (!c.is_post_all_gather) {
-        args.emplace("num_blocks_first_stage", workers.num_blocks_first_stage);
-        args.emplace("num_blocks_second_stage", workers.num_blocks_second_stage);
-    }
-    // The two distributed stages' compute kernels do not branch on the accumulator format.
-    if (!c.is_pre_all_gather && !c.is_post_all_gather) {
-        args.emplace("float32_dtype", static_cast<uint32_t>(c.fp32_dest_acc_en));
-        // Welford does not support an interleaved input.
-        if (!c.use_welford) {
-            args.emplace("in0_streamed", static_cast<uint32_t>(c.interleaved_input));
-        }
-    }
-
-    if (compute_is_welford(c)) {
-        // Number of valid (logical) columns in the final tile of the width. The kernel uses this
-        // both to bound the partial Welford tile and, via last_block_w, to weight the final width
-        // shard in the cross-core combine, so it must reflect the logical width, not padded K.
-        const uint32_t last_tile_w = (c.logical_K % c.tile_width == 0) ? c.tile_width : (c.logical_K % c.tile_width);
-        const uint32_t logical_Kt = (c.logical_K + c.tile_width - 1) / c.tile_width;
-        // Number of valid (logical) tiles the final width block reduces. The other width blocks each own
-        // block_wt tiles; the final block owns the remainder. Each block spans a whole number of tiles
-        // (block_w columns), so when the logical width does not fill them evenly the final core owns
-        // fewer than block_wt tiles, and the cross-core combine must weight it by its true width, not
-        // block_w. A partial boundary tile is counted as a valid tile here; its valid-column count is
-        // carried separately in last_tile_w and combined into last_block_w.
-        // For example, w=96 gives 3 tiles, which sharded on two cores leaves two real tiles on the
-        // first core and one real tile plus one padding tile on the second. For w=80 (also 3 tiles),
-        // the second core owns last_block_wt = 1 tile that is itself partial (last_tile_w = 16 valid
-        // columns) plus one padding tile.
-        // The subtraction below does not underflow: validate_sharded_input requires the trailing width pad
-        // to be strictly less than one shard, i.e. (num_blocks - 1) * block_wt < Kt, and the padded width
-        // Kt equals logical_Kt (padded_shape rounds the logical width up to a whole tile). So
-        // (num_blocks - 1) * block_wt is strictly less than logical_Kt, and the final width block always
-        // owns at least one logical tile: last_block_wt >= 1.
-        const uint32_t last_block_wt = logical_Kt - (grid.num_blocks - 1) * c.block_wt;
-
-        args.emplace("tile_width", c.tile_width);
-        args.emplace("last_tile_w", last_tile_w);
-        args.emplace("eps", std::bit_cast<uint32_t>(c.eps));
-        args.emplace("per_core_recip_lut_size", c.per_core_recip_lut_size);
-        args.emplace("last_block_wt", last_block_wt);
-    }
-    return args;
-}
-
-void bind_compute_resources(m2::KernelSpec& kernel, const SpecConfig& c, bool is_all_to_all_worker) {
-    // Every stage reads its input shard in place, so compute owns both ends of it; an interleaved input is
-    // streamed in by the writer.
-    if (c.interleaved_input) {
-        bind_dfb(kernel, IN0, "in0", m2::DFBEndpointType::CONSUMER);
-    } else {
-        bind_self_loop(kernel, IN0, "in0");
-    }
-    if (c.has_b && !c.is_post_all_gather) {
-        bind_self_loop(kernel, IN1, "in1");
-    }
-    if (c.has_gamma && !c.is_pre_all_gather) {
-        bind_dfb(kernel, GAMMA, "gamma", m2::DFBEndpointType::CONSUMER);
-    }
-    if (c.has_beta && !c.is_pre_all_gather) {
-        bind_dfb(kernel, BETA, "beta", m2::DFBEndpointType::CONSUMER);
-    }
-    if (compute_uses_x(c)) {
-        bind_self_loop(kernel, X, "x");
-    }
-
-    if (c.is_pre_all_gather) {
-        if (c.has_b) {
-            bind_self_loop(kernel, IN_PRE_ADD, "in_pre_add");
-        }
-        bind_dfb(kernel, SCALER, "scaler", m2::DFBEndpointType::CONSUMER);
-        bind_dfb(kernel, SCALER_GLOBAL, "scaler_global", m2::DFBEndpointType::CONSUMER);
-        bind_dfb(kernel, EX_PARTIAL2, "ex_partial2", m2::DFBEndpointType::PRODUCER);
-        bind_dfb(kernel, EX_EXTERNAL2, "ex_external2", m2::DFBEndpointType::CONSUMER);
-        if (c.do_col_mask) {
-            bind_dfb(kernel, COL_MASK, "col_mask", m2::DFBEndpointType::CONSUMER);
-        }
-        // The combine writes its result into one of these two, and only the cores that gather run it.
-        // Both endpoints are declared on every compute instance regardless: the buffers exist on every
-        // node the reader spans, so each instance needs its producer side even where nothing writes it.
-        // The statistics leave the device through the all-gather rather than through a kernel, so the
-        // output has no reader and compute holds both of its ends.
-        bind_dfb(kernel, EX2, "ex2", m2::DFBEndpointType::PRODUCER);
-        bind_self_loop(kernel, OUT, "out");
-        return;
-    }
-
-    bind_self_loop(kernel, XMM, "xmm");
-    bind_dfb(kernel, EX_GLOBAL, "ex_global", m2::DFBEndpointType::CONSUMER);
-    // Where the writer reshards or writes an interleaved output, it drains this buffer; compute is then the
-    // producer alone. Otherwise compute is its only toucher.
-    if (c.writes_back || c.interleaved_output) {
-        bind_dfb(kernel, OUT, "out", m2::DFBEndpointType::PRODUCER);
-    } else {
-        bind_self_loop(kernel, OUT, "out");
-    }
-
-    if (c.is_post_all_gather) {
-        bind_dfb(kernel, EPS, "eps", m2::DFBEndpointType::CONSUMER);
-        bind_dfb(kernel, SCALER_GLOBAL, "scaler_global", m2::DFBEndpointType::CONSUMER);
-        bind_self_loop(kernel, EX2, "ex2");
-        // The statistics reduction runs only on the cores that gather, and its buffers are
-        // placed with it.
-        if (is_all_to_all_worker) {
-            bind_self_loop(kernel, STATS, "stats");
-            // The reader drains the reduced statistics to multicast them, so compute is the producer
-            // alone. The mean it squares for the variance term comes from its own copy in mean_local.
-            bind_dfb(kernel, STATS_REDUCED, "stats_reduced", m2::DFBEndpointType::PRODUCER);
-            if (post_all_gather_reads_mean_back(c)) {
-                bind_self_loop(kernel, MEAN_LOCAL, "mean_local");
-            } else {
-                bind_self_loop(kernel, VAR, "var");
-            }
-        }
-        return;
-    }
-
-    // Non-distributed. The reduce pipeline's buffers all leave this kernel for the reader, so compute
-    // holds the producer side of each even where it reads its own result back on the way.
-    if (!c.rms_norm) {
-        bind_dfb(kernel, EX_PARTIAL, "ex_partial", m2::DFBEndpointType::PRODUCER);
-        bind_dfb(kernel, EX, "ex", m2::DFBEndpointType::PRODUCER);
-        bind_dfb(kernel, EX_EXTERNAL, "ex_external", m2::DFBEndpointType::CONSUMER);
-    }
-    if (c.use_welford) {
-        bind_self_loop(kernel, TRANSPOSE, "transpose");
-        bind_self_loop(kernel, RECIPROCALS, "reciprocals");
-        if (c.welford_fp32_alias) {
-            bind_self_loop(kernel, X_WELFORD, "x_welford");
-        }
-    } else {
-        bind_dfb(kernel, SCALER, "scaler", m2::DFBEndpointType::CONSUMER);
-        bind_dfb(kernel, EPS, "eps", m2::DFBEndpointType::CONSUMER);
-        bind_dfb(kernel, SCALER_GLOBAL, "scaler_global", m2::DFBEndpointType::CONSUMER);
-        bind_dfb(kernel, EX_PARTIAL2, "ex_partial2", m2::DFBEndpointType::PRODUCER);
-        if (c.use_two_stage_reduce) {
-            bind_dfb(kernel, EX2, "ex2", m2::DFBEndpointType::PRODUCER);
-        }
-        bind_dfb(kernel, EX_EXTERNAL2, "ex_external2", m2::DFBEndpointType::CONSUMER);
-        bind_dfb(kernel, EX2PE, "ex2pe", m2::DFBEndpointType::PRODUCER);
-        // On the cores that turn Var[x] into 1/sqrt(Var[x] + eps), the combined Var[x] never leaves
-        // compute, so it goes into this buffer rather than ex2, whose consumer is the reader.
-        bind_self_loop(kernel, EX2_LOCAL, "ex2_local");
-        if (c.do_legacy_layernorm_col_mask) {
-            bind_self_loop(kernel, MASK_SCRATCH, "mask_scratch");
-        }
-        if (c.do_col_mask) {
-            bind_dfb(kernel, COL_MASK, "col_mask", m2::DFBEndpointType::CONSUMER);
-        }
-    }
-}
-
-void add_compute_defines(m2::KernelSpec& kernel, const SpecConfig& c, bool is_all_to_all_worker) {
-    add_shared_defines(kernel, c);
-    if (c.rms_norm && !c.use_welford) {
-        kernel.compiler_options.defines.emplace("RMSNORM", "1");
-    }
-    if (c.do_col_mask) {
-        kernel.compiler_options.defines.emplace("DO_COL_MASK", "1");
-    }
-    if (c.welford_fp32_alias) {
-        kernel.compiler_options.defines.emplace("WELFORD_FP32_ALIAS", "1");
-    }
-    // Only the two-stage reduce has cores that hand Var[x] to the reader through ex2 instead of keeping it,
-    // so only then does ex2 exist and the kernel pick its Var[x] buffer per core at run time.
-    if (c.use_two_stage_reduce) {
-        kernel.compiler_options.defines.emplace("TWO_STAGE_REDUCE", "1");
-    }
-    // The all-to-all workers read runtime arguments the other workers are not given and touch three
-    // extra buffers, so the distinction has to be visible to the preprocessor rather than to
-    // `if constexpr` alone.
-    if (is_all_to_all_worker) {
-        kernel.compiler_options.defines.emplace("IS_ALLGATHER_WORKER", "1");
-    }
-    // Without a write-back, compute holds both ends of the output buffer (bind_self_loop) and must pop it.
-    if (!c.writes_back && !c.interleaved_output && !c.is_pre_all_gather) {
-        kernel.compiler_options.defines.emplace("OUT_SELF_LOOP", "1");
-    }
-    for (const auto& [key, value] : c.activation_defines) {
-        kernel.compiler_options.defines.emplace(key, value);
-    }
-}
-
-// Keep FP32 residuals and statistics out of TF32 SrcA: rounding a large mean
-// before either the cross-core merge or normalisation destroys its low bits.
-// Other Float32 consumers retain the FPU-compatible UnpackToSrc mode.
-void set_compute_unpack_modes(m2::KernelSpec& kernel, const m2::ProgramSpec& spec, const SpecConfig& c) {
-    auto& modes = std::get<m2::ComputeHardwareConfig>(kernel.hw_config).unpack_modes;
-    if (c.welford_fp32_alias) {
-        modes.emplace(X_WELFORD, UnpackMode::UnpackToDest);
-    }
-    if (c.welford_fp32_alias && !c.is_pre_all_gather && !c.is_post_all_gather) {
-        modes.emplace(EX_EXTERNAL, UnpackMode::UnpackToDest);
-        modes.emplace(EX_GLOBAL, UnpackMode::UnpackToDest);
-        modes.emplace(TRANSPOSE, UnpackMode::UnpackToDest);
-        if (c.has_b) {
-            modes.emplace(IN0, UnpackMode::UnpackToDest);
-            modes.emplace(IN1, UnpackMode::UnpackToDest);
-        }
-    }
-    if (!c.fp32_dest_acc_en) {
-        return;
-    }
-    for (const auto& binding : kernel.dfb_bindings) {
-        if (binding.endpoint_type != m2::DFBEndpointType::CONSUMER) {
-            continue;
-        }
-        if (data_format_of(spec, binding.dfb_spec_name) != tt::DataFormat::Float32) {
-            continue;
-        }
-        modes.emplace(binding.dfb_spec_name, UnpackMode::UnpackToSrc);
-    }
-}
-
-}  // namespace
-
 void add_kernel_and_work_unit_specs(
     m2::ProgramSpec& spec,
     const CoreRanges& core_ranges,
@@ -1365,207 +1623,61 @@ void add_kernel_and_work_unit_specs(
     // picks the NOC; config_2xx stays unset so every bound DFB keeps implicit sync ON. That is what the
     // mcast reduction needs: the reader_sender's remote mcast write posts the receivers' input DFB via
     // implicit-sync txn tracking (a receiver cannot explicitly push data it did not produce).
-    const m2::DataMovementHardwareConfig reader_hw = m2::DataMovementHardwareConfig{
-        .config_1xx =
-            m2::DataMovementHardwareConfig::DataMovement1XXConfig{
-                .processor = DataMovementProcessor::RISCV_0,
-                .noc = c.reader_noc,
-                .noc_mode = NOC_MODE::DM_DEDICATED_NOC,
+    const KernelContext k{
+        .spec = spec,
+        .grid = grid,
+        .workers = workers,
+        .core_ranges = core_ranges,
+        .c = c,
+        .reader_hw =
+            m2::DataMovementHardwareConfig{
+                .config_1xx =
+                    m2::DataMovementHardwareConfig::DataMovement1XXConfig{
+                        .processor = DataMovementProcessor::RISCV_0,
+                        .noc = c.reader_noc,
+                        .noc_mode = NOC_MODE::DM_DEDICATED_NOC,
+                    },
             },
-    };
-    const m2::DataMovementHardwareConfig writer_hw = m2::DataMovementHardwareConfig{
-        .config_1xx =
-            m2::DataMovementHardwareConfig::DataMovement1XXConfig{
-                .processor = DataMovementProcessor::RISCV_1,
-                .noc = c.writer_noc,
-                .noc_mode = NOC_MODE::DM_DEDICATED_NOC,
+        .writer_hw =
+            m2::DataMovementHardwareConfig{
+                .config_1xx =
+                    m2::DataMovementHardwareConfig::DataMovement1XXConfig{
+                        .processor = DataMovementProcessor::RISCV_1,
+                        .noc = c.writer_noc,
+                        .noc_mode = NOC_MODE::DM_DEDICATED_NOC,
+                    },
             },
+        .gather_num_coords = core_ranges.num_cores_x_mcast + core_ranges.num_cores_y_mcast,
+        .writer_num_varargs = writer_num_varargs,
     };
-
-    // The reader's trailing coordinate block is one X coordinate per multicast column followed by one
-    // Y coordinate per multicast row. Its length is a compile-time property of the kernel, but the
-    // kernel indexes into it, so it stays a vararg block.
-    const uint32_t sender_num_coords = core_ranges.num_cores_x_mcast + core_ranges.num_cores_y_mcast;
-    // After the all-gather no reader gathers across cores: the sender multicasts the reduced statistics
-    // and the receivers wait for them, so nobody walks a coordinate block and the receivers take no
-    // runtime arguments at all.
-    const bool readers_gather = !c.is_post_all_gather;
+    const StageKernels& stage = c.is_pre_all_gather    ? pre_all_gather::KERNELS
+                                : c.is_post_all_gather ? post_all_gather::KERNELS
+                                                       : not_distributed::KERNELS;
 
     //----------------------------------------------------------------------
-    // Reader sender
+    // Kernels
     //----------------------------------------------------------------------
-    m2::KernelSpec reader_sender{
-        .unique_id = READER_SENDER,
-        .source = c.reader_sender_path,
-        .compile_time_args = reader_sender_compile_time_args(grid, workers, core_ranges, c),
-        .runtime_arg_schema =
-            {.runtime_arg_names =
-                 {"mcast_dest_noc_start_x", "mcast_dest_noc_start_y", "mcast_dest_noc_end_x", "mcast_dest_noc_end_y"}},
-        .hw_config = reader_hw,
-    };
-    reader_sender.advanced_options.num_runtime_varargs = readers_gather ? sender_num_coords : 0;
-    add_reader_defines(reader_sender, c);
-    bind_reader_resources(reader_sender, c, /*is_all_to_all_worker=*/true);
-    spec.kernels.push_back(std::move(reader_sender));
-
-    //----------------------------------------------------------------------
-    // Reader receivers
-    //----------------------------------------------------------------------
-    const m2::KernelSpec::RuntimeArgSchema gathering_receiver_schema{
-        .runtime_arg_names = {
-            "is_last_all_to_all_worker",
-            "all_to_all_tile_offset_bytes",
-            "is_second_stage_reader",
-            "start_x",
-            "start_y"}};
-
-    auto make_reader_receiver = [&](const m2::KernelSpecName& name, bool is_all_to_all_worker) {
-        const bool gathers = readers_gather && is_all_to_all_worker;
-        m2::KernelSpec kernel{
-            .unique_id = name,
-            .source = c.reader_receiver_path,
-            .compile_time_args = reader_receiver_compile_time_args(grid, workers, core_ranges, c, gathers),
-            .runtime_arg_schema = gathers ? gathering_receiver_schema : m2::KernelSpec::RuntimeArgSchema{},
-            .hw_config = reader_hw,
-        };
-        if (readers_gather) {
-            kernel.advanced_options.num_runtime_varargs = is_all_to_all_worker ? sender_num_coords : 2;
-        }
-        add_reader_defines(kernel, c);
-        if (gathers) {
-            kernel.compiler_options.defines.emplace("IS_ALLGATHER_WORKER", "1");
-        }
-        bind_reader_resources(kernel, c, /*is_all_to_all_worker=*/is_all_to_all_worker);
-        return kernel;
-    };
-
+    // Each role has one kernel per node group it covers.
+    spec.kernels.push_back(stage.reader_sender(k));
     if (has_reader_receiver_all_to_all) {
-        spec.kernels.push_back(make_reader_receiver(READER_RECEIVER_ALL_TO_ALL, /*is_all_to_all_worker=*/true));
+        spec.kernels.push_back(stage.reader_receiver(k, READER_RECEIVER_ALL_TO_ALL, /*is_all_to_all_worker=*/true));
     }
     if (has_not_all_to_all_workers) {
-        spec.kernels.push_back(make_reader_receiver(READER_RECEIVER, /*is_all_to_all_worker=*/false));
+        spec.kernels.push_back(stage.reader_receiver(k, READER_RECEIVER, /*is_all_to_all_worker=*/false));
     }
-
-    //----------------------------------------------------------------------
-    // Writers
-    //----------------------------------------------------------------------
-    // The pre-all-gather writer reads the packed scalers and, only when it generates a column mask,
-    // this core's width offset. The other two additionally read epsilon, and the write-back build
-    // reads the segment block's two scalars. The width scaler and epsilon are the same on every node,
-    // so they are common; the cross-core scaler differs on a two-stage reduce's second-stage cores, and
-    // only the all-to-all group, which combines across cores, reads it.
-    auto writer_schema = [&](bool is_all_to_all_worker) {
-        m2::KernelSpec::RuntimeArgSchema schema;
-        if (!c.use_welford) {
-            if (is_all_to_all_worker) {
-                schema.runtime_arg_names.push_back("scalar_c");
-            }
-            // After the all-gather there is no per-core scaler to generate (SKIP_LOCAL_SCALER).
-            if (!c.is_post_all_gather) {
-                schema.common_runtime_arg_names.push_back("scalar_w");
-            }
-            if (!c.is_pre_all_gather) {
-                schema.common_runtime_arg_names.push_back("eps");
-            }
-        }
-        if (!c.is_pre_all_gather || c.do_col_mask) {
-            schema.runtime_arg_names.push_back("width_shard_tile_start_id");
-        }
-        if (c.writes_back) {
-            schema.runtime_arg_names.push_back("num_segments_to_write_back");
-            schema.runtime_arg_names.push_back("storage_core_start_offset");
-        }
-        if (!c.is_pre_all_gather) {
-            schema.runtime_arg_names.push_back("tile_row_start");  // interleaved input/output blocks only
-        }
-        return schema;
-    };
-
-    auto make_writer = [&](const m2::KernelSpecName& name, bool is_all_to_all_worker, uint32_t num_varargs) {
-        m2::KernelSpec kernel{
-            .unique_id = name,
-            .source = c.writer_path,
-            .compile_time_args = writer_compile_time_args(c, writer_num_varargs),
-            .runtime_arg_schema = writer_schema(is_all_to_all_worker),
-            .hw_config = writer_hw,
-        };
-        kernel.advanced_options.num_runtime_varargs = num_varargs;
-        add_writer_defines(kernel, c);
-        // Gates the scalar_c read, which only the all-to-all group's schema declares.
-        if (is_all_to_all_worker) {
-            kernel.compiler_options.defines.emplace("IS_ALLGATHER_WORKER", "1");
-        }
-        bind_writer_resources(kernel, c);
-        return kernel;
-    };
-
-    spec.kernels.push_back(make_writer(WRITER_SENDER, /*is_all_to_all_worker=*/true, writer_num_varargs));
+    spec.kernels.push_back(stage.writer(k, WRITER_SENDER, /*is_all_to_all_worker=*/true));
     if (has_not_all_to_all_workers) {
-        spec.kernels.push_back(make_writer(WRITER_RECEIVER, /*is_all_to_all_worker=*/false, writer_num_varargs));
+        spec.kernels.push_back(stage.writer(k, WRITER_RECEIVER, /*is_all_to_all_worker=*/false));
     }
-
-    //----------------------------------------------------------------------
-    // Compute
-    //----------------------------------------------------------------------
-    auto compute_schema = [&](bool is_all_to_all_worker) {
-        m2::KernelSpec::RuntimeArgSchema schema;
-        // Welford reduces by column count (welford_reduce_w), and after the all-gather the reduction
-        // covers the gathered statistics.
-        if (!compute_is_welford(c) && !c.is_post_all_gather) {
-            schema.runtime_arg_names.push_back("num_reduce_tiles_per_block_h");
-        }
-        if (is_all_to_all_worker) {
-            // After the all-gather the reduction covers the gathered statistics, not this core's rows.
-            if (!c.is_post_all_gather) {
-                schema.runtime_arg_names.push_back("num_rows_per_all_to_all_worker");
-            }
-            schema.common_runtime_arg_names.push_back("use_two_stage_reduce");
-            schema.runtime_arg_names.push_back("is_second_stage_reader");
-            if (c.is_post_all_gather) {
-                schema.common_runtime_arg_names.push_back("num_distributed_blocks");
-            }
-        }
-        if (compute_is_welford(c)) {
-            schema.runtime_arg_names.push_back("welford_reduce_w");
-            if (is_all_to_all_worker) {
-                schema.common_runtime_arg_names.push_back("boundary_width_index");
-                schema.runtime_arg_names.push_back("my_width_index");
-            }
-        }
-        return schema;
-    };
-
-    auto make_compute = [&](const m2::KernelSpecName& name, bool is_all_to_all_worker) {
-        m2::KernelSpec kernel{
-            .unique_id = name,
-            .source = c.compute_path,
-            // Legacy defaults opt_level on the per-kernel-type config struct, where a compute kernel
-            // gets O3; Metal 2.0's single type-agnostic CompilerOptions defaults to O2 for both
-            // kinds, so the level has to be stated to keep the compile and the link where they were.
-            .compiler_options = {.opt_level = KernelBuildOptLevel::O3},
-            .compile_time_args = compute_compile_time_args(grid, workers, c),
-            .runtime_arg_schema = compute_schema(is_all_to_all_worker),
-            .hw_config = c.compute_hw,
-        };
-        add_compute_defines(kernel, c, is_all_to_all_worker);
-        bind_compute_resources(kernel, c, is_all_to_all_worker);
-        set_compute_unpack_modes(kernel, spec, c);
-        return kernel;
-    };
-
-    spec.kernels.push_back(make_compute(COMPUTE_ALL_TO_ALL, /*is_all_to_all_worker=*/true));
+    spec.kernels.push_back(stage.compute(k, COMPUTE_ALL_TO_ALL, /*is_all_to_all_worker=*/true));
     if (has_not_all_to_all_workers) {
-        spec.kernels.push_back(make_compute(COMPUTE_NOT_ALL_TO_ALL, /*is_all_to_all_worker=*/false));
+        spec.kernels.push_back(stage.compute(k, COMPUTE_NOT_ALL_TO_ALL, /*is_all_to_all_worker=*/false));
     }
 
-    //----------------------------------------------------------------------
-    // Idle triple
-    //----------------------------------------------------------------------
     // A non-rectangular shard grid leaves holes inside the multicast bounding box. The reduction
     // multicasts across the whole box, so those nodes still need this program's dataflow buffers and
-    // semaphores in place; they do no work of their own. Their kernels compile their bodies out
-    // entirely, so they take no arguments — the buffers land on the node through the host-side
-    // bindings alone.
+    // semaphores in place; they do no work of their own, so they run the plain workers' kernels with
+    // the bodies compiled out.
     //
     // Only the non-distributed kernels have that IDLE_CORE guard. The pre- and post-all-gather kernels
     // do not, and validation rejects a non-rectangular shard grid for those stages, so no hole can
@@ -1574,37 +1686,9 @@ void add_kernel_and_work_unit_specs(
         !has_inactive_cores || (!c.is_pre_all_gather && !c.is_post_all_gather),
         "Sharded layernorm has no idle-core kernels for the distributed stages");
     if (has_inactive_cores) {
-        m2::KernelSpec idle_reader{
-            .unique_id = IDLE_READER,
-            .source = c.reader_receiver_path,
-            .hw_config = reader_hw,
-        };
-        add_reader_defines(idle_reader, c);
-        idle_reader.compiler_options.defines.emplace("IDLE_CORE", "1");
-        bind_reader_resources(idle_reader, c, /*is_all_to_all_worker=*/false);
-        spec.kernels.push_back(std::move(idle_reader));
-
-        m2::KernelSpec idle_writer{
-            .unique_id = IDLE_WRITER,
-            .source = c.writer_path,
-            .hw_config = writer_hw,
-        };
-        add_writer_defines(idle_writer, c);
-        idle_writer.compiler_options.defines.emplace("IDLE_CORE", "1");
-        bind_writer_resources(idle_writer, c);
-        spec.kernels.push_back(std::move(idle_writer));
-
-        m2::KernelSpec idle_compute{
-            .unique_id = IDLE_COMPUTE,
-            .source = c.compute_path,
-            .compiler_options = {.opt_level = KernelBuildOptLevel::O3},
-            .hw_config = c.compute_hw,
-        };
-        add_compute_defines(idle_compute, c, /*is_all_to_all_worker=*/false);
-        idle_compute.compiler_options.defines.emplace("IDLE_CORE", "1");
-        bind_compute_resources(idle_compute, c, /*is_all_to_all_worker=*/false);
-        set_compute_unpack_modes(idle_compute, spec, c);
-        spec.kernels.push_back(std::move(idle_compute));
+        spec.kernels.push_back(idle(stage.reader_receiver(k, IDLE_READER, /*is_all_to_all_worker=*/false)));
+        spec.kernels.push_back(idle(stage.writer(k, IDLE_WRITER, /*is_all_to_all_worker=*/false)));
+        spec.kernels.push_back(idle(stage.compute(k, IDLE_COMPUTE, /*is_all_to_all_worker=*/false)));
     }
 
     //----------------------------------------------------------------------
@@ -1712,9 +1796,8 @@ bool CoreIndices::is_all_to_all(const RuntimeArgsContext& ctx) const {
 
 namespace {
 
-// The multicast range this sender covers.
-std::vector<uint32_t> reader_sender_named_values(
-    const CoreCoord& core, const RuntimeArgsContext& ctx, const MeshDevice& device) {
+// The multicast range this sender covers: start x, start y, end x, end y.
+std::array<uint32_t, 4> mcast_range(const CoreCoord& core, const RuntimeArgsContext& ctx, const MeshDevice& device) {
     CoreCoord mcast_start, mcast_end;
     if (ctx.grid.mcast_1d) {
         CoreCoord top_left = {(std::size_t)ctx.core_ranges.start_core.x, (std::size_t)ctx.core_ranges.start_core.y};
@@ -1741,7 +1824,11 @@ std::vector<uint32_t> reader_sender_named_values(
     if (ctx.reader_noc == NOC::NOC_1) {
         std::swap(mcast_start, mcast_end);
     }
-    return {mcast_start.x, mcast_start.y, mcast_end.x, mcast_end.y};
+    return {
+        static_cast<uint32_t>(mcast_start.x),
+        static_cast<uint32_t>(mcast_start.y),
+        static_cast<uint32_t>(mcast_end.x),
+        static_cast<uint32_t>(mcast_end.y)};
 }
 
 // The coordinate block an all-to-all worker walks to reach its remote peers: every X coordinate of
@@ -1774,59 +1861,107 @@ std::vector<uint32_t> sender_coord_varargs(const CoreIndices& idx, const Runtime
     return {ctx.mcast_noc_x[idx.height_index], ctx.mcast_noc_y[0]};
 }
 
-// Which storage-core segments this worker's output block spans, two values each: the byte count and
-// the destination output shard id (storage core i holds output shard i). Advances the shared
-// storage-core cursor, so it must be called once per core in shard order.
-std::vector<uint32_t> write_back_varargs(
-    const RuntimeArgsContext& ctx,
-    uint32_t& current_storage_core,
-    uint32_t& current_storage_core_offset,
-    uint32_t& num_segments_out,
-    uint32_t& storage_core_start_offset_out) {
-    std::vector<uint32_t> args;
-    storage_core_start_offset_out = current_storage_core_offset * ctx.out_single_tile_size;
-    num_segments_out = 0;
-    uint32_t worker_offset = 0;
+// Every value a kernel on some node could be given, by argument name. The kernel's schema picks the
+// ones it declared.
+using NamedValues = std::vector<std::pair<std::string_view, uint32_t>>;
 
-    while (worker_offset < ctx.block_wt) {
-        uint32_t tiles_available = ctx.block_wt_resharded - current_storage_core_offset;
-        uint32_t tiles_left = ctx.block_wt - worker_offset;
-        uint32_t tiles_to_write = std::min(tiles_left, tiles_available);
-
-        num_segments_out += 1;
-        args.push_back(tiles_to_write * ctx.out_single_tile_size);
-        args.push_back(current_storage_core);
-
-        worker_offset += tiles_to_write;
-        current_storage_core_offset += tiles_to_write;
-        if (current_storage_core_offset >= ctx.block_wt_resharded) {
-            current_storage_core += 1;
-            current_storage_core_offset = 0;
-            TT_FATAL(
-                current_storage_core <= ctx.num_storage_cores,
-                "current_storage_core {} is exceeding number of storage cores {}",
-                current_storage_core,
-                ctx.num_storage_cores);
+uint32_t value_of(const NamedValues& values, const std::string& name, const m2::KernelSpec& kernel) {
+    for (const auto& [candidate, value] : values) {
+        if (candidate == name) {
+            return value;
         }
     }
-    return args;
+    TT_THROW(
+        "Sharded layernorm kernel '{}' declares runtime argument '{}', which the factory has no value for",
+        kernel.unique_id.get(),
+        name);
 }
 
-m2::KernelRunArgs* find_run_args(m2::ProgramRunArgs& run_args, const m2::KernelSpecName& kernel) {
-    for (auto& entry : run_args.kernel_run_args) {
-        if (entry.kernel == kernel) {
-            return &entry;
-        }
+bool takes_run_args(const m2::KernelSpec& kernel) {
+    const auto& schema = kernel.runtime_arg_schema;
+    return !schema.runtime_arg_names.empty() || !schema.common_runtime_arg_names.empty() ||
+           kernel.advanced_options.num_runtime_varargs > 0;
+}
+
+// Gives one node what its kernel declared: the per-node arguments the schema names, and the vararg
+// block if the kernel has one. A kernel that declared nothing has no run args to add to.
+void set_node_args(
+    m2::ProgramRunArgs& run_args,
+    const m2::ProgramSpec& spec,
+    const m2::KernelSpecName& kernel_name,
+    const CoreCoord& node,
+    const NamedValues& values,
+    std::vector<uint32_t> varargs) {
+    const auto kernel = std::ranges::find(spec.kernels, kernel_name, &m2::KernelSpec::unique_id);
+    TT_FATAL(
+        kernel != spec.kernels.end(),
+        "Sharded layernorm places kernel '{}' on a node, but the spec does not declare it",
+        kernel_name.get());
+    if (!takes_run_args(*kernel)) {
+        return;
     }
-    return nullptr;
+    auto& out = *std::ranges::find(run_args.kernel_run_args, kernel_name, &m2::KernelRunArgs::kernel);
+    for (const auto& name : kernel->runtime_arg_schema.runtime_arg_names) {
+        m2::AddRuntimeArgsForNode(out.runtime_arg_values, node, {{name, value_of(values, name, *kernel)}});
+    }
+    if (kernel->advanced_options.num_runtime_varargs > 0) {
+        out.advanced_options.runtime_varargs[node] = std::move(varargs);
+    }
 }
 
 }  // namespace
 
-RunArgsAndWriterVarargs build_run_args(
+WriteBackSegments WriteBackSegments::compute(size_t num_cores, const RuntimeArgsContext& ctx) {
+    WriteBackSegments result;
+    result.per_core.resize(num_cores);
+    if (!ctx.writes_back) {
+        return result;
+    }
+
+    // The storage-core cursor is shared: each worker's block starts where the previous one ended.
+    uint32_t current_storage_core = 0;
+    uint32_t current_storage_core_offset = 0;
+    size_t longest = 0;
+    for (auto& node : result.per_core) {
+        node.storage_core_start_offset = current_storage_core_offset * ctx.out_single_tile_size;
+        uint32_t worker_offset = 0;
+        while (worker_offset < ctx.block_wt) {
+            const uint32_t tiles_available = ctx.block_wt_resharded - current_storage_core_offset;
+            const uint32_t tiles_left = ctx.block_wt - worker_offset;
+            const uint32_t tiles_to_write = std::min(tiles_left, tiles_available);
+
+            node.num_segments += 1;
+            node.varargs.push_back(tiles_to_write * ctx.out_single_tile_size);
+            node.varargs.push_back(current_storage_core);
+
+            worker_offset += tiles_to_write;
+            current_storage_core_offset += tiles_to_write;
+            if (current_storage_core_offset >= ctx.block_wt_resharded) {
+                current_storage_core += 1;
+                current_storage_core_offset = 0;
+                TT_FATAL(
+                    current_storage_core <= ctx.num_storage_cores,
+                    "current_storage_core {} is exceeding number of storage cores {}",
+                    current_storage_core,
+                    ctx.num_storage_cores);
+            }
+        }
+        longest = std::max(longest, node.varargs.size());
+    }
+
+    // The kernel reads exactly num_segments segments, so the padding is never looked at.
+    for (auto& node : result.per_core) {
+        node.varargs.resize(longest, 0);
+    }
+    result.num_varargs = static_cast<uint32_t>(longest);
+    return result;
+}
+
+m2::ProgramRunArgs build_run_args(
+    const m2::ProgramSpec& spec,
     const std::vector<CoreCoord>& cores,
     const RuntimeArgsContext& ctx,
-    const SpecConfig& config,
+    const WriteBackSegments& write_back,
     const MeshDevice& device,
     const Tensor& input,
     const std::optional<Tensor>& residual,
@@ -1835,135 +1970,65 @@ RunArgsAndWriterVarargs build_run_args(
     const std::optional<Tensor>& stats,
     const std::optional<Tensor>& recip,
     const Tensor& output) {
-    // The same three predicates that decide which kernels the spec declares.
-    const bool has_reader_receiver_all_to_all =
-        ctx.grid.use_mcast && !ctx.core_ranges.all_to_all_workers_except_sender.empty();
-    const bool has_not_all_to_all_workers = ctx.workers.num_none_all_to_all_workers > 0;
-
-    // As in add_kernel_and_work_unit_specs: receivers that take no arguments get no KernelRunArgs.
-    const bool readers_gather = !config.is_post_all_gather;
-
     m2::ProgramRunArgs run_args;
-    run_args.kernel_run_args.push_back(m2::KernelRunArgs{.kernel = READER_SENDER});
-    if (readers_gather && has_reader_receiver_all_to_all) {
-        run_args.kernel_run_args.push_back(m2::KernelRunArgs{.kernel = READER_RECEIVER_ALL_TO_ALL});
-    }
-    if (readers_gather && has_not_all_to_all_workers) {
-        run_args.kernel_run_args.push_back(m2::KernelRunArgs{.kernel = READER_RECEIVER});
-    }
-    run_args.kernel_run_args.push_back(m2::KernelRunArgs{.kernel = WRITER_SENDER});
-    if (has_not_all_to_all_workers) {
-        run_args.kernel_run_args.push_back(m2::KernelRunArgs{.kernel = WRITER_RECEIVER});
-    }
-    run_args.kernel_run_args.push_back(m2::KernelRunArgs{.kernel = COMPUTE_ALL_TO_ALL});
-    if (has_not_all_to_all_workers) {
-        run_args.kernel_run_args.push_back(m2::KernelRunArgs{.kernel = COMPUTE_NOT_ALL_TO_ALL});
-    }
 
-    auto& reader_sender = *find_run_args(run_args, READER_SENDER);
-    auto& writer_sender = *find_run_args(run_args, WRITER_SENDER);
-    auto& compute_all_to_all = *find_run_args(run_args, COMPUTE_ALL_TO_ALL);
-    // Absent when this configuration places no such kernel; the loop below only reaches them for
-    // cores that fall in the matching group, which is empty in that case.
-    auto* reader_receiver_all_to_all = find_run_args(run_args, READER_RECEIVER_ALL_TO_ALL);
-    auto* reader_receiver = find_run_args(run_args, READER_RECEIVER);
-    auto* writer_receiver = find_run_args(run_args, WRITER_RECEIVER);
-    auto* compute_not_all_to_all = find_run_args(run_args, COMPUTE_NOT_ALL_TO_ALL);
-
-    // Values that are the same on every node a kernel runs on are common runtime arguments: set once
-    // per kernel here, not once per node in the loop below.
-    if (!config.use_welford) {
-        for (auto* writer : {&writer_sender, writer_receiver}) {
-            if (writer == nullptr) {
-                continue;
-            }
-            if (!config.is_post_all_gather) {
-                writer->common_runtime_arg_values.emplace("scalar_w", ctx.packed_winv_value);
-            }
-            if (!config.is_pre_all_gather) {
-                writer->common_runtime_arg_values.emplace("eps", ctx.eps_u);
-            }
-        }
-    }
-    compute_all_to_all.common_runtime_arg_values.emplace(
-        "use_two_stage_reduce", static_cast<uint32_t>(ctx.grid.use_two_stage_reduce));
-    if (ctx.is_post_all_gather) {
-        compute_all_to_all.common_runtime_arg_values.emplace("num_distributed_blocks", ctx.num_distributed_devices);
-    }
-    if (compute_is_welford(config)) {
+    //----------------------------------------------------------------------
+    // Common arguments
+    //----------------------------------------------------------------------
+    // Values that are the same on every node a kernel runs on: set once per kernel here, not once per
+    // node in the loop below.
+    const NamedValues common_values{
+        // Writers
+        {"scalar_w", ctx.packed_winv_value},
+        {"eps", ctx.eps_u},
+        // Compute
+        {"use_two_stage_reduce", static_cast<uint32_t>(ctx.grid.use_two_stage_reduce)},
+        {"num_distributed_blocks", ctx.num_distributed_devices},
         // The global width-block index of the last real (partial) block. The Welford cross-core combine
         // weights each combined block or row by its true logical width, and the partial block sits at
         // this single global position, not in every row.
-        compute_all_to_all.common_runtime_arg_values.emplace("boundary_width_index", ctx.last_core_width_index);
+        {"boundary_width_index", ctx.last_core_width_index},
+    };
+    for (const auto& kernel : spec.kernels) {
+        if (!takes_run_args(kernel)) {
+            continue;
+        }
+        m2::KernelRunArgs entry{.kernel = kernel.unique_id};
+        for (const auto& name : kernel.runtime_arg_schema.common_runtime_arg_names) {
+            entry.common_runtime_arg_values.emplace(name, value_of(common_values, name, kernel));
+        }
+        run_args.kernel_run_args.push_back(std::move(entry));
     }
 
-    uint32_t current_storage_core = 0;
-    uint32_t current_storage_core_offset = 0;
-
+    //----------------------------------------------------------------------
+    // Per-node arguments
+    //----------------------------------------------------------------------
     for (uint32_t i = 0; i < cores.size(); ++i) {
         const auto& core = cores[i];
         const auto idx = CoreIndices::compute(i, core, ctx);
         const bool is_all_to_all = idx.is_all_to_all(ctx);
+        const bool is_last_all_to_all_worker =
+            ctx.grid.use_two_stage_reduce
+                ? idx.width_index_two_stage == ctx.workers.num_cores_all_to_all_first_stage - 1
+                : idx.width_index == ctx.workers.num_cores_all_to_all - 1;
+        const bool is_second_stage_reader =
+            ctx.grid.use_two_stage_reduce && idx.width_index < ctx.workers.num_cores_all_to_all_first_stage;
 
-        //------------------------------------------------------------------
-        // Compute
-        //------------------------------------------------------------------
-        auto& compute = is_all_to_all ? compute_all_to_all : *compute_not_all_to_all;
-        if (!compute_is_welford(config) && !ctx.is_post_all_gather) {
-            m2::AddRuntimeArgsForNode(
-                compute.runtime_arg_values, core, {{"num_reduce_tiles_per_block_h", idx.num_reduce_tiles_per_block_h}});
-        }
-        if (is_all_to_all) {
-            const bool is_second_stage_reader =
-                ctx.grid.use_two_stage_reduce && idx.width_index < ctx.workers.num_cores_all_to_all_first_stage;
-            m2::AddRuntimeArgsForNode(
-                compute.runtime_arg_values,
-                core,
-                {{"is_second_stage_reader", static_cast<uint32_t>(is_second_stage_reader)}});
-            if (!ctx.is_post_all_gather) {
-                const bool is_last_all_to_all_worker =
-                    ctx.grid.use_two_stage_reduce
-                        ? idx.width_index_two_stage == ctx.workers.num_cores_all_to_all_first_stage - 1
-                        : idx.width_index == ctx.workers.num_cores_all_to_all - 1;
-                const uint32_t num_rows = is_last_all_to_all_worker ? ctx.workers.num_rows_per_all_to_all_worker_last
-                                                                    : ctx.workers.num_rows_per_all_to_all_worker;
-                m2::AddRuntimeArgsForNode(
-                    compute.runtime_arg_values, core, {{"num_rows_per_all_to_all_worker", num_rows}});
-            }
-        }
-        if (compute_is_welford(config)) {
-            m2::AddRuntimeArgsForNode(compute.runtime_arg_values, core, {{"welford_reduce_w", idx.welford_reduce_w}});
-            if (is_all_to_all) {
-                // This core's own width-block index, which the Welford cross-core combine compares
-                // with the common boundary_width_index.
-                m2::AddRuntimeArgsForNode(compute.runtime_arg_values, core, {{"my_width_index", idx.width_index}});
-            }
-        }
-
-        //------------------------------------------------------------------
-        // Reader
-        //------------------------------------------------------------------
+        // Reader: the first core along the width is the sender, the rest of the all-to-all group
+        // gathers, and everyone else waits for the sender's multicast.
         if (idx.width_index == 0) {
-            const auto named = reader_sender_named_values(core, ctx, device);
-            m2::AddRuntimeArgsForNode(
-                reader_sender.runtime_arg_values,
+            const auto range = mcast_range(core, ctx, device);
+            set_node_args(
+                run_args,
+                spec,
+                READER_SENDER,
                 core,
-                {{"mcast_dest_noc_start_x", named[0]},
-                 {"mcast_dest_noc_start_y", named[1]},
-                 {"mcast_dest_noc_end_x", named[2]},
-                 {"mcast_dest_noc_end_y", named[3]}});
-            if (readers_gather) {
-                reader_sender.advanced_options.runtime_varargs[core] = gather_coord_varargs(idx, ctx);
-            }
-        } else if (!readers_gather) {
-            // Nothing to pass: this receiver only waits for the sender's multicast.
+                {{"mcast_dest_noc_start_x", range[0]},
+                 {"mcast_dest_noc_start_y", range[1]},
+                 {"mcast_dest_noc_end_x", range[2]},
+                 {"mcast_dest_noc_end_y", range[3]}},
+                gather_coord_varargs(idx, ctx));
         } else if (is_all_to_all) {
-            const bool is_last_all_to_all_worker =
-                ctx.grid.use_two_stage_reduce
-                    ? idx.width_index_two_stage == ctx.workers.num_cores_all_to_all_first_stage - 1
-                    : idx.width_index == ctx.workers.num_cores_all_to_all - 1;
-            const bool is_second_stage_reader =
-                ctx.grid.use_two_stage_reduce && idx.width_index < ctx.workers.num_cores_all_to_all_first_stage;
             uint32_t start_x = 0;
             uint32_t start_y = 0;
             if (ctx.grid.mcast_1d) {
@@ -1974,104 +2039,81 @@ RunArgsAndWriterVarargs build_run_args(
             } else {
                 start_y = core.y - ctx.core_ranges.start_core.y;
             }
-            m2::AddRuntimeArgsForNode(
-                reader_receiver_all_to_all->runtime_arg_values,
+            set_node_args(
+                run_args,
+                spec,
+                READER_RECEIVER_ALL_TO_ALL,
                 core,
                 {{"is_last_all_to_all_worker", static_cast<uint32_t>(is_last_all_to_all_worker)},
                  {"all_to_all_tile_offset_bytes", idx.all_to_all_worker_tile_offset_bytes},
                  {"is_second_stage_reader", static_cast<uint32_t>(is_second_stage_reader)},
                  {"start_x", start_x},
-                 {"start_y", start_y}});
-            reader_receiver_all_to_all->advanced_options.runtime_varargs[core] = gather_coord_varargs(idx, ctx);
+                 {"start_y", start_y}},
+                gather_coord_varargs(idx, ctx));
         } else {
-            reader_receiver->advanced_options.runtime_varargs[core] = sender_coord_varargs(idx, ctx);
+            set_node_args(run_args, spec, READER_RECEIVER, core, {}, sender_coord_varargs(idx, ctx));
         }
 
-        //------------------------------------------------------------------
-        // Writer
-        //------------------------------------------------------------------
-        auto& writer = is_all_to_all ? writer_sender : *writer_receiver;
-        if (!config.use_welford && is_all_to_all) {
-            // A two-stage reduce's second-stage cores have already had the cross-core average applied
-            // by the first stage, so they must not apply it again.
-            const uint32_t packed_cinv =
-                (ctx.grid.use_two_stage_reduce && idx.width_index >= ctx.workers.num_cores_all_to_all_first_stage)
-                    ? ctx.packed_cinv_value_one
-                    : ctx.packed_cinv_value;
-            m2::AddRuntimeArgsForNode(writer.runtime_arg_values, core, {{"scalar_c", packed_cinv}});
-        }
-        if (!config.is_pre_all_gather || config.do_col_mask) {
-            m2::AddRuntimeArgsForNode(
-                writer.runtime_arg_values, core, {{"width_shard_tile_start_id", idx.width_shard_tile_start_id}});
-        }
-        if (!config.is_pre_all_gather) {
-            m2::AddRuntimeArgsForNode(
-                writer.runtime_arg_values,
-                core,
-                {{"tile_row_start", ctx.interleaved_io ? idx.height_index * ctx.block_ht : 0}});
-        }
-        if (ctx.writes_back) {
-            uint32_t num_segments = 0;
-            uint32_t storage_core_start_offset = 0;
-            auto segments = write_back_varargs(
-                ctx, current_storage_core, current_storage_core_offset, num_segments, storage_core_start_offset);
-            m2::AddRuntimeArgsForNode(
-                writer.runtime_arg_values,
-                core,
-                {{"num_segments_to_write_back", num_segments},
-                 {"storage_core_start_offset", storage_core_start_offset}});
-            writer.advanced_options.runtime_varargs[core] = std::move(segments);
-        }
-    }
+        // Writer. A two-stage reduce's second-stage cores have already had the cross-core average
+        // applied by the first stage, so they must not apply it again.
+        const uint32_t packed_cinv =
+            (ctx.grid.use_two_stage_reduce && idx.width_index >= ctx.workers.num_cores_all_to_all_first_stage)
+                ? ctx.packed_cinv_value_one
+                : ctx.packed_cinv_value;
+        set_node_args(
+            run_args,
+            spec,
+            is_all_to_all ? WRITER_SENDER : WRITER_RECEIVER,
+            core,
+            {{"scalar_c", packed_cinv},
+             {"width_shard_tile_start_id", idx.width_shard_tile_start_id},
+             {"tile_row_start", ctx.interleaved_io ? idx.height_index * ctx.block_ht : 0},
+             {"num_segments_to_write_back", write_back.per_core[i].num_segments},
+             {"storage_core_start_offset", write_back.per_core[i].storage_core_start_offset}},
+            write_back.per_core[i].varargs);
 
-    // The write-back segment block is ragged: how many storage cores a worker's output block spans
-    // depends on where the shared storage cursor happened to be. The vararg count is a per-kernel
-    // property, so every node declares the longest block and the shorter ones are zero-padded. The
-    // kernel reads exactly num_segments_to_write_back segments, so the padding is never looked at.
-    uint32_t writer_num_varargs = 0;
-    if (ctx.writes_back) {
-        size_t longest = 0;
-        for (auto* writer : {&writer_sender, writer_receiver}) {
-            if (writer == nullptr) {
-                continue;
-            }
-            for (const auto& [node, varargs] : writer->advanced_options.runtime_varargs) {
-                longest = std::max(longest, varargs.size());
-            }
-        }
-        for (auto* writer : {&writer_sender, writer_receiver}) {
-            if (writer == nullptr) {
-                continue;
-            }
-            for (auto& [node, varargs] : writer->advanced_options.runtime_varargs) {
-                varargs.resize(longest, 0);
-            }
-        }
-        writer_num_varargs = static_cast<uint32_t>(longest);
+        // Compute. my_width_index is this core's own width-block index, which the Welford cross-core
+        // combine compares with the common boundary_width_index.
+        set_node_args(
+            run_args,
+            spec,
+            is_all_to_all ? COMPUTE_ALL_TO_ALL : COMPUTE_NOT_ALL_TO_ALL,
+            core,
+            {{"num_reduce_tiles_per_block_h", idx.num_reduce_tiles_per_block_h},
+             {"num_rows_per_all_to_all_worker",
+              is_last_all_to_all_worker ? ctx.workers.num_rows_per_all_to_all_worker_last
+                                        : ctx.workers.num_rows_per_all_to_all_worker},
+             {"is_second_stage_reader", static_cast<uint32_t>(is_second_stage_reader)},
+             {"welford_reduce_w", idx.welford_reduce_w},
+             {"my_width_index", idx.width_index}},
+            {});
     }
 
     //----------------------------------------------------------------------
     // Tensor arguments
     //----------------------------------------------------------------------
-    run_args.tensor_args.emplace(INPUT, input.mesh_tensor());
-    run_args.tensor_args.emplace(OUTPUT, output.mesh_tensor());
-    if (config.has_b && !config.is_post_all_gather) {
-        run_args.tensor_args.emplace(RESIDUAL, residual.value().mesh_tensor());
-    }
-    if (config.has_gamma && !config.is_pre_all_gather) {
-        run_args.tensor_args.emplace(GAMMA_T, gamma.value().mesh_tensor());
-    }
-    if (config.has_beta && !config.is_pre_all_gather) {
-        run_args.tensor_args.emplace(BETA_T, beta.value().mesh_tensor());
-    }
-    if (config.is_post_all_gather) {
-        run_args.tensor_args.emplace(STATS_T, stats.value().mesh_tensor());
-    }
-    if (config.use_welford) {
-        run_args.tensor_args.emplace(RECIP, recip.value().mesh_tensor());
+    const auto optional_tensor = [](const std::optional<Tensor>& tensor) {
+        return tensor.has_value() ? &tensor.value() : nullptr;
+    };
+    const std::vector<std::pair<m2::TensorParamName, const Tensor*>> tensors{
+        {INPUT, &input},
+        {OUTPUT, &output},
+        {RESIDUAL, optional_tensor(residual)},
+        {GAMMA_T, optional_tensor(gamma)},
+        {BETA_T, optional_tensor(beta)},
+        {STATS_T, optional_tensor(stats)},
+        {RECIP, optional_tensor(recip)},
+    };
+    for (const auto& parameter : spec.tensor_parameters) {
+        const auto tensor = std::ranges::find(tensors, parameter.unique_id, [](const auto& t) { return t.first; });
+        TT_FATAL(
+            tensor != tensors.end() && tensor->second != nullptr,
+            "Sharded layernorm declares tensor parameter '{}' but was given no tensor for it",
+            parameter.unique_id.get());
+        run_args.tensor_args.emplace(parameter.unique_id, tensor->second->mesh_tensor());
     }
 
-    return RunArgsAndWriterVarargs{.run_args = std::move(run_args), .writer_num_varargs = writer_num_varargs};
+    return run_args;
 }
 
 }  // namespace ttnn::prim::sharded_layernorm_helpers

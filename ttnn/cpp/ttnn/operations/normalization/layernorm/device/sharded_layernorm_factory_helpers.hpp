@@ -172,19 +172,8 @@ struct CoreRanges {
 };
 
 //////////////////////////////////////////////////////////////////////////////
-// Kernel paths and dataflow buffer sizes
+// Dataflow buffer sizes
 //////////////////////////////////////////////////////////////////////////////
-
-// Struct to hold kernel file paths based on operation mode
-struct KernelPaths {
-    std::string reader_sender;
-    std::string reader_receiver;
-    std::string writer;
-    std::string compute;
-
-    static KernelPaths get(
-        bool is_pre_all_gather, bool is_post_all_gather, bool use_row_major_kernel, bool use_welford);
-};
 
 // Parameters needed to compute dataflow buffer sizes
 struct DFBSizeParams {
@@ -245,16 +234,12 @@ struct DFBSizeParams {
 // CoreRanges. One struct rather than one per builder, because the dataflow buffers, the kernels that
 // bind them and the compile-time args are all driven by the same handful of configuration flags.
 struct SpecConfig {
-    // Kernel sources
-    std::string reader_sender_path;
-    std::string reader_receiver_path;
-    std::string writer_path;
-    std::string compute_path;
-
-    // Stage and mode
+    // Stage and mode. The stage picks the kernel sources and the buffers; each stage has its own
+    // builders in the .cpp.
     bool is_pre_all_gather = false;
     bool is_post_all_gather = false;
     bool rms_norm = false;
+    // Only the non-distributed stage has Welford kernels, and not for RMS norm.
     bool use_welford = false;
     // Gamma or beta is row-major, so the writer is the build that tilizes them.
     bool use_row_major_kernel = false;
@@ -338,8 +323,8 @@ struct SpecConfig {
 // Spec builders
 //////////////////////////////////////////////////////////////////////////////
 
-// Declares the dataflow buffers this configuration's kernels touch. A buffer no selected kernel
-// touches is not declared: the legacy code allocated several of them unconditionally, and a
+// Declares the dataflow buffers this configuration's stage and kernels touch. A buffer no selected
+// kernel touches is not declared: the legacy code allocated several of them unconditionally, and a
 // dataflow buffer with no endpoint is rejected outright.
 void add_dataflow_buffer_specs(m2::ProgramSpec& spec, const SpecConfig& config);
 
@@ -356,10 +341,9 @@ void add_tensor_parameter_specs(
     const std::optional<Tensor>& recip,
     const Tensor& output);
 
-// Declares the kernels, their argument schemas, their resource bindings, and the work units that
-// place them. `writer_num_varargs` comes from `build_run_args`, which is the only thing that can
-// measure it, so that call has to happen first; taking it as a parameter is what makes the compiler
-// say so.
+// Declares the kernels of this configuration's stage, their argument schemas, their resource
+// bindings, and the work units that place them. `writer_num_varargs` is
+// WriteBackSegments::num_varargs.
 void add_kernel_and_work_unit_specs(
     m2::ProgramSpec& spec,
     const CoreRanges& core_ranges,
@@ -399,7 +383,6 @@ struct RuntimeArgsContext {
     uint32_t last_core_width_index = 0;
 
     // Flags
-    bool is_post_all_gather = false;
     bool writes_back = false;
     bool interleaved_io = false;  // the writer reads or writes an interleaved tensor by tile id
     uint32_t block_ht = 0;
@@ -431,24 +414,36 @@ struct CoreIndices {
     bool is_all_to_all(const RuntimeArgsContext& ctx) const;
 };
 
-// What `build_run_args` produces: the runtime arguments themselves, plus the one measurement the
-// kernel specs need from the same pass.
-struct RunArgsAndWriterVarargs {
-    m2::ProgramRunArgs run_args;
+// How the writer reshards each worker's output block onto the storage cores, when the output's shard
+// spec differs from the input's (post-all-gather only). The kernel specs declare the segment block's
+// length and the run args carry the blocks, so this is computed before either.
+struct WriteBackSegments {
+    struct Node {
+        uint32_t num_segments = 0;
+        uint32_t storage_core_start_offset = 0;
+        // Two values per segment: the byte count and the destination output shard id (storage core i
+        // holds output shard i). How many storage cores a block spans depends on where the previous
+        // worker's block ended, so the blocks are ragged; a vararg count is a per-kernel property, so
+        // each is zero-padded to the longest.
+        std::vector<uint32_t> varargs;
+    };
 
-    // Length of the writer's write-back segment block. It varies per node, and a vararg count is a
-    // per-kernel property, so every node declares the longest block.
-    uint32_t writer_num_varargs = 0;
+    // One entry per core, in shard order. All zero and empty when the writer does not write back.
+    std::vector<Node> per_core;
+    // Length of every node's padded segment block.
+    uint32_t num_varargs = 0;
+
+    static WriteBackSegments compute(size_t num_cores, const RuntimeArgsContext& ctx);
 };
 
-// Builds the per-node runtime argument values and vararg blocks for every kernel in the spec, and
-// measures the write-back segment block while walking the cores. The kernel specs declare that
-// length, so this returns it alongside the run args rather than leaving it somewhere for
-// add_kernel_and_work_unit_specs to pick up.
-RunArgsAndWriterVarargs build_run_args(
+// Builds the run args for the kernels `spec` declares. Each kernel is given exactly the runtime
+// arguments its schema names and a vararg block if it declares one, and each tensor parameter the spec
+// declares gets its tensor, so which arguments exist is decided in one place: the spec builders.
+m2::ProgramRunArgs build_run_args(
+    const m2::ProgramSpec& spec,
     const std::vector<CoreCoord>& cores,
     const RuntimeArgsContext& ctx,
-    const SpecConfig& config,
+    const WriteBackSegments& write_back,
     const MeshDevice& device,
     const Tensor& input,
     const std::optional<Tensor>& residual,
