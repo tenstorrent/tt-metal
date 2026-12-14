@@ -100,16 +100,18 @@ TEST_F(RouterLayoutMockTest, Vc2BookkeepingAtRouterIndex) {
             direction,
             false,
             counts);
-        // Pack the runtime args, then read them back with the walk the router reads them with: the VC2 sender's
-        // values must come back at its index, and every word must survive the round trip.
+        // Pack ERISC 0's runtime args (the sender role's), then read them back with the walk the router reads them
+        // with: the VC2 sender's values must come back at its index, and every word must survive the round trip.
         const RouterShape shape = builder.get_router_shape();
-        const std::vector<uint32_t> rt_args = builder.get_runtime_args();
-        const RouterRuntimeArgValues read_back = unpack_router_runtime_args(rt_args, shape);
+        const RouterRoles roles = builder.get_router_roles(0);
+        ASSERT_TRUE(roles.sender);
+        const std::vector<uint32_t> rt_args = builder.get_runtime_args(0);
+        const RouterRuntimeArgValues read_back = unpack_router_runtime_args(rt_args, shape, roles);
         EXPECT_EQ(read_back.connection_semaphores.at(vc2), config.sender_channels_connection_semaphore_address[vc2])
             << "worker_connection_mode=" << worker_connection_mode;
         EXPECT_EQ(read_back.producer_cursors.at(vc2), config.sender_channels_buffer_index_semaphore_address[vc2])
             << "worker_connection_mode=" << worker_connection_mode;
-        EXPECT_EQ(pack_router_runtime_args(read_back, shape), rt_args)
+        EXPECT_EQ(pack_router_runtime_args(read_back, shape, roles), rt_args)
             << "worker_connection_mode=" << worker_connection_mode;
     }
     mesh->close();
