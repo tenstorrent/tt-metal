@@ -1,0 +1,17 @@
+Question: does your worker open the mesh with the fabric default packet payload (4352 B), l1_small 32768 and a 640 MiB trace region? I reproduced your hang with those values as I read them; tell me if they differ. Nothing to change on your side: the fix https://github.com/tenstorrent/tt-metal/commit/c1386094baad14b1d04075ff3d4bfa0448e20296 is on ltx-rt, and as far as this hang goes the tip is safe to roll out.
+
+What I found (yyz2-d30u08 through its broker; h3-fast-r2v, a voice + two pictures, ref2va 1344x768, 243 frames, 5 steps; tree c1386094baad with the split forced on by MINIMAX_H3_AUDIO_T_SHARD=1):
+- It reproduces outside serving: 3 of 3 jobs with your device parameters and the audio decode traces captured at start stop at the third voice encode of the process (encoder_minimax_h3_audio.py:531, reading the mean back, then the dispatch timeout). With the tree's test parameters (8192 B payload, l1_small 65536) about 550 split-on encodes ran clean.
+- Commit: https://github.com/tenstorrent/tt-metal/commit/2381a5e15bfb brings it (the T-shard split of the reference voice encoder). 54bc1bd94258 runs the same job clean. c1386094baad builds that encoder unsharded on the 4x8 mesh, so the tip never runs the stuck program unless MINIMAX_H3_AUDIO_T_SHARD=1 is set: please never set it.
+- Op, program, chip, core (tt-triage at the timeout of the third reproduction): the stop is on worker cores, not on dispatch; every dispatch core sits in its idle loop. The stuck program is a halo exchange of the split encoder: op NeighborPadAsync (ttnn.experimental.neighbor_pad_async, host id 93537, tensor [1, 76, 2048]), still running on 3 of 32 chips, each on worker core (0,0):
+  - Device 14 (tray 2 slot 7): BRISC in kernel minimal_default_writer, waiting in the fabric connection's close_finish (minimal_default_writer.cpp:527) for the router's close acknowledgement; its NCRISC reader is done.
+  - Device 3 (tray 1 slot 4): BRISC kernel has returned, the NCRISC reader never finishes.
+  - Device 2 (tray 1 slot 3): its core is done with the program, but the chip does not move on.
+  The other 29 chips are one exchange ahead and wait. The exchange's global semaphores are nonzero on every chip.
+- Not settled: on Device 3 the Inspector names the kernels of the stuck launch as the audio decoder's aa_snake reader and writer, though their offsets and arguments match the halo exchange. Either its name table is off, or that core runs a stale kernel from the audio decode traces. The cause inside the exchange is not named yet; a job with your parameters but the 8192 B payload runs now.
+
+One more thing that may share the cause: once the audio decode traces are captured at start, the same request (same seed, voice, pictures) gives a different clip in every process: frames and sound hashes differ even between two identical jobs. Without that capture the clip repeats, and split on equals split off. Voice latents read back directly are byte-equal. One job next finds the first stage that differs; I send you its row.
+
+If a stall shows again in serving: set TT_METAL_DISPATCH_TIMEOUT_COMMAND_TO_EXECUTE to a script that copies generated/inspector, and keep that folder. Op and chip can be read from it without touching the device. Do not run tt-triage on a healthy device between clips: in my one try the next clip's first write timed out.
+
+[Authored by AI]

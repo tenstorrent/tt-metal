@@ -412,3 +412,40 @@ Next:
   T1891_KEYS=...,T1891_KEEP=1,T1891_STAGES=1`. Result line: `ROWS clip set-up dependence:` (plain and to sulphur).
 - Left: op/chip note (plain + sulphur), `ttp obligation progress o932`, box hours for v1 (170 s) and g6, copy
   `cwd/generated/inspector` to `out/g6/inspector`, optional g7 (`T1891_MESH=serving8k`), stage job, result.json.
+
+## State at 08:56 PST 12-14 (run 7408, after compaction 8): op and chip named, g7 sent
+
+Op and chip note written 08:55 PST (plain `ROWS hang op and chip:` note; to sulphur as note 5b60bcac25acd0d7,
+text in `scratch/note-opchip-sulphur.txt`); `ttp obligation progress o932` recorded.
+
+Chip state at g6's timeout (broker job 238; files on yyz2-d30u08 under
+`/mnt/raid/smarton/fasth3-d30u08/t1891/out/g6/`: triage-ops.txt, triage-stacks.txt, triage-sem.txt, inspector/):
+- Dispatch cores all idle (16-2 (12,0) cq_prefetch, 16-3 (12,1) cq_dispatch, 16-11 (12,9) realtime profiler: same PCs
+  as on a healthy idle device). The stop is on worker cores.
+- Stuck program: host id 93537 (0x16d61), Inspector op NeighborPadAsyncDeviceOperation, tensor [1, 76, 2048] FLOAT32
+  row-major DRAM, previous op 93536 UntilizeWithUnpadding. Still running on Device 2 (T1:N3), Device 3 (T1:N4),
+  Device 14 (T2:N7), each worker core 1-2 logical (0,0). The other 29 chips are on host id 93543 (labelled
+  AllBroadcastDeviceOperation, 42 cores, but its kernels are neighbor_pad_async's local_copy_reader/writer and
+  minimal_default_reader/writer): one exchange ahead, waiting.
+- Device 14 core (0,0): BRISC kernel id 24508 minimal_default_writer (offset 0xe0c0) at pc 0x101cc in
+  WorkerToFabricEdmSenderBase::close_finish <- FabricConnectionManager::close <- kernel_main
+  minimal_default_writer.cpp:527. NCRISC 24507 minimal_default_reader (offset 0x10220) DONE.
+- Device 3 core (0,0): BRISC in firmware wait_ncrisc_trisc (brisc.cc:477, pc 0x4574); NCRISC not done, pc 0x103c4.
+  Launch message: same offsets (0xe0c0, 0x10220), enables BRISC+NCRISC, host id 93537, RT args [0]=0,[1]=0,[2]=0x4c as
+  Device 14's, but kernel ids 24448 / 24447, which the Inspector names aa_snake_writer / aa_snake_reader (the vocoder's,
+  models/tt_dit/layers/kernels/aa_snake_reader.cpp; with that ELF the pc resolves to cb_reserve_back <- kernel_main
+  aa_snake_reader.cpp:50).
+- Device 2: no non-idle worker row, but it has not moved on.
+- Two readings of Device 3, not settled: (B) the core really runs the vocoder's aa_snake kernel under the NeighborPad
+  launch (stale kernel ids or binaries from the audio decode traces; fits "needs traces loaded" and "clips differ per
+  process once traces are captured"; the Inspector's aa_snake ids follow reader = 0, writer = 1, compute = 2 mod 3 up to
+  24448 and NeighborPad kernels were compiled later, ids 24507+); (A) the Inspector's id to name map is wrong for
+  24447/24448 and they are Device 3's own NeighborPad kernels (24507 - 24447 = 60 = 15 programs x 4 ids). The
+  "previous kernel" columns are unreliable.
+- Global semaphores (initial 0) nonzero everywhere: address 0x1746c0: devs 0,1 = 5/5 on cores (0,0),(1,0); dev 2 = 6/6;
+  dev 3 = 4/6; devs 12,13 = 6/6; dev 14 = 7/7; dev 15 = 4/6; devs 20-23 = 4/6; devs 24-27 = 3/5; = 4 on devs 7, 11,
+  16-19, 28-31. Address 0x174680: devs 4, 8 = 9; devs 5, 6, 7, 9, 10, 11, 16-19, 28-31 = 8. Dispatch counters: devs 2
+  and 3 equal (121240), dev 14 121239, dev 13 121249, dev 0 121248.
+
+Jobs: v1 (170 s) and g6 (350 s) box hours recorded. g7 = g6 with T1891_MESH=serving8k (serving's params, 8192 B payload),
+broker job 251, started 08:51:13 PST. Hanging jobs so far: g4, g5, v1, g6 = 4 of at most 5.
