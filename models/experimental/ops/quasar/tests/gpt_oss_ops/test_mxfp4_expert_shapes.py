@@ -240,20 +240,27 @@ def test_mxfp4_native_nd_shard_cache_skips_relayout(ttnn_mesh_device, monkeypatc
     assert cold_b.memory_config().nd_shard_spec is not None
     cold_b.deallocate(True)
 
-    # Warm reload from disk with host tensor=None; fail immediately if _relayout() is ever called.
+    # Warm reload from disk with host tensor=None; fail immediately if _relayout() or a
+    # redundant on-device reshard (ttnn.to_memory_config) is triggered during cache load.
     def _forbid_relayout(*args, **kwargs):
         raise AssertionError("prefetch._relayout() must not run when weight is cached in NdShardSpec layout")
 
+    def _forbid_to_memory_config(*args, **kwargs):
+        raise AssertionError("ttnn.to_memory_config() must not run when reloading matching NdShardSpec cache")
+
     monkeypatch.setattr(prefetch, "_relayout", _forbid_relayout)
 
-    warm_b = ttnn.as_tensor(
-        None,
-        device=ttnn_mesh_device,
-        dtype=ttnn.mxfp4,
-        layout=ttnn.TILE_LAYOUT,
-        memory_config=mem_cfg,
-        cache_file_name=cache_prefix,
-    )
+    with monkeypatch.context() as mp:
+        mp.setattr(ttnn, "to_memory_config", _forbid_to_memory_config)
+        warm_b = ttnn.as_tensor(
+            None,
+            device=ttnn_mesh_device,
+            dtype=ttnn.mxfp4,
+            layout=ttnn.TILE_LAYOUT,
+            memory_config=mem_cfg,
+            cache_file_name=cache_prefix,
+        )
+    assert warm_b.memory_config() == mem_cfg
     assert warm_b.memory_config().nd_shard_spec is not None
     prepared_b = prefetch.prepare_dense_weight(warm_b)
     assert prepared_b is warm_b
