@@ -78,7 +78,7 @@ except OSError:
 print(", ".join(out) or "no clip")
 PY
   )
-  [ -e $C/FIRST-$1.noted ] || $TTP note "FIRST lightx2v level-carry: arm $1 ($(armname $1)) middles $m against the picture's 128.5 (arm (a) on record: 91.8 to 95.1); $LUMA" > /dev/null 2>&1
+  [ -e $C/FIRST-$1.noted ] || $TTP note "FIRST lightx2v level-carry: arm $1 ($(armname $1)) middles $m against the picture's 128.5 (arm (a), same measure: s42 67.5, s43 83.2, s44 78.7); $LUMA" > /dev/null 2>&1
   date > $C/FIRST-$1.noted
   say "arm $1 middles: $m"
 }
@@ -105,7 +105,7 @@ chain() {
           # the lock is given in arrival order: ours joins the line behind the $waiting that wait and takes its turn
           # (several FastH3 tasks share the box until 20:40 PST; staying out while any waits would never get a turn)
           say "lock queue before the submit of $JT ($waiting waiting): $(echo "$probe" | cut -c1-300)"
-          $TTP lock --timeout 900 $BOX -- bash $C/send1818.sh _job $ARM $n; rc=$?
+          $TTP lock --timeout $((END_BY - BUDGET - 30 - $(date +%s))) $BOX -- bash $C/send1818.sh _job $ARM $n; rc=$?
         fi
         [ $rc = 75 ] || break
         waited=$((($(date +%s) - w0) / 60))

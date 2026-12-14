@@ -2,16 +2,27 @@
 
 All times PST (2026-12-13). Run 7144 started 18:47.
 
-## State (19:10)
+## State (19:13 PST 12-13, run 7144, at the waiting hand-off)
 - Rule: RULE-carry.txt, commit 4df567f50f9f at 18:53 PST, before any clip (its text says "about 19:05 PST": the commit
   time is the record; the file is not rewritten).
-- Copy of the 8-step file to yyz2-d30u08: copy1818.sh, detached as copy1818 in run 7144 (log
-  tt-project/state/runs/7144/copy1818.log, prints COPY-OK <sha> when both ends match). The route was cut twice
-  (18:58, 19:02 PST); `ttp copy` resumed by itself each time. 914 of 1320 MB at 19:06.
-- Driver drive1818.py (from task 1810's), box job job1818.sh, sender send1818.sh, run1818.sh: written.
-- Device part: `ttp detach run1818 --idle-ok "waits on the box lock" -- bash tt-project/t1818/run1818.sh`.
-  Job logs /home/smarton/fasth3/data/ref-cells-base/jobs/t1818-<arm>-<n>.{log,res}; rows and look frames come back to
-  /home/smarton/fasth3/data/ref-cells-base/out/carry-lx/<arm>/ (results.jsonl, sNN/*.jpg), setup.jsonl, sharp-a.json.
+- The 8-step file is on yyz2-d30u08, sha256 equal on both ends (COPY-OK 9bac880b... in
+  tt-project/state/runs/7144/copy1818.log, 19:08 PST; two route cuts, `ttp copy` resumed by itself). Machine change
+  #10155 (the file, $T/t1818, $T/jobs/job-t1818-*, the two weight caches; undo rm; expires 3d).
+- Kit: drive1818.py, job1818.sh, send1818.sh, run1818.sh, read1818.py (dry run on arm (a)'s rows passes), first1818.sh.
+- Device part: the chain runs detached as run1818b (run 7144): log tt-project/state/runs/7144/run1818b.log, rc
+  tt-project/state/runs/7144/run1818b.rc. At 19:11 PST it waits at the box lock, 2 FastH3 jobs ahead (the holder was
+  task 1815). Its first launch (run1818, 19:05 PST) was stopped by me at 19:11 PST: its lock wait gave up after 900 s
+  and would have lost its place; the lock wait now reaches to 20:30 PST. No job of ours had run before that.
+  Exit codes of run1818b: 0 both arms' jobs ended with 0; 9 an arm was not sent in time (HELD note); 5 a job did not
+  end with 0; 75 / 6 no job ran.
+- FIRST notes: the chain's own FIRST text named a wrong figure for arm (a) (91.8 to 95.1; by the rule's measure arm
+  (a)'s middles are s42 67.5, s43 83.2, s44 78.7: out/twolevel-lx/read/rows.md). Its notes are held back by
+  FIRST-<arm>.noted; first1818.sh (detached as first1818b, rc tt-project/state/runs/7144/first1818b.rc) posts each
+  arm's FIRST note once that arm's job is over, and writes FIRST-<arm>.posted.
+- DUE note posted at 19:13 PST: rows about 20:45 PST.
+- Job logs /home/smarton/fasth3/data/ref-cells-base/jobs/t1818-<arm>-<n>.{log,res}; rows and look frames come back to
+  /home/smarton/fasth3/data/ref-cells-base/out/carry-lx/ (<arm>/results.jsonl, <arm>/sNN/look-fNNN.jpg, setup.jsonl,
+  sharp-a.json, st-<arm>/done|failed|error.txt).
 
 ## Decisions
 - One arm per device job, not "one job, two model loads": each arm builds its device weights first (a new adapter file
@@ -30,9 +41,24 @@ All times PST (2026-12-13). Run 7144 started 18:47.
 - A ref2v 8-step v1.1 768p file exists upstream (newer than the v1.0 the spec names): not an arm here; follow-up if
   arm e misses.
 
-## Next
-1. When copy1818.log shows COPY-OK: `ttp machines change add yyz2-d30u08 ...` (file, t1818 folder, two weight caches;
-   undo rm; --expires 3d).
-2. When run1818 ends: read1818.py (from t1810/read1810.py) through fasth3-cpu; look at the frames for the cat; section
-   in /home/smarton/fasth3/private/fl2v-ref/CELLS-base.md; notes ROWS, PATHS; result.json.
-3. If an arm is not sent by 20:40 PST (HELD note): blx04 through its broker per the spec.
+
+## Next (the wake, once run1818b.rc exists)
+1. `cat tt-project/state/runs/7144/run1818b.rc; tail -n 12 tt-project/state/runs/7144/run1818b.log | cut -c1-300`.
+   rc 9: the arm with no st-<arm>/done goes to blx04 through its broker per the spec (copy
+   harness/templates/blx04-submit.sh, `blx04 reason:` line, device-lint.sh first, at most 600 s). rc 5 or 6: quote the
+   job log's last 20 lines and its first error line before naming a cause.
+2. Check out/carry-lx/setup.jsonl per arm: adapter_sha (e: 9bac880b1a5d...), shifts [12.0, 3.0], forwards 8 / 4,
+   sol_preset (e: none: a stated difference), and the `turbo adapter ... merged N targets, strength ...` line in
+   jobs/t1818-<arm>-<n>.log (arm w: how many dense adds stay at full strength).
+3. Look at out/carry-lx/<arm>/sNN/look-f*.jpg (frames 8, 24, 60, 120, 180, 235) for the sheet's ginger cat; write
+   tt-project/t1818/held.json: {"e": {"42": [true, "why"], ...}, "w": {...}}.
+4. `D=/home/smarton/fasth3/data/ref-cells-base; tt-project/harness/bin/fasth3-cpu
+   /home/smarton/fasth3/tt-metal/python_env/bin/python tt-project/t1818/read1818.py $D/out/carry-lx
+   $D/out/twolevel-lx/a $D/in-novel` -> read/rows.md, rows.json, carry-lx-grid.jpg. Noise hashes must equal arm (a)'s.
+5. Dated section in /home/smarton/fasth3/private/fl2v-ref/CELLS-base.md beside task 1810's (adapt
+   t1810/apply_section.py and SECTION-cells-base.md), head line 'luma lines are read on raw clips; the serving host
+   corrects them for users', fix line updated. If an arm carries: what serving would take, from records only.
+6. Notes ROWS and PATHS; tp-commit every t1818 file (the *.noted and *.posted markers too); `tp-commit --check`;
+   result.json with cells s42-e ... s44-w, `no_push`, the standing lines (no VBench: the rule is the read; sources;
+   model card), the one-arm-per-job deviation, arm (e)'s missing sparse preset, strength scales only the LoRA deltas,
+   the v1.1 8-step file upstream, machine change #10155.
