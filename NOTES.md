@@ -83,3 +83,10 @@ State at 18:47 PST 12-13 (run 7137).
 - Not done, named in the hand-off: the seconds the key adds after the tree's own warm-up (estimate 16-28 s by 1803's
   stage split, unmeasured); the call from `warmup()` at build on the device (CPU test only); other lengths and ratios;
   what the 0.40 s reference encode costs a stream whose pictures change each clip.
+
+## State 19:40 PST 12-13 (hand-off sent back once: new-test check; answered)
+- New test on the base commit 38482fb60f57 (the head's test file over the base tree, `scratch/base-test.sh`):
+  `scratch/pt.sh -q "models/tt_dit/tests/models/minimax_h3/test_lowres_steps_minimax_h3.py::test_the_warm_up_key_ends_the_warm_up_with_one_voice_job_on_the_split_recipe"`
+  -> `ImportError: cannot import name 'WARMUP_SPLIT_VOICE_ENV'`, `1 error in 0.85s`, rc 4. On d57307c1cdd5: `3 passed`, rc 0.
+- De-slop counts (magic +3, long functions +1) answered in result.json, code not changed: it is landed and device-checked.
+- Next step: none; result.json rewritten with the command in self_check.
