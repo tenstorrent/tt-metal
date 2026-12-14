@@ -43,3 +43,25 @@ box1758.sh to the box (temp name, mv), ledger entry; (5) trial list (t1758 clips
   lines of the broker log are added to send-<k>.log.
 - Next: the note in bin/fasth3-score (lines 38-43), the tests in bin/tests/test_fasth3_broker_boxes.py, the harness
   commit, the copy of t1758/box1758.sh to the box ($M/drv, temp name then mv) with a ledger entry, the trial list.
+
+## State 23:50 PST 12-13 (after the 8th compaction): route committed, box staged, trial sent
+
+- Harness commits: dbc90fac (send.sh takes BROKER_BOX_Q), dbfaa3d2 (fasth3-score-device open again through the kit;
+  lint test fixed to the set -e form). `53 passed` (test_fasth3_broker_boxes.py, test_fasth3_score.py).
+- Box script: `tt-project/t1758/box1758.sh` (tp-commit a796fedb72d0) staged on yyz2-c21u08 at 23:41 PST, sha256
+  prefix cbb74be40c0af567; the old one kept as `drv/box1758.sh.pre1855`. Ledger entry #10260 (the change stays: the
+  route needs it).
+- Trial: `tt-project/t1855/t1855-trial.list` (clips a-d of task 1758's trial, copied to
+  `state/fasth3-score/t1855-clips`), driver `tt-project/t1855/trial1855.sh`, sent 23:43 PST as
+  `ttp detach t1855-trial` (log and rc: `state/runs/7243/t1855-trial.log`, `.rc`). At the start `ttp detach` waited on
+  `ttp occupancy` for blx04 (its source could not tell); it goes on by itself.
+- When it ends the driver writes `tt-project/t1855/trial-table.txt` (script `rows1855.py`): each dimension beside the
+  CPU and device columns of `tt-project/t1758/table.txt`, with its tolerance, then the job's lines (broker job id,
+  RC and SECONDS, chips, clock at the start and at the end, load). Raw: `state/fasth3-score/device/t1855-trial*/`
+  (`send-<k>.log`, `tt-run1.json`), row logs `state/fasth3-score/t1855-clips/logs/<clip>.log`.
+- Harness checks: `ttp detach t1855-checks` (`state/runs/7243/t1855-checks.rc`, `.log`).
+- Next step: read `trial-table.txt` and `t1855-trial.rc`; tp-commit the table; write the hand-off with the cells
+  route-open and device-vs-cpu. If the trial ended 75 (nothing opened: occupancy, a hold, no route), run
+  `ttp detach t1855-trial2 --idle-ok "waits on the yyz2-c21u08 broker" -- bash tt-project/t1855/trial1855.sh` once
+  more (it adopts a sent job) and wait on it; no loop.
+- Order 5677 (yyz2-d30u08 last): nothing changed for it; the scorer is staged only on yyz2-c21u08.
