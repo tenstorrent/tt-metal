@@ -11,8 +11,9 @@ has no KV branch of its own (no ``kv_a_proj_with_mqa`` / ``kv_a_layernorm``).
 Prefill keeps one cache slot per layer, consumers included (the decode KV table has a row per layer). Per chunk, the
 source layer packs its chunk's KV rows in the cache's storage format into a *KV record* and writes its own slot from
 it; every consumer writes the same record into its own slot and attends over that slot. The record passes from layer to
-layer within one stage only: no stage cut may separate a source from its consumers (the adapter's binding keeps
-them on one stage).
+layer within one stage only. The ML4 adapter fixes the cut at layer 35. TtPrefillTransformer checks that each
+local consumer has its source on this stage and runs one chunk per forward. ttMLA.check_supported restricts
+the source and consumers to sparse direct Q, whose cache writes preserve the borrowed record.
 
 Keep this schedule independent of the device and CPU implementations. Both use it to decide who owns KV, and
 validation reads a consumer's golden from its source because the trace records only owners.
@@ -42,5 +43,20 @@ def owns_kv(config, layer_idx: int) -> bool:
 def kv_shared_source(config) -> int | None:
     """The layer other layers attend to (the model has one), which packs and hands on a KV record per chunk; None when
     no layer shares its KV."""
-    sources = _sources(config) or ()
-    return min((s for layer, s in enumerate(sources) if s != layer), default=None)
+    sources = _sources(config)
+    if sources is None:
+        return None
+    num_layers = getattr(config, "num_hidden_layers", len(sources))
+    if len(sources) != num_layers:
+        raise ValueError(f"kv_source_layers requires one entry per layer, got {len(sources)} for {num_layers} layers")
+
+    # The stack carries a single live record. Every consumer must name its original producer.
+    shared = None
+    for layer, source in enumerate(sources):
+        if type(source) is not int or not 0 <= source <= layer:
+            raise ValueError(f"kv_source_layers[{layer}] must name itself or an earlier layer, got {source!r}")
+        if source != layer:
+            if shared is not None and source != shared:
+                raise ValueError(f"KV sharing supports one source layer, got {shared} and {source}")
+            shared = source
+    return shared

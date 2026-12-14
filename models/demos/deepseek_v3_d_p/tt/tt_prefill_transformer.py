@@ -244,11 +244,16 @@ class TtPrefillTransformer(LightweightModule):
         self.last_indexer_indices = None
         # KV sharing (kv_sharing.py): per local layer, whether it attends to another layer's KV. The source's KV record
         # passes from layer to layer within this stack only (no stage boundary carries it); one chunk a forward.
-        if forward_chunks > 1 and kv_sharing.kv_shared_source(config) is not None:
+        shared_source = kv_sharing.kv_shared_source(config)
+        if forward_chunks > 1 and shared_source is not None:
             raise ValueError(
                 f"forward_chunks={forward_chunks}: a model with KV sharing (kv_source_layers) runs one chunk a forward"
             )
         self._kv_consumer = [not kv_sharing.owns_kv(config, first_layer_idx + i) for i in range(num_layers)]
+        if shared_source is not None and shared_source < first_layer_idx and any(self._kv_consumer):
+            raise ValueError(
+                f"KV consumers in stage starting at layer {first_layer_idx} require KV source {shared_source} on the same stage"
+            )
 
         # A tuple is per mesh axis (tt_ccl.per_axis_topology), so index it by the TP axis.
         tp_topology = topology[tp_axis] if isinstance(topology, tuple) else topology
@@ -587,7 +592,7 @@ class TtPrefillTransformer(LightweightModule):
         Returns (h, the last full layer's top-k indices or None); h is None when a kv-only last layer ended the
         stack. A model variant with another block order overrides this (GLM-5.4's loop).
 
-        KV sharing (kv_sharing.py): each source layer leaves its chunk's KV record, which every following consumer
+        KV sharing (kv_sharing.py): the source layer leaves its chunk's KV record, which every following consumer
         layer writes into its own slot; the record is freed after the stack."""
         kv_record = None  # the live source's record of this chunk
         # GLM-5.3 reuse: hold the most recent "full" layer's top-k indices and inject them into the
@@ -615,8 +620,6 @@ class TtPrefillTransformer(LightweightModule):
                 **block_kwargs,
             )
             if layer.mla.is_kv_source:
-                if kv_record is not None:
-                    ttnn.deallocate(kv_record)
                 kv_record = layer.mla.take_kv_record()
             if reuse:
                 h, _, new_idx = ret
