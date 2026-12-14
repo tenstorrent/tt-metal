@@ -198,7 +198,7 @@ ALWI void k_tile_block(uint32_t in1_cb, uint32_t in0_row, uint32_t in1_tile, uin
 // and their order in K are the same: the result is bit for bit the one walk's. (N_b = 1 has no walk B: its two
 // products a K tile take a fresh window tile each.)
 // Both fused units (this several-entry one and the one-entry one, CONV2D_MB2_ONE) run the walks A and B in turn, take
-// their operands' addresses once a unit and a tap (the one-entry unit: once a subblock's pass) instead of once a K
+// their operands' addresses once a unit and a tap (the one-entry unit: once a unit) instead of once a K
 // tile (the unpack thread issues a K tile's loads back to back: what it computes between them is on the chain), and
 // issue the window load without its row-index resets.
 //
@@ -355,6 +355,13 @@ void kernel_main() {
 #elif defined(CONV2D_OUT_UNIT)
         out.reserve_back(M_b * N_b);  // the unit's block of the borrowed output shard
 #endif
+        // Where the unit's operands lie, taken once a unit and not once a pass or a K tile (the ring cursors do not
+        // move inside a unit): the unit's two entries (this NEO's front entry and the one a pop of it leads to), and
+        // the weight ring's front. The unpack thread issues a K tile's loads back to back, and what it computes between
+        // them is on the NEO's chain: reading these again for every pass or K tile would slow the unit's products.
+        const uint32_t unit_win0 = mm_tilize_in0_front_row(dfb::cb_window_rows);
+        const uint32_t unit_win1 = mm_tilize_in0_next_row(dfb::cb_window_rows, 1);
+        const uint32_t unit_w0 = mm_tilize_in0_in1_front(dfb::cb_weight);
         for (uint32_t s = 0; s < num_sub; ++s) {
             const uint32_t col0 = s * N_sub;
             tile_regs_acquire();
@@ -369,14 +376,7 @@ void kernel_main() {
 #endif
             reconfig_data_format<SrcOrder::Reverse>(dfb::cb_window_rows, dfb::cb_weight);
             mm_tilize_in0_init(dfb::cb_window_rows, dfb::cb_weight, window_row_pitch<entry_tiles>());
-            // Where the pass's operands lie, taken once a pass and not once a K tile (the ring cursors do not move
-            // inside a unit): the unit's two entries (this NEO's front entry and the one a pop of it leads to), and the
-            // weight ring's front at the pass's first channel. The unpack thread issues a K tile's loads back to back,
-            // and what it computes between them is on the NEO's chain: reading these again for every K tile of a pass
-            // would slow every product of the pass.
-            const uint32_t pass_win0 = mm_tilize_in0_front_row(dfb::cb_window_rows);
-            const uint32_t pass_win1 = mm_tilize_in0_next_row(dfb::cb_window_rows, 1);
-            const uint32_t pass_w0 = mm_tilize_in0_in1_front(dfb::cb_weight) + col0 * s_wt;
+            const uint32_t pass_w0 = unit_w0 + col0 * s_wt;  // the weight at the pass's first channel
             for (uint32_t k = 0; k < K_t; ++k) {
                 if (u == 0 && s == 0 && (k + 1) * N_b > landed) {  // the share holding weight tile-row k
                     while ((q + 1) * T / S < (k + 1) * N_b) {
@@ -393,7 +393,7 @@ void kernel_main() {
 #endif
                 for (uint32_t rp = 0; rp < reps; ++rp) {
                     mb2::product_k<N_sub>(
-                        walk, pass_win0 + col, pass_win1 + col, dfb::cb_weight, pass_w0 + k * N_b * s_wt, s_wt);
+                        walk, unit_win0 + col, unit_win1 + col, dfb::cb_weight, pass_w0 + k * N_b * s_wt, s_wt);
                     walk ^= 1;
                 }
             }
@@ -549,8 +549,8 @@ void kernel_main() {
 #endif
         reconfig_data_format<SrcOrder::Reverse>(dfb::cb_window_rows, dfb::cb_weight);
         mm_tilize_in0_init(dfb::cb_window_rows, dfb::cb_weight, window_row_pitch<entry_tiles>());
-        // Where the unit's weight lies, taken once a unit (the tap's entries once a tap) and not once a K tile, as the
-        // one-entry unit does once a pass: the weight ring in use (its front, its stride, the K tile of its first
+        // Where the unit's weight lies, taken once a unit (the tap's entries once a tap) and not once a K tile, as in
+        // the one-entry unit: the weight ring in use (its front, its stride, the K tile of its first
         // tile). The ring cursors move with the pops alone: the window's after a tap, the weight's at the kernel's end.
         uint32_t w_cb = dfb::cb_weight, w_stride = s_wt, w_k0 = 0;
         uint32_t w_cur = mm_tilize_in0_in1_front(dfb::cb_weight);
