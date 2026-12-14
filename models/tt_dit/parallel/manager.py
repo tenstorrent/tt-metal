@@ -945,7 +945,8 @@ class CCLManager:
     def _pair_links(self, mesh_axis):
         # Links each way on a 2-device ring: half the pair's, at most num_links (a control-plane query, so cached).
         if mesh_axis not in self._pair_link_counts:
-            links = ttnn.get_num_links(self.mesh_device, mesh_axis) // 2
+            fabric_off = ttnn.get_fabric_config(self.mesh_device) == ttnn.FabricConfig.DISABLED
+            links = 0 if fabric_off else ttnn.get_num_links(self.mesh_device, mesh_axis) // 2
             self._pair_link_counts[mesh_axis] = min(self.num_links, links)
         return self._pair_link_counts[mesh_axis]
 

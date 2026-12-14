@@ -68,6 +68,12 @@ def test_reduce_scatter_rings_on_a_device_pair(monkeypatch) -> None:
     assert _manager([Ring, Linear], shape=(4, 2)).get_topology(1, CCLOp.REDUCE_SCATTER) == Linear
 
 
+@pytest.mark.parametrize("topology", ["ring", ttnn.FabricType.TORUS_X], ids=["str", "fabric_type"])
+def test_manager_refuses_an_unknown_topology(expect_error, topology) -> None:
+    with expect_error(ValueError, "can't take topology"):
+        CCLManager._usable(CCLManager.__new__(CCLManager), topology)
+
+
 def test_fused_addcmul_on_a_device_pair_runs_half_its_links(monkeypatch) -> None:
     """A 2-link pair runs the fused op with one link each way, though the manager has two."""
     linear = RowParallelLinear.__new__(RowParallelLinear)  # no device: the ops are stubs
@@ -223,12 +229,13 @@ def test_topology_request(mesh_device: ttnn.MeshDevice) -> None:
     assert got == expected
 
 
-@pytest.mark.parametrize("mesh_device", [(1, 1), (1, 8)], indirect=True)
+@pytest.mark.parametrize("mesh_device", [(1, 1), (1, 2), (1, 8)], indirect=True)
 def test_manager_without_fabric(mesh_device: ttnn.MeshDevice, expect_error) -> None:
-    """With fabric off nothing wraps: every axis runs Linear, even where the mesh is ring-wired, so Ring raises on a
-    mesh longer than one chip."""
+    """With fabric off nothing wraps: every axis runs Linear, even where the mesh is ring-wired, a 2-chip
+    reduce-scatter too, so Ring raises on a mesh longer than one chip."""
     manager = CCLManager(mesh_device)
     assert [manager.get_topology(axis) for axis in (0, 1)] == [Linear, Linear]
+    assert manager.get_topology(1, CCLOp.REDUCE_SCATTER) == Linear
     if mesh_device.shape[1] > 1:
         with expect_error(ValueError, "no axis"):
             CCLManager(mesh_device, topology=Ring)
