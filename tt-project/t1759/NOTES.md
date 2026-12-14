@@ -382,3 +382,33 @@ Next step (the wake of this task): the spec's steps 1-3 as written; the table ed
 - vr5 at 04:17 PST: no `vr5.rc`, `vr/rows.jsonl` 5 lines (not read: the read is done once, after the driver ends).
 Next step (the wake of this task): the spec's steps 1-3 as written; put note id d8f6ed8bde19ead6 in the
 `ROWS served voice: LightX2V ...` line; the table edit can follow `tt-project/t1872/add_block.py`.
+
+## Run 7363 (04:32-04:42 PST 12-14, task 1888): vr5 ended with NO voice row; one read, table written, task finished
+- vr5 (the serving project's run 33997, d35u02, tree 33060df8d39f) ended 04:32 PST: `vr5.rc` 137, stopped by its
+  own task 10744 (run 34025). `vr/rows.jsonl` read once with `python3 -I`: the tree row and 4 clip rows, all
+  plain first+last, LightX2V h3-fast, 10 s, 1344x768, case ex1, `ok` true, `voice` null, `log` empty:
+  warm plain s41 video_182 460.4 s (holds the switch to h3-fast), plain s42 video_184 12.8 s, s43 video_185
+  12.5 s, s44 video_186 12.4 s (request wall time, the serving project's measure; written 04:04-04:09 PST).
+- Voice warm-up leg (seed 41, female6): void. Rollout #10990 of the serving project (release 8497ddc90eac)
+  started on d35u02 at 04:10 PST and restarted the host at 04:22 PST inside that leg. No voice row at all, no
+  PERF / load / audio line, so nothing on the twin load, a warmed 79872, `keep_audio_encoder`, stage seconds.
+- Both lines (warm voice within 0.5 s of plain; first voice job after the twin load within 1.0 s of warm): not
+  shown on a served worker with the cuts. Whose step: the serving project's driver vr6 (run 34025, started
+  04:34 PST, d35u02, pinned release 8497ddc90eac with tree 33060df8d39f): voice warm-up s41, male new / male
+  repeat / female new s42-44, plain twins s42-44, then ErosMax plain + male new s42-44 ("v1t; no v1tva card on
+  d35u02"), PERF stage lines per leg; rows expected about 06:00 PST, hard stop 10:00 PST 12-14 (1797274800).
+  Rows: `/home/smarton/sulphur/ltx-server/tt-project/state/runs/34025/vr6/rows.jsonl`; end marker
+  `.../runs/34025/vr6.rc`. The woman scene is in no driver.
+- Trees (served-trees file, about 04:34 PST): d35u02 33060df8d39f; f201 b81e9c0ca24f; blx04, cs04, f202, f301,
+  f302 54bc1bd94258 (blx04's rollout of 04:10 PST, its task 11018, failed at the canary 04:27 PST); b20u08,
+  c21u02, c31u08, d27u08, d30u20, f102 3170ed33b257 (records of 12-08). No box that serves users is on
+  232250cdd29c or later.
+- Written: block '#### State 04:36 PST 12-14' before '## Twin check' in
+  `/home/smarton/fasth3/private/audio-ref/STAGE-TABLE-1707.md` and a 'State 04:36 PST 12-14' line in each of the
+  four served-worker bullets of 'Not known' (one-off `tt-project/t1888/add_block.py`). Note sent:
+  `ROWS served voice: LightX2V ... NO voice row ...` with sulphur note id d8f6ed8bde19ead6.
+- Slip, said in the hand-off: I printed the first 1500 characters of `runs/33997/vr5.resume.json` while looking
+  for the driver's end state; it holds the environment block of the serving project's job. Only settings and
+  paths appeared, no credential; nothing was copied. Do not open `*.resume.json` files again.
+- No job of ours, no request to the serving project, nothing written in its folders.
+Next step (a new task, not a wake of this one): read vr6's rows once after `vr6.rc` exists, into the same table.
