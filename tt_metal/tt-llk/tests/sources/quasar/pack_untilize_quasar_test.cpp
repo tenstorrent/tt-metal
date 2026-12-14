@@ -15,6 +15,14 @@
 #include "quasar_test_common.h"
 #include "sfpu_stub.h"
 
+// Separate block so include sorting keeps it after the headers build.h depends on.
+#include "params.h"
+
+// A row wider than one Dest section is untilized in FULL_CT_DIM / BLOCK_CT_DIM column blocks, one Dest section each,
+// as the pack_untilize compute API does.
+static_assert(FULL_CT_DIM % BLOCK_CT_DIM == 0, "FULL_CT_DIM must be divisible by BLOCK_CT_DIM");
+constexpr std::uint32_t NUM_COL_BLOCKS = FULL_CT_DIM / BLOCK_CT_DIM;
+
 #ifdef LLK_TRISC_UNPACK
 
 #include "ckernel_buf_desc.h"
@@ -114,16 +122,20 @@ void run_kernel(RUNTIME_PARAMETERS params)
             {
                 for (std::uint32_t block_rt = 0; block_rt < BLOCK_RT_DIM; block_rt++)
                 {
-                    // Unpack one tile row at a time for double-buffering with packer (SyncHalf).
+                    // Unpack one block at a time for double-buffering with packer (SyncHalf).
                     // Writing all tiles at once would cause _llk_pack_dest_dvalid_section_done_'s
-                    // ZEROACC to wipe subsequent tile rows after packing the first one.
-                    for (std::uint32_t block_ct = 0; block_ct < BLOCK_CT_DIM; block_ct++)
+                    // ZEROACC to wipe subsequent blocks after packing the first one.
+                    for (std::uint32_t block_c = 0; block_c < NUM_COL_BLOCKS; block_c++)
                     {
-                        _llk_unpack_unary_operand_to_dest_tile_(block_rt * BLOCK_CT_DIM + block_ct /*l1_tile_idx*/, block_ct /*dst_tile_idx*/, tensor_shape_A);
-                    }
-                    if constexpr (PERF_RUN_TYPE == PerfRunType::L1_TO_L1)
-                    {
-                        _llk_unpack_dest_dvalid_section_done_<dest_sync>();
+                        for (std::uint32_t block_ct = 0; block_ct < BLOCK_CT_DIM; block_ct++)
+                        {
+                            _llk_unpack_unary_operand_to_dest_tile_(
+                                block_rt * FULL_CT_DIM + block_c * BLOCK_CT_DIM + block_ct /*l1_tile_idx*/, block_ct /*dst_tile_idx*/, tensor_shape_A);
+                        }
+                        if constexpr (PERF_RUN_TYPE == PerfRunType::L1_TO_L1)
+                        {
+                            _llk_unpack_dest_dvalid_section_done_<dest_sync>();
+                        }
                     }
                 }
             }
@@ -135,9 +147,9 @@ void run_kernel(RUNTIME_PARAMETERS params)
                 // pack_untilize_block unpacks one tile at a time, row by row.
                 for (std::uint32_t block_rt = 0; block_rt < BLOCK_RT_DIM; block_rt++)
                 {
-                    for (std::uint32_t block_ct = 0; block_ct < BLOCK_CT_DIM; block_ct++)
+                    for (std::uint32_t tile_ct = 0; tile_ct < FULL_CT_DIM; tile_ct++)
                     {
-                        _llk_unpack_unary_operand_<SELECTED_UNPACKER>(block_rt * BLOCK_CT_DIM + block_ct /*l1_tile_idx*/, tensor_shape_A);
+                        _llk_unpack_unary_operand_<SELECTED_UNPACKER>(block_rt * FULL_CT_DIM + tile_ct /*l1_tile_idx*/, tensor_shape_A);
                     }
                 }
             }
@@ -197,7 +209,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
             }
             else if constexpr (PERF_RUN_TYPE == PerfRunType::UNPACK_ISOLATE)
             {
-                constexpr std::uint32_t src_handshake_iters = LOOP_FACTOR * BLOCK_RT_DIM * BLOCK_CT_DIM;
+                constexpr std::uint32_t src_handshake_iters = LOOP_FACTOR * BLOCK_RT_DIM * FULL_CT_DIM;
                 if constexpr (is_fp32_dest_acc_en)
                 {
                     _perf_math_loop_clear_valid<true /*clear_a*/, true /*clear_b*/>(src_handshake_iters);
@@ -211,7 +223,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
             {
                 for (std::uint32_t loop = 0; loop < LOOP_FACTOR; loop++)
                 {
-                    for (std::uint32_t block_rt = 0; block_rt < BLOCK_RT_DIM; block_rt++)
+                    for (std::uint32_t block = 0; block < BLOCK_RT_DIM * NUM_COL_BLOCKS; block++)
                     {
                         for (std::uint32_t block_ct = 0; block_ct < BLOCK_CT_DIM; block_ct++)
                         {
@@ -224,7 +236,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
             {
                 for (std::uint32_t loop = 0; loop < LOOP_FACTOR; loop++)
                 {
-                    for (std::uint32_t block_rt = 0; block_rt < BLOCK_RT_DIM; block_rt++)
+                    for (std::uint32_t block = 0; block < BLOCK_RT_DIM * NUM_COL_BLOCKS; block++)
                     {
                         for (std::uint32_t block_ct = 0; block_ct < BLOCK_CT_DIM; block_ct++)
                         {
@@ -298,7 +310,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
     }
     {
         START_PERF_MEASURE("TILE_LOOP")
-        // _llk_pack_untilize_ packs one block ct_dim of tiles (one tile row) at a time.
+        // _llk_pack_untilize_ packs one block of BLOCK_CT_DIM tiles at a time; block_c steps its L1 column.
         const std::uint32_t y_stride_external = FULL_CT_DIM * tensor_shape.num_faces_r_dim * tensor_shape.face_r_dim;
 
         if constexpr (PERF_RUN_TYPE == PerfRunType::MATH_ISOLATE || PERF_RUN_TYPE == PerfRunType::UNPACK_ISOLATE)
@@ -311,10 +323,13 @@ void run_kernel(RUNTIME_PARAMETERS params)
             {
                 for (std::uint32_t y = 0; y < BLOCK_RT_DIM; y++)
                 {
-                    // Each tile row is produced in alternating banks (SyncHalf).
-                    // Read from dest_idx 0; section_done zeroes the current bank
-                    // and switches the packer to the other bank.
-                    _llk_pack_untilize_(0 /*dest_idx*/, y * y_stride_external /*l1_tile_idx*/, tensor_shape);
+                    for (std::uint32_t block_c = 0; block_c < NUM_COL_BLOCKS; block_c++)
+                    {
+                        // Each block is produced in alternating banks (SyncHalf).
+                        // Read from dest_idx 0; section_done zeroes the current bank
+                        // and switches the packer to the other bank.
+                        _llk_pack_untilize_(0 /*dest_idx*/, y * y_stride_external + block_c * BLOCK_CT_DIM /*l1_tile_idx*/, tensor_shape);
+                    }
                 }
             }
         }
@@ -324,8 +339,11 @@ void run_kernel(RUNTIME_PARAMETERS params)
             {
                 for (std::uint32_t y = 0; y < BLOCK_RT_DIM; y++)
                 {
-                    _llk_pack_untilize_(0 /*dest_idx*/, y * y_stride_external /*l1_tile_idx*/, tensor_shape);
-                    _llk_pack_dest_dvalid_section_done_<dest_sync, is_fp32_dest_acc_en>();
+                    for (std::uint32_t block_c = 0; block_c < NUM_COL_BLOCKS; block_c++)
+                    {
+                        _llk_pack_untilize_(0 /*dest_idx*/, y * y_stride_external + block_c * BLOCK_CT_DIM /*l1_tile_idx*/, tensor_shape);
+                        _llk_pack_dest_dvalid_section_done_<dest_sync, is_fp32_dest_acc_en>();
+                    }
                 }
             }
         }
