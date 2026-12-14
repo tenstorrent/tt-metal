@@ -5,14 +5,14 @@ import pytest
 import quasar.test_eltwise_binary_sfpu_quasar as _func
 from helpers.llk_params import (
     PERF_LOOP_FACTOR_QUASAR,
-    PERF_RUN_TYPES_QUASAR,
+    PERF_RUN_TYPES_QUASAR_4_TRISC,
     ApproximationMode,
     MathOperation,
 )
 from helpers.param_config import parametrize
 
 _PERF_AXES = dict(
-    run_types=PERF_RUN_TYPES_QUASAR,
+    run_types=PERF_RUN_TYPES_QUASAR_4_TRISC,
     loop_factor=[PERF_LOOP_FACTOR_QUASAR],
     is_perf=[True],
 )
@@ -148,7 +148,7 @@ def test_perf_eltwise_binary_sfpu_bcast_quasar(
     formats,
     dest_acc,
     mathop,
-    broadcast_type,
+    sfpu_bcast_dim,
     run_types,
     loop_factor,
     is_perf,
@@ -157,7 +157,27 @@ def test_perf_eltwise_binary_sfpu_bcast_quasar(
         formats,
         dest_acc,
         mathop,
-        broadcast_type,
+        sfpu_bcast_dim,
+        _func.DEFAULT_SFPU_BINARY_TILE_INDICES,
+        **_perf_kwargs(perf_report, run_types, loop_factor, is_perf),
+    )
+
+
+@pytest.mark.perf
+@pytest.mark.quasar
+@parametrize(
+    data_format=_func.ADD_TOP_ROW_FORMATS,
+    **_PERF_AXES,
+)
+def test_perf_eltwise_binary_sfpu_add_top_row_quasar(
+    perf_report,
+    data_format,
+    run_types,
+    loop_factor,
+    is_perf,
+):
+    _func.test_eltwise_binary_sfpu_add_top_row_quasar(
+        data_format,
         _func.DEFAULT_SFPU_BINARY_TILE_INDICES,
         **_perf_kwargs(perf_report, run_types, loop_factor, is_perf),
     )

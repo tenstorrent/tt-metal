@@ -19,6 +19,9 @@ namespace ckernel::sfpu {
 /** @brief Float binop with a scalar math policy: binop(x, scalar), or scalar - x for RSUB; shared by Dest and SrcS. */
 template <int BINOP_MODE, bool IS_FP32>
 struct BinopWithScalarMath {
+    static_assert(
+        BINOP_MODE == ADD || BINOP_MODE == SUB || BINOP_MODE == MUL || BINOP_MODE == DIV || BINOP_MODE == RSUB,
+        "BinopWithScalarMath supports ADD, SUB, MUL, DIV and RSUB");
     using value_type = sfpi::vFloat;
 
     // SFPSTORE truncates to bf16 and logit's log amplifies that, so RSUB rounds to nearest even as torch does.
@@ -119,21 +122,6 @@ void calculate_add_int32(std::uint32_t scalar) {
 template <bool APPROXIMATION_MODE, int ITERATIONS>
 void calculate_sub_int32(std::uint32_t scalar) {
     SfpuDestOp<BinopWithScalarIntMath<SUB>, sfpi::DataLayout::I32, ITERATIONS>::calculate(scalar);
-}
-
-// Quasar has no UInt32 data format. The Compute API keeps add_unary_tile_uint32 / sub_unary_tile_uint32 on every
-// arch so binop_with_scalar.h stays includable; a kernel that calls one fails to build.
-[[gnu::error("add_unary_tile_uint32 / sub_unary_tile_uint32 are not supported on Quasar")]] void
-unary_uint32_binop_with_scalar_is_not_supported_on_quasar();
-
-template <bool APPROXIMATION_MODE, int ITERATIONS>
-inline void calculate_add_uint32([[maybe_unused]] std::uint32_t scalar) {
-    unary_uint32_binop_with_scalar_is_not_supported_on_quasar();
-}
-
-template <bool APPROXIMATION_MODE, int ITERATIONS>
-inline void calculate_sub_uint32([[maybe_unused]] std::uint32_t scalar) {
-    unary_uint32_binop_with_scalar_is_not_supported_on_quasar();
 }
 
 }  // namespace ckernel::sfpu

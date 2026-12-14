@@ -91,7 +91,7 @@ struct SfpuDestOpBase : SfpuDestOpCommon<Op> {
 
 template <typename Op>
 struct SfpuDestOpBase<Op, 2> : SfpuDestOpCommon<Op> {
-    /** @brief Run Op on two Dest tiles into a third; the output may be one of the inputs. */
+    /** @brief Run Op on two Dest tiles into a third; the output may be one of the inputs (the mask ops: the first). */
     template <DstSync DST_SYNC, bool DST_ACCUM, typename... Params>
     static void run(
         const std::uint32_t dst_index_in0,

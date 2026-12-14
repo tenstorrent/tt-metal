@@ -25,7 +25,6 @@
 #include "perf.h"
 #include "profiler.h"
 #include "quasar_test_common.h"
-#include "sfpu_stub.h"
 
 // A run of TILE_CNT tiles is TILE_CNT / tiles_per_block operand sets, each staged into its own Dest section.
 inline std::uint32_t binary_sfpu_tiles_per_block(const std::uint32_t src0_tile_idx, const std::uint32_t src1_tile_idx, const std::uint32_t dst_tile_idx)
@@ -186,14 +185,12 @@ void run_kernel(RUNTIME_PARAMETERS params)
 #include "cmath_common.h"
 #include "llk_math_common.h"
 #include "llk_math_eltwise_unary_datacopy.h"
-#include "llk_math_eltwise_unary_sfpu.h"
 #include "params.h"
-#include "sfpu_operations_quasar.h"
 
 using namespace ckernel;
 using namespace ckernel::math;
-using namespace ckernel::sfpu;
 
+// The math thread only stages the operand tiles in Dest (FPU datacopy); the SFPU op runs on the SFPU thread.
 void run_kernel(RUNTIME_PARAMETERS params)
 {
 #if defined(RUNTIME_FORMATS) && !defined(SPEED_OF_LIGHT)
@@ -208,7 +205,93 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const std::uint32_t SRC0_TILE_IDX   = params.SRC0_TILE_IDX;
     const std::uint32_t SRC1_TILE_IDX   = params.SRC1_TILE_IDX;
     const std::uint32_t DST_TILE_IDX    = params.DST_TILE_IDX;
-    const std::uint32_t ZERO_POINT      = params.ZERO_POINT;
+#endif
+    const std::uint32_t tiles_per_block = binary_sfpu_tiles_per_block(SRC0_TILE_IDX, SRC1_TILE_IDX, DST_TILE_IDX);
+    const std::uint32_t num_passes      = LOOP_FACTOR * (TILE_CNT / tiles_per_block);
+
+    {
+        START_PERF_MEASURE("INIT")
+        if constexpr (PERF_RUN_TYPE == PerfRunType::L1_TO_L1)
+        {
+            // DEST DVALID handshake. On the FPU path T1 is the datacopy producer.
+            if constexpr (!unpack_to_dest)
+            {
+                set_up_fpu_to_sfpu_to_pack_dest_dvalid_chain<dest_dvalid_client::FPU>();
+            }
+        }
+        else if constexpr (PERF_RUN_TYPE == PerfRunType::MATH_ISOLATE)
+        {
+            // The FPU datacopy (when present) runs alone: no chain whose
+            // producer would also wait for inactive UNPACK/SFPU/PACK.
+            set_up_zero_dest_dvalid_handshake_for_math();
+        }
+
+        if constexpr (!unpack_to_dest)
+        {
+            const DataFormat math_format = static_cast<DataFormat>(formats.math);
+            _llk_math_srcAB_hw_configure_<is_fp32_dest_acc_en>(math_format, math_format);
+            _llk_math_eltwise_unary_datacopy_init_<DATA_COPY_TYPE, is_fp32_dest_acc_en>(num_faces * TEST_FACE_R_DIM, 1 /*num_matrices*/);
+        }
+        PROFILER_SYNC();
+    }
+    {
+        START_PERF_MEASURE("TILE_LOOP")
+        if constexpr (PERF_RUN_TYPE == PerfRunType::UNPACK_ISOLATE)
+        {
+            if constexpr (!unpack_to_dest)
+            {
+                _perf_math_loop_clear_valid<true /*clear_a*/, is_fp32_dest_acc_en>(num_passes * tiles_per_block);
+            }
+        }
+        else if constexpr ((PERF_RUN_TYPE == PerfRunType::L1_TO_L1 || PERF_RUN_TYPE == PerfRunType::MATH_ISOLATE) && !unpack_to_dest)
+        {
+            for (std::uint32_t pass = 0; pass < num_passes; ++pass)
+            {
+                for (std::uint32_t i = 0; i < tiles_per_block; ++i)
+                {
+                    _llk_math_eltwise_unary_datacopy_(DST_INDEX + i);
+                }
+                if constexpr (PERF_RUN_TYPE == PerfRunType::L1_TO_L1)
+                {
+                    _llk_math_set_dvalid_<p_cleardvalid::FPU, dest_sync>();
+                }
+            }
+            // Drain FPU and MOP queues before PACK takes over.
+            wait_fpu_idle();
+            wait_mop_idle();
+        }
+        PROFILER_SYNC();
+    }
+}
+
+#endif // LLK_TRISC_MATH
+
+#ifdef LLK_TRISC_ISOLATE_SFPU
+
+#include "cfg_defines.h"
+#include "cmath_common.h"
+#include "llk_math_common.h"
+#include "llk_math_eltwise_unary_sfpu.h"
+#include "llk_sfpu_common.h"
+#include "params.h"
+#include "sfpu_operations_quasar.h"
+
+using namespace ckernel;
+using namespace ckernel::math;
+using namespace ckernel::sfpu;
+
+void run_kernel(RUNTIME_PARAMETERS params)
+{
+#if defined(RUNTIME_FORMATS) && !defined(SPEED_OF_LIGHT)
+    const FormatConfig& formats = params.formats;
+#endif
+#ifndef SPEED_OF_LIGHT
+    const std::uint32_t TILE_CNT      = params.TILE_CNT;
+    const std::uint32_t LOOP_FACTOR   = params.LOOP_FACTOR;
+    const std::uint32_t SRC0_TILE_IDX = params.SRC0_TILE_IDX;
+    const std::uint32_t SRC1_TILE_IDX = params.SRC1_TILE_IDX;
+    const std::uint32_t DST_TILE_IDX  = params.DST_TILE_IDX;
+    const std::uint32_t ZERO_POINT    = params.ZERO_POINT;
 #endif
     const std::uint32_t tiles_per_block = binary_sfpu_tiles_per_block(SRC0_TILE_IDX, SRC1_TILE_IDX, DST_TILE_IDX);
     const std::uint32_t num_passes      = LOOP_FACTOR * (TILE_CNT / tiles_per_block);
@@ -221,64 +304,40 @@ void run_kernel(RUNTIME_PARAMETERS params)
         START_PERF_MEASURE("INIT")
         if constexpr (PERF_RUN_TYPE == PerfRunType::L1_TO_L1)
         {
-            // DEST DVALID handshake. On the FPU path T1 is both the datacopy
-            // producer and the SFPU producer, so both clients are registered.
+            // DEST DVALID handshake: the SFPU thread is the middle client on both paths.
             if constexpr (unpack_to_dest)
             {
                 set_up_unpack_to_sfpu_to_pack_dest_dvalid_chain<dest_dvalid_client::SFPU>();
             }
             else
             {
-                set_up_fpu_to_sfpu_to_pack_dest_dvalid_chain<dest_dvalid_client::FPU>();
                 set_up_fpu_to_sfpu_to_pack_dest_dvalid_chain<dest_dvalid_client::SFPU>();
             }
         }
-        else if constexpr (PERF_RUN_TYPE == PerfRunType::MATH_ISOLATE)
+        else if constexpr (PERF_RUN_TYPE == PerfRunType::SFPU_ISOLATE)
         {
-            // FPU datacopy (when present) and SFPU execute sequentially on this
-            // thread. Keep them on one Dest bank instead of creating a dvalid
-            // chain whose producer would also wait for inactive UNPACK/PACK.
-            set_up_zero_dest_dvalid_handshake_for_math();
+            // The SFPU op runs alone: no chain whose producer and consumer are inactive.
             set_up_zero_dest_dvalid_handshake_for_sfpu();
         }
 
-        _llk_math_srcAB_hw_configure_<is_fp32_dest_acc_en>(math_format, math_format);
-
-        if constexpr (!unpack_to_dest)
+        if constexpr (unpack_to_dest)
         {
-            _llk_math_eltwise_unary_datacopy_init_<DATA_COPY_TYPE, is_fp32_dest_acc_en>(num_faces * TEST_FACE_R_DIM, 1 /*num_matrices*/);
+            // No FPU stage: the math thread configures nothing, so the Dest formats are set here.
+            _llk_math_srcAB_hw_configure_<is_fp32_dest_acc_en>(math_format, math_format);
         }
-        // SFPU uses ADDR_MOD_7 and does not overwrite the datacopy MOP's
-        // ADDR_MOD_0/1 or bank-0 programming, so both initializers can remain in
-        // the INIT zone before the measured TILE_LOOP.
+
+        _llk_sfpu_hw_configure_<is_fp32_dest_acc_en>();
+
         _llk_math_eltwise_sfpu_init_();
-        test_utils::init_binary_sfpu_operation_quasar<SFPU_BINARY_OPERATION, is_fp32_dest_acc_en, SFPU_SIGN_MAGNITUDE, APPROX_MODE, BROADCAST_TYPE>(ZERO_POINT);
+        test_utils::init_binary_sfpu_operation_quasar<SFPU_BINARY_OPERATION, is_fp32_dest_acc_en, SFPU_SIGN_MAGNITUDE, APPROX_MODE, BCAST_DIM>(ZERO_POINT);
         PROFILER_SYNC();
     }
     {
         START_PERF_MEASURE("TILE_LOOP")
-        if constexpr (PERF_RUN_TYPE == PerfRunType::UNPACK_ISOLATE)
-        {
-            if constexpr (!unpack_to_dest)
-            {
-                _perf_math_loop_clear_valid<true /*clear_a*/, is_fp32_dest_acc_en>(num_passes * tiles_per_block);
-            }
-        }
-        else if constexpr (PERF_RUN_TYPE != PerfRunType::PACK_ISOLATE)
+        if constexpr (PERF_RUN_TYPE == PerfRunType::L1_TO_L1 || PERF_RUN_TYPE == PerfRunType::SFPU_ISOLATE)
         {
             for (std::uint32_t pass = 0; pass < num_passes; ++pass)
             {
-                if constexpr (!unpack_to_dest)
-                {
-                    for (std::uint32_t i = 0; i < tiles_per_block; ++i)
-                    {
-                        _llk_math_eltwise_unary_datacopy_(DST_INDEX + i);
-                    }
-                    if constexpr (PERF_RUN_TYPE == PerfRunType::L1_TO_L1)
-                    {
-                        _llk_math_set_dvalid_<p_cleardvalid::FPU, dest_sync>();
-                    }
-                }
                 test_utils::call_binary_sfpu_operation_quasar<
                     SFPU_BINARY_OPERATION,
                     dest_sync,
@@ -287,22 +346,20 @@ void run_kernel(RUNTIME_PARAMETERS params)
                     SFPU_ITERATIONS,
                     SFPU_SIGN_MAGNITUDE,
                     APPROX_MODE,
-                    BROADCAST_TYPE>(SRC0_TILE_IDX, SRC1_TILE_IDX, DST_TILE_IDX, math_format);
+                    BCAST_DIM>(SRC0_TILE_IDX, SRC1_TILE_IDX, DST_TILE_IDX, math_format);
                 if constexpr (PERF_RUN_TYPE == PerfRunType::L1_TO_L1)
                 {
                     _llk_math_set_dvalid_<p_cleardvalid::SFPU, dest_sync>();
                 }
             }
-            // Drain SFPU, FPU, and MOP queues before PACK takes over.
+            // Drain the SFPU queue before PACK takes over.
             wait_sfpu_idle();
-            wait_fpu_idle();
-            wait_mop_idle();
         }
         PROFILER_SYNC();
     }
 }
 
-#endif // LLK_TRISC_MATH
+#endif // LLK_TRISC_ISOLATE_SFPU
 
 #ifdef LLK_TRISC_PACK
 

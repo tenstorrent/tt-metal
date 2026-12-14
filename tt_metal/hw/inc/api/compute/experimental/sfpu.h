@@ -61,7 +61,6 @@
 #include "ckernel_sfpu_gelu.h"
 #include "ckernel_sfpu_hardmish.h"
 #include "ckernel_sfpu_hardshrink.h"
-#include "ckernel_sfpu_hardtanh.h"
 #include "ckernel_sfpu_heaviside.h"
 #include "ckernel_sfpu_i0.h"
 #include "ckernel_sfpu_i1.h"
@@ -81,7 +80,6 @@
 #include "ckernel_sfpu_mul_int32.h"
 #include "ckernel_sfpu_negative.h"
 #include "ckernel_sfpu_polygamma.h"
-#include "ckernel_sfpu_prelu.h"
 #include "ckernel_sfpu_quant.h"
 #include "ckernel_sfpu_rdiv.h"
 #include "ckernel_sfpu_recip.h"
@@ -203,49 +201,31 @@ struct sfpu_dest_tiles<Dest<FIRST, MORE...>> {
     }();
 };
 
-// Number of values init() takes, in the order of init_fmod, init_remainder and QuantMath::init.
-template <typename OP>
-inline constexpr int sfpu_op_init_values = 0;
-template <>
-inline constexpr int sfpu_op_init_values<op::Fmod> = 2;
-template <>
-inline constexpr int sfpu_op_init_values<op::Remainder> = 2;
-template <sfpi::DataLayout TO>
-inline constexpr int sfpu_op_init_values<op::Quant<TO>> = 1;
-template <>
-inline constexpr int sfpu_op_init_values<op::Requant> = 2;
-template <>
-inline constexpr int sfpu_op_init_values<op::Dequant> = 1;
-
 // The scale of these ops is a second Dest tile loaded as F32; SrcS has one input layout.
 template <typename OP>
 inline constexpr bool sfpu_op_dest_only = std::is_same_v<OP, op::Requant> || std::is_same_v<OP, op::Dequant>;
 
-// The value init of OP; the init() of the op type runs first.
-template <typename OP, sfpi::DataLayout MATH_LAYOUT, typename... VALUES>
+// MATH::init(values...), the value init of a math that has one; the init() of the op type runs first.
+template <typename MATH, typename... VALUES>
 ALWI void sfpu_op_init_program(const VALUES... values) {
     static_assert(
-        sizeof...(VALUES) == sfpu_op_init_values<OP>,
-        "SfpuOp::init(): wrong number of values for this op tag (Fmod, Remainder, Requant take 2; Quant, Dequant "
-        "take 1; every other op takes none)");
+        sizeof...(VALUES) == sfpu::detail::init_values<MATH>,
+        "SfpuOp::init(): wrong number of values for this op tag (its doc states the init values)");
     static_assert(
         ((std::is_integral_v<VALUES> && !std::is_same_v<VALUES, bool> && sizeof(VALUES) <= sizeof(std::uint32_t)) &&
          ...),
         "SfpuOp::init(): the values are uint32_t (a float as its fp32 bits)");
-    if constexpr (std::is_same_v<OP, op::Fmod>) {
-        sfpu::init_fmod<APPROX>(static_cast<std::uint32_t>(values)...);
-    } else if constexpr (std::is_same_v<OP, op::Remainder>) {
-        sfpu::init_remainder<APPROX>(static_cast<std::uint32_t>(values)...);
-    } else if constexpr (sfpu_op_init_values<OP> != 0) {
-        sfpu::math_for_t<OP, MATH_LAYOUT>::init(static_cast<std::uint32_t>(values)...);
+    if constexpr (sizeof...(VALUES) != 0 && sizeof...(VALUES) == sfpu::detail::init_values<MATH>) {
+        MATH::init(static_cast<std::uint32_t>(values)...);
     }
 }
 
-// True when the setup() of MATH takes exactly these values; a math without setup() takes none.
+// True when the setup() of MATH takes exactly these values, a float only where it takes a float; a math without
+// setup() takes none.
 template <typename MATH, typename... VALUES>
 inline constexpr bool sfpu_math_takes_values = [] {
     if constexpr (sfpu::detail::has_setup<MATH>) {
-        return std::is_invocable_v<decltype(&MATH::setup), VALUES...>;
+        return std::is_invocable_v<decltype(&MATH::setup), VALUES...> && sfpu::detail::setup_takes<MATH, VALUES...>();
     } else {
         return sizeof...(VALUES) == 0;
     }
@@ -319,7 +299,7 @@ struct SfpuOp<OP, SfpuReg::Dest, DEST> {
     template <typename... VALUES>
     ALWI static void init([[maybe_unused]] VALUES... values) {
         SFPU((Op::init()));
-        SFPU((detail::sfpu_op_init_program<OP, layout>(values...)));
+        SFPU((detail::sfpu_op_init_program<sfpu::math_for_t<OP, layout>>(values...)));
     }
 
     // clang-format off
@@ -350,9 +330,10 @@ struct SfpuOp<OP, SfpuReg::Dest, DEST> {
 
     // clang-format off
     /**
-     * Run a two-input op on two Dest tiles, writing a third (odst may equal idst0 or idst1). DST must be
-     * acquired via *acquire_dst* and the SFPU thread must hold the Dest loan: tile_regs_borrow. An op that takes
-     * values needs vector_mode written before them: tile(idst0, idst1, odst, VectorMode::RC, value).
+     * Run a two-input op on two Dest tiles, writing a third (odst may equal idst0 or idst1; Mask and MaskPosinf
+     * need odst == idst0). DST must be acquired via *acquire_dst* and the SFPU thread must hold the Dest loan:
+     * tile_regs_borrow. An op that takes values needs vector_mode written before them:
+     * tile(idst0, idst1, odst, VectorMode::RC, value).
      * The kernel packs from the result layout of the tag, which can differ from the loaded one (Quant, Dequant).
      *
      * Return value: None
@@ -410,7 +391,7 @@ struct SfpuOp<OP, SfpuReg::SrcS, Unpack<IN_DFB_IDS...>, Pack<OUT_DFB_ID>> {
     template <typename... VALUES>
     ALWI static void init([[maybe_unused]] VALUES... values) {
         SFPU((Op::init()));
-        SFPU((detail::sfpu_op_init_program<OP, sfpu::srcs_math_layout<layout>>(values...)));
+        SFPU((detail::sfpu_op_init_program<sfpu::math_for_t<OP, sfpu::srcs_math_layout<layout>>>(values...)));
     }
 
     // The tiles unpacker 2 unpacks into SrcS: the front entry of each DFB of Unpack<>, in that order.
@@ -494,7 +475,7 @@ struct SfpuOp<OP, SfpuReg::SrcS, DEST, Unpack<IN_DFB_ID>, Pack<OUT_DFB_ID>> {
     template <typename... VALUES>
     ALWI static void init([[maybe_unused]] VALUES... values) {
         SFPU((Op::init()));
-        SFPU((detail::sfpu_op_init_program<OP, layout>(values...)));
+        SFPU((detail::sfpu_op_init_program<sfpu::math_for_t<OP, layout>>(values...)));
     }
 
     // The tile unpacker 2 unpacks into SrcS: the front entry of the DFB of Unpack<>.

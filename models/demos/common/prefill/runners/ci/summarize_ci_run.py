@@ -7,6 +7,7 @@ import os
 import re
 import statistics
 import sys
+from typing import NamedTuple
 
 _KV = re.compile(r"slot\s+(\d+)\s+layer\s+(\d+)\s+KV PCC:\s+nope=([-\d.]+)\s+pe=([-\d.]+)")
 _GQA = re.compile(r"layer\s+(\d+):\s+K=([-\d.]+)\s+V=([-\d.]+)")
@@ -20,6 +21,10 @@ _LAYER_ACK = re.compile(r"(\d+)-(\d+)@([\d.]+)")
 # A runner rank's start-up line: its pipeline stage (when logged) and the layers [lo, hi) that stage owns. A stage can
 # span several ranks (a [RING,RING] seam stage runs on two hosts, one rank each), all logging the same layers.
 _RANK_LAYERS = re.compile(r"\[pp rank (\d+)/(\d+)\] (?:stage=(\d+)/(\d+) )?.*?layers=\[(\d+), (\d+)\)")
+# A looped model's rank also logs its loop passes and the ids its layers ack under, as runs in run order
+# (pass_schedule.PassSchedule.ack_ranges): "loop_passes=(2,) layers=[26, 54) acks=[104, 132)".
+_RANK_LOOP = re.compile(r"loop_passes=\(([\d, ]*)\) layers=\[\d+, \d+\)(?: acks=(\[\d+, \d+\)(?:\+\[\d+, \d+\))*))?")
+_ACK_RUN = re.compile(r"\[(\d+), (\d+)\)")
 # A stage whose acks are closer than this apart (median gap) acked as a batch, not layer by layer: the producer
 # drains a batch in well under a millisecond, while a layer takes several.
 _MIN_LAYER_ACK_GAP_S = 0.5e-3
@@ -349,41 +354,74 @@ def _stage_metrics(records, stages, notes, chunk_size, probe_chunks=None):
     return out, rec
 
 
+class Stage(NamedTuple):
+    """One pipeline stage: the ack-id runs [(lo, hi), ...] its layers ack under, in run order, and how the per-stage
+    table names it. A plain stage acks under its layers, one run; a looped stage's later pass acks past the model's
+    layers (pass_schedule.loop_ack_id), and one rank over several passes has several runs."""
+
+    runs: tuple
+    label: str
+
+    @property
+    def size(self):
+        """Layer passes the stage runs (its ack ids)."""
+        return sum(hi - lo for lo, hi in self.runs)
+
+    def owns(self, ack_id):
+        return any(lo <= ack_id < hi for lo, hi in self.runs)
+
+    def run_of(self, ack_id):
+        return next(((lo, hi) for lo, hi in self.runs if lo <= ack_id < hi), None)
+
+
 def _stage_ranges(root):
-    """Each pipeline stage's layers [lo, hi), in stage order, once per stage; [] unless every runner rank logged them,
-    or for a looped model: a rank's loop passes ack under ids other than its layers (pass_schedule.loop_ack_id).
+    """Each pipeline stage (Stage: its ack-id runs and label), in stage order, once per stage; [] unless every runner
+    rank logged its layers, and a looped rank its ack ids (acks=, which runners before it did not log).
 
     A stage run by several ranks (a [RING,RING] seam stage: two hosts, one rank each) is one stage: its ranks log the
     same layers, and timing it once per rank would count its work twice. The rank line's stage= groups them; without
-    it, ranks in a row with the same layers are one stage (two stages never own the same layers)."""
+    it, ranks in a row with the same ack ids are one stage (two stages never ack under the same ids)."""
     ranks, num_ranks = {}, 0
     for line in _iter_lines(root):
         m = _RANK_LAYERS.search(line)
         if m:
-            if " passes=[" in line:
-                return []
             stage = (int(m[3]), int(m[4])) if m[3] is not None else None
-            ranks[int(m[1])] = (stage, int(m[5]), int(m[6]))
+            lo, hi = int(m[5]), int(m[6])
+            runs, label = ((lo, hi),), f"[{lo}, {hi})"
+            if " passes=[" in line:
+                loop = _RANK_LOOP.search(line)
+                if not loop or loop[2] is None:
+                    return []  # (a looped rank with no ack ids: its loop passes ack under ids its layers do not show)
+                runs = tuple((int(a), int(b)) for a, b in _ACK_RUN.findall(loop[2]))
+                passes = [p.strip() for p in loop[1].split(",") if p.strip()]
+                if passes:
+                    label += f" loop {'+'.join(passes)}"
+            ranks[int(m[1])] = (stage, Stage(runs, label))
             num_ranks = int(m[2])
     if sorted(ranks) != list(range(num_ranks)):
         return []
-    tagged = [stage is not None for stage, _lo, _hi in ranks.values()]
+    tagged = [stage is not None for stage, _ in ranks.values()]
     if any(tagged) and not all(tagged):
         return []  # (some rank lines name their stage and some do not: no stage split to trust)
     if all(tagged):
-        seen, declared = {}, {stage[1] for stage, _lo, _hi in ranks.values()}
-        for stage, lo, hi in ranks.values():
-            if seen.setdefault(stage[0], (lo, hi)) != (lo, hi):
+        seen, declared = {}, {stage[1] for stage, _ in ranks.values()}
+        for stage, owned in ranks.values():
+            if seen.setdefault(stage[0], owned) != owned:
                 return []  # (a stage's ranks disagree on its layers)
         if len(declared) != 1 or sorted(seen) != list(range(declared.pop())):
             return []  # (the ranks disagree on the stage count, or a declared stage has no rank)
         return [seen[k] for k in sorted(seen)]
     out = []
     for r in range(num_ranks):
-        _stage, lo, hi = ranks[r]
-        if not out or out[-1] != (lo, hi):
-            out.append((lo, hi))
+        _stage, owned = ranks[r]
+        if not out or out[-1] != owned:
+            out.append(owned)
     return out
+
+
+def _tail(acks, stages):
+    """The auxiliary tail's acks: those no stage owns (an MTP level / DFlash tail, past the trunk's ids)."""
+    return [(a, b, t) for a, b, t in acks if not any(stage.owns(a) for stage in stages)]
 
 
 def _stage_timing(acks, stages):
@@ -393,23 +431,27 @@ def _stage_timing(acks, stages):
     others' average). Both acks come from the stage's own layers, so a queue in front of it or a busy stage after it
     does not move them. NaN when the acks do not show when the stage started: acked as a batch, or in one ack.
 
-    The last stage's time also covers its auxiliary tail: acks past the last trunk layer (an MTP level, which acks
-    once per decode level; a DFlash tail), from the trunk's last ack to the tail's last ack, counted once whatever the
-    number of tail acks. Its ms a layer in the per-stage table therefore divides trunk plus tail by the trunk layers."""
+    A stage's layers are its ack ids (Stage.runs), which for a looped stage are not its layer indices; its first
+    layer is its first run's first id. The last stage's time also covers its auxiliary tail: acks no stage owns (an
+    MTP level, which acks once per decode level; a DFlash tail), from the trunk's last ack to the tail's last ack,
+    counted once whatever the number of tail acks. Its ms a layer in the per-stage table therefore divides trunk plus
+    tail by the trunk layers."""
     out = []
-    for lo, hi in stages:
-        own = [(a, b, t) for a, b, t in acks if lo <= a < hi]
-        firsts = [(b - a, t) for a, b, t in own if a == lo]
-        if not firsts or any(b > hi for _a, b, _t in own) or not any(b == hi for _a, b, _t in own):
+    for stage in stages:
+        own = [(a, b, t) for a, b, t in acks if stage.owns(a)]
+        start, end = stage.runs[0][0], stage.runs[-1][1]
+        firsts = [(b - a, t) for a, b, t in own if a == start]
+        if not firsts or any(b > stage.run_of(a)[1] for a, b, _t in own) or not any(b == end for _a, b, _t in own):
             return None
         first_layers, first = firsts[0]
+        n = stage.size
         times = sorted(t for _a, _b, t in own)
         gaps = [b - a for a, b in zip(times, times[1:])]
-        spread = hi - lo > first_layers and statistics.median(gaps) >= _MIN_LAYER_ACK_GAP_S
-        work = (times[-1] - first) * (hi - lo) / (hi - lo - first_layers) * 1000.0 if spread else math.nan
+        spread = n > first_layers and statistics.median(gaps) >= _MIN_LAYER_ACK_GAP_S
+        work = (times[-1] - first) * n / (n - first_layers) * 1000.0 if spread else math.nan
         out.append((work, times[-1]))
     # The auxiliary tail (see above) is the last stage's work too: trunk's last ack -> tail's last ack, once.
-    tail = [t for a, _b, t in acks if a >= stages[-1][1]]
+    tail = [t for _a, _b, t in _tail(acks, stages)]
     if out and tail and max(tail) > out[-1][1]:
         work, last = out[-1]
         out[-1] = (work + (max(tail) - last) * 1000.0, max(tail))
@@ -422,8 +464,8 @@ def _stage_times(spans, stages, cpf):
 
     A packed forward's stage time is divided by its real chunk count. queued sums, over stages k >= 1, how long stage
     k was still busy with the previous forward after stage k-1 finished this one; a queue before stage 0 is not seen.
-    latency is the forward's first to last layer ack, over all its chunks; it needs no stages, so a looped model (no
-    stage split, _stage_ranges) has it too. A forward that does not split has NaN stage times and queued, as has the
+    latency is the forward's first to last layer ack, over all its chunks; it needs no stages, so a run with no stage
+    split (_stage_ranges) has it too. A forward that does not split has NaN stage times and queued, as has the
     next forward's queued."""
     ends = [i for i in range(len(spans)) if (i + 1) % cpf == 0 or i == len(spans) - 1]
     timing = {i: _stage_timing(spans[i][3], stages) for i in ends} if stages else {}
@@ -597,7 +639,10 @@ def _chunk_time(out, rec, spans, stages, cpf, probe_list):
     rec["latency_curve_ms"] = [smoothed[c // cpf][3] for c in range(len(spans))]
     measured = split and any(math.isfinite(sum(stage)) for stage, _queued, _latency in per_forward.values())
     if not split:
-        out.append("chunk_time: n/a (no per-stage layer acks, a runner rank did not log its layers, or a looped model)")
+        out.append(
+            "chunk_time: n/a (no per-stage layer acks, or a runner rank did not log its layers, or a looped rank its "
+            "ack ids)"
+        )
     elif not measured:
         out.append(
             "chunk_time: n/a (every forward has a stage whose acks do not show when it started: acked as a batch or "
@@ -635,28 +680,30 @@ def _chunk_time(out, rec, spans, stages, cpf, probe_list):
             )
         else:
             out.append(f"  latency    {lbl:>14} (chunk {d:>3}): {ms(latency, '.3f'):>12} ms")
-    rec["stages"] = [list(r) for r in stages]
+    rec["stages"] = [[list(run) for run in stage.runs] for stage in stages]
     if measured and probe_list:
         # (the balance view: each stage's time a chunk at every probe; ms a layer and share at the deepest probe)
         deep = probe_list[-1][0]
         out.append(f"per stage (ms a chunk; ms/layer and share of chunk_time at {deep}):")
+        width = max(10, *(len(stage.label) for stage in stages))
         out.append(
-            f"  {'stage':>5} {'layers':>10} {'n':>3} "
+            f"  {'stage':>5} {'layers':>{width}} {'n':>3} "
             + " ".join(f"{lbl:>9}" for lbl, _d in probe_list)
             + f" {'ms/layer':>9} {'share':>6}"
         )
-        for k, (lo, hi) in enumerate(stages):
+        for k, stage in enumerate(stages):
             vals = [rec["stage_ms"][lbl][k] for lbl, _d in probe_list]
-            last, total = vals[-1], rec["chunk_time_ms"][deep]
+            last, total, n = vals[-1], rec["chunk_time_ms"][deep], stage.size
             share = f"{100 * last / total:5.1f}%" if math.isfinite(last) and math.isfinite(total) and total else "n/a"
             out.append(
-                f"  {k:>5} {f'[{lo}, {hi})':>10} {hi - lo:>3} "
+                f"  {k:>5} {stage.label:>{width}} {n:>3} "
                 + " ".join(f"{ms(v, '.1f'):>9}" for v in vals)
-                + f" {ms(last / (hi - lo) if hi > lo else math.nan, '.2f'):>9} {share:>6}"
+                + f" {ms(last / n if n else math.nan, '.2f'):>9} {share:>6}"
             )
-        if any(a >= stages[-1][1] for span in spans for a, _b, _t in span[3]):
+        tail = [a for span in spans for a, _b, _t in _tail(span[3], stages)]
+        if tail:
             out.append(
-                f"  (stage {len(stages) - 1} includes its auxiliary tail, the acks past layer {stages[-1][1]}: an MTP "
+                f"  (stage {len(stages) - 1} includes its auxiliary tail, the acks past layer {min(tail)}: an MTP "
                 "level / DFlash tail; its ms/layer divides that by its trunk layers)"
             )
 

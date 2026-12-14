@@ -147,7 +147,7 @@ struct math_for<op::Tanh, LAYOUT> {
     using type = TanhMath;
 };
 
-// Tanh of a Dest span in place: TanhMath, software-pipelined across the passes; call tanh_init first.
+// Tanh of a Dest span in place: TanhMath, software-pipelined across the passes; stores through ADDR_MOD_6.
 template <int ITERATIONS = SFPU_ITERATIONS, sfpi::DataLayout LAYOUT = sfpi::DataLayout::Default>
 inline void calculate_tanh() {
     static_assert(ITERATIONS >= 1, "calculate_tanh needs at least one pass");
@@ -165,7 +165,7 @@ inline void calculate_tanh() {
     Output{}.store(0, result);
 }
 
-/** @brief Dest tanh op type: the pipelined loop of @ref calculate_tanh; init_op() sets its ADDR_MOD_6. */
+/** @brief Dest tanh op type: the pipelined loop of @ref calculate_tanh. */
 template <sfpi::DataLayout LAYOUT, int ITERATIONS, trisc::DstTileShape TILE_SHAPE>
 struct SfpuDestOp<TanhMath, LAYOUT, ITERATIONS, TILE_SHAPE>
     : SfpuDestOpBase<SfpuDestOp<TanhMath, LAYOUT, ITERATIONS, TILE_SHAPE>, 1 /*ARITY*/> {
@@ -174,7 +174,6 @@ struct SfpuDestOp<TanhMath, LAYOUT, ITERATIONS, TILE_SHAPE>
 
     static constexpr trisc::DstTileShape tile_shape = TILE_SHAPE;
 
-    static void init_op() { tanh_init<false /*APPROXIMATION_MODE*/, false /*is_fp32_dest_acc_en*/>(); }
     static void calculate() { calculate_tanh<ITERATIONS, LAYOUT>(); }
 };
 

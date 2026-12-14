@@ -108,10 +108,10 @@ struct Rsqrt {};
 /** @brief Cube root of x. */
 struct Cbrt {};
 
-/** @brief fmod(x, divisor); init_fmod programs the divisor and its reciprocal. */
+/** @brief fmod(x, divisor). Init values: the divisor and its reciprocal, fp32 bits. */
 struct Fmod {};
 
-/** @brief x mod divisor, with the divisor's sign; init_remainder programs the divisor and its reciprocal. */
+/** @brief x mod divisor, with the divisor's sign. Init values: the divisor and its reciprocal, fp32 bits. */
 struct Remainder {};
 
 /** @brief in0 - trunc(in0 / in1) * in1: float on a float layout, Int32 on an I32 or SM32 layout. */
@@ -471,10 +471,10 @@ struct CopyDestValue {};
 /** @brief out = x on a float layout. */
 struct Identity {};
 
-/** @brief in0 where the mask in1 is not zero, else 0: float or Int32. */
+/** @brief in0 where the mask in1 is not zero, else 0: float or Int32. On Dest the output tile is in0's. */
 struct Mask {};
 
-/** @brief in0 where the float mask in1 is not zero, else +inf. */
+/** @brief in0 where the float mask in1 is not zero, else +inf. On Dest the output tile is in0's. */
 struct MaskPosinf {};
 
 /** @brief Cast the input layout to TO. An Int32 result is I32 (two's complement) or SM32 (sign-magnitude, SrcS). */
@@ -489,14 +489,20 @@ struct CastFp32ToFp16a {};
 
 // Quantization.
 
-/** @brief round(in0 * in1) + zero point, saturated to int8; in0 fp32, in1 the fp32 scale. TO: I32, or SM32 (SrcS). */
+/**
+ * @brief round(in0 * in1) + zero point, saturated to int8; in0 fp32, in1 the fp32 scale. TO: I32, or SM32 (SrcS).
+ *        Init value: the zero point, fp32 bits.
+ */
 template <sfpi::DataLayout TO>
 struct Quant {};
 
-/** @brief round(in0 * in1 + zero point) + output zero point, saturated to int8; in0 Int32, in1 the fp32 scale. Dest. */
+/**
+ * @brief round(in0 * in1 + zero point) + output zero point, saturated to int8; in0 Int32, in1 the fp32 scale. Dest.
+ *        Init values: the zero point and the output zero point, fp32 bits.
+ */
 struct Requant {};
 
-/** @brief (in0 - zero point) * in1 as fp32, in0 Int32, in1 the fp32 scale. Dest. */
+/** @brief (in0 + value) * in1 as fp32; in0 Int32, in1 the fp32 scale. Dest. Init value: -zero point, fp32 bits. */
 struct Dequant {};
 
 }  // namespace ckernel::op

@@ -1044,7 +1044,6 @@ def torch_sdpa_reference(q, k, v, is_causal=False, attention_sink=None):
         return t[:, kv_indices]
 
     if attention_sink is not None:
-        assert is_causal, "attention sink reference is defined for causal attention only"
         # Unlike PyTorch SDPA, the virtual sink key has no V row. Compute the
         # sink-aware softmax explicitly, using compact blocks to keep the
         # full-causal M3 reference bounded in host memory.
@@ -1060,15 +1059,17 @@ def torch_sdpa_reference(q, k, v, is_causal=False, attention_sink=None):
             sink_scores = attention_sink[:, h_start:h_end].float() * scale
             for seq_start in range(0, total_seq, SEQ_CHUNK):
                 seq_end = min(seq_start + SEQ_CHUNK, total_seq)
+                k_end = seq_end if is_causal else k.shape[2]
                 scores = (
-                    q_heads[:, :, seq_start:seq_end].float() @ k_heads[:, :, :seq_end].transpose(-2, -1).float()
+                    q_heads[:, :, seq_start:seq_end].float() @ k_heads[:, :, :k_end].transpose(-2, -1).float()
                 ) * scale
-                q_pos = torch.arange(seq_start, seq_end, device=q.device).unsqueeze(1)
-                k_pos = torch.arange(seq_end, device=q.device).unsqueeze(0)
-                scores = scores.masked_fill(k_pos > q_pos, float("-inf"))
+                if is_causal:
+                    q_pos = torch.arange(seq_start, seq_end, device=q.device).unsqueeze(1)
+                    k_pos = torch.arange(seq_end, device=q.device).unsqueeze(0)
+                    scores = scores.masked_fill(k_pos > q_pos, float("-inf"))
                 expanded_sink = sink_scores.expand(B, h_end - h_start, seq_end - seq_start, 1)
                 weights = torch.softmax(torch.cat([scores, expanded_sink], dim=-1), dim=-1)[..., :-1]
-                attn_out[:, h_start:h_end, seq_start:seq_end] = (weights @ v_heads[:, :, :seq_end].float()).to(q.dtype)
+                attn_out[:, h_start:h_end, seq_start:seq_end] = (weights @ v_heads[:, :, :k_end].float()).to(q.dtype)
     elif total_seq <= SEQ_CHUNK and H <= HEAD_CHUNK:
         attn_out = torch.nn.functional.scaled_dot_product_attention(
             q,

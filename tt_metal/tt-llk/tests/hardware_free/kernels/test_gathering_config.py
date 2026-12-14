@@ -547,7 +547,7 @@ GATHERING_BUILD_VARIANTS = [
     (
         "transpose_dest 32-bit",
         "test_transpose_dest.py::test_transpose_dest_float[formats:Float32->Float32-dest_acc:Yes-"
-        "math_transpose_faces:Yes-unpack_to_dest:True]",
+        "math_transpose_faces:Yes-unpack_to_dest:True-unpack_transpose_faces:No]",
         "math",
     ),
     (
