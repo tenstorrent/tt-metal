@@ -27,14 +27,23 @@ Times PST, 2026-12-13. Measure only (`no_push`).
   Whether that is dark by the look is not yet judged (rule: both the number and the look).
 - 17:01 the reader (second half of run1804) waits at the CPU lock behind task 1793's device job.
 
+## Reads and table (done, 17:31 PST 12-13)
+- Reader rc 0; rows /home/smarton/fasth3/data/ref-cells-base/out/noanchor-lx/read/rows.md.
+- Result under RULE-noanchor.txt: dark by itself 0 of 3 (number 3 of 3 past the line: middle -46.2 / -38.8 / -39.3 vs
+  128.5; look 0 of 3: normally lit scenes of the model's own, flat from frame 0). Reference held 3 of 3.
+- The look was read by the task from the frames (grids of all three seeds; full size s42 f8, f60, f120; s43 f24, f120;
+  s44 f120, f235), not by a person.
+- Added read, written 17:23 PST after the first look, no part of the rule, no line: read1804b.py / read1804b.sh
+  (luma percentiles; read/spread.md). It does not settle dimmed against darker scene.
+- Side finding: seed 42 shows the sheet as a picture in the scene at frames 0-60.
+- Pages and rule copied to /home/smarton/fasth3/private/fl2v-ref/cells-base/noanchor-lx-* and
+  /home/smarton/fasth3/private/fl2v-ref/RULE-noanchor.txt.
+- Section 'Added 2026-12-13 17:31 PST (task #1804)' appended to /home/smarton/fasth3/private/fl2v-ref/CELLS-base.md;
+  its fix line (line 14) has the update sentence. Copy of the file from before: run folder 7115,
+  CELLS-base.before-t1804.md.
+- Notes ROWS and PATHS posted 17:32 PST.
+
 ## Next step
-1. When the detached run ended: `tail -n 40 <run folder>/run1804.log`; job log
-   /home/smarton/fasth3/data/ref-cells-base/jobs/t1804-1.log (ROW lines: `hooked` true; noise shas in
-   out/noanchor-lx/read/noise.json: video, audio, sheet equal to st4's).
-2. Rows: /home/smarton/fasth3/data/ref-cells-base/out/noanchor-lx/read/rows.md; grids noanchor-s<seed>.jpg; full-size
-   look frames read/look/noanc-s<seed>-f<frame>.jpg. Apply RULE-noanchor.txt (dark by itself k of 3; reference held).
-3. Pages to /home/smarton/fasth3/private/fl2v-ref/cells-base/noanchor-lx-s<seed>.jpg/.mp4; dated section at the end of
-   /home/smarton/fasth3/private/fl2v-ref/CELLS-base.md (head line under its heading); fix line (line 14) updated.
-4. Notes `ROWS lightx2v refs no-anchor: ...` and `PATHS lightx2v refs no-anchor: ...`; result.json with `message`,
-   `cells` (records, rule, device-job, reads, table), `no_push`.
-- If the run ended with 9: the HELD note is posted; hand off with cells device-job, reads, table unrunnable.
+None for this task: hand-off written to the run folder's result.json (status done, no_push). Proposed follow-up, not
+started: the sheet + start cell with the start picture at two levels (128.5 and dimmed to about 88), seeds 42-44, same
+noise, one short device job.
