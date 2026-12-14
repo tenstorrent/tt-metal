@@ -16,6 +16,7 @@
 #include <cstdint>
 #include "tt_metal/fabric/hw/inc/tt_fabric_api.h"
 #include "tt_metal/fabric/hw/inc/noc_addr.h"
+#include "tt_metal/fabric/hw/inc/edm_fabric/routing_plane_connection_manager.hpp"
 #include "tt_metal/fabric/hw/inc/api_common.h"
 
 namespace tt::tt_fabric::a2a::experimental {
