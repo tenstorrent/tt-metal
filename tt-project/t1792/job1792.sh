@@ -6,7 +6,8 @@
 # An owner pauses it with an empty file named stop in this folder: the render leaves between two forwards (exit 75).
 set -uo pipefail
 C=${1:?text or fl}
-T=$(cd "$(dirname "$0")/.." && pwd); OUT=$T/ref-$C-s42; CPUS=${CPUS:-8-31}; THREADS=${THREADS:-24}
+T=$(cd "$(dirname "$0")/.." && pwd); STEPS=${STEPS:-6}; SFX=; [ "$STEPS" = 6 ] || SFX=-f$STEPS
+OUT=$T/ref-$C-s42$SFX; CPUS=${CPUS:-8-31}; THREADS=${THREADS:-24}
 L=${LANE:-/mnt/raid/smarton/fasth3-c21u08}   # the device lane's folder: its weights are read, never written
 export PATH=/usr/local/bin:/usr/bin:/bin
 say() { echo "[job1792 $C $(date -u +%FT%TZ)] $*"; }
@@ -32,9 +33,11 @@ if [ ! -e $T/setup.ok ]; then
   M=$L/models/minimax-h3; W=$L/models/flash
   (cd $M && nice -n 19 sha256sum -c --quiet $T/bin/SHA256SUMS.h3-parts) > $T/hash-h3.log 2>&1 \
     || { say "STOP: the lane's MiniMax-H3 parts differ from the list (hash-h3.log)"; exit 5; }
-  (cd $W && nice -n 19 sha256sum -c --quiet $T/bin/SHA256SUMS.fl2va_bf16) > $T/hash-flash.log 2>&1 \
+  # hyperflow_h3_flash_int8.py (the INT8 loader, not used by this render) is in the list but in none of our copies
+  grep -v hyperflow_h3_flash_int8.py $T/bin/SHA256SUMS.fl2va_bf16 > $T/SHA256SUMS.fl2va_bf16.used
+  (cd $W && nice -n 19 sha256sum -c --quiet $T/SHA256SUMS.fl2va_bf16.used) > $T/hash-flash.log 2>&1 \
     || { say "STOP: the lane's fl2va_bf16 differs from the list (hash-flash.log)"; exit 5; }
-  say "weights: the lane's copies hash to the lists ($(grep -c . $T/bin/SHA256SUMS.h3-parts) + $(grep -c . $T/bin/SHA256SUMS.fl2va_bf16) files)"
+  say "weights: the lane's copies hash to the lists ($(grep -c . $T/bin/SHA256SUMS.h3-parts) + $(grep -c . $T/SHA256SUMS.fl2va_bf16.used) files)"
   for c in $PARTS model_index.json; do ln -sfn $M/$c $T/model/$c; done
   cp $T/bin/modular_model_index.json $T/model/
   ln -sfn $W/fl2va_bf16 $T/weights
@@ -52,7 +55,7 @@ setsid nohup env CHIP_STOP=${CHIP_STOP:-1} bash $T/bin/guard1792.sh $$ > $T/guar
 say "render: float32, 6 forwards, CPUs $CPUS, $THREADS threads, nice 19, ${avail} GB available; saved forwards: $(ls $OUT/forward??.pt 2>/dev/null | wc -l)"
 exec nice -n 19 taskset -c $CPUS env -i PATH=/usr/bin:/bin HOME=$T/home LANG=C.UTF-8 OMP_NUM_THREADS=$THREADS MKL_NUM_THREADS=$THREADS \
   HF_HUB_OFFLINE=1 HF_HUB_DISABLE_TELEMETRY=1 \
-  $T/venv/bin/python -I $T/bin/ref1517.py flash --out $OUT \
+  $T/venv/bin/python -I $T/bin/ref1517.py flash --steps $STEPS --out $OUT \
   --prompt-file $PROMPT $PICS --seed 42 --height 768 --width 1344 --num-frames 107 --lift-min-duration \
   --hyperflow-src $T/src-flash/repo/src --model $T/model --weights $T/weights \
   --threads $THREADS --noise-dir $T/noise-$C-s42 --transformer-dtype float32 --block-progress 4 --yield-cmd "cat $T/stop"

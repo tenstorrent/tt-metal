@@ -80,3 +80,43 @@ Next, in order:
 4. Rows with cmp1517.py as each `forwardNN.pt` lands; the first+last CPU render after the text one on the same box
    (`send1792.sh start fl`), or sooner on an exabox CPU batch.
 5. Hand-off `waiting` on the text render with the card statement as the chat message.
+
+## State at 16:20 PST 12-13 (run 7078 hands off here)
+Done: cells card-statement and records (notes CARD and REF, 15:07-15:09 PST).
+Running: the authors' CPU renders as ONE box-side queue on yyz2-c21u08 (`bin/queue1792.sh`, started 16:18:14 PST,
+pid in /mnt/raid/smarton/fasth3-t1792/detach/queue.pid): text 6 -> fl 6 -> text 4 -> fl 4 (4-step grid added by the
+update of 15:56 PST, message id 5511, order o885). Folders ref-text-s42, ref-fl-s42, ref-text-s42-f4, ref-fl-s42-f4,
+each with forwardNN.pt, final-latents.pt, authors-export.mp4, record.json, DONE. Log detach/queue.log, end
+detach/queue.rc. Expected ends: text 6 about 18:50 PST, fl 6 about 21:20, text 4 about 23:05, fl 4 about 00:50.
+State: `ttp lock --cpu yyz2-c21u08 -- bash tt-project/t1792/send1792.sh qstatus`.
+The queue stops at the first render with rc != 0 (75 = yielded; start again with `send1792.sh queue`, saved
+forwards stay; `send1792.sh queue "fl:6 text:4 fl:4"` runs a part).
+First start (15:37 PST) stopped rc 5 at the weight check: SHA256SUMS.fl2va_bf16 names hyperflow_h3_flash_int8.py,
+which neither the lane nor our own copy holds (the INT8 loader, not read by this render). job1792.sh now checks the
+list without that line. 40 minutes lost.
+Copy lane: a full `send1792.sh send` (107 MB) waits for the bridge lane's bulk turn (sulphur's 4.4 GB copy);
+the changed scripts went with a small copy of stage/bin only (under 50 MB needs no bulk turn).
+
+### Not yet run: our device dumps (must run before 21:00 PST; Quad's 12 h soak follows)
+Kit (written by a subagent, only syntax-checked): drive1792.py, devjob1792.sh, devsend1792.sh, cmp1792.py.
+1. `bash tt-project/t1792/devsend1792.sh stage` (makes the 46dfa072d6a5 Python tree by git archive, about 246 MB:
+   over 50 MB, so the send waits for the bulk turn: run the send detached)
+2. `ttp detach --step none --idle-ok "waits on the copy lane" devsend1792 -- ttp lock --cpu yyz2-c21u08 -- bash tt-project/t1792/devsend1792.sh send`
+3. `ttp lock --timeout 900 yyz2-c21u08 -- bash tt-project/t1792/devsend1792.sh run text` (then `run fl`; exit 7 =
+   stopped on time, run again; arms dense, t2 = sparse on forwards 2-4, nv = sparse on forwards 3-6, plain)
+4. `... devsend1792.sh fetch text|fl` -> /home/smarton/fasth3/data/flash-authors-ref/dev-<case>-s42/
+5. per forward: `/home/smarton/fasth3/data/t1124/venv-ref/bin/python -I tt-project/t1792/cmp1792.py --dev <dev folder>
+   --ref <folder with forwardNN.pt> --case text --out <file>` (fetch forwardNN.pt from the box with ttp copy rsync)
+6. final clip: `tt-project/harness/bin/fasth3-cpu <same python> -I tt-project/t1792/clipcmp1792.py --ref REF.mp4
+   --ours OURS.mp4 [--start START.png] --label NAME --out DIR` (tested on task 1446's pair: PSNR 24.57 dB, PCC 0.9424)
+Unverified in the kit: prompt_rows against the tokenizer's padded length; for fl the order of the condition rows in
+the reference (cmp1792.py prints a start check); the driver's hooks; `devsend1792.sh stage`.
+The 4-step dumps (dense, sparse on 2-3, sparse on 2-4) need the tree of the task 'Flash at the model card's 4-step
+grid' (its note `FLASH4 tree:`); the kit takes 6 steps only so far.
+The device is shared: task 1801 held the box at 16:18 PST. After each device job: bin/fasth3-box-hours add.
+
+### Owed
+Notes `ROWS flash vs authors: ...`, `ROWS flash 4-step vs authors: ...`, `MISSING flash proper: ... | done when: ...`,
+the 4-step grid's numbers with file:line in the CARD lines; `ttp obligation progress o879` each 2 h (last 16:19 PST),
+`ttp obligation receipt o879` at the end; o885 the same. At the end: remove /mnt/raid/smarton/fasth3-t1792 on the
+box and close ledger entry 10053.

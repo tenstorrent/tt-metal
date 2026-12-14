@@ -14,7 +14,7 @@ case ${1:-} in
 stage)
   [ -e $D/text-text-s42/TEXT-DONE ] && [ -e $D/text-fl-s42/TEXT-DONE ] || { echo "prep1792.sh has not finished"; exit 1; }
   rm -rf $ST.new; mkdir -p $ST.new/bin $ST.new/in $ST.new/seed/text $ST.new/seed/fl
-  cp $R/tt-project/t1517/ref1517.py $X/job1792.sh $X/guard1792.sh $ST.new/bin/
+  cp $R/tt-project/t1517/ref1517.py $X/job1792.sh $X/guard1792.sh $X/queue1792.sh $ST.new/bin/
   cp $S/bin/requirements-ref.txt $S/bin/SHA256SUMS.h3-parts $S/bin/SHA256SUMS.fl2va_bf16 $S/bin/modular_model_index.json $ST.new/bin/
   for f in requirements-ref.txt SHA256SUMS.h3-parts SHA256SUMS.fl2va_bf16; do cmp $ST.new/bin/$f $R/tt-project/t1446/bean/$f; done
   rsync -a --exclude .git $S/src-flash $ST.new/; cp $S/src-flash.commit $ST.new/
@@ -32,6 +32,10 @@ send)
 start)
   C=${2:?text or fl}
   timeout 60 $SSH $A "mkdir -p $T/detach && cd $T/detach && { for p in $T/ref-*-s42/pid; do [ -e \$p ] && [ -d /proc/\$(cat \$p) ] && { echo \"a render of ours runs already: \$p\"; exit 7; }; done; true; } && rm -f ref-$C.rc && { setsid nohup bash -c ': ref1517.py of fasth3-t1792; bash $T/bin/job1792.sh $C >> ref-$C.log 2>&1; echo \$? > ref-$C.rc' > /dev/null 2>&1 < /dev/null & } && echo started $C" ;;
+queue)
+  timeout 60 $SSH $A "mkdir -p $T/detach && cd $T/detach && { [ -e queue.pid ] && [ -d /proc/\$(cat queue.pid) ] && { echo 'the queue runs already'; exit 7; }; for p in $T/ref-*/pid; do [ -e \$p ] && [ -d /proc/\$(cat \$p) ] && { echo \"a render of ours runs already: \$p\"; exit 7; }; done; true; } && rm -f queue.rc && { JOBS='${2:-text:6 fl:6 text:4 fl:4}' setsid nohup bash $T/bin/queue1792.sh > queue.out 2>&1 < /dev/null & } && sleep 2 && cat queue.pid && tail -1 queue.log" ;;
+qstatus)
+  timeout 60 $SSH $A "cd $T 2>/dev/null || { echo 'no folder'; exit 0; }; for d in ref-text-s42 ref-fl-s42 ref-text-s42-f4 ref-fl-s42-f4; do echo \"\$d: forwards \$(ls \$d/forward??.pt 2>/dev/null | wc -l) done \$(ls \$d/DONE 2>/dev/null | wc -l)\"; done; tail -3 detach/queue.log 2>/dev/null; echo \"queue rc \$(cat detach/queue.rc 2>/dev/null || echo -)\"; ls -t detach/ref-*.log 2>/dev/null | head -1 | xargs -r tail -1 | cut -c1-200; uptime | sed 's/.*load/load/'" ;;
 status)
   timeout 60 $SSH $A "cd $T 2>/dev/null || { echo 'no folder'; exit 0; }; for c in text fl; do echo \"\$c: forwards \$(ls ref-\$c-s42/forward??.pt 2>/dev/null | wc -l) done \$(ls ref-\$c-s42/DONE 2>/dev/null | wc -l) rc \$(cat detach/ref-\$c.rc 2>/dev/null || echo -) | \$(tail -c 400 detach/ref-\$c.log 2>/dev/null | tr '\r' '\n' | tail -n 1 | cut -c1-160)\"; done; uptime | sed 's/.*load/load/'" ;;
 *) echo "usage: send1792.sh stage|send|start CASE|status"; exit 2 ;;
