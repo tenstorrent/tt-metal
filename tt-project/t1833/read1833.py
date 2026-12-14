@@ -13,6 +13,7 @@ from collections import defaultdict
 from pathlib import Path
 
 D = Path("/home/smarton/fasth3/data/split-voice-newrefs/out1833") / (sys.argv[1] if len(sys.argv) > 1 else "nr2")
+CAP = 1200  # MHz, the cap another project's run may set on this box
 CLOCK = 1350  # MHz, the chips' clock with a job on them and no cap; a row with a chip below it is left out
 RISE, CHANGED = 0.06, ("voice swapped", "pictures swapped", "new pictures")
 
@@ -54,7 +55,7 @@ def own_times(calls):
 def split(r):
     """The time between forwards of one clip, by where it lies. None when the row lacks the times."""
     calls, fs, st = get(r, "setup_calls") or [], get(r, "forward_start_t") or [], get(r, "step_t") or []
-    d = sorted((c for c in calls if c[0] == "_denoise"), key=lambda c: c[1])
+    d = sorted((c for c in calls if c[0] == "_denoise" and c[2] > 0.01), key=lambda c: c[1])  # a pass with no forward left is an empty call
     if len(d) != 2 or len(fs) != 4 or len(st) != 4:
         return None
     up = (r.get("stages") or {}).get("upscale_s") or 0.0
@@ -97,7 +98,9 @@ def main():
         r["_split"] = split(r)
         pk = [x[0] if isinstance(x, list) else x for x in (get(r, "packed") or [])]
         clk = [(get(r, k) or [None])[0] for k in ("aiclk", "aiclk_end")]
-        r["_capped"] = any(c is not None and c < CLOCK for c in clk)
+        # capped: a chip under 1350 MHz before the clip, or at or under the 1200 MHz cap after it. The lowest chip
+        # reads 1231-1343 MHz right after a clip's decode (the chips' own throttle under load), which is no cap.
+        r["_capped"] = (clk[0] is not None and clk[0] < CLOCK) or (clk[1] is not None and clk[1] <= CAP)
         b = (r.get("stages") or {}).get("between_forwards_s")
         sp = r["_split"][0] if r["_split"] else {}
         print(f"{r['proc']:5} {n[r['proc']]:2} {r.get('token') or r['clip']:32} {r['_kind']:30} N {'/'.join(map(str, pk)):12}"

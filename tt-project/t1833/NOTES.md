@@ -141,3 +141,12 @@ one repeat with a new label later tonight.
   within the spread.
 - Next (when `ttp detach --check tt-project/state/runs/7217/t1833send3.rc` passes): as in the 21:44 PST section:
   read.txt, clock and load per row, compile counts 0, the rule, ROWS note, README in the out folder, hand-off.
+
+## Result (run of 22:17 PST 12-13)
+- Job 021 (t1833-nr2-060100) ran 22:09-22:16 PST, rc 0, 30 rows. The reader's first cut-off (any chip under 1350 MHz,
+  start or end) left 29 rows out: the end read catches the chips' throttle under load (1231-1343), not the 1200 cap.
+  Fixed: capped = start under 1350 or end at or under 1200. Also an empty third `_denoise` call broke the set-up split.
+- Rule applied: steady 0.511 (spread 0.024) | voice swapped 0.559 | pictures swapped 0.571 | new pictures 0.572 |
+  all changed +0.057 -> not confirmed by the rule (bar 0.06); the rise is real but 0.06 s, and it follows the packed
+  row count (prompt or voice length), not the references: `_device_metadata` 0.017 + 0.051 s. README in out1833/.
+- Load 31-40 in the job; repeat at lower load not run (budget): follow-up `continue:`.
