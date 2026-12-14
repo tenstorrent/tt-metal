@@ -306,3 +306,59 @@ with the serving project's 'timed part done' note for yyz2-d35u02. At the wake:
 5. ex4 s45's R: decode (AUTHOR.md), three `calib` runs and `eps` for ex4-s45. `freeze` waits for all six; no `case` run
    and no A-R figure before it. No verdict of ours. Rows go to ltx-rt-mac only as `ttp note --reply <their note id>`.
 6. Dates moved again: a note starting `ROWS arm A protocol, times:` under 900 characters; `ttp obligation progress o937`.
+
+## State at 15:55 PST 12-14 (run 7543 hand-off; this section wins over the ones above)
+
+Wake reason: the 14:50 and 15:46 PST updates. Nothing was started, stopped or moved on any box in this run.
+
+Reads of 15:48-15:52 PST 12-14, all six author fp32 renders alive, none on the project host:
+
+| case | box, CPUs | state | rate |
+| --- | --- | --- | --- |
+| ex4 s45 | yyz2-c21u08, 8-31, 24 threads, pid 3430289 | 2 forwards saved; forward 3 block 44/50 at 15:31 | 182 s a block until 15:12, 285 s since |
+| ex4 s46 | yyz2-c21u08, 0,3-7, 6 threads, pid 2961147 | forward 1 block 24/50 at 15:44 | 298 s a block |
+| ex5 s45 | yyz2-c31u02, 14 threads | 1 forward saved; forward 2 block 12/50 at 15:32 | 281 s a block |
+| ex5 s46 | yyz2-c31u02, 14 threads | 1 forward saved; forward 2 block 16/50 at 15:48 | 265 s a block |
+| ex2 s45r, s46r | yyz2-d30u08, 4-17 / 18-31, 14 threads each | forward 1 block 4/50 at 15:22 (2297 s) | 574+ s a block, paused in device jobs |
+
+- Cause of ex4 s45's slowdown: task 1917's `ref1917.py` (pid 3704104) runs on CPUs 40-63 of yyz2-c21u08 since about
+  15:14 PST, the second hardware threads of cores 8-31, by the coordinator's decision (15:46 PST update).
+- yyz2-c21u08: load 54, not rebooted; its broker holds the box for chip 0's recovery, which may end in a power cycle
+  (cost: up to one forward of each ex4 render; restart from the last saved forward).
+- yyz2-d35u02 at 15:50 PST: load 4.7, 64 CPUs, 136 GB free on /mnt/raid, our `stop` file in place, the serving
+  project's broker job 156 still running, no copy of task 1917's run there yet. No timed-part-done note relayed yet.
+
+Dates (PST), sent 15:53 PST as project note `ROWS arm A protocol, times:` (852 characters; an earlier copy of 919
+characters went out a minute before, same dates) and to ltx-rt-mac as reply c507e6d077814859 to its note ea34e6db1dfd6bb1:
+- ex4 s45: 00:15-04:30 12-15 (was 21:45-23:30 12-14). Early end if task 1917's run leaves the sibling threads after
+  its first forward, late end if it stays.
+- ex4 s46: 09:00-14:45 12-15 (it takes s45's cores, `CPUS=0,3-31 THREADS=28`, at its next forward boundary after s45 ends).
+- ex5 pair: 10:00-11:30 12-15.
+- ex2 pair and all six: 16:00-17:30 12-15 if the serving project's note comes by about 18:00 PST 12-14 (about 23.5 h
+  at 275 s a block, 14 threads each), one hour later per hour after; without yyz2-d35u02 01:00-06:00 12-16.
+- No R is finished: no D-R or A-R figure, no verdict.
+
+Changed in this run (project root, committed with tp-commit):
+- `probe1895.sh`: a dead render (`ttp detach --check` rc 4, e.g. after a reboot) now counts as ended and wakes the
+  task; the wait line names the new date. `retry_when`: `bash tt-project/t1895/probe1895.sh 1797337800` (04:30 PST 12-15).
+- `author/box-yyz2-d35u02.env`: ready for the ex2 pair (`MAXLOAD=45`, `ONE=0`, `FETCH=0`). Not on the box yet.
+
+Next wake, in this order:
+1. Status of all six first: `bash tt-project/t1895/author/stage1895a.sh status <host>` for yyz2-c21u08, yyz2-c31u02,
+   yyz2-d30u08. A dead one restarts from its last saved forward on its own box (never the project host).
+2. Only if the coordinator relayed the serving project's timed-part-done note for yyz2-d35u02: read its load and
+   the CPUs task 1917's copy is pinned to; `stage1895a.sh base yyz2-d35u02`; `stage1895a.sh seed yyz2-d35u02 ex2`;
+   tell the serving project (`ttp note --to sulphur`) which processes these are and that they pause on its word;
+   remove our `stop` file there; start
+   `ttp detach --remote yyz2-d35u02 --dir /mnt/raid/smarton/fasth3-t1895/detach ref-ex2-s45 -- env CPUS=<14 free cpus> THREADS=14 bash /mnt/raid/smarton/fasth3-t1895/bin/chain1895a.sh ex2 45`
+   and the same for seed 46 (at most 28 cores together); `ttp machines change add yyz2-d35u02 ...`; put the new
+   names in `probe1895.sh`'s LIST. Only once the new pair runs: end the two yyz2-d30u08 copies by their own stop
+   (the `stop` file there, at a forward boundary; never by name or pattern). A saved forward there is copied over first.
+3. ex4 s45 ended: decode R (AUTHOR.md), three `calib` runs and `eps` for ex4-s45. Put the `stop` file on yyz2-c21u08
+   so ex4 s46 leaves at its next forward boundary, then restart it with `CPUS=0,3-31 THREADS=28`. If yyz2-d35u02 is
+   still closed then: the ex2 pair starts on yyz2-c21u08 CPUs 8-19 and 20-31 and ex4 s46 keeps its 6 cores.
+4. yyz2-c31u02's cores after the ex5 pair: nothing new there before Quad's free note (passed by the coordinator).
+5. `freeze` waits for all six; then the `case` runs and `ROWS a-fl acceptance author:` to ltx-rt-mac by `--reply`.
+   No verdict of ours.
+6. A date moves: a new `ROWS arm A protocol, times:` note under 900 characters (check with `wc -m`) and the same
+   to ltx-rt-mac; `ttp obligation progress o937` at least every 2 h.

@@ -359,3 +359,18 @@ Both showed the recipe line at 14:30:32 PST and were in state T from 14:30:41 PS
 356 (task 1891), seen in `/mnt/raid/smarton/fasth3-d30u08/quiet/pause.log`. That is the kit working, not a fault.
 The old run's log lines stay in each `run.log` above the new start. `probe1895.sh` now lists the two new detach names.
 yyz2-d26u08 was not used: load 42, its cores held by the renders of tasks 1841 and 1870.
+
+## 12. Run 7543 (2026-12-14, times PST): reads of 15:50, ex4 s45 slowed by task 1917's run, yyz2-d35u02 prepared
+
+- All six renders alive at 15:48-15:52 (table in ../NOTES.md, "State at 15:55 PST"). Nothing started, stopped or moved.
+- yyz2-c21u08: CPU n and n+32 are the two threads of one core. Task 1917's `ref1917.py` (pid 3704104) is pinned to
+  CPUs 40-63 since about 15:14, so ex4 s45 on CPUs 8-31 went from 182 to 285 s a block. ex4 s46 (CPUs 0,3-7) is not
+  touched by it (298 s a block as before).
+- New dates: ex4 s45 00:15-04:30 12-15; ex4 s46 09:00-14:45 12-15; ex5 pair 10:00-11:30 12-15; ex2 pair and all six
+  16:00-17:30 12-15 with yyz2-d35u02 from about 18:00 12-14, else 01:00-06:00 12-16.
+- yyz2-d35u02 for the ex2 pair (coordinator, 14:50 and 15:46): only after the serving project's timed-part-done
+  note; at most 28 cores; `box-yyz2-d35u02.env` now has `MAXLOAD=45 ONE=0 FETCH=0` (with `ONE=0` a start is refused
+  only when a render of ours is pinned to one of its `CPUS`). The box holds ex4 files only: `stage1895a.sh base` and
+  `seed yyz2-d35u02 ex2` come first (text state 56 MB, under the 200 MB copy limit). Our `stop` file there stays
+  until then.
+- `../probe1895.sh`: rc 4 of `ttp detach --check` (failed or gone) wakes the task as well as rc 0.
