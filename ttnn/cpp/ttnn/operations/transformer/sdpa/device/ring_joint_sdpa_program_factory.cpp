@@ -3462,26 +3462,38 @@ tt::tt_metal::ProgramDescriptor build_ring_joint_sdpa_program_descriptor(
                                    bf16_all && !dst_full_sync_en && !math_approx_mode && sq >= 4 && sq % 2 == 0;
             if (supported) {
                 compute_kernel.kernel_source = "tt_metal/tt-llk/llk2/kernels/ring_joint_sdpa.cpp";
-                // The 2.0 kernel's own buffers (spec experiment B2): P of a group of two Q rows, and m of two groups.
-                // S (two groups) lives in cb_qk_im and alpha (two groups) in cb_exp_max_diff, both large enough.
-                compute_kernel.named_compile_time_args.emplace_back(
-                    "llk2_cb_p", allocate_tile_cb(2 * sk, qk_im_tile_size, qk_im_df));
-                compute_kernel.named_compile_time_args.emplace_back(
-                    "llk2_cb_m", allocate_tile_cb(4, stats_tile_size, stats_df));
-                // 1 / rowsum of a group (two tiles), for the group-wise normalization.
-                compute_kernel.named_compile_time_args.emplace_back(
-                    "llk2_cb_inv", allocate_tile_cb(2, im_tile_size, im_df));
                 // Experiment switches: LLK2_SDPA_DEFINES=NAME[,NAME...] defines each NAME=1 for the 2.0 kernel.
+                bool gr4_requested = false;
                 if (const char* list = std::getenv("LLK2_SDPA_DEFINES")) {
                     std::string names(list);
                     for (size_t at = 0; at < names.size();) {
                         const size_t end = std::min(names.find(',', at), names.size());
                         if (end > at) {
-                            compute_kernel.defines.emplace_back(names.substr(at, end - at), "1");
+                            const std::string name = names.substr(at, end - at);
+                            if (name == "LLK2_SDPA_GR4") {
+                                gr4_requested = true;  // the group size below, not a define of its own
+                            } else {
+                                compute_kernel.defines.emplace_back(name, "1");
+                            }
                         }
                         at = end + 1;
                     }
                 }
+                // Q tile rows per group of the 2.0 pipeline: 4 when requested and the Q chunk holds two such groups
+                // in cb_qk_im / cb_exp_max_diff (Sq a multiple of 4, at least 8), else 2.
+                const uint32_t gr = (gr4_requested && sq % 4 == 0 && sq >= 8) ? 4u : 2u;
+                if (gr != 2) {
+                    compute_kernel.defines.emplace_back("LLK2_SDPA_GR", std::to_string(gr));
+                }
+                // The 2.0 kernel's own buffers (spec experiment B2): P of a group (GR rows), and m of two groups.
+                // S (two groups) lives in cb_qk_im and alpha (two groups) in cb_exp_max_diff, both large enough.
+                compute_kernel.named_compile_time_args.emplace_back(
+                    "llk2_cb_p", allocate_tile_cb(gr * sk, qk_im_tile_size, qk_im_df));
+                compute_kernel.named_compile_time_args.emplace_back(
+                    "llk2_cb_m", allocate_tile_cb(2 * gr, stats_tile_size, stats_df));
+                // 1 / rowsum of a group (GR tiles), for the group-wise normalization.
+                compute_kernel.named_compile_time_args.emplace_back(
+                    "llk2_cb_inv", allocate_tile_cb(gr, im_tile_size, im_df));
                 // Experiment switch: L's new part as P x a ones column on the FPU (the kernel's Sk ones tiles).
                 if (std::getenv("LLK2_SDPA_L_MATMUL") != nullptr) {
                     compute_kernel.defines.emplace_back("LLK2_SDPA_L_MATMUL", "1");

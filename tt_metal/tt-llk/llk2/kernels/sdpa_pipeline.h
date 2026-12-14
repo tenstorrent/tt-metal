@@ -65,7 +65,14 @@ using sdpa_cfg::vDHt;
 inline constexpr std::uint32_t dest_tiles = llk::kernel_settings.dest_fp32 ? 4 : 8;
 static_assert(!llk::kernel_settings.dest_fp32, "the SDPA pipeline: a 16-bit Dest");
 
-inline constexpr std::uint32_t GR = 2; // Q tile rows of a group
+// Q tile rows of a group: 2, or LLK2_SDPA_GR (the ring factory sets 4 for Q chunks of 8+ tiles in steps of 4; its
+// llk2_cb_p then holds GR rows of P, llk2_cb_m two groups of m). With GR x vDHt past a Dest section the normalization
+// runs row by row (norm_group off).
+#if defined(LLK2_SDPA_GR)
+inline constexpr std::uint32_t GR = LLK2_SDPA_GR;
+#else
+inline constexpr std::uint32_t GR = 2;
+#endif
 // L's new part as P times a column of ones on the FPU (one matmul beside U's) instead of the packer's tile sums:
 // the factory defines LLK2_SDPA_L_MATMUL and adds the ones buffer (llk2_cb_ones, Sk tiles).
 #if defined(LLK2_SDPA_L_MATMUL)
@@ -106,7 +113,7 @@ inline constexpr bool alpha_late = true;
 #if defined(LLK2_SDPA_NO_NORM_GROUP)
 inline constexpr bool norm_group = false;
 #else
-inline constexpr bool norm_group = true;
+inline constexpr bool norm_group = GR * vDHt <= dest_tiles;
 #endif
 static_assert(Sq % GR == 0 && Sq >= 2 * GR, "the SDPA pipeline: whole groups, two of them in cb_s and cb_alpha");
 inline constexpr std::uint32_t G = Sq / GR;
