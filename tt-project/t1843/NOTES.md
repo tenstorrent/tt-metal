@@ -188,3 +188,33 @@ authors' bf16 and fp32 blocks; (4) `cmpref1843.py ref-text-s42-fp32 ref-text-s42
   00:40 PST).
 - Next: read `cmp/f2-scal-dev-vs-abf16.txt` (update points 1-3), then the markers above in order; notes
   `ROWS flash authors bf16 vs fp32`, `ROWS flash drift per block, forward 1/2`, `FIRST flash drift`; result.json.
+
+## State at 23:31 PST 12-13 (run 7238, after the 5th compaction)
+
+Device arms, video velocity against the authors' fp32 (text seed 42, 6-step case; forward 2 = the authors' forward-1 output fed in):
+
+| arm (broker job) | forward 1 rel / PCC | forward 2 rel / PCC |
+|---|---|---|
+| default, HiFi2 (042) | 6.83 % / 0.99772 | 17.8 % / 0.98398 |
+| no AdaLN tables (043) | - | bit-identical to 042 |
+| HiFi4 compute configs (052, 1117 configs) | 4.785 % / 0.998893 | 15.79 % / 0.987338 |
+| the authors' prompt rows fed in (053; ours against theirs 1.163 %, fed 0.186 %) | 6.74 % / 0.997814 | 17.60 % / 0.984334 |
+| HiFi4 + no approximate math mode + the authors' prompt rows (055, `dev-hifi4x`) | sent 23:27 PST, not read yet |
+
+Task 1792's 4-step rows (`/home/smarton/fasth3/data/flash-authors-ref/rows/text4bf16f2.cmpref.txt`): the authors' bf16 against
+their fp32 is 2.9 % at forward 1 and 21.0 % at forward 2 (PCC 0.9996, 0.9777), forward-2 input 0.18 % off; ours 6.9 % and 38.9 %.
+
+Reading so far: step values and AdaLN tables are not the cause; the text-encoder input is not (6.83 -> 6.74 %); HiFi2 matmuls are
+a located part of the forward-1 excess (6.83 -> 4.79 %, the bf16 control is at about 2.9 %); forward 2 amplifies what forward 1
+leaves (the authors' own bf16 leaves their fp32 by about 21 % there). The rest of the forward-1 excess (4.79 against 2.9 %) is
+not located yet: arm 055 tests the approximate math mode; then bf16 latent + bf16 proj_in (0.47 % at proj_in against 0.00 %).
+
+Order 5677 (23:22 PST): device jobs go to yyz2-c21u08 or yyz2-d35u02 first; mine stay on yyz2-d30u08 for one reason: the tree,
+weights, the authors' reference states and the venv of this compare sit only there (a copy is far over 10 minutes). Acked.
+
+Box: the watcher (pid 2354453) writes `cmp/OK-<stage>`; the authors' bf16 run ends forward 2 about 23:58 PST, the fp32
+per-block run ends forward 1 about 23:42 PST and forward 2 about 00:45 PST. Box hours recorded for 042, 043, 052, 053.
+
+Next: read job 055; `cmp/f2-scal-dev-vs-abf16.txt`, `cmp/f2-in-dev-vs-abf16.txt`; the T tables as the markers appear; the
+ROWS and FIRST notes; copy rows to `/home/smarton/fasth3/data/flash-drift/`; result.json (`waiting` on `cmp/OK-f2afp32` or
+`OK-refend` if the run ends first).

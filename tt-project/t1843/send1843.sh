@@ -1,7 +1,7 @@
 #!/bin/bash
 # Task 1843: send one device job to tt-buddy's broker on yyz2-d30u08 (order 5651: no direct device job, no private lock).
 #   send1843.sh <f1|f2|both> [OUTNAME] [KEY=VALUE ...]     keys: T1843_ADALN, T1843_PRECOMP, T1843_SLOTS, T1843_MID, T1843_REDO,
-#   T1843_HIFI4=1 (every matmul config at HiFi4), T1843_FEED_PROMPT=1 (the authors' prompt rows in place of ours)
+#   T1843_HIFI4=1 (every compute config at HiFi4; with T1843_APPROX=0 also no approximate math mode), T1843_FEED_PROMPT=1 (the authors' prompt rows in place of ours)
 # Arms: dev-blocks (default tables), dev-notables (T1843_ADALN=0 T1843_PRECOMP=0: every block projects its AdaLN on the device).
 # The job script ends 0 for its own stop codes (the broker resets the mesh after any other code); the true code is in
 # <OUTNAME>/job.rc on the box. Prints "SENT <broker job id> <OUTNAME>"; exit 75 when a check says not now.
@@ -13,7 +13,7 @@ case $MODE in f1 | f2 | both) ;; *) echo "send1843.sh <f1|f2|both> [OUTNAME] [KE
 case $OUTNAME in dev-*) ;; *) echo "OUTNAME must start with dev-"; exit 2 ;; esac
 KEYS="T1843_OUTNAME=$OUTNAME"
 for kv in "$@"; do
-  case $kv in T1843_ADALN=[01] | T1843_PRECOMP=[01] | T1843_REDO=1 | T1843_HIFI4=1 | T1843_FEED_PROMPT=1 | T1843_SLOTS=[0-9,]* | T1843_MID=[0-9a-z,]*) KEYS="$KEYS $kv" ;;
+  case $kv in T1843_ADALN=[01] | T1843_PRECOMP=[01] | T1843_REDO=1 | T1843_HIFI4=1 | T1843_APPROX=0 | T1843_FEED_PROMPT=1 | T1843_SLOTS=[0-9,]* | T1843_MID=[0-9a-z,]*) KEYS="$KEYS $kv" ;;
     *) echo "key not known: $kv"; exit 2 ;; esac
 done
 timeout 40 ttp occupancy $BOX --step test > /dev/null 2>&1 || { echo "occupancy says stay off"; exit 75; }

@@ -63,6 +63,8 @@ if os.environ.get("T1843_HIFI4") == "1":  # arm: every compute config the models
     def _ckc(*args, **kw):
         if len(args) <= 1:
             kw["math_fidelity"] = ttnn.MathFidelity.HiFi4
+            if os.environ.get("T1843_APPROX") == "0":  # and no approximate math mode
+                kw["math_approx_mode"] = False
             HIFI4["calls"] += 1
         return _ckc0(*args, **kw)
 
@@ -89,7 +91,7 @@ ABSENT_KEYS = ("H3_SOL_DENSE_JOB", "H3_SOL_SPARSE_STEPS_JOB", "H3_SOL_SPARSE_STE
                "MINIMAX_H3_SAMPLER", "MINIMAX_H3_AGMM_MODE", "H3_TRANSFORMER_FILE")
 ZERO_KEYS = ("MINIMAX_H3_STEP_CACHE", "MINIMAX_H3_LOWRES_STEPS")  # "0" (off) or unset
 RECORD_KEYS = ("MINIMAX_H3_AGMM_TABLE_FLOOR", "MINIMAX_H3_DYNAMIC_LENGTH", "LTX_TRACED", "TT_VISIBLE_DEVICES",
-               "MINIMAX_H3_ADALN_PRECOMPUTE", "T1843_PRECOMP", "T1843_HIFI4", "T1843_FEED_PROMPT", "T1843_PROMPT_ROWS",
+               "MINIMAX_H3_ADALN_PRECOMPUTE", "T1843_PRECOMP", "T1843_HIFI4", "T1843_APPROX", "T1843_FEED_PROMPT", "T1843_PROMPT_ROWS",
                "MINIMAX_H3_SDPA_MM_FIDELITY", "MINIMAX_H3_QKV_MM_FIDELITY", "MINIMAX_H3_FF_UP_MM_FIDELITY")
 
 if MODE not in ("f1", "f2", "both"):
