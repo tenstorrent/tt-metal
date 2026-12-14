@@ -607,7 +607,7 @@ std::vector<std::pair<ReduceScatterPlan::Operation, uint32_t>> ReduceScatterPlan
     std::vector<uint32_t> pending;
     // With four ranks each half sends two independent blocks and relays one. Start both
     // sends before waiting for the relay, then overlap its transfer with the last local
-    // pass. Leave schedules that defer relays into the next chunk alone.
+    // pass. Earlier chunks can relay after the next chunk starts.
     const bool relay_before_last_pass = overlap_ring_relay();
     // (Pass must stay the first op: router_out_deferred relies on hall and lat being the only regions ro may overlay
     // that are written before the first down W round)
@@ -677,18 +677,25 @@ std::vector<std::pair<ReduceScatterPlan::Operation, uint32_t>> ReduceScatterPlan
 std::vector<bool> ReduceScatterPlan::deferred_relays(uint32_t position, uint32_t core_x, uint32_t core_y) const {
     const auto core_operations = operations(position, core_x, core_y);
     std::vector<bool> out(core_operations.size(), false);
-    if (!defer_relay_finishes) {
+    const bool ring_relay = overlap_ring_relay();
+    if (!defer_relay_finishes && !ring_relay) {
         return out;
     }
     const uint32_t half_index = half(core_index(core_x, core_y));
     const auto& chip_entries = entries(position, half_index);
-    // (the trailing finishes' relays: their hand-offs are the core's last)
+    // On the four-rank ring the only relay is the last handoff, just before the
+    // last local pass. Its input comes from an independent send, so no peer
+    // needs a deferred relay to start the next chunk. Both HOLD blocks are
+    // already live at this point. Other plans defer only trailing finishes.
     for (size_t i = core_operations.size(); i-- > 0;) {
-        if (core_operations[i].first != Operation::Final) {
+        const auto [operation, entry] = core_operations[i];
+        if (ring_relay && operation == Operation::Pass) {
+            continue;
+        }
+        if (operation != Operation::Final) {
             break;
         }
-        out[i] = role(position, chip_entries[core_operations[i].second], half_index).direction !=
-                 ReduceScatterDirection::Final;
+        out[i] = role(position, chip_entries[entry], half_index).direction != ReduceScatterDirection::Final;
     }
     return out;
 }

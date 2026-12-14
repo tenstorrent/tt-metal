@@ -366,10 +366,12 @@ void process_row_block(const SharedExpertComputeArgs& args, uint32_t& output_til
     // Output finishes deferred: with several row chunks, a chunk's output entries finish (their held partial + the
     // arrivals, written to y) after the next chunk's gate / up, so the reduce-scatter's last hop runs under it and not
     // ahead of every row's next chunk (GLM-5.3 10k on the 4x4 carve: -27 us). Their syncs and arrival zones pop then.
-    // Deferred relay finishes (ReduceScatterPlan::defer_relay_finishes) go with them.
+    // Wide passes defer their trailing relays with the outputs. With DEST
+    // accumulation the four-rank ring can finish its one relay much earlier.
     constexpr bool defer_output_finishes = row_chunks > 1;
     uint32_t deferred_finishes[reduce_scatter_entries > 0 ? reduce_scatter_entries : 1];
     uint32_t num_deferred_finishes = 0, deferred_passes = 0;
+    uint32_t deferred_ring_relay = reduce_scatter_entries;
     // entry `index`'s finish: its held partial + the arrival(s), after passes_done down passes
     auto finish_entry = [&](uint32_t index, uint32_t passes_done) {
         const ReduceScatterEntry entry = args.entry(index);
@@ -481,6 +483,15 @@ void process_row_block(const SharedExpertComputeArgs& args, uint32_t& output_til
             PendingPass pending = {};
             uint32_t h_column_offset = 0, latent_column_offset = 0;
             for (uint32_t shard = 0; shard < k_shards; ++shard) {
+                // The first shard has spilled all partials. Use the free DEST
+                // to relay the previous chunk before starting the next shard.
+                if constexpr (gate_up_holds_dest && defer_output_finishes) {
+                    if (shard == 1 && deferred_ring_relay != reduce_scatter_entries) {
+                        finish_entry(deferred_ring_relay, deferred_passes);
+                        deferred_ring_relay = reduce_scatter_entries;
+                        reconfig_data_format(cb_w, cb_x);
+                    }
+                }
                 uint32_t partial_offset = 0;
                 for (uint32_t pass = 0; pass < gate_up_passes; ++pass) {
                     const uint32_t pass_width = args.gate_up_pass_width(pass);
@@ -801,12 +812,16 @@ void process_row_block(const SharedExpertComputeArgs& args, uint32_t& output_til
                     }
                     UNPACK((get_local_cb_interface(dispatch_prep_unit_cb).fifo_rd_ptr = unit_cb_read_pointer));
                 } else {  // (OperationKind::Finish) entry `index`: its held partial + the arrival(s)
-                    // (an output entry or a deferred relay, but the last chunk's: after the next gate / up)
-                    if (defer_output_finishes && chunk + 1 < live_chunks &&
-                        ((args.entry(index).mode & 4) ||
-                         moe_head_reduce_scatter_words::kOperationDeferred.get(operation))) {
-                        deferred_finishes[num_deferred_finishes++] = index;
-                        continue;
+                    if (defer_output_finishes && chunk + 1 < live_chunks) {
+                        const bool relay = moe_head_reduce_scatter_words::kOperationDeferred.get(operation);
+                        if (gate_up_holds_dest && relay) {
+                            deferred_ring_relay = index;
+                            continue;
+                        }
+                        if (relay || (args.entry_mode(index) & 4)) {
+                            deferred_finishes[num_deferred_finishes++] = index;
+                            continue;
+                        }
                     }
                     finish_entry(index, down_passes_done);
                 }

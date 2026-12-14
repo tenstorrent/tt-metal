@@ -11,7 +11,7 @@
 //  - x steps along the row into CB 0 (kernel_lib multicasts x0 / x1), a gathered shard once XREADY (x_gather_watcher)
 //    says it landed; h along the row into every row core's h-all slot (multicast h, CB 3)
 //  - hand-offs to the port cores (+1 on their mailbox words): the latent block packed (latent_cb), each reduce-scatter
-//    sub-block done (reduce_scatter_final_counter_cb; deferred relays' during the next h exchange); publishes
+//    sub-block done (reduce_scatter_final_counter_cb; deferred relays during the next X or H exchange); publishes
 //    the live row chunks to its NCRISC and compute
 // Note: row multicasts on NoC 0, column multicasts (shared_expert_column_dataflow) on NoC 1: same-NoC row and column
 //  multicasts stall each other
@@ -37,6 +37,7 @@ constexpr uint32_t steps_per_shard = get_named_compile_time_arg_val(names::kKSte
 constexpr uint32_t shards = get_named_compile_time_arg_val(names::kKShards);
 constexpr uint32_t x_steps_cached = get_named_compile_time_arg_val(names::kXStepsCached);
 constexpr uint32_t gate_up_k_steps = get_named_compile_time_arg_val(names::kGateUpKSteps);
+constexpr bool gate_up_holds_dest = get_named_compile_time_arg_val(names::kGateUpHoldsDest) != 0;
 constexpr uint32_t gate_up_passes = get_named_compile_time_arg_val(names::kGateUpPasses);
 constexpr uint32_t row_chunks = get_named_compile_time_arg_val(names::kRowChunks);
 // (the x families: family 0 / 1 - the even / odd K step positions - each spread over its subset of the row's columns)
@@ -434,6 +435,13 @@ void process_row_block(const RowDataflowArgs& args, uint32_t block, uint32_t& ch
             for (uint32_t shard = 0; shard < shards; ++shard) {
                 bool need_ready = false;
                 for (uint32_t pass = 0; pass < gate_up_passes; ++pass) {
+                    // Poll while feeding the second shard. The H exchange
+                    // drains any handoff that is still pending.
+                    if constexpr (gate_up_holds_dest && row_chunks > 1) {
+                        if (shard == 1) {
+                            send_deferred_handoffs(args, deferred_next, deferred_end, false);
+                        }
+                    }
                     for (uint32_t step = 0; step < steps_per_shard; ++step) {
                         // (position; its family position % 2 = step % 2: a block's rounds are even)
                         const uint32_t position = shard * steps_per_shard + step;

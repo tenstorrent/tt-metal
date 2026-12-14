@@ -137,8 +137,8 @@ public:
         chunk_row_tiles, num_cores;
     int scatter;
     bool compact_reduce_scatter_zones;
-    // a chunk's relay finishes after the next chunk's gate / up, so they don't stall it in lockstep; not with a gate /
-    // up that holds DEST, which is long (Kimi-K3: the deferred relays would delay the reduce-scatter)
+    // Defer trailing relays through the next gate/up. With DEST accumulation
+    // the four-rank ring instead finishes its relay after the first local shard.
     bool defer_relay_finishes;
     ReduceScatterKind kind;
     ReduceScatterTransport transport;
