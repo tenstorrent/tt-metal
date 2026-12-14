@@ -110,3 +110,14 @@ Next step, exactly:
 - Next: ponytail lane (opus) on `tmp/land.diff`; when the rc file exists read `out/ab/read.txt`; stop rule (saved under
   0.03 s on changed clips, or a byte difference: no push); else note to ltx-rt-mac, then `ttp push --detach` from the
   land branch (switch only after the sender ended), serve line, note to sulphur, gap row, clean-up, result.json.
+
+## 00:01 PST 12-14: hand-off `waiting` on broker job 066
+
+- Broker job 066 on yyz2-d30u08 (tag t1856-ab-075512) was sent 23:55:13 PST and is queued third: behind job 059 (task
+  1842, running), 062 (Quad's t15904) and 065 (task 1857), each up to 10 minutes. Expected start about 00:20 PST, end
+  about 00:28 PST; the sender then pulls the rows and writes `/home/smarton/fasth3/data/t1856/out/ab/read.txt`.
+- Done since the last block: ponytail lane (opus, fresh context): pass, no findings (`runs/7242/ponytail.json`);
+  `ttp checks` on bd5ff4ccf50e: 4 checks passed; `ttp slop`: duplicate name `_rope_tables` (gemma4 demo, unrelated).
+- Next run: read `tt-project/t1856/drafts.md` (note texts, landing steps), then `tail -5` of the sender log and
+  `read.txt`. Stop rule first. A failed job: last 20 log lines + first error line from `out/ab/log/<tag>/`.
+- `tmp/land` (detached worktree of the land commit) still exists: remove it before the switch to the land branch.
