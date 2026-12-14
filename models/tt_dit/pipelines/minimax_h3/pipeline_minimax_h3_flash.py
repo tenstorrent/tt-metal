@@ -30,7 +30,9 @@ FLASH_PATH_ENV = "MINIMAX_H3_FLASH_PATH"
 # TABLE_FLOOR_FLAG=0 turns them all off.
 # 77824 serves the 10 s first + last request at 1344x768, 113664 the 15 s one. 79872 is the same 10 s request with a
 # prompt too long for 77824 (a host's ladder has the rung, 2048 rows apart, and Flash's own gets it): 26 tiles a core.
-FLASH_TABLE_FLOOR_RUNGS = {("t2va", 4, 8): (77824, 79872, 113664)}
+# A reference job (ref2va) packs its 10 s request with a start and a last picture there too, with a voice (78025
+# tokens) or a picture sheet (79700): it reads the floor at that rung.
+FLASH_TABLE_FLOOR_RUNGS = {("t2va", 4, 8): (77824, 79872, 113664), ("ref2va", 4, 8): (79872,)}
 # The floor rungs a first + last request does not take, by its canvas in pixels (height, width): it packs to the next
 # rung it has. At 768x1344 the 10 s clip repainted its background under 77824 where 82688 held it; the 15 s
 # clip there keeps 113664. FLOOR_EVERY_CANVAS_FLAG=1 takes this table away.
@@ -59,7 +61,7 @@ FLASH_TABLE_CANVAS = (672, 1536)
 # The floor rungs read with their floor on `FLASH_BALANCED_CANVAS` alone, gated as those pins are: 79872 has picture
 # rows at 1344x768 only, and 768x1344 repainted its background under the floor at 77824. Any other canvas keeps the
 # rung and reads the table without its floor.
-FLASH_FLOOR_ONE_CANVAS_RUNGS = {("t2va", 4, 8): (79872,)}
+FLASH_FLOOR_ONE_CANVAS_RUNGS = {("t2va", 4, 8): (79872,), ("ref2va", 4, 8): (79872,)}
 TABLE_FLOOR_FLAG = "MINIMAX_H3_AGMM_TABLE_FLOOR"
 # The text rungs, by the same key, where SDPA_LOFI_FORWARDS_FLAG takes effect, on the canvas below (pixels, height by
 # width) and with FLASH_DEFAULT_FORWARDS forwards: the 10 s text clip at 1344x768, the one request it was rendered on.
@@ -345,11 +347,13 @@ class MiniMaxH3FlashPipeline(MiniMaxH3Pipeline):
         self, keyframe_anchors: Sequence[str], seq_len: int, canvas: tuple[int, int] | None = None
     ) -> tuple[int, ...]:
         """The served rungs and, under the top one, the rungs of this request's kind alone: the table-floor rungs for
-        first + last, the text rungs for a request without a keyframe that packs to their shortest length or more.
+        first + last and for a reference job, whose pictures are references and not keyframes, the text rungs for a
+        request without a keyframe that packs to their shortest length or more.
         Each was measured on clips of its kind only, so any other request keeps the rung it had, and so does a
         first + last one on a latent `canvas` (height, width) that `FLASH_NO_FLOOR_RUNGS` names."""
         floor, text = self._table_floor_rungs(), _own_rungs(self, FLASH_TEXT_RUNGS)
-        own = floor if {"first", "last"} <= set(keyframe_anchors) else () if keyframe_anchors else text
+        reads_floor = self.task == "ref2va" or {"first", "last"} <= set(keyframe_anchors)
+        own = floor if reads_floor else () if keyframe_anchors else text
         if canvas is not None and os.environ.get(FLOOR_EVERY_CANVAS_FLAG) != "1":
             no_floor = FLASH_NO_FLOOR_RUNGS.get(self._pixels(canvas), ())
             own = tuple(rung for rung in own if rung not in no_floor)
