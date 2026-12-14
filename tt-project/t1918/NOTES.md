@@ -81,3 +81,23 @@ fetched in `/home/smarton/fasth3/data/t1918/out/sc-f6-4/`. Reader test: `/home/s
 - `chainlib.sh`'s `chain_job` is not used: send.sh's own `.job` / `.rec` files do the adoption.
 - The driver was not run on the box before the send (no device-free dry run); imports were checked against the
   tree at c1386094baad with `git grep` only.
+
+## State at 14:12 PST 12-14 (this section wins over the plan above where they differ)
+
+- The serving project answered (its note a2459e60c403ebbc, passed by the coordinator at 13:58 PST): 6 dense forwards, no
+  low-res first stage, worker keys H3_SOL_ATTN=0 MINIMAX_H3_LOWRES_STEPS=0 MINIMAX_H3_AUDIO_T_SHARD=0
+  MINIMAX_H3_DYNAMIC_LENGTH=0 (the job script's own set already), per-job key MINIMAX_H3_PROMPT_KEYFRAMES=1 (also the
+  tree's default, policy.py:227,312). Its packed lines: start + 6 s voice 76168 -> 76800, 9600 rows a device, 1008
+  condition rows (cuts, seeds 42 and 43); start + picture reference, no voice 78053 -> 79872, 9984, 2016 (clean).
+- So `arms.env` is now `FWDS="6"`, `EXTRA="MINIMAX_H3_PROMPT_KEYFRAMES=1"`: one job, three clips, tag `sc-f6-x483329`
+  (clips in `out/sc-f6-x483329/`, job id in `broker/sc-f6-x483329.job`, grids `grid-sc-f6-x483329-<clip>-f6.png`). No 4-forward clips.
+- The first chain (tag sc-f6-4) was stopped by me at 14:09 PST before it sent anything (it was still waiting on task
+  1916's jobs 336 and 340); the chain was launched again with the new arms under the same detach name.
+- 14:07-14:12 PST: the ssh route to yyz2-d30u08 was down (loopback forward refused, rc 255). The chain treats rc 255 as
+  "not yet" and keeps reading once a minute, up to 6 h. Not ours to repair.
+- Device set: the tree's test mesh row (GALAXY_MESHES[0], 4x8 ring), as task 1808 ran it; not serving's worker set.
+  Say so in the rows.
+- Rows go to three threads: ltx-rt-mac (`ttp note --reply e507442db34a726d`), the serving project
+  (`--reply 3c9a6a880bf53886` and `--reply a2459e60c403ebbc`), each under 900 characters, ending `[Authored by AI]`.
+  Put each clip's packed line beside serving's: clip 1 expected 76800 / 1008 condition rows; clip 2 shows whether the
+  plain picture reference gives 2016 condition rows and bucket 79872.
