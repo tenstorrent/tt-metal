@@ -1156,7 +1156,9 @@ class TtIndexerBase:
         # cluster_axis=None is what selects it; the op resolves the snake across both mesh axes.
         k_local = index_kv_cache
         score_layers = self._index_cache_layers
-        if k_local.dtype == ttnn.bfloat4_b or os.getenv("GLM53_COMPARE") == "layout":
+        if k_local.dtype == ttnn.bfloat4_b or (
+            os.getenv("GLM53_COMPARE") and k_local.memory_config() == ttnn.DRAM_MEMORY_CONFIG
+        ):
             # Comparison only. Widen one compacted layer for the BFP8 ring and keep
             # the original score fidelity. Runtime slot selection needs a different path.
             assert metadata is None and self._use_fused_stem

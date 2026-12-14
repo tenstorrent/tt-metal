@@ -1711,28 +1711,37 @@ def test_glm_prefill_transformer_chunked(
     use_trace,
 ):
     topology = per_axis_topology(device_params["fabric_config"])
-    run_chunked_transformer_updated(
-        variant,
-        config_only,
-        mesh_device,
-        weight_cache_path,
-        num_layers,
-        n_chunks,
-        GateComputeMode.DEVICE_FP32,
-        num_links,
-        topology,
-        1,  # num_iters: accuracy, not timing
-        routing_use_l1_small_for_semaphores=True,
-        preload_isl=preload_isl,
-        check_pcc=True,
-        check_layer_pcc=not use_trace,  # per-layer PCC needs a host readback, impossible under capture
-        use_trace=use_trace,
-        kv_pcc_threshold=KV_CACHE_PCC_THRESHOLD_SCALED_FP8,
-        seq_cache=SEQ_CACHE,  # golden-trace length; changing it moves the indexer's key width
-        kv_cache_format=GLM_KV_CACHE_FORMAT,
-        sp_axis=sp_axis,
-        compare=os.getenv("GLM53_COMPARE"),
-    )
+    selection = os.getenv("GLM53_COMPARE")
+    arms = selection.split(",") if selection else [None]
+    for arm in arms:
+        # Multiple comparison arms can reuse immutable weights. The runner always
+        # allocates fresh, zero-filled KVPE and index buffers before chunk zero.
+        if arm and os.getenv("TT_DEVICE_PRIORITY_DIR"):
+            pending = list(Path(os.environ["TT_DEVICE_PRIORITY_DIR"]).glob("P[01]*"))
+            if pending:
+                pytest.skip(f"Yielding before {arm} to {pending}")
+        run_chunked_transformer_updated(
+            variant,
+            config_only,
+            mesh_device,
+            weight_cache_path,
+            num_layers,
+            n_chunks,
+            GateComputeMode.DEVICE_FP32,
+            num_links,
+            topology,
+            1,  # num_iters: accuracy, not timing
+            routing_use_l1_small_for_semaphores=True,
+            preload_isl=preload_isl,
+            check_pcc=True,
+            check_layer_pcc=not use_trace,  # per-layer PCC needs a host readback, impossible under capture
+            use_trace=use_trace,
+            kv_pcc_threshold=KV_CACHE_PCC_THRESHOLD_SCALED_FP8,
+            seq_cache=SEQ_CACHE,  # golden-trace length; changing it moves the indexer's key width
+            kv_cache_format=GLM_KV_CACHE_FORMAT,
+            sp_axis=sp_axis,
+            compare=arm,
+        )
 
 
 def _llama4_scale_buffer(transformer, chunk_size_global):
@@ -2069,12 +2078,13 @@ def run_chunked_transformer_updated(
         token_ids_full = torch.arange(total_len, dtype=torch.int64) % vocab_size
         logger.info(f"no-PCC: trace not found ({trace_dir}); using synthetic token ids")
 
+    final_only = compare is not None and num_layers in (1, GLM53Config.NUM_LAYERS)
     if compare is not None:
-        assert compare in ("baseline", "layout", "bfp4")
+        assert compare in ("baseline", "repeat", "layout", "bfp4")
         assert check_pcc and check_layer_pcc and not use_trace and not preload_isl
         assert num_iters == 1 and trace_native_len >= total_len
         assert tuple(mesh_shape) == (8, 4) and sp_axis == 0 and tp_shard_kv
-        output_dir = Path(os.environ["GLM53_DUMP"])
+        output_dir = Path(os.environ["GLM53_DUMP"]) / compare
         output_dir.mkdir(parents=True, exist_ok=False)
         torch.save(token_ids_full, output_dir / "tokens.pt")
         logger.info(f"GLM53_COMPARE={compare} output={output_dir}")
@@ -2484,6 +2494,15 @@ def run_chunked_transformer_updated(
             # real) so actual_end is kv_actual + chunk_size; forward uses self.indexed_rope. The return is the
             # intermediates dict, or None when none were requested -- no first_token: the transformer has
             # no norm / LM-head / sampling tail.
+            # L78 (also checked by L1): collect every cache, but only the final block's hidden states.
+            # Avoid synchronizing and transferring all 858 intermediate activations.
+            tapped = {}
+
+            def save_final(layer_idx, hidden):
+                if layer_idx == num_layers - 1:
+                    ttnn.synchronize_device(mesh_device)
+                    tapped[f"layer_{layer_idx}"] = transformer._to_host(hidden)
+
             reset_fused_ring_host_timing()
             layer_outputs = transformer.forward(
                 tt_tokens,
@@ -2492,10 +2511,14 @@ def run_chunked_transformer_updated(
                 actual_start=kv_actual,
                 actual_end=kv_actual + chunk_size,
                 cache_user_id=0,
-                return_intermediates=check_layer_pcc or (capture is not None and it == 0),
+                return_intermediates=(check_layer_pcc and not final_only) or (capture is not None and it == 0),
+                on_layer_hidden=save_final if final_only else None,
                 index_kv_cache=tt_index_kv_cache,
             )
             ttnn.synchronize_device(mesh_device)
+            if final_only:
+                assert set(tapped) == {f"layer_{num_layers - 1}"}
+                layer_outputs = tapped
             if capture and it == 0:
                 capture.record(c * chunk_size, chunk_local_pos[c], layer_outputs)
             if check_layer_pcc:
@@ -2709,6 +2732,9 @@ def run_chunked_transformer_updated(
                 _load_layer_rows,
             )
         expected_compared = num_layers if compare else max(num_layers - 1, 0)
+        if final_only:
+            expected_compared = 1
+            logger.info("GLM53 comparison checks final hidden PCC and every cache, skipping intermediate hidden PCC")
         assert len(layer_min_pcc) == expected_compared, (
             f"check_layer_pcc=True compared {len(layer_min_pcc)} layers but expected {expected_compared} "
             f"(num_layers={num_layers} minus the kv_only last layer) -- an intermediate layer's output is "
