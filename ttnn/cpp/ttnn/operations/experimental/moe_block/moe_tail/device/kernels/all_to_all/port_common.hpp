@@ -18,7 +18,7 @@
 constexpr uint32_t pages_per_run = get_named_compile_time_arg_val(moe_tail_named_args::kPagesPerRun);
 constexpr uint32_t num_dram_banks = get_named_compile_time_arg_val(moe_tail_named_args::kNumDramBanks);
 constexpr uint32_t num_links = get_named_compile_time_arg_val(moe_tail_named_args::kTailLinks);
-constexpr uint32_t header_pages = 1;
+constexpr uint32_t header_pages = moe_tail_all_to_all::kHeaderPages;
 constexpr uint32_t packet_pages = pages_per_run + header_pages;
 constexpr bool skip_padding = get_named_compile_time_arg_val(moe_tail_named_args::kSkipPadding) != 0;
 // the output's and the staging CB's pages: bfloat16 tiles

@@ -48,7 +48,7 @@ struct RowWriter {
     const uint32_t weight_start = get_write_ptr(CB_UP_WEIGHTS);
     const uint32_t displaced = finish_workers ? moe_block_args::arg(watched + max_steps + 2) : 0;
     const uint32_t wpart = finish_workers ? moe_block_args::arg(watched + max_steps + 3) : 0;
-    bool relay = wpart > 0 && wpart < 5;
+    bool relay = wpart > 0 && wpart < num_pairs;
     uint32_t w_ranges_pushed = 0;  // (W' K ranges pushed to the compute: once a call - resident for every block)
     // Prefixes of the next window that have been tilized and multicast, respectively.
     uint32_t prefetched = 0, ahead = 0;
@@ -69,7 +69,8 @@ struct RowWriter {
     }
 
     FORCE_INLINE uint64_t folded_row(uint32_t address) const {
-        const uint32_t right = moe_block_args::arg(row_xs + 8), left = moe_block_args::arg(row_xs);
+        const uint32_t right = moe_block_args::arg(row_xs + transport::kEdgeCores - 1),
+                       left = moe_block_args::arg(row_xs);
         return get_noc_multicast_addr(right & 65535, right >> 16, left & 65535, left >> 16, address);
     }
 
@@ -101,7 +102,7 @@ struct RowWriter {
         for (uint32_t step = 0; share_tiles && step < own_steps; ++step) {
             const uint32_t row_tile = step_row_tile(step, pair);
             const uint32_t destination = base + step * max_share_tiles * tile_bytes;
-            const uint32_t rotation = split_input ? pair + share_k_first / 7 : my_column;
+            const uint32_t rotation = split_input ? pair + share_k_first / transport::kShareTiles : my_column;
             read_input_share(
                 rows,
                 destination,
@@ -192,7 +193,7 @@ struct RowWriter {
         const uint32_t destination = ring + ((global_step % ring_slots) * k_half_tiles + share_k_first) * tile_bytes;
         // The folded row has nine contiguous cores and two displaced peers.
         if (fold) {
-            constexpr uint32_t n = 9;
+            constexpr uint32_t n = transport::kEdgeCores;
             if (my_column < n) {
                 noc_async_write_multicast_loopback_src(
                     source, folded_row(destination), share_tiles * tile_bytes, n, /*linked=*/true);
@@ -203,12 +204,12 @@ struct RowWriter {
                     source, folded_row(destination), share_tiles * tile_bytes, n, /*linked=*/true);
                 noc_semaphore_set_multicast(word(STEP_SHARES, 0), folded_row(share_word(step, my_column) + offset), n);
             }
-            for (uint32_t c = 9; c < 11; ++c) {
+            for (uint32_t c = n; c < engine_columns; ++c) {
                 noc_async_write(source, peer(c, destination), share_tiles * tile_bytes);
             }
             // Both unicast ranges must arrive before either ready increment.
             noc_async_write_barrier();
-            for (uint32_t c = 9; c < 11; ++c) {
+            for (uint32_t c = n; c < engine_columns; ++c) {
                 noc_semaphore_inc(peer(c, share_word(step, my_column) + offset), 1);
             }
         } else {
@@ -248,14 +249,11 @@ struct RowWriter {
         {
             DeviceZoneScopedN("TL-AWAIT");
             constexpr uint32_t panels = panel_columns < engine_columns ? 2 : 1;
-            // Columns 5..7 need at most 41 K tiles to square their inputs.
-            // Six of the eight owners cover 42 tiles through column seven.
-            const bool third_quarter = moe_tail_transport::is_short_projection(transport_mask, row_blocks, max_steps) &&
-                                       my_column >= 5 && my_column <= 7;
+            const auto first = first_panel(my_column, panel_columns, k_half_tiles);
             uint32_t column = 0;
-            for (uint32_t panel = 1; panel <= panels; ++panel) {
-                const uint32_t until = panel == panels ? engine_columns : (third_quarter ? 8 : panel_columns);
-                const uint32_t panel_tiles = third_quarter ? (panel == 1 ? 42 : 14) : k_half_tiles / panels;
+            for (uint32_t panel = 0; panel < panels; ++panel) {
+                const uint32_t until = panel == 0 ? first.columns : engine_columns;
+                const uint32_t panel_tiles = panel == 0 ? first.tiles : k_half_tiles - first.tiles;
                 for (; column < until; ++column) {
                     if (transports(column)) {
                         wait(counter(share_word(step, column)), expected);

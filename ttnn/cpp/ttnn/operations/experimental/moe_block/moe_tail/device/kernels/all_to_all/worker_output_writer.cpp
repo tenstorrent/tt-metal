@@ -65,7 +65,7 @@ void kernel_main() {
     const uint32_t my_block_owner = first_column / block_tiles;  // (the TP position my columns' block goes to)
     PaddedRows padded_rows{};
     if constexpr (skip_padding) {
-        padded_rows = read_padded_rows(padding_args, get_write_ptr(CB_PADDING_SCRATCH) + PADDING_SCRATCH_WRITER_OFFSET);
+        padded_rows = read_padded_rows(padding_args, get_write_ptr(CB_PADDING_SCRATCH) + kWriterOffset);
     }
     bool zero_tile_ready = false;
     uint32_t slot = 0;
@@ -144,7 +144,7 @@ void kernel_main() {
             const uint32_t worker_index = first_column / worker_columns;
             const uint32_t units = (hidden_tiles / block_tiles) * owned_row_tiles * column_groups;
             const uint32_t sp_row_first_row = first_row - my_position * tt::constants::TILE_HEIGHT * owned_row_tiles;
-            const uint32_t zero_tile = get_write_ptr(CB_PADDING_SCRATCH) + PADDING_SCRATCH_ZERO_TILE_OFFSET;
+            const uint32_t zero_tile = get_write_ptr(CB_PADDING_SCRATCH) + kZeroTileOffset;
             for (uint32_t unit = worker_index; unit < units; unit += num_workers) {
                 const uint32_t row_tile = unit / column_groups, column_group = unit % column_groups;
                 if (padded_tile_real(padded_rows, sp_row_first_row, row_tile)) {

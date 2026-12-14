@@ -43,6 +43,7 @@
 namespace ttnn::operations::experimental::moe_block::moe_tail {
 
 namespace moe_tail_factory_detail {
+namespace transport = moe_tail_transport;
 
 using tt::tt_metal::Buffer;
 using tt::tt_metal::CBDescriptor;
@@ -215,6 +216,18 @@ uint32_t block_stride(const Tensor& tensor, uint32_t row_blocks, const char* wha
     return static_cast<uint32_t>(pages / row_blocks / num_banks * buffer->aligned_page_size());
 }
 
+// Keep the argument table bindings and the per-chip descriptors in sync.
+enum KernelIndex : size_t {
+    kReader,
+    kWriter,
+    kCompute,
+    kPortReader,
+    kPortWriter,
+    kFinishReader,
+    kFinishWriter,
+    kFinishCompute
+};
+
 // Two data-movement kernels on the same cores (their indices in the program).
 struct DataMovementPair {
     size_t reader, writer;
@@ -311,7 +324,7 @@ std::pair<ChipWorkload, ProgramAddresses> one_program(
 }
 
 // Folded rows leave a contiguous strip next to the ports, one helper per K pair.
-CoreCoord finish_core(uint32_t pair) { return CoreCoord(6 + pair, 0); }
+CoreCoord finish_core(uint32_t pair) { return CoreCoord(transport::kFinishX + pair, 0); }
 
 CoreRangeSet finish_cores(uint32_t num_pairs) {
     return CoreRangeSet(CoreRange(finish_core(0), finish_core(num_pairs - 1)));
@@ -338,11 +351,10 @@ TailEngineFactory::cached_mesh_workload_t TailEngineFactory::create_mesh_workloa
     Tensor& output) {
     // (row blocks: the engine's kernels block themselves - no merged per-block programs)
     const auto& plan = *attributes.engine_plan;
-    // (kernels: 0 reader, 1 writer, 2 compute on the engine; 3 port reader, 4 port writer on the ports)
     std::vector<DataMovementPair> pairs{
-        {0, 1, plan.engine_cores}, {.reader = 3, .writer = 4, .cores = plan.port_cores, .fabric_sender = true}};
+        {kReader, kWriter, plan.engine_cores}, {kPortReader, kPortWriter, plan.port_cores, true}};
     if (plan.has_folded_workers()) {
-        pairs.push_back({5, 6, finish_cores(plan.geometry.num_pairs)});
+        pairs.push_back({kFinishReader, kFinishWriter, finish_cores(plan.geometry.num_pairs)});
     }
     auto [workload, addresses] = one_program(
         engine_workload(attributes, tensor_args, output, tensor_coordinates),
@@ -370,13 +382,11 @@ TailAllToAllFactory::cached_mesh_workload_t TailAllToAllFactory::create_mesh_wor
     Tensor& output) {
     // (row blocks: the all-to-all kernels block themselves - no merged per-block programs)
     const auto& plan = *attributes.all_to_all_plan;
-    // (kernels: 0 reader, 1 compute, 2 writer on the workers; 3 port reader, 4 port writer on the ports' union)
     auto [workload, addresses] = one_program(
         all_to_all_workload(attributes, tensor_args, output, tensor_coordinates),
         *tensor_args.y_own.device(),
         moe_tail_all_to_all::CB_ARGS,
-        {{0, 2, core_ranges_of(plan.workers)},
-         {.reader = 3, .writer = 4, .cores = plan.port_union, .fabric_sender = true}},
+        {{kReader, kWriter, core_ranges_of(plan.workers)}, {kPortReader, kPortWriter, plan.port_union, true}},
         sources_of(tensor_args, output),
         "all-to-all");
     return to_cached(*tensor_args.y_own.device(), workload, std::move(addresses));
@@ -440,18 +450,20 @@ tt::tt_metal::WorkloadDescriptor moe_tail_factory_detail::engine_workload(
     const CoreRangeSet& ports = plan.port_cores;
     const CoreRangeSet engine_and_ports = engine.merge(ports);
     const uint32_t landing_bytes = geometry.max_steps * geometry.max_share_tiles * kBf16TileBytes;
-    const uint32_t step_words_bytes = moe_tail_transport::step_words_bytes(geometry.max_steps, engine_columns);
+    const uint32_t step_words_bytes = transport::step_words_bytes(geometry.max_steps, engine_columns);
     // Publish a half row early only if the first group ends on a panel boundary.
     // The default split has a different boundary on meshes with larger packets.
-    const uint32_t panel_columns = geometry.k_half_tiles == 56 && engine_columns == 11 &&
-                                           geometry.share_k_ranges[4].second == geometry.k_half_tiles / 2
-                                       ? 5
-                                       : engine_columns;
+    const uint32_t panel_columns =
+        geometry.k_half_tiles == transport::kHalfTiles && engine_columns == transport::kColumns &&
+                geometry.share_k_ranges[transport::kPanelColumns - 1].second == transport::kPanelTiles
+            ? transport::kPanelColumns
+            : engine_columns;
     // Move reduction off the six-tile column. Column seven sends no
     // activation shares on this layout and can delegate its output too.
     const bool folded = plan.has_folded_workers();
-    const uint32_t reduction_column =
-        folded ? 7 : (panel_columns < engine_columns ? panel_columns - 1 : engine_columns / 2);
+    const uint32_t reduction_column = folded
+                                          ? transport::kFoldedReductionColumn
+                                          : (panel_columns < engine_columns ? panel_columns - 1 : engine_columns / 2);
     const uint32_t second_finish_tile = folded ? geometry.column_ranges[reduction_column].first : 0;
     const uint32_t resident_blocks = plan.resident_blocks;
     const uint32_t ring_slots = geometry.ring_slots - static_cast<uint32_t>(resident_blocks > 1);
@@ -547,8 +559,9 @@ tt::tt_metal::WorkloadDescriptor moe_tail_factory_detail::engine_workload(
         {geometry.max_share_tiles});
     // the ports' staging, their group packet counts (a 16 B page each) and their poll words (16 B a share)
     cbs.push_back(cb(CB_PORT_STAGING, ports, plan.staging_pages() * kBf16TileBytes, bfloat16_format, kBf16TileBytes));
-    cbs.push_back(cb(CB_PORT_PACKET_COUNTS, ports, 4 * 16, tt::DataFormat::UInt32, 16));
-    cbs.push_back(cb(CB_PORT_POLL, ports, plan.poll_bytes(), tt::DataFormat::UInt32, 16));
+    cbs.push_back(cb(
+        CB_PORT_PACKET_COUNTS, ports, transport::kPacketCountBytes, tt::DataFormat::UInt32, transport::kStepWordBytes));
+    cbs.push_back(cb(CB_PORT_POLL, ports, plan.poll_bytes(), tt::DataFormat::UInt32, transport::kStepWordBytes));
 
     TT_FATAL(!engine.intersects(ports), "moe_tail: engine and port cores overlap");
     const auto helpers = folded ? finish_cores(num_pairs) : CoreRangeSet{};
@@ -620,7 +633,8 @@ tt::tt_metal::WorkloadDescriptor moe_tail_factory_detail::engine_workload(
         if (!folded || y != 0) {
             return CoreCoord(x, y);
         }
-        return x < 9 ? CoreCoord(11, x + 1) : CoreCoord(x - 9 + 4, 0);
+        return x < transport::kEdgeCores ? CoreCoord(transport::kColumns, x + 1)
+                                         : CoreCoord(x - transport::kEdgeCores + transport::kDisplacedX, 0);
     };
     auto engine_xy = [&](uint32_t x, uint32_t y) {
         auto c = worker(x, y);
@@ -668,7 +682,7 @@ tt::tt_metal::WorkloadDescriptor moe_tail_factory_detail::engine_workload(
         program_descriptor.cbs = ProgramDescriptor::CBDescriptors(cbs.begin(), cbs.end());
         // (the ports' zero-gate go, PORT_READER_GO_SEM / PORT_WRITER_GO_SEM: ids 0 and 1, before the fabric
         // connections take the next free ones)
-        for (uint32_t id = 0; id < 2; ++id) {
+        for (uint32_t id = 0; id <= engine_semaphore::PORT_WRITER_GO_SEM; ++id) {
             program_descriptor.semaphores.push_back(
                 tt::tt_metal::SemaphoreDescriptor{.id = id, .core_ranges = ports, .initial_value = 0});
         }
@@ -764,8 +778,8 @@ tt::tt_metal::WorkloadDescriptor moe_tail_factory_detail::engine_workload(
                     reader_args.push_back(packed_xy(engine_xy(engine_columns - 1, engine_rows - 1)));
                 } else if (folded) {
                     reader_args.push_back(as_uint32(engine_xy(column, 1).x));
-                    reader_args.push_back(packed_xy(engine_xy(9, 0)));
-                    reader_args.push_back(packed_xy(engine_xy(10, 0)));
+                    reader_args.push_back(packed_xy(engine_xy(transport::kEdgeCores, 0)));
+                    reader_args.push_back(packed_xy(engine_xy(transport::kColumns - 1, 0)));
                     const auto helper = finish_core(pair);
                     reader_args.push_back(packed_xy(virtual_core(helper.x, helper.y)));
                     reader_args.push_back(half);
@@ -924,11 +938,13 @@ tt::tt_metal::WorkloadDescriptor moe_tail_factory_detail::engine_workload(
             port_reader.emplace_runtime_args(core, r);
             port_writer.emplace_runtime_args(core, w);
         }
-        program_descriptor.kernels.push_back(std::move(reader));
-        program_descriptor.kernels.push_back(std::move(writer));
-        program_descriptor.kernels.push_back(std::move(compute));
-        program_descriptor.kernels.push_back(std::move(port_reader));
-        program_descriptor.kernels.push_back(std::move(port_writer));
+        auto& kernels = program_descriptor.kernels;
+        kernels.resize(folded ? kFinishCompute + 1 : kPortWriter + 1);
+        kernels[kReader] = std::move(reader);
+        kernels[kWriter] = std::move(writer);
+        kernels[kCompute] = std::move(compute);
+        kernels[kPortReader] = std::move(port_reader);
+        kernels[kPortWriter] = std::move(port_writer);
         if (folded) {
             auto freader = kernel(
                 "latent_engine/finish_read.cpp", helpers, data_movement(DataMovementProcessor::RISCV_0, NOC::NOC_0));
@@ -970,13 +986,12 @@ tt::tt_metal::WorkloadDescriptor moe_tail_factory_detail::engine_workload(
                 program_descriptor.semaphores.push_back(
                     tt::tt_metal::SemaphoreDescriptor{.id = id, .core_ranges = helpers, .initial_value = 0});
             }
-            program_descriptor.kernels.push_back(std::move(freader));
-            program_descriptor.kernels.push_back(std::move(fwriter));
-            program_descriptor.kernels.push_back(std::move(fcompute));
+            kernels[kFinishReader] = std::move(freader);
+            kernels[kFinishWriter] = std::move(fwriter);
+            kernels[kFinishCompute] = std::move(fcompute);
         }
-        // (engine_common.hpp: PARTNER_EXCHANGE, W_LOADED, W_GATE_COUNT, W_GATE_GO, BLOCK_GATE_COUNT,
-        // BLOCK_GATE_GO, plus FINISH_BASE and FINISH_CREDIT for producers with output workers)
-        for (uint32_t id = 0; id < (folded ? 8u : 6u); ++id) {
+        const uint32_t last_sem = folded ? engine_semaphore::FINISH_CREDIT_SEM : engine_semaphore::BLOCK_GATE_GO_SEM;
+        for (uint32_t id = 0; id <= last_sem; ++id) {
             program_descriptor.semaphores.push_back(
                 tt::tt_metal::SemaphoreDescriptor{.id = id, .core_ranges = engine, .initial_value = 0});
         }
@@ -1094,11 +1109,13 @@ tt::tt_metal::WorkloadDescriptor moe_tail_factory_detail::all_to_all_workload(
         program_descriptor.cbs.push_back(
             cb(CB_Z_READY, workers.merge(port_cores), ready_bytes, tt::DataFormat::UInt32, ready_bytes));
         if (skip_padding) {
-            // (128 B pages: the readers' metadata words, the writers' 256 B on, the workers' zero tile 512 B on -
-            // padded_row_tiles.hpp). Right after the z-ready words, ahead of the workers' and the ports' own CBs: a CB
-            // on both core sets placed after them would sit above only one set's CBs and overlap the other's
+            // Allocate shared scratch before either core set's private CBs.
             program_descriptor.cbs.push_back(
-                cb(CB_PADDING_SCRATCH, workers.merge(port_cores), 512 + kBf16TileBytes, tt::DataFormat::UInt32, 128));
+                cb(CB_PADDING_SCRATCH,
+                   workers.merge(port_cores),
+                   kZeroTileOffset + kBf16TileBytes,
+                   tt::DataFormat::UInt32,
+                   kScratchPageBytes));
         }
         // With resident output, the ports and workers share the same CB address.
         program_descriptor.cbs.push_back(
@@ -1116,7 +1133,8 @@ tt::tt_metal::WorkloadDescriptor moe_tail_factory_detail::all_to_all_workload(
         program_descriptor.cbs.push_back(
             cb(CB_PORT_STAGING, port_cores, plan.staging_pages() * kBf16TileBytes, bfloat16_format, kBf16TileBytes));
         if (skip_padding) {
-            program_descriptor.cbs.push_back(cb(CB_LIVE_ROW_TILES, workers, 128, tt::DataFormat::UInt32, 128));
+            program_descriptor.cbs.push_back(
+                cb(CB_LIVE_ROW_TILES, workers, kScratchPageBytes, tt::DataFormat::UInt32, kScratchPageBytes));
         }
 
         // Separate row-major and shared-expert reads on the two NoCs.
@@ -1250,7 +1268,8 @@ tt::tt_metal::WorkloadDescriptor moe_tail_factory_detail::all_to_all_workload(
             port_sender.emplace_runtime_args(core, sender_args);
         }
         const auto groups = schedule.start_groups(position);
-        constexpr uint32_t spacing_cycles = 2100;
+        // Stagger the initial DRAM burst by destination group (Blackhole TP4 tuning).
+        constexpr uint32_t group_spacing_cycles = 2100;
         for (uint32_t worker_index = 0; worker_index < plan.workers.size(); ++worker_index) {
             const CoreCoord& core = plan.workers[worker_index];
             const uint32_t first_column = worker_index * worker_columns;
@@ -1262,9 +1281,9 @@ tt::tt_metal::WorkloadDescriptor moe_tail_factory_detail::all_to_all_workload(
             if (skip_padding) {
                 padding_args(reader_args, mesh_row, position);
             }
-            // Delays shape the initial DRAM burst. Only counters govern correctness.
+            // Only the arrival counters govern readiness.
             const uint32_t destination = first_column / geometry.block_tiles;
-            const uint32_t start_delay = groups[destination] * spacing_cycles;
+            const uint32_t start_delay = groups[destination] * group_spacing_cycles;
             reader_args.push_back(start_delay);
             worker_reader.emplace_runtime_args(core, reader_args);
             worker_compute.runtime_args.emplace_back(core, std::vector<uint32_t>{geometry.owned_row_tiles});
@@ -1290,12 +1309,13 @@ tt::tt_metal::WorkloadDescriptor moe_tail_factory_detail::all_to_all_workload(
             worker_writer.emplace_runtime_args(core, writer_args);
         }
 
-        program_descriptor.kernels.push_back(std::move(worker_reader));
-        program_descriptor.kernels.push_back(std::move(worker_compute));
-        program_descriptor.kernels.push_back(std::move(worker_writer));
-        program_descriptor.kernels.push_back(std::move(port_reader));
-        program_descriptor.kernels.push_back(std::move(port_sender));
-        // (the workers' zero gate, ZERO_GATE_SEM)
+        auto& kernels = program_descriptor.kernels;
+        kernels.resize(kPortWriter + 1);
+        kernels[kReader] = std::move(worker_reader);
+        kernels[kWriter] = std::move(worker_writer);
+        kernels[kCompute] = std::move(worker_compute);
+        kernels[kPortReader] = std::move(port_reader);
+        kernels[kPortWriter] = std::move(port_sender);
         program_descriptor.semaphores.push_back(
             tt::tt_metal::SemaphoreDescriptor{.id = ZERO_GATE_SEM, .core_ranges = workers, .initial_value = 0});
         workload.programs.push_back(

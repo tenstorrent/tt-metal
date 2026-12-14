@@ -149,6 +149,7 @@ void kernel_main() {
     const uint32_t share_k_first = get_arg_val<uint32_t>(3), share_k_end = get_arg_val<uint32_t>(4);
     const uint32_t steps = get_arg_val<uint32_t>(5), own_steps = get_arg_val<uint32_t>(6);
     const uint32_t column = get_arg_val<uint32_t>(8);
+    const uint32_t panel_tiles = first_panel(column, panel_columns, k_half_tiles).tiles;
     const bool reduce_row = column == reduction_column;
     const bool delegated = delegates_output(column, reduction_column);
     constexpr uint32_t w_k_bounds_arg = 9;
@@ -158,8 +159,6 @@ void kernel_main() {
         if (!pipeline_blocks || block == 0) {
             prepare_rows(own_steps);
         }
-        constexpr bool short_projection =
-            moe_tail_transport::is_short_projection(transport_mask, row_blocks, max_steps);
         if (block == 0 && reduce_row) {
             cb_wait_front(CB_ONES, 1);  // (once a call: never popped)
         }
@@ -168,11 +167,6 @@ void kernel_main() {
             if (pipeline_blocks && block + 1 < row_blocks && step == 1) {
                 prepare_rows(own_steps);
             }
-            // The four-step writer publishes 42 tiles before the final 14
-            // for the workers that square columns 5..7.
-            const bool third_quarter = short_projection && share_k_end > 28 && share_k_end <= 42;
-            const uint32_t panel_tiles =
-                third_quarter ? 42 : (panel_columns < engine_columns ? k_half_tiles / 2 : k_half_tiles);
             cb_wait_front(CB_RING, share_k_end <= panel_tiles ? panel_tiles : k_half_tiles);
             {  // my share's squares accumulated elementwise in DEST (fp32, SFPU): sum_k z_k * z_k
                 DeviceZoneScopedN("TL-SQ");

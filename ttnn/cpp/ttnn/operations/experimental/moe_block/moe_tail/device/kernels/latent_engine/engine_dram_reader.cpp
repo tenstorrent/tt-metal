@@ -197,7 +197,7 @@ void kernel_main() {
         k_half_first + share_k_first,
         share_k_end - share_k_first,
         reader_rows(share_k_first, pair),
-        split_input ? pair + share_k_first / 7 : my_noc_x + pair};
+        split_input ? pair + share_k_first / transport::kShareTiles : my_noc_x + pair};
     const uint32_t weight_source = get_write_ptr(CB_UP_WEIGHTS) + w_k_first * column_tiles * w_tile_bytes;
     const uint32_t weight_bytes = (w_k_end - w_k_first) * column_tiles * w_tile_bytes;
     if (prefetch) {
