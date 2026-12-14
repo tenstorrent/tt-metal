@@ -136,9 +136,10 @@ void run_kernel(RUNTIME_PARAMETERS params)
                     is_fp32_dest_acc_en,
                     _calculate_sfpu_binary_bcast_full_tile_,
                     (SFPU_BINARY_OPERATION, ckernel::BroadcastType::COL),
-                    0 /*data*/,
-                    1 /*column vector*/,
-                    0 /*out, in place*/,
+                    0 /*dst_index_data*/,
+                    1 /*dst_index_bcast*/,
+                    // Written in place over the data tile.
+                    0 /*dst_index_out*/,
                     VectorMode::None);
             }
             else if constexpr (SFPU_BCAST_KERNEL == BCAST_KERNEL_COL_ROWS_0_15)
@@ -148,9 +149,10 @@ void run_kernel(RUNTIME_PARAMETERS params)
                     is_fp32_dest_acc_en,
                     _calculate_sfpu_binary_bcast_col_rows_0_15_,
                     (SFPU_BINARY_OPERATION),
-                    0 /*data*/,
-                    1 /*column vector*/,
-                    0 /*out, in place*/,
+                    0 /*dst_index_data*/,
+                    1 /*dst_index_bcast*/,
+                    // Written in place over the data tile.
+                    0 /*dst_index_out*/,
                     VectorMode::None);
             }
             else if constexpr (SFPU_BCAST_KERNEL == BCAST_KERNEL_COL_BAND)
@@ -160,12 +162,13 @@ void run_kernel(RUNTIME_PARAMETERS params)
                     is_fp32_dest_acc_en,
                     _calculate_sfpu_binary_bcast_col_band_,
                     (SFPU_BINARY_OPERATION),
-                    0 /*data*/,
-                    1 /*column vector*/,
-                    0 /*out, in place*/,
+                    0 /*dst_index_data*/,
+                    1 /*dst_index_bcast*/,
+                    // Written in place over the data tile.
+                    0 /*dst_index_out*/,
                     VectorMode::None,
-                    SFPU_BCAST_DATA_BAND,
-                    SFPU_BCAST_BCAST_BAND);
+                    SFPU_BCAST_DATA_BAND /*data_band*/,
+                    SFPU_BCAST_BCAST_BAND /*bcast_band*/);
             }
             else if constexpr (SFPU_BCAST_KERNEL == BCAST_KERNEL_NORMALIZE_COL)
             {
@@ -173,11 +176,12 @@ void run_kernel(RUNTIME_PARAMETERS params)
                     dest_sync,
                     is_fp32_dest_acc_en,
                     _calculate_sfpu_normalize_bcast_col_full_tile_,
-                    0 /*data*/,
-                    1 /*mean*/,
-                    0 /*out, in place*/,
+                    0 /*dst_index_data*/,
+                    1 /*dst_index_mean*/,
+                    // Written in place over the data tile.
+                    0 /*dst_index_out*/,
                     VectorMode::None,
-                    2 /*inv_std*/);
+                    2 /*dst_index_inv_std*/);
             }
             else if constexpr (SFPU_BCAST_KERNEL == BCAST_KERNEL_NORMALIZE_COL_TWO_TILES)
             {
@@ -185,12 +189,13 @@ void run_kernel(RUNTIME_PARAMETERS params)
                     dest_sync,
                     is_fp32_dest_acc_en,
                     _calculate_sfpu_normalize_bcast_col_two_tiles_,
-                    0 /*data*/,
-                    1 /*second data*/,
-                    0 /*out, both tiles in place*/,
+                    0 /*dst_index_data*/,
+                    1 /*dst_index_second_data*/,
+                    // Both tiles are written in place.
+                    0 /*dst_index_out*/,
                     VectorMode::None,
-                    2 /*mean*/,
-                    3 /*inv_std*/);
+                    2 /*dst_index_mean*/,
+                    3 /*dst_index_inv_std*/);
             }
             else if constexpr (SFPU_BCAST_KERNEL == BCAST_KERNEL_RESIDUAL_NORMALIZE_COL)
             {
@@ -198,12 +203,13 @@ void run_kernel(RUNTIME_PARAMETERS params)
                     dest_sync,
                     is_fp32_dest_acc_en,
                     _calculate_sfpu_residual_normalize_bcast_col_full_tile_,
-                    0 /*data*/,
-                    1 /*residual*/,
-                    0 /*out, in place*/,
+                    0 /*dst_index_data*/,
+                    1 /*dst_index_residual*/,
+                    // Written in place over the data tile.
+                    0 /*dst_index_out*/,
                     VectorMode::None,
-                    2 /*mean*/,
-                    3 /*inv_std*/);
+                    2 /*dst_index_mean*/,
+                    3 /*dst_index_inv_std*/);
             }
             else
             {
@@ -211,11 +217,12 @@ void run_kernel(RUNTIME_PARAMETERS params)
                     dest_sync,
                     is_fp32_dest_acc_en,
                     _calculate_sfpu_normalize_bcast_scalar_full_tile_,
-                    0 /*data*/,
-                    1 /*mean*/,
-                    0 /*out, in place*/,
+                    0 /*dst_index_data*/,
+                    1 /*dst_index_mean*/,
+                    // Written in place over the data tile.
+                    0 /*dst_index_out*/,
                     VectorMode::None,
-                    2 /*inv_std*/);
+                    2 /*dst_index_inv_std*/);
             }
 
             _llk_math_set_dvalid_<p_cleardvalid::SFPU, dest_sync>();
@@ -255,7 +262,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
         ckernel::trisc::program_bfd<ckernel::trisc::BFD_ID_PACK0>(
             ckernel::tensor_shape_from_num_faces(TEST_FACE_R_DIM, num_faces), L1_ADDRESS(buffer_Res[0]), formats.pack_dst);
         _llk_pack_hw_configure_<p_pacr::PACK0, is_fp32_dest_acc_en>(static_cast<DataFormat>(formats.pack_src), ckernel::ReluConfig::none());
-        _llk_pack_init_(ckernel::trisc::BFD_ID_PACK0, ckernel::DEFAULT_TENSOR_SHAPE, 1 /*one checked tile*/);
+        _llk_pack_init_(ckernel::trisc::BFD_ID_PACK0, ckernel::DEFAULT_TENSOR_SHAPE, 1 /*num_tiles*/); // one checked tile
         PROFILER_SYNC();
     }
     {

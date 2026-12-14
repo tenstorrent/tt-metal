@@ -371,7 +371,9 @@ ALWI void sfpu_residual_normalize_bcast_col(
  * the shared SFPU configuration or zero-stride address modifier.
  *
  * On Quasar `sfpu_normalize_bcast_scalar()` broadcasts both statistics itself,
- * so this init has nothing to set up.
+ * so this init sets up no lane mask or replay state. It still programs the shared
+ * SFPU configuration and the zero-stride ADDR_MOD_7 that every SFPLOAD and SFPSTORE
+ * of the scalar kernel uses, so it is still required.
  *
  * Return value: None
  */

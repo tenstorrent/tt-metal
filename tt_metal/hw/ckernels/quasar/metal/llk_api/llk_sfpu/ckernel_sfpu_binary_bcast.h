@@ -653,6 +653,24 @@ constexpr std::uint32_t BCAST_SCALAR_LREG_MEAN = p_sfpu::LREG6;
 constexpr std::uint32_t BCAST_SCALAR_LREG_INV_STD = p_sfpu::LREG7;
 
 /**
+ * @brief Broadcasts column 0 of the tile at @p addr into every lane of SRC.
+ *
+ * The fold, the stage-3 rotate and the final OR that the mean and the inverse standard deviation
+ * each run; only the register pair and the address differ. SRC and TMP must sit in the same
+ * transpose group.
+ *
+ * @note Inlined: the register indices are instruction immediates, so an out-of-line copy fails to
+ *       build. @ref binary_bcast_build_col0_mask_ must have run, leaving the mask in MASK.
+ */
+template <std::uint32_t SRC, std::uint32_t TMP, std::uint32_t MASK>
+inline __attribute__((always_inline)) void broadcast_col0_(const std::uint32_t addr) {
+    TT_SFPLOAD(SRC, p_sfpu::sfpmem::DEFAULT, ADDR_MOD_7, 0 /*done*/, addr + BCAST_LEFT_EVEN /*dest_reg_addr*/);
+    binary_bcast_col_fold_regs_<SRC, TMP, MASK>();
+    binary_bcast_col_stage3_nops_<SRC, TMP>();
+    TTI_SFPOR(TMP, SRC);
+}
+
+/**
  * @brief Parks mean[0][0] in BCAST_SCALAR_LREG_MEAN and inv_std[0][0] in BCAST_SCALAR_LREG_INV_STD,
  *        each replicated to all 32 lanes.
  *
@@ -669,17 +687,8 @@ inline void normalize_bcast_scalar_load_(const std::uint32_t mean_addr, const st
 
     binary_bcast_build_col0_mask_();
 
-    TT_SFPLOAD(
-        MEAN_SRC, p_sfpu::sfpmem::DEFAULT, ADDR_MOD_7, 0 /*done*/, mean_addr + BCAST_LEFT_EVEN /*dest_reg_addr*/);
-    binary_bcast_col_fold_regs_<MEAN_SRC, MEAN_TMP, M>();
-    binary_bcast_col_stage3_nops_<MEAN_SRC, MEAN_TMP>();
-    TTI_SFPOR(MEAN_TMP, MEAN_SRC);
-
-    TT_SFPLOAD(
-        INV_STD_SRC, p_sfpu::sfpmem::DEFAULT, ADDR_MOD_7, 0 /*done*/, inv_std_addr + BCAST_LEFT_EVEN /*dest_reg_addr*/);
-    binary_bcast_col_fold_regs_<INV_STD_SRC, INV_STD_TMP, M>();
-    binary_bcast_col_stage3_nops_<INV_STD_SRC, INV_STD_TMP>();
-    TTI_SFPOR(INV_STD_TMP, INV_STD_SRC);
+    broadcast_col0_<MEAN_SRC, MEAN_TMP, M>(mean_addr);
+    broadcast_col0_<INV_STD_SRC, INV_STD_TMP, M>(inv_std_addr);
 
     // Fill each transpose group with its statistic. This retires the lane mask in LREG6.
     TTI_SFPMOV(MEAN_SRC, p_sfpu::LREG1, 0 /*instr_mod1*/);

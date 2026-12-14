@@ -46,6 +46,7 @@ from helpers.test_variant_parameters import (
     TEST_FACE_DIMS,
     TILE_COUNT,
     UNPACKER_ENGINE_SEL,
+    BcastKernel,
 )
 from helpers.tile_constants import MAX_NUM_FACES, MAX_TILE_ELEMENTS
 from helpers.tilize_untilize import tilize_block, untilize_block
@@ -65,19 +66,33 @@ class Kernel:
     """One entry point: its SFPU_BCAST_KERNEL index, the Dest tiles it writes, and the role of
     each staged Dest slot (see the C++ source's banner)."""
 
-    index: int
+    index: BcastKernel
     written: tuple
     roles: tuple
 
 
 KERNELS = {
-    "col_full": Kernel(0, (0,), ("data", "column", "spare", "spare")),
-    "col_rows_0_15": Kernel(1, (0,), ("data", "column", "spare", "spare")),
-    "col_band": Kernel(2, (0,), ("data", "column", "spare", "spare")),
-    "normalize_col": Kernel(3, (0,), ("data", "mean", "inv_std", "spare")),
-    "normalize_col_two_tiles": Kernel(4, (0, 1), ("data", "data", "mean", "inv_std")),
-    "residual_normalize_col": Kernel(5, (0,), ("data", "data", "mean", "inv_std")),
-    "normalize_scalar": Kernel(6, (0,), ("data", "mean", "inv_std", "spare")),
+    "col_full": Kernel(
+        BcastKernel.COL_FULL, (0,), ("data", "column", "spare", "spare")
+    ),
+    "col_rows_0_15": Kernel(
+        BcastKernel.COL_ROWS_0_15, (0,), ("data", "column", "spare", "spare")
+    ),
+    "col_band": Kernel(
+        BcastKernel.COL_BAND, (0,), ("data", "column", "spare", "spare")
+    ),
+    "normalize_col": Kernel(
+        BcastKernel.NORMALIZE_COL, (0,), ("data", "mean", "inv_std", "spare")
+    ),
+    "normalize_col_two_tiles": Kernel(
+        BcastKernel.NORMALIZE_COL_TWO_TILES, (0, 1), ("data", "data", "mean", "inv_std")
+    ),
+    "residual_normalize_col": Kernel(
+        BcastKernel.RESIDUAL_NORMALIZE_COL, (0,), ("data", "data", "mean", "inv_std")
+    ),
+    "normalize_scalar": Kernel(
+        BcastKernel.NORMALIZE_SCALAR, (0,), ("data", "mean", "inv_std", "spare")
+    ),
 }
 
 _BINOPS = {
