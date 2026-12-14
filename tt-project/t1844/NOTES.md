@@ -13,9 +13,17 @@ no_push: a timing job and a code read. Target file for both answers: section 8 o
   420 s; label `t1844a-served`; rows land in `$Q/out/t1844a-served/results.jsonl`, the log in `$Q/jobs/a.log`, the
   exit code in `$Q/jobs/a.rc` (0 done; 7 out of time: send it again as `run1844.sh a-2`, finished clips are skipped).
 - 21:55:03 PST 12-13: sent as broker job 006 on yyz2-c21u08 (log /var/log/tt-device-broker/2026-12-14_055503_006.log).
-- Next: when `jobs/a.rc` is there, run `python3 $Q/rows1844.py $Q/out/t1844a-served/results.jsonl` on the box, copy
-  results.jsonl to `tt-project/t1844/`, write 8.8 and 8.9, `bin/fasth3-box-hours add yyz2-c21u08 1844 <s> <what>`,
-  remove the box folder, close ledger entry #10221, write result.json.
+- 21:58 PST 12-13: job 006 ended rc 0 after 185 s (the first job on yyz2-c21u08 through the broker, order 5651). Rows
+  copied here: `results.jsonl`, `rows.txt` (the reader's output), `job-a.log`. Box folder removed, ledger entry #10221
+  closed, box hours logged (185 s).
+- Reader fix after the first read: a row counts as capped only when every chip reads 1200 MHz or less (highest read),
+  calls are kept only inside the window, and the gaps between them show as `(inline) before <next call>`.
+- Clock: 1350 MHz on all 32 chips at each clip's start; mid-clip lowest 1106-1168, highest 1275-1350; no row capped.
+- Result: sections 8.8 (set-up split) and 8.9 (to_qkv read) of FLASH-LEFT.md, with gap, reconcile and ab-check lines.
+  Text window 0.171 s (noise make 0.041, noise upload 0.048, static sources 0.022, condition rows 0.008, driver's own
+  noise copy 0.030, rest 0.022); first + last 0.545 s (picture encode 0.196, RoPE 0.060, mask 0.048, index tables 0.024).
+- Open: why RoPE, index tables and the mask are rebuilt on every first + last clip (not read): a follow-up.
+- Done: hand-off written; nothing is left for this task.
 
 ## Part 1 design
 

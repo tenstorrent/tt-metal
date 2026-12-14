@@ -35,8 +35,8 @@ for r in rows:
     why = ""
     if warm:
         why = "warm-up"
-    elif mid and mid[0] <= 1200:
-        why = "clock capped"
+    elif (mid and mid[1] <= 1200) or (r.get("aiclk") and r["aiclk"][1] <= 1200):
+        why = "clock capped"  # a cap at 1200 MHz holds every chip at or under it: judged on the highest read
     elif load is not None and load >= 48:
         why = "host load"
     if not (fs and st and "encoder:end" in m and "denoising:start" in m):
@@ -45,8 +45,19 @@ for r in rows:
     enc, den = m["encoder:end"], m["denoising:start"]
     fw = [round(st[i] - fs[i], 3) for i in range(min(len(st), len(fs)))]
     surplus = round(fw[0] - sum(fw[1:]) / max(len(fw) - 1, 1), 3) if len(fw) > 1 else None
-    calls = [c for c in excl(sorted(r.get("setup_calls") or [], key=lambda c: (c[2], c[1]))) if c[2] >= enc - 1e-4]
-    top = sum(c[3] for c in calls if c[1] == 0)
+    # calls inside the window only: a call that ends after the first forward's start (_denoise and what holds it) is
+    # no part; the time of its own code shows as "(inline) before <next call>"
+    calls = [c for c in excl(sorted(r.get("setup_calls") or [], key=lambda c: (c[2], c[1])))
+             if c[2] >= enc - 1e-4 and c[2] + c[3] <= fs[0] + 1e-4]
+    cur, gaps = enc, []
+    for c in sorted(calls, key=lambda c: c[2]) + [("first forward", 0, fs[0], 0.0, 0.0, "")]:
+        if c[2] > cur + 2e-5:
+            for lo, hi in ((cur, min(c[2], den)), (max(cur, den), c[2])):
+                if hi > lo + 2e-5:
+                    gaps.append(("(inline) before " + c[0], 0, lo, hi - lo, hi - lo, ""))
+        cur = max(cur, c[2] + c[3])
+    calls = sorted(calls + gaps, key=lambda c: c[2])
+    top = sum(c[4] for c in calls)
     kind = ("fl" if "-e-" in name else "text") + (" synced" if r.get("sync1844") else " plain")
     print(f"{name}: {why or 'kept'} | load {load} clock {r.get('aiclk')} {r.get('aiclk_mid')} {r.get('aiclk_end')} | "
           f"pre {den - enc:.3f} set-up {fs[0] - den:.3f} window {fs[0] - enc:.3f} hooked {top:.3f} calls {len(calls)} | "

@@ -1,0 +1,126 @@
+t1844a-served-wst1s-n243-f4-t-s42-d3: warm-up | load 39.79150390625 clock [1350, 1350, 32] [1168, 1275, 32] [1275, 1350, 32] | pre 0.100 set-up 0.974 window 1.074 hooked 1.074 calls 111 | forwards [3.425, 2.0, 2.01, 1.996] surplus 1.423 | call 27.332
+t1844a-served-st1s-n243-f4-t-s42-d3: kept | load 37.978515625 clock [1350, 1350, 32] [1131, 1312, 32] [1256, 1350, 32] | pre 0.060 set-up 0.098 window 0.158 hooked 0.158 calls 57 | forwards [2.003, 2.011, 2.012, 2.009] surplus -0.008 | call 9.87
+t1844a-served-st1s-n243-f4-t-s44-d3: kept | load 36.2099609375 clock [1350, 1350, 32] [1137, 1337, 32] [1268, 1350, 32] | pre 0.072 set-up 0.103 window 0.175 hooked 0.175 calls 59 | forwards [2.005, 2.019, 2.023, 2.02] surplus -0.016 | call 9.757
+t1844a-served-st1s-n243-f4-t-s45-d3: kept | load 34.947265625 clock [1350, 1350, 32] [1150, 1300, 32] [1243, 1350, 32] | pre 0.090 set-up 0.089 window 0.179 hooked 0.179 calls 55 | forwards [2.011, 2.025, 2.034, 2.033] surplus -0.02 | call 9.749
+t1844a-served-st1s-n243-f4-t-s46-d3: kept | load 33.7314453125 clock [1350, 1350, 32] [1125, 1331, 32] [1256, 1350, 32] | pre 0.067 set-up 0.089 window 0.156 hooked 0.156 calls 65 | forwards [2.023, 2.028, 2.048, 2.035] surplus -0.014 | call 9.774
+t1844a-served-wex4s-n243-f4-e-s42-d3: warm-up | load 33.50341796875 clock [1350, 1350, 32] [1106, 1293, 32] [1262, 1350, 32] | pre 2.307 set-up 0.261 window 2.568 hooked 2.568 calls 144 | forwards [2.614, 2.15, 2.149, 2.15] surplus 0.464 | call 15.796
+t1844a-served-ex4s-n243-f4-e-s42-d3: kept | load 32.7431640625 clock [1350, 1350, 32] [1106, 1275, 32] [1243, 1350, 32] | pre 0.288 set-up 0.257 window 0.545 hooked 0.545 calls 118 | forwards [2.139, 2.16, 2.154, 2.155] surplus -0.017 | call 11.174
+t1844a-served-ex4s-n243-f4-e-s46-d3: kept | load 31.93994140625 clock [1350, 1350, 32] [1143, 1350, 32] [1275, 1350, 32] | pre 0.386 set-up 0.197 window 0.583 hooked 0.583 calls 142 | forwards [2.146, 2.148, 2.155, 2.151] surplus -0.005 | call 10.713
+
+== text plain: 3 clip(s); mean exclusive seconds per part, in call order ==
+  pre    draw_request_latents                                      excl  0.0413  incl  0.0717  calls   1.0
+  pre    driver:_save_noise                                        excl  0.0303  incl  0.0303  calls   1.0
+  pre    build_packed_sequence                                     excl  0.0011  incl  0.0011  calls   1.0
+  pre    _prepare_transformer                                      excl  0.0008  incl  0.0008  calls   1.0
+  set-up (inline) before _before_denoise                           excl  0.0006  incl  0.0006  calls   1.0
+  set-up _set_sol_attention                                        excl  0.0007  incl  0.0007  calls   1.0
+  set-up (inline) before _pad_host_rows                            excl  0.0020  incl  0.0020  calls   3.0
+  set-up _pad_host_rows                                            excl  0.0026  incl  0.0026  calls   3.0
+  set-up StateTensor.update                 1x1x2112x96            excl  0.0001  incl  0.0082  calls   1.0
+  set-up from_torch                         1x1x2112x96            excl  0.0081  incl  0.0081  calls   1.0
+  set-up prepare_static_sources                                    excl  0.0053  incl  0.0220  calls   1.0
+  set-up synchronize_device                                        excl  0.0200  incl  0.0200  calls   7.0
+  set-up StateTensor.update                 1x1x111712x96          excl  0.0001  incl  0.0480  calls   1.0
+  set-up from_torch                         1x1x111712x96          excl  0.0478  incl  0.0478  calls   1.0
+  set-up StateTensor.update                 1x1x1216x32            excl  0.0001  incl  0.0024  calls   1.0
+  set-up from_torch                         1x1x1216x32            excl  0.0023  incl  0.0023  calls   1.0
+  set-up _timestep_inputs                                          excl  0.0000  incl  0.0025  calls   1.0
+  set-up _timestep_rows                                            excl  0.0025  incl  0.0025  calls   1.0
+  set-up from_torch                         1x1x3x32               excl  0.0013  incl  0.0013  calls   1.0
+  set-up from_torch                         9x128                  excl  0.0011  incl  0.0011  calls   1.0
+  pre 0.0740 (hooked 0.0741, not hooked -0.0001) | set-up 0.0967 (hooked 0.0965, not hooked 0.0001) | first-forward surplus -0.0147
+
+== text synced: 1 clip(s); mean exclusive seconds per part, in call order ==
+  pre    draw_request_latents                                      excl  0.0301  incl  0.0652  calls   1.0
+  pre    driver:_save_noise                                        excl  0.0350  incl  0.0350  calls   1.0
+  pre    build_packed_sequence                                     excl  0.0010  incl  0.0010  calls   1.0
+  pre    _prepare_transformer                                      excl  0.0008  incl  0.0008  calls   1.0
+  set-up _set_sol_attention                                        excl  0.0006  incl  0.0006  calls   1.0
+  set-up (inline) before _pad_host_rows                            excl  0.0020  incl  0.0020  calls   3.0
+  set-up _pad_host_rows                                            excl  0.0019  incl  0.0019  calls   3.0
+  set-up StateTensor.update                 1x1x2112x96            excl  0.0001  incl  0.0032  calls   1.0
+  set-up from_torch                         1x1x2112x96            excl  0.0030  incl  0.0030  calls   1.0
+  set-up sync:StateTensor.update                                   excl  0.0095  incl  0.0095  calls   6.0
+  set-up prepare_static_sources                                    excl  0.0051  incl  0.0219  calls   1.0
+  set-up synchronize_device                                        excl  0.0164  incl  0.0164  calls   7.0
+  set-up sync:prepare_static_sources                               excl  0.0038  incl  0.0038  calls   1.0
+  set-up StateTensor.update                 1x1x111712x96          excl  0.0001  incl  0.0391  calls   1.0
+  set-up from_torch                         1x1x111712x96          excl  0.0390  incl  0.0390  calls   1.0
+  set-up from_torch                         1x1x1216x32            excl  0.0019  incl  0.0019  calls   1.0
+  set-up _timestep_inputs                                          excl  0.0000  incl  0.0022  calls   1.0
+  set-up _timestep_rows                                            excl  0.0020  incl  0.0020  calls   1.0
+  pre 0.0670 (hooked 0.0671, not hooked -0.0001) | set-up 0.0890 (hooked 0.0888, not hooked 0.0002) | first-forward surplus -0.0140
+
+== fl plain: 1 clip(s); mean exclusive seconds per part, in call order ==
+  pre    draw_request_latents                                      excl  0.0492  incl  0.0878  calls   1.0
+  pre    driver:_save_noise                                        excl  0.0386  incl  0.0386  calls   1.0
+  pre    (inline) before from_torch                                excl  0.0766  incl  0.0766  calls   2.0
+  pre    from_torch                         32x1x256x256x3         excl  0.0138  incl  0.0138  calls   2.0
+  pre    (inline) before synchronize_device                        excl  0.0769  incl  0.0769  calls   2.0
+  pre    synchronize_device                                        excl  0.0131  incl  0.0131  calls   2.0
+  pre    (inline) before hold_first_keyframe                        excl  0.0151  incl  0.0151  calls   1.0
+  pre    build_packed_sequence                                     excl  0.0014  incl  0.0014  calls   1.0
+  pre    (inline) before _prepare_transformer                        excl  0.0012  incl  0.0012  calls   1.0
+  pre    _prepare_transformer                                      excl  0.0012  incl  0.0012  calls   1.0
+  set-up (inline) before _before_denoise                           excl  0.0006  incl  0.0006  calls   1.0
+  set-up _set_sol_attention                                        excl  0.0414  incl  0.0480  calls   1.0
+  set-up from_torch                         8x1x160x1280           excl  0.0048  incl  0.0048  calls   1.0
+  set-up from_torch                         1x1x160x1280           excl  0.0008  incl  0.0008  calls   1.0
+  set-up (inline) before _device_metadata                          excl  0.0020  incl  0.0020  calls   1.0
+  set-up _device_metadata                                          excl  0.0449  incl  0.0600  calls   1.0
+  set-up from_torch                         1x1x77824x128          excl  0.0151  incl  0.0151  calls   2.0
+  set-up _pad_host_rows                                            excl  0.0012  incl  0.0012  calls   3.0
+  set-up from_torch                         1x1x2112x96            excl  0.0013  incl  0.0013  calls   1.0
+  set-up prepare_static_sources                                    excl  0.0075  incl  0.0213  calls   1.0
+  set-up synchronize_device                                        excl  0.0167  incl  0.0167  calls   7.0
+  set-up _row_indices                                              excl  0.0008  incl  0.0030  calls   4.0
+  set-up from_torch                         1x1x1x77824            excl  0.0017  incl  0.0017  calls   3.0
+  set-up tilerow_remap                                             excl  0.0177  incl  0.0177  calls   1.0
+  set-up from_torch                         1x1x1x2432             excl  0.0008  incl  0.0008  calls   1.0
+  set-up from_torch                         1x1x1x111712           excl  0.0007  incl  0.0007  calls   1.0
+  set-up StateTensor.update                 1x1x111712x96          excl  0.0002  incl  0.0825  calls   1.0
+  set-up from_torch                         1x1x111712x96          excl  0.0824  incl  0.0824  calls   1.0
+  set-up from_torch                         1x1x1216x32            excl  0.0007  incl  0.0007  calls   1.0
+  set-up _timestep_inputs                                          excl  0.0000  incl  0.0027  calls   1.0
+  set-up _timestep_rows                                            excl  0.0027  incl  0.0027  calls   1.0
+  set-up StateTensor.update                 1x1x3x32               excl  0.0000  incl  0.0038  calls   1.0
+  set-up from_torch                         1x1x3x32               excl  0.0038  incl  0.0038  calls   1.0
+  set-up StateTensor.update                 9x128                  excl  0.0001  incl  0.0023  calls   1.0
+  set-up from_torch                         9x128                  excl  0.0022  incl  0.0022  calls   1.0
+  set-up (inline) before first forward                             excl  0.0007  incl  0.0007  calls   1.0
+  pre 0.2880 (hooked 0.2880, not hooked 0.0000) | set-up 0.2570 (hooked 0.2568, not hooked 0.0002) | first-forward surplus -0.0170
+
+== fl synced: 1 clip(s); mean exclusive seconds per part, in call order ==
+  pre    (inline) before driver:_save_noise                        excl  0.0611  incl  0.0611  calls   1.0
+  pre    driver:_save_noise                                        excl  0.1389  incl  0.1389  calls   1.0
+  pre    (inline) before from_torch                                excl  0.0631  incl  0.0631  calls   2.0
+  pre    from_torch                         32x1x256x256x3         excl  0.0276  incl  0.0276  calls   2.0
+  pre    (inline) before synchronize_device                        excl  0.0569  incl  0.0569  calls   2.0
+  pre    synchronize_device                                        excl  0.0258  incl  0.0258  calls   2.0
+  pre    (inline) before hold_first_keyframe                        excl  0.0092  incl  0.0092  calls   1.0
+  pre    build_packed_sequence                                     excl  0.0012  incl  0.0012  calls   1.0
+  pre    (inline) before _prepare_transformer                        excl  0.0008  incl  0.0008  calls   1.0
+  pre    _prepare_transformer                                      excl  0.0011  incl  0.0011  calls   1.0
+  set-up (inline) before _before_denoise                           excl  0.0005  incl  0.0005  calls   1.0
+  set-up _set_sol_attention                                        excl  0.0075  incl  0.0134  calls   1.0
+  set-up from_torch                         8x1x160x1280           excl  0.0043  incl  0.0043  calls   1.0
+  set-up from_torch                         1x1x160x1280           excl  0.0007  incl  0.0007  calls   1.0
+  set-up (inline) before _device_metadata                          excl  0.0018  incl  0.0018  calls   1.0
+  set-up _device_metadata                                          excl  0.0468  incl  0.0748  calls   1.0
+  set-up from_torch                         1x1x77824x128          excl  0.0280  incl  0.0280  calls   2.0
+  set-up sync:StateTensor.update                                   excl  0.0070  incl  0.0070  calls  16.0
+  set-up _pad_host_rows                                            excl  0.0016  incl  0.0016  calls   3.0
+  set-up from_torch                         1x1x2112x96            excl  0.0010  incl  0.0010  calls   1.0
+  set-up prepare_static_sources                                    excl  0.0054  incl  0.0199  calls   1.0
+  set-up synchronize_device                                        excl  0.0142  incl  0.0142  calls   7.0
+  set-up sync:prepare_static_sources                               excl  0.0038  incl  0.0038  calls   1.0
+  set-up _row_indices                                              excl  0.0005  incl  0.0020  calls   4.0
+  set-up from_torch                         1x1x1x77824            excl  0.0014  incl  0.0014  calls   3.0
+  set-up tilerow_remap                                             excl  0.0005  incl  0.0005  calls   1.0
+  set-up from_torch                         1x1x1x111712           excl  0.0006  incl  0.0006  calls   1.0
+  set-up StateTensor.update                 1x1x111712x96          excl  0.0001  incl  0.0579  calls   1.0
+  set-up from_torch                         1x1x111712x96          excl  0.0577  incl  0.0577  calls   1.0
+  set-up StateTensor.update                 1x1x1216x32            excl  0.0001  incl  0.0040  calls   1.0
+  set-up from_torch                         1x1x1216x32            excl  0.0040  incl  0.0040  calls   1.0
+  set-up _timestep_rows                                            excl  0.0016  incl  0.0016  calls   1.0
+  pre 0.3860 (hooked 0.3860, not hooked -0.0000) | set-up 0.1970 (hooked 0.1969, not hooked 0.0001) | first-forward surplus -0.0050
