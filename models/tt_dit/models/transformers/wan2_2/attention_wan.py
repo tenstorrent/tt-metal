@@ -24,7 +24,9 @@ class WanAttention(Module):
     sdpa_chunk_size_map = {
         (False, 2, 4): (256, 256),
         (False, 8, 4): (256, 256),
-        (True, 2, 2): (128, 512),
+        # Q chunk 256 (was 128): each Q chunk streams all of K/V, so this halves the ring's K/V passes; at 128 the 2x2
+        # ring waited on K/V delivery for about half its time (480p Wan block on bh-31: 103.2 -> 75.2 ms device time).
+        (True, 2, 2): (256, 512),
         (True, 8, 4): (288, 512),
         (True, 32, 4): (224, 512),
     }
