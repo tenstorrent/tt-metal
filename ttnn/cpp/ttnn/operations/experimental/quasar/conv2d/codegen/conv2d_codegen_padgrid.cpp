@@ -258,18 +258,21 @@ std::vector<CoreCoord> padgrid_slots(const Plan& plan, const CoreCoord& grid) {
 }
 
 std::vector<CoreCoord> padgrid_cores(const Plan& plan, const CoreCoord& grid) {
-    const std::vector<CoreCoord> slots = padgrid_slots(plan, grid);
+    std::vector<CoreCoord> slots = padgrid_slots(plan, grid);
     // Only where the output's shards follow the clusters: with the shards row-major, a cluster moved for its band
     // moves away from the shards it stores into.
     if (!holders_of(plan, slots)) {
         return slots;
     }
     std::vector<PadXY> at;
+    at.reserve(slots.size());
     for (const auto& c : slots) {
         at.emplace_back(c.x, c.y);
     }
+    const auto order = band_placement(plan, at);
     std::vector<CoreCoord> cores;
-    for (const i64 i : band_placement(plan, at)) {
+    cores.reserve(order.size());
+    for (const i64 i : order) {
         cores.push_back(slots[i]);
     }
     return cores;
@@ -277,6 +280,7 @@ std::vector<CoreCoord> padgrid_cores(const Plan& plan, const CoreCoord& grid) {
 
 std::optional<std::vector<CoreCoord>> holders_of(const Plan& plan, const std::vector<CoreCoord>& cores) {
     std::vector<std::pair<i64, i64>> rows;
+    rows.reserve(static_cast<std::size_t>(plan.g_m));
     for (i64 m = 0; m < plan.g_m; ++m) {
         rows.push_back(group_out_rows(plan, m));
     }
@@ -300,7 +304,7 @@ std::optional<std::vector<CoreCoord>> holders_of(const Plan& plan, const std::ve
             }
             for (i64 n = 0; n < plan.g_n && !free; ++n) {
                 const CoreCoord& c = cores[n * plan.g_m + m];
-                if (!used.count(c)) {
+                if (!used.contains(c)) {
                     free = c;
                 }
             }

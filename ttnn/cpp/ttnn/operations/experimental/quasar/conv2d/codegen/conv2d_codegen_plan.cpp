@@ -1213,9 +1213,9 @@ std::map<std::pair<i64, i64>, i64> Plan::band_sources(i64 m) const {
         return out;
     }
     const i64 shards = static_cast<i64>(g.in_shard_cores.size());
-    for (auto [s, count] : real_runs_of(m)) {
-        const i64 end = s + count;
-        while (s < end) {
+    for (const auto& [start, count] : real_runs_of(m)) {
+        const i64 end = start + count;
+        for (i64 s = start; s < end;) {
             const i64 k = s / g.in_shard_rows;
             const i64 stop = std::min((k + 1) * g.in_shard_rows, end);
             out[g.in_shard_cores[std::min(k, shards - 1)]] += (stop - s) * g.stick_bytes();
@@ -1601,8 +1601,8 @@ double op_land_neo_channels(const Plan& plan) {
         g.taps_regime ? static_cast<double>(lanes) * g.window_tiles() : static_cast<double>(lanes * g.k_t());
     double out = 0.0;
     if (!plan.out_dram) {
-        out = static_cast<double>(plan.out_shard_rows() / kTile * g.n_t() * (plan.g_n - 1)) /
-              static_cast<double>(plan.g_n);
+        const auto out_tiles = plan.out_shard_rows() / kTile * g.n_t() * (plan.g_n - 1);
+        out = static_cast<double>(out_tiles) / static_cast<double>(plan.g_n);
     }
     return (gather + static_cast<double>(g.k_t() * plan.n_b()) + static_cast<double>(g.has_bias ? plan.n_b() : 0) +
             out) *
@@ -1612,8 +1612,8 @@ double op_land_neo_channels(const Plan& plan) {
 std::pair<double, double> op_rank(const Plan& plan) {
     const LimitTerms terms = plan.limit_terms();
     if (plan.mb2()) {
-        const double chain =
-            terms.engine + static_cast<double>(plan.rounds_per_group * (plan.n_b() / plan.n_sub())) * kWFusedPass;
+        const auto fused_passes = plan.rounds_per_group * (plan.n_b() / plan.n_sub());
+        const double chain = terms.engine + static_cast<double>(fused_passes) * kWFusedPass;
         return {std::max({plan.unit_limit(), chain, op_land_neo_channels(plan)}), chain};
     }
     return {op_land_neo_channels(plan) + terms.engine, terms.engine};
@@ -1675,7 +1675,7 @@ std::optional<Plan> choose_ksplit_plan(const Geometry& geo, i64 grid_x, i64 grid
         for (i64 u = 1; u <= units; ++u) {
             const i64 q = u * kCompute;
             const i64 g_m = ceil_div(units, q);
-            if (seen.count(g_m) || g_m > grid_x) {
+            if (seen.contains(g_m) || g_m > grid_x) {
                 continue;
             }
             seen.insert(g_m);

@@ -99,6 +99,7 @@ const std::vector<std::string> kKsplitWmcBiasArgs = {"wmc_bias_inj"};
 
 std::vector<std::string> ksplit_semaphore_names() {
     std::vector<std::string> names;
+    names.reserve(static_cast<std::size_t>(kKsplitMaxGroups - 1));
     for (i64 s = 0; s < kKsplitMaxGroups - 1; ++s) {
         names.push_back("ks_p" + std::to_string(s));
     }
@@ -107,6 +108,7 @@ std::vector<std::string> ksplit_semaphore_names() {
 
 std::vector<std::string> ksplit_owner_arg_names() {
     std::vector<std::string> names;
+    names.reserve(static_cast<std::size_t>(kKsplitMaxGroups));
     for (i64 b = 0; b < kKsplitMaxGroups; ++b) {
         names.push_back("ks_own" + std::to_string(b));
     }
