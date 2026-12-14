@@ -34,3 +34,28 @@ Results folder: `/home/smarton/fasth3/data/ref-8step-arms/`.
 - Next: read the clips (read script from tt-project/t1818/read1818.py: level rows, sharpness vs arm a, look sheets
   with arm a and arm e, held), the look read on full-size frames, ROWS notes, PATHS note, the dated section in
   /home/smarton/fasth3/private/fl2v-ref/CELLS-base.md, result.json. Hand off by about 22:00 PST.
+
+## State 21:05 PST 12-13 (run 7176, 6 compactions): chain running, read kit ready
+- Chain `chain1831` launched 21:00 PST (detached; log and rc in tt-project/state/runs/7176/chain1831.{log,rc}); arm e6's
+  first job is broker job 016 on yyz2-d35u02 (build job). Job files: /home/smarton/fasth3/data/ref-8step-arms/jobs/
+  (`<tag>.res` = "state secs load brokerid"), clips' rows and frames: .../ref-8step-arms/out/<arm>/.
+  Per arm state: tt-project/t1831/state-arms.txt; broker ids: state-jobs.txt.
+- The chain ends by itself: after e6 and s7 when one of them kept the level 3 of 3 by the numbers (then the look read
+  decides; a single further arm is sent with `ttp detach <name> --idle-ok "waits on the yyz2-d35u02 broker" -- bash
+  tt-project/t1831/send1831.sh chain v11` (or `ep`)), or after all four arms, or at the first arm whose state is not 0.
+- State 6 on a first (build) job = the build did not fit in the 540 s body; a cut build keeps nothing. Do not send the
+  same job again. Quote the job log's last 20 lines and first error line; next candidate: blx04 through its broker
+  (spec's second choice, with the `blx04 reason:` line) or the same box once the CPU renders of tasks 1825/1792 end.
+- Read (CPU, blx04, a few seconds):
+  `tt-project/harness/bin/fasth3-cpu /home/smarton/fasth3/tt-metal/python_env/bin/python tt-project/t1831/read1831.py
+  /home/smarton/fasth3/data/ref-8step-arms/out /home/smarton/fasth3/data/ref-cells-base/out/twolevel-lx/a
+  /home/smarton/fasth3/data/ref-cells-base/out/carry-lx /home/smarton/fasth3/data/ref-cells-base/in-novel e6,s7`
+  It prints the table and the ROWS lines and writes out/read/{rows.md, rows.json, side-<arm>-s<seed>-{1,2}.jpg (a | e |
+  arm at frames 8,24,60 / 120,180,235), full-<arm>-s<seed>.jpg}. Self-tested on task 1818's arm w.
+- Then: look at side-* and full-* pages per seed (held = the sheet's ginger cat on screen in one of the six frames;
+  look fails on a doubled sign or price tag, a repeated product box, sign text with extra letters, a reference-sheet
+  panel in the frame); write tt-project/t1831/held.json and look.json as {"e6": {"42": [true, "why"], ...}} (look true
+  = clean); run the read again; send one `ROWS lightx2v 8-step arms: ...` note per arm and a `PATHS` note; add the
+  dated section to /home/smarton/fasth3/private/fl2v-ref/CELLS-base.md (format: tt-project/t1818/SECTION-cells-base.md,
+  tt-project/t1818/apply_section.py) with its fix line; tp-commit; result.json (cells: rule, e6, s7, v11, ep, table).
+- Order o908 (text brightness of Flash): not this task's; nothing changed for it; the hand-off says nothing on it.
