@@ -335,3 +335,83 @@ a device, same noise), not started here.
 3. Arm A done (about 19:00-20:30 PST): clip to the project host, listen and look first, likeness with measure1735.py
    on yyz2-c21u08 (CPU), final ROWS line, whether the voice goes on after the line; receipts o893, o900.
 4. Clean-up and ledger as listed in the run-7264 section; box hours.
+
+## State at 03:20 PST 12-14 (run 7320): forward-1 compare done; arm A runs; this section is the current one
+
+Arm B (the authors' code at our picture size 1344x768, 243 frames, same start noise, forward 1 only) ended as planned
+(rc 75) at 02:53 PST; its forward took 15,325 s on yyz2-d30u08. Compare (02:58 PST, cmp1841.py, 4 threads, nice 19):
+our port's device dump (task 1808 arm a2, seed 42: yyz2-d30u08:/mnt/raid/smarton/fasth3-t1841/dev/out/a2-s42) against
+the authors' forward00.pt (same box, ref-voice768-s42). Result file: cmp-f1.json there and in
+/home/smarton/fasth3/data/flash-voice-authors/.
+
+`ROWS flash voice vs authors, forward 1: x video 0.999999 | x picture-ref 0.999829 | xa audio 0.999999 | xa voice-ref
+0.997617 | v video 0.998434 | va audio 0.993681` (PCC; noted 03:02 PST)
+
+| what | PCC | rel rms |
+| --- | --- | --- |
+| start noise, video / audio target rows (our host rows against the authors' forward-1 input) | 1.000000 / 1.000000 | 0 |
+| encoded picture reference (1008 rows) | 0.999831 | 2.0% |
+| encoded voice reference (510 rows = 2 identical halves of 255) | 0.997620 | 6.9% |
+| velocity, video target rows (72,576) | 0.998434 | 6.5% |
+| velocity, audio target rows (810) | 0.993681 | 11.3% |
+| after the step: video / audio | 0.999994 / 0.999972 | |
+
+Reading:
+- Forward 1 with a reference voice is as close to the authors' as the Flash first+last text cell on record
+  (/home/smarton/fasth3/data/flash-authors-ref/rows/fl4-early-forwards.txt: 0.9981 video, 0.9946 audio at forward 1).
+  The reference path adds no fault of its own at forward 1.
+- In that first+last cell the audio velocity then drifts (0.9824, 0.9149, 0.8883 at forwards 2-4; final audio latent
+  0.9213): the known Flash drift that ltx-rt-mac and task 1843 work on. It is a candidate for the low likeness, and
+  forward 1 alone cannot rule it out. Arm A's likeness decides between the model's limit and a port fault.
+- A port difference found: the end of the encoded reference voice. Rows 0-239 of each 255-row half differ by 2.9%
+  (rel rms), rows 240-254 by 28%; the last 7 rows grow 0.018, 0.035, 0.071, 0.131, 0.229, 0.350, 0.904 (per-row gap
+  over the global rms). No time shift (lag +-1 PCC 0.42), scale 0.994. voice.wav is 32 kHz stereo, 204,000 samples =
+  6.375 s = 255 rows of 800 samples. So our reference-voice encode treats the end of the clip (padding) differently
+  from the authors'. LightX2V holds voice A through the same encode (0.713 / 0.748 / 0.734, task 1735), so it is
+  unlikely to explain 0.52 against 0.68 alone; a follow-up finds it.
+
+Table rows closed (the table of run 7264):
+- schedule: ours equals the authors'. Grid 1.0, 0.825217, 0.471725, 0.147401, 0.049626, 0.015517, 0; video shift 12,
+  audio shift 3; convention timestep = 1 - sigma, next x = x + (r - t) * v. Forward 1 (video, audio, picture
+  reference, voice reference): timestep 0.0, 0.0, 0.999, 1.0; r 0.01734, 0.06595, 0.999, 1.0. Largest gap between our
+  time levels and theirs: 1.3e-08.
+- reference sound rows: never noised, t == r == 1.0 in both; picture reference rows t == r == 0.999 in both.
+- attention: the device dump ran dense (H3_SOL_ATTN=0) with no low-res steps (MINIMAX_H3_LOWRES_STEPS=0), tree
+  b5fe2096ada7, build a29b7b89691c; the authors' run is dense. No difference.
+- authors' recipe (run.log): gate 0.25, dropped_blocks [9]. Row layout in both: video 1008 picture-reference rows +
+  72,576 target rows (width 96); audio 510 voice-reference rows + 810 target rows (width 32); 1097 prompt rows;
+  sequence 76,001.
+- hashes (arm B's run.log and text-state.json): noise condition 6ee160cb6f5de293, video 28d3fbc08b1b72c6, audio
+  0373310fab9b8f55; reference picture sha256 12f72f26..., voice e5c8efda...; prompt sha256 39ad1fcb...;
+  reference_image_short_edge 768. Frozen noise tensors and forward00.pt stay in ref-voice768-s42 on yyz2-d30u08
+  (56.9 MB) until the clean-up; a copy of the noise is in /home/smarton/fasth3/data/flash-voice-authors/noise-voice-s42.
+
+Arm A (the authors' code as released, their default reference size, 6 forwards + decode; yyz2-d26u08, pid 2620952,
+CPUs 8-31, nice 19, since 00:43 PST): block 36/50 of forward 1 at 02:56 PST, about 242 s a block. Forward 1 ends about
+03:53 PST, 6 forwards about 19:10 PST, the full run about 19:15-20:30 PST 12-14. It is a quality arm (the authors'
+likeness), not a numeric port comparison: its picture reference has more rows than ours. No like-for-like run of all
+6 forwards at our size is planned (no new render on yyz2-d30u08, yyz2-d26u08's cores are taken; about 26 h).
+The authors' CLI refuses first/last pictures with references: arms A and B are the native plain picture + voice
+route, like our a2. The served route (endpoints + voice) is an extension; this task gives no model-limit verdict for it.
+
+finish1841.sh (new, run on the project host once arm A has DONE): fetches authors-export.mp4, records, final latents,
+forward dumps and 5 frames to /home/smarton/fasth3/data/flash-voice-authors/full, makes the 16 kHz tracks, measures
+on yyz2-c21u08 (folder /mnt/raid/smarton/fasth3-t1841/snd, ledger 10272) and prints ROW lines. Rows: authors-s42,
+ours-a2-s42 (must read 0.5184 as in task 1808) and ours-a2-s42-aac<rate> (our track through the export's codec).
+`PRE=1` runs only our rows (the instrument check; result below). The export on yyz2-d26u08 is written with PyAV (in
+the venv; the box has no ffmpeg, so there is no flash.mp4, only authors-export.mp4 and frames/).
+
+### Next steps (run after 7320)
+1. Wake probe: `bash tt-project/t1841/probe1841.sh c 7` (arm A has 6 forwards and DONE, or its job ended).
+   Not `next N`: arm B has ended, so it passes at once.
+2. `ttp detach fin1841 --step none -- bash tt-project/t1841/finish1841.sh` (about 5-8 min); read its ROW lines.
+   No DONE: read run.log's end; a kill in the decode keeps final-latents.pt and final-audio-latents.pt and the six
+   forwards (job1841.sh resumes: `upd26-1841.sh` again).
+3. Look at frames 0000, 0008, 0024, 0120, 0242 in full/frames; read the transcript and the word times of authors-s42:
+   does the voice say the line and go on talking after it (ours: a2-s43 and s44 do, wer 2.6 and 2.4).
+4. Note `ROWS flash voice vs authors: authors <likeness> | ours 0.518 | <within 0.03: the model's limit / higher: a
+   port fault to find>`, with the codec control and "plain picture + voice route, one seed". DUE note if times moved.
+5. Receipts `ttp obligation receipt o893 ...` and `o900 ...`; result.json `message` with the answer for the chat.
+6. Clean-up by the removal rule: our folders on yyz2-d30u08 (ledger 10208), yyz2-d35u02 (10256), yyz2-c21u08
+   (10272), yyz2-d26u08 (10276), after the forward dumps and noise are on the project host; close the entries.
+   Stop the watcher `watch1841f` by its pid.
