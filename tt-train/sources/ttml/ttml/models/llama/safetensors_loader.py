@@ -11,7 +11,7 @@ from contextlib import ExitStack
 from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Iterable, Iterator, Sequence
+from typing import TYPE_CHECKING, Any, Iterable, Iterator, Sequence
 
 import numpy as np
 from safetensors import safe_open
@@ -20,7 +20,8 @@ import ttnn
 import ttml
 from ttml.common.utils import permute_proj_rows, resolve_padded_load_shape, unpermute_proj_rows
 
-from ttml.distributed_checkpointing.formats.hf import BlockTransform, HfSpec, HfTensor, HfTensors
+if TYPE_CHECKING:
+    from ttml.distributed_checkpointing.formats.hf import BlockTransform, HfSpec, HfTensor, HfTensors
 
 from .. import WeightTyingType
 from . import Llama, LlamaConfig, compute_swiglu_intermediate_size
@@ -450,6 +451,8 @@ def hf_layout(config: LlamaConfig, parameter_names: Iterable[str] | None = None)
     """
     if isinstance(parameter_names, (str, bytes)):
         raise TypeError(f"parameter_names must be an iterable of parameter names, not {type(parameter_names).__name__}")
+    from ttml.distributed_checkpointing.formats.hf import HfTensor, HfTensors
+
     names = set(parameter_names) if parameter_names is not None else {_TIED_NAMES[0]}
     return {
         rule.param: HfTensors(
@@ -489,6 +492,8 @@ def patch_hf_config(config: LlamaConfig, hf_config: dict[str, Any]) -> None:
 
 def hf_spec(config: LlamaConfig, parameter_names: Iterable[str] | None = None) -> HfSpec:
     """The HuggingFace conversion spec for a Llama built from *config*."""
+    from ttml.distributed_checkpointing.formats.hf import HfSpec
+
     return HfSpec(
         layout=hf_layout(config, parameter_names),
         patch_hf_config=lambda hf_cfg: patch_hf_config(config, hf_cfg),

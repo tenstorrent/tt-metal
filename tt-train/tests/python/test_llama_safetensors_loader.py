@@ -996,6 +996,13 @@ class TestSplitHfTensors:
             HfTensor("x", (4, 0))
         with expect_error(ValueError, "at least one HfTensor"):
             HfTensors(())
+        # List of HfTensor is coerced to a hashable tuple; non-HfTensor elements and non-callable transforms are refused.
+        from_list_tensors = HfTensors([from_list])
+        assert isinstance(from_list_tensors.tensors, tuple) and hash(from_list_tensors) == hash(HfTensors((from_list,)))
+        with expect_error(TypeError, "HfTensors elements must be HfTensor"):
+            HfTensors(("not-a-tensor",))
+        with expect_error(TypeError, "from_hf and to_hf must be callable"):
+            HfTensors((from_list,), from_hf="bad", to_hf="bad")
         with expect_error(ValueError, "duplicate HF tensor names"):
             HfTensors((HfTensor("dup", (4, 2)), HfTensor("dup", (4, 2))))
         with expect_error(ValueError, "1-D or 2-D tensors, not both"):
@@ -1267,7 +1274,7 @@ class TestWrite:
     def test_export_requires_model_hf_spec_or_layout_when_spec_omitted(self, tmp_path, expect_error):
         with expect_error(TypeError, "does not define hf_spec"):
             hf_format.export(object(), tmp_path / "out")
-        with expect_error(TypeError, "spec must resolve to"):
+        with expect_error(TypeError, "spec must be an HfSpec"):
             hf_format.export(object(), tmp_path / "out", spec="not-a-mapping")
         assert not (tmp_path / "out").exists()
 
@@ -1476,6 +1483,49 @@ class TestWrite:
             with expect_error(ValueError, "a.weight.*overflows to non-finite"):
                 hf_format.write([("a", arr)], layout, out, dtype=np.float16)
             assert not out.exists()
+
+        # Non-real dtypes are refused rather than silently dropping imaginary parts or overflowing.
+        for idx, bad in enumerate(
+            [
+                np.array([[1e5 + 2j, 0.0], [1.0, 2.0]], dtype=np.complex64),
+                np.array([[1e5, 0.0], [1.0, 2.0]], dtype=object),
+                np.array([[10**6, 0], [1, 2]], dtype="timedelta64[s]"),
+            ]
+        ):
+            out = tmp_path / f"non_real_{idx}"
+            with expect_error(ValueError, "cannot export"):
+                hf_format.write([("a", bad)], layout, out, dtype=np.float16)
+            assert not out.exists()
+
+    def test_sync_config_json_validates_types_and_dotdot_out_dir_does_not_leak(self, tmp_path, expect_error):
+        a = np.zeros((4, 2), np.float32)
+        b = np.zeros((4, 2), np.float32)
+        bad_json_src = tmp_path / "bad_json_src"
+        bad_json_src.mkdir()
+        (bad_json_src / "config.json").write_text("[1, 2, 3]", encoding="utf-8")
+        with expect_error(ValueError, "JSON object"):
+            hf_format.write(
+                [("a", a), ("b", b)], self.LAYOUT, tmp_path / "o_bad_json", dtype=np.float32, hf_source_dir=bad_json_src
+            )
+
+        good_src = tmp_path / "good_src"
+        good_src.mkdir()
+        (good_src / "config.json").write_text('{"torch_dtype": "float32"}', encoding="utf-8")
+        with expect_error(TypeError, "patch_hf_config must return a mapping or None"):
+            hf_format.write(
+                [("a", a), ("b", b)],
+                self.LAYOUT,
+                tmp_path / "o_bad_ret",
+                dtype=np.float32,
+                hf_source_dir=good_src,
+                patch_hf_config=lambda cfg: True,
+            )
+
+        # A ".." segment whose parent does not exist must not be created or leaked.
+        dotdot_out = tmp_path / "ghost_sub" / ".." / "dotdot_target"
+        hf_format.write([("a", a), ("b", b)], self.LAYOUT, dotdot_out, dtype=np.float32)
+        assert not (tmp_path / "ghost_sub").exists()
+        assert (tmp_path / "dotdot_target" / "model.safetensors").is_file()
 
     def test_write_rejects_non_callable_patch_hf_config_before_reading_parameters(self, tmp_path, expect_error):
         consumed = False
@@ -1738,15 +1788,17 @@ class TestExportFromCheckpointValidation:
         with expect_error(ValueError, "map the same tied parameter"):
             hf_format.export_from_checkpoint(ckpt, dup_layout, tmp_path / "dup_out")
 
-        # Pre-built HfSpec using the alias name ("Llama/fc/weight") succeeds and passes ordered names to iter_canonical.
+        # Pre-built HfSpec using the alias name ("Llama/fc/weight") succeeds and passes ordered names.
         expected_arr = np.arange(8, dtype=np.float32).reshape(1, 1, 4, 2)
         seen_calls: list[tuple[str | None, list[str]]] = []
 
-        def fake_iter_canonical(path, *, role=None, names=None):
+        def fake_iter_canonical(path, index, *, role=None, names=None):
             seen_calls.append((role, list(names)))
             yield "Llama/fc/weight", expected_arr
 
-        monkeypatch.setattr("ttml.distributed_checkpointing.formats.hf._writer.iter_canonical", fake_iter_canonical)
+        monkeypatch.setattr(
+            "ttml.distributed_checkpointing.formats.hf._writer._iter_canonical_from_index", fake_iter_canonical
+        )
         alias_spec = HfSpec(layout={"Llama/fc/weight": HfTensors((HfTensor("model.embed_tokens.weight", (4, 2)),))})
         out = hf_format.export_from_checkpoint(ckpt, alias_spec, tmp_path / "ok_out")
         assert seen_calls == [("param", ["Llama/fc/weight"])]
@@ -1782,12 +1834,14 @@ class TestExportFromCheckpointValidation:
 
         yielded_order: list[str] = []
 
-        def fake_iter_canonical(path, *, role=None, names=None):
+        def fake_iter_canonical(path, index, *, role=None, names=None):
             for name in names:
                 yielded_order.append(name)
                 yield name, np.zeros((1, 1, 4, 2), dtype=np.float32)
 
-        monkeypatch.setattr("ttml.distributed_checkpointing.formats.hf._writer.iter_canonical", fake_iter_canonical)
+        monkeypatch.setattr(
+            "ttml.distributed_checkpointing.formats.hf._writer._iter_canonical_from_index", fake_iter_canonical
+        )
         out = hf_format.export_from_checkpoint(
             ckpt, ProviderWithNoPatchSpec(), tmp_path / "out_none", hf_source_dir=src
         )
@@ -1805,6 +1859,65 @@ class TestExportFromCheckpointValidation:
             patch_hf_config=lambda c: c.update(custom="from_kwarg"),
         )
         assert json.loads((out_kw / "config.json").read_text(encoding="utf-8"))["custom"] == "from_kwarg"
+
+    def test_real_iter_canonical_preserves_names_order_and_releases_references(self, tmp_path, monkeypatch):
+        import weakref
+        from ttml.distributed_checkpointing import _canonical as canonical_mod
+        from ttml.distributed_checkpointing._index import Entry
+        from ttml.distributed_checkpointing._topology import Label, Placement
+
+        label = Label.normalized([Placement.replicate()], [1], [(0,)], rank=4)
+        tied_emb = Entry(
+            key="model/Llama/tok_emb/weight",
+            role="param",
+            dtype="F32",
+            layout="TILE",
+            global_shape=(1, 1, 4, 2),
+            canonical_shape=(1, 1, 4, 2),
+            transform=Identity(),
+            label=label,
+            tp_split=(1, 1, 1, 1),
+            chunks=[],
+            live_keys=("model/Llama/tok_emb/weight", "model/Llama/fc/weight"),
+        )
+        ckpt = tmp_path / "real_order_ckpt"
+        self._write_fake_index(
+            ckpt,
+            {
+                "model/Llama/blocks/10/w": self._entry("model/Llama/blocks/10/w", (1, 1, 4, 2), dtype="F32"),
+                "model/Llama/blocks/2/w": self._entry("model/Llama/blocks/2/w", (1, 1, 4, 2), dtype="F32"),
+                "model/Llama/tok_emb/weight": tied_emb,
+            },
+        )
+        refs: dict[str, weakref.ref] = {}
+
+        def fake_read_chunks(ckpt_dir, index, entry, files):
+            arr = np.ones((1, 1, 4, 2), dtype=np.float32)
+            refs[entry.key] = weakref.ref(arr)
+            return arr
+
+        monkeypatch.setattr(canonical_mod, "_read_chunks", fake_read_chunks)
+        requested = ["Llama/tok_emb/weight", "Llama/blocks/2/w", "Llama/blocks/10/w"]
+        gen = dcp.iter_canonical(str(ckpt), role="param", names=requested)
+        got_names: list[str] = []
+        for name, arr in gen:
+            got_names.append(name)
+            del arr
+            # Reference to the just-yielded array is released while iter_canonical is still suspended.
+            assert refs[f"model/{name}"]() is None
+        assert got_names == requested
+
+        # Multi-alias request keeps array alive across alias 1 (a copy) and frees it right after alias 2.
+        refs.clear()
+        gen2 = dcp.iter_canonical(str(ckpt), role="param", names=["Llama/tok_emb/weight", "Llama/fc/weight"])
+        n1, a1 = next(gen2)
+        assert n1 == "Llama/tok_emb/weight"
+        del a1
+        assert refs["model/Llama/tok_emb/weight"]() is not None
+        n2, a2 = next(gen2)
+        assert n2 == "Llama/fc/weight"
+        del a2
+        assert refs["model/Llama/tok_emb/weight"]() is None
 
 
 def loaded_model(directory, dtype=ml_dtypes.bfloat16, stored=None, **config_overrides):
@@ -1937,9 +2050,16 @@ class TestExportHfModel:
     def test_rejects_layout_with_parameters_missing_from_model(self, tmp_path, expect_error, dtype):
         model, _ = loaded_model(tmp_path / "source", weight_tying=WeightTyingType.Enabled)
         untied_layout = hf_layout(coverage_config(weight_tying=WeightTyingType.Disabled))
+        with expect_error(ValueError, "map the same tied parameter"):
+            hf_format.export(model, tmp_path / "export_dup", dtype=dtype, spec=untied_layout)
+        assert not (tmp_path / "export_dup").exists()
+
+        extra_layer_layout = hf_layout(
+            coverage_config(weight_tying=WeightTyingType.Enabled, num_hidden_layers=N_LAYERS + 1)
+        )
         with expect_error(RuntimeError, "has no parameters"):
-            hf_format.export(model, tmp_path / "export", dtype=dtype, spec=untied_layout)
-        assert not (tmp_path / "export").exists()
+            hf_format.export(model, tmp_path / "export_missing", dtype=dtype, spec=extra_layer_layout)
+        assert not (tmp_path / "export_missing").exists()
 
     @pytest.mark.parametrize("tying", TYINGS, ids=lambda v: v.name)
     def test_a_dcp_checkpoint_exports_offline_as_the_live_model_does(self, tmp_path, tying):

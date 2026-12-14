@@ -57,18 +57,23 @@ class HfTensors:
     to_hf: BlockTransform | None = None
 
     def __post_init__(self) -> None:
-        if not self.tensors:
+        tensors = tuple(self.tensors)
+        object.__setattr__(self, "tensors", tensors)
+        if not tensors:
             raise ValueError("HfTensors requires at least one HfTensor")
-        if len({t.name for t in self.tensors}) != len(self.tensors):
-            raise ValueError(f"{[t.name for t in self.tensors]}: duplicate HF tensor names in HfTensors")
+        for tensor in tensors:
+            if not isinstance(tensor, HfTensor):
+                raise TypeError(f"HfTensors elements must be HfTensor, got {type(tensor).__name__}")
+        if len({t.name for t in tensors}) != len(tensors):
+            raise ValueError(f"{[t.name for t in tensors]}: duplicate HF tensor names in HfTensors")
         if (self.from_hf is None) != (self.to_hf is None):
-            raise ValueError(f"{[t.name for t in self.tensors]}: from_hf and to_hf must both be set or both be None")
-        if len({len(t.shape) for t in self.tensors}) > 1:
-            raise ValueError(f"{[t.name for t in self.tensors]}: a parameter holds 1-D or 2-D tensors, not both")
-        if not self.is_row_vector and len({t.shape[1] for t in self.tensors}) > 1:
-            raise ValueError(
-                f"{[t.name for t in self.tensors]}: 2-D tensors stacked by rows must share one column count"
-            )
+            raise ValueError(f"{[t.name for t in tensors]}: from_hf and to_hf must both be set or both be None")
+        if self.from_hf is not None and (not callable(self.from_hf) or not callable(self.to_hf)):
+            raise TypeError(f"{[t.name for t in tensors]}: from_hf and to_hf must be callable")
+        if len({len(t.shape) for t in tensors}) > 1:
+            raise ValueError(f"{[t.name for t in tensors]}: a parameter holds 1-D or 2-D tensors, not both")
+        if not self.is_row_vector and len({t.shape[1] for t in tensors}) > 1:
+            raise ValueError(f"{[t.name for t in tensors]}: 2-D tensors stacked by rows must share one column count")
 
     @property
     def is_row_vector(self) -> bool:
