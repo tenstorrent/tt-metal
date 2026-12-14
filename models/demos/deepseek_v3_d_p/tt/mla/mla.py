@@ -205,6 +205,17 @@ class ttMLA:
         return is_blackhole and tp_factor == 4 and ttMLA.replicates_wkv_b1(config, tp_factor, has_indexer)
 
     @staticmethod
+    def replicated_weight_names(config, mesh_device, tp_axis: int, has_indexer: bool) -> tuple[str, ...]:
+        """Head weights the offline cache stores replicated alongside their TP shards."""
+        tp = mesh_device.shape[tp_axis]
+        names = []
+        if ttMLA.replicates_wkv_b1(config, tp, has_indexer):
+            names.append("wkv_b1")
+        if ttMLA.uses_all_to_all_matmul(config, tp, has_indexer, mesh_device.arch() == ttnn.Arch.BLACKHOLE):
+            names.append("wkv_b2")
+        return tuple(names)
+
+    @staticmethod
     def merges_qkv_a(config, tp_factor: int, kv_only: bool, has_indexer: bool) -> bool:
         """True when q_a and kv_a run as one merged projection with a TP all-reduce."""
         return (
@@ -592,6 +603,7 @@ class ttMLA:
         host indexer weights are missing — never silently builds a dense-only cache for a sparse layer."""
         resolved_has_indexer = resolve_has_indexer(config, state_dict=state_dict, explicit=has_indexer)
         ttMLA.check_supported(config, layer_idx, resolved_has_indexer, mesh_device.shape[tp_axis])
+        replicas = ttMLA.replicated_weight_names(config, mesh_device, tp_axis, resolved_has_indexer)
         ttMLA._convert_and_cache_weights(
             state_dict,
             mesh_device,
@@ -602,10 +614,8 @@ class ttMLA:
             cache_path,
             device=None,
             kv_only=kv_only,
-            replicate_wkv_b1=ttMLA.replicates_wkv_b1(config, mesh_device.shape[tp_axis], resolved_has_indexer),
-            replicate_wkv_b2=ttMLA.uses_all_to_all_matmul(
-                config, mesh_device.shape[tp_axis], resolved_has_indexer, mesh_device.arch() == ttnn.Arch.BLACKHOLE
-            ),
+            replicate_wkv_b1="wkv_b1" in replicas,
+            replicate_wkv_b2="wkv_b2" in replicas,
             tp_shard_q_a_norm=ttMLA.uses_q_distnorm(
                 config, mesh_device.shape[tp_axis], kv_only, resolved_has_indexer, use_fused_rmsnorm
             ),
