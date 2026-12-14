@@ -1,0 +1,47 @@
+{
+ "epsilon": {
+  "temporal": {
+   "F_full": {
+    "joint": {
+     "delivered": 0.0,
+     "lossless": 0.0
+    },
+    "strict": {
+     "delivered": 0.0,
+     "lossless": 0.0
+    }
+   },
+   "F_worst": {
+    "joint": {
+     "delivered": 0.0,
+     "lossless": 0.0
+    },
+    "strict": {
+     "delivered": 0.0,
+     "lossless": 0.0
+    }
+   },
+   "P_full": {
+    "joint": {
+     "delivered": 0.0,
+     "lossless": 0.0
+    },
+    "strict": {
+     "delivered": 0.0,
+     "lossless": 0.0
+    }
+   },
+   "P_worst": {
+    "joint": {
+     "delivered": 0.0,
+     "lossless": 0.0
+    },
+    "strict": {
+     "delivered": 0.0,
+     "lossless": 0.0
+    }
+   }
+  }
+ },
+ "note": "table of zeros used only by cal1895v2.sh to run the gate code on the control against itself"
+}

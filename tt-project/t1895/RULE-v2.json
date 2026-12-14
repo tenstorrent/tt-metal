@@ -1,0 +1,200 @@
+{
+ "task": "FastH3 1895: Flash arm A first + last, FastH3's rows for ltx-rt-mac's acceptance protocol",
+ "version": 2,
+ "status": "corrected successor of RULE.json: it restores the gate semantics ltx-rt-mac predeclared (notes 5e68fab92ee744b1, d15c8361f2a0ded9). No threshold is adjusted: every epsilon was 0 and is 0. RULE.json is kept unchanged with its hash; nothing is overwritten. A-fl stays unaccepted; FastH3 gives no verdict on the arm.",
+ "frozen": "2026-12-14 09:50 PST, after the twelve cohort clips were rendered (broker jobs ended 08:51, 09:24, 09:31 PST) and before FastH3 opened any cohort clip, sidecar, job log or row; never rewritten",
+ "predecessor": {
+  "file": "RULE.json",
+  "sha256": "bb774f6ca2124189afe378adb87fc7c3920637da624831a4ef58a1865ad08887",
+  "frozen": "2026-12-14 about 08:03-08:10 PST, sent as reply efc5634f476216fe",
+  "what_was_wrong": [
+   "worst-window gate was max_w(X_A(w) - X_D(w)): a different, stricter gate than the predeclared max_w X_A(w) - max_w X_D(w)",
+   "author gate used min_f(q(A,R) - q(D,R)) instead of min_f q(A,R) >= min_f q(D,R) - epsilon",
+   "pulse was pulse1432's chunk-phase amplitude, not the protocol's P (RMS over transitions of the signed mean luma change)",
+   "luma was the stored Y plane, not BT.709 luma from decoded RGB",
+   "one epsilon per measure and representation, not per statistic, mask and representation",
+   "an empty mask counted as a miss; the protocol says pending"
+  ]
+ },
+ "protocol": {
+  "file": "a-fl-acceptance-protocol.md",
+  "bytes": 21481,
+  "sha256": "0a99173556d1aaadb5c52e922055ef440481952ba053b8b3d8d30d2cda7492a5",
+  "read": "hash verified and the file read in full by FastH3 about 09:35 PST 2026-12-14 (read only)",
+  "correction_notes": [
+   "5e68fab92ee744b1",
+   "d15c8361f2a0ded9"
+  ]
+ },
+ "manifest": {
+  "file": "MANIFEST.json",
+  "sha256": "dea5981011cd0b91fa0f5560633f2368709a6d568b96b2b955941d548c141da9",
+  "cases": "ex4, ex2, ex5 x seeds 45, 46; six D/A pairs; no ex3 fallback, no seed replacement"
+ },
+ "chronology_pst_2026_12_14": [
+  "07:04 protocol dated (ltx-rt-mac)",
+  "about 08:03-08:10 RULE.json frozen on task 1882's dense control only; hash sent (reply efc5634f476216fe)",
+  "08:21 MANIFEST.json frozen; hash sent (reply 71e538be4145fe55)",
+  "08:29-08:47 first round, broker jobs 234, 245, 249 on yyz2-d30u08: each rc 126 after 1 s (job1895.sh staged at mode 664, Permission denied); no device opened, no clip; fix chmod 755 only, contents and sha256 unchanged",
+  "08:48 second round sent: ex4r (broker job 250) ended rc 0 at 08:51:23; ex2r ended rc 0 at 09:24:10; ex5r ended rc 0 at 09:31:25",
+  "08:55 ltx-rt-mac's rule correction received through the coordinator",
+  "09:28 path of the exact protocol file given; about 09:35 hash verified, file read",
+  "about 09:40 file names of the kit folder and of out/t1895ex2-served/ listed on the box (names only)",
+  "09:40-09:47 acc1895v2.py written; decoder checked and calibrated three times on the control's bytes only (task 1882's clip, seed 42)",
+  "09:50 RULE-v2.json frozen"
+ ],
+ "outcome_exposure": "Up to the freeze FastH3 has opened no cohort clip, sidecar, results line, job log or row and has computed no A/D figure. It has read only the chain driver's log (send and end lines with exit codes, broker job ids, durations) and listed file names. Whether ltx-rt-mac or anyone else opened the clips is not known to FastH3.",
+ "epsilon": {
+  "temporal": {
+   "F_full": {
+    "joint": {
+     "lossless": 0.0,
+     "delivered": 0.0
+    },
+    "strict": {
+     "lossless": 0.0,
+     "delivered": 0.0
+    }
+   },
+   "F_worst": {
+    "joint": {
+     "lossless": 0.0,
+     "delivered": 0.0
+    },
+    "strict": {
+     "lossless": 0.0,
+     "delivered": 0.0
+    }
+   },
+   "P_full": {
+    "joint": {
+     "lossless": 0.0,
+     "delivered": 0.0
+    },
+    "strict": {
+     "lossless": 0.0,
+     "delivered": 0.0
+    }
+   },
+   "P_worst": {
+    "joint": {
+     "lossless": 0.0,
+     "delivered": 0.0
+    },
+    "strict": {
+     "lossless": 0.0,
+     "delivered": 0.0
+    }
+   }
+  },
+  "author": {
+   "rgb_psnr_db": {
+    "mean": {
+     "lossless": 0.0,
+     "delivered": 0.0
+    },
+    "min": {
+     "lossless": 0.0,
+     "delivered": 0.0
+    }
+   },
+   "luma_psnr_db": {
+    "mean": {
+     "lossless": 0.0,
+     "delivered": 0.0
+    },
+    "min": {
+     "lossless": 0.0,
+     "delivered": 0.0
+    }
+   },
+   "luma_pcc": {
+    "mean": {
+     "lossless": 0.0,
+     "delivered": 0.0
+    },
+    "min": {
+     "lossless": 0.0,
+     "delivered": 0.0
+    }
+   }
+  },
+  "how": "largest absolute difference among three repeats on identical control bytes, per statistic, mask and representation: every one 0.0 (deterministic paths)"
+ },
+ "luma": "decode to 8-bit rgb24 with PyAV frame.to_ndarray(format='rgb24') (libswscale default conversion); Y = 0.2126 R + 0.7152 G + 0.0722 B, float32, 0-255 units. The delivered mp4 carries no colour tags.",
+ "decoder": {
+  "used": "PyAV 17.1.0 (libavcodec 62.28.101, libswscale 9.5.101), numpy 1.26.4 on yyz2-d30u08 (no ffmpeg binary on that box)",
+  "equality_receipt": "control's delivered mp4, 243 frames: PyAV rgb24 sha256 26b66afbc1e7ab7bf05565a286741d8a2542099e9793583b6f70910576e01907 on the box and on the project host = ffmpeg 4.4.2 binary rgb24 (-vsync 0 -f rawvideo -pix_fmt rgb24) on the project host",
+  "lossless_rgb24_sha256": "4bb307876b35f81ee6ebaa69ece11fce2048c02b23a84393c95155acbcc8c2e8 (control's .yuv through the same PyAV call; no ffmpeg-binary comparison for this path)"
+ },
+ "window": "frames 24..242 inclusive, 218 transitions; a sliding window = 24 transitions, 195 complete windows",
+ "masks": {
+  "blocks": "16x16 luma blocks, outer ring excluded: 46 x 82 = 3772",
+  "motion": "block mean of the per-pixel temporal standard deviation (ddof 0) over frames 24..242, on the LOSSLESS clip",
+  "joint": "lowest 20 % (754 blocks) by max(motion A, motion D), stable row-major tie break",
+  "strict": "intersection of A's own lowest 20 % and D's own lowest 20 %",
+  "own": "each clip's own lowest 20 %: printed as a diagnostic, no pass line",
+  "reuse": "masks are made once from the lossless pair; the same block indices serve both clips and both representations",
+  "empty": "an empty strict mask gives no row and the case is PENDING. FastH3 freezes no input-defined background region here."
+ },
+ "statistics": {
+  "F": "f[t] = mean absolute adjacent-frame pixel-luma change over the mask; F_full = mean over the 218 transitions; F_worst = max over the 195 windows of the window mean",
+  "P": "g[t] = signed mean luma change over the mask; P_full = RMS of g over the 218 transitions; P_worst = max over the 195 windows of the window RMS (plain RMS, not mean-removed)",
+  "reported": "absolute grey levels, A - D, the ratio A / D (unavailable when D is 0, never a pass), mask counts, first frame of each worst window, the full series"
+ },
+ "gates": {
+  "temporal": "for X in F, P; per mask (joint, strict); per representation (lossless, delivered): X_full(A) - X_full(D) <= epsilon[X_full] AND max_w X_A(w) - max_w X_D(w) <= epsilon[X_worst]",
+  "author": "for q in RGB PSNR, luma PSNR, luma PCC (per frame, A-R and D-R on aligned frames): mean_f q(A,R) >= mean_f q(D,R) - epsilon[q][mean] AND min_f q(A,R) >= min_f q(D,R) - epsilon[q][min]. PSNR = 10 log10(255^2 / MSE); PCC = centred Pearson over luma pixels of a frame; a constant-array pair is equal only if equal, else undefined (no PCC of 1 is made up); zero MSE is reported as exact equality. All 243 frame values, the minima and their frame indices are saved. A-D is printed in rows of its own and is no author pass.",
+  "author_tool": "not pinned here: the author tool with these gates is pinned and run three times on D-R bytes in an addendum (RULE-v2-author) before any A-R figure is computed; that addendum names R's representation, and anything not lossless on both sides is labelled so. Until then the author epsilons above are the first calibration's zeros (clipcmp1792.py, 350 numbers, spread 0.0).",
+  "case": "a case passes FastH3's temporal lines only if all 16 gates pass (4 statistics x 2 masks x 2 representations); PENDING if a mask is empty or a file or result is missing; no averages across cases; no five of six; no seed replacement; no retuning"
+ },
+ "diagnostics_no_pass_line": [
+  "same-window worst difference max_w(X_A(w) - X_D(w)) (the first rule's gate)",
+  "each clip's own stillest blocks",
+  "ratios",
+  "Console LightX2V's figure ('at or under Console: yes / no')",
+  "background stability",
+  "rows by the first rule (acc1895.py), printed beside"
+ ],
+ "not_judged_here": "VBench (the scorer's lines, owner task 1879), full-rate playback and endpoints, listening and lip sync, lossless/delivered checks beyond these rows, the paired speed claim: other owners. FastH3 gives no verdict on the arm.",
+ "calibration": {
+  "control": "t1882af-served-ex4s-n243-f6-e-s42-d5 (task 1882's dense control, seed 42, not a clip of the cohort)",
+  "control_lossless_sha256": "6cb321512a8f40c82473298357396be32de3cb7944aa0166db7f790afd331f5d",
+  "control_delivered_sha256": "a69e9fab0f6d9a953398c12130456ce457b3d97bbc692f6978d4a823432c8839",
+  "three_encodes": "cal/enc1.mp4, enc2.mp4, enc3.mp4 (first calibration): each sha256 a69e9fab0f6d9a953398c12130456ce457b3d97bbc692f6978d4a823432c8839",
+  "single_three_runs_rows_sha256": "7681aa5cb73b522bea9df83cf789fb968b07c2ebd24d6eb89d6e7373c985bd62 (three equal; run i reads the delivered encode i)",
+  "pair_three_runs_rows_sha256": "08176d690c245ac0b37455204cccd828a1ad8b1b49783145284537eb38551bdf (three equal; control against itself, delivered = the device job's mp4 against encode i: every A - D exactly 0)",
+  "control_rows_own_mask": {
+   "lossless": {
+    "F_full": 0.28429395518057565,
+    "F_worst": 0.3019882690218182,
+    "P_full": 0.11549446335943536,
+    "P_worst": 0.13991512213445556
+   },
+   "delivered": {
+    "F_full": 0.06075751021805559,
+    "F_worst": 0.08280293710148341,
+    "P_full": 0.035605607454153004,
+    "P_worst": 0.05321959320803461
+   }
+  },
+  "log": "cal-v2/cal.log sha256 d9014d3a04089cbdfb50744ec7d58059522d93c6c7672c86260bda9c0683b7c5 (09:44:43-09:46:09 PST, yyz2-d30u08, 1-minute load 4.02 at the start)"
+ },
+ "tools": {
+  "tt-project/t1895/acc1895v2.py": "7388edfc5ce68aae8021fd94de2f54aa15854255bce512ff9ac71580c6e68be8",
+  "tt-project/t1895/box/cal1895v2.sh": "fcc5fd50b4a1370f08b0fb3dcb77701c606a81ab2b43414ce149309adcf7d982",
+  "tt-project/t1895/box/rows1895v2.sh": "23c176bf5d7d86ff1340623337792b1f221ae86eec4f35ad0ebd0385011ac485",
+  "tt-project/t1895/box/eps0-v2.json": "6a29272d6d0864ef5a1e332d5a0254821384560b82c0bc691ea4320fff3886c9",
+  "tt-project/t1895/acc1895.py (first rule, rows printed beside)": "9d52c7dc221a38a47f34ac451d962b68c5c040ce52408b5244bf74a8317c1d48",
+  "tt-project/t1895/box/enc1895.py": "979b8504685beae7272a894ddd6bd1df985a341b99d498fcea6d946014d838ca",
+  "exporter models/tt_dit/utils/video.py at bd5ff4ccf50eb7234ecdc47f401e9c4c3e2b77ae": "f063b9bbee8200b920feae340364be82682734603e59b064e06c49255a60247b"
+ },
+ "deviations_from_the_protocol_text": [
+  "lossless = the raw yuv420p frames (1344x768, 8 bit) and raw sound samples a device job keeps, not RGB tensors",
+  "decoder = PyAV, not the ffmpeg binary (byte-equal rgb24 on the control's delivered mp4)",
+  "calibration control = task 1882's dense control, not a dense clip of the cohort",
+  "this successor was frozen after the cohort clips were rendered, though before any was opened",
+  "mask bitmaps are saved in each case's JSON with the rows hash; lossless frames stay on yyz2-d30u08"
+ ],
+ "luma_note": "luma lines are read on raw clips; the serving host corrects them for users"
+}

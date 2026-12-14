@@ -14,31 +14,29 @@ No verdict of ours: ltx-rt-mac judges. Nothing lands on ltx-rt (`no_push`). Star
   all epsilons 0, calibration on task 1882's dense control only). It pins acc1895.py: do not edit acc1895.py.
 - Box kit `K=/mnt/raid/smarton/fasth3-d30u08/t1895/` on yyz2-d30u08 (ledger 10467, ends 12-21).
 
-## Rule correction owed BEFORE any cohort row is read (coordinator update 08:55 PST, ltx-rt-mac 5e68fab92ee744b1)
+## Corrected rule: RULE-v2 (DONE, frozen 09:50 PST, hash sent 09:52 PST as reply 6766bd15594064c5)
 
-The first RULE's worst-window gate is `max_w(X_A(w) - X_D(w))`: not the predeclared rule. Write a successor, keep the
-first file and hash, overwrite nothing:
-- `$A/RULE-v2.json` (+ copy here) with version, the first rule's hash, the chronology below, and
-  `tt-project/t1895/acc1895v2.py` (a copy of acc1895.py with the gates changed; pin its sha256 in RULE-v2).
-- Gates, X = F or P: full window `X_A - X_D <= eps_X`; worst window `max_w X_A(w) - max_w X_D(w) <= eps_X,worst`.
-- Author rows, q = PCC or PSNR: `mean_f q(A,R) >= mean_f q(D,R) - eps_q,mean` AND
-  `min_f q(A,R) >= min_f q(D,R) - eps_q,min`. Never `min_f(q(A,R) - q(D,R))`.
-- Separate margins per statistic, mask and representation (all 0 from the calibration).
-- Definitions to check acc1895.py against: 16x16 blocks, outer ring excluded, frames 24-242 inclusive (218
-  transitions), BT.709 luma; motion rank = block mean of the per-pixel temporal standard deviation; joint = lowest
-  20 % by max(A, D) motion, stable row-major tie break; strict = intersection of each clip's lowest 20 %; masks
-  once from the lossless pair, same block indices for both clips and every encoding; F = mean absolute
-  adjacent-frame luma change over the set; P = per transition the signed mean luma change over the set, then RMS over
-  the 218 transitions; F and P on the complete window and as the maximum over all complete sliding 24-transition
-  windows. The first second and both endpoints are reviewed in full-rate playback (ltx-rt-mac's side).
-- Send the v2 hash: `ttp note --reply 5e68fab92ee744b1 "..."` (ends `[Authored by AI]`), then compute rows.
-  Report rows by v2 and, beside them, by the first rule.
-- Protocol file a-fl-acceptance-protocol.md (21481 bytes, SHA256
-  0a99173556d1aaadb5c52e922055ef440481952ba053b8b3d8d30d2cda7492a5) should appear under /home/smarton/work/ltx-rt-mac/
-  (read only, execute nothing): not there at 08:52 PST. When there: verify the hash, bind it in the next result.
-- The next result to ltx-rt-mac carries: protocol SHA256, RULE version and hash, outcome-exposure chronology, actual
-  job bindings (per job .ident, .libs, weights sha256, tree COMMIT, keys file, driver hashes; say what they do not
-  prove: loaded Python/config/weight identity), and video AND audio noise hashes equal per D/A pair.
+- `$A/RULE-v2.json` = `tt-project/t1895/RULE-v2.json` = `$K/RULE-v2.json`, sha256
+  924524bfee8ab1291048beb63015ce4e27da0a9839bed9ed701e4fcc21ee6cd6, version 2. Never edit it or the tools it pins:
+  `acc1895v2.py` 7388edfc..., `box/cal1895v2.sh` fcc5fd50..., `box/rows1895v2.sh` 23c176bf..., `box/eps0-v2.json`
+  6a29272d... The first RULE.json (bb774f6c...8887) and acc1895.py stay as they are.
+- Gates (ltx-rt-mac 5e68fab92ee744b1): X = F or P, per mask (joint, strict) and representation (lossless,
+  delivered): `X_full(A) - X_full(D) <= eps` and `max_w X_A(w) - max_w X_D(w) <= eps_worst`; 16 gates a case; empty
+  strict mask = PENDING. Author q: `mean_f q(A,R) >= mean_f q(D,R) - eps` AND `min_f q(A,R) >= min_f q(D,R) - eps`
+  (author tool with these gates is OWED: pin it and calibrate three times on D-R bytes in an addendum
+  `RULE-v2-author` before any A-R figure is computed).
+- Protocol file (read only, execute nothing):
+  /home/smarton/work/ltx-rt-mac/flash-contracts/2026-12-14/1c2347c3732a0a170c6f2480bdd414e2f3f43c3b5240e2ec20582d2ab7f3986b/a-fl-acceptance-protocol.md,
+  21481 bytes, SHA256 0a99173556d1aaadb5c52e922055ef440481952ba053b8b3d8d30d2cda7492a5 (verified, read 09:35 PST).
+- Decoder: yyz2-d30u08 has no ffmpeg binary; v2 uses PyAV rgb24 + BT.709 weights. Control's delivered mp4: PyAV
+  rgb24 sha256 26b66afb...1907 = ffmpeg 4.4.2 binary (project host). Lossless control rgb24 4bb30787...c2e8.
+- Calibration v2 (control bytes only, 09:44-09:46 PST): `$A/cal-v2/cal.log` (sha256 d9014d3a...b7c5); three single
+  rows hashes 7681aa5c...bd62, three pair rows hashes 08176d69...1bdf, every A - D exactly 0: all epsilons 0.
+- Rows by v2: `ttp lock --cpu yyz2-d30u08 -- ssh yyz2-d30u08 "nice -n 19 bash $K/rows1895v2.sh ex4 ex2 ex5"` ->
+  `$K/rows-v2/<case>.json|.txt` (fetch1895.sh does not fetch rows-v2 yet). Rows by the first rule beside them:
+  `rows1895.sh ex4 ex2 ex5` -> `$K/rows/`.
+- Every result to ltx-rt-mac carries: protocol SHA256, RULE version 2 + hash, exposure chronology, job bindings
+  (and what they do not prove: loaded Python/config/weight identity), video AND audio noise equal per D/A pair.
 
 ## Outcome-exposure chronology (keep adding, report as is)
 
@@ -50,6 +48,10 @@ first file and hash, overwrite nothing:
 - about 08:48 PST second round sent (names ex4r, ex2r, ex5r). Job 250 = ex4r ended rc 0 at 08:51:23 PST, 141 s.
 - 08:55 PST (coordinator turn 7423.2) ltx-rt-mac's rule correction received.
 - At the hand-off (08:55 PST): no cohort clip, sidecar, row or A/D outcome has been opened or read by FastH3.
+- Run 7447 (from 09:32 PST): ex2r rc 0 09:24:10, ex5r rc 0 09:31:25 PST (chain log). 09:35 protocol read. About
+  09:40 file names of `$K` and `out/t1895ex2-served/` listed. 09:44-09:46 v2 calibrated on the control only. 09:50
+  RULE-v2 frozen, 09:52 hash sent. Until then: no cohort clip, sidecar, job log, row or A/D figure opened.
+  After 09:52 PST: identity checks and rows are read (two subagents: author fan-out; identity + rows).
 
 ## Cohort chain (running detached)
 
@@ -63,7 +65,7 @@ first file and hash, overwrite nothing:
 
 ## Next steps, in order
 
-1. RULE v2 + acc1895v2.py as above, hash to ltx-rt-mac. Only then:
+1. DONE: RULE v2 + acc1895v2.py, hash sent (6766bd15594064c5). Now:
 2. Identity checks: `.ident` equal across the three jobs, `.libs` lists equal, noise hashes (video and audio) equal
    per pair, `T1882 edge ... ok=True` in each log.
 3. Rows on the box: `ttp lock --cpu yyz2-d30u08 -- ssh yyz2-d30u08 "nice -n 19 bash $K/rows1895.sh ex4 ex2 ex5"`
