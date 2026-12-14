@@ -78,6 +78,10 @@ void py_module(nb::module_& m) {
         py_tensor.def("set_value", &Tensor::set_value, nb::arg("value"), "Set underlying tensor");
         py_tensor.def("set_grad", &Tensor::set_grad, nb::arg("grad"), "Set gradient");
         py_tensor.def(
+            "reset_grad",
+            [](Tensor& self) { self.set_grad(ttnn::Tensor{}); },
+            "Drop the gradient: is_grad_initialized() is False until the next add_grad stores one");
+        py_tensor.def(
             "set_grad_from_tensor",
             [](Tensor& self, const TensorPtr& grad_tensor) { self.set_grad(grad_tensor->get_value()); },
             nb::arg("grad_tensor"),

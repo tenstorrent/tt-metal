@@ -657,5 +657,97 @@ def test_a_managed_parameter_without_a_gradient_is_resharded(fsdp_mesh, optimize
     assert value_shapes() == shard_shapes
 
 
+# ---------------------------------------------------------------------------
+# Gradient accumulation
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture
+def count_collectives(monkeypatch):
+    """``count_collectives()`` returns the all-gathers and reduce-scatters issued since its previous call."""
+    counts = {"all_gather": 0, "reduce_scatter": 0}
+    for name in counts:
+        original = getattr(ttml.core.distributed, name)
+
+        def counted(*args, _name=name, _original=original, **kwargs):
+            counts[_name] += 1
+            return _original(*args, **kwargs)
+
+        monkeypatch.setattr(ttml.core.distributed, name, counted)
+
+    def take() -> dict:
+        taken = dict(counts)
+        counts.update(dict.fromkeys(counts, 0))
+        return taken
+
+    return take
+
+
+def _seeded(model: AbstractModuleBase, seed: int) -> AbstractModuleBase:
+    """``model`` with seeded replicated weights, the same in every process."""
+    rng = np.random.default_rng(seed)
+    for _, tensor in sorted(model.named_parameters()):
+        _set_param_replicated(tensor, rng.standard_normal(tuple(tensor.shape())).astype(np.float32) * 0.1)
+    return model
+
+
+def _managed_count(model: AbstractModuleBase) -> int:
+    """How many parameters the ``fully_shard`` wrappers under ``model`` shard."""
+    modules = [module for _, module in model.named_modules() if ttml.fsdp._is_fsdp_wrapped_module(module)]
+    return sum(len(module._fsdp_state.managed) for module in modules)
+
+
+def _mean_backward(model: AbstractModuleBase, features: int, seed: int) -> None:
+    """One micro-batch: forward on a seeded batch, backward of the output's mean."""
+    input_np = np.random.default_rng(seed).standard_normal((2, 1, 32, features)).astype(np.float32) * 0.1
+    x = ttml.autograd.Tensor.from_numpy(input_np, ttnn.Layout.TILE, ttnn.DataType.BFLOAT16, _replicated_mapper())
+    ttml.ops.unary.mean(model(x)).backward(False)
+    ttml.autograd.AutoContext.get_instance().reset_graph()
+
+
+def test_accumulated_gradients_stay_sharded(fsdp_mesh, count_collectives):
+    """A second micro-batch issues the first one's collectives: the gradient shard the first left is set aside and added
+    to the new reduce-scattered one, not all-gathered (three all-gathers per parameter before)."""
+    features = 64
+    model = _seeded(_TinyModel(features, 128, features, num_blocks=2), seed=20)
+    model.train()
+    for block in model.blocks:
+        ttml.fsdp.fully_shard(block)
+    ttml.fsdp.fully_shard(model)
+    managed = _managed_count(model)
+    assert managed == 9  # four per block and the root's head
+
+    count_collectives()
+    _mean_backward(model, features, seed=21)
+    first = count_collectives()
+    grad_shapes = {name: tuple(tensor.get_grad().shape) for name, tensor in model.named_parameters()}
+    _mean_backward(model, features, seed=22)
+    second = count_collectives()
+
+    assert first == second == {"all_gather": 2 * managed, "reduce_scatter": managed}
+    assert {name: tuple(tensor.get_grad().shape) for name, tensor in model.named_parameters()} == grad_shapes
+
+
+def test_a_parameter_a_micro_batch_does_not_reach_keeps_its_gradient(fsdp_mesh):
+    """``backward_pre`` sets every accumulated shard aside, so one the next backward doesn't reach is put back as it
+    was, while the others add the new gradient."""
+    features = 64
+    model = _seeded(_TwoBranch(features), seed=23)
+    model.train()
+    ttml.fsdp.fully_shard(model)
+
+    def gradient(tensor) -> np.ndarray:
+        return _read_fsdp_sharded_to_numpy(tensor.get_grad_tensor(), fsdp_mesh, int(tensor._fsdp_shard_dim))
+
+    a_weight, b_weight = model.a.weight.tensor, model.b.weight.tensor
+    _mean_backward(model, features, seed=24)
+    a_first, b_first = gradient(a_weight), gradient(b_weight)
+    model.use_b = False
+    _mean_backward(model, features, seed=25)
+
+    np.testing.assert_array_equal(gradient(b_weight), b_first)
+    assert not np.array_equal(gradient(a_weight), a_first)
+
+
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])

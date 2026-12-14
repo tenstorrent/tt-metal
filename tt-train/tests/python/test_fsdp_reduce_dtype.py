@@ -190,12 +190,23 @@ def _new_model(*, fsdp: bool, reduce_dtype=None):
     return model
 
 
-def _backward(model, micro_batch: int) -> None:
-    """One micro-batch's forward and backward; each device trains on its own batch."""
+def _micro_batch(micro_batch: int) -> tuple:
+    """Inputs and targets of one micro-batch, the samples of the two devices stacked on dim 0."""
     rng = np.random.default_rng(10 + micro_batch)
     inputs = rng.standard_normal((2, 1, 32, _FEATURES)).astype(np.float32)
     targets = rng.standard_normal((2, 1, 32, _FEATURES)).astype(np.float32)
+    return inputs, targets
+
+
+def _backward(model, micro_batch: int, *, scale: float = 1.0) -> None:
+    """One micro-batch's forward and backward, the loss scaled by ``scale``; each device trains on its own batch."""
+    _backward_on(model, *_micro_batch(micro_batch), scale=scale)
+
+
+def _backward_on(model, inputs: np.ndarray, targets: np.ndarray, *, scale: float = 1.0) -> None:
     loss = ttml.ops.loss.mse_loss(model(per_device_tensor(inputs)), per_device_tensor(targets))
+    if scale != 1.0:
+        loss = ttml.ops.binary.mul(loss, scale)
     loss.backward(False)
     ttml.autograd.AutoContext.get_instance().reset_graph()
 
@@ -207,11 +218,15 @@ def _local_gradients(micro_batch: int) -> dict:
     return {name: per_device(tensor.get_grad()) for name, tensor in model.parameters().items()}
 
 
-def _fsdp_gradients(reduce_dtype, micro_batches: int) -> dict:
+def _fsdp_gradients(reduce_dtype, micro_batches: int, *, scale: float = 1.0) -> dict:
     """The reduced weight gradients of an FSDP model after ``micro_batches`` backward passes, gathered from the shards."""
     model = _new_model(fsdp=True, reduce_dtype=reduce_dtype)
     for micro_batch in range(micro_batches):
-        _backward(model, micro_batch)
+        _backward(model, micro_batch, scale=scale)
+    return _reduced_gradients(model)
+
+
+def _reduced_gradients(model) -> dict:
     return {
         name: (_gathered(tensor.get_grad()), tensor.get_grad().dtype) for name, tensor in model.parameters().items()
     }
@@ -235,8 +250,9 @@ def test_blocks_and_root_both_sum_in_fp32(fsdp_mesh):
 
 
 # Two real micro-batches through the wrapped model: the hooks run in the order a backward gives them. The second
-# backward gathers the fp32 shard back, adds its own gradient to it in fp32 and reduce-scatters the fp32 total. The
-# result is the float64 mean of both micro-batches within the two FPU sums' bound.
+# backward sets the first one's fp32 mean shard aside, reduce-scatters its own gradient in fp32 and adds the two shards
+# with add_grad's IEEE fp32 add. The result is the float64 mean of both micro-batches within the two reduce-scatters'
+# FPU bounds, plus the rounding of that add.
 @pytest.mark.requires_device
 def test_micro_batches_accumulate_into_the_fp32_shard(fsdp_mesh):
     first, second = _local_gradients(0), _local_gradients(1)
@@ -245,19 +261,57 @@ def test_micro_batches_accumulate_into_the_fp32_shard(fsdp_mesh):
 
     for name, (got, dtype) in reduced.items():
         assert dtype == ttnn.DataType.FLOAT32, name
-        mean_first = first[name].astype(np.float64).mean(axis=0)
-        exact = mean_first + second[name].astype(np.float64).mean(axis=0)
-        # Three sums, each within one FPU add's bound: the first micro-batch's reduce-scatter (halved), each device's
-        # fp32 add of its second gradient to the gathered mean, and the second reduce-scatter (halved).
-        totals = [mean_first + second[name][i] for i in range(2)]
-        bound = 0.5 * (
-            fpu_add_bound(first[name][0], first[name][1])
-            + fpu_add_bound(mean_first, second[name][0])
-            + fpu_add_bound(mean_first, second[name][1])
-            + fpu_add_bound(*totals)
-        )
+        exact = first[name].astype(np.float64).mean(axis=0) + second[name].astype(np.float64).mean(axis=0)
+        bound = 0.5 * (fpu_add_bound(first[name][0], first[name][1]) + fpu_add_bound(second[name][0], second[name][1]))
         error = np.abs(got[0].astype(np.float64) - exact)
         np.testing.assert_array_less(error, bound * 1.01 + np.abs(exact) * 2.0**-22 + 1e-30, err_msg=name)
+
+
+# Without an fp32 reduce, each micro-batch's mean shard is the bf16 reduce-scatter of its own gradients, halved, and the
+# accumulated gradient is the bf16 sum of those shards: the same bits as those ops run by hand.
+@pytest.mark.requires_device
+def test_micro_batches_add_their_bf16_mean_shards(fsdp_mesh):
+    first, second = _local_gradients(0), _local_gradients(1)
+    model = _new_model(fsdp=True)
+    for micro_batch in range(2):
+        _backward(model, micro_batch)
+
+    for name, tensor in model.parameters().items():
+        grad = tensor.get_grad()
+        assert grad.dtype == ttnn.DataType.BFLOAT16, name
+        means = [
+            ttnn.multiply(
+                ttml.core.distributed.reduce_scatter(
+                    per_device_tensor(local[name]).get_value(), tensor._fsdp_shard_dim, _FSDP_AXIS
+                ),
+                0.5,
+            )
+            for local in (first, second)
+        ]
+        np.testing.assert_array_equal(_gathered(grad), _gathered(ttnn.add(*means)), err_msg=name)
+
+
+# Two micro-batches, each loss scaled by 1/2 as SFTTrainer scales it, against one backward on both micro-batches'
+# samples at once: the same mean gradient. The single backward sums the two samples inside the matmuls, while the
+# micro-batches round each one's gradient to bf16 first and add the shards after the reduce-scatter. The roundings that
+# differ are at most three, each within half a bf16 step (2^-8) of the largest element.
+@pytest.mark.requires_device
+@pytest.mark.parametrize("reduce_dtype", [None, ttnn.DataType.FLOAT32], ids=["bf16", "fp32"])
+def test_micro_batches_match_one_batch_of_their_samples(fsdp_mesh, reduce_dtype):
+    accumulated = _fsdp_gradients(reduce_dtype, 2, scale=0.5)
+
+    batches = [_micro_batch(micro_batch) for micro_batch in range(2)]
+    # Device i gets micro-batch 0's sample i and micro-batch 1's sample i.
+    inputs, targets = (np.concatenate([batch[k][i : i + 1] for i in range(2) for batch in batches]) for k in range(2))
+    model = _new_model(fsdp=True, reduce_dtype=reduce_dtype)
+    _backward_on(model, inputs, targets)
+    one_batch = _reduced_gradients(model)
+
+    for name, (got, dtype) in accumulated.items():
+        expected, expected_dtype = one_batch[name]
+        assert dtype == expected_dtype, name
+        scale = float(np.abs(expected).max())
+        np.testing.assert_allclose(got, expected, rtol=0, atol=2.0**-6 * scale, err_msg=name)
 
 
 def test_rejects_reduce_dtypes_other_than_bf16_and_fp32(expect_error):
