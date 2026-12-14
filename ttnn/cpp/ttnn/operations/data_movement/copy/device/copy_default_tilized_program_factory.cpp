@@ -90,10 +90,26 @@ ttnn::device_operation::ProgramArtifacts CopyDeviceOperation::DefaultTilized::cr
     const m2::KernelSpecName WRITER{"writer"};
     const m2::KernelSpecName COMPUTE{"compute"};
 
-    const auto aligned_input_page_size = input.mesh_buffer().aligned_page_size();
+    // The dataflow kernels move one whole DFB entry per page, and the entry is the page size rounded up to the
+    // buffer alignment. For every format except MX those agree. An MX tile is 1056 B: a multiple of the 16 B NOC
+    // alignment but not of the 64 B buffer alignment, so the rounded entry is 1088 B while pages sit 1056 B apart.
+    // Moving 1088 B per page then shifts every page and runs the last one past the end of the buffer, so an MX
+    // entry keeps the tile's own 16 B-aligned stride.
+    const auto dfb_entry_size = [](const Tensor& tensor, tt::DataFormat data_format) {
+        const auto page_size = static_cast<uint32_t>(tensor.mesh_buffer().page_size());
+        if (!tt::tt_metal::is_mx(tensor.dtype())) {
+            return static_cast<uint32_t>(tensor.mesh_buffer().aligned_page_size());
+        }
+        TT_FATAL(
+            page_size % 16 == 0,
+            "ttnn.copy: the DFB entry for a {} input must be 16 B aligned, got {} bytes",
+            data_format,
+            page_size);
+        return page_size;
+    };
     m2::DataflowBufferSpec in_dfb{
         .unique_id = IN,
-        .entry_size = aligned_input_page_size,
+        .entry_size = dfb_entry_size(input, input_data_format),
         .num_entries = 2,
         .data_format_metadata = input_data_format,
     };
@@ -101,10 +117,9 @@ ttnn::device_operation::ProgramArtifacts CopyDeviceOperation::DefaultTilized::cr
     // When converting data formats through the compute kernel, output pages land in a separate DFB.
     // Double buffered, and the output page_size is aligned so the noc_write reads from an aligned
     // address in the DFB.
-    const auto aligned_output_page_size = output.mesh_buffer().aligned_page_size();
     m2::DataflowBufferSpec out_dfb{
         .unique_id = OUT,
-        .entry_size = aligned_output_page_size,
+        .entry_size = dfb_entry_size(output, output_data_format),
         .num_entries = 2,
         .data_format_metadata = output_data_format,
     };

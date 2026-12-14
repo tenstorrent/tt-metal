@@ -84,8 +84,8 @@ void CopyDeviceOperation::validate_on_program_cache_miss(
             input_tensor_a.dtype() == DataType::FLOAT32 or input_tensor_a.dtype() == DataType::BFLOAT4_B or
             input_tensor_a.dtype() == DataType::UINT32 or input_tensor_a.dtype() == DataType::INT32 or
             input_tensor_a.dtype() == DataType::UINT16 or input_tensor_a.dtype() == DataType::UINT8 or
-            input_tensor_a.dtype() == DataType::FP8_E4M3,
-        "ttnn.copy only supports float, bfloat, fp8_e4m3, int32, uint32, uint16 and uint8 inputs but got {}",
+            input_tensor_a.dtype() == DataType::FP8_E4M3 or is_mx(input_tensor_a.dtype()),
+        "ttnn.copy only supports float, bfloat, fp8_e4m3, int32, uint32, uint16, uint8 and MX inputs but got {}",
         input_tensor_a.dtype());
     TT_FATAL(
         operation_attributes.output_dtype == DataType::BFLOAT16 or
@@ -96,9 +96,20 @@ void CopyDeviceOperation::validate_on_program_cache_miss(
             operation_attributes.output_dtype == DataType::INT32 or
             operation_attributes.output_dtype == DataType::UINT16 or
             operation_attributes.output_dtype == DataType::UINT8 or
-            operation_attributes.output_dtype == DataType::FP8_E4M3,
-        "ttnn.copy only supports float, bfloat, fp8_e4m3, int32, uint32, uint16 and uint8 output tensors but got {}",
+            operation_attributes.output_dtype == DataType::FP8_E4M3 or is_mx(operation_attributes.output_dtype),
+        "ttnn.copy only supports float, bfloat, fp8_e4m3, int32, uint32, uint16, uint8 and MX output tensors but got "
+        "{}",
         operation_attributes.output_dtype);
+    // An MX tile only moves as raw bytes: the unpacker expands it to Float16_b and the packer re-quantizes, so a
+    // copy that changed the dtype would go through compute. Same-dtype MX copies stay reader -> writer.
+    if (is_mx(input_tensor_a.dtype()) || is_mx(operation_attributes.output_dtype)) {
+        TT_FATAL(
+            input_tensor_a.dtype() == operation_attributes.output_dtype,
+            "ttnn.copy cannot convert between {} and {}; a copy of an MX tensor must keep its dtype. Use "
+            "ttnn.typecast.",
+            input_tensor_a.dtype(),
+            operation_attributes.output_dtype);
+    }
     TT_FATAL(
         ttnn::operations::data_movement::is_datacopy_safe_dtype_conversion(
             input_tensor_a.dtype(), operation_attributes.output_dtype),
