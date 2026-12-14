@@ -89,3 +89,49 @@ after tree (flash1886.sh checks tree sums: add the mapping and its sums file, re
 and `fl` (ECAPA is a stub: no speechbrain here; files only on yyz2-c31u02, which this spec rules out); 4) ROWS note,
 receipts from /home/smarton/fasth3/data/t1881, tell-first note to ltx-rt-mac; 5) review, slop, checks, -land branch
 with the code commits only, `ttp push --detach`; 6) landed note, LTX-RT-SERVE.txt line 1, note to sulphur.
+
+## State at 05:06 PST 12-14 (run 7353, 8 compactions: hand-off `waiting` on the chain)
+
+Code: head 759b1ee379de "minimax_h3: only Flash encodes a reference voice at its own length" on top of
+7fb3b2075fbd. The land branch takes these two code commits only (squash into one is fine). +159/-30 in models/.
+- Base pipeline: unchanged call, voice host-padded to 604 hops (`audio_pad_to_max_duration=True` default).
+- Flash: `_reference_audio_pad_to_max_duration = False` -> waveform padded to a whole hop only (800 * L); the device
+  encoder still runs its one 604-hop shape (`pad_samples`), pads on device and zeroes the pad rows after each conv.
+- Cache key `("audio", policy, reference_media_key(waveform))`.
+Tests (host, `ttp clip -- scratch/h3host.sh $PWD <args>`):
+- head: test_policy + test_flash + test_references + test_lowres_steps -> 491 passed, 1 skipped
+  (before the `expect_error` fixture swap, same code); after it `-k encode_references` -> 11 passed.
+- today's code (pipelines/minimax_h3 + models/audio_vae/minimax_h3 from cfce12888e58, head tests):
+  `-k "encode_references_voice_rows or empty_or_too_long or once_per_pad_policy or adopt"` -> 10 failed, 5 passed.
+- NOT run: test_audio_minimax_h3.py::test_encode_padded_on_device_gives_the_own_length_rows (the box venv's
+  diffusers 0.38.0 has no AutoencoderKLMiniMaxH3Audio). The CPU proof of "604-hop shape with zeroed pad rows equals
+  the 800 * L encode" is on the stand-in conv stack `_VoiceEncoder`, not the ttnn code. Say so to ltx-rt-mac.
+
+Chain (detached 04:55 PST): `chain1886.sh ref-before fl-before ref-after fl-after`; log
+tt-project/t1886/broker/chain.log: ref-before rc 0 (162 s), fl-before rc 0 (121 s), ref-after rc 0 (161 s), fl-after
+pending at 05:04 PST. The two `after` jobs run tree-7fb3b2075fbd (v1): the same Flash voice rows as the final head,
+but v1's warm-up differs and v1 also changed the base pipelines. They are an early read only.
+Root kit committed with tp-commit: d69ec220bbf5 (fasth3-opt).
+
+Next steps, in order:
+1. Read the chain's rc and chain.log.
+2. Stage the final head as a new after tree on the box: `cp -al $T/tree-cfce12888e58 $T/tree-759b1ee379de`, rsync
+   the changed files (break the hard links: rsync without --inplace), write COMMIT, make
+   `$Q/tree-759b1ee379de.changed.sha256`; in flash1886.sh map side `after` to it (replace by rename, refresh
+   flash1886.sha256 if it lists the script); move `$Q/out/after` to `$Q/out/after-7fb3b2075fbd`; in
+   tt-project/t1886/broker remove `ref-after.done`, `fl-after.done` and `*-after-*.rcseen`; then
+   `ttp detach chain1886b --idle-ok "waits on the yyz2-d30u08 broker" -- bash <root>/tt-project/t1886/chain1886.sh ref-after fl-after`.
+3. `bash <root>/tt-project/t1886/rows1886.sh ref` and `fl`. ECAPA is a stub: build
+   /home/smarton/fasth3/data/t1886/ecapa/{venv,dl-ecapa} from the public HF repo speechbrain/spkrec-ecapa-voxceleb
+   (through fasth3-cpu), then `STEPS=ecapa,table bash rows1886.sh <cell>`; if it cannot be built, report the
+   likeness row as missing.
+4. `ttp note "ROWS h3 voice encode: ..."` (promised for about 06:30 PST: it slips, say so).
+5. Receipts for ltx-rt-mac from /home/smarton/fasth3/data/t1881 (loaded module file, dependency hashes, interpreter,
+   command line; unavailable where not saved) + my source and test receipts; tell-first note
+   `ttp note --reply 4d92dbea565bc278 '...'` (what, files, rows, when; Flash keeps the one 604-hop device shape and
+   why; the gap above). One-line note already sent: 21376003217e838a.
+6. Optional read: lx / eros before and after once with the attribute flipped in the job's driver only.
+7. No Flash row worse: rebase on the ltx-rt tip, opus tt-ponytail-review subagent, `ttp slop --diff`,
+   `ttp checks --target origin/ltx-rt`, line count, -land branch with the code commits, `ttp push --detach`; then
+   `ttp note "landed: <sha> ..."`, line 1 of /home/smarton/fasth3/private/serve/LTX-RT-SERVE.txt, `ttp note --to sulphur`.
+   A row worse: no push, hand off with the rows.
