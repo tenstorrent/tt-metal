@@ -4,6 +4,7 @@
 
 #pragma once
 
+#include <cstdint>
 #include "api/compute/common_globals.h"
 #ifdef TRISC_MATH
 #include "ckernel_sfpu_reshuffle_rows.h"
@@ -25,10 +26,10 @@ namespace ckernel {
  * | Argument        | Description                                                                | Type     | Valid Range                                           | Required |
  * |-----------------|----------------------------------------------------------------------------|----------|-------------------------------------------------------|----------|
  * | idst            | The index of the tile in DST register buffer to perform the computation on | uint32_t | Must be less than the size of the DST register buffer | True     |
- * | idx_addr        | Address at which array of output row indices is stored                     | uint32_t |                                                       | True     |
+ * | idx_addr        | Address at which array of output row indices is stored                     | uint32_t | Must be 4-byte aligned                                | True     |
  */
 // clang-format on
-ALWI void reshuffle_rows_tile(uint32_t idst, uint32_t idx_addr) {
+ALWI void reshuffle_rows_tile(std::uint32_t idst, std::uint32_t idx_addr) {
     MATH(SFPU_UNARY_CALL(
         DST_SYNC_MODE, DST_ACCUM_MODE, calculate_reshuffle_rows, (APPROX), idst, VectorMode::RC_custom, idx_addr));
 }
