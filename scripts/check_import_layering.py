@@ -706,11 +706,12 @@ class _ImportCollector(ast.NodeVisitor):
             self.visit(base)
         for keyword in node.keywords:
             self.visit(keyword)
-        self._bind(node.name, "")
         self._push("class")
         for statement in node.body:
             self.visit(statement)
         self._pop()
+        # The name is bound after the body, so the body still sees the previous binding.
+        self._bind(node.name, "")
 
     def visit_Import(self, node):
         for alias in static_import(node).names:
@@ -1016,16 +1017,22 @@ class _ImportCollector(ast.NodeVisitor):
         if continues:
             # A continue can skip a later reset and still reach the loop exit.
             self._collapse(scope, [self._snapshot_state(), *continues])
-        if orelse and not breaks:
-            for statement in orelse:
-                self.visit(statement)
-            return
+        # Normal completion reaches else. A break skips else and reaches the next statement.
+        else_terminated = False
         if orelse:
+            self._terminated = False
             for statement in orelse:
                 self.visit(statement)
-        if breaks:
-            # A break keeps the bindings from that point and skips the else clause.
-            self._collapse(scope, [self._snapshot_state(), *breaks])
+            else_terminated = self._terminated
+        if not breaks:
+            return
+        # A break keeps the bindings from that point and skips the else clause.
+        reaching = list(breaks)
+        if not else_terminated:
+            reaching.append(self._snapshot_state())
+        self._collapse(scope, reaching)
+        # The break reaches the next statement even when else continues an outer loop.
+        self._terminated = False
 
     def _stabilize_loop(self, scope, entry, step):
         saved_widen = self._widen_deferred

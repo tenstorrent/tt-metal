@@ -264,6 +264,46 @@ def test_import_module_binding_follows_the_calling_scope():
     )
 
 
+def test_class_body_keeps_the_previous_loader_binding():
+    assert (
+        statements(
+            """
+        from importlib import import_module as load
+        class load:
+            load("tests")
+        load("models")
+        """,
+            _TTNN,
+        )
+        == ["load('tests')"]
+    )
+    assert (
+        statements(
+            """
+        from importlib import import_module as load
+        class Box:
+            load("tests")
+        load("models")
+        """,
+            _TTNN,
+        )
+        == ["load('tests')", "load('models')"]
+    )
+    assert (
+        statements(
+            """
+        from importlib import import_module as load
+        class load:
+            load = other
+            load("tests")
+        load("models")
+        """,
+            _TTNN,
+        )
+        == []
+    )
+
+
 def test_nonliteral_dynamic_import_is_ignored():
     assert statements("importlib.import_module(name)", _TTNN) == []
     assert statements("__import__(name)", _TTNN) == []
@@ -1083,6 +1123,90 @@ def test_loop_else_ignores_a_loader_bound_only_on_break():
             _TTNN,
         )
         == []
+    )
+
+
+def test_inner_break_reaches_code_after_a_continuing_else():
+    assert (
+        statements(
+            """
+        while True:
+            while True:
+                break
+            else:
+                import tests
+                continue
+            import models
+        """,
+            _TTNN,
+        )
+        == ["import tests", "import models"]
+    )
+    assert (
+        statements(
+            """
+        from importlib import import_module as load
+        for outer in items:
+            for inner in items:
+                break
+            else:
+                continue
+            load("tests")
+        """,
+            _TTNN,
+        )
+        == ["load('tests')"]
+    )
+    assert (
+        statements(
+            """
+        load = other
+        while True:
+            while True:
+                break
+            else:
+                from importlib import import_module as load
+                continue
+            load("models")
+        """,
+            _TTNN,
+        )
+        == ["load('models')"]
+    )
+    assert (
+        statements(
+            """
+        from importlib import import_module as load
+        while True:
+            while True:
+                load = fallback
+                break
+            else:
+                continue
+            import tests
+            load("models")
+        """,
+            _TTNN,
+        )
+        == ["import tests"]
+    )
+    assert (
+        statements(
+            """
+        from importlib import import_module as load
+        for outer in items:
+            for inner in items:
+                break
+            else:
+                break
+            import tests
+        else:
+            load = fallback
+        load("models")
+        """,
+            _TTNN,
+        )
+        == ["import tests", "load('models')"]
     )
 
 
