@@ -70,7 +70,9 @@ def load_expert_weights(
     raw_intermediate_per_device = mesh_config.shard_size(config.intermediate_size, mode=Mode.DECODE)
     effective_weight_dtype = resolve_quasar_dtype(weight_dtype) if is_quasar() else weight_dtype
     if is_mx_dtype(effective_weight_dtype) and raw_intermediate_per_device % ttnn.TILE_SIZE != 0:
-        intermediate_size_per_device = ((raw_intermediate_per_device + ttnn.TILE_SIZE - 1) // ttnn.TILE_SIZE) * ttnn.TILE_SIZE
+        intermediate_size_per_device = (
+            (raw_intermediate_per_device + ttnn.TILE_SIZE - 1) // ttnn.TILE_SIZE
+        ) * ttnn.TILE_SIZE
     else:
         intermediate_size_per_device = raw_intermediate_per_device
     interm_pad_per_shard = intermediate_size_per_device - raw_intermediate_per_device
