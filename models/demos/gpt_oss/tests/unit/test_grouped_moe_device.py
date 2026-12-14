@@ -4,11 +4,12 @@
 """The grouped MoE of the batched DFlash verify (tt/dflash/grouped_moe.py GroupedMoE: route, X_g gather, gate|up +
 SwiGLU, down, combine) against torch, on one layer of random gpt-oss-20b-shaped expert weights.
 
-The routing sends 3 of every 4 rows to experts 0 - 3 (each then has many slots: several slot groups, multicast runs of
-cores loading the same block) and the other rows to random experts, with distinct BF16 logits (no tie at the 4th). Rows
-256 (expert units), 512 and 1024 (fine units, X_g on 10 core rows), the 512 / 1024-row passes sharing the 256-row
-pass's relaid weights as the model does. Checks every row's output against torch on the stored values (PCC), and that a
-second run gives the same bits (a device-side race shows up as a difference).
+The routing sends 3 of every 4 rows to experts 0 - 3 (each then has many slots: several slot groups, multicast runs
+of cores loading the same block) and the other rows to random experts, with distinct BF16 logits (no tie at the 4th).
+Rows 256 (expert units), 512 and 1024 (fine units, X_g on 10 core rows), the 512 / 1024-row passes sharing the 256-row
+pass's relaid weights as the model does. Checks every row's output against torch on the stored values (PCC), and that
+a second run gives the same bits (a device-side race shows up as a difference). Then a second input, its busy experts
+4 - 7, on the programs the first one built: another slot plan, as in the model's next layer or round.
 
 Run on Blackhole (one chip is enough):
     pytest models/demos/gpt_oss/tests/unit/test_grouped_moe_device.py
@@ -62,15 +63,16 @@ def _dense(w, rows=False):
     return w.reshape(w.shape[0], E, IL_PAD // 32, 32).transpose(1, 2).reshape(w.shape[0], -1)
 
 
-def _logits(rows, seed):
-    """[rows, E] distinct BF16-exact logits: rows r % 4 != 0 rank experts 0 - 3 first, the others a random order."""
+def _logits(rows, seed, hot=0):
+    """[rows, E] distinct BF16-exact logits: rows r % 4 != 0 rank experts hot .. hot + 3 first, the others a random
+    order."""
     g = torch.Generator().manual_seed(seed)
     out = torch.empty(rows, E)
     for r in range(rows):
         order = torch.randperm(E, generator=g)
         if r % 4:
-            rest = order[order >= K]
-            order = torch.cat([torch.randperm(K, generator=g), rest])
+            rest = order[(order < hot) | (order >= hot + K)]
+            order = torch.cat([hot + torch.randperm(K, generator=g), rest])
         out[r, order] = torch.arange(E, 0, -1, dtype=torch.float) * 0.125  # order[0] the largest
     return out
 
@@ -144,11 +146,16 @@ def test_grouped_moe_matches_torch(mesh_device):
     for rows in (256, 512, 1024):
         g = GroupedMoE(mesh_device, moe if first is None else None, H, rows=rows, share=first)
         first = first or g
-        x = _stored(torch.randn(rows, H, generator=torch.Generator().manual_seed(rows)), ttnn.bfloat8_b)
-        logits = _logits(rows, rows + 1)
-        out = _run(g, mesh_device, x, logits)
-        again = _run(g, mesh_device, x, logits)
-        assert torch.equal(out, again), f"{rows} rows: a second run gave different values (a device-side race?)"
-        ref = _reference(x, logits, w)
-        worst = _row_pcc(ref, out.double()).min().item()
-        assert worst >= MIN_PCC, f"{rows} rows: lowest row PCC {worst:.4f} < {MIN_PCC}"
+        # input 0 twice (the same bits), then input 1 on the programs input 0 built: other rows, and the busy experts
+        # 4 - 7 instead of 0 - 3, so another slot plan (the route op's table, read on device), as in the model's next
+        # layer or round
+        for i in range(2):
+            seed = 2 * rows + i
+            x = _stored(torch.randn(rows, H, generator=torch.Generator().manual_seed(seed)), ttnn.bfloat8_b)
+            logits = _logits(rows, seed + 1000, hot=4 * i)
+            out = _run(g, mesh_device, x, logits)
+            if i == 0:
+                again = _run(g, mesh_device, x, logits)
+                assert torch.equal(out, again), f"{rows} rows: a second run gave different values (a device-side race?)"
+            worst = _row_pcc(_reference(x, logits, w), out.double()).min().item()
+            assert worst >= MIN_PCC, f"{rows} rows, input {i}: lowest row PCC {worst:.4f} < {MIN_PCC}"
