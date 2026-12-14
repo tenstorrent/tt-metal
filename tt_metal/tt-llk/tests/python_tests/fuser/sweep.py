@@ -319,6 +319,16 @@ def validated_fuser_configs(
         except ValueError as error:
             if not has_sweep:
                 raise
+            try:
+                FuserConfigSchema.load(case_name, config_dict, unrouted=True)
+            except ValueError:
+                pass
+            else:
+                # The case is valid on its own YAML route: only the production routing broke it. Dropping the id
+                # would silently lose coverage, so fail instead.
+                raise ValueError(
+                    f"Fuser case '{case_name}' is valid but not with the production unpack-to-Dest route:\n{error}"
+                ) from error
             rejected_count += 1
             logger.debug("REJECTED {}\n{}", case_name, error)
             continue

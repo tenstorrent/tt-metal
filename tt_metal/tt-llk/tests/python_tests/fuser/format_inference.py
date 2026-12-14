@@ -50,6 +50,25 @@ def _single_format(formats):
     return next(iter(formats))
 
 
+def _unpack_out(node, fmt, output, config):
+    """Format the unpacker writes.
+
+    A copy rerouted to unpack to Dest as production does (route_unpack_to_dest) converts a Float32 input to
+    the 16-bit Dest format when dest_acc is off; a to-Dest unpack the YAML asks for keeps the input format.
+    """
+    direct = node.unpack_to_dest.value
+    if (
+        direct
+        and node.production_unpack
+        and config.architecture == ChipArchitecture.QUASAR
+        and not config.dest_acc.value
+        and fmt == DataFormat.Float32
+    ):
+        # Same choice as the Float32 unpack to SrcA/B with a 16-bit Dest.
+        return infer_unpack_out(fmt, output, config.dest_acc)
+    return infer_unpack_out(fmt, output, config.dest_acc, direct)
+
+
 def _infer_fpu(node, sources, output, config):
     if node.src_a is None or node.reuse_dest != EltwiseBinaryReuseDestType.NONE:
         dest = _single_format({source.dest_format for source in sources})
@@ -72,8 +91,8 @@ def _infer_fpu(node, sources, output, config):
         )
 
     direct = node.unpack_to_dest.value
-    unpack_a = infer_unpack_out(a, output, config.dest_acc, direct)
-    unpack_b = infer_unpack_out(b, output, config.dest_acc, direct)
+    unpack_a = _unpack_out(node, a, output, config)
+    unpack_b = _unpack_out(node, b, output, config)
     math = infer_math_format(unpack_a, unpack_b)
     if not direct and (unpack_a.is_32_bit() or unpack_b.is_32_bit()):
         raise ValueError("32-bit integer inputs require unpack_to_dest: true")

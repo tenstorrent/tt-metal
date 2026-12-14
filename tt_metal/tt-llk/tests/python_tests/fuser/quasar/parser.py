@@ -808,6 +808,7 @@ def route_unpack_to_dest(
             copies.append((operation, node))
     for operation, copy in copies:
         copy.unpack_to_dest = UnpackToDest.Yes
+        copy.production_unpack = True
         _unpack_to_dest_per_tile(operation)
     return bool(copies)
 
