@@ -39,6 +39,23 @@ No verdict of ours: ltx-rt-mac judges. Nothing lands on ltx-rt (`no_push`).
   tt-project/t1841/upd26-1841.sh:23-53, text state as tt-project/t1792/prep1792.sh:47-56 with 243 frames,
   noise via tt-project/t1446/noise1446.py --keyframes 2, launch as tt-project/t1870/CPU-REF-RUN.md:12-13).
 
+## Rig (08:13 PST; built by `python3 -I tt-project/t1895/mk1895.py` from 1882's kit by asserted replacements)
+
+- box/drive1895.py (799b55cc...) = drive1882.py + scene list `ex1..ex6|xa|xb` in the clip-token regex + one
+  `# READY1895` mark line. A scene name must not start with w, h or l (the job script strips them).
+- box/job1895.sh (32f231e8...) = job1882.sh with `P=$T/t1895`, tasks under t1895, drive1895.py, cases1895.json,
+  one scene per job, pictures `$P/frames/<scene>-first.png` / `-last.png` (1344x768 RGB, made by serving's
+  `cover_crop`, copied in tt-project/t1205/prep1205.sh:31-47, from the matrix's 1920x1088 jpgs; prompt = text
+  after 'Generated video:').
+- box/r1895.sh (59eed18f...) = r1882.sh with `K=$T/t1895` + `jobs/<name>.ident` (sha256 of kit files, pictures,
+  cases, keys, tree COMMIT) + `jobs/<name>.libs` through box/libs1895.sh (sha256 of every file the job's
+  processes map executable, after the warm clip). 1882 recorded no loaded-library hashes.
+- box/watch.sh and box/tasks/nvsched-bd5ff4ccf50e-a29b7b89691c.env: unchanged copies.
+- Still to write: prep1895.py (pictures + cases1895.json), chain1895.sh (kit send.sh run, no BROKER_BOX_QUIET,
+  BROKER_BOX_STATE=/home/smarton/fasth3/data/t1895/broker, label `t1895<scene>-served`, gate = first token),
+  fetch1895.sh, MANIFEST.json. Box job folder t1895/ needs job.env (copy of t1882's) before the first send.
+- Weights hash list: tt-project/t1446/bean/SHA256SUMS.fl2va_bf16 (not yet re-checked on the box).
+
 ## State (08:07 PST)
 
 - Calibration DONE (15:59:20-15:59:46 UTC on yyz2-d30u08 host CPUs, load 12.8-18; box folder
