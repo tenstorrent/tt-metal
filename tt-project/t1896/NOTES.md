@@ -262,3 +262,22 @@ Order from here (the device job first, it needs only the driver, the arm script 
   by the read, a3's per-device result), a2 not called for, both RULE hashes, paths, the two questions (number for an
   'unexpectedly large' sham; number for a 'weak' R->Z); (4) `ttp note "ROWS voice control: ..."`; (5) result.json with
   the rows in `message`, `no_push`, what task 1870's constructed CPU reference would still add (design L40).
+
+## 09:52 PST (task 1903, run 7425): job a3 read, rows note sent, task complete
+
+- Job a3 (arms D,R): broker job 265 on yyz2-d30u08, sent 09:46:01 PST, rc 0, 60 s, kit 5271c65286085421; ledger 6 of 6;
+  DONE "D R"; 24 dump files in `$Q/out/a3/dump`. Box-hours row added (60 s).
+- `h1896.py $Q/out/a1/dump $Q/out/a3/dump` on the box CPU: rc 0, `H1896 PASS: arms D, R` (output in
+  `$Q/out/a3/h1896.out`, sha256 first 16 b655b409dc371f0e; a1 meta 6626b574bb9b85ae, a3 meta f594153bd4b237d9).
+  Both arms: table rows = projection on 32 of 32 devices (4 distinct projection hashes); a3's last-device projection,
+  first-device table hash (D e126ae39d4468872, R 39aed848b68aca7d), audio and video velocity bytes all equal a1's.
+  So check h's last clause holds for D (and sham, whose bytes at both read points are D's) and R. Z was not re-read.
+- Job a2 (R0, Z0) not run: not called for by the RULE (R-Z audio 0.5378 against floor 1e-6), and no forward is left.
+- Rows note to ltx-rt-mac: `ttp note --reply 97119b03d94b1a0a`, filed as fc78ecd9bd167a2c (3,913 characters, sha256
+  2d12db9b1407), text in `tt-project/t1896/rows-note.txt`. It asks the two numbers (an 'unexpectedly large' sham; a
+  'weak' R->Z). ROWS milestone note posted. No verdict of ours. Nothing pushed.
+- Left on the box: `$Q` (kit, out/a1, out/a3, about 250 MB); machine ledger entry 10491 stays open for it.
+- What task 1870's constructed CPU reference would still add: the authors' velocity at this forward-0 state. Our rows
+  are device against device; the design (L40) picks the encoder only if R cuts the target-audio velocity error
+  against the authors' by 50% or more. From D-R audio 0.1503 abs rms (triangle inequality) that can hold only if D's
+  error against the authors' velocity is at most 0.30 abs rms (0.28 of D's rms): arithmetic, not a measurement.
