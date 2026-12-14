@@ -18,7 +18,8 @@ spec.loader.exec_module(m)
 from speechbrain.inference.speaker import EncoderClassifier
 
 torch.set_num_threads(4)
-enc = EncoderClassifier.from_hparams(source=str(ECAPA), savedir=str(Path(WORK) / "ecapa-run"), run_opts={"device": "cpu"})
+enc = EncoderClassifier.from_hparams(source=str(ECAPA), savedir=str(Path(WORK) / "ecapa-run"), run_opts={"device": "cpu"},
+                                     overrides={"pretrained_path": str(ECAPA)})  # the files of <ecapa dir>, no hub call
 
 
 def emb(x):
