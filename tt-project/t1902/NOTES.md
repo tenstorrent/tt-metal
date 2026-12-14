@@ -77,3 +77,38 @@ module) to say which shape moved, replies to cfc436bdf20ece2b, `ROWS voice encod
   5. tp-commit the t1902 files, `tp-commit --check`, result.json (`no_push`, `message` for the chat, cells:
      note-first, driver-mode, provenance-row, job, first-layer, note-ltx-rt-mac).
 - Provenance row for the report: the `prov`, `load`, `lineage`, `prov_end` and `tensor` rows of `loc.jsonl`.
+
+## 09:45 PST: job 260 read, CPU check done; answer below (run 7443)
+
+- Job 260 (tag loc1): rc 0, 80 s broker time, box-hours row written by `send.sh`. No second job. Rows and logs in
+  `/home/smarton/fasth3/data/t1902/loc1/` (loc.jsonl sha256 8d8c1768124004e85d16bcffad6353d3e9b8e09b9cc995544c276b97aaebdc47);
+  all 248 tensors stay on the box under `/mnt/raid/smarton/fasth3-d30u08/t1902/out/loc1/t/{A,B}/` (a `tensor` row each).
+- Checks inside the job: input = saved bytes; plain A1 and B1 bit-equal to task 1892's saved encodes; A2 = A1, B2 = B1;
+  hooked = plain for both shapes (taps do not change the output).
+- **First differing tap, channel 1: `p.proj`** = `pre_block.proj`, Linear 2048 -> 32 on `norm3(x)`. Last equal before
+  it: `p.norm3` (own 76 rows bit-equal; A's 528 pad rows non-zero there, max 0.4355). Channel 0 equal at all 135 taps.
+  All earlier taps equal on both channels (convs, snakes, residual sums, masks, downsamples of b1-b5, t.snake, t.conv),
+  and p.norm1 and every p.attn.* tap too. Differing ch1 taps: p.proj, p.hidden, p.norm2, p.mlp.norm, p.mlp.w0/w1/w2,
+  p.out, mean, logs.
+- At p.proj ch1: 4 of 2432 values differ (time rows 14, 17, 24, 46), each by one unit in the 10th mantissa fraction
+  bit, max abs 0.0078125 (tensor max 18.2). At mean/logs: time rows 14, 17, 24, mean max abs 6.97e-4, logs 4.17e-4.
+- **Boundary kind: a program difference.** norm3 and the Linear are row-wise, the own rows of the input are bit-equal
+  and the weights are the same, so pad rows, slice edges, masks, residuals and downsamples are out. What differs is
+  the matmul program: `_linear` in `models/tt_dit/layers/linear.py` at 0ef5cfaa8ead (`MAX_1D_MATMUL_ROWS = 128`)
+  sends at most 128 rows to `ttnn.linear` with a 1D matmul config and more rows to `ttnn.experimental.minimal_matmul`.
+  Own length: 76 rows; fixed shape: 604 rows. Read from code and tap shapes; the job did not record the program per tap.
+  Under the same rule: p.attn.proj (32 -> 32) and p.mlp.w0/w1/w2: bit-equal wherever their input is equal (ch1
+  attn.proj; ch0 all of them, and ch0 p.proj). Not under it: p.attn.qkv (passes `default_block_size=(4, 4, 4)`, so
+  minimal_matmul in both shapes). CORRECTION of my earlier wording: qkv is not "under the same switch".
+- **Which shape moved: CPU cannot tell** (`cpu1902.py`, `cpu1902b.py`; rows cpu.jsonl 25835e76..., cpu-b.jsonl
+  9d5f0344...). fp64 `x @ W.T + b` on the shared input (B's p.norm3; weights of the safetensors, extract
+  `w/pre_block_proj.pt` 3b990d7f...): mean abs error A 3.9039e-3, B 3.9027e-3, max 1.975e-2 both; torch fp32 2.9e-7.
+  Of the 4 values A is nearer at 2 (rows 14, 24), B at 2 (rows 17, 46). Neither shape equals torch fp32 at any value.
+  Both shapes' values carry at most 11 mantissa fraction bits (bulk 10). CPU rounding models (f16/bf16 of x, W, out)
+  match at most 261 of 2432 values (bf16 output; 80 with f16 output): the op's arithmetic is not reproduced on CPU.
+- Saved accept rows of task 1892 (`/home/smarton/fasth3/data/t1886/{par,edge}/accept.txt`), F=1: every length above
+  128 own rows is A==B True (151-153, 255, 531-533, 603, 604 hops); at most 128 own rows: 1, 799, 800, 801, 60000,
+  61600 samples True; 60800 and 60801 False. Fits the row rule (misses only where the two shapes take different programs).
+- Left to do in this run: replies to ltx-rt-mac (`ttp note --reply cfc436bdf20ece2b`), `ROWS voice encode first layer:`
+  note, tp-commit, result.json in run 7443 (`no_push`). Ledger entry #10507 (staged folder on the box) stays open:
+  it holds the saved tensors.
