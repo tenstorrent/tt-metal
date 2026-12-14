@@ -13,7 +13,9 @@ module writes <out>/layer<L>/tp32/files.json: {"layer", "split", "complete": tru
 {name: [size, sha256]}}. A layer is complete when its files.json says so, its files have the recorded sizes AND its
 container stamp (fused/moe/prepare.py container_stamp, in manifest.json and in files.json) is the one this tree
 writes: the format number, the split and its share, the entries, the shared expert's group and terms, the source.
-A complete layer is skipped (--verify also re-hashes every file and reports the layers that differ). A layer that
+A complete layer is skipped (--verify also re-hashes every file and reports the layers that differ). A layer converted
+from another checkpoint than $HY4_HF_MODEL (its manifest's checkpoint stamp, fused/moe/prepare.py check_checkpoint)
+is not complete and is not overwritten either: the conversion stops and names it. A layer that
 was interrupted has no files.json and is converted again; so is one whose stamp differs (sizes alone do not tell
 a container from another: another shared group has the same sizes).
 --stamp: files converted before the container had a stamp get it without a new conversion, after their recorded
@@ -119,6 +121,14 @@ def state(out, layer, rehash=False, threads=8, split=SPLIT):
         diff = prepare.stamp_difference(have, want)
         if diff:
             return f"broken: stamp {diff}", manifest
+    # The container stamp cannot tell Hy4's experts from the preview's (same names and shapes): the checkpoint stamp
+    # does (prepare.check_checkpoint, what the loaders refuse). A layer of another checkpoint is not "complete".
+    from models.demos.deepseek_v3_d_p.reference.hy4_identity import CheckpointMismatch
+
+    try:
+        prepare.check_checkpoint(json.loads(prepare.manifest_path(out, layer, split).read_text()), d)
+    except CheckpointMismatch as e:
+        return f"other checkpoint: {e}", manifest
     if rehash:
         now = hash_files(d, threads)
         bad = [n for n in now if now[n][1] != manifest["files"][n][1]]
@@ -181,6 +191,12 @@ def main():
         if found == "complete":
             print(f"HY4_MK11 convert{tag} layer {layer}: complete, skipped", flush=True)
             continue
+        if found.startswith("other checkpoint"):
+            # (not overwritten: those files are another checkpoint's experts, maybe a running server's)
+            raise SystemExit(
+                f"HY4_MK11 convert{tag} layer {layer}: {d} holds experts converted from another checkpoint than "
+                f"$HY4_HF_MODEL ({found}). Convert into another --out, or delete that layer directory first."
+            )
         if found == "unstamped" and args.stamp:
             stamp = stamp_from_manifest(args.out, layer, split)
             for path, record in ((prepare.manifest_path(args.out, layer, split), None), (d / "files.json", known)):

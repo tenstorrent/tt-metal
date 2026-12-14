@@ -137,6 +137,28 @@ def test_convert_state(tmp_path, expect_error):
     assert convert.state(tmp_path, 0, split="tp32")[0] == "complete"
 
 
+def test_convert_state_names_another_checkpoint(tmp_path, monkeypatch):
+    """A layer whose container stamp is right but whose checkpoint stamp names another checkpoint than the run's is
+    not "complete" (it was: "complete, skipped", and the loader then refused it)."""
+    from models.demos.deepseek_v3_d_p.reference import hy4_identity as hid
+
+    _layer_on_disk(tmp_path, 5, "tp8g4", stamp=prepare.container_stamp("tp8g4"))
+    hy4 = {"repo_id": "tencent/Hy4", "revision": "a", "model_type": "hy_v4_vl", "index_total_size": 2}
+    preview = {"repo_id": "tencent/Hy4-preview", "revision": "b", "model_type": "hy_v4", "index_total_size": 1}
+    path = prepare.manifest_path(tmp_path, 5, "tp8g4")
+    info = json.loads(path.read_text())
+    path.write_text(json.dumps(dict(info, checkpoint=preview)))
+    monkeypatch.setattr(hid, "run_checkpoint_stamp", lambda *a, **kw: hy4)  # a Hy4 run
+    found = convert.state(tmp_path, 5, split="tp8g4")[0]
+    assert found.startswith("other checkpoint") and "another checkpoint" in found, found
+    path.write_text(json.dumps(dict(info, checkpoint=hy4)))
+    assert convert.state(tmp_path, 5, split="tp8g4")[0] == "complete"
+    path.write_text(json.dumps(info))  # unstamped (converted before the stamp: the preview's) for a Hy4 run
+    assert convert.state(tmp_path, 5, split="tp8g4")[0].startswith("other checkpoint")
+    monkeypatch.setattr(hid, "run_checkpoint_stamp", lambda *a, **kw: preview)  # a preview run: accepted
+    assert convert.state(tmp_path, 5, split="tp8g4")[0] == "complete"
+
+
 @pytest.mark.parametrize("split", ["tp32", "tp8g4"])
 def test_files_on_disk(split):
     layers = [n for n in range(78) if convert.layer_dir(STREAMS, n, split).is_dir() and (split == "tp32" or n > 0)]
