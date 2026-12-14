@@ -183,7 +183,7 @@ The measured time per forward is in $R/rows-voice.txt on yyz2-d35u02 (mirrored t
 6. Progress at least every 2 h (the watcher does it while a log moves); receipts for o893 and o900 at the end.
 7. Clean-up by the removal rule on both boxes; close ledger entries 10208 and 10256; box hours.
 
-## State at 00:40 PST 12-14 (run 7264): arm A moved to yyz2-d26u08, yyz2-c21u08 is its fall-back
+## State at 00:30 PST 12-14 (run 7264): arm A moved to yyz2-d26u08, yyz2-c21u08 is its fall-back
 
 The steps above that name yyz2-d35u02 for arm A are out of date. What happened:
 
@@ -196,7 +196,7 @@ The steps above that name yyz2-d35u02 for arm A are out of date. What happened:
   task 1792's 6-step render (ref1517.py, started 00:18 PST) holds until about 04:00 PST. Disk there: 25 GB free.
   Its job1841.sh is the version before the path line for yyz2-d26u08 (its own manifest fits it).
 - yyz2-d26u08 (arm A's place; job `upd1841`, script upd26-1841.sh, folder **/home/smarton/fasth3-t1841**, ledger
-  10276): idle box (load 9, 509 GB memory available, 542 GB disk), started 00:35 PST. It fetches the MiniMax-H3
+  10276): idle box (load 9, 509 GB memory available, 542 GB disk), started 00:26 PST. It fetches the MiniMax-H3
   parts (21 files, public repo MiniMaxAI/MiniMax-H3) and the Flash weights by curl, waits for the staged files
   (local job `copy1841d`, waiting for the shared copy lane's turn), sets up and renders on CPUs 8-31, 24 threads.
   Reading of message id 5096 used: "No outside packages brought onto the box" means nothing installed on the
@@ -222,3 +222,42 @@ The steps above that name yyz2-d35u02 for arm A are out of date. What happened:
 3. Steps 3-6 of the list above, with yyz2-d26u08 (folder /home/smarton/fasth3-t1841) in place of yyz2-d35u02.
 4. Clean-up by the removal rule on yyz2-d30u08, yyz2-d35u02, yyz2-c21u08 and yyz2-d26u08; close ledger entries
    10208, 10256, 10272 and 10276; box hours.
+
+## Sources and model card (read 00:33 PST 12-14, run 7264)
+
+sources: the authors' repo https://github.com/Video-Rebirth/hyperflow-h3-flash at dc67ea77 (README.md, cli.py,
+pipeline.py, schedule.py, blocks.py, integrations/README.md; our staged copy under stage/fasth3-t1841/src-flash/repo)
+and the model card https://huggingface.co/VideoRebirthAI/hyperflow-h3-flash. Neither cites a paper (no title, no
+arXiv id); the card links only repos (MiniMaxAI/MiniMax-H3, NVlabs/Sana for SOL-H3, WAS/Minimax-h3_Singularity_v2_pruned,
+the code repo). Not read in this task: the base model MiniMax-H3's own card (the Flash card says its failure modes
+"follow the MiniMax-H3 base model") - open for a later wake.
+
+Vendor claims, each with its place:
+- README.md:9 "5.2-15 s of video at 24 fps (1344x768 by default) with a 32 kHz stereo soundtrack."
+- README.md:10 "without classifier-free guidance"; integrations/README.md:16 "CFG = 1"; the card: "Do not use a
+  negative prompt (CFG = 1.0)".
+- The card on steps: "4 for speed, 6 balanced, 8 for quality".
+- README.md:209 "Each reference adds tokens to every step" (two pictures: 2.6-2.9x the t2va transformer time).
+- No claim anywhere, in the README or on the card, that a reference voice or a speaker's identity is kept, and
+  nothing on speech going on after the line. The 0.68 line is ours (task 1808), not a vendor promise.
+
+model card: recommended settings beside what we run (ours = task 1808's arm a2 on the device and this task's arms):
+
+| setting | card / authors' repo | ours | difference |
+| --- | --- | --- | --- |
+| size | 1344x768 default | 1344x768 | none |
+| length | 124-362 frames (default 124), 17n+5, 24 fps | 243 frames | inside the range |
+| steps | 4, 6 (default), 8 | 6 | none; 8 steps is not an arm (the question is port against model at the served 6) |
+| guidance | none, CFG 1, no negative prompt | one forward per step | none |
+| schedule | Euler, video shift 12, sound shift 3; 6-step sigmas 1.0, 0.825217, 0.471725, 0.147401, 0.049626, 0.015517, 0 (schedule.py:24-33) | to confirm from the device dump's meta.json at the forward-1 compare | open |
+| attention | dense as shipped (`--attention` sdpa / fa3 pick the kernel); sparsity not stated | arms A and B dense; the device run as served (read meta.json) | open |
+| passes, upscaler | one forward per step (blocks.py:117); no upscaler stated | one pass, no upscaler | none |
+| picture reference size | Python package: 2048 short edge (README.md:208: stills upscaled to 3584x2048, "the size the INT8 pipeline uses"); the ComfyUI node's `ref_image_size` defaults to `match` (the output's pixel area), `max` only downscales above a 2048 short edge | `match` only (1008 rows against 7168) | arm A (authors' size) against arm B (768) |
+| references | up to 9 pictures, 3 videos, 3 sound clips, 12 in all; a sound reference needs a picture or a video (cli.py:102-103); GGUF and ComfyUI INT8 take pictures only, a voice needs the Python package | 1 picture + 1 voice | inside the limits |
+| start / last picture with references | refused by the CLI (cli.py:206-209: "--reference (ref2va) and --image (fl2va) select different workflows") | served route: endpoints + voice (our extension); this task: the native plain picture + voice route | reported apart; no model-limit verdict for endpoints + voice from these arms |
+| reference sound rows | never noised, t == r == 1 (schedule.py:70) | to check at the forward-1 compare (t and r per stream) | open |
+| weights | a ref2va transformer of its own | ref2va_bf16 at revision 6834923e | none |
+
+What this means for the verdict: with a voice the authors' only route is the Python package, and it gives the picture
+7168 rows; `match` (ours) is a size the authors document only for the picture-only ComfyUI node. So arm A answers
+"what the authors' code gives" and arm B answers "is our port's forward right at our size".

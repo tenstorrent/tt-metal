@@ -1,7 +1,7 @@
 #!/bin/bash
 # watch1841.sh: on the project host, beside the authors' renders of task 1841: arm B (voice768, forward 1) on
 # yyz2-d30u08 and arm A (voice, 6 forwards and the decode) on yyz2-d26u08 (job upd1841, folder
-# /home/smarton/fasth3-t1841, since 00:35 PST 12-14). yyz2-c21u08 (job upc1841) is arm A's fall-back: it waits there
+# /home/smarton/fasth3-t1841, since 00:26 PST 12-14). yyz2-c21u08 (job upc1841) is arm A's fall-back: it waits there
 # for CPUs 8-31, which task 1792's render holds until about 04:00 PST. One ssh to each of the two boxes every 10
 # minutes (a grep and a tail there): mirrors the arms' rows files and the logs' last lines into
 # /home/smarton/fasth3/data/flash-voice-authors/watch and, every 110 minutes, when a log has moved since the last

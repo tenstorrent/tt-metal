@@ -12,7 +12,7 @@ gone() { [ -z "$(val rc)" ] || return 1
   [ -n "$(val boot0)" ] && [ "$(val boot)" != "$(val boot0)" ] && { echo "t1841: yyz2-d30u08 rebooted since the chain started: restart the chain"; return 0; }
   [ "$(val alive)" = 0 ] && { echo "t1841: the chain's process is gone with no result: restart the chain"; return 0; }
   return 1; }
-# next N: the first of: arm A on yyz2-d26u08 (job upd1841 in /home/smarton/fasth3-t1841, since 00:35 PST 12-14; its
+# next N: the first of: arm A on yyz2-d26u08 (job upd1841 in /home/smarton/fasth3-t1841, since 00:26 PST 12-14; its
 # fall-back is job upc1841 on yyz2-c21u08: AB=yyz2-c21u08 AJ=upc1841 RA=$R reads that one) has N rows or its job has
 # ended or died; arm B on yyz2-d30u08 has forward 1 or has ended. Two ssh calls; a box with no answer counts as not yet.
 # c N: arm A alone (one more ssh beside the one above).
