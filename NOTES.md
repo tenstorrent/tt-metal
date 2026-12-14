@@ -133,3 +133,45 @@ Next step (next run): `python3 scratch/read1809.py tree-13e7d49f9579 b c4 a4 b79
     against one t2va forward at 79872 (+0.11 s voice, +0.145 s sheet; candidates: 12 AdaLN rows a step against 9,
     per-token timestep rows, the static reference tokens), plus the 0.10 s first-step set-up.
 No note to sulphur unless something lands.
+
+## 19:30 PST 12-13 state (run 7152)
+
+Jobs 3 and 4 read (6 forwards, 10 s 1344x768, start + last, seeds 42-44, yyz2-d30u08; clip s / steady step / first step):
+- base 13e7d49f9579: a twin 14.81 / 2.16 / 2.24; b twin tables off 16.24 / 2.40 / 2.49; a79 twin at 79872 floor on
+  15.44 / 2.265 / 2.35; b79 twin at 79872 floor off 16.36 / 2.42 / 2.50; c voice 16.98 / 2.54 / 2.72; d voice + floor
+  16.04 / 2.375 / 2.56; cs sheet 17.28 / 2.57 / 2.77; ds sheet + floor 16.28 / 2.41 / 2.59; 4 forwards by the driver:
+  c4 11.99, a4 10.50.
+- head 01eb7c1234e5 (job 4, 435 s): c 15.96 (same hash as base d), cs 16.29 (same hash as base ds), a 14.80 (same hash
+  as base a and as #1793's twin). c4 did not run (108 s left of the body).
+
+Corrected split, voice (+2.17 s as served): no floor 0.94 (sheet 1.00) | no BALANCED pins about 0.50 | padded length
+0.13 | the reference model itself 0.66 voice / 0.87 sheet | first-step set-up +0.10 | twin's picture encode -0.15.
+"padded length 0.63 s" of the earlier section was pins 0.50 + length 0.13.
+
+NEW: the reference checkpoint is a bigger model than the twin's. /home/smarton/fasth3/data/flash/fl2va_bf16/config.json
+has dropped_blocks [6, 21, 22] (47 of 50 blocks run), ref2va_bf16/config.json has [9] (49 run), and its lowrank_ranks
+are higher (transformer_blocks.1.attn.to_k 990 against 670, to_out.0 1872 against 1731). The logs say "building the
+49-layer transformer from transformer_ref/" against "the 47-layer transformer from transformer/". 2 of 47 blocks is
+about 0.10 s a forward, 0.58 s over 6 forwards (0.39 s over 4). Not removable with exact maths.
+Left with the floor: voice +1.16 s, sheet +1.49 s; with pins too about +0.66 / +0.99 s. The 0.5 s line cannot be met
+with exact maths.
+
+Coordinator updates: 18:55 PST (box ours until 20:40 PST; key MINIMAX_H3_FLASH_STEPS_JOB=4 rides as an arm) and
+19:17 PST (after the first push go on to the pieces left; one `SPLIT flash refs left:` note per piece; only a piece that
+leaves picture and sound unchanged is built). Notes sent 19:27 PST: update ack, corrected SPLIT, five SPLIT-left lines
+(pins 0.50 not exact; padded length 0.13 not exact; 49 blocks 0.58 not exact; sheet over voice 0.33 cause not read;
+first-step set-up 0.10 exact if a table write).
+
+Running, detached from run 7152 (rc and log under /home/smarton/fasth3/tt-metal/tt-project/state/runs/7152/):
+- t1809-j5 (scratch/chain5.sh): head tree arms d2 (voice floor + pins), d2s (sheet floor + pins), ck4 (voice, key 4).
+  Rows: `python3 scratch/read1809.py tree-01eb7c1234e5 d2 d2s ck4`. Then note `ROWS flash ref 4-step: ...`.
+- t1809-snd (tt-project/t1809/snd1809.sh): likeness + loudness of c, d, cs, ds on yyz2-c31u02 ->
+  /home/smarton/fasth3/data/flash-ref-overhead/snd/{t1809-voice,t1809-pics}/measures.jsonl, snd/lufs.jsonl.
+- t1809-exp (tt-project/t1809/exp1809.sh, under the box's CPU lock): mp4s of c, d, cs, ds x 3 seeds and look grids ->
+  /home/smarton/fasth3/data/flash-ref-overhead/clips/tree-13e7d49f9579/, pictures -> .../in/{voice,pics}/.
+
+The floor line's quality rows: rule tt-project/t1809/RULE-1809.txt (root commit ada35a8c4660), written before any clip
+was opened. Next: tt-project/t1809/post1809.sh (measures of lines 2-5, 7 under fasth3-cpu), VBench list through
+fasth3-score --list (line 6), the looks (lines 9, 10), then the verdict. Pass on both cells: rebase the land branch
+onto origin/ltx-rt, fix the test's ladder, CPU tests, ponytail on the exact head, ttp checks --target origin/ltx-rt,
+ttp push, notes (landed, sulphur, SENT, ROWS). Miss: nothing lands; ROWS names the miss.
