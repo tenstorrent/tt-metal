@@ -44,7 +44,11 @@ class CCLManager:
         self.mesh_device = mesh_device
         self.num_links = num_links
         self._topologies = self._usable(topology)
-        # Ops that take one topology get a per-axis one: Torus runs Ring and Mesh Linear.
+        self._linear_request = topology in (ttnn.Topology.Linear, ttnn.Topology.Mesh)
+        self._pair_link_counts = {}
+        # Ops that take one topology read this: Torus runs Ring, Mesh Linear, and None Ring if an axis rings.
+        if topology is None:
+            topology = ttnn.Topology.Ring if ttnn.Topology.Ring in self._topologies else ttnn.Topology.Linear
         self.topology = {ttnn.Topology.Torus: ttnn.Topology.Ring, ttnn.Topology.Mesh: ttnn.Topology.Linear}.get(
             topology, topology
         )
@@ -934,9 +938,16 @@ class CCLManager:
         return wraps
 
     def _pair_ring(self, op, mesh_axis):
-        # A 2-device reduce-scatter runs Ring (the strided and fused matmul ones send the neighbour both ways, on
-        # separate links); other ops have no 2-device ring.
-        return op == CCLOp.REDUCE_SCATTER and self.mesh_device.shape[mesh_axis] == 2
+        # A 2-device reduce-scatter runs Ring (the strided and fused matmul ones send the neighbour both ways, each
+        # direction on its own links, so the pair needs two); other ops have no 2-device ring.
+        return op == CCLOp.REDUCE_SCATTER and self.mesh_device.shape[mesh_axis] == 2 and self._pair_links(mesh_axis) > 0
+
+    def _pair_links(self, mesh_axis):
+        # Links each way on a 2-device ring: half the pair's, at most num_links (a control-plane query, so cached).
+        if mesh_axis not in self._pair_link_counts:
+            links = ttnn.get_num_links(self.mesh_device, mesh_axis) // 2
+            self._pair_link_counts[mesh_axis] = min(self.num_links, links)
+        return self._pair_link_counts[mesh_axis]
 
     def set_topology(self, op, topology, mesh_axis):
         pair_ring = topology == ttnn.Topology.Ring and self._pair_ring(op, mesh_axis)
@@ -947,14 +958,13 @@ class CCLManager:
     def get_topology(self, mesh_axis, op=None):
         if (op, mesh_axis) in self._op_topologies:
             return self._op_topologies[op, mesh_axis]
-        if self.topology != ttnn.Topology.Linear and self._pair_ring(op, mesh_axis):
+        if not self._linear_request and self._pair_ring(op, mesh_axis):
             return ttnn.Topology.Ring
         return self._topologies[mesh_axis]
 
     def get_num_links(self, mesh_axis, op=None):
-        # A 2-device ring sends the neighbour both ways, each direction on its own links: half the pair's links.
         if self._pair_ring(op, mesh_axis) and self.get_topology(mesh_axis, op) == ttnn.Topology.Ring:
-            return max(1, min(self.num_links, ttnn.get_num_links(self.mesh_device, mesh_axis) // 2))
+            return self._pair_links(mesh_axis)
         return self.num_links
 
     def _minimal_rs_topology(self, mesh_axis):
