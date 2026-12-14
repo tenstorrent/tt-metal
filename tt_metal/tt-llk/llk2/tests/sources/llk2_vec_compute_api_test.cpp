@@ -34,7 +34,10 @@ constexpr DataFormat out_format = static_cast<DataFormat>(PACK_OUT);
 // a 32-bit Dest): LLK 2.0 takes that from the spec (an L1Format), as U04's copy tests do (llk-regen TI-5).
 inline constexpr auto& in_spec       = llk::l1_spec<ROWS, COLS, llk::L1Format {.format = in_format, .unpack_to_dest = true}>;
 inline constexpr auto& out_spec      = llk::l1_spec<ROWS, COLS, out_format>;
-inline constexpr auto& acc_spec      = llk::dst_spec<ROWS, COLS, llk::kernel_dest_format>; // the whole tensor in Dest
+// VEC_CHUNK_TILES: the tile columns of one call (one tile row: ROWS == 32), so that a tensor larger than a Dest section
+// (the ULP sweep's 64 tiles) runs as COLS / 32 / VEC_CHUNK_TILES calls; 0 is the whole tensor in one call.
+inline constexpr std::uint32_t chunk_cols = VEC_CHUNK_TILES == 0 ? COLS : VEC_CHUNK_TILES * 32;
+static_assert(COLS % chunk_cols == 0 && (chunk_cols == COLS || ROWS == 32), "chunks: one tile row, whole chunks");
 inline constexpr llk::Thread thread = VEC_THREAD;
 
 // The scalars each activation takes, as FP32 bit patterns. The goldens in test_llk2_vec.py use the same values.
@@ -104,6 +107,10 @@ inline auto apply(const llk::Tensor<Acc, R>& acc)
     {
         return llk::vec_exp<mods>(acc);
     }
+    else if constexpr (f == VecFunction::Log)
+    {
+        return llk::vec_log<mods>(acc);
+    }
     else if constexpr (f == VecFunction::Reciprocal)
     {
         return llk::vec_recip<mods>(acc);
@@ -114,16 +121,39 @@ inline auto apply(const llk::Tensor<Acc, R>& acc)
     }
 }
 
+/// x through apply into out: whole (Chunk = COLS), or chunk by chunk. A template so that only the taken form is compiled.
+template <std::uint32_t Chunk, class X, class O>
+inline void run(const X& x, const O& out)
+{
+    // The same body whichever thread drives the SFPU: the hand-offs follow the owners. With VEC_THREAD = Math, apply
+    // stalls for the FPU and pack takes z from math; with Pack, apply takes y from math and pack stalls for the SFPU.
+    using AccRing = llk::DestRing<llk::dst_spec<ROWS, Chunk, llk::kernel_dest_format>>;
+    if constexpr (Chunk == COLS)
+    {
+        const auto y = llk::copy(x, llk::reserve_back<AccRing>()); // y = x, math's
+        const auto z = apply(y);                                     // z = f(y), every tile, the SFPU's on VEC_THREAD
+        llk::pack(z, out);
+        llk::release(z);
+    }
+    else
+    {
+        constexpr std::uint32_t n = Chunk / 32;
+        for (std::uint32_t c = 0; c < COLS / Chunk; c++)
+        {
+            // Chunk c as a tensor of its own (a view keeps its parent's strides; the chunk's tiles are contiguous).
+            const auto xc = llk::Tensor<llk::l1_spec<ROWS, Chunk, llk::L1Format {.format = in_format, .unpack_to_dest = true}>>(llk::cols<n>(x, c * n).address);
+            const auto oc = llk::Tensor<llk::l1_spec<ROWS, Chunk, out_format>>(llk::cols<n>(out, c * n).address);
+            const auto y  = llk::copy(xc, llk::reserve_back<AccRing>());
+            const auto z  = apply(y);
+            llk::pack(z, oc);
+            llk::release(z);
+        }
+    }
+}
+
 void run_kernel(RUNTIME_PARAMETERS params)
 {
     const auto x   = llk::Tensor<in_spec>(params.buffer_A[0]);
     const auto out = llk::Tensor<out_spec>(params.buffer_Res[0]);
-
-    // The same body whichever thread drives the SFPU: the hand-offs follow the owners. With VEC_THREAD = Math, apply
-    // stalls for the FPU and pack takes z from math; with Pack, apply takes y from math and pack stalls for the SFPU.
-    using AccRing = llk::DestRing<acc_spec>;
-    const auto y  = llk::copy(x, llk::reserve_back<AccRing>()); // y = x, math's
-    const auto z  = apply(y);                                     // z = f(y), every tile, the SFPU's on VEC_THREAD
-    llk::pack(z, out);
-    llk::release(z);
+    run<chunk_cols>(x, out);
 }

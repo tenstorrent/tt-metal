@@ -35,6 +35,7 @@ enum class VecFunction : std::uint32_t
     MulScalar,   ///< x * scalar, the scalar an FP32 bit pattern given at run time
     AddScalar,   ///< x + scalar, the scalar an FP32 bit pattern given at run time
     Relu,        ///< max(x, 0); only the negative lanes are written (1.0's relu_tile), the others keep their bits
+    Log,         ///< ln(x): -inf at +-0 (and subnormals), NaN below 0, +inf at +inf
     RoundBf16    ///< x rounded to bf16 (nearest even) in FP32, low 16 bits zero (1.0's typecast_tile<Float32, Float16_b>); 32-bit Dest only
 };
 

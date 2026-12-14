@@ -16,13 +16,14 @@
 //   vec_relu(acc)
 //   vec_selu(acc, scale, alpha)  vec_softplus(acc, beta, beta_reciprocal, threshold)
 //   vec_exp(acc)                 vec_recip(acc)
+//   vec_log(acc)
 //   vec_rsqrt(acc)               vec_square(acc)             vec_mul_scalar(acc, s)     vec_add_scalar(acc, s)
 //   vec_round_bf16(acc)          (Float32 Dest: 1.0's typecast_tile<Float32, Float16_b>)
 //
 // Modifiers: vec_modifiers (resolver/modifiers.h), the same struct for every call. What a function does not have is
 // refused at compile time (resolver/vec.h: vec_has_form, vec_has_region, vec_has_clamping).
 //   .form         Exact (the default), Fast for the functions with an approximate form (tanh, gelu, gelu_tanh,
-//                 sigmoid, exp, recip, rsqrt: 1.0's fast_and_approx / APPROX), Polynomial for exp on LeftFacesEvenColumns
+//                 sigmoid, exp, recip, rsqrt, log: 1.0's fast_and_approx / APPROX), Polynomial for exp on LeftFacesEvenColumns
 //   .region       the datums of each tile the function rewrites; the others keep their values.
 //                 All (the default); LeftFaces: faces 0 and 2, tile columns 0..15 (1.0's VectorMode::C), so column
 //                 0, where a reduce leaves its values; LeftFacesEvenColumns: their even columns, half the iterations
@@ -241,6 +242,15 @@ template <vec_modifiers Mods = vec_modifiers {}, const auto& Dst, class RD>
 inline __attribute__((always_inline)) auto vec_rsqrt(const Tensor<Dst, RD>& acc)
 {
     return detail::vec<vec_call {VecFunction::Rsqrt, Mods}>(acc);
+}
+
+/// ln(x), in place; returns acc as the SFPU's. +-0 (and subnormals, which the SFPU's arithmetic reads as zero) -> -inf,
+/// x < 0 -> NaN, +inf -> +inf, NaN -> NaN, ln(1) = +0. Exact: 1 FP32 ULP on a 32-bit Dest, 1 bf16 ULP on a 16-bit one;
+/// Fast (ttnn's fast_and_approximate_mode): a degree-3 polynomial on a 32-bit Dest (llk_lib/vec/log.h).
+template <vec_modifiers Mods = vec_modifiers {}, const auto& Dst, class RD>
+inline __attribute__((always_inline)) auto vec_log(const Tensor<Dst, RD>& acc)
+{
+    return detail::vec<vec_call {VecFunction::Log, Mods}>(acc);
 }
 
 /// x rounded to bf16, nearest even, kept in FP32 with the low 16 bits zero, in place; returns acc as the SFPU's.

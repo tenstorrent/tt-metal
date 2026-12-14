@@ -93,6 +93,7 @@
 #include "llk_lib/vec/gelu.h"
 #include "llk_lib/vec/hardsigmoid.h"
 #include "llk_lib/vec/hardtanh.h"
+#include "llk_lib/vec/log.h"
 #include "llk_lib/vec/mul_scalar.h"
 #include "llk_lib/vec/recip.h"
 #include "llk_lib/vec/relu.h"
@@ -257,6 +258,10 @@ inline __attribute__((always_inline, flatten)) void vec_function_init()
     {
         vec_rsqrt_init<fast, fp32>();
     }
+    else if constexpr (P.function == VecFunction::Log)
+    {
+        vec_log_init<fast, fp32>();
+    }
     else if constexpr (P.function == VecFunction::RoundBf16)
     {
         vec_round_bf16_init<fast, fp32>();
@@ -385,6 +390,10 @@ inline __attribute__((always_inline)) void vec_function_face([[maybe_unused]] Sc
     else if constexpr (P.function == VecFunction::Rsqrt)
     {
         vec_rsqrt_iterations<fast, fp32, n>();
+    }
+    else if constexpr (P.function == VecFunction::Log)
+    {
+        vec_log_iterations<fast, fp32, n>();
     }
     else if constexpr (P.function == VecFunction::RoundBf16)
     {

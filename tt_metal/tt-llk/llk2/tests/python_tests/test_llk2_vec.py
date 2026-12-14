@@ -46,6 +46,7 @@ VEC_FUNCTIONS = {
     "hardtanh": ("Hardtanh", MathOperation.Hardtanh),
     "selu": ("Selu", MathOperation.Selu),
     "softplus": ("Softplus", MathOperation.Softplus),
+    "log": ("Log", MathOperation.Log),
 }
 
 # Activations the target kernel also runs in their fast (approximate) form.
@@ -68,6 +69,7 @@ class LLK2_VEC(TemplateParameter):
     cols: int
     scale: int = 0x3F800000  # exp's input scale, an FP32 bit pattern
     region: str = "All"  # llk::VecRegion: All, LeftFaces, LeftFacesEvenColumns or TopFaces
+    chunk_tiles: int = 0  # tiles per call (one tile row); 0: the whole tensor in one call
 
     def convert_to_cpp(self) -> str:
         return (
@@ -79,7 +81,8 @@ class LLK2_VEC(TemplateParameter):
             f"constexpr auto VEC_THREAD = llk::Thread::{self.thread};\n"
             f"constexpr std::uint32_t ROWS = {self.rows};\n"
             f"constexpr std::uint32_t COLS = {self.cols};\n"
-            f"constexpr std::uint32_t VEC_SCALE = {self.scale:#010x}u;"
+            f"constexpr std::uint32_t VEC_SCALE = {self.scale:#010x}u;\n"
+            f"constexpr std::uint32_t VEC_CHUNK_TILES = {self.chunk_tiles};"
         )
 
 
@@ -518,3 +521,177 @@ def test_llk2_vec_relu(format_and_dest, thread, input_dimensions):
     view = torch.int32 if data_format == DataFormat.Float32 else torch.int16
     diff = res_tensor.view(view) != golden.view(view)
     assert not diff.any(), f"relu: {int(diff.sum())} datums differ in bits, first at {int(diff.nonzero()[0])}"
+
+
+# ---- log (llk-regen u01-log): LLK 1.0's ULP budget, measured with the ULP sweep's own machinery ----
+#
+# The Log rows of sfpu_accuracy_budget_bh.yaml are LLK 1.0's measured max ULP over x in (0, inf), per input format,
+# output format and Dest mode. test_llk2_vec_log_ulp feeds llk::vec_log exactly what test_unary_sfpu_ulp.py feeds
+# 1.0's log (ulp_sweep.sweep_spec: every normal bf16 / fp16 value and zero, or the 65,024-sample FP32 stride, 64
+# tiles), builds the same golden (fp64 torch.log through UnarySFPUGolden), masks the same lanes (ulp_sweep.Swept:
+# ranked) and holds every lane of each gated domain entry to that entry's figure. 64 tiles do not fit a Dest section:
+# the kernel runs them as 16 calls of 4 tiles (VEC_CHUNK_TILES).
+
+LOG_SWEEP_TILES = 64
+LOG_SWEEP_CHUNK = 4  # tiles per call: a 32-bit Dest's half-sync section
+
+
+def _log_sweep_cells():
+    from helpers import ulp_sweep
+
+    return [
+        pytest.param(
+            cell, id=f"in:{cell[0].name}-out:{cell[1].name}-dest_acc:{cell[3].name}"
+        )
+        for cell in ulp_sweep.sweep_cells()
+        if cell[2] == ApproximationMode.No
+    ]
+
+
+def _run_log(formats, dest_acc, thread, src_A, form="Exact", chunk_tiles=0):
+    tiles = src_A.numel() // TILE_DATUMS
+    configuration = TestConfig(
+        cpp_source("llk2_vec_compute_api_test.cpp"),
+        formats,
+        templates=[
+            DEST_SYNC(),
+            LLK2_VEC(
+                "Log",
+                form,
+                VEC_THREADS[thread],
+                32,
+                32 * tiles,
+                chunk_tiles=chunk_tiles,
+            ),
+        ],
+        runtimes=[],
+        variant_stimuli=StimuliConfig(
+            src_A,
+            formats.input_format,
+            torch.zeros_like(src_A),
+            formats.input_format,
+            formats.output_format,
+            tile_count_A=tiles,
+            tile_count_B=tiles,
+            tile_count_res=tiles,
+        ),
+        dest_acc=dest_acc,
+        unpack_to_dest=formats.input_format.is_32_bit()
+        and dest_acc == DestAccumulation.Yes,
+        compile_time_formats=True,
+        include_dirs=include_dirs(),
+    )
+    res = configuration.run().result
+    assert len(res) == src_A.numel()
+    return torch.tensor(res, dtype=format_dict[formats.output_format])
+
+
+@pytest.mark.parametrize("cell", _log_sweep_cells())
+def test_llk2_vec_log_ulp(cell):
+    from helpers import ulp_sweep
+    from helpers.sfpu_accuracy_budget import domains_of
+    from helpers.ulp import FLUSH_SUBNORMAL_OUTPUTS, ulp_distance, ulp_stats
+    from helpers.ulp_domains import usable_budget_ceiling
+
+    in_fmt, out_fmt, approx_mode, dest_acc = cell
+    if in_fmt == DataFormat.Float16 and TestConfig.TEST_TARGET.run_simulator:
+        # ttsim refuses the copy's FP16 SrcA beside a BF16 SrcB ("UnsupportedFunctionality: tensix_elw_op: fp16
+        # src_a_fmt=1 src_b_fmt=0"): the copy's, not log's. These cells run on the board.
+        pytest.skip("ttsim: FP16 SrcA copy unsupported")
+    formats = InputOutputFormat(in_fmt, out_fmt)
+    dims = [32, 32 * LOG_SWEEP_TILES]
+    src_A, _, _, _ = generate_stimuli(
+        stimuli_format_A=in_fmt,
+        input_dimensions_A=dims,
+        stimuli_format_B=in_fmt,
+        input_dimensions_B=dims,
+        spec_A=ulp_sweep.sweep_spec(in_fmt),
+    )
+    golden = get_golden_generator(UnarySFPUGolden)(
+        MathOperation.Log,
+        ulp_sweep.golden_input(src_A, in_fmt, dest_acc),
+        out_fmt,
+        dest_acc,
+        in_fmt,
+        dims,
+    )
+    result = _run_log(formats, dest_acc, "math", src_A, chunk_tiles=LOG_SWEEP_CHUNK)
+
+    swept = ulp_sweep.Swept(
+        src_A, golden, result, in_fmt, out_fmt, dest_acc, MathOperation.Log, approx_mode
+    )
+    mask = swept.ranked
+    distance = ulp_distance(golden, result, flush_subnormals=FLUSH_SUBNORMAL_OUTPUTS)
+    domains, _ = domains_of(
+        MathOperation.Log,
+        output_format=out_fmt,
+        input_format=in_fmt,
+        approx_mode=approx_mode,
+        dest_acc=dest_acc,
+        arch=TestConfig.CHIP_ARCH,
+    )
+    x = swept.received.to(torch.float64)
+    stats = ulp_stats(distance, mask)
+    print(
+        f"LOG_ULP {in_fmt.name}->{out_fmt.name} dest_acc={dest_acc.name}: max {stats['max']} "
+        f"mean {stats['mean']:.5f} over {stats['lanes']} lanes; budget "
+        f"{[(d.low, d.high, d.ulp) for d in domains]}; nonfinite failures {int(swept.nonfinite_failures.sum())}"
+    )
+    assert not swept.nonfinite_failures.any(), "log disagrees with the golden about a non-finite value"
+    gated = [d for d in domains if d.ulp is not None and d.ulp <= usable_budget_ceiling(out_fmt)]
+    assert gated, f"no gated Log budget for {cell}"
+    for d in gated:
+        band = mask & (x >= d.low) & (x < d.high)
+        assert band.any()
+        worst = int(distance[band].max())
+        assert worst <= d.ulp, f"x in [{d.low}, {d.high}): {worst} ULP over LLK 1.0's {d.ulp}"
+
+
+# ---- log: the special values and the fast form ----
+
+LOG_SPECIALS = [
+    0.0, -0.0, float("inf"), float("-inf"), float("nan"), -float("nan"), 1.0, -1.0, -10.0, 2.0, 0.5,
+    1e-40, -1e-40, 2.0**-130, 2.0**-126, -(2.0**-126), 3.0e38, -3.0e38, 1.0 - 2.0**-8, 1.0 + 2.0**-7,
+]
+
+
+def _log_reference(x):
+    """torch.log in fp64, with the hardware's view of a subnormal: zero (file comment of llk_lib/vec/log.h)."""
+    xd = x.to(torch.float64)
+    tiny = torch.finfo(x.dtype).tiny if x.dtype != torch.float64 else 2.0**-126
+    xd = torch.where(xd.abs() < tiny, torch.zeros_like(xd), xd)
+    return torch.log(xd)
+
+
+@pytest.mark.parametrize("form", ["Exact", "Fast"])
+@pytest.mark.parametrize("format_and_dest", FORMATS_AND_DEST)
+@pytest.mark.parametrize("thread", list(VEC_THREADS))
+def test_llk2_vec_log_specials(form, format_and_dest, thread):
+    formats, dest_acc = format_and_dest
+    dtype = format_dict[formats.input_format]
+    torch.manual_seed(0)
+    x = torch.exp(torch.empty(2 * TILE_DATUMS).uniform_(-20.0, 20.0))
+    x[: len(LOG_SPECIALS)] = torch.tensor(LOG_SPECIALS)
+    src_A = x.to(dtype)
+    res = _run_log(formats, dest_acc, thread, src_A, form=form).to(torch.float64)
+    ref = _log_reference(src_A.to(torch.float32) if dtype == torch.bfloat16 else src_A)
+
+    nan_ref, nan_res = torch.isnan(ref), torch.isnan(res)
+    if formats.output_format != DataFormat.Float32:
+        # The packer's rounding to an 8-bit exponent turns a NaN into +inf (Packers/FormatConversion.md, "Rounding"):
+        # a NaN lane reads +inf in bf16, whichever SFPU NaN it was.
+        assert torch.all(torch.isposinf(res[nan_ref]) | torch.isnan(res[nan_ref])), "a NaN lane is not NaN / +inf"
+        nan_res = nan_ref.clone()
+        res = torch.where(nan_ref, torch.nan, res)
+    assert torch.equal(nan_ref, nan_res), f"NaN lanes differ: {torch.nonzero(nan_ref ^ nan_res).flatten().tolist()}"
+    inf_ref = torch.isinf(ref)
+    assert torch.equal(inf_ref, torch.isinf(res)) and torch.equal(
+        ref[inf_ref], res[inf_ref]
+    ), f"infinite lanes differ: {torch.nonzero(inf_ref ^ torch.isinf(res)).flatten().tolist()}"
+    one = src_A.to(torch.float64) == 1.0
+    assert torch.all(res[one] == 0) and not torch.signbit(res[one]).any(), "ln(1) must be +0"
+    finite = ~nan_ref & ~inf_ref
+    rel = ((res[finite] - ref[finite]).abs() / ref[finite].abs().clamp(min=1e-30)).max().item()
+    # bf16 out: one bf16 step (2^-8 relative at worst); FP32 out: the exact form 1 FP32 ULP, the fast one its 1.3e-4.
+    limit = 2.0**-7 if formats.output_format != DataFormat.Float32 else (2.0**-22 if form == "Exact" else 2e-4)
+    assert rel <= limit, f"finite lanes off by {rel:.3g} relative (limit {limit:g})"
