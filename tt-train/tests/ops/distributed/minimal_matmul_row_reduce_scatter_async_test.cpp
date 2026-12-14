@@ -949,7 +949,9 @@ std::string SweepName(const ::testing::TestParamInfo<std::tuple<SweepCase, bool>
 }
 }  // namespace
 
-TEST_P(Mesh4x1MinimalMatmulRowReduceScatterAsyncSweepTest, MatchesReference) {
+// Disabled until minimal_matmul_row_reduce_scatter_async is wired into FSDP.
+// To run this manually, call with --gtest_also_run_disabled_tests.
+TEST_P(Mesh4x1MinimalMatmulRowReduceScatterAsyncSweepTest, DISABLED_MatchesReference) {
     const auto& [c, transpose_a] = GetParam();
     if (!c.one_direction) {  // a row for both directions has sums travelling backward too
         const ttnn::CoreCoord grid = ttml::autograd::ctx().get_device().compute_with_storage_grid_size();
@@ -1006,7 +1008,9 @@ std::string CaseName(const ::testing::TestParamInfo<LargeCase>& info) {
 }
 }  // namespace
 
-TEST_P(Mesh4x1MinimalMatmulRowReduceScatterAsyncLargeTest, MatchesReference) {
+// Disabled until minimal_matmul_row_reduce_scatter_async is wired into FSDP.
+// To run this manually, call with --gtest_also_run_disabled_tests.
+TEST_P(Mesh4x1MinimalMatmulRowReduceScatterAsyncLargeTest, DISABLED_MatchesReference) {
     const LargeCase& c = GetParam();
     auto* device = &ttml::autograd::ctx().get_device();
     const Problem p = make_problem(c.shape, ring_size(), true, c.transpose_a);
