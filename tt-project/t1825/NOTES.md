@@ -55,3 +55,28 @@ the serving project's done note. This REPLACES the 00:50 PST line of run 7265.
   /home/smarton/fasth3/data/fold-check/read; ROWS note; `ttp note --to sulphur`; update 22:18 PST: check no FastH3 process of ours
   is left on d35u02 (task 1792's render may still run: then task 1792 sends Quad's reply); remove our folder by the removal rule
   and close ledger #10175; result.json with cells fp32-arm and device-fold-arm; tp-commit --check.
+
+## Run 7293 (01:25 to 01:40 PST 12-14): render ended, the fetch waits for the box lock
+- fold1825 ended rc 0 at 01:27:32 PST 12-14 (someone resumed pid 1423027; state file `done`, 107 frames, out/ complete with
+  FILES.sha256 and DONE). 1-minute load on yyz2-d35u02 at 01:28 PST: 8.68; 277 GB available; no reboot since launch.
+- The read did not run yet: `ttp lock --cpu yyz2-d35u02` is held exclusively by sulphur task 10993 (run 33877) since 01:23 PST
+  for its stream timing (coordinator's 01:20 PST update: to 02:45 PST at the latest). A foreground read timed out on the lock
+  with nothing fetched.
+- Detached job `readfold1825b` (pid 1163613, `ttp detach --step none --idle-ok`) waits on that lock itself and then runs
+  `bash tt-project/t1825/readfold1825.sh`. Log and rc: tt-project/state/runs/7293/readfold1825b.{log,rc}.
+  Wake probe: `tt-project/harness/bin/ttp detach --check /home/smarton/fasth3/tt-metal/tt-project/state/runs/7293/readfold1825b.rc`.
+- Notes sent: progress (job ended 01:27 PST) and `DUE fold check: ... rows about 02:55 PST`.
+- Next wake: read /home/smarton/fasth3/data/fold-check/read/verdict.txt, b1.txt, dark96-fold.txt. rc 75 or a failed job: run
+  `bash tt-project/t1825/readfold1825.sh` again (resumable). Then, unchanged: ROWS note; `ttp note --to sulphur` (at most 1000
+  characters, PST time from date, ends with the AI tag); one read-only ssh that no FastH3 render is left on d35u02, then Quad's
+  free note `ttp note --reply 6dc2febfbef76978` (task 1792 sends it if its render still runs); remove our folder
+  /mnt/raid/smarton/fasth3-t1825fold by the removal rule and close ledger #10175 (or leave it dated 2026-12-20 and say so);
+  result.json with `message`, cells fp32-arm and device-fold-arm, no_push; tp-commit --check.
+- For a "does not move" verdict, the next candidate from the records (researched this run): the device's bf16 arithmetic inside
+  the transformer blocks. Records: device against authors' final latents at 107 frames PCC 0.890 (latent frame 0 0.9997, frame 8
+  0.954, frame 31 0.783) with std ratio 0.999, so content drifts with time and no global scale changes; task 1859's bf16 groups
+  in the authors' code (Flash, small clip), forward 1 / forward 2 error: time embedders 9.5% / 15.3%, token stream between blocks
+  2.1% / 6.0%, attention 1.7% / 5.2%, norms 1.2% / 2.8%, feed-forward 0.7% / 2.3%. One check: the authors' pipeline with the
+  transformer in bf16 at 107 frames, seed 44, read on line B1 (one CPU render of about 3.5 to 5 h on 24 threads at nice 19 on
+  yyz2-c31u02 or yyz2-d26u08), or a forward-1 compare of the device against the authors' kept forward00.pt (one device job of
+  130 to 340 s on a lane plus a CPU read). Matmul HiFi4 on the device is already tried and is not the answer.
