@@ -47,9 +47,8 @@ constexpr uint32_t router_math_sync_offset = get_named_compile_time_arg_val(name
 constexpr uint32_t router_score_stride = get_named_compile_time_arg_val(names::kRouterScoreStride);
 
 // Circular buffers (head_program_common.hpp RouterCb)
-constexpr uint32_t cb_logits = 2;          // fp32 logits^T, a block per TP position (the owner's: summed in place)
+constexpr uint32_t cb_logits = 2;          // fp32 logits^T, local partials and activated scores
 constexpr uint32_t cb_arrivals = 3;        // the other chips' logits partials, a block per arrival slot
-constexpr uint32_t cb_arrival_order = 4;   // the arrivals' slots, in arrival order (a uint32 page each)
 constexpr uint32_t cb_bias = 5;            // the score bias^T
 constexpr uint32_t cb_scores = 6;          // the biased scores' top-K keys
 constexpr uint32_t cb_pack_to_unpack = 8;  // a one-page sync: what PACK wrote is in L1 before UNPACK reads it
@@ -119,14 +118,11 @@ constexpr uint32_t kSoftplusBetaBits = __builtin_bit_cast(uint32_t, kSoftplusBet
                    kSoftplusThresholdBits = __builtin_bit_cast(uint32_t, kSoftplusThreshold);
 #endif
 
-// This kernel's args (head_router_program.cpp router_compute_rt), read once by kernel_main: num_ops, the ops (owner
-// block << 8 | 2: a fin), per owner block the arrivals to add (the fin: tp_size - 1, from the zone's slots 0 ..);
-// then the tail: the top-K's done words and the rows' L1. Every tile here is TRANSPOSED: logits^T [expert_tiles][32
-// tokens] - a token is a column.
+// Expert tiles are transposed. Each column represents a token. The runtime
+// arguments start with one arrival slot per remote source in reduction order.
+constexpr uint32_t remote_sources = tp_size - 1;
 struct RouterComputeArgs {
-    const volatile tt_l1_ptr uint32_t* table;  // the args from [0] (the ops and arrivals tables are read in place)
-    uint32_t num_ops;                          // [0]
-    // the tail, after the arrivals table ([1 + num_ops + tp_size] on)
+    const volatile tt_l1_ptr uint32_t* arrival_order;
     uint32_t done_words;         // [+0] the top-K's done words (router_common.hpp router_done_words)
     uint32_t best_page_l1;       // [+1] the cb_best page
     uint32_t rows_l1;            // [+2] the joint routing rows
@@ -135,14 +131,12 @@ struct RouterComputeArgs {
     uint32_t route_words_l1;     // [+5] the route words' L1
     uint32_t first_token;        // [+6] my row tile's first token
     uint32_t math_sync_address;  // common [0] + router_math_sync_offset: the PACK -> MATH word
-    uint32_t arrivals(uint32_t owner_block) const { return table[1 + num_ops + owner_block]; }
 };
 RouterComputeArgs read_router_compute_args(
     const volatile tt_l1_ptr uint32_t* args, const RouterCommonArgs& common_args) {
     RouterComputeArgs result;
-    result.table = args;
-    result.num_ops = args[0];
-    const volatile tt_l1_ptr uint32_t* tail = args + 1 + result.num_ops + tp_size;
+    result.arrival_order = args;
+    const volatile tt_l1_ptr uint32_t* tail = args + remote_sources;
     result.done_words = tail[0];
     result.best_page_l1 = tail[1];
     result.rows_l1 = tail[2];
@@ -189,63 +183,17 @@ void process_row_block(const RouterComputeArgs& args) {
         cb_wait_front(cb_pack_to_unpack, 1);  // (UNPACK: the partials are in L1)
         cb_pop_front(cb_pack_to_unpack, 1);
         cb_wait_front(cb_bias, expert_tiles);
-        for (uint32_t op = 0; op < args.num_ops; ++op) {
+        {
             const uint32_t bank = get_named_compile_time_arg_val(names::kBufferedLogits) ? iteration : 0;
             const uint32_t owner_block = router_partial_block(router_tp_position, tp_size, bank);
             const uint32_t score_block = router_score_block(router_tp_position, tp_size, router_iterations);
-            // (the one fin: the owner's - tp_size - 1 sources)
-            const uint32_t arrivals = args.arrivals(router_tp_position);
             cb_reserve_back(cb_scores, expert_tiles);
             cb_wait_front(cb_expert_index, expert_tiles);
             pack_reconfig_data_format(cb_logits);
-            // the sources' partials in cb_arrival_order's order (the slot - the reader's fixed order, so the same sum
-            // every run): all but the last summed into my block of cb_logits as they come (fp32 on the SFPU, packed
-            // back in place), the last in the passes below - after the last arrival only its add is left
-            uint32_t last_slot = 0;
-            for (uint32_t arrival = 0; arrival < arrivals; ++arrival) {
-                cb_wait_front(cb_arrival_order, 1);
-                const uint32_t slot = read_tile_value(cb_arrival_order, 0, 0);
-                cb_pop_front(cb_arrival_order, 1);
-                if (arrival + 1 == arrivals) {
-                    last_slot = slot;
-                    break;
-                }
-                if (!live) {
-                    continue;
-                }
-                for (uint32_t first = 0; first < expert_tiles; first += 2) {
-                    const uint32_t tiles = expert_tiles - first < 2 ? expert_tiles - first : 2;
-                    tile_regs_acquire();
-                    reconfig_data_format_srca(cb_logits);
-                    copy_init(cb_logits);
-                    for (uint32_t j = 0; j < tiles; ++j) {
-                        copy_tile(cb_logits, owner_block * expert_tiles + first + j, j);
-                    }
-                    reconfig_data_format_srca(cb_logits, cb_arrivals);
-                    copy_init(cb_arrivals);
-                    for (uint32_t j = 0; j < tiles; ++j) {
-                        copy_tile(cb_arrivals, slot * expert_tiles + first + j, 2 + j);
-                    }
-                    add_binary_tile_init();
-                    for (uint32_t j = 0; j < tiles; ++j) {
-                        add_binary_tile(j, 2 + j, j);
-                    }
-                    tile_regs_commit();
-                    tile_regs_wait();
-                    for (uint32_t j = 0; j < tiles; ++j) {
-                        pack_tile<true>(j, cb_logits, owner_block * expert_tiles + first + j);
-                    }
-                    tile_regs_release();
-                }
-                // (PACK -> UNPACK: the sums are in cb_logits before the next pass reads them)
-                cb_reserve_back(cb_pack_to_unpack, 1);
-                cb_push_back(cb_pack_to_unpack, 1);
-                cb_wait_front(cb_pack_to_unpack, 1);
-                cb_pop_front(cb_pack_to_unpack, 1);
+            uint32_t offsets[tp_size];
+            for (uint32_t src = 0; src < remote_sources; ++src) {
+                offsets[src] = args.arrival_order[src] * expert_tiles;
             }
-            {
-                DeviceZoneScopedN("SE-RFARR");
-            }  // (a mark: every arrival in - the fin from here to the top-K)
             // (all in DEST at fp32: the partials, the bias unpacked straight to DEST, the adds on the SFPU - the FPU's
             // srcA / srcB hold TF32, a 10-bit mantissa: the sums and the bias add through them moved scores by up to
             // ~1e-3 and the picks of close experts with them) (a score tile a pass: DEST 0 its score, 1 its key, 2 / 3
@@ -256,12 +204,22 @@ void process_row_block(const RouterComputeArgs& args) {
                 reconfig_data_format_srca(cb_logits);
                 copy_init(cb_logits);
                 copy_tile(cb_logits, owner_block * expert_tiles + tile, 0);
-                if (arrivals) {  // (+ the last source's partial)
+                if constexpr (remote_sources > 0) {
                     reconfig_data_format_srca(cb_logits, cb_arrivals);
-                    copy_init(cb_arrivals);
-                    copy_tile(cb_arrivals, last_slot * expert_tiles + tile, 2);
-                    add_binary_tile_init();
-                    add_binary_tile(0, 2, 0);
+                    // DEST 0 holds the running FP32 sum. Stage up to three sources
+                    // in the remaining FP32 tiles, then reuse them for the bias and key.
+                    constexpr uint32_t operands = 3;
+                    for (uint32_t first = 0; first < remote_sources; first += operands) {
+                        const uint32_t count = std::min(operands, remote_sources - first);
+                        copy_init(cb_arrivals);
+                        for (uint32_t i = 0; i < count; ++i) {
+                            copy_tile(cb_arrivals, offsets[first + i] + tile, 1 + i);
+                        }
+                        add_binary_tile_init();
+                        for (uint32_t i = 0; i < count; ++i) {
+                            add_binary_tile(0, 1 + i, 0);
+                        }
+                    }
                 }
                 {  // the owner: scores = sigmoid(logits) (ROUTER_SQRTSOFTPLUS: sqrt(softplus), ROUTER_SOFTMAX: exp), biased = scores + bias
                    // (bias^T: per row)
@@ -279,7 +237,7 @@ void process_row_block(const RouterComputeArgs& args) {
                     sigmoid_tile_init();
                     sigmoid_tile(0);
 #endif
-                    reconfig_data_format_srca(cb_arrivals, cb_bias);
+                    reconfig_data_format_srca(remote_sources ? cb_arrivals : cb_logits, cb_bias);
                     copy_init(cb_bias);
                     copy_tile(cb_bias, tile, 2);
                     add_binary_tile_init();

@@ -121,7 +121,6 @@ constexpr uint8_t kXGatherCb = 0;
 enum RouterCb : uint8_t {
     ROUTER_CB_LOGITS = 2,
     ROUTER_CB_ARRIVALS = 3,
-    ROUTER_CB_ARRIVAL_ORDER = 4,
     ROUTER_CB_BIAS = 5,
     ROUTER_CB_SCORES = 6,
     ROUTER_CB_PACK_TO_UNPACK = 8,

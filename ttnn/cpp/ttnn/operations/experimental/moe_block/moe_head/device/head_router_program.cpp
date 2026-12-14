@@ -249,12 +249,6 @@ std::vector<KernelDescriptor> ChipProgram::router(std::vector<CBDescriptor>& cbs
     add_cb(ROUTER_CB_EXPERT_INDEX, "idx", expert_tiles * kBf16TileBytes, tt::DataFormat::UInt16, kBf16TileBytes);
     add_cb(ROUTER_CB_BEST, "best", kFp32TileBytes, fp32, kFp32TileBytes);
     add_cb(ROUTER_CB_PACK_TO_UNPACK, "psync", kFlagBytes * 2, bf16, kFlagBytes);
-    add_cb(
-        ROUTER_CB_ARRIVAL_ORDER,
-        "arrb",
-        kFlagBytes * std::max<uint32_t>(1, tp_size - 1),
-        tt::DataFormat::UInt32,
-        kFlagBytes);
     add_cb(ROUTER_CB_READY, "rdy", kFlagBytes * 2, bf16, kFlagBytes);
     float scale = model.config.route_scale;
     uint32_t scale_bits;
@@ -263,6 +257,7 @@ std::vector<KernelDescriptor> ChipProgram::router(std::vector<CBDescriptor>& cbs
     const auto score_block = router_score_block(position, tp_size, model.router_iterations);
     const Arg scores = router_arena_arg("hold") + score_block * expert_tiles * kFp32TileBytes;
     const auto order = model.arrival_order(position);
+    static_assert(router_done_words::kStride == kFlagBytes);
     // router iterations: the router BRISC's args - the "rit" word, router core 0 (counts every router core and logits
     // port of the chip done with an iteration, then increments every matmul core's go word), the active ports' count,
     // the ports (told my iteration is done), the ewords and the matmul cores
@@ -298,20 +293,15 @@ std::vector<KernelDescriptor> ChipProgram::router(std::vector<CBDescriptor>& cbs
         output_writer_runtime_args;
     for (uint32_t router_core_index = 0; router_core_index < model.router_cores.size(); ++router_core_index) {
         const CoreCoord core = model.router_cores[router_core_index];
-        Args feeder_args = {source_arg(SOURCE_ROUTER_BIAS), source_arg(SOURCE_ROUTER_INDEX)};
-        for (uint32_t owner = 0; owner < tp_size; ++owner) {
-            add(feeder_args, owner * router_row_tiles + router_core_index % router_row_tiles);
-        }
-        add(feeder_args, Args{tp_size - 1, router_arrival0});
-        add(feeder_args, order);
+        Args feeder_args = {source_arg(SOURCE_ROUTER_BIAS), source_arg(SOURCE_ROUTER_INDEX), router_arrival0};
         add(feeder_args, tail);
         add(feeder_args, scores);
         add(feeder_args, planner_risc_args(router_core_index, 1));  // (its NCRISC's)
         input_feeder_runtime_args.emplace_back(core, feeder_args);
-        Args compute_args = {1u, 2u};  // (one op: the fin of my owner block - the compute's TP position)
-        for (uint32_t owner = 0; owner < tp_size; ++owner) {
-            add(compute_args, tp_size - 1);  // (its sources: only my own block's entry is read)
-        }
+        // Each owner reduces its local logits and one partial from each remote rank.
+        // The fabric can deliver the partials in any order. The FP32 adds use this fixed order.
+        Args compute_args;
+        add(compute_args, order);
         add(compute_args, tail);
         add(compute_args,
             Args{

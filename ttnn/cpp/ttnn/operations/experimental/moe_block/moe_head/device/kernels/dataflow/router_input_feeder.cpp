@@ -6,10 +6,7 @@
 // Runs on: router cores, RISCV_1 (NCRISC), NoC 0
 // Responsibilities:
 //  - reads the router bias and expert index tiles from DRAM into CBs 5 / 11 (once a call)
-//  - waits for the matmul cores' partial logits in cb_logits (engine-done semaphore), then the cb_ready page (live
-//    row tiles, chip index, TP position) to the compute
-//  - hands the other chips' logits partials (landed over the fabric) to the compute (cb_arrival_order) in a fixed
-//    order
+//  - waits for all local and remote partials, then publishes the ready page to the compute
 //  - builds tokens 8 .. 15 of the joint routing rows in L1 once the top-K is done
 //  - waits for its rows word, then routing_planner::plan if the host gave it an instance (planner_slot currently
 //    places every instance on a BRISC)
@@ -40,7 +37,6 @@ constexpr auto bias_accessor_args = TensorAccessorArgs<0>();
 constexpr auto expert_index_accessor_args = TensorAccessorArgs<bias_accessor_args.next_compile_time_args_offset()>();
 
 // Circular buffers (head_router_program.cpp; router_compute.cpp's names)
-constexpr uint32_t cb_arrival_order = 4;  // the arrivals' slots, in arrival order (a uint32 page each)
 constexpr uint32_t cb_bias = 5;           // the score bias^T
 constexpr uint32_t cb_expert_index = 11;  // the expert ids (uint16), a tile per score tile
 constexpr uint32_t cb_ready = 12;         // the compute's page: the partials are in; this chip's index, TP position
@@ -49,12 +45,7 @@ constexpr uint32_t cb_ready = 12;         // the compute's page: the partials ar
 struct InputFeederArgs {
     uint32_t bias_address;          // [0] bias^T (DRAM)
     uint32_t expert_index_address;  // [1] the expert index tiles (DRAM)
-    // ([2] .. [1 + tp_size]: my rows a TP position - not read here)
-    uint32_t arrivals;               // [2 + tp_size] every other chip's partial of my owner rows (slot = its source)
-    uint32_t arrival_words_address;  // [3 + tp_size] the arrivals' words (a word a slot, 16 B apart)
-    // [4 + tp_size] ..: the slots in their fixed sum order [tp_size - 1], read in place
-    const volatile tt_l1_ptr uint32_t* arrival_order;
-    // the tail, after the order: the top-K's done words, the rows' L1
+    uint32_t arrival_words_address;  // [2] one arrival counter for each remote rank
     uint32_t done_words;    // the done words (router_common.hpp router_done_words)
     uint32_t best_page_l1;  // the cb_best page
     uint32_t rows_l1;       // the joint routing rows
@@ -67,18 +58,15 @@ struct InputFeederArgs {
     uint32_t planner_helper;  // (no instance here: my BRISC's instance shares staging and placement)
     routing_planner::PlannerArgs planner;
     uint32_t engine_done_semaphore_address;  // (common [1])
-    uint32_t arrival_slot(uint32_t position) const { return arrival_order[position]; }
 };
 InputFeederArgs read_input_feeder_args(const volatile tt_l1_ptr uint32_t* args, const RouterCommonArgs& common_args) {
-    constexpr uint32_t arrivals_at = 2 + tp_size, tail_at = arrivals_at + 2 + (tp_size - 1);
+    constexpr uint32_t tail_at = 3;
     constexpr uint32_t planner_at = tail_at + 5;
     const uint32_t planner_region_base = args[planner_at + 1];
     return InputFeederArgs{
         args[0],
         args[1],
-        args[arrivals_at],
-        args[arrivals_at + 1],
-        args + arrivals_at + 2,
+        args[2],
         args[tail_at],
         args[tail_at + 1],
         args[tail_at + 2],
@@ -133,9 +121,7 @@ void process_row_block(const InputFeederArgs& args, uint32_t block) {
     volatile tt_l1_ptr uint32_t* arrival_words =
         reinterpret_cast<volatile tt_l1_ptr uint32_t*>(args.arrival_words_address);
     for (uint32_t iteration = 0; iteration < router_iterations; ++iteration) {
-        {  // the engine computed my partial logits (every engine core its expert tiles x its rows, written into my
-           // cb_logits with an increment of this counter a tile): all tp_size x expert_tiles in -> the compute
-           // (cb_ready)
+        {
             DeviceZoneScopedN("SE-RENGWAIT");
             const uint32_t bank = get_named_compile_time_arg_val(names::kBufferedLogits) ? iteration : 0;
             const uint32_t address = args.engine_done_semaphore_address + bank * router_done_words::kStride;
@@ -143,6 +129,18 @@ void process_row_block(const InputFeederArgs& args, uint32_t block) {
             noc_semaphore_wait_min(engine_done, expert_tiles);  // (my own block's tiles: the others' go to the ports)
             noc_semaphore_inc(get_noc_addr(address), 0u - expert_tiles);  // (re-arm)
             noc_async_atomic_barrier();
+        }
+        {
+            DeviceZoneScopedN("SE-RLWAIT");
+            // Each source increments its own counter on the last packet. The
+            // next iteration cannot reuse the slots until the scoring pass ends.
+            constexpr uint32_t stride = router_done_words::kStride / sizeof(uint32_t);
+            for (uint32_t slot = 0; slot < tp_size - 1; ++slot) {
+                noc_semaphore_wait_min(arrival_words + stride * slot, 1);
+                arrival_words[stride * slot] = 0;
+            }
+        }
+        {
             cb_reserve_back(cb_ready, 1);
             if constexpr (padded_chunk) {
                 // (the BRISC's live row tiles into the ready page: the compute's three threads read the same word)
@@ -161,34 +159,8 @@ void process_row_block(const InputFeederArgs& args, uint32_t block) {
                 ready_page[2] = ROUTER_TP_POSITION;
             }
             cb_push_back(cb_ready, 1);
-            // (and kPartialsIn for the compute's PACK thread: the ready wait holds only UNPACK, and PACK's hand-off
-            // pushes (reduce_scatter_final_counter_cb) would hand cb_logits to the ports before the engine's partials
-            // landed - stale logits: the last call's planner overlay in it, K3's picks 99.10%)
+            // The CB gates UNPACK. PACK waits on a separate completion word.
             *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(args.done_words + router_done_words::kPartialsIn) = 1;
-        }
-        if (args.arrivals) {  // the sources' partials as they land (a fused increment of the source slot's own word,
-                              // 16 B apart): each slot to the compute (cb_arrival_order) in a fixed order - the order
-                              // args, the predicted landing order - so the sum is the same every run at ~no wait (the
-                              // head is always deterministic)
-            DeviceZoneScopedN("SE-RLWAIT");
-            for (uint32_t arrival = 0, seen_slots = 0; arrival < args.arrivals;) {
-                invalidate_l1_cache();
-                for (uint32_t slot = 0; slot < args.arrivals; ++slot) {
-                    if (slot != args.arrival_slot(arrival)) {  // (the fixed order)
-                        continue;
-                    }
-                    if ((seen_slots >> slot & 1) || arrival_words[4 * slot] == 0) {
-                        continue;
-                    }
-                    // (re-arm: one increment a call - the source's next one comes after this chip's exchange)
-                    arrival_words[4 * slot] = 0;
-                    seen_slots |= 1u << slot;
-                    ++arrival;
-                    cb_reserve_back(cb_arrival_order, 1);
-                    *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(cb_arrival_order)) = slot;
-                    cb_push_back(cb_arrival_order, 1);
-                }
-            }
         }
         {  // (my share of the joint rows - tokens 8 .. 15 - once the top-K is done)
             volatile tt_l1_ptr uint32_t* top_k_done =

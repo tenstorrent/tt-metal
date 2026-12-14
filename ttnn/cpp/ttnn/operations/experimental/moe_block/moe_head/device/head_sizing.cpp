@@ -1595,9 +1595,8 @@ std::pair<Regions, int64_t> router_layout(
         {"arr", int64_t(tp_size - 1) * expert_tiles * kFp32TileBytes},
         // (8 flags: no router kernel addresses it now - kept, the offsets past it stay)
         {"finc", kFlagBytes * 8},
-        // (CB pages: ROUTER_CB_PACK_TO_UNPACK 2, ROUTER_CB_ARRIVAL_ORDER TP - 1, ROUTER_CB_READY 2)
+        // (CB pages: ROUTER_CB_PACK_TO_UNPACK 2, ROUTER_CB_READY 2)
         {"psync", kFlagBytes * 2},
-        {"arrb", kFlagBytes * int64_t(std::max<uint32_t>(1, tp_size - 1))},
         {"rdy", kFlagBytes * 2},
         // (the joint routing rows: 32 token columns x top_k x a uint16 expert id and a bf16 weight)
         {"out", 32 * 4 * int64_t(top_k)},
