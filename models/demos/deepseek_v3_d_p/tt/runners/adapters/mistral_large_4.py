@@ -90,12 +90,14 @@ class MistralLarge4Adapter(MLAPrefillAdapter):
     supports_tp_shard_kv = True
     tp_shard_kv_default = True
 
-    # Image rows spliced into the first rank's token embeddings (tt/media_splice.py, TtMediaPrefillRuntime), eagerly:
-    # KV sharing keeps this model at one chunk a forward, and the runner's traced-media path needs packed forwards, so
-    # supports_traced_media stays off and the runner refuses PREFILL_MEDIA_MAX_REFS with PREFILL_USE_TRACE. The
-    # reader is the media embedding store (Mooncake), or the stub reader with PREFILL_MEDIA_STUB_EMBEDDINGS=1
-    # (_open_media_reader). The Pixtral encoder is not started here: it is a separate service writing the rows.
+    # Image rows spliced into the first rank's token embeddings (tt/media_splice.py, TtMediaPrefillRuntime), eager or
+    # traced. KV sharing keeps this model at one chunk a forward, so under trace (the manifest's PREFILL_USE_TRACE=1)
+    # prefill_chunk stages each chunk's rows into fixed buffers before the replay (supports_traced_one_chunk_media);
+    # Kimi-K3.1's packed traced media (supports_traced_media) does not apply. The reader is the media embedding store
+    # (Mooncake), or the stub reader with PREFILL_MEDIA_STUB_EMBEDDINGS=1 (_open_media_reader). The Pixtral encoder is
+    # not started here: it is a separate service writing the rows.
     supports_media = True
+    supports_traced_one_chunk_media = True
 
     def load_hf_config(self):
         """Return the hand-built HF-attribute config. The runner overwrites ``max_seq_len`` after; seed
