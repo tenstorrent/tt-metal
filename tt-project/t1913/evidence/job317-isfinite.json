@@ -1,0 +1,2302 @@
+{
+ "what": "NaN / +inf / -inf counts of every tensor in the five output files job 317 saved (FastH3 task 1909, tag proj1). Read only; no device, no new measurement.",
+ "how": {
+  "box": "yyz2-d30u08",
+  "folder": "/mnt/raid/smarton/fasth3-d30u08/t1909/out/proj1",
+  "folder_listing": [
+   "cache-audio_encoder_split-weight_wp3.after.sha256",
+   "cache-audio_encoder_split-weight_wp3.before.sha256",
+   "done",
+   "loaded-modules.sha256",
+   "loc.jsonl",
+   "randn60000.pt",
+   "randn60800.pt",
+   "randn60801.pt",
+   "randn800.pt",
+   "run-1797279356.log",
+   "voice.wav.pt"
+  ],
+  "run": "one CPU-only python run, script on stdin: nice -n 19 /mnt/raid/smarton/fasth3-d30u08/venv/bin/python -I -B - ; torch only (no ttnn); torch.load(map_location='cpu', weights_only=True); torch.isnan / isposinf / isneginf / isfinite over every element; 1 thread; nothing written on the box",
+  "torch": "2.11.0+cpu",
+  "python": "3.10.12",
+  "date": "2026-12-14"
+ },
+ "file_layout": "Each file is a dict {A_before, B_before, A_after, B_after} -> {proj: [channel 0, channel 1], mean, logs}: 4 runs x 4 tensors = 16 tensors (written by drive1909.py lines 363-364). A = fixed shape (padded to 483200 samples), B = the voice's own length; before = no matmul config passed, after = the committed config.",
+ "case_to_file": {
+  "randn60800": "randn60800.pt",
+  "randn60801": "randn60801.pt",
+  "randn800": "randn800.pt",
+  "randn60000": "randn60000.pt",
+  "voice.wav": "voice.wav.pt"
+ },
+ "total": {
+  "files": 5,
+  "tensors": 80,
+  "elements": 371712,
+  "n_nan": 0,
+  "n_posinf": 0,
+  "n_neginf": 0,
+  "all_finite": true,
+  "all_tensor_sha256_equal_rows": true
+ },
+ "limits": [
+  "The saved tensors are host copies converted to torch float32 (driver lines 288-291, 301).",
+  "proj is saved cut to the voice's own rows (driver line 291: full[:, :hops]); mean and logs come back with own rows only. The fixed-shape arm's rows past the voice's own length (up to 604, padded 608) were never saved, so nothing is known about NaN or inf there.",
+  "proj is read from one device tensor per stereo channel (driver lines 287-291); other device tensors of the mesh were not saved.",
+  "The .pt files' own sha256 are in no row of loc.jsonl; the rows hold a sha256 per tensor (run rows: proj_sha256, mean_sha256, logs_sha256), and all 80 match the tensors read here.",
+  "The driver's own comparison is `a != b` over all values (driver line 199): a NaN counts as a difference there, equal infinities compare equal.",
+  "The two input files (in/edge.pt, in/par.pt) were not checked here."
+ ],
+ "files": [
+  {
+   "case": "randn60800",
+   "samples": 60800,
+   "own_rows": 76,
+   "role": "parity",
+   "input_row_index": 2,
+   "file": "/mnt/raid/smarton/fasth3-d30u08/t1909/out/proj1/randn60800.pt",
+   "bytes": 239029,
+   "sha256": "79f0b840e949401e92363a3348e138c79c7a9c53488a1257598dae56efb7eab9",
+   "sha256_same_as_separate_sha256sum_on_box": true,
+   "top_keys": [
+    "A_before",
+    "B_before",
+    "A_after",
+    "B_after"
+   ],
+   "tensors_in_file": 16,
+   "elements": 58368,
+   "n_nan": 0,
+   "n_posinf": 0,
+   "n_neginf": 0,
+   "all_finite": true,
+   "all_tensor_sha256_equal_rows": true,
+   "tensors": [
+    {
+     "key_path": [
+      "A_before",
+      "proj",
+      0
+     ],
+     "run": "fixed shape, before (no config passed)",
+     "what": "pre_block.proj output, channel 0, own rows only",
+     "shape": [
+      1,
+      76,
+      32
+     ],
+     "dtype": "torch.float32",
+     "elements": 2432,
+     "n_nan": 0,
+     "n_posinf": 0,
+     "n_neginf": 0,
+     "n_finite": 2432,
+     "all_finite": true,
+     "sha256_raw_bytes": "a775f463c454101f6255fb58b4c08813699c3fb38875b0310ff2be81539f6aeb",
+     "same_sha256_in_row": {
+      "row_index": 3,
+      "field": "proj_sha256[0]",
+      "equal": true
+     }
+    },
+    {
+     "key_path": [
+      "A_before",
+      "proj",
+      1
+     ],
+     "run": "fixed shape, before (no config passed)",
+     "what": "pre_block.proj output, channel 1, own rows only",
+     "shape": [
+      1,
+      76,
+      32
+     ],
+     "dtype": "torch.float32",
+     "elements": 2432,
+     "n_nan": 0,
+     "n_posinf": 0,
+     "n_neginf": 0,
+     "n_finite": 2432,
+     "all_finite": true,
+     "sha256_raw_bytes": "c47bf985cfb3044fe9cb04701b694875ba8c02d6889131ad2c0f581662c9ddd3",
+     "same_sha256_in_row": {
+      "row_index": 3,
+      "field": "proj_sha256[1]",
+      "equal": true
+     }
+    },
+    {
+     "key_path": [
+      "A_before",
+      "mean"
+     ],
+     "run": "fixed shape, before (no config passed)",
+     "what": "posterior mean",
+     "shape": [
+      2,
+      32,
+      76
+     ],
+     "dtype": "torch.float32",
+     "elements": 4864,
+     "n_nan": 0,
+     "n_posinf": 0,
+     "n_neginf": 0,
+     "n_finite": 4864,
+     "all_finite": true,
+     "sha256_raw_bytes": "12a9ef767d1aaaba8a4f28691346cddb3e7e233c29cd2ab518782144bc349e5f",
+     "same_sha256_in_row": {
+      "row_index": 3,
+      "field": "mean_sha256",
+      "equal": true
+     }
+    },
+    {
+     "key_path": [
+      "A_before",
+      "logs"
+     ],
+     "run": "fixed shape, before (no config passed)",
+     "what": "posterior log-variance",
+     "shape": [
+      2,
+      32,
+      76
+     ],
+     "dtype": "torch.float32",
+     "elements": 4864,
+     "n_nan": 0,
+     "n_posinf": 0,
+     "n_neginf": 0,
+     "n_finite": 4864,
+     "all_finite": true,
+     "sha256_raw_bytes": "67ad08bb57db8d493a82f59a3aed8f7c3bc5eb4d37615b10bd0ca2bdaa84169f",
+     "same_sha256_in_row": {
+      "row_index": 3,
+      "field": "logs_sha256",
+      "equal": true
+     }
+    },
+    {
+     "key_path": [
+      "B_before",
+      "proj",
+      0
+     ],
+     "run": "own length, before (no config passed)",
+     "what": "pre_block.proj output, channel 0, own rows only",
+     "shape": [
+      1,
+      76,
+      32
+     ],
+     "dtype": "torch.float32",
+     "elements": 2432,
+     "n_nan": 0,
+     "n_posinf": 0,
+     "n_neginf": 0,
+     "n_finite": 2432,
+     "all_finite": true,
+     "sha256_raw_bytes": "a775f463c454101f6255fb58b4c08813699c3fb38875b0310ff2be81539f6aeb",
+     "same_sha256_in_row": {
+      "row_index": 4,
+      "field": "proj_sha256[0]",
+      "equal": true
+     }
+    },
+    {
+     "key_path": [
+      "B_before",
+      "proj",
+      1
+     ],
+     "run": "own length, before (no config passed)",
+     "what": "pre_block.proj output, channel 1, own rows only",
+     "shape": [
+      1,
+      76,
+      32
+     ],
+     "dtype": "torch.float32",
+     "elements": 2432,
+     "n_nan": 0,
+     "n_posinf": 0,
+     "n_neginf": 0,
+     "n_finite": 2432,
+     "all_finite": true,
+     "sha256_raw_bytes": "c42f4337bc2e7b005e1d187ca44e02a99304ac4a759a484391eec9051abb7444",
+     "same_sha256_in_row": {
+      "row_index": 4,
+      "field": "proj_sha256[1]",
+      "equal": true
+     }
+    },
+    {
+     "key_path": [
+      "B_before",
+      "mean"
+     ],
+     "run": "own length, before (no config passed)",
+     "what": "posterior mean",
+     "shape": [
+      2,
+      32,
+      76
+     ],
+     "dtype": "torch.float32",
+     "elements": 4864,
+     "n_nan": 0,
+     "n_posinf": 0,
+     "n_neginf": 0,
+     "n_finite": 4864,
+     "all_finite": true,
+     "sha256_raw_bytes": "821abe4f44e1f6656ff31068b40dc509930ec41bfc9d1c48c5c14775d6eeffb4",
+     "same_sha256_in_row": {
+      "row_index": 4,
+      "field": "mean_sha256",
+      "equal": true
+     }
+    },
+    {
+     "key_path": [
+      "B_before",
+      "logs"
+     ],
+     "run": "own length, before (no config passed)",
+     "what": "posterior log-variance",
+     "shape": [
+      2,
+      32,
+      76
+     ],
+     "dtype": "torch.float32",
+     "elements": 4864,
+     "n_nan": 0,
+     "n_posinf": 0,
+     "n_neginf": 0,
+     "n_finite": 4864,
+     "all_finite": true,
+     "sha256_raw_bytes": "ac1f7e75557a184f144c24e56d9c980415887d76e6da0c8f962c11d0f06d762c",
+     "same_sha256_in_row": {
+      "row_index": 4,
+      "field": "logs_sha256",
+      "equal": true
+     }
+    },
+    {
+     "key_path": [
+      "A_after",
+      "proj",
+      0
+     ],
+     "run": "fixed shape, after (committed config)",
+     "what": "pre_block.proj output, channel 0, own rows only",
+     "shape": [
+      1,
+      76,
+      32
+     ],
+     "dtype": "torch.float32",
+     "elements": 2432,
+     "n_nan": 0,
+     "n_posinf": 0,
+     "n_neginf": 0,
+     "n_finite": 2432,
+     "all_finite": true,
+     "sha256_raw_bytes": "a775f463c454101f6255fb58b4c08813699c3fb38875b0310ff2be81539f6aeb",
+     "same_sha256_in_row": {
+      "row_index": 5,
+      "field": "proj_sha256[0]",
+      "equal": true
+     }
+    },
+    {
+     "key_path": [
+      "A_after",
+      "proj",
+      1
+     ],
+     "run": "fixed shape, after (committed config)",
+     "what": "pre_block.proj output, channel 1, own rows only",
+     "shape": [
+      1,
+      76,
+      32
+     ],
+     "dtype": "torch.float32",
+     "elements": 2432,
+     "n_nan": 0,
+     "n_posinf": 0,
+     "n_neginf": 0,
+     "n_finite": 2432,
+     "all_finite": true,
+     "sha256_raw_bytes": "c47bf985cfb3044fe9cb04701b694875ba8c02d6889131ad2c0f581662c9ddd3",
+     "same_sha256_in_row": {
+      "row_index": 5,
+      "field": "proj_sha256[1]",
+      "equal": true
+     }
+    },
+    {
+     "key_path": [
+      "A_after",
+      "mean"
+     ],
+     "run": "fixed shape, after (committed config)",
+     "what": "posterior mean",
+     "shape": [
+      2,
+      32,
+      76
+     ],
+     "dtype": "torch.float32",
+     "elements": 4864,
+     "n_nan": 0,
+     "n_posinf": 0,
+     "n_neginf": 0,
+     "n_finite": 4864,
+     "all_finite": true,
+     "sha256_raw_bytes": "12a9ef767d1aaaba8a4f28691346cddb3e7e233c29cd2ab518782144bc349e5f",
+     "same_sha256_in_row": {
+      "row_index": 5,
+      "field": "mean_sha256",
+      "equal": true
+     }
+    },
+    {
+     "key_path": [
+      "A_after",
+      "logs"
+     ],
+     "run": "fixed shape, after (committed config)",
+     "what": "posterior log-variance",
+     "shape": [
+      2,
+      32,
+      76
+     ],
+     "dtype": "torch.float32",
+     "elements": 4864,
+     "n_nan": 0,
+     "n_posinf": 0,
+     "n_neginf": 0,
+     "n_finite": 4864,
+     "all_finite": true,
+     "sha256_raw_bytes": "67ad08bb57db8d493a82f59a3aed8f7c3bc5eb4d37615b10bd0ca2bdaa84169f",
+     "same_sha256_in_row": {
+      "row_index": 5,
+      "field": "logs_sha256",
+      "equal": true
+     }
+    },
+    {
+     "key_path": [
+      "B_after",
+      "proj",
+      0
+     ],
+     "run": "own length, after (committed config)",
+     "what": "pre_block.proj output, channel 0, own rows only",
+     "shape": [
+      1,
+      76,
+      32
+     ],
+     "dtype": "torch.float32",
+     "elements": 2432,
+     "n_nan": 0,
+     "n_posinf": 0,
+     "n_neginf": 0,
+     "n_finite": 2432,
+     "all_finite": true,
+     "sha256_raw_bytes": "a775f463c454101f6255fb58b4c08813699c3fb38875b0310ff2be81539f6aeb",
+     "same_sha256_in_row": {
+      "row_index": 6,
+      "field": "proj_sha256[0]",
+      "equal": true
+     }
+    },
+    {
+     "key_path": [
+      "B_after",
+      "proj",
+      1
+     ],
+     "run": "own length, after (committed config)",
+     "what": "pre_block.proj output, channel 1, own rows only",
+     "shape": [
+      1,
+      76,
+      32
+     ],
+     "dtype": "torch.float32",
+     "elements": 2432,
+     "n_nan": 0,
+     "n_posinf": 0,
+     "n_neginf": 0,
+     "n_finite": 2432,
+     "all_finite": true,
+     "sha256_raw_bytes": "c47bf985cfb3044fe9cb04701b694875ba8c02d6889131ad2c0f581662c9ddd3",
+     "same_sha256_in_row": {
+      "row_index": 6,
+      "field": "proj_sha256[1]",
+      "equal": true
+     }
+    },
+    {
+     "key_path": [
+      "B_after",
+      "mean"
+     ],
+     "run": "own length, after (committed config)",
+     "what": "posterior mean",
+     "shape": [
+      2,
+      32,
+      76
+     ],
+     "dtype": "torch.float32",
+     "elements": 4864,
+     "n_nan": 0,
+     "n_posinf": 0,
+     "n_neginf": 0,
+     "n_finite": 4864,
+     "all_finite": true,
+     "sha256_raw_bytes": "12a9ef767d1aaaba8a4f28691346cddb3e7e233c29cd2ab518782144bc349e5f",
+     "same_sha256_in_row": {
+      "row_index": 6,
+      "field": "mean_sha256",
+      "equal": true
+     }
+    },
+    {
+     "key_path": [
+      "B_after",
+      "logs"
+     ],
+     "run": "own length, after (committed config)",
+     "what": "posterior log-variance",
+     "shape": [
+      2,
+      32,
+      76
+     ],
+     "dtype": "torch.float32",
+     "elements": 4864,
+     "n_nan": 0,
+     "n_posinf": 0,
+     "n_neginf": 0,
+     "n_finite": 4864,
+     "all_finite": true,
+     "sha256_raw_bytes": "67ad08bb57db8d493a82f59a3aed8f7c3bc5eb4d37615b10bd0ca2bdaa84169f",
+     "same_sha256_in_row": {
+      "row_index": 6,
+      "field": "logs_sha256",
+      "equal": true
+     }
+    }
+   ]
+  },
+  {
+   "case": "randn60801",
+   "samples": 60801,
+   "own_rows": 77,
+   "role": "parity",
+   "input_row_index": 17,
+   "file": "/mnt/raid/smarton/fasth3-d30u08/t1909/out/proj1/randn60801.pt",
+   "bytes": 242101,
+   "sha256": "3f2e3844807c4d8dd7b1f0f5fd5321ea7a0e30b5422ea3d5ad4c269d780934c0",
+   "sha256_same_as_separate_sha256sum_on_box": true,
+   "top_keys": [
+    "A_before",
+    "B_before",
+    "A_after",
+    "B_after"
+   ],
+   "tensors_in_file": 16,
+   "elements": 59136,
+   "n_nan": 0,
+   "n_posinf": 0,
+   "n_neginf": 0,
+   "all_finite": true,
+   "all_tensor_sha256_equal_rows": true,
+   "tensors": [
+    {
+     "key_path": [
+      "A_before",
+      "proj",
+      0
+     ],
+     "run": "fixed shape, before (no config passed)",
+     "what": "pre_block.proj output, channel 0, own rows only",
+     "shape": [
+      1,
+      77,
+      32
+     ],
+     "dtype": "torch.float32",
+     "elements": 2464,
+     "n_nan": 0,
+     "n_posinf": 0,
+     "n_neginf": 0,
+     "n_finite": 2464,
+     "all_finite": true,
+     "sha256_raw_bytes": "105f554dd55973e1935796960eefef8c22464fe98586d555f72e4e8277d1ff7e",
+     "same_sha256_in_row": {
+      "row_index": 18,
+      "field": "proj_sha256[0]",
+      "equal": true
+     }
+    },
+    {
+     "key_path": [
+      "A_before",
+      "proj",
+      1
+     ],
+     "run": "fixed shape, before (no config passed)",
+     "what": "pre_block.proj output, channel 1, own rows only",
+     "shape": [
+      1,
+      77,
+      32
+     ],
+     "dtype": "torch.float32",
+     "elements": 2464,
+     "n_nan": 0,
+     "n_posinf": 0,
+     "n_neginf": 0,
+     "n_finite": 2464,
+     "all_finite": true,
+     "sha256_raw_bytes": "35d914983d8d9ef968d0dbec82741f8217b47cfa7cf79cad9ac9c0a3effdcbe4",
+     "same_sha256_in_row": {
+      "row_index": 18,
+      "field": "proj_sha256[1]",
+      "equal": true
+     }
+    },
+    {
+     "key_path": [
+      "A_before",
+      "mean"
+     ],
+     "run": "fixed shape, before (no config passed)",
+     "what": "posterior mean",
+     "shape": [
+      2,
+      32,
+      77
+     ],
+     "dtype": "torch.float32",
+     "elements": 4928,
+     "n_nan": 0,
+     "n_posinf": 0,
+     "n_neginf": 0,
+     "n_finite": 4928,
+     "all_finite": true,
+     "sha256_raw_bytes": "e010ca365916fec841537a857d33ba21303cb0bdf9619316462a137f7af18d48",
+     "same_sha256_in_row": {
+      "row_index": 18,
+      "field": "mean_sha256",
+      "equal": true
+     }
+    },
+    {
+     "key_path": [
+      "A_before",
+      "logs"
+     ],
+     "run": "fixed shape, before (no config passed)",
+     "what": "posterior log-variance",
+     "shape": [
+      2,
+      32,
+      77
+     ],
+     "dtype": "torch.float32",
+     "elements": 4928,
+     "n_nan": 0,
+     "n_posinf": 0,
+     "n_neginf": 0,
+     "n_finite": 4928,
+     "all_finite": true,
+     "sha256_raw_bytes": "8a306287d5ee2ad42a620de148d0c37bfe549529023bce2a8673c5e7ff7cecac",
+     "same_sha256_in_row": {
+      "row_index": 18,
+      "field": "logs_sha256",
+      "equal": true
+     }
+    },
+    {
+     "key_path": [
+      "B_before",
+      "proj",
+      0
+     ],
+     "run": "own length, before (no config passed)",
+     "what": "pre_block.proj output, channel 0, own rows only",
+     "shape": [
+      1,
+      77,
+      32
+     ],
+     "dtype": "torch.float32",
+     "elements": 2464,
+     "n_nan": 0,
+     "n_posinf": 0,
+     "n_neginf": 0,
+     "n_finite": 2464,
+     "all_finite": true,
+     "sha256_raw_bytes": "105f554dd55973e1935796960eefef8c22464fe98586d555f72e4e8277d1ff7e",
+     "same_sha256_in_row": {
+      "row_index": 19,
+      "field": "proj_sha256[0]",
+      "equal": true
+     }
+    },
+    {
+     "key_path": [
+      "B_before",
+      "proj",
+      1
+     ],
+     "run": "own length, before (no config passed)",
+     "what": "pre_block.proj output, channel 1, own rows only",
+     "shape": [
+      1,
+      77,
+      32
+     ],
+     "dtype": "torch.float32",
+     "elements": 2464,
+     "n_nan": 0,
+     "n_posinf": 0,
+     "n_neginf": 0,
+     "n_finite": 2464,
+     "all_finite": true,
+     "sha256_raw_bytes": "3c11099da0536fd107cebf2a99f938bc152433efb9d028b1578c486b7e39dd51",
+     "same_sha256_in_row": {
+      "row_index": 19,
+      "field": "proj_sha256[1]",
+      "equal": true
+     }
+    },
+    {
+     "key_path": [
+      "B_before",
+      "mean"
+     ],
+     "run": "own length, before (no config passed)",
+     "what": "posterior mean",
+     "shape": [
+      2,
+      32,
+      77
+     ],
+     "dtype": "torch.float32",
+     "elements": 4928,
+     "n_nan": 0,
+     "n_posinf": 0,
+     "n_neginf": 0,
+     "n_finite": 4928,
+     "all_finite": true,
+     "sha256_raw_bytes": "dea3ba97c854dd05301bdf12bd11d656aa033121ff5d62fb0a8a1b2463f60f54",
+     "same_sha256_in_row": {
+      "row_index": 19,
+      "field": "mean_sha256",
+      "equal": true
+     }
+    },
+    {
+     "key_path": [
+      "B_before",
+      "logs"
+     ],
+     "run": "own length, before (no config passed)",
+     "what": "posterior log-variance",
+     "shape": [
+      2,
+      32,
+      77
+     ],
+     "dtype": "torch.float32",
+     "elements": 4928,
+     "n_nan": 0,
+     "n_posinf": 0,
+     "n_neginf": 0,
+     "n_finite": 4928,
+     "all_finite": true,
+     "sha256_raw_bytes": "acafc631173fe8809a27e16d1ae1f856eb95b11be644c8104badd4e503c3609e",
+     "same_sha256_in_row": {
+      "row_index": 19,
+      "field": "logs_sha256",
+      "equal": true
+     }
+    },
+    {
+     "key_path": [
+      "A_after",
+      "proj",
+      0
+     ],
+     "run": "fixed shape, after (committed config)",
+     "what": "pre_block.proj output, channel 0, own rows only",
+     "shape": [
+      1,
+      77,
+      32
+     ],
+     "dtype": "torch.float32",
+     "elements": 2464,
+     "n_nan": 0,
+     "n_posinf": 0,
+     "n_neginf": 0,
+     "n_finite": 2464,
+     "all_finite": true,
+     "sha256_raw_bytes": "105f554dd55973e1935796960eefef8c22464fe98586d555f72e4e8277d1ff7e",
+     "same_sha256_in_row": {
+      "row_index": 20,
+      "field": "proj_sha256[0]",
+      "equal": true
+     }
+    },
+    {
+     "key_path": [
+      "A_after",
+      "proj",
+      1
+     ],
+     "run": "fixed shape, after (committed config)",
+     "what": "pre_block.proj output, channel 1, own rows only",
+     "shape": [
+      1,
+      77,
+      32
+     ],
+     "dtype": "torch.float32",
+     "elements": 2464,
+     "n_nan": 0,
+     "n_posinf": 0,
+     "n_neginf": 0,
+     "n_finite": 2464,
+     "all_finite": true,
+     "sha256_raw_bytes": "35d914983d8d9ef968d0dbec82741f8217b47cfa7cf79cad9ac9c0a3effdcbe4",
+     "same_sha256_in_row": {
+      "row_index": 20,
+      "field": "proj_sha256[1]",
+      "equal": true
+     }
+    },
+    {
+     "key_path": [
+      "A_after",
+      "mean"
+     ],
+     "run": "fixed shape, after (committed config)",
+     "what": "posterior mean",
+     "shape": [
+      2,
+      32,
+      77
+     ],
+     "dtype": "torch.float32",
+     "elements": 4928,
+     "n_nan": 0,
+     "n_posinf": 0,
+     "n_neginf": 0,
+     "n_finite": 4928,
+     "all_finite": true,
+     "sha256_raw_bytes": "e010ca365916fec841537a857d33ba21303cb0bdf9619316462a137f7af18d48",
+     "same_sha256_in_row": {
+      "row_index": 20,
+      "field": "mean_sha256",
+      "equal": true
+     }
+    },
+    {
+     "key_path": [
+      "A_after",
+      "logs"
+     ],
+     "run": "fixed shape, after (committed config)",
+     "what": "posterior log-variance",
+     "shape": [
+      2,
+      32,
+      77
+     ],
+     "dtype": "torch.float32",
+     "elements": 4928,
+     "n_nan": 0,
+     "n_posinf": 0,
+     "n_neginf": 0,
+     "n_finite": 4928,
+     "all_finite": true,
+     "sha256_raw_bytes": "8a306287d5ee2ad42a620de148d0c37bfe549529023bce2a8673c5e7ff7cecac",
+     "same_sha256_in_row": {
+      "row_index": 20,
+      "field": "logs_sha256",
+      "equal": true
+     }
+    },
+    {
+     "key_path": [
+      "B_after",
+      "proj",
+      0
+     ],
+     "run": "own length, after (committed config)",
+     "what": "pre_block.proj output, channel 0, own rows only",
+     "shape": [
+      1,
+      77,
+      32
+     ],
+     "dtype": "torch.float32",
+     "elements": 2464,
+     "n_nan": 0,
+     "n_posinf": 0,
+     "n_neginf": 0,
+     "n_finite": 2464,
+     "all_finite": true,
+     "sha256_raw_bytes": "105f554dd55973e1935796960eefef8c22464fe98586d555f72e4e8277d1ff7e",
+     "same_sha256_in_row": {
+      "row_index": 21,
+      "field": "proj_sha256[0]",
+      "equal": true
+     }
+    },
+    {
+     "key_path": [
+      "B_after",
+      "proj",
+      1
+     ],
+     "run": "own length, after (committed config)",
+     "what": "pre_block.proj output, channel 1, own rows only",
+     "shape": [
+      1,
+      77,
+      32
+     ],
+     "dtype": "torch.float32",
+     "elements": 2464,
+     "n_nan": 0,
+     "n_posinf": 0,
+     "n_neginf": 0,
+     "n_finite": 2464,
+     "all_finite": true,
+     "sha256_raw_bytes": "35d914983d8d9ef968d0dbec82741f8217b47cfa7cf79cad9ac9c0a3effdcbe4",
+     "same_sha256_in_row": {
+      "row_index": 21,
+      "field": "proj_sha256[1]",
+      "equal": true
+     }
+    },
+    {
+     "key_path": [
+      "B_after",
+      "mean"
+     ],
+     "run": "own length, after (committed config)",
+     "what": "posterior mean",
+     "shape": [
+      2,
+      32,
+      77
+     ],
+     "dtype": "torch.float32",
+     "elements": 4928,
+     "n_nan": 0,
+     "n_posinf": 0,
+     "n_neginf": 0,
+     "n_finite": 4928,
+     "all_finite": true,
+     "sha256_raw_bytes": "e010ca365916fec841537a857d33ba21303cb0bdf9619316462a137f7af18d48",
+     "same_sha256_in_row": {
+      "row_index": 21,
+      "field": "mean_sha256",
+      "equal": true
+     }
+    },
+    {
+     "key_path": [
+      "B_after",
+      "logs"
+     ],
+     "run": "own length, after (committed config)",
+     "what": "posterior log-variance",
+     "shape": [
+      2,
+      32,
+      77
+     ],
+     "dtype": "torch.float32",
+     "elements": 4928,
+     "n_nan": 0,
+     "n_posinf": 0,
+     "n_neginf": 0,
+     "n_finite": 4928,
+     "all_finite": true,
+     "sha256_raw_bytes": "8a306287d5ee2ad42a620de148d0c37bfe549529023bce2a8673c5e7ff7cecac",
+     "same_sha256_in_row": {
+      "row_index": 21,
+      "field": "logs_sha256",
+      "equal": true
+     }
+    }
+   ]
+  },
+  {
+   "case": "randn800",
+   "samples": 800,
+   "own_rows": 1,
+   "role": "short control (1 hop; passed before)",
+   "input_row_index": 32,
+   "file": "/mnt/raid/smarton/fasth3-d30u08/t1909/out/proj1/randn800.pt",
+   "bytes": 8521,
+   "sha256": "373c567ffc385aa31f3cd54e8d4de4483225cc1608ddcc46cdeab049654207e1",
+   "sha256_same_as_separate_sha256sum_on_box": true,
+   "top_keys": [
+    "A_before",
+    "B_before",
+    "A_after",
+    "B_after"
+   ],
+   "tensors_in_file": 16,
+   "elements": 768,
+   "n_nan": 0,
+   "n_posinf": 0,
+   "n_neginf": 0,
+   "all_finite": true,
+   "all_tensor_sha256_equal_rows": true,
+   "tensors": [
+    {
+     "key_path": [
+      "A_before",
+      "proj",
+      0
+     ],
+     "run": "fixed shape, before (no config passed)",
+     "what": "pre_block.proj output, channel 0, own rows only",
+     "shape": [
+      1,
+      1,
+      32
+     ],
+     "dtype": "torch.float32",
+     "elements": 32,
+     "n_nan": 0,
+     "n_posinf": 0,
+     "n_neginf": 0,
+     "n_finite": 32,
+     "all_finite": true,
+     "sha256_raw_bytes": "2202c436240d40ddaa561000b44403a951c41dbe7393ce590df68b3d380824f1",
+     "same_sha256_in_row": {
+      "row_index": 33,
+      "field": "proj_sha256[0]",
+      "equal": true
+     }
+    },
+    {
+     "key_path": [
+      "A_before",
+      "proj",
+      1
+     ],
+     "run": "fixed shape, before (no config passed)",
+     "what": "pre_block.proj output, channel 1, own rows only",
+     "shape": [
+      1,
+      1,
+      32
+     ],
+     "dtype": "torch.float32",
+     "elements": 32,
+     "n_nan": 0,
+     "n_posinf": 0,
+     "n_neginf": 0,
+     "n_finite": 32,
+     "all_finite": true,
+     "sha256_raw_bytes": "e7991c8ac97bbc75edf8f61deb62e1a79b50f949d12107430056685ca47f1678",
+     "same_sha256_in_row": {
+      "row_index": 33,
+      "field": "proj_sha256[1]",
+      "equal": true
+     }
+    },
+    {
+     "key_path": [
+      "A_before",
+      "mean"
+     ],
+     "run": "fixed shape, before (no config passed)",
+     "what": "posterior mean",
+     "shape": [
+      2,
+      32,
+      1
+     ],
+     "dtype": "torch.float32",
+     "elements": 64,
+     "n_nan": 0,
+     "n_posinf": 0,
+     "n_neginf": 0,
+     "n_finite": 64,
+     "all_finite": true,
+     "sha256_raw_bytes": "f0ea361b6e133dcd936373216e26824ba39fcccb733f755bca8c477a3ef4f45b",
+     "same_sha256_in_row": {
+      "row_index": 33,
+      "field": "mean_sha256",
+      "equal": true
+     }
+    },
+    {
+     "key_path": [
+      "A_before",
+      "logs"
+     ],
+     "run": "fixed shape, before (no config passed)",
+     "what": "posterior log-variance",
+     "shape": [
+      2,
+      32,
+      1
+     ],
+     "dtype": "torch.float32",
+     "elements": 64,
+     "n_nan": 0,
+     "n_posinf": 0,
+     "n_neginf": 0,
+     "n_finite": 64,
+     "all_finite": true,
+     "sha256_raw_bytes": "8657b56b1d64d813706839c14a9e1cdad1c12628e538019cce3b31fc891478db",
+     "same_sha256_in_row": {
+      "row_index": 33,
+      "field": "logs_sha256",
+      "equal": true
+     }
+    },
+    {
+     "key_path": [
+      "B_before",
+      "proj",
+      0
+     ],
+     "run": "own length, before (no config passed)",
+     "what": "pre_block.proj output, channel 0, own rows only",
+     "shape": [
+      1,
+      1,
+      32
+     ],
+     "dtype": "torch.float32",
+     "elements": 32,
+     "n_nan": 0,
+     "n_posinf": 0,
+     "n_neginf": 0,
+     "n_finite": 32,
+     "all_finite": true,
+     "sha256_raw_bytes": "2202c436240d40ddaa561000b44403a951c41dbe7393ce590df68b3d380824f1",
+     "same_sha256_in_row": {
+      "row_index": 34,
+      "field": "proj_sha256[0]",
+      "equal": true
+     }
+    },
+    {
+     "key_path": [
+      "B_before",
+      "proj",
+      1
+     ],
+     "run": "own length, before (no config passed)",
+     "what": "pre_block.proj output, channel 1, own rows only",
+     "shape": [
+      1,
+      1,
+      32
+     ],
+     "dtype": "torch.float32",
+     "elements": 32,
+     "n_nan": 0,
+     "n_posinf": 0,
+     "n_neginf": 0,
+     "n_finite": 32,
+     "all_finite": true,
+     "sha256_raw_bytes": "e7991c8ac97bbc75edf8f61deb62e1a79b50f949d12107430056685ca47f1678",
+     "same_sha256_in_row": {
+      "row_index": 34,
+      "field": "proj_sha256[1]",
+      "equal": true
+     }
+    },
+    {
+     "key_path": [
+      "B_before",
+      "mean"
+     ],
+     "run": "own length, before (no config passed)",
+     "what": "posterior mean",
+     "shape": [
+      2,
+      32,
+      1
+     ],
+     "dtype": "torch.float32",
+     "elements": 64,
+     "n_nan": 0,
+     "n_posinf": 0,
+     "n_neginf": 0,
+     "n_finite": 64,
+     "all_finite": true,
+     "sha256_raw_bytes": "f0ea361b6e133dcd936373216e26824ba39fcccb733f755bca8c477a3ef4f45b",
+     "same_sha256_in_row": {
+      "row_index": 34,
+      "field": "mean_sha256",
+      "equal": true
+     }
+    },
+    {
+     "key_path": [
+      "B_before",
+      "logs"
+     ],
+     "run": "own length, before (no config passed)",
+     "what": "posterior log-variance",
+     "shape": [
+      2,
+      32,
+      1
+     ],
+     "dtype": "torch.float32",
+     "elements": 64,
+     "n_nan": 0,
+     "n_posinf": 0,
+     "n_neginf": 0,
+     "n_finite": 64,
+     "all_finite": true,
+     "sha256_raw_bytes": "8657b56b1d64d813706839c14a9e1cdad1c12628e538019cce3b31fc891478db",
+     "same_sha256_in_row": {
+      "row_index": 34,
+      "field": "logs_sha256",
+      "equal": true
+     }
+    },
+    {
+     "key_path": [
+      "A_after",
+      "proj",
+      0
+     ],
+     "run": "fixed shape, after (committed config)",
+     "what": "pre_block.proj output, channel 0, own rows only",
+     "shape": [
+      1,
+      1,
+      32
+     ],
+     "dtype": "torch.float32",
+     "elements": 32,
+     "n_nan": 0,
+     "n_posinf": 0,
+     "n_neginf": 0,
+     "n_finite": 32,
+     "all_finite": true,
+     "sha256_raw_bytes": "2202c436240d40ddaa561000b44403a951c41dbe7393ce590df68b3d380824f1",
+     "same_sha256_in_row": {
+      "row_index": 35,
+      "field": "proj_sha256[0]",
+      "equal": true
+     }
+    },
+    {
+     "key_path": [
+      "A_after",
+      "proj",
+      1
+     ],
+     "run": "fixed shape, after (committed config)",
+     "what": "pre_block.proj output, channel 1, own rows only",
+     "shape": [
+      1,
+      1,
+      32
+     ],
+     "dtype": "torch.float32",
+     "elements": 32,
+     "n_nan": 0,
+     "n_posinf": 0,
+     "n_neginf": 0,
+     "n_finite": 32,
+     "all_finite": true,
+     "sha256_raw_bytes": "e7991c8ac97bbc75edf8f61deb62e1a79b50f949d12107430056685ca47f1678",
+     "same_sha256_in_row": {
+      "row_index": 35,
+      "field": "proj_sha256[1]",
+      "equal": true
+     }
+    },
+    {
+     "key_path": [
+      "A_after",
+      "mean"
+     ],
+     "run": "fixed shape, after (committed config)",
+     "what": "posterior mean",
+     "shape": [
+      2,
+      32,
+      1
+     ],
+     "dtype": "torch.float32",
+     "elements": 64,
+     "n_nan": 0,
+     "n_posinf": 0,
+     "n_neginf": 0,
+     "n_finite": 64,
+     "all_finite": true,
+     "sha256_raw_bytes": "f0ea361b6e133dcd936373216e26824ba39fcccb733f755bca8c477a3ef4f45b",
+     "same_sha256_in_row": {
+      "row_index": 35,
+      "field": "mean_sha256",
+      "equal": true
+     }
+    },
+    {
+     "key_path": [
+      "A_after",
+      "logs"
+     ],
+     "run": "fixed shape, after (committed config)",
+     "what": "posterior log-variance",
+     "shape": [
+      2,
+      32,
+      1
+     ],
+     "dtype": "torch.float32",
+     "elements": 64,
+     "n_nan": 0,
+     "n_posinf": 0,
+     "n_neginf": 0,
+     "n_finite": 64,
+     "all_finite": true,
+     "sha256_raw_bytes": "8657b56b1d64d813706839c14a9e1cdad1c12628e538019cce3b31fc891478db",
+     "same_sha256_in_row": {
+      "row_index": 35,
+      "field": "logs_sha256",
+      "equal": true
+     }
+    },
+    {
+     "key_path": [
+      "B_after",
+      "proj",
+      0
+     ],
+     "run": "own length, after (committed config)",
+     "what": "pre_block.proj output, channel 0, own rows only",
+     "shape": [
+      1,
+      1,
+      32
+     ],
+     "dtype": "torch.float32",
+     "elements": 32,
+     "n_nan": 0,
+     "n_posinf": 0,
+     "n_neginf": 0,
+     "n_finite": 32,
+     "all_finite": true,
+     "sha256_raw_bytes": "2202c436240d40ddaa561000b44403a951c41dbe7393ce590df68b3d380824f1",
+     "same_sha256_in_row": {
+      "row_index": 36,
+      "field": "proj_sha256[0]",
+      "equal": true
+     }
+    },
+    {
+     "key_path": [
+      "B_after",
+      "proj",
+      1
+     ],
+     "run": "own length, after (committed config)",
+     "what": "pre_block.proj output, channel 1, own rows only",
+     "shape": [
+      1,
+      1,
+      32
+     ],
+     "dtype": "torch.float32",
+     "elements": 32,
+     "n_nan": 0,
+     "n_posinf": 0,
+     "n_neginf": 0,
+     "n_finite": 32,
+     "all_finite": true,
+     "sha256_raw_bytes": "e7991c8ac97bbc75edf8f61deb62e1a79b50f949d12107430056685ca47f1678",
+     "same_sha256_in_row": {
+      "row_index": 36,
+      "field": "proj_sha256[1]",
+      "equal": true
+     }
+    },
+    {
+     "key_path": [
+      "B_after",
+      "mean"
+     ],
+     "run": "own length, after (committed config)",
+     "what": "posterior mean",
+     "shape": [
+      2,
+      32,
+      1
+     ],
+     "dtype": "torch.float32",
+     "elements": 64,
+     "n_nan": 0,
+     "n_posinf": 0,
+     "n_neginf": 0,
+     "n_finite": 64,
+     "all_finite": true,
+     "sha256_raw_bytes": "f0ea361b6e133dcd936373216e26824ba39fcccb733f755bca8c477a3ef4f45b",
+     "same_sha256_in_row": {
+      "row_index": 36,
+      "field": "mean_sha256",
+      "equal": true
+     }
+    },
+    {
+     "key_path": [
+      "B_after",
+      "logs"
+     ],
+     "run": "own length, after (committed config)",
+     "what": "posterior log-variance",
+     "shape": [
+      2,
+      32,
+      1
+     ],
+     "dtype": "torch.float32",
+     "elements": 64,
+     "n_nan": 0,
+     "n_posinf": 0,
+     "n_neginf": 0,
+     "n_finite": 64,
+     "all_finite": true,
+     "sha256_raw_bytes": "8657b56b1d64d813706839c14a9e1cdad1c12628e538019cce3b31fc891478db",
+     "same_sha256_in_row": {
+      "row_index": 36,
+      "field": "logs_sha256",
+      "equal": true
+     }
+    }
+   ]
+  },
+  {
+   "case": "randn60000",
+   "samples": 60000,
+   "own_rows": 75,
+   "role": "short control (75 hops; passed before)",
+   "input_row_index": 62,
+   "file": "/mnt/raid/smarton/fasth3-d30u08/t1909/out/proj1/randn60000.pt",
+   "bytes": 235957,
+   "sha256": "15646e613f3a8c9286d34e9ea9d47608496ecfe5bfa404dca757ea9fd852bfa5",
+   "sha256_same_as_separate_sha256sum_on_box": true,
+   "top_keys": [
+    "A_before",
+    "B_before",
+    "A_after",
+    "B_after"
+   ],
+   "tensors_in_file": 16,
+   "elements": 57600,
+   "n_nan": 0,
+   "n_posinf": 0,
+   "n_neginf": 0,
+   "all_finite": true,
+   "all_tensor_sha256_equal_rows": true,
+   "tensors": [
+    {
+     "key_path": [
+      "A_before",
+      "proj",
+      0
+     ],
+     "run": "fixed shape, before (no config passed)",
+     "what": "pre_block.proj output, channel 0, own rows only",
+     "shape": [
+      1,
+      75,
+      32
+     ],
+     "dtype": "torch.float32",
+     "elements": 2400,
+     "n_nan": 0,
+     "n_posinf": 0,
+     "n_neginf": 0,
+     "n_finite": 2400,
+     "all_finite": true,
+     "sha256_raw_bytes": "92c8af805b090a6d1474375061dface5a11140afe900d0f9dcc85615e21c1238",
+     "same_sha256_in_row": {
+      "row_index": 63,
+      "field": "proj_sha256[0]",
+      "equal": true
+     }
+    },
+    {
+     "key_path": [
+      "A_before",
+      "proj",
+      1
+     ],
+     "run": "fixed shape, before (no config passed)",
+     "what": "pre_block.proj output, channel 1, own rows only",
+     "shape": [
+      1,
+      75,
+      32
+     ],
+     "dtype": "torch.float32",
+     "elements": 2400,
+     "n_nan": 0,
+     "n_posinf": 0,
+     "n_neginf": 0,
+     "n_finite": 2400,
+     "all_finite": true,
+     "sha256_raw_bytes": "9147ee4d78b8847e8573ab46fca0b421d303d1cf5a64568edf477d28b201b5f9",
+     "same_sha256_in_row": {
+      "row_index": 63,
+      "field": "proj_sha256[1]",
+      "equal": true
+     }
+    },
+    {
+     "key_path": [
+      "A_before",
+      "mean"
+     ],
+     "run": "fixed shape, before (no config passed)",
+     "what": "posterior mean",
+     "shape": [
+      2,
+      32,
+      75
+     ],
+     "dtype": "torch.float32",
+     "elements": 4800,
+     "n_nan": 0,
+     "n_posinf": 0,
+     "n_neginf": 0,
+     "n_finite": 4800,
+     "all_finite": true,
+     "sha256_raw_bytes": "fcd2125ebdb5d2f8f045c6ddafb984b735c18419fdf410dce21322106abddbf3",
+     "same_sha256_in_row": {
+      "row_index": 63,
+      "field": "mean_sha256",
+      "equal": true
+     }
+    },
+    {
+     "key_path": [
+      "A_before",
+      "logs"
+     ],
+     "run": "fixed shape, before (no config passed)",
+     "what": "posterior log-variance",
+     "shape": [
+      2,
+      32,
+      75
+     ],
+     "dtype": "torch.float32",
+     "elements": 4800,
+     "n_nan": 0,
+     "n_posinf": 0,
+     "n_neginf": 0,
+     "n_finite": 4800,
+     "all_finite": true,
+     "sha256_raw_bytes": "0ef301b6ca84619d42d856de0e4b97251e7fef87c2951ddbd107e3cfacbd9414",
+     "same_sha256_in_row": {
+      "row_index": 63,
+      "field": "logs_sha256",
+      "equal": true
+     }
+    },
+    {
+     "key_path": [
+      "B_before",
+      "proj",
+      0
+     ],
+     "run": "own length, before (no config passed)",
+     "what": "pre_block.proj output, channel 0, own rows only",
+     "shape": [
+      1,
+      75,
+      32
+     ],
+     "dtype": "torch.float32",
+     "elements": 2400,
+     "n_nan": 0,
+     "n_posinf": 0,
+     "n_neginf": 0,
+     "n_finite": 2400,
+     "all_finite": true,
+     "sha256_raw_bytes": "92c8af805b090a6d1474375061dface5a11140afe900d0f9dcc85615e21c1238",
+     "same_sha256_in_row": {
+      "row_index": 64,
+      "field": "proj_sha256[0]",
+      "equal": true
+     }
+    },
+    {
+     "key_path": [
+      "B_before",
+      "proj",
+      1
+     ],
+     "run": "own length, before (no config passed)",
+     "what": "pre_block.proj output, channel 1, own rows only",
+     "shape": [
+      1,
+      75,
+      32
+     ],
+     "dtype": "torch.float32",
+     "elements": 2400,
+     "n_nan": 0,
+     "n_posinf": 0,
+     "n_neginf": 0,
+     "n_finite": 2400,
+     "all_finite": true,
+     "sha256_raw_bytes": "9147ee4d78b8847e8573ab46fca0b421d303d1cf5a64568edf477d28b201b5f9",
+     "same_sha256_in_row": {
+      "row_index": 64,
+      "field": "proj_sha256[1]",
+      "equal": true
+     }
+    },
+    {
+     "key_path": [
+      "B_before",
+      "mean"
+     ],
+     "run": "own length, before (no config passed)",
+     "what": "posterior mean",
+     "shape": [
+      2,
+      32,
+      75
+     ],
+     "dtype": "torch.float32",
+     "elements": 4800,
+     "n_nan": 0,
+     "n_posinf": 0,
+     "n_neginf": 0,
+     "n_finite": 4800,
+     "all_finite": true,
+     "sha256_raw_bytes": "fcd2125ebdb5d2f8f045c6ddafb984b735c18419fdf410dce21322106abddbf3",
+     "same_sha256_in_row": {
+      "row_index": 64,
+      "field": "mean_sha256",
+      "equal": true
+     }
+    },
+    {
+     "key_path": [
+      "B_before",
+      "logs"
+     ],
+     "run": "own length, before (no config passed)",
+     "what": "posterior log-variance",
+     "shape": [
+      2,
+      32,
+      75
+     ],
+     "dtype": "torch.float32",
+     "elements": 4800,
+     "n_nan": 0,
+     "n_posinf": 0,
+     "n_neginf": 0,
+     "n_finite": 4800,
+     "all_finite": true,
+     "sha256_raw_bytes": "0ef301b6ca84619d42d856de0e4b97251e7fef87c2951ddbd107e3cfacbd9414",
+     "same_sha256_in_row": {
+      "row_index": 64,
+      "field": "logs_sha256",
+      "equal": true
+     }
+    },
+    {
+     "key_path": [
+      "A_after",
+      "proj",
+      0
+     ],
+     "run": "fixed shape, after (committed config)",
+     "what": "pre_block.proj output, channel 0, own rows only",
+     "shape": [
+      1,
+      75,
+      32
+     ],
+     "dtype": "torch.float32",
+     "elements": 2400,
+     "n_nan": 0,
+     "n_posinf": 0,
+     "n_neginf": 0,
+     "n_finite": 2400,
+     "all_finite": true,
+     "sha256_raw_bytes": "92c8af805b090a6d1474375061dface5a11140afe900d0f9dcc85615e21c1238",
+     "same_sha256_in_row": {
+      "row_index": 65,
+      "field": "proj_sha256[0]",
+      "equal": true
+     }
+    },
+    {
+     "key_path": [
+      "A_after",
+      "proj",
+      1
+     ],
+     "run": "fixed shape, after (committed config)",
+     "what": "pre_block.proj output, channel 1, own rows only",
+     "shape": [
+      1,
+      75,
+      32
+     ],
+     "dtype": "torch.float32",
+     "elements": 2400,
+     "n_nan": 0,
+     "n_posinf": 0,
+     "n_neginf": 0,
+     "n_finite": 2400,
+     "all_finite": true,
+     "sha256_raw_bytes": "9147ee4d78b8847e8573ab46fca0b421d303d1cf5a64568edf477d28b201b5f9",
+     "same_sha256_in_row": {
+      "row_index": 65,
+      "field": "proj_sha256[1]",
+      "equal": true
+     }
+    },
+    {
+     "key_path": [
+      "A_after",
+      "mean"
+     ],
+     "run": "fixed shape, after (committed config)",
+     "what": "posterior mean",
+     "shape": [
+      2,
+      32,
+      75
+     ],
+     "dtype": "torch.float32",
+     "elements": 4800,
+     "n_nan": 0,
+     "n_posinf": 0,
+     "n_neginf": 0,
+     "n_finite": 4800,
+     "all_finite": true,
+     "sha256_raw_bytes": "fcd2125ebdb5d2f8f045c6ddafb984b735c18419fdf410dce21322106abddbf3",
+     "same_sha256_in_row": {
+      "row_index": 65,
+      "field": "mean_sha256",
+      "equal": true
+     }
+    },
+    {
+     "key_path": [
+      "A_after",
+      "logs"
+     ],
+     "run": "fixed shape, after (committed config)",
+     "what": "posterior log-variance",
+     "shape": [
+      2,
+      32,
+      75
+     ],
+     "dtype": "torch.float32",
+     "elements": 4800,
+     "n_nan": 0,
+     "n_posinf": 0,
+     "n_neginf": 0,
+     "n_finite": 4800,
+     "all_finite": true,
+     "sha256_raw_bytes": "0ef301b6ca84619d42d856de0e4b97251e7fef87c2951ddbd107e3cfacbd9414",
+     "same_sha256_in_row": {
+      "row_index": 65,
+      "field": "logs_sha256",
+      "equal": true
+     }
+    },
+    {
+     "key_path": [
+      "B_after",
+      "proj",
+      0
+     ],
+     "run": "own length, after (committed config)",
+     "what": "pre_block.proj output, channel 0, own rows only",
+     "shape": [
+      1,
+      75,
+      32
+     ],
+     "dtype": "torch.float32",
+     "elements": 2400,
+     "n_nan": 0,
+     "n_posinf": 0,
+     "n_neginf": 0,
+     "n_finite": 2400,
+     "all_finite": true,
+     "sha256_raw_bytes": "92c8af805b090a6d1474375061dface5a11140afe900d0f9dcc85615e21c1238",
+     "same_sha256_in_row": {
+      "row_index": 66,
+      "field": "proj_sha256[0]",
+      "equal": true
+     }
+    },
+    {
+     "key_path": [
+      "B_after",
+      "proj",
+      1
+     ],
+     "run": "own length, after (committed config)",
+     "what": "pre_block.proj output, channel 1, own rows only",
+     "shape": [
+      1,
+      75,
+      32
+     ],
+     "dtype": "torch.float32",
+     "elements": 2400,
+     "n_nan": 0,
+     "n_posinf": 0,
+     "n_neginf": 0,
+     "n_finite": 2400,
+     "all_finite": true,
+     "sha256_raw_bytes": "9147ee4d78b8847e8573ab46fca0b421d303d1cf5a64568edf477d28b201b5f9",
+     "same_sha256_in_row": {
+      "row_index": 66,
+      "field": "proj_sha256[1]",
+      "equal": true
+     }
+    },
+    {
+     "key_path": [
+      "B_after",
+      "mean"
+     ],
+     "run": "own length, after (committed config)",
+     "what": "posterior mean",
+     "shape": [
+      2,
+      32,
+      75
+     ],
+     "dtype": "torch.float32",
+     "elements": 4800,
+     "n_nan": 0,
+     "n_posinf": 0,
+     "n_neginf": 0,
+     "n_finite": 4800,
+     "all_finite": true,
+     "sha256_raw_bytes": "fcd2125ebdb5d2f8f045c6ddafb984b735c18419fdf410dce21322106abddbf3",
+     "same_sha256_in_row": {
+      "row_index": 66,
+      "field": "mean_sha256",
+      "equal": true
+     }
+    },
+    {
+     "key_path": [
+      "B_after",
+      "logs"
+     ],
+     "run": "own length, after (committed config)",
+     "what": "posterior log-variance",
+     "shape": [
+      2,
+      32,
+      75
+     ],
+     "dtype": "torch.float32",
+     "elements": 4800,
+     "n_nan": 0,
+     "n_posinf": 0,
+     "n_neginf": 0,
+     "n_finite": 4800,
+     "all_finite": true,
+     "sha256_raw_bytes": "0ef301b6ca84619d42d856de0e4b97251e7fef87c2951ddbd107e3cfacbd9414",
+     "same_sha256_in_row": {
+      "row_index": 66,
+      "field": "logs_sha256",
+      "equal": true
+     }
+    }
+   ]
+  },
+  {
+   "case": "voice.wav",
+   "samples": 204000,
+   "own_rows": 255,
+   "role": "real voice control",
+   "input_row_index": 47,
+   "file": "/mnt/raid/smarton/fasth3-d30u08/t1909/out/proj1/voice.wav.pt",
+   "bytes": 788831,
+   "sha256": "a1f36c43d04a893ae0cfc9a092048efe9bfa093828447f7606895ff9bf66c601",
+   "sha256_same_as_separate_sha256sum_on_box": true,
+   "top_keys": [
+    "A_before",
+    "B_before",
+    "A_after",
+    "B_after"
+   ],
+   "tensors_in_file": 16,
+   "elements": 195840,
+   "n_nan": 0,
+   "n_posinf": 0,
+   "n_neginf": 0,
+   "all_finite": true,
+   "all_tensor_sha256_equal_rows": true,
+   "tensors": [
+    {
+     "key_path": [
+      "A_before",
+      "proj",
+      0
+     ],
+     "run": "fixed shape, before (no config passed)",
+     "what": "pre_block.proj output, channel 0, own rows only",
+     "shape": [
+      1,
+      255,
+      32
+     ],
+     "dtype": "torch.float32",
+     "elements": 8160,
+     "n_nan": 0,
+     "n_posinf": 0,
+     "n_neginf": 0,
+     "n_finite": 8160,
+     "all_finite": true,
+     "sha256_raw_bytes": "20198a7a1aa7a70f8fce1d6c9a9959b46782b7fe079725fbbbbaac02758250db",
+     "same_sha256_in_row": {
+      "row_index": 48,
+      "field": "proj_sha256[0]",
+      "equal": true
+     }
+    },
+    {
+     "key_path": [
+      "A_before",
+      "proj",
+      1
+     ],
+     "run": "fixed shape, before (no config passed)",
+     "what": "pre_block.proj output, channel 1, own rows only",
+     "shape": [
+      1,
+      255,
+      32
+     ],
+     "dtype": "torch.float32",
+     "elements": 8160,
+     "n_nan": 0,
+     "n_posinf": 0,
+     "n_neginf": 0,
+     "n_finite": 8160,
+     "all_finite": true,
+     "sha256_raw_bytes": "20198a7a1aa7a70f8fce1d6c9a9959b46782b7fe079725fbbbbaac02758250db",
+     "same_sha256_in_row": {
+      "row_index": 48,
+      "field": "proj_sha256[1]",
+      "equal": true
+     }
+    },
+    {
+     "key_path": [
+      "A_before",
+      "mean"
+     ],
+     "run": "fixed shape, before (no config passed)",
+     "what": "posterior mean",
+     "shape": [
+      2,
+      32,
+      255
+     ],
+     "dtype": "torch.float32",
+     "elements": 16320,
+     "n_nan": 0,
+     "n_posinf": 0,
+     "n_neginf": 0,
+     "n_finite": 16320,
+     "all_finite": true,
+     "sha256_raw_bytes": "54a4821ee0a910fc9c1e9a2e33ec9e4695c9b2f1359d0cda936544709d33eab7",
+     "same_sha256_in_row": {
+      "row_index": 48,
+      "field": "mean_sha256",
+      "equal": true
+     }
+    },
+    {
+     "key_path": [
+      "A_before",
+      "logs"
+     ],
+     "run": "fixed shape, before (no config passed)",
+     "what": "posterior log-variance",
+     "shape": [
+      2,
+      32,
+      255
+     ],
+     "dtype": "torch.float32",
+     "elements": 16320,
+     "n_nan": 0,
+     "n_posinf": 0,
+     "n_neginf": 0,
+     "n_finite": 16320,
+     "all_finite": true,
+     "sha256_raw_bytes": "025afd8db9b486f412e5dadc6d6cd2942f678545d9ae9fd04189c53d19f08f48",
+     "same_sha256_in_row": {
+      "row_index": 48,
+      "field": "logs_sha256",
+      "equal": true
+     }
+    },
+    {
+     "key_path": [
+      "B_before",
+      "proj",
+      0
+     ],
+     "run": "own length, before (no config passed)",
+     "what": "pre_block.proj output, channel 0, own rows only",
+     "shape": [
+      1,
+      255,
+      32
+     ],
+     "dtype": "torch.float32",
+     "elements": 8160,
+     "n_nan": 0,
+     "n_posinf": 0,
+     "n_neginf": 0,
+     "n_finite": 8160,
+     "all_finite": true,
+     "sha256_raw_bytes": "20198a7a1aa7a70f8fce1d6c9a9959b46782b7fe079725fbbbbaac02758250db",
+     "same_sha256_in_row": {
+      "row_index": 49,
+      "field": "proj_sha256[0]",
+      "equal": true
+     }
+    },
+    {
+     "key_path": [
+      "B_before",
+      "proj",
+      1
+     ],
+     "run": "own length, before (no config passed)",
+     "what": "pre_block.proj output, channel 1, own rows only",
+     "shape": [
+      1,
+      255,
+      32
+     ],
+     "dtype": "torch.float32",
+     "elements": 8160,
+     "n_nan": 0,
+     "n_posinf": 0,
+     "n_neginf": 0,
+     "n_finite": 8160,
+     "all_finite": true,
+     "sha256_raw_bytes": "20198a7a1aa7a70f8fce1d6c9a9959b46782b7fe079725fbbbbaac02758250db",
+     "same_sha256_in_row": {
+      "row_index": 49,
+      "field": "proj_sha256[1]",
+      "equal": true
+     }
+    },
+    {
+     "key_path": [
+      "B_before",
+      "mean"
+     ],
+     "run": "own length, before (no config passed)",
+     "what": "posterior mean",
+     "shape": [
+      2,
+      32,
+      255
+     ],
+     "dtype": "torch.float32",
+     "elements": 16320,
+     "n_nan": 0,
+     "n_posinf": 0,
+     "n_neginf": 0,
+     "n_finite": 16320,
+     "all_finite": true,
+     "sha256_raw_bytes": "54a4821ee0a910fc9c1e9a2e33ec9e4695c9b2f1359d0cda936544709d33eab7",
+     "same_sha256_in_row": {
+      "row_index": 49,
+      "field": "mean_sha256",
+      "equal": true
+     }
+    },
+    {
+     "key_path": [
+      "B_before",
+      "logs"
+     ],
+     "run": "own length, before (no config passed)",
+     "what": "posterior log-variance",
+     "shape": [
+      2,
+      32,
+      255
+     ],
+     "dtype": "torch.float32",
+     "elements": 16320,
+     "n_nan": 0,
+     "n_posinf": 0,
+     "n_neginf": 0,
+     "n_finite": 16320,
+     "all_finite": true,
+     "sha256_raw_bytes": "025afd8db9b486f412e5dadc6d6cd2942f678545d9ae9fd04189c53d19f08f48",
+     "same_sha256_in_row": {
+      "row_index": 49,
+      "field": "logs_sha256",
+      "equal": true
+     }
+    },
+    {
+     "key_path": [
+      "A_after",
+      "proj",
+      0
+     ],
+     "run": "fixed shape, after (committed config)",
+     "what": "pre_block.proj output, channel 0, own rows only",
+     "shape": [
+      1,
+      255,
+      32
+     ],
+     "dtype": "torch.float32",
+     "elements": 8160,
+     "n_nan": 0,
+     "n_posinf": 0,
+     "n_neginf": 0,
+     "n_finite": 8160,
+     "all_finite": true,
+     "sha256_raw_bytes": "20198a7a1aa7a70f8fce1d6c9a9959b46782b7fe079725fbbbbaac02758250db",
+     "same_sha256_in_row": {
+      "row_index": 50,
+      "field": "proj_sha256[0]",
+      "equal": true
+     }
+    },
+    {
+     "key_path": [
+      "A_after",
+      "proj",
+      1
+     ],
+     "run": "fixed shape, after (committed config)",
+     "what": "pre_block.proj output, channel 1, own rows only",
+     "shape": [
+      1,
+      255,
+      32
+     ],
+     "dtype": "torch.float32",
+     "elements": 8160,
+     "n_nan": 0,
+     "n_posinf": 0,
+     "n_neginf": 0,
+     "n_finite": 8160,
+     "all_finite": true,
+     "sha256_raw_bytes": "20198a7a1aa7a70f8fce1d6c9a9959b46782b7fe079725fbbbbaac02758250db",
+     "same_sha256_in_row": {
+      "row_index": 50,
+      "field": "proj_sha256[1]",
+      "equal": true
+     }
+    },
+    {
+     "key_path": [
+      "A_after",
+      "mean"
+     ],
+     "run": "fixed shape, after (committed config)",
+     "what": "posterior mean",
+     "shape": [
+      2,
+      32,
+      255
+     ],
+     "dtype": "torch.float32",
+     "elements": 16320,
+     "n_nan": 0,
+     "n_posinf": 0,
+     "n_neginf": 0,
+     "n_finite": 16320,
+     "all_finite": true,
+     "sha256_raw_bytes": "54a4821ee0a910fc9c1e9a2e33ec9e4695c9b2f1359d0cda936544709d33eab7",
+     "same_sha256_in_row": {
+      "row_index": 50,
+      "field": "mean_sha256",
+      "equal": true
+     }
+    },
+    {
+     "key_path": [
+      "A_after",
+      "logs"
+     ],
+     "run": "fixed shape, after (committed config)",
+     "what": "posterior log-variance",
+     "shape": [
+      2,
+      32,
+      255
+     ],
+     "dtype": "torch.float32",
+     "elements": 16320,
+     "n_nan": 0,
+     "n_posinf": 0,
+     "n_neginf": 0,
+     "n_finite": 16320,
+     "all_finite": true,
+     "sha256_raw_bytes": "025afd8db9b486f412e5dadc6d6cd2942f678545d9ae9fd04189c53d19f08f48",
+     "same_sha256_in_row": {
+      "row_index": 50,
+      "field": "logs_sha256",
+      "equal": true
+     }
+    },
+    {
+     "key_path": [
+      "B_after",
+      "proj",
+      0
+     ],
+     "run": "own length, after (committed config)",
+     "what": "pre_block.proj output, channel 0, own rows only",
+     "shape": [
+      1,
+      255,
+      32
+     ],
+     "dtype": "torch.float32",
+     "elements": 8160,
+     "n_nan": 0,
+     "n_posinf": 0,
+     "n_neginf": 0,
+     "n_finite": 8160,
+     "all_finite": true,
+     "sha256_raw_bytes": "20198a7a1aa7a70f8fce1d6c9a9959b46782b7fe079725fbbbbaac02758250db",
+     "same_sha256_in_row": {
+      "row_index": 51,
+      "field": "proj_sha256[0]",
+      "equal": true
+     }
+    },
+    {
+     "key_path": [
+      "B_after",
+      "proj",
+      1
+     ],
+     "run": "own length, after (committed config)",
+     "what": "pre_block.proj output, channel 1, own rows only",
+     "shape": [
+      1,
+      255,
+      32
+     ],
+     "dtype": "torch.float32",
+     "elements": 8160,
+     "n_nan": 0,
+     "n_posinf": 0,
+     "n_neginf": 0,
+     "n_finite": 8160,
+     "all_finite": true,
+     "sha256_raw_bytes": "20198a7a1aa7a70f8fce1d6c9a9959b46782b7fe079725fbbbbaac02758250db",
+     "same_sha256_in_row": {
+      "row_index": 51,
+      "field": "proj_sha256[1]",
+      "equal": true
+     }
+    },
+    {
+     "key_path": [
+      "B_after",
+      "mean"
+     ],
+     "run": "own length, after (committed config)",
+     "what": "posterior mean",
+     "shape": [
+      2,
+      32,
+      255
+     ],
+     "dtype": "torch.float32",
+     "elements": 16320,
+     "n_nan": 0,
+     "n_posinf": 0,
+     "n_neginf": 0,
+     "n_finite": 16320,
+     "all_finite": true,
+     "sha256_raw_bytes": "54a4821ee0a910fc9c1e9a2e33ec9e4695c9b2f1359d0cda936544709d33eab7",
+     "same_sha256_in_row": {
+      "row_index": 51,
+      "field": "mean_sha256",
+      "equal": true
+     }
+    },
+    {
+     "key_path": [
+      "B_after",
+      "logs"
+     ],
+     "run": "own length, after (committed config)",
+     "what": "posterior log-variance",
+     "shape": [
+      2,
+      32,
+      255
+     ],
+     "dtype": "torch.float32",
+     "elements": 16320,
+     "n_nan": 0,
+     "n_posinf": 0,
+     "n_neginf": 0,
+     "n_finite": 16320,
+     "all_finite": true,
+     "sha256_raw_bytes": "025afd8db9b486f412e5dadc6d6cd2942f678545d9ae9fd04189c53d19f08f48",
+     "same_sha256_in_row": {
+      "row_index": 51,
+      "field": "logs_sha256",
+      "equal": true
+     }
+    }
+   ]
+  }
+ ]
+}

@@ -1,0 +1,141 @@
+{
+ "what": "The python files job 317 had loaded (module names starting models., ttnn, tracy, conftest), one line each: '<sha256>  <real path>'.",
+ "list_file": "job317-loaded-modules.txt (exact byte copy of the box file)",
+ "status": "present",
+ "source": {
+  "box_file": "yyz2-d30u08:/mnt/raid/smarton/fasth3-d30u08/t1909/out/proj1/loaded-modules.sha256",
+  "written_by": "drive1909.py loaded_modules(), lines 169-177, called while the load row is built (line 256), after the pipeline and encoder are built and before the first encode",
+  "row": {
+   "file": "/home/smarton/fasth3/tt-metal/tt-project/t1909/proj1.loc.jsonl",
+   "row_index": 1,
+   "kind": "load",
+   "field": "loaded_modules",
+   "value": {
+    "files": 162,
+    "digest": "2fc3e16aa2fda42198818458e02cdc85122881ad2865febbe4d075ad32f81a37",
+    "list": "loaded-modules.sha256"
+   }
+  }
+ },
+ "checks": {
+  "lines": 162,
+  "row_says_files": 162,
+  "sha256_of_copy": "2fc3e16aa2fda42198818458e02cdc85122881ad2865febbe4d075ad32f81a37",
+  "row_digest": "2fc3e16aa2fda42198818458e02cdc85122881ad2865febbe4d075ad32f81a37",
+  "copy_matches_row_digest": true
+ },
+ "against_tree_manifest": {
+  "manifest": "job317-manifests/tree-bd1364aa100a.sha256",
+  "manifest_files": 643,
+  "listed_under_tree": 100,
+  "same_sha256_as_manifest": 93,
+  "different_sha256": [],
+  "under_tree_but_not_in_manifest": [
+   "conftest.py",
+   "models/common/ci_failure.py",
+   "tt_py_test_utils_common/utility_functions.py",
+   "models/demos/utils/model_targets.py",
+   "models/demos/utils/trace_region_sizes.py",
+   "tt_py_test_utils_common/perf/benchmarking_utils.py",
+   "models/ttt_compat/demo/trace_region_config.py"
+  ],
+  "outside_tree_no_manifest": {
+   "build-a29b7b89691c/ttnn": 51,
+   "build-a29b7b89691c/tools": 11
+  },
+  "note": "The tree manifest does not list every tree file; files not in it have only the sha256 in the module list."
+ },
+ "limits": [
+  "Captured once, at load. Modules imported later (during the encodes) would not be in it; no second list was taken.",
+  "Python files only. The native libraries are in the rows (prov / load / prov_end: native_libs), see job317-manifests/loc-manifest-rows.json."
+ ],
+ "named_modules_in_prov_row": {
+  "source": {
+   "file": "/home/smarton/fasth3/tt-metal/tt-project/t1909/proj1.loc.jsonl",
+   "row_index": 0,
+   "kind": "prov",
+   "field": "modules"
+  },
+  "modules": {
+   "encoder": {
+    "real": "/mnt/raid/smarton/fasth3-d30u08/tree-bd1364aa100a/models/tt_dit/models/audio_vae/minimax_h3/encoder_minimax_h3_audio.py",
+    "sha256_prov_row": "34ef47db47df364272064003bcb4f57b3f2c990e8b662607ee0edaa1beb5fbb2",
+    "in_list": true,
+    "same_sha256": true
+   },
+   "audio_ops": {
+    "real": "/mnt/raid/smarton/fasth3-d30u08/tree-bd1364aa100a/models/tt_dit/layers/audio_ops.py",
+    "sha256_prov_row": "b97aea840d4100bf60575ed8779bd90a902b1d27a25d453b6de4836e6884ecfa",
+    "in_list": true,
+    "same_sha256": true
+   },
+   "references": {
+    "real": "/mnt/raid/smarton/fasth3-d30u08/tree-bd1364aa100a/models/tt_dit/pipelines/minimax_h3/references.py",
+    "sha256_prov_row": "49cbff7ba1d6c37f26ab81d0c92716d9849f3c75af4640fe0f78e2def9aae779",
+    "in_list": true,
+    "same_sha256": true
+   },
+   "ttnn": {
+    "real": "/mnt/raid/smarton/fasth3-d30u08/build-a29b7b89691c/ttnn/ttnn/__init__.py",
+    "sha256_prov_row": "224ce2be595d7183d4dc91ab7c0a6bb9d5880ebdf4540c9ad14032b1fc7ac8c7",
+    "in_list": true,
+    "same_sha256": true
+   },
+   "flash_pipeline": {
+    "real": "/mnt/raid/smarton/fasth3-d30u08/tree-bd1364aa100a/models/tt_dit/pipelines/minimax_h3/pipeline_minimax_h3_flash.py",
+    "sha256_prov_row": "872884ffe0d99badc373453a92e9d311a0726407dd617aceefbcc1b5fb6eddab",
+    "in_list": true,
+    "same_sha256": true
+   }
+  }
+ },
+ "native_libs": {
+  "source": {
+   "file": "/home/smarton/fasth3/tt-metal/tt-project/t1909/proj1.loc.jsonl",
+   "rows": {
+    "prov": 0,
+    "load": 1,
+    "prov_end": 77
+   }
+  },
+  "same_in_all_three_rows": true,
+  "libs": [
+   {
+    "name": "_ttnncpp.so",
+    "real": "/mnt/raid/smarton/fasth3-d30u08/build-a29b7b89691c/build_Release/lib/_ttnncpp.so",
+    "bytes": 88763880,
+    "sha256": "cfa142c53decac7a4f882d11f2732a820dc5c138129821dc40e386a097225b02"
+   },
+   {
+    "name": "libtracy.so.0.14.1",
+    "real": "/mnt/raid/smarton/fasth3-d30u08/build-a29b7b89691c/build_Release/lib/libtracy.so.0.14.1",
+    "bytes": 496312,
+    "sha256": "27c1942ab9054a991ec5fe3331c8fef419076582d7e72e5ee9f361a45cdc7edb"
+   },
+   {
+    "name": "libtt-umd.so.0.9.17",
+    "real": "/mnt/raid/smarton/fasth3-d30u08/build-a29b7b89691c/build_Release/lib/libtt-umd.so.0.9.17",
+    "bytes": 6207856,
+    "sha256": "c1410b49a2ff414ed9a82beb563755473713a05ca86b9539c20b95d7d93fb49b"
+   },
+   {
+    "name": "libtt_metal.so",
+    "real": "/mnt/raid/smarton/fasth3-d30u08/build-a29b7b89691c/build_Release/lib/libtt_metal.so",
+    "bytes": 34005040,
+    "sha256": "bbe81fce5634092873c549b519930e1548ba4cb57855dc24c1a1f349149e5067"
+   },
+   {
+    "name": "libtt_stl.so",
+    "real": "/mnt/raid/smarton/fasth3-d30u08/build-a29b7b89691c/build_Release/lib/libtt_stl.so",
+    "bytes": 19312,
+    "sha256": "0e814f95dff1b5c6f7a8b46fc099f31e9860bf14e9151d6b41b328a840168038"
+   },
+   {
+    "name": "_ttnn.so",
+    "real": "/mnt/raid/smarton/fasth3-d30u08/build-a29b7b89691c/ttnn/ttnn/_ttnn.so",
+    "bytes": 24689616,
+    "sha256": "89cf6c9936df549a06b32b6103e618ffb6e164afe3f762e0ceacda546c2528ae"
+   }
+  ]
+ }
+}

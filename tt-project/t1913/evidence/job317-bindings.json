@@ -1,0 +1,2023 @@
+{
+ "what": "Fixture, effective compute and layout bindings of FastH3 task 1909's broker job 317, from saved files only. status: present = recorded by the job (row or log line named); absent = not recorded; from_source_not_recorded = known only from source code (file and lines named).",
+ "job": {
+  "broker_job": 317,
+  "tag": "proj1",
+  "box": "yyz2-d30u08",
+  "rc_seconds": "0 81 (box rc/proj1; local broker/proj1.rec)",
+  "tree": "bd1364aa100a",
+  "tree_commit_file": "bd1364aa100ab41103efe0d07ba114729329fbc7",
+  "test": "PASSED ../../tree-bd1364aa100a::test_t1909proj[blackhole-4x8_serving]",
+  "unix_start": 1797279360.4,
+  "wall_s": 60.1
+ },
+ "sources": {
+  "proj1.loc.jsonl": {
+   "local": "/home/smarton/fasth3/tt-metal/tt-project/t1909/proj1.loc.jsonl",
+   "box": "yyz2-d30u08:/mnt/raid/smarton/fasth3-d30u08/t1909/out/proj1/loc.jsonl",
+   "copy": "job317-box-copies/loc.jsonl",
+   "sha256": "dcf5fe7de80c3ae191c47d9858abf8740038cd090a4b7066356d488c9127f369",
+   "box_sha256_same": true,
+   "rows": 78
+  },
+  "run-1797279356.log": {
+   "box": "yyz2-d30u08:/mnt/raid/smarton/fasth3-d30u08/t1909/out/proj1/run-1797279356.log",
+   "copy": "job317-box-copies/run-1797279356.log",
+   "sha256": "35b48d9f492997bd6e6f221f8df54b510248a4f76e4772700186dfd4428a3500",
+   "lines": 320,
+   "what": "pytest output of the job (stdout and stderr)"
+  },
+  "drive1909.py": {
+   "local": "/home/smarton/fasth3/tt-metal/tt-project/t1909/drive1909.py",
+   "box": "yyz2-d30u08:/mnt/raid/smarton/fasth3-d30u08/t1909/bin/drive1909.py",
+   "sha256": "1e02e0a42dc6fa6ef44c9af1781f5924d3ec78bdc2310524c5db740d28c6a035",
+   "same_sha256_in_prov_row": true
+  },
+  "box/flash1909.sh": {
+   "local": "/home/smarton/fasth3/tt-metal/tt-project/t1909/box/flash1909.sh",
+   "box": "yyz2-d30u08:/mnt/raid/smarton/fasth3-d30u08/t1909/bin/flash1909.sh",
+   "sha256": "836293e37b294df7221be70d52b9fc209db6d7dc55a50d6a77e13f43a2fbe642",
+   "what": "the job's command: sets the environment (env -i) and starts pytest"
+  },
+  "broker log": {
+   "box": "yyz2-d30u08:/var/log/tt-device-broker/2026-12-14_201556_317.log",
+   "sha256": "6862f1249da86d08201ca082bcca53ab853b4a2f24f4e684e1dc91e4578f4399",
+   "lines": 138,
+   "copied": false,
+   "what": "broker's log of job 317; three lines quoted below"
+  }
+ },
+ "fixture": {
+  "mesh_shape": {
+   "status": "present",
+   "value": [
+    4,
+    8
+   ],
+   "source": {
+    "file": "proj1.loc.jsonl",
+    "row_index": 1,
+    "kind": "load",
+    "field": "mesh"
+   },
+   "also": [
+    {
+     "file": "run-1797279356.log",
+     "lines": [
+      {
+       "line": 16,
+       "text": "../../tree-bd1364aa100a::test_t1909proj[blackhole-4x8_serving] <- ../t1909/bin/drive1909.py 2026-12-14 20:16:01.778 | info     |          Device | Opening user mode device driver (tt_cluster.cpp:259)"
+      }
+     ]
+    }
+   ],
+   "note": "row value is tuple(mesh_device.shape) read from the open device; the log line is the pytest id"
+  },
+  "pytest_mesh_param": {
+   "status": "from_source_not_recorded",
+   "value": [
+    4,
+    8
+   ],
+   "source": {
+    "file": "/home/smarton/fasth3/tt-metal/tt-project/t1909/drive1909.py",
+    "lines": "224-225",
+    "sha256": "1e02e0a42dc6fa6ef44c9af1781f5924d3ec78bdc2310524c5db740d28c6a035"
+   },
+   "note": "the requested shape; the opened shape is recorded (mesh_shape)"
+  },
+  "device_params_requested": {
+   "status": "present",
+   "value": {
+    "fabric_config": "FabricConfig.FABRIC_1D_RING",
+    "trace_region_size": "671088640",
+    "l1_small_size": "32768"
+   },
+   "source": {
+    "file": "proj1.loc.jsonl",
+    "row_index": 1,
+    "kind": "load",
+    "field": "device_params"
+   },
+   "note": "str() of each value of the dict passed to the mesh_device fixture (SERVING, drive1909.py line 191); requested values, not read back from the device"
+  },
+  "fabric_config": {
+   "status": "present",
+   "value": "FabricConfig.FABRIC_1D_RING",
+   "source": {
+    "file": "proj1.loc.jsonl",
+    "row_index": 1,
+    "kind": "load",
+    "field": "device_params.fabric_config"
+   },
+   "also": [
+    {
+     "file": "run-1797279356.log",
+     "lines": [
+      {
+       "line": 38,
+       "text": "2026-12-14 20:16:04.194 | info     |           Metal | Fabric config changed from FabricConfig::DISABLED to FabricConfig::FABRIC_1D_RING, reinitializing control plane (metal_env.cpp:495)"
+      },
+      {
+       "line": 120,
+       "text": "2026-12-14 20:16:05.623 | info     |           Metal | Fabric Initialized with config FabricConfig::FABRIC_1D_RING (fabric_firmware_initializer.cpp:364)"
+      }
+     ]
+    }
+   ],
+   "note": "the two log lines are tt-metal's own: the fabric was initialised with this config"
+  },
+  "fabric_router_config": {
+   "status": "present",
+   "value": "none passed: the recorded device_params has exactly the keys fabric_config, trace_region_size, l1_small_size",
+   "source": {
+    "file": "proj1.loc.jsonl",
+    "row_index": 1,
+    "kind": "load",
+    "field": "device_params"
+   }
+  },
+  "fabric_payload_size_bytes": {
+   "status": "from_source_not_recorded",
+   "value": 4352,
+   "source": {
+    "file": "/home/smarton/fasth3/tt-metal/tt-project/t1909/drive1909.py",
+    "lines": "251-252",
+    "sha256": "1e02e0a42dc6fa6ef44c9af1781f5924d3ec78bdc2310524c5db740d28c6a035"
+   },
+   "note": "A text literal of the driver (also line 3), echoed in row 1 `device_params_note`. No payload size was read back from the fabric or printed in the run log."
+  },
+  "l1_small_size": {
+   "status": "present",
+   "value": "32768",
+   "source": {
+    "file": "proj1.loc.jsonl",
+    "row_index": 1,
+    "kind": "load",
+    "field": "device_params.l1_small_size"
+   },
+   "note": "requested value; no read-back and no log line"
+  },
+  "trace_region_size": {
+   "status": "present",
+   "value": "671088640",
+   "source": {
+    "file": "proj1.loc.jsonl",
+    "row_index": 1,
+    "kind": "load",
+    "field": "device_params.trace_region_size"
+   },
+   "also": [
+    {
+     "file": "run-1797279356.log",
+     "lines": [
+      {
+       "line": 37,
+       "text": "2026-12-14 20:16:04.193 | INFO     | conftest:mesh_device:640 - Keeping trace_region_size=671088640 from device_params (already set)"
+      }
+     ]
+    }
+   ]
+  },
+  "device_count": {
+   "status": "present",
+   "value": 32,
+   "source": {
+    "file": "run-1797279356.log",
+    "lines": [
+     {
+      "line": 119,
+      "text": "2026-12-14 20:16:05.623 | info     |           Metal | Fabric initialized on 32 devices (fabric_firmware_initializer.cpp:614)"
+     },
+     {
+      "line": 121,
+      "text": "2026-12-14 20:16:09.507 | DEBUG    | conftest:mesh_device:670 - multidevice with 32 devices is created"
+     }
+    ]
+   },
+   "note": "mesh 4x8 in row 1"
+  },
+  "device_ids": {
+   "status": "present",
+   "value": {
+    "local_chip_ids": [
+     0,
+     1,
+     2,
+     3,
+     4,
+     5,
+     6,
+     7,
+     8,
+     9,
+     10,
+     11,
+     12,
+     13,
+     14,
+     15,
+     16,
+     17,
+     18,
+     19,
+     20,
+     21,
+     22,
+     23,
+     24,
+     25,
+     26,
+     27,
+     28,
+     29,
+     30,
+     31
+    ],
+    "pcie_ids_as_printed": [
+     0,
+     1,
+     2,
+     3,
+     4,
+     5,
+     6,
+     7,
+     8,
+     9,
+     10,
+     11,
+     12,
+     13,
+     14,
+     15,
+     24,
+     25,
+     26,
+     27,
+     28,
+     29,
+     30,
+     31,
+     16,
+     17,
+     18,
+     19,
+     20,
+     21,
+     22,
+     23
+    ],
+    "remote_chip_ids": []
+   },
+   "source": {
+    "file": "run-1797279356.log",
+    "lines": [
+     {
+      "line": 24,
+      "text": "2026-12-14 20:16:01.911 | info     |             UMD | Opening local chip ids/PCIe ids: {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31}/[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 24, 25, 26, 27, 28, 29, 30, 31, 16, 17, 18, 19, 20, 21, 22, 23] and remote chip ids {} (cluster.cpp:188)"
+     }
+    ]
+   },
+   "note": "the two lists as the log line prints them; the line does not say which chip id pairs with which PCIe id"
+  },
+  "boards": {
+   "status": "present",
+   "value": [
+    "2026-12-14 20:16:01.907 | warning  |             UMD | Board 0x47331831011 has 16 chips, but expected 32 chips for board type ubb_blackhole. (cluster_descriptor.cpp:1413)",
+    "2026-12-14 20:16:01.907 | warning  |             UMD | Board 0x47431831011 has 16 chips, but expected 32 chips for board type ubb_blackhole. (cluster_descriptor.cpp:1413)"
+   ],
+   "source": {
+    "file": "run-1797279356.log",
+    "lines": [
+     22,
+     23
+    ]
+   }
+  },
+  "mesh_coordinate_to_chip_map": {
+   "status": "absent",
+   "why": "not recorded by the driver; the run log prints no mesh-coordinate to chip mapping"
+  },
+  "device_mask_TT_VISIBLE_DEVICES": {
+   "status": "present",
+   "value": "not set",
+   "source": {
+    "file": "broker log",
+    "line": 21,
+    "text": "[20:15:56] [stdout] device mask from the broker: not set"
+   },
+   "note": "printed by box/flash1909.sh lines 45-52; not in any row"
+  },
+  "aiclk": {
+   "status": "present",
+   "value": "32 chips at 800 before and after the run",
+   "source": {
+    "file": "broker log",
+    "lines": [
+     22,
+     122
+    ],
+    "text": [
+     "[20:15:57] [stdout] flash1909 proj1 starts 2026-12-14T20:15:56Z: load1 24.57, aiclk (count value)  32 800 , 555 s",
+     "[20:17:17] [stdout] flash1909 proj1: pytest rc 0 after 80 s; load1 29.13, aiclk (count value)  32 800 "
+    ]
+   }
+  },
+  "arch_firmware_kmd": {
+   "status": "present",
+   "value": {
+    "arch": "blackhole",
+    "firmware_bundle": "19.17.1",
+    "kmd": "2.11.0"
+   },
+   "source": {
+    "file": "run-1797279356.log",
+    "lines": [
+     {
+      "line": 18,
+      "text": "2026-12-14 20:16:01.792 | info     |             UMD | Creating TopologyDiscovery for architecture: blackhole (topology_discovery.cpp:145)"
+     },
+     {
+      "line": 20,
+      "text": "2026-12-14 20:16:01.888 | info     |             UMD | Established firmware bundle version: 19.17.1 (topology_discovery.cpp:686)"
+     },
+     {
+      "line": 26,
+      "text": "2026-12-14 20:16:01.926 | info     |             UMD | KMD version: 2.11.0 (cluster.cpp:165)"
+     }
+    ]
+   }
+  },
+  "core_grid": {
+   "status": "present",
+   "value": [
+    12,
+    10
+   ],
+   "source": {
+    "file": "proj1.loc.jsonl",
+    "row_index": 1,
+    "kind": "load",
+    "field": "core_grid"
+   },
+   "note": "mesh_device.compute_with_storage_grid_size()"
+  },
+  "F_time_shard": {
+   "status": "present",
+   "value": {
+    "t_factor": 1,
+    "audio_t_shard": false,
+    "MINIMAX_H3_AUDIO_T_SHARD": "0"
+   },
+   "source": [
+    {
+     "file": "proj1.loc.jsonl",
+     "row_index": 1,
+     "kind": "load",
+     "field": "t_factor, audio_t_shard"
+    },
+    {
+     "file": "proj1.loc.jsonl",
+     "row_index": 0,
+     "kind": "prov",
+     "field": "env.MINIMAX_H3_AUDIO_T_SHARD"
+    }
+   ],
+   "also": [
+    {
+     "file": "run-1797279356.log",
+     "lines": [
+      {
+       "line": 163,
+       "text": "2026-12-14 20:16:10.249 | INFO     | models.tt_dit.pipelines.minimax_h3.pipeline_minimax_h3:_host_log:1612 - building the audio encoder (ref2va reference soundtracks, t_factor=1)"
+      }
+     ]
+    }
+   ],
+   "note": "t_factor is the encoder's parallel_config factor (1 when none); the driver asserts factor == 1 (line 258)"
+  },
+  "env_recorded": {
+   "status": "present",
+   "value": {
+    "TT_METAL_HOME": "/mnt/raid/smarton/fasth3-d30u08/build-a29b7b89691c",
+    "TT_METAL_KERNEL_PATH": "/mnt/raid/smarton/fasth3-d30u08/tree-bd1364aa100a",
+    "PYTHONPATH": "/mnt/raid/smarton/fasth3-d30u08/tree-bd1364aa100a:/mnt/raid/smarton/fasth3-d30u08/build-a29b7b89691c/ttnn:/mnt/raid/smarton/fasth3-d30u08/build-a29b7b89691c/tools",
+    "LD_LIBRARY_PATH": "/mnt/raid/smarton/fasth3-d30u08/build-a29b7b89691c/build_Release/lib",
+    "TT_METAL_CACHE": "/mnt/raid/smarton/fasth3-d30u08/cache/jit",
+    "TT_DIT_CACHE_DIR": "/mnt/raid/smarton/fasth3-d30u08/cache/dit",
+    "MINIMAX_H3_MODEL_PATH": "/mnt/raid/smarton/fasth3-d30u08/models/minimax-h3",
+    "MINIMAX_H3_AUDIO_T_SHARD": "0",
+    "MINIMAX_H3_FLASH_PATH": "/mnt/raid/smarton/fasth3-t1793/flash",
+    "MINIMAX_H3_DYNAMIC_LENGTH": "0",
+    "T1909_SUMS": "/mnt/raid/smarton/fasth3-d30u08/t1909/tree-bd1364aa100a.sha256"
+   },
+   "source": {
+    "file": "proj1.loc.jsonl",
+    "row_index": 0,
+    "kind": "prov",
+    "field": "env"
+   },
+   "note": "the 11 variables the driver records, read from the process before the device opens"
+  },
+  "env_checked_not_recorded": {
+   "status": "from_source_not_recorded",
+   "value": {
+    "MINIMAX_H3_LOWRES_STEPS": "0",
+    "H3_SOL_ATTN": "0"
+   },
+   "source": {
+    "file": "/home/smarton/fasth3/tt-metal/tt-project/t1909/drive1909.py",
+    "lines": "31-34",
+    "sha256": "1e02e0a42dc6fa6ef44c9af1781f5924d3ec78bdc2310524c5db740d28c6a035"
+   },
+   "note": "the driver raises before the device opens unless these (and MINIMAX_H3_AUDIO_T_SHARD=0) hold; the job ran, but no row holds the two values"
+  },
+  "env_set_by_job_script_not_recorded": {
+   "status": "from_source_not_recorded",
+   "value": {
+    "LANG": "C.UTF-8",
+    "PYTHONDONTWRITEBYTECODE": "1",
+    "HF_HUB_OFFLINE": "1",
+    "LTX_TRACED": "1",
+    "MINIMAX_H3_WARMUP_SKIP_DECODE_WARM": "1",
+    "MINIMAX_H3_LOWRES_STEPS": "0",
+    "H3_SOL_ATTN": "0",
+    "T1809_CELL": "voice",
+    "T1809_MODE": "ref",
+    "T1809_FORWARDS": "6",
+    "T1809_OVR": "",
+    "T1809_CMP": ""
+   },
+   "source": {
+    "file": "/home/smarton/fasth3/tt-metal/tt-project/t1909/box/flash1909.sh",
+    "lines": "66-74",
+    "sha256": "836293e37b294df7221be70d52b9fc209db6d7dc55a50d6a77e13f43a2fbe642",
+    "same_sha256_in": "job317-manifests/flash1909.sha256"
+   },
+   "note": "the script starts pytest under `env -i` with a fixed list; PATH, HOME, TMPDIR and the T1809_/T1909_ paths are in the same lines. No row holds the full environment."
+  },
+  "full_process_environment": {
+   "status": "absent",
+   "why": "not recorded by the driver (only the 11 variables of env_recorded)"
+  },
+  "pipeline_and_encoder": {
+   "status": "present",
+   "value": {
+    "pipeline": "MiniMaxH3FlashPipeline",
+    "split_mode": "weight",
+    "stereo_split_axis": 0,
+    "distributed_env": false,
+    "pad_samples": 483200,
+    "encoder_is_hashed_module": true
+   },
+   "source": {
+    "file": "proj1.loc.jsonl",
+    "row_index": 1,
+    "kind": "load",
+    "field": "pipeline, split_mode, stereo_split_axis, distributed_env, pad_samples, encoder_is_hashed_module"
+   }
+  },
+  "pipeline_build_arguments": {
+   "status": "from_source_not_recorded",
+   "value": {
+    "task": "ref2va",
+    "dit_fsdp": false,
+    "vae_output_type": "yuv420",
+    "warmup": false,
+    "weights_dir": "text_encoder, vae, audio_vae"
+   },
+   "source": {
+    "file": "/home/smarton/fasth3/tt-metal/tt-project/t1909/drive1909.py",
+    "lines": "234-236",
+    "sha256": "1e02e0a42dc6fa6ef44c9af1781f5924d3ec78bdc2310524c5db740d28c6a035"
+   },
+   "also": [
+    {
+     "file": "run-1797279356.log",
+     "lines": [
+      {
+       "line": 122,
+       "text": "2026-12-14 20:16:09.539 | INFO     | models.tt_dit.pipelines.minimax_h3.pipeline_minimax_h3:_host_log:1612 - denoise path: bucketed (from MINIMAX_H3_DYNAMIC_LENGTH); dit_fsdp: off (kwarg)"
+      }
+     ]
+    }
+   ]
+  },
+  "ttnn_CONFIG_at_import": {
+   "status": "present",
+   "value": "Config{cache_path=/mnt/raid/smarton/fasth3-d30u08/t1909/home/.cache/ttnn,model_cache_path=/mnt/raid/smarton/fasth3-d30u08/t1909/home/.cache/ttnn/models,tmp_dir=/tmp/ttnn,enable_model_cache=false,enable_fast_runtime_mode=true,validate_program_args=false,throw_exception_on_fallback=false,enable_logging=false,enable_graph_report=false,enable_graph_python_stack_traces=false,enable_detailed_buffer_report=false,enable_detailed_tensor_report=false,enable_comparison_mode=false,comparison_mode_should_raise_exception=false,comparison_mode_pcc=0.9999,root_report_path=generated/ttnn/reports,report_name=std::nullopt,strict_ccl_topology=false,verify_replicated_shards_on_dump=true,matmul_model_config=false",
+   "source": {
+    "file": "run-1797279356.log",
+    "lines": [
+     1,
+     2
+    ]
+   }
+  },
+  "program_cache_entries": {
+   "status": "present",
+   "value": {
+    "after_load": 20,
+    "at_end": 599
+   },
+   "source": [
+    {
+     "file": "proj1.loc.jsonl",
+     "row_index": 1,
+     "kind": "load",
+     "field": "programs"
+    },
+    {
+     "file": "proj1.loc.jsonl",
+     "row_index": 77,
+     "kind": "prov_end",
+     "field": "programs"
+    }
+   ]
+  },
+  "pytest_argv_and_versions": {
+   "status": "present",
+   "value": {
+    "argv": [
+     "/mnt/raid/smarton/fasth3-d30u08/venv/lib/python3.10/site-packages/pytest/__main__.py",
+     "-c",
+     "/mnt/raid/smarton/fasth3-d30u08/tree-bd1364aa100a/pytest.ini",
+     "--rootdir=/mnt/raid/smarton/fasth3-d30u08/tree-bd1364aa100a",
+     "-p",
+     "conftest",
+     "-sv",
+     "-p",
+     "no:cacheprovider",
+     "/mnt/raid/smarton/fasth3-d30u08/t1909/bin/drive1909.py",
+     "-k",
+     "test_t1909proj",
+     "--timeout=550"
+    ],
+    "versions": {
+     "torch": "2.11.0+cpu",
+     "numpy": "1.26.4",
+     "safetensors": "0.8.0",
+     "pytest": "9.0.3"
+    },
+    "interpreter": "/usr/bin/python3.10 3.10.12"
+   },
+   "source": {
+    "file": "proj1.loc.jsonl",
+    "row_index": 0,
+    "kind": "prov",
+    "field": "argv, versions, interpreter"
+   }
+  },
+  "mesh_fixture_code": {
+   "status": "present",
+   "value": "conftest.py of the tree, sha256 4ff0c349cf71ce5429139cf8e328a34d295adb806987fbae84f6658f00832e07",
+   "source": {
+    "file": "job317-loaded-modules.txt",
+    "line": "\u2026/tree-bd1364aa100a/conftest.py"
+   },
+   "note": "not in the tree manifest; the log lines 37 and 121 are this fixture's"
+  },
+  "num_command_queues_dispatch_core_config_worker_l1_size": {
+   "status": "absent",
+   "why": "not recorded by the driver; not in the run log"
+  }
+ },
+ "effective_compute": {
+  "how_captured": {
+   "status": "from_source_not_recorded",
+   "value": "During pre_block.proj's forward the driver swaps ttnn.linear and ttnn.experimental.minimal_matmul for wrappers that record: which of the two was called, the input tensor's padded and logical shape and dtype, the `config` or `program_config` keyword passed to the op, and the change of the device's program-cache entry count around the call. These are the call's arguments, not a read-back of the program the device built.",
+   "source": {
+    "file": "/home/smarton/fasth3/tt-metal/tt-project/t1909/drive1909.py",
+    "lines": "264-293",
+    "sha256": "1e02e0a42dc6fa6ef44c9af1781f5924d3ec78bdc2310524c5db740d28c6a035"
+   }
+  },
+  "committed_config": {
+   "status": "present",
+   "value": {
+    "type": "MinimalMatmulConfig",
+    "M_block_size": 8,
+    "K_block_size": 8,
+    "N_block_size": 2,
+    "subblock_h": 2,
+    "subblock_w": 2,
+    "grid": [
+     11,
+     10
+    ],
+    "repr": "MinimalMatmulConfig(M_block_size=8,K_block_size=8,N_block_size=2,subblock_h=2,subblock_w=2,compute_with_storage_grid_size=11-10)"
+   },
+   "source": {
+    "file": "proj1.loc.jsonl",
+    "row_index": 1,
+    "kind": "load",
+    "field": "committed_config"
+   },
+   "note": "block.proj_matmul_config as built; 'after' runs pass it, 'before' runs set it to None (driver lines 343-345)"
+  },
+  "proj_op_per_run": {
+   "status": "present",
+   "value": [
+    {
+     "row_index": 3,
+     "case": "randn60800",
+     "run": "A_before",
+     "arm": "fixed shape",
+     "when": "before",
+     "op": "minimal_matmul",
+     "config": "config_1",
+     "input_dtype": "FLOAT32",
+     "padded_in": [
+      1,
+      608,
+      2048
+     ],
+     "logical_in": [
+      1,
+      604,
+      2048
+     ],
+     "new_programs_at_op": 1,
+     "new_programs_in_encode": 106,
+     "ops_recorded_in_run": 1
+    },
+    {
+     "row_index": 4,
+     "case": "randn60800",
+     "run": "B_before",
+     "arm": "own length",
+     "when": "before",
+     "op": "linear",
+     "config": "config_2",
+     "input_dtype": "FLOAT32",
+     "padded_in": [
+      1,
+      96,
+      2048
+     ],
+     "logical_in": [
+      1,
+      76,
+      2048
+     ],
+     "new_programs_at_op": 1,
+     "new_programs_in_encode": 97,
+     "ops_recorded_in_run": 1
+    },
+    {
+     "row_index": 5,
+     "case": "randn60800",
+     "run": "A_after",
+     "arm": "fixed shape",
+     "when": "after",
+     "op": "minimal_matmul",
+     "config": "config_1",
+     "input_dtype": "FLOAT32",
+     "padded_in": [
+      1,
+      608,
+      2048
+     ],
+     "logical_in": [
+      1,
+      604,
+      2048
+     ],
+     "new_programs_at_op": 0,
+     "new_programs_in_encode": 0,
+     "ops_recorded_in_run": 1
+    },
+    {
+     "row_index": 6,
+     "case": "randn60800",
+     "run": "B_after",
+     "arm": "own length",
+     "when": "after",
+     "op": "minimal_matmul",
+     "config": "config_1",
+     "input_dtype": "FLOAT32",
+     "padded_in": [
+      1,
+      96,
+      2048
+     ],
+     "logical_in": [
+      1,
+      76,
+      2048
+     ],
+     "new_programs_at_op": 0,
+     "new_programs_in_encode": 0,
+     "ops_recorded_in_run": 1
+    },
+    {
+     "row_index": 18,
+     "case": "randn60801",
+     "run": "A_before",
+     "arm": "fixed shape",
+     "when": "before",
+     "op": "minimal_matmul",
+     "config": "config_1",
+     "input_dtype": "FLOAT32",
+     "padded_in": [
+      1,
+      608,
+      2048
+     ],
+     "logical_in": [
+      1,
+      604,
+      2048
+     ],
+     "new_programs_at_op": 0,
+     "new_programs_in_encode": 0,
+     "ops_recorded_in_run": 1
+    },
+    {
+     "row_index": 19,
+     "case": "randn60801",
+     "run": "B_before",
+     "arm": "own length",
+     "when": "before",
+     "op": "linear",
+     "config": "config_2",
+     "input_dtype": "FLOAT32",
+     "padded_in": [
+      1,
+      96,
+      2048
+     ],
+     "logical_in": [
+      1,
+      77,
+      2048
+     ],
+     "new_programs_at_op": 1,
+     "new_programs_in_encode": 94,
+     "ops_recorded_in_run": 1
+    },
+    {
+     "row_index": 20,
+     "case": "randn60801",
+     "run": "A_after",
+     "arm": "fixed shape",
+     "when": "after",
+     "op": "minimal_matmul",
+     "config": "config_1",
+     "input_dtype": "FLOAT32",
+     "padded_in": [
+      1,
+      608,
+      2048
+     ],
+     "logical_in": [
+      1,
+      604,
+      2048
+     ],
+     "new_programs_at_op": 0,
+     "new_programs_in_encode": 0,
+     "ops_recorded_in_run": 1
+    },
+    {
+     "row_index": 21,
+     "case": "randn60801",
+     "run": "B_after",
+     "arm": "own length",
+     "when": "after",
+     "op": "minimal_matmul",
+     "config": "config_1",
+     "input_dtype": "FLOAT32",
+     "padded_in": [
+      1,
+      96,
+      2048
+     ],
+     "logical_in": [
+      1,
+      77,
+      2048
+     ],
+     "new_programs_at_op": 0,
+     "new_programs_in_encode": 0,
+     "ops_recorded_in_run": 1
+    },
+    {
+     "row_index": 33,
+     "case": "randn800",
+     "run": "A_before",
+     "arm": "fixed shape",
+     "when": "before",
+     "op": "minimal_matmul",
+     "config": "config_1",
+     "input_dtype": "FLOAT32",
+     "padded_in": [
+      1,
+      608,
+      2048
+     ],
+     "logical_in": [
+      1,
+      604,
+      2048
+     ],
+     "new_programs_at_op": 0,
+     "new_programs_in_encode": 0,
+     "ops_recorded_in_run": 1
+    },
+    {
+     "row_index": 34,
+     "case": "randn800",
+     "run": "B_before",
+     "arm": "own length",
+     "when": "before",
+     "op": "linear",
+     "config": "config_3",
+     "input_dtype": "FLOAT32",
+     "padded_in": [
+      1,
+      32,
+      2048
+     ],
+     "logical_in": [
+      1,
+      1,
+      2048
+     ],
+     "new_programs_at_op": 1,
+     "new_programs_in_encode": 95,
+     "ops_recorded_in_run": 1
+    },
+    {
+     "row_index": 35,
+     "case": "randn800",
+     "run": "A_after",
+     "arm": "fixed shape",
+     "when": "after",
+     "op": "minimal_matmul",
+     "config": "config_1",
+     "input_dtype": "FLOAT32",
+     "padded_in": [
+      1,
+      608,
+      2048
+     ],
+     "logical_in": [
+      1,
+      604,
+      2048
+     ],
+     "new_programs_at_op": 0,
+     "new_programs_in_encode": 0,
+     "ops_recorded_in_run": 1
+    },
+    {
+     "row_index": 36,
+     "case": "randn800",
+     "run": "B_after",
+     "arm": "own length",
+     "when": "after",
+     "op": "minimal_matmul",
+     "config": "config_1",
+     "input_dtype": "FLOAT32",
+     "padded_in": [
+      1,
+      32,
+      2048
+     ],
+     "logical_in": [
+      1,
+      1,
+      2048
+     ],
+     "new_programs_at_op": 1,
+     "new_programs_in_encode": 1,
+     "ops_recorded_in_run": 1
+    },
+    {
+     "row_index": 48,
+     "case": "voice.wav",
+     "run": "A_before",
+     "arm": "fixed shape",
+     "when": "before",
+     "op": "minimal_matmul",
+     "config": "config_1",
+     "input_dtype": "FLOAT32",
+     "padded_in": [
+      1,
+      608,
+      2048
+     ],
+     "logical_in": [
+      1,
+      604,
+      2048
+     ],
+     "new_programs_at_op": 0,
+     "new_programs_in_encode": 0,
+     "ops_recorded_in_run": 1
+    },
+    {
+     "row_index": 49,
+     "case": "voice.wav",
+     "run": "B_before",
+     "arm": "own length",
+     "when": "before",
+     "op": "minimal_matmul",
+     "config": "config_1",
+     "input_dtype": "FLOAT32",
+     "padded_in": [
+      1,
+      256,
+      2048
+     ],
+     "logical_in": [
+      1,
+      255,
+      2048
+     ],
+     "new_programs_at_op": 0,
+     "new_programs_in_encode": 92,
+     "ops_recorded_in_run": 1
+    },
+    {
+     "row_index": 50,
+     "case": "voice.wav",
+     "run": "A_after",
+     "arm": "fixed shape",
+     "when": "after",
+     "op": "minimal_matmul",
+     "config": "config_1",
+     "input_dtype": "FLOAT32",
+     "padded_in": [
+      1,
+      608,
+      2048
+     ],
+     "logical_in": [
+      1,
+      604,
+      2048
+     ],
+     "new_programs_at_op": 0,
+     "new_programs_in_encode": 0,
+     "ops_recorded_in_run": 1
+    },
+    {
+     "row_index": 51,
+     "case": "voice.wav",
+     "run": "B_after",
+     "arm": "own length",
+     "when": "after",
+     "op": "minimal_matmul",
+     "config": "config_1",
+     "input_dtype": "FLOAT32",
+     "padded_in": [
+      1,
+      256,
+      2048
+     ],
+     "logical_in": [
+      1,
+      255,
+      2048
+     ],
+     "new_programs_at_op": 0,
+     "new_programs_in_encode": 0,
+     "ops_recorded_in_run": 1
+    },
+    {
+     "row_index": 63,
+     "case": "randn60000",
+     "run": "A_before",
+     "arm": "fixed shape",
+     "when": "before",
+     "op": "minimal_matmul",
+     "config": "config_1",
+     "input_dtype": "FLOAT32",
+     "padded_in": [
+      1,
+      608,
+      2048
+     ],
+     "logical_in": [
+      1,
+      604,
+      2048
+     ],
+     "new_programs_at_op": 0,
+     "new_programs_in_encode": 0,
+     "ops_recorded_in_run": 1
+    },
+    {
+     "row_index": 64,
+     "case": "randn60000",
+     "run": "B_before",
+     "arm": "own length",
+     "when": "before",
+     "op": "linear",
+     "config": "config_2",
+     "input_dtype": "FLOAT32",
+     "padded_in": [
+      1,
+      96,
+      2048
+     ],
+     "logical_in": [
+      1,
+      75,
+      2048
+     ],
+     "new_programs_at_op": 1,
+     "new_programs_in_encode": 94,
+     "ops_recorded_in_run": 1
+    },
+    {
+     "row_index": 65,
+     "case": "randn60000",
+     "run": "A_after",
+     "arm": "fixed shape",
+     "when": "after",
+     "op": "minimal_matmul",
+     "config": "config_1",
+     "input_dtype": "FLOAT32",
+     "padded_in": [
+      1,
+      608,
+      2048
+     ],
+     "logical_in": [
+      1,
+      604,
+      2048
+     ],
+     "new_programs_at_op": 0,
+     "new_programs_in_encode": 0,
+     "ops_recorded_in_run": 1
+    },
+    {
+     "row_index": 66,
+     "case": "randn60000",
+     "run": "B_after",
+     "arm": "own length",
+     "when": "after",
+     "op": "minimal_matmul",
+     "config": "config_1",
+     "input_dtype": "FLOAT32",
+     "padded_in": [
+      1,
+      96,
+      2048
+     ],
+     "logical_in": [
+      1,
+      75,
+      2048
+     ],
+     "new_programs_at_op": 0,
+     "new_programs_in_encode": 0,
+     "ops_recorded_in_run": 1
+    }
+   ],
+   "source": {
+    "file": "proj1.loc.jsonl",
+    "kind": "run",
+    "field": "proj_ops, new_programs",
+    "row_index": "per entry"
+   },
+   "note": "20 runs = 5 cases x (A_before, B_before, A_after, B_after), in run order; one op call recorded per run"
+  },
+  "configs_seen": {
+   "status": "present",
+   "value": {
+    "config_1": {
+     "K_block_size": 8,
+     "M_block_size": 8,
+     "N_block_size": 2,
+     "grid": [
+      11,
+      10
+     ],
+     "repr": "MinimalMatmulConfig(M_block_size=8,K_block_size=8,N_block_size=2,subblock_h=2,subblock_w=2,compute_with_storage_grid_size=11-10)",
+     "subblock_h": 2,
+     "subblock_w": 2,
+     "type": "MinimalMatmulConfig",
+     "repr_cut_at_300_chars_by_driver": false
+    },
+    "config_2": {
+     "fuse_batch": 1,
+     "grid": [
+      11,
+      10
+     ],
+     "in0_block_w": 16,
+     "mcast_in0": 1,
+     "out_block_h": 3,
+     "out_block_w": 1,
+     "out_subblock_h": 1,
+     "out_subblock_w": 1,
+     "per_core_M": 3,
+     "per_core_N": 1,
+     "repr": "MatmulMultiCoreReuseMultiCast1DProgramConfig(compute_with_storage_grid_size=11-10,in0_block_w=16,out_subblock_h=1,out_subblock_w=1,out_block_h=3,out_block_w=1,per_core_M=3,per_core_N=1,fuse_batch=1,fused_activation=std::nullopt,mcast_in0=1,gather_in0=0,hop_cores={},num_global_cb_receivers=1,untilize",
+     "type": "MatmulMultiCoreReuseMultiCast1DProgramConfig",
+     "repr_cut_at_300_chars_by_driver": true
+    },
+    "config_3": {
+     "fuse_batch": 1,
+     "grid": [
+      11,
+      10
+     ],
+     "in0_block_w": 16,
+     "mcast_in0": 1,
+     "out_block_h": 1,
+     "out_block_w": 1,
+     "out_subblock_h": 1,
+     "out_subblock_w": 1,
+     "per_core_M": 1,
+     "per_core_N": 1,
+     "repr": "MatmulMultiCoreReuseMultiCast1DProgramConfig(compute_with_storage_grid_size=11-10,in0_block_w=16,out_subblock_h=1,out_subblock_w=1,out_block_h=1,out_block_w=1,per_core_M=1,per_core_N=1,fuse_batch=1,fused_activation=std::nullopt,mcast_in0=1,gather_in0=0,hop_cores={},num_global_cb_receivers=1,untilize",
+     "type": "MatmulMultiCoreReuseMultiCast1DProgramConfig",
+     "repr_cut_at_300_chars_by_driver": true
+    }
+   },
+   "source": {
+    "file": "proj1.loc.jsonl",
+    "kind": "run",
+    "field": "proj_ops[].config"
+   },
+   "note": "`repr` is the op config's own repr, cut at 300 characters by the driver (line 220): the 1D program config's fields after 'untilize' are not recorded"
+  },
+  "input_dtype_at_proj": {
+   "status": "present",
+   "value": "FLOAT32 in all 20 runs",
+   "source": {
+    "file": "proj1.loc.jsonl",
+    "kind": "run",
+    "field": "proj_ops[].dtype"
+   }
+  },
+  "encoder_dtype": {
+   "status": "present",
+   "value": "DataType.FLOAT32",
+   "source": {
+    "file": "proj1.loc.jsonl",
+    "row_index": 1,
+    "kind": "load",
+    "field": "dtype"
+   },
+   "note": "getattr(enc, 'dtype')"
+  },
+  "matmul_blocking_log_lines": {
+   "status": "present",
+   "value": [
+    "2026-12-14 20:16:43.726 | WARNING  | models.tt_dit.utils.matmul:log_warning:50 - No known best blocking for (M, K, N) = (608, 2048, 32) on 11x10 core grid; using default 8x8x2",
+    "2026-12-14 20:16:45.345 | INFO     | models.tt_dit.utils.matmul:log_info:55 - 1D matmul: no swept config for (M, K, N) = (96, 2048, 32) on 11x10 grid; using default blocking",
+    "2026-12-14 20:16:51.121 | INFO     | models.tt_dit.utils.matmul:log_info:55 - 1D matmul: no swept config for (M, K, N) = (32, 2048, 32) on 11x10 grid; using default blocking",
+    "2026-12-14 20:16:55.546 | WARNING  | models.tt_dit.utils.matmul:log_warning:50 - No known best blocking for (M, K, N) = (256, 2048, 32) on 11x10 core grid; using default 8x8x2"
+   ],
+   "source": {
+    "file": "run-1797279356.log",
+    "lines": [
+     184,
+     190,
+     225,
+     268
+    ]
+   },
+   "note": "lines of models.tt_dit.utils.matmul with (M, K, N) = (padded rows, 2048, 32); the log does not name the layer that asked"
+  },
+  "program_identity": {
+   "status": "absent",
+   "why": "no program hash or kernel name was read; only the count of new program-cache entries around the op (proj_op_per_run) and for the whole encode",
+   "nearest": [
+    "Building ncrisc, compile step: \u2026 /mnt/raid/smarton/fasth3-d30u08/build-a29b7b89691c/ttnn/cpp/ttnn/operations/experimental/minimal_matmul/device/kernels/dm_in0_sender_metal2.cpp: In function 'void kernel_main()':",
+    "2026-12-14 20:17:02.856 | info     |    BuildKernels | JIT cache stats: 2185/2192 hits (99.7%) [2185 cached, 2115 build-once dedup, 0 merged artifacts, 0 merged genfiles] (build_cache_telemetry.cpp:386)"
+   ]
+  },
+  "compute_kernel_config": {
+   "status": "absent",
+   "why": "not recorded by the driver: the wrapper keeps only `config` / `program_config` (line 276). Math fidelity, math_approx_mode, fp32_dest_acc_en, packer_l1_acc, dst_full_sync_en are in no row and no log line."
+  },
+  "weight_dtype_and_bias": {
+   "status": "absent",
+   "why": "not recorded (only the weight's padded shape, see layout)",
+   "nearest": "cache subfolder name 'TP1_0_mesh4x8_fp32' in row 0 device_cache[0].source_recorded[0].file (a folder name, not a dtype record)"
+  },
+  "output_dtype_at_proj": {
+   "status": "absent",
+   "why": "not recorded on the device side; the driver converts the output to torch float32 on the host (lines 288-291) before hashing and saving"
+  },
+  "activation_and_other_op_keywords": {
+   "status": "absent",
+   "why": "not recorded: no keyword of the op call other than config / program_config"
+  },
+  "other_ops_of_the_encoder": {
+   "status": "absent",
+   "why": "not recorded: only pre_block.proj is wrapped; convolutions, norms and the later linears have no per-op record (only the encode's total new_programs)"
+  }
+ },
+ "layout": {
+  "proj_input_shapes_per_run": {
+   "status": "present",
+   "value": [
+    {
+     "row_index": 3,
+     "case": "randn60800",
+     "run": "A_before",
+     "op": "minimal_matmul",
+     "padded_in": [
+      1,
+      608,
+      2048
+     ],
+     "logical_in": [
+      1,
+      604,
+      2048
+     ]
+    },
+    {
+     "row_index": 4,
+     "case": "randn60800",
+     "run": "B_before",
+     "op": "linear",
+     "padded_in": [
+      1,
+      96,
+      2048
+     ],
+     "logical_in": [
+      1,
+      76,
+      2048
+     ]
+    },
+    {
+     "row_index": 5,
+     "case": "randn60800",
+     "run": "A_after",
+     "op": "minimal_matmul",
+     "padded_in": [
+      1,
+      608,
+      2048
+     ],
+     "logical_in": [
+      1,
+      604,
+      2048
+     ]
+    },
+    {
+     "row_index": 6,
+     "case": "randn60800",
+     "run": "B_after",
+     "op": "minimal_matmul",
+     "padded_in": [
+      1,
+      96,
+      2048
+     ],
+     "logical_in": [
+      1,
+      76,
+      2048
+     ]
+    },
+    {
+     "row_index": 18,
+     "case": "randn60801",
+     "run": "A_before",
+     "op": "minimal_matmul",
+     "padded_in": [
+      1,
+      608,
+      2048
+     ],
+     "logical_in": [
+      1,
+      604,
+      2048
+     ]
+    },
+    {
+     "row_index": 19,
+     "case": "randn60801",
+     "run": "B_before",
+     "op": "linear",
+     "padded_in": [
+      1,
+      96,
+      2048
+     ],
+     "logical_in": [
+      1,
+      77,
+      2048
+     ]
+    },
+    {
+     "row_index": 20,
+     "case": "randn60801",
+     "run": "A_after",
+     "op": "minimal_matmul",
+     "padded_in": [
+      1,
+      608,
+      2048
+     ],
+     "logical_in": [
+      1,
+      604,
+      2048
+     ]
+    },
+    {
+     "row_index": 21,
+     "case": "randn60801",
+     "run": "B_after",
+     "op": "minimal_matmul",
+     "padded_in": [
+      1,
+      96,
+      2048
+     ],
+     "logical_in": [
+      1,
+      77,
+      2048
+     ]
+    },
+    {
+     "row_index": 33,
+     "case": "randn800",
+     "run": "A_before",
+     "op": "minimal_matmul",
+     "padded_in": [
+      1,
+      608,
+      2048
+     ],
+     "logical_in": [
+      1,
+      604,
+      2048
+     ]
+    },
+    {
+     "row_index": 34,
+     "case": "randn800",
+     "run": "B_before",
+     "op": "linear",
+     "padded_in": [
+      1,
+      32,
+      2048
+     ],
+     "logical_in": [
+      1,
+      1,
+      2048
+     ]
+    },
+    {
+     "row_index": 35,
+     "case": "randn800",
+     "run": "A_after",
+     "op": "minimal_matmul",
+     "padded_in": [
+      1,
+      608,
+      2048
+     ],
+     "logical_in": [
+      1,
+      604,
+      2048
+     ]
+    },
+    {
+     "row_index": 36,
+     "case": "randn800",
+     "run": "B_after",
+     "op": "minimal_matmul",
+     "padded_in": [
+      1,
+      32,
+      2048
+     ],
+     "logical_in": [
+      1,
+      1,
+      2048
+     ]
+    },
+    {
+     "row_index": 48,
+     "case": "voice.wav",
+     "run": "A_before",
+     "op": "minimal_matmul",
+     "padded_in": [
+      1,
+      608,
+      2048
+     ],
+     "logical_in": [
+      1,
+      604,
+      2048
+     ]
+    },
+    {
+     "row_index": 49,
+     "case": "voice.wav",
+     "run": "B_before",
+     "op": "minimal_matmul",
+     "padded_in": [
+      1,
+      256,
+      2048
+     ],
+     "logical_in": [
+      1,
+      255,
+      2048
+     ]
+    },
+    {
+     "row_index": 50,
+     "case": "voice.wav",
+     "run": "A_after",
+     "op": "minimal_matmul",
+     "padded_in": [
+      1,
+      608,
+      2048
+     ],
+     "logical_in": [
+      1,
+      604,
+      2048
+     ]
+    },
+    {
+     "row_index": 51,
+     "case": "voice.wav",
+     "run": "B_after",
+     "op": "minimal_matmul",
+     "padded_in": [
+      1,
+      256,
+      2048
+     ],
+     "logical_in": [
+      1,
+      255,
+      2048
+     ]
+    },
+    {
+     "row_index": 63,
+     "case": "randn60000",
+     "run": "A_before",
+     "op": "minimal_matmul",
+     "padded_in": [
+      1,
+      608,
+      2048
+     ],
+     "logical_in": [
+      1,
+      604,
+      2048
+     ]
+    },
+    {
+     "row_index": 64,
+     "case": "randn60000",
+     "run": "B_before",
+     "op": "linear",
+     "padded_in": [
+      1,
+      96,
+      2048
+     ],
+     "logical_in": [
+      1,
+      75,
+      2048
+     ]
+    },
+    {
+     "row_index": 65,
+     "case": "randn60000",
+     "run": "A_after",
+     "op": "minimal_matmul",
+     "padded_in": [
+      1,
+      608,
+      2048
+     ],
+     "logical_in": [
+      1,
+      604,
+      2048
+     ]
+    },
+    {
+     "row_index": 66,
+     "case": "randn60000",
+     "run": "B_after",
+     "op": "minimal_matmul",
+     "padded_in": [
+      1,
+      96,
+      2048
+     ],
+     "logical_in": [
+      1,
+      75,
+      2048
+     ]
+    }
+   ],
+   "source": {
+    "file": "proj1.loc.jsonl",
+    "kind": "run",
+    "field": "proj_ops[].padded_in, logical_in"
+   },
+   "note": "tensor.padded_shape and tensor.shape of the op's input"
+  },
+  "proj_output_logical_shape_per_run": {
+   "status": "present",
+   "value": [
+    {
+     "row_index": 3,
+     "case": "randn60800",
+     "run": "A_before",
+     "proj_out": [
+      1,
+      604,
+      32
+     ],
+     "mean_shape": [
+      2,
+      32,
+      76
+     ]
+    },
+    {
+     "row_index": 4,
+     "case": "randn60800",
+     "run": "B_before",
+     "proj_out": [
+      1,
+      76,
+      32
+     ],
+     "mean_shape": [
+      2,
+      32,
+      76
+     ]
+    },
+    {
+     "row_index": 5,
+     "case": "randn60800",
+     "run": "A_after",
+     "proj_out": [
+      1,
+      604,
+      32
+     ],
+     "mean_shape": [
+      2,
+      32,
+      76
+     ]
+    },
+    {
+     "row_index": 6,
+     "case": "randn60800",
+     "run": "B_after",
+     "proj_out": [
+      1,
+      76,
+      32
+     ],
+     "mean_shape": [
+      2,
+      32,
+      76
+     ]
+    },
+    {
+     "row_index": 18,
+     "case": "randn60801",
+     "run": "A_before",
+     "proj_out": [
+      1,
+      604,
+      32
+     ],
+     "mean_shape": [
+      2,
+      32,
+      77
+     ]
+    },
+    {
+     "row_index": 19,
+     "case": "randn60801",
+     "run": "B_before",
+     "proj_out": [
+      1,
+      77,
+      32
+     ],
+     "mean_shape": [
+      2,
+      32,
+      77
+     ]
+    },
+    {
+     "row_index": 20,
+     "case": "randn60801",
+     "run": "A_after",
+     "proj_out": [
+      1,
+      604,
+      32
+     ],
+     "mean_shape": [
+      2,
+      32,
+      77
+     ]
+    },
+    {
+     "row_index": 21,
+     "case": "randn60801",
+     "run": "B_after",
+     "proj_out": [
+      1,
+      77,
+      32
+     ],
+     "mean_shape": [
+      2,
+      32,
+      77
+     ]
+    },
+    {
+     "row_index": 33,
+     "case": "randn800",
+     "run": "A_before",
+     "proj_out": [
+      1,
+      604,
+      32
+     ],
+     "mean_shape": [
+      2,
+      32,
+      1
+     ]
+    },
+    {
+     "row_index": 34,
+     "case": "randn800",
+     "run": "B_before",
+     "proj_out": [
+      1,
+      1,
+      32
+     ],
+     "mean_shape": [
+      2,
+      32,
+      1
+     ]
+    },
+    {
+     "row_index": 35,
+     "case": "randn800",
+     "run": "A_after",
+     "proj_out": [
+      1,
+      604,
+      32
+     ],
+     "mean_shape": [
+      2,
+      32,
+      1
+     ]
+    },
+    {
+     "row_index": 36,
+     "case": "randn800",
+     "run": "B_after",
+     "proj_out": [
+      1,
+      1,
+      32
+     ],
+     "mean_shape": [
+      2,
+      32,
+      1
+     ]
+    },
+    {
+     "row_index": 48,
+     "case": "voice.wav",
+     "run": "A_before",
+     "proj_out": [
+      1,
+      604,
+      32
+     ],
+     "mean_shape": [
+      2,
+      32,
+      255
+     ]
+    },
+    {
+     "row_index": 49,
+     "case": "voice.wav",
+     "run": "B_before",
+     "proj_out": [
+      1,
+      255,
+      32
+     ],
+     "mean_shape": [
+      2,
+      32,
+      255
+     ]
+    },
+    {
+     "row_index": 50,
+     "case": "voice.wav",
+     "run": "A_after",
+     "proj_out": [
+      1,
+      604,
+      32
+     ],
+     "mean_shape": [
+      2,
+      32,
+      255
+     ]
+    },
+    {
+     "row_index": 51,
+     "case": "voice.wav",
+     "run": "B_after",
+     "proj_out": [
+      1,
+      255,
+      32
+     ],
+     "mean_shape": [
+      2,
+      32,
+      255
+     ]
+    },
+    {
+     "row_index": 63,
+     "case": "randn60000",
+     "run": "A_before",
+     "proj_out": [
+      1,
+      604,
+      32
+     ],
+     "mean_shape": [
+      2,
+      32,
+      75
+     ]
+    },
+    {
+     "row_index": 64,
+     "case": "randn60000",
+     "run": "B_before",
+     "proj_out": [
+      1,
+      75,
+      32
+     ],
+     "mean_shape": [
+      2,
+      32,
+      75
+     ]
+    },
+    {
+     "row_index": 65,
+     "case": "randn60000",
+     "run": "A_after",
+     "proj_out": [
+      1,
+      604,
+      32
+     ],
+     "mean_shape": [
+      2,
+      32,
+      75
+     ]
+    },
+    {
+     "row_index": 66,
+     "case": "randn60000",
+     "run": "B_after",
+     "proj_out": [
+      1,
+      75,
+      32
+     ],
+     "mean_shape": [
+      2,
+      32,
+      75
+     ]
+    }
+   ],
+   "source": {
+    "file": "proj1.loc.jsonl",
+    "kind": "run",
+    "field": "proj_out, mean_shape"
+   },
+   "note": "proj_out is res.shape of the op's result; mean_shape is the returned posterior mean on the host"
+  },
+  "proj_output_padded_shape": {
+   "status": "absent",
+   "why": "not recorded by the driver"
+  },
+  "proj_weight_padded_shape": {
+   "status": "present",
+   "value": [
+    2048,
+    32
+   ],
+   "source": {
+    "file": "proj1.loc.jsonl",
+    "row_index": 1,
+    "kind": "load",
+    "field": "proj_weight_padded"
+   }
+  },
+  "proj_weight_logical_shape": {
+   "status": "absent",
+   "why": "not recorded by the driver"
+  },
+  "input_shapes": {
+   "status": "present",
+   "value": [
+    {
+     "row_index": 2,
+     "case": "randn60800",
+     "samples": 60800,
+     "x_shape": [
+      2,
+      1,
+      60800
+     ],
+     "own_hops": 76
+    },
+    {
+     "row_index": 17,
+     "case": "randn60801",
+     "samples": 60801,
+     "x_shape": [
+      2,
+      1,
+      61600
+     ],
+     "own_hops": 77
+    },
+    {
+     "row_index": 32,
+     "case": "randn800",
+     "samples": 800,
+     "x_shape": [
+      2,
+      1,
+      800
+     ],
+     "own_hops": 1
+    },
+    {
+     "row_index": 47,
+     "case": "voice.wav",
+     "samples": 204000,
+     "x_shape": [
+      2,
+      1,
+      204000
+     ],
+     "own_hops": 255
+    },
+    {
+     "row_index": 62,
+     "case": "randn60000",
+     "samples": 60000,
+     "x_shape": [
+      2,
+      1,
+      60000
+     ],
+     "own_hops": 75
+    }
+   ],
+   "source": {
+    "file": "proj1.loc.jsonl",
+    "kind": "input",
+    "field": "samples, shape, own_hops"
+   }
+  },
+  "fixed_shape_pad": {
+   "status": "present",
+   "value": {
+    "pad_samples": 483200
+   },
+   "source": {
+    "file": "proj1.loc.jsonl",
+    "row_index": 1,
+    "kind": "load",
+    "field": "pad_samples"
+   },
+   "note": "arm A encodes with this pad, arm B with 0 (driver lines 343-345: from source)"
+  },
+  "hop_samples": {
+   "status": "absent",
+   "why": "not recorded as its own field; the driver reads it from references.MINIMAX_H3_AUDIO_HOP (line 155)"
+  },
+  "stereo_split": {
+   "status": "present",
+   "value": {
+    "stereo_split_axis": 0,
+    "split_mode": "weight",
+    "distributed_env": false,
+    "t_factor": 1
+   },
+   "source": {
+    "file": "proj1.loc.jsonl",
+    "row_index": 1,
+    "kind": "load",
+    "field": "stereo_split_axis, split_mode, distributed_env, t_factor"
+   }
+  },
+  "channel_to_device_tensor": {
+   "status": "from_source_not_recorded",
+   "value": "channel ch is read from device tensor index ch * stride, stride = mesh_device.shape[1] when stereo_split_axis == 0",
+   "source": {
+    "file": "/home/smarton/fasth3/tt-metal/tt-project/t1909/drive1909.py",
+    "lines": "243-244",
+    "sha256": "1e02e0a42dc6fa6ef44c9af1781f5924d3ec78bdc2310524c5db740d28c6a035"
+   },
+   "also": [
+    {
+     "file": "/home/smarton/fasth3/tt-metal/tt-project/t1909/drive1909.py",
+     "lines": "287-291",
+     "sha256": "1e02e0a42dc6fa6ef44c9af1781f5924d3ec78bdc2310524c5db740d28c6a035"
+    }
+   ],
+   "note": "the index itself is in no row"
+  },
+  "tensor_layout_tile_or_row_major": {
+   "status": "absent",
+   "why": "not recorded by the driver for any tensor"
+  },
+  "memory_config": {
+   "status": "absent",
+   "why": "not recorded by the driver: no memory layout (interleaved / sharded), buffer type (DRAM / L1) or shard spec for the input, weight or output"
+  },
+  "shard_spec_and_per_core_shapes": {
+   "status": "absent",
+   "why": "not recorded; the only per-core numbers are those inside the recorded op configs (effective_compute.configs_seen)"
+  },
+  "mesh_tensor_topology_of_proj_tensors": {
+   "status": "absent",
+   "why": "not recorded (how many device tensors the input and output hold, replicated or sharded)"
+  },
+  "saved_output_shapes": {
+   "status": "present",
+   "value": "see job317-isfinite.json (shape and dtype of every saved tensor)",
+   "source": {
+    "file": "job317-isfinite.json"
+   }
+  }
+ }
+}
