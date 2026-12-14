@@ -189,7 +189,7 @@ def apply_ref_fl_end_softpin(clean_latent, denoise_mask, pin_rows, conds, latent
     return soft_rows
 
 
-def apply_ref_fl_end_guide(clean_latent, denoise_mask, pin_rows, conds, latent_frames, hw, strengths):
+def apply_ref_fl_end_guide(clean_latent, denoise_mask, pin_rows, conds, latent_frames, hw, strengths, last=None):
     """Spread a ref+fl gen's last frame over the latent frames before it (task #3360).
 
     On the full schedule the last latent frame is pinned hard and the frame before it is free, so the clip
@@ -200,8 +200,13 @@ def apply_ref_fl_end_guide(clean_latent, denoise_mask, pin_rows, conds, latent_f
     1 - strength). The rows stay out of ``pin_rows``, so their AdaLN timestep is the free sigma and their
     start noise is a free frame's (the caller noises with ``guide_rows`` reset to 1). A frame already
     conditioned (an interior keyframe) is left alone. Edits ``clean_latent``/``denoise_mask`` in place and
-    returns the guide rows ``[N]`` bool, or None when there is no last-frame cond or no strength."""
-    last = latent_frames - 1
+    returns the guide rows ``[N]`` bool, or None when there is no last-frame cond or no strength.
+
+    ``last`` is the latent frame of the clip's last keyframe (default ``latent_frames - 1``). A keyframe gen
+    (task #10846) passes it: under the append-token tail pad the last keyframe sits one latent frame before the
+    padded end, in a free grid frame steered by its anchor block, so a keyframe there is a cond with no pinned
+    grid rows. The guide stops at such an interior keyframe rather than pull the frames before it."""
+    last = latent_frames - 1 if last is None else last
     lat = next((c[1] for c in conds if c[0] == last), None)
     if lat is None or not any(strengths):
         return None
@@ -211,6 +216,8 @@ def apply_ref_fl_end_guide(clean_latent, denoise_mask, pin_rows, conds, latent_f
         off = (last - k) * hw
         if last - k < 1 or strength <= 0 or bool(pin_rows[off : off + hw].any()):
             continue
+        if any(c[0] == last - k for c in conds):  # an appended interior keyframe: its grid frame is free
+            break
         clean_latent[:, off : off + hw, :] = tokens
         denoise_mask[:, off : off + hw, :] = 1.0 - strength
         guide_rows[off : off + hw] = True
@@ -473,6 +480,8 @@ class LTXDistilledPipeline(LTXPipeline):
     HAS_UPSAMPLER = True
     SUPPORTS_IMAGE_CONDITIONING = True
     DEFERS_ENCODE_TRACE = True
+    # latent frame of this gen's last keyframe when it is on the clip's last pixel frame (the keyframe end guide)
+    _kf_end_lat: int | None = None
     # a tail-padded keyframe gen returns its yuv420 frames trimmed by frame (ltx-server asks for yuv only then)
     TRIMS_YUV_TAIL_PAD = True
 
@@ -1852,10 +1861,13 @@ class LTXDistilledPipeline(LTXPipeline):
                 append_interior=append_interior,
             )
         soft_rows = None
-        if has_ref and image_conds:
+        # The keyframe end guide (LTX_KF_END_GUIDE, task #10846): a keyframe gen whose last keyframe is on the
+        # clip's last frame takes the same LTX_REF_FL_END_GUIDE, aimed at that keyframe's latent frame.
+        end_lat = latent_frames - 1 if has_ref else self._kf_end_lat
+        if image_conds and end_lat is not None:
             # Ref+fl end guide (task #3360): values-only edit of the trace-baked mask/clean/pin buffers.
             guide_raw = os.environ.get("LTX_REF_FL_END_GUIDE")
-            softpin = _ref_fl_end_softpin(guide_raw)
+            softpin = _ref_fl_end_softpin(guide_raw) if has_ref else None
             if softpin is not None:
                 soft_rows = apply_ref_fl_end_softpin(
                     i2v.clean_latent, i2v.denoise_mask, i2v.pin_rows, image_conds, latent_frames, hw, softpin
@@ -1865,10 +1877,11 @@ class LTXDistilledPipeline(LTXPipeline):
             guide = _ref_fl_end_guide_strengths(guide_raw)
             if guide:
                 i2v.guide_rows = apply_ref_fl_end_guide(
-                    i2v.clean_latent, i2v.denoise_mask, i2v.pin_rows, image_conds, latent_frames, hw, guide
+                    i2v.clean_latent, i2v.denoise_mask, i2v.pin_rows, image_conds, latent_frames, hw, guide, end_lat
                 )
                 if i2v.guide_rows is not None:
-                    logger.info(f"  ref+fl end guide: {guide} on {int(i2v.guide_rows.sum()) // hw} latent frame(s)")
+                    kind = "ref+fl" if has_ref else "keyframe"
+                    logger.info(f"  {kind} end guide: {guide} on {int(i2v.guide_rows.sum()) // hw} latent frame(s)")
         video_N_real = i2v.video_N_real_ext
         video_N = self._sp_pad_len(video_N_real)
         anchor_frames = i2v.anchor_frame_indices
@@ -2578,6 +2591,9 @@ class LTXDistilledPipeline(LTXPipeline):
                     f"append-token tail-pad: generating {num_frames}f, trimming to {num_frames_out}f "
                     f"({'keyframe-worker' if _always else 'last-frame keyframe'} → interior)"
                 )
+        _end = pixel_to_latent_frame(num_frames_out - 1, num_frames)
+        has_end_kf = bool(images) and any(pixel_to_latent_frame(im[1], num_frames) == _end for im in images)
+        self._kf_end_lat = _end if _end > 0 and has_end_kf else None
 
         # Per-stage eager override. The DiT trace-capture cost is a FIXED ~2 forwards per stage
         # (one prep_run compile/alloc forward + one record forward — see @traced_function/Tracer),
