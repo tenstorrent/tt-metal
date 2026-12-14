@@ -109,6 +109,8 @@ class Qwen3(AbstractModuleBase):
         config: Model configuration.
         track_memory: When > 0, insert memory snapshots every N layers
             (and after embedding / norm / LM-head).  Default 0 = disabled.
+            Snapshots are recorded only when ``TTML_TRACK_MEMORY=1`` is set
+            (see ``docs/MEMORY_TRACKING.md``).
     """
 
     def __init__(self, config: Qwen3Config, track_memory: int = 0) -> None:

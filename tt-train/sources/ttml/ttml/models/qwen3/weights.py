@@ -183,13 +183,13 @@ def expected_fused_load_shape(config, hf_name: str, tie_word_embeddings: bool = 
     """GLOBAL LOGICAL (un-tile-padded) shape of an HF tensor AS LOADED into the
     fused-KV ttml Qwen3 model, or ``None`` if unknown.
 
-    Shared by every HF -> ttml Qwen3 loader (single-device, FSDP, TP, and resume)
-    so they all verify the checkpoint against the same config-derived shape before
-    tile-padding. The HF ``k_proj`` key is the fused-KV mapping key, so it returns
+    ``load_weights_from_hf`` checks the checkpoint against this config-derived
+    shape before tile-padding, on both its single-device and FSDP paths. The HF
+    ``k_proj`` key is the fused-KV mapping key, so it returns
     the POST-fuse ``kv_proj`` shape (rows = ``2 * num_key_value_heads * head_dim``);
     ``v_proj`` is consumed by the fuse (never a mapping key) so it has no entry.
-    Shapes are global -- callers reconstruct any per-device/TP scaling of the
-    destination target themselves.
+    Shapes are global -- the caller reconstructs any per-device (FSDP) scaling of
+    the destination target itself.
     """
     h = config.hidden_size
     q_dim = config.num_attention_heads * config.head_dim
