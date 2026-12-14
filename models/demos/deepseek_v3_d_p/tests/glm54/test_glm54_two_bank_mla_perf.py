@@ -25,6 +25,7 @@ from models.demos.deepseek_v3_d_p.tests.glm54.two_bank_sparse_sdpa_perf_case imp
     CAPTURE_MODEL,
     GATED_SCENARIOS,
     KV_FORMAT,
+    LOOP_PAIRS,
     PRIOR_KV,
     PRIOR_SCENARIO,
     ROLES,
@@ -113,6 +114,9 @@ def test_glm54_two_bank_mla_perf(request, mesh_device, device_params, prior):
     request.addfinalizer(clock.restore)
     print(f"two-bank perf host: {clock.status}")
 
+    if prior == GLM_1M_START:
+        return _measure_1m(mesh_device, device_params)
+
     stage = build_two_bank_sparse_sdpa_perf_case(mesh_device, prior)
     _measure_and_report(
         mesh_device,
@@ -141,12 +145,13 @@ def _measure_and_report(
     """
     gated = scenario in GATED_SCENARIOS
     storage = stage.cache.storage
-    distinct = stage.distinct_rows_chip0()
+    groups = {role: stage.timed_group if role == "full" else 0 for role in roles}
+    distinct = {group: stage.distinct_rows_chip0(group) for group in set(groups.values())}
     print(
         f"{scenario}: cache slot {stage.capacity} positions ({stage.capacity - ring_rows(CHUNK_TOKENS)} + ring "
         f"{ring_rows(CHUNK_TOKENS)}), {stage.cache_layers} layers, storage per chip "
         f"{int(np.prod(ttnn.get_device_tensors(storage)[0].shape)) / 2**20:.1f} MiB per chip (fp8 bytes, all layers), "
-        f"top-k {stage.topk_rows}, profile {stage.profile}, distinct rows on chip 0: {distinct}"
+        f"top-k {stage.topk_rows}, profile {stage.profile}, distinct rows on chip 0 by group: {distinct}"
     )
     measured, pcc = {}, {}
     for role in roles:
@@ -185,7 +190,7 @@ def _measure_and_report(
                     "kv_cache_format": KV_FORMAT,
                     "weights": weights[role],
                     "topk_profile": profile,
-                    "distinct_historical_rows_chip0": distinct,
+                    "distinct_historical_rows_chip0": distinct[groups[role]],
                     "samples_ms": samples,
                     "measured_ms": measured_ms,
                     "target_ms": target,
@@ -288,12 +293,22 @@ def test_glm54_two_bank_mla_real_topk_1m_perf(request, mesh_device, device_param
     request.addfinalizer(clock.restore)
     print(f"two-bank 1M real top-k perf host: {clock.status}")
 
-    stage = build_two_bank_sparse_sdpa_perf_case(mesh_device, GLM_1M_START, staged_topk_layer=layer)
+    _measure_1m(mesh_device, device_params, layer)
+
+
+def _measure_1m(mesh_device, device_params, layer=None):
+    """Time L26, L27 and L30 with separate top-k sets for the two groups."""
+    stage = build_two_bank_sparse_sdpa_perf_case(
+        mesh_device, GLM_1M_START, staged_topk_layer=layer, layer_ids=LOOP_PAIRS
+    )
+    roles = (*ROLES, "full")
+    weights = "random" if layer is None else "random, staged real GLM-5.3 top-k"
     _measure_and_report(
         mesh_device,
         device_params,
         stage,
         prior=GLM_1M_START,
-        scenario=f"real_topk_L{layer}_1M",
-        weights=dict.fromkeys(ROLES, "random, staged real GLM-5.3 top-k"),
+        scenario=PRIOR_SCENARIO[GLM_1M_START] if layer is None else f"real_topk_L{layer}_1M",
+        weights=dict.fromkeys(roles, weights),
+        roles=roles,
     )
