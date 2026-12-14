@@ -782,3 +782,46 @@ Done:
 Next steps on a wake: the list of the 01:32 PST addendum above stands (1 fl4 chain ended, 2 backstop at 02:55 PST,
 3 fl chain ended, 4 progress time, 5 relay and watcher end at 05:00 PST, clean-up at the end), plus the read of
 rows/fl-early-forwards.txt named here.
+
+## Addendum, run 7334 (03:30-04:00 PST 12-14)
+
+Updates taken in this run:
+- 03:28 PST: the task is three reads only (fl4 decode + flicker now; fl6 rows when the 6-step reference ends; then
+  MISSING + CHECKPOINT and done). No new render, device job or compare beyond them; detached jobs keep running.
+- 03:33 PST, order o930 (message 5809; text cut at 500 characters): NVIDIA's schedule at 6 forwards and a 4-forward
+  split (forwards 1-2 dense, 3-4 sparse, blocks 0, 1, 45, 46 dense, tau 1.25), with the task 1581 driver patch, on a
+  broker box. Not taken here: the 03:28 PST update forbids a new device job in this task and the order has no owner
+  task. It touches this task in the MISSING line only (those are the missing runs) and on yyz2-c21u08, where my CPU
+  render keeps running. Acked by note.
+- 03:38 PST, order o931 (message 5815; text cut at 500 characters): the 3.81 x of the decoded-clip compare (6-step
+  text, rows/text-clip-dense.txt) is withdrawn; answered by note and to ltx-rt-mac (ec94fe4d1f067fca) at 03:54 PST.
+
+Done in this run:
+- Old chains fl4flickb and flflick (run 7256) stopped with `ttp detach --stop`; `flflick1792.sh` replaced (rename):
+  waits at most 300 s for the box's cpu lock, then runs the encode without it at nice 19; fourth table beside Console
+  (`flash-still/console23/ttc-lx-ex4s-e-s42-crf23.mp4`, task 1762's first + last clip; the old header's "no Console
+  clip of this scene" was wrong). New chains from run 7334: `fl4flick` (ended rc 0, 03:48 PST), `fl6flick` (waits for
+  rows/fl.made). New `flread1792.sh` (the lossy tables from fetched files) and `sixcrf1792.sh` (two-clip crf-23 table
+  of the 6-step text clips, for o931: rows/bf16-flicker/six-crf23.txt).
+- ROWS flash fl4 decode posted 03:50 PST (chat note; ltx-rt-mac c473ed4922bdc47d): clip PSNR 25.52 dB, PCC 0.9568
+  dense (s23 23.92 / 0.9395, s24 23.71 / 0.9385); flicker authors fp32 | ours on blocks still in both: qp 0
+  0.316 | 0.327 (1.03 x), crf 20 0.054 | 0.070 (1.31 x), crf 23 0.038 | 0.054 (1.41 x); own blocks 1.05 / 1.41 /
+  1.85 x; Console LightX2V 0.087, ours at or under it: yes; no authors' bf16 run for first + last.
+- o931: 6-step text on one encode: still in both 1.05 x (qp 0), 1.12 x (crf 20), 1.10 x (crf 23); own blocks 1.09 /
+  1.26 / 1.19 x. The mixed-encode ratios of clipcmp1792.py (3.81 x, 3.85 x, 3.55 x, 5.27 x, 13.19 x) are never passed
+  on; its arm-against-arm column on our own export is fine (fl4: dense 0.071, s23 0.079, s24 0.228).
+- Page TABLE.md: fl4 clip rows, fl4 flicker table, s24 row, the o931 paragraph, section 4 trimmed.
+- yyz2-d35u02: process list read 03:57 PST, nothing of ours runs there (ref-fl-s42-f4 DONE 03:26 PST); Quad told
+  (reply e02afdbed8613190 to 6dc2febfbef76978). Ledger entry 10183 (the rig's files there) is still open.
+- 6-step first + last reference (yyz2-c21u08, ref-fl-s42): all 6 forwards and final latents saved; decode running at
+  03:46 PST, DONE expected 04:07-04:10 PST; then the watcher's rows (rows/fl-forwards.txt, fl-clip-{dense,t2,nv}.txt,
+  rows/fl.made), then chain `fl6flick` (`state/runs/7334/fl6flick.{log,rc}`; tables rows/bf16-flicker/fl-*.txt).
+
+Next steps on a wake:
+1. `fl6flick.rc` exists: read rows/fl-forwards.txt, rows/fl-clip-*.txt, rows/bf16-flicker/fl-{lossless,one-enc,
+   crf23,console}.txt; post `ROWS flash fl6:` (note + `ttp note --reply e507442db34a726d`); page section 2 and 3.
+   If the lossless copy crawls again: fetch the small encodes with `ttp copy -- rsync` and run `flread1792.sh fl`.
+2. `MISSING flash proper: ... | done when: ...`, final `ROWS flash vs authors:`, `CHECKPOINT task 1792:`, receipt
+   o879, progress o893 (the voice run is task 1841's), result.json (message, cells, no_push, required lines).
+3. Clean-up: rigs and ledger entries 10053, 10096, 10140, 10183, 10237 (yyz2-c31u02 only after Quad's free note,
+   not before about 06:30 PST and by 08:30 PST); the watcher and relay end by themselves at 05:00 PST.
