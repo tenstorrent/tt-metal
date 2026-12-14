@@ -186,3 +186,36 @@ Next:
 1. After the landing: `ttp note "landed: <sha> ..."` with the commit link; serve file line 1 (/home/smarton/fasth3/private/serve/LTX-RT-SERVE.txt) 0ef5cfaa8ead -> landed commit by rename with a backup + `SERVE line:` note; `ttp note --reply 5bb5e5a374126c1a` to serving with h2's rows; `ttp obligation progress o932`.
 2. Step (g), job g1: `CHAINH_QUIET=0 ttp detach g1 --idle-ok "waits on the yyz2-d30u08 broker" -- bash tt-project/t1891/chainh.sh t1891-g1 $L/t1891/tree-c1386094baad c1386094baad on1 40 "<title>" T1891_TIMEOUT=180 T1891_CLIPS=2 T1891_UNTIMED=2 T1891_LOAD=traces T1891_KEYS="TT_DIT_WARM_BUILD_ONLY=1 TT_METAL_KERNEL_PREWARM=1 TT_DIT_CACHE_VERIFY=1 LTX_QUALITY=high"` (split on by its key, serving's keys). On a hang: last 20 log lines, first error line, faulthandler stack, TIMEOUT text; at most 5 hanging jobs; box hours after each job.
 3. Hand-off: result.json with `message`, `no_push` naming the landed commit, follow-up "the split returns to the 4x8 preset once the cause is fixed and serving's sequence runs clean".
+
+## State at 07:10 PST 12-14 (run 7389, after the landing)
+
+- LANDED on ltx-rt 06:54 PST: c1386094baad14b1d04075ff3d4bfa0448e20296 (the 4x8 preset builds the reference voice
+  encoder unsharded; MINIMAX_H3_AUDIO_T_SHARD=1 turns the split on). Serve line moved (LTX-RT-SERVE.txt, backup
+  .bak-1214-t1891). Serving told: note 9022c5b2de19fd46 (reply on thread 5bb5e5a374126c1a). Obligation o932 progress
+  sent 06:56 PST (next by 08:56 PST). result.json takes `no_push` naming c1386094baad.
+- Coordinator update 06:56 PST: third hang, d35u02 broker job 061 (split ON by key), worker jobs 204-209 clean, job 210
+  (h3-fast-r2v, male0, seed 43, audio + image + image) stalled after 'prompt encode reused', before 'reference encode'.
+  Split-off workers (jobs 059, 063) clean. 3 hangs, all split on. Recipe: mirror 061 in ONE process, 180 s timeout,
+  watch between 'prompt encode reused' and the reference encode line; then a `ROWS hang repro:` note (plain and to
+  serving by --reply on 5bb5e5a374126c1a / 1eb4afe4f93b67ab / 835b8bc10d08d590). Acked 07:03 PST.
+- What serving's worker does that my loops (412/412 split on clean) did not: keep_audio_encoder=True and
+  _register_residency() again (worker.py:2768), DiT resident before the job, 9 audio traces by _decode_audio, the
+  request path (presentation tokens with the vision tower, the two pictures' VAE encode in the same `with` as the voice
+  encode: vae transient ping-pong buffers + _audio_ccl_transient()). The 4x8 preset refuses trace_denoise=True
+  (never set T1891_TRACE=1); serving's 4x8 worker runs the denoise untraced too.
+- Driver changes (tt-project/t1891/): job1891.sh takes extra keys comma-separated in T1891_KEYS; drive1891.py has
+  T1891_KEEP=1 (keep_audio_encoder + _register_residency), T1891_NEWVOICE=1 (clips from the 3rd scale the voice so no
+  kept row matches: a fresh encode; every 4th clip a seen voice), T1891_TAIL=n (request-path tries stopped before the
+  pack, a new voice each; T1891_TAIL_WHOLE=k runs every k-th as a whole clip), stack dump every 45 s of a stalled try.
+- JOB g1 sent 07:06 PST (detached, rc file state/runs/7389/g1.rc; box out dir t1891/out/g1): arm on1 (key =1), tree
+  c1386094baad, T1891_LOAD=dit,vaewarm,traces T1891_TIMEOUT=180 T1891_CLIPS=4 T1891_SEEDS=43,41,42
+  T1891_KEYS=TT_DIT_WARM_BUILD_ONLY=1,TT_METAL_KERNEL_PREWARM=1,TT_DIT_CACHE_VERIFY=1,T1891_KEEP=1,T1891_NEWVOICE=1,
+  T1891_TAIL=60,T1891_TAIL_WHOLE=6. It queued behind t1886's job 210 on yyz2-d30u08. Hanging jobs used: 0 of 5.
+- Next: read g1 (`ssh yyz2-d30u08 'tail -30 /mnt/raid/smarton/fasth3-d30u08/t1891/out/g1/job.log; cat .../rows.jsonl;
+  cat .../stacks-on.txt'`), box hours, on a hang: FIRST hang repro note (also to sulphur), the stack (op), the timeout
+  lines; then chip and core: TT_METAL_INSPECTOR_SERIALIZE_ON_DISPATCH_TIMEOUT=1 or the triage hook
+  (TT_METAL_DISPATCH_TIMEOUT_COMMAND_TO_EXECUTE=<wrapper>, tools/tt-triage.py --run=dump_running_operations; ttexalens
+  is NOT in the box's venv: pip install --target t1891/pylib). No hang: g2 with a weights reload before the encode
+  (047's hang was the encoder's first load + first encode; 061's came after a change of weights and back).
+- Open: ROWS hang repro note; the fix or design; follow-up: the split returns to the 4x8 preset once the cause is
+  fixed and serving's sequence runs clean repeatedly.

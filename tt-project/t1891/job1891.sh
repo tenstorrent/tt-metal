@@ -27,7 +27,7 @@ exec > >(tee -a $O/job.log) 2>&1
 STOP=0; PID=; trap 'STOP=1; touch $O/stop; [ -n "$PID" ] && kill -TERM $PID 2> /dev/null' TERM INT HUP; trap ":" PIPE
 PYT="$T/venv/bin/python -u -X faulthandler -m pytest -c $W/pytest.ini --rootdir=$W -p conftest -sv -p no:cacheprovider $DRV -k test_t1891"
 # T1891_KEYS: more keys for the run, e.g. "TT_DIT_WARM_BUILD_ONLY=1 LTX_QUALITY=high" (names and values without spaces)
-EXTRA=${T1891_KEYS:-}
+EXTRA=${T1891_KEYS:-}; EXTRA=${EXTRA//,/ } # commas too: the send kit flattens spaces
 narms=$(echo $ARMS | tr , "\n" | grep -c .); k=0; bad=0
 echo "job1891 tree $SHA build $(basename $B) arms $ARMS tries $TRIES left $left s load $(cut -d" " -f1 /proc/loadavg)"
 for ARM in $(echo $ARMS | tr , " "); do

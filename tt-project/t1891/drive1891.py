@@ -52,6 +52,10 @@ TRACE = os.environ.get("T1891_TRACE", "0") == "1"  # trace_denoise=True, as the 
 UNTIMED = int(os.environ.get("T1891_UNTIMED", "1"))  # the first clips compile and capture: not timed
 QUIET = [os.environ.get(k, "") for k in ("QUIET_SH", "QUIET_DIR", "QUIET_TAG")]
 HANG_MARGIN = float(os.environ.get("TT_METAL_OPERATION_TIMEOUT_SECONDS", "60")) + 15
+KEEP = os.environ.get("T1891_KEEP", "0") == "1"  # keep_audio_encoder=True, as the serving worker sets it
+NEWVOICE = os.environ.get("T1891_NEWVOICE", "0") == "1"  # a level no kept row has: each clip encodes its voice
+TAIL = int(os.environ.get("T1891_TAIL", "0"))  # request-path tries stopped before the pack, a new voice each
+TAIL_WHOLE = int(os.environ.get("T1891_TAIL_WHOLE", "0"))  # every n-th tail try runs its whole clip
 FRAMES, H, W = 243, 768, 1344
 T0 = time.time()
 
@@ -97,9 +101,9 @@ class _Stage:
             _append({"kind": "stage", "name": self.name, "s": round(time.time() - self.t, 2)})
 
 
-def _watch(stacks, on):
+def _watch(stacks, on, every=None):
     if on:
-        faulthandler.dump_traceback_later(HANG_MARGIN - 30, repeat=False, file=stacks)
+        faulthandler.dump_traceback_later(every or HANG_MARGIN - 30, repeat=bool(every), file=stacks)
     else:
         faulthandler.cancel_dump_traceback_later()
 
@@ -139,11 +143,14 @@ def _clips(pipeline, stacks):
     need = float(os.environ.get("T1891_FIRST_CLIP_S", "200"))
     for n in range(CLIPS):
         left = DEADLINE - time.time()
-        if (ROOT / "stop").exists() or left < need + 20:
+        if (ROOT / "stop").exists() or left < max(need, HANG_MARGIN) + 20:
             _append({"kind": "clips_stop", "before": n, "left_s": round(left), "need_s": round(need)})
             return n
         voice, seed = VOICES[n % len(VOICES)], SEEDS[n % len(SEEDS)]
         wave_, rate = decode_reference_audio(str(IN / f"{voice}.wav"))
+        new = NEWVOICE and n >= len(VOICES) and n % 4 != 3  # every fourth clip is a voice the process has seen
+        if new:
+            wave_ = wave_ * (1.0 - 0.003 * n)
         refs = [
             MiniMaxH3Reference(image=first, anchor="first"),
             MiniMaxH3Reference(image=last, anchor="last"),
@@ -154,9 +161,10 @@ def _clips(pipeline, stacks):
             _quiet("gate")
         if timed:
             _quiet("mark", "start")
-        row = {"kind": "clip", "n": n, "timed": timed, "voice": voice, "seed": seed, **_host()}
+        row = {"kind": "clip", "n": n, "timed": timed, "voice": voice, "new": bool(new), "seed": seed, **_host()}
         logger.info(f"T1891 CLIP {ARM} {n} voice={voice} seed={seed} start")
         st.update(open={}, sec={}, steps=[], t1=time.perf_counter())
+        _watch(stacks, True, 45)
         try:
             result = pipeline(
                 prompt,
@@ -177,6 +185,7 @@ def _clips(pipeline, stacks):
             _fail(f"clip {n} voice {voice} seed {seed}", exc)
             stacks.flush()
             os._exit(6)
+        _watch(stacks, False)
         wall = time.perf_counter() - st["t1"]
         if timed:
             _quiet("mark", "end")
@@ -236,6 +245,10 @@ def _run(mesh_device):
             }
         )
         assert pipeline.audio_t_shard == (ARM == "on"), (pipeline.audio_t_shard, ARM)
+        if KEEP:
+            pipeline.keep_audio_encoder = True
+            pipeline._register_residency()
+            _append({"kind": "keep", "keep_audio_encoder": True})
         first = Image.open(IN / "first.jpg").convert("RGB")
         last = Image.open(IN / "last.jpg").convert("RGB")
         for voice in VOICES:
@@ -283,35 +296,57 @@ def _run(mesh_device):
         ran = _clips(pipeline, stacks)
         _append({"kind": "clips_end", "clips": ran})
 
-    if PIPE:
-        # One try through the pipeline's own request path, stopped before the pack (no denoise).
+    if PIPE or TAIL:
+        # Tries through the pipeline's own request path, stopped before the pack (no denoise). With T1891_TAIL each
+        # has a voice at a level no kept row has, so each one encodes; every T1891_TAIL_WHOLE-th runs its whole clip.
         prompt = (IN / "prompt.txt").read_text().strip()
-        refs = [
-            MiniMaxH3Reference(image=Image.open(IN / "first.jpg").convert("RGB"), anchor="first"),
-            MiniMaxH3Reference(image=Image.open(IN / "last.jpg").convert("RGB"), anchor="last"),
-        ]
-        wave_, rate = decode_reference_audio(str(IN / f"{VOICES[0]}.wav"))
-        refs.append(MiniMaxH3Reference(audio=wave_, sample_rate=rate))
+        first = Image.open(IN / "first.jpg").convert("RGB")
+        last = Image.open(IN / "last.jpg").convert("RGB")
 
         def _stop_pack(*a, **k):
             raise _Stop()
 
-        real, pm.build_ref2va_packed_sequence = pm.build_ref2va_packed_sequence, _stop_pack
-        t = time.time()
-        logger.info(f"T1891 TRY {ARM} pipe voice={VOICES[0]} start")
-        _watch(stacks, True)
-        try:
-            pipeline(prompt, references=refs, seed=42, num_inference_steps=5, num_frames=FRAMES, height=H, width=W)
-            _append({"kind": "pipe", "note": "ran through: the pack was not reached by name"})
-        except _Stop:
-            _append({"kind": "pipe", "voice": VOICES[0], "s": round(time.time() - t, 2), "ok": True})
-        except Exception as exc:  # noqa: BLE001
-            _fail("pipe", exc)
-            stacks.flush()
-            os._exit(6)
-        finally:
-            _watch(stacks, False)
-            pm.build_ref2va_packed_sequence = real
+        ran = 0
+        for j in range(TAIL or 1):
+            if (ROOT / "stop").exists() or time.time() > DEADLINE - HANG_MARGIN - 5:
+                break
+            voice, seed = VOICES[j % len(VOICES)], SEEDS[j % len(SEEDS)]
+            wave_, rate = decode_reference_audio(str(IN / f"{voice}.wav"))
+            if TAIL:
+                wave_ = wave_ * (0.9 - 0.0005 * j)
+            refs = [
+                MiniMaxH3Reference(image=first, anchor="first"),
+                MiniMaxH3Reference(image=last, anchor="last"),
+                MiniMaxH3Reference(audio=wave_, sample_rate=rate),
+            ]
+            whole = bool(TAIL_WHOLE) and j % TAIL_WHOLE == TAIL_WHOLE - 1
+            row = {"kind": "pipe", "j": j, "voice": voice, "seed": seed, "whole": whole}
+            real = pm.build_ref2va_packed_sequence
+            if not whole:
+                pm.build_ref2va_packed_sequence = _stop_pack
+            t = time.time()
+            logger.info(f"T1891 TRY {ARM} pipe {j} voice={voice} seed={seed} whole={whole} start")
+            _watch(stacks, True, 45)
+            try:
+                pipeline(
+                    prompt, references=refs, seed=seed, num_inference_steps=5, num_frames=FRAMES, height=H, width=W
+                )
+                row["ran_through"] = True
+            except _Stop:
+                pass
+            except Exception as exc:  # noqa: BLE001
+                row["s_to_throw"] = round(time.time() - t, 1)
+                _append(row)
+                _fail(f"pipe {j} voice {voice} seed {seed} whole {whole}", exc)
+                stacks.flush()
+                os._exit(6)
+            finally:
+                _watch(stacks, False)
+                pm.build_ref2va_packed_sequence = real
+            row.update(s=round(time.time() - t, 2), ok=True)
+            _append(row)
+            ran += 1
+        _append({"kind": "pipe_end", "tries": ran})
 
     sums = {}
     done = 0
