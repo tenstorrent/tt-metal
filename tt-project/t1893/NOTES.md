@@ -143,3 +143,10 @@ Told times: voice row 08:40 PST, table and kit 10:00 PST. Run 7407 ends about 09
 - plan-j3.json (LightX2V first+last as served: fl2v v1.3 adapter on the Turbo pipeline, t2va, Sol attention and low-res stage off) and plan-j4.json (ErosMax v1t stream recipe, two passes 4 small + 2 full, new start picture on the fresh clip) written; 9 clips each.
 - Next: stage drive1893.py, r1893.sh, plan-j3.json, plan-j4.json on yyz2-d30u08 (sha256 check); send j3 (`r1893.sh j3 plan-j3.json fl lightx2v`), then j4 (`r1893.sh j4 plan-j4.json fl erosmax`), each when task 1891's chain has nothing waiting; voice-row chat note (told 08:40 PST); FRESH-INPUT.md; ROWS notes; note to ltx-rt-mac; o933 receipt; result.json.
 - Broker jobs used: 219 (j1), 221 (j2). 3 left of 5.
+
+## State 08:07 PST 12-14 (5th compaction)
+- Job 3 (LightX2V first + last as served) = broker job 225, sent 08:02 PST through detach name t1893-j3b (rc file state/runs/7407/t1893-j3b.rc). The first send (t1893-j3) got an empty broker answer and used no job.
+- Chat: FIRST note 07:44 PST, "ROWS fresh input 1/3" (voice row) about 08:01 PST. o933 progress last at 08:04 PST.
+- Table draft written: /home/smarton/fasth3/private/best-timings/FRESH-INPUT.md with Flash text / first + last / voice rows, ab-check, cuts. It still holds the placeholders @@ROWS34@@ @@STAGES34@@ @@ADDS34@@ @@DIFF34@@ @@NOT34@@ for the LightX2V (job 3) and ErosMax (job 4) rows: fill them, none may stay.
+- Next: collect job 3 (out/j3/{results,setup}.jsonl on the box, quiet row `grep t1893-j3 $T/quiet/rows.log`, copy to private/best-timings/fresh-input/j3-*.jsonl), o933 progress, box-hours; send job 4 (ErosMax stream recipe: `r1893.sh j4 plan-j4.json fl erosmax`, tag j4, 570 s) when task 1891 has nothing queued; fill the table; ROWS 2/3 and 3/3; note to ltx-rt-mac with `ttp note --reply e507442db34a726d`; o933 receipt; result.json.
+- Broker jobs used: 219, 221, 225 (3 of 5).
