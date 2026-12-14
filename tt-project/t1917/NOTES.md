@@ -36,3 +36,12 @@ Hand-off file: $TTP_RUN_DIR/result.json. Obligation o942: progress every 2 h (fi
 - torch.load of text-state.pt in blx04 python_env fails (pickled class of the authors' Diffusers branch); forwardNN.pt keys: x, xa, timestep, v, va.
 - Driver design (to write): tt-project/t1917/drive1917.py from t1908's drive1908.py: transformer.forward instance wrapper (reads v, va before Euler scale), pipeline._before_step override (fed-in upload of CPU x[2016:], xa), on_event DenoiseStep (latent after step), _denoise wrapper (condition rows, prompt embeds). Arms: B = ref2v v1.0 (free, fed, fedall), A = fl2v v1.3 (free; must give 0.6741/0.852).
 - Next: write drive1917.py, job1917.sh, cmp1917.py; stage; device-lint; two broker reads 40 s apart (task 1916 first); send with send.sh run ... 570. In parallel start CPU runs (R3 bf16 lxr-fl, R4 107-frame fp32 + bf16).
+
+## 14:15 PST: kit written
+- CPU run conventions (measured): timestep = 1 - sigma; x_{k+1} = x_k + (s_k - s_{k+1}) v_k (positive coefficient);
+  condition rows constant over the forwards; latent after forward k = x of forward k+1 (rows [2016:]), after
+  forward 4 = final-latent-video.pt (= x3 + 0.8 v3, checked by cmp1917.py); final sound = xa3 + 0.5 va3.
+- Kit: drive1917.py (passes free / fed / fedc / fede), job1917.sh (arms `fl2v=free+ref2v=free,fed,fedc`),
+  cmp1917.py (per-forward rows), pix1917.py (the one pixel measure: pix1908's luma PSNR, whole clip + spans).
+- Next: stage bin/ + job.env on yyz2-d30u08:/mnt/raid/smarton/fasth3-d30u08/t1917, read the broker twice 40 s apart
+  (task 1916 first), send tag j1 with send.sh run, then cmp1917.py + pix1917.py on the box at nice 19.
