@@ -280,15 +280,21 @@ def _denoise1896(self, *args, **kw):
         a["video_rows"], a["audio_rows"], a["keep_prompt"] = video, audio, True
         halted = False
         t0 = time.time()
+        calls, undo = _count_scheduler({k: a.get(k) for k in ("scheduler", "audio_scheduler")}, live)
         try:
             _denoise0(*b.args, **b.kwargs)
         except _Halt:
             halted = True
         finally:
             ST["live"] = None
+            undo()
         rec["halted right after forward 0"] = halted
         rec["arm_s"] = round(time.time() - t0, 2)
         rec["host rows untouched by the arm"] = bool(torch.equal(video, keep_v) and torch.equal(audio, keep_a))
+        rec[K_SCHED] = {k: calls[k] for k in ("counted", "before the forward", "after the forward")}
+        # the loop multiplies the velocity by scheduler.step_coefficient(i) after the forward returns: the halt is
+        # raised inside the forward hook, so that line is never reached; the count and the host rows say so
+        rec[K_NOWRITE] = bool(halted and calls["after the forward"] == 0 and rec["host rows untouched by the arm"])
         logger.info(
             f"T1896 arm {arm}: halted {halted}, {rec['arm_s']} s, errors {len(rec['errors'])}, fatal {rec['fatal']}"
         )
@@ -318,6 +324,51 @@ WANT_LAYOUT = {
         "padding": [[78205, 79872]],
     },
 }
+
+
+K_SCHED = "scheduler step calls in the arm (step, step_coefficient)"
+K_NOWRITE = "halted before any scheduler write"
+
+
+def _count_scheduler(schedulers, live):
+    """Counts the calls of step / step_coefficient on the request's two schedulers during one arm, apart for before
+    and after the arm's forward. Returns the counts and the undo. A scheduler that cannot be wrapped is named in
+    'not counted'; nothing here is fatal."""
+    calls = {"counted": [], "not counted": [], "before the forward": 0, "after the forward": 0}
+    saved, seen = [], set()
+    for name, s in schedulers.items():
+        if s is None or id(s) in seen:
+            continue
+        seen.add(id(s))
+        for m in ("step", "step_coefficient"):
+            f = getattr(s, m, None)
+            if not callable(f):
+                continue
+
+            def w(*a, _f=f, **k):
+                calls["after the forward" if live["forwards"] >= 1 else "before the forward"] += 1
+                return _f(*a, **k)
+
+            try:
+                had = m in vars(s)
+                old = vars(s).get(m)
+                setattr(s, m, w)
+                saved.append((s, m, had, old))
+                calls["counted"].append(f"{name}.{m}")
+            except Exception as e:  # noqa: BLE001
+                calls["not counted"].append(f"{name}.{m}: {_err(e)}")
+
+    def undo():
+        for s, m, had, old in reversed(saved):
+            try:
+                if had:
+                    setattr(s, m, old)
+                else:
+                    delattr(s, m)
+            except Exception:  # noqa: BLE001
+                pass
+
+    return calls, undo
 
 
 def _runs(mask):
@@ -608,11 +659,50 @@ def _libs():
     return out
 
 
+def _identities():
+    """What this process loaded, by path, size and hash. Named variables only; the weights are not hashed here
+    (26 G): their sums file is, with the size and time of each file it names."""
+    out = {"interpreter": sys.executable, "python": sys.version.split()[0], "argv": list(sys.argv)}
+    try:
+        out["cwd"] = os.getcwd()
+        names = ("T1896_TREE", "TT_METAL_HOME", "TT_METAL_KERNEL_PATH", "PYTHONPATH", "LD_LIBRARY_PATH")
+        names += ("MINIMAX_H3_FLASH_PATH", "MINIMAX_H3_MODEL_PATH", "TT_DIT_CACHE_DIR", "TT_METAL_CACHE")
+        out["variables"] = {k: os.environ.get(k) for k in names}
+        out["modules"] = {m.__name__: getattr(m, "__file__", None) for m in (ttnn, pm, torch, np)}
+        out["versions"] = {"torch": torch.__version__, "numpy": np.__version__}
+        kernel = os.environ.get("TT_METAL_KERNEL_PATH")
+        if kernel and (Path(kernel) / "COMMIT").is_file():
+            out["tree COMMIT file"] = (Path(kernel) / "COMMIT").read_text().strip()
+        flash = os.environ.get("MINIMAX_H3_FLASH_PATH")
+        if flash:
+            folder = Path(flash) / "ref2va_bf16"
+            out["flash weights"] = {
+                "folder": str(folder),
+                "resolved": str(folder.resolve()),
+                "files (name, bytes, mtime)": [
+                    [q.name, q.stat().st_size, int(q.stat().st_mtime)] for q in sorted(folder.iterdir()) if q.is_file()
+                ][:40],
+            }
+            sums = Path(flash) / "SHA256SUMS.ref2va_bf16"
+            if sums.is_file() and sums.stat().st_size < 65536:
+                out["flash weights"]["sums file"] = {"path": str(sums), "sha256": _fsha(sums), "text": sums.read_text()}
+        model = os.environ.get("MINIMAX_H3_MODEL_PATH")
+        if model:
+            found = sorted(Path(model).glob("*.json")) + sorted(Path(model).glob("*/*.json"))
+            out["model configs sha256"] = {str(q): _fsha(q) for q in found[:40] if q.stat().st_size < (1 << 24)}
+        for k in ("TT_DIT_CACHE_DIR", "TT_METAL_CACHE"):
+            v = os.environ.get(k)
+            if v and Path(v).is_dir():
+                out[f"{k} top names"] = sorted(q.name for q in Path(v).iterdir())[:40]
+    except Exception as e:  # noqa: BLE001
+        out["error"] = _err(e)
+    return out
+
+
 def _inputs():
     out = {}
-    for p in [d.IN / n for n in ("prompt.txt", "first.png", "last.png", "voice.wav")] + [
-        ROWS / n for n in ("R.npy", "D.npy", "D32.npy", "RULE")
-    ]:
+    rows = sorted(q for q in ROWS.iterdir() if q.is_file()) if ROWS.is_dir() else []
+    for p in [d.IN / n for n in ("prompt.txt", "first.png", "last.png", "voice.wav")] + rows:
         try:
             out[str(p)] = _fsha(p)
         except Exception as e:  # noqa: BLE001
@@ -632,6 +722,7 @@ def _flush(final=False):
     meta = {
         "what": "t1896 voice-row substitution control, one forward per arm at forward 0; no verdict in this file",
         "job": os.environ.get("T1809_JOB"),
+        "selftest": SELF,
         "arms_asked": ARMS,
         "arms_run": ST["order"],
         "arms_complete": done,
@@ -648,6 +739,7 @@ def _flush(final=False):
     if final:
         meta["inputs_sha256"] = _inputs()
         meta["loaded_libraries"] = _libs()
+        meta["identities"] = _identities()
         try:
             meta["ledger"] = LEDGER.read_text().splitlines()
         except Exception as e:  # noqa: BLE001
@@ -713,17 +805,21 @@ def _selftest():
         tv[: video_rows.shape[0] - ENDPOINT] = video_rows[ENDPOINT:]
         ta = torch.zeros(1216, CH_A)
         ta[: audio_rows.shape[0] - VOICE] = audio_rows[VOICE:]
+        src = [(0, 64), (64 + 8192, VOICE), (64, ENDPOINT), (10688, 810), (10688 + 1216, 1200)]
+        idx = torch.cat([torch.arange(x, x + n) for x, n in src] + [torch.zeros(4864 - 4600, dtype=torch.long)])
+        scheduler.step_coefficient(0)
         for _ in range(2):  # the second forward must never start
             transformer.forward(
                 video_1BVC=tv.to(bf).reshape(1, 1, -1, CH_V),
                 audio_1BAC=ta.to(bf).reshape(1, 1, -1, CH_A),
-                assembly_indices=torch.arange(4096, dtype=torch.int32).reshape(1, 1, 1, -1),
-                rope_cos=torch.linspace(0, 1, 4096 * 8).cos().reshape(1, 1, 4096, 8),
-                rope_sin=torch.linspace(0, 1, 4096 * 8).sin().reshape(1, 1, 4096, 8),
-                logical_n=torch.tensor([[[[4000]]]], dtype=torch.int32),
-                pad_to=4096,
+                assembly_indices=idx.to(torch.int32).reshape(1, 1, 1, -1),
+                rope_cos=torch.linspace(0, 1, 4864 * 8).cos().reshape(1, 1, 4864, 8),
+                rope_sin=torch.linspace(0, 1, 4864 * 8).sin().reshape(1, 1, 4864, 8),
+                logical_n=torch.tensor([[[[4600]]]], dtype=torch.int32),
+                pad_to=4864,
                 traced=False,
             )
+            audio_scheduler.step_coefficient(0)  # never reached: the forward hook halts the arm
 
     def fake_forward(self, **kw):
         # every consumed voice row moves both velocities (the audio more); the endpoint rows move them weakly
@@ -738,6 +834,7 @@ def _selftest():
 
     class Tr:
         forward = _forward1896
+        _static_prefix_rows = 64 + 8192 + 2432
 
     class Pipe:
         _warming = False
@@ -764,7 +861,8 @@ def _selftest():
         audio_indices=torch.arange(nv, nv + na),
     )
     try:
-        Pipe()._denoise(Tr(), layout, None, video, audio, None, None, num_latent_frames=31)
+        sch = [SimpleNamespace(step_coefficient=lambda i: 1.0) for _ in range(2)]
+        Pipe()._denoise(Tr(), layout, None, video, audio, sch[0], sch[1], num_latent_frames=31)
     except d.Stop:
         pass
     meta = _flush(final=True)
@@ -777,11 +875,14 @@ def _selftest():
                 "ledger": meta["forwards_in_ledger"],
                 "notes": meta["notes"],
                 "errors": {a: r["errors"] for a, r in meta["arms"].items()},
+                "layout": sorted({json.dumps((r.get("layout") or {}).get("sequence")) for r in meta["arms"].values()}),
+                "scheduler": sorted({json.dumps(r.get(K_SCHED)) for r in meta["arms"].values()}),
+                "no scheduler write": all(r.get(K_NOWRITE) for r in meta["arms"].values()),
                 "second forward": (
                     "refused" if all(r["halted right after forward 0"] for r in meta["arms"].values()) else "?"
                 ),
             }
-        )[:1500],
+        )[:2500],
     )
 
 
