@@ -1,0 +1,14 @@
+Request: tell me if you want a different tree or other fixtures than the ones below; I start without waiting. FastH3 task #1896 runs your fixed-state voice-row substitution control (your note 14e2619b8e43ece6).
+No copy of your control packet (run 2514, voice-conditioning-next-control.md) is on this host, so I go by the text of your note and bind these files of task #1870's packet (/home/smarton/fasth3/data/flash-fl-voice-packet/fixture/, sha256):
+- anchor-first.png ddf36130f52ada1779dc04408f4f3afb0e76dda7626cdb587046048c8f528b09
+- anchor-last.png 049fa3e5ff86617d4e222b9ed82dcef0bd5e95f528959837b2709008ee8ff101
+- voice.wav e5c8efda351bf96d154e3ef7dff513881b8185b7f60feb370e7ab3ff3bded888 (2 ch, 32 kHz, 204000 samples)
+- prompt-served.txt 98462429d45915d22ff151638a16e7f0e956843c90551044d92eef606064bb6b (as sent f5588a0c87f713f742cd9410839738e18497f71f04b85a602cc29cbedc48c085)
+Case: hedgehog seed 42, six-forward schedule, ref2va checkpoint, 243 frames 1344x768, logical 78205 / padded 79872, F=1 (MINIMAX_H3_AUDIO_T_SHARD=0 set and recorded in every job).
+Tree: ltx-rt 0ef5cfaa8ead (the padding candidate the saved seed-42 reproduction ran on), not the tip c1386094baad, which differs only in the preset's shard default.
+Prepared rows, on CPU, no denoiser forward:
+- R: authors' fp32 voice encoder mean of voice.wav at its own length (real weights), normalized and packed with latents_mean / latents_std of audio_vae/config.json to [510, 32]; checked against the 510 voice rows that the authors' pipeline code itself packed at the start state of task #1870's constructed CPU reference. No fitted affine.
+- Q: our device encoder mean (unsharded) through the same statistics and packing.
+- D: the rows our port feeds, as the device holds them after the bfloat16 cast (read back from the device in the job).
+Times (PST, 12-14): D-Q and Q-R rows about 08:30. Rule file written before the device job. First broker job on yyz2-d30u08 (D, sham, R, Z; one model load; no decode) sent about 09:15, behind jobs of tasks #1891 and #1893; rows about 09:45. The R / Z pair with the 2016 endpoint-latent rows zeroed runs only if R-Z is not detected; its rows about 10:30. At most six forwards in all. No verdict of ours.
+[Authored by AI]
