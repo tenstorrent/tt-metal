@@ -1,0 +1,54 @@
+{
+ "task": "FastH3 1895: Flash arm A first + last, FastH3's rows for ltx-rt-mac's acceptance protocol",
+ "protocol_note": "5bcf94692d604a20",
+ "frozen": "2026-12-14 08:10 PST, before any cohort clip exists; never rewritten",
+ "epsilon": {
+  "flicker": {"lossless": 0.0, "delivered": 0.0},
+  "pulse": {"lossless": 0.0, "delivered": 0.0},
+  "author_psnr_db": 0.0,
+  "author_pcc": 0.0
+ },
+ "calibration": {
+  "control": "t1882af-served-ex4s-n243-f6-e-s42-d5 (task 1882, broker job on yyz2-d30u08, 6 forwards dense, first + last, 243 frames 1344x768)",
+  "control_lossless_sha256": "6cb321512a8f40c82473298357396be32de3cb7944aa0166db7f790afd331f5d",
+  "control_sound_sha256": "3942ad5c72479b536af9db2845980e3fe3779b67957ec553fc2ef78d17946b8b",
+  "control_delivered_sha256": "a69e9fab0f6d9a953398c12130456ce457b3d97bbc692f6978d4a823432c8839",
+  "encode_three_times": "three new encodes of the control's lossless frames + sound with the retained tree's exporter: each file sha256 a69e9fab0f6d9a953398c12130456ce457b3d97bbc692f6978d4a823432c8839, the same bytes as the mp4 the device job delivered: spread 0",
+  "decode": "stored Y planes of the delivered mp4 sha256 15a45e7a6e33de683a4cd86a52e63f905f49283c49125ff6bf64a7f1cf474686 on yyz2-d30u08 and on the project host (PyAV 17.1.0 on both): spread 0",
+  "analyse_three_times": "acc1895.py single on the control, three runs: one output sha256 708fe2a3ef4a971c6a30a410b3adda6a98aac1baf3faa50055272d82ffda5679; the three new encodes give the same rows: spread 0",
+  "control_rows": {"lossless": {"flicker_mean": 0.192815, "flicker_worst_window": 0.206468, "pulse_amp": 0.063461, "pulse_worst_window": 0.068289},
+                   "delivered": {"flicker_mean": 0.017212, "flicker_worst_window": 0.028847, "pulse_amp": 0.005677, "pulse_worst_window": 0.01386}},
+  "author_three_times": "clipcmp1792.py three runs on identical bytes (task 1792's authors' fp32 first + last clip against its 6-forward dense device clip, 107 frames): 350 numbers, largest spread 0.0 (PSNR 25.12 dB, worst frame 19.58; PCC 0.9490, worst frame 0.8630)",
+  "vbench": "not frozen here: the control clip goes three times into the scorer's list (tags cal1, cal2, cal3); the scorer's repeat spread is its own epsilon"
+ },
+ "encodes": {
+  "lossless": "the frames a device job keeps, raw yuv420p planar 1344x768 8 bit (frames/<clip>.yuv), with the raw sound samples (frames/<clip>.audio.npy, 2 x 324000 at 32 kHz)",
+  "delivered": "the mp4 the job writes with the retained tree's exporter (models/tt_dit/utils/video.py export_video_audio_yuv, no LTX_EXPORT key set): libx264 preset ultrafast crf 20 yuv420p, AAC stereo 32 kHz; serving's deploy files set no export key either"
+ },
+ "masks": {
+  "blocks": "16x16 blocks of the stored Y plane, outer ring of blocks left out: 46 x 82 = 3772 blocks",
+  "motion": "block mean of the per-pixel temporal std over frames 24..242, on the LOSSLESS clip",
+  "joint": "the 20 % of blocks (754) lowest by max(motion of D, motion of A)",
+  "strict": "blocks in D's own lowest 20 % and in A's own lowest 20 %",
+  "own": "each clip's own lowest 20 %: printed, no pass line",
+  "reuse": "all masks come from the lossless pair of a case and are used unchanged on its delivered encode"
+ },
+ "measures": {
+  "flicker": "f[t] = mean over the mask's blocks of the block mean |Y[t+1] - Y[t]|, t = 24..241, grey levels of 255; mean = mean of f; a window = 24 frame steps sliding by 1 (195 windows)",
+  "pulse": "s[t] = mean over the mask's pixels of |d - mean d|, d = Y[t] - Y[t-1], t = 25..242 (pulse1432's series); amp = mean of s where t mod 17 is in (5, 9, 13) minus mean of s at the other phases without (0, 1, 3); a window = 51 frames sliding by 17 (10 windows)",
+  "author": "clipcmp1792.py (as for dense in task 1792): per frame luma PSNR and luma PCC of the delivered mp4 against the authors' fp32 clip of the same case, pictures, prompt and noise; mean and worst frame; RGB PSNR printed beside"
+ },
+ "pass": {
+  "flicker_pulse": "per case, per mask (joint, strict), per encode (lossless, delivered), per measure: mean(A) - mean(D) <= epsilon AND max over windows of (A - D in the same window) <= epsilon. Also printed, no pass line: A's largest window minus D's largest window (never above the aligned figure). A mask with no blocks gives no row and counts as a miss.",
+  "author": "per case, PSNR and PCC each: mean(A-author) >= mean(D-author) - epsilon AND min over frames of (A-author - D-author in the same frame) >= -epsilon. Also printed, no pass line: A's worst frame minus D's worst frame. A against D directly is printed in rows of its own and is no author pass.",
+  "case": "a case passes FastH3's lines only if every line above passes; no averages across cases; a missing result is pending; no seed replacement, no retuning",
+  "not_judged_here": "VBench (the scorer's lines), playback and endpoints, sound and sync, the faster claim: other owners. Console LightX2V and background stability are printed as diagnostics with no pass line. FastH3 gives no verdict on the arm."
+ },
+ "tools": {
+  "tt-project/t1895/acc1895.py": "9d52c7dc221a38a47f34ac451d962b68c5c040ce52408b5244bf74a8317c1d48",
+  "tt-project/t1792/clipcmp1792.py": "4b7aa55dfdf52387b17275f3d2093ba2be4f4ff8768cafe2c662e4b302bb6496",
+  "tt-project/t1895/box/enc1895.py": "979b8504685beae7272a894ddd6bd1df985a341b99d498fcea6d946014d838ca",
+  "exporter models/tt_dit/utils/video.py at bd5ff4ccf50eb7234ecdc47f401e9c4c3e2b77ae": "f063b9bbee8200b920feae340364be82682734603e59b064e06c49255a60247b"
+ },
+ "luma_note": "luma lines are read on raw clips; the serving host corrects them for users"
+}
