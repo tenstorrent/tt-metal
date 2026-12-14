@@ -199,6 +199,12 @@ class SamplingState:
         """Device control pages for diagnostics. Use update to modify them."""
         return self._controls
 
+    def read_rng_state(self) -> tuple[list[int], list[int]]:
+        """Read the replicated seeds and next draw counters outside trace capture."""
+        replica = ttnn.get_device_tensors(self._controls)[0]
+        words = ttnn.to_torch(replica).long()[:_ROWS, 4:6] % _Q
+        return words[:, 0].tolist(), words[:, 1].tolist()
+
     def update(
         self,
         *,

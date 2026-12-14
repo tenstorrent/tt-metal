@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """vLLM scheduling and sampling inputs for the TP4 Llama generator."""
 
+import secrets
 from dataclasses import replace
 
 import torch
@@ -76,7 +77,7 @@ class LlamaForCausalLM:
         seed = None
         if reset_state:
             seeds = params.seed if isinstance(params.seed, list) else [params.seed] * self.max_batch_size
-            seed = torch.tensor([s if s is not None else int(torch.randint(0, 2**30, ())) for s in seeds])
+            seed = torch.tensor([s if s is not None else secrets.randbits(63) for s in seeds])
             # Absolute positions preserve each request's random stream through
             # scheduler compaction; steady decode advances the seed on device.
             # Full-vocabulary sampling keeps seeds and absolute draw counters separate.

@@ -11,7 +11,7 @@ import torch
 from transformers import AutoTokenizer
 
 import ttnn
-from models.common.sampling.generator import _hash_request_seed_to_device_seed
+from models.common.sampling.generator import FULL_VOCAB_SEED_MAX, _hash_request_seed_to_device_seed
 from models.common.sampling.tt_sampling import TTSampling
 from models.demos.llama31_8b_qb2.tt.model import LlamaModel
 from models.demos.llama31_8b_qb2.tt.token_history import history_program
@@ -240,12 +240,16 @@ class LlamaGenerator:
         wide = self.sampler.full_vocab
         if wide is not None:
             if seed is None:
-                raise ValueError("QB2 requires a seed reset with each sampling parameter reload")
-            wide.prepare(
-                [_hash_request_seed_to_device_seed(value, 0) for value in rows(seed, torch.int64).tolist()],
-                None,
-                counters=rows(seed_positions, torch.int64).clamp_min(0).tolist(),
-            )
+                # A parameter-only reload can have stale host positions. Copy
+                # the live stream before prepare selects either trace.
+                seeds, counters = wide.state.read_rng_state()
+            else:
+                seeds = [
+                    _hash_request_seed_to_device_seed(value, 0, limit=FULL_VOCAB_SEED_MAX)
+                    for value in rows(seed, torch.int64).tolist()
+                ]
+                counters = rows(seed_positions, torch.int64).clamp_min(0).tolist()
+            wide.prepare(seeds, None, counters=counters)
             self.sampling_mode = "short" if wide.state.short else "general"
             return
         if seed is not None:

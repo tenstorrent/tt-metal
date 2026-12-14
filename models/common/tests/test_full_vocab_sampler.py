@@ -172,3 +172,24 @@ def test_decode_only_sampling_uses_loaded_mode_and_feedback_width(monkeypatch, m
         values = seed_manager.get_new_values([0, 1])
         assert values[0] == values[1] and values[0] != 0xFFFFFFFF
     assert capabilities["max_device_top_k"] == 32
+
+
+@pytest.mark.parametrize("wide", [False, True])
+def test_seed_range_and_target_buffer(monkeypatch, sampler, wide):
+    from models.common.sampling.generator import DEVICE_SEED_MAX, MAX_UINT32, SeedManager
+
+    manager = SeedManager(tt_sampling=SimpleNamespace(_sampling_dp=1, full_vocab=sampler if wide else None))
+    manager.write_device_seed_values = Mock()
+    monkeypatch.setattr("secrets.randbelow", lambda n: n - 1)
+    manager.reset_seed_from_slots([None], [0])
+    limit = MAX_UINT32 - 1 if wide else DEVICE_SEED_MAX
+    assert manager.get_new_values([0])[0] == limit
+    assert manager.get_new_values([0])[0] == MAX_UINT32
+    assert manager.get_new_values([0]) is None
+    manager.reset_seed_from_slots([42, None], [0, 1])
+    manager.rngs[1] = Mock(randint=lambda a, b: b)
+    seeds = manager.get_new_values([0, 1])
+    assert (seeds[0] > DEVICE_SEED_MAX) == wide
+    assert 0 < seeds[0] <= limit and seeds[1] == limit and seeds[2] == MAX_UINT32
+    # The full-vocabulary sampler uploads seeds and parameters together.
+    assert manager.write_device_seed_values.call_count == (0 if wide else 3)

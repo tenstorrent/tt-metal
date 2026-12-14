@@ -150,6 +150,7 @@ def test_full_vocab_sampling(mesh_device, short, expect_error):
                     assert ttnn.to_torch(replica).flatten().tolist() == expected
                 for r in range(28):
                     counters[r] += int(top_k[r] != 1 and temperature[r] != 0)
+                assert state.read_rng_state() == (seeds, counters)
                 for replica in ttnn.get_device_tensors(state.controls):
                     words = ttnn.to_torch(replica).long()
                     assert words[:32, 5].tolist() == counters

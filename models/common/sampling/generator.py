@@ -16,6 +16,7 @@ from ttnn.tools import trace_allocation_tracker
 import ttnn
 
 from ._utils import clamp, is_default_value, split_list
+from .full_vocab import FullVocabSampler
 from .tt_log_probs import LogProbsResult
 from .tt_penalties import TTPenalties
 from .tt_sampling import TTSampling
@@ -23,6 +24,7 @@ from .tt_sampling import TTSampling
 MAX_UINT32 = 2**32 - 1
 # MAX_UINT32 is reserved as the device skip sentinel; keep real seeds in a bounded positive range.
 DEVICE_SEED_MAX = 1_000_000
+FULL_VOCAB_SEED_MAX = MAX_UINT32 - 1
 _UINT64_MASK = (1 << 64) - 1
 
 
@@ -37,7 +39,7 @@ def _acknowledge_trace_buffers_corruptible(bucket, value):
     trace_allocation_tracker.acknowledge_corruptible(value)
 
 
-def _hash_request_seed_to_device_seed(seed: int, counter: int, salt: int = 0) -> int:
+def _hash_request_seed_to_device_seed(seed: int, counter: int, salt: int = 0, *, limit: int = DEVICE_SEED_MAX) -> int:
     """Derive a stable per-token device seed from a request seed.
 
     The device sampling op accepts bounded positive seeds, while vLLM
@@ -57,7 +59,7 @@ def _hash_request_seed_to_device_seed(seed: int, counter: int, salt: int = 0) ->
     value = ((value ^ (value >> 30)) * 0xBF58476D1CE4E5B9) & _UINT64_MASK
     value = ((value ^ (value >> 27)) * 0x94D049BB133111EB) & _UINT64_MASK
     value = (value ^ (value >> 31)) & _UINT64_MASK
-    return (value % DEVICE_SEED_MAX) + 1
+    return (value % limit) + 1
 
 
 @dataclass(frozen=True)
@@ -169,8 +171,6 @@ class SamplingGenerator:
 
     def enable_full_vocab_sampling(self):
         """Install both TTNN workspaces before capturing any model traces."""
-        from models.common.sampling.full_vocab import FullVocabSampler
-
         sampler = self.tt_sampling
         if self._trace_states or sampler.full_vocab is not None:
             raise RuntimeError("Enable full-vocabulary sampling once, before trace capture")
@@ -1240,18 +1240,26 @@ class SeedManager:
     def _next_unseeded_rng_seed(self) -> int:
         return secrets.randbits(64)
 
+    @property
+    def _uses_full_vocab(self) -> bool:
+        return isinstance(getattr(self.tt_sampling, "full_vocab", None), FullVocabSampler)
+
+    @property
+    def _seed_limit(self) -> int:
+        return FULL_VOCAB_SEED_MAX if self._uses_full_vocab else DEVICE_SEED_MAX
+
     def _next_unseeded_device_seed(self) -> int:
-        return secrets.randbelow(DEVICE_SEED_MAX) + 1
+        return secrets.randbelow(self._seed_limit) + 1
 
     def _next_device_seed_from_rng(self, rng: random.Random) -> int:
-        return rng.randint(1, DEVICE_SEED_MAX)
+        return rng.randint(1, self._seed_limit)
 
     def _next_device_seed_for_slot(self, slot: int) -> int:
         request_seed = self.seeds[slot]
         if request_seed is None:
             return self._next_device_seed_from_rng(self.rngs[slot])
         device_seed = _hash_request_seed_to_device_seed(
-            int(request_seed), self.seed_counters[slot], self.seed_salts[slot]
+            int(request_seed), self.seed_counters[slot], self.seed_salts[slot], limit=self._seed_limit
         )
         self.seed_counters[slot] += 1
         return device_seed
@@ -1517,6 +1525,10 @@ class SeedManager:
     def get_new_values(self, empty_slots=None, replicate_seeds=False):
         """Generate and push new seed values to the device.
 
+        FullVocabSampler receives the returned values directly. Its control
+        pages carry seeds up to MAX_UINT32 - 1 and reserve MAX_UINT32 for SKIP.
+        The separate device copies below apply to the legacy sampler only.
+
         **Seeded path** (``_seed_active=True``):
         Advances each active slot seed state and copies the new values to
         the device every step. Explicit request seeds produce slot-independent
@@ -1566,6 +1578,9 @@ class SeedManager:
                 assert len(empty_slots) == 1, "Cannot replicate seeds if empty_slots is not length 1"
                 new_seeds = self.max_batch_size * [new_seeds[empty_slots[0]]]
 
-        self.write_device_seed_values(new_seeds)
+        # FullVocabSampler.prepare uploads these values in its control pages.
+        # Only the legacy manual_seed path consumes a separate seed tensor.
+        if not self._uses_full_vocab:
+            self.write_device_seed_values(new_seeds)
         self._reseted = False
         return tuple(new_seeds)

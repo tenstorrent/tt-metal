@@ -68,6 +68,7 @@ def test_device_sampling_keeps_wide_k_and_absolute_draw_positions(monkeypatch):
         def __init__(self, device, *, short, **kwargs):
             self.short = short
             self.update = Mock()
+            self.read_rng_state = Mock()
 
         def for_warmup(self):
             return Mock()
@@ -86,7 +87,7 @@ def test_device_sampling_keeps_wide_k_and_absolute_draw_positions(monkeypatch):
     assert not wide.state.short
     controls = wide.state.update.call_args.kwargs
     assert controls["top_k"] == params.top_k
-    assert len(set(controls["seeds"])) == 1
+    assert len(set(controls["seeds"])) == 1 and 1_000_000 < controls["seeds"][0] < 0xFFFFFFFF
     assert controls["counters"] == list(range(32))
     mode = generator.sampling_mode
     params.top_k = 32
@@ -97,3 +98,12 @@ def test_device_sampling_keeps_wide_k_and_absolute_draw_positions(monkeypatch):
     seeds = wide.state.update.call_args.kwargs["seeds"]
     assert seeds[0] == controls["seeds"][0] and seeds[0] != seeds[1]
     generator._copy.assert_not_called()
+
+    # A parameter-only reload can switch traces while host positions are stale.
+    previous = wide.state
+    previous.read_rng_state.return_value = (seeds, [108] * 32)
+    params.top_k = 65
+    adapter._sampling(params, torch.zeros(32), reset_state=False)
+    assert wide.state is not previous and not wide.state.short
+    assert wide.state.update.call_args.kwargs["seeds"] == seeds
+    assert wide.state.update.call_args.kwargs["counters"] == [108] * 32
