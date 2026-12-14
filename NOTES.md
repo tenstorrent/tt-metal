@@ -190,3 +190,33 @@ job1812.sh from the 1801 recipe; box folder /mnt/raid/smarton/fasth3-c21u08/t181
 2. LightX2V: pre-checks, `ttp detach dec1812l1 --lock yyz2-d35u02 --idle-ok ... -- .../run1812.sh lightx2v l1 570`.
 3. Both pass + checks pass: `git checkout <land branch>`, `ttp push --detach`; landed note; `fasth3-gap-row beyond-list`
    (no row of its own in fasth3-rows-owners.json); sulphur note; SENT / ROWS notes; `tp-commit --check`; result.json.
+
+## 19:44 PST 12-13 (run 7154): Flash job f2 passed on the land head, LightX2V job l1 running
+
+Land head 232250cdd29cbf23905d86a26fb348bb2b500962 (one commit on origin/ltx-rt 29a2f8f5d5cc): keyframe keep only.
+`ttp checks --target origin/ltx-rt`: 4 checks passed on 232250cdd29c (state/runs/7154/checks.log). `ttp slop` rc 0.
+
+Job f2 (Flash, exact land head, yyz2-d35u02, 19:35:16-19:38:54 PST, 220 s, rc 0, load1 2.66 at start, 4.8-11.2 in clips):
+- first+last: fl-fresh (key=0) wall 10.645 enc 0.431 kf 0.159 den 8.554 vae 1.379; fl-miss 10.269 kf 0.165;
+  fl-hit 10.210 kf 0.005 den 8.662 vae 1.381; fl-hit-2 10.305 kf 0.006. Frames sha 6b259aa8743c on all four.
+  fl-hit-newprompt 10.551 enc 0.340 kf 0.006.
+- text: t-cold 10.760 (enc 0.533), t-warm 10.096 (enc 0.194 den 8.425 vae 1.384), t-newprompt 10.027. sha 401307c682b2.
+- exports: first+last f770c2dbfeb6 (5,501,241 bytes) base = head = f1's; text 3e9403452726 (9,238,391 bytes) base = head = f1's.
+- decodes 20 of 20 equal; decode 1.366-1.370 s (device 0.66-0.68, readback 0.04-0.05, join 0.57-0.60, blend 0.011, prep 0.027, upload 0.02).
+- reconcile: fl-hit steps end 2.323 4.46 6.604 8.747 (2.14 s a forward), sections 10.130 of wall 10.210, residue 0.080;
+  t-warm steps 2.436 4.504 6.572 8.64 (2.068 s), sections 10.060 of 10.096, residue 0.036.
+Results: /home/smarton/fasth3/data/decode-bundle/f2/. Box time recorded (f1 270 s, f2 220 s).
+
+Job l1 (LightX2V first+last, same head): `dec1812l1`, pid 1052813, submitted 19:39:25 PST under the yyz2-d35u02 lock.
+rc: /home/smarton/fasth3/tt-metal/tt-project/state/runs/7154/dec1812l1.rc (log beside it).
+retry_when: /home/smarton/fasth3/tt-metal/tt-project/harness/bin/ttp detach --check /home/smarton/fasth3/tt-metal/tt-project/state/runs/7154/dec1812l1.rc
+
+Next, in order:
+1. l1 ended: rsync yyz2-d35u02:/mnt/raid/smarton/fasth3-d35u02/t1812/out/l1/{results.jsonl,run.log} to
+   /home/smarton/fasth3/data/decode-bundle/l1/; `python3 /home/smarton/fasth3/data/decode-bundle/judge1812.py <results.jsonl>`;
+   pass = frames sha of l-fl-fresh = l-fl-miss = l-fl-hit = l-fl-hit-2, decode arms equal, exports base-a = head-a.
+   `fasth3-box-hours add yyz2-d35u02 1812 <s> "decode bundle check of land head 232250cdd29c, LightX2V (job l1)"`.
+2. Pass and origin/ltx-rt still 29a2f8f5d5cc: `git checkout ...-land`, `ttp push --detach` (`--land` if refused).
+3. Landed: `ttp note "landed: <sha> ..."`, `fasth3-gap-row beyond-list 0.158 <sha> 1812`, note to sulphur,
+   `ttp note "SENT decode bundle: <id>"`, `ttp note "ROWS decode bundle: ..."`, result.json (no_push, landed commit named).
+Order 5585 (19:37 PST): nothing changes in the plan; the hand-off gives the exact cuts as plain rows for the projection.
