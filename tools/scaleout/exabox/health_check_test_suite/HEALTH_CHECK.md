@@ -179,7 +179,7 @@ The step has its own timeout (45 min daily, 120 min weekly): the runner gets SIG
 then SIGKILL.
 
 **Time.** Measured on BH galaxies: `didt_runner_daily` ~7 min when it passes; `didt_runner_weekly` ~32 min when
-every screen passes (the NOC screens ~1-1.5 min each with their reset; a NOC hang adds up to ~3 min, the test's launch
+every screen passes (the NOC screens ~1-1.5 min each with their reset; a NOC hang adds up to ~5 min, the test's launch
 wait), plus one full-mesh VF sweep per step with new ND chips (each chip is swept once per run, and all
 sweeping in the run stops at 45 min, `budget_s`). `run_health_check.py`'s tier limits (`TIER_TIMEOUT_MINUTES`:
 weekly and deploy 180 min, full 210 min) cover the weekly step's whole 120-min timeout. `daily` gets 60 min, needed

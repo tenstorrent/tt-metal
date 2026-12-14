@@ -110,7 +110,7 @@ PYTESTS = {
 # status.json naming each failing chip by BDF, tray and ASIC. The runner resets the galaxy before each of its attempts.
 # Measured on BH galaxies: the daily config (minimal matmul, 1000 iterations) ~7 min when it passes; the weekly config
 # (8 screens, then the 3 NOC integrity screens at ~1-1.5 min each) ~22-32 min when everything passes, up to 45 min
-# more when chips need a VF sweep (budget_s bounds all sweeping in the run), up to ~3 min more when a NOC screen hangs.
+# more when chips need a VF sweep (budget_s bounds all sweeping in the run), up to ~5 min more when a NOC screen hangs.
 # timeout_s bounds a wedged run; the fleet harness's own 30-minute wall still applies.
 DIDT_RUNNER = "tests/didt/didt_runner.py"
 # The runner configs a health check may start: its --config argument is looked up here, never passed on as given.
