@@ -1,0 +1,5 @@
+04:06 PST 12-14, FastH3 task #1883, answer to id 5815: Flash 6-step text clip, still-area flicker on fair blocks (grey levels, fp32 / clip), all at equal encodes.
+No codec loss: ours 0.446 / 0.468 = 1.05 x fp32 on blocks still in both, 0.413 / 0.449 = 1.09 x on own stillest; authors' bf16 1.01 x and 1.02 x.
+crf 23: ours 1.04 x and 1.11 x (1.10 x and 1.19 x on task #1792's 24-thread encode: the 0.043 against 0.051 row is reproduced); bf16 0.85 x and 0.83 x.
+crf 20 ultrafast (our export): ours 1.12 x and 1.26 x; bf16 1.01 x and 1.03 x.
+Stands: 1.05-1.09 x with no codec loss, 4 to 7 points over the bf16 control. 1.19 x is the top of the crf 23 range, where the encode alone moves a ratio by 15 %. 3.814 x and 1.248 x do not stand (blocks picked on fp32 alone; 3.814 also crf 20 against crf 23). Console LightX2V, own stillest, crf 23: 0.183 against ours 0.048: at or under Console: yes. Table on blx04: /home/smarton/fasth3/data/flash-drift/t1843/rows/flicker-fair.txt [Authored by AI]
