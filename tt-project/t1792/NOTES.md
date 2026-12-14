@@ -186,3 +186,42 @@ Next, in order:
 - Next: read each rc (`ttp detach --check <rc>`), record box hours per device job, post rows1's forward-1 row,
   `rows1792.sh small text` once to check the clip-name key of rows.jsonl for `clips`, then hand off `waiting` on
   ref-text-s42/DONE with `on_pass_cmd` `ttp lock --cpu yyz2-c21u08 -- bash tt-project/t1792/rows1792.sh all text`.
+
+## 17:10 PST 12-13 (run 7104, after the 5th compaction): state at the hand-off
+
+Done
+- All four device dumps of our port are on the box (dev-out/{text,fl,text4,fl4}, DONE, 4 rows each). No further
+  device job of mine is planned, so nothing of mine runs after 21:00 PST.
+- First row against the authors (text, 6-step grid, forward 1 of 6, dense): video velocity PCC 0.9977 (rel err
+  6.83 %), latent after the forward PCC 1.0000 (0.32 %), audio velocity PCC 0.9996; sigma grid gap 0; start noise
+  equal on the host, 0.166 % apart after bf16 on the device.
+- Our sparse arms against our own dense arm (text, 6 forwards), final latent PCC: t2 (sparse 2-4) 0.8473,
+  nv (sparse 3-6) 0.9547.
+- devfl4's sender ended rc 255 (ssh dropped) while the box job ran on to rc 0; about 45 s of device time were
+  outside my lock. Noted at 17:05 PST. The sender is not fixed: no more device jobs.
+
+Detached, run 7104 (rc and log in tt-project/state/runs/7104/)
+- watch1792: every 300 s one read-only ssh; when a case's reference is DONE it runs `rows1792.sh cmp`, `small`,
+  `clips` for it and writes /home/smarton/fasth3/data/flash-authors-ref/rows/<case>.made. Ends 0 when all four
+  cases are made; deadline 05:00 PST 12-14 (exit 4); queue failure -> rows/queue.failed, exit 5.
+- own3: `rows1792.sh own` for fl, text4, fl4 (sparse arms against our own dense arm), waits on the box lock
+  (task 1801 holds it exclusively since 17:01 PST).
+- smalltext: `rows1792.sh small text`, same wait. With `set -e` it stops if the reference folder has no file yet.
+
+The wake
+- Probe: `bash tt-project/t1792/probe1792.sh tt-project/state/runs/7104/watch1792.rc` (local files only): exit 0
+  when rows/<case>.made exists without rows/<case>.read, when rows/queue.failed exists, or when the watcher ended.
+- Then: read rows/<case>-forwards.txt and rows/<case>-clip-<arm>.txt, look at the sheets in rows/<case>-clip-<arm>/
+  BEFORE any number (model accuracy method), post `ROWS flash vs authors: ...` (4-step: `ROWS flash 4-step vs
+  authors: ...`), `ttp obligation progress o879/o885`, `touch rows/<case>.read`, hand off waiting on the same probe.
+- `clips` (clipcmp1792.py through fasth3-cpu) is untested end to end: if rows/<case>.made says "clips rc" other
+  than 0, read rows/<case>-watch.log, fix, and run `bash tt-project/t1792/rows1792.sh clips <case>`.
+- If the watcher is gone (rc file exists, cases left): start it again with
+  `ttp detach watch1792b --idle-ok "waits on the CPU renders" --step none -- bash tt-project/t1792/watch1792.sh`
+  and use the new rc path in the probe.
+- hand-off builder: `python3 tt-project/t1792/handoff1792.py <result.json> <extra.json with "message">`.
+
+True times of the authors' CPU renders at 26 min a forward: 6-step text about 19:10 PST, first + last about
+22:10 PST, 4-step text about 00:10 PST, first + last about 02:15 PST (o885 is due 02:00 PST).
+
+At the very end of the task: remove /mnt/raid/smarton/fasth3-t1792 on the box, close ledger entries 10053, 10096.
