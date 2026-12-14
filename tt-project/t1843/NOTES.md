@@ -467,3 +467,50 @@ Exact next steps:
 2. `cmp/OK-refend` (about 02:30 PST, later if the re-timing task pauses the render: state T = still waiting): six-forward
    `ROWS flash authors bf16 vs fp32: f1..f6 ...` with the final latent and clip rows; the reading; `ttp obligation
    receipt o913`; hand-off `done` with the fix as a code follow-up.
+
+## State at 01:40 PST 12-14 (run 7289, after the 3rd compaction)
+
+Done since 01:28 PST:
+- Broker job 096 (`dev-hifi4mid`, HiFi4 with half-block points, 12 slots) ended clean: 108 s, job.rc 7 (partial by
+  design), box hours booked 01:26 PST. Two device runs at HiFi4 give bit-equal block outputs (blocks 2, 10, 19, 30,
+  proj_in checked), so the device is deterministic run to run.
+- Watcher d (`watch1843d.sh`) ended 01:31 PST. Its `cmp/halves-f1-hifi4mid-d-vs-abf16.txt` is WRONG in the attention
+  half and input rows of blocks 10, 17, 26, 30, 35, 40, 43: `halves1843.py` takes a block's input from the last
+  earlier block the folder has, and `dev-hifi4mid` has only 12 slots. Use
+  `cmp/halves-f1-hifi4mid-merged-vs-abf16.txt` instead (side B = `dev-hifi4mid-merged/blocks-f1`: links to all of
+  `dev-hifi4/blocks-f1` plus the 12 `.mid.pt` files). Compact table: `halvestab1843.py LABEL=FILE ... --stream video`.
+- HiFi4 halves, forward 1, video, each half's own contribution against the authors' bf16, rel %,
+  HiFi4 | HiFi2 | control (authors' bf16 against fp32):
+  b0 attn 1.92 | 2.07 | 0.42, ff 1.53 | 1.85 | 0.83;  b1 attn 4.24 | 4.37 | 0.96, ff 0.90 | 1.06 | 0.50;
+  b2 attn 2.48 | 4.62 | 0.63, ff 2.80 | 5.07 | 1.55;  b10 attn 5.32 | 5.43 | 0.99, ff 5.82 | 5.78 | 5.31;
+  b17 attn 3.77 | 4.26 | 0.94, ff 4.04 | 4.31 | 1.96;  b18 attn 4.60 | 5.01 | 1.20, ff 6.85 | 6.62 | 2.11;
+  b19 attn 3.97 | 4.32 | 1.07, ff 5.45 | 6.63 | 2.32;  b26 attn 5.10 | 5.82 | 1.28, ff 5.14 | 5.37 | 1.58;
+  b30 attn 10.20 | 10.87 | 2.84, ff 14.20 | 14.96 | 4.22;  b35 attn 18.95 | 20.04 | 7.18, ff 23.10 | 24.34 | 8.66;
+  b40 attn 35.45 | 37.00 | 16.26, ff 44.84 | 46.79 | 20.18;  b43 attn 29.70 | 31.25 | 14.05, ff 37.03 | 36.84 | 16.37.
+  Reading: HiFi4 on every matmul moves a block's halves by 5-10 % only (block 2 apart). The attention half stays 4-5
+  times the control. So matmul fidelity is not what makes the excess inside the blocks; HiFi4's gain at the velocity
+  (6.83 -> 4.79 %) is made at norm_out / proj_out (12.69 -> 7.28 % at HiFi2, 10.97 -> 5.32 % at HiFi4).
+- Code read at 721c4cfd08d2 (a subagent's read, NOT measured): the attention op (SDPA) runs with
+  `fp32_dest_acc_en=False` (scores, row sums and the running output kept in bf16 over the key chunks;
+  attention_minimax_h3.py:349-354, ring_joint_sdpa_program_factory.cpp:2513-2517) and its softmax uses an approximate
+  exp that is hard-coded in the kernel (sdpa/device/kernels/compute/compute_streaming.hpp:385, 997); no env key and
+  not the HiFi4 arm reaches either. to_out, ff2 and adaln_proj have no fidelity key (HiFi2). Weights are bf16
+  everywhere (no bfp8). These are the candidates for the attention half; a split inside the attention half would
+  prove it.
+- Control, free-running, forwards 1-4 (`cmp/ref-bf16-vs-fp32-f1-f4.txt`), the authors' bf16 against their fp32:
+  velocity PCC 0.999809, 0.984967, 0.960182, 0.963160 (rel 1.97, 17.18, 28.00, 26.93 %); audio velocity PCC
+  0.99995, 0.99986, 0.99883, 0.99818; latent after forward 4 PCC 0.961904 (rel 27.3 %). Ours free-running
+  (task 1792): 0.9977, 0.9503, 0.9261, 0.9352, 0.9244, 0.9046, final latent 0.880.
+- Control pid 2113660: forward 5 at block 28 of 50 at 01:36 PST; forward 5 ends about 01:55, forward 6 about 02:32,
+  then the decode. Wake probe of this run's hand-off: `tt-project/t1843/probe1843c.sh` (exit 0 at `cmp/OK-refend`
+  or after 04:30 PST; a paused render, state T, just means still waiting).
+
+Exact next steps:
+1. Post the notes (HiFi4 halves row; `ROWS flash authors bf16 vs fp32: f1..f4`), follow-on to ltx-rt-mac
+   (`ttp note --reply a63c65cbf6b9ebc4`, under 1000 characters), `ttp obligation progress o913`.
+2. At `cmp/OK-refend`: `cat cmp/ref-bf16-vs-fp32-end.txt` on the box: `ROWS flash authors bf16 vs fp32: f1..f6 ...`
+   with the final latent row and the clip rows (the control's clip in `ref-text-s42-bf16/`; the authors' fp32 clip
+   on blx04 under `/home/smarton/fasth3/data/flash-authors-ref/`); the final reading; `ttp obligation receipt o913`;
+   rsync `cmp/*.txt` to `/home/smarton/fasth3/data/flash-drift/t1843/cmp/`; hand-off `done`, `no_push`, with the fix
+   as `kind: code` follow-ups (proj_out / norm_out at HiFi4; SDPA fp32 accumulation and exact exp behind a switch,
+   each with its measured cost and the split that proves it).
