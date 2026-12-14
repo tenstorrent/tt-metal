@@ -233,6 +233,28 @@ def c_controls(L, args, kw):
         facts["ok"] = True
         c_write(facts)
         return
+    if (C_OUT.parent / "qladder").exists():
+        # Job 159: k chunk 1024 does not fit L1 at the model's q chunk. The same two paths at three k chunks with half
+        # the q chunk, and with a quarter if 1024 still does not fit there, so the k chunk has a third point.
+        facts["only"] = "qladder"
+        run("orig", pc, ckc)
+
+        def ladder(q_chunk):
+            fits = True
+            for k_chunk in (pc.k_chunk_size * 2, pc.k_chunk_size, pc.k_chunk_size // 2):
+                chunks = dict(q_chunk_size=q_chunk, k_chunk_size=k_chunk)
+                fits &= run(f"stream_bf16_q{q_chunk}_k{k_chunk}", c_pc(pc, **chunks), ckc)
+                if has:
+                    forced = c_pc(pc, force_legacy_compute=True, **legacy, **chunks)
+                    fits &= run(f"legacy_bf16_q{q_chunk}_k{k_chunk}", forced, ckc)
+            return fits
+
+        if not ladder(pc.q_chunk_size // 2):
+            ladder(pc.q_chunk_size // 4)
+        facts["end"] = c_box()
+        facts["ok"] = True
+        c_write(facts)
+        return
     if has:
         facts["stop_rule_fits"] = run("legacy_bf16", c_pc(pc, force_legacy_compute=True, **legacy), ckc)
     run("orig", pc, ckc)
