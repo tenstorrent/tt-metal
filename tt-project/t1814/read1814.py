@@ -36,11 +36,11 @@ for r in rows(D / "results.jsonl"):
     b = ref.get(r["clip"]) or {}
     same = [r.get(k) == b.get(k) and r.get(k) is not None for k in ("frames_sha256", "audio_sha256")]
     equal += all(same)
-    s = r.get("sections_s") or {}
+    s = r.get("stages") or {}
     print(f"{r['clip']}: {r['call_s']} s (1803: {b.get('call_s')}), first of process {r.get('first_clip_of_process')}, "
           f"compiles {r.get('program_cache_misses')}, rungs {r.get('buckets_seen')}, load {r.get('load1')}, "
           f"frames {'equal' if same[0] else 'DIFFER'}, sound {'equal' if same[1] else 'DIFFER'}")  # fmt: skip
-    print("   " + ", ".join(f"{k[:-2]} {s.get(k)} ({(b.get('sections_s') or {}).get(k)})" for k in PARTS)
+    print("   " + ", ".join(f"{k[:-2]} {s.get(k)} ({(b.get('stages') or {}).get(k)})" for k in PARTS)
           + f", forwards {s.get('forward_s')}")  # fmt: skip
 missing = [c for c in WANT if c not in got]
 print(f"hashes equal {equal} of {len(got)}; missing {missing or 'none'}")

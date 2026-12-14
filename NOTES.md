@@ -60,3 +60,26 @@ State at 18:47 PST 12-13 (run 7137).
 - Push: `git checkout ttp/t1814-warm-up-for-the-split-recipe-with-a-voic-land`, `git fetch origin ltx-rt`; tip still
   3813ba32da5b: `ttp push --detach`. Tip moved: cherry-pick the code commit onto it, redo checks and lane; if only tests moved
   the device check of the models/ code still holds (say so).
+
+## State 19:24 PST 12-13 (done: landed, note sent)
+
+- ltx-rt moved to 38482fb60f57 while the device job waited (one commit, only `test_lowres_steps_minimax_h3.py`). The
+  land branch was rebased cleanly: head **d57307c1cdd5** (same patch-id as 9d749251aa44, the staged and device-checked
+  head; `models/tt_dit/pipelines` identical). `ttp checks`: 4 of 4 passed on d57307c1cdd5. The ponytail lane ran on
+  9d749251aa44 (pass, no findings); not rerun on the rebased head (91 added lines, same patch).
+- Device job `t1814-wu1-1-031247` on yyz2-d30u08, 19:12:51-19:16:16 PST, 208 s, rc 0, tree 9d749251aa44, results in
+  `/home/smarton/fasth3/data/split-voice-warmup/out1814/wu1` (`tt-project/t1814/read1814.py` prints the table):
+  - `warm_split_voice()` in a process that had run nothing else: **31.625 s** (after a 41.4 s load, served ladder set).
+  - voice clips, split recipe: s44 (first real clip) **8.586 s**, s42 8.013 s, s43 8.037 s; `program_cache_misses` 0 in
+    all five stages on all three. 1803's rows: 32.209 s first, 8.122 / 8.079 / 8.003 s steady.
+  - first minus steady 0.56 s: picture + voice encode 0.412 against 0.008 s (the first clip encodes its own new
+    pictures and voice, clips 2 and 3 reuse the kept rows) +0.40; between forwards 0.614 against 0.485 +0.13; prompt
+    encode +0.03. So the spec's 0.3 s line is missed in call seconds (0.56) and met like for like (0.16).
+  - plain pair (t2va v1t, key set, does nothing there): 19.329 s warm clip, 9.245 s clip (1803: 19.376, 9.222).
+  - frames and sound hashes equal 1803's rows: 5 of 5.
+  - `pull -tip rc=23` in the chain log: the optional pull of a `wu1-tip` folder this job never writes; harmless.
+- Pushed with `ttp push --detach`: d57307c1cdd5 on origin/ltx-rt at 19:20 PST. Notes: ROWS, landed, SENT. Reply note
+  to sulphur: f46398a8e989466e (reply to 4f8a602a28c8411f). Obligation o891: receipt recorded. Box-hours row: 208 s.
+- Not done, named in the hand-off: the seconds the key adds after the tree's own warm-up (estimate 16-28 s by 1803's
+  stage split, unmeasured); the call from `warmup()` at build on the device (CPU test only); other lengths and ratios;
+  what the 0.40 s reference encode costs a stream whose pictures change each clip.
