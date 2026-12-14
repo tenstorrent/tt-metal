@@ -271,16 +271,16 @@ def test_from_hf_builds_a_qwen3(tmp_path):
 def test_a_load_that_leaves_a_parameter_at_its_initial_value_is_refused(tmp_path, monkeypatch, expect_error):
     """Qwen3's loader leaves a parameter its table doesn't map at its initial value (a LoRA adapter, say). The base
     model from_hf loads has none, so one left at init is a weight the checkpoint lacks, and would train from noise."""
-    import ttml.models.qwen3.safetensors_loader as qwen3_loader
+    import ttml.models.qwen3.hf_format as qwen3_hf_format
 
     _qwen3(tmp_path, tied=True)
-    full = qwen3_loader.hf_layout
+    full = qwen3_hf_format.hf_layout
 
     def short_one(config, parameter_names=None, root="Qwen3"):
         layout = full(config, parameter_names, root)
         return {name: layout[name] for name in sorted(layout)[1:]}
 
-    monkeypatch.setattr(qwen3_loader, "hf_layout", short_one)
+    monkeypatch.setattr(qwen3_hf_format, "hf_layout", short_one)
     with expect_error(RuntimeError, "has no tensor for 1 parameters of the model"):
         from_hf(tmp_path, max_sequence_length=32)
 
