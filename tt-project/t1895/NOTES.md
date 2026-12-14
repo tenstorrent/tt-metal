@@ -194,3 +194,31 @@ Open, in order:
   yyz2-d30u08, yyz2-c31u02; `ttp obligation progress o937 "<reads>"` (every 2 h); open step 1 above for ex4 s46;
   a render that died is restarted under a new detach name on its box (chain1895a.sh resumes from the last saved
   forward); a render with DONE starts open step 2.
+
+## State at 12:33 PST 12-14 (run 7498; this section wins over the ones above)
+
+Done in this run:
+- ex4 s46 restarted from the beginning 12:18:32 PST on yyz2-c21u08, CPUs 0,3-7, 6 threads (no box had a free
+  24-core block: yyz2-d26u08 load 60). Detach name `ref-ex4-s46c`, render pid 2961147, ledger #10612 (undo: touch
+  /mnt/raid/smarton/fasth3-t1895/stop on yyz2-c21u08). box-yyz2-c21u08.env: MAXLOAD=32 ONE=0 (commit ae1411216566).
+- All six author renders run off the project host since 12:18 PST: ex4 s45 (c21u08, 24 threads, forward 1 took
+  149 min, forward 2 saves about 13:10 PST, all six about 22:15-23:45 PST 12-14); ex5 s45/s46 (yyz2-c31u02, about
+  3.5 h a forward, about 07:40 PST 12-15); ex2 s45/s46 (yyz2-d30u08, paused during device jobs: 411-433 s a block
+  unpaused, 594 s a block since the start, so 20:10 PST 12-15 to 11:40 PST 12-16); ex4 s46 on 6 cores: rate not
+  read yet (estimate 5.7 h a forward).
+- pid 3395754 on the project host is the harness's ssh control connection to yyz2-d30u08, not an author-code step.
+- Nothing of ours on yyz2-d35u02; its stop file stays until the coordinator relays the serving project's note.
+
+In work: the three scorer fixes of ltx-rt-mac's 11:40 PST note (ea34e6db1dfd6bb1). `acc1895author.py.new` (beside
+the pinned file, untracked) holds the new calib (PAIR.json, receipt), eps (exact handling, receipt checks, EPS.json),
+freeze (all six controls) and case (controls checked before A is opened; per-case margins; gate()). Left: its
+selftest and CLI block, then run
+`tt-project/harness/bin/fasth3-cpu /home/smarton/fasth3/data/t1124/venv-ref/bin/python -I tt-project/t1895/acc1895author.py selftest`,
+move .new over the file, tp-commit, write AUTHOR-TOOL-PIN-v2.json (the old pin stays), reply to ltx-rt-mac with
+`ttp note --reply ea34e6db1dfd6bb1`, post the `TIME a-fl author refs:` note, `ttp obligation receipt o937`,
+AUTHOR.md section 10, result.json (waiting on the renders, probe `bash tt-project/t1895/probe1895.sh <epoch>`).
+
+Next wake: read the block rates; move ex2 s45/s46 or ex4 s46 to the first free 24-28 core block at a forward
+boundary (c21u08 CPUs 8-31 after ex4 s45 ends; yyz2-d35u02 only after the relayed note); when each R exists run
+calib three times per case in the environment of rows-v2 on yyz2-d30u08 (PAIR.json = $K/rows-v2/<case>.json), eps per
+case, freeze over all six, and only then case. No A-R figure before the freeze; no verdict of ours.
