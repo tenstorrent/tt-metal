@@ -102,3 +102,17 @@ See the bottom section "State" (updated as jobs go).
   if a hold still stands on the box (`tail` of /var/log/tt-device-broker/server.log: `HELD`), a job sent now is refused
   like job 338 was: wait for the hold to lift (probe that line), do not send into it.
   Box hours for job 334 recorded (421 s). Obligation progress o939 and o942 recorded 14:14 PST.
+
+## Update 14:20 PST (12-14): coordinator update of 14:14 PST (acked)
+- ltx-rt's tip is 866e64f2e43c (task 1913, Python only, two files, same build as 91b739f8f40b). At the wake:
+  `git fetch origin ltx-rt`; `git switch -c ttp/t1916-set-up-dependence-fix-the-adaln-table-a--land origin/ltx-rt`;
+  `git cherry-pick 6529b06a6551` (keep the Co-Authored-By line; SKIP=check-models-do-not-import-tests); new sha X;
+  rerun the unit test file by id; switch back to the task branch. Stage tree-X on the box (`git archive X` or the
+  earlier staging way, `--link-dest` against tree-6529b06a6551) and set `SHA=X` in chain.sh and time.sh, so every
+  cell, the voice cell (a) above all, runs on the final landing head. ponytail.json of that run must name X in full
+  (the diff is the same patch: re-run the review lane on X or, if the patch-id is equal, say so in the verdict file).
+- Hint: task 1913's job 335 compiles the same voice + first + last kernels on build-91b739f8f40b. Use that build only
+  if its cache is warm now (a job of task 1913 ended clean on it) and a job on it did not leave the box held;
+  otherwise stay on build-a29b7b89691c. Either way name the build beside the rows.
+- Chat has: on ltx-rt about 17:15 PST, latest 18:00 PST. My note: 18:00 PST holds only if the box is back by
+  15:45 PST. A moved time: at once a note starting `ROWS set-up fix, times:` (under 900 characters).
