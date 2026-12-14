@@ -109,3 +109,15 @@ Next
   kept off the run fell back to the project host; stopped by its pid 3942202 after about 26 s (checks.rc 143),
   nothing left. Before the next try: the guard exits 0 and the cool-off is over; read checks.out at once and
   stop the run by its pid if it says "waiting here". `--spill-free` ignores TTP_CHECKS_NO_SPILL.
+
+## Prove done, 17:48 PST 12-13 (run 7117)
+- 17:42:44 PST run (head 45a6056d414e, with my extra `pytest -q .../test_h3_clip_measures.py`): spilled to
+  yyz2-d30u08; the three push suites passed there (30.1 / 22.9 / 28.6 s, exit 0); my extra command exited 4
+  (a bare `pytest` on a spill host runs with the checks env's python, which has no numpy: conftest import).
+  ttp called it a spill-env fault and ran the checks again on the project host: stopped by its pid 4100226
+  (checks.rc 143). Not a set-up fault of the box, so no `--off`. One record in state/checks-spill-fails.json
+  (my head, sig import:numpy); it is per head and check set and holds no other run.
+- 17:46:20-17:47:57 PST run (head 13e7d49f9579 = origin/ltx-rt, push checks only): spilled to yyz2-d30u08,
+  "4 check(s) passed on 13e7d49f9579": ltx-unit 30.1 s, ltx-ref 24.0 s, h3-host 29.5 s there, the path check here.
+  Guard exit 0, lock free and load 4.3 of 64 before the start. Log: state/runs/7117/checks.log.
+- Prove worktree removed. Left: reply to 33d8fb86dd9101e8, result.json (checks.test_run_max 3 proposed).
