@@ -14,8 +14,18 @@ Times PST, 2026-12-13. Measure only (`no_push`).
   budget 360 s, stays out while anyone waits at the box lock, HELD note if too late), `read1804.py` + `read1804.sh`
   (CPU read on the box: tw / st4 / noanc), `run1804.sh` (chain, then reader; one detached run).
 
-## Running
-- See "Launch" below for the detached run's name and rc file.
+## Device job (done)
+- Detached run `run1804` (run 7107: state/runs/7107/run1804.log / .rc), launched 16:57 PST. Change ledger entry 10099
+  (folder t1804 on the box, expires 12-16 16:00).
+- Job t1804-1: 16:58:39 to 17:00:40 PST, 102 s, rc 0, box load1 7.77; box-hours row added by the sender. Log
+  /home/smarton/fasth3/data/ref-cells-base/jobs/t1804-1.log; rows out/noanchor-lx/noanc/results.jsonl.
+- Noise: hooked true on every clip; video, audio and sheet sha per seed equal task 1789's st4 rows, and the dropped
+  anchor block equals st4's anchor block (checked against out/fwd-lx/read/noise.json). 1008 condition rows (st4 2016).
+- First read from the job's own per-frame mean Y (whole frame, as levels; the reader's rows leave a 16-pixel border
+  out): the clips are FLAT at a low level from frame 0 on, they do not fall:
+  s42 mid(60-180) 81.7 (-46.8 vs 128.5), f0 85.7; s43 89.7 (-38.8), f0 89.4; s44 89.1 (-39.4), f0 92.9.
+  Whether that is dark by the look is not yet judged (rule: both the number and the look).
+- 17:01 the reader (second half of run1804) waits at the CPU lock behind task 1793's device job.
 
 ## Next step
 1. When the detached run ended: `tail -n 40 <run folder>/run1804.log`; job log
