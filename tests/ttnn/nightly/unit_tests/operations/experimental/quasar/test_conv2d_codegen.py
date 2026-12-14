@@ -577,6 +577,69 @@ def test_force_codegen_raises_outside_its_scope(device, expect_error):
         force_codegen(**_small_call(device, bias_tensor=None), return_output_dim=False, return_weights_and_bias=False)
 
 
+@quasar_only
+def test_route_refuses_tiles_other_than_32x32(device):
+    """The planner and the kernels read 32x32 tiles only: an input of 16x32 tiles stays native."""
+    x, _, _ = random_values(1, 16, 16, 32, 32, (3, 3))
+    tiled = ttnn.from_torch(x, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, tile=ttnn.Tile((16, 32)))
+    route = codegen_route(**_small_call(device, input_tensor=tiled))
+    assert not route["routes"] and route["scope_refusal"] == "tile: not 32x32", route
+
+
+@quasar_only
+def test_route_refuses_a_window_wider_than_the_padded_input(device):
+    """A 3x3 window at stride 2 over a 2x2 input without padding has no output, not one cropped window: the call stays
+    native, which reports it."""
+    x, weight, bias = random_values(1, 2, 2, 32, 32, (3, 3), nhwc=True)
+    arguments = call_arguments(
+        device,
+        put(x, "host", device),
+        weight,
+        bias,
+        1,
+        2,
+        2,
+        (2, 2),
+        (0, 0),
+        compute_config=device_config(device, compute_config(False)),
+    )
+    route = codegen_route(**query_arguments(arguments))
+    assert not route["routes"] and route["scope_refusal"] == "the window does not fit the padded image", route
+
+
+@quasar_only
+def test_codegen_weight_is_refused_on_the_native_path(device, expect_error):
+    """A weight the codegen path prepared in a layout of its own (16 input channels of a 3x3 window: rows padded to
+    whole tiles), passed to a call the native op runs (one with an output memory_config), raises: the native op would
+    read its rows in its own layout."""
+
+    def arguments():
+        x, weight, bias = random_values(1, 12, 12, 16, 64, (3, 3), nhwc=True)
+        return call_arguments(
+            device,
+            put(x, "host", device),
+            weight,
+            bias,
+            1,
+            12,
+            12,
+            (1, 1),
+            (1, 1),
+            compute_config=device_config(device, compute_config(True)),
+        )
+
+    a = arguments()
+    assert codegen_route(**query_arguments(a))["routes"]
+    out, _, (weight, bias) = ttnn.experimental.quasar.conv2d(**a)
+    a = arguments()
+    a["weight_tensor"], a["bias_tensor"], a["memory_config"] = weight, bias, ttnn.DRAM_MEMORY_CONFIG
+    assert not codegen_route(**query_arguments(a))["routes"]
+    with expect_error(RuntimeError, "the weight was prepared by the codegen path"):
+        ttnn.experimental.quasar.conv2d(**a)
+    for t in (out, weight, bias):
+        ttnn.deallocate(t)
+
+
 @pytest.mark.skipif(is_quasar(), reason="checks the non-Quasar guard")
 def test_route_leaves_every_call_to_native_off_quasar(device, expect_error):
     """Off Quasar the architecture gate refuses a call the route takes on Quasar, and force-codegen refuses it before
@@ -629,6 +692,37 @@ def test_routed_call_gives_the_convolution(device, name):
     assert again.memory_config() == first.memory_config()
     assert torch.equal(ttnn.to_torch(again), ttnn.to_torch(first)), "a second call gives a different output"
     for t in (first, again, prepared_weight, prepared_bias):
+        ttnn.deallocate(t)
+
+
+# One of the smaller calls of each design.
+CACHE_CASES = [
+    "resnet50_layer3_conv2_full",
+    "resnet50_layer2_conv2_full",
+    "resnet50_layer3_conv1_b16",
+    "yolov8l_3x3_512_64_20",
+    "yolov8l_1x1_1280_512_40",
+]
+
+
+@quasar_only
+@pytest.mark.parametrize("name", CACHE_CASES)
+def test_cache_hit_binds_the_new_tensors(device, name):
+    """A second call of the same shapes with other values, made while the first call's tensors are still allocated (so
+    its own are at other addresses), reuses the first call's programs and gives its own convolution."""
+    skip_unless_device_of(name)
+    first_arguments, *_ = build(name, device)
+    first, _, first_prepared = ttnn.experimental.quasar.conv2d(**first_arguments)
+    entries = device.num_program_cache_entries()
+    assert entries > 0
+    arguments, x, weight, bias = build(name, device, seed=1)
+    out, _, prepared = ttnn.experimental.quasar.conv2d(**arguments)
+    assert device.num_program_cache_entries() == entries
+    expected = expected_of(arguments, x, weight, bias)
+    got = ttnn.to_torch(out).double().reshape(expected.shape)
+    assert pcc(got, expected) >= MIN_PCC
+    assert relative_rms(got, expected) <= MAX_RELATIVE_RMS
+    for t in (first, *first_prepared, out, *prepared):
         ttnn.deallocate(t)
 
 

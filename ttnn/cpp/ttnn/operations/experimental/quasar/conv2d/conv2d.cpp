@@ -2295,6 +2295,10 @@ Conv2dResultWithOptions conv2d(
         return detail::result_to_result_with_options(
             conv2d_codegen::run(call), return_output_dim, return_weights_and_bias);
     }
+    TT_FATAL(
+        !conv2d_codegen::weight_in_codegen_layout_only(call),
+        "conv2d: the weight was prepared by the codegen path, in a layout the native op does not read, and this call "
+        "runs on the native op; pass the host weight instead");
     return detail::conv2d_native(
         input_tensor,
         weight_tensor,

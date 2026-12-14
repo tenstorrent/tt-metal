@@ -117,6 +117,10 @@ void Conv2dCodegenDeviceOperation::validate_on_program_cache_miss(
     TT_FATAL(inputs.input.is_allocated() && inputs.weight.is_allocated(), "conv2d codegen: operands not on device");
     TT_FATAL(inputs.output.is_allocated(), "conv2d codegen: the output is not allocated");
     TT_FATAL(
+        inputs.weight.device() == inputs.input.device() && inputs.output.device() == inputs.input.device() &&
+            (!inputs.bias.has_value() || inputs.bias->device() == inputs.input.device()),
+        "conv2d codegen: an operand is not on the input's device");
+    TT_FATAL(
         inputs.bias.has_value() == params.plan.geo.has_bias, "conv2d codegen: the plan was sized for another bias");
 }
 

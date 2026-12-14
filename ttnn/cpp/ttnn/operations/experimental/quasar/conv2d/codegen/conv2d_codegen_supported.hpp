@@ -72,8 +72,10 @@ bool supported_execution_controls(const Conv2dCall& call);
 
 // Why the codegen conv2d does not take the call (empty: it does): a property outside its scope or a malformed call,
 // and three restrictions of this route: a bfloat16 bias, an input not sharded in
-// DRAM, and a weight and bias on the device only in the layout this route prepares them in (a [1, 1, K, W] tile
-// tensor in DRAM whose rows are the call's window in one of its two forms, and a [1, 1, 1, W] tile bias).
+// DRAM, and a weight and bias on the device only in the layout this route prepares them in (a [1, 1, K, W] tensor of
+// 32x32 tiles in DRAM whose rows are the call's window in one of its two forms, and a [1, 1, 1, W] bias of 32x32
+// tiles). The planner and the kernels read 32x32 tiles only, and the program runs on the input's device, so a tiled
+// input of other tiles, or a weight or bias on another device, also stays native.
 std::string scope_refusal(const Conv2dCall& call);
 
 // The plan plan_of gives the call (or its refusal). The L1 budget of an input the op uploads into L1 is the bank's
@@ -93,6 +95,11 @@ PadRegimes pad_regimes_of_call(const Conv2dCall& call, const Plan& plan);
 
 // Calls the codegen path takes correctly but runs slower than the native op. None so far.
 bool is_demoted(const Conv2dCall& call);
+
+// The call's weight is one this route prepared (its shape is the route's for the call) in a layout the native op
+// does not read: its logical shape is not the native op's [1, 1, C_in * kH * kW, C_out]. The native op checks a
+// device weight's shape only loosely, so such a weight must not reach it.
+bool weight_in_codegen_layout_only(const Conv2dCall& call);
 
 // The architecture gate: Quasar only, on the device the call runs on. The codegen path is validated on Quasar alone,
 // so on every other architecture the call stays on the native op.
