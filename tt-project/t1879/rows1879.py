@@ -15,6 +15,7 @@ import sys
 
 D = os.environ.get("ROWS1879_DIR", "/home/smarton/fasth3/data/t1879/vb")
 DIMS = ["subject_consistency", "background_consistency", "motion_smoothness", "imaging_quality"]
+TF = "temporal_flickering"  # scored as a list of its own (nvsched-tf.list): a failure there cannot cost the other rows
 CASES = [("A-fl", "nvsched-af.list", "d0", "d5"), ("B-fl", "nvsched-bf.list", "d0", "d3")]
 
 
@@ -45,6 +46,14 @@ def logs(name):
     return out
 
 
+def both(p, k):
+    """The VB row of an nvsched clip with its temporal_flickering row (list nvsched-tf, same log name) merged in."""
+    r = dict(vb(p) or {})
+    r.update(vb(logs("nvsched-tf.list").get(k, "")) or {})
+    r.pop("tag", None)
+    return r or None
+
+
 def num(v):
     return "-" if v is None else "%.4f" % v
 
@@ -63,7 +72,7 @@ def repeats():
     """{label: [rows]} of the clips scored more than once."""
     af = logs("nvsched-af.list")
     base = [k for k in af if k.endswith("-s42-d5")]
-    reps = [vb(af[k]) for k in sorted(af) if "-s42-d5" in k and (k in base or "-rep" in k)]
+    reps = [both(af[k], k) for k in sorted(af) if "-s42-d5" in k and (k in base or "-rep" in k)]
     a = logs("a-fl.list")
     tw = [vb(p) for k, p in sorted(a.items()) if "tw-s42" in k]
     return {"A-fl dense twin, seed 42 (task 1882)": reps, "A-fl 4-step twin, seed 42 (task 1857)": tw}
@@ -73,7 +82,7 @@ def cmd_repeat():
     print("| clip scored again (same bytes) | dimension | scorings | values | max minus min |")
     print("|---|---|---|---|---|")
     for label, rows in repeats().items():
-        for dim in DIMS + ["dynamic_degree"]:
+        for dim in DIMS + [TF, "dynamic_degree"]:
             vals = [r[dim] for r in rows if r and dim in r]
             if not vals:
                 continue
@@ -94,10 +103,10 @@ def cmd_nvsched():
                 if "-rep" in k:
                     continue
                 if k.endswith("-s%d-%s" % (seed, arm)):
-                    a = vb(p)
+                    a = both(p, k)
                 elif k.endswith("-s%d-%s" % (seed, dense)):
-                    d = vb(p)
-            for dim in DIMS:
+                    d = both(p, k)
+            for dim in DIMS + [TF]:
                 s, n = spread(reps, dim)
                 rep = "-" if s is None else "%.6f (%d scorings)" % (s, n)
                 av, dv = (a or {}).get(dim), (d or {}).get(dim)
