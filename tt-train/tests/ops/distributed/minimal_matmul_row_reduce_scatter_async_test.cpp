@@ -559,7 +559,7 @@ TEST_F(Mesh4x1MinimalMatmulRowReduceScatterAsyncTest, Rank4Operands) {
     }
 }
 
-TEST_F(MinimalMatmulRowReduceScatterAsyncTest, BatchEntries) {
+TEST_F(Mesh4x1MinimalMatmulRowReduceScatterAsyncTest, BatchEntries) {
     constexpr uint32_t batch = 3;
     Problem p = make_problem({batch * 1024, 64, 128}, ring_size());
     p.batch = batch;
@@ -571,7 +571,7 @@ TEST_F(MinimalMatmulRowReduceScatterAsyncTest, BatchEntries) {
 }
 
 // With transpose_a the batch entries stack along K: the product is that of the [K, M] matrix.
-TEST_F(MinimalMatmulRowReduceScatterAsyncTest, TransposeABatchEntries) {
+TEST_F(Mesh4x1MinimalMatmulRowReduceScatterAsyncTest, TransposeABatchEntries) {
     constexpr uint32_t batch = 2;
     const Problem p = make_problem({512, batch * 128, 384}, ring_size(), false, true);
     DeviceInputs in = upload(p, false, 2, true);
