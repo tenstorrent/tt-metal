@@ -5,7 +5,7 @@
 set -uo pipefail
 D=$(cd "$(dirname "$0")" && pwd); K=/home/smarton/fasth3/tt-metal/tt-project/harness/templates/broker-box
 export BROKER_BOX_STATE=$D/broker
-BOX=yyz2-d30u08; L=/mnt/raid/smarton/fasth3-d30u08; Q=$L/t1916; SHA=6529b06a6551; TREE=$Q/tree-$SHA; B=$L/build-91b739f8f40b
+BOX=yyz2-d30u08; L=/mnt/raid/smarton/fasth3-d30u08; Q=$L/t1916; SHA=6529b06a6551; TREE=$Q/tree-$SHA; B=$L/build-a29b7b89691c
 mkdir -p $D/broker $D/rows
 order() { # box order: while a task 1908 job runs or waits, send only after two reads 40 s apart show none
   local s seen=0 clear=0
@@ -25,9 +25,8 @@ while read -r tag want wantsound args; do
     $K/send.sh run $BOX 1916 $tag 570 "t1916 set-up fix proof $tag" -- bash $Q/bin/job1916.sh $TREE $SHA $B $args
     rc=$?; echo "chain: $tag try $try rc $rc at $(TZ=America/Los_Angeles date +%H:%M:%S) PST"
     [ $rc = 7 ] && continue
-    # a cold kernel cache (the first jobs of a new build): an arm that ran into pytest's timeout compiled kernels the
-    # next try finds, so that try is sent again; any other failure stops the chain
-    [ $rc = 6 ] && timeout 40 ssh -o BatchMode=yes -o ConnectTimeout=15 $BOX "ls -t $Q/out/$tag/run-*.log | head -1 | xargs grep -q 'Failed: Timeout'" && continue
+    # an arm that ran into its time limit is never sent again by itself: job 334 ended that way on a cold kernel
+    # cache and the broker's post-job reset did not bring the mesh back (12-14); the chain stops and a person looks
     break
   done
   timeout 60 ssh -o BatchMode=yes -o ConnectTimeout=15 $BOX "cat $Q/out/$tag/rows.jsonl; grep -E \"^job1916|=== arm\" $Q/out/$tag/job.log" > $D/rows/$tag.jsonl 2> /dev/null

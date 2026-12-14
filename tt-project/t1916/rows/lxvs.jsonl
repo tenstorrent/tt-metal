@@ -1,0 +1,6 @@
+{"arm": "lazy", "setup": "lazy", "req": "voice", "model": "lx", "task": "ref2va", "trace": false, "mesh": "serving", "kind": "pipeline", "trace_audio": true, "trace_denoise": false, "adaln_precompute": true, "adaln_curve": false, "key": null, "load_s": 26.5}
+{"arm": "lazy", "setup": "lazy", "req": "voice", "model": "lx", "task": "ref2va", "trace": false, "mesh": "serving", "kind": "norm1", "pc_before": 397, "pc_after": 398, "args": 0, "kwargs": {"dynamic_weight": "Tensor", "dynamic_bias": "Tensor", "dynamic_weight_includes_static": true, "dynamic_tile_row_map": "Tensor"}, "eps": 1e-05, "mesh_axis": 0, "fold": true, "dynamic_length": false, "gathers": 20, "projections": 1, "read_s": 11.5}
+job1916 tree 6529b06a6551 build build-91b739f8f40b arms lazy,first req voice mesh serving model lx left 540 s load 9.05
+=== arm lazy rc 124 after 420 s (share 400 s) log /mnt/raid/smarton/fasth3-d30u08/t1916/out/lxvs/run-lazy-1214-135216.log
+job1916: arm lazy failed; later arms not started
+job1916 ends after 420 s load 32.53

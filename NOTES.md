@@ -62,3 +62,37 @@ See the bottom section "State" (updated as jobs go).
 - Times note sent 14:04 PST: on ltx-rt about 17:15 PST, 18:00 PST stands unless a kind needs more than two tries.
 - Checks: `ttp checks --target origin/ltx-rt --detach` started 13:56 PST (result: `ttp checks --result <run>`).
 - Land: branch at 6529b06a6551 itself (child of the ltx-rt tip), `ttp push --detach`, only after every cell is PASS.
+
+## Update 14:15 PST (12-14): yyz2-d30u08 held after job 334; rig moved to the warm build
+
+- Job 334 (lxvs try 1, build-91b739f8f40b, cold kernel cache) ran into pytest's 405 s limit inside the first forward
+  (13:59:14 PST). The process closed the device and exited 6, but the broker's post-job gate found 3 chips at the busy
+  AI clock and ran `tt-smi -glx_reset` (job 339). After it: AER burst on chip 15 (0000:48:00.0), fabric check killed,
+  bridge-reset chip 15 (342), fabric check failed rc 134 (343), second reset (344), fabric check failed (345);
+  server.log 14:03:48 PST "climbing to the host rung". At 14:08 PST the ssh route to the box went down.
+  I did nothing on the box. Urgent note to Quad: 2ce78259e3b3c6fd. Times note sent (18:00 PST stands only if the box
+  is back by 15:45 PST; landing about 2 h 15 min after the box is back).
+- No proof cell has run. Stopped by me (`ttp detach --stop`): t1916-chain2, t1916-chain3, t1916-time. Still in the
+  box's queue when the route went down: my jobs 336 (`sec`) and 340 (`lxvs`), both for the cold build:
+  `tt-project/t1916/cancel-cold.sh` ends them (the hand-off's `on_pass_cmd`; run it first at the wake if it has not).
+- Rig change: chain.sh and time.sh now use `B=$L/build-a29b7b89691c` (task 1908's build, warm cache, 20+ clean jobs)
+  with the landing head's Python tree (tree-6529b06a6551). Between that build and 91b739f8f40b: 5 C++ files, 35 lines
+  (MeshDevice close: pinned-memory cache released earlier; dispatch_s: terminate after the RT profiler), no ttnn or
+  tools Python. Say so in the hand-off: Python of the landing head, build two C++ commits behind, and why.
+  chain.sh no longer resends after a time-limit failure (chain-sup.sh removed); time1916.py has `T1916_FSDP=1`
+  (`time.sh <tag> [arms] [pairs] [fsdp]`).
+- Checks: `ttp checks` passed, 4 of 4, on 2fe87604bcd1 (holds 6529b06a6551). Review: pass (ponytail.json of run 7513;
+  a new run needs its own ponytail.json naming 6529b06a6551054d40fc44b489c42a85f0533deb: copy the verdict from
+  `tt-project/t1916/ponytail-7513.json`).
+- Open question for the coordinator: job 334 was the first job I know of on build-91b739f8f40b on this box, and the
+  broker said it left chips at the busy clock after a close. Whether that is the time-limit path or that build's new
+  close is not known.
+
+### Next step at the wake (box reachable)
+1. `bash tt-project/t1916/cancel-cold.sh` (if jobs 336/340 still wait). `ls -d /mnt/raid/smarton/fasth3-d30u08/build-a29b7b89691c` on the box.
+2. Read Quad's answer (`ttp note --status 2ce78259e3b3c6fd`) and the broker's state; while it holds the device, jobs
+   wait in its queue. Two reads 40 s apart for task 1908 jobs, then:
+   `ttp detach t1916-chain4 --idle-ok "waits on the yyz2-d30u08 broker" -- bash tt-project/t1916/chain.sh` and, after the
+   first cell passed, `ttp detach t1916-time2 --idle-ok "..." -- bash tt-project/t1916/time.sh sec first 4`.
+3. Then as before: read proof.log, rows/sec.jsonl; ltx-rt-mac note; land 6529b06a6551; landed, serving and ROWS notes;
+   receipts o939 and o942; box hours for each job (334: 421 s recorded).

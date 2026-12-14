@@ -1,0 +1,15 @@
+{
+ "verdict": "pass",
+ "head": "6529b06a6551054d40fc44b489c42a85f0533deb",
+ "findings": [
+  {
+   "severity": "note",
+   "text": "models/tt_dit/pipelines/minimax_h3/pipeline_minimax_h3.py:5396: the comment 'Every step's adaLN tables in one projection a block (one FSDP gather of its weight a denoise, not a step)' is no longer exact: the 256 padded rows now take 8 projection calls a block, and with dit_fsdp on (the Wormhole Galaxy 4x8 preset, dynamic-length ref2va on a Blackhole 4x8) each call gathers the weight again. Not in this diff; the comment and the FSDP seconds are a follow-up of task 1916."
+  },
+  {
+   "severity": "note",
+   "text": "Checked and fine: the row ranges and the last partial slice, concat on dim 2 and the reshape; slices and parts are freed by refcount when prepare_modulation returns (the prepared path never runs inside a capture); ttnn.TILE_SIZE is the right constant (WRITE_SLOTS is one tile row, importing it into the block would be circular); the test fails without the change; no switch, no debug code."
+  }
+ ],
+ "thread": true
+}

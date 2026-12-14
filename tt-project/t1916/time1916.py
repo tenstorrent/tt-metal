@@ -38,6 +38,8 @@ REQ = os.environ.get("T1908_REQ", "fl")
 DEADLINE = float(os.environ.get("T1916_DEADLINE") or time.time() + 400)
 PAIRS = int(os.environ.get("T1916_PAIRS") or 4)
 QSH = os.environ.get("QUIET_SH")
+# the same clip with the DiT weights sharded (what dynamic-length ref2va runs): each projection call gathers its weight
+FSDP = os.environ.get("T1916_FSDP") == "1"
 FRAMES, H, W = 243, 768, 1344
 STEPS = 5
 
@@ -108,7 +110,7 @@ def _run(mesh_device):
         task="t2va",
         vae_output_type="yuv420",
         warmup=False,
-        dit_fsdp=False,
+        dit_fsdp=FSDP,
     )
     transformer = pipeline._prepare_transformer()
     st = {"sync": False, "prep": []}
@@ -134,6 +136,7 @@ def _run(mesh_device):
             "adaln_curve": getattr(transformer, "adaln_curve", None),
             "load_s": round(time.perf_counter() - t0, 1),
             "quiet": bool(QSH),
+            "dit_fsdp": bool(getattr(pipeline, "dit_fsdp", None)),
         }
     )
     gate = _quiet("gate")

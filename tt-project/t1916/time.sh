@@ -5,8 +5,8 @@
 set -uo pipefail
 D=$(cd "$(dirname "$0")" && pwd); K=/home/smarton/fasth3/tt-metal/tt-project/harness/templates/broker-box
 export BROKER_BOX_STATE=$D/broker BROKER_BOX_QUIET=1
-BOX=yyz2-d30u08; L=/mnt/raid/smarton/fasth3-d30u08; Q=$L/t1916; SHA=6529b06a6551; TREE=$Q/tree-$SHA; B=$L/build-91b739f8f40b
-tag=${1:?tag}; arms=${2:-first}; pairs=${3:-4}
+BOX=yyz2-d30u08; L=/mnt/raid/smarton/fasth3-d30u08; Q=$L/t1916; SHA=6529b06a6551; TREE=$Q/tree-$SHA; B=$L/build-a29b7b89691c
+tag=${1:?tag}; arms=${2:-first}; pairs=${3:-4}; fsdp=${4:-}
 mkdir -p $D/broker $D/rows
 seen=0; clear=0
 while :; do # box order: while a task 1908 job runs or waits, send only after two reads 40 s apart show none
@@ -16,7 +16,7 @@ while :; do # box order: while a task 1908 job runs or waits, send only after tw
   [ $clear -ge 2 ] && break
   sleep 40
 done
-$K/send.sh run $BOX 1916 $tag 570 "t1916 seconds before and after $tag" -- env T1916_PAIRS=$pairs bash $Q/bin/jobt1916.sh $TREE $SHA $B $arms fl serving lx 0
+$K/send.sh run $BOX 1916 $tag 570 "t1916 seconds before and after $tag" -- env T1916_PAIRS=$pairs T1916_FSDP=$fsdp bash $Q/bin/jobt1916.sh $TREE $SHA $B $arms fl serving lx 0
 rc=$?; echo "time: $tag rc $rc at $(TZ=America/Los_Angeles date +%H:%M:%S) PST"
 timeout 60 ssh -o BatchMode=yes -o ConnectTimeout=15 $BOX "cat $Q/out/$tag/rows.jsonl; grep -E \"^jobt1916|=== arm|QUIET \" $Q/out/$tag/job.log | cut -c1-600; grep t1916-$tag $L/quiet/rows.log | tail -n 30" > $D/rows/$tag.jsonl 2> /dev/null
 echo "time: $tag rows $(grep -c '"kind": "clip"' $D/rows/$tag.jsonl)"
