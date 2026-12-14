@@ -52,7 +52,7 @@ tt::tt_metal::ProgramDescriptor GradPowSumProgramFactory::create_descriptor(
     auto* device = grads.front().device();
     const auto grid = device->compute_with_storage_grid_size();
     const GradSplit split = split_grads(grads, grid);
-    const auto cores = tt::tt_metal::num_cores_to_corerangeset(split.work.num_cores, grid, /*row_wise=*/false);
+    const auto cores = tt::tt_metal::num_cores_to_corerangeset(num_running_cores(split), grid, /*row_wise=*/false);
 
     const tt::DataFormat grad_format = tt::tt_metal::datatype_to_dataformat_converter(grads.front().dtype());
     const uint32_t grad_tile_bytes = tt::tile_size(grad_format);
@@ -91,7 +91,7 @@ tt::tt_metal::ProgramDescriptor GradPowSumProgramFactory::create_descriptor(
         tt::tt_metal::KernelDescriptor::RTArgList reader_args;
         append_segments(reader_args, split, grads, segments);
         reader.emplace_runtime_args(work.core, reader_args);
-        writer.emplace_runtime_args(work.core, {output.buffer(), work.index, split.work.num_cores});
+        writer.emplace_runtime_args(work.core, {output.buffer(), work.index, num_running_cores(split)});
         compute.emplace_runtime_args(work.core, {work.num_units, static_cast<uint32_t>(work.index == 0U)});
     });
 

@@ -93,6 +93,45 @@ TEST_F(ClipGradNormOpTest, NonfiniteGradientGivesNonfiniteSum) {
     }
 }
 
+// At p < 1 the SFPU power takes |x|^p of every element, so exact zeros and the tile padding, which the reader zeroes
+// before the power, must each add 0.
+TEST_F(ClipGradNormOpTest, ZerosAndPaddingAddNothingBelowPOne) {
+    for (const auto dtype : {ttnn::DataType::BFLOAT16, ttnn::DataType::FLOAT32}) {
+        auto values = test_utils::make_uniform_xarray<float>(Shape{1U, 1U, 17U, 56U}, -1.0F, 1.0F, 11U);
+        for (size_t i = 0; i < values.size(); i += 2U) {
+            values.flat(i) = 0.0F;
+        }
+        const xt::xarray<float> zeros = xt::zeros<float>({1U, 3U, 5U, 7U});
+        const auto half_zero =
+            ttnn::fill_implicit_tile_padding(test_utils::to_device(values, dtype), test_utils::kPaddingPoison);
+        const auto all_zero =
+            ttnn::fill_implicit_tile_padding(test_utils::to_device(zeros, dtype), test_utils::kPaddingPoison);
+        for (const float p : {0.5F, 0.25F}) {
+            const std::vector<ttnn::Tensor> grads = {half_zero, all_zero};
+            const double expected = test_utils::pow_sum_fp64(test_utils::host_values(grads), p);
+
+            EXPECT_NEAR(first_value(metal::grad_pow_sum(grads, p)), expected, kNormRtol * expected)
+                << fmt::format("dtype {}, p {}", enchantum::to_string(dtype), p);
+            EXPECT_EQ(first_value(metal::grad_pow_sum({all_zero}, p)), 0.0F)
+                << fmt::format("dtype {}, p {}", enchantum::to_string(dtype), p);
+        }
+    }
+}
+
+// Gradients without tiles add nothing, and a list of only those sums to 0: core 0 still runs and writes the sum.
+TEST_F(ClipGradNormOpTest, GradientsWithoutTilesAddNothing) {
+    const xt::xarray<float> no_rows = xt::zeros<float>({1U, 1U, 0U, 32U});
+    const auto empty = test_utils::to_device(no_rows, ttnn::DataType::BFLOAT16);
+    const std::vector<ttnn::Tensor> grads = {
+        test_utils::make_padded_grad({1U, 1U, 20U, 80U}, ttnn::DataType::BFLOAT16, 5U),
+        empty,
+        test_utils::make_padded_grad({1U, 1U, 17U, 56U}, ttnn::DataType::BFLOAT16, 6U)};
+    const double expected = test_utils::pow_sum_fp64(test_utils::host_values({grads[0], grads[2]}), 2.0);
+
+    EXPECT_NEAR(first_value(metal::grad_pow_sum(grads, 2.0F)), expected, kNormRtol * expected);
+    EXPECT_EQ(first_value(metal::grad_pow_sum({empty, empty}, 2.0F)), 0.0F);
+}
+
 // The op's own checks, which run before any kernel is built.
 TEST_F(ClipGradNormOpTest, GradPowSumRejectsInvalidInputs) {
     using ::testing::HasSubstr;

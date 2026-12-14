@@ -78,9 +78,15 @@ struct GradSegment {
     uint32_t num_tiles = 0U;
 };
 
-// Calls fn(work, segments) for each core with work, in walk order; the segments cover the core's range of tiles.
+// Calls fn(work, segments) for each core that runs, in walk order; the segments cover the core's range of tiles and
+// skip gradients without tiles. With no tiles at all, core 0 still runs, on no segments, since it writes the result.
 template <typename Fn>
 void for_each_core_segments(const GradSplit& split, Fn&& fn) {
+    if (split.work.num_cores == 0U) {
+        fn(CoreWork{.core = {0, 0}, .index = 0U, .num_units = 0U, .start = 0U, .in_group_1 = true},
+           std::vector<GradSegment>{});
+        return;
+    }
     uint32_t grad = 0U;
     uint32_t offset = 0U;
     std::vector<GradSegment> segments;
@@ -88,7 +94,9 @@ void for_each_core_segments(const GradSplit& split, Fn&& fn) {
         segments.clear();
         for (uint32_t left = work.num_units; left > 0U;) {
             const uint32_t take = std::min(left, split.grads[grad].num_tiles - offset);
-            segments.push_back({.grad = grad, .first_tile = offset, .num_tiles = take});
+            if (take > 0U) {
+                segments.push_back({.grad = grad, .first_tile = offset, .num_tiles = take});
+            }
             left -= take;
             offset += take;
             if (offset == split.grads[grad].num_tiles) {
@@ -98,6 +106,11 @@ void for_each_core_segments(const GradSplit& split, Fn&& fn) {
         }
         fn(work, segments);
     });
+}
+
+// The cores for_each_core_segments() runs: those with tiles, or core 0 alone.
+inline uint32_t num_running_cores(const GradSplit& split) {
+    return std::max(split.work.num_cores, 1U);
 }
 
 // Runtime-arg words that append_segments() writes for `segments`: their count, then kSegmentWords words each.
