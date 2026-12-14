@@ -8,6 +8,7 @@ reverse; the env names layers of the list only and needs the BFP8 root; the deco
 layer."""
 
 import json
+import os
 
 import pytest
 import torch
@@ -49,6 +50,9 @@ def test_reader_refuses_the_other_dtype(tmp_path, on_disk, reader, expect_error)
 
 
 def test_host_stream_bfp8_is_closer():
+    # ttnn.from_torch of a BFP tile tensor opens the board without the mock (its siblings' guard, test_prerounded_host)
+    if not os.environ.get("TT_METAL_MOCK_CLUSTER_DESC_PATH"):
+        pytest.skip("host arithmetic: run under the mock Galaxy")
     torch.manual_seed(0)
     w = torch.randn(64, 256) * torch.rand(64, 1) * 0.05
     err = {}
