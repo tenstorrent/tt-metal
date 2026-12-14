@@ -113,3 +113,32 @@ cost of its job (one build of about 6-10 min + three clips).
 - Chain: t1831b-s7-1 is broker job 006 on yyz2-d30u08 since 21:35 PST; v11 and ep follow.
 - Next: steps 1-5 of the section above for s7, v11, ep. Add their entries to `held.json` and `look.json`
   (keep e6's), run the reader with `e6,s7,v11,ep` (arms with clips only).
+
+## State 22:55 PST 12-13 (run 7237): all four arms read, section applied, clean-up
+
+- Jobs, all on yyz2-d30u08 through its broker (chain1831b, over): e6-1 (broker job 004, rc 0, 162 s), s7-1
+  (job 006, rc 7 after 503 s: the job script's planned stop of a build job, device weights for v1.0 at x0.7
+  built, no error line, test passed), s7-2 (job 012, rc 0, 105 s), v11-1 (job 023, rc 0, 502 s), ep-1 (job 027,
+  rc 0, 162 s). 1434 s in all, already in fasth3-box-hours (the chain added each line).
+- Result (picture 128.5; noise equal to arm e's on 12 of 12 clips; soft on none):
+  - e6: level kept 3 of 3 | held 3 of 3 | look clean 0 of 3 | middles 119.3 / 119.2 / 120.3: does not pass.
+  - s7: level kept 3 of 3 | held 3 of 3 | look clean 3 of 3 | middles 118.4 / 119.0 / 119.5: PASSES, first in the order.
+  - v11: level kept 0 of 3 | held 3 of 3 | look clean 2 of 3 | middles 76.2 / 92.2 / 84.4: does not pass.
+  - ep: level kept 3 of 3 | held 3 of 3 | look clean 0 of 3 | middles 121.9 / 122.6 / 121.9: does not pass.
+  The doubling goes with the v1.0 adapter at strength 1.0 at 8 forwards (e, e6, ep); shifts and the attention
+  schedule do not change it; strength 0.7 removes it and keeps the level.
+- Step 4 is done: `fill1831.py` wrote `SECTION-filled.md`, `apply1831.py` put it and `FIX-update.txt` into
+  `/home/smarton/fasth3/private/fl2v-ref/CELLS-base.md` at 22:49 PST (section at line 545, fix line 14; the file
+  as it was before: `/home/smarton/fasth3/data/ref-8step-arms/CELLS-base.before-t1831.md`). Never run apply twice.
+- Update 21:46 PST (yyz2-d35u02): task 1849 had already removed `/mnt/raid/smarton/fasth3-t1831` at 22:17 PST
+  (23.8 GiB) and closed ledger #10186; `ls` on the box at 22:51 PST confirms it is gone. Nothing left to do.
+- Update 22:33 PST (sender rules), for any FURTHER send on a broker box (none was needed, the chain was over):
+  no `ttp lock <box>` around the submit; the broker's command ends 0 for the job script's stop codes 7 and 75
+  and writes the true code to an rc file the sender reads (`'<command>; c=$?; case $c in 7|75) exit 0 ;; esac;
+  exit $c'`, kit templates/broker-box/send.sh and job.sh); templates/device-lint.sh before the submit.
+  `sendb1831.sh` / `jobb1831.sh` were NOT changed (no send after the update): a follow-up starts from the kit,
+  not from these two files.
+- Update 22:47 PST (order 5668, yyz2-c21u08 chip 22): does not touch this task, no job of it ran there.
+- `clips1831.sh` (detached, run 7237): copies arm s7's three raw clips to blx04, checks sha256, encodes
+  `out/read/clip-s7-s{42,43,44}.mp4` for viewing and drops the raw copy.
+- yyz2-d30u08 clean-up: see the end of this section.

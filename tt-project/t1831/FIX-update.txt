@@ -1,0 +1,5 @@
+(@@NOW@@ PST, task #1831, start picture only) For LightX2V + a reference sheet + an anchored start picture one arm now
+passes on 3 of 3 seeds: the ref2v 8-step adapter v1.0 at strength 0.7 (level kept, the sheet's cat on screen, no
+doubled sign, tag or box and no sheet panel; middles 118.4 / 119.0 / 119.5 against the picture's 128.5). It is not
+served and was not read with a last picture: see the section of task #1831 below for what serving it takes and what
+is still owed.

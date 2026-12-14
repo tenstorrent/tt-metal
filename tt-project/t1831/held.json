@@ -1,3 +1,58 @@
-{"e6": {"42": [true, "ginger cat on screen f60-f180"],
-        "43": [true, "ginger cat on screen f60, f120, f180"],
-        "44": [true, "ginger cat on screen f60 and f120"]}}
+{
+ "e6": {
+  "42": [
+   true,
+   "ginger cat on screen f60-f180"
+  ],
+  "43": [
+   true,
+   "ginger cat on screen f60, f120, f180"
+  ],
+  "44": [
+   true,
+   "ginger cat on screen f60 and f120"
+  ]
+ },
+ "s7": {
+  "42": [
+   true,
+   "ginger cat on screen f24 (edge), f60, f120, f180"
+  ],
+  "43": [
+   true,
+   "ginger cat on screen f60, f120, f180"
+  ],
+  "44": [
+   true,
+   "ginger cat on screen f60 and f120"
+  ]
+ },
+ "v11": {
+  "42": [
+   true,
+   "ginger cat on screen f24 (edge), f60, f120"
+  ],
+  "43": [
+   true,
+   "ginger cat on screen f120, f180"
+  ],
+  "44": [
+   true,
+   "ginger cat on screen f8-f120"
+  ]
+ },
+ "ep": {
+  "42": [
+   true,
+   "ginger cat on screen f60, f120, f180"
+  ],
+  "43": [
+   true,
+   "ginger cat on screen f60, f120, f180"
+  ],
+  "44": [
+   true,
+   "ginger cat on screen f24, f60, f120"
+  ]
+ }
+}

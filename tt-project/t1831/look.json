@@ -1,3 +1,58 @@
-{"e6": {"42": [false, "sign text and price tag doubled at f60; partial second product box at the right edge from f24"],
-        "43": [false, "sign text doubled at f24-f60, price tag doubled at f60, box text doubled at f120"],
-        "44": [false, "sign text doubled at f24-f60; reference-sheet cat panels in the frame at f120, f180 and f235"]}}
+{
+ "e6": {
+  "42": [
+   false,
+   "sign text and price tag doubled at f60; partial second product box at the right edge from f24"
+  ],
+  "43": [
+   false,
+   "sign text doubled at f24-f60, price tag doubled at f60, box text doubled at f120"
+  ],
+  "44": [
+   false,
+   "sign text doubled at f24-f60; reference-sheet cat panels in the frame at f120, f180 and f235"
+  ]
+ },
+ "s7": {
+  "42": [
+   true,
+   "one sign, one price tag, one product box at all six frames; no sheet panel (the tag's first digit is unsteady at f8-f24: 54 then 94)"
+  ],
+  "43": [
+   true,
+   "one sign, one price tag, one product box at all six frames; no sheet panel"
+  ],
+  "44": [
+   true,
+   "one sign, one price tag, one product box at all six frames; no sheet panel"
+  ]
+ },
+ "v11": {
+  "42": [
+   true,
+   "one sign, one price tag, one product box at all six frames; no sheet panel (clip dark like arm a)"
+  ],
+  "43": [
+   true,
+   "one sign, one price tag, one product box at all six frames; no sheet panel (clip dark like arm a)"
+  ],
+  "44": [
+   false,
+   "reference-sheet cat panel pasted on the sign at f235; the shot cuts to another camera angle at f60-f180"
+  ]
+ },
+ "ep": {
+  "42": [
+   false,
+   "sign text doubled at f24-f235 (Gandenddens), price tag doubled at f24-f60, box text doubled at f24-f120"
+  ],
+  "43": [
+   false,
+   "sign text doubled at f24-f60 and f180, price tag doubled at f24-f180, product box repeated from f8"
+  ],
+  "44": [
+   false,
+   "sign text doubled at f24-f60, second product box from f8; reference-sheet cat panels in the frame at f120, f180 and f235"
+  ]
+ }
+}
