@@ -96,3 +96,8 @@ Next steps, in order:
   helper names the scan lists (fetch, finish, now, on_signal, say, rows) are local to these standalone scripts.
 - Next step: none in this run beyond the hand-off; after the landing run
   /home/smarton/fasth3/data/flash-4dense-guard/post/post-land.sh (see above).
+
+## Task 1837 (fix of review 1835's ponytail findings; not for the push branch)
+- The cut is task 1828's commit 18faa5638db1, cherry-picked here unchanged: `_is_sol_dense_step` loses
+  `and not self._warming` and its comment, the test loses its warm-up lines and its env-parsing set-up.
+- Task 1828 lands that commit on ltx-rt; this branch is review only (`no_push`).
