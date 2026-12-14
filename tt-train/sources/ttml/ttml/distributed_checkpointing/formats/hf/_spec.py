@@ -2,26 +2,25 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
-"""Bidirectional HuggingFace <-> TTML parameter layout primitives.
+"""Model-to-HuggingFace conversion contract and bidirectional tensor layout primitives.
 
-A model supplies a *layout*: ``{parameter name: HfTensors}``, describing which HF tensors each TTML parameter holds as
-blocks of its rows (a fused ``qkv`` parameter holds q, k and v) and how their rows are arranged (``from_hf`` when
-loading from HF into TTML, ``to_hf`` when exporting from TTML back to HF). The layout is built from the model's config,
-so it serves both live models and DCP checkpoints.
-
-Exporters (such as ``ttml.export``) and loaders consume these layout tables without coupling ``ttml.models`` to any
-export format.
+A model declares an :class:`HfSpec` whose ``layout`` maps each TTML parameter name to an :class:`HfTensors` describing
+which HF tensors its rows hold (a fused ``qkv`` parameter holds q, k and v) and how their rows are arranged
+(``from_hf`` when loading from HF into TTML, ``to_hf`` when exporting from TTML back to HF). The spec is built from
+the model's config, so it serves both live models and offline DCP checkpoints.
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any, Callable, Sequence
+from typing import Any, Callable, Mapping, Sequence
 
 import numpy as np
 
 # (blocks, one per source) -> blocks of the same shapes.
 BlockTransform = Callable[..., list[np.ndarray]]
+# Mutate a copied HF config.json dict in place (returning None) or return an updated dict.
+ConfigPatcher = Callable[[dict[str, Any]], dict[str, Any] | None]
 
 
 @dataclass(frozen=True)
@@ -33,10 +32,12 @@ class HfTensor:
     shape: tuple[int, ...]  # its HF shape: 1-D for norm weights and biases, [out, in] otherwise
 
     def __post_init__(self) -> None:
-        if len(self.shape) not in (1, 2):
-            raise ValueError(f"{self.name}: expected a 1-D or 2-D HF tensor shape, got {self.shape}")
-        if any(dim <= 0 for dim in self.shape):
-            raise ValueError(f"{self.name}: HF tensor shape dims must be positive, got {self.shape}")
+        shape = tuple(int(dim) for dim in self.shape)
+        object.__setattr__(self, "shape", shape)
+        if len(shape) not in (1, 2):
+            raise ValueError(f"{self.name}: expected a 1-D or 2-D HF tensor shape, got {shape}")
+        if any(dim <= 0 for dim in shape):
+            raise ValueError(f"{self.name}: HF tensor shape dims must be positive, got {shape}")
 
     @property
     def rows(self) -> int:
@@ -80,6 +81,24 @@ class HfTensors:
         if self.is_row_vector:
             return 1, sum(tensor.shape[0] for tensor in self.tensors)
         return sum(tensor.rows for tensor in self.tensors), self.tensors[0].shape[1]
+
+
+@dataclass(frozen=True)
+class HfSpec:
+    """Model-specific conversion contract between TTML parameters and a HuggingFace checkpoint.
+
+    Models supply an ``HfSpec`` via ``hf_spec()`` (or a plain ``layout`` mapping via ``hf_layout()``); the format
+    utilities in ``ttml.distributed_checkpointing.formats.hf`` apply it to export or load checkpoints.
+    """
+
+    layout: Mapping[str, HfTensors]
+    patch_hf_config: ConfigPatcher | None = None
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.layout, Mapping):
+            raise TypeError(
+                f"HfSpec.layout must be a mapping of parameter names to HfTensors, got {type(self.layout).__name__}"
+            )
 
 
 def check_canonical_shape(name: str, held: HfTensors, canonical_shape: Sequence[int]) -> None:
@@ -146,8 +165,8 @@ def check_fused_layout(name: str, held: HfTensors, transform: Any, tp_split: Seq
     """
     if len(held.tensors) < 2:
         return
-    from ttml.distributed_checkpointing import LayoutError
-    from ttml.distributed_checkpointing._layouts import fused_segments
+    from ..._errors import LayoutError
+    from ..._layouts import fused_segments
 
     ndim = len(tp_split)
     min_ndim = 1 if held.is_row_vector else 2
@@ -170,13 +189,3 @@ def check_fused_layout(name: str, held: HfTensors, transform: Any, tp_split: Seq
             f"of {list(sizes)} {axis_label}, which over {shards} TP shards is {expected.to_json()}; the layer's "
             f"fused_segments and the model's HF layout disagree"
         )
-
-
-__all__ = [
-    "BlockTransform",
-    "HfTensor",
-    "HfTensors",
-    "check_canonical_shape",
-    "check_fused_layout",
-    "split_hf_tensors",
-]

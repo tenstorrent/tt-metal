@@ -23,7 +23,7 @@ from llama_safetensors_helpers import (
 
 import ttml
 import ttml.distributed_checkpointing as dcp
-from ttml.export import export_hf, export_hf_from_checkpoint
+from ttml.distributed_checkpointing.formats import hf
 from ttml.models import EmbeddingPlacement, WeightTyingType
 from ttml.models.llama import Llama, load_from_safetensors
 from ttml.parallel import TPStrategy
@@ -50,7 +50,7 @@ def test_a_tp4_model_and_its_checkpoint_export_the_files_it_was_loaded_from(tp4_
     tied = tying == WeightTyingType.Enabled
     source = tmp_path / "source"
     source.mkdir()
-    hf = write_hf_checkpoint(
+    hf_expected = write_hf_checkpoint(
         source,
         hf_tensors(vocab=vocab, dtype=ml_dtypes.bfloat16, tied=tied, hidden=HIDDEN, heads=HEADS, kv_heads=KV_HEADS),
     )
@@ -65,8 +65,8 @@ def test_a_tp4_model_and_its_checkpoint_export_the_files_it_was_loaded_from(tp4_
     )
     model = Llama(config)
     load_from_safetensors(model, source)
-    assert_same_tensors(read_safetensors_dir(export_hf(model, tmp_path / "export")), hf)
+    assert_same_tensors(read_safetensors_dir(hf.export(model, tmp_path / "export")), hf_expected)
 
     dcp.save(str(tmp_path / "ckpt"), model=model)
-    offline = export_hf_from_checkpoint(tmp_path / "ckpt", model.config, tmp_path / "offline")
-    assert_same_tensors(read_safetensors_dir(offline), hf)
+    offline = hf.export_from_checkpoint(tmp_path / "ckpt", model.config, tmp_path / "offline")
+    assert_same_tensors(read_safetensors_dir(offline), hf_expected)

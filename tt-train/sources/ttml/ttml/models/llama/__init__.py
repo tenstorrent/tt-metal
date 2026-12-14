@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Optional
 
 if TYPE_CHECKING:
-    from ..hf_layout import HfTensors
+    from ttml.distributed_checkpointing.formats.hf import HfSpec, HfTensors
 
 import numpy as np
 import ttnn
@@ -216,6 +216,10 @@ class LlamaConfig:
     def hf_layout(self, parameter_names: Optional[Iterable[str]] = None) -> dict[str, HfTensors]:
         """Map each parameter of a Llama built from this config to the HF tensors its rows hold."""
         return hf_layout(self, parameter_names)
+
+    def hf_spec(self, parameter_names: Optional[Iterable[str]] = None) -> HfSpec:
+        """The HuggingFace conversion spec for a Llama built from this config."""
+        return hf_spec(self, parameter_names)
 
 
 class Llama(AbstractModuleBase):
@@ -430,8 +434,12 @@ class Llama(AbstractModuleBase):
         """Map each parameter of this Llama to the HF tensors its rows hold."""
         return hf_layout(self.config, self.parameters() if parameter_names is None else parameter_names)
 
+    def hf_spec(self, parameter_names: Optional[Iterable[str]] = None) -> HfSpec:
+        """The HuggingFace conversion spec for this Llama."""
+        return hf_spec(self.config, self.parameters() if parameter_names is None else parameter_names)
 
-from .safetensors_loader import hf_layout, load_from_safetensors
+
+from .safetensors_loader import hf_layout, hf_spec, load_from_safetensors
 from .flops import calculate_flops_per_token
 
 __all__ = [
@@ -440,5 +448,6 @@ __all__ = [
     "LlamaRopeScalingConfig",
     "calculate_flops_per_token",
     "hf_layout",
+    "hf_spec",
     "load_from_safetensors",
 ]
