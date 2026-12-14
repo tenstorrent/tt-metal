@@ -380,8 +380,12 @@ void kernel_main() {
     // The landing words: wmc_w<j> holds share j's END in slice tiles once share j has landed here (multicast behind
     // its data on the same path; host-zeroed). An injector's own word holds its END from the start: the source its
     // landing word is multicast from. The member pushes share `next` (its own once its reads have landed, any other
-    // once its word is set), strictly in K order: a share's END is the next one's begin.
-    Semaphore<> words[9] = {
+    // once its word is set), strictly in K order: a share's END is the next one's begin. One word a share: the host
+    // declares CONV2D_WMC_HEAD_MAX_SHARES of them (kHeadMaxShares, conv2d_codegen_plan.hpp) and refuses a wave of more
+    // shares (head_wave_args), so `rank` and `next` stay inside the array.
+    static_assert(
+        CONV2D_WMC_HEAD_MAX_SHARES == 9, "the head-first wave: a landing word below for each share the host allows");
+    Semaphore<> words[CONV2D_WMC_HEAD_MAX_SHARES] = {
         Semaphore<>(sem::wmc_w0),
         Semaphore<>(sem::wmc_w1),
         Semaphore<>(sem::wmc_w2),

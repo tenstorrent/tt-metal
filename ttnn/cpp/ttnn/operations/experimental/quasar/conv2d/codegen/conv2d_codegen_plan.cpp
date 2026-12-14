@@ -62,10 +62,10 @@ constexpr i64 kPadgridOutDepthUnits = 2;
 // unit.
 constexpr double kStairKBoundary = 15.0;
 constexpr double kSnakeRate = 18.9;
-// The head-first wave: a share in tiles, the injectors of the part reading DRAM at a time, the most shares a group.
+// The head-first wave: a share in tiles, the injectors of the part reading DRAM at a time (the most shares a group:
+// kHeadMaxShares, conv2d_codegen_plan.hpp).
 constexpr i64 kHeadShareTiles = 32;
 constexpr i64 kHeadReadersPart = 6;
-constexpr i64 kHeadMaxShares = 9;
 // NEO_CHANNELS's head-first wave (kNeoChannelsHead*): a tile page's DRAM issue, a tile's multicast stream and a
 // multicast's fixed cost on one timeline; the most shares read from DRAM at once; a last share of more tiles is halved
 // where a reader is free; the first pass group goes out in two halves where a member is free.

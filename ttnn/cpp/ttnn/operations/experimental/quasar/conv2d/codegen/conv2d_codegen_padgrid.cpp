@@ -34,8 +34,6 @@ constexpr i64 kPadgridReadBytes = 8192;
 constexpr i64 kPadgridWriters = kCompute;
 // The weight reader's id sorts before the band reader's, so that it takes the first data-movement hart.
 constexpr const char* kPadgridWeightReader = "a_weight_reader";
-// The streamed head-first wave's landing words, one a share.
-constexpr i64 kPadHeadMaxShares = 9;
 // The head-first wave's bias read by its rows: the weights of a page's issue, a tile's stream and the multicast's
 // fixed cost.
 constexpr i64 kHeadBiasIssue = 49;
@@ -182,6 +180,7 @@ bool head_bias_rows(const Plan& plan) {
 }
 
 CoreValues head_wave_args(const Plan& plan, const CoreValues& values, bool has_bias) {
+    static_assert(kHeadMaxShares <= 32, "the head-first wave: a rank in five bits of wmc_head");
     CoreValues out;
     for (const auto& name : kHeadWaveArgs) {
         out[name];
@@ -203,7 +202,10 @@ CoreValues head_wave_args(const Plan& plan, const CoreValues& values, bool has_b
         const i64 begin = inj ? rows_before(rank) * unit : 0;
         const i64 end = inj ? rows_before(rank + 1) * unit : 0;
         const i64 rects = values.at("wmc_num_rects").at(core);
-        TT_FATAL(end < 1024 && count <= 32 && rects <= kWmcMaxRects, "conv2d codegen: a head-first wave out of range");
+        // The weight reader has kHeadMaxShares landing words and indexes them by the rank.
+        TT_FATAL(
+            end < 1024 && count <= kHeadMaxShares && rects <= kWmcMaxRects,
+            "conv2d codegen: a head-first wave out of range");
         const i64 first_turn = inj && rank < static_cast<i64>(values.at("wmc_dram_readers").at(core)) ? 1 : 0;
         const i64 bias = has_bias && values.at("wmc_bias_inj").at(core) ? 1 : 0;
         const i64 last = inj && rank == count - 1 ? 1 : 0;
@@ -517,7 +519,7 @@ ttnn::device_operation::ProgramArtifacts Conv2dCodegenPadgridProgramFactory::cre
     std::vector<std::string> semaphores;
     std::vector<std::string> wave_semaphores;
     if (head) {
-        for (i64 j = 0; j < cg::kPadHeadMaxShares; ++j) {
+        for (i64 j = 0; j < cg::kHeadMaxShares; ++j) {
             wave_semaphores.push_back("wmc_w" + std::to_string(j));
         }
     } else {
@@ -659,6 +661,7 @@ ttnn::device_operation::ProgramArtifacts Conv2dCodegenPadgridProgramFactory::cre
     }
     if (head) {
         defines["CONV2D_WMC_HEAD"] = "1";
+        defines["CONV2D_WMC_HEAD_MAX_SHARES"] = std::to_string(cg::kHeadMaxShares);
     } else if (plan.wmc_pipe()) {
         defines["CONV2D_WMC_PIPE"] = "1";
     }
