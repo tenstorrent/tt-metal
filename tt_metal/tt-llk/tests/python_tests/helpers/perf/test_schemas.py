@@ -2417,6 +2417,31 @@ PERF_TEST_SCHEMAS = {
             "perf_matmul_in1_column_stride": "perf_matmul_in1_column_stride"
         },
     },
+    "perf_sfpu_reshuffle_rows": {
+        "version": 1,
+        "columns": [
+            "dest_acc",
+            "formats.input_A",
+            "formats.input_B",
+            "formats.output",
+            "formats.register_A",
+            "formats.register_B",
+            "formats.sfpu_dst",
+            "formats.sfpu_src",
+            "loop_factor",
+            "marker",
+            "num_faces",
+            "num_faces_A",
+            "num_faces_B",
+            "reshuffle_pattern",
+            "tile_cnt",
+            "unpack_to_dest",
+            "unpack_transpose_faces",
+            "unpack_transpose_within_face",
+        ],
+        "aliases": {},
+        "test_name_aliases": {"perf_sfpu_reshuffle_rows": "perf_sfpu_reshuffle_rows"},
+    },
     "perf_compressed_custom_mm": {
         "version": 3,
         "columns": [

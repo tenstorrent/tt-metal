@@ -2942,6 +2942,16 @@ class CLAMPED_SILU_PARAMS(TemplateParameter):
 
 
 @dataclass
+class RESHUFFLE_PATTERN(TemplateParameter):
+    """Index list of the reshuffle_rows perf test: 0 identity, 1 reversed, 2 odd rows skipped."""
+
+    reshuffle_pattern: int = 0
+
+    def convert_to_cpp(self) -> str:
+        return f"constexpr std::uint32_t RESHUFFLE_PATTERN = {self.reshuffle_pattern};"
+
+
+@dataclass
 class GATED_REDUCE_PARAMS(TemplateParameter):
     gate: str
     up: str
