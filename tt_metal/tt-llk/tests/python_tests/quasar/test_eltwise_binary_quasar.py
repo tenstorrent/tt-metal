@@ -59,7 +59,7 @@ from helpers.test_variant_parameters import (
     UNPACK_TRANS_WITHIN_FACE,
     generate_input_dim,
 )
-from helpers.tile_constants import is_mx_unsupported_tile_dims
+from helpers.tile_constants import SUPPORTED_TILE_SIZES, is_mx_unsupported_tile_dims
 from helpers.tile_shape import construct_tile_shape
 from helpers.utils import passed_test, result_tensor
 
@@ -159,8 +159,7 @@ def eltwise_binary_tile_dimensions(
         is_perf=is_perf,
     ):
         return [(32, 32)]
-    # Cover full, single-face, narrow, and sparse two-face tiles.
-    tile_sizes = [(32, 32), (16, 16), (32, 16), (1, 32)]
+    tile_sizes = list(SUPPORTED_TILE_SIZES)
     if is_perf:
         tile_sizes = select_perf_tile_sizes(tile_sizes)
     return [
