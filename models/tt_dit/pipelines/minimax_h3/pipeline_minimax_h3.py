@@ -897,6 +897,11 @@ def _skip_decode_warm() -> bool:
     return os.environ.get("MINIMAX_H3_WARMUP_SKIP_DECODE_WARM", "0") == "1"
 
 
+#: Set to the request keys a voice job on the split recipe is served with (`KEY=VALUE`, space-separated), it makes a
+#: ref2va pipeline's warm-up end with one such clip (`warm_split_voice`): that job's first clip then compiles nothing.
+WARMUP_SPLIT_VOICE_ENV = "MINIMAX_H3_WARMUP_SPLIT_VOICE"
+
+
 def _is_host_rank() -> bool:
     return not ttnn.using_distributed_env() or int(ttnn.distributed_context_get_rank()) == 0
 
@@ -3624,7 +3629,7 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
         Buffer allocation and, when tracing, trace capture. A bucketed pipeline compiles one program set
         per rung, a dynamic-length one warms its single set at the capacity point, the shortest request and
         one point per uncovered class; the legacy unbucketed pipeline has nothing bounded to warm. Both end
-        with `lowres_default_requests`, each run as served.
+        with `lowres_default_requests`, each run as served, and with `warm_split_voice`.
 
         `rungs` binds only those rungs of the ladder in use (on a traced denoise it then captures their
         traces) and runs nothing else. It is for a host that set its own `bucket_ladder` after the load or
@@ -3704,6 +3709,46 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
             self._warming = False
         for request in self.lowres_default_requests():
             self(prompt, **request)
+        self.warm_split_voice()
+
+    def warm_split_voice(self) -> None:
+        """Run one 10 s 16:9 clip of a voice job on the split recipe, as served under the request keys
+        `MINIMAX_H3_WARMUP_SPLIT_VOICE` holds; nothing without that key or on another task.
+
+        The clip compiles that job's low-res forwards, its upscale and its encodes of the voice and the two anchored
+        pictures, which no other warm-up request runs, on the rungs of the ladder in use: a host that sets its own
+        `bucket_ladder` after the load calls this after that. The stand-in voice is as long as the clip, which puts
+        the clip on the rungs of a served job with a longer prompt and a shorter voice.
+        """
+        keys = dict(item.split("=", 1) for item in os.environ.get(WARMUP_SPLIT_VOICE_ENV, "").split())
+        if not keys or self.task != "ref2va":
+            return
+        duration = 10
+        height, width = resolve_canvas_size(16, 9)
+        voice, sample_rate = self._warmup_audio(duration)
+        last = self._warmup_image().transpose(Image.Transpose.FLIP_LEFT_RIGHT)  # a second picture: one encode of two
+        references = [
+            MiniMaxH3Reference(audio=voice, sample_rate=sample_rate),
+            MiniMaxH3Reference(image=self._warmup_image(), anchor="first"),
+            MiniMaxH3Reference(image=last, anchor="last"),
+        ]
+        before = {key: os.environ.get(key) for key in keys}
+        os.environ.update(keys)
+        try:
+            self(
+                "warmup",
+                references=references,
+                num_frames=get_num_frames(duration),
+                height=height,
+                width=width,
+                num_inference_steps=int(keys[LOWRES_STEPS_ENV]) + 1,
+            )
+        finally:
+            for key, value in before.items():
+                if value is None:
+                    del os.environ[key]
+                else:
+                    os.environ[key] = value
 
     def _warm_denoise_buckets(
         self, prompt: str, generation_kwargs: dict, overrides: Mapping[int, dict], rungs: Sequence[int] | None = None

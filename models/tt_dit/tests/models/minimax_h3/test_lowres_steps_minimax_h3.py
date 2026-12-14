@@ -9,6 +9,7 @@ requests run them by default, and where the full-resolution stage then starts th
 
 import dataclasses
 import hashlib
+import os
 import threading
 from contextlib import nullcontext
 from pathlib import Path
@@ -42,6 +43,7 @@ from ....pipelines.minimax_h3.pipeline_minimax_h3 import (
     LOWRES_SCALE_ENV,
     LOWRES_STEPS_ENV,
     LOWRES_UPSCALE_ENV,
+    WARMUP_SPLIT_VOICE_ENV,
     MiniMaxH3Pipeline,
     draw_request_latents,
     lowres_handoff_rows,
@@ -400,13 +402,15 @@ def _frame_request(
     in_stage=None,
     forwards=4,
     references=None,
+    request=None,
 ):
     """A 10 s 4-forward 1344x768 request with a start frame (and a last one) through `__call__` on a stand-in model:
     the sizes each encode was given, the layout, rows and keyword arguments of each `_denoise` stage (its audio
     rows among them), and the number of noise draws. `log` takes the pipeline's log lines, and `in_stage` is called
     in each stage with the number of stages before it. A request for the learned upscale runs in a process that
     loaded the upscaler, on the 4x8 mesh, with zeros of the full size standing in for its latent. `references`
-    makes it a reference request of those instead of the frames, on a pipeline of that task."""
+    makes it a reference request of those instead of the frames, on a pipeline of that task. `request` is called
+    with the pipeline in place of that request."""
     monkeypatch.setattr(ttnn, "using_distributed_env", lambda: False)
     for name in (
         LOWRES_STEPS_ENV,
@@ -434,7 +438,8 @@ def _frame_request(
     pipeline._lowres_weights = lambda: weights
     if log is not None:
         pipeline._log = log.append
-    if env.get(LOWRES_UPSCALE_ENV) == "learned":
+    asked = env | dict(item.split("=", 1) for item in env.get(WARMUP_SPLIT_VOICE_ENV, "").split())
+    if asked.get(LOWRES_UPSCALE_ENV) == "learned":
         pipeline._latent_upscaler, pipeline.mesh_device.shape = True, (4, 8)
         pipeline._learned_upscale = lambda latents, size: latents.new_zeros(*latents.shape[:3], *size)
     encoded, stages, draws = [], [], []
@@ -457,6 +462,9 @@ def _frame_request(
     monkeypatch.setattr(torch, "randn", lambda *args, **kwargs: draws.append(args) or randn(*args, **kwargs))
     frame = Image.new("RGB", size, (90, 60, 30))
     frames = dict(image=frame, last_image=frame if last_frame else None)
+    if request is not None:
+        request(pipeline)
+        return encoded, stages, len(draws)
     pipeline(
         "a prompt",
         **(frames if references is None else dict(references=references)),
@@ -789,6 +797,39 @@ def test_a_reference_request_with_no_split_keys_or_no_voice_runs_its_one_pass(mo
     assert kwargs["forwards"] == 2 and "first_stage" not in kwargs and not kwargs["after_lowres"]
     assert layout.sequence_length == plain_layout.sequence_length
     assert torch.equal(video, plain_video) and torch.equal(kwargs["audio"], plain_kwargs["audio"])
+
+
+@pytest.mark.parametrize(
+    ("task", "keys", "forwards"),
+    [
+        # A reference worker started with the key: one voice job on the split recipe, 2 small forwards, the upscale
+        # and 2 full ones.
+        ("ref2va", _asks(2, 2), [2, 0, 2]),
+        # No key, or a worker that serves no references: the warm-up as before.
+        ("ref2va", {}, []),
+        ("t2va", _asks(2, 2), []),
+    ],
+)
+def test_the_warm_up_key_ends_the_warm_up_with_one_voice_job_on_the_split_recipe(monkeypatch, task, keys, forwards):
+    env = {WARMUP_SPLIT_VOICE_ENV: " ".join(f"{key}={value}" for key, value in keys.items())} if keys else {}
+
+    def warm(pipeline):  # the warm-up's own stages are stand-ins: the clip that follows them is the test
+        pipeline.task, pipeline.bucket_denoise, pipeline.dynamic_length = task, True, False
+        pipeline.trace_audio = pipeline._audio_encoder_kept = False
+        pipeline._warm_denoise_buckets = pipeline._capture_traces = lambda *args: {}
+        pipeline._warm_prompt_encoder = pipeline._warm_audio_decode = lambda: None
+        pipeline.lowres_default_requests = list
+        pipeline.warmup()
+
+    monkeypatch.setenv("MINIMAX_H3_WARMUP_SKIP_DECODE_WARM", "1")
+    monkeypatch.setattr(ttnn, "deallocate", lambda tensor: None)  # the prompt is a stand-in
+    encoded, stages, _ = _frame_request(monkeypatch, env, request=warm)
+    assert [stage[2]["forwards"] for stage in stages] == forwards
+    assert not set(keys) & set(os.environ)  # the job's keys end with the clip
+    if forwards:
+        assert encoded == [[(1344, 768)] * 2 + [(896, 512)] * 2]
+        assert stages[0][2]["reference_kinds"] == ["audio", "anchored-image", "anchored-image"]
+        assert stages[0][2]["condition_spec"][0] == ("audio", 800)  # a voice as long as the clip
 
 
 def test_the_refine_noise_is_drawn_on_the_host_while_the_first_pass_runs(monkeypatch):

@@ -188,6 +188,7 @@ class PreparationTest(unittest.TestCase):
         p._warm_denoise_buckets = lambda *args: {}
         p._warm_prompt_encoder = lambda: None
         p.lowres_default_requests = list
+        p.warm_split_voice = lambda: None
         p._host_log = lambda *args: None
         p._audio_warm_inputs = lambda: [tensor(32), tensor(64)]
         v = vocoder(m, native)
@@ -250,6 +251,7 @@ class PreparationTest(unittest.TestCase):
                 p._warm_vae_decode = lambda: self.fail("the VAE canvas warm is skipped")
                 p._warm_prompt_encoder = lambda: None
                 p.lowres_default_requests = list
+                p.warm_split_voice = lambda: None
                 p._host_log = lambda *args: None
                 p._audio_warm_inputs = lambda: [tensor(32), tensor(64)]
                 v = vocoder(m, native)
