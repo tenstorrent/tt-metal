@@ -49,6 +49,7 @@ def test_reduce_scatter_rings_on_a_device_pair(monkeypatch) -> None:
     """On a 2-chip axis the strided and fused matmul reduce-scatters run Ring, unless the manager was asked for Linear;
     every other op stays Linear there, and so does the manager's own reduce_scatter_minimal_async. The pair ring runs
     half the pair's links each way, so a pair with fewer than two stays Linear."""
+    monkeypatch.setattr(ttnn, "get_fabric_config", lambda mesh_device: ttnn.FabricConfig.FABRIC_1D_RING)
     monkeypatch.setattr(ttnn, "get_num_links", lambda mesh_device, axis: 2)
     manager = _manager([Ring, Linear], shape=(4, 2))
     assert [manager.get_topology(1), manager.get_topology(1, CCLOp.REDUCE_SCATTER)] == [Linear, Ring]
@@ -84,6 +85,7 @@ def test_fused_addcmul_on_a_device_pair_runs_half_its_links(monkeypatch) -> None
     linear.mm_memory_config = linear.compute_config = None
     linear.weight = SimpleNamespace(data=SimpleNamespace(padded_shape=(64, 128)))
     linear.mesh_device = SimpleNamespace(compute_with_storage_grid_size=lambda: ttnn.CoreCoord(12, 10))
+    monkeypatch.setattr(ttnn, "get_fabric_config", lambda mesh_device: ttnn.FabricConfig.FABRIC_1D_RING)
     monkeypatch.setattr(ttnn, "get_num_links", lambda mesh_device, axis: 2)
     monkeypatch.setattr(
         linear_module, "get_fused_mmrs_config", lambda *args: {"mm_window_blocks": None, "num_links": args[-1]}
