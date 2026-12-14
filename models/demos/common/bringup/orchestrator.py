@@ -1143,6 +1143,7 @@ class Orchestrator:
                 rel(self.spec, self.spec.model_dir),
                 self.spec.get("forks.namespace"),
                 sorted(set(self.last_changed) | set(self.changed_under(task))),
+                legacy_edits=bool(task.get("legacy_fork_edits")),  # F353
             )
         ]
         # F170 (audit item 10): only the knowledge-file errors this attempt introduced are its problems (a pre-existing

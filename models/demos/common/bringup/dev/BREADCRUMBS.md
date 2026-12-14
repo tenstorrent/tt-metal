@@ -3495,3 +3495,10 @@ folder, and every op it forks, copies to extend or copies to use as-is is create
   tasks.yaml and the whole tasks.archive (~1.8 s). core/ledger._load_yaml_cached keys the parse on (mtime_ns, size,
   inode) and returns a deep copy; decided_picks reads tasks() once. A no-op resume: 615 s -> 5.7 s.
   Selftest: test_ledger_yaml_cache.py.
+
+## F353: a task may change legacy flat forks when it says so (2026-12-14, DeepSeek-V4.1 MG.1)
+- The merge of green main renamed LLK's SrcA / SrcB (p_srcs::, #65815). The legacy sdpa fork (glm53, xing40), compiled in
+  the same build, needed the same one-word fix, and fork_scope (F327) refused it as "changes a legacy flat fork", so the
+  merged tree could not build inside any DS41 task. A task's `legacy_fork_edits: true` now lets that task change legacy
+  flat forks; another model's namespace folder stays refused. Selftest:
+  test_fork_scope.py::test_a_task_with_legacy_fork_edits_may_change_a_legacy_fork_only.

@@ -154,8 +154,15 @@ def _first_changed_line(repo: Path, rel: str, base: str | None) -> int:
 
 
 def edit_problems(
-    repo: Path, ns: str, changed: list[str], base: str | None = "HEAD", model_dir: str | None = None
+    repo: Path,
+    ns: str,
+    changed: list[str],
+    base: str | None = "HEAD",
+    model_dir: str | None = None,
+    legacy_edits: bool = False,
 ) -> list[str]:
+    """F353: ``legacy_edits`` (a task's ``legacy_fork_edits: true``) lets that task change legacy flat forks, e.g. a
+    merge of main whose API changes break them in the same build; another model's namespace folder stays refused."""
     root = repo / FORKS
     out = []
     retired = {}  # F328: a legacy fork deleted whole, no other model calls it: the move into <ns>/ retires it
@@ -175,6 +182,8 @@ def edit_problems(
                 retired[top] = not _other_users(repo, top, model_dir)
             if retired[top]:
                 continue
+        if legacy_edits and not is_namespace(root, top) and (root / top).is_dir():
+            continue
         what = (
             f"another model's fork folder ({top}/)"
             if is_namespace(root, top)
@@ -188,11 +197,20 @@ def edit_problems(
     return out
 
 
-def violations(repo: Path, model_dir: str, ns: str | None, changed: list[str], base: str | None = "HEAD") -> list[str]:
+def violations(
+    repo: Path,
+    model_dir: str,
+    ns: str | None,
+    changed: list[str],
+    base: str | None = "HEAD",
+    legacy_edits: bool = False,
+) -> list[str]:
     """The refusals for one agent step of a model; none for a model without forks.namespace (opt-in)."""
     if not ns:
         return []
-    return call_problems(repo, model_dir, ns, changed, base) + edit_problems(repo, ns, changed, base, model_dir)
+    return call_problems(repo, model_dir, ns, changed, base) + edit_problems(
+        repo, ns, changed, base, model_dir, legacy_edits=legacy_edits
+    )
 
 
 def full_scan(repo: Path, model_dir: str, ns: str) -> list[str]:

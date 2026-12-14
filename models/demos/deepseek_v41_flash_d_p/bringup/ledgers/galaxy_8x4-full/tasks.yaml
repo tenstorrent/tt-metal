@@ -2985,8 +2985,8 @@ tasks:
     metrics:
       resumed_b2b_tok_s_p*: '> 0'
 - id: MG.1
-  title: 'OWNER 2026-12-14: the merge of the latest green main (05a10441d31) into model_bringup: rebuild, fix every build or test break main''s changes
-    cause, then the model''s full gate'
+  title: 'OWNER 2026-12-14: the merge of the latest green main (05a10441d31): rebuild, fix every build break main''s changes cause, then ONE case first:
+    correctness (the 8192-chunk golden check) and perf (4x2k at 1M) against the pre-merge records'
   step: perf
   role: perf
   device: true
@@ -2999,22 +2999,28 @@ tasks:
       the owner-approved conflict resolutions listed in its message; read it first. Do NOT redo or amend the merge. Before side = the committed ladders
       of 20bac00bffe (PL.13 walls, PL.14 single entries, WD.4 op breakdown, RA.3 roofline re-run): do not re-measure it. MO.1''s report for how the ds41
       forks were synced (moe_block to main @ 12-07; the other stock forks @ d8954a394ca).'
-    details: '1) `git submodule update --init --recursive` (the merge moved umd and tt-cluster-descriptors), then ONE full `./build_metal.sh` (it exits
-      0 on ninja failure: grep the log for `error:` and check build_Release/ttnn/_ttnn.so''s mtime advanced). 2) Fix every build break with the smallest
-      change that adapts our code to main''s new API (main''s deprecations and cleanups since 11-30: MeshDevice::mesh_command_queue(uint8_t) explicit id
-      #66282, alignment queries from the op''s device #67593/#67595/#68630, TensorAccessorArgs::create_* deprecation #66116, LLK enum class #65815, TT_ASSERT->TT_FATAL
+    details: 'OWNER 2026-12-14 (after attempt 1 was aborted at the build): this task is ONLY the build of the merged tree plus ONE case. Keep the build
+      and the fixes attempt 1 made (the LLK SrcA/SrcB -> p_srcs:: rename in ds41/sparse_sdpa and in the legacy sdpa fork: legacy flat forks compiled in
+      this build may be fixed in this task, legacy_fork_edits). The gate: the 8192-chunk golden check (test_chunk8192_reference: from0 and last) and the
+      4x2k ladder cell at 1024000 (test_packed_walls). Compare in results/MG.1_report.md with the pre-merge records of the same model code: MO.1 / PL.13
+      (err_final_hidden_c8192_from0 0.13875, _last 0.13377, top5 1.0; 4x2k at 1M back-to-back wall 109.2 / 109.7 ms, 75.0k / 74.7k tok/s, 0 new programs;
+      take resumed and the per-layer errors from MO.1.json). Say plainly whether the merged tree reproduces them (identical error values = identical outputs).
+      Nothing else runs here. 1) `git submodule update --init --recursive` (the merge moved umd and tt-cluster-descriptors), then ONE full `./build_metal.sh`
+      (it exits 0 on ninja failure: grep the log for `error:` and check build_Release/ttnn/_ttnn.so''s mtime advanced). 2) Fix every build break with the
+      smallest change that adapts our code to main''s new API (main''s deprecations and cleanups since 11-30: MeshDevice::mesh_command_queue(uint8_t) explicit
+      id #66282, alignment queries from the op''s device #67593/#67595/#68630, TensorAccessorArgs::create_* deprecation #66116, LLK enum class #65815, TT_ASSERT->TT_FATAL
       #67738, the prefill media_stub -> media/stub_keys move). Fix on OUR side (the ds41 forks, the legacy forks under ttnn/ttnn/bringup, the model, our
       non-model glue), never by reverting main''s change. Do NOT port main''s newer op versions into our forks here (sparse_sdpa is SP.1, moe_block is MO.2,
-      indexer/topk are not this round): only what the build or a gate test needs. 3) The kernel-library sanity group from tests/pipeline_reorg/ttnn_sanity_tests.yaml
-      (''llk helper library tests'', the gate''s first unit, owner-approved on this box): a failure there is a merge break: diagnose it against the incoming
-      main change and fix it the same way (owner rule: never skip, xfail or loosen a test). Say which SKU ran (Blackhole Galaxy, one chip) and that Wormhole
-      is unverified until CI. 4) The model''s full gate (MO.1''s units: accuracy at 8192, fast tier, deep sweep, no-rebuild, the 4-packing ladder at 51k/131k/262k/1M,
-      skip positions, served isolation). Report results/MG.1_report.md: every fix (file, cause = the main commit/PR, fix, validation), the sanity group
-      pass/fail counts verbatim, the ladder side by side with PL.13 on 20bac00bffe (steady / resumed walls, tok/s, device), and every NON-MODEL CHANGE.
-      Measurement and code rules: NO change to the model''s behaviour beyond what the task names. Every change outside models/demos/deepseek_v41_flash_d_p
-      and ttnn/ttnn/bringup/ds41 is a NON-MODEL CHANGE: list each in the report and in results/NONMODEL_inventory.md (what, why, upstream PR or not). Do
-      not touch the MoE beyond what the task names (owner). No fork regression suites on the 8x4: only the tests you add plus the gate. Never tt-smi -r,
-      never a dirty-file reset. Native C++ only for new device programs (no prepared programs). At most 110 cores of a chip on matmul at the same time.'
+      indexer/topk are not this round): only what the build or a gate test needs. [LATER, task MG.2, not this task: the kernel-library sanity group from
+      tests/pipeline_reorg/ttnn_sanity_tests.yaml (''llk helper library tests'', the gate''s first unit, owner-approved on this box): a failure there is
+      a merge break: diagnose it against the incoming main change and fix it the same way (owner rule: never skip, xfail or loosen a test). Say which SKU
+      ran (Blackhole Galaxy, one chip) and that Wormhole is unverified until CI. and the model''s full gate (MO.1''s units).] Report results/MG.1_report.md:
+      every fix (file, cause = the main commit/PR, fix, validation), the sanity group pass/fail counts verbatim, the ladder side by side with PL.13 on 20bac00bffe
+      (steady / resumed walls, tok/s, device), and every NON-MODEL CHANGE. Measurement and code rules: NO change to the model''s behaviour beyond what the
+      task names. Every change outside models/demos/deepseek_v41_flash_d_p and ttnn/ttnn/bringup/ds41 is a NON-MODEL CHANGE: list each in the report and
+      in results/NONMODEL_inventory.md (what, why, upstream PR or not). Do not touch the MoE beyond what the task names (owner). No fork regression suites
+      on the 8x4: only the tests you add plus the gate. Never tt-smi -r, never a dirty-file reset. Native C++ only for new device programs (no prepared
+      programs). At most 110 cores of a chip on matmul at the same time.'
   paths:
   - ttnn/ttnn/bringup
   - ttnn/cpp
@@ -3028,6 +3034,50 @@ tasks:
   - CMakeLists.txt
   - cmake
   - models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/MG.1_report.md
+  - models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/NONMODEL_inventory.md
+  gate:
+    cmd: BRINGUP_CHUNK=8192 scripts/run_safe_pytest.sh --run-all --no-precompile models/demos/deepseek_v41_flash_d_p/tests/packed/test_chunk8192_reference.py
+      && BRINGUP_CHUNK=8192 DS41_PACKED=on DS41_PACKED_MOE=on DS41_PACKED_GATHER_HIDE=on DS41_PACKED_ATTN_ONECALL=on DS41_PACKED_HOST_FAST=on DS41_PACKED_LANE_BALANCE=on
+      DS41_PACKED_LONG_HIDE=on DS41_PACKED_GLUED=on DS41_PACKED_GLUED_ONECALL=on DS41_PACKED_GLUED_DYNAMIC=on DS41_POS_DYNAMIC=on DS41_ENGRAM_TABLE=resident
+      BRINGUP_POS_TOKENS=agentic_cc DS41_DECODER_SKIP=decode LADDER_POS=1024000 LADDER_CASES=4x2k scripts/run_safe_pytest.sh --run-all --no-precompile models/demos/deepseek_v41_flash_d_p/tests/packed/test_packed_walls.py
+    metrics:
+      err_layer_L*: <= limit
+      err_final_hidden*: <= limit
+      top5_overlap*: '>= limit'
+      ladder_lanes*_tok_s_p*: '> 0'
+      ladder_lanes*_resumed_wall_ms_p*: '> 0'
+  legacy_fork_edits: true
+- id: MG.2
+  title: 'OWNER 2026-12-14: the merged tree''s full check after MG.1''s one case: the kernel-library sanity group (this box, one Blackhole chip) and the
+    model''s full gate'
+  step: perf
+  role: perf
+  device: true
+  precheck: false
+  ab_mode: none
+  deps:
+  - MG.1
+  hold: 'owner: after reviewing MG.1''s one-case result'
+  brief:
+    prior_work: 'MG.1 (the merged tree built, its one case vs the pre-merge records: results/MG.1_report.md).'
+    details: 'Run the gate; fix a failure only if it is a merge break (diagnose against the incoming main change; never skip, xfail or loosen a test). Sanity
+      group: report pass/fail counts verbatim, the SKU that ran (Blackhole Galaxy, one chip) and that Wormhole is unverified until CI. Model gate: compare
+      every ladder cell with PL.13 / PL.14 on 20bac00bffe. results/MG.2_report.md. Every change outside the model and ds41 is a NON-MODEL CHANGE (report
+      + results/NONMODEL_inventory.md).'
+  legacy_fork_edits: true
+  paths:
+  - ttnn/ttnn/bringup
+  - ttnn/cpp
+  - ttnn/core
+  - ttnn/api
+  - tt_metal
+  - models/demos/deepseek_v41_flash_d_p
+  - models/demos/common
+  - tests/ttnn/unit_tests
+  - scripts
+  - CMakeLists.txt
+  - cmake
+  - models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/MG.2_report.md
   - models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/NONMODEL_inventory.md
   gate:
     cmd: scripts/run_safe_pytest.sh --run-all --no-precompile --timeout 1800 -v -m 'not models_device_performance_bare_metal' --ignore=tests/ttnn/unit_tests/operations/examples/fidelity_sweep/test_reduce_accumulate_fidelity.py
@@ -3081,7 +3131,7 @@ tasks:
   precheck: false
   ab_mode: none
   deps:
-  - MG.1
+  - MG.2
   brief:
     prior_work: 'ds41/sparse_sdpa came from the legacy sdpa fork (synced to main''s ttnn/cpp/ttnn/operations/transformer/sdpa @ d8954a394ca), moved and
       cleaned by DS.3, kernel_lib includes by MT.1; its README / CHANGELOG list every DS41 delta. MO.1 is the method model (mechanical copy of main''s files

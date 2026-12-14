@@ -441,6 +441,20 @@ def test_lint_refuses_edits_of_foreign_fork_folders(scoped_repo):
     assert all("changes only its own fork folder ttnn/ttnn/bringup/ds41/" in b for b in bad)
 
 
+def test_a_task_with_legacy_fork_edits_may_change_a_legacy_fork_only(scoped_repo):
+    """F353 (DeepSeek-V4.1 MG.1, 2026-12-14): a merge of main renamed LLK's SrcA / SrcB; the legacy sdpa fork, compiled in
+    the same build, needed the same one-word fix. legacy_fork_edits lets that task change legacy flat forks; another
+    model's namespace folder stays refused, and a task without the key is refused as before."""
+    repo = scoped_repo
+    (repo / "ttnn/ttnn/bringup/glm/op/op.cpp").write_text("int a;\nint c;\n")
+    (repo / "ttnn/ttnn/bringup/sdpa/sdpa.cpp").write_text("int z;\n")
+    changed = ["ttnn/ttnn/bringup/glm/op/op.cpp", "ttnn/ttnn/bringup/sdpa/sdpa.cpp"]
+    bad = fork_scope.violations(repo, "models/demos/m", "ds41", changed, legacy_edits=True)
+    assert len(bad) == 1 and bad[0].startswith("ttnn/ttnn/bringup/glm/op/op.cpp:2: refused"), bad
+    bad = fork_scope.violations(repo, "models/demos/m", "ds41", changed)
+    assert len(bad) == 2, bad
+
+
 def test_lint_lets_a_move_retire_a_legacy_fork_only_its_model_used(scoped_repo):
     """F328: a legacy flat fork deleted whole by the move into <ns>/ passes when no other model calls it; deleting
     one another model still calls, or editing a legacy fork in place, stays refused."""
