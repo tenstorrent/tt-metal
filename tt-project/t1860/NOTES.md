@@ -44,3 +44,26 @@ Write the three files, then stage.
   fasth3-warm-cover, then `ttp detach t1860-send ... send.sh run yyz2-d30u08 1860 gv 570 ... -- bash
   /mnt/raid/smarton/fasth3-d30u08/t1860/bin/job1860.sh`; wait on `send.sh probe yyz2-d30u08 1860 gv`; read
   out/gv/rows.json; ROWS note; remove only the land worktree of task 1847 on blx04 (nothing on the boxes).
+
+## State 00:19 PST 12-14: staged, sender started detached
+- Staged on yyz2-d30u08: /mnt/raid/smarton/fasth3-d30u08/t1860 (bin/drive1860.py, bin/job1860.sh, job.env); sha256 on
+  the box equals the copies here. Ledger entry 10273 (ends in 2 days; undo is the rm -rf of that folder).
+- Picker at 00:17 PST: c21u08 0 s, d35u02 660 s (serving worker busy), d30u08 636 s (FastH3 job 068 of task 1857
+  running, Quad's job 062 queued). Box reason: d30u08 holds the tree of 33060df8d39f, the Flash reference weights and
+  the voice inputs; a 27.9 GB copy to c21u08 takes longer than d30u08's queue (message id 5677).
+  d30u08 recovered at 23:51 PST (broker row 064: device RECOVERED, hold ended), 32 chips.
+- fasth3-warm-cover yyz2-d30u08: rc 0 right before the send.
+- Sender: `ttp detach t1860-send ... send.sh run yyz2-d30u08 1860 gv 570 ... -- bash .../t1860/bin/job1860.sh`
+  (pid 3812086 at 00:17 PST). Log tt-project/state/runs/7261/t1860-send.log, rc file t1860-send.rc beside it.
+  ttp detach first waits for blx04's occupancy line (unknown at 00:17 PST); then send.sh submits, looks every 20 s
+  and collects (box-hours row, `RC <code> SECONDS <s>`). Broker job id: tt-project/t1860/broker/gv.job once submitted.
+- Wait: `tt-project/harness/bin/ttp detach --check tt-project/state/runs/7261/t1860-send.rc`.
+- On the wake: read the tail of t1860-send.log (RC line), then one ssh for
+  /mnt/raid/smarton/fasth3-d30u08/t1860/out/gv/rows.json (equal_frames, equal_sound, control_equal, the hashes,
+  lowres, stages) and `tt-device-mcp status -j <id>` for the times. rc 7 with no rows.json: the job stopped on time
+  before the keys clip; send again with a new tag (kept clips resume only under the same tag: use tag gv again after
+  removing rc/gv? no: send.sh keeps state per tag, so use tag gv2 and accept a fresh run). rc 75: nothing opened,
+  read the reason in the log and send again. rc 6: quote the last 20 log lines and the first error line.
+- Then: ROWS note; commit tt-project/t1860/broker/*; `git worktree remove tt-project/worktrees/t1847-land` (task 1847
+  done); nothing of task 1847's on the boxes is removed (entries 10238, 10248 stay; follow-up). Own folder on the box:
+  remove under the removal rule and close 10273 if equal; keep it if not equal.
