@@ -170,3 +170,19 @@ Update 06:20 PST (wins): the preset change goes first, then the reproduction wit
    805cacbc33e97f25, box hours for a3-a6 and h1.
 5. Step (g): arm `on1` on the head with `T1891_TRACE=1`, whole clips of male0 seed 42, `T1891_TIMEOUT=180`,
    `T1891_KEYS="TT_DIT_WARM_BUILD_ONLY=1 LTX_QUALITY=high"`; at most 5 hanging jobs; op, program, chip, core.
+
+## State at 06:55 PST 12-14 (run 7389, after its 4th compaction)
+
+Done since 06:42 PST:
+- h1 (broker job 201) failed in 13 s, rc 6: `T1891_TRACE=1` is refused by the 4x8 preset (`use_persistent_ccl_buffers=False relies on a host sync ... which a traced denoise does not replay`). Serving's 4x8 worker also runs trace_denoise off, trace_audio on. Never set T1891_TRACE on this box.
+- h2 (broker job 204, rc "0 155", tree-c1386094baad, key unset) = the device check of the land head: pipeline row audio_t_shard false, trace_audio true, trace_denoise false, mesh [4, 8]. 4 of 4 whole LightX2V voice clips (10 s, 243 frames, 1344x768, first + last picture, 5 steps = 4 forwards): clip 0 cold 38.516 s, clip 1 13.968 s, timed clips 12.837 s and 12.862 s (denoise 11.26-11.29 s, 2.74 s a forward, vae 1.38 s, audio 0.06 s); frames sha equal per voice and seed (male0 cb3e5994dbb0, female0 42063855f5f5). Then 40 of 40 voice encodes clean (0.68 s, reload 0.28 s). QUIET row not clean: load_start 6.66, load_end 8.21 (post as not clean with its load).
+- Ponytail lane on c1386094baad: pass ($TTP_RUN_DIR/ponytail.json, run 7389).
+- Notes: tell-first to ltx-rt-mac 98e93c7e8f6d998f; ROWS to sulphur b502cac9c589eeb2 (thread 805cacbc33e97f25).
+- 06:35 PST update: name the landed commit to serving with `ttp note --reply 5bb5e5a374126c1a` (read the exit code), with h2's rows.
+- Landing: first `ttp push` (06:47 PST) ended with no spill host free and blx04 load over 24. Second `ttp push --detach` started 06:52 PST (load 22): marker tt-project/state/pushes/t1891-20261214-145229-3883076.json; check `ttp push --result <marker>`. Spill stage for d30u08 retried as detached `stage30b` (its import check waits while a device job holds a chip there).
+- The worktree is on the land branch (`...-light-land`, head c1386094baad) while the push runs: do not switch it.
+
+Next:
+1. After the landing: `ttp note "landed: <sha> ..."` with the commit link; serve file line 1 (/home/smarton/fasth3/private/serve/LTX-RT-SERVE.txt) 0ef5cfaa8ead -> landed commit by rename with a backup + `SERVE line:` note; `ttp note --reply 5bb5e5a374126c1a` to serving with h2's rows; `ttp obligation progress o932`.
+2. Step (g), job g1: `CHAINH_QUIET=0 ttp detach g1 --idle-ok "waits on the yyz2-d30u08 broker" -- bash tt-project/t1891/chainh.sh t1891-g1 $L/t1891/tree-c1386094baad c1386094baad on1 40 "<title>" T1891_TIMEOUT=180 T1891_CLIPS=2 T1891_UNTIMED=2 T1891_LOAD=traces T1891_KEYS="TT_DIT_WARM_BUILD_ONLY=1 TT_METAL_KERNEL_PREWARM=1 TT_DIT_CACHE_VERIFY=1 LTX_QUALITY=high"` (split on by its key, serving's keys). On a hang: last 20 log lines, first error line, faulthandler stack, TIMEOUT text; at most 5 hanging jobs; box hours after each job.
+3. Hand-off: result.json with `message`, `no_push` naming the landed commit, follow-up "the split returns to the 4x8 preset once the cause is fixed and serving's sequence runs clean".
