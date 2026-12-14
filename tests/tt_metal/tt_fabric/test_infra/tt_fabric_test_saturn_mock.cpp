@@ -14,6 +14,7 @@
 #include <cstring>
 #include <filesystem>
 #include <map>
+#include <optional>
 #include <random>
 #include <set>
 #include <span>
@@ -95,12 +96,32 @@ CoreCoord module_core(MockModuleAxis axis, uint32_t module, uint32_t i) {
 }
 
 // ------------------------------------------------------------------------------------------------------------------
-// The infra's device / route interfaces over mocked modules: module m = fabric node (MeshId 0, m), mesh 1 x N.
+// The infra's device / route interfaces over mocked modules: module m = fabric node (MeshId 0, m).
+//
+// AllToAll: mesh 1 x N, every node a direct peer; multicast hop maps name peer sets (see peers_from_hops).
+// Linear / Ring / Mesh / Torus: the modules arranged as a rows x cols grid, node = row * cols + col (row-major, the
+// mesh API's chip id); Linear and Ring are 1 x N, Ring wraps along it, Torus wraps the axes torus_config names (both by
+// default). Routes are what they would be on a real fabric of that shape (hops along a direction, multicast branches
+// with teeth), and the workers send them through the linear / mesh fabric APIs, which name the same nodes to the
+// Saturn router as peer masks. Nothing forwards underneath: every node is still one router hop away.
 // ------------------------------------------------------------------------------------------------------------------
 class SaturnMockTopology final : public IDeviceInfoProvider, public IRouteManager {
 public:
-    SaturnMockTopology(distributed::MeshDevice& mesh, MockModuleAxis axis, uint32_t num_modules) :
-        mesh_(mesh), device_(mesh.get_devices()[0]), axis_(axis), num_modules_(num_modules) {
+    SaturnMockTopology(
+        distributed::MeshDevice& mesh,
+        MockModuleAxis axis,
+        Topology topology,
+        uint32_t rows,
+        uint32_t cols,
+        uint32_t wrap) :
+        mesh_(mesh),
+        device_(mesh.get_devices()[0]),
+        axis_(axis),
+        topology_(topology),
+        rows_(rows),
+        cols_(cols),
+        num_modules_(rows * cols),
+        wrap_(wrap) {
         const CoreCoord grid = device_->compute_with_storage_grid_size();
         workers_per_module_ = (axis == MockModuleAxis::Column ? grid.y : grid.x) - 1;
     }
@@ -108,7 +129,18 @@ public:
     uint32_t num_modules() const { return num_modules_; }
     uint32_t workers_per_module() const { return workers_per_module_; }
     MockModuleAxis axis() const { return axis_; }
+    Topology topology() const { return topology_; }
+    bool is_all_to_all() const { return topology_ == Topology::AllToAll; }
+    bool is_1d() const { return topology_ == Topology::Linear || topology_ == Topology::Ring; }
+    bool is_2d() const { return topology_ == Topology::Mesh || topology_ == Topology::Torus; }
+    uint32_t rows() const { return rows_; }
+    uint32_t cols() const { return cols_; }
     static FabricNodeId node(uint32_t module) { return FabricNodeId(MeshId{0}, module); }
+
+    // The logical shape the linear / mesh APIs translate routes on (written into every worker connection record).
+    tt::tt_fabric::saturn::LogicalTopology logical() const {
+        return {num_modules_, static_cast<uint16_t>(cols_), static_cast<uint16_t>(rows_), wrap_};
+    }
 
     // Destination modules of a pattern sent from `src`: unicast names the device, multicast hops name a peer set.
     std::vector<uint32_t> peers_from_hops(
@@ -130,17 +162,110 @@ public:
         return {peers.begin(), peers.end()};
     }
 
+    // The node k steps from `from` along `dir` on the grid; nullopt off an edge that does not wrap.
+    std::optional<uint32_t> step(uint32_t from, RoutingDirection dir, uint32_t k) const {
+        int64_t row = from / cols_;
+        int64_t col = from % cols_;
+        switch (dir) {
+            case RoutingDirection::N: row -= k; break;
+            case RoutingDirection::S: row += k; break;
+            case RoutingDirection::E: col += k; break;
+            case RoutingDirection::W: col -= k; break;
+            default: return std::nullopt;
+        }
+        if ((wrap_ & tt::tt_fabric::saturn::kWrapNorthSouth) != 0) {
+            row = ((row % rows_) + rows_) % rows_;
+        }
+        if ((wrap_ & tt::tt_fabric::saturn::kWrapEastWest) != 0) {
+            col = ((col % cols_) + cols_) % cols_;
+        }
+        if (row < 0 || row >= rows_ || col < 0 || col >= cols_) {
+            return std::nullopt;
+        }
+        return static_cast<uint32_t>(row * cols_ + col);
+    }
+
+    uint32_t step_or_throw(uint32_t from, RoutingDirection dir, uint32_t k) const {
+        const auto to = step(from, dir, k);
+        TT_FATAL(
+            to.has_value(), "saturn_mock: {} hops {} from node {} leave the {}x{} grid", k, dir, from, rows_, cols_);
+        return *to;
+    }
+
+    // One multicast branch (as split_multicast_hops gives it) from `src`: the rectangle the 2D action-map encoder
+    // delivers to (rows: the sender's, or the N/S trunk's; columns: the sender's plus E/W teeth), without the sender.
+    std::set<uint32_t> branch_nodes(uint32_t src, const std::unordered_map<RoutingDirection, uint32_t>& branch) const {
+        auto hops_in = [&](RoutingDirection d) { return branch.contains(d) ? branch.at(d) : 0u; };
+        std::vector<uint32_t> rows;  // nodes in src's column, one per target row
+        if (hops_in(RoutingDirection::N) == 0 && hops_in(RoutingDirection::S) == 0) {
+            rows.push_back(src);
+        }
+        for (RoutingDirection d : {RoutingDirection::N, RoutingDirection::S}) {
+            for (uint32_t k = 1; k <= hops_in(d); k++) {
+                rows.push_back(step_or_throw(src, d, k));
+            }
+        }
+        std::set<uint32_t> nodes;
+        for (uint32_t r : rows) {
+            nodes.insert(r);
+            for (RoutingDirection d : {RoutingDirection::E, RoutingDirection::W}) {
+                for (uint32_t k = 1; k <= hops_in(d); k++) {
+                    nodes.insert(step_or_throw(r, d, k));
+                }
+            }
+        }
+        nodes.erase(src);
+        return nodes;
+    }
+
+    // Destinations of a pattern from `src`. 1D multicast covers start .. start + hops - 1 along its direction; 2D
+    // multicast is the union of its branches; unicast walks every direction's hops.
+    std::vector<uint32_t> dsts_from_hops(
+        uint32_t src,
+        const std::unordered_map<RoutingDirection, uint32_t>& hops,
+        ChipSendType type,
+        uint32_t start = 1) const {
+        if (is_all_to_all()) {
+            return peers_from_hops(src, hops);
+        }
+        std::set<uint32_t> out;
+        if (type == ChipSendType::CHIP_UNICAST) {
+            uint32_t at = src;
+            for (RoutingDirection d :
+                 {RoutingDirection::N, RoutingDirection::S, RoutingDirection::E, RoutingDirection::W}) {
+                if (hops.contains(d) && hops.at(d) != 0) {
+                    at = step_or_throw(at, d, hops.at(d));
+                }
+            }
+            out.insert(at);
+        } else if (is_1d()) {
+            for (const auto& [d, count] : hops) {
+                for (uint32_t k = start; k < start + count; k++) {
+                    out.insert(step_or_throw(src, d, k));
+                }
+            }
+        } else {
+            for (const auto& branch : split_multicast_hops(hops)) {
+                const auto nodes = branch_nodes(src, branch);
+                out.insert(nodes.begin(), nodes.end());
+            }
+        }
+        return {out.begin(), out.end()};
+    }
+
     // ---- IDeviceInfoProvider ----
     FabricNodeId get_fabric_node_id(ChipId physical_chip_id) const override {
         return node(static_cast<uint32_t>(physical_chip_id));
     }
-    FabricNodeId get_fabric_node_id(const MeshCoordinate& device_coord) const override { return node(device_coord[1]); }
+    FabricNodeId get_fabric_node_id(const MeshCoordinate& device_coord) const override {
+        return node(device_coord[0] * cols_ + device_coord[1]);
+    }
     FabricNodeId get_fabric_node_id(MeshId mesh_id, const MeshCoordinate& device_coord) const override {
         TT_FATAL(*mesh_id == 0, "saturn_mock has a single mesh");
-        return node(device_coord[1]);
+        return get_fabric_node_id(device_coord);
     }
     MeshCoordinate get_device_coord(const FabricNodeId& node_id) const override {
-        return MeshCoordinate(0, node_id.chip_id);
+        return MeshCoordinate(node_id.chip_id / cols_, node_id.chip_id % cols_);
     }
     uint32_t get_worker_noc_encoding(CoreCoord) const override { unsupported("get_worker_noc_encoding"); }
     CoreCoord get_virtual_core_from_logical_core(CoreCoord logical_core) const override {
@@ -176,8 +301,8 @@ public:
     uint32_t get_max_payload_size_bytes() const override { return kMaxPayloadBytes; }
     const distributed::MeshDevice& get_mesh_device() const override { return mesh_; }
     size_t get_channel_buffer_size_bytes() const override { return kMaxPayloadBytes; }
-    Topology get_fabric_topology() const override { return Topology::AllToAll; }
-    bool is_2D_routing_enabled() const override { return false; }
+    Topology get_fabric_topology() const override { return topology_; }
+    bool is_2D_routing_enabled() const override { return is_2d(); }
     uint32_t get_device_frequency_mhz(const FabricNodeId&) const override { unsupported("get_device_frequency_mhz"); }
     bool is_multi_mesh() const override { return false; }
     std::unordered_map<MeshId, std::unordered_set<MeshId>> get_mesh_adjacency_map() const override { return {}; }
@@ -197,28 +322,77 @@ public:
     }
 
     // ---- IRouteManager ----
-    MeshShape get_mesh_shape() const override { return MeshShape(1, num_modules_); }
+    MeshShape get_mesh_shape() const override { return MeshShape(rows_, cols_); }
     uint32_t get_num_mesh_dims() const override { return 2; }
     bool is_degenerate_torus_axis(uint32_t) const override { return false; }
+    // "Wrap-around mesh" is a 2D mesh run as one perimeter ring; the mock's rings are 1 x N.
     bool wrap_around_mesh(FabricNodeId) const override { return false; }
     std::vector<FabricNodeId> get_dst_node_ids_from_hops(
-        FabricNodeId src_node_id, std::unordered_map<RoutingDirection, uint32_t>& hops, ChipSendType) const override {
+        FabricNodeId src_node_id,
+        std::unordered_map<RoutingDirection, uint32_t>& hops,
+        ChipSendType type) const override {
         std::vector<FabricNodeId> nodes;
-        for (uint32_t m : peers_from_hops(src_node_id.chip_id, hops)) {
+        for (uint32_t m : dsts_from_hops(src_node_id.chip_id, hops, type)) {
             nodes.push_back(node(m));
         }
         return nodes;
     }
     std::unordered_map<RoutingDirection, uint32_t> get_hops_to_chip(
         FabricNodeId src_node_id, FabricNodeId dst_node_id) const override {
-        return {{RoutingDirection::E, (dst_node_id.chip_id + num_modules_ - src_node_id.chip_id) % num_modules_}};
+        if (is_all_to_all()) {
+            return {{RoutingDirection::E, (dst_node_id.chip_id + num_modules_ - src_node_id.chip_id) % num_modules_}};
+        }
+        // Along a wrapping axis the shorter way round (ties go forward), as a ring / torus route would.
+        auto displacement = [&](uint32_t from, uint32_t to, uint32_t len, bool wrap) {
+            int32_t d = static_cast<int32_t>(to) - static_cast<int32_t>(from);
+            if (wrap) {
+                const int32_t l = static_cast<int32_t>(len);
+                d = ((d % l) + l) % l;
+                if (d > l / 2) {
+                    d -= l;
+                }
+            }
+            return d;
+        };
+        const int32_t dr = displacement(
+            src_node_id.chip_id / cols_,
+            dst_node_id.chip_id / cols_,
+            rows_,
+            (wrap_ & tt::tt_fabric::saturn::kWrapNorthSouth) != 0);
+        const int32_t dc = displacement(
+            src_node_id.chip_id % cols_,
+            dst_node_id.chip_id % cols_,
+            cols_,
+            (wrap_ & tt::tt_fabric::saturn::kWrapEastWest) != 0);
+        std::unordered_map<RoutingDirection, uint32_t> hops;
+        if (dr != 0) {
+            hops[dr < 0 ? RoutingDirection::N : RoutingDirection::S] = static_cast<uint32_t>(std::abs(dr));
+        }
+        if (dc != 0) {
+            hops[dc < 0 ? RoutingDirection::W : RoutingDirection::E] = static_cast<uint32_t>(std::abs(dc));
+        }
+        return hops;
     }
-    bool are_devices_linear(const std::vector<FabricNodeId>&) const override { return true; }
+    bool are_devices_linear(const std::vector<FabricNodeId>& ids) const override {
+        if (ids.size() <= 1) {
+            return true;
+        }
+        bool same_row = true;
+        bool same_col = true;
+        for (const auto& id : ids) {
+            same_row &= id.chip_id / cols_ == ids[0].chip_id / cols_;
+            same_col &= id.chip_id % cols_ == ids[0].chip_id % cols_;
+        }
+        return same_row || same_col;
+    }
+    bool pair_allowed(uint32_t s, uint32_t d) const {
+        return s != d && (topology_ != Topology::Linear || are_devices_linear({node(s), node(d)}));
+    }
     std::vector<std::pair<FabricNodeId, FabricNodeId>> get_all_to_all_unicast_pairs() const override {
         std::vector<std::pair<FabricNodeId, FabricNodeId>> pairs;
         for (uint32_t s = 0; s < num_modules_; s++) {
             for (uint32_t d = 0; d < num_modules_; d++) {
-                if (s != d) {
+                if (pair_allowed(s, d)) {
                     pairs.emplace_back(node(s), node(d));
                 }
             }
@@ -230,7 +404,7 @@ public:
         const uint32_t dst = device_idx % num_modules_;
         std::vector<std::pair<FabricNodeId, FabricNodeId>> pairs;
         for (uint32_t s = 0; s < num_modules_; s++) {
-            if (s != dst) {
+            if (pair_allowed(s, dst)) {
                 pairs.emplace_back(node(s), node(dst));
             }
         }
@@ -240,55 +414,206 @@ public:
         auto nodes = get_global_node_ids();
         std::shuffle(nodes.begin(), nodes.end(), gen);
         std::vector<std::pair<FabricNodeId, FabricNodeId>> pairs;
-        for (size_t i = 0; i + 1 < nodes.size(); i += 2) {
-            pairs.emplace_back(nodes[i], nodes[i + 1]);
+        while (nodes.size() >= 2) {
+            const FabricNodeId src = nodes.back();
+            nodes.pop_back();
+            auto it = std::find_if(nodes.begin(), nodes.end(), [&](const FabricNodeId& d) {
+                return pair_allowed(src.chip_id, d.chip_id);
+            });
+            if (it == nodes.end()) {
+                break;
+            }
+            pairs.emplace_back(src, *it);
+            nodes.erase(it);
         }
         return pairs;
     }
-    // Every other node: E:(N-1) (see peers_from_hops).
-    std::unordered_map<RoutingDirection, uint32_t> get_full_mcast_hops(const FabricNodeId&) const override {
-        return {{RoutingDirection::E, num_modules_ - 1}};
+    // AllToAll: every other node, E:(N-1). Otherwise to the edges (to each side; split across a wrapping axis).
+    std::unordered_map<RoutingDirection, uint32_t> get_full_mcast_hops(const FabricNodeId& src) const override {
+        if (is_all_to_all()) {
+            return {{RoutingDirection::E, num_modules_ - 1}};
+        }
+        std::unordered_map<RoutingDirection, uint32_t> hops = {
+            {RoutingDirection::N, 0}, {RoutingDirection::S, 0}, {RoutingDirection::E, 0}, {RoutingDirection::W, 0}};
+        const uint32_t row = src.chip_id / cols_;
+        const uint32_t col = src.chip_id % cols_;
+        if ((wrap_ & tt::tt_fabric::saturn::kWrapEastWest) != 0) {
+            hops[RoutingDirection::E] = (cols_ - 1) / 2;
+            hops[RoutingDirection::W] = (cols_ - 1) - (cols_ - 1) / 2;
+        } else {
+            hops[RoutingDirection::E] = cols_ - col - 1;
+            hops[RoutingDirection::W] = col;
+        }
+        if ((wrap_ & tt::tt_fabric::saturn::kWrapNorthSouth) != 0) {
+            hops[RoutingDirection::N] = (rows_ - 1) / 2;
+            hops[RoutingDirection::S] = (rows_ - 1) - (rows_ - 1) / 2;
+        } else {
+            hops[RoutingDirection::N] = row;
+            hops[RoutingDirection::S] = rows_ - row - 1;
+        }
+        return hops;
     }
-    uint32_t get_full_line_mcast_hops(RoutingDirection) const override { return num_modules_ - 1; }
+    uint32_t get_full_line_mcast_hops(RoutingDirection direction) const override {
+        if (is_all_to_all()) {
+            return num_modules_ - 1;
+        }
+        return direction == RoutingDirection::N || direction == RoutingDirection::S ? rows_ - 1 : cols_ - 1;
+    }
+    // The infra's split: the low half of an axis multicasts toward the high half, the high half toward the low.
     std::unordered_map<RoutingDirection, uint32_t> get_unidirectional_linear_mcast_hops(
-        const FabricNodeId&, uint32_t) const override {
-        unsupported("unidirectional_linear (no lines in AllToAll)");
+        const FabricNodeId& src, uint32_t dim) const override {
+        require_routed("unidirectional_linear");
+        std::unordered_map<RoutingDirection, uint32_t> hops = {
+            {RoutingDirection::N, 0}, {RoutingDirection::S, 0}, {RoutingDirection::E, 0}, {RoutingDirection::W, 0}};
+        const uint32_t row = src.chip_id / cols_;
+        const uint32_t col = src.chip_id % cols_;
+        if (dim == 0) {
+            if (row < rows_ / 2) {
+                hops[RoutingDirection::S] = rows_ - row - 1;
+            } else {
+                hops[RoutingDirection::N] = row;
+            }
+        } else {
+            if (col < cols_ / 2) {
+                hops[RoutingDirection::E] = cols_ - col - 1;
+            } else {
+                hops[RoutingDirection::W] = col;
+            }
+        }
+        return hops;
     }
     std::vector<std::pair<FabricNodeId, FabricNodeId>> get_neighbor_exchange_pairs() const override {
-        unsupported("neighbor exchange (no neighbors in AllToAll)");
+        require_routed("neighbor exchange");
+        if (topology_ == Topology::Ring) {
+            return get_non_wrap_around_ring_pairs(get_global_node_ids());
+        }
+        return get_directional_neighbor_pairs(get_global_node_ids(), false);
     }
+    // The ring's forward (East, wrapping) and backward (West) neighbors of every node of a 1 x N ring.
     std::vector<std::pair<FabricNodeId, FabricNodeId>> get_non_wrap_around_ring_pairs(
-        const std::vector<FabricNodeId>&) const override {
-        unsupported("rings");
+        const std::vector<FabricNodeId>& device_ids) const override {
+        std::vector<std::pair<FabricNodeId, FabricNodeId>> pairs;
+        for (const auto& src : device_ids) {
+            const auto ring = get_wrap_around_mesh_ring_neighbors(src, device_ids);
+            if (!ring.has_value()) {
+                continue;
+            }
+            const auto [fwd, bwd] = *ring;
+            if (fwd != src) {
+                pairs.emplace_back(src, fwd);
+            }
+            if (bwd != src && bwd != fwd) {
+                pairs.emplace_back(src, bwd);
+            }
+        }
+        return pairs;
     }
     std::vector<std::pair<FabricNodeId, FabricNodeId>> get_directional_neighbor_pairs(
-        const std::vector<FabricNodeId>&, bool) const override {
-        unsupported("directional neighbors");
+        const std::vector<FabricNodeId>& device_ids, bool) const override {
+        std::vector<std::pair<FabricNodeId, FabricNodeId>> pairs;
+        for (const auto& src : device_ids) {
+            std::set<uint32_t> seen;
+            for (RoutingDirection d :
+                 {RoutingDirection::N, RoutingDirection::E, RoutingDirection::S, RoutingDirection::W}) {
+                const auto n = step(src.chip_id, d, 1);
+                if (n.has_value() && *n != src.chip_id && seen.insert(*n).second) {
+                    pairs.emplace_back(src, node(*n));
+                }
+            }
+        }
+        return pairs;
     }
     std::optional<std::pair<FabricNodeId, FabricNodeId>> get_wrap_around_mesh_ring_neighbors(
-        const FabricNodeId&, const std::vector<FabricNodeId>&) const override {
-        unsupported("rings");
+        const FabricNodeId& src, const std::vector<FabricNodeId>&) const override {
+        TT_FATAL(topology_ == Topology::Ring && rows_ == 1, "saturn_mock rings are 1 x N");
+        return std::make_pair(
+            node(step_or_throw(src.chip_id, RoutingDirection::E, 1)),
+            node(step_or_throw(src.chip_id, RoutingDirection::W, 1)));
     }
     std::unordered_map<RoutingDirection, uint32_t> get_wrap_around_mesh_full_or_half_ring_mcast_hops(
         const FabricNodeId&, const FabricNodeId&, const FabricNodeId&, HighLevelTrafficPattern) const override {
-        unsupported("rings");
+        unsupported("wrap-around-mesh (perimeter) rings: the mock's rings are 1 x N");
     }
+    // The infra's full / half ring: the whole axis both ways (full), or half of it each way (half; even chips swap).
     std::unordered_map<RoutingDirection, uint32_t> get_full_or_half_ring_mcast_hops(
-        const FabricNodeId&, HighLevelTrafficPattern, uint32_t) const override {
-        unsupported("rings");
+        const FabricNodeId& src, HighLevelTrafficPattern pattern, uint32_t dim) const override {
+        require_routed("rings");
+        std::unordered_map<RoutingDirection, uint32_t> hops = {
+            {RoutingDirection::N, 0}, {RoutingDirection::S, 0}, {RoutingDirection::E, 0}, {RoutingDirection::W, 0}};
+        const uint32_t full = (dim == 0 ? rows_ : cols_) - 1;
+        const RoutingDirection fwd = dim == 0 ? RoutingDirection::N : RoutingDirection::E;
+        const RoutingDirection bwd = dim == 0 ? RoutingDirection::S : RoutingDirection::W;
+        uint32_t f = full;
+        uint32_t b = full;
+        if (pattern == HighLevelTrafficPattern::HalfRing) {
+            f = tt::div_up(full, 2);
+            b = full - f;
+            if (src.chip_id % 2 == 0) {
+                std::swap(f, b);
+            }
+        } else {
+            TT_FATAL(pattern == HighLevelTrafficPattern::FullRing, "saturn_mock: rings are full or half");
+        }
+        hops[fwd] = f;
+        hops[bwd] = b;
+        return hops;
     }
+    // As the infra: 1D one map per direction; 2D pure E, pure W, N trunk with E/W teeth, S trunk with E/W teeth.
     std::vector<std::unordered_map<RoutingDirection, uint32_t>> split_multicast_hops(
         const std::unordered_map<RoutingDirection, uint32_t>& hops) const override {
-        return {hops};
+        if (is_all_to_all()) {
+            return {hops};
+        }
+        std::vector<std::unordered_map<RoutingDirection, uint32_t>> out;
+        auto get = [&](RoutingDirection d) { return hops.contains(d) ? hops.at(d) : 0u; };
+        if (is_1d()) {
+            for (const auto& [d, count] : hops) {
+                if (count > 0) {
+                    out.push_back({{d, count}});
+                }
+            }
+            return out;
+        }
+        const uint32_t n = get(RoutingDirection::N);
+        const uint32_t s = get(RoutingDirection::S);
+        const uint32_t e = get(RoutingDirection::E);
+        const uint32_t w = get(RoutingDirection::W);
+        if (e > 0) {
+            out.push_back({{RoutingDirection::E, e}});
+        }
+        if (w > 0) {
+            out.push_back({{RoutingDirection::W, w}});
+        }
+        if (n > 0) {
+            out.push_back({{RoutingDirection::N, n}, {RoutingDirection::E, e}, {RoutingDirection::W, w}});
+        }
+        if (s > 0) {
+            out.push_back({{RoutingDirection::S, s}, {RoutingDirection::E, e}, {RoutingDirection::W, w}});
+        }
+        return out;
     }
     FabricNodeId get_random_unicast_destination(FabricNodeId src_node_id, std::mt19937& gen) const override {
-        std::uniform_int_distribution<uint32_t> dist(1, num_modules_ - 1);
-        return node((src_node_id.chip_id + dist(gen)) % num_modules_);
+        std::vector<uint32_t> options;
+        for (uint32_t d = 0; d < num_modules_; d++) {
+            if (pair_allowed(src_node_id.chip_id, d)) {
+                options.push_back(d);
+            }
+        }
+        TT_FATAL(!options.empty(), "saturn_mock: no unicast destination for node {}", src_node_id.chip_id);
+        std::uniform_int_distribution<size_t> dist(0, options.size() - 1);
+        return node(options[dist(gen)]);
     }
-    RoutingDirection get_forwarding_direction(const FabricNodeId&, const FabricNodeId&) const override {
-        return RoutingDirection::E;
+    RoutingDirection get_forwarding_direction(const FabricNodeId& src, const FabricNodeId& dst) const override {
+        return get_forwarding_direction(get_hops_to_chip(src, dst));
     }
-    RoutingDirection get_forwarding_direction(const std::unordered_map<RoutingDirection, uint32_t>&) const override {
+    RoutingDirection get_forwarding_direction(
+        const std::unordered_map<RoutingDirection, uint32_t>& hops) const override {
+        for (RoutingDirection d :
+             {RoutingDirection::N, RoutingDirection::S, RoutingDirection::E, RoutingDirection::W}) {
+            if (hops.contains(d) && hops.at(d) != 0) {
+                return d;
+            }
+        }
         return RoutingDirection::E;
     }
     std::vector<uint32_t> get_forwarding_link_indices_in_direction(
@@ -296,8 +621,11 @@ public:
         return {0};
     }
     FabricNodeId get_mcast_start_node_id(
-        const FabricNodeId& src_node_id, const std::unordered_map<RoutingDirection, uint32_t>&) const override {
-        return node((src_node_id.chip_id + 1) % num_modules_);
+        const FabricNodeId& src_node_id, const std::unordered_map<RoutingDirection, uint32_t>& hops) const override {
+        if (is_all_to_all()) {
+            return node((src_node_id.chip_id + 1) % num_modules_);
+        }
+        return node(step_or_throw(src_node_id.chip_id, get_forwarding_direction(hops), 1));
     }
     std::pair<std::unordered_map<RoutingDirection, uint32_t>, uint32_t> get_sync_hops_and_val(
         const FabricNodeId&, const std::vector<FabricNodeId>&) const override {
@@ -308,17 +636,32 @@ public:
         return {0};
     }
     std::optional<FabricNodeId> get_neighbor_node_id_or_nullopt(
-        const FabricNodeId&, const RoutingDirection&) const override {
-        return std::nullopt;
+        const FabricNodeId& src, const RoutingDirection& direction) const override {
+        if (is_all_to_all()) {
+            return std::nullopt;
+        }
+        const auto n = step(src.chip_id, direction, 1);
+        return n.has_value() && *n != src.chip_id ? std::optional<FabricNodeId>(node(*n)) : std::nullopt;
     }
-    FabricNodeId get_neighbor_node_id(const FabricNodeId&, const RoutingDirection&) const override {
-        unsupported("neighbors");
+    FabricNodeId get_neighbor_node_id(const FabricNodeId& src, const RoutingDirection& direction) const override {
+        const auto n = get_neighbor_node_id_or_nullopt(src, direction);
+        TT_FATAL(n.has_value(), "saturn_mock: node {} has no {} neighbor", src.chip_id, direction);
+        return *n;
     }
-    std::vector<FabricNodeId> get_all_neighbor_node_ids(const FabricNodeId&, const RoutingDirection&) const override {
-        return {};
+    std::vector<FabricNodeId> get_all_neighbor_node_ids(
+        const FabricNodeId& src, const RoutingDirection& direction) const override {
+        const auto n = get_neighbor_node_id_or_nullopt(src, direction);
+        return n.has_value() ? std::vector<FabricNodeId>{*n} : std::vector<FabricNodeId>{};
     }
-    std::unordered_map<RoutingDirection, uint32_t> get_hops_to_nearest_neighbors(const FabricNodeId&) const override {
-        unsupported("neighbors");
+    std::unordered_map<RoutingDirection, uint32_t> get_hops_to_nearest_neighbors(
+        const FabricNodeId& src) const override {
+        require_routed("neighbors");
+        std::unordered_map<RoutingDirection, uint32_t> hops;
+        for (RoutingDirection d :
+             {RoutingDirection::N, RoutingDirection::S, RoutingDirection::E, RoutingDirection::W}) {
+            hops[d] = get_neighbor_node_id_or_nullopt(src, d).has_value() ? 1 : 0;
+        }
+        return hops;
     }
     uint32_t get_max_num_links() const override { return 1; }
     bool validate_num_links_supported(uint32_t num_links) const override { return num_links == 1; }
@@ -332,11 +675,20 @@ private:
     [[noreturn]] static void unsupported(const char* what) {
         TT_THROW("saturn_mock (TT-sim Saturn kludge) does not support {}", what);
     }
+    void require_routed(const char* what) const {
+        if (is_all_to_all()) {
+            TT_THROW("saturn_mock: {} needs a Linear / Ring / Mesh / Torus arrangement (AllToAll has none)", what);
+        }
+    }
 
     distributed::MeshDevice& mesh_;
     IDevice* device_;
     MockModuleAxis axis_;
+    Topology topology_;
+    uint32_t rows_;
+    uint32_t cols_;
     uint32_t num_modules_;
+    uint32_t wrap_;
     uint32_t workers_per_module_ = 0;
 };
 
@@ -365,6 +717,14 @@ struct Flow {
     uint32_t initial_credits = 0;
     uint32_t credit_batch = 0;
     uint32_t credit_base = 0;  // sender L1: counter of destination i at + 16 i
+    // How the sender names the destinations (mock::Route; see tt_fabric_saturn_mock_common.hpp).
+    uint32_t route = mock::kRouteA2a;
+    bool unicast = false;
+    uint32_t route_dir = 0;
+    uint32_t route_start = 0;
+    uint32_t route_range = 0;
+    uint32_t route_dst_dev = 0;
+    std::vector<uint32_t> route_branches;  // packed MeshMcastRange per branch
     // Placement.
     uint32_t sender_worker = 0;
     uint32_t recv_worker = 0;
@@ -480,6 +840,16 @@ std::vector<uint32_t> cfg_words(const Flow& f, const SaturnMockTopology& topo, I
         w[mock::kCfgChunkOffset + i] = f.chunk_offsets[i];
     }
     w[mock::kCfgRingSlots] = f.ring_slots;
+    w[mock::kCfgRouteKind] = f.route;
+    w[mock::kCfgRouteDir] = f.route_dir;
+    w[mock::kCfgRouteStart] = f.route_start;
+    w[mock::kCfgRouteRange] = f.route_range;
+    w[mock::kCfgRouteUnicast] = f.unicast ? 1 : 0;
+    w[mock::kCfgRouteDstDev] = f.route_dst_dev;
+    w[mock::kCfgRouteNumBranches] = static_cast<uint32_t>(f.route_branches.size());
+    for (size_t i = 0; i < f.route_branches.size(); i++) {
+        w[mock::kCfgRouteBranch + i] = f.route_branches[i];
+    }
     if (f.flow_control) {
         if (receiver_module < 0) {
             w[mock::kCfgCreditBase] = f.credit_base;
@@ -535,6 +905,104 @@ struct TestResult {
     double seconds = 0;
 };
 
+// eth_chan_directions numbering (the linear API's sender direction).
+uint32_t eth_direction(RoutingDirection d) {
+    switch (d) {
+        case RoutingDirection::E: return 0;
+        case RoutingDirection::W: return 1;
+        case RoutingDirection::N: return 2;
+        case RoutingDirection::S: return 3;
+        default: TT_THROW("saturn_mock: direction {} has no 1D / 2D route", d);
+    }
+}
+
+// The flow's destinations and the route its sender names them by. AllToAll: peers through the a2a API. 1D: hops along
+// one direction through the linear API (multicast from start_hops, default 1). 2D: a chip id, or one MeshMcastRange per
+// multicast branch, through the mesh API.
+std::optional<std::string> set_route(
+    Flow& f, const SaturnMockTopology& topo, const DestinationConfig& dest, uint32_t start_hops) {
+    if (topo.is_all_to_all()) {
+        f.route = mock::kRouteA2a;
+        f.dsts = f.unicast ? std::vector<uint32_t>{dest.device.value().chip_id}
+                           : topo.peers_from_hops(f.src, dest.hops.value());
+        return std::nullopt;
+    }
+    std::unordered_map<RoutingDirection, uint32_t> hops;
+    if (dest.hops.has_value()) {
+        hops = dest.hops.value();
+    } else {
+        hops = topo.get_hops_to_chip(SaturnMockTopology::node(f.src), dest.device.value());
+    }
+    std::erase_if(hops, [](const auto& kv) { return kv.second == 0; });
+    if (hops.empty()) {
+        return "a route with no hops";
+    }
+    const ChipSendType type = f.unicast ? ChipSendType::CHIP_UNICAST : ChipSendType::CHIP_MULTICAST;
+    const uint32_t start = start_hops == 0 || topo.is_2d() ? 1 : start_hops;
+    f.dsts = topo.dsts_from_hops(f.src, hops, type, start);
+    if (f.unicast && dest.device.has_value()) {
+        TT_FATAL(
+            f.dsts == std::vector<uint32_t>{dest.device->chip_id},
+            "saturn_mock: hops from node {} miss unicast destination {}",
+            f.src,
+            dest.device->chip_id);
+    }
+    if (topo.is_1d()) {
+        if (hops.size() != 1) {
+            return fmt::format("a 1D route in {} directions", hops.size());
+        }
+        f.route = mock::kRouteLine;
+        f.route_dir = eth_direction(hops.begin()->first);
+        f.route_start = f.unicast ? hops.begin()->second : start;
+        f.route_range = f.unicast ? 1 : hops.begin()->second;
+        return std::nullopt;
+    }
+    f.route = mock::kRouteMesh;
+    if (f.unicast) {
+        f.route_dst_dev = f.dsts.front();
+        return std::nullopt;
+    }
+    size_t branch_nodes = 0;
+    for (const auto& branch : topo.split_multicast_hops(hops)) {
+        branch_nodes += topo.branch_nodes(f.src, branch).size();
+        auto get = [&](RoutingDirection d) { return branch.contains(d) ? branch.at(d) : 0u; };
+        f.route_branches.push_back(mock::pack_range(
+            get(RoutingDirection::E), get(RoutingDirection::W), get(RoutingDirection::N), get(RoutingDirection::S)));
+    }
+    if (f.route_branches.size() > mock::kMaxRouteBranches) {
+        return fmt::format("{} multicast branches", f.route_branches.size());
+    }
+    if (branch_nodes != f.dsts.size()) {
+        // Every destination must get each packet once (its receiver checks one copy per packet).
+        return "multicast branches that reach the same nodes (N and S trunks on a 2-row torus)";
+    }
+    return std::nullopt;
+}
+
+// The API call a flow's sender makes, for the log.
+std::string route_label(const Flow& f) {
+    static constexpr const char* kDir[] = {"E", "W", "N", "S"};
+    switch (f.route) {
+        case mock::kRouteLine:
+            return f.unicast
+                       ? fmt::format("linear unicast {} {} hops", kDir[f.route_dir], f.route_start)
+                       : fmt::format(
+                             "linear mcast {} start {} range {}", kDir[f.route_dir], f.route_start, f.route_range);
+        case mock::kRouteMesh: {
+            if (f.unicast) {
+                return fmt::format("mesh unicast chip {}", f.route_dst_dev);
+            }
+            std::vector<std::string> branches;
+            for (uint32_t b : f.route_branches) {
+                branches.push_back(
+                    fmt::format("e{}w{}n{}s{}", b & 0xFF, (b >> 8) & 0xFF, (b >> 16) & 0xFF, (b >> 24) & 0xFF));
+            }
+            return fmt::format("mesh mcast [{}]", fmt::join(branches, " "));
+        }
+        default: return "a2a";
+    }
+}
+
 // Flows of a built test, or the reason it cannot run on the mock.
 // fc_ring_bytes: receive ring bytes per config under flow control (test.enable_flow_control).
 std::optional<std::string> make_flows(
@@ -560,17 +1028,20 @@ std::optional<std::string> make_flows(
             const auto& ntype = pattern.ntype.value();
             f.op = to_op(ntype);
             const auto& dest = pattern.destination.value();
-            if (pattern.mcast_start_hops.has_value() && pattern.mcast_start_hops.value() != 0) {
+            const uint32_t start_hops = pattern.mcast_start_hops.value_or(0);
+            if (topo.is_all_to_all() && start_hops != 0) {
                 return "mcast_start_hops (nothing forwards in AllToAll)";
+            }
+            // 2D multicast starts at the sender's neighbors: only the default start hop (1) has a meaning.
+            if (topo.is_2d() && start_hops > 1) {
+                return "mcast_start_hops > 1 on a 2D mesh (a 1D route field)";
             }
             if (dest.target_address.has_value() || dest.atomic_inc_address.has_value()) {
                 log_warning(tt::LogTest, "saturn_mock: ignoring explicit destination addresses (placed by the mock)");
             }
-            if (pattern.ftype.value() == ChipSendType::CHIP_UNICAST) {
-                f.dsts = {dest.device.value().chip_id};
-            } else {
-                auto hops = dest.hops.value();
-                f.dsts = topo.peers_from_hops(src, hops);
+            f.unicast = pattern.ftype.value() == ChipSendType::CHIP_UNICAST;
+            if (auto reason = set_route(f, topo, dest, start_hops)) {
+                return reason;
             }
             TT_FATAL(!f.dsts.empty(), "saturn_mock: pattern of node {} has no destination", src);
             for (uint32_t d : f.dsts) {
@@ -635,10 +1106,11 @@ std::optional<std::string> make_flows(
             f.seed = test.seed ^ (0x9E3779B9u * (flow_idx + 1));
             f.seed = f.seed == 0 ? 1 : f.seed;
             f.label = fmt::format(
-                "flow {} node {} -> {{{}}} {} x{} {} B{}",
+                "flow {} node {} -> {{{}}} via {} {} x{} {} B{}",
                 flow_idx,
                 src,
                 fmt::join(f.dsts, ","),
+                route_label(f),
                 noc_send_type_label(ntype),
                 f.packets,
                 f.bytes,
@@ -667,7 +1139,16 @@ public:
     TestResult run(const TestConfig& test, const std::string& name) {
         TestResult result{.name = name};
         const auto t0 = std::chrono::steady_clock::now();
-        if (auto reason = make_flows(test, topo_, fc_ring_bytes_, flows_)) {
+        std::optional<std::string> reason;
+        try {
+            reason = make_flows(test, topo_, fc_ring_bytes_, flows_);
+        } catch (const std::exception& e) {
+            // A route the arrangement cannot carry (e.g. hops off a grid edge) fails this test only.
+            result.outcome = Outcome::Fail;
+            result.detail = fmt::format("routes: {}", e.what());
+            return result;
+        }
+        if (reason) {
             result.outcome = Outcome::Skip;
             result.detail = *reason;
             return result;
@@ -687,8 +1168,8 @@ public:
                 f.region_base,
                 f.region_bytes);
         }
-        build_ =
-            tt::tt_fabric::saturn::build_saturn_router(dev_, topo_.axis(), topo_.num_modules(), setup_.common_queue);
+        build_ = tt::tt_fabric::saturn::build_saturn_router(
+            dev_, topo_.axis(), topo_.num_modules(), setup_.common_queue, topo_.logical());
         for (uint32_t m = 0; m < topo_.num_modules(); m++) {
             tt::tt_fabric::saturn::set_saturn_mock_options(
                 dev_,
@@ -1155,7 +1636,8 @@ std::optional<std::string> unsupported_pattern(const ParsedTestConfig& config) {
         "full_device_random_pairing",
         "all_devices_uniform_pattern",
         "sequential_all_to_all"};
-    if (config.patterns.has_value()) {
+    const bool all_to_all = config.fabric_setup.topology == Topology::AllToAll;
+    if (config.patterns.has_value() && all_to_all) {
         for (const auto& p : config.patterns.value()) {
             if (!kSupported.contains(p.type)) {
                 return fmt::format("pattern '{}' needs neighbors / lines / rings (none in AllToAll)", p.type);
@@ -1238,17 +1720,48 @@ int run_saturn_mock_tests(
         for (const auto& axis_name : setup.axes) {
             const MockModuleAxis axis = parse_axis(axis_name);
             const uint32_t max_modules = tt::tt_fabric::saturn::max_mock_modules(dev, axis);
-            const uint32_t num_modules = setup.num_modules == 0 ? max_modules : setup.num_modules;
+            const Topology topology = config.fabric_setup.topology;
+            const bool two_d = topology == Topology::Mesh || topology == Topology::Torus;
+            uint32_t num_modules = setup.num_modules == 0 ? max_modules : setup.num_modules;
+            uint32_t rows = 1;
+            if (!setup.grid.empty()) {
+                TT_FATAL(
+                    topology != Topology::AllToAll,
+                    "Test '{}': saturn_mock grid needs a 1D / 2D topology",
+                    config.name);
+                rows = setup.grid[0];
+                num_modules = setup.grid[0] * setup.grid[1];
+            } else if (two_d) {
+                rows = 2;
+            }
             TT_FATAL(
-                num_modules >= 2 && num_modules <= max_modules,
-                "Test '{}': saturn_mock {} fits 2..{} modules, got {}",
+                num_modules >= 2 && num_modules <= max_modules && num_modules % rows == 0,
+                "Test '{}': saturn_mock {} fits 2..{} modules, got {} ({} rows)",
                 config.name,
                 axis_name,
                 max_modules,
-                num_modules);
-            SaturnMockTopology topo(*mesh, axis, num_modules);
+                num_modules,
+                rows);
+            TT_FATAL(two_d || rows == 1, "Test '{}': saturn_mock Linear / Ring arrangements are 1 x N", config.name);
+            uint32_t wrap = 0;
+            if (topology == Topology::Ring) {
+                wrap = tt::tt_fabric::saturn::kWrapEastWest;
+            } else if (topology == Topology::Torus) {
+                const std::string torus = config.fabric_setup.torus_config.value_or("XY");
+                wrap = (torus.find('X') != std::string::npos ? tt::tt_fabric::saturn::kWrapEastWest : 0u) |
+                       (torus.find('Y') != std::string::npos ? tt::tt_fabric::saturn::kWrapNorthSouth : 0u);
+            }
+            SaturnMockTopology topo(*mesh, axis, topology, rows, num_modules / rows, wrap);
             TestConfigBuilder builder(topo, topo, gen);
-            log_info(tt::LogTest, "Running Test Group: {} [{} x{}]", config.name, axis_name, num_modules);
+            log_info(
+                tt::LogTest,
+                "Running Test Group: {} [{} x{}, {} {}x{}]",
+                config.name,
+                axis_name,
+                num_modules,
+                topology,
+                topo.rows(),
+                topo.cols());
             for (uint32_t iter = 0; iter < config.num_top_level_iterations; iter++) {
                 std::vector<TestConfig> built_tests;
                 try {

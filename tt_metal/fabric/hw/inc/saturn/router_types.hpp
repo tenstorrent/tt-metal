@@ -78,7 +78,14 @@ struct SaturnWorkerConnectionL1 {
     // publish path on the DM (the linear/pull APIs' sender and the header-less a2a API) shares one slot sequence.
     uint32_t published;
     uint32_t local_node;  // fabric node this core belongs to (its bit in a peer mask)
-    uint32_t reserved[7];
+    // Logical shape the linear (1D) and mesh (2D) fabric APIs name destinations in (LogicalTopology,
+    // route_translation.hpp). Nodes are numbered row-major: node = row * mesh_ew_dim + col. A line (1D) is
+    // 1 x num_nodes. Host-filled, read-only on device.
+    uint32_t num_nodes;    // fabric nodes in the system: peer-mask bits 0 .. num_nodes - 1
+    uint16_t mesh_ew_dim;  // columns (east-west extent)
+    uint16_t mesh_ns_dim;  // rows (north-south extent)
+    uint32_t mesh_wrap;    // kWrapEastWest / kWrapNorthSouth: which axes wrap around (ring / torus)
+    uint32_t reserved[4];
     // Staging for a request built by a header-less API (a2a): the SaturnPacketHeader is assembled here, NoC-written
     // into the router slot, and reusable once that write has landed.
     uint8_t header_staging[64];
@@ -86,6 +93,8 @@ struct SaturnWorkerConnectionL1 {
 static_assert(sizeof(SaturnWorkerConnectionL1) == 128, "must match MEM_T6_NEO_WORKER_CONN_STRIDE");
 static_assert(offsetof(SaturnWorkerConnectionL1, free_slots) % 16 == 0, "TT-sim atomics need 16 B aligned targets");
 static_assert(offsetof(SaturnWorkerConnectionL1, header_staging) % 16 == 0, "NoC source must be 16 B aligned");
+static_assert(offsetof(SaturnWorkerConnectionL1, num_nodes) == 36, "topology words follow local_node");
+static_assert(offsetof(SaturnWorkerConnectionL1, mesh_wrap) == 44, "topology words follow local_node");
 // Router-side publish counters, one per sender, each on its own 16 B NoC word (TT-sim atomics need word 0).
 constexpr uint32_t kPublishCounterStride = 16;
 static_assert(kPublishCounterStride % 16 == 0, "TT-sim/hardware atomics only target word 0 of a 16 B block");

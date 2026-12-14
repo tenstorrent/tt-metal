@@ -1,0 +1,345 @@
+# TODO(saturn-mock): temporary TT-sim-only kludge (tt_fabric_test_saturn_mock.hpp): ports of the stock 1D Linear
+# correctness tests (test_fabric_sanity_common.yaml, test_fabric_mesh_sanity_common.yaml,
+# test_fabric_sanity_at_least_2x2_mesh.yaml, test_fabric_sanity_neighbor_exchange.yaml, test_features.yaml) on the
+# Saturn router over mocked modules of one Quasar TT-sim chip, arranged as a 1 x N line (8 Column / 4 Row modules).
+# Workers send through the linear (1D) fabric API on Saturn: hop counts and start / range along a direction, which the
+# API translates into Saturn peer masks. Packet counts are cut for the simulator; sync is ignored; scatter with
+# atomic_inc is skipped (Saturn has no fused scatter atomic chunk). Not a real fabric; delete with the saturn_mock
+# mode. Run serially:
+#   TT_METAL_SIMULATOR=<ttsim>/quasar-v1.17.1/libttsim.so TT_METAL_SLOW_DISPATCH_MODE=1 TT_METAL_DISABLE_SFPLOADMACRO=1 \
+#   TT_METAL_QUASAR_IP_VARIANT=saturn TT_METAL_HOME=$PWD ./build_Release/test/tt_metal/tt_fabric/test_infra/test_tt_fabric \
+#   --test_config <this file>
+
+Tests:
+  # test_fabric_sanity_common.yaml: SimpleUnicastWriteLinear
+  - name: SimpleUnicastWriteLinear
+    fabric_setup:
+      topology: Linear
+      saturn_mock:
+        axes: [Column, Row]
+    senders:
+    - device: [0, 0]
+      patterns:
+      - ftype: unicast
+        ntype: unicast_write
+        size: 1024
+        num_packets: 16
+        destination:
+          device: [0, 1]
+
+  # test_fabric_sanity_common.yaml: TestNocSendTypesLinear
+  - name: TestNocSendTypesLinear
+    fabric_setup:
+      topology: Linear
+      saturn_mock:
+        axes: [Column, Row]
+    parametrization_params:
+      ntype: [unicast_write, atomic_inc, fused_atomic_inc]
+    senders:
+    - device: [0, 0]
+      patterns:
+      - ftype: unicast
+        size: 1024
+        num_packets: 16
+        destination:
+          device: [0, 1]
+
+  # test_fabric_sanity_common.yaml: TestPacketSizesLinear
+  - name: TestPacketSizesLinear
+    fabric_setup:
+      topology: Linear
+      saturn_mock:
+        axes: [Column, Row]
+    parametrization_params:
+      size: [1024, 2048, 4096]
+    senders:
+    - device: [0, 0]
+      patterns:
+      - ftype: unicast
+        ntype: unicast_write
+        num_packets: 16
+        destination:
+          device: [0, 1]
+
+  # test_fabric_sanity_common.yaml: AllToAllUnicastWriteLinear
+  - name: AllToAllUnicastWriteLinear
+    fabric_setup:
+      topology: Linear
+      saturn_mock:
+        axes: [Column, Row]
+    defaults:
+      ftype: unicast
+      ntype: unicast_write
+      size: 1024
+      num_packets: 16
+    patterns:
+    - type: all_to_all
+
+  # test_fabric_sanity_common.yaml: AllToAllUnicastTestNocSendTypesLinear
+  - name: AllToAllUnicastTestNocSendTypesLinear
+    fabric_setup:
+      topology: Linear
+      saturn_mock:
+        axes: [Column, Row]
+    parametrization_params:
+      ntype: [unicast_write, atomic_inc, fused_atomic_inc]
+    defaults:
+      ftype: unicast
+      size: 1024
+      num_packets: 16
+    patterns:
+    - type: all_to_all
+
+  # test_fabric_sanity_common.yaml: AllToAllMulticastLinear
+  - name: AllToAllMulticastLinear
+    fabric_setup:
+      topology: Linear
+      saturn_mock:
+        axes: [Column, Row]
+    defaults:
+      ftype: mcast
+      ntype: unicast_write
+      size: 1024
+      num_packets: 16
+    patterns:
+    - type: all_to_all
+
+  # test_fabric_sanity_common.yaml: UnidirectionalMulticastLinear
+  - name: UnidirectionalMulticastLinear
+    fabric_setup:
+      topology: Linear
+      saturn_mock:
+        axes: [Column, Row]
+    defaults:
+      ftype: mcast
+      ntype: unicast_write
+      size: 1024
+      num_packets: 16
+    patterns:
+    - type: unidirectional_linear
+
+  # test_fabric_sanity_common.yaml: FullDevicePairingLinear
+  - name: FullDevicePairingLinear
+    fabric_setup:
+      topology: Linear
+      saturn_mock:
+        axes: [Column, Row]
+    defaults:
+      ftype: unicast
+      ntype: unicast_write
+      size: 1024
+      num_packets: 16
+    patterns:
+    - type: full_device_random_pairing
+      iterations: 2
+
+  # test_fabric_sanity_common.yaml: AllToAllTestPacketSizesLinear
+  - name: AllToAllTestPacketSizesLinear
+    fabric_setup:
+      topology: Linear
+      saturn_mock:
+        axes: [Column, Row]
+    parametrization_params:
+      size: [1024, 2048, 4096]
+    defaults:
+      ftype: unicast
+      ntype: unicast_write
+      size: 1024
+      num_packets: 16
+    patterns:
+    - type: all_to_all
+
+  # test_fabric_sanity_common.yaml: FlowControlAllToAllLinear
+  - name: FlowControlAllToAllLinear
+    enable_flow_control: true
+    fabric_setup:
+      topology: Linear
+      saturn_mock:
+        axes: [Column, Row]
+    parametrization_params:
+      ftype: [unicast, mcast]
+      ntype:
+      - unicast_write
+      - atomic_inc
+      - type: fused_atomic_inc
+        flush: [false, true]
+      - type: unicast_scatter_write
+        chunks: [2, 3, 4]
+      - type: unicast_scatter_write
+        chunk_weights: [[3, 1], [1, 2, 4, 1]]
+      - type: unicast_scatter_write
+        atomic_inc: true
+        flush: [false, true]
+      - type: unicast_scatter_write
+        atomic_inc: true
+        chunk_weights: [1, 3]
+      size: [2048]
+    defaults:
+      num_packets: 24
+    patterns:
+    - type: all_to_all
+
+  # test_fabric_mesh_sanity_common.yaml: FlowControlLinear
+  - name: FlowControlLinearMeshSanity
+    enable_flow_control: true
+    fabric_setup:
+      topology: Linear
+      saturn_mock:
+        axes: [Column, Row]
+    parametrization_params:
+      ftype: [unicast, mcast]
+      ntype: [unicast_write, atomic_inc, fused_atomic_inc, unicast_scatter_write]
+      size: [2048]
+    defaults:
+      num_packets: 24
+    patterns:
+    - type: all_to_all
+
+  # test_fabric_sanity_at_least_2x2_mesh.yaml: LinearMulticast
+  - name: LinearMulticast
+    fabric_setup:
+      topology: Linear
+      saturn_mock:
+        axes: [Column, Row]
+    parametrization_params:
+      ntype: [unicast_write, fused_atomic_inc, unicast_scatter_write]
+    defaults:
+      ftype: mcast
+      size: 1024
+      num_packets: 16
+    patterns:
+    - type: all_to_all
+
+  # test_fabric_sanity_at_least_2x2_mesh.yaml: UnidirLinearMulticast
+  - name: UnidirLinearMulticast
+    fabric_setup:
+      topology: Linear
+      saturn_mock:
+        axes: [Column, Row]
+    parametrization_params:
+      ntype: [unicast_write, fused_atomic_inc, unicast_scatter_write]
+    defaults:
+      ftype: mcast
+      size: 1024
+      num_packets: 16
+    patterns:
+    - type: unidirectional_linear
+
+  # test_fabric_sanity_at_least_2x2_mesh.yaml: SingleSenderLinearUnicastAllDevices
+  - name: SingleSenderLinearUnicastAllDevices
+    fabric_setup:
+      topology: Linear
+      saturn_mock:
+        axes: [Column, Row]
+    parametrization_params:
+      ntype: [unicast_write, fused_atomic_inc, unicast_scatter_write]
+    defaults:
+      ftype: unicast
+      ssize: 1024
+      num_packets: 16
+    patterns:
+    - type: one_to_all
+
+  # test_fabric_sanity_neighbor_exchange.yaml: LinearSequentialNeighborExchange
+  - name: LinearSequentialNeighborExchange
+    fabric_setup:
+      topology: Linear
+      saturn_mock:
+        axes: [Column, Row]
+    defaults:
+      ftype: unicast
+      ntype: unicast_write
+      size: 32
+      num_packets: 16
+    patterns:
+    - type: sequential_neighbor_exchange
+
+  # test_fabric_sanity_neighbor_exchange.yaml: LinearNeighborExchange
+  - name: LinearNeighborExchange
+    fabric_setup:
+      topology: Linear
+      saturn_mock:
+        axes: [Column, Row]
+    parametrization_params:
+      ntype: [unicast_write, atomic_inc, fused_atomic_inc, unicast_scatter_write]
+    defaults:
+      ftype: unicast
+      size: 32
+      num_packets: 16
+    patterns:
+    - type: neighbor_exchange
+
+  # test_fabric_sanity_neighbor_exchange.yaml: FlowControlLinearNeighborExchange
+  - name: FlowControlLinearNeighborExchange
+    enable_flow_control: true
+    fabric_setup:
+      topology: Linear
+      saturn_mock:
+        axes: [Column, Row]
+    parametrization_params:
+      ntype: [unicast_write, atomic_inc, fused_atomic_inc, unicast_scatter_write]
+      size: [2048]
+    defaults:
+      ftype: unicast
+      num_packets: 24
+    patterns:
+    - type: neighbor_exchange
+
+  # test_features.yaml: SimpleUnicast
+  - name: SimpleUnicastLinear
+    fabric_setup:
+      topology: Linear
+      saturn_mock:
+        axes: [Column, Row]
+    senders:
+    - device: 0
+      patterns:
+      - ftype: unicast
+        ntype: unicast_write
+        size: 1024
+        num_packets: 16
+        destination:
+          device: 1
+
+  # test_features.yaml: MeshCoordinateDevices
+  - name: MeshCoordinateDevicesLinear
+    fabric_setup:
+      topology: Linear
+      saturn_mock:
+        axes: [Column, Row]
+    defaults:
+      ftype: unicast
+      ntype: unicast_write
+      size: 1024
+      num_packets: 10
+    senders:
+    - device: [0, [0, 0]]
+      patterns:
+      - destination:
+          device: [0, [0, 1]]
+
+  # multicast with mcast_start_hops > 1 (start_distance), both directions (no stock 1D correctness test)
+  - name: MulticastStartHopsLinear
+    fabric_setup:
+      topology: Linear
+      saturn_mock:
+        axes: [Column, Row]
+    parametrization_params:
+      ntype: [unicast_write, atomic_inc, fused_atomic_inc, inline_write, unicast_scatter_write]
+    defaults:
+      ftype: mcast
+      size: 1024
+      num_packets: 8
+    senders:
+    - device: [0, 0]
+      patterns:
+      - destination:
+          hops:
+            E: 2
+        mcast_start_hops: 2
+    - device: [0, 3]
+      patterns:
+      - destination:
+          hops:
+            W: 2
+        mcast_start_hops: 1
