@@ -10,6 +10,7 @@ from loguru import logger
 
 import ttnn
 
+from ...layers import linear as linear_module
 from ...layers.linear import RowParallelLinear
 from ...models.transformers.ltx.transformer_ltx import LTXTransformerBlock
 from ...parallel.manager import CCLManager, CCLOp
@@ -43,12 +44,18 @@ def test_set_topology_refuses_a_topology_the_axis_cannot_run(expect_error) -> No
     assert manager.get_topology(1, CCLOp.REDUCE_SCATTER) == Linear
 
 
-def test_reduce_scatter_rings_on_a_device_pair() -> None:
+def test_reduce_scatter_rings_on_a_device_pair(monkeypatch) -> None:
     """On a 2-chip axis the strided and fused matmul reduce-scatters run Ring, unless the manager was asked for Linear;
-    every other op stays Linear there, and so does the manager's own reduce_scatter_minimal_async."""
+    every other op stays Linear there, and so does the manager's own reduce_scatter_minimal_async. The pair ring runs
+    half the pair's links each way."""
     manager = _manager([Ring, Linear], shape=(4, 2))
     assert [manager.get_topology(1), manager.get_topology(1, CCLOp.REDUCE_SCATTER)] == [Linear, Ring]
     assert manager._minimal_rs_topology(1) == Linear
+    manager.num_links = 2
+    monkeypatch.setattr(ttnn, "get_num_links", lambda mesh_device, axis: 2)
+    assert [manager.get_num_links(1), manager.get_num_links(1, CCLOp.REDUCE_SCATTER)] == [2, 1]
+    monkeypatch.setattr(ttnn, "get_num_links", lambda mesh_device, axis: 4)
+    assert manager.get_num_links(1, CCLOp.REDUCE_SCATTER) == 2
     manager.set_topology(CCLOp.REDUCE_SCATTER, Linear, 1)
     assert manager.get_topology(1, CCLOp.REDUCE_SCATTER) == Linear
     manager.set_topology(CCLOp.REDUCE_SCATTER, Ring, 1)
@@ -60,6 +67,30 @@ def test_reduce_scatter_rings_on_a_device_pair() -> None:
 def test_manager_refuses_an_unknown_topology(expect_error, topology) -> None:
     with expect_error(ValueError, "can't take topology"):
         CCLManager._usable(CCLManager.__new__(CCLManager), topology)
+
+
+def test_fused_addcmul_on_a_device_pair_runs_half_its_links(monkeypatch) -> None:
+    """A 2-link pair runs the fused op with one link each way, though the manager has two."""
+    linear = RowParallelLinear.__new__(RowParallelLinear)  # no device: the ops are stubs
+    linear.ccl_manager = _manager([Ring, Linear], shape=(4, 2))
+    linear.ccl_manager.num_links = 2
+    for name in ("get_rs_ping_pong_semaphore", "get_barrier_semaphore", "get_mm_progress_counters_buffer"):
+        setattr(linear.ccl_manager, name, lambda *args: None)
+    linear.mesh_axis, linear.fsdp_mesh_axis, linear.bias = 1, None, None
+    linear.mm_memory_config = linear.compute_config = None
+    linear.weight = SimpleNamespace(data=SimpleNamespace(padded_shape=(64, 128)))
+    linear.mesh_device = SimpleNamespace(compute_with_storage_grid_size=lambda: ttnn.CoreCoord(12, 10))
+    monkeypatch.setattr(ttnn, "get_num_links", lambda mesh_device, axis: 2)
+    monkeypatch.setattr(
+        linear_module, "get_fused_mmrs_config", lambda *args: {"mm_window_blocks": None, "num_links": args[-1]}
+    )
+    calls = []
+    monkeypatch.setattr(
+        ttnn.experimental, "minimal_matmul_strided_reduce_scatter_async", lambda **kw: calls.append(kw) or (None, "out")
+    )
+    x = SimpleNamespace(shape=(1, 1, 32, 64), padded_shape=(1, 1, 32, 64))
+    assert linear.forward_fused_addcmul(x, "a", "b", 0.5, use_persistent_buffer=False) == "out"
+    assert [(call["topology"], call["num_links"]) for call in calls] == [(Ring, 1)]
 
 
 @pytest.mark.parametrize(
