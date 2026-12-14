@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "dm_common.hpp"
+#include <algorithm>
 #include <tt-metalium/vocabulary/hal_types.hpp>
 #include <tt-metalium/mesh/mesh_device.hpp>
 #include <tuple>
@@ -66,6 +67,16 @@ std::tuple<uint32_t, uint32_t, uint32_t> compute_physical_constraints(distribute
     uint32_t max_transmittable_pages = max_transmittable_bytes / bytes_per_page;
 
     return {bytes_per_page, static_cast<uint32_t>(max_transmittable_bytes), max_transmittable_pages};
+}
+
+CoreCoord fit_grid_size(distributed::MeshDevice& mesh_device, CoreCoord start, CoreCoord size) {
+    const CoreCoord grid = mesh_device.compute_with_storage_grid_size();
+    return {std::min(size.x, grid.x - start.x), std::min(size.y, grid.y - start.y)};
+}
+
+CoreCoord fit_grid_start(distributed::MeshDevice& mesh_device, CoreCoord start, CoreCoord size) {
+    const CoreCoord grid = mesh_device.compute_with_storage_grid_size();
+    return {std::min(start.x, grid.x - size.x), std::min(start.y, grid.y - size.y)};
 }
 
 }  // namespace tt::tt_metal::unit_tests::dm

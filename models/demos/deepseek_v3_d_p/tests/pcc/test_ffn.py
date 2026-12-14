@@ -89,15 +89,6 @@ from tt_py_test_utils_common.utils_for_testing import assert_with_pcc
             marks=pytest.mark.requires_mesh_topology(mesh_shape=(2, 4), topology="mesh-2x4"),
             id="fabric2d-mesh-2x4",
         ),
-        # The same LoudBox, transposed: TP=4 on mesh axis 0, as when SP moves to axis 1.
-        pytest.param(
-            (4, 2),
-            fabric2d_device_params(),
-            2,
-            0,
-            marks=pytest.mark.requires_mesh_topology(mesh_shape=(4, 2), topology="mesh-4x2"),
-            id="fabric2d-mesh-4x2-tp0",
-        ),
         # BH Galaxy, the production shape.
         pytest.param(
             (8, 4),
@@ -107,31 +98,22 @@ from tt_py_test_utils_common.utils_for_testing import assert_with_pcc
             marks=pytest.mark.requires_mesh_topology(mesh_shape=(8, 4), topology="mesh-8x4"),
             id="torus-xy-8x4",
         ),
-        # The same Galaxy with TP=8 on mesh axis 0, as when SP moves to axis 1.
-        pytest.param(
-            (8, 4),
-            torus_xy_device_params(fabric_payload_size=KimiK3Config.FABRIC_PAYLOAD_SIZE),
-            2,
-            0,
-            marks=pytest.mark.requires_mesh_topology(mesh_shape=(8, 4), topology="mesh-8x4"),
-            id="torus-xy-8x4-tp0",
-        ),
-        # One 4x4 prefill stage (a Galaxy tray half): TP=4 on the axis-0 line, SP's ring on axis 1.
+        # One 4x4 prefill stage (a Galaxy tray half): TP=4 on the axis-1 ring, SP on the axis-0 line.
         pytest.param(
             (4, 4),
             torus_x_device_params(fabric_payload_size=KimiK3Config.FABRIC_PAYLOAD_SIZE),
             2,
-            0,
+            1,
             marks=pytest.mark.requires_mesh_topology(mesh_shape=(4, 4), topology="mesh-4x4"),
-            id="torus-x-4x4-tp0",
+            id="torus-x-4x4",
         ),
         pytest.param(
             (4, 4),
             torus_xy_device_params(fabric_payload_size=KimiK3Config.FABRIC_PAYLOAD_SIZE),
             2,
-            0,
+            1,
             marks=pytest.mark.requires_mesh_topology(mesh_shape=(4, 4), topology="mesh-4x4"),
-            id="torus-xy-4x4-tp0",
+            id="torus-xy-4x4",
         ),
     ],
     indirect=["mesh_device", "device_params"],
@@ -403,7 +385,7 @@ FFN_RING_RING_4X4_CEILING_US = 485
             (4, 4),
             torus_xy_device_params(fabric_payload_size=GLM53Config.FABRIC_PAYLOAD_SIZE),
             marks=pytest.mark.requires_mesh_topology(mesh_shape=(4, 4), topology="mesh-4x4"),
-            id="torus-xy-4x4-tp0",
+            id="torus-xy-4x4",
         )
     ],
     indirect=["mesh_device", "device_params"],
@@ -411,7 +393,7 @@ FFN_RING_RING_4X4_CEILING_US = 485
 def test_ffn_ring_ring_4x4_perf(mesh_device, device_params):
     require_high_power("[RING, RING] 4x4 dense FFN perf")
     require_realtime_profiler("dense FFN perf")
-    tp_axis, rows = 0, PREFILL_CHUNK_TOKENS_PER_CHIP
+    tp_axis, rows = 1, PREFILL_CHUNK_TOKENS_PER_CHIP
     emb_dim, hidden_dim = GLM53Config.EMB_SIZE, GLM53Config.INTERMEDIATE_SIZE
     torch.manual_seed(0)
     tt_model = TtFfn(
@@ -434,7 +416,7 @@ def test_ffn_ring_ring_4x4_perf(mesh_device, device_params):
     assert tt_model.fuses_tp_collectives, "the fused path was not taken on this mesh"
     tt_input = ttnn.from_torch(
         torch.randn(rows, emb_dim),
-        mesh_mapper=ttnn.ShardTensor2dMesh(mesh_device, mesh_shape=mesh_device.shape, dims=(-1, None)),
+        mesh_mapper=ttnn.ShardTensor2dMesh(mesh_device, mesh_shape=mesh_device.shape, dims=(None, -1)),
         layout=ttnn.TILE_LAYOUT,
         device=mesh_device,
         dtype=ttnn.bfloat16,

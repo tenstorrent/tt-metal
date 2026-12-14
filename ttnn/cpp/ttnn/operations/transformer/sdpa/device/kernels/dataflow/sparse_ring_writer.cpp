@@ -85,6 +85,8 @@ void kernel_main() {
     constexpr bool balance = get_named_compile_time_arg_val("balance") == 1;
     constexpr bool balance_remote = get_named_compile_time_arg_val("balance_remote") == 1;
     const uint32_t balance_base = argidx;
+    // GQA's (K/V head, Q block, query head) unit order (see the reader); 1 for MHA.
+    constexpr uint32_t gqa_group = get_named_compile_time_arg_val("gqa_group");
 
     constexpr uint32_t cb_identity_scale_in = get_compile_time_arg_val(cb_arg_offset + 5);
     constexpr uint32_t cb_col_identity = get_compile_time_arg_val(cb_arg_offset + 8);
@@ -134,18 +136,16 @@ void kernel_main() {
     // Swapped-in units' outputs go to the export buffer, laid out as the output, from where they go home.
     const auto export_generator = PaddedAddrGenerator(
         TensorAccessor(out_args, balance_remote ? get_arg_val<uint32_t>(balance_base) : 0u), output_tile_logical);
-    // a63: side blocks (chunks >= side_first) write their partial output to side_out and their (max, sum) tiles to
-    // side_stats ([1, NH, side rows, 64]: two tiles per row of tiles), both laid out as the output (interleaved DRAM).
+    // With side_inline the (max, sum) tiles go to side_out's last two tile columns instead of side_stats.
     constexpr bool side_on = get_named_compile_time_arg_val("side_on") == 1;
     constexpr uint32_t side_first = get_named_compile_time_arg_val("side_first");
     constexpr uint32_t side_Nt = get_named_compile_time_arg_val("side_Nt");
     constexpr uint32_t cb_side_stats = get_named_compile_time_arg_val("cb_side_stats");
-    const uint32_t side_base = balance_base + (balance_remote ? 3u : 0u);
-    // a66 "side_inline": side_out is [.., vDHt + 2] tiles wide, the stats in its last two tile columns
     constexpr bool side_inline = get_named_compile_time_arg_val("side_inline") == 1;
+    const uint32_t side_base = balance_base + (balance_remote ? 3u : 0u);
     constexpr uint32_t side_out_wt = side_inline ? vDHt + 2 : vDHt;
     constexpr uint32_t side_stats_wt = side_inline ? vDHt + 2 : 2;
-    constexpr uint32_t side_stats_d0 = side_inline ? vDHt : 0;
+    constexpr uint32_t side_stats_col0 = side_inline ? vDHt : 0;
     const auto side_out_generator = PaddedAddrGenerator(
         TensorAccessor(out_args, side_on ? get_arg_val<uint32_t>(side_base) : 0u),
         TensorTileShape(B, NH, side_Nt, side_out_wt));
@@ -215,17 +215,13 @@ void kernel_main() {
                 const uint32_t q_flat = balance ? sparse_balance::unit_of(unit_table[1 + pos]) : pos;
                 const bool exported = balance_remote && sparse_balance::is_imported(unit_table[1 + pos]);
                 n_exported += exported ? 1u : 0u;
-                // a51: GQA sharing's (kv head, Q block, q head) unit order (gqa_share > 1)
-                constexpr uint32_t kGqaShare = get_named_compile_time_arg_val("gqa_share");
-                auto decoded_q =
-                    kGqaShare > 1 ? decompose_global_q_index_gqa(q_flat, num_q_chunks, NH, kGqaShare)
-                                  : decompose_global_q_index(q_flat, num_q_chunks, NH, use_zigzag_balancing);
-                if constexpr (kGqaShare > 1 && side_on) {  // a73: as the reader (one side unit per position)
-                    const uint32_t per_g = kGqaShare * num_q_chunks;
-                    const uint32_t r = q_flat % (NH * num_q_chunks);
-                    const auto u = sparse_balance::share_side_unit(r % per_g, num_q_chunks, side_first, kGqaShare);
+                auto decoded_q = gqa_group > 1
+                                     ? decompose_global_q_index_gqa(q_flat, num_q_chunks, NH, gqa_group)
+                                     : decompose_global_q_index(q_flat, num_q_chunks, NH, use_zigzag_balancing);
+                if constexpr (gqa_group > 1 && side_on) {
+                    const auto u = sparse_balance::gqa_side_spread(q_flat, num_q_chunks, NH, side_first, gqa_group);
+                    decoded_q.nq = u.nq;
                     decoded_q.q_chunk = u.q_chunk;
-                    decoded_q.nq = (r / per_g) * kGqaShare + u.head;
                 }
                 if (side_on && decoded_q.q_chunk >= side_first) {
                     const uint32_t qc = decoded_q.q_chunk - side_first;
@@ -239,8 +235,8 @@ void kernel_main() {
                         out_subblock_h,
                         /*flush_trid=*/0);
                     Slice stats_slice = q_chunk_out_slice(qc, decoded_q.nb, decoded_q.nq, Sq_chunk_t, 2);
-                    stats_slice.d3_start += side_stats_d0;
-                    stats_slice.d3_end += side_stats_d0;
+                    stats_slice.d3_start += side_stats_col0;
+                    stats_slice.d3_end += side_stats_col0;
                     write_block_row_grouped_trid<false>(
                         noc,
                         side_stats_generator,

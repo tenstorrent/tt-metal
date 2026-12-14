@@ -10,14 +10,13 @@ conv k7 (no bias). Weight norm is folded at load; SnakeBeta's log-scale alpha / 
 
 fp32 throughout, as upstream decodes in fp32 (and as `vocoder_ltx.py` found necessary for long audio conv chains).
 fp32 conv3d is not fp32-exact: with split_mode "off" the prepared weight is bf16(w) and the multiply keeps ~11
-significand bits (`audio_ops.prepare_conv3d_weight_state`, `conv3d_maybe_split`), measured 1.7e-3 RMSE/std per conv
-(run 246581). The default split_mode "kernel" adds the hi/lo operand split inside each conv3d launch (as MiniMax-H3).
+significand bits (`audio_ops.prepare_conv3d_weight_state`, `conv3d_maybe_split`), about 1.7e-3 RMSE/std per conv.
+The default split_mode "kernel" adds the hi/lo operand split inside each conv3d launch (as MiniMax-H3).
 Activations are (B, T, C) ROW_MAJOR on one device; the input is replicated on a mesh.
 """
 
 from __future__ import annotations
 
-import os
 import re
 from typing import Sequence
 
@@ -101,12 +100,17 @@ class OobleckDecoderBlock(Module):
         assert stride % 2 == 0, f"odd stride {stride} needs padding ceil(stride / 2) != (k - stride) // 2"
         common = dict(mesh_device=mesh_device, dtype=dtype)
         self.act = SnakeBeta(in_channels, alpha_logscale=True, **common)
-        # MAGI2_AUDIO_POLYPHASE=1: the transposed conv as one conv over the input with stride x the output channels
-        # (no zero-stuffed input, ~5x less work; same weights, the zero products dropped)
+        # polyphase: the transposed conv as one conv over the input with stride x the output channels (no zero-stuffed
+        # input; the zero products dropped)
         self.up = ConvTranspose1dViaConv3d(
-            in_channels, out_channels, kernel_size=2 * stride, stride=stride, split_mode=split_mode,
-            polyphase=os.environ.get("MAGI2_AUDIO_POLYPHASE", "1") == "1", **common  # 2.13 -> 1.81 s, identical (254179)
-        )  # fmt: skip
+            in_channels,
+            out_channels,
+            kernel_size=2 * stride,
+            stride=stride,
+            split_mode=split_mode,
+            polyphase=True,
+            **common,
+        )
         self.res = ModuleList(
             OobleckResidualUnit(out_channels, dilation=d, split_mode=split_mode, **common) for d in (1, 3, 9)
         )
@@ -201,11 +205,11 @@ class OobleckDecoder(Module):
             windows.append((min(max(i * core - halo, 0), frames - length), lo, hi))
         return windows
 
-    def forward_chunked(self, latent_BCT: torch.Tensor, *, halo: int = 16) -> torch.Tensor:
+    def forward_chunked(self, latent_BCT: torch.Tensor, *, halo: int = 10) -> torch.Tensor:
         """forward() split over the mesh's devices along time: device i decodes an overlapping latent window (all the
         same length) and keeps the samples of its own frames. The decoder's receptive field is ~10 latent frames
-        (conv_in k7, then the first block's dilated k7 units at 8x), so with `halo` >= 16 each kept sample sees the
-        same inputs as in the whole-clip decode. Every op is per device (weights replicated), no collectives."""
+        (conv_in k7, then the first block's dilated k7 units at 8x): with the default `halo` the output is identical
+        to the whole-clip decode. Every op is per device (weights replicated), no collectives."""
         assert latent_BCT.shape[0] == 1
         frames = latent_BCT.shape[2]
         windows = self.chunk_windows(frames, halo)
@@ -221,5 +225,7 @@ class OobleckDecoder(Module):
         y_tt = self.forward_device(x_tt)
         y = ttnn.to_torch(y_tt, mesh_composer=ttnn.ConcatMeshToTensor(self.mesh_device, dim=0))  # (n, L * up, C')
         up = y.shape[1] // length
-        parts = [y[i, (lo - s) * up : (hi - s) * up, : self.out_channels] for i, (s, lo, hi) in enumerate(windows) if hi > lo]
+        parts = [
+            y[i, (lo - s) * up : (hi - s) * up, : self.out_channels] for i, (s, lo, hi) in enumerate(windows) if hi > lo
+        ]
         return torch.cat(parts, dim=0).float().T.unsqueeze(0).contiguous()

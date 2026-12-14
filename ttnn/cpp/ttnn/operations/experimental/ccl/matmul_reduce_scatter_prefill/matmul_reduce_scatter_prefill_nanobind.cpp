@@ -9,6 +9,7 @@
 #include "ttnn/operations/experimental/ccl/matmul_reduce_scatter_prefill/device/matmul_reduce_scatter_prefill_program_factory.hpp"
 #include "ttnn/operations/experimental/ccl/matmul_reduce_scatter_prefill/matmul_reduce_scatter_prefill.hpp"
 #include "ttnn-nanobind/bind_function.hpp"
+#include <tt_stl/assert.hpp>
 
 namespace ttnn::operations::experimental::ccl::matmul_reduce_scatter_prefill {
 
@@ -20,7 +21,7 @@ const char* schedule_name(detail::ScheduleKind kind) {
         case detail::ScheduleKind::RingUnbalanced: return "ring_unbalanced";
         case detail::ScheduleKind::RingBalanced: return "ring_balanced";
     }
-    return "line";
+    TT_THROW("Unknown schedule kind");
 }
 
 const char* half_split_name(detail::HalfSplit split) {
@@ -29,7 +30,7 @@ const char* half_split_name(detail::HalfSplit split) {
         case detail::HalfSplit::N: return "n";
         case detail::HalfSplit::M: return "m";
     }
-    return "k";
+    TT_THROW("Unknown half split");
 }
 
 // The regime / schedule / grid the last call used ({} before any call); a debugging aid, not part of the op's API.

@@ -171,6 +171,9 @@ def decode_forward_metadata(words, forward_chunks: int) -> list:
     records = [
         words[HEADER_WORDS + CHUNK_WORDS * k : HEADER_WORDS + CHUNK_WORDS * (k + 1)] for k in range(forward_chunks)
     ]
+    for k in range(num_chunks):
+        if records[k][2] & 0xFFFFFFFF <= records[k][1] & 0xFFFFFFFF:  # positions are uint32 on the wire
+            raise ValueError(f"record {k} of num_chunks={num_chunks} is {records[k]}: a real chunk needs end > start")
     for k in range(num_chunks, forward_chunks):
         if records[k][0] & 0xFFFFFFFF != INVALID_SLOT or records[k][1:] != [0, 0]:
             raise ValueError(f"record {k} past num_chunks={num_chunks} is {records[k]}, not an unused record")
@@ -271,7 +274,7 @@ def packed_forward_refusals(
     - ``traced_forward`` (supports_packed_forward_trace): its prefill_forward stages each chunk's inputs before a
       trace replay.
     - ``forward_d2h_acks`` (supports_packed_forward_d2h_acks): it sends one 12-byte D2H ack record per chunk per
-      KV-writing layer, chunk by chunk.
+      KV-writing layer.
     - ``forward_indexer_indices`` (supports_packed_forward_indexer_indices): it takes and leaves a pipeline
       boundary's indexer indices for every chunk of the forward, packed in one tensor of the runtime's
       indexer_indices_shape().

@@ -41,6 +41,7 @@ inline void calculate_logit_softcap(std::uint32_t cap_bits, std::uint32_t) {
     for (int d = 0; d < ITERATIONS; d++) {
         // ponytail: compute tanh first, load cap after -> cap not live across the
         // register-heavy tanh (was an SFPI reload ICE at -O3). Algebraically identical.
+        // See tenstorrent/tt-metal#67143.
         sfpi::vFloat t = _sfpu_tanh_fp32_accurate_(sfpi::dst_reg[0]);
         sfpi::vFloat cap = sfpi::as<sfpi::vFloat>(sfpi::vInt(cap_bits));
         sfpi::dst_reg[0] = cap * t;

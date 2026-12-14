@@ -97,7 +97,7 @@ ttnn::device_operation::ProgramArtifacts TilizeWithValPaddingSingleCoreFactory::
     TT_FATAL(output.is_allocated(), "Output buffer should be allocated on device!");
 
     const uint32_t num_input_tiles = num_tiles_per_block;
-    assert(num_input_tiles > 0);
+    TT_FATAL(num_input_tiles > 0, "tilize_with_val_padding: a row must contain at least one tile");
     const uint32_t num_output_tiles = num_tiles_per_block;
 
     // ---------------------------------------------------------------------

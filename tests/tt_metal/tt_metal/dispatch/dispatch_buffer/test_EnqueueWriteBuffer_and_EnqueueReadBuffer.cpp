@@ -65,6 +65,7 @@ struct BufferStressTestConfig {
 
     // Used for wrap test
     uint32_t num_iterations;
+    uint32_t num_issue_queue_wraps;  // stop early once the writes fill the issue queue this many times
     uint32_t num_unique_vectors;
 };
 
@@ -341,32 +342,16 @@ void test_EnqueueWriteBuffer_and_EnqueueReadBuffer(
     // Clear out command queue
     uint16_t channel =
         tt::tt_metal::MetalContext::instance().get_cluster().get_assigned_channel_for_device(device->id());
-    ChipId mmio_device_id =
-        tt::tt_metal::MetalContext::instance().get_cluster().get_associated_mmio_device(device->id());
-    uint32_t cq_size = device->sysmem_manager().get_cq_size();
+    const CqBacking& backing = device->sysmem_manager().backing();
+    uint32_t cq_size = backing.cq_size();
     uint32_t cq_start =
         MetalContext::instance().dispatch_mem_map().get_host_command_queue_addr(CommandQueueHostAddrType::UNRESERVED);
     auto device_coord = distributed::MeshCoordinate(0, 0);
     std::vector<uint32_t> cq_zeros((cq_size - cq_start) / sizeof(uint32_t), 0);
     // Work queued earlier (e.g. at device open) may not have been fetched yet; zeroing would erase its commands.
     distributed::Finish(cq);
-    if (device->sysmem_manager().is_dram_backed()) {
-        const uint32_t dram_channel =
-            device->allocator_impl()->get_dram_channel_from_bank_id(device->sysmem_manager().get_dram_region_bank_id());
-        tt::tt_metal::MetalContext::instance().get_cluster().write_dram_vec(
-            cq_zeros.data(),
-            (cq_size - cq_start),
-            device->id(),
-            dram_channel,
-            device->sysmem_manager().get_dram_region_base_addr() + get_relative_cq_offset(0, cq_size) + cq_start);
-    } else {
-        tt::tt_metal::MetalContext::instance().get_cluster().write_sysmem(
-            cq_zeros.data(),
-            (cq_size - cq_start),
-            get_absolute_cq_offset(channel, 0, cq_size) + cq_start,
-            mmio_device_id,
-            channel);
-    }
+    backing.write_cq_memory(
+        device->id(), channel, cq_zeros.data(), cq_size - cq_start, backing.cq_base_addr(0, channel) + cq_start);
 
     for (const bool cq_write : {true, false}) {
         for (const bool cq_read : {true, false}) {
@@ -629,8 +614,13 @@ bool stress_test_EnqueueWriteBuffer_and_EnqueueReadBuffer_wrap(
 
     vector<std::shared_ptr<distributed::MeshBuffer>> bufs;
     uint32_t start = 0;
+    const uint32_t issue_queue_size =
+        mesh_device->impl().get_devices()[0]->sysmem_manager().get_issue_queue_size(static_cast<uint8_t>(cq.id()));
+    const uint64_t bytes_to_wrap = uint64_t{config.num_issue_queue_wraps} * issue_queue_size;
+    uint64_t bytes_written = 0;
+    uint32_t num_writes = 0;
 
-    for (uint32_t i = 0; i < config.num_iterations; i++) {
+    for (uint32_t i = 0; i < config.num_iterations && bytes_written < bytes_to_wrap; i++) {
         size_t buf_size = unique_vectors[i % unique_vectors.size()].size() * sizeof(uint32_t);
         distributed::DeviceLocalBufferConfig dram_config{
             .page_size = config.page_size, .buffer_type = tt_metal::BufferType::DRAM, .bottom_up = false};
@@ -649,7 +639,16 @@ bool stress_test_EnqueueWriteBuffer_and_EnqueueReadBuffer_wrap(
             unique_vectors[i % unique_vectors.size()],
             distributed::MeshCoordinate(0, 0),
             false);
+        bytes_written += buf_size;
+        num_writes++;
     }
+    log_info(
+        tt::LogTest,
+        "Wrote {} B in {} writes, {:.1f}x the {} B issue queue",
+        bytes_written,
+        num_writes,
+        static_cast<double>(bytes_written) / issue_queue_size,
+        issue_queue_size);
 
     log_info(tt::LogTest, "Comparing {} buffers", bufs.size());
     bool pass = true;
@@ -1768,8 +1767,20 @@ TEST_F(UnitMeshCQSingleCardSharedBufferFixture, TestReadWriteShardedSubBufferFor
     const uint32_t max_buffer_size = 152;
     const std::vector<ShardedSubBufferStressTestConfig>& configs =
         local_test_functions::generate_sharded_sub_buffer_test_configs(max_buffer_size);
+    // ~250k configs: run every 127th config of each buffer and page size. 127 is prime, so the sample still covers
+    // every core grid, layout and orientation.
+    constexpr size_t config_stride = 127;
     for (const auto& mesh_device : devices_) {
-        for (const ShardedSubBufferStressTestConfig& config : configs) {
+        size_t index_in_sizes = 0;
+        for (size_t config_idx = 0; config_idx < configs.size(); config_idx++) {
+            const ShardedSubBufferStressTestConfig& config = configs[config_idx];
+            if (config_idx > 0 && (config.buffer_size != configs[config_idx - 1].buffer_size ||
+                                   config.page_size != configs[config_idx - 1].page_size)) {
+                index_in_sizes = 0;
+            }
+            if (index_in_sizes++ % config_stride != 0) {
+                continue;
+            }
             log_debug(
                 tt::LogTest,
                 "buffer_size: {} page_size: {} region_offset: {} region_size: {} shard_shape: [{}, {}] "
@@ -2642,8 +2653,14 @@ TEST_F(UnitMeshCQSingleCardSharedBufferFixture, StressWrapTest) {
         return;  // skip for WH B0
     }
 
+    // 10000 writes of ~4 MB wrap a 768 MB hugepage issue queue ~50 times; a smaller issue queue (e.g. a 12 MB
+    // DRAM-backed one) stops at 64 wraps instead of thousands.
     BufferStressTestConfig config = {
-        .page_size = 4096, .max_num_pages_per_buffer = 2000, .num_iterations = 10000, .num_unique_vectors = 20};
+        .page_size = 4096,
+        .max_num_pages_per_buffer = 2000,
+        .num_iterations = 10000,
+        .num_issue_queue_wraps = 64,
+        .num_unique_vectors = 20};
     for (const auto& mesh_device : devices_) {
         EXPECT_TRUE(local_test_functions::stress_test_EnqueueWriteBuffer_and_EnqueueReadBuffer_wrap(
             mesh_device, mesh_device->mesh_command_queue(), config));

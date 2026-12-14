@@ -36,6 +36,7 @@ ttnn::Tensor sparse_ring_sdpa(
     std::optional<uint32_t> q_blocks_per_pass,
     const std::optional<ttnn::Tensor>& block_counts,
     const std::optional<ttnn::Tensor>& logical_n_tensor,
+    bool kv_chains,
     const std::optional<ttnn::Tensor>& side_q,
     const std::optional<ttnn::Tensor>& side_out,
     const std::optional<ttnn::Tensor>& side_stats) {
@@ -65,6 +66,7 @@ ttnn::Tensor sparse_ring_sdpa(
         q_blocks_per_pass,
         block_counts,
         logical_n_tensor,
+        kv_chains,
         side_q,
         side_out,
         side_stats);

@@ -4,12 +4,12 @@
 #include <fmt/format.h>
 #include <gtest/gtest.h>
 
+#include "autograd/auto_context.hpp"
 #include "autograd/tensor.hpp"
 #include "core/random.hpp"
 #include "core/system_utils.hpp"
 #include "core/tt_tensor_utils.hpp"
 #include "core/xtensor_utils.hpp"
-#include "modules/positional_embeddings.hpp"
 #include "modules/rotary_embedding.hpp"
 #include "ops/losses.hpp"
 #include "ops/rope_op.hpp"

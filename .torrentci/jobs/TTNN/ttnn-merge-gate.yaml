@@ -1,0 +1,214 @@
+---
+# Merge Gate ttnn-merge-gate-tests: the n150 and p150b hardware legs of ttnn_merge_gate_tests.yaml,
+# against release-build's wheel. GitHub installs only the wheel, not the
+# build tree. The wheel's dependencies the image lacks install from PyPI, so
+# each job declares temporary-direct-egress until the package mirror serves
+# them (tenstorrent/torrentci#2835). The simulator legs (sim_*) and the n300
+# legs are not ported yet.
+jobs:
+  - id: ttnn-merge-gate-matmul-fused-reduction-ops-n150
+    name: TTNN merge gate matmul fused reduction ops n150
+    description: "Run the Merge Gate ttnn matmul fused reduction ops on one n150 against the Release wheel"
+    # The test step's limit plus a few minutes for the rest of the job. Image
+    # pull and artifact restore happen before this clock starts.
+    timeout: 25m
+    temporary-direct-egress: "#2835"
+    needs: [release-build]
+    runs-on:
+      kubernetes:
+        os: linux
+        arch: amd64
+        image:
+          from-job: dev-image-2204
+          image: dev
+        accelerator:
+          type: n150
+          count: 1
+        resources:
+          requests:
+            cpu: '8'
+            memory: 32Gi
+            ephemeral-storage: 50Gi
+          limits:
+            cpu: '8'
+            memory: 32Gi
+            ephemeral-storage: 60Gi
+    artifacts:
+      restore:
+        - from-job: release-build
+          name: ttnn-dist-inplace-cp310-Release
+          path: wheelhouse.tar
+    env:
+      LOGURU_LEVEL: INFO
+      TT_LOGGER_LEVEL: warn
+      PYTHONPATH: /workspace
+    steps:
+      - id: install-wheel
+        kind: shell
+        shell:
+          run:
+            - mkdir -p /tmp/wheelhouse && tar -xf wheelhouse.tar -C /tmp/wheelhouse
+            - uv pip install /tmp/wheelhouse/*.whl
+      - id: test
+        kind: shell
+        # Same limit as GitHub's leg, so a test over budget fails in both.
+        timeout: 15m
+        shell:
+          run:
+            - >-
+              TT_METAL_LLK_ASSERTS=1 pytest --timeout 60 -xv -m merge_gate
+              tests/ttnn/unit_tests/operations/matmul tests/ttnn/unit_tests/operations/fused
+              tests/ttnn/unit_tests/operations/reduce
+  - id: ttnn-merge-gate-matmul-fused-reduction-ops-p150b
+    name: TTNN merge gate matmul fused reduction ops p150b
+    description: "Run the Merge Gate ttnn matmul fused reduction ops on one p150b against the Release wheel"
+    # The test step's limit plus a few minutes for the rest of the job. Image
+    # pull and artifact restore happen before this clock starts.
+    timeout: 25m
+    temporary-direct-egress: "#2835"
+    needs: [release-build]
+    runs-on:
+      kubernetes:
+        os: linux
+        arch: amd64
+        image:
+          from-job: dev-image-2204
+          image: dev
+        accelerator:
+          type: p150b
+          count: 1
+        resources:
+          requests:
+            cpu: '8'
+            memory: 32Gi
+            ephemeral-storage: 50Gi
+          limits:
+            cpu: '8'
+            memory: 32Gi
+            ephemeral-storage: 60Gi
+    artifacts:
+      restore:
+        - from-job: release-build
+          name: ttnn-dist-inplace-cp310-Release
+          path: wheelhouse.tar
+    env:
+      LOGURU_LEVEL: INFO
+      TT_LOGGER_LEVEL: warn
+      PYTHONPATH: /workspace
+    steps:
+      - id: install-wheel
+        kind: shell
+        shell:
+          run:
+            - mkdir -p /tmp/wheelhouse && tar -xf wheelhouse.tar -C /tmp/wheelhouse
+            - uv pip install /tmp/wheelhouse/*.whl
+      - id: test
+        kind: shell
+        # Same limit as GitHub's leg, so a test over budget fails in both.
+        timeout: 15m
+        shell:
+          run:
+            - >-
+              TT_METAL_LLK_ASSERTS=1 pytest --timeout 60 -xv -m merge_gate
+              tests/ttnn/unit_tests/operations/matmul tests/ttnn/unit_tests/operations/fused
+              tests/ttnn/unit_tests/operations/reduce
+  - id: ttnn-merge-gate-moreh-ops-n150
+    name: TTNN merge gate moreh ops n150
+    description: "Run the Merge Gate ttnn moreh ops on one n150 against the Release wheel"
+    # The test step's limit plus a few minutes for the rest of the job. Image
+    # pull and artifact restore happen before this clock starts.
+    timeout: 20m
+    temporary-direct-egress: "#2835"
+    needs: [release-build]
+    runs-on:
+      kubernetes:
+        os: linux
+        arch: amd64
+        image:
+          from-job: dev-image-2204
+          image: dev
+        accelerator:
+          type: n150
+          count: 1
+        resources:
+          requests:
+            cpu: '8'
+            memory: 32Gi
+            ephemeral-storage: 50Gi
+          limits:
+            cpu: '8'
+            memory: 32Gi
+            ephemeral-storage: 60Gi
+    artifacts:
+      restore:
+        - from-job: release-build
+          name: ttnn-dist-inplace-cp310-Release
+          path: wheelhouse.tar
+    env:
+      LOGURU_LEVEL: INFO
+      TT_LOGGER_LEVEL: warn
+      PYTHONPATH: /workspace
+    steps:
+      - id: install-wheel
+        kind: shell
+        shell:
+          run:
+            - mkdir -p /tmp/wheelhouse && tar -xf wheelhouse.tar -C /tmp/wheelhouse
+            - uv pip install /tmp/wheelhouse/*.whl
+      - id: test
+        kind: shell
+        # Same limit as GitHub's leg, so a test over budget fails in both.
+        timeout: 10m
+        shell:
+          run:
+            - pytest --timeout 60 -xv -m merge_gate tests/ttnn/unit_tests/operations/moreh
+  - id: ttnn-merge-gate-moreh-ops-p150b
+    name: TTNN merge gate moreh ops p150b
+    description: "Run the Merge Gate ttnn moreh ops on one p150b against the Release wheel"
+    # The test step's limit plus a few minutes for the rest of the job. Image
+    # pull and artifact restore happen before this clock starts.
+    timeout: 20m
+    temporary-direct-egress: "#2835"
+    needs: [release-build]
+    runs-on:
+      kubernetes:
+        os: linux
+        arch: amd64
+        image:
+          from-job: dev-image-2204
+          image: dev
+        accelerator:
+          type: p150b
+          count: 1
+        resources:
+          requests:
+            cpu: '8'
+            memory: 32Gi
+            ephemeral-storage: 50Gi
+          limits:
+            cpu: '8'
+            memory: 32Gi
+            ephemeral-storage: 60Gi
+    artifacts:
+      restore:
+        - from-job: release-build
+          name: ttnn-dist-inplace-cp310-Release
+          path: wheelhouse.tar
+    env:
+      LOGURU_LEVEL: INFO
+      TT_LOGGER_LEVEL: warn
+      PYTHONPATH: /workspace
+    steps:
+      - id: install-wheel
+        kind: shell
+        shell:
+          run:
+            - mkdir -p /tmp/wheelhouse && tar -xf wheelhouse.tar -C /tmp/wheelhouse
+            - uv pip install /tmp/wheelhouse/*.whl
+      - id: test
+        kind: shell
+        # Same limit as GitHub's leg, so a test over budget fails in both.
+        timeout: 10m
+        shell:
+          run:
+            - pytest --timeout 60 -xv -m merge_gate tests/ttnn/unit_tests/operations/moreh

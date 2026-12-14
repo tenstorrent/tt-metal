@@ -13,7 +13,10 @@
 #     Runs one group only (same as a single CI matrix job).
 #     Groups: unit, phys-grouping, control-plane, t3k, wh-galaxy,
 #       bh-6u, bh-single-galaxy, bh-dual-galaxy,
-#       bh-subtorus, bh-subtorus-sc16, bh-subtorus-sc20, bh-fsd-reliability, bh-sp4-glx, bh-blitz-decode, bh-pod-pipeline, bh-ring-stress, bh-heterogeneous, pipeline-placement, bh-misc, fabric-builder#
+#       bh-subtorus, bh-subtorus-sc16, bh-subtorus-sc20, bh-fsd-reliability, bh-sp4-glx, bh-blitz-decode, bh-pod-pipeline, bh-ring-stress, bh-heterogeneous, pipeline-placement, bh-misc, fabric-builder,
+#       fabric-builder-inter-domain,
+#       teardown-sanity-mpi
+#       teardown-sanity-ttmetal
 #   Parallel (all groups at once):
 #     ./tests/scripts/multihost/run_fabric_cpu_only_unit_tests.sh --parallel
 #     Runs all groups in parallel via self-invocation. Each group's output is
@@ -317,7 +320,7 @@ done
 
 CURRENT_GROUP="$GROUP"
 
-VALID_GROUPS="all unit phys-grouping control-plane t3k wh-galaxy bh-6u bh-single-galaxy bh-dual-galaxy bh-subtorus bh-subtorus-sc16 bh-subtorus-sc20 bh-fsd-reliability bh-sp4-glx bh-blitz-decode bh-pod-pipeline bh-ring-stress bh-heterogeneous pipeline-placement bh-misc fabric-builder"
+VALID_GROUPS="all unit phys-grouping control-plane t3k wh-galaxy bh-6u bh-single-galaxy bh-dual-galaxy bh-subtorus bh-subtorus-sc16 bh-subtorus-sc20 bh-fsd-reliability bh-sp4-glx bh-blitz-decode bh-pod-pipeline bh-ring-stress bh-heterogeneous pipeline-placement bh-misc fabric-builder fabric-builder-inter-domain teardown-sanity-mpi teardown-sanity-ttmetal"
 if ! echo "$VALID_GROUPS" | tr ' ' '\n' | grep -qx "$GROUP"; then
   echo "Invalid --group value '$GROUP'. Valid groups: $VALID_GROUPS" >&2; exit 1
 fi
@@ -329,7 +332,8 @@ if [[ "$GROUP" == "all" && "$PARALLEL" -eq 1 ]]; then
   GROUPS=(
     unit phys-grouping control-plane t3k wh-galaxy
     bh-6u bh-single-galaxy bh-dual-galaxy
-    bh-subtorus bh-subtorus-sc16 bh-subtorus-sc20 bh-fsd-reliability bh-sp4-glx bh-blitz-decode bh-pod-pipeline bh-ring-stress bh-heterogeneous pipeline-placement bh-misc fabric-builder  )
+    bh-subtorus bh-subtorus-sc16 bh-subtorus-sc20 bh-fsd-reliability bh-sp4-glx bh-blitz-decode bh-pod-pipeline bh-ring-stress bh-heterogeneous pipeline-placement bh-misc fabric-builder fabric-builder-inter-domain
+    teardown-sanity-mpi teardown-sanity-ttmetal )
   tmpdir=$(mktemp -d)
   trap 'rm -rf "$tmpdir"' EXIT
   pids=()
@@ -1229,6 +1233,32 @@ run_test env TT_METAL_SLOW_DISPATCH_MODE=1 TT_METAL_OPERATION_TIMEOUT_SECONDS=60
 fi # bh-misc
 
 ######################################
+# Teardown sanity (#56902): one fault, one assertion, on the mock dual galaxy
+######################################
+if run_group "teardown-sanity-mpi"; then
+
+# Does a distributed job end, end cleanly, and report it after one failure? Two tt-metal ranks on the 6U
+# dual-host mock through tt-run (the distributed context, the control plane's init, the collectives, close,
+# the user's signals) and, with the C probe, OpenMPI and PRRTE alone (TT_SANITY_MPI_PREFIX picks another MPI
+# install); rows that fail today are xfail(strict) with the error id of the plan, so a fix flips them. Each row
+# kills what it left; the outer cap only guards the whole directory. See the README next to it.
+TT_FABRIC_TEST_TIMEOUT=1500s run_test python3 -m pytest tests/tt_metal/distributed/multiprocess/teardown_sanity/test_teardown_sanity_mpi.py -v -p no:cacheprovider -p no:benchmark
+
+# tt-run in isolation, the whole file: its CLI and launch lines, and (group C of the README) the clock, signal
+# forwarding, leftover sweep, exit-code pass-through and the pre-launch /dev/shm sweep. Pure Python, no device.
+TT_FABRIC_TEST_TIMEOUT=300s run_test python3 -m pytest tests/ttnn/distributed/test_ttrun.py -v -p no:cacheprovider -p no:benchmark
+
+fi # teardown-sanity-mpi
+
+######################################
+# Teardown sanity, tt-metal (#56902): how a job of tt-metal ranks stops when one rank raises
+######################################
+if run_group "teardown-sanity-ttmetal"; then
+
+TT_FABRIC_TEST_TIMEOUT=1080s run_test python3 -m pytest tests/ttnn/distributed/teardown_sanity/test_teardown_sanity.py -v -p no:cacheprovider -p no:benchmark
+
+fi # teardown-sanity-ttmetal
+
 # Fabric builder: routers built (kernels compiled) on a QuietBox 2 mock, graph builder and stock
 ######################################
 if run_group "fabric-builder"; then
@@ -1236,5 +1266,17 @@ if run_group "fabric-builder"; then
 run_test env TT_METAL_MOCK_CLUSTER_DESC_PATH=tt_metal/third_party/tt-cluster-descriptors/blackhole/bh_qb2_p300_cluster_desc/bh_qb2_p300_cluster_desc.yaml ./build/test/tt_metal/tt_fabric/fabric_unit_tests --gtest_filter="RouterLayoutMockTest.*:*GraphFabricMock*"
 
 fi # fabric-builder
+
+######################################
+# Fabric builder, inter-domain: an inter-domain domain of half a Blackhole Galaxy (one 4x4 mesh, no VC1). Its
+# perimeter includes Z ports, which get no router (the stock boundary router they would reuse needs VC1).
+######################################
+if run_group "fabric-builder-inter-domain"; then
+
+for half in a:46 b:48; do
+    run_test env TT_METAL_MOCK_CLUSTER_DESC_PATH=tests/tt_metal/tt_fabric/inter_domain/cluster_descriptors/bh_galaxy_half_${half%%:*}_cluster_desc.yaml TT_MESH_GRAPH_DESC_PATH=tests/tt_metal/tt_fabric/inter_domain/mesh_graph_descriptors/one_4x4_domain.textproto TT_FABRIC_EXPECT_PERIMETER=${half##*:} ./build/test/tt_metal/tt_fabric/fabric_unit_tests --gtest_filter="GraphFabricInterDomain.*"
+done
+
+fi # fabric-builder-inter-domain
 
 print_failure_summary

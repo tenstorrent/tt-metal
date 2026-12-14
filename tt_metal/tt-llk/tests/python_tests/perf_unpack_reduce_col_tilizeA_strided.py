@@ -25,12 +25,12 @@ from test_unpack_reduce_col_tilizeA_strided import (
     formats=UNPACK_REDUCE_COL_TILIZEA_STRIDED_FORMATS,
     dest_acc=unpack_reduce_col_tilizeA_strided_dest_acc,
     tile_cnt=unpack_reduce_col_tilizeA_strided_tile_cnt,
-    # Perf runs full-face tiles only; the functional sweep also covers the 8x32 and 4x32 partial
-    # face heights.
+    # Perf runs full-face tiles and the single-row 1x32 tile (the Quasar perf shapes this
+    # kernel also runs); the functional sweep also covers the 8x32 and 4x32 partial face heights.
     tile_dimensions=[
         dims
         for dims in UNPACK_REDUCE_COL_TILIZEA_STRIDED_TILE_DIMENSIONS
-        if dims[0] >= MAX_FACE_R_DIM
+        if dims[0] >= MAX_FACE_R_DIM or dims == [1, 32]
     ],
     pool_type=UNPACK_REDUCE_COL_TILIZEA_STRIDED_POOL_TYPES,
     dest_sync=[DestSync.Half],

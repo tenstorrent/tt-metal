@@ -11,18 +11,33 @@ from tests.ttnn.utils_for_testing import assert_with_pcc
 QUASAR_ONLY = "Quasar-native kernels (DFB implicit sync, multi-hart DM / NEO threading)"
 
 
-def _run_softmax(device, shape, numeric_stable):
-    x = torch.randn(shape, dtype=torch.bfloat16)
+def _assert_rows_sum_to_one(out, tol):
+    # Catches padded columns leaking into the row-sum, which the elementwise bounds can miss when only one or a
+    # few columns are padded (one leaked column moves a W=31 row-sum by ~2%, a W=100 row-sum by ~0.7%).
+    err = (out.sum(dim=-1) - 1).abs().max().item()
+    assert err <= tol, f"row-sum off by {err} (tolerance {tol})"
+
+
+def _run_softmax(
+    device, shape, numeric_stable, offset=0.0, compute_kernel_config=None, rtol=0.02, atol=0.002, sum_tol=None
+):
+    x = torch.randn(shape, dtype=torch.bfloat16) + offset
     if not numeric_stable:
         x = x.clamp(-4, 4)  # keep exp(x) in range without the max subtraction
     ref = torch.softmax(x.float(), dim=-1)
 
     tx = ttnn.from_torch(x, layout=ttnn.TILE_LAYOUT, device=device)
-    out = ttnn.experimental.quasar.softmax(tx, dim=-1, numeric_stable=numeric_stable)
+    out = ttnn.experimental.quasar.softmax(
+        tx, dim=-1, numeric_stable=numeric_stable, compute_kernel_config=compute_kernel_config
+    )
     out = ttnn.to_torch(out).float()
     assert_with_pcc(ref, out, 0.999)
     # PCC is blind to a uniform scale (e.g. a wrong row-sum), so also bound the error.
-    torch.testing.assert_close(out, ref, rtol=0.02, atol=0.002)
+    torch.testing.assert_close(out, ref, rtol=rtol, atol=atol)
+    if sum_tol is None:
+        # Default config (fp32 statistics): measured row-sum error <= 0.003 up to W=256, ~0.007 at W=2048.
+        sum_tol = 0.005 if shape[-1] <= 256 else 0.012
+    _assert_rows_sum_to_one(out, sum_tol)
 
 
 @pytest.mark.parametrize(
@@ -36,6 +51,14 @@ def _run_softmax(device, shape, numeric_stable):
         (1, 1, 32, 160),  # Wt=5 (prime): batch 1, window 2, block 1 -- the tightest ring
         (1, 1, 40, 64),  # ragged H: the padded rows are normalised and discarded
         (64,),  # rank 1: implicit tile-height dim ([64] pads to [32, 64])
+        # Last dim not tile-aligned: the padded columns of the last tile are masked to -inf.
+        (1, 1, 32, 4),  # Wt=1, 28 padded columns
+        (1, 1, 32, 31),  # Wt=1, 1 padded column
+        (1, 30, 8, 16),  # VAD deformable-attention weights: ragged H and W
+        (1, 1, 64, 40),  # Wt=2: padded tile streamed first, then tile 0
+        (1, 1, 32, 100),  # Wt=4: one block of 2 or 4 tiles starting from the masked tile
+        (1, 1, 32, 200),  # Wt=7 (prime): block 1
+        (40,),  # rank 1, unaligned
     ],
 )
 @pytest.mark.parametrize("numeric_stable", [True, False])
@@ -46,16 +69,75 @@ def test_quasar_softmax(device, shape, numeric_stable):
     _run_softmax(device, shape, numeric_stable)
 
 
+# Non-default compute configs. fp32 accumulation off / approx exp on (the VAD model's config) takes the hardware
+# exp path, which must turn the -inf padding into 0. bf16 statistics need a looser bound.
+@pytest.mark.parametrize("fp32_dest_acc_en, math_approx_mode", [(False, True), (False, False), (True, True)])
+@pytest.mark.parametrize("width", [4, 100])
+@pytest.mark.parametrize("numeric_stable", [True, False])
+def test_quasar_softmax_unaligned_compute_config(device, width, fp32_dest_acc_en, math_approx_mode, numeric_stable):
+    if device.arch() != ttnn.device.Arch.QUASAR:
+        pytest.skip(QUASAR_ONLY)
+    torch.manual_seed(0)
+    cfg = ttnn.init_device_compute_kernel_config(
+        device.arch(),
+        math_fidelity=ttnn.MathFidelity.HiFi4,
+        math_approx_mode=math_approx_mode,
+        fp32_dest_acc_en=fp32_dest_acc_en,
+    )
+    # bf16 statistics: measured row-sum error ~0.01, so the row-sum check still catches a leak at W=4 (0.25).
+    _run_softmax(
+        device, (1, 1, 32, width), numeric_stable, compute_kernel_config=cfg, rtol=0.05, atol=0.01, sum_tol=0.02
+    )
+
+
+# MX input with padded columns: the masked tile is packed back as bf16. The output is MX too, so compare
+# against the exact answer rounded to the same MX format.
+@pytest.mark.parametrize("width", [4, 100])
+def test_quasar_softmax_unaligned_mx_input(device, width):
+    if device.arch() != ttnn.device.Arch.QUASAR:
+        pytest.skip(QUASAR_ONLY)
+    torch.manual_seed(0)
+    x = torch.randn((1, 1, 64, width), dtype=torch.bfloat16)
+    tx = ttnn.from_torch(x, layout=ttnn.TILE_LAYOUT, device=device, dtype=ttnn.mxfp8_e4m3)
+    ref = torch.softmax(ttnn.to_torch(tx).float(), dim=-1)
+    ref_mx = ttnn.to_torch(ttnn.from_torch(ref, layout=ttnn.TILE_LAYOUT, dtype=ttnn.mxfp8_e4m3)).float()
+    out = ttnn.to_torch(ttnn.experimental.quasar.softmax(tx, dim=-1)).float()
+    assert_with_pcc(ref, out, 0.998)
+    torch.testing.assert_close(out, ref_mx, rtol=0.13, atol=0.002)
+    # MX rounding moves the row-sum by up to ~0.065 (W=4); one leaked column at W=4 moves it by ~0.25.
+    _assert_rows_sum_to_one(out, 0.1)
+
+
 # Second round per core: with the default 4 NEOs, five tile rows per core leave the second round partially
 # occupied (3 of 4 NEOs recompute NEO 0's row), which exercises the lock-step duplicate path and the reuse
 # of the per-NEO stat rings / scaler tile across rounds.
+@pytest.mark.parametrize("width", [96, 100])  # 100: the mask tile is reused across rounds
 @pytest.mark.parametrize("numeric_stable", [True, False])
-def test_quasar_softmax_multiple_rounds(device, numeric_stable):
+def test_quasar_softmax_multiple_rounds(device, numeric_stable, width):
     if device.arch() != ttnn.device.Arch.QUASAR:
         pytest.skip(QUASAR_ONLY)
     torch.manual_seed(0)
     grid = device.compute_with_storage_grid_size()
-    _run_softmax(device, (1, 1, 32 * 5 * grid.x * grid.y, 96), numeric_stable)
+    _run_softmax(device, (1, 1, 32 * 5 * grid.x * grid.y, width), numeric_stable)
+
+
+# All-negative rows: zero padding would win the max if it were not masked. W=31 puts the real/padded edge in
+# the last column of the right half of the tile, W=20 inside it.
+@pytest.mark.parametrize("shape", [(1, 1, 32, 4), (1, 1, 32, 20), (1, 1, 32, 31), (1, 1, 32, 40)])
+def test_quasar_softmax_unaligned_negative_input(device, shape):
+    if device.arch() != ttnn.device.Arch.QUASAR:
+        pytest.skip(QUASAR_ONLY)
+    torch.manual_seed(0)
+    _run_softmax(device, shape, numeric_stable=True, offset=-100.0)
+
+
+# Widths 4 and 8 have the same padded width (32) but need different masks, so they must not share a program.
+def test_quasar_softmax_unaligned_program_cache(device):
+    if device.arch() != ttnn.device.Arch.QUASAR:
+        pytest.skip(QUASAR_ONLY)
+    torch.manual_seed(0)
+    for w in (4, 8, 4):
+        _run_softmax(device, (1, 1, 32, w), numeric_stable=True)
 
 
 def test_quasar_softmax_program_cache_reuse(device):
@@ -72,12 +154,6 @@ def test_quasar_softmax_program_cache_reuse(device):
 def test_quasar_softmax_rejects_empty_input(device, expect_error):
     x = ttnn.from_torch(torch.zeros((1, 1, 32, 0), dtype=torch.bfloat16), layout=ttnn.TILE_LAYOUT, device=device)
     with expect_error(RuntimeError, "does not support empty tensors"):
-        ttnn.experimental.quasar.softmax(x, dim=-1)
-
-
-def test_quasar_softmax_rejects_unaligned_width(device, expect_error):
-    x = ttnn.from_torch(torch.randn((1, 1, 32, 100), dtype=torch.bfloat16), layout=ttnn.TILE_LAYOUT, device=device)
-    with expect_error(RuntimeError, "must be a multiple of 32 with no padded columns"):
         ttnn.experimental.quasar.softmax(x, dim=-1)
 
 
@@ -117,10 +193,11 @@ def test_quasar_softmax_rejects_bad_thread_plan(device, expect_error, monkeypatc
         ttnn.experimental.quasar.softmax(x, dim=-1)
 
 
+@pytest.mark.parametrize("width", [256, 100])  # 100: padded tile streamed first, per-NEO mask tiles
 @pytest.mark.parametrize("plan", ["1,4,1", "2,4,4", "1,1,1"])
-def test_quasar_softmax_thread_plan_override(device, monkeypatch, plan):
+def test_quasar_softmax_thread_plan_override(device, monkeypatch, plan, width):
     if device.arch() != ttnn.device.Arch.QUASAR:
         pytest.skip(QUASAR_ONLY)
     monkeypatch.setenv("TTNN_QSR_SOFTMAX_THREADS", plan)
     torch.manual_seed(0)
-    _run_softmax(device, (1, 1, 96, 256), numeric_stable=True)
+    _run_softmax(device, (1, 1, 96, width), numeric_stable=True)

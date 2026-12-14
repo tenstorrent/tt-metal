@@ -17,7 +17,7 @@
 #include <tt-metalium/memory/buffer/buffer_types.hpp>
 #include <tt-metalium/data_formats/tile_constants.hpp>
 #include <tt-metalium/vocabulary/core_coord.hpp>
-#include <tt-metalium/discovery/hal.hpp>
+#include <tt-metalium/experimental/mesh_device_properties.hpp>
 #include <tt-metalium/workload/legacy/host_api.hpp>
 #include <tt-metalium/utils/math.hpp>
 #include <tt-metalium/workload/legacy/program_descriptors.hpp>
@@ -327,8 +327,8 @@ tt::tt_metal::ProgramDescriptor UnifiedRoutedExpertFfnProgramFactory::create_des
     // Single source of truth for the dst-accumulator mode: drives DST_CAPACITY,
     // the ComputeConfig below, and (via -DFP32_DEST_ACC_EN) the compute kernel's
     // SwiGLU-OAI dst budget + SFPU fp32-dest template, so they can't drift.
-    const bool kFp32DestAccEn = op.precise;  // precise mode: fp32 DEST (see UnifiedRoutedExpertFfnParams::precise)
-    const uint32_t DST_CAPACITY = kFp32DestAccEn ? 4u : 8u;
+    constexpr bool kFp32DestAccEn = false;
+    constexpr uint32_t DST_CAPACITY = kFp32DestAccEn ? 4u : 8u;
     const uint32_t gu_out_subblock_h = 1;
     uint32_t gu_sub_w = 1;
     for (uint32_t cand = DST_CAPACITY; cand >= 1; --cand) {
@@ -398,7 +398,7 @@ tt::tt_metal::ProgramDescriptor UnifiedRoutedExpertFfnProgramFactory::create_des
     if (op.output_row_major) {
         // Each core's row segment starts at its first column (per_core_N_d * 64 B steps) and every
         // page at a DRAM-aligned address; a segment start off the DRAM alignment would be misaddressed.
-        const uint32_t dram_align = tt::tt_metal::hal::get_dram_alignment();
+        const uint32_t dram_align = tt::tt_metal::experimental::get_device_properties(*t.x.device()).dram_alignment();
         TT_FATAL(
             (per_core_N_d * TILE * 2) % dram_align == 0 && rm_out_row_bytes % dram_align == 0,
             "unified_routed_expert_ffn: ROW_MAJOR output row segments ({} B) must be {}-B aligned",
@@ -421,16 +421,13 @@ tt::tt_metal::ProgramDescriptor UnifiedRoutedExpertFfnProgramFactory::create_des
     //   * intermediates (gate/up_intermed, activated) are Bfp8_b: post-activation
     //     per-element values feeding the next matmul, not accumulators, so
     //     1KB/tile (half the bf16 cost) is enough and saves L1.
-    // Precise mode: bf16 intermediates (the activated hidden feeding the down matmul, as a bf16 reference) and fp32
-    // K-loop partials (fp32 accumulation across K blocks).
-    const tt::DataFormat intermed_df = op.precise ? tt::DataFormat::Float16_b : tt::DataFormat::Bfp8_b;
-    const tt::DataFormat partials_gu_df = op.precise ? tt::DataFormat::Float32 : tt::DataFormat::Float16_b;
-    const tt::DataFormat partials_d_df = op.precise ? tt::DataFormat::Float32 : tt::DataFormat::Float16_b;
+    const tt::DataFormat intermed_df = tt::DataFormat::Bfp8_b;
+    const tt::DataFormat partials_gu_df = tt::DataFormat::Float16_b;
+    const tt::DataFormat partials_d_df = tt::DataFormat::Float16_b;
 
     // See in0_x_ts above: cb_in0_x is bf8_b on the row-major path (tilize output),
-    // else it matches x's dtype (bf8_b on the TILE path). Precise mode tilizes to bf16.
-    const tt::DataFormat in0_x_df =
-        op.x_is_row_major ? (op.precise ? tt::DataFormat::Float16_b : tt::DataFormat::Bfp8_b) : x_df;
+    // else it matches x's dtype (bf8_b on the TILE path).
+    const tt::DataFormat in0_x_df = op.x_is_row_major ? tt::DataFormat::Bfp8_b : x_df;
     const uint32_t in0_x_tile_size = tt::tile_size(in0_x_df);
     const uint32_t gate_tile_size = tt::tile_size(gate_df);
     const uint32_t up_tile_size = tt::tile_size(up_df);
@@ -1234,6 +1231,10 @@ tt::tt_metal::ProgramDescriptor UnifiedRoutedExpertFfnProgramFactory::create_des
         // The down phase packs cb_out untilized, one output tile-row per push.
         compute_defines.emplace_back("OUT_ROW_MAJOR", "1");
     }
+    if (op.weights_tile_transposed) {
+        // Weight tiles stored transposed within themselves: every matmul transposes in1 as it unpacks it.
+        compute_defines.emplace_back("WEIGHTS_TILE_TRANSPOSED", "1");
+    }
 
     tt::tt_metal::KernelDescriptor compute_kernel_desc;
     compute_kernel_desc.kernel_source =
@@ -1245,9 +1246,7 @@ tt::tt_metal::ProgramDescriptor UnifiedRoutedExpertFfnProgramFactory::create_des
     compute_kernel_desc.named_compile_time_args = std::move(compute_named_args);
     compute_kernel_desc.defines = std::move(compute_defines);
     compute_kernel_desc.config = tt::tt_metal::ComputeConfigDescriptor{
-        .math_fidelity = op.precise ? (op.precise_hifi2 ? tt::tt_metal::MathFidelity::HiFi2
-                                                        : tt::tt_metal::MathFidelity::HiFi4)
-                                    : tt::tt_metal::MathFidelity::LoFi,
+        .math_fidelity = tt::tt_metal::MathFidelity::LoFi,
         .fp32_dest_acc_en = kFp32DestAccEn,
         .dst_full_sync_en = false,
         .math_approx_mode = false,

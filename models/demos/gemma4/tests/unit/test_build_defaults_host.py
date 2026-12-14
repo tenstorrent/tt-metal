@@ -72,7 +72,7 @@ def test_four_chip_blackhole_moe_is_fused():
         "GEMMA4_MLP_DECODE_1D", "GEMMA4_ATTN_DECODE_1D", "GEMMA4_ROUTER_DECODE_1D", "GEMMA4_HEAD_NORM_4D",
         "GEMMA4_MOE_FUSED", "GEMMA4_MLP_GEGLU_FUSED", "GEMMA4_SOFTCAP_FUSED", "GEMMA4_CONCAT_HEADS_FUSED",
         "GEMMA4_QKV_L1_OUT", "GEMMA4_NORM_FUSED", "GEMMA4_LAYER_NORM_FUSED", "GEMMA4_QKV_NORM_ROPE_FUSED",
-        "GEMMA4_SMALL_ROW_EXPERTS",
+        "GEMMA4_SMALL_ROW_EXPERTS", "GEMMA4_PREFILL_SEQ_PARALLEL",
     }  # fmt: skip
 
 
@@ -1039,8 +1039,8 @@ def test_hatch_env_off_keeps_guard(monkeypatch):
 
 def test_galaxy_line_pair_profile():
     """A dense build on the (1,8) line whose global KV heads sit on chip pairs takes the dense set plus the pair-split
-    decode attention, the prefix-LSE verify and the prefill sequence-parallel / divisor-slab pair; without kv_pairs,
-    on (1,4) or for the MoE build it does not."""
+    decode attention (with K from V), the prefix-LSE verify and the prefill sequence-parallel / divisor-slab pair;
+    without kv_pairs, on (1,4) or for the MoE build it does not."""
     assert mo.DECODE_FUSION_OFF[mo.SDPA_PAIR_SPLIT_ENV] == mo.DECODE_FUSION_OFF[mo.VERIFY_PREFIX_LSE_ENV] == "0"
     line = mo.decode_fusion_defaults((1, 8), blackhole=True, moe=False, kv_pairs=True)
     assert (
@@ -1050,6 +1050,7 @@ def test_galaxy_line_pair_profile():
             **mo.DENSE_DECODE_FUSION_ON,
             mo.SDPA_PAIR_SPLIT_ENV: "1",
             mo.VERIFY_PREFIX_LSE_ENV: "1",
+            mo.SDPA_K_FROM_V_ENV: "1",
             mo.PREFILL_SEQ_PARALLEL_ENV: "1",
             mo.PREFILL_DIVISOR_SLAB_ENV: "1",
         }

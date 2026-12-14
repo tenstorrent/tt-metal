@@ -7,6 +7,7 @@
 #include <tt-metalium/mesh/allocator.hpp>
 #include "impl/buffers/buffer_impl.hpp"
 #include <algorithm>
+#include <limits>
 #include <mutex>
 #include <optional>
 #include <stack>
@@ -284,12 +285,12 @@ private:
     std::vector<uint32_t> curr_full_pages_curr_addresses;
 
     bool were_full_pages_written_in_last_write_transaction() const {
-        const int32_t page_size = this->address - this->curr_full_pages_start_address;
+        const uint32_t page_size = this->address - this->curr_full_pages_start_address;
         return page_size == this->buffer.aligned_page_size();
     }
 
     bool will_full_pages_be_written_in_next_write_transaction() const {
-        const int32_t page_size = this->address + this->page_size_to_write - this->curr_full_pages_start_address;
+        const uint32_t page_size = this->address + this->page_size_to_write - this->curr_full_pages_start_address;
         return page_size == (this->num_partial_pages_in_single_full_page * this->page_size_to_write);
     }
 
@@ -1177,11 +1178,14 @@ bool write_to_device_buffer(
     // Determine whether pinned direct read is feasible, and derive src noc params
     const bool is_unpadded = (buffer.page_size() == buffer.aligned_page_size());
     const bool has_pinned_inputs = (src != nullptr && pinned_memory != nullptr);
+    // The pinned interleaved path sends the whole buffer in one write_paged command, whose byte length the dispatcher
+    // computes in 32 bits.
+    const bool fits_in_one_paged_write = buffer.size() <= std::numeric_limits<uint32_t>::max();
     uint32_t pinned_src_noc_xy = 0;
     uint64_t pinned_src_addr = 0;
     bool use_pinned_transfer = false;
     bool remote_chip = false;
-    if (has_pinned_inputs && is_unpadded && !is_sharded(buffer.buffer_layout())) {
+    if (has_pinned_inputs && is_unpadded && fits_in_one_paged_write && !is_sharded(buffer.buffer_layout())) {
         auto device_id = buffer.device()->id();
         auto noc_addr_pair_opt = pinned_memory->get_noc_addr(device_id);
         if (noc_addr_pair_opt.has_value()) {
@@ -1641,32 +1645,8 @@ ReadBufferDescriptor generate_interleaved_buffer_read_descriptor(
         dispatch_params.total_pages_read);
 }
 
-void read_completion_queue(
-    void* dst,
-    uint32_t size_bytes,
-    ChipId device_id,
-    uint16_t channel,
-    uint32_t completion_q_read_ptr,
-    uint32_t completion_q_data_offset,
-    const SystemMemoryManager& sysmem_manager) {
-    if (sysmem_manager.is_dram_backed()) {
-        const uint32_t dram_channel = sysmem_manager.metal_context()
-                                          .device_manager()
-                                          ->get_active_device(device_id)
-                                          ->allocator_impl()
-                                          ->get_dram_channel_from_bank_id(sysmem_manager.get_dram_region_bank_id());
-        sysmem_manager.env_impl().get_cluster().read_dram_vec(
-            dst, size_bytes, device_id, dram_channel, completion_q_read_ptr + completion_q_data_offset);
-    } else {
-        sysmem_manager.env_impl().get_cluster().read_sysmem(
-            dst, size_bytes, completion_q_read_ptr + completion_q_data_offset, device_id, channel);
-    }
-}
-
 void copy_completion_queue_data_into_user_space(
     const ReadBufferDescriptor& read_buffer_descriptor,
-    ChipId mmio_device_id,
-    uint16_t channel,
     uint32_t cq_id,
     SystemMemoryManager& sysmem_manager,
     std::atomic<bool>& exit_condition) {
@@ -1722,14 +1702,8 @@ void copy_completion_queue_data_into_user_space(
             void* contiguous_dst = (void*)(uint64_t(dst) + contig_dst_offset);
             if (page_size == padded_page_size) {
                 uint32_t data_bytes_xfered = bytes_xfered - offset_in_completion_q_data;
-                read_completion_queue(
-                    contiguous_dst,
-                    data_bytes_xfered,
-                    mmio_device_id,
-                    channel,
-                    completion_q_read_ptr,
-                    offset_in_completion_q_data,
-                    sysmem_manager);
+                sysmem_manager.backing().read_cq_memory(
+                    contiguous_dst, data_bytes_xfered, completion_q_read_ptr + offset_in_completion_q_data);
                 contig_dst_offset += data_bytes_xfered;
                 offset_in_completion_q_data = 0;
             } else {
@@ -1773,14 +1747,10 @@ void copy_completion_queue_data_into_user_space(
                         num_bytes_to_copy = page_size;
                     }
 
-                    read_completion_queue(
+                    sysmem_manager.backing().read_cq_memory(
                         (char*)(uint64_t(contiguous_dst) + dst_offset_bytes),
                         num_bytes_to_copy,
-                        mmio_device_id,
-                        channel,
-                        completion_q_read_ptr,
-                        src_offset_bytes,
-                        sysmem_manager);
+                        completion_q_read_ptr + src_offset_bytes);
 
                     src_offset_bytes += src_offset_increment;
                     dst_offset_bytes += num_bytes_to_copy;
@@ -1848,14 +1818,10 @@ void copy_completion_queue_data_into_user_space(
                     }
                 }
 
-                read_completion_queue(
+                sysmem_manager.backing().read_cq_memory(
                     (char*)(uint64_t(dst) + dst_offset_bytes),
                     num_bytes_to_copy,
-                    mmio_device_id,
-                    channel,
-                    completion_q_read_ptr,
-                    src_offset_bytes,
-                    sysmem_manager);
+                    completion_q_read_ptr + src_offset_bytes);
 
                 src_offset_bytes += src_offset_increment;
             }

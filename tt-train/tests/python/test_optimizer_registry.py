@@ -368,6 +368,17 @@ def test_muon_with_adamw_group_options_cover_both_inner_optimizers(expect_error)
     assert opt.adamw_optimizer().get_param_groups()[0]["weight_decay"] == pytest.approx(0.05)
 
 
+def test_muon_with_adamw_steps_reach_both_inner_optimizers():
+    """MuonWithAdamW.get_steps/set_steps forward to the C++ MuonComposite and AdamW, whose bindings they call."""
+    from ttml.common.muon_optimizer import MuonWithAdamW
+
+    opt = MuonWithAdamW({}, ttml.NamedParameters())
+    opt.set_steps(5)
+    assert opt.get_steps() == 5
+    assert opt.muon_optimizer().get_steps() == 5
+    assert opt.adamw_optimizer().get_steps() == 5
+
+
 @pytest.mark.requires_device
 def test_muon_with_adamw_rejects_fp32_master_weights(expect_error):
     """Muon updates bf16 parameters only: MuonComposite refuses fp32 master weights before MuonWithAdamW builds its AdamW

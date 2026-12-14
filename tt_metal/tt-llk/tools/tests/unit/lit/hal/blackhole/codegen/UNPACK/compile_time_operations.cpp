@@ -255,7 +255,7 @@ extern "C" __attribute__((noinline, used)) void reference_store_encoded_operatio
         1 /*SearchCacheFlush*/,
         0 /*Last*/);
     words[3] = TT_OP_UNPACR_NOP(
-        SrcB,
+        p_srcs::SrcB,
         0 /*Stream_Id*/,
         0 /*Msg_Clr_Cnt*/,
         p_unpacr_nop::SET_DVALID,
@@ -265,7 +265,7 @@ extern "C" __attribute__((noinline, used)) void reference_store_encoded_operatio
         p_unpacr_nop::CLR_SRC_0,
         p_unpacr_nop::CLR_SRC);
     words[4] = TT_OP_UNPACR_NOP(
-        SrcB,
+        p_srcs::SrcB,
         0 /*Stream_Id*/,
         0 /*Msg_Clr_Cnt*/,
         0 /*Set_Dvalid*/,
@@ -289,7 +289,7 @@ constexpr std::uint32_t dest_reuse_dummy_unpack()
 template <bool ToSrcA>
 constexpr std::uint32_t reference_dest_reuse_dummy_unpack()
 {
-    constexpr std::uint32_t source = ToSrcA ? SrcA : SrcB;
+    constexpr std::uint32_t source = ToSrcA ? p_srcs::SrcA : p_srcs::SrcB;
     return TT_OP_UNPACR_NOP(
         source,
         0 /*Stream_Id*/,
@@ -333,8 +333,8 @@ extern "C" __attribute__((noinline, used)) void flush_argument_unpackers()
 
 extern "C" __attribute__((noinline, used)) void reference_flush_argument_unpackers()
 {
-    reference_flush_xsearch_cache(SrcA);
-    reference_flush_xsearch_cache(SrcB);
+    reference_flush_xsearch_cache(p_srcs::SrcA);
+    reference_flush_xsearch_cache(p_srcs::SrcB);
 }
 
 // llk_unpack_tilize.h: a bool selects the address increment.
@@ -348,7 +348,7 @@ inline __attribute__((always_inline)) void unpack_tilize_srcb(const bool reload_
 
 inline __attribute__((always_inline)) void reference_unpack_tilize_srcb(const bool reload_srcB)
 {
-    TTI_UNPACR(SrcB, reload_srcB ? 0b0 : 0b1, 0, 0, 0, 1, 1, p_unpacr::RAREFYB_DISABLE, 0, 0, 0, 0, 1);
+    TTI_UNPACR(p_srcs::SrcB, reload_srcB ? 0b0 : 0b1, 0, 0, 0, 1, 1, p_unpacr::RAREFYB_DISABLE, 0, 0, 0, 0, 1);
 }
 
 extern "C" __attribute__((noinline, used)) void unpack_tilize_srcb_both()
@@ -375,7 +375,7 @@ inline __attribute__((always_inline)) void clear_reduce_data()
 template <bool NegativeInfinity>
 inline __attribute__((always_inline)) void reference_clear_reduce_data()
 {
-    constexpr std::uint32_t data_unpacker  = NegativeInfinity ? SrcA : SrcB;
+    constexpr std::uint32_t data_unpacker  = NegativeInfinity ? p_srcs::SrcA : p_srcs::SrcB;
     constexpr std::uint32_t data_clear_val = NegativeInfinity ? p_unpacr_nop::CLR_SRC_NEGINF : p_unpacr_nop::CLR_SRC_0;
     TTI_UNPACR_NOP(data_unpacker, 0, 0, 0, 0, p_unpacr_nop::WAIT_LIKE_UNPACR, 0, data_clear_val, p_unpacr_nop::CLR_SRC);
 }
@@ -400,7 +400,7 @@ extern "C" __attribute__((noinline, used)) void clear_srca_after_matrix_bank()
 
 extern "C" __attribute__((noinline, used)) void reference_clear_srca_after_matrix_bank()
 {
-    TTI_UNPACR_NOP(SrcA, 0, 0, 0, 0, 0, 0, p_unpacr_nop::CLR_SRC_0, p_unpacr_nop::CLR_SRC);
+    TTI_UNPACR_NOP(p_srcs::SrcA, 0, 0, 0, 0, 0, 0, p_unpacr_nop::CLR_SRC_0, p_unpacr_nop::CLR_SRC);
 }
 
 // llk_unpack_AB_custom_mm.h: the both-bank SrcB clear between the stalls its contract requires.
@@ -414,6 +414,6 @@ extern "C" __attribute__((noinline, used)) void clear_srcb_both_banks()
 extern "C" __attribute__((noinline, used)) void reference_clear_srcb_both_banks()
 {
     TTI_STALLWAIT(p_stall::STALL_UNPACK, p_stall::UNPACK);
-    TTI_UNPACR_NOP(SrcB, 0, 0, 0, 0, 0, 1, 0, p_unpacr_nop::CLR_SRC);
+    TTI_UNPACR_NOP(p_srcs::SrcB, 0, 0, 0, 0, 0, 1, 0, p_unpacr_nop::CLR_SRC);
     TTI_STALLWAIT(p_stall::STALL_UNPACK, p_stall::UNPACK1);
 }

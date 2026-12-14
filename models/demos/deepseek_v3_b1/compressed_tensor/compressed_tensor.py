@@ -58,10 +58,10 @@ _TILE_MASK = (1 << _BITS_PER_TILE) - 1  # 0x3
 # ---------------------------------------------------------------------------
 
 
-def _get_alignment(buffer_type) -> int:
+def _get_alignment(device, buffer_type) -> int:
     if buffer_type == ttnn.BufferType.DRAM:
-        return _bfp_utils.get_dram_alignment()
-    return _bfp_utils.get_l1_alignment()
+        return _bfp_utils.get_dram_alignment(device)
+    return _bfp_utils.get_l1_alignment(device)
 
 
 def _align(n: int, alignment: int) -> int:
@@ -912,7 +912,7 @@ class CompressedTensor:
         all_shard_sizes = self._packed_shard_sizes
         per_core_allocation = self._per_core_allocation
 
-        alignment = _get_alignment(memory_config.buffer_type)
+        alignment = _get_alignment(device, memory_config.buffer_type)
         global_max = max(sz for dev_sizes in all_shard_sizes.values() for sz in dev_sizes)
         # Defensive floor: if every shard is empty (e.g. all-bfp0 assignment),
         # _align(0, alignment) = 0 would yield page_size 0 in the C++ buffer
@@ -940,7 +940,7 @@ class CompressedTensor:
                 self._multi_device_data_per_core[coord0] = self._create_per_core_tensors(
                     shard_data,
                     shard_data_sizes,
-                    _bfp_utils.get_dram_alignment(),
+                    _bfp_utils.get_dram_alignment(device),
                     memory_config,
                     device,
                     shard_mapping,
@@ -973,6 +973,7 @@ class CompressedTensor:
                     )
                 else:
                     assign_bytes, assign_mem = self._pack_sharded_assignment(
+                        device,
                         self.shape,
                         memory_config,
                         assignment_memory_config.buffer_type,
@@ -1336,6 +1337,7 @@ class CompressedTensor:
             per_device_assign_torch = []
             for coord in self._iter_mesh_coords():
                 dev_assign_torch, assign_mem = self._pack_sharded_assignment(
+                    device,
                     self._per_device_shape,
                     memory_config,
                     assignment_memory_config.buffer_type,
@@ -1359,7 +1361,7 @@ class CompressedTensor:
         self, all_shard_data, all_shard_sizes, memory_config, assignment_memory_config, device
     ):
         """Create per-device per-core tensors using to_single_device."""
-        alignment = _bfp_utils.get_dram_alignment()
+        alignment = _bfp_utils.get_dram_alignment(device)
 
         for coord in self._iter_mesh_coords():
             shard_mapping = self._per_device_shard_mapping[coord]
@@ -1489,7 +1491,9 @@ class CompressedTensor:
             )
         return data_per_core
 
-    def _pack_sharded_assignment(self, tensor_shape, memory_config, buffer_type, assign_memory_config, assignment_flat):
+    def _pack_sharded_assignment(
+        self, device, tensor_shape, memory_config, buffer_type, assign_memory_config, assignment_flat
+    ):
         """Shard the assignment tensor. Returns (assign_torch, assign_mem_config)."""
         if assign_memory_config is not None:
             shard_mapping = compute_shard_page_mapping(tensor_shape, assign_memory_config, self.tile_hw)
@@ -1504,7 +1508,7 @@ class CompressedTensor:
             shard_data.append([packed])
             shard_data_sizes.append(len(packed))
 
-        shard_bytes = _align(max(shard_data_sizes), _get_alignment(buffer_type))
+        shard_bytes = _align(max(shard_data_sizes), _get_alignment(device, buffer_type))
         assign_torch = self._concat_shards_padded(shard_data, shard_data_sizes, shard_bytes, mem_cfg)
         assign_config = self._make_sharded_mem_config(mem_cfg, shard_bytes)
 
@@ -1526,7 +1530,7 @@ class CompressedTensor:
             assign_shard_mapping = shard_mapping
 
         buffer_type = assign_memory_config.buffer_type if assign_memory_config else memory_config.buffer_type
-        alignment = _bfp_utils.get_dram_alignment()
+        alignment = _bfp_utils.get_dram_alignment(device)
         assignment_per_core = {}
 
         for core, page_indices in assign_shard_mapping:

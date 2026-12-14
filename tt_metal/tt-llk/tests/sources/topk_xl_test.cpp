@@ -96,8 +96,11 @@ constexpr bool SORT_MODE_COLUMNS    = (TOPK_XL_SORT_MODE == 3);
 constexpr bool FUSED_REDUCE = TOPK_XL_FUSED_REDUCE;
 // Fused END-TO-END (the topk_large_indices wide-row family): runtime chunk-id
 // stamp in index bits [15:11], fused merge/rebuild, one row-major GLOBAL split
-// at the end (plain, or with a segment base for segmented fusion).
+// at the end (plain, or with a segment base for segmented fusion). The row's
+// chunks are stamped from TOPK_XL_FIRST_CHUNK, as a row that starts mid-block.
 constexpr bool FUSED_E2E = TOPK_XL_FUSED_E2E;
+static_assert(TOPK_XL_FIRST_CHUNK == 0 || FUSED_E2E, "TOPK_XL_FIRST_CHUNK offsets the fused end-to-end stamps only");
+static_assert(!FUSED_E2E || (TOPK_XL_FIRST_CHUNK < 32 && TOPK_XL_NUM_CHUNKS <= 32 - TOPK_XL_FIRST_CHUNK), "the chunk id stamp holds 32 chunks");
 
 // The early-exit column sort is the one sort the compute API does not pair with a
 // dummy SrcB valid: it returns before anything consumes the operand.
@@ -676,10 +679,10 @@ void run_kernel(RUNTIME_PARAMETERS params)
                     {
                         // Fused end-to-end: runtime chunk-id stamps, fused merge/rebuild,
                         // then ONE global split -- plain or with a segment base.
-                        copy_sort_rt<TOPK_XL_K>(SLOT0, chunk_active_elements(0), false /* ascending */, 0, math_format);
+                        copy_sort_rt<TOPK_XL_K>(SLOT0, chunk_active_elements(0), false /* ascending */, TOPK_XL_FIRST_CHUNK, math_format);
                         for (std::uint32_t c = 1; c < TOPK_XL_NUM_CHUNKS; c++)
                         {
-                            copy_sort_rt<TOPK_XL_K>(SLOT1, chunk_active_elements(c), true /* ascending */, c, math_format);
+                            copy_sort_rt<TOPK_XL_K>(SLOT1, chunk_active_elements(c), true /* ascending */, TOPK_XL_FIRST_CHUNK + c, math_format);
                             merge_and_rebuild<TOPK_XL_K, true /* fused */>(true /* do_merge */, math_format, TOPK_XL_ASCENDING && c + 1 == TOPK_XL_NUM_CHUNKS);
                         }
                         topk_xl_separate_indices_row_major_global_init();

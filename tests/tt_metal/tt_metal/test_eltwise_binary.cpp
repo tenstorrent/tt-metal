@@ -7,15 +7,18 @@
 #include <chrono>
 #include <cstdint>
 #include <array>
-#include <map>
+#include <memory>
 #include <string>
 #include <vector>
 
 #include <tt-metalium/data_formats/bfloat16.hpp>
 #include <tt-metalium/workload/legacy/host_api.hpp>
-#include <tt-metalium/workload/legacy/circular_buffer_config.hpp>
 #include <tt-metalium/execution/distributed.hpp>
-#include <tt-metalium/workload/legacy/tensor_accessor_args.hpp>
+#include <tt-metalium/workload/program.hpp>
+#include <tt-metalium/workload/specification/program_spec.hpp>
+#include <tt-metalium/memory/tensor/host_tensor.hpp>
+#include <tt-metalium/memory/tensor/mesh_tensor.hpp>
+#include <tt-metalium/memory/tensor/tensor_apis.hpp>
 #include <tt-logger/tt-logger.hpp>
 #include "test_gold_impls.hpp"
 
@@ -23,121 +26,191 @@ using std::vector;
 using namespace tt;
 using namespace tt::tt_metal;
 
-namespace {
+// Named (not anonymous) so helper names cannot collide with other tests in the unity build.
+namespace test_eltwise_binary_ns {
 
 const char* op_id_to_op_define[] = {"add_tiles", "sub_tiles", "mul_tiles"};
 const char* op_id_to_op_type_define[] = {
     "EltwiseBinaryType::ELWADD", "EltwiseBinaryType::ELWSUB", "EltwiseBinaryType::ELWMUL"};
 const char* op_id_to_op_name[] = {"ADD", "SUB", "MUL"};
 
+const DFBSpecName IN0_DFB{"in0_dfb"};
+const DFBSpecName IN1_DFB{"in1_dfb"};
+const DFBSpecName IN2_DFB{"in2_dfb"};
+const DFBSpecName OUT_DFB{"out_dfb"};
+const TensorParamName SRC0_TENSOR{"src0_tensor"};
+const TensorParamName SRC1_TENSOR{"src1_tensor"};
+const TensorParamName DST_TENSOR{"dst_tensor"};
+const KernelSpecName READER{"reader"};
+const KernelSpecName WRITER{"writer"};
+const KernelSpecName COMPUTE{"compute"};
+
+// Flat 2D UINT32 page layout: one DRAM page per tile (the multibank layout of the Gen 1 test, whose buffers had
+// page_size == single_tile_size). The element type is UINT32 only so DRAM exposes raw tile-paged storage; the
+// kernels still operate on bfloat16 tiles.
+TensorSpec make_flat_dram_tensor_spec(uint32_t entry_size, uint32_t total_entries) {
+    const uint32_t entry_size_words = entry_size / sizeof(uint32_t);
+    auto page_config = PageConfig(Layout::ROW_MAJOR);
+    auto memory_config = MemoryConfig{TensorMemoryLayout::INTERLEAVED, BufferType::DRAM};
+    auto tensor_layout = TensorLayout(DataType::UINT32, page_config, memory_config);
+    return TensorSpec(Shape{total_entries, entry_size_words}, tensor_layout);
+}
+
+// Wormhole/Blackhole pick the processor/noc through config_1xx; Quasar ignores it and only needs
+// the DFB implicit sync off because the kernels use explicit reserve/push/wait/pop.
+DataMovementHardwareConfig make_dm_config(tt::ARCH arch, DataMovementProcessor processor, NOC noc) {
+    if (arch == tt::ARCH::QUASAR) {
+        return DataMovementHardwareConfig{
+            .config_2xx =
+                DataMovementHardwareConfig::DataMovement2XXConfig{
+                    .disable_dfb_implicit_sync_for_all = true,
+                },
+        };
+    }
+    return DataMovementHardwareConfig{
+        .config_1xx =
+            DataMovementHardwareConfig::DataMovement1XXConfig{
+                .processor = processor,
+                .noc = noc,
+            },
+    };
+}
+
+DataflowBufferSpec make_dfb_spec(const DFBSpecName& name, uint32_t num_entries, uint32_t single_tile_size) {
+    return DataflowBufferSpec{
+        .unique_id = name,
+        .entry_size = single_tile_size,
+        .num_entries = num_entries,
+        .data_format_metadata = tt::DataFormat::Float16_b,
+    };
+}
+
+KernelSpec::DFBBinding make_dfb_binding(const DFBSpecName& name, const char* accessor, DFBEndpointType endpoint) {
+    return KernelSpec::DFBBinding{
+        .dfb_spec_name = name,
+        .accessor_name = accessor,
+        .endpoint_type = endpoint,
+        .access_pattern = DFBAccessPattern::STRIDED,
+    };
+}
+
 void run_eltwise_binary_test(
     const std::shared_ptr<distributed::MeshDevice>& mesh_device, distributed::MeshCommandQueue& cq, int eltwise_op) {
-    bool multibank = true;
-
     log_info(LogTest, "====================================================================");
     log_info(LogTest, "======= Running eltwise_binary test for op={}", op_id_to_op_name[eltwise_op]);
 
-    Program program = CreateProgram(*mesh_device);
-    distributed::MeshWorkload mesh_workload;
-    CoreCoord core = {0, 0};
+    const auto arch = mesh_device->arch();
+    const NodeCoord node{0, 0};
+    constexpr auto PRODUCER = DFBEndpointType::PRODUCER;
+    constexpr auto CONSUMER = DFBEndpointType::CONSUMER;
 
     uint32_t single_tile_size = 2 * 1024;
     uint32_t num_tiles = 2048;
     uint32_t dram_buffer_size = single_tile_size * num_tiles;
-    uint32_t page_size = single_tile_size;
-    if (!multibank) {
-        page_size = dram_buffer_size;
-    }
 
-    distributed::DeviceLocalBufferConfig device_local_config{
-        .page_size = page_size,
-        .buffer_type = BufferType::DRAM,
-    };
+    // Multibank: the DRAM tensors are interleaved with one page per tile and are accessed through TensorAccessors
+    // (reader_dual_8bank / writer_unary_8bank in the Gen 1 test).
+    auto src0_tensor =
+        MeshTensor::allocate_on_device(*mesh_device, make_flat_dram_tensor_spec(single_tile_size, num_tiles));
+    auto src1_tensor =
+        MeshTensor::allocate_on_device(*mesh_device, make_flat_dram_tensor_spec(single_tile_size, num_tiles));
+    auto dst_tensor =
+        MeshTensor::allocate_on_device(*mesh_device, make_flat_dram_tensor_spec(single_tile_size, num_tiles));
 
-    distributed::ReplicatedBufferConfig buffer_config{
-        .size = dram_buffer_size,
-    };
-    auto src0_dram_buffer = distributed::MeshBuffer::create(buffer_config, device_local_config, mesh_device.get());
-    uint32_t dram_buffer_src0_addr = src0_dram_buffer->address();
-    auto src1_dram_buffer = distributed::MeshBuffer::create(buffer_config, device_local_config, mesh_device.get());
-    uint32_t dram_buffer_src1_addr = src1_dram_buffer->address();
-    auto dst_dram_buffer = distributed::MeshBuffer::create(buffer_config, device_local_config, mesh_device.get());
-    uint32_t dram_buffer_dst_addr = dst_dram_buffer->address();
-
-    uint32_t src0_cb_index = tt::CBIndex::c_0;
     uint32_t num_input_tiles = 2;
-    CircularBufferConfig cb_src0_config =
-        CircularBufferConfig(num_input_tiles * single_tile_size, {{src0_cb_index, tt::DataFormat::Float16_b}})
-            .set_page_size(src0_cb_index, single_tile_size);
-    CreateCircularBuffer(program, core, cb_src0_config);
-
-    uint32_t src1_cb_index = tt::CBIndex::c_1;
-    CircularBufferConfig cb_src1_config =
-        CircularBufferConfig(num_input_tiles * single_tile_size, {{src1_cb_index, tt::DataFormat::Float16_b}})
-            .set_page_size(src1_cb_index, single_tile_size);
-    CreateCircularBuffer(program, core, cb_src1_config);
-
-    uint32_t ouput_cb_index = tt::CBIndex::c_16;
     uint32_t num_output_tiles = 2;
-    CircularBufferConfig cb_output_config =
-        CircularBufferConfig(num_output_tiles * single_tile_size, {{ouput_cb_index, tt::DataFormat::Float16_b}})
-            .set_page_size(ouput_cb_index, single_tile_size);
-    CreateCircularBuffer(program, core, cb_output_config);
 
-    std::vector<uint32_t> reader_compile_time_args;
-    TensorAccessorArgs(src0_dram_buffer).append_to(reader_compile_time_args);
-    TensorAccessorArgs(src1_dram_buffer).append_to(reader_compile_time_args);
-    auto binary_reader_kernel = CreateKernel(
-        program,
-        multibank ? "tests/tt_metal/tt_metal/test_kernels/dataflow/reader_dual_8bank.cpp"
-                  : "tests/tt_metal/tt_metal/test_kernels/dataflow/reader_binary_diff_lengths.cpp",
-        core,
-        DataMovementConfig{
-            .processor = DataMovementProcessor::RISCV_1,
-            .noc = NOC::RISCV_1_default,
-            .compile_args = reader_compile_time_args});
+    // The eltwise binary kernel always declares an in2 accessor, so in2 is bound (unused) on both ends.
+    KernelSpec reader_spec{
+        .unique_id = READER,
+        .source = "tests/tt_metal/tt_metal/test_kernels/dataflow/reader_dual_8bank_2_0.cpp",
+        .num_threads = 1,
+        .dfb_bindings =
+            {make_dfb_binding(IN0_DFB, "in0", PRODUCER),
+             make_dfb_binding(IN1_DFB, "in1", PRODUCER),
+             make_dfb_binding(IN2_DFB, "in2", PRODUCER)},
+        .tensor_bindings =
+            {{.tensor_parameter_name = SRC0_TENSOR, .accessor_name = "src0_tensor"},
+             {.tensor_parameter_name = SRC1_TENSOR, .accessor_name = "src1_tensor"}},
+        .runtime_arg_schema = {.runtime_arg_names = {"src0_num_tiles", "src1_num_tiles"}},
+        .hw_config = make_dm_config(arch, DataMovementProcessor::RISCV_1, NOC::RISCV_1_default),
+    };
 
-    std::vector<uint32_t> writer_compile_time_args;
-    if (multibank) {
-        writer_compile_time_args.emplace_back(ouput_cb_index);
-    }
-    TensorAccessorArgs(dst_dram_buffer).append_to(writer_compile_time_args);
-    auto unary_writer_kernel = CreateKernel(
-        program,
-        multibank ? "tests/tt_metal/tt_metal/test_kernels/dataflow/writer_unary_8bank.cpp"
-                  : "tests/tt_metal/tt_metal/test_kernels/dataflow/writer_unary.cpp",
-        core,
-        DataMovementConfig{
-            .processor = DataMovementProcessor::RISCV_0,
-            .noc = NOC::RISCV_0_default,
-            .compile_args = writer_compile_time_args});
+    KernelSpec writer_spec{
+        .unique_id = WRITER,
+        .source = "tests/tt_metal/tt_metal/test_kernels/dataflow/writer_unary_8bank_2_0.cpp",
+        .num_threads = 1,
+        .dfb_bindings = {ConsumerOf(OUT_DFB, "in")},
+        .tensor_bindings = {{.tensor_parameter_name = DST_TENSOR, .accessor_name = "dst_tensor"}},
+        .runtime_arg_schema = {.runtime_arg_names = {"num_tiles"}},
+        .hw_config = make_dm_config(arch, DataMovementProcessor::RISCV_0, NOC::RISCV_0_default),
+    };
 
-    vector<uint32_t> compute_kernel_args = {};
+    KernelSpec::CompilerOptions::Defines binary_defines;
+    binary_defines.emplace("ELTWISE_OP", op_id_to_op_define[eltwise_op]);
+    binary_defines.emplace("ELTWISE_OP_TYPE", op_id_to_op_type_define[eltwise_op]);
+    KernelSpec compute_spec{
+        .unique_id = COMPUTE,
+        .source = "tests/tt_metal/tt_metal/test_kernels/compute/eltwise_binary_2_0.cpp",
+        .num_threads = 1,
+        .compiler_options = {.defines = binary_defines},
+        .dfb_bindings =
+            {make_dfb_binding(IN0_DFB, "in0", CONSUMER),
+             make_dfb_binding(IN1_DFB, "in1", CONSUMER),
+             make_dfb_binding(IN2_DFB, "in2", CONSUMER),
+             make_dfb_binding(OUT_DFB, "out", PRODUCER)},
+        .runtime_arg_schema = {.runtime_arg_names = {"per_core_block_cnt", "per_core_block_size", "acc_to_dst"}},
+        .hw_config = ComputeHardwareConfig{},
+    };
 
-    std::map<std::string, std::string> binary_defines = {
-        {"ELTWISE_OP", op_id_to_op_define[eltwise_op]}, {"ELTWISE_OP_TYPE", op_id_to_op_type_define[eltwise_op]}};
-    auto eltwise_binary_kernel = CreateKernel(
-        program,
-        "tests/tt_metal/tt_metal/test_kernels/compute/eltwise_binary.cpp",
-        core,
-        ComputeConfig{.compile_args = compute_kernel_args, .defines = binary_defines});
+    WorkUnitSpec wu{.name = "main", .kernels = {READER, WRITER, COMPUTE}, .target_nodes = node};
+    ProgramSpec spec{
+        .name = "eltwise_binary",
+        .kernels = {reader_spec, writer_spec, compute_spec},
+        .dataflow_buffers =
+            {make_dfb_spec(IN0_DFB, num_input_tiles, single_tile_size),
+             make_dfb_spec(IN1_DFB, num_input_tiles, single_tile_size),
+             make_dfb_spec(IN2_DFB, num_input_tiles, single_tile_size),
+             make_dfb_spec(OUT_DFB, num_output_tiles, single_tile_size)},
+        .tensor_parameters =
+            {
+                {.unique_id = SRC0_TENSOR, .spec = src0_tensor.tensor_spec()},
+                {.unique_id = SRC1_TENSOR, .spec = src1_tensor.tensor_spec()},
+                {.unique_id = DST_TENSOR, .spec = dst_tensor.tensor_spec()},
+            },
+        .work_units = {wu},
+    };
+    // The workload binds the tensors by reference; they stay alive until the end of this function.
+    distributed::MeshWorkload mesh_workload(*mesh_device, spec);
 
-    SetRuntimeArgs(program, eltwise_binary_kernel, core, {2048, 1});
-
-    const std::array<uint32_t, 7> reader_args = {
-        dram_buffer_src0_addr, 0, num_tiles, dram_buffer_src1_addr, 0, num_tiles, 0};
-
-    const std::array<uint32_t, 3> writer_args = {dram_buffer_dst_addr, 0, num_tiles};
-
-    SetRuntimeArgs(program, unary_writer_kernel, core, writer_args);
-    SetRuntimeArgs(program, binary_reader_kernel, core, reader_args);
-
-    mesh_workload.add_program(distributed::MeshCoordinateRange(mesh_device->shape()), std::move(program));
+    ProgramRunArgs params;
+    params.kernel_run_args = {
+        ProgramRunArgs::KernelRunArgs{
+            .kernel = READER,
+            .runtime_arg_values =
+                MakeRuntimeArgsForSingleNode(node, {{"src0_num_tiles", num_tiles}, {"src1_num_tiles", num_tiles}}),
+        },
+        ProgramRunArgs::KernelRunArgs{
+            .kernel = WRITER,
+            .runtime_arg_values = MakeRuntimeArgsForSingleNode(node, {{"num_tiles", num_tiles}}),
+        },
+        ProgramRunArgs::KernelRunArgs{
+            .kernel = COMPUTE,
+            .runtime_arg_values = MakeRuntimeArgsForSingleNode(
+                node, {{"per_core_block_cnt", 2048u}, {"per_core_block_size", 1u}, {"acc_to_dst", 0u}}),
+        },
+    };
+    params.tensor_args = {
+        {SRC0_TENSOR, ProgramRunArgs::TensorArgument{src0_tensor}},
+        {SRC1_TENSOR, ProgramRunArgs::TensorArgument{src1_tensor}},
+        {DST_TENSOR, ProgramRunArgs::TensorArgument{dst_tensor}},
+    };
+    mesh_workload.get_programs().begin()->second.set_program_run_args(params);
 
     // Execute
     std::vector<uint32_t> src0_vec = create_random_vector_of_bfloat16(
         dram_buffer_size, 100, std::chrono::system_clock::now().time_since_epoch().count());
-    distributed::EnqueueWriteMeshBuffer(cq, src0_dram_buffer, src0_vec, false);
+    cq.enqueue_write_tensor(HostTensor::from_vector(src0_vec, src0_tensor.tensor_spec()), src0_tensor);
 
     std::vector<uint32_t> src1_vec;
     if (eltwise_op == static_cast<int>(EltwiseOp::MUL)) {
@@ -145,17 +218,14 @@ void run_eltwise_binary_test(
     } else {
         src1_vec = create_constant_vector_of_bfloat16(dram_buffer_size, 0.0f);
     }
-    distributed::EnqueueWriteMeshBuffer(cq, src1_dram_buffer, src1_vec, false);
+    cq.enqueue_write_tensor(HostTensor::from_vector(src1_vec, src1_tensor.tensor_spec()), src1_tensor);
 
     distributed::EnqueueMeshWorkload(cq, mesh_workload, false);
-    std::vector<uint32_t> result_vec;
-    distributed::ReadShard(cq, result_vec, dst_dram_buffer, distributed::MeshCoordinate(0, 0));
+    std::vector<uint32_t> result_vec = cq.enqueue_read_tensor(dst_tensor).to_vector<uint32_t>();
 
     // Validation
     EXPECT_EQ(src0_vec, result_vec);
 }
-
-}  // namespace
 
 TEST_F(UnitMeshCQSingleCardSharedFixture, EltwiseBinaryAdd) {
     run_eltwise_binary_test(devices_[0], devices_[0]->mesh_command_queue(), static_cast<int>(EltwiseOp::ADD));
@@ -168,3 +238,5 @@ TEST_F(UnitMeshCQSingleCardSharedFixture, EltwiseBinarySub) {
 TEST_F(UnitMeshCQSingleCardSharedFixture, EltwiseBinaryMul) {
     run_eltwise_binary_test(devices_[0], devices_[0]->mesh_command_queue(), static_cast<int>(EltwiseOp::MUL));
 }
+
+}  // namespace test_eltwise_binary_ns

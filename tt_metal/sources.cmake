@@ -5,6 +5,7 @@ set(TT_METAL_PUBLIC_API
     api/internal/disaggregation/layer_completion_queue.hpp
     api/internal/disaggregation/layer_completion_router.hpp
     api/internal/reload_table.hpp
+    api/internal/drisc_service/client.hpp
     api/tt-metalium/mesh/allocator.hpp
     api/tt-metalium/workload/specification/compute_modes.hpp
     api/tt-metalium/data_formats/bfloat16.hpp
@@ -34,6 +35,7 @@ set(TT_METAL_PUBLIC_API
     api/tt-metalium/experimental/allocation_context.hpp
     api/tt-metalium/experimental/allocator.hpp
     api/tt-metalium/experimental/dispatch_telemetry.hpp
+    api/tt-metalium/experimental/mesh_device_ownership.hpp
     api/tt-metalium/experimental/mesh_device_properties.hpp
     api/tt-metalium/experimental/mesh_workload_runtime_args.hpp
     api/tt-metalium/experimental/trace_allocation_tracker.hpp

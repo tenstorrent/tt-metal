@@ -23,7 +23,6 @@
 #include <bit>
 #include <cstddef>
 #include <cstdint>
-#include <cstdlib>
 #include <map>
 #include <optional>
 #include <cmath>
@@ -689,6 +688,8 @@ ag_dyn::SemaphoreArgPatch record_ring_joint_semaphore_arg_patch(
     return patch;
 }
 
+// Per-coordinate cache-hit patches. A merged program never gets here (merges_per_device_programs), so a config that
+// needs a patch here must also be excluded from the merge there.
 void apply_ring_joint_scalar_runtime_args(
     Program& program,
     const ttnn::prim::RingJointSDPAParams& args,
@@ -1420,12 +1421,9 @@ RingJointQWorkPlan build_q_work_plan(
     return plan;
 }
 
-// program_config.sub_core_grids (ring joint SDPA): worker cores past the compute_with_storage_grid_size rectangle, in
-// row-major order (cores inside the rectangle are ignored). Lets the op use the cores of the CCL row that the fused
-// all-gather does not take. Empty when unset.
-template <typename ProgramConfig>
-std::vector<CoreCoord> ring_joint_extra_worker_cores(
-    const std::optional<ProgramConfig>& program_config, CoreCoord grid_size) {
+// Row-major; their worker indices follow the rectangle's.
+std::vector<CoreCoord> extra_worker_cores(
+    const std::optional<ttnn::operations::transformer::SDPAProgramConfig>& program_config, CoreCoord grid_size) {
     std::vector<CoreCoord> extra;
     if (!program_config.has_value() || !program_config->sub_core_grids.has_value()) {
         return extra;
@@ -1438,19 +1436,18 @@ std::vector<CoreCoord> ring_joint_extra_worker_cores(
     return extra;
 }
 
-// Logical core of worker index i: the compute_with_storage_grid_size rectangle row-major, then the extra cores.
-CoreCoord ring_joint_worker_core(uint32_t i, CoreCoord grid_size, const std::vector<CoreCoord>& extra_cores) {
+CoreCoord worker_core(uint32_t i, CoreCoord grid_size, const std::vector<CoreCoord>& extra_cores) {
     const uint32_t rect = grid_size.x * grid_size.y;
     return i < rect ? CoreCoord{i % grid_size.x, i / grid_size.x} : extra_cores.at(i - rect);
 }
 
 std::vector<CoreCoord> sdpa_physical_cores(
     MeshDevice* device, CoreCoord grid_size, const std::vector<CoreCoord>& extra_cores = {}) {
-    std::vector<CoreCoord> cores;
     const uint32_t n = grid_size.x * grid_size.y + static_cast<uint32_t>(extra_cores.size());
+    std::vector<CoreCoord> cores;
     cores.reserve(n);
     for (uint32_t i = 0; i < n; ++i) {
-        cores.push_back(device->worker_core_from_logical_core(ring_joint_worker_core(i, grid_size, extra_cores)));
+        cores.push_back(device->worker_core_from_logical_core(worker_core(i, grid_size, extra_cores)));
     }
     return cores;
 }
@@ -1807,9 +1804,7 @@ tt::tt_metal::ProgramDescriptor build_ring_joint_sdpa_program_descriptor(
             : true;
 
     auto core_grid = CoreRange({0, 0}, {grid_size.x - 1, grid_size.y - 1});
-    // Extra worker cores past the rectangle (program_config.sub_core_grids, e.g. the CCL row's cores the all-gather
-    // leaves free): core index grid.x * grid.y + j is extra_cores[j]. Static head-chain path only.
-    const std::vector<CoreCoord> extra_cores = ring_joint_extra_worker_cores(args.program_config, grid_size);
+    const std::vector<CoreCoord> extra_cores = extra_worker_cores(args.program_config, grid_size);
     CoreRangeSet core_grid_set(core_grid);
     for (const auto& c : extra_cores) {
         core_grid_set = core_grid_set.merge(CoreRangeSet(CoreRange(c, c)));
@@ -2514,14 +2509,6 @@ tt::tt_metal::ProgramDescriptor build_ring_joint_sdpa_program_descriptor(
     defines["DHT_GRANULARITY"] = std::to_string(dht_granularity);
     defines["REDUCE_GRANULARITY"] = std::to_string(reduce_granularity);
     defines["EXP_APPROX_MODE"] = std::to_string(exp_approx_mode);
-    // Diagnostics only (compute_streaming.hpp): phase ablation bits and the device-profiler zones of the K step.
-    // Not part of the program hash: clear the program cache when changing them within a process.
-    if (const char* ablate = std::getenv("TT_SDPA_RING_ABLATE"); ablate != nullptr && *ablate != '\0') {
-        defines["SDPA_RING_ABLATE"] = std::to_string(std::strtoul(ablate, nullptr, 0));
-    }
-    if (const char* zones = std::getenv("TT_SDPA_RING_ZONES"); zones != nullptr && (zones[0] == '1' || zones[0] == '2')) {
-        defines["SDPA_RING_ZONES"] = std::string(1, zones[0]);  // 1: all K-step zones, 2: the K step and its phases
-    }
     if (args.program_config.has_value() && args.program_config->matmul_math_fidelity.has_value()) {
         TT_FATAL(use_streaming_compute, "matmul_math_fidelity needs the streaming compute path (fp32_dest_acc_en=false)");
         defines["SDPA_MATMUL_FIDELITY"] =
@@ -2530,29 +2517,24 @@ tt::tt_metal::ProgramDescriptor build_ring_joint_sdpa_program_descriptor(
     if (args.program_config.has_value() && args.program_config->min_blocked_pack_tiles.has_value()) {
         defines["SDPA_MIN_BLOCKED_PACK_TILES"] = std::to_string(*args.program_config->min_blocked_pack_tiles);
     }
-    // Fixed-offset softmax (compute_streaming.hpp, sdpa_fixed_max_exp_bias): exp(scale * s - c) for one constant c
-    // the caller guarantees bounds every scaled score from above; no running max. Plain MHA streaming path, bf16.
     if (args.program_config.has_value() && args.program_config->fixed_max.has_value()) {
         const float c = *args.program_config->fixed_max;
         TT_FATAL(
-            use_streaming_compute && !args.is_causal && !v_shares_k_buffer && !kt_inplace_v && !has_sliding_window &&
-                !runtime_plan.kernel_chunked && grouped_sources == 1 &&
-                (args.program_config->k_splits <= 1) && !args.program_config->segmented_accumulation,
-            "fixed_max needs the plain non-causal streaming ring path (fp32_dest_acc_en=false, separate V, no "
-            "chunked prefill, K split, segmented accumulation or sliding window)");
+            device->arch() == tt::ARCH::BLACKHOLE && use_streaming_compute && !args.is_causal && !args.is_cross &&
+                !kernel_chunked && !v_shares_k_buffer && !kt_inplace_v && !gqa_grouped_kv && !has_sliding_window &&
+                grouped_sources == 1 && ksplit_count == 1 && !seg_accum,
+            "fixed_max needs the non-causal self-attention MHA streaming path on Blackhole (fp32_dest_acc_en=false, "
+            "separate V, no chunked prefill, K split or sliding window)");
         TT_FATAL(
             input_tensor_q.dtype() == DataType::BFLOAT16 && output_tensor.dtype() == DataType::BFLOAT16 &&
                 (gathered_input_tensor_k.dtype() == DataType::BFLOAT16 ||
                  gathered_input_tensor_k.dtype() == DataType::BFLOAT8_B) &&
                 gathered_input_tensor_v.dtype() == gathered_input_tensor_k.dtype(),
-            "fixed_max needs bf16 Q / output and bf16 or bf8 K / V");
-        TT_FATAL(c >= 0.0f && c < 88.0f, "fixed_max {} out of range [0, 88)", c);
+            "fixed_max needs bf16 Q and output, and bf16 or bf8 K / V");
+        TT_FATAL(c >= 0.0f && c < 88.0f, "fixed_max {} is out of range [0, 88)", c);
         defines["SDPA_FIXED_MAX"] = std::to_string(std::bit_cast<uint32_t>(c));
-        // Diagnostic A/B (not in the program hash, like TT_SDPA_RING_ABLATE): P@V row groups interleaved into the
-        // Q@K^T phase. Off by default ("1" turns it on).
-        if (const char* il = std::getenv("TT_SDPA_FIXMAX_IL"); il != nullptr && il[0] == '1') {
-            defines["SDPA_FIXED_MAX_IL"] = "1";
-        }
+        defines["SDPA_FIXED_MAX_SINK_OFFSET"] =
+            std::to_string(std::bit_cast<uint32_t>(c / std::bit_cast<float>(scale_packed & 0xFFFF0000u)));
     }
     // MATH_FIDELITY is not defined on the unpack TRISC, and all three must agree on how P.V is set up.
     if (math_fidelity == MathFidelity::LoFi) {
@@ -2735,14 +2717,13 @@ tt::tt_metal::ProgramDescriptor build_ring_joint_sdpa_program_descriptor(
 
     // Per-core Q work split and the per-head store-and-forward chains (build_q_work_plan). The reader's multicast
     // flag is compile-time, so dynamic_local_n keeps the chains unicast at every length it serves.
-    // Extra worker cores: only the static per-head store-and-forward chain path, whose chains follow the core index
-    // order; the row-wide multicast families, the K split and the cache-hit patch paths assume the rectangle.
+    // The row-wide multicast families, the K split and the runtime-patched paths assume the rectangle.
     TT_FATAL(
         extra_cores.empty() || (use_head_chain && build_kv_chains && ksplit_count == 1 && !dynamic_local_n &&
                                 !has_sliding_window && !kv_pad_rotation_enabled && !args.has_indexed_kv_cache() &&
                                 !gqa_grouped_kv && !k_uses_batch_chain && !seg_accum),
-        "program_config.sub_core_grids (extra ring joint worker cores) needs the static MHA head-chain path: B == 1, "
-        "no sliding window, K split, segmented accumulation, dynamic length, KV-pad rotation, indexed KV cache or GQA");
+        "program_config.sub_core_grids past the compute grid needs the static MHA head-chain path: B == 1, no sliding "
+        "window, K split, segmented accumulation, dynamic length, KV-pad rotation, indexed KV cache or GQA");
     const std::vector<CoreCoord> physical_cores = sdpa_physical_cores(device, grid_size, extra_cores);
     const HeadMcastPolicy head_mcast_policy =
         (dynamic_local_n || !extra_cores.empty()) ? HeadMcastPolicy::Never : HeadMcastPolicy::IfEligible;
@@ -3490,7 +3471,7 @@ tt::tt_metal::ProgramDescriptor build_ring_joint_sdpa_program_descriptor(
 
     // Set reader rt args
     for (uint32_t i = 0; i < num_cores; ++i) {
-        CoreCoord core = ring_joint_worker_core(i, grid_size, extra_cores);
+        CoreCoord core = worker_core(i, grid_size, extra_cores);
 
         // Prefer the computed even distribution above for chain construction
         const auto& work = core_work.at(i);
@@ -4130,10 +4111,12 @@ void apply_dynamic_local_n_runtime_args(
 
 // Ring-joint SDPA returns a WorkloadDescriptor with one ProgramDescriptor per coord:
 // transport rank / forward_coord / backward_coord (used by the all-gather portion) all
-// depend on the mesh coordinate, so descriptors cannot be shared across coords. Returning
-// a WorkloadDescriptor (rather than a per-coord ProgramDescriptor) keeps the framework on
-// its no-rebuild cache-hit fast path; the dynamic scalar runtime args (indexed kv-cache /
-// kv-pad rotation) are still re-applied every dispatch by override_runtime_arguments below.
+// depend on the mesh coordinate. They are runtime args, so the adapter merges each range's
+// descriptors into one program with per-device args when the cache hit re-derives nothing per
+// coordinate (see merges_per_device_programs). Returning a WorkloadDescriptor (rather than a
+// per-coord ProgramDescriptor) keeps the framework on its no-rebuild cache-hit fast path; the
+// dynamic scalar runtime args (indexed kv-cache / kv-pad rotation) are still re-applied every
+// dispatch by override_runtime_arguments below.
 namespace {
 namespace CMAKE_UNIQUE_NAMESPACE {
 
@@ -4177,6 +4160,13 @@ std::optional<FullMeshRoute> prove_full_mesh_route(const RingJointSDPAParams& ar
     return FullMeshRoute{route->topology, route->plan.orientation, *route->plan.route_plan_hash};
 }
 
+// The cache hit re-derives per-coordinate runtime args for an indexed kv-cache, kv-pad rotation, a sliding halo and
+// dynamic_local_n, so those keep one program per coordinate; every other hit writes the same values on every chip.
+bool merges_per_device_programs(const RingJointSDPAParams& args) {
+    return !args.has_indexed_kv_cache() && !args.has_kv_pad_rotation() && !args.has_sliding_window() &&
+           !args.dynamic_local_n;
+}
+
 RingJointSDPAParams with_full_mesh_route(const RingJointSDPAParams& args, const Tensor& q) {
     auto resolved = args;
     if (const auto route = prove_full_mesh_route(args, q)) {
@@ -4216,7 +4206,10 @@ RingJointSDPAMeshWorkloadFactory::cached_mesh_workload_t RingJointSDPAMeshWorklo
         CMAKE_UNIQUE_NAMESPACE::apply_full_mesh_route(args, *route);
     }
     auto descriptor_cached =
-        descriptor_adapter_t::create_mesh_workload(args, tensor_coords, tensor_args, output_tensors);
+        CMAKE_UNIQUE_NAMESPACE::merges_per_device_programs(args)
+            ? descriptor_adapter_t::create_mesh_workload(
+                  args, tensor_coords, tensor_args, output_tensors, ttnn::MergePerDevicePrograms{})
+            : descriptor_adapter_t::create_mesh_workload(args, tensor_coords, tensor_args, output_tensors);
     std::unordered_map<ttnn::MeshCoordinateRange, shared_variables_t> shared_variables;
     for (auto& [range, program] : descriptor_cached.workload.get_programs()) {
         auto& shared = shared_variables[range];
@@ -4250,6 +4243,22 @@ void RingJointSDPAMeshWorkloadFactory::override_runtime_arguments(
         auto& shared = cached_workload.shared_variables.at(coordinate_range);
         if (!shared.descriptor.resolved_bindings.empty()) {
             tt::tt_metal::apply_resolved_bindings(program, shared.descriptor.resolved_bindings, collected.buffers);
+        } else if (!shared.descriptor.unpatchable_buffer_addresses.empty()) {
+            // As the adapter checks for an op without an override: an entry built from a call that passed one buffer in
+            // two tensor slots cannot be re-patched, so a hit must bring the buffers it was built with.
+            TT_FATAL(
+                descriptor_adapter_t::buffer_addresses(collected.buffers) ==
+                    shared.descriptor.unpatchable_buffer_addresses,
+                "ring_joint_sdpa: program cache hit on an entry built from a call that passed the same buffer in more "
+                "than one tensor slot. Pass distinct tensors to the first call (for example a clone of the repeated "
+                "tensor).");
+        }
+        // A global semaphore has the same address on every chip, so the word is not a per-device field and this one
+        // write reaches every chip of a merged program.
+        ag_dyn::apply_semaphore_arg_patch(
+            shared.semaphore_patch, program, hit_args.all_gather_operation_attributes.semaphore);
+        if (CMAKE_UNIQUE_NAMESPACE::merges_per_device_programs(hit_args)) {
+            continue;
         }
         const ttnn::MeshCoordinate coord = coordinate_range.start_coord();
         TT_FATAL(
@@ -4257,8 +4266,6 @@ void RingJointSDPAMeshWorkloadFactory::override_runtime_arguments(
             "Expected RingJointSDPA cached programs to cover a single coordinate, got range {} to {}",
             coord,
             coordinate_range.end_coord());
-        ag_dyn::apply_semaphore_arg_patch(
-            shared.semaphore_patch, program, hit_args.all_gather_operation_attributes.semaphore);
         apply_ring_joint_scalar_runtime_args(program, hit_args, tensor_args, coord);
         if (hit_args.dynamic_local_n) {
             apply_dynamic_local_n_runtime_args(program, hit_args, tensor_args);

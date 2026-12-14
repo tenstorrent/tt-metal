@@ -1,0 +1,170 @@
+// SPDX-FileCopyrightText: © 2026 Tenstorrent AI ULC
+//
+// SPDX-License-Identifier: Apache-2.0
+
+// MAGI-2 mHC post mix + the new streams' statistics (mhc_stats.mhc_post_stats), per unit (row tile r, column chunk q):
+//   1. per column c of the chunk and output stream o: out = sum_i h_res[o, i] * x_i + h_post[o] * y, rounded to bf16:
+//      compute_mhc_mix.cpp mode 0 (fp32 SFPU multiplies and adds, bit-identical to mhc_mix); packed to CB_OUT (the
+//      writer) and to CB_SN (index o * CC + cl, kept for step 2).
+//   2. the unit's N * CC new tiles: partial sum of squares per lane and partial projection @ phi, as
+//      compute_mhc_stats.cpp, packed fp32 to CB_PART (summed over the chunks by the finish kernel).
+
+#include <cstdint>
+#include "api/compute/common.h"
+#include "api/compute/compute_kernel_api.h"
+#include "api/compute/tile_move_copy.h"
+#include "api/compute/bcast.h"
+#include "api/compute/matmul.h"
+#include "api/compute/eltwise_binary_sfpu.h"
+#include "api/compute/eltwise_unary/eltwise_unary.h"
+#include "api/compute/eltwise_unary/typecast.h"
+#include "api/compute/eltwise_unary/addcmul.h"
+#include "api/compute/eltwise_unary/sfpu_split_includes.h"
+#include "api/compute/reconfig_data_format.h"
+#include "api/compute/compute_kernel_hw_startup.h"
+#include "api/dataflow/circular_buffer.h"
+#include "work_split.hpp"
+
+namespace {
+
+constexpr uint32_t CB_X = get_compile_time_arg_val(0);
+constexpr uint32_t CB_Y = get_compile_time_arg_val(1);
+constexpr uint32_t CB_COL = get_compile_time_arg_val(2);
+constexpr uint32_t CB_PHI = get_compile_time_arg_val(3);
+constexpr uint32_t CB_SN = get_compile_time_arg_val(4);
+constexpr uint32_t CB_OUT = get_compile_time_arg_val(5);
+constexpr uint32_t CB_PART = get_compile_time_arg_val(6);
+constexpr uint32_t N = get_compile_time_arg_val(7);
+constexpr uint32_t CC = get_compile_time_arg_val(8);
+constexpr uint32_t WT = get_compile_time_arg_val(9);
+constexpr uint32_t RT = get_compile_time_arg_val(10);
+constexpr uint32_t J = get_compile_time_arg_val(11);
+constexpr uint32_t CB_BCAST = get_compile_time_arg_val(12);
+constexpr uint32_t N_COMB = N * N;
+constexpr uint32_t N_COEF = N_COMB + N;
+constexpr uint32_t KC = N * CC;
+constexpr uint32_t F32 = static_cast<uint32_t>(DataFormat::Float32);
+constexpr uint32_t BF16 = static_cast<uint32_t>(DataFormat::Float16_b);
+constexpr uint32_t ONE = 0x3F800000u;
+constexpr uint32_t D_ACC = 0, D_X = 1;
+constexpr uint32_t D_COEF = 1, D_OPND = 2;
+}  // namespace
+// (file scope: inside kernel_main the anonymous-namespace F32 / BF16 names do not parse as template arguments)
+constexpr uint32_t TC_F32 = static_cast<uint32_t>(DataFormat::Float32);
+constexpr uint32_t TC_BF16 = static_cast<uint32_t>(DataFormat::Float16_b);
+namespace {
+
+// compute_mhc_mix.cpp mode 0, verbatim (SFPU multiplies and adds of the broadcast coefficient tiles and the operands)
+FORCE_INLINE void output_o(uint32_t o) {
+    for (uint32_t i = 0; i < N; ++i) {
+        copy_tile(CB_BCAST, o * N + i, D_COEF);
+        copy_tile(CB_X, i, D_OPND);
+        mul_binary_tile_init();
+        if (i == 0) {
+            mul_binary_tile(D_COEF, D_OPND, D_ACC);
+        } else {
+            mul_binary_tile(D_COEF, D_OPND, D_COEF);
+            add_binary_tile_init();
+            add_binary_tile(D_ACC, D_COEF, D_ACC);
+        }
+    }
+    copy_tile(CB_BCAST, N_COMB + o, D_COEF);
+    copy_tile(CB_Y, 0, D_OPND);
+    mul_binary_tile_init();
+    mul_binary_tile(D_COEF, D_OPND, D_COEF);
+    add_binary_tile_init();
+    add_binary_tile(D_ACC, D_COEF, D_ACC);
+    typecast_tile_init<F32, BF16>();
+    typecast_tile<F32, BF16>(D_ACC);
+}
+
+}  // namespace
+
+void kernel_main() {
+    compute_kernel_hw_startup(CB_X, CB_COL, CB_OUT);
+    const uint32_t core_i = core_index();
+    const uint32_t j = core_i - (core_i / J) * J;
+
+    CircularBuffer cbx(CB_X), cby(CB_Y), cbcol(CB_COL), cbphi(CB_PHI), cbsn(CB_SN), cbo(CB_OUT), cbp(CB_PART),
+        cbb(CB_BCAST);
+    cbphi.wait_front(KC * WT);
+    for (uint32_t r = j; r < RT; r += J) {
+        // the coefficient column tiles broadcast across the columns (exact: bf16 values), as compute_mhc_mix.cpp
+        cbcol.wait_front(N_COEF);
+        unary_bcast_init<BroadcastType::COL>(CB_COL);
+        for (uint32_t k = 0; k < N_COEF; ++k) {
+            tile_regs_acquire();
+            unary_bcast<BroadcastType::COL>(CB_COL, k, D_ACC);
+            tile_regs_commit();
+            tile_regs_wait();
+            cbb.reserve_back(1);
+            pack_tile(D_ACC, CB_BCAST);
+            cbb.push_back(1);
+            tile_regs_release();
+        }
+        unary_bcast_uninit<BroadcastType::COL>(CB_COL);
+        cbcol.pop_front(N_COEF);
+        cbb.wait_front(N_COEF);
+        copy_init(CB_X);
+        cbsn.reserve_back(KC);
+        for (uint32_t cl = 0; cl < CC; ++cl) {
+            cbx.wait_front(N);
+            cby.wait_front(1);
+            for (uint32_t o = 0; o < N; ++o) {
+                tile_regs_acquire();
+                output_o(o);
+                tile_regs_commit();
+                tile_regs_wait();
+                cbo.reserve_back(1);
+                pack_tile(D_ACC, CB_OUT);
+                cbo.push_back(1);
+                pack_tile<true>(D_ACC, CB_SN, o * CC + cl);
+                tile_regs_release();
+            }
+            cbx.pop_front(N);
+            cby.pop_front(1);
+        }
+        cbsn.push_back(KC);
+        cbb.pop_front(N_COEF);
+
+        // statistics of the unit's new tiles (compute_mhc_stats.cpp)
+        cbsn.wait_front(KC);
+        cbp.reserve_back(1 + WT);
+        pack_reconfig_data_format(CB_OUT, CB_PART);
+        tile_regs_acquire();
+        for (uint32_t k = 0; k < KC; ++k) {
+            copy_init(CB_SN);
+            copy_tile(CB_SN, k, D_X);
+            if (k == 0) {
+                mul_binary_tile_init();
+                mul_binary_tile(D_X, D_X, D_ACC);
+            } else {
+                addcmul_tile_init();
+                addcmul_tile<DataFormat::Float32>(D_ACC, D_X, D_X, D_ACC, ONE);
+            }
+        }
+        tile_regs_commit();
+        tile_regs_wait();
+        pack_tile<true>(D_ACC, CB_PART, 0);
+        tile_regs_release();
+        reconfig_data_format_srca(CB_SN, CB_PHI);
+        tile_regs_acquire();
+        matmul_init(CB_SN, CB_PHI);
+        for (uint32_t k = 0; k < KC; ++k) {
+            for (uint32_t w = 0; w < WT; ++w) {
+                matmul_tiles(CB_SN, CB_PHI, k, k * WT + w, w);
+            }
+        }
+        tile_regs_commit();
+        tile_regs_wait();
+        for (uint32_t w = 0; w < WT; ++w) {
+            pack_tile<true>(w, CB_PART, 1 + w);
+        }
+        tile_regs_release();
+        reconfig_data_format_srca(CB_PHI, CB_X);
+        pack_reconfig_data_format(CB_PART, CB_OUT);
+        cbp.push_back(1 + WT);
+        cbsn.pop_front(KC);
+    }
+    cbphi.pop_front(KC * WT);
+}

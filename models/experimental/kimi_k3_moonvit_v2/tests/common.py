@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import base64
 import copy
 import dataclasses
 import json
@@ -27,7 +28,13 @@ from models.experimental.kimi_k3_moonvit_v2.reference.checkpoint import (
 )
 from models.experimental.kimi_k3_moonvit_v2.reference.kimi_k3_vision import KimiK3VisionModel, load_vision_config
 from models.experimental.kimi_k3_moonvit_v2.tt import host_prep
-from models.experimental.kimi_k3_moonvit_v2.tt.ccl import RING_FABRIC_CONFIG, RING_NUM_LINKS, ParallelFactor, TT_CCL
+from models.experimental.kimi_k3_moonvit_v2.tt.ccl import (
+    RING_FABRIC_CONFIG,
+    RING_NUM_LINKS,
+    ParallelFactor,
+    TT_CCL,
+    ring_fabric_router_config,
+)
 from models.experimental.kimi_k3_moonvit_v2.tt.device_input import sp_mesh_mapper
 from models.experimental.kimi_k3_moonvit_v2.tt.model_config import (
     RING_SIZE,
@@ -174,7 +181,7 @@ def assert_quality_parts(
 # links along the 4-long axis) it is the first row: `mesh_device` in conftest.py opens all 8 chips and
 # hands the test that row. On a Galaxy (8x4) it opens all 32 and does the same.
 LOUDBOX_SHAPE = (2, RING_SIZE)
-RING_FABRIC = {"fabric_config": RING_FABRIC_CONFIG}
+RING_FABRIC = {"fabric_config": RING_FABRIC_CONFIG, "fabric_router_config": ring_fabric_router_config()}
 
 
 def mesh_params(shape: tuple[int, int], sp_axis: int | None, num_links: int, device_params: dict, id: str):
@@ -551,6 +558,17 @@ MEDIA_CONFIG = {
     **json.loads((Path(__file__).parents[1] / "reference" / "config.json").read_text()),
     "media_placeholder_token_id": MEDIA_PAD,
 }
+
+
+def write_synthetic_tokenizer(directory: Path) -> dict:
+    """Write a byte-only tokenizer with one named special token and return the matching service config."""
+    ranks = [f"{base64.b64encode(bytes([i])).decode('ascii')} {i}\n" for i in range(256)]
+    (directory / "tiktoken.model").write_text("".join(ranks))
+    pad = len(ranks)
+    (directory / "tokenizer_config.json").write_text(
+        json.dumps({"added_tokens_decoder": {pad: {"content": "<|media_pad|>"}}})
+    )
+    return {**MEDIA_CONFIG, "media_placeholder_token_id": pad}
 
 
 def random_array(height: int, width: int, seed: int = 0) -> np.ndarray:

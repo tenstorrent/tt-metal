@@ -38,6 +38,9 @@ struct MinimalMatmulParams {
     // Fused SwiGLU: the weight is a tile-pair-interleaved [gate|up] matrix of width 2N.
     // The op emits silu(gate) * up of width N (half the weight width) in a single matmul.
     bool fuse_swiglu = false;
+    // With fuse_swiglu: the clamped SwiGLU of gpt-oss instead of silu(gate) * up:
+    // g = min(gate, 7), u = clamp(up, -7, 7), out = g * sigmoid(1.702 * g) * (u + 1).
+    bool swiglu_oai = false;
 };
 
 struct MinimalMatmulInputs {

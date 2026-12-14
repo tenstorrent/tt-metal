@@ -25,44 +25,28 @@ inline void flush_stores(Ptr p, uint32_t i) {
     (void)p[i];
 }
 
-// a63: with GQA sharing (static unit order, no balancing) the side blocks (chunks side_first .. nqc - 1, each several
-// window blocks of work) are spread over a head's positions instead of ending it on one core: position
-// (2j + 1) nqc / (2 n_side) holds side chunk side_first + j, the other positions the local chunks in order.
-inline uint32_t side_spread_chunk(uint32_t pos, uint32_t nqc, uint32_t side_first) {
-    const uint32_t n_side = nqc - side_first;
-    uint32_t before = 0;
-    for (uint32_t j = 0; j < n_side; ++j) {
-        const uint32_t p = ((2 * j + 1) * nqc) / (2 * n_side);
-        if (p == pos) {
-            return side_first + j;
-        }
-        before += p < pos ? 1u : 0u;
-    }
-    return pos - before;
-}
-
-// a73: GQA sharing with side queries. A kv group holds share * nqc units; side_spread_chunk spread whole side blocks,
-// so the share q heads of a side block (each ~5x a window block's work: every key of the shard) were consecutive units
-// and landed on one core, which then set the op's pace. Here each side unit (side block, q head) gets its own evenly
-// spread position; the other positions hold the window blocks in (block, q head) order. Returns (q chunk, head in
-// group) of position rg.
-struct ShareUnit {
+// GQA with side queries: side blocks attend far more keys than the others, so each (side block, query head) unit
+// takes its own evenly spread position in the group instead of sitting on one core, which would set the pace.
+struct SideSpreadUnit {
+    uint32_t nq;
     uint32_t q_chunk;
-    uint32_t head;
 };
-inline ShareUnit share_side_unit(uint32_t rg, uint32_t nqc, uint32_t side_first, uint32_t share) {
-    const uint32_t n = share * nqc;
-    const uint32_t ns = share * (nqc - side_first);
-    uint32_t before = 0;
+inline SideSpreadUnit gqa_side_spread(uint32_t idx, uint32_t nqc, uint32_t nqh, uint32_t side_first, uint32_t group) {
+    const uint32_t r = idx % (nqh * nqc);
+    const uint32_t n = group * nqc;
+    const uint32_t rg = r % n;
+    const uint32_t head0 = (r / n) * group;
+    const uint32_t ns = group * (nqc - side_first);
+    uint32_t before = 0;  // side positions before rg
     for (uint32_t j = 0; j < ns; ++j) {
         const uint32_t p = ((2 * j + 1) * n) / (2 * ns);
         if (p == rg) {
-            return {side_first + j / share, j % share};
+            return {head0 + j % group, side_first + j / group};
         }
         before += p < rg ? 1u : 0u;
     }
     const uint32_t t = rg - before;
-    return {t / share, t % share};
+    return {head0 + t % group, t / group};
 }
 
 // A unit's cost: its kept blocks holding a real token plus kUnitCost, capped at kMaxUnitCost.

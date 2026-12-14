@@ -67,9 +67,16 @@ _BINARY_BROADCAST_EXPLICIT_FORMATS = [
     InputOutputFormat(DataFormat.Int8, DataFormat.Int32),
     InputOutputFormat(DataFormat.Float32, DataFormat.Float32),
 ]
+# Mixed 16-bit/32-bit pairs that WH/BH sweeps; the Quasar packer writes a 32-bit
+# output from a 32-bit Dest.
+_BINARY_BROADCAST_MIXED_FORMATS = [
+    InputOutputFormat(DataFormat.Float16_b, DataFormat.Float32),
+    InputOutputFormat(DataFormat.Float32, DataFormat.Float16_b),
+]
 BINARY_BROADCAST_FORMATS = (
     input_output_formats(_BINARY_BROADCAST_BASE_FORMATS)
     + _BINARY_BROADCAST_EXPLICIT_FORMATS
+    + _BINARY_BROADCAST_MIXED_FORMATS
     + quasar_mx_smoke(DataFormat.MxFp4, DataFormat.Float16_b)
 )
 BINARY_BROADCAST_PERF_FORMATS = (
@@ -78,6 +85,7 @@ BINARY_BROADCAST_PERF_FORMATS = (
         same=True,
     )
     + _BINARY_BROADCAST_EXPLICIT_FORMATS
+    + _BINARY_BROADCAST_MIXED_FORMATS
     + quasar_mx_smoke(DataFormat.MxFp4, DataFormat.Float16_b)
 )
 

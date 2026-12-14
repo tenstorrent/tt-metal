@@ -18,6 +18,8 @@ from __future__ import annotations
 
 import contextlib
 import importlib
+import importlib.machinery
+import importlib.util
 import os
 import sys
 import types
@@ -26,7 +28,7 @@ import pytest
 import torch
 
 
-def _code_dir() -> str:
+def code_dir() -> str:
     path = os.environ.get("MAGI2_CODE")
     if not path or not os.path.isdir(os.path.join(path, "inference", "model")):
         pytest.fail(f"MAGI2_CODE must point at the MAGI-2 code checkout (got {path!r})")
@@ -67,19 +69,25 @@ def _torch_compile_disabled():
         torch.compile = original
 
 
+class _Py311FstringLoader(importlib.machinery.SourceFileLoader):
+    def get_data(self, path):
+        data = super().get_data(path)
+        return data.replace(b'{cfg.get("type")}', b"{cfg.get('type')}") if path == self.path else data
+
+
 def _load_with_py311_fstrings(name: str, path: str) -> types.ModuleType:
-    with open(path) as f:
-        source = f.read().replace('{cfg.get("type")}', "{cfg.get('type')}")
-    module = types.ModuleType(name)
-    module.__file__ = path
+    loader = _Py311FstringLoader(name, path)
+    module = importlib.util.module_from_spec(importlib.util.spec_from_loader(name, loader))
     sys.modules[name] = module
-    exec(compile(source, path, "exec"), module.__dict__)
+    loader.exec_module(module)
     return module
 
 
 def import_reference(name: str) -> types.ModuleType:
     """`inference.model.<name>` from $MAGI2_CODE, e.g. "turbo_vaed", "sa_audio_vae", "vae2_2"."""
-    code = _code_dir()
+    if not name.isidentifier():
+        raise ValueError(f"not a module name: {name!r}")
+    code = code_dir()
     if code not in sys.path:
         sys.path.insert(0, code)
     _install_magi_compiler_stub()

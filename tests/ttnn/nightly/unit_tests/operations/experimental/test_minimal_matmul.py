@@ -2,12 +2,20 @@
 
 # SPDX-License-Identifier: Apache-2.0
 
+import os
+
 import pytest
 import torch
 import ttnn
 from loguru import logger
 
-from tt_py_test_utils_common.utility_functions import comp_pcc, is_blackhole, skip_with_llk_assert, skip_with_watcher
+from tt_py_test_utils_common.utility_functions import (
+    comp_pcc,
+    is_blackhole,
+    is_wormhole_b0,
+    skip_with_llk_assert,
+    skip_with_watcher,
+)
 from tests.ttnn.utils_for_testing import assert_program_cache_flat
 from models.tt_dit.utils.tensor import prepare_for_fused_swiglu
 
@@ -33,6 +41,25 @@ def assert_quality(torch_output, tt_output):
     }
 
 
+# Fused activations that take parameters: (ttnn activation factory, torch reference). Each changes a
+# large share of a randn matmul output (standard deviation sqrt(K)): hardshrink with lambda = 16 zeroes
+# about 40% of it at K = 1024, so a tile row the activation skips shows up in the PCC.
+FUSED_PARAM_ACTIVATIONS = {
+    "hardshrink": (
+        lambda: ttnn.UnaryWithParam(ttnn.UnaryOpType.HARDSHRINK, 16.0),
+        lambda x: torch.nn.functional.hardshrink(x, lambd=16.0),
+    ),
+    "threshold": (
+        lambda: ttnn.UnaryWithParam(ttnn.UnaryOpType.THRESHOLD, 0.0, -1.0),
+        lambda x: torch.nn.functional.threshold(x, 0.0, -1.0),
+    ),
+    "square": (
+        lambda: ttnn.UnaryWithParam(ttnn.UnaryOpType.SQUARE),
+        torch.square,
+    ),
+}
+
+
 def run_test_linear_impl(
     device,
     torch_input,
@@ -50,6 +77,7 @@ def run_test_linear_impl(
     math_fidelity=ttnn.MathFidelity.HiFi2,
     fp32_acc=True,
     core_grid=None,
+    throttle_level=None,
     dst_full_sync=False,
 ):
     core_grid = core_grid or device.compute_with_storage_grid_size()
@@ -57,6 +85,8 @@ def run_test_linear_impl(
     activation_fn = None
     if activation == "gelu":
         activation_fn = (ttnn.UnaryOpType.GELU, False)
+    elif activation in FUSED_PARAM_ACTIVATIONS:
+        activation_fn = FUSED_PARAM_ACTIVATIONS[activation][0]()
     else:
         assert activation is None, f"Unsupported activation: {activation}"
 
@@ -67,6 +97,8 @@ def run_test_linear_impl(
 
         if activation == "gelu":
             torch_output = torch.nn.functional.gelu(torch_output)
+        elif activation in FUSED_PARAM_ACTIVATIONS:
+            torch_output = FUSED_PARAM_ACTIVATIONS[activation][1](torch_output)
 
     compute_config = ttnn.init_device_compute_kernel_config(
         device.arch(),
@@ -76,6 +108,8 @@ def run_test_linear_impl(
         packer_l1_acc=True,
         dst_full_sync_en=dst_full_sync,
     )
+    if throttle_level is not None:
+        compute_config.throttle_level = throttle_level
 
     matmul_config = ttnn.MinimalMatmulConfig(
         M_block_size=M_block_size,
@@ -519,6 +553,45 @@ def test_linear_core_grid(device, core_grid):
     assert check_result["relative_rmse"] < 0.02
 
 
+# On Wormhole with more than 48 cores and a non-zero throttle level, the compute kernel is built with
+# MM_THROTTLE. These activations' SFPU bodies walk Dest two rows at a time, advancing it through ADDR_MOD_6
+# outside that define and explicitly under it; the fused activation runs after every matmul block.
+@pytest.mark.parametrize("fp32_acc", [True, False], ids=["fp32_acc", "bf16_acc"])
+@pytest.mark.parametrize("activation", list(FUSED_PARAM_ACTIVATIONS))
+def test_linear_throttled_fused_activation(device, activation, fp32_acc):
+    grid = device.compute_with_storage_grid_size()
+    if not is_wormhole_b0() or grid.x * grid.y <= 48:
+        pytest.skip("matmul throttling (MM_THROTTLE) applies only to Wormhole with more than 48 cores")
+    M, K, N = 1024, 1024, 1024
+    # bf16-exact operands and HiFi4 make the device matmul match the torch reference up to accumulation
+    # order, so no output lands on the other side of an activation's cut-off by rounding alone.
+    torch_input = torch.randn((M, K), dtype=torch.float32).bfloat16().float()
+    weight_input = torch.randn((K, N), dtype=torch.float32).bfloat16().float()
+    check_result = run_test_linear_impl(
+        device=device,
+        torch_input=torch_input,
+        weight_input=weight_input,
+        bias_input=None,
+        tt_input=ttnn.from_torch(torch_input, dtype=ttnn.bfloat16, device=device, layout=ttnn.TILE_LAYOUT),
+        tt_weight=ttnn.from_torch(weight_input, dtype=ttnn.bfloat16, device=device, layout=ttnn.TILE_LAYOUT),
+        tt_bias=None,
+        M_block_size=2,
+        K_block_size=2,
+        N_block_size=2,
+        subblock_h=2,
+        subblock_w=2,
+        activation=activation,
+        math_fidelity=ttnn.MathFidelity.HiFi4,
+        fp32_acc=fp32_acc,
+        throttle_level=ttnn.ThrottleLevel(1),
+    )
+    assert check_result["pcc"] > 0.999_500
+    # bf16 Dest rounds the matmul output enough to flip about 0.3% of outputs across hardshrink's jump at
+    # |x| = lambda, which costs ~0.03 relative RMSE with the activation computed exactly.
+    max_relative_rmse = 0.04 if activation == "hardshrink" and not fp32_acc else 0.02
+    assert check_result["relative_rmse"] < max_relative_rmse
+
+
 @pytest.mark.parametrize(
     "M, K, N",
     [(4096, 4096, 4096)],
@@ -702,6 +775,87 @@ def test_linear_swiglu_bf16_dest(device, output_dtype, max_relative_rmse):
     result = assert_quality(golden, ttnn.to_torch(tt_output).float())
     logger.info(f"{output_dtype}: PCC={result['pcc']:.7f}, relative RMSE={result['relative_rmse']:.5f}")
     assert result["relative_rmse"] < max_relative_rmse, f"relative RMSE {result['relative_rmse']:.5f}"
+
+
+def swiglu_oai_golden(gate, up, alpha=1.702, limit=7.0):
+    gate = gate.clamp(max=limit)
+    return gate * torch.sigmoid(alpha * gate) * (up.clamp(min=-limit, max=limit) + 1)
+
+
+# sbw2 takes the in-loop path, sbw3 the epilogue; the 0.6 weight scale puts about half the values past the clamps.
+# CI runs one case of each path.
+SWIGLU_OAI_CASES = [
+    pytest.param(*shape, use_bias, fp32_dest, id=f"{dest_id}-{bias_id}-{shape_id}")
+    for shape_id, shape in {"sbw2": (256, 8, 2, 2), "sbw3": (384, 6, 1, 3)}.items()
+    for bias_id, use_bias in {"no_bias": False, "bias": True}.items()
+    for dest_id, fp32_dest in {"fp32_dest": True, "bf16_dest": False}.items()
+    if os.environ.get("CI") != "true"
+    or (shape_id, use_bias, fp32_dest) in {("sbw2", False, True), ("sbw3", True, False)}
+]
+
+
+@pytest.mark.parametrize("out_N, N_block_size, subblock_h, subblock_w, use_bias, fp32_dest", SWIGLU_OAI_CASES)
+def test_linear_swiglu_oai(device, out_N, N_block_size, subblock_h, subblock_w, use_bias, fp32_dest):
+    if device.arch() == ttnn.device.Arch.QUASAR:
+        pytest.skip("swiglu_oai is not supported on Quasar")
+    torch.manual_seed(0)
+    M, K = 256, 256
+    torch_input = torch.randn((M, K), dtype=torch.float32).bfloat16().float()
+    weight_input = (torch.randn((K, 2 * out_N), dtype=torch.float32) * 0.6).bfloat16().float()
+    bias_input = torch.randn((1, 2 * out_N), dtype=torch.float32).bfloat16().float() if use_bias else None
+
+    with torch.no_grad():
+        full = torch_input @ weight_input
+        if bias_input is not None:
+            full = full + bias_input
+        up, gate = torch.chunk(full, 2, dim=-1)
+        golden = swiglu_oai_golden(gate, up)
+
+    tt_input = ttnn.from_torch(torch_input, dtype=ttnn.bfloat16, device=device, layout=ttnn.TILE_LAYOUT)
+    tt_weight = ttnn.from_torch(
+        prepare_for_fused_swiglu(weight_input, ndev=1), dtype=ttnn.bfloat16, device=device, layout=ttnn.TILE_LAYOUT
+    )
+    tt_bias = None
+    if use_bias:
+        tt_bias = ttnn.from_torch(
+            prepare_for_fused_swiglu(bias_input, ndev=1), dtype=ttnn.bfloat16, device=device, layout=ttnn.TILE_LAYOUT
+        )
+    compute_config = ttnn.init_device_compute_kernel_config(
+        device.arch(),
+        math_fidelity=ttnn.MathFidelity.HiFi4,
+        math_approx_mode=False,
+        fp32_dest_acc_en=fp32_dest,
+        packer_l1_acc=True,
+    )
+    matmul_config = ttnn.MinimalMatmulConfig(
+        M_block_size=8,
+        K_block_size=4,
+        N_block_size=N_block_size,
+        subblock_h=subblock_h,
+        subblock_w=subblock_w,
+        compute_with_storage_grid_size=ttnn.CoreCoord(4, 4),
+    )
+    tt_output = ttnn.experimental.minimal_matmul(
+        tt_input,
+        tt_weight,
+        bias_tensor=tt_bias,
+        compute_kernel_config=compute_config,
+        config=matmul_config,
+        fuse_swiglu=True,
+        swiglu_oai=True,
+    )
+
+    result = assert_quality(golden, ttnn.to_torch(tt_output).float())
+    logger.info(f"bias={use_bias} sbw={subblock_w} fp32_dest={fp32_dest}: {result}")
+    assert result["pcc"] > 0.9999, f"PCC {result['pcc']:.7f}"
+    assert result["relative_rmse"] < (0.01 if fp32_dest else 0.02), f"relative RMSE {result['relative_rmse']:.5f}"
+
+
+def test_linear_swiglu_oai_needs_fuse_swiglu(device, expect_error):
+    tt_input = ttnn.from_torch(torch.randn((32, 64)), dtype=ttnn.bfloat16, device=device, layout=ttnn.TILE_LAYOUT)
+    tt_weight = ttnn.from_torch(torch.randn((64, 64)), dtype=ttnn.bfloat16, device=device, layout=ttnn.TILE_LAYOUT)
+    with expect_error(RuntimeError, "swiglu_oai requires fuse_swiglu"):
+        ttnn.experimental.minimal_matmul(tt_input, tt_weight, swiglu_oai=True)
 
 
 def _cache_hit_config(device, block_size=1, subblock=1, core_grid=None):

@@ -11,6 +11,7 @@
 #include <tt-metalium/discovery/hal.hpp>
 #include "ttnn/tensor/tensor_ops.hpp"
 #include "ttnn/operations/common/hash_without_rows.hpp"
+#include "ttnn/operations/matmul/device/matmul_device_operation_types.hpp"
 
 using namespace tt::constants;
 using namespace tt::tt_metal;
@@ -162,6 +163,9 @@ void MinimalMatmulDeviceOperation::validate_on_program_cache_miss(
     const Tensor* bias_ptr = has_bias ? &tensor_args.bias_tensor.value() : nullptr;
     const auto& config = operation_attributes.config;
 
+    if (operation_attributes.output_dtype.has_value()) {
+        ttnn::operations::matmul::validate_matmul_output_dtype(operation_attributes.output_dtype.value());
+    }
     validate_operands_on_device(tensor_args);
 
     // Layout requirements: all inputs must be TILE layout
@@ -261,13 +265,13 @@ void MinimalMatmulDeviceOperation::validate_on_program_cache_miss(
     // Validate fused SwiGLU constraints. The weight packs gate/up tile-pairs along N, so
     // its width must be an even number of tiles; the matmul output collapses each pair to
     // one tile (silu(gate)*up).
+    TT_FATAL(
+        !operation_attributes.swiglu_oai || operation_attributes.fuse_swiglu,
+        "minimal_matmul swiglu_oai requires fuse_swiglu=True");
     if (operation_attributes.fuse_swiglu) {
-        // a66 (MAGI-2): fuse_swiglu with fused_activation HARDTANH selects MAGI's swiglu7 (gate and up rounded to bf16,
-        // s = min(g, 7) * sigmoid(1.702 * min(g, 7)), out = s * (clamp(u, -7, 7) + 1)); no other activation.
         TT_FATAL(
-            !operation_attributes.fused_activation.has_value() ||
-                operation_attributes.fused_activation->op_type == ttnn::operations::unary::UnaryOpType::HARDTANH,
-            "minimal_matmul cannot combine fuse_swiglu with a unary fused_activation (HARDTANH: MAGI swiglu7)");
+            !operation_attributes.fused_activation.has_value(),
+            "minimal_matmul cannot combine fuse_swiglu with a unary fused_activation");
         TT_FATAL(
             !operation_attributes.fused_ternary_scalar.has_value(),
             "minimal_matmul cannot combine fuse_swiglu with fused ternary (addcmul)");
@@ -464,7 +468,8 @@ std::vector<Tensor> minimal_matmul(
     const std::optional<Tensor>& fused_ternary_input_a,
     const std::optional<Tensor>& fused_ternary_input_b,
     bool fuse_swiglu,
-    const std::optional<Tensor>& optional_input_tensor) {
+    const std::optional<Tensor>& optional_input_tensor,
+    bool swiglu_oai) {
     using OperationType = experimental::prim::MinimalMatmulDeviceOperation;
     const auto arch = input_tensor.device()->arch();
     auto kernel_config_val = init_device_compute_kernel_config(
@@ -486,7 +491,8 @@ std::vector<Tensor> minimal_matmul(
             .compute_kernel_config = kernel_config_val,
             .chunks = chunks,
             .dim = dim,
-            .fuse_swiglu = fuse_swiglu},
+            .fuse_swiglu = fuse_swiglu,
+            .swiglu_oai = swiglu_oai},
         OperationType::tensor_args_t{
             .input_tensor = input_tensor,
             .weight_tensor = weight_tensor,

@@ -21,6 +21,12 @@
 #include "api/dataflow/dfb_binding_token.h"
 #include "experimental/kernel_args.h"
 #include "swiglu_sfpu.hpp"
+#ifdef SWIGLU_OAI
+// gpt-oss's clamped SwiGLU (alpha 1.702, limit 7); runs on the MATH or the PACK thread
+#include "ttnn/cpp/ttnn/operations/experimental/ccl/moe_gpt/device/kernels/swiglu_sfpu.h"
+#define SWIGLU_TILE_INIT() ckernel::llk_math_eltwise_binary_sfpu_swiglu_init()
+#define SWIGLU_TILE(gate, up, out) ckernel::llk_math_eltwise_binary_sfpu_swiglu<DST_ACCUM_MODE>(gate, up, out)
+#endif
 #include "ttnn/operations/common/shared_with_host/runtime_length.hpp"
 
 // Quasar: the packer's destination buffer descriptor (BFD) is baked in by the last PACK init;
@@ -119,10 +125,15 @@ void swiglu_block(
             copy_tile(in_dfb, gate_tile_id, GATE_DST);
             copy_tile(in_dfb, up_tile_id, UP_DST);
 #endif
+#ifdef SWIGLU_OAI
+            MATH((SWIGLU_TILE_INIT()));
+            MATH((SWIGLU_TILE(GATE_DST, UP_DST, GATE_DST)));
+#else
             silu_tile_init();
             silu_tile(GATE_DST);
             mul_binary_tile_init();
             mul_binary_tile(GATE_DST, UP_DST, GATE_DST);
+#endif
             tile_regs_commit();
 
             tile_regs_wait();
@@ -484,23 +495,6 @@ void matmul_blocks_swiglu(
         uint32_t in1_index_offset = 0;
         for (uint32_t N_start = 0; N_start < N_block_tiles; N_start += subblock_w) {
             tile_regs_acquire();
-#ifdef SWIGLU7
-            // a66: the partial sums of K blocks 0..K-2 copied into DST as fp32 (the intermediate unpacks to DST for
-            // swiglu7), then the last K block's products accumulate on them: fp32 throughout, as the packer's L1
-            // accumulation of the unfused matmul (the SrcA add below would round the partials to tf32)
-            if (add_partials) {
-                reconfig_data_format_srca(in1_dfb, interm_dfb);
-                copy_init(interm_dfb);
-                uint32_t dst = 0;
-                for (uint32_t h = 0; h < subblock_h; h++) {
-                    for (uint32_t w = 0; w < subblock_w; w++) {
-                        copy_tile(interm_dfb, (M_start + h) * full_N_block_tiles + N_start + w, dst++);
-                    }
-                }
-                reconfig_data_format_srca(interm_dfb, in1_dfb);
-                matmul_block_init(in0_dfb, in1_dfb, false /*transpose*/, subblock_w, subblock_h, K_block_tiles);
-            }
-#endif
             uint32_t in0_index = in0_index_offset;
             uint32_t in1_index = in1_index_offset;
             for (uint32_t inner_dim = 0; inner_dim < K_block_tiles; inner_dim++) {
@@ -517,11 +511,7 @@ void matmul_blocks_swiglu(
                 in0_index++;
                 in1_index += full_N_block_tiles;
             }
-#ifdef SWIGLU7
-            if (false) {
-#else
             if (add_partials) {
-#endif
                 // DST -> SrcB, partial-sum tile -> SrcA
                 reconfig_data_format_srca(in1_dfb, interm_dfb);
                 add_reuse_dest_init<EltwiseBinaryReuseDestType::DEST_TO_SRCB>(interm_dfb);
@@ -549,7 +539,11 @@ void matmul_blocks_swiglu(
             for (uint32_t h = 0; h < subblock_h; h++) {
                 for (uint32_t w = 0; w < subblock_w; w += 2) {
                     const uint32_t gate = h * subblock_w + w;
+#ifdef SWIGLU_OAI
+                    PACK((SWIGLU_TILE(gate, gate + 1, gate)));
+#else
                     PACK((minimal_matmul_swiglu_tile<block_float_output>(gate, gate + 1, gate)));
+#endif
                 }
             }
             PACK(TTI_STALLWAIT(p_stall::STALL_PACK, p_stall::WAIT_SFPU));
@@ -622,7 +616,12 @@ void kernel_main() {
     static_assert(!swiglu_in_k_loop, "fused SwiGLU (matmul_blocks_swiglu) is not ported to Quasar");
 #endif
     if constexpr (swiglu_in_k_loop) {
-        PACK((minimal_matmul_swiglu_tile_init()));  // once: nothing else on the pack thread reprograms the SFPU
+        // once: nothing else on the pack thread reprograms the SFPU
+#ifdef SWIGLU_OAI
+        PACK((SWIGLU_TILE_INIT()));
+#else
+        PACK((minimal_matmul_swiglu_tile_init()));
+#endif
     }
 
     constexpr uint32_t in0_block_num_tiles = M_block_tiles * K_block_tiles;

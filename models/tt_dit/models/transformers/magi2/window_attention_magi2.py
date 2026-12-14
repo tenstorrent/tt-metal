@@ -1,0 +1,341 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent AI ULC
+
+# SPDX-License-Identifier: Apache-2.0
+
+"""The MAGI-2 refiner's 3D block-window attention on `ttnn.transformer.sparse_ring_sdpa`.
+
+`RefinerWindowLayout` places the refiner's tokens on device rows: one 128-token block per 8x4x4 window, the text
+(tail) tokens in their own blocks, every shard padded with empty blocks. It builds the static block mask (a window
+block keeps the windows within the radius and the text blocks) and the per-block token counts for ragged windows.
+
+The text queries attend every key. They run as the op's side queries: every device computes them over its own
+shard's keys, and the partials are merged with their stored (max, sum) (`rf_kernels.side_merge`), instead of one
+device computing them over all keys.
+"""
+
+from __future__ import annotations
+
+import math
+import weakref
+from dataclasses import dataclass
+
+import torch
+
+import ttnn
+
+from .layers_magi2 import all_gather
+from .reference_magi2 import RefinerWindowGeometry
+from .rf_kernels import side_merge
+
+TILE = 32
+BLOCK = 128  # tokens per sparse block (the op's block_size and Q chunk): one 8x4x4 window
+BAND = 2  # window rows per band of the window order
+
+
+def _replicated(x: torch.Tensor, device, dtype) -> ttnn.Tensor:
+    return ttnn.from_torch(x, dtype=dtype, layout=ttnn.ROW_MAJOR_LAYOUT, device=device,
+                           memory_config=ttnn.DRAM_MEMORY_CONFIG, mesh_mapper=ttnn.ReplicateTensorToMesh(device))  # fmt: skip
+
+
+@dataclass
+class WindowRouting:
+    """A layout's device tensors: the block mask and counts, and the text blocks' page table."""
+
+    block_mask: ttnn.Tensor
+    block_counts: ttnn.Tensor
+    logical_n: int
+    side_local: list[int]  # local block of each text block, in text order, on shard `side_shard`
+    side_shard: int
+    side_fill: tuple | None = None  # (page table, mesh coordinates) of _write_side_rows, made on first use
+
+
+class RefinerWindowLayout:
+    """Device rows and block mask of one refiner sequence.
+
+    Global blocks: one per window, then the text blocks; shard s holds blocks s * bps ... (s + 1) * bps - 1 as rows
+    s * rows_per_shard + b * BLOCK + i (real tokens first in each block, then padding). The order of the blocks is a
+    reordering of rows (the attention is the same):
+    - windows in bands of BAND window rows, column-major inside a band: the op deals each core consecutive Q blocks
+      and streams the union of the K/V pieces they keep, which is smaller for a compact patch than for a raster run;
+    - window rows swapped between shards so each shard has about the same attention work (the shards at the ends of
+      the T axis have fewer neighbours);
+    - the text blocks spread over their shard at the same local block in each of its `parts` (the row-split layout's
+      TP quarters), so every device holds its text rows at the same local rows (`tail_local`)."""
+
+    def __init__(self, geometry: RefinerWindowGeometry, sp: int, parts: int):
+        self.geometry, self.sp = geometry, sp
+        g = geometry
+        B = BLOCK
+        assert int(g.block_len.max()) <= B, "one block per window"
+        n_tail_blocks = math.ceil(g.n_tail / B)
+        assert n_tail_blocks > 0, "the refiner sequence has text tokens"
+        n_blocks = g.n_windows + n_tail_blocks
+        # a multiple of 8 blocks per shard: whole blocks per TP part
+        self.bps = 8 * math.ceil(math.ceil(n_blocks / sp) / 8)
+        assert self.bps % parts == 0, (self.bps, parts)
+        self.rows_per_shard = self.bps * B
+        self.nb_pad = TILE * math.ceil(self.bps / TILE)
+        self.padded_len = sp * self.rows_per_shard
+
+        nt, nh, nw = g.grid
+        worder = torch.arange(g.n_windows)
+        t, h, w = worder // (nh * nw), (worder // nw) % nh, worder % nw
+        nbands = math.ceil(nh / BAND)
+        worder = worder[torch.argsort(((t * nbands + h // BAND) * nw + w) * BAND + h % BAND)]
+        start = torch.zeros(sp * self.bps, dtype=torch.int64)
+        count = torch.zeros(sp * self.bps, dtype=torch.int64)
+        window_of_block = torch.full((sp * self.bps,), -1, dtype=torch.int64)
+        start[: g.n_windows] = g.block_start[worder]
+        count[: g.n_windows] = g.block_len[worder]
+        window_of_block[: g.n_windows] = worder
+        tail0 = g.n_windows
+        for j in range(n_tail_blocks):
+            start[tail0 + j] = g.n_video + j * B
+            count[tail0 + j] = min(B, g.n_tail - j * B)
+
+        # text block i to part i % parts, at the same local offset in every part
+        s_last = tail0 // self.bps
+        lo, hi = s_last * self.bps, (s_last + 1) * self.bps
+        k, m = n_tail_blocks, self.bps // parts
+        slots = math.ceil(k / parts)
+        assert tail0 + k <= hi and slots <= m, "the text blocks fit in one shard"
+        local = [(2 * j + 1) * m // (2 * slots) for j in range(slots)]
+        target = dict(zip((lo + (i % parts) * m + local[i // parts] for i in range(k)), range(tail0, tail0 + k)))
+        others = iter(b for b in range(lo, hi) if b < tail0 or b >= tail0 + k)
+        perm = torch.arange(sp * self.bps)
+        perm[lo:hi] = torch.tensor([target[p] if p in target else next(others) for p in range(lo, hi)])
+        start, count, window_of_block = start[perm], count[perm], window_of_block[perm]
+        self.tail_local = sorted({local[i // parts] for i in range(k)})
+        if sp > 1:
+            self._balance_shards(g, sp, start, count, window_of_block)
+
+        offs = torch.arange(B)
+        token = start[:, None] + offs[None, :]
+        token[offs[None, :] >= count[:, None]] = -1
+        self.token_of_row = token.reshape(-1)  # global row -> refiner token, -1 at padding
+
+        # Window blocks keep the windows within the radius and the text blocks; text blocks are side queries.
+        adj_w = torch.zeros(g.n_windows, g.n_windows, dtype=torch.bool)
+        for wi in range(g.n_windows):
+            adj_w[wi, g.neighbours(wi)] = True
+        real = count > 0
+        is_tail = (window_of_block < 0) & real
+        is_video = window_of_block >= 0
+        vid = torch.nonzero(is_video).squeeze(1)
+        wv = window_of_block[is_video]
+        adj = torch.zeros(sp * self.bps, sp * self.bps, dtype=torch.bool)
+        adj[vid[:, None], vid[None, :]] = adj_w[wv[:, None], wv[None, :]]
+        adj[:, is_tail] = True
+        adj &= real[:, None] & real[None, :]
+        tail_blocks = torch.nonzero(is_tail).squeeze(1)
+        tail_blocks = tail_blocks[torch.argsort(start[tail_blocks])]  # text order
+        self.side_shard = int(tail_blocks[0]) // self.bps
+        self.side_local = [int(b) % self.bps for b in tail_blocks]
+        n_side = len(self.side_local)
+
+        # Mask columns s * nb_pad + b; per shard the bps local rows (padded to nb_pad), then one row per side block
+        # holding that shard's real blocks.
+        col_of_block = (torch.arange(sp * self.bps) // self.bps) * self.nb_pad + torch.arange(sp * self.bps) % self.bps
+        mask = torch.zeros(sp * self.bps, sp * self.nb_pad, dtype=torch.int32)
+        mask[:, col_of_block] = adj.to(torch.int32)
+        rows = max(self.nb_pad, TILE * math.ceil((self.bps + n_side) / TILE))
+        self.mask = torch.zeros(sp, 1, rows, sp * self.nb_pad, dtype=torch.int32)
+        self.mask[:, 0, : self.bps] = mask.view(sp, self.bps, sp * self.nb_pad)
+        for s in range(sp):
+            own = torch.zeros(sp * self.nb_pad, dtype=torch.int32)
+            blocks = torch.arange(s * self.bps, (s + 1) * self.bps)
+            own[col_of_block[blocks]] = real[blocks].to(torch.int32)
+            self.mask[s, 0, self.bps : self.bps + n_side] = own
+        self.counts = torch.zeros(1, 1, 1, sp * self.nb_pad, dtype=torch.int32)
+        self.counts[0, 0, 0, col_of_block] = count.to(torch.int32)
+
+    def _balance_shards(self, g, sp: int, start, count, window_of_block) -> None:
+        """Swap runs of one band of windows (consecutive video blocks) between the busiest and the lightest shard
+        while that lowers the larger of the two (a window's work: its neighbour count). In place."""
+        bps = self.bps
+        wwork = torch.tensor([float(len(g.neighbours(w))) for w in range(g.n_windows)])
+        bw = torch.where(window_of_block >= 0, wwork[window_of_block.clamp(min=0)], torch.zeros(1))
+        run = int(g.grid[2]) * BAND
+        n_runs = bps // run
+        moved = torch.zeros(sp, n_runs, dtype=torch.bool)
+
+        def runs_of(s):  # (local run index, work) of the shard's all-video, unmoved runs
+            out = []
+            for r in range(n_runs):
+                a = s * bps + r * run
+                if not moved[s, r] and bool((window_of_block[a : a + run] >= 0).all()):
+                    out.append((r, float(bw[a : a + run].sum())))
+            return out
+
+        for _ in range(sp * n_runs):
+            W = bw.view(sp, bps).sum(1)
+            hi, lo = int(W.argmax()), int(W.argmin())
+            gap = float(W[hi] - W[lo])
+            rh, rl = runs_of(hi), runs_of(lo)
+            if not rh or not rl or gap <= 0:
+                break
+            ah = max(rh, key=lambda t: t[1])
+            al = min(rl, key=lambda t: t[1])
+            delta = ah[1] - al[1]
+            if delta <= 0 or delta >= gap:
+                break
+            a, b = hi * bps + ah[0] * run, lo * bps + al[0] * run
+            for t in (start, count, window_of_block, bw):
+                tmp = t[a : a + run].clone()
+                t[a : a + run] = t[b : b + run]
+                t[b : b + run] = tmp
+            moved[hi, ah[0]] = moved[lo, al[0]] = True
+
+    def to_rows(self, x: torch.Tensor) -> torch.Tensor:
+        """[H, S, D] in refiner token order -> [sp, H, rows_per_shard, D] device rows (zeros at pad rows)."""
+        out = torch.zeros(x.shape[0], self.padded_len, x.shape[-1], dtype=x.dtype)
+        real = self.token_of_row >= 0
+        out[:, real] = x[:, self.token_of_row[real]]
+        return out.view(x.shape[0], self.sp, self.rows_per_shard, -1).permute(1, 0, 2, 3).contiguous()
+
+    def from_rows(self, y: torch.Tensor) -> torch.Tensor:
+        """[sp, H, rows_per_shard, D] -> [H, S, D] in refiner token order."""
+        flat = y.permute(1, 0, 2, 3).reshape(y.shape[1], self.padded_len, -1)
+        out = torch.zeros(flat.shape[0], self.geometry.n_tokens, flat.shape[-1], dtype=flat.dtype)
+        real = self.token_of_row >= 0
+        out[:, self.token_of_row[real]] = flat[:, real]
+        return out
+
+    def upload(self, mesh_device, num_heads: int, sp_axis: int) -> WindowRouting:
+        """The mask for `num_heads` local q heads, sharded over the sequence axis; counts replicated."""
+        dims = [None, None]
+        dims[sp_axis] = 0
+        mask = ttnn.from_torch(self.mask.expand(-1, num_heads, -1, -1).contiguous(), dtype=ttnn.uint32,
+                               layout=ttnn.ROW_MAJOR_LAYOUT, device=mesh_device, memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                               mesh_mapper=ttnn.ShardTensor2dMesh(mesh_device, mesh_shape=tuple(mesh_device.shape),
+                                                                  dims=dims))  # fmt: skip
+        return WindowRouting(mask, _replicated(self.counts, mesh_device, ttnn.uint32), self.padded_len,
+                             list(self.side_local), self.side_shard)  # fmt: skip
+
+
+# Per CCL manager (one per mesh device): the all-gather's K / V output buffers, two pairs used alternately (the
+# manager's ping-pong pair is keyed by shape, so K and V would take the same pair on every call and a call's gather
+# could overwrite the K a lagging device still reads), and the side output buffers. Weakly keyed: a closed device's
+# buffers are never handed to a new one.
+_POOLS: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
+
+
+def _pool(ccl_manager) -> dict:
+    if ccl_manager not in _POOLS:
+        _POOLS[ccl_manager] = {}
+    return _POOLS[ccl_manager]
+
+
+def _gather_buffers(ccl_manager, k: ttnn.Tensor, sp_axis: int) -> tuple[ttnn.Tensor, ttnn.Tensor]:
+    shape = list(k.shape)
+    shape[2] *= tuple(ccl_manager.mesh_device.shape)[sp_axis]
+    pool = _pool(ccl_manager)
+    key = ("gather", tuple(shape), k.dtype)
+    if key not in pool:
+        # allocated with the devices idle: no remote device still writes a previous call's gather into this memory
+        ttnn.synchronize_device(ccl_manager.mesh_device)
+        bufs = [ttnn.allocate_tensor_on_device(ttnn.Shape(shape), k.dtype, ttnn.TILE_LAYOUT, ccl_manager.mesh_device,
+                                               ttnn.DRAM_MEMORY_CONFIG) for _ in range(4)]  # fmt: skip
+        pool[key] = [bufs, 0]
+        ttnn.synchronize_device(ccl_manager.mesh_device)
+    bufs, i = pool[key]
+    pool[key][1] = 1 - i
+    return bufs[2 * i], bufs[2 * i + 1]
+
+
+def _side_out(ccl_manager, heads: int, rows: int, dim: int) -> ttnn.Tensor:
+    """[1, H, rows, D + 64] bf16: the side partial outputs with their (max, sum) tiles inline."""
+    pool = _pool(ccl_manager)
+    key = ("side", heads, rows, dim)
+    if key not in pool:
+        pool[key] = ttnn.allocate_tensor_on_device(ttnn.Shape([1, heads, rows, dim + 2 * TILE]), ttnn.bfloat16,
+                                                   ttnn.TILE_LAYOUT, ccl_manager.mesh_device, ttnn.DRAM_MEMORY_CONFIG)  # fmt: skip
+    return pool[key]
+
+
+def _side_q(q: ttnn.Tensor, routing: WindowRouting, ccl_manager, sp_axis: int) -> ttnn.Tensor:
+    """The text shard's text Q blocks [1, H, n * B, D] on every device (sliced at their local blocks, gathered over
+    the sequence axis, the text shard's part kept)."""
+    H, D = q.shape[1], q.shape[3]
+    ts = len(routing.side_local) * BLOCK
+    parts = [ttnn.slice(q, [0, 0, b * BLOCK, 0], [1, H, (b + 1) * BLOCK, D]) for b in routing.side_local]
+    sq = parts[0] if len(parts) == 1 else ttnn.concat(parts, dim=2)
+    if len(parts) > 1:
+        for t in parts:
+            ttnn.deallocate(t)
+    g = all_gather(ccl_manager, sq, dim=1, mesh_axis=sp_axis)  # [1, sp * H, Ts, D], shard-major
+    ttnn.deallocate(sq)
+    s = routing.side_shard
+    out = ttnn.slice(g, [0, s * H, 0, 0], [1, (s + 1) * H, ts, D])
+    ttnn.deallocate(g)
+    return out
+
+
+def _write_side_rows(out: ttnn.Tensor, merged: ttnn.Tensor, routing: WindowRouting, sp_axis: int) -> None:
+    """The merged text rows (merged [1, H, Ts, D]) into the attention output out [1, H, R, D] at the text blocks, in
+    place, on the text shard's devices: one paged_fill_cache into the [H * R / B, 1, B, D] view of out (block
+    h * R / B + b is block b of head h), source block h * n + j."""
+    H, r, d = out.shape[1], out.shape[2], out.shape[3]
+    n = len(routing.side_local)
+    dev = out.device()
+    if routing.side_fill is None:
+        pt = torch.tensor([[h * (r // BLOCK) + b for h in range(H) for b in routing.side_local]], dtype=torch.int32)
+        shape = tuple(dev.shape)
+        coords = {ttnn.MeshCoordinate(i, c) for i in range(shape[0]) for c in range(shape[1])
+                  if (i, c)[sp_axis] == routing.side_shard}  # fmt: skip
+        routing.side_fill = (_replicated(pt, dev, ttnn.int32), coords)
+    pt, coords = routing.side_fill
+    cache = ttnn.view(out, ttnn.Shape([H * (r // BLOCK), 1, BLOCK, d]))
+    src = ttnn.view(merged, ttnn.Shape([1, 1, H * n * BLOCK, d]))
+    ttnn.experimental.paged_fill_cache(cache, src, pt, batch_idx=0, mesh_coords=coords)
+
+
+def refiner_window_attention(
+    q: ttnn.Tensor,
+    k: ttnn.Tensor,
+    v: ttnn.Tensor,
+    routing: WindowRouting,
+    *,
+    ccl_manager,
+    sp_axis: int,
+    program_config: ttnn.SDPAProgramConfig,
+    compute_kernel_config: ttnn.DeviceComputeKernelConfig,
+    ccl_core_grid_offset: tuple[int, int],
+) -> ttnn.Tensor:
+    """q [1, Hq, rows, D], k / v [1, Hkv, rows, D] (GQA, Hq a multiple of Hkv) in `RefinerWindowLayout` rows ->
+    [1, Hq, rows, D] bf16, the text rows included."""
+    buf_k, buf_v = _gather_buffers(ccl_manager, k, sp_axis)
+    side_q = _side_q(q, routing, ccl_manager, sp_axis)
+    side_out = _side_out(ccl_manager, q.shape[1], side_q.shape[2], q.shape[3])
+    out = ttnn.transformer.sparse_ring_sdpa(
+        q,
+        k,
+        v,
+        routing.block_mask,
+        persistent_output_buffer_k=buf_k,
+        persistent_output_buffer_v=buf_v,
+        logical_n=routing.logical_n,
+        program_config=program_config,
+        compute_kernel_config=compute_kernel_config,
+        dim=2,
+        multi_device_global_semaphore=ccl_manager.get_ag_ping_pong_semaphore(sp_axis),
+        num_links=ccl_manager.num_links,
+        cluster_axis=sp_axis,
+        mesh_device=q.device(),
+        topology=ccl_manager.topology,
+        subdevice_id=ccl_manager.ccl_sub_device_id,
+        ccl_core_grid_offset=ccl_core_grid_offset,
+        use_column_major_ccl=True,
+        block_size=BLOCK,
+        block_counts=routing.block_counts,
+        kv_chains=False,
+        side_q=side_q,
+        side_out=side_out,
+    )
+    ttnn.deallocate(side_q)
+    g = all_gather(ccl_manager, side_out, dim=1, mesh_axis=sp_axis)  # [1, sp * H, Ts, D + 64]
+    merged = side_merge(g, q.shape[1], q.shape[3] ** -0.5)
+    ttnn.deallocate(g)
+    _write_side_rows(out, merged, routing, sp_axis)
+    ttnn.deallocate(merged)
+    return out

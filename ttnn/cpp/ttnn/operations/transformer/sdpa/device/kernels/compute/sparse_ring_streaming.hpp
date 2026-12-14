@@ -303,8 +303,7 @@ static __attribute__((noinline, noclone)) void res_s5_flush(
 // Normalizes one slot from the front of the Float32 output and sum slots into cb_out. Per Q tile row the sum tile is
 // first copied to bf16 in cb_recip_scratch (the matmul cannot unpack Float32 into the 16-bit DEST). Unpacker in the
 // intermediate format and packer in cb_recip_scratch's on entry and exit.
-// a63: with `stats` (a side block), each row first pushes two tiles to cb_side_stats: the slot's stored max (tile
-// max_row0 + row of cb_max_in) and the row sum the output is divided by (column 0 of each), for the writer.
+// With `stats` (a side block), each row first pushes its stored max and its row sum to cb_side_stats for the writer.
 template <
     uint32_t Sq_chunk_t,
     uint32_t vDHt,
@@ -340,7 +339,6 @@ static __attribute__((noinline, noclone)) void res_normalize_slot(
         CircularBuffer(cb_sum_in).pop_front(1);
 
         if (side_on && stats) {
-            // The stored max (the intermediate format, as cb_side_stats and cb_recip_scratch).
             sdpa_maybe_reconfig_data_format<cb_sum_in, cb_max_in, cb_recip_scratch, cb_recip_scratch>();
             copy_init(cb_max_in);
             CircularBuffer(cb_side_stats).reserve_back(2);
@@ -471,11 +469,6 @@ static __attribute__((noinline, noclone)) void sdpa_resident_piece_step_compact(
     const uint32_t n_bias) {
     constexpr uint32_t kDst = compute_kernel_lib::DEST_AUTO_LIMIT;
     constexpr uint32_t kBlockTiles = get_named_compile_time_arg_val("block_tiles");
-    // a73 diagnosis bits (TT_SPARSE_RING_DIAG; timing only): 2 no rescale test, 4 no row max, 8 no row sums.
-    constexpr uint32_t kDiag = get_named_compile_time_arg_val("diag");
-    if constexpr ((kDiag & 16u) != 0) {
-        return;  // 16: no step work at all (the K/V entries are still popped by the caller)
-    }
     // A step covers n_entries (1, or 2 with kStepPieces == 2: pair steps) consecutive K/V entries of the CB. Run
     // columns are step columns: column c is tile c % Sk_chunk_t of entry c / Sk_chunk_t (runs never cross an entry),
     // so K^T tiles are addressed per entry and V rows, whose entries are contiguous rows of vDHt tiles, linearly.
@@ -669,7 +662,7 @@ static __attribute__((noinline, noclone)) void sdpa_resident_piece_step_compact(
         CircularBuffer(cb_max_scratch).reserve_back(stats_cap);
         configure_single_tile_pack(cb_max_scratch);
         uint32_t last_w = 0;
-        for (uint32_t g0 = 0; g0 < ((kDiag & 4u) ? 0u : n_slots); g0 += stat_slots_per_acq) {
+        for (uint32_t g0 = 0; g0 < n_slots; g0 += stat_slots_per_acq) {
             const uint32_t n_g = n_slots - g0 < stat_slots_per_acq ? n_slots - g0 : stat_slots_per_acq;
             tile_regs_acquire();
             bool any_init = false;
@@ -728,7 +721,7 @@ static __attribute__((noinline, noclone)) void sdpa_resident_piece_step_compact(
         //      that word once the pack has landed (it polls the PACK_DONE token itself: a Tensix-side wait would not
         //      order its load) and read_tile_value hands the same word to the math and pack threads, so the three
         //      threads take the same branch. ----
-        if (n_init > 0 && (kDiag & 2u) == 0) {
+        if (n_init > 0) {
             // d = new - stored max of every initialized member, DEST batches of up to kDst tiles, packed to the
             // alpha scratch pages 0..nd-1 (nd <= n_slots * Sq_chunk_t <= stats_cap).
             uint32_t nd = 0;
@@ -780,6 +773,7 @@ static __attribute__((noinline, noclone)) void sdpa_resident_piece_step_compact(
             // bf16 bits compared as a signed 16-bit integer: positive values keep their order and a sign-set word
             // (-0.0 or a tiny negative from rounding: no growth) is negative, so only positive growth above the
             // threshold rescales. (One signed compare: the riscv-tt GCC 15 crashes on the equivalent range check.)
+            // See tenstorrent/tt-metal#67162.
             rescale = static_cast<int16_t>(growth & 0xFFFFu) > static_cast<int16_t>(kLazyThrBits);
         }
 
@@ -953,7 +947,7 @@ static __attribute__((noinline, noclone)) void sdpa_resident_piece_step_compact(
     configure_single_tile_pack(cb_sum_in);
     {
         uint32_t rs_stride = 0;
-        for (uint32_t g0 = 0; g0 < ((kDiag & 8u) ? 0u : n_slots); g0 += stat_slots_per_acq) {
+        for (uint32_t g0 = 0; g0 < n_slots; g0 += stat_slots_per_acq) {
             const uint32_t n_g = n_slots - g0 < stat_slots_per_acq ? n_slots - g0 : stat_slots_per_acq;
             tile_regs_acquire();
             for (uint32_t gg = 0; gg < n_g; ++gg) {
@@ -1123,7 +1117,7 @@ void sdpa_ring_resident(
     constexpr uint32_t kBlockTiles = get_named_compile_time_arg_val("block_tiles");
     constexpr uint32_t kBlocksPerPiece = Sk_chunk_t / kBlockTiles;
     constexpr uint32_t kBW = plan_block_words;
-    // Words of union piece bits per record (a45: was 2, at most 64 pieces per shard).
+    // Words of union piece bits per record (piece k: word k/32, bit k%32).
     constexpr uint32_t kPW = get_named_compile_time_arg_val("plan_piece_words");
     static_assert(Sk_chunk_t % kBlockTiles == 0, "a piece holds whole blocks");
     static_assert(
@@ -1171,11 +1165,11 @@ void sdpa_ring_resident(
     const uint32_t n_res = global_q_end - global_q_start;
     ASSERT(n_res <= resident_slots);
 
-    // Chunk i's plan record: [kBW kept-block words][union lo, hi][do_pooled]. With one plan page per ring iteration
-    // (plan_rec_base != 0) the records are read in place, from L1, for the whole iteration: the page is popped at the
-    // end of this call, and the plan CB holds two pages so the reader fills the next iteration's meanwhile. A stack
-    // copy (kBW + 3 words per slot) would overflow the unpack and pack threads' stack (4 KB shared with their
-    // globals). With a page per chunk (plan_rec_base == 0: a one-shard ring) each record is copied
+    // Chunk i's plan record: [kBW kept-block words][kPW union piece words][do_pooled]. With one plan page per ring
+    // iteration (plan_rec_base != 0) the records are read in place, from L1, for the whole iteration: the page is
+    // popped at the end of this call, and the plan CB holds two pages so the reader fills the next iteration's
+    // meanwhile. A stack copy (kBW + kPW + 1 words per slot) would overflow the unpack and pack threads' stack (4 KB
+    // shared with their globals). With a page per chunk (plan_rec_base == 0: a one-shard ring) each record is copied
     // and its page popped at once.
     constexpr uint32_t kRec = kBW + kPW + 1;
     constexpr bool kPlanInL1 = plan_rec_base != 0;
@@ -1206,29 +1200,26 @@ void sdpa_ring_resident(
         }
     };
     // With load balancing, global_q_start and global_q_end are positions in the core's unit table.
-    // The K/V segment key of resident chunk i: its q head, or (a51, gqa_share > 1: units in (kv head, Q block,
-    // q head) order) its kv head, as the reader groups the streamed pieces.
-    constexpr uint32_t kGqaShare = get_named_compile_time_arg_val("gqa_share");
+    // Must group chunks as the reader groups the streamed pieces: by query head, or with GQA by K/V head.
+    constexpr uint32_t gqa_group = get_named_compile_time_arg_val("gqa_group");
     const auto res_head = [&](uint32_t i) -> uint32_t {
-        if constexpr (kGqaShare > 1) {
-            static_assert(!unit_table_on, "GQA sharing without load balancing");
-            return ((global_q_start + i) / (num_q_chunks * kGqaShare)) % (NH / kGqaShare);
+        if constexpr (gqa_group > 1) {
+            static_assert(!unit_table_on, "GQA runs without load balancing");
+            return ((global_q_start + i) / (num_q_chunks * gqa_group)) % (NH / gqa_group);
         } else if constexpr (unit_table_on) {
             return (sparse_balance::unit_of(unit_table[global_q_start + i]) / num_q_chunks) % NH;
         } else {
             return ((global_q_start + i) / num_q_chunks) % NH;
         }
     };
-    // a63: resident chunk i's Q chunk (side blocks are chunks >= side_first of their head).
     constexpr bool side_on = get_named_compile_time_arg_val("side_on") == 1;
     [[maybe_unused]] constexpr uint32_t side_first = get_named_compile_time_arg_val("side_first");
     [[maybe_unused]] constexpr uint32_t cb_side_stats = get_named_compile_time_arg_val("cb_side_stats");
     [[maybe_unused]] const auto res_qchunk = [&](uint32_t i) -> uint32_t {
-        if constexpr (kGqaShare > 1) {
-            const uint32_t rg = ((global_q_start + i) % (NH * num_q_chunks)) % (kGqaShare * num_q_chunks);
-            // a73: one side unit per spread position (sparse_balance::share_side_unit, as the reader and writer)
-            return side_on ? sparse_balance::share_side_unit(rg, num_q_chunks, side_first, kGqaShare).q_chunk
-                           : rg / kGqaShare;
+        if constexpr (gqa_group > 1) {
+            const uint32_t u = global_q_start + i;
+            return side_on ? sparse_balance::gqa_side_spread(u, num_q_chunks, NH, side_first, gqa_group).q_chunk
+                           : (u % (gqa_group * num_q_chunks)) / gqa_group;
         } else if constexpr (unit_table_on) {
             return sparse_balance::unit_of(unit_table[global_q_start + i]) % num_q_chunks;
         } else {
@@ -1588,7 +1579,7 @@ void sdpa_ring_resident(
                 configure_single_tile_pack(cb_out);
                 zero_block(cb_identity_scale_in, cb_out, out_tiles);
                 if (side) {
-                    // a63: a side block that kept nothing: max 0, sum 0 (no weight in the merge).
+                    // A side block that kept nothing: max 0 and sum 0 (no weight in the merge).
                     pack_reconfig_data_format(cb_side_stats);
                     configure_single_tile_pack(cb_side_stats);
                     zero_block(cb_identity_scale_in, cb_side_stats, 2 * Sq_chunk_t);

@@ -37,6 +37,7 @@ OP = ttnn.transformer.fused_recurrent_gated_delta_rule
 K = V = 128  # head dimensions of every served configuration
 BATCHES = (1, 2, 4, 8)
 TOKENS = (1, 4, 8, 12)  # decode, and speculative verify with 3, 7 and 11 draft tokens
+MAX_TOKENS = 32  # the most tokens one call takes
 P150_CORES = 110  # the compute grid the case matrix is sized for; larger grids re-check at run time
 
 # The sanity job that runs the unit_tests directory has simulator SKUs (roughly 100x slower than silicon, and their
@@ -55,7 +56,7 @@ MAX_ABS_REL = 1e-2
 class Shape:
     num_key_heads: int
     num_value_heads: int
-    supported_today: bool = True  # the current op: rank-3 g only, B * HV <= 110 cores
+    supported_today: bool = True  # the current op: rank-3 g only, B * HV <= 110 cores (one unit per core)
 
 
 # Per-device head counts of served configurations. K = V = 128 throughout.
@@ -160,7 +161,7 @@ def run_op(device, x, *, output_final_state=False, output_per_token_state=False)
 def skip_unless_fits(device, B, HV):
     grid = device.compute_with_storage_grid_size()
     if B * HV > grid.x * grid.y:
-        pytest.skip(f"B*HV = {B * HV} exceeds the {grid.x * grid.y}-core grid: one core per (b, hv) today")
+        pytest.skip(f"B*HV = {B * HV} exceeds the {grid.x * grid.y}-core grid: one unit per core today")
 
 
 def case_id(shape, B, T, with_state):
@@ -232,6 +233,66 @@ def assert_multi_token_equals_chained(device, B, K_draft, shape="qwen27b_tp4"):
     )
     assert torch.equal(o, o_chain), f"o: max |d| {(o - o_chain).abs().max().item():.3e}"
     assert torch.equal(states, states_chain), f"states: max |d| {(states - states_chain).abs().max().item():.3e}"
+
+
+# ---- the geometry: V-slices -------------------------------------------------------------------------------------------
+# The state modes of a call. Each leaves one state tensor to compare: the final state, the per-token states, the
+# caller's pool (in place, with one extra row) or the ring.
+STATE_MODES = ("final", "zero", "per_token", "inplace", "ring")
+Config = ttnn.transformer.FusedRecurrentGdnProgramConfig
+
+
+def run_state_mode(device, x, mode, *, dtype=ttnn.float32, norm=False, program_config=None):
+    """One call of the op in one state mode, on inputs uploaded in dtype. Returns (o, state) as torch tensors; state is
+    the whole tensor the mode leaves."""
+    B, T, HV = x["v"].shape[:3]
+    BH = B * HV
+    args = [
+        ttnn.from_torch(x[n], dtype=dtype, layout=ttnn.TILE_LAYOUT, device=device) for n in ("q", "k", "v", "g", "beta")
+    ]
+    kwargs = dict(use_qk_l2norm_in_kernel=norm, program_config=program_config)
+    gen = torch.Generator().manual_seed(7)
+    if mode == "final":
+        o, state = OP(*args, initial_state=to_device(device, x["initial_state"]), output_final_state=True, **kwargs)
+    elif mode == "zero":
+        o, state = OP(*args, output_final_state=True, **kwargs)
+    elif mode == "per_token":
+        o, state = OP(*args, initial_state=to_device(device, x["initial_state"]), output_per_token_state=True, **kwargs)
+    elif mode == "inplace":
+        extra = 0.05 * torch.randn(1, HV, K, V, generator=gen)
+        pool = to_device(device, torch.cat([x["initial_state"], extra]))
+        o, state = OP(*args, initial_state=pool, inplace_final_state=True, **kwargs)
+        assert state.buffer_address() == pool.buffer_address(), "inplace_final_state returned a copy"
+    elif mode == "ring":
+        # Every block holds a state; head h starts from the block of token row h % T.
+        ring = to_device(device, 0.05 * torch.randn(T * BH, K, V, generator=gen))
+        idx = torch.tensor([(h % T) * BH + h for h in range(BH)], dtype=torch.int32)
+        idx_dev = ttnn.from_torch(idx, dtype=ttnn.int32, layout=ttnn.ROW_MAJOR_LAYOUT, device=device)
+        o, state = OP(*args, initial_state=ring, initial_state_block_idx=idx_dev, output_per_token_state=True, **kwargs)
+        assert state.buffer_address() == ring.buffer_address(), "ring mode returned a copy"
+    else:
+        raise ValueError(mode)
+    return ttnn.to_torch(o).float(), ttnn.to_torch(state)
+
+
+def assert_slices_equal_whole_head(device, shape, B, T, mode, *, dtype=ttnn.float32, norm=False, slices=(2, 4)):
+    """A head split into NV V-slices gives the bits of the whole head (NV 1): o and the state the mode leaves. A slice
+    count whose units do not fit the grid one per core is left out; the case is skipped when none fits."""
+    sh = SHAPES[shape]
+    HV = sh.num_value_heads
+    grid = device.compute_with_storage_grid_size()
+    fitting = [nv for nv in slices if B * HV * nv <= grid.x * grid.y]
+    if not fitting:
+        pytest.skip(f"B*HV*NV = {B * HV * min(slices)} exceeds the {grid.x * grid.y}-core grid: one unit per core")
+    seed = zlib.crc32(f"slices-{shape}-{B}-{T}-{mode}".encode())
+    x = make_inputs(B, T, sh.num_key_heads, HV, K, V, seed=seed, normalize_qk=not norm)
+    o_whole, state_whole = run_state_mode(device, x, mode, dtype=dtype, norm=norm, program_config=Config(num_slices=1))
+    for nv in fitting:
+        o, state = run_state_mode(device, x, mode, dtype=dtype, norm=norm, program_config=Config(num_slices=nv))
+        assert torch.equal(o, o_whole), f"NV {nv}: o differs, max |d| {(o - o_whole).abs().max().item():.3e}"
+        assert torch.equal(
+            state, state_whole
+        ), f"NV {nv}: the state differs, max |d| {(state - state_whole).abs().max().item():.3e}"
 
 
 # ---- compatibility goldens ------------------------------------------------------------------------------------------

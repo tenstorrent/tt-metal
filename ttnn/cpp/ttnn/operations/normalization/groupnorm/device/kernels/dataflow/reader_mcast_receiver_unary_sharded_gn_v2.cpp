@@ -10,40 +10,40 @@
 #include "api/dataflow/noc_semaphore.h"
 #include "api/dataflow/endpoints.h"
 #include "api/core_local_mem.h"
+#include "experimental/kernel_args.h"
 
 // split REDUCE across cores
 void kernel_main() {
-    constexpr uint32_t reduce_receiver_semaphore_id = get_compile_time_arg_val(0);
-    constexpr uint32_t reduce_sender_semaphore_id = get_compile_time_arg_val(1);
+    constexpr uint32_t num_batch_group = get_arg(args::num_batch_group);
 
-    constexpr uint32_t num_batch_group = get_compile_time_arg_val(2);
+    constexpr uint32_t per_core_N = get_arg(args::per_core_N);
+    const uint32_t per_core_N_bytes = get_arg(args::per_core_N_bytes);
+    const uint32_t per_core_N_bytes_with_stride = get_arg(args::per_core_N_bytes_with_stride);
+    constexpr uint32_t per_core_M = get_arg(args::per_core_M);
+    constexpr uint32_t tile_height = get_arg(args::tile_height);
 
-    constexpr uint32_t per_core_N = get_compile_time_arg_val(3);
-    const uint32_t per_core_N_bytes = get_compile_time_arg_val(4);
-    const uint32_t per_core_N_bytes_with_stride = get_compile_time_arg_val(5);
-    constexpr uint32_t per_core_M = get_compile_time_arg_val(6);
-    constexpr uint32_t tile_height = get_compile_time_arg_val(7);
-
-    const uint32_t mcast_sender_noc_x = get_arg_val<uint32_t>(0);
-    const uint32_t mcast_sender_noc_y = get_arg_val<uint32_t>(1);
-
-    constexpr uint32_t dfb_ex_partial_id = tt::CBIndex::c_8;
-    constexpr uint32_t dfb_ex_id = tt::CBIndex::c_9;
-    constexpr uint32_t dfb_ex_global_id = tt::CBIndex::c_15;
-    constexpr uint32_t dfb_in0_id = tt::CBIndex::c_0;
-    constexpr uint32_t dfb_repack_id = tt::CBIndex::c_11;
-    constexpr uint32_t dfb_repack_out_id = tt::CBIndex::c_12;
-    constexpr uint32_t dfb_out0_id = tt::CBIndex::c_16;
+    const uint32_t mcast_sender_noc_x = get_arg(args::mcast_sender_noc_x);
+    const uint32_t mcast_sender_noc_y = get_arg(args::mcast_sender_noc_y);
 
     const Noc noc;
-    Semaphore<> reduce_receiver_sem(reduce_receiver_semaphore_id);
-    Semaphore<> reduce_sender_sem(reduce_sender_semaphore_id);
-    DataflowBuffer dfb_ex_partial(dfb_ex_partial_id);
-    DataflowBuffer dfb_ex_global(dfb_ex_global_id);
-    const DataflowBuffer dfb_in0(dfb_in0_id);
-    DataflowBuffer dfb_repack(dfb_repack_id);
-    DataflowBuffer dfb_repack_out(dfb_repack_out_id);
-    const DataflowBuffer dfb_out0(dfb_out0_id);
+    Semaphore<> reduce_receiver_sem(sem::reduce_receiver);
+    Semaphore<> reduce_sender_sem(sem::reduce_sender);
+    DataflowBuffer dfb_ex_partial(dfb::ex_partial);
+    DataflowBuffer dfb_ex_global(dfb::ex_global);
+    DataflowBuffer dfb_in0(dfb::in0);
+#ifdef READER_REPACK
+    DataflowBuffer dfb_repack(dfb::repack);
+    DataflowBuffer dfb_repack_out(dfb::repack_out);
+#endif
+    DataflowBuffer dfb_out0(dfb::out0);
+
+#if defined(TILIZE_IN) and not defined(READER_REPACK)
+    // The input shard is already in L1. Compute tilizes it without waiting but pops every page, so mark the
+    // whole shard present here to keep in0's counts balanced.
+    constexpr uint16_t in0_pages = per_core_M * per_core_N;
+    dfb_in0.reserve_back(in0_pages);
+    dfb_in0.push_back(in0_pages);
+#endif
 
 #if defined(READER_REPACK) and defined(TILIZE_IN)
     const uint32_t in0_l1_read_addr = dfb_in0.get_read_ptr();
@@ -99,5 +99,15 @@ void kernel_main() {
         noc.async_read_barrier();
         dfb_repack_out.pop_front(per_core_N);
     }
+#endif
+
+#if not(defined(READER_REPACK) and defined(UNTILIZE_OUT)) and \
+    not(not defined(UNTILIZE_OUT) and defined(FUSE_GAMMA) and defined(FUSE_BETA))
+    // out0 is the output shard. Compute pushes the whole block into it and nothing reads it as a stream, so
+    // drain it here once compute is done. Skipped where compute pushes nothing into out0 (repack writes it
+    // directly) and where compute also reads it back (tile output with both gamma and beta).
+    constexpr uint16_t out0_pages = per_core_M * per_core_N;
+    dfb_out0.wait_front(out0_pages);
+    dfb_out0.pop_front(out0_pages);
 #endif
 }

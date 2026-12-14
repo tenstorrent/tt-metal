@@ -33,9 +33,9 @@ struct SDPAProgramConfig {
     // narrowest pack, in tiles, that goes out as one block rather than tile by tile. Unset keeps the architecture
     // default, 8 on Wormhole and 2 on Blackhole.
     std::optional<uint32_t> min_blocked_pack_tiles;
-    // Ring joint SDPA, plain non-causal streaming path only: softmax with one constant offset c instead of the running
-    // row max, exp(scale * q.k - c). The caller guarantees scale * q.k <= c for every score (e.g. from the q / k norm
-    // weights) and passes the attention sink as -exp(sink - c). Unset: the online softmax.
+    // Ring joint SDPA, non-causal, Blackhole: softmax offset by a constant c in [0, 88) instead of the running row
+    // max. The caller guarantees scale * q.k <= c for every score, and that each row's largest scaled score is above
+    // c - 80 (below that, the row's weights underflow to zero).
     std::optional<float> fixed_max;
 };
 

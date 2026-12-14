@@ -78,28 +78,25 @@ struct GlobalQIndex {
  * Used by SDPA reader/writer kernels under global Q scheduling to fetch the right
  * Q/K/V and write outputs for each (batch, head, q_chunk) triple a core is assigned.
  */
-/**
- * a51 (sparse ring SDPA, GQA K/V sharing): idx in (batch, kv head, q_chunk, q head of the group) order, the group of
- * `share` q heads per kv head innermost (no zigzag). share == 1 is the (batch, head, q_chunk) order without remap.
- */
-FORCE_INLINE GlobalQIndex
-decompose_global_q_index_gqa(uint32_t idx, uint32_t num_q_chunks, uint32_t NQH, uint32_t share) {
-    const uint32_t per_b = NQH * num_q_chunks;
-    const uint32_t r = idx % per_b;
-    const uint32_t per_g = share * num_q_chunks;
-    const uint32_t rg = r % per_g;
-    return {
-        /*nb=*/idx / per_b,
-        /*nq=*/(r / per_g) * share + rg % share,
-        /*q_chunk=*/rg / share,
-    };
-}
-
 FORCE_INLINE GlobalQIndex decompose_global_q_index(uint32_t idx, uint32_t num_q_chunks, uint32_t NQH, bool use_zigzag) {
     const uint32_t remapped = remap_q_index(idx, num_q_chunks, use_zigzag);
     return {
         /*nb=*/remapped / (NQH * num_q_chunks),
         /*nq=*/(remapped / num_q_chunks) % NQH,
         /*q_chunk=*/remapped % num_q_chunks,
+    };
+}
+
+// GQA order (batch, K/V head, q_chunk, query head of the group): consecutive indices share K/V. No remap.
+FORCE_INLINE GlobalQIndex
+decompose_global_q_index_gqa(uint32_t idx, uint32_t num_q_chunks, uint32_t NQH, uint32_t group) {
+    const uint32_t per_b = NQH * num_q_chunks;
+    const uint32_t r = idx % per_b;
+    const uint32_t per_g = group * num_q_chunks;
+    const uint32_t rg = r % per_g;
+    return {
+        /*nb=*/idx / per_b,
+        /*nq=*/(r / per_g) * group + rg % group,
+        /*q_chunk=*/rg / group,
     };
 }

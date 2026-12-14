@@ -14,10 +14,8 @@
 #include "autograd/tensor.hpp"
 #include "models/base_transformer.hpp"
 #include "models/common/transformer_common.hpp"
-#include "models/distributed/gpt2.hpp"
 #include "models/distributed/llama.hpp"
 #include "models/distributed/pipeline_parallel_llama.hpp"
-#include "models/gpt2.hpp"
 #include "models/linear_regression.hpp"
 #include "models/llama.hpp"
 #include "models/mlp.hpp"
@@ -103,14 +101,6 @@ void py_module_types(nb::module_& m, nb::module_& m_modules) {
     nb::class_<models::BaseTransformer, ttml::modules::ModuleBase>(m, "BaseTransformer");
 
     {
-        auto py_gpt2_module = m.def_submodule("gpt2");
-        ttml::nanobind::util::export_enum<models::gpt2::PositionalEmbeddingType>(py_gpt2_module);
-        nb::class_<models::gpt2::TransformerConfig::Experimental>(py_gpt2_module, "GPT2TransformerConfigExperimental");
-        nb::class_<models::gpt2::TransformerConfig>(py_gpt2_module, "GPT2TransformerConfig");
-        nb::class_<models::gpt2::Transformer, models::BaseTransformer>(py_gpt2_module, "GPT2Transformer");
-    }
-
-    {
         auto py_linear_regression_module = m.def_submodule("linear_regression");
         nb::class_<ttml::modules::LinearLayer, ttml::modules::ModuleBase>(py_linear_regression_module, "LinearLayer");
     }
@@ -119,10 +109,6 @@ void py_module_types(nb::module_& m, nb::module_& m_modules) {
     m.def_submodule("distributed");
     {
         auto m_distributed = static_cast<nb::module_>(m.attr("distributed"));
-        auto m_distributed_gpt2 = m_distributed.def_submodule("gpt2");
-        nb::class_<ttml::models::distributed::gpt2::DistributedTransformer, models::BaseTransformer>(
-            m_distributed_gpt2, "DistributedGPT2Transformer");
-
         auto m_distributed_llama = m_distributed.def_submodule("llama");
         nb::class_<ttml::models::distributed::llama::DistributedLlama, models::BaseTransformer>(
             m_distributed_llama, "DistributedLlama");
@@ -189,68 +175,6 @@ void py_module(nb::module_& m, nb::module_& m_modules) {
     }
 
     {
-        auto py_gpt2_module = static_cast<nb::module_>(m.attr("gpt2"));
-        py_gpt2_module.def(
-            "create_gpt2_model",
-            [](const models::gpt2::TransformerConfig& config) { return models::gpt2::create(config); },
-            "Create GPT2 model");
-
-        auto py_gpt2_transformer_config_experimental =
-            static_cast<nb::class_<models::gpt2::TransformerConfig::Experimental>>(
-                py_gpt2_module.attr("GPT2TransformerConfigExperimental"));
-        py_gpt2_transformer_config_experimental.def(nb::init<>());
-        py_gpt2_transformer_config_experimental.def_rw(
-            "use_composite_layernorm",
-            &models::gpt2::TransformerConfig::Experimental::use_composite_layernorm,
-            "Use composite layernorm");
-
-        auto py_gpt2_transformer_config =
-            static_cast<nb::class_<models::gpt2::TransformerConfig>>(py_gpt2_module.attr("GPT2TransformerConfig"));
-        py_gpt2_transformer_config.def(nb::init<>());
-        py_gpt2_transformer_config.def_rw("num_heads", &models::gpt2::TransformerConfig::num_heads, "Number of heads");
-        py_gpt2_transformer_config.def_rw(
-            "embedding_dim", &models::gpt2::TransformerConfig::embedding_dim, "Embedding dimensions");
-        py_gpt2_transformer_config.def_rw(
-            "dropout_prob", &models::gpt2::TransformerConfig::dropout_prob, "Dropout probability");
-        py_gpt2_transformer_config.def_rw(
-            "num_blocks", &models::gpt2::TransformerConfig::num_blocks, "Number of blocks");
-        py_gpt2_transformer_config.def_rw(
-            "vocab_size", &models::gpt2::TransformerConfig::vocab_size, "Vocabulary size");
-        py_gpt2_transformer_config.def_rw(
-            "max_sequence_length", &models::gpt2::TransformerConfig::max_sequence_length, "Max sequence length");
-        py_gpt2_transformer_config.def_rw("runner_type", &models::gpt2::TransformerConfig::runner_type, "Runner type");
-        py_gpt2_transformer_config.def_rw(
-            "weight_tying", &models::gpt2::TransformerConfig::weight_tying, "Weight tying");
-        py_gpt2_transformer_config.def_rw(
-            "positional_embedding_type",
-            &models::gpt2::TransformerConfig::positional_embedding_type,
-            "Positional embedding type");
-        py_gpt2_transformer_config.def_rw(
-            "experimental", &models::gpt2::TransformerConfig::experimental, "Experimental config options");
-
-        auto py_gpt2 = static_cast<nb::class_<models::gpt2::Transformer, models::BaseTransformer>>(
-            py_gpt2_module.attr("GPT2Transformer"));
-        py_gpt2.def(nb::init<const models::gpt2::TransformerConfig&>());
-
-        // Explicit __call__ binding: GPT-2 overrides operator()(TensorPtr, optional<TensorPtr>)
-        // which does not match the two-arg (TensorPtr, TensorPtr) binding on ModuleBase.
-        py_gpt2.def(
-            "__call__",
-            [](models::gpt2::Transformer& self,
-               const ttml::autograd::TensorPtr& tensor,
-               const ttml::autograd::TensorPtr& mask) {
-                std::optional<ttml::autograd::TensorPtr> mask_opt;
-                if (mask) {
-                    mask_opt = mask;
-                }
-                return self(tensor, mask_opt);
-            },
-            nb::arg("tensor"),
-            nb::arg("mask").none(),
-            "Model forward pass. With mask=None the fused SDPA applies the causal mask itself.");
-    }
-
-    {
         auto py_linear_regression_module = static_cast<nb::module_>(m.attr("linear_regression"));
         py_linear_regression_module.def(
             "create_linear_regression_model", &models::linear_regression::create, "Create linear regression model");
@@ -259,35 +183,14 @@ void py_module(nb::module_& m, nb::module_& m_modules) {
     {
         // Distributed creators
         auto py_distributed = static_cast<nb::module_>(m.attr("distributed"));
-        auto py_distributed_gpt2 = py_distributed.def_submodule("gpt2");
-        py_distributed_gpt2.def(
-            "create_gpt2_model",
-            [](const models::gpt2::TransformerConfig& config) {
-                return ttml::models::distributed::gpt2::create(config);
-            },
-            "Create GPT2 model");
-
-        // Explicit __call__ bindings, as for GPT-2 above: the distributed models only override
-        // operator()(TensorPtr, optional<TensorPtr>), so ModuleBase's (TensorPtr, TensorPtr) binding would reach
-        // its "Not implemented" default.
-        auto py_distributed_gpt2_model =
-            static_cast<nb::class_<ttml::models::distributed::gpt2::DistributedTransformer, models::BaseTransformer>>(
-                py_distributed_gpt2.attr("DistributedGPT2Transformer"));
-        py_distributed_gpt2_model.def(
-            "__call__",
-            [](ttml::models::distributed::gpt2::DistributedTransformer& self,
-               const ttml::autograd::TensorPtr& tensor,
-               const std::optional<ttml::autograd::TensorPtr>& mask) { return self(tensor, mask); },
-            nb::arg("tensor"),
-            nb::arg("mask").none(),
-            "Model forward pass. With mask=None the fused SDPA applies the causal mask itself.");
-
         auto py_distributed_llama = py_distributed.def_submodule("llama");
         py_distributed_llama.def(
             "create_llama_model",
             [](const models::llama::LlamaConfig& config) { return ttml::models::distributed::llama::create(config); },
             "Create Llama model");
 
+        // Explicit __call__ binding: the distributed model only overrides operator()(TensorPtr, optional<TensorPtr>),
+        // so ModuleBase's (TensorPtr, TensorPtr) binding would reach its "Not implemented" default.
         auto py_distributed_llama_model =
             static_cast<nb::class_<ttml::models::distributed::llama::DistributedLlama, models::BaseTransformer>>(
                 py_distributed_llama.attr("DistributedLlama"));

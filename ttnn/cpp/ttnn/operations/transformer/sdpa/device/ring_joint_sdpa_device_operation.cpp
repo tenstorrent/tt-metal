@@ -602,8 +602,7 @@ void RingJointSDPADeviceOperation::validate_on_program_cache_miss(
 
     if (tensor_args.attention_sink.has_value()) {
         const auto& attention_sink = tensor_args.attention_sink.value();
-        // The sink enters once, at the final normalization, so it does not depend on the mask (MAGI-2 uses it
-        // with full non-causal attention).
+        // The sink enters once, in the final normalization, so it does not depend on the mask.
         TT_FATAL(!args.is_cross, "RingJointSDPA attention_sink is not supported for cross attention");
         TT_FATAL(!has_joint_tensors, "RingJointSDPA attention_sink does not support joint attention tensors");
         TT_FATAL(!has_latent_v, "RingJointSDPA attention_sink does not support latent-V / Ring-MLA attention");
@@ -667,21 +666,29 @@ void RingJointSDPADeviceOperation::validate_on_program_cache_miss(
             args.ccl_core_grid_offset.y >= args.program_config.value().compute_with_storage_grid_size.y,
             "SDPA coregrid overlaps with AllGather coregrid (row-major)");
     }
-    // program_config.sub_core_grids: extra SDPA worker cores past the rectangle. They must miss the all-gather's
-    // cores: 2 per link (one per ring direction) from ccl_core_grid_offset along the allocation order.
-    if (const auto& extra = args.program_config->sub_core_grids; extra.has_value()) {
+    if (const auto& sub_core_grids = args.program_config->sub_core_grids; sub_core_grids.has_value()) {
         const CoreCoord grid = args.program_config->compute_with_storage_grid_size;
-        const uint32_t ccl_cores = 2 * args.all_gather_operation_attributes.num_links;
-        const bool col_major = strategy == ttnn::ccl::CoreAllocationStrategy::COL_MAJOR;
-        for (const auto& c : tt::tt_metal::corerange_to_cores(*extra, std::nullopt, true)) {
+        const CoreCoord device_grid = input_tensor_q.device()->compute_with_storage_grid_size();
+        TT_FATAL(
+            sub_core_grids->contains(CoreRange({0, 0}, {grid.x - 1, grid.y - 1})),
+            "program_config.sub_core_grids must contain the compute_with_storage_grid_size rectangle {}",
+            grid);
+        // The all-gather's cores: one per link and ring direction, as its program factory allocates them.
+        const auto& ag = args.all_gather_operation_attributes;
+        const CoreRangeSet ccl_workers = std::get<0>(ttnn::ccl::choose_worker_cores(
+            ag.num_links,
+            2,
+            input_tensor_q.device(),
+            ag.sub_device_id,
+            args.ccl_core_grid_offset,
+            std::nullopt,
+            strategy));
+        for (const auto& c : tt::tt_metal::corerange_to_cores(*sub_core_grids, std::nullopt, true)) {
             if (c.x < grid.x && c.y < grid.y) {
-                continue;  // inside the rectangle: ignored
+                continue;
             }
-            const bool in_ccl = col_major ? (c.x == args.ccl_core_grid_offset.x && c.y >= args.ccl_core_grid_offset.y &&
-                                             c.y < args.ccl_core_grid_offset.y + ccl_cores)
-                                          : (c.y == args.ccl_core_grid_offset.y && c.x >= args.ccl_core_grid_offset.x &&
-                                             c.x < args.ccl_core_grid_offset.x + ccl_cores);
-            TT_FATAL(!in_ccl, "Extra SDPA worker core ({}, {}) overlaps the all-gather's cores", c.x, c.y);
+            TT_FATAL(c.x < device_grid.x && c.y < device_grid.y, "SDPA worker core {} is not on the device", c);
+            TT_FATAL(!ccl_workers.contains(c), "SDPA worker core {} overlaps the all-gather's cores", c);
         }
     }
 
@@ -706,20 +713,16 @@ void RingJointSDPADeviceOperation::validate_on_program_cache_miss(
 
     const auto dtype = input_tensor_q.dtype();
     if ((!args.is_causal && !is_chunked) || args.is_cross) {
-        // bf16 Q with bf8 K / V (and gathered buffers) is allowed: each input CB has its own data format (as on the
-        // causal path). Joint tensors still must match Q.
-        const bool mixed_kv8 = dtype == DataType::BFLOAT16 && !has_joint_tensors &&
-                               gathered_input_tensor_k.dtype() == DataType::BFLOAT8_B;
-        for (const auto& tensor : sdpa_input_tensors) {
-            if (mixed_kv8 && &tensor != &sdpa_input_tensors.front()) {
-                TT_FATAL(tensor.dtype() == DataType::BFLOAT8_B, "With bf8 K, K / V tensors must all be bf8");
-                continue;
-            }
+        // Each input CB has its own data format, so bf16 Q with bf8 K / V works here as on the causal path.
+        const bool bf8_kv = !args.is_cross && !has_joint_tensors && dtype == DataType::BFLOAT16 &&
+                            gathered_input_tensor_k.dtype() == DataType::BFLOAT8_B;
+        for (size_t i = 0; i < sdpa_input_tensors.size(); ++i) {
+            const DataType expected = (i > 0 && bf8_kv) ? DataType::BFLOAT8_B : dtype;
             TT_FATAL(
-                tensor.dtype() == dtype,
-                "All tensors must have the same dtype. Expected {}, got {}",
-                dtype,
-                tensor.dtype());
+                sdpa_input_tensors[i].dtype() == expected,
+                "All tensors must have the same dtype (or bf16 Q with bf8 K / V). Expected {}, got {}",
+                expected,
+                sdpa_input_tensors[i].dtype());
         }
     }
 

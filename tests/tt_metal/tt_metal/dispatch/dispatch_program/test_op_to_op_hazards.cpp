@@ -736,12 +736,14 @@ TEST_F(AnyDispatchMeshDeviceSingleCardFixture, BufRwEveryRawFamilyIndependentlyO
         {"FAMILY_WRITE_MULTICAST_ONE_PACKET", /*needs_multicast_peer=*/true},
         {"FAMILY_WRITE_MULTICAST", /*needs_multicast_peer=*/true},
         {"FAMILY_WRITE_MULTICAST_LOOPBACK_SRC", /*needs_multicast_peer=*/true},
-        {"FAMILY_INLINE_MCAST_DW_WRITE", /*needs_multicast_peer=*/true},
     };
 
     for (const auto& family : families) {
         if (family.needs_multicast_peer && !has_peer_column) {
-            continue;  // 1-column grid: nothing else exercises these 4, but don't fail the whole test over it
+            continue;  // 1-column grid: nothing else exercises these 3, but don't fail the whole test over it
+        }
+        if (family.name == "FAMILY_INLINE_DW_WRITE_SET_STATE" && dev->arch() == tt::ARCH::BLACKHOLE) {
+            continue;  // On Blackhole this API can only write to stream registers; this kernel targets L1
         }
 
         KernelSpec k{

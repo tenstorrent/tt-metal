@@ -158,6 +158,15 @@ autograd::TensorPtr rope(
     auto input_logical_shape = input->get_value().logical_shape();
     auto seq_len = input_logical_shape[2];
     auto head_dim = input_logical_shape[3];
+    if (token_position == 0U && autograd::ctx().is_parallelism_context_initialized() &&
+        autograd::ctx().get_parallelism_context().is_cp_enabled()) {
+        TT_FATAL(
+            seq_len == params.sequence_length,
+            "Under context parallelism the RoPE tables hold the CP positions of the full sequence, so the local "
+            "sequence ({}) must equal their length ({}): train at max_sequence_length",
+            seq_len,
+            params.sequence_length);
+    }
 
     // Slice cos/sin caches to the specific position if provided (for decode mode)
     ttnn::Tensor cos_cache_to_use = params.cos_cache;
@@ -274,12 +283,15 @@ autograd::TensorPtr rope(
     return rope_impl(input, rows.cos, rows.sin, rows.neg_sin, params.trans_mat);
 }
 
-std::pair<ttnn::Tensor, ttnn::Tensor> gen_freqs(
+namespace {
+
+std::pair<ttnn::Tensor, ttnn::Tensor> gen_freqs_at(
     uint32_t head_dim,
-    uint32_t sequence_length,
+    const xt::xarray<uint32_t>& positions,
     float theta,
     const RopeScalingParams& p,
     const ttnn::distributed::TensorToMesh* mesh_mapper) {
+    const auto sequence_length = static_cast<uint32_t>(positions.size());
     // pair indices: 0,0,1,1,2,2,... size=head_dim
     xt::xarray<uint32_t> pair_idx_u = xt::arange<uint32_t>(head_dim) / 2u;  // integer divide
     xt::xarray<float> pair_idx = xt::cast<float>(pair_idx_u);
@@ -296,8 +308,7 @@ std::pair<ttnn::Tensor, ttnn::Tensor> gen_freqs(
     }
 
     // positions column vector [L,1]
-    // positions column vector [L,1]
-    xt::xarray<float> pos = xt::arange<float>(static_cast<float>(sequence_length));
+    xt::xarray<float> pos = xt::cast<float>(positions);
     pos.reshape({sequence_length, 1u});  // member reshape
 
     // θ = pos * inv_freq  -> broadcast to [L,D]
@@ -318,6 +329,17 @@ std::pair<ttnn::Tensor, ttnn::Tensor> gen_freqs(
     return {
         core::from_xtensor(sin_freqs, device, ttnn::Layout::TILE, mesh_mapper),
         core::from_xtensor(cos_freqs, device, ttnn::Layout::TILE, mesh_mapper)};
+}
+
+}  // namespace
+
+std::pair<ttnn::Tensor, ttnn::Tensor> gen_freqs(
+    uint32_t head_dim,
+    uint32_t sequence_length,
+    float theta,
+    const RopeScalingParams& p,
+    const ttnn::distributed::TensorToMesh* mesh_mapper) {
+    return gen_freqs_at(head_dim, xt::arange<uint32_t>(sequence_length), theta, p, mesh_mapper);
 }
 
 ttnn::Tensor gen_trans_mat() {
@@ -349,6 +371,7 @@ RotaryEmbeddingParams build_rope_params(
     // If ParallelismContext is initialized and CP is enabled, shard freqs across the CP axis.
     std::shared_ptr<ttnn::distributed::TensorToMesh> mapper;
     uint32_t local_seq_len = sequence_length;
+    xt::xarray<uint32_t> positions = xt::arange<uint32_t>(sequence_length);
 
     if (autograd::ctx().is_parallelism_context_initialized()) {
         auto& pctx = autograd::ctx().get_parallelism_context();
@@ -365,10 +388,11 @@ RotaryEmbeddingParams build_rope_params(
 
             auto* device = &autograd::ctx().get_device();
             mapper = ttnn::distributed::shard_tensor_to_mesh_mapper(*device, /*dim=*/2, cp_axis.value());
+            positions = xt::adapt(pctx.cp_token_order(sequence_length));
         }
     }
 
-    auto [sin_freqs, cos_freqs] = gen_freqs(head_dim, sequence_length, theta, scaling_params, mapper.get());
+    auto [sin_freqs, cos_freqs] = gen_freqs_at(head_dim, positions, theta, scaling_params, mapper.get());
     auto trans_mat = gen_trans_mat();
     auto to_table = [local_seq_len, head_dim](const ttnn::Tensor& freqs) {
         return ttnn::to_layout(ttnn::reshape(freqs, ttnn::Shape{local_seq_len, head_dim}), ttnn::Layout::ROW_MAJOR);
@@ -385,6 +409,7 @@ RotaryEmbeddingParams build_rope_params(
 
         .sequence_length = local_seq_len,
         .head_dim = head_dim,
+        .theta = theta,
 
         .rope_scaling_params = scaling_params,
     };

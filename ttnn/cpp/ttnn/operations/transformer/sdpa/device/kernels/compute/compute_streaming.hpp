@@ -47,21 +47,6 @@ constexpr uint32_t MIN_BLOCKED_PACK_TILES = 8;
 #endif
 ALWI bool should_use_blocked_pack_width(uint32_t pack_width) { return pack_width >= MIN_BLOCKED_PACK_TILES; }
 
-// Diagnostics (ring joint only, host env TT_SDPA_RING_ABLATE / TT_SDPA_RING_ZONES): drop one phase of the K step to
-// time it (outputs are wrong), or record the device-profiler zones. 0 / unset: the kernel as before.
-//   1 QK matmul  2 PV matmul  4 max reduce (+8)  8 no reduce trigger  16 sub max  32 exp  64 row-sum pack
-#ifndef SDPA_RING_ABLATE
-#define SDPA_RING_ABLATE 0
-#endif
-constexpr uint32_t kSdpaAblate = SDPA_RING_ABLATE;
-#ifdef SDPA_RING_ZONES
-constexpr bool kSdpaRingZones = SDPA_RING_ZONES == 1;      // all zones of the K step
-constexpr bool kSdpaRingCoarseZones = SDPA_RING_ZONES >= 1;  // K step, its two phases
-#else
-constexpr bool kSdpaRingZones = false;
-constexpr bool kSdpaRingCoarseZones = false;
-#endif
-
 #include "cpp/ttnn/operations/transformer/sdpa/device/kernels/compute/sdpa_streaming_common.hpp"
 
 // Set by ring joint SDPA; other kernels that include this header keep the one-segment capacity.
@@ -205,13 +190,11 @@ void blocked_matmul_and_pack(
     uint32_t dst_index = 0;
     uint32_t in0_index = in0_index_start;
     uint32_t in1_index = in1_index_start;
-    if constexpr (!(kSdpaAblate & (transpose ? 1u : 2u))) {
-        for (uint32_t inner = 0; inner < inner_dim; ++inner) {
-            sdpa_matmul_block_no_mop(
-                in0_cb, in1_cb, in0_index, in1_index, dst_index, transpose, subblock_w, subblock_h, matmul_stride);
-            in0_index++;
-            in1_index += in1_stride;
-        }
+    for (uint32_t inner = 0; inner < inner_dim; ++inner) {
+        sdpa_matmul_block_no_mop(
+            in0_cb, in1_cb, in0_index, in1_index, dst_index, transpose, subblock_w, subblock_h, matmul_stride);
+        in0_index++;
+        in1_index += in1_stride;
     }
     tile_regs_commit();
 
@@ -219,10 +202,8 @@ void blocked_matmul_and_pack(
     if (!skip_pack_configure) {
         configure_row_pack_width(out_cb, subblock_w);
     }
-    if constexpr (!(kSdpaAblate & (transpose ? 128u : 256u))) {
-        pack_contiguous_rows_nocfg(
-            out_cb, row_subblock_idx * subblock_h, subblock_h, out_num_cols, out_col_offset, subblock_w);
-    }
+    pack_contiguous_rows_nocfg(
+        out_cb, row_subblock_idx * subblock_h, subblock_h, out_num_cols, out_col_offset, subblock_w);
     tile_regs_release();
 }
 
@@ -310,25 +291,6 @@ void reduce_c_row_group(
 
     tile_regs_acquire();
 
-    if constexpr (kSdpaAblate & 4u) {
-        if (do_eltwise_max) {
-            CircularBuffer(prev_cb).wait_front(cumulative_prev_tiles);
-        }
-        CircularBuffer(in0_cb).wait_front(cumulative_input_tiles);
-        tile_regs_commit();
-        tile_regs_wait();
-        for (uint32_t i = 0; i < group_size; i++) {
-            pack_tile<false>(i, out_cb);
-        }
-        if (mirror_cb != INVALID_CB) {
-            for (uint32_t i = 0; i < group_size; i++) {
-                pack_tile<false>(i, mirror_cb);
-            }
-        }
-        tile_regs_release();
-        return;
-    }
-
     if (do_eltwise_max) {
         CircularBuffer(prev_cb).wait_front(cumulative_prev_tiles);
         sdpa_reduce_copy_tile_to_dst_init_short(prev_cb);
@@ -402,7 +364,7 @@ void sub_exp_block_bcast_cols(
     {
         MaybeDeviceZoneScopedN(profiling_enabled, "SUB");
         uint32_t dst_index = 0;
-        for (uint32_t i = 0; i < tiles_per_row && !(kSdpaAblate & 16u); i++) {
+        for (uint32_t i = 0; i < tiles_per_row; i++) {
             uint32_t in0_tile_index = (max_row_base + i) * cols_in_row + global_col_base;
             sub_tiles_bcast_cols_custom(
                 inout_cb, max_cb, in0_tile_index, max_row_base + i, dst_index, tiles_per_column);
@@ -418,7 +380,7 @@ void sub_exp_block_bcast_cols(
         uint32_t dst_index = 0;
         constexpr int iterations = 32;
         constexpr VectorMode vector_mode_exp = VectorMode::None;
-        for (uint32_t i = 0; i < tiles_per_row && !(kSdpaAblate & 32u); i++) {
+        for (uint32_t i = 0; i < tiles_per_row; i++) {
             for (uint32_t j = 0; j < tiles_per_column; j++) {
                 exp_packthread_tile<true, false, InputClamping::None, iterations>(dst_index++, vector_mode_exp);
             }
@@ -432,8 +394,7 @@ void sub_exp_block_bcast_cols(
         // In Phase 1, the caller pre-configures (cb_qkt_im, actual_sbw) before the kt loop
         // and blocked_matmul_and_pack restores it after each sub_exp. Skip the redundant
         // reconfigure here when the caller guarantees the state.
-        if constexpr (kSdpaAblate & 512u) {
-        } else if (skip_pack_configure) {
+        if (skip_pack_configure) {
             pack_contiguous_rows_nocfg(
                 inout_cb, max_row_base, tiles_per_row, cols_in_row, global_col_base, tiles_per_column);
         } else {
@@ -443,7 +404,7 @@ void sub_exp_block_bcast_cols(
         {
             uint32_t dst_index = 0;
 #pragma GCC unroll 1
-            for (uint32_t i = 0; i < tiles_per_row && !(kSdpaAblate & 64u); i++) {
+            for (uint32_t i = 0; i < tiles_per_row; i++) {
                 if (global_col_base > 0) {
                     PACK((llk_pack_reconfig_l1_acc(1)));
                 } else {
@@ -507,12 +468,8 @@ void sub_exp_first_col_blocks(uint32_t in0_cb, uint32_t in1_cb, uint32_t out_cb,
     }
 }
 
-// ===================== Fixed-offset softmax (SDPA_FIXED_MAX) =====================
-// Ring joint SDPA with SDPAProgramConfig::fixed_max = c: every score is exponentiated as exp(scale * s - c) with
-// one constant c for the whole call instead of the running row max. The caller guarantees scale * s <= c (e.g. a
-// Cauchy-Schwarz bound from the q / k norm weights), so no exp input exceeds 0 and the online-softmax rescale is
-// exactly 1: no max reduce, no max subtraction, no SALAD multiply (the previous state is added), and the exp runs on
-// the Q@K^T matmul's DEST before its only pack. The max CBs carry zero tiles; the sink tile holds -exp(sink - c).
+// SDPA_FIXED_MAX = c: exp(scale * s - c) replaces the running row max. The caller guarantees scale * s <= c, so the
+// online-softmax rescale is exactly 1 and the max CBs carry zero tiles.
 #ifdef SDPA_FIXED_MAX
 constexpr bool kSdpaFixedMax = true;
 constexpr uint32_t kSdpaFixedMaxBits = SDPA_FIXED_MAX;
@@ -520,15 +477,10 @@ constexpr uint32_t kSdpaFixedMaxBits = SDPA_FIXED_MAX;
 constexpr bool kSdpaFixedMax = false;
 constexpr uint32_t kSdpaFixedMaxBits = 0;
 #endif
-// P@V row groups interleaved into phase 1 (see fx_pv_group in sdpa_inner_loop_step).
-#ifdef SDPA_FIXED_MAX_IL
-constexpr bool kSdpaFixedMaxInterleave = kSdpaFixedMax;
-#else
-constexpr bool kSdpaFixedMaxInterleave = false;
-#endif
 
-// Rebase the approximate exp (exp_packthread_tile_init<true, scale, None>: i = A * scale * x + (B - C)) by -c:
-// LREG13 = (B - C) - A * c, so the pack-thread exp computes exp(scale * x - c).
+// Offset the approximate exp by -c. exp_packthread_tile_init<true, scale, InputClamping::None> (Blackhole) computes
+// i = A * scale * x + (B - C) with A = 256 / ln 2 in LREG12 and B - C = 32500.818359375 in LREG13; LREG13 =
+// (B - C) - A * c makes the pack-thread exp compute exp(scale * x - c).
 ALWI void sdpa_fixed_max_exp_bias() {
     if constexpr (kSdpaFixedMax) {
         [[maybe_unused]] constexpr float c = __builtin_bit_cast(float, kSdpaFixedMaxBits);
@@ -540,38 +492,32 @@ ALWI void sdpa_fixed_max_exp_bias() {
     }
 }
 
-// Pack-thread half of a fixed-offset block: exp the sbh x sbw DEST tiles, pack them row-major into out_cb at
-// (row_base, col_base) and L1-accumulate them onto sum_cb's row tiles from sum_row_base (relative to its write
-// pointer; row groups already pushed are not counted) (first column block overwrites).
+// The first column block (col_base == 0) overwrites sum_cb's row tiles; later ones L1-accumulate onto them.
 ALWI void sdpa_fixed_max_exp_pack(
     uint32_t out_cb,
     uint32_t sum_cb,
     uint32_t row_base,
-    uint32_t sum_row_base,
     uint32_t out_num_cols,
     uint32_t col_base,
     uint32_t sbh,
     uint32_t sbw) {
+    // ReLU: the approximate exp without input clamping returns negative values below -88.
     PACK((llk_pack_relu_config(ReluConfig::zero())));
-    if constexpr (!(kSdpaAblate & 32u)) {
-        uint32_t dst_index = 0;
-        for (uint32_t i = 0; i < sbh; i++) {
-            for (uint32_t j = 0; j < sbw; j++) {
-                exp_packthread_tile<true, false, InputClamping::None, 32>(dst_index++, VectorMode::None);
-            }
-        }
-        PACK(TTI_STALLWAIT(p_stall::STALL_PACK, p_stall::WAIT_SFPU));
+    uint32_t dst_index = 0;
+    for (uint32_t i = 0; i < sbh * sbw; i++) {
+        exp_packthread_tile<true, false, InputClamping::None, 32>(dst_index++, VectorMode::None);
     }
+    PACK(TTI_STALLWAIT(p_stall::STALL_PACK, p_stall::WAIT_SFPU));
     configure_row_pack_width(out_cb, sbw);
     pack_contiguous_rows_nocfg(out_cb, row_base, sbh, out_num_cols, col_base, sbw);
     configure_single_tile_pack(sum_cb);
-    uint32_t dst_index = 0;
+    dst_index = 0;
 #pragma GCC unroll 1
-    for (uint32_t i = 0; i < sbh && !(kSdpaAblate & 64u); i++) {
+    for (uint32_t i = 0; i < sbh; i++) {
         PACK((llk_pack_reconfig_l1_acc(col_base > 0 ? 1 : 0)));
 #pragma GCC unroll 1
         for (uint32_t j = 0; j < sbw; ++j) {
-            pack_tile<true>(dst_index++, sum_cb, sum_row_base + i);
+            pack_tile<true>(dst_index++, sum_cb, row_base + i);
             if (col_base == 0 && j == 0) {
                 PACK((llk_pack_reconfig_l1_acc(1)));
             }
@@ -581,7 +527,6 @@ ALWI void sdpa_fixed_max_exp_pack(
     PACK((llk_pack_reconfig_l1_acc(0)));
 }
 
-// Q@K^T block (as blocked_matmul_and_pack<true, ...>) with the exp and row-sum packs on its DEST.
 template <uint32_t in1_stride, uint32_t out_num_cols>
 void sdpa_fixed_max_qk_block(
     uint32_t in0_cb,
@@ -591,7 +536,6 @@ void sdpa_fixed_max_qk_block(
     uint32_t in0_index_start,
     uint32_t in1_index_start,
     uint32_t row_subblock_idx,
-    uint32_t sum_row_base,
     uint32_t col_base,
     uint32_t sbw,
     uint32_t sbh,
@@ -599,24 +543,23 @@ void sdpa_fixed_max_qk_block(
     tile_regs_acquire();
     uint32_t in0_index = in0_index_start;
     uint32_t in1_index = in1_index_start;
-    for (uint32_t inner = 0; inner < inner_dim && !(kSdpaAblate & 1u); ++inner) {
+    for (uint32_t inner = 0; inner < inner_dim; ++inner) {
         sdpa_matmul_block_no_mop(in0_cb, in1_cb, in0_index, in1_index, 0, true, sbw, sbh, inner_dim);
         in0_index++;
         in1_index += in1_stride;
     }
     tile_regs_commit();
     tile_regs_wait();
-    sdpa_fixed_max_exp_pack(out_cb, sum_cb, row_subblock_idx * sbh, sum_row_base, out_num_cols, col_base, sbh, sbw);
+    sdpa_fixed_max_exp_pack(out_cb, sum_cb, row_subblock_idx * sbh, out_num_cols, col_base, sbh, sbw);
     tile_regs_release();
 }
 
-// Masked chunks: exp in place of the raw (mask-stamped) scores already in inout_cb. Caller did copy init.
+// The caller did copy_init(inout_cb).
 ALWI void sdpa_fixed_max_exp_inplace(
     uint32_t inout_cb,
     uint32_t sum_cb,
     uint32_t cols_in_row,
     uint32_t row_base,
-    uint32_t sum_row_base,
     uint32_t col_base,
     uint32_t sbh,
     uint32_t sbw) {
@@ -629,27 +572,26 @@ ALWI void sdpa_fixed_max_exp_inplace(
     }
     tile_regs_commit();
     tile_regs_wait();
-    sdpa_fixed_max_exp_pack(inout_cb, sum_cb, row_base, sum_row_base, cols_in_row, col_base, sbh, sbw);
+    sdpa_fixed_max_exp_pack(inout_cb, sum_cb, row_base, cols_in_row, col_base, sbh, sbw);
     tile_regs_release();
 }
 
-// SALAD with a correction factor of exactly 1: L1-accumulate the previous output rows and row sums onto this K
-// step's (pack L1 accumulation must be on). Same layout and indexing as salad_correct_fused.
+// SALAD with a correction factor of exactly 1. Pack L1 accumulation must be on.
 template <uint32_t sbh_t, uint32_t sbw_t, uint32_t dst_size>
 void sdpa_fixed_max_salad_add(
-    uint32_t out_in_cb,
-    uint32_t sum_in_cb,
-    uint32_t out_out_cb,
-    uint32_t sum_out_cb,
-    uint32_t sum_q_subblock,
-    uint32_t write_q_subblock) {
+    uint32_t out_in_cb, uint32_t sum_in_cb, uint32_t out_out_cb, uint32_t sum_out_cb, uint32_t sum_q_subblock) {
     constexpr uint32_t tiles_per_row = sbh_t;
     constexpr uint32_t tiles_per_column = sbw_t;
-    constexpr uint32_t col_batch = (dst_size / sbh_t < sbw_t) ? dst_size / sbh_t : sbw_t;
-    static_assert(tiles_per_column % col_batch == 0, "fixed-max SALAD add: whole column batches");
+    constexpr uint32_t col_batch = [] {
+        uint32_t b = (dst_size / sbh_t < sbw_t) ? dst_size / sbh_t : sbw_t;
+        while (sbw_t % b != 0) {
+            b--;
+        }
+        return b;
+    }();
     constexpr bool can_fuse_last = (col_batch * sbh_t + sbh_t <= dst_size);
     const uint32_t sum_row_base = sum_q_subblock * tiles_per_row;
-    const uint32_t write_row_base = write_q_subblock * tiles_per_row;
+    constexpr uint32_t write_row_base = 0;
 
     copy_init(out_in_cb);
     CircularBuffer(out_in_cb).wait_front(tiles_per_row * tiles_per_column);
@@ -1223,7 +1165,6 @@ static void sdpa_inner_loop_step(
     uint32_t kt_index_offset = 0;
 
     exp_packthread_tile_init<true, scale_fp32, InputClamping::None>();
-    // Fixed-offset softmax (see sdpa_fixed_max_exp_bias): ring joint MHA path only.
     constexpr bool fixed_max = kSdpaFixedMax && ring_mode && !kt_inplace_v && !use_provided_mask;
     if constexpr (fixed_max) {
         sdpa_fixed_max_exp_bias();
@@ -1237,75 +1178,13 @@ static void sdpa_inner_loop_step(
         CircularBuffer(save_max_cb).reserve_back(Sq_chunk_t);
     }
 
-    // Fixed-offset P@V of one row group: P@V into the output row group at the write pointer, then (not the first K
-    // chunk) the previous output and row sums L1-accumulated onto it (correction factor exactly 1), then push /
-    // normalize. Runs in phase 2, or with SDPA_FIXED_MAX_IL interleaved into phase 1 one row group behind the
-    // Q@K^T rows, so the pack thread's exp work overlaps P@V matmuls (not on the normalizing K chunk: its SFPU work
-    // on the math thread must not interleave with the pack thread's exp).
-    // The streaming height when it divides the Q chunk, else the solver's (which always does; never taller).
-    constexpr uint32_t fx_qktv_h_streaming =
+    [[maybe_unused]] constexpr uint32_t fx_qktv_h_streaming =
         ttnn::transformer::sdpa::streaming_qktv_h(qktv_subblock_h, qktv_subblock_w, dst_size, Sq_chunk_t);
-    constexpr uint32_t fx_qktv_h = Sq_chunk_t % fx_qktv_h_streaming == 0 ? fx_qktv_h_streaming : qktv_subblock_h;
-    constexpr uint32_t fx_groups = Sq_chunk_t / fx_qktv_h;
-    const uint32_t fx_out_cb = (save_out_cb != INVALID_CB) ? save_out_cb : cur.out;
-    uint32_t fx_next_group = 0;
-    [[maybe_unused]] const bool fx_interleave = kSdpaFixedMaxInterleave && !is_last_iter;
-    // bf8 K / V (bf16 Q, P, output, sums): the fixed path's unpacks switch formats explicitly (with all-bf16 inputs
-    // the formats never change and these compile away).
+    [[maybe_unused]] constexpr uint32_t fx_qktv_h =
+        Sq_chunk_t % fx_qktv_h_streaming == 0 ? fx_qktv_h_streaming : qktv_subblock_h;
     [[maybe_unused]] constexpr bool fx_kv8 = sdpa_unpack_format_changed<cb_qkt_im, cb_v_in>() ||
                                              sdpa_unpack_format_changed<cb_qkt_im, cb_kt_in>();
-    // Generic lambda: instantiated only where called (fixed_max branches), not for every SDPA config.
-    [[maybe_unused]] auto fx_pv_group = [&](auto g) {
-        static_assert(Sq_chunk_t % fx_qktv_h == 0, "fixed-max P@V: whole row groups");
-        static_assert(vDHt % qktv_subblock_w == 0, "vDHt must be evenly divisible by qktv_subblock_w");
-        constexpr uint32_t v_num_subblocks = vDHt / qktv_subblock_w;
-        CircularBuffer(cb_qkt_im).wait_front((g + 1) * fx_qktv_h * KT_stride);
-        if constexpr (fx_kv8) {
-            reconfig_data_format(cb_v_in, cb_qkt_im);  // srcA V, srcB P
-        }
-        sdpa_pv_mm_setup(cb_qkt_im, cb_v_in, false, qktv_subblock_w, fx_qktv_h, KT_stride);
-        configure_row_pack_width(fx_out_cb, qktv_subblock_w);
-        uint32_t v_index_offset = 0;
-        for (uint32_t v_subblock = 0; v_subblock < v_num_subblocks; ++v_subblock) {
-            blocked_matmul_and_pack<false, vDHt, vDHt>(
-                cb_qkt_im,
-                cb_v_in,
-                fx_out_cb,
-                g * fx_qktv_h * KT_stride,
-                v_index_offset,
-                0,  // the previous row groups are pushed: this group is at the write pointer
-                v_subblock * qktv_subblock_w,
-                qktv_subblock_w,
-                fx_qktv_h,
-                active_Sk,
-                KT_stride,
-                /*skip_pack_configure=*/true);
-            v_index_offset += qktv_subblock_w;
-        }
-        if constexpr (fx_kv8) {
-            reconfig_data_format(cb_qkt_im, cb_qkt_im);  // bf16 copies / normalize from here
-        }
-        if (!is_first_iter) {
-            PACK((llk_pack_reconfig_l1_acc(1)));
-            sdpa_fixed_max_salad_add<fx_qktv_h, vDHt, dst_size>(prev.out, prev.sum, fx_out_cb, cur.sum, g, 0);
-            PACK((llk_pack_reconfig_l1_acc(0)));
-            CircularBuffer(prev.out).pop_front(fx_qktv_h * vDHt);
-        }
-        CircularBuffer(cur.sum).push_back(fx_qktv_h);
-        CircularBuffer(fx_out_cb).push_back(fx_qktv_h * vDHt);
-        if (is_last_iter) {
-            normalize_row_streaming<
-                profiling_enabled,
-                vDHt,
-                dst_size,
-                cb_col_identity,
-                cb_recip_scratch,
-                cb_normalized_out,
-                scale_fp32,
-                use_attention_sink,
-                cb_attention_sink>(cur.sum, fx_out_cb, fx_qktv_h, cur.max, g * fx_qktv_h);
-        }
-    };
+    [[maybe_unused]] const uint32_t fx_out_cb = (save_out_cb != INVALID_CB) ? save_out_cb : cur.out;
     if constexpr (fixed_max) {
         CircularBuffer(fx_out_cb).reserve_back(Sq_chunk_t * vDHt);
     }
@@ -1313,12 +1192,7 @@ static void sdpa_inner_loop_step(
     // ========== PHASE 1: Q@KT directly into cb_qkt_im ==========
     // All matmul output goes to cb_qkt_im at absolute offsets via pack_tile<true>.
     // cb_push_back_hold_wr_ptr makes each row visible to UNPACK without advancing wr_ptr.
-    {
-    MaybeDeviceZoneScopedN(kSdpaRingCoarseZones, "a59-ph1");
-    {
-        MaybeDeviceZoneScopedN(kSdpaRingCoarseZones, "a59-cwk");  // compute waiting for K
-        CircularBuffer(cb_kt_in).wait_front(DHt * KT_stride);
-    }
+    CircularBuffer(cb_kt_in).wait_front(DHt * KT_stride);
 
     for (uint32_t q_subblock = 0; q_subblock < q_num_subblocks; q_subblock++) {
         MaybeDeviceZoneScopedN(profiling_enabled, "Softmax(Q@KT)");
@@ -1384,8 +1258,7 @@ static void sdpa_inner_loop_step(
         const uint32_t first_half_last_sb = (active_Sk / 2 - 1) / actual_sbw;
 
         if constexpr (fixed_max) {
-            // Unmasked row: each Q@K^T block is exponentiated in DEST and packed once (final P, row sums). Masked
-            // row: raw scores, mask stamp, then the exp in place. No max reduce: the max CBs get zero tiles below.
+            // Masked rows: raw scores, mask stamp, then the exp in place. Others take the exp on the Q@K^T DEST.
             const bool stamp = uses_lightweight_mask && should_apply_lightweight_mask;
             for (uint32_t kt_subblock = 0; kt_subblock < kt_num_full_subblocks; ++kt_subblock) {
                 if (stamp) {
@@ -1410,7 +1283,6 @@ static void sdpa_inner_loop_step(
                         q_index_offset,
                         kt_index_offset,
                         q_subblock,
-                        q_subblock * qkt_subblock_h - fx_next_group * fx_qktv_h,
                         kt_subblock * actual_sbw,
                         actual_sbw,
                         qkt_subblock_h,
@@ -1466,7 +1338,6 @@ static void sdpa_inner_loop_step(
                             cur.sum,
                             KT_stride,
                             q_subblock * qkt_subblock_h,
-                            q_subblock * qkt_subblock_h - fx_next_group * fx_qktv_h,
                             kt_subblock * actual_sbw,
                             qkt_subblock_h,
                             actual_sbw);
@@ -1475,24 +1346,15 @@ static void sdpa_inner_loop_step(
                     PACK((t6_semaphore_post<p_stall::STALL_PACK>(semaphore::PACK_DONE)));
                     UNPACK((t6_semaphore_wait_on_zero<p_stall::STALL_SYNC>(semaphore::PACK_DONE)));
                     UNPACK((t6_semaphore_get<>(semaphore::PACK_DONE)));
-                    // The next row's Q@K^T init follows at the top of the loop.
                 }
             }
             if (!stamp) {
                 cb_push_back_hold_wr_ptr(cb_qkt_im, row_tiles);
             }
-            if constexpr (kSdpaFixedMaxInterleave) {
-                if (fx_interleave) {
-                    const uint32_t rows_done = (q_subblock + 1) * qkt_subblock_h;
-                    while (fx_next_group < fx_groups && (fx_next_group + 2) * fx_qktv_h <= rows_done) {
-                        if (fx_next_group == 0) {
-                            CircularBuffer(cb_v_in).wait_front(Sk_chunk_t * v_cb_physical_width_t);
-                        }
-                        fx_pv_group(fx_next_group++);
-                    }
-                }
-            }
-        } else {
+            q_index_offset += qkt_subblock_h * in0_block_w;
+            q_wait_tiles += q_subblock_num_tiles;
+            continue;
+        }
 
         for (uint32_t kt_subblock = 0; kt_subblock < kt_num_full_subblocks; ++kt_subblock) {
             if (q_subblock > 0) {
@@ -1637,8 +1499,6 @@ static void sdpa_inner_loop_step(
             }
         }
 
-
-        }  // fixed_max else
         q_index_offset += qkt_subblock_h * in0_block_w;
         q_wait_tiles += q_subblock_num_tiles;
     }
@@ -1663,7 +1523,6 @@ static void sdpa_inner_loop_step(
             CircularBuffer(save_max_cb).push_back(Sq_chunk_t);
         }
     }
-    }  // P1 zone
 
     // In-place latent-V reads K^T again in Phase 2, so defer the K^T pop until after the
     // softmax@V matmul (handled where the materialized-V pop would normally fire).
@@ -1685,14 +1544,54 @@ static void sdpa_inner_loop_step(
     // Lightweight ring mask tiles are permanently fronted — no pop needed.
 
     if constexpr (fixed_max) {
-        // ========== PHASE 2 (fixed offset): the row groups phase 1 did not run (fx_pv_group) ==========
-        {
-            MaybeDeviceZoneScopedN(kSdpaRingCoarseZones, "a59-ph2");
-            if (fx_next_group == 0) {
-                CircularBuffer(cb_v_in).wait_front(Sk_chunk_t * v_cb_physical_width_t);
+        static_assert(Sq_chunk_t % fx_qktv_h == 0, "fixed-max P@V: whole row groups");
+        static_assert(vDHt % qktv_subblock_w == 0, "vDHt must be evenly divisible by qktv_subblock_w");
+        constexpr uint32_t v_num_subblocks = vDHt / qktv_subblock_w;
+        CircularBuffer(cb_v_in).wait_front(Sk_chunk_t * v_cb_physical_width_t);
+        for (uint32_t g = 0; g < Sq_chunk_t / fx_qktv_h; ++g) {
+            CircularBuffer(cb_qkt_im).wait_front((g + 1) * fx_qktv_h * KT_stride);
+            if constexpr (fx_kv8) {
+                reconfig_data_format(cb_v_in, cb_qkt_im);  // srcA V, srcB P
             }
-            while (fx_next_group < fx_groups) {
-                fx_pv_group(fx_next_group++);
+            sdpa_pv_mm_setup(cb_qkt_im, cb_v_in, false, qktv_subblock_w, fx_qktv_h, KT_stride);
+            configure_row_pack_width(fx_out_cb, qktv_subblock_w);
+            for (uint32_t v_subblock = 0; v_subblock < v_num_subblocks; ++v_subblock) {
+                blocked_matmul_and_pack<false, vDHt, vDHt>(
+                    cb_qkt_im,
+                    cb_v_in,
+                    fx_out_cb,
+                    g * fx_qktv_h * KT_stride,
+                    v_subblock * qktv_subblock_w,
+                    0,  // the previous row groups are pushed: this group is at the write pointer
+                    v_subblock * qktv_subblock_w,
+                    qktv_subblock_w,
+                    fx_qktv_h,
+                    active_Sk,
+                    KT_stride,
+                    /*skip_pack_configure=*/true);
+            }
+            if constexpr (fx_kv8) {
+                reconfig_data_format(cb_qkt_im, cb_qkt_im);  // bf16 copies / normalize from here
+            }
+            if (!is_first_iter) {
+                PACK((llk_pack_reconfig_l1_acc(1)));
+                sdpa_fixed_max_salad_add<fx_qktv_h, vDHt, dst_size>(prev.out, prev.sum, fx_out_cb, cur.sum, g);
+                PACK((llk_pack_reconfig_l1_acc(0)));
+                CircularBuffer(prev.out).pop_front(fx_qktv_h * vDHt);
+            }
+            CircularBuffer(cur.sum).push_back(fx_qktv_h);
+            CircularBuffer(fx_out_cb).push_back(fx_qktv_h * vDHt);
+            if (is_last_iter) {
+                normalize_row_streaming<
+                    profiling_enabled,
+                    vDHt,
+                    dst_size,
+                    cb_col_identity,
+                    cb_recip_scratch,
+                    cb_normalized_out,
+                    scale_fp32,
+                    use_attention_sink,
+                    cb_attention_sink>(cur.sum, fx_out_cb, fx_qktv_h, cur.max, g * fx_qktv_h);
             }
         }
         if constexpr (use_attention_sink) {
@@ -1704,12 +1603,13 @@ static void sdpa_inner_loop_step(
             CircularBuffer(cb_v_in).pop_front(KT_stride * v_cb_physical_width_t);
         }
         CircularBuffer(cb_qkt_im).pop_front(Sq_chunk_t * KT_stride);
-    } else {
+        return;
+    }
+
     // ========== PHASE 2: Drain last row + QKT@V + SALAD ==========
     // After Phase 1: all rows are pushed (via hold_wr_ptr) in cb_qkt_im.
     // Rows 0..N-2 are softmax'd in-place; row N-1 has raw matmul output.
     {
-        MaybeDeviceZoneScopedN(kSdpaRingCoarseZones, "a59-ph2");
         constexpr uint32_t qktv_h =
             ttnn::transformer::sdpa::streaming_qktv_h(qktv_subblock_h, qktv_subblock_w, dst_size, Sq_chunk_t);
         constexpr uint32_t qktv_remainder_h = Sq_chunk_t % qktv_h;
@@ -1771,7 +1671,6 @@ static void sdpa_inner_loop_step(
                     }
                     if (kt_sub == 0) {
                         CircularBuffer(cb_qkt_im).wait_front(qktv_in0_wait_tiles);
-                        MaybeDeviceZoneScopedN(kSdpaRingCoarseZones, "a59-cwv");  // compute waiting for V
                         CircularBuffer(cb_v_in).wait_front(Sk_chunk_t * v_cb_physical_width_t);
                     }
                     if (kt_sub > 0) {
@@ -1912,7 +1811,7 @@ static void sdpa_inner_loop_step(
         // prev.out is consumed row-by-row: always read from CB front, then pop after use.
         auto salad_correct_row = [&](uint32_t salad_row, uint32_t w_salad, uint32_t sbh) {
             PACK((llk_pack_reconfig_l1_acc(1)));
-            if constexpr (!(kSdpaAblate & 1024u)) {
+            {
                 MaybeDeviceZoneScopedN(profiling_enabled, "S_CORR_FUSED");
                 // ob_q_subblock=0: prev.out and cb_exp_max_diff are popped row-by-row (read from front).
                 // sum_q_subblock=salad_row: prev.sum uses cumulative indexing (not popped per-row).
@@ -2107,7 +2006,6 @@ static void sdpa_inner_loop_step(
         }
         CircularBuffer(cb_qkt_im).pop_front(Sq_chunk_t * KT_stride);
     }
-    }  // fixed_max else (phase 2)
 }
 
 /**
@@ -3132,9 +3030,8 @@ void sdpa_ring_v2(
                 packed_mask = plan.mask;
             }
 
-            MaybeDeviceZoneScopedN(kSdpaRingCoarseZones, "a59-kstep");
             sdpa_inner_loop_step<
-                kSdpaRingZones,  // profiling_enabled
+                false,  // profiling_enabled
                 Sq_chunk_t,
                 Sk_chunk_t,
                 Skt,
@@ -3179,7 +3076,7 @@ void sdpa_ring_v2(
                 apply_mask,
                 lw_partial_tile_idx,
                 active_Sk_param,
-                can_reduce_trigger && (active_Sk_param == Sk_chunk_t) && !(kSdpaAblate & 12u),
+                can_reduce_trigger && (active_Sk_param == Sk_chunk_t),
                 chunk_sbw,
                 step_save_out_cb,
                 step_save_max_cb,

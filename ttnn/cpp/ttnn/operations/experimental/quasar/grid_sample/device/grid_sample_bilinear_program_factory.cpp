@@ -101,12 +101,16 @@ ttnn::device_operation::ProgramArtifacts GridSampleBilinearProgramFactory::creat
     const TensorParamName INPUT{"input"};
     const TensorParamName GRID{"grid"};
     const TensorParamName OUTPUT{"output"};
-    const DFBSpecName GRID_DFB{"grid"};
+    // Interleaved grid: the landing area for one grid stick read over the NoC. A scratchpad, not a DFB: only
+    // reader 0 writes and reads it, and a data-movement kernel cannot bind a DFB both ways on Quasar. A
+    // sharded grid has no landing area: the readers read their local shard in place (LocalTensorAccessor).
+    const ScratchpadSpecName GRID_SCRATCH{"grid_stick"};
     const DFBSpecName IN_0{"in_0"};          // reader 0 -> compute: the 4 corner sticks of a grid point
     const DFBSpecName IN_1{"in_1"};          // reader 1 -> compute (sharded split reader only)
     const DFBSpecName SCALAR_0{"scalar_0"};  // reader 0 -> compute: the bilinear weights of a grid point
     const DFBSpecName SCALAR_1{"scalar_1"};  // reader 1 -> compute (sharded split reader only)
     const DFBSpecName OUT_DFB{"out"};
+    const DFBSpecName STAGE{"stage"};  // Quasar: compute -> writer, one full-tile-untilized point per entry
     const KernelSpecName READER_0{"reader_0"};
     const KernelSpecName READER_1{"reader_1"};
     const KernelSpecName WRITER{"writer"};
@@ -123,18 +127,26 @@ ttnn::device_operation::ProgramArtifacts GridSampleBilinearProgramFactory::creat
     const bool single_partial_output_fits_in_face =
         last_output_tile_is_partial && input_shape[-1] <= tt::constants::FACE_WIDTH;
     const uint32_t output_face_r_dim = 1, output_num_faces = single_partial_output_fits_in_face ? 1U : 2U;
+    // Quasar: the fused tilize + reduce (unpack_tilizeA_B / reduce_tile_math) takes its tile shape from the DFB
+    // metadata and needs a full 32x32 (4-face) SrcA tile and a single 1x16 face for the SrcB weights, as in the
+    // Quasar pool copy. The reader writes only the first REDUCTION_SIZE rows of each input page; the remaining
+    // rows were zeroed by the reader at start and are never written, so summing them adds nothing. Likewise the
+    // reader writes only the first REDUCTION_SIZE weights of each scalar row and zeroes the rest at start.
+    const bool is_quasar = device->arch() == tt::ARCH::QUASAR;
+    const Tile input_tile = is_quasar ? Tile() : tile_for_face_geometry(input_face_r_dim, input_num_faces);
+    const Tile scalar_tile = is_quasar ? Tile::from_face_grid(1, 1, {1, tt::constants::FACE_WIDTH})
+                                       : tile_for_face_geometry(scalar_face_r_dim, scalar_num_faces);
 
     // Sharded grid rows are stored at the buffer's aligned page size, so stride by the aligned stick size too.
     const uint32_t grid_stick_size = get_aligned_stick_size(grid_shape, grid_tensor);
-    const uint32_t grid_dfb_num_pages = is_sharded ? grid_nsticks_per_core : 1;
+    std::vector<ScratchpadSpec> scratchpads;
+    if (!is_sharded) {
+        scratchpads.push_back(ScratchpadSpec{
+            .unique_id = GRID_SCRATCH,
+            .size_per_node = grid_stick_size,
+        });
+    }
     std::vector<DataflowBufferSpec> dfbs;
-    dfbs.push_back(DataflowBufferSpec{
-        .unique_id = GRID_DFB,
-        .entry_size = grid_stick_size,
-        .num_entries = grid_dfb_num_pages,
-        .data_format_metadata = grid_dfb_data_format,
-        .borrowed_from = is_sharded ? std::optional<TensorParamName>{GRID} : std::nullopt,
-    });
 
     // Resolve compute kernel config early: under fp32_dest_acc_en + half-sync, DEST holds only 4
     // fp32 tiles, so each chunk must shrink to <= 4 tiles. When the user explicitly enables
@@ -146,10 +158,17 @@ ttnn::device_operation::ProgramArtifacts GridSampleBilinearProgramFactory::creat
         ttnn::get_compute_kernel_config_args(device->arch(), operation_attributes.compute_kernel_config);
     (void)resolved_l1_acc;  // not consumed in this factory
     const bool force_4_tile_chunk = resolved_fp32_acc && !user_dst_full_sync;
-    const uint32_t effective_max_tiles_per_reduction = force_4_tile_chunk ? 4U : MAX_TILES_PER_REDUCTION;
-
     const uint32_t in_ntiles_c =
         static_cast<uint32_t>(std::ceil(static_cast<float>(input_shape[-1]) / tt::constants::TILE_WIDTH));
+    // Quasar: the compute kernel packs a point's c-blocks side by side into one stage entry (PACK_TO_STAGE,
+    // below), which needs every c-block to be the same width, so narrow the block to the largest divisor of
+    // in_ntiles_c that fits (as the Quasar pool copy does).
+    uint32_t effective_max_tiles_per_reduction = force_4_tile_chunk ? 4U : MAX_TILES_PER_REDUCTION;
+    if (is_quasar) {
+        while (in_ntiles_c % effective_max_tiles_per_reduction != 0) {
+            effective_max_tiles_per_reduction--;
+        }
+    }
     // When in_ntiles_c exceeds effective_max_tiles_per_reduction the channel dimension is processed
     // in chunks; the input DFB only needs to hold one chunk at a time, keeping the per-core L1
     // footprint bounded regardless of how wide the input stick is.
@@ -173,7 +192,7 @@ ttnn::device_operation::ProgramArtifacts GridSampleBilinearProgramFactory::creat
         .entry_size = input_dfb_page_size,
         .num_entries = BUFFERING_FACTOR,
         .data_format_metadata = input_dfb_data_format,
-        .tile_format_metadata = tile_for_face_geometry(input_face_r_dim, input_num_faces),
+        .tile_format_metadata = input_tile,
     });
 
     if (has_second_reader) {
@@ -182,17 +201,20 @@ ttnn::device_operation::ProgramArtifacts GridSampleBilinearProgramFactory::creat
             .entry_size = input_dfb_page_size,
             .num_entries = BUFFERING_FACTOR,
             .data_format_metadata = input_dfb_data_format,
-            .tile_format_metadata = tile_for_face_geometry(input_face_r_dim, input_num_faces),
+            .tile_format_metadata = input_tile,
         });
     }
 
-    const uint32_t scalar_dfb_page_size = tt::tile_size(input_dfb_data_format);
+    // Quasar addresses a DFB's entries by the size of its tile metadata, so an entry must be exactly one tile:
+    // a full-tile entry under the 1x16 scalar tile made every other point read zero weights.
+    const uint32_t scalar_dfb_page_size =
+        is_quasar ? scalar_tile.get_tile_size(input_dfb_data_format) : tt::tile_size(input_dfb_data_format);
     dfbs.push_back(DataflowBufferSpec{
         .unique_id = SCALAR_0,
         .entry_size = scalar_dfb_page_size,
         .num_entries = BUFFERING_FACTOR,
         .data_format_metadata = input_dfb_data_format,
-        .tile_format_metadata = tile_for_face_geometry(scalar_face_r_dim, scalar_num_faces),
+        .tile_format_metadata = scalar_tile,
     });
 
     if (has_second_reader) {
@@ -201,7 +223,7 @@ ttnn::device_operation::ProgramArtifacts GridSampleBilinearProgramFactory::creat
             .entry_size = scalar_dfb_page_size,
             .num_entries = BUFFERING_FACTOR,
             .data_format_metadata = input_dfb_data_format,
-            .tile_format_metadata = tile_for_face_geometry(scalar_face_r_dim, scalar_num_faces),
+            .tile_format_metadata = scalar_tile,
         });
     }
 
@@ -210,16 +232,29 @@ ttnn::device_operation::ProgramArtifacts GridSampleBilinearProgramFactory::creat
     const uint32_t output_dfb_page_size = tt::constants::FACE_WIDTH * output_tensor.element_size();
     const uint32_t output_dfb_pages =
         is_sharded ? output_nsticks_per_core * out_ntiles_c : out_ntiles_c * BUFFERING_FACTOR;
-    // The legacy output buffer also carried an explicit {1, FACE_WIDTH} tile when a single partial output
-    // fits in one face; that is the same tile its face geometry ({1, 1}) lowers to.
-    dfbs.push_back(DataflowBufferSpec{
-        .unique_id = OUT_DFB,
-        .entry_size = output_dfb_page_size,
-        .num_entries = output_dfb_pages,
-        .data_format_metadata = output_dfb_data_format,
-        .tile_format_metadata = tile_for_face_geometry(output_face_r_dim, output_num_faces),
-        .borrowed_from = is_sharded ? std::optional<TensorParamName>{OUTPUT} : std::nullopt,
-    });
+    // Quasar: the compute kernel cannot pack a 1-row stick straight into the output (#64327 packs the wrong
+    // DEST rows), so it packs each point as full 32x32 untilized tiles into a stage entry and the writer copies
+    // row 0 of the entry to the output, sharded or not (PACK_TO_STAGE; same workaround as the Quasar pool copy).
+    const bool pack_to_stage = is_quasar;
+    if (pack_to_stage) {
+        dfbs.push_back(DataflowBufferSpec{
+            .unique_id = STAGE,
+            .entry_size = in_ntiles_c * tt::tile_size(output_dfb_data_format),
+            .num_entries = BUFFERING_FACTOR,
+            .data_format_metadata = output_dfb_data_format,
+        });
+    } else {
+        // The legacy output buffer also carried an explicit {1, FACE_WIDTH} tile when a single partial output
+        // fits in one face; that is the same tile its face geometry ({1, 1}) lowers to.
+        dfbs.push_back(DataflowBufferSpec{
+            .unique_id = OUT_DFB,
+            .entry_size = output_dfb_page_size,
+            .num_entries = output_dfb_pages,
+            .data_format_metadata = output_dfb_data_format,
+            .tile_format_metadata = tile_for_face_geometry(output_face_r_dim, output_num_faces),
+            .borrowed_from = is_sharded ? std::optional<TensorParamName>{OUTPUT} : std::nullopt,
+        });
+    }
 
     // Prepare stick size arguments with proper names
     const uint32_t input_stick_size = get_aligned_stick_size(input_shape, input_tensor);
@@ -258,15 +293,10 @@ ttnn::device_operation::ProgramArtifacts GridSampleBilinearProgramFactory::creat
 
     std::vector<KernelSpec> kernels;
 
-    // Reader 0. The grid DFB is reader 0's alone (a self-loop) unless a second reader also reads the
-    // sharded grid in place, in which case the two readers split it as producer / consumer.
+    // Reader 0. Both readers bind the grid tensor: the interleaved reader reads grid sticks over the NoC
+    // into its grid_stick scratchpad, the sharded readers read their local grid shard in place.
     {
         Group<DFBBinding> reader0_dfb_bindings = {
-            DFBBinding{
-                .dfb_spec_name = GRID_DFB,
-                .accessor_name = "grid",
-                .endpoint_type = DFBEndpointType::PRODUCER,
-            },
             DFBBinding{
                 .dfb_spec_name = IN_0,
                 .accessor_name = "in",
@@ -278,25 +308,21 @@ ttnn::device_operation::ProgramArtifacts GridSampleBilinearProgramFactory::creat
                 .endpoint_type = DFBEndpointType::PRODUCER,
             },
         };
-        if (!has_second_reader) {
-            reader0_dfb_bindings.push_back(DFBBinding{
-                .dfb_spec_name = GRID_DFB,
-                .accessor_name = "grid",
-                .endpoint_type = DFBEndpointType::CONSUMER,
-            });
+        Group<KernelSpec::ScratchpadBinding> reader0_scratchpad_bindings;
+        if (!is_sharded) {
+            reader0_scratchpad_bindings.push_back(
+                {.scratchpad_spec_name = GRID_SCRATCH, .accessor_name = "grid_stick"});
         }
         Group<TensorBinding> reader0_tensor_bindings = {
             TensorBinding{
                 .tensor_parameter_name = INPUT,
                 .accessor_name = "input",
             },
-        };
-        if (!is_sharded) {
-            reader0_tensor_bindings.push_back(TensorBinding{
+            TensorBinding{
                 .tensor_parameter_name = GRID,
                 .accessor_name = "grid",
-            });
-        }
+            },
+        };
         auto reader0_compile_time_args = reader_compile_time_args;
         if (is_sharded) {
             reader0_compile_time_args["reader_id"] = 0U;
@@ -305,6 +331,7 @@ ttnn::device_operation::ProgramArtifacts GridSampleBilinearProgramFactory::creat
             .unique_id = READER_0,
             .source = reader_kernel_path,
             .dfb_bindings = std::move(reader0_dfb_bindings),
+            .scratchpad_bindings = std::move(reader0_scratchpad_bindings),
             .tensor_bindings = std::move(reader0_tensor_bindings),
             .compile_time_args = std::move(reader0_compile_time_args),
             .runtime_arg_schema =
@@ -334,11 +361,6 @@ ttnn::device_operation::ProgramArtifacts GridSampleBilinearProgramFactory::creat
             .dfb_bindings =
                 {
                     DFBBinding{
-                        .dfb_spec_name = GRID_DFB,
-                        .accessor_name = "grid",
-                        .endpoint_type = DFBEndpointType::CONSUMER,
-                    },
-                    DFBBinding{
                         .dfb_spec_name = IN_1,
                         .accessor_name = "in",
                         .endpoint_type = DFBEndpointType::PRODUCER,
@@ -354,6 +376,10 @@ ttnn::device_operation::ProgramArtifacts GridSampleBilinearProgramFactory::creat
                     TensorBinding{
                         .tensor_parameter_name = INPUT,
                         .accessor_name = "input",
+                    },
+                    TensorBinding{
+                        .tensor_parameter_name = GRID,
+                        .accessor_name = "grid",
                     },
                 },
             .compile_time_args = std::move(reader1_compile_time_args),
@@ -394,7 +420,7 @@ ttnn::device_operation::ProgramArtifacts GridSampleBilinearProgramFactory::creat
             }
         }
         // Sharded: compute is the only kernel that uses the output DFB (self-loop), so it is also its consumer.
-        if (is_sharded && output_dfb_data_format == tt::DataFormat::Float32) {
+        if (is_sharded && !pack_to_stage && output_dfb_data_format == tt::DataFormat::Float32) {
             unpack_modes.emplace(OUT_DFB, UnpackMode::UnpackToSrc);
         }
     }
@@ -421,11 +447,28 @@ ttnn::device_operation::ProgramArtifacts GridSampleBilinearProgramFactory::creat
                 .endpoint_type = DFBEndpointType::CONSUMER,
             },
             DFBBinding{
-                .dfb_spec_name = OUT_DFB,
-                .accessor_name = "out",
+                .dfb_spec_name = pack_to_stage ? STAGE : OUT_DFB,
+                .accessor_name = pack_to_stage ? "stage" : "out",
                 .endpoint_type = DFBEndpointType::PRODUCER,
             },
         };
+        KernelSpec::CompileTimeArgs compute_compile_time_args = {
+            {"in_ntiles_c", in_ntiles_c},
+            {"window_size_hw", REDUCTION_SIZE},
+            {"split_reader", enable_split_reader ? 1U : 0U},
+            {"max_out_sticks_per_core", total_interpolations},
+            {"in_c", channels_per_shard},
+            {"in_nblocks_c", in_nblocks_c},
+            {"max_sticks_for_reduction", MAX_ROWS_FOR_REDUCTION},
+            {"one_scalar_per_core", ONE_SCALAR_PER_CORE ? 1U : 0U},
+            {"is_output_tiled", is_output_tiled ? 1U : 0U},
+            {"is_output_block_format", is_output_block_format ? 1U : 0U},
+            {"force_max_tiles_per_reduction_4", force_4_tile_chunk ? 1U : 0U},
+        };
+        if (pack_to_stage) {
+            compute_defines.emplace("PACK_TO_STAGE", "1");
+            compute_compile_time_args["max_tiles_per_reduction"] = effective_max_tiles_per_reduction;
+        }
         if (has_second_reader) {
             compute_defines.emplace("SPLIT_READER", "1");
             compute_dfb_bindings.push_back(DFBBinding{
@@ -439,7 +482,7 @@ ttnn::device_operation::ProgramArtifacts GridSampleBilinearProgramFactory::creat
                 .endpoint_type = DFBEndpointType::CONSUMER,
             });
         }
-        if (is_sharded) {
+        if (is_sharded && !pack_to_stage) {
             // The packed sticks land straight in the resident output shard and nothing drains them.
             compute_dfb_bindings.push_back(DFBBinding{
                 .dfb_spec_name = OUT_DFB,
@@ -458,20 +501,7 @@ ttnn::device_operation::ProgramArtifacts GridSampleBilinearProgramFactory::creat
                     .opt_level = KernelBuildOptLevel::O3,
                 },
             .dfb_bindings = std::move(compute_dfb_bindings),
-            .compile_time_args =
-                {
-                    {"in_ntiles_c", in_ntiles_c},
-                    {"window_size_hw", REDUCTION_SIZE},
-                    {"split_reader", enable_split_reader ? 1U : 0U},
-                    {"max_out_sticks_per_core", total_interpolations},
-                    {"in_c", channels_per_shard},
-                    {"in_nblocks_c", in_nblocks_c},
-                    {"max_sticks_for_reduction", MAX_ROWS_FOR_REDUCTION},
-                    {"one_scalar_per_core", ONE_SCALAR_PER_CORE ? 1U : 0U},
-                    {"is_output_tiled", is_output_tiled ? 1U : 0U},
-                    {"is_output_block_format", is_output_block_format ? 1U : 0U},
-                    {"force_max_tiles_per_reduction_4", force_4_tile_chunk ? 1U : 0U},
-                },
+            .compile_time_args = std::move(compute_compile_time_args),
             .hw_config = compute_hw_config,
         };
     };
@@ -482,6 +512,9 @@ ttnn::device_operation::ProgramArtifacts GridSampleBilinearProgramFactory::creat
         Group<KernelSpecName> wu_kernels = {READER_0, COMPUTE};
         if (has_second_reader) {
             wu_kernels.push_back(READER_1);
+        }
+        if (pack_to_stage) {
+            wu_kernels.push_back(WRITER);
         }
         work_units.push_back(WorkUnitSpec{
             .name = "grid_sample_bilinear",
@@ -507,9 +540,44 @@ ttnn::device_operation::ProgramArtifacts GridSampleBilinearProgramFactory::creat
         }
     }
 
-    // Writer kernel (interleaved only)
-    bool has_writer = !is_sharded;
-    if (has_writer) {
+    // An output stick holds grid_batching_factor points side by side when batch_output_channels is set.
+    const uint32_t points_per_output_stick = batch_output_channels ? grid_batching_factor : 1U;
+    const bool has_writer = !is_sharded || pack_to_stage;
+    if (pack_to_stage) {
+        KernelSpec::CompilerOptions::Defines writer_defines;
+        KernelSpec::CompileTimeArgs writer_compile_time_args = {
+            {"entries_per_stick", points_per_output_stick},
+            {"entry_nbytes", channels_per_shard * output_tensor.element_size()},
+        };
+        if (is_sharded) {
+            writer_defines.emplace("OUTPUT_SHARDED", "1");
+            writer_compile_time_args["output_stick_stride"] = output_tensor.buffer()->aligned_page_size();
+        }
+        kernels.push_back(KernelSpec{
+            .unique_id = WRITER,
+            .source = "ttnn/cpp/ttnn/operations/experimental/quasar/grid_sample/device/kernels/dataflow/"
+                      "writer_grid_sample_stage.cpp",
+            .compiler_options = {.defines = std::move(writer_defines)},
+            .dfb_bindings =
+                {
+                    DFBBinding{
+                        .dfb_spec_name = STAGE,
+                        .accessor_name = "stage",
+                        .endpoint_type = DFBEndpointType::CONSUMER,
+                    },
+                },
+            .tensor_bindings =
+                {
+                    TensorBinding{
+                        .tensor_parameter_name = OUTPUT,
+                        .accessor_name = "output",
+                    },
+                },
+            .compile_time_args = std::move(writer_compile_time_args),
+            .runtime_arg_schema = {.runtime_arg_names = {"num_sticks_to_write", "start_stick_id"}},
+            .hw_config = ttnn::create_writer_datamovement_config(),
+        });
+    } else if (has_writer) {
         kernels.push_back(KernelSpec{
             .unique_id = WRITER,
             .source = "ttnn/cpp/ttnn/operations/experimental/quasar/grid_sample/device/kernels/dataflow/"
@@ -556,6 +624,14 @@ ttnn::device_operation::ProgramArtifacts GridSampleBilinearProgramFactory::creat
                     reader1_run_args.runtime_arg_values,
                     core,
                     {{"global_grid_stick_start", i * grid_nsticks_per_core}});
+            }
+            if (has_writer) {
+                // The stage writer drains every point the compute kernel packs for this core's output shard.
+                AddRuntimeArgsForNode(
+                    writer_run_args.runtime_arg_values,
+                    core,
+                    {{"num_sticks_to_write", grid_batching_factor * grid_nsticks_per_core / points_per_output_stick},
+                     {"start_stick_id", 0U}});
             }
         }
     } else {
@@ -604,6 +680,7 @@ ttnn::device_operation::ProgramArtifacts GridSampleBilinearProgramFactory::creat
         .name = "grid_sample_bilinear",
         .kernels = std::move(kernels),
         .dataflow_buffers = std::move(dfbs),
+        .scratchpads = std::move(scratchpads),
         .tensor_parameters =
             {
                 TensorParameter{.unique_id = INPUT, .spec = input_mesh_tensor.tensor_spec()},

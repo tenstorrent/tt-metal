@@ -33,12 +33,11 @@ import types
 from types import SimpleNamespace
 
 import torch
-import torch.nn.functional as F
 
 _IDENTITY = lambda *a, **k: (lambda f: f)  # noqa: E731
 
 
-def _module(name: str, **attrs) -> types.ModuleType:
+def stub_module(name: str, **attrs) -> types.ModuleType:
     mod = types.ModuleType(name)
     mod.__dict__.update(attrs)
     mod.__path__ = []
@@ -71,47 +70,48 @@ def _install_stubs(code_root: str) -> None:
     torch.library.triton_op = _IDENTITY
     torch.library.wrap_triton = lambda f: f
 
-    triton = _module("triton", jit=lambda f=None, **k: (f if f is not None else (lambda g: g)), cdiv=lambda a, b: -(-a // b),
+    triton = stub_module("triton", jit=lambda f=None, **k: (f if f is not None else (lambda g: g)), cdiv=lambda a, b: -(-a // b),
                      next_power_of_2=lambda n: 1 << (int(n) - 1).bit_length(), autotune=_IDENTITY,
                      Config=_Anything(), heuristics=_IDENTITY)  # fmt: skip
-    triton.language = _module("triton.language", constexpr=_Constexpr, float32=None, bfloat16=None, int32=None)
-    _module("flash_attn_interface", flash_attn_3_cuda=_Anything(), flash_attn_func=_Anything())
-    _module("magi_attn_extensions")
-    _module("magi_attn_extensions.fa3_interface_with_sink", FA3VarlenFuncWithSink=_Anything(),
+    triton.language = stub_module("triton.language", constexpr=_Constexpr, float32=None, bfloat16=None, int32=None)
+    stub_module("flash_attn_interface", flash_attn_3_cuda=_Anything(), flash_attn_func=_Anything())
+    stub_module("magi_attn_extensions")
+    stub_module("magi_attn_extensions.fa3_interface_with_sink", FA3VarlenFuncWithSink=_Anything(),
             fa3_func_with_sink=_Anything(), fa3_varlen_func_with_sink=_Anything())  # fmt: skip
-    _module("magi_compiler", magi_compile=_IDENTITY, magi_register_custom_op=_IDENTITY)
-    _module("magi_compiler.api", magi_register_custom_op=_IDENTITY)
-    _module("magi_compiler.config", CompileConfig=object)
+    stub_module("magi_compiler", magi_compile=_IDENTITY, magi_register_custom_op=_IDENTITY)
+    stub_module("magi_compiler.api", magi_register_custom_op=_IDENTITY)
+    stub_module("magi_compiler.config", CompileConfig=object)
     try:
         import einops  # noqa: F401
     except ImportError:  # only the RoPE table repeat is used on CPU
+
         def repeat(t, pattern, **_):
             assert pattern in ("... d -> ... 1 (2 d)", "... d -> ... 1 (d 2)"), pattern
             t = t.unsqueeze(-2)
             return torch.cat([t, t], -1) if "(2 d)" in pattern else t.repeat_interleave(2, -1)
 
-        _module("einops", repeat=repeat, rearrange=_Anything())
-    _module("flash_attn")
-    _module("flash_attn.layers")
-    _module("flash_attn.layers.rotary", apply_rotary_emb=lambda x, cos, sin, interleaved=False: _rope(x, cos, sin))
+        stub_module("einops", repeat=repeat, rearrange=_Anything())
+    stub_module("flash_attn")
+    stub_module("flash_attn.layers")
+    stub_module("flash_attn.layers.rotary", apply_rotary_emb=lambda x, cos, sin, interleaved=False: _rope(x, cos, sin))
 
-    inference = _module("inference")
+    inference = stub_module("inference")
     inference.__path__ = [os.path.join(code_root, "inference")]
     psm = SimpleNamespace(get_world_size=lambda *_: 1, get_parallel_group=lambda *_: None, get_local_rank=lambda *_: 0)
-    _module("inference.infra")
-    _module("inference.infra.distributed", psm=psm)
-    _module("inference.infra.parallelism")
-    _module("inference.infra.parallelism.all_to_all_primitive", batch_scatter_head_gather_seqlen=_Anything(),
+    stub_module("inference.infra")
+    stub_module("inference.infra.distributed", psm=psm)
+    stub_module("inference.infra.parallelism")
+    stub_module("inference.infra.parallelism.all_to_all_primitive", batch_scatter_head_gather_seqlen=_Anything(),
             scatter_seqlen_gather_head=_Anything())  # fmt: skip
-    _module("inference.infra.parallelism.context_parallel", ulysses_scheduler=_Anything())
-    _module("inference.utils", env_is_true=lambda *_: False)
-    _module("inference.common")
-    _module("inference.common.magi2_config", ModelConfig=SimpleNamespace, MoEConfig=SimpleNamespace,
+    stub_module("inference.infra.parallelism.context_parallel", ulysses_scheduler=_Anything())
+    stub_module("inference.utils", env_is_true=lambda *_: False)
+    stub_module("inference.common")
+    stub_module("inference.common.magi2_config", ModelConfig=SimpleNamespace, MoEConfig=SimpleNamespace,
             Magi2RefinerModelConfig=SimpleNamespace)  # fmt: skip
     route = _load("inference.flash_mh_moe.route", os.path.join(code_root, "inference/flash_mh_moe/route.py"))
-    _module("inference.flash_mh_moe", compute_topk_probs_and_indices=route.compute_topk_probs_and_indices,
+    stub_module("inference.flash_mh_moe", compute_topk_probs_and_indices=route.compute_topk_probs_and_indices,
             flash_mh_moe_global_sort=route.flash_mh_moe_global_sort, flash_mh_moe_fwd=_mh_moe_fwd)  # fmt: skip
-    _module("inference.model")
+    stub_module("inference.model")
 
 
 def _load(name: str, path: str) -> types.ModuleType:
@@ -124,13 +124,6 @@ def _load(name: str, path: str) -> types.ModuleType:
 
 def _rope(x, cos, sin):
     return _PREVIEW.apply_rotary_emb_torch(x, cos, sin)
-
-
-def swiglu7_ref(x: torch.Tensor) -> torch.Tensor:
-    return _PREVIEW.swiglu7(x)
-
-
-# ---------------------------------------------------------------- replaced GPU kernels
 
 
 def attention_bf16_inputs(q, k, v, scale, mask=None, sink=None):
@@ -182,7 +175,7 @@ def _mh_moe_fwd(x, gather_ids, probs, expert_offsets, W_gate, W_up, W_down):
         xs = x[tok, h].float()
         gate = xs @ W_gate[g].float()
         up = xs @ W_up[g].float()
-        act = (gate.clamp(max=7.0) * torch.sigmoid(1.702 * gate.clamp(max=7.0)) * (up.clamp(-7.0, 7.0) + 1))
+        act = gate.clamp(max=7.0) * torch.sigmoid(1.702 * gate.clamp(max=7.0)) * (up.clamp(-7.0, 7.0) + 1)
         hidden = act.to(W_down.dtype).float()
         out[:, h].index_add_(0, tok, (hidden @ W_down[g].float()) * probs[a:b].float().unsqueeze(-1))
     return out.to(x.dtype)
@@ -192,13 +185,10 @@ class WindowMask:
     """Refiner block-window mask over the refiner's token order, from `reference_magi2.RefinerWindowGeometry`."""
 
     geometry = None
-    full = False  # diagnostics: every query attends every key
 
     @classmethod
     def dense(cls) -> torch.Tensor:
         g = cls.geometry
-        if cls.full:
-            return torch.ones(g.n_tokens, g.n_tokens, dtype=torch.bool)
         mask = torch.zeros(g.n_tokens, g.n_tokens, dtype=torch.bool)
         for w in range(g.n_windows):
             rows = slice(int(g.block_start[w]), int(g.block_end[w]))
@@ -214,9 +204,6 @@ def _flex_flash_attn_with_cp(q, k, v, q_ranges, k_ranges, attn_type_map, max_seq
     out = attention_bf16_inputs(q[0].transpose(0, 1), k[0].transpose(0, 1), v[0].transpose(0, 1),
                                 q.shape[-1] ** -0.5, mask=mask)  # fmt: skip
     return out.transpose(0, 1).bfloat16()
-
-
-# ---------------------------------------------------------------- import
 
 
 _PREVIEW = None

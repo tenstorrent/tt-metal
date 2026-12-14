@@ -90,36 +90,6 @@ void moreh_linear_backward(
     }
 }
 
-namespace {
-
-// Works around a ttnn bug, https://github.com/tenstorrent/tt-metal/issues/64288: ttnn labels a matmul's output with
-// its operands' shard dims copied as they are. A weight stored [out, in] and sharded by output rows is Shard(-2), so
-// the output is labelled Shard(-2), the sequence, though each device holds a slice of its last dim. Remove this once
-// ttnn labels matmul outputs itself.
-void fix_ttnn_linear_output_topology(const ttnn::Tensor& weight, ttnn::Tensor& output) {
-    using Shard = tt::tt_metal::distributed::MeshMapperConfig::Shard;
-    if (weight.device() == nullptr || weight.device()->shape().mesh_size() == 1U) {
-        return;
-    }
-    const auto weight_placements = core::distributed::placements_per_axis(weight);
-    const int weight_rank = static_cast<int>(weight.logical_shape().rank());
-    // The output's label is read only if it needs fixing, which most linears' outputs do not.
-    std::optional<ttsl::SmallVector<tt::tt_metal::distributed::MeshMapperConfig::Placement>> placements;
-    for (size_t axis = 0; axis < weight_placements.size(); ++axis) {
-        if (core::distributed::shard_dim(weight_placements[axis], weight_rank) == weight_rank - 2) {
-            if (!placements) {
-                placements = core::distributed::placements_per_axis(output);
-            }
-            (*placements)[axis] = Shard{static_cast<int>(output.logical_shape().rank()) - 1};
-        }
-    }
-    if (placements) {
-        core::distributed::set_placements_per_axis(output, *placements);
-    }
-}
-
-}  // namespace
-
 autograd::TensorPtr linear_op(
     const autograd::TensorPtr& tensor, const autograd::TensorPtr& weight, const autograd::TensorPtr& bias) {
     auto out = autograd::create_tensor();
@@ -139,7 +109,11 @@ autograd::TensorPtr linear_op(
         /* activation */ std::nullopt,
         /* compute_kernel_config */ core::ComputeKernelConfig::matmul(),
         /* core_grid */ core_grid);
-    fix_ttnn_linear_output_topology(weight->get_value(), value);
+    // Works around https://github.com/tenstorrent/tt-metal/issues/64288: ttnn labels a matmul's output with its
+    // operands' shard dims copied as they are. A weight stored [out, in] and sharded by output rows is Shard(-2), so
+    // the output is labelled Shard(-2), the sequence, though each device holds a slice of its last dim. Remove this
+    // once ttnn labels matmul outputs itself.
+    core::distributed::relabel_output_shard_dim(weight->get_value(), -2, value, -1);
     out->set_value(value);
 
     autograd::GradFunction grad = [weight, bias, tensor, out]() {

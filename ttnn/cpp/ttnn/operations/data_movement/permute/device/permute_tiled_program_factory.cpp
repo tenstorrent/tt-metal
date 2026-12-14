@@ -6,7 +6,7 @@
 #include <tt-metalium/workload/legacy/host_api.hpp>
 #include <tt-metalium/utils/work_split.hpp>
 #include <vector>
-#include <tt-metalium/discovery/hal.hpp>
+#include <tt-metalium/experimental/mesh_device_properties.hpp>
 #include <tt-metalium/workload/specification/program_spec.hpp>
 #include <tt-metalium/workload/run_args/program_run_args.hpp>
 #include "ttnn/operations/core/data_movement_kernel/datamovement_kernel_config.hpp"
@@ -82,9 +82,9 @@ ttsl::SmallVector<uint32_t> get_inverse_permutation(const ttsl::SmallVector<uint
 }
 
 uint32_t get_buffer_alignment(const ttnn::Tensor& tensor) {
-    return (
-        tensor.memory_config().buffer_type() == tt::tt_metal::BufferType::DRAM ? tt::tt_metal::hal::get_dram_alignment()
-                                                                               : tt::tt_metal::hal::get_l1_alignment());
+    const auto props = tt::tt_metal::experimental::get_device_properties(*tensor.device());
+    return tensor.memory_config().buffer_type() == tt::tt_metal::BufferType::DRAM ? props.dram_alignment()
+                                                                                  : props.node_local_mem_alignment();
 }
 
 }  // namespace detail
@@ -101,7 +101,8 @@ ttnn::device_operation::ProgramArtifacts PermuteDeviceOperation::MultiCoreTileIn
     const auto& input_mesh_tensor = input_tensor.mesh_tensor();
     const auto& output_mesh_tensor = output_tensor.mesh_tensor();
 
-    tt::DataFormat cb_data_format = tt::tt_metal::cb_dataformat_for(input_tensor.dtype());
+    tt::DataFormat cb_data_format =
+        bit_exact_compute_format(tt::tt_metal::cb_dataformat_for(input_tensor.dtype()), input_tensor.device()->arch());
     uint32_t input_page_size = detail::tile_size(input_tensor);
     uint32_t num_tiles = detail::num_tiles(tensor_return_value);
     uint32_t num_input_pages_to_read = 2;
@@ -301,7 +302,8 @@ ttnn::device_operation::ProgramArtifacts PermuteDeviceOperation::MultiCoreTileRo
     const auto& input_mesh_tensor = input_tensor.mesh_tensor();
     const auto& output_mesh_tensor = output_tensor.mesh_tensor();
 
-    tt::DataFormat cb_data_format = tt::tt_metal::cb_dataformat_for(input_tensor.dtype());
+    tt::DataFormat cb_data_format =
+        bit_exact_compute_format(tt::tt_metal::cb_dataformat_for(input_tensor.dtype()), input_tensor.device()->arch());
     uint32_t input_page_size = detail::tile_size(input_tensor);
 
     uint32_t num_tiles = detail::num_tiles(input_tensor);
@@ -722,7 +724,8 @@ ttnn::device_operation::ProgramArtifacts PermuteDeviceOperation::MultiCoreTiledG
 
     all_cores = num_cores > padded_num_cores ? all_cores : padded_all_cores;
 
-    tt::DataFormat cb_data_format = tt::tt_metal::cb_dataformat_for(input_tensor.dtype());
+    tt::DataFormat cb_data_format =
+        bit_exact_compute_format(tt::tt_metal::cb_dataformat_for(input_tensor.dtype()), input_tensor.device()->arch());
     // Each cb_in entry has misalignment spare bytes for the reader to bounce a misaligned source line into place.
     // Quasar's unpacker steps through a DFB one whole tile per entry, so there the reader bounces through a scratchpad.
     const bool bounce_in_scratchpad = (misalignment > 0) && (input_tensor.device()->arch() == tt::ARCH::QUASAR);

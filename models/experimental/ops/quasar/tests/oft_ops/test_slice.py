@@ -177,7 +177,32 @@ def test_slice_write_sharded(ttnn_mesh_device, reset_seeds, out_shape, num_slice
     def in_mem(rows):
         return U.resolve_memcfg(("hs", (math.ceil(rows * w / U.MODEL_NUM_CORES), c)), mesh)
 
-    _run_slice_write(mesh, out_shape, num_slices, U.DTYPES[dt], layout, in_mem)
+    U.xfail_bf8_on_quasar(dt)
+    _run_slice_write(mesh, out_shape, num_slices, U.bf8_dtype(dt), layout, in_mem)
+
+
+@U.with_default_mesh()
+@pytest.mark.parametrize(
+    "out_shape, shard_h", [pytest.param((1, 8, 32, LAT_C), 144, id="proxy-topdown-out-rm-c256-2cores-partial")]
+)
+def test_slice_write_sharded_small(ttnn_mesh_device, reset_seeds, out_shape, shard_h):
+    """Row-major height-sharded source whose last core holds fewer sticks than its shard.
+
+    256 sticks over 2 x 144-stick shards: the second core holds 112. The writer pops batches of
+    8 sticks, so it stops 32 short of the shard. On Quasar the reader must push only the sticks
+    the writer pops: an entry left unpopped hangs the program at kernel exit (#68067).
+    """
+    _, _, _, c = out_shape
+    cores = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(1, 0))})
+
+    def in_mem(rows):
+        return ttnn.MemoryConfig(
+            ttnn.TensorMemoryLayout.HEIGHT_SHARDED,
+            ttnn.BufferType.L1,
+            ttnn.ShardSpec(cores, [shard_h, c], ttnn.ShardOrientation.ROW_MAJOR),
+        )
+
+    _run_slice_write(ttnn_mesh_device, out_shape, 1, ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT, in_mem)
 
 
 @U.with_default_mesh()
@@ -193,3 +218,30 @@ def test_slice_write(ttnn_mesh_device, reset_seeds, out_shape):
     _run_slice_write(
         ttnn_mesh_device, out_shape, 2, ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT, lambda rows: ttnn.L1_MEMORY_CONFIG
     )
+
+
+@U.with_default_mesh()
+@pytest.mark.parametrize(
+    "in_shape",
+    [
+        pytest.param((1, 1, 256, 16), id="proxy-dram-rm-c16-step2"),
+        pytest.param((1, 1, 257, 16), id="proxy-dram-rm-c16-step2-uneven"),
+    ],
+)
+def test_slice_write_strided_last_dim(ttnn_mesh_device, reset_seeds, in_shape):
+    """Interleaved ROW_MAJOR DRAM source written into every other element of the last dim.
+
+    Not an OFT shape: covers batch sizing in the interleaved path. Each core's batch must fit the
+    input dataflow buffer and the strided writer's output-row scratchpad. With Quasar's 64-B DRAM
+    alignment the shared op's per-core batch size is larger than both for these shapes; 257 rows
+    also splits unevenly over two cores.
+    """
+    mesh = ttnn_mesh_device
+    n, h, w, c = in_shape
+    x = U.torch_rand(in_shape)
+    expected = torch.zeros((n, h, w, 2 * c), dtype=torch.bfloat16)
+    tt_out = U.to_tt(expected, mesh, layout=ttnn.ROW_MAJOR_LAYOUT)
+    expected[..., 0::2] = x
+    tt_x = U.to_tt(x, mesh, layout=ttnn.ROW_MAJOR_LAYOUT)
+    U.op("slice_write", experimental=True)(tt_x, tt_out, [0, 0, 0, 0], [n, h, w, 2 * c], [1, 1, 1, 2])
+    U.assert_lossless(expected, tt_out, mesh_device=mesh)
