@@ -1095,6 +1095,7 @@ def init_kvpe_cache(
     full_mesh=False,
     tp_axis=None,
     bank_aligned=False,
+    interleaved=False,
 ):
     """
     Initialize KVPE cache for MLA.
@@ -1182,7 +1183,7 @@ def init_kvpe_cache(
         dtype,
         layout,
         mesh_device,
-        kv_mem_config,
+        ttnn.DRAM_MEMORY_CONFIG if interleaved else kv_mem_config,
     )
     DRAMZeroFill.op(kvpe_cache)
 

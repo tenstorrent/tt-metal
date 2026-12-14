@@ -212,7 +212,12 @@ ProgramDescriptor IndexerFusedProgramFactory::create_descriptor(
     for (const auto& c : pl::q_cbs(plan, kb_q, rope_rows, row_blocks)) {
         desc.cbs.push_back(local_cb(c, q_group));
     }
-    for (const auto& c : pl::a_cbs(plan, depth_wp, row_blocks)) {
+    // Retain the BFP8 planner budget and blocking in both arms. Only the final K pack
+    // changes format. A BFP4 page fits within the BFP8 reservation.
+    for (auto c : pl::a_cbs(plan, depth_wp, row_blocks)) {
+        if (c.id == ifa::cb::K_CACHE) {
+            c.dtype = cache.dtype();
+        }
         desc.cbs.push_back(local_cb(c, a_group));
     }
     for (const auto& c : pl::port_cbs(plan, row_blocks)) {
@@ -552,7 +557,7 @@ ProgramDescriptor IndexerFusedProgramFactory::create_descriptor(
         c[ct::SP] = plan.sp;
         c[ct::S] = plan.in.S;
         c[ct::L] = plan.L;
-        c[ct::CACHE_TILE_BYTES] = bf8_tile;
+        c[ct::CACHE_TILE_BYTES] = dtype_tile_bytes(cache.dtype());
         c[ct::WEIGHTS_TILE_BYTES] = bf16_tile;
         c[ct::POS_PAGE_BYTES] = pos_page;
         c[ct::POS_IS_SCALAR] = pos_scalar ? 1u : 0u;

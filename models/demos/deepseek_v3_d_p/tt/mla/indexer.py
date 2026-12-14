@@ -1155,6 +1155,15 @@ class TtIndexerBase:
         # mesh itself is the block-cyclic ring: one full-mesh snake replaces the SP ring plus a TP leg.
         # cluster_axis=None is what selects it; the op resolves the snake across both mesh axes.
         k_local = index_kv_cache
+        score_layers = self._index_cache_layers
+        if k_local.dtype == ttnn.bfloat4_b or os.getenv("GLM53_COMPARE") == "layout":
+            # Comparison only. Widen one compacted layer for the BFP8 ring and keep
+            # the original score fidelity. Runtime slot selection needs a different path.
+            assert metadata is None and self._use_fused_stem
+            slot = k_local[cache_batch_idx : cache_batch_idx + 1, :, :, :]
+            k_local = ttnn.typecast(slot, ttnn.bfloat8_b) if slot.dtype == ttnn.bfloat4_b else slot
+            cache_batch_idx = cache_layer_idx = 0
+            score_layers = 1
         k_full = self.tt_ccl.get_indexer_ring_k_buffer(local_k=k_local, sp_axis=None)
         # Trace-safe path: the start position, cache slot and valid length ride device tensors instead of
         # the host scalars a captured program would freeze at their capture-time values.
@@ -1206,7 +1215,7 @@ class TtIndexerBase:
             # batch-1 slab, so there is a slot to select; the reader recomposes user*layers + layer_idx.
             cache_batch_idx=None if traced else cache_batch_idx,
             cache_batch_idx_tensor=metadata[0] if traced else None,
-            index_cache_num_layers=self._index_cache_layers,
+            index_cache_num_layers=score_layers,
             index_cache_layer_idx=cache_layer_idx,
             # Full mesh leaves the sequence-axis roles empty: sp == mesh_size already expresses both the
             # sp*tp striping and the TP query split, so naming either axis would double-apply it.
