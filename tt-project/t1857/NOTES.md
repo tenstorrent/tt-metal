@@ -148,3 +148,47 @@ luma lines are read on raw clips; the serving host corrects them for users.
    through `fasth3-score --list` (may stay owed), dated section at the end of /home/smarton/fasth3/private/fl2v-ref/CELLS-base.md,
    one ROWS note with the per-cell verdict lines, preset proposal in the hand-off if A and B pass.
 5. Clean time (msg 5688 (1)): owed; every job so far ran at host load 62-68. Write the load beside the rows and say not clean.
+
+## State at 01:12 PST 12-14 (run 7280): cells B and s6 read and looked at
+
+luma lines are read on raw clips; the serving host corrects them for users.
+- Chain b1857 ended: jobs bfla (B-fl, broker 068), bsta (B-start), afl6a (A-fl arm s6, broker 073, exit 0 in 180 s). The
+  `CHAIN afl6a ... rc 2` line is the kit's send.sh being changed in place while the chain's bash read it (syntax error at
+  its line 105 after the job had ended and its box-hours row was written); no job failed. Rows copied to
+  /home/smarton/fasth3/data/t1857/out/{B-fl,B-start,A-fl}/, read with read1857.py (table.json per cell; A-fl now tw,s7,s6).
+- Scene B (old-town street, a camera pan; P 131.2, last picture 103.1, 28.1 under the first). Numbers, level - P at
+  frames 8 / 24 / 120 / middle, M - P, sharpness share of the twin at 24 / 120, last - L, seconds (load1):
+  B-fl tw s42 -10.3 -24.1 -35.4 -35.2 M-P -33.0 | last -4.1 | 13.57 s (59)   s7 s42 -14.8 -22.6 -35.3 -35.0 M-P -34.4 | 1.04 1.10 | last -3.0 | 24.27 s (66)
+  B-fl tw s43 -8.3 -17.9 -33.7 -33.3 M-P -33.1 | last -4.0 | 12.56 s (61)    s7 s43 -12.6 -20.0 -31.4 -31.2 M-P -32.4 | 1.05 1.08 | last -3.2 | 23.16 s (66)
+  B-fl tw s44 -8.2 -17.5 -34.9 -34.8 M-P -34.0 | last -4.0 | 12.71 s (61)    s7 s44 -12.1 -20.2 -34.5 -34.3 M-P -33.0 | 1.02 1.13 | last -2.6 | 23.10 s (65)
+  B-start tw s42 -8.3 -18.2 -32.3 -32.3 M-P -32.9 | 12.82 s (65)             s7 s42 -15.2 -20.6 -20.6 -20.7 M-P -27.9 | 1.02 1.04 | 23.35 s (62)
+  B-start tw s43 -7.4 -15.5 -33.4 -33.3 M-P -33.5 | 12.27 s (62)             s7 s43 -16.8 -28.7 -32.3 -32.2 M-P -28.9 | 1.04 1.08 | 22.52 s (62)
+  B-start tw s44 -9.3 -17.9 -39.9 -39.8 M-P -38.2 | 12.34 s (63)             s7 s44 -13.8 -28.2 -19.0 -18.5 M-P -18.5 | 1.05 1.04 | 22.51 s (64)
+  Last second of B-fl by the numbers: flash, jump, fade all False on both arms and all seeds; last frame within 10 of L on all.
+  Chip clock 1350 MHz on every row (one s7 row 1287-1350). Start noise equal between the arms on every seed and cell.
+- The level line on scene B: |M - P| > 20 on both arms (B-fl 0 of 3 kept for s7 and for the twin; B-start s7 1 of 3, twin
+  0 of 3). The scene is a pan: the bright sky leaves the frame in the first second and the last picture is 28.1 levels
+  under the first, so the level against P falls with the content. Near the end of B-fl both arms sit 3-4 under the last
+  picture, as frame 0 sits under P. The line misses by the rule as written and says nothing about the recipe on this
+  scene. The rule is not rewritten; said beside the rows.
+- The look on scene B (one reader per seed on the full-size frames, three claims checked by my own look: B-start s7 s42
+  f180 is the whole sheet collage; B-fl s7 s43 f060 has two postboxes and a ghosted second exposure where the twin's frame
+  is clean; B-fl s7 s44 f120 has the sign lettering and the lamp doubled):
+  B-fl s7: doubled objects (postbox, lamp, lettering laid twice) on 3 of 3, a ghosted dissolve at frame 218 (226 on s44)
+    on 3 of 3, sheet panels in frame on s42; cat seen 3 of 3; last frame meets 3 of 3. Look clean 0 of 3.
+  B-fl tw: s43 and s44 clean (cat seen, no doubles, text as the last picture, no dissolve); s42 sheet panels in frames
+    24 / 60 and cut-outs at 120. Look clean 2 of 3.
+  B-start s7: s42 and s44 end as the sheet collage with black bars (frames 180, 235, a cut after 120); doubled postbox
+    on 3 of 3; an extra person on s43; text with other letters 3 of 3. Look clean 0 of 3.
+  B-start tw: text with other letters on 3 of 3 (the sign's second word, which the start picture cuts off, a repeated
+    shop name on s42 / s44, a doubled shopfront on s44); cat seen 3 of 3; no sheet panel, no cut. Look clean 0 of 3.
+- Verdict by RULE-fl.txt: B-start s7 0 of 3 (level 1 of 3, look 0 of 3), B-fl s7 0 of 3 (level 0 of 3 by the line, look
+  0 of 3, clean last second by look 0 of 3: dissolve). s7 does not hold on scene B. No preset proposal.
+- Arm s6 on A-fl (6 forwards; not named in RULE-fl.txt, read by the same rule): level kept 3 of 3 (M-P -9.0 / -9.1 /
+  -8.5), cat seen at 60 / 120 / 180 on 3 of 3, look clean 3 of 3, last frame meets 3 of 3 (-3.4 / -3.1 / -3.4), flash /
+  jump / fade False on 3 of 3, sharpness share 1.02 1.01 / 0.98 0.93 / 0.96 0.92 (soft 0 of 3). 18.64 / 18.07 / 17.89 s
+  (load1 66-68, not clean). s6 passes A-fl 3 of 3.
+- No scene C (static camera) was run: with s7 failing on a pan, a second still scene would not change the answer for
+  serving, which cannot know the camera of a prompt. Named as a follow-up question instead.
+- Next: post1857.py on the box's CPUs (colour + difference videos, 2x crop pair, still flicker on raw frames and on the
+  equal encode beside Console's clip of scene A), sheet page, CELLS-base.md section, ROWS note, result.json.
