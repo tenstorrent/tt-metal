@@ -294,10 +294,9 @@ def test_quad_preset_bucket_ladder_is_aligned(task):
     validate_bucket_ladder(_PRESETS_BH[(4, 32)]["bucket_ladder"][task], 32 * ttnn.TILE_SIZE)
 
 
-def test_build_audio_encoder_is_unsharded_on_the_4x8_blackhole_preset_and_the_key_time_shards_it(monkeypatch):
-    """The reference soundtrack encoder as the pipeline builds it on a Blackhole Galaxy: unsharded by default.
-    `MINIMAX_H3_AUDIO_T_SHARD=1` shards time over the mesh columns through the audio CCL manager, stereo over the
-    rows."""
+def test_build_audio_encoder_time_shards_over_the_columns_of_the_4x8_blackhole_preset(monkeypatch):
+    """The reference soundtrack encoder as the pipeline builds it on a Blackhole Galaxy: stereo over the mesh rows,
+    time over its columns through the audio CCL manager. `MINIMAX_H3_AUDIO_T_SHARD=0` is the off switch."""
     built = {}
     monkeypatch.setattr(f"{MiniMaxH3Pipeline.__module__}.MiniMaxH3AudioEncoder", lambda **kwargs: built.update(kwargs))
     monkeypatch.setattr(f"{MiniMaxH3Pipeline.__module__}._is_host_rank", lambda: False)  # no build log, no device
@@ -313,12 +312,6 @@ def test_build_audio_encoder_is_unsharded_on_the_4x8_blackhole_preset_and_the_ke
     }
 
     monkeypatch.delenv("MINIMAX_H3_AUDIO_T_SHARD", raising=False)
-    assert _PRESETS_BH[(4, 8)]["audio_t_shard"] is False
-    pipeline.audio_t_shard = _audio_encoder_t_shard(_PRESETS_BH[(4, 8)])
-    pipeline._build_audio_encoder()
-    assert built["parallel_config"] is None and built["ccl_manager"] is None
-
-    monkeypatch.setenv("MINIMAX_H3_AUDIO_T_SHARD", "1")
     pipeline.audio_t_shard = _audio_encoder_t_shard(_PRESETS_BH[(4, 8)])
     pipeline._build_audio_encoder()
     assert (built["parallel_config"].factor, built["parallel_config"].mesh_axis) == (8, 1)
