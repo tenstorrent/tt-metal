@@ -98,7 +98,7 @@ metal2::ProgramRunArgs interleaved_run_args(const Tensor& input, const Tensor& o
 bool upsample_interleaved_is_shape_free(const UpsampleParams& operation_attributes, const Tensor& input_tensor) {
     // The writer steps through logical rows, so the rows split over the cores
     // must not include padding.
-    return operation_attributes.runtime_shapes && input_tensor.layout() == Layout::ROW_MAJOR &&
+    return operation_attributes.runtime_shape && input_tensor.layout() == Layout::ROW_MAJOR &&
            !input_tensor.is_sharded() && !operation_attributes.output_mem_config.is_sharded() &&
            input_tensor.logical_volume() != 0 && input_tensor.padded_shape() == input_tensor.logical_shape();
 }
@@ -128,11 +128,11 @@ ttnn::device_operation::ProgramArtifacts UpsampleMultiCoreInterleavedProgramFact
     const metal2::TensorParamName INPUT{"input"};
     const metal2::TensorParamName OUTPUT{"output"};
 
-    // Existing Metal 2.0 fork of the untilize op's compute kernel (created by the data_movement/fold
-    // port). Its binding names (dfb::src / dfb::out) and named args (per_core_block_cnt,
-    // per_core_block_tile_cnt) are the shared interface this factory must match; reused as-is.
+    // The untilize op's Metal 2.0 compute kernel that reads its block count at runtime. Its binding
+    // names (dfb::src / dfb::out) and named args (per_core_block_cnt, per_core_block_tile_cnt) are the
+    // shared interface this factory must match; reused as-is.
     constexpr const char* UNTILIZE_METAL2_KERNEL =
-        "ttnn/cpp/ttnn/operations/data_movement/untilize/device/kernels/compute/untilize_metal2.cpp";
+        "ttnn/cpp/ttnn/operations/data_movement/untilize/device/kernels/compute/untilize_variable_num_blocks_metal2.cpp";
 
     const auto& input = input_tensor;
     auto& output = output_tensor;
@@ -321,9 +321,8 @@ ttnn::device_operation::ProgramArtifacts UpsampleMultiCoreInterleavedProgramFact
         const std::uint32_t num_input_tiles_in_row =
             input.padded_shape()[-1] / input.tensor_spec().tile().get_tile_shape()[1];
 
-        // One compute kernel for both core groups. The block count per core is
-        // a runtime arg, so the groups differ only in their runtime args and
-        // the binary does not depend on the height.
+        // The block count per core is a runtime arg, so the binary does not
+        // depend on the height.
         spec.kernels.push_back(metal2::KernelSpec{
             .unique_id = COMPUTE,
             .source = std::filesystem::path{UNTILIZE_METAL2_KERNEL},

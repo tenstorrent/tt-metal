@@ -141,9 +141,10 @@ SliceTileRunArgs slice_tile_run_args(const SliceParams& args, const SliceInputs&
 bool slice_tile_program_is_row_free(const SliceParams& args, const SliceInputs& tensor_args) {
     const auto& input = tensor_args.input;
     const uint32_t rank = input.padded_shape().rank();
-    if (input.layout() != Layout::TILE || input.is_sharded() || rank < 2 || args.output_mem_config.is_sharded() ||
-        args.sub_core_grids.has_value() || args.use_tensor_args || tensor_args.start_tensor.has_value() ||
-        tensor_args.end_tensor.has_value() || tensor_args.preallocated_output.has_value()) {
+    if (!args.runtime_rows || input.layout() != Layout::TILE || input.is_sharded() || rank < 2 ||
+        args.output_mem_config.is_sharded() || args.sub_core_grids.has_value() || args.use_tensor_args ||
+        tensor_args.start_tensor.has_value() || tensor_args.end_tensor.has_value() ||
+        tensor_args.preallocated_output.has_value()) {
         return false;
     }
     for (uint32_t i = 0; i < rank; ++i) {
@@ -151,20 +152,7 @@ bool slice_tile_program_is_row_free(const SliceParams& args, const SliceInputs& 
             return false;
         }
     }
-    // Every value that follows the input's shape and the row bounds is a
-    // runtime argument; only the core set follows the output's tile count (see
-    // slice_tile_program_fills_grid).
     return true;
-}
-
-bool slice_tile_program_fills_grid(const SliceParams& args, const SliceInputs& tensor_args) {
-    uint64_t output_tiles = 1;
-    for (uint32_t i = 0; i < args.slice_start.rank(); ++i) {
-        output_tiles *= args.slice_end[i] - args.slice_start[i];
-    }
-    output_tiles /= TILE_HW;
-    const CoreCoord grid = tensor_args.input.device()->compute_with_storage_grid_size();
-    return output_tiles >= static_cast<uint64_t>(grid.x) * grid.y;
 }
 
 ttnn::device_operation::ProgramArtifacts SliceTileProgramFactory::create_program_artifacts(
@@ -272,9 +260,8 @@ ttnn::device_operation::ProgramArtifacts SliceTileProgramFactory::create_program
     };
 
     // A row-free program serves every input row count, and every output row
-    // count where slice_tile_program_fills_grid holds, so its tensors may
-    // differ from these in shape. Interleaved tiles keep their accessors at any
-    // shape.
+    // count that gives it the same cores, so its tensors may differ from these
+    // in shape. Interleaved tiles keep their accessors at any shape.
     TensorSpecRelaxations relaxations;
     relaxations.dynamic_tensor_shape = slice_tile_program_is_row_free(args, tensor_args);
 
@@ -315,7 +302,10 @@ SliceTileProgramFactory::cached_program_t SliceTileProgramFactory::create(
     // (#52651); a row-free hit recomputes them instead.
     // Do not retain non-owning references to the miss's tensors after this call.
     artifacts.run_params.tensor_args.clear();
-    return {std::move(program), {.run_args = std::move(artifacts.run_params)}};
+    return {
+        std::move(program),
+        {.run_args = std::move(artifacts.run_params),
+         .all_cores = std::get<CoreRangeSet>(artifacts.spec.work_units.front().target_nodes)}};
 }
 
 void SliceTileProgramFactory::override_runtime_arguments(
@@ -325,6 +315,9 @@ void SliceTileProgramFactory::override_runtime_arguments(
         // The hash leaves the rows out, so the counts, start tiles and dims may
         // differ from the miss's.
         auto [all_cores, run_args] = slice_tile_run_args(args, tensor_args, output);
+        TT_ASSERT(
+            all_cores == cached_program.shared_variables.all_cores,
+            "slice: a row-free cache hit split the work over other cores than the cached program's");
         cached_program.program.update_program_run_args(
             run_args, ttnn::device_operation::program_args_validation_mode());
         return;

@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "neighbor_pad_async_device_operation.hpp"
+#include "ttnn/operations/common/hash_without_rows.hpp"
 
 #include <algorithm>
 
@@ -152,7 +153,7 @@ Tensor NeighborPadAsyncDeviceOperation::create_output_tensors(
 
 ttsl::hash::hash_t NeighborPadAsyncDeviceOperation::compute_program_hash(
     const operation_attributes_t& args, const tensor_args_t& tensor_args) {
-    // runtime_shapes is not among the hashed attributes, so this is the default
+    // runtime_shape is not among the hashed attributes, so this is the default
     // hash.
     if (!neighbor_pad_async_is_shape_free(args, tensor_args)) {
         return ttsl::hash::hash_objects_with_default_seed(
@@ -180,18 +181,12 @@ ttsl::hash::hash_t NeighborPadAsyncDeviceOperation::compute_program_hash(
         }
         corner_sticks_per_row = std::min(args.pad2_left + args.pad2_right, num_sticks_per_halo_dim);
     }
-    const auto& layout = input.tensor_spec().tensor_layout();
     return tt::tt_metal::operation::hash_operation<NeighborPadAsyncDeviceOperation>(
         args,
-        shape.rank(),
-        shape[-1],
         outer_dim_size,
         corner_sticks_per_row,
         tensor_args.preallocated_output.has_value(),
-        layout.get_data_type(),
-        layout.get_page_config(),
-        layout.get_memory_config(),
-        layout.get_alignment());
+        ttnn::operations::common::hash_spec_row_width(input));
 }
 
 }  // namespace ttnn::experimental::prim
@@ -219,7 +214,7 @@ Tensor neighbor_pad_async(
     const std::optional<Tensor>& persistent_output_buffer,
     uint32_t logical_h,
     uint32_t t_front_pad,
-    bool runtime_shapes) {
+    bool runtime_shape) {
     using OperationType = ttnn::experimental::prim::NeighborPadAsyncDeviceOperation;
 
     auto* mesh_device = input_tensor.device();
@@ -251,7 +246,7 @@ Tensor neighbor_pad_async(
         persistent_output_buffer.has_value(),
         logical_h,
         t_front_pad,
-        runtime_shapes);
+        runtime_shape);
 
     auto tensor_args =
         OperationType::tensor_args_t{.input_tensor = input_tensor, .preallocated_output = persistent_output_buffer};

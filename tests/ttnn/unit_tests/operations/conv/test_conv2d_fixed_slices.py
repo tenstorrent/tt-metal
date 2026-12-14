@@ -98,6 +98,13 @@ CASES = {
     "5x5-pad2": dict(BASE, c=(64, 64), shard=BS, slice_hw=(32, 64), kernel=(5, 5), padding=(2, 2, 2, 2)),
     "asym-pad": dict(BASE, c=(64, 64), shard=BS, slice_hw=(32, 64), padding=(2, 0, 0, 1)),
     "no-bias": dict(BASE, c=(64, 64), shard=BS, slice_hw=(32, 64), padding=(1, 1, 1, 1), bias=False),
+    # Input rows narrower than the DRAM alignment (3 and 8 channels), or a
+    # channel share per core whose start is not aligned (16 channels on two
+    # columns), make padded_slice's reader take its non-aligned path, whose zero
+    # fill past the input stands in for the bottom and right padding.
+    "3to32-hs-pad1": dict(BASE, c=(3, 32), shard=HS, slice_hw=(32, 64), padding=(1, 1, 1, 1)),
+    "8to32-hs-pad1": dict(BASE, c=(8, 32), shard=HS, slice_hw=(32, 64), padding=(1, 1, 1, 1)),
+    "16-bs-pad1": dict(BASE, c=(16, 64), shard=BS, slice_hw=(32, 64), padding=(1, 1, 1, 1)),
 }
 
 
@@ -173,7 +180,7 @@ def test_conv2d_fixed_slices(device, case):
     print(f"new program-cache entries per size: {entries}")
     # The first size builds the layer's programs and prepares the weights. After
     # it, every program is reused, the final flatten's too, as its
-    # RUNTIME_SHAPES mode serves every shape, also with fewer output tiles than
+    # RUNTIME_ROWS mode serves every shape, also with fewer output tiles than
     # cores.
     assert entries[1:] == [0] * (len(entries) - 1), entries
 

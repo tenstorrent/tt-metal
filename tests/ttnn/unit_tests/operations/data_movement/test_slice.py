@@ -3180,9 +3180,9 @@ def test_slice_rm_into_one_row_block_shard_on_one_shard_column(device, rows, dty
     ids=["fewer_tiles_than_cores", "four_tiles"],
 )
 def test_tile_slice_small_output_one_program_over_input_rows(device, heads, out_rows):
-    """A tile slice whose output has fewer tiles than the grid has cores and is
-    the same at every input row count builds one program for all of them, and
-    each output is exact."""
+    """With runtime_rows, a tile slice whose output has fewer tiles than the
+    grid has cores and is the same at every input row count builds one program
+    for all of them, and each output is exact."""
     torch.manual_seed(0)
     grid = device.compute_with_storage_grid_size()
     assert heads * out_rows * 128 // (32 * 32) < grid.x * grid.y, "the case needs fewer output tiles than cores"
@@ -3190,7 +3190,7 @@ def test_tile_slice_small_output_one_program_over_input_rows(device, heads, out_
     def run(rows, start):
         torch_input = torch.randn(1, heads, rows, 128, dtype=torch.bfloat16)
         tt_input = ttnn.from_torch(torch_input, layout=ttnn.TILE_LAYOUT, device=device)
-        out = ttnn.slice(tt_input, [0, 0, start, 0], [1, heads, start + out_rows, 128])
+        out = ttnn.slice(tt_input, [0, 0, start, 0], [1, heads, start + out_rows, 128], runtime_rows=True)
         assert torch.equal(ttnn.to_torch(out), torch_input[:, :, start : start + out_rows, :])
 
     run(1152, 0)
@@ -3201,23 +3201,25 @@ def test_tile_slice_small_output_one_program_over_input_rows(device, heads, out_
 
 
 def test_tile_slice_small_outputs_of_different_sizes_get_their_own_programs(device):
-    """Small tile slice outputs follow their tile count in the core set, so one
-    with another tile count builds another program, and each output is exact."""
+    """Small tile slice outputs follow their tile count in the core set, also
+    with runtime_rows, so one with another tile count builds another program,
+    and each output is exact."""
     torch.manual_seed(0)
     torch_input = torch.randn(1, 1, 1024, 128, dtype=torch.bfloat16)
     tt_input = ttnn.from_torch(torch_input, layout=ttnn.TILE_LAYOUT, device=device)
     entries = []
     for out_rows in [32, 64, 96]:
-        out = ttnn.slice(tt_input, [0, 0, 0, 0], [1, 1, out_rows, 128])
+        out = ttnn.slice(tt_input, [0, 0, 0, 0], [1, 1, out_rows, 128], runtime_rows=True)
         assert torch.equal(ttnn.to_torch(out), torch_input[:, :, :out_rows, :])
         entries.append(device.num_program_cache_entries())
     assert entries[0] < entries[1] < entries[2]
 
 
 def test_tile_slice_large_outputs_one_program_over_output_rows(device):
-    """A tile slice with at least one output tile per core uses the whole grid
-    at every size, so outputs with other row counts, from inputs with other row
-    counts, reuse one program, and each output is exact."""
+    """With runtime_rows, a tile slice with at least one output tile per core
+    uses the whole grid at every size, so outputs with other row counts, from
+    inputs with other row counts, reuse one program, and each output is
+    exact."""
     torch.manual_seed(0)
     grid = device.compute_with_storage_grid_size()
     cores = grid.x * grid.y
@@ -3226,7 +3228,7 @@ def test_tile_slice_large_outputs_one_program_over_output_rows(device):
         assert out_rows * 256 // (32 * 32) >= cores, "the case needs at least one output tile per core"
         torch_input = torch.randn(1, 1, rows, 256, dtype=torch.bfloat16)
         tt_input = ttnn.from_torch(torch_input, layout=ttnn.TILE_LAYOUT, device=device)
-        out = ttnn.slice(tt_input, [0, 0, start, 0], [1, 1, start + out_rows, 256])
+        out = ttnn.slice(tt_input, [0, 0, start, 0], [1, 1, start + out_rows, 256], runtime_rows=True)
         assert torch.equal(ttnn.to_torch(out), torch_input[:, :, start : start + out_rows, :])
 
     tiles = 4 * cores
@@ -3239,3 +3241,42 @@ def test_tile_slice_large_outputs_one_program_over_output_rows(device):
     ]:
         run(rows, start, out_rows)
     assert device.num_program_cache_entries() == entries
+
+
+@pytest.mark.parametrize("fills_grid", [False, True], ids=["fewer_tiles_than_cores", "tile_per_core"])
+def test_tile_slice_row_free_hit_with_column_offset_and_batch(device, fills_grid):
+    """With runtime_rows, a tile slice of a batched input that also starts at a
+    column offset, and on the batch and head dims, reuses its program at new
+    input row counts and start rows, and each output is exact."""
+    torch.manual_seed(0)
+    grid = device.compute_with_storage_grid_size()
+    cores = grid.x * grid.y
+    # [2, 3] of [3, 3] outer slices, 128 of 256 columns from column 32: 4 tiles wide.
+    out_rows = 32 * (cores // 4 + 1) if fills_grid else 32
+    assert (6 * out_rows * 128 // (32 * 32) >= cores) == fills_grid
+
+    def run(rows, start):
+        torch_input = torch.randn(3, 3, rows, 256, dtype=torch.bfloat16)
+        tt_input = ttnn.from_torch(torch_input, layout=ttnn.TILE_LAYOUT, device=device)
+        out = ttnn.slice(tt_input, [1, 0, start, 32], [3, 3, start + out_rows, 160], runtime_rows=True)
+        assert torch.equal(ttnn.to_torch(out), torch_input[1:3, :, start : start + out_rows, 32:160])
+
+    run(out_rows + 64, 64)
+    entries = device.num_program_cache_entries()
+    for rows, start in [(out_rows + 128, 64), (out_rows + 320, 160), (2 * out_rows, 0)]:
+        run(rows, start)
+    assert device.num_program_cache_entries() == entries
+
+
+def test_tile_slice_without_runtime_rows_compiles_per_row_count(device):
+    """Without runtime_rows, the program cache keys a tile slice on its row
+    counts, as before the flag: each new input row count builds a program."""
+    torch.manual_seed(0)
+    entries = []
+    for rows in [256, 512, 768]:
+        torch_input = torch.randn(1, 1, rows, 128, dtype=torch.bfloat16)
+        tt_input = ttnn.from_torch(torch_input, layout=ttnn.TILE_LAYOUT, device=device)
+        out = ttnn.slice(tt_input, [0, 0, 64, 0], [1, 1, 128, 128])
+        assert torch.equal(ttnn.to_torch(out), torch_input[:, :, 64:128, :])
+        entries.append(device.num_program_cache_entries())
+    assert entries[0] < entries[1] < entries[2]

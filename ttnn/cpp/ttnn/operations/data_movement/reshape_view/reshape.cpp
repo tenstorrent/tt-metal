@@ -333,6 +333,20 @@ ttnn::Tensor reshape_rm(
         memory_config,
         sub_core_grid);
 }
+// A tiled reshape that keeps the last dim runs natively on
+// ReshapeViewTiledRowsProgramFactory. Its kernels take the shapes as runtime
+// args, so they compile once for every shape, and it keeps no page map.
+// Codegen's tile-rows program compiles per shape, so routing leaves these calls
+// to native. reshape_tiled asserts that each of them reaches that factory after
+// the squeeze to rank 3.
+static bool native_takes_row_factory(const ttnn::Tensor& tensor, const ttnn::Shape& logical_shape) {
+    const auto dtype = tensor.dtype();
+    const bool native_dtype = dtype == DataType::BFLOAT16 || dtype == DataType::FLOAT32 || dtype == DataType::INT32 ||
+                              dtype == DataType::UINT32 || is_block_float(dtype);
+    const auto& in = tensor.logical_shape();
+    return native_dtype && ttnn::prim::reshape_tiled_rows_layout(tensor) && logical_shape.rank() >= 2 &&
+           in[-1] == logical_shape[-1] && in[-2] != 0 && logical_shape[-2] != 0;
+}
 }  // namespace detail
 
 ttnn::Tensor PerformView(
@@ -391,7 +405,7 @@ ttnn::Tensor reshape_tiled(
     bool explicit_memory_config,
     const bool skip_padding_fill,
     const bool pad_value_explicit,
-    const bool runtime_shapes) {
+    const bool runtime_rows) {
     // fill_implicit_tile_padding takes float; integer pad is not bit-exact for all dtypes/values.
     const float fill_value = detail::pad_value_as_float(pad_value, tensor.dtype());
     // squeeze input tensor and requested shape to 3D
@@ -411,6 +425,10 @@ ttnn::Tensor reshape_tiled(
     const auto requested_padded_shape_3d = compute_padded_shape(requested_shape_3d);
     const auto input_padded_shape_3d = compute_padded_shape(input_tensor_shape_3d);
     auto tensor3d = PerformView(tensor, input_tensor_shape_3d, input_padded_shape_3d);
+    TT_ASSERT(
+        !detail::native_takes_row_factory(tensor, logical_shape) ||
+            ttnn::prim::reshape_view_tiled_keeps_last_dim(tensor3d, requested_shape_3d, requested_padded_shape_3d),
+        "A reshape routed to native for the row factory would take the page-map factory");
 
     if (memory_config.memory_layout() == TensorMemoryLayout::WIDTH_SHARDED ||
         memory_config.memory_layout() == TensorMemoryLayout::BLOCK_SHARDED ||
@@ -553,7 +571,7 @@ ttnn::Tensor reshape_tiled(
         updated_mem_config,
         recreate_mapping_tensor,
         sub_core_grid,
-        runtime_shapes);
+        runtime_rows);
 
     // Fill rules:
     //   - Block-float (BFLOAT8_B / BFLOAT4_B): ALWAYS fill (skip_padding_fill is ignored). The downstream
@@ -584,36 +602,6 @@ namespace ttnn::operations::data_movement::detail {
 namespace {
 
 enum class ReshapeImpl { ROUTED, NATIVE, CODEGEN };
-
-// A tiled reshape that keeps the last dim runs natively on
-// ReshapeViewTiledRowsProgramFactory. Its kernels take the shapes as runtime
-// args, so they compile once for every shape, and it keeps no page map. On a
-// Wormhole chip it beat codegen's tile-rows program on most such shapes (median
-// 0.78x of codegen's device time, 0.27x to 1.45x over 68 shapes), while
-// codegen's tile-rows program compiles per shape. So routing leaves these calls
-// to native. The worst case was a large unflatten with whole-tile C,
-// [1,1,4800,256] to [1,64,75,256], at 1.45x. This function must accept only
-// calls that reshape_view_tiled_keeps_last_dim accepts after the squeeze to
-// rank 3, or they land on the page-map factory.
-bool native_takes_row_factory(const ttnn::Tensor& tensor, const ttnn::Shape& logical_shape) {
-    using tt::constants::TILE_HEIGHT;
-    using tt::constants::TILE_WIDTH;
-    const auto dtype = tensor.dtype();
-    const bool native_dtype = dtype == DataType::BFLOAT16 || dtype == DataType::FLOAT32 || dtype == DataType::INT32 ||
-                              dtype == DataType::UINT32 || is_block_float(dtype);
-    if (tensor.layout() != Layout::TILE || !native_dtype || logical_shape.rank() < 2 ||
-        tensor.logical_shape().rank() < 2 || tensor.logical_shape()[-1] != logical_shape[-1]) {
-        return false;
-    }
-    const auto& tile = tensor.tensor_spec().tile();
-    const auto tile_shape = tile.get_tile_shape();
-    const auto face_shape = tile.get_face_shape();
-    const auto& in = tensor.logical_shape();
-    const auto& padded = tensor.padded_shape();
-    return tile_shape[0] == TILE_HEIGHT && tile_shape[1] == TILE_WIDTH && face_shape[0] == 16 && face_shape[1] == 16 &&
-           padded.rank() == in.rank() && padded[-1] == tt::round_up(in[-1], TILE_WIDTH) &&
-           padded[-2] == tt::round_up(in[-2], TILE_HEIGHT);
-}
 
 // The codegen plan when routing should take it. The padded shape and pad_value are free-function arguments the prim
 // never sees, so call_contract_violation checks them here.
@@ -863,7 +851,7 @@ ttnn::Tensor reshape_dispatch(
         explicit_memory_config,
         skip_padding_fill,
         pad_value_explicit,
-        reshape_map_mode == TileReshapeMapMode::RUNTIME_SHAPES);
+        reshape_map_mode == TileReshapeMapMode::RUNTIME_ROWS);
 }
 
 }  // namespace

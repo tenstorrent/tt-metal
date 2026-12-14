@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "untilize_with_unpadding_device_operation.hpp"
+#include "ttnn/operations/common/hash_without_rows.hpp"
 #include "ttnn/device_operation.hpp"
 
 #include <algorithm>
@@ -120,9 +121,13 @@ UntilizeWithUnpaddingDeviceOperation::program_factory_t UntilizeWithUnpaddingDev
 
 ttsl::hash::hash_t UntilizeWithUnpaddingDeviceOperation::compute_program_hash(
     const operation_attributes_t& operation_attributes, const Tensor& input) {
+    // The flag stays out of the full hash: where it has no effect, the program
+    // is the same either way.
     const auto full_hash = [&] {
+        auto without_flag = operation_attributes;
+        without_flag.runtime_rows = false;
         return ttsl::hash::hash_objects_with_default_seed(
-            ttsl::hash::type_hash<UntilizeWithUnpaddingDeviceOperation>, operation_attributes, input);
+            ttsl::hash::type_hash<UntilizeWithUnpaddingDeviceOperation>, without_flag, input);
     };
     // The flag is checked first, so that a call without it does not pay for
     // selecting the factory a second time.
@@ -136,7 +141,6 @@ ttsl::hash::hash_t UntilizeWithUnpaddingDeviceOperation::compute_program_hash(
     // The kernels take the counts at run time and the buffers follow the row
     // width; the output end is the output shape, of which only the last dim
     // shapes the program.
-    const auto& layout = input.tensor_spec().tensor_layout();
     return tt::tt_metal::operation::hash_operation<UntilizeWithUnpaddingDeviceOperation>(
         factory.index(),
         operation_attributes.output_tensor_end.rank(),
@@ -146,14 +150,8 @@ ttsl::hash::hash_t UntilizeWithUnpaddingDeviceOperation::compute_program_hash(
         operation_attributes.fp32_dest_acc_en,
         operation_attributes.enough_space_height,
         operation_attributes.sub_core_grids,
-        operation_attributes.runtime_shapes,
-        layout.get_data_type(),
-        layout.get_page_config(),
-        layout.get_memory_config(),
-        layout.get_alignment(),
-        input.logical_shape().rank(),
-        input.logical_shape()[-1],
-        input.padded_shape()[-1]);
+        operation_attributes.runtime_rows,
+        ttnn::operations::common::hash_spec_row_width(input));
 }
 
 void UntilizeWithUnpaddingDeviceOperation::validate_on_program_cache_miss(
@@ -654,7 +652,7 @@ Tensor untilize_with_unpadding(
     bool fp32_dest_acc_en,
     bool enough_space_height,
     const std::optional<CoreRangeSet>& sub_core_grids,
-    bool runtime_shapes) {
+    bool runtime_rows) {
     return ttnn::device_operation::launch<UntilizeWithUnpaddingDeviceOperation>(
         UntilizeWithUnpaddingParams{
             .output_tensor_end = output_tensor_end,
@@ -663,7 +661,7 @@ Tensor untilize_with_unpadding(
             .fp32_dest_acc_en = fp32_dest_acc_en,
             .enough_space_height = enough_space_height,
             .sub_core_grids = sub_core_grids,
-            .runtime_shapes = runtime_shapes},
+            .runtime_rows = runtime_rows},
         input_tensor);
 }
 

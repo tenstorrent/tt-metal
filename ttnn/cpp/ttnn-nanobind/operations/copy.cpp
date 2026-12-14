@@ -28,7 +28,7 @@ void bind_global_typecast(nb::module_& mod) {
         Keyword Args:
             memory_config (Optional[ttnn.MemoryConfig]): Memory configuration for the operation.
             output_tensor (Optional[ttnn.Tensor]): Preallocated tensor to store the output.
-            runtime_shapes (bool, optional): for a non-empty, unpadded interleaved ROW_MAJOR device tensor with an interleaved output and without sub_core_grids or a preallocated output, one program serves every row count of the same row width and rank from one row per core up, and a cache hit rewrites its per-core runtime args. Has no effect on other tensors. Defaults to `False`.
+            runtime_rows (bool, optional): for a non-empty, unpadded interleaved ROW_MAJOR device tensor with an interleaved output and without sub_core_grids or a preallocated output, one program serves every row count of the same row width and rank from one row per core up, and a cache hit rewrites its per-core runtime args. Has no effect on other tensors. Defaults to `False`.
 
         Returns:
             ttnn.Tensor: The tensor with the updated data type. The output tensor will be in the same layout as the input tensor and have the given data type.
@@ -74,7 +74,7 @@ void bind_global_typecast(nb::module_& mod) {
             nb::arg("memory_config") = nb::none(),
             nb::arg("output_tensor") = nb::none(),
             nb::arg("sub_core_grids") = nb::none(),
-            nb::arg("runtime_shapes") = false),
+            nb::arg("runtime_rows") = false),
         ttnn::overload_t(
             nb::overload_cast<
                 const Tensor&,
@@ -91,7 +91,7 @@ void bind_global_typecast(nb::module_& mod) {
             nb::arg("memory_config") = nb::none(),
             nb::arg("output_tensor") = nb::none(),
             nb::arg("sub_core_grids") = nb::none(),
-            nb::arg("runtime_shapes") = false));
+            nb::arg("runtime_rows") = false));
 }
 
 }  // namespace

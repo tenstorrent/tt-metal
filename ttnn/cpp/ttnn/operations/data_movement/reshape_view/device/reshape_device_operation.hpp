@@ -42,6 +42,6 @@ ttnn::Tensor reshape_view(
     const tt::tt_metal::MemoryConfig& output_mem_config,
     bool recreate_mapping_tensor,
     const std::optional<CoreRangeSet>& sub_core_grid,
-    bool runtime_shapes = false);
+    bool runtime_rows = false);
 
 }  // namespace ttnn::prim

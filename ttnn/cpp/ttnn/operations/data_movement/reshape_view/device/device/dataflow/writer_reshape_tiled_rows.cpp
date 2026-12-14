@@ -74,11 +74,10 @@ void kernel_main() {
         if (first_row + rows::TILE_ROWS > g.out_rows) {
             for (uint32_t row = g.out_rows - first_row; row < rows::TILE_ROWS; ++row) {
                 for (uint32_t face_col = 0; face_col < 2; ++face_col) {
-                    auto* run = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(
-                        working_base + rows::row_offset(row, face_col) * element_sz_bytes);
-                    for (uint32_t w = 0; w < run_row_bytes / sizeof(uint32_t); ++w) {
-                        run[w] = 0;
-                    }
+                    fill_with_val<uint32_t>(
+                        working_base + rows::row_offset(row, face_col) * element_sz_bytes,
+                        run_row_bytes / sizeof(uint32_t),
+                        0);
                 }
             }
         }

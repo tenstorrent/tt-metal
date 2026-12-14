@@ -77,7 +77,7 @@ class Flux2VaeDecoder(Module):
             local_query_attention=local_query_attention,
             # Layout conversions and row-major upsamples serve every image size
             # after warming one.
-            runtime_shapes=True,
+            runtime_shape=True,
         )
 
         if ctx.tp_axis is not None and ctx.ccl_manager is None:
@@ -87,12 +87,12 @@ class Flux2VaeDecoder(Module):
         channel_counts = [block_out_channels[-1], *block_out_channels[::-1]]
         eps = 1e-6
 
-        # Its rows follow the image size, so with runtime_shapes it takes one
+        # Its rows follow the image size, so with runtime_shape it takes one
         # matmul config for every row count. Otherwise the 1D kernel at up to
         # 128 rows per chip (256x256 on a 2x4 mesh) and the blocks picked by
         # the rows each compile a program of their own.
         self.post_quant_conv = Linear(
-            z_channels, z_channels, mesh_device=ctx.device, row_independent_matmul_config=ctx.runtime_shapes
+            z_channels, z_channels, mesh_device=ctx.device, row_independent_matmul_config=ctx.runtime_shape
         )
         self.conv_in = VaeConv2d(z_channels, channel_counts[0], kernel_size=3, padding=1, ctx=ctx)
 
@@ -287,7 +287,7 @@ class Flux2VaeDecoder(Module):
         n, h, w, c = z.shape
         hw = (h, w)
         # Tilizing the flat tensor pads only at its end, not per row of latents.
-        z = ttnn.to_layout(ttnn.reshape(z, (n, 1, h * w, c)), ttnn.TILE_LAYOUT, runtime_shapes=self._ctx.runtime_shapes)
+        z = ttnn.to_layout(ttnn.reshape(z, (n, 1, h * w, c)), ttnn.TILE_LAYOUT, runtime_rows=self._ctx.runtime_shape)
         # post_quant_conv is a per-position Linear, and the conv pyramid below
         # exchanges halos.
         z = self.post_quant_conv.forward(z)
@@ -319,11 +319,11 @@ class Flux2VaeDecoder(Module):
         return self.conv_out.forward(z, hw)
 
     @property
-    def runtime_shapes(self) -> bool:
+    def runtime_shape(self) -> bool:
         """Return whether the decoder's layout conversions and row-major
         upsamples use one program for every image size. The pipeline's
         float_to_uint8 follows this setting."""
-        return self._ctx.runtime_shapes
+        return self._ctx.runtime_shape
 
     def output_hw(self, hw: tuple[int, int]) -> tuple[int, int]:
         """Return the local (H, W) of the image decoded from latents of local
@@ -379,7 +379,7 @@ class Flux2VaeEncoder(Module):
             group_norm_max_block_rows=group_norm_max_block_rows,
             # As in the decoder, the layout conversions and halo exchanges serve
             # every image size after warming one.
-            runtime_shapes=True,
+            runtime_shape=True,
         )
 
         if ctx.tp_axis is not None and ctx.ccl_manager is None:
@@ -502,11 +502,11 @@ class Flux2VaeEncoder(Module):
         return self.conv_out.forward(x, hw)
 
     @property
-    def runtime_shapes(self) -> bool:
+    def runtime_shape(self) -> bool:
         """Return whether the encoder's layout conversions and halo exchanges
         use one program for every image size. The pipeline's flat_to_row_major
         of the latents follows this setting."""
-        return self._ctx.runtime_shapes
+        return self._ctx.runtime_shape
 
     def output_hw(self, hw: tuple[int, int]) -> tuple[int, int]:
         """Return the local (H, W) of the latents of an image of local size

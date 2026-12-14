@@ -699,7 +699,7 @@ class Flux2Pipeline(PipelineAPIMixin):
         # once here.
         def combined(spatial_rope: ttnn.Tensor, prompt_rope: ttnn.Tensor) -> ttnn.Tensor:
             parts = [prompt_rope, spatial_rope] if self.transformer.prompt_first else [spatial_rope, prompt_rope]
-            return ttnn.concat(parts, dim=2, runtime_shapes=True)
+            return ttnn.concat(parts, dim=2, runtime_rows=True)
 
         state.combined_rope_cos.update(combined(state.rope_cos.data, self.ts.tt_prompt_rope_cos), traced)
         state.combined_rope_sin.update(combined(state.rope_sin.data, self.ts.tt_prompt_rope_sin), traced)
@@ -787,7 +787,7 @@ class Flux2Pipeline(PipelineAPIMixin):
             # float_to_uint8 maps it in tiles and untilizes the flat tensor, and
             # the uint8 image is then made [N, H, W, 3] as a view.
             image_hw = self._vae_decoder.output_hw((tt_latents.shape[1], tt_latents.shape[2]))
-            tt_image = float_to_uint8(tt_decoded_output, runtime_shapes=self._vae_decoder.runtime_shapes)
+            tt_image = float_to_uint8(tt_decoded_output, runtime_shape=self._vae_decoder.runtime_shape)
             tt_image = ttnn.reshape(tt_image, (tt_image.shape[0], *image_hw, tt_image.shape[-1]))
             decoded_output = fast_device_to_host(
                 tt_image,
@@ -912,12 +912,8 @@ class Flux2Pipeline(PipelineAPIMixin):
         pixels = torch.from_numpy(np.asarray(image)).float()[None] / 127.5 - 1.0
         h_axis = self._vae_parallel.h_parallel.mesh_axis if self._vae_parallel.h_parallel is not None else None
         w_axis = self._vae_parallel.w_parallel.mesh_axis if self._vae_parallel.w_parallel is not None else None
-        # This is a workaround. It is converted to bfloat16 in torch, so
-        # from_torch converts nothing on the device. With float32 it would
-        # tilize, typecast and untilize there, and those programs take their
-        # per-core block count at compile time, so they would compile at every
-        # new reference size. Converting in ttnn on the host instead is slower
-        # (about 45 ms against 20 ms at 1024²).
+        # bfloat16 in torch, so from_torch does no device tilize/typecast, which compiles per size;
+        # converting in ttnn on the host is slower (about 45 ms against 20 ms at 1024²).
         tt_pixels = from_torch(
             pixels.to(torch.bfloat16),
             device=self._mesh_device,
@@ -941,7 +937,7 @@ class Flux2Pipeline(PipelineAPIMixin):
             flat_to_row_major(
                 tt_latents,
                 self._vae_encoder.output_hw((tt_pixels.shape[1], tt_pixels.shape[2])),
-                runtime_shapes=self._vae_encoder.runtime_shapes,
+                runtime_shape=self._vae_encoder.runtime_shape,
             ),
             self._mesh_device,
             self._vae_encoder.output_concat_dims(),

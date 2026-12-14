@@ -28,8 +28,15 @@ struct ReshapeViewTiledProgramFactory {
 // host-built page map and no DRAM for one. For interleaved tensors its
 // binaries do not depend on the shapes; a sharded tensor's accessor compiles
 // its shard shape in. reshape.cpp's native_takes_row_factory keeps the calls
-// this accepts away from codegen; change both together.
+// this accepts away from codegen; both use reshape_tiled_rows_layout.
 bool reshape_view_tiled_keeps_last_dim(const ReshapeViewParams& operation_attributes, const Tensor& input);
+bool reshape_view_tiled_keeps_last_dim(
+    const Tensor& input, const ttnn::Shape& output_shape, const ttnn::Shape& output_padded_shape);
+
+// Whether a tensor has the layout the row factory's kernels index: TILE layout
+// with standard 32x32 tiles of 16x16 faces, rank 2 or more, and only the last
+// two dims padded, each to whole tiles.
+bool reshape_tiled_rows_layout(const Tensor& tensor);
 
 struct ReshapeViewTiledRowsProgramFactory {
     static ttnn::device_operation::ProgramArtifacts create_program_artifacts(
@@ -47,7 +54,7 @@ struct ReshapeViewTiledRowsProgramFactory {
 };
 
 // Returns true when a row-factory program serves every shape with the same last
-// dim. That needs runtime_shapes, a tiled reshape that keeps the last dim, an
+// dim. That needs runtime_rows, a tiled reshape that keeps the last dim, an
 // interleaved input and output and no sub core grid. The program then runs on
 // the whole grid, and the cores past the work get no tiles.
 bool reshape_view_tiled_rows_is_shape_free(const ReshapeViewParams& operation_attributes, const Tensor& input);

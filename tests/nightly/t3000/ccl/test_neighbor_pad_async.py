@@ -257,7 +257,7 @@ def run_neighbor_pad_2d_impl(
     input_dtype,
     topology,
     use_persistent_output_buffer=False,
-    runtime_shapes=False,
+    runtime_shape=False,
 ):
     """Run fused 2D neighbor pad and compare per-device against golden."""
     mesh_shape = tuple(mesh_device.shape)
@@ -332,7 +332,7 @@ def run_neighbor_pad_2d_impl(
         memory_config=mem_config,
         topology=topology,
         persistent_output_buffer=persistent_output_buffer,
-        runtime_shapes=runtime_shapes,
+        runtime_shape=runtime_shape,
     )
     ttnn.synchronize_device(mesh_device, sub_device_ids=sub_device_stall_group)
 
@@ -527,7 +527,7 @@ def test_neighbor_pad_async_2d(
 NEIGHBOR_PAD_2D_SIZES = [[1, 1, 16, 32, 64], [1, 1, 24, 48, 64], [1, 1, 10, 40, 64], [1, 1, 16, 32, 64]]
 
 
-def run_neighbor_pad_2d_sizes(mesh_device, sizes, pad, runtime_shapes, persistent):
+def run_neighbor_pad_2d_sizes(mesh_device, sizes, pad, runtime_shape, persistent):
     entries = []
     for input_shape in sizes:
         run_neighbor_pad_2d_impl(
@@ -544,7 +544,7 @@ def run_neighbor_pad_2d_sizes(mesh_device, sizes, pad, runtime_shapes, persisten
             input_dtype=ttnn.bfloat16,
             topology=ttnn.Topology.Linear,
             use_persistent_output_buffer=persistent,
-            runtime_shapes=runtime_shapes,
+            runtime_shape=runtime_shape,
         )
         entries.append(mesh_device.num_program_cache_entries())
     return entries
@@ -555,7 +555,7 @@ def run_neighbor_pad_2d_sizes(mesh_device, sizes, pad, runtime_shapes, persisten
 @pytest.mark.parametrize("pad", [1, 2], ids=["pad1", "pad2"])
 @pytest.mark.parametrize("persistent", [False, True], ids=["new_output", "persistent"])
 @pytest.mark.parametrize("device_params", [{"fabric_config": ttnn.FabricConfig.FABRIC_1D}], indirect=True)
-def test_neighbor_pad_async_2d_runtime_shapes_one_program(mesh_device, pad, persistent, device_params):
+def test_neighbor_pad_async_2d_runtime_shape_one_program(mesh_device, pad, persistent, device_params):
     # One program serves every H and W; each call's outputs match the golden.
     # The input is written by from_torch on the host, so the counted entries are
     # the op's own.
@@ -566,15 +566,20 @@ def test_neighbor_pad_async_2d_runtime_shapes_one_program(mesh_device, pad, pers
 @pytest.mark.timeout(300)
 @pytest.mark.parametrize("mesh_device", [(2, 4)], ids=["2x4"], indirect=True)
 @pytest.mark.parametrize("device_params", [{"fabric_config": ttnn.FabricConfig.FABRIC_1D}], indirect=True)
-def test_neighbor_pad_async_2d_without_runtime_shapes_keeps_one_program_per_shape(mesh_device, device_params):
+def test_neighbor_pad_async_2d_without_runtime_shape_keeps_one_program_per_shape(mesh_device, device_params):
     entries = run_neighbor_pad_2d_sizes(mesh_device, NEIGHBOR_PAD_2D_SIZES, 1, False, False)
     assert entries[1] > entries[0] and entries[2] > entries[1] and entries[3] == entries[2], entries
 
 
-def run_neighbor_pad_flag_matches_per_shape(mesh_device, sizes, dims, pads, axes, num_links, logical_h, t_front_pad):
-    # Each size runs with runtime_shapes, a cache hit after the first, and
+def run_neighbor_pad_flag_matches_per_shape(
+    mesh_device, sizes, dims, pads, axes, num_links, logical_h, t_front_pad, shape_free=True
+):
+    # Each size runs with runtime_shape, a cache hit after the first, and
     # without it, a program of its own; the outputs must be equal and the flag's
-    # calls must add no cache entry after the first size.
+    # calls must add no cache entry after the first size. Where the op isn't
+    # shape-free the flag changes nothing, and each size adds one entry. A
+    # second flagged call per size, on new data, is a hit in either case, and
+    # must match too.
     mesh_shape = tuple(mesh_device.shape)
     grid = mesh_device.compute_with_storage_grid_size()
     crs = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(grid.x - 1, grid.y - 1))})
@@ -584,7 +589,7 @@ def run_neighbor_pad_flag_matches_per_shape(mesh_device, sizes, dims, pads, axes
     mesh_device.set_sub_device_stall_group(stall_group)
     mem_config = ttnn.MemoryConfig(ttnn.TensorMemoryLayout.INTERLEAVED, ttnn.BufferType.DRAM)
 
-    def run(x, runtime_shapes):
+    def run(x, runtime_shape):
         x_mesh = ttnn.from_torch(
             x,
             device=mesh_device,
@@ -608,7 +613,7 @@ def run_neighbor_pad_flag_matches_per_shape(mesh_device, sizes, dims, pads, axes
             topology=ttnn.Topology.Linear,
             logical_h=logical_h,
             t_front_pad=t_front_pad,
-            runtime_shapes=runtime_shapes,
+            runtime_shape=runtime_shape,
         )
         ttnn.synchronize_device(mesh_device, sub_device_ids=stall_group)
         return [ttnn.to_torch(t) for t in ttnn.get_device_tensors(ttnn.from_device(out))]
@@ -624,10 +629,20 @@ def run_neighbor_pad_flag_matches_per_shape(mesh_device, sizes, dims, pads, axes
             without_flag = run(x, False)
             for device, (a, b) in enumerate(zip(with_flag, without_flag)):
                 assert torch.equal(a, b), f"{shape}, device {device}"
+            x = torch.rand(shape).bfloat16()
+            before = mesh_device.num_program_cache_entries()
+            with_flag = run(x, True)
+            assert mesh_device.num_program_cache_entries() == before, f"{shape}: the second flagged call missed"
+            without_flag = run(x, False)
+            for device, (a, b) in enumerate(zip(with_flag, without_flag)):
+                assert torch.equal(a, b), f"{shape}, second call, device {device}"
     finally:
         mesh_device.reset_sub_device_stall_group()
         mesh_device.clear_loaded_sub_device_manager()
-    assert new_entries[0] > 0 and all(n == 0 for n in new_entries[1:]), new_entries
+    if shape_free:
+        assert new_entries[0] > 0 and all(n == 0 for n in new_entries[1:]), new_entries
+    else:
+        assert all(n == 1 for n in new_entries[1:]), new_entries
 
 
 @pytest.mark.timeout(300)
@@ -644,10 +659,19 @@ def run_neighbor_pad_flag_matches_per_shape(mesh_device, sizes, dims, pads, axes
     ids=["1d", "1d_2links_pad2", "2d_2links", "2d_t_front_pad", "2d_logical_h"],
 )
 @pytest.mark.parametrize("device_params", [{"fabric_config": ttnn.FabricConfig.FABRIC_1D}], indirect=True)
-def test_neighbor_pad_async_runtime_shapes_matches_per_shape_program(
+def test_neighbor_pad_async_runtime_shape_matches_per_shape_program(
     mesh_device, dims, pads, axes, num_links, logical_h, t_front_pad, device_params
 ):
     # [1, T, H, W, C] with two T batches, so two H links each take one outer
     # dim.
     sizes = [[1, 2, 16, 32, 64], [1, 2, 24, 48, 64], [1, 2, 10, 40, 64]]
     run_neighbor_pad_flag_matches_per_shape(mesh_device, sizes, dims, pads, axes, num_links, logical_h, t_front_pad)
+
+
+@pytest.mark.timeout(300)
+@pytest.mark.parametrize("mesh_device", [(2, 4)], ids=["2x4"], indirect=True)
+@pytest.mark.parametrize("device_params", [{"fabric_config": ttnn.FabricConfig.FABRIC_1D}], indirect=True)
+def test_neighbor_pad_async_runtime_shape_no_op_on_dim0(mesh_device, device_params):
+    # A pad on dim 0 isn't shape-free, so the flag keeps a program per size.
+    sizes = [[2, 1, 16, 32, 64], [2, 1, 24, 48, 64], [2, 1, 10, 40, 64]]
+    run_neighbor_pad_flag_matches_per_shape(mesh_device, sizes, [0], [1], [0], [1], 0, 0, shape_free=False)

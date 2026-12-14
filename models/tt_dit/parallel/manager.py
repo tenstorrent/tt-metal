@@ -850,7 +850,7 @@ class CCLManager:
         use_persistent_buffer: bool = False,
         logical_h: int = 0,
         t_front_pad: int = 0,
-        runtime_shapes: bool = False,
+        runtime_shape: bool = False,
     ) -> ttnn.Tensor:
         barrier_sem = self.get_barrier_semaphore(axes[0])
 
@@ -876,7 +876,7 @@ class CCLManager:
             persistent_output_buffer=persistent_buf,
             logical_h=logical_h,
             t_front_pad=t_front_pad,
-            runtime_shapes=runtime_shapes,
+            runtime_shape=runtime_shape,
         )
 
     def reset_global_semaphores(self):
@@ -925,10 +925,12 @@ class CCLManager:
         use_persistent_buffer: bool = False,
         num_workers_per_link: int | None = None,
         hyperparam_rows: int | None = None,
+        runtime_rows: bool = False,
     ) -> ttnn.Tensor:
         """`num_workers_per_link` pins the op's worker count (else it is picked from the output byte count).
         `hyperparam_rows` picks the hyperparameters for that row count instead of the tensor's, so every length
-        up to it runs one program."""
+        up to it runs one program. `runtime_rows` gives a gather whose rows are not whole tiles one program for
+        every row count."""
         if mesh_axis is None or self.mesh_device.shape[mesh_axis] == 1:
             return tensor
 
@@ -960,6 +962,7 @@ class CCLManager:
             num_links=self.num_links,
             topology=self.topology,
             cluster_axis=mesh_axis,
+            runtime_rows=runtime_rows,
             **params,
         )
 

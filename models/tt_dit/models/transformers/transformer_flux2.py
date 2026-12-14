@@ -188,11 +188,17 @@ class Flux2SingleTransformerBlock(Module):
         )
 
         # slice out spatial only. Prompt not needed. The variable names are left to prevent code bloat. But this is just spatial after the slice.
+        # runtime_rows keeps one slice program for every token count.
         if not compute_prompt_output:
-            rows = slice(prompt_size, None) if prompt_first else slice(None, x_c.shape[1] - prompt_size)
-            x_c = x_c[:, rows, :]
-            x_c_attn = x_c_attn[:, rows, :]
-            spatial_prompt_concat = spatial_prompt_concat[:, rows, :]
+            n = x_c.shape[1]
+            start, end = (prompt_size, n) if prompt_first else (0, n - prompt_size)
+
+            def spatial_rows(t: ttnn.Tensor) -> ttnn.Tensor:
+                return ttnn.slice(t, [0, start, 0], [t.shape[0], end, t.shape[2]], runtime_rows=True)
+
+            x_c = spatial_rows(x_c)
+            x_c_attn = spatial_rows(x_c_attn)
+            spatial_prompt_concat = spatial_rows(spatial_prompt_concat)
 
         x_c_mlp = self.proj_mlp(
             x_c,
@@ -247,12 +253,12 @@ class Flux2Transformer(Module):
         inner_dim = num_attention_heads * attention_head_dim
         tp_axis = parallel_config.tensor_parallel.mesh_axis
         self._row_capacity = row_capacity
+        self._mesh_device = device
         # With the prompt split over SP, the single blocks put it in front of
         # the spatial tokens, so that padding at the end of the last device's
         # spatial shard ends the whole sequence, where the attention masks it. A
         # replicated prompt stays behind them.
         self.prompt_first = shard_prompt and parallel_config.sequence_parallel.factor > 1
-        self._mesh_device = device
 
         self.time_guidance_embed = CombinedTimestepGuidanceTextProjEmbeddings(
             embedding_dim=inner_dim,
@@ -469,7 +475,7 @@ class Flux2Transformer(Module):
         num_single_blocks = len(self.single_transformer_blocks)
 
         spatial_prompt_concat = ttnn.concat(
-            [prompt, spatial] if self.prompt_first else [spatial, prompt], dim=1, runtime_shapes=True
+            [prompt, spatial] if self.prompt_first else [spatial, prompt], dim=1, runtime_rows=True
         )
         prompt_size = prompt.shape[1]
         spatial_prompt_sequence_length = spatial_sequence_length + prompt_sequence_length
@@ -491,8 +497,7 @@ class Flux2Transformer(Module):
             # if i % 6 == 0:
             #     ttnn.ReadDeviceProfiler(spatial.device())
 
-        # spatial rows only
-        spatial = spatial_prompt_concat if compute_prompt_output else spatial_prompt_concat
+        spatial = spatial_prompt_concat
 
         spatial = ttnn.squeeze(
             self.norm_out(ttnn.unsqueeze(spatial, 0), dynamic_weight=norm_out_scale, dynamic_bias=norm_out_shift), 0
