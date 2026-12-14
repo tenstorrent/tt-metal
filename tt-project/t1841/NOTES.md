@@ -274,3 +274,64 @@ model card: recommended settings beside what we run (ours = task 1808's arm a2 o
 What this means for the verdict: with a voice the authors' only route is the Python package, and it gives the picture
 7168 rows; `match` (ours) is a size the authors document only for the picture-only ComfyUI node. So arm A answers
 "what the authors' code gives" and arm B answers "is our port's forward right at our size".
+
+## State at 01:25 PST 12-14 (run 7287) — woken by the 00:58 PST update
+
+Update acked (note). What it changes: no new CPU render on yyz2-d30u08 (arm B may finish; a resume of arm B for all
+forwards would go to yyz2-d26u08 or wait until a render of ours on yyz2-d30u08 ended); from about 01:30 PST a harness
+task pauses our CPU renders on yyz2-d30u08 by stop signal, 10-12 min a job: state T = paused, never restart, never
+signal. `probe1841.sh` reads liveness with `kill -0`, so a paused render reads as still waiting: no change needed.
+yyz2-c21u08: no device job (chip 24 fault); the likeness measure there is CPU only.
+
+Measured (not estimates any more):
+- Arm A (`voice`, authors' size, full 6 forwards) on yyz2-d26u08: pid 2620952, CPUs 8-31, nice 19, 72 GB RSS, start
+  00:43 PST. The log prints every 4 blocks: block 4 at 1006 s, block 8 at 1853 s (01:16 PST) = 212 s a block,
+  about 3.0 h a forward (not 76 min). Forward 1 about 03:45 PST; 6 forwards + decode about 19:00-20:30 PST 12-14.
+  Noise hashes in its log: video 28d3fbc08b1b72c6, audio 0373310fab9b8f55, condition 6cb24b588d4a7074.
+  No restart with more threads: the box has 32 physical cores, 24 are ours, a tray test and task 1859 need the rest.
+- Arm B (`voice768`, our size, forward 1 only) on yyz2-d30u08: pid 2060876, state R at 01:21 PST, CPUs 32-55,
+  block 24 at 00:45:01, block 28 at 01:05:49 PST = 312 s a block; 22 blocks left = forward 1 about 03:00 PST without
+  pauses, 03:15-03:30 PST with them. Host load 49.
+- DUE note written 01:22 PST; progress on o893 and o900 recorded 01:22 PST.
+
+Fall-back on yyz2-c21u08: gone as planned (chain-a.rc 75, the watcher's stop file). Its 26 GB weight copy
+`/mnt/raid/smarton/fasth3-t1841/q/flash/ref2va_bf16` and `weights.ok` removed by the removal rule (disk 98% -> 95%).
+The rest of the folder stays (ledger 10272 open). To re-arm: `upc21-1841.sh` refetches the weights (about 10 min).
+
+Base model card (read this run; adds to "Sources and model card"):
+sources: https://huggingface.co/MiniMaxAI/MiniMax-H3 (README.md), its
+docs/VIDEO_PROMPT_WRITING_GUIDE_ref_en.md and scripts/readme/reproducible-768p-ref2va-request.sh. No paper cited.
+- Neither card (Flash, base) claims that a speaker's identity or timbre is kept to a number. The 0.68 line is ours.
+- The base card's reference prompts are structured and tagged: `<Subject N>`, `<Picture N>` / `<Image N>`,
+  `<Video N>`, `<Audio N>`; for a voice the binding line "`<Audio 1> is the voice-timbre reference for
+  <Subject 1> (S1).`", the spoken line in `<d>[English] ...</d>`, sections subject_definitions / summary / ... .
+  The card says these prompts normally come from its rewriter (H3-Context-IR, not released) and calls the rewriter
+  critical to quality.
+- Ours: arm a2 of task 1808 and both arms here use the plain prose prompt `in/voice/prompt.txt` (no tags). The
+  tree adds only the labels `<Picture i>: ` and `<Audio j>: ` ahead of the prompt (packing_ref2va.py:606-646).
+
+| setting | card / authors' repo | ours | difference |
+| --- | --- | --- | --- |
+| prompt form with a voice reference | tagged, structured, `<Audio 1>` bound to `<Subject 1>` (base guide) | plain prose, no binding | differs; not an arm on Flash yet |
+
+What the records say about that difference: task 1735 ran the tagged form (`tt-project/t1735/prompt-tag.txt`) on
+LightX2V and ErosMax (judge tables under /home/smarton/fasth3/data/t1735/out/{lx,eros}-{ref,tag}/judge.md). Voice A
+(the man, the voice a2 uses) matched on LightX2V with the plain prompt (0.713 / 0.748 / 0.734) and with the tag
+(0.720 / 0.695 / 0.673); voice B failed with both. So on the base model with LightX2V the tag does not help and
+the plain prompt holds voice A. No tagged arm on Flash on record (t1808, t1793 NOTES). Consequence for the verdict:
+arms A and B use the same plain prompt as a2, so port-against-authors stays like for like; a low authors' likeness
+is then "Flash's limit with a plain prompt". A Flash device arm with the tagged prompt is a follow-up (minutes on
+a device, same noise), not started here.
+
+## Next steps (run after 7287)
+
+1. Wake = `bash tt-project/t1841/probe1841.sh next 99` (arm B's forward 1, or arm A failed). Then on yyz2-d30u08 the
+   forward-1 compare (command in "Next steps (run after 7264)"; first check cmp1841.py reads forward00.pt's keys),
+   note `ROWS flash voice vs authors, forward 1: <PCCs>`, fill the table's open rows (schedule, attention, t and r
+   of the sound rows) from the device dump's meta.json, and record what ltx-rt-mac named where it is free.
+   A low PCC: arm B for all forwards only on yyz2-d26u08 or after a render of ours on yyz2-d30u08 ended.
+2. Arm A's forward 1 (about 03:45 PST): its video and sound rows against our dump (sizes differ in the reference
+   rows only); time each forward as it ends and correct the DUE line.
+3. Arm A done (about 19:00-20:30 PST): clip to the project host, listen and look first, likeness with measure1735.py
+   on yyz2-c21u08 (CPU), final ROWS line, whether the voice goes on after the line; receipts o893, o900.
+4. Clean-up and ledger as listed in the run-7264 section; box hours.
