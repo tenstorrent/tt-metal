@@ -254,29 +254,35 @@ on blx04 through fasth3-cpu. swim = px a frame of background motion that is not 
 The sheet counts a pair only when both cameras move 0.5 px a frame or more: the two ex4 pairs (still camera, 0.004
 px) are outside that rule, their figures are given as read. Rows: `$A/diag/bg.jsonl`, pictures `$A/diag/bgviz/`.
 
-## Console (diagnostic only)
+## Console (diagnostic only; rule of message 5815)
 
-`tt-project/t1883/flickfair1883.py --other`, own stillest 20 % of blocks, frames 24-242, on the delivered mp4s.
-Console LightX2V clips exist only for ex4 (first + last, seeds 42, 43, 44: other content, other seeds):
+`tt-project/t1883/flickfair1883.py`, still-area flicker in grey levels of 255, frames 24-242, 16x16 blocks, a set =
+the 20 % of blocks that move least (754 blocks). Equal named encode: our raw frames (D and A of ex4) re-encoded at
+libx264 defaults crf 23 (`tt-project/t1792/enc1792.py --mode crf23`, driver `tt-project/t1895/console1895.sh`, ended
+11:06 PST rc 0); Console's clips as delivered (its own crf 23 export). Console LightX2V clips exist only for ex4
+(first + last, seeds 42, 43, 44: other content, other seeds, so only own-blocks figures compare):
 `/home/smarton/fasth3/data/console-lines/clips/ttc-lx-ex4s-e-s4{2,3,4}/`. Task 1883's own record is scene st1 only.
 
-| case | dense own | arm own | Console own (s42 / s43 / s44) | arm at or under Console |
-| --- | --- | --- | --- | --- |
-| ex4-s45 | 0.049 | 0.060 | 0.095 / 0.099 / 0.101 | yes |
-| ex4-s46 | 0.051 | 0.062 | 0.095 / 0.099 / 0.101 | yes |
-| ex2-s45 | | | no Console figure for this case | |
-| ex2-s46 | | | no Console figure for this case | |
-| ex5-s45 | | | no Console figure for this case | |
-| ex5-s46 | | | no Console figure for this case | |
+| case | still in both: dense / arm (ratio) | strict both [blocks] | own stillest: dense / arm (ratio) | Console own (s42 / s43 / s44) | arm at or under Console |
+| --- | --- | --- | --- | --- | --- |
+| ex4-s45 | 0.034 / 0.040 (1.16) | 0.030 / 0.038 (1.29) [496] | 0.028 / 0.038 (1.33) | 0.095 / 0.099 / 0.101 | yes |
+| ex4-s46 | 0.036 / 0.043 (1.20) | 0.030 / 0.040 (1.32) [484] | 0.031 / 0.040 (1.32) | 0.095 / 0.099 / 0.101 | yes |
+| ex2-s45 | | | | no Console figure for this case | |
+| ex2-s46 | | | | no Console figure for this case | |
+| ex5-s45 | | | | no Console figure for this case | |
+| ex5-s46 | | | | no Console figure for this case | |
 
-Encodes differ: ours is the job's export, Console's clip is its own crf 23 export (task 1883's rule sets both at crf
-23; no re-encode was made here, no extra clip). Nothing was rendered. Outputs: `$A/diag/console-ex4-s45.txt|.json`,
-`-s46`.
+No clip was rendered for this; four re-encodes only: `$A/diag/crf23/*-crf23.mp4` (sha256 in `$A/diag/crf23/sha256.txt`).
+Outputs: `$A/diag/console-ex4-s45-crf23.txt|.json`, `-s46-crf23`. The earlier read on unequal encodes (our ultrafast
+crf 20 export against Console's crf 23: arm own 0.060 / 0.062, dense 0.049 / 0.051; `$A/diag/console-ex4-s45.txt`,
+`-s46`) is kept on disk and was not sent as a figure to ltx-rt-mac.
 
 ## Still missing (other steps or owners)
 
-Author fp32 rows (author renders running; the author gate tool and its calibration are owed), VBench (list filed, no
-scoring started by task 1895), playback / listening.
+Author fp32 rows: the author renders run (none finished); the author tool is pinned (`acc1895author.py`, sha256
+f4ee56fa...9c60, `AUTHOR-TOOL-PIN.json`, sent 11:01 PST as reply 9dc831e9ef25d4ee); its calibration on D-R bytes and
+the addendum RULE-v2-author are owed before any A-R figure. VBench (list filed, no scoring started by task 1895),
+playback / listening.
 
 ## Files
 
@@ -284,5 +290,6 @@ scoring started by task 1895), playback / listening.
   `rows/<case>.json` and `rows/rows.log` (first rule), `clips/`, `jobs/`, `box-sha256.txt`, `diag/`,
   `scorer/LIST-a-fl-cohort.txt` (15 lines; LIST note filed 10:01:23 PST).
 - Box: `/mnt/raid/smarton/fasth3-d30u08/t1895/rows-v2/`, `rows/`; lossless frames stay there.
-- Draft notes (not sent): `tt-project/t1895/draft-rows-flicker.txt` (line 1 = the rows note, line 3 = bindings and
-  diagnostics).
+- Notes as sent: `tt-project/t1895/draft-rows-flicker.txt` (line 1 = the rows note, sent 10:53 PST as reply
+  1a1f3782df0c7d65; line 3 = bindings and diagnostics, sent 11:06 PST as reply 9409896c944604aa);
+  `tt-project/t1895/draft-author-pin.txt` (author tool pin, reply 9dc831e9ef25d4ee).
