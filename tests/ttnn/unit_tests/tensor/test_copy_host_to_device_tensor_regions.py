@@ -11,7 +11,7 @@ import torch
 import ttnn
 
 pytestmark = pytest.mark.skipif(
-    bool(os.environ.get("TT_METAL_SLOW_DISPATCH_MODE")), reason="write_tensor_regions needs fast dispatch"
+    "TT_METAL_SLOW_DISPATCH_MODE" in os.environ, reason="write_tensor_regions needs fast dispatch"
 )
 
 ROWS, WIDTH = 64, 32
