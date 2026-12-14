@@ -58,6 +58,7 @@
 
 #include <cstdint>
 #include <limits>
+#include <type_traits>
 
 #include "llk_lib/vec/common.h"
 
@@ -91,28 +92,51 @@ inline constexpr float vec_log16_b2 = -1.503000020980835f;   // 0xbfc0624e
 inline constexpr float vec_log16_b1 = -3.0220000743865967f;  // 0xc0416873
 inline constexpr float vec_log16_a0 = -179.2926788330078f;   // 0xc3334aed
 
-/// The special values over y (file comment). The lanes outside (subnormal_max, +inf) take x inf + inf; among them, those
-/// with exponent field 0 (+-0, subnormals: SFPLOAD hands a subnormal over as such from either Dest width, and SFPMAD
-/// reads it as zero) take -inf. exponent: SFPEXEXP's biased exponent, computed by the caller where it fills an SFPMAD's
-/// latency.
-sfpi_inline sfpi::vFloat vec_log_specials(
-    const sfpi::vFloat x, sfpi::vFloat y, const sfpi::vFloat subnormal_max, const sfpi::vFloat infinity, const sfpi::vInt exponent)
+/// y = a b + c on the lanes inside (subnormal_max, +inf), the special values on the others (file comment): x inf + inf,
+/// then -inf on those with exponent field 0 (+-0, subnormals: SFPLOAD hands a subnormal over as such from either Dest
+/// width, and SFPMAD reads it as zero). The comparisons go first, so that they fill the latency of the SFPMAD that made
+/// c (SFPMAD.md: two cycles on Blackhole, a dependent instruction right behind it waits one); a special lane's a b + c
+/// is never needed. exponent: SFPEXEXP's biased exponent of x, or nullptr to compute it on the special lanes only
+/// (fewer live LRegs).
+template <typename Exponent>
+sfpi_inline sfpi::vFloat vec_log_select(
+    const sfpi::vFloat x,
+    const sfpi::vFloat a,
+    const sfpi::vFloat b,
+    sfpi::vFloat y, // c
+    const sfpi::vFloat subnormal_max,
+    const sfpi::vFloat infinity,
+    const Exponent exponent)
 {
-    v_if (!(x > subnormal_max && x < infinity))
+    v_if (x > subnormal_max && x < infinity)
+    {
+        y = a * b + y;
+    }
+    v_else
     {
         y = x * infinity + infinity;
-        v_if (exponent == 0)
+        if constexpr (std::is_same_v<Exponent, std::nullptr_t>)
         {
-            y = -infinity;
+            v_if (sfpi::exexp(x, sfpi::ExponentMode::Biased) == 0)
+            {
+                y = -infinity;
+            }
+            v_endif;
         }
-        v_endif;
+        else
+        {
+            v_if (exponent == 0)
+            {
+                y = -infinity;
+            }
+            v_endif;
+        }
     }
     v_endif;
     return y;
 }
 
-/// ln(x), 32-bit Dest. Needs vec_log_init's constants. Written in the order that fills SFPMAD's latency (SFPMAD.md:
-/// two cycles on Blackhole, a dependent instruction right behind it waits one).
+/// ln(x), 32-bit Dest. Needs vec_log_init's constants. Written in the order that fills SFPMAD's latency.
 sfpi_inline sfpi::vFloat vec_log32_value(
     const sfpi::vFloat x, const sfpi::vFloat c2, const sfpi::vFloat subnormal_max, const sfpi::vFloat infinity)
 {
@@ -122,19 +146,18 @@ sfpi_inline sfpi::vFloat vec_log32_value(
     const sfpi::vInt q   = sfpi::shft(t, -23, sfpi::ShiftMode::Arithmetic);
     const sfpi::vFloat f = sfpi::as<sfpi::vFloat>(bits - (q << 23)) - 1.0f;
 
-    sfpi::vFloat acc = vec_log32_c7 * f + vec_log32_c6;
-    acc              = acc * f + vec_log32_c5;
-    acc              = acc * f + vec_log32_c4;
-    acc              = acc * f + vec_log32_c3;
-    acc              = acc * f + c2;
+    sfpi::vFloat acc      = vec_log32_c7 * f + vec_log32_c6;
+    acc                   = acc * f + vec_log32_c5;
+    acc                   = acc * f + vec_log32_c4;
+    acc                   = acc * f + vec_log32_c3;
     const sfpi::vFloat f2 = f * f;
+    acc                   = acc * f + c2;
+    const sfpi::vSMag qs  = sfpi::convert<sfpi::vSMag>(q); // SFPCAST_IntInt.md
     acc                   = acc * f + sfpi::vConstFloatPrgm0;
-    const sfpi::vFloat qf = sfpi::convert<sfpi::vFloat>(q, sfpi::RoundMode::Nearest); // exact: |q| <= 129
+    const sfpi::vFloat qf = sfpi::convert<sfpi::vFloat>(qs, sfpi::RoundMode::Nearest); // exact: |q| <= 129
     acc                   = acc * f + sfpi::vConstFloatPrgm2;
     const sfpi::vFloat r  = f2 * acc + f;
-    const sfpi::vInt exponent = sfpi::exexp(x, sfpi::ExponentMode::Biased);
-    const sfpi::vFloat y      = qf * sfpi::vConstFloatPrgm1 + r;
-    return vec_log_specials(x, y, subnormal_max, infinity, exponent);
+    return vec_log_select(x, qf, sfpi::vConstFloatPrgm1, r, subnormal_max, infinity, nullptr);
 }
 
 /// ln(x), 16-bit Dest. Needs vec_log_init's constants.
@@ -151,8 +174,7 @@ sfpi_inline sfpi::vFloat vec_log16_value(
     sfpi::vFloat p        = b3 * mn + b2;
     const sfpi::vFloat w  = qf * sfpi::vConstFloatPrgm1 + sfpi::vConstFloatPrgm2;
     p                     = p * mn + sfpi::vConstFloatPrgm0;
-    const sfpi::vFloat y = p * mn + w;
-    return vec_log_specials(x, y, subnormal_max, infinity, sfpi::exexp(x, sfpi::ExponentMode::Biased));
+    return vec_log_select(x, p, mn, w, subnormal_max, infinity, nullptr);
 }
 
 /// log's part of vec_configure: ln 2 (Prgm1) and the Dest mode's polynomial constants (Prgm0, Prgm2).
