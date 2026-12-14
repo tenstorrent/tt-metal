@@ -258,6 +258,19 @@ model card: recommended settings beside what we run (ours = task 1808's arm a2 o
 | reference sound rows | never noised, t == r == 1 (schedule.py:70) | to check at the forward-1 compare (t and r per stream) | open |
 | weights | a ref2va transformer of its own | ref2va_bf16 at revision 6834923e | none |
 
+## Hand-off of run 7264 (00:36 PST 12-14)
+
+- yyz2-d26u08: uv and python3.10 are on the box; the weight fetch had 2 of 8 Flash files at 00:33 PST (H3 parts done);
+  the stage copy (job copy1841d, 225 MB) waits for the shared copy lane, held by ttproject's 6.5 GB copy until about
+  01:10 PST. Render start expected about 01:20 PST; full run about 09:45 PST (6 forwards at an estimated 76 min, not
+  measured: correct it from the first blocks' rate in $RA/detach/upd1841.log).
+- yyz2-d30u08: arm B at block 20 of 50 at 00:22 PST, 347 s a block: forward 1 about 03:20 PST.
+- yyz2-c21u08: the fall-back passed set-up and waits (up to 420 min) for task 1792's render on CPUs 8-31.
+- Wake: `bash tt-project/t1841/probe1841.sh next 99` (arm B's forward 1, or a failure of arm A's job or stage copy).
+  At that wake: the forward-1 compare (cmp1841.py on yyz2-d30u08), arm A's block rate and its forward-1 rows if saved,
+  the open rows of the table below (schedule, attention, t and r of the sound rows from the dump's meta.json).
+- For order o925 (message 5718) nothing was changed in this task: no load of ours was added on yyz2-d30u08.
+
 What this means for the verdict: with a voice the authors' only route is the Python package, and it gives the picture
 7168 rows; `match` (ours) is a size the authors document only for the picture-only ComfyUI node. So arm A answers
 "what the authors' code gives" and arm B answers "is our port's forward right at our size".

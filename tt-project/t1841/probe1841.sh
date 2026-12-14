@@ -16,8 +16,12 @@ gone() { [ -z "$(val rc)" ] || return 1
 # fall-back is job upc1841 on yyz2-c21u08: AB=yyz2-c21u08 AJ=upc1841 RA=$R reads that one) has N rows or its job has
 # ended or died; arm B on yyz2-d30u08 has forward 1 or has ended. Two ssh calls; a box with no answer counts as not yet.
 # c N: arm A alone (one more ssh beside the one above).
+# next 99: arm B's forward 1, or a failure of arm A's job or of its stage copy (arm A's own rows do not end the wait).
 if [ "${1:-}" = next ] || [ "${1:-}" = c ]; then
   AB=${AB:-yyz2-d26u08}; AJ=${AJ:-upd1841}; RA=${RA:-/home/smarton/fasth3-t1841}
+  # the stage copy to yyz2-d26u08 (job copy1841d of run 7264): a failed one ends the wait (start it again, NOTES.md)
+  CR=$D/../state/runs/7264/copy1841d.rc
+  [ "$AB" = yyz2-d26u08 ] && [ -s $CR ] && [ "$(cat $CR)" != 0 ] && { echo "t1841: the stage copy to yyz2-d26u08 ended rc=$(cat $CR): start it again"; exit 0; }
   o35=$(timeout 40 ssh -o BatchMode=yes -o ConnectTimeout=12 $AB "echo a=\$(grep -c -e '^forward' -e '^DONE' $RA/rows-voice.txt 2> /dev/null); echo uprc=\$(cat $RA/detach/$AJ.rc 2> /dev/null); kill -0 \$(cat $RA/detach/$AJ.pid 2> /dev/null) 2> /dev/null && echo up=1 || echo up=0" 2> /dev/null) || o35=
   v35() { echo "$o35" | sed -n "s/^$1=//p" | head -n 1; }
   [ -n "$(v35 uprc)" ] && { echo "t1841: the arm A job on $AB ended rc=$(v35 uprc), rows $(v35 a)"; exit 0; }
