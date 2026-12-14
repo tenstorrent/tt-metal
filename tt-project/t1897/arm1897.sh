@@ -11,7 +11,7 @@ set -u
 WHAT=${1:-run}
 T=/mnt/raid/smarton/fasth3-d30u08; Q=$T/t1897
 W=$Q/tree; B=$T/build-a29b7b89691c
-FULL=@FULL@
+FULL=5d6801a59ed5f448cb4c40ed1efab0a19d775408
 O=$Q/out; P=f3-k002-
 V6=$T/t1890/out/v6/dump; V6S=$T/t1890/out/v6s/dump; SINK=$T/t1890/in/sink-text_audio-v6.npy
 case $WHAT in

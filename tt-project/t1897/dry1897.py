@@ -261,8 +261,9 @@ def main():
     rows = mock(fx, "as the branch")
     bad = sorted(c for c, r in rows.items() if not r["ok"])
     say("mock: every row ok", not bad and rows["end"]["ok"], rows=len(rows), not_ok=bad)
-    say("mock: uploads per step are 10, 4, 0, 0, 4, 4, 4",
-        [len(rows[c]["uploads"]) for c in rows if c[:3] in {f"A.{i}" for i in range(7)}] == [10, 4, 0, 0, 4, 4, 4])
+    counts = [len(rows[c]["uploads"]) for c in rows if c.startswith("A.") and c[2:].split()[0].isdigit()]
+    say("mock: uploads per step are 10, 4, 0, 0, 4, 4, 4, 4, 4, 1, 4, 4, 4",
+        counts == [10, 4, 0, 0, 4, 4, 4, 4, 4, 1, 4, 4, 4], counts=counts)
     say("mock: S mask differs from the prefix mask in 3,303,411 words",
         rows["B.S"]["words_differ_from_the_prefix_mask"] == fix.DELTA_1890, differ=rows["B.S"].get("words_differ_from_the_prefix_mask"))
 
@@ -287,7 +288,7 @@ def main():
     r = mock(fx, "bad: the route program raises", prepass_cls=Boom)
     bad = sorted(c for c, x in r.items() if not x["ok"])
     say("bad (an exception): error rows, part A intact, the later parts still run and the end row is written",
-        {"B.prefix", "B.S", "B.prefix again", "C", "D", "end"} <= set(bad) and r["A.6 prefix again"]["ok"]
+        {"B.prefix", "B.S", "B.prefix again", "C", "D", "end"} <= set(bad) and r["A.12 prefix again"]["ok"]
         and "boom" in r["B.S"]["error"] and "E.libs after the parts" not in bad, not_ok=bad, error=r["B.S"]["error"][:200])
     r = mock(fx, "stop: past the deadline", deadline=1.0)
     say("stop: every part is a skipped row", all("skipped" in x for c, x in r.items() if c not in ("start", "end"))

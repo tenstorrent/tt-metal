@@ -53,10 +53,13 @@ PRE = "f3-k002-"
 SHARDS, HEADS, HEADS_DEV, DIM = 8, 56, 14, 128
 RULE = dict(band=1, force_first_block=True, dense_prefix_queries=True)
 CONST_KEYS = ("base", "q_full", "ones", "shsel", "const_or", "valid_blocks", "geo", "full_cols", "sink_cols", "prefix_rows")
-# The names SolRouteConstants.set passes to _upload (sol_prepass.py): the first set, a set that moves the sink, and
-# every set of constants built while a trace is live (_trusted False).
+# The names SolRouteConstants.set passes to _upload (sol_prepass.py): the first set, a set that moves the sink, a
+# set whose request is another one with the same vectors (the empty set and sinks off), and every set of constants
+# built while a trace is live (_trusted False).
 FIRST = list(CONST_KEYS)
 MOVE = ["geo", "full_cols", "sink_cols", "prefix_rows"]
+SAME_VECTORS = ["geo"]
+VECTORS = ("full_cols", "sink_cols", "prefix_rows")
 REWRITE = ["base", "q_full", "ones", "shsel", "geo", "full_cols", "sink_cols", "prefix_rows"]
 DELTA_1890 = 3303411  # mask words that differ between arms v6 and v6s (cmp1890.py "differ")
 WORD = "mask word: one uint32 0/1 per (shard, head, Q block, K block) of the padded layout"
@@ -196,12 +199,14 @@ def clean(cmp: dict) -> bool:
     return not (any(cmp["host"].values()) or any(cmp.get("saved", {}).values()) or cmp["missing"] or cmp["extra"])
 
 
-def want_uploads(trusted: bool, first: bool, same_request: bool) -> list[str]:
+def want_uploads(trusted: bool, first: bool, same_request: bool, same_vectors: bool = False) -> list[str]:
     if first:
         return FIRST
     if not trusted:
         return REWRITE
-    return [] if same_request else MOVE
+    if same_request:
+        return []
+    return SAME_VECTORS if same_vectors else MOVE
 
 
 class Fixture:
@@ -238,16 +243,30 @@ class Fixture:
         return {k: self.load(arm, f"const-{k}.npy") for k in CONST_KEYS}
 
     def steps(self) -> list[tuple]:
-        """(label, sink blocks, the 1890 arm whose device constants and mask this request must reproduce)."""
+        """(label, sink blocks, prefix length, the 1890 arm whose device constants this request must reproduce).
+        Sinks off reach the constants as the prefix of length 0 (the pipeline's schedule.sinks False)."""
+        on = self.sink_tokens
         return [
-            ("prefix", None, "v6"),
-            ("S", self.S, "v6s"),
-            ("S again", self.S, "v6s"),
-            ("S unsorted with duplicates", self.S_messy, "v6s"),
-            ("T", self.T, None),
-            ("S after T", self.S, "v6s"),
-            ("prefix again", None, "v6"),
+            ("prefix", None, on, "v6"),
+            ("S", self.S, on, "v6s"),
+            ("S again", self.S, on, "v6s"),
+            ("S unsorted with duplicates", self.S_messy, on, "v6s"),
+            ("T", self.T, on, None),
+            ("S after T", self.S, on, "v6s"),
+            ("sinks off after S", None, 0, None),
+            ("S after sinks off", self.S, on, "v6s"),
+            ("the empty set", (), on, None),
+            ("sinks off after the empty set", None, 0, None),
+            ("prefix after sinks off", None, on, "v6"),
+            ("sinks off after the prefix", None, 0, None),
+            ("prefix again", None, on, "v6"),
         ]
+
+    def request(self, blocks, sink_tokens=None) -> tuple:
+        """The request SolRouteConstants.set holds for this sink (sol_prepass.py)."""
+        ids = spm.canonical_sink_blocks(blocks)
+        tokens = self.sink_tokens if sink_tokens is None else sink_tokens
+        return (self.geo.logical_n, ("prefix", tokens) if ids is None else ("blocks", ids))
 
     def bad_sets(self) -> list[tuple]:
         nb = self.geo.nb
@@ -258,13 +277,13 @@ class Fixture:
             ("S and 1222", self.S + (1222,)),
         ]
 
-    def expect(self, blocks) -> dict:
+    def expect(self, blocks, sink_tokens=None) -> dict:
         """Host values of the ten device constants for a sink (numpy, shapes that repeat over the devices), and
         mask0, the mask with no hit."""
-        key = spm.canonical_sink_blocks(blocks)
+        key = self.request(blocks, sink_tokens)
         if key not in self._expect:
             geo = self.geo
-            kw = dict(sink_tokens=self.sink_tokens, sink_blocks=blocks, **RULE)
+            kw = dict(sink_tokens=self.sink_tokens if sink_tokens is None else sink_tokens, sink_blocks=blocks, **RULE)
             f = spm.route_factors(geo, **kw)
             c = spm.build_route_constants(geo, scale=self.scale, **kw)
             assert f["n_valid_blocks"] == c["n_valid_blocks"], (f["n_valid_blocks"], c["n_valid_blocks"])
@@ -395,8 +414,8 @@ def free(*tensors) -> None:
 def _req(request) -> list | None:
     if request is None:
         return None
-    logical_n, sink_tokens, blocks = request
-    return [logical_n, sink_tokens, "prefix" if blocks is None else f"{len(blocks)} blocks"]
+    logical_n, (policy, what) = request
+    return [logical_n, policy, what if policy == "prefix" else f"{len(what)} blocks"]
 
 
 def part_a(ctx) -> None:
@@ -409,7 +428,8 @@ def part_a(ctx) -> None:
     reads: dict[int, dict] = {}
     addrs: dict[int, dict] = {}
     steps = fx.steps()
-    for i, (label, blocks, arm) in enumerate(steps):
+    before = None  # the host constants of the request the device holds
+    for i, (label, blocks, sink_tokens, arm) in enumerate(steps):
         cell = f"A.{i} {label}"
         why = stopped()
         if why:
@@ -417,20 +437,24 @@ def part_a(ctx) -> None:
             continue
         try:
             first = not consts.tensors
-            same = consts._request == (geo.logical_n, fx.sink_tokens, spm.canonical_sink_blocks(blocks))
-            want = want_uploads(consts._trusted, first, same)
-            consts.set(geo, fx.sink_tokens, blocks)
+            host = fx.expect(blocks, sink_tokens)
+            same = consts._request == fx.request(blocks, sink_tokens)
+            same_vectors = before is not None and all(np.array_equal(before[k], host[k]) for k in VECTORS)
+            want = want_uploads(consts._trusted, first, same, same_vectors)
+            consts.set(geo, sink_tokens, blocks)
+            before = host
             names = log.take()
             dev, addr = read_constants(ctx, consts), addresses(consts)
             reads[i], addrs[i] = dev, addr
             if ctx.addr0 is None:
                 ctx.addr0 = addr
-            cmp = compare_constants(dev, fx.expect(blocks), fx.saved_constants(arm) if arm else None)
+            cmp = compare_constants(dev, host, fx.saved_constants(arm) if arm else None)
             row(
                 cell,
                 names == want and clean(cmp) and addr == ctx.addr0,
                 request=_req(consts._request),
                 uploads=names,
+                uploads_expected=want,
                 uploads_as_expected=names == want,
                 differ_from_host=nonzero(cmp["host"]),
                 differ_from_1890=(nonzero(cmp["saved"]) if arm else None),
@@ -443,11 +467,22 @@ def part_a(ctx) -> None:
         except Exception as e:  # noqa: BLE001
             log.take()
             row(cell, False, error=err(e))
-    last = len(steps) - 1
-    if 0 in reads and last in reads:
-        changed = [k for k in reads[0] if not same_bits(reads[0][k], reads[last].get(k))]
-        row("A.last equals first", not changed and set(reads[0]) == set(reads[last]), tensors_changed=changed,
-            tensors=len(reads[0]))
+    # A request that comes back (S after T, S after sinks off, the prefix after sinks off) reads as at its first set.
+    seen: dict[tuple, int] = {}
+    pairs, changed = 0, []
+    for i, (label, blocks, sink_tokens, _) in enumerate(steps):
+        if i not in reads:
+            continue
+        j = seen.setdefault(fx.request(blocks, sink_tokens), i)
+        if j != i:
+            pairs += 1
+            changed += [f"{i} {label}: {k}" for k in reads[j] if not same_bits(reads[j][k], reads[i].get(k))]
+    row("A.same request, same bits", len(reads) == len(steps) and pairs > 0 and not changed, steps_read=len(reads),
+        steps=len(steps), returns=pairs, tensors_changed=changed)
+    # The empty set and sinks off are two requests with the same constants.
+    off = [i for i, s in enumerate(steps) if i in reads and (s[1], s[2]) in (((), fx.sink_tokens), (None, 0))]
+    differ = [f"{i}: {k}" for i in off[1:] for k in reads[off[0]] if not same_bits(reads[off[0]][k], reads[i].get(k))]
+    row("A.empty set equals sinks off", len(off) >= 2 and not differ, steps=off, tensors_changed=differ)
     moved = sorted(i for i, a in addrs.items() if a != ctx.addr0)
     row("A.addresses", bool(addrs) and not moved, steps_read=len(addrs), steps_with_another_address=moved,
         addresses=ctx.addr0)
