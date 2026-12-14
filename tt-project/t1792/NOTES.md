@@ -863,10 +863,10 @@ Required lines for the final message (fill the fl6 figures):
 - model card: VideoRebirthAI/hyperflow-h3-flash: 47 of 50 blocks, 4 / 6 / 8 steps (default 6), no CFG, Euler, shift
   12, dense attention (`--attention auto|sdpa|fa3`).
 
-## Addendum of run 7364 (04:33-04:55 PST 12-14): reads 2 and 3 done, task closed
+## Addendum of run 7364 (04:34-04:50 PST 12-14): reads 2 and 3 done, task closed
 State: every read of the 03:28 PST update is posted. No render, device job or compare was started in this run.
 Notes posted (chat note, and the same to ltx-rt-mac as a reply to e507442db34a726d):
-- `ROWS flash fl6:` 04:38 PST (reply 9c6e923c01e33ffd). 6 steps, first + last, against the authors' fp32:
+- `ROWS flash fl6:` 04:37 PST (reply 9c6e923c01e33ffd). 6 steps, first + last, against the authors' fp32:
   dense 0.9978 0.9927 0.9909 0.9891 0.9857 0.9761 | final 0.9816 | audio 0.9579; sparse 2-4 ... | 0.9738 | 0.9211;
   sparse 3-6 ... | 0.9787 | 0.9429. Clip: dense 25.12 dB / 0.949 (worst 19.58 dB at frame 37), sparse 2-4 23.15 dB /
   0.931, sparse 3-6 24.55 dB / 0.945. Luma minus start picture at 0 / 8 / 24 / 60 / 106: ours -3.2 / -4.4 / -5.0 /
@@ -878,10 +878,10 @@ Notes posted (chat note, and the same to ltx-rt-mac as a reply to e507442db34a72
   packed 32712) and 38912 (first + last, packed 36916), by dev-text-s42 and dev-fl-s42 driver-all.log; 73728 / 77824
   are the served 10 s clips' lengths. (2) the arm "sparse 3-6" is not what is served: served Flash is dense on every
   forward (policy.py SOL_PRESETS at ltx-rt cfce12888e58 has no Flash entry; FLASH_DENSE_FORWARDS = 4).
-- `ROWS flash vs authors:` final table, 04:42 PST (reply 40777540798e4a51). One slip in the chat note: the cost of
+- `ROWS flash vs authors:` final table, 04:40 PST (reply 40777540798e4a51). One slip in the chat note: the cost of
   sparse forwards with pictures is 0.003-0.008 final latent PCC, not 0.005-0.008 (fixed in the reply and the hand-off).
-- `MISSING flash proper: ... | done when: ...` 04:43 PST (reply 1622fc6bdd3b29eb).
-- `CHECKPOINT task 1792:` 04:45 PST.
+- `MISSING flash proper: ... | done when: ...` 04:42 PST (reply 1622fc6bdd3b29eb).
+- `CHECKPOINT task 1792:` 04:42 PST (its text says 04:45 PST).
 Texts of the notes: tt-project/state/runs/7364/notes/{fl6,corr,rows,missing,ckpt}.txt.
 Page /home/smarton/fasth3/private/flash-authors-ref/TABLE.md: sections 1-4 brought up to date (6-step first + last
 rows, flicker table, the two corrections, open list).
@@ -890,9 +890,9 @@ them.
 Left for a later task:
 - The rig on yyz2-c31u02 (ledger 10237): remove only after Quad's free note (not before about 06:30 PST, by 08:30
   PST); no ssh there before.
-- Rigs on yyz2-c21u08 and yyz2-d35u02 stay: nothing of mine runs there (process read 04:50 PST), but the scripts of
+- Rigs on yyz2-c21u08 and yyz2-d35u02 stay: nothing of mine runs there (process read 04:43 PST), but the scripts of
   tasks 1825, 1841 (queued), 1843, 1853, 1859 and 1870 read /mnt/raid/smarton/fasth3-t1792 (venv, ref-text-s42,
-  ref-fl-s42-f4, detach/queue.log). Ledger: 10140 closed (pause file `stay` removed 04:52 PST); 10053 edited (the
+  ref-fl-s42-f4, detach/queue.log). Ledger: 10140 closed (pause file `stay` removed 04:44 PST); 10053 edited (the
   folder stays as the reference rig, ends 12-16 16:39 PST, no auto-undo); 10096 (dev kit, ends 12-16 16:39 PST) and
   10183 (d35u02, ends 12-15 12:00 PST) open. A follow-up of the hand-off removes the folders once those tasks ended.
 - NVIDIA's preset rows: task 1882 (running). Voice against the authors: task 1841 (queued; owns o893).
