@@ -1,0 +1,70 @@
+FastH3 task 1831: rule for the 8-step arms of LightX2V with a reference sheet and an anchored start picture.
+Written and committed before any clip of this task exists; never rewritten once clips exist.
+Part 1 is tt-project/t1818/RULE-carry.txt (commit 4df567f50f9f) unchanged, between the two marker lines. Part 2 adds one
+look line and says which arms of this task the rule is read on.
+==== RULE-carry.txt (t1818, commit 4df567f50f9f), unchanged ====
+t1818 rule, written and committed before any clip of this task exists (2026-12-13 about 19:05 PST). Not rewritten after the clips.
+
+Question: LightX2V reference cell (reference transformer, task ref2va) with the reference sheet + the start picture anchored
+'first' as it is (level 128.5). Task 1810 found the middle of the clip goes to a level of the recipe's own, about 36-40 levels
+under the picture. Does either candidate that needs no code keep the picture's level past the first frames?
+
+Arms, seeds 42 / 43 / 44, 243 frames at 1344x768, MINIMAX_H3_DYNAMIC_LENGTH=0, tree b5fe2096ada7, raw clips, the start noise
+of task 1810's arm (a) per seed (the hashes of the four noise blocks must equal arm (a)'s; a seed where they differ gets no
+verdict):
+  (a) on record, not rendered again: ref2v 4-step adapter v1.0, strength 1.0, 4 forwards, shifts 12 / 3 (task 1810,
+      /home/smarton/fasth3/data/ref-cells-base/out/twolevel-lx/a/).
+  (e) ref2v 8-step adapter v1.0 (minimax_h3_ref2v_turbo_8step_v1.0_768p_bf16.safetensors, sha256 9bac880b1a5d...), strength 1.0,
+      8 forwards, video shift 12 / audio shift 3. The authors' pages state no settings for this file (read 18:50 PST 12-13:
+      the Hugging Face card lightx2v/Minimax-h3-Turbo, the ModelTC/Minimax-H3-Turbo README, the LightX2V minimax_h3 configs
+      and scripts README); 12 / 3 is what their ref2av 4-step config and their 8-step distill configs use, and what the
+      spec orders when none is stated. Known beside it: their README recommends video shift 6 / audio 3 for the FL2V 8-step
+      v1.0 file of the same release. The tree gives this file no sparse-attention preset of its own (the 4-step file has
+      one); arm (e) runs with what the tree picks for it and the set-up row records it.
+  (w) ref2v 4-step adapter v1.0 at strength 0.7 (lora_strength), 4 forwards, shifts 12 / 3. The authors state no strength
+      under 1.0 anywhere; this arm is ours.
+  Everything else (sheet, start picture, prompt, sizes, switches) is arm (a)'s.
+
+Measures, on the raw clips (yuv420 as the pipeline returns it; no host correction):
+  level of a frame  = mean luma, full range ((Y - 16) * 255 / 219), the 16-pixel border left out.
+  picture's level   = 128.5 (mean of 0.299 R + 0.587 G + 0.114 B of its coded values, the 16-pixel border left out).
+  middle M          = mean level of frames 60-180 (both ends counted).
+  sharpness of a frame = F / C on the full-size full-range luma, border left out: F = mean |Y - box3(Y)| (fine detail),
+                      C = mean |box3(Y) - box15(Y)| (coarse detail), box3 / box15 the 3x3 / 15x15 box means. A ratio, so one
+                      gain on the frame does not move it. Arm (a)'s frames 24 and 120 are measured by the same code from
+                      its raw frames kept on the box.
+
+Verdict per seed and arm:
+  'level kept'      if |M - 128.5| <= 20.
+  'reference held'  if, by the look at frames 8 / 24 / 60 / 120 / 180 / 235, the ginger cat of the sheet is on screen in at
+                    least one of them and is the sheet's cat (ginger, not another animal or colour). The look is read by the
+                    task, not by a person. (Arm (a): 3 of 3 by this look in task 1810; the cat walks in late on two seeds.)
+  'carried'         if both: level kept and reference held.
+  'soft'            if the sharpness at frame 24 or at frame 120 is under 0.80 of arm (a)'s at the same seed and frame.
+Overall per arm: carried k of 3, reference held k of 3, soft k of 3; no pooled verdict beyond the counts.
+An arm is named as carrying the level only with carried 3 of 3. It is named a candidate fix only with carried 3 of 3 and
+soft 0 of 3; carried with soft clips is reported as 'carries the level but soft', not as a fix. Anything else: no fix known
+from these arms, with the counts.
+
+Also reported, no verdict hangs on them: per arm and seed the levels at frames 8 / 24 / 120 against the picture, the luma
+curve (every 8th frame), the sharpness values, the look. No VBench in this task: this rule is the read.
+Jobs: one arm per device job (one model load each), each at most 600 s; a clip that is missing or failed is reported as
+missing and its seed gets no verdict.
+==== end of RULE-carry.txt ====
+
+Part 2 (task 1831).
+Look line: an arm fails on a seed when frames 8 / 24 / 60 / 120 / 180 / 235 show a doubled sign or price tag, a repeated
+product box, sign text with extra letters or a reference-sheet panel in the frame.
+The look is read by the task on the full-size frames of those six indices, with arm (a)'s and arm (e)'s frame of the same
+seed and index beside the new arm's; a seed whose six frames show none of the four is 'look clean'.
+Arms of this task (same cell, seeds, noise and measures as part 1; arms (a), (e), (w) are taken from task 1818's record and
+not rendered again):
+  e6   ref2v 8-step v1.0 file, strength 1.0, 8 forwards, video shift 6 / audio shift 3
+  s7   ref2v 8-step v1.0 file, strength 0.7, 8 forwards, video shift 12 / audio shift 3
+  v11  ref2v 8-step v1.1 768p file, strength 1.0, 8 forwards, video shift 12 / audio shift 3
+  ep   ref2v 8-step v1.0 file with the lightx2v-ref sparse preset forced, only if a switch of the tree allows it with no
+       pipeline change
+An arm passes when on 3 of 3 seeds it is 'carried' by part 1 (level kept and reference held) and 'look clean' by the look
+line. 'soft' is reported beside it as part 1 says (a passing arm with soft clips is 'passes but soft', not a fix).
+Per arm the counts are given as: level kept k of 3, held k of 3, look clean k of 3. Arms are rendered in the order above,
+one arm per device job; after the first arm that passes no later arm is rendered, but e6 and s7 are both rendered.
