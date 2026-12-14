@@ -1072,8 +1072,8 @@
 # decoder layer (first full, shared, and the full layer of the second top-k group) at warm and long and on the real
 # prompt (L58 median, L42 max, 64K-512K; 64K and 512K gated), the joint list and window ring host time, the damp gate,
 # and the two-bank dispatch + attention steps at the 1M request on real GLM-5.3 top-k (L14, L62) against their
-# ceilings. Same real-prompt data and 1M top-k trace as the GLM-5.3 perf legs. About 35-40 min (measured on one BH
-# Galaxy outside CI); the bound only caps a hang.
+# ceilings. Same real-prompt data and 1M top-k trace as the GLM-5.3 perf legs. About 35-40 min (estimated from runs
+# on one BH Galaxy outside CI); the 60 min bound is ~1.5x that.
 - name: "(GLM-5.4-744B) two-bank MLA + layer perf 5k@50k, 5k@500k, real 64k-512k + joint list perf + two-bank dispatch perf 1M + damp gate perf 5k"
   fabric_profile: torus_xy
   cmd: |
@@ -1097,7 +1097,7 @@
   test_group: module
   skus:
     bh_sc1_high_power:
-      timeout: 90
+      timeout: 60
       tier: 2
       release_ready: false
   owner_id: U0AC4LTJH1P # Jaksa Jovicic
