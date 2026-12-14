@@ -81,6 +81,8 @@ _mid = os.environ.get("T1843_MID", "").strip()
 MID = None if not _mid else "all" if _mid == "all" else {int(v) for v in _mid.split(",")}
 _slots = os.environ.get("T1843_SLOTS", "").strip()
 SLOTS = None if not _slots else {int(v) for v in _slots.split(",")}
+# T1843_B0STEPS=1: every readable step inside the block of slot 0 (block00.s.*.pt), order 5751
+B0STEPS = os.environ.get("T1843_B0STEPS") == "1"
 SEED, FRAMES, W, H = 42, 107, 1344, 768
 FORWARDS = 6
 READ_MARGIN_S = 6.0  # no read starts this close to the deadline
@@ -271,6 +273,9 @@ def _rd(x, kind, L):
         return local_device_to_torch(x)
     rank = len(x.shape)
     sp, tp = L["sp_axis"], L["tp_axis"]
+    if kind == "heads":  # [B, local heads, N, head_dim]: heads over the TP axis, rows over the SP axis -> [N, H * D]
+        t = to_torch(x, mesh_axes=[None, tp, sp, None])
+        return t[0].permute(1, 0, 2).reshape(t.shape[2], -1)
     axes = {"tp": [None] * (rank - 1) + [tp], "sp_tp": [None] * (rank - 2) + [sp, tp],
             "sp": [None] * (rank - 2) + [sp, None]}[kind]
     return to_torch(x, mesh_axes=axes)
@@ -499,10 +504,14 @@ def _block(self, *args, **kw):
     L["in_block"] = index
     if L["kept"][index] == 0 and (SLOTS is None or 0 in SLOTS):
         _guard(L, "block00.in", lambda: _b0_inputs(L, self, args, kw))
+        if B0STEPS:
+            _guard(L, "block00.s", lambda: _b0_arm(L, self))
     try:
         out = _block0(self, *args, **kw)
     finally:
         L["in_block"] = None
+        if L.get("b0roles"):
+            _b0_disarm(L)
     slot = L["kept"][index]
     if SLOTS is None or slot in SLOTS:
         _guard(L, f"block{slot:02d}", lambda: _point(L, f"block{slot:02d}", out, "sp_tp", L["seq"]))
@@ -520,6 +529,172 @@ def _attn(self, *args, **kw):
         slot = L["kept"][L["in_block"]]
         if (MID == "all" or slot in MID) and (SLOTS is None or slot in SLOTS):
             _guard(L, f"block{slot:02d}.mid", lambda: _point(L, f"block{slot:02d}.mid", out, "sp_tp", L["seq"]))
+    return out
+
+
+# ---- every readable step inside block 0 (T1843_B0STEPS=1) ----
+def _cfg_facts(cfg):
+    if cfg is None:
+        return None
+    out = {}
+    for key in ("math_fidelity", "math_approx_mode", "fp32_dest_acc_en", "packer_l1_acc", "dst_full_sync_en"):
+        try:
+            out[key] = str(getattr(cfg, key))
+        except Exception as exc:  # noqa: BLE001
+            out[key] = f"unreadable: {type(exc).__name__}"
+    return out
+
+
+def _kw_facts(kw):
+    out = {}
+    for key, value in kw.items():
+        if key.endswith("compute_kernel_config"):
+            out[key] = _cfg_facts(value)
+        elif isinstance(value, ttnn.Tensor):
+            out[key] = f"tensor {list(value.shape)} {value.dtype}"
+        elif isinstance(value, (list, tuple)) and value and isinstance(value[0], ttnn.Tensor):
+            out[key] = [f"tensor {list(v.shape)} {v.dtype}" for v in value]
+        else:
+            out[key] = str(value)[:200]
+    return out
+
+
+def _b0_point(L, name, x, kind):
+    _point(L, f"block00.s.{name}", x, kind, L["seq"])
+    meta = L["fwd"]["points"].get(f"block00.s.{name}")
+    if meta is not None:
+        meta.update(dev_dtype=str(x.dtype), dev_shape=list(x.shape))
+
+
+def _patch_b0(cls, attr):
+    key = (cls, attr)
+    if key in G["patched"]:
+        return
+    orig = getattr(cls, attr)
+
+    def wrapped(self, *args, **kw):
+        L = G["live"]
+        role = None if L is None else (L.get("b0roles") or {}).get((id(self), attr))
+        if role is None:
+            return orig(self, *args, **kw)
+        return _b0_step(L, role, orig, self, args, kw)
+
+    G["patched"][key] = orig
+    setattr(cls, attr, wrapped)
+
+
+def _b0_arm(L, blk):
+    attn, ff = blk.attn, blk.ff
+    parts = [(blk.norm1, "forward", "norm1"), (blk.norm2, "forward", "norm2"), (attn.to_qkv, "forward", "to_qkv"),
+             (attn.norm_q, "forward", "norm_q"), (attn.norm_k, "forward", "norm_k"), (attn.to_out, "forward", "to_out"),
+             (ff.ff1, "forward", "ff1"), (ff.ff2, "forward_fused_addcmul", "ff2")]
+    roles = {}
+    for part, attr, role in parts:
+        _patch_b0(type(part), attr)
+        roles[(id(part), attr)] = role
+    facts = {"classes": {role: type(part).__name__ for part, _a, role in parts},
+             "use_exp_ring_sdpa": str(getattr(attn, "use_exp_ring_sdpa", "no such attribute")),
+             "sdpa_matmul_fidelity": str(getattr(attn, "sdpa_matmul_fidelity", "no such attribute")),
+             "sdpa_step_fidelity": str(getattr(attn, "_sdpa_step_fidelity", "no such attribute")),
+             "attn.sdpa_compute_kernel_config": _cfg_facts(getattr(attn, "sdpa_compute_kernel_config", None)),
+             "attn.mm_compute_kernel_config": _cfg_facts(getattr(attn, "mm_compute_kernel_config", None)),
+             "attn.qkv_compute_kernel_config": _cfg_facts(getattr(attn, "qkv_compute_kernel_config", None)),
+             "block.mm_compute_kernel_config": _cfg_facts(getattr(blk, "mm_compute_kernel_config", None)),
+             "block.ff1_compute_kernel_config": _cfg_facts(getattr(blk, "ff1_compute_kernel_config", None)),
+             "ff1_output_dtype": str(getattr(ff, "ff1_output_dtype", "no such attribute")),
+             "ff2_output_dtype": str(getattr(ff, "ff2_output_dtype", "no such attribute")),
+             "calls": {}, "sdpa_calls": []}
+    for part, _a, role in parts:
+        for wname in ("weight", "bias"):
+            w = getattr(part, wname, None)
+            data = getattr(w, "data", None)
+            if data is not None:
+                try:
+                    facts.setdefault("params", {})[f"{role}.{wname}"] = f"{list(data.shape)} {data.dtype}"
+                except Exception:  # noqa: BLE001
+                    pass
+    L["fwd"]["b0steps"] = facts
+    L["b0roles"] = roles
+    saved = {}
+    for fname in ("exp_ring_joint_scaled_dot_product_attention", "ring_joint_scaled_dot_product_attention",
+                  "scaled_dot_product_attention"):
+        fn = getattr(ttnn.transformer, fname, None)
+        if fn is None:
+            continue
+
+        def spy(*args, _fn=fn, _name=fname, **kw):
+            facts["sdpa_calls"].append({"op": _name, "kw": _kw_facts(kw),
+                                        "args": [f"tensor {list(a.shape)} {a.dtype}" if isinstance(a, ttnn.Tensor)
+                                                 else str(a)[:80] for a in args]})
+            return _fn(*args, **kw)
+
+        try:
+            setattr(ttnn.transformer, fname, spy)
+            saved[fname] = fn
+        except Exception as exc:  # noqa: BLE001
+            facts["sdpa_calls"].append({"op": fname, "spy_error": f"{type(exc).__name__}: {str(exc)[:200]}"})
+    L["b0sdpa"] = saved
+
+
+def _b0_disarm(L):
+    L["b0roles"] = None
+    for fname, fn in (L.pop("b0sdpa", None) or {}).items():
+        setattr(ttnn.transformer, fname, fn)
+    try:
+        f = L["fwd"]
+        _write_json(f["dir"] / "b0steps.json", {**f["b0steps"], "points": {
+            k: {a: m.get(a) for a in ("shape", "dtype", "kind", "dev_dtype", "dev_shape", "read_s", "skipped")}
+            for k, m in f["points"].items() if k.startswith("block00.")}, "errors": f["errors"]})
+    except Exception as exc:  # noqa: BLE001
+        _log(f"b0steps.json not written: {type(exc).__name__}: {str(exc)[:300]}")
+
+
+def _b0_step(L, role, orig, self, args, kw):
+    facts = L["fwd"]["b0steps"]
+    facts["calls"][role] = {"kw": _kw_facts(kw), "x": _kw_facts({"x": args[0]})["x"] if args else None}
+
+    def pt(name, x, kind="sp_tp"):
+        _guard(L, f"block00.s.{name}", lambda: _b0_point(L, name, x, kind))
+
+    if role == "to_out":  # its input is the SDPA output with the heads concatenated
+        pt("sdpa", args[0])
+        bare = {k: v for k, v in kw.items() if k not in ("addcmul_a", "addcmul_b", "addcmul_scalar")}
+        if kw.get("addcmul_a") is not None:  # the gated add rides in the matmul: the projection alone, beside it
+
+            def beside():
+                raw = orig(self, *args, **bare)
+                _b0_point(L, "to_out", raw, "sp_tp")
+
+            pt_name = "block00.s.to_out"
+            _guard(L, pt_name, beside)
+            facts["calls"][role]["to_out_point"] = "beside call of the same layer without the addcmul arguments"
+            return orig(self, *args, **kw)
+        out = orig(self, *args, **kw)
+        pt("to_out", out)
+        facts["calls"][role]["to_out_point"] = "the real call (no fused gate)"
+        return out
+    if role == "ff2":  # forward_fused_addcmul: matmul + reduce-scatter + gated residual in one op
+
+        def beside():
+            raw = type(self).forward(self, args[0], compute_kernel_config=kw.get("compute_kernel_config"),
+                                     dtype=kw.get("dtype"), use_persistent_buffer=False)
+            try:
+                _b0_point(L, "ff2", raw, "sp_tp")
+            finally:
+                ttnn.deallocate(raw)
+
+        _guard(L, "block00.s.ff2", beside)
+        return orig(self, *args, **kw)
+    out = orig(self, *args, **kw)
+    if role in ("norm1", "norm2"):
+        pt(f"{role}mod", out)
+    elif role == "to_qkv":
+        for name, t in zip("qkv", out):
+            pt(name, t)
+    elif role in ("norm_q", "norm_k"):
+        pt(f"{role[-1]}n", out, "heads")
+    elif role == "ff1":
+        pt("ff1", out)
     return out
 
 
@@ -952,7 +1127,8 @@ def _points_json(L=None):
                 "read_s": round(f["read_s"], 1), "adaln_route": f["adaln_route"], "dense": f["dense"],
                 "traced": f["traced"], "lofi": f["lofi"], "x_source": f["x_source"], "skipped": f["skipped"],
                 "errors": f["errors"], "resume_check": f["resume_check"],
-                "points": {name: {k: m.get(k) for k in ("shape", "dtype", "kind", "read_s", "resumed", "skipped")
+                "points": {name: {k: m.get(k) for k in ("shape", "dtype", "kind", "read_s", "resumed", "skipped", "dev_dtype",
+                                                               "dev_shape")
                                   if m.get(k) is not None} for name, m in f["points"].items()}}
     _write_json(path, doc)
 

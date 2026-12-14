@@ -13,7 +13,7 @@ case $MODE in f1 | f2 | both) ;; *) echo "send1843.sh <f1|f2|both> [OUTNAME] [KE
 case $OUTNAME in dev-*) ;; *) echo "OUTNAME must start with dev-"; exit 2 ;; esac
 KEYS="T1843_OUTNAME=$OUTNAME"
 for kv in "$@"; do
-  case $kv in T1843_ADALN=[01] | T1843_PRECOMP=[01] | T1843_REDO=1 | T1843_HIFI4=1 | T1843_APPROX=0 | T1843_FEED_PROMPT=1 | T1843_FEED_PACKED=ref-text-s42-bf16 | T1843_FEED_PACKED=blk-text-s42-fp32 | T1843_SLOTS=[0-9,]* | T1843_MID=[0-9a-z,]*) KEYS="$KEYS $kv" ;;
+  case $kv in T1843_ADALN=[01] | T1843_PRECOMP=[01] | T1843_REDO=1 | T1843_HIFI4=1 | T1843_APPROX=0 | T1843_FEED_PROMPT=1 | T1843_FEED_PACKED=ref-text-s42-bf16 | T1843_FEED_PACKED=blk-text-s42-fp32 | T1843_SLOTS=[0-9,]* | T1843_MID=[0-9a-z,]* | T1843_B0STEPS=1) KEYS="$KEYS $kv" ;;
     *) echo "key not known: $kv"; exit 2 ;; esac
 done
 timeout 40 ttp occupancy $BOX --step test > /dev/null 2>&1 || { echo "occupancy says stay off"; exit 75; }

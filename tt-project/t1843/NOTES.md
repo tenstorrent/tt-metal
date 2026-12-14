@@ -550,3 +550,21 @@ T1843_SLOTS=0 T1843_MID=0 T1843_B0STEPS=1`. (b) `b0steps1843.py` on yyz2-d30u08 
 block 0 alone, fp32 on `blk-text-s42-fp32/blocks-f1` and bf16 on `ref-text-s42-bf16/blocks-f1`, every step saved on a row
 sample (all text, all audio, every 5th video row), self-checked against the saved block 0 points. (c) `b0cmp1843.py`: table.
 After the table: step-value line (equal), then the control's forwards 3-6 (`cmp/OK-refend`, forward 6 about 03:03 PST).
+
+## State at 02:14 PST 12-14 (run 7302): block 0 step read, both sides ran
+
+- Device side: job 108 on yyz2-d30u08 (`dev-b0steps`, `T1843_FEED_PACKED=ref-text-s42-bf16 T1843_SLOTS=0 T1843_MID=0
+  T1843_B0STEPS=1`, mode f1), sent 02:07 PST, completed about 02:14 PST (198 s). The hooks are in `drive1843.py`
+  (`_b0_arm`, `_b0_step`, `_b0_disarm`), nothing on ltx-rt. Points `$Q/dev-b0steps/blocks-f1/block00.s.<name>.pt`:
+  norm1mod, q, k, v (after to_qkv), qn, kn (after norm + rotary, our permuted channels, head-major), sdpa (the input
+  of to_out), to_out (beside call without the fused gate), norm2mod, ff1 (after the activation), ff2 (beside call),
+  plus block00.mid and block00. Facts (classes, dtypes, kernel configs, SDPA op as called): `blocks-f1/b0steps.json`.
+- Authors' side: `b0steps1843.py` (their block 0 alone with the run's saved inputs and modulation tables, hooks on
+  every step, CPU, nice 19, 16 threads), pid 61260 on the box, started 02:09 PST; outputs `$Q/b0steps-fp32/` and
+  `$Q/b0steps-bf16/` (`<step>.pt`, `facts.json` with the self-check against the run's saved points, `DONE`).
+  Steps: in, norm1, norm1mod, q, k, v, qn, kn, qr, kr, sdpa, to_out, mid, norm2, norm2mod, ffproj, ff1, ff2, out.
+- Next: write `b0cmp1843.py` (table by the rule above; q/k/qn/kn compared through `rope_channel_permutation(128, 96)`
+  per head), run it on the box (nice 19), copy the table to blx04 `/home/smarton/fasth3/data/flash-drift/`, post the
+  `FIRST flash block0 steps:` and `ROWS flash block0 steps:` lines, send the table and a five-line reading to
+  ltx-rt-mac (thread 099500074bcf7011 / 0793ab031d9dfae3), `ttp obligation progress o913`, book job 108's box hours.
+  Then the step-value line (equal) and the control's forwards 3-6 once `cmp/OK-refend` exists.
