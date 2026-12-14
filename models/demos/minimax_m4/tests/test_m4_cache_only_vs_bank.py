@@ -1,9 +1,12 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 # SPDX-License-Identifier: Apache-2.0
-"""MiniMax-M4 prefill: cache-only MoE FFN load (M4_WCACHE_CACHE_ONLY=1) is bit-identical to the bank path.
+"""MiniMax-M4 prefill: cache-only MoE FFN load (M4_WCACHE_CACHE_ONLY=1) is bit-identical to a fresh device build.
 
+The first-hold check for a CPU-built (tt/wcache_builder.py, mock mesh) cache: M4_VERIFY_WCACHE = the builder's
+<out>/<weight_cache_key> dir. Weights mode as everywhere (HF_MODEL checkpoint, or synthetic seed 51 N=0).
 Builds layer M4_VERIFY_LAYER (default 4) twice on one 8-chip ring:
-  A  bank path, no cache: routed experts from the N=0 ExpertBank, every weight converted fresh (cache_path=None)
+  A  fresh: the active weights (checkpoint, or the synthetic N=0 ExpertBank), every weight converted on device,
+     no cache (cache_path=None)
   B  cache-only: an EMPTY FFN state_dict, every tilized FFN weight loaded from the run's wcache
      (M4_VERIFY_WCACHE/layer<L>, which must carry the .complete marker). B's weights refuse routed-expert draws,
      so the test fails if B touches the bank / m4ref at all.
@@ -22,25 +25,33 @@ from models.common.utility_functions import is_blackhole
 from models.demos.deepseek_v3_d_p.reference.deepseek_v3_config import DeepSeekV3Config
 from models.demos.deepseek_v3_d_p.tests.fabric_profiles import moe_fabric_payload, torus_y_device_params
 from models.demos.minimax_m4.reference.golden import load_config
-from models.demos.minimax_m4.reference.weights_source import SYNTHETIC
-from models.demos.minimax_m4.tt.expert_bank import BankedSyntheticM4Weights, wcache_layer_complete
+from models.demos.minimax_m4.reference.weights_source import SYNTHETIC, load_weights
+from models.demos.minimax_m4.tt.expert_bank import wcache_layer_complete
 from models.demos.minimax_m4.tt.layer import M4PrefillLayer
 
-SEED = 51
 LAYER = int(os.getenv("M4_VERIFY_LAYER", "4"))
-WCACHE = os.getenv("M4_VERIFY_WCACHE", "/scratch/handrews/m4-prefill/wcache-full-d0/minimax_m4_seed51_8x1")
+WCACHE = os.getenv("M4_VERIFY_WCACHE", "/scratch/handrews/m4-prefill/wcache-full-d0/minimax_m4_seed51_w2_8x1")
 
 
-class _NoRoutedDraws(BankedSyntheticM4Weights):
+class _NoFFNReads:
+    """Wraps the weights for side B: attention / norms pass through; any MoE FFN read fails the test."""
+
+    def __init__(self, w):
+        self._w = w
+
+    def __getattr__(self, name):
+        return getattr(self._w, name)
+
     def ffn_expert(self, layer, prefix, expert=0):
-        if prefix == "routed_" or prefix == "shared_":
+        if prefix in ("routed_", "shared_"):
             raise AssertionError(f"cache-only path drew {prefix}expert {expert} of L{layer}")
-        return super().ffn_expert(layer, prefix, expert)
+        return self._w.ffn_expert(layer, prefix, expert)
 
     def router(self, layer):
-        if self.cfg.is_moe(layer):
-            raise AssertionError(f"cache-only path read the router of L{layer}")
-        return super().router(layer)
+        raise AssertionError(f"cache-only path read the router of L{layer}")
+
+    def ffn_gamma(self, layer):
+        raise AssertionError(f"cache-only path read the FFN gain of L{layer} (it is folded into the cached weights)")
 
 
 def _tensors(obj, path="ffn", seen=None, out=None, depth=0):
@@ -111,9 +122,8 @@ def compare_ffn_tensors(ta: dict, tb: dict, same) -> tuple[list, list]:
 @pytest.mark.skipif(not is_blackhole(), reason="Blackhole only")
 @pytest.mark.timeout(5400)
 def test_m4_cache_only_vs_bank(mesh_device, device_params, m4_weights_mode):
-    if m4_weights_mode != SYNTHETIC:
-        pytest.skip("synthetic-only: the expert bank / N=0 wcache path does not exist for real weights")
-    assert os.getenv("M4_SYNTHETIC_DISTINCT_EXPERTS", "0") == "0", "verifies the N=0 wcache"
+    if m4_weights_mode == SYNTHETIC:
+        assert os.getenv("M4_SYNTHETIC_DISTINCT_EXPERTS", "0") == "0", "verifies the N=0 wcache"
     assert wcache_layer_complete(f"{WCACHE}/layer{LAYER}"), f"{WCACHE}/layer{LAYER} has no .complete marker"
     cfg = load_config()
     assert cfg.is_moe(LAYER)
@@ -122,7 +132,7 @@ def test_m4_cache_only_vs_bank(mesh_device, device_params, m4_weights_mode):
     t = total // sp
 
     os.environ.pop("M4_WCACHE_CACHE_ONLY", None)
-    wa = BankedSyntheticM4Weights(cfg, seed=SEED, layers=[LAYER])  # builds / reuses the N=0 bank for LAYER
+    wa = load_weights(cfg, [LAYER])  # checkpoint, or builds / reuses the synthetic N=0 bank for LAYER
     A = M4PrefillLayer(
         mesh_device,
         cfg,
@@ -137,7 +147,7 @@ def test_m4_cache_only_vs_bank(mesh_device, device_params, m4_weights_mode):
 
     os.environ["M4_WCACHE_CACHE_ONLY"] = "1"
     try:
-        wb = _NoRoutedDraws(cfg, seed=SEED, layers=[])
+        wb = _NoFFNReads(load_weights(cfg, []))
         B = M4PrefillLayer(
             mesh_device,
             cfg,

@@ -135,3 +135,47 @@ def moe_state_dict(w: SyntheticM4Weights, layer: int, cfg: M4Config) -> Mapping:
         "shared_experts.down_proj.weight": sd.T.contiguous(),
     }
     return _Prefixed(base, "experts.", _LazyExperts(w, layer, cfg.n_experts, g))
+
+
+def attention_host_weights(c, aw: dict, iw: dict) -> dict:
+    """The bf16 [K, N] matrices the attention / indexer projections are converted from (bfloat8_b), in decode's
+    column order and with decode's folds (shared m4ref.fold): Q / KV carry the attention-norm gain (fp32 multiply,
+    one RNE to bf16), O and the indexer Q / K are unfolded. The bfp8 groups run along N, so equal inputs here mean
+    bit-identical device weights on both sides (the contract test checks this function against m4ref.fold)."""
+    perm = latent_perm(c.head_dim, c.rotary_dim)
+    q = aw["q"].reshape(c.n_heads, c.head_dim, c.hidden)[:, perm].reshape(-1, c.hidden)
+    kv = aw["kv"][perm]
+    gain = aw["input_gain"]
+    d, ip = c.idx_dim, index_perm(c.idx_dim, c.idx_rotary_dim)  # keys and queries in decode's channel order
+    wq_idx = iw["query"].reshape(c.idx_heads, d, c.hidden)[:, ip].reshape(-1, c.hidden)
+    return {
+        "wq": fold_rows(q.T, gain),
+        "wkv": fold_rows(kv.T, gain),
+        "wo": aw["o"].T.contiguous().bfloat16(),
+        "wk_idx": iw["key"][ip].T.contiguous().bfloat16(),
+        "wq_idx": wq_idx.T.contiguous().bfloat16(),
+    }
+
+
+def device_inputs(cfg: M4Config, w, layer: int) -> dict:
+    """Prefill's layout function for the shared bfp contract test (shared/m4ref/test_bfp4_contract.py): every bf16
+    [K, N] matrix prefill hands to the ttnn conversion for `layer`, from the code paths that feed it
+    (attention_host_weights; the M3 state dicts, transposed to [in, out] as M3's DenseMLP / TtRoutedExpert / router
+    do). [8,1] SP8 x TP1: no N split, so these are the per-chip tensors (routed: chip c holds experts 48c..48c+47).
+    Keys follow m4ref.fold: qkv.q, qkv.kv, o, index_q, index_k, router, {shared,dense}_{gate,up,down},
+    routed<e>_{gate,up,down}. Torch only (no ttnn import)."""
+    hw = attention_host_weights(cfg, w.attention(layer), w.indexer(layer))
+    out = {"qkv.q": hw["wq"], "qkv.kv": hw["wkv"], "o": hw["wo"], "index_q": hw["wq_idx"], "index_k": hw["wk_idx"]}
+    if cfg.is_moe(layer):
+        sd = moe_state_dict(w, layer, cfg)
+        out["router"] = sd["gate.weight"].T
+        for p in ("gate", "up", "down"):
+            out[f"shared_{p}"] = sd[f"shared_experts.{p}_proj.weight"].T
+        for e in range(cfg.n_experts):
+            for p, k in (("gate", "w1"), ("up", "w3"), ("down", "w2")):
+                out[f"routed{e}_{p}"] = sd[f"experts.{e}.{k}.weight"].T
+    else:
+        sd = dense_state_dict(w, layer)
+        for p in ("gate", "up", "down"):
+            out[f"dense_{p}"] = sd[f"{p}_proj.weight"].T
+    return out

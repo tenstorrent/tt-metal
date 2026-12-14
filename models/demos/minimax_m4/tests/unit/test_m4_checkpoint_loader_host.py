@@ -109,31 +109,6 @@ def test_edges(tiny):
 
 
 # ------------------------------------------------------------------ device-weight contract with decode (m4ref.fold)
-def prefill_device_inputs(cfg, w, layer: int) -> dict:
-    """Prefill's layout function for the shared bfp contract test: every bf16 [K, N] matrix prefill hands to the ttnn
-    conversion for `layer`, taken from the code paths that feed it (attention_host_weights; the M3 state dicts,
-    transposed to [in, out] as M3's DenseMLP / TtRoutedExpert / router do). [8,1] SP8 x TP1: no N split, so these
-    are the per-chip tensors (routed experts: chip c holds experts 48c..48c+47, each its own [K, N])."""
-    from models.demos.minimax_m4.tt.attention import attention_host_weights
-    from models.demos.minimax_m4.tt.weights import dense_state_dict, moe_state_dict
-
-    hw = attention_host_weights(cfg, w.attention(layer), w.indexer(layer))
-    out = {"qkv.q": hw["wq"], "qkv.kv": hw["wkv"], "o": hw["wo"], "index_q": hw["wq_idx"]}
-    if cfg.is_moe(layer):
-        sd = moe_state_dict(w, layer, cfg)
-        out["router"] = sd["gate.weight"].T
-        for p in ("gate", "up", "down"):
-            out[f"shared_{p}"] = sd[f"shared_experts.{p}_proj.weight"].T
-        for e in range(cfg.n_experts):
-            for p, k in (("gate", "w1"), ("up", "w3"), ("down", "w2")):
-                out[f"routed{e}_{p}"] = sd[f"experts.{e}.{k}.weight"].T
-    else:
-        sd = dense_state_dict(w, layer)
-        for p in ("gate", "up", "down"):
-            out[f"dense_{p}"] = sd[f"{p}_proj.weight"].T
-    return out
-
-
 @pytest.mark.parametrize("layer", LAYERS)
 def test_device_inputs_match_decode_fold(tiny, layer):
     """Bit-exact: prefill's bf16 [K, N] conversion inputs == decode's (shared m4ref.fold), so equal bfp4/bfp8."""
@@ -141,10 +116,13 @@ def test_device_inputs_match_decode_fold(tiny, layer):
 
     cfg, _, real = tiny
     r = real.reader
-    got = prefill_device_inputs(cfg, real, layer)
+    from models.demos.minimax_m4.tt.weights import device_inputs
+
+    got = device_inputs(cfg, real, layer)
     q, kv = F.qkv(r, layer, head_dim=cfg.head_dim, rotary_dim=cfg.rotary_dim)
     want = {"qkv.q": q, "qkv.kv": kv, "o": F.o_proj(r, layer)}
     want["index_q"] = F.index_q(r, layer, heads=cfg.idx_heads, dim=cfg.idx_dim, rotary_dim=cfg.idx_rotary_dim)
+    want["index_k"] = F.index_k(r, layer, dim=cfg.idx_dim, rotary_dim=cfg.idx_rotary_dim)
     if cfg.is_moe(layer):
         want["router"] = F.router(r, layer)
         want.update(zip(("shared_gate", "shared_up"), F.ffn_gate_up(r, layer, "shared_")))
