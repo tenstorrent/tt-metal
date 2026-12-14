@@ -351,3 +351,60 @@ tt-buddy's broker. This supersedes the 03:46 PST line "no further device job of 
   forward-2 row goes to ltx-rt-mac as a row only (label: constructed reference, not matched to job 259's state);
   the packet is not resent; then the final `done` hand-off. The matched reference and its `ROWS voice matched ref:`
   are a follow-up that waits on the dump job.
+
+## 14:55 PST 12-14 (run 7529)
+
+Done in this run:
+- Cell cpu-ref-f2 is done. Forward 2 of the old constructed reference took 18674 s (311.23 min); the render left by
+  itself after it (no forward 3). Rows (constructed reference, NOT matched to job 259's state; seed 42; device =
+  arm v6 on tree bd5ff4ccf50e; each side fed with its own forward-1 step): forward 2 input video cos 0.999996,
+  rel L2 0.28 %, audio 0.999790 / 2.05 %; velocity video cos 0.984095, rel L2 17.88 %, audio 0.954260 / 29.90 %;
+  after the step video 0.999822 / 1.89 %, audio 0.994581 / 10.40 %; time levels equal. Forward 1 was: velocity
+  video 6.22 %, audio 26.46 %; after the step 0.28 % / 2.05 %. Packet `cpu-ref/REF.md` and README regenerated,
+  SHA256SUMS (377 files) verified. The packet is not resent. Row sent to ltx-rt-mac: note de2d19753e096b29 (reply
+  to e507442db34a726d), text in `note-ref-f2.txt`. Progress note `ROWS flash fl voice cpu ref:` posted.
+- Box for the contract job: stays yyz2-d30u08 (same box, tree 0ef5cfaa8ead, build a29b7b89691c as job 259). The
+  one progress line is posted (14:45 PST).
+- Queue gate read at 14:43 PST: yyz2-d30u08's broker ran job 358 (t1917 j1), queued 359 (t1891 f4), 360 (t1916
+  lxvt). Nothing is sent while a job of task 1908 or 1916 runs or waits there (gate pattern `t1908|t1916` on
+  `tt-device-mcp status`, lines before RECENT).
+
+The contract job (ltx-rt-mac's note 9309bb51d2fda920; the coordinator: "build exactly this"), state:
+- `drive1870p.py` is a copy of `t1896/drive1896.py` with names changed (T1896 -> T1870P, 1896 -> 1870p). The
+  contract edits (below) are NOT applied yet at this commit.
+- Design (each a mandatory read: a failure raises before the ledger line, so no forward runs):
+  1. CAP 2; arms exactly D,R; MINIMAX_H3_PROMPT_REUSE must be unset; new ledger; old `t1896/forwards.log` kept.
+  2. `d.SWITCHES` = an explicit tuple of names (the wrapper's list), no walk over the environment.
+  3. `_encode_request_prompt` wrapped on MiniMaxH3FlashPipeline: records the returned prompt object and the text
+     token tags (clone, shape, sha) and whether the reuse key was seen, so cache reuse cannot bypass the capture.
+  4. In `_denoise1870p` before the arm loop: the captured ref2va encode must be the object passed as
+     `prompt_embeds`; read all 32 device copies (ttnn.get_device_tensors + to_torch): logical and padded shape,
+     dtype, layout, storage type, memory config, mesh device ids beside per-device digests (bf16 bits and the
+     float32 widening); save each distinct copy as float32 (`prompt-embeds.npy`), check float32 -> bf16 gives the
+     original bits; save request host rows (`video-rows.npy`, `audio-rows.npy`), layout fields and digest, tags.
+  5. Per arm: rows outside the voice slot must equal the request's (raise if not).
+  6. In `_forward1870p` after `_before` and before `_ledger`: raise if `rec["errors"]` is non-empty (job a3 had
+     none); re-read the 32 prompt copies and require the sealed digests; save every distinct per-device variant
+     of timestep, rope_cos, rope_sin, adaln_indices, timestep_indices, adaln_tile_map, adaln_expanded_indices,
+     adaln_step_selector, assembly_indices, video_out_indices, audio_out_indices, logical_n with the
+     device -> variant map; save consumed endpoint rows; arm R must equal arm D in all non-voice inputs
+     (job a3: prefix segments 0 and 1, endpoint rows, target rows in were equal; its forward-argument digests
+     were NOT all equal between D and R, so first find which argument differed (likely the timestep table or
+     adaln selector after D's forward) and record, not refuse, where that is a production fact);
+     write `<arm>-inputs-seal.json` (fsync), then the ledger line, then the forward.
+  7. Identities: sha256 of this driver, the parent driver, the base driver, the pipeline, flash pipeline,
+     transformer and packing sources, and each loaded module file under the tree and the build.
+  8. Self-test with stand-ins (prompt tensor, encode, layout), plus a failed mandatory read leaving the ledger empty.
+- Still to write: `arm1870p.sh` (from `t1896/arm1896.sh`: job folder `$T/t1870/p`, ledger `forwards-p.log`,
+  `-le 2`, arms `^D,R$`, T1870P_* names), a stage script (kit: driver, parent, drive1842.py, wrapper, in/ R.npy
+  D.npy D32.npy from `/home/smarton/fasth3/data/t1896/prep/`; the box's `t1870/job.env` exists), a gated send
+  (`BROKER_BOX_QUIET=1 send.sh run yyz2-d30u08 1870 <tag> 570 ...` under `ttp detach --step none --idle-ok`).
+- Facts for the job: job a3 (D,R) ran 47.8 s in pytest, reads before / forward / reads after 4.25 / 3.73 / 0.64 s
+  an arm; `started` is in `out/<tag>/dump/`; a3's switches list is in its meta.json.
+
+Exact next step: apply the edits to `drive1870p.py`, self-test, write wrapper + stage + send, stage, lint, send
+ONE job when the gate is clear, hand off `waiting` on `send.sh probe yyz2-d30u08 1870 <tag>`. After the job: `TIME
+voice matched ref:` note, pull the dump, cross-check against job 259 (regression only, list every mismatch; a
+velocity or saved hash that differs: no second job), then the matched CPU forward 0 on the CPU box with the cores
+(detached, nice 19, at most 24 threads), E_D / E_R, `ROWS voice matched ref:` and the rows to ltx-rt-mac.
+Also open: correct MATCHED-REF-DUMP.md section 2.3 (a hash match is a cross-check, never proof of prompt bytes).
