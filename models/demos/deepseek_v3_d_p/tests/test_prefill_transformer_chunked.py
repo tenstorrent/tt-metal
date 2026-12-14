@@ -1716,6 +1716,14 @@ def test_glm_prefill_transformer_chunked(
     selection = os.getenv("GLM53_COMPARE")
     arms = selection.split(",") if selection else [None]
     long_probe = os.getenv("GLM53_LONG")
+    pytorch_ids = None
+    full_windows = LONG_WINDOWS
+    if "GLM53_PYTORCH_IDS" in os.environ:
+        from models.demos.deepseek_v3_d_p.tests.glm53_pytorch_ids import PYTORCH_WINDOWS, load_pytorch_ids
+
+        assert long_probe, "GLM53_PYTORCH_IDS requires GLM53_LONG"
+        pytorch_ids = load_pytorch_ids(os.environ["GLM53_PYTORCH_IDS"])
+        full_windows = PYTORCH_WINDOWS
     if os.getenv("GLM53_TOPK"):
         assert long_probe and num_layers == 3
     if long_probe:
@@ -1727,12 +1735,12 @@ def test_glm_prefill_transformer_chunked(
         if num_layers == 3:
             from models.demos.deepseek_v3_d_p.tests.glm53_topk_probe import capture_topk
 
-            windows = LONG_WINDOWS if long_probe == "full" else (1, 2)
+            windows = full_windows if long_probe == "full" else (1, 2)
             root = Path(os.environ["GLM53_DUMP"]) / selection
             captured = capture_topk(monkeypatch, mesh_device, root, windows)
         else:
             assert num_layers == (78 if long_probe == "full" else 1)
-        n_chunks = 204 if long_probe == "full" else 2
+        n_chunks = full_windows[-1] if long_probe == "full" else 2
     for arm in arms:
         # Multiple comparison arms can reuse immutable weights. The runner always
         # allocates fresh, zero-filled KVPE and index buffers before chunk zero.
@@ -1753,14 +1761,15 @@ def test_glm_prefill_transformer_chunked(
             1,  # num_iters: accuracy, not timing
             routing_use_l1_small_for_semaphores=True,
             preload_isl=preload_isl,
-            # The long trace only has a golden for the last window. Evaluate
-            # the paired dumps offline instead of comparing to unrelated rows.
+            # Long comparisons are scored offline. The PyTorch prompt has no golden.
             check_pcc=not long_probe,
             check_layer_pcc=not use_trace and not long_probe,
             use_trace=use_trace,
             kv_pcc_threshold=KV_CACHE_PCC_THRESHOLD_SCALED_FP8,
-            seq_cache=(2 if long_probe == "short" else 204) * CHUNK if long_probe else SEQ_CACHE,
+            seq_cache=(2 if long_probe == "short" else full_windows[-1]) * CHUNK if long_probe else SEQ_CACHE,
             long_probe=long_probe,
+            pytorch_ids=pytorch_ids,
+            probe_windows=full_windows if long_probe == "full" else (1, 2),
             kv_cache_format=GLM_KV_CACHE_FORMAT,
             sp_axis=sp_axis,
             compare=arm,
@@ -1873,6 +1882,8 @@ def run_chunked_transformer_updated(
     chunk_size=CHUNK,
     compare=None,
     long_probe=None,
+    pytorch_ids=None,
+    probe_windows=None,
 ):
     """No-PCC perf/smoke variant of run_chunked_transformer: build the transformer ONCE, then drive the
     full n_chunks-chunk prefill `num_iters` times with return_intermediates=False (no per-layer host
@@ -2084,7 +2095,7 @@ def run_chunked_transformer_updated(
     # isn't staged on this host), so swallow that too and fall back -- the verdict is trace-independent.
     vocab_size = config.vocab_size
     try:
-        trace_dir = _resolve_trace_dir(variant)
+        trace_dir = _resolve_trace_dir(variant) if pytorch_ids is None else None
     except FileNotFoundError:
         trace_dir = None
     # preload_isl needs REAL prior KV (for representative MoE routing), which only the golden trace has.
@@ -2093,7 +2104,14 @@ def run_chunked_transformer_updated(
     if preload_isl > 0 and (trace_dir is None or not trace_dir.exists()):
         pytest.skip(f"preload_isl={preload_isl} requires a golden trace; none found (set PREFILL_TRACE_DIR)")
     trace_native_len = 0  # native token/KV length of the trace; 0 when no trace
-    if trace_dir is not None and trace_dir.exists():
+    if pytorch_ids is not None:
+        assert long_probe and not (preload_isl or check_pcc or check_layer_pcc)
+        assert pytorch_ids.shape == (1003520,) and total_len <= len(pytorch_ids)
+        token_ids_full = pytorch_ids[:total_len]
+        assert 0 <= token_ids_full.min() and token_ids_full.max() < vocab_size
+        trace_native_len = len(token_ids_full)
+        logger.info(f"PyTorch prompt: {trace_native_len} verified input IDs without golden")
+    elif trace_dir is not None and trace_dir.exists():
         trace_tokens = _load_metadata_token_ids(trace_dir, total_len)
         trace_native_len = trace_tokens.numel()
         if trace_tokens.numel() < total_len:
@@ -2108,12 +2126,12 @@ def run_chunked_transformer_updated(
     final_only = compare is not None and num_layers in (1, 3, GLM53Config.NUM_LAYERS)
     if compare is not None:
         if long_probe:
-            from safetensors.torch import load_file
+            if pytorch_ids is None:
+                from safetensors.torch import load_file
 
-            ids = load_file(trace_dir / "input" / "prompt_token_ids.safetensors")["prompt_token_ids"].long()
-            assert ids.shape == (1044480,) and torch.equal(token_ids_full, ids[:total_len])
-            assert trace_native_len == total_len
-            probe_windows = LONG_WINDOWS if long_probe == "full" else (1, 2)
+                ids = load_file(trace_dir / "input" / "prompt_token_ids.safetensors")["prompt_token_ids"].long()
+                assert ids.shape == (1044480,) and torch.equal(token_ids_full, ids[:total_len])
+            assert trace_native_len == total_len and probe_windows[-1] == n_chunks
             logger.info(f"GLM53_LONG={long_probe} windows={probe_windows} PCC evaluated offline")
         else:
             assert compare in ("baseline", "repeat", "layout", "bfp4")
