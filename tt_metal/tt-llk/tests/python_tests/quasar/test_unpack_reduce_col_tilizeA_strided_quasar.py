@@ -12,6 +12,7 @@ from helpers.constraints import (
 )
 from helpers.format_config import DataFormat, FormatConfig
 from helpers.golden_generators import (
+    ReduceGapoolGolden,
     ReduceGolden,
     TilizeGolden,
     get_golden_generator,
@@ -39,7 +40,7 @@ from helpers.param_config import (
 from helpers.perf.core import create_test_or_perf_config
 from helpers.stimuli_config import StimuliConfig
 from helpers.stimuli_generator import generate_stimuli
-from helpers.test_config import BootMode
+from helpers.test_config import BootMode, StimuliMode, TestConfig
 from helpers.test_variant_parameters import (
     DEST_SYNC,
     LOOP_FACTOR,
@@ -57,6 +58,10 @@ from helpers.tile_shape import TileShape, construct_tile_shape
 from helpers.utils import passed_test, result_tensor
 
 UNPACK_REDUCE_COL_TILIZEA_STRIDED_TILE_SIZES = SUPPORTED_TILE_SIZES
+# Tolerance against the Tf32 fidelity-phase model. tt-perfsim matches the model bit for bit, and a
+# kernel left at LoFi fails it on every Float32 Sum/Average row with a 32-bit dest.
+FIDELITY_PHASE_ATOL = 1e-3
+FIDELITY_PHASE_RTOL = 1e-3
 
 
 def generate_corner_case_input_dimensions(
@@ -83,6 +88,34 @@ def generate_corner_case_input_dimensions(
         [rt_dim * tile_shape.total_row_dim(), ct_dim * tile_shape.total_col_dim()]
         for rt_dim, ct_dim in tile_counts
     ]
+
+
+def wide_perf_input_dimensions(dimensions_list: List[List[int]]) -> List[int]:
+    """The widest (1 x max_tiles) of the dest-fill perf matrices."""
+    return max(dimensions_list, key=lambda dims: dims[1])
+
+
+def unpack_reduce_col_tilizeA_strided_math_fidelity(
+    pool_type: ReducePool, formats: FormatConfig
+) -> MathFidelity:
+    """GMPOOL (Max) ignores fidelity. Float Sum/Average use HiFi4, as on WH/BH; integer
+    inputs have no mantissa phases."""
+    if pool_type == ReducePool.Max or formats.input_format.is_integer():
+        return MathFidelity.LoFi
+    return MathFidelity.HiFi4
+
+
+def runs_fidelity_phases(
+    math_fidelity: MathFidelity, formats: FormatConfig, dest_acc: DestAccumulation
+) -> bool:
+    """Only Float32 unpacked to Tf32 (32-bit dest) gives SrcA/SrcB low mantissa bits, so only then
+    does math_fidelity_schedule issue more than the LoFi phase; Float16_b sources run one phase.
+    """
+    return (
+        math_fidelity != MathFidelity.LoFi
+        and formats.input_format == DataFormat.Float32
+        and dest_acc == DestAccumulation.Yes
+    )
 
 
 def generate_unpack_reduce_col_tilizeA_strided_combinations(
@@ -131,8 +164,16 @@ def generate_unpack_reduce_col_tilizeA_strided_combinations(
                     if is_mx_unsupported_tile_dims(in_fmt, out_fmt, tile_dimensions):
                         continue
                     tile_shape = construct_tile_shape(tile_dimensions)
+                    # Perf keeps only the wide matrix: WH/BH perf can only run one row of
+                    # tiles, so a tall matrix has nothing to compare against there.
                     dimensions_list = (
-                        generate_perf_input_dimensions(acc, dest_sync, tile_shape)
+                        [
+                            wide_perf_input_dimensions(
+                                generate_perf_input_dimensions(
+                                    acc, dest_sync, tile_shape
+                                )
+                            )
+                        ]
                         if is_perf
                         else generate_corner_case_input_dimensions(
                             dest_sync, acc, tile_shape
@@ -235,7 +276,7 @@ def test_unpack_reduce_col_tilizeA_strided_quasar(
     tile_shape = construct_tile_shape(tile_dimensions)
     num_faces = tile_shape.total_num_faces()
     reduce_dim = ReduceDimension.Column
-    math_fidelity = MathFidelity.LoFi
+    math_fidelity = unpack_reduce_col_tilizeA_strided_math_fidelity(pool_type, formats)
 
     src_A, tile_cnt_A, _, _ = generate_stimuli(
         stimuli_format_A=formats.input_format,
@@ -345,3 +386,33 @@ def test_unpack_reduce_col_tilizeA_strided_quasar(
     assert passed_test(
         golden_tensor, res_tensor, formats.output_format, tile_shape=tile_shape
     ), "Assert against golden failed"
+
+    # The exact golden cannot tell the fidelity phases ran; the Tf32 phase model can.
+    # Cached-stimuli runs replay only the exact golden, so they skip this check.
+    if TestConfig.STIMULI_MODE == StimuliMode.INLINE and runs_fidelity_phases(
+        math_fidelity, formats, dest_acc
+    ):
+        fidelity_golden = get_golden_generator(ReduceGapoolGolden)(
+            golden_A,
+            src_B,
+            DataFormat.Float32,
+            reduce_dim,
+            math_fidelity,
+            tile_cnt_A,
+            tile_shape=tile_shape,
+            input_format=formats.input_format,
+            dest_acc=dest_acc,
+        )
+        fidelity_golden = torch.where(
+            reduced_row_mask(tile_cnt_A, tile_shape),
+            fidelity_golden,
+            torch.zeros_like(fidelity_golden),
+        )
+        assert passed_test(
+            fidelity_golden,
+            res_tensor,
+            formats.output_format,
+            tile_shape=tile_shape,
+            custom_atol=FIDELITY_PHASE_ATOL,
+            custom_rtol=FIDELITY_PHASE_RTOL,
+        ), f"{math_fidelity.name} phases did not run: result is off the phase model"

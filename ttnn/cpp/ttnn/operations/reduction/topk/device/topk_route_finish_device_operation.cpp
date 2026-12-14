@@ -6,6 +6,7 @@
 #include "topk_utils.hpp"
 
 #include <tt-metalium/data_formats/tile_constants.hpp>
+#include <tt-metalium/workload/specification/tensor_spec_relaxations.hpp>
 
 #include <limits>
 
@@ -99,7 +100,9 @@ ttsl::hash::hash_t TopkRouteFinishDeviceOperation::compute_program_hash(
     //   - index_is_u32 selects the output index dtype, its CB/staging sizes, and the output
     //     TensorAccessor's page size (2048 vs 4096 B tiles).
     // Logical R stays hash-free: it only feeds reader/writer runtime args (the per-unit valid-row
-    // clamp), re-derived from the tensors in override_runtime_arguments on every cache hit.
+    // clamp), re-derived from the tensors in override_runtime_arguments on every cache hit. The
+    // factory binds the tensors with dynamic_tensor_shape, so the inputs are also keyed as Metal 2.0
+    // matches them under that relaxation (everything but the shape; the indices' page size too).
     const auto& padded = input.padded_shape();
     const uint32_t width_tiles = padded[-1] / tt::constants::TILE_WIDTH;
     const uint32_t total_tile_rows = (input.physical_volume() / padded[-1]) / tt::constants::TILE_HEIGHT;
@@ -120,7 +123,10 @@ ttsl::hash::hash_t TopkRouteFinishDeviceOperation::compute_program_hash(
         width_tiles,
         total_tile_rows,
         k_rounded,
-        index_is_u32);
+        index_is_u32,
+        tt::tt_metal::hash_tensorspec_with_relaxation(input.tensor_spec(), {.dynamic_tensor_shape = true}),
+        tt::tt_metal::hash_tensorspec_with_relaxation(
+            indices.tensor_spec(), {.dynamic_tensor_shape = true, .match_page_size = true}));
 }
 
 spec_return_value_t TopkRouteFinishDeviceOperation::compute_output_specs(

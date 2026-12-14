@@ -94,18 +94,13 @@ inline void llk_unpack_A_init_route(
             }
         } else {
             if constexpr (unpack_to_dest) {
-                // The to-dest broadcast LLK takes no TensorShape: full-tile only (tt-metal #47597).
-                LLK_ASSERT(
-                    tensor_shape.face_r_dim == MAX_FACE_R_DIM && tensor_shape.num_faces_r_dim == MAX_NUM_FACES_R_DIM &&
-                        tensor_shape.num_faces_c_dim == MAX_NUM_FACES_C_DIM,
-                    "Unary broadcast to dest currently only supports 32x32 tiles (face_r_dim=16, 2x2 faces)");
                 static_assert(!acc_to_dest, "acc_to_dest is not supported when unpacking to dest");
                 // UNP_DEST does not widen or narrow: the operand width must match the DEST width.
                 LLK_ASSERT(
                     (static_cast<DataFormat>(unpack_dst_format[operand_id]) == DataFormat::Float32 ||
                      static_cast<DataFormat>(unpack_dst_format[operand_id]) == DataFormat::Int32) == DST_ACCUM_MODE,
                     "Quasar unpack-to-dest broadcast operand width must match the DEST width");
-                _llk_unpack_unary_broadcast_operands_to_dest_init_<BType>(bfd_id);
+                _llk_unpack_unary_broadcast_operands_to_dest_init_<BType>(bfd_id, tensor_shape);
             } else {
                 // The SrcB broadcast LLK takes the TensorShape; it asserts the shapes it does not support (COL).
                 _llk_unpack_unary_broadcast_operands_init_<BType, DST_ACCUM_MODE, acc_to_dest>(
@@ -199,13 +194,14 @@ inline void llk_unpack_A_route(
             _llk_unpack_unary_operand_<p_unpacr::UNP_A, binary_reuse_dest>(l1_tile_idx, tensor_shape);
         }
     } else if constexpr (unpack_to_dest) {
-        constexpr std::uint32_t dest_section_tiles = ckernel::trisc::
-            get_dest_max_tiles<DST_SYNC_MODE, DST_ACCUM_MODE, ckernel::trisc::DstTileShape::Tile32x32>();
+        constexpr std::uint32_t dest_section_rows =
+            ckernel::trisc::get_dest_max_tiles<DST_SYNC_MODE, DST_ACCUM_MODE, ckernel::trisc::DstTileShape::Tile32x32>()
+            << ckernel::trisc::get_dest_tile_size_log2(ckernel::trisc::DstTileShape::Tile32x32);
         LLK_ASSERT(
-            dst_tile_index < dest_section_tiles,
-            "unpack-to-dest broadcast: dst_tile_index exceeds the DEST section capacity for this sync mode and DEST "
-            "width");
-        _llk_unpack_unary_broadcast_operands_to_dest_tile_(l1_tile_idx, dst_tile_index);
+            dst_tile_index < dest_section_rows / _llk_unpack_to_dest_tile_rows_(tensor_shape),
+            "unpack-to-dest broadcast: dst_tile_index exceeds the DEST section capacity for this sync mode, DEST "
+            "width and tile shape");
+        _llk_unpack_unary_broadcast_operands_to_dest_tile_(l1_tile_idx, dst_tile_index, tensor_shape);
         llk_unpack_set_srcb_dummy_valid();
     } else {
         _llk_unpack_unary_broadcast_operands_(l1_tile_idx, tensor_shape);
@@ -304,14 +300,16 @@ inline void llk_unpack_A_block_route(
             if constexpr (BType == BroadcastType::NONE) {
                 _llk_unpack_unary_operand_<p_unpacr::UNP_A, binary_reuse_dest>(l1_tile_idx, tensor_shape);
             } else if constexpr (unpack_to_dest) {
-                constexpr std::uint32_t dest_section_tiles = ckernel::trisc::
-                    get_dest_max_tiles<DST_SYNC_MODE, DST_ACCUM_MODE, ckernel::trisc::DstTileShape::Tile32x32>();
+                constexpr std::uint32_t dest_section_rows =
+                    ckernel::trisc::
+                        get_dest_max_tiles<DST_SYNC_MODE, DST_ACCUM_MODE, ckernel::trisc::DstTileShape::Tile32x32>()
+                    << ckernel::trisc::get_dest_tile_size_log2(ckernel::trisc::DstTileShape::Tile32x32);
                 const std::uint32_t dst_tile_index = start_dst_tile_index + (tile_index - start_tile_index);
                 LLK_ASSERT(
-                    dst_tile_index < dest_section_tiles,
+                    dst_tile_index < dest_section_rows / _llk_unpack_to_dest_tile_rows_(tensor_shape),
                     "unpack-to-dest broadcast: start_dst_tile_index + ntiles exceeds the DEST section capacity for "
-                    "this sync mode and DEST width");
-                _llk_unpack_unary_broadcast_operands_to_dest_tile_(l1_tile_idx, dst_tile_index);
+                    "this sync mode, DEST width and tile shape");
+                _llk_unpack_unary_broadcast_operands_to_dest_tile_(l1_tile_idx, dst_tile_index, tensor_shape);
                 llk_unpack_set_srcb_dummy_valid();
             } else {
                 _llk_unpack_unary_broadcast_operands_(l1_tile_idx, tensor_shape);
