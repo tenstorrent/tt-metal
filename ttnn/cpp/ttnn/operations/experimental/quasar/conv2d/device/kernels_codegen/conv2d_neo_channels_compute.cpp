@@ -46,10 +46,9 @@
 // credits.
 //
 // The product runs on the experimental compute API matmul_tilize_in0.h, as the op's fused units: the unpacker
-// tilizes the matmul's in0 straight from the band (one resident ring shared by the cluster's NEOs) at any row, steps
-// its source Z counter from one tile-row of the band to the next (mm_tilize_in0_unpack_in0_z: one instruction a window
-// load), and each product releases only the source register the next one reloads. The helpers' split (WS2D+WMC, one
-// tile-row a NEO, compute_kernel_lib::tilize + matmul_tiles) takes clearly longer for the same products.
+// tilizes the matmul's in0 straight from the band (one resident ring shared by the cluster's NEOs) at any row, and
+// each product releases only the source register the next one reloads. The helpers' split (WS2D+WMC, one tile-row a
+// NEO, compute_kernel_lib::tilize + matmul_tiles) takes clearly longer for the same products.
 
 #include <cstdint>
 
@@ -70,7 +69,7 @@
 
 constexpr uint32_t ACT_NONE = 0, ACT_RELU = 1;
 
-// One row of 32 datums in L1 is two face rows: the unit of the tilize row pitch and Z stride (32x32 tiles).
+// One row of 32 datums in L1 is two face rows: the unit of the tilize row pitch (32x32 tiles).
 constexpr uint32_t FACE_ROWS_A_TILE_ROW = 2;
 
 // --- the op's one-entry fused unit's walks (conv2d_compute.cpp, CONV2D_MB2_ONE), over rows x n_b accumulators:
@@ -94,12 +93,8 @@ ALWI void math_walk() {
     }
 }
 
-// A K tile's walk. Its window tiles are taken in the order of the pass's tile-rows, 0, 1, ..., rows - 1 and round
-// again (both walks, either way the snake is turned), so a window load is ONE instruction: the tile at the Z counter's
-// tile-row, which then steps to the next tile-row or goes back to the first (the tile-row was the last, or the load is
-// the walk's last, so that the next K tile starts at tile-row 0). The position of (tile-row 0, K tile k) is set once a
-// K tile, before its first window load. (A window load that sets the position is three more config writes: the unpack
-// thread's own instructions would then set the pace of a K tile, not the math.)
+// A K tile's walk. A window load tilizes the tile of the pass's tile-row i at K tile k: win0 plus i tile-rows of the
+// band (32 sticks of C_in_t tiles' width each, in L1 rows one tile wide).
 // A K tile's first product takes both operands fresh: the unpacker that did NOT load the last tile of the walk before
 // is the idle one and goes first (walk A follows a walk B, which ends on a weight load: the window first). The same
 // operand first in both walks, either one, is slower.
@@ -109,22 +104,20 @@ template <uint32_t rows, uint32_t n_b, bool walk_a>
 ALWI void unpack_walk(uint32_t win0, uint32_t w0, uint32_t s_wt) {
     static_assert(rows == 2 || n_b == 2, "the snake alternates along a side of two");
     constexpr uint32_t P = rows * n_b;
-    constexpr uint32_t last_win = walk_a ? P - 1 : P - 2;  // the walk's last product with a fresh window
+    constexpr uint32_t tile_row = 32 * get_arg(args::in_c_tiles);  // a tile-row of the band, in L1 rows one tile wide
     if constexpr (walk_a) {
-        mm_tilize_in0_set_in0_row(dfb::cb_band, win0);
-        mm_tilize_in0_unpack_in0_z(dfb::cb_band, false /*rewind*/);
+        mm_tilize_in0_unpack_in0(dfb::cb_band, win0);
         mm_tilize_in0_unpack_in1(dfb::cb_weight, w0);
     } else {
         mm_tilize_in0_unpack_in1(dfb::cb_weight, w0);
-        mm_tilize_in0_set_in0_row(dfb::cb_band, win0);
-        mm_tilize_in0_unpack_in0_z(dfb::cb_band, false /*rewind*/);
+        mm_tilize_in0_unpack_in0(dfb::cb_band, win0);
     }
 #pragma GCC unroll 8
     for (uint32_t j = 1; j < P; ++j) {
         const uint32_t i = (walk_a ? (j + 1) >> 1 : j >> 1) % rows;
         const uint32_t d = (walk_a ? j >> 1 : (j + 1) >> 1) % n_b;
         if (((j & 1) == 1) == walk_a) {
-            mm_tilize_in0_unpack_in0_z(dfb::cb_band, j == last_win || i + 1 == rows);
+            mm_tilize_in0_unpack_in0(dfb::cb_band, win0 + i * tile_row);
         } else {
             mm_tilize_in0_unpack_in1(dfb::cb_weight, w0 + d * s_wt);
         }
@@ -162,7 +155,6 @@ void kernel_main() {
     constexpr uint32_t K_t = get_arg(args::k_tiles);
     constexpr uint32_t C_in_t = get_arg(args::in_c_tiles);
     static_assert(K_t == C_in_t, "a 1x1 window: K tile k is tile column k of the stick");
-    static_assert(C_in_t < 512, "a tile-row of the band (32 sticks, two face columns a tile) fits the Z stride");
     constexpr uint32_t N_b = get_arg(args::n_block_tiles);  // the cluster's channel tiles (the whole C_out)
     constexpr uint32_t N_neo = get_arg(args::n_neo_tiles);  // a NEO's channel tiles
     static_assert(N_b == C * N_neo, "the cluster's channel tiles are dealt evenly to its NEOs");
@@ -239,11 +231,8 @@ void kernel_main() {
             }
 #endif
             reconfig_data_format<SrcOrder::Reverse>(dfb::cb_band, dfb::cb_weight);
-            // The row pitch is one stick of the band; the Z stride one TILE-ROW of it (32 sticks), not one tile of the
-            // stick: the walk sets the K tile of the pass's first tile-row once a K tile, and the Z counter steps down
-            // the pass's tile-rows (unpack_walk).
-            mm_tilize_in0_init(
-                dfb::cb_band, dfb::cb_weight, C_in_t * FACE_ROWS_A_TILE_ROW, 32 * C_in_t * FACE_ROWS_A_TILE_ROW);
+            // The row pitch is one stick of the band (C_in_t tiles wide).
+            mm_tilize_in0_init(dfb::cb_band, dfb::cb_weight, C_in_t * FACE_ROWS_A_TILE_ROW);
             // Where the pass's operands lie, taken once a pass: its first tile-row of the band in L1 rows one tile wide
             // (C_in_t a stick, 32 sticks a tile-row), and the pass group's slots of this NEO in cb_weight.
             const uint32_t win0 = mm_tilize_in0_front_row(dfb::cb_band) + row * 32 * C_in_t;

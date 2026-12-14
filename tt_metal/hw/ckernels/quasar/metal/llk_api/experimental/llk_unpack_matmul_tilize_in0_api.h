@@ -42,45 +42,18 @@ inline std::uint32_t rows_per_entry(const std::uint32_t operand_id, const LocalD
  * @param operandB: Input 1 dataflow buffer (tiles, -> SrcA).
  * @param row_pitch_faces: L1 distance between consecutive rows of input 0, in face rows (16 datums). A ring entry of n
  *        tiles' width has a pitch of 2 * n.
- * @param z_stride_faces: Step of llk_unpack_matmul_tilize_in0_load_in0_z, in face rows (16 datums); 0 steps to the next
- *        tile column.
- * @note Load with @ref llk_unpack_matmul_tilize_in0_load_in0, @ref llk_unpack_matmul_tilize_in0_load_in1 and
- *       @ref llk_unpack_matmul_tilize_in0_load_in0_z; on the math thread, pair with @ref llk_math_matmul_reuse_init.
+ * @note Load with @ref llk_unpack_matmul_tilize_in0_load_in0 and @ref llk_unpack_matmul_tilize_in0_load_in1; on the
+ *       math thread, pair with @ref llk_math_matmul_reuse_init.
  */
 inline void llk_unpack_matmul_tilize_in0_init(
-    const std::uint32_t operandA,
-    const std::uint32_t operandB,
-    const std::uint32_t row_pitch_faces,
-    const std::uint32_t z_stride_faces = 0) {
+    const std::uint32_t operandA, const std::uint32_t operandB, const std::uint32_t row_pitch_faces) {
     const std::uint32_t operandA_id = get_operand_id(operandA);
     const std::uint32_t operandB_id = get_operand_id(operandB);
     const ckernel::TensorShape src_b_shape = get_operand_tensor_shape(operandA_id);
 
     llk_unpack_program_bfd<ckernel::trisc::BFD_ID_UNP1>(operandA_id);
     llk_unpack_program_bfd<ckernel::trisc::BFD_ID_UNP0>(operandB_id);
-    _llk_unpack_matmul_tilize_in0_init_(
-        src_b_shape, row_pitch_faces, z_stride_faces == 0 ? src_b_shape.num_faces_c_dim : z_stride_faces);
-}
-
-/**
- * @brief Initializes the unpackers for a matmul whose input 0 is tilized from row-major L1, a [1, ct_dim] block at a
- * time.
- *
- * As @ref llk_unpack_matmul_tilize_in0_init, then programs the MOP of @ref llk_unpack_matmul_tilize_in0_block.
- *
- * @param operandA: Input 0 dataflow buffer (row-major, -> SrcB). 32x32 tiles only.
- * @param operandB: Input 1 dataflow buffer (tiles, -> SrcA).
- * @param row_pitch_faces: L1 distance between consecutive rows of input 0, in face rows (16 datums).
- * @param ct_dim: Input 1 tiles a block, values = 1 - MOP_LOOP_LEN_MAX
- * @note On the math thread, pair with llk_math_matmul_init with the same ct_dim and rt_dim = 1.
- */
-inline void llk_unpack_matmul_tilize_in0_block_init(
-    const std::uint32_t operandA,
-    const std::uint32_t operandB,
-    const std::uint32_t row_pitch_faces,
-    const std::uint32_t ct_dim) {
-    llk_unpack_matmul_tilize_in0_init(operandA, operandB, row_pitch_faces);
-    _llk_unpack_matmul_tilize_in0_mop_config_(ckernel::trisc::BFD_ID_UNP1, ckernel::trisc::BFD_ID_UNP0, ct_dim);
+    _llk_unpack_matmul_tilize_in0_init_(src_b_shape, row_pitch_faces);
 }
 
 /**
@@ -147,37 +120,6 @@ inline std::uint32_t llk_unpack_matmul_tilize_in0_in1_front(const std::uint32_t 
 }
 
 /**
- * @brief Unpacks one K step of a [1, ct_dim] block: tile column in0_col of input 0's front entry into SrcB, then
- * ct_dim input 1 tiles from in1_tile on into SrcA.
- *
- * @param operandA: Input 0 dataflow buffer.
- * @param operandB: Input 1 dataflow buffer.
- * @param in0_col: Position from the front entry of input 0, in rows one tile wide (tile column c of an entry is c).
- * @param in1_tile: First input 1 tile from the front, scaled by the ring's stride.
- * @note Call @ref llk_unpack_matmul_tilize_in0_block_init first.
- */
-inline void llk_unpack_matmul_tilize_in0_block(
-    const std::uint32_t operandA,
-    const std::uint32_t operandB,
-    const std::uint32_t in0_col,
-    const std::uint32_t in1_tile) {
-    LLK_TDMA_GUARD_NOTE_TDMA(operandA);  // TEN-4746: real unpack (UNPACR) disarms these dfbs
-    LLK_TDMA_GUARD_NOTE_TDMA(operandB);
-    LLK_REINIT_GUARD_ASSERT_MATCHES(
-        ckernel::trisc::BFD_ID_UNP1,
-        operandA,
-        "unpack_matmul_tilize_in0 operandA DFB differs from the one llk_unpack_matmul_tilize_in0_init programmed");
-    LLK_REINIT_GUARD_ASSERT_MATCHES(
-        ckernel::trisc::BFD_ID_UNP0,
-        operandB,
-        "unpack_matmul_tilize_in0 operandB DFB differs from the one llk_unpack_matmul_tilize_in0_init programmed");
-    _llk_unpack_matmul_tilize_in0_block_(
-        get_operand_tensor_shape(get_operand_id(operandA)),
-        llk_unpack_matmul_tilize_in0_front_row(operandA) + in0_col,
-        llk_unpack_matmul_tilize_in0_in1_front(operandB) + in1_tile);
-}
-
-/**
  * @brief Tilizes the input 0 tile at in0_row into SrcB.
  *
  * @param operandA: Input 0 dataflow buffer.
@@ -193,34 +135,6 @@ inline void llk_unpack_matmul_tilize_in0_load_in0(const std::uint32_t operandA, 
         "unpack_matmul_tilize_in0 operandA DFB differs from the one llk_unpack_matmul_tilize_in0_init programmed");
     _llk_unpack_matmul_tilize_in0_load_in0_(
         get_operand_tensor_shape(get_operand_id(operandA)), ckernel::trisc::BFD_ID_UNP1, in0_row);
-}
-
-/**
- * @brief Sets the L1 position @ref llk_unpack_matmul_tilize_in0_load_in0_z starts from, without a load.
- *
- * @param operandA: Input 0 dataflow buffer.
- * @param in0_row: L1 position of the walk's first tile from the start of the ring, in rows one tile wide.
- * @note Set it while UNPACKER1's Z counter is at zero: after the init, a load_in0 or a rewinding load_in0_z.
- */
-inline void llk_unpack_matmul_tilize_in0_set_in0_row(const std::uint32_t operandA, const std::uint32_t in0_row) {
-    _llk_unpack_tilize_set_src_offset_<p_unpacr::UNP_B>(get_operand_tensor_shape(get_operand_id(operandA)), in0_row);
-}
-
-/**
- * @brief Tilizes the input 0 tile at UNPACKER1's Z counter into SrcB, then steps the counter one Z stride, or back
- * to the position set last.
- *
- * @param operandA: Input 0 dataflow buffer.
- * @param rewind: True to go back to the position set last after the load, false to step one Z stride.
- * @note Call @ref llk_unpack_matmul_tilize_in0_set_in0_row first.
- */
-inline void llk_unpack_matmul_tilize_in0_load_in0_z(const std::uint32_t operandA, const bool rewind) {
-    LLK_TDMA_GUARD_NOTE_TDMA(operandA);
-    LLK_REINIT_GUARD_ASSERT_MATCHES(
-        ckernel::trisc::BFD_ID_UNP1,
-        operandA,
-        "unpack_matmul_tilize_in0 operandA DFB differs from the one llk_unpack_matmul_tilize_in0_init programmed");
-    _llk_unpack_matmul_tilize_in0_load_in0_z_(ckernel::trisc::BFD_ID_UNP1, rewind);
 }
 
 /**

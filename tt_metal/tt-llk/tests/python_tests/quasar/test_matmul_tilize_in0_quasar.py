@@ -4,22 +4,18 @@
 """Quasar test for the experimental matmul whose input 0 is tilized from row-major L1.
 
 Exercises experimental/llk_unpack_matmul_tilize_in0.h (UNPACKER1 tilizes each input 0 tile into SrcB as it loads it,
-at the row pitch of the row-major source) with the ordinary block matmul math and with
-experimental/llk_math_matmul_reuse.h (one product at a time, releasing only the source register the next product
-reloads). Input 0 goes to L1 as it is, row-major; input 1 tiled. The product equals the ordinary matmul of the two, so
-the golden is MatmulGolden.
-
-Walks (MatmulTilizeIn0Walk): Block, the [1, ct_dim] MOP of the unpack with _llk_math_matmul_block_; Snake, the
-serpentine over a Dest section that releases SrcA along a row, SrcB at a row change and both at the end of a K step;
-SnakeZ, the same with input 0 loaded by UNPACKER1's Z counter.
+at the row pitch of the row-major source) with experimental/llk_math_matmul_reuse.h (one product at a time, releasing
+only the source register the next product reloads): a serpentine over a Dest section that releases SrcA along a row,
+SrcB at a row change and both at the end of a K step. Input 0 goes to L1 as it is, row-major; input 1 tiled. The
+product equals the ordinary matmul of the two, so the golden is MatmulGolden.
 
 Dimensions are output grids (rt, ct, kt): a single tile, a full-width row, a full-height column, a snake that turns on
 an odd row width, and one output three Dest sections tall (bank 0 -> 1 -> 0). Fidelity changes the math's phase loop,
 so it is swept on Float16 (Float16_b caps at LoFi). MX formats are not covered: the metal API above these functions
 rejects MxFp4 sources and 2x register formats.
 
-Functional only: the walks are the building blocks of the Quasar conv2d codegen kernels, whose performance is measured
-at the op level.
+Functional only: the walk is the building block of the Quasar conv2d codegen kernels, whose performance is measured at
+the op level.
 """
 
 import pytest
@@ -35,7 +31,6 @@ from helpers.llk_params import (
     DestAccumulation,
     DestSync,
     MathFidelity,
-    MatmulTilizeIn0Walk,
 )
 from helpers.matmul_sweep import generate_tile_dims
 from helpers.param_config import (
@@ -51,7 +46,6 @@ from helpers.test_variant_parameters import (
     CRK_TILE_DIMM,
     DEST_SYNC,
     MATH_FIDELITY,
-    MATMUL_TILIZE_IN0_WALK,
     NUM_FACES,
     TILE_COUNT,
 )
@@ -62,12 +56,6 @@ from helpers.utils import passed_test, result_tensor
 NUM_FACES_PER_TILE = 4
 TILE_DIM = 32
 DEST_SYNC_MODE = DestSync.Half
-
-WALKS = [
-    MatmulTilizeIn0Walk.Block,
-    MatmulTilizeIn0Walk.Snake,
-    MatmulTilizeIn0Walk.SnakeZ,
-]
 
 
 def _grid_dimensions(rt, ct, kt):
@@ -92,7 +80,6 @@ def _output_grids(dest_acc, formats):
 
 
 def _run_matmul_tilize_in0(
-    walk,
     math_fidelity,
     formats,
     dest_acc,
@@ -148,7 +135,6 @@ def _run_matmul_tilize_in0(
         formats=formats,
         templates=[
             MATH_FIDELITY(math_fidelity),
-            MATMUL_TILIZE_IN0_WALK(walk),
             DEST_SYNC(DEST_SYNC_MODE),
         ],
         runtimes=[
@@ -182,14 +168,12 @@ def _run_matmul_tilize_in0(
 
 @pytest.mark.quasar
 @parametrize(
-    walk=WALKS,
     math_fidelity=[MathFidelity.LoFi],
     formats=input_output_formats([DataFormat.Float16_b]),
     dest_acc=lambda formats: get_valid_dest_accumulation_modes(formats),
     dimensions=runtime(lambda formats, dest_acc: _output_grids(dest_acc, formats)),
 )
 def test_matmul_tilize_in0_quasar(
-    walk,
     math_fidelity,
     formats,
     dest_acc,
@@ -198,7 +182,6 @@ def test_matmul_tilize_in0_quasar(
 ):
     input_A_dimensions, input_B_dimensions = dimensions
     _run_matmul_tilize_in0(
-        walk,
         math_fidelity,
         formats,
         dest_acc,
@@ -208,17 +191,15 @@ def test_matmul_tilize_in0_quasar(
     )
 
 
-# The reuse math replays the fidelity phases per product; the block walk is the ordinary matmul math.
+# The reuse math replays the fidelity phases per product.
 @pytest.mark.quasar
 @parametrize(
-    walk=[MatmulTilizeIn0Walk.Block, MatmulTilizeIn0Walk.Snake],
     formats=input_output_formats([DataFormat.Float16]),
     math_fidelity=lambda formats: get_valid_math_fidelities(formats),
     dest_acc=[DestAccumulation.No],
     dimensions=runtime([_grid_dimensions(2, 3, 2)]),
 )
 def test_matmul_tilize_in0_quasar_fidelity(
-    walk,
     formats,
     math_fidelity,
     dest_acc,
@@ -227,7 +208,6 @@ def test_matmul_tilize_in0_quasar_fidelity(
 ):
     input_A_dimensions, input_B_dimensions = dimensions
     _run_matmul_tilize_in0(
-        walk,
         math_fidelity,
         formats,
         dest_acc,

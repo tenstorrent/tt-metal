@@ -18,7 +18,7 @@
 //                        so its products run under the wave instead of behind it.
 //                        That unit is not tilized at all (CONV2D_FUSED_TILIZE). Its product unpacks the window
 //                        straight from the row-major entries of cb_window_rows (UNPACR_TILIZE into SrcB,
-//                        mm_tilize_in0_block below), entry by entry as the readers push them, so the tilizes, their
+//                        k_tile_block below), entry by entry as the readers push them, so the tilizes, their
 //                        init / uninit, the packer's re-aim and the wait for the whole window leave the NEO's chain.
 //                        (Not where a tile-row's window is one entry, a 1x1 window or DENSE, which keeps the
 //                        tilize: nothing to overlap there; the host's fused_tilize.)
@@ -52,12 +52,12 @@
 // The fused units (the progressive unit 0, CONV2D_FUSED_TILIZE; the two-tile-row units, CONV2D_MB2 and
 // CONV2D_MB2_ONE) run their product on the experimental compute API matmul_tilize_in0.h: the matmul's in0 unpacker
 // tilizes the window from the row-major entries of cb_window_rows itself (UNPACR_TILIZE into SrcB, the instruction
-// compute_kernel_lib::tilize's unpack issues into SrcA), at the entry's row pitch or, with TAPS, a stick's. The
-// progressive unit streams the weight into SrcA N_b tiles a run (mm_tilize_in0_block: the MOP shape of matmul_block
-// with ct_dim = N_b, SrcB reused); the two-tile-row units load one operand a product and release only the source
-// register the next product reloads (mm_tilize_in0_unpack_in0 / _in1, mm_tilize_in0_math). compute_kernel_lib::tilize
-// can only tilize into a ring (through DEST and the packer), and matmul_tiles / matmul_block unpack in0 only from a
-// tiled ring.
+// compute_kernel_lib::tilize's unpack issues into SrcA), at the entry's row pitch or, with TAPS, a stick's. They load
+// one operand a product and release only the source register the next product reloads (mm_tilize_in0_unpack_in0 /
+// _in1, mm_tilize_in0_math): the progressive unit keeps a K tile's window tile in SrcB against its N_b weight tiles
+// (k_tile_block: the order of matmul_block with ct_dim = N_b), the two-tile-row units walk a snake over their 2 x N_b
+// accumulators. compute_kernel_lib::tilize can only tilize into a ring (through DEST and the packer), and both
+// matmul_tiles and matmul_block unpack in0 only from a tiled ring.
 //
 // The output ring (Conv2dCodegenProgramFactory): with the output in L1, cb_out_tiles is BLOCKED; with g_n = 1 it is the
 // output's own shard (borrowed), a block = one unit, and the NEOs pack the output in place: with several subblocks or
@@ -161,6 +161,20 @@ constexpr uint32_t window_row_pitch() {
 #else
     return entry_tiles * FACE_ROWS_A_TILE_ROW;
 #endif
+}
+#endif
+
+#ifdef CONV2D_FUSED_TILIZE
+// One K tile of the progressive unit 0: the window tile at in0_row against the N_b weight tiles of in1_cb from in1_tile
+// on (s_w: the ring's stride), accumulated into DEST tiles 0 .. N_b - 1. The window tile stays in SrcB across the N_b
+// products (each releases SrcA only), the last product releases both.
+template <uint32_t N_b>
+ALWI void k_tile_block(uint32_t in1_cb, uint32_t in0_row, uint32_t in1_tile, uint32_t s_w) {
+    mm_tilize_in0_unpack_in0(dfb::cb_window_rows, in0_row);
+    for (uint32_t d = 0; d < N_b; ++d) {
+        mm_tilize_in0_unpack_in1(in1_cb, in1_tile + d * s_w);
+        mm_tilize_in0_math(d, d + 1 < N_b ? MatmulRelease::In1 : MatmulRelease::Both);
+    }
 }
 #endif
 
@@ -807,7 +821,12 @@ void kernel_main() {
             }
 #endif
             reconfig_data_format<SrcOrder::Reverse>(dfb::cb_window_rows, dfb::cb_weight);
-            mm_tilize_in0_block_init(dfb::cb_window_rows, dfb::cb_weight, window_row_pitch<entry_tiles>(), N_b);
+            mm_tilize_in0_init(dfb::cb_window_rows, dfb::cb_weight, window_row_pitch<entry_tiles>());
+            // The weight ring's front, taken once (its cursor does not move before the unit's pop).
+            const uint32_t w0 = mm_tilize_in0_in1_front(dfb::cb_weight);
+#ifdef CONV2D_W_ONLY
+            uint32_t w0_hi = 0;
+#endif
             // The wave's shares: share q is slice tiles [q * T / S, (q + 1) * T / S) (the host's split), pushed whole;
             // wait at share boundaries only (one wait a share, not a tile-row). With the weight's own split the
             // slice's tiles [0, T_lo) are in cb_weight, the rest in cb_weight_hi: the weight reader pushes each ring
@@ -822,6 +841,7 @@ void kernel_main() {
             uint32_t q = 0, landed = 0;
             for (uint32_t e = 0; e < row_entries; ++e) {
                 rows.wait_front(1);
+                const uint32_t row0 = mm_tilize_in0_front_row(dfb::cb_window_rows);  // the entry's tile column 0
                 for (uint32_t c = 0; c < entry_tiles; ++c) {
                     const uint32_t k = e * entry_tiles + c;
                     if ((k + 1) * N_b > landed) {
@@ -843,20 +863,20 @@ void kernel_main() {
                     }
 #ifdef CONV2D_W_ONLY
                     if (k == KW_lo) {  // the slice's high ring: the unpackers re-aimed at it
-                        mm_tilize_in0_block_init(
-                            dfb::cb_window_rows, dfb::cb_weight_hi, window_row_pitch<entry_tiles>(), N_b);
+                        mm_tilize_in0_init(dfb::cb_window_rows, dfb::cb_weight_hi, window_row_pitch<entry_tiles>());
+                        w0_hi = mm_tilize_in0_in1_front(dfb::cb_weight_hi);
                     }
                     const bool hi = k >= KW_lo;
 #endif
                     for (uint32_t r = 0; r < reps; ++r) {
 #ifdef CONV2D_W_ONLY
                         if (hi) {
-                            mm_tilize_in0_block(
-                                dfb::cb_window_rows, dfb::cb_weight_hi, c, (k - KW_lo) * N_b * s_wt_hi, N_b);
+                            k_tile_block<N_b>(
+                                dfb::cb_weight_hi, row0 + c, w0_hi + (k - KW_lo) * N_b * s_wt_hi, s_wt_hi);
                         } else
 #endif
                         {
-                            mm_tilize_in0_block(dfb::cb_window_rows, dfb::cb_weight, c, k * N_b * s_wt, N_b);
+                            k_tile_block<N_b>(dfb::cb_weight, row0 + c, w0 + k * N_b * s_wt, s_wt);
                         }
                     }
                 }

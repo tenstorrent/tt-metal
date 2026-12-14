@@ -33,7 +33,6 @@ from .llk_params import (
     L1Accumulation,
     MathFidelity,
     MathOperation,
-    MatmulTilizeIn0Walk,
     NarrowTile,
     PackBlockMethod,
     PackerReluType,
@@ -155,16 +154,6 @@ class REINIT_PER_ROW(TemplateParameter):
 
     def convert_to_cpp(self) -> str:
         return f"constexpr bool REINIT_PER_ROW = {str(self.reinit_per_row).lower()};"
-
-
-@dataclass
-class MATMUL_TILIZE_IN0_WALK(TemplateParameter):
-    """Quasar matmul with input 0 tilized from row-major L1: how the products are issued."""
-
-    walk: MatmulTilizeIn0Walk = MatmulTilizeIn0Walk.Block
-
-    def convert_to_cpp(self) -> str:
-        return f"constexpr std::uint32_t MATMUL_TILIZE_IN0_WALK = {self.walk.value};"
 
 
 @dataclass

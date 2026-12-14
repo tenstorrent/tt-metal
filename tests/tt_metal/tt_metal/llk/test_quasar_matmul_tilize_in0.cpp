@@ -30,8 +30,9 @@ struct MatmulTilizeIn0Case {
     std::uint32_t rt_dim;
     std::uint32_t ct_dim;
     std::uint32_t kt_dim;
-    std::uint32_t walk;  // 0 block, 1 serpentine, 2 serpentine with Z loads
 };
+
+constexpr std::uint32_t SECTION_ROWS = 2;  // tile-rows a section of the kernel's serpentine
 
 // A rows x cols row-major matrix in the order its tiles stream: tiles row-major, each tile as its four 16x16 faces
 // (top-left, top-right, bottom-left, bottom-right), each face row-major.
@@ -60,14 +61,7 @@ void run_matmul_tilize_in0(distributed::MeshDevice& mesh_device, const MatmulTil
     const std::uint32_t m = tc.rt_dim * TILE;
     const std::uint32_t k = tc.kt_dim * TILE;
     const std::uint32_t n = tc.ct_dim * TILE;
-    const std::uint32_t section_rows = tc.walk == 0 ? 1 : 2;  // tile-rows a section
-    log_info(
-        tt::LogTest,
-        "matmul_tilize_in0 rt_dim={} ct_dim={} kt_dim={} walk={}",
-        tc.rt_dim,
-        tc.ct_dim,
-        tc.kt_dim,
-        tc.walk);
+    log_info(tt::LogTest, "matmul_tilize_in0 rt_dim={} ct_dim={} kt_dim={}", tc.rt_dim, tc.ct_dim, tc.kt_dim);
 
     // Values in [-1, 1).
     const std::vector<bfloat16> a = create_random_vector_of_bfloat16_native(m * k * sizeof(bfloat16), 2.0f, 7, -1.0f);
@@ -83,17 +77,16 @@ void run_matmul_tilize_in0(distributed::MeshDevice& mesh_device, const MatmulTil
         }
     }
     for (std::uint32_t i = 0; i < m; ++i) {
-        if ((i / TILE / section_rows) % 2 == 1) {  // the odd sections: the packer's ReLU
+        if ((i / TILE / SECTION_ROWS) % 2 == 1) {  // the odd sections: the packer's ReLU
             for (std::uint32_t j = 0; j < n; ++j) {
                 golden[i * n + j] = std::max(golden[i * n + j], 0.0f);
             }
         }
     }
 
-    // in0 streams row-major in tile-sized entries, kt of them a tile-row. Its ring holds 3 tile-rows for walks 0
-    // and 1, so sections run across the ring's end (mm_tilize_in0_next_row wraps), and two sections for walk 2,
-    // whose Z steps need a section's two tile-rows contiguous.
-    const std::uint32_t in0_entries = (tc.walk == 2 ? 4 : 3) * tc.kt_dim;
+    // in0 streams row-major in tile-sized entries, kt of them a tile-row. Its ring holds 3 tile-rows, so sections run
+    // across the ring's end (mm_tilize_in0_next_row wraps).
+    const std::uint32_t in0_entries = 3 * tc.kt_dim;
     std::vector<std::uint32_t> result = single_node_dfb::run(
         mesh_device,
         {.name = "matmul_tilize_in0",
@@ -112,10 +105,9 @@ void run_matmul_tilize_in0(distributed::MeshDevice& mesh_device, const MatmulTil
              {.format = tt::DataFormat::Float16_b,
               .num_tiles = tc.rt_dim * tc.ct_dim,
               .accessor = "out",
-              .num_entries = 2 * section_rows * tc.ct_dim},
+              .num_entries = 2 * SECTION_ROWS * tc.ct_dim},
          .compute_kernel = "tests/tt_metal/tt_metal/test_kernels/compute/matmul_tilize_in0_quasar.cpp",
-         .compile_time_args = {
-             {"rt_dim", tc.rt_dim}, {"ct_dim", tc.ct_dim}, {"kt_dim", tc.kt_dim}, {"walk", tc.walk}}});
+         .compile_time_args = {{"rt_dim", tc.rt_dim}, {"ct_dim", tc.ct_dim}, {"kt_dim", tc.kt_dim}}});
 
     const std::vector<float> got = tt::test_utils::bf16_to_floats(result);
     const std::vector<float> expected = to_tiles(golden, m, n);
@@ -129,16 +121,15 @@ void run_matmul_tilize_in0(distributed::MeshDevice& mesh_device, const MatmulTil
 }
 }  // namespace
 
-// Ordered so the first failure localises: one tile through the block form, then K accumulation and a [1, ct] block,
-// then the serpentine (both source releases, the ring wrap), then the Z-counter loads.
+// Ordered so the first failure localises: one section of one column (in0 releases only), then K accumulation, then
+// both source releases with the ring wrap (the second section starts at the ring's last tile-row), then three
+// sections (the packer's ReLU off, on, off).
 TEST_F(LLKQuasarMeshDeviceSingleCardFixture, QuasarMatmulTilizeIn0) {
     const std::vector<MatmulTilizeIn0Case> cases = {
-        {.rt_dim = 1, .ct_dim = 1, .kt_dim = 1, .walk = 0},
-        {.rt_dim = 3, .ct_dim = 3, .kt_dim = 2, .walk = 0},
-        {.rt_dim = 2, .ct_dim = 1, .kt_dim = 1, .walk = 1},
-        {.rt_dim = 4, .ct_dim = 3, .kt_dim = 3, .walk = 1},
-        {.rt_dim = 4, .ct_dim = 4, .kt_dim = 2, .walk = 2},
-        {.rt_dim = 2, .ct_dim = 1, .kt_dim = 3, .walk = 2},
+        {.rt_dim = 2, .ct_dim = 1, .kt_dim = 1},
+        {.rt_dim = 2, .ct_dim = 1, .kt_dim = 3},
+        {.rt_dim = 4, .ct_dim = 3, .kt_dim = 3},
+        {.rt_dim = 6, .ct_dim = 4, .kt_dim = 2},
     };
     for (const auto& tc : cases) {
         run_matmul_tilize_in0(*this->devices_.at(0), tc);
