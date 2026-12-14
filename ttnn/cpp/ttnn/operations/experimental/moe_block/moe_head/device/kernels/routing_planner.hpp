@@ -434,10 +434,11 @@ FORCE_INLINE void set_planner_helper_word(Args& args, [[maybe_unused]] uint32_t 
 struct TokenRows {
     uint32_t base, first_row, owner_rows, block_rows;
     PaddedRows rows;
+    bool all_real;
 
     bool real(uint32_t token) const {
         if constexpr (padded_chunk) {
-            return rows.real(first_row + (token / owner_rows) * block_rows + token % owner_rows);
+            return all_real || rows.real(first_row + (token / owner_rows) * block_rows + token % owner_rows);
         }
         return true;
     }
@@ -577,14 +578,24 @@ FORCE_INLINE void plan_instance(const InstanceArgs& args, uint32_t region_base) 
     // arrivals need the invalidations this kernel already does; off again before returning, for the firmware)
     set_l1_data_cache<true>();
 
-    if (!idle) {  // (an earlier row block's planner plans no token: no rows to read)
+    // Only the final block plans tokens. Earlier blocks still run the empty exchange as a barrier.
+    // Fetch the pages covering this instance's contiguous range first, including any shared edge pages.
+    const uint32_t planned_tokens = idle ? 0 : layout.tokens;
+    const uint32_t first_token = instance * planned_tokens / instances;
+    const uint32_t end_token = (instance + 1) * planned_tokens / instances;
+    const uint32_t first_page = first_token / tokens_per_page;
+    const uint32_t end_page = (end_token + tokens_per_page - 1) / tokens_per_page;
+    auto prefetch_pages = [&](uint32_t start, uint32_t end) {
         const auto routing_rows = TensorAccessor(routing_rows_accessor_args, args.routing_rows_address, page_bytes);
-        for (uint32_t page = 0; page < layout.pages; ++page) {
+        for (uint32_t page = start; page < end; ++page) {
             noc_async_read(
                 routing_rows.get_noc_addr(page),
                 region_base + layout.routing_rows_offset + page * page_stride,
                 page_bytes);
         }
+    };
+    if (!idle) {
+        prefetch_pages(first_page, end_page);
     }
     // (padded_chunk: a padded chunk's actual_start / actual_end, into want_offset: local scratch of step 4 - nothing
     // writes it before)
@@ -606,30 +617,39 @@ FORCE_INLINE void plan_instance(const InstanceArgs& args, uint32_t region_base) 
     }
     noc_async_read_barrier();
     invalidate_l1_cache();
-    // (row blocks, an earlier block: no token planned - the exchange runs empty, the chips' barrier between blocks;
-    // the last block plans every block's tokens)
-    const uint32_t planned_tokens = idle ? 0 : layout.tokens;
-    // (padded_chunk, a padded forward: my owned token t - block t / owner_rows's, row first_block_first_row + (t /
-    // owner_rows) block_rows + t % owner_rows of my SP row - is planned only when its row is real; the rest are
-    // padding, unplanned)
-    [[maybe_unused]] PaddedRows padded_rows{};
+    const RouterPaddingArgs& padding = args.padding;
+    PaddedRows padded_rows{};
+    bool all_real = true;
     if constexpr (padded_chunk) {
         if (!idle) {
-            padded_rows = padded_rows_of(metadata_l1, args.padding.forward);
+            padded_rows = padded_rows_of(metadata_l1, padding.forward);
+            // A packed forward can have no padding on this chip. Check each owned range once so
+            // counting, staging and home routing can skip the per-token row mapping in that case.
+            uint32_t first = padding.first_block_first_row;
+            for (uint32_t t = 0; t < planned_tokens; t += padding.owner_rows, first += padding.block_rows) {
+                if (padded_rows.count(first, padding.owner_rows) != padding.owner_rows) {
+                    all_real = false;
+                    break;
+                }
+            }
         }
     }
-    [[maybe_unused]] const RouterPaddingArgs& padding = args.padding;
     const TokenRows rows{
         region_base + layout.routing_rows_offset,
         padding.first_block_first_row,
         padding.owner_rows,
         padding.block_rows,
-        padded_rows};
+        padded_rows,
+        all_real};
+
+    // Steps 1-3 only touch our range. Overlap the remaining reads with counting and packet staging.
+    if (!idle) {
+        prefetch_pages(end_page, layout.pages);
+        prefetch_pages(0, first_page);
+    }
     // (1) Split the input into contiguous token ranges. The receiving planner
     // can finish one range at a time in token order. Step 4 still owns whole
     // accumulators, independently of how the entries travel.
-    const uint32_t first_token = instance * planned_tokens / instances;
-    const uint32_t end_token = (instance + 1) * planned_tokens / instances;
     for (uint32_t token = first_token; token < end_token; ++token) {
         if (!rows.real(token)) {
             continue;
@@ -641,14 +661,29 @@ FORCE_INLINE void plan_instance(const InstanceArgs& args, uint32_t region_base) 
             ++local_counters[expert_pair >> 16];
         }
     }
-    // (2) my per-destination totals to every planner core
+    // (2) Form the per-expert header and destination totals in one pass. Even if all entries
+    // target one destination, the sum in either 16-bit lane cannot carry into the other.
+    static_assert(planner_tokens * top_k < 65536, "packed destination counts");
+    constexpr uint32_t packed_total_words = (experts_per_chip + 1) / 2;
     uint32_t* my_totals = reinterpret_cast<uint32_t*>(region_base + layout.my_totals_offset);
     for (uint32_t destination = 0; destination < num_chips; ++destination) {
+        auto* counts = reinterpret_cast<uint32_t*>(
+            region_base + layout.expert_counts_offset + destination * expert_count_block_bytes);
+        const uint16_t* local = local_counters + destination * experts_per_chip;
         uint32_t sum = 0;
-        for (uint32_t expert = 0; expert < experts_per_chip; ++expert) {
-            sum += local_counters[destination * experts_per_chip + expert];
+        for (uint32_t expert = 0; expert < experts_per_chip / 2; ++expert) {
+            const uint32_t pair = local[2 * expert] | (static_cast<uint32_t>(local[2 * expert + 1]) << 16);
+            counts[expert] = pair;
+            sum += pair;
         }
-        my_totals[destination] = sum;
+        if constexpr (experts_per_chip % 2 != 0) {
+            counts[experts_per_chip / 2] = local[experts_per_chip - 1];
+            sum += local[experts_per_chip - 1];
+        }
+        for (uint32_t i = packed_total_words; i < expert_count_block_bytes / 4; ++i) {
+            counts[i] = 0;
+        }
+        my_totals[destination] = (sum & 0xffff) + (sum >> 16);
     }
     for (uint32_t other = 0; other < instances; ++other) {
         noc_async_write(
@@ -661,13 +696,6 @@ FORCE_INLINE void plan_instance(const InstanceArgs& args, uint32_t region_base) 
     }
     {  // my per-expert counts of destination d to its owner instance d % instances (slot `instance`): the owner sums
        // the instances' slices into the packet header's totals - the sender then only sends
-        uint16_t* expert_counts = reinterpret_cast<uint16_t*>(region_base + layout.expert_counts_offset);
-        for (uint32_t destination = 0; destination < num_chips; ++destination) {
-            for (uint32_t expert = 0; expert < expert_count_block_bytes / 2; ++expert) {
-                expert_counts[destination * (expert_count_block_bytes / 2) + expert] =
-                    expert < experts_per_chip ? local_counters[destination * experts_per_chip + expert] : 0;
-            }
-        }
         for (uint32_t destination = 0, owner = 0; destination < num_chips;
              ++destination, owner = owner + 1 == instances ? 0 : owner + 1) {
             noc_async_write(
@@ -786,6 +814,9 @@ FORCE_INLINE void plan_instance(const InstanceArgs& args, uint32_t region_base) 
             noc_semaphore_inc(get_noc_addr(args.port_x(port), args.port_y(port), args.port_semaphore(port)), 1);
         }
     }
+    // Home routing can read any token, including pages prefetched outside our range.
+    noc_async_read_barrier();
+    invalidate_l1_cache();
     // (4) while the packets fly: my home tokens' rows (local: I am their home) - n_local / want / n_ret; want rows
     // straight to the plan, n_local to instance 0
     uint32_t returns_by_port[8] = {0, 0, 0, 0, 0, 0, 0, 0};  // (n_ret)
@@ -877,7 +908,6 @@ FORCE_INLINE void plan_instance(const InstanceArgs& args, uint32_t region_base) 
     // (every expert's total over the headers: two 16-bit lanes a word - a lane's sum <= num_chips tokens, one entry a
     // token)
     static_assert(num_chips * planner_tokens < 65536, "packed expert totals");
-    constexpr uint32_t packed_total_words = (experts_per_chip + 1) / 2;
     uint32_t packed_totals[packed_total_words];
     for (uint32_t i = 0; i < packed_total_words; ++i) {
         packed_totals[i] = 0;
