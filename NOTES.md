@@ -151,7 +151,7 @@
   leg mocks the base call; the t2va leg renames the toy folder onto itself; the value check is skipped at warm-up).
   The land commit used `SKIP=check-models-do-not-import-tests` (the hook fails on an LTX file this task may not touch).
 - Device checks of the key on yyz2-c21u08, both rc 0: head 79d8c58b378a (152 s, 18:18 PST) and the pushed head
-  e0173af8d3b3 (150 s, 18:21-18:24 PST, label t1801k1-022135): key-4 clip = the 4-step dense twin and no-key clip =
+  e0173af8d3b3 (150 s, 18:21-18:24 PST; records under out/t1801k-served and out/t1801k2-served): key-4 clip = the 4-step dense twin and no-key clip =
   the 6-step dense twin by frames / audio / latent / mp4 sha256 (twins from tree 46dfa072d6a5, same build a29b7b89691c).
 - Notes filed: `landed:`, the ROWS / FASTEST / PATHS lines, `DUE flash 4-step key: 18:28 PST`, the reply to
   sulphur's note ac674285e5f2364c (filed as 05d44b317efbf6a9, text in `tt-project/t1801/sulphur-key-note.txt`), `SENT`.
