@@ -113,6 +113,7 @@ jobs:
     # The test step's 15 min plus a few minutes for the rest of the job. Image
     # pull and artifact restore happen before this clock starts.
     timeout: 25m
+    compiler-cache: ccache
     needs: [release-build, ttsim-lib-qsr]
     runs-on:
       kubernetes:
@@ -139,30 +140,27 @@ jobs:
           name: ttm-any-ubuntu-22.04-Release-clang-20-libstdcpp
           path: ttm_any.tar.zst
     env:
-      - name: ARCH_NAME
-        value: quasar
-      - name: LOGURU_LEVEL
-        value: INFO
-      - name: TT_METAL_RUNTIME_ROOT
-        value: /workspace
-      - name: TT_METAL_HOME
-        value: /workspace
-      - name: PYTHONPATH
-        value: /workspace
-      - name: LD_LIBRARY_PATH
-        value: /workspace/build/lib
-      - name: GTEST_OUTPUT
-        value: xml:/workspace/generated/test_reports/
-      - name: TTNN_CONFIG_OVERRIDES
-        value: '{"validate_program_args": true}'
-      - name: TT_METAL_SIMULATOR_HOME
-        value: /workspace/sim
-      - name: TT_METAL_SIMULATOR
-        value: /workspace/sim/libttsim.so
-      - name: TT_METAL_SLOW_DISPATCH_MODE
-        value: '1'
-      - name: TT_METAL_DISABLE_SFPLOADMACRO
-        value: '1'
+      ARCH_NAME: quasar
+      LOGURU_LEVEL: INFO
+      TT_METAL_RUNTIME_ROOT: /workspace
+      TT_METAL_HOME: /workspace
+      PYTHONPATH: /workspace
+      LD_LIBRARY_PATH: /workspace/build/lib
+      GTEST_OUTPUT: xml:/workspace/generated/test_reports/
+      TTNN_CONFIG_OVERRIDES: '{"validate_program_args": true}'
+      TT_METAL_SIMULATOR_HOME: /workspace/sim
+      TT_METAL_SIMULATOR: /workspace/sim/libttsim.so
+      TT_METAL_SLOW_DISPATCH_MODE: '1'
+      TT_METAL_DISABLE_SFPLOADMACRO: '1'
+      # The JIT kernel builds go through ccache, so a warm run skips the compiles.
+      TT_METAL_CCACHE_KERNEL_SUPPORT: '1'
+      CCACHE_COMPILERCHECK: content
+      CCACHE_NOHASHDIR: 'true'
+      CCACHE_COMPRESS: 'true'
+      CCACHE_COMPRESSLEVEL: '3'
+      CCACHE_BASEDIR: /workspace
+      # A stable HOME outside CCACHE_BASEDIR: the same kernel compile lines every attempt.
+      TORRENTCI_RUNNER_STEP_HOME: stable
     steps:
       - id: extract
         kind: shell
@@ -203,6 +201,7 @@ jobs:
     # pull and artifact restore happen before this clock starts.
     timeout: 25m
     temporary-direct-egress: "#2835"
+    compiler-cache: ccache
     needs: [release-build, ttsim-lib-wh]
     runs-on:
       kubernetes:
@@ -229,20 +228,22 @@ jobs:
           name: ttnn-dist-inplace-cp310-Release
           path: wheelhouse.tar
     env:
-      - name: LOGURU_LEVEL
-        value: INFO
-      - name: PYTHONPATH
-        value: /workspace
-      - name: TT_LOGGER_LEVEL
-        value: warn
-      - name: TT_METAL_SIMULATOR_HOME
-        value: /workspace/sim
-      - name: TT_METAL_SIMULATOR
-        value: /workspace/sim/libttsim.so
-      - name: TT_METAL_SLOW_DISPATCH_MODE
-        value: '1'
-      - name: TT_METAL_DISABLE_SFPLOADMACRO
-        value: '1'
+      LOGURU_LEVEL: INFO
+      PYTHONPATH: /workspace
+      TT_LOGGER_LEVEL: warn
+      TT_METAL_SIMULATOR_HOME: /workspace/sim
+      TT_METAL_SIMULATOR: /workspace/sim/libttsim.so
+      TT_METAL_SLOW_DISPATCH_MODE: '1'
+      TT_METAL_DISABLE_SFPLOADMACRO: '1'
+      # The JIT kernel builds go through ccache, so a warm run skips the compiles.
+      TT_METAL_CCACHE_KERNEL_SUPPORT: '1'
+      CCACHE_COMPILERCHECK: content
+      CCACHE_NOHASHDIR: 'true'
+      CCACHE_COMPRESS: 'true'
+      CCACHE_COMPRESSLEVEL: '3'
+      CCACHE_BASEDIR: /workspace
+      # A stable HOME outside CCACHE_BASEDIR: the same kernel compile lines every attempt.
+      TORRENTCI_RUNNER_STEP_HOME: stable
     steps:
       - id: install-wheel
         kind: shell
@@ -271,6 +272,7 @@ jobs:
     # pull and artifact restore happen before this clock starts.
     timeout: 25m
     temporary-direct-egress: "#2835"
+    compiler-cache: ccache
     needs: [release-build, ttsim-lib-bh]
     runs-on:
       kubernetes:
@@ -297,20 +299,22 @@ jobs:
           name: ttnn-dist-inplace-cp310-Release
           path: wheelhouse.tar
     env:
-      - name: LOGURU_LEVEL
-        value: INFO
-      - name: PYTHONPATH
-        value: /workspace
-      - name: TT_LOGGER_LEVEL
-        value: warn
-      - name: TT_METAL_SIMULATOR_HOME
-        value: /workspace/sim
-      - name: TT_METAL_SIMULATOR
-        value: /workspace/sim/libttsim.so
-      - name: TT_METAL_SLOW_DISPATCH_MODE
-        value: '1'
-      - name: TT_METAL_DISABLE_SFPLOADMACRO
-        value: '1'
+      LOGURU_LEVEL: INFO
+      PYTHONPATH: /workspace
+      TT_LOGGER_LEVEL: warn
+      TT_METAL_SIMULATOR_HOME: /workspace/sim
+      TT_METAL_SIMULATOR: /workspace/sim/libttsim.so
+      TT_METAL_SLOW_DISPATCH_MODE: '1'
+      TT_METAL_DISABLE_SFPLOADMACRO: '1'
+      # The JIT kernel builds go through ccache, so a warm run skips the compiles.
+      TT_METAL_CCACHE_KERNEL_SUPPORT: '1'
+      CCACHE_COMPILERCHECK: content
+      CCACHE_NOHASHDIR: 'true'
+      CCACHE_COMPRESS: 'true'
+      CCACHE_COMPRESSLEVEL: '3'
+      CCACHE_BASEDIR: /workspace
+      # A stable HOME outside CCACHE_BASEDIR: the same kernel compile lines every attempt.
+      TORRENTCI_RUNNER_STEP_HOME: stable
     steps:
       - id: install-wheel
         kind: shell
@@ -364,44 +368,25 @@ jobs:
           name: ttnn-dist-inplace-cp310-Release
           path: wheelhouse.tar
     env:
-      - name: USER
-        value: tt
-      - name: LOGURU_LEVEL
-        value: INFO
-      - name: PYTHONPATH
-        value: /workspace
-      - name: TT_LOGGER_LEVEL
-        value: warn
-      - name: TT_METAL_CCACHE_KERNEL_SUPPORT
-        value: '1'
-      - name: CCACHE_COMPILERCHECK
-        value: content
-      - name: CCACHE_NOHASHDIR
-        value: 'true'
-      - name: CCACHE_COMPRESS
-        value: 'true'
-      - name: CCACHE_COMPRESSLEVEL
-        value: '3'
-      - name: CCACHE_BASEDIR
-        value: /workspace
-      - name: CCACHE_TEMPDIR
-        value: /tmp/ccache
-      - name: TORRENTCI_RUNNER_STEP_HOME
-        value: stable
-      - name: OMP_NUM_THREADS
-        value: '4'
-      - name: MKL_NUM_THREADS
-        value: '4'
-      - name: TBB_NUM_THREADS
-        value: '4'
-      - name: TT_METAL_SIMULATOR_HOME
-        value: /workspace/sim
-      - name: TT_METAL_SIMULATOR
-        value: /workspace/sim/libttsim.so
-      - name: TT_METAL_SLOW_DISPATCH_MODE
-        value: '1'
-      - name: TT_METAL_DISABLE_SFPLOADMACRO
-        value: '1'
+      USER: tt
+      LOGURU_LEVEL: INFO
+      PYTHONPATH: /workspace
+      TT_LOGGER_LEVEL: warn
+      TT_METAL_CCACHE_KERNEL_SUPPORT: '1'
+      CCACHE_COMPILERCHECK: content
+      CCACHE_NOHASHDIR: 'true'
+      CCACHE_COMPRESS: 'true'
+      CCACHE_COMPRESSLEVEL: '3'
+      CCACHE_BASEDIR: /workspace
+      CCACHE_TEMPDIR: /tmp/ccache
+      TORRENTCI_RUNNER_STEP_HOME: stable
+      OMP_NUM_THREADS: '4'
+      MKL_NUM_THREADS: '4'
+      TBB_NUM_THREADS: '4'
+      TT_METAL_SIMULATOR_HOME: /workspace/sim
+      TT_METAL_SIMULATOR: /workspace/sim/libttsim.so
+      TT_METAL_SLOW_DISPATCH_MODE: '1'
+      TT_METAL_DISABLE_SFPLOADMACRO: '1'
     steps:
       - id: install-wheel
         kind: shell
@@ -455,44 +440,25 @@ jobs:
           name: ttnn-dist-inplace-cp310-Release
           path: wheelhouse.tar
     env:
-      - name: USER
-        value: tt
-      - name: LOGURU_LEVEL
-        value: INFO
-      - name: PYTHONPATH
-        value: /workspace
-      - name: TT_LOGGER_LEVEL
-        value: warn
-      - name: TT_METAL_CCACHE_KERNEL_SUPPORT
-        value: '1'
-      - name: CCACHE_COMPILERCHECK
-        value: content
-      - name: CCACHE_NOHASHDIR
-        value: 'true'
-      - name: CCACHE_COMPRESS
-        value: 'true'
-      - name: CCACHE_COMPRESSLEVEL
-        value: '3'
-      - name: CCACHE_BASEDIR
-        value: /workspace
-      - name: CCACHE_TEMPDIR
-        value: /tmp/ccache
-      - name: TORRENTCI_RUNNER_STEP_HOME
-        value: stable
-      - name: OMP_NUM_THREADS
-        value: '4'
-      - name: MKL_NUM_THREADS
-        value: '4'
-      - name: TBB_NUM_THREADS
-        value: '4'
-      - name: TT_METAL_SIMULATOR_HOME
-        value: /workspace/sim
-      - name: TT_METAL_SIMULATOR
-        value: /workspace/sim/libttsim.so
-      - name: TT_METAL_SLOW_DISPATCH_MODE
-        value: '1'
-      - name: TT_METAL_DISABLE_SFPLOADMACRO
-        value: '1'
+      USER: tt
+      LOGURU_LEVEL: INFO
+      PYTHONPATH: /workspace
+      TT_LOGGER_LEVEL: warn
+      TT_METAL_CCACHE_KERNEL_SUPPORT: '1'
+      CCACHE_COMPILERCHECK: content
+      CCACHE_NOHASHDIR: 'true'
+      CCACHE_COMPRESS: 'true'
+      CCACHE_COMPRESSLEVEL: '3'
+      CCACHE_BASEDIR: /workspace
+      CCACHE_TEMPDIR: /tmp/ccache
+      TORRENTCI_RUNNER_STEP_HOME: stable
+      OMP_NUM_THREADS: '4'
+      MKL_NUM_THREADS: '4'
+      TBB_NUM_THREADS: '4'
+      TT_METAL_SIMULATOR_HOME: /workspace/sim
+      TT_METAL_SIMULATOR: /workspace/sim/libttsim.so
+      TT_METAL_SLOW_DISPATCH_MODE: '1'
+      TT_METAL_DISABLE_SFPLOADMACRO: '1'
     steps:
       - id: install-wheel
         kind: shell
@@ -546,44 +512,25 @@ jobs:
           name: ttnn-dist-inplace-cp310-Release
           path: wheelhouse.tar
     env:
-      - name: USER
-        value: tt
-      - name: LOGURU_LEVEL
-        value: INFO
-      - name: PYTHONPATH
-        value: /workspace
-      - name: TT_LOGGER_LEVEL
-        value: warn
-      - name: TT_METAL_CCACHE_KERNEL_SUPPORT
-        value: '1'
-      - name: CCACHE_COMPILERCHECK
-        value: content
-      - name: CCACHE_NOHASHDIR
-        value: 'true'
-      - name: CCACHE_COMPRESS
-        value: 'true'
-      - name: CCACHE_COMPRESSLEVEL
-        value: '3'
-      - name: CCACHE_BASEDIR
-        value: /workspace
-      - name: CCACHE_TEMPDIR
-        value: /tmp/ccache
-      - name: TORRENTCI_RUNNER_STEP_HOME
-        value: stable
-      - name: OMP_NUM_THREADS
-        value: '4'
-      - name: MKL_NUM_THREADS
-        value: '4'
-      - name: TBB_NUM_THREADS
-        value: '4'
-      - name: TT_METAL_SIMULATOR_HOME
-        value: /workspace/sim
-      - name: TT_METAL_SIMULATOR
-        value: /workspace/sim/libttsim.so
-      - name: TT_METAL_SLOW_DISPATCH_MODE
-        value: '1'
-      - name: TT_METAL_DISABLE_SFPLOADMACRO
-        value: '1'
+      USER: tt
+      LOGURU_LEVEL: INFO
+      PYTHONPATH: /workspace
+      TT_LOGGER_LEVEL: warn
+      TT_METAL_CCACHE_KERNEL_SUPPORT: '1'
+      CCACHE_COMPILERCHECK: content
+      CCACHE_NOHASHDIR: 'true'
+      CCACHE_COMPRESS: 'true'
+      CCACHE_COMPRESSLEVEL: '3'
+      CCACHE_BASEDIR: /workspace
+      CCACHE_TEMPDIR: /tmp/ccache
+      TORRENTCI_RUNNER_STEP_HOME: stable
+      OMP_NUM_THREADS: '4'
+      MKL_NUM_THREADS: '4'
+      TBB_NUM_THREADS: '4'
+      TT_METAL_SIMULATOR_HOME: /workspace/sim
+      TT_METAL_SIMULATOR: /workspace/sim/libttsim.so
+      TT_METAL_SLOW_DISPATCH_MODE: '1'
+      TT_METAL_DISABLE_SFPLOADMACRO: '1'
     steps:
       - id: install-wheel
         kind: shell
@@ -637,44 +584,25 @@ jobs:
           name: ttnn-dist-inplace-cp310-Release
           path: wheelhouse.tar
     env:
-      - name: USER
-        value: tt
-      - name: LOGURU_LEVEL
-        value: INFO
-      - name: PYTHONPATH
-        value: /workspace
-      - name: TT_LOGGER_LEVEL
-        value: warn
-      - name: TT_METAL_CCACHE_KERNEL_SUPPORT
-        value: '1'
-      - name: CCACHE_COMPILERCHECK
-        value: content
-      - name: CCACHE_NOHASHDIR
-        value: 'true'
-      - name: CCACHE_COMPRESS
-        value: 'true'
-      - name: CCACHE_COMPRESSLEVEL
-        value: '3'
-      - name: CCACHE_BASEDIR
-        value: /workspace
-      - name: CCACHE_TEMPDIR
-        value: /tmp/ccache
-      - name: TORRENTCI_RUNNER_STEP_HOME
-        value: stable
-      - name: OMP_NUM_THREADS
-        value: '4'
-      - name: MKL_NUM_THREADS
-        value: '4'
-      - name: TBB_NUM_THREADS
-        value: '4'
-      - name: TT_METAL_SIMULATOR_HOME
-        value: /workspace/sim
-      - name: TT_METAL_SIMULATOR
-        value: /workspace/sim/libttsim.so
-      - name: TT_METAL_SLOW_DISPATCH_MODE
-        value: '1'
-      - name: TT_METAL_DISABLE_SFPLOADMACRO
-        value: '1'
+      USER: tt
+      LOGURU_LEVEL: INFO
+      PYTHONPATH: /workspace
+      TT_LOGGER_LEVEL: warn
+      TT_METAL_CCACHE_KERNEL_SUPPORT: '1'
+      CCACHE_COMPILERCHECK: content
+      CCACHE_NOHASHDIR: 'true'
+      CCACHE_COMPRESS: 'true'
+      CCACHE_COMPRESSLEVEL: '3'
+      CCACHE_BASEDIR: /workspace
+      CCACHE_TEMPDIR: /tmp/ccache
+      TORRENTCI_RUNNER_STEP_HOME: stable
+      OMP_NUM_THREADS: '4'
+      MKL_NUM_THREADS: '4'
+      TBB_NUM_THREADS: '4'
+      TT_METAL_SIMULATOR_HOME: /workspace/sim
+      TT_METAL_SIMULATOR: /workspace/sim/libttsim.so
+      TT_METAL_SLOW_DISPATCH_MODE: '1'
+      TT_METAL_DISABLE_SFPLOADMACRO: '1'
     steps:
       - id: install-wheel
         kind: shell

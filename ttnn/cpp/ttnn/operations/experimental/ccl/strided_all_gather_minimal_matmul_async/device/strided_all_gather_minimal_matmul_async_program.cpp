@@ -74,7 +74,7 @@ tt::tt_metal::ProgramDescriptor StridedAllGatherMinimalMatmulAsyncProgramFactory
     matmul_fused_op_signaler->init_all_gather(
         ag_attributes.ring_size,
         ring_index,
-        input_tensor.padded_shape()[3] / TILE_WIDTH,
+        input_tensor.padded_shape()[strided_agmm_shards_are_rows(attributes) ? 2 : 3] / TILE_WIDTH,
         ag_attributes.topology,
         read_local_slice_from_input,
         read_local_slice_from_input ? std::optional<const Tensor>(input_tensor) : std::nullopt);
@@ -98,7 +98,9 @@ tt::tt_metal::ProgramDescriptor StridedAllGatherMinimalMatmulAsyncProgramFactory
         tensor_args.fused_ternary_input_a,
         tensor_args.fused_ternary_input_b,
         empty_srs_fused_op_signaler,
-        attributes.matmul_struct.fuse_swiglu);
+        attributes.matmul_struct.fuse_swiglu,
+        attributes.gather_in1,
+        attributes.transpose_b);
 
     // Create the all gather fused op signaler
     std::optional<ttnn::experimental::ccl::StridedAllGatherFusedOpSignaler> all_gather_fused_op_signaler =
@@ -134,7 +136,8 @@ tt::tt_metal::ProgramDescriptor StridedAllGatherMinimalMatmulAsyncProgramFactory
         config.M_block_size,
         config.K_block_size,
         attributes.all_gather_core_grid_offset,
-        attributes.mm_signal_aggregator_mode);
+        attributes.mm_signal_aggregator_mode,
+        strided_agmm_shards_are_rows(attributes));
 
     return desc;
 }

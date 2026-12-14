@@ -25,6 +25,8 @@ constexpr uint32_t max_experts = get_named_compile_time_arg_val("max_experts");
 constexpr uint32_t rows_per_sub_block = get_named_compile_time_arg_val("rows_per_sub_block");
 // gate/up weight ring regions: how many experts' gate/up weights the ring holds at once
 constexpr uint32_t gate_up_ring_regions = get_named_compile_time_arg_val("gate_up_ring_regions");
+// column passes of this many 16-column units in a half-sync DST (gate_up_compute.cpp); 0: one pass
+constexpr uint32_t gate_up_col_pass_units = get_named_compile_time_arg_val("gate_up_col_pass_units");
 // pinning (expert_schedule.hpp, schedule_pin_hot_expert): the hot expert's chunk size in sub-blocks; 0: no pinning
 constexpr uint32_t pin_chunk_sub_blocks = get_named_compile_time_arg_val("pin_chunk_sub_blocks");
 // pin only when the hot expert has at least this many times the other experts' mean sub-blocks; 0: always
