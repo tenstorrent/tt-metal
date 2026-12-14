@@ -186,3 +186,15 @@ Next run, in order:
    `ttp push --detach`, `landed:` note, serve line, sulphur note.
 4. ROWS-floor.md rows (twin / voice / sheet at 6 and 4 forwards, overhead left against 0.5 s, the luma sentence) and
    the `ROWS flash ref pieces:` note.
+
+## 22:07 PST: piece (b) device check sent
+
+- Tree of 56e843dbbcb0 staged on yyz2-d30u08: /mnt/raid/smarton/fasth3-d30u08/tree-56e843dbbcb0 (hard links against
+  tree-721c4cfd08d2; the 5 changed files + COMMIT checked by sha256 there, 14915 files); ledger entry 10228 (48 h).
+  Local copy: /home/smarton/fasth3/data/flash-ref-overhead/stage/tree-56e843dbbcb0.
+- Chain t1842-b: `send1842.sh send t1842-jb tree-56e843dbbcb0 a c cs` = broker job 024 (queued behind 016 = my j3 and
+  021 = task 1833's); rc file .../runs/7193/t1842-b.rc, rows arrive in out/tree-56e843dbbcb0/{a,c,cs}/results.jsonl.
+- Read of jb: `against.t1809.same` on all 9 clips and sound equal = the piece is exact; seconds only with `aiclk`
+  highest 1350. Before / after seconds come from different jobs (the tip tree's 6-forward job j1 ran under the capped
+  clock): read the set-up split (first step end minus one steady forward: 0.183 s voice, 0.190 s sheet, 0.090 s twin
+  before) rather than whole-clip seconds, or send one tip-tree job `c cs` for a same-box before row.
