@@ -7,6 +7,7 @@
 #include <mpi.h>
 #include <mpi-ext.h>
 
+#include <atomic>
 #include <cstdlib>
 #include <limits>
 #include <memory>
@@ -16,6 +17,7 @@
 #include <string>
 #include <vector>
 #include <tt_stl/assert.hpp>
+#include <tt-logger/tt-logger.hpp>
 
 // Use MPIX_ERR_PROC_FAILED as a proxy to detect whether OpenMPI was built with
 // ULFM extensions.
@@ -220,6 +222,13 @@ bool MPIRequest::active() const { return !done_; }
 
 /* -------------------------- MPIContext ---------------------------------- */
 
+namespace {
+
+// True from init_env()'s MPI_Init_thread until the first finalize: TT-Metal started MPI, so it owes the MPI_Finalize.
+std::atomic<bool> g_owns_mpi_finalize{false};
+
+}  // namespace
+
 inline void init_env(int& argc, char**& argv) {
     static std::once_flag mpi_once;
     static int provided_thread_level = MPI_THREAD_SINGLE;
@@ -241,8 +250,8 @@ inline void init_env(int& argc, char**& argv) {
         }
         provided_thread_level = provided;
 
-        // Ensure MPI_Finalize is called when the program exits
-        std::atexit([] { MPI_Finalize(); });
+        g_owns_mpi_finalize.store(true);
+        std::atexit(&MPIContext::finalize);
     });
 
     // Validate AFTER the once-block completes: MPI is initialized exactly once and, when TT-Metal started
@@ -306,7 +315,17 @@ ContextPtr MPIContext::job_world() const {
 bool MPIContext::is_runtime_initialized() const {
     int is_mpi_initialized;
     MPI_CHECK(MPI_Initialized(&is_mpi_initialized));
-    return is_mpi_initialized != 0;
+    // MPI_Initialized stays true after MPI_Finalize, when no other MPI call is allowed.
+    return is_mpi_initialized != 0 && !was_mpi_finalized();
+}
+
+// Also the exit handler. The first call finalizes and the rest do nothing: a second MPI_Finalize aborts the process.
+void MPIContext::finalize() noexcept {
+    if (g_owns_mpi_finalize.exchange(false) && !was_mpi_finalized()) {
+        if (const int rc = MPI_Finalize(); rc != MPI_SUCCESS) {
+            log_warning(tt::LogMetal, "MPI_Finalize returned {}", rc);
+        }
+    }
 }
 
 std::optional<SubcontextId> MPIContext::subcontext_id() const {

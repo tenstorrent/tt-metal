@@ -57,6 +57,8 @@ class MPIContext : public DistributedContext {
 public:
     // factory (initialises MPI environment once per process)
     static void create(int argc, char** argv);
+    // See DistributedContext::finalize().
+    static void finalize() noexcept;
     bool is_runtime_initialized() const override;
     /// MPI communicator spanning the full job (`MPI_COMM_WORLD`). Rank/size are global even when
     /// `get_current_world()` was split via `TT_RUN_SUBCONTEXT_ID`. Safe to use for cross-subcontext p2p.
