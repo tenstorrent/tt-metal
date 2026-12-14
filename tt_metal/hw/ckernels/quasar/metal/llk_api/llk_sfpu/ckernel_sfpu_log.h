@@ -40,8 +40,11 @@ sfpi_inline sfpi::vFloat _calculate_log_body_no_init_(sfpi::vFloat base) {
     return log_result;
 }
 
+// fp32-Dest log1p(m - 1) polynomial, highest degree first; Prgm1, Prgm2 and -0.5 follow.
+constexpr float LOG_FP32_COEFFS[] = {-0x1.92cp-5f, 0x1.b84p-4f, -0x1.0c4p-3f, 0x1.274p-3f, -0x1.55p-3f, 0x1.998p-3f};
+
 // Natural log ported from the Blackhole metal layer (calculate_log_body / calculate_log / log_init),
-// used by the log op and erfinv. Only reset_counters is spelled the Quasar way.
+// used by erfinv and by calculate_log's fast mode; calculate_log's accurate mode runs calculate_log_rows.
 template <bool FAST_APPROX, bool HAS_BASE_SCALING, bool is_fp32_dest_acc_en, bool IS_BASE_TWO = false>
 sfpi_inline sfpi::vFloat calculate_log_body(
     sfpi::vFloat a, [[maybe_unused]] const std::uint32_t log_base_scale_factor) {
@@ -80,12 +83,12 @@ sfpi_inline sfpi::vFloat calculate_log_body(
         sfpi::vFloat r;
         sfpi::vFloat s = m * m;
         if constexpr (is_fp32_dest_acc_en) {
-            r = -0x1.92cp-5f;
-            r = r * m + 0x1.b84p-4f;
-            r = r * m + -0x1.0c4p-3f;
-            r = r * m + 0x1.274p-3f;
-            r = r * m + -0x1.55p-3f;
-            r = r * m + 0x1.998p-3f;
+            r = LOG_FP32_COEFFS[0];
+            r = r * m + LOG_FP32_COEFFS[1];
+            r = r * m + LOG_FP32_COEFFS[2];
+            r = r * m + LOG_FP32_COEFFS[3];
+            r = r * m + LOG_FP32_COEFFS[4];
+            r = r * m + LOG_FP32_COEFFS[5];
             r = r * m + sfpi::vConstFloatPrgm1;
             r = r * m + sfpi::vConstFloatPrgm2;
             sfpi::vFloat neg_half = -0.5f;
@@ -128,6 +131,138 @@ sfpi_inline sfpi::vFloat calculate_log_body(
     return result;
 }
 
+// Accurate-mode log of one or two Dest rows (TWO_ROWS), the same arithmetic as calculate_log_body<false, ...>
+// for every finite positive input. The two rows' chains alternate, so no SFPMAD waits on its predecessor and
+// each coefficient load serves both rows.
+//
+// No condition code: a lane outside (0, inf) carries its result in the exponent term e. sqrt(a) - 1/sqrt(a)
+// is -inf at +0, +inf at +inf and NaN for NaN and every negative input (the hardware sqrt of a negative is
+// NaN). For a finite positive a it is finite and below 2^64, so adding it times 2^-126 to e leaves e unchanged:
+// e is 0 or a multiple of 2^23, and where e is 0 (a in [0.75, 1.5)) the term is below 2^-127 and flushes.
+// e * C + log1p(m - 1) then gives -inf, +inf or NaN on those lanes, since log1p(m - 1) is always finite
+// (m is in [0.75, 1.5) for every bit pattern).
+template <bool TWO_ROWS, bool HAS_BASE_SCALING, bool is_fp32_dest_acc_en, bool IS_BASE_TWO>
+sfpi_inline void calculate_log_rows() {
+    constexpr int N = TWO_ROWS ? 2 : 1;
+    sfpi::vFloat a[N], e[N], m[N], r[N];
+    sfpi::vInt k[N];
+
+    // normalise a (-0.0 and subnormals become +0.0) before the exponent read, as calculate_log_body does.
+#pragma GCC unroll 2
+    for (int i = 0; i < N; i++) {
+        a[i] = sfpi::dst_reg[i];
+    }
+#pragma GCC unroll 2
+    for (int i = 0; i < N; i++) {
+        a[i] = a[i] * 1.0f + 0.0f;
+    }
+    sfpi::vFloat three_quarters = 0.75f;
+#pragma GCC unroll 2
+    for (int i = 0; i < N; i++) {
+        k[i] = sfpi::as<sfpi::vInt>(a[i]) - sfpi::as<sfpi::vInt>(three_quarters);
+    }
+#pragma GCC unroll 2
+    for (int i = 0; i < N; i++) {
+        k[i] = sfpi::as<sfpi::vInt>(sfpi::setman(sfpi::as<sfpi::vFloat>(k[i]), 0));
+    }
+    // k is k << 23 in two's complement: one cast to sign-magnitude, one to float (exact).
+#pragma GCC unroll 2
+    for (int i = 0; i < N; i++) {
+        e[i] = sfpi::convert<sfpi::vFloat>(sfpi::convert<sfpi::vSMag>(k[i]), sfpi::RoundMode::Nearest);
+        m[i] = sfpi::as<sfpi::vFloat>(sfpi::as<sfpi::vInt>(a[i]) - k[i]);
+    }
+#pragma GCC unroll 2
+    for (int i = 0; i < N; i++) {
+        m[i] -= 1.0f;  // m - 1 in [-0.25, 0.5)
+        a[i] = sfpi::approx_sqrt(a[i]);
+    }
+    sfpi::vFloat two_to_m126 = 0x1.0p-126f;
+#pragma GCC unroll 2
+    for (int i = 0; i < N; i++) {
+        r[i] = a[i] - sfpi::approx_recip(a[i]);
+    }
+#pragma GCC unroll 2
+    for (int i = 0; i < N; i++) {
+        e[i] = __builtin_rvtt_sfpmad(r[i].get(), two_to_m126.get(), e[i].get(), sfpi::SFPMAD_MOD1_OFFSET_NONE);
+    }
+
+    if constexpr (is_fp32_dest_acc_en) {
+        sfpi::vFloat c8 = LOG_FP32_COEFFS[0];
+        sfpi::vFloat c7 = LOG_FP32_COEFFS[1];
+#pragma GCC unroll 2
+        for (int i = 0; i < N; i++) {
+            r[i] = c8 * m[i] + c7;
+        }
+#pragma GCC unroll 4
+        for (int j = 2; j < 6; j++) {
+            sfpi::vFloat c = LOG_FP32_COEFFS[j];
+#pragma GCC unroll 2
+            for (int i = 0; i < N; i++) {
+                r[i] = r[i] * m[i] + c;
+            }
+        }
+#pragma GCC unroll 2
+        for (int i = 0; i < N; i++) {
+            r[i] = r[i] * m[i] + sfpi::vConstFloatPrgm1;
+        }
+#pragma GCC unroll 2
+        for (int i = 0; i < N; i++) {
+            r[i] = r[i] * m[i] + sfpi::vConstFloatPrgm2;
+        }
+        sfpi::vFloat neg_half = -0.5f;
+#pragma GCC unroll 2
+        for (int i = 0; i < N; i++) {
+            r[i] = __builtin_rvtt_sfpmad(r[i].get(), m[i].get(), neg_half.get(), sfpi::SFPMAD_MOD1_OFFSET_NONE);
+        }
+    } else {
+        sfpi::vFloat neg_quarter = -0.25f;
+#pragma GCC unroll 2
+        for (int i = 0; i < N; i++) {
+            r[i] = neg_quarter * m[i] + sfpi::vConstFloatPrgm1;
+        }
+#pragma GCC unroll 2
+        for (int i = 0; i < N; i++) {
+            r[i] = r[i] * m[i] + sfpi::vConstFloatPrgm2;
+        }
+    }
+
+#pragma GCC unroll 2
+    for (int i = 0; i < N; i++) {
+        a[i] = m[i] * m[i];
+    }
+#pragma GCC unroll 2
+    for (int i = 0; i < N; i++) {
+        r[i] = r[i] * a[i] + m[i];
+    }
+    sfpi::vFloat result[N];
+#pragma GCC unroll 2
+    for (int i = 0; i < N; i++) {
+        if constexpr (IS_BASE_TWO) {
+            // Exact exponent term, as in calculate_log_body.
+            constexpr float TWO_TO_M23 = 1.19209290e-7f;  // 0x1.0p-23
+            result[i] = e[i] * TWO_TO_M23 + r[i] * sfpi::vConstFloatPrgm3;
+        } else {
+            result[i] = e[i] * sfpi::vConstFloatPrgm0 + r[i];
+        }
+    }
+    if constexpr (HAS_BASE_SCALING && !IS_BASE_TWO) {
+#pragma GCC unroll 2
+        for (int i = 0; i < N; i++) {
+            result[i] *= sfpi::vConstFloatPrgm3;
+        }
+    }
+    if constexpr (!is_fp32_dest_acc_en) {
+#pragma GCC unroll 2
+        for (int i = 0; i < N; i++) {
+            result[i] = sfpi::convert<sfpi::vFloat16b>(result[i], sfpi::RoundMode::Nearest);
+        }
+    }
+#pragma GCC unroll 2
+    for (int i = 0; i < N; i++) {
+        sfpi::dst_reg[i] = result[i];
+    }
+}
+
 template <
     bool APPROXIMATION_MODE,
     bool FAST_APPROX,
@@ -137,18 +272,29 @@ template <
     bool IS_BASE_TWO = false>
 inline void calculate_log(std::uint32_t log_base_scale_factor) {
     if constexpr (HAS_BASE_SCALING) {
-        // Prgm3 holds the base scale (1 / ln(base)) that calculate_log_body multiplies by.
+        // Prgm3 holds the base scale (1 / ln(base)) applied by calculate_log_body and calculate_log_rows.
         sfpi::vConstFloatPrgm3 = sfpi::as<sfpi::vFloat>(sfpi::vUInt(log_base_scale_factor));
     }
-#pragma GCC unroll 8
-    for (int d = 0; d < ITERATIONS; d++) {
-        sfpi::vFloat result = calculate_log_body<FAST_APPROX, HAS_BASE_SCALING, is_fp32_dest_acc_en, IS_BASE_TWO>(
-            sfpi::dst_reg[0], log_base_scale_factor);
-        if constexpr (!is_fp32_dest_acc_en) {
-            result = sfpi::convert<sfpi::vFloat16b>(result, sfpi::RoundMode::Nearest);
+    if constexpr (!FAST_APPROX) {
+        for (int d = 0; d < ITERATIONS / 2; d++) {
+            calculate_log_rows<true, HAS_BASE_SCALING, is_fp32_dest_acc_en, IS_BASE_TWO>();
+            sfpi::dst_reg += 2;
         }
-        sfpi::dst_reg[0] = result;
-        sfpi::dst_reg++;
+        if constexpr (ITERATIONS % 2) {
+            calculate_log_rows<false, HAS_BASE_SCALING, is_fp32_dest_acc_en, IS_BASE_TWO>();
+            sfpi::dst_reg++;
+        }
+    } else {
+#pragma GCC unroll 8
+        for (int d = 0; d < ITERATIONS; d++) {
+            sfpi::vFloat result = calculate_log_body<FAST_APPROX, HAS_BASE_SCALING, is_fp32_dest_acc_en, IS_BASE_TWO>(
+                sfpi::dst_reg[0], log_base_scale_factor);
+            if constexpr (!is_fp32_dest_acc_en) {
+                result = sfpi::convert<sfpi::vFloat16b>(result, sfpi::RoundMode::Nearest);
+            }
+            sfpi::dst_reg[0] = result;
+            sfpi::dst_reg++;
+        }
     }
 }
 
