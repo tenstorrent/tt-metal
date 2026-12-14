@@ -996,6 +996,8 @@ class TestSplitHfTensors:
             HfTensor("", (4, 2))
         with expect_error(TypeError, "must be int, not bool"):
             HfTensor("x", (True, 2))
+        with expect_error(TypeError, "must be int, not bool"):
+            HfTensor("x", (np.bool_(True), 2))
         with expect_error(TypeError, "cannot be interpreted as an integer"):
             HfTensor("x", (4.9, 2))
         with expect_error(ValueError, "1-D or 2-D HF tensor shape"):
@@ -1562,8 +1564,14 @@ class TestWrite:
         dangling_target = tmp_path / "missing_dangling_target"
         dangling_link = tmp_path / "dangling_dotdot"
         dangling_link.symlink_to(dangling_target)
-        with expect_error(NotADirectoryError, "not a directory"):
-            hf_format.write(unread(), self.LAYOUT, tmp_path / "ghost" / ".." / "dangling_dotdot", dtype=np.float32)
+        for bad_out in (
+            tmp_path / "ghost" / ".." / "dangling_dotdot",
+            dangling_link / "child",
+            dangling_link / "sub" / "..",
+            existing_file / "..",
+        ):
+            with expect_error(NotADirectoryError, "not a directory"):
+                hf_format.write(unread(), self.LAYOUT, bad_out, dtype=np.float32)
         assert not consumed and not dangling_target.exists()
 
         # Transformers v5 "dtype"-only config updates "dtype" without inserting "torch_dtype"; dtype-less adds it.
