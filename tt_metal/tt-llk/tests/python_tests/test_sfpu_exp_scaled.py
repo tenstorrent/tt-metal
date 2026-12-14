@@ -96,7 +96,11 @@ def test_sfpu_exp_scaled(
 
     limit = MAX_SCALED_INPUT / abs(_as_float(scale))
     stimuli_size = (num_tiles * ELEMENTS_PER_TILE,)
-    src_A = torch.empty(stimuli_size, dtype=torch.float32).uniform_(-limit, limit).to(format_dict[formats.input_format])
+    src_A = (
+        torch.empty(stimuli_size, dtype=torch.float32)
+        .uniform_(-limit, limit)
+        .to(format_dict[formats.input_format])
+    )
     src_B = torch.zeros_like(src_A)
 
     golden_tensor = _golden(src_A, scale, dest_acc, formats.output_format)

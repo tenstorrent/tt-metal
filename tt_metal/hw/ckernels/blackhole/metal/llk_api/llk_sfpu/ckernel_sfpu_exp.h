@@ -743,12 +743,8 @@ sfpi_inline sfpi::vFloat _ckernel_sfpu_exp_accurate_fp32_scale_(
     return result;
 }
 
-// SCALE_EN multiplies the input by exp_base_scale_factor, a bfloat16 bit pattern in the low 16 bits, before the exp.
-// _ckernel_sfpu_exp_accurate_ keeps its bfloat16 scale: kernels outside tt-metal (tt-blaze's SDPA and top-p
-// sampling, for example) call it directly with bfloat16 bits in a uint32_t. Reading those bits as float32 would
-// give a subnormal scale that flushes to zero, so they would silently compute exp(0) with no compile error. The
-// float32-scale form, which calculate_exponential uses with SCALE_FP32 (exp_tile with ScaleDType::Fp32), has its own
-// name: _ckernel_sfpu_exp_accurate_fp32_scale_.
+// SCALE_EN multiplies the input by exp_base_scale_factor, bfloat16 bits in the low 16 bits, before the exp; callers
+// outside tt-metal pass bf16 bits here, the float32-scale form is _ckernel_sfpu_exp_accurate_fp32_scale_.
 template <bool SCALE_EN, bool is_fp32_dest_acc_en>
 sfpi_inline sfpi::vFloat _ckernel_sfpu_exp_accurate_(sfpi::vFloat val, const std::uint32_t exp_base_scale_factor) {
     if constexpr (SCALE_EN) {
