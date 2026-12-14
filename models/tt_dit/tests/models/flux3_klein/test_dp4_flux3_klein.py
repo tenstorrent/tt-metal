@@ -24,37 +24,61 @@ from ....pipelines.flux3_klein.pipeline_flux3_klein import (
     REFERENCE_TOKEN_BUCKETS,
     SIZES,
     Flux3KleinPipeline,
+    dit_ccl_manager,
 )
 from ....utils import matmul
 
 SP = 4
 
 
-def _ccl(mesh_shape: tuple[int, int]) -> CCLManager:
-    manager = CCLManager.__new__(CCLManager)
-    manager.mesh_device = SimpleNamespace(shape=mesh_shape)
-    manager.topology = ttnn.Topology.Ring
-    return manager
+@pytest.fixture
+def ccl(monkeypatch):
+    """Builds the DiT's CCLManager per mesh shape as Flux3KleinPipeline does (DP8's (2, 2) groups ask for Linear), with
+    no device: every axis longer than 2 chips rings, and each pair has 2 forwarding links."""
+    monkeypatch.setattr(CCLManager, "_init_subdevice", lambda self: None)
+    monkeypatch.setattr(CCLManager, "_init_semaphores", lambda self: None)
+    monkeypatch.setattr(ttnn, "synchronize_device", lambda mesh_device: None)
+    monkeypatch.setattr(ttnn, "get_fabric_config", lambda mesh_device=None: ttnn.FabricConfig.FABRIC_1D_RING)
+    monkeypatch.setattr(
+        ttnn,
+        "get_axis_topology",
+        lambda mesh_device, fabric, axis: ttnn.Topology.Ring if mesh_device.shape[axis] > 2 else ttnn.Topology.Linear,
+    )
+    monkeypatch.setattr(ttnn, "get_num_links", lambda mesh_device, axis: 2)
+
+    def make(mesh_shape: tuple[int, int], tp_axis: int) -> CCLManager:
+        topology = ttnn.Topology.Linear if mesh_shape == (2, 2) else None
+        mesh = SimpleNamespace(shape=ttnn.MeshShape(*mesh_shape))
+        return dit_ccl_manager(mesh, num_links=2, topology=topology, tp_axis=tp_axis)
+
+    return make
 
 
-def _block(mesh_shape: tuple[int, int], tp_axis: int) -> Flux3KleinTransformerBlock:
+def _parallel(mesh_shape: tuple[int, int], tp_axis: int) -> SimpleNamespace:
+    return SimpleNamespace(
+        tensor_parallel=SimpleNamespace(mesh_axis=tp_axis, factor=mesh_shape[tp_axis]),
+        sequence_parallel=SimpleNamespace(factor=mesh_shape[1 - tp_axis]),
+    )
+
+
+def _block(ccl, mesh_shape: tuple[int, int], tp_axis: int) -> Flux3KleinTransformerBlock:
     return Flux3KleinTransformerBlock(
         device=SimpleNamespace(compute_with_storage_grid_size=lambda: ttnn.CoreCoord(12, LINEAR1_N_CORES - 1)),
-        ccl_manager=_ccl(mesh_shape),
-        parallel_config=SimpleNamespace(tensor_parallel=SimpleNamespace(mesh_axis=tp_axis, factor=mesh_shape[tp_axis])),
+        ccl_manager=ccl(mesh_shape, tp_axis),
+        parallel_config=_parallel(mesh_shape, tp_axis),
         linear1=True,
     )
 
 
-def test_linear1_rejects_a_two_chip_tp_axis(expect_error) -> None:
+def test_linear1_rejects_a_two_chip_tp_axis(ccl, expect_error) -> None:
     with expect_error(ValueError, "linear1 needs a ring TP axis"):
-        _block((4, 2), tp_axis=1)
+        _block(ccl, (4, 2), tp_axis=1)
 
 
-def test_linear1_takes_a_ring_tp_axis(expect_error) -> None:
+def test_linear1_takes_a_ring_tp_axis(ccl, expect_error) -> None:
     # past the topology check: the stub grid, one row short of LINEAR1_N_CORES, stops it at the core-count check
     with expect_error(ValueError, "rows of cores"):
-        _block((4, 8), tp_axis=0)
+        _block(ccl, (4, 8), tp_axis=0)
 
 
 @pytest.mark.parametrize(
@@ -62,7 +86,7 @@ def test_linear1_takes_a_ring_tp_axis(expect_error) -> None:
     [((4, 8), 0, "fused"), ((4, 2), 1, "addcmul"), ((2, 2), 1, "pair fused")],
 )
 def test_proj_out_fuses_its_reduce_scatter_on_a_ring_tp_axis_or_a_tabled_pair(
-    monkeypatch, mesh_shape, tp_axis, path
+    monkeypatch, ccl, mesh_shape, tp_axis, path
 ) -> None:
     used = []
 
@@ -71,28 +95,24 @@ def test_proj_out_fuses_its_reduce_scatter_on_a_ring_tp_axis_or_a_tabled_pair(
             return "out"
 
         def forward_fused_addcmul(self, *args, **kwargs):
-            pair = (kwargs.get("topology"), kwargs.get("num_links")) == (ttnn.Topology.Ring, 1)
-            used.append("pair fused" if pair else "fused")
+            used.append("fused" if kwargs.get("mmrs_config") is None else "pair fused")
 
-    parallel = SimpleNamespace(
-        tensor_parallel=SimpleNamespace(mesh_axis=tp_axis, factor=mesh_shape[tp_axis]),
-        sequence_parallel=SimpleNamespace(factor=mesh_shape[1 - tp_axis]),
-    )
+    parallel = _parallel(mesh_shape, tp_axis)
 
     block = SimpleNamespace(
         norm=lambda x, **kwargs: x,
         attn=SimpleNamespace(forward=lambda **kwargs: ("attn", None)),
         proj_mlp=lambda x, **kwargs: "mlp",
         proj_out=ProjOut(),
-        _linear1=False,
-        _ccl_manager=_ccl(mesh_shape),
+        _ccl_manager=ccl(mesh_shape, tp_axis),
         _parallel_config=parallel,
         _mesh_device=SimpleNamespace(compute_with_storage_grid_size=lambda: ttnn.CoreCoord(12, 10)),
-        _gather_once_blocks=lambda rows: None,
+        _precomputed_qkv_mlp=lambda x_norm: None,
         pair_proj_out_mmrs_config=Flux3KleinTransformerBlock.pair_proj_out_mmrs_config.fget(
             SimpleNamespace(_parallel_config=parallel)
         ),
     )
+    block.fuses_proj_out = Flux3KleinTransformerBlock.fuses_proj_out.fget(block)
     monkeypatch.setattr(ttnn, "unsqueeze", lambda x, dim: x)
     monkeypatch.setattr(ttnn, "squeeze", lambda x, dim: x)
     monkeypatch.setattr(ttnn, "addcmul", lambda *args: used.append("addcmul"))
@@ -102,10 +122,14 @@ def test_proj_out_fuses_its_reduce_scatter_on_a_ring_tp_axis_or_a_tabled_pair(
 
 
 @pytest.mark.parametrize(("mesh_shape", "tp_axis", "fused"), [((4, 8), 0, True), ((4, 2), 1, False), ((2, 2), 1, True)])
-def test_early_stacks_clone_only_after_a_fused_proj_out(monkeypatch, mesh_shape, tp_axis, fused) -> None:
+def test_early_stacks_clone_only_after_a_fused_proj_out(monkeypatch, ccl, mesh_shape, tp_axis, fused) -> None:
     class Block(Module):
-        def __init__(self, **kwargs) -> None:
+        fuses_proj_out = Flux3KleinTransformerBlock.fuses_proj_out
+        pair_proj_out_mmrs_config = Flux3KleinTransformerBlock.pair_proj_out_mmrs_config
+
+        def __init__(self, *, ccl_manager, parallel_config, **kwargs) -> None:
             super().__init__()
+            self._ccl_manager, self._parallel_config = ccl_manager, parallel_config
 
         def forward(self, x, **kwargs):
             return x
@@ -114,11 +138,8 @@ def test_early_stacks_clone_only_after_a_fused_proj_out(monkeypatch, mesh_shape,
     monkeypatch.setattr(ttnn, "clone", lambda x: ("clone", x))
     stacks = transformer_flux3_klein.Flux3KleinEarlyStacks(
         device=None,
-        ccl_manager=_ccl(mesh_shape),
-        parallel_config=SimpleNamespace(
-            tensor_parallel=SimpleNamespace(mesh_axis=tp_axis, factor=mesh_shape[tp_axis]),
-            sequence_parallel=SimpleNamespace(factor=mesh_shape[1 - tp_axis]),
-        ),
+        ccl_manager=ccl(mesh_shape, tp_axis),
+        parallel_config=_parallel(mesh_shape, tp_axis),
         is_fsdp=False,
         linear1=False,
     )

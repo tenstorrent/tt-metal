@@ -29,7 +29,7 @@ from ....utils.matmul import (
     register_shape_configs,
 )
 from ....utils.substate import rename_substate
-from .transformer_block_flux3_klein import HIDDEN, Flux3KleinTransformerBlock, fused_proj_out
+from .transformer_block_flux3_klein import HIDDEN, Flux3KleinTransformerBlock
 
 MODES = ("image", "image_cond", "text")
 IN_CHANNELS = {"image": 128, "image_cond": 128, "text": 20480}
@@ -463,8 +463,6 @@ class Flux3KleinEarlyStacks(Module):
         linear1: bool,
     ) -> None:
         super().__init__()
-        self._ccl_manager = ccl_manager
-        self._parallel_config = parallel_config
         for mode in MODES:
             setattr(
                 self,
@@ -494,7 +492,7 @@ class Flux3KleinEarlyStacks(Module):
             x = block(x, **kwargs)
         # the fused proj_out returns its persistent reduce-scatter buffer: the stacks' outputs are deallocated after the
         # join, so they hand back a copy; an unfused proj_out's output is returned as is
-        if fused_proj_out(self._ccl_manager, self._parallel_config):
+        if getattr(self, mode)[-1].fuses_proj_out:
             x = ttnn.clone(x)
         return x
 

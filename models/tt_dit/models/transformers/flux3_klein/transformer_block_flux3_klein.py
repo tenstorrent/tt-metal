@@ -111,17 +111,6 @@ GATHER_ONCE_MATMUL_BLOCKS: dict[tuple[int, int], dict[int, tuple[tuple[int, ...]
 }
 
 
-def fused_proj_out(ccl_manager: CCLManager, parallel_config) -> bool:
-    """proj_out runs the fused matmul + reduce-scatter + gated residual on a ringing TP axis and on a TP pair with a
-    tuned config (DP8's (2, 2)); on any other pair (DP4's (4, 2)) it runs matmul, reduce-scatter and addcmul, since the
-    fused op hangs on that pair."""
-    tp = parallel_config.tensor_parallel
-    return (
-        ccl_manager.get_topology(tp.mesh_axis) == ttnn.Topology.Ring
-        or (parallel_config.sequence_parallel.factor, tp.factor) in PAIR_PROJ_OUT_MMRS_CONFIGS
-    )
-
-
 class Flux3KleinAttention(Attention):
     """Ring SDPA on the streaming compute path with fp32 dest accumulation (bf16 score block), also on the CCL row's
     cores from RING_SDPA_CCL_ROW_START_X on, with RING_SDPA_CHUNKS_BY_LOCAL_ROWS's chunks where it has the rows. Its
@@ -426,6 +415,16 @@ class Flux3KleinTransformerBlock(Module):
             device_count=self._tp_factor,
         )
 
+    def _precomputed_qkv_mlp(self, x_norm: ttnn.Tensor) -> tuple[ttnn.Tensor, ...] | None:
+        """(q, k, v, mlp) from linear1 or the gather-once matmuls where this row count takes one, else None: the
+        attention projects QKV itself and MLP-in runs as its own op."""
+        rows = int(x_norm.padded_shape[-2])
+        k_block = self._linear1_k_block(rows) if self._linear1 and rows >= LINEAR1_MIN_ROWS else None
+        if k_block is not None:
+            return tuple(self._linear1_qkv_mlp(x_norm, k_block))
+        blocks = self._gather_once_blocks(rows)
+        return None if blocks is None else self._gather_once_qkv_mlp(x_norm, blocks)
+
     def forward(
         self,
         x: ttnn.Tensor,
@@ -436,47 +435,41 @@ class Flux3KleinTransformerBlock(Module):
     ) -> ttnn.Tensor:
         shift, scale_plus_one, gate = mod
         x_norm = ttnn.squeeze(self.norm(ttnn.unsqueeze(x, 0), dynamic_weight=scale_plus_one, dynamic_bias=shift), 0)
-        rows = int(x_norm.padded_shape[-2])
-        k_block = self._linear1_k_block(rows) if self._linear1 and rows >= LINEAR1_MIN_ROWS else None
-        if k_block is not None:
-            q, k, v, mlp = self._linear1_qkv_mlp(x_norm, k_block)
-            attn, _ = self.attn.forward(
-                sequence_1=x_norm,
-                sequence_1_rope=rope,
-                sequence_1_length=logical_length,
-                precomputed_qkv_flat=(q, k, v),
-            )
-            # MLP-in's all-gather now runs before the attention: restore a TP sync point before proj_out's
-            # reduce-scatter writes into its peers
-            self._tp_barrier()
-            return self._proj_out_addcmul(attn, mlp, x, gate)
-        blocks = self._gather_once_blocks(rows)
-        if blocks is not None:
-            q, k, v, mlp = self._gather_once_qkv_mlp(x_norm, blocks)
-            attn, _ = self.attn.forward(
-                sequence_1=x_norm,
-                sequence_1_rope=rope,
-                sequence_1_length=logical_length,
-                precomputed_qkv_flat=(q, k, v),
-            )
-            # the TP gather ran before the attention: as with linear1, a TP sync point before proj_out's reduce-scatter
-            self._tp_barrier()
-        else:
-            attn, _ = self.attn.forward(sequence_1=x_norm, sequence_1_rope=rope, sequence_1_length=logical_length)
+        qkv_mlp = self._precomputed_qkv_mlp(x_norm)
+        attn, _ = self.attn.forward(
+            sequence_1=x_norm,
+            sequence_1_rope=rope,
+            sequence_1_length=logical_length,
+            precomputed_qkv_flat=None if qkv_mlp is None else qkv_mlp[:3],
+        )
+        if qkv_mlp is None:
             mlp = self.proj_mlp(
                 x_norm,
                 parallel_config=self._parallel_config,
                 use_heuristic_mmcfg=True,
                 core_grid=Attention.get_core_grid(x_norm.shape[-2], self._mesh_device.compute_with_storage_grid_size()),
             )
-        return self._proj_out_addcmul(attn, mlp, x, gate)
-
-    def _proj_out_addcmul(self, attn: ttnn.Tensor, mlp: ttnn.Tensor, x: ttnn.Tensor, gate: ttnn.Tensor) -> ttnn.Tensor:
-        if fused_proj_out(self._ccl_manager, self._parallel_config):
+        else:
+            mlp = qkv_mlp[3]
+            # MLP-in's TP gather ran before the attention: a TP sync point before proj_out's reduce-scatter writes
+            # into its peers
+            self._tp_barrier()
+        if self.fuses_proj_out:
             return self.proj_out.forward_fused_addcmul(
                 [attn, mlp], x, gate, scalar=1.0, mmrs_config=self.pair_proj_out_mmrs_config
             )
         return ttnn.addcmul(x, self.proj_out([attn, mlp]), gate)
+
+    @property
+    def fuses_proj_out(self) -> bool:
+        """proj_out runs the fused matmul + reduce-scatter + gated residual on a ringing TP axis and on a TP pair with a
+        tuned config (DP8's (2, 2)); on any other pair (DP4's (4, 2)) it runs matmul, reduce-scatter and addcmul, since
+        the fused op hangs on that pair."""
+        tp = self._parallel_config.tensor_parallel
+        return (
+            self._ccl_manager.get_topology(tp.mesh_axis) == ttnn.Topology.Ring
+            or self.pair_proj_out_mmrs_config is not None
+        )
 
     @property
     def pair_proj_out_mmrs_config(self) -> FusedMMRSConfig | None:
