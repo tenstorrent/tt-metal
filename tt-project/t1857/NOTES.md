@@ -35,3 +35,24 @@ Measure and notes only. no_push. Rule: RULE-fl.txt (committed before any clip).
   case.json there. No sheet of its own exists: build one in sheet1789.py's form (ginger cat panels + street panels).
 - Next: write the two scripts, killscan, `ttp machines change list yyz2-d30u08`, stage $T/t1857 (job.env, scripts, in-A),
   send cell A-fl (tag afl) detached, then hand off waiting on `send.sh probe yyz2-d30u08 1857 afl`.
+
+## State at 23:52 PST 12-13 (5th compaction of run 7250)
+
+- Update of 23:45 PST taken (owner's agent message id 5688): besides cells A-fl / B-start / B-fl this task adds (1) a
+  clean time (both arms in one job, 1-minute host load and chip clock beside each row; over load 20 = "not clean"),
+  (2) still-area flicker beside the TT Console LightX2V clip of the scene on equal encodes + one 2x crop pair in motion
+  (s7 beside the twin, real speed), (3) only if s7 passes A-fl: arm `s6` (same file, strength 0.7, 6 forwards,
+  shifts 12 / 3), read by the same rule (s6 is not named in RULE-fl.txt; the rule file is not rewritten).
+  Order 5689 (Flash work to ltx-rt-mac) changes nothing here.
+- Scripts written: `mk1857.py` (patches t1831/drive1831.py into `drive1857.py`: arms tw / s7 / s6, cell by T1857_CELL,
+  last picture anchored 'last' on -fl cells, chip clock, event times `ev`, per-frame d(n)), `box1857.sh <cell> [arms]`
+  (the broker job's body on yyz2-d30u08; exit 7 = stopped on time, send again; resumable per clip).
+- The picker is tt-buddy's `/home/smarton/tt-buddy-work/tt-project/harness/bin/beanfield-pick` (read-only). 23:49 PST it
+  printed yyz2-c21u08. Box reason line: yyz2-c21u08's broker hold has ended, but the box has 52 G free on /mnt/raid
+  (floor 150 GB) and neither the reference device weights, the adapter files nor tree b5fe2096ada7, and a device-weight
+  build (503 s) does not fit a 600 s job beside the clips; yyz2-d35u02 takes no FastH3 job while the serving worker
+  runs there; yyz2-d30u08 has both arms' device weights -> every job of this task goes to yyz2-d30u08.
+- Next: stage `/mnt/raid/smarton/fasth3-d30u08/t1857` (job.env, drive1857.py, box1857.sh, in-A/), ledger entry, then
+  `ttp detach a1857 --idle-ok "waits on the yyz2-d30u08 broker" -- tt-project/harness/templates/broker-box/send.sh run
+  yyz2-d30u08 1857 afl 570 "t1857 cell A-fl tw + s7" -- bash /mnt/raid/smarton/fasth3-d30u08/t1857/box1857.sh A-fl`;
+  probe: `tt-project/harness/templates/broker-box/send.sh probe yyz2-d30u08 1857 afl`.
