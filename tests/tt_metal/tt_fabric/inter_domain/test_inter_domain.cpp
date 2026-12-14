@@ -16,6 +16,7 @@
 #include <cstring>
 #include <functional>
 #include <iterator>
+#include <limits>
 #include <map>
 #include <optional>
 #include <ranges>
@@ -61,6 +62,11 @@ using namespace tt::tt_metal;
 using namespace tt::tt_fabric::internal;
 using distributed::multihost::ContextPtr;
 using distributed::multihost::DistributedContext;
+using distributed::multihost::Rank;
+using distributed::multihost::SubcontextId;
+using distributed::multihost::Tag;
+
+enum class Lifecycle : int { Up = 100, Connected, Finished, Drained, Leaving, Disconnected };
 
 constexpr uint32_t kNumPackets = 4;  // per pair
 constexpr uint32_t kPacketSize = 1024;
@@ -149,6 +155,8 @@ template <class T>
     requires std::has_unique_object_representations_v<T> && std::is_default_constructible_v<T>
 std::vector<std::vector<T>> all_gather_by_rank(const DistributedContext& world, ttsl::Span<const T> mine) {
     const int n_ranks = *world.size();
+    TT_FATAL(
+        mine.size_bytes() <= std::numeric_limits<int>::max(), "MPI record span too large: {} bytes", mine.size_bytes());
     int my_count = static_cast<int>(mine.size());
     std::vector<int> counts(n_ranks, 0);
     world.all_gather(
@@ -450,6 +458,13 @@ protected:
     inline static ::testing::TestEventListener* abort_listener_ = nullptr;
 
     ContextPtr world_;
+    ContextPtr domain_ctx_;
+    Rank peer_leader_{0};
+    FabricConfig fabric_ = FabricConfig::DISABLED;
+    std::optional<uint8_t> routing_planes_;
+    std::chrono::seconds timeout_{0};
+    uint32_t epoch_ = 0;
+    uint32_t peer_epoch_ = 1;
     std::shared_ptr<distributed::MeshDevice> mesh_;
     uint32_t domain_ = 0;
     uint32_t peer_domain_ = 0;
@@ -488,6 +503,10 @@ protected:
         domain_ = static_cast<uint32_t>(**sub_id);
         ASSERT_LT(domain_, 2u);
         peer_domain_ = 1u - domain_;
+        domain_ctx_ = DistributedContext::get_current_world();
+        ASSERT_EQ(world_->local_to_world_rank(*sub_id, domain_ctx_->rank()), world_->rank());
+        peer_leader_ = world_->local_to_world_rank(SubcontextId{static_cast<int>(peer_domain_)}, Rank{0});
+        timeout_ = std::chrono::seconds(env_u32("TT_INTER_DOMAIN_DEADLINE_S").value_or(30));
 
         auto& rto = MetalContext::instance().rtoptions();
         saved_graph_builder_ = rto.get_fabric_graph_builder();
@@ -504,35 +523,61 @@ protected:
         const auto routing_planes = env_u32(("TT_INTER_DOMAIN_ROUTING_PLANES_" + std::to_string(domain_)).c_str());
         ASSERT_TRUE(!routing_planes || (*routing_planes >= 1 && *routing_planes <= 255))
             << "TT_INTER_DOMAIN_ROUTING_PLANES_" << domain_ << "=" << *routing_planes << ": a plane count is 1 to 255";
-        SetFabricConfig(
-            *fabric,
-            FabricReliabilityMode::STRICT_SYSTEM_HEALTH_SETUP_MODE,
-            routing_planes ? std::optional<uint8_t>(*routing_planes) : std::nullopt);
+        fabric_ = *fabric;
+        routing_planes_ = routing_planes;
+        world_->barrier();
+        open_domain();
+    }
+
+    // All ranks in this domain open one epoch together. No peer participation is required.
+    void open_domain() {
+        ASSERT_FALSE(mesh_) << "domain " << domain_ << " already open at epoch " << epoch_;
+        domain_ctx_->barrier();
+        SetFabricConfig(fabric_, FabricReliabilityMode::STRICT_SYSTEM_HEALTH_SETUP_MODE, routing_planes_);
         mesh_ = distributed::MeshDevice::create(
             distributed::MeshDeviceConfig(distributed::SystemMesh::instance().shape()));
         my_mesh_ = *mesh_->get_fabric_node_id(distributed::MeshCoordinate(0, 0)).mesh_id;
-        log_info(tt::LogTest, "world rank {}: domain {}, mesh {}", *world_->rank(), domain_, my_mesh_);
+        ++epoch_;
+        log_info(
+            tt::LogTest, "world rank {}: domain {}, mesh {}, epoch {}", *world_->rank(), domain_, my_mesh_, epoch_);
+        discover_local_chips();
+    }
+
+    // All local ranks retire the epoch after workloads and cable users have finished.
+    void close_domain() {
+        ASSERT_TRUE(mesh_) << "domain " << domain_ << " is closed at epoch " << epoch_;
+        domain_ctx_->barrier();
+        cables_.clear();
+        chips_.clear();
+        local_rx_.clear();
+        peer_rx_.clear();
+        ASSERT_TRUE(mesh_->close()) << "failed to close domain " << domain_ << " at epoch " << epoch_;
+        mesh_.reset();
+        SetFabricConfig(FabricConfig::DISABLED);
     }
 
     void TearDown() override {
         if (!active_) {
             return;
         }
-        if (mesh_ != nullptr) {
-            mesh_->close();
-            mesh_.reset();
+        if (mesh_) {
+            close_domain();
         }
-        SetFabricConfig(FabricConfig::DISABLED);
+        world_->barrier();
         auto& rto = MetalContext::instance().rtoptions();
         rto.set_fabric_graph_builder(saved_graph_builder_);
         rto.set_fabric_inter_domain(saved_inter_domain_);
         active_ = false;
     }
 
-    void run(Mode mode) {
-        discover_local_chips();
+    // Both domains rebuild the cable and receive maps before connecting the current pair of epochs.
+    void exchange_with_peer() {
         ASSERT_NO_FATAL_FAILURE(exchange_domain_ports());
         ASSERT_NO_FATAL_FAILURE(exchange_metadata_host_rx());
+    }
+
+    void run(Mode mode) {
+        exchange_with_peer();
         if (mode == Mode::Routes) {
             // the routers count packets only when built with telemetry on, which TT_METAL_FABRIC_TELEMETRY sets
             const auto& rto = MetalContext::instance().rtoptions();
@@ -547,29 +592,58 @@ protected:
         const CableFlowSnapshot idle = snapshot_idle_cables();
         const std::vector<SendSpec> sends = plan_sends(mode);
         const uint32_t rounds = env_u32("TT_INTER_DOMAIN_ROUNDS").value_or(2);
-        const auto timeout = std::chrono::seconds(env_u32("TT_INTER_DOMAIN_DEADLINE_S").value_or(30));
 
         for (uint32_t round = 0; round < rounds; ++round) {
-            clear_local_rx_buffers();
-            const ChannelTelemetryMap before =
-                (mode == Mode::Routes) ? packets_sent(*mesh_, chips_) : ChannelTelemetryMap{};
-
-            connect_peer_domain(round);
-
-            const std::vector<SentRecord> my_sent = enqueue_sends(mode, round, sends);
-            const std::set<SentRecord> expected = stop_new_requests(round, my_sent);
-
-            verify_received_sends(mode, round, expected, timeout);
-            if (mode == Mode::Routes) {
-                ASSERT_NO_FATAL_FAILURE(verify_vc2_routes(round, expected, before));
-            }
-
-            distributed::Finish(mesh_->mesh_command_queue(0));
-            world_->barrier();
-
-            ASSERT_NO_FATAL_FAILURE(wait_outstanding(round, idle, timeout));
+            serve_traffic(mode, round, idle, sends);
             disconnect_peer_domain(round);
         }
+    }
+
+    // Both domains connect, check one round and drain. The caller owns the disconnect.
+    void serve_traffic(Mode mode, uint32_t round, const CableFlowSnapshot& idle, ttsl::Span<const SendSpec> sends) {
+        clear_local_rx_buffers();
+        const ChannelTelemetryMap before =
+            (mode == Mode::Routes) ? packets_sent(*mesh_, chips_) : ChannelTelemetryMap{};
+        connect_peer_domain(round);
+        const auto my_sent = enqueue_sends(mode, round, sends);
+        const auto expected = stop_new_requests(round, my_sent);
+        ASSERT_FALSE(expected.empty()) << "no sends from domain " << peer_domain_ << " in round " << round;
+        verify_received_sends(mode, round, expected, timeout_);
+        if (mode == Mode::Routes) {
+            ASSERT_NO_FATAL_FAILURE(verify_vc2_routes(round, expected, before));
+        }
+
+        distributed::Finish(mesh_->mesh_command_queue(0));
+        announce(Lifecycle::Finished, peer_epoch_);
+        ASSERT_NO_FATAL_FAILURE(wait_outstanding(round, idle, timeout_));
+    }
+
+    // Domain 0 reopens once. Domain 1 keeps its original mesh and checks both peer epochs.
+    void run_peer_restart() {
+        auto traffic = [this](uint32_t round) {
+            exchange_with_peer();
+            serve_traffic(Mode::Sanity, round, snapshot_idle_cables(), plan_sends(Mode::Sanity));
+        };
+
+        announce(Lifecycle::Up, peer_epoch_);
+        traffic(0);
+        if (domain_ == 0) {
+            announce(Lifecycle::Leaving);
+        } else {
+            ASSERT_EQ(await(Lifecycle::Leaving), peer_epoch_);
+        }
+        disconnect_peer_domain(0);
+
+        if (domain_ == 0) {
+            close_domain();
+            open_domain();
+            announce(Lifecycle::Up);
+        } else {
+            ASSERT_EQ(await(Lifecycle::Up), peer_epoch_ + 1);
+            ++peer_epoch_;
+        }
+        traffic(1);
+        disconnect_peer_domain(1);
     }
 
     // Routing plane mismatch (scenarios 1 to 4): every routed port, live or relaying, carries streams into the peer
@@ -585,7 +659,6 @@ protected:
             GTEST_SKIP() << "needs TT_METAL_FABRIC_INTER_DOMAIN_DOWN_PLANES, TT_INTER_DOMAIN_ROUTING_PLANES_<domain> "
                             "or TT_INTER_DOMAIN_AS_FOUND=1";
         }
-        discover_local_chips();
         const int my_rank = *world_->rank();
         const auto sub_sizes = world_->subcontext_sizes();
         const auto& control_plane = MetalContext::instance().get_control_plane();
@@ -1216,20 +1289,79 @@ protected:
     }
 
 private:
+    // Collective within the domain. With a reply epoch, both leaders post sends before waiting for each other.
+    void announce(Lifecycle event, std::optional<uint32_t> reply_epoch = std::nullopt) const {
+        domain_ctx_->barrier();
+        auto epoch = epoch_;
+        distributed::multihost::RequestPtr send;
+        if (*domain_ctx_->rank() == 0) {
+            send = world_->isend(
+                ttsl::as_writable_bytes(ttsl::Span(&epoch, 1)), peer_leader_, Tag{static_cast<int>(event)});
+        }
+        if (reply_epoch) {
+            ASSERT_EQ(await(event), reply_epoch)
+                << "domain " << domain_ << " waiting for " << enchantum::to_string(event);
+        }
+        if (send) {
+            [[maybe_unused]] auto status = send->wait();
+        }
+    }
+
+    // All local ranks receive the peer epoch or a timeout. Transport errors propagate to the abort listener.
+    std::optional<uint32_t> await(Lifecycle event) const {
+        uint32_t epoch = 0;
+        auto bytes = ttsl::as_writable_bytes(ttsl::Span(&epoch, 1));
+        if (*domain_ctx_->rank() == 0) {
+            const auto deadline = std::chrono::steady_clock::now() + timeout_;
+            auto recv = world_->irecv(bytes, peer_leader_, Tag{static_cast<int>(event)});
+            while (!recv->test()) {
+                if (std::chrono::steady_clock::now() >= deadline) {
+                    if (!recv->cancel_or_complete()) {
+                        epoch = 0;
+                    }
+                    break;
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+        }
+        domain_ctx_->broadcast(bytes, Rank{0});
+        if (epoch == 0) {
+            return std::nullopt;
+        }
+        return epoch;
+    }
+
+    // Collective within each domain. Leaders swap the two spans in matching order, including empty records.
+    void exchange_bytes(ttsl::Span<std::byte> local, ttsl::Span<std::byte> peer) const {
+        if (*domain_ctx_->rank() == 0) {
+            const Tag tag{200};
+            auto send = world_->isend(local, peer_leader_, tag);
+            world_->recv(peer, peer_leader_, tag);
+            [[maybe_unused]] auto status = send->wait();
+        }
+        domain_ctx_->broadcast(peer, Rank{0});
+    }
+
+    // All ranks supply records of the same type. Each result is in domain rank order.
     template <class T>
         requires std::has_unique_object_representations_v<T> && std::is_default_constructible_v<T>
     std::pair<std::vector<T>, std::vector<T>> all_gather_by_domain(ttsl::Span<const T> mine) const {
-        const auto gathered = all_gather_by_rank<T>(*world_, mine);
-        const auto sub_sizes = world_->subcontext_sizes();
-        std::vector<T> local, peer;
-        for (int r = 0; r < static_cast<int>(gathered.size()); ++r) {
-            const uint32_t d = domain_of_rank(sub_sizes, r);
-            if (d == domain_) {
-                local.insert(local.end(), gathered[r].begin(), gathered[r].end());
-            } else if (d == peer_domain_) {
-                peer.insert(peer.end(), gathered[r].begin(), gathered[r].end());
-            }
+        std::vector<T> local;
+        for (const auto& records : all_gather_by_rank<T>(*domain_ctx_, mine)) {
+            local.insert(local.end(), records.begin(), records.end());
         }
+        uint64_t count = local.size();
+        uint64_t peer_count = 0;
+        exchange_bytes(
+            ttsl::as_writable_bytes(ttsl::Span(&count, 1)), ttsl::as_writable_bytes(ttsl::Span(&peer_count, 1)));
+        constexpr size_t max_records = std::numeric_limits<int>::max() / sizeof(T);
+        TT_FATAL(
+            count <= max_records && peer_count <= max_records,
+            "MPI record counts out of range: {}, {}",
+            count,
+            peer_count);
+        std::vector<T> peer(peer_count);
+        exchange_bytes(ttsl::as_writable_bytes(ttsl::Span(local)), ttsl::as_writable_bytes(ttsl::Span(peer)));
         return {std::move(local), std::move(peer)};
     }
 
@@ -1317,7 +1449,7 @@ private:
     }
 
     // Connects local cables in `cables_` key order (NOTIFY_PEER_HS_START, WAIT_ROUTER_HS_COMPLETE) with no collective
-    // between calls, then barriers on `world_` once all routers reach SERVICE_TRAFFIC (WAIT_DISCONNECT_REQ).
+    // between calls, then synchronizes the domains once all routers reach SERVICE_TRAFFIC (WAIT_DISCONNECT_REQ).
     void connect_peer_domain(uint32_t round) const {
         for (const auto& [_, cable] : cables_) {
             if (!cable.port) {
@@ -1339,13 +1471,13 @@ private:
             connect_inter_domain(*cable.port, domain_, cable.peer.md);
             EXPECT_EQ(get_inter_domain_state(*cable.port), InterDomainState::SERVICE_TRAFFIC);
         }
-        world_->barrier();
+        announce(Lifecycle::Connected, peer_epoch_);
         log_info(
             tt::LogTest, "domain {} mesh {} round {}: WAIT_DISCONNECT_REQ (SERVICE_TRAFFIC)", domain_, my_mesh_, round);
     }
 
     // Disconnects local cables in `cables_` key order (DISCONNECT_ROUTERS) with no collective between calls, then
-    // barriers on `world_`.
+    // synchronizes the domains.
     void disconnect_peer_domain(uint32_t round) const {
         log_info(tt::LogTest, "domain {} mesh {} round {}: DISCONNECT_ROUTERS", domain_, my_mesh_, round);
         for (const auto& [_, cable] : cables_) {
@@ -1354,7 +1486,7 @@ private:
                 EXPECT_EQ(get_inter_domain_state(*cable.port), InterDomainState::DRAIN);
             }
         }
-        world_->barrier();
+        announce(Lifecycle::Disconnected, peer_epoch_);
     }
 
     // Exchanges the round's SentRecords across `world_` once local sends are enqueued (STOP_NEW_REQUESTS).
@@ -1412,7 +1544,7 @@ private:
     }
 
     // Polls each local cable router until its flow-control stream registers match `idle` within `timeout`
-    // (WAIT_OUTSTANDING), then barriers on `world_`.
+    // (WAIT_OUTSTANDING), then synchronizes the domains.
     void wait_outstanding(uint32_t round, const CableFlowSnapshot& idle, std::chrono::seconds timeout) const {
         log_info(tt::LogTest, "domain {} mesh {} round {}: WAIT_OUTSTANDING", domain_, my_mesh_, round);
         const auto deadline = std::chrono::steady_clock::now() + timeout;
@@ -1428,7 +1560,7 @@ private:
                 std::this_thread::sleep_for(std::chrono::milliseconds(1));
             }
         }
-        world_->barrier();
+        announce(Lifecycle::Drained, peer_epoch_);
     }
 
     void clear_local_rx_buffers() const {
@@ -1740,6 +1872,8 @@ private:
 };
 
 TEST_F(InterDomain, Sanity) { run(Mode::Sanity); }
+
+TEST_F(InterDomain, PeerRestart) { run_peer_restart(); }
 
 TEST_F(InterDomain, AllPairs) { run(Mode::AllPairs); }
 

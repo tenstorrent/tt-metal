@@ -50,6 +50,7 @@ knobs below is set.
 | Case | What it checks |
 | --- | --- |
 | `Sanity` | Every chip sends to every peer-domain chip, one program at a time; every payload arrives intact. |
+| `PeerRestart` | Two Sanity rounds with a graceful disconnect between them. Domain 0 closes and reopens its mesh while domain 1 stays open. The domains exchange fresh port and receive metadata before reconnecting. |
 | `AllPairs` | The same sends, launched together in waves. |
 | `AllAtOnce` | Every cable's exit chip sends to every peer chip at once; also reads router telemetry and checks that each intra-domain link forwarded exactly the packets VC2's Y-then-X routing predicts. |
 | `RelayingPlanes` | Routing plane mismatch: every routed port, live or relaying into a live one, carries streams into the peer domain intact; with bandwidth telemetry, a last round of single probes checks which plane each lands on. |
@@ -62,8 +63,8 @@ knobs below is set.
 | `OUT` | `mktemp -d` | Log directory. |
 | `TIMEOUT` | `600` | `tt-run --job-timeout`, seconds. `tt-triage` runs 30 s before it. |
 | `TT_INTER_DOMAIN_FABRIC` | `FABRIC_2D` | `FabricConfig` name, e.g. a torus config. |
-| `TT_INTER_DOMAIN_ROUNDS` | `2` | Connect / send / verify / disconnect rounds per case. |
-| `TT_INTER_DOMAIN_DEADLINE_S` | `30` | Per-round wait for received data and idle routers. |
+| `TT_INTER_DOMAIN_ROUNDS` | `2` | Connect / send / verify / disconnect rounds per case. `PeerRestart` always runs two rounds. |
+| `TT_INTER_DOMAIN_DEADLINE_S` | `30` | Seconds per wait for received data, idle routers or a peer lifecycle event, including the wait for a mesh to reopen. |
 | `INTER_DOMAIN` | `1` | Value of `TT_METAL_FABRIC_INTER_DOMAIN`. |
 | `TCP_INTERFACE` | `lo` without `--hosts`, else unset | Passed to `tt-run --tcp-interface`. |
 | `TT_METAL_CACHE` | `~/.cache/tt-metal-cache` | JIT cache root; each world rank builds in `<root>/r<rank>`, reused across runs. Two runs at once on one host need different roots, and with `--hosts` the root must be at the same path on every host. |
@@ -127,6 +128,9 @@ A run passes only if all of these hold:
 3. Each round logs `domain <d> mesh <m> round <r>: checked <n> sends` with `n > 0` on every rank.
 4. For `AllAtOnce` on a domain of more than one chip, each round logs `... <n> links match VC2's routes ...` with
    `n > 0`.
+5. For `TEST=PeerRestart`, each domain 0 rank logs mesh epochs 1 and 2. Domain 1 stays at epoch 1. Both domains
+   check traffic in rounds 0 and 1. Check for `no disconnect from the peer, forcing` in the rank logs. That warning
+   means a disconnect timed out even if the routers reached `DRAIN` and the test passed.
 
 On failure the script prints the failing ranks (`failed rank <r>: domain .. mesh .. (host rank .., devices ..)`),
 untagged `tt-run` output, and both domain logs. Files in `<OUT>`:
