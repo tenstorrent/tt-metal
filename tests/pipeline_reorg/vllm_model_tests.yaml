@@ -834,3 +834,23 @@
   owner_id: U088413NP0Q # Ashai Reddy
   team: models
   budget_type: vllm
+
+- name: "Qwen3-VL-32B-Instruct synchronous wide sampling"
+  model: Qwen/Qwen3-VL-32B-Instruct
+  server-timeout: 28
+  benchmark-timeout: 10
+  mesh-device: T3K
+  arch: arch-wormhole_b0
+  tt-config: '{"fabric_config": "FABRIC_1D", "trace_region_size": 90000000, "sample_on_device_mode": "decode_only"}'
+  structured-output: true
+  multimodal: true
+  server-default-top-k: 65
+  sampling-probe: wide
+  additional-server-args: "--max_model_len 2048 --no-async-scheduling"
+  skus:
+    wh_llmbox:
+      timeout: 60
+      tier: 3
+  owner_id: U08H31YMN4Q
+  team: models
+  budget_type: vllm

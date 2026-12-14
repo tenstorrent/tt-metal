@@ -131,6 +131,9 @@ class Generator(WarmupForwardMixin):
         reload_page_table: bool,
         reload_sampling_params: bool,
         reset_sampling_state: bool,
+        prompt_tokens=None,
+        output_tokens=None,
+        skip_trace_precompile=False,
     ):
         return self._ttt_generator.decode_forward(
             tokens=tokens,
@@ -145,6 +148,9 @@ class Generator(WarmupForwardMixin):
             reload_page_table=reload_page_table,
             reload_sampling_params=reload_sampling_params,
             reset_sampling_state=reset_sampling_state,
+            prompt_tokens=prompt_tokens,
+            output_tokens=output_tokens,
+            skip_trace_precompile=skip_trace_precompile,
         )
 
     def prefill_forward_single_user_text(
