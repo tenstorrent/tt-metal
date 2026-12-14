@@ -150,17 +150,24 @@ class _Session:
         self.grid: tuple[int, int] = (1, 1)
 
 
-def _align_mxfp4_input_a(input_a, weight):
-    """On Quasar, MXFP4 matmuls use the 2x-packed SrcB path which requires both operands in MXFP4."""
+def _align_mxfp4_input_a(input_a, weight, kwargs):
+    """On Quasar, MXFP4 matmuls use the 2x-packed SrcB path which requires both operands in MXFP4.
+
+    When casting ``input_a`` to MXFP4, preserve its original dtype as the output ``dtype`` unless
+    the caller already specified ``dtype`` or ``optional_output_tensor`` so outputs are not
+    silently quantized to FP4.
+    """
     mxfp4 = getattr(ttnn, "mxfp4", None)
     if mxfp4 is not None and weight.dtype == mxfp4 and input_a.dtype != mxfp4:
+        if kwargs.get("dtype") is None and kwargs.get("optional_output_tensor") is None:
+            kwargs["dtype"] = input_a.dtype
         return ttnn.typecast(input_a, mxfp4), True
     return input_a, False
 
 
 def sparse_matmul(input_a, input_b, **kwargs):
     """``ttnn.sparse_matmul``, or the same call over prefetcher pipes when the flag is set."""
-    input_a, cast_a = _align_mxfp4_input_a(input_a, input_b)
+    input_a, cast_a = _align_mxfp4_input_a(input_a, input_b, kwargs)
     try:
         if not sparse_matmul_prefetch_enabled():
             return ttnn.sparse_matmul(input_a, input_b, **kwargs)
@@ -314,7 +321,7 @@ def _dram_mask(mask):
 
 def experimental_matmul(input_a, input_b, **kwargs):
     """``ttnn.matmul``, or ``ttnn.experimental.quasar.matmul`` with no program config over pipes."""
-    input_a, cast_a = _align_mxfp4_input_a(input_a, input_b)
+    input_a, cast_a = _align_mxfp4_input_a(input_a, input_b, kwargs)
     try:
         if not experimental_matmul_prefetch_enabled():
             return ttnn.matmul(input_a, input_b, **kwargs)
@@ -329,7 +336,7 @@ def experimental_matmul(input_a, input_b, **kwargs):
 
 def experimental_linear(input_a, input_b, **kwargs):
     """``ttnn.linear``, or ``ttnn.experimental.quasar.linear`` with no program config over pipes."""
-    input_a, cast_a = _align_mxfp4_input_a(input_a, input_b)
+    input_a, cast_a = _align_mxfp4_input_a(input_a, input_b, kwargs)
     try:
         if not experimental_matmul_prefetch_enabled():
             return ttnn.linear(input_a, input_b, **kwargs)

@@ -373,3 +373,144 @@ def test_mxfp4_sparse_matmul_experts(
             )
         else:
             assert torch.count_nonzero(got[e]) == 0, f"masked expert {e} was not zero"
+
+
+@pytest.mark.skipif(not is_quasar(), reason="Mainline Metal 2.0 MX matmul test requires Quasar")
+@G.with_default_mesh()
+@pytest.mark.parametrize("factory_kind", ["1d_mcast_in1", "2d"])
+def test_mainline_matmul_mxfp4_metal2_factories(ttnn_mesh_device, factory_kind):
+    """Exercise mainline ttnn.matmul 1D mcast-in1 and 2D factories with MXFP4 inputs, MXFP8 output,
+    packer_l1_acc=False, and multiple K blocks (unpadded Quasar MX L1 stride + Float16_b partials)."""
+    _require_quasar_mx(ttnn_mesh_device)
+    grid = get_compute_grid_size(ttnn_mesh_device)
+    if grid.x < 2:
+        pytest.skip(f"needs at least 2 cores in x; grid is {grid.x}x{grid.y}")
+
+    torch.manual_seed(19)
+    M, K, N = 64, 128, 64  # K=128 with in0_block_w=2 -> 2 K blocks (forces cross-block partials reload)
+    pt_a = torch.randn(1, 1, M, K) * 0.5
+    pt_b = torch.randn(1, 1, K, N) * 0.2
+    qa = _mx_round_trip(pt_a, ttnn.mxfp4)[0, 0]
+    qb = _mx_round_trip(pt_b, ttnn.mxfp4)[0, 0]
+    expected = _mx_round_trip(qa @ qb, ttnn.mxfp8_e4m3)
+
+    tt_a = _to_device(ttnn_mesh_device, pt_a, ttnn.mxfp4)
+    tt_b = _to_device(ttnn_mesh_device, pt_b, ttnn.mxfp4)
+    compute_cfg = ttnn.init_device_compute_kernel_config(
+        ttnn_mesh_device.arch(),
+        math_fidelity=ttnn.MathFidelity.LoFi,
+        math_approx_mode=False,
+        fp32_dest_acc_en=False,
+        packer_l1_acc=False,
+    )
+
+    if factory_kind == "1d_mcast_in1":
+        program_config = ttnn.MatmulMultiCoreReuseMultiCast1DProgramConfig(
+            compute_with_storage_grid_size=ttnn.CoreCoord(2, 1),
+            in0_block_w=2,
+            out_subblock_h=1,
+            out_subblock_w=1,
+            out_block_h=1,
+            out_block_w=2,
+            per_core_M=1,
+            per_core_N=2,
+            fuse_batch=False,
+            fused_activation=None,
+            mcast_in0=False,
+        )
+    else:
+        program_config = ttnn.MatmulMultiCoreReuseMultiCastProgramConfig(
+            compute_with_storage_grid_size=ttnn.CoreCoord(2, 1),
+            in0_block_w=2,
+            out_subblock_h=1,
+            out_subblock_w=1,
+            out_block_h=2,
+            out_block_w=1,
+            per_core_M=2,
+            per_core_N=1,
+            transpose_mcast=False,
+            fused_activation=None,
+        )
+
+    tt_out = ttnn.matmul(
+        tt_a,
+        tt_b,
+        program_config=program_config,
+        memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        dtype=ttnn.mxfp8_e4m3,
+        compute_kernel_config=compute_cfg,
+    )
+    got = ttnn.to_torch(tt_out).float().reshape(M, N)
+    _check_mx_output(got, expected, f"mainline_matmul_{factory_kind}_mxfp4_out_mxfp8", pcc_threshold=_PCC_THRESHOLD)
+
+
+@pytest.mark.skipif(not is_quasar(), reason="Sparse matmul MX-output partials test requires Quasar")
+@G.with_default_mesh()
+def test_mxfp4_sparse_matmul_mx_output_partials(ttnn_mesh_device):
+    """Exercise sparse_matmul with MXFP4 inputs, MXFP8 output, packer_l1_acc=False, and 2 K blocks."""
+    _require_quasar_mx(ttnn_mesh_device)
+    grid = get_compute_grid_size(ttnn_mesh_device)
+    nodes = min(2, int(grid.x))
+
+    torch.manual_seed(23)
+    E, M, K, N = 4, 32, 128, 64  # K=128 with in0_block_w=2 -> 2 K blocks
+    active = (0, 2)
+    pt_a = torch.randn(1, 1, M, K) * 0.5
+    pt_b = torch.randn(1, E, K, N) * 0.2
+    qa = _mx_round_trip(pt_a, ttnn.mxfp4)[0, 0]
+    qb = _mx_round_trip(pt_b, ttnn.mxfp4)
+
+    mask = torch.zeros(1, 1, 1, E)
+    mask[..., list(active)] = 1.0
+    tt_sparsity = ttnn.from_torch(
+        mask,
+        device=ttnn_mesh_device,
+        dtype=ttnn.bfloat16,
+        layout=ttnn.ROW_MAJOR_LAYOUT,
+        memory_config=ttnn.DRAM_MEMORY_CONFIG,
+    )
+    tt_a = _to_device(ttnn_mesh_device, pt_a, ttnn.mxfp4)
+    tt_b = _to_device(ttnn_mesh_device, pt_b, ttnn.mxfp4)
+    per_core_n = (N // 32) // nodes
+    program_config = ttnn.MatmulMultiCoreReuseMultiCast1DProgramConfig(
+        compute_with_storage_grid_size=ttnn.CoreCoord(nodes, 1),
+        in0_block_w=2,
+        out_subblock_h=1,
+        out_subblock_w=1,
+        out_block_h=1,
+        out_block_w=per_core_n,
+        per_core_M=1,
+        per_core_N=per_core_n,
+        fuse_batch=False,
+        fused_activation=None,
+        mcast_in0=True,
+    )
+    compute_cfg = ttnn.init_device_compute_kernel_config(
+        ttnn_mesh_device.arch(),
+        math_fidelity=ttnn.MathFidelity.LoFi,
+        math_approx_mode=False,
+        fp32_dest_acc_en=False,
+        packer_l1_acc=False,
+    )
+    tt_out = ttnn.sparse_matmul(
+        tt_a,
+        tt_b,
+        sparsity=tt_sparsity,
+        nnz=None,
+        program_config=program_config,
+        memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        dtype=ttnn.mxfp8_e4m3,
+        compute_kernel_config=compute_cfg,
+    )
+    got = ttnn.to_torch(tt_out).float().reshape(E, M, N)
+    for e in range(E):
+        if e in active:
+            expected = _mx_round_trip(qa @ qb[0, e], ttnn.mxfp8_e4m3)
+            _check_mx_output(
+                got[e],
+                expected,
+                f"sparse_mxfp4_out_mxfp8 e={e} [{M}x{K}]x[{K}x{N}]",
+                pcc_threshold=_PCC_THRESHOLD,
+            )
+        else:
+            assert torch.count_nonzero(got[e]) == 0, f"masked expert {e} was not zero"

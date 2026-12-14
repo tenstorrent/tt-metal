@@ -383,3 +383,40 @@ def test_tp8_mx_expert_intermediate_padding_preserves_swiglu():
         u_pad = x @ up_p[0, 0, :, r * p_i : (r + 1) * p_i] + up_bp[0, 0, r * p_i : (r + 1) * p_i]
         got = (g_pad * torch.sigmoid(1.702 * g_pad) * (u_pad + 1.0)) @ down_p[0, 0, r * p_i : (r + 1) * p_i, :]
         assert torch.allclose(got, ref, atol=1e-5, rtol=1e-5)
+
+
+def test_align_mxfp4_input_preserves_output_dtype(monkeypatch):
+    """Casting BF16 input_a to MXFP4 preserves BF16 output dtype unless caller overrides it."""
+    mxfp4 = getattr(ttnn, "mxfp4", None)
+    if mxfp4 is None:
+        pytest.skip("ttnn.mxfp4 not available in this build")
+
+    cast_calls = []
+
+    def _fake_typecast(tensor, dtype):
+        cast_calls.append((tensor.dtype, dtype))
+        return SimpleNamespace(dtype=dtype)
+
+    monkeypatch.setattr(ttnn, "typecast", _fake_typecast)
+
+    bf16_a = SimpleNamespace(dtype=ttnn.bfloat16)
+    mx_w = SimpleNamespace(dtype=mxfp4)
+
+    # No explicit output dtype: original BF16 dtype is preserved.
+    kwargs = {}
+    aligned_a, cast_a = prefetch._align_mxfp4_input_a(bf16_a, mx_w, kwargs)
+    assert cast_a is True
+    assert aligned_a.dtype == mxfp4
+    assert kwargs["dtype"] == ttnn.bfloat16
+
+    # Explicit dtype override is honored.
+    explicit_kwargs = {"dtype": mxfp4}
+    _, cast_a = prefetch._align_mxfp4_input_a(bf16_a, mx_w, explicit_kwargs)
+    assert cast_a is True
+    assert explicit_kwargs["dtype"] == mxfp4
+
+    # Explicit optional_output_tensor is left untouched (dtype not injected).
+    opt_out_kwargs = {"optional_output_tensor": object()}
+    _, cast_a = prefetch._align_mxfp4_input_a(bf16_a, mx_w, opt_out_kwargs)
+    assert cast_a is True
+    assert "dtype" not in opt_out_kwargs
