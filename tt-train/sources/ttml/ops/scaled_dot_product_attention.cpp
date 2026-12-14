@@ -257,7 +257,7 @@ autograd::TensorPtr scaled_dot_product_attention(
     const std::optional<autograd::TensorPtr>& gate) {
     validate_qkv_shapes(query, key, value);
 
-    // Kernels support (1, 1, S, S) mask shape - same mask for all batches/heads
+    // Kernels take a (1, 1, Sq, Sk) mask - the same mask for all batches/heads
     std::optional<ttnn::Tensor> mask_tensor = std::nullopt;
     ttml::metal::AttentionMaskType mask_type = ttml::metal::AttentionMaskType::Causal;
     if (mask.has_value() && mask.value()) {
