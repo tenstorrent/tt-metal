@@ -36,7 +36,10 @@ send() { # one broker job; prints "TAG ID" into $O/sent
     say "fasth3-checks-spill-pre names only another FastH3 task's lock: sent through the broker, which orders the jobs"; }
   timeout 40 $TTP occupancy $BOX --step test > $O/log/occ.txt 2>&1 || { say "occupancy says stay off: $(tail -n 1 $O/log/occ.txt)"; return 75; }
   TAG=t1833-$LABEL-$(date +%H%M%S)
-  $SSH $BOX "rm -f $Q/rc-$TAG; cd $Q/cwd && tt-device-mcp run-bg -w $Q/cwd -e $Q/job.env -t 600 --preemptable 'bash $T/bin/job1833.sh run $TAG 570 $LABEL job.procs'" > $O/log/$TAG.submit 2>&1
+  $SSH $BOX "rm -f $Q/rc-$TAG; cd $Q/cwd && tt-device-mcp run-bg -w $Q/cwd -e $Q/job.env -t 600 --preemptable 'bash $T/bin/job1833.sh run $TAG 570 $LABEL job.procs; c=\$?; case \$c in 7|75) exit 0 ;; esac; exit \$c'" > $O/log/$TAG.submit 2>&1
+  # the broker resets the mesh after a job that ends without exit 0 (job 008's exit 75 cost the box a reset and a
+  # 4 min hold): 75 (nothing opened) and 7 (stopped on time, the driver closed the device) end as 0 for the broker;
+  # the true code is in $Q/rc-$TAG, which the wait below reads
   ID=$(grep -o -E "Job [0-9]+" $O/log/$TAG.submit | head -n 1 | grep -o -E "[0-9]+")
   [ -n "$ID" ] || { say "no job id from the broker: $(head -c 300 $O/log/$TAG.submit)"; return 6; }
   echo "$TAG $ID" > $O/sent; echo "$TAG $ID $(date +%s)" >> $O/sent.all

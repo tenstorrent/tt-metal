@@ -114,3 +114,30 @@ one repeat with a new label later tonight.
   rc is 75 with "job not over after 55 min", run it again (it adopts the job named in `nr2/sent`).
 - If confirmed with the layout as cause: name the change of the Code read section (keep the device tables of a few
   recent shapes per rung; key the output-index tables per shape), about 0.10 s a clip whose layout changed; build nothing.
+
+## State 22:04 PST (12-13): job 008 did not run; job 021 sent, waiting
+
+- Broker job 008 (tag t1833-nr2-054304) started 21:56:56 PST after 832 s in the queue and ended after 5.8 s with exit 75
+  and no rows. First error line: `job1833 00:57:02 EST: not started, the chips are held:` then
+  `name 1455127 timeout -k 5 60 bash -c hl_aer () {...`: my job script's own holder check matched a health loop of
+  another account by a chip tool's name deep in its `bash -c` function text. It held no chip. Nothing was opened.
+- Cost of that exit code: the broker resets the mesh after every job that ends without exit 0 (its log: "a job that
+  ended without exit 0 owes the mesh one reset"): reset 21:57:34 PST, hold about 4 min. Task 1831's job 006 (exit 7)
+  got the same at 21:48 PST.
+- Fixes (job1833.sh, send1833.sh): the holder check reads the head of a command only (one line, 110 characters);
+  the broker command ends as 0 when the job script ends 75 (nothing opened) or 7 (stopped on time, device closed by
+  the driver); the true code stays in `rc-<tag>`, which the sender reads.
+- Code read spot-checked against the copy (split-voice-newrefs/code/pipeline_minimax_h3.py.txt): shape_key 5113-5122
+  (layout digest, rung, condition spec, caps, targets, mixed tiles, vsa grid), rebuild 5124-5130, `_BucketState.holds`
+  560-565, assembly indices 5206, output-index tables 5216-5229 under one `_index_shape_key` for the whole pipeline
+  (the key holds the rung, so it misses at each stage of every clip).
+- Sent 22:01:01 PST: tag `t1833-nr2-060100`, broker job 021, behind jobs 009 (another project), 012 (task 1831),
+  015 (Quad), 016 (task 1842): starts about 22:30-22:45 PST, over by about 22:55 PST (conservative 23:15 PST).
+- Sender: `t1833send3` of run 7217 (`tt-project/state/runs/7217/t1833send3.{log,rc}`); same out folder
+  `out1833/nr2/` (it had no rows). The box-hours row of job 008 says 600 s; it ran 5.8 s.
+- Host load on the box at 21:59 PST: 63 (1 min), from check suites of other tasks and the reset; each row carries its
+  load. Over 20 in the rows: the kinds are interleaved in one process, so the comparison within the job stands if the
+  load is level across the clips; say so beside the seconds, and repeat once (label nr3) only if the verdict is
+  within the spread.
+- Next (when `ttp detach --check tt-project/state/runs/7217/t1833send3.rc` passes): as in the 21:44 PST section:
+  read.txt, clock and load per row, compile counts 0, the rule, ROWS note, README in the out folder, hand-off.

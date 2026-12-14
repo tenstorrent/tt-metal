@@ -54,7 +54,9 @@ holders() {  # read only: a process with a chip open (same account: by open file
   local d p c
   for d in /proc/[0-9]*; do
     p=${d#/proc/}; [ "$p" != $$ ] || continue
-    c=$( { tr '\0' ' ' < $d/cmdline; } 2> /dev/null | cut -c1-110)
+    # one line, its first 110 characters: a tool is named by the head of its command, never by text deep in a
+    # `bash -c` body (job 008 was refused for a health loop whose function text names a chip tool)
+    c=$( { tr '\0\n' '  ' < $d/cmdline; } 2> /dev/null | cut -c1-110)
     [ -n "$c" ] || continue
     if [ -r $d/fd ]; then
       ls -l $d/fd 2> /dev/null | grep -q /dev/tenstorrent && echo "open $p $c"
