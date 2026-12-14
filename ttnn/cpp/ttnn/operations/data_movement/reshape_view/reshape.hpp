@@ -13,7 +13,9 @@ enum class TileReshapeMapMode {
     RECREATE,
     // This mode behaves like CACHE, except that a tiled reshape that keeps the
     // last dim runs the row factory (see reshape_view_tiled_keeps_last_dim),
-    // whose kernels take the shapes at runtime.
+    // whose kernels take the shapes at runtime. For an interleaved tensor, one
+    // program then serves every shape with the same last dim; recomputing the
+    // per-core args costs more host time per call.
     RUNTIME_ROWS,
 };
 
