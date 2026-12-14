@@ -807,11 +807,13 @@ ttnn::device_operation::ProgramArtifacts UnaryDeviceOperation::ProgramFactory::c
     // UnpackToDest also requires fp32_dest_acc_en since the validator rejects UnpackToDest into a
     // 16-bit Dest. ttnn::unary already implies one from the other. A caller that breaks that gets
     // legacy's silent UnpackToSrc instead of a TT_FATAL.
+    // On Quasar an Int32 input must also unpack to Dest: SrcA cannot carry a 32-bit integer.
     ComputeHardwareConfig::ComputeUnpackModes unpack_modes;
     auto set_unpack_mode = [&](const DFBSpecName& dfb, DataFormat df) {
         const bool bitcast_to_float32 = ops_chain[0].type() == unary::UnaryOpType::BITCAST && df == DataFormat::Float32;
+        const bool quasar_int32 = arch == tt::ARCH::QUASAR && df == DataFormat::Int32;
         if (operation_attributes.fp32_dest_acc_en &&
-            (operation_attributes.preserve_fp32_precision || bitcast_to_float32)) {
+            (operation_attributes.preserve_fp32_precision || bitcast_to_float32 || quasar_int32)) {
             unpack_modes.emplace(dfb, UnpackMode::UnpackToDest);
         } else if (operation_attributes.fp32_dest_acc_en && df == DataFormat::Float32) {
             unpack_modes.emplace(dfb, UnpackMode::UnpackToSrc);
