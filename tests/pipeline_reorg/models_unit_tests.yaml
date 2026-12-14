@@ -1827,7 +1827,7 @@
     bh_quietbox_2:
       timeout: 60
       tier: 1
-  owner_id: U0ATR08RCQ0 # James Lee
+  owner_id: ""
   team: models
   budget_type: unit
 
@@ -1976,7 +1976,7 @@
     bh_sc1:
       timeout: 110
       tier: 1
-  owner_id: U0ATR08RCQ0 # James Lee
+  owner_id: ""
   team: models
   budget_type: unit
 
@@ -2055,7 +2055,7 @@
     bh_sc4:
       timeout: 40
       tier: 1
-  owner_id: U0ATR08RCQ0 # James Lee
+  owner_id: ""
   team: models
   budget_type: unit
 

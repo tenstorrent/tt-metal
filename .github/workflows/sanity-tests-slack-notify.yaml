@@ -239,14 +239,6 @@ jobs:
             core.setOutput('entries', JSON.stringify(entries));
             core.setOutput('logins_json', JSON.stringify(logins));
 
-      - name: Resolve Slack mentions for culprits
-        id: mentions
-        if: steps.culprits.outputs.should_notify == 'true'
-        uses: ./.github/actions/resolve-slack-mentions
-        with:
-          github-logins: ${{ steps.culprits.outputs.logins_json }}
-          slack-bot-token: ${{ secrets.CODEOWNERS_PING_BOT }}
-          github-token: ${{ github.token }}
 
       - name: Compose and send Slack message
         id: send

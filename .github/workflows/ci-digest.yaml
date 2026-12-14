@@ -97,13 +97,3 @@ jobs:
           job_name: "digest · ${{ matrix.name }}"
 
       # #summary-<job_id> deep-links to this job's step summary on the run page.
-      - name: Notify Slack
-        if: steps.notify.outputs.go == 'true'
-        uses: slackapi/slack-github-action@45a88b9581bfab2566dc881e2cd66d334e621e2c # v3.0.3
-        with:
-          method: chat.postMessage
-          token: ${{ secrets.SLACK_BOT_TOKEN }}
-          errors: true  # fail the step on a Slack API error (default false swallows it)
-          payload: |
-            channel: "${{ matrix.slack_channel }}"
-            text: "🗞️ ${{ matrix.name }} digest: <${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}/attempts/${{ github.run_attempt }}#summary-${{ steps.jobid.outputs.job_id }}|open summary> ${{ steps.digest.outputs.all_green == 'true' && ':git-approved:' || ':git-check-failed:' }}"

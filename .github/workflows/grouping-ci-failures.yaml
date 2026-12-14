@@ -102,16 +102,6 @@ jobs:
           run-id: ${{ steps.prev-state.outputs.run_id }}
           github-token: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Run grouping ci failures
-        uses: tenstorrent/tt-auto-triage/.github/actions/slack_output_analysis@main
-        with:
-          github_token: ${{ secrets.GITHUB_TOKEN }}
-          slack_token: ${{ secrets.SLACK_BOT_TOKEN }}
-          channel_id: ${{ secrets.FULL_CI_TRIAGE_CHANNEL }}
-          start_date: ${{ inputs.start_date || steps['calc-date'].outputs.start_date }}
-          end_date: ${{ inputs.end_date || '' }}
-          state_path: ${{ github.workspace }}/grouping-state
-          workflow_file: '.github/workflows/grouping-ci-failures.yaml'
 
       - name: Upload grouping state
         if: ${{ success() }}
