@@ -51,3 +51,12 @@ Job 4 ErosMax stream recipe (t1856 kit), Job 5 spare.
 Next step: write drive1893.py whole, plan JSONs, job1893.sh (job1842.sh's run line, no flock, heartbeat, quiet gate/mark), read1893.py;
 py_compile; tp-commit; stage $T/t1893 on yyz2-d30u08 (+ ledger entry); send Job 1 quiet through send.sh under ttp detach.
 Obligation o933: `ttp obligation progress o933 "<evidence>"` at each job; receipt when table + kit + note exist.
+
+## State 07:16 PST (6th compaction)
+- Written: harness `templates/broker-box/stage_marks.py` (the marks as a kit module: install(pm, pipeline, mesh), clip_start(sync), clip_end()); not committed yet (harness repo, add by name).
+- drive1893.py on disk is still the copy of drive1842.py: rewrite whole, importing stage_marks from beside itself.
+- Design: plan JSON (sets + clips with kind/tag/set/seed/sync/export); each fresh job run 3 times (fresh, repeat, repeat2: prompt cache reuses from run 3, keyframe cache from run 2); warm_timed (sync off) vs warm_sync (sync on) prices the syncs; fresh_nosync on other new inputs = true unsynced fresh total.
+- Quiet: driver calls `bash $QUIET_SH gate` after the load and `mark start` / `mark end` around each non-warm clip (QUIET_SH, QUIET_DIR, QUIET_TAG passed through env -i).
+- Box script box/r1893.sh = t1868 r2.sh frame + job1842.sh run line (no flock, no holders check), folder $T/t1893.
+- Reader: kit `templates/broker-box/fresh_rows.py` prints per kind the fresh row beside the warm row, gap to 8.0 s, stage split.
+- Next: write drive1893.py, plan-j1.json, plan-j2.json, box/r1893.sh, fresh_rows.py; py_compile; commit; stage on the box (+ ledger entry); send Job 1 quiet under ttp detach.
