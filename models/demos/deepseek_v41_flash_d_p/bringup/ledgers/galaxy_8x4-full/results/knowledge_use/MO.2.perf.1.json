@@ -1,0 +1,129 @@
+{
+ "used": [
+  {
+   "id": "DS41-559",
+   "how": "mechanical-copied the base (0ca592301f0) and main (05a10441d31) with the namespace un-nesting + clang-format 19.1.4 and checked base vs fork = deltas only (649 lines) before git merge-file",
+   "traced": null,
+   "cited": true
+  },
+  {
+   "id": "DS41-420",
+   "how": "after the clean merges checked every fork delta still sits on the path that runs (McastArgs include in shared_expert_row_dataflow.cpp, canonical sum in router_compute, column_halves in head_sizing)",
+   "traced": false,
+   "cited": false
+  },
+  {
+   "id": "DS41-430",
+   "how": "checked the weight cache stays valid with test_p17_moe_plan's packing key (pe43c82f09b5 unchanged) before any model run; no rebuild",
+   "traced": null,
+   "cited": false
+  },
+  {
+   "id": "DS41-341",
+   "how": "kept router_canonical_sum over main's router_compute text and re-ran PB.7's moved-rows regression: 0 routing rows differ",
+   "traced": true,
+   "cited": false
+  },
+  {
+   "id": "DS41-560",
+   "how": "kept the gate as given (test_served_isolation is in it) so the fork-kernel change is reached by an isolation test",
+   "traced": true,
+   "cited": false
+  },
+  {
+   "id": "DS41-550",
+   "how": "judged the 131k model wall (stall-heavy runs 86.7..121.5) by q25 / device, not the median",
+   "traced": false,
+   "cited": true
+  },
+  {
+   "id": "DS41-552",
+   "how": "q25 as the wall to judge (87.2 vs 87.8 off)",
+   "traced": null,
+   "cited": true
+  },
+  {
+   "id": "DS41-558",
+   "how": "left x_min_piece_bytes as a no-op option; the sync did not touch the flat x path",
+   "traced": null,
+   "cited": true
+  },
+  {
+   "id": "DS41-556",
+   "how": "judged the reach of the moved re-index top-k picks (L28/32/36): serving under DECODER_SKIP=decode never runs those layers (DS41-566)",
+   "traced": false,
+   "cited": true
+  },
+  {
+   "id": "K-82",
+   "how": "named as the leading candidate for inputs-identical / picks-moved after a new head kernel (DS41-566); not confirmed",
+   "traced": null,
+   "cited": true
+  }
+ ],
+ "contradicted": [],
+ "missing": [
+  "a perf note that main's moe_head deferred relay finishes (#68566) cost +9 % on the fork's columns scatter (now DS41-565)",
+  "per-call wall of a ~0.3 ms op is near its host enqueue: op probes should time with the real-time profiler (testing/profiler rt)",
+  "which program state (SFPU / packer L1-acc / DEST mode) a fused MoE head may leave for the next op on its cores, and a probe to check it: the re-index top-k moved with bit-identical inputs (DS41-566)"
+ ],
+ "overseer": [
+  {
+   "id": "OV-3",
+   "answer": "n/a",
+   "evidence": "no padding or duplicated work: a sync of main's kernels plus one plan rule (no deferral with column_halves)"
+  }
+ ],
+ "report": "Gate PASS. Output change reported (owner rule 2026-12-05): err_state_topk_idx L28/L32/L36 moved deterministically in test_chunk8192_reference; everything else bit-identical; serving does not reach those layers. NON-MODEL CHANGE: none.",
+ "cited_only": [
+  "DS41-429",
+  "DS41-565",
+  "DS41-566"
+ ],
+ "meta": {
+  "model": "deepseek_v41_flash_d_p",
+  "run": "run1",
+  "task": "MO.2",
+  "role": "perf",
+  "attempt": 1,
+  "agent": "bringup-engineer",
+  "t": "2026-12-14T22:03:07",
+  "head": "9f41970ac5a",
+  "touched": [
+   "models/demos/deepseek_v41_flash_d_p/bringup/BREADCRUMBS.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/known_issues.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/MO.2.json",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/MO.2_report.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/knowledge_use/MO.2.perf.1.json",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/probes/MO.2.json",
+   "models/demos/deepseek_v41_flash_d_p/tests/perf/test_mo2_head_probe.py",
+   "ttnn/ttnn/bringup/INDEX.md",
+   "ttnn/ttnn/bringup/ds41/moe_block/CHANGELOG.md",
+   "ttnn/ttnn/bringup/ds41/moe_block/README.md",
+   "ttnn/ttnn/bringup/ds41/moe_block/common/args_table.cpp",
+   "ttnn/ttnn/bringup/ds41/moe_block/common/kernels/expert_activation.hpp",
+   "ttnn/ttnn/bringup/ds41/moe_block/common/moe_block_config.hpp",
+   "ttnn/ttnn/bringup/ds41/moe_block/flat_routed_expert/device/flat_routed_expert_plan.cpp",
+   "ttnn/ttnn/bringup/ds41/moe_block/flat_routed_expert/device/flat_routed_expert_plan.hpp",
+   "ttnn/ttnn/bringup/ds41/moe_block/moe_head/device/head_engine_program.cpp",
+   "ttnn/ttnn/bringup/ds41/moe_block/moe_head/device/head_gather_program.cpp",
+   "ttnn/ttnn/bringup/ds41/moe_block/moe_head/device/head_model.cpp",
+   "ttnn/ttnn/bringup/ds41/moe_block/moe_head/device/head_model.hpp",
+   "ttnn/ttnn/bringup/ds41/moe_block/moe_head/device/head_plan.cpp",
+   "ttnn/ttnn/bringup/ds41/moe_block/moe_head/device/head_plan.hpp",
+   "ttnn/ttnn/bringup/ds41/moe_block/moe_head/device/head_program.hpp",
+   "ttnn/ttnn/bringup/ds41/moe_block/moe_head/device/head_program_common.hpp",
+   "ttnn/ttnn/bringup/ds41/moe_block/moe_head/device/head_router_program.cpp",
+   "ttnn/ttnn/bringup/ds41/moe_block/moe_head/device/head_sizing.cpp",
+   "ttnn/ttnn/bringup/ds41/moe_block/moe_head/device/head_sizing.hpp",
+   "ttnn/ttnn/bringup/ds41/moe_block/moe_head/device/kernels/compute/router_compute.cpp",
+   "ttnn/ttnn/bringup/ds41/moe_block/moe_head/device/kernels/compute/shared_expert_compute.cpp",
+   "ttnn/ttnn/bringup/ds41/moe_block/moe_head/device/kernels/dataflow/fabric_port_sender.cpp",
+   "ttnn/ttnn/bringup/ds41/moe_block/moe_head/device/kernels/dataflow/shared_expert_row_dataflow.cpp",
+   "ttnn/ttnn/bringup/ds41/moe_block/moe_head/device/kernels/head_named_args.hpp",
+   "ttnn/ttnn/bringup/ds41/moe_block/moe_head/device/kernels/head_shared_words.hpp",
+   "ttnn/ttnn/bringup/ds41/moe_block/moe_head/device/kernels/router_fabric_sends.hpp",
+   "ttnn/ttnn/bringup/ds41/moe_block/moe_head/moe_head.cpp"
+  ]
+ }
+}

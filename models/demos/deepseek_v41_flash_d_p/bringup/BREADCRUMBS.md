@@ -2649,3 +2649,51 @@ in-program (L1 words and a program semaphore); no host table, no runtime arg cha
 - Gate --check: PASS, all 11 units (~70 min; the deep sweep 33 min). 305 / 306 accuracy metrics bit-identical to
   MG.2 (determinism_s differs: a duration); device -0.34 ms a chunk mean over the 16 ladder cells, walls in noise,
   0 new programs. Ladder side by side with MG.2 in results/SP.1_report.md.
+
+## MO.2 (perf, attempt 1, 2026-12-14): main's MoE head (#68566) + #66734 / #66282 parts ported into ttnn.bringup.ds41.moe_block
+
+- Expected saving a chunk (written before the first timing): device -0.4 to -1.0 ms (moe_head ~0.6-0.9 ms a MoE layer
+  x 20 layers; #68566 is -3..-7 % on GLM-5.3 / K3 heads at 6-7 KB payloads: half-sync DEST lets the packer overlap
+  the next window, deferred relay finishes free the 2nd row chunk's gate / up (DS41's 8192 head has 2 row chunks),
+  port groups of up to 8 packets at the 6208 B payload, logits in whole 6208 B packets, not 4096 B fp32 tiles);
+  host 0 (same launches, one program a mesh as before).
+- Needs no model load for the op probe and the accuracy regression (mesh-only tests: tests/perf/test_mo2_head_probe.py,
+  tests/test_moe_head_scatter_columns.py, tests/test_p17_moe_plan.py); the model cells need layers 0-20 because every
+  MoE layer runs the head (the changed op), and the gate's walls reuse that load.
+- Taken from main (git log 0ca592301f0..05a10441d31 -- .../experimental/moe_block): 09ef5b5c508 (#68566), 0b4017db0ce
+  (#66282: the fork's args_table.cpp still used the deprecated no-arg mesh_command_queue), 6b3b3383965 (#66734:
+  Softmax router score, flat planner ring fallbacks; DS41's plan unchanged). #66116 left out (as MO.1).
+- Method (DS41-559, scripts /tmp/mo2/{mech.py, fix.py, resolve.py}, not kept): mechanical copies of 0ca592301f0 (base)
+  and 05a10441d31 (theirs), #66116 reverted (patch -R) in both, fork_op.rewrite + isolate_namespaces + the
+  `tt::tt_metal(::distributed)::bringup::ds41` / `ckernel::sfpu::bringup::ds41` un-nesting + clang-format 19.1.4. Base
+  vs fork 649 lines (MO.1: 645): only deltas. git merge-file on the 24 changed files: 18 clean, 6 conflicts.
+- Decisions: (1) the head's fp32-tile payload check retired (main's logits stream splits by bytes). (2) ReduceScatterPlan
+  takes both main's defer_relay_finishes and the fork's column_halves. (3) router_canonical_sum kept: #68566 does not
+  change the router's reduction order or the arrival slot layout. (4) New delta: no deferred relay finishes with
+  column_halves (DS41-565): the columns scatter (packed chunks) measured +9 % with them, -0.8 % without.
+- Weight cache: test_p17_moe_plan packing key pe43c82f09b5 (full key 101f3992dbfe) unchanged: no rebuild.
+- Gotchas: (1) one build a side (SP.1's recipe: `git stash push -- ttnn/ttnn/bringup/ds41/moe_block`, build, probe,
+  `git stash pop`, build); the resident runner restarts itself on each build. (2) Per-call wall of moe_head (~0.3 ms)
+  is close to its host enqueue: time it with the real-time profiler (testing/profiler rt), not the wall. (3) The first
+  mech.py run left the `::bringup::ds41` nesting in 7 files though the same replace ran: re-run fix.py and diff the base
+  against the fork before merging.
+- Probe: results/probes/MO.2.json (pays): moe_head 0.286 -> 0.273 ms (rows scatter), 0.264 -> 0.262 (columns scatter),
+  bit-identical; model 4x2k steady device 79.26 -> 79.08 (131k), 96.01 -> 95.68 (1M), walls within noise.
+- Core map (rule 18): unchanged (head 88 / 110 matmul cores; routed 80).
+- Per-chunk values (rule 20): none touched; port group, logits packet bytes and deferred flags are plan / compile-time
+  values fixed at open.
+- No switch: a C++ sync; the off side is the committed code (as MO.1).
+- Re-run: op probe `python -m models.demos.common.bringup.resident submit --spec $BRINGUP_SPEC --cmd "MO2_ITERS=100
+  MO2_SAVE=/scratch/$USER/mo2/out/new scripts/run_safe_pytest.sh --run-all --no-precompile
+  models/demos/deepseek_v41_flash_d_p/tests/perf/test_mo2_head_probe.py"`; regression tests/test_moe_head_scatter_columns.py,
+  plan tests/test_p17_moe_plan.py (P17_PLAN_DUMP); model probe: MO.1's command with WD1_OUT=/scratch/$USER/mo2/mo2_on.json.gz;
+  gate `PYTHONPATH=$PWD python -m models.demos.common.bringup gate MO.2 --spec $BRINGUP_SPEC --check`.
+- Gate --check: PASS, all 11 units (4457 s); err_final_hidden_c8192 0.1387470026021835 / 0.13377364837023156 (= SP.1),
+  determinism 0.0, 0 builds after warm-up; ladder device -0.07 ms a cell mean vs SP.1 (noise).
+- OUTPUT CHANGE (owner rule 2026-12-05, reported, not reverted): test_chunk8192_reference's err_state_topk_idx at the
+  re-index layers L28 / L32 / L36 moved (0.13317502 -> 0.13317460, 0.13470972 -> 0.13471472, 0.12271196 ->
+  0.12271661; a re-run on the same build repeats MO.2's values: deterministic). Every other state, every err_layer and
+  the final hidden bit-identical; the moe_head op bit-identical. Not isolated (DS41-566); serving never runs those
+  layers (DS41-556). Re-run: `python -m models.demos.common.bringup.resident submit --spec $BRINGUP_SPEC --task MO.2
+  --results /scratch/$USER/mo2/rerun --cmd "BRINGUP_CHUNK=8192 scripts/run_safe_pytest.sh --run-all --no-precompile
+  models/demos/deepseek_v41_flash_d_p/tests/packed/test_chunk8192_reference.py"`.

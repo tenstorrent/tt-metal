@@ -275,3 +275,40 @@ flat expert binds inside the moe_block submodule).
   kernels/combine_names.hpp, kernels/dataflow/{combine_formats.hpp, combine_port_reader.cpp, combine_port_writer.cpp}},
   sparse_dispatch_2d/device/{sparse_dispatch_2d_plan.hpp, sparse_dispatch_2d_device_operation.cpp,
   sparse_dispatch_2d_program_factory.cpp, kernels/sparse_dispatch_2d_names.hpp, kernels/dataflow/sparse_dispatch_2d_port_writer.cpp}
+
+### Synced to main's MoE head #68566 + the #66734 / #66282 parts at 05a10441d31 (2026-12-14, deepseek_v41_flash_d_p MO.2)
+- What: main's moe_block commits after MO.1's base (0ca592301f0) up to 05a10441d31: 09ef5b5c508 (#68566, Pavle
+  Josipovic: the shared expert's half-sync DEST - kDestTiles 4 a half, wide passes of 8 output tiles accumulated in L1
+  by the packer; deferred relay finishes, ReduceScatterPlan::defer_relay_finishes; port groups by free packet headers,
+  up to 8; router logits in whole fabric payloads, 64 B aligned, the route reused across a unit's packets), 0b4017db0ce
+  (#66282: args_table writes through ttnn::core::current_mesh_command_queue), 6b3b3383965 (#66734 Mistral Large 4:
+  RouterScoreFunc::Softmax, the flat planner's 1-expert gate/up ring and 1.25 / 1-expert down ring fallbacks - they run
+  only where the old plan does not fit; DeepSeek-V4.1's plan is unchanged). #66116 still not taken (as MO.1).
+- Method (MO.1's, DS41-559): mechanical copies of main's moe_block at 0ca592301f0 (base) and 05a10441d31 (theirs),
+  #66116 reverted from both, through fork_op.rewrite + isolate_namespaces + the namespace fixes + clang-format 19.1.4;
+  the base copy equals this fork up to its deltas (649 changed lines, MO.1: 645); git merge-file per changed file: 24
+  files, 18 clean, 6 conflicted (head_gather_program.cpp, head_model.cpp, head_plan.cpp, head_sizing.{hpp,cpp},
+  router_compute.cpp).
+- Resolutions: (1) the head's fp32-tile payload check retired: main's logits stream now splits a sub-block by bytes,
+  so a payload below an fp32 tile no longer overruns the router's slot. (2) ReduceScatterPlan takes main's
+  defer_relay_finishes and the fork's column_halves (MoEBlockConfig.shared_scatter_columns), both callers pass both.
+  (3) router_compute: the fork's canonical sum (router_canonical_sum) kept over main's text (main changed only the
+  comment; its reduction order and the arrival slot layout - unit_slot x the sub-block's bytes - are unchanged, so
+  the canonical sum reads the same slots). (4) New fork delta: with column_halves (the columns scatter) the relay
+  finishes are not deferred: measured on 8x4, 8192 tokens, moe_head 0.264 ms (committed) -> 0.289 with deferral ->
+  0.262 without; the rows scatter keeps main's deferral (0.286 -> 0.273). Main's deadlock rule (only trailing finishes
+  deferred, farthest block first) is untouched where it is on.
+- Weight layout: unchanged (tests/test_p17_moe_plan.py: packing key pe43c82f09b5, full plan key 101f3992dbfe at 8192 and
+  5120): the cached .moe_blk files are reused.
+- Measured (8x4, 6208 B payload, resident runner, no model load; tests/perf/test_mo2_head_probe.py, the real-time
+  profiler, 100 calls): moe_head 8192 rows scatter 0.286 -> 0.273 ms (-4.6 %), columns scatter + canonical sum 0.264 ->
+  0.262 ms (-0.8 %); outputs and routing rows bit-identical to the committed fork, deterministic, PCC 0.99961 vs fp32.
+  tests/test_moe_head_scatter_columns.py: 0 moved rows / routing rows differ at 2048 / 8192, PCC 0.99956.
+- Core map (rule 18): unchanged: head 11 x 8 = 88 matmul cores (8192, 2 row chunks) / 11 x 10 = 110 (5120); routed 80.
+- Needed by: deepseek_v41_flash_d_p MO.2 (owner 2026-12-14: port main's MoE changes since MO.1, keeping every delta)
+- Files: common/{args_table.cpp, kernels/expert_activation.hpp, moe_block_config.hpp},
+  flat_routed_expert/device/flat_routed_expert_plan.{hpp,cpp}, moe_head/moe_head.cpp, moe_head/device/{head_engine_program.cpp,
+  head_gather_program.cpp, head_model.{hpp,cpp}, head_plan.{hpp,cpp}, head_program.hpp, head_program_common.hpp,
+  head_router_program.cpp, head_sizing.{hpp,cpp}, kernels/{head_named_args.hpp, head_shared_words.hpp, router_fabric_sends.hpp,
+  compute/router_compute.cpp, compute/shared_expert_compute.cpp, dataflow/fabric_port_sender.cpp,
+  dataflow/shared_expert_row_dataflow.cpp}}
