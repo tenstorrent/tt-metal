@@ -1,0 +1,26 @@
+BINDING 5/5, tensor digests of broker jobs 194 and 195, the last 3 cases; definition and labels as in part 4.
+
+randn204000 x[2,1,204000] a_mean[2,32,255]
+ x 8f77a2dda1141791f8b5eaff9f720395b661ba3ac5dc120daf6d838d15f5082c
+ a_mean 03a5f20826f16320aebf5349b644d577fa2337abe51b1f390280ec77bff165a0
+ a_logs aececdba1058b99e6617624bdd0131cde25d4a5d3286fa2f12916abcc31fcbd0
+ r_mean f0e842f5ff1a59100259b1d5f008ba0e019fc085e5c02a6e134289b75d02f70d
+ r_logs 593e4ea85522f4166bf169c231f910c0a05d1dd811a37be0c187eb9f44403bf5
+ rows_a c106572cffa5435b3f7a5ccb1510e2c8b8dfc1ef26608e8c7dc43fe9f09da8fa
+randn483200 x[2,1,483200] a_mean[2,32,604]
+ x 584d7b4bdfdf0101ca6686f1556ea88f81e89766e722a2087308da69bb55e2a8
+ a_mean 01ebb7053190181d46fe8b31019de7e3e1425592cfea940a35d55145c44da0db
+ a_logs e00c380840e70be2249c4fd7c78439cbe9580c429f26d49b21e2f416fab187dd
+ r_mean c761155a0b799313a1b731d829601cf6fe593100986b164a8c64daeef32eae95
+ r_logs 0584068d31891c88cd015cca7641e47e3bebc46cec74cb12201b40cc06caaa5e
+ rows_a d74068072347f712257225019d6085b44609440fa549560507fd52f55a23c8ff
+voice.wav x[2,1,204000] a_mean[2,32,255]
+ x ccf776979d07c1e2e7f013f1bdb67481bb3ec2b34c47cea7933cd579e620ac55
+ a_mean 54a4821ee0a910fc9c1e9a2e33ec9e4695c9b2f1359d0cda936544709d33eab7
+ a_logs 025afd8db9b486f412e5dadc6d6cd2942f678545d9ae9fd04189c53d19f08f48
+ r_mean 36fde780c0923862d03708286c3220c3c9c18b4ff62a7ffb9cde1be12c38a8a8
+ r_logs 04e7ab49a0c04a8c99018ad0f756c646be07fddda9761f289e797ce8b8c2b882
+ rows_a cf84d917edd117786939ec9ec1452465cd05d0115d91e671d6b0d539b27b68a1
+
+Summary of the five parts. Captured by the jobs or by records made before them: the broker command, the interpreter path and versions, the module name and tree, the native build folder, the cache path, the voice split of each job, the saved files. Never captured: the weights and config hashes, the cache content hash and its source weights, the loaded file paths and hashes of the encoder and the author module, the author module's upstream source, the driver and launcher hashes at job time, the pytest argv, the full environment, the package list, the native library hashes, tensor digests at job time.
+[Authored by AI]

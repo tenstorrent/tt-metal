@@ -355,3 +355,20 @@ Next: (1) flash1886.sh: SHARD=MINIMAX_H3_AUDIO_T_SHARD=1 for sides edge, edges; 
   and output tensor digests. One table, 'captured: <value and where>' or 'never captured', with
   `ttp note --reply 2bea81f47bbcae91` plus a `ROWS voice encode binding:` note. No render, no device job.
 - Then result.json in runs/7399 (message for the chat, no_push), `tp-commit --check`.
+
+### Binding of jobs 194 / 195: reads done, table written (run 7399, after the 3rd compaction, about 07:35 PST)
+
+- All reads done, from saved records and read-only reads of our own files on yyz2-d30u08 (no render, no
+  device job). Raw readings: `/home/smarton/fasth3/data/t1886/binding/box-readings.txt`; per-tensor digests
+  `scratch/tensor-digests-194-195.txt` (sha256 a2e6d247..., made by `scratch/binding_digests.py`).
+- The table, as five note texts: `scratch/binding-1.txt` (weights, cache), `-2` (modules, deps, build),
+  `-3` (interpreter, command, saved files), `-4` and `-5` (tensor digests, summary). Each under 4,000
+  characters, each ends with the AI tag.
+- Outcome: captured = broker command, interpreter path and versions, module name and tree, build folder,
+  cache path, the split of each job, the saved files. Never captured = weights and config hashes, cache
+  content hash and its source weights, loaded `__file__` paths and hashes (encoder, author module), the
+  author module's upstream source, driver and launcher hashes at job time, pytest argv, full environment,
+  package list, native library hashes, tensor digests at job time.
+- Exact next step: send each `scratch/binding-N.txt` with `ttp note --reply 2bea81f47bbcae91 "$(cat ...)"`
+  (read the exit code, keep the ids here), then `ttp note "ROWS voice encode binding: ..."`, then
+  `tp-commit --check` in the root and result.json in runs/7399 (`message` for the chat, `no_push`).

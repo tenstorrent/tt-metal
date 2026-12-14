@@ -1,0 +1,31 @@
+BINDING 4/5, tensor digests of broker jobs 194 (ref-par-b) and 195 (ref-par0-a): computed 12-14 from the saved par.pt files of part 3 (d1); the jobs logged none. Digest = sha256 of the tensor's raw bytes (contiguous, float32, little-endian, shape as given). x = input samples, a = device encode in the fixed shape, r = the authors' encoder on CPU, rows_a = normalized packed rows of a. Every digest below is the same in job 194 and in job 195. b (device at own length) is saved for 3 cases in job 194 and for all 7 in job 195: each saved b_mean and b_logs digest equals the a digest of its case (14 checked, 0 differ), so b is not listed. Table file on FastH3's host: tensor-digests-194-195.txt, sha256 a2e6d2471eec375b76bad0b33ae324a5cae106eab95d6eb2238d985db99bb71d.
+
+randn1 x[2,1,800] a_mean[2,32,1]
+ x 8cb0fc3598c2e7aba08c8da7462f97c39a4d7eb9c90b4d2abcaf2164966b0346
+ a_mean fd22b90eff3f2122c4a2964da677138547499cc9309a90830f14e023133209ed
+ a_logs d23914c3ac11c6ef24bcb956ddb7dfd1c649904958899399971189a30e6ecc5e
+ r_mean 6f4faaf017ff0824a56f1d5fdd44546d538c83339c3cabe2a8092fe92851f87a
+ r_logs 6dbe26f90eaf529b81d5e9c2f20267905143ceddc4690861fd2d0bf18fdb2574
+ rows_a fcac37008ec4b8efcc452090c922516b7e2277fa1b0a59f9fcefb497c3ae856e
+randn799 x[2,1,800] a_mean[2,32,1]
+ x f6fb3c6422559897a59eee5b5f56e97ced5a4fcd0f6406c17522f327cf424f6a
+ a_mean d5ce6ed26229c603003873a56d5fac02547b5161937c2da4d6e59af3f06903b5
+ a_logs 556c58522483a9b63f2bf8b02e867d3f9d703a9c4ef3823fae1a7da85299c5c0
+ r_mean ab59ce35ff5eab8744040df4e5707c2c3197fab58ce54511a650a27ae51312bb
+ r_logs 1a02ae30bc0970fa12f2663e5587b77ce552edb89c52ff1237bc01ef67a0ec8c
+ rows_a b40114cca4a36e0c89dc1187f4f15f51f6b081aa003ce221d737e011d74b740d
+randn800 x[2,1,800] a_mean[2,32,1]
+ x 406418090632bbf0c23d7c92afea0f6ed9b19ec256b853f83ae43dce3cc89b20
+ a_mean f0ea361b6e133dcd936373216e26824ba39fcccb733f755bca8c477a3ef4f45b
+ a_logs 8657b56b1d64d813706839c14a9e1cdad1c12628e538019cce3b31fc891478db
+ r_mean ad8db34bb63cfc805c70db995672a95c2cab74ab44a58fd741c516c2d4159b40
+ r_logs c07a68ad708f6b8e4467c446b91341cde9ccbd31c5b14d4e05d2c09bdeba7fa7
+ rows_a 57f747dea8b5e8335d136a81fc02e1aa4ea2e7ff385682bd5ec70ccd3b248958
+randn801 x[2,1,1600] a_mean[2,32,2]
+ x 51c9dafefd397fd9f1ab832b0081413da419b0e1bdac57550eeccda767dc3f61
+ a_mean 2ac0b1f8fa1cfb32fc037a09a74a5b9472d05e4872e814045daf905e4bb008dc
+ a_logs 7ede07bf9b0684ed15c0506e0eb6dc580dfff33f6c29fdf08050ac0a5cbf3153
+ r_mean 70dddc83e614150f3ed8c0f0082dc3ca82ce45533d8fa7ec5be7cd52b80e763c
+ r_logs 766c281bc8cc754dd59e2580930010ed6881d16041d9768ae44c4678b04f95e2
+ rows_a 48e4a642fff4ee67361b7b8e5d3fdfbb1493d914d50faae0e5f80f27e2c66643
+[Authored by AI]

@@ -1,0 +1,15 @@
+BINDING 1/5, weights and device cache, of broker jobs 194 (ref-par-b, split on, F=8, started 06:05:08 PST 12-14) and 195 (ref-par0-a, split off, F=1, started 06:07:40 PST 12-14) on yyz2-d30u08. From saved records only: no render, no device job. Three labels: 'captured' = written by the job itself or by a record made before it; 'reading 12-14' = read today, after the jobs, from a file whose mtime is before them, so no attestation of the run; 'never captured' = no record exists.
+
+(a1) audio-VAE safetensors and config hashes at job time: never captured. The job logged neither the files nor their hashes; the launcher only tests that the model folder exists.
+  Path, from the driver and launcher as committed before the jobs (not logged by the job): /mnt/raid/smarton/fasth3-d30u08/models/minimax-h3/audio_vae/
+  reading 12-14: diffusion_pytorch_model.safetensors, 605429340 bytes, mtime 21:46:34 PST 12-08, sha256 52c59e67ba8de5477c81bfbced0327aabf500f1bfdeefd5ee754529241cb26cb
+  reading 12-14: config.json, 2271 bytes, mtime 21:46:33 PST 12-08, sha256 9a3c645ff892b376c6f5f4c8685964cd75474731af594ff058492a0000caabb6
+  Not compared with Hugging Face metadata. The copy on FastH3's project host has the same two hashes.
+
+(a2) converted device cache, path: captured, in both run logs: "loading cache at '/mnt/raid/smarton/fasth3-d30u08/cache/dit/minimax-h3/audio_encoder_split-weight_wp3/TP1_0_mesh4x8_fp32'" and "loading 173 cached weight tensors".
+(a3) converted device cache, content hash: never captured.
+(a4) which safetensors the cache was converted from: never captured. The folder name carries no weights hash, and its only metadata file, cache_dict.json, holds {"format": 1}.
+  reading 12-14: 174 files, 646283473 bytes, all written 15:17:08-15:17:11 PST 12-09; sha256 of the sorted per-file sha256 list (find . -type f | LC_ALL=C sort | xargs sha256sum | sha256sum) 697292d96a98425073f39c8f7d4b7974de580ce4cb4694cfff7ff617dca7d32d
+
+Both jobs read the same model folder and the same cache folder (same paths in both logs). Parts 2 to 5 follow: modules and build, interpreter and command, tensor digests (two parts).
+[Authored by AI]
