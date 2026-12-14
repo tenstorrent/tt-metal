@@ -96,6 +96,8 @@ def test_hf_config_carries_the_fields_the_device_reads():
     cfg = mistral_large_4_hf_config(max_seq=4096)
     assert cfg.max_seq_len == 4096
     assert cfg.q_lora_rank is None
+    assert cfg.sparse_mla_overlap_profile == "auto"
+    assert cfg.sparse_kv_full_layers_from == 64 * 2560
     assert (cfg.hidden_size, cfg.num_hidden_layers, cfg.vocab_size) == (6144, 72, 204800)
     assert (cfg.intermediate_size, cfg.moe_intermediate_size, cfg.first_k_dense_replace) == (24576, 6144, 1)
     assert (cfg.n_routed_experts, cfg.num_experts_per_tok, cfg.n_shared_experts) == (128, 4, 1)
