@@ -83,6 +83,8 @@ void kernel_main() {
                 tile_height);
         }
     }
+    // Carry ring progress across landing-window gates. The last projection can
+    // still be reading its slot until the next step's row sum arrives.
     uint32_t row_progress = 0;
     for (uint32_t block = 0; block < row_blocks; ++block) {
         const uint32_t window = block % resident_blocks;
@@ -107,8 +109,7 @@ void kernel_main() {
             while (*go == 0) {
                 invalidate_l1_cache();
             }
-            *go = 0;                          // (re-arm: one set a gate)
-            row_progress = block_first_step;  // all readers of the old window have retired
+            *go = 0;
         }
         if (block == 0 && writer_input) {
             // The gate guarantees that the reader has cleared the ready word.
@@ -356,8 +357,12 @@ void kernel_main() {
         }
         noc_async_write_barrier();
         noc_async_atomic_barrier();
-        if (!pipeline_blocks &&
-            block + 1 < row_blocks) {  // (done with block b - its landing slots, words, ring / squares slots: count in)
+        if (!pipeline_blocks && block + 1 < row_blocks) {
+            if constexpr (ring_slots == 1) {
+                // With no spare slot, every column must release its input before the next multicast.
+                cb_reserve_back(CB_RING, k_half_tiles);
+                row_progress = block_first_step + steps;
+            }
             noc_semaphore_inc(get_noc_addr(lead_xy & 0xFFFF, lead_xy >> 16, get_semaphore(BLOCK_GATE_COUNT_SEM)), 1);
             noc_async_atomic_barrier();
         }
