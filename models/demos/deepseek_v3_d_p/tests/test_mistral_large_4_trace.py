@@ -119,8 +119,8 @@ class StreamBar:
 # error is the update's), and the cache's latent and rotated key on a layer that owns its KV (rope on a RoPE layer).
 # Each bar is its family's worst clean value over 7680 rows, with the margin below, beside it. Every layer of a family
 # runs the same code path and only its weights differ.
-# Margin: the clean values are bit-identical on repeat, across heads and on both 4x4 tray halves, so the only margin is
-# the log's rounding: each error quantity (1 - PCC, NRMSE, 1 - overlap / agreement) of the family's worst layer rounded
+# In the original calibration, clean measurements agreed at logged precision across repeats, tested revisions and both
+# 4x4 tray halves. The only margin is rounding each family's worst error (1 - PCC, NRMSE, 1 - overlap / agreement)
 # up to two significant digits.
 # Detection: L35's update scaled x0.95 .. x1.05 keeps update PCC and NRMSE inside the bars and fails the output PCC bar
 # (0.99973 .. 0.99978 < 0.99979).
@@ -129,7 +129,9 @@ class StreamBar:
 FAMILY_BARS = {
     "dense": {
         "update": StreamBar(pcc=0.99987, nrmse=0.016),  # worst PCC 0.999876 (L0), NRMSE 0.0158 (L0)
-        "latent": StreamBar(pcc=0.999969, nrmse=0.0082),  # worst PCC 0.999970 (L0), NRMSE 0.008137 (L0)
+        # L0-chunks3 on 4x4 at f33d339173b after the sharded RMSNorm reduction order changed. One serial run and
+        # one with overlap set to auto each measured PCC 0.999970 and NRMSE 0.008137 against 7680 vLLM trace rows.
+        "latent": StreamBar(pcc=0.999969, nrmse=0.0082),
         "rope": StreamBar(pcc=0.999984, nrmse=0.0062),  # worst PCC 0.999985 (L0), NRMSE 0.0062 (L0)
         "output": StreamBar(pcc=0.999917),  # worst 0.999918 (L0)
         "selection_overlap": 0.984,  # worst 0.984278 (L0)
