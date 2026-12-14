@@ -140,7 +140,7 @@ calls.jsonl. Reuse tt-project/t1880/route_cmp1880.py as a module (set its NB / L
   600 s), read like task 1792's per-forward table, note `ROWS flash preset per forward:`, cell `preset-per-forward`.
   No: say so in the hand-off.
 - **Part C device patch, reading so far (small)**: at bd5ff4ccf50e the sink reaches the device pre-pass only as the
-  integer `sink_tokens`: (1) `route_factors` (`models/tt_dit/layers/sol_prepass.py:225-252`):
+  integer `sink_tokens`: (1) `route_factors` (`models/tt_dit/models/transformers/minimax_h3/sol_prepass.py:225-252`):
   `in_prefix = real & (shard*geo.rows + local*geo.block < sink_tokens)` gives `sink_cols` and `prefix_rows`;
   (2) `build_constants` (:108-180; host constants: prefix-query band rows near :145-157 and `sink_row`);
   (3) the cache identity `request = (geo.logical_n, sink_tokens)` in `SolRouteConstants.set` (:304-349);
@@ -159,3 +159,42 @@ Exact next step (next run): 1 read job 184 and its dump like job 183; fetch its 
 /home/smarton/fasth3/tt-metal/python_env/bin/python -I` on t6, v6 and the 1880 fixture: isolation table,
 device-mask check, sink control on CPU. 3 `ROWS flash route capture:` note and the reply to ltx-rt-mac (6efd183ceb90cfcc).
 4 Part C device patch if still small: one interior capture on v6 with the text_audio sink. 5 hand off.
+
+## State at 06:12 PST 12-14 (run 7383, after its 3rd compaction)
+
+Done since 05:51 PST:
+- capture-ref2va: broker job 184 (tag v6a) rc 0, 160 s; 294 calls; sparse by forward 0, 0, 45, 45, 45, 45; dense kept
+  0, 1, 47, 48; request [9984, 78205, 5629]. Both captures confirmed by the coordinator at 06:00 PST.
+- Compact files of both captures copied to blx04: `/home/smarton/fasth3/data/t1890/{t6,v6}/` (29 files each, sha256
+  against meta.json all ok; the 5 big Q / K / mask files stay on the box). Ledger #10399 (ends 2026-12-21).
+- `iso1890.py` written (this folder). Run: `tt-project/harness/bin/fasth3-cpu
+  /home/smarton/fasth3/tt-metal/python_env/bin/python -I tt-project/t1890/iso1890.py capture
+  /home/smarton/fasth3/data/t1890/<t6|v6> 2 <fl2va|ref2va> 4 > out/iso-<t6|v6>.json` (about 45 s, 5.6 GB each) and
+  `... iso1890.py fixture1880 <1880 fixture folder> 4`. Outputs: `/home/smarton/fasth3/data/t1890/out/iso-*.json`.
+- The sink length is the third entry of the Sol request in meta.json (5114 / 5629), not the minimum of
+  layout-video_indices (that list holds the picture-condition rows too). With it every device constant equals the
+  tree's build_constants / route_factors (0 differences).
+- Results (triples = query block x key block x head; "NVIDIA" = CPU transcription, not NVIDIA's binary):
+  - t6 (first + last, forward 3, block 2; 82,532,576 triples): sink 0; tail 12,059 (only NVIDIA keeps); forced first
+    key 389,297 (only ours); intersections 0; all switched 401,356 (0.4863 %). Rounding fp32 against bf16 key means:
+    22,918 of 71,316,392 threshold-only triples. Device words against our route on CPU: 68,590 mismatches on host
+    fp32 means, 62,816 on the device's own bf16 means, all threshold-decided, margin at most 0.104 / 0.072, 0 at
+    policy positions, 0 on pad query blocks.
+  - v6 (first + last + voice; 83,623,904 triples): sink 3,257,907 (only ours; prefix 88 blocks against text_audio 57);
+    tail 12,805; forced first key 391,334; single-switch intersections 0; all switched 3,671,495 (4.39 %); 10,869
+    differ only with two switches, 1,420 single differences vanish with all switched. Rounding 23,336. Device
+    words: 70,323 / 64,480 mismatches, margin at most 0.087 / 0.067, 0 at policy positions.
+  - 1880 fixture: sink 0, tail 1,382, forced first key 31,252, union 32,634; with rounding 32,925 (94.7673 % agree).
+  - Sink control on CPU (v6, ours with text_audio): 31 blocks (44..74) leave the sink; 3,257,907 triples drop
+    (1,666,329 query side, 1,591,578 key side); exact key blocks per video query block 284.74 -> 259.67 of 1222; 0 sink
+    violations, 0 words on the tail key block.
+- ltx-rt-mac's design: `/home/smarton/work/ltx-rt-mac/t481/run2494/design-source/sol-combined-route-design.md`
+  (hash f063f684... checked) and `artifact-manifest.json` (86d88f9f... checked); not read yet.
+- /tmp/sp1890.py, pm1890.py, pf1890.py were `git show bd5ff4ccf50e:<tree file>` copies for reading, not scripts:
+  removed; the one the CPU script needs is `/home/smarton/fasth3/data/t1890/src/sol_prepass.bd5ff4cc.py`.
+
+Exact next step: 1 iso1890.py: absolute-threshold counts in place of `ulps`, pairwise-switched masks in `isolate`;
+rerun t6, v6, fixture; write `rows1890.json` here and commit. 2 read the design file against the captures. 3 `ROWS
+flash route capture:` note and the reply to ltx-rt-mac (`ttp note --reply 6efd183ceb90cfcc`). 4 Part C device patch
+if small (wrap route_factors / build_constants with the text_audio block set, sink hash in the cache identity; one
+interior capture on v6 through the broker), else the exact change to ltx-rt-mac. 5 result.json (run 7383).
