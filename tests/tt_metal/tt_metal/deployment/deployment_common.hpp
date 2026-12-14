@@ -115,4 +115,10 @@ static std::vector<std::string> split_string(std::string str, std::string_view d
     return ret;
 }
 
+[[maybe_unused]]
+static std::string to_lower_string(std::string str) {
+    std::transform(str.begin(), str.end(), str.begin(), [](unsigned char c) { return std::tolower(c); });
+    return str;
+}
+
 #endif /* DEPLOYMENT_COMMON_H */

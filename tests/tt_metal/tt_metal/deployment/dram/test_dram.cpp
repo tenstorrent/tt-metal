@@ -37,11 +37,6 @@ std::atomic<bool> g_stop_requested{false};
 std::atomic<bool> g_watchdog_requested{false};
 static std::atomic<bool> g_stop_message_printed{false};
 
-static std::string test_dram_lower(std::string name) {
-    std::transform(name.begin(), name.end(), name.begin(), [](unsigned char c) { return std::tolower(c); });
-    return name;
-}
-
 static std::string test_dram_trim_copy(std::string s) {
     while (!s.empty() && std::isspace(s.front())) {
         s.erase(s.begin());
@@ -458,23 +453,18 @@ static std::vector<uint32_t> get_deployment_patterns_from_env() {
         return fast_patterns;
     }
 
+    std::vector<std::string> patterns_s = split_string(value, ",");
+    TT_FATAL(!patterns_s.empty(), "DRAM_TEST_PATTERNS cannot be empty if it's used");
     std::vector<uint32_t> patterns;
-    size_t start = 0;
-    while (true) {
-        const auto end = value.find(',', start);
-        const auto pattern = test_dram_lower(test_dram_trim_copy(value.substr(start, end - start)));
-
+    for (const std::string& part : patterns_s) {
+        const std::string pattern = to_lower_string(test_dram_trim_copy(part));
         const auto it = std::find_if(all_patterns.begin(), all_patterns.end(), [&](uint32_t id) {
-            return test_dram_lower(pattern_name(id)) == pattern;
+            return to_lower_string(pattern_name(id)) == pattern;
         });
         TT_FATAL(it != all_patterns.end(), "Invalid pattern '{}' in DRAM_TEST_PATTERNS='{}'", pattern, value);
-
         patterns.push_back(*it);
-        if (end == std::string::npos) {
-            return patterns;
-        }
-        start = end + 1;
     }
+    return patterns;
 }
 
 static void log_dram_pattern_mode_once(const std::vector<uint32_t>& patterns) {
