@@ -128,7 +128,7 @@ def _bf(t):
 
 
 def _whole(tensor):
-    """The tensor of the mesh's last device as torch (what local_device_to_torch returns for a replicated tensor)."""
+    """The tensor of the mesh's FIRST local device as torch (local_device_to_torch stops at the first local one)."""
     return tensor if isinstance(tensor, torch.Tensor) else local_device_to_torch(tensor)
 
 
@@ -529,6 +529,10 @@ def _before(tr, live, kw):
                 proj = last.float().reshape(-1, last.shape[-1])[:VOICE]
                 rec["files"].append(_save(f"{arm}-voice-proj.npy", np.ascontiguousarray(proj.numpy())))
                 rec["voice projection rows sha256 (first 510, last device)"] = _sha(proj.numpy())
+                # the projection is split by channel over the mesh (4 different device tensors in job a1), so the
+                # source table is compared device by device, never one device against another (a1's flag did that)
+                live["proj_devs"] = [_sha(q.float().reshape(-1, q.shape[-1])[:VOICE].numpy()) for q in _parts(seg)]
+                rec["voice projection rows sha256 per device (first 510)"] = live["proj_devs"]
         rec[K_SEGS] = segs
         if len(segs) != 3:
             rec["errors"].append(f"{len(segs)} prefix segments at the forward, 3 expected")
@@ -578,11 +582,12 @@ def _after(tr, live, out):
         row = int(live["voice_row"])  # the first row of the voice projection segment, read before the forward
         width = int(table.shape[-1])
         cut = ttnn.slice(table, [0, 0, row, 0], [1, 1, row + VOICE, width])
-        got = _whole(cut).float().reshape(-1, width).numpy()
+        gots = [_sha(q.float().reshape(-1, width).numpy()) for q in _parts(cut)]
         ttnn.deallocate(cut)
-        rec["source table voice rows after the forward: first row, sha256"] = [row, _sha(got)]
+        rec["source table voice rows after the forward: first row, sha256"] = [row, gots[0]]  # the first device
+        rec["source table voice rows after the forward: sha256 per device"] = gots
         rec["source table voice rows equal the voice projection read before the forward"] = bool(
-            _sha(got) == rec.get("voice projection rows sha256 (first 510, last device)")
+            len(gots) > 0 and gots == live.get("proj_devs")
         )
     except Exception as e:  # noqa: BLE001
         rec["notes"].append(f"source table read: {_err(e)}")

@@ -15,7 +15,8 @@ P=/home/smarton/fasth3/data/t1896
 K=$P/kit
 SSH="timeout 60 ssh -o BatchMode=yes -o ConnectTimeout=15"
 RS="ssh -o BatchMode=yes -o ConnectTimeout=20"
-BIN=(tt-project/t1896/drive1896.py tt-project/t1896/arm1896.sh tt-project/t1896/rows1896.py tt-project/t1842/drive1842.py)
+BIN=(tt-project/t1896/drive1896.py tt-project/t1896/arm1896.sh tt-project/t1896/rows1896.py tt-project/t1842/drive1842.py
+  tt-project/t1896/h1896.py)
 ROWS=("$P/prep/R.npy" "$P/prep/D.npy" "$P/prep/D32.npy" "$P/RULE" "$P/RULE.v1")
 die() { # die <what> <code>
   echo "stage1896: $1"
@@ -33,7 +34,7 @@ cp "${ROWS[@]}" "$K/in/"
 echo "TT_METAL_HOME=$T/build-a29b7b89691c" > "$K/job.env"
 (cd "$K" && find bin in job.env -type f | sort | xargs sha256sum > DEV.sha256)
 n=$(wc -l < "$K/DEV.sha256")
-[ "$n" = 10 ] || die "the kit has $n files, 10 wanted: nothing copied" 3
+[ "$n" = 11 ] || die "the kit has $n files, 11 wanted: nothing copied" 3
 bytes=$(du -sb "$K" | cut -f1)
 [ "$bytes" -le $((50 * 1024 * 1024)) ] || die "the kit is $bytes bytes, over 50 MB: nothing copied" 3
 want=$(sha256sum < "$K/DEV.sha256" | cut -c1-16)
