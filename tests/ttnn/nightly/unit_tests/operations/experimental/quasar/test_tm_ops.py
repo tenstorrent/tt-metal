@@ -712,6 +712,23 @@ def test_quasar_pad_tile_rank1(device):
     assert torch.equal(tt_output, torch.nn.functional.pad(torch_input_tensor, (0, 24), value=2.0))
 
 
+# A TILE pad takes the multicore tile factory, or the single-core one without use_multicore. Its writer fills a
+# pad-value tile and copies it into every padded tile.
+@pytest.mark.parametrize("use_multicore", [True, False], ids=["multicore", "single_core"])
+@pytest.mark.parametrize("dtype", _PAD_DTYPES, ids=["bfloat16", "int32"])
+def test_quasar_pad_tile_each_factory(device, use_multicore, dtype):
+    torch.manual_seed(0)
+    torch_input = torch.randint(-100, 100, (1, 2, 32, 64), dtype=torch.int32).to(_TORCH_DTYPE[dtype])
+    tt_input = ttnn.from_torch(torch_input, dtype=dtype, layout=ttnn.TILE_LAYOUT, device=device)
+
+    tt_output = ttnn.experimental.quasar.pad(
+        tt_input, padding=((0, 0), (0, 1), (0, 32), (0, 64)), value=2.0, use_multicore=use_multicore
+    )
+
+    expected = torch.nn.functional.pad(torch_input, (0, 64, 0, 32, 0, 1), value=2.0)
+    assert torch.equal(ttnn.to_torch(tt_output), expected)
+
+
 @pytest.mark.parametrize("shard_orient", [ttnn.ShardOrientation.ROW_MAJOR, ttnn.ShardOrientation.COL_MAJOR])
 def test_quasar_pad_rm_sharded_height_value(device, shard_orient):
     # Pads C and H with a nonzero value, which takes the reader that loops back its own pad-value stores.
