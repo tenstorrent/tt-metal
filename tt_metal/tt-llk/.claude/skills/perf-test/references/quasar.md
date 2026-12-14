@@ -89,13 +89,6 @@ golden-checked (`quasar/test_unary_broadcast_quasar.py`).
 independent repeated outputs). The perf module selects those sets unchanged;
 do not reconstruct a second sweep there.
 
-The portable part follows Blackhole's Dest corners and short-K Dest-fill
-geometry, bounded by the real A/B/result L1 layout. Long K includes both
-`ct>=rt` and `ct<rt` unpack reuse directions when the buffers fit. Short K
-includes legal transpose and tiny-tile rows. QSR-only MX/2x, direct-index and
-integer configurations remain in the same functional/perf family without
-being presented as Blackhole parity.
-
 `NUM_BLOCKS` in this test means repeated independent outputs. It multiplies
 `tile_cnt`; the kernel's internal `dest_blocks` only partitions one tall
 output over Dest sections and does not multiply the divisor. Compare

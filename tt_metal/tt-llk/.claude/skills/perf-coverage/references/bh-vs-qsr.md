@@ -96,29 +96,11 @@ Blackhole family name (`div`, `atan2`) when both have the kernel.
 
 ### Matmul
 
-The matmul modules pair by name without a comparer exception:
-
-- `test_perf_matmul` is the real-buffer, L1-fitting `kt=32` family.
-- `test_perf_math_matmul` is the `kt={1,4}` full/tiny family.
-- `math_matmul_dest_handoff` is a separately named repeated-output check;
-  Quasar's automatic Dest sectioning of one tall output is not equivalent.
-
-For strict rows join `formats`, `math_fidelity`, `dest_acc`, `dest_sync`,
-`input_tile_dimensions`, `rt_dim`, `ct_dim`, `kt_dim`, and
-`unpack_transpose_faces`. Pin QSR `register_format_hint=None` and
-`enable_direct_indexing=False`. Exclude BH throttle/row-MOP/dst-index and
-Bfp8 rows rather than hiding them in the comparer. A portable row must also
-fit the real A/B/result L1 buffers on both architectures.
-
-Reproduce the static checks with:
-
-```bash
-LLK_HARDWARE_FREE=1 tests/.venv/bin/python -B \
-  tests/python_tests/compare_test_and_perf.py \
-  --cross-arch blackhole quasar --kind perf --blockers-detail \
-  tests/python_tests/perf_matmul.py \
-  tests/python_tests/quasar/perf_matmul_quasar.py
-```
+`test_perf_matmul` and `test_perf_math_matmul` pair by name. Quasar's
+`test_perf_math_matmul_dest_handoff_quasar` has no Blackhole counterpart and
+stays unmatched. For strict rows pin QSR `register_format_hint=None` and
+`enable_direct_indexing=False`, and keep only rows whose A/B/result buffers fit
+L1 on both architectures.
 
 ## 5. CI check
 
