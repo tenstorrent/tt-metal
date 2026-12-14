@@ -39,7 +39,7 @@ class HfTensor:
             raise ValueError("HfTensor.name must be non-empty")
         dims: list[int] = []
         for dim in self.shape:
-            if isinstance(dim, bool):
+            if isinstance(dim, (bool, np.bool_)):
                 raise TypeError(f"{self.name}: HF tensor shape dims must be int, not bool")
             dims.append(operator.index(dim))
         shape = tuple(dims)

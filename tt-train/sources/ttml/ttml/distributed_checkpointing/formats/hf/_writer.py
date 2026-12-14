@@ -232,6 +232,29 @@ def _sync_config_json(config_file: Path, written: np.dtype, patch_hf_config: Con
         config_file.write_text(json.dumps(patched, indent=2, sort_keys=True) + "\n", encoding="utf-8")
 
 
+def _validate_out_dir(out_path: Path) -> Path:
+    """Validate that *out_path* and every traversed component is a directory (or not yet created) and return its
+    resolved path. Rejects regular files, dangling symlinks, dangling-symlink ancestors, and ``file/..`` paths."""
+    anchor = Path(out_path.anchor) if out_path.is_absolute() else Path.cwd()
+    parts = out_path.parts[1:] if out_path.is_absolute() else out_path.parts
+    cur = anchor
+    for part in parts:
+        if part in ("", "."):
+            continue
+        if part == "..":
+            if (cur.exists() or cur.is_symlink()) and not cur.is_dir():
+                raise NotADirectoryError(f"out_dir exists and is not a directory: {out_path}")
+            cur = cur.parent
+            continue
+        cur = cur / part
+        if (cur.exists() or cur.is_symlink()) and not cur.is_dir():
+            raise NotADirectoryError(f"out_dir exists and is not a directory: {out_path}")
+    resolved = out_path.resolve()
+    if (resolved.exists() or resolved.is_symlink()) and not resolved.is_dir():
+        raise NotADirectoryError(f"out_dir exists and is not a directory: {out_path}")
+    return resolved
+
+
 def _choose_staging_parent(resolved_out: Path) -> Path:
     """Prefer a sibling directory on the same filesystem so a hard kill never pollutes *out_dir*, falling back to
     staging inside *out_dir* when *out_dir* is a mountpoint on another filesystem or its parent is not writable."""
@@ -294,15 +317,7 @@ def write(
             shapes[tensor.name] = tensor.shape
 
     out_path = Path(out_dir)
-    out_candidates = [out_path]
-    if out_path.name and out_path.name != "..":
-        out_candidates.append(out_path.parent.resolve() / out_path.name)
-    for candidate in out_candidates:
-        if (candidate.exists() or candidate.is_symlink()) and not candidate.is_dir():
-            raise NotADirectoryError(f"out_dir exists and is not a directory: {out_path}")
-    resolved_out = out_path.resolve()
-    if (resolved_out.exists() or resolved_out.is_symlink()) and not resolved_out.is_dir():
-        raise NotADirectoryError(f"out_dir exists and is not a directory: {out_path}")
+    resolved_out = _validate_out_dir(out_path)
     source_dir: Path | None = None
     if hf_source_dir is not None:
         source_dir = Path(hf_source_dir)
