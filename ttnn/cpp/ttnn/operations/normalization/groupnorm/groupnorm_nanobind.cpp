@@ -264,7 +264,7 @@ void bind_group_norm(nb::module_& mod) {
 
         Deprecated:
             Accepted for compatibility with the previous group_norm and removed after the deprecation period
-            (TODO(#<removal issue>)). Each one, when passed, logs a warning once per process.
+            (#69654). Each one, when passed, logs a warning once per process.
 
             input_mask (ttnn.Tensor, optional): ignored; the op builds its own group masks.
             negative_mask (ttnn.Tensor, optional): ignored; the op builds its own group masks.
@@ -387,7 +387,7 @@ void bind_normalization_group_norm_helpers(nb::module_& mod) {
                 log_warning(
                     tt::LogOp,
                     "ttnn.create_group_norm_input_negative_mask is deprecated: ttnn.group_norm ignores negative_mask. "
-                    "It will be removed after the deprecation period; see TODO(#<removal issue>).");
+                    "It will be removed after the deprecation period; see #69654.");
             });
             return create_group_norm_input_negative_mask(
                 num_channel, num_groups, num_cores_across_channel, data_type, tile_height, tile_width);

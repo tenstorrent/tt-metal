@@ -377,7 +377,7 @@ def create_layer_norm_reciprocals(device: ttnn.Device, core_range_set: ttnn.Core
 # group norm helper function
 
 
-_GROUP_NORM_REMOVAL_ISSUE = "TODO(#<removal issue>)"
+_GROUP_NORM_REMOVAL_ISSUE = "#69654"
 _group_norm_deprecations_warned = set()
 
 
