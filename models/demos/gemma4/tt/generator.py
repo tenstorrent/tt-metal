@@ -3151,7 +3151,7 @@ class ChunkedPrefillPageTableGuardMixin:
 
     def _g4_sampling_trace_replay_ok(self, sampling_module, grammar_bitmask) -> bool:
         """Whether this sample may go through the sampler's trace: the plain keys only (no penalties, log probs or
-        grammar mask: those programs allocate per step and stay eager, as the explicit-seed path does inside
+        grammar mask: those programs allocate per step and stay eager, as explicit seeds on the bounded sampler do inside
         ``SamplingGenerator.sample``), and outside the warmup only a key whose trace is already captured (a lazy
         capture under a live request would allocate under the decode trace's allocation guard)."""
         if grammar_bitmask is not None or sampling_module._penalties_active:
@@ -3166,12 +3166,13 @@ class ChunkedPrefillPageTableGuardMixin:
         return slot["id"] is not None
 
     def _g4_capture_sampling_traces(self, prepared, recorded) -> None:
-        """After a decode-trace capture outside the warmup (a guard re-capture, a bucket first used late): capture
-        the plain greedy (force-argmax) key this bucket replays, bound to the key's logits and token-feedback
-        buffers, so it does not fall back to eager sampling for the rest of the process (a drawing key samples eagerly:
-        its seeds change every step, ``_Gemma4HostSeedManager``). Only keys whose programs ran before are captured
-        (``skip_precompile``: a pre-compile pass would overwrite the feedback token of a live request)."""
-        if not prepared.get("on_device_sampling") or self._g4_decode_warmup_open():
+        """Bind sampling traces to the logits and feedback buffers of the new decode bucket.
+
+        The shared sampler precompiles both full-vocabulary programs. Capture both while the decode
+        buffers are available because the allocation guard prevents lazy capture during serving.
+        The bounded sampler reuses its warmed greedy trace and runs random draws eagerly.
+        """
+        if not prepared.get("on_device_sampling"):
             return
         _trace_ids, tt_out_trace, *device_inputs = recorded
         warm = self.__dict__.get("_g4_sampling_warm_keys", set())
@@ -3179,10 +3180,14 @@ class ChunkedPrefillPageTableGuardMixin:
             sampling = getattr(model, "sampling", None)
             if sampling is None or not self._g4_sampling_trace_on(i):
                 continue
+            tt_sampling = sampling.tt_sampling
+            wide = getattr(tt_sampling, "full_vocab", None)
+            if wide is None and self._g4_decode_warmup_open():
+                continue
             logits = tt_out_trace[i]
             logits = logits[0] if isinstance(logits, tuple) else logits
             tt_out_tok = self._decode_token_feedback_buffer(model, device_inputs[i])
-            tt_sampling = sampling.tt_sampling
+            active_state = wide.state if wide is not None else None
             log_probs = tt_sampling.log_probs_calculator
             saved = (
                 sampling._penalties_active,
@@ -3195,6 +3200,14 @@ class ChunkedPrefillPageTableGuardMixin:
                 sampling._penalties_active = False
                 sampling._log_probs_active = False
                 log_probs.set_log_probs_mode(False, num_logprobs=0)
+                if wide is not None:
+                    tt_sampling._force_argmax_sampling = False
+                    for state in wide.states.values():
+                        wide.state = state
+                        _, slot = sampling._trace_slot(False, False, False, False)
+                        if slot["id"] is None:
+                            sampling.capture_trace(logits, tt_out_tok=tt_out_tok, skip_precompile=True)
+                    continue
                 if (False, False, True) in warm and tt_sampling._allow_force_argmax_sampling:
                     tt_sampling._force_argmax_sampling = True
                     _, slot = sampling._trace_slot(False, False, True, False)
@@ -3205,6 +3218,8 @@ class ChunkedPrefillPageTableGuardMixin:
                             sampling._active_trace_bucket,
                         )
             finally:
+                if wide is not None:
+                    wide.state = active_state
                 sampling._penalties_active = saved[0]
                 sampling._log_probs_active = saved[1]
                 tt_sampling._force_argmax_sampling = saved[2]
