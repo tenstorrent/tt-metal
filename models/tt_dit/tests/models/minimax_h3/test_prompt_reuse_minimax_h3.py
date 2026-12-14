@@ -166,3 +166,37 @@ def test_the_keyframe_off_switch_encodes_every_request(monkeypatch):
     fake = _fake_keyframe_pipeline()
     first, second = _rows(fake, 1), _rows(fake, 1)
     assert first is not second and fake.encoded == [[1], [1]] and not fake._keyframe_reuse
+
+
+@pytest.mark.parametrize("text_len", [40, 333])
+def test_a_new_prompt_length_builds_its_rotary_tables_from_the_distinct_coordinates(monkeypatch, text_len):
+    """A clip with a new prompt length builds its rotary tables between two forwards. The trig runs once per
+    distinct coordinate of an axis, not once per row, and the tables are the per-row ones bit for bit."""
+    head_dim, padded_len = 128, 36864
+    layout = pm.build_packed_sequence(torch.ones(text_len, dtype=torch.long), 31, 48, 84, 126, (1, 2, 2), ())
+    position_ids = torch.cat(
+        [layout.position_ids, layout.position_ids.new_zeros(padded_len - len(layout.position_ids), 3)]
+    )
+    want = pm.prepare_rope_tables(*pm.build_rope_tables(position_ids, rope_freq_dim=16, rope_theta=10000.0), head_dim)
+
+    build, trig_rows = pm.build_rope_tables, []
+
+    def counted(position_ids, **kwargs):
+        trig_rows.append(len(position_ids))
+        return build(position_ids, **kwargs)
+
+    monkeypatch.setattr(pm, "build_rope_tables", counted)
+    monkeypatch.setattr(pm, "from_torch", lambda table, **_: table)
+    fake = SimpleNamespace(
+        rope_freq_dim=16,
+        rope_theta=10000.0,
+        transformer_config={"attention_head_dim": head_dim},
+        mesh_device=None,
+        sp_axis=0,
+        dynamic_length=False,
+    )
+    got = pm.MiniMaxH3Pipeline._device_metadata(fake, layout, padded_len)
+
+    assert sum(trig_rows) < padded_len // 10
+    for table, reference in zip(got, want):
+        assert torch.equal(table.reshape(padded_len, head_dim).view(torch.int32), reference.view(torch.int32))
