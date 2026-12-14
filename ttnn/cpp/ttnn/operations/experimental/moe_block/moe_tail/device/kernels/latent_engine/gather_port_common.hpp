@@ -29,10 +29,6 @@ constexpr uint32_t transport_mask = get_named_compile_time_arg_val(moe_tail_name
 constexpr uint32_t staging_pages = transport_mask ? 4 : tiles_per_packet;
 constexpr uint32_t num_pairs = get_named_compile_time_arg_val(moe_tail_named_args::kNumPairs);
 constexpr uint32_t landed_group_columns = get_named_compile_time_arg_val(moe_tail_named_args::kLandedGroupColumns);
-constexpr uint32_t staging_cb = get_named_compile_time_arg_val(moe_tail_named_args::kStagingCb);
-constexpr uint32_t packet_count_cb = get_named_compile_time_arg_val(moe_tail_named_args::kPacketCountCb);
-constexpr uint32_t poll_cb = get_named_compile_time_arg_val(moe_tail_named_args::kPollCb);
-constexpr uint32_t landing_cb = get_named_compile_time_arg_val(moe_tail_named_args::kLandingCb);
 // (row blocks: the kernels' own loop)
 constexpr uint32_t row_blocks = get_named_compile_time_arg_val(moe_tail_named_args::kRowBlocks);
 // landing slots and staging pages: bfloat16 tiles
@@ -40,7 +36,7 @@ constexpr uint32_t tile_bytes = moe_block_tiles::kBf16TileBytes;
 // the engine's step words (this call's, CB_STEP_WORDS after the landing CB: one address on every engine and port
 // core; a step's landed word at 16 B x step) and the zero gate's go a port kernel waits for before it reads or writes
 // any of them (engine_common.hpp); BLOCK_GATE_COUNT_SEM: the engine lead's gate count a port reader counts in on
-constexpr uint32_t CB_STEP_WORDS = 16, STEP_WORD_BYTES = moe_tail_transport::kStepWordBytes;
+constexpr uint32_t STEP_WORD_BYTES = moe_tail_transport::kStepWordBytes;
 constexpr uint32_t PORT_READER_GO_SEM = 0, PORT_WRITER_GO_SEM = 1, BLOCK_GATE_COUNT_SEM = 4;
 // (the go: the engine's lead increments it once a gate - a row block's (engine_common.hpp); re-armed here)
 FORCE_INLINE void wait_zero_gate(uint32_t semaphore_id) {

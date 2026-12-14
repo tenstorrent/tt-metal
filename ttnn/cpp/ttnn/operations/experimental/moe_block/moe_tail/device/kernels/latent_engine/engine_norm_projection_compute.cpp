@@ -37,10 +37,6 @@ constexpr bool local_square = transport_mask != 0;
 constexpr uint32_t ring_slots = get_named_compile_time_arg_val(moe_tail_named_args::kRingSlots);
 constexpr uint32_t reduction_column = get_named_compile_time_arg_val(moe_tail_named_args::kReductionColumn);
 constexpr uint32_t max_steps = get_named_compile_time_arg_val(moe_tail_named_args::kMaxSteps);
-// (moe_tail_program_factory's engine_cb)
-constexpr uint32_t CB_UP_WEIGHTS = 0, CB_RING = 1, CB_ROW_SQUARES = 2, CB_MY_SQUARES = 3, CB_ONES = 4, CB_FINISHED = 5,
-                   CB_EXCHANGE_SEND = 6, CB_SUM_OF_SQUARES = 7;
-constexpr uint32_t CB_EXCHANGE_RECEIVE = 8, CB_SHARED_EXPERT = 9, CB_OUTPUT = 10, CB_LANDING = 11, CB_OWN_ROWS = 12;
 // DEST: 8 fp32 tiles (fp32 accumulation, full sync - the host's ComputeConfigDescriptor). The squares use tile 0 for
 // the running sum and 1 .. 7 for the remaining squares in each batch.
 constexpr uint32_t dest_tiles = 8;

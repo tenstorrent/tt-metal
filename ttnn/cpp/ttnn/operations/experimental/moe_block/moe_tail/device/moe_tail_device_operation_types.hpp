@@ -28,7 +28,7 @@ struct MoETailParams {
     // MoEBlockResources::plan_key(): the config, dims, mesh shape and fabric the plans were built from.
     ttsl::hash::hash_t plan_key = 0;
     tt::tt_metal::MathFidelity math_fidelity = tt::tt_metal::MathFidelity::HiFi2;  // the engine's up projection
-    // The engine's ring slots: chosen from the free L1 when its plan was built, so hashed on its own.
+    // Projection ring slots or all-to-all output slots, chosen from free L1 when planning.
     uint32_t ring_slots = 0;
     // The head's row blocks (MoEHeadOutputs.row_blocks): the call runs that many blocks' rows, block after block in
     // y_own, shared_expert and the output (the owner rows in the head's block layout); the kernels loop over them.

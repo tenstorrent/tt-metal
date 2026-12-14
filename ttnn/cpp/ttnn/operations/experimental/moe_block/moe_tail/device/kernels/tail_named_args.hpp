@@ -10,7 +10,7 @@
 // Which kernel takes which names:
 //   latent engine, engine_dram_reader / engine_row_exchange_writer (engine_common.hpp): the engine group, the row
 //     blocks and kTransportMask; the reader also kRowsBlockStrideBytes, kSharedExpertBlockStrideBytes, kMaxShareTiles
-//     and kOutputBlockStrideBytes and kShiftLowerHalf; the writer also kReductionColumn
+//     and kOutputBlockStrideBytes; the writer also kReductionColumn
 //   latent engine, engine_norm_projection_compute: kKHalfTiles, kEngineColumns, kMaxShareTiles,
 //     kInverseLatentDimBits, kNormEpsBits, kExchangeTiles, kRowBlocks, kMaxSteps
 //   latent engine, gather_port_staging_reader / gather_port_fabric_sender (gather_port_common.hpp): the gather port
@@ -51,7 +51,6 @@ inline constexpr const char* kNumPairs = "num_pairs";
 inline constexpr const char* kSecondFinishTile = "second_finish_tile";
 inline constexpr const char* kReductionColumn = "reduction_column";
 inline constexpr const char* kPanelColumns = "panel_columns";
-inline constexpr const char* kShiftLowerHalf = "shift_lower_half";
 inline constexpr const char* kFinishWorkers = "finish_workers";
 inline constexpr const char* kResidentBlocks = "resident_blocks";
 inline constexpr const char* kMaxSteps = "max_steps";
@@ -63,10 +62,6 @@ inline constexpr const char* kNormEpsBits = "norm_eps_bits";                    
 inline constexpr const char* kTransportMask = "transport_mask";  // 0 uses the standard whole-tile schedule
 inline constexpr const char* kTilesPerPacket = "tiles_per_packet";
 inline constexpr const char* kLandedGroupColumns = "landed_group_columns";
-inline constexpr const char* kStagingCb = "staging_cb";
-inline constexpr const char* kPacketCountCb = "packet_count_cb";
-inline constexpr const char* kPollCb = "poll_cb";
-inline constexpr const char* kLandingCb = "landing_cb";
 
 // ---- the all-to-all (the workers; port_common.hpp, the ports) ----
 inline constexpr const char* kOutputSlots = "output_slots";

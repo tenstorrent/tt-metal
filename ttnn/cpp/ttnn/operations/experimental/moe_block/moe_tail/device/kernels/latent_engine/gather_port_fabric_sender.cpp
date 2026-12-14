@@ -5,7 +5,7 @@
 // gather_port_fabric_sender: a latent engine gather port's fabric sender - the latent all-gather into the next chip
 // Runs on: latent engine gather port cores (plan.port_cores, last column or first row), RISCV_0 (BRISC), NoC 1
 // Responsibilities:
-//  - pops groups from the active staging buffer and their packet counts from packet_count_cb
+//  - pops groups from the active staging buffer and their packet counts from CB_PORT_PACKET_COUNTS
 //  - sends every packet of its units over the fabric into the next chip's engine cores' landing slots (L1); a
 //    watcher's last share of a group carries a fused increment on that core's landed word
 //  - fence, each row block: after the zero gate (PORT_WRITER_GO_SEM) sends its ready to the port writing into this
@@ -23,7 +23,7 @@ using namespace tt::tt_fabric;
 
 void kernel_main() {
     moe_block_args::load();  // (my args: this chip's block of the DRAM table, common/args_table.hpp)
-    const uint32_t landing_base = get_write_ptr(landing_cb);
+    const uint32_t landing_base = get_write_ptr(CB_LANDING);
     size_t arg_index = 0;
     // (the next chip's landed words; my ready word, which the previous chip's port increments)
     const uint32_t words_base = get_write_ptr(CB_STEP_WORDS), ready_address = moe_block_args::arg(arg_index++);
@@ -78,15 +78,15 @@ void kernel_main() {
         auto next_group = [&]() {
             if (group_packets > 0) {
                 noc_async_writes_flushed();  // (the group's packets and headers have left L1)
-                cb_pop_front(staging_cb, group_pages);
+                cb_pop_front(CB_PORT_STAGING, group_pages);
             }
             {
                 DeviceZoneScopedN("TP-SGWAIT");  // (the reader's next group not read yet)
-                cb_wait_front(packet_count_cb, 1);
+                cb_wait_front(CB_PORT_PACKET_COUNTS, 1);
             }
-            group_packets = *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_read_ptr(packet_count_cb));
-            cb_pop_front(packet_count_cb, 1);
-            cb_wait_front(staging_cb, group_pages);
+            group_packets = *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_read_ptr(CB_PORT_PACKET_COUNTS));
+            cb_pop_front(CB_PORT_PACKET_COUNTS, 1);
+            cb_wait_front(CB_PORT_STAGING, group_pages);
             group_index = 0;
         };
         for (uint32_t unit_index = 0; unit_index < num_units; ++unit_index) {
@@ -104,7 +104,7 @@ void kernel_main() {
                     const uint32_t owner_y = !finish_workers || y ? y : coord >> 24;
                     const uint64_t destination =
                         get_noc_addr(owner_x, owner_y, landing + step * max_share_tiles * tile_bytes + offset, 0);
-                    const uint32_t packet = get_read_ptr(staging_cb) + group_index * staging_pages * tile_bytes;
+                    const uint32_t packet = get_read_ptr(CB_PORT_STAGING) + group_index * staging_pages * tile_bytes;
                     auto* header = headers[group_index];
                     if (notify) {
                         header->to_noc_fused_unicast_write_atomic_inc(
@@ -127,7 +127,7 @@ void kernel_main() {
         }
         if (group_packets > 0) {
             noc_async_writes_flushed();
-            cb_pop_front(staging_cb, group_pages);
+            cb_pop_front(CB_PORT_STAGING, group_pages);
         }
     }
     connection.close();

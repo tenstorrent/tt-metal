@@ -6,8 +6,8 @@
 // Runs on: latent engine gather port cores (plan.port_cores, last column or first row), RISCV_1 (NCRISC), NoC 0
 // Responsibilities:
 //  - polls the owner engine cores' landed words (CB_STEP_WORDS) and reads the landed / tilized shares from their
-//    landing slots (landing_cb, L1) over NoC 0, two groups in flight (transaction ids)
-//  - pushes each group to the active staging buffer and its packet count to packet_count_cb
+//    landing slots (CB_LANDING, L1) over NoC 0, two groups in flight (transaction ids)
+//  - pushes each group to the active staging buffer and its packet count to CB_PORT_PACKET_COUNTS
 //  - waits on the zero gate (PORT_READER_GO_SEM) each row block; counts in on the engine gate lead's
 //    BLOCK_GATE_COUNT_SEM when done with a block
 
@@ -17,7 +17,7 @@
 
 void kernel_main() {
     moe_block_args::load();  // (my args: this chip's block of the DRAM table, common/args_table.hpp)
-    const uint32_t landing_base = get_write_ptr(landing_cb), poll = get_write_ptr(poll_cb);
+    const uint32_t landing_base = get_write_ptr(CB_LANDING), poll = get_write_ptr(CB_PORT_POLL);
     size_t arg_index = 0;
     const uint32_t words_base = get_write_ptr(CB_STEP_WORDS);  // (the owners' landed words: counted per block)
     const uint32_t num_units = moe_block_args::arg(arg_index++);
@@ -29,22 +29,22 @@ void kernel_main() {
     const uint32_t lead_xy = moe_block_args::arg(pair_ys + num_pairs);  // (the engine's gate lead: x | y << 16)
     volatile tt_l1_ptr uint32_t* poll_word = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(poll);
     // A group reserves one padded block. Push its pages before publishing the packet
-    // count in packet_count_cb - a share not landed yet ends the group early (never hold read packets while waiting)
-    // (two groups in flight: a group's pages pushed once its reads are issued, its packet count (what the sender waits
-    // for first) once they landed - its transaction id's barrier, after the next group's reads went out: a barrier a
-    // group was the reader's - and the gather's - pace, ~16 GB/s a link of 23.7)
+    // count in CB_PORT_PACKET_COUNTS - a share not landed yet ends the group early (never hold read packets while
+    // waiting) (two groups in flight: a group's pages pushed once its reads are issued, its packet count (what the
+    // sender waits for first) once they landed - its transaction id's barrier, after the next group's reads went out: a
+    // barrier a group was the reader's - and the gather's - pace, ~16 GB/s a link of 23.7)
     uint32_t packets = 0, group_l1 = 0, transaction_id = 1, pending_packets = 0, pending_transaction_id = 0;
     auto land_pending = [&]() {
         if (pending_transaction_id) {
             noc_async_read_barrier_with_trid(pending_transaction_id);
-            cb_reserve_back(packet_count_cb, 1);
-            *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(packet_count_cb)) = pending_packets;
-            cb_push_back(packet_count_cb, 1);
+            cb_reserve_back(CB_PORT_PACKET_COUNTS, 1);
+            *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(CB_PORT_PACKET_COUNTS)) = pending_packets;
+            cb_push_back(CB_PORT_PACKET_COUNTS, 1);
             pending_transaction_id = 0;
         }
     };
     auto flush = [&]() {
-        cb_push_back(staging_cb, group_pages);
+        cb_push_back(CB_PORT_STAGING, group_pages);
         land_pending();
         pending_packets = packets, pending_transaction_id = transaction_id, transaction_id = 3 - transaction_id,
         packets = 0;
@@ -150,8 +150,8 @@ void kernel_main() {
                         }
                     }
                     if (packets == 0) {
-                        cb_reserve_back(staging_cb, group_pages);
-                        group_l1 = get_write_ptr(staging_cb);
+                        cb_reserve_back(CB_PORT_STAGING, group_pages);
+                        group_l1 = get_write_ptr(CB_PORT_STAGING);
                     }
                     noc_async_read_set_trid(transaction_id);
                     noc_async_read(

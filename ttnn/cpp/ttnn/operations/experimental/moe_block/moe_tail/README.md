@@ -44,7 +44,9 @@ transaction IDs to overlap reads and sends each packet with an inline fabric hea
 follows the model's payload limit and the destination's DRAM bank layout. The sender tracks the
 ready handshake and the arrival count across all row blocks.
 
-A worker holds up to 20 tile rows in L1 (at most 320 KiB). Larger calls reuse these slots.
+The planner sizes the output window against free L1 on both workers and ports. It reserves
+space for packet staging, counters, padding and arguments. Each worker holds up to 20 tile rows
+(at most 320 KiB). Larger calls reuse these slots. Planning fails if even one slot cannot fit.
 Each remote writer holds its compute output until each carrying port finishes
 its last read, clears the counters and signals the workers. Only then can compute overwrite the window.
 
@@ -56,7 +58,9 @@ the block. A partly live tile is processed in full.
 
 **All-to-all scheduling**
 
-Each direction sends its farthest destination first, using the fabric's route for ring ties.
+Each direction sends its farthest destination first. The planner reads routes from the mesh's
+first-hop table. A peer has one route and two target cores. On a ring tie the peer may send
+its reply through a different port from the one that receives our packets.
 Workers start the first destination in each direction together, space subsequent DRAM bursts by
 2,100 cycles and start local work last. The counters enforce all dependencies independently of
 these timing offsets.
@@ -92,8 +96,9 @@ need no reset.
 ## Tests
 
 - `models/demos/deepseek_v3_d_p/tests/moe_block/test_moe_tail_all_to_all.py` checks the all-to-all
-  against PyTorch on a 4×4 torus and a TP line. It covers dense calls, preallocated output,
-  metadata changes on replay, empty tiles and worker window reuse.
+  against PyTorch on 4×4, 4×2 and 8×4 meshes, including a TP line. It covers dense calls,
+  preallocated output, metadata changes on replay, empty tiles, restarts after a gap within
+  a block, the full 64-tile live mask and worker window reuse.
 
 - `tests/ttnn/unit_tests/operations/experimental/moe_block/test_moe_tail_lb.py` (a LoudBox, SP 2 x TP 4; GLM-5.3 and
   Kimi-K3): accuracy vs torch, determinism and traced device time.

@@ -71,7 +71,8 @@ void kernel_main() {
     const uint32_t sum_base = get_write_ptr(CB_SUM_OF_SQUARES);
     const uint32_t peer_base = get_write_ptr(CB_EXCHANGE_RECEIVE);
     auto extra = [&](uint32_t i) { return moe_block_args::arg(chunk_order + num_chunks + i); };
-    constexpr bool shift_lower_half = get_named_compile_time_arg_val(moe_tail_named_args::kShiftLowerHalf) != 0;
+    constexpr uint32_t transport_mask = get_named_compile_time_arg_val(moe_tail_named_args::kTransportMask);
+    constexpr bool shift_lower_half = transport_mask == moe_tail_transport::kRectangular;
     auto broadcast = [&](uint32_t from, uint32_t to) {
         // The leader belongs to the upper rectangle. Every startup and weight
         // gate must also reach the shifted lower rectangle.
@@ -141,9 +142,9 @@ void kernel_main() {
         }
     };
     // Match the compute kernel's CB_ONES wait on every block layout.
-    constexpr uint32_t transport_mask = get_named_compile_time_arg_val(moe_tail_named_args::kTransportMask);
     constexpr bool short_projection = moe_tail_transport::is_short_projection(transport_mask, row_blocks, max_steps);
     constexpr bool linked_weights = use_weight_flags(transport_mask);
+    static_assert(!finish_workers || reader_exchange);
     // Pair zero can read its first tile while the step counters are cleared.
     const bool writer_only_input = !split_input && writer_reads_input(share_k_first, pair);
     const bool issued = linked_weights && row_blocks == 1 && pair == 0 && !writer_only_input && own_steps;
@@ -304,7 +305,6 @@ void kernel_main() {
             ((finish_workers || edge_finish) && (column_tiles == 6 || second)) ? steps - local_last : 0;
         if (delegated) {
             constexpr uint32_t fp32_tile_bytes = moe_block_tiles::kFp32TileBytes;
-            constexpr uint32_t finished_cb = 5;
             // Two gate coordinates precede the helper on rectangular rows.
             // The folded layout passes three coordinates.
             constexpr uint32_t helper_arg = edge_finish ? 2 : 3;
@@ -314,18 +314,19 @@ void kernel_main() {
             noc_semaphore_wait_min(semaphore(FINISH_BASE_SEM), 1);
             const uint32_t base = *semaphore(FINISH_BASE_SEM);
             for (uint32_t step = 0; step < delegated; ++step) {
-                cb_wait_front(finished_cb, 6);
+                cb_wait_front(CB_FINISHED, 6);
                 cb_wait_front(CB_SUM_OF_SQUARES, 1);
                 if (finish_workers && block) {
                     noc_semaphore_wait_min(semaphore(FINISH_CREDIT_SEM), step + 1);
                 }
                 const uint32_t slot = finish_workers ? 2 * step + second : block * steps + step;
-                const uint32_t target = base + (slot * finish_group_pages + half * finish_half_pages) * fp32_tile_bytes;
-                noc_async_write(get_read_ptr(finished_cb), dst(target), column_tiles * fp32_tile_bytes);
+                const uint32_t target =
+                    base + (slot * moe_tail_finish::group_pages + half * moe_tail_finish::half_pages) * fp32_tile_bytes;
+                noc_async_write(get_read_ptr(CB_FINISHED), dst(target), column_tiles * fp32_tile_bytes);
                 noc_async_write(get_read_ptr(CB_SUM_OF_SQUARES), dst(target + 6 * fp32_tile_bytes), fp32_tile_bytes);
                 noc_async_write_barrier();
                 noc_semaphore_inc(dst(get_semaphore(2 * second + half)), 1);
-                cb_pop_front(finished_cb, 6);
+                cb_pop_front(CB_FINISHED, 6);
                 cb_pop_front(CB_SUM_OF_SQUARES, 1);
             }
             if (!local_last) {
@@ -409,7 +410,7 @@ void kernel_main() {
             }
             noc_async_read_barrier();
             cb_push_back(CB_SHARED_EXPERT, partition.pages());
-            if (reader_exchange || local_last) {
+            if (reader_exchange) {
                 exchange(step, pack_ready);
             }
             // Compute finishes step g-1 after projecting g. The residual CB holds
