@@ -444,3 +444,37 @@ Next step at each wake (the probe names the case): as in the section above; bf16
 `ROWS authors bf16 vs authors fp32 (4-step text): velocity PCC f1..fN | latent after` and the one-line reading for the
 drift (tell task 1843 by the note). At the end also: Quad note (c21u08), remove the task folders on both boxes, close
 ledger #10053, #10096, #10140, #10183.
+
+## 22:40 PST 12-13 (run 7223)
+
+- 4-step text compare is in and posted (22:20 PST, `ROWS flash 4-step vs authors:`); `rows/text4.read` touched.
+  text dense: velocity PCC f1..f4 0.9976 0.9238 0.9322 0.9144 | final latent 0.8757 | rel err % 6.85 38.94 36.62 41.11,
+  final 49.16 | latent after f1..f4 PCC 1.0000 0.9900 0.9034 0.8757 | audio velocity PCC 0.9988 0.9968 0.9937 0.9773,
+  final 0.9879 | clip PSNR 16.30 dB (min 16.16), PCC 0.7535, flicker ours/ref 3.848 (still blocks 1.969).
+  Sigma grid gap 0, start noise rel err 0. Same picture as the 6-step text rows: forward 1 agrees, drift from forward 2.
+- Update 22:15 PST (move the 6-step first + last render to yyz2-c31u02): NOT done. While I staged, the box went under
+  machine-wide hold 42 (Quad: two soft reboots and a deliberate host crash from 22:40 PST; ends 01:15 PST); the hook
+  refuses every ssh there. I stopped my own three copies by pid. The render stays in the yyz2-c21u08 queue (mid1792.sh).
+  On yyz2-c31u02 (not verified since the hold): `/mnt/raid/smarton/fasth3-t1792/lane/models/` with flash shard 1 of 6
+  and vae shards 1 and 3 of 3 (public files, sha256 checked by the copy lane); no rig. Ledger #10237 (end 08:30 PST).
+- Staging there takes minutes, not hours: `ttp copy` lets the box fetch a big file from its public origin when a
+  `<file>.url` file lies beside the source (398 MB in 13 s). `stage-c31-1792.sh weights` now does this
+  (`/home/smarton/fasth3/data/flash-authors-ref/stage-c31-w`: links + .url files); `rig` accepts a folder that holds
+  only `lane/`; `start` defaults to `fl:4:bfloat16`.
+- Update 22:28 PST / order o919: yyz2-c21u08 answers (22:29 PST, load 26), the 4-step text bf16 control runs
+  (pid 2875882, forward 1 block 32/50 at 786 s, about 20 min a forward). Four `CHECKPOINT task 1792:` notes written
+  (every render saves `forwardNN.pt` and resumes from the last one: yes for all). No render moved or restarted.
+- Update 22:18 PST: no further render on yyz2-d35u02 after `ref-fl-s42-f4`. When it is DONE and relayed: check that no
+  FastH3 render is left there (task 1825's fold check runs on CPUs 8-31; if it still runs, 1825 sends the note), else
+  `ttp note --reply 6dc2febfbef76978 "<nothing of FastH3 runs on yyz2-d35u02 since HH:MM PST ...> [Authored by AI]"`.
+
+Times told (DUE note 22:33 PST): bf16 forward-2 reading about 23:15 PST, control ends about 00:00 PST (yyz2-c21u08);
+4-step first + last: render ends about 00:05 PST on yyz2-d35u02, rows about 00:50 PST (o900 due 02:00);
+6-step first + last: starts when the bf16 control ends, rows about 03:30 PST on yyz2-c21u08 (o879 due 04:15).
+Obligation progress filed 22:35 PST for o879, o900, o893.
+
+4-step first + last bf16 control (planned, not started): only if `ttp machines status yyz2-c31u02` shows no hold
+(after 01:15 PST) and it can end before 08:30 PST (about 2.5 h): `stage-c31-1792.sh weights`, `rig`,
+`JOBS2=fl:4:bfloat16 stage-c31-1792.sh start`; its output is compared on yyz2-c21u08 with `cmpref1792.py` against
+`ref-fl-s42-f4` (relay through this host). Else it waits for Quad's free note for yyz2-d35u02, or is dropped with a
+note (the text bf16 control already answers number format against port).
