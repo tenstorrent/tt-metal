@@ -21,3 +21,22 @@ no wait for task 1792's queue (its render runs beside on CPUs 32-55), memory wai
 Render 24 threads, nice 19, CPUs 8-31, about 3 h: rows about 00:30 PST 12-14, latest 02:00. Job log /mnt/raid/smarton/fasth3-t1825fold/job.log, state file `state`.
 Next: when `ttp detach --check --host yyz2-d35u02 ...fold1825.rc` passes: readfold1825.sh must be edited for host d35u02 (it fetches from c21u08: check its H line), then
 ROWS note, `ttp note --to sulphur`, result.json message, close #10175 after fetching, tp-commit --check.
+
+Run 7265, 00:10 PST 12-14 (coordinator update 23:58 PST 12-13, owner's agent msg 5706): the render is paused, not failed.
+- Read at 00:04 PST (one ssh, read only): state `running`; render pid 1423027 in state T (SIGSTOP by the coordinator at 23:54:45 PST
+  for the serving project's stream timing on d35u02); job script pid 1416237 waits on it. 1-minute load 4.75.
+- Render launch 20:14 PST 12-13. Forwards: 42.9 / 46.8 / 48.7 / 50.7 min, forward 4 done 23:26:15 PST, final-latents.pt written
+  (sha256 3b4795bdd1b1a386, std 1.9972; fp32 arm on record: 6c7328a4ef3955a9, std 1.9971). The decode ran 28.5 min before the pause
+  (the fp32 render's decode took 26.9 min on c31u02, its forwards 38 min each): about 5 to 10 min of decode and save are left.
+- The coordinator sends SIGCONT at the serving project's done note, 00:45 PST at the latest. Do NOT relaunch. Only if at a wake after
+  00:50 PST the pid is still in state T: `ssh yyz2-d35u02 kill -CONT 1423027` and note the time. No new CPU render on d35u02
+  (new ones go to yyz2-d26u08).
+- Risk seen, nothing done about it: the job's memory watcher ends our render when under 40 GB are available (137 GB at forward 4).
+  If that happens the forwards and final-latents.pt are kept: a relaunch redoes the decode only, and it would go to the coordinator
+  first as a STOP note (a relaunch on d35u02 is a new CPU run there).
+- readfold1825.sh already reads from d35u02 (H line checked). Wait probe: tt-project/t1825/wait1825.sh (job ended, or past 00:50 PST
+  and still state T).
+- Next, at the wake: (state T after 00:50 PST: SIGCONT, note, wait again) else `bash tt-project/t1825/readfold1825.sh` (exit 75: run
+  again), copy kept in /home/smarton/fasth3/data/fold-check/read; ROWS note; `ttp note --to sulphur`; update 22:18 PST: check no
+  FastH3 process of ours is left on d35u02 (task 1792's render may still run: then task 1792 sends Quad's reply); remove our folder
+  by the removal rule and close ledger #10175; result.json with cells fp32-arm and device-fold-arm; tp-commit --check.
