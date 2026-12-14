@@ -113,11 +113,9 @@ constexpr uint32_t cb_h_local = 2;       // this core's h columns of the chunk
 constexpr uint32_t cb_h_gathered = 3;    // h of every column of the row (the down's input)
 constexpr uint32_t cb_partial_sums = 5;  // fp32 partials (packer L1 accumulation): gate / up's, the down's scratch
 
-// The matmuls' fidelities, named at every call (shared_expert.hpp matmul_block_init_at / matmul_block_at): the
-// router's logits at HiFi3 (the routing picks need it); the shared expert's gate / up / down at the kernel's configured
-// fidelity (the compute config's math_fidelity: MoEDtypes::shared_fidelity, HiFi2 by default)
+// The router needs HiFi3 for routing picks. Gate, up and down use the configured
+// shared-expert fidelity (HiFi2 by default).
 constexpr MathFidelity router_logits_fidelity = MathFidelity::HiFi3;
-constexpr MathFidelity shared_expert_fidelity = configured_fidelity;
 
 // The core's program of ops (ReduceScatterPlan::compute_args, ChipProgram::prep_compute): an op is kind | index << 8
 enum class OperationKind : uint32_t {
@@ -238,32 +236,52 @@ void router_logits() {
     }
 }
 
-// One K step of a wide pass's window into DEST (in0_tiles: the step's in0 tiles), ready to pack
-FORCE_INLINE void matmul_window(
-    uint32_t in0_cb,
-    uint32_t in0_width,
-    const uint32_t* in0_tiles,
-    uint32_t k_tiles,
+// The Blackhole row MOP issues a full reuse row at a time. All shared projections
+// use 32x32 tiles and keep the same block shape from init through the last K step.
+constexpr bool shared_expert_row_mop = true;
+
+// X rows and K steps are contiguous. Weights advance by the entire pass width, even for a narrow window.
+FORCE_INLINE void gate_up_step(uint32_t pass_width, uint32_t first_column, uint32_t columns) {
+    matmul_block_k<shared_expert_row_mop>(
+        cb_x,
+        cb_w,
+        0,
+        first_column,
+        0,
+        /*transpose=*/false,
+        columns,
+        row_tiles_per_core,
+        k_step_tiles,
+        k_step_tiles,
+        pass_width);
+}
+
+// Gathered H has a separate block for each producer. Use its precomputed
+// offsets to preserve K order across the gaps between those blocks.
+FORCE_INLINE void down_window(
+    const uint32_t* h_tiles,
     uint32_t pass_width,
+    uint32_t first_row,
     uint32_t first_column,
+    uint32_t rows,
     uint32_t columns,
     uint32_t& init_columns) {
     if (columns != init_columns) {
-        matmul_block_init_at<shared_expert_fidelity>(in0_cb, cb_w, 0, columns, row_tiles_per_core, in0_width);
+        matmul_block_init<shared_expert_row_mop>(cb_h_gathered, cb_w, false, columns, rows, max_column_pairs);
         init_columns = columns;
     }
     tile_regs_acquire();
-    for (uint32_t k = 0; k < k_tiles; ++k) {
-        matmul_block_at<shared_expert_fidelity>(
-            in0_cb,
+    for (uint32_t k = 0; k < down_k_step_tiles; ++k) {
+        matmul_block<shared_expert_row_mop>(
+            cb_h_gathered,
             cb_w,
-            in0_tiles[k],
+            h_tiles[k] + first_row * max_column_pairs,
             k * pass_width + first_column,
             0,
             false,
             columns,
-            row_tiles_per_core,
-            in0_width);
+            rows,
+            max_column_pairs);
     }
     tile_regs_commit();
     tile_regs_wait();
@@ -350,10 +368,6 @@ FORCE_INLINE void finish_pending_window(PendingPass& pending) {
 void process_row_block(const SharedExpertComputeArgs& args, uint32_t& output_tiles_pushed) {
     router_logits();
     expert_activation::init<activation>();
-    uint32_t x_tiles[k_step_tiles];  // (a gate / up step's x tiles: in order)
-    for (uint32_t k = 0; k < k_step_tiles; ++k) {
-        x_tiles[k] = k;
-    }
     uint32_t live_chunks = row_chunks;
     if constexpr (skip_padding_chunks) {
         // (a padded forward: the row chunks up to the last with a real row - the BRISC's word)
@@ -507,15 +521,15 @@ void process_row_block(const SharedExpertComputeArgs& args, uint32_t& output_til
                             for (uint32_t window = 0; window < windows; ++window) {
                                 const uint32_t first_column = window * window_columns;
                                 const uint32_t columns = std::min(window_columns, pass_width - first_column);
-                                matmul_window(
-                                    cb_x,
-                                    k_step_tiles,
-                                    x_tiles,
-                                    k_step_tiles,
-                                    pass_width,
-                                    first_column,
-                                    columns,
-                                    init_columns);
+                                if (columns != init_columns) {
+                                    matmul_block_init<shared_expert_row_mop>(
+                                        cb_x, cb_w, false, columns, row_tiles_per_core, k_step_tiles);
+                                    init_columns = columns;
+                                }
+                                tile_regs_acquire();
+                                gate_up_step(pass_width, first_column, columns);
+                                tile_regs_commit();
+                                tile_regs_wait();
                                 pack_reconfig_l1_acc(shard > 0 || step > 0);
                                 for (uint32_t row = 0; row < row_tiles_per_core; ++row) {
                                     for (uint32_t column = 0; column < columns; ++column) {
@@ -567,23 +581,12 @@ void process_row_block(const SharedExpertComputeArgs& args, uint32_t& output_til
                         cb_pop_front(cb_partial_sums, pass_tiles);
                         reconfig_data_format_srca(cb_partial_sums, cb_w);
                     }
-                    matmul_block_init_at<shared_expert_fidelity>(
+                    matmul_block_init<shared_expert_row_mop>(
                         cb_x, cb_w, /*transpose=*/0, pass_width, row_tiles_per_core, k_step_tiles);
                     for (uint32_t step = 0; step < k_steps_per_shard; ++step) {
                         cb_wait_front(cb_x, row_tiles_per_core * k_step_tiles);
                         cb_wait_front(cb_w, w_slot_tiles);
-                        for (uint32_t k = 0; k < k_step_tiles; ++k) {
-                            matmul_block_at<shared_expert_fidelity>(
-                                cb_x,
-                                cb_w,
-                                k,
-                                k * pass_width,
-                                0,
-                                /*transpose=*/false,
-                                pass_width,
-                                row_tiles_per_core,
-                                k_step_tiles);
-                        }
+                        gate_up_step(pass_width, 0, pass_width);
                         cb_pop_front(cb_x, row_tiles_per_core * k_step_tiles);
                         cb_pop_front(cb_w, w_slot_tiles);
                     }
@@ -678,6 +681,11 @@ void process_row_block(const SharedExpertComputeArgs& args, uint32_t& output_til
                         cb_reserve_back(cb_partial_sums, down_scratch_tiles);
                     }
                     reconfig_data_format(cb_w, cb_h_gathered);
+                    // Split wide two-row passes by row. A whole row fits in one DEST half,
+                    // so odd widths (e.g. 2x3) use the same MOP shape throughout the pass.
+                    static_assert(row_tiles_per_core <= 2);
+                    const bool split_rows = row_tiles_per_core > 1 && windows > 1;
+                    const uint32_t rows = split_rows ? 1 : row_tiles_per_core;
                     uint32_t init_columns = 0, h_column = 0;
                     uint32_t h_columns_waited = 0;
                     for (uint32_t step = 0; step < down_k_steps; ++step) {
@@ -700,22 +708,16 @@ void process_row_block(const SharedExpertComputeArgs& args, uint32_t& output_til
                         }
                         pack_reconfig_data_format(reduce_scatter_hold_cb);  // (fp32: the hold and the slots alike)
                         for (uint32_t window = 0; window < windows; ++window) {
-                            const uint32_t first_column = window * window_columns;
-                            const uint32_t columns = std::min(window_columns, pass_width - first_column);
-                            matmul_window(
-                                cb_h_gathered,
-                                max_column_pairs,
-                                h_tiles,
-                                down_k_step_tiles,
-                                pass_width,
-                                first_column,
-                                columns,
-                                init_columns);
+                            const uint32_t first_row = split_rows ? window : 0;
+                            const uint32_t first_column = split_rows ? 0 : window * window_columns;
+                            const uint32_t columns =
+                                split_rows ? pass_width : std::min(window_columns, pass_width - first_column);
+                            down_window(h_tiles, pass_width, first_row, first_column, rows, columns, init_columns);
                             pack_reconfig_l1_acc(step > 0);
-                            for (uint32_t row = 0; row < row_tiles_per_core; ++row) {
+                            for (uint32_t row = first_row; row < first_row + rows; ++row) {
                                 for (uint32_t column = 0; column < columns; ++column) {
                                     pack_tile<true>(
-                                        row * columns + column,
+                                        (row - first_row) * columns + column,
                                         to_hold[row] ? reduce_scatter_hold_cb : cb_partial_sums,
                                         (to_hold[row] ? row_base[row] : row * pass_width) + first_column + column);
                                 }

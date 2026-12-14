@@ -5,8 +5,8 @@
 // The shared expert's matmul-core kernels' helpers (shared_expert_compute, shared_expert_row_dataflow,
 // shared_expert_column_dataflow - every engine kernel takes the shared_expert_* named args: head_engine_program.cpp):
 //   * global_row_tile: a chunk-local row tile's row tile of the call;
-//   * (compute) matmul_block_init_at<fidelity> / matmul_block_at<fidelity>: every matmul of the head's compute kernels
-//     names its fidelity at the call site.
+//   * The router uses matmul_block_init_at / matmul_block_at for HiFi3 logits.
+//     The shared projections use the kernel's configured math fidelity.
 #pragma once
 
 #include <cstdint>
