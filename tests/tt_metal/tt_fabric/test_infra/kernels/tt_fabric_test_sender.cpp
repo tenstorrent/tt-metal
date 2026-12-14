@@ -122,6 +122,7 @@ void kernel_main() {
     uint32_t stream_counts[NUM_TRAFFIC_CONFIGS];
     uint32_t stream_lap_period = 0;
     uint32_t stream_lead_idle = 0;
+    uint32_t stream_start_delay = 0;
     if constexpr (STREAM_MODE) {
         stream_repeat = get_local_arg_val<uint32_t>(local_args_idx++);
         for (uint8_t i = 0; i < NUM_TRAFFIC_CONFIGS; i++) {
@@ -136,6 +137,7 @@ void kernel_main() {
             stream_lap_period = get_local_arg_val<uint32_t>(local_args_idx++);
             stream_lead_idle = get_local_arg_val<uint32_t>(local_args_idx++);
         }
+        stream_start_delay = get_local_arg_val<uint32_t>(local_args_idx++);
     }
     // D1: the monitored segment's index, and the gate's block length in laps.
     [[maybe_unused]] uint32_t stream_monitor_segment = 0;
@@ -267,6 +269,10 @@ void kernel_main() {
         [[maybe_unused]] DeliveryStamps stamps(sender_config->get_result_buffer_address());
         // Laps that sent their packets (all of them unless the stream is gated).
         uint32_t laps_sent = stream_repeat;
+        // A start delay is waited once here, before the timed loop, so lap logs and the profiler exclude it.
+        if (stream_start_delay != 0) {
+            stream_idle_wait(stream_start_delay);
+        }
         const uint64_t loop_start = get_timestamp();
         // A gated stream (an interferer, not scored) takes the nested loops, where skipping a lap is one branch.
         if (lap_length <= MAX_FLAT_LAP && !STREAM_GATED) {

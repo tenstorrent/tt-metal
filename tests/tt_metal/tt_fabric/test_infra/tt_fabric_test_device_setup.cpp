@@ -1586,6 +1586,8 @@ void TestDevice::create_sender_kernels() {
                 local_args.push_back(sender.stream_->lap_period);
                 local_args.push_back(sender.stream_->lead_idle);
             }
+            // Waited once before the first lap, outside the timed loop.
+            local_args.push_back(sender.stream_->start_delay);
             // D1 (experiment 07): the monitored segment, then the gate's block length.
             if (sender.stream_->monitor_segment.has_value()) {
                 TT_FATAL(benchmark_mode_, "Core {}: delivery monitoring runs in benchmark mode only", core);

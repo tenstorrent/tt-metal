@@ -207,6 +207,9 @@ struct ParsedTrafficPatternConfig {
     // Paced laps: each lap starts lap_period cycles after the previous one (or at once if it overran), so
     // senders with different laps stay in phase. The lap metric is then each lap's work time, without the pad.
     std::optional<uint32_t> lap_period;
+    // Cycles the stream sender waits once before its first lap, outside its timed loop (exp 29: lets a measured stream
+    // start after flows that launch late, so the two overlap for the stream's whole run).
+    std::optional<uint32_t> start_delay;
     // Gated stream (D1 interferer): lap k sends only when (k / gate_block) is odd, so a run starts and ends OFF.
     std::optional<uint32_t> gate_block;
     std::optional<HostRdmaSchedule> rdma_schedule;  // `schedule:` of a source: host_rdma pattern (exp 09)
@@ -223,6 +226,8 @@ struct StreamProgram {
     // is waited at the start of every lap instead of after its last packet.
     uint32_t lap_period = 0;
     uint32_t lead_idle = 0;
+    // Cycles waited once before the first lap, not timed (see ParsedTrafficPatternConfig::start_delay).
+    uint32_t start_delay = 0;
     // D1: the monitored segment (an index into counts) and its receivers' calibration hold; the gate's block length
     // (0: not gated).
     std::optional<uint32_t> monitor_segment;

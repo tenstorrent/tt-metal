@@ -176,6 +176,9 @@ ParsedTrafficPatternConfig YamlConfigParser::parse_traffic_pattern_config(const 
         config.lap_period = parse_scalar<uint32_t>(pattern_yaml["lap_period"]);
         TT_FATAL(config.lap_period.value() > 0, "'lap_period' must be at least 1 cycle");
     }
+    if (pattern_yaml["start_delay"]) {
+        config.start_delay = parse_scalar<uint32_t>(pattern_yaml["start_delay"]);
+    }
     if (pattern_yaml["gate_block"]) {
         config.gate_block = parse_scalar<uint32_t>(pattern_yaml["gate_block"]);
         TT_FATAL(config.gate_block.value() > 0, "'gate_block' must be at least 1 lap");
@@ -3498,6 +3501,7 @@ void TestConfigBuilder::expand_streams(ParsedTestConfig& test) {
         TT_FATAL(
             !segment_patterns.empty(), "Test '{}': a stream needs at least one segment that sends packets", test.name);
         program.gate_block = stream_pattern.gate_block.value_or(0);
+        program.start_delay = stream_pattern.start_delay.value_or(0);
         if (stream_pattern.lap_period.has_value()) {
             // Paced laps: the leading idle runs at the start of every lap, on the lap grid.
             TT_FATAL(
