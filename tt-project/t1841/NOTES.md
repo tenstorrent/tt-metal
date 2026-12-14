@@ -122,3 +122,12 @@ Running:
   process is gone with no rc: then restart the chain with the command above (o919: reboots for tt-kmd 2.13.0 are planned).
 - Dump record read: errors [], missing [], 6 forwards, final latents kept, noise_same_as_t1808 true, rows video
   1008 + 72576, audio 510 + 810.
+
+## 22:41 PST 12-13 (run 7227, watcher fix)
+
+- Fault: `watch1841.sh` mirrored nothing while the chain ran. Its remote command ended with `cat .../chain1841.rc`,
+  which exits 1 until the chain ends, so the ssh counted as failed each time (watch/ files stayed at 22:24 PST).
+- Fix: the remote command now ends with `; true`. Old watcher `watch1841b` stopped by its pid (169440), the fixed one
+  runs as `watch1841c` (run 7227, wrapper pid 370266); first write 22:40:05 PST: watch/last.txt shows arm B in forward 1.
+- A later run starts it again only if `watch/seen` is older than 15 min:
+  `ttp detach --step none --idle-ok "one ssh every 10 min beside the render" watch1841d -- bash tt-project/t1841/watch1841.sh`

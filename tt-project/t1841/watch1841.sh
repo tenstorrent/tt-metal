@@ -7,7 +7,7 @@
 TTP=/home/smarton/fasth3/tt-metal/tt-project/harness/bin/ttp; R=/mnt/raid/smarton/fasth3-t1841; W=/home/smarton/fasth3/data/flash-voice-authors/watch; mkdir -p $W
 last=${WATCH_LAST:-$(date +%s)}; prev=$(cat $W/last.txt 2> /dev/null)
 for i in $(seq 150); do
-  if out=$(timeout 40 ssh -o BatchMode=yes -o ConnectTimeout=12 yyz2-d30u08 "grep -H . $R/rows-voice768.txt $R/rows-voice.txt 2> /dev/null | sed 's#.*/rows-##'; echo ==; tail -c 600 $R/detach/chain1841.log 2> /dev/null | tr '\r' '\n' | grep . | tail -n 1 | cut -c1-200; echo ==; cat $R/detach/chain1841.rc 2> /dev/null"); then
+  if out=$(timeout 40 ssh -o BatchMode=yes -o ConnectTimeout=12 yyz2-d30u08 "grep -H . $R/rows-voice768.txt $R/rows-voice.txt 2> /dev/null | sed 's#.*/rows-##'; echo ==; tail -c 600 $R/detach/chain1841.log 2> /dev/null | tr '\r' '\n' | grep . | tail -n 1 | cut -c1-200; echo ==; cat $R/detach/chain1841.rc 2> /dev/null; true"); then
     echo "$out" | sed '/^==$/,$d' > $W/rows.new && mv $W/rows.new $W/rows.txt
     line=$(echo "$out" | awk '/^==$/ {n++; next} n == 1' | tail -n 1 | tr -cd '[:print:]')
     rc=$(echo "$out" | awk '/^==$/ {n++; next} n == 2' | tail -n 1 | tr -cd '0-9')
