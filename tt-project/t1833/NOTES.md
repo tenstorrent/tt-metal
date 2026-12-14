@@ -63,3 +63,14 @@ Plan for the one job (label nr2):
   /home/smarton/fasth3/data/split-voice-newrefs/out1833/nr2, box-hours, read1833.py.
 
 Next step: write the kit, stage it (in/t1833 on the box), `ttp detach` the sender, note the JOB line.
+
+## State 21:35 PST (after the 4th compaction)
+
+Done: verdict rule (above), code read (section below in the results folder's read), drive1833.py (copy of the 1824
+driver + `-q<case>` prompt override at the end of a token + timed set-up calls `setup_calls` + `prompt_case`).
+Not yet: job1833.sh, job.procs, send1833.sh, read1833.py; nothing staged on the box, no job sent.
+Plan (label nr2): card process 22 clips (kinds by change from the clip before: steady, voice swapped, pictures
+swapped, new pictures, 3 or more each; then 6 clips where pictures change with the prompt kept, or the prompt
+changes with the pictures kept, to tell picture content from layout), plain process warm-up + 7 clips.
+Route: `tt-device-mcp run-bg -t 600 --preemptable` on yyz2-d30u08 (update 21:27 and 21:33 PST), no box lock wait.
+Next step: write the four files, `bash -n`, stage, `ttp detach t1833send ... send1833.sh`, read rows, hand off.
