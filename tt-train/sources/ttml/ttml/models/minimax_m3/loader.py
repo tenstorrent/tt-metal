@@ -49,21 +49,44 @@ def checkpoint_reader(directory, prefix: str = "language_model.") -> Callable[[s
     return lambda name: weights.get(name).numpy()
 
 
-def _assign(tensor: ttml.autograd.Tensor, array: np.ndarray) -> None:
-    """``array``, whole, into ``tensor``; each device gets its slice as ``tensor`` is laid out on the mesh."""
+def _without_leading_ones(shape) -> tuple[int, ...]:
+    dims = tuple(shape)
+    while dims and dims[0] == 1:
+        dims = dims[1:]
+    return dims
+
+
+def _check_shape(array: np.ndarray, target_shape, what: str) -> None:
+    if _without_leading_ones(array.shape) != _without_leading_ones(target_shape):
+        raise ValueError(f"{what}: checkpoint tensor {array.shape} does not match parameter {tuple(target_shape)}")
+
+
+def _assign(tensor: ttml.autograd.Tensor, array: np.ndarray, what: str) -> None:
+    """``array``, whole, into ``tensor``; each device gets its slice as ``tensor`` is laid out on the mesh.
+
+    Raises:
+        ValueError: ``array``'s shape isn't ``tensor``'s whole shape, leading 1s aside; ``what`` names it.
+    """
     array = np.ascontiguousarray(array, dtype=np.float32)
     if ttml.maybe_mesh() is None:
+        _check_shape(array, tensor.shape(), what)
         ttml.autograd.assign_numpy(tensor, array.reshape(tensor.shape()))
         return
     sharding = ttml.Sharding.from_tensor(tensor)
+    _check_shape(array, sharding.global_shape, what)
     ttml.autograd.assign_numpy(tensor, array.reshape(sharding.global_shape), mapper=sharding.derive_mapper())
+
+
+def _load(tensor: ttml.autograd.Tensor, read: Callable[[str], np.ndarray], name: str) -> None:
+    """Checkpoint tensor ``name`` into ``tensor``."""
+    _assign(tensor, read(name), name)
 
 
 def _load_swiglu(mlp: DeepSeekMLP, read: Callable[[str], np.ndarray], prefix: str) -> None:
     """The gate (``w1``), up (``w3``) and down (``w2``) projections of an MLP."""
-    _assign(mlp.w1.weight.tensor, read(prefix + "gate_proj.weight"))
-    _assign(mlp.w3.weight.tensor, read(prefix + "up_proj.weight"))
-    _assign(mlp.w2.weight.tensor, read(prefix + "down_proj.weight"))
+    _load(mlp.w1.weight.tensor, read, prefix + "gate_proj.weight")
+    _load(mlp.w3.weight.tensor, read, prefix + "up_proj.weight")
+    _load(mlp.w2.weight.tensor, read, prefix + "down_proj.weight")
 
 
 def load_router(moe: SparseMoEEP, read: Callable[[str], np.ndarray], prefix: str) -> None:
@@ -78,9 +101,9 @@ def load_router(moe: SparseMoEEP, read: Callable[[str], np.ndarray], prefix: str
         read: Reads a checkpoint tensor by name, as :func:`checkpoint_reader`'s result does.
         prefix: The layer's ``block_sparse_moe.`` key prefix.
     """
-    _assign(moe.gate.weight.tensor, read(prefix + "gate.weight"))
+    _load(moe.gate.weight.tensor, read, prefix + "gate.weight")
     bias = read(prefix + "e_score_correction_bias").astype(np.float64)
-    _assign(moe._expert_bias.tensor, (bias - bias.mean())[None, None, None, :])
+    _assign(moe._expert_bias.tensor, (bias - bias.mean())[None, None, None, :], prefix + "e_score_correction_bias")
 
 
 def _load_moe(moe: SparseMoEEP, read: Callable[[str], np.ndarray], prefix: str) -> None:
@@ -91,7 +114,7 @@ def _load_moe(moe: SparseMoEEP, read: Callable[[str], np.ndarray], prefix: str) 
         # The i-th parameter of each kind holds expert r * e_local + i on expert-parallel shard r.
         for params, name in ((moe.w_gate, "w1"), (moe.w_up, "w3"), (moe.w_down, "w2")):
             experts = [read(f"{prefix}experts.{r * moe.e_local + i}.{name}.weight") for r in range(ep_size)]
-            _assign(params[i].tensor, np.stack(experts)[:, None])
+            _assign(params[i].tensor, np.stack(experts)[:, None], f"{prefix}experts.*.{name}.weight")
     if moe.shared_experts is not None:
         _load_swiglu(moe.shared_experts, read, prefix + "shared_experts.")
 
@@ -106,12 +129,14 @@ def load_block(block, config, read: Callable[[str], np.ndarray], layer: int) -> 
         layer: The checkpoint layer.
     """
     prefix = f"model.layers.{layer}."
-    _assign(block.input_layernorm.weight.tensor, 1.0 + read(prefix + "input_layernorm.weight"))
-    _assign(block.post_attention_layernorm.weight.tensor, 1.0 + read(prefix + "post_attention_layernorm.weight"))
+    for norm in ("input_layernorm", "post_attention_layernorm"):
+        name = f"{prefix}{norm}.weight"
+        _assign(getattr(block, norm).weight.tensor, 1.0 + read(name), name)
 
     attention = {name: read(prefix + "self_attn." + name) for name in _ATTENTION_WEIGHTS}
     for name, array in weights_from_hf(config, attention).items():
-        _assign(getattr(block.self_attn, name.removesuffix(".weight")).weight.tensor, array)
+        proj = getattr(block.self_attn, name.removesuffix(".weight"))
+        _assign(proj.weight.tensor, array, f"{prefix}self_attn.{name}")
 
     if isinstance(block.mlp, SparseMoEEP):
         _load_moe(block.mlp, read, prefix + "block_sparse_moe.")
@@ -132,7 +157,8 @@ def load_hf_checkpoint(
         prefix: The text model's key prefix, ``language_model.`` in M3.1's multimodal checkpoint.
 
     Raises:
-        ValueError: ``layers`` doesn't name one checkpoint layer per block.
+        ValueError: ``layers`` doesn't name one checkpoint layer per block, or a checkpoint tensor doesn't have its
+            parameter's shape.
     """
     config = model.config
     layers = range(config.num_hidden_layers) if layers is None else layers
@@ -142,8 +168,8 @@ def load_hf_checkpoint(
 
     embedding = model.tok_emb.weight.tensor
     rows = read("model.embed_tokens.weight")
-    _assign(embedding, np.pad(rows, ((0, embedding.shape()[-2] - rows.shape[0]), (0, 0))))
-    _assign(model.fc.weight.tensor, read("lm_head.weight"))
-    _assign(model.ln_fc.weight.tensor, 1.0 + read("model.norm.weight"))
+    _assign(embedding, np.pad(rows, ((0, embedding.shape()[-2] - rows.shape[0]), (0, 0))), "model.embed_tokens.weight")
+    _load(model.fc.weight.tensor, read, "lm_head.weight")
+    _assign(model.ln_fc.weight.tensor, 1.0 + read("model.norm.weight"), "model.norm.weight")
     for block, layer in zip(model.blocks, layers):
         load_block(block, config, read, layer)
