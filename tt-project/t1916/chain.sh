@@ -5,7 +5,7 @@
 set -uo pipefail
 D=$(cd "$(dirname "$0")" && pwd); K=/home/smarton/fasth3/tt-metal/tt-project/harness/templates/broker-box
 export BROKER_BOX_STATE=$D/broker
-BOX=yyz2-d30u08; L=/mnt/raid/smarton/fasth3-d30u08; Q=$L/t1916; SHA=6529b06a6551; TREE=$Q/tree-$SHA; B=$L/build-a29b7b89691c
+BOX=yyz2-d30u08; L=/mnt/raid/smarton/fasth3-d30u08; Q=$L/t1916; SHA=03e000630779; TREE=$Q/tree-$SHA; B=$L/build-a29b7b89691c
 mkdir -p $D/broker $D/rows
 order() { # box order: while a task 1908 job runs or waits, send only after two reads 40 s apart show none
   local s seen=0 clear=0
