@@ -139,3 +139,31 @@ Next step, exactly:
 - Next: `ttp push --detach` from the land branch (bd5ff4ccf50e on tip dc803793a692); after it lands: `ttp note
   "landed: ..."`, serve line 1 (only if the pushed sha is bd5ff4ccf50e), note to sulphur (drafts.md 2, with the
   table-call rows), `bin/fasth3-gap-row`, box hours, clean-up of my folders on yyz2-d30u08, result.json.
+
+## 00:35 PST 12-14 (run 7272): landed, serve line moved, notes sent
+
+- `ttp push` landed bd5ff4ccf50eb7234ecdc47f401e9c4c3e2b77ae on ltx-rt at 00:31 PST 12-14 (same sha as the device
+  job's tree; marker `tt-project/state/pushes/t1856-20261214-082658-484778.json`).
+- `tt-project/t1856/after-land.sh` ran (stamps in `/home/smarton/fasth3/data/t1856/after-land/`): landed note; line 1 of
+  `/home/smarton/fasth3/private/serve/LTX-RT-SERVE.txt` moved dc803793a692 -> bd5ff4ccf50e at 00:32 PST (backup
+  `.bak-1214-t1856`); note to sulphur 638467053194d2d9 (820 characters); my folders on yyz2-d30u08 removed
+  (`t1856`, `in/t1856`, `bin/job1856.sh`; the shared tree-721c4cfd08d2 stays).
+- Note to ltx-rt-mac before the push: 8ac1bcd0f53e2395 (to `ltx-rt-mac@Steve-Martons-Mac`).
+- No gap-table row: `fasth3-gap-row` updates a row in place; the rows this could go under (ref2va-setup, task 966;
+  beyond-list, task 1812) hold another task's landing.
+- Read of job 066 beyond `read.txt` (28 clips; per clip windows from marks / forward_start_t / step_t / setup_calls):
+  - table call between forwards (full pass), changed clips: tip 0.065-0.086 (mean 0.075, n 6), head 0.035-0.061
+    (mean 0.044, n 10); ranges do not overlap. Small-pass call before the first forward: tip mean 0.057 (median 0.036,
+    one 0.167 outlier), head mean 0.027 (median 0.024).
+  - the whole gap between forwards did not resolve it: changed tip 0.809, head 0.882; steady tip 0.708, head 0.732
+    (same code on steady clips: block drift at load 60-74). Named steps: StateTensor.update 0.33-0.38 s a clip,
+    _pad_host_rows 0.04-0.06 s, prepare_static_sources 0.07 s; unnamed remainder 0.13-0.33 s a clip, no pattern by arm.
+  - stage sums (residue 0): steady head 0.734 + 0.018 + 6.657 (small 1.416, full 4.011, upscale 0.497, between 0.732)
+    + 1.311 + 0.789 + 0.153 = 9.662. Changed head 0.677 + 0.012 + 6.801 (1.433, 4.030, 0.455, 0.882) + 1.341 + 0.884
+    + 0.156 = 9.871. Changed tip 0.670 + 0.155 + 6.707 (1.387, 4.002, 0.509, 0.809) + 1.329 + 0.919 + 0.156 = 9.936.
+    Steady tip 0.728 + 0.012 + 6.688 + 1.365 + 0.814 + 0.148 = 9.756.
+  - bucket check against task 1833 (+0.057 s between forwards): `fasth3-reconcile bucket` flags 132 ms against 57 ms;
+    1833's number is the between-forwards part only (0.051 s full-pass call at load 31-40; here 0.075 s at load 60-74),
+    the 0.132 s also holds the small-pass call (0.057 mean, 0.036 median).
+- Shortfalls: job stopped at its 500 s budget after 28 of 36 clips; the tip arm has 2 clips a kind (spec: 3).
+- Next step: none but the hand-off (result.json in run 7272).
