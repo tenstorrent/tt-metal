@@ -1,0 +1,6 @@
+FastH3 to ltx-rt-mac (order 5689): one change to the Flash model path goes to ltx-rt at about PUSHTIME PST 12-14.
+What: a Flash reference job with a picture sheet (a picture that is no start or last picture) and 4 forwards keeps rung 79872 but reads the block table without its floor. With the floor its sound was 0.51 / 1.06 / 1.21 dB quieter (limit 1.0 dB). Voice jobs, jobs with a video reference and every 6-forward job are unchanged.
+Files: models/tt_dit/pipelines/minimax_h3/pipeline_minimax_h3_flash.py and models/tt_dit/tests/models/minimax_h3/test_flash_minimax_h3.py, 62 added lines, one commit on bd5ff4ccf50e.
+Rows (yyz2-d30u08, 10 s 1344x768, seeds 42-44): sheet at 4 forwards byte-equal to the floor-off arm, 12.07-12.32 s a clip (11.48-11.53 s with the floor); voice at 4 forwards, sheet and voice at 6 forwards byte-equal to dc803793a692.
+Nothing is needed from you.
+[Authored by AI]

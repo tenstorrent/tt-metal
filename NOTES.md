@@ -1,5 +1,23 @@
 # Task 1862 (run 7267): Flash floor for sheet jobs of 4 forwards
 
+## State at 01:03 PST 12-14 (after the 6th compaction)
+
+- Job t1862-j2 (broker job 075, tree-cfce12888e58): rc 7 after 478 s, load 51.31. Arms cs4, c4, cs done:
+  cs4 byte-equal with cs4o of tree-721c4cfd08d2 (12.22 / 12.07 / 12.32 s a clip; sound -25.69 / -20.18 / -17.52 dB,
+  the floor-off level), c4 byte-equal with c4 of 721c (11.30 / 11.34 / 11.35 s), cs byte-equal with cs of
+  tree-dc803793a692 (16.34 / 16.35 / 16.33 s). Table: `python3 scratch/cmp1862.py tree-cfce12888e58`.
+- Job t1862-j3 (broker job 081, same tree, arm c left) sent 00:57:21 PST; result in $TTP_RUN_DIR/t1862-j3.rc.
+  If rc 7 with arm c not done: read the picker, send t1862-j4 with the same arms.
+- Checks: the detached `ttp checks` (pid in $TTP_RUN_DIR/checks.pid) waits at blx04's load gate since 00:42 PST.
+  No spill host took it: yyz2-c31u02 paused for Quad, yyz2-c21u08 has a device job, yyz2-d30u08's stage is older
+  than harness/checks. Plan: once job j3 is off the box, `ttp detach t1862-stage --idle-ok "copies to the spill
+  host" -- tt-project/harness/bin/fasth3-checks-stage yyz2-d30u08 --checks` (ledger entry, self-closing), then the
+  push's own checks spill there; stop my separate checks run by its pid at push time (rule #1476).
+- The ltx-rt-mac note is drafted in scratch/note-mac.txt (PUSHTIME placeholder); send with
+  `ttp note --reply a63c65cbf6b9ebc4` right before `ttp push --detach` from the land worktree.
+- Still left after that: rows into ROWS-floor.md ("Task 1862" section), hand-off `waiting` on the push; after
+  the landing: `ttp note "landed: ..."`, serve line (backup) + sulphur note, result.json.
+
 State at 00:56 PST 12-14 (after the 5th compaction).
 
 - Land worktree: tt-project/worktrees/t1862-land, branch ttp/t1862-continue-flash-floor-for-sheet-jobs-of-4-land,
