@@ -29,6 +29,17 @@ exec > >(tee -a $O/job.log) 2>&1
 STOP=0; PID=; trap 'STOP=1; touch $O/stop; [ -n "$PID" ] && kill -TERM $PID 2> /dev/null' TERM INT HUP; trap ":" PIPE
 PYT="$T/venv/bin/python -u -X faulthandler -m pytest -c $W/pytest.ini --rootdir=$W -p conftest -sv -p no:cacheprovider $DRV -k test_t1891"
 EXTRA=${T1891_KEYS:-}; EXTRA=${EXTRA//,/ } # commas: the send kit flattens spaces
+coldend() { # <run log>: true when the test's own time limit fired while kernels still compiled (a cold kernel cache):
+  # 200 or more kernels compiled, the last one within 20 s of the device close, no device call timed out or threw,
+  # and the devices closed. Such an arm is stopped on time (7), not failed (6, which costs the box a reset).
+  local a b
+  grep -a -q "Failed: Timeout (>" $1 && grep -a -q "Closing devices in cluster completed" $1 || return 1
+  grep -a -q -E "TT_THROW|TT_FATAL|T1891 FAILED|TIMEOUT" $1 && return 1
+  [ "$(grep -a -c "BuildKernels | compiled" $1)" -ge 200 ] || return 1
+  a=$(grep -a "BuildKernels | compiled" $1 | tail -n 1 | grep -o -E "[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9:]{8}" | head -n 1)
+  b=$(grep -a "JIT cache stats" $1 | tail -n 1 | grep -o -E "[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9:]{8}" | head -n 1)
+  [ -n "$a" ] && [ -n "$b" ] && [ $(($(date -d "$b" +%s) - $(date -d "$a" +%s))) -le 20 ]
+}
 narms=$(echo $ARMS | tr , "\n" | grep -c .); k=0; bad=0; soft=0
 echo "job1891f tree $SHA build $(basename $B) arms $ARMS left $left s load $(cut -d" " -f1 /proc/loadavg)"
 for ARM in $(echo $ARMS | tr , " "); do
@@ -57,6 +68,9 @@ for ARM in $(echo $ARMS | tr , " "); do
   echo "--- last 20 lines"; tail -n 20 $RUNLOG | cut -c1-300
   if [ -e $O/failed-$A ]; then bad=1; echo "job1891f: arm $ARM hung (a device timeout); later arms not started"; break; fi
   if [ -e $O/soft-$A ]; then soft=1; echo "job1891f: arm $ARM raised with no device timeout and the mesh closed; later arms not started"; break; fi
+  if [ $rc != 0 ] && [ ! -e $O/done-$A ] && coldend $RUNLOG; then
+    soft=1; touch $O/cold-$A; echo "job1891f: arm $ARM met the test time limit while kernels compiled (a cold kernel cache), no device timeout, mesh closed: stopped on time; later arms not started"; break
+  fi
   if [ $rc != 0 ] && [ ! -e $O/done-$A ]; then bad=1; echo "job1891f: arm $ARM ended rc $rc with no row; later arms not started"; break; fi
 done
 echo "job1891f ends after $(($(date +%s) - NOW)) s load $(cut -d" " -f1 /proc/loadavg)"

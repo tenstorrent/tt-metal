@@ -22,10 +22,10 @@ clips() { # the lowest clip count over the job's arms (0 with no clips_end row)
   timeout 30 ssh -o BatchMode=yes -o ConnectTimeout=12 yyz2-d30u08 \
     "grep -h -o '\"kind\": \"clips_end\", \"clips\": [0-9]*' $L/t1891/out/$1/rows.jsonl | grep -o '[0-9]*\$' | sort -n | head -1" 2>/dev/null
 }
-clean() { # <tag> <arms> <least clips per arm>
+clean() { # <tag> <arms> <least clips per arm>; ENDKIND: the row that ends an arm (clips_end, or end for a job of direct encodes)
   local r c n
   r=$(rc "$1"); c=$(clips "$1")
-  n=$(timeout 30 ssh -o BatchMode=yes -o ConnectTimeout=12 yyz2-d30u08 "grep -c clips_end $L/t1891/out/$1/rows.jsonl" 2>/dev/null)
+  n=$(timeout 30 ssh -o BatchMode=yes -o ConnectTimeout=12 yyz2-d30u08 "grep -c '\"kind\": \"$ENDKIND\"' $L/t1891/out/$1/rows.jsonl" 2>/dev/null)
   echo "CHAINFIX $1 rc: ${r:-unread}, arms ended ${n:-0} of $2, least clips ${c:-0} of $3, at $(TZ=America/Los_Angeles date +%H:%M) PST"
   [ "${r%% *}" = 0 ] && [ "${n:-0}" -ge "$2" ] && [ "${c:-0}" -ge "$3" ]
 }
@@ -38,18 +38,36 @@ wait1908() {
     sleep 20
   done
 }
-job() { # <tag> <arms> <quiet 0|1> <clips> <least clips per arm> <mesh> <title>
-  local narms
+job() { # <tag> <arms> <quiet 0|1> <clips> <least clips per arm> <mesh> <title>; TRIES: direct encodes per arm
+  local narms t i r
   narms=$(echo "$2" | tr , '\n' | grep -c .)
-  if [ -n "$(rc "$1")" ]; then echo "CHAINFIX $1: already ran, not sent again"; else
-    wait1908
-    CHAINH_QUIET=$3 bash "$D/chainh.sh" "$1" $T 07f7fdc43340 "$2" 0 "$7" $SEQ T1891_CLIPS=$4 "T1891_KEYS=$KEYS,T1891_MESH=$6"
-  fi
-  clean "$1" "$narms" "$5" || { echo "CHAINFIX stop: $1 is not clean, nothing more is sent"; exit 0; }
+  for i in "" r2 r3; do
+    t=$1$i
+    if [ -n "$(rc "$t")" ]; then echo "CHAINFIX $t: already ran, not sent again"; else
+      wait1908
+      CHAINH_QUIET=$3 bash "$D/chainh.sh" "$t" $T 07f7fdc43340 "$2" $TRIES "$7" $SEQ T1891_CLIPS=$4 "T1891_KEYS=$KEYS,T1891_MESH=$6"
+    fi
+    clean "$t" "$narms" "$5" && return 0
+    # only a job its own script stopped on time goes again (a cold kernel cache: f3's first arm compiled 1032 kernels
+    # for the line fabric and met the test limit, rc 6, a broker reset, no hang; job1891.sh now ends such an arm 7 and
+    # leaves cold-<arm>), or one the broker stopped (the stop file). Anything else stops the chain.
+    r=$(rc "$t")
+    [ "${r%% *}" = 7 ] && timeout 30 ssh -o BatchMode=yes -o ConnectTimeout=12 yyz2-d30u08 "ls $L/t1891/out/$t/ | grep -q -E '^(cold-|stop$)'" \
+      || { echo "CHAINFIX stop: $t is not clean, nothing more is sent"; exit 0; }
+    echo "CHAINFIX $t was stopped on time before its clips (a cold kernel cache or a stop): the same job goes again"
+  done
+  echo "CHAINFIX stop: $1 did not end in 3 jobs, nothing more is sent"; exit 0
 }
+ENDKIND=clips_end; TRIES=0
 job f1c on1 1 18 18 serving "t1891 f1c: the halo row fix, split on, ring fabric with serving's 4352 B set (where it hung at clip 3), the 18-clip sequence"
-job f3 off,on1 1 5 3 line "t1891 f3: the halo row fix, split off then on, serving's line fabric set, up to 5 clips each: byte equality and voice encode seconds"
+job w1 off 1 1 1 line "t1891 w1: serving's line fabric set, split off, one clip: the kernel cache for the line fabric"
+job f3b off,on1 1 5 3 line "t1891 f3b: the halo row fix, split off then on, serving's line fabric set, up to 5 clips each: byte equality and voice encode seconds"
 job f2 on1 1 18 18 line "t1891 f2: the halo row fix, split on, serving's line fabric set, the 18-clip sequence that hung"
 job f2b on1 1 18 18 line "t1891 f2b: the halo row fix, split on, serving's line fabric set, the 18-clip sequence, second job"
+job w8 off 1 1 1 line8k "t1891 w8: line fabric with the 8192 B payload, split off, one clip: the kernel cache for that set"
 job f4 on1 1 18 18 line8k "t1891 f4: the halo row fix, split on, line fabric with the 8192 B payload, the 18-clip sequence"
+# the direct voice rows (the jobs above carry clip and sound shas only): 12 encodes per arm, no model loaded
+ENDKIND=end; TRIES=12
+SEQ="T1891_LOAD=none T1891_TIMEOUT=60 T1891_VOICES=female6,male0,female0,male1"
+job f5 off,on1 1 0 0 line "t1891 f5: the halo row fix, the direct voice rows, split off then on, serving's line fabric set"
 echo "CHAINFIX done"

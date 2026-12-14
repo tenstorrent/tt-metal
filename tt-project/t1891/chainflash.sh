@@ -20,18 +20,25 @@ wait1908() {
     sleep 20
   done
 }
-job() { # <tag> <tree> <sha12> <arm> <arm's label> <dumps to compare with or -> <title>
-  local r keys=$KEYS
+job() { # <tag> <tree> <sha12> <arm> <arm's label> <dumps to compare with or -> <title>; sets OK to the tag that ended clean
+  local r t i keys=$KEYS
   [ "$6" = - ] || keys="$keys,T1891_CMP=$6"
-  if [ -n "$(rc "$1")" ]; then echo "CHAINFLASH $1: already ran, not sent again"; else
-    wait1908
-    BROKER_BOX_QUIET=1 "$K" run yyz2-d30u08 1891 "$1" 570 "$7" -- env "T1891_KEYS=$keys" bash $L/t1891/bin/job1891f.sh "$2" "$3" $B "$4"
-    echo "CHAINFLASH $1 send rc $?"
-  fi
-  r=$(rc "$1")
-  echo "CHAINFLASH $1 rc: ${r:-unread}, at $(TZ=America/Los_Angeles date +%H:%M) PST"
-  box "grep -h -E '\"kind\": \"(clip|compare|hang|error)\"' $L/t1891/out/$1/rows.jsonl | cut -c1-1500"
-  [ "${r%% *}" = 0 ] && box "test -e $L/t1891/out/$1/done-$5" || { echo "CHAINFLASH stop: $1 is not clean, nothing more is sent"; exit 0; }
+  for i in "" r2 r3; do
+    t=$1$i
+    if [ -n "$(rc "$t")" ]; then echo "CHAINFLASH $t: already ran, not sent again"; else
+      wait1908
+      BROKER_BOX_QUIET=1 "$K" run yyz2-d30u08 1891 "$t" 570 "$7" -- env "T1891_KEYS=$keys" bash $L/t1891/bin/job1891f.sh "$2" "$3" $B "$4"
+      echo "CHAINFLASH $t send rc $?"
+    fi
+    r=$(rc "$t")
+    echo "CHAINFLASH $t rc: ${r:-unread}, at $(TZ=America/Los_Angeles date +%H:%M) PST"
+    box "grep -h -E '\"kind\": \"(clip|compare|hang|error)\"' $L/t1891/out/$t/rows.jsonl | cut -c1-1500"
+    if [ "${r%% *}" = 0 ] && box "test -e $L/t1891/out/$t/done-$5"; then OK=$t; return 0; fi
+    # only a job the script itself stopped on time goes again: a cold kernel cache (cold-<arm>) or a stop by the broker
+    [ "${r%% *}" = 7 ] && box "test -e $L/t1891/out/$t/cold-$5 -o -e $L/t1891/out/$t/stop" || { echo "CHAINFLASH stop: $t is not clean, nothing more is sent"; exit 0; }
+    echo "CHAINFLASH $t was stopped on time before its clip (a cold kernel cache or a stop): the same job goes again"
+  done
+  echo "CHAINFLASH stop: $1 did not end in 3 jobs, nothing more is sent"; exit 0
 }
 for i in $(seq 1 480); do
   grep -q "^CHAINFIX done" "$MAIN" && break
@@ -40,7 +47,7 @@ for i in $(seq 1 480); do
   sleep 30
 done
 grep -q "^CHAINFIX done" "$MAIN" || { echo "CHAINFLASH: the fix's chain is not done after 4 h; no Flash job is sent"; exit 0; }
-job fA $BASE c1386094baad boff boff - "t1891 fA: Flash first + last + voice, the base tree, split off: the reference dump"
-job fB $FIX 07f7fdc43340 off off $L/t1891/out/fA/dump-boff "t1891 fB: Flash first + last + voice, the halo row fix, split off, against the base tree's dump"
-job fC $FIX 07f7fdc43340 on1 on $L/t1891/out/fA/dump-boff:$L/t1891/out/fB/dump-off "t1891 fC: Flash first + last + voice, the halo row fix, split on by key, against both split-off dumps"
-echo "CHAINFLASH done"
+job fA $BASE c1386094baad boff boff - "t1891 fA: Flash first + last + voice, the base tree, split off: the reference dump"; A=$OK
+job fB $FIX 07f7fdc43340 off off $L/t1891/out/$A/dump-boff "t1891 fB: Flash first + last + voice, the halo row fix, split off, against the base tree's dump"; F=$OK
+job fC $FIX 07f7fdc43340 on1 on $L/t1891/out/$A/dump-boff:$L/t1891/out/$F/dump-off "t1891 fC: Flash first + last + voice, the halo row fix, split on by key, against both split-off dumps"
+echo "CHAINFLASH done (dumps: base $A, fix off $F, fix on $OK)"
