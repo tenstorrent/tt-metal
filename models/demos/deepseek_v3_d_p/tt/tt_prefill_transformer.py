@@ -567,7 +567,9 @@ class TtPrefillTransformer(LightweightModule):
         (``ImagePrompt.rope_windows``: the ones the prompt's passes read whose angles differ), not the whole table
         (a 4,096-row window is 1 MB of cos + sin against ~35 MB for a 128K table). With None, only the windows
         written with positions are put back (all of them when ``windows`` is None); ``force`` writes the one-axis
-        values even to a window that holds them (a warm-up of the write)."""
+        values even to a window that holds them (a warm-up of the write). Writing ``positions`` to ``windows`` first
+        puts back every other window an earlier prompt left holding its angles (and a whole table an earlier call
+        set), so the table holds this prompt's angles in ``windows`` and the one-axis values everywhere else."""
         assert self.indexed_rope is not None, "only the indexed (chunked / sparse) rope path takes 3-axis positions"
         dirty = self._rope_dirty_windows
         if windows is None:
@@ -583,6 +585,19 @@ class TtPrefillTransformer(LightweightModule):
                 dirty.clear()
                 return
         windows = sorted({int(w) for w in windows})
+        if positions is not None:
+            # Another prompt's windows still hold ITS angles: put them back first, or this prompt's passes there (its
+            # text rows past the image, say) would read them with no error. After a whole-table write, the whole table.
+            if self.rope_positions_set:
+                self.rope_setup.write_rope_tensors_indexed(self.indexed_rope, **self._indexed_rope_args, positions=None)
+                self.rope_positions_set = False
+                dirty.clear()
+            stale = sorted(dirty.difference(windows))
+            if stale:
+                self.rope_setup.write_rope_windows_indexed(
+                    self.indexed_rope, **self._indexed_rope_args, windows=stale, positions=None
+                )
+                dirty.difference_update(stale)
         if positions is None and not force and not self.rope_positions_set:
             windows = [w for w in windows if w in dirty]
         if not windows:

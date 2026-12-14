@@ -285,6 +285,42 @@ def test_rope_windows_rule():
     assert text.rope_windows(4096) == []
 
 
+def test_window_write_puts_back_another_prompts_windows():
+    """set_rope_positions(positions, windows=): windows an earlier prompt left holding its angles are put back to the
+    one-axis values first (prompt A writes window 0, prompt B windows [1, 2]: B's rows in window 0 must not read A's
+    angles), and a whole-table write is put back whole. The device writes are recorded, not run."""
+    from types import SimpleNamespace
+
+    from models.demos.deepseek_v3_d_p.tt.tt_prefill_transformer import TtPrefillTransformer
+
+    calls = []
+    rope = SimpleNamespace(
+        write_rope_windows_indexed=lambda table, windows, positions, **kw: calls.append(
+            ("windows", list(windows), None if positions is None else positions)
+        ),
+        write_rope_tensors_indexed=lambda table, positions, **kw: calls.append(("whole", None, positions)),
+    )
+    m = TtPrefillTransformer.__new__(TtPrefillTransformer)
+    m.indexed_rope, m.rope_setup, m._indexed_rope_args = object(), rope, {}
+    m.rope_positions_set, m._rope_dirty_windows = False, set()
+    m.set_rope_positions("A", windows=[0])
+    assert calls == [("windows", [0], "A")] and m._rope_dirty_windows == {0}
+    calls.clear()
+    m.set_rope_positions("B", windows=[1, 2])
+    assert calls == [("windows", [0], None), ("windows", [1, 2], "B")] and m._rope_dirty_windows == {1, 2}
+    calls.clear()
+    m.set_rope_positions("C", windows=[2])  # a window it writes itself is not put back first
+    assert calls == [("windows", [1], None), ("windows", [2], "C")] and m._rope_dirty_windows == {2}
+    calls.clear()
+    m.set_rope_positions(None)  # the prompt's windows back
+    assert calls == [("windows", [2], None)] and m._rope_dirty_windows == set()
+    calls.clear()
+    m.set_rope_positions("W")  # a whole table, then windows: the whole table back first
+    m.set_rope_positions("D", windows=[1])
+    assert calls == [("whole", None, "W"), ("whole", None, None), ("windows", [1], "D")]
+    assert not m.rope_positions_set and m._rope_dirty_windows == {1}
+
+
 def test_trace_controller_regions(expect_error):
     """SubDeviceTraceController.replay picks a named region's variant by ``regions``, an unnamed one by ``variant``."""
     from models.demos.deepseek_v3_d_p.utils.sub_device_trace import SubDeviceTraceController as C
