@@ -44,3 +44,27 @@ Chain state: /home/smarton/fasth3/data/flash-4step-twothirds/chain/ (chain.log, 
   PATHS notes; FLASH-LEFT.md Table 2 row; o891 receipt; result.json (no_push).
 - sulphur note bbce8f8b289e47d7 (how the correction is fitted for Flash): delivered, no answer yet. After 20:30 PST use
   the frame-0 fit form (HyperFlow's) and say Flash's own rule is not known.
+
+## State at 19:06 PST 12-13 (after the 6th compaction)
+
+Done: job t1815a1-024749 (rc 0, 246 s, 16 clips); records here in
+/home/smarton/fasth3/data/flash-4step-twothirds/out/t1815-served/ (the mp4s still wait on the box's cpu-only lock,
+held by task 1809's device jobs); seconds rows from the records with `rows1815.py seconds <that dir>`:
+- text: twin 9.90 9.72 9.76 (median 9.76 s), arm 8.62 8.62 8.65 (median 8.62 s), saved 1.14 s (per seed 1.28 1.10 1.11;
+  seed 42's twin carries a 0.20 s prompt encode), arm 0.62 s over 8.0 s; padded 73728; first forward 0.65 s at padded
+  33536 + 0.145 s set-up of the full-size stage; load1 twin 16-20, arm 14-17.
+- first + last: twin 10.86 10.50 10.51 (median 10.51 s), arm 9.37 9.38 9.37 (median 9.37 s), saved 1.14 s (per seed
+  1.48 1.11 1.15; seed 42's twin carries a 0.40 s encode), arm 1.37 s over 8.0 s; padded 77824; first forward 0.71 s
+  at padded 36864 + 0.21 s between; 0.11 s more before the loop; load1 twin 12-14, arm 8-10.
+- reconcile residues +0.005 to +0.008 s.
+
+Running detached: `t1815-post` (post1815.sh; started 19:02 PST; rc file tt-project/state/runs/7138/t1815-post.rc,
+log $D/post/post.log, markers in $D/post/). Exit codes: 0 done; 6 reader check differs (fix frames() in read1815.py,
+remove $D/post/PUT, start again); 7 past 20:35 PST (then the reads go to yyz2-c21u08's host CPUs at nice 19).
+`chain1815` still has the clip fetch to do ($D/chain/DONE when the 12 mp4s are here).
+
+Next: FIRST note (seconds); the formatter for reads.json / bg.jsonl (rows1815.py: luma per frame, flicker beside
+Console, detail, background, correction try under RULE.txt, the one trade table) -> $D/rows.txt; ROWS, correction and
+PATHS notes; the 4-step row in Table 2 of /home/smarton/fasth3/private/best-timings/FLASH-LEFT.md; o891 receipt;
+result.json with `message`, `cells`, `no_push`. Hand off `waiting` on the post job's rc file at about 20:00 PST if it
+has not ended.
