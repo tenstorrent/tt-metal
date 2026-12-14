@@ -170,11 +170,11 @@ void kernel_main() {
         const uint32_t slot = f % SLOTS;
         {
             noc_async_read_barrier();  // frame f's own rows
-            // Tokens past S in the last tile row's lower faces (read whole when the tile row has any token < S
-            // there): zero, they are the frame's bottom padding for the taps.
+            // Tokens past S in the frame's last tile row (its faces are read whole, upper faces always, lower faces
+            // when they hold any token < S): zero, they are the frame's bottom padding for the taps.
             for (uint32_t r = 0; r < n; ++r) {
                 const uint32_t row = a + r;
-                if (32 * row + 16 < S && 32 * (row + 1) > S) {
+                if (32 * row < S && 32 * (row + 1) > S) {
                     for (uint32_t gi = 0; gi < NG; ++gi) {
                         for (uint32_t half = 0; half < 2; ++half) {
                             auto* q = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(plane(slot, gi, half, r + HALO));

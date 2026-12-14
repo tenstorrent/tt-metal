@@ -37,6 +37,8 @@ from models.tt_dit.tests.models.openvdn.common import (
     BF16_PCC,
     BF16_RMSE,
     CHUNK,
+    DENSE_PCC,
+    DENSE_RMSE,
     GLOBAL_ROWS_RMSE,
     RADIUS,
     Packing,
@@ -98,10 +100,11 @@ TRANSFORMER_CONFIG = dict(
 )
 
 
-def _rope(mesh_device, packing: Packing, num_text: int = NUM_TEXT):
+def _rope(mesh_device, packing: Packing, num_text: int = NUM_TEXT, num_frames: int = NUM_FRAMES):
     from diffusers.models.transformers.transformer_minimax_h3 import MiniMaxH3RotaryPosEmbed
 
-    position_ids, token_tags, timestep_indices = packed_layout(num_text, NUM_AUDIO, NUM_VIDEO, grid_hw=GRID)
+    num_video = num_frames * GRID[0] * GRID[1]
+    position_ids, token_tags, timestep_indices = packed_layout(num_text, NUM_AUDIO, num_video, grid_hw=GRID)
     cos, sin = MiniMaxH3RotaryPosEmbed(rope_freq_dim=ROPE_FREQ_DIM, rope_theta=ROPE_THETA)(position_ids)
     tt_cos, tt_sin = packing.upload_rope(prepare_rope_tables(cos, sin, HEAD_DIM), mesh_device)
     return (cos, sin), (tt_cos, tt_sin), token_tags, timestep_indices
@@ -126,13 +129,14 @@ def test_hybrid_attention_mesh(mesh_device: ttnn.MeshDevice) -> None:
     tt_model = None
 
     # The same module on a second layout without prompt rows (no text state), after dropping the first one's state,
-    # as the pipeline does between requests of different lengths.
-    for num_text in (NUM_TEXT, 0):
-        ref_layout, tt_layout = layouts(num_text=num_text, num_audio=NUM_AUDIO, num_frames=NUM_FRAMES, grid=GRID)
+    # as the pipeline does between requests of different lengths; then on 10 frames, where every window covers every
+    # frame: the reference is the dense softmax alone, no linear readout (which the text state would make nonzero).
+    for num_text, num_frames in ((NUM_TEXT, NUM_FRAMES), (0, NUM_FRAMES), (NUM_TEXT, 10)):
+        ref_layout, tt_layout = layouts(num_text=num_text, num_audio=NUM_AUDIO, num_frames=num_frames, grid=GRID)
         model.layout = ref_layout
         model.enable_text_state = num_text > 0
         packing = Packing(mesh_device, tt_layout)
-        rope, (tt_cos, tt_sin), _, _ = _rope(mesh_device, packing, num_text)
+        rope, (tt_cos, tt_sin), _, _ = _rope(mesh_device, packing, num_text, num_frames)
         if tt_model is None:
             tt_model = OpenVDNHybridAttention(
                 radius=RADIUS,
@@ -158,7 +162,12 @@ def test_hybrid_attention_mesh(mesh_device: ttnn.MeshDevice) -> None:
         out = packing.download_hidden(out)
 
         vs, ve = ref_layout.video_start, ref_layout.video_end
-        name = f"hybrid_attention[text{num_text}]"
+        name = f"hybrid_attention[text{num_text}-f{num_frames}]"
+        if tt_model.full_cover(tt_layout):
+            check(f"{name}_video_rows", out[vs:ve], expected[vs:ve], pcc=DENSE_PCC, rmse=DENSE_RMSE)
+            check(f"{name}_global_rows", out[:vs], expected[:vs], pcc=DENSE_PCC, rmse=DENSE_RMSE)
+            check(name, out, expected, pcc=DENSE_PCC, rmse=DENSE_RMSE)
+            continue
         check(name, out, expected, pcc=BF16_PCC, rmse=BF16_RMSE)
         check(f"{name}_video_rows", out[vs:ve], expected[vs:ve], pcc=BF16_PCC, rmse=BF16_RMSE)
         check(f"{name}_global_rows", out[:vs], expected[:vs], pcc=BF16_PCC, rmse=GLOBAL_ROWS_RMSE)

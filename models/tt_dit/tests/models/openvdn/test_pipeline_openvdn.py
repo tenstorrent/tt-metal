@@ -34,7 +34,7 @@ from PIL import Image
 
 from ....pipelines.minimax_h3.packing import MINIMAX_H3_FPS, resolve_canvas_size
 from ....pipelines.minimax_h3.policy import get_num_frames
-from ....pipelines.openvdn.pipeline_openvdn import OPENVDN_NUM_FORWARDS, OpenVDNPipeline
+from ....pipelines.openvdn.pipeline_openvdn import OPENVDN_NUM_FORWARDS, OpenVDNPipeline, checkpoint_weights_id
 from ..minimax_h3.common import MESH_4X8_RING
 from ..minimax_h3.common_av import (
     CALIBRATED_FOX_PROMPT,
@@ -130,3 +130,24 @@ def test_openvdn_t2va_end_to_end(mesh_device, reset_seeds):
         f"min {alignment['min']:.2f}, max {alignment['max']:.2f}; artifacts in {artifacts}"
     )
     assert alignment["mean"] >= CLIP_FLOOR, f"mean CLIP score {alignment['mean']:.2f} is below the {CLIP_FLOOR} floor"
+
+
+def test_checkpoint_weights_id(tmp_path: Path) -> None:
+    """The converted-weight cache tells VDN checkpoints apart by their files, not their directory name: two
+    directories of the same name, and one whose adapter changed. No device, no weights."""
+    spec = {"branch": "branch.safetensors", "adapters": ["lora_a.safetensors", "lora_b.safetensors"]}
+
+    def checkpoint(root: Path) -> Path:
+        directory = root / "stage-dmd-step-250"
+        (directory / "diffusers").mkdir(parents=True)
+        (directory / "diffusers" / "config.json").write_text(json.dumps({"vdn": spec}))
+        for name in (spec["branch"], *spec["adapters"]):
+            (directory / name).write_bytes(b"tensors")
+        return directory
+
+    first, second = checkpoint(tmp_path / "a"), checkpoint(tmp_path / "b")
+    assert checkpoint_weights_id(first, spec) == checkpoint_weights_id(first, spec)
+    assert checkpoint_weights_id(first, spec) != checkpoint_weights_id(second, spec)
+    before = checkpoint_weights_id(second, spec)
+    (second / spec["adapters"][1]).write_bytes(b"retrained tensors")
+    assert checkpoint_weights_id(second, spec) != before
