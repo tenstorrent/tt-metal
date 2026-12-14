@@ -131,3 +131,19 @@ Next steps:
     then `tables/T-blocks-all.{md,json,rule.json}`.
 - Next: read T-blocks-early.rule.json; if the verdict is final: RESULT.md, `ROWS lightx2v block read:` lines, the reply
   to ltx-rt-mac, obligation o928 receipt. Then wait (light) for final50.rc, add the 50-block rows to RESULT.md.
+
+## State at 04:34 PST (run 7342, after the 4th compaction)
+
+- The 225 MB push of device rows (hop-ptext round 2) waits for a bulk turn of the copy lane shared with task 1879's
+  copy. So `hopmid` (hopmid1876.sh) pushes the device rows of blocks 6-19 to yyz2-d26u08 in two small copies that skip
+  the bulk turn, and `first` (first1876.sh) waits for hopmid.rc and fedchain.rc (fedchain: rc 0), then runs
+  `final1876.sh T-blocks-first out-fp32/blocks-f1/block16.pt`: tables on blx04
+  `tables/T-blocks-first.{md,json,rule.json}` (blocks 0-19 with the fed arm).
+- `bfv` (detached): pulls the authors' bf16 v.pt and va.pt to blx04 `ctl-bf16/` for the velocity's control column
+  (tmp/vfirst1876.py reads ours against fp32 only so far).
+- result-head.md: the fixed head of RESULT.md (jobs 147 / 152 / 161, rc files, chip clock, loads, rule, files).
+- Next: check `ttp detach --check tt-project/state/runs/7342/first.rc`; read `tables/T-blocks-first.rule.json`:
+  verdict, block 0 fed row, count of blocks 0..29 with ratio >= 2.0. If final: RESULT.md = result-head.md + verdict +
+  rows; `ROWS lightx2v block read:` (two lines); `ttp note --reply e507442db34a726d` (at most 1000 characters, PST
+  time, `[Authored by AI]`), keep its id; `ttp obligation progress o928`, then `receipt`. Then hand off `waiting`
+  (light) on final50.rc for the 50-block rows (about 06:10 PST).
