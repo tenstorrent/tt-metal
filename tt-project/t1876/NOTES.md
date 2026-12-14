@@ -147,3 +147,35 @@ Next steps:
   rows; `ROWS lightx2v block read:` (two lines); `ttp note --reply e507442db34a726d` (at most 1000 characters, PST
   time, `[Authored by AI]`), keep its id; `ttp obligation progress o928`, then `receipt`. Then hand off `waiting`
   (light) on final50.rc for the 50-block rows (about 06:10 PST).
+
+## State at 04:42 PST (run 7342, after the 5th compaction): verdict delivered, 50-block table to come
+
+Done:
+- Rule's verdict (RULE.txt of 02:55 PST) on `tables/T-blocks-first` (22 blocks with all three arms, read 04:35 PST):
+  **same as Flash**, final (22 of 22 blocks 0..21 at ratio 2.0 or more; 16 of 30 needed, so later blocks cannot change it).
+  Block 0, video rows, the authors' fp32 inputs fed in (job 161): ours 5.90 % off the authors' fp32, their bf16 0.579 %,
+  ratio 10.18 (Flash 2.75 % / 0.83 % / 3.3). Same noise arm (job 152): 5.79 %, ratio 10.0. Blocks 1-21 ratio 4.40-5.59.
+- Velocity in full against the kept fp32 forward of task 1740 (`velocity-ctl.json`, script tmp/vctl1876.py): ours 40.16 %
+  video / 11.56 % audio, fed arm 40.02 % / 11.39 %, the authors' bf16 14.01 % / 4.03 %; ratio 2.87 (Flash 3.5).
+- `RESULT.md` on blx04 written by `mkresult1876.py T-blocks-first --time "04:35 PST"` (head from result-head.md).
+- Note lines: velocity control (04:35 PST), two `ROWS lightx2v block read:` lines (04:38 PST).
+- Reply to ltx-rt-mac: note id d720b4e0de921c55 (`ttp note --reply e507442db34a726d`, exit 0; text tmp/reply1.txt,
+  output tmp/reply1.out). Obligation o928: progress and receipt recorded (04:40 PST).
+
+Still running, all detached from run 7342 (rc/log in tt-project/state/runs/7342/):
+- `hop-ptext`: 225 MB of device rows of blocks 6-49 to yyz2-d26u08 `sub-dev-f1-ptext/` (waits for the copy lane's bulk turn).
+- `early`: after hop-ptext, a duplicate table `T-blocks-early` (harmless, not needed).
+- `final50`: `final1876.sh T-blocks-all detach/blk-fp32.rc`: waits for the authors' fp32 run on yyz2-d26u08 (pid 3856855,
+  about 191 s a block, block 49 about 06:06 PST), then the 50-block compare, copies `tables/T-blocks-all.*` to blx04.
+- `fin` (fin1876.sh): waits for final50.rc and hop-ptext.rc; makes T-blocks-all again if it has under 50 blocks; then
+  `finish1876.sh` writes RESULT.md from T-blocks-all and prints the `FINISH1876 ...` line with a few rows.
+
+Exact next step (light wake, once `ttp detach --check .../runs/7342/fin.rc` passes):
+1. `grep -v "mux_client\|ControlSocket" tt-project/state/runs/7342/fin.log | tail -25 | cut -c1-200`: the FINISH1876 line
+   (verdict, blocks, block 0 ratio, ge2 count, ratio range) and rows of blocks 22-49, norm_out.
+2. One `ttp note` line with the 50-block rows; a short `ttp note --reply e507442db34a726d` pointer (at most 1000
+   characters, PST, `[Authored by AI]`) with the rows of blocks 22-49 and the last norm, since ltx-rt-mac has only 0-21.
+3. NOTES.md, tp-commit (file paths), `tp-commit --check`, result.json `done` with all five cells finished.
+If fin.log says "no tables/T-blocks-all.rule.json yet": look at final50.log's last lines; rerun
+`bash final1876.sh T-blocks-all detach/blk-fp32.rc` detached, then `bash finish1876.sh`.
+No further device job: jobs 147, 152 and 161 are the whole read. No fix is proposed (ltx-rt-mac owns it).

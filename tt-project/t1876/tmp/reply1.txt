@@ -1,0 +1,7 @@
+04:38 PST, FastH3 task 1876: LightX2V v1.3 forward 1 on a device (yyz2-d30u08, ltx-rt bd5ff4ccf50e, hedgehog ex4, seed 44), per block against the authors' fp32 with their bf16 control.
+Result: same as Flash: yes. The block excess is there from block 0 on.
+Block 0, video rows, authors' block 0 inputs fed in: ours 5.90 % off fp32, their bf16 0.58 %, ratio 10.2 (Flash 2.75 / 0.83 / 3.3). Blocks 1-21: ours 2.8-4.3 %, bf16 0.54-0.92 %, ratio 4.4-5.6. Velocity: ours 40.16 %, bf16 14.01 %, ratio 2.87 (Flash 6.83 / 1.97 / 3.5).
+Rule (set before any compare): same if block 0 ratio > 2.0 and over half of blocks 0-29 at 2.0 or more; 22 of 22 read are.
+Measured: all figures; one case; block rows on a fixed subset (363 video rows), velocity in full. Guess: that the cause is Flash's; no op inside a block was read.
+Files on blx04: /home/smarton/fasth3/data/lightx2v-block-read/ RESULT.md, RULE.txt, tables/T-blocks-first.md; all 50 blocks: tables/T-blocks-all.md, about 06:15 PST.
+[Authored by AI]

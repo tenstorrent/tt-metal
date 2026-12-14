@@ -31,7 +31,8 @@ Ordered by the owner's agent in message id 5771 (02:16 PST 2026-12-14). Measurem
 - `RULE.txt`, `RESULT.md` (this file)
 - `velocity-first.json` (job 152), `velocity-fed.json` (job 161): velocity level, in full
 - `tables/T-blocks0-5.md` (+ .json), `tables/T2-ctl.md`: the first rows (04:04 PST)
-- `tables/T-blocks-first.md` (+ .json, .rule.json): blocks 0-19 with the fed arm
+- `tables/T-blocks-first.md` (+ .json, .rule.json): blocks 0-21 with the fed arm (04:35 PST)
+- `velocity-ctl.json`: velocity level with the bf16 control column
 - `tables/T-blocks-all.md` (+ .json, .rule.json): all 50 blocks, last norm, velocity (once the authors' fp32 run ended)
 - `dev/<tag>/`: job.log, job.rc, scalars.json, points.json, v.pt, va.pt of each device job
 - `sub/<tag>/`: the device's row subsets per point; `pkg-b0/`: the authors' block 0 inputs as fed
