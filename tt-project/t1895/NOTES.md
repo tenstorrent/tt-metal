@@ -271,3 +271,38 @@ Wake: `bash tt-project/t1895/probe1895.sh 1797320700` (passes when a render ends
    over). The addendum (`freeze`) waits for all six; no `case` run and no A-R figure before it. No verdict of ours.
 5. Rows and the addendum go to ltx-rt-mac only as `ttp note --reply <a note id of theirs>`: their last one is
    ea34e6db1dfd6bb1 (our reply to it is 769b46d290e0d708), or a newer note of theirs if one has come.
+
+## State at 14:45 PST 12-14 (run 7526 hand-off; this section wins over the ones above)
+
+Order of 14:25 PST (urgent): yyz2-d30u08 was power-cycled 14:12 PST by its broker's recovery; read all six renders, start
+the dead ones again, stop or move nothing that runs. Details and the table: `author/AUTHOR.md` section 11.
+
+- Dead: ex2 s45 and ex2 s46 (yyz2-d30u08), both in forward 1 at block 20/50, no forward saved. Started again from the
+  beginning 14:30 PST on the same box: detach `ref-ex2-s45r` (CPUs 4-17) and `ref-ex2-s46r` (CPUs 18-31) of run 7526,
+  14 threads each. yyz2-d26u08 had no free cores (load 42, tasks 1841 and 1870). Ledger #10671 (and #10536).
+- Alive, untouched: ex4 s45 (yyz2-c21u08, forward 3 block 28/50 at 14:36 PST, 147-178 s a block), ex4 s46 (yyz2-c21u08,
+  6 threads, forward 1 block 12/50 at 14:07 PST, 539 s a block), ex5 s45 and s46 (yyz2-c31u02, forward 1 block 48/50 at
+  14:27 PST, 285 s a block).
+- yyz2-d30u08 is a poor place: the quiet kit holds our renders in state T during every device job. Its pause log has
+  9416 s of pauses in 10:00-14:00 PST; the old ex2 s45 made 20 blocks in 14,075 s (704 s a block). At that rate the
+  pair needs about 58 h there.
+- Dates sent 14:41 PST (note d234ccd3c98fc17d to ltx-rt-mac, reply to ea34e6db1dfd6bb1, and the project note): ex4 s45
+  21:45-23:30 PST 12-14; ex5 pair 10:30-12:00 PST 12-15; ex4 s46 11:45-13:15 PST 12-15; all six 16:00-17:30 PST 12-15
+  if the ex2 pair starts on yyz2-d35u02 this afternoon, else 23:00 PST 12-15 to 02:00 PST 12-16.
+- Obligation o937: progress recorded 14:42 PST.
+
+Wake: `bash tt-project/t1895/probe1895.sh 1797319800` (a render ended, or 23:30 PST 12-14), or the coordinator's update
+with the serving project's 'timed part done' note for yyz2-d35u02. At the wake:
+1. Read all six (`bash tt-project/t1895/author/stage1895a.sh status <host>`).
+2. yyz2-d35u02 released by the relayed note: remove our stop file there, start the ex2 pair from the beginning
+   (`CPUS=4-17 THREADS=14 ... chain1895a.sh ex2 45`, `CPUS=18-31` for seed 46, as on yyz2-d30u08; ledger entry). Then
+   put the stop file on yyz2-d30u08 so its two copies leave after forward 1 (a spare `forward00.pt`), or leave them as
+   spares. Check first whether device jobs on yyz2-d35u02 pause renders too (its quiet kit's pause.log).
+3. ex4 s45 ended (yyz2-c21u08's CPUs 8-31 free): put the stop file on yyz2-c21u08 so ex4 s46 leaves at its next forward
+   boundary (forward 2 saved about 03:20 PST 12-15), then start it again with `CPUS=0,3-31 THREADS=28` (resumes from
+   the saved forward). Never stop it inside a forward. If yyz2-d35u02 is not released by then, the ex2 pair starts on
+   yyz2-c21u08 CPUs 8-19 and 20-31 instead (section 10) and ex4 s46 keeps its 6 cores.
+4. yyz2-c31u02's cores after the ex5 pair (about 10:30-12:00 PST 12-15): ask before using them.
+5. ex4 s45's R: decode (AUTHOR.md), three `calib` runs and `eps` for ex4-s45. `freeze` waits for all six; no `case` run
+   and no A-R figure before it. No verdict of ours. Rows go to ltx-rt-mac only as `ttp note --reply <their note id>`.
+6. Dates moved again: a note starting `ROWS arm A protocol, times:` under 900 characters; `ttp obligation progress o937`.

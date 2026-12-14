@@ -334,3 +334,28 @@ Lines are `forward 1: block N/50 ... at S s` of each render's run.log; a block l
   PST order said nothing new there beyond what runs: ask before using them), yyz2-d26u08's 8-31 when task 1841's render
   ends, yyz2-d35u02 only after the coordinator relays the serving project's word.
 - Nothing of ours ran on the project host: pid 3395754 there is the harness's ssh control connection to yyz2-d30u08.
+
+## 11. Run 7526 (2026-12-14, times PST): yyz2-d30u08 power-cycled 14:12, the ex2 pair started again
+
+yyz2-d30u08's broker power-cycled the box at 14:12:37 PST (its recovery ladder; Quad owns the recovery). Reads of
+14:24-14:40 PST:
+
+| case | box, CPUs, threads | state | where | rate |
+| --- | --- | --- | --- | --- |
+| ex4 s45 | yyz2-c21u08, 8-31, 24 | runs (pid 3430289) | forward 3 block 28/50 at 14:36 | 147 s a block (178 over the last 4) |
+| ex4 s46 | yyz2-c21u08, 0,3-7, 6 | runs (pid 2961147) | forward 1 block 12/50 at 14:07 | 539 s a block |
+| ex5 s45 | yyz2-c31u02, 14 | runs (pid 2426275) | forward 1 block 48/50 at 14:28 | 287 s a block |
+| ex5 s46 | yyz2-c31u02, 14 | runs (pid 2426310) | forward 1 block 48/50 at 14:26 | 284 s a block |
+| ex2 s45 | yyz2-d30u08 | dead (old pid 2353541) | was forward 1 block 20/50 at 14:06; nothing saved | 704 s a block over 10:10-14:06 |
+| ex2 s46 | yyz2-d30u08 | dead (old pid 2355798) | the same | the same |
+
+Restart 14:30 PST on yyz2-d30u08 (load 6 after the boot, 295 GB free, no stop or HOLD file, `ttp occupancy` free):
+
+    ttp detach --remote yyz2-d30u08 --dir /mnt/raid/smarton/fasth3-t1895/detach ref-ex2-s45r -- \
+      env CPUS=4-17 THREADS=14 bash /mnt/raid/smarton/fasth3-t1895/bin/chain1895a.sh ex2 45     # render pid 123752
+    ... ref-ex2-s46r -- env CPUS=18-31 THREADS=14 ... chain1895a.sh ex2 46                      # render pid 123853
+
+Both showed the recipe line at 14:30:32 PST and were in state T from 14:30:41 PST: the quiet kit's pause for broker job
+356 (task 1891), seen in `/mnt/raid/smarton/fasth3-d30u08/quiet/pause.log`. That is the kit working, not a fault.
+The old run's log lines stay in each `run.log` above the new start. `probe1895.sh` now lists the two new detach names.
+yyz2-d26u08 was not used: load 42, its cores held by the renders of tasks 1841 and 1870.
