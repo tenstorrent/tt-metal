@@ -22,9 +22,9 @@
 - ``stats`` counts hits, misses, errors, master outages, failed checks at the master, read buffers that fail to
   register or unregister, bytes read, fetch latency and the read buffer's size.
 - Waits: Mooncake bounds calls to the master by MASTER_TIMEOUTS and, over TCP, a stalled transfer by TCP_TIMEOUTS,
-  which the deployment sets; ``open`` logs them and warns about any left unset. In push mode, fetches fail without
-  calling the master while the client's last ping to it failed (one ping over MC_RPC_TIMEOUT_MS fails them until the
-  next good one, a second later).
+  which the deployment should set; ``open`` logs them, warns about any left unset, and refuses a MASTER_TIMEOUTS
+  value that is not a positive integer. In push mode, fetches fail without calling the master while the client's last
+  ping to it failed (one ping over MC_RPC_TIMEOUT_MS fails them until the next good one, a second later).
 
 Media keys are bytes, stored under their lowercase hex, or with MEDIA_STORE_KEY_TRANSFORM=none, as they are.
 ``MooncakeEmbeddingReader.open(config)`` starts the store from a
@@ -52,13 +52,17 @@ OBJECT_NOT_FOUND = -704
 RPC_TIMEOUT = -901  # the call to the master got no answer within MC_RPC_TIMEOUT_MS
 RPC_ERRORS = range(-999, -899)  # the call to the master failed
 
-# Mooncake's bounds on each call to the master, read from the environment by setup(); unset, each is 30 s. Deployments
-# set both to 2000: resending a lost TCP packet takes about 1.5 s, a fetch can wait twice the timeout while the master
-# is gone (the lookup, then the check whether its keys exist), and Mooncake's HA mode connects with a 1 s timeout and no
-# retries.
+# Mooncake's bounds on each call to the master, read from the environment by setup() with atoll: unset, each is 30 s,
+# while "" or "2s" give 0 or 2 ms. Set both to 2000: resending a lost TCP packet takes about 1.5 s, a fetch can wait
+# twice the timeout while the master is gone (the lookup, then the check whether its keys exist), and Mooncake's HA mode
+# connects with a 1 s timeout and no retries.
 MASTER_TIMEOUTS = ("MC_RPC_TIMEOUT_MS", "MC_RPC_CONNECT_TIMEOUT_MS")
-# Mooncake's bounds on a TCP transfer that stopped making progress, read on every transfer; unset, each is 30 s.
+# Mooncake's bounds on a TCP transfer that stopped making progress, read on every transfer; unset or not above 0, 30 s.
 TCP_TIMEOUTS = ("MC_TCP_STATUS_TIMEOUT_SEC", "MC_TCP_PROGRESS_TIMEOUT_SEC")
+
+
+def _positive(value: Optional[str]) -> bool:
+    return value is not None and value.isascii() and value.isdigit() and int(value) > 0
 
 
 def _store_key(media_key: bytes, transform: str) -> str:
@@ -183,9 +187,16 @@ class MooncakeEmbeddingReader:
         t0 = time.perf_counter()
         names = MASTER_TIMEOUTS + (TCP_TIMEOUTS if config.protocol == "tcp" else ())
         timeouts = {name: os.environ.get(name) for name in names}
-        unset = [name for name, value in timeouts.items() if not value]
+        bad = [
+            f"{n}={timeouts[n]!r}" for n in MASTER_TIMEOUTS if timeouts[n] is not None and not _positive(timeouts[n])
+        ]
+        if bad:
+            raise StoreUnavailable(f"{', '.join(bad)}: each must be a positive number of milliseconds")
+        unset = [name for name, value in timeouts.items() if not _positive(value)]
         if unset:
-            logger.warning(f"[media_embedding_reader] {', '.join(unset)} unset, so Mooncake waits 30 s for each")
+            logger.warning(
+                f"[media_embedding_reader] {', '.join(unset)} unset or not above 0, so Mooncake waits 30 s for each"
+            )
         try:
             client = MooncakeDistributedStore()
         except Exception as e:

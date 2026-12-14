@@ -344,8 +344,9 @@ def test_untransformed_non_ascii_media_key(cluster):
 
 
 def test_a_master_that_stops_answering_fails_fetches_quickly(tmp_path, expect_error, monkeypatch):
-    """A fetch makes two calls to a master that stopped answering, each bounded by MC_RPC_TIMEOUT_MS as deployments
-    set it. Once the client's pings find the master gone, fetches fail without calling it; the outage counts once."""
+    """A fetch makes two calls to a master that stopped answering, each bounded by MC_RPC_TIMEOUT_MS, set to the
+    recommended 2000. Once the client's pings find the master gone, fetches fail without calling it; the outage counts
+    once."""
     for name in MASTER_TIMEOUTS:
         monkeypatch.setenv(name, "2000")
     with contextlib.ExitStack() as cleanup:

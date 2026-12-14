@@ -353,20 +353,36 @@ def test_timed_out_check_fails_the_batch_only_when_the_lookup_found_nothing(setu
 
 @pytest.mark.parametrize(
     "protocol, warned",
-    [("rdma", "MC_RPC_CONNECT_TIMEOUT_MS"), ("tcp", "MC_RPC_CONNECT_TIMEOUT_MS, MC_TCP_STATUS_TIMEOUT_SEC")],
+    [
+        ("rdma", "MC_RPC_CONNECT_TIMEOUT_MS"),
+        ("tcp", "MC_RPC_CONNECT_TIMEOUT_MS, MC_TCP_STATUS_TIMEOUT_SEC, MC_TCP_PROGRESS_TIMEOUT_SEC"),
+    ],
 )
 def test_open_warns_about_timeouts_the_deployment_left_unset(monkeypatch, protocol, warned):
-    """Mooncake reads its timeouts from the environment, which open() leaves as it is. The TCP ones apply to tcp only."""
+    """Mooncake reads its timeouts from the environment, which open() leaves as it is. The TCP ones apply to tcp only,
+    and Mooncake reads one that is set but not above 0 as unset."""
     monkeypatch.setattr(mooncake_store, "MooncakeDistributedStore", FakeClient)
     for name in mooncake_store.MASTER_TIMEOUTS + mooncake_store.TCP_TIMEOUTS:
         monkeypatch.setenv(name, "2000")
-    monkeypatch.delenv("MC_RPC_CONNECT_TIMEOUT_MS")
-    monkeypatch.setenv("MC_TCP_STATUS_TIMEOUT_SEC", "")
+    for name in ("MC_RPC_CONNECT_TIMEOUT_MS", "MC_TCP_STATUS_TIMEOUT_SEC"):
+        monkeypatch.delenv(name)
+    monkeypatch.setenv("MC_TCP_PROGRESS_TIMEOUT_SEC", "")
     warnings = []
     monkeypatch.setattr(mooncake_store.logger, "warning", warnings.append)
     MooncakeEmbeddingReader.open(replace(CONFIG, protocol=protocol)).close()
-    assert warnings == [f"[media_embedding_reader] {warned} unset, so Mooncake waits 30 s for each"]
+    assert warnings == [f"[media_embedding_reader] {warned} unset or not above 0, so Mooncake waits 30 s for each"]
     assert "MC_RPC_CONNECT_TIMEOUT_MS" not in os.environ
+
+
+@pytest.mark.parametrize("value", ["", "2s", "0", "-1"])
+def test_open_refuses_a_master_timeout_that_is_not_positive_milliseconds(monkeypatch, expect_error, value):
+    """Mooncake parses it with atoll: "" and "0" give 0 ms and "2s" 2 ms, timing every call to the master out at once,
+    and a negative value turns the timeout off."""
+    monkeypatch.setattr(mooncake_store, "MooncakeDistributedStore", lambda: pytest.fail("no client is created"))
+    monkeypatch.setenv("MC_RPC_TIMEOUT_MS", "2000")
+    monkeypatch.setenv("MC_RPC_CONNECT_TIMEOUT_MS", value)
+    with expect_error(StoreUnavailable, f"MC_RPC_CONNECT_TIMEOUT_MS={value!r}: each must be a positive number"):
+        MooncakeEmbeddingReader.open(CONFIG)
 
 
 def test_closed_reader_is_unavailable(setup, expect_error):

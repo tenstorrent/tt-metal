@@ -69,7 +69,7 @@ class MediaEmbeddingStoreConfig:
         MEDIA_STORE_KEY_TRANSFORM     'hex' (default) or 'none'; shared with the encoder
 
         Mooncake reads its timeouts from the environment itself; each is 30 s unset:
-        MC_RPC_TIMEOUT_MS, MC_RPC_CONNECT_TIMEOUT_MS            each call to the master (deployments set 2000)
+        MC_RPC_TIMEOUT_MS, MC_RPC_CONNECT_TIMEOUT_MS            each call to the master (set 2000)
         MC_TCP_STATUS_TIMEOUT_SEC, MC_TCP_PROGRESS_TIMEOUT_SEC  a stalled transfer, with protocol tcp
         """
 
