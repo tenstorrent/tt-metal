@@ -677,3 +677,17 @@ hand-off (o923: the bf16 flicker note of 00:24 PST; o924: commits c97f0c21cba2, 
 Real times of stamps this run wrote ahead of the clock: commit f4f0b5be602d was made 00:27 PST (its message says
 00:35 PST); "fl4flick stopped at 00:28 PST" was 00:25 PST; "correction note sent 00:33 PST" was about 00:26 PST;
 the page's "State: 00:33 PST" was about 00:26 PST.
+
+## Addendum 01:20 PST 12-14 (run 7288; woken by the 00:58 PST update)
+
+- Update of 00:58 PST acked 01:13 PST: no render of mine on yyz2-d30u08, a new one would go to yyz2-d26u08; all four
+  device dumps on yyz2-c21u08 date from before 21:00 PST 12-13 (the chip-24 fault there began about 00:50 PST: no
+  device job there, no device clip from after 00:40 PST); pid 1432159 on yyz2-d35u02 gets no signal before 01:30 PST.
+- Partial 6-step first + last rows (the authors' fp32 run on yyz2-c21u08 had forward 1 saved at 00:50 PST):
+  `cmp/fl-early-forwards.{jsonl,txt}` on the box, here rows/fl-early-forwards.txt. Forward 1: video velocity PCC
+  0.9978 (rel err 6.67 %), audio 0.9967 (8.21 %); our 2016 condition rows against the reference's: PCC 0.9999,
+  1.37 %. Note sent 01:17 PST. Same call again once more forwards are saved (about 30 min a forward; forward 2 about
+  01:21 PST): it overwrites the two files.
+- Progress for o879 and o893 filed 01:17 PST; rows/progress.next = 03:07 PST.
+- The cpu lock of yyz2-c21u08 was held by Quad's task 15894 (job c21aiclk2) for 1.9 min: a foreground compare needs
+  a Bash timeout over 2 min, or `ttp detach`.
