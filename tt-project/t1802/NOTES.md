@@ -14,14 +14,26 @@ Times PST, 2026-12-13.
 - 16:07:39 detached chain `chain1802` (run 7098: chain1802.log / chain1802.rc), arms "st8 last4 lasttw";
   got the box lock at about 16:11 after 3.3 min behind task 1799's CPU hold.
 
-## Next step
-1. `ttp detach --check tt-project/state/runs/7098/chain1802.rc`; log tail; `data/ref-cells-base/jobs/t1802-1.{log,res,inputs}`.
-   A job that ended 7 is sent once more by the chain itself.
-2. `ttp lock --cpu yyz2-d30u08 -- bash tt-project/t1802/read1802.sh` -> data/ref-cells-base/out/fwd-lx/read/
-   (rows.md, fwd-s4x.jpg, last-s4x.jpg, crops.jpg, noise.json, mp4 pairs).
-3. Look at the grids, apply the rule (lifted k of 3 at 8 forwards beside the twin; last-only shows the fault or not).
-4. Notes ROWS / PATHS, dated section in private/fl2v-ref/CELLS-base.md, result.json (cells lx-ref-st-4, lx-ref-st-8,
-   lx-ref-last-4; no_push).
+## Running (hand-off `waiting` at 16:14, run 7098)
+- Device job t1802-1 started on the box 16:11:37 (inputs: INPUTS-EQUAL-TO-T1789; box load1 111 at start, another
+  task's CPU work). st8 loaded 16:12:22, warm clip 44.6 s, 8 forwards confirmed in the row. One send should hold all arms.
+- Detached `read1802b` (run 7098: read1802b.log / read1802b.rc; script after1802.sh): waits for chain1802.rc, then runs
+  `ttp lock --cpu yyz2-d30u08 -- bash read1802.sh` (reader output pulled to data/ref-cells-base/out/fwd-lx/read/).
+  (`read1802` without the b died at once on a quote in the script: ignore its rc 2.)
+
+## Next step (the wake)
+1. `tail -n 30 tt-project/state/runs/7098/chain1802.log | cut -c1-400` (ROW lines, job rc, box hours added by the chain:
+   check `fasth3-box-hours` has the 1802 row), `tail -n 40 tt-project/state/runs/7098/read1802b.log` (NOISE, GRID, READ
+   lines and the two tables). If the reader failed: fix read1802.py, `ttp lock --cpu yyz2-d30u08 -- bash read1802.sh`.
+2. Look at data/ref-cells-base/out/fwd-lx/read/fwd-s4{2,3,4}.jpg (rows tw / st4 / st8, frames 8/24/60/120/180/235),
+   last-s4x.jpg (lasttw / last4, frames 0 + six + last), crops.jpg. Apply RULE-forwards.txt: st8 lifted k of 3 (frames
+   24 and 120 within 8 levels of the twin AND no dark middle by the look); last4 shows the fault or not per seed;
+   reference held k of 3 per arm.
+3. `ttp note` ROWS lightx2v refs 4 vs 8 forwards / ROWS lightx2v refs last-only / PATHS lightx2v refs forwards; a dated
+   section in /home/smarton/fasth3/private/fl2v-ref/CELLS-base.md (after task 1789's section; head line 'luma lines are
+   read on raw clips; the serving host corrects them for users'; fix line updated); copies of fwd-/last- jpgs and mp4s
+   to private/fl2v-ref/cells-base/ as fwd-lx-*.
+4. result.json: cells lx-ref-st-4 (task 1789's clips, read again), lx-ref-st-8, lx-ref-last-4; no_push; message.
 
 ## Rows on record to set beside (task 1789, luma vs start picture at frames 8/24/120)
 - sheet + start, 4 forwards: s42 -17.8/-44.8/-61.5, s43 -17.5/-40.1/-45.6, s44 -12.2/-29.6/-49.9
