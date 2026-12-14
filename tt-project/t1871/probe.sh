@@ -6,13 +6,17 @@ D=$(cd "$(dirname "$0")" && pwd)
 ROWS=/home/smarton/fasth3/data/flash-authors-ref/rows
 CMP=/home/smarton/fasth3/data/flash-drift/t1843/cmp
 WATCH=/home/smarton/fasth3/data/flash-voice-authors/watch
+LIGHT=/home/smarton/fasth3/data/lightx2v-block-read
+CLIP=/home/smarton/fasth3/data/flash-drift/t1843/rows/clip-bf16-vs-fp32.txt
+RECIPE=/home/smarton/fasth3/private/flash-handover/SOL-RECIPE-COMPARE.md
 now=$(date +%s)
 nb=$(cat "$D/notbefore" 2>/dev/null || echo 0)
 bs=$(cat "$D/backstop" 2>/dev/null || echo 0)
 new=""
 have() { grep -qxF "$1" "$D/handled.txt" 2>/dev/null; }
 for f in "$ROWS/fl4-forwards.txt" "$ROWS"/bf16-flicker/fl4-*.txt "$ROWS/fl-forwards.txt" \
-         "$ROWS"/bf16-flicker/fl-*.txt "$CMP/halves-f1-hifi4mid-vs-abf16.txt" "$CMP/OK-refend"; do
+         "$ROWS"/bf16-flicker/fl-*.txt "$CMP/halves-f1-hifi4mid-vs-abf16.txt" "$CMP/OK-refend" \
+         "$CLIP" "$RECIPE" "$LIGHT"/*.txt; do
   [ -e "$f" ] || continue
   have "$f" || new="$new $(basename "$f")"
 done
@@ -22,5 +26,5 @@ r=$(sed -n 's/^rows.txt://p' "$D/handled.txt" 2>/dev/null | tail -1)
 [ "${n:-0}" -gt "${r:-0}" ] && new="$new rows.txt:$n"
 if [ -n "$new" ] && [ "$now" -ge "$nb" ]; then echo "t1871: arrived:$new"; exit 0; fi
 if [ "$bs" -gt 0 ] && [ "$now" -ge "$bs" ]; then echo "t1871: backstop reached; arrived:${new:- none}"; exit 0; fi
-echo "t1871: waiting for the Flash result files of tasks 1792, 1843 and 1841"
+echo "t1871: waiting for rows of tasks 1792 and 1841; task 1877 clip, task 1876 blocks and recipe compare"
 exit 1

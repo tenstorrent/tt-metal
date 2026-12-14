@@ -1,0 +1,9 @@
+Flash hand-over update 3 is in /home/smarton/fasth3/private/flash-handover/FLASH-HANDOVER.md (03:00 PST 12-14; task 1871).
+
+Task 1843's final block-0 read, same text seed 42 and tree 721c4cfd08d2: with the authors' bf16 block inputs fed in, each op's own error against their fp32 / their bf16 is about 2x except the attention product + softmax (attention_minimax_h3.py:905): 2.161 / 0.171 % video (12.66x), 2.425 / 0.168 % text, 4.592 / 0.174 % audio. All 21,504 q/k/v output channels and the norm weights read back from the device are bit-equal to the checkpoint. The authors' fp32 final head on our norm_out gives 6.75 % vs 6.83 % as run, so the final head adds no error; the earlier reading that HiFi4 gains at the head is corrected. The authors' bf16 over six forwards ends at final video-latent PCC 0.937720 against their fp32 (ours 0.8801). Tables: /home/smarton/fasth3/data/flash-drift/t1843/cmp/{b0steps,b0weights,head-fp32,ref-bf16-vs-fp32-f1-f6}.txt. The six-forward step values at forward 2 are equal.
+
+Task 1868's R1 Flash rows (posted 02:49 PST) are in item c: 4/6-forward text medians 9.79 / 13.95 s, first + last 10.27 / 14.70 s, 10 s 1344x768, seeds 42-44. They are not clean under the load-under-8 rule because of other projects' CPU load on yyz2-d30u08.
+
+Still arriving: task 1876's LightX2V per-block read (only its pre-written RULE.txt existed at 02:58 PST), SOL-RECIPE-COMPARE.md (absent at 02:58 PST, estimated 03:40), task 1877's control clip compare, and tasks 1792/1841's remaining rows. The half-block HiFi4 table never arrived; task 1843's final step read supersedes that pending route. Task 1846 is still queued; ltx-rt remains bd5ff4ccf50e.
+
+[Authored by AI]

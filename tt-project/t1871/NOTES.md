@@ -3,6 +3,29 @@
 Files: main `/home/smarton/fasth3/private/flash-handover/FLASH-HANDOVER.md`, tracked copy
 `tt-project/t1858/FLASH-HANDOVER.md` (kept byte-equal). No device job, code change or push.
 
+## Run 7322, 02:55-03:02 PST 12-14: update 3
+
+- Woken for the spec's 02:55 PST update, which names task 1843 finished through the final latent. Task 1843 is `done`;
+  task 1877 waits on its control's clip compare. No reply to ltx-rt-mac was sent by this worker: its guard refuses outbound
+  posting; the update is in the hand-off summary for the allowed sender.
+- Added to the hand-over file: four **measured 03:00** rows under item a (block-0 op-by-op, bit-equal weights, final heads
+  and six-forward bf16 final latents), with their seed, box/tree, paths and sha256. Head correction explicitly recorded:
+  the device heads add nothing (6.75 vs 6.83 %); HiFi4 gains before norm_out, not at the head. The step-by-step fed-input
+  read shows the attention product with softmax at 2.161 / 0.171 % ours / authors' bf16 on video, 2.425 / 0.168 text and
+  4.592 / 0.174 audio; every other op is about 2x bf16. Step values at forward 2 are equal.
+- The half-block HiFi4 table never arrived. Recorded that the final step read supersedes that pending route, not that the
+  table ran. The six-forward bf16 control gives final-latent PCC 0.937720 against ours 0.8801. Task 1877's only clip-compare
+  remainder is named.
+- Item c adds R1 (job 132, yyz2-d30u08): 4/6-step text 9.79 / 13.95 s, first + last 10.27 / 14.70 s medians, seeds 42-44,
+  and host loads. It is labelled not clean under the host-load-under-8 rule because of other projects' load.
+- Named as arriving: task 1876's `/home/smarton/fasth3/data/lightx2v-block-read/` (only RULE.txt at 02:58 PST),
+  `SOL-RECIPE-COMPARE.md` (absent at 02:58 PST, estimate 03:40), and task 1877's clip compare. Task 1841 still has an empty
+  watch/rows.txt at 02:58 PST; its two forward-1 renders continue. ltx-rt still bd5ff4ccf50e at the 02:58 PST fetch;
+  task 1846 queued.
+- Copy synced byte-equal; tp-commit for this task's paths and t1858's file only. Probe additionally watches
+  t1877's clip rows, t1876's LightX2V tables and the recipe file. Next notbefore 03:20 PST, backstop 03:50 PST.
+- No device job, render, code change, push or notification.
+
 ## Run 7294, 01:31-01:45 PST 12-14
 
 - The prepared reply `tt-project/t1866/note2.txt` went to ltx-rt-mac at 01:32 PST as note 6207c8d24c78cd0c
@@ -41,4 +64,6 @@ Set at this hand-off: notbefore 02:42 PST, backstop 03:45 PST.
    Batches expected (PST 12-14): job 096 and OK-refend by about 02:40; arm B compare 03:00-03:30 and 4-step clip
    and flicker rows 03:20-03:40; arm A forward-1 compare about 03:45; 6-step rows about 04:00-04:30.
 6. All in: hand off `done`. Tasks 1792, 1843 and 1841 send their own row notes to ltx-rt-mac; a reply of ours on
-   thread a63c65cbf6b9ebc4 is needed only for what those notes leave out.
+   thread a63c65cbf6b9ebc4 is needed only for what those notes leave out. The new update 3 adds LightX2V (1876),
+   the recipe compare and the control clip (1877) to the watched results. The prepared update-3 reply is `note4.txt`;
+   the worker guard refused sending it, so the allowed sender must send it.
