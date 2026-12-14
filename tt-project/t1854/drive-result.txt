@@ -1,0 +1,9 @@
+t1736_mib=3601
+t1812_mib=624
+out_mib=25301
+out_folders=18
+freed_mib=29526
+avail_after_mib=184798
+precheck=PRECHECK: box files unchanged since the manifest (2376);PRECHECK: not hashed: 202 ffmpeg tool files, 57 yuv (expected 57, differing 0), other 0;VERIFY: copies in d35u02-out: 778 checked, 0 failed;VERIFY: out: 585 files on blx04 with equal sha256, 0 not;VERIFY: t1736: 1484 files on blx04 with equal sha256, 0 not;VERIFY: t1735: 152 files on blx04 with equal sha256, 0 not;VERIFY: t1812: 48 files on blx04 with equal sha256, 0 not;VERIFY: uncovered 0;PRECHECK: pass;
+ledger=9826 closed; 9810 edited (the removed out/fl1736-* folders); 9868 edited earlier; 9791 open
+ended=2026-12-14 00:10 PST
