@@ -55,6 +55,7 @@ HANG_MARGIN = float(os.environ.get("TT_METAL_OPERATION_TIMEOUT_SECONDS", "60")) 
 KEEP = os.environ.get("T1891_KEEP", "0") == "1"  # keep_audio_encoder=True, as the serving worker sets it
 SEMRESET = os.environ.get("T1891_SEMRESET", "0") == "1"  # reset the audio CCL semaphores before each clip
 NEWVOICE = os.environ.get("T1891_NEWVOICE", "0") == "1"  # a level no kept row has: each clip encodes its voice
+TRIAGE_AFTER = int(os.environ.get("T1891_TRIAGE_AFTER", "-1"))  # healthy-state check of the triage kit after this clip
 TAIL = int(os.environ.get("T1891_TAIL", "0"))  # request-path tries stopped before the pack, a new voice each
 TAIL_WHOLE = int(os.environ.get("T1891_TAIL_WHOLE", "0"))  # every n-th tail try runs its whole clip
 FRAMES, H, W = 243, 768, 1344
@@ -210,6 +211,12 @@ def _clips(pipeline, stacks):
             load1_end=round(os.getloadavg()[0], 1),
         )
         _append(row)
+        if n == TRIAGE_AFTER:
+            # The triage wrapper on the healthy, idle device (reads only): proves the kit before a hanging job uses it.
+            t0 = time.time()
+            env = {**os.environ, "T1891_DEADLINE": str(int(min(DEADLINE, t0 + 215))), "T1891_TRIAGE_TAG": "pre"}
+            rc = subprocess.run([os.environ["T1891_TRIAGE_CMD"]], env=env).returncode
+            _append({"kind": "triage", "after": n, "rc": rc, "s": round(time.time() - t0, 1)})
     return CLIPS
 
 
