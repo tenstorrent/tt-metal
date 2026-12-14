@@ -1,42 +1,28 @@
-# Task 1839 notes (Flash 4-step two-thirds first forward on text: fair brightness read, swim or motion)
+# t1839 notes (state at 21:22 PST 12-13)
 
-State at 21:17 PST 12-13 (run 7189, started about 21:01 PST; hand off by about 22:31 PST).
+Run 7189 started about 21:01 PST; hand off by about 22:31 PST. Chat was told rows about 22:30 PST.
 
 ## Done
-- Rule file `RULE-fair.txt` committed before any new clip (d0719a8a29fc). Never rewrite it.
-- Job kit committed (1a00ab7381af, d2e263fa5219): `chain1839.sh`, `job1839.sh`, `drive1839.py`, `cases1839.json`,
-  `tasks/served-sol5d1-0443ec2fe0de-a29b7b89691c.env`.
-- Tree of the job: local commit 0443ec2fe0de94d3f021b65cebea41cd307ca460 = ltx-rt tip 721c4cfd08d2 + endpoint fix
-  e22a55b68f4d (never pushed; ref refs/fasth3-scratch/t1839-tree), served by lane build a29b7b89691c.
-  All three sets (4-step dense twin, two-thirds arm, 6-step dense) are rendered again in one job: no clip of task 1815 reused.
-- Finding: task 1815's arm ran the bicubic upscale (tree default), not the learned upscaler the spec assumed.
-  Kept bicubic here so the arm is the same lever; say so in rows and in `context_gaps`.
-- Box: moved from yyz2-c21u08 to yyz2-d30u08 (update 21:10 PST, message id 5636, order o913; c21u08's lock was held by
-  task 1840, d30u08 was free). Folder on the box: /mnt/raid/smarton/fasth3-d30u08/t1839 (change ledger #10196, open).
-  c21u08 ledger entry #10195 closed (empty folders removed).
-- Update 21:15 PST: tt-buddy installs a broker on d30u08 tonight. Before any NEW device job check
-  `ssh yyz2-d30u08 'command -v tt-device-mcp'`: if it answers, submit through it, else `ttp lock yyz2-d30u08`.
+- Rule: tt-project/t1839/RULE-fair.txt (commit d0719a8a29fc), never rewritten.
+- Device job t1839a1-051237 on yyz2-d30u08 (lane; moved there from yyz2-c21u08 after update 21:10 PST, message id 5636):
+  rc 0, 456 s on the device, 21:12:37-21:20:14 PST. Tree 0443ec2fe0de (ltx-rt 721c4cfd08d2 + endpoint fix e22a55b68f4d,
+  never pushed), lane build a29b7b89691c. Clips on the box: /mnt/raid/smarton/fasth3-d30u08/t1839/out/t1839-served/
+  (warm 42 + seeds 42-51 of twin d3, arm d3-r, 6-step d5 planned). Job log: data/flash-4step-twothirds/joblogs/.
+- Console LightX2V text clips: 10 (seeds 42, 43 on record from task 1762, 12-13 about 09:40 PST, in
+  data/flash-still/console-text/clips; seeds 44-51 fetched 12-13 21:13-21:17 PST in
+  data/flash-4step-twothirds/console-text/clips). Whether the Console honours the seed is unknown.
+- Update 21:20 PST: after our job tt-buddy's broker install holds the locks of d30u08 and c21u08 for about 30 min:
+  no new direct device job, none queued behind it; a second job only through the broker once it answers.
+  watch1839.sh guarded the chain against a second send (job ended rc 0, nothing to do).
+- Ledger #10196 open for the folder on d30u08 (expires in 3 days). Obligation o908: progress sent once, receipt owed.
 
-## Running (detached, run folder tt-project/state/runs/7189)
-- `chain1839b`: device job t1839a1-051237 on yyz2-d30u08, started 21:12:37 PST. 33 clips: warm + seeds 42-49 of twin
-  (st1s-n243-f4-t-s<N>-d3), arm (..-d3-r), 6-step dense (st1s-n243-f6-t-s<N>-d5), then seeds 50-51 of each.
-  rc 7 (time ran out) is sent again by the chain and skips finished clips. Chain log:
-  /home/smarton/fasth3/data/flash-4step-twothirds/chain1839/chain.log; last line `CHAIN1839 DONE rc=<rc>`;
-  clips fetched to /home/smarton/fasth3/data/flash-4step-twothirds/out/t1839-served/; job logs in .../joblogs/<tag>.log.
-- `console1839` (console1839.py): Console LightX2V clips, prompt st1, seeds 44-51, into
-  /home/smarton/fasth3/data/flash-4step-twothirds/console-text/clips/ttc-lx-st1s-t-s<N>/. About 20 s a clip.
-  On record from task 1762 (12-13 about 09:40 PST): seeds 42, 43 in /home/smarton/fasth3/data/flash-still/console-text/clips/.
-
-## Next steps
-1. Read kit `read1839.py` + `post1839.sh` (from t1815/read1815.py and post1815.sh): brightness per clip = mean Y as stored,
-   frames 24-240, all four sets; set mean/sd/min/max; paired arm minus twin mean and SE; verdict by the rule; flicker
-   (fine, own mask) on crf-23 copies beside Console; bgstab ratio_own for the new text clips; per background miss
-   (1815's text seed 43, first+last seeds 42 and 43 in $T/t1815/out/t1815-served, and new text misses) a 2x crop pair
-   with the difference video and the shift-removed variant + mean absolute difference left, arm beside twin.
-   Run on d30u08's CPUs at nice 19 under `ttp lock --cpu yyz2-d30u08` (not c31u02, not d26u08).
-2. Consistency line: new seed-42 twin against task 1815's record (tree 5d358a126b6f).
-3. Notes `ROWS flash two-thirds text brightness: ...` and `ROWS flash two-thirds background: ...`.
-4. Dated sections in /home/smarton/fasth3/data/flash-4step-twothirds/rows.txt and the 4-step row of Table 2 of
-   /home/smarton/fasth3/private/best-timings/FLASH-LEFT.md; rewrite 'text darker' wording to the rule's verdict.
-5. `ttp obligation receipt o908 "<evidence>"`; `tp-commit --check`; result.json (message under 2500 chars, cells
-   rule, job, console-set, brightness, background, tables; no_push; say the box move for order o913).
+## Next (in order)
+1. read1839.py (modes bright, flick, crops; imports t1815/read1815.py) + post1839.sh; run on d30u08's CPUs at nice 19
+   (`ttp lock --cpu yyz2-d30u08`; without it at nice 19 if it waits over 5 min behind the install).
+   Kit on the box from $T/t1815/post (bgstab.py, enc1781a.py, read1815.py). Console clips copied to $X/console.
+2. Brightness table and rule verdict; flicker rows beside Console; bgstab ratio_own for new text pairs (--viz);
+   crops + sheets for each miss (1815's text s43, first+last s42 and s43, and new misses); view sheets, write
+   swim / more motion.
+3. ROWS notes (two), dated sections in data/flash-4step-twothirds/rows.txt and private/best-timings/FLASH-LEFT.md
+   Table 2 (rewrite 'text darker' to the rule's verdict), tp-commit, tp-commit --check, obligation receipt o908,
+   result.json (message under 2500 chars, cells rule/job/console-set/brightness/background/tables, no_push).
