@@ -351,3 +351,29 @@ After the last ordered case: wait for the bf16 control with
 `ttp lock --cpu yyz2-c21u08 -- ssh -n -o BatchMode=yes -o ConnectTimeout=20 yyz2-c21u08 'test -e /mnt/raid/smarton/fasth3-t1792/detach/after.rc'`.
 At the end: CARD / MISSING / verdict / gap / reconcile / conclusion lines, receipts for o879 (and o893 if the voice
 rows stay here), remove `/mnt/raid/smarton/fasth3-t1792` and close ledger #10053, #10096, #10140.
+
+## 20:20 PST 12-13 (run 7165): order o900, the second authors' render queue on yyz2-d35u02
+
+Order (update of 20:07 PST, owner's agent, msg 5601): a second CPU-only render queue on yyz2-d35u02 (CPUs 32-55,
+24 threads, nice 19, `ttp lock --cpu yyz2-d35u02`), files under /mnt/raid/smarton, no device job, no credentials;
+notes to sulphur and Quad; a `DUE flash authors, two queues: ...` note; a `STOP second render: ...` line for what cannot start.
+
+Looked at yyz2-d35u02 at 20:16 PST: /mnt/raid 145 G free of 880 G, memory 508 GB available, load 3.8, no chip holder
+visible, uv and python3.10 there, lane folder /mnt/raid/smarton/fasth3-d35u02 with models/minimax-h3 and
+models/flash/fl2va_bf16 (same layout as the lane on yyz2-c21u08, so `LANE=/mnt/raid/smarton/fasth3-d35u02` fits
+job1792.sh); no ref2va_bf16 there; task 1825's fold check stages in /mnt/raid/smarton/fasth3-t1825fold.
+Needs about 5 GB there (rig 0.1, Python environment about 3, saved states under 1 a render).
+
+Plan (decided, being done):
+- The 4-step text render stays on yyz2-c21u08 (it runs since 19:47 PST and ends about 21:40 PST, sooner than a fresh start).
+- yyz2-d35u02, folder /mnt/raid/smarton/fasth3-t1792 (same name: job1792.sh refuses any other): first fl:4 (4-step
+  first + last, fp32), then the 4-step text bf16 control. Scripts: stage-d35-1792.sh (stage + start), queue2-1792.sh
+  (box side, entries case:steps:dtype), relay1792.sh (local, detached: copies each finished reference through this host
+  to yyz2-c21u08's folder, DONE last, so watch1792 makes the fl4 rows; runs cmpref for the bf16 one).
+- yyz2-c21u08: `fl:4` added to `defer` (its queue skips it), then fl:6 by the tail, then only the 6-step bf16 control
+  (after1792.sh restarted with NS=6).
+- Voice run (order of 18:55 PST): cannot start now. What stops it: ref1517.py has no reference path (voice + picture),
+  Flash's ref2va_bf16 weights (about 28 GB) are on neither render box, no noise files and no device dump with
+  per-forward outputs for the 243-frame reference shape, the compare does not handle reference rows. Lift: 1.5-2 h of
+  staging by a task with its own budget (this task has about $17 left, held for the ordered compares). Then a forward
+  takes an estimated 1-2.5 h (76800 padded tokens against 32612).
