@@ -410,8 +410,9 @@ BLOCK_US = {
     "glm53-4x4-y-10240": (1232.1, 607.3, 2015.9, 190.0),
     "glm53-4x4-y-5120": (534.4, 320.2, 1178.1, 100.8),
     "glm53-8x4-10240": (343.0, 385.8, 1273.6, 78.2),  # (moe_head: a local run)
-    # (GLM-5.3 8x4 5k and carve: the moe_block CI leg, 14 kW Galaxy; 8x4 the mean of two runs)
-    "glm53-8x4-5120": (189.8, 213.7, 689.3, 68.3),
+    # GLM-5.3 and Kimi K3 8x4 5k dispatch medians are from Blaze prefill CI run 49167290917.
+    # Other GLM-5.3 8x4 5k timings are the mean of two runs on a 14 kW Galaxy.
+    "glm53-8x4-5120": (189.8, 165.7, 689.3, 68.3),
     "glm53-xy4-10240-packed-2560@0-2560@2560-2560@5120-2560@7680": (730.2, 446.4, 1382.6, 154.2),
     "glm53-xy4-2560": (199.2, 135.3, 871.6, 52.2),
     "glm53-xy4-5120-packed-2560@0-2560@2560": (357.1, 241.7, 970.1, 84.4),
@@ -420,7 +421,7 @@ BLOCK_US = {
     "kimi_k3-4x4-y-5120": (1177.8, 287.5, 2772.4, 251.5),
     "kimi_k3-4x4-y-7680": (585.4, 363.5, 2867.4, 143.9),
     "kimi_k3-8x4-10240": (870.3, 324.8, 1686.2, 248.0),
-    "kimi_k3-8x4-5120": (414.4, 188.0, 1274.9, 130.2),  # (moe_tail: 137.9 us uncapped, 151.2 us on an 8 kW CI Galaxy)
+    "kimi_k3-8x4-5120": (414.4, 127.5, 1274.9, 130.2),  # (moe_tail: 137.9 us uncapped, 151.2 us on an 8 kW CI Galaxy)
     "kimi_k3-8x4-5120-weka-L1": (427.1, 203.2, 1542.2, 163.3),
     # (K3 / K3.1 carve rows: the CI-gated ones (K3.1 2.5k, K3 packed 5k / 10k) from a CI run; the rest local b07u08 runs
     # of main, mean of 2; with the logits ahead of the x gather: K3 unpacked 5k / 10k local b07u08, mean of 2; K3
