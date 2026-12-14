@@ -7,6 +7,7 @@ from dataclasses import replace
 import torch
 
 import ttnn
+from models.common.sampling.full_vocab import FullVocabSampler, vllm_sampling_mode
 from models.demos.llama31_8b_qb2.tt.generator import LlamaGenerator
 
 
@@ -39,17 +40,21 @@ class LlamaForCausalLM:
         if hf_config.vocab_size != 128256 or hf_config.hidden_size != 4096:
             raise ValueError("Expected the Llama-3.1-8B-Instruct checkpoint")
         torch.set_num_threads(8)
-        return cls(
-            LlamaGenerator(
-                mesh_device,
-                max_batch_size=max_batch_size,
-                owns_kv_cache=False,
-                record_token_history=False,
-                # Single-user prefill retains its low-latency trace. Scheduler
-                # admission groups rarely repeat, so compile those eagerly.
-                trace_prefill_max_batch_size=1,
-            )
+        generator = LlamaGenerator(
+            mesh_device,
+            max_batch_size=max_batch_size,
+            owns_kv_cache=False,
+            record_token_history=False,
+            # Single-user prefill retains its low-latency trace. Scheduler
+            # admission groups rarely repeat, so compile those eagerly.
+            trace_prefill_max_batch_size=1,
         )
+        if vllm_sampling_mode(standalone="all") is not None:
+            # QB2 enforces a 1x4 Blackhole mesh, 32 physical rows and a fixed Llama head.
+            model = generator.model
+            generator.sampler.full_vocab = FullVocabSampler(mesh_device, model.vocab_size, model.padded_vocab_size)
+            generator.sampling_mode = "general"
+        return cls(generator)
 
     @classmethod
     def get_max_tokens_all_users(cls, **kwargs):
@@ -74,7 +79,7 @@ class LlamaForCausalLM:
             seed = torch.tensor([s if s is not None else int(torch.randint(0, 2**30, ())) for s in seeds])
             # Absolute positions preserve each request's random stream through
             # scheduler compaction; steady decode advances the seed on device.
-            # The generator bounds request seeds before it adds these positions.
+            # Full-vocabulary sampling keeps seeds and absolute draw counters separate.
         self.generator.set_sampling(
             top_k=params.top_k,
             top_p=params.top_p,

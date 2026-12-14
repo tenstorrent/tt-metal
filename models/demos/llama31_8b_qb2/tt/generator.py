@@ -11,6 +11,7 @@ import torch
 from transformers import AutoTokenizer
 
 import ttnn
+from models.common.sampling.generator import _hash_request_seed_to_device_seed
 from models.common.sampling.tt_sampling import TTSampling
 from models.demos.llama31_8b_qb2.tt.model import LlamaModel
 from models.demos.llama31_8b_qb2.tt.token_history import history_program
@@ -236,6 +237,17 @@ class LlamaGenerator:
         # The TT kernel multiplies logits by temp. Match the common sampling
         # formatter: public temperature T therefore binds inverse temperature.
         self.sampler.reset_params(k=k, p=p, temp=temp.reciprocal())
+        wide = self.sampler.full_vocab
+        if wide is not None:
+            if seed is None:
+                raise ValueError("QB2 requires a seed reset with each sampling parameter reload")
+            wide.prepare(
+                [_hash_request_seed_to_device_seed(value, 0) for value in rows(seed, torch.int64).tolist()],
+                None,
+                counters=rows(seed_positions, torch.int64).clamp_min(0).tolist(),
+            )
+            self.sampling_mode = "short" if wide.state.short else "general"
+            return
         if seed is not None:
             # Narrow before adding positions, including for signed int64 endpoints.
             # Leave room for a full context and the final traced increment without
@@ -268,7 +280,8 @@ class LlamaGenerator:
 
     def _sample_step(self):
         output = self.sampler(self.logits, tt_out_tok=self.tokens)
-        ttnn.plus_one(self.sampler.seeds_tt_tensor)
+        if self.sampler.full_vocab is None:
+            ttnn.plus_one(self.sampler.seeds_tt_tensor)
         if self.record_token_history:
             ttnn.generic_op([self.tokens, self.history_index, self.token_history], self.history_program)
         return output
@@ -383,7 +396,9 @@ class LlamaGenerator:
         saved_logits = ttnn.clone(self.logits)
         # Warmup mutates cache/token/position/seed state; save only small state
         # here. This is setup, outside the token loop and performance window.
-        state_tensors = [self.tokens, self.sampler.seeds_tt_tensor, self.history_index]
+        wide = self.sampler.full_vocab
+        rng_state = wide.state.controls if wide is not None else self.sampler.seeds_tt_tensor
+        state_tensors = [self.tokens, rng_state, self.history_index]
         for positions, rotary, _ in self.decode_family_states.values():
             state_tensors.extend((positions, rotary))
         state = [self._read_replicated(t).clone() for t in state_tensors]

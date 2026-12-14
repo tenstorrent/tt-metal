@@ -88,7 +88,7 @@ class FullVocabSampler:
         ]
         self.dirty = True
 
-    def prepare(self, seeds, active_slots, *, prefill=False):
+    def prepare(self, seeds, active_slots, *, prefill=False, counters=None):
         """Populate the persistent buffer before an outer prefill trace or a decode trace."""
         # MAX_UINT32 asks the old sampler to stop reseeding. TTNN already advances
         # its own counters, so that transition needs no host-to-device upload.
@@ -109,7 +109,7 @@ class FullVocabSampler:
             temperature=self.temperature,
             min_p=[0.0] * 32,
             seeds=list(seeds) if fresh else [secrets.randbits(32) for _ in range(32)],
-            counters=[0] * 32,
+            counters=[0] * 32 if counters is None else counters,
             active=active,
         )
         self.active = active
