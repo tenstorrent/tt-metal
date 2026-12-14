@@ -1807,6 +1807,23 @@ def test_reshape_host_tile_pad_value(op_name, dtype, pad_value):
     assert (output.to_torch_with_padded_shape()[..., 16:, :] == pad_value).all()
 
 
+@pytest.mark.parametrize("op_name", list(_HOST_RESHAPE_OPS))
+@pytest.mark.parametrize("dtype", ttnn.MX_DTYPES, ids=str)
+def test_reshape_host_tile_mx(op_name, dtype, expect_error):
+    """MX tensors take only views, on the host as on device: a reshape that keeps the tiles in order keeps the MX
+    blocks, and one that would re-tile them is rejected."""
+    reshape = _HOST_RESHAPE_OPS[op_name]
+    torch.manual_seed(0)
+    input_tensor = ttnn.from_torch(torch.randn((2, 1, 32, 64)), dtype=dtype, layout=ttnn.TILE_LAYOUT)
+
+    output = reshape(input_tensor, (1, 2, 32, 64))
+
+    assert output.dtype == dtype
+    assert_exact(ttnn.to_torch(input_tensor).reshape(1, 2, 32, 64), ttnn.to_torch(output))
+    with expect_error(RuntimeError, "supports only views that keep its tiles in order"):
+        reshape(input_tensor, (2, 1, 64, 32))
+
+
 def _sharded_memory_config(memory_layout, grid_size):
     grid = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(grid_size[0] - 1, grid_size[1] - 1))})
     if memory_layout is None:
