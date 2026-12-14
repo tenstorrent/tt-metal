@@ -258,3 +258,10 @@ tt-buddy's broker. This supersedes the 03:46 PST line "no further device job of 
   forward00.pt: pull it with layout.json, run.log, progress.jsonl, compare forward 1, `touch $D/F1-READ`, send the rows
   as `ROWS flash fl voice cpu ref:` labelled constructed reference, hand off waiting on the same probe).
 - Open: only the constructed reference (cells cpu-ref-f1, cpu-ref-f2).
+- 05:15 PST: `progress.jsonl` grows by a line per 4 blocks (it is not rewritten). Block 8 came at 05:12:00 PST (7097 s):
+  blocks 4 to 8 took 2755 s, 2424 s of them before the change. If the old rate held until the change, the 1.77 blocks
+  after it took 331 s, about 187 s a block (rough; task 1841 has 212 s a block on 24 cores). Range until block 12's
+  line: 187 to 470 s a block, forward 1 between about 07:30 and 10:45 PST, forward 2 between about 10:00 and 17:15 PST.
+  `rate1870.sh` (detached as rate1870b; the first start parsed the whole file and was stopped by its pid 3873181)
+  writes the clean rate over blocks 8 to 12 into `/home/smarton/fasth3/data/flash-fl-voice-cpu-ref/ref-rate.txt` and
+  as a note.

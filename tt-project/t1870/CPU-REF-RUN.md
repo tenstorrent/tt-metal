@@ -183,3 +183,7 @@ On the project host, from the project root.
   factor (about 470 s a block): forward 1 at about 11:00 PST, forward 2 at about 17:30 PST 12-14. Section 5's
   15:00-17:00 PST no longer holds. Read the true rate from the next `progress.jsonl` line (block 8).
 - Wait probe: `tt-project/t1870/probe-ref.sh`.
+- 05:15 PST: block 8's line came at 05:12:00 PST (7097 s). Blocks 4 to 8: 2755 s, 2424 s of them before the change;
+  with the old rate up to the change the 1.77 blocks after it took 331 s, about 187 s a block (rough). Range until
+  block 12's line: forward 1 between about 07:30 and 10:45 PST, forward 2 between about 10:00 and 17:15 PST. The clean
+  rate: `/home/smarton/fasth3/data/flash-fl-voice-cpu-ref/ref-rate.txt` (written by `rate1870.sh`).
