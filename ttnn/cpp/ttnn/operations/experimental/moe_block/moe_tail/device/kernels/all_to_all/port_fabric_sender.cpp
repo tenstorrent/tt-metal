@@ -126,33 +126,21 @@ void kernel_main() {
             if constexpr (skip_padding) {
                 live_mask = live_row_tile_mask(rows, first_owned_row(padding_args, block), owned_row_tiles);
             }
+            uint32_t live_runs = 0;
             for (uint32_t row_tile = 0; row_tile < owned_row_tiles; ++row_tile) {
+                if (!row_tile_is_live<skip_padding>(live_mask, row_tile)) {
+                    continue;
+                }
                 for (uint32_t destination_index = 0; destination_index < num_destinations; ++destination_index) {
                     const uint32_t destination_args = destinations + 4 * destination_index;
                     const uint32_t port_xy = moe_block_args::arg(destination_args + 3);
                     const uint64_t arrival = get_noc_addr(port_xy & 0xFFFF, port_xy >> 16, arrival_address);
                     // (my rows' row_tile in the destination's output)
                     const uint32_t row_tile_first_page = (my_position * owned_row_tiles + row_tile) * block_tiles;
-                    uint32_t sent = row_tile * per_row;
+                    uint32_t sent = live_runs;
                     for_each_run(block_tiles, link, [&](uint32_t run_first_page, uint32_t pages) {
                         ++sent;
                         const bool signal = sent % kArrivalIncrementEvery == 0 || sent == runs;
-                        if (!row_tile_is_live<skip_padding>(live_mask, row_tile)) {
-                            // Padding consumes no slot but still contributes to the arrival count.
-                            if (signal) {
-                                route_to(
-                                    control,
-                                    moe_block_args::arg(destination_args),
-                                    moe_block_args::arg(destination_args + 1),
-                                    moe_block_args::arg(destination_args + 2));
-                                control->to_noc_unicast_atomic_inc(NocUnicastAtomicIncCommandHeader{arrival, 1, true});
-                                connection.wait_for_empty_write_slot();
-                                connection.send_current_slot_stateful_non_blocking_from_address(
-                                    reinterpret_cast<uint32_t>(control), sizeof(PACKET_HEADER_TYPE));
-                                noc_async_writes_flushed();  // The next increment reuses the control header.
-                            }
-                            return;
-                        }
                         cb_wait_front(CB_PORT_STAGING, packet_pages * (unflushed + 1));
                         const uint32_t source =
                             get_read_ptr(CB_PORT_STAGING) + (unflushed * packet_pages + header_pages) * page_bytes;
@@ -185,6 +173,28 @@ void kernel_main() {
                             unflushed = 0;
                         }
                     });
+                }
+                live_runs += per_row;
+            }
+            // Every destination has the same live rows. A single flushed increment
+            // covers the partial group and all skipped groups in this block.
+            if (skip_padding && live_runs < runs) {
+                const uint32_t remaining =
+                    (runs + kArrivalIncrementEvery - 1) / kArrivalIncrementEvery - live_runs / kArrivalIncrementEvery;
+                for (uint32_t d = 0; d < num_destinations; ++d) {
+                    const uint32_t args = destinations + 4 * d;
+                    const uint32_t xy = moe_block_args::arg(args + 3);
+                    route_to(
+                        control,
+                        moe_block_args::arg(args),
+                        moe_block_args::arg(args + 1),
+                        moe_block_args::arg(args + 2));
+                    control->to_noc_unicast_atomic_inc(NocUnicastAtomicIncCommandHeader{
+                        get_noc_addr(xy & 0xFFFF, xy >> 16, arrival_address), remaining, true});
+                    connection.wait_for_empty_write_slot();
+                    connection.send_current_slot_stateful_non_blocking_from_address(
+                        reinterpret_cast<uint32_t>(control), sizeof(PACKET_HEADER_TYPE));
+                    noc_async_writes_flushed();
                 }
             }
         }

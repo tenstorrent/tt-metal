@@ -282,13 +282,14 @@ std::shared_ptr<const TailAllToAllPlan> make_tail_all_to_all_plan(
     }
     plan->port_union = CoreRangeSet(ranges);
     const auto grid = mesh.compute_with_storage_grid_size();
-    // With two destinations the widest workers leave too few concurrent DRAM readers.
-    // Keep a whole number of workers per destination and respect the free grid.
-    constexpr uint32_t tp2_columns = 6;
-    if (tp_size == 2 && geometry.worker_columns > tp2_columns && geometry.block_tiles % tp2_columns == 0 &&
-        geometry.hidden_tiles / tp2_columns + taken.size() <= grid.x * grid.y) {
-        plan->geometry.worker_columns = tp2_columns;
-        plan->geometry.num_workers = geometry.hidden_tiles / tp2_columns;
+    // Multiple passes over the banks benefit from more concurrent readers and
+    // smaller write bursts when a packed call has to zero skipped rows.
+    constexpr uint32_t burst_columns = 6;
+    const bool multiple_passes = geometry.block_tiles > geometry.pages_per_run * geometry.num_dram_banks;
+    if (multiple_passes && geometry.worker_columns > burst_columns && geometry.block_tiles % burst_columns == 0 &&
+        geometry.hidden_tiles / burst_columns + taken.size() <= grid.x * grid.y) {
+        plan->geometry.worker_columns = burst_columns;
+        plan->geometry.num_workers = geometry.hidden_tiles / burst_columns;
     }
     for (uint32_t y = 0; y < grid.y && plan->workers.size() < geometry.num_workers; ++y) {
         for (uint32_t x = 0; x < grid.x && plan->workers.size() < geometry.num_workers; ++x) {
