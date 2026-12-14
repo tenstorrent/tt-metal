@@ -63,6 +63,7 @@ inline constexpr const char* kTilesPerPacket = "tiles_per_packet";
 inline constexpr const char* kChunkRowTiles = "chunk_row_tiles";
 inline constexpr const char* kRowChunks = "row_chunks";
 inline constexpr const char* kGatherLinks = "gather_links";
+inline constexpr const char* kXGatherCb = "x_gather_cb";
 inline constexpr const char* kPacketsPerGroup = "packets_per_group";
 inline constexpr const char* kPacketsPerArrivalIncrement = "packets_per_arrival_increment";
 inline constexpr const char* kEngineColumns = "engine_columns";

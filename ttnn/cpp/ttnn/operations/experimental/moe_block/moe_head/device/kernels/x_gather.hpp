@@ -38,8 +38,26 @@ constexpr uint32_t chunk_row_tiles = get_named_compile_time_arg_val(x_gather_nam
 constexpr uint32_t row_chunks = get_named_compile_time_arg_val(x_gather_names::kRowChunks);
 // the fabric links a direction gathers on
 constexpr uint32_t gather_links = get_named_compile_time_arg_val(x_gather_names::kGatherLinks);
-// CB 0's batch: the stager pushes and the sender pops whole groups of this many packets (the sender's data headers)
+// The gather, latent and reduce-scatter transfers share a staging buffer.
+constexpr uint32_t staging_cb = get_named_compile_time_arg_val(x_gather_names::kXGatherCb);
 constexpr uint32_t packets_per_group = get_named_compile_time_arg_val(x_gather_names::kPacketsPerGroup);
+
+// The latent and reduce-scatter sends share the staging buffer. Service logits,
+// routing and credits once per packet group. A producer can publish a partial
+// group before waiting on a handoff, so keep polling while any packet is missing.
+template <typename Poll>
+FORCE_INLINE uint32_t wait_for_staged_packet(uint32_t packet, Poll& poll) {
+    if (packet == 0) {
+        poll();
+    }
+    const uint32_t pages = tiles_per_packet * (packet + 1);
+    while (!cb_pages_available_at_front(staging_cb, pages)) {
+        poll();
+    }
+    cb_wait_front(staging_cb, pages);
+    return get_read_ptr(staging_cb) + packet * tiles_per_packet * moe_block_tiles::kBf16TileBytes;
+}
+
 // one arrival increment on the downstream port every this many packets of an entry (and on its last)
 constexpr uint32_t packets_per_arrival_increment =
     get_named_compile_time_arg_val(x_gather_names::kPacketsPerArrivalIncrement);
@@ -83,7 +101,7 @@ inline uint32_t x_gather_num_live_chunks = row_chunks;
 // The port's order of the x gather and the reduce-scatter (with the latent all-to-all) over the chunks: chunk m's
 // reduce-scatter goes out after chunk m + 1's gather, so the links carry the next chunk's x while the engine still
 // computes chunk m (all of them gathers first: GLM-5.3 10k on the 4x4 carve +40 us). The reduce-scatter chunks sent
-// once chunk `chunk`'s gather is out (the stager and the sender share it: CB 0's order).
+// once chunk `chunk`'s gather is out (the stager and the sender share it: the staging buffer's order).
 FORCE_INLINE uint32_t reduce_scatter_chunks_after_gather(uint32_t chunk) {
     return chunk + 1 >= x_gather_num_live_chunks ? x_gather_num_live_chunks : chunk;
 }

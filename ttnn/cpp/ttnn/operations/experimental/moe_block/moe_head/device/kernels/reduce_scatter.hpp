@@ -3,8 +3,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // The reduce-scatter (down + reduce-scatter) on a fabric port core: its args (ReduceScatterArgs), the stager's half
-// (reduce_scatter_gather: the matmul cores' sub-blocks into CB 0) and the sender's half (reduce_scatter_send: CB 0 into
-// the downstream chip's zones over the fabric).
+// (reduce_scatter_gather: the matmul cores' sub-blocks into the staging buffer) and the sender's half
+// (reduce_scatter_send: the staging buffer into the downstream chip's zones over the fabric).
 #pragma once
 
 #include <cstdint>
@@ -130,11 +130,11 @@ FORCE_INLINE ReduceScatterPiece reduce_scatter_piece(uint32_t pass, uint32_t pas
 
 // (the stager) gather my units of chunk `chunk`: per unit, per core of my link in the unit's halves holding tiles of
 // its block: wait its hand-off on my mailbox word of it, NoC-read its bf16 sub-block from its FINB (compact in the
-// chip's entry order) in packets of tiles_per_packet tiles into CB 0; a batch ends at a multiple of packets_per_group
-// packets (packets_pushed: since the phases after the gather began - CB 0's batch alignment), at the end of a unit and
-// before a blocking wait. The mailbox targets count up over the chunks (handoffs_seen, a word a core: the caller's).
-// After chunk m (not the last live one) +1 on the FINB-free word of every core read - its FINB is free for chunk m + 1;
-// after the last the mailbox words re-armed.
+// chip's entry order) in packets of tiles_per_packet tiles into the staging buffer; a batch ends at a multiple of
+// packets_per_group packets (packets_pushed: since the phases after the gather began - the staging buffer's batch
+// alignment), at the end of a unit and before a blocking wait. The mailbox targets count up over the chunks
+// (handoffs_seen, a word a core: the caller's). After chunk m (not the last live one) +1 on the FINB-free word of every
+// core read - its FINB is free for chunk m + 1; after the last the mailbox words re-armed.
 FORCE_INLINE void reduce_scatter_gather(
     const ReduceScatterArgs& args, uint32_t& packets_pushed, uint32_t chunk, uint32_t* handoffs_seen) {
     if (args.num_units == 0) {
@@ -152,7 +152,7 @@ FORCE_INLINE void reduce_scatter_gather(
     uint32_t batch_packets = 0, batch_capacity = 0, write_address = 0;
     auto flush = [&]() {
         noc_async_read_barrier();
-        cb_push_back(0, batch_packets * tiles_per_packet);
+        cb_push_back(staging_cb, batch_packets * tiles_per_packet);
         packets_pushed += batch_packets;
         batch_packets = 0;
     };
@@ -195,8 +195,8 @@ FORCE_INLINE void reduce_scatter_gather(
                 for (uint32_t first_tile = 0; first_tile < tiles; first_tile += tiles_per_packet) {
                     if (batch_packets == 0) {
                         batch_capacity = packets_per_group - packets_pushed % packets_per_group;
-                        cb_reserve_back(0, batch_capacity * tiles_per_packet);
-                        write_address = get_write_ptr(0);
+                        cb_reserve_back(staging_cb, batch_capacity * tiles_per_packet);
+                        write_address = get_write_ptr(staging_cb);
                     }
                     const uint32_t packet_tiles =
                         tiles - first_tile < tiles_per_packet ? tiles - first_tile : tiles_per_packet;
@@ -235,8 +235,8 @@ FORCE_INLINE void reduce_scatter_gather(
 // (the sender) my units' packets of chunk `chunk`, in the stager's walk: one fabric packet each into the downstream
 // chip's same core, its zone slot of this direction (by the core's half; compact zones: at the sum of its tiles of the
 // blocks in the unit's prefix mask for its half); a core's last packet carries the fused increment of its arrival
-// counter. Pops CB 0 at the stager's batch boundaries (packets_popped). Chunk m goes into the zones once the
-// downstream's cores read chunk m - 1's (the peer port's credits on my zone-credit word); with the router's buffers
+// counter. Pops the staging buffer at the stager's batch boundaries (packets_popped). Chunk m goes into the zones once
+// the downstream's cores read chunk m - 1's (the peer port's credits on my zone-credit word); with the router's buffers
 // over the zones chunk 0 too, once its router phase is over: credits m + 1. poll_interleaved_sends: the logits /
 // routing sends that go between my packets.
 template <typename Connection, typename Header, typename Poll>
@@ -264,7 +264,7 @@ FORCE_INLINE void reduce_scatter_send(
              next_header = 0;
     auto pop_batch = [&]() {
         noc_async_writes_flushed();
-        cb_pop_front(0, batch_packets * tiles_per_packet);
+        cb_pop_front(staging_cb, batch_packets * tiles_per_packet);
         packets_popped += batch_packets;
         batch_packets = 0;
         batch_capacity = packets_per_group - packets_popped % packets_per_group;
@@ -306,13 +306,7 @@ FORCE_INLINE void reduce_scatter_send(
                 const uint64_t arrival_counter_noc_address = get_noc_addr(noc_x, noc_y, args.arrival_counter_address);
                 const bool live = x_gather_block_real(chunk, core.index(), block);  // (padding rows only: no payload)
                 for (uint32_t first_tile = 0; first_tile < tiles; first_tile += tiles_per_packet) {
-                    poll_interleaved_sends();  // (the logits / routing go between my packets: ahead of my next one)
-                    while (!cb_pages_available_at_front(0, tiles_per_packet * (batch_packets + 1))) {
-                        poll_interleaved_sends();
-                    }
-                    cb_wait_front(0, tiles_per_packet * (batch_packets + 1));
-                    const uint32_t source_address =
-                        get_read_ptr(0) + batch_packets * tiles_per_packet * moe_block_tiles::kBf16TileBytes;
+                    const uint32_t source_address = wait_for_staged_packet(batch_packets, poll_interleaved_sends);
                     const uint32_t packet_tiles =
                         tiles - first_tile < tiles_per_packet ? tiles - first_tile : tiles_per_packet;
                     const bool carries_increment = last_piece && first_tile + tiles_per_packet >= tiles;

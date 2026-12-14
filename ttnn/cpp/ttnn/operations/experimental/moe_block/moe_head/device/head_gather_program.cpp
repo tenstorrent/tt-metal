@@ -318,6 +318,7 @@ std::vector<KernelDescriptor> ChipProgram::gather(std::vector<CBDescriptor>& cbs
         {names::kChunkRowTiles, sizing.chunk_row_tiles},
         {names::kRowChunks, sizing.row_chunks},
         {names::kGatherLinks, model.gather_links},
+        {names::kXGatherCb, kXGatherCb},
         {names::kPacketsPerGroup, model.group},
         {names::kPacketsPerArrivalIncrement, kArrivalIncrementEvery},
         {names::kEngineColumns, sizing.engine_columns},

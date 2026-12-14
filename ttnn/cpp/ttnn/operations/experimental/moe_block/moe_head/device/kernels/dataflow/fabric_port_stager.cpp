@@ -2,15 +2,11 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-// fabric_port_stager: stages what a fabric port core sends into CB 0, for fabric_port_sender on the same core
-// Runs on: port cores (one per X direction and fabric link), RISCV_0 (BRISC), NoC 1 (RISCV_1_default)
-// Responsibilities:
-//  - x all-gather: stage the leading local packet group from DRAM while the engine loads X.
-//    Read the rest from the engine's L1, including upstream shards after they arrive.
-//  - reduce-scatter: per matmul core's hand-off (mailbox word) reads its sub-block from its FINB into CB 0, then +1 on
-//    its FINB-free word; latent all-to-all: the cores' latent rows from LAT the same way
-//  - skips padding row tiles; pushes whole groups (packets_per_group x tiles_per_packet tiles) so CB 0 stays in step
-//    with the sender
+// BRISC stages packets for one fabric link and X direction using NoC 1.
+// Read the leading local X group from DRAM while the engine loads X, then
+// read local and relayed shards from L1. After each handoff, copy the
+// down projection or latent tiles and return credit when the reads finish.
+// Skip padded rows and keep packet groups aligned with the sender.
 // Note: in this op the reading side runs on BRISC (RISCV_0) and the sending side on NCRISC (RISCV_1), opposite to
 //  tt-metal's Reader/Writer config convention, on purpose; the fabric-landed shards are read on NoC 1, the fabric
 //  routers' NoC
@@ -87,7 +83,8 @@ void process_row_block(uint32_t block, const FabricPortStagerArgs& args) {
         x_accessor_args, args.x_address + block * row_block::kXStrideBytes, moe_block_tiles::kBf16TileBytes);
     volatile tt_l1_ptr uint32_t* arrived = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(args.arrival_counter_address);
     uint32_t batch_packets = 0, write_address = 0;
-    uint32_t packets_pushed = 0;  // (the phases after the gather; the gather adds whole groups - CB 0 stays aligned)
+    uint32_t packets_pushed =
+        0;  // (the phases after the gather; the gather adds whole groups - the staging buffer stays aligned)
     // (a word a matmul core of my link: kMaxPortCores at most - head_shared_words.hpp, the host checks it)
     uint32_t reduce_scatter_handoffs_seen[moe_head_reduce_scatter_words::kMaxPortCores],
         latent_handoffs_seen[moe_head_reduce_scatter_words::kMaxPortCores];
@@ -114,8 +111,8 @@ void process_row_block(uint32_t block, const FabricPortStagerArgs& args) {
                     uint32_t packet_tiles,
                     uint32_t packet_index) {
                     if (batch_packets == 0) {
-                        cb_reserve_back(0, tiles_per_packet * packets_per_group);
-                        write_address = get_write_ptr(0);
+                        cb_reserve_back(staging_cb, tiles_per_packet * packets_per_group);
+                        write_address = get_write_ptr(staging_cb);
                     }
                     const uint32_t cb_address =
                         write_address + batch_packets * tiles_per_packet * moe_block_tiles::kBf16TileBytes;
@@ -158,7 +155,7 @@ void process_row_block(uint32_t block, const FabricPortStagerArgs& args) {
                     ++packets_staged;
                     if (batch_packets == packets_per_group || packets_staged == packets_per_chunk) {
                         noc_async_read_barrier();
-                        cb_push_back(0, tiles_per_packet * packets_per_group);
+                        cb_push_back(staging_cb, tiles_per_packet * packets_per_group);
                         batch_packets = 0;
                     }
                 });
@@ -184,8 +181,8 @@ void process_row_block(uint32_t block, const FabricPortStagerArgs& args) {
             if (chunk + 1 < x_gather_num_live_chunks && packets_pushed % packets_per_group) {
                 // (more gather follows: pad to a whole group - the gather writes whole groups; the sender pops it)
                 const uint32_t pad = packets_per_group - packets_pushed % packets_per_group;
-                cb_reserve_back(0, pad * tiles_per_packet);
-                cb_push_back(0, pad * tiles_per_packet);
+                cb_reserve_back(staging_cb, pad * tiles_per_packet);
+                cb_push_back(staging_cb, pad * tiles_per_packet);
                 packets_pushed += pad;
             }
         }
@@ -193,8 +190,8 @@ void process_row_block(uint32_t block, const FabricPortStagerArgs& args) {
     if constexpr (row_block::BLOCKS > 1) {
         if (packets_pushed % packets_per_group) {  // (row blocks: the last group padded - the next block's gather
                                                    // writes whole groups from here)
-            cb_reserve_back(0, (packets_per_group - packets_pushed % packets_per_group) * tiles_per_packet);
-            cb_push_back(0, (packets_per_group - packets_pushed % packets_per_group) * tiles_per_packet);
+            cb_reserve_back(staging_cb, (packets_per_group - packets_pushed % packets_per_group) * tiles_per_packet);
+            cb_push_back(staging_cb, (packets_per_group - packets_pushed % packets_per_group) * tiles_per_packet);
         }
     }
 }

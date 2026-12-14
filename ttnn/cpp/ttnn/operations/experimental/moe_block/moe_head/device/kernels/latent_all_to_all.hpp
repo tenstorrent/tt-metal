@@ -3,8 +3,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // K3's latent all-to-all on a fabric port core: its args (LatentAllToAllArgs), the stager's half
-// (latent_all_to_all_gather: the matmul cores' latent rows into CB 0) and the sender's half (latent_all_to_all_send:
-// CB 0 into the destination chips' LATZ over the fabric, multi-hop).
+// (latent_all_to_all_gather: the matmul cores' latent rows into the staging buffer) and the sender's half
+// (latent_all_to_all_send: the staging buffer into the destination chips' LATZ over the fabric, multi-hop).
 #pragma once
 
 #include <cstdint>
@@ -78,8 +78,9 @@ FORCE_INLINE LatentAllToAllArgs read_latent_all_to_all_args(uint32_t& arg_index)
 
 // (the stager) per destination block of my direction, per core of my link holding rows of it: wait its hand-off on my
 // latent word of it, NoC-read its rows [first row, first row + rows) of its latent block in tiles_per_packet-tile
-// packets into CB 0 (the batch rules of reduce_scatter_gather). Chunk m: its LAT at + m latent_chunk_bytes bytes; the
-// words' targets count up (handoffs_seen, the caller's), re-armed after the last live chunk.
+// packets into the staging buffer (the batch rules of reduce_scatter_gather). Chunk m: its LAT at + m
+// latent_chunk_bytes bytes; the words' targets count up (handoffs_seen, the caller's), re-armed after the last live
+// chunk.
 FORCE_INLINE void latent_all_to_all_gather(
     const LatentAllToAllArgs& args, uint32_t& packets_pushed, uint32_t chunk, uint32_t* handoffs_seen) {
     if (args.num_units == 0) {
@@ -95,7 +96,7 @@ FORCE_INLINE void latent_all_to_all_gather(
     uint32_t batch_packets = 0, batch_capacity = 0, write_address = 0;
     auto flush = [&]() {
         noc_async_read_barrier();
-        cb_push_back(0, batch_packets * tiles_per_packet);
+        cb_push_back(staging_cb, batch_packets * tiles_per_packet);
         packets_pushed += batch_packets;
         batch_packets = 0;
     };
@@ -122,8 +123,8 @@ FORCE_INLINE void latent_all_to_all_gather(
             for (uint32_t first_tile = 0; first_tile < tiles; first_tile += tiles_per_packet) {
                 if (batch_packets == 0) {
                     batch_capacity = packets_per_group - packets_pushed % packets_per_group;
-                    cb_reserve_back(0, batch_capacity * tiles_per_packet);
-                    write_address = get_write_ptr(0);
+                    cb_reserve_back(staging_cb, batch_capacity * tiles_per_packet);
+                    write_address = get_write_ptr(staging_cb);
                 }
                 const uint32_t packet_tiles =
                     tiles - first_tile < tiles_per_packet ? tiles - first_tile : tiles_per_packet;
@@ -173,7 +174,7 @@ FORCE_INLINE void latent_all_to_all_send(
     uint32_t batch_packets = 0, batch_capacity = packets_per_group - packets_popped % packets_per_group;
     auto pop_batch = [&]() {
         noc_async_writes_flushed();
-        cb_pop_front(0, batch_packets * tiles_per_packet);
+        cb_pop_front(staging_cb, batch_packets * tiles_per_packet);
         packets_popped += batch_packets;
         batch_packets = 0;
         batch_capacity = packets_per_group - packets_popped % packets_per_group;
@@ -193,13 +194,7 @@ FORCE_INLINE void latent_all_to_all_send(
                                                                            tiles_per_row *
                                                                            moe_block_tiles::kBf16TileBytes;
             for (uint32_t first_tile = 0; first_tile < tiles; first_tile += tiles_per_packet) {
-                poll_interleaved_sends();
-                while (!cb_pages_available_at_front(0, tiles_per_packet * (batch_packets + 1))) {
-                    poll_interleaved_sends();
-                }
-                cb_wait_front(0, tiles_per_packet * (batch_packets + 1));
-                const uint32_t source_address =
-                    get_read_ptr(0) + batch_packets * tiles_per_packet * moe_block_tiles::kBf16TileBytes;
+                const uint32_t source_address = wait_for_staged_packet(batch_packets, poll_interleaved_sends);
                 const uint32_t packet_tiles =
                     tiles - first_tile < tiles_per_packet ? tiles - first_tile : tiles_per_packet;
                 const uint64_t destination_noc_address =

@@ -2,16 +2,11 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-// fabric_port_sender: sends everything this chip sends through one fabric port core (a direction and link)
-// Runs on: port cores (one per X direction and fabric link), RISCV_1 (NCRISC), NoC 0 (RISCV_0_default)
-// Responsibilities:
-//  - x all-gather: pops CB 0 (fabric_port_stager) and fabric-writes each packet into the neighbour's matmul cores'
-//    x-own L1, incrementing the downstream port's arrival counter; +1 on the neighbour's x_gather_watcher a shard's
-//    segment
-//  - from CB 0: reduce-scatter sub-blocks (the downstream chip's zones), latent all-to-all rows (the destination's
-//    LATZ); from L1: router logits partials (the owner chips' router arrival zones), the routing exchange's X packets
-//    (the destination chips' DRAM slots)
-//  - fabric fences and credits: "ready" / "started" words, zone credits after "router done"; re-arms its words
+// NCRISC sends packets on one fabric link and X direction using NoC 0.
+// It drains the staging buffer into the neighbour's X shard and reduction zones,
+// and sends latent rows to the destination's LATZ. Each X segment also signals
+// the neighbour's watcher. Router logits and routing packets use separate L1
+// buffers. The sender forwards credits and re-arms the port for the next call.
 // Note: in this op the reading side runs on BRISC (RISCV_0) and the sending side on NCRISC (RISCV_1), opposite to
 //  tt-metal's Reader/Writer config convention, on purpose
 #include <cstdint>
@@ -374,7 +369,8 @@ void process_row_block(uint32_t block, const FabricPortSenderArgs& args) {
                             if (group_start) {
                                 poll_interleaved_sends();  // (logits_first: ready logits go before each packet group)
                             }
-                            while (!cb_pages_available_at_front(0, tiles_per_packet * (unflushed_packets + 1))) {
+                            while (
+                                !cb_pages_available_at_front(staging_cb, tiles_per_packet * (unflushed_packets + 1))) {
                                 poll_interleaved_sends();
                             }
                         } else if (reduce_scatter_chunks > 0) {
@@ -382,13 +378,15 @@ void process_row_block(uint32_t block, const FabricPortSenderArgs& args) {
                             // reduce-scatter waits on router done - the go of my chip's router cores, which waits on
                             // my logits sends: polled while the x is not here, never between packets - the stager
                             // pushes whole groups, so this waits only when unflushed_packets == 0)
-                            while (!cb_pages_available_at_front(0, tiles_per_packet * (unflushed_packets + 1))) {
+                            while (
+                                !cb_pages_available_at_front(staging_cb, tiles_per_packet * (unflushed_packets + 1))) {
                                 poll_interleaved_sends();
                             }
                         }
-                        cb_wait_front(0, tiles_per_packet * (unflushed_packets + 1));
-                        const uint32_t source_address =
-                            get_read_ptr(0) + unflushed_packets * tiles_per_packet * moe_block_tiles::kBf16TileBytes;
+                        cb_wait_front(staging_cb, tiles_per_packet * (unflushed_packets + 1));
+                        const uint32_t source_address = get_read_ptr(staging_cb) + unflushed_packets *
+                                                                                       tiles_per_packet *
+                                                                                       moe_block_tiles::kBf16TileBytes;
                         const bool carries_increment =
                             (++packets_sent % packets_per_arrival_increment) == 0 || packets_sent == packets_per_chunk;
                         if ((real_row_tiles >> (row_tile - chunk * chunk_row_tiles)) & 1) {
@@ -419,7 +417,7 @@ void process_row_block(uint32_t block, const FabricPortSenderArgs& args) {
                         }
                         if (++unflushed_packets == packets_per_group || packets_sent == packets_per_chunk) {
                             noc_async_writes_flushed();
-                            cb_pop_front(0, tiles_per_packet * packets_per_group);
+                            cb_pop_front(staging_cb, tiles_per_packet * packets_per_group);
                             unflushed_packets = 0;
                         }
                     },
@@ -453,8 +451,8 @@ void process_row_block(uint32_t block, const FabricPortSenderArgs& args) {
                 if (chunk + 1 < x_gather_num_live_chunks && packets_popped % packets_per_group) {
                     // (more gather follows: the stager's padding to a whole group)
                     const uint32_t pad = packets_per_group - packets_popped % packets_per_group;
-                    cb_wait_front(0, pad * tiles_per_packet);
-                    cb_pop_front(0, pad * tiles_per_packet);
+                    cb_wait_front(staging_cb, pad * tiles_per_packet);
+                    cb_pop_front(staging_cb, pad * tiles_per_packet);
                     packets_popped += pad;
                 }
             }
@@ -462,8 +460,8 @@ void process_row_block(uint32_t block, const FabricPortSenderArgs& args) {
         if constexpr (row_block::BLOCKS > 1) {
             if (packets_popped % packets_per_group) {  // (row blocks: the stager padded its last group - the next
                                                        // block's gather starts aligned)
-                cb_wait_front(0, (packets_per_group - packets_popped % packets_per_group) * tiles_per_packet);
-                cb_pop_front(0, (packets_per_group - packets_popped % packets_per_group) * tiles_per_packet);
+                cb_wait_front(staging_cb, (packets_per_group - packets_popped % packets_per_group) * tiles_per_packet);
+                cb_pop_front(staging_cb, (packets_per_group - packets_popped % packets_per_group) * tiles_per_packet);
             }
         }
         // (the chunks' credits still owed; the router-done credit / "started")
