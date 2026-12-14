@@ -56,3 +56,25 @@ Measure and notes only. no_push. Rule: RULE-fl.txt (committed before any clip).
   `ttp detach a1857 --idle-ok "waits on the yyz2-d30u08 broker" -- tt-project/harness/templates/broker-box/send.sh run
   yyz2-d30u08 1857 afl 570 "t1857 cell A-fl tw + s7" -- bash /mnt/raid/smarton/fasth3-d30u08/t1857/box1857.sh A-fl`;
   probe: `tt-project/harness/templates/broker-box/send.sh probe yyz2-d30u08 1857 afl`.
+
+## State at 00:01 PST 12-14 (6th compaction of run 7250)
+
+- Box folder staged on yyz2-d30u08: /mnt/raid/smarton/fasth3-d30u08/t1857 (job.env, drive1857.py, box1857.sh, in-A = the
+  scene and sheet of task 1831 with first + last, sha256 equal to data/ref-cells-base/in-novel). Ledger entry #10265
+  (expires 12-20, undo: rm -rf of that folder).
+- Cell A-fl is out: broker job 065 on yyz2-d30u08, tag `afl`, sent 23:52 PST with the kit, detached as `a1857`
+  (log and rc in tt-project/state/runs/7250/a1857.{log,rc}; probe: tt-project/harness/templates/broker-box/send.sh probe
+  yyz2-d30u08 1857 afl). Host load there was about 66 on 64 CPUs: the seconds rows will be 'not clean'.
+- Scene B (old-town street of task 1070's fixture: data/t1070/fixture/first.png, last.png): its sheet is built by
+  tt-project/t1857/sheet1857.py (sheet1789.py with the postbox + bicycles crop (690, 400, 1120, 700) in the middle row and
+  the street strip (0, 250, 1344, 516) in the bottom row); inputs in /home/smarton/fasth3/data/t1857/in-B
+  (first.png, last.png, sheet.png, prompt.txt). To stage on the box as t1857/in-B before any B send.
+- Console: no Console LightX2V clip exists for scene A or the street. Script: tt-project/t1745/console1745.py through a
+  thin wrapper (pattern t1764/console1764.py), mode e = start + last. To write: console1857.py (scene A, seeds 42-44).
+- Flicker plan: raw still-area flicker per clip on the box (hm.still_flicker on the raw Y plane) for the ratio against the
+  twin; Console comparison on equal encodes (libx264 veryfast crf 23, bframes=0, mbtree=0, as t1762/consoleread1762.sh),
+  same code on both sides.
+- 2x crop pair in motion, scene A: crop x 864..1344, y 0..384 (price tag and product-box text), twin left, s7 right.
+- Next: stage in-B; write post1857.py (box CPU post step: colour mp4, difference mp4, flicker, pairs), read1857.py,
+  console1857.py; when job 065 ends read cell A, apply the stop rule, then (picker first) send B-start / B-fl and s6 only
+  if s7 passes A-fl 3 of 3.
