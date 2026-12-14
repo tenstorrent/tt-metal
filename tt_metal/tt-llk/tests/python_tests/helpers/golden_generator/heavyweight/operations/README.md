@@ -250,8 +250,8 @@ the chain is *built* from, fixed before it runs. Data flows through `Registers`.
 | `op_name` | Used as the math step's trace name. |
 | `Golden(arch=None, blocks=None)` | `blocks` overrides the profile's blocks, for a test driving one architecture's op through another's. Raises a pointed `TypeError` if neither is given, so using an arch-independent class by accident fails loudly. |
 | `build_chain(cfg)` | **Abstract.** Every op declares its own pipeline, **over every output tile**: output tile `t` packs into `Out(t)`, and the chain names the `In(operand, tile)` slots it reads. Which inputs feed which output is the chain's to say, so no op overrides `run`. |
-| `LAYOUT` | The frozen dataclass of the op's tile grid: `FoldLayout` (`num_tiles_per_output`) here, `MatmulLayout` (`rt_dim`, `ct_dim`, `kt_dim`) for matmul, `ReuseDestLayout` (`inner_dim`, `output_tiles_in_block`) for reuse-dest. An instance is `run`'s `layout` argument. |
-| `tile_grid(layout, operand_tiles)` | Checks the operands fit the layout and returns `(tiles_per_output, output_tiles)`. The default folds `num_tiles_per_output` consecutive tiles of every operand, so operands must be the same size. |
+| `LAYOUT` | The frozen dataclass of the op's tile grid: `FoldLayout` (`num_tiles_per_output`) here, `MatmulLayout` (`rt_dim`, `ct_dim`, `kt_dim`) for matmul, `ReuseDestLayout` (`inner_dim`, `output_tiles_in_block`) for reuse-dest. An instance is `run`'s `layout` argument. Each has a `tiles_per_output` property, the input tiles folded into one output tile: `num_tiles_per_output`, `kt_dim` and `inner_dim`. |
+| `output_tile_count(layout, operand_tiles)` | Checks the operands fit the layout and returns how many output tiles the run produces. The default folds `num_tiles_per_output` consecutive tiles of every operand, so operands must be the same size. |
 | `READS_EVERY_INPUT` | `True`: `run` refuses a staged input tile the chain never reads. Reuse-dest says `False`, because one operand comes from Dest and the device never unpacks most of the other's tiles either. |
 | `source(operand, tile=0)` | The `In` slot holding one tile of one operand: `In(0)`, `In(1)`, then `In(0, 1)`, `In(0, 2)`. |
 
@@ -296,7 +296,7 @@ op:
 2. run the chain once
 3. unpack the `Out` tiles in order
 
-The op shapes the run only through `LAYOUT`, `tile_grid` and its chain.
+The op shapes the run only through `LAYOUT`, `output_tile_count` and its chain.
 
 | Argument | Notes |
 |---|---|
@@ -366,7 +366,7 @@ for tile in range(cfg.output_tiles):
     chain.then(self.dest_to_l1(cfg, into=Out(tile), source=Dest(tile)))
 ```
 
-One output tile per input tile. A copy folds nothing, so `tile_grid` refuses
+One output tile per input tile. A copy folds nothing, so `output_tile_count` refuses
 `num_tiles_per_output` other than 1.
 
 The dataflow with nothing in the middle. The first branch is the one case where
@@ -460,7 +460,7 @@ lands on the wrong operand. Wormhole and Blackhole are that case: they split
 
 `rt_dim`, `ct_dim` and `kt_dim` are the fields of matmul's `MatmulLayout`. A is
 `rt_dim x kt_dim` tiles and B is `kt_dim x ct_dim`, each row-major over its tile
-grid, and `tile_grid` refuses operands of any other size. Output tile `(r, c)`
+grid, and `output_tile_count` refuses operands of any other size. Output tile `(r, c)`
 reads A's tile `(r, k)`, which is `In(0, r * kt_dim + k)`, and B's `(k, c)`,
 which is `In(1, k * ct_dim + c)`: the indices `_llk_unpack_matmul_` is called
 with. The result is `rt_dim * ct_dim` tiles in the same order, so it compares

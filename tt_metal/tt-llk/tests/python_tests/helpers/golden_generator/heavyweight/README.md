@@ -325,8 +325,8 @@ the way `Op.EltwiseBinaryReuseDest` names Quasar.
 
 Do not override `run`. If output tiles read their inputs in some other pattern,
 declare it in the chain, and give the grid its own frozen dataclass as
-`LAYOUT`, with a `tile_grid` that checks the operands fit, the way matmul does
-with `MatmulLayout`.
+`LAYOUT`, with a `tiles_per_output` property and an `output_tile_count` that
+checks the operands fit, the way matmul does with `MatmulLayout`.
 
 No subclass: the architecture is an argument, so there is nothing for one to
 add. If your op multiplies, ask `self.blocks.fpu_*` for the phases and the operand

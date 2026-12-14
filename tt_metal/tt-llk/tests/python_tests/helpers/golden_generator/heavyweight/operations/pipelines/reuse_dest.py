@@ -4,7 +4,7 @@
 """Element-wise binary with Dest fed back in as an operand."""
 
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Optional, Sequence, Tuple
+from typing import TYPE_CHECKING, Optional, Sequence
 
 from helpers.llk_params import (
     EltwiseBinaryReuseDestType,
@@ -27,6 +27,11 @@ class ReuseDestLayout:
 
     inner_dim: int = 1
     output_tiles_in_block: int = 1
+
+    @property
+    def tiles_per_output(self) -> int:
+        """Input tiles folded into each output tile."""
+        return self.inner_dim
 
 
 class EltwiseBinaryReuseDestGolden(EltwiseBinaryGolden):
@@ -62,10 +67,10 @@ class EltwiseBinaryReuseDestGolden(EltwiseBinaryGolden):
     #: One operand comes from Dest, so most of the other's tiles go unread.
     READS_EVERY_INPUT = False
 
-    def tile_grid(
+    def output_tile_count(
         self, layout: ReuseDestLayout, operand_tiles: Sequence[int]
-    ) -> Tuple[int, int]:
-        """``inner_dim`` input tiles per output tile, walked a block at a time."""
+    ) -> int:
+        """Output tiles, once the inputs are whole blocks of ``inner_dim`` per output."""
         inner_dim = layout.inner_dim
         output_tiles_in_block = layout.output_tiles_in_block
         # The fold indexes inputs by block, so a short block would skip tiles
@@ -85,7 +90,7 @@ class EltwiseBinaryReuseDestGolden(EltwiseBinaryGolden):
                 f"{input_tiles_in_block}-tile blocks (inner_dim={inner_dim} x "
                 f"output_tiles_in_block={output_tiles_in_block})"
             )
-        return inner_dim, tile_count_in // inner_dim
+        return tile_count_in // inner_dim
 
     def build_chain(self, cfg: OpConfig) -> Chain:
         if self.reuse_dest_type not in (
