@@ -23,5 +23,10 @@
   "measured_s": 0.508,
   "commit": "2ce21e3fcac802d79421c552058131c8c7705fbc",
   "task": 966
+ },
+ "beyond-list": {
+  "measured_s": 0.158,
+  "commit": "232250cdd29cbf23905d86a26fb348bb2b500962",
+  "task": 1812
  }
 }
