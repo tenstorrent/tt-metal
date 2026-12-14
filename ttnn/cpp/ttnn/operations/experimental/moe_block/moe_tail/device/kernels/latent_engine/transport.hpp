@@ -4,20 +4,61 @@
 
 #pragma once
 
-// Bit i selects the column that moves seven K tiles. Each mask covers two
-// 28-tile panels, with different columns reserved for ports and output workers.
 namespace moe_tail_transport {
 inline constexpr unsigned kStagingPackets = 24;
-inline constexpr unsigned kRectangular = 0b10111011110;
-inline constexpr unsigned kFolded = 0b11001111011;
 inline constexpr unsigned kStepWordBytes = 16;
-// The planner sets kRectangular only for the 56-tile half with two 28-tile panels.
+inline constexpr unsigned kPacketCountBytes = 4 * kStepWordBytes;
+
+// One K half spans two panels. Each set bit owns one seven-tile share.
+inline constexpr unsigned kColumns = 11;
+inline constexpr unsigned kPanelColumns = kColumns / 2;
+inline constexpr unsigned kShareTiles = 7;
+inline constexpr unsigned kPanelTiles = 4 * kShareTiles;
+inline constexpr unsigned kHalfTiles = 2 * kPanelTiles;
+inline constexpr unsigned kRectangular = 0b10111011110;
+
+// Fold row zero down the right edge. Its last two cores sit between the
+// four ports and five output workers on the top row.
+inline constexpr unsigned kPairs = 5;
+inline constexpr unsigned kEdgeCores = 2 * kPairs - 1;
+inline constexpr unsigned kFinishX = kColumns - kPairs;
+inline constexpr unsigned kDisplacedX = kFinishX - (kColumns - kEdgeCores);
+static_assert(kColumns - kEdgeCores == 2);  // The gate unicasts to both displaced peers.
+
+// Each folded relay takes one adjacent pair from each panel.
+constexpr unsigned relay_start(unsigned part, bool second_panel) {
+    return second_panel ? (part == 1 ? 5 : 9) : (part == 1 ? 0 : 3);
+}
+constexpr unsigned relay_mask(unsigned part) {
+    return (3u << relay_start(part, false)) | (3u << relay_start(part, true));
+}
+inline constexpr unsigned kFolded = relay_mask(1) | relay_mask(2);
+
+// Borrow one idle column per panel for the weight arrival flags.
+constexpr unsigned weight_flag_column(unsigned mask, unsigned part) {
+    return (mask == kFolded ? 2 : 0) + (part % 2) * kPanelColumns;
+}
+inline constexpr unsigned kFoldedReductionColumn = weight_flag_column(kFolded, 1);
+
+constexpr bool valid_panels(unsigned mask) {
+    return __builtin_popcount(mask & ((1u << kPanelColumns) - 1)) == 4 &&
+           __builtin_popcount(mask >> kPanelColumns) == 4 && (mask >> kColumns) == 0 &&
+           !(mask & ((1u << weight_flag_column(mask, 0)) | (1u << weight_flag_column(mask, 1))));
+}
+static_assert(valid_panels(kRectangular) && valid_panels(kFolded));
+
+constexpr unsigned packet_pages(unsigned mask, unsigned tiles_per_packet) {
+    return mask ? (kShareTiles + 1) / 2 : tiles_per_packet;
+}
+
 constexpr bool is_short_projection(unsigned mask, unsigned blocks, unsigned steps) {
     return mask == kRectangular && blocks == 1 && steps == 4;
 }
 
+constexpr unsigned share_word_base(unsigned steps) { return 2 * steps + 4; }
+
 constexpr unsigned step_words_bytes(unsigned steps, unsigned columns) {
     // Landing and square counters, four control words and one arrival per step and column.
-    return kStepWordBytes * (2 * steps + 4 + steps * columns);
+    return kStepWordBytes * (share_word_base(steps) + steps * columns);
 }
 }  // namespace moe_tail_transport

@@ -22,7 +22,7 @@ constexpr uint32_t row_tiles_per_chunk = get_named_compile_time_arg_val(moe_tail
 // (the fabric's max payload / a tile)
 constexpr uint32_t tiles_per_packet = get_named_compile_time_arg_val(moe_tail_named_args::kTilesPerPacket);
 // Staging slots are page-aligned even when the payload ends halfway through a tile.
-constexpr uint32_t staging_pages = transport_mask ? 4 : tiles_per_packet;
+constexpr uint32_t staging_pages = transport::packet_pages(transport_mask, tiles_per_packet);
 constexpr uint32_t num_pairs = get_named_compile_time_arg_val(moe_tail_named_args::kNumPairs);
 constexpr uint32_t landed_group_columns = get_named_compile_time_arg_val(moe_tail_named_args::kLandedGroupColumns);
 // landing slots and staging pages: bfloat16 tiles
@@ -30,8 +30,7 @@ constexpr uint32_t tile_bytes = moe_block_tiles::kBf16TileBytes;
 // the engine's step words (this call's, CB_STEP_WORDS after the landing CB: one address on every engine and port
 // core; a step's landed word at 16 B x step) and the zero gate's go a port kernel waits for before it reads or writes
 // any of them (engine_common.hpp); BLOCK_GATE_COUNT_SEM: the engine lead's gate count a port reader counts in on
-constexpr uint32_t STEP_WORD_BYTES = moe_tail_transport::kStepWordBytes;
-constexpr uint32_t PORT_READER_GO_SEM = 0, PORT_WRITER_GO_SEM = 1, BLOCK_GATE_COUNT_SEM = 4;
+constexpr uint32_t STEP_WORD_BYTES = transport::kStepWordBytes;
 // (the go: the engine's lead increments it once a gate - a row block's (engine_common.hpp); re-armed here)
 FORCE_INLINE void wait_zero_gate(uint32_t semaphore_id) {
     volatile tt_l1_ptr uint32_t* go = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(semaphore_id));
@@ -46,14 +45,15 @@ FORCE_INLINE void wait_zero_gate(uint32_t semaphore_id) {
 // Each folded relay takes two owners from each panel. Never split a
 // notification group between links. Each boundary starts an active pair.
 static_assert(
-    !finish_workers || (pipeline_blocks && transport_mask == moe_tail_transport::kFolded && num_pairs == 5 &&
-                        engine_columns == 11 && row_tiles_per_chunk == 10 && landed_group_columns == 2));
+    !finish_workers ||
+    (pipeline_blocks && transport_mask == transport::kFolded && num_pairs == transport::kPairs &&
+     engine_columns == transport::kColumns && row_tiles_per_chunk == 2 * num_pairs && landed_group_columns == 2));
 
 // Both layouts use one 24-packet staging buffer. The seven-tile layout
 // publishes groups of three packets to start sending before a panel is complete.
 constexpr uint32_t packets_per_group = transport_mask ? 3 : 8;
 constexpr uint32_t group_pages = packets_per_group * staging_pages;
-static_assert(moe_tail_transport::kStagingPackets % packets_per_group == 0);
+static_assert(transport::kStagingPackets % packets_per_group == 0);
 
 // Row zero of a folded layout uses the alternate coordinates packed in each column.
 struct Owner {
@@ -73,7 +73,8 @@ FORCE_INLINE Owner owner_at(uint32_t column_xs, uint32_t column, uint32_t y) {
 // neighbor in compute order, so start its next row before finishing this one.
 template <typename Port>
 FORCE_INLINE void regular_walk(uint32_t units, uint32_t part, uint32_t position, uint32_t share_k_ranges, Port& port) {
-    constexpr uint32_t packet_bytes = transport_mask ? (7 * tile_bytes / 2) : tiles_per_packet * tile_bytes;
+    constexpr uint32_t packet_bytes =
+        transport_mask ? (transport::kShareTiles * tile_bytes / 2) : tiles_per_packet * tile_bytes;
     const bool both = finish_workers && part == 0;
     const bool local = transport_mask && part == 0 && share_k_ranges == units + 2;
     const bool forward = local && (moe_block_args::arg(units + 1) & 255) == 1;
@@ -93,8 +94,8 @@ FORCE_INLINE void regular_walk(uint32_t units, uint32_t part, uint32_t position,
         }
         // Pair four normally waits for the end of both local transfers.
         // Put it second on the backward port. Relay order stays unchanged.
-        if (row_tiles_per_chunk == 5 && num_pairs == 5 && backward) {
-            tile = i == 0 ? 0 : (i == 1 ? 4 : i - 1);
+        if (row_tiles_per_chunk == num_pairs && num_pairs == transport::kPairs && backward) {
+            tile = i == 0 ? 0 : (i == 1 ? num_pairs - 1 : i - 1);
         }
         const uint32_t row_tile = position * row_tiles_per_chunk + tile;
         const uint32_t first = panel == 2 ? engine_columns / 2 : 0;
@@ -106,7 +107,7 @@ FORCE_INLINE void regular_walk(uint32_t units, uint32_t part, uint32_t position,
             // Empty columns produce no packets. On the split-packet schedule each
             // four-owner panel contains a whole number of notification groups.
             const bool notify = transport_mask
-                                    ? (end_k / 7) % landed_group_columns == 0
+                                    ? (end_k / transport::kShareTiles) % landed_group_columns == 0
                                     : ((column - first + 1) % landed_group_columns == 0 || column + 1 == end);
             for (uint32_t offset = 0; offset < share_bytes; offset += packet_bytes) {
                 const uint32_t remaining = share_bytes - offset;
@@ -138,7 +139,7 @@ FORCE_INLINE void relay_walk(
     // This mask always has eight seven-tile owners. Emit two half-share packets
     // per owner without fetching K ranges. Only the last packet of a pair signals.
     // The forward relay takes columns 0,1 and 5,6. The reverse takes 3,4 and 9,10.
-    constexpr uint32_t packet_bytes = 7 * tile_bytes / 2;
+    constexpr uint32_t packet_bytes = transport::kShareTiles * tile_bytes / 2;
     // The folded row starts later than its partner. In the second block, the lower
     // link takes the first owner pair of the upper link in each direction.
     // Keep all four packets and their final notification on the same link.
@@ -158,7 +159,7 @@ FORCE_INLINE void relay_walk(
         const uint32_t row_tile = position * row_tiles_per_chunk + i / 2;
         // Both links have the folded row's coordinates in their column table.
         const uint32_t pair = extra && j == 0 ? num_pairs : row_tile % num_pairs;
-        const uint32_t first = (i & 1) ? (part == 1 ? 5 : 9) : (part == 1 ? 0 : 3);
+        const uint32_t first = transport::relay_start(part, i & 1);
         for (uint32_t c = 0; c < 2; ++c) {
             port.packet(pair, row_tile / num_pairs, first + c, 0, packet_bytes, false);
             port.packet(pair, row_tile / num_pairs, first + c, packet_bytes, packet_bytes, c == 1);
