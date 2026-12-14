@@ -266,6 +266,9 @@ class Device:
         from fuser import fuser_config
 
         monkeypatch.setattr(fuser_config, "read_words_from_device", lambda *a, **k: [0])
+        monkeypatch.setattr(
+            "fuser.operand.OperandRegistry.write_inputs_to_l1", lambda *a, **k: None
+        )
         monkeypatch.setattr(Profiler, "_get_meta", staticmethod(lambda *a: None))
         monkeypatch.setattr(
             Profiler,
