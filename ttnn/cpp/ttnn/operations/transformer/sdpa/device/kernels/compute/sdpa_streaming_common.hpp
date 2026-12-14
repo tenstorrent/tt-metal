@@ -336,7 +336,8 @@ void salad_correct_fused(
     // The carried sum is Float32: it never joins a bf16 output batch, it is corrected below in the fp32 DEST bracket.
     constexpr bool can_fuse_last = false;
 #else
-    constexpr bool can_fuse_last = (last_out_cols * sbh_t + sbh_t <= dst_size);
+    // t1874 PV hook: the carried sum is never updated.
+    constexpr bool can_fuse_last = false && (last_out_cols * sbh_t + sbh_t <= dst_size);
 #endif
 
     // out_in_cb and bcast_cb may be popped row-by-row (ob_q_subblock=0) while
@@ -345,7 +346,8 @@ void salad_correct_fused(
     const uint32_t sum_row_base = sum_q_subblock * tiles_per_row;
     const uint32_t write_row_base = write_q_subblock * tiles_per_row;
 
-    mul_bcast_cols_init(out_in_cb, bcast_cb);
+    // t1874 PV hook: plain copy of the previous out (factor 1); the caller's L1 accumulation adds it to out_out_cb.
+    copy_init(out_in_cb);
 
     CircularBuffer(out_in_cb).wait_front((ob_q_subblock + 1) * tiles_per_row * tiles_per_column);
     CircularBuffer(sum_in_cb).wait_front((sum_q_subblock + 1) * tiles_per_row);
@@ -363,7 +365,7 @@ void salad_correct_fused(
         for (uint32_t i = 0; i < tiles_per_row; i++) {
             for (uint32_t j = 0; j < cur_cols; j++) {
                 uint32_t in0_tile_index = (ob_row_base + i) * tiles_per_column + col_base + j;
-                mul_tiles_bcast_cols(out_in_cb, bcast_cb, in0_tile_index, ob_row_base + i, dst_index++);
+                copy_tile(out_in_cb, in0_tile_index, dst_index++);  // t1874 PV hook
             }
         }
         if (fuse_sum_here) {
@@ -436,7 +438,7 @@ void salad_correct_fused(
     pack_reconfig_l1_acc(1);
     mul_bcast_cols_init(out_in_cb, bcast_cb);
 #else
-    if constexpr (!can_fuse_last) {
+    if constexpr (false && !can_fuse_last) {  // t1874 PV hook: no sum correction
         tile_regs_acquire();
         for (uint32_t i = 0; i < tiles_per_row; i++) {
             mul_tiles_bcast_cols(sum_in_cb, bcast_cb, sum_row_base + i, ob_row_base + i, i);
@@ -450,6 +452,8 @@ void salad_correct_fused(
         tile_regs_release();
     }
 #endif
+    // t1874 PV hook: same exit pack state as the unpatched body (single-tile MOP).
+    configure_single_tile_pack(sum_out_cb);
 }
 
 /**
@@ -672,7 +676,7 @@ static __attribute__((noinline, noclone)) void normalize_row_streaming(
         {
             MaybeDeviceZoneScopedN(profiling_enabled, "NORM_MUL_BCAST");
             constexpr uint32_t batch = (head_dim_t_ < dst_size) ? head_dim_t_ : dst_size;
-            mul_bcast_cols_init(cur_out_cb, scratch_cb);
+            copy_init(cur_out_cb);  // t1874 PV hook: the out is written as it is, no multiply by 1/sum
             // Pack output to normalized_out_cb; old/new skips when it has the same format as scratch.
             sdpa_maybe_pack_reconfig_data_format<scratch_cb, normalized_out_cb>();
             CircularBuffer(cur_out_cb).wait_front(head_dim_t_);
@@ -684,7 +688,7 @@ static __attribute__((noinline, noclone)) void normalize_row_streaming(
                 const uint32_t cur_batch = (base + batch <= head_dim_t_) ? batch : last_batch;
                 tile_regs_acquire();
                 for (uint32_t j = 0; j < cur_batch; ++j) {
-                    mul_tiles_bcast_cols(cur_out_cb, scratch_cb, base + j, 0, j);
+                    copy_tile(cur_out_cb, base + j, j);  // t1874 PV hook
                 }
                 tile_regs_commit();
                 tile_regs_wait();
