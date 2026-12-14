@@ -44,3 +44,19 @@ State at 18:47 PST 12-13 (run 7137).
   apart); hashes against 1803's rows (NOTES above / `/home/smarton/fasth3/data/split-voice/out1803/lh2/results.jsonl`).
 - Then: ROWS note, fetch + re-check the tip, `ttp checks --target origin/ltx-rt`, slop, ponytail, `ttp push --detach` from the land
   branch, `landed:` note, reply note to sulphur (`ttp note --reply 4f8a602a28c8411f`), SENT note, obligation o891 receipt, result.json.
+
+## State 19:13 PST 12-13 (device job queued; checks and review done)
+
+- Land branch is now `ttp/t1814-warm-up-for-the-split-recipe-with-a-voic-land` (head 9d749251aa44 = origin/ltx-rt 3813ba32da5b
+  + the code commit). `ttp checks --target origin/ltx-rt`: 4 checks passed on 9d749251aa44. Ponytail lane: pass, no findings
+  (`$TTP_RUN_DIR/ponytail.json` of run 7137; a later run copies or redoes it for its own run folder if the push asks).
+  `ttp slop`: models magic +3, long functions +1 (no finding to fix).
+- Device job: detached `go1814b` of run 7137 (`.../state/runs/7137/go1814b.{log,rc}`): one hold of the yyz2-d30u08 lock for
+  stage + job (queued 19:09 PST with 3 ahead; not started after 20:33 PST, then exit 4). Ledger entry #10154.
+- Read it: `python_env/bin/python tt-project/t1814/read1814.py` (exit 0 = all five clips there and every hash equal to 1803's).
+  A record's `program_cache_misses` says whether a clip compiled anything (1803's first clip: encoder 70, vae_encode 285,
+  denoising 145, audio 206, vae 82; steady: all 0).
+- If the job did not run (exit 4 or 75): note `DUE split voice warm-up: <new time and box>` and hand off; never hold the box.
+- Push: `git checkout ttp/t1814-warm-up-for-the-split-recipe-with-a-voic-land`, `git fetch origin ltx-rt`; tip still
+  3813ba32da5b: `ttp push --detach`. Tip moved: cherry-pick the code commit onto it, redo checks and lane; if only tests moved
+  the device check of the models/ code still holds (say so).
