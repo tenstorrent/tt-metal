@@ -60,13 +60,11 @@ _ML4_STAGE_4X4 = pytest.mark.parametrize(
     indirect=True,
 )
 
-# Gates, from the measurements below.
-# Mean |log p - log p_trace| over the trace's top-100 tokens: device 0.114 on 32 steps (host 0.054 on the same steps,
-# 0.016-0.050 on 8), no cap 16.1 (host, 8 steps) and 29.9 (device, 32 steps).
+# Two 4x4 runs at b17fed0a59a, 32 steps each. Mean absolute log-probability error on the trace's top 100
+# was 0.11372 with the cap and 29.89473 without. Top-1 agreement was 1.0 in both cases.
 LOGPROB_MEAN_ERROR_GATE = 0.15
-# Top-1 agreement with the trace over the checked rows (the cap does not move it).
 TOP1_AGREEMENT_GATE = 0.9
-# ttnn.softcap against torch on the same bf16 logits: bf16's spacing in [16, 32) is 0.125, so two ulps.
+# ttnn.softcap vs torch on the same BF16 logits had max error 0.0844. Two BF16 ulps in [16, 32) give 0.25.
 SOFTCAP_OP_MAX_ERROR = 0.25
 
 
@@ -91,10 +89,7 @@ def _topk_hidden_rows(reader, steps: int) -> list[int]:
 
 
 def _final_norm(hidden: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
-    """The model's final norm in fp32, by the oracle."""
-    from models.demos.deepseek_v3_d_p.reference.mistral_large_4.attention import rms_norm
-
-    return rms_norm(hidden.float(), weight.float(), CONFIG.rms_norm_eps)
+    return torch.nn.functional.rms_norm(hidden.float(), (CONFIG.hidden_size,), weight.float(), CONFIG.rms_norm_eps)
 
 
 def _logprob_error(logits: torch.Tensor, reader, steps: int) -> tuple[float, float, float]:
