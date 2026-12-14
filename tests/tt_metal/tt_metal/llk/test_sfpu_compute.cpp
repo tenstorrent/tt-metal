@@ -4449,6 +4449,7 @@ bool run_sfpu_typecast_int8_twos_complement(
 
     // Stimulus: the edges first, then a deterministic sweep of the range the source can hold.
     std::vector<float> edges;
+    std::vector<std::pair<size_t, int32_t>> int32_exact;  // (index, exact Int32 value) the float stimulus cannot hold
     float lo = -128.0f, hi = 127.0f;
     if (int8_is_input) {
         edges = {
@@ -4469,6 +4470,20 @@ bool run_sfpu_typecast_int8_twos_complement(
                 edges.push_back(v);
             }
         }
+        if (other_fmt == tt::DataFormat::Int32) {
+            // Int32 limits: the 32-bit compare and the sign-magnitude load see values far outside the Int8 range.
+            // INT32_MIN has no sign-magnitude form. The float stimulus only feeds the golden (it saturates all of
+            // these), the exact Int32 words are written into the packed input below.
+            for (const int32_t v :
+                 {std::numeric_limits<int32_t>::min(),
+                  std::numeric_limits<int32_t>::min() + 1,
+                  std::numeric_limits<int32_t>::min() + 100,
+                  std::numeric_limits<int32_t>::min() + 128,
+                  std::numeric_limits<int32_t>::max()}) {
+                int32_exact.emplace_back(edges.size(), v);
+                edges.push_back(static_cast<float>(v));
+            }
+        }
     }
     std::vector<float> vals(numel);
     const int span = static_cast<int>(hi - lo) + 1;
@@ -4477,8 +4492,11 @@ bool run_sfpu_typecast_int8_twos_complement(
                                    : lo + static_cast<float>((i * 37u + static_cast<size_t>(sfpu_test_seed)) % span);
     }
 
-    const auto packed_in =
+    auto packed_in =
         int8_is_input ? sfpu_util::pack_int8_twos_complement(vals) : sfpu_util::typecast_pack(in_fmt, vals);
+    for (const auto& [idx, v] : int32_exact) {
+        packed_in[idx] = std::bit_cast<uint32_t>(v);
+    }
 
     std::vector<float> golden(numel);
     for (size_t i = 0; i < numel; ++i) {
@@ -4516,6 +4534,9 @@ bool run_sfpu_typecast_int8_twos_complement(
     const auto dest = run_sfpu_pipeline(mesh_device, cfg, defines, packed_in);
     const auto got =
         int8_is_input ? sfpu_util::typecast_decode(out_fmt, dest) : sfpu_util::decode_int8_twos_complement(dest);
+    for (const auto& [idx, v] : int32_exact) {
+        log_info(tt::LogTest, "Int32 {} -> Int8 {} (golden {})", v, got[idx], golden[idx]);
+    }
     // Every output is a whole number in [-128, 127], exactly representable in each format, so all compare exactly.
     return sfpu_util::typecast_compare_exact(got, golden);
 }
