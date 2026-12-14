@@ -51,3 +51,28 @@
   fails without the change.
 - Design if built: two shapes only for ref2va's condition video: a small rung (8192 rows: keyframes + a sheet)
   when the real rows fit, else the cap. It touches the core H3 pipeline shared by every ref2va model, for 0.10 s.
+
+## State at 21:42 PST 12-13 (run 7193, after the 5th compaction)
+
+- Coordinator updates 21:33 and 21:38 PST: broker jobs on yyz2-d30u08 go without the box lock; Quad's reliability
+  run can cap the chip clock at 1200 MHz: read `/sys/class/tenstorrent/*/tt_aiclk` inside each job, write it beside
+  the seconds rows (`aiclk` = [lowest, highest, chips] in results.jsonl; `clock <min> <max>` in the job log, kit
+  commit 6c554df2fa2f on fasth3-opt), leave out any seconds row taken capped. Hashes and picture rows are not
+  touched by the clock. Nothing on yyz2-c21u08 (chip fault 21:33 PST).
+- Job t1842-j1 (tip check, broker job 005, arms c cs a) was sent before the clock rule: its rows have no `aiclk`.
+  A sample from outside at 21:37 PST read 1075-1200 MHz on 32 chips (cap on): its seconds are left out, its hashes
+  stand. A row counts as uncapped only when its `aiclk` highest value is clearly above 1200.
+- Piece (c), code read (Explore subagent; a read, not a measurement): nothing exact is removable on the device for
+  sheet over voice. The ring SDPA already skips key chunks past the real length and trims padded tiles
+  (attention_minimax_h3.py:905-932; ring_joint_kv_pad_derivation.hpp:129-143); the sheet has ceil(79700/32)=2491
+  real key tiles against the voice's 2439 = +52 key tiles (+2.1 %) for all 312 query tiles on every device: real
+  work. Pad query rows are computed, but the sheet has only 172 of them (under one 256-row Q chunk). Host gap
+  0.05-0.07 s (pipeline 3162-3213, once a request): most likely the prompt encode at 3134 (the sheet picture adds
+  vision tokens; reading back costs about 0.05 s, comment at 2029-2031), not proven; the `reference encode` log
+  line at 3185 would confirm or rule out the VAE path. Exact host candidates: piece (b) itself; caching the picture
+  key (references.py:231) and the prompt-reuse key (pipeline:287) by object, 2-10 ms. Not built.
+- Piece (b) decision: see below once taken. Option A (a small condition-video rung beside the cap) changes the core
+  H3 pipeline and transformer shared by every ref2va model for about 0.10 s a clip.
+
+Next: read t1842-j1 (`jobs/t1842-j1.res`, `out/tree-721c4cfd08d2/{c,cs,a}/results.jsonl` against
+`out/tree-4065f4f71152`), move the serve line on equality, then send `c4 c4o a4`, `cs4 cs4o as4`, `cp cpf ap`.
