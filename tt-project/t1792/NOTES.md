@@ -589,3 +589,27 @@ Next step, in order:
   not there, or a queue failed). After reading a case's tables: `touch rows/<case>flick.read` (and rows/<case>.read).
 - 6-step text flicker ROWS note sent 00:09 PST. o924 progress filed 00:09 PST.
 - No TT Console clip of the first + last scene (ex4) is on record: Console's figure is beside the text clips only.
+
+## Addendum at 00:26 PST 12-14 (run 7256, after the 5th compaction)
+
+Done since 00:15 PST:
+- The authors' bf16 4-step run ended (pipeline 122.9 min, DONE at about 00:18 PST); chain `bf16flick` rc 0 at 00:20:29 PST.
+- `ROWS flash bf16 flicker:` note sent 00:24 PST (before its DUE of 00:35 PST). No codec loss, fp32 | bf16 | ours:
+  pick ref 0.534 | 0.587 (1.10) | 0.693 (1.30); pick all 0.585 | 0.596 (1.02) | 0.621 (1.06); pick own 0.534 | 0.549
+  (1.03) | 0.596 (1.12). Our encode: 0.109 | 0.134 (1.23) | 0.229 (2.11); all 0.136 | 0.130 (0.96) | 0.170 (1.25); own
+  0.109 | 0.105 (0.97) | 0.156 (1.44). crf 23 own blocks: 0.063 | 0.068 | 0.106 | Console 0.190.
+  Reading: bf16 alone does not make the flicker (a quarter to a third of our extra); the rest is the port's own.
+- o923 receipt filed (00:24 PST); progress for o879, o893, o900 filed 00:24 PST (next before 02:24 PST).
+- Page TABLE.md: BF16ROWS and OPENROWS filled, state 00:25 PST.
+- The 6-step first + last fp32 reference (ref-fl-s42) started 00:18 PST on yyz2-c21u08 by mid1792.sh; CHECKPOINT note
+  sent (ends about 04:00 PST).
+
+Next step (the wake): `bash tt-project/t1792/wake1792.sh` passes when `fl4flick.rc` or `flflick.rc` exists in
+state/runs/7256 or a queue failed. Then, per case: read rows/<case>-forwards.txt and
+rows/bf16-flicker/<case>-{lossless,one-enc,crf23}.txt, send the ROWS note, `touch rows/<case>flick.read rows/<case>.read`.
+fl4flick rc 4 = its 150 min deadline (about 02:41 PST) passed with the render still paused: relaunch it detached with a
+longer deadline (`ttp detach --step none --idle-ok "waits on the paused reference" fl4flick2 -- bash
+tt-project/t1792/flflick1792.sh fl4 300`) and point wake1792.sh at the new rc. Never signal pid 1432159 on yyz2-d35u02.
+After fl4: the d35u02 check and the reply to Quad's 6dc2febfbef76978, o900 receipt. After fl: final `ROWS flash vs
+authors:` and `MISSING flash proper:` notes, o879 receipt. c31u02 rig (ledger 10237): remove after Quad's free note,
+before 08:30 PST 12-14.
