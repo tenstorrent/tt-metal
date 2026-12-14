@@ -101,3 +101,50 @@ Measure and notes only. no_push. Rule: RULE-fl.txt (committed before any clip).
 - Not done yet: B-start, B-fl, the 6-forward try, post step on the box (colour + difference clips, pairs, 2x crop pair, raw
   still flicker), flicker beside Console on equal encodes, sheet page, background-stability, VBench, CELLS-base.md section,
   ROWS note of the cells, a clean time.
+
+## State at 00:17 PST 12-14 (8th compaction of run 7250): cell A read, chain b1857 sent, hand-off `waiting`
+
+luma lines are read on raw clips; the serving host corrects them for users.
+
+### Cell A-fl verdict (broker job 065 on yyz2-d30u08, 12-13 23:52 PST, rc 0, 401 s; tree b5fe2096ada7, build a29b7b89691c)
+- Numbers: `python_env/bin/python tt-project/t1857/read1857.py /home/smarton/fasth3/data/t1857/out A-fl` (table.json beside the rows).
+- Look (three subagents, one per seed, full-size frames 8 / 24 / 60 / 120 / 180 / 235 and 218 / 226 / 234 / 240 / 242; read by the task, not a person):
+  - s42 tw: cat at 24 (partly), 60, 120, 180; clean; no cut; last meets; no fade. s42 s7: cat at 60, 120, 180; clean; at 120 the
+    hose reel loses its handle and disc (looks like a plain green tub: an object change, not a fail of the look line); last meets.
+    Both arms: the price tag changes from the first picture's text to the last picture's (by f24 in tw, between 60 and 120 in s7).
+  - s43 tw: cat at 60, 120; dark 24-218 (M-P -58.9); sign, tag, box drift, a plant shelf of neither picture at right; brightens
+    218-226 (fade +26.1, jump 21.7). s43 s7: cat at 60, 120; clean; camera still; last meets; no fade.
+  - s44 tw: the cat is on screen twice at f060 and f120 (doubled character: look fails); dark (M-P -46.8); shelves with bottles
+    appear at right. s44 s7: cat at 24, 60, 120, 180; one cat; clean; last meets; no fade.
+- **s7 passes A-fl 3 of 3** (level kept 3/3: M-P -9.6 / -9.8 / -9.0; held 3/3; look clean 3/3; last frame meets 3/3: -3.2 / -3.2 / -3.5;
+  clean last second 3/3; soft 0/3: sharp/tw 1.01 1.01 / 0.97 0.94 / 0.96 0.92). The twin passes 0 of 3 by the same rule
+  (s42 jump 6.46 in the last second; s43 level, jump, fade; s44 level, doubled cat). Stop rule does not apply.
+- Seconds (same job, not clean: host load 63-66 on 64 CPUs; chip clock 1350 MHz on 32 chips): s7 23.89 / 23.18 / 23.06 s
+  (8 forwards x 2.62 s), tw 13.38 / 12.55 / 12.89 s. Reconcile s7 s42: 1.13 before + 0.25 set-up + 20.98 forwards + 1.50 after = 23.87 of 23.89 s.
+
+### Chain b1857 (sent 00:13 PST 12-14), `tt-project/t1857/chain1857.sh`
+- Detached: `ttp detach b1857`; log and rc `tt-project/state/runs/7250/b1857.{log,rc}`.
+  retry_when: `/home/smarton/fasth3/tt-metal/tt-project/harness/bin/ttp detach --check /home/smarton/fasth3/tt-metal/tt-project/state/runs/7250/b1857.rc`
+- Jobs in order, one at a time through `send.sh run` on yyz2-d30u08 (picker read before each; its first box yyz2-c21u08 has no
+  reference device weights): tags `bfla` (B-fl, broker job 068, sent 00:13), `bsta` (B-start), `afl6a` (A-fl arm s6: 6 forwards,
+  same file, strength 0.7, shifts 12 / 3; s6 is not named in RULE-fl.txt, read by the same rule, say so). A job stopped on time
+  (rc 7) is sent once more with suffix b (clips resume). The chain stops on rc 137 / 255 / 75 / 1 (137 = a killed or hung job:
+  one urgent note to Quad, nothing more there until Quad's word; no reset by us).
+- Log lines to read: `grep CHAIN tt-project/state/runs/7250/b1857.log` (one `CHAIN <tag> cell <cell> rc <n>` line per job).
+
+### Next run, in this order
+1. `grep CHAIN` the log; for each ended cell: `ttp copy -- rsync -a --exclude frames.yuv yyz2-d30u08:/mnt/raid/smarton/fasth3-d30u08/t1857/out/<cell>/ /home/smarton/fasth3/data/t1857/out/<cell>/`,
+   then read1857.py `<cell>` (B cells: default arms; s6: `A-fl tw,s7,s6`), the look per clip (frames above), verdict per cell by RULE-fl.txt.
+2. Box CPU post step (not written yet: post1857.py; `$T/venv/bin/python` has PyAV, cv2; nice 19, 4 threads, started by a local
+   `ttp detach` + ssh): per clip a colour mp4 and the colour-over-difference sheet clip (|frame - previous| x 8, label band with
+   cell / arm / seed / render date / box / tree, one encode for all), the 2x crop pair in motion at real speed (s7 beside twin;
+   scene A crop x 864..1344, y 0..384; scene B x 864..1344, y 200..584), raw still-area flicker (`hm.still_flicker` in tmp/h3_clip_measures.py)
+   and its ratio against the twin. Copy the mp4s back; sheet under /home/smarton/fasth3/private/fl2v-ref/.
+3. Flicker beside Console on equal encodes: the three Console clips of scene A are at
+   /home/smarton/fasth3/data/t1857/console/clips/ttc-lx-nvs-e-s4{2,3,4}/ (first + last, seeds 42-44); encode line of
+   t1762/consoleread1762.sh line 8 on both sides, `fasth3-cpu`, same still_flicker code; 'at or under Console: yes / no'. No Console
+   clip of scene B exists yet (console1857.py makes them: cases1857.json).
+4. bgstab.py rows (tw folder as the dense side is wrong: say the twin is sparse; the rule's read is against the picture), VBench of cell A
+   through `fasth3-score --list` (may stay owed), dated section at the end of /home/smarton/fasth3/private/fl2v-ref/CELLS-base.md,
+   one ROWS note with the per-cell verdict lines, preset proposal in the hand-off if A and B pass.
+5. Clean time (msg 5688 (1)): owed; every job so far ran at host load 62-68. Write the load beside the rows and say not clean.
