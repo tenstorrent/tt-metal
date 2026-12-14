@@ -27,8 +27,8 @@ F=$S/flash
 case $SIDE in
   before) W=$T/tree-cfce12888e58 FULL=cfce12888e58c3c4ad3cd104fcbef91d12ac13e3 SUMS=$T/tree-cfce12888e58.changed.sha256 ;;
   after) W=$T/tree-759b1ee379de FULL=759b1ee379de275fd32666144c8dac89e23bd5d5 SUMS=$Q/tree-759b1ee379de.changed.sha256 ;;
-  ab | ab0) W=$T/tree-759b1ee379de FULL=759b1ee379de275fd32666144c8dac89e23bd5d5 SUMS=$Q/tree-759b1ee379de.changed.sha256 ;; # both pad policies in one process: drive1886ab.py
-  *) echo "flash1886: no side $SIDE (before, after, ab, ab0)"; exit 2 ;;
+  ab | ab0 | par | par0) W=$T/tree-759b1ee379de FULL=759b1ee379de275fd32666144c8dac89e23bd5d5 SUMS=$Q/tree-759b1ee379de.changed.sha256 ;; # both pad policies in one process: drive1886ab.py
+  *) echo "flash1886: no side $SIDE (before, after, ab, ab0, par, par0)"; exit 2 ;;
 esac
 case $CELL in
   ref) IN=$S/in/voice DRV=$Q/bin/drive1842.py KEY=test_t1809 ;;
@@ -36,10 +36,14 @@ case $CELL in
   *) echo "flash1886: no cell $CELL (ref, fl)"; exit 2 ;;
 esac
 SHARD= # ab0: the voice encoder not split across chips (MINIMAX_H3_AUDIO_T_SHARD=0), else the preset's own
-[ $SIDE != ab0 ] || SHARD=MINIMAX_H3_AUDIO_T_SHARD=0
+case $SIDE in ab0 | par0) SHARD=MINIMAX_H3_AUDIO_T_SHARD=0 ;; esac
 if [ $SIDE = ab ] || [ $SIDE = ab0 ]; then
   [ $CELL = ref ] || { echo "flash1886: side ab has cell ref only"; exit 2; }
   DRV=$Q/bin/drive1886ab.py KEY=test_t1886ab
+fi
+if [ $SIDE = par ] || [ $SIDE = par0 ]; then # the voice encoder alone against the authors' on CPU: drive1886par.py
+  [ $CELL = ref ] || { echo "flash1886: side par has cell ref only"; exit 2; }
+  DRV=$Q/bin/drive1886par.py KEY=test_t1886par
 fi
 O=$Q/out/$SIDE/$CELL
 [ "$(hostname -s)" = bh-glx-803-d30u08 ] || { echo "flash1886: not yyz2-d30u08: nothing opened"; exit 75; }
