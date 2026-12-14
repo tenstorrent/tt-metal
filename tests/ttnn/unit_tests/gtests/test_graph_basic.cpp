@@ -20,11 +20,12 @@
 #include <string>
 #include <string_view>
 #include <tuple>
+#include <unistd.h>
 #include <vector>
 
-#include <tt-metalium/graph_tracking.hpp>
+#include <tt-metalium/observability/capture_hooks.hpp>
 #include "gtest/gtest.h"
-#include <tt-metalium/shape.hpp>
+#include <tt-metalium/vocabulary/shape.hpp>
 #include "ttnn/graph/graph_consts.hpp"
 #include "ttnn/graph/graph_processor.hpp"
 #include "ttnn/graph/graph_trace_utils.hpp"
@@ -39,6 +40,7 @@
 #include "ttnn/tensor/layout/tensor_layout.hpp"
 #include "ttnn/tensor/shape/shape.hpp"
 #include "ttnn/tensor/tensor.hpp"
+#include "ttnn/tensor/to_string.hpp"
 #include "ttnn/tensor/types.hpp"
 #include "ttnn/types.hpp"
 #include "ttnn_test_fixtures.hpp"
@@ -858,6 +860,49 @@ INSTANTIATE_TEST_SUITE_P(
         }
     });
 
+// Every ttnn::to_string call must close its function scope, whatever kind of tensor it prints
+TEST_F(TestScopedGraphCapture, ToStringFunctionScopesAreBalanced) {
+    ASSERT_EQ(device_->num_devices(), 1);
+
+    const auto tensor_spec = tt::tt_metal::TensorSpec(
+        ttnn::Shape(ttnn::Array4D{1, 1, 2, 2}),
+        tt::tt_metal::TensorLayout(
+            tt::tt_metal::DataType::FLOAT32,
+            tt::tt_metal::PageConfig(tt::tt_metal::Layout::ROW_MAJOR),
+            ttnn::DRAM_MEMORY_CONFIG));
+    const std::vector<float> data = {1.0F, 2.0F, 3.0F, 4.0F};
+
+    const auto host_tensor = ttnn::Tensor::from_vector(data, tensor_spec);
+    const auto device_tensor = ttnn::Tensor::from_vector(data, tensor_spec, device_);
+    auto deallocated_tensor = ttnn::Tensor::from_vector(data, tensor_spec, device_);
+    deallocated_tensor.deallocate(/*force=*/true);
+    ASSERT_FALSE(deallocated_tensor.is_allocated());
+
+    constexpr std::string_view kToStringName = "ttnn::to_string";
+    std::string device_tensor_string;
+    nlohmann::json trace;
+    {
+        auto capture = ttnn::graph::ScopedGraphCapture(IGraphProcessor::RunMode::NORMAL);
+        device_tensor_string = ttnn::to_string(device_tensor);
+        ttnn::to_string(deallocated_tensor);
+        ttnn::to_string(host_tensor);
+        trace = capture.end_graph_capture();
+    }
+
+    const auto count_named = [&](const char* node_type) {
+        return std::count_if(trace.begin(), trace.end(), [&](const nlohmann::json& node) {
+            return node.at(ttnn::graph::kNodeType) == node_type &&
+                   node.at(ttnn::graph::kParams).at(ttnn::graph::kName).get<std::string>() == kToStringName;
+        });
+    };
+    EXPECT_EQ(count_named(ttnn::graph::kNodeFunctionStart), 3);
+    EXPECT_EQ(count_named(ttnn::graph::kNodeFunctionEnd), 3);
+
+    // Single-device meshes print without the per-shard device_id header used for multi-device meshes
+    EXPECT_TRUE(device_tensor_string.starts_with("ttnn.Tensor(")) << device_tensor_string;
+    EXPECT_EQ(device_tensor_string.find("device_id:"), std::string::npos) << device_tensor_string;
+}
+
 // Test report contains cluster_descriptor when devices are present
 TEST_F(TestScopedGraphCapture, ReportContainsClusterDescriptor) {
     auto report_path = std::filesystem::temp_directory_path() / "test_cluster_desc_report.json";
@@ -1293,3 +1338,161 @@ TEST_F(TestScopedGraphCapture, ReportMetadataContainsCaptureTimeGitIdentity) {
     EXPECT_NE(metadata.at(ttnn::graph::kReportBuildType).get<std::string>(), "Unknown");
     EXPECT_TRUE(metadata.at(ttnn::graph::kReportGitDirty).is_boolean());
 }
+
+namespace {
+
+// A capture whose end_capture() throws, as finalizing a capture can.
+class ThrowingGraphProcessor : public ttnn::graph::GraphProcessor {
+public:
+    using ttnn::graph::GraphProcessor::GraphProcessor;
+    nlohmann::json end_capture() override { throw std::runtime_error("end_capture failed"); }
+};
+
+// Not a capture, like the memory tracker that the first device open in a process leaves on the stack.
+class NonCaptureProcessor : public tt::tt_metal::IGraphProcessor {
+public:
+    bool is_capture_processor() const override { return false; }
+};
+
+template <typename Function>
+void expect_throw_containing(Function&& function, const std::string& expected) {
+    try {
+        function();
+        ADD_FAILURE() << "expected an exception containing: " << expected;
+    } catch (const std::exception& e) {
+        EXPECT_NE(std::string(e.what()).find(expected), std::string::npos) << e.what();
+    }
+}
+
+bool partial_report_left(const std::filesystem::path& report_path) {
+    const auto prefix = report_path.filename().string() + ".partial";
+    for (const auto& entry : std::filesystem::directory_iterator(report_path.parent_path())) {
+        if (entry.path().filename().string().starts_with(prefix)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// The tracker's processor stack is per thread and shared by every test in the process: each test starts with no capture
+// active and leaves the stack at the depth it found, whatever it popped or failed to pop.
+class GraphCaptureEnd : public ::testing::Test {
+protected:
+    void SetUp() override {
+        ASSERT_FALSE(tracker().is_enabled());
+        depth_ = tracker().get_processors().size();
+        report_dir_ =
+            std::filesystem::temp_directory_path() / ("graph_capture_end_test_" + std::to_string(::getpid()) + "_" +
+                                                      ::testing::UnitTest::GetInstance()->current_test_info()->name());
+        std::filesystem::remove_all(report_dir_);
+        std::filesystem::create_directories(report_dir_);
+    }
+
+    void TearDown() override {
+        while (tracker().get_processors().size() > depth_) {
+            tracker().pop_processor();
+        }
+        std::filesystem::remove_all(report_dir_);
+    }
+
+    static tt::tt_metal::GraphTracker& tracker() { return tt::tt_metal::GraphTracker::instance(); }
+
+    std::size_t depth_ = 0;
+    std::filesystem::path report_dir_;
+};
+
+TEST_F(GraphCaptureEnd, EndingWithNoActiveCaptureThrowsAndPopsNothing) {
+    auto bystander = std::make_shared<NonCaptureProcessor>();
+    tracker().push_processor(bystander);
+
+    expect_throw_containing([] { ttnn::graph::GraphProcessor::end_graph_capture(); }, "no graph capture is active");
+    expect_throw_containing(
+        [this] { ttnn::graph::GraphProcessor::end_graph_capture_to_file(report_dir_ / "report.json"); },
+        "no graph capture is active");
+
+    EXPECT_EQ(tracker().get_processors().size(), depth_ + 1);
+    EXPECT_EQ(tracker().get_processors().back(), bystander);
+    EXPECT_FALSE(std::filesystem::exists(report_dir_ / "report.json"));
+}
+
+TEST_F(GraphCaptureEnd, CaptureEndsWhenFinalizingItThrows) {
+    tracker().push_processor(std::make_shared<ThrowingGraphProcessor>(tt::tt_metal::IGraphProcessor::RunMode::NORMAL));
+
+    expect_throw_containing([] { ttnn::graph::GraphProcessor::end_graph_capture(); }, "end_capture failed");
+
+    EXPECT_EQ(tracker().get_processors().size(), depth_);
+    EXPECT_FALSE(tracker().is_enabled());
+}
+
+TEST_F(GraphCaptureEnd, CaptureEndsWhenTheReportCannotBeWritten) {
+    const auto report_path = report_dir_ / "report.json";
+    std::filesystem::create_directories(report_path);  // A directory where the report should go: the rename fails.
+    ttnn::graph::GraphProcessor::begin_graph_capture(tt::tt_metal::IGraphProcessor::RunMode::NORMAL);
+
+    expect_throw_containing(
+        [&] { ttnn::graph::GraphProcessor::end_graph_capture_to_file(report_path); },
+        "Failed to move graph report into place");
+
+    EXPECT_EQ(tracker().get_processors().size(), depth_);
+    EXPECT_FALSE(tracker().is_enabled());
+    EXPECT_FALSE(partial_report_left(report_path));
+}
+
+TEST_F(GraphCaptureEnd, CaptureEndsAndNoPartialReportIsLeftWhenTheReportCannotBeSerialized) {
+    const auto report_path = report_dir_ / "report.json";
+    ttnn::graph::GraphProcessor::begin_graph_capture(tt::tt_metal::IGraphProcessor::RunMode::NORMAL);
+    // Not valid UTF-8, so dumping the report throws partway through writing it.
+    tracker().track_function_start("op_\xff_name");
+    tracker().track_function_end();
+
+    EXPECT_THROW(ttnn::graph::GraphProcessor::end_graph_capture_to_file(report_path), std::exception);
+
+    EXPECT_EQ(tracker().get_processors().size(), depth_);
+    EXPECT_FALSE(tracker().is_enabled());
+    EXPECT_FALSE(std::filesystem::exists(report_path));
+    EXPECT_FALSE(partial_report_left(report_path));
+}
+
+// A device opened after begin_graph_capture (tt-train's MemoryUsageTracker begins its capture before tt-train opens
+// the device) leaves its memory tracker above the capture. Ending the capture ends that capture and keeps the tracker.
+TEST_F(GraphCaptureEnd, CaptureUnderAnotherProcessorIsEndedAndTheProcessorAboveIsKept) {
+    const auto report_path = report_dir_ / "report.json";
+    auto below = std::make_shared<NonCaptureProcessor>();
+    tracker().push_processor(below);
+    ttnn::graph::GraphProcessor::begin_graph_capture(tt::tt_metal::IGraphProcessor::RunMode::NORMAL);
+    ttnn::graph::GraphProcessor::begin_graph_capture(tt::tt_metal::IGraphProcessor::RunMode::NORMAL);
+    auto above = std::make_shared<NonCaptureProcessor>();
+    tracker().push_processor(above);
+    auto top = std::make_shared<NonCaptureProcessor>();
+    tracker().push_processor(top);
+
+    // The inner capture first, then the outer one, each from under the two processors pushed after it.
+    EXPECT_TRUE(ttnn::graph::GraphProcessor::end_graph_capture().is_array());
+    EXPECT_TRUE(tracker().is_enabled());
+    ttnn::graph::GraphProcessor::end_graph_capture_to_file(report_path);
+
+    EXPECT_FALSE(tracker().is_enabled());
+    EXPECT_TRUE(std::filesystem::exists(report_path));
+    const std::vector<std::shared_ptr<tt::tt_metal::IGraphProcessor>> expected = {below, above, top};
+    const auto& processors = tracker().get_processors();
+    ASSERT_EQ(processors.size(), depth_ + expected.size());
+    EXPECT_TRUE(std::equal(expected.begin(), expected.end(), processors.end() - expected.size()));
+}
+
+TEST_F(GraphCaptureEnd, CaptureUnderAnotherProcessorEndsWhenTheReportCannotBeWritten) {
+    const auto report_path = report_dir_ / "report.json";
+    std::filesystem::create_directories(report_path);  // A directory where the report should go: the rename fails.
+    ttnn::graph::GraphProcessor::begin_graph_capture(tt::tt_metal::IGraphProcessor::RunMode::NORMAL);
+    auto above = std::make_shared<NonCaptureProcessor>();
+    tracker().push_processor(above);
+
+    expect_throw_containing(
+        [&] { ttnn::graph::GraphProcessor::end_graph_capture_to_file(report_path); },
+        "Failed to move graph report into place");
+
+    EXPECT_FALSE(tracker().is_enabled());
+    EXPECT_EQ(tracker().get_processors().size(), depth_ + 1);
+    EXPECT_EQ(tracker().get_processors().back(), above);
+}
+
+}  // namespace

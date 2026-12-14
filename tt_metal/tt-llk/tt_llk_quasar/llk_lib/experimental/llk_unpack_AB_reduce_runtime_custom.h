@@ -86,7 +86,7 @@ inline void _llk_unpack_AB_reduce_block_max_row_mop_config_runtime_(
         // ignores them (max(x, -inf) = x). This clear op is prepended before each face unpack (the MOP's first inner-loop op).
         constexpr std::uint32_t clr_mode = p_unpacr::UNP_CLRSRC_NEGINF;
         const std::uint32_t unpack_zero_srcA =
-            TT_OP_UNPACR_NOP(p_unpacr::UNP_A, 0, p_unpacr::UNP_STALL_UNP_WR, 0 /* clear curr bank */, clr_mode, p_unpacr::UNP_CLRSRC_ZERO /* UNP_CLR_SRC */);
+            TT_OP_UNPACR_NOP(p_unpacr::UNP_A, 0, p_unpacr::UNP_STALL_UNP_WR, 0 /* clear curr bank */, clr_mode, p_unpacr::UNP_CLRSRC);
 
         ckernel_template temp(MOP_OUTER_LOOP, MOP_INNER_LOOP, unpack_zero_srcA, unpack_srcA_face);
         temp.set_last_inner_loop_instr(unpack_srcA_face_last);
@@ -122,6 +122,9 @@ inline void _llk_unpack_AB_reduce_block_max_row_init_runtime_(
     const std::uint32_t buf_desc_id_1,
     const TensorShape& tensor_shape)
 {
+    // The tiny tile strided reduce init leaves these set, clear them so this unpack writes every row.
+    cfg_rmw(THCON_UNPACKER0_REG1_UNPACK_STRIDE_NO_WRITE_RMW, 0);
+    cfg_rmw(THCON_UNPACKER0_REG1_UNPACK_STRIDE_ROW_MASK1_RMW, 0);
     LLK_ASSERT(validate_tensor_shape_tile_dependent_ops_(tensor_shape), "Invalid tensor shape for tile-dependent op");
     LLK_ASSERT(!respect_trigger, "respect_trigger is not supported on Quasar");
 

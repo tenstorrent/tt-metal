@@ -75,6 +75,8 @@ elseif(NOT "${SFPI_hash}" STREQUAL "")
         "${SFPI_BASE}/sfpi"
     )
     FetchContent_MakeAvailable(sfpi)
+    # Date stamp the compiler to now, not when the archive was created.
+    file(TOUCH_NOCREATE "${SFPI_BASE}/sfpi/compiler/bin/riscv-tt-elf-g++")
 else()
     message(STATUS "No downloadable SFPI tarball for ${SFPI_arch} ${SFPI_dist}")
     if(EXISTS "${SFPI_BASE}/${SFPI_filename}")
@@ -401,12 +403,79 @@ foreach(ARCH IN LISTS ARCHS)
             DEPENDS
                 ${CMAKE_CURRENT_SOURCE_DIR}/CMakeLists.txt
                 ${PROJECT_SOURCE_DIR}/${HWSRC}
+                ${GPP_CMD}
             COMMENT "Building ${ARCH} hw lib ${HWOBJ}"
             VERBATIM
         )
 
         list(APPEND OBJ_FILES ${HW_OUTPUT_FILE})
     endforeach()
+
+    # The DRISC service kernel (tt_metal/impl/drisc_service/kernel). Its clients run without a metal device, so they
+    # cannot build it: it is built here, one image per NoC, at -O2 without LTO, and linked like DRISC firmware. The host
+    # loads runtime/hw/lib/blackhole/drisc_service_noc<N>.elf.
+    if(ARCH STREQUAL "blackhole")
+        set(DRISC_SERVICE_SRC ${PROJECT_SOURCE_DIR}/tt_metal/impl/drisc_service/kernel/drisc_service.cpp)
+        set(DRISC_SERVICE_LD ${PROJECT_SOURCE_DIR}/runtime/hw/toolchain/blackhole/firmware_drisc.ld)
+        set(DRISC_SERVICE_FLAGS
+            ${GPP_FLAGS}
+            -O2
+            -fno-lto
+            -Wno-array-bounds # false positive on fixed L1 addresses
+            ${GPP_DEFINES}
+            -DARCH_BLACKHOLE
+            -DCOMPILE_FOR_DRISC
+            -DPROCESSOR_INDEX=0
+            -DLOCAL_MEM_EN=0
+            -DKERNEL_BUILD
+            -DDRISC_SERVICE_BUILD
+            -DNOC_MODE=DM_DEDICATED_NOC
+            # dataflow_api_common.h, which gives the kernel noc_index and its VCs, sizes extern bank tables with these.
+            # The kernel defines and uses no bank table.
+            -DNUM_DRAM_BANKS=8
+            -DNUM_L1_BANKS=110
+            -DLOG_BASE_2_OF_NUM_DRAM_BANKS=3
+            -DIS_NOT_POW2_NUM_L1_BANKS=1
+            ${GPP_INCLUDES}
+            -I${PROJECT_SOURCE_DIR}/tt_metal/hostdevcommon/api
+        )
+        foreach(NOC 0 1)
+            set(DRISC_SERVICE_OBJ ${CMAKE_CURRENT_BINARY_DIR}/drisc_service_noc${NOC}.o)
+            set(DRISC_SERVICE_ELF ${HW_OBJ_DIR}/drisc_service_noc${NOC}.elf)
+            add_custom_command(
+                OUTPUT
+                    ${DRISC_SERVICE_OBJ}
+                COMMAND
+                    ${GPP_CMD} ${DRISC_SERVICE_FLAGS} -DNOC_INDEX=${NOC} -MD -MT ${DRISC_SERVICE_OBJ} -MF
+                    ${DRISC_SERVICE_OBJ}.d -c -o ${DRISC_SERVICE_OBJ} ${DRISC_SERVICE_SRC}
+                DEPENDS
+                    ${CMAKE_CURRENT_SOURCE_DIR}/CMakeLists.txt
+                    ${DRISC_SERVICE_SRC}
+                    ${GPP_CMD}
+                DEPFILE ${DRISC_SERVICE_OBJ}.d
+                COMMENT "Building DRISC service kernel drisc_service_noc${NOC}.o"
+                VERBATIM
+            )
+            # Linked with the flags as they are: tmu-crt0.o and substitutes.o are LTO objects.
+            add_custom_command(
+                OUTPUT
+                    ${DRISC_SERVICE_ELF}
+                COMMAND
+                    ${GPP_CMD} ${GPP_FLAGS} -O2 -nostdlib -nostartfiles -Wl,-z,max-page-size=16
+                    -Wl,-z,common-page-size=16 -Wl,-T,${DRISC_SERVICE_LD} ${HW_OBJ_DIR}/tmu-crt0.o ${DRISC_SERVICE_OBJ}
+                    ${HW_OBJ_DIR}/substitutes.o -lgcc -o ${DRISC_SERVICE_ELF}
+                DEPENDS
+                    ${CMAKE_CURRENT_SOURCE_DIR}/CMakeLists.txt
+                    ${DRISC_SERVICE_OBJ}
+                    ${DRISC_SERVICE_LD}
+                    ${HW_OBJ_DIR}/tmu-crt0.o
+                    ${HW_OBJ_DIR}/substitutes.o
+                COMMENT "Linking DRISC service kernel drisc_service_noc${NOC}.elf"
+                VERBATIM
+            )
+            list(APPEND DRISC_SERVICE_ELFS ${DRISC_SERVICE_ELF})
+        endforeach()
+    endif()
 endforeach()
 
 # TLS-style
@@ -477,6 +546,7 @@ foreach(ARCH_CPU IN LISTS TLS_ARCH_CPUS)
                 DEPENDS
                     ${CMAKE_CURRENT_SOURCE_DIR}/CMakeLists.txt
                     ${PROJECT_SOURCE_DIR}/${HWSRC}
+                    ${GPP_CMD}
                 COMMENT "Building ${ARCH}:${CPU} hw lib ${HW_OBJ_FILE} from ${HWSRC}"
                 VERBATIM
             )
@@ -493,6 +563,17 @@ add_custom_target(
         ${LD_FILES}
         ${OBJ_FILES}
 )
+
+add_custom_target(drisc_service_elf ALL DEPENDS ${DRISC_SERVICE_ELFS})
+add_dependencies(drisc_service_elf hw_toolchain)
+if(TT_INSTALL)
+    install(
+        FILES
+            ${DRISC_SERVICE_ELFS}
+        DESTINATION ${CMAKE_INSTALL_LIBEXECDIR}/tt-metalium/runtime/hw/lib/blackhole
+        COMPONENT metalium-runtime
+    )
+endif()
 
 add_library(hw INTERFACE)
 add_library(Metalium::Metal::Hardware ALIAS hw)
@@ -511,6 +592,7 @@ set_target_properties(
 # We may need to revisit later.
 file(GLOB_RECURSE blackhole_kernels ckernels/blackhole/*.h)
 file(GLOB_RECURSE wormhole_kernels ckernels/wormhole_b0/*.h)
+file(GLOB_RECURSE quasar_kernels ckernels/quasar/*.h)
 # Kernels split into .inc fragments are globbed like the .h above, so a new kernel needs no sources.cmake line.
 file(GLOB_RECURSE blackhole_kernel_fragments ckernels/blackhole/*.inc)
 file(GLOB_RECURSE wormhole_kernel_fragments ckernels/wormhole_b0/*.inc)
@@ -524,6 +606,17 @@ file(
     inc/api/compute/eltwise_unary/*.h
 )
 list(APPEND HW_JIT_API_HEADERS ${compute_api_headers})
+# Quasar device headers are globbed, so a new one needs no sources.cmake line.
+file(
+    GLOB_RECURSE tt_2xx_headers
+    CONFIGURE_DEPENDS
+    RELATIVE ${CMAKE_CURRENT_SOURCE_DIR}
+    inc/internal/tt-2xx/*.h
+    inc/internal/tt-2xx/*.hpp
+    inc/internal/tt-2xx/*.inl
+    inc/internal/tt-2xx/*.def
+)
+list(APPEND HW_JIT_API_HEADERS ${tt_2xx_headers})
 list(REMOVE_DUPLICATES HW_JIT_API_HEADERS)
 
 target_sources(
@@ -534,6 +627,7 @@ target_sources(
         FILES
             ${blackhole_kernels}
             ${wormhole_kernels}
+            ${quasar_kernels}
             ${blackhole_kernel_fragments}
             ${wormhole_kernel_fragments}
             ${HW_JIT_API_HEADERS}

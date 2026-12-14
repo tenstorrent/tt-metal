@@ -78,6 +78,34 @@ def test_unary_uint32(ttnn_op, value_ranges, input_shape, device):
     assert torch.equal(output_tensor, torch_output_tensor)
 
 
+UINT32_EDGE_VALUES = [0, 1, 2, 2147483646, 2147483647, 2147483648, 2147483649, 3000000000, 4294967294, 4294967295]
+
+
+@pytest.mark.parametrize(
+    "ttnn_op, reference",
+    [
+        (ttnn.gtz, lambda x: x > 0),
+        (ttnn.gez, lambda x: x >= 0),
+        (ttnn.ltz, lambda x: x < 0),
+        (ttnn.lez, lambda x: x <= 0),
+    ],
+)
+@pytest.mark.parametrize("input_shape", [torch.Size([2, 64, 64]), torch.Size([3, 33, 47])])
+def test_unary_zero_comp_uint32(ttnn_op, reference, input_shape, device):
+    # int64 holds the full uint32 range exactly, so the reference compares are exact.
+    torch.manual_seed(0)
+    num_elements = input_shape.numel()
+    torch_input_tensor = torch.randint(0, 2**32, (num_elements,), dtype=torch.int64)
+    torch_input_tensor[::3] = 0
+    torch_input_tensor[1 : 1 + len(UINT32_EDGE_VALUES)] = torch.tensor(UINT32_EDGE_VALUES, dtype=torch.int64)
+    torch_input_tensor = torch_input_tensor.reshape(input_shape)
+
+    input_tensor = ttnn.from_torch(torch_input_tensor, dtype=ttnn.uint32, layout=ttnn.TILE_LAYOUT, device=device)
+    output_tensor = ttnn.to_torch(ttnn_op(input_tensor), dtype=torch.int64)
+
+    assert torch.equal(output_tensor, reference(torch_input_tensor).to(torch.int64))
+
+
 height_sharded_memory_config = ttnn.create_sharded_memory_config(
     [128, 160],
     core_grid=ttnn.CoreRangeSet({ttnn.CoreRange((1, 0), (1, 6)), ttnn.CoreRange((3, 0), (3, 6))}),
@@ -269,3 +297,35 @@ def test_bitwise_shift_scalar_uint32_full_range(device, ttnn_function, shift):
 
     tt_out = ttnn.to_torch(z_tt_out, dtype=torch.uint32)
     assert torch.equal(tt_out, z_torch)
+
+
+# UnaryWithParam stores its scalar as a float, so the scalars are integers float32 holds exactly.
+# 2^32 - 256 is 256 * (2^24 - 1), so its reference stays within int64.
+@pytest.mark.parametrize(
+    "ops_chain, reference",
+    [
+        ([(ttnn.UnaryOpType.MUL_UNARY_SFPU, 3)], lambda x: x * 3),
+        ([(ttnn.UnaryOpType.MUL_UNARY_SFPU, 2**32 - 256)], lambda x: (x * (2**24 - 1) % 2**32) * 256),
+        (
+            [(ttnn.UnaryOpType.ADD_UNARY_SFPU, 2**31), (ttnn.UnaryOpType.MUL_UNARY_SFPU, 65537)],
+            lambda x: (x + 2**31) * 65537,
+        ),
+        ([(ttnn.UnaryOpType.MUL_UNARY_SFPU, 7), (ttnn.UnaryOpType.SUB_UNARY_SFPU, 10)], lambda x: x * 7 - 10),
+    ],
+    ids=["mul", "mul_large", "add_mul", "mul_sub"],
+)
+def test_unary_chain_scalar_ops_golden_uint32(device, ops_chain, reference):
+    # The golden must wrap mod 2^32 like the device, not promote to float32.
+    ops_chain = [ttnn.UnaryWithParam(op_type, float(scalar)) for op_type, scalar in ops_chain]
+    x_int64 = torch.linspace(0, 4294967295, 32 * 64, dtype=torch.float64).to(torch.int64)
+    x_int64[:4] = torch.tensor([2**31 - 1, 2**31, 4294967294, 4294967295])
+    x_int64 = x_int64.reshape(32, 64)
+    x_torch = x_int64.to(torch.uint32)
+
+    golden = ttnn.get_golden_function(ttnn.unary_chain)(x_torch, ops_chain)
+    assert golden.dtype == torch.uint32, f"expected a uint32 golden, got {golden.dtype}"
+    assert torch.equal(golden.to(torch.int64), reference(x_int64) % 2**32)
+
+    x_tt = ttnn.from_torch(x_torch, dtype=ttnn.uint32, layout=ttnn.TILE_LAYOUT, device=device)
+    tt_out = ttnn.to_torch(ttnn.unary_chain(x_tt, ops_chain), dtype=torch.uint32)
+    assert torch.equal(golden, tt_out)

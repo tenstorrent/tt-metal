@@ -57,7 +57,7 @@ grid at float32: finite bfloat16 values and +0, no -0, inf or NaN.
 |                     | of s in ±[abs(s), 100]  |                        |                                       |
 | pow, scalar         | full grid               | listed exponents       | test_pow_scalar_exponent_underflow,   |
 |                     |                         |                        | test_pow_scalar_zero_base_negative_   |
-|                     |                         |                        | exponent (both xfail, #62383)         |
+|                     |                         |                        | exponent (xfail, #62383)              |
 | pow, tensor         | positive grid           | grid in [-20, 20]      | test_pow_tensor_exponent_nonpositive_ |
 |                     |                         |                        | base                                  |
 
@@ -397,6 +397,57 @@ def test_modulo_ops_by_zero(device, ttnn_op):
     assert torch.isnan(scalar_result).all(), f"{ttnn_op.__name__}(a, 0.0) must be NaN"
 
 
+@pytest.mark.skipif(
+    is_blackhole(),
+    reason="Blackhole fmod returns +0 for zero results, 0 for a == b = ±inf or NaN, and can flip the sign for abs(a / b) > 2^22",
+)
+def test_fmod_sign_of_dividend(device):
+    """fmod takes the sign of a on every finite lane, checked bitwise with signbit.
+
+    | Stimulus                           | Expected                                 |
+    |------------------------------------|------------------------------------------|
+    | a = ±k * b, k in [0, 1000)         | ±0 with the sign of a (fmod(-4, 2) = -0) |
+    | abs(a / b) in [2^20, 2^40)         | sign of a; magnitude not checked: the    |
+    |                                    | quotient is several units off past 2^22  |
+    | a == b = ±inf or NaN               | NaN                                      |
+    """
+    count = 32 * 256
+    generator = torch.Generator().manual_seed(0)
+
+    def random_signs():
+        return torch.where(torch.rand(count, generator=generator) < 0.5, -1.0, 1.0)
+
+    mantissas = 1 + torch.randint(0, 128, (count,), generator=generator).float() / 128
+    divisor = torch.exp2(torch.randint(-20, 20, (count,), generator=generator).float()) * mantissas
+    multiples = torch.randint(0, 1000, (count,), generator=generator).float()
+    exact_a, exact_b = random_signs() * multiples * divisor, random_signs() * divisor
+
+    divisor = torch.exp2(torch.rand(count, generator=generator) * 20 - 10)
+    quotient = torch.exp2(torch.rand(count, generator=generator) * 20 + 20)
+    large_a, large_b = random_signs() * quotient * divisor, random_signs() * divisor
+
+    input_a = torch.cat([exact_a, large_a]).reshape(-1, 32)
+    input_b = torch.cat([exact_b, large_b]).reshape(-1, 32)
+    result = ttnn.to_torch(ttnn.fmod(to_float32_tt_tensor(input_a, device), to_float32_tt_tensor(input_b, device)))
+    result = _float32_result(result, "fmod")
+
+    exact_result = result.reshape(-1)[:count]
+    assert (exact_result == 0).all(), "fmod of an exact multiple must be zero"
+    wrong_sign = torch.isnan(result) | (torch.signbit(result) != torch.signbit(input_a))
+    if wrong_sign.any():
+        first = tuple(wrong_sign.nonzero()[0].tolist())
+        raise AssertionError(
+            f"fmod: {int(wrong_sign.sum())} results do not take the sign of a; first: "
+            f"a={input_a[first].item()!r}, b={input_b[first].item()!r}, actual={result[first].item()!r}"
+        )
+
+    special = torch.tensor([float("inf"), -float("inf"), float("nan")]).repeat(32 * 32 // 3 + 1)[: 32 * 32]
+    special = special.reshape(32, 32)
+    special_tt = to_float32_tt_tensor(special, device)
+    special_result = ttnn.to_torch(ttnn.fmod(special_tt, special_tt))
+    assert torch.isnan(special_result).all(), "fmod(a, a) must be NaN for a = ±inf or NaN"
+
+
 _MODULO_SCALAR_VALUES = [-0.002, 0.001, 0.1, 2.5, -3.0, 7.0]
 
 
@@ -607,8 +658,8 @@ def test_pow_scalar_exponent(device, exponent):
     |                           | x ** float32(0.3)                    |                        |
     | negative base, non-int y  | NaN                                  | NaN positions match    |
     | overflow                  | ±inf                                 | class and sign match   |
-    | float64 result < 2^-126   | 0, or NaN for some exponents         | not here: test_pow_    |
-    |                           | (#62383)                             | scalar_exponent_       |
+    | float64 result < 2^-126   | 0                                    | not here: test_pow_    |
+    |                           |                                      | scalar_exponent_       |
     |                           |                                      | underflow              |
     | 0 ** negative             | NaN instead of inf (#62383)          | not here               |
     """
@@ -631,27 +682,9 @@ def test_pow_scalar_exponent(device, exponent):
     )
 
 
-def _pow_underflow_xfail(exponent):
-    return pytest.param(
-        exponent,
-        marks=pytest.mark.xfail(
-            strict=True, reason="#62383: float32 unary pow returns NaN for some results below 2^-126"
-        ),
-    )
-
-
-@pytest.mark.parametrize(
-    "exponent",
-    [-3, -2, -1, -4, 2, 3, 1.5, -1.5] + [_pow_underflow_xfail(e) for e in (-5, 4, 5, -2.75, 2.5, 7.25)],
-)
+@pytest.mark.parametrize("exponent", [-3, -2, -1, -4, 2, 3, 1.5, -1.5, -5, 4, 5, -2.75, 2.5, 7.25])
 def test_pow_scalar_exponent_underflow(device, exponent):
-    """Bases whose float64 x ** y is below 2^-126 must give exactly 0.
-
-    | Exponent                       | Device                               |
-    |--------------------------------|--------------------------------------|
-    | -4..-1, 2, 3, ±1.5             | 0                                    |
-    | -5, 4, 5, -2.75, 2.5, 7.25     | NaN on part of the band (#62383)     |
-    """
+    """Bases whose float64 x ** y is below 2^-126 must give exactly 0."""
     input_a, reference, result = _pow_scalar_run(device, exponent)
     underflow = (reference.abs() < FLOAT32_TINY) & (input_a != 0)
     assert underflow.any(), "expected underflowing results in this sweep"

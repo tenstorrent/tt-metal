@@ -59,6 +59,8 @@ class Experts:
         tensor_cache_path=None,
         indexed_decode=False,
         dense_decode_tokens=None,
+        decode_weight_dtype=None,
+        layer_idx=None,
     ):
         """
         Initialize expert layers.
@@ -77,10 +79,14 @@ class Experts:
             dense_decode_tokens: Batched decode with this many tokens per device (fused_decode.config
                 dense_moe_decode_supported): every expert is computed for every token by two DRAM-sharded matmuls
                 over all experts side by side (decode_forward_dense).
+            decode_weight_dtype: Weight dtype of the fused decode streams (indexed_decode; default weight_dtype).
+            layer_idx: Decoder layer index (the per-layer GPT_OSS_DECODE_EXPERTS_SPLIT / GPT_OSS_DECODE_SPLIT_RANKS
+                settings of the fused decode streams).
         """
         self.config = config
         self.mesh_config = mesh_config
         self.weight_dtype, self.tensor_cache_path = weight_dtype, tensor_cache_path
+        self.decode_weight_dtype = decode_weight_dtype or weight_dtype
         self.mesh_device = mesh_device
         self.ccl_manager = ccl_manager
         self.program_config = program_config
@@ -113,8 +119,9 @@ class Experts:
                 config=config,
                 state_dict=state_dict,
                 mesh_config=mesh_config,
-                weight_dtype=weight_dtype,
+                weight_dtype=self.decode_weight_dtype,
                 tensor_cache_path=tensor_cache_path,
+                layer_idx=layer_idx,
             )
             self.decode_stream = ccl_manager.get_decode_expert_stream(
                 config.hidden_size,
@@ -122,6 +129,8 @@ class Experts:
                 config.num_experts_per_tok,
                 config.swiglu_limit,
                 config.alpha,
+                weight_dtype=self.decode_weights.gate_up_dtype or self.decode_weight_dtype,
+                down_dtype=self.decode_weights.down_dtype,
             )
 
         self.dense_decode_weights = None
@@ -203,8 +212,9 @@ class Experts:
             )
         if is_decode and self.dense_decode_weights is not None:
             partial = decode_forward_dense(
-                hidden_states, topk_expert_weights, self.dense_decode_weights, self.dense_decode_plan, self.config
-            )
+                hidden_states, topk_expert_weights, self.dense_decode_weights, self.dense_decode_plan, self.config,
+                relaid=getattr(self, "gu_relaid", None),
+            )  # fmt: skip
             if getattr(self, "decode_all_reduce", None) is not None:
                 # Batched decode layer (batched_decode.py): one-op all-reduce into the sharded residual layout.
                 return self.decode_all_reduce(partial, "moe")
@@ -259,7 +269,8 @@ class Experts:
         for start in range(0, seq_len, tokens):
             x = ttnn.slice(hidden_states, [0, 0, start, 0], [1, 1, start + tokens, hidden])
             w = ttnn.slice(routing_weights, [start, 0], [start + tokens, experts])
-            parts.append(decode_forward_dense(x, w, self.dense_decode_weights, plan, self.config))
+            # (prefill keeps the separate elementwise ops: the decode's fused SwiGLU rounds differently)
+            parts.append(decode_forward_dense(x, w, self.dense_decode_weights, plan, self.config, fused_swiglu=False))
             x.deallocate(True)
             if len(parts) == 64:
                 groups.append(ttnn.concat(parts, dim=2))

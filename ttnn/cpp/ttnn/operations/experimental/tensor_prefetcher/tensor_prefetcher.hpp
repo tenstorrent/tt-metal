@@ -12,9 +12,10 @@
 #include <variant>
 #include <vector>
 
-#include <tt-metalium/core_coord.hpp>
+#include <tt-metalium/vocabulary/core_coord.hpp>
 #include <tt-metalium/experimental/prefetcher_pipe.hpp>
-#include <tt-metalium/mesh_coord.hpp>
+#include <tt-metalium/experimental/tensor_prefetcher.hpp>
+#include <tt-metalium/vocabulary/mesh_coord.hpp>
 #include "ttnn/tensor/tensor.hpp"
 
 namespace tt::tt_metal::distributed {
@@ -29,11 +30,18 @@ namespace ttnn::operations::experimental {
 // per-receiver streaming ring-rotation table, indexed by global ring position: it delivers that
 // tensor's K-blocks in host-specified ring-rotated FIFO order for a matching stream_in1 matmul. See
 // TensorPrefetcherInput for the rotation contract. selector is the mask of a grouped weight's
-// TensorPrefetcherGroupSelector: only the groups whose mask entry is non-zero are streamed.
+// TensorPrefetcherGroupSelector: only the groups whose mask entry is non-zero are streamed. A fifth
+// element picks the selector's mode: IndexList makes selector the list of group ids to stream, in order.
 using TensorPrefetcherQueueTensor = std::variant<
     std::pair<ttnn::Tensor, uint32_t>,
     std::tuple<ttnn::Tensor, uint32_t, std::vector<uint32_t>>,
-    std::tuple<ttnn::Tensor, uint32_t, std::vector<uint32_t>, ttnn::Tensor>>;
+    std::tuple<ttnn::Tensor, uint32_t, std::vector<uint32_t>, ttnn::Tensor>,
+    std::tuple<
+        ttnn::Tensor,
+        uint32_t,
+        std::vector<uint32_t>,
+        ttnn::Tensor,
+        tt::tt_metal::experimental::TensorPrefetcherGroupSelectorMode>>;
 
 // Thin ttnn-side wrappers around the queueable
 // tt::tt_metal::experimental::Start/Queue/Stop TensorPrefetcher API.
