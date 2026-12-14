@@ -47,7 +47,6 @@ constexpr uint32_t k_shards = get_named_compile_time_arg_val(names::kKShards);  
 // pads each chunk to its region's end)
 static_assert(k_shards > 1, "the shared expert's gate / up accumulates over at least two K shards");
 constexpr uint32_t k_steps_per_shard = get_named_compile_time_arg_val(names::kKStepsPerShard);
-constexpr uint32_t engine_columns = get_named_compile_time_arg_val(names::kEngineColumns);
 // the router's logits matmul (router_iterations of it, 1: one)
 constexpr uint32_t router_iterations = get_named_compile_time_arg_val(names::kRouterIterations);
 constexpr uint32_t router_k_tiles = get_named_compile_time_arg_val(names::kRouterKTiles);
@@ -103,8 +102,8 @@ constexpr uint32_t dispatch_prep_block_column_tiles =
 constexpr bool skip_padding_chunks = get_named_compile_time_arg_val(names::kSkipPaddingChunks) != 0;
 constexpr uint32_t skip_padding_args_offset = get_named_compile_time_arg_val(names::kSkipPaddingArgsOffset);
 constexpr uint32_t live_chunks_flag_id = get_named_compile_time_arg_val(names::kLiveChunksFlagId);
-// (h of the whole row, gathered: [column][row tile][max_column_pairs])
-constexpr uint32_t h_gathered_tiles = engine_columns * row_tiles_per_core * max_column_pairs;
+// (h of the whole row, gathered: [K][row tile])
+constexpr uint32_t h_gathered_tiles = down_k_steps * down_k_step_tiles * row_tiles_per_core;
 
 // Circular buffers
 constexpr uint32_t cb_x = 0;             // x steps (the row's x, gathered along the row)
@@ -143,8 +142,6 @@ struct ReduceScatterEntry {
 struct SharedExpertComputeArgs {
     const volatile tt_l1_ptr uint32_t* all_args;                // the full list (a prep op's table index is absolute)
     const volatile tt_l1_ptr uint32_t* gate_up_pass_widths;     // [gate_up_passes]: the column's pass widths (tiles)
-    const volatile tt_l1_ptr uint32_t* h_column_first_k_tiles;  // [engine_columns + 1]: h column c's first K tile of
-                                                                // the down (the last: the shared expert's tiles)
     uint32_t num_operations;
     const volatile tt_l1_ptr uint32_t* operations;       // [num_operations]: kind | index << 8
     const volatile tt_l1_ptr uint32_t* down_pass_table;  // [down_passes][1 + row_tiles_per_core]: the pass width, then
@@ -156,7 +153,6 @@ struct SharedExpertComputeArgs {
     uint32_t gate_up_pass_width(uint32_t pass) const { return gate_up_pass_widths[pass] & 0xFF; }
     // (the pass's last tiles: latent columns, packed to latent_cb; the rest gate / up pairs)
     uint32_t gate_up_pass_latent(uint32_t pass) const { return gate_up_pass_widths[pass] >> 8; }
-    uint32_t h_column_first_k_tile(uint32_t column) const { return h_column_first_k_tiles[column]; }
     uint32_t operation(uint32_t index) const { return operations[index]; }
     uint32_t down_pass_width(uint32_t pass) const { return down_pass_table[pass * (1 + row_tiles_per_core)]; }
     uint32_t down_pass_row_base(uint32_t pass, uint32_t row) const {
@@ -258,10 +254,10 @@ FORCE_INLINE void gate_up_step(uint32_t pass_width, uint32_t first_column, uint3
         pass_width);
 }
 
-// Gathered H has a separate block for each producer. Use its precomputed
-// offsets to preserve K order across the gaps between those blocks.
+// H is packed in [K][row] order across the whole engine row. Consecutive
+// rows are one tile apart, and advancing K skips all rows of the current tile.
 FORCE_INLINE void down_window(
-    const uint32_t* h_tiles,
+    uint32_t h_start,
     uint32_t pass_width,
     uint32_t first_row,
     uint32_t first_column,
@@ -269,7 +265,7 @@ FORCE_INLINE void down_window(
     uint32_t columns,
     uint32_t& init_columns) {
     if (columns != init_columns) {
-        matmul_block_init<shared_expert_row_mop>(cb_h_gathered, cb_w, false, columns, rows, max_column_pairs);
+        matmul_block_init<shared_expert_row_mop>(cb_h_gathered, cb_w, false, columns, rows, 1);
         init_columns = columns;
     }
     tile_regs_acquire();
@@ -277,13 +273,13 @@ FORCE_INLINE void down_window(
         matmul_block<shared_expert_row_mop>(
             cb_h_gathered,
             cb_w,
-            h_tiles[k] + first_row * max_column_pairs,
+            (h_start + k) * row_tiles_per_core + first_row,
             k * pass_width + first_column,
             0,
             false,
             columns,
             rows,
-            max_column_pairs);
+            1);
     }
     tile_regs_commit();
     tile_regs_wait();
@@ -321,7 +317,7 @@ FORCE_INLINE void pack_gate_up_window(
                 pack_tile<true>(
                     row * dest_row_tiles + column,
                     cb_h_local,
-                    row * max_column_pairs + h_offset + (first_column + column) / 2);
+                    (h_offset + (first_column + column) / 2) * row_tiles_per_core + row);
             }
         }
     }
@@ -671,8 +667,6 @@ void process_row_block(const SharedExpertComputeArgs& args, uint32_t& output_til
             // off) or reduce_scatter_output_forward_cb (fin: y). Partials accumulate fp32 in L1; only the exchanged
             // sub-blocks are bf16.
             uint32_t down_passes_done = 0;
-            // The first pass follows the h exchange. Later passes read the same gathered tiles in the same K order.
-            uint32_t h_tile_offsets[down_k_steps * down_k_step_tiles];
             if (row_chunks > 1 && chunk > 0) {  // (the ports read the last chunk's final block: mine to write again -
                                                 // the NCRISC's credit)
                 cb_wait_front(reduce_scatter_final_free_cb, 1);
@@ -706,25 +700,12 @@ void process_row_block(const SharedExpertComputeArgs& args, uint32_t& output_til
                     static_assert(row_tiles_per_core <= 2);
                     const bool split_rows = row_tiles_per_core > 1 && windows > 1;
                     const uint32_t rows = split_rows ? 1 : row_tiles_per_core;
-                    uint32_t init_columns = 0, h_column = 0;
-                    uint32_t h_columns_waited = 0;
+                    uint32_t init_columns = 0;
                     for (uint32_t step = 0; step < down_k_steps; ++step) {
                         cb_wait_front(cb_w, w_slot_tiles);
-                        auto* h_tiles = h_tile_offsets + step * down_k_step_tiles;
+                        const uint32_t h_start = step * down_k_step_tiles;
                         if (down_passes_done == 0) {
-                            for (uint32_t k = 0; k < down_k_step_tiles; ++k) {  // (the step's h tiles, waited for)
-                                const uint32_t k_tile = step * down_k_step_tiles + k;
-                                while (k_tile >= args.h_column_first_k_tile(h_column + 1)) {
-                                    ++h_column;
-                                }
-                                if (h_column >= h_columns_waited) {
-                                    h_columns_waited = h_column + 1;
-                                    cb_wait_front(
-                                        cb_h_gathered, h_columns_waited * row_tiles_per_core * max_column_pairs);
-                                }
-                                h_tiles[k] = h_column * row_tiles_per_core * max_column_pairs + k_tile -
-                                             args.h_column_first_k_tile(h_column);
-                            }
+                            cb_wait_front(cb_h_gathered, (h_start + down_k_step_tiles) * row_tiles_per_core);
                         }
                         pack_reconfig_data_format(reduce_scatter_hold_cb);  // (fp32: the hold and the slots alike)
                         for (uint32_t window = 0; window < windows; ++window) {
@@ -732,7 +713,7 @@ void process_row_block(const SharedExpertComputeArgs& args, uint32_t& output_til
                             const uint32_t first_column = split_rows ? 0 : window * window_columns;
                             const uint32_t columns =
                                 split_rows ? pass_width : std::min(window_columns, pass_width - first_column);
-                            down_window(h_tiles, pass_width, first_row, first_column, rows, columns, init_columns);
+                            down_window(h_start, pass_width, first_row, first_column, rows, columns, init_columns);
                             pack_reconfig_l1_acc(step > 0);
                             for (uint32_t row = first_row; row < first_row + rows; ++row) {
                                 for (uint32_t column = 0; column < columns; ++column) {
@@ -881,15 +862,13 @@ void process_row_block(const SharedExpertComputeArgs& args, uint32_t& output_til
 
 // This core's args (SharedExpertComputeArgs), once: the views' places in the full list
 SharedExpertComputeArgs read_shared_expert_compute_args() {
-    constexpr uint32_t h_column_table_at = gate_up_passes + down_passes;
-    constexpr uint32_t operations_at = h_column_table_at + engine_columns + 1;  // (past the shared expert's tiles)
+    constexpr uint32_t operations_at = gate_up_passes + down_passes;
     const uint32_t num_operations = moe_block_args::arg(operations_at);
     const uint32_t down_pass_table_at = operations_at + 1 + num_operations;
     const uint32_t entries_at = down_pass_table_at + down_passes * (1 + row_tiles_per_core);
     return SharedExpertComputeArgs{
         moe_block_args::arg_pointer(0),
         moe_block_args::arg_pointer(0),
-        moe_block_args::arg_pointer(h_column_table_at),
         num_operations,
         moe_block_args::arg_pointer(operations_at + 1),
         moe_block_args::arg_pointer(down_pass_table_at),

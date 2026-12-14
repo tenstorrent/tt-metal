@@ -42,6 +42,8 @@ constexpr uint32_t gate_up_passes = get_named_compile_time_arg_val(names::kGateU
 constexpr uint32_t row_chunks = get_named_compile_time_arg_val(names::kRowChunks);
 // (the x families: family 0 / 1 - the even / odd K step positions - each spread over its subset of the row's columns)
 constexpr uint32_t max_column_pairs = get_named_compile_time_arg_val(names::kMaxColumnPairs);
+constexpr uint32_t h_step_tiles = row_tiles_per_core * get_named_compile_time_arg_val(names::kDownKStepTiles);
+constexpr uint32_t h_gathered_tiles = h_step_tiles * get_named_compile_time_arg_val(names::kDownKSteps);
 constexpr uint32_t family_0_columns = get_named_compile_time_arg_val(names::kFamily0Columns);
 constexpr uint32_t family_1_columns = get_named_compile_time_arg_val(names::kFamily1Columns);
 constexpr uint32_t x_ready_semaphore_id = get_named_compile_time_arg_val(names::kXReadySemaphoreId);
@@ -102,6 +104,7 @@ struct RowDataflowArgs {
     // [12 ..] family 0's columns [family_0_columns], family 1's [family_1_columns]; per column (its owned steps, its
     // family-1 base slot); then the row's NoC x [engine_columns]
     ArgTable family_table;
+    ArgTable column_pairs;  // Number of H tiles per row from each column [engine_columns]
     // then the segment order (K segment ids: my own shard's, then each arrival
     // wave's shards a segment at a time - HeadModel::segment_order) [segments]
     ArgTable shard_order_table;
@@ -159,8 +162,9 @@ RowDataflowArgs read_row_dataflow_args() {
     args.row_last_noc_x = moe_block_args::arg(11);
     constexpr uint32_t family_table_at = 12;
     args.family_table = moe_block_args::arg_pointer(family_table_at);
-    const uint32_t shard_order_at =
-        family_table_at + family_0_columns + family_1_columns + 2 * engine_columns + engine_columns;
+    constexpr uint32_t pairs_at = family_table_at + family_0_columns + family_1_columns + 3 * engine_columns;
+    args.column_pairs = moe_block_args::arg_pointer(pairs_at);
+    constexpr uint32_t shard_order_at = pairs_at + engine_columns;
     args.shard_order_table = moe_block_args::arg_pointer(shard_order_at);
     const uint32_t ports_at = shard_order_at + shards;
     args.ports = moe_block_args::arg(ports_at);
@@ -454,8 +458,7 @@ void process_row_block(const RowDataflowArgs& args, uint32_t block) {
             if constexpr (x_steps_cached > 2 && row_chunks > 1) {
                 // A previous down projection may still read H. Wait for its last H
                 // page before the next segment can borrow any part of these slots.
-                cb_reserve_back(
-                    cb_h_gathered, shared_expert_h_slots * engine_columns * row_tiles_per_core * max_column_pairs);
+                cb_reserve_back(cb_h_gathered, shared_expert_h_slots * h_gathered_tiles);
             }
             // segment-major: each segment (own first, then as each lands) through every pass before the next
             for (uint32_t shard = 0; shard < shards; ++shard) {
@@ -532,7 +535,7 @@ void process_row_block(const RowDataflowArgs& args, uint32_t block) {
             constexpr uint32_t release_steps =
                 x_steps_cached > stream_slots ? x_steps_cached - stream_slots : x_steps_cached;
             cb_reserve_back(cb_x, release_steps * row_tiles_per_core * k_step_tiles);
-            cb_reserve_back(cb_h_gathered, engine_columns * tiles);
+            cb_reserve_back(cb_h_gathered, h_gathered_tiles);
             const uint32_t destination = get_write_ptr(cb_h_gathered);
             if constexpr (engine_columns == 1) {
                 cb_wait_front(cb_h_local, tiles);
@@ -547,17 +550,29 @@ void process_row_block(const RowDataflowArgs& args, uint32_t block) {
                     noc_semaphore_wait_min(count, engine_columns);
                     *count = 0;
                 }
+                // Each sender packs [K][row]. Concatenate its live tiles directly into the
+                // down input, releasing complete K steps as soon as the row has them.
+                uint32_t received = 0, published = 0;
                 for (uint32_t column = 0; column < engine_columns; ++column) {
                     send_deferred_handoffs(args, deferred_next, deferred_end, false);
                     if (latent_pending && cb_pages_available_at_front(latent_cb, (chunk + 1) * latent_pages)) {
                         send_latent();
                     }
+                    const uint32_t live_tiles = args.column_pairs[column] * row_tiles_per_core;
                     if (column == args.column) {
                         cb_wait_front(cb_h_local, tiles);
-                        multicast_row(get_read_ptr(cb_h_local), destination + column * bytes, bytes, column);
+                        multicast_row(
+                            get_read_ptr(cb_h_local),
+                            destination + received * moe_block_tiles::kBf16TileBytes,
+                            live_tiles * moe_block_tiles::kBf16TileBytes,
+                            column);
                     }
                     wait_for_row(column);
-                    cb_push_back(cb_h_gathered, tiles);
+                    received += live_tiles;
+                    while (published + h_step_tiles <= received) {
+                        cb_push_back(cb_h_gathered, h_step_tiles);
+                        published += h_step_tiles;
+                    }
                 }
             }
             cb_pop_front(cb_h_local, tiles);

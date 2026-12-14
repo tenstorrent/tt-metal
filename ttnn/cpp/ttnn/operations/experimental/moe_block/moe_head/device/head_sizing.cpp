@@ -1136,7 +1136,12 @@ SharedExpertSizing::SharedExpertSizing(const SharedExpertArgs& sizing_args) :
     for (uint32_t column = engine_columns - family1_size; column < engine_columns; ++column) {
         family1_columns.push_back(column);
     }
-    const auto pairs = column_split(shared_expert_tiles, engine_columns, 1);
+    auto pairs = column_split(shared_expert_tiles, engine_columns, 1);
+    // The row sends H in K order. Give the first senders less activation work
+    // unless the latent projection already fills their spare slots.
+    if (!sizing_args.latent) {
+        std::reverse(pairs.begin(), pairs.end());
+    }
     if (min_of(pairs) < 1) {
         fail(
             "moe_head shared expert: shared_expert_dim's " + std::to_string(shared_expert_tiles) +
@@ -1418,7 +1423,7 @@ SharedExpertSizing::SharedExpertSizing(const SharedExpertArgs& sizing_args) :
             {"wown", (w_ring_slots ? int64_t(w_ring_slots) * w_slot_tiles : w_own_tiles) * w_tile_bytes},
             {"win", int64_t(3) * w_slot_tiles * w_tile_bytes},  // (kWSlots W slots)
             {"hown", int64_t(row_tiles_per_core) * max_column_pairs * kBf16TileBytes},
-            {"hall", int64_t(h_slots) * engine_columns * row_tiles_per_core * max_column_pairs * kBf16TileBytes},
+            {"hall", int64_t(h_slots) * row_tiles_per_core * shared_expert_tiles * kBf16TileBytes},
             {"xin", int64_t(2) * row_tiles_per_core * k_step_tiles * kBf16TileBytes},
             {"acc", accumulator_pages * kFp32TileBytes},
             // The first 64 B hold the W-valid source word. The rest holds one 16 B y fence per DRAM bank.

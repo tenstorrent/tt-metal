@@ -335,7 +335,7 @@ std::vector<KernelDescriptor> ChipProgram::engine(std::vector<CBDescriptor>& cbs
     add_cb(
         SHARED_EXPERT_CB_H_GATHERED,
         "hall",
-        sizing.h_slots * engine_columns * row_tiles_per_core * sizing.max_column_pairs * kBf16TileBytes,
+        sizing.h_slots * row_tiles_per_core * sizing.shared_expert_tiles * kBf16TileBytes,
         bf16,
         kBf16TileBytes);
     auto reduce_scatter_size = [&](const std::string& name) { return region_bytes(sizing.reduce_scatter_sizes, name); };
@@ -457,6 +457,7 @@ std::vector<KernelDescriptor> ChipProgram::engine(std::vector<CBDescriptor>& cbs
             for (uint32_t column = 0; column < engine_columns; ++column) {
                 add(brisc_args, u32(model.engine_virtual_core(column, core_y).x));
             }
+            add(brisc_args, sizing.column_pairs);
             add(brisc_args, shard_order);
             add(brisc_args, tail);
             add(brisc_args, source_arg(SOURCE_Y));
@@ -669,8 +670,6 @@ std::vector<KernelDescriptor> ChipProgram::engine(std::vector<CBDescriptor>& cbs
             tt::tt_metal::UnpackToDestMode::UnpackToDestFp32;
         std::vector<uint32_t> prefix_args = key.first;
         prefix_args.insert(prefix_args.end(), key.second.begin(), key.second.end());
-        prefix_args.insert(prefix_args.end(), sizing.column_first_pair.begin(), sizing.column_first_pair.end());
-        prefix_args.push_back(sizing.shared_expert_tiles);
         // each core's full list: prefix_args + its own (SharedExpertComputeArgs' indices)
         std::vector<std::pair<CoreCoord, Args>> core_args;
         for (uint32_t column : columns) {

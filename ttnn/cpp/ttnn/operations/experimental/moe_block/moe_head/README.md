@@ -177,8 +177,16 @@ columns sends all six tiles together because a four-tile and a two-tile send wou
 packet. The port waits for a single handoff from that producer on the last pass. Only the last
 packet signals arrival. The output writer converts pass order back to the original tensor order.
 
-The first down pass records the gathered activation tile offsets as it waits for each column. Later passes reuse
-those offsets until the chunk releases the gathered buffer. The K order and accumulation boundaries stay the same.
+Each column packs its activated gate/up pairs in `[K][row]` tile order. The row multicast concatenates
+only the live tiles from each sender. For example, when 11 columns share 16 pairs, the gather holds
+16 tiles per row instead of 22. The first down pass can consume each complete K step as soon as it
+arrives. Later passes reuse the same buffer. Tile `(k, row)` is at `k * row_tiles_per_core + row`,
+so the down projection keeps its K order and accumulation boundaries.
+
+Without a latent projection, columns with fewer pairs go first in the multicast. They can send while
+the other columns finish activation. With a latent projection, the scheduler fills spare slots with
+latent work and keeps the original pair order. Prepare weights with the same column assignment as
+the head that consumes them.
 
 Shared pieces are headers, one a component:
 - `x_gather.hpp`: the x all-gather's compile-time args, its walk, the destination tables and the live row chunks;
