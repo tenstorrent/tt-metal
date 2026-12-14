@@ -5,6 +5,9 @@ import pytest
 import torch
 from helpers.data_format_inference import dest_acc_for
 from helpers.format_config import DataFormat, InputOutputFormat
+from helpers.golden_generator.heavyweight.data_transfer_blocks.data_transfer_blocks import (
+    QuasarDataTransferBlocks,
+)
 from helpers.golden_generators import (
     ELEMENTS_PER_TILE,
     TILE_DIM,
@@ -85,8 +88,8 @@ _FLOAT_FORMAT_EPS = {
     DataFormat.Float32: 2.0**-24,
 }
 
-# A Src register keeps a Float32 operand as Tf32: 10 of its 23 mantissa bits.
-TF32_TRUNCATED_MANTISSA_BITS = 23 - 10
+# The heavyweight golden's data-transfer blocks for Quasar: they model what each unpack does to a datum.
+_QUASAR_BLOCKS = QuasarDataTransferBlocks()
 
 
 def get_max_tiles(formats: InputOutputFormat) -> int:
@@ -262,12 +265,20 @@ def get_reduce_variant(
     return variant
 
 
-def quantize_to_srca(src: torch.Tensor, variant: QuasarSfpuVariant) -> torch.Tensor:
-    """What the SFPU sees: a Float32 operand keeps 10 mantissa bits in a Src register (Tf32)."""
+def srca_operand(src: torch.Tensor, variant: QuasarSfpuVariant) -> torch.Tensor:
+    """What the SFPU sees: a Float32 operand keeps 10 mantissa bits in a Src register (Tf32).
+
+    The narrowing is the heavyweight golden's L1 -> SrcA transfer. The other operands pass through:
+    Float16_b has fewer mantissa bits than a Src register, so nothing to narrow, and the golden
+    returns it as float32: casting its +NaN (0x7FC0) back to bfloat16 gives 0xFFFF. Int32 unpacks
+    to Dest, never into a Src register, and the golden's packer clips INT32_MIN (pack_int32).
+    """
     if variant.unpack_to_dest or variant.formats.input_format != DataFormat.Float32:
         return src
-    keep_tf32_bits = ~((1 << TF32_TRUNCATED_MANTISSA_BITS) - 1)
-    return (src.view(torch.int32) & keep_tf32_bits).view(torch.float32)
+    l1_image = _QUASAR_BLOCKS.pack_to_l1(src.flatten(), DataFormat.Float32)
+    return _QUASAR_BLOCKS.l1_to_srcA(
+        l1_image, DataFormat.Float32, dest_acc=variant.dest_acc == DestAccumulation.Yes
+    ).reshape(src.shape)
 
 
 def _reduce_test_config_kwargs(
@@ -354,13 +365,8 @@ def test_sfpu_reduce_quasar(
     The kernel writes only the axis it collapses and leaves the rest of the tile holding leftovers,
     so the assert compares just that axis - which is what a reduce's consumers read.
     """
-    # Not an axis: one Dest width per format, the one the host test's default cases use (32-bit
-    # for a 32-bit format, else 16-bit). For Int32 it is also the only legal width: Int32 has to
-    # unpack straight to Dest, which writes it only as Int32. Floats go through SrcA and the
-    # datacopy, which could widen Float16_b into a Float32 Dest, so for them the width is a
-    # choice, not a hardware limit. Nothing is lost by a narrow Dest: the SFPU still folds in fp32
-    # lanes and stores once per output element, so it only rounds what the packer would have
-    # rounded anyway.
+    # Not an axis: one Dest width per format, as the host test's defaults. Int32 must unpack to Dest,
+    # so its width is forced; floats go through SrcA and the datacopy, so theirs is a choice.
     dest_acc = dest_acc_for(formats.input_format)
     variant = get_reduce_variant(formats, dest_acc)
 
@@ -401,7 +407,7 @@ def test_sfpu_reduce_quasar(
 
     src_A = tilize_block(src_A, dst_dim, stimuli_format=formats.input_format).flatten()
     # Golden runs on the untilized view - torch knows nothing about tilization.
-    src_A_untilized = quantize_to_srca(
+    src_A_untilized = srca_operand(
         untilize_block(src_A, formats.input_format, dst_dim), variant
     )
 
@@ -495,7 +501,7 @@ def _run_reduce_block(mathop, pool_type, values, formats):
     src_A = tilize_block(src_A, dst_dim, stimuli_format=formats.input_format).flatten()
     variant = get_reduce_variant(formats, dest_acc)
     # Golden sees what the SFPU sees, as in the sweep (Float32 narrows to Tf32 on the SrcA route).
-    src_A_untilized = quantize_to_srca(
+    src_A_untilized = srca_operand(
         untilize_block(src_A, formats.input_format, dst_dim), variant
     )
     src_B = torch.zeros_like(src_A)
