@@ -2,7 +2,7 @@
 
 Measure and read only; no code for ltx-rt (`no_push`). Times are PST of 12-13. Run 7125.
 
-## State at 18:40 PST
+## State at 18:45 PST
 
 - Rules, each committed before its clips: `RULE.txt` (commit c4597c438c59, 18:02 PST; its head line says 18:06, the
   commit time is the true one) and `RULE-a2.txt` (commit 29766ab0c201, 18:20 PST; head line says 18:26).
@@ -14,7 +14,8 @@ Measure and read only; no code for ltx-rt (`no_push`). Times are PST of 12-13. R
   the box is ours until 20:40 PST (spec said 19:10); `read1808.sh` limit moved to 20:38 PST.
 - Ledger: 10125 (yyz2-d30u08: out/t1808, in/t1808, bin/*1808*, jobs/job-t1808-* under /mnt/raid/smarton/fasth3-t1793),
   10136 (yyz2-c31u02: clips/t1808-*, work/measure-t1808-*, work/measures-t1808-* under the same folder name).
-- Notes posted: FIRST (18:09). Open: ROWS voice, WHY, ROWS sheet, PATHS.
+- Notes posted: FIRST (18:09), WHY (18:34). Open: ROWS voice, ROWS sheet, PATHS.
+- Both picture reads are over, rc 0 (voice 18:35:27, sheet 18:35:34 PST); pulled to `read/{voice,sheet}/`.
 
 ## Results
 
@@ -55,6 +56,23 @@ a3d9e75b, s44 66c38c4a / 71125d39). Line for the voice: likeness >= 0.68.
   at `pipeline_minimax_h3.py:3432` behind a switch that is off by default, CPU test on synthetic sound
   (`tests/models/minimax_h3/test_audio_loudness.py`); nearest check today `tests/models/minimax_h3/common_av.py:83-92`.
 
+## Picture rows of the voice arms (raw frames; luma lines are read on raw clips; the serving host corrects them for users)
+
+- Flicker line: the arm against its twin of the same seed at equal encode (both raw frames).
+- b vs bt, own still area: 1.109 vs 1.067; 1.186 vs 0.617; 0.523 vs 0.331 (still share 0.17/0.14, 0.26/0.26, 0.44/0.50).
+  On pixels still in both clips (shared of union 0.23 / 0.29 / 0.47): b 0.876 / 0.870 / 0.373, bt 0.742 / 0.326 / 0.241:
+  b above its twin on 3 of 3 (1.2x, 2.7x, 1.5x).
+- a2 vs at, own still area: 0.607 vs 0.479; 0.480 vs 0.427; 0.471 vs 0.461. Shared of union 0.84 / 0.81 / 0.80; on shared
+  still pixels a2 0.508 / 0.385 / 0.397, at 0.364 / 0.283 / 0.319: a2 above its twin on 3 of 3 (1.2-1.4x). The scenes
+  differ (another person and room), as RULE-a2 foresaw; the number is given, the verdict is weak.
+- Luma against the start picture (level 34.75) at frames 0 / 8 / 24 / 120: s42 b -2.33 / +2.11 / +6.20 / +4.95,
+  bt -1.92 / +1.83 / +4.55 / +4.24; s43 b -2.10 / -0.48 / +2.59 / +6.51, bt -1.82 / -1.21 / +2.35 / +2.66;
+  s44 b -2.21 / -2.46 / -3.15 / -1.88, bt -1.82 / -0.74 / -3.21 / -1.66.
+- Clipped share of samples (|x| >= 0.999, `clip1808.py`): a2 0.0153 / 0.0085 / 0.0179 %; b 0.036 / 0.0073 / 0.009 %;
+  at 0; bt 0 / 0.0012 / 0.0002 %; sm 0 (peak 0.27 / 0.81 / 0.83).
+- Look grids: `read/voice/look-s4{2,3,4}.jpg`. s43: b and bt keep the start picture's man; a2 draws the reference
+  picture's man in the same room; at draws another man and room (prompt only).
+
 ## Where results are
 
 - `/home/smarton/fasth3/data/flash-voice-arms/`: `jobs/`, `out/<set>/<arm>/results.jsonl`, `out/<set>/run-*.log`,
@@ -65,9 +83,7 @@ a3d9e75b, s44 66c38c4a / 71125d39). Line for the voice: likeness >= 0.68.
 
 ## Next steps, in order
 
-1. `ttp detach --check tt-project/state/runs/7125/read1808v.rc` and `read1808s.rc`; when over, read
-   `read/voice/rows.jsonl` (pair rows: flicker of b against bt, a2 against at on shared still pixels; luma rows of
-   b, bt) and `read/sheet/rows.jsonl`, look at `read/sheet/crops.jpg` and `look-sm-s*.jpg`: held k of 3 by marks M1, M2.
-2. Clipped share of each track (|x| >= 0.999) through `fasth3-cpu`.
+1. Read `read/sheet/rows.jsonl`, look at `read/sheet/crops.jpg` and `look-sm-s*.jpg`: held k of 3 by marks M1, M2.
+2. (done) clipped share.
 3. Notes ROWS voice, WHY, ROWS sheet, PATHS; dated section in `/home/smarton/fasth3/private/flash-ref-weights/ROWS.md`.
 4. `tp-commit --check`, result.json (`no_push`, cells, cells_unrunnable: voice-alone).
