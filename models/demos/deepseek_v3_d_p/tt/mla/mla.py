@@ -5,7 +5,7 @@ import contextlib
 import math
 import os
 from pathlib import Path
-from typing import Optional
+from typing import Callable, Optional
 
 import torch
 from loguru import logger
@@ -24,6 +24,7 @@ from models.demos.deepseek_v3_d_p.tt.mla.mla_config import MLA_AGMM_CONFIG, MLA_
 from models.demos.deepseek_v3_d_p.tt.mla.rope import identity_rope_tensors_indexed
 from models.demos.deepseek_v3_d_p.tt.mla.sparse_kv_dispatch import (
     SAME_CHUNK_NEXT_LAYER,
+    DispatchStep,
     PresendStep,
     SparseKvDispatchPart,
     sparse_kv_dispatch_supported,
@@ -99,6 +100,13 @@ class ttMLA:
             and not has_indexer
             and not getattr(config, "mla_use_output_gate", False)
         )
+
+    @staticmethod
+    def uses_qkv_a_rows(tp_factor: int, kv_only: bool, has_indexer: bool) -> bool:
+        """True when the a-projections run as one row reduce-scatter over [q_a_proj | kv_a_proj_with_mqa]: each TP rank
+        gets its own rows of the q_a latent (normalized locally, read by the indexer, then gathered for _q_stem) and of
+        kv_a (gathered for the KV stem)."""
+        return tp_factor > 1 and has_indexer and not kv_only
 
     @staticmethod
     def uses_q_distnorm(config, tp_factor: int, kv_only: bool, has_indexer: bool, use_fused_rmsnorm: bool) -> bool:
@@ -641,8 +649,11 @@ class ttMLA:
         self._kv_stem_gather_output = None
         self._output_gate_gather_output = None
         self._gate_agmm_kwargs = None
+        self._sdpa_out_slot = None  # sparse_sdpa's reserved L1 output, from the q stem to sparse_sdpa
         # q_a and kv_a as one matmul + one all-reduce over [q_a_proj | kv_a_proj_with_mqa | pad].
         self._merge_qkv_a = ttMLA.merges_qkv_a(config, self.tp_factor, self.kv_only, self._has_indexer)
+        self._qkv_a_rows = ttMLA.uses_qkv_a_rows(self.tp_factor, self.kv_only, self._has_indexer)
+        self._qkv_a_pad = 0
         if self._merge_qkv_a:
             qkv_a_width = self.q_lora_rank + self.kv_lora_rank + self.qk_rope_head_dim
             self._qkv_a_pad = -qkv_a_width % (self.tp_factor * ttnn.TILE_SIZE)
@@ -664,9 +675,15 @@ class ttMLA:
                     dtype=ttnn.bfloat16,
                     layout=ttnn.TILE_LAYOUT,
                 )
+            # The KV stem gathers the TP ranks' kv_a rows (_qkv_a_rows) or their kv_a partials (summed after the gather).
             self._kv_stem_gather_output = self.tt_ccl.get_mla_high_bw_all_gather_buffer(
                 name="kv_stem",
-                shape=[1, self.tp_factor, self.active_seq_len_local, self.kv_lora_rank + self.qk_rope_head_dim],
+                shape=[
+                    1,
+                    1 if self._qkv_a_rows else self.tp_factor,
+                    self.active_seq_len_local,
+                    self.kv_lora_rank + self.qk_rope_head_dim,
+                ],
                 dtype=ttnn.bfloat16,
                 layout=ttnn.TILE_LAYOUT,
             )
@@ -780,6 +797,12 @@ class ttMLA:
             self._a2amm_topology = per_axis_topology(mesh_device=mesh_device)[self.tp_axis]
         if self._merge_qkv_a:
             self.qkv_a_proj_weight = self._concat_qkv_a_weight()
+        elif self._qkv_a_rows:
+            self._qkv_a_rows_compute_config = self._qkv_a_rows_math()
+            self.qkv_a_proj_weight = self._concat_qkv_a_weight()
+            ttnn.deallocate(self.q_a_proj_weight)
+            ttnn.deallocate(self.kv_a_proj_with_mqa_weight)
+            self.q_a_proj_weight = self.kv_a_proj_with_mqa_weight = None
 
         # DSA indexer (v3.2 / GLM): self._has_indexer was resolved above (before the buffer alloc). The
         # TtIndexer owns the indexer stems / RoPE tables / device key-cache and reuses this MLA's q_a stem
@@ -823,24 +846,42 @@ class ttMLA:
             )
         # Shared layers (fed another layer's top-k) receive only the KV rows they reference, sent by sparse_kv_dispatch
         # (sparse_kv_dispatch.py), on meshes it can route and caches whose blocks it fits; elsewhere they gather the
-        # whole prefix. Only a shared layer, and a layer whose successor in this stage is one (its pre-send), needs the
-        # planner.
+        # whole prefix. Only a shared layer, a layer whose successor in this stage is one (its pre-send), and a full
+        # layer with the model's full-layer dispatch cutoff need the planner.
         self._dispatch = None
+        # The model's full-layer dispatch cutoff when this full layer takes it (top-k || gather before it, top-k then
+        # the dispatch from it, chunk by chunk on device); None: it always gathers.
+        self._full_layers_from = None
+        full_layers_from = getattr(config, "sparse_kv_full_layers_from", None)
         # One chip's rows of a chunk: the cache's block-cyclic block.
         dispatch_stripe_chunk = self.active_seq_len_local // self.tp_factor
         next_layer = layer_idx + 1
         next_in_stage = self.layer_num is not None and next_layer - self._first_layer_idx < self.layer_num
         next_is_shared = next_in_stage and not next_kv_only and indexer_layer_is_reused(config, next_layer)
         own_is_shared = not self.kv_only and indexer_layer_is_reused(config, layer_idx)
+        own_is_full = (
+            self._has_indexer
+            and not self.kv_only
+            and not indexer_layer_is_reused(config, layer_idx)
+            and full_layers_from is not None
+        )
         if (
             self._sparse_kv_gather_buffer is not None
-            and (own_is_shared or next_is_shared)
+            and (own_is_shared or next_is_shared or own_is_full)
             and sparse_kv_dispatch_supported(
                 mesh_device, dispatch_stripe_chunk, self._sparse_kv_gather_buffer.shape[2], self.ccl_num_links
             )
         ):
             dense = self._sparse_kv_gather_buffer
             self._dispatch = self.tt_ccl.get_sparse_kv_dispatch_planner(self.ccl_num_links)
+            self._dispatch.full_layers_from = full_layers_from
+            if own_is_full:
+                # The gather copies nothing from the cutoff on, and the plan and dispatch do nothing before it. The
+                # dispatch lands rows where the gather would (on SP axis 0 its owner order is the gather's), so
+                # attention reads the same buffer with the same indices either way.
+                assert self.sp_axis == 0, "full-layer KV dispatch needs SP on mesh axis 0"
+                assert full_layers_from > 0, "the full-layer dispatch cutoff is a positive cache length"
+                self._full_layers_from = full_layers_from
             self._dispatch_stripe_chunk = dispatch_stripe_chunk
             _, _, query_rows, topk = self.indexer_indices_shape()
             self._dispatch_geometry = dict(
@@ -880,6 +921,13 @@ class ttMLA:
         self._dispatch_own_layer = self._dispatch is not None and own_is_shared
         if self._dispatch_next_layer or self._dispatch_own_layer:
             self._dispatch_prefetch_manager = self._dispatch.prefetch_manager(self.indexer_indices_shape()[2])
+            # Its sub-devices: attention (0) and the dispatch (1), on these cores.
+            self._attention_cores, self._dispatch_cores = self._dispatch.grids(self.indexer_indices_shape()[2])
+        # The pre-send's sub-device manager while loaded from the Q stem's all-to-all (_stems_beside_attention): closing
+        # it clears the manager (_beside_loaded) and then frees the deferred tensors.
+        self._beside_manager: Optional[contextlib.ExitStack] = None
+        self._beside_loaded: Optional[contextlib.ExitStack] = None
+        self._beside_frees: list[ttnn.Tensor] = []  # see _free_after_join
         if requested_overlap_profile is not None:
             if not self._has_indexer or self.kv_only or self._indexer_reuse:
                 # Only a non-kv-only full indexer layer can launch the two independent branches. Shared
@@ -967,6 +1015,11 @@ class ttMLA:
         if self._use_a2amm:
             self._a2amm_q_stem_args = self._build_a2amm_args("q_stem", mesh_device)
             self._a2amm_wkv_b2_args = self._build_a2amm_args("wkv_b2", mesh_device)
+            if self._dispatch_next_layer or self._dispatch_own_layer:
+                # The Q stem's beside the KV stem (_stems_beside_attention): on the attention sub-device's cores.
+                self._a2amm_q_stem_beside_args = self._build_a2amm_args(
+                    "q_stem", mesh_device, core_grid=self._attention_cores
+                )
 
     def release_sparse_mla_overlap_manager(self) -> None:
         """Forward shared sparse-MLA overlap teardown to the model-wide TT_CCL owner."""
@@ -994,24 +1047,6 @@ class ttMLA:
             # SP shards concatenate on the sequence dim; only one TP replica is read back.
             host = ttnn.to_torch(storage, mesh_composer=get_sp_mesh_composer(mesh_device, sp_axis, concat_dim=2))
         return kvpe_cache.unpack_host(host)
-
-    def get_weight_shapes(self) -> dict[str, tuple]:
-        shapes = {
-            "kv_a_proj_with_mqa.weight": tuple(self.kv_a_proj_with_mqa_weight.shape),
-            "kv_a_layernorm.weight": tuple(self.kv_a_layernorm_weight.shape),
-        }
-        if not self.kv_only:
-            shapes.update(
-                {
-                    "q_a_proj.weight": tuple(self.q_a_proj_weight.shape),
-                    "q_a_layernorm.weight": tuple(self.q_a_layernorm_weight.shape),
-                    "q_b_proj.weight": tuple(self.q_b_proj_weight.shape),
-                    "wkv_b1_weight": tuple(self.wkv_b1_weight.shape),
-                    "wkv_b2_weight": tuple(self.wkv_b2_weight.shape),
-                    "o_proj.weight": tuple(self.o_proj_weight.shape),
-                }
-            )
-        return shapes
 
     # Default output dtypes per weight, used when no tuned config exists for the seq_len_local
     MM_DEFAULT_DTYPES = {
@@ -1245,6 +1280,7 @@ class ttMLA:
         row_major_output: bool = False,
         compute_kernel_config: Optional[ttnn.DeviceComputeKernelConfig] = None,
         memory_config: Optional[ttnn.MemoryConfig] = None,
+        sub_core_grids: Optional[ttnn.CoreRangeSet] = None,
     ) -> ttnn.Tensor:
         """Chunked rotated RoPE via the indexed op. rope_tensors carry the whole-cache,
         block-cyclic-sharded cos/sin (or NoPE's one-slab identity tables, read at start 0); the op
@@ -1266,6 +1302,7 @@ class ttMLA:
             row_major_output=row_major_output,
             compute_kernel_config=compute_kernel_config,
             memory_config=memory_config,
+            sub_core_grids=sub_core_grids,
         )
 
     def _apply_rope_none(
@@ -1274,6 +1311,7 @@ class ttMLA:
         rope_tensors: dict,
         kv_actual_isl: Optional[int] = None,
         metadata: Optional[ttnn.Tensor] = None,
+        sub_core_grids: Optional[ttnn.CoreRangeSet] = None,
     ) -> ttnn.Tensor:
         """NoPE (Kimi-K3): identity -- position comes from the KDA layers, so the 64 'rope' columns are
         a non-positional key channel. Signature must track _apply_rope_padded / _apply_rope_one_shot:
@@ -1287,9 +1325,11 @@ class ttMLA:
         rope_tensors: dict,
         kv_actual_isl: Optional[int] = None,
         metadata: Optional[ttnn.Tensor] = None,
+        sub_core_grids: Optional[ttnn.CoreRangeSet] = None,
     ) -> ttnn.Tensor:
         """Single-shot RoPE: natural-order rope_tensors + rotary_embedding_llama. (metadata unused --
         single-shot has no chunked rotation; accepted so callers can pass it uniformly.)"""
+        assert sub_core_grids is None, "single-shot RoPE runs on every core"
         return ttnn.experimental.rotary_embedding_llama(
             t,
             rope_tensors["cos_matrix"],
@@ -1445,36 +1485,42 @@ class ttMLA:
             )
         return self._q_a_norm(qr, norm_memory_config)
 
-    def _q_a_rows_for_indexer(self) -> bool:
-        """Split the q_a stem around the indexer: reduce-scatter q_a over rows, so the indexer scores its own TP
-        rank's query rows straight from the normalized local rows (no all-gather + mesh_partition before it), and
-        gather the full rows for _q_stem only after the indexer is issued, while the device runs it."""
-        return (
-            self.tp_factor > 1
-            and self._has_indexer
-            and not self._merge_qkv_a
-            and not self.kv_only
-            # Every sparse layer takes this path, so a layer fed another layer's top-k (ReuseIndexer, which never reads
-            # qr) builds qr exactly as the layer that computed them. Only an indexer that needs the full latent opts out.
-            and getattr(self._indexer, "accepts_tp_local_qr", True)
-        )
+    def _qkv_a_rows_math(self) -> ttnn.ComputeConfigDescriptor:
+        """The fused [q_a | kv_a] call's math (the op always accumulates in fp32): HiFi2, as q_a alone ran, or kv_a's tuned
+        fidelity when that is higher. kv_a feeds the KV cache, so Kimi-K3's pins HiFi3 for accuracy at depth (see
+        test_k3_accuracy_pinned_blocking)."""
+        kv = self._get_mm_kwargs("kv_a_proj_with_mqa", self.active_seq_len_local)["compute_kernel_config"]
+        descriptor = self._compute_descriptor(kv)
+        descriptor.math_fidelity = max(ttnn.MathFidelity.HiFi2, kv.math_fidelity, key=lambda m: m.value)
+        return descriptor
 
-    def _q_a_latent_tp_rows(self, hidden_states: ttnn.Tensor) -> ttnn.Tensor:
-        """q_a projection + TP reduce-scatter over rows: this TP rank's query rows, un-normalized."""
+    def _qkv_a_latent_tp_rows(self, hidden_states: ttnn.Tensor) -> tuple[ttnn.Tensor, ttnn.Tensor]:
+        """[q_a | kv_a] projection + TP reduce-scatter over rows (_qkv_a_rows), as one call that writes the two parts
+        apart: this TP rank's q_a and kv_a rows, un-normalized. The indexer scores its own TP rank's query rows
+        straight from the normalized local rows (no all-gather + mesh_partition before it); the full q_a rows are
+        gathered for _q_stem only after the indexer is issued, while the device runs it. A layer fed another layer's
+        top-k (ReuseIndexer, which never reads qr) builds qr exactly as the layer that computed them."""
         rows = self.active_seq_len_local // self.tp_factor
         assert (
             self.active_seq_len_local % self.tp_factor == 0 and rows % ttnn.TILE_SIZE == 0
-        ), f"q_a row reduce-scatter needs tile-aligned TP rows: {self.active_seq_len_local} local rows over TP={self.tp_factor}"
-        return ttnn.experimental.matmul_reduce_scatter_prefill(
+        ), f"qkv_a row reduce-scatter needs tile-aligned TP rows: {self.active_seq_len_local} local rows over TP={self.tp_factor}"
+        assert (
+            hidden_states.shape[2] == self.active_seq_len_local
+        ), f"qkv_a row path needs {self.active_seq_len_local} local rows, got {hidden_states.shape[2]}"
+        q_rows, kv_rows = ttnn.experimental.matmul_reduce_scatter_prefill_split(
             hidden_states,
-            self.q_a_proj_weight,
+            self.qkv_a_proj_weight,
+            self.q_lora_rank,
             cluster_axis=self.tp_axis,
             scatter_dim=-2,
             topology=self.tp_ccl_topology,
             num_links=self.ccl_num_links,
-            # The norm reads it right away.
+            compute_kernel_config=self._qkv_a_rows_compute_config,
+            # The norm reads the q_a rows right away; the KV stem's TP gather streams the kv_a rows from DRAM.
             memory_config=l1_if_fits((rows, self.q_lora_rank), 2, self._Q_A_NORM_L1_MAX_BYTES),
+            split_memory_config=ttnn.DRAM_MEMORY_CONFIG,
         )
+        return q_rows, kv_rows
 
     def _gather_tp_rows(self, qr_local: ttnn.Tensor, seq_len_local: int) -> ttnn.Tensor:
         """All-gather the TP ranks' normalized q_a rows: the same qr _q_a_latent returns, in the persistent (borrowed)
@@ -1554,8 +1600,12 @@ class ttMLA:
 
     # Up to this many bytes of q_a rows per chip, the reduce-scatter writes them to L1 for the norm.
     _Q_A_NORM_L1_MAX_BYTES = 4 << 20
+    # Up to this many bytes of o_proj input (heads concatenated) per chip, it sits in L1 (sized as bf16).
+    _O_PROJ_INPUT_L1_MAX_BYTES = 8 << 20
     # Largest sparse_sdpa output (per chip) written to L1 (K3.1 warm: 15 MiB).
     _SDPA_OUT_L1_MAX_BYTES = 16 << 20
+    # Largest sequence-sharded q (per chip) RoPE writes to L1 for sparse_sdpa (K3.1's 160-row case: 16.9 MiB).
+    _Q_L1_MAX_BYTES = 18 << 20
 
     def _q_a_norm_rows(self, qr: ttnn.Tensor) -> ttnn.Tensor:
         """_q_a_norm of this TP rank's q_a rows, into DRAM (the TP gather streams from DRAM). The interleaved program
@@ -1570,11 +1620,20 @@ class ttMLA:
             compute_kernel_config=self.default_compute_kernel_config,
         )
 
-    def _block_norm_config(self, shape) -> "ttnn.LayerNormShardedMultiCoreProgramConfig | None":
+    def _block_norm_config(self, shape, cores=None) -> "ttnn.LayerNormShardedMultiCoreProgramConfig | None":
+        """cores: the cores to keep the program on, every worker core by default. The program's blocks start at the
+        grid's origin, so None (no block config) unless cores are one rectangle there."""
+        if cores is None:
+            grid = self.mesh_device.compute_with_storage_grid_size()
+        else:
+            ranges = cores.ranges()
+            if len(ranges) != 1 or (ranges[0].start.x, ranges[0].start.y) != (0, 0):
+                return None
+            grid = ttnn.CoreCoord(ranges[0].end.x + 1, ranges[0].end.y + 1)
         cache = self.__dict__.setdefault("_block_norm_config_cache", {})
-        key = tuple(shape)
+        key = (tuple(shape), grid.x, grid.y)
         if key not in cache:
-            cache[key] = block_norm_program_config(shape, self.mesh_device.compute_with_storage_grid_size())
+            cache[key] = block_norm_program_config(shape, grid)
         return cache[key]
 
     def _q_a_norm(self, qr: ttnn.Tensor, norm_memory_config: ttnn.MemoryConfig) -> ttnn.Tensor:
@@ -1637,10 +1696,14 @@ class ttMLA:
         seq_len_local: int,
         metadata: Optional[ttnn.Tensor] = None,
         qr_borrowed: bool = False,
+        before_all_to_all: Optional[Callable[[], dict]] = None,
+        before_rope: Optional[Callable[[], ttnn.CoreRangeSet]] = None,
     ) -> ttnn.Tensor:
         """Absorbed-Q stem from the q_a latent: q_b_proj → heads → split → wkv_b1(nope) → RoPE(rope)
         → query assembly. Consumes qr (the indexer, if any, has already read it by this point) unless it is borrowed:
-        the persistent q_a gather buffer, which must stay allocated."""
+        the persistent q_a gather buffer, which must stay allocated. Beside the KV stem (_stems_beside_attention, early
+        Q reshard with all_to_all_matmul only): before_all_to_all returns the all_to_all_matmul's arguments, and
+        before_rope the cores the RoPE runs on."""
         num_heads_local = self.num_heads // self.tp_factor
         if self._llama4_beta is not None:
             # Mistral's per-position query temperature, applied to the normed q_a latent rather than to
@@ -1653,6 +1716,7 @@ class ttMLA:
             if not qr_borrowed:
                 ttnn.deallocate(qr)
             qr, qr_borrowed = scaled, False
+        q_slot = self._reserve_attention_l1(seq_len_local) if self._early_q_reshard else None
         tt_q = ttnn.linear(
             qr,
             self.q_b_proj_weight,
@@ -1662,7 +1726,17 @@ class ttMLA:
             ttnn.deallocate(qr)
 
         if self._early_q_reshard:
-            return self._q_stem_seq_sharded(tt_q, rope_tensors, kv_actual_isl, seq_len_local, metadata)
+            return self._q_stem_seq_sharded(
+                tt_q,
+                rope_tensors,
+                kv_actual_isl,
+                seq_len_local,
+                metadata,
+                q_slot,
+                before_all_to_all=before_all_to_all,
+                before_rope=before_rope,
+            )
+        assert before_all_to_all is None and before_rope is None, "the Q stem runs beside only with the early reshard"
 
         # The Q stem uses interleaved head creation. Write the two channel regions directly.
         tt_q_nope, tt_q_rope = ttnn.experimental.nlp_create_q_heads_split(
@@ -1693,21 +1767,75 @@ class ttMLA:
         ttnn.deallocate(tt_q_rope)
         return tt_q
 
+    def _attention_l1_shapes(self, seq_len_local: int):
+        """Per-chip shapes of the sequence-sharded q and of sparse_sdpa's output, each None when it goes to DRAM.
+        q in L1: sparse_sdpa reads it one (head, token) row at a time, and from DRAM those reads stall its start (up
+        to K3.1's 160-row case, measured; above _Q_L1_MAX_BYTES it stays in DRAM). The output goes to L1 when it fits
+        (_SDPA_OUT_L1_MAX_BYTES)."""
+        rows = seq_len_local // self.tp_factor
+        q_shape = [1, self.num_heads, rows, self.kv_lora_rank + self.qk_rope_head_dim]
+        out_shape = [1, self.num_heads, rows, self.kv_lora_rank]
+        return (
+            q_shape if math.prod(q_shape) * 2 <= self._Q_L1_MAX_BYTES else None,
+            out_shape if math.prod(out_shape) * 2 <= self._SDPA_OUT_L1_MAX_BYTES else None,
+        )
+
+    def _reserve_attention_l1(self, seq_len_local: int) -> Optional[ttnn.Tensor]:
+        """Reserve the L1 of q and sparse_sdpa's output before the q stem; returns q's slot.
+
+        L1 is allocated top down. Built in place, q lands below the live RoPE prefix it is made from, and the output
+        below that once the prefix is freed: sparse_sdpa's circular buffers, which only use L1 below the lowest tensor,
+        lose the stem's whole working set. Reserved first, q and the output sit at the top; RoPE and sparse_sdpa take
+        their slots back when these are freed right before each runs. The output's slot is kept in
+        self._sdpa_out_slot until _sparse_mla (a forward that raised before then leaves it to the next forward)."""
+        self._release_sdpa_out_slot()
+        q_shape, out_shape = self._attention_l1_shapes(seq_len_local)
+
+        def slot(shape):
+            if shape is None:
+                return None
+            return ttnn.allocate_tensor_on_device(
+                ttnn.Shape(shape), ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT, self.mesh_device, ttnn.L1_MEMORY_CONFIG
+            )
+
+        q_slot = slot(q_shape)
+        self._sdpa_out_slot = slot(out_shape)
+        return q_slot
+
+    def _release_sdpa_out_slot(self):
+        if self._sdpa_out_slot is not None:
+            ttnn.deallocate(self._sdpa_out_slot)
+            self._sdpa_out_slot = None
+
     @property
     def _early_q_reshard(self) -> bool:
         """Resharding sparse layers move q to sequence sharding before the wkv_b1 absorption, while it is
         qk_nope + qk_rope wide instead of 576; RoPE writes it row-major for sparse_sdpa. Needs wkv_b1 replicated."""
         return ttMLA.replicates_wkv_b1(self.config, self.tp_factor, self._has_indexer)
 
-    def _q_stem_seq_sharded(self, tt_q, rope_tensors, kv_actual_isl, seq_len_local, metadata):
+    def _q_stem_seq_sharded(
+        self,
+        tt_q,
+        rope_tensors,
+        kv_actual_isl,
+        seq_len_local,
+        metadata,
+        q_slot,
+        before_all_to_all=None,
+        before_rope=None,
+    ):
         """_q_stem after q_b_proj, for _early_q_reshard: one all-to-all heads -> sequence on the projected rows, the
         head split over all heads, wkv_b1 over all heads on this chip's 1/tp of the rows, then RoPE with the
         prefix, row-major (into L1 when it fits). Returns [1, H, S/(sp*tp), 576]. The all-to-all, head split and
         wkv_b1 are one all_to_all_matmul call on layers that use it (uses_all_to_all_matmul)."""
         if self._use_a2amm:
-            prefix, rope_seq = ttnn.experimental.all_to_all_matmul(tt_q, self.wkv_b1_weight, **self._a2amm_q_stem_args)
-            ttnn.deallocate(tt_q)
+            args = self._a2amm_q_stem_args if before_all_to_all is None else before_all_to_all()
+            prefix, rope_seq = ttnn.experimental.all_to_all_matmul(tt_q, self.wkv_b1_weight, **args)
+            self._free_after_join(tt_q)
         else:
+            assert (
+                before_all_to_all is None and before_rope is None
+            ), "the Q stem runs beside only with all_to_all_matmul"
             # [1, 1, S/sp, H/tp*qk] -> [1, 1, S/(sp*tp), H*qk]: each TP rank's head columns are contiguous, so the
             # concatenation is in global head order.
             q_seq = ttnn.experimental.all_to_all_async_generic(
@@ -1740,21 +1868,46 @@ class ttMLA:
             )
         else:
             rope_kwargs = dict(rope_tensors=rope_tensors, kv_actual_isl=kv_actual_isl, metadata=metadata)
-        # q in L1: sparse_sdpa reads it one (head, token) row at a time, and from DRAM those reads stall its start.
-        # Up to K3.1's 160-row case (16.9 MiB, measured); q above 18 MiB stays in DRAM.
-        q_bytes = rope_seq.shape[1] * rope_seq.shape[2] * (prefix.shape[-1] + rope_seq.shape[-1]) * 2
-        q_memory_config = ttnn.L1_MEMORY_CONFIG if q_bytes <= 18 << 20 else ttnn.DRAM_MEMORY_CONFIG
+        q_shape, _ = self._attention_l1_shapes(seq_len_local)
+        assert q_shape is None or q_shape == [
+            1,
+            rope_seq.shape[1],
+            rope_seq.shape[2],
+            prefix.shape[-1] + rope_seq.shape[-1],
+        ]
+        q_memory_config = ttnn.L1_MEMORY_CONFIG if q_shape is not None else ttnn.DRAM_MEMORY_CONFIG
+        # Before q's slot is freed, so the KV stem's tensors cannot take it.
+        rope_sub_core_grids = before_rope() if before_rope is not None else None
+        if q_slot is not None:
+            ttnn.deallocate(q_slot)  # RoPE writes q into it (see _reserve_attention_l1)
         tt_q = self._apply_rope_padded(
             rope_seq,
             concat_prefix=prefix,
             seq_subshard_axis=self.tp_axis,
             row_major_output=True,
             memory_config=q_memory_config,
+            sub_core_grids=rope_sub_core_grids,
             **rope_kwargs,
         )
-        ttnn.deallocate(prefix)
-        ttnn.deallocate(rope_seq)
+        self._free_after_join(prefix, rope_seq)
         return tt_q
+
+    def _free_after_join(self, *tensors: ttnn.Tensor) -> None:
+        """Frees tensors a program just enqueued still reads. While the beside manager is loaded the other
+        sub-device's programs run at the same time and could be given their memory, so the frees wait for the join
+        before attention (_beside_prefetch) or, in an indexer layer, the switch to the top-k's manager
+        (_sub_device_manager)."""
+        if self._beside_manager is None:
+            for tensor in tensors:
+                ttnn.deallocate(tensor)
+        else:
+            self._beside_frees.extend(tensors)
+
+    def _free_beside_frees(self) -> None:
+        """Frees the tensors _free_after_join deferred."""
+        frees, self._beside_frees = self._beside_frees, []
+        for tensor in frees:
+            ttnn.deallocate(tensor)
 
     def _llama4_scale(self, kv_actual_isl: Optional[int], seq_len_local: int, metadata) -> ttnn.Tensor:
         """Per-position query temperature for this chunk, shaped like tt_q, SP-sharded.
@@ -1877,14 +2030,32 @@ class ttMLA:
         kvpe_cache: MlaKvCache,
         metadata: Optional[ttnn.Tensor] = None,
         kv_a: Optional[tuple[ttnn.Tensor, ttnn.Tensor]] = None,
+        kv_a_rows: Optional[ttnn.Tensor] = None,
+        kv_gathered: Optional[ttnn.Tensor] = None,
+        beside_attention: bool = False,
     ) -> tuple[ttnn.Tensor | tuple[ttnn.Tensor, ...], Optional[ttnn.Tensor], dict | None]:
-        """Shared KV stem. kv_a is the already-reduced (kv_nope, kv_rope) from _qkv_a_latent, if merged.
+        """Shared KV stem. kv_a is the already-reduced (kv_nope, kv_rope) from _qkv_a_latent, if merged; kv_a_rows is
+        this TP rank's kv_a rows from _qkv_a_latent_tp_rows (_qkv_a_rows), gathered here unless kv_gathered is their
+        _gather_kv_rows. beside_attention: from kv_gathered, on the dispatch sub-device of the loaded manager (see
+        _stems_beside_attention).
 
         Returns packed cache values, or separate fields for fused sparse BF16/scaled-FP8
         cache writes. Sparse attention consumes the written cache; dense attention consumes packed values.
         """
-        tt_kv = self._kv_a_proj(hidden_states, seq_len_local) if kv_a is None else None
-        kv_mem = ttnn.L1_MEMORY_CONFIG if self._has_indexer and not return_kv_intermediates else ttnn.DRAM_MEMORY_CONFIG
+        tt_kv = kv_a_rows
+        if kv_a is None and kv_a_rows is None and kv_gathered is None:
+            tt_kv = self._kv_a_proj(hidden_states, seq_len_local)
+        kv_cores = self._dispatch_cores if beside_attention else None
+        # Beside attention in DRAM: an L1 buffer is placed on every core, and one made while the all-to-all runs on the
+        # attention cores is checked against no circular buffer of that program (only a program's enqueue checks).
+        kv_mem = (
+            ttnn.L1_MEMORY_CONFIG
+            if self._has_indexer and not return_kv_intermediates and kv_cores is None
+            else ttnn.DRAM_MEMORY_CONFIG
+        )
+        assert kv_cores is None or (
+            kv_gathered is not None and not return_kv_intermediates
+        ), "the KV stem runs beside attention only from gathered kv_a rows"
         if kv_a is not None:
             tt_kv_nope, tt_kv_rope = kv_a
             kv_intermediates = (
@@ -1892,24 +2063,15 @@ class ttMLA:
             )
         # All reduce (skip for single-device TP)
         elif self.tp_factor > 1:
-            assert seq_len_local == self.active_seq_len_local, (
-                f"KV stem gather was preallocated for {self.active_seq_len_local} local tokens, " f"got {seq_len_local}"
-            )
-            tt_kv = ttnn.experimental.high_bw_all_gather(
-                tt_kv,
-                dim=1,
-                output_tensor=self._kv_stem_gather_output,
-                cluster_axis=self.tp_axis,
-                num_links=self.ccl_num_links,
-                **self._tp_gather_semaphores,
-            )
-            # Reduce the TP partials directly into the two consumer tensors.
+            tt_kv = kv_gathered if kv_gathered is not None else self._gather_kv_rows(tt_kv, seq_len_local)
+            # Reduce the TP partials (or copy the gathered rows) directly into the two consumer tensors.
             tt_kv_nope, tt_kv_rope = ttnn.experimental.fast_reduce_nc_split(
                 tt_kv,
                 dim=1,
                 split_output_width=self.kv_lora_rank,
                 memory_config=kv_mem,
                 compute_kernel_config=self.hifi4_fp32_compute_kernel_config,
+                sub_core_grids=kv_cores,
             )
             # tt_kv aliases model-owned gather scratch; keep that buffer alive.
             kv_intermediates = (
@@ -1924,17 +2086,21 @@ class ttMLA:
             )
             ttnn.deallocate(tt_kv)
 
+        norm_config = self._block_norm_config(tt_kv_nope.shape, kv_cores)
+        assert kv_cores is None or norm_config is not None, "the KV norm's blocks must fit the dispatch cores"
         tt_kv_nope = ttnn.rms_norm(
             tt_kv_nope,
             weight=self.kv_a_layernorm_weight,
             epsilon=self.config.rms_norm_eps,
-            # per_token_cast_to_fp8 (scaled-FP8 cache) reads L1 too
+            # the scaled-FP8 cache write quantizes it straight from L1
             memory_config=l1_if_fits(tt_kv_nope.shape, 2, 4 << 20) if kv_mem == ttnn.L1_MEMORY_CONFIG else kv_mem,
-            program_config=self._block_norm_config(tt_kv_nope.shape),
+            program_config=norm_config,
             compute_kernel_config=self.default_compute_kernel_config,
         )
 
-        tt_kv_rope = self._apply_rope(tt_kv_rope, rope_tensors, kv_actual_isl, metadata=metadata)
+        tt_kv_rope = self._apply_rope(
+            tt_kv_rope, rope_tensors, kv_actual_isl, metadata=metadata, sub_core_grids=kv_cores
+        )
 
         if return_kv_intermediates:
             # post-RMSNorm latent ([.., 512]) and post-RoPE k_pe ([.., 64]); clone before concat.
@@ -1942,15 +2108,10 @@ class ttMLA:
             kv_intermediates["tt_kv_rope"] = ttnn.clone(tt_kv_rope)
 
         if self._has_indexer and not return_kv_intermediates:
-            # Keep separate fields alive until the cache writer packs them directly into storage.
-            if kvpe_cache.format == MlaKvCacheFormat.BF16_RM:
+            # Keep separate fields alive until the cache writer packs them directly into storage; for a
+            # scaled-FP8 cache the writer also quantizes the latent.
+            if kvpe_cache.format in (MlaKvCacheFormat.BF16_RM, MlaKvCacheFormat.SCALED_FP8):
                 return (tt_kv_nope, tt_kv_rope), None, None
-            if kvpe_cache.format == MlaKvCacheFormat.SCALED_FP8:
-                fields = kvpe_cache.prepare_scaled_fp8_inputs(tt_kv_nope, tt_kv_rope, keep_rope_tiled=True)
-                ttnn.deallocate(tt_kv_nope)
-                if fields[2] is not tt_kv_rope:
-                    ttnn.deallocate(tt_kv_rope)
-                return fields, None, None
         tt_kvpe = kvpe_cache.pack(tt_kv_nope, tt_kv_rope, intermediates=kv_intermediates)
         ttnn.deallocate(tt_kv_rope)
         if self._has_indexer:
@@ -1959,6 +2120,23 @@ class ttMLA:
             tt_kv_nope = None
 
         return tt_kvpe, tt_kv_nope, kv_intermediates
+
+    def _gather_kv_rows(self, tt_kv: ttnn.Tensor, seq_len_local: int) -> ttnn.Tensor:
+        """The KV stem's all-gather over TP (into model-owned scratch): the TP ranks' kv_a rows (gathered on the row
+        dim, the stem's sum is over one slab) or their kv_a partials. Consumes tt_kv."""
+        assert seq_len_local == self.active_seq_len_local, (
+            f"KV stem gather was preallocated for {self.active_seq_len_local} local tokens, " f"got {seq_len_local}"
+        )
+        gathered = ttnn.experimental.high_bw_all_gather(
+            tt_kv,
+            dim=2 if self._qkv_a_rows else 1,
+            output_tensor=self._kv_stem_gather_output,
+            cluster_axis=self.tp_axis,
+            num_links=self.ccl_num_links,
+            **self._tp_gather_semaphores,
+        )
+        ttnn.deallocate(tt_kv)
+        return gathered
 
     def _apply_wkv_b2(self, t: ttnn.Tensor, seq_len_local: int) -> ttnn.Tensor:
         return ttnn.linear(
@@ -1975,14 +2153,14 @@ class ttMLA:
         descriptor.math_approx_mode = kernel_config.math_approx_mode
         return descriptor
 
-    def _build_a2amm_args(self, site: str, mesh_device) -> dict:
+    def _build_a2amm_args(self, site: str, mesh_device, core_grid: Optional[ttnn.CoreRangeSet] = None) -> dict:
         """The all_to_all_matmul arguments of a call site, built once with the layer for its chunk
         (active_seq_len_local rows per chip; the layer's other preallocated buffers fix it too): output placement, dtype
         and math follow the chain's matmul. The resources (the op's global semaphores, kept for the model's life and
         shared by every layer through TT_CCL) are made here from an input of the call's shape, as
         preallocate_fused_rmsnorm_resources does: made at construction they sit at the top of L1, while made on a first
         call mid-forward they land in whatever gap the live tensors leave, and a later program's circular buffers clash
-        with them."""
+        with them. core_grid: the cores its calls run on (every worker core by default)."""
         rows = self.active_seq_len_local
         if site == "q_stem":
             # q_b_proj's output; the untuned early-Q wkv_b1 carries no compute config (LoFi): the op takes HiFi2.
@@ -1995,7 +2173,11 @@ class ttMLA:
             # sparse_sdpa's output, [1, H, rows / tp, kv_lora_rank] row-major
             shape, layout = [1, self.num_heads, rows // self.tp_factor, self.kv_lora_rank], ttnn.ROW_MAJOR_LAYOUT
             weight, mm = self.wkv_b2_weight, self._get_mm_kwargs("wkv_b2", rows)
-            op_args, call_only = dict(in_dim=2, out_dim=1), {}
+            op_args = dict(in_dim=2, out_dim=1)
+            # o_proj's input straight away, (1, 1, rows, H/tp * v_head_dim): placed as _o_proj_epilogue places it
+            v_out_shape = (rows, self.num_heads // self.tp_factor * self.v_head_dim)
+            mm = {**mm, "memory_config": l1_if_fits(v_out_shape, 2, self._O_PROJ_INPUT_L1_MAX_BYTES)}
+            call_only = dict(concat_heads=True)
         op_args.update(
             cluster_axis=self.tp_axis,
             topology=self._a2amm_topology,
@@ -2009,7 +2191,11 @@ class ttMLA:
             shape, dtype=ttnn.bfloat16, layout=layout, device=mesh_device, memory_config=ttnn.DRAM_MEMORY_CONFIG
         )
         resources = self.tt_ccl.get_all_to_all_matmul_resources(
-            (site, tuple(shape), tuple(weight.shape)), x, weight, **op_args
+            (site, tuple(shape), tuple(weight.shape), None if core_grid is None else str(core_grid)),
+            x,
+            weight,
+            core_grid=core_grid,
+            **op_args,
         )
         ttnn.deallocate(x)
         return {**op_args, **call_only, "resources": resources}
@@ -2041,6 +2227,7 @@ class ttMLA:
         actual_end: Optional[int] = None,
         metadata: Optional[ttnn.Tensor] = None,
         tp_axis: Optional[int] = None,
+        sub_core_grids: Optional[ttnn.CoreRangeSet] = None,
     ) -> None:
         """``actual_end`` (end of this chunk's real tokens) clamps the write to them, so a chunk padding
         past the cache end needs only its real tokens to fit. Omitted, the whole padded slab is written."""
@@ -2050,12 +2237,9 @@ class ttMLA:
         # the combination is supported. The op still validates that the tensor is present.
         # Metadata (trace-safe) path: slot_idx (metadata[0]) + kv_actual_global (metadata[1]) read
         # on-device, each its own 1-element tensor. Scalar path passes host slot/kv_actual_global.
-        rope = scales = None
+        rope = None
         if isinstance(values, tuple):
-            if cache.format == MlaKvCacheFormat.SCALED_FP8:
-                values, scales, rope = values
-            else:
-                values, rope = values
+            values, rope = values
         if metadata is not None:
             ttnn.experimental.deepseek_prefill.update_padded_kv_cache(
                 cache.storage,
@@ -2068,7 +2252,7 @@ class ttMLA:
                 valid_global=metadata[2],  # actual_end tensor
                 tp_axis=tp_axis,
                 rope=rope,
-                scales=scales,
+                sub_core_grids=sub_core_grids,
             )
         else:
             ttnn.experimental.deepseek_prefill.update_padded_kv_cache(
@@ -2082,7 +2266,7 @@ class ttMLA:
                 valid_global=actual_end,
                 tp_axis=tp_axis,
                 rope=rope,
-                scales=scales,
+                sub_core_grids=sub_core_grids,
             )
 
     def _setup_output_gate(self, mesh_device) -> None:
@@ -2195,7 +2379,8 @@ class ttMLA:
     def _o_proj_epilogue(
         self, attn_out: ttnn.Tensor, seq_len_local: int, hidden_states: Optional[ttnn.Tensor] = None
     ) -> ttnn.Tensor:
-        """Shared nlp_concat_heads -> (K3 gate) -> o_proj -> TP reduce-scatter epilogue.
+        """Shared nlp_concat_heads -> (K3 gate) -> o_proj -> TP reduce-scatter epilogue. attn_out comes either per
+        head or, from the converse all_to_all_matmul, with the heads already concatenated (no nlp_concat_heads).
 
         The gate multiply sits after nlp_concat_heads so g needs no head split, and cannot move before
         wkv_b2: it acts in v_head_dim space, and g*(attn @ W_b2) != (g*attn) @ W_b2.
@@ -2204,8 +2389,16 @@ class ttMLA:
         # sized as bf16, an upper bound). Only for an o_proj with a fixed program: an auto-configured matmul runs an
         # L1 input on far fewer cores.
         o_proj_tuned = self.tp_factor > 1 or self._resolve_mm_cfg("o_proj", seq_len_local) is not None
-        v_out_mem = l1_if_fits(attn_out.shape, 2, 8 << 20) if o_proj_tuned else ttnn.DRAM_MEMORY_CONFIG
-        v_out = ttnn.experimental.nlp_concat_heads(attn_out, memory_config=v_out_mem)
+        v_out_mem = (
+            l1_if_fits(attn_out.shape, 2, self._O_PROJ_INPUT_L1_MAX_BYTES) if o_proj_tuned else ttnn.DRAM_MEMORY_CONFIG
+        )
+        if self._use_a2amm:
+            assert (
+                attn_out.shape[1] == 1
+            ), f"the converse all_to_all_matmul concatenates the heads, got {attn_out.shape}"
+            v_out = attn_out  # already concatenated, in v_out_mem (_build_a2amm_args places it so)
+        else:
+            v_out = ttnn.experimental.nlp_concat_heads(attn_out, memory_config=v_out_mem)
         if self._use_gate:
             assert hidden_states is not None, "gated MLA needs hidden_states to compute g_proj"
             g = self._output_gate(hidden_states, seq_len_local)
@@ -2250,7 +2443,11 @@ class ttMLA:
         force_kv_only: bool = False,
         next_step: "PresendStep | str | None" = SAME_CHUNK_NEXT_LAYER,
         new_indices: Optional[bool] = None,
+        attention: Optional[Callable] = None,
     ) -> "ttnn.Tensor | tuple[ttnn.Tensor, Optional[dict]]":
+        # attention: an attention core to run instead of the one bound at construction (self._attention), with the
+        # same keyword arguments: a model variant's own mode of this layer (GLM-5.4's loop pass 2,
+        # TtGlm54LoopMLA.pass2_attention). None: the bound core.
         # next_step: the attention step after this one, whose prefix rows this step sends beside its attention when
         # that step is a dispatched (shared) one. SAME_CHUNK_NEXT_LAYER (one chunk per forward): the next layer's step
         # on this chunk. A packed forward passes its next step (PresendStep), or None for no pre-send.
@@ -2272,6 +2469,7 @@ class ttMLA:
         )
         if kvpe_cache.geometry != self.kv_cache_geometry:
             raise ValueError(f"MLA configured for KV geometry {self.kv_cache_geometry}, got {kvpe_cache.geometry}")
+        self._release_sdpa_out_slot()  # left by a forward that raised before sparse_sdpa
 
         if self.kv_only or force_kv_only:
             return self._forward_kv_only(
@@ -2309,11 +2507,11 @@ class ttMLA:
         q_norm_mem_config = self._get_act_mem_config("q_b_proj", seq_len_local)
         # Compute the q_a latent once and share it: the DSA indexer reads it (or, on the row path, its TP rank's
         # rows) for its queries, then _q_stem consumes it for q_b_proj — so the sparse path does not recompute it.
-        qr_rows = qr_local = None
+        qr_rows = qr_local = kv_a_rows = None
         if self._merge_qkv_a:
             qr, kv_a = self._qkv_a_latent(hidden_states, seq_len_local, q_norm_mem_config)
-        elif self._q_a_rows_for_indexer():
-            qr_rows, kv_a = self._q_a_latent_tp_rows(hidden_states), None
+        elif self._qkv_a_rows:
+            (qr_rows, kv_a_rows), kv_a = self._qkv_a_latent_tp_rows(hidden_states), None
             qr = None  # gathered after the indexer
         else:
             qr, kv_a = self._q_a_latent(hidden_states, seq_len_local, q_norm_mem_config), None
@@ -2357,6 +2555,9 @@ class ttMLA:
                 index_kv_cache=index_kv_cache,
                 actual_end=actual_end,
                 metadata=metadata,
+                # Beside the gather two-level top-k costs more than single-level: only from the cutoff, where the
+                # gather stops.
+                two_level_from=self._full_layers_from,
                 **indexer_qr_kwargs,
             )
             indices = None
@@ -2378,42 +2579,121 @@ class ttMLA:
         if qr_local is not None:
             qr = self._gather_tp_rows(qr_local, seq_len_local)
             ttnn.deallocate(qr_local)
-        tt_q = self._q_stem(
-            qr, rope_tensors, kv_actual_isl, seq_len_local, metadata=metadata, qr_borrowed=self._is_q_gather_buffer(qr)
-        )
-        tt_kvpe, tt_kv_nope, kv_intermediates = self._kv_stem(
-            hidden_states,
-            rope_tensors,
-            kv_actual_isl,
-            seq_len_local,
-            return_kv_intermediates,
-            kvpe_cache,
-            metadata=metadata,
-            kv_a=kv_a,
-        )
-
-        attention_kwargs = dict(
-            tt_q=tt_q,
-            tt_kvpe=tt_kvpe,
-            tt_kv_nope=tt_kv_nope,
-            indices=indices,
-            kvpe_cache=kvpe_cache,
-            cache_layer_idx=cache_layer_idx,
-            cache_user_id=cache_user_id,
-            seq_len_local=seq_len_local,
-            kv_actual_isl=kv_actual_isl,
-            actual_end=actual_end,
-            metadata=metadata,
+        beside = self._stems_beside_attention(
             injected=indexer_indices is not None,
+            own_attention=attention is None,
+            metadata=metadata,
+            overlapped=selection_state is not None,
+            return_kv_intermediates=return_kv_intermediates,
             next_step=next_step,
+            seq_len_local=seq_len_local,
         )
-        if selection_state is not None:
-            attn_out, indices = self._sparse_chunked_attn_overlapped(
-                selection_state=selection_state,
-                **attention_kwargs,
+        # Planned before the manager load: a plan missing from the cache is built on every worker core. (An indexer
+        # layer has no indices yet, and its attention reads the KV gather, not dispatched rows.)
+        dispatch = (
+            self._plan_dispatch(
+                indices=indices,
+                kvpe_cache=kvpe_cache,
+                kv_actual_isl=kv_actual_isl,
+                cache_layer_idx=cache_layer_idx,
+                cache_user_id=cache_user_id,
+                metadata=metadata,
+                next_step=next_step,
             )
-        else:
-            attn_out = self._attention(**attention_kwargs)
+            if beside and selection_state is None
+            else None
+        )
+        # (_beside_prefetch, which runs only with a pre-send, makes attention wait for this step's dispatch)
+        assert (
+            dispatch is None or dispatch.presend is not None
+        ), "a shared layer's stems run beside only with a pre-send"
+        # Before the manager load too: the gather uses the fabric, as the Q stem's all-to-all does beside it.
+        kv_gathered = self._gather_kv_rows(kv_a_rows, seq_len_local) if beside else None
+        kv_prefix = None  # (cache_batch_idx, populated_global) of the KV stem's cache write beside the Q stem
+        with contextlib.ExitStack() as beside_stack:  # (cleared after attention, or here on an error)
+
+            def kv_stem(**kwargs):
+                return self._kv_stem(
+                    hidden_states,
+                    rope_tensors,
+                    kv_actual_isl,
+                    seq_len_local,
+                    return_kv_intermediates,
+                    kvpe_cache,
+                    metadata=metadata,
+                    kv_a=kv_a,
+                    **kwargs,
+                )
+
+            def load_beside():
+                manager = beside_stack.enter_context(contextlib.ExitStack())
+                manager.callback(self._free_beside_frees)  # (after the clear, or the switch to the top-k's manager)
+                self._load_sub_device_manager(self._dispatch_prefetch_manager)
+                self._beside_loaded = manager.enter_context(contextlib.ExitStack())
+                self._beside_loaded.callback(self._clear_sub_device_manager)
+                beside_stack.callback(setattr, self, "_beside_loaded", None)
+                beside_stack.callback(setattr, self, "_beside_manager", None)
+                self._beside_manager = manager
+                return self._a2amm_q_stem_beside_args
+
+            def kv_stem_beside():
+                # The KV stem and the cache write on the dispatch sub-device, beside the all-to-all.
+                nonlocal kv_prefix
+                tt_kv_fields, _, _ = kv_stem(kv_gathered=kv_gathered, beside_attention=True)
+                kv_prefix = self._prepare_sparse_kv_prefix(
+                    tt_kvpe=tt_kv_fields,
+                    kvpe_cache=kvpe_cache,
+                    cache_user_id=cache_user_id,
+                    cache_layer_idx=cache_layer_idx,
+                    kv_actual_isl=kv_actual_isl,
+                    seq_len_local=seq_len_local,
+                    actual_end=actual_end,
+                    metadata=metadata,
+                )
+                # The RoPE launches once they are done: its L1 output, made after them, could cover their circular
+                # buffers, which only their enqueue checked.
+                self._dispatch.join_dispatch(self.indexer_indices_shape()[2])
+                return self._attention_cores
+
+            tt_q = self._q_stem(
+                qr,
+                rope_tensors,
+                kv_actual_isl,
+                seq_len_local,
+                metadata=metadata,
+                qr_borrowed=self._is_q_gather_buffer(qr),
+                before_all_to_all=load_beside if beside else None,
+                before_rope=kv_stem_beside if beside else None,
+            )
+            if beside:  # the KV is in the cache
+                tt_kvpe, tt_kv_nope, kv_intermediates = None, None, None
+            else:
+                tt_kvpe, tt_kv_nope, kv_intermediates = kv_stem(kv_a_rows=kv_a_rows)
+
+            attention_kwargs = dict(
+                tt_q=tt_q,
+                tt_kvpe=tt_kvpe,
+                tt_kv_nope=tt_kv_nope,
+                indices=indices,
+                kvpe_cache=kvpe_cache,
+                cache_layer_idx=cache_layer_idx,
+                cache_user_id=cache_user_id,
+                seq_len_local=seq_len_local,
+                kv_actual_isl=kv_actual_isl,
+                actual_end=actual_end,
+                metadata=metadata,
+                injected=indexer_indices is not None,
+                next_step=next_step,
+                dispatch=dispatch,
+            )
+            if selection_state is not None:
+                attn_out, indices = self._sparse_chunked_attn_overlapped(
+                    selection_state=selection_state,
+                    kv_prefix=kv_prefix,
+                    **attention_kwargs,
+                )
+            else:
+                attn_out = (self._attention if attention is None else attention)(**attention_kwargs)
 
         out = self._o_proj_epilogue(attn_out, seq_len_local, hidden_states=hidden_states)
         ttnn.tracy_message("`TT_SIGNPOST: MLA_END`")
@@ -2512,12 +2792,14 @@ class ttMLA:
         metadata=None,
         injected=False,
         next_step=SAME_CHUNK_NEXT_LAYER,
+        dispatch=None,
         **_,
     ):
         assert indices is not None, "sparse MLA forward requires indexer top-k indices"
         if injected and self._dispatch is not None:  # fed another layer's top-k: a shared layer
             return self._sparse_dispatched_attn(
                 next_step=next_step,
+                dispatch=dispatch,
                 tt_q=tt_q,
                 tt_kvpe=tt_kvpe,
                 indices=indices,
@@ -2554,6 +2836,41 @@ class ttMLA:
             seq_len_local=seq_len_local,
         )
 
+    def _plan_dispatch(
+        self, *, indices, kvpe_cache, kv_actual_isl, cache_layer_idx, cache_user_id, metadata, next_step
+    ) -> "DispatchStep":
+        """The plans of a dispatched step and of its pre-send (each built on device on a cache miss), on the host
+        before the step's KV is written: they read only the indices and the chunk start."""
+        # The plan takes this chip's query rows as they are; injected indices covering more rows would overflow the
+        # compact buffer sized from them.
+        expected_shape = self.indexer_indices_shape()
+        if tuple(indices.shape) != expected_shape:
+            raise ValueError(
+                f"dispatched attention needs this chip's top-k {expected_shape}, got {tuple(indices.shape)}"
+            )
+        plan = self._sparse_dispatch_plan(indices, kv_actual_isl, metadata)
+        # If the previous attention step sent this step's prefix beside its attention, for these same indices (the
+        # same cached plan), send only the rest into that buffer; otherwise send every needed row.
+        entry = self._dispatch.prefetched.pop(self.layer_idx, None)
+        prefetched = entry is not None and entry[0] is plan
+        parity = entry[1] if prefetched else self._dispatch_buffer_parity[self.layer_idx]
+        presend = self._presend(
+            next_step,
+            own_indices=indices,
+            own_parity=parity,
+            kvpe_cache=kvpe_cache,
+            cache_batch_idx=self._cache_batch_idx(cache_user_id, cache_layer_idx),
+            cache_layer_idx=cache_layer_idx,
+            cache_user_id=cache_user_id,
+            kv_actual_isl=kv_actual_isl,
+            metadata=metadata,
+        )
+        part = SparseKvDispatchPart.REST if prefetched else SparseKvDispatchPart.ALL
+        # Made on first use; here, not between a sub-device manager's load and clear, where it could land on the
+        # circular buffers of a program running on the other sub-device.
+        self._dispatch_buffer(parity)
+        return DispatchStep(plan=plan, parity=parity, part=part, presend=presend)
+
     def _sparse_dispatched_attn(
         self,
         *,
@@ -2568,58 +2885,49 @@ class ttMLA:
         actual_end=None,
         metadata=None,
         next_step=SAME_CHUNK_NEXT_LAYER,
+        dispatch=None,
     ):
         """Sparse attention over only the KV rows `indices` reference, sent by their owners into a compact buffer.
-        Trace-safe on the metadata path: the KV write, chunk start and dispatched slot are all read on device."""
-        cache_batch_idx, _ = self._prepare_sparse_kv_prefix(
-            tt_kvpe=tt_kvpe,
-            kvpe_cache=kvpe_cache,
-            cache_user_id=cache_user_id,
-            cache_layer_idx=cache_layer_idx,
-            kv_actual_isl=kv_actual_isl,
-            seq_len_local=seq_len_local,
-            actual_end=actual_end,
-            metadata=metadata,
-        )
-        # The plan takes this chip's query rows as they are; injected indices covering more rows would overflow the
-        # compact buffer sized from them.
-        expected_shape = self.indexer_indices_shape()
-        if tuple(indices.shape) != expected_shape:
-            raise ValueError(
-                f"dispatched attention needs this chip's top-k {expected_shape}, got {tuple(indices.shape)}"
+        Trace-safe on the metadata path: the KV write, chunk start and dispatched slot are all read on device.
+        dispatch: the step's _plan_dispatch, when made earlier (made here otherwise)."""
+        if dispatch is None:
+            dispatch = self._plan_dispatch(
+                indices=indices,
+                kvpe_cache=kvpe_cache,
+                kv_actual_isl=kv_actual_isl,
+                cache_layer_idx=cache_layer_idx,
+                cache_user_id=cache_user_id,
+                metadata=metadata,
+                next_step=next_step,
             )
-        plan = self._sparse_dispatch_plan(indices, kv_actual_isl, metadata)
+        if tt_kvpe is None:  # written beside the Q stem (_stems_beside_attention)
+            cache_batch_idx = self._cache_batch_idx(cache_user_id, cache_layer_idx)
+        else:
+            cache_batch_idx, _ = self._prepare_sparse_kv_prefix(
+                tt_kvpe=tt_kvpe,
+                kvpe_cache=kvpe_cache,
+                cache_user_id=cache_user_id,
+                cache_layer_idx=cache_layer_idx,
+                kv_actual_isl=kv_actual_isl,
+                seq_len_local=seq_len_local,
+                actual_end=actual_end,
+                metadata=metadata,
+            )
         storage = kvpe_cache.storage
-        # If the previous attention step sent this step's prefix beside its attention, for these same indices (the
-        # same cached plan), send only the rest into that buffer; otherwise send every needed row.
-        entry = self._dispatch.prefetched.pop(self.layer_idx, None)
-        prefetched = entry is not None and entry[0] is plan
-        parity = entry[1] if prefetched else self._dispatch_buffer_parity[self.layer_idx]
-        part = SparseKvDispatchPart.REST if prefetched else SparseKvDispatchPart.ALL
         compact = self._kv_send(
             storage,
-            self._dispatch_buffer(parity),
-            plan,
-            part,
+            self._dispatch_buffer(dispatch.parity),
+            dispatch.plan,
+            dispatch.part,
             self._sparse_dispatch_slot_kwargs(storage, cache_batch_idx, metadata),
         )
         return self._finish_sparse_chunked_attn(
             tt_q=tt_q,
             kvpe_dev=MlaKvCache(format=kvpe_cache.format, storage=compact, geometry=kvpe_cache.geometry),
-            indices=plan.compact_indices,
+            indices=dispatch.plan.compact_indices,
             kvpe_cache=kvpe_cache,
             seq_len_local=seq_len_local,
-            prefetch=self._presend(
-                next_step,
-                own_indices=indices,
-                own_parity=parity,
-                kvpe_cache=kvpe_cache,
-                cache_batch_idx=cache_batch_idx,
-                cache_layer_idx=cache_layer_idx,
-                cache_user_id=cache_user_id,
-                kv_actual_isl=kv_actual_isl,
-                metadata=metadata,
-            ),
+            prefetch=dispatch.presend,
             compact=True,
         )
 
@@ -2685,15 +2993,9 @@ class ttMLA:
         """The pre-send for `next_step` (see forward): a send of that step's prefix rows (rows of earlier chunks) on
         the dispatch sub-device, to run beside this step's attention, or None when that step is not a sent one.
         Records it in the planner's `prefetched`, so that step sends only the rest, into the same buffer."""
-        if (
-            next_step is None
-            or not (self._dispatch_next_layer or self._dispatch_own_layer)
-            or not self._dispatch.presend
-        ):
+        if not self._presends(next_step):
             return None
         if next_step == SAME_CHUNK_NEXT_LAYER:
-            if not self._dispatch_next_layer:
-                return None
             # Cache slots are user-major, one per layer of the stage, so the next layer's slot is this one + 1.
             if cache_batch_idx % self.layer_num != self.layer_idx - self._first_layer_idx:
                 raise ValueError(
@@ -2707,10 +3009,6 @@ class ttMLA:
             # Consecutive layers alternate buffers by layer (see _dispatch_parity).
             parity = self._dispatch_buffer_parity[self.layer_idx + 1]
         else:
-            if next_step.layer_offset == 0 and not self._dispatch_own_layer:
-                return None
-            if next_step.layer_offset == 1 and not self._dispatch_next_layer:
-                return None
             parity = self._other_dispatch_parity(own_parity)
         target_layer_idx = cache_layer_idx + next_step.layer_offset
         if target_layer_idx >= self.layer_num:
@@ -2724,6 +3022,65 @@ class ttMLA:
             storage, self._cache_batch_idx(next_step.cache_user_id, target_layer_idx), next_step.metadata
         )
         return lambda: self._kv_send(storage, output, plan, SparseKvDispatchPart.PREFIX, slot)
+
+    def _presends(self, next_step) -> bool:
+        """Whether a dispatched step followed by `next_step` pre-sends that step's prefix beside its attention."""
+        if (
+            next_step is None
+            or not (self._dispatch_next_layer or self._dispatch_own_layer)
+            or not self._dispatch.presend
+        ):
+            return False
+        if next_step == SAME_CHUNK_NEXT_LAYER:
+            return self._dispatch_next_layer
+        if next_step.layer_offset == 0:
+            return self._dispatch_own_layer
+        return next_step.layer_offset != 1 or self._dispatch_next_layer
+
+    def _stems_beside_attention(
+        self, *, injected, own_attention, metadata, overlapped, return_kv_intermediates, next_step, seq_len_local
+    ) -> bool:
+        """Whether this forward loads the pre-send's sub-device manager before the Q stem's all-to-all rather than
+        around attention: the all-to-all and the RoPE run on the attention sub-device, the KV stem, the cache write and
+        the dispatch of this step's rows on the dispatch sub-device, beside them. Enqueued: the KV gather (before the
+        load: the two never use the fabric at once), the all-to-all, the KV stem and cache write, a join, the RoPE, the
+        dispatch, a join, attention, then the next step's pre-send beside it. An indexer layer (overlapped) has no
+        dispatch before attention: the top-k/KV gather manager loads over this one right after the RoPE
+        (_sub_device_manager), which joins both sub-devices and frees the Q stem's inputs; attention then loads the
+        pre-send's manager again, if it pre-sends (_beside_prefetch).
+
+        The joins come from launch order: a program launches only once the programs before it on its sub-device have
+        finished, and launches go out in enqueue order. The dispatch launches after the RoPE, so after the all-to-all.
+        A join is a one-tile op on the dispatch sub-device (join_dispatch): a program enqueued after it launches once
+        the dispatch sub-device's earlier work is done.
+
+        Memory: a buffer freed or made while both sub-devices run is only safe once no running program of the other
+        sub-device uses that memory, and a program's enqueue checks its circular buffers only against the buffers that
+        exist then. The Q stem's frees wait for the join before attention, or the indexer layer's manager switch
+        (_free_after_join); the KV stem's outputs, made while the all-to-all runs, are in DRAM, and its frees come
+        before the first join, which every later program launches after; the RoPE's output in L1 is made after the KV
+        programs, so it launches after that join.
+        The buffers this step's and the pre-send's dispatch write are made at planning, before the load. (A join's own
+        circular buffers, on one dispatch core, are the exception: a program after it may launch while it runs.)
+
+        With a trace controller only (the capture, its warm-up runs and replays): untraced, a manager load waits for
+        the device to drain, and the host then enqueues the whole layer behind it while the device idles."""
+        return (
+            self._trace_controller is not None
+            # the chunk start read on device (untraced, the full-layer dispatch decides on the host, without this load)
+            and metadata is not None
+            # the bound attention core: one passed in (GLM-5.4's loop pass 2) takes this step's KV from the KV stem
+            and own_attention
+            # a shared layer that pre-sends, or an indexer layer with the pre-send's manager
+            and (
+                (injected and not overlapped and self._presends(next_step))
+                or (overlapped and not injected and (self._dispatch_next_layer or self._dispatch_own_layer))
+            )
+            and not return_kv_intermediates
+            and self._use_a2amm  # (so _early_q_reshard and the qkv_a row path)
+            # the KV norm's blocks fit the dispatch sub-device's cores
+            and self._block_norm_config((1, 1, seq_len_local, self.kv_lora_rank), self._dispatch_cores) is not None
+        )
 
     def _kv_send(self, storage, output, plan, part, slot):
         """Moves the rows of `plan`'s `part` into `output` (compact layout) on the planner's dispatch grid: REST (after
@@ -2739,24 +3096,58 @@ class ttMLA:
             **slot,
         )
 
-    @contextlib.contextmanager
-    def _sub_device_manager(self, manager_id):
-        """Loads a sub-device manager for the block and clears it after, even on error: clearing joins every
-        sub-device's work. Through the trace controller when there is one, so a capture records both."""
+    def _load_sub_device_manager(self, manager_id):
+        """Through the trace controller when there is one, so a capture records it."""
         if self._trace_controller is not None:
             self._trace_controller.sub_device_load(manager_id)
         else:
             self.mesh_device.load_sub_device_manager(manager_id)
+
+    def _clear_sub_device_manager(self):
+        if self._trace_controller is not None:
+            self._trace_controller.sub_device_clear()
+        else:
+            self.mesh_device.clear_loaded_sub_device_manager()
+
+    @contextlib.contextmanager
+    def _sub_device_manager(self, manager_id):
+        """Loads a sub-device manager for the block and clears it after, even on error: clearing joins every
+        sub-device's work. Loaded over the beside manager (an indexer layer's _stems_beside_attention), it switches
+        managers directly, which joins that manager's sub-devices as its clear would, and saves the empty trace
+        segment a clear right before the load would capture; the beside manager's deferred frees then run here."""
+        # (loading the same manager again would not switch, so it would join nothing)
+        assert (
+            self._beside_manager is None or manager_id != self._dispatch_prefetch_manager
+        ), "the beside manager is already loaded"
+        self._load_sub_device_manager(manager_id)
         try:
+            if self._beside_manager is not None:
+                self._close_beside_manager(switched=True)
             yield
         finally:
-            if self._trace_controller is not None:
-                self._trace_controller.sub_device_clear()
-            else:
-                self.mesh_device.clear_loaded_sub_device_manager()
+            self._clear_sub_device_manager()
+
+    def _close_beside_manager(self, *, switched=False):
+        """Clears the beside manager, or only forgets it when a load switched it out, then frees what
+        _free_after_join deferred."""
+        if switched:
+            self._beside_loaded.pop_all()  # no clear: the load replaced the manager
+        self._beside_manager.close()
+        self._beside_manager = self._beside_loaded = None
 
     def _beside_prefetch(self, prefetch, attention):
         """Runs attention on sub-device 0 while prefetch sends on sub-device 1; clearing the manager joins both."""
+        if self._beside_manager is not None:
+            # Loaded since the Q stem (_stems_beside_attention). Attention launches once this step's dispatch has
+            # filled the buffer it reads (join_dispatch); the pre-send's own launch (~20 us) would delay it as the join.
+            # Attention also launches after the Q stem's programs, and every later program after it, so the Q stem's
+            # inputs can be freed here.
+            self._dispatch.join_dispatch(self.indexer_indices_shape()[2])
+            self._free_beside_frees()
+            out = attention()
+            prefetch()
+            self._close_beside_manager()
+            return out
         with self._sub_device_manager(self._dispatch_prefetch_manager):
             # The dispatch after attention: its pre-send's enqueue (per-chip programs) would delay attention, and it
             # contends less with SDPA's start.
@@ -2789,6 +3180,7 @@ class ttMLA:
             # Same metadata the dense twin passes. Without it a captured replay writes EVERY chunk at the
             # captured kv_actual_isl (None -> 0), stacking all chunks on top of chunk 0's KV region.
             metadata=metadata,
+            sub_core_grids=self._dispatch_cores if self._beside_manager is not None else None,
         )
         for value in tt_kvpe if isinstance(tt_kvpe, tuple) else (tt_kvpe,):
             ttnn.deallocate(value)
@@ -2818,7 +3210,8 @@ class ttMLA:
         compact=False,
         prefetch=None,
     ):
-        """Consume joined/finalized branch outputs on the restored default full-grid manager."""
+        """Consume joined/finalized branch outputs: attention, then the epilogue's ops once any sub-device manager
+        is cleared."""
         # Sparse attention runs over latent V, projected to v_head_dim by _sparse_mla. The prefix is already
         # sliced to this slot (batch-1), so no cache_batch_idx.
         v = self._sparse_mla(
@@ -2838,6 +3231,38 @@ class ttMLA:
         ttnn.deallocate(tt_q)
         return v
 
+    def _dispatch_from_cutoff(self, indices, kvpe_cache, cache_batch_idx, metadata):
+        """The gated path's send: for a chunk at or past the cutoff, every row `indices` needs into the gather
+        buffer, where the gather (which copied nothing) would have put it; before the cutoff the plan and dispatch
+        return at once."""
+        storage, gather = kvpe_cache.storage, self._sparse_kv_gather_buffer
+        # With a shared successor the plan is built on both sides of the cutoff anyway (its pre-send sends from it), so
+        # share it and gate only the dispatch; otherwise the plan is gated too, and builds only the table.
+        shared_plan = self._dispatch_next_layer
+        plan = self._dispatch.plan(
+            indices,
+            stripe_chunk=self._dispatch_stripe_chunk,
+            max_rows=gather.shape[2],
+            chunk_start_tensor=metadata[1],
+            active_from=0 if shared_plan else self._full_layers_from,
+            table_only=not shared_plan,
+        )
+        self._dispatch.dispatch(
+            storage,
+            gather,
+            plan,
+            SparseKvDispatchPart.ALL,
+            query_rows=self.indexer_indices_shape()[2],
+            sp_axis=self.sp_axis,
+            chunk_start_tensor=metadata[1],
+            active_from=self._full_layers_from,
+            natural_landing=True,
+            **self._sparse_dispatch_slot_kwargs(storage, cache_batch_idx, metadata),
+        )
+        if shared_plan:
+            # Before the cutoff this call exchanged and recorded nothing: the pre-send exchanges and records again.
+            plan.sp_axis = None
+
     def _select_and_gather_overlapped(
         self,
         *,
@@ -2847,8 +3272,10 @@ class ttMLA:
         populated_global,
         seq_len_local,
         metadata=None,
+        gathered_active_below=None,
     ):
-        """Run the closed two-program overlap region and return joined branch outputs.
+        """Run the closed two-program overlap region and return joined branch outputs. gathered_active_below: the
+        gather copies nothing for chunks starting at or after it (on device, from the metadata).
 
         Manager clear is the device-side join. Any exception restores the default manager and resets
         caller-owned semaphores only after draining, so an unknown residue is never reused.
@@ -2878,6 +3305,7 @@ class ttMLA:
                     block_cyclic_chunk_local=seq_len_local,
                     overlap_resources=resources,
                     metadata=metadata,
+                    gathered_active_below=gathered_active_below,
                 )
         except Exception:
             failed = True
@@ -2908,10 +3336,35 @@ class ttMLA:
         actual_end=None,
         metadata=None,
         next_step=SAME_CHUNK_NEXT_LAYER,
+        kv_prefix=None,
         **_,
     ):
-        """Full-indexer sparse attention with local top-k || SP KV-prefix gather."""
-        cache_batch_idx, populated_global = self._prepare_sparse_kv_prefix(
+        """Full-indexer sparse attention with local top-k || SP KV-prefix gather. kv_prefix is the cache write's
+        (cache_batch_idx, populated_global) when the KV stem already wrote it beside the Q stem."""
+        if self._full_layers_from is not None and metadata is None and (kv_actual_isl or 0) >= self._full_layers_from:
+            # Untraced, from the cutoff: top-k alone, then the dispatch sends only the rows it selected (ALL) instead
+            # of the gather. It keeps the overlap's top-k grid: on the whole grid, 160 rows split worse (2-5% slower on
+            # real data).
+            ttnn.tracy_message("`TT_SIGNPOST: SPARSE_MLA_LOCAL_TOPK`")
+            local_indices = self._indexer.select_local(
+                selection_state, sub_core_grids=self._sparse_mla_overlap.topk_core_grid
+            )
+            indices = self._indexer.finalize_distribution(local_indices, selection_state)
+            output = self._sparse_dispatched_attn(
+                next_step=next_step,
+                tt_q=tt_q,
+                tt_kvpe=tt_kvpe,
+                indices=indices,
+                kvpe_cache=kvpe_cache,
+                kv_actual_isl=kv_actual_isl,
+                cache_layer_idx=cache_layer_idx,
+                cache_user_id=cache_user_id,
+                seq_len_local=seq_len_local,
+                actual_end=actual_end,
+                metadata=metadata,
+            )
+            return output, indices
+        cache_batch_idx, populated_global = kv_prefix or self._prepare_sparse_kv_prefix(
             tt_kvpe=tt_kvpe,
             kvpe_cache=kvpe_cache,
             cache_user_id=cache_user_id,
@@ -2921,6 +3374,8 @@ class ttMLA:
             actual_end=actual_end,
             metadata=metadata,
         )
+        # Traced forwards with a chunk at or past the cutoff run the gated path; the others launch no plan or dispatch.
+        gated = metadata is not None and self._full_layers_from is not None and self._dispatch.full_layers_dispatch
         indices, kvpe_dev = self._select_and_gather_overlapped(
             selection_state=selection_state,
             kvpe_cache=kvpe_cache,
@@ -2928,7 +3383,10 @@ class ttMLA:
             populated_global=populated_global,
             seq_len_local=seq_len_local,
             metadata=metadata,
+            gathered_active_below=self._full_layers_from if gated else None,
         )
+        if gated:
+            self._dispatch_from_cutoff(indices, kvpe_cache, cache_batch_idx, metadata)
         # This full layer reads the dense gather buffer (parity None).
         prefetch = self._presend(
             next_step,
@@ -2964,7 +3422,8 @@ class ttMLA:
         metadata: Optional[ttnn.Tensor] = None,
         indexer_indices: Optional[ttnn.Tensor] = None,
     ) -> None:
-        """Last-layer fast path: fill the migratable KVPE cache, then stop before query/attention/output.
+        """Last-layer fast path: fill the migratable KVPE cache, then stop before query/attention/output. A full sparse
+        TP layer (force_kv_only) still runs the fused [q_a | kv_a] call and drops its q_a rows.
 
         A sparse full-indexer layer also writes its index-key chunk to the caller-owned ``index_kv_cache``;
         a shared/reuse-indexer layer deliberately skips that write because it owns no indexer state. The
@@ -2973,8 +3432,13 @@ class ttMLA:
         ttnn.tracy_message("`TT_SIGNPOST: MLA_START`")
         seq_len_local = hidden_states.shape[2]
 
+        # The fused row path fixes the chunk's row count; check it before any cache write.
+        assert (
+            not self._qkv_a_rows or seq_len_local == self.active_seq_len_local
+        ), f"qkv_a row path needs {self.active_seq_len_local} local rows, got {seq_len_local}"
         # Sparse decode needs the index key cache for every full-indexer layer even though this fast path
-        # skips query construction and scoring. Shared-indexer layers reuse a prior layer's selection and
+        # skips query construction and scoring. Shared-indexer layers reuse a prior layer's selection and own no
+        # indexer state, so they skip this write.
         if self._has_indexer and not self._indexer_reuse and indexer_indices is None:
             assert index_kv_cache is not None, "sparse kv_only requires the caller-owned index key cache"
             self._indexer.write_k(
@@ -2991,6 +3455,11 @@ class ttMLA:
                 metadata=metadata,
             )
 
+        # A full layer run KV-only (force_kv_only) holds kv_a only inside the fused [q_a | kv_a] weight.
+        kv_a_rows = None
+        if self._qkv_a_rows:
+            q_rows, kv_a_rows = self._qkv_a_latent_tp_rows(hidden_states)
+            ttnn.deallocate(q_rows)
         # Reuse the regular KV stem so kv_only and full attention cannot drift in normalization,
         # RoPE, quantization, or cache packing behavior.
         tt_kvpe, tt_kv_nope, _ = self._kv_stem(
@@ -3001,6 +3470,7 @@ class ttMLA:
             return_kv_intermediates=False,
             kvpe_cache=kvpe_cache,
             metadata=metadata,
+            kv_a_rows=kv_a_rows,
         )
         if tt_kv_nope is not None:
             ttnn.deallocate(tt_kv_nope)
@@ -3143,7 +3613,8 @@ class ttMLA:
         compact: ``kvpe`` is a compact buffer, addressed by the rewritten slots directly (no block-cyclic
         remap). prefetch: a send to run beside the attention on the dispatch sub-device (see _beside_prefetch).
 
-        Returns the attention output projected by wkv_b2, [1, H/tp, S/sp, v_head_dim]."""
+        Returns the attention output projected by wkv_b2, [1, H/tp, S/sp, v_head_dim], or with the heads concatenated,
+        [1, 1, S/sp, H/tp * v_head_dim], from the converse all_to_all_matmul."""
         sp = self.sp_factor
         # A row-major q comes from _q_stem_seq_sharded, already sequence-sharded over TP.
         q_seq_ready = q.layout == ttnn.ROW_MAJOR_LAYOUT
@@ -3223,6 +3694,9 @@ class ttMLA:
             memory_config=out_mem,
             **block_cyclic,
         )
+        if self._sdpa_out_slot is not None:
+            assert out_mem.buffer_type == ttnn.BufferType.L1, "reserved an L1 output slot for a DRAM output"
+            self._release_sdpa_out_slot()  # sparse_sdpa's output takes it (see _reserve_attention_l1)
         out = attention() if prefetch is None else self._beside_prefetch(prefetch, attention)
         if q_rm is not q:  # the caller owns q
             ttnn.deallocate(q_rm)
@@ -3266,6 +3740,7 @@ class ttMLA:
         block_cyclic_chunk_local: int,
         metadata=None,
         overlap_resources=None,
+        gathered_active_below=None,
     ) -> MlaKvCache:
         """On-device read-back of the chunked KVPE prefix for sparse attention, as ONE full-mesh snake
         gather. The cache is ND-sharded / block-cyclic across SP*TP in the op's format (BF16 or packed
@@ -3358,6 +3833,9 @@ class ttMLA:
         # Externally scheduled resources (#54740): when the caller is overlapping index selection with
         # this gather, the gather runs on its own sub-device core grid and signals through the two
         # semaphores instead of owning the whole compute rectangle. None = the standalone path.
+        if gathered_active_below is not None:
+            assert metadata is not None, "gathered_active_below reads the chunk start from the metadata"
+            gather_kwargs.update(gathered_active_below=gathered_active_below)
         if overlap_resources is not None:
             gather_kwargs.update(
                 subdevice_id=overlap_resources.gather_subdevice_id,

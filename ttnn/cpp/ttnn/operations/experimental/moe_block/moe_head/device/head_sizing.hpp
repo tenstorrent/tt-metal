@@ -54,7 +54,10 @@ inline constexpr int64_t kArenaMax = 1344 * 1024;  // the arena's largest size a
 // The kernels' args blocks (head_workload.cpp head_args_to_dram): a region past the arena's regions on every arena core
 // - the RISCV_0 kernel's block, the RISCV_1 kernel's, the compute kernel's page. Taken off the arena's cap.
 inline constexpr int64_t kHeadArgsBytes = 12 * 1024;
-inline constexpr uint32_t kDestTiles = 8;  // the compute kernel's DEST tiles
+// The compute kernel's DEST: half-sync, kDestTiles fp32 tiles a half
+inline constexpr uint32_t kDestTiles = 4;
+// A wide pass's output tiles: its K steps through DEST windows, L1-accumulated
+inline constexpr uint32_t kWidePassTiles = 2 * kDestTiles;
 // A flag word's stride: the head's flag / counter words sit 16 B apart (a word each, the rest of its 16 B unused)
 inline constexpr uint32_t kFlagBytes = 16;
 inline constexpr uint32_t kFlagWords = kFlagBytes / 4;  // (in uint32 words: a word-tensor size of N flags is N x 4)
@@ -127,12 +130,16 @@ public:
         int scatter,
         uint32_t links,
         uint32_t max_pass_width,
-        bool compact_reduce_scatter_zones);
+        bool compact_reduce_scatter_zones,
+        bool defer_relay_finishes);
 
     uint32_t tp_size, engine_columns, engine_rows, row_tiles_per_core, hidden_tiles, links, max_pass_width,
         chunk_row_tiles, num_cores;
     int scatter;
     bool compact_reduce_scatter_zones;
+    // a chunk's relay finishes after the next chunk's gate / up, so they don't stall it in lockstep; not with a gate /
+    // up that holds DEST, which is long (Kimi-K3: the deferred relays would delay the reduce-scatter)
+    bool defer_relay_finishes;
     ReduceScatterKind kind;
     ReduceScatterTransport transport;
     uint32_t core_block_tiles = 0;
@@ -159,6 +166,7 @@ public:
     std::pair<std::map<uint32_t, uint32_t>, uint32_t> hold_offsets(
         uint32_t position, uint32_t core_x, uint32_t core_y) const;
     std::vector<std::pair<Operation, uint32_t>> operations(uint32_t position, uint32_t core_x, uint32_t core_y) const;
+    std::vector<bool> deferred_relays(uint32_t position, uint32_t core_x, uint32_t core_y) const;
     std::vector<std::pair<uint32_t, ReduceScatterDirection>> handoffs(
         uint32_t position, uint32_t core_x, uint32_t core_y) const;
     std::optional<uint32_t> down(uint32_t position, ReduceScatterDirection direction) const;
@@ -210,6 +218,10 @@ struct SharedExpertArgs {
     uint32_t router_iterations = 1;  // the router stage over row_chunks / router_iterations row chunks at a time
     int64_t arena_max = kArenaMax;
     WeightDtype w_dtype = WeightDtype::Bf8;
+    // gate / up holds a DEST window over a shard's K, else wide passes (head_plan.hpp HeadShape)
+    bool gate_up_holds_dest = false;
+    // the x family sizes divide half the whole K's steps (owners rotate over the shards), else half a shard's
+    bool whole_k_families = false;
 };
 
 struct SharedExpertSizing {

@@ -109,8 +109,9 @@ constexpr uint8_t kReduceScatterHoldCb = 6, kReduceScatterFinalBlockCb = 7, kRed
                   kReduceScatterOutputForwardCb = 11, kReduceScatterPassSyncCb = 12, kReduceScatterFinalFreeCb = 20;
 constexpr uint8_t kLatentCb = 13, kDispatchPrepUnitCb = 14, kDispatchPrepOutCb = 15, kLatentReadyCb = 16;
 constexpr uint8_t kRouterXCb = 17, kRouterWCb = 18, kRouterOutCb = 19;
-// the x gather's
-constexpr uint32_t kArrivalIncrementEvery = 8;
+// the x gather's: a fused arrival increment every 32 packets (over 8: GLM-5.3 6 KB carve 10k -1.8%, 64 no better; a
+// relay port waits on them)
+constexpr uint32_t kArrivalIncrementEvery = 32;
 constexpr uint8_t kXGatherCb = 0;
 // the router cores' CB ids
 enum RouterCb : uint8_t {

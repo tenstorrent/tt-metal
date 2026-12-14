@@ -16,8 +16,9 @@
 - name: ttnn ops fast unit tests (ccl, DRAM prefetcher)
   cmd: |
     pytest tests/ttnn/unit_tests/operations/ccl/blackhole_CI/box/all_post_commit
+    bash tests/pipeline_reorg/run_deepseek_v3_b1_ccl_tests.sh
     # Disabled due to issue https://github.com/tenstorrent/tt-metal/issues/41040
-    # pytest tests/ttnn/unit_tests/operations/transformers/test_prefetcher_BH.py
+    # pytest tests/ttnn/integration_tests/prefetcher/test_prefetcher_BH.py
     # GDN decode on a 1x2 mesh: every device runs its own batch rows.
     pytest tests/ttnn/unit_tests/operations/transformers/test_fused_recurrent_gdn_mesh.py
   skus:
@@ -48,6 +49,7 @@
     # Split-KV ring MLA: production-dimension accuracy and the comparison-mode golden only; the rest of
     # the file is a local validation suite and its perf check runs on Galaxy (blaze prefill sdpa_perf).
     pytest tests/nightly/blackhole/sdpa/test_ring_mla_fused_gather.py -k "production_dimensions or comparison_mode" -svv
+    ./build/test/ttnn/unit_tests_ttnn_ccl_ops --gtest_filter='Topologies/RingJointSdpaProgramsTest.*'
     pytest tests/ttnn/unit_tests/operations/experimental/test_high_bw_all_gather.py::test_high_bw_all_gather_quietbox_ci_perf -q
     pytest tests/ttnn/nightly/unit_tests/operations/experimental/indexer_score/test_ring_indexer_score_dsa_perf.py -svv
     pytest tests/ttnn/nightly/unit_tests/operations/experimental/indexer_score/test_ring_indexer_score_dsa_4d.py -svv
@@ -59,10 +61,14 @@
   team: ttnn
   budget_type: sanity
 
-- name: ttnn all_to_all_matmul fast tests (QB2 only)
-  # The post_commit tier: one small accuracy case per direction (forward, q-stem, converse) and the refusals, on one
-  # shared 1x4 ring. The full suite and the perf gates run in the Blackhole E2E job (bh-qb2-ttnn-all-to-all-matmul).
-  cmd: pytest tests/ttnn/unit_tests/operations/experimental/all_to_all_matmul -m post_commit -v --timeout=300
+- name: ttnn experimental fused code-gen ops fast tests (QB2 only)
+  # The post_commit tiers of the code-gen fused ops, one pytest per op (each keeps its own shared mesh):
+  # all_to_all_matmul (one small accuracy case per direction and the refusals) and indexer_fused (each model's
+  # production cell on the 1x4 TP ring, a Ring refusal and the input refusals). Their full suites and perf gates run in
+  # the L2 nightly (ops_unit_tests.yaml).
+  cmd: |
+    pytest tests/ttnn/unit_tests/operations/experimental/all_to_all_matmul -m post_commit -v --timeout=300 || exit $?
+    pytest tests/ttnn/unit_tests/operations/experimental/indexer_fused -m post_commit -v --timeout=300
   skus:
     bh_quietbox_2:
       timeout: 5
