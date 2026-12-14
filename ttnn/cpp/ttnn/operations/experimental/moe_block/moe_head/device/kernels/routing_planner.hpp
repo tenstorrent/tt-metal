@@ -287,13 +287,12 @@ FORCE_INLINE auto read_planner_args(
     }
 }
 
-// Step 6's count / prefix / place over an expert range: an instance's experts, or part of them on the router core's
-// NCRISC (idle by then). L1 work only - the instance's BRISC did every NoC read (headers, entries, runs are in L1),
-// so the NCRISC reads no fabric-written DRAM. The rows are relative to the instance's first row; each range writes
-// its experts' rows only.
+// Step 6 works entirely in L1 after the BRISC reads the headers and runs. The
+// two RISCs own disjoint rows, partitioned by expert or by token slice.
 struct Step6Block {  // (the BRISC -> NCRISC hand-off, in the instance's staging area: free once every packet is in)
     uint32_t done;   // NCRISC -> BRISC: its range placed, its n_inj below
     uint32_t region_base, first_expert, first_row, range_first, range_end;
+    uint32_t split_by_token;
     uint32_t injections[8];
     uint32_t expert_regions[experts_per_chip];
     InstanceArgs args;
@@ -311,6 +310,8 @@ inline void step6_range(
     const uint32_t* expert_regions,
     uint32_t range_first,
     uint32_t range_end,
+    uint32_t slices,
+    bool reverse,
     uint32_t* injections_by_port,
     uint16_t* local_counters) {
     if (range_first >= range_end) {
@@ -338,7 +339,8 @@ inline void step6_range(
     }
     // Every source partitions tokens identically. Only the cursors for the current
     // token slice are live. Keep the rest of each expert's prefix in next[].
-    for (uint32_t slice = 0; slice < instances; ++slice) {
+    for (uint32_t part = 0; part < slices; ++part) {
+        const uint32_t slice = reverse ? instances - 1 - part : part;
         const uint32_t first_token = slice * layout.tokens / instances;
         const uint32_t width = (slice + 1) * layout.tokens / instances - first_token;
         const uint32_t cells = range_experts * width;
@@ -376,10 +378,17 @@ inline void step6_range(
         for (uint32_t expert = 0; expert < range_experts; ++expert) {
             uint16_t* cursor = rows_cursor + expert * width;
             uint32_t row = next[expert];
-            for (uint32_t token = 0; token < width; ++token) {
-                const uint32_t count = cursor[token];
-                cursor[token] = static_cast<uint16_t>(row);
-                row += count;
+            if (reverse) {
+                for (uint32_t token = width; token > 0; --token) {
+                    row -= cursor[token - 1];
+                    cursor[token - 1] = static_cast<uint16_t>(row);
+                }
+            } else {
+                for (uint32_t token = 0; token < width; ++token) {
+                    const uint32_t count = cursor[token];
+                    cursor[token] = static_cast<uint16_t>(row);
+                    row += count;
+                }
             }
             next[expert] = row;
         }
@@ -530,6 +539,8 @@ inline void planner_helper(uint32_t word_address) {
             expert_regions,
             block->range_first,
             block->range_end,
+            block->split_by_token ? instances / 2 : instances,
+            block->split_by_token,
             injections,
             local_counters);
         for (uint32_t i = 0; i < 8; ++i) {
@@ -986,16 +997,20 @@ FORCE_INLINE void plan_instance(const InstanceArgs& args, uint32_t region_base) 
                                          : first_row + layout.instance_rows;
     noc_async_read_barrier();
     invalidate_l1_cache();
-    // my experts: [first_expert, split_expert) here, the rest on the NCRISC (half my entries each) if it helps
+    // Prefer the finer partition when there are too few experts to balance the two RISCs.
+    // Sharing experts requires private cursors. The L1 spill area is indexed only by expert.
     uint32_t injections_by_port[8] = {0, 0, 0, 0, 0, 0, 0, 0};  // (n_inj)
+    const uint32_t experts = end_expert - first_expert;
+    const bool split_by_token = args.planner_helper_word && experts > 0 && experts < instances &&
+                                experts * layout.slice_tokens <= local_counter_words &&
+                                region_end <= layout.rows_capacity && end_row - first_row <= layout.entries_capacity;
     uint32_t split_expert = end_expert;
     Step6Block* block = nullptr;
     if (args.planner_helper_word) {
         block = reinterpret_cast<Step6Block*>(region_base + layout.staging_offset);
-        if (end_expert - first_expert >= 2) {
+        if (!split_by_token && experts >= 2) {
             // Choose the closest whole-expert split to half the entries. Keep both
             // cursor arrays in local memory whenever a split that fits exists.
-            const uint32_t experts = end_expert - first_expert;
             const bool both_local = ((experts + 1) / 2) * layout.slice_tokens <= local_counter_words;
             uint32_t entries = 0;
             for (uint32_t expert = first_expert; expert < end_expert; ++expert) {
@@ -1020,10 +1035,13 @@ FORCE_INLINE void plan_instance(const InstanceArgs& args, uint32_t region_base) 
         block->region_base = region_base;
         block->first_expert = first_expert;
         block->first_row = first_row;
-        block->range_first = split_expert;
-        block->range_end = end_expert;  // (empty past one expert: the NCRISC still answers)
+        block->split_by_token = split_by_token;
+        block->range_first = split_by_token ? first_expert : split_expert;
+        block->range_end = end_expert;
+        // For a token split the helper walks back from each unpadded end. Both
+        // sides still visit sources in order, preserving ties without a midpoint exchange.
         for (uint32_t expert = 0; expert < experts_per_chip; ++expert) {
-            block->expert_regions[expert] = expert_regions[expert];
+            block->expert_regions[expert] = expert_regions[expert] + (split_by_token ? expert_totals[expert] : 0);
         }
         block->args = args;
         asm volatile("fence" ::: "memory");
@@ -1037,6 +1055,8 @@ FORCE_INLINE void plan_instance(const InstanceArgs& args, uint32_t region_base) 
         expert_regions,
         first_expert,
         split_expert,
+        split_by_token ? (instances + 1) / 2 : instances,
+        false,
         injections_by_port,
         local_counters);
     if (block) {
