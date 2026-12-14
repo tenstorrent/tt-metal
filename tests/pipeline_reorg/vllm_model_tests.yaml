@@ -834,3 +834,22 @@
   owner_id: U088413NP0Q # Ashai Reddy
   team: models
   budget_type: vllm
+
+- name: "Gemma3-27B T3K wide sampling default 65"
+  model: google/gemma-3-27b-it
+  server-timeout: 45
+  benchmark-timeout: 10
+  mesh-device: T3K
+  arch: arch-wormhole_b0
+  tt-config: '{"fabric_config": "FABRIC_1D", "l1_small_size": 4096, "sample_on_device_mode": "decode_only"}'
+  server-default-top-k: 65
+  sampling-probe: wide
+  additional-server-args: "--async-scheduling"
+  multimodal: true
+  skus:
+    wh_llmbox:
+      timeout: 65
+      tier: 3
+  owner_id: U08E1JCDVNX
+  team: models
+  budget_type: vllm
