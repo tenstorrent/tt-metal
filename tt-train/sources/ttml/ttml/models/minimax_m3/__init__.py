@@ -63,13 +63,15 @@ class MiniMaxM3Config:
         get = text_config.get
         sparse = get("sparse_attention_config") or {}
         head_dim, rotary_dim, rotary_factor = get("head_dim"), get("rotary_dim"), get("partial_rotary_factor")
-        # The index value branch exists on the sparse-attention layers whose sparse_disable_index_value entry is 0.
+        # The index value branch exists on the sparse-attention layers whose sparse_disable_index_value entry is 0. A
+        # layer without an entry, because the key is missing or its list is shorter, counts as having the branch.
+        sparse_layers = sparse.get("sparse_attention_freq") or []
+        no_index_value = list(sparse.get("sparse_disable_index_value") or [])
+        no_index_value += [0] * (len(sparse_layers) - len(no_index_value))
         index_value_layers = [
             layer
-            for layer, (sparse_layer, no_index_value) in enumerate(
-                zip(sparse.get("sparse_attention_freq") or [], sparse.get("sparse_disable_index_value") or [])
-            )
-            if sparse_layer and not no_index_value
+            for layer, (sparse_layer, disabled) in enumerate(zip(sparse_layers, no_index_value))
+            if sparse_layer and not disabled
         ]
         unsupported = [
             what

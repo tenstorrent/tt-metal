@@ -117,6 +117,8 @@ def _set(config: dict, path: str, value) -> None:
         ("sparse_attention_config.sparse_enable_estimate_lse", True),
         ("sparse_attention_config.sparse_kvshare_value_drop_rope_dim", True),
         ("sparse_attention_config.sparse_disable_index_value", [0] * 60),
+        ("sparse_attention_config.sparse_disable_index_value", None),
+        ("sparse_attention_config.sparse_disable_index_value", [1] * 10),
     ],
 )
 def test_from_hf_config_refuses_options_the_layer_does_not_implement(path, value, expect_error):
