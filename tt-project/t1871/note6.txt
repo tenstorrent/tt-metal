@@ -1,0 +1,11 @@
+Flash hand-over update 5 is in /home/smarton/fasth3/private/flash-handover/FLASH-HANDOVER.md (03:45 PST 12-14; task 1871).
+
+Task 1877's decoded authors' bf16 control against their fp32, Flash text seed 42, six forwards, 107 frames 1344x768: PSNR 18.86 dB (minimum 18.70), PCC 0.8862 (minimum 0.8816). Our dense device clip: PSNR 16.24 dB (minimum 15.95), PCC 0.7869 (minimum 0.7727). Rows: /home/smarton/fasth3/data/flash-drift/t1843/rows/clip-bf16-vs-fp32.txt.
+
+Withdrawal: the 3.81x / 1.25x flicker comparison on the reference's stillest blocks is withdrawn as unfair because our clip is a different picture. Task 1883 is computing the fair-block rows (blocks still in both, each clip's own stillest, encode named). No replacement ratio yet; the earlier PSNR and PCC stand.
+
+Task 1876's two LightX2V forward-1 device dumps are complete on yyz2-d26u08 (jobs 147/152, each 62/62 points, 50 blocks, rc 0). The authors'-input per-block comparison is not yet available, so the same-as-Flash verdict is pending. Task 1841's arm A was at block 40/50 of forward 1 at 03:12 PST.
+
+Task 1792's 4-step and 6-step forwards/clip/flicker files are still absent; its watcher acquired the CPU lock at 03:36 PST. ltx-rt tip is now cfce12888e58 (task 1862, sheet-job block-table change); task 1846 remains queued. No new device job or render was made for this hand-over.
+
+[Authored by AI]

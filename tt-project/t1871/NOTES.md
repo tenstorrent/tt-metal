@@ -1,5 +1,23 @@
 # FastH3 task 1871: add the remaining Flash results to the hand-over file (notes only)
 
+## Run 7341, 03:39-03:50 PST 12-14: update 5
+
+- Spec update of 03:40 PST applied: no 3.81 / 1.25 still-area flicker ratio from task 1877's clip compare is
+  accepted as a comparison. The new update-5 paragraph and item-a row explicitly mark those ratios withdrawn.
+  This is a factual records update, not optimization, tuning or profiling.
+  PSNR and PCC are recorded: authors' bf16 18.86 dB (minimum 18.70) / 0.8862 (minimum 0.8816); our dense device
+  16.24 dB (minimum 15.95) / 0.7869 (minimum 0.7727). Task 1883's fair-block rows are still pending.
+- Added the two completed LightX2V forward-1 device dumps of task 1876 (jobs 147/152 on yyz2-d26u08, both rc 0,
+  62/62 points, 50 blocks each) and named the pending authors'-input comparison. No conclusion yet on same-as-Flash.
+- Added task 1841's arm A progress (block 40/50 of forward 1 at 03:12 PST). Task 1877's compare file is
+  `/home/smarton/fasth3/data/flash-drift/t1843/rows/clip-bf16-vs-fp32.txt`.
+- The 4-step/6-step forwards and flicker result files of task 1792 remain absent at 03:41 PST; its watcher acquired
+  the CPU lock at 03:36 PST. Task 1846 remains queued. Remote ltx-rt tip cfce12888e58 (fetched 03:40 PST), from task
+  1862; not task 1846. No branch or ref moved.
+- Update-5 text for the allowed sender is `note6.txt`; the guard refuses outbound posting. The update-4 `note5.txt`
+  is also still unposted; the sender should carry both (update 5 supersedes its pending list).
+- No device job, render, code change, push or notification. Unrelated task-1870 tracked edits left untouched.
+
 ## Run 7328, 03:22-03:28 PST 12-14: update 4
 
 - Probe passed for `SOL-RECIPE-COMPARE.md` and `watch/rows.txt:1`. The 4-step clip and three flicker files,
@@ -17,6 +35,8 @@
 - Watch state: handled.txt records the recipe file and rows.txt:1; notbefore 04:15 PST (epoch 1797250500),
   backstop 04:45 PST (epoch 1797252300). Next wake: read new files named by the probe and update only those rows.
 - No device job, render, code change, push or notification. Unrelated task-1870 tracked edits left untouched.
+- Probe now also watches t1883 fair-flicker rows, t1876 tables and the two LightX2V DONE files. handled.txt
+  includes all three arrived files plus t1883/RULE.txt (no results); notbefore 04:45 PST, backstop 05:15 PST.
 
 
 Files: main `/home/smarton/fasth3/private/flash-handover/FLASH-HANDOVER.md`, tracked copy

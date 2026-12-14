@@ -34,6 +34,15 @@ New lines start **measured 03:26** or **not found 03:30**. The watched 4-step cl
 and control-clip compare remain pending. The remote ltx-rt tip remains bd5ff4ccf50e at the 03:24 PST read; task 1846
 is queued.
 
+Update 5, FastH3 task 1871, 03:45 PST 12-14 (records read 03:39-03:45 PST). Item a adds task 1877's decoded
+control-clip PSNR and PCC. Its reference-stillest-block flicker ratios (ours 3.81x, authors' bf16 1.25x) are
+**withdrawn** by the 03:40 PST order: our clip is a different picture, so that block selection makes the comparison
+unfair. Fair-block rows are awaited from task 1883 (`ROWS flash flicker fair:`); no ratio replaces them yet.
+Item b records arm A's progress, item c the new ltx-rt tip, and "Still to come" the arrived LightX2V device dumps
+of task 1876, whose per-block comparison is not yet in. The watched task-1792 4-step and 6-step clip/flicker files
+remain absent at 03:41 PST; task 1846 remains queued. The remote ltx-rt tip read at 03:40 PST is cfce12888e58,
+task #1862's landed sheet-job block-table change (03:32 PST).
+
 ## Split (agreed 00:00 PST 12-14, on ltx-rt-mac's terms)
 
 - ltx-rt-mac owns the hard diagnosis, the quality decisions and the fix design for Flash.
@@ -44,7 +53,8 @@ is queued.
 - Writer: FastH3 code tasks on blx04, one per change, each in its own git worktree
   `/home/smarton/fasth3/tt-metal/tt-project/worktrees/t<task>` on a branch `ttp/t<task>-<slug>` cut from
   origin/ltx-rt of tenstorrent/tt-metal.
-- Base: the ltx-rt tip. **measured 00:50** It is bd5ff4ccf50eb7234ecdc47f401e9c4c3e2b77ae since 00:31 PST 12-14
+- Base: the ltx-rt tip. **measured 03:45** It is now cfce12888e58c3c4ad3cd104fcbef91d12ac13e3
+  (fetched at 03:40 PST, task #1862's sheet-job block-table change; no new result of task 1846). Earlier: bd5ff4ccf50eb7234ecdc47f401e9c4c3e2b77ae since 00:31 PST 12-14
   (fetched 00:45 PST; FastH3 task 1856, item g). Before it: dc803793a692cd7a798dd01f82ce621a649d01b4, since 23:43 PST
   12-13. Candidate: the task branch head, rebased onto the tip right before the push.
 - Push: only by `ttp push`. It needs `ttp checks --target origin/ltx-rt` 4 of 4, the change-size check and an
@@ -155,7 +165,15 @@ Short names: T = `/home/smarton/fasth3/tt-metal/tt-project`, ROWS = `/home/smart
   - proj_out (fp32 in the control): 0.19 / 0.22 / 0.20 %
   - time embedders (fp32 in the control): 9.50 / 15.34 / 11.67 %
   - Task 1859's reading: the groups combine like independent noise (root of the sum of squares 3.07 / 8.84 / 4.75 % against the control's 2.49 / 7.39 / 4.80 %); no pair interacts. Keep exact, in this order: time embedders (our port computes them on host in float64; task 1843's block 0 read shows 0.000047 %), the token stream, attention. At full size on record: 2.9 % at forward 1, 21.0 % at forward 2 from an input 0.18 % off (ROWS/text4bf16f2.cmpref.txt).
-  - Stopped by its stop rule at 00:38 PST after 10 arms (task 1792's flicker read above): the norm split, the five groups switched on together, the larger clip (384x640, 39 frames) and the full-size case were not run.
+- **measured 03:45** The authors' bf16 decoded clip against their fp32 (FastH3 task 1877; text, seed 42, six
+  forwards, 107 frames at 1344x768, ffmpeg rgb24, BT.709 luma; table
+  `/home/smarton/fasth3/data/flash-drift/t1843/rows/clip-bf16-vs-fp32.txt`, task #1843's notes at 03:28 PST):
+  PSNR 18.86 dB (minimum 18.70 at frame 81), PCC 0.8862 (minimum 0.8816 at frame 80). Our device clip (task #1792,
+  served dense arm, ltx-rt 721c4cfd08d2): PSNR 16.24 dB (minimum 15.95), PCC 0.7869 (minimum 0.7727). Authors' bf16
+  minus ours: +2.62 dB and +0.0993 PCC. The decoded-control rows keep PSNR and PCC; their 3.814x / 1.248x
+  reference-stillest-block flicker ratios are **withdrawn 03:40** as a comparison (a different picture biases that
+  block set). Task 1883 will supply the fair-block replacement.
+- **measured** The bf16 bisect by module group, FastH3 task 1859: (task 1792's flicker read above): the norm split, the five groups switched on together, the larger clip (384x640, 39 frames) and the full-size case were not run.
 - **guess 00:50** From the same table, not measured: with the token stream exact the control would read about 1.8 / 5.4 %; with stream and attention exact about 1.2 / 3.2 %. Whether the ranking holds at full size (67 times more tokens) is not answered.
 - **not found** "Queued 23:35 PST" for the bisect: in no record (ordered 23:23 PST).
 - **measured 01:35** The bisect is finished (the answer to ltx-rt-mac's note 01f0a7be07ae1eb1): FastH3 task 1859 is done, ended by its own stop rule at 00:38 PST 12-14, ten arms on the CPU of yyz2-c21u08 from 00:23 to 00:43 PST. The table above is the whole result: the small clip only (192x320, 22 frames, 420 picture tokens). The larger-clip pass (384x640, 39 frames) is staged in /mnt/raid/smarton/fasth3-t1859 on yyz2-c21u08 and runs only if ltx-rt-mac asks for it; the norm split and the five groups together likewise. No full-size arm exists. Task 1843 keeps the native runs.
@@ -190,6 +208,9 @@ Short name: N = `/home/smarton/fasth3/tt-metal/tt-project/t1841/NOTES.md`.
   A's full 6-forward authors' run on yyz2-d26u08 (about 19:15-20:30 PST, **guess** in task 1841's hand-off). This
   compares picture + voice: the authors' CLI rejects first + last pictures with a reference, so no endpoints + voice
   verdict comes from it.
+- **measured 03:45** Arm A's forward-1 render is at block 40 of 50 at 03:12 PST on yyz2-d26u08
+  (`/home/smarton/fasth3/data/flash-voice-authors/watch/last.txt`). Arm B's authors' run ended rc 0 at 02:53 PST;
+  its forward-1 compare is above. Arm A's full-run verdict remains pending.
 - **measured 00:50** Arm A, the authors' code as released (6 forwards and decode, seed 42, out ref-voice-s42): moved to yyz2-d26u08, folder /home/smarton/fasth3-t1841 (job upd1841), after the coordinator's word of 23:58 PST 12-13 that no new CPU render of ours starts on yyz2-d35u02 tonight. Not started: its weights fetch was at file 3 of 6 (sha256 ok) at 00:37 PST (N:186-210, :263-267). Fall-back: yyz2-c21u08, /mnt/raid/smarton/fasth3-t1841 (job upc1841).
 - **guess 00:50** Arm A: render start about 01:20 PST, the full run about 09:45 PST 12-14 (6 forwards at an estimated 76 min each), sound and voice likeness after that.
 - **measured 00:50** The authors' own settings and limits, read from their code at dc67ea77 (N:252-259): Euler, video shift 12, sound shift 3, 6-step sigmas 1.0, 0.825217, 0.471725, 0.147401, 0.049626, 0.015517, 0 (schedule.py:24-33). Picture reference at a 2048 short edge in the Python package (README.md:208), while the ComfyUI node's `ref_image_size` defaults to `match`. References: up to 9 pictures, 3 videos, 3 sound clips, 12 in all; a sound reference needs a picture or a video (cli.py:102-103). A start or last picture together with references is refused (cli.py:206-209). Reference sound rows are never noised, t == r == 1 (schedule.py:70). Weights ref2va_bf16 at revision 6834923e. The authors make no claim that a voice identity is kept: the line of 0.68 is ours (FastH3 task 1808).
@@ -546,7 +567,7 @@ The hedgehog case is `ex4` (long prompt) or `ex4s` (short prompt). P = `/home/sm
   - **not found 00:50** The compare of that control against the authors' code (task 1841 arms A and B, item b): arm B
     about 03:20 PST, arm A about 09:45 PST 12-14 (**guess**). **not found 01:32** Still no compare row;
     **guess 01:32** arm B forward 1 about 03:00-03:30, arm A full run about 19:00-20:30 PST (item b).
-    **measured 03:26** Arm B's forward-1 compare arrived and is in item b: video velocity PCC 0.998434, audio 0.993681,
+    **measured 03:45** Arm B's forward-1 compare arrived and is in item b: video velocity PCC 0.998434, audio 0.993681,
     and a 28 % relative difference in the last 15 encoded voice-reference rows. Arm A's full-run compare remains pending.
   - **not found 00:50** The hedgehog first + last rows without a reference against the authors' render (task 1792,
     item j). **measured 01:32** The 4-step latent and velocity rows arrived (item j); the 4-step clip and
@@ -562,6 +583,9 @@ on ltx-rt (item g).
 
 - FastH3 task 1792: 4-step hedgehog latent and velocity rows arrived at 01:24 PST (**measured 01:32**, item j).
   Still out (**guess 01:32**): 4-step clip and flicker rows 02:15-02:30; 6-step rows 04:15-04:30 (item j).
+  **not found 03:45** The named `rows/fl4-forwards.txt`, `rows/bf16-flicker/fl4-{lossless,one-enc,crf23}.txt`,
+  `rows/fl-forwards.txt` and 6-step flicker tables remain absent; no new estimate is known. The watcher got its
+  CPU lock at 03:36 PST (`rows/fl4-watch.log`).
   6-step rows of forwards 1 and 2 arrived at 01:30 PST (**measured 01:37**, item j). New times (**guess 01:37**,
   task 1792's line of 01:30 PST): 4-step clip and flicker rows about 03:20, 03:40 at the latest; 6-step forwards
   3-6 by about 03:25, its clip and flicker rows after the decode, about 04:00-04:30.
@@ -575,7 +599,7 @@ on ltx-rt (item g).
   `tt-project/t1843/clip1843.sh` when it ends. No rerun.
 - FastH3 task 1841: arm A started at 00:43 PST (**measured 01:32**, item b). Arm B's forward 1 and compare about
   03:00-03:30; arm A's full run about 19:00-20:30 (**guess 01:32**), sound and voice likeness after that.
-  **measured 03:26** Arm B's forward-1 compare is in item b; only arm A's full six-forward compare, decode, sound and
+  **measured 03:45** Arm B's forward-1 compare is in item b; only arm A's full six-forward compare, decode, sound and
   likeness remain, with the revised estimate 19:15-20:30 PST (**guess** in task 1841's hand-off).
 - FastH3 task 1859: stopped by its stop rule after the first table. The norm split, the five groups together and the
   larger clip are staged, not begun; the full-size case has no arm. No time is set for them. **measured 01:35** The
@@ -584,13 +608,16 @@ on ltx-rt (item g).
   5737): FastH3 task 1868, tonight, no time set; it sends them by note. Until then the YYZ2 seconds here are
   development timings (item c). **measured 03:00** Its R1 Flash rows arrived at 02:49 PST and are in item c;
   they are not clean under the under-8 rule because of other projects' CPU load on yyz2-d30u08. R2-R4 continue in task 1868.
-- **not found 03:00** LightX2V per-block read, FastH3 task 1876 (order 5771): folder `/home/smarton/fasth3/data/lightx2v-block-read/`.
-  At 02:58 PST only `RULE.txt` existed (written 02:55 PST before any compare): forward 1, ours ltx-rt bd5ff4ccf50e against the
-  authors' fp32, with their bf16 as the control. Its block-0 and majority-of-blocks ratios decide same-as-Flash / not-the-same;
-  no result is in yet.
+- **measured 03:45** LightX2V's two forward-1 device dumps of task 1876 have arrived: broker jobs 147 (our prompt rows,
+  108 s) and 152 (the authors' prompt rows, 84 s) on yyz2-d26u08, tree bd5ff4ccf50e, both rc 0. Each `DONE-f1`
+  reports 62 of 62 points, 50 block files, no missing points and no errors. Small files are under
+  `/home/smarton/fasth3/data/lightx2v-block-read/dev/dev-f1/` and `dev-f1-ptext/`; use job 152's dump for the
+  authors'-input comparison (tt-project/t1876/NOTES-B.md). The authors' fp32 and bf16 runs are in progress on
+  yyz2-d26u08 (task 1876 NOTES-A at 03:04 PST); **not found 03:45**: no per-block comparison yet. The verdict on
+  whether this matches Flash therefore remains pending, and no device job was run for this hand-over.
 - **not found 03:00** The recipe compare `/home/smarton/fasth3/private/flash-handover/SOL-RECIPE-COMPARE.md`: absent at
   02:58 PST; a question task writes it by about 03:40 PST (**guess 03:00**, the estimate in that order).
-- **measured 03:26** That recipe compare has arrived, written by task 1878 at 03:12 PST from records and code (no
+- **measured 03:45** That recipe compare has arrived, written by task 1878 at 03:12 PST from records and code (no
   device job or render): `/home/smarton/fasth3/private/flash-handover/SOL-RECIPE-COMPARE.md`. It corrects the earlier
   dense-layer read: none of Parshwa's arms, tasks 1736/1762's arms, or task 1801's arms ran `dense_layers 2`.
   Parshwa's tree 94a1a1172c4b has no dense-step or dense-block setting (47 of 47 blocks sparse); tasks 1736/1762 used
@@ -601,8 +628,10 @@ on ltx-rt (item g).
   Task 1581 did run that schedule for first + last (its driver patch is outside the tree); for text the compare found
   no exact run. The whole per-arm and per-setting tables, with box, commit and source path, are in that file; the
   fix design remains ltx-rt-mac's, not this hand-over's.
-- **not found 03:00** Task 1877's control clip against the authors' fp32 clip: the latent-level six-forward control is measured
-  (item a), but the decode had not produced the clip at 02:59 PST. The already prepared finish runs at `cmp/OK-refend`.
+- **measured 03:45** Task 1877's control-clip compare has arrived and is in item a (PSNR 18.86 dB, PCC 0.8862
+  for the authors' bf16 against fp32). Its still-area flicker comparison is **withdrawn 03:40** because the clips
+  are different pictures. Task 1883 is measuring blocks still in both clips and each clip's own stillest blocks,
+  with the encode named (`ROWS flash flicker fair:`); no replacement ratio is in yet.
 - **guess 01:35** The first + last + voice packet that ltx-rt-mac's note 95813a398c618a3c asks for: FastH3 task 1870
   answers it; task 1869 answered the clock part only (item c).
 - FastH3 task 1846: still queued, not begun. Its first step reads task 1843's result and stops if the dense attention

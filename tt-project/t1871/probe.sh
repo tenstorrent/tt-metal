@@ -16,7 +16,8 @@ new=""
 have() { grep -qxF "$1" "$D/handled.txt" 2>/dev/null; }
 for f in "$ROWS/fl4-forwards.txt" "$ROWS"/bf16-flicker/fl4-*.txt "$ROWS/fl-forwards.txt" \
          "$ROWS"/bf16-flicker/fl-*.txt "$CMP/halves-f1-hifi4mid-vs-abf16.txt" "$CMP/OK-refend" \
-         "$CLIP" "$RECIPE" "$LIGHT"/*.txt; do
+         "$CLIP" "$RECIPE" "$LIGHT"/*.txt "$LIGHT"/dev/*/DONE-f1 \
+         "$D"/../t1883/* "$D"/../t1876/*TABLE* "$D"/../t1876/*RESULT*; do
   [ -e "$f" ] || continue
   have "$f" || new="$new $(basename "$f")"
 done

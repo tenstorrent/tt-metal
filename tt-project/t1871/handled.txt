@@ -7,3 +7,7 @@ rows.txt:1
 /home/smarton/fasth3/data/flash-drift/t1843/cmp/ref-bf16-vs-fp32-f1-f6.txt
 /home/smarton/fasth3/data/lightx2v-block-read/RULE.txt
 /home/smarton/fasth3/data/t1868/r1a/results.jsonl
+/home/smarton/fasth3/data/flash-drift/t1843/rows/clip-bf16-vs-fp32.txt
+/home/smarton/fasth3/data/lightx2v-block-read/dev/dev-f1/DONE-f1
+/home/smarton/fasth3/data/lightx2v-block-read/dev/dev-f1-ptext/DONE-f1
+/home/smarton/fasth3/tt-metal/tt-project/t1883/RULE.txt
