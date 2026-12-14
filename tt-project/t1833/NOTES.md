@@ -150,3 +150,19 @@ one repeat with a new label later tonight.
   all changed +0.057 -> not confirmed by the rule (bar 0.06); the rise is real but 0.06 s, and it follows the packed
   row count (prompt or voice length), not the references: `_device_metadata` 0.017 + 0.051 s. README in out1833/.
 - Load 31-40 in the job; repeat at lower load not run (budget): follow-up `continue:`.
+
+## Task 1852: the repeat at host load under 20 (label nr3)
+
+- 22:28 PST 12-13: send1833.sh now calls templates/device-lint.sh (FASTH3_LINT_CALLER names it; dry run rc 0), reads
+  the box's 1-minute load before the submit (nothing sent at 20 or more, rc 75) and passes T1833_MAX_LOAD=20 to
+  job1833.sh, which opens nothing at 20 or more at its own start (exit 75, mapped to 0 for the broker). Box-hours are
+  booked from the broker's `Runtime:` (the old fallback booked 600 s whatever ran). Commit ec79afd21c35.
+- Box-hours 2026-12-13: job 021 ran 461.7 s, booked 600: row of -138.3 appended. Job 008's row was corrected by
+  task 1848 before (-594.2).
+- 22:29 PST: sent at load 13.3 as broker job 028, tag t1833-nr3-062945 (detached job t1833nr3b of run 7229; the first
+  start, t1833nr3, waited on blx04's stream because `--step none` was not taken after the name: stopped, nothing sent).
+- Next: when `ttp detach --check .../runs/7229/t1833nr3b.rc` passes, read
+  /home/smarton/fasth3/data/split-voice-newrefs/out1833/nr3/read.txt beside nr2's. Sender rc 75 with "nothing opened"
+  or "nothing sent": the load was 20 or more; send once more (`bash tt-project/t1833/send1833.sh nr3` detached with
+  `--step none` BEFORE the name). Then the README in out1833/, the answer, and remove on the box
+  /mnt/raid/smarton/fasth3-d30u08/in/t1833, /mnt/raid/smarton/fasth3-d30u08/t1833 and bin/job1833.sh.
