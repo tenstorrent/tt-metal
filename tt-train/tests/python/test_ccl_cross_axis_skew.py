@@ -46,6 +46,7 @@ import pytest
 
 import ttnn
 import ttml
+from gradient_sync_helpers import device, upload
 
 pytestmark = [
     pytest.mark.requires_device,
@@ -88,10 +89,6 @@ SEQUENCES = {
 }
 
 
-def _device():
-    return ttml.autograd.AutoContext.get_instance().get_device()
-
-
 # ── host <-> device ──────────────────────────────────────────────────────────
 
 
@@ -103,13 +100,12 @@ def _random_blocks(mesh_shape: tuple[int, int], seed: int) -> np.ndarray:
 
 def _to_device(blocks: np.ndarray):
     """Device ``(r, c)`` gets ``blocks[r, c]`` as a ``PER_DEVICE_SHAPE`` tensor."""
-    mapper = ttnn.create_mesh_mapper(_device(), ttnn.MeshMapperConfig([ttnn.PlacementShard(0), ttnn.PlacementShard(1)]))
-    return ttml.autograd.Tensor.from_numpy(blocks, ttnn.Layout.TILE, ttnn.DataType.BFLOAT16, mapper).get_value()
+    return upload(blocks, [ttnn.PlacementShard(0), ttnn.PlacementShard(1)]).get_value()
 
 
 def _to_numpy(tensor) -> np.ndarray:
     """Inverse of ``_to_device``: device ``(r, c)``'s tensor lands at ``[r, c]``."""
-    composer = ttnn.create_mesh_composer(_device(), ttnn.MeshComposerConfig([0, 1]))
+    composer = ttnn.create_mesh_composer(device(), ttnn.MeshComposerConfig([0, 1]))
     return ttnn.to_torch(tensor, mesh_composer=composer).float().numpy()
 
 
@@ -154,18 +150,18 @@ def test_cross_axis_collectives_with_lagging_row(dp_tp_mesh, sequence):
     # Warm-up: compile every program, syncing after each op so compilation cannot hide the skew
     # below and the warm-up itself cannot collide. Where the pools start does not matter: the
     # collision only needs the first and last op of a sequence to be one draw apart.
-    ttnn.apply_device_delay(_device(), DELAYS)
-    ttnn.synchronize_device(_device())
+    ttnn.apply_device_delay(device(), DELAYS)
+    ttnn.synchronize_device(device())
     for (op, axis), tensor in zip(sequence, inputs):
         _run(op, tensor, axis)
-        ttnn.synchronize_device(_device())
+        ttnn.synchronize_device(device())
 
     # The real run: no syncs between ops, so row 0 races ahead of the delayed row.
     outputs = []
     for _ in range(NUM_ITERS):
-        ttnn.apply_device_delay(_device(), DELAYS)
+        ttnn.apply_device_delay(device(), DELAYS)
         outputs.append([_run(op, tensor, axis) for (op, axis), tensor in zip(sequence, inputs)])
-    ttnn.synchronize_device(_device())  # hangs here without the fix
+    ttnn.synchronize_device(device())  # hangs here without the fix
 
     for it, iteration_outputs in enumerate(outputs):
         for i, ((op, axis), b, out) in enumerate(zip(sequence, blocks, iteration_outputs)):
