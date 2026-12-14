@@ -157,6 +157,19 @@
   team: syseng
   budget_type: integration
 
+- name: didt_noc_eth
+  # NOC data integrity from Ethernet sources in C++ (tests/didt/noc_eth): Eth, EthTxns and EthMcast, 1 pass each. Slow
+  # dispatch: they launch kernels on Ethernet cores.
+  cmd: |
+    export TT_METAL_SLOW_DISPATCH_MODE=1
+    ./build/test/didt/unit_tests_didt_noc_eth --didt-workload-iterations=1 --determinism-check-interval=1
+  skus:
+    bh_p150b_civ2:
+      timeout: 3
+  owner_id: U08E4477GSY # Petar Popovic
+  team: syseng
+  budget_type: integration
+
 - name: didt_matmul_run_to_run_determinism_p150
   cmd: pytest tests/didt/test_matmul_run_to_run_determinism.py::test_matmul_run_to_run_determinism -k "p150"
   skus:
