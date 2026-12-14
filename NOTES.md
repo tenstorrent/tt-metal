@@ -1056,3 +1056,26 @@ about 12:49 PST). The times promised in them stand.
   `ROWS hang fix:` note (own and `--reply 7879e336769ab439`) with the words 'after the 14:12 PST power cycle; Quad's
   32/32 word open' on every row after 14:13 PST; `git fetch origin ltx-rt` (tip still 866e64f2e43c?), then
   `ttp push --detach` from `tmp/land` (stop checks3 first if it still waits: `ttp detach --stop`).
+
+## State at 15:52 PST (run 7542) — READ THIS ONE FIRST
+
+- Quad's word (update of about 14:30 PST): rows of jobs that started after 14:14:24 PST need no mark and no rerun.
+- **Chains (logs still in `tt-project/state/runs/7523/`):** `t1891-fix9b` done (`CHAINFIX done`): w8b job 356 rc 0 184 s;
+  f4 (8192 B, line8k) job 359 rc 0 426 s, 18 of 18; f5 job 362 rc 0 150 s, 12 encode tries an arm, the 4 voice rows
+  equal off and on, new-voice encode 0.67 s split off against 0.115 s split on. `t1891-post2` on tree-95f258fedcf1:
+  p0 job 357 rc 7 567 s (cold kernel cache, ended by its own budget before a clip), p0r2 job 361 rc 0 546 s 1 clip,
+  p0b job 366 rc 0 273 s 1 clip, p1 = job 377 (18 clips, split on) queued behind task 1916's jobs 374 and 375,
+  starts about 15:57 PST. `t1891-flash9`: fA job 367 rc 0 160 s; fB = job 378 behind 377; fC after it.
+- `sum1891.py f3c f2 f2c f2b f4 f5 w1b p0 p0r2 p0b`: `SAME {"places": 18, "clips": 77, "frames_unequal": {},
+  "sound_unequal": {}}`, voice rows female0 231f7907efbd, female6 5e96ecb1b920, male0 378f240390b4, male1 80983bc7c7f8
+  (equal off and on in f5).
+- Checks: `t1891-checks3` passed, 4 checks on 95f258fedcf1 (the rerun of the 2 added tests was skipped: the checks
+  collect none of them; the CPU test runs by exact id, 7 passed).
+- origin/ltx-rt is still 866e64f2e43c at 15:49 PST. Box hours recorded for w8b, f4, f5, p0, p0r2, p0b, fA.
+- Notes: `ROWS hang fix, times:` at 15:48 PST (p1 ends about 16:06 PST; fix on ltx-rt about 16:25 PST, latest 16:45).
+
+**Next step:** when `grep '^CHAINPOST p1 rc' tt-project/state/runs/7523/t1891-post2.log` shows `rc: 0 ..., least clips
+18 of 18` and `sum1891.py ... p1` still says SAME with nothing unequal: `git fetch origin ltx-rt` (tip 866e64f2e43c?),
+`cd tmp/land && ttp push --detach`; then the `landed:` note, serve file line 1 by rename, `ROWS hang fix:` note (own,
+`--reply 7879e336769ab439`), reply `aeee52ee9f426306`, `ttp obligation receipt o932`, box hours for p1, fB, fC; then
+the Flash packet and the second commit (`tmp/land2`, 7a44eab446a7; its own tell-first note `--reply e507442db34a726d`).
