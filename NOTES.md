@@ -23,4 +23,9 @@
 See the bottom section "State" (updated as jobs go).
 
 ## State
-- 13:40 PST: nothing staged on the box yet, no job sent.
+- 13:55 PST: update of 13:39 PST acked (go confirmed, no load key in notes, serving note to thread 2b6c5549fcdfea25 per kind).
+- Rig: tt-project/t1916/job1916.sh (task 1908's job script, folder t1916, kernel path left at t1908's tree),
+  drive1908.py (unchanged), chain.sh (7 cells, compares with the forward-first hashes; rows in tt-project/t1916/rows,
+  verdict lines in tt-project/t1916/proof.log, broker state in tt-project/t1916/broker).
+- Next: stage /mnt/raid/smarton/fasth3-d30u08/t1916 (tree-6529b06a6551 with COMMIT, bin, job.env, in), ledger entry,
+  `ttp detach t1916-chain --idle-ok ... --step none -- bash tt-project/t1916/chain.sh`, then the seconds job.
