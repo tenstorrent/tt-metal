@@ -625,3 +625,53 @@ of the same key... see the code for what was chosen.
 
 Exact next step: write the split and its CPU test (tests under models/tt_dit/tests/unit/), run it against build
 /home/smarton/fasth3/data/builds/7521c0d87053, commit the code alone, stage on yyz2-d30u08, send the first 3c job.
+
+## State at 10:10 PST 12-14 (run 7437, after compaction 6): fix (1a) committed, job f1 sent
+
+- Fix (1a) = commit 07f7fdc43340 on this branch (code + test only; 39 lines in `models/tt_dit/layers/audio_ops.py`,
+  111 in `models/tt_dit/tests/unit/test_audio_halo_row_split.py`). `_t_neighbor_pad` cuts a row wider than the
+  mesh's real fabric payload (`ttnn.get_tt_fabric_max_payload_size_bytes()`, read, not hard-coded) into equal
+  channel pieces of whole 64 B (a last-dim fp32 concat is bit-exact only then), exchanges each and joins each
+  padded piece at once (the manager's two ping-pong buffers per shape: the third equal piece would overwrite the
+  first). 8192 B mesh: one exchange as before. 4352 B mesh: two pieces of 1024 channels (4096 B, also inside
+  neighborhood_attention.py's MAX_HALO_STICK_BYTES). CPU test: 7 passed (before black's reformat; rerun once).
+- Not landed. origin/ltx-rt = c1386094baad (10:07 PST). Landing = a land branch from origin/ltx-rt with a
+  cherry-pick of 07f7fdc43340 alone (150 added lines), after 3c holds; tell ltx-rt-mac first
+  (`ttp note --reply e507442db34a726d`); then the preset commit (pipeline_minimax_h3.py line 631,
+  `"audio_t_shard": False` -> True, `MINIMAX_H3_AUDIO_T_SHARD=0` keeps it off) as a second landing; then both
+  commits with the rows to the serving project (`ttp note --reply 7879e336769ab439`).
+- Box: `$L/t1891/tree-07f7fdc43340` = hard-link copy of tree-c1386094baad with COMMIT and audio_ops.py replaced
+  (sha256 54d2c4f32f8286d2 = this head's file; the old tree's file unchanged, b97aea840d4100bf).
+- Job f1, sent 10:05 PST (detached, `t1891-f1`, rc file `state/runs/7437/t1891-f1.rc`; probe
+  `send.sh probe yyz2-d30u08 1891 f1`): g6's exact command (hung at clip 3) on the new tree, arm on1:
+  `chainh.sh f1 $L/t1891/tree-07f7fdc43340 07f7fdc43340 on1 0 "<title>" T1891_LOAD=dit,traces T1891_TIMEOUT=60
+  T1891_CLIPS=20 T1891_SEEDS=41,42,42,42,43 T1891_VOICES=female6,male0,male0,female0,male1 T1891_UNTIMED=1
+  T1891_FIRST_CLIP_S=80 T1891_KEYS=TT_DIT_WARM_BUILD_ONLY=1,TT_METAL_KERNEL_PREWARM=1,TT_DIT_CACHE_VERIFY=1,
+  T1891_KEEP=1,T1891_NEWVOICE=1,T1891_TAIL=40,T1891_TAIL_WHOLE=0,T1891_MESH=serving,
+  TT_METAL_DISPATCH_TIMEOUT_COMMAND_TO_EXECUTE=$L/t1891/bin/triage1891.sh` with CHAINH_QUIET=0.
+  Read: `out/f1/rows.jsonl` clip rows (18 expected; g7 took 470 s), `sha`/`sound_sha` against g7's
+  (`out/g7/rows.jsonl`: same requests, unsplit exchange at 8192 B; female6/41 733913/1a3922, male0/42
+  b35bb3/029f0b, female0/42 00912d/3904fc, male1/43 5c3d6a/43b852): equal = the split-and-join is bit-exact
+  on the device. A hang here is the 5th of 5: then stop, send nothing, copy `cwd/generated/inspector`.
+- Order o938 (10:05 PST update): proofs of a tree for serving run on serving's set, the voice path included.
+  f1 is ring + 4352 B; serving opens the line fabric. Driver: `T1891_MESH=line` (line_params + l1_small 32768 +
+  640 MiB trace region) and `line8k` (line_params_8k) added; copy drive1891.py to `$L/t1891/bin/` only while no
+  t1891 job runs.
+- Jobs left for 3c-3e (each <= 600 s, one FastH3 job at a time, device-lint runs inside send.sh):
+  f2 = f1 on `T1891_MESH=line` (second 18-clip job, serving's real set);
+  f3 = arms `off,on1` on `line`, T1891_CLIPS=5 (set-up 165 s + 48 s first clip + 16 s a clip per arm), default
+  quiet timing (CHAINH_QUIET unset = BROKER_BOX_QUIET=1): same-job byte equality of voice rows and clips (3c, 3e)
+  and the new-voice encode seconds split on against split off (3d; `sections_s.encoder` and the wave rows; the
+  old split at 8192 B read 0.11 s, unsharded 0.69 s at serving);
+  f4 = f1 on `T1891_MESH=line8k` (the same sequence on line_params_8k).
+- (1b) proposal for the op (no pull request or issue; hand-off only): in
+  `ttnn/cpp/ttnn/operations/experimental/ccl/neighbor_pad_async/device/neighbor_pad_async_device_operation.cpp`,
+  `NeighborPadAsyncDeviceOperation::validate_on_program_cache_miss`, beside the existing TT_FATALs:
+  `const auto row_bytes = input.logical_shape()[-1] * input.element_size();`
+  `TT_FATAL(row_bytes <= tt::tt_fabric::get_tt_fabric_max_payload_size_bytes(), "neighbor_pad_async sends one row
+  as one fabric packet: a row of {} B does not fit the {} B payload", row_bytes, <payload>);`
+  (the writer kernels `minimal_default_writer.cpp` / `local_copy_writer.cpp` send a page = one row with no split).
+- Denoise-trace point (by design per the serving project): pipeline_minimax_h3.py line 2507,
+  `keep = kept_vae and not (self.trace_denoise and self.audio_t_shard and ttnn.using_distributed_env())`.
+- Hand-off still needs: `cells` (7), the chat `message`, the 09:25/09:19 receipt slip in context_gaps, follow-ups
+  (s3 for the set-up dependence cause + CPU reference).

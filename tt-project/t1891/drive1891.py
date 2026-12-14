@@ -676,6 +676,19 @@ def _run(mesh_device):
 
 
 _MESHES = GALAXY_MESHES[:1]
+if os.environ.get("T1891_MESH") in ("line", "line8k"):
+    # The serving worker opens the line fabric (FABRIC_1D), not the ring: "line" is its real set (default 4352 B
+    # payload, l1_small_size 32768, 640 MiB trace region), "line8k" the same with the tree's 8192 B payload.
+    import models.tt_dit.utils.test as _mesh_rows
+
+    _line = _mesh_rows.line_params if os.environ["T1891_MESH"] == "line" else _mesh_rows.line_params_8k
+    _MESHES = [
+        pytest.param(
+            (4, 8),
+            {**_line, "trace_region_size": 640 << 20, "l1_small_size": 32768},
+            id="4x8_" + os.environ["T1891_MESH"],
+        )
+    ]
 if os.environ.get("T1891_MESH") == "serving":
     # The serving worker's device params (ltx_server/worker.py, the mesh open): the fabric's default packet payload
     # (4352 B; the tree's test row asks for 8192 B), l1_small_size 32768 (the row: 65536), its 640 MiB trace region.
