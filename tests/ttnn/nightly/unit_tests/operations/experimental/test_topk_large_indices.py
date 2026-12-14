@@ -1661,17 +1661,12 @@ def test_topk_large_indices_metadata_matches_scalar_ties(device, valid_end, grid
     "valid_end", [56320, 71680, 102400, 204800], ids=["end56320", "end71680", "end102400", "end204800"]
 )
 def test_topk_large_indices_long_rows_ties(device, valid_end, grid):
-    """Long rows with bf16 ties: past 32 K' chunks a row is reduced in 32-chunk segments joined by the unfused
-    (value-only) merge, so the fused cross-core join of #63408 does not cover it.
-
-    33-64 chunks (two segments) still match a single-core reduction by construction: both run the same single
-    s0 + s1 unfused merge. From 65 chunks (three or more segments) a split row associates the merges differently
-    from a single core ((s0 + s1) + s2 vs s0 + (s1 + s2)), so its order and selected set can differ.
-
-    Asserted: the scalar and metadata bounds (eager and traced) return the same order, since both plan the same
-    segments and the same cut. Logged, not asserted: the order against a longer bound over the same real
-    columns (the same tokens in a full chunk), which can differ once either bound passes 32 chunks. 28 chunks
-    is fused; 35 and 50 are two segments; 100 is four."""
+    """Long rows with bf16 ties: past 32 K' chunks a row is reduced in 32-chunk segments joined by unfused merges,
+    which order equal values by the tie keys stamped before each merge, as the fused stamp orders them within one
+    piece. So neither the bound form nor the bound's length changes the order: the scalar and metadata bounds, and a
+    longer bound over the same real columns (-inf past valid_end), all return the same order. 28 chunks is fused; 35
+    and 50 are two segments; 100 is four, which a split row also associates differently from a single core
+    ((s0 + s1) + s2 vs s0 + (s1 + s2))."""
     k, num_rows = 2048, 160
     n = 131072 if valid_end <= 131072 else 262144
     torch_input = torch.randn(num_rows, n, generator=torch.Generator().manual_seed(56320))
@@ -1707,5 +1702,82 @@ def test_topk_large_indices_long_rows_ties(device, valid_end, grid):
             f"long end={valid_end} ({chunks} chunks) grid={grid} scalar vs {label}: {len(differ)} of {num_rows} rows "
             f"differ (rows >= 108: {sum(r >= 108 for r in differ)}), {len(set_differ)} as sets"
         )
-        if label == "metadata":
-            assert not differ, f"end={valid_end} grid={grid}: scalar vs metadata: {len(differ)} rows differ"
+        assert not differ, f"end={valid_end} grid={grid}: scalar vs {label}: {len(differ)} rows differ"
+
+
+def _stamp_order_reference(torch_input: torch.Tensor, k: int) -> torch.Tensor:
+    """The order the op returns, for K' 1024 and 2048: by value, and equal values in the order of the fused stamp
+    [bf16 value | chunk | tile coordinate]. SFPSWAP compares that word sign-magnitude, so among equal values a
+    positive one puts the later position first and a negative one the earlier, where "later" means a later
+    K'-element chunk, or within a chunk a larger tile coordinate (column * 64 + tile * 32 + row of the element's place in
+    the chunk's 32x32 tiles). A row past 32 chunks keeps that order across chunks. -inf picks come back as 2^32 - 1."""
+    rows, n = torch_input.shape
+    chunk = 1024 if k <= 1024 else 2048
+    bits = torch_input.contiguous().view(torch.int16).to(torch.int64) & 0xFFFF
+    position = torch.arange(n, dtype=torch.int64)
+    offset = position % chunk
+    tile = (offset >> 10) & 1
+    tile_row = ((offset >> 9) & 1) * 16 + ((offset >> 4) & 15)
+    tile_col = ((offset >> 8) & 1) * 16 + (offset & 15)
+    stamp = (position // chunk) * 2048 + tile_col * 64 + tile * 32 + tile_row
+    negative = (bits >> 15) & 1
+    magnitude = bits & 0x7FFF
+    value = torch.where(negative == 1, -magnitude - 1, magnitude)
+    key = value * (1 << 40) + torch.where(negative == 1, -stamp, stamp)
+    order = torch.argsort(key, dim=-1, descending=True, stable=True)[:, :k]
+    picked = torch.gather(torch_input.float(), -1, order)
+    return torch.where(torch.isneginf(picked), torch.full_like(order, 0xFFFFFFFF), order)
+
+
+def _make_sparse_tie_rows(num_rows: int, n: int, span: int, entries: int, levels: int, seed: int) -> torch.Tensor:
+    """Rows of `entries` finite values at random positions below `span`, drawn from `levels` bf16 values (most of
+    them negative, as an indexer's logits are), everything else -inf: few keys, nearly all tied, so a tie order that
+    depends on how the row was reduced shows at once."""
+    generator = torch.Generator().manual_seed(seed)
+    pool = -3.0 + torch.arange(levels, dtype=torch.float32) * (5.0 / levels)
+    rows = torch.full((num_rows, n), float("-inf"))
+    for row in range(num_rows):
+        positions = torch.randperm(span, generator=generator)[:entries]
+        rows[row, positions] = pool[torch.randint(0, levels, (entries,), generator=generator)]
+    return rows.to(torch.bfloat16)
+
+
+@pytest.mark.parametrize("num_rows", [1, 3, 128], ids=lambda v: f"rows{v}")
+def test_topk_large_indices_tie_order_does_not_depend_on_valid_length(device, num_rows):
+    """The same row must come back in the same order whatever valid_length covers it. Hy4's sparse attention sums
+    the picked keys in the order this op returns them, so a prompt prefilled in different passes (different
+    valid_length for the same query row) got different KV caches: a row of at most 32 K' chunks (65536) is reduced in
+    one fused piece that orders equal values by position, a longer one in 32-chunk segments whose unfused merge
+    compared values alone. 64 tied keys are enough to show it. Rows of 1 and 3 are halved across core pairs (3: on
+    cores of their own), 128 fill the grid with whole rows on the thread split plus leftover halves."""
+    k, n = 2048, 133120
+    torch_input = _make_sparse_tie_rows(num_rows, n, span=65536, entries=64, levels=6, seed=num_rows)
+    tt_input = _to_device(torch_input, device)
+    expected = _stamp_order_reference(torch_input, k)
+    for valid_length in (65536, 66560, 131072, 133120):
+        out = ttnn.experimental.topk_large_indices(tt_input, k=k, valid_length=valid_length)
+        got = ttnn.to_torch(out, dtype=torch.uint32).to(torch.int64).reshape(num_rows, k)
+        differ = [r for r in range(num_rows) if not torch.equal(got[r], expected[r])]
+        assert not differ, (
+            f"valid_length={valid_length}: {len(differ)} of {num_rows} rows not in the one-piece (fused) order; "
+            f"row {differ[0]}: got {got[differ[0], :8].tolist()} expected {expected[differ[0], :8].tolist()}"
+        )
+
+
+@pytest.mark.parametrize("k", [1024, 2048])
+@pytest.mark.parametrize("grid", ["default", "one_core"])
+def test_topk_large_indices_tie_order_across_segments(device, k, grid):
+    """Tied keys in several 32-chunk segments (and, on the default grid, in both halves of a core pair) come back in
+    the fused order extended across segments: the unfused merges carry tie keys, so a row longer than one segment
+    keeps one order however it was cut. K' 1024 segments are 32768 wide."""
+    n = 262144
+    torch_input = _make_sparse_tie_rows(3, n, span=n, entries=4096, levels=8, seed=k)
+    tt_input = _to_device(torch_input, device)
+    kwargs = {"sub_core_grids": _rect_core_grid(0, 0, 0)} if grid == "one_core" else {}
+    for valid_length in (196608, 198656, n):
+        bounded = torch_input.clone()
+        bounded[:, valid_length:] = float("-inf")
+        reference = _stamp_order_reference(bounded, k)
+        out = ttnn.experimental.topk_large_indices(tt_input, k=k, valid_length=valid_length, **kwargs)
+        got = ttnn.to_torch(out, dtype=torch.uint32).to(torch.int64).reshape(3, k)
+        assert_equal(got, reference)
