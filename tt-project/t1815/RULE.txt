@@ -1,0 +1,11 @@
+Task 1815 (Flash 4-step dense, first forward at two-thirds size, against its 4-step dense twin). Written 18:32 PST 12-13, before any clip.
+
+The only line of this task (step 6, the correction try):
+  'flattened' = after the serving host's brightness correction is applied to the arm clip, the arm's mean luma
+  at each frame 0-12 is within 1.0 grey level of the twin's (the twin is the raw 4-step dense clip of the same
+  seed, kind and noise). Every one of the 13 frames must be within 1.0; one frame over is 'flattened: no'.
+  It is answered per clip (three text arm clips; the first + last ones too if the serving rule covers them).
+
+No other pass or miss line. This job reports a trade (seconds against head dip, flicker, detail, background) and
+gives no verdict on the lever. The lever is our own (not on Flash's card), is turned on nowhere, and is the owner's call.
+luma lines are read on raw clips; the serving host corrects them for users.
