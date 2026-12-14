@@ -5,6 +5,7 @@
 # The reference voices are rows/snd/ref-male3.npy and ref-female0.npy (task 1898's 16 kHz copies of vr9's voices).
 import importlib.util
 import json
+import subprocess
 import sys
 from pathlib import Path
 
@@ -41,7 +42,12 @@ def prep(clips, rows):
         mp4 = clips / f"{tag}.mp4"
         if not mp4.exists():
             continue
-        x, rate = r86.load_sound(mp4, None)
+        # the ECAPA environment has no `av`: the track is decoded to a float wav by ffmpeg, as the file holds it
+        wav = rows / "snd" / f"{tag}.track.wav"
+        subprocess.run(
+            ["ffmpeg", "-loglevel", "error", "-y", "-i", str(mp4), "-vn", "-c:a", "pcm_f32le", str(wav)], check=True
+        )
+        x, rate = r86.load_sound(wav, None)
         st = r86.sound_stats(x, rate)
         np.save(rows / "snd" / f"{tag}.npy", r86.to16k(x, rate))
         raw = clips / f"{tag}.npy"
