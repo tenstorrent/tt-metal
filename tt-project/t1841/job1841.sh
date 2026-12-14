@@ -44,7 +44,10 @@ if [ ! -e $T/setup.ok ]; then
 fi
 [ "${1:-}" = setup ] && { say "set-up done"; exit 0; }
 [ -e $OUT/DONE ] && { say "already done"; exit 0; }
-[ -e $OUT/text-state.pt ] || cp $T/seed/$C/text-state.* $OUT/
+if [ ! -e $OUT/text-state.pt ]; then
+  (cd $T && sha256sum -c --quiet SEED.sha256) || { say "STOP: no text state yet, or it does not hash to SEED.sha256"; exit 6; }
+  cp $T/seed/$C/text-state.* $OUT/
+fi
 [ -e $OUT/text-state.pt ] || { say "STOP: no text state in $T/seed/$C"; exit 6; }
 avail=$(awk '/MemAvailable/ {print int($2 / 1048576)}' /proc/meminfo)
 [ "$avail" -ge 200 ] || { say "STOP: only ${avail} GB of memory available, the render needs 200"; exit 6; }
