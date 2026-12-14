@@ -1976,8 +1976,7 @@
   sp_config: sc1
 
 
-# Kimi-K3.1, as Kimi-K3 above: PCCs its golden's 8192-token prompt, batch 1 at kimi_k3_1.json's 100 slots, batch 4 at
-# kimi_k3_1_packed.json's 90 (stage 6 of the full pipeline runs out of DRAM at 95).
+# Kimi-K3.1 checks its 8192-token golden prompt at the SC4 slot counts from the plain and packed manifests.
 - name: "(Kimi-K3.1) disaggregated prefill L24 2x[4,4] KV accuracy 8k@2.5k + perf 1M@2.5k, batch 1 + batch 4, SC1"
   cmd: |
     set -euo pipefail
