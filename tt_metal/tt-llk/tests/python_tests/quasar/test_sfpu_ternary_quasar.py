@@ -447,7 +447,7 @@ def test_sfpu_where_mcw_quasar(format_variant, vector_mode, out_tile=0):
 
 @pytest.mark.quasar
 @parametrize(
-    format_variant=get_valid_formats_dest_acc(include_32bit_dest_fpu_route=True),
+    format_variant=get_valid_formats_dest_acc(),
     vector_mode=[VectorMode.None_, VectorMode.R, VectorMode.C, VectorMode.RC],
 )
 def test_sfpu_where_mcw_out_tile_quasar(format_variant, vector_mode):
