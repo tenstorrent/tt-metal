@@ -180,6 +180,7 @@ target_sources(
             moreh_softmax_backward/moreh_softmax_backward.hpp
             moreh_softmax_backward/moreh_softmax_backward_nanobind.hpp
             moreh_softmax_backward/device/moreh_softmax_backward_device_operation.hpp
+            moreh_softmax_backward/device/kernels/moreh_softmax_backward_dominant.hpp
             # moreh_sum/
             moreh_sum/moreh_sum.hpp
             moreh_sum/moreh_sum_nanobind.hpp

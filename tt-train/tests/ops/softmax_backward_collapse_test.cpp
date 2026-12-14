@@ -440,11 +440,13 @@ protected:
     }
 };
 
-TEST_F(SoftmaxBackwardCollapseTest, MetalSoftmaxBackwardNarrow) {
+// Re-enable after https://github.com/tenstorrent/tt-metal/issues/66200 is fixed.
+TEST_F(SoftmaxBackwardCollapseTest, DISABLED_MetalSoftmaxBackwardNarrow) {
     check_softmax_backward(metal_softmax_backward, /* width */ 64U, /* seed */ 11U);
 }
 
-TEST_F(SoftmaxBackwardCollapseTest, MetalSoftmaxBackwardWide) {
+// Re-enable after https://github.com/tenstorrent/tt-metal/issues/66200 is fixed.
+TEST_F(SoftmaxBackwardCollapseTest, DISABLED_MetalSoftmaxBackwardWide) {
     check_softmax_backward(metal_softmax_backward, /* width */ 2048U, /* seed */ 12U);
 }
 

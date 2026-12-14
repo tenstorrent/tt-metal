@@ -298,5 +298,5 @@ def test_moreh_softmax_backward_peaked_rows(dim, width, strategy, op, device):
         actual = -actual
 
     error = (actual - expected).abs()
-    assert not (error > tolerance)[is_dominant].any(), (error / tolerance)[is_dominant]
-    assert not (error > tolerance)[~is_dominant].any(), (error / tolerance)[~is_dominant].max()
+    assert (error <= tolerance)[is_dominant].all(), (error / tolerance)[is_dominant]
+    assert (error <= tolerance)[~is_dominant].all(), (error / tolerance)[~is_dominant].max()
