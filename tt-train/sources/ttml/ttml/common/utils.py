@@ -182,7 +182,7 @@ def unpermute_proj_rows(w: np.ndarray, n_heads: int, rotary_dim: int | None = No
     per_head = rows // n_heads
     if rotary_dim is not None and rotary_dim != per_head:
         if rotary_dim % 2 != 0 or not 0 < rotary_dim < per_head:
-            raise RuntimeError(f"rotary_dim {rotary_dim} must be even and in (0, rows per head {per_head}]")
+            raise RuntimeError(f"rotary_dim {rotary_dim} must be even and in (0, rows per head {per_head})")
         tail = w.shape[1:]
         heads = w.reshape(n_heads, per_head, *tail)
         rotated = unpermute_proj_rows(heads[:, :rotary_dim].reshape(n_heads * rotary_dim, *tail), n_heads)
