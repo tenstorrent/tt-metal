@@ -676,3 +676,19 @@ After the table: step-value line (equal), then the control's forwards 3-6 (`cmp/
   FINAL line (`ROWS flash authors bf16 clip vs fp32: ...`) beside ours, reply to ltx-rt-mac
   (`ttp note --reply 099500074bcf7011`), add the rows here. No device job, no render, no fix (order 5751: ltx-rt-mac
   owns what to do). The hand-off text is built by `tmp/mkresult.py [clip line]`.
+
+## State at 02:59 PST 12-14 (task 1877): the control is still in its decode; the finish runs with no model run
+
+- Probe `tt-project/t1843/probe1843c.sh` said not yet at 02:51, 02:55 and 02:57 PST. At 02:58 PST pid 2113660 on
+  yyz2-d30u08 was paused again (state T, by another task's quiet kit; it ran from about 02:47 to 02:57 PST): never
+  signal it. Decode began 02:25:42 PST; no mp4 yet; watcher `watch1843.sh` (pid 2354453) is alive and writes
+  `cmp/OK-refend` when the control ends.
+- The steps left are in `tt-project/t1843/finish1877.sh` (commit 6237c0460bf8), the wait's `on_pass_cmd`: it runs
+  `clip1843.sh`, builds the texts with `finish1877.py`, posts the `ROWS flash authors bf16 clip vs fp32` note, replies
+  to ltx-rt-mac on note 099500074bcf7011, appends the rows here with tp-commit and writes the `done` hand-off.
+  Markers and texts: `/home/smarton/fasth3/data/flash-drift/t1843/finish1877/` (SENT-note, SENT-reply: a rerun skips
+  what was sent).
+- It exits 1 and wakes a run when the control left no clip, when the backstop (04:30 PST) passed with no
+  `cmp/OK-refend`, or when a send failed. Then: read its one line; no clip means quoting the last 20 lines of
+  `run.log` in the hand-off and not rerunning; a control still paused or decoding means the same wait again with a
+  later backstop (`T1843_BACKSTOP=<epoch>` before the probe command).
