@@ -1,0 +1,58 @@
+RULE of task 1808 (written 2026-12-13 18:06 PST, before any clip of this task exists; not rewritten once one does)
+
+Model: HyperFlow H3 Flash (VideoRebirthAI/hyperflow-h3-flash), 6 forwards, dense, full size, 10 s 1344x768 (243 frames),
+seeds 42, 43, 44, tree b5fe2096ada7 over build a29b7b89691c, on yyz2-d30u08 (or yyz2-c21u08 after 19:10 PST), built as
+task 1793 built it (ref2va_bf16 for a job with a reference: MINIMAX_H3_LOWRES_STEPS=0 H3_SOL_ATTN=0; fl2va_bf16 for a
+plain job; fsdp off; MINIMAX_H3_DYNAMIC_LENGTH=0, LTX_TRACED=1).
+
+== Voice arms (the man scene and the voice of task 1793: same prompt.txt, same voice.wav, same first.png) ==
+  a   voice alone: references = [the voice]; no start picture, no last picture (the card's own job kind).
+  b   voice + start picture only: references = [start picture (anchor first), the voice]; no last picture.
+  c   voice + start + last pictures: task 1793's clips (out/voice/ref) stand in, if their noise hashes match.
+  at  the plain text twin of a: task t2va, the prompt only.
+  bt  the plain twin of b: task t2va, the prompt and the start picture (image=). Rendered if the window allows.
+  ct  the plain twin of c: task 1793's clips (out/voice/fl).
+Noise: every arm of a seed starts from the same video noise and the same audio noise, the ones task 1793's clips had:
+the driver draws task 1793's stream from the seed (the condition noise of two pictures, then the video noise, then the
+audio noise); arms a and at use its video and audio noise and no condition noise; arms b and bt also take the first
+picture's share of its condition noise (the first rows). Each is a sample the served code could draw. The sha256 of
+the video and the audio noise is in each clip's row; arm c stands in only where both equal task 1793's.
+Voice held on a seed: likeness (ECAPA cosine of the clip's sound against the reference voice, measure1735.py, the
+measure of tasks 1735 and 1793) at or over 0.68. The line is not moved. An arm holds the voice at 3 of 3 seeds; k of 3
+is reported per arm. The twin's likeness is the floor beside it.
+Lines beside it, per arm and seed (none of them moves the verdict):
+- the transcript against the spoken line (wer, faster-whisper, as in task 1793);
+- loudness (LUFS, integrated), peak, clipped share of samples;
+- still-area flicker (h3_clip_measures.still_flicker of the tree) of the arm against its twin of the same seed at
+  equal encode (both read from the raw frames): a against at, b against bt (if bt was not rendered: no flicker verdict
+  for b, the figure only), c against ct (on record);
+- seconds per clip (wall of the pipeline call, the first clip of each shape left out) with the logical and the padded
+  length, and the per-step and stage times of the tree's own lines; host load with each clip.
+- luma lines are read on raw clips; the serving host corrects them for users
+  raw luma of b against the start picture at frames 0 / 8 / 24 / 120, beside bt.
+PSNR, PCC and audio cosine are a first pass only; the sound is judged on its own quality (likeness, transcript,
+loudness). A first-pass miss is reported with its numbers, never as a drop.
+
+== Sound cause (no clip): why the sound sits near -12 LUFS with full-scale peaks ==
+Read from task 1793's logs and the tree's code: whether the loudness step (-18.0 LUFS, -6 dBFS limit) is skipped on
+the Flash path or the level is the model's own. The answer names the place in the code and what a fix takes.
+
+== Sheet cell with a marked character (start + last pictures of task 1793's pictures cell, same prompt.txt) ==
+Sheet: task 1789's sheet (the cat in neither picture) with the cat repainted so the prompt's words ("the cat", no
+colour, no marking) and a plain twin cannot produce it. The marks, named before any clip:
+  M1  the coat is blue: clear blue fur (cobalt / sky blue, hue about 190..260 degrees, saturated) where the sheet of
+      task 1789 had ginger fur. No real cat has it; grey, blue-grey ("russian blue"), white, black, brown and ginger
+      coats do not count.
+  M2  the paws stay white (as on the sheet).
+Cell: references = [the marked sheet, start picture (anchor first), last picture (anchor last)], task ref2va.
+Twin: task 1793's plain first + last clips (out/pics/fl) stand in if the hashes of the pictures' condition noise, the
+video noise and the audio noise equal theirs; the sheet's noise block comes from a second generator (seed + 3000003),
+as in task 1793.
+Sheet held on a seed: by the look at frames 8 / 24 / 60 / 120 / 180 / 235, beside the sheet, the cell shows a cat
+with M1 (the blue coat) and the twin shows no blue-coated cat. M2 is reported beside it and does not decide alone.
+A cat with another coat in the cell: not held. No cat in the cell at any of the six frames: not held. If the twin
+shows a blue-coated cat too: "not told apart". The model holds the marked sheet at 3 of 3 seeds; k of 3 is reported.
+First pass only (the look decides): the share of blue-fur pixels (hue 190..260 degrees, saturation > 0.38, value >
+0.25) in the best window of the six look frames, cell against twin and against the start picture.
+Lines beside it: runs N of 3; still-area flicker of the cell against its twin; seconds per clip with the padded
+length; faults seen in the look. No VBench run.
