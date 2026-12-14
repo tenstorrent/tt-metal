@@ -8,7 +8,7 @@ multiplier's width, the phase decomposition, the pre-carry flush and the
 rounding on every Dest write. See `README.md`, "The FPU computes".
 """
 
-from typing import Optional, Tuple
+from typing import FrozenSet, Optional, Sequence, Tuple
 
 import torch
 from helpers.format_config import DataFormat
@@ -27,6 +27,7 @@ from .fidelity import (
     fidelity_phases,
     min_normal_exponent,
     pre_carry_dead_lanes,
+    scheduled_phases,
     warn_unmodelled_split,
 )
 from .warn import warn_dest_ties_unmodelled
@@ -49,6 +50,7 @@ class Fpu:
         mantissa_split: Optional[Tuple[int, int]] = None,
         multiplier_srcA_bits: Optional[int] = None,
         dest_ties_away: Optional[bool] = None,
+        low_mantissa_src_formats: Optional[FrozenSet[DataFormat]] = None,
     ) -> None:
         # Mantissa bits the multiplier takes per phase, as (srcA, srcB).
         self.mantissa_split = mantissa_split
@@ -60,6 +62,11 @@ class Fpu:
         # 16-bit Dest write: True for ties away from zero, False for to even,
         # None for an architecture where it is unknown.
         self.dest_ties_away = dest_ties_away
+
+        # Src formats carrying low mantissa bits, so a phase that reads them
+        # is worth issuing. None where the FPU runs every requested phase
+        # whatever the format.
+        self.low_mantissa_src_formats = low_mantissa_src_formats
 
         self.l1 = l1
 
@@ -118,9 +125,21 @@ class Fpu:
         """
         return self.mantissa_split is not None and not in_format.is_integer()
 
-    def phases(self, math_fidelity: MathFidelity) -> range:
-        """The phase indices a multiply at `math_fidelity` runs."""
-        return fidelity_phases(math_fidelity)
+    def phases(
+        self,
+        math_fidelity: MathFidelity,
+        srcA_format: Optional[DataFormat] = None,
+        srcB_format: Optional[DataFormat] = None,
+    ) -> Sequence[int]:
+        """The phase indices a multiply at `math_fidelity` runs.
+
+        With both src formats named, an architecture that skips the phases a
+        narrow operand cannot feed returns only the ones it issues.
+        """
+        low = self.low_mantissa_src_formats
+        if low is None or srcA_format is None or srcB_format is None:
+            return fidelity_phases(math_fidelity)
+        return scheduled_phases(math_fidelity, srcA_format in low, srcB_format in low)
 
     def warn_split_unmodelled(self, trace_label: str) -> None:
         """Say so when a multiply here falls back to the exact product.
@@ -240,10 +259,16 @@ class Fpu:
     def _accumulate(values: torch.Tensor, current: torch.Tensor) -> torch.Tensor:
         """Add a new result to what Dest holds, in a type exact for both.
 
-        The width follows the values, not `dest_format`. Narrowing happens
-        afterwards in :func:`..storage.to_dest_storage`.
+        The width follows the values, not `dest_format`, so a result carried in
+        more than fp32 keeps it here. Narrowing to fp32 first would round the
+        result and then round the sum, where the hardware rounds once, on the
+        way out through :func:`..storage.to_dest_storage`.
         """
-        wide = torch.float32 if values.dtype.is_floating_point else torch.int64
+        wide = (
+            torch.promote_types(values.dtype, torch.float32)
+            if values.dtype.is_floating_point
+            else torch.int64
+        )
         return current.to(wide) + values.to(wide)
 
     def dest_to_src(

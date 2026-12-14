@@ -54,6 +54,26 @@ PHASE_OPERAND_HALVES = (
 )
 
 
+def scheduled_phases(
+    math_fidelity: MathFidelity, srcA_wide: bool, srcB_wide: bool
+) -> Tuple[int, ...]:
+    """The phases an FPU issues when a narrow src has no low bits to feed one.
+
+    Phase 1 reads srcA's low mantissa bits, phase 2 srcB's and phase 3 both, so
+    an operand whose format carries none drops the phases that would read it.
+    Mirrors ``math_fidelity_schedule`` in Quasar's ``cmath_common.h``.
+    """
+    requested = FIDELITY_PHASES[math_fidelity]
+    phases = [0]
+    if srcA_wide and requested > 1:
+        phases.append(1)
+    if srcB_wide and requested > 2:
+        phases.append(2)
+    if srcA_wide and srcB_wide and requested > 3:
+        phases.append(3)
+    return tuple(phases)
+
+
 def fidelity_phases(math_fidelity: MathFidelity) -> range:
     """The phase numbers to loop over for a multiply at `math_fidelity`.
 

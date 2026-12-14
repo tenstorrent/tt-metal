@@ -162,15 +162,15 @@ def test_update_args_moves_topk_to_the_new_input(device, builder, command_lists)
     assert torch.equal(ttnn.to_torch(indices), expected_indices)
 
 
-# topk picks the single-core factory (Metal 2.0, bindable) or the multi-core one (still a ProgramDescriptor factory)
-# from the input width. A recording that reaches the multi-core factory fails, with or without a CmdListParam.
+# topk picks the single-core factory (bindable) or the multi-core one from the input width. The multi-core factory
+# gathers in L1 tensors it frees after each call, so a recording that reaches it fails, with or without a CmdListParam.
 @skip_for_slow_dispatch()
 def test_topk_recording_is_rejected_when_the_multi_core_factory_is_selected(device, builder, expect_error):
     if device.arch() == ttnn.device.Arch.QUASAR:
         pytest.skip("Quasar has no multi-core topk factory")
     device_input = to_device(device, distinct_rows((1, 1, 32, 8192), 0).float() % 256)
     with builder:
-        with expect_error(RuntimeError, "Command lists only support Metal 2.0 programs"):
+        with expect_error(RuntimeError, "cannot run while a CommandListBuilder is recording"):
             ttnn.topk(input_tensor=ttnn.CmdListParam(device_input, "x"), k=32, dim=-1)
 
 

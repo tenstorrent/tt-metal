@@ -54,6 +54,8 @@ from ttsim_error import parse_ttsim_error
 # is set. simulator_path() reads TT_METAL_SIMULATOR, then TT_UMD_SIMULATOR_PATH.
 _SIMULATOR_PATH = simulator_path() or None
 _IS_XDIST_WORKER = "PYTEST_XDIST_WORKER" in os.environ
+# A --forked child tears the module fixtures down after its one test: name its CSVs apart from its siblings'.
+_WORKER_PID = os.getpid()
 # Skips ttexalens after setup_build fills the paths, and the session-end perf combine.
 _HARDWARE_FREE = os.environ.get("LLK_HARDWARE_FREE") == "1"
 _SHOULD_RUN_SIMULATOR = _IS_XDIST_WORKER or (
@@ -74,6 +76,7 @@ _TT_LLK_TOOLS_PYTHON = str(
 if _TT_LLK_TOOLS_PYTHON not in sys.path:
     sys.path.insert(0, _TT_LLK_TOOLS_PYTHON)
 
+import helpers.counters as counters
 import helpers.order_processing as order_processing
 import helpers.utils as utils_module
 import helpers.variant_collapse_check as variant_collapse_check
@@ -415,6 +418,34 @@ def pytest_addoption(parser):
     )
 
     parser.addoption(
+        "--perf-riscv-pmc",
+        action="store",
+        default=None,
+        metavar="EV3[,EV4]",
+        help="Also capture the RISC-V performance monitor of every TRISC per zone (Blackhole, Quasar): mcycle, minstret and "
+        "the two programmable counters. Each event is a number or event names joined with '+' (see "
+        "tools/include/perf_counters/riscv_pmc_*.h). Implies --dump-perf-counters.",
+    )
+
+    parser.addoption(
+        "--perf-noc-counters",
+        action="store",
+        default=None,
+        metavar="GROUPS",
+        help="Also capture the NoC interface counters of the tile per launch (Wormhole, Blackhole): a group mask or "
+        "MASTER, SLAVE, ATOMIC, ALL joined with '+'. Implies --dump-perf-counters.",
+    )
+
+    parser.addoption(
+        "--perf-router-counters",
+        action="store",
+        default=None,
+        metavar="OPTION",
+        help="Also capture the NoC router counters of the tile per launch (Blackhole): an option mask (virtual channels "
+        "in bits 0-15, banks from bit 16, bit 24 keeps channels apart) or ALL[+PER_VC]. Implies --dump-perf-counters.",
+    )
+
+    parser.addoption(
         "--dump-perf-counters",
         action="store_true",
         default=False,
@@ -517,9 +548,39 @@ def pytest_configure(config):
         raise pytest.UsageError(f"--bit-exact-runs must be >= 1, got {bit_exact_runs}")
     TestConfig.BIT_EXACT_RUNS = bit_exact_runs
 
+    family_options = {
+        name: config.getoption(name, default=None)
+        for name in (
+            "--perf-riscv-pmc",
+            "--perf-noc-counters",
+            "--perf-router-counters",
+        )
+    }
+    try:
+        if family_options["--perf-riscv-pmc"] is not None:
+            TestConfig.PERF_RISCV_EVENTS = counters.parse_riscv_events(
+                family_options["--perf-riscv-pmc"]
+            )
+        if family_options["--perf-noc-counters"] is not None:
+            TestConfig.PERF_NOC_GROUPS = counters.parse_noc_groups(
+                family_options["--perf-noc-counters"]
+            )
+        if family_options["--perf-router-counters"] is not None:
+            TestConfig.PERF_ROUTER_OPTION = counters.parse_router_option(
+                family_options["--perf-router-counters"]
+            )
+    except ValueError as error:
+        raise pytest.UsageError(str(error)) from error
+    for message in counters.family_warnings(
+        TestConfig.PERF_RISCV_EVENTS,
+        TestConfig.PERF_NOC_GROUPS,
+        TestConfig.PERF_ROUTER_OPTION,
+    ):
+        logger.warning(message)
+    # The families ride on the counter machinery and report through the raw counters CSV.
     TestConfig.DUMP_PERF_COUNTERS = config.getoption(
         "--dump-perf-counters", default=False
-    )
+    ) or any(value is not None for value in family_options.values())
     # --dump-perf-counters implies --enable-perf-counters
     TestConfig.ENABLE_PERF_COUNTERS = (
         config.getoption("--enable-perf-counters", default=False)
@@ -1372,6 +1433,17 @@ def _dump_perf_report(test_module: str, worker_id: str, report: PerfReport):
     post.dump_csv(TestConfig.PERF_DATA_DIR / f"{test_module}.{worker_id}.post.csv")
 
 
+_FORK_IDS: dict[int, str] = {}
+
+
+def _report_id(worker_id: str) -> str:
+    """A forked child's reports get their own name; pid and start time, as a pid can come back."""
+    pid = os.getpid()
+    if pid == _WORKER_PID:
+        return worker_id
+    return f"{worker_id}-{_FORK_IDS.setdefault(pid, f'{pid}{time.time_ns()}')}"
+
+
 @pytest.fixture(scope="module", autouse=True)
 def counter_report(request, worker_id):
     """Separate report for raw hardware counter CSV data (--dump-perf-counters)."""
@@ -1397,6 +1469,7 @@ def counter_report(request, worker_id):
     if PerfConfig.TEST_COUNTER == 0:
         return
 
+    worker_id = _report_id(worker_id)
     merged = _module_report(
         f"{test_module}.{worker_id}.counters",
         temp_report,
@@ -1426,6 +1499,7 @@ def perf_report(request, worker_id):
     if PerfConfig.TEST_COUNTER == 0:
         return
 
+    worker_id = _report_id(worker_id)
     _dump_perf_report(test_module, worker_id, temp_report)
     for shift, report in PerfConfig.SHIFT_REPORTS.items():
         with _shift_output(shift):

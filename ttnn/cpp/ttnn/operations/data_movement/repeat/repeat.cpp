@@ -271,7 +271,11 @@ std::optional<MemoryConfig> synthesize_sharded_mem_config(
     const MemoryConfig& mem_config,
     std::optional<ShardOrientation> orientation_hint) {
     auto synth = repeat::generate_repeat_shard_spec(
-        working_tensor, working_tensor.padded_shape(), mem_config.memory_layout(), orientation_hint);
+        working_tensor,
+        working_tensor.padded_shape(),
+        mem_config.memory_layout(),
+        mem_config.buffer_type(),
+        orientation_hint);
     if (!synth.has_value()) {
         return std::nullopt;
     }
@@ -323,7 +327,11 @@ MemoryConfig resolve_codegen_output_mem_config(
     const std::optional<ShardOrientation> orientation_hint =
         input_shard_spec.has_value() ? std::optional{input_shard_spec->orientation} : std::nullopt;
     const auto synthesized = repeat::generate_repeat_shard_spec(
-        working_tensor, out_spec.padded_shape(), output_mem_config.memory_layout(), orientation_hint);
+        working_tensor,
+        out_spec.padded_shape(),
+        output_mem_config.memory_layout(),
+        output_mem_config.buffer_type(),
+        orientation_hint);
     if (synthesized.has_value()) {
         return MemoryConfig(output_mem_config.memory_layout(), output_mem_config.buffer_type(), synthesized);
     }

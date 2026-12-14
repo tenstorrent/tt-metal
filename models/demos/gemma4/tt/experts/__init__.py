@@ -18,7 +18,7 @@ from .decode import FusedRouting, PackedRouting, decode_forward, decode_forward_
 from .prefill import create_prefill_sparsity, prefill_forward
 from .weights import ExpertWeights, load_expert_weights
 from models.common.utility_functions import is_blackhole
-from models.demos.gemma4.tt.ccl import ccl_allreduce, ccl_lane_gather_rows, ccl_lane_scatter_rows
+from models.demos.gemma4.tt.ccl import ccl_allreduce, ccl_lane_gather_rows, ccl_lane_scatter_rows, tp_reduce_deferred
 from models.demos.gemma4.tt.mesh_orientation import (
     dispatch_min_tokens_default,
     dispatch_prefill_default,
@@ -354,7 +354,11 @@ class Gemma4Experts:
             if pad_rows:
                 out = ttnn.slice(out, [0, 0, 0, 0], [1, 1, rows, out.shape[-1]])
             return out
-        if self._use_decode_kernel(hidden_states):
+        path = self._line_path(hidden_states)
+        if path in ("decode_kernel", "dispatch"):
+            # these sum over the chips themselves: a deferred TP reduce (sequence-parallel prefill) would sum them twice
+            assert not tp_reduce_deferred(), f"the {path} path returns the full sum; tp_partial_prefill excludes it"
+        if path == "decode_kernel":
             from models.demos.gemma4.tt.experts.moe_decode import kernel_decode_frame
 
             return self.moe_decode.forward(  # dense matrix or (values, indices)
@@ -362,16 +366,34 @@ class Gemma4Experts:
                 dense_routing,
                 decode=kernel_decode_frame(self.mesh_config, int(hidden_states.shape[2])),
             )
-        if self._use_local_routed(hidden_states):
+        if path == "local_routed":
             out = self.local_routed.forward(hidden_states, dense_routing)  # dense matrix or (values, indices)
             if self.mesh_config is not None and self.mesh_config.tp > 1:
                 out = ccl_allreduce(out, self.mesh_config, self.ccl_manager)
             return out
-        if self._use_dispatch(hidden_states):
+        if path == "dispatch":
             # dense matrix, or the router's (values, indices) with GEMMA4_MOE_DISPATCH_SPARSE_ROUTING=1
             return self.dispatch_experts.forward(hidden_states, dense_routing)
         assert not isinstance(dense_routing, tuple), "sparse routing only feeds the decode MoE kernel"
         return self._forward(hidden_states, dense_routing, combine=True)
+
+    def _line_path(self, hidden_states) -> str:
+        """The path ``__call__`` takes off the lane exchange for ``hidden_states``' rows: ``decode_kernel`` (the decode
+        MoE kernel frame), ``local_routed``, ``dispatch`` (token dispatch / combine) or ``sparse_matmul``."""
+        if self._use_decode_kernel(hidden_states):
+            return "decode_kernel"
+        if self._use_local_routed(hidden_states):
+            return "local_routed"
+        if self._use_dispatch(hidden_states):
+            return "dispatch"
+        return "sparse_matmul"
+
+    def tp_partial_prefill(self, hidden_states) -> bool:
+        """True when a prefill call on ``hidden_states``' rows sums the experts' outputs only through the TP-axis
+        ``ccl_allreduce`` (whole experts, ep 1: the local routed and sparse_matmul paths), which sequence-parallel
+        prefill defers (``deferred_tp_reduce``) to its reduce-scatter over rows. The token-dispatch and decode-kernel
+        paths return the full sum on every chip, so they keep the replicated rows."""
+        return self.ep == 1 and self._line_path(hidden_states) in ("local_routed", "sparse_matmul")
 
     def _use_decode_kernel(self, hidden_states):
         return self.moe_decode is not None and 1 < int(hidden_states.shape[2]) <= self.moe_decode.frame_rows

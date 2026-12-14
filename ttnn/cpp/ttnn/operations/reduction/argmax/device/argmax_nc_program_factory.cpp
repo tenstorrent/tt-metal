@@ -4,11 +4,13 @@
 
 #include "argmax_nc_device_operation.hpp"
 
-#include <tt-metalium/workload/legacy/circular_buffer_constants.h>
+#include <tt-metalium/workload/run_args/program_run_args.hpp>
+#include <tt-metalium/workload/specification/program_spec.hpp>
 #include <tt-metalium/workload/legacy/host_api.hpp>
 #include <tt-metalium/data_formats/tile_constants.hpp>
-#include <tt-metalium/workload/legacy/tensor_accessor_args.hpp>
 #include <tt-metalium/utils/work_split.hpp>
+
+#include "ttnn/operations/core/data_movement_kernel/datamovement_kernel_config.hpp"
 
 #include <utility>
 #include <vector>
@@ -47,12 +49,12 @@ std::pair<uint32_t, uint32_t> extract_nc_strides(const ShapeT& padded_shape, int
 
 }  // namespace
 
-ProgramDescriptor ArgMaxNCDeviceOperation::create_descriptor(
+ttnn::device_operation::ProgramArtifacts ArgMaxNCProgramFactory::create_program_artifacts(
     const ArgMaxNCParams& operation_attributes, const ArgMaxNCInputs& tensor_args, Tensor& tensor_return_value) {
     auto* device = tensor_args.input.device();
 
-    const auto& input = tensor_args.input;
-    const auto& output = tensor_return_value;
+    const auto& input = tensor_args.input.mesh_tensor();
+    const auto& output = tensor_return_value.mesh_tensor();
 
     const auto& input_shape = input.padded_shape();
     const int32_t rank = static_cast<int32_t>(input_shape.rank());
@@ -65,8 +67,8 @@ ProgramDescriptor ArgMaxNCDeviceOperation::create_descriptor(
 
     const DataFormat input_data_format = datatype_to_dataformat_converter(input.dtype());
     // Indices live entirely in DST: the compute kernel materializes them as
-    // uint32 via fill_tile_int<UInt32> rather than staging them through a CB.
-    // The uint32 result is packed straight to the UInt32 output CB (no typecast).
+    // uint32 via fill_tile_int<UInt32> rather than staging them through a DFB.
+    // The uint32 result is packed straight to the UInt32 output DFB (no typecast).
     const DataFormat output_data_format = datatype_to_dataformat_converter(output.dtype());
 
     const uint32_t input_tile_size = tile_size(input_data_format);
@@ -74,8 +76,6 @@ ProgramDescriptor ArgMaxNCDeviceOperation::create_descriptor(
 
     // packer_l1_acc is irrelevant here: argmax packs a single index result per
     // output tile, there is nothing to accumulate across passes.
-    // ComputeConfigDescriptor has no packer_l1_acc field, and the previous factory
-    // did not forward the knob either.
     [[maybe_unused]] auto [math_fidelity, math_approx_mode, fp32_dest_acc_en, packer_l1_acc, dst_full_sync_en] =
         get_compute_kernel_config_args(device->arch(), operation_attributes.compute_kernel_config);
     // We need 32-bit DST to hold uint32 indices in registers.
@@ -95,36 +95,33 @@ ProgramDescriptor ArgMaxNCDeviceOperation::create_descriptor(
             use_sub_core_grids ? split_work_to_cores(*operation_attributes.sub_core_grids, num_output_tiles)
                                : split_work_to_cores(grid, num_output_tiles, /*row_wise=*/true);
 
-    // Circular buffers (double-buffered input so the compute kernel can overlap with reader).
-    constexpr uint32_t input_cb_depth = 2;
-    constexpr uint32_t output_cb_depth = 2;
+    // Dataflow buffers (double-buffered input so the compute kernel can overlap with reader).
+    constexpr uint32_t input_dfb_depth = 2;
+    constexpr uint32_t output_dfb_depth = 2;
 
-    constexpr auto src_cb = CBIndex::c_0;
-    constexpr auto out_cb = CBIndex::c_16;
+    // Resource names. Declared function-locally: the argmax factories share a unity-build
+    // translation unit, and namespace-scope `const` objects would collide by name there.
+    const KernelSpecName READER{"reader"};
+    const KernelSpecName WRITER{"writer"};
+    const KernelSpecName COMPUTE_GROUP_1{"compute_group_1"};
+    const KernelSpecName COMPUTE_GROUP_2{"compute_group_2"};
+    const DFBSpecName SRC{"src"};  // legacy CBIndex::c_0
+    const DFBSpecName OUT{"out"};  // legacy CBIndex::c_16
+    const TensorParamName INPUT{"input"};
+    const TensorParamName OUTPUT{"output"};
 
-    ProgramDescriptor desc;
-    desc.cbs.reserve(2);
-    desc.kernels.reserve(4);
-
-    desc.cbs.push_back(CBDescriptor{
-        .total_size = input_cb_depth * input_tile_size,
-        .core_ranges = all_cores,
-        .format_descriptors = {{CBFormatDescriptor{
-            .buffer_index = static_cast<uint8_t>(src_cb),
-            .data_format = input_data_format,
-            .page_size = input_tile_size,
-        }}},
-    });
-
-    desc.cbs.push_back(CBDescriptor{
-        .total_size = output_cb_depth * output_tile_size,
-        .core_ranges = all_cores,
-        .format_descriptors = {{CBFormatDescriptor{
-            .buffer_index = static_cast<uint8_t>(out_cb),
-            .data_format = output_data_format,
-            .page_size = output_tile_size,
-        }}},
-    });
+    DataflowBufferSpec src_dfb{
+        .unique_id = SRC,
+        .entry_size = input_tile_size,
+        .num_entries = input_dfb_depth,
+        .data_format_metadata = input_data_format,
+    };
+    DataflowBufferSpec out_dfb{
+        .unique_id = OUT,
+        .entry_size = output_tile_size,
+        .num_entries = output_dfb_depth,
+        .data_format_metadata = output_data_format,
+    };
 
     // Kernels
     const auto* const reader_kernel_file =
@@ -134,61 +131,65 @@ ProgramDescriptor ArgMaxNCDeviceOperation::create_descriptor(
     const auto* const compute_kernel_file =
         "ttnn/cpp/ttnn/operations/reduction/argmax/device/kernels/argmax_nc_compute.cpp";
 
-    Buffer* input_buffer = input.buffer();
-    Buffer* output_buffer = output.buffer();
-    TT_FATAL(input_buffer != nullptr, "argmax_nc input tensor has no device buffer");
-    TT_FATAL(output_buffer != nullptr, "argmax_nc output tensor has no device buffer");
+    KernelSpec reader_kernel{
+        .unique_id = READER,
+        .source = reader_kernel_file,
+        .dfb_bindings = {DFBBinding{
+            .dfb_spec_name = SRC, .accessor_name = "in0", .endpoint_type = DFBEndpointType::PRODUCER}},
+        .tensor_bindings = {TensorBinding{.tensor_parameter_name = INPUT, .accessor_name = "input"}},
+        .runtime_arg_schema =
+            {.runtime_arg_names =
+                 {"num_output_tiles",
+                  "start_id",
+                  "num_reduce_tiles",
+                  "reduce_tile_size",
+                  "inner_tile_size",
+                  "dim_is_zero"}},
+        .hw_config = ttnn::create_reader_datamovement_config(),
+    };
 
-    std::vector<uint32_t> reader_compile_args;
-    TensorAccessorArgs(input_buffer).append_to(reader_compile_args);
-    std::vector<uint32_t> writer_compile_args;
-    TensorAccessorArgs(output_buffer).append_to(writer_compile_args);
+    KernelSpec writer_kernel{
+        .unique_id = WRITER,
+        .source = writer_kernel_file,
+        .dfb_bindings = {DFBBinding{
+            .dfb_spec_name = OUT, .accessor_name = "out0", .endpoint_type = DFBEndpointType::CONSUMER}},
+        .tensor_bindings = {TensorBinding{.tensor_parameter_name = OUTPUT, .accessor_name = "output"}},
+        .runtime_arg_schema = {.runtime_arg_names = {"num_output_tiles", "start_id"}},
+        .hw_config = ttnn::create_writer_datamovement_config(),
+    };
 
-    KernelDescriptor reader_kernel;
-    reader_kernel.kernel_source = reader_kernel_file;
-    reader_kernel.source_type = KernelDescriptor::SourceType::FILE_PATH;
-    reader_kernel.core_ranges = all_cores;
-    reader_kernel.compile_time_args = std::move(reader_compile_args);
-    reader_kernel.config = ReaderConfigDescriptor{};
-
-    KernelDescriptor writer_kernel;
-    writer_kernel.kernel_source = writer_kernel_file;
-    writer_kernel.source_type = KernelDescriptor::SourceType::FILE_PATH;
-    writer_kernel.core_ranges = all_cores;
-    writer_kernel.compile_time_args = std::move(writer_compile_args);
-    writer_kernel.config = WriterConfigDescriptor{};
-
-    KernelDescriptor::Defines compute_defines;
-    if (fp32_dest_acc_en) {
-        compute_defines.emplace_back("FP32_DEST_ACC_EN", "1");
-    }
-
-    // Route the unpacker directly to DST for the fp32 value CB so 32-bit precision
+    // Route the unpacker directly to DST for the fp32 value DFB so 32-bit precision
     // is preserved end-to-end. Without this, `copy_tile` funnels data through SrcA
     // (bf16 precision) and the argmax picks a different index than torch whenever
     // two bf16-rounded values tie but their fp32 originals differ. bf16 inputs
     // don't need the override — bf16 unpack widens into the full 32-bit DST slot
     // on its own.
-    // Size must match host JIT expectation (NUM_CIRCULAR_BUFFERS = 64 on Blackhole / host; WH device uses 32).
-    std::vector<UnpackToDestMode> unpack_to_dest_mode(NUM_CIRCULAR_BUFFERS, UnpackToDestMode::Default);
+    ComputeHardwareConfig::ComputeUnpackModes unpack_modes;
     if (input_data_format == DataFormat::Float32) {
-        unpack_to_dest_mode[static_cast<uint32_t>(src_cb)] = UnpackToDestMode::UnpackToDestFp32;
+        unpack_modes.emplace(SRC, UnpackMode::UnpackToDest);
     }
 
-    auto make_compute_kernel = [&](const CoreRangeSet& cores, uint32_t ntiles_per_core) {
-        KernelDescriptor compute_kernel;
-        compute_kernel.kernel_source = compute_kernel_file;
-        compute_kernel.source_type = KernelDescriptor::SourceType::FILE_PATH;
-        compute_kernel.core_ranges = cores;
-        compute_kernel.compile_time_args = {ntiles_per_core, num_reduce_tiles};
-        compute_kernel.defines = compute_defines;
-        compute_kernel.config = ComputeConfigDescriptor{
-            .math_fidelity = math_fidelity,
-            .fp32_dest_acc_en = fp32_dest_acc_en,
-            .dst_full_sync_en = dst_full_sync_en,
-            .unpack_to_dest_mode = unpack_to_dest_mode,
-            .math_approx_mode = math_approx_mode,
+    auto make_compute_kernel = [&](const KernelSpecName& id, uint32_t ntiles_per_core) {
+        KernelSpec compute_kernel{
+            .unique_id = id,
+            .source = compute_kernel_file,
+            .compiler_options = {.opt_level = KernelBuildOptLevel::O3},
+            .dfb_bindings =
+                {DFBBinding{.dfb_spec_name = SRC, .accessor_name = "val", .endpoint_type = DFBEndpointType::CONSUMER},
+                 DFBBinding{.dfb_spec_name = OUT, .accessor_name = "out", .endpoint_type = DFBEndpointType::PRODUCER}},
+            .compile_time_args = {{"num_output_tiles", ntiles_per_core}, {"num_reduce_tiles", num_reduce_tiles}},
+            .hw_config =
+                ComputeHardwareConfig{
+                    .fpu_math_fidelity = math_fidelity,
+                    .sfpu_precision_mode = math_approx_mode ? Precision::Approximate : Precision::Precise,
+                    .enable_32_bit_dest = fp32_dest_acc_en,
+                    .double_buffer_dest = !dst_full_sync_en,
+                    .unpack_modes = unpack_modes,
+                },
         };
+        if (fp32_dest_acc_en) {
+            compute_kernel.compiler_options.defines.emplace("FP32_DEST_ACC_EN", "1");
+        }
         return compute_kernel;
     };
 
@@ -211,10 +212,8 @@ ProgramDescriptor ArgMaxNCDeviceOperation::create_descriptor(
 
     const uint32_t dim_is_zero = (normalized_dim == 0) ? 1u : 0u;
 
-    reader_kernel.runtime_args.reserve(num_cores_to_be_used);
-    reader_kernel.buffer_bindings.reserve(num_cores_to_be_used);
-    writer_kernel.runtime_args.reserve(num_cores_to_be_used);
-    writer_kernel.buffer_bindings.reserve(num_cores_to_be_used);
+    KernelRunArgs reader_run_args{.kernel = READER};
+    KernelRunArgs writer_run_args{.kernel = WRITER};
 
     uint32_t tile_offset = 0;
     for (uint32_t i = 0; i < num_cores_to_be_used; ++i) {
@@ -228,31 +227,58 @@ ProgramDescriptor ArgMaxNCDeviceOperation::create_descriptor(
             TT_THROW("argmax_nc: core not in any core group");
         }
 
-        reader_kernel.emplace_runtime_args(
+        AddRuntimeArgsForNode(
+            reader_run_args.runtime_arg_values,
             core,
-            {input_buffer,
-             num_tiles_this_core,
-             tile_offset,
-             num_reduce_tiles,
-             reduce_tile_size,
-             inner_tile_size,
-             dim_is_zero});
+            {{"num_output_tiles", num_tiles_this_core},
+             {"start_id", tile_offset},
+             {"num_reduce_tiles", num_reduce_tiles},
+             {"reduce_tile_size", reduce_tile_size},
+             {"inner_tile_size", inner_tile_size},
+             {"dim_is_zero", dim_is_zero}});
 
-        writer_kernel.emplace_runtime_args(core, {output_buffer, num_tiles_this_core, tile_offset});
+        AddRuntimeArgsForNode(
+            writer_run_args.runtime_arg_values,
+            core,
+            {{"num_output_tiles", num_tiles_this_core}, {"start_id", tile_offset}});
 
         tile_offset += num_tiles_this_core;
     }
 
-    desc.kernels.push_back(std::move(reader_kernel));
-    desc.kernels.push_back(std::move(writer_kernel));
+    Group<KernelSpec> kernels = {std::move(reader_kernel), std::move(writer_kernel)};
+    Group<WorkUnitSpec> work_units;
     if (!core_group_1.ranges().empty()) {
-        desc.kernels.push_back(make_compute_kernel(core_group_1, num_tiles_per_core_group_1));
+        kernels.push_back(make_compute_kernel(COMPUTE_GROUP_1, num_tiles_per_core_group_1));
+        work_units.push_back(WorkUnitSpec{
+            .name = "argmax_nc_group_1", .kernels = {READER, WRITER, COMPUTE_GROUP_1}, .target_nodes = core_group_1});
     }
     if (!core_group_2.ranges().empty()) {
-        desc.kernels.push_back(make_compute_kernel(core_group_2, num_tiles_per_core_group_2));
+        kernels.push_back(make_compute_kernel(COMPUTE_GROUP_2, num_tiles_per_core_group_2));
+        work_units.push_back(WorkUnitSpec{
+            .name = "argmax_nc_group_2", .kernels = {READER, WRITER, COMPUTE_GROUP_2}, .target_nodes = core_group_2});
     }
 
-    return desc;
+    ProgramSpec spec{
+        .name = "argmax_nc",
+        .kernels = std::move(kernels),
+        .dataflow_buffers = {std::move(src_dfb), std::move(out_dfb)},
+        .tensor_parameters =
+            {
+                TensorParameter{.unique_id = INPUT, .spec = input.tensor_spec()},
+                TensorParameter{.unique_id = OUTPUT, .spec = output.tensor_spec()},
+            },
+        .work_units = std::move(work_units),
+    };
+
+    // The compute kernels have no runtime args, so they need no KernelRunArgs entry.
+    ProgramRunArgs run_args;
+    run_args.kernel_run_args = {std::move(reader_run_args), std::move(writer_run_args)};
+    run_args.tensor_args = {
+        {INPUT, input},
+        {OUTPUT, output},
+    };
+
+    return ttnn::device_operation::ProgramArtifacts{.spec = std::move(spec), .run_params = std::move(run_args)};
 }
 
 }  // namespace ttnn::prim

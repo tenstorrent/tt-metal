@@ -4,12 +4,14 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "binary.hpp"
+#include <variant>
 #include <tt-metalium/mesh/sub_device_types.hpp>
 
 #include "ttnn/tensor/tensor.hpp"
 #include "ttnn/operations/data_movement/repeat/repeat.hpp"
 #include "ttnn/operations/experimental/quasar/binary_ng/device/binary_ng_device_operation.hpp"
 #include "ttnn/operations/eltwise/unary/unary.hpp"
+#include "ttnn/operations/eltwise/ternary/ternary.hpp"
 #include "ttnn/operations/copy/typecast/typecast.hpp"
 #include "ttnn/operations/core/core.hpp"
 #include "ttnn/operations/experimental/quasar/to_layout/to_layout_op.hpp"
@@ -868,6 +870,11 @@ Tensor binary_operation_addalpha(
     float alpha,
     const std::optional<MemoryConfig>& memory_config,
     const std::optional<Tensor>& output) {
+    TT_FATAL(
+        tt::tt_metal::is_floating_point(lhs.dtype()) && tt::tt_metal::is_floating_point(rhs.dtype()),
+        "addalpha requires floating-point inputs, got {} and {}",
+        lhs.dtype(),
+        rhs.dtype());
     ttsl::SmallVector<unary::EltwiseUnaryWithParam> rhs_activations{{unary::UnaryOpType::MUL_UNARY_SFPU, alpha}};
     return ttnn::operations::experimental::quasar::binary::detail::invoke_binary_ng(
         lhs,
@@ -890,6 +897,11 @@ Tensor binary_operation_subalpha(
     float alpha,
     const std::optional<MemoryConfig>& memory_config,
     const std::optional<Tensor>& output) {
+    TT_FATAL(
+        tt::tt_metal::is_floating_point(lhs.dtype()) && tt::tt_metal::is_floating_point(rhs.dtype()),
+        "subalpha requires floating-point inputs, got {} and {}",
+        lhs.dtype(),
+        rhs.dtype());
     ttsl::SmallVector<unary::EltwiseUnaryWithParam> rhs_activations{{unary::UnaryOpType::MUL_UNARY_SFPU, alpha}};
     return ttnn::operations::experimental::quasar::binary::detail::invoke_binary_ng(
         lhs,
@@ -947,6 +959,47 @@ template Tensor where_operation_with_scalar<BinaryOpType::WHERE_TTS>(
     const std::optional<Tensor>&,
     const std::optional<CoreRangeSet>&,
     const std::optional<tt::tt_metal::SubDeviceId>&);
+
+Tensor where(
+    const Tensor& predicate,
+    const operations::ternary::TensorScalarVariant& value_true,
+    const operations::ternary::TensorScalarVariant& value_false,
+    const std::optional<MemoryConfig>& memory_config,
+    const std::optional<Tensor>& output,
+    const std::optional<CoreRangeSet>& sub_core_grids) {
+    const bool true_is_tensor = std::holds_alternative<Tensor>(value_true);
+    const bool false_is_tensor = std::holds_alternative<Tensor>(value_false);
+    // Three tensors (TTT), or one tensor and two scalars (TSS): the mainline where runs both on Quasar.
+    if (true_is_tensor == false_is_tensor) {
+        return ttnn::where(predicate, value_true, value_false, memory_config, output, sub_core_grids);
+    }
+    // Two tensors and one scalar. The native gate decides what runs: a condition that is not bf16 is refused there, not
+    // converted here. As in the mainline where, the output takes memory_config, else the tensor value's memory config.
+    const auto scalar_of = [](const operations::ternary::TensorScalarVariant& value) {
+        if (std::holds_alternative<int>(value)) {
+            return static_cast<float>(std::get<int>(value));
+        }
+        return std::get<float>(value);
+    };
+    if (true_is_tensor) {
+        const Tensor& t_true = std::get<Tensor>(value_true);
+        return where_operation_with_scalar<BinaryOpType::WHERE_TTS>(
+            predicate,
+            t_true,
+            scalar_of(value_false),
+            memory_config.value_or(t_true.memory_config()),
+            output,
+            sub_core_grids);
+    }
+    const Tensor& t_false = std::get<Tensor>(value_false);
+    return where_operation_with_scalar<BinaryOpType::WHERE_TST>(
+        predicate,
+        t_false,
+        scalar_of(value_true),
+        memory_config.value_or(t_false.memory_config()),
+        output,
+        sub_core_grids);
+}
 
 }  // namespace ttnn::operations::experimental::quasar::binary
 

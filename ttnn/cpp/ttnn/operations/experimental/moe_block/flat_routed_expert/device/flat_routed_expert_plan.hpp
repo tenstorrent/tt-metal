@@ -79,7 +79,16 @@ struct FlatRoutedExpertPlan {
     uint32_t weight_block_tiles = 1;     // a gate/up weight block: kKBlk x gate_up_weight_tiles_per_row
     uint32_t column_groups_per_weight_slot = 1;  // gate/up column groups a weight slot holds
     uint32_t gate_up_cores_per_weight_slot = 1;  // gate/up cores reading a weight slot (as many as its column groups)
-    uint32_t gate_up_weight_ring_blocks = 1;     // the gate/up weight ring: 2 expert slices (K-blocks)
+    // the gate/up weight ring in K-blocks: 2 expert slices where they fit, else the largest of 1.75 / 1.5 / 1.25 / 1
+    // that does (a ring that is not whole experts is a stream ring: block b of the stream in slot b % ring, kernels/
+    // gate_up_compute.cpp)
+    uint32_t gate_up_weight_ring_blocks = 1;
+    // the pin chunk (the op's `pin`) where the gate/up ring holds two whole experts - the pinned schedule's regions -
+    // else 0: a smaller ring has no region for a cycling expert, so the schedule stays in plain order
+    uint32_t pin = 0;
+    // 16-column units in a full-sync DST: the gate/up compute runs one row tile in column passes of this many units in
+    // a half-sync DST (the matmul costs ~30% less); 0: one pass
+    uint32_t gate_up_col_pass_units = 0;
     // half-width gate / up tiles (16-column units): a unit's weight tile holds [gate | up] of 16 columns (the
     // activation runs face-wise, glu_faces.hpp)
     bool half_width_gate_up = false;
@@ -99,7 +108,8 @@ struct FlatRoutedExpertPlan {
     uint32_t super_block_tiles = 32;    // x tiles (K) a super-block
     uint32_t row_segment_bytes = 2048;  // a row-major row's slice of a super-block (super_block_tiles x 64 B)
     uint32_t super_blocks = 1;          // super-blocks over H
-    // gate/up fp32 in a full-sync DST (the whole sub-block in one K loop: wide gate/up blocks, more than 4 tiles a row)
+    // wide gate/up blocks (> 4 tiles a row) that do not use row passes: compiled full-sync unless
+    // gate_up_col_pass_units != 0 (column passes compile half-sync while keeping row passes off)
     bool gate_up_full_sync = false;
     // the program's static (non-arena) CBs, bytes a core: 0 - every CB is in the arena (h_local 3 and the pack CB 16 on
     // the gate/up cores, meta 6 and counts / regions / ids 7 at one offset on every arena core). Kept for callers that
@@ -190,8 +200,8 @@ uint32_t flat_schedule_max_experts(uint32_t experts_per_chip);
 uint32_t flat_schedule_page_bytes(uint32_t experts_per_chip);
 // - one schedule scratch buffer (CB 7 holds four, two a data-movement RISC: expert_schedule.hpp schedule_scratch): the
 //   counts row (4 B a global expert) then the ids (4 B a local expert), each rounded up to 64 B, in the first power of
-//   two from 512 B that holds both.
-uint32_t flat_schedule_scratch_bytes(uint32_t global_experts, uint32_t experts_per_chip);
+//   two from 512 B that holds both. `dram_alignment` is the device's DRAM read alignment.
+uint32_t flat_schedule_scratch_bytes(uint32_t global_experts, uint32_t experts_per_chip, uint32_t dram_alignment);
 
 // Builds the plan for the mesh device's chips (all of them laid out as its first local chip, as the program is).
 FlatRoutedExpertPlan make_flat_routed_expert_plan(
