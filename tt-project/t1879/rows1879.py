@@ -4,7 +4,8 @@
   rows1879.py nvsched   rows per case, seed and dimension: arm, dense twin, arm minus dense, beside the
                         scorer's repeatability (max minus min of the scorings of the same bytes)
   rows1879.py voice     the Flash first + last voice arms beside their twins
-  rows1879.py repeat    the repeat rows alone (A-fl twin seed 42 scored twice, af dense seed 42 three times)
+  rows1879.py repeat    the repeat rows alone (the dense twin of arm A first + last, seed 42, scored three times;
+                        the repeat of cell A-fl's 4-step twin was closed with the s7 line, order 5963)
 
 A clip with no VB line yet prints `-`: queued is not scored. No average across cases or seeds.
 """
@@ -73,9 +74,7 @@ def repeats():
     af = logs("nvsched-af.list")
     base = [k for k in af if k.endswith("-s42-d5")]
     reps = [both(af[k], k) for k in sorted(af) if "-s42-d5" in k and (k in base or "-rep" in k)]
-    a = logs("a-fl.list")
-    tw = [vb(p) for k, p in sorted(a.items()) if "tw-s42" in k]
-    return {"A-fl dense twin, seed 42 (task 1882)": reps, "A-fl 4-step twin, seed 42 (task 1857)": tw}
+    return {"A-fl dense twin, seed 42 (task 1882)": reps}
 
 
 def cmd_repeat():
