@@ -218,3 +218,42 @@ per-block run ends forward 1 about 23:42 PST and forward 2 about 00:45 PST. Box 
 Next: read job 055; `cmp/f2-scal-dev-vs-abf16.txt`, `cmp/f2-in-dev-vs-abf16.txt`; the T tables as the markers appear; the
 ROWS and FIRST notes; copy rows to `/home/smarton/fasth3/data/flash-drift/`; result.json (`waiting` on `cmp/OK-f2afp32` or
 `OK-refend` if the run ends first).
+
+## State at 23:44 PST 12-13 (run 7238, after the 6th compaction)
+
+Device arms, video velocity against the authors' fp32 (forward 1 rel / PCC; forward 2 with the authors' forward-1 output fed in):
+- default HiFi2 (job 042): 6.83 % / 0.99772; 17.8 % / 0.98398
+- no AdaLN tables (043): bit-identical to 042
+- HiFi4 compute configs (052): 4.785 % / 0.998893; 15.79 % / 0.987338
+- the authors' prompt rows fed in (053): 6.74 % / 0.997814; 17.60 % / 0.984334
+- HiFi4 + no approximate math mode + the authors' prompt rows (055, `dev-hifi4x`): 4.82 % / 0.998795; 17.38 % / 0.984643
+- default with the attention-half points (056, `dev-mid`, T1843_MID=all): 47 `blockNN.mid.pt` a forward
+Box hours recorded for all six jobs.
+
+Forward 1 per block, device default against the authors' bf16 run, video rel: proj_in 0.47 %; block00 2.82; 01 1.52;
+02-17 flat 2.09-2.34; 18 3.20 (step); 19-20 3.2; 23 3.48; 24 3.68; 25 3.98; 26 4.51; 27 5.51; 28 6.50; 29 7.80; 30 10.61;
+31 13.21; 32 15.87; 33 18.24; 34 21.32; 35 23.29; 36 20.50; 37 22.38; 38 24.74; 39 26.08; 40 27.89; 41 29.20; 42 29.60;
+43 31.72; 44 27.62; 45 25.18; 46 22.43; 47 20.99; 48 17.48; 49 10.29; norm_out 12.69; proj_out 7.28 % (PCC 0.99748).
+HiFi4 (052): blocks 02-17 1.48-1.81 %, 18 3.03, same growth to 30.36 % at block 43, proj_out 5.25 %.
+Attention half against FF half (056, `cmp/hand-mid-f1.txt`): block00.mid 1.94 -> block00 2.82; block01.mid 4.25 -> 1.52;
+block17.mid 2.23 -> 2.24; block18.mid 2.31 -> block18 3.20 (the step at block 18 is in the feed-forward half).
+Early yardstick (the authors' bf16 against their fp32, slots 0-13 only, `cmp/f1-abf16-vs-afp32-early.txt`): block00 0.83 %,
+01 0.54 %, 02-13 0.59-0.73 %. The yardstick of slots 14-49 is the open key number (does their bf16 also step at 18 and grow
+to tens of percent at 30-43?).
+
+Processes of mine on the box: the authors' bf16 control pid 2113660 (forward 2 ends about 23:59 PST, six forwards about
+02:15 PST), the authors' fp32 block run pid 2113661 (forward 1 ends about 23:50 PST, forward 2 about 00:55 PST),
+watcher a pid 2354453 (`watch1843.sh`, log `$Q/watch.log`), watcher b pid 2457196 (`watch1843b.sh`, arms dev-hifi4x and
+dev-mid, log `$Q/watchb.log`). All end by themselves; never stop the two CPU runs.
+
+Known issue: watcher a's yardstick compares (`f1-abf16-vs-afp32.txt`, `f2-...`) have no `--only` filter and compare all
+~447 recorder points: slow on the loaded box. Hand compare limited to block outputs instead:
+`cmpblk1843.py $Q/blk-text-s42-fp32/blocks-f1 $Q/ref-text-s42-bf16/blocks-f1 --only 'packed|proj_in|context_embedder|token_refiner|block[0-9]+$|norm_out|proj_out'`
+to `cmp/hand-f1-abf16-vs-afp32.txt`; then `rows1843.py cmp/f1-dev-vs-afp32.txt cmp/hand-f1-abf16-vs-afp32.txt`.
+`side1843.sh [-s v|a|t] T-a.txt T-b.txt` prints one stream's rel column of several tables side by side.
+
+Next steps: (1) hand yardstick of forward 1 once the fp32 run has started forward 2; (2) notes ROWS forward 1, FIRST;
+(3) `cmp/ref-bf16-vs-fp32-f2.txt` after OK-ref2 (about 00:00 PST) for ROWS authors bf16 vs fp32; (4) forward-2 table
+against the authors' bf16 (`T-f2-dev-vs-abf16.txt`), clean one against fp32 after about 00:55 PST (`OK-f2afp32`);
+(5) copy rows to /home/smarton/fasth3/data/flash-drift/; (6) obligation progress o913; (7) result.json: `waiting` on
+`cmp/OK-f2afp32` if the fp32 forward 2 is not in by about 00:40 PST.
