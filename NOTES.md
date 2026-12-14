@@ -340,3 +340,73 @@ legacy_fp32_khalf_hifi4  | 1.105/ 0.3529/0.999948 | 1.176/ 0.1388/0.999945 | 0.9
   one short broker job against the same oracle, rows as chat note `ROWS flash sdpa accum:` and to ltx-rt-mac.
   (3) The logits / weights split stays unbuilt. No SDPA assertion bypassed, ring stays on, no_push stays.
 - `tmp/mkfinal.py` is ready (reads `tmp/ladder.txt`, `tmp/ladder.py`); it needs an accum part once control (a) ran.
+
+## 05:00 PST 12-14: run 7346 hand-off. Control (a) ordered, not built yet; seg job 171 ran
+
+### The 04:43 PST update (turn 7365.1) wins over the older plan
+ltx-rt-mac (notes 101de409dfb26077, d3056191b8569bb7): build control (a) now, on this no_push branch, as an opt-in control that
+is off unless the call sets it. No wait for 05:00 PST, no second ladder, keep the q-chunk rows. After (a), in this same task: the
+two second-stage controls (oracle logits in at the real QK boundary; oracle weights in at the real PV boundary). Budget $140.
+Contract (data, read only, on blx04): `/home/smarton/work/ltx-rt-mac/t469/run2458/implementation-contract.md`
+(sha256 def8f9b792cb..., checked), beside it `ring-sdpa-decision.md` and `identity-binding.json` (not read yet).
+Notes to ltx-rt-mac now go as `ttp note --reply d3056191b8569bb7 '<text>'` (at most 960 characters by `wc -c`).
+Chat rows for (a): `ROWS flash sdpa accum:` with the rows, the L1 table and the build hash.
+
+### What the contract asks (short)
+- Field `carried_stats_fp32=false` on SDPAProgramConfig, ring only (constructor, binding, repr, cache identity), beside
+  `force_legacy_compute`. Refused on legacy / fp32-global, the experimental op, other entry points, and on
+  sink / split / rotation / window / chunked / joint / shared V.
+- Float32 only for the carried state: cb_max_A/B, cb_sum_A/B, cb_stats_in/out, cb_sum_in/out (program factory about
+  2546-2665), each with its own format and page size, and both halves of the saved stats TensorSpec (device operation
+  compute_output_specs 1276-1307; the DRAM stats tensor grows 7,340,032 B to 14,680,064 B a device). The writer
+  (ring_joint_writer near 676 and 812) takes sizes from the format.
+- Kept as they are: cb_qk_im, cb_exp_max_diff, cb_recip_scratch, cb_out_im_A/B, cb_prev_out, cb_out, the shared stats_df,
+  the global fp32_dest_acc_en.
+- The arithmetic too: split the sum update from the numerator batch in salad_correct_fused (sdpa_streaming_common.hpp:293),
+  audit the row-max dual write, the main-exp sum accumulation (compute streaming about 1444), the max subtraction and the last
+  denominator reduction. If it cannot be isolated with QK / PV kept: report the exact limit or the wider bundle, label
+  storage-only rows as storage-only.
+- L1: eight stats buffers of q/32 tiles add 8*(q/32)*2048 B (131072 at q 256). Table before launch; a geometry that does not
+  fit is refused and gets no row. q 256 / k 512 is at 1452096 B of 1572864 B today, so +131072 B does not fit unless aliases
+  count once; q 256 / k 256 has room.
+- Order of work: fixture first (format round trips; a multi-merge m/l fixture with increments bf16 would lose, against CPU),
+  then off / on pairs at q 256 / k 256 and q 256 / k 512 if legal, each twice, same oracle; off, on, off replay; unset and
+  false bit-equal to the base build on the anchor; mock-mesh refusal tests; a lower q needs its own off arm.
+- Identity: bind the staged source to the loaded libraries by hash; both control records still say tree_commit 721c4cfd08d2
+  while the candidate is d78d8d7873da on bd5ff4ccf50e: resolve or state it.
+
+### The limit I found and sent (note 9e9dccd59e7510b3, 04:54 PST; text in tmp/note-accum-limit.txt)
+With fp32_dest_acc_en false a Float32 buffer is unpacked to SrcA/SrcB as Float16_b (tt_metal/jit_build/genfiles.cpp 1123-1128,
+data_format.cpp 144-151); the FPU sources are at most 19 bits and only with fp32 DST (cunpack_common.h 285-292, bcast.h:46). So
+the FPU merge `prev.sum x exp_diff` cannot read a wider sum: Float32 buffers alone are storage-only.
+A wider bundle is buildable: the tree has a run-time fp32 DST switch, `enable_fp32_dest_acc()` / `disable_fp32_dest_acc()`
+(tt_metal/hw/inc/api/compute/compute_kernel_hw_startup.h 143, 172, 204; LLK llk_fp32_dest_acc.h; users: kernel_lib eltwise
+chain.hpp, paged_cache fused_update_cache). Plan: `unpack_to_dest_mode = UnpackToDestFp32` for the sum buffers; inside the
+bracket do the sum rescale, the add onto cur.sum and the last denominator step by SFPU calls with the fp32 flag
+(`copy_tile`, `sfpu_mul_bcast_col`, SFPU add, `pack_tile`; sfpu_binary_bcast.h 107-160, eltwise_binary_sfpu.h:78); QK and PV
+stay outside the bracket. The main-exp sum stays packer L1 accumulation of bf16 exp tiles into the Float32 buffer: whether
+that adds at full width is unproven (test_pack_l1_acc.py:82 tests Float16_b only), the fixture must show it. The max is exact
+already (a max of bf16 logits), so its widening is storage-only by nature.
+Hazards: the packer input of cb_sum is compiled as Float16_b (reconfigure with the per-call flag); half-sync DST holds 4
+tiles in 32-bit mode, not 8; packer setup turns L1 accumulation off (cpack_common.h 472-473); the switch is a three-thread
+mailbox handshake in a kernel that runs exp on the pack thread; a hang would sit on a box I may not reset (job -t at most 600).
+
+### Seg job (broker job 171, yyz2-d30u08, rc 0, 64 s; driver commit 53ad02f021d1, `seg` switch file)
+orig b79ce44e2c (anchor, bit-equal to the earlier jobs); stream_bf16_q608_k64 dd09c874bb; stream_bf16_q608_k64_seg
+dd09c874bb (same hash, a cache entry of its own); legacy_bf16_q608_k64 1b3fba8198. Second calls bit-equal, no refusal.
+Finding: `segmented_accumulation` is not applied on the dense call. `seg_accum = program_config->segmented_accumulation &&
+kernel_chunked`, and `kernel_chunked = tensor_args.is_chunked(args.kv_stripe_split) && !args.is_cross`
+(ring_joint_sdpa_program_factory.cpp:502): chunked prefill only. So there is no on / off row, only one more
+streaming / legacy pair at q 608 / k 64.
+Oracle for it: detached `t1874-oracle-seg` (started 04:53:51 PST), rc file
+`/home/smarton/fasth3/tt-metal/tt-project/state/runs/7346/t1874-oracle-seg.rc`, rows on the box at
+`/mnt/raid/smarton/fasth3-t1874/rows-seg/rows.{json,txt}`. `ctl-seg.json` is already in the table folder.
+
+### Exact next step
+1. `cat <rc file>`; then
+   `timeout 60 rsync -a -e "ssh -o BatchMode=yes -o ConnectTimeout=12" yyz2-d30u08:/mnt/raid/smarton/fasth3-t1874/rows-seg/ /home/smarton/fasth3/data/flash-drift/t1874/rows-seg/`,
+   read the q608 rows, append them to the table folder's rows.txt, `ttp note` them (a further chunk point, plus the
+   kernel_chunked finding) and a short reply to ltx-rt-mac (`ttp note --reply d3056191b8569bb7`).
+2. Build control (a) as above, fixture first. New build on the box under /mnt/raid/smarton/fasth3-t1874/b/ (no native build
+   on blx04), the build hash named. Device jobs: yyz2-d30u08 through the broker with the kit, -t at most 600.
+3. Then the two second-stage controls. Code and notes / drivers in separate commits; an independent review of the code.
