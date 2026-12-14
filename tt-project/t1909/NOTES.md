@@ -49,3 +49,10 @@ FABRIC_1D_RING, default fabric payload 4352 B, l1_small 32768, trace region 6710
 - Sent: reply to ltx-rt-mac's note 81cd187f30873517 filed as 472603e9c4c0d885 (text: note-ltx-rt-mac.txt);
   `ROWS encoder proj candidate:` note posted; box hours recorded (81 s).
 - Nothing is pushed. The landing waits for ltx-rt-mac's acceptance; the coordinator queues it.
+
+## De-slop finding answered (12:35 PST 12-14)
+
+`ttp slop`: "models: magic +5". The five numbers stay: they are the block sizes of the one explicit
+MinimalMatmulConfig (M 8, K 8, N 2, subblock 2x2) at pre_block.proj, which is the design and what job 317 proved.
+`get_matmul_config` decides per row count and by table entries, so it is not reused there. The 3728-line function
+the scan names is not in the two files of this change (longest: 73 and 139 lines).
