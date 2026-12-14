@@ -40,7 +40,12 @@ struct SDPAProgramConfig {
     // Ring joint SDPA only, for diagnosis: keep the carried softmax sum (its buffers and the saved stats tensor) in
     // fp32 instead of bf16; the max stays bf16 and fp32_dest_acc_en stays off. Streaming compute only; accepted for
     // full non-causal prefill with a separate V and no joint tokens; every other op refuses it.
-    bool carried_stats_fp32 = false;
+    //   0  off (default).
+    //   1  storage only: Float32 sum pages, every operation on them as before (16-bit DEST, FPU).
+    //   2  1 with the rescale of the carried sum as an SFPU multiply in a 32-bit DEST, added to the page by a
+    //      Float32 packer; the denominator is packed to bf16 once and reduced and inverted as before.
+    //   3  2 with the denominator reduced by an SFPU row sum and inverted in fp32 before its pack to bf16.
+    uint32_t carried_stats_fp32 = 0;
 };
 
 // Paired geometry for an HMA-shared paged K/V cache (chunked prefill SDPA and

@@ -41,7 +41,7 @@ void py_module(nb::module_& mod) {
                 bool,
                 std::optional<uint32_t>,
                 bool,
-                bool>(),
+                uint32_t>(),
             nb::kw_only(),
             nb::arg("compute_with_storage_grid_size"),
             nb::arg("sub_core_grids") = nb::none(),
@@ -54,7 +54,7 @@ void py_module(nb::module_& mod) {
             nb::arg("segmented_accumulation") = false,
             nb::arg("min_blocked_pack_tiles") = nb::none(),
             nb::arg("force_legacy_compute") = false,
-            nb::arg("carried_stats_fp32") = false)
+            nb::arg("carried_stats_fp32") = 0)
         .def_rw("compute_with_storage_grid_size", &SDPAProgramConfig::compute_with_storage_grid_size)
         .def_rw("sub_core_grids", &SDPAProgramConfig::sub_core_grids)
         .def_rw("q_chunk_size", &SDPAProgramConfig::q_chunk_size)

@@ -384,7 +384,28 @@ void salad_correct_fused(
         tile_regs_release();
     }
 
-#ifdef SDPA_CARRIED_STATS_FP32
+#if defined(SDPA_CARRIED_STATS_FP32) && SDPA_CARRIED_STATS_FP32 == 1
+    // Storage only: the bf16 sequence (16-bit DEST, FPU multiply, L1 accumulation); the Float32 sum pages change
+    // only the unpacker source format and the packer destination format.
+    reconfig_data_format_srca<false>(sum_in_cb);
+    tile_regs_acquire();
+    for (uint32_t i = 0; i < tiles_per_row; i++) {
+        mul_tiles_bcast_cols(sum_in_cb, bcast_cb, sum_row_base + i, ob_row_base + i, i);
+    }
+    tile_regs_commit();
+    tile_regs_wait();
+    configure_single_tile_pack(sum_out_cb);
+    pack_reconfig_data_format<false, false>(sum_out_cb);
+    pack_reconfig_l1_acc(1);
+    for (uint32_t i = 0; i < tiles_per_row; i++) {
+        sdpa_pack_tile_ooo(i, sum_out_cb, write_row_base + i);
+    }
+    tile_regs_release();
+    // Back to the formats of the output tiles, L1 accumulation still on (the caller turns it off).
+    reconfig_data_format_srca<false>(out_in_cb);
+    pack_reconfig_data_format<false, false>(out_out_cb);
+    pack_reconfig_l1_acc(1);
+#elif defined(SDPA_CARRIED_STATS_FP32)
     // Sum correction with a 32-bit DEST, one tile per DEST section:
     // DST[0] = Float32 sum tile (unpacked straight to DEST), DST[1] = column broadcast of the bf16 factor,
     // DST[0] *= DST[1] on the SFPU, then a Float32-source pack with L1 accumulation onto sum_out_cb.
@@ -514,7 +535,7 @@ static __attribute__((noinline, noclone)) void normalize_row_streaming(
         // 1+2. Fused matmul_reduce + recip: sum × col_identity → recip → 1/sum in scratch
         {
             MaybeDeviceZoneScopedN(profiling_enabled, "NORM_MATMUL_RECIP");
-#ifdef SDPA_CARRIED_STATS_FP32
+#if defined(SDPA_CARRIED_STATS_FP32) && SDPA_CARRIED_STATS_FP32 == 3
             // The Float32 sum is reduced and inverted with a 32-bit DEST: unpack the tile straight to DST[0], SFPU
             // row sum (result in column 0), SFPU reciprocal of the first columns. The pack to the bf16 scratch_cb
             // with a Float32 packer source is the only fp32 -> bf16 conversion of the denominator.
@@ -547,9 +568,41 @@ static __attribute__((noinline, noclone)) void normalize_row_streaming(
             pack_reconfig_l1_acc(0);
             reconfig_data_format_srca<false>(cur_out_cb);
 #else
+#if defined(SDPA_CARRIED_STATS_FP32) && SDPA_CARRIED_STATS_FP32 == 2
+            // The Float32 sum goes to the bf16 scratch_cb once, through a 32-bit DEST and a Float32 packer source: the
+            // only fp32 -> bf16 conversion of the denominator. The reduction and reciprocal below read that copy.
+            CircularBuffer(cur_sum_cb).wait_front(1);
+            CircularBuffer(scratch_cb).reserve_back(1);
+            enable_fp32_dest_acc();
+            sdpa_pack_fp32_src(scratch_cb);
+            pack_reconfig_l1_acc(0);
+            tile_regs_acquire();
+            copy_init<true>(cur_sum_cb);
+            reconfig_data_format_srca<true>(cur_sum_cb);
+            copy_tile<true>(cur_sum_cb, 0, 0);
+            tile_regs_commit<true>();
+            tile_regs_wait();
+            pack_tile<true, true>(0, scratch_cb, 0);
+            tile_regs_release<true>();
+            disable_fp32_dest_acc();
+            pack_reconfig_data_format<false, false>(scratch_cb);
+            pack_reconfig_l1_acc(0);
+            CircularBuffer(scratch_cb).push_back(1);
+            CircularBuffer(scratch_cb).wait_front(1);
+            constexpr uint32_t reduce_in_cb = scratch_cb;
+#else
+            const uint32_t reduce_in_cb = cur_sum_cb;
+#endif
             constexpr uint32_t N = 1;
-            matmul_block_init(cur_sum_cb, col_identity_cb, 0, N, 1, N);
+            matmul_block_init(reduce_in_cb, col_identity_cb, 0, N, 1, N);
             sdpa_maybe_reconfig_data_format<normalized_out_cb, col_identity_cb, normalized_out_cb, scratch_cb>();
+#if defined(SDPA_CARRIED_STATS_FP32) && SDPA_CARRIED_STATS_FP32 == 2
+            // The copy above left srcA on the Float32 sum.
+            reconfig_data_format_srca<false>(col_identity_cb);
+#elif defined(SDPA_CARRIED_STATS_FP32)
+            // Storage only: the Float32 sum page comes in on srcB.
+            reconfig_data_format_srcb<false>(cur_sum_cb);
+#endif
             // Pack format follows scratch_cb for the reciprocal intermediate. The old/new form folds away
             // when scratch and normalized output formats match, and reconfigures after rows that packed output.
             sdpa_maybe_pack_reconfig_data_format<normalized_out_cb, scratch_cb>();
@@ -557,9 +610,11 @@ static __attribute__((noinline, noclone)) void normalize_row_streaming(
             CircularBuffer(col_identity_cb).wait_front(N);
             CircularBuffer(cur_sum_cb).wait_front(1);
 
+#if !(defined(SDPA_CARRIED_STATS_FP32) && SDPA_CARRIED_STATS_FP32 == 2)
             CircularBuffer(scratch_cb).reserve_back(1);
+#endif
             tile_regs_acquire();
-            matmul_block(cur_sum_cb, col_identity_cb, 0, 0, 0, 0, N, 1, N);
+            matmul_block(reduce_in_cb, col_identity_cb, 0, 0, 0, 0, N, 1, N);
             if constexpr (use_attention_sink) {
                 // DST[1] = exp((sink[s] - max[row_offset+s]) * scale); DST[0] += DST[1].
                 // max - sink with a negated scale is equivalent and avoids expanding the sink
@@ -596,8 +651,16 @@ static __attribute__((noinline, noclone)) void normalize_row_streaming(
             tile_regs_commit();
 
             tile_regs_wait();
+#if defined(SDPA_CARRIED_STATS_FP32) && SDPA_CARRIED_STATS_FP32 == 2
+            // The reduction has read the bf16 copy of the sum: its page takes the reciprocal.
+            CircularBuffer(scratch_cb).pop_front(1);
+            CircularBuffer(scratch_cb).reserve_back(1);
+#endif
             pack_tile(0, scratch_cb);
             tile_regs_release();
+#if defined(SDPA_CARRIED_STATS_FP32) && SDPA_CARRIED_STATS_FP32 == 1
+            reconfig_data_format_srcb<false>(scratch_cb);
+#endif
 #endif
             CircularBuffer(scratch_cb).push_back(1);
 

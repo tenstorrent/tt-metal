@@ -779,6 +779,11 @@ void RingJointSDPADeviceOperation::validate_on_program_cache_miss(
         // A diagnostic for one case. Only the streaming kernel's plain carry (the sum buffers and their DRAM save and
         // restore) is widened; every other consumer of the sum still takes bf16 tiles, so each is refused here.
         TT_FATAL(
+            args.program_config->carried_stats_fp32 <= 3,
+            "carried_stats_fp32 must be 0 (off), 1 (storage only), 2 (fp32 rescale) or 3 (2 with an fp32 "
+            "denominator). Got {}",
+            args.program_config->carried_stats_fp32);
+        TT_FATAL(
             ring_joint_streaming_compute(args),
             "carried_stats_fp32 requires streaming compute; set fp32_dest_acc_en=false and leave force_legacy_compute "
             "unset");
@@ -1323,7 +1328,7 @@ RingJointSDPAResultSpec RingJointSDPADeviceOperation::compute_output_specs(
     // Used as DRAM scratch for multi-Q-chunk deferred norm round-trips between ring iterations.
     stats_shape[2] = (input.padded_shape()[2] + joint_padded_seq) * 2;
     // Diagnostic carried_stats_fp32: the sum half holds Float32 tiles, so every page is that wide.
-    const bool carried_stats_fp32 = args.program_config.has_value() && args.program_config->carried_stats_fp32;
+    const bool carried_stats_fp32 = args.program_config.has_value() && args.program_config->carried_stats_fp32 != 0;
     const auto stats_dtype = carried_stats_fp32 ? DataType::FLOAT32 : DataType::BFLOAT16;
 
     auto out_shape = input.logical_shape();

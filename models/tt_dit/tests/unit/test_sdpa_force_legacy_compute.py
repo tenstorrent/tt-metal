@@ -29,13 +29,20 @@ on_mock_line = pytest.mark.parametrize(
 HEADS, N_LOCAL, DIM, CHUNK = 2, 128, 64, 64
 
 
-@pytest.mark.parametrize("option", ["force_legacy_compute", "carried_stats_fp32"])
-def test_binding_defaults_off_and_can_be_set(option):
+# Each option with its default and one value that turns it on (carried_stats_fp32 is a mode, 0 to 3).
+OPTIONS = pytest.mark.parametrize(
+    ("option", "off", "on"), [("force_legacy_compute", False, True), ("carried_stats_fp32", 0, 2)]
+)
+
+
+@OPTIONS
+def test_binding_defaults_off_and_can_be_set(option, off, on):
     sizes = dict(compute_with_storage_grid_size=(8, 8), q_chunk_size=CHUNK, k_chunk_size=CHUNK)
-    assert getattr(ttnn.SDPAProgramConfig(**sizes), option) is False
-    forced = ttnn.SDPAProgramConfig(**sizes, **{option: True})
-    assert getattr(forced, option) is True
-    assert f"{option}=true" in repr(forced).lower()
+    default = getattr(ttnn.SDPAProgramConfig(**sizes), option)
+    assert default == off and type(default) is type(off)
+    forced = ttnn.SDPAProgramConfig(**sizes, **{option: on})
+    assert getattr(forced, option) == on
+    assert f"{option}={on}".lower() in repr(forced).lower()
 
 
 class _Ring:
@@ -160,20 +167,25 @@ def test_ring_refuses_an_attention_sink(mesh_device, expect_error):
 
 @needs_mock
 @on_mock_line
-def test_dense_call_accepts_carried_stats_fp32_as_a_program_of_its_own(mesh_device):
+def test_dense_call_accepts_each_carried_stats_fp32_mode_as_a_program_of_its_own(mesh_device):
     ring = _Ring(mesh_device)
     entries = []
     for program_config in [
         ring.config(),
-        ring.config(carried_stats_fp32=True),
-        ring.config(carried_stats_fp32=True),
+        ring.config(carried_stats_fp32=0),
+        ring.config(carried_stats_fp32=1),
+        ring.config(carried_stats_fp32=2),
+        ring.config(carried_stats_fp32=3),
+        # A replay takes the program its mode made.
+        ring.config(carried_stats_fp32=1),
+        ring.config(),
         # Streaming compute, so unlike force_legacy_compute it takes matmul_math_fidelity.
-        ring.config(carried_stats_fp32=True, matmul_math_fidelity=ttnn.MathFidelity.HiFi4),
+        ring.config(carried_stats_fp32=2, matmul_math_fidelity=ttnn.MathFidelity.HiFi4),
     ]:
         ring.call(program_config)
         entries.append(mesh_device.num_program_cache_entries())
     first = entries[0]
-    assert entries == [first, first + 1, first + 1, first + 2], entries
+    assert entries == [first, first, first + 1, first + 2, first + 3, first + 3, first + 3, first + 4], entries
 
 
 @needs_mock
@@ -190,21 +202,22 @@ def test_dense_call_accepts_carried_stats_fp32_as_a_program_of_its_own(mesh_devi
         ({}, {"circular_kv_cache": True}, "does not support a circular KV cache"),
         ({"k_splits": 2}, {}, "does not support split KV"),
         ({"segmented_accumulation": True}, {}, "does not support segmented_accumulation"),
+        ({"carried_stats_fp32": 4}, {}, "must be 0"),
     ],
-    ids=["fp32", "forced", "joint", "causal", "kv_rotation", "sliding", "circular", "split_kv", "segmented"],
+    ids=["fp32", "forced", "joint", "causal", "kv_rotation", "sliding", "circular", "split_kv", "segmented", "mode"],
 )
 def test_ring_refuses_what_carried_stats_fp32_lacks(mesh_device, config, call, refusal, expect_error):
     ring = _Ring(mesh_device)
     with expect_error(RuntimeError, f"carried_stats_fp32 {refusal}"):
-        ring.call(ring.config(carried_stats_fp32=True, **config), **call)
+        ring.call(ring.config(**{"carried_stats_fp32": 1, **config}), **call)
 
 
 @needs_mock
 @on_mock_line
-@pytest.mark.parametrize("option", ["force_legacy_compute", "carried_stats_fp32"])
-def test_other_sdpa_ops_refuse_it(mesh_device, option, expect_error):
+@OPTIONS
+def test_other_sdpa_ops_refuse_it(mesh_device, option, off, on, expect_error):
     ring = _Ring(mesh_device)
-    forced = ring.config(**{option: True})
+    forced = ring.config(**{option: on})
     refusal = f"{option} is supported only by ring joint SDPA"
     with expect_error(RuntimeError, refusal):
         ttnn.transformer.scaled_dot_product_attention(
