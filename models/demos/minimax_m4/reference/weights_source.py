@@ -103,46 +103,56 @@ class QuantizedExperts:
 
 
 class RealM4Weights:
-    """The real checkpoint behind the SyntheticM4Weights interface.
-
-    RELEASE-DAY: implement from the checkpoint's safetensors index: HF key names, the dequantization of its expert
-    format (cf. M3's utils/checkpoint.py MXFP8 / NVFP4), and the per-layer kv / q / indexer splits. The layouts the
-    tt/ modules derive from these (latent_perm, index_perm, M3 MLP keys) do not change. Until then every accessor
-    raises, so a real-weights run fails loudly instead of silently using synthetic values.
+    """A checkpoint in the release format behind the SyntheticM4Weights interface (reports/1m/WEIGHTS_PLAN.md): the
+    synthetic s51 checkpoint now, the real one on release day. Every key name, packing and dequantization goes
+    through the vendored m4ref.keymap_dequant (the ONE release-day module, shared with decode); this class only
+    maps its tensors onto the accessors the tt/ modules already use, in m4ref's logical orientation, as bf16
+    (gains 1 + norm in fp32, as the synthetic path). The layouts the tt/ modules derive (latent_perm, index_perm,
+    M3 MLP keys) do not change.
     """
 
     def __init__(self, cfg: M4Config, path: Path):
-        self.cfg, self.path = cfg, Path(path)
+        from .m4ref.keymap_dequant import CheckpointReader
 
-    def _todo(self, what: str):
-        raise NotImplementedError(
-            f"RealM4Weights.{what}: the M4 checkpoint loader is not written yet (no checkpoint / key map). "
-            f"See reports/ci/prefill_release_day.md. HF_MODEL={self.path}"
-        )
+        self.cfg, self.path = cfg, Path(path)
+        self.reader = CheckpointReader(self.path)
+
+    def _l(self, layer: int, name: str) -> torch.Tensor:
+        return self.reader.layer(layer, name)
 
     def attention(self, layer):
-        self._todo("attention")
+        g = lambda n: 1 + self._l(layer, n).float()  # noqa: E731
+        return {
+            "q": self._l(layer, "q"),  # [128*256, H]
+            "kv": self._l(layer, "shared_kv"),  # [256, H]
+            "o": self._l(layer, "o"),  # [H, 128*192]
+            "input_gain": g("attention_norm"),
+            "q_gain": g("q_norm"),
+            "kv_gain": g("k_norm"),
+        }
 
     def indexer(self, layer):
-        self._todo("indexer")
+        v = {n: self._l(layer, f"indexer.{n}") for n in ("query", "key", "pool_query", "q_norm", "k_norm")}
+        v["pool_query"] = v["pool_query"] * 100  # the stored value is raw; consumers apply the x100 (bf16 op)
+        return v
 
     def ffn_gamma(self, layer):
-        self._todo("ffn_gamma")
+        return 1 + self._l(layer, "ffn_norm").float()
 
     def ffn_expert(self, layer, prefix, expert=0):
-        self._todo("ffn_expert")
+        return self.reader.ffn_expert(layer, prefix, expert)
 
     def router(self, layer):
-        self._todo("router")
+        return self._l(layer, "router").T.contiguous(), self._l(layer, "router_bias")  # [H, E], [E]
 
     def embedding(self):
-        self._todo("embedding")
+        return self.reader.edge("embedding")
 
     def final_norm(self):
-        self._todo("final_norm")
+        return self.reader.edge("final_norm")
 
     def lm_head(self):
-        self._todo("lm_head")
+        return self.reader.edge("lm_head")
 
 
 def load_weights(
