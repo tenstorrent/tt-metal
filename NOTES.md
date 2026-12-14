@@ -899,3 +899,39 @@ device timeout): stop, send nothing more, write what the Inspector shows, never 
   the chain log's `rc:` lines: f3b, f2, f2b, w8, w8b, f4, f5, fA, fB, fC). Obligation o932: progress by about
   13:50 PST if no receipt yet.
 - Order o941 (11:43 PST update): nothing changed for it in this task; I render no ErosMax clip.
+
+## State at 12:35 PST (run 7495)
+
+- f3b (chain t1891-fix5) ran 0 clips and stopped the chain: each arm got half the job (102 s and 171 s left after
+  a 163 s set-up), under the driver's start threshold `max(need 160, 75) + 20`. Its on arm still gave 27 split-on
+  voice encodes clean on the line fabric at 4352 B (first 63.49 s cold, then 0.28 s each).
+- f3c replaces it (`T1891_ARM_S=285` gives the first arm 285 s, `T1891_FIRST_CLIP_S=75` lowers the threshold to
+  95 s; job1891.sh on the box has sha256 b61364f43eb04e2d). The kit allows a budget of at most 570 s, so two
+  18-clip arms cannot share a job: the same-job comparison is 1 clip, the 18-clip equality is by place across jobs.
+- f3c = broker job 318, rc 0, 472 s: off 1 clip, on 2 clips, all clean. Place 1 (female6, seed 41): frames
+  2385e7fec5e45140 and sound 925e9cc473bf148d in off, on and w1b (line, off, another job): split on = split off,
+  byte-equal. The ring fabric gives another clip at the same place (f1c and g7: frames 733913ae5d66e5ca): line
+  against ring differs, split on against off does not. So f2, f2b and f4 are compared by place with each other and
+  with f3c, not with g7.
+- Chain t1891-fix6 (launched 12:17 PST, log `tt-project/state/runs/7495/t1891-fix6.log`): f3c done, then f2, f2b
+  (18 clips each, line, split on), w8, w8b, f4 (line8k), f5 (voice rows off and on in one job).
+  Chain t1891-flash5 (`.../t1891-flash5.log`) waits for `CHAINFIX done` there, then sends fA, fB, fC.
+- ltx-rt moved to 91b739f8f40b (MeshDevice close, 4 C++ files). The land head is rebased: 6bcc62170da2 in
+  `tmp/land` (39 lines in audio_ops.py, 111 in the test); CPU test 7 passed against build 7521c0d87053; the review
+  lane passes on it (`tt-project/state/runs/7495/ponytail.json`). `ttp checks --target origin/ltx-rt` (detached,
+  `.../t1891-checks2.log`) waits at blx04's load gate (load 42-56, ceiling 24; other projects' checks).
+- The job on the landed head needs a build of key 91b739f8f40b: `fasth3-build --tree 91b739f8f40b` runs detached
+  (`.../t1891-build91.log`); then copy it to the box as `build-91b739f8f40b` (rsync with `--link-dest` against
+  `build-a29b7b89691c`, through `ttp copy`).
+- yyz2-c21u08: not used. It has no Flash reference weights, no LightX2V reference adapter, no cache leaves and no
+  kernel cache for this tree; setting it up costs more than the rows left. Line sent.
+- Times told at 12:20 PST: rows about 13:40 PST, the fix on ltx-rt about 14:10 PST.
+- Next step (the wake): `tail -n 30 tt-project/state/runs/7495/t1891-fix6.log`; on the box
+  `cd /mnt/raid/smarton/fasth3-d30u08/t1891 && python3 bin/sum1891.py f3c f2 f2b f4 f5 w1b | cut -c1-1500`.
+  Rows hold when f2 and f2b are 18 of 18 clean and equal by place (and to f3c at places 1 and 2), f4 is 18 of 18,
+  f5's voice sums are equal off and on. Then: `ROWS hang fix:` note (also `--to sulphur`), the tell-first note
+  (`ttp note --reply e507442db34a726d`, head 6bcc62170da2), `git fetch origin ltx-rt` (rebase, CPU test and review
+  again only if it moved off 91b739f8f40b), `ttp push --detach` from `tmp/land`, the landed note, the serve file's
+  line 1 by rename, the replies (7879e336769ab439, aeee52ee9f426306), one 18-clip line job on the landed head with
+  the new build, the receipt for o932; then the Flash rows and the packet; then the second commit (`tmp/land2`,
+  Flash split stays off until its row passes). A job that hung: stop, send nothing more, never reset the box.
