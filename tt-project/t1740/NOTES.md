@@ -893,7 +893,7 @@ NEXT (the wake after `ttp detach --check tt-project/state/runs/7146/end1770.rc`)
 3. `ttp machines change close 9900 --why "..."` once `end/GONE` exists; `ttp obligation receipt o772`; result.json
    `done`, `no_push`, `message` = the 10 s reference row and what it means for v1.3 against v1.2.
 
-## Run 7159 (task 1770), 12-14: the 243-frame reference is read; the task ends here
+## Run 7159 (task 1770), 19:35 PST 12-13: the 243-frame reference is read; the task ends here
 
 The driver ran all stages (tt-project/state/runs/7146/end1770.log): render lxlong243b ended rc 0 at 19:27 PST 12-13
 (663.2 min), outputs fetched and equal to FILES.sha256 (19:30), ttproject note 00ba3048af69adb6, our folder on
