@@ -141,14 +141,16 @@ def test_unchanged_run_still_compares_every_point(tmp_path):
     assert len(result["records"]) == 2
 
 
-def test_renamed_module_compares_through_schema_alias(tmp_path):
+# a baseline under either old module name compares as perf_eltwise_unary_sfpu.
+@pytest.mark.parametrize("old_module", ["perf_vif_targets", "perf_vif_equiv_sweep"])
+def test_renamed_module_compares_through_schema_alias(tmp_path, old_module):
     baseline = [
         _csv(
             tmp_path,
             "baseline.csv",
             _INIT,
             _TILE_LOOP,
-            module="perf_vif_targets",
+            module=old_module,
         )
     ]
     current = [
@@ -157,7 +159,7 @@ def test_renamed_module_compares_through_schema_alias(tmp_path):
             "current.csv",
             _INIT,
             _TILE_LOOP,
-            module="perf_vif_equiv_sweep",
+            module="perf_eltwise_unary_sfpu",
         )
     ]
 
@@ -166,7 +168,7 @@ def test_renamed_module_compares_through_schema_alias(tmp_path):
     assert len(result["records"]) == 2
     assert not result["new_points"]
     assert {record["test_module"] for record in result["records"]} == {
-        "perf_vif_equiv_sweep"
+        "perf_eltwise_unary_sfpu"
     }
 
 

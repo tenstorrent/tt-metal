@@ -217,8 +217,8 @@ Common MGD files (relative to `$TT_METAL_HOME`):
 | LoudBox 1×8 | `tt-train/configs/mgd/bh_1_8_line_line.textproto` |
 | Galaxy 4×8 | `tt-train/configs/mgd/bh_galaxy_4_8_ring_ring.textproto` |
 
-If `TT_MESH_GRAPH_DESC_PATH` is **not** set, `enable_fabric` will attempt
-automatic selection for 8 or 32 devices, but this may not match your hardware.
+If `TT_MESH_GRAPH_DESC_PATH` is **not** set, tt-metal discovers the topology
+itself and builds a plain 2D mesh, without torus links or submeshes.
 The script prints a large warning in this case.
 
 > **Warning:** An incorrect or mismatched `TT_MESH_GRAPH_DESC_PATH` does not

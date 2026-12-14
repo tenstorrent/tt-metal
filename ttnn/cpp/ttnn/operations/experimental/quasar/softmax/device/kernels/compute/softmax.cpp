@@ -39,7 +39,7 @@
 //
 // The pack destination is baked at pack_init; every pack-target switch re-inits.
 //
-// SFPU: exp runs on the SFPU TRISC (TRISC3), on Dest lent by the MATH TRISC.
+// SFPU: without FP32_SFPU_PRE_EXP, exp runs on the SFPU TRISC (TRISC3), on Dest lent by the MATH TRISC.
 
 #include <cstdint>
 
