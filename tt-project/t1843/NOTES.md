@@ -296,3 +296,49 @@ Next: (1) when `ref-text-s42-bf16/forward01.pt` exists: `cmpref1843.py ref-text-
 receipt, final hand-off. Open ideas: one-key arms (SDPA, QKV, FF-up alone at HiFi4: needs a key in drive1843.py),
 the authors' fp32 proj_out applied to our norm_out dump.
 Orders 5688 and 5689 reached this run cut at 500 characters (context gap).
+
+## State at 00:10 PST 12-14 (run 7238, after the 8th compaction: hand-off `waiting`)
+
+**The authors' bf16 against their fp32, 6 steps, text seed 42** (`cmp/hand-ref-bf16-vs-fp32-f1f2.txt`; the authors' files count
+from 0, `cmpref1843.py` now starts at `forward00.pt`, its "forward" 0 is forward 1):
+
+| forward | video velocity PCC | error | audio velocity PCC | error | input error | latent after, PCC | error |
+|---|---|---|---|---|---|---|---|
+| 1 | 0.999809 | 1.97 % | 0.99995 | 1.02 % | 0 | 1.000000 | 0.064 % |
+| 2 | 0.984967 | 17.18 % | 0.99986 | 1.67 % | 0.064 % | 0.999830 | 1.85 % |
+
+Posted as the `ROWS flash authors bf16 vs fp32` note at 00:08 PST. Forwards 3-6 come with the bf16 run's end (about 02:15 PST;
+watcher a's last stage writes the six-forward table, marker `cmp/OK-refend`).
+
+**What it says beside ours.** Forward 2 with the authors' forward-1 output fed in: ours 17.8 % (PCC 0.98398), HiFi4 15.8 %
+(0.98734). The control is 17.2 % (0.98497) from an input only 0.064 % off. So at forward 2 our device sits at the control's
+level: no excess of ours, no port difference. Our excess is at forward 1 only: 6.83 % (HiFi4 4.79 %) against 1.97 %.
+
+**Forward 1, video, ours against the authors' fp32, rel % (PCC) | the control | ratio** (`cmp/T-hand-f1-dev-vs-afp32.txt`):
+block00 2.73 (0.99963) | 0.83; 01 1.41 | 0.54; 17 2.17 (0.99977) | 0.81 | 2.7; 18 3.06 | 1.08 | 2.8; 26 4.28 | 1.37 | 3.1;
+30 10.14 | 2.97 | 3.4; 35 22.49 | 8.02 | 2.8; 40 27.18 | 11.56 | 2.4; 43 30.91 (0.95224) | 13.80 | 2.2; 46 21.87 | 9.93 | 2.2;
+49 9.96 | 4.23 | 2.4; norm_out 12.16 | 4.78 | 2.5; proj_out 6.83 (0.99772) | 1.98 | 3.5. Ours against their bf16 is within
+0.1-0.8 points of ours against their fp32 at every block: our error is not the same rounding as theirs, it sits on top.
+
+**Device jobs: none may be sent now.** Update of 00:01 PST (order 5706): no further device job before
+`/home/smarton/fasth3/data/broker-sender-proof.txt` says PASSED (task 1857 writes it; absent at 00:07 PST); yyz2-d30u08's
+device is reported down since 23:48 PST (recovery owner Quad, no reset by us). Job 067 (HiFi4 with half-block points,
+`dev-hifi4mid`) was still queued, so it was withdrawn at 00:03 PST (`tt-device-mcp kill 067`: "Job 067 cancelled"); it never
+ran, no box hours. This run did not run the two-job sender proof (its kit is not named in what reached me; task 1857 has it).
+
+**Running on the box (CPU only, all end by themselves, never to be stopped):** bf16 control pid 2113660 (at forward 3 of 6);
+fp32 per-block run pid 2113661 (forward 2 ends about 01:00 PST); watcher a 2354453 (stages f1afp32, ref2, f2afp32, refend);
+watcher b 2457196; watcher c 2741064 (its step 1 is done; step 2 waits for `dev-hifi4mid/job.rc`, ends after 3 h).
+Box load 89 on 64 cores at 00:07 PST, so the watcher's stages run late.
+
+**Next wake, in this order:**
+1. `ls $Q/cmp | grep OK-`; read `cmp/T-f2-dev-vs-afp32.txt` (and `T-f2-dev-vs-abf16.txt`), post
+   `ROWS flash drift per block, forward 2: ...`; rsync `cmp/*.txt` to `/home/smarton/fasth3/data/flash-drift/t1843/cmp/`.
+2. When the bf16 run has ended: `cmpref1843.py ref-text-s42-fp32 ref-text-s42-bf16` (or watcher a's refend table), post the
+   six-forward `ROWS flash authors bf16 vs fp32` note.
+3. Device job only if the proof file says PASSED: `send1843.sh f1 dev-hifi4mid T1843_HIFI4=1 T1843_MID=all
+   T1843_SLOTS=0,1,2,10,17,18,19,26,30,35,40,43` once yyz2-d30u08's broker answers (tree, weights and reference states are
+   only there); watcher c reads it if it still runs, else `halves1843.py ref-text-s42-bf16/blocks-f1 dev-hifi4mid/blocks-f1
+   <slots> --points dev-hifi4mid/points.json`. Optional: one-key arms (SDPA, QKV, FF-up alone at HiFi4).
+4. `ttp obligation progress o913` near 01:50 PST; `ttp obligation receipt o913` once both ROWS notes of forward 2 and the
+   six-forward control are posted; then the `done` hand-off with the fix as a code follow-up.

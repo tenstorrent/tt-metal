@@ -23,7 +23,7 @@ def after(f, kx, kv, j):
 
 
 A, B = Path(sys.argv[1]), Path(sys.argv[2])
-i = 1
+i = first = 0 if (A / "forward00.pt").is_file() else 1  # the authors' files count from 0: "forward" 0 is forward 1
 while (A / f"forward{i:02d}.pt").is_file() and (B / f"forward{i:02d}.pt").is_file():
     a = torch.load(A / f"forward{i:02d}.pt", map_location="cpu", weights_only=True)
     b = torch.load(B / f"forward{i:02d}.pt", map_location="cpu", weights_only=True)
@@ -34,4 +34,4 @@ while (A / f"forward{i:02d}.pt").is_file() and (B / f"forward{i:02d}.pt").is_fil
            "xa_after": st(after(a, "xa", "va", 1), after(b, "xa", "va", 1))}
     print("CMPREF " + json.dumps(row), flush=True)
     i += 1
-print(f"CMPREF_DONE forwards {i - 1} A {A.name} B {B.name}")
+print(f"CMPREF_DONE forwards {i - first} A {A.name} B {B.name}")
