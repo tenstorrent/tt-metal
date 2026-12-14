@@ -82,3 +82,13 @@
   retry_when, wake_tier, next_step, followups, cells, metrics).
 - Next: `bash tt-project/t1868/collect.sh r3` -> note `ROWS clean timing R3:` -> "### R3" in STAGE-TABLE-1707.md -> remove R3 clips on
   the box -> obligation progress o926 -> the same for r4 -> receipt o926 -> result.json.
+
+## State 03:25 PST
+- R3 is in (broker job 150, rc 0, 316 s): note `ROWS clean timing R3:` posted 03:21 PST, "### R3" appended to
+  /home/smarton/fasth3/private/audio-ref/STAGE-TABLE-1707.md, clips removed on the box, obligation progress recorded 03:24 PST.
+  Steady 8.13 s parent / 8.48 s tip; changed 8.24 / 8.69 s; table calls 0.082 -> 0.050 s (saved 0.032 s); clean: no (load 36-42).
+  Chat text of R3: /home/smarton/fasth3/data/t1868/r3-msg.txt; note text: r3-note.txt beside it.
+- r4a = broker job 153, on the device since 03:23:16 PST at load 7.25 (the render of task 1843, pid 2113660, has ended by itself:
+  nothing to pause). Ends by 03:33 PST. Then `bash tt-project/t1868/collect.sh r4`.
+- Left: R4 note and "### R4" in STAGE-TABLE-1707.md, `ttp obligation receipt o926`, result.json
+  (`RES_EXTRA=<json> python3 -I /home/smarton/fasth3/data/t1868/mkresult.py done /home/smarton/fasth3/data/t1868/r3-msg.txt <r4 text>`).
