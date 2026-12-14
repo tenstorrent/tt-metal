@@ -101,3 +101,15 @@ Next step when the chain is over:
 An arm whose build job is cut (s7, v11): it is sent once more by the chain only if its job ended with 7; a job that
 ended 6 with a cut cache write means that arm does not fit 600 s jobs: say so, name it the next candidate with the
 cost of its job (one build of about 6-10 min + three clips).
+
+## State 21:40 PST 12-13 (run 7204): arm e6 read, chain on s7
+
+- e6 (job t1831b-e6-1, broker job 004, 21:30-21:33 PST, rc 0) is read in full: middles 119.3 / 119.2 / 120.3,
+  level kept 3 of 3, held 3 of 3, soft 0 of 3, look clean 0 of 3: does not pass. Look per seed is in
+  `held.json` / `look.json` beside the reader (s42 and s43: sign text and price tag doubled at f60, partial
+  second box at the right edge; s44: sign text doubled at f24-f60 and sheet cat panels in the frame at f120,
+  f180, f235). Milder than arm e (no two full boxes), but the same fault. ROWS note for e6 and the new DUE
+  note (rows about 23:30 PST) are sent.
+- Chain: t1831b-s7-1 is broker job 006 on yyz2-d30u08 since 21:35 PST; v11 and ep follow.
+- Next: steps 1-5 of the section above for s7, v11, ep. Add their entries to `held.json` and `look.json`
+  (keep e6's), run the reader with `e6,s7,v11,ep` (arms with clips only).
