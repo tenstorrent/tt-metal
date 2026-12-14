@@ -1,0 +1,54 @@
+{
+ "what": "arm S: served LightX2V, start picture only, ex4 10 s 1344x768; clip 1 is the first of the worker",
+ "sets": {
+  "e": {
+   "prompt": "@/mnt/raid/smarton/fasth3-d30u08/t1899/ex4-prompt.txt",
+   "first": "/mnt/raid/smarton/fasth3-d30u08/in/ex4-first.png"
+  }
+ },
+ "clips": [
+  {
+   "kind": "i",
+   "tag": "first",
+   "set": "e",
+   "seed": 44,
+   "sync": 1
+  },
+  {
+   "kind": "i",
+   "tag": "c2",
+   "set": "e",
+   "seed": 44,
+   "sync": 1
+  },
+  {
+   "kind": "i",
+   "tag": "c3",
+   "set": "e",
+   "seed": 44,
+   "sync": 1,
+   "export": 1
+  },
+  {
+   "kind": "i",
+   "tag": "c4",
+   "set": "e",
+   "seed": 42,
+   "sync": 1
+  },
+  {
+   "kind": "i",
+   "tag": "c5",
+   "set": "e",
+   "seed": 42,
+   "sync": 1
+  },
+  {
+   "kind": "i",
+   "tag": "c6",
+   "set": "e",
+   "seed": 44,
+   "sync": 1
+  }
+ ]
+}

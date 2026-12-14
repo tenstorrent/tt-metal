@@ -25,3 +25,20 @@ Answer due in the chat by 12:00 PST 12-14 (user message id 5928). Obligation o93
 
 ## Next step
 Stage copies (detached), write drivers in tt-project/t1899/, send arm S, then arm M.
+
+## State 08:45 PST (after the 5th compaction)
+- Order o937 (message 5947) acked 08:36 PST: my timing rows on yyz2-d30u08 carry the 1-minute host load and are marked
+  clean: no when it is up; I start no CPU render there; my device jobs stay behind task 1891's and the order's jobs.
+- Decisions: both arms run adapter v1.3 (no v1.2 transformer leaf exists anywhere; the adapter is folded into the
+  weights before the run, same shapes and same 4 forwards, so it cannot move seconds). No JIT cache copy for main
+  (blx04's t1205/jit-main is gone): main compiles its kernels on the box into cache/jit-main, so job M1 may be mostly
+  compile and M2 gives the rows.
+- Staged on yyz2-d30u08 (ledger entry 10487, expires 12-15): tree-c1386094baad (done), main-ef845e9eb28a + cache/dit-main
+  (detached copy `t1899-stage-main`, rc file tt-project/state/runs/7414/t1899-stage-main.rc), t1899/ kit (`stage1899.sh kit`).
+- Files: drive1899s.py (arm S, kind `i` = start picture only, test_t1899), drive1899m.py (arm M, Console's create/call
+  pattern on main, test_t1899m), box/r1899.sh `<job> <s|m> <plan>`, plan-s1.json, plan-m1.json, rows1899.py.
+- Send: `ttp detach --step none t1899-<tag> --idle-ok "waits on the yyz2-d30u08 broker" -- env BROKER_BOX_QUIET=1
+  tt-project/harness/templates/broker-box/send.sh run yyz2-d30u08 1899 <tag> 570 "<what>" -- bash
+  /mnt/raid/smarton/fasth3-d30u08/t1899/r1899.sh <job> <s|m> <plan>` after device-lint.sh.
+- Next: kit staging, lint, send s1; when the main copy is in, m1 then m2; two record subagents (optimization list;
+  quality rows and serving seconds); CONSOLE-PATH.md; notes ROWS/TIME; result.json.
