@@ -3,8 +3,8 @@
 # broker (never a direct device job). The job's true code is read from jobs/<name>.rc on the box.
 set -u
 R=/home/smarton/fasth3/tt-metal; P=$R/tt-project; G=$P/worktrees/t1847; C=$G/tt-project/t1847; TTP=$P/harness/bin/ttp
-BOX=yyz2-c21u08; T=/mnt/raid/smarton/fasth3-c21u08; Q=$T/t1847
-FULL=33060df8d39f; TREE=tree-33060df8d39f; BASE=$Q/tree-616ae9fff066
+BOX=${BOX1847:-yyz2-c21u08}; T=/mnt/raid/smarton/fasth3-${BOX#yyz2-}; Q=$T/t1847  # BOX1847=yyz2-d30u08: the same check on that lane
+FULL=33060df8d39f; TREE=tree-33060df8d39f; BASE=${BASE1847:-$Q/tree-616ae9fff066}
 SSH="ssh -n -o BatchMode=yes -o ConnectTimeout=20 -o ServerAliveInterval=30 -o ServerAliveCountMax=4"
 RSH="ssh -o BatchMode=yes -o ConnectTimeout=20 -o ServerAliveInterval=30 -o ServerAliveCountMax=4"
 RS=(nice -n 19 rsync -a --partial --timeout=120 --rsync-path="nice -n 19 ionice -c3 rsync" -e "$RSH")
@@ -27,11 +27,11 @@ stage() {
 }
 
 send() {
-  local name=$1 J=$C/jobs D=$C/out rc ID t1 secs load
+  local name=$1 J=$C/jobs D=$C/out rc ID t1 secs load; [ $BOX = yyz2-c21u08 ] || D=$C/out-${BOX#yyz2-}
   mkdir -p $J $D
   [ -e $J/$name.res ] && { say "$name was sent before: $(cat $J/$name.res)"; exit 0; }
   timeout 40 $TTP occupancy $BOX --step test > $J/$name.occ 2>&1 || { say "the box is held: $(tail -n 1 $J/$name.occ | cut -c1-200)"; exit 75; }
-  [ "$($SSH $BOX "[ -e $T/READY ] && [ ! -e $T/HOLD ] && [ ! -e $T/NOT-USABLE ] && [ -s $Q/$TREE/COMMIT ] && hostname -s" 2> /dev/null)" = bh-glx-803-c21u08 ] || { say "the lane is closed, or the tree is not staged"; exit 75; }
+  [ "$($SSH $BOX "[ -e $T/READY ] && [ ! -e $T/HOLD ] && [ ! -e $T/NOT-USABLE ] && [ -s $Q/$TREE/COMMIT ] && hostname -s" 2> /dev/null)" = bh-glx-803-${BOX#yyz2-} ] || { say "the lane is closed, or the tree is not staged"; exit 75; }
   $P/harness/bin/fasth3-warm-cover $BOX > $J/$name.cover 2>&1 || { say "warm cover says no submit now: $(tail -n 1 $J/$name.cover | cut -c1-200)"; exit 75; }
   $SSH $BOX "rm -f $Q/jobs/$name.rc; cd $Q && tt-device-mcp run-bg -w $Q -e $Q/job.env -t 600 --preemptable 'bash $Q/run1847.sh $name'" > $J/$name.submit 2>&1
   ID=$(grep -o -E "Job [0-9]+" $J/$name.submit | head -n 1 | awk '{print $2}')
@@ -50,7 +50,7 @@ send() {
   "${RS[@]}" --include '*.json' --exclude '*' $BOX:$Q/out/t1847b-served/ $D/ 2> /dev/null
   secs=$(awk '/^T1847 start/ {s=$3} /^T1847 end/ {e=$4} END {if (s && e) print e - s; else print 0}' $J/$name.log)
   load=$(awk '/^T1847 start/ {print $5}' $J/$name.log | tail -n 1)
-  echo "${rc:-none} ${secs:-0} ${load:-?} $ID" > $J/$name.res
+  echo "${rc:-none} ${secs:-0} ${load:-?} $ID $BOX" > $J/$name.res
   [ "${secs:-0}" -gt 0 ] 2> /dev/null && $P/harness/bin/fasth3-box-hours add $BOX 1847 $secs \
     "Flash two-thirds key device check on tree 33060df8d39f: text and first + last seed 42 with and without the keys, broker job $ID, rc ${rc:-none}, box load1 ${load:-?}" > /dev/null 2>&1
   grep -E "^T1847 (start|end|not started)" $J/$name.log | cut -c1-300

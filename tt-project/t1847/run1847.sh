@@ -3,7 +3,7 @@
 # two-thirds keys, first + last seed 42 without and with them. The true exit code goes to jobs/<name>.rc; the broker
 # sees 0 for the job script's own stop codes (7 stopped on time, 75 and 76 nothing opened): it resets the mesh otherwise.
 set -u
-T=/mnt/raid/smarton/fasth3-c21u08; Q=$T/t1847
+T=/mnt/raid/smarton/fasth3-$(hostname -s | sed "s/.*-//"); Q=$T/t1847  # the lane folder of the box the job runs on
 name=${1:?job name}
 E=served-sol5d1-33060df8d39f-a29b7b89691c
 TX=st1s-n243-f4-t-s42-d3; FL=ex4s-n243-f4-e-s42-d3
