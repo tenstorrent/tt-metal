@@ -54,11 +54,11 @@ struct Phase {
     uint32_t gather_dim, batch_head_count, input_Wt, input_C, output_Wt, output_C, input_Ht;
 };
 
-template <typename Acc>
+template <typename InAcc, typename OutAcc>
 FORCE_INLINE void run_phase(
     const Phase& ph,
-    const Acc& input_addrgen,
-    const Acc& output_addrgen,
+    const InAcc& input_addrgen,
+    const OutAcc& output_addrgen,
     CircularBuffer& cb_output,
     Noc& noc_obj,
     bool direction,
