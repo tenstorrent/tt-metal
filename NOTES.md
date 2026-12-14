@@ -290,3 +290,23 @@ Next run, in order:
 - Still to do: push dc803793a692 once checks pass (`ttp push --detach` in the land worktree), `landed:` note, serve line
   (after job jd shows the sheet clips byte-equal), sulphur note, `SENT`/`ROWS`/`DUE` notes, the 1842 section of
   ROWS-floor.md, piece (c) write-up, piece (a) narrowing commit (with the 20784 tidy, `scratch/tidy-20784.patch`).
+
+## State at 23:45 PST 12-13 (the block above was written about 23:38 PST, not 23:48)
+
+- LANDED: piece (b) is on origin/ltx-rt as dc803793a692 (push started 23:40:45 PST, marker
+  `tt-project/state/pushes/t1842-20261214-074045-3814812.json`, pushed 23:44 PST). `landed:` note sent.
+- ROWS: the task 1842 section is appended to `/home/smarton/fasth3/data/flash-ref-overhead/ROWS-floor.md`
+  (rows at 6 and 4 forwards, overhead left; sheet at 4 forwards +1.16 s on seeds 43/44). Still to add: the rule
+  verdict lines and job jd's result.
+- Piece (a) decision: NOT built in this run. Rule 1809 at 4 forwards: sheet misses line 7 (sound level with the floor
+  -0.51 / -1.06 / -1.20 dB against floor off; limit 1.0 dB); voice open on line 6 (VBench list `t1842-vb` running).
+  A narrowing for sheet jobs of 4 forwards is not a small exact change: `reads_floor = False` makes the request skip
+  rung 79872 (a padding change, never measured), and there is no per-request "rung 79872 without the floor" path
+  (floor off ran with the process-wide MINIMAX_H3_AGMM_TABLE_FLOOR=0). Goes to a `continue:` follow-up with the
+  20784 tidy (`scratch/tidy-20784.patch`) and the `reads_floor` comment line.
+- Running: job t1842-jd (sheet arm on tree-14e5f5e16c25, broker job 058 on yyz2-d30u08; `runs/7235/t1842-d.rc`),
+  VBench `runs/7235/t1842-vb.rc`.
+- Next: when jd shows 3 sheet clips byte-equal to 1809's (`python3 scratch/rows1842.py tree-14e5f5e16c25 cs`): move
+  the serve line 721c4cfd08d2 -> dc803793a692 (read the file first, fresh backup, ancestor check, `SERVE line:` note);
+  sulphur note + `SENT flash ref pieces:`; judge when VBench is in (`python3 -I tt-project/t1842/judge1842.py` from the
+  root); `ROWS flash ref pieces:` and `DUE flash ref pieces:` notes; `tp-commit --check`; result.json.
