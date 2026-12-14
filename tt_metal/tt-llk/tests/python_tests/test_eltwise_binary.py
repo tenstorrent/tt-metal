@@ -22,7 +22,6 @@ from helpers.llk_params import (
     DestAccumulation,
     DestSync,
     EltwiseBinaryReuseDestType,
-    MathFidelity,
     MathOperation,
     PerfRunType,
     Transpose,
@@ -108,6 +107,25 @@ MIXED_INPUT_FORMATS_B = list(
 )
 
 
+def mixed_fp32_mul_max_ulp(output_format, acc_to_dest, math_fidelity):
+    """ULP budget for a Float16_b x Float32 multiply.
+
+    The golden masks the bf16 SrcA and the TF32-truncated SrcB per fidelity phase and sums the
+    phases in fp32 as Dest does, so one tile's product packed as Float32 is bit-exact. With
+    acc_to_dest every phase of the second tile is a separate multiply that Dest adds onto the
+    first tile's sum, rounding after each phase, while the golden adds that tile's finished
+    product once. Each rounding is within half an ULP, so the two orders differ by at most
+    ceil((phases + 1) / 2) ULPs. A Float16_b output rounds exact fp32 -> bf16 ties away from
+    zero where the golden rounds to even: one step either way.
+    """
+    if output_format != DataFormat.Float32:
+        return 1
+    if not acc_to_dest:
+        return 0
+    phases = max(math_fidelity.value, 1)
+    return (phases + 2) // 2
+
+
 def get_mixed_input_formats(dest_acc, input_format_B):
     """Mixed A/B pairs with this SrcB format; a Float32 operand or output needs a 32-bit Dest."""
     return [
@@ -126,18 +144,11 @@ def get_mixed_input_formats(dest_acc, input_format_B):
 
 
 def get_mixed_math_fidelities(formats, mathop):
-    """Fidelities either operand's format needs.
-
-    HiFi3/HiFi4 stay out when only SrcB is Float32: the golden models both sources as
-    Float16_b once either is Float16_b, so those phases would be checked against a
-    bf16-rounded SrcB rather than its TF32 bits.
-    """
+    """Fidelities either operand's format needs."""
     formats_B = InputOutputFormat(formats.input_format_B, formats.output_format)
     wanted = set(get_valid_math_fidelities(formats, mathop)) | set(
         get_valid_math_fidelities(formats_B, mathop)
     )
-    if formats.input_format_B.is_32_bit() and not formats.input_format.is_32_bit():
-        wanted -= {MathFidelity.HiFi3, MathFidelity.HiFi4}
     return [fidelity for fidelity in ALL_MATH_FIDELITIES if fidelity in wanted]
 
 
@@ -161,6 +172,9 @@ def _unique_dimensions(dimensions):
 
 # Fills SrcB past its own tile; one datum reaching math breaks the result.
 SRCB_POISON = 1024.0
+# Float32 mantissa bits 15..13 (TF32's lowest three) for the SrcB bf16-rounding regression.
+SRCB_BF16_ROUND_MASK = 0xE000
+SRCB_BF16_ROUND_BITS = 0x8000
 
 
 def _faces(tile, tile_dimensions):
@@ -363,6 +377,7 @@ def _run_eltwise_binary_test(
     acc_to_dest,
     *,
     tile_dimensions_B=None,
+    srcb_bf16_round_bits=False,
     is_perf=False,
     perf_report=None,
     run_types=None,
@@ -396,8 +411,18 @@ def _run_eltwise_binary_test(
         tile_dimensions=tile_dimensions,
     )
     mixed_formats = formats.input_format_B != formats.input_format
-    if mixed_formats and formats.input_format_B == DataFormat.Float32:
-        # SrcB holds TF32: TF32-exact stimuli keep the golden's Float32 SrcB bit-exact.
+    mixed_fp32_srcb = mixed_formats and formats.input_format_B == DataFormat.Float32
+    if srcb_bf16_round_bits:
+        # Set the TF32 mantissa's three bits below bf16 to 0b100 and keep the random bits
+        # under them: SrcB is never on the bf16 grid, and rounding it to bf16 would carry into
+        # the bits the fidelity phases read.
+        src_B = (
+            (src_B.view(torch.int32) & ~SRCB_BF16_ROUND_MASK) | SRCB_BF16_ROUND_BITS
+        ).view(torch.float32)
+    elif mixed_fp32_srcb and mathop != MathOperation.Elwmul:
+        # SrcB holds TF32 and the add/sub golden uses the Float32 operand as is: TF32-exact
+        # stimuli keep it equal to what the FPU reads. The multiply golden truncates SrcB to
+        # TF32 itself, so Elwmul keeps the random low bits.
         src_B = (src_B.view(torch.int32) & ~0x1FFF).view(torch.float32)
     int8_inputs = formats.input_format == DataFormat.Int8
     if int8_inputs:
@@ -594,6 +619,12 @@ def _run_eltwise_binary_test(
     ):
         # Tight enough to tell which SrcB format math was configured with.
         check_kwargs = {"custom_atol": MIXED_FP32_ADD_ATOL, "custom_rtol": 0}
+    elif mixed_fp32_srcb and mathop == MathOperation.Elwmul:
+        check_kwargs = {
+            "max_ulp": mixed_fp32_mul_max_ulp(
+                formats.output_format, acc_to_dest, math_fidelity
+            )
+        }
     assert passed_test(
         golden_tensor,
         res_tensor,
@@ -691,6 +722,36 @@ def test_eltwise_binary_mixed_formats(
         input_dimensions,
         tile_dimensions,
         acc_to_dest,
+    )
+
+
+@parametrize(
+    formats=[
+        formats
+        for formats in MIXED_INPUT_FORMATS
+        if formats.input_format_B == DataFormat.Float32
+    ],
+    math_fidelity=ALL_MATH_FIDELITIES,
+)
+def test_eltwise_binary_mixed_fp32_srcb_bf16_round_bits(formats, math_fidelity):
+    """Float16_b x Float32 multiply with SrcB bits a bf16 rounding would change.
+
+    Functional-only regression: the FPU reads the Float32 SrcB as truncated TF32 in every
+    fidelity phase. A golden that rounds SrcB to bf16 misses those bits.
+    """
+    _run_eltwise_binary_test(
+        dest_acc=DestAccumulation.Yes,
+        dest_sync=DestSync.Half,
+        unpack_to_dest=False,
+        formats=formats,
+        broadcast_type=BroadcastType.None_,
+        mathop=MathOperation.Elwmul,
+        math_fidelity=math_fidelity,
+        transpose_srca=Transpose.No,
+        input_dimensions=[64, 32],
+        tile_dimensions=[32, 32],
+        acc_to_dest=False,
+        srcb_bf16_round_bits=True,
     )
 
 
