@@ -490,12 +490,14 @@ class MiniMaxH3Transformer3DModel(Module):
         condition_video_1BKC: ttnn.Tensor | None = None,
         condition_audio_1BKC: ttnn.Tensor | None = None,
         prompt_cap: int,
+        condition_video_cap: int | None = None,
         traced: bool = False,
     ) -> None:
         """Refine and project the step-invariant streams, once per request.
 
         Stores the `[text | condition video | condition audio]` source-table prefix that `forward` reads.
-        `prompt_len` is the true prompt length; the rows past it are padding.
+        `prompt_len` is the true prompt length; the rows past it are padding. `condition_video_cap` is the
+        table rows of the condition-video block when the stream handed in is shorter than them.
         """
         tile = ttnn.TILE_SIZE
         streams = {
@@ -531,7 +533,7 @@ class MiniMaxH3Transformer3DModel(Module):
         row = prompt_cap
         if condition_video_1BKC is not None:
             segments.append((self.proj_in(condition_video_1BKC), row))
-            row += condition_video_1BKC.shape[2]
+            row += condition_video_cap or condition_video_1BKC.shape[2]  # a shorter stream keeps its cap's rows
         if condition_audio_1BKC is not None:
             segments.append((self.audio_proj_in(condition_audio_1BKC), row))
             row += condition_audio_1BKC.shape[2]

@@ -72,6 +72,8 @@ def _fake_pipeline(*, trace_denoise):
     fake.release_traces = lambda: pm.MiniMaxH3Pipeline.release_traces(fake)
     fake._release_denoise_traces = lambda: pm.MiniMaxH3Pipeline._release_denoise_traces(fake)
     fake._release_traces_for_recapture = lambda: pm.MiniMaxH3Pipeline._release_traces_for_recapture(fake)
+    fake.condition_video_short_rows = None
+    fake._condition_video_buffer = lambda *args: pm.MiniMaxH3Pipeline._condition_video_buffer(fake, *args)
     return fake
 
 

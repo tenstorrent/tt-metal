@@ -276,6 +276,8 @@ def lofi_steps(
 class MiniMaxH3FlashPipeline(MiniMaxH3Pipeline):
     _lofi_steps: frozenset[int] = frozenset()  # 0-based steps of the request at hand, set by `_before_denoise`
     _all_dense = False  # whether the request at hand has `FLASH_DENSE_FORWARDS` forwards, set by `__call__`
+    # Start + last + six sheet pictures (1008 rows each on 1344x768) fit; a longer reference takes the cap's rows.
+    condition_video_short_rows = 8192
 
     def __init__(self, *, flash_path: str | os.PathLike | None = None, **kwargs) -> None:
         if os.environ.get(_TRANSFORMER_FILE_ENV, "").strip():
