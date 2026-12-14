@@ -1,0 +1,83 @@
+# Task 1918: Flash start frame + voice only, the scene-cut job (state at launch, 12-14 22:05 UTC)
+
+Nothing in the tt-metal tree changes. Reading rule: `RULE.txt` (commit 96e047be2a42, before anything was sent).
+
+## Tree used on the box (yyz2-d30u08)
+
+- Python tree `/mnt/raid/smarton/fasth3-d30u08/tree-c1386094baad` (commit c1386094baad) over the built
+  `/mnt/raid/smarton/fasth3-d30u08/build-a29b7b89691c` (the pair tasks 1901 and 1906 ran). Nothing was built.
+- A built `build-91b739f8f40b` is on the box, but no Python tree folder at 91b739f8f40b, so the tip was not used.
+- Weights: `/mnt/raid/smarton/fasth3-d30u08/models/minimax-h3`, Flash `/mnt/raid/smarton/fasth3-t1793/flash`.
+
+## Staged (by `stage1918.sh`; run it again after any change to `drive1918.py` or `box/job1918.sh`)
+
+Our folder on the box: `/mnt/raid/smarton/fasth3-d30u08/t1918` (machine ledger entry #10658):
+`bin/` (drive1918.py, job1918.sh, cut6.py), `in/`, `out/<tag>/`, `job.env`
+(`TT_METAL_HOME=/mnt/raid/smarton/fasth3-d30u08/build-a29b7b89691c`), `job1918.sha256` (the job checks it first).
+
+Input files and sha256 (also in `job1918.sha256`):
+
+| file | sha256 |
+|---|---|
+| `t1918/in/ex1-first.png` (ex1 start picture, 1344x768) | 6b25d566dfb606bb57253282015c1f5a2a4c0d4e61b4b1269b323d0f143eaa74 |
+| `t1918/in/ex1-prompt.txt` (ex1 i2v prompt, 1337 bytes) | 94c26bb68e6de3dc7de3e33c0fb880e028d9a9741588b60ca1a4f2c2c6214c4d |
+| `t1918/in/voice6.wav` (the 6 s cut: first 192000 of 204000 frames, 2 ch 16 bit 32 kHz) | cd418b1375d222e322faa557cb0ebc35b80176059c240a807c7bbef416688722 |
+| `/mnt/raid/smarton/fasth3-t1793/in/voice/voice.wav` (task 1808's voice, the source of the cut) | e5c8efda351bf96d154e3ef7dff513881b8185b7f60feb370e7ab3ff3bded888 |
+| `/mnt/raid/smarton/fasth3-t1793/in/voice/first.png` (task 1808 arm b) | 12f72f2657463a25a900cd55dc4194bb9ab6a07801cad703b2d08d07c6cec520 |
+| `/mnt/raid/smarton/fasth3-t1793/in/voice/prompt.txt` (task 1808 arm b) | 4644c0728519d50a9a2c90a4d674ffc1ccc63c2414eecf68cf16f69f08c8756b |
+
+The ex1 picture and prompt were made on blx04 by `tt-project/t1895/prep1895.py` from serving's mode-matrix fixture
+(read only), sent with `ttp copy rsync -c`. The voice was cut on the box by `box/cut6.py` (stdlib `wave`).
+On blx04: `/home/smarton/fasth3/data/t1918/in/` (ex1-first.png, ex1-prompt.txt, t1808-first.png for the grids).
+
+## The job plan
+
+One broker job (`-t 600 --preemptable`, budget 570 s, tag `sc-f6-4`), one model load, six clips: the three clips
+at 6 forwards first, then the three at 4. Estimate: load 20-80 s, first clip ~35 s, later clips ~11-16 s plus a few
+seconds of mp4 writing each: about 200 s, at worst about 440 s, under 555 s. So one job, not two. If it does stop on
+time (exit 7) the chain sends the same tag again and the job goes on with the clips not yet written.
+
+- 10 s (243 frames), 1344x768, seed 42, same start noise for all clips (driver's hook on the tree's draw; a row says
+  `hooked: false` and why if a clip took the tree's own draw instead).
+- Switches: task 1808's ref2va set (`MINIMAX_H3_DYNAMIC_LENGTH=0 MINIMAX_H3_AUDIO_T_SHARD=0 MINIMAX_H3_LOWRES_STEPS=0
+  H3_SOL_ATTN=0 LTX_TRACED=1`), which are also the keys serving gives its Flash reference worker; else tree defaults.
+- `arms.env`: `FWDS="6 4"`, `EXTRA=""` (read by the chain at send time; a change gives a new tag and clip folder).
+- Clips: `served-job` = [voice6, ex1 start anchored first] (serving's order), ex1 prompt, no first-frame pin;
+  `start-as-reference` = [ex1 start plain, voice6, ex1 start anchored first]; `t1808-inputs` = task 1808 arm b
+  [first.png anchored first, voice.wav] with its prompt.
+- Per clip the row holds the packed and padded sequence length and the pipeline's own bucket lines; the mp4 is the
+  pipeline's own writer's file.
+
+## The chain
+
+- Detach name `t1918-chain` (pid 1049070 at launch), log and rc in `tt-project/state/runs/7516/`
+  (`t1918-chain.log`, `t1918-chain.rc`).
+- retry_when: `/home/smarton/fasth3/tt-metal/tt-project/harness/bin/ttp detach --check /home/smarton/fasth3/tt-metal/tt-project/state/runs/7516/t1918-chain.rc`
+- It waits until two reads of the broker's list 40 s apart show no job of task 1916 (at launch: jobs 336 and 340 of
+  task 1916 waited), then lints, sends, waits, collects (send.sh books the box-hours row), fetches, runs the reader.
+- Broker job id, once sent: `tt-project/t1918/broker/sc-f6-4.job` (after the end: `.job.last`, `.rec`).
+- Last log line: `CHAIN DONE rc=<n>` (0 all clips read; 75 nothing sent or not ended; 6 a clip or the load failed).
+- It may be launched again at any time (adopts a sent job; no second send after rc 0, 6 or 137). To send again
+  after such an end: remove `broker/sc-f6-4.rec` (a failed clip is done again, written clips are kept). For another
+  arm: change `arms.env` and launch again.
+- Note to ltx-rt-mac before the send: 1faf4c263421a597 (reply to e507442db34a726d).
+
+## Where the results appear
+
+`/home/smarton/fasth3/data/t1918/rows.md`, `rows.json`, `grid-sc-f6-4-<clip>-f<n>.png`; clips, rows and logs as
+fetched in `/home/smarton/fasth3/data/t1918/out/sc-f6-4/`. Reader test: `/home/smarton/fasth3/data/t1918/reader-test/`.
+
+## Next step for the wake
+
+1. Run the retry_when line; read the end of `t1918-chain.log`.
+2. Read `rows.md` and look at each grid (an UNCLEAR clip is settled by its grid, per RULE.txt).
+3. Write the FIRST and ROWS notes; send the rows to ltx-rt-mac (reply in thread e507442db34a726d) and to the
+   serving project. No quality verdict of ours.
+
+## Not as the order said, and why
+
+- The chain does not call `fasth3-box-hours add` itself: `send.sh collect` already books the row
+  ("flash start+voice scene-cut job, <tag> (broker job <id>, rc <code>)") with the real seconds; twice would count double.
+- `chainlib.sh`'s `chain_job` is not used: send.sh's own `.job` / `.rec` files do the adoption.
+- The driver was not run on the box before the send (no device-free dry run); imports were checked against the
+  tree at c1386094baad with `git grep` only.
