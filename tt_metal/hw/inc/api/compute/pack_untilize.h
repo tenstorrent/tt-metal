@@ -85,6 +85,47 @@ ALWI void pack_untilize_init_impl(uint32_t icb, uint32_t ocb, uint32_t call_line
         is_fp32_dest_acc_en>(ocb, call_line);
 }
 
+// pack_untilize_block reading its block_ct_dim input tiles from icb at input_tile_index onwards, so a caller
+// that holds a whole row in icb can untilize it block by block without popping between blocks.
+template <uint32_t block_ct_dim, uint32_t full_ct_dim, bool is_fp32_dest_acc_en>
+ALWI void pack_untilize_block_impl(
+    uint32_t icb, uint32_t block_rt_dim, uint32_t ocb, uint32_t block_c_index, uint32_t input_tile_index) {
+    for (uint32_t r = 0; r < block_rt_dim; ++r) {
+        MATH((llk_math_wait_for_dest_available()));
+        tile_regs_borrow<DstClient::MATH, DstClient::UNPACK>();
+        for (uint32_t c = 0; c < block_ct_dim; ++c) {
+#ifndef ARCH_QUASAR
+            UNPACK((llk_unpack_A<
+                    BroadcastType::NONE,
+                    false /*acc_to_dest*/,
+                    EltwiseBinaryReuseDestType::NONE,
+                    UnpackToDestEn>(icb, input_tile_index + c)));
+            MATH((llk_math_eltwise_unary_datacopy<
+                  DataCopyType::A2D,
+                  is_fp32_dest_acc_en,
+                  BroadcastType::NONE,
+                  UnpackToDestEn>(c, icb)));
+#else
+            UNPACK((llk_unpack_A<
+                    BroadcastType::NONE,
+                    false /*acc_to_dest*/,
+                    EltwiseBinaryReuseDestType::NONE,
+                    UnpackToDestEn>(icb, input_tile_index + c, c /*dst_tile_index*/)));
+            MATH((llk_math_eltwise_unary_datacopy<
+                  DataCopyType::A2D,
+                  is_fp32_dest_acc_en,
+                  BroadcastType::NONE,
+                  UnpackToDestEn>(c, icb)));
+#endif
+        }
+        tile_regs_return<DstClient::MATH, DstClient::UNPACK>();
+        MATH((llk_math_dest_section_done<is_fp32_dest_acc_en>()));
+        PACK((llk_packer_wait_for_math_done()));
+        PACK((llk_pack_untilize<block_ct_dim, full_ct_dim>(1 /*num_blocks*/, ocb, block_c_index)));
+        PACK((llk_pack_dest_section_done<is_fp32_dest_acc_en>()));
+    }
+}
+
 }  // namespace pack_untilize_detail
 
 // clang-format off
@@ -255,38 +296,8 @@ ALWI void pack_untilize_init_skip_remap(uint32_t icb, uint32_t ocb, uint32_t cal
 template <uint32_t block_ct_dim = 8, uint32_t full_ct_dim = block_ct_dim, bool is_fp32_dest_acc_en = DST_ACCUM_MODE>
 ALWI void pack_untilize_block(uint32_t icb, uint32_t block_rt_dim, uint32_t ocb, uint32_t block_c_index = 0) {
     LLK_SAN_FUNCTION();
-    for (uint32_t r = 0; r < block_rt_dim; ++r) {
-        MATH((llk_math_wait_for_dest_available()));
-        tile_regs_borrow<DstClient::MATH, DstClient::UNPACK>();
-        for (uint32_t c = 0; c < block_ct_dim; ++c) {
-#ifndef ARCH_QUASAR
-            UNPACK((llk_unpack_A<
-                    BroadcastType::NONE,
-                    false /*acc_to_dest*/,
-                    EltwiseBinaryReuseDestType::NONE,
-                    UnpackToDestEn>(icb, c)));
-            MATH((
-                llk_math_eltwise_unary_datacopy<DataCopyType::A2D, is_fp32_dest_acc_en, BroadcastType::NONE, UnpackToDestEn>(
-                    c, icb)));
-#else
-            UNPACK((llk_unpack_A<
-                    BroadcastType::NONE,
-                    false /*acc_to_dest*/,
-                    EltwiseBinaryReuseDestType::NONE,
-                    UnpackToDestEn>(icb, c, c /*dst_tile_index*/)));
-            MATH((llk_math_eltwise_unary_datacopy<
-                  DataCopyType::A2D,
-                  is_fp32_dest_acc_en,
-                  BroadcastType::NONE,
-                  UnpackToDestEn>(c, icb)));
-#endif
-        }
-        tile_regs_return<DstClient::MATH, DstClient::UNPACK>();
-        MATH((llk_math_dest_section_done<is_fp32_dest_acc_en>()));
-        PACK((llk_packer_wait_for_math_done()));
-        PACK((llk_pack_untilize<block_ct_dim, full_ct_dim>(1 /*num_blocks*/, ocb, block_c_index)));
-        PACK((llk_pack_dest_section_done<is_fp32_dest_acc_en>()));
-    }
+    pack_untilize_detail::pack_untilize_block_impl<block_ct_dim, full_ct_dim, is_fp32_dest_acc_en>(
+        icb, block_rt_dim, ocb, block_c_index, 0 /*input_tile_index*/);
 }
 
 // clang-format off
