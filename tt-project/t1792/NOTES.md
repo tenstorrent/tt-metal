@@ -630,3 +630,50 @@ before 08:30 PST 12-14.
   that, the relay writes rows/queue2.failed and the wake relaunches relay and watcher with a later deadline.
 - Obligations: o923 receipt filed; o924 receipt filed with the hand-off of run 7256; o879, o893, o900 progress at
   00:24 PST (next by 02:24 PST: the 02:15 PST wake).
+
+## Addendum 00:39 PST 12-14 (run 7256, after its 7th compaction)
+
+Update of 00:30 PST (coordinator): the serving project's stream timing on yyz2-d35u02 ends about 01:05 PST; the
+coordinator resumes pid 1432159 (my 4-step first + last render, paused 3 min into its decode) and pid 1423027 (task
+1825's fold check) at the serving project's done note or at 01:20 PST and writes the time. Backstop only: at a model
+wake of mine after 01:30 PST, if one of the two is still in state T and no newer update says otherwise,
+`kill -CONT 1432159 1423027` on yyz2-d35u02, check both left state T, one note line with the time, then
+`touch /home/smarton/fasth3/data/flash-authors-ref/rows/backstop.done`. Never from a script. Acked 00:39 PST; DUE line
+sent 00:39 PST (latent rows 01:20-01:35 PST, clip and flicker rows 02:15-02:30 PST, 6 steps 04:15-04:30 PST).
+
+Early path (new): the 4 forwards and the final latents of ref-fl-s42-f4 are on disk on yyz2-d35u02 since 23:51 PST,
+so the per-forward rows need no decode. `early1792.sh` (detached from run 7256 as `early`, started 00:39 PST, gives
+up 03:00 PST) reads the two pids' state once a minute from 01:00 PST into rows/d35-state.txt ("<epoch> <state mine>
+<state fold>"; it sends no signal), and once pid 1432159 left state T it copies forward??.pt + final-latents.pt
+through this host to yyz2-c21u08:ref-fl-s42-f4/ (no DONE), checks sha256 there and runs cmp1792.py for dense, s23,
+s24 into rows/fl4-early-forwards.txt; marker rows/fl4early.made ("early rows rc N"), resume time in
+rows/d35-resumed.txt. The relay later brings the decode's files and DONE; the watcher then makes rows/fl4-forwards.txt
+and the clips as before, and fl4flickb the flicker tables.
+
+Wake probe (wake1792.sh, rewritten): passes on rows/fl4early.made without rows/fl4early.read; on a chain's rc file
+without rows/<case>flick.read; on a failed queue; on the backstop (after 01:30 PST, d35-state.txt fresh and a T in
+it, no rows/backstop.done); and at the epoch in rows/progress.next (now 1797243300 = 02:15 PST; a wake that files
+progress writes now + 110 min there). rows/progress-0215.done is no longer used.
+
+Next steps at a wake:
+1. fl4early.made: read rows/fl4-early-forwards.txt (rc 0?), send
+   `ROWS flash 4-step first + last vs authors (latents; padded 77824): dense f1..f4 | final; s23 ...; s24 ...` beside
+   the text rows (dense 0.9976 0.9238 0.9322 0.9144 | 0.8757; s23 final 0.8462; s24 final 0.8447), add them to the
+   page, progress for o879 and o893, `touch rows/fl4early.read`. rc 6 = a copy or sha256 failed: look at the file,
+   rerun `bash tt-project/t1792/early1792.sh` detached with START=<now> after `rm rows/fl4early.made`.
+2. fl4flickb.rc: rows/fl4-forwards.txt, rows/bf16-flicker/fl4-{lossless,one-enc,crf23}.txt, ROWS note with clip and
+   flicker lines, `touch rows/fl4flick.read rows/fl4.read`; then the yyz2-d35u02 check and the reply to Quad's note
+   6dc2febfbef76978 (unless task 1825's fold check still runs).
+3. flflick.rc: 6-step first + last rows and tables; final `ROWS flash vs authors:` and `MISSING flash proper:` notes;
+   page; `touch rows/flflick.read rows/fl.read`; receipt for o879.
+4. Partial 6-step first + last rows are possible earlier: cmp1792.py skips forwards the reference has not saved
+   (yyz2-c21u08:ref-fl-s42, about 29-35 min a forward, started about 00:10 PST).
+
+Obligations: the daemon takes my records only for o879 and o893 (progress filed 00:24 PST). It refused them for
+o900, o923 and o924 ("task #1792 is not a required owner"): file none for those; their evidence goes in the
+hand-off (o923: the bf16 flicker note of 00:24 PST; o924: commits c97f0c21cba2, f4f0b5be602d and this one; o900: the
+4-step first + last rows once the render runs again).
+
+Real times of stamps this run wrote ahead of the clock: commit f4f0b5be602d was made 00:27 PST (its message says
+00:35 PST); "fl4flick stopped at 00:28 PST" was 00:25 PST; "correction note sent 00:33 PST" was about 00:26 PST;
+the page's "State: 00:33 PST" was about 00:26 PST.
