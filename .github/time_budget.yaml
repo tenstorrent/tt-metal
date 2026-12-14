@@ -154,7 +154,7 @@ ttnn:
 
 train:
   merge_gate:
-    bh_p150b_civ2_viommu: 60
+    bh_p150b_civ2_viommu: 90
   pr_gate:
     bh_p150b_civ2_viommu: 10
   unit:
