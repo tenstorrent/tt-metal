@@ -9,6 +9,9 @@ swigluoai activation) across the mesh. Needs multi-device + fabric. The single-d
 expert backends were removed in the prefill cleanup; this mirrors deepseek_v3_d_p's EP-only MoE.
 """
 
+import os
+from collections.abc import Mapping, Sequence
+
 import ttnn
 from models.demos.minimax_m3.utils.checkpoint import ROUTED_EXPERT_SWIGLU
 from models.demos.minimax_m3.utils.general_utils import get_cache_file_name
@@ -20,6 +23,39 @@ from .dense_mlp import DenseMLP
 from .moe.shared_overlap import fuse_shared_rs_enabled
 from .residual import use_sharded_residual
 from .topk import TopKRouter
+
+_ROUTED_KEYS = {"gate_proj": "w1", "up_proj": "w3", "down_proj": "w2"}
+
+
+class _ExpertView(Mapping):
+    """{gate_proj, up_proj, down_proj} of one expert, each read from the experts state dict on access."""
+
+    def __init__(self, sd, e: int):
+        self.sd, self.e = sd, e
+
+    def __getitem__(self, key):
+        return self.sd[f"{self.e}.{_ROUTED_KEYS[key]}.weight"]
+
+    def __iter__(self):
+        return iter(_ROUTED_KEYS)
+
+    def __len__(self):
+        return len(_ROUTED_KEYS)
+
+
+class _LazyRoutedExperts(Sequence):
+    """The routed-expert list TtRoutedExpert converts, as views: nothing is held between accesses."""
+
+    def __init__(self, sd, n: int):
+        self.sd, self.n = sd, n
+
+    def __getitem__(self, e):
+        if not 0 <= e < self.n:
+            raise IndexError(e)
+        return _ExpertView(self.sd, e)
+
+    def __len__(self):
+        return self.n
 
 
 def _make_cache_subdir(tensor_cache_path, name):
@@ -153,10 +189,15 @@ class MLP:
         assert max_buf >= dgs * ep_seq_len_per_chip * topk, "dispatch buffer below worst case; rows could drop"
         # MiniMax experts: w1=gate, w3=up, w2=down (direct map, no transpose). None in cache-only mode —
         # TtRoutedExpert then loads the tilized per-expert weights straight from the cache.
-        routed_w = (
-            None
-            if cache_only
-            else [
+        # M4_WCACHE_STREAM_EXPERTS=1: hand the conversion a lazy view instead of a list, so an expert's bf16 weights
+        # are read on access and dropped after its local-index step (8 experts live, not all E: the list holds
+        # ~84 GB for 384 experts). Same tensors in the same per-file order, so the same cache bytes.
+        if cache_only:
+            routed_w = None
+        elif os.environ.get("M4_WCACHE_STREAM_EXPERTS", "0") == "1":
+            routed_w = _LazyRoutedExperts(experts_state_dict, E)
+        else:
+            routed_w = [
                 {
                     "gate_proj": experts_state_dict[f"{e}.w1.weight"],
                     "up_proj": experts_state_dict[f"{e}.w3.weight"],
@@ -164,7 +205,6 @@ class MLP:
                 }
                 for e in range(E)
             ]
-        )
         # The MoE's closing TP reduce-scatter. Routed through MeshConfig so it uses
         # reduce_scatter_minimal_async with the same ping-pong + barrier semaphores as every other M3
         # collective, instead of the plain `ttnn.reduce_scatter` prim (which carries no barrier
