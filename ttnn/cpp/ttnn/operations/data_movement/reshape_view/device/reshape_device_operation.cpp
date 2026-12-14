@@ -15,7 +15,8 @@ ReshapeViewDeviceOperation::program_factory_t ReshapeViewDeviceOperation::select
     if (tensor_args.input.layout() == Layout::ROW_MAJOR) {
         return ReshapeViewRMProgramFactory{};
     }
-    if (reshape_view_tiled_keeps_last_dim(operation_attributes, tensor_args.input)) {
+    if (operation_attributes.runtime_rows &&
+        reshape_view_tiled_keeps_last_dim(operation_attributes, tensor_args.input)) {
         return ReshapeViewTiledRowsProgramFactory{};
     }
     return ReshapeViewTiledProgramFactory{};
@@ -78,10 +79,16 @@ ttnn::Tensor reshape_view(
     const ttnn::Shape& padded_output_shape,
     const tt::tt_metal::MemoryConfig& output_mem_config,
     bool recreate_mapping_tensor,
-    const std::optional<CoreRangeSet>& sub_core_grid) {
+    const std::optional<CoreRangeSet>& sub_core_grid,
+    bool runtime_rows) {
     return ttnn::device_operation::launch<ReshapeViewDeviceOperation>(
         ReshapeViewParams{
-            logical_output_shape, padded_output_shape, output_mem_config, recreate_mapping_tensor, sub_core_grid},
+            logical_output_shape,
+            padded_output_shape,
+            output_mem_config,
+            recreate_mapping_tensor,
+            sub_core_grid,
+            runtime_rows},
         ReshapeViewInputs{input});
 }
 
