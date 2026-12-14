@@ -739,6 +739,30 @@ def test_quasar_pad_rm_sharded_height_value(device, shard_orient):
     assert torch.equal(ttnn.to_torch(tt_output), expected)
 
 
+# A HEIGHT_SHARDED row-major input padded only in width takes the width-only sharded factory, here on cores (0, 0)
+# and (1, 0). Its writer fills each output row with the pad value; its reader copies the input row in after the front
+# padding.
+@pytest.mark.parametrize("w_padding", [(0, 32), (16, 16)], ids=["back_padding", "front_padding"])
+@pytest.mark.parametrize("dtype", _PAD_DTYPES, ids=["bfloat16", "int32"])
+def test_quasar_pad_rm_sharded_width_only_two_cores(device, w_padding, dtype):
+    torch.manual_seed(0)
+    torch_input = torch.randint(-100, 100, (1, 1, 64, 16), dtype=torch.int32).to(_TORCH_DTYPE[dtype])
+    cores = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(1, 0))})
+    memory_config = ttnn.MemoryConfig(
+        ttnn.TensorMemoryLayout.HEIGHT_SHARDED,
+        ttnn.BufferType.L1,
+        ttnn.ShardSpec(cores, (32, 16), ttnn.ShardOrientation.ROW_MAJOR),
+    )
+    tt_input = ttnn.from_torch(
+        torch_input, dtype=dtype, layout=ttnn.ROW_MAJOR_LAYOUT, device=device, memory_config=memory_config
+    )
+
+    tt_output = ttnn.experimental.quasar.pad(tt_input, padding=((0, 0), (0, 0), (0, 0), w_padding), value=3.0)
+
+    assert tt_output.memory_config().memory_layout == ttnn.TensorMemoryLayout.HEIGHT_SHARDED
+    assert torch.equal(ttnn.to_torch(tt_output), torch.nn.functional.pad(torch_input, w_padding, value=3.0))
+
+
 @pytest.mark.parametrize("pad_w", [0, 32], ids=["height_only", "height_and_width"])
 # FLOAT32 pads with 0 here, as in the mainline test.
 @pytest.mark.parametrize("dtype, value", [(ttnn.bfloat16, 3.0), (ttnn.float32, 0.0)], ids=["bfloat16", "float32"])
