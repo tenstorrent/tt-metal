@@ -1,0 +1,38 @@
+Task 1919 reading rule. Written 14:50 PST 12-14, before the job is sent and before any clip of it is opened. Not rewritten.
+
+Question: on the ex1 Flash start + voice job (task 1918's served-job clip, seed 42: the camera pushes in from the wide
+start shot to a close shot over frames 17-87), does the push-in come with the voice reference, or with the scene and
+prompt alone? Rows and a look. No quality verdict, no fix.
+
+Clips (one broker job, one load, Flash on base H3, 6 forwards, 10 s 1344x768, task 1918's keys, tree, build, noise rule):
+  no-voice          ex1 start picture (anchor first) + ex1 prompt, seed 42, no voice reference
+  other-voice       ex1 start + prompt, seed 42, another speaker's voice: the first 6 s of task 1749's voiceB-ref.wav
+                    (LibriSpeech 121, a woman), same length as the served job's voice
+  seed-43           the served job (ex1 start + its 6 s voice) at seed 43
+  t1808-voice-full  extra, the spec's cell (b) as worded: task 1808's voice.wav (6.375 s) in place of the 6 s voice.
+                    The served job's voice6.wav IS the first 6 s of that file (task 1918's notes), so this is the same
+                    speaker and recording, 0.375 s longer. It is not counted as another voice.
+
+Measure: tt-project/t1918/dense1918.py as it is (grey 336x192 area scale, mean absolute difference), frames 0-120,
+each clip beside task 1918's served-job clip read in the same run. Strip: frames 16-80.
+
+1. The look decides the class of a clip (strip of frames 16-80 and frames 0 / 22 / 40 / 80 / 120):
+   HOLDS    the framing of the start picture is kept to frame 120 (subject about the same size and place; motion
+            inside the shot is allowed)
+   PUSH-IN  the subject grows in the frame with no cut; the framing at frames 80-120 is clearly tighter than frame 0
+   CUT      another shot from one frame to the next
+   OTHER    said in words (a pan, a pull-out, a new scene by drift)
+2. Rows, like for like with served-job (d0-120 66.4; steps >= 4 on frames 17-87; peak 16.8 at 58): frame 0 against
+   22 / 40 / 80 / 120, the run of frames with step >= 4, the peak step and its frame, the packed line.
+   Row word: "ends as far from the start as served-job" when d0-120 >= 46.5 (0.7 x 66.4); "stays near the start"
+   when d0-120 <= 26.6 (0.4 x 66.4); between: "partly". Where look and row disagree the look decides and the
+   disagreement is said.
+3. What is concluded, fixed now:
+   a. no-voice PUSH-IN: the push-in does not need the voice reference; it comes with the scene and prompt alone.
+   b. no-voice HOLDS, other-voice PUSH-IN: it comes with a voice reference being there, not with that one voice.
+   c. no-voice HOLDS, other-voice HOLDS: it comes with that one voice at seed 42.
+   d. seed-43 PUSH-IN: not one seed's draw. seed-43 HOLDS: it depends on the seed; a, b or c then hold for seed 42 only.
+   e. Any other mix is given as it is, clip by clip, with "not separated" where the clips do not separate it.
+4. Limits said with the result: one seed a cell (what these clips show, not a rate); a clip whose noise row says
+   hooked false, or whose video-noise hash differs from served-job's at seed 42, is flagged as not like for like;
+   a clip that did not run is "not run", never read from another clip.
