@@ -86,3 +86,13 @@ Next steps, in order:
 - Left after the landing: `tt-project/t1823/post-land.sh` (`--probe`: exit 0 once the commit is on ltx-rt). It sends the
   landed note, moves the serve line only if the commit is the tip, sends sulphur the commit, then the SENT note.
   Markers and log: `/home/smarton/fasth3/data/flash-4dense-guard/post/`.
+
+## State at 20:12 PST 12-13: hand-off sent back once by the de-slop scan of the kit
+- The scan named the kit under tt-project/t1823/ (not the code change). Changed, comments only (py_compile and bash -n
+  pass; the files the device job ran are in commit 8ce3bb85495d): chain1823.sh lines 3 and 14, drive1823.py lines 180,
+  231 and 1014, job1823.sh lines 31-32.
+- Left and answered in result.json: drive1823.py is task 1801's drive1801.py with 3 lines changed and job1823.sh its
+  job1801.sh with 27, kept whole so the two clips come from the same code as the records they are hashed against; the
+  helper names the scan lists (fetch, finish, now, on_signal, say, rows) are local to these standalone scripts.
+- Next step: none in this run beyond the hand-off; after the landing run
+  /home/smarton/fasth3/data/flash-4dense-guard/post/post-land.sh (see above).

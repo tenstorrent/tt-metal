@@ -177,7 +177,7 @@ FIRST = os.environ.get("T1205_FIRST", "flash")
 VSA = os.environ.get("T1488_VSA", "")  # arm V: the sparsity of the author's VSA config; unset: no vsa_config
 LADDER = os.environ.get("T1488_LADDER", "")  # arms LD, LP: padded lengths added as rungs to the tree's 4x8 ladder
 SERVED = os.environ.get("T1712_SERVED", "") == "1"  # t1712: the pipeline gets serving's rung every 2048 rows
-H3_BUCKET_STEP, H3_DENSE_TOP = 2048, 131072  # serving's ltx_server/worker.py:1155-1156
+H3_BUCKET_STEP, H3_DENSE_TOP = 2048, 131072  # the bucket step and the top rung of serving's dense ladder
 PLAN = [x for x in os.environ.get("T1205_PLAN", "e").split(",") if x]
 CASES = json.loads(Path(os.environ["T1205_CASES"]).read_text())
 ARM = os.environ.get("T1700_ARM", "")  # t1700: the arm the job script named; its keys are checked below
@@ -228,7 +228,7 @@ def lofi_list(text):
 def block_keys(letter, block_lofi):
     """The keys of one block of the `blocks` arm, in ARM_KEYS' order: A stock, B the first forward at two-thirds
     size, C LoFi by the pipeline's own key, D both (LoFi there by the driver's hook), E the pipeline's key = 4,5,6,
-    F the pipeline's key = 3,4,5,6 (task 1700's arms lofi-456 and lofi-3456; they do not read `block_lofi`)."""
+    F the pipeline's key = 3,4,5,6 (the arms lofi-456 and lofi-3456 do not read `block_lofi`)."""
     return {
         "A": (None, "0", None, None),
         "B": (None, "1", "2/3", None),
@@ -1011,7 +1011,7 @@ def _render(pipeline, c, req, image, first, last):
 
 
 def served_ladder(pipeline):
-    """t1712: serving's h3_dense_ladder (ltx_server/worker.py:1159-1180), its conditions and numbers: a rung every 2048
+    """Serving's h3_dense_ladder with its own conditions and numbers: a rung every 2048
     rows up to min(131072, the top rung) on a bucketed, untraced, fixed-length pipeline; where a condition fails it does
     nothing, as serving's does."""
 

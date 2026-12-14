@@ -1,6 +1,6 @@
 #!/bin/bash
 # chain1823.sh (task 1823, the device check of the 4-forward dense guard): chaink1801.sh cut down and changed for one
-# device job on lane yyz2-c21u08 for the head to be pushed, commit ec4e4c36866e.
+# device job on the lane yyz2-c21u08: it runs the tree of commit $CM below, the 4-forward dense guard before its landing.
 #  1. stage (copies through `ttp copy`, checks under the CPU lock): the tree of that commit as
 #     <lane>/t1823/tree-ec4e4c36866e, hard links against task 1801's tree-e0173af8d3b3 there (that tree is only read;
 #     the lane's build a29b7b89691c serves it: no build input differs), this task's kit and its env file.
@@ -11,7 +11,7 @@
 #     (compare1823.py; $D/compare.json).
 # The job: body 570 s at most, under the box's lock, after ttp occupancy, fasth3-warm-cover, READY and no HOLD.
 # A job that ends 6 or with another failure is not sent again (a device fault gets no retry loop).
-# Started by: ttp detach chain1823 --idle-ok "waits on the yyz2-c21u08 lock" -- bash <this file>
+# Run it detached (`ttp detach`, with `--idle-ok`): it spends most of its life waiting for the box's lock.
 # Last stdout line and $C/DONE-LINE: CHAIN1823 DONE rc=<the job's code>.
 set -u
 R=/home/smarton/fasth3/tt-metal; P=$R/tt-project; G=$P/worktrees/t1823

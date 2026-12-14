@@ -28,8 +28,8 @@
 # (anything else is refused, nothing opened):
 #   -stock           no key
 #   -lofi-56         MINIMAX_H3_SDPA_LOFI_FORWARDS=5,6
-#   -lofi-456        MINIMAX_H3_SDPA_LOFI_FORWARDS=4,5,6     (task 1700's arm E)
-#   -lofi-3456       MINIMAX_H3_SDPA_LOFI_FORWARDS=3,4,5,6   (task 1700's arm F)
+#   -lofi-456        MINIMAX_H3_SDPA_LOFI_FORWARDS=4,5,6
+#   -lofi-3456       MINIMAX_H3_SDPA_LOFI_FORWARDS=3,4,5,6
 #   -lofi-last       MINIMAX_H3_SDPA_LOFI_FORWARDS=6
 #   -lr23            MINIMAX_H3_LOWRES_STEPS=1  MINIMAX_H3_LOWRES_SCALE=2/3
 #   -lr23-lofi-56    MINIMAX_H3_LOWRES_STEPS=1  MINIMAX_H3_LOWRES_SCALE=2/3  T1700_FORCE_LOFI=5,6
