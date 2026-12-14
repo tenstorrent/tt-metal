@@ -29,10 +29,18 @@ def test_shared_helper_runs_both_suites_that_import_it():
 def test_python_import_loader_runs_each_suite_that_uses_it():
     assert runner.tests_for(["scripts/python_imports.py"]) == [
         "scripts/test_python_imports.py",
+        "scripts/test_validate_no_global_torch_imports.py",
         "scripts/test_check_ttnn_test_imports.py",
         "scripts/test_check_import_layering.py",
         "scripts/test_check_unit_tests_do_not_import_models.py",
         "scripts/test_check_ttnn_tests_do_not_import_shared_helpers.py",
+    ]
+
+
+def test_torch_checker_runs_its_own_suite():
+    assert runner.tests_for(["scripts/validate_no_global_torch_imports.py"]) == [
+        "scripts/test_run_checker_tests.py",
+        "scripts/test_validate_no_global_torch_imports.py",
     ]
 
 
@@ -161,6 +169,7 @@ def test_import_checkers_watch_the_shared_loader():
     for hook_id in (
         "check-import-layering",
         "check-ttnn-test-imports",
+        "check-torch-imports-in-ttnn",
     ):
         assert _files_regex(hook_id).search("scripts/python_imports.py"), hook_id
 
@@ -189,9 +198,10 @@ def test_ttnn_test_imports_use_one_hook():
 
 
 def test_torch_imports_hook_matches_ttnn_python_and_checker():
-    """The torch-import hook's `files` filter matches ttnn/ttnn/*.py and its own script."""
+    """The torch-import hook matches ttnn/ttnn/*.py, its own script, and the shared loader."""
     body = _hook_body("check-torch-imports-in-ttnn")
     assert "entry: python3 scripts/validate_no_global_torch_imports.py" in body
+    assert "pass_filenames: true" in body
     assert "pass_filenames: false" not in body
     pattern = _files_regex("check-torch-imports-in-ttnn")
     for path in (
@@ -199,12 +209,15 @@ def test_torch_imports_hook_matches_ttnn_python_and_checker():
         "ttnn/ttnn/device.py",
         "ttnn/ttnn/operations/unary.py",
         "scripts/validate_no_global_torch_imports.py",
+        "scripts/python_imports.py",
     ):
         assert pattern.search(path), path
     for path in (
         "ttnn/cpp/ttnn/device.cpp",
         "ttnn/tutorials/basic_python/ttnn_intro.ipynb",
         "models/demos/bert/bert.py",
+        "tests/ttnn/unit_tests/foo.py",
+        "scripts/check_ttnn_test_imports.py",
         "scripts/check_redefined_helpers.py",
     ):
         assert not pattern.search(path), path

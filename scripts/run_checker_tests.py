@@ -66,6 +66,17 @@ CHECKS = (
         ),
     ),
     (
+        "scripts/test_validate_no_global_torch_imports.py",
+        frozenset(
+            {
+                RUNNER,
+                "scripts/python_imports.py",
+                "scripts/validate_no_global_torch_imports.py",
+                "scripts/test_validate_no_global_torch_imports.py",
+            }
+        ),
+    ),
+    (
         "scripts/test_check_ttnn_test_imports.py",
         frozenset(
             {

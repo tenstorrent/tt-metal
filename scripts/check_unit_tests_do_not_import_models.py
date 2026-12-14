@@ -15,7 +15,8 @@ import sys
 from pathlib import Path
 
 from python_imports import SCRIPT as _SHARED_LOADER
-from python_imports import iter_static_imports, parse_failure, parse_python, read_python_bytes
+from python_imports import iter_static_imports, parse_failure, parse_python, read_python_bytes, select_python_files
+from python_imports import requests_full_audit
 
 _REPO_ROOT = Path(__file__).resolve().parents[1]
 _SCRIPT = Path(__file__).resolve()
@@ -64,49 +65,17 @@ def violations_in(path):
     return [f"{rel}:{lineno}: {statement}" for lineno, statement in violations_in_tree(tree)]
 
 
-def _repo_path(arg):
-    path = Path(arg)
-    if not path.is_absolute():
-        path = _REPO_ROOT / path
-    return path
-
-
-def _requests_full_audit(argv):
-    triggers = {_SCRIPT, _SHARED_LOADER, _RUNNER}
-    for arg in argv:
-        try:
-            if _repo_path(arg).resolve() in triggers:
-                return True
-        except OSError:
-            continue
-    return False
-
-
-def _scoped_argv(argv):
-    # No paths, or a checker path, selects the whole tree.
-    if not argv or _requests_full_audit(argv):
-        return []
-    return argv
+def _audit_triggers():
+    return (_SCRIPT, _SHARED_LOADER, _RUNNER)
 
 
 def checks_whole_tree(argv):
-    return not _scoped_argv(argv)
+    # No paths, or a checker path, selects the whole tree.
+    return not argv or requests_full_audit(argv, _REPO_ROOT, _audit_triggers())
 
 
 def paths_to_check(argv):
-    argv = _scoped_argv(argv)
-    if not argv:
-        return sorted(_UNIT_TESTS.rglob("*.py"))
-    selected = []
-    for arg in argv:
-        path = _repo_path(arg)
-        try:
-            path.resolve().relative_to(_UNIT_TESTS.resolve())
-        except (ValueError, OSError):
-            continue
-        if path.is_file() and path.suffix == ".py":
-            selected.append(path)
-    return selected
+    return select_python_files(argv, _REPO_ROOT, _UNIT_TESTS, _audit_triggers())
 
 
 def main(argv):

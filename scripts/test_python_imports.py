@@ -130,6 +130,33 @@ def test_unit_checker_scans_changed_files_unless_the_checker_changed(tmp_path, m
     assert "import models.demos" in capsys.readouterr().out
 
 
+def test_select_python_files_limits_a_changed_file_and_audits_for_a_trigger(tmp_path):
+    repo = tmp_path / "repo"
+    scan = repo / "tree"
+    nested = scan / "nested"
+    nested.mkdir(parents=True)
+    keep = scan / "keep.py"
+    keep.write_text("x = 1\n", encoding="utf-8")
+    other = nested / "other.py"
+    other.write_text("x = 2\n", encoding="utf-8")
+    (scan / "notes.txt").write_text("import torch\n", encoding="utf-8")
+    outside = repo / "outside.py"
+    outside.write_text("x = 3\n", encoding="utf-8")
+    trigger = repo / "scripts" / "checker.py"
+    trigger.parent.mkdir()
+    trigger.write_text("# checker\n", encoding="utf-8")
+    triggers = [trigger.resolve()]
+
+    assert imports.select_python_files([str(keep)], repo, scan, triggers) == [keep]
+    assert imports.select_python_files(["tree/keep.py"], repo, scan, triggers) == [keep]
+    assert imports.select_python_files([str(outside), str(scan / "notes.txt")], repo, scan, triggers) == []
+    assert imports.requests_full_audit([str(keep)], repo, triggers) is False
+    assert imports.requests_full_audit(["scripts/checker.py"], repo, triggers) is True
+    full = sorted(scan.rglob("*.py"))
+    assert imports.select_python_files([], repo, scan, triggers) == full
+    assert imports.select_python_files([str(trigger), str(keep)], repo, scan, triggers) == full
+
+
 def test_shared_helper_checker_scans_changed_files_unless_the_checker_changed(tmp_path, monkeypatch, capsys):
     repo = _repo(tmp_path)
     tests = repo / "tests" / "ttnn"
