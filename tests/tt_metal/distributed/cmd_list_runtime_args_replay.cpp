@@ -2,11 +2,8 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-// EXPERIMENTAL: the replay half of cmd_list_runtime_args_standalone. Run cmd_list_runtime_args_writer first. Loads the
-// command list, its command buffer and the kernel binary from the JSON file named by TT_METAL_CMD_LIST_JSON (default
-// cmd_list.json in the root directory), without building a workload, and checks that update_args retargets the
-// replay. This only works for the kernel and parameters cmd_list_runtime_args_writer records. Exits non-zero if a
-// check fails.
+// EXPERIMENTAL: record/replay replayer
+// Based on distributed_unit_tests --gtest_filter=CommandListTest.UpdatesRuntimeAndCommonRuntimeArgumentsTransactionally
 
 #include <cstdint>
 #include <cstdio>
@@ -24,13 +21,18 @@ using namespace tt::tt_metal;
 using namespace tt::tt_metal::distributed;
 using namespace tt::tt_metal::experimental;
 
-// Must match cmd_list_runtime_args_writer: the recorded runtime argument writes kValueA to kAddressA on kNode.
 constexpr CoreCoord kNode{0, 0};
+
+// These values match what the JSON was created with. We need to know what they are so that we can check that the kernel
+// executed correctly.
 constexpr uint32_t kAddressA = 100 * 1024;
-constexpr uint32_t kAddressB = kAddressA + 64;
 constexpr uint32_t kValueA = 0xCAFE0001;
+
+// These are new values that will be patched in.
+constexpr uint32_t kAddressB = kAddressA + 64;
 constexpr uint32_t kValueB = 0xCAFE0002;
 
+// Some checkers that Claude derived from gtest.
 int g_failures = 0;
 
 void expect_eq(uint32_t actual, uint32_t expected, const char* what) {
@@ -65,33 +67,41 @@ int main() {
         return EXIT_FAILURE;
     }
 
-    // Must match cmd_list_runtime_args_writer, so the buffers land at the addresses the command stream expects.
+    // Create a mesh device in the same way as in the writer.
     const std::shared_ptr<MeshDevice> mesh_device =
         MeshDevice::create(MeshDeviceConfig(MeshShape{1, 1}), DEFAULT_L1_SMALL_SIZE, /*trace_region_size=*/64 << 20);
     IDevice* const device = mesh_device->get_devices().at(0);
 
-    // Must match the names cmd_list_runtime_args_writer records.
+    // The names of the parameters that will be patched.
     const CmdListRuntimeArgName address_param{"destination"};
     const CmdListCommonRuntimeArgName value_param{"payload"};
 
     auto& cq = mesh_device->mesh_command_queue(0);
 
-    // EXPERIMENTAL: recreate the command list, its command buffer and the kernel-binary buffer from the JSON file.
+    // Create a command list using a hacked constructor. The constructor also reads cmd_list.json and populates the
+    // command list's state.
     CommandList command_list(*mesh_device);
+    // This de-serializes the command list's internal command buffer state and also writes the recorded command buffer
+    // to the device.
     command_list.set_command_buffer();
+    // This de-serializes the host-side kernel binary buffer and copies kernel binaries to the device.
     command_list.set_retained_binary_buffers();
 
+    // First, check that the kernel can be executed correctly with the arguments that were recorded into the command
+    // list.
     write_l1(device, kAddressA, 0);
     write_l1(device, kAddressB, 0);
     EnqueueCommandList(cq, command_list, /*blocking=*/true);
     expect_eq(read_l1(device, kAddressA), kValueA, "first replay writes kValueA to kAddressA");
     expect_eq(read_l1(device, kAddressB), 0u, "first replay leaves kAddressB untouched");
 
+    // Patch the recorded arguments.
     CmdListArgPatch arg_patch{
         .runtime_args = {{address_param, kAddressB}}, .common_runtime_args = {{value_param, kValueB}}};
 
     command_list.update_args(arg_patch);
 
+    // Second, check that the kernel executes correctly with the updated arguments.
     write_l1(device, kAddressA, 0);
     write_l1(device, kAddressB, 0);
     EnqueueCommandList(cq, command_list, /*blocking=*/true);

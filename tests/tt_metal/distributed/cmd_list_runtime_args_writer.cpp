@@ -2,12 +2,8 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-// EXPERIMENTAL: the recording half of cmd_list_runtime_args_standalone. Builds a command list for a kernel that writes
-// its common runtime argument "value" to the L1 address in its runtime argument "address", exposes both arguments as
-// command-list parameters, and writes the command list, its command buffer and the kernel binary to the JSON file
-// named by TT_METAL_CMD_LIST_JSON (default cmd_list.json in the root directory). It does not run anything.
-// cmd_list_runtime_args_replay loads the file in a separate process and runs it. This only works for this kernel and
-// these parameters.
+// EXPERIMENTAL: record/replay recorder
+// Based on distributed_unit_tests --gtest_filter=CommandListTest.UpdatesRuntimeAndCommonRuntimeArgumentsTransactionally
 
 #include <cstdint>
 #include <cstdio>
@@ -42,7 +38,6 @@ int main() {
         return EXIT_FAILURE;
     }
 
-    // Must match cmd_list_runtime_args_replay, so the replay's buffers land at the same addresses.
     const std::shared_ptr<MeshDevice> mesh_device =
         MeshDevice::create(MeshDeviceConfig(MeshShape{1, 1}), DEFAULT_L1_SMALL_SIZE, /*trace_region_size=*/64 << 20);
 
@@ -54,7 +49,7 @@ int main() {
             .config_1xx = DataMovementHardwareConfig::DataMovement1XXConfig{
                 .processor = DataMovementProcessor::RISCV_0, .noc = NOC::NOC_0}}};
 
-    // Must match the names cmd_list_runtime_args_replay patches.
+    // Parameters that can be patched later
     const CmdListRuntimeArgName address_param{"destination"};
     const CmdListCommonRuntimeArgName value_param{"payload"};
 
@@ -96,8 +91,8 @@ int main() {
             .common_runtime_parameters = {{value_param, value_args}},
         });
     auto built = builder.build(cq);
-    // EXPERIMENTAL: the kernel binary and the command buffer were written to the JSON file during add() and build().
-    // This adds the rest of the command list's state.
+
+    // Dump the command list state to JSON
     built.dump_json();
 
     std::printf("WROTE\n");
