@@ -4,7 +4,9 @@
 
 #include <internal/fabric/inter_domain.hpp>
 
+#include <algorithm>
 #include <initializer_list>
+#include <limits>
 #include <string>
 #include <thread>
 
@@ -119,17 +121,26 @@ std::optional<InterDomainRouterControl> wait_for(const InterDomainPort& port, Cl
     }
 }
 
+// Whether `request` finished by `deadline` with the router in one of the states `settled` (any state if empty).
 // A control block read can span a state transition. Callers that need the outcome must sample the state
 // again after observing the acknowledgment.
-bool wait_finished(const InterDomainPort& port, uint32_t request, Clock::time_point deadline, bool in_drain) {
+bool wait_finished(
+    const InterDomainPort& port,
+    uint32_t request,
+    Clock::time_point deadline,
+    std::initializer_list<InterDomainState> settled) {
     return wait_for(
                port,
                deadline,
-               [request, in_drain](const InterDomainRouterControl& c) {
-                   return c.command_ack == request && (!in_drain || c.state == InterDomainState::DRAIN);
+               [request, settled](const InterDomainRouterControl& c) {
+                   return c.command_ack == request &&
+                          (settled.size() == 0 || std::find(settled.begin(), settled.end(), c.state) != settled.end());
                })
         .has_value();
 }
+
+// The time a router takes to finish a request that waits on nothing but itself.
+constexpr auto kRouterAnswer = std::chrono::seconds(5);
 
 const RouterChannelLayout& layout_of(const InterDomainPort& port) {
     const auto* layout = fabric_context(port).get_builder_context().find_router_channel_layout(port.node, port.eth_chan);
@@ -311,10 +322,10 @@ void connect_inter_domain(
          peer.max_packet_size_bytes});
     const uint32_t request = send_command(port, before.command, InterDomainCommand::CONNECT);
 
-    const bool aborted = !wait_finished(port, request, Clock::now() + timeout, false);
+    const bool aborted = !wait_finished(port, request, Clock::now() + timeout, {});
     if (aborted) {
         const uint32_t abort = send_command(port, request, InterDomainCommand::ABORT);
-        if (!wait_finished(port, abort, Clock::now() + std::chrono::seconds(5), false)) {
+        if (!wait_finished(port, abort, Clock::now() + kRouterAnswer, {})) {
             const auto now = get_inter_domain_control(port);
             TT_THROW(
                 "inter-domain: {} eth channel {}: router did not answer: connect {:#x} and abort {:#x} unfinished "
@@ -366,23 +377,53 @@ void disconnect_inter_domain(const InterDomainPort& port, std::chrono::milliseco
         "inter-domain: {} eth channel {} has no connectable router (its link is down or it has none)",
         port.node,
         port.eth_chan);
+    TT_FATAL(
+        timeout.count() > 0 && timeout.count() <= std::numeric_limits<uint32_t>::max(),
+        "inter-domain: {} eth channel {}: disconnect timeout {} ms is not in 1..{} ms",
+        port.node,
+        port.eth_chan,
+        timeout.count(),
+        std::numeric_limits<uint32_t>::max());
     set_split(port, false);
     const auto c = get_inter_domain_control(port);
     if (drained(c)) {
         return;
     }
+    write_words(
+        port,
+        control_offset(port, ControlBlock::Field::disconnect_timeout_ms),
+        {static_cast<uint32_t>(timeout.count())});
     const uint32_t request = send_command(port, c.command, InterDomainCommand::DISCONNECT);
-    if (wait_finished(port, request, Clock::now() + timeout, true)) {
-        return;
-    }
-    const auto now = get_inter_domain_control(port);
-    if (!drained(now)) {
+    if (!wait_finished(
+            port,
+            request,
+            Clock::now() + timeout + kRouterAnswer,
+            {InterDomainState::DRAIN, InterDomainState::NOTIFY_HOST})) {
+        const auto now = get_inter_domain_control(port);
         TT_THROW(
-            "inter-domain: {} eth channel {}: no disconnect from the peer within {} ms; the router is in {}",
+            "inter-domain: {} eth channel {}: router did not answer: disconnect {:#x} unfinished (finished {:#x}) {} "
+            "s after its {} ms timeout, state {}",
             port.node,
             port.eth_chan,
+            request,
+            now.command_ack,
+            kRouterAnswer.count(),
             timeout.count(),
             enchantum::to_string(now.state));
+    }
+    const auto now = get_inter_domain_control(port);
+    if (now.state != InterDomainState::DRAIN) {
+        TT_FATAL(
+            now.state == InterDomainState::NOTIFY_HOST,
+            "inter-domain: {} eth channel {}: disconnect left the router in {}",
+            port.node,
+            port.eth_chan,
+            enchantum::to_string(now.state));
+        TT_THROW(
+            "inter-domain: {} eth channel {}: no disconnect marker from the peer: the router timed out waiting and is "
+            "in NOTIFY_HOST until force_disconnect_inter_domain_peer resets it",
+            port.node,
+            port.eth_chan);
     }
 }
 
@@ -413,7 +454,7 @@ std::vector<InterDomainPort> force_disconnect_inter_domain_peer(
         if (!drained(c)) {
             const uint32_t request = send_command(port, c.command, InterDomainCommand::FORCE_DISCONNECT);
             TT_FATAL(
-                wait_finished(port, request, Clock::now() + timeout, true),
+                wait_finished(port, request, Clock::now() + timeout, {InterDomainState::DRAIN}),
                 "inter-domain: {} eth channel {}: forced router did not go back to DRAIN within {} ms",
                 port.node,
                 port.eth_chan,

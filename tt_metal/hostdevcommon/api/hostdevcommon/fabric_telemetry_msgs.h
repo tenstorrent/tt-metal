@@ -113,6 +113,9 @@ enum class InterDomainState : uint32_t {
     WAIT_PEER_MARKER = 7,
     // the link is down: the router relays all it sends through a same-side router on another plane, for its lifetime
     RELAY = 8,
+    // the peer's disconnect marker did not come within disconnect_timeout_ms: until FORCE_DISCONNECT, the router
+    // finishes every other request without acting, and a late marker does not move it
+    NOTIFY_HOST = 9,
 };
 
 struct InterDomainRouterControl {
@@ -147,5 +150,7 @@ struct InterDomainRouterControl {
     // A plane owner can split traffic onto a same-side auxiliary router. The host owns this line independently
     // of the peer's flag writes.
     uint32_t split_enabled;
-    uint32_t padding3[3];
+    // The limit, in ms, of a DISCONNECT's wait for the peer's marker, read with the request. Zero sets no limit.
+    uint32_t disconnect_timeout_ms;
+    uint32_t padding3[2];
 };

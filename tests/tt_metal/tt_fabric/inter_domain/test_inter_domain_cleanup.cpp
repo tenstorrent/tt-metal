@@ -928,12 +928,15 @@ TEST(InterDomain, CleanupAfterHealthyDisconnectTimesOut) {
     d.step("hung");
     if (!d.is_failed()) {
         for (size_t i : cables) {
-            EXPECT_THROW(disconnect_inter_domain(d.ports[i], std::chrono::seconds(2)), std::runtime_error);
-            EXPECT_EQ(get_inter_domain_control(d.ports[i]).state, InterDomainState::WAIT_PEER_MARKER)
-                << d.ports[i].node << ": the disconnect forced itself";
+            EXPECT_THAT(
+                error_of([&] { disconnect_inter_domain(d.ports[i], std::chrono::seconds(2)); }),
+                HasSubstr("NOTIFY_HOST"));
+            const auto c = get_inter_domain_control(d.ports[i]);
+            EXPECT_EQ(c.state, InterDomainState::NOTIFY_HOST) << d.ports[i].node << ": the disconnect forced itself";
+            EXPECT_FALSE(inter_domain_request_pending(c.command, c.command_ack)) << d.ports[i].node;
             EXPECT_THAT(
                 error_of([&] { connect_inter_domain(d.ports[i], d.id, d.peer_end(i)->md, std::chrono::seconds(5)); }),
-                HasSubstr(", not DRAIN"));
+                HasSubstr("NOTIFY_HOST, not DRAIN"));
         }
         EXPECT_EQ(keys(d.cleanup(d.peer)), keys(d, cables));
         expect_confirmed(d, cables);
@@ -1397,7 +1400,7 @@ TEST(InterDomain, DisconnectIgnoresAnOldSessionMarker) {
         for (size_t i : cables) {
             EXPECT_THAT(
                 error_of([&] { disconnect_inter_domain(d.ports[i], std::chrono::seconds(3)); }),
-                HasSubstr("no disconnect from the peer"));
+                HasSubstr("NOTIFY_HOST"));
         }
         EXPECT_EQ(keys(d.cleanup(d.peer)), keys(d, cables));
         expect_confirmed(d, cables);

@@ -77,12 +77,16 @@ void connect_inter_domain(
     const InterDomainMetadata& peer,
     std::chrono::milliseconds timeout = std::chrono::seconds(30));
 
-// Serialize commands on this port. Requires a live router. Returns in DRAIN with no pending request.
+// Serialize commands on this port. Requires a live router and a `timeout` of 1 to 2^32 - 1 ms; a precondition
+// failure throws std::runtime_error without modifying the port. Returns in DRAIN with no pending request.
 // Disables splitting onto an auxiliary port even if the port is already idle.
 //
-// A graceful disconnect from service requires the peer's marker. A timeout throws std::runtime_error
-// without forcing a disconnect. A late marker can still complete it. For a failed peer, use
-// force_disconnect_inter_domain_peer.
+// A graceful disconnect from service requires the peer's marker within `timeout`, which the router times. Without it
+// the router enters NOTIFY_HOST, which a late marker does not leave, and the call throws std::runtime_error naming that
+// state, without forcing a disconnect. A router already waiting for a marker restarts its wait with `timeout`; one in
+// NOTIFY_HOST stays there and the call throws the same error. A router that has not finished the request 5 s after
+// `timeout` makes the call throw std::runtime_error with the outcome unresolved. For a failed peer, or to leave
+// NOTIFY_HOST, use force_disconnect_inter_domain_peer.
 void disconnect_inter_domain(const InterDomainPort& port, std::chrono::milliseconds timeout = std::chrono::seconds(30));
 
 // Use the full mesh because port discovery covers the fabric context and the marker target counts mesh devices.

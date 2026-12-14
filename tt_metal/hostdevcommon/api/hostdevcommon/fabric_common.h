@@ -1179,6 +1179,8 @@ static_assert(offsetof(InterDomainRouterControl, peer_flag_reserved) % 16 == 0);
 static_assert(
     offsetof(InterDomainRouterControl, peer_flag) == offsetof(InterDomainRouterControl, peer_flag_reserved) + 4);
 static_assert(offsetof(InterDomainRouterControl, split_enabled) % 16 == 0);
+static_assert(
+    offsetof(InterDomainRouterControl, disconnect_timeout_ms) == offsetof(InterDomainRouterControl, split_enabled) + 4);
 
 // Destination-major 2D routing state. Shares its L1 offset with the 1D routing-path table because a
 // fabric build uses exactly one routing mode. Regions are fixed-size; rows within action_vectors use
