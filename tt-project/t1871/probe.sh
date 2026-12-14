@@ -3,6 +3,7 @@
 # tt-project/t1871/handled.txt does not list yet and the clock is past tt-project/t1871/notbefore
 # (so arrivals come in batches), or when the clock is past tt-project/t1871/backstop. Exit 1 else.
 D=$(cd "$(dirname "$0")" && pwd)
+T=$(cd "$D/.." && pwd)
 ROWS=/home/smarton/fasth3/data/flash-authors-ref/rows
 CMP=/home/smarton/fasth3/data/flash-drift/t1843/cmp
 WATCH=/home/smarton/fasth3/data/flash-voice-authors/watch
@@ -18,8 +19,8 @@ for f in "$ROWS/fl4-forwards.txt" "$ROWS"/bf16-flicker/fl4-*.txt "$ROWS/fl-forwa
          "$ROWS"/bf16-flicker/fl-*.txt "$ROWS"/fl*-clip-*.txt \
          "$CMP/halves-f1-hifi4mid-vs-abf16.txt" "$CMP/OK-refend" \
          "$CLIP" "$RECIPE" "$LIGHT"/*.txt "$LIGHT"/dev/*/DONE-f1 \
-         "$LIGHT"/tables/T-blocks-all.* "$D"/../t1883/RULE.txt "$D"/../t1883/rows/flicker-fair.txt \
-         "$D"/../t1876/*TABLE* "$D"/../t1876/*RESULT*; do
+         "$LIGHT"/tables/T-blocks-all.* "$T"/t1883/RULE.txt "$T"/t1883/rows/flicker-fair.txt \
+         "$T"/t1876/*TABLE* "$T"/t1876/*RESULT*; do
   [ -e "$f" ] || continue
   have "$f" || new="$new $(basename "$f")"
 done

@@ -1,5 +1,20 @@
 # FastH3 task 1871: add the remaining Flash results to the hand-over file (notes only)
 
+## Run 7380, 05:47 PST 12-14: false-positive wake; no hand-over change
+
+- The wake named `tt-project/t1883/RULE.txt` and `tt-project/t1883/rows/flicker-fair.txt`. Their measured results
+  were already added in update 6 and committed as 8747ddaa4497. Re-read them and checked item a and its update
+  header: lossless ours/fp32 1.05x on common still blocks and 1.09x on own stillest, bf16 control 1.01x / 1.02x.
+  No duplicate row was added; the shared file and the tracked t1858 copy remain byte-equal and unmodified.
+- Cause: the probe watched paths containing `..` while handled.txt holds normalized paths, so `grep -xF` could not
+  match them. The probe now resolves the task directory before constructing those paths; the same run returns
+  "waiting for rows of tasks 1792 and 1841; task 1877 clip and task 1876 blocks" and exit 1. Existing watch rows
+  of task 1841 are still at `rows.txt:2`, which is already handled.
+- The guard still refuses the prepared outbound replies note5.txt, note6.txt and note7.txt; the allowed sender
+  must post them to ltx-rt-mac. No device job, render, code change, push or notification.
+- Remaining: task 1876's all-50-block table and task 1841 arm A's full voice render/likeness. The corrected probe
+  remains the wait; the backstop is 06:20 PST.
+
 ## Run 7367, 04:46-05:02 PST 12-14: update 6
 
 - Read every arrived record named by the probe. Added the complete task-1792 first + last 4-step and 6-step forward,
