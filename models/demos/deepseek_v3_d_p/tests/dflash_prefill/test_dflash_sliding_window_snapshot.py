@@ -20,12 +20,12 @@ import pytest
 import torch
 
 import ttnn
+from models.demos.common.prefill.runners.migration import allgather_kv_stage_layout
 from models.demos.deepseek_v3_d_p.tt.dflash_prefill.dflash_drafter_config import kimi_k3_1_dflash2_mla_config
 from models.demos.deepseek_v3_d_p.utils.kv_cache_utils import (
     allocate_dflash_mla_sliding_window_kv_cache,
     populate_kv_chunk_address_table_dflash_snapshot,
 )
-from models.demos.common.prefill.runners.migration import allgather_kv_stage_layout
 
 
 def _meta_u32(val: int, mesh_device: ttnn.MeshDevice) -> ttnn.Tensor:
