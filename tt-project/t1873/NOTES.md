@@ -102,3 +102,27 @@ Next: 1. dated section at the end of `/home/smarton/fasth3/private/fl2v-ref/CELL
 `tt-project/t1873/SECTION-cells-base.md`; 2. `ttp note "ROWS sheet scene B still: ..."`; 3. pairs into the page
 folder when the copy ends; 4. read `vb1857.rc`; rows or the owed cell; 5. box-hours row (381 s), `tp-commit --check`,
 result.json (no_push; cells; ledger entry #10303 open).
+
+## State at 02:33 PST 2026-12-14 (everything of Part 2 done; VBench still owed; only result.json left)
+
+- Part 2 done: job 102 read, look written (`look1873.json`), page with four playable pairs and the per-seed table at
+  `/home/smarton/fasth3/private/fl2v-ref/s7-still/` (index.html, TABLE.md, rows.json, pair-*.mp4), background
+  stability rows at `/home/smarton/fasth3/data/t1873/bg/table.md`, dated section appended to
+  `/home/smarton/fasth3/private/fl2v-ref/CELLS-base.md` (copy: `SECTION-cells-base.md`), notes `FIRST sheet scene B
+  still:` (02:09 PST) and `ROWS sheet scene B still:` (about 02:26 PST) posted.
+- Result: B-fl arm s7 pass 0 of 3, twin 0 of 3, B-start s7 seed 42 fail. 'holds on scene A only; no fix known for
+  LightX2V with picture references and first + last'. No preset, no further job.
+- The start and last pictures of scene B are a pan apart (checked by eye: `data/t1873/post/chk-first-last.jpg`), so a
+  clip with both pictures has to move whatever the prompt says.
+- Part 1 (VBench A-fl): not scored. `vb1857` ended rc 75, route none (yyz2-d30u08: no parity clip passed;
+  yyz2-c21u08: does not answer; no exabox node usable). `fasth3-score-bean up` did not answer in 50 s at 02:31 PST.
+  A 'still owed' line is under task 1857's section of CELLS-base.md. Next: once `fasth3-score-bean up` passes, run
+  `ttp detach vb1857 --idle-ok 'waits on the scoring host' -- tt-project/harness/bin/fasth3-score --list
+  /home/smarton/fasth3/data/t1857/vb/list.txt`, then `python_env/bin/python tt-project/t1873/vbrows.py --write
+  "<time> PST"` and the note `ROWS vbench A-fl:`. This goes to a `continue:` follow-up.
+- Coordinator update of 02:30 PST (order 5771, a LightX2V forward-1 device job): another task's work; nothing changed
+  here for it (acked by note).
+- Box: `/mnt/raid/smarton/fasth3-d30u08/t1873/` (2.7 G) stays under ledger entry 10303 (7 days). Nothing of this
+  task runs on the box.
+- Left: `tp-commit --check`, result.json (status done, no_push, cells sceneB-still-fl-s7 and sceneB-still-fl-twin,
+  the `continue:` follow-up for vbench-A-fl).
