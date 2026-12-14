@@ -55,12 +55,12 @@ private:
     std::vector<uint32_t>& words_;
 };
 
-// The router's runtime args as words, in the order the router reads them.
+// The runtime args of an ERISC with `roles` as words, in the order the router reads them.
 inline std::vector<uint32_t> pack_router_runtime_args(
-    const RouterRuntimeArgValues& values, const RouterShape& shape) {
+    const RouterRuntimeArgValues& values, const RouterShape& shape, RouterRoles roles = {}) {
     std::vector<uint32_t> words;
     RouterRuntimeArgPacker packer(words);
-    walk_router_runtime_args(packer, values, shape);
+    walk_router_runtime_args(packer, values, shape, roles);
     return words;
 }
 
@@ -106,12 +106,13 @@ private:
     size_t position_ = 0;
 };
 
-// The router's runtime args read back from `words` with the walk, as the router reads them. Fails unless the walk with
-// `shape` reads every word and no more.
-inline RouterRuntimeArgValues unpack_router_runtime_args(std::span<const uint32_t> words, const RouterShape& shape) {
+// The runtime args of an ERISC with `roles` read back from `words` with the walk, as the router reads them. Fails
+// unless the walk with `shape` and `roles` reads every word and no more.
+inline RouterRuntimeArgValues unpack_router_runtime_args(
+    std::span<const uint32_t> words, const RouterShape& shape, RouterRoles roles = {}) {
     RouterRuntimeArgValues values{};
     RouterRuntimeArgUnpacker unpacker(words);
-    walk_router_runtime_args(unpacker, values, shape);
+    walk_router_runtime_args(unpacker, values, shape, roles);
     TT_FATAL(
         unpacker.num_words_read() == words.size(),
         "{} router runtime arg words were packed, but the walk reads {}",

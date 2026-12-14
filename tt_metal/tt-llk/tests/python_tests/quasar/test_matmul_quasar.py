@@ -218,6 +218,25 @@ def matmul_transpose_modes(math_fidelity, register_format_hint):
     return [Transpose.No, Transpose.Yes]
 
 
+def transpose_matmul_b_golden(src_B, input_format_B, tile_cnt_B, input_B_dimensions):
+    """Golden B operand for UNPACK_TRANS_FACES: faces and the elements within each face transposed."""
+    t_matrix = get_golden_generator(TransposeGolden)
+    src_B = t_matrix.transpose_faces_multi_tile(
+        src_B,
+        input_format_B,
+        num_tiles=tile_cnt_B,
+        tilize=True,
+        input_dimensions=input_B_dimensions,
+    )
+    return t_matrix.transpose_within_faces_multi_tile(
+        src_B,
+        input_format_B,
+        num_tiles=tile_cnt_B,
+        untilize=True,
+        input_dimensions=input_B_dimensions,
+    )
+
+
 def matmul_tiny_transpose_modes(
     input_tile_dimensions, math_fidelity, register_format_hint
 ):
@@ -431,21 +450,8 @@ def test_matmul(
             )
 
         if unpack_transpose_faces == Transpose.Yes:
-            t_matrix = get_golden_generator(TransposeGolden)
-
-            src_B_golden = t_matrix.transpose_faces_multi_tile(
-                src_B_golden,
-                formats.input_format_B,
-                num_tiles=tile_cnt_B,
-                tilize=True,
-                input_dimensions=input_B_dimensions,
-            )
-            src_B_golden = t_matrix.transpose_within_faces_multi_tile(
-                src_B_golden,
-                formats.input_format_B,
-                num_tiles=tile_cnt_B,
-                untilize=True,
-                input_dimensions=input_B_dimensions,
+            src_B_golden = transpose_matmul_b_golden(
+                src_B_golden, formats.input_format_B, tile_cnt_B, input_B_dimensions
             )
 
         formats_config = data_formats(
