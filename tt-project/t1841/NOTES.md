@@ -415,3 +415,10 @@ the venv; the box has no ffmpeg, so there is no flash.mp4, only authors-export.m
 6. Clean-up by the removal rule: our folders on yyz2-d30u08 (ledger 10208), yyz2-d35u02 (10256), yyz2-c21u08
    (10272), yyz2-d26u08 (10276), after the forward dumps and noise are on the project host; close the entries.
    Stop the watcher `watch1841f` by its pid.
+
+Instrument check (03:13 PST, `PRE=1 finish1841.sh`, job pre1841b rc 0): on yyz2-c21u08 the measure reads our a2 seed
+42 track at 0.5184 (task 1808 on yyz2-c31u02: 0.5184) and the same track through AAC at 128 kbit/s at 0.5170, so the
+box and the export's codec move the likeness by under 0.002. The measure needs `HF_HOME=$R/hf-home` on this box (the
+first try failed without it: LocalEntryNotFoundError; fixed in the script). Our a2 seed 42 voice speaks only from
+5.08 s to 9.96 s of the 10.1 s clip. Rows: /home/smarton/fasth3/data/flash-voice-authors/snd/measures.jsonl.
+Note to ltx-rt-mac with the forward-1 rows and the voice-reference end rows: f34dc399372d73a8 (03:09 PST).
