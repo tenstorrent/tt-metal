@@ -22,3 +22,15 @@ Next steps:
 2. Fetch into /home/smarton/fasth3/private/flash-sol/momo/ (clips unchanged, sha256 both sides), run
    tt-project/t1882/secs1882.py on it, write README.md, look at frames 0 / middle / last of each clip.
 3. `ttp note "ROWS momo: ..."`, `ttp obligation receipt o941 ...`, result.json with cells.
+
+## State at 11:56 PST (run 7488, after the 3rd compaction)
+- Sent 11:52:25 PST: broker job 308 on yyz2-d30u08, tag `momo1`, label `t1912momo-served`, plan in `plan-momo1.txt`.
+  Detach name `momo1` (rc file `tt-project/state/runs/7488/momo1.rc`, log `.../momo1.log`).
+- Box log: started 11:53:34 PST, `clk at start: 32x800 load 9.95`.
+- Checked in the tree at bd5ff4ccf50e: the picture (1344x768) is used unchanged (no resize, pad or crop), the
+  prompt string is not altered.
+- Next: when the rc file is there, read `RC <code> SECONDS <s>` in momo1.log. Code 0: fetch
+  `out/t1912momo-served/` and `jobs/` into `/home/smarton/fasth3/private/flash-sol/momo/` (clips unchanged,
+  sha256 both sides), `python tt-project/t1882/secs1882.py <dir> t1912momo-served`, README.md, frames look,
+  `ROWS momo:` note, `ttp obligation receipt o941`, result.json. Code 7 or 75: `TIME momo:` note, send again as
+  `momo2` (same label and plan).
