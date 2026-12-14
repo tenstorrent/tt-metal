@@ -143,6 +143,12 @@ if [ -n "${TT_VISIBLE_DEVICES+x}" ]; then
   [ -n "$TT_VISIBLE_DEVICES" ] || { say "TT_VISIBLE_DEVICES is set empty inside the job (devices hidden); nothing opened"; exit 75; }
   MASK="TT_VISIBLE_DEVICES=$TT_VISIBLE_DEVICES"; say "device mask from the broker: set"
 else MASK=; say "device mask from the broker: not set"; fi
+# t1852: the repeat at low host load. T1833_MAX_LOAD=<n>: with the 1-minute load at or over n nothing is opened (exit 75).
+if [ -n "${T1833_MAX_LOAD:-}" ]; then
+  LD=$(cut -d' ' -f1 /proc/loadavg)
+  awk -v l="$LD" -v m="$T1833_MAX_LOAD" 'BEGIN {exit !(l < m)}' || { say "host load $LD is not under $T1833_MAX_LOAD; nothing opened"; exit 75; }
+  say "host load $LD, under $T1833_MAX_LOAD"
+fi
 exec 9> $T/job.lock
 clk() { cat /sys/class/tenstorrent/*/tt_aiclk 2> /dev/null | sort -n | uniq -c | awk '{printf "%s chips at %s MHz; ", $1, $2}'; }
 flock -n 9 || { say "another FastH3 job holds $T/job.lock; nothing opened"; exit 75; }

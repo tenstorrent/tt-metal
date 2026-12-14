@@ -4,6 +4,8 @@
 # Rerun: it adopts the job named in $O/sent instead of sending a second one.
 set -u
 LABEL=${1:-nr2}
+# 1-minute host load the job must be under (empty: no check; nr2 ran with none)
+case $LABEL in nr2) MAXLOAD= ;; *) MAXLOAD=${T1833_MAX_LOAD:-20} ;; esac
 BOX=yyz2-d30u08; T=/mnt/raid/smarton/fasth3-d30u08; Q=$T/t1833
 P=/home/smarton/fasth3/tt-metal/tt-project; HERE=$P/t1833; TTP=$P/harness/bin/ttp
 D=/home/smarton/fasth3/data/split-voice-newrefs; S=$D/stage1833; O=$D/out1833/$LABEL
@@ -35,8 +37,17 @@ send() { # one broker job; prints "TAG ID" into $O/sent
     grep -q "a FastH3 device job holds $BOX's lock" $O/log/pre.txt || { say "fasth3-checks-spill-pre refuses the box: $(tail -n 1 $O/log/pre.txt)"; return 75; }
     say "fasth3-checks-spill-pre names only another FastH3 task's lock: sent through the broker, which orders the jobs"; }
   timeout 40 $TTP occupancy $BOX --step test > $O/log/occ.txt 2>&1 || { say "occupancy says stay off: $(tail -n 1 $O/log/occ.txt)"; return 75; }
+  # t1852: a broker box takes a device job only after the lint passes (broker line, at most 600 s, exit mapping)
+  FASTH3_LINT_CALLER=$HERE/send1833.sh bash $P/harness/templates/device-lint.sh $BOX --timeout 600 t1833 bash $T/bin/job1833.sh run $LABEL > $O/log/lint.txt 2>&1 \
+    || { c=$?; say "device-lint refuses (exit $c): $(tail -n 1 $O/log/lint.txt | cut -c1-300)"; [ $c = 75 ] && return 75; return 6; }
+  # t1852: a repeat goes out only with the box's 1-minute load under $MAXLOAD (the job checks it again at its start)
+  if [ -n "$MAXLOAD" ]; then
+    LD=$($SSH $BOX "cut -d' ' -f1 /proc/loadavg") || { say "no load read from the box"; return 75; }
+    awk -v l="$LD" -v m="$MAXLOAD" 'BEGIN {exit !(l < m)}' || { say "host load $LD is not under $MAXLOAD: nothing sent"; return 75; }
+    say "host load $LD, under $MAXLOAD"
+  fi
   TAG=t1833-$LABEL-$(date +%H%M%S)
-  $SSH $BOX "rm -f $Q/rc-$TAG; cd $Q/cwd && tt-device-mcp run-bg -w $Q/cwd -e $Q/job.env -t 600 --preemptable 'bash $T/bin/job1833.sh run $TAG 570 $LABEL job.procs; c=\$?; case \$c in 7|75) exit 0 ;; esac; exit \$c'" > $O/log/$TAG.submit 2>&1
+  $SSH $BOX "rm -f $Q/rc-$TAG; cd $Q/cwd && tt-device-mcp run-bg -w $Q/cwd -e $Q/job.env -t 600 --preemptable 'T1833_MAX_LOAD=$MAXLOAD bash $T/bin/job1833.sh run $TAG 570 $LABEL job.procs; c=\$?; case \$c in 7|75) exit 0 ;; esac; exit \$c'" > $O/log/$TAG.submit 2>&1
   # the broker resets the mesh after a job that ends without exit 0 (job 008's exit 75 cost the box a reset and a
   # 4 min hold): 75 (nothing opened) and 7 (stopped on time, the driver closed the device) end as 0 for the broker;
   # the true code is in $Q/rc-$TAG, which the wait below reads
@@ -64,6 +75,10 @@ while :; do
   nice -n 19 timeout 200 rsync -a --timeout=60 --rsync-path="nice -n 19 ionice -c3 rsync" -e "$SSH" --include='*.log' --exclude='*' $BOX:$T/jobs/$TAG/ $O/log/$TAG/
   $SSH $BOX "tt-device-mcp logs -j $ID 2>&1 | tail -n 80" > $O/log/$TAG.broker 2>&1
   SECS=$(grep -h -o -E "end $TAG after [0-9]+ s" $O/log/$TAG.broker $O/log/$TAG/*.log 2> /dev/null | grep -o -E "[0-9]+ s" | grep -o -E "[0-9]+" | tail -n 1)
+  # the broker's own run time first: the job's `end` line is not in the logs pulled above (rows 216 and 220 of 12-13
+  # logged 600 s for jobs of 5.8 s and 462 s)
+  RT=$($SSH $BOX "tt-device-mcp status -j $ID 2>&1 | grep -i '^Runtime:' | grep -o -E '[0-9]+' | head -n 1" 2> /dev/null)
+  [ -n "$RT" ] && SECS=$RT
   $P/harness/bin/fasth3-box-hours add $BOX 1833 "${SECS:-600}" "split voice between forwards, $TAG (broker job $ID)" > /dev/null 2>&1
   mv $O/sent $O/sent.$TAG
   N=$((N + 1))
