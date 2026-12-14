@@ -1553,5 +1553,242 @@
    }
   }
  },
- "_note": "task 1890: iso1890.py at this commit on captures t6 (broker job 183) and v6 (job 184) of yyz2-d30u08 and on the 1880 fixture; every NVIDIA row is the CPU transcription of route_cmp1880.py, not NVIDIA's binary"
+ "_note": "task 1890: iso1890.py at this commit on captures t6 (broker job 183) and v6 (job 184) of yyz2-d30u08 and on the 1880 fixture; every NVIDIA row is the CPU transcription of route_cmp1880.py, not NVIDIA's binary",
+ "v6s": {
+  "what": "first + last + voice with the text + sound sink as a rig patch (broker job 200, yyz2-d30u08), forward 3, original block 2; CPU side built with the same sink (iso1890.py ... text_audio)",
+  "file": "/home/smarton/fasth3/data/t1890/out/iso-v6s.json",
+  "sha256": "a40923116deab8c9f0acfbf3903656e0ec4b7585a6925569fed88ecf6c936fdb",
+  "device_constants": {
+   "same_on_the_4_mesh_rows": {
+    "base": true,
+    "const_or": true,
+    "q_full": true,
+    "valid_blocks": true,
+    "full_cols": true,
+    "sink_cols": true,
+    "prefix_rows": true
+   },
+   "base_differs": 0,
+   "q_full_differs": 0,
+   "full_cols_differs": 0,
+   "sink_cols_differs": 0,
+   "prefix_rows_differs": 0,
+   "const_or_is_sum_of_factors_differs": 0,
+   "const_or_times_valid_vs_build_constants_differs": 0,
+   "valid_blocks_differs": 0,
+   "sink_key_blocks": 57,
+   "prefix_query_blocks": 57,
+   "forced_key_blocks": [
+    0,
+    160,
+    320,
+    480,
+    640,
+    800,
+    960,
+    1120
+   ]
+  },
+  "device_mask_check": {
+   "host_fp32_means": {
+    "words": 91750400,
+    "mismatch": 74065,
+    "mismatch_where_policy_decides": 0,
+    "mismatch_at_pad_query_blocks": 0,
+    "threshold_words": 75288472,
+    "mismatch_threshold_words": 74065,
+    "mismatch_pct_of_threshold_words": 0.09837,
+    "device_only": 34000,
+    "cpu_only": 40065,
+    "margin_abs_max": 0.08716201782226562,
+    "margin_abs_median": 0.009013175964355469,
+    "mismatch_by_margin": {
+     "0.005": {
+      "mismatch": 22675,
+      "threshold_words": 50729
+     },
+     "0.01": {
+      "mismatch": 40121,
+      "threshold_words": 101210
+     },
+     "0.02": {
+      "mismatch": 61723,
+      "threshold_words": 202306
+     },
+     "0.05": {
+      "mismatch": 73843,
+      "threshold_words": 505563
+     },
+     "0.1": {
+      "mismatch": 74065,
+      "threshold_words": 1012594
+     }
+    },
+    "threshold_words_within_max_margin": 882363,
+    "of_them_agree": 808298,
+    "score_abs_mean_threshold_words": 6.065520286560059,
+    "score_minus_thr_std_threshold_words": 4.950915336608887,
+    "hit_rate_threshold_words_cpu_pct": 16.70128,
+    "hit_rate_threshold_words_device_pct": 16.69322,
+    "policy_mismatch_list": []
+   },
+   "device_bf16_means": {
+    "words": 91750400,
+    "mismatch": 67763,
+    "mismatch_where_policy_decides": 0,
+    "mismatch_at_pad_query_blocks": 0,
+    "threshold_words": 75288472,
+    "mismatch_threshold_words": 67763,
+    "mismatch_pct_of_threshold_words": 0.09,
+    "device_only": 30952,
+    "cpu_only": 36811,
+    "margin_abs_max": 0.06992530822753906,
+    "margin_abs_median": 0.008230209350585938,
+    "mismatch_by_margin": {
+     "0.005": {
+      "mismatch": 22388,
+      "threshold_words": 50860
+     },
+     "0.01": {
+      "mismatch": 39123,
+      "threshold_words": 101082
+     },
+     "0.02": {
+      "mismatch": 59084,
+      "threshold_words": 202290
+     },
+     "0.05": {
+      "mismatch": 67729,
+      "threshold_words": 505620
+     },
+     "0.1": {
+      "mismatch": 67763,
+      "threshold_words": 1012198
+     }
+    },
+    "threshold_words_within_max_margin": 707663,
+    "of_them_agree": 639900,
+    "score_abs_mean_threshold_words": 6.065618515014648,
+    "score_minus_thr_std_threshold_words": 4.950942039489746,
+    "hit_rate_threshold_words_cpu_pct": 16.701,
+    "hit_rate_threshold_words_device_pct": 16.69322,
+    "policy_mismatch_list": []
+   }
+  },
+  "device_acceptance": {
+   "sink_key_not_exact_on_real_query_blocks": 0,
+   "sink_query_missing_a_full_key_block": 0,
+   "mask_words_set_on_pad_query_rows_beyond_nb": 0,
+   "mask_words_set_on_non_full_key_blocks": 0,
+   "mask_words_set_on_tail_key_block": 0,
+   "tail_key_block_in_n_valid_blocks": true,
+   "n_valid_blocks": 1222.0,
+   "pad_query_blocks_inside_nb": 26,
+   "hit_words_on_pad_query_blocks_inside_nb": 0
+  },
+  "sink_sets": {
+   "ours": "text_audio",
+   "nvidia_preset": "text_audio",
+   "prefix_blocks": 88,
+   "text_audio_rows": 3613,
+   "text_audio_blocks": 57,
+   "text_rows": 2293,
+   "sound_rows": 1320,
+   "prefix_not_text_audio_blocks": [
+    44,
+    74
+   ],
+   "prefix_not_text_audio_count": 31,
+   "text_audio_not_prefix_count": 0,
+   "text_audio_blocks_partly_other_rows": {
+    "43": 51,
+    "75": 45,
+    "87": 61
+   }
+  },
+  "whole_grid": {
+   "triples": 83623904,
+   "ours_cpu_vs_nvidia_transcription_differ": 438215,
+   "agree_pct": 99.47597,
+   "device_words_vs_nvidia_transcription_differ": 483331,
+   "device_agree_pct": 99.42202,
+   "kept_ours_cpu_pct": 24.92246,
+   "kept_device_pct": 24.91521,
+   "kept_nvidia_transcription_pct": 24.45478
+  },
+  "composed": {
+   "differ": 438215,
+   "arithmetic_only": 24629,
+   "policy_only": 413519,
+   "both": 67,
+   "sum_of_the_three": 438215,
+   "hits_differ": 26345,
+   "policy_masking_arithmetic": 1649,
+   "policy_masking_arithmetic_same_policy_word_both_sides": 1580,
+   "policy_masking_arithmetic_by_one_side_only": 69,
+   "margin_abs_score_minus_threshold_fp32": {
+    "arithmetic_only": {
+     "max": 0.0473,
+     "median": 0.0031
+    },
+    "both": {
+     "max": 0.0186,
+     "median": 0.0028
+    },
+    "policy_masking_arithmetic": {
+     "max": 0.0282,
+     "median": 0.0023
+    },
+    "all_hit_differences": {
+     "max": 0.0473,
+     "median": 0.0031
+    }
+   },
+   "only_ours_keeps": {
+    "arithmetic_only": 12450,
+    "policy_only": 402143,
+    "both": 62
+   },
+   "only_nvidia_keeps": {
+    "arithmetic_only": 12179,
+    "policy_only": 11376,
+    "both": 5
+   }
+  }
+ },
+ "cmp_v6_v6s": {
+  "what": "device capture of job 184 (prefix sink) against job 200 (text + sound sink), same start noise",
+  "file": "/home/smarton/fasth3/data/t1890/out/cmp-v6-v6s.json",
+  "sha256": "2970b7875207d8dc8628d49dc49dbccdabf3d818c93bf8b411a90271fefe2570",
+  "cpu_predicted_words": {
+   "real_blocks": 3257907,
+   "pad_query_blocks_x_leaving_key_blocks": 45136,
+   "sum": 3303043,
+   "device_minus_cpu": 368
+  },
+  "qbar.u16.npy": {
+   "elements": 9175040,
+   "differ": 0,
+   "max_abs": 0.0
+  },
+  "kc.u16.npy": {
+   "elements": 9175040,
+   "differ": 0,
+   "max_abs": 0.0
+  },
+  "mask": {
+   "words": 91750400,
+   "differ": 3303411,
+   "only_prefix_run_keeps": 3303411,
+   "only_text_audio_run_keeps": 0,
+   "differ_at_leaving_query_blocks": 1666589,
+   "differ_at_leaving_key_blocks_other_queries": 1636822,
+   "differ_elsewhere": 0,
+   "differ_elsewhere_real_query_blocks": 0,
+   "only_text_audio_run_keeps_elsewhere": 0,
+   "leaving_blocks": 31,
+   "kept_pct_prefix_run": 26.41042,
+   "kept_pct_text_audio_run": 22.80999
+  }
+ }
 }

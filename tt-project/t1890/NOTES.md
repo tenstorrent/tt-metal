@@ -262,3 +262,19 @@ interior capture on v6 through the broker), else the exact change to ltx-rt-mac.
 - Next: sha256 against meta.json; `iso1890.py capture .../v6s 2 ref2va 4 text_audio > out/iso-v6s.json`;
   `cmp1890.py .../v6 .../v6s > out/cmp-v6-v6s.json`; rows into rows1890.json; box hours for job 200 (140 s);
   note 2 to ltx-rt-mac (`ttp note --reply 6efd183ceb90cfcc`); result.json.
+
+## State at 06:58 PST 12-14 (run 7383, closing: all three parts read, hand-off written)
+
+- Part C on the device is read. Fetch of job 200's dump: 27 of 34 files (all the read needs) sha256-equal to its meta.json; the
+  rest are the per-token Q / K rows over 60 MB (left on the box) and three block-047 files the read does not use.
+- `out/iso-v6s.json` (iso1890.py ... text_audio): device constants 0 differences against the text + sound constants; 74,065
+  mismatches of 75,288,472 threshold words on fp32 means (67,763 on bf16 means), 0 where a policy decides, 0 at pad query blocks,
+  margins 0.087 / 0.009; sink violations 0; composed with the sink switched 438,215 triples differ (99.47597 %).
+- `out/cmp-v6-v6s.json` (cmp1890.py): block means bit-equal to job 184; 3,303,411 mask words differ, all kept only by the prefix
+  run (1,666,589 at the leaving query blocks, 1,636,822 at the leaving key blocks, 0 elsewhere); CPU predicted 3,303,043.
+- Rows added to rows1890.json (`v6s`, `cmp_v6_v6s`). Note 2 to ltx-rt-mac: c365b4e1968ac3ab (text in
+  /home/smarton/fasth3/data/t1890/notes/reply2-device.txt).
+- For the coordinator (order o934): the accept-list question went to ltx-rt-mac as note b20843c4e8660e53 on its thread
+  854c92343fed9e68 (accept-q.txt). Order o933 changed nothing in this task.
+- Open: the zero-padding change test (item 6), native qualification on TYO2 at 160 W, the edge-block mask (dense in every
+  schedule here). Nothing is left to run in this task.
