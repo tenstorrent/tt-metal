@@ -1,1 +1,1 @@
-yyz2-d30u08 land1: waits on broker job 335
+yyz2-d30u08 land1: nothing waits. Broker job 335 (the clip) expired undispatched at the box's 14:12 PST power cycle of 12-14; not sent again (coordinator 14:50 PST: task 1916's cells cover the clip)

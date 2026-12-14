@@ -25,3 +25,10 @@ Next
    `ttp note --reply 7879e336769ab439 "$(...note-serving.txt with @SHA@, @JOBS@)"`; ltx-rt-mac follow-up
    `ttp note --to ltx-rt-mac --reply 93374bac1f7430fe "$(...note-ltx-rt-mac-landed.txt with @SHA@, @JOBS@, @CLIP@)"`.
 4. NOTES.md on the task branch brought up to date and committed; result.json `done` with `message`, `self_check`, `no_push`.
+
+## Final state, 14:55 PST 12-14
+- Landed: 866e64f2e43c on ltx-rt since 13:56 PST (five cases at F=1 on serving's device set, broker jobs 330 and 332 on yyz2-d30u08).
+- The clip (broker job 335) never ran: it expired undispatched at the box's 14:12 PST power cycle; detached job t1913-job3 ended rc 75.
+- Not sent again (coordinator, 14:50 PST): task 1916's proof cells run the same LightX2V voice + first + last clip on serving's
+  device set on a head that contains 866e64f2e43c. The serve line moves with task 1916's landing.
+- Open: own-length rows at F=8 until the split path runs (coordinator follow-up 22080); other lengths and boxes not covered.
