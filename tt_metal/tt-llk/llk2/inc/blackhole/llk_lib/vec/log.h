@@ -42,14 +42,15 @@
 // Special values (IEEE 754 / PyTorch), over the result:
 //   x < 0 (-0 apart), -inf, NaN -> NaN;  +-0 -> -inf;  +inf -> +inf;  ln(1) = +0 exactly (the polynomial's zero).
 //   Subnormal x -> -inf, of either sign. SFPLOAD hands a subnormal in Dest over as its bits (SFPLOAD.md; ttsim shows
-//   one arriving through a 16-bit Dest too, so both widths test for it), and the SFPU's arithmetic reads it as zero
+//   one arriving through a 16-bit Dest too, so both widths handle it), and the SFPU's arithmetic reads it as zero
 //   (VectorUnitMAD.md: "Denormal inputs are zero"), so log treats it as the zero the hardware sees: -inf, as ttnn's log
 //   test of a subnormal expects (test_unary_log_subnormal_fast_mode). PyTorch's log of an FP32 subnormal is finite
 //   (log(1e-40) = -92.1); this is the one input class that differs from it.
-//   The lanes outside (lo, +inf), lo the largest positive subnormal (BlackholeA0/.../SFPGT.md: the total order
-//   -NaN < -inf < ... < -0 < +0 < ... < +inf < +NaN, so x <= lo holds for -0 and -NaN, and +NaN is above +inf), take
-//   y = x inf + inf: -inf + inf = NaN for a negative, NaN for a NaN or -inf, +inf for +inf (VectorUnitMAD.md: a NaN is
-//   0x7fc00000). Among them, the lanes with exponent field 0 (+-0, the subnormals; SFPEXEXP.md) take y = -inf.
+//   How: xf = x + 0 on the MAD makes every zero and subnormal +0 (VectorUnitMAD.md: a zero result is -0 only if the
+//   product and c are both negative) and leaves every other x as it is (a NaN 0x7fc00000). The lanes with xf outside
+//   (+0, +inf) (BlackholeA0/.../SFPGT.md: the total order -NaN < -inf < ... < -0 < +0 < ... < +inf < +NaN) take
+//   y = xf inf + inf: -inf + inf = NaN for a negative, NaN for a NaN, -inf and +0, +inf for +inf (VectorUnitMAD.md);
+//   then those whose xf is +0 (SFPSETCC.md, an integer test of the bits) take -inf.
 //   Through a bf16 output a NaN reads +inf: the packer's rounding to an 8-bit exponent makes it so
 //   (Packers/FormatConversion.md, "Rounding"), as for every SFPU function.
 //   The design scripts: llk2/tests/tools/log_design/.
@@ -58,7 +59,6 @@
 
 #include <cstdint>
 #include <limits>
-#include <type_traits>
 
 #include "llk_lib/vec/common.h"
 
@@ -92,53 +92,43 @@ inline constexpr float vec_log16_b2 = -1.503000020980835f;   // 0xbfc0624e
 inline constexpr float vec_log16_b1 = -3.0220000743865967f;  // 0xc0416873
 inline constexpr float vec_log16_a0 = -179.2926788330078f;   // 0xc3334aed
 
-/// y = a b + c on the lanes inside (subnormal_max, +inf), the special values on the others (file comment): x inf + inf,
-/// then -inf on those with exponent field 0 (+-0, subnormals: SFPLOAD hands a subnormal over as such from either Dest
-/// width, and SFPMAD reads it as zero). The comparisons go first, so that they fill the latency of the SFPMAD that made
-/// c (SFPMAD.md: two cycles on Blackhole, a dependent instruction right behind it waits one); a special lane's a b + c
-/// is never needed. exponent: SFPEXEXP's biased exponent of x, or nullptr to compute it on the special lanes only
-/// (fewer live LRegs).
-template <typename Exponent>
+/// x with every zero and subnormal made +0: x + 0 on the MAD (VectorUnitMAD.md: "Denormal inputs are zero", and a
+/// zero result is -0 only if the product and c are both negative). Every other x is unchanged, a NaN made 0x7fc00000.
+sfpi_inline sfpi::vFloat vec_log_flushed(const sfpi::vFloat x)
+{
+    return x * 1.0f + 0.0f;
+}
+
+/// y = a b + c on the lanes where xf (vec_log_flushed) is in (+0, +inf), the special values on the others (file
+/// comment): xf inf + inf, then -inf where xf is +0. The comparisons go first, so that they fill the latency of the
+/// SFPMAD that made c (SFPMAD.md: two cycles on Blackhole, a dependent instruction right behind it waits one); a special
+/// lane's a b + c is never needed.
 sfpi_inline sfpi::vFloat vec_log_select(
-    const sfpi::vFloat x,
+    const sfpi::vFloat xf,
     const sfpi::vFloat a,
     const sfpi::vFloat b,
     sfpi::vFloat y, // c
-    const sfpi::vFloat subnormal_max,
-    const sfpi::vFloat infinity,
-    const Exponent exponent)
+    const sfpi::vFloat infinity)
 {
-    v_if (x > subnormal_max && x < infinity)
+    v_if (xf > 0.0f && xf < infinity)
     {
         y = a * b + y;
     }
     v_else
     {
-        y = x * infinity + infinity;
-        if constexpr (std::is_same_v<Exponent, std::nullptr_t>)
+        y = xf * infinity + infinity;
+        v_if (sfpi::as<sfpi::vInt>(xf) == 0) // SFPSETCC.md: an integer test of the bits, +0 only
         {
-            v_if (sfpi::exexp(x, sfpi::ExponentMode::Biased) == 0)
-            {
-                y = -infinity;
-            }
-            v_endif;
+            y = -infinity;
         }
-        else
-        {
-            v_if (exponent == 0)
-            {
-                y = -infinity;
-            }
-            v_endif;
-        }
+        v_endif;
     }
     v_endif;
     return y;
 }
 
 /// ln(x), 32-bit Dest. Needs vec_log_init's constants. Written in the order that fills SFPMAD's latency.
-sfpi_inline sfpi::vFloat vec_log32_value(
-    const sfpi::vFloat x, const sfpi::vFloat c2, const sfpi::vFloat subnormal_max, const sfpi::vFloat infinity)
+sfpi_inline sfpi::vFloat vec_log32_value(const sfpi::vFloat x, const sfpi::vFloat c2, const sfpi::vFloat infinity)
 {
     const sfpi::vInt bits = sfpi::as<sfpi::vInt>(x);
     sfpi::vInt t          = sfpi::as<sfpi::vInt>(sfpi::vFloat(vec_log32_neg_split));
@@ -156,13 +146,13 @@ sfpi_inline sfpi::vFloat vec_log32_value(
     acc                   = acc * f + sfpi::vConstFloatPrgm0;
     const sfpi::vFloat qf = sfpi::convert<sfpi::vFloat>(qs, sfpi::RoundMode::Nearest); // exact: |q| <= 129
     acc                   = acc * f + sfpi::vConstFloatPrgm2;
+    const sfpi::vFloat xf = vec_log_flushed(x);
     const sfpi::vFloat r  = f2 * acc + f;
-    return vec_log_select(x, qf, sfpi::vConstFloatPrgm1, r, subnormal_max, infinity, nullptr);
+    return vec_log_select(xf, qf, sfpi::vConstFloatPrgm1, r, infinity);
 }
 
 /// ln(x), 16-bit Dest. Needs vec_log_init's constants.
-sfpi_inline sfpi::vFloat vec_log16_value(
-    const sfpi::vFloat x, const sfpi::vFloat b2, const sfpi::vFloat b3, const sfpi::vFloat subnormal_max, const sfpi::vFloat infinity)
+sfpi_inline sfpi::vFloat vec_log16_value(const sfpi::vFloat x, const sfpi::vFloat b2, const sfpi::vFloat b3, const sfpi::vFloat infinity)
 {
     const sfpi::vUInt bits = sfpi::as<sfpi::vUInt>(x);
     sfpi::vUInt t          = sfpi::as<sfpi::vUInt>(sfpi::vFloat(vec_log16_neg_split));
@@ -171,10 +161,11 @@ sfpi_inline sfpi::vFloat vec_log16_value(
     const sfpi::vFloat mn = sfpi::as<sfpi::vFloat>(bits - (q << 23)); // -m
 
     const sfpi::vFloat qf = sfpi::convert<sfpi::vFloat>(sfpi::as<sfpi::vSMag>(q), sfpi::RoundMode::Nearest); // exact
+    const sfpi::vFloat xf = vec_log_flushed(x);
     sfpi::vFloat p        = b3 * mn + b2;
     const sfpi::vFloat w  = qf * sfpi::vConstFloatPrgm1 + sfpi::vConstFloatPrgm2;
     p                     = p * mn + sfpi::vConstFloatPrgm0;
-    return vec_log_select(x, p, mn, w, subnormal_max, infinity, nullptr);
+    return vec_log_select(xf, p, mn, w, infinity);
 }
 
 /// log's part of vec_configure: ln 2 (Prgm1) and the Dest mode's polynomial constants (Prgm0, Prgm2).
@@ -198,15 +189,14 @@ inline void vec_log_init()
 template <bool Fast, bool Fp32, int Iterations>
 inline void vec_log_iterations()
 {
-    const sfpi::vFloat infinity      = std::numeric_limits<float>::infinity();
-    const sfpi::vFloat subnormal_max = sfpi::as<sfpi::vFloat>(sfpi::vInt(0x007fffff));
+    const sfpi::vFloat infinity = std::numeric_limits<float>::infinity();
     if constexpr (Fp32)
     {
         const sfpi::vFloat c2 = vec_log32_c2;
 #pragma GCC unroll 8
         for (int d = 0; d < Iterations; d++)
         {
-            sfpi::dst_reg[0] = vec_log32_value(sfpi::dst_reg[0], c2, subnormal_max, infinity);
+            sfpi::dst_reg[0] = vec_log32_value(sfpi::dst_reg[0], c2, infinity);
             sfpi::dst_reg++;
         }
     }
@@ -217,7 +207,7 @@ inline void vec_log_iterations()
 #pragma GCC unroll 8
         for (int d = 0; d < Iterations; d++)
         {
-            sfpi::dst_reg[0] = vec_log16_value(sfpi::dst_reg[0], b2, b3, subnormal_max, infinity);
+            sfpi::dst_reg[0] = vec_log16_value(sfpi::dst_reg[0], b2, b3, infinity);
             sfpi::dst_reg++;
         }
     }
