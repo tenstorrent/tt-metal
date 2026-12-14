@@ -527,3 +527,15 @@ RAM baseline, then `orchestrator resume --until IL.2 --attempts 3` (env BRINGUP_
 - 11:3x RA.3 (reproduce the roofline numbers on c10u02) DONE: results/RA.3_report.md (+ RA.3_compare.py, RA.3_ref_c03u08.json, RA.3_rows_wd4.json, RA.3_rows_dec.json; roofline_utilization.py restored from the c03u08 reference). Verdict: RA.1 reproduces on this node (serving +0.6 % / +1.9 %, decoder within RA.1's runs); 2 rows beyond spread, both known booking noise (engram upload, layer-0 history sends at 1M); no bound changes; top-5 gaps identical except a near-tie 5th-place swap on the 131k decoder path. c03u08 was the slow node; its "RA.1 outlier" 1M decoder rows reproduce here (node difference, not run noise).
 - Resident runner stopped; chips free; host RAM back to 53 GB used / 317 GB available. Orchestrator queue still stopped. Nothing running; waiting for the owner.
 - Non-model / non-op changes this session: none (only ledger records and analysis scripts under results/).
+
+## 2026-12-14 13:41-13:45 UTC INFRASTRUCTURE: node hold cancelled and re-reserved
+- An admin (root) cancelled the c10u02 hold at 13:41:56, which killed the overseer session; re-reserved 13:43 (job 278921, same boot, no reboot). Nothing was running (RA.3 finished and committed 4dfab5a6150 before).
+- Check 13:45: chip locks free; no stale device / test / runner processes; resident runner stopped; host RAM 53 GB used / 317 GB available; HEAD 4dfab5a6150 intact.
+- OWNER: heartbeat not re-armed (the restored session's 15-minute heartbeat was cancelled); orchestrator queue stays stopped. Waiting for the owner.
+
+## 2026-12-14 ~14:30 UTC OWNER: merge the latest green main, port the SDPA and MoE forks onto main's latest
+- Green main via tt_ops_code_gen/skills/rebase-kernel-lib-onto-main (latest_green_main.py): 05a10441d31 (Sanity run 48792637783, 2026-12-11), fetched read-only over HTTPS (owner OK). Backup branch dnijemcevic/model_bringup_backup_14_12 @ 4dfab5a6150.
+- OWNER decisions: merge, not rebase (keeps the gains page's SHAs); the 9 conflict resolutions approved as proposed; the kernel-library sanity group runs on this box; ports = sparse_sdpa + MoE (owner's word for the MoE); indexer / topk later (owner: Pavle on main and this branch both made per-segment maxima; to discuss).
+- Merge commit d51c8e8e72d made by the overseer (the gate cannot commit a merge: git refuses a path-by-path commit during a merge), resolutions only, no build, no fixes. Everything after it is ledger tasks: MG.1 (rebuild + build-break fixes + sanity group + model gate), SP.1 (sparse_sdpa port), MO.2 (MoE head port), run with `resume --until MO.2` (nothing else queued).
+- INFRASTRUCTURE (non-repo): the pre-commit cache ~/.cache/pre-commit had lost every hook repo's top-level files (no setup.py; gate commits would fail). Moved aside to the session scratchpad and reinstalled (`pre-commit install-hooks`, read-only download); hooks pass.
+- CI time budget on the merged tree: "All within budget"; ttnn sanity bh_p150b_civ2 645/645 and wh_n300_civ2 365/365 at zero headroom.
