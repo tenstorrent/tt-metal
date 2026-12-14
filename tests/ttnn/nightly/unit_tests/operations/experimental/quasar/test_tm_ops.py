@@ -786,6 +786,31 @@ def test_quasar_pad_rm_l1_height_sharded_to_dram_height_sharded(device, pad_w, d
     assert torch.equal(ttnn.to_torch(tt_output), expected)
 
 
+# Interleaved row-major pads take the default row-major factory. Its reader builds each output row from a pad-value
+# row; with front padding, or a padded row whose size isn't a multiple of the DRAM alignment, it stages each input
+# row first. The last case's padded row is 48 B in bfloat16, not a multiple of the DRAM alignment on any arch (32 B on
+# Wormhole, 64 B on Blackhole and Quasar).
+@pytest.mark.parametrize(
+    "shape, padding",
+    [
+        ((1, 2, 30, 64), ((0, 0), (0, 1), (0, 2), (0, 32))),
+        ((1, 2, 30, 64), ((0, 0), (0, 0), (1, 1), (32, 32))),
+        ((1, 2, 30, 16), ((0, 0), (0, 0), (0, 2), (0, 8))),
+    ],
+    ids=["back_padding", "front_padding", "unaligned_row"],
+)
+@pytest.mark.parametrize("dtype", _PAD_DTYPES, ids=["bfloat16", "int32"])
+def test_quasar_pad_rm_interleaved_default_factory(device, shape, padding, dtype):
+    torch.manual_seed(0)
+    torch_input = torch.randint(-100, 100, shape, dtype=torch.int32).to(_TORCH_DTYPE[dtype])
+    tt_input = ttnn.from_torch(torch_input, dtype=dtype, layout=ttnn.ROW_MAJOR_LAYOUT, device=device)
+
+    tt_output = ttnn.experimental.quasar.pad(tt_input, padding=padding, value=3.0)
+
+    torch_padding = [size for before_after in reversed(padding) for size in before_after]
+    assert torch.equal(ttnn.to_torch(tt_output), torch.nn.functional.pad(torch_input, torch_padding, value=3.0))
+
+
 def test_quasar_tilize_l1_output_reserved_in_budget(device):
     tile_dim, tile_bytes = 32, 2048  # bfloat16 in and out
     info = ttnn._ttnn.reports.get_device_info(device)
