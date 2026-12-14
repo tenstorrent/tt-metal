@@ -65,3 +65,16 @@ device-lint + occupancy; one run-bg job; rows; FLASH-LEFT.md lines; clean-up; re
   T1593_TREE=tree-721c4cfd08d2 in t1851/tasks/; job1851.sh = job1801.sh with t1851 paths.
 - Next step: read job1801.sh 326-423 (arm-suffixed names in the done check), write patch1851.py,
   job1851.sh, run1851.sh, rows reader; ledger entry; stage; re-check broker; send; note the job id.
+
+## 22:45 PST state (after compaction 6)
+- Design is settled, no kit file written yet, nothing on the box, no ledger entry, no job sent.
+- Trial key: `T1851_AGMM="<k>:<n>:<per_core_M>=<M>,<K>,<N>"`, read at call time at the return of
+  `agmm_block_size` (agmm_config.py) and, guarded, on the pin path in `agmm_kwargs` (only when the pin's
+  subblock tiles the new block). Arms: xs/xs2/xs3 (key unset), xq6 `5376:5376:12=6,6,16`,
+  xq4 `5376:5376:12=4,6,20`, xo8 `7168:1344:12=8,8,8`. out-m12 does not fit L1 (1440 KiB of CBs).
+- run1851.sh exit mapping for the harness kit's job.sh: 0/7/75 as they are, 76 -> 75, 6 -> 0 with a
+  printed `T1851 inner rc=6` (true code in jobs/<name>.rc on the box).
+- Next: write patch1851.py, agmm1851.py, job1851.sh (sed of job1801.sh, t1801 -> t1851 on lines 68/161/166,
+  arm-token skip on line 174), run1851.sh, stage1851.sh, rows1851.py; py_compile / bash -n; tp-commit; ledger
+  entry; stage /mnt/raid/smarton/fasth3-c21u08/t1851; re-check broker and 32 chips; send with
+  `ttp detach t1851-a --idle-ok "waits on the yyz2-c21u08 broker" -- tt-project/harness/templates/broker-box/send.sh run yyz2-c21u08 1851 a 570 "<what>" -- bash /mnt/raid/smarton/fasth3-c21u08/t1851/run1851.sh a`.
