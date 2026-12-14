@@ -105,6 +105,10 @@ inline constexpr bool u_split = true;
 // then never waits for m(next) to come back through the packer (the L and U rows in between cover it), and alpha's
 // exp on pack runs beside the next pass's first blocks. The default; LLK2_SDPA_NO_ALPHA_LATE (experiment): right after
 // m(next).
+// u_split with groups of more than two rows: U(cur)'s rows 0 .. GR-3 run inside the P || S pass, row r right after
+// row r+1's blocks, so P needs only two rows of buffer (llk2_cb_p, 2 Sk tiles) whatever the group size; the LU
+// section then forms rows GR-2 (before m(next)) and GR-1 as with two rows.
+inline constexpr bool u_interleave = u_split && GR > 2;
 #if defined(LLK2_SDPA_NO_ALPHA_LATE)
 inline constexpr bool alpha_late = false;
 #else
@@ -589,6 +593,9 @@ inline void q_chunk(
             const std::uint32_t pb = blocks_of(cc.active);
             const std::uint32_t nb = has_next ? blocks_of(nc.active) : 0;
             const std::uint32_t mb = pb > nb ? pb : nb;
+            // u_interleave: V and alpha(cur) at their fronts, waited for only before the first in-pass U row.
+            const auto v_in_pass     = front_if<v_spec>(*b.v, false);
+            const auto alpha_in_pass = front_if<stat_spec>(*b.alpha, false);
             for (std::uint32_t i = 0; i < GR; ++i)
             {
                 SDPA3_ZONE("PS");
@@ -625,6 +632,21 @@ inline void q_chunk(
                     }
                 }
                 llk::release(p_row); // u_split: push P(cur)'s row i
+                if constexpr (u_interleave)
+                {
+                    if (i >= 1 && i + 1 < GR)
+                    {
+                        if (i == 1)
+                        {
+                            b.v->wait_front(llk::pages_of<v_spec>);
+                            if (!cc.first)
+                            {
+                                b.alpha->wait_front(llk::pages_of<stat_spec>);
+                            }
+                        }
+                        u_row(b, cc, v_in_pass, alpha_in_pass, i - 1); // P's row i-1 long packed
+                    }
+                }
             }
             if (has_next && nc.stamp)
             {
@@ -655,7 +677,8 @@ inline void q_chunk(
                 SDPA3_ZONE("LU");
                 const auto v     = llk::peek_front<v_spec>(*b.v);
                 const auto alpha = llk::wait_front<stat_spec>(*b.alpha, !cc.first);
-                u_row(b, cc, v, alpha, 0);
+                constexpr std::uint32_t r0 = u_interleave ? GR - 2 : 0; // rows before it ran in the pass
+                u_row(b, cc, v, alpha, r0);
                 if (has_next)
                 {
                     group_max(b, nc, scaler);
@@ -673,7 +696,7 @@ inline void q_chunk(
                     llk::release(lp);
                 }
                 llk::release(l_slot); // push L(cur)
-                for (std::uint32_t r = 1; r < GR; ++r)
+                for (std::uint32_t r = r0 + 1; r < GR; ++r)
                 {
                     u_row(b, cc, v, alpha, r);
                 }

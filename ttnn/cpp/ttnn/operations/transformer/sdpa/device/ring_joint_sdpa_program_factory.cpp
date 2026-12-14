@@ -3464,12 +3464,16 @@ tt::tt_metal::ProgramDescriptor build_ring_joint_sdpa_program_descriptor(
                 compute_kernel.kernel_source = "tt_metal/tt-llk/llk2/kernels/ring_joint_sdpa.cpp";
                 // Experiment switches: LLK2_SDPA_DEFINES=NAME[,NAME...] defines each NAME=1 for the 2.0 kernel.
                 bool gr4_requested = false;
+                bool p_whole_group = false;  // P of a whole group in llk2_cb_p (not u_split's two rows)
                 if (const char* list = std::getenv("LLK2_SDPA_DEFINES")) {
                     std::string names(list);
                     for (size_t at = 0; at < names.size();) {
                         const size_t end = std::min(names.find(',', at), names.size());
                         if (end > at) {
                             const std::string name = names.substr(at, end - at);
+                            if (name == "LLK2_SDPA_NO_U_SPLIT" || name == "LLK2_SDPA_U_KSPLIT") {
+                                p_whole_group = true;
+                            }
                             if (name == "LLK2_SDPA_GR4") {
                                 gr4_requested = true;  // the group size below, not a define of its own
                             } else {
@@ -3485,10 +3489,12 @@ tt::tt_metal::ProgramDescriptor build_ring_joint_sdpa_program_descriptor(
                 if (gr != 2) {
                     compute_kernel.defines.emplace_back("LLK2_SDPA_GR", std::to_string(gr));
                 }
-                // The 2.0 kernel's own buffers (spec experiment B2): P of a group (GR rows), and m of two groups.
+                // The 2.0 kernel's own buffers (spec experiment B2): P (two rows with u_split, whose U rows of a
+                // larger group run inside the pass; a whole group otherwise), and m of two groups.
                 // S (two groups) lives in cb_qk_im and alpha (two groups) in cb_exp_max_diff, both large enough.
+                p_whole_group = p_whole_group || std::getenv("LLK2_SDPA_L_MATMUL") != nullptr;
                 compute_kernel.named_compile_time_args.emplace_back(
-                    "llk2_cb_p", allocate_tile_cb(gr * sk, qk_im_tile_size, qk_im_df));
+                    "llk2_cb_p", allocate_tile_cb((p_whole_group ? gr : 2u) * sk, qk_im_tile_size, qk_im_df));
                 compute_kernel.named_compile_time_args.emplace_back(
                     "llk2_cb_m", allocate_tile_cb(2 * gr, stats_tile_size, stats_df));
                 // 1 / rowsum of a group (GR tiles), for the group-wise normalization.
