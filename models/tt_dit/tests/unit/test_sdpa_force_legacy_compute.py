@@ -51,13 +51,13 @@ class _Ring:
         self.q, self.k, self.v = (self._tensor(self.n, dims=(None, 2)) for _ in range(3))
         self.gathered = [self._tensor(self.n, dims=(None, None), dram=True) for _ in range(2)]
 
-    def _tensor(self, length, *, dims, dram=False):
+    def _tensor(self, length, *, dims, dram=False, width=DIM):
         if dims == (None, None):
             mapper = ttnn.ReplicateTensorToMesh(self.mesh)
         else:
             mapper = ttnn.ShardTensor2dMesh(self.mesh, mesh_shape=tuple(self.mesh.shape), dims=dims)
         return ttnn.from_torch(
-            torch.zeros(1, HEADS, length, DIM),
+            torch.zeros(1, HEADS, length, width),
             dtype=ttnn.bfloat16,
             layout=ttnn.TILE_LAYOUT,
             device=self.mesh,
@@ -75,7 +75,7 @@ class _Ring:
         )
 
     def call(self, program_config, *, fp32=False, joint_length=0, **kwargs):
-        joint = self._tensor(joint_length, dims=(None, None))
+        joint = None if joint_length is None else self._tensor(joint_length, dims=(None, None))
         return ttnn.transformer.ring_joint_scaled_dot_product_attention(
             self.q,
             self.k,
@@ -133,12 +133,13 @@ def test_dense_call_accepts_it_as_a_program_of_its_own(mesh_device):
     [
         ({}, {"joint_length": 32}, "does not support joint tokens"),
         ({}, {"is_causal": True}, "supports only full non-causal prefill"),
+        ({}, {"kv_actual_isl": 3 * N_LOCAL}, "does not support KV-pad rotation"),
         ({}, {"sliding_window_size": 64}, "does not support a sliding window"),
         ({}, {"circular_kv_cache": True}, "does not support a circular KV cache"),
         ({"k_splits": 2}, {}, "does not support split KV"),
         ({"matmul_math_fidelity": ttnn.MathFidelity.HiFi4}, {}, "does not support matmul_math_fidelity"),
     ],
-    ids=["joint", "causal", "sliding", "circular", "split_kv", "program_fidelity"],
+    ids=["joint", "causal", "kv_rotation", "sliding", "circular", "split_kv", "program_fidelity"],
 )
 def test_ring_refuses_what_the_legacy_path_lacks(mesh_device, config, call, refusal, expect_error):
     ring = _Ring(mesh_device)
@@ -148,13 +149,42 @@ def test_ring_refuses_what_the_legacy_path_lacks(mesh_device, config, call, refu
 
 @needs_mock
 @on_mock_line
+def test_ring_refuses_an_attention_sink(mesh_device, expect_error):
+    ring = _Ring(mesh_device)
+    sink = ring._tensor(1, dims=(None, None), dram=True, width=1)
+    # The sink's own check comes first: it refuses every non-streaming compute, forced or fp32.
+    with expect_error(RuntimeError, "attention_sink requires streaming compute"):
+        ring.call(ring.config(force_legacy_compute=True), joint_length=None, is_causal=True, attention_sink=sink)
+
+
+@needs_mock
+@on_mock_line
 def test_other_sdpa_ops_refuse_it(mesh_device, expect_error):
     ring = _Ring(mesh_device)
-    with expect_error(RuntimeError, "force_legacy_compute is supported only by ring joint SDPA"):
+    forced = ring.config(force_legacy_compute=True)
+    refusal = "force_legacy_compute is supported only by ring joint SDPA"
+    with expect_error(RuntimeError, refusal):
         ttnn.transformer.scaled_dot_product_attention(
             ring.gathered[0],
             ring.gathered[0],
             ring.gathered[1],
             is_causal=False,
-            program_config=ring.config(force_legacy_compute=True),
+            program_config=forced,
+        )
+    with expect_error(RuntimeError, refusal):
+        ttnn.transformer.exp_ring_joint_scaled_dot_product_attention(
+            ring.q,
+            ring.k,
+            ring.v,
+            persistent_output_buffer_k=ring.gathered[0],
+            persistent_output_buffer_v=ring.gathered[1],
+            joint_strategy="rear",
+            logical_n=ring.n,
+            program_config=forced,
+            dim=2,
+            multi_device_global_semaphore=ring.semaphores,
+            num_links=1,
+            cluster_axis=1,
+            mesh_device=mesh_device,
+            topology=ttnn.Topology.Linear,
         )
