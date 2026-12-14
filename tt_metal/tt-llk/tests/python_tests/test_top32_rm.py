@@ -195,6 +195,7 @@ def test_top32_rm(
         test_name="sources/top32_rm_test.cpp",
         formats=formats,
         templates=[
+            LOOP_FACTOR(loop_factor),
             TOP32_RM(
                 top_min=False,
                 top32_mode=0,
@@ -208,7 +209,6 @@ def test_top32_rm(
                 datum_bytes=4 if is_32bit else 2,
                 top32_result_stride=2 if retain_repeat_outputs else 0,
             ),
-            LOOP_FACTOR(loop_factor),
             # Each row-major chunk stages values and indices separately.
             TILE_COUNT(tile_cnt=2 * -(-row_elements // ELEMENTS_PER_CHUNK)),
         ],
@@ -403,6 +403,7 @@ def test_top32_rm_pre_sorted(
         test_name="sources/top32_rm_test.cpp",
         formats=formats,
         templates=[
+            LOOP_FACTOR(loop_factor),
             TOP32_RM(
                 top_min=False,
                 top32_mode=1,
@@ -416,7 +417,6 @@ def test_top32_rm_pre_sorted(
                 datum_bytes=4,
                 top32_result_stride=2 if retain_repeat_outputs else 0,
             ),
-            LOOP_FACTOR(loop_factor),
             # Each whole tile or tail chunk stages values and indices separately.
             TILE_COUNT(
                 tile_cnt=2
@@ -544,6 +544,7 @@ def test_top32_rm_32bit_partial_chunk(formats, row_elements, request):
                 test_name="sources/top32_rm_test.cpp",
                 formats=formats,
                 templates=[
+                    LOOP_FACTOR(1),
                     TOP32_RM(
                         top_min=False,
                         top32_mode=0,
@@ -551,7 +552,6 @@ def test_top32_rm_32bit_partial_chunk(formats, row_elements, request):
                 ],
                 runtimes=[
                     TOP32_GEOMETRY(row_elements=row_elements, datum_bytes=4),
-                    LOOP_FACTOR(1),
                     TILE_COUNT(tile_cnt=2 * -(-row_elements // ELEMENTS_PER_CHUNK)),
                 ],
                 variant_stimuli=StimuliConfig(

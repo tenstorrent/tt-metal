@@ -78,7 +78,10 @@ the tile shape. Do not match `PERF_INPUT_DIMENSIONS` element sizes such as
 `[256, 32]` against a non-32×32 tile; they assume 32×32 and drop the wide
 orientation. Do not copy the 50-way `generate_unary_input_dimensions` grid,
 and skip Dest index and SFPU `tile_indices`: those are register offsets, not
-distinct MOPs.
+distinct MOPs. Where Blackhole measures only the tall matrix (`[:1]`, as in
+`perf_bcast.py`), take `[:1]` on Quasar too so the two measure the same tile
+count, and add that matrix to the functional input set so it is
+golden-checked (`quasar/test_unary_broadcast_quasar.py`).
 
 **Matmul.** Dest-full tall and wide output grids (`mt,nt` =
 `(1, max_tiles)` and `(max_tiles, 1)`) × `kt={1, 4}` cover both `ct>=rt` and
