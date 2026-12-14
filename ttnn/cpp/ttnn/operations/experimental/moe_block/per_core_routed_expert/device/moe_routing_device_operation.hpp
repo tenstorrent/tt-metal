@@ -52,7 +52,9 @@ tt::tt_metal::ProgramDescriptor router_scores_descriptor(
     const MoeRouterScoresDeviceOperation::operation_attributes_t& op,
     const MoeRouterScoresDeviceOperation::tensor_args_t& t,
     MoeRouterScoresDeviceOperation::tensor_return_value_t& out,
-    CoreCoord grid_size);
+    CoreCoord grid_size,
+    const std::optional<Tensor>& pack_rest = std::nullopt,
+    uint32_t pack_rest_units = 0);
 
 // Whether the fused router (scores + top-k + weights in one program) runs this shape on grid_size's cores: sigmoid
 // scores, top_k <= 16, its CBs (the whole head's gate pieces resident) within L1.
@@ -157,8 +159,9 @@ struct MoeRoutedCombineDeviceOperation {
 struct MoePackRowsDeviceOperation {
     struct operation_attributes_t {
         uint32_t split_heads = 0;
-        static constexpr auto attribute_names = std::forward_as_tuple("split_heads");
-        auto attribute_values() const { return std::forward_as_tuple(split_heads); }
+        bool first_only = false;  // with split_heads: only the first part (heads [0, split_heads))
+        static constexpr auto attribute_names = std::forward_as_tuple("split_heads", "first_only");
+        auto attribute_values() const { return std::forward_as_tuple(split_heads, first_only); }
     };
     struct tensor_args_t {
         Tensor x;
@@ -229,6 +232,6 @@ ttnn::Tensor moe_routed_combine(
     tt::tt_metal::DataType output_dtype,
     const tt::tt_metal::MemoryConfig& output_memory_config);
 
-std::vector<ttnn::Tensor> moe_pack_rows(const ttnn::Tensor& x, uint32_t split_heads = 0);
+std::vector<ttnn::Tensor> moe_pack_rows(const ttnn::Tensor& x, uint32_t split_heads = 0, bool first_only = false);
 
 }  // namespace ttnn::prim

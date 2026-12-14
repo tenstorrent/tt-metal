@@ -181,12 +181,14 @@ class Layer:
             **kwargs,
         )
 
-    def router_gather_rows(self, x, rows, num_workers_per_link=None, gather_routing=False):
+    def router_gather_rows(self, x, rows, num_workers_per_link=None, gather_routing=False, pack_rest_from=0):
         hyper = self.ccl.get_ag_hyperparams(rows.shape)
         if num_workers_per_link is not None:
             hyper["num_workers_per_link"] = num_workers_per_link
         if gather_routing:
             hyper["gather_routing"] = True
+        if pack_rest_from:
+            hyper["pack_rest_from"] = pack_rest_from
         return ops.moe_router_packed_all_gather(
             ttnn.reshape(x, [HEADS_PER_DEVICE, self.rows, D]),
             self.gate,
@@ -263,15 +265,22 @@ class Layer:
             return self.combine_reduce_scatter(y, index, w_all)
         return self.reduce_scatter(self.combine(y, index, w_all))
 
-    def layer_split_front(self, x, split=1, num_workers_per_link=2, fuse_back=False, gather_routing=False):
+    def layer_split_front(
+        self, x, split=1, num_workers_per_link=2, fuse_back=False, gather_routing=False, pack_rest=False
+    ):
         """x's all-gather split by heads: [0, split) with the router scores, the rest with the routing index.
-        gather_routing: the routing's all-gather in the router's program (fused top-k)."""
+        gather_routing: the routing's all-gather in the router's program (fused top-k); pack_rest (with it): the
+        rest of x packed by the router's reader (only the first part by moe_pack_rows)."""
         if split in (0, HEADS_PER_DEVICE):
             return self.layer(x, pack_x=True, pack_routing=True, overlap=True, fuse_back=fuse_back)
-        x_first, x_rest = ops.moe_pack_rows_split(x, split)
-        if gather_routing:
-            routing, x_first_all, routing_all = self.router_gather_rows(x, x_first, num_workers_per_link, True)
+        if pack_rest:
+            x_first = ops.moe_pack_rows(x, first_heads=split)
+            _, x_first_all, routing_all, x_rest = self.router_gather_rows(x, x_first, num_workers_per_link, True, split)
+        elif gather_routing:
+            x_first, x_rest = ops.moe_pack_rows_split(x, split)
+            _, x_first_all, routing_all = self.router_gather_rows(x, x_first, num_workers_per_link, True)
         else:
+            x_first, x_rest = ops.moe_pack_rows_split(x, split)
             routing, x_first_all = self.router_gather_rows(x, x_first, num_workers_per_link)
             routing_all = self.gather_rows(ttnn.reshape(routing, [1, HEADS_PER_DEVICE, self.rows, 3 * TOP_K]))
         index, x_rest_all = self.index_gather_rows(routing_all, x_rest)
@@ -383,6 +392,10 @@ class Layer:
                 times[f"packed router + x[:1] all-gather + routing all-gather, one program (round {r})"] = t(
                     lambda: self.router_gather_rows(x, x_first, 2, True)
                 )
+                times[f"... + x[1:] packed by the router's reader (round {r})"] = t(
+                    lambda: self.router_gather_rows(x, x_first, 2, True, 1)
+                )
+                times[f"pack x[:1] only (round {r})"] = t(lambda: ops.moe_pack_rows(x, first_heads=1))
         times["pack x split (1)"] = t(lambda: ops.moe_pack_rows_split(x, 1))
         times["x[:1] all-gather alone, 2 workers a link"] = t(
             lambda: self.ccl.all_gather(x_first, dim=2, mesh_axis=RING_AXIS, use_hyperparams=True, num_workers_per_link=2)
@@ -426,6 +439,10 @@ VARIANTS = {
     "split_fuse_rg": lambda layer, x: layer.layer_split_front(
         x, split=1, num_workers_per_link=2, fuse_back=True, gather_routing=True
     ),
+    # split_fuse_rg with x's rest packed by the router's reader
+    "split_fuse_pr": lambda layer, x: layer.layer_split_front(
+        x, split=1, num_workers_per_link=2, fuse_back=True, gather_routing=True, pack_rest=True
+    ),
 }
 # the split stages timed with each split variant: (split, num_workers_per_link)
 SPLIT_STAGES = {
@@ -453,8 +470,9 @@ def pcc_rmse(got, want):
         "all,split_front,split_front_w3,split_front2,split_front2_w2",
         "split_fuse,split_fuse_ft",
         "split_fuse,split_fuse_ft,split_fuse_rg",
+        "split_fuse,split_fuse_ft,split_fuse_rg,split_fuse_pr",
     ],
-    ids=["baseline_stages", "variants", "opt", "split_sweep", "front", "front_rg"],
+    ids=["baseline_stages", "variants", "opt", "split_sweep", "front", "front_rg", "front_pr"],
 )
 # (7264 rows a device: one CFG sequence; 14528: MAGI-2's preview pass, both CFG sequences in one set of rows)
 @pytest.mark.parametrize("rows", [7264, 14528], ids=["rows7264", "rows14528"])
@@ -493,7 +511,7 @@ def test_moe_layer_perf(mesh_device, device_params, rows, variants):
     if variants == "base":
         stages = layer.stage_times()
     elif "split_fuse_ft" in names:
-        stages = layer.front_stage_times("split_fuse_rg" in names)
+        stages = layer.front_stage_times("split_fuse_rg" in names or "split_fuse_pr" in names)
     else:
         stages = layer.opt_stage_times()
     for name in names:
@@ -543,6 +561,12 @@ def test_moe_split_front(mesh_device, device_params):
                 assert torch.equal(per_device(routing), want_routing), f"gather_routing: routing, split {split}"
                 assert torch.equal(per_device(first_all), want_all[:, :split]), f"gather_routing: rows, split {split}"
                 assert torch.equal(per_device(routing_all), want_routing_all), f"gather_routing: routing all-gather"
+            first_only = ops.moe_pack_rows(x, first_heads=split)
+            assert torch.equal(per_device(first_only), want_packed[:, :split]), f"pack first heads, split {split}"
+            routing, first_all, routing_all, rest = layer.router_gather_rows(x, first_only, workers, True, split)
+            assert torch.equal(per_device(rest), want_packed[:, split:]), f"pack_rest_from, split {split}"
+            assert torch.equal(per_device(routing_all), want_routing_all), f"pack_rest_from: routing all-gather"
+            assert torch.equal(per_device(first_all), want_all[:, :split]), f"pack_rest_from: rows, split {split}"
     ref = layer.to_host(VARIANTS["all"](layer, x)).float()
     for split in range(HEADS_PER_DEVICE + 1):
         for workers in (None, 2):
@@ -551,6 +575,8 @@ def test_moe_split_front(mesh_device, device_params):
             if 0 < split < HEADS_PER_DEVICE:
                 out = layer.to_host(layer.layer_split_front(x, split, workers, gather_routing=True)).float()
                 assert torch.equal(out, ref), f"layer with gather_routing, split {split}, {workers} workers a link"
+                out = layer.to_host(layer.layer_split_front(x, split, workers, pack_rest=True)).float()
+                assert torch.equal(out, ref), f"layer with pack_rest, split {split}, {workers} workers a link"
 
 
 @pytest.mark.skipif(not is_blackhole(), reason="the per-core MoE ops are Blackhole-only")

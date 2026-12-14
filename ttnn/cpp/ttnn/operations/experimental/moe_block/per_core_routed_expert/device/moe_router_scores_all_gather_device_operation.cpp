@@ -90,8 +90,14 @@ tt::tt_metal::ProgramDescriptor build_program_descriptor(
     auto ag = all_gather_part_descriptor(op.all_gather, coord, t.rows, out[2]);
     const auto grid = t.x.device()->compute_with_storage_grid_size();
     MoeRouterScoresDeviceOperation::tensor_return_value_t scores_out{out[0], out[1]};
-    const auto scores_desc =
-        router_scores_descriptor(op.scores, scores_args(t), scores_out, CoreCoord(grid.x, ag.free_rows));
+    std::optional<Tensor> rest;
+    uint32_t rest_units = 0;
+    if (op.pack_rest_from > 0) {
+        rest = out.back();
+        rest_units = op.pack_rest_from * (t.x.padded_shape()[-2] / 32);
+    }
+    const auto scores_desc = router_scores_descriptor(
+        op.scores, scores_args(t), scores_out, CoreCoord(grid.x, ag.free_rows), rest, rest_units);
     auto desc = tt::tt_metal::merge_program_descriptors({ag.desc, scores_desc});
     if (op.gather_routing) {
         add_routing_phase(desc, t.x, out[0], out[3], grid.x * ag.free_rows);
@@ -153,6 +159,16 @@ void MoeRouterScoresAllGatherDeviceOperation::validate_on_program_cache_miss(
             "moe_router_scores_all_gather: gather_routing runs a ring all-gather on dim 2 of DRAM rows in 2 KB "
             "pages (the routing's page size)");
     }
+    if (op.pack_rest_from > 0) {
+        const auto& xs = t.x.logical_shape();
+        TT_FATAL(op.scores.top_k > 0, "moe_router_scores_all_gather: pack_rest_from needs the fused top-k");
+        TT_FATAL(
+            op.pack_rest_from < xs[0] && xs[1] % 32 == 0 && 1024 % xs[2] == 0,
+            "moe_router_scores_all_gather: pack_rest_from {} needs fewer than the {} heads, whole tile-rows and whole "
+            "rows per 2 KB page",
+            op.pack_rest_from,
+            xs[0]);
+    }
 }
 
 void MoeRouterScoresAllGatherDeviceOperation::validate_on_program_cache_hit(
@@ -176,6 +192,16 @@ MoeRouterScoresAllGatherDeviceOperation::compute_output_specs(
                 tt::tt_metal::MemoryConfig{
                     tt::tt_metal::TensorMemoryLayout::INTERLEAVED, tt::tt_metal::BufferType::DRAM})));
     }
+    if (op.pack_rest_from > 0) {
+        const auto& xs = t.x.logical_shape();  // [H, T, d]: moe_pack_rows_split's rest of [1, H, T, d]
+        specs.push_back(TensorSpec(
+            ttnn::Shape({1, xs[0] - op.pack_rest_from, xs[1] * (xs[2] / 32), 32}),
+            tt::tt_metal::TensorLayout(
+                tt::tt_metal::DataType::BFLOAT16,
+                tt::tt_metal::PageConfig(tt::tt_metal::Layout::TILE),
+                tt::tt_metal::MemoryConfig{
+                    tt::tt_metal::TensorMemoryLayout::INTERLEAVED, tt::tt_metal::BufferType::DRAM})));
+    }
     return specs;
 }
 
@@ -185,8 +211,9 @@ MoeRouterScoresAllGatherDeviceOperation::create_output_tensors(
     auto [scores, biased] = MoeRouterScoresDeviceOperation::create_output_tensors(op.scores, scores_args(t));
     tensor_return_value_t out{
         scores, biased, AllGatherAsyncDeviceOperation::create_output_tensors(op.all_gather, op.all_gather_inputs)};
-    if (op.gather_routing) {
-        out.push_back(create_device_tensor(compute_output_specs(op, t)[3], t.x.device()));
+    const auto specs = compute_output_specs(op, t);
+    for (size_t i = out.size(); i < specs.size(); ++i) {
+        out.push_back(create_device_tensor(specs[i], t.x.device()));
     }
     return out;
 }
@@ -200,6 +227,9 @@ std::vector<tt::tt_metal::TensorTopology> MoeRouterScoresAllGatherDeviceOperatio
     if (op.gather_routing) {
         topologies.push_back(gathered);
     }
+    if (op.pack_rest_from > 0) {
+        topologies.push_back(x_topology);
+    }
     return topologies;
 }
 
@@ -211,6 +241,7 @@ ttsl::hash::hash_t MoeRouterScoresAllGatherDeviceOperation::compute_program_hash
         op.scores.top_k,
         op.scores.route_scale,
         op.gather_routing,
+        op.pack_rest_from,
         ag.dim,
         ag.num_links,
         ag.ring_size,
@@ -245,7 +276,8 @@ std::vector<ttnn::Tensor> moe_router_scores_all_gather(
     std::optional<uint32_t> num_buffers_per_channel,
     uint32_t top_k,
     float route_scale,
-    bool gather_routing) {
+    bool gather_routing,
+    uint32_t pack_rest_from) {
     namespace pc = ttnn::operations::experimental::moe_block::per_core_routed_expert;
     using Op = pc::MoeRouterScoresAllGatherDeviceOperation;
     auto [ag, ag_inputs] = pc::all_gather_part_args(
@@ -264,7 +296,8 @@ std::vector<ttnn::Tensor> moe_router_scores_all_gather(
             .scores = {.apply_sigmoid = apply_sigmoid, .top_k = top_k, .route_scale = route_scale},
             .all_gather = std::move(ag),
             .all_gather_inputs = std::move(ag_inputs),
-            .gather_routing = gather_routing},
+            .gather_routing = gather_routing,
+            .pack_rest_from = pack_rest_from},
         Op::tensor_args_t{.x = x, .gate = gate, .bias = bias, .rows = rows});
 }
 

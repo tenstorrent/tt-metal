@@ -100,9 +100,15 @@ void bind_ops(::nanobind::module_& mod) {
         Returns:
             ttnn.Tensor: TILE BFLOAT16 (..., rows * d / 32, 32): page i holds rows i * P ... i * P + P - 1 of x,
             row-major (P = 1024 / d). A tile all-gather along dim -2 of it gives the gathered rows in device order.
+
+        Keyword Args:
+            first_heads (int): > 0: only x's heads [0, first_heads) (x as for moe_pack_rows_split): its first part.
+                Defaults to 0 (all of x).
         )doc",
         &moe_pack_rows,
-        nb::arg("x").noconvert());
+        nb::arg("x").noconvert(),
+        nb::kw_only(),
+        nb::arg("first_heads") = 0);
 
     ttnn::bind_function<"moe_pack_rows_split", NS>(
         mod,
@@ -218,6 +224,8 @@ void bind_ops(::nanobind::module_& mod) {
             route_scale, score_func: as moe_router_packed.
             gather_routing (bool): the router's top-k in the same program and the routing all-gathered by the same
                 workers after the rows (dim 2: [1, H, ring * T, 3 k]). Defaults to False.
+            pack_rest_from (int): > 0: the router's reader also packs x's heads [pack_rest_from, H) as
+                moe_pack_rows_split's rest (returned last; the fused top-k). Defaults to 0.
 
         Returns:
             List[ttnn.Tensor]: moe_router_packed's routing, the gathered rows (and the gathered routing).
@@ -240,7 +248,8 @@ void bind_ops(::nanobind::module_& mod) {
         nb::arg("chunks_per_sync") = nb::none(),
         nb::arg("num_workers_per_link") = nb::none(),
         nb::arg("num_buffers_per_channel") = nb::none(),
-        nb::arg("gather_routing") = false);
+        nb::arg("gather_routing") = false,
+        nb::arg("pack_rest_from") = 0);
 
     ttnn::bind_function<"moe_routing_index", NS>(
         mod,

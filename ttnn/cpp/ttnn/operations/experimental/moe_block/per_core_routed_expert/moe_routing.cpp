@@ -21,7 +21,9 @@
 
 namespace ttnn::operations::experimental::moe_block::per_core_routed_expert {
 
-ttnn::Tensor moe_pack_rows(const ttnn::Tensor& x) { return ttnn::prim::moe_pack_rows(x).front(); }
+ttnn::Tensor moe_pack_rows(const ttnn::Tensor& x, uint32_t first_heads) {
+    return ttnn::prim::moe_pack_rows(x, first_heads, first_heads > 0).front();
+}
 
 std::tuple<ttnn::Tensor, ttnn::Tensor> moe_pack_rows_split(const ttnn::Tensor& x, uint32_t split_heads) {
     TT_FATAL(split_heads > 0, "moe_pack_rows_split: split_heads must be > 0 (use moe_pack_rows)");
@@ -116,7 +118,9 @@ std::vector<ttnn::Tensor> route(
     const bool fused_ok =
         packed && router_topk_fused_supported(
                       x3, gate, n_activated_experts, sigmoid, x3.device()->compute_with_storage_grid_size());
-    TT_FATAL(!require_fused || fused_ok, "moe_router: gather_routing needs the fused top-k, which this shape cannot run");
+    TT_FATAL(
+        !require_fused || fused_ok,
+        "moe_router: gather_routing / pack_rest_from need the fused top-k, which this shape cannot run");
     if (fused_ok && (require_fused || fused_topk_requested())) {
         return {std::get<0>(scores_fn(x3, bias3, sigmoid, n_activated_experts, route_scale))};
     }
@@ -202,8 +206,10 @@ std::vector<ttnn::Tensor> moe_router_packed_all_gather(
     std::optional<uint32_t> chunks_per_sync,
     std::optional<uint32_t> num_workers_per_link,
     std::optional<uint32_t> num_buffers_per_channel,
-    bool gather_routing) {
-    std::optional<ttnn::Tensor> gathered, routing_all;
+    bool gather_routing,
+    uint32_t pack_rest_from) {
+    std::optional<ttnn::Tensor> gathered, routing_all, rest;
+    const bool fused_only = gather_routing || pack_rest_from > 0;
     auto out = route(
         x,
         gate,
@@ -230,21 +236,30 @@ std::vector<ttnn::Tensor> moe_router_packed_all_gather(
                 num_buffers_per_channel,
                 top_k,
                 scale,
-                gather_routing && top_k > 0);
+                gather_routing && top_k > 0,
+                top_k > 0 ? pack_rest_from : 0u);
             gathered = r[2];
-            if (r.size() > 3) {
-                routing_all = r[3];
+            size_t next = 3;
+            if (gather_routing && top_k > 0) {
+                routing_all = r[next++];
+            }
+            if (pack_rest_from > 0 && top_k > 0) {
+                rest = r[next++];
             }
             return std::tuple<ttnn::Tensor, ttnn::Tensor>{r[0], r[1]};
         },
-        gather_routing);
+        fused_only);
     ttnn::Tensor routing = x.logical_shape().rank() == 2
                                ? ttnn::reshape(out[0], ttnn::Shape({x.logical_shape()[-2], 3 * n_activated_experts}))
                                : out[0];
+    std::vector<ttnn::Tensor> result{routing, *gathered};
     if (gather_routing) {
-        return {routing, *gathered, *routing_all};
+        result.push_back(*routing_all);
     }
-    return {routing, *gathered};
+    if (pack_rest_from > 0) {
+        result.push_back(*rest);
+    }
+    return result;
 }
 
 std::tuple<ttnn::Tensor, ttnn::Tensor, ttnn::Tensor, ttnn::Tensor> moe_routing_index(

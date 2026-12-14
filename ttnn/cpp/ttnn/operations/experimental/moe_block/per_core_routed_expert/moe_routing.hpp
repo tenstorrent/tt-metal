@@ -21,7 +21,7 @@ namespace ttnn::operations::experimental::moe_block::per_core_routed_expert {
 // [..., rows * d / 32, 32] bf16 TILE whose 2 KB pages hold x's rows row-major, 1024 / d per page, in order. A tile
 // CCL moves pages unchanged (an all-gather along dim -2 gives the gathered rows in device order), and
 // per_core_routed_expert_moe reads rows from such a tensor directly: no untilize of the transported rows.
-ttnn::Tensor moe_pack_rows(const ttnn::Tensor& x);
+ttnn::Tensor moe_pack_rows(const ttnn::Tensor& x, uint32_t first_heads = 0);
 
 // moe_pack_rows of x [..., H, rows, d] (dims before the heads 1) into two tensors in one program: heads
 // [0, split_heads) and [split_heads, H) (0 < split_heads < H), e.g. to move them by separate transports.
@@ -67,6 +67,7 @@ ttnn::Tensor moe_router_packed(
 // moe_router_packed. The routing is moe_router_packed's exactly. The all-gather takes all_gather_async's arguments.
 // Returns (routing, gathered rows); gather_routing (the fused top-k): (routing, gathered rows, the routing
 // all-gathered on dim 2 as [1, H, ring * T, 3 k]), the routing's all-gather a second phase of the same workers.
+// pack_rest_from > 0 (the fused top-k): last, x's heads [pack_rest_from, H) packed as moe_pack_rows_split's rest.
 std::vector<ttnn::Tensor> moe_router_packed_all_gather(
     const ttnn::Tensor& x,
     const ttnn::Tensor& gate,
@@ -84,7 +85,8 @@ std::vector<ttnn::Tensor> moe_router_packed_all_gather(
     std::optional<uint32_t> chunks_per_sync = std::nullopt,
     std::optional<uint32_t> num_workers_per_link = std::nullopt,
     std::optional<uint32_t> num_buffers_per_channel = std::nullopt,
-    bool gather_routing = false);
+    bool gather_routing = false,
+    uint32_t pack_rest_from = 0);
 
 // Routing index (Blackhole): indices [..., k] uint32 ROW_MAJOR (row r = token row r of the expert input x; an id >=
 // num_experts is not routed), global_expert_idx_table [L] (local expert -> global expert, as for

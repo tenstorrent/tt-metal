@@ -28,11 +28,15 @@ struct MoeRouterScoresAllGatherParams {
     // (a second phase on the same fabric connections; output 3: [1, H, ring_size * T, 3 top_k], the routing
     // all-gathered on dim 2)
     bool gather_routing = false;
+    // with the fused top-k, > 0: the router's reader also packs x's heads [pack_rest_from, H) (moe_pack_rows'
+    // layout; the last output, [1, H - pack_rest_from, T * d / 32, 32])
+    uint32_t pack_rest_from = 0;
 
     static constexpr auto attribute_names =
-        std::forward_as_tuple("apply_sigmoid", "top_k", "route_scale", "gather_routing");
+        std::forward_as_tuple("apply_sigmoid", "top_k", "route_scale", "gather_routing", "pack_rest_from");
     auto attribute_values() const {
-        return std::forward_as_tuple(scores.apply_sigmoid, scores.top_k, scores.route_scale, gather_routing);
+        return std::forward_as_tuple(
+            scores.apply_sigmoid, scores.top_k, scores.route_scale, gather_routing, pack_rest_from);
     }
 };
 
@@ -123,6 +127,7 @@ std::vector<ttnn::Tensor> moe_router_scores_all_gather(
     std::optional<uint32_t> num_buffers_per_channel,
     uint32_t top_k = 0,
     float route_scale = 1.0f,
-    bool gather_routing = false);
+    bool gather_routing = false,
+    uint32_t pack_rest_from = 0);
 
 }  // namespace ttnn::prim
