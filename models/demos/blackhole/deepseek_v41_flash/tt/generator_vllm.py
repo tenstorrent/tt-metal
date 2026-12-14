@@ -53,7 +53,7 @@ import torch
 from loguru import logger
 
 from models.demos.blackhole.deepseek_v41_flash.tt import admit_shadow as AS
-from models.demos.blackhole.deepseek_v41_flash.tt import hostopt
+from models.demos.blackhole.deepseek_v41_flash.tt import host1, hostopt
 from models.demos.blackhole.deepseek_v41_flash.tt import image_keys as IK
 from models.demos.blackhole.deepseek_v41_flash.tt import lazy_draft as LZ
 from models.demos.blackhole.deepseek_v41_flash.tt import pone_driver as PD
@@ -1166,6 +1166,9 @@ class DeepseekV41ForCausalLM(SupportsMultiModal):
             )  # (a pre-bind queued at the step before binds ahead of this step's pieces, as it would have before that step's forward)
         hostopt.PF.bump()
         self._resolve_tail()
+        if host1.GC.active:
+            host1.GC.set_phase("other")
+            host1.GC.guard()
         if hostopt.ACTIVE["WARM"]:
             hostopt.warm_stop()
         if kwargs.get("page_tables_per_layer") is not None:
@@ -2216,6 +2219,8 @@ class DeepseekV41ForCausalLM(SupportsMultiModal):
         """The plugin finished / preempted the request of logical ``slot``: free its pages (the model user is reused by the next prefill into that slot)."""
         hostopt.PF.bump()  # (DSV41_HOSTOPT_PREFETCH: a prefetched feed of the old live set is stale)
         self._resolve_tail()
+        if host1.GC.active:
+            host1.GC.guard()
         p = self.slots.release(int(slot))
         if p is not None:
             # pone: P's host plan of the user goes (finish / abort / preempt); pages + APC binding below

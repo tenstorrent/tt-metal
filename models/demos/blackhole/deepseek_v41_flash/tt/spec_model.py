@@ -27,7 +27,7 @@ from ttnn.experimental.moe_compute_utils import auto_output_width_shard_dim
 
 import ttnn
 from models.demos.blackhole.deepseek_v41_flash.tt import admit_shadow as AS
-from models.demos.blackhole.deepseek_v41_flash.tt import hostopt
+from models.demos.blackhole.deepseek_v41_flash.tt import host1, hostopt
 from models.demos.blackhole.deepseek_v41_flash.tt.attention import HEAD_DIM, PAD_HEADS
 from models.demos.blackhole.deepseek_v41_flash.tt.indexer import pos_buckets  # noqa: F401 (re-exported)
 from models.demos.blackhole.deepseek_v41_flash.tt.moe_block import CONFIG_PATH, clamp_text
@@ -296,6 +296,10 @@ class SpecRunner:
             and hasattr(self.dec, "forward_tail1")
         )
         self._tail = None
+        # DSV41_HOST1_SPLIT_A: the bound traces are parted (lists of trace ids, cut before each Engram layer); set by ``_use``
+        self._parts, self._parts_ready, self._pend = False, False, None
+        self.cut_ids = [L for L, _, _ in self.dec.layers if L in self.dec.engram]
+        self.parts_st = dict(n=0, ctrl=0.0, rows=0.0)
         if self.sampled:
             self.dec.alloc_sampled()
         self.mask_on = self.sampled and getattr(self.dec, "mask_buf", None) is not None
@@ -306,6 +310,11 @@ class SpecRunner:
     # ---- host feed / readback ---------------------------------------------------------------------------------------------------
     def _feed(self, X, base):
         """X [B, n] block tokens, base [B] position of column 0."""
+        if self.dec.split_a:
+            self._feed_ctrl(X, base)
+            for lid in self.cut_ids:
+                self._feed_layer(lid)
+            return
         m, B, n = self.m, self.B, self.n
         rows_d = {}
         if getattr(self.dec, "dev_rows", None) is not None:
@@ -364,6 +373,92 @@ class SpecRunner:
             rows_d = {l: r.reshape(B * n, 1, -1) for l, r in m.host_rows.rows_all(hs, m.engram_ids).items()}
         pos = (base.reshape(B, 1) + torch.arange(n).reshape(1, n)).reshape(-1)
         self.dec.set_packed_inputs(X.reshape(-1), rows_d, pos)
+
+    # ---- DSV41_HOST1_SPLIT_A: the feed in pieces, interleaved with the parts of trace A -------------------------------------------------------
+    def _feed_ctrl(self, X, base):
+        """Tokens + positions only (ahead of the first part); the n-gram hash and the rows follow in ``_feed_layer``."""
+        B, n = self.B, self.n
+        pos = (base.reshape(B, 1) + torch.arange(n).reshape(1, n)).reshape(-1)
+        self.dec.upload_ctrl(X.reshape(-1), pos)
+        self._pend = [X, base, None]
+
+    def _parts_ok(self):
+        """DSV41_HOST1_SPLIT_A applies: host Engram rows, the unchunked v2 path, no feed prefetch (it predicts the packed feed)."""
+        return (
+            host1.split_a_on() and self.m.host_rows is not None and not hostopt.on("PREFETCH") and self.dec.split_ok()
+        )
+
+    def _fast_rows_l(self, lid):
+        fr = self.__dict__.setdefault("_frl", {})
+        if lid not in fr:
+            fr[lid] = hostopt.FastRows(self.m.host_rows, [lid])
+        return fr[lid]
+
+    def _feed_layer(self, lid):
+        """Engram rows of layer ``lid`` for the block of the last ``_feed_ctrl`` -> its buffer. The first call of a round runs the n-gram hash (with its
+        token-history writes) once for every layer. Same paths and fallbacks as ``_feed``, so the same bits."""
+        X, base, hs = self._pend
+        m = self.m
+        B, n = X.shape
+        if hs is None:
+            if hostopt.on("ENGRAM") and not getattr(self, "_fast_off", False) and self._fast_rows().usable():
+                try:
+                    hs = ("fast", self._fast_hash()(X, base, rows=self.phys))
+                except (
+                    Exception
+                ) as e:  # (same policy as ``_feed``: the shipped path gives the same bits; the hash's cache writes are idempotent)
+                    self._fast_off = True
+                    print(
+                        f"HOSTOPT_ENGRAM: numpy hash failed ({e!r}); shipped hash / rows path for this runner",
+                        flush=True,
+                    )
+            if hs is None:
+                hs = ("ship", m.hasher(X, base, rows=self.phys))
+            self._pend[2] = hs
+        rows_t = None
+        if hs[0] == "fast":
+            try:
+                rows_t = self._fast_rows_l(lid)(hs[1])
+            except Exception as e:
+                self._fast_off = True
+                print(
+                    f"HOSTOPT_ENGRAM: numpy rows failed ({e!r}); shipped hash / rows path for this runner", flush=True
+                )
+                hs = ("ship", m.hasher(X, base, rows=self.phys))
+                self._pend[2] = hs
+        if rows_t is None:
+            rows_t = m.host_rows.rows_all(hs[1], [lid])[lid].reshape(B * n, 1, 1, -1).to(torch.bfloat16)
+        self.dec.upload_layer_rows(lid, rows_t)
+
+    def _replay_parts(self, tids):
+        """The parts of trace A (or of the mono round) with the rows of each Engram layer uploaded right in front of the part that reads them
+        (CQ 0 is in order: an upload enqueued after part i runs after it on the device, while the host already computes the next layer's rows).
+        """
+        t0 = time.perf_counter()
+        ttnn.execute_trace(self.md, tids[0], cq_id=0, blocking=False)
+        t1 = time.perf_counter()
+        for lid, tid in zip(self.cut_ids, tids[1:]):
+            self._feed_layer(lid)
+            ttnn.execute_trace(self.md, tid, cq_id=0, blocking=False)
+        st = self.parts_st
+        st["n"] += 1
+        st["ctrl"] += t1 - t0
+        st["rows"] += time.perf_counter() - t1
+        if st["n"] % 1024 == 0:
+            self.log(
+                f"HOST1 split A (k={self.k}, {len(tids)} parts): host under the device per round {1e3 * st['rows'] / st['n']:.2f} ms (hash + rows + uploads), "
+                f"first enqueue {1e3 * st['ctrl'] / st['n']:.3f} ms, over {st['n']} rounds"
+            )
+            st.update(n=0, ctrl=0.0, rows=0.0)
+
+    def _capture_parts(self, staged):
+        """Captures the generator ``staged`` as consecutive traces, cut at each of its yields -> the list of trace ids."""
+        tids = [ttnn.begin_trace_capture(self.md, cq_id=0)]
+        for _ in staged():
+            ttnn.end_trace_capture(self.md, tids[-1], cq_id=0)
+            tids.append(ttnn.begin_trace_capture(self.md, cq_id=0))
+        ttnn.end_trace_capture(self.md, tids[-1], cq_id=0)
+        return tids
 
     def _dev_check(self, dv, X, base):
         """DSV41_DEV_ENGRAM_CHECK=1 (debug): compare the PREVIOUS round's device ids / rows (persistent copies) with the host path's, log mismatches; then compute the host reference of this round."""
@@ -504,6 +599,8 @@ class SpecRunner:
     def _round(self, X, base, force=None, lazy_tail=False):
         if self._tail is not None:  # (a lazy round whose drafts nobody collected: drop them, the queue is in order)
             self.finish_tail()
+        if host1.GC.active:
+            host1.GC.round_begin()
         hostopt.round_hook(self)
         if hostopt.ACTIVE["WARM"]:
             hostopt.warm_start()  # (first call: pins the calling thread, starts the idle-priority spinner; the server's round thread gets it too)
@@ -521,7 +618,10 @@ class SpecRunner:
         if not late:
             self.dec.set_force(-1 if force is None else force)
             self.dec.set_cap(self.accept_cap)  # (no-op without DSV41_STRUCTURED_SPEC)
-        self._feed(X, base)
+        if self._parts:
+            self._feed_ctrl(X, base)
+        else:
+            self._feed(X, base)
         gp = self.grammar_packed
         if gp is not None:
             if not self.mask_on:
@@ -540,7 +640,10 @@ class SpecRunner:
             # sampled rows: verify | sample | accept-commit-draft, three replays and one synchronization (a round without sampled rows replays the single trace: the greedy fast path)
             if not late:
                 self._set_sample_params()
-            ttnn.execute_trace(self.md, self.tid_a, cq_id=0, blocking=False)
+            if self._parts:
+                self._replay_parts(self.tid_a)
+            else:
+                ttnn.execute_trace(self.md, self.tid_a, cq_id=0, blocking=False)
             if late:
                 self._set_sample_params()
                 if gp is not None:
@@ -555,10 +658,14 @@ class SpecRunner:
                 ttnn.execute_trace(self.md, self.tid_b2, cq_id=0, blocking=False)
                 hs2 = self._rb_issue(self.pack_b2)
                 ev2 = ttnn.record_event(self.md, 0)
+                if host1.GC.active:
+                    host1.GC.safe_point()
                 tok = AS.round_shadow() if AS.ON else None
                 ttnn.event_synchronize(ev1)  # (GIL-free wait for B1 and its reads only; B2 keeps running)
                 if tok is not None:
                     AS.round_waited(tok)
+                if host1.GC.active:
+                    host1.GC.set_phase("post")
                 self.sample_stats["rows"] += 1
                 T_loc, U = self.U * self.n, self.U
                 v = torch.cat([h.to_torch().reshape(1, -1) for h in hs1]).long()
@@ -570,10 +677,14 @@ class SpecRunner:
             ttnn.execute_trace(self.md, self.tid_b, cq_id=0, blocking=False)
             if hostopt.on("READBACK"):
                 hs = self._rb_issue(self.pack_b)
+                if host1.GC.active:
+                    host1.GC.safe_point()
                 tok = AS.round_shadow() if AS.ON else None
                 ttnn.synchronize_device(self.md)
                 if tok is not None:
                     AS.round_waited(tok)
+                if host1.GC.active:
+                    host1.GC.set_phase("post")
                 self.sample_stats["rows"] += 1
                 return self._rb_finish(hs)
             tok = AS.round_shadow() if AS.ON else None
@@ -582,13 +693,20 @@ class SpecRunner:
                 AS.round_waited(tok)
             self.sample_stats["rows"] += 1
             return self._readback(self.pack_b)
-        ttnn.execute_trace(self.md, self.tid, cq_id=0, blocking=False)
+        if self._parts:
+            self._replay_parts(self.tid)
+        else:
+            ttnn.execute_trace(self.md, self.tid, cq_id=0, blocking=False)
         if hostopt.on("READBACK"):
             hs = self._rb_issue()
+            if host1.GC.active:
+                host1.GC.safe_point()
             tok = AS.round_shadow() if AS.ON else None
             ttnn.synchronize_device(self.md)
             if tok is not None:
                 AS.round_waited(tok)
+            if host1.GC.active:
+                host1.GC.set_phase("post")
             return self._rb_finish(hs)
         tok = AS.round_shadow() if AS.ON else None
         ttnn.synchronize_device(self.md)
@@ -692,6 +810,26 @@ class SpecRunner:
                     dec.forward_tail2()
                 ttnn.synchronize_device(self.md)
                 dec.restore_states(self.snaps)
+        if self._parts_ok():
+            # DSV41_HOST1_SPLIT_A: the parted variant's programs and its per-layer rows buffers, before any trace exists (the stock pass above made the
+            # stock ones: a capture may take either variant)
+            dec.split_a = True
+            try:
+                for P in self.bucket_list():
+                    self.set_bucket(P)
+                    dec.set_force(self.n - 1)
+                    self._feed(X, base)
+                    dec.forward()
+                    ttnn.synchronize_device(self.md)
+                    dec.restore_states(self.snaps)
+                    if self.sampled:
+                        self._feed(X, base)
+                        dec.forward_verify()
+                        ttnn.synchronize_device(self.md)
+                        dec.restore_states(self.snaps)
+            finally:
+                dec.split_a = False
+            self._parts_ready = True
         self.set_bucket(None)
 
     def bucket_list(self):
@@ -728,12 +866,20 @@ class SpecRunner:
         )
         self.cur_bucket = P
         self.cur_logits = t.get("logits")
+        self._parts = self.dec.split_a = isinstance(t["tid"], list)
 
     def capture_trace(self):
         dec = self.dec
         from models.demos.blackhole.deepseek_v41_flash.tt.device_sampler import SamplerTraces
 
         self.tr = {}
+        parts = self._parts_ok()
+        if parts and not self._parts_ready:
+            self.log(
+                "HOST1 split A: the compile pass ran without DSV41_HOST1_SPLIT_A (no parted programs / rows buffers): stock traces"
+            )
+            parts = False
+        dec.split_a = parts
         for P in self.bucket_list():
             self.set_bucket(P)
             t = {"tid_a": None, "tid_b": None, "tid_s": None, "tid_sm": None, "pack_mono": None, "pack_b": None}
@@ -751,9 +897,12 @@ class SpecRunner:
                         dec.forward_tail2()
                     ttnn.synchronize_device(self.md)
                     dec.restore_states(self.snaps)
-            t["tid"] = ttnn.begin_trace_capture(self.md, cq_id=0)
-            dec.forward()
-            ttnn.end_trace_capture(self.md, t["tid"], cq_id=0)
+            if parts:
+                t["tid"] = self._capture_parts(dec.forward_staged)
+            else:
+                t["tid"] = ttnn.begin_trace_capture(self.md, cq_id=0)
+                dec.forward()
+                ttnn.end_trace_capture(self.md, t["tid"], cq_id=0)
             ttnn.synchronize_device(self.md)
             dec.restore_states(self.snaps)
             t["pack_mono"] = dec.pack  # (the output buffer of THIS trace: every capture binds a new one)
@@ -762,9 +911,12 @@ class SpecRunner:
             ):  # (tests: the drafter outputs of this trace, read after a replay)
                 t["draft_mono"] = getattr(dec, "draft_out", None)
             if self.sampled:
-                t["tid_a"] = ttnn.begin_trace_capture(self.md, cq_id=0)
-                dec.forward_verify()
-                ttnn.end_trace_capture(self.md, t["tid_a"], cq_id=0)
+                if parts:
+                    t["tid_a"] = self._capture_parts(dec.verify_staged)
+                else:
+                    t["tid_a"] = ttnn.begin_trace_capture(self.md, cq_id=0)
+                    dec.forward_verify()
+                    ttnn.end_trace_capture(self.md, t["tid_a"], cq_id=0)
                 t[
                     "logits"
                 ] = dec.logits  # (trace A's output buffer of this bucket: read back by the grammar-mask device tests)
@@ -791,6 +943,10 @@ class SpecRunner:
                 dec.restore_states(self.snaps)
             self.tr[P] = t
             self.m.log_dram(f"spec: after trace capture (pos bucket {P})")
+        if parts:
+            self.log(
+                f"HOST1 split A: k={self.k} traces A / mono in {len(self.cut_ids) + 1} parts, cut before layers {self.cut_ids}"
+            )
         self.set_bucket(None)
         self._use(torch.full((self.B,), self.max_pos))  # (the full-slab traces)
 
@@ -818,8 +974,10 @@ class SpecRunner:
     def release(self):
         for t in self.tr.values():
             for name in ("tid", "tid_a", "tid_b", "tid_b1", "tid_b2"):
-                if t.get(name) is not None:
-                    ttnn.release_trace(self.md, t[name])
+                v = t.get(name)
+                if v is not None:
+                    for tid in v if isinstance(v, list) else [v]:
+                        ttnn.release_trace(self.md, tid)
             if t.get("tid_s") is not None:
                 t["tid_s"].release()
             if t.get("tid_sm") is not None:

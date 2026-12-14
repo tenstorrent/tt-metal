@@ -198,6 +198,15 @@ class _TapHidden:
         self.hidden = hidden
 
 
+def _drain(gen):
+    """Runs a staged forward to its end with no trace cut (eager passes): -> its return value."""
+    while True:
+        try:
+            next(gen)
+        except StopIteration as e:
+            return e.value
+
+
 TOP2 = (
     os.environ.get("DSV41_SPEC_TOP2", "0") == "1"
 )  # per-round top-2 logits for the demo's near-tie diagnostics (off: the round does not compute them)
@@ -496,8 +505,75 @@ class SpecDecoder(SpecVerifier):
             ttnn.multiply(allowed, -MASK_NEG), MASK_NEG
         )  # 1 * 1e30 - 1e30 == 0.0 exactly; 0 * 1e30 - 1e30 = -1e30
 
+    # ---- DSV41_HOST1_SPLIT_A: trace A / the mono round in parts cut before each Engram layer ------------------------------------------------
+    split_a = False  # set by SpecRunner while it compiles / captures / replays parted traces
+
+    def split_ok(self):
+        """The parted verify body covers the unchunked v2 Engram path with host rows only."""
+        return (
+            bool(self.engram)
+            and getattr(self, "dev_rows", None) is None
+            and not self.rows_shard
+            and os.environ.get("DSV41_ENGRAM_V2") != "0"
+            and self._chunk_sizes(self.U * self.n) is None
+        )
+
+    def _layer_rows(self, lid, T):
+        """Rows of Engram layer ``lid`` from its own buffer: the ops ``_engram_rows`` runs on that layer's columns of the packed buffer."""
+        r = self.rows_l[lid]
+        rc = ttnn.reshape(r, [1, 1, T, r.shape[-1]])
+        return ttnn.to_layout(ttnn.slice(rc, [0, 0, 0, 0], [1, 1, T, self.engram[lid].kin]), ttnn.TILE_LAYOUT)
+
+    def _verify_body_staged(self):
+        """``_verify_body`` as a generator that yields the layer id before each Engram layer (the caller ends one trace part there and uploads that
+        layer's rows); a layer's rows are sliced right before it instead of at the top. Returns the body's (logits, taps, x, xs, tokens).
+        """
+        U, n = self.U, self.n
+        T = U * n
+        tokens, self.pos = _ctrl_split(self.ctrl, T)
+        self.rows = {}
+        states = {k: ss.build(self.pos) for k, ss in self.step_states.items()}
+        taps = []
+        x, pre = self.embedding.forward(tokens)
+        dbg = getattr(self, "dbg_store", None) is not None or (
+            os.environ.get("DSV41_DEBUG_LAYERS") == "1" and not getattr(self, "_dbg_done", False)
+        )
+        for lid, layer, st in self.layers:
+            if getattr(self, "gate_mode", None):
+                x, pre = self._gate_in(lid, x, pre)
+            if lid in self.engram:
+                yield lid
+                self.rows[lid] = self._layer_rows(lid, T)
+                x = self._engram_fwd(lid, x)
+                if dbg:
+                    self._dbg(f"engram {lid}", x)
+            if lid in TAP_LAYERS:
+                self._tap_append(taps, x)
+            x, pre = layer.forward(x, pre, states[st], profile=getattr(self, "profile", None))
+            if getattr(self, "gate_mode", None):
+                self._gate_out(lid, layer)
+            if dbg:
+                self._dbg(f"layer {lid}", x)
+        self._dbg_done = True
+        logits = self.head.forward(x, pre)
+        return logits, taps, x, None, tokens
+
+    def verify_staged(self):
+        """``forward_verify`` in parts (generator, see ``_verify_body_staged``)."""
+        logits, taps, x, xs, tokens = yield from self._verify_body_staged()
+        ttnn.copy(self._hidden(taps, x, xs), self.hidden_buf)
+        self.logits = logits
+        return logits
+
+    def forward_staged(self):
+        """``forward`` (the mono round) in parts (generator, see ``_verify_body_staged``)."""
+        logits, taps, x, xs, tokens = yield from self._verify_body_staged()
+        return self._mono_tail(logits, taps, x, None, tokens)
+
     def forward_verify(self):
         """Trace A of the split round: verify block -> logits (kept for trace S) + hidden taps into ``hidden_buf``."""
+        if self.split_a:
+            return _drain(self.verify_staged())
         logits, taps, x, xs, tokens = self._verify_body()
         ttnn.copy(self._hidden(taps, x, xs), self.hidden_buf)
         self.logits = logits  # (kept alive: the input of the sampler trace)
@@ -659,6 +735,8 @@ class SpecDecoder(SpecVerifier):
         return logits, taps, x, xs, tokens
 
     def forward(self):
+        if self.split_a:
+            return _drain(self.forward_staged())
         U, n = self.U, self.n
         T = U * n
         tokens, self.pos = _ctrl_split(self.ctrl, T)
@@ -691,6 +769,10 @@ class SpecDecoder(SpecVerifier):
                     self._dbg(f"layer {lid}", x)
             self._dbg_done = True
             logits = self.head.forward(x, pre)
+        return self._mono_tail(logits, taps, x, (xs if sizes is not None else None), tokens)
+
+    def _mono_tail(self, logits, taps, x, xs, tokens):
+        """The mono round after the verify body: greedy argmax of every row, accept, commit, draft."""
         if getattr(self, "dbg_store", None) is not None:
             self.dbg_logits = logits  # (A/B comparison: kept for the host argmax cross-check)
         a = self.head.sample_global(
@@ -705,9 +787,7 @@ class SpecDecoder(SpecVerifier):
             self.top2 = None
         if self.stop_after == "verify":  # timing breakdown only
             return a
-        return self._accept_commit_draft(
-            a, tokens, None, logits, taps=taps, x=x, xs=(xs if sizes is not None else None)
-        )
+        return self._accept_commit_draft(a, tokens, None, logits, taps=taps, x=x, xs=xs)
 
     def _accept_commit_draft(self, a, tokens, hidden, logits, taps=None, x=None, xs=None, phase=None):
         U, n = self.U, self.n

@@ -162,6 +162,58 @@ class DSV41Decoder:
             if host_r is not None:
                 ttnn.copy_host_to_device_tensor(host_r, self.rows_cat)
 
+    def upload_ctrl(self, token_ids, positions):
+        """DSV41_HOST1_SPLIT_A: the packed control rows alone (token id, position), uploaded ahead of the first part of trace A. Same bytes as the
+        ctrl half of ``prepare_packed_cat``. The buffers must exist (a stock ``upload_packed_inputs`` ran first, before any trace).
+        """
+        import torch
+
+        from models.demos.blackhole.deepseek_v41_flash.tt import hostopt
+
+        rows, cols = tuple(self.md.shape)
+        B = token_ids.shape[0]
+        hp = self.__dict__.setdefault("_hp1", {})
+        pack = hostopt.on("PACK")
+        if pack and B in hp:
+            # (``from_torch`` with a mesh mapper borrows the torch memory, see prepare_packed_cat; the previous round's copy is done: every round ends with a synchronize)
+            ctrl, host_c = hp[B]
+        else:
+            ctrl, host_c = torch.zeros(B, 32, dtype=torch.int32), None
+        ctrl[:, 0] = token_ids.reshape(-1).to(torch.int32)
+        ctrl[:, 1] = positions.reshape(-1).to(torch.int32)
+        if host_c is None:
+            mp = ttnn.ShardTensor2dMesh(self.md, dims=(0, None), mesh_shape=(rows, cols))
+            host_c = ttnn.from_torch(ctrl, dtype=ttnn.int32, layout=ttnn.ROW_MAJOR_LAYOUT, mesh_mapper=mp)
+            if pack:
+                hp[B] = (ctrl, host_c)
+        ttnn.copy_host_to_device_tensor(host_c, self.ctrl)
+        self.engram_order = sorted(self.engram)
+
+    def upload_layer_rows(self, lid, rows_t):
+        """DSV41_HOST1_SPLIT_A: the Engram rows of ONE layer (bf16 [T,1,1,Kin], that layer's columns of the packed rows) into the layer's own
+        persistent buffer ``rows_l[lid]`` (allocated by the first call: the runner's compile pass, before any trace)."""
+        from models.demos.blackhole.deepseek_v41_flash.tt import hostopt
+
+        rows, cols = tuple(self.md.shape)
+        hp = self.__dict__.setdefault("_hp1", {})
+        pack = hostopt.on("PACK")
+        key = ("rows", lid, tuple(rows_t.shape))
+        hit = hp.get(key) if pack else None
+        host_r = hit[1] if hit is not None and hit[0].data_ptr() == rows_t.data_ptr() else None
+        if host_r is None:
+            mp = ttnn.ShardTensor2dMesh(self.md, dims=(0, None), mesh_shape=(rows, cols))
+            host_r = ttnn.from_torch(rows_t, dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT, mesh_mapper=mp)
+            if pack:
+                hp[key] = (
+                    rows_t,
+                    host_r,
+                )  # (the borrowed torch memory must outlive the host tensor; one entry per layer and shape)
+        rl = self.__dict__.setdefault("rows_l", {})
+        if rl.get(lid) is None:
+            rl[lid] = ttnn.to_device(host_r, self.md, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+        else:
+            ttnn.copy_host_to_device_tensor(host_r, rl[lid])
+
     def upload_rows_only(self, prepared):
         """Device-loop mode: tokens / positions live on the device, only the Engram rows of the new token are uploaded."""
         self.engram_order, _, host_r = prepared
