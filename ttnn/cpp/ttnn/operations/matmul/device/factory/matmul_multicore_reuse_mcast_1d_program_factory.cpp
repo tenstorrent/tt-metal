@@ -4646,19 +4646,22 @@ static CoreRangeSet gather_in0_ring_placement(
     return CoreRangeSet(boxes).subtract(outside_box);
 }
 
-// gather_in0 over PrefetcherPipes. The ring is the activation's shard grid in shard order (range by
-// range, which is row-major only within a range): worker i holds in0 shard i and computes output
-// column block i. Each step it forwards the in0 shard it holds to the previous worker (worker 0 to the
-// last, through the hop cores when there are any), so at step s worker i holds shard (i + s) %
-// ring_size and needs that in1 K-block. With stream_in1 the pipes' producer streams each worker its
-// K-blocks in exactly that order (the Tensor prefetcher's identity rotation), and in1 is consumed front
-// to back as it arrives, the same one-block-lookahead loop as mcast_in0 over pipes. Without it they
-// arrive in K order into a ring that holds the whole layer, and compute steps over in1 to walk the
-// layer in ring order.
+// gather_in0. The ring is the activation's shard grid in shard order (range by range, which is
+// row-major only within a range): worker i holds in0 shard i and computes output column block i. Each
+// step it forwards the in0 shard it holds to the previous worker (worker 0 to the last, through the hop
+// cores when there are any), so at step s worker i holds shard (i + s) % ring_size and needs that in1
+// K-block.
 //
-// The legacy MeshWorkload builder keeps every other gather_in0 transport (DRAM, L1-sharded and
-// GlobalCircularBuffer in1), several weights and the fused reduce-scatter signaler; validation confines
-// this body to what it builds.
+// in1 comes from PrefetcherPipes or from the weight itself. Over pipes with stream_in1 the producer
+// streams each worker its K-blocks in exactly that order (the Tensor prefetcher's identity rotation),
+// and in1 is consumed front to back as it arrives, the same one-block-lookahead loop as mcast_in0 over
+// pipes. Without it they arrive in K order into a ring that holds the whole layer, and compute steps
+// over in1 to walk the layer in ring order. A DRAM weight (interleaved, or width-sharded across the
+// banks) is read a K-block at a time in that order into a double-buffered in1. A weight L1-sharded on
+// the ring is read in place: in1 borrows the worker's shard and compute indexes each K-block in it.
+//
+// The legacy MeshWorkload builder keeps the GlobalCircularBuffer in1 transports, several weights and
+// the fused reduce-scatter signaler.
 static ttnn::device_operation::ProgramArtifacts create_program_gather_in0_artifacts(
     const tt_metal::distributed::MeshDevice& device,
     const std::optional<tt::tt_metal::SubDeviceId>& sub_device_id,
@@ -4685,10 +4688,15 @@ static ttnn::device_operation::ProgramArtifacts create_program_gather_in0_artifa
     const CoreRangeSet& hop_cores,
     bool stream_in1,
     const ttnn::PrefetcherPipeList& prefetcher_pipes) {
+    const bool use_prefetcher_pipes = !prefetcher_pipes.empty();
+    const bool in1_is_dram_interleaved =
+        !use_prefetcher_pipes && in1_tensor.memory_config().is_dram() && !in1_tensor.is_sharded();
+    const bool in1_is_dram_sharded =
+        !use_prefetcher_pipes && in1_tensor.memory_config().is_dram() && in1_tensor.is_sharded();
+    const bool in1_is_resident = !use_prefetcher_pipes && !in1_tensor.memory_config().is_dram();
     TT_FATAL(
-        !prefetcher_pipes.empty(),
-        "The Metal 2.0 gather_in0 matmul reads in1 only from prefetcher_pipes; every other in1 transport is built by "
-        "the MeshWorkload factory");
+        use_prefetcher_pipes || !stream_in1,
+        "stream_in1 requires in1 delivered into the workers by prefetcher_pipes or a global circular buffer");
 
     constexpr bool row_major = true;
     const CoreRangeSet ring_cores = in0_tensor.shard_spec()->grid;
@@ -4749,6 +4757,7 @@ static ttnn::device_operation::ProgramArtifacts create_program_gather_in0_artifa
     const DFBSpecName INTERM0_DFB{"intermed0"};
 
     const TensorParamName IN0{"in0"};
+    const TensorParamName IN1{"in1"};
     const TensorParamName OUTPUT{"output"};
 
     const SemaphoreSpecName RING_SIGNAL_SEM{"in0_ring_signal"};
@@ -4779,21 +4788,47 @@ static ttnn::device_operation::ProgramArtifacts create_program_gather_in0_artifa
         .tile_format_metadata = in0_tile,
     });
 
-    In1PrefetcherPipeRelay in1_pipe_relay = make_in1_prefetcher_pipe_relay(
-        prefetcher_pipes,
-        in1_tensor,
-        ring,
-        "The core holding activation shard i computes output column block i.",
-        IN1_DFB,
-        in1_block_num_tiles,
-        in1_single_tile_size,
-        in1_data_format,
-        in1_tile);
-    dataflow_buffers.push_back(in1_pipe_relay.relay_dfb);
+    In1PrefetcherPipeRelay in1_pipe_relay;
+    // in1's tiles when it is the worker's resident L1 shard (compute reads it in place); 0 otherwise.
+    uint32_t in1_resident_num_tiles = 0;
+    if (use_prefetcher_pipes) {
+        in1_pipe_relay = make_in1_prefetcher_pipe_relay(
+            prefetcher_pipes,
+            in1_tensor,
+            ring,
+            "The core holding activation shard i computes output column block i.",
+            IN1_DFB,
+            in1_block_num_tiles,
+            in1_single_tile_size,
+            in1_data_format,
+            in1_tile);
+        dataflow_buffers.push_back(in1_pipe_relay.relay_dfb);
+    } else {
+        // DRAM in1 is double-buffered, a K-block at a time.
+        uint32_t in1_dfb_num_tiles = 2 * in0_block_w * per_core_N;
+        if (in1_is_resident) {
+            const uint32_t in1_shard_height_in_tiles = in1_tensor.shard_spec()->shape[0] / in1_tile.get_height();
+            const uint32_t in1_shard_width_in_tiles = in1_tensor.shard_spec()->shape[1] / in1_tile.get_width();
+            in1_resident_num_tiles = in1_shard_height_in_tiles * in1_shard_width_in_tiles;
+            in1_dfb_num_tiles = in1_resident_num_tiles;
+        }
+        dataflow_buffers.push_back(DataflowBufferSpec{
+            .unique_id = IN1_DFB,
+            .entry_size = in1_single_tile_size,
+            .num_entries = in1_dfb_num_tiles,
+            .data_format_metadata = in1_data_format,
+            .tile_format_metadata = in1_tile,
+            .borrowed_from = in1_is_resident ? std::optional<TensorParamName>(IN1) : std::nullopt,
+        });
+    }
     // In K order the pipe ring holds the layer (validation checked) and then K-blocks of none of it,
     // which compute steps over to come back round to the layer's first.
     const uint32_t rest_of_ring_blocks =
-        stream_in1 ? 0 : ((in1_pipe_relay.relay_dfb.num_entries / in1_block_num_tiles) - num_blocks);
+        (!use_prefetcher_pipes || stream_in1)
+            ? 0
+            : ((in1_pipe_relay.relay_dfb.num_entries / in1_block_num_tiles) - num_blocks);
+    // Every in1 but the pipes' K-order delivery is consumed in ring order (a resident in1 is indexed in it).
+    const bool in1_in_ring_order = !use_prefetcher_pipes || stream_in1;
 
     // The output stays in the sharded output tensor. When the partials take the output's format they
     // share its region: the two are aliases of each other and both borrow the output. (An untilized
@@ -4831,8 +4866,8 @@ static ttnn::device_operation::ProgramArtifacts create_program_gather_in0_artifa
     ////////////////////////////////////////////////////////////////////////////
     //                      Kernels
     ////////////////////////////////////////////////////////////////////////////
-    // in0 moves between workers on the DRAM-write NOC and in1 is delivered by the pipes; the reader
-    // pinning matches the legacy builder (in0 on RISCV_1, in1 on RISCV_0).
+    // in0 moves between workers on the DRAM-write NOC and in1 on the DRAM-read NOC; the reader pinning
+    // matches the legacy builder (in0 on RISCV_1, in1 on RISCV_0).
     const tt_metal::NOC in0_noc = tt::tt_metal::detail::preferred_noc_for_dram_write(device.arch());
     const tt_metal::NOC in1_noc = tt::tt_metal::detail::preferred_noc_for_dram_read(device.arch());
 
@@ -4874,39 +4909,89 @@ static ttnn::device_operation::ProgramArtifacts create_program_gather_in0_artifa
         .hw_config = in0_forward_hw,
     });
 
-    kernels.push_back(KernelSpec{
-        .unique_id = IN1_READER,
-        .source = "ttnn/cpp/ttnn/operations/matmul/device/kernels/dataflow/"
-                  "reader_bmm_tile_layout_in1_prefetcher_pipe_metal2.cpp",
-        .dfb_bindings =
-            {
-                DFBBinding{
-                    .dfb_spec_name = IN1_DFB, .accessor_name = "in1", .endpoint_type = DFBEndpointType::PRODUCER},
-                DFBBinding{
-                    .dfb_spec_name = OUT_DFB, .accessor_name = "out", .endpoint_type = DFBEndpointType::CONSUMER},
+    const DataMovementHardwareConfig in1_reader_hw{
+        .config_1xx =
+            DataMovementHardwareConfig::DataMovement1XXConfig{
+                .processor = tt_metal::DataMovementProcessor::RISCV_0,
+                .noc = in1_noc,
             },
-        .compile_time_args =
-            {
-                {"in1_block_num_tiles", in1_block_num_tiles},
-                {"num_blocks", num_blocks},
-                {"out_block_num_tiles", out_block_num_tiles},
-                {"in1_in_ring_order", static_cast<uint32_t>(stream_in1)},
-                {"rest_of_ring_blocks", rest_of_ring_blocks},
-            },
-        .runtime_arg_schema = {.runtime_arg_names = {"is_worker_core", "ring_idx"}},
-        .hw_config =
-            DataMovementHardwareConfig{
-                .config_1xx =
-                    DataMovementHardwareConfig::DataMovement1XXConfig{
-                        .processor = tt_metal::DataMovementProcessor::RISCV_0,
-                        .noc = in1_noc,
-                    },
-            },
-        // One accessor over every pipe, one of which is present on each worker.
-        .advanced_options =
-            {.prefetcher_pipe_bindings =
-                 {{.pipe_parameter_names = in1_pipe_relay.names, .accessor_name = "in1", .extra_nodes = idle_cores}}},
-    });
+    };
+    const Group<DFBBinding> in1_reader_dfb_bindings = {
+        DFBBinding{.dfb_spec_name = IN1_DFB, .accessor_name = "in1", .endpoint_type = DFBEndpointType::PRODUCER},
+        DFBBinding{.dfb_spec_name = OUT_DFB, .accessor_name = "out", .endpoint_type = DFBEndpointType::CONSUMER},
+    };
+    if (use_prefetcher_pipes) {
+        kernels.push_back(KernelSpec{
+            .unique_id = IN1_READER,
+            .source = "ttnn/cpp/ttnn/operations/matmul/device/kernels/dataflow/"
+                      "reader_bmm_tile_layout_in1_prefetcher_pipe_metal2.cpp",
+            .dfb_bindings = in1_reader_dfb_bindings,
+            .compile_time_args =
+                {
+                    {"in1_block_num_tiles", in1_block_num_tiles},
+                    {"num_blocks", num_blocks},
+                    {"out_block_num_tiles", out_block_num_tiles},
+                    {"in1_in_ring_order", static_cast<uint32_t>(stream_in1)},
+                    {"rest_of_ring_blocks", rest_of_ring_blocks},
+                },
+            .runtime_arg_schema = {.runtime_arg_names = {"is_worker_core", "ring_idx"}},
+            .hw_config = in1_reader_hw,
+            // One accessor over every pipe, one of which is present on each worker.
+            .advanced_options =
+                {.prefetcher_pipe_bindings =
+                     {{.pipe_parameter_names = in1_pipe_relay.names,
+                       .accessor_name = "in1",
+                       .extra_nodes = idle_cores}}},
+        });
+    } else {
+        KernelSpec in1_reader{
+            .unique_id = IN1_READER,
+            .source =
+                "ttnn/cpp/ttnn/operations/matmul/device/kernels/dataflow/"
+                "reader_bmm_tile_layout_in1_ring_all_gather_metal2.cpp",
+            .dfb_bindings = in1_reader_dfb_bindings,
+            .compile_time_args =
+                {
+                    {"in1_block_height_in_tiles", in0_block_w},
+                    {"in1_block_width_in_tiles", per_core_N},
+                    {"num_blocks", num_blocks},
+                    {"out_block_num_tiles", out_block_num_tiles},
+                },
+            .runtime_arg_schema = {.runtime_arg_names = {"is_worker_core", "ring_idx"}},
+            .hw_config = in1_reader_hw,
+        };
+        if (in1_is_resident) {
+            in1_reader.compile_time_args.insert({"in1_resident_num_tiles", in1_resident_num_tiles});
+        } else {
+            in1_reader.tensor_bindings.push_back(TensorBinding{.tensor_parameter_name = IN1, .accessor_name = "in1"});
+        }
+        if (in1_is_dram_interleaved) {
+            const uint32_t in1_tensor_width_in_tiles = in1_tensor.padded_shape()[-1] / in1_tile.get_width();
+            in1_reader.compiler_options.defines.insert({"IN1_DRAM_INTERLEAVED", "1"});
+            in1_reader.compile_time_args.insert({"in1_tensor_width_in_tiles", in1_tensor_width_in_tiles});
+        }
+        if (in1_is_dram_sharded) {
+            // Each row of K-block tiles is read in pages of up to 8 KB.
+            const uint32_t per_core_N_size_bytes = per_core_N * in1_single_tile_size;
+            constexpr uint32_t max_packet_size = 8192;
+            const uint32_t in1_block_page_size = std::min(per_core_N_size_bytes, max_packet_size);
+            const uint32_t in1_block_page_size_last = per_core_N_size_bytes > max_packet_size
+                                                          ? per_core_N_size_bytes % max_packet_size
+                                                          : per_core_N_size_bytes;
+            const uint32_t in1_block_width_num_pages =
+                (per_core_N_size_bytes + in1_block_page_size - 1) / in1_block_page_size;
+            const uint32_t in1_shard_width_in_dram = in1_tensor.shard_spec()->shape[1] / in1_tile.get_width();
+            in1_reader.compiler_options.defines.insert({"IN1_DRAM_SHARDED", "1"});
+            in1_reader.compile_time_args.insert({"in1_block_page_size", in1_block_page_size});
+            in1_reader.compile_time_args.insert({"in1_block_page_size_last", in1_block_page_size_last});
+            in1_reader.compile_time_args.insert({"in1_block_width_num_pages", in1_block_width_num_pages});
+            in1_reader.compile_time_args.insert({"in1_shard_width_in_dram", in1_shard_width_in_dram});
+            in1_reader.runtime_arg_schema.runtime_arg_names.push_back("dram_bank_id");
+            in1_reader.runtime_arg_schema.runtime_arg_names.push_back("vc");
+            in1_reader.runtime_arg_schema.runtime_arg_names.push_back("dram_read_offset");
+        }
+        kernels.push_back(std::move(in1_reader));
+    }
 
     // Metal 2.0 requires an unpack mode for every Float32 buffer a compute kernel consumes with 32-bit
     // DEST. fp32 K-partials are reloaded into DEST between blocks; marking them UnpackToDest sends the
@@ -4935,10 +5020,11 @@ static ttnn::device_operation::ProgramArtifacts create_program_gather_in0_artifa
             {"in1_block_w", in1_block_w},
             {"num_blocks", num_blocks},
             {"k_tiles", k_tiles},
-            // stream_in1 delivers each worker's K-blocks in ring order, its own first; otherwise they
-            // arrive in K order and the pipe ring holds the whole layer.
-            {"in1_in_ring_order", static_cast<uint32_t>(stream_in1)},
+            // stream_in1 and DRAM in1 deliver each worker's K-blocks in ring order, its own first; over pipes
+            // without stream_in1 they arrive in K order and the pipe ring holds the whole layer.
+            {"in1_in_ring_order", static_cast<uint32_t>(in1_in_ring_order)},
             {"rest_of_ring_blocks", rest_of_ring_blocks},
+            {"in1_resident_num_tiles", in1_resident_num_tiles},
             {"out_subblock_h", out_subblock_h},
             {"out_subblock_w", out_subblock_w},
             {"out_subblock_num_tiles", out_subblock_num_tiles},
@@ -5050,10 +5136,129 @@ static ttnn::device_operation::ProgramArtifacts create_program_gather_in0_artifa
         TensorParameter{.unique_id = IN0, .spec = in0_tensor.tensor_spec()},
         TensorParameter{.unique_id = OUTPUT, .spec = out_tensor.tensor_spec()},
     };
+    if (!use_prefetcher_pipes) {
+        tensor_parameters.push_back(TensorParameter{.unique_id = IN1, .spec = in1_tensor.tensor_spec()});
+    }
 
     ////////////////////////////////////////////////////////////////////////////
     //                      Runtime args
     ////////////////////////////////////////////////////////////////////////////
+    // DRAM-sharded in1: each worker reads from the DRAM bank its (x, y) maps to, on a VC that counts the
+    // workers before it on its row, and the workers that share a bank start at their own column block of
+    // it. The DRAM banks are split into two column groups (left and right halves of the chip). On
+    // Wormhole: hardcoded mapping; banks 0-3 left column (x <= 3), banks 4-11 right column. On Blackhole:
+    // derived from the optimal DRAM bank API; banks split at x <= 7.
+    std::vector<uint32_t> in1_dram_bank_ids(ring_size, 0);
+    std::vector<uint32_t> in1_dram_vcs(ring_size, 0);
+    std::vector<uint32_t> in1_dram_read_offsets(ring_size, 0);
+    if (in1_is_dram_sharded) {
+        std::map<uint32_t, uint32_t> worker_y_to_dram_bank_first_col;
+        std::map<uint32_t, uint32_t> worker_y_to_dram_bank_second_col;
+        const uint32_t first_col_max_x = device.arch() == tt::ARCH::WORMHOLE_B0 ? 3 : 7;
+        // Blackhole derives each core's DRAM read offset modulo this count.
+        TT_FATAL(
+            device.arch() == tt::ARCH::WORMHOLE_B0 || ring_size >= in1_tensor.shard_spec()->grid.num_cores(),
+            "matmul gather_in0: the input A shard grid ({} cores) must have at least as many cores as B's DRAM "
+            "shard grid ({} cores)",
+            ring_size,
+            in1_tensor.shard_spec()->grid.num_cores());
+        const uint32_t num_receiver_cores_per_dram = ring_size / in1_tensor.shard_spec()->grid.num_cores();
+        if (device.arch() == tt::ARCH::WORMHOLE_B0) {
+            worker_y_to_dram_bank_first_col[0] = 1;
+            worker_y_to_dram_bank_first_col[4] = 2;
+            worker_y_to_dram_bank_first_col[5] = 3;
+            worker_y_to_dram_bank_first_col[9] = 0;
+
+            worker_y_to_dram_bank_second_col[0] = 4;
+            worker_y_to_dram_bank_second_col[1] = 6;
+            worker_y_to_dram_bank_second_col[2] = 9;
+            worker_y_to_dram_bank_second_col[4] = 10;
+            worker_y_to_dram_bank_second_col[5] = 11;
+            worker_y_to_dram_bank_second_col[6] = 8;
+            worker_y_to_dram_bank_second_col[7] = 7;
+            worker_y_to_dram_bank_second_col[9] = 5;
+        } else {
+            auto optimal_dram_workers = device.get_optimal_dram_bank_to_logical_worker_assignment(in1_noc);
+            const uint32_t num_banks = optimal_dram_workers.size();
+            const uint32_t banks_in_first_col = num_banks / 2;
+
+            std::vector<std::pair<uint32_t, uint32_t>> first_col_anchors;   // (y, bank_id)
+            std::vector<std::pair<uint32_t, uint32_t>> second_col_anchors;  // (y, bank_id)
+            first_col_anchors.reserve(banks_in_first_col);
+            second_col_anchors.reserve(num_banks - banks_in_first_col);
+            for (uint32_t bank = 0; bank < num_banks; ++bank) {
+                const auto& core = optimal_dram_workers[bank];
+                if (bank < banks_in_first_col) {
+                    first_col_anchors.push_back({core.y, bank});
+                } else {
+                    second_col_anchors.push_back({core.y, bank});
+                }
+            }
+            // Sort anchors by y-coordinate for nearest-neighbor lookup
+            auto sort_by_y = [](const auto& a, const auto& b) { return a.first < b.first; };
+            std::sort(first_col_anchors.begin(), first_col_anchors.end(), sort_by_y);
+            std::sort(second_col_anchors.begin(), second_col_anchors.end(), sort_by_y);
+            auto find_nearest_bank = [](uint32_t y,
+                                        const std::vector<std::pair<uint32_t, uint32_t>>& anchors) -> uint32_t {
+                if (anchors.empty()) {
+                    return 0;  // Fallback
+                }
+                uint32_t best_bank = anchors[0].second;
+                uint32_t best_dist = std::abs((int)y - (int)anchors[0].first);
+                for (const auto& [anchor_y, bank] : anchors) {
+                    uint32_t dist = std::abs((int)y - (int)anchor_y);
+                    if (dist < best_dist) {
+                        best_dist = dist;
+                        best_bank = bank;
+                    }
+                }
+                return best_bank;
+            };
+            // Build complete maps for all possible y-coordinates (0 to max worker y)
+            auto compute_grid = device.compute_with_storage_grid_size();
+            for (uint32_t y = 0; y < compute_grid.y; ++y) {
+                if (!first_col_anchors.empty()) {
+                    worker_y_to_dram_bank_first_col[y] = find_nearest_bank(y, first_col_anchors);
+                }
+                if (!second_col_anchors.empty()) {
+                    worker_y_to_dram_bank_second_col[y] = find_nearest_bank(y, second_col_anchors);
+                }
+            }
+        }
+
+        for (uint32_t i = 0; i < ring_size; ++i) {
+            const CoreCoord& core = ring[i];
+            const auto& worker_y_to_dram_bank =
+                core.x <= first_col_max_x ? worker_y_to_dram_bank_first_col : worker_y_to_dram_bank_second_col;
+            // A row with no bank reads bank 0, as the legacy builder does (its lookup past the map read 0);
+            // test_ring_matmul's grid, moved to fit an N300, relies on it on Wormhole.
+            const auto it = worker_y_to_dram_bank.find(core.y);
+            if (it != worker_y_to_dram_bank.end()) {
+                in1_dram_bank_ids[i] = it->second;
+            } else {
+                log_warning(
+                    tt::LogOp,
+                    "matmul gather_in0: worker core ({}, {}) has no DRAM bank for its row; it reads DRAM bank 0",
+                    core.x,
+                    core.y);
+            }
+            // The dram read offset is x coordinate dependent on Wormhole because all usage on Wormhole
+            // assumes the input core range is column major, whereas Blackhole usage is row major.
+            if (device.arch() == tt::ARCH::WORMHOLE_B0) {
+                in1_dram_read_offsets[i] = (core.x % 2 == 0) ? 1 : 0;
+            } else {
+                in1_dram_read_offsets[i] = i % num_receiver_cores_per_dram;
+            }
+            uint32_t vc = 0;
+            for (uint32_t j = 0; j < i; ++j) {
+                if (ring[j].y == core.y) {
+                    vc = (vc + 1) & 0x3;
+                }
+            }
+            in1_dram_vcs[i] = vc;
+        }
+    }
+
     // Each core passes in0 to the one before it in ring order. The first core's link round to the last
     // runs through the hop cores, in order, when there are any.
     KernelRunArgs in0_ring_run_args{.kernel = IN0_RING};
@@ -5070,8 +5275,21 @@ static ttnn::device_operation::ProgramArtifacts create_program_gather_in0_artifa
              {"ring_idx", ring_idx},
              {"next_core_noc_x", static_cast<uint32_t>(next_core_noc.x)},
              {"next_core_noc_y", static_cast<uint32_t>(next_core_noc.y)}});
-        AddRuntimeArgsForNode(
-            in1_reader_run_args.runtime_arg_values, core, {{"is_worker_core", is_worker_core}, {"ring_idx", ring_idx}});
+        if (in1_is_dram_sharded) {
+            AddRuntimeArgsForNode(
+                in1_reader_run_args.runtime_arg_values,
+                core,
+                {{"is_worker_core", is_worker_core},
+                 {"ring_idx", ring_idx},
+                 {"dram_bank_id", is_worker_core ? in1_dram_bank_ids[ring_idx] : 0},
+                 {"vc", is_worker_core ? in1_dram_vcs[ring_idx] : 0},
+                 {"dram_read_offset", is_worker_core ? in1_dram_read_offsets[ring_idx] : 0}});
+        } else {
+            AddRuntimeArgsForNode(
+                in1_reader_run_args.runtime_arg_values,
+                core,
+                {{"is_worker_core", is_worker_core}, {"ring_idx", ring_idx}});
+        }
         AddRuntimeArgsForNode(
             compute_run_args.runtime_arg_values, core, {{"is_worker_core", is_worker_core}, {"ring_idx", ring_idx}});
     };
@@ -5105,6 +5323,9 @@ static ttnn::device_operation::ProgramArtifacts create_program_gather_in0_artifa
         {IN0, in0_tensor},
         {OUTPUT, out_tensor},
     };
+    if (!use_prefetcher_pipes) {
+        run_args.tensor_args.emplace(IN1, in1_tensor);
+    }
     add_in1_prefetcher_pipe_run_args(run_args, in1_pipe_relay, prefetcher_pipes);
 
     ProgramSpec spec{

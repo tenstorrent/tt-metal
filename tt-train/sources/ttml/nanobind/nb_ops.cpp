@@ -529,7 +529,10 @@ void py_module(nb::module_& m) {
             nb::arg("sequence_length"),
             nb::arg("head_dim"),
             nb::arg("theta") = 10000.0F,
-            nb::arg("rope_scaling_params") = RopeScalingParams{});
+            nb::arg("rope_scaling_params") = RopeScalingParams{},
+            nb::arg("rotary_dim") = nb::none(),
+            "Builds the RoPE tables for positions [0, sequence_length). rotary_dim: the number of leading channels of "
+            "each head that rotate (default head_dim); the other channels pass through unchanged.");
         py_rope.def(
             "validate_rope_input_and_params",
             &ttml::ops::validate_rope_input_and_params,
@@ -556,6 +559,7 @@ void py_module(nb::module_& m) {
             py_rotary_embedding_params.def_rw("trans_mat", &ttml::ops::RotaryEmbeddingParams::trans_mat);
             py_rotary_embedding_params.def_rw("sequence_length", &ttml::ops::RotaryEmbeddingParams::sequence_length);
             py_rotary_embedding_params.def_rw("head_dim", &ttml::ops::RotaryEmbeddingParams::head_dim);
+            py_rotary_embedding_params.def_rw("rotary_dim", &ttml::ops::RotaryEmbeddingParams::rotary_dim);
             py_rotary_embedding_params.def_rw("theta", &ttml::ops::RotaryEmbeddingParams::theta);
             py_rotary_embedding_params.def_rw(
                 "rope_scaling_params", &ttml::ops::RotaryEmbeddingParams::rope_scaling_params);
@@ -852,14 +856,24 @@ void py_module(nb::module_& m) {
             "a head-major input [B*H,1,T,V] and a head-merged gate [B,1,T,H*V], which the output takes.");
         py_metal.def(
             "rmsnorm_bw",
-            &ttml::metal::rmsnorm_bw,
+            [](const ttnn::Tensor& input,
+               const ttnn::Tensor& gamma,
+               const ttnn::Tensor& rms,
+               const ttnn::Tensor& dL_dout,
+               bool compute_dgamma,
+               const std::optional<ttnn::Tensor>& gate,
+               bool compute_da) {
+                return ttml::metal::rmsnorm_bw(
+                    input, gamma, rms, dL_dout, gate, {.input = compute_da, .gamma = compute_dgamma});
+            },
             nb::arg("input"),
             nb::arg("gamma"),
             nb::arg("rms"),
             nb::arg("dL_dout"),
             nb::arg("compute_dgamma") = true,
             nb::arg("gate") = nb::none(),
-            "Backward of rmsnorm_fw -> [dL/dinput, dL/dgamma [1,1,1,V] or None, dL/dgate or None].");
+            nb::arg("compute_da") = true,
+            "Backward of rmsnorm_fw -> [dL/dinput or None, dL/dgamma [1,1,1,V] or None, dL/dgate or None].");
     }
 }
 

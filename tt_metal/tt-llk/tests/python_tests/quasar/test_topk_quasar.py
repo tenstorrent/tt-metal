@@ -285,6 +285,7 @@ def run_topk_quasar_case(
     stable_sort: bool,
     unique_values: bool = False,
     value_range: tuple = (0.0, 1.0),
+    split_phase: int = 0,
     *,
     run_types=(PerfRunType.L1_TO_L1,),
     loop_factor: int = 1,
@@ -331,6 +332,7 @@ def run_topk_quasar_case(
                     topk_matrix_width=input_dimensions[1],
                     topk_sort_direction=sort_direction,
                     topk_stable_sort=stable_sort,
+                    topk_split_phase=split_phase,
                 ),
             ],
             runtimes=[
@@ -400,6 +402,16 @@ TOPK_K = [32]
 TOPK_SORT_DIRECTIONS = [TopKSortDirection.Descending, TopKSortDirection.Ascending]
 TOPK_STABLE_SORT = [False, True]
 
+# Run the local sort as two calls split at this phase, instead of one call over phases 0..LOGK-1.
+# K is 32 everywhere above, so a single call always asks for phases 0..4 and the LLK always takes
+# its one fused phase 0..3 body. Splitting is what reaches the other bodies ckernel_sfpu_topk.h
+# instantiates: the partial ranges 0..0, 0..1 and 0..2, which the DeepSeek grouped gate drives in
+# production by passing log_topk_groups as the end phase, and the resumed single-phase bodies 1, 2
+# and 3, which topk_local_sort's i_start_phase argument allows but no in-tree caller passes today.
+# 1, 2 and 3 cover all six between them. Not an axis of the sweep above: the split must not change
+# the result, so each case is checked against the same golden an unsplit run produces.
+TOPK_SPLIT_PHASES = [1, 2, 3]
+
 
 @pytest.mark.quasar
 @parametrize(
@@ -427,6 +439,34 @@ def test_topk_quasar(
         K,
         sort_direction,
         stable_sort,
+    )
+
+
+@pytest.mark.quasar
+@parametrize(
+    formats=TOPK_FORMATS,
+    # One shape: the split is a property of the local sort, which runs per tile pair, so wider
+    # inputs re-run the same code. Sort direction is kept because phase 3 is the only phase that
+    # reads it, and split 3 is what moves phase 3 onto the resumed path.
+    input_dimensions=[[32, 128]],
+    K=TOPK_K,
+    sort_direction=TOPK_SORT_DIRECTIONS,
+    split_phase=TOPK_SPLIT_PHASES,
+)
+def test_topk_quasar_split_phase(
+    formats: InputOutputFormat,
+    input_dimensions: list,
+    K: int,
+    sort_direction: TopKSortDirection,
+    split_phase: int,
+):
+    run_topk_quasar_case(
+        formats,
+        input_dimensions,
+        K,
+        sort_direction,
+        stable_sort=False,
+        split_phase=split_phase,
     )
 
 

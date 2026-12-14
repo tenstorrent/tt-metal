@@ -127,16 +127,20 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const int num_faces_c_dim_A            = params.num_faces_c_dim_A;
     const Operand& buffer_A                = params.buffer_A;
 #endif
-    const std::uint32_t num_tiles = NUM_BLOCKS * NUM_TILES_IN_BLOCK;
+    const std::uint32_t num_tiles           = NUM_BLOCKS * NUM_TILES_IN_BLOCK;
+    const ckernel::TensorShape tensor_shape = ckernel::make_tensor_shape(TEST_FACE_R_DIM, TEST_FACE_C_DIM, num_faces_r_dim_A, num_faces_c_dim_A);
+    const auto unpack_init                  = [&]()
+    {
+        _llk_unpack_A_init_<BROADCAST_TYPE, unpack_acc_to_dest, unpack_binary_reuse_dest, unpack_to_dest>(
+            0 /*transpose_of_faces*/, 0 /*within_face_16x16_transpose*/, tensor_shape, formats.unpack_A_src, formats.unpack_A_dst);
+    };
 
     {
         START_PERF_MEASURE("INIT")
         _llk_unpack_hw_configure_<is_fp32_dest_acc_en>(
             formats.unpack_A_src, formats.unpack_B_src, formats.unpack_A_dst, formats.unpack_B_dst, TEST_FACE_R_DIM, TEST_FACE_R_DIM, num_faces, num_faces);
         _llk_unpack_configure_stoch_rnd_<StochRndType::None>();
-        const ckernel::TensorShape tensor_shape = ckernel::make_tensor_shape(TEST_FACE_R_DIM, TEST_FACE_C_DIM, num_faces_r_dim_A, num_faces_c_dim_A);
-        _llk_unpack_A_init_<BROADCAST_TYPE, unpack_acc_to_dest, unpack_binary_reuse_dest, unpack_to_dest>(
-            0 /*transpose_of_faces*/, 0 /*within_face_16x16_transpose*/, tensor_shape, formats.unpack_A_src, formats.unpack_A_dst);
+        unpack_init();
         PROFILER_SYNC();
     }
     {
@@ -175,6 +179,11 @@ void run_kernel(RUNTIME_PARAMETERS params)
             {
                 for (std::uint32_t tile = 0; tile < num_tiles; ++tile)
                 {
+                    if constexpr (REINIT_PER_TILE)
+                    {
+                        // Production re-inits the broadcast before each tile it interleaves with other ops.
+                        unpack_init();
+                    }
                     _llk_unpack_A_<BROADCAST_TYPE, unpack_acc_to_dest, unpack_binary_reuse_dest, unpack_to_dest>(
                         L1_ADDRESS(buffer_A[tile]) /*address*/, formats.unpack_A_src, formats.unpack_A_dst);
                 }
@@ -212,10 +221,8 @@ void run_kernel(RUNTIME_PARAMETERS params)
     // Broadcasts arrive in SrcB and copy B2D; the NONE datacopy (and unpack-to-dest) copies A2D.
     constexpr DataCopyType copy_type = (BROADCAST_TYPE == BroadcastType::NONE || unpack_to_dest) ? DataCopyType::A2D : DataCopyType::B2D;
 
+    const auto math_init = [&]()
     {
-        START_PERF_MEASURE("INIT")
-        _llk_math_pack_sync_init_<dest_sync, is_fp32_dest_acc_en>();
-        _llk_math_hw_configure_<is_fp32_dest_acc_en>(formats.math, formats.math);
         _llk_math_eltwise_unary_datacopy_init_wrapper_<
             copy_type,
             is_fp32_dest_acc_en,
@@ -224,11 +231,18 @@ void run_kernel(RUNTIME_PARAMETERS params)
             PackMode::Default,
             false /*acc_to_dest*/,
             EXACT_COL_BCAST>(tensor_shape, formats.math);
-        if constexpr (EXACT_COL_BCAST)
+        if constexpr (!unpack_to_dest && (BROADCAST_TYPE == BroadcastType::ROW || BROADCAST_TYPE == BroadcastType::SCALAR || EXACT_COL_BCAST))
         {
-            // MOVB2D keeps -0.0 only with the Src zero flag in its preserve state.
+            // unary_bcast_init's zero-flag step: MOVB2D keeps -0.0 only with the Src zero flag in its preserve state.
             math::_configure_copy_zero_flag_state_(formats.math);
         }
+    };
+
+    {
+        START_PERF_MEASURE("INIT")
+        _llk_math_pack_sync_init_<dest_sync, is_fp32_dest_acc_en>();
+        _llk_math_hw_configure_<is_fp32_dest_acc_en>(formats.math, formats.math);
+        math_init();
         PROFILER_SYNC();
     }
     {
@@ -284,6 +298,14 @@ void run_kernel(RUNTIME_PARAMETERS params)
                         LLK_ASSERT(
                             (tile_in_block < get_dest_max_tiles<dest_sync, is_fp32_dest_acc_en, DstTileShape::Tile32x32>()),
                             "Block tile index exceeds maximum destination tiles");
+                        if constexpr (REINIT_PER_TILE)
+                        {
+                            // Paired with the unpacker's per-tile re-init; Python sets one tile per section.
+                            // The op production interleaves resets the zero flag, so drop the cached value and
+                            // make the re-init pay the flag write instead of skipping it.
+                            math::_invalidate_src_zero_flag_state_();
+                            math_init();
+                        }
                         _llk_math_eltwise_unary_datacopy_wrapper_<copy_type, dest_sync, is_fp32_dest_acc_en, BROADCAST_TYPE, unpack_to_dest>(
                             tile_in_block, formats.math, formats.math, tensor_shape);
                     }
