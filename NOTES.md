@@ -417,3 +417,34 @@ the same, bit-equal); forced legacy bf16 2.462 / 2.810 / 2.219; anchor 2.425 / 4
 ctl-seg.json, rows appended to rows.txt. Sent to ltx-rt-mac as note fdb35ad12bf0030f (reply to d3056191b8569bb7) and to the
 chat as `ROWS flash sdpa chunk:`. Hand-off of run 7346: done, with a `continue:` follow-up for control (a) and the two
 second-stage controls. The next step is step 2 above: build control (a), fixture first.
+
+## 05:15 PST 12-14 (run 7371): capability read for control (a), before the fixture
+Nothing built or sent yet in this run. Findings from the source (head 0ff4bc63a22f):
+- No tt-metal op or test kernel calls `enable_fp32_dest_acc()` / `disable_fp32_dest_acc()`
+  (`tt_metal/hw/inc/api/compute/compute_kernel_hw_startup.h`). Only LLK handshake tests exist
+  (`tt_metal/tt-llk/tests/sources/fp32_dest_acc_*_test.cpp`); they test the three-thread handshake, not numbers.
+  So numbers through the bracket are unproven: the fixture decides.
+- Host format tables are fixed at compile time. For a Float32 CB with `fp32_dest_acc_en` false the pack source format is
+  Float16_b (`tt_metal/jit_build/data_format.cpp`, `get_single_pack_src_format`), pack dst Float32. Inside the bracket
+  the packer must be set by hand: `PACK((reconfig_packer_data_format<true>(Float32, pack_dst_format[cb], tile_size,
+  tile_c_dim, num_faces, partial_face)))` (`tt_llk_blackhole/common/inc/cpack_common.h:508`), and restored after it.
+- A Float32 CB with `unpack_to_dest_mode[cb] = UnpackToDestFp32` gets unpack dst Float32 and `copy_tile` takes the
+  unpack-to-dest path (data_format.cpp 209-212; `llk_math_eltwise_unary_datacopy.h`). DST holds 4 tiles in 32-bit mode.
+- Sum producers / consumers that would all have to change in the op: main-exp `sub_exp_block_bcast_cols` (packer L1
+  accumulation of bf16 exp tiles), SALAD `salad_correct_fused` (FPU `mul_tiles_bcast_cols` on sum_in), the final
+  denominator in `normalize_row_streaming` (`matmul_block(cur_sum_cb, col_identity_cb)` + `recip_tile`), writer
+  save / restore. The max is a max of bf16 logits: exact in bf16, widening its storage changes nothing by nature.
+- Fixture plan: one `ttnn.generic_op` program on one core (pattern of
+  `tests/ttnn/unit_tests/operations/eltwise/test_moe_gate_sqrt_softplus_sfpu.py`, reader
+  `tests/tt_metal/tt_metal/test_kernels/dataflow/reader_situ_glu.cpp`, unary writer), compile-time fp32 off, kernel and
+  driver under `tt-project/t1874/`, copied into the staged tree on the box. MODE 0 = bf16 state as today, 1 = Float32
+  state without bracket (storage-only), 2 = Float32 state with the bracket. F1 packer L1 accumulation of bf16 exp tiles
+  into the state, F2 SFPU rescale `l*a` inside the bracket, F3 Float32 round trip and a bf16 op after the bracket equal
+  to before it. Against numpy float32 and a bf16-rounded emulation. Set an operation timeout in the job env.
+
+### Exact next step
+Write `tt-project/t1874/fx_carried_stats.cpp` (compute kernel) and `fx_carried_stats.py` (driver), copy to the staged tree
+`/mnt/raid/smarton/fasth3-t1874/b/a29b7b89691c` on yyz2-d30u08, lint + occupancy, send through the kit
+(`BROKER_BOX_Q=/mnt/raid/smarton/fasth3-d30u08/t1874c`), `-t` short, `--preemptable`. Read rows; reply to ltx-rt-mac
+(`ttp note --reply d3056191b8569bb7`, at most 960 chars) with the receipt or the exact limit; `ROWS flash sdpa accum:` to
+the chat. Hand off by 06:32 PST with a `continue:` follow-up for the op change and the two second-stage controls.
