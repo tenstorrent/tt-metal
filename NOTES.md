@@ -1,6 +1,27 @@
 # Task 1803: land full-sound on the split recipe (continues task 1783)
 
-## State at 16:55 PST 12-13 (run 7101, 4 compactions) - read this first
+## State at 17:02 PST 12-13 (run 7101, 6 compactions) - read this first
+
+- Update steps 1-3 are DONE. Land branch `ttp/t1803-continue-land-full-sound-on-the-split-re-land`, head
+  **efeadf7e9c7d77febadbc3d25a5d62277b9cbece** (from origin/ltx-rt 608e213b7de3, 378 added lines). Task branch head
+  c52db5834562 (same code). `ttp checks --target origin/ltx-rt`: 4 checks passed on efeadf7e9c7d (run dir
+  7101 `checks.out`, rc 0). Ponytail lane: pass on that head (`ponytail.json`). `ttp slop`: clean.
+- NEXT (update step 4): one device job on yyz2-d30u08 on the landing head. Design:
+  - drivers under `tt-project/t1803/` (made from task 1783's job1783.sh, stage5-1783.sh, chain1783.sh, go5-1783.sh;
+    the driver drive1783.py is copied byte for byte so the measure is job 5's);
+  - two trees staged on the box: `tree-efeadf7e9c7d` (landing head) and `tree-608e213b7de3` (today's tip), both on
+    build a29b7b89691c; a process named `tip*` runs on the tip tree and writes to `out/<label>-tip`;
+  - procs: card (ref2va card): manfl 2 small + 2 full voice A seeds 44 (warm), 44, 42, 43; then the ceiling arm
+    womfl one pass 6 forwards voice B seeds 44 (warm), 44, 42, 43; plain (t2va v1t) manfl-10-f4-eu-s44 on the head;
+    tipplain the same on the tip;
+  - after the job: frames_sha256 of the 2 + 2 rows against job 5 (s42 dacf9fc8c8f63b2a, s43 bc18da7e9bf86529,
+    s44 45ab8f7989ef7002); plain clip frames_sha256 and audio_sha256 equal between head and tip; likeness
+    (snd5-1783 measure) for the 2 + 2 rows and the ceiling rows; `fasth3-box-hours add yyz2-d30u08 1803 ...`.
+- Then: `ttp push --detach` from the land branch, `ttp note 'landed: <sha> split recipe with a voice, per-job path'`,
+  the note to sulphur (reply to 7eef679da47e66ff), `SENT split + voice` and `ROWS split + voice ceiling` notes,
+  obligation o887 receipt, result.json.
+
+## State at 16:55 PST 12-13 (run 7101, 4 compactions)
 
 The coordinator's update of 16:35 PST lifted the gate: the landing goes ahead now, as a per-job path. Its steps:
 1 heads-up to sulphur (done, note 7d71f3e90bf8e7ca), 2 fixes + off key (done), 3 land branch + checks + lane,
