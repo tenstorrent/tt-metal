@@ -4179,7 +4179,7 @@ class EltwiseBinaryGolden(FidelityMasking):
         # formats rather than the output format. BFP/MX operands unpack to Float16_b. Each
         # source register keeps its own format: a Float32 SrcB next to a Float16_b SrcA
         # holds TF32 (truncated), and the multiplier's fidelity phases read those TF32
-        # mantissa bits (#69558). An operand passed already quantized (None) takes the
+        # mantissa bits. An operand passed already quantized (None) takes the
         # other operand's format.
         def _src_reg_format(fmt):
             if fmt is None:

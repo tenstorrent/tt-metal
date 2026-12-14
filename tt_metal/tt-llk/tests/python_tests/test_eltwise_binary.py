@@ -107,16 +107,23 @@ MIXED_INPUT_FORMATS_B = list(
 )
 
 
-def mixed_fp32_mul_max_ulp(output_format, acc_to_dest):
+def mixed_fp32_mul_max_ulp(output_format, acc_to_dest, math_fidelity):
     """ULP budget for a Float16_b x Float32 multiply.
 
-    The golden masks the bf16 SrcA and the TF32-truncated SrcB per fidelity phase; the phase
-    products and their sum are exact in the fp32 Dest, so one product packed as Float32 is
-    bit-exact. Adding a second tile's product in Dest (acc_to_dest) rounds that fp32 sum,
-    and a Float16_b output rounds exact fp32 -> bf16 ties away from zero where the golden
-    rounds to even: one step either way.
+    The golden masks the bf16 SrcA and the TF32-truncated SrcB per fidelity phase and sums the
+    phases in fp32 as Dest does, so one tile's product packed as Float32 is bit-exact. With
+    acc_to_dest every phase of the second tile is a separate multiply that Dest adds onto the
+    first tile's sum, rounding after each phase, while the golden adds that tile's finished
+    product once. Each rounding is within half an ULP, so the two orders differ by at most
+    ceil((phases + 1) / 2) ULPs. A Float16_b output rounds exact fp32 -> bf16 ties away from
+    zero where the golden rounds to even: one step either way.
     """
-    return 0 if output_format == DataFormat.Float32 and not acc_to_dest else 1
+    if output_format != DataFormat.Float32:
+        return 1
+    if not acc_to_dest:
+        return 0
+    phases = max(math_fidelity.value, 1)
+    return (phases + 2) // 2
 
 
 def get_mixed_input_formats(dest_acc, input_format_B):
@@ -166,6 +173,7 @@ def _unique_dimensions(dimensions):
 # Fills SrcB past its own tile; one datum reaching math breaks the result.
 SRCB_POISON = 1024.0
 # Float32 mantissa bits 15..13 (TF32's lowest three) for the SrcB bf16-rounding regression.
+SRCB_BF16_ROUND_MASK = 0xE000
 SRCB_BF16_ROUND_BITS = 0x8000
 
 
@@ -408,9 +416,9 @@ def _run_eltwise_binary_test(
         # Set the TF32 mantissa's three bits below bf16 to 0b100 and keep the random bits
         # under them: SrcB is never on the bf16 grid, and rounding it to bf16 would carry into
         # the bits the fidelity phases read.
-        src_B = ((src_B.view(torch.int32) & ~0xE000) | SRCB_BF16_ROUND_BITS).view(
-            torch.float32
-        )
+        src_B = (
+            (src_B.view(torch.int32) & ~SRCB_BF16_ROUND_MASK) | SRCB_BF16_ROUND_BITS
+        ).view(torch.float32)
     elif mixed_fp32_srcb and mathop != MathOperation.Elwmul:
         # SrcB holds TF32 and the add/sub golden uses the Float32 operand as is: TF32-exact
         # stimuli keep it equal to what the FPU reads. The multiply golden truncates SrcB to
@@ -613,7 +621,9 @@ def _run_eltwise_binary_test(
         check_kwargs = {"custom_atol": MIXED_FP32_ADD_ATOL, "custom_rtol": 0}
     elif mixed_fp32_srcb and mathop == MathOperation.Elwmul:
         check_kwargs = {
-            "max_ulp": mixed_fp32_mul_max_ulp(formats.output_format, acc_to_dest)
+            "max_ulp": mixed_fp32_mul_max_ulp(
+                formats.output_format, acc_to_dest, math_fidelity
+            )
         }
     assert passed_test(
         golden_tensor,
@@ -724,23 +734,23 @@ def test_eltwise_binary_mixed_formats(
     math_fidelity=ALL_MATH_FIDELITIES,
 )
 def test_eltwise_binary_mixed_fp32_srcb_bf16_round_bits(formats, math_fidelity):
-    """Float16_b x Float32 multiply with SrcB bits a bf16 rounding would change (#69558).
+    """Float16_b x Float32 multiply with SrcB bits a bf16 rounding would change.
 
     Functional-only regression: the FPU reads the Float32 SrcB as truncated TF32 in every
     fidelity phase. A golden that rounds SrcB to bf16 misses those bits.
     """
     _run_eltwise_binary_test(
-        DestAccumulation.Yes,
-        DestSync.Half,
-        False,
-        formats,
-        BroadcastType.None_,
-        MathOperation.Elwmul,
-        math_fidelity,
-        Transpose.No,
-        [64, 32],
-        [32, 32],
-        False,
+        dest_acc=DestAccumulation.Yes,
+        dest_sync=DestSync.Half,
+        unpack_to_dest=False,
+        formats=formats,
+        broadcast_type=BroadcastType.None_,
+        mathop=MathOperation.Elwmul,
+        math_fidelity=math_fidelity,
+        transpose_srca=Transpose.No,
+        input_dimensions=[64, 32],
+        tile_dimensions=[32, 32],
+        acc_to_dest=False,
         srcb_bf16_round_bits=True,
     )
 
