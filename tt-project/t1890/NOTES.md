@@ -111,7 +111,7 @@ calls.jsonl. Reuse tt-project/t1880/route_cmp1880.py as a module (set its NB / L
    sol_prepass.py at bd5ff4ccf50e first); else send ltx-rt-mac the exact change.
 5. Hand off by 06:29 PST or at the 8th compaction. Order o932 (task 1891's) changed nothing here.
 
-## State at 05:56 PST 12-14 (8th compaction: hand-off after this)
+## State at 05:51 PST 12-14 (8th compaction: hand-off after this)
 
 - **Job 183 (t6, first + last) is done and good**: `out/t6/dump/DONE`, meta.json `complete True, missing [], errors []`,
   37 files (4.77 GB; 33 compact files = 220 MB). 282 attention calls logged (6 forwards x 47 blocks); sparse calls by
@@ -127,15 +127,15 @@ calls.jsonl. Reuse tt-project/t1880/route_cmp1880.py as a module (set its NB / L
   model, noise, source_commit, sources), interior_kept, missing, mode, ops_wrapped, other_denoise, requests, schedule,
   seed, sparse_calls_by_forward, switches, task, unknown_attn_calls, wall_s.
   Constants are uint8 `[8, 4, 160, 1280]` (base, const_or, q_full, valid_blocks: one copy per TP column).
-- **Job 184 (v6, first + last + voice) sent** 05:52 PST: tag `v6a`, wrapper `cap1890-v6a`
+- **Job 184 (v6, first + last + voice) sent** 05:48 PST: tag `v6a`, wrapper `cap1890-v6a`
   (`tt-project/state/runs/7369/cap1890-v6a.{log,rc}`). Read it like job 183 (`out/v6/dump/meta.json`; edge kept 47).
-- **Copy of the compact t6 files to blx04 started** 05:54 PST, detached as `fetch1890-t6`
+- **Copy of the compact t6 files to blx04 started** 05:49 PST, detached as `fetch1890-t6`
   (`ttp copy -- rsync -a --partial --max-size=60m yyz2-d30u08:.../t1890/out/t6/dump/ /home/smarton/fasth3/data/t1890/t6/`),
   rc file `tt-project/state/runs/7369/fetch1890-t6.rc`; ledger #10399 (blx04, expires 2026-12-21). After it: check each
   file's sha256 against `meta.json` `files`. Do the same for v6 into `/home/smarton/fasth3/data/t1890/v6/`.
-- **Notes sent**: to ltx-rt-mac 9d95baf870a6a358 (05:55 PST; first capture's identities + the yes/no question of the
+- **Notes sent**: to ltx-rt-mac 9d95baf870a6a358 (05:50 PST; first capture's identities + the yes/no question of the
   05:45 PST coordinator update: one preset-per-forward job, run only on its yes; text in
-  `/home/smarton/fasth3/data/t1890/notes/second.txt`). Chat note `FIRST flash route capture:` sent 05:55 PST.
+  `/home/smarton/fasth3/data/t1890/notes/second.txt`). Chat note `FIRST flash route capture:` sent 05:50 PST.
   Its answer comes through a coordinator update. Yes: one more arm through the broker (both arms in one job, at most
   600 s), read like task 1792's per-forward table, note `ROWS flash preset per forward:`, cell `preset-per-forward`.
   No: say so in the hand-off.
