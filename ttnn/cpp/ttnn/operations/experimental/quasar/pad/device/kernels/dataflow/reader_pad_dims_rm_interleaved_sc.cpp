@@ -15,7 +15,9 @@
 #include "api/tensor/tensor_accessor.h"
 #include "experimental/kernel_args.h"
 
-template <typename PadAccessor>
+// Fills [begin_addr, begin_addr + size_nbytes) with the pad value: element by element up to begin_addr_aligned, then
+// in chunks from the pad-value const tensor, whose words all hold pad_value_packed.
+template <uint32_t element_size, typename PadAccessor>
 inline __attribute__((always_inline)) void fill_with_val_async(
     Noc& noc,
     const PadAccessor& s_const,
@@ -23,12 +25,17 @@ inline __attribute__((always_inline)) void fill_with_val_async(
     const uint32_t begin_addr_aligned,
     uint32_t size_nbytes,
     uint32_t chunk_nbytes,
-    uint16_t pad_value) {
+    uint32_t pad_value_packed) {
+    static_assert(element_size == 2 || element_size == 4, "Unsupported element size");
     uint32_t curr_addr = begin_addr;
     while (curr_addr < begin_addr_aligned && size_nbytes > 0) {
-        reinterpret_cast<uint16_t*>(curr_addr)[0] = pad_value;
-        curr_addr += 2;
-        size_nbytes -= 2;
+        if constexpr (element_size == 4) {
+            reinterpret_cast<uint32_t*>(curr_addr)[0] = pad_value_packed;
+        } else {
+            reinterpret_cast<uint16_t*>(curr_addr)[0] = static_cast<uint16_t>(pad_value_packed);
+        }
+        curr_addr += element_size;
+        size_nbytes -= element_size;
     }
     uint32_t nchunks = size_nbytes / chunk_nbytes;
     uint32_t rem_nbytes = size_nbytes % chunk_nbytes;
@@ -44,6 +51,7 @@ inline __attribute__((always_inline)) void fill_with_val_async(
 }
 
 void kernel_main() {
+    constexpr uint32_t element_size = get_arg(args::element_size);
     const uint32_t num_unpadded_W = get_arg(args::num_unpadded_W);
     const uint32_t num_total_W = get_arg(args::num_total_W);
     const uint32_t num_unpadded_Z = get_arg(args::num_unpadded_Z);
@@ -77,8 +85,6 @@ void kernel_main() {
     const uint32_t l1_addr_align_offset =
         32 - l1_addr_partial % 32;  // NOTE: this is fine with double buffering since offset will be same for each page
 
-    uint16_t pad_value = pad_value_packed >> 16;
-
     uint32_t src_stick_id = start_src_stick_id;
     for (uint32_t w = 0; w < num_local_W; ++w) {
         for (uint32_t z = 0; z < num_total_Z; ++z) {
@@ -87,8 +93,14 @@ void kernel_main() {
                 uint32_t l1_addr = cb.get_write_ptr();
                 if (y >= num_local_unpadded_Y || z >= num_unpadded_Z || w >= num_unpadded_W) {
                     // this is fully padding
-                    fill_with_val_async(
-                        noc, s_const, l1_addr, l1_addr, padded_X_nbytes, pad_value_const_buffer_nbytes, pad_value);
+                    fill_with_val_async<element_size>(
+                        noc,
+                        s_const,
+                        l1_addr,
+                        l1_addr,
+                        padded_X_nbytes,
+                        pad_value_const_buffer_nbytes,
+                        pad_value_packed);
                 } else {
                     // this is a data row possibly with padding at end
                     CoreLocalMem<uint32_t> dst(l1_addr);
@@ -99,14 +111,14 @@ void kernel_main() {
                         {.page_id = src_stick_id, .offset_bytes = start_src_stick_offset},
                         {.offset_bytes = 0});
                     l1_addr_partial = l1_addr + unpadded_X_nbytes;
-                    fill_with_val_async(
+                    fill_with_val_async<element_size>(
                         noc,
                         s_const,
                         l1_addr_partial,
                         l1_addr_partial + l1_addr_align_offset,
                         padded_X_diff_nbytes,
                         pad_value_const_buffer_nbytes,
-                        pad_value);
+                        pad_value_packed);
                     ++src_stick_id;
                 }
                 noc.async_read_barrier();
