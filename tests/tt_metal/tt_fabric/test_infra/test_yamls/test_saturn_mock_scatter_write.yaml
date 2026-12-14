@@ -1,0 +1,45 @@
+# TODO(saturn-mock): temporary TT-sim-only kludge (tt_fabric_test_saturn_mock.hpp): scatter writes on the Saturn router over mocked
+# modules of one Quasar TT-sim chip (fabric node = module; AllToAll, no forwarding). Not a real fabric; delete with the
+# saturn_mock mode. Run serially (TT-sim):
+#   TT_METAL_SIMULATOR=<ttsim>/quasar-v1.17.1/libttsim.so TT_METAL_SLOW_DISPATCH_MODE=1 TT_METAL_DISABLE_SFPLOADMACRO=1 \
+#   TT_METAL_QUASAR_IP_VARIANT=saturn TT_METAL_HOME=$PWD ./build_Release/test/tt_metal/tt_fabric/test_infra/test_tt_fabric \
+#   --test_config <this file>
+#
+# Chunks land in reverse payload order in the slot, each on a 16 B boundary. Scatter writes with atomic_inc are not
+# supported (Saturn scatter has no fused atomic chunk).
+
+Tests:
+  - name: "SaturnMockScatterWrite"
+    fabric_setup:
+      topology: AllToAll
+      saturn_mock:
+        axes: [Column, Row]
+        num_modules: 3
+
+    parametrization_params:
+      ftype: [unicast, mcast]
+      ntype:
+        - {type: unicast_scatter_write, chunks: [2, 3, 4]}
+        - {type: unicast_scatter_write, chunk_weights: [[3, 1], [1, 2, 4, 1]]}
+      size: [256, 4352, 4353, 13057]
+
+    defaults:
+      num_packets: 3
+
+    patterns:
+      - type: one_to_all
+
+  - name: "SaturnMockAllToAllScatterWrite"
+    fabric_setup:
+      topology: AllToAll
+      saturn_mock:
+        axes: [Column, Row]
+
+    defaults:
+      ftype: mcast
+      ntype: {type: unicast_scatter_write, chunks: 4}
+      size: 2000
+      num_packets: 3
+
+    patterns:
+      - type: all_to_all

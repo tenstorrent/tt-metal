@@ -1,0 +1,79 @@
+# TODO(saturn-mock): temporary TT-sim-only kludge (tt_fabric_test_saturn_mock.hpp): several sender cores per module on the Saturn router over mocked
+# modules of one Quasar TT-sim chip (fabric node = module; AllToAll, no forwarding). Not a real fabric; delete with the
+# saturn_mock mode. Run serially (TT-sim):
+#   TT_METAL_SIMULATOR=<ttsim>/quasar-v1.17.1/libttsim.so TT_METAL_SLOW_DISPATCH_MODE=1 TT_METAL_DISABLE_SFPLOADMACRO=1 \
+#   TT_METAL_QUASAR_IP_VARIANT=saturn TT_METAL_HOME=$PWD ./build_Release/test/tt_metal/tt_fabric/test_infra/test_tt_fabric \
+#   --test_config <this file>
+#
+# Each `senders` entry is one sender config (one sender core, as in the infra). A module's configs get the module's
+# first worker cores (Column: 2 sender cores, Row: up to 6) and share them round-robin when there are more configs
+# than cores; the remaining workers receive.
+
+Tests:
+  # Two sender cores on each of four modules, both writing to the same receiver module.
+  - name: "SaturnMockTwoSendersPerModule"
+    fabric_setup:
+      topology: AllToAll
+      saturn_mock:
+        axes: [Column, Row]
+        num_modules: 4
+
+    defaults:
+      ftype: unicast
+      ntype: unicast_write
+      size: 2048
+      num_packets: 6
+
+    senders:
+      - {device: [0, 0], patterns: [{destination: {device: [0, 1]}}]}
+      - {device: [0, 0], patterns: [{ntype: fused_atomic_inc, destination: {device: [0, 1]}}]}
+      - {device: [0, 1], patterns: [{destination: {device: [0, 2]}}]}
+      - {device: [0, 1], patterns: [{ftype: mcast, destination: {hops: full_mcast}}]}
+      - {device: [0, 2], patterns: [{destination: {device: [0, 3]}}]}
+      - {device: [0, 2], patterns: [{ntype: inline_write, size: 4, destination: {device: [0, 3]}}]}
+      - {device: [0, 3], patterns: [{destination: {device: [0, 0]}}]}
+      - {device: [0, 3], patterns: [{ntype: {type: unicast_scatter_write, chunks: 2}, destination: {device: [0, 0]}}]}
+
+  # Six sender configs on one module, all to one peer: six sender cores with Row modules, three configs per core with
+  # Column modules.
+  - name: "SaturnMockManySendersOneModule"
+    fabric_setup:
+      topology: AllToAll
+      saturn_mock:
+        axes: [Column, Row]
+        num_modules: 2
+
+    defaults:
+      ftype: unicast
+      ntype: unicast_write
+      num_packets: 4
+
+    senders:
+      - {device: [0, 0], patterns: [{size: 64, destination: {device: [0, 1]}}]}
+      - {device: [0, 0], patterns: [{size: 1024, destination: {device: [0, 1]}}]}
+      - {device: [0, 0], patterns: [{size: 4352, destination: {device: [0, 1]}}]}
+      - {device: [0, 0], patterns: [{size: 4353, destination: {device: [0, 1]}}]}
+      - {device: [0, 0], patterns: [{ntype: fused_atomic_inc, size: 2048, destination: {device: [0, 1]}}]}
+      - {device: [0, 0], patterns: [{ntype: atomic_inc, size: 0, num_packets: 16, destination: {device: [0, 1]}}]}
+
+  # Many-to-one: every other module's two sender cores into module 0 (receiver fan-in at one DE).
+  - name: "SaturnMockFanIn"
+    fabric_setup:
+      topology: AllToAll
+      saturn_mock:
+        axes: [Row]
+        num_modules: 4
+
+    defaults:
+      ftype: unicast
+      ntype: fused_atomic_inc
+      size: 4353
+      num_packets: 3
+
+    senders:
+      - {device: [0, 1], patterns: [{destination: {device: [0, 0]}}]}
+      - {device: [0, 1], patterns: [{ntype: unicast_write, destination: {device: [0, 0]}}]}
+      - {device: [0, 2], patterns: [{destination: {device: [0, 0]}}]}
+      - {device: [0, 2], patterns: [{ntype: unicast_write, destination: {device: [0, 0]}}]}
+      - {device: [0, 3], patterns: [{destination: {device: [0, 0]}}]}
+      - {device: [0, 3], patterns: [{ntype: unicast_write, destination: {device: [0, 0]}}]}

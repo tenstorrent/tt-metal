@@ -242,6 +242,16 @@ struct ChannelTrimmingSettings {
     bool operator==(const ChannelTrimmingSettings&) const = default;
 };
 
+// TODO(saturn-mock): temporary TT-sim-only kludge (see tt_fabric_test_saturn_mock.hpp). Set by `saturn_mock:` in a
+// group's fabric_setup (with `topology: AllToAll`): the group runs against the Saturn router on mocked modules of one
+// Quasar TT-sim chip instead of a real fabric.
+struct SaturnMockFabricSetup {
+    std::vector<std::string> axes{"Column"};  // module layouts ("Column" / "Row"); every test runs once per axis
+    uint32_t num_modules = 0;                 // fabric nodes; 0 = as many as the grid fits for the axis
+    bool common_queue = false;                // router common (spill) queue enabled
+    uint32_t delay_max_steps = 0;             // mock DMA seeded random per-queue delays; 0 = off
+};
+
 struct TestFabricSetup {
     tt::tt_fabric::Topology topology{0};
     std::optional<tt_fabric::FabricTensixConfig> fabric_tensix_config;
@@ -261,6 +271,8 @@ struct TestFabricSetup {
     // plane resolves this rank's config from its mesh's dim_types. topology/torus_config above are still the resolved
     // concrete values the test's own traffic logic needs (filled in by apply_mgd_default_fabric_setup).
     bool fabric_config_from_mgd = false;
+    // TODO(saturn-mock): temporary TT-sim-only kludge, see SaturnMockFabricSetup.
+    std::optional<SaturnMockFabricSetup> saturn_mock;
 };
 
 struct HighLevelPatternConfig {

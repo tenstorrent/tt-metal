@@ -20,6 +20,7 @@
 #include "tt_fabric_test_context.hpp"
 #include "tt_fabric_test_constants.hpp"
 #include "tt_fabric_test_perf_breakdown.hpp"
+#include "tt_fabric_test_saturn_mock.hpp"
 
 using tt::tt_fabric::fabric_tests::DEFAULT_BUILT_TESTS_DUMP_FILE;
 using tt::tt_fabric::fabric_tests::OUTPUT_DIR;
@@ -77,6 +78,16 @@ int main(int argc, char** argv) {
             "No YAML config file path specified. Please use --test_config <file_path> to specify the test config. Use "
             "--help for more information.");
         return 1;
+    }
+
+    // TODO(saturn-mock): temporary TT-sim-only kludge. A saturn_mock YAML never touches the normal fabric fixture.
+    if (tt::tt_fabric::fabric_tests::uses_saturn_mock(raw_test_configs)) {
+        return tt::tt_fabric::fabric_tests::run_saturn_mock_tests(
+            std::move(raw_test_configs),
+            cmdline_parser,
+            allocation_policies.payload_chunk_size_from_yaml
+                ? std::optional<uint32_t>(allocation_policies.default_payload_chunk_size)
+                : std::nullopt);
     }
 
     log_info(tt::LogTest, "Starting Test");
