@@ -95,6 +95,17 @@ def test_full_vocab_sampler_device(mesh_device):
                 assert controls[:32, 13].tolist() == [0] * 32
         assert len(sampler._trace_states) == 2
 
+        # Direct users can reset controls without going through a model adapter.
+        for traced, k in ((False, 65), (True, 64)):
+            direct = SamplingParams(temperature=1.0, top_p=1.0, top_k=k)
+            sampler.reset_sampling_params(format_sampling_params(direct, 32, full_vocab=True))
+            sampler.sample(logits, tt_out_tok=feedback, enable_trace=traced)
+            ttnn.synchronize_device(mesh_device)
+            assert full.state.short == (k == 64)
+            for device_controls in ttnn.get_device_tensors(full.state.controls):
+                controls = ttnn.to_torch(device_controls).reshape(-1, 16)
+                assert controls[:32, 5].tolist() == [1] * 32
+
         # A prefill with a smaller k still uses the general program so an
         # outer prefill trace can replay with unrestricted requests later.
         params = SamplingParams(temperature=[0.0, 1.0], top_k=[1, 64], top_p=1.0, seed=[421, 421])

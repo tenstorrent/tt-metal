@@ -593,6 +593,13 @@ class SamplingGenerator:
             log_probs.set_log_probs_mode(saved_enabled, num_logprobs=saved_num_logprobs)
             self._log_probs_active = log_probs.enable_log_probs
 
+    def _prepare_pending_controls(self):
+        # The serving adapter stages seeds and active slots itself. Direct
+        # callers can also reset parameters and immediately capture or sample.
+        full_vocab = getattr(self.tt_sampling, "full_vocab", None)
+        if full_vocab is not None and full_vocab.dirty:
+            full_vocab.prepare(None, None)
+
     def capture_trace(
         self,
         logits: ttnn.Tensor,
@@ -604,6 +611,7 @@ class SamplingGenerator:
         """
         Capture a trace of the sampling pipeline for the given configuration.
         """
+        self._prepare_pending_controls()
         penalties_on = self._penalties_active
         log_probs_on = getattr(self, "_log_probs_active", False)
         force_argmax = self.tt_sampling.force_argmax_sampling
@@ -691,6 +699,7 @@ class SamplingGenerator:
         the trace at capture time, so a replay always performs it.
         """
 
+        self._prepare_pending_controls()
         penalties_on = self._penalties_active
         log_probs_on = getattr(self, "_log_probs_active", False)
         force_argmax = self.tt_sampling.force_argmax_sampling

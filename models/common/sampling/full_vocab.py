@@ -28,6 +28,10 @@ class FullVocabSampler:
         self.state = self.states[False]
         self.set_params([1] * 32, [1.0] * 32, [1.0] * 32)
 
+        # Both TTNN states start with all rows active and greedy controls.
+        self.dirty = False
+        self.active = [True] * 32
+
     def set_params(self, k, p, inverse_temperature):
         # The common model formatter encodes greedy as k=1, p=0, inverse temperature=1.
         self.k = [int(value) for value in k]
@@ -43,8 +47,6 @@ class FullVocabSampler:
         # MAX_UINT32 asks the old sampler to stop reseeding. TTNN already advances
         # its own counters, so that transition needs no host-to-device upload.
         fresh = seeds is not None and any(seed != 0xFFFFFFFF for seed in seeds)
-        if not self.dirty and not fresh:
-            return
         active = [True] * 32 if active_slots is None else [False] * 32
         if active_slots is not None:
             for slot in active_slots:
@@ -52,6 +54,8 @@ class FullVocabSampler:
         # Prefill is itself captured outside SamplingGenerator. Use one fixed
         # program even when a later request changes its k on the same trace.
         short = not prefill and ttnn.SamplingState.short_eligible(top_k=self.k, temperature=self.temperature)
+        if not self.dirty and not fresh and self.active == active and self.state.short == short:
+            return
         self.state = self.states[short]
         self.state.update(
             top_k=self.k,
@@ -62,6 +66,7 @@ class FullVocabSampler:
             counters=[0] * 32,
             active=active,
         )
+        self.active = active
         self.dirty = False
 
     def sample(self, logits, output):

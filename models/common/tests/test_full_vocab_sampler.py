@@ -39,9 +39,27 @@ def test_decode_controls_preserve_k_and_skip_steady_uploads(sampler, k):
     sampler.prepare([0xFFFFFFFF] * 32, [0, 1])
     sampler.prepare(None, [0, 1])
     sampler.state.update.assert_called_once()
+    sampler.prepare(None, [1])
+    assert sampler.state.update.call_args.kwargs["active"] == [False, True] + [False] * 30
     sampler.prepare([421] * 32, [1])
     assert sampler.state.update.call_args.kwargs["active"] == [False, True] + [False] * 30
     assert sampler.state.update.call_args.kwargs["seeds"] == [421] * 32
+
+
+@pytest.mark.parametrize("traced", [False, True])
+def test_direct_sample_uploads_pending_controls_before_trace_selection(sampler, traced):
+    sg = SamplingGenerator.__new__(SamplingGenerator)
+    sg.tt_sampling = SimpleNamespace(full_vocab=sampler, force_argmax_sampling=False)
+    sg._penalties_active = False
+    sg._active_trace_bucket, sg._trace_states = None, {}
+    sg._run_sampling = Mock(return_value=(None, None))
+    sg.capture_trace, sg._execute_trace = Mock(), Mock(return_value=(None, None))
+    sampler.set_params([64] * 32, [0.8] * 32, [2.0] * 32)
+    sg.sample(Mock(), enable_trace=traced)
+    assert sampler.state.short
+    assert sampler.state.update.call_args.kwargs["temperature"] == [0.5] * 32
+    if traced:
+        assert sg._execute_trace.call_args.args[0].full_vocab_short
 
 
 def test_prefill_uses_one_program_and_decode_can_switch(sampler):
