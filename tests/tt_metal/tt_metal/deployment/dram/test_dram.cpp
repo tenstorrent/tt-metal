@@ -417,6 +417,14 @@ static void log_dram_bank_result_table(const DramGalaxySummary& s) {
     log_info(tt::LogTest, "{}", make_separator());
 }
 
+static std::string get_dram_pattern_selection_from_env() {
+    if (const char* patterns = std::getenv("DRAM_TEST_PATTERNS")) {
+        return test_dram_trim_copy(patterns);
+    }
+    const char* fast = std::getenv("DRAM_TEST_FAST");
+    return fast && std::string(fast) == "1" ? "fast" : "all";
+}
+
 static std::vector<uint32_t> get_deployment_patterns_from_env() {
     static const std::vector<uint32_t> all_patterns = {
         DRAM_PATTERN_COUNTER,
@@ -442,8 +450,7 @@ static std::vector<uint32_t> get_deployment_patterns_from_env() {
         DRAM_PATTERN_ADDRESS,
     };
 
-    const char* env = std::getenv("DRAM_TEST_PATTERNS");
-    const std::string value = env ? test_dram_trim_copy(env) : "all";
+    const std::string value = get_dram_pattern_selection_from_env();
     if (value == "all") {
         return all_patterns;
     }
@@ -473,8 +480,6 @@ static std::vector<uint32_t> get_deployment_patterns_from_env() {
 static void log_dram_pattern_mode_once(const std::vector<uint32_t>& patterns) {
     static std::once_flag once;
     std::call_once(once, [&patterns]() {
-        const char* env = std::getenv("DRAM_TEST_PATTERNS");
-
         std::vector<std::string> names;
         names.reserve(patterns.size());
         for (uint32_t pattern_id : patterns) {
@@ -489,7 +494,7 @@ static void log_dram_pattern_mode_once(const std::vector<uint32_t>& patterns) {
             pattern_list += names[i];
         }
 
-        log_info(tt::LogTest, "DRAM patterns={} env DRAM_TEST_PATTERNS={}", pattern_list, env ? env : "all");
+        log_info(tt::LogTest, "DRAM patterns={} selection={}", pattern_list, get_dram_pattern_selection_from_env());
     });
 }
 
