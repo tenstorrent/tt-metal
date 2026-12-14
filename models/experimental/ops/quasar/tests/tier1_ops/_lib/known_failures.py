@@ -444,6 +444,9 @@ XFAIL: dict[str, dict[str, str]] = {
     "ttnn.typecast": {
         "08_1x1x32x8_f32_i-dram_725720": "Quasar typecast rejects UINT32/UINT16 output (typecast_device_op.cpp:129)",
         "09_1x1x1x32_f32_i-dram_b320b9": "Quasar typecast rejects UINT32/UINT16 output (typecast_device_op.cpp:129)",
+        "13_1x16x16_i32_i-l1_eb438b": "Quasar typecast rejects UINT32/UINT16 output (typecast_device_op.cpp:129)",
+        "14_1x32_i32_i-dram_bbcdf3": "Quasar typecast rejects UINT32/UINT16 output (typecast_device_op.cpp:129)",
+        "25_1_i32_i-dram_027705": "Quasar typecast rejects UINT32/UINT16 output (typecast_device_op.cpp:129)",
         "15_1x1x32x8_u16_i-dram_f55890": "DFB 'in' format UInt16 unsupported on Quasar",
         "16_2x32x32_u16_hs-l1_2f9dcd": "DFB 'in' format UInt16 unsupported on Quasar",
         "17_1x1x32x32_u16_i-dram_f5f047": "DFB 'in' format UInt16 unsupported on Quasar",
@@ -539,10 +542,27 @@ SKIP_ON_SIM: dict[str, dict[str, str]] = {
         )
     },
     "ttnn.where": {"05_1x1x1x1_f32_i-dram_9279b4": "simulator abort: check_unpack_formats in_fmt=5 out_fmt=0"},
-    "ttnn.manual_seed": {"01_adb9c9": "simulator abort: tensix_cfg_wr32 reg=80, the PRNG is out of scope"},
+    # Int32 unpacked through SrcA (Quasar has only the to-Dest path for Int32); not yet re-run since the fixes that
+    # made the other Int32 unary / tilize / typecast cases pass.
+    "ttnn.to_layout": {
+        "12_1x32_i32_i-dram_3929eb": "simulator abort: check_unpack_formats in_fmt=8 out_fmt=8 (Int32 through SrcA)"
+    },
+    "ttnn.permute": {
+        "09_1x32_i32_i-dram_5d03eb": "simulator abort: check_unpack_formats in_fmt=8 out_fmt=8 (Int32 through SrcA)"
+    },
+    "ttnn.untilize": {
+        "03_1x1x64x32_i32_i-dram_49ca06": "simulator abort: check_unpack_formats in_fmt=8 out_fmt=8 (Int32 through SrcA)"
+    },
+    "ttnn.manual_seed": {
+        "01_adb9c9": (
+            "simulator abort: tensix_cfg_wr32 reg=80; ttsim does not model the Tensix PRNG by design (runs on silicon)"
+        )
+    },
     "ttnn.fold": {
-        "00_1x3x4x8_bf16_hs-l1_b00bad": "simulator abort: rv64_rocc address generator (funct3=0 reg_index=26) in the "
-        "quasar pad writer_pad_dims_rm_sharded kernel"
+        "00_1x3x4x8_bf16_hs-l1_b00bad": (
+            "simulator abort: rv64_rocc address generator in the transpose writer's iDMA row copy (ttsim does not "
+            "model iDMA); the plain NoC copy is now the default, TT_METAL_IDMA_FOLD selects iDMA; remove once re-run"
+        )
     },
 }
 
@@ -580,26 +600,6 @@ def _flag(name):
     return os.environ.get(name, "").strip().lower() not in ("", "0", "false", "no")
 
 
-# The simulator aborts the process (UnimplementedFunctionality: check_unpack_formats in_fmt=8 out_fmt=8) when a
-# compute kernel unpacks INT32. Seen on unary SFPU (fill, relu), tilize / to_layout, and typecast; untilize and the
-# WH transpose unpack the same way. Matched on the kernel key so every such case is covered, not just the ones seen.
-_SIM_INT32_UNPACK_FAMILIES = ("UnaryDeviceOperation", "Tilize", "Untilize", "Typecast", "TransposeWH")
-
-
-def _input_dtypes(case):
-    specs = list(case.get("args") or []) + list((case.get("kwargs") or {}).values())
-    return {s.get("dtype") for s in specs if isinstance(s, dict) and s.get("k") == "t"}
-
-
-def _sim_int32_unpack(case):
-    if "INT32" not in _input_dtypes(case):
-        return None
-    key = repr(case.get("kernel_key"))
-    if any(family in key for family in _SIM_INT32_UNPACK_FAMILIES):
-        return "simulator abort: check_unpack_formats in_fmt=8 out_fmt=8 (INT32 unpack)"
-    return None
-
-
 _RUN_KNOWN_KINDS = ("hang", "sim", "xfail")
 
 
@@ -629,13 +629,9 @@ def marks_for(case):
     why = _lookup(SKIP_ON_SIM, op, case_id)
     if why and on_sim:
         return [pytest.mark.skip(reason=why)]
-    # an explicit xfail is a recoverable failure seen before any kernel ran: it wins over the generic sim rule
     xfail = None if "xfail" in run else _lookup(XFAIL, op, case_id)
     if xfail is None and "xfail" not in run and _flag("TT_METAL_SLOW_DISPATCH_MODE"):
         xfail = _lookup(XFAIL_SLOW_DISPATCH, op, case_id)
     if xfail:
         return [pytest.mark.xfail(reason=f"Quasar: {xfail}", strict=False)]
-    why = _sim_int32_unpack(case)
-    if why and on_sim:
-        return [pytest.mark.skip(reason=why)]
     return []
