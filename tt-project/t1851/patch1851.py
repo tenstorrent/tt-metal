@@ -15,11 +15,17 @@ import sys
 src, dst = sys.argv[1], sys.argv[2]
 text = open(src).read()
 
-HELPERS = '''
+# The constants go before plan_clips: the module plans its clips at import (`_REFUSED = _arm_refusal()`), long
+# before _render (job 027 of 12-13 ended at collection on a NameError when they stood with the helpers).
+CONSTS = '''
 ARMS1851 = {"xs": None, "xs2": None, "xs3": None, "xs4": None,
             "xq6": "5376:5376:12=6,6,16", "xq4": "5376:5376:12=4,6,20", "xo8": "7168:1344:12=8,8,8"}
 ARM1851 = {"tok": None}
 BLOCKS1851 = {}
+
+'''
+
+HELPERS = '''
 
 
 def _aiclk1851():
@@ -120,6 +126,11 @@ def swap(old, new):
 
 
 once("\ndef _render(pipeline, c, req, image, first, last):\n", HELPERS, after=False)
+once("\ndef plan_clips(plan, label, flash_forwards):\n", CONSTS, after=False)
+# the import-time arm check of task 1700 lets the trial's own tokens through (it refused them: seen in the CPU import
+# check after job 027, before any second job was sent)
+swap('        if c["swap"] and c["swap"] != "block":\n',
+     '        if c["swap"] and c["swap"] != "block" and c["swap"] not in ARMS1851:\n')
 # 1. the noise copy after the clip's end mark
 swap('                req["noise_sha256"] = _save_noise(req["seed"], out, kw, req["kind"])\n',
      '                req["noise_out"], req["noise_sha256"] = (out, dict(kw)), None  # t1851: copied after the clip\n')

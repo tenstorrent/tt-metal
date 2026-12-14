@@ -27,6 +27,9 @@ case $rc in
   0 | 7 | 75) exit $rc ;;
   76) echo "T1851 inner rc 76 (soak live): nothing opened"; exit 75 ;;
   2 | 3 | 4) echo "T1851 inner rc $rc (pre-flight): nothing opened"; exit 75 ;;
-  6) grep -aq 'ROWS FAILED' $Q/jobs/$name.log && { echo "T1851 inner rc 6: the rows check failed after the clips, no device fault"; exit 0; }; exit 6 ;;
+  6) grep -aq 'ROWS FAILED' $Q/jobs/$name.log && { echo "T1851 inner rc 6: the rows check failed after the clips, no device fault"; exit 0; }
+     # job 027: the driver failed at pytest collection (11 s, no device opened) and the broker command still ended 6
+     grep -aqE 'error during collection|collected 0 items' $Q/jobs/$name.log && { echo "T1851 inner rc 6: the driver failed at collection, no device opened"; exit 0; }
+     exit 6 ;;
   *) exit $rc ;;
 esac
