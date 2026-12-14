@@ -59,3 +59,45 @@ Results folder: `/home/smarton/fasth3/data/ref-8step-arms/`.
   dated section to /home/smarton/fasth3/private/fl2v-ref/CELLS-base.md (format: tt-project/t1818/SECTION-cells-base.md,
   tt-project/t1818/apply_section.py) with its fix line; tp-commit; result.json (cells: rule, e6, s7, v11, ep, table).
 - Order o908 (text brightness of Flash): not this task's; nothing changed for it; the hand-off says nothing on it.
+
+## State 21:33 PST 12-13: the arms run on yyz2-d30u08 through its broker (chain1831b)
+
+- yyz2-d35u02: build job t1831-e6-1 (broker job 016) ended with state 6. Last lines: "converting weights to device:
+  534/534 tensors (100%), 141s", "Writing cache to ...", `job1831 run rc 124 after 581 s load 41.49`, "own cache entry
+  ... 21G". First error line: none. Cause from the log: the job's own 581 s limit cut the run during the cache write
+  (about 428 s had passed before the write began: torch load + merge 244 s, convert 141 s). Not a device fault. A new
+  device-weight entry does not fit a 600 s job on that box as pinned (CPUs 0-7,56-63) and loaded: no arm can give a
+  clip there. Leftover there: /mnt/raid/smarton/fasth3-t1831 (21 G cut staging dir, models, tree); ledger #10186 open
+  (undo `ssh yyz2-d35u02 rm -rf /mnt/raid/smarton/fasth3-t1831`).
+- Order o913 (21:10 PST) opened yyz2-d30u08 to this task: the arms moved there. That lane has arm e's device weights
+  (v1.0 at x1.0: e6 and ep load warm), the v1.0 file, tree b5fe2096ada7, build a29b7b89691c, task 1810's inputs.
+  s7 and v11 build their device weights on the first load (arm e's cold load took 363 s there as a direct run).
+- A tt-buddy device broker runs on yyz2-d30u08 since tonight (ledger #10197). So the kit sends each job through it:
+  `sendb1831.sh` (sender) and `jobb1831.sh` (box side): `tt-device-mcp run-bg -w .. -e job.env -t 600 --preemptable`,
+  the broker's device mask passed on, a line every 20 s, exit code and log in `$T/jobs/job-<tag>.{rc,log}`.
+- Lock: taken per job and freed between jobs (the 21:20 PST update). No job was lost to that so far.
+- Ledger for yyz2-d30u08: #10209 (undo `ssh yyz2-d30u08 rm -rf /mnt/raid/smarton/fasth3-d30u08/t1831`; the two new
+  cache entries `transformer_ref_resident_adaln_minimax_h3_ref2v_turbo_8step_v1.0_..._x0.7` and `..._v1.1_..._x1.0`
+  in `$T/cache/dit/minimax-h3` stay unless the lane owner task wants them gone).
+- Chain: `ttp detach chain1831b` started 21:29 PST from run 7176: v1.1 file fetch (CPU lock), then arms e6, s7, v11,
+  ep, two sends at most per arm. Log `tt-project/state/runs/7176/chain1831b.log`, job logs
+  `/home/smarton/fasth3/data/ref-8step-arms/jobs/t1831b-*.log`, broker ids `tt-project/t1831/state-jobs-b.txt`.
+  retry_when: `tt-project/harness/bin/ttp detach --check tt-project/state/runs/7176/chain1831b.rc`.
+- All four arms are in one chain (the stop rule would need a model wake between arms, which costs more than two short
+  jobs); the hand-off names the first arm that passes in the spec's order.
+
+Next step when the chain is over:
+1. `grep -E "END|arm .* middles|job .* over" tt-project/state/runs/7176/chain1831b.log`; a failed job: last 20 lines
+   and first error line of its `jobs/t1831b-<arm>-<n>.log` before any cause.
+2. Read: `tt-project/harness/bin/fasth3-cpu /home/smarton/fasth3/tt-metal/python_env/bin/python
+   tt-project/t1831/read1831.py /home/smarton/fasth3/data/ref-8step-arms/out
+   /home/smarton/fasth3/data/ref-cells-base/out/twolevel-lx/a /home/smarton/fasth3/data/ref-cells-base/out/carry-lx
+   /home/smarton/fasth3/data/ref-cells-base/in-novel e6,s7,v11,ep` (arms with clips only).
+3. Look at `out/read/side-<arm>-s<seed>-{1,2}.jpg` and `full-*.jpg`; write `held.json` and `look.json` beside the
+   script; run the read again; one `ROWS lightx2v 8-step arms: ...` note per arm, one `PATHS` note.
+4. Fill `SECTION-cells-base.md` (@@NOISE@@ @@JOBS@@ @@ANSWER@@ @@TABLE@@ @@READ@@ @@FIX@@), write `FIX-update.txt`,
+   run `apply1831.py`. tp-commit.
+5. Undo and close ledger #10186 (yyz2-d35u02) and #10209 (yyz2-d30u08, after the frames are on blx04).
+An arm whose build job is cut (s7, v11): it is sent once more by the chain only if its job ended with 7; a job that
+ended 6 with a cut cache write means that arm does not fit 600 s jobs: say so, name it the next candidate with the
+cost of its job (one build of about 6-10 min + three clips).

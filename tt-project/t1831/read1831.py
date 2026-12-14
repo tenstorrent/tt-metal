@@ -84,8 +84,8 @@ def main():
     rd = OUT / "read"
     rd.mkdir(parents=True, exist_ok=True)
     res = {"picture_level": round(pic, 3), "arms": {}}
-    md = [LUMA, "", f"start picture level {pic:.1f}; tree ltx-rt b5fe2096ada7 on build 7521c0d87053 (yyz2-d35u02); arms a "
-          "and e are on record (tasks 1810 and 1818, yyz2-d30u08, build a29b7b89691c)", "",
+    md = [LUMA, "", f"start picture level {pic:.1f}; tree ltx-rt b5fe2096ada7 on build a29b7b89691c (yyz2-d30u08), the tree, "
+          "build and box of arms a and e, which are on record (tasks 1810 and 1818)", "",
           "| seed | arm | middle (f60-180) | middle - picture | f8 | f24 | f120 | last | level kept | reference held | "
           "look clean | sharp f24 (of a) | sharp f120 (of a) | soft | noise = arm e's |",
           "|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|"]

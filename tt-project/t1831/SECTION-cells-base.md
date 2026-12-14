@@ -3,12 +3,14 @@
 
 luma lines are read on raw clips; the serving host corrects them for users
 
-Box yyz2-d35u02 through its broker (jobs of at most 600 s, preemptable; host process on CPUs 0-7,56-63), tree ltx-rt
-b5fe2096ada7 on build 7521c0d87053, seeds 42-44, 243 frames at 1344x768, task ref2va on the reference transformer,
-references = the same sheet + the start picture anchored 'first' (level 128.5), the prompt and the start noise of arm
-(a) of task #1810 (noise hashes equal to arm (e)'s on @@NOISE@@ clips), MINIMAX_H3_DYNAMIC_LENGTH=0, raw clips, 8
-forwards. Arms (a), (e) and (w) are on record (tasks #1810 and #1818, box yyz2-d30u08, build a29b7b89691c) and were not
-rendered again; their frames in the look pages are the half-size ones kept on blx04.
+Box yyz2-d30u08 through its broker under the shared box lock (jobs of at most 600 s, preemptable), tree ltx-rt
+b5fe2096ada7 on build a29b7b89691c, the box, tree and build of arms (a), (e) and (w); seeds 42-44, 243 frames at
+1344x768, task ref2va on the reference transformer, references = the same sheet + the start picture anchored 'first'
+(level 128.5), the prompt and the start noise of arm (a) of task #1810 (noise hashes equal to arm (e)'s on @@NOISE@@
+clips), MINIMAX_H3_DYNAMIC_LENGTH=0, raw clips, 8 forwards. Arms (a), (e) and (w) are on record (tasks #1810 and #1818)
+and were not rendered again; their frames in the look pages are the half-size ones kept on blx04. A first try on
+yyz2-d35u02 (build 7521c0d87053) gave no clip: that box had no device weights for the reference transformer, and the
+one build job was cut by its 600 s limit while it wrote them (581 s, no device fault).
 
 - Arm (e6): the ref2v 8-step adapter v1.0 (`minimax_h3_ref2v_turbo_8step_v1.0_768p_bf16.safetensors`, 1,383,677,808
   bytes, sha256 9bac880b1a5d7ac052171cf6cce769f0cceaaa42ffa51de4b8e41143a2bdd2d2) at strength 1.0, video shift 6 /
