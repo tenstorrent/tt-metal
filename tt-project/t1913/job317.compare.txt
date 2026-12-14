@@ -1,0 +1,45 @@
+AB randn60800 after fixed vs own: equal
+AB randn60800 before fixed vs own: proj_ch1:4/2432 max 0.0078125; mean_ch1:96/2432 max 0.0006969869136810303; logs_ch1:96/2432 max 0.00041675567626953125
+OWN randn60800 arm A after against before: equal
+OWN randn60800 arm B after against before: proj_ch1:4/2432 max 0.0078125; mean_ch1:96/2432 max 0.0006969869136810303; logs_ch1:96/2432 max 0.00041675567626953125
+SAVED randn60800 A_before vs task 1892's a_mean and a_logs: equal
+SAVED randn60800 B_before vs task 1892's b_mean and b_logs: equal
+SAVED randn60800 A_after vs task 1892's a_mean and a_logs: equal
+SAVED randn60800 B_after vs task 1892's b_mean and b_logs: mean_ch1:96/2432 max 0.0006969869136810303; logs_ch1:96/2432 max 0.00041675567626953125
+SAVED randn60800 B_after vs task 1892's a_mean and a_logs: equal
+AB randn60801 after fixed vs own: equal
+AB randn60801 before fixed vs own: proj_ch1:3/2464 max 0.0078125; mean_ch1:96/2464 max 0.0006453990936279297; logs_ch1:96/2464 max 0.0007433891296386719
+OWN randn60801 arm A after against before: equal
+OWN randn60801 arm B after against before: proj_ch1:3/2464 max 0.0078125; mean_ch1:96/2464 max 0.0006453990936279297; logs_ch1:96/2464 max 0.0007433891296386719
+SAVED randn60801 A_before vs task 1892's a_mean and a_logs: equal
+SAVED randn60801 B_before vs task 1892's b_mean and b_logs: equal
+SAVED randn60801 A_after vs task 1892's a_mean and a_logs: equal
+SAVED randn60801 B_after vs task 1892's b_mean and b_logs: mean_ch1:96/2464 max 0.0006453990936279297; logs_ch1:96/2464 max 0.0007433891296386719
+SAVED randn60801 B_after vs task 1892's a_mean and a_logs: equal
+AB randn800 after fixed vs own: equal
+AB randn800 before fixed vs own: equal
+OWN randn800 arm A after against before: equal
+OWN randn800 arm B after against before: equal
+SAVED randn800 A_before vs task 1892's a_mean and a_logs: equal
+SAVED randn800 B_before vs task 1892's b_mean and b_logs: equal
+SAVED randn800 A_after vs task 1892's a_mean and a_logs: equal
+SAVED randn800 B_after vs task 1892's b_mean and b_logs: equal
+SAVED randn800 B_after vs task 1892's a_mean and a_logs: equal
+AB voice.wav after fixed vs own: equal
+AB voice.wav before fixed vs own: equal
+OWN voice.wav arm A after against before: equal
+OWN voice.wav arm B after against before: equal
+SAVED voice.wav A_before vs task 1892's a_mean and a_logs: equal
+SAVED voice.wav B_before vs task 1892's b_mean and b_logs: equal
+SAVED voice.wav A_after vs task 1892's a_mean and a_logs: equal
+SAVED voice.wav B_after vs task 1892's b_mean and b_logs: equal
+SAVED voice.wav B_after vs task 1892's a_mean and a_logs: equal
+AB randn60000 after fixed vs own: equal
+AB randn60000 before fixed vs own: equal
+OWN randn60000 arm A after against before: equal
+OWN randn60000 arm B after against before: equal
+SAVED randn60000 A_before vs task 1892's a_mean and a_logs: equal
+SAVED randn60000 B_before vs task 1892's b_mean and b_logs: equal
+SAVED randn60000 A_after vs task 1892's a_mean and a_logs: equal
+SAVED randn60000 B_after vs task 1892's b_mean and b_logs: equal
+SAVED randn60000 B_after vs task 1892's a_mean and a_logs: equal
