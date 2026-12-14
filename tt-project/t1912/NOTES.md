@@ -1,0 +1,24 @@
+# Task 1912: Momo start + end clips on Flash at task 1882's four settings
+
+State at 11:53 PST 12-14 (run 7488).
+
+- Inputs: /tmp/momo-case/{prompt.txt,home.png} copied to /home/smarton/fasth3/data/t1912/in/ (ledger 10600) and to
+  yyz2-d30u08:/mnt/raid/smarton/fasth3-d30u08/t1912/in/ (ledger 10601). sha256 equal on both sides:
+  prompt.txt ec9cec83...a5bdf4 (1233 bytes), home.png a2bb84ae...988c9f (854097 bytes, 1344x768 RGB).
+- Kit: tt-project/t1912/box/ = task 1882's kit (tt-project/t1882/box/) with the folder name t1912, the driver's clip
+  token taking the scene name `momo`, cases1912.json holding the prompt byte for byte, and the two picture paths
+  pointing at t1912/in/home.png (start and end picture). Tree t1847/tree-bd5ff4ccf50e, build a29b7b89691c, the env
+  file tasks/nvsched-bd5ff4ccf50e-a29b7b89691c.env unchanged. Staged at /mnt/raid/smarton/fasth3-d30u08/t1912.
+- Job: tag momo1, broker job 308 on yyz2-d30u08, sent 11:52 PST with send.sh run (quiet on, budget 570 s), detached
+  as `momo1` of run 7488 (log and rc in tt-project/state/runs/7488/momo1.{log,rc}). Label t1912momo-served; plan in
+  tt-project/t1912/plan-momo1.txt (warm f6, s42 6 dense, s42 arm A, warm f4, s42 4 dense, s42 arm B, then seeds 43
+  and 44 of f4, then seeds 43 and 44 of f6).
+- Output on the box: t1912/out/t1912momo-served/t1912momo-served-<token>.mp4, results.jsonl; job files
+  t1912/jobs/momo1{.log,.rc,.clk,.clips,/flash.log}.
+
+Next steps:
+1. When momo1.rc exists: rc 0 = done; 7 or 75 = send again under tag momo2 (the driver skips clips whose mp4
+   exists), with a `TIME momo:` note first.
+2. Fetch into /home/smarton/fasth3/private/flash-sol/momo/ (clips unchanged, sha256 both sides), run
+   tt-project/t1882/secs1882.py on it, write README.md, look at frames 0 / middle / last of each clip.
+3. `ttp note "ROWS momo: ..."`, `ttp obligation receipt o941 ...`, result.json with cells.
