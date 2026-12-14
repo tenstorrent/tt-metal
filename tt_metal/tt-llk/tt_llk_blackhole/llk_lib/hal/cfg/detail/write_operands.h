@@ -40,6 +40,11 @@ public:
     static constexpr std::uint32_t shift = F.shamt(S);  ///< Left shift that positions the field value in the word.
     static constexpr std::uint32_t mask  = F.mask(S);   ///< Destination bits occupied by the field.
 
+    /** @brief Hold an unshifted field value; @ref set constructs the assignment through this. */
+    explicit constexpr FieldAssignment(const std::uint32_t field_value) : value(field_value)
+    {
+    }
+
     std::uint32_t value; ///< Unshifted field value, checked when the write consumes this operand.
 };
 
@@ -98,6 +103,11 @@ public:
     static_assert(addr < detail::StateCfgWordCount, "CFG write destination lies outside its register scope");
     static_assert(words <= detail::StateCfgWordCount - addr, "GPR write crosses the end of its CFG bank");
     static_assert(words <= detail::anchor_word_limit(F, S), "GPR write extends past its anchor field");
+    static_assert(Size != GprTransferSize::Bits128 || (addr & 0x3u) == 0u, "128-bit GPR cfg::write destination must be four-word aligned");
+    static_assert(GprIndex == hal::detail::DynamicGprIndex || GprIndex < hal::detail::GprCount, "WRCFG GPR index must be in [0, 63]");
+    static_assert(
+        GprIndex == hal::detail::DynamicGprIndex || Size != GprTransferSize::Bits128 || (GprIndex & 0x3u) == 0u,
+        "128-bit WRCFG source GPR must be four-word aligned");
 
     hal::Gpr<GprIndex> source; ///< Source GPR identity. Its index and transfer alignment are checked at emission.
 };
@@ -106,6 +116,31 @@ public:
 
 namespace hal::cfg::detail
 {
+
+/**
+ * @brief Operand type that @ref set names: a runtime assignment without Value, a constant one with it.
+ *
+ * @tparam F: Destination field.
+ * @tparam S: Selected section.
+ * @tparam Value: At most one unshifted constant value.
+ */
+template <const Field& F, Sec S, std::uint32_t... Value>
+struct SetResult
+{
+    static_assert(sizeof...(Value) <= 1, "set takes at most one compile-time value");
+};
+
+template <const Field& F, Sec S>
+struct SetResult<F, S>
+{
+    using type = FieldAssignment<F, S>;
+};
+
+template <const Field& F, Sec S, std::uint32_t Value>
+struct SetResult<F, S, Value>
+{
+    using type = ConstantFieldAssignment<F, S, Value>;
+};
 
 // Operand type checks used by write overloads and backend dispatch.
 
@@ -183,26 +218,19 @@ template <typename T>
 inline constexpr bool is_write_operation_v = is_field_assignment_v<T> || is_gpr_write_v<T>;
 
 /**
- * @brief Position a field value and mask it when it could affect a higher field in the same group.
+ * @brief Transfer parameters of a GprWrite type, for emission.
  *
- * Emission clips the complete word to GroupMask. This helper only needs an
- * additional field mask when the group includes bits above this field.
- *
- * @tparam GroupMask: Union of destination bits for the field's group.
- * @tparam Assignment: Runtime or constant field-assignment type, deduced from assignment.
- * @param assignment: Operand carrying the unshifted field value.
- * @return Positioned value, masked to Assignment::mask when the group contains higher bits.
+ * @tparam T: GprWrite specialization.
  */
-template <std::uint32_t GroupMask, typename Assignment>
-inline constexpr std::uint32_t encode(const Assignment& assignment)
+template <typename T>
+struct GprWriteTraits;
+
+template <const Field& F, Sec S, std::uint32_t GprIndex, GprTransferSize Size, WrcfgCompletion Completion>
+struct GprWriteTraits<GprWrite<F, S, GprIndex, Size, Completion>>
 {
-    constexpr std::uint32_t through_field = Assignment::mask | (Assignment::mask - 1u);
-    const std::uint32_t shifted           = assignment.value << Assignment::shift;
-    if constexpr ((GroupMask & ~through_field) != 0u)
-    {
-        return shifted & Assignment::mask;
-    }
-    return shifted;
-}
+    static constexpr std::uint32_t index = GprIndex;                            ///< Source GPR, or hal::detail::DynamicGprIndex.
+    static constexpr bool wide           = Size == GprTransferSize::Bits128;    ///< 128-bit transfer.
+    static constexpr bool wait           = Completion == WrcfgCompletion::Wait; ///< Append the completion NOP.
+};
 
 } // namespace hal::cfg::detail

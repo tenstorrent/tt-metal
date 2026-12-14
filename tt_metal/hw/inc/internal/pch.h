@@ -7,6 +7,8 @@
 
 #pragma once
 
+// CI measurement branch: this comment changes every kernel's PCH so no compile hits the shared kernel cache.
+
 #include <algorithm>
 #include <array>
 #include <atomic>

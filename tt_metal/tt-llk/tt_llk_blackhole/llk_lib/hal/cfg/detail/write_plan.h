@@ -4,10 +4,10 @@
 
 #pragma once
 
-#include <array>
 #include <cstddef>
 #include <cstdint>
 
+#include "ckernel_ops.h"
 #include "register_layout.h"
 #include "write_operands.h"
 
@@ -30,6 +30,7 @@ struct WriteOperandMeta
     bool is_constant;    ///< Whether data contains a compile-time field value.
     std::uint32_t data;  ///< Positioned constant field value, or zero for other operands.
     std::uint32_t shift; ///< Left shift that positions a field value. Zero for GPR transfers.
+    bool gpr_dynamic;    ///< Whether a GPR transfer takes its GPR index at runtime.
 };
 
 /**
@@ -61,7 +62,7 @@ template <const Field& F, Sec S>
 struct WriteOperandMetaOf<FieldAssignment<F, S>> : FieldDestinationCheck<FieldAssignment<F, S>>
 {
     using Operation = FieldAssignment<F, S>;
-    static constexpr WriteOperandMeta value {Operation::scope, Operation::addr, Operation::mask, 1u, false, false, 0u, Operation::shift};
+    static constexpr WriteOperandMeta value {Operation::scope, Operation::addr, Operation::mask, 1u, false, false, 0u, Operation::shift, false};
 };
 
 template <const Field& F, Sec S, std::uint32_t Value>
@@ -70,14 +71,15 @@ struct WriteOperandMetaOf<ConstantFieldAssignment<F, S, Value>> : FieldDestinati
     using Operation = ConstantFieldAssignment<F, S, Value>;
     // The value fits the field, so the shifted value is already confined to the field's mask.
     static constexpr WriteOperandMeta value {
-        Operation::scope, Operation::addr, Operation::mask, 1u, false, true, Operation::value << Operation::shift, Operation::shift};
+        Operation::scope, Operation::addr, Operation::mask, 1u, false, true, Operation::value << Operation::shift, Operation::shift, false};
 };
 
 template <const Field& F, Sec S, std::uint32_t GprIndex, GprTransferSize Size, WrcfgCompletion Completion>
 struct WriteOperandMetaOf<GprWrite<F, S, GprIndex, Size, Completion>>
 {
     using Operation = GprWrite<F, S, GprIndex, Size, Completion>;
-    static constexpr WriteOperandMeta value {Operation::scope, Operation::addr, 0xffffffffu, Operation::words, true, false, 0u, 0u};
+    static constexpr WriteOperandMeta value {
+        Operation::scope, Operation::addr, 0xffffffffu, Operation::words, true, false, 0u, 0u, GprIndex == hal::detail::DynamicGprIndex};
 };
 
 /**
@@ -103,29 +105,27 @@ struct WriteGroup
 /**
  * @brief Map an ordered batch of operands to destination groups and record whether they overlap.
  *
+ * Plain arrays rather than std::array, so indexing a plan instantiates no std::array members.
+ *
  * @tparam Count: Number of input operands and maximum number of output groups.
  */
 template <std::size_t Count>
 struct WritePlan
 {
-    std::array<WriteGroup, Count> groups {};            ///< Field groups and standalone GPR transfers in first-occurrence order.
-    std::array<std::size_t, Count> group_of {};         ///< Group index for each input operand.
-    std::size_t group_count = 0;                        ///< Number of populated entries in groups.
-    std::array<std::size_t, Count> runtime_operands {}; ///< Positions of operands that carry runtime data, in call order.
-    std::size_t runtime_count = 0;                      ///< Number of populated entries in runtime_operands.
-    bool disjoint             = true;                   ///< False if any operands write overlapping bits in the same register space.
-};
-
-/**
- * @brief Track field grouping and occupied bits for one word while constructing a plan.
- *
- * State and thread register spaces have separate slot arrays. GPR transfers
- * occupy bits in every word of their span but do not join field groups.
- */
-struct WriteWordSlot
-{
-    std::size_t group  = 0; ///< Field group index plus one. Zero means no field group has been assigned.
-    std::uint32_t mask = 0; ///< Bits occupied by field assignments or GPR transfers.
+    WriteGroup groups[Count] {};          ///< Field groups and standalone GPR transfers in first-occurrence order.
+    std::size_t group_of[Count] {};       ///< Group index for each input operand.
+    std::size_t group_count   = 0;        ///< Number of populated entries in groups.
+    std::size_t runtime_count = 0;        ///< Number of operands that carry runtime data: runtime fields and GPR transfers.
+    std::size_t field_operands[Count] {}; ///< Positions of runtime field assignments, in call order.
+    std::size_t field_count = 0;          ///< Number of populated entries in field_operands.
+    std::size_t gpr_operands[Count] {};   ///< Positions of GPR transfers with a runtime GPR index, in call order.
+    std::size_t gpr_count = 0;            ///< Number of populated entries in gpr_operands.
+    bool disjoint         = true;         ///< False if any operands write overlapping bits in the same register space.
+    /// Access::TensixCfgUnit encodings of an all-constant plan, in emission order: TTI_SETC16 per thread-CFG group,
+    /// TTI_RMWCIB per touched byte of a state-CFG group, low to high.
+    std::uint32_t immediates[4 * Count] {};
+    std::size_t immediate_count = 0;     ///< Number of populated entries in immediates.
+    bool rmw_state_reset        = false; ///< Whether a state-CFG field group targets STATE_RESET_EN_ADDR32, which RMWCIB cannot write.
 };
 
 /**
@@ -136,73 +136,106 @@ struct WriteWordSlot
  * transfers. Invalid destination spans prevent constant evaluation. Overlapping
  * destinations set WritePlan::disjoint to false for the caller to reject.
  *
- * Construction takes O(Count + StateCfgWordCount + ThreadCfgWordCount) work.
- * When evaluated through @ref write_plan_v, no lookup tables or searches remain
- * in the emitted code.
+ * Each operand is compared with the operands before it: O(Count^2) work, with no
+ * per-word occupancy tables. When evaluated through @ref write_plan_v, no lookup
+ * tables or searches remain in the emitted code.
  *
  * @tparam Count: Number of write operands.
  * @param operands: Metadata in the original call order.
  * @return Destination groups, operand-to-group mapping, and the overlap result.
  */
 template <std::size_t Count>
-inline constexpr WritePlan<Count> build_write_plan(const std::array<WriteOperandMeta, Count>& operands)
+inline constexpr WritePlan<Count> build_write_plan(const WriteOperandMeta (&operands)[Count])
 {
     WritePlan<Count> plan {};
-    std::array<WriteWordSlot, StateCfgWordCount> state {};
-    std::array<WriteWordSlot, ThreadCfgWordCount> thread {};
-
     for (std::size_t i = 0; i < Count; ++i)
     {
-        const auto& operand   = operands[i];
-        const auto word_count = cfg_word_count(operand.scope);
+        const WriteOperandMeta& operand = operands[i];
+        const std::uint32_t word_count  = cfg_word_count(operand.scope);
         if (operand.addr >= word_count || operand.words == 0u || operand.words > word_count - operand.addr)
         {
             __builtin_trap();
         }
 
-        // Occupancy covers the entire call, including fields on opposite sides
-        // of a GPR transfer. A GPR claims every bit of each destination word.
-        for (std::uint32_t k = 0; k < operand.words; ++k)
+        // Fields join the group of the first earlier field on the same word, across GPR transfers.
+        // A GPR transfer claims every bit of each destination word and always starts its own entry.
+        std::size_t group = plan.group_count;
+        for (std::size_t j = 0; j < i; ++j)
         {
-            auto& slot = operand.scope == RegisterScope::Thread ? thread[operand.addr + k] : state[operand.addr + k];
-            if ((slot.mask & operand.mask) != 0u)
+            const WriteOperandMeta& other = operands[j];
+            if (other.scope != operand.scope)
+            {
+                continue;
+            }
+            if (other.addr < operand.addr + operand.words && operand.addr < other.addr + other.words && (other.mask & operand.mask) != 0u)
             {
                 plan.disjoint = false;
             }
-            slot.mask |= operand.mask;
+            if (group == plan.group_count && !operand.is_gpr && !other.is_gpr && other.addr == operand.addr)
+            {
+                group = plan.group_of[j];
+            }
         }
-
-        auto& slot        = operand.scope == RegisterScope::Thread ? thread[operand.addr] : state[operand.addr];
-        std::size_t group = 0;
-        if (operand.is_gpr || slot.group == 0)
+        if (group == plan.group_count)
         {
-            group                     = plan.group_count++;
+            ++plan.group_count;
             plan.groups[group].first  = i;
             plan.groups[group].shift  = operand.shift;
             plan.groups[group].is_gpr = operand.is_gpr;
-            if (!operand.is_gpr)
-            {
-                slot.group = group + 1u;
-            }
-        }
-        else
-        {
-            group = slot.group - 1u;
         }
         plan.group_of[i] = group;
 
-        auto& destination = plan.groups[group];
-        destination.scope = operand.scope;
-        destination.addr  = operand.addr;
+        WriteGroup& destination = plan.groups[group];
+        destination.scope       = operand.scope;
+        destination.addr        = operand.addr;
         destination.mask |= operand.mask;
         destination.data |= operand.data;
         if (!operand.is_constant)
         {
             destination.runtime_mask |= operand.mask;
-            plan.runtime_operands[plan.runtime_count++] = i;
+            ++plan.runtime_count;
+            if (!operand.is_gpr)
+            {
+                plan.field_operands[plan.field_count++] = i;
+            }
+            else if (operand.gpr_dynamic)
+            {
+                plan.gpr_operands[plan.gpr_count++] = i;
+            }
         }
         destination.all_constant &= operand.is_constant;
         ++destination.count;
+    }
+    for (std::size_t g = 0; g < plan.group_count; ++g)
+    {
+        const WriteGroup& group = plan.groups[g];
+        if (group.is_gpr || !group.all_constant)
+        {
+            plan.rmw_state_reset |= !group.is_gpr && group.scope == RegisterScope::State && group.addr == STATE_RESET_EN_ADDR32;
+            continue;
+        }
+        if (group.scope == RegisterScope::Thread)
+        {
+            plan.immediates[plan.immediate_count++] = TT_OP_SETC16(group.addr, group.data & ThreadCfgWordMask);
+            continue;
+        }
+        plan.rmw_state_reset |= group.addr == STATE_RESET_EN_ADDR32;
+        if ((group.mask & 0x000000ffu) != 0u)
+        {
+            plan.immediates[plan.immediate_count++] = TT_OP_RMWCIB0((group.mask >> 0) & 0xffu, (group.data >> 0) & 0xffu, group.addr);
+        }
+        if ((group.mask & 0x0000ff00u) != 0u)
+        {
+            plan.immediates[plan.immediate_count++] = TT_OP_RMWCIB1((group.mask >> 8) & 0xffu, (group.data >> 8) & 0xffu, group.addr);
+        }
+        if ((group.mask & 0x00ff0000u) != 0u)
+        {
+            plan.immediates[plan.immediate_count++] = TT_OP_RMWCIB2((group.mask >> 16) & 0xffu, (group.data >> 16) & 0xffu, group.addr);
+        }
+        if ((group.mask & 0xff000000u) != 0u)
+        {
+            plan.immediates[plan.immediate_count++] = TT_OP_RMWCIB3((group.mask >> 24) & 0xffu, (group.data >> 24) & 0xffu, group.addr);
+        }
     }
     return plan;
 }
@@ -213,6 +246,6 @@ inline constexpr WritePlan<Count> build_write_plan(const std::array<WriteOperand
  * @tparam Operations: Field-assignment and GPR-transfer types in call order.
  */
 template <typename... Operations>
-inline constexpr auto write_plan_v = build_write_plan(std::array<WriteOperandMeta, sizeof...(Operations)> {{WriteOperandMetaOf<Operations>::value...}});
+inline constexpr auto write_plan_v = build_write_plan<sizeof...(Operations)>({WriteOperandMetaOf<Operations>::value...});
 
 } // namespace hal::cfg::detail

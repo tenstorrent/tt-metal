@@ -31,30 +31,23 @@ namespace hal::cfg
  ************************************************************************************************/
 
 /**
- * @brief Construct an assignment of a runtime value to field F in section S.
+ * @brief Construct an assignment to field F in section S: set<F, S>(value) for a runtime value,
+ *        set<F, S, Value>() for a compile-time one.
+ *
+ * An alias of the operand type rather than a function, so an assignment instantiates no function: a constant
+ * assignment is an empty object, and a runtime one is constructed from its value.
+ *
+ * @code
+ * write<Access::TensixCfgUnit>(set<AluFormatSpecReg0::SrcA, Sec::S0>(src_a), set<AluAccCtrl::Fp32_enabled, Sec::S0, 1>());
+ * @endcode
  *
  * @tparam F: Field descriptor selecting the bits to assign.
  * @tparam S: Register section; must be within F.count.
- * @param value: Unshifted field value; must fit the field width.
+ * @tparam Value: Optional unshifted compile-time field value; must fit the field width.
+ *         Without it, the runtime value passed in parentheses must fit the field width.
  */
-template <const Field& F, Sec S>
-inline constexpr FieldAssignment<F, S> set(const std::uint32_t value)
-{
-    return {value};
-}
-
-/**
- * @brief Construct an assignment of a compile-time value to field F in section S.
- *
- * @tparam F: Field descriptor selecting the bits to assign.
- * @tparam S: Register section; must be within F.count.
- * @tparam Value: Unshifted field value; must fit the field width.
- */
-template <const Field& F, Sec S, std::uint32_t Value>
-inline constexpr ConstantFieldAssignment<F, S, Value> set()
-{
-    return {};
-}
+template <const Field& F, Sec S, std::uint32_t... Value>
+using set = typename detail::SetResult<F, S, Value...>::type;
 
 /**
  * @brief Prepare a write from a Tensix GPR to the state-CFG register word identified by Anchor and S.
@@ -205,24 +198,55 @@ inline __attribute__((always_inline)) void write(const std::uint32_t value)
     static_assert(hal::to_underlying(S) < F.count, "section index out of range for this register");
 
     constexpr std::uint32_t cfg_word_addr = F.addr32(S);
+    constexpr std::uint32_t shamt         = F.shamt(S);
+    constexpr std::uint32_t mask          = F.mask(S);
     LLK_ASSERT(value <= detail::max_field_value(F.width), "value exceeds field width");
 
     if constexpr (A == Access::MMIO)
     {
         static_assert(F.scope == RegisterScope::State, "RISC writes target state CFG; use Access::TensixCfgUnit for thread CFG");
-        detail::write_word<A, F.scope, cfg_word_addr, F.shamt(S), F.mask(S)>(value, detail::state_cfg_bank());
+        volatile std::uint32_t* tt_reg_ptr cfg = detail::state_cfg_bank();
+        const std::uint32_t data               = (value << shamt) & mask;
+        if constexpr (mask == 0xffffffffu)
+        {
+            cfg[cfg_word_addr] = data;
+        }
+        else
+        {
+            // Not atomic against the other RISCs sharing the word.
+            const std::uint32_t old_value = cfg[cfg_word_addr];
+            cfg[cfg_word_addr]            = (old_value & ~mask) | data;
+        }
     }
     else // Access::TensixCfgUnit
     {
         if constexpr (F.scope == RegisterScope::Thread)
         {
-            static_assert((F.mask(S) & ~detail::ThreadCfgWordMask) == 0u, "thread CFG field must lie in the low 16 bits of its word");
+            static_assert((mask & ~detail::ThreadCfgWordMask) == 0u, "thread CFG field must lie in the low 16 bits of its word");
             // The value is checked against the field width above, so it reaches SETC16 unmasked, as in production.
-            TT_SETC16(cfg_word_addr, value << F.shamt(S));
+            TT_SETC16(cfg_word_addr, value << shamt);
         }
         else
         {
-            detail::rmw_write_word<cfg_word_addr, F.shamt(S), F.mask(S)>(value);
+            static_assert(
+                cfg_word_addr != STATE_RESET_EN_ADDR32, "RMWCIB writes to the state-reset register are ignored by hardware; use Access::MMIO or from_gpr");
+            // One RMWCIB per byte the field touches, low to high, each byte taken from the unshifted value.
+            if constexpr ((mask & 0x000000ffu) != 0u)
+            {
+                TT_RMWCIB0((mask >> 0) & 0xffu, detail::value_byte(value, 0, shamt), cfg_word_addr);
+            }
+            if constexpr ((mask & 0x0000ff00u) != 0u)
+            {
+                TT_RMWCIB1((mask >> 8) & 0xffu, detail::value_byte(value, 8, shamt), cfg_word_addr);
+            }
+            if constexpr ((mask & 0x00ff0000u) != 0u)
+            {
+                TT_RMWCIB2((mask >> 16) & 0xffu, detail::value_byte(value, 16, shamt), cfg_word_addr);
+            }
+            if constexpr ((mask & 0xff000000u) != 0u)
+            {
+                TT_RMWCIB3((mask >> 24) & 0xffu, detail::value_byte(value, 24, shamt), cfg_word_addr);
+            }
         }
     }
 }
@@ -245,7 +269,9 @@ inline __attribute__((always_inline)) void write(const std::uint32_t section, co
     static_assert(F.scope == RegisterScope::Thread, "SETC16 targets thread CFG only");
     static_assert(F.shamt(Sec::S0) == 0, "prepacked thread CFG anchor must begin at bit zero");
 
-    detail::write_thread_word<F>(section, value);
+    LLK_ASSERT(section < F.count, "section index out of range for this register");
+    LLK_ASSERT(value <= detail::ThreadCfgWordMask, "prepacked thread CFG value exceeds 16 bits");
+    TTI_SETC16(F.addr32(static_cast<Sec>(section)), value);
 }
 
 /**
@@ -268,7 +294,34 @@ inline __attribute__((always_inline)) void write()
     static_assert(hal::to_underlying(S) < F.count, "section index out of range for this register");
     static_assert(Value <= ((std::uint64_t {1} << F.width) - 1u), "value exceeds field width");
 
-    detail::write_word<F.scope, F.addr32(S), F.mask(S), Value << F.shamt(S)>();
+    constexpr std::uint32_t cfg_word_addr = F.addr32(S);
+    constexpr std::uint32_t mask          = F.mask(S);
+    constexpr std::uint32_t data          = Value << F.shamt(S);
+    if constexpr (F.scope == RegisterScope::Thread)
+    {
+        TTI_SETC16(cfg_word_addr, data & detail::ThreadCfgWordMask);
+    }
+    else
+    {
+        static_assert(
+            cfg_word_addr != STATE_RESET_EN_ADDR32, "RMWCIB writes to the state-reset register are ignored by hardware; use Access::MMIO or from_gpr");
+        if constexpr ((mask & 0x000000ffu) != 0u)
+        {
+            TTI_RMWCIB0((mask >> 0) & 0xffu, (data >> 0) & 0xffu, cfg_word_addr);
+        }
+        if constexpr ((mask & 0x0000ff00u) != 0u)
+        {
+            TTI_RMWCIB1((mask >> 8) & 0xffu, (data >> 8) & 0xffu, cfg_word_addr);
+        }
+        if constexpr ((mask & 0x00ff0000u) != 0u)
+        {
+            TTI_RMWCIB2((mask >> 16) & 0xffu, (data >> 16) & 0xffu, cfg_word_addr);
+        }
+        if constexpr ((mask & 0xff000000u) != 0u)
+        {
+            TTI_RMWCIB3((mask >> 24) & 0xffu, (data >> 24) & 0xffu, cfg_word_addr);
+        }
+    }
 }
 
 /**
@@ -328,12 +381,20 @@ inline __attribute__((always_inline)) void write(const First& first, const Rest&
     }
     if constexpr (plan.runtime_count == 0)
     {
-        detail::write_constant_groups<A, plan>(cfg, std::make_index_sequence<plan.group_count> {});
+        static_assert(
+            A != Access::TensixCfgUnit || !plan.rmw_state_reset,
+            "RMWCIB writes to the state-reset register are ignored by hardware; use Access::MMIO or from_gpr");
+        detail::write_constant_groups<A, plan>(cfg, std::make_index_sequence<plan.group_count> {}, std::make_index_sequence<plan.immediate_count> {});
     }
     else
     {
         detail::write_planned_operations<A, plan>(
-            cfg, std::make_index_sequence<plan.runtime_count> {}, std::make_index_sequence<plan.group_count> {}, first, rest...);
+            cfg,
+            std::make_index_sequence<plan.field_count> {},
+            std::make_index_sequence<plan.gpr_count> {},
+            std::make_index_sequence<plan.group_count> {},
+            first,
+            rest...);
     }
 }
 
@@ -361,7 +422,29 @@ template <
     std::uint32_t GprIndex>
 inline __attribute__((always_inline)) void write(const hal::Gpr<GprIndex> source)
 {
-    detail::write_gpr<A>(from_gpr<Anchor, S, Size, Completion>(source));
+    static_assert(A != Access::TensixScalarUnit, "Blackhole does not handle REG2FLOP properly. Use Access::TensixCfgUnit (WRCFG)");
+    static_assert(A == Access::TensixCfgUnit, "GPR-backed cfg::write requires Access::TensixCfgUnit");
+
+    // GprWrite checks the destination, the index range and the 128-bit alignment.
+    constexpr std::uint32_t cfg_word_addr = GprWrite<detail::word_anchor<Anchor>, S, GprIndex, Size, Completion>::addr;
+    constexpr std::uint32_t wr128b        = Size == GprTransferSize::Bits128 ? ckernel::p_cfg::WRCFG_128b : ckernel::p_cfg::WRCFG_32b;
+    if constexpr (GprIndex == hal::detail::DynamicGprIndex)
+    {
+        LLK_ASSERT(source.index < hal::detail::GprCount, "WRCFG GPR index must be in [0, 63]");
+        if constexpr (Size == GprTransferSize::Bits128)
+        {
+            LLK_ASSERT((source.index & 0x3u) == 0u, "128-bit WRCFG source GPR must be four-word aligned");
+        }
+        TT_WRCFG(source.index, wr128b, cfg_word_addr);
+    }
+    else
+    {
+        TTI_WRCFG(GprIndex, wr128b, cfg_word_addr);
+    }
+    if constexpr (Completion == WrcfgCompletion::Wait)
+    {
+        TTI_NOP;
+    }
 }
 
 /**
@@ -384,7 +467,31 @@ template <Access A, const auto& Anchor, Sec S, std::uint32_t Count, std::size_t 
 inline __attribute__((always_inline)) void write(const std::array<std::uint32_t, ArrayCount>& values)
 {
     static_assert(A == Access::MMIO, "array writes require Access::MMIO");
-    detail::write_array_mmio<detail::word_anchor<Anchor>, S, Count>(detail::state_cfg_bank(), values);
+    constexpr const Field& F = detail::word_anchor<Anchor>;
+    static_assert(F.scope == RegisterScope::State, "RISC writes target state CFG");
+    static_assert(hal::to_underlying(S) < F.count, "section index out of range for this register");
+    static_assert(Count <= ArrayCount, "CFG word count exceeds source array");
+
+    constexpr std::uint32_t addr = F.addr32(S);
+    static_assert(addr < detail::StateCfgWordCount, "CFG array write starts outside the state bank");
+    static_assert(Count <= detail::StateCfgWordCount - addr, "CFG array write crosses the end of the state bank");
+    static_assert(Count <= detail::anchor_word_limit(F, S), "CFG array write extends past its anchor field");
+
+    volatile std::uint32_t* tt_reg_ptr cfg = detail::state_cfg_bank();
+    // Up to this many words GCC fully unrolls the copy anyway; doing it here keeps it from being unrolled only after
+    // inlining, where the leftover loop skews the caller's register allocation. Larger copies stay a loop.
+    constexpr std::uint32_t StraightLineWordLimit = 16;
+    if constexpr (Count <= StraightLineWordLimit)
+    {
+        detail::write_words_mmio(cfg + addr, values, std::make_index_sequence<Count> {});
+    }
+    else
+    {
+        for (std::uint32_t i = 0; i < Count; ++i)
+        {
+            cfg[addr + i] = values[i];
+        }
+    }
 }
 
 /*************************************************************************************************
@@ -468,7 +575,19 @@ public:
         static_assert(hal::to_underlying(S) < F.count, "section index out of range for this register");
 
         LLK_ASSERT(value <= detail::max_field_value(F.width), "value exceeds field width");
-        detail::write_word<Access::MMIO, F.scope, F.addr32(S), F.shamt(S), F.mask(S)>(value, words_);
+        constexpr std::uint32_t cfg_word_addr = F.addr32(S);
+        constexpr std::uint32_t mask          = F.mask(S);
+        const std::uint32_t data              = (value << F.shamt(S)) & mask;
+        if constexpr (mask == 0xffffffffu)
+        {
+            words_[cfg_word_addr] = data;
+        }
+        else
+        {
+            // Not atomic against the other RISCs sharing the word.
+            const std::uint32_t old_value = words_[cfg_word_addr];
+            words_[cfg_word_addr]         = (old_value & ~mask) | data;
+        }
     }
 
     /**
