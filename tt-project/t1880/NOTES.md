@@ -65,3 +65,30 @@ State at 03:51 PST 12-14 (run 7332, started 03:26 PST, hand off by about 04:56 P
    `sol-masks-t1880/`.
 4. tp-commit, `tp-commit --check`, result.json (no_push; cells artifact-answers, fixtures-list, route-hits,
    masks-D-P-S, note-to-ltx-rt-mac) by 04:56 PST.
+
+## State at 04:02 PST (5th compaction)
+- `FIRST flash sol masks:` note posted about 03:58 PST (rc 0), from `/home/smarton/fasth3/data/t1880/rows-first.json`
+  (30 blocks, 21 video): tau 1.25: threshold hits 14.20 % (NVIDIA's formulas) / 14.19 % (ours), same choice on
+  99.95 % of the pairs the threshold alone decides (12 of 23,520 differ, all from NVIDIA's bf16 key centroids;
+  with fp32 centroids its formulas equal ours on every pair). Final masks differ only in the policy part. These
+  are first numbers: the final run on the full sample replaces them.
+- Route binding (from code and files, for the update of 03:53 PST): first + last + voice runs as task `ref2va`
+  on partition `ref2va_bf16` (`pipeline_minimax_h3_flash.py:33-34, :76` at bd5ff4ccf50e; task 1870's packet
+  README:20-24), not fl2va. `ref2va_bf16/config.json` drops original block 9: 49 kept, NVIDIA's dense blocks
+  0, 1, 48, 49 are kept ids 0, 1, 47, 48. `fl2va_bf16/config.json` drops 6, 21, 22: 47 kept, kept ids 0, 1, 45, 46.
+  Sink: ours is the prefix only (text + condition + audio rows, `pipeline_minimax_h3.py:4525-4560`); NVIDIA's
+  ref2va preset is text_audio (`HF/config.py:62`), its t2v / fl2va preset is the prefix (`HF/config.py:58`).
+- `compose1880.py <rows json>` prints the rows table (tau 1.25 and 1.0) and the D / P / S call counts for both
+  partitions at 6 forwards (2 dense) and 4 forwards (1-2 dense). Tried on rows-first.json.
+- Copy: 63 blocks at 04:01 PST, ends about 04:08 PST (`in/DONE`), deadline 04:19:01 PST.
+
+## Next step (from 04:02 PST)
+1. When `in/DONE` exists: `tt-project/harness/bin/fasth3-cpu /home/smarton/fasth3/tt-metal/python_env/bin/python -I
+   /home/smarton/fasth3/tt-metal/tt-project/t1880/route_cmp1880.py /home/smarton/fasth3/data/t1880/in 4 >
+   tt-project/t1880/rows1880.json`; then `python -I tt-project/t1880/compose1880.py tt-project/t1880/rows1880.json >
+   tt-project/t1880/rows1880.md`.
+2. `ttp note "ROWS flash sol masks: ..."` by 04:30 PST; `ttp note --reply 17fd7deb65573a14` and
+   `--reply 3a260fb0897d9222` with the rows (<= 1000 chars each, rc printed).
+3. New section in `/home/smarton/fasth3/private/flash-handover/SOL-RECIPE-COMPARE.md`; snapshot + sha256 in
+   `sol-masks-t1880/`.
+4. tp-commit, `tp-commit --check`, result.json (no_push) by 04:56 PST.
