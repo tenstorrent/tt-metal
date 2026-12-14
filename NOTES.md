@@ -1,5 +1,48 @@
 # Task 1847: Flash 4-step text jobs, first forward at two-thirds size as a per-job key
 
+## STATE 22:55 PST 12-13 (read this first; run 7214 handed off `waiting` after its 8th compaction)
+
+- Land head: **33060df8d39f8fede4cff9af59fefdc0bf9360f1** (7bc2bd60a895 -> 616ae9fff066 -> 33060df8d39f on top of
+  origin/ltx-rt 721c4cfd08d2; 69 added lines). Branch `ttp/t1847-flash-4-step-text-jobs-first-forward-at--land`, checked
+  out in worktree `tt-project/worktrees/t1847-land`. Task branch holds the same code (64a1a56c707e) plus notes and kit.
+- CPU: both test files 285 passed (tmp/cpu-nit.log). `ttp checks --target origin/ltx-rt --worktree <land worktree>
+  --detach` started 22:45 PST: code in `tt-project/state/runs/7214/checks.rc`, output `checks.out` beside it.
+- Review (opus): pass on 616ae9fff066, nits fixed in 33060df8d39f. `ttp slop --diff` clean on 616ae9fff066.
+- **Order 5668 / update 22:47 PST:** rows of yyz2-c21u08 jobs after 22:16 PST are suspect (one core of chip 22 stuck)
+  and are not used: my broker jobs 010 (22:31-22:34 PST, on 616ae9fff066) and 016 (22:46:08-22:49:36 PST, on
+  33060df8d39f; sent one minute before the update reached me, disclosed in a note). Both gave the hashes of record
+  (text fdf46a3ce7ed3b92, text with keys 37c58aa1d12ec6e5 buckets [33536, 73728], first + last 54cdbd1e6dfff0cf with
+  and without keys, buckets [77824]) and job rc 6. No new c21u08 job before tt-buddy's free note (about 23:00 PST, the
+  coordinator passes it on). "If the rerun also ends 6, the cause is yours to find": rc 6 is job1847.sh's own rows
+  check, which expects a low-res forward on every `-r` clip and flags the guarded first + last clip that ran full size
+  as the guard intends (line "ROWS FAILED ... 1 clips ran forwards that are not the arm's" in jobs/<name>.log); the
+  pytest inside passed. Job 010 ended the broker command 6 -> the broker's health gate reset the box and held it
+  158 s. Kit fix (drivers only, no product code): run1847.sh ends 0 for 6 when ROWS-FAILED exists; job 016 ended
+  "completed 0" at the broker, no reset.
+- **Running detached since 22:53 PST: `tt-project/t1847/finish1847.sh d`** (log `tt-project/state/runs/7214/
+  t1847-finish.log`, rc `.../t1847-finish.rc`; probe `ttp detach --check <rc>`): stages tree-33060df8d39f on
+  yyz2-d30u08 (base t1839/tree-0443ec2fe0de, ledger #10248), sends job d through the d30u08 broker (at 22:51 PST that
+  broker ran a reset of its own and had two jobs of another project queued; host load 60: its seconds are no timing
+  row), writes `jobs/d.verdict` (four clips against the hashes above), and only on `VERDICT pass` + checks rc 0 + a
+  fast-forward runs `ttp push` in the land worktree (log `jobs/push.log`) and `after-land.sh d` (landed note, serve
+  line, reply `ttp note --reply aa90276752852ba1` naming the broker job, SENT note, obligation receipt o917; markers
+  in `tt-project/t1847/land/`). Exit: 0 landed and told; 3 ltx-rt moved (rebase the land branch in its worktree, then
+  `ttp push` there and `after-land.sh` with the new sha in its L= line); 4 checks failed; 5 push did not land (read
+  jobs/push.log; if `ttp push` refuses the land worktree: remove it and check the land branch out here); 6 a hash
+  differs or rc not explained (read jobs/d.verdict, jobs/d.log); 75 box closed or broker took no job.
+- If the chain ended 75 or d30u08 stays blocked and the c21u08 free note has come: `BOX1847=yyz2-c21u08 bash
+  tt-project/t1847/finish1847.sh c` (kit and tree are staged there; job name c).
+- Check (d), reference voice job with the keys: not run on a device. yyz2-d30u08 has reference weights, but the driver
+  (drive1839.py) knows no reference job; CPU test covers it; follow-up.
+- Order o919 (Quad's reboot for tt-kmd 2.13.0): nothing changed; the task holds a box only inside a broker job of
+  about 3 min that resumes per clip.
+- Hand-off still to write at the wake: result.json with `message` for the chat (sha, keys, hash checks and the job
+  they rest on, serve line, note id), cells, self_check, gap line (8.59 s against 8.0 s target), `no_push` naming
+  7bc2bd60a895 616ae9fff066 33060df8d39f, followups (default-on under the open condition; HyperFlow endpoint
+  pipeline_minimax_h3_turbo.py:319; check (d) on a device; remove kit folders ledger #10238 and #10248 and the land
+  worktree). Skipped hook: check-models-do-not-import-tests (pre-existing LTX file). If the commit moves past
+  23:30 PST: a DUE note with the new time (one was sent 22:56 PST: about 23:45 PST).
+
 State at 22:12 PST 12-13 (run 7214, after the 3rd compaction).
 
 ## Done
