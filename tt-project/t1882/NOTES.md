@@ -95,3 +95,44 @@ Write RULE.txt under /home/smarton/fasth3/private/flash-sol/nvidia-schedule/ bef
   (B: lift4=True, flags [True, True, False, False]; C: count_lowres=1); `pre-job:` lines in
   `/var/log/tt-device-broker/2026-12-14_*_<id>.log` on the box; FIRST note; crf 23 encodes and the reads (RULE.txt
   names every tool); ROWS notes per arm, each also `ttp note --reply e507442db34a726d`; result.json.
+
+## State at 04:43 PST 12-14 (run 7337, handed off waiting on the reads runner)
+
+Done:
+- All five device jobs on yyz2-d30u08, rc 0: atext broker job 158, btext 160, ctext 162, bfl 164, afl 165. Clock at
+  start 32x800 on all; no `pre-job:` line in the broker's records; host load 9-18 (rows not clean). Chain ended 04:26 PST.
+- Clips fetched (fetch ended 04:35 PST, 48 clips) to /home/smarton/fasth3/data/flash-sol/nvidia-schedule/; every local
+  clip sha256 matches box-sha256.txt (IDENTITY.tsv, 35 rows at 04:36 PST: re-run compose for all 48).
+- Seconds (mean of 3 seeds): A text 10.96 (twin 13.90), B text 8.31 (twin 9.82), C text 7.12 (twin with the same
+  two-thirds first forward 8.63). Sparse forward 1.31 s, dense 2.04 s, low-res 0.65 s. First + last seconds are in
+  TABLE.md section (a) (secs1882.json has all five labels).
+- Flicker read: A text and B text (reads/<label>/flick.txt). A text: 1.77-2.05x of 6-step dense, 1.12-1.47x of
+  4-step dense (still in both). B text: 2.26-3.53x of 6-step dense, 1.96-2.41x of 4-step dense; above Console on
+  every seed and both measures.
+- Notes sent: DUE; FIRST (seconds, about 04:23 PST); `FIRST flash nvidia sched flicker:` (04:41 PST);
+  `ROWS flash nvidia sched: A-text` (04:41 PST) and its copy to ltx-rt-mac, note id 6ee966c6fcbe0cb2.
+  Texts as sent: tt-project/t1882/sent/.
+- Obligation o930: progress sent 04:04 and 04:23 PST; no receipt yet.
+
+Running detached: reads1882 (pid 3795381; log tt-project/state/runs/7337/reads1882.log, rc reads1882.rc): flick1882.sh
+then look1882.sh per label, in the order at, bt, ct, bf, af; about 10 min a label; expected end about 05:15 PST.
+
+Exact next step (the wake):
+1. `tail -n 12 tt-project/state/runs/7337/reads1882.log`: every label must show flick rc 0 and look rc 0. A label
+   with another rc: read the last lines of its reads/<label>/*.err, fix flick1882.sh / look1882.sh (first + last
+   windows and C's own-twin path were untested) and run that script for the label through fasth3-cpu.
+2. `python3 -I tt-project/t1882/compose1882.py` writes P/TABLE.md, P/MESSAGE.md, P/IDENTITY.tsv, P/notes/<cell>.txt
+   (P = /home/smarton/fasth3/private/flash-sol/nvidia-schedule). Read TABLE.md sections (a)-(c) narrowly.
+3. Look at one sheet, one crops picture and one pair per first + last arm (P/sheets, P/crops, P/pairs) before the
+   verdict words go out: where the rule says "swim one would see: check the pair", the pair decides.
+4. Send one `ROWS flash nvidia sched: <cell>` note for B-text, C-text, B-fl, A-fl with `ttp note` and the same text
+   with `ttp note --reply e507442db34a726d` (at most 1000 characters, time from `TZ=America/Los_Angeles date`, ending
+   `[Authored by AI]`, print the exit code). Write them by hand in the form of sent/rows-A-text.txt: compose's
+   notes/<cell>.txt drop the tree, the blocks and tau when they shorten. Each names the box, the broker job, tree
+   bd5ff4ccf50e with the clause on tip cfce12888e58, the keys, the blocks check, seconds, clean: no, both flicker
+   scales, Console yes / no, background.
+5. `ttp obligation progress o930` then, once TABLE.md is checked, `ttp obligation receipt o930 "<paths, note ids>"`.
+6. result.json: status done; `message` from MESSAGE.md (check its figures against TABLE.md); cells A-text, B-text,
+   C-text, B-fl, A-fl, reads, clips-kept, note-to-ltx-rt-mac; no_push; say VBench was not run (first pass PSNR / PCC
+   and the pair look only), what changed for order o931, why yyz2-c21u08 was not used (see above), and the
+   follow-up list. `tt-project/harness/bin/tp-commit --check` must list none of ours.
