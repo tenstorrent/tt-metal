@@ -6,11 +6,11 @@ no programs. Block ids are drawn like the indexer's top-k: distinct per row, the
 
 import pytest
 import torch
-from m4ref import M4Config
 
 import ttnn
 from models.common.utility_functions import is_blackhole
 from models.demos.deepseek_v3_d_p.tests.fabric_profiles import torus_y_device_params
+from models.demos.minimax_m4.reference.golden import load_config
 from models.demos.minimax_m4.tt.expand import expand_blocks, row_positions, token_offsets
 
 SENT = 0xFFFFFFFF
@@ -51,7 +51,7 @@ def _draw_ids(pos, k, block, gen):
 @pytest.mark.skipif(not is_blackhole(), reason="Blackhole only")
 @pytest.mark.timeout(1800)
 def test_m4_device_expand(mesh_device, device_params, chunk):
-    cfg = M4Config.load()
+    cfg = load_config()
     sp = mesh_device.shape[0]
     cl, k, b = chunk // sp, cfg.topk_blocks, cfg.block
     gen = torch.Generator().manual_seed(5)
@@ -116,7 +116,7 @@ def test_m4_device_mask(mesh_device, device_params, chunk, slabs):
     for every chunk index of a `slabs`-slab bucket (incl. chunk 0, where rows see < 128 blocks)."""
     from models.demos.minimax_m4.tt.expand import apply_block_mask, block_row_consts, row_blocks
 
-    cfg = M4Config.load()
+    cfg = load_config()
     sp = mesh_device.shape[0]
     cl, k, b = chunk // sp, cfg.topk_blocks, cfg.block
     nb = slabs * chunk // b

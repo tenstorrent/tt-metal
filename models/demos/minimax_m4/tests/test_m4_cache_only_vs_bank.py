@@ -16,12 +16,13 @@ import os
 import pytest
 import torch
 from loguru import logger
-from m4ref import M4Config
 
 import ttnn
 from models.common.utility_functions import is_blackhole
 from models.demos.deepseek_v3_d_p.reference.deepseek_v3_config import DeepSeekV3Config
 from models.demos.deepseek_v3_d_p.tests.fabric_profiles import moe_fabric_payload, torus_y_device_params
+from models.demos.minimax_m4.reference.golden import load_config
+from models.demos.minimax_m4.reference.weights_source import SYNTHETIC
 from models.demos.minimax_m4.tt.expert_bank import BankedSyntheticM4Weights, wcache_layer_complete
 from models.demos.minimax_m4.tt.layer import M4PrefillLayer
 
@@ -78,6 +79,23 @@ def _same(a: ttnn.Tensor, b: ttnn.Tensor) -> bool:
     return True
 
 
+ADDRESS_TABLE_SUFFIX = "weight_address_table"
+
+
+def compare_ffn_tensors(ta: dict, tb: dict, same) -> tuple[list, list]:
+    """(address-table keys, differing keys) of two FFNs' device tensors. Host-only; unit-tested on CPU.
+
+    weight_address_table holds each expert buffer's DRAM base address (routed_expert_weight_address_table): A and B
+    are two live copies, so their tables must differ and are excluded. Byte-identical outputs cover it functionally.
+    Verified on silicon 2026-12-13 (reports/07 section 6): 155/156 identical, the 156th the address table.
+    """
+    assert ta.keys() == tb.keys(), "tensor sets differ"
+    addr = [k for k in ta if k.endswith(ADDRESS_TABLE_SUFFIX)]
+    assert addr, "expected the routed-expert weight address table"
+    bad = [k for k in ta if k not in addr and not same(ta[k], tb[k])]
+    return addr, bad
+
+
 @pytest.mark.parametrize(
     "mesh_device, device_params",
     [
@@ -92,10 +110,12 @@ def _same(a: ttnn.Tensor, b: ttnn.Tensor) -> bool:
 )
 @pytest.mark.skipif(not is_blackhole(), reason="Blackhole only")
 @pytest.mark.timeout(5400)
-def test_m4_cache_only_vs_bank(mesh_device, device_params):
+def test_m4_cache_only_vs_bank(mesh_device, device_params, m4_weights_mode):
+    if m4_weights_mode != SYNTHETIC:
+        pytest.skip("synthetic-only: the expert bank / N=0 wcache path does not exist for real weights")
     assert os.getenv("M4_SYNTHETIC_DISTINCT_EXPERTS", "0") == "0", "verifies the N=0 wcache"
     assert wcache_layer_complete(f"{WCACHE}/layer{LAYER}"), f"{WCACHE}/layer{LAYER} has no .complete marker"
-    cfg = M4Config.load()
+    cfg = load_config()
     assert cfg.is_moe(LAYER)
     sp = mesh_device.shape[0]
     total = 4096
@@ -137,11 +157,7 @@ def test_m4_cache_only_vs_bank(mesh_device, device_params):
     assert (
         ta.keys() == tb.keys()
     ), f"tensor sets differ: only A {sorted(set(ta) - set(tb))[:5]} only B {sorted(set(tb) - set(ta))[:5]}"
-    # weight_address_table holds each expert buffer's DRAM base address (routed_expert_weight_address_table): A and B
-    # are two live copies, so their tables must differ. Byte-identical outputs below cover it functionally.
-    addr = [k for k in ta if k.endswith("weight_address_table")]
-    assert addr, "expected the routed-expert weight address table"
-    bad = [k for k in ta if k not in addr and not _same(ta[k], tb[k])]
+    addr, bad = compare_ffn_tensors(ta, tb, _same)
     logger.info(f"[verify] {len(ta) - len(bad)}/{len(ta)} device tensors identical; differing: {bad[:8]}")
 
     g = torch.Generator().manual_seed(87)

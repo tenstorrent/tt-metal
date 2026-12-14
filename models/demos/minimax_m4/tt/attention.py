@@ -29,8 +29,8 @@ import math
 import torch
 
 import ttnn
-from m4ref import M4Config, SyntheticM4Weights
-from m4ref.model import rope_cos_sin
+from models.demos.minimax_m4.reference.m4ref import M4Config, SyntheticM4Weights
+from models.demos.minimax_m4.reference.m4ref.model import rope_cos_sin
 
 from .weights import index_perm, latent_perm
 
@@ -74,8 +74,14 @@ class M4PrefillAttention:
         rep = ttnn.ReplicateTensorToMesh(mesh_device)
 
         def up(t, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT):
-            return ttnn.from_torch(t.contiguous(), device=mesh_device, dtype=dtype, layout=layout, mesh_mapper=rep,
-                                   memory_config=ttnn.DRAM_MEMORY_CONFIG)
+            return ttnn.from_torch(
+                t.contiguous(),
+                device=mesh_device,
+                dtype=dtype,
+                layout=layout,
+                mesh_mapper=rep,
+                memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            )
 
         aw = weights.attention(layer)
         perm = latent_perm(c.head_dim, c.rotary_dim)
@@ -105,9 +111,14 @@ class M4PrefillAttention:
     def _shard_rows(self, t: torch.Tensor, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT):
         """[sp, ...] host tensor -> one slice per SP device."""
         dims = (0, None) if self.sp_axis == 0 else (None, 0)
-        return ttnn.from_torch(t.contiguous(), device=self.mesh, dtype=dtype, layout=layout,
-                               mesh_mapper=ttnn.ShardTensor2dMesh(self.mesh, self.mesh.shape, dims=dims),
-                               memory_config=ttnn.DRAM_MEMORY_CONFIG)
+        return ttnn.from_torch(
+            t.contiguous(),
+            device=self.mesh,
+            dtype=dtype,
+            layout=layout,
+            mesh_mapper=ttnn.ShardTensor2dMesh(self.mesh, self.mesh.shape, dims=dims),
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        )
 
     def _rope(self, x, cos, sin, rot_mat, rot: int):
         """YaRN on the trailing `rot` columns (adjacent pairs): x*cos + (x@R)*sin."""
@@ -133,9 +144,12 @@ class M4PrefillAttention:
         acos, asin = rope_cos_sin(c, c.idx_rotary_dim, pos[:: c.pool_ratio])  # group anchors = first position
         ga = lambda a: rope_rows(a).reshape(sp, 1, t // c.pool_ratio, -1)  # noqa: E731
         return {
-            "cos": self._shard_rows(cs(cos)), "sin": self._shard_rows(cs(sin)),
-            "icos": self._shard_rows(cs(icos)), "isin": self._shard_rows(cs(isin)),
-            "acos": self._shard_rows(ga(acos)), "asin": self._shard_rows(ga(asin)),
+            "cos": self._shard_rows(cs(cos)),
+            "sin": self._shard_rows(cs(sin)),
+            "icos": self._shard_rows(cs(icos)),
+            "isin": self._shard_rows(cs(isin)),
+            "acos": self._shard_rows(ga(acos)),
+            "asin": self._shard_rows(ga(asin)),
         }
 
     def score_mask(self, total_tokens: int):
@@ -162,7 +176,9 @@ class M4PrefillAttention:
         c = self.cfg
         t = x.shape[2]
         raw = ttnn.linear(x, self.wk_idx, dtype=ttnn.float32)  # [1,1,t,128]
-        g4 = ttnn.reshape(ttnn.to_layout(raw, ttnn.ROW_MAJOR_LAYOUT), (1, 1, t // c.pool_ratio, c.pool_ratio * c.idx_dim))
+        g4 = ttnn.reshape(
+            ttnn.to_layout(raw, ttnn.ROW_MAJOR_LAYOUT), (1, 1, t // c.pool_ratio, c.pool_ratio * c.idx_dim)
+        )
         g4 = ttnn.to_layout(g4, ttnn.TILE_LAYOUT)
         d, gr = c.idx_dim, t // c.pool_ratio
         # Learned-query softmax over the 4 keys of each group, as width-1 columns (no width-4 tile padding).
@@ -223,8 +239,15 @@ class M4PrefillAttention:
     def expand_tokens(self, block_ids, total_tokens: int):
         """BRINGUP (host): block ids -> token ids, future tokens -> sentinel, sentinels to the tail."""
         c, sp = self.cfg, self.sp
-        ids = ttnn.to_torch(block_ids, mesh_composer=ttnn.ConcatMesh2dToTensor(self.mesh, self.mesh.shape,
-                            dims=(0, 1) if self.sp_axis == 0 else (1, 0))).to(torch.int64) & 0xFFFFFFFF
+        ids = (
+            ttnn.to_torch(
+                block_ids,
+                mesh_composer=ttnn.ConcatMesh2dToTensor(
+                    self.mesh, self.mesh.shape, dims=(0, 1) if self.sp_axis == 0 else (1, 0)
+                ),
+            ).to(torch.int64)
+            & 0xFFFFFFFF
+        )
         ids = ids.reshape(total_tokens, c.topk_blocks)
         valid = ids != SENTINEL
         tok = ids[..., None] * c.block + torch.arange(c.block)
@@ -234,8 +257,9 @@ class M4PrefillAttention:
         tok = tok.sort(dim=-1).values  # sentinel (max uint32) sorts last
         host_ids = ids.reshape(total_tokens, -1)
         # int64 0xFFFFFFFF -> int32 wraps to the same bits; ttnn reads them as uint32 (as test_sparse_sdpa does).
-        dev = self._shard_rows(tok.reshape(sp, 1, total_tokens // sp, -1).to(torch.int32),
-                               dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT)
+        dev = self._shard_rows(
+            tok.reshape(sp, 1, total_tokens // sp, -1).to(torch.int32), dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT
+        )
         return dev, host_ids
 
     # ------------------------------------------------------------------ forward
@@ -273,5 +297,11 @@ class M4PrefillAttention:
         out = ttnn.to_layout(out, ttnn.TILE_LAYOUT)
         out = ttnn.reshape(ttnn.permute(out, (0, 2, 1, 3)), (1, 1, t, c.n_heads * c.v_head_dim))
         pre_ffn = ttnn.add(ttnn.linear(out, self.wo, dtype=ttnn.bfloat16), x)
-        return {"pre_ffn": pre_ffn, "latent": kv_all, "keys": keys, "raw_keys": raw,
-                "block_ids": host_block_ids, "block_scores": block_scores}
+        return {
+            "pre_ffn": pre_ffn,
+            "latent": kv_all,
+            "keys": keys,
+            "raw_keys": raw,
+            "block_ids": host_block_ids,
+            "block_scores": block_scores,
+        }

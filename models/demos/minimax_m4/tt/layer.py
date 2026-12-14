@@ -7,13 +7,12 @@ from __future__ import annotations
 import os
 from contextlib import contextmanager
 
-from m4ref import M4Config, SyntheticM4Weights
-
 import ttnn
 from models.demos.minimax_m3.config import MeshConfig
 from models.demos.minimax_m3.tt.ccl import CCLManager
 from models.demos.minimax_m3.tt.dense_mlp import DenseMLP
 from models.demos.minimax_m3.tt.mlp import MLP
+from models.demos.minimax_m4.reference.m4ref import M4Config, SyntheticM4Weights
 
 from .attention import M4PrefillAttention
 from .weights import dense_state_dict, m3_hf_config, moe_state_dict

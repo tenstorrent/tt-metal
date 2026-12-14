@@ -35,21 +35,20 @@ def golden_dir(trace_dir, seed: int, quant: str) -> Path:
     return Path(trace_dir) / (GOLDEN_FMT.format(seed=seed, quant=quant) + (f"_d{n}" if n else ""))
 
 
-def generate(trace_dir: str, num_layers: int, n_tokens: int, seed: int, quant: str) -> Path:
-    from m4ref import M4Config, M4Reference
-
-    from models.demos.minimax_m4.tt.expert_bank import BankedSyntheticM4Weights
+def generate(trace_dir: str, num_layers: int, n_tokens: int, seed: int, quant: str, cfg=None, bank_root=None) -> Path:
+    """Golden KV caches for the first num_layers layers, through the reference and weights seams (reference/)."""
+    from models.demos.minimax_m4.reference import golden
+    from models.demos.minimax_m4.reference.weights_source import load_config, load_weights
     from models.demos.minimax_m4.tt.weights import index_perm, latent_perm
 
     meta = json.loads((Path(trace_dir) / "metadata.json").read_text())
     tokens = torch.tensor(meta["token_ids"][:n_tokens], dtype=torch.long)
     assert len(tokens) == n_tokens, f"trace has {len(tokens)} tokens < {n_tokens}"
-    cfg = M4Config.load()
-    w = BankedSyntheticM4Weights(
-        cfg, seed=seed, layers=list(range(num_layers)), quant=None if quant == "none" else quant
+    cfg = cfg or load_config()
+    w = load_weights(
+        cfg, layers=list(range(num_layers)), expert_quant=None if quant == "none" else quant, seed=seed, root=bank_root
     )
-    m = M4Reference(cfg, w)
-    _, outs = m.forward_layers(m.embed(tokens), range(num_layers))
+    _, outs = golden.forward_layers(cfg, w, golden.embed(cfg, w, tokens), range(num_layers))
     lp, ip = latent_perm(cfg.head_dim, cfg.rotary_dim), index_perm(cfg.idx_dim, cfg.idx_rotary_dim)
     out = golden_dir(trace_dir, seed, quant)
     out.mkdir(exist_ok=True)

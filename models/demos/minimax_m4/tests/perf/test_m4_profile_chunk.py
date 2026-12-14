@@ -38,15 +38,14 @@ import time
 import pytest
 import torch
 from loguru import logger
-from m4ref import M4Config
 
 import ttnn
 from models.common.utility_functions import is_blackhole
 from models.demos.deepseek_v3_d_p.reference.deepseek_v3_config import DeepSeekV3Config
 from models.demos.deepseek_v3_d_p.tests.fabric_profiles import moe_fabric_payload, torus_y_device_params
+from models.demos.minimax_m4.reference.weights_source import load_config, load_weights
 from models.demos.minimax_m4.tt import profiling
 from models.demos.minimax_m4.tt.chunked import prefix_buckets, prefix_slabs
-from models.demos.minimax_m4.tt.expert_bank import BankedSyntheticM4Weights
 from models.demos.minimax_m4.tt.runtime import M4RuntimeConfig, TtM4PrefillRuntime, allocate_runtime_caches
 
 
@@ -80,6 +79,7 @@ def _env_int(name, default):
     ],
     indirect=True,
 )
+@pytest.mark.m4_probe
 @pytest.mark.skipif(not is_blackhole(), reason="Blackhole only")
 @pytest.mark.timeout(7200)
 def test_m4_profile_chunk(mesh_device, device_params):
@@ -102,13 +102,8 @@ def test_m4_profile_chunk(mesh_device, device_params):
         f"max_seq {max_seq} buckets {prefix_buckets(total)}"
     )
 
-    cfg = M4Config.load()
-    w = BankedSyntheticM4Weights(
-        cfg,
-        seed=int(os.getenv("M4_SEED", "51")),
-        layers=list(range(nl)),
-        **({"root": os.environ["M4_EXPERT_BANK_ROOT"]} if os.getenv("M4_EXPERT_BANK_ROOT") else {}),
-    )
+    cfg = load_config()
+    w = load_weights(cfg, layers=list(range(nl)))  # synthetic: bank under M4_EXPERT_BANK_ROOT, seed M4_SEED
     rc = M4RuntimeConfig(
         num_layers=nl,
         first_layer_idx=0,

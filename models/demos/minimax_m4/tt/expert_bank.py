@@ -26,7 +26,8 @@ from pathlib import Path
 
 import torch
 from loguru import logger
-from m4ref import M4Config, SyntheticM4Weights
+
+from models.demos.minimax_m4.reference.m4ref import M4Config, SyntheticM4Weights
 
 DEFAULT_ROOT = os.getenv("M4_EXPERT_BANK_ROOT", "/tmp/handrews-m4-prefill/expert_bank")
 
@@ -64,11 +65,10 @@ def _numel(cfg: M4Config, distinct: int | None = None) -> int:
 
 
 def _fill(args):
-    path, seed, layer, experts, quant, distinct = args
+    path, seed, layer, experts, quant, distinct, cfg = args
     if quant is None:
         torch.set_num_threads(1)  # process workers; leave the shared intra-op pool alone under threads
-    cfg = M4Config.load()
-    w = SyntheticM4Weights(cfg, seed=seed)
+    w = SyntheticM4Weights(cfg, seed=seed)  # the caller's config (a shrunk one in host tests), not the default
     per = cfg.moe_inter * cfg.hidden
     flat = torch.from_file(str(path), shared=True, size=_numel(cfg, distinct), dtype=torch.bfloat16)
     for e in experts:
@@ -107,7 +107,7 @@ def build(
         # CHIP_IN_USE robust mutexes and the main thread's unlock at exit aborts with EPERM.
         _quantize(torch.zeros(32, 32, dtype=torch.bfloat16), quant)
     with Pool(workers) as pool:
-        done_n = sum(pool.map(_fill, [(path, seed, layer, c, quant, distinct) for c in chunks]))
+        done_n = sum(pool.map(_fill, [(path, seed, layer, c, quant, distinct, cfg) for c in chunks]))
     assert done_n == n
     done.touch()
     return path
