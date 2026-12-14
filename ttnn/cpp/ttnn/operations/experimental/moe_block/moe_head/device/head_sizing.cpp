@@ -60,6 +60,52 @@ std::vector<uint32_t> split_even(uint32_t total, uint32_t parts) {
     return out;
 }
 
+// Each producer sends a contiguous block of rows x width tiles. A packet
+// cannot straddle producers. Spread whole packet-aligned column groups over
+// the engine and put any remaining columns on one of the shorter producers.
+std::vector<uint32_t> scatter_widths(
+    uint32_t total, uint32_t columns, uint32_t rows, uint32_t packet_tiles, uint32_t pass_width, uint32_t links) {
+    auto widths = split_even(total, columns);
+    const uint32_t peak = widths.front();
+    const uint32_t unit = packet_tiles / std::gcd(rows, packet_tiles);
+    const uint32_t groups = total / unit;
+    // Keep the same maximum width, and leave at least one column per
+    // pass on the narrowest producer. All producers run the same pass count.
+    if (unit == 1 || peak % unit != 0 || groups / columns * unit < ceil_div(peak, pass_width)) {
+        return widths;
+    }
+    uint32_t packets = 0;
+    for (uint32_t width : widths) {
+        packets += ceil_div(width * rows, packet_tiles);
+    }
+    if (packets == ceil_div(total * rows, packet_tiles)) {
+        return widths;
+    }
+    std::vector<uint32_t> aligned(columns);
+    for (uint32_t x = 0; x < columns; ++x) {
+        aligned[x] = ((x + 1) * groups / columns - x * groups / columns) * unit;
+    }
+    *std::min_element(aligned.begin(), aligned.end()) += total % unit;
+
+    // A row stripes consecutive producers across the links. Do not trade
+    // fewer packets for a larger payload on the busiest stripe.
+    auto peak_stripe = [&](const std::vector<uint32_t>& split) {
+        uint32_t busiest = 0;
+        for (uint32_t link = 0; link < std::min(columns, links); ++link) {
+            uint32_t sum = 0;
+            for (uint32_t x = link; x < columns; x += links) {
+                sum += split[x];
+            }
+            busiest = std::max(busiest, sum);
+        }
+        return busiest;
+    };
+    if (peak_stripe(aligned) > peak_stripe(widths)) {
+        return widths;
+    }
+    return aligned;
+}
+
 std::vector<uint32_t> prefix_sums(const std::vector<uint32_t>& values) {
     std::vector<uint32_t> out(values.size());
     uint32_t sum = 0;
@@ -147,9 +193,12 @@ std::string list_string(const std::vector<uint32_t>& values) {
     return text + "]";
 }
 
+uint32_t port_packet_tiles(uint32_t k_step_tiles, uint32_t payload) {
+    return std::max<uint32_t>(1, std::min<uint32_t>(k_step_tiles, payload / kBf16TileBytes));
+}
+
 int64_t port_cb_bytes(uint32_t k_step_tiles, uint32_t payload, uint32_t group) {
-    int64_t tiles_per_packet = std::max<int64_t>(1, std::min<int64_t>(k_step_tiles, payload / kBf16TileBytes));
-    return 2 * int64_t(group) * tiles_per_packet * kBf16TileBytes;
+    return 2 * int64_t(group) * port_packet_tiles(k_step_tiles, payload) * kBf16TileBytes;
 }
 
 int64_t arena_cap_of(int64_t l1_free, int64_t cb_floor) {
@@ -308,6 +357,7 @@ ReduceScatterPlan::ReduceScatterPlan(
     int scatter_,
     uint32_t links_,
     uint32_t max_pass_width_,
+    uint32_t packet_tiles,
     bool compact_reduce_scatter_zones_,
     bool defer_relay_finishes_) :
     tp_size(tp_size_),
@@ -329,7 +379,8 @@ ReduceScatterPlan::ReduceScatterPlan(
             fail("");
         }
         block_columns = hidden_tiles / tp_size;
-        block_column_widths = split_even(block_columns, engine_columns);
+        block_column_widths =
+            scatter_widths(block_columns, engine_columns, row_tiles_per_core, packet_tiles, max_pass_width, links);
         if (min_of(block_column_widths) < 1) {
             fail("");
         }

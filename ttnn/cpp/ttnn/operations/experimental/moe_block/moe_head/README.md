@@ -157,6 +157,14 @@ same weights until the row block ends. If the slice or transaction IDs do not fi
 directly into a credited receiver slot. Both schedules keep the same double-buffered multicast and acknowledgments.
 The last multicast must drain before the shared expert reuses the source space.
 
+For column reduce-scatter, each producer sends its own contiguous block of down-projection results.
+A packet cannot span producers. The planner groups output columns so each block fills whole packets
+where possible. It keeps the even split unless the new one saves packets, keeps the same maximum
+width and pass count, and does not increase the busiest link's payload per row. With two tile rows and
+three tiles per packet, a width of three fills two packets. For 56 columns across 11 producers this
+reduces the packet count per row of cores from 44 to 38. Weight packing and output addressing use
+the same column boundaries, so prepare the weights with the target fabric's packet capacity.
+
 The first down pass records the gathered activation tile offsets as it waits for each column. Later passes reuse
 those offsets until the chunk releases the gathered buffer. The K order and accumulation boundaries stay the same.
 

@@ -347,6 +347,7 @@ std::shared_ptr<const HeadModel> make_head_model(
     model.wrap_y = shape.sp_ring && shape.sp_rows > 2;
     model.gather_links = shape.links;
     model.payload = u32(tt::tt_fabric::get_tt_fabric_max_payload_size_bytes());
+    model.tiles_per_packet = port_packet_tiles(layout.k_step_tiles, model.payload);
     model.luts = luts;
     const uint32_t tp_size = model.tp_size, engine_columns = layout.engine_columns, engine_rows = layout.engine_rows,
                    row_tiles_per_core = layout.row_tiles_per_core;
@@ -362,6 +363,7 @@ std::shared_ptr<const HeadModel> make_head_model(
         shape.reduce_scatter_dim(),
         shape.links,
         kWidePassTiles / row_tiles_per_core,
+        model.tiles_per_packet,
         layout.compact_reduce_scatter_zones,
         !shape.gate_up_holds_dest);
     SharedExpertArgs sizing_args;
@@ -428,8 +430,6 @@ std::shared_ptr<const HeadModel> make_head_model(
     }
     model.x_segments_per_shard = model.k_steps_per_shard / model.x_segment_steps;
     model.group = port_group(shape);
-    model.tiles_per_packet =
-        std::max<uint32_t>(1, std::min<uint32_t>(sizing.k_step_tiles, model.payload / kBf16TileBytes));
     for (uint32_t row = 0; row < model.mesh_rows; ++row) {
         for (uint32_t ring_position = 0; ring_position < tp_size; ++ring_position) {
             GatherChip gather_chip;

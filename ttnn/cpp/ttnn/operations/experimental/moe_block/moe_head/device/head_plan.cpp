@@ -441,6 +441,7 @@ HeadSized head_size(const HeadShape& shape, const HeadLayout& layout, int64_t ar
             shape.reduce_scatter_dim(),
             shape.links,
             kWidePassTiles / layout.row_tiles_per_core,
+            port_packet_tiles(layout.k_step_tiles, shape.payload),
             layout.compact_reduce_scatter_zones,
             !shape.gate_up_holds_dest);
         SharedExpertArgs sizing_args;

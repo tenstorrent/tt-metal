@@ -75,6 +75,7 @@ inline constexpr uint32_t kHeadEngineColumns = kHeadGrid[0] - 1, kHeadEngineRows
 static_assert(kHeadGrid[0] >= 2 && kHeadGrid[0] <= kMaxGridColumns, "the host-only grid: one the head plans on");
 static_assert(kHeadEngineColumns == 11 && kHeadEngineRows == 10, "the layouts' default matmul cores: 11 x 10");
 
+uint32_t port_packet_tiles(uint32_t k_step_tiles, uint32_t payload);
 // port_cb_bytes: a port core's packet CB at K step k_step_tiles (an arena region on the port cores).
 int64_t port_cb_bytes(uint32_t k_step_tiles, uint32_t payload, uint32_t group);
 // arena_cap_of: L1 the arena may take from a free-L1 figure, above cb_floor bytes of other static CBs (every
@@ -130,6 +131,7 @@ public:
         int scatter,
         uint32_t links,
         uint32_t max_pass_width,
+        uint32_t packet_tiles,
         bool compact_reduce_scatter_zones,
         bool defer_relay_finishes);
 
