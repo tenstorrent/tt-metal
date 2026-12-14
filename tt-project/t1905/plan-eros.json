@@ -1,0 +1,12 @@
+{"sets": {"a": {"prompt": "@/mnt/raid/smarton/fasth3-d30u08/t1905/in/owl/prompt.txt", "first": "/mnt/raid/smarton/fasth3-d30u08/t1905/in/owl/first.jpg", "last": "/mnt/raid/smarton/fasth3-d30u08/t1905/in/owl/last.jpg"},
+          "b": {"prompt": "@/mnt/raid/smarton/fasth3-d30u08/t1905/in/room/prompt.txt", "first": "/mnt/raid/smarton/fasth3-d30u08/t1905/in/room/first.jpg", "last": "/mnt/raid/smarton/fasth3-d30u08/t1905/in/room/last.jpg"}},
+ "voices": {"male3": "/mnt/raid/smarton/fasth3-d30u08/t1905/in/voices/male3.wav"},
+ "request_env": {"MINIMAX_H3_PROMPT_KEYFRAMES": "1"},
+ "clips": [{"tag": "a-s42-male3", "set": "a", "seed": 42, "voice": "male3"},
+           {"tag": "b-s42-male3", "set": "b", "seed": 42, "voice": "male3"},
+           {"tag": "a-s43-male3", "set": "a", "seed": 43, "voice": "male3"},
+           {"tag": "b-s43-male3", "set": "b", "seed": 43, "voice": "male3"},
+           {"tag": "a-s42-plain", "set": "a", "seed": 42, "voice": null},
+           {"tag": "b-s42-plain", "set": "b", "seed": 42, "voice": null},
+           {"tag": "a-s43-plain", "set": "a", "seed": 43, "voice": null},
+           {"tag": "b-s43-plain", "set": "b", "seed": 43, "voice": null}]}
