@@ -46,3 +46,17 @@ State at 18:15 PST 12-13: no code change, no device job, no copy, no ledger entr
   Job 1 = c d a; job 2 = b a79 d2. About 135 s an arm, 3 arms a job (body 570 s).
 - 18:25 PST: d30u08's lock is held by task 1808 (sheet1808). Next: finish the kit, send job 1 under
   `ttp lock yyz2-d30u08` detached, write the code change and its CPU test while it runs.
+
+## 18:31 PST state (6th compaction)
+- Kit committed in the project root: de746cebca17 (tt-project/t1809/{drive1809.py,job1809.sh,send1809.sh}).
+- Job 1 = t1809-j1 (arms c d a, tree-13e7d49f9579) started on yyz2-d30u08 at 18:27:46 PST via
+  `ttp detach split1809a` (log/rc: tt-project/state/runs/7127/split1809a.{log,rc}).
+  Results sync to /home/smarton/fasth3/data/flash-ref-overhead/{jobs/t1809-j1.log,out/tree-13e7d49f9579/<arm>/}.
+- DUE note and the box-deviation note are sent.
+- Reading of the floor: a matmul blocking choice (agmm_config.py agmm_block_size floor=) plus
+  FLOOR_RUNG_SDPA_CHUNKS / EXTRA_CORES, which only have 14208 rows/device (113664), not 9984.
+  So at 79872 the floor is blocking only: exact maths expected. BALANCED pins are an approximation
+  (missed picture lines elsewhere): not for ref2va unless d2 holds the picture.
+- Next: read job 1 rows (c vs d steady step; d against base_c), send job 2 `b a79 d2` before 19:15 PST,
+  note SPLIT; code change in pipeline_minimax_h3_flash.py (ref2va lines in FLASH_TABLE_FLOOR_RUNGS and
+  FLASH_FLOOR_ONE_CANVAS_RUNGS; _request_ladder keeps a ref2va request's floor rung) + CPU test.
