@@ -30,6 +30,7 @@ using namespace tt::tt_fabric;
 namespace names = moe_head_named_args;
 constexpr uint32_t router_logits_iterations = get_named_compile_time_arg_val(names::kRouterIterations);
 constexpr bool iterating = router_logits_iterations > 1;
+constexpr bool buffered_logits = get_named_compile_time_arg_val(names::kBufferedLogits) != 0;
 constexpr bool router_logits_first = get_named_compile_time_arg_val(names::kRouterLogitsFirst) != 0;
 
 // An entry of my x gather: a shard this port sends on, in place - 3 words each (head_gather_program.cpp
@@ -306,7 +307,7 @@ void process_row_block(uint32_t block, const FabricPortSenderArgs& args) {
                     // (iteration logits_iteration's sub-blocks all left: its slots are free)
                     if (logits_stream.done() && logits_iteration + 1 < router_logits_iterations) {
                         noc_async_writes_flushed();
-                        if (!get_named_compile_time_arg_val(names::kBufferedLogits) && args.logits.active()) {
+                        if (!buffered_logits && args.logits.active()) {
                             noc_semaphore_inc(
                                 get_noc_addr(
                                     moe_head_port_words::kNocXyX.get(args.logits.router_core_0_noc),
@@ -341,6 +342,11 @@ void process_row_block(uint32_t block, const FabricPortSenderArgs& args) {
                         poll_interleaved_sends();
                     }
                 }
+                // Later blocks prefetch X. Finish the first local shard of the launch
+                // before interleaving logits on the relay. Separate logits slots let the
+                // matrix cores publish both iterations without waiting for this port.
+                const bool send_local_x_first =
+                    buffered_logits && block == 0 && chunk == 0 && entry == 0 && args.num_entries > 1;
                 const uint32_t packets_per_chunk = args.entries.packets_per_chunk(entry);
                 uint32_t packets_sent = 0;
                 const auto real_row_tiles = x_gather_mask(chunk);  // (the chunk's real row tiles)
@@ -365,9 +371,9 @@ void process_row_block(uint32_t block, const FabricPortSenderArgs& args) {
                             invalidate_l1_cache();
                             poll_router_done();
                         }
-                        if constexpr (router_logits_first) {
+                        if (router_logits_first && !send_local_x_first) {
                             if (group_start) {
-                                poll_interleaved_sends();  // (logits_first: ready logits go before each packet group)
+                                poll_interleaved_sends();  // Give ready logits priority between packet groups.
                             }
                             while (
                                 !cb_pages_available_at_front(staging_cb, tiles_per_packet * (unflushed_packets + 1))) {
