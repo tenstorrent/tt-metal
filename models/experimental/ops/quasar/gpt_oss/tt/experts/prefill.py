@@ -125,7 +125,9 @@ def _build_down_split_sparsity(group_sum, g_start: int, g_end: int, num_experts:
     """Build [1, 1, 1, num_experts] ROW_MAJOR bf16 active-expert mask for one down-projection split."""
     split_groups = ttnn.slice(group_sum, (0, g_start, 0, 0), (1, g_end, 1, num_experts))
     if g_end - g_start > 1:
-        down_sum = ttnn.experimental.fast_reduce_nc(split_groups, dims=[1])
+        # ttnn.sum reduces dim 1 with fast_reduce_nc and trims its padded H back to the logical
+        # [1, 1, 1, num_experts]; fast_reduce_nc alone returns [1, 1, 32, num_experts].
+        down_sum = ttnn.sum(split_groups, dim=1, keepdim=True)
         split_groups.deallocate(True)
     else:
         down_sum = split_groups

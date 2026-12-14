@@ -228,9 +228,10 @@ def test_quasar_chunked_sdpa_matches_unchunked(mesh_device, sliding_window, tota
 
 
 @pytest.mark.skipif(not is_quasar(), reason="Quasar routed prefill experts test requires Quasar")
+@pytest.mark.parametrize("down_split", [32, 64], ids=["split32", "split64_multigroup"])
 @pytest.mark.parametrize("use_prefetch", [False, True], ids=["direct", "prefetch"])
 @parametrize_mesh_with_fabric()
-def test_quasar_routed_prefill_experts_matches_dense(mesh_device, monkeypatch, use_prefetch):
+def test_quasar_routed_prefill_experts_matches_dense(mesh_device, monkeypatch, use_prefetch, down_split):
     """Dynamic per-group sparse MoE prefill matches the dense all-expert prefill path (direct & prefetch)."""
     if use_prefetch:
         if not (
@@ -244,7 +245,7 @@ def test_quasar_routed_prefill_experts_matches_dense(mesh_device, monkeypatch, u
             pytest.skip(f"prefetch needs {nodes} compute nodes; grid is {grid.x}x{grid.y}")
 
     monkeypatch.setenv("PREFETCH_WITH_SPARSE_MATMUL", "1" if use_prefetch else "0")
-    monkeypatch.setenv("GPT_OSS_EXPERT_DOWN_SPLIT_SIZE", "32")
+    monkeypatch.setenv("GPT_OSS_EXPERT_DOWN_SPLIT_SIZE", str(down_split))
 
     torch.manual_seed(7)
     S, E, H, I = 64, 32, 128, 64
@@ -265,7 +266,7 @@ def test_quasar_routed_prefill_experts_matches_dense(mesh_device, monkeypatch, u
         prefill_gate_up_cores=(grid.x, grid.y),
         prefill_down_cores=(grid.x, grid.y),
         sequence_chunk_size=64,
-        base_down_split_size=32,
+        base_down_split_size=down_split,
         max_grid=(grid.x, grid.y),
     )
 
