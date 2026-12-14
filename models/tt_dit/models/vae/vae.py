@@ -500,7 +500,10 @@ class VaeConv2d(Module):
                 # conv3d returns [N, H_out, W_out, C], tiled, and flattening it
                 # moves data whenever W_out is not whole tiles.
                 n, h_out, w_out, c = x.shape
-                x = ttnn.reshape(x, (n, 1, h_out * w_out, c))
+                mode = (
+                    ttnn.TileReshapeMapMode.RUNTIME_ROWS if self._ctx.runtime_shape else ttnn.TileReshapeMapMode.CACHE
+                )
+                x = ttnn.reshape(x, (n, 1, h_out * w_out, c), reshape_tile_mode=mode)
             return x
         return self.inner.forward(x, use_persistent_buffer=False, flat_output=hw is not None)
 
