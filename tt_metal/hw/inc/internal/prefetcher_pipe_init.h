@@ -23,7 +23,7 @@ FORCE_INLINE volatile tt_l1_ptr uint32_t* prefetcher_pipe_config_word_ptr(
     volatile tt_l1_ptr uint32_t* l1_config, uint32_t word_idx) {
 #ifdef ARCH_QUASAR
     return reinterpret_cast<volatile tt_l1_ptr uint32_t*>(
-        reinterpret_cast<uintptr_t>(l1_config + word_idx) + MEM_L1_UNCACHED_BASE);
+        reinterpret_cast<uintptr_t>(l1_config + word_idx) + MEM_L1_UNCACHED_OFFSET);
 #else
     return l1_config + word_idx;
 #endif

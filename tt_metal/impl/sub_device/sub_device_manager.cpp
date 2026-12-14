@@ -16,6 +16,7 @@
 #include <vector>
 
 #include <tt-metalium/vocabulary/core_coord.hpp>
+#include "common/core_coord.hpp"
 #include "llrt/hal.hpp"
 #include "dispatch/dispatch_query_manager.hpp"
 #include "dispatch/dispatch_settings.hpp"
@@ -206,7 +207,7 @@ void SubDeviceManager::validate_sub_devices() const {
         DispatchSettings::DISPATCH_MESSAGE_ENTRIES);
     // Validate sub device cores fit inside the device grid
     const auto& compute_grid_size = device_->compute_with_storage_grid_size();
-    CoreRange device_worker_cores = CoreRange({0, 0}, {compute_grid_size.x - 1, compute_grid_size.y - 1});
+    CoreRangeSet device_worker_cores = grid_to_corerangeset(compute_grid_size);
     const Hal& hal = MetalContext::instance(context_id_).hal();
 
     for (uint8_t sub_device_id = 0; sub_device_id < this->num_sub_devices(); ++sub_device_id) {
@@ -370,7 +371,7 @@ void SubDeviceManager::populate_noc_data() {
         MetalContext::instance(context_id_).get_dispatch_query_manager().fds_signalling_enabled();
     const CoreCoord worker_grid_size =
         fds_signalling ? device_->logical_grid_size() : device_->compute_with_storage_grid_size();
-    CoreRange device_worker_cores = CoreRange({0, 0}, {worker_grid_size.x - 1, worker_grid_size.y - 1});
+    const CoreRangeSet all_core_set = grid_to_corerangeset(worker_grid_size);
 
     std::vector<std::pair<CoreRangeSet, uint32_t>> core_go_message_mapping;
     CoreRangeSet used_cores;
@@ -380,7 +381,6 @@ void SubDeviceManager::populate_noc_data() {
         used_cores = used_cores.merge(tensix_cores);
         core_go_message_mapping_.emplace_back(tensix_cores, i);
     }
-    CoreRangeSet all_core_set{device_worker_cores};
     CoreRangeSet unused_cores = all_core_set.subtract(used_cores);
     if (!unused_cores.empty()) {
         constexpr uint32_t unused_go_message_index = dev_msgs::go_message_num_entries - 1;

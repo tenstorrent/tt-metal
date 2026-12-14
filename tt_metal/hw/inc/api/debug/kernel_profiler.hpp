@@ -80,7 +80,7 @@ constexpr bool DO_SUM = false;
 #endif
 // Accumulate mode: all worker RISCs (BRISC/NCRISC/TRISC) record main zones at the growing wIndex; erisc excluded.
 #if (PROFILE_KERNEL & PROFILER_OPT_DO_ACCUMULATE) && !defined(DISPATCH_KERNEL) && !defined(COMPILE_FOR_ERISC) && \
-    !defined(COMPILE_FOR_IDLE_ERISC) && !defined(COMPILE_FOR_AERISC)
+    !defined(COMPILE_FOR_IDLE_ERISC) && !defined(COMPILE_FOR_AERISC) && !defined(COMPILE_FOR_DRISC)
 constexpr bool DO_ACCUMULATE = true;
 #else
 constexpr bool DO_ACCUMULATE = false;
@@ -223,8 +223,8 @@ inline __attribute__((always_inline)) bool bufferHasRoom(uint32_t additional_slo
 
 #if defined(ARCH_QUASAR)
 inline __attribute__((always_inline)) uint64_t quasar_read_wall_clock_64() {
-#if defined(COMPILE_FOR_DISPATCH_ENGINE)
-    // Dispatch engines don't have Neos, so they can't read a Neo wall clock.
+#if defined(COMPILE_FOR_DISPATCH_ENGINE) || defined(COMPILE_FOR_DRISC) || defined(COMPILE_FOR_IDLE_ERISC)
+    // Dispatch engines and the DRAM and Peripheral I/O chiplet CCEs have no Neo, so they can't read a Neo wall clock.
     return get_timestamp();
 #else
 #if defined(COMPILE_FOR_TRISC)
@@ -398,8 +398,8 @@ __attribute__((noinline)) void finish_profiler(bool do_accumulate = DO_ACCUMULAT
             mark_padding();
         }
         profiler_control_buffer[kernel_profiler::DEVICE_BUFFER_END_INDEX_BR_ER + myRiscID] = wIndex;
-#if defined(COMPILE_FOR_IDLE_ERISC) || (defined(COMPILE_FOR_AERISC) && (COMPILE_FOR_AERISC == 0)) || \
-    defined(COMPILE_FOR_BRISC)
+#if (defined(COMPILE_FOR_IDLE_ERISC) && !defined(ARCH_QUASAR)) || \
+    (defined(COMPILE_FOR_AERISC) && (COMPILE_FOR_AERISC == 0)) || defined(COMPILE_FOR_BRISC)
         constexpr uint32_t ACCUMULATE_FULL_THRESHOLD = PROFILER_L1_VECTOR_SIZE - ACCUMULATE_FLUSH_HEADROOM;
         bool any_full = false;
         for (uint32_t riscID = 0; riscID < PROCESSOR_COUNT; riscID++) {
@@ -628,9 +628,9 @@ __attribute__((noinline)) void finish_profiler(bool do_accumulate = DO_ACCUMULAT
 }
 
 __attribute__((noinline)) void quick_push() {
-#if (                                                                                               \
-    defined(COMPILE_FOR_BRISC) || defined(COMPILE_FOR_NCRISC) || defined(COMPILE_FOR_IDLE_ERISC) || \
-    (defined(COMPILE_FOR_AERISC) && (COMPILE_FOR_AERISC == 0)))
+#if defined(COMPILE_FOR_BRISC) || defined(COMPILE_FOR_NCRISC) ||  \
+    (defined(COMPILE_FOR_IDLE_ERISC) && !defined(ARCH_QUASAR)) || \
+    (defined(COMPILE_FOR_AERISC) && (COMPILE_FOR_AERISC == 0))
 
     // tt-metal/issues/22578 - forbid quick_push if any cmd buffer has NOC_CMD_VC_LINKED bit set
     auto linked_bit_is_set = [](const uint32_t reg_val) { return reg_val & NOC_CMD_VC_LINKED; };
@@ -720,9 +720,9 @@ __attribute__((noinline)) void quick_push() {
 // DRAM in the event that a long series of linked multicast will prevent
 // flushing and cause dropped events.
 void quick_push_if_linked(uint32_t cmd_buf, bool linked) {
-#if (                                                                                               \
-    defined(COMPILE_FOR_BRISC) || defined(COMPILE_FOR_NCRISC) || defined(COMPILE_FOR_IDLE_ERISC) || \
-    (defined(COMPILE_FOR_AERISC) && (COMPILE_FOR_AERISC == 0)))
+#if defined(COMPILE_FOR_BRISC) || defined(COMPILE_FOR_NCRISC) ||  \
+    (defined(COMPILE_FOR_IDLE_ERISC) && !defined(ARCH_QUASAR)) || \
+    (defined(COMPILE_FOR_AERISC) && (COMPILE_FOR_AERISC == 0))
     if (!linked) {
         return;
     }
@@ -1093,7 +1093,7 @@ __attribute__((noinline)) void trace_only_init() {
 // Pick accumulating scope (workers) vs fixed-slot guaranteed scope (erisc/dispatch) for main/main-child zones; same
 // gate as DO_ACCUMULATE.
 #if (PROFILE_KERNEL & PROFILER_OPT_DO_ACCUMULATE) && !defined(DISPATCH_KERNEL) && !defined(COMPILE_FOR_ERISC) && \
-    !defined(COMPILE_FOR_IDLE_ERISC) && !defined(COMPILE_FOR_AERISC)
+    !defined(COMPILE_FOR_IDLE_ERISC) && !defined(COMPILE_FOR_AERISC) && !defined(COMPILE_FOR_DRISC)
 #define PROFILER_MAIN_SCOPE kernel_profiler::profileScopeMainAccumulate
 #else
 #define PROFILER_MAIN_SCOPE kernel_profiler::profileScopeGuaranteed

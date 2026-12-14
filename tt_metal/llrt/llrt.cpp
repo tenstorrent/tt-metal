@@ -256,6 +256,13 @@ bool test_load_write_read_risc_binary(
     uint64_t l1_noc_offset = jit_build_config.l1_noc_offset;
 
     auto core_type = get_core_type(env, chip_id, core);
+    if (core_type == tt_metal::HalProgrammableCoreType::IDLE_ETH) {
+        // A Peripheral I/O chiplet CCE's build is linked at its native SRAM base (CCE1's is one SRAM size up), and so
+        // is its scratch area for initialised thread-local data.
+        local_init_addr +=
+            static_cast<uint64_t>(cluster.get_eth_cce(chip_id, core)) *
+            hal.get_dev_size(tt_metal::HalProgrammableCoreType::IDLE_ETH, tt_metal::HalL1MemAddrType::BASE);
+    }
     // Depending on the arch, active ethernet may be shared local memory with the base firmware
     // Primary risc is shared
     // TODO: Move this query into the HAL
@@ -613,8 +620,10 @@ void wait_until_cores_done(
 
         // Continuously polling cores here can cause other host-driven noc transactions (dprint, watcher) to drastically
         // slow down for remote devices. So when debugging with these features, add a small delay to allow other
-        // host-driven transactions through.
-        if (rtoptions.get_watcher_enabled() || rtoptions.get_feature_enabled(tt::llrt::RunTimeDebugFeatureDprint)) {
+        // host-driven transactions through. The emulator transports share one host link the same way.
+        if (rtoptions.get_watcher_enabled() || rtoptions.get_feature_enabled(tt::llrt::RunTimeDebugFeatureDprint) ||
+            rtoptions.get_target_device() == tt::TargetDevice::EmuAxi ||
+            rtoptions.get_target_device() == tt::TargetDevice::GrendelJtag) {
             std::this_thread::sleep_for(std::chrono::milliseconds(5));
         }
     }

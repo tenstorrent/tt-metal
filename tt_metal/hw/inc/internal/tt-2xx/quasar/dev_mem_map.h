@@ -30,6 +30,10 @@
 /////////////
 // RISC-V Address map definition (hardware)
 #define MEM_L1_BASE 0x0
+// Note: RISC-V LR/SC and AMO atomics don't work with uncached L1 (they hang).
+// Both require the cache coherence system. Only plain loads/stores with fences work uncached.
+// Worker and DRAM uncached window. On idle ethernet 4 MiB is CCE1's cached SRAM, not an uncached alias.
+#define MEM_WORKER_UNCACHED_BASE (4 * 1024 * 1024)
 
 #define MEM_ETH_BASE 0x0
 // Top 64K is reserved for syseng but host reads/writes from that region
@@ -153,7 +157,7 @@
 // Must match the struct tail in hostdevcommon/fabric_common.h.
 #define MEM_ROUTING_TABLE_PADDING 4
 
-#define ROUTING_PATH_SIZE_1D 1024  // 64 chips × 16 bytes
+#define ROUTING_PATH_SIZE_1D 1024          // 64 chips × 16 bytes
 #define COMPRESSED_ROUTING_PATH_SIZE_1D 0  // sizeof(intra_mesh_routing_path_t<1, true>)
 #define ROUTE_TABLE_SIZE_2D 1160           // sizeof(route_table_2d_t)
 // Union: 1D and 2D routing tables share the same offset
@@ -300,6 +304,16 @@
 #define MEM_SEM_LOCK_BASE MEM_DISPATCH_NOC_SEM_LOCK_BASE
 #define MEM_SEM_CACHED_POOL_BASE MEM_DISPATCH_DM_CACHED_SEM_BASE
 #define MEM_SEM_CACHED_LOCK_BASE MEM_DISPATCH_DM_CACHED_SEM_LOCK_BASE
+#elif defined(COMPILE_FOR_DRISC)
+#define MEM_SEM_CAS_RET_BASE MEM_NOC_CAS_RET_BASE
+#define MEM_SEM_LOCK_BASE MEM_NOC_SEM_LOCK_BASE
+#define MEM_SEM_CACHED_POOL_BASE MEM_DRISC_SEM_CACHED_POOL_BASE
+#define MEM_SEM_CACHED_LOCK_BASE MEM_DRISC_SEM_CACHED_LOCK_BASE
+#elif defined(COMPILE_FOR_IDLE_ERISC)
+#define MEM_SEM_CAS_RET_BASE MEM_NOC_CAS_RET_BASE
+#define MEM_SEM_LOCK_BASE MEM_NOC_SEM_LOCK_BASE
+#define MEM_SEM_CACHED_POOL_BASE MEM_IERISC_SEM_CACHED_POOL_BASE
+#define MEM_SEM_CACHED_LOCK_BASE MEM_IERISC_SEM_CACHED_LOCK_BASE
 #else
 #define MEM_SEM_CAS_RET_BASE MEM_NOC_CAS_RET_BASE
 #define MEM_SEM_LOCK_BASE MEM_NOC_SEM_LOCK_BASE
@@ -313,9 +327,15 @@
 #define MEM_SEM_CACHED_LOCK_ROW MEM_DM_CACHED_SEM_LOCK_ROW
 #define MEM_SEM_CACHED_LOCK_SIZE MEM_DM_CACHED_SEM_LOCK_SIZE
 
-// Span covering all semaphore regions above, for the boot-time zeroing that treats them as one block.
+// Span covering all semaphore regions above, for the boot-time zeroing that treats them as one block. A CCE's pool
+// and lock rows are not next to the other two regions, so a CCE zeroes its pool and lock rows alone.
+#if defined(COMPILE_FOR_DRISC) || defined(COMPILE_FOR_IDLE_ERISC)
+#define MEM_SEM_REGIONS_BASE MEM_SEM_CACHED_POOL_BASE
+#define MEM_SEM_REGIONS_SIZE (MEM_SEM_CACHED_LOCK_BASE + MEM_SEM_CACHED_LOCK_SIZE - MEM_SEM_CACHED_POOL_BASE)
+#else
 #define MEM_SEM_REGIONS_BASE MEM_SEM_CAS_RET_BASE
 #define MEM_SEM_REGIONS_SIZE (MEM_SEM_CACHED_LOCK_BASE + MEM_SEM_CACHED_LOCK_SIZE - MEM_SEM_CAS_RET_BASE)
+#endif
 
 // Only DM0 needs an init-local staging area on a dispatch engine. RTA/semaphore kernel config overlays its start.
 #define MEM_DISPATCH_KERNEL_CONFIG_SIZE (2 * 1024)
@@ -357,7 +377,9 @@
 // Routing path sizes (union = same memory, consolidated from intermediate aliases)
 #define MEM_ERISC_FABRIC_ROUTING_PATH_SIZE_1D ROUTING_PATH_SIZE_1D
 #define MEM_ERISC_FABRIC_ROUTING_PATH_SIZE ROUTE_TABLE_SIZE_2D  // Union size
-#define MEM_ERISC_MAILBOX_SIZE 12768
+// Eight ethernet harts instantiate the same mailboxes_t as a CCE. The active slot has no
+// processors; this size is what lets that translation unit's static_assert accept the struct.
+#define MEM_ERISC_MAILBOX_SIZE 32768
 #define MEM_ERISC_KERNEL_CONFIG_SIZE (25 * 1024)
 #define MEM_ERISC_BASE 0
 
@@ -403,45 +425,117 @@
 
 /////////////
 // Idle ERISC memory map
-// TODO: reduce this when mailbox sizes are core type aware for some members (eg watcher/dprint)
-// TODO: also, move into gap above in the reserved area
-#define MEM_IERISC_LOCAL_SIZE MEM_ERISC_LOCAL_SIZE
-#define MEM_SUBORDINATE_IERISC_LOCAL_SIZE MEM_ERISC_LOCAL_SIZE
-#define MEM_IERISC_MAILBOX_BASE (MEM_ERISC_RESERVED1 + MEM_ERISC_RESERVED1_SIZE)
-#define MEM_IERISC_MAILBOX_SIZE MEM_ERISC_MAILBOX_SIZE
+//
+// Eight harts share one firmware image. A CCE's own 4 MiB SRAM is the host window for that core, at CCE-relative
+// offset 0. The uncached alias is 8 MiB above the cached window. Offsets 0..63 are reset-vector registers, not SRAM.
+// Register-width write of offset 0 programs the reset vector. A larger write stays in SRAM.
+#define MEM_IERISC_L1_SIZE (4 * 1024 * 1024)
+#define MEM_IERISC_UNCACHED_BASE 0x800000
+// This core's uncached alias of its own SRAM: 8 MiB above the CCE's own base (CCE0 8 MiB, CCE1 12 MiB), so a
+// CCE-relative offset plus this name is the alias address. Every other core uses the worker window.
+// Callers use this name; MEM_WORKER_UNCACHED_BASE is the +4 MiB window only.
+// Device code otherwise takes MEM_L1_UNCACHED_BASE from overlay_addresses.h (the variant's register headers);
+// that header leaves it to this one on idle-eth builds. The worker window is the fallback where it is not included,
+// as in host code.
+#if defined(COMPILE_FOR_IDLE_ERISC)
+#undef MEM_L1_UNCACHED_BASE
+#define MEM_L1_UNCACHED_BASE (ETH_CCE_LOCAL_BASE + MEM_IERISC_UNCACHED_BASE)
+#elif !defined(MEM_L1_UNCACHED_BASE)
+#define MEM_L1_UNCACHED_BASE MEM_WORKER_UNCACHED_BASE
+#endif
+// Distance from a cached address to its uncached alias: uncached = cached + MEM_L1_UNCACHED_OFFSET. A core whose own
+// cached view starts at 0 has MEM_L1_UNCACHED_OFFSET == MEM_L1_UNCACHED_BASE. A Peripheral I/O chiplet CCE's own cached
+// view starts at ETH_CCE_LOCAL_BASE (CCE1: 4 MiB), so subtracting MEM_L1_UNCACHED_BASE there would land in the sibling
+// CCE's SRAM.
+#if defined(COMPILE_FOR_IDLE_ERISC)
+#define MEM_L1_UNCACHED_OFFSET MEM_IERISC_UNCACHED_BASE
+#else
+#define MEM_L1_UNCACHED_OFFSET MEM_L1_UNCACHED_BASE
+#endif
+#define MEM_IERISC_LOCAL_SIZE MEM_DM_LOCAL_SIZE
+#define MEM_SUBORDINATE_IERISC_LOCAL_SIZE MEM_IERISC_LOCAL_SIZE
+#define MEM_IERISC_LOCAL_HARTS 8
+// One idle-ethernet core is one CCE of an HSIO tile, so a tile is two cores (CCE0 and CCE1). Both CCEs see CCE0's
+// SRAM at 0 and CCE1's at 4 MiB: ETH_CCE_LOCAL_BASE is a CCE's own, MEM_IERISC_PEER_CCE_BASE its sibling's (cached;
+// the uncached alias is MEM_IERISC_UNCACHED_BASE above each). Bring-up programs that view for both CCEs.
+#define MEM_IERISC_ETH_CCES 2
+#define MEM_IERISC_ETH_CCE_BASE(eth_cce) ((eth_cce) * MEM_IERISC_L1_SIZE)
+// The host and the HAL use CCE-relative offsets (CCE0's view). A firmware or kernel build is linked at its own CCE's
+// native addresses, where ETH_CCE_LOCAL_BASE is that CCE's SRAM and ETH_CCE_PEER_BASE its sibling's (the JIT defines
+// both per build).
+#ifndef ETH_CCE_LOCAL_BASE
+#define ETH_CCE_LOCAL_BASE 0
+#endif
+#ifndef ETH_CCE_PEER_BASE
+#define ETH_CCE_PEER_BASE MEM_IERISC_L1_SIZE
+#endif
+#define MEM_IERISC_PEER_CCE_BASE ETH_CCE_PEER_BASE
+// Offsets 0..63 are reset-vector registers, not SRAM. Reserve through 128 and start the mailbox there.
+#define MEM_IERISC_RESERVED_SIZE 128
+// Watcher ring buffer lock (cached view of this CCE's own SRAM). A Peripheral I/O chiplet CCE has no NEO cluster
+// semaphore to claim slots with, so harts claim them under this lock, as a DRAM chiplet CCE does. Offsets 0..63 are
+// registers and 64 is the barrier word; the lock sits in the same reserved block, above them.
+#define MEM_IERISC_WATCHER_RING_BUFFER_LOCK 96
+// Default NOC atomic return slot, between the barrier word and the watcher lock. The shared slot,
+// MEM_NOC_ATOMIC_RET_VAL_ADDR (4), is a reset-vector register here, so idle-eth builds use this one under that name.
+#define MEM_IERISC_NOC_ATOMIC_RET_VAL_ADDR 80
+#if defined(COMPILE_FOR_IDLE_ERISC)
+#undef MEM_NOC_ATOMIC_RET_VAL_ADDR
+#define MEM_NOC_ATOMIC_RET_VAL_ADDR (ETH_CCE_LOCAL_BASE + MEM_IERISC_NOC_ATOMIC_RET_VAL_ADDR)
+#endif
+#define MEM_IERISC_MAILBOX_BASE MEM_IERISC_RESERVED_SIZE
+#define MEM_IERISC_MAILBOX_SIZE 32768
 #define MEM_IERISC_MAILBOX_END (MEM_IERISC_MAILBOX_BASE + MEM_IERISC_MAILBOX_SIZE)
 #define MEM_IERISC_L1_INLINE_BASE MEM_IERISC_MAILBOX_END
 #define MEM_IERISC_L1_INLINE_END MEM_IERISC_L1_INLINE_BASE
-#define MEM_IERISC_FIRMWARE_BASE MEM_IERISC_L1_INLINE_END
-#define MEM_IERISC_FIRMWARE_SIZE MEM_ERISC_FIRMWARE_SIZE
-#define MEM_SUBORDINATE_IERISC_FIRMWARE_BASE (MEM_IERISC_FIRMWARE_BASE + MEM_IERISC_FIRMWARE_SIZE)
-#define MEM_SUBORDINATE_IERISC_FIRMWARE_SIZE MEM_ERISC_FIRMWARE_SIZE
-#define MEM_SUBORDINATE_IERISC_FIRMWARE_END \
-    (MEM_SUBORDINATE_IERISC_FIRMWARE_BASE + MEM_SUBORDINATE_IERISC_FIRMWARE_SIZE)
+#define MEM_IERISC_INTERRUPT_TABLE_BASE ((MEM_IERISC_L1_INLINE_END + 255) & ~255)
+#define MEM_IERISC_FIRMWARE_BASE (MEM_IERISC_INTERRUPT_TABLE_BASE + MEM_INTERRUPT_TABLE_SIZE)
+#define MEM_IERISC_FIRMWARE_SIZE (24 * 1024)
+// One image for every hart. The subordinate symbols name that same image.
+#define MEM_SUBORDINATE_IERISC_FIRMWARE_BASE MEM_IERISC_FIRMWARE_BASE
+#define MEM_SUBORDINATE_IERISC_FIRMWARE_SIZE MEM_IERISC_FIRMWARE_SIZE
+#define MEM_SUBORDINATE_IERISC_FIRMWARE_END (MEM_IERISC_FIRMWARE_BASE + MEM_IERISC_FIRMWARE_SIZE)
+#define MEM_IERISC_GLOBAL_BASE MEM_SUBORDINATE_IERISC_FIRMWARE_END
+#define MEM_IERISC_GLOBAL_SIZE MEM_DM_GLOBAL_SIZE
+#define MEM_IERISC_LOCAL_BASE (MEM_IERISC_GLOBAL_BASE + MEM_IERISC_GLOBAL_SIZE * (MEM_IERISC_LOCAL_HARTS + 1))
+#define MEM_IERISC_MAP_END (MEM_IERISC_LOCAL_BASE + (MEM_IERISC_LOCAL_SIZE * MEM_IERISC_LOCAL_HARTS))
+#define MEM_IERISC_INIT_LOCAL_L1_BASE_SCRATCH MEM_IERISC_MAP_END
+#define MEM_SUBORDINATE_IERISC_INIT_LOCAL_L1_BASE_SCRATCH MEM_IERISC_INIT_LOCAL_L1_BASE_SCRATCH
+#define MEM_IERISC_STACK_MIN_SIZE MEM_DM_STACK_MIN_SIZE
+#define MEM_SUBORDINATE_IERISC_STACK_MIN_SIZE MEM_IERISC_STACK_MIN_SIZE
+// The top of the scratch holds the cached semaphore pool and its lock rows.
+#define MEM_IERISC_BANK_TO_NOC_SCRATCH (MEM_IERISC_INIT_LOCAL_L1_BASE_SCRATCH + 1024 + MEM_DM_CACHED_SEM_LOCK_SIZE)
+#define MEM_IERISC_BANK_TO_NOC_SIZE (MEM_BANK_TO_NOC_XY_SIZE + MEM_BANK_OFFSET_SIZE)
+// Cached semaphore pool (DM_LOCAL_CACHED) and its lock rows, in the top of the init-local scratch, laid out as on
+// worker cores: pool first, lock directly after it. The loader only copies init data there for sections linked at
+// MEM_LOCAL_BASE, and a CCE build links none.
+#define MEM_IERISC_SEM_CACHED_LOCK_BASE (MEM_IERISC_BANK_TO_NOC_SCRATCH - MEM_DM_CACHED_SEM_LOCK_SIZE)
+#define MEM_IERISC_SEM_CACHED_POOL_BASE (MEM_IERISC_SEM_CACHED_LOCK_BASE - MEM_DM_CACHED_SEM_SIZE)
+#if (MEM_IERISC_SEM_CACHED_POOL_BASE % 64 != 0) || (MEM_IERISC_SEM_CACHED_LOCK_BASE % 64 != 0)
+#error "Idle-eth cached semaphore regions must start on a 64B cache line"
+#endif
+// EthCceSpaRoutes (hostdev/eth_cce_spa_routes.h), host-written per core, read by experimental/eth_cce.h.
+#define MEM_IERISC_SPA_ROUTES_BASE (MEM_IERISC_BANK_TO_NOC_SCRATCH + MEM_IERISC_BANK_TO_NOC_SIZE)
+#define MEM_IERISC_SPA_ROUTES_SIZE 128
+#define MEM_IERISC_KERNEL_CONFIG_BASE (MEM_IERISC_SPA_ROUTES_BASE + MEM_IERISC_SPA_ROUTES_SIZE)
+#define MEM_IERISC_KERNEL_CONFIG_SIZE (2 * 1024)
+#define MEM_IERISC_KERNEL_BASE ((MEM_IERISC_KERNEL_CONFIG_BASE + MEM_IERISC_KERNEL_CONFIG_SIZE + 63) & ~63)
+#define MEM_IERISC_KERNEL_SIZE MEM_DM_KERNEL_SIZE
 
-// IDLE ETH fabric routing paths - placed in dedicated reserved area after firmware
-#define MEM_IERISC_ROUTING_TABLE_BASE ((MEM_SUBORDINATE_IERISC_FIRMWARE_END + 31) & ~31)
-// IERISC fabric routing paths (union = same offset for 1D and 2D)
+// Fabric symbols stay defined for the shared headers. They sit after the kernels.
+#define MEM_IERISC_ROUTING_TABLE_BASE \
+    ((MEM_IERISC_KERNEL_BASE + MEM_IERISC_KERNEL_SIZE * MEM_IERISC_LOCAL_HARTS + 31) & ~31)
 #define MEM_IERISC_FABRIC_ROUTING_PATH_BASE (MEM_IERISC_ROUTING_TABLE_BASE + MEM_OFFSET_OF_ROUTING_PATHS)
 #define MEM_IERISC_FABRIC_ROUTING_PATH_BASE_1D MEM_IERISC_FABRIC_ROUTING_PATH_BASE
 #define MEM_IERISC_FABRIC_ROUTING_PATH_BASE_2D MEM_IERISC_FABRIC_ROUTING_PATH_BASE
 #define MEM_IERISC_FABRIC_ROUTING_PATH_END (MEM_IERISC_FABRIC_ROUTING_PATH_BASE + MEM_ERISC_FABRIC_ROUTING_PATH_SIZE)
-
 #define MEM_IERISC_EXIT_NODE_TABLE_BASE MEM_IERISC_FABRIC_ROUTING_PATH_END
 #define MEM_IERISC_EXIT_NODE_TABLE_END (MEM_IERISC_EXIT_NODE_TABLE_BASE + MEM_EXIT_NODE_TABLE_SIZE)
 
-#define MEM_IERISC_MAP_END (MEM_IERISC_EXIT_NODE_TABLE_END + MEM_ROUTING_TABLE_PADDING)
-#define MEM_IERISC_KERNEL_SIZE MEM_ERISC_KERNEL_SIZE
-#define MEM_IERISC_INIT_LOCAL_L1_BASE_SCRATCH MEM_IERISC_MAP_END
-#define MEM_SUBORDINATE_IERISC_INIT_LOCAL_L1_BASE_SCRATCH (MEM_IERISC_INIT_LOCAL_L1_BASE_SCRATCH + MEM_ERISC_LOCAL_SIZE)
-#define MEM_IERISC_STACK_MIN_SIZE MEM_ERISC_STACK_MIN_SIZE
-#define MEM_SUBORDINATE_IERISC_STACK_MIN_SIZE MEM_ERISC_STACK_MIN_SIZE
-#define MEM_IERISC_BANK_TO_NOC_SCRATCH \
-    (MEM_SUBORDINATE_IERISC_INIT_LOCAL_L1_BASE_SCRATCH + MEM_SUBORDINATE_ERISC_LOCAL_SIZE)
-#define MEM_IERISC_BANK_TO_NOC_SIZE (MEM_BANK_TO_NOC_XY_SIZE + MEM_BANK_OFFSET_SIZE)
-
-#define IERISC_RESET_PC (MEM_LOCAL_BASE | 0x14000)
-#define SUBORDINATE_IERISC_RESET_PC (MEM_LOCAL_BASE | 0x14008)
+// Offset 0 is the reset-vector register. Every hart starts there.
+#define ETH_BOOT_HART_RESET_VECTOR 0
+#define IERISC_RESET_PC ETH_BOOT_HART_RESET_VECTOR
+#define SUBORDINATE_IERISC_RESET_PC ETH_BOOT_HART_RESET_VECTOR
 
 /////////////
 // Active ERISC memory map
@@ -473,6 +567,79 @@
 
 #define AERISC_RESET_PC (MEM_LOCAL_BASE | 0x14000)
 #define SUBORDINATE_AERISC_RESET_PC (MEM_LOCAL_BASE | 0x14008)
+
+/////////////
+// CCE (DRAM-core) memory map
+//
+// DRAM chiplet CCE SRAM is the Quasar analogue of Blackhole DRISC L1, but it has three different
+// addresses depending on who is looking:
+//
+//   - Local CPU (the hart itself): its own SRAM at 0. Kernels that must be host-visible store
+//     through MEM_L1_UNCACHED_BASE. On a CCE that is MEM_WORKER_UNCACHED_BASE.
+//   - Host / local AXI: CCE n's SRAM at 0x40000000 + n * MEM_DRISC_L1_SIZE. The host path does not
+//     go through the hart cache, so this is not the uncached alias even where a numeric field
+//     happens to match. No define for it here: host code never forms this address, and UMD owns it.
+//   - Package-global SPA: 0x1280000000 + n * 4MB.
+//
+// Firmware is linked against the local CPU view, so MEM_DRISC_SRAM_LOCAL_BASE is 0 and the offsets
+// below serve as both the hart's addresses and the chiplet-local HAL's. Metal cluster access uses
+// the DRAM-core coordinate plus this tag; UMD maps that tagged window onto the host AXI view.
+// A package-ATT descriptor does not use this tag. Its HAL l1_noc_offset is the CCE SRAM window
+// at 0x1280000000.
+//
+#define MEM_DRISC_L1_NOC_OFFSET 0x2000000000ULL
+#define MEM_DRISC_SRAM_LOCAL_BASE 0x0
+#define MEM_DRISC_L1_BASE 0x0
+#define MEM_DRISC_L1_SIZE (4 * 1024 * 1024)
+#define MEM_DRISC_RESERVED_SIZE 128
+// Cached watcher semaphore. Give it a dedicated cache line: host-visible mailbox state is updated
+// through the uncached alias, and a cached writeback must not overwrite neighboring fields.
+#define MEM_DRISC_WATCHER_RING_BUFFER_LOCK 64
+#define MEM_DRISC_MAILBOX_BASE MEM_DRISC_RESERVED_SIZE
+// Must hold mailboxes_t as instantiated for CCE (COMPILE_FOR_DRISC, PROCESSOR_COUNT == 8):
+// profiler_msg_t.buffer[8], DevicePrintBuffer<1632, 8>, and watcher already sized to
+// MaxProcessorsPerCoreType. The static_assert in qa_hal_dram.cpp fires if this is too small.
+#define MEM_DRISC_MAILBOX_SIZE 32768
+#define MEM_DRISC_MAILBOX_END (MEM_DRISC_MAILBOX_BASE + MEM_DRISC_MAILBOX_SIZE)
+#define MEM_DRISC_INTERRUPT_TABLE_BASE ((MEM_DRISC_MAILBOX_END + 255) & ~255)
+#define MEM_DRISC_FIRMWARE_BASE (MEM_DRISC_INTERRUPT_TABLE_BASE + MEM_INTERRUPT_TABLE_SIZE)
+#define MEM_DRISC_FIRMWARE_SIZE (24 * 1024)
+#define MEM_DRISC_GLOBAL_BASE (MEM_DRISC_FIRMWARE_BASE + MEM_DRISC_FIRMWARE_SIZE)
+#define MEM_DRISC_GLOBAL_SIZE MEM_DM_GLOBAL_SIZE
+// crt0 indexes TLS by mhartid. One shared firmware image, one TLS slot per CCE hart.
+#define MEM_DRISC_LOCAL_SIZE MEM_DM_LOCAL_SIZE
+#define MEM_DRISC_LOCAL_HARTS 8
+// Global slot 0 is the firmware's .data/.bss (__fw_data); slots 1..MEM_DRISC_LOCAL_HARTS are the
+// per-hart kernel .data/.bss (__kn_data). Without the kernel slots, __kn_data would alias the TLS
+// base below.
+#define MEM_DRISC_LOCAL_BASE (MEM_DRISC_GLOBAL_BASE + MEM_DRISC_GLOBAL_SIZE * (MEM_DRISC_LOCAL_HARTS + 1))
+#define MEM_DRISC_MAP_END (MEM_DRISC_LOCAL_BASE + (MEM_DRISC_LOCAL_SIZE * MEM_DRISC_LOCAL_HARTS))
+#define MEM_DRISC_INIT_LOCAL_L1_BASE_SCRATCH MEM_DRISC_MAP_END
+// The top of the scratch holds the cached semaphore pool and its lock rows.
+#define MEM_DRISC_INIT_LOCAL_L1_SCRATCH_SIZE (1 * 1024 + MEM_DM_CACHED_SEM_LOCK_SIZE)
+#define MEM_DRISC_BANK_TO_NOC_SCRATCH (MEM_DRISC_INIT_LOCAL_L1_BASE_SCRATCH + MEM_DRISC_INIT_LOCAL_L1_SCRATCH_SIZE)
+#define MEM_DRISC_BANK_TO_NOC_SIZE (MEM_BANK_TO_NOC_XY_SIZE + MEM_BANK_OFFSET_SIZE)
+// Cached semaphore pool (DM_LOCAL_CACHED) and its lock rows, in the top of the init-local scratch, laid out as on
+// worker cores: pool first, lock directly after it. The loader only copies init data there for sections linked at
+// MEM_LOCAL_BASE, and a CCE build links none.
+#define MEM_DRISC_SEM_CACHED_LOCK_BASE (MEM_DRISC_BANK_TO_NOC_SCRATCH - MEM_DM_CACHED_SEM_LOCK_SIZE)
+#define MEM_DRISC_SEM_CACHED_POOL_BASE (MEM_DRISC_SEM_CACHED_LOCK_BASE - MEM_DM_CACHED_SEM_SIZE)
+#if (MEM_DRISC_SEM_CACHED_POOL_BASE % 64 != 0) || (MEM_DRISC_SEM_CACHED_LOCK_BASE % 64 != 0)
+#error "DRAM chiplet CCE cached semaphore regions must start on a 64B cache line"
+#endif
+// Written by the host after drisc.cc has copied the bank tables out of the preceding scratch
+// range. It is persistent CCE-kernel configuration, not boot code or mailbox storage.
+#define MEM_DRISC_SPA_ROUTES_SIZE 128
+#define MEM_DRISC_SPA_ROUTES_BASE (MEM_DRISC_BANK_TO_NOC_SCRATCH + MEM_DRISC_BANK_TO_NOC_SIZE)
+#define MEM_DRISC_KERNEL_CONFIG_BASE (MEM_DRISC_SPA_ROUTES_BASE + MEM_DRISC_SPA_ROUTES_SIZE)
+#define MEM_DRISC_KERNEL_CONFIG_SIZE (2 * 1024)
+#define MEM_DRISC_KERNEL_BASE ((MEM_DRISC_KERNEL_CONFIG_BASE + MEM_DRISC_KERNEL_CONFIG_SIZE + 63) & ~63)
+#define MEM_DRISC_KERNEL_SIZE MEM_DM_KERNEL_SIZE
+#define MEM_DRISC_STACK_MIN_SIZE MEM_DM_STACK_MIN_SIZE
+// Metal boot hart is 0. The value is a local CPU address, so it is the same on
+// every CCE. CCE_RESET_VECTOR_BASE itself names CCE0; UMD offsets it per CCE.
+#define CCE_RESET_VECTOR_BASE 0x02000000
+#define DRISC_BOOT_HART_RESET_VECTOR CCE_RESET_VECTOR_BASE
 
 /////////////
 // Padding/alignment restriction needed in linker scripts for erisc

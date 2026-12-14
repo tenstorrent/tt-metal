@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <chrono>
 #include <future>
+#include <optional>
 #include <set>
 #include <thread>
 
@@ -38,8 +39,11 @@
 #include "tt_metal/fabric/control_plane.hpp"
 #include <experimental/fabric/fabric_types.hpp>
 #include "fabric/fabric_context.hpp"
+#include "hostdev/eth_cce_spa_routes.h"
+#include "hostdev/dram_cce_spa_routes.h"
 #include "hostdevcommon/common_values.hpp"
 #include <tt-metalium/utils/math.hpp>
+#include <tt-umd/coordinates/grendel_noc_address_resolver.hpp>
 #include <tt-umd/types/blackhole_eth.hpp>
 #include <tt-umd/types/xy_pair.hpp>
 #include <tt-umd/types/cluster_descriptor_types.hpp>
@@ -48,11 +52,129 @@ namespace tt::tt_metal {
 
 namespace {
 
+// True when this Quasar chip's soc descriptor lists ethernet cores.
+bool quasar_device_has_ethernet_cores(const Cluster& cluster, ChipId device_id) {
+    return cluster.arch() == ARCH::QUASAR && !cluster.get_soc_desc(device_id).logical_eth_core_to_chan_map.empty();
+}
+
+tt::umd::RiscType dram_core_reset_riscs(ARCH arch) {
+    // Harts only. RiscType::ALL also holds the CCE uncore and, on deassert, reprograms the DMRISC
+    // remap. SMC firmware owns both on full Grendel, and chippy owns both on the chiplet-local path.
+    return arch == ARCH::QUASAR ? tt::umd::RiscType::ALL_NEO_DMS : tt::umd::RiscType::BRISC;
+}
+
+// At exit, reset only the CCE harts and leave the uncore running, matching the state chippy bring-up leaves.
+// A full reset would also reset the uncore, and then TL1 and the DMRISC remap stay unreachable to the host
+// until another process's CreateDevice releases the uncore again.
+tt::umd::RiscType dram_core_teardown_reset_riscs(ARCH arch) {
+    return arch == ARCH::QUASAR ? tt::umd::RiscType::ALL_DATA_MOVEMENT : tt::umd::RiscType::BRISC;
+}
+
+// Port this core uses to reach SPA instance `dest`. Local GDDR stays on D2D0: that is the window
+// the remapper claims. A recorded peer route selects the port. With no topology, DRAM chiplet 0 reaches
+// any other instance through D2D1 and every other sender uses D2D0.
+uint8_t gddr_cce_port(const tt::umd::SocDescriptor& soc, uint32_t channel, uint32_t sender, uint32_t dest) {
+    if (dest == sender) {
+        return 0;
+    }
+    const auto& channels = soc.get_arch_descriptor().get_dram_chiplet_channels();
+    if (channels.empty()) {
+        return sender == 0 ? 1 : 0;
+    }
+    TT_FATAL(channel < channels.size(), "CCE channel {} has no dram_chiplet_channels entry", channel);
+    for (const auto& route : channels[channel].routes) {
+        if (route.peer_instance == dest) {
+            TT_FATAL(route.d2d < 2, "CCE GDDR route d2d {} is not 0 or 1", route.d2d);
+            return static_cast<uint8_t>(route.d2d);
+        }
+    }
+    return 0;
+}
+
+// Package SPA of HSIO 0's CCE0 SRAM: identity DMRISC windows over HSIO SPA 0x12_0400_0000 + n * tile_stride, with the
+// CCE SRAM 0x280_0000 into each tile (bringup_mmk.py programs them).
+constexpr uint64_t kEtherChipletHsioSramSpaBase = 0x12'0680'0000ULL;
+
+DramCceSpaRoutes dram_cce_spa_routes_for_channel(const metal_SocDescriptor& soc, uint32_t channel) {
+    const auto& channels = soc.get_arch_descriptor().get_dram_chiplet_channels();
+    uint32_t sender = channel;
+    if (!channels.empty()) {
+        TT_FATAL(channel < channels.size(), "CCE channel {} has no dram_chiplet_channels entry", channel);
+        sender = channels[channel].instance;
+    }
+    const tt::umd::GrendelAddressWindows windows{};
+    DramCceSpaRoutes routes{};
+    routes.gddr_d2d_base[0] = windows.dram_base;
+    routes.gddr_d2d_base[1] = windows.dram_base + DRAM_CCE_GDDR_D2D_LANE_INSTANCES * windows.dram_stride;
+    routes.gddr_instance_stride = windows.dram_stride;
+    routes.sram_spa_base = windows.dram_l1_base;
+    routes.sram_tile_stride = windows.dram_l1_stride;
+    for (uint32_t dest = 0; dest < DRAM_CCE_SPA_ROUTES_MAX_INSTANCES; ++dest) {
+        routes.gddr_d2d[dest] = gddr_cce_port(soc, channel, sender, dest);
+    }
+    // A DRAM chiplet CCE reaches Peripheral I/O chiplet HSIO SRAM through the package address the Peripheral I/O
+    // chiplet CCEs use for it.
+    const auto& arch = soc.get_arch_descriptor();
+    if (!arch.get_ether_chiplet().cores.empty()) {
+        routes.ether_chiplet_sram_base = kEtherChipletHsioSramSpaBase;
+        routes.ether_chiplet_tile_stride = arch.get_ether_chiplet().tile_stride.value_or(0);
+        routes.eth_cce_sram_size = arch.get_eth_l1_size();
+    }
+    return routes;
+}
+
+// The routes a kernel on one Peripheral I/O chiplet HSIO CCE uses, filled from the descriptor's ether_chiplet and
+// dram_chiplet_channels blocks. The Peripheral I/O chiplet sits on the D2D1 lane of the package ATT, so its DRAM
+// chiplet GDDR windows are the D2D1 ones.
+EthCceSpaRoutes eth_cce_spa_routes_for_core(const metal_SocDescriptor& soc, const tt::umd::EtherChipletCore& core) {
+    const auto& arch = soc.get_arch_descriptor();
+    const auto& ether_chiplet = arch.get_ether_chiplet();
+    const tt::umd::GrendelAddressWindows windows{};
+    EthCceSpaRoutes routes{};
+    routes.hsio_sram_base = kEtherChipletHsioSramSpaBase;
+    routes.hsio_tile_stride = ether_chiplet.tile_stride.value_or(0);
+    routes.eth_cce_sram_size = arch.get_eth_l1_size();
+    routes.dram_cce_sram_base = windows.dram_l1_base;
+    routes.dram_cce_sram_stride = windows.dram_l1_stride;
+    const size_t channels = arch.get_dram_chiplet_channels().size();
+    const uint32_t num_dram_chiplets =
+        static_cast<uint32_t>(std::min<size_t>(channels == 0 ? 2 : channels, ETH_CCE_SPA_ROUTES_MAX_DRAM_CHIPLETS));
+    routes.num_dram_chiplets = num_dram_chiplets;
+    for (uint32_t dram_chiplet = 0; dram_chiplet < num_dram_chiplets; ++dram_chiplet) {
+        routes.dram_chiplet_gddr_base[dram_chiplet] =
+            windows.dram_base + (DRAM_CCE_GDDR_D2D_LANE_INSTANCES + dram_chiplet) * windows.dram_stride;
+    }
+    routes.hsio = core.hsio;
+    for (const auto& c : ether_chiplet.cores) {
+        routes.num_hsio += c.eth_cce == 0 ? 1 : 0;
+    }
+    return routes;
+}
+
+std::optional<uint32_t> dram_channel_for_translated_core(const metal_SocDescriptor& soc, const CoreCoord& translated) {
+    // Matches get_metal_dram_cores: once any view is programmable, only those views are CCE cores.
+    const bool only_programmable = soc.arch == tt::ARCH::QUASAR && soc.has_programmable_dram_views();
+    for (size_t view = 0; view < soc.dram_bank_endpoint_coords.size(); ++view) {
+        if (only_programmable && !soc.is_dram_view_programmable(static_cast<int>(view))) {
+            continue;
+        }
+        for (const auto& endpoint : soc.dram_bank_endpoint_coords[view]) {
+            if (endpoint.x == translated.x && endpoint.y == translated.y) {
+                return static_cast<uint32_t>(soc.get_channel_for_dram_view(static_cast<int>(view)));
+            }
+        }
+    }
+    return std::nullopt;
+}
+
 int firmware_wait_timeout_ms(const llrt::RunTimeOptions& rtoptions) {
     // Default timeout for real silicon.
     constexpr int kDefaultTimeoutMs = 10'000;
     // Functional sim (.so) is slower than silicon; sometimes 10s is not enough, so use half a minute.
     constexpr int kFunctionalSimTimeoutMs = 30'000;
+    // SiVal AXI emulation reports firmware completion after the host has finished loading it.
+    // JTAG takes 15 to 20 ms per 32-bit access, so its completion polls are slower still.
+    constexpr int kEmulatorTimeoutMs = 60'000;
 
     if (rtoptions.get_simulator_enabled()) {
         // RTL sim directory backends are event-driven and much slower than functional ttsim (.so).
@@ -64,6 +186,10 @@ int firmware_wait_timeout_ms(const llrt::RunTimeOptions& rtoptions) {
                        : 0;
         }
         return kFunctionalSimTimeoutMs;
+    }
+    if (rtoptions.get_target_device() == tt::TargetDevice::EmuAxi ||
+        rtoptions.get_target_device() == tt::TargetDevice::GrendelJtag) {
+        return kEmulatorTimeoutMs;
     }
     return kDefaultTimeoutMs;
 }
@@ -456,12 +582,12 @@ void RiscFirmwareInitializer::assert_inactive_ethernet_cores(tt::ChipId device_i
     }
 }
 
-void RiscFirmwareInitializer::assert_dram_cores(tt::ChipId device_id) {
+void RiscFirmwareInitializer::assert_dram_cores(tt::ChipId device_id, tt::umd::RiscType riscs) {
     bool has_dram_fw = hal_.has_programmable_core_type(HalProgrammableCoreType::DRAM);
     if (has_dram_fw) {
         const auto& soc_d = cluster_.get_soc_desc(device_id);
         for (const auto& virtual_core : soc_d.get_metal_dram_cores(CoordSystem::TRANSLATED)) {
-            cluster_.assert_risc_reset_at_core(tt_cxy_pair(device_id, virtual_core), tt::umd::RiscType::BRISC);
+            cluster_.assert_risc_reset_at_core(tt_cxy_pair(device_id, virtual_core), riscs);
         }
     }
 }
@@ -556,7 +682,7 @@ void RiscFirmwareInitializer::reset_cores(tt::ChipId device_id) {
     }
 
     assert_tensix_workers_impl(device_id);
-    assert_dram_cores(device_id);
+    assert_dram_cores(device_id, dram_core_reset_riscs(cluster_.arch()));
     assert_dispatch_cores(device_id);
     if (has_flag(descriptor_->fabric_manager(), tt_fabric::FabricManagerMode::INIT_FABRIC)) {
         assert_inactive_ethernet_cores(device_id);
@@ -570,7 +696,7 @@ void RiscFirmwareInitializer::assert_cores(tt::ChipId device_id) {
         assert_active_ethernet_cores_to_reset(device_id);
     }
     assert_inactive_ethernet_cores(device_id);
-    assert_dram_cores(device_id);
+    assert_dram_cores(device_id, dram_core_teardown_reset_riscs(cluster_.arch()));
     assert_dispatch_cores(device_id);
 }
 
@@ -1316,13 +1442,17 @@ void RiscFirmwareInitializer::initialize_firmware(
         }
         case HalProgrammableCoreType::ACTIVE_ETH:
         case HalProgrammableCoreType::IDLE_ETH: {
-            if (!has_flag(descriptor_->fabric_manager(), tt_fabric::FabricManagerMode::INIT_FABRIC)) {
+            // Quasar ethernet cores initialize without fabric-manager init.
+            const bool quasar_ethernet = quasar_device_has_ethernet_cores(cluster_, device_id);
+            if (!quasar_ethernet &&
+                !has_flag(descriptor_->fabric_manager(), tt_fabric::FabricManagerMode::INIT_FABRIC)) {
                 break;
             }
             const bool is_idle_eth = core_type == HalProgrammableCoreType::IDLE_ETH;
             const bool is_active_eth = !is_idle_eth;
-            tt::umd::RiscType reset_val = tt::umd::RiscType::ALL_TENSIX;
-            if (is_active_eth) {
+            tt::umd::RiscType reset_val =
+                quasar_ethernet ? tt::umd::RiscType::ALL_NEO_DMS : tt::umd::RiscType::ALL_TENSIX;
+            if (is_active_eth && !quasar_ethernet) {
                 reset_val &= ~tt::umd::RiscType::ERISC0;
             }
             if (is_idle_eth or !hal_.get_eth_fw_is_cooperative()) {
@@ -1330,8 +1460,12 @@ void RiscFirmwareInitializer::initialize_firmware(
             }
             if (not rtoptions_.get_skip_loading_fw()) {
                 for (uint32_t processor_class = 0; processor_class < processor_class_count; processor_class++) {
-                    auto num_build_states = hal_.get_processor_types_count(core_type_idx, processor_class);
+                    auto num_build_states = hal_.get_processor_class_num_fw_binaries(core_type_idx, processor_class);
                     for (uint32_t eriscv_id = 0; eriscv_id < num_build_states; eriscv_id++) {
+                        if (is_idle_eth && quasar_ethernet &&
+                            eriscv_id != cluster_.get_eth_cce(device_id, virtual_core)) {
+                            continue;  // One image per CCE; load only this core's.
+                        }
                         auto fw_path = build_env_manager.get_firmware_binary_path(
                             device_id, core_type_idx, processor_class, eriscv_id);
                         const ll_api::memory& binary_mem = llrt::get_risc_binary(fw_path);
@@ -1369,6 +1503,40 @@ void RiscFirmwareInitializer::initialize_firmware(
                         fw_stage_addr + (slot * sizeof(uint32_t)));
                 }
             }
+            if (quasar_ethernet && is_idle_eth) {
+                const auto& soc_k = cluster_.get_soc_desc(device_id);
+                const auto& ether_chiplet = soc_k.get_arch_descriptor().get_ether_chiplet();
+                const tt_xy_pair noc0 = soc_k.translate_coord_to(
+                    tt_xy_pair(virtual_core.x, virtual_core.y), CoordSystem::TRANSLATED, CoordSystem::NOC0);
+                for (const auto& ether_chiplet_core : ether_chiplet.cores) {
+                    if (ether_chiplet_core.coord == noc0) {
+                        // After the bank-to-NOC scratch, the same place the DRAM chiplet routes use. CCE-relative
+                        // address.
+                        const EthCceSpaRoutes routes = eth_cce_spa_routes_for_core(soc_k, ether_chiplet_core);
+                        const uint64_t routes_addr =
+                            hal_.get_dev_addr(
+                                HalProgrammableCoreType::IDLE_ETH, HalL1MemAddrType::BANK_TO_NOC_SCRATCH) +
+                            hal_.get_dev_size(HalProgrammableCoreType::IDLE_ETH, HalL1MemAddrType::BANK_TO_NOC_SCRATCH);
+                        cluster_.write_core(&routes, sizeof(routes), tt_cxy_pair(device_id, virtual_core), routes_addr);
+                        break;
+                    }
+                }
+            }
+            if (quasar_ethernet) {
+                // All eight harts start together, and the completion word is 0. The L1 wipe leaves it at 0, so seed
+                // INIT or hart 0 treats the other harts as finished before they have written their slots.
+                const auto factory = hal_.get_dev_msgs_factory(core_type);
+                const uint64_t mailbox_addr = hal_.get_dev_addr(core_type, HalL1MemAddrType::MAILBOX);
+                const uint64_t subordinate_sync_addr =
+                    mailbox_addr +
+                    factory.offset_of<dev_msgs::mailboxes_t>(dev_msgs::mailboxes_t::Field::subordinate_sync);
+                const uint64_t subordinate_init = dev_msgs::RUN_SYNC_MSG_ALL_SUBORDINATES_DMS_INIT;
+                cluster_.write_core(
+                    &subordinate_init,
+                    sizeof(subordinate_init),
+                    tt_cxy_pair(device_id, virtual_core),
+                    subordinate_sync_addr);
+            }
             if (core_type == HalProgrammableCoreType::ACTIVE_ETH) {
                 DeviceAddr mailbox_addr = hal_.get_dev_addr(core_type, HalL1MemAddrType::MAILBOX);
                 auto factory = hal_.get_dev_msgs_factory(core_type);
@@ -1380,15 +1548,19 @@ void RiscFirmwareInitializer::initialize_firmware(
 
             if (hal_.get_eth_fw_is_cooperative() || core_type != HalProgrammableCoreType::ACTIVE_ETH ||
                 !rtoptions_.get_enable_2_erisc_mode()) {
-                if (is_idle_eth) {
+                if (is_idle_eth && !quasar_ethernet) {
                     // Disable all ERISC interrupts on idle eth: base FW interrupts can corrupt PC when
                     // we switch to runtime FW. Must happen before we write PC and deassert.
                     disable_eth_interrupts(device_id, virtual_core);
                 }
+                uint32_t fw_launch_addr_value = jit_build_config.fw_launch_addr_value;
+                if (is_idle_eth && quasar_ethernet) {
+                    // The CCE's image is linked at its native SRAM base.
+                    fw_launch_addr_value += cluster_.get_eth_cce(device_id, virtual_core) *
+                                            hal_.get_dev_size(core_type, HalL1MemAddrType::BASE);
+                }
                 cluster_.write_reg(
-                    &jit_build_config.fw_launch_addr_value,
-                    tt_cxy_pair(device_id, virtual_core),
-                    jit_build_config.fw_launch_addr);
+                    &fw_launch_addr_value, tt_cxy_pair(device_id, virtual_core), jit_build_config.fw_launch_addr);
             } else {
                 constexpr uint32_t mailbox_index = 0;
                 tt::llrt::internal_::send_msg_to_eth_mailbox(
@@ -1404,10 +1576,11 @@ void RiscFirmwareInitializer::initialize_firmware(
             break;
         }
         case HalProgrammableCoreType::DRAM: {
-            cluster_.assert_risc_reset_at_core(tt_cxy_pair(device_id, virtual_core), tt::umd::RiscType::BRISC);
+            cluster_.assert_risc_reset_at_core(
+                tt_cxy_pair(device_id, virtual_core), dram_core_reset_riscs(cluster_.arch()));
             if (not rtoptions_.get_skip_loading_fw()) {
                 for (uint32_t processor_class = 0; processor_class < processor_class_count; processor_class++) {
-                    auto num_build_states = hal_.get_processor_types_count(core_type_idx, processor_class);
+                    auto num_build_states = hal_.get_processor_class_num_fw_binaries(core_type_idx, processor_class);
                     for (uint32_t drisc_id = 0; drisc_id < num_build_states; drisc_id++) {
                         auto fw_path = build_env_manager.get_firmware_binary_path(
                             device_id, core_type_idx, processor_class, drisc_id);
@@ -1434,6 +1607,14 @@ void RiscFirmwareInitializer::initialize_firmware(
                 hal_.get_dev_noc_addr(HalProgrammableCoreType::DRAM, HalL1MemAddrType::LAUNCH_MSG_BUFFER_RD_PTR);
             uint64_t go_message_index_addr =
                 hal_.get_dev_noc_addr(HalProgrammableCoreType::DRAM, HalL1MemAddrType::GO_MSG_INDEX);
+            const auto factory = hal_.get_dev_msgs_factory(HalProgrammableCoreType::DRAM);
+            const uint64_t mailbox_addr =
+                hal_.get_dev_noc_addr(HalProgrammableCoreType::DRAM, HalL1MemAddrType::MAILBOX);
+            const uint64_t subordinate_sync_addr =
+                mailbox_addr + factory.offset_of<dev_msgs::mailboxes_t>(dev_msgs::mailboxes_t::Field::subordinate_sync);
+            const uint64_t fw_shared_globals_ready_addr =
+                mailbox_addr +
+                factory.offset_of<dev_msgs::mailboxes_t>(dev_msgs::mailboxes_t::Field::fw_shared_globals_ready);
             cluster_.write_core(
                 init_launch_msg_data.data(),
                 init_launch_msg_data.size(),
@@ -1443,6 +1624,18 @@ void RiscFirmwareInitializer::initialize_firmware(
             uint32_t zero = 0;
             cluster_.write_core(&zero, sizeof(uint32_t), tt_cxy_pair(device_id, virtual_core), launch_msg_rd_ptr_addr);
             cluster_.write_core(&zero, sizeof(uint32_t), tt_cxy_pair(device_id, virtual_core), go_message_index_addr);
+            const uint64_t subordinate_init = dev_msgs::RUN_SYNC_MSG_ALL_SUBORDINATES_DMS_INIT;
+            cluster_.write_core(
+                &subordinate_init,
+                sizeof(subordinate_init),
+                tt_cxy_pair(device_id, virtual_core),
+                subordinate_sync_addr);
+            const uint8_t shared_globals_wait = dev_msgs::SHARED_GLOBALS_READY_WAIT;
+            cluster_.write_core(
+                &shared_globals_wait,
+                sizeof(shared_globals_wait),
+                tt_cxy_pair(device_id, virtual_core),
+                fw_shared_globals_ready_addr);
 
             // Write reset PC (register address, no L1 NOC offset needed)
             cluster_.write_reg(
@@ -1508,28 +1701,33 @@ void RiscFirmwareInitializer::initialize_and_launch_firmware(tt::ChipId device_i
     auto go_msg = dev_msgs_factory.create<dev_msgs::go_msg_t>();
     go_msg.view().signal() = dev_msgs::RUN_MSG_INIT;
 
-    for (uint32_t y = 0; y < logical_grid_size.y; y++) {
-        for (uint32_t x = 0; x < logical_grid_size.x; x++) {
-            CoreCoord logical_core(x, y);
-            CoreCoord worker_core =
-                cluster_.get_virtual_coordinate_from_logical_coordinates(device_id, logical_core, CoreType::WORKER);
-            core_info.view().absolute_logical_x() = logical_core.x;
-            core_info.view().absolute_logical_y() = logical_core.y;
-            cluster_.write_core_immediate(
-                core_info.data(),
-                core_info.size(),
-                {static_cast<size_t>(device_id), worker_core},
-                hal_.get_dev_addr(
-                    llrt::get_core_type(descriptor_->env_impl(), device_id, worker_core), HalL1MemAddrType::CORE_INFO));
-            not_done_cores.insert(worker_core);
+    // A package with no Tensix cores (e.g. a standalone DRAM chiplet) has no worker grid: there is no
+    // logical (0, 0) to resolve to a virtual core, and no worker firmware to place.
+    if (logical_grid_size.x > 0 && logical_grid_size.y > 0) {
+        for (uint32_t y = 0; y < logical_grid_size.y; y++) {
+            for (uint32_t x = 0; x < logical_grid_size.x; x++) {
+                CoreCoord logical_core(x, y);
+                CoreCoord worker_core =
+                    cluster_.get_virtual_coordinate_from_logical_coordinates(device_id, logical_core, CoreType::WORKER);
+                core_info.view().absolute_logical_x() = logical_core.x;
+                core_info.view().absolute_logical_y() = logical_core.y;
+                cluster_.write_core_immediate(
+                    core_info.data(),
+                    core_info.size(),
+                    {static_cast<size_t>(device_id), worker_core},
+                    hal_.get_dev_addr(
+                        llrt::get_core_type(descriptor_->env_impl(), device_id, worker_core),
+                        HalL1MemAddrType::CORE_INFO));
+                not_done_cores.insert(worker_core);
+            }
         }
+        CoreCoord start_core =
+            cluster_.get_virtual_coordinate_from_logical_coordinates(device_id, CoreCoord(0, 0), CoreType::WORKER);
+        CoreCoord end_core = cluster_.get_virtual_coordinate_from_logical_coordinates(
+            device_id, CoreCoord(logical_grid_size.x - 1, logical_grid_size.y - 1), CoreType::WORKER);
+        initialize_firmware(
+            device_id, HalProgrammableCoreType::TENSIX, start_core, launch_msg.view(), go_msg.view(), end_core);
     }
-    CoreCoord start_core =
-        cluster_.get_virtual_coordinate_from_logical_coordinates(device_id, CoreCoord(0, 0), CoreType::WORKER);
-    CoreCoord end_core = cluster_.get_virtual_coordinate_from_logical_coordinates(
-        device_id, CoreCoord(logical_grid_size.x - 1, logical_grid_size.y - 1), CoreType::WORKER);
-    initialize_firmware(
-        device_id, HalProgrammableCoreType::TENSIX, start_core, launch_msg.view(), go_msg.view(), end_core);
 
     std::unordered_set<CoreCoord> dispatch_not_done_cores;
     if (hal_.has_programmable_core_type(HalProgrammableCoreType::DISPATCH) &&
@@ -1563,6 +1761,9 @@ void RiscFirmwareInitializer::initialize_and_launch_firmware(tt::ChipId device_i
         }
     }
 
+    const bool has_quasar_ethernet = quasar_device_has_ethernet_cores(cluster_, device_id);
+    std::unordered_set<CoreCoord> multi_risc_active_eth_cores;
+
     for (const auto& eth_core : this->get_control_plane_().get_active_ethernet_cores(device_id)) {
         static std::vector<uint32_t> zero_vec_erisc_init(
             hal_.get_dev_size(HalProgrammableCoreType::ACTIVE_ETH, HalL1MemAddrType::APP_SYNC_INFO) / sizeof(uint32_t),
@@ -1585,7 +1786,6 @@ void RiscFirmwareInitializer::initialize_and_launch_firmware(tt::ChipId device_i
     go_msg = dev_msgs_factory.create<dev_msgs::go_msg_t>();
     go_msg.view().signal() = dev_msgs::RUN_MSG_INIT;
 
-    std::unordered_set<CoreCoord> multi_risc_active_eth_cores;
     for (const auto& eth_core : this->get_control_plane_().get_active_ethernet_cores(device_id)) {
         CoreCoord virtual_core =
             cluster_.get_virtual_coordinate_from_logical_coordinates(device_id, eth_core, CoreType::ETH);
@@ -1656,6 +1856,16 @@ void RiscFirmwareInitializer::initialize_and_launch_firmware(tt::ChipId device_i
                 virtual_dram_core,
                 dram_launch_msg.view(),
                 dram_go_msg.view());
+            if (cluster_.arch() == ARCH::QUASAR) {
+                const auto dram_channel = dram_channel_for_translated_core(soc_d, virtual_dram_core);
+                TT_FATAL(dram_channel.has_value(), "DRAM core {} has no programmable view", virtual_dram_core.str());
+                const DramCceSpaRoutes routes = dram_cce_spa_routes_for_channel(soc_d, *dram_channel);
+                const uint64_t routes_addr =
+                    hal_.get_dev_noc_addr(HalProgrammableCoreType::DRAM, HalL1MemAddrType::BANK_TO_NOC_SCRATCH) +
+                    hal_.get_dev_size(HalProgrammableCoreType::DRAM, HalL1MemAddrType::BANK_TO_NOC_SCRATCH);
+                cluster_.write_core(
+                    &routes, sizeof(routes), {static_cast<size_t>(device_id), virtual_dram_core}, routes_addr);
+            }
             dram_not_done_cores.insert(virtual_dram_core);
         }
     }
@@ -1668,7 +1878,12 @@ void RiscFirmwareInitializer::initialize_and_launch_firmware(tt::ChipId device_i
         }
 
         tt::umd::RiscType reset_val;
-        if (cluster_.arch() == ARCH::QUASAR) {
+        if (has_quasar_ethernet) {
+            const auto core_type = llrt::get_core_type(descriptor_->env_impl(), device_id, worker_core);
+            const bool ethernet_core =
+                core_type == HalProgrammableCoreType::ACTIVE_ETH || core_type == HalProgrammableCoreType::IDLE_ETH;
+            reset_val = ethernet_core ? tt::umd::RiscType::ALL_NEO_DMS : tt::umd::RiscType::ALL;
+        } else if (cluster_.arch() == ARCH::QUASAR) {
             reset_val = tt::umd::RiscType::ALL;
         } else {
             reset_val = tt::umd::RiscType::BRISC;
@@ -1679,7 +1894,7 @@ void RiscFirmwareInitializer::initialize_and_launch_firmware(tt::ChipId device_i
         cluster_.deassert_risc_reset_at_core(tt_cxy_pair(device_id, worker_core), reset_val);
     }
     for (const auto& dram_core : dram_not_done_cores) {
-        cluster_.deassert_risc_reset_at_core(tt_cxy_pair(device_id, dram_core), tt::umd::RiscType::BRISC);
+        cluster_.deassert_risc_reset_at_core(tt_cxy_pair(device_id, dram_core), dram_core_reset_riscs(cluster_.arch()));
     }
     for (const auto& dispatch_core : dispatch_not_done_cores) {
         cluster_.deassert_risc_reset_at_core(tt_cxy_pair(device_id, dispatch_core), tt::umd::RiscType::ALL);

@@ -341,6 +341,8 @@ void ConfigureProgramWithoutLaunch(
                 logical_core,
                 kernel_config_buffer);
             auto physical_core = device->virtual_core_from_logical_core(logical_core, core_type);
+            ShiftKernelTextOffsetsToEthCce(
+                local_launch_msg, hal, metal_ctx.get_cluster(), programmable_core_type_index, device_id, physical_core);
             slow_dispatch::WriteLaunchMsgToCore(
                 *device, physical_core, local_launch_msg.view(), kg->go_msg.view(), /*send_go=*/false);
         }
@@ -425,6 +427,8 @@ void SendCompiledProgramGo(
                 kernel_config_buffer);
 
             auto physical_core = device->virtual_core_from_logical_core(logical_core, core_type);
+            ShiftKernelTextOffsetsToEthCce(
+                local_launch_msg, hal, metal_ctx.get_cluster(), programmable_core_type_index, device_id, physical_core);
             slow_dispatch::WriteLaunchMsgToCore(
                 *device,
                 physical_core,
@@ -642,18 +646,35 @@ KernelHandle CreateEthernetKernel(
     const EthernetConfig& config) {
     HalProgrammableCoreType eth_core_type =
         config.eth_mode == Eth::IDLE ? HalProgrammableCoreType::IDLE_ETH : HalProgrammableCoreType::ACTIVE_ETH;
-    const DataMovementConfigStatus& data_movement_config_status =
-        CheckDataMovementConfig(eth_core_type, program, core_range_set);
-    const bool are_both_riscv_in_use =
-        data_movement_config_status.riscv0_in_use && data_movement_config_status.riscv1_in_use;
-    const bool are_both_noc_in_use = data_movement_config_status.noc0_in_use && data_movement_config_status.noc1_in_use;
-
-    TT_FATAL(
-        config.processor == DataMovementProcessor::RISCV_0 || config.processor == DataMovementProcessor::RISCV_1,
-        "EthernetKernel creation failure: Ethernet kernels can only be created on DM0 or DM1 processors.");
-
     const ContextId context_id = program.impl().get_context_id();
     auto& metal_context = MetalContext::instance(context_id);
+    // Wormhole and Blackhole dedicate one NOC to each of their one or two ERISCs, and two kernels on the
+    // same NOC hang. A Quasar CCE has eight DMs and does not pair them with the two NOCs. DramKernel
+    // already allows every processor on such a core.
+    const uint32_t num_processors = metal_context.hal().get_num_risc_processors(eth_core_type);
+    if (num_processors <= 2) {
+        const DataMovementConfigStatus& data_movement_config_status =
+            CheckDataMovementConfig(eth_core_type, program, core_range_set);
+        const bool are_both_riscv_in_use =
+            data_movement_config_status.riscv0_in_use && data_movement_config_status.riscv1_in_use;
+        const bool are_both_noc_in_use =
+            data_movement_config_status.noc0_in_use && data_movement_config_status.noc1_in_use;
+
+        TT_FATAL(
+            config.processor == DataMovementProcessor::RISCV_0 || config.processor == DataMovementProcessor::RISCV_1,
+            "EthernetKernel creation failure: Ethernet kernels can only be created on DM0 or DM1 processors.");
+        TT_FATAL(
+            !(are_both_riscv_in_use),
+            "EthernetKernel creation failure: Cannot create data movement kernel for {} across specified "
+            "cores because both data movement processors are in use!",
+            kernel_src.source_);
+        TT_FATAL(
+            !(are_both_noc_in_use),
+            "EthernetKernel creation failure: Cannot create data movement kernels for {} across specified "
+            "cores because both NOCs are in use!",
+            kernel_src.source_);
+    }
+
     std::shared_ptr<Kernel> kernel = std::make_shared<EthernetKernel>(context_id, kernel_src, core_range_set, config);
 
     // Inject all fabric-related defines (routing mode, UDM mode, dynamic header sizes, etc.)
@@ -676,17 +697,7 @@ KernelHandle CreateEthernetKernel(
         "Update DataMovementProcessor in the config.",
         kernel->name(),
         enchantum::to_string(config.processor),
-        metal_context.hal().get_num_risc_processors(eth_core_type));
-    TT_FATAL(
-        !(are_both_riscv_in_use),
-        "EthernetKernel creation failure: Cannot create data movement kernel for {} across specified "
-        "cores because both data movement processors are in use!",
-        kernel->name());
-    TT_FATAL(
-        !(are_both_noc_in_use),
-        "EthernetKernel creation failure: Cannot create data movement kernels for {} across specified "
-        "cores because both NOCs are in use!",
-        kernel->name());
+        num_processors);
 
     //
     // Valid configurations for Blackhole ERISC
@@ -836,7 +847,8 @@ static KernelHandle CreateDramKernel(
     Program& program, const KernelSource& kernel_src, const CoreRangeSet& core_range_set, const DramConfig& config) {
     const ContextId context_id = program.impl().get_context_id();
     auto& metal_context = MetalContext::instance(context_id);
-    TT_FATAL(metal_context.get_cluster().arch() == ARCH::BLACKHOLE, "DramKernel is only supported on Blackhole.");
+    const ARCH arch = metal_context.get_cluster().arch();
+    TT_FATAL(arch != ARCH::WORMHOLE_B0, "DramKernel is not supported on Wormhole.");
     TT_FATAL(
         metal_context.hal().has_programmable_core_type(HalProgrammableCoreType::DRAM),
         "DRAM programmable cores are off: {}",
@@ -860,6 +872,11 @@ static KernelHandle CreateDramKernel(
             }
         }
     }
+    TT_FATAL(
+        ttsl::as_underlying_type<DataMovementProcessor>(config.processor) <
+            metal_context.hal().get_num_risc_processors(HalProgrammableCoreType::DRAM),
+        "DramKernel creation failure: DRAM core only has {} processors.",
+        metal_context.hal().get_num_risc_processors(HalProgrammableCoreType::DRAM));
     std::shared_ptr<Kernel> kernel = std::make_shared<DramKernel>(context_id, kernel_src, core_range_set, config);
     return program.impl().add_kernel(kernel, HalProgrammableCoreType::DRAM);
 }
