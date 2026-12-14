@@ -19,18 +19,12 @@
 
 // named compile-time args (moe_tail_named_args; moe_tail_program_factory engine_workload, the ports' list)
 constexpr uint32_t row_tiles_per_chunk = get_named_compile_time_arg_val(moe_tail_named_args::kRowTilesPerChunk);
-constexpr uint32_t engine_columns = get_named_compile_time_arg_val(moe_tail_named_args::kEngineColumns);
 // (the fabric's max payload / a tile)
 constexpr uint32_t tiles_per_packet = get_named_compile_time_arg_val(moe_tail_named_args::kTilesPerPacket);
-constexpr uint32_t max_steps = get_named_compile_time_arg_val(moe_tail_named_args::kMaxSteps);
-constexpr uint32_t max_share_tiles = get_named_compile_time_arg_val(moe_tail_named_args::kMaxShareTiles);
-constexpr uint32_t transport_mask = get_named_compile_time_arg_val(moe_tail_named_args::kTransportMask);
 // Staging slots are page-aligned even when the payload ends halfway through a tile.
 constexpr uint32_t staging_pages = transport_mask ? 4 : tiles_per_packet;
 constexpr uint32_t num_pairs = get_named_compile_time_arg_val(moe_tail_named_args::kNumPairs);
 constexpr uint32_t landed_group_columns = get_named_compile_time_arg_val(moe_tail_named_args::kLandedGroupColumns);
-// (row blocks: the kernels' own loop)
-constexpr uint32_t row_blocks = get_named_compile_time_arg_val(moe_tail_named_args::kRowBlocks);
 // landing slots and staging pages: bfloat16 tiles
 constexpr uint32_t tile_bytes = moe_block_tiles::kBf16TileBytes;
 // the engine's step words (this call's, CB_STEP_WORDS after the landing CB: one address on every engine and port

@@ -28,6 +28,10 @@ void check_dram_interleaved(
 
 void check_shape(const Tensor& tensor, const char* what, uint32_t rows, uint32_t columns) {
     const auto& shape = tensor.logical_shape();
+    TT_FATAL(tensor.padded_shape() == shape, "moe_tail: {} must have compact rows", what);
+    if (tensor.layout() == Layout::TILE) {
+        TT_FATAL(tensor.tensor_spec().tile() == tt::tt_metal::Tile(), "moe_tail: {} must use 32x32 tiles", what);
+    }
     TT_FATAL(
         shape.rank() == 4 && shape[0] == 1 && shape[1] == 1 && shape[2] == rows && shape[3] == columns,
         "moe_tail: {} must be [1, 1, {}, {}], got {}",

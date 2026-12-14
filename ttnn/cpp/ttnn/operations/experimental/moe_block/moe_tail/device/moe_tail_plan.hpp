@@ -162,15 +162,13 @@ struct TailEngineGeometry {
     uint32_t max_steps = 0;                  // the most row tiles (steps) a pair has
     uint32_t max_own_steps = 0;              // the most of them from this chip's own rows
     uint32_t k_half_tiles = 0;               // latent_tiles / 2
-    uint32_t max_column_tiles = 0;           // the most output tiles an engine column has (<= 7: DEST)
+    uint32_t max_column_tiles = 0;           // the most output tiles an engine column has
     uint32_t finished_ring_pages = 0;        // the finished columns' FIFOs: a multiple of every core's finished count
     uint32_t max_share_tiles = 0;            // the most K tiles a column's share has
     uint32_t ring_slots = 0;                 // the z ring's and the squares' slots
     std::vector<uint32_t> steps, own_steps;  // per pair
-    std::vector<uint32_t> column_tiles, column_first_tile, finished_counts;
-    std::vector<std::pair<uint32_t, uint32_t>> k_halves, w_k_ranges, share_k_ranges;
-    // per column: (offset, count) of the columns half 0 / 1 finishes
-    std::vector<std::array<std::pair<uint32_t, uint32_t>, 2>> finished_columns;
+    std::vector<uint32_t> finished_counts;
+    std::vector<std::pair<uint32_t, uint32_t>> column_ranges, w_k_ranges, share_k_ranges;
     uint32_t arena_bytes = 0;
 
     // capacity_bytes: the L1 the engine's CBs may take; ring_slots is the most that fit (>= min(2, max_steps)).
@@ -205,14 +203,14 @@ struct TailEnginePlan {
     uint32_t transport_mask = 0;
     uint32_t landed_group_columns = kLandedGroupColumns;
     uint32_t poll_bytes() const { return (1 + geometry.engine_columns) * 16; }
-    uint32_t staging_pages_per_packet() const { return transport_mask ? 4 : tiles_per_packet; }
+    uint32_t staging_pages() const {
+        return moe_tail_transport::kStagingPackets * (transport_mask ? 4 : tiles_per_packet);
+    }
+    uint32_t resident_blocks = 1;  // independent landing windows on both engine and ports
 
     // Keep every row contiguous but move the lower K half one worker right
     // to provide a second column for fabric ports.
     bool shift_lower_half() const { return transport_mask == moe_tail_transport::kRectangular; }
-    // On the rectangular eight-step schedule the widest column can
-    // finish on five unused edge workers without displacing the ports.
-    bool edge_finish = false;
     // Rectangular calls use one port layout across all chips. The folded
     // two-block engine selects first-row workers separately for each chip.
     RowPorts ports;
