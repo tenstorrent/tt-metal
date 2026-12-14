@@ -27,6 +27,7 @@ from tests.ttnn.unit_tests.operations.data_movement.data_movement_test_utils imp
     bfloat16_with_special_bits,
     block_shards,
     contiguous_1d_shards,
+    convertible_input,
     full_range_input,
     int8_with_min_value,
     one_exponent_input,
@@ -938,6 +939,139 @@ def test_permute_bfloat4_round_trip(device, dims):
     output = ttnn.to_torch(output_tensor)
     assert output.shape == expected.shape, f"Expected {expected.shape}, got {output.shape}"
     assert_equal(expected, output)
+
+
+@pytest.mark.parametrize("output_memory_config", [ttnn.L1_MEMORY_CONFIG, None], ids=["l1_output", "default_output"])
+@pytest.mark.parametrize(
+    "dims",
+    [(2, 0, 1, 3), (3, 0, 1, 2), (1, 2, 0, 3), (2, 3, 1, 0), (1, 0, 2, 3), (0, 2, 1, 3), (0, 2, 3, 1), (0, 3, 1, 2)],
+)
+@pytest.mark.parametrize(
+    "strategy, core_grid",
+    [
+        (ttnn.ShardStrategy.HEIGHT, ttnn.CoreGrid(y=1, x=4)),
+        (ttnn.ShardStrategy.WIDTH, ttnn.CoreGrid(y=1, x=2)),
+        (ttnn.ShardStrategy.BLOCK, ttnn.CoreGrid(y=2, x=2)),
+    ],
+    ids=["height", "width", "block"],
+)
+@pytest.mark.parametrize("dtype", _BLOCK_FLOATS)
+def test_permute_sharded_block_float(device, dtype, strategy, core_grid, dims, output_memory_config):
+    """Sharded bfloat8_b / bfloat4_b permute (#67720)."""
+    shape = (4, 1, 64, 64)
+    sharded = ttnn.create_sharded_memory_config(shape=shape, core_grid=core_grid, strategy=strategy)
+    input_tensor = ttnn.from_torch(
+        convertible_input(shape, dtype, dtype),
+        dtype=dtype,
+        layout=ttnn.TILE_LAYOUT,
+        device=device,
+        memory_config=sharded,
+    )
+    expected = ttnn.to_torch(input_tensor).permute(dims).contiguous()
+    if output_memory_config is None:
+        if dims == (2, 3, 1, 0):
+            pytest.skip("The padded sharded output of this permute needs 8 MB of L1 per core, for any dtype")
+        output_tensor = ttnn.permute(input_tensor, dims)
+        bfloat16_output = ttnn.permute(ttnn.typecast(input_tensor, ttnn.bfloat16), dims)
+        assert output_tensor.memory_config() == bfloat16_output.memory_config()
+    else:
+        output_tensor = ttnn.permute(input_tensor, dims, memory_config=output_memory_config)
+    assert output_tensor.dtype == dtype, f"Unexpected dtype: {output_tensor.dtype}"
+    output = ttnn.to_torch(output_tensor)
+    assert output.shape == expected.shape, f"Expected {expected.shape}, got {output.shape}"
+    assert_equal(expected, output)
+
+
+def _height_sharded_on_four_cores(buffer_type):
+    return ttnn.MemoryConfig(
+        ttnn.TensorMemoryLayout.HEIGHT_SHARDED,
+        buffer_type,
+        ttnn.ShardSpec(
+            ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(3, 0))}),
+            (64, 64),
+            ttnn.ShardOrientation.ROW_MAJOR,
+        ),
+    )
+
+
+@pytest.mark.parametrize("dims", [(1, 2, 3, 0), (1, 2, 0, 3), (0, 2, 1, 3)])
+@pytest.mark.parametrize("dtype", _BLOCK_FLOATS)
+def test_permute_sharded_block_float_unaligned_width(device, dtype, dims, expect_error):
+    """A last dim that is not a multiple of 16 makes the conversion back from bfloat16 zero the tile padding first.
+    The primitive path converts in DRAM, so it works with a sharded output. The HC transpose converts on the sharded
+    tensor and hits the Memory Support limit in the ttnn.permute docstring, while an interleaved output works."""
+    shape = (4, 1, 64, 50)
+    input_tensor = ttnn.from_torch(
+        convertible_input(shape, dtype, dtype),
+        dtype=dtype,
+        layout=ttnn.TILE_LAYOUT,
+        device=device,
+        memory_config=_height_sharded_on_four_cores(ttnn.BufferType.L1),
+    )
+    expected = ttnn.to_torch(input_tensor).permute(dims).contiguous()
+    if dims == (0, 2, 1, 3):
+        with expect_error(RuntimeError, "N_slices > 1 not yet supported"):
+            ttnn.permute(input_tensor, dims)
+        output = ttnn.permute(input_tensor, dims, memory_config=ttnn.L1_MEMORY_CONFIG)
+    else:
+        output = ttnn.permute(input_tensor, dims)
+        bfloat16_output = ttnn.permute(ttnn.typecast(input_tensor, ttnn.bfloat16), dims)
+        assert output.memory_config() == bfloat16_output.memory_config()
+    assert output.dtype == dtype, f"Unexpected dtype: {output.dtype}"
+    assert_equal(expected, ttnn.to_torch(output))
+
+
+@pytest.mark.parametrize("output_memory_config", [ttnn.L1_MEMORY_CONFIG, None], ids=["l1_output", "default_output"])
+@pytest.mark.parametrize("dims", [(2, 0, 1, 3), (1, 2, 3, 0)])
+@pytest.mark.parametrize("dtype", _BLOCK_FLOATS)
+def test_permute_dram_sharded_block_float(device, dtype, dims, output_memory_config):
+    """A DRAM-sharded bfloat8_b / bfloat4_b input on the primitive path."""
+    shape = (4, 1, 64, 64)
+    input_tensor = ttnn.from_torch(
+        convertible_input(shape, dtype, dtype),
+        dtype=dtype,
+        layout=ttnn.TILE_LAYOUT,
+        device=device,
+        memory_config=_height_sharded_on_four_cores(ttnn.BufferType.DRAM),
+    )
+    expected = ttnn.to_torch(input_tensor).permute(dims).contiguous()
+    if output_memory_config is None:
+        output = ttnn.permute(input_tensor, dims)
+        bfloat16_output = ttnn.permute(ttnn.typecast(input_tensor, ttnn.bfloat16), dims)
+        assert output.memory_config() == bfloat16_output.memory_config()
+    else:
+        output = ttnn.permute(input_tensor, dims, memory_config=output_memory_config)
+    assert output.dtype == dtype, f"Unexpected dtype: {output.dtype}"
+    assert_equal(expected, ttnn.to_torch(output))
+
+
+@pytest.mark.parametrize("sharded_input", [False, True], ids=["interleaved", "sharded"])
+@pytest.mark.parametrize("dtype", _BLOCK_FLOATS)
+def test_permute_block_float_swap_nc_and_wh_unaligned_width(device, dtype, sharded_input):
+    """(1, 0, 3, 2) on a width that is not a multiple of 32 pads the output, which block floats must handle."""
+    shape = (4, 1, 64, 50)
+    memory_config = ttnn.DRAM_MEMORY_CONFIG
+    if sharded_input:
+        memory_config = ttnn.MemoryConfig(
+            ttnn.TensorMemoryLayout.HEIGHT_SHARDED,
+            ttnn.BufferType.L1,
+            ttnn.ShardSpec(
+                ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(3, 0))}),
+                (64, 64),
+                ttnn.ShardOrientation.ROW_MAJOR,
+            ),
+        )
+    input_tensor = ttnn.from_torch(
+        convertible_input(shape, dtype, dtype),
+        dtype=dtype,
+        layout=ttnn.TILE_LAYOUT,
+        device=device,
+        memory_config=memory_config,
+    )
+    expected = ttnn.to_torch(input_tensor).permute(1, 0, 3, 2).contiguous()
+    output_tensor = ttnn.permute(input_tensor, (1, 0, 3, 2), memory_config=ttnn.L1_MEMORY_CONFIG)
+    assert output_tensor.dtype == dtype, f"Unexpected dtype: {output_tensor.dtype}"
+    assert_equal(expected, ttnn.to_torch(output_tensor))
 
 
 @pytest.mark.parametrize("buffer_type", docstring_interleaved_buffer_type_params(ttnn.permute))
