@@ -1,4 +1,18 @@
-# Task 1862 (runs 7267-7324): Flash floor for sheet jobs of 4 forwards
+# Task 1862 (runs 7267-7329): Flash floor for sheet jobs of 4 forwards
+
+## State at 03:28 PST 12-14 (run 7329: the spec has its landing line; `ttp push --detach` is running)
+
+- The spec's latest update ("Land on ltx-rt with `ttp push`.") is read by the push tool: `tt-project/t1862/landline1862.py` exits 0.
+- `bash tt-project/t1862/land1862.sh` ran at 03:24 PST, rc 0. Land head cfce12888e58c3c4ad3cd104fcbef91d12ac13e3, origin/ltx-rt at bd5ff4ccf50eb7234ecdc47f401e9c4c3e2b77ae (unchanged, no rebase).
+- Push: started 03:24:00 PST (pid 2321288), marker `/home/smarton/fasth3/tt-metal/tt-project/state/pushes/t1862-20261214-112358-2305193.json`, log beside it (`.log`). At 03:26 PST it was running its checks (unit suite: 213 passed, 2 skipped).
+- ltx-rt-mac: the script's own line was NOT sent (ttp note's repeat guard: same notes named as 848d1eaf201caa6a within 24 h; it exits 0, so the script went on). The real line with the push time went about a minute after the push start: note 44b5a072be85b28d ("I will tell you the landed sha, or that it did not land").
+- Nothing has landed yet. Serve line not moved (still bd5ff4ccf50e). sulphur not told.
+
+Exact next step:
+1. `/home/smarton/fasth3/tt-metal/tt-project/harness/bin/ttp push --result /home/smarton/fasth3/tt-metal/tt-project/state/pushes/t1862-20261214-112358-2305193.json`
+2. `pushed <sha>`: `bash tt-project/t1862/after1862.sh` from this worktree (landed note with the 40-character sha, serve line, sulphur note). Read its RESULT line and the text `ttp note` printed (a "not sent" text also exits 0). Then one line to ltx-rt-mac with the landed sha: `ttp note --reply a63c65cbf6b9ebc4 "..."`, naming 44b5a072be85b28d. Hand off `done`, outcome landed, no_push naming the landed commit.
+3. The script exits 3 (landed as another sha after a rebase): serve line held; judge that head first (CPU test, review lane, device check through a broker).
+4. `not pushed`: by exit code (4: `failed` with the output; 2 or 6: `blocked` with its message; 5 or 75: `waiting`; "ended without writing an outcome": rerun `ttp push --detach` once). Tell ltx-rt-mac it did not land.
 
 ## State at 03:15 PST 12-14 (run 7324: check job passed; `ttp push` refused; waiting on a landing line it reads)
 
