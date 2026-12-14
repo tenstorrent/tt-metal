@@ -212,7 +212,18 @@ void MPIRequest::cancel() {
         return;
     }
     MPI_CHECK(MPI_Cancel(&req_));
-    MPI_CHECK(MPI_Request_free(&req_));
+    switch (kind_) {
+        case Kind::Recv:
+            // Per MPI-3.1 §3.8.4, MPI_Wait after MPI_Cancel on an irecv completes locally and
+            // guarantees MPI will not write to the receive buffer after cancel() returns.
+            MPI_CHECK(MPI_Wait(&req_, MPI_STATUS_IGNORE));
+            break;
+        case Kind::Send:
+            // Cancelling an isend is not guaranteed local, so MPI_Wait could block if the peer never posts a matching
+            // recv.
+            MPI_CHECK(MPI_Request_free(&req_));
+            break;
+    }
     done_ = true;
 }
 
@@ -396,14 +407,14 @@ RequestPtr MPIContext::isend(ttsl::Span<std::byte> buf, Rank dest, Tag tag) cons
     MPI_Request req{};
     MPI_CHECK(MPI_Isend(
         const_cast<std::byte*>(buf.data()), static_cast<int>(buf.size()), MPI_CHAR, *dest, *tag, comm_, &req));
-    return std::make_shared<MPIRequest>(req);
+    return std::make_shared<MPIRequest>(req, MPIRequest::Kind::Send);
 }
 
 RequestPtr MPIContext::irecv(ttsl::Span<std::byte> buf, Rank src, Tag tag) const {
     check_size_fits_int(buf.size());
     MPI_Request req{};
     MPI_CHECK(MPI_Irecv(buf.data(), static_cast<int>(buf.size()), MPI_CHAR, *src, *tag, comm_, &req));
-    return std::make_shared<MPIRequest>(req);
+    return std::make_shared<MPIRequest>(req, MPIRequest::Kind::Recv);
 }
 
 /* ---- collectives ------------------------------------------------------- */

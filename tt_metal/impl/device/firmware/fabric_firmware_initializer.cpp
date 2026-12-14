@@ -20,10 +20,12 @@
 #include "common/executor.hpp"
 #include "impl/context/context_descriptor.hpp"
 #include "impl/context/metal_context.hpp"
+#include "impl/context/metal_env_impl.hpp"
 #include "impl/dispatch/dispatch_core_manager.hpp"
 #include "llrt.hpp"
 #include "program/program_impl.hpp"
 #include "program/slow_dispatch.hpp"
+#include "tt_metal/fabric/fabric_host_sync.hpp"
 #include "tt_metal/fabric/fabric_init.hpp"
 
 #include "tt_metal/fabric/control_plane.hpp"
@@ -385,7 +387,17 @@ void FabricFirmwareInitializer::configure() {
         initialized_.test_and_set();
         return;
     }
-    if (has_flag(descriptor_->fabric_manager(), tt_fabric::FabricManagerMode::INIT_FABRIC)) {
+    if (has_flag(descriptor_->fabric_manager(), tt_fabric::FabricManagerMode::INIT_FABRIC) &&
+        tt_fabric::is_tt_fabric_config(descriptor_->fabric_config())) {
+        // Synchronize all hosts before starting the device-side router handshake timeout so cross-host
+        // compile/dispatch startup skew cannot trip wait_for_fabric_router_sync().
+        constexpr tt::tt_fabric::FabricHostSyncConfig kPreRouterSyncConfig{
+            .warn_timeout = std::chrono::seconds{120},
+            .hard_timeout = std::chrono::seconds{300},
+            .poll_interval = std::chrono::milliseconds{10},
+        };
+        tt::tt_fabric::sync_fabric_hosts(
+            descriptor_->env_impl().full_world_distributed_context(), "pre-router-sync", kPreRouterSyncConfig);
         wait_for_fabric_router_sync(get_fabric_router_sync_timeout_ms());
     }
     initialized_.test_and_set();
