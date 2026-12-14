@@ -5,17 +5,14 @@
 
 Semantic authority is HF transformers ``modeling_mistral_large4.py`` (``MistralLarge4TextAttention``,
 ``MistralLarge4TextIndexer``, ``MistralLarge4TextRotaryEmbedding``, ``MistralLarge4TextSoftmaxScaling``).
-Each step below performs HF's operations in HF's order; the tests compare the result with the HF
-modules themselves.
+Each step below performs HF's operations in HF's order for layers that own their latent KV.
 
-What differs from HF is only how much is materialized. HF builds a dense ``[heads, queries, keys]``
-mask from the top-k indices; here each block of queries attends to the union of its selected keys,
-and the indexer scores keys in query blocks. Per query the selected set, the scores and the softmax
-are the same, so long caches fit in memory.
+Each block of queries attends to the union of its selected keys. The indexer computes per-head
+scores in query blocks and retains the reduced ``[tokens, keys]`` scores for comparison with the device.
 
-Cross-chunk state is explicit: a layer's latent KV and indexer keys are returned and passed back in,
-and a KV-sharing layer receives its source layer's latent. Tensors are ``[1, tokens, width]`` for
-activations and unbatched for state. Arithmetic runs in the dtype of ``hidden_states`` (float32 or
+Cross-chunk state is explicit: a layer's latent KV and indexer keys are returned and passed back in.
+Activations are ``[1, tokens, width]`` and state is unbatched.
+Arithmetic runs in the dtype of ``hidden_states`` (float32 or
 float64), except the RoPE tables, which are always formed in float32 as HF forms them, so the
 float64 oracle is the same model with less rounding noise, not one with different rotations.
 """
@@ -55,11 +52,10 @@ class KVLatent:
 class AttentionState:
     """What one layer carries from earlier prefill chunks.
 
-    ``kv`` is None on a KV-sharing layer and ``index_keys`` (``[S, index_head_dim]``) is None on a
-    layer that reuses an earlier layer's top-k.
+    ``index_keys`` (``[S, index_head_dim]``) is None on a layer that reuses an earlier layer's top-k.
     """
 
-    kv: KVLatent | None
+    kv: KVLatent
     index_keys: torch.Tensor | None
 
 
@@ -68,6 +64,7 @@ class AttentionResult:
     output: torch.Tensor  # [1, tokens, hidden_size]
     state: AttentionState  # covers every position up to the end of this call
     topk: torch.Tensor  # [1, tokens, index_topk] int64 key positions, -1 where fewer keys exist
+    index_scores: torch.Tensor | None  # [tokens, keys], None when reusing a previous layer's top-k
 
 
 def rope_frequencies(config, lerope_alpha: torch.Tensor) -> torch.Tensor:
@@ -146,9 +143,8 @@ def _index_keys(config, layer, weights, x, cos_sin, previous_keys):
     return k if previous_keys is None else torch.cat([previous_keys, k])
 
 
-def _index_score_blocks(config, layer, weights, x, positions, cos_sin, keys):
-    """The indexer's score of each query in ``x`` against ``keys``, -inf past the query's position, as
-    ``(rows, scores [block, keys])`` blocks of queries."""
+def _select(config, layer, weights, x, positions, cos_sin, keys) -> tuple[torch.Tensor, torch.Tensor]:
+    """Top-k key positions and the scores they rank, masked to -inf past each query's position."""
     dtype = x.dtype
     heads, width = config.index_n_heads, config.index_head_dim
 
@@ -169,27 +165,17 @@ def _index_score_blocks(config, layer, weights, x, positions, cos_sin, keys):
     block = max(1, _MAX_SCORE_ELEMENTS // (heads * num_keys))
     key_positions = torch.arange(num_keys)
     keys_t = keys.T
+    k_select = min(config.index_topk, num_keys)
+    topk = torch.full((x.shape[0], config.index_topk), -1, dtype=torch.int64)
+    index_scores = x.new_empty((x.shape[0], num_keys))
     for begin in range(0, x.shape[0], block):
         rows = slice(begin, begin + block)
         scores = F.relu(torch.matmul(q[rows], keys_t) * width**-0.5)  # [block, heads, keys]
         scores = torch.matmul(head_weights[rows, None, :], scores).squeeze(1)  # [block, keys]
-        yield rows, scores.masked_fill(key_positions[None, :] > positions[rows, None], float("-inf"))
-
-
-def index_scores(config, layer, weights, x, positions, cos_sin, keys) -> torch.Tensor:
-    """The indexer's score ``[tokens, keys]`` that ``_select`` ranks (arguments as ``_select``'s), for tests that
-    compare scores rather than selections."""
-    return torch.cat([scores for _, scores in _index_score_blocks(config, layer, weights, x, positions, cos_sin, keys)])
-
-
-def _select(config, layer, weights, x, positions, cos_sin, keys):
-    """Top-k key positions ``[tokens, index_topk]`` of each query in ``x`` over the causal part of ``keys``."""
-    k_select = min(config.index_topk, keys.shape[0])
-    topk = torch.full((x.shape[0], config.index_topk), -1, dtype=torch.int64)
-    for rows, scores in _index_score_blocks(config, layer, weights, x, positions, cos_sin, keys):
-        values, indices = scores.topk(k_select, dim=-1)
+        index_scores[rows] = scores.masked_fill(key_positions[None, :] > positions[rows, None], float("-inf"))
+        values, indices = index_scores[rows].topk(k_select, dim=-1)
         topk[rows, :k_select] = indices.masked_fill(values == float("-inf"), -1)
-    return topk
+    return topk, index_scores
 
 
 def _own_latent(config, layer, weights, x, cos_sin, previous):
@@ -214,42 +200,10 @@ def _check_input(hidden_states, start_pos, state):
         raise ValueError("state is required exactly when start_pos > 0")
 
 
-def _extend_state(config, layer, weights, x, cos_sin, state):
-    kv = None
-    if not shares_kv(config, layer):
-        kv = _own_latent(config, layer, weights, x, cos_sin, None if state is None else state.kv)
-    index_keys = None
-    if runs_indexer(config, layer):
-        index_keys = _index_keys(config, layer, weights, x, cos_sin, None if state is None else state.index_keys)
-    return AttentionState(kv=kv, index_keys=index_keys)
-
-
 def _cos_sin(config, layer, lerope_alpha, positions, dtype):
     if not rope_dim(config, layer):
         return None
     return rope_cos_sin(rope_frequencies(config, lerope_alpha), positions, dtype)
-
-
-def ml4_attention_state(
-    config,
-    layer: int,
-    weights: dict[str, torch.Tensor],
-    hidden_states: torch.Tensor,
-    *,
-    lerope_alpha: torch.Tensor,
-    start_pos: int = 0,
-    state: AttentionState | None = None,
-) -> AttentionState:
-    """The layer's state extended by the tokens at ``[start_pos, start_pos + tokens)``, without attending.
-
-    A position's latent KV and indexer key depend only on the layer's input at that position, so this
-    builds the state of a long cache in time linear in its length. The result equals the ``state``
-    ``ml4_attention`` returns for the same inputs. Arguments are those of ``ml4_attention``.
-    """
-    _check_input(hidden_states, start_pos, state)
-    x = hidden_states[0]
-    positions = torch.arange(start_pos, start_pos + x.shape[0])
-    return _extend_state(config, layer, weights, x, _cos_sin(config, layer, lerope_alpha, positions, x.dtype), state)
 
 
 def _attend(config, layer, queries, latent, topk, kv_b_weight):
@@ -288,7 +242,6 @@ def ml4_attention(
     lerope_alpha: torch.Tensor,
     start_pos: int = 0,
     state: AttentionState | None = None,
-    shared_kv: KVLatent | None = None,
     prev_topk: torch.Tensor | None = None,
 ) -> AttentionResult:
     """Attention of layer ``layer`` for the tokens at positions ``[start_pos, start_pos + tokens)``.
@@ -298,15 +251,14 @@ def ml4_attention(
         hidden_states: ``[1, tokens, hidden_size]``, already normalized by the layer's input norm.
         lerope_alpha: the model's learned RoPE frequency log-scale.
         state: the state this function returned for positions ``[0, start_pos)``; None at position 0.
-        shared_kv: on a KV-sharing layer, the source layer's latent for ``[0, start_pos + tokens)``.
         prev_topk: on a layer that reuses a top-k, the ``topk`` the nearest earlier indexer layer
             returned for these tokens.
     """
     _check_input(hidden_states, start_pos, state)
     dtype = hidden_states.dtype
-    reads_shared_kv, owns_indexer = shares_kv(config, layer), runs_indexer(config, layer)
-    if (shared_kv is not None) != reads_shared_kv:
-        raise ValueError(f"layer {layer}: shared_kv is required exactly on a KV-sharing layer")
+    if shares_kv(config, layer):
+        raise ValueError(f"layer {layer}: the attention oracle requires a layer with its own KV")
+    owns_indexer = runs_indexer(config, layer)
     if (prev_topk is not None) == owns_indexer:
         raise ValueError(f"layer {layer}: prev_topk is required exactly on a layer that reuses a top-k")
 
@@ -316,7 +268,9 @@ def ml4_attention(
     heads, rope = config.num_attention_heads, rope_dim(config, layer)
     nope_width = (config.qk_nope_head_dim + config.qk_rope_head_dim) - rope
     cos_sin = _cos_sin(config, layer, lerope_alpha, positions, dtype)
-    new_state = _extend_state(config, layer, weights, x, cos_sin, state)
+    latent = _own_latent(config, layer, weights, x, cos_sin, None if state is None else state.kv)
+    if len(latent) != start_pos + tokens:
+        raise ValueError(f"KV covers {len(latent)} positions, expected {start_pos + tokens}")
 
     queries = (x @ weights["q_proj.weight"].to(dtype).T).view(
         tokens, heads, (config.qk_nope_head_dim + config.qk_rope_head_dim)
@@ -327,16 +281,16 @@ def ml4_attention(
     queries = torch.cat([q_pass, q_rot], dim=-1)
     queries = ssmax_scale(queries, positions, weights["softmax_scaling.scale"], weights["softmax_scaling.bias"])
 
-    latent = shared_kv if reads_shared_kv else new_state.kv
-    if len(latent) != start_pos + tokens:
-        raise ValueError(f"shared_kv covers {len(latent)} positions, expected {start_pos + tokens}")
     if owns_indexer:
-        topk = _select(config, layer, weights, x, positions, cos_sin, new_state.index_keys)
+        index_keys = _index_keys(config, layer, weights, x, cos_sin, None if state is None else state.index_keys)
+        topk, index_scores = _select(config, layer, weights, x, positions, cos_sin, index_keys)
     else:
+        index_keys = index_scores = None
         topk = prev_topk[0]
         if topk.shape != (tokens, config.index_topk):
             raise ValueError(f"prev_topk must be [1, {tokens}, {config.index_topk}], got {tuple(prev_topk.shape)}")
 
     attended = _attend(config, layer, queries, latent, topk, weights["kv_b_proj.weight"].to(dtype))
     output = attended.reshape(tokens, heads * config.v_head_dim) @ weights["o_proj.weight"].to(dtype).T
-    return AttentionResult(output=output[None], state=new_state, topk=topk[None])
+    new_state = AttentionState(kv=latent, index_keys=index_keys)
+    return AttentionResult(output=output[None], state=new_state, topk=topk[None], index_scores=index_scores)
