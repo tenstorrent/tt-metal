@@ -225,3 +225,51 @@ True times of the authors' CPU renders at 26 min a forward: 6-step text about 19
 22:10 PST, 4-step text about 00:10 PST, first + last about 02:15 PST (o885 is due 02:00 PST).
 
 At the very end of the task: remove /mnt/raid/smarton/fasth3-t1792 on the box, close ledger entries 10053, 10096.
+
+## 18:22 PST 12-13 (run 7123): the queue is reordered, this run hands off waiting
+
+The order of 17:46 PST (the owner's agent's message id 5541, point 5: the 4-step compares before the 6-step
+first + last one) replaces the render times above.
+- Reordered at 17:59 PST without touching the running render: the box file `defer` holds `fl:6` (job1792.sh leaves
+  a deferred job with exit 0), and `bin/tail1792.sh` (pid in detach/tail.pid) waits for the queue and, when
+  queue.rc is 0, removes `defer` and runs `JOBS=fl:6 queue1792.sh`. Sequence on the box: text 6 (running, render pid
+  2235264) -> text 4 -> fl 4 -> fl 6. `reorder1792.sh` did it; tail1792.sh and reorder1792.sh are in this folder.
+- DUE times, corrected 18:20 PST (the render slowed from 36 s to 55-60 s a block after 18:00 PST while FastH3 task
+  1801's device test, pytest at nice 5, and its scoring share the box's CPUs; load 36 of 64): 6-step text reference
+  about 19:45 PST (19:30-20:00), 4-step text about 22:00 PST (21:30-23:00), 4-step first + last about 00:15 PST
+  12-14 (23:40-01:15), 6-step first + last about 03:30 PST (02:45-05:00). A compare follows each within an hour.
+  The watcher's deadline is 05:00 PST 12-14: if fl 6 is later, start the watcher again (below).
+- 6-step text: forwards saved at 16:46, 17:13 and 17:44 PST; forward 4 at block 44 of 50 at 18:17 PST.
+- Soak risk: FastH3 told Quad its device jobs on this box end about 21:00 PST, Quad's 12 h soak follows. The guard
+  (CHIP_STOP=1) writes a non-empty `stop` when a process outside /mnt/raid/smarton/fasth3-* holds a chip file in 3
+  looks; the render then leaves before its next forward (rc 75), the queue stops, the tail does not start fl 6, and
+  the watcher writes rows/queue.failed (the probe passes). A job started during a soak makes one forward and leaves.
+- Question to Quad: note bde0c3786198bffb (may the CPU-only render stay beside the soak; when does it start).
+  18:19 PST: read by Quad's daemon, no answer. `ttp note --status bde0c3786198bffb`.
+- The `stay` switch (new in job1792.sh, on the box since 18:10 PST, sha256 86e08ef5e601cc77): a non-empty file
+  /mnt/raid/smarton/fasth3-t1792/stay makes the next job start its guard with CHIP_STOP=0 (it then only logs chip
+  holders). Write it ONLY on Quad's yes, naming Quad's note: under `ttp lock --cpu yyz2-c21u08 --`,
+  `echo "Quad note <id>, <time PST>" > $T/stay.new && mv $T/stay.new $T/stay`. It acts at the next job start, never
+  on a running render. Without that yes the render leaves as built.
+- The local stage copy (data/flash-authors-ref/stage/fasth3-t1792/bin/job1792.sh) and the MANIFEST.sha256 on both
+  sides still hold the job1792.sh from before the switch. The box's setup.ok exists, so the manifest is not checked
+  again; a new set-up would need `send1792.sh stage` and `send` first.
+- Second host: none tonight. Exabox bh_wan_machines at 18:14 PST: b02u02 and b05u08 drained, b04u08 and b05u02
+  down, b03u02 and b02u08 (both on our keep-off list) run other users' jobs with 1:07 h and 4:46 h left, b04u02 is
+  held by job 261394 for 13:09 h, b03u08 is allocated with 6.5 GB memory free (a render needs 170 GB). The lane
+  host yyz2-d35u02 is free, but fasth3-lanes.txt says "no tree build and no render on its host". Nothing was staged
+  or submitted on either. yyz2-c31u02, yyz2-d26u08, yyz2-d30u08 and the project host are ruled out by the spec.
+- 4-step compares: only the dense arm against the authors (per forward and final latent, then one plain line of
+  what differs). The dumps of the 4-step sparse arms (s23, s24) stay unread: 'Do not spend more device time on it.'
+  `ROWS flash 4-step vs authors:` goes out as each 4-step compare ends, ahead of the 6-step first + last row.
+
+Next run (the probe passed): `ls /home/smarton/fasth3/data/flash-authors-ref/rows/*.made rows/queue.failed`.
+- rows of a case made: look at the sheets in rows/<case>-clip-<arm>/ first, then rows/<case>-forwards.txt and
+  rows/<case>-clip-<arm>.txt; post the ROWS note; `touch rows/<case>.read`; obligations progress; hand off waiting
+  on `bash tt-project/t1792/probe1792.sh tt-project/state/runs/7104/watch1792.rc`.
+- rows/queue.failed with rc 75: a Quad test took the chips. Read it, move it aside (`mv queue.failed
+  queue.failed.<time>`), check `ttp note --status bde0c3786198bffb` for Quad's word. Restart only when no process
+  outside our folders holds the chips, or Quad said yes (then write `stay` first): if the tail is gone, remove
+  `defer` on the box and run `send1792.sh queue "<what is still open, in the ordered sequence>"`; start the watcher
+  again (`ttp detach watch1792b --idle-ok "waits on the CPU renders" --step none -- bash
+  tt-project/t1792/watch1792.sh <deadline epoch>`) and use its rc path in the probe.

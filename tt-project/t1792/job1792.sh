@@ -53,6 +53,9 @@ avail=$(awk '/MemAvailable/ {print int($2 / 1048576)}' /proc/meminfo)
 echo $$ > $OUT/pid; hostname -s > $OUT/node
 [ -e $T/stop ] && [ ! -s $T/stop ] && { say "an empty stop file is here (an owner's pause): not starting"; exit 75; }
 rm -f $T/stop
+# A non-empty file stay (it names Quad's note) is Quad's word that this CPU-only render may run beside its chip test:
+# the guard then only logs chip holders. Never written without that word.
+[ -s $T/stay ] && { export CHIP_STOP=0; say "stay: $(head -c 120 $T/stay)"; }
 echo "task 1792 (FastH3): CPU-only render ($C), CPUs $CPUS, $THREADS threads, nice 19, pid $$, since $(date -u +%FT%TZ). To pause it: touch $T/stop" > $T/CLAIM.txt
 setsid nohup env CHIP_STOP=${CHIP_STOP:-1} bash $T/bin/guard1792.sh $$ > $T/guard-$C.log 2>&1 < /dev/null &
 say "render: float32, 6 forwards, CPUs $CPUS, $THREADS threads, nice 19, ${avail} GB available; saved forwards: $(ls $OUT/forward??.pt 2>/dev/null | wc -l)"
