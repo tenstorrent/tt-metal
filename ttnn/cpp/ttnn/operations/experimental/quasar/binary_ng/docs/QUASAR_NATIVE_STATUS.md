@@ -40,11 +40,10 @@ and the emulator.**
   236 passed, 2 skipped and 1 known expected failure; the codec's host test gave 40 passed and its 13 known expected
   failures. Three planted defects were each caught on every case they were predicted to fail: the packer's RELU off
   (25 cases), an operand's activation skipped (56), the SFPU activation on the result skipped (16).
-- **The packer's RELU on Quasar silicon stays open.** The LLK ResNet bring-up found a packer RELU that left about
-  one 16x16 face per tile unclamped in conv (root cause not confirmed). The risk holds for every RELU on the result
-  of a native binary op, not only this pair, and ttsim cannot show it. The two options: run a RELU-on-the-result case
-  on the emulator, or send a RELU on the result to the SFPU on Quasar. The packer's RELU stays for now (dchen,
-  2026-12-14).
+- **The packer's RELU is the one that Quasar conv uses.** Its July defect, one 16x16 face per tile left unclamped in
+  conv, was a software bug: `pack_init` reset the RELU config (tt-metal#50711), fixed by #50849. A binary_ng program
+  with a RELU on the result sets the RELU once, after start-up, and never initializes the packer again, and every
+  RELU case compares all four faces of each tile exactly.
 - **Generality to-dos** (`QUASAR_PARITY_GAPS.md` §5): the gate admits any activation beside the pair, but only RELU
   and SQUARE ran; a bfloat16 x MX multiply without an activation has no test; no test asserts the refusals that stay.
 - **The public MX docstrings are corrected.** The six `ttnn.experimental.quasar` binary ops with MX text said that
