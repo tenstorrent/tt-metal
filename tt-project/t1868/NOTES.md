@@ -61,3 +61,16 @@
 - Finding so far: the kit pauses our 2 renders (load 73 -> 14-28) but other projects' CPU work keeps yyz2-d30u08
   over 8, so rows read `clean: no`; the seconds still match the record within 0.1 s (device-bound).
 - result.json: `message` = the rows table for the chat; no_push; nothing changed for orders o928 and o929.
+
+## State 03:13 PST 12-14
+- R2 in, notes posted (`ROWS clean timing R2 (6 forwards...)` 03:05, `ROWS clean timing R2:` 03:12), rows in both docs:
+  6f (job 137, window 02:58:01-03:02:26, load 11-15, clean: no): twin 14.584 / 14.644 / 14.632 = 14.63 s (2.156 a forward),
+  voice 16.039 / 15.896 / 15.821 = 15.90 s (2.369), +1.26 s.
+  4f (job 143, window 03:07:52-03:11:27, QUIET row clean: yes, load_start 7.82 load_end 7.48; the twin clips ran before the
+  gate passed, at load 14-18): twin 10.219 / 10.288 / 10.286 = 10.29 s (2.153), voice 11.186 / 11.199 / 11.130 = 11.19 s
+  (2.373), +0.90 s. Padded twin 77824, voice 79872 (real 78025). Chip clock 1350 MHz x32.
+- R3 staged (stage3 rc 0, 03:04:51); r3a is broker job 150, queued behind another project's job 146 and task 1876's 147.
+  r4a follows in the chain. Read both with `bash tt-project/t1868/collect.sh r3` and `... r4` (compact rows + QUIET row).
+- Ledger: #10319 covers the R2-R4 files on the box.
+- Left: notes R3 and R4, their rows into STAGE-TABLE-1707.md (section "Re-times with the quiet kit"), R3 clips removed on
+  the box, `ttp obligation receipt o926`, result.json with the `message` table.
