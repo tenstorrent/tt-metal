@@ -218,3 +218,31 @@ Next run, in order:
 - Test tidy of follow-up 20784 saved as scratch/tidy-20784.patch (applies on HEAD); goes in the piece (a) commit.
 - Next: land piece (b) (checks --target origin/ltx-rt, ponytail lane, land branch, ttp push --detach); 4-forward
   rule rows (adapted post1809/judge1809 under tt-project/t1842) decide the reads_floor line of piece (a).
+
+## State at 23:10 PST (12-13), run 7235 after its 3rd compaction
+
+- Piece (b) review (ponytail lane, head 883c85eb7128): verdict "fix", one finding, real: the `traced` guard of
+  `_condition_video_buffer` did not keep programs from being compiled after a capture (first traced request of the
+  short buffer compiles its refresh copy; a later long reference binds the cap buffer and compiles at 149632 rows).
+- Fix = task branch commit b4e2a2b5863a (code only): buffer chosen by size before `traced`; `warm` also needs the
+  buffer bound, so a buffer's first request runs untraced once (traces released as for a cold rung); a model with
+  two buffers compiles the refresh copy there (`ttnn.copy(value, value)`). Non-Flash models unchanged.
+  Tests: `test_flash_uploads_a_short_reference_at_its_short_rows` (2-argument pick) and
+  `test_the_first_request_of_a_condition_video_buffer_on_a_warm_rung_runs_untraced_once` (fails without the gate:
+  traced [True, True, True]). Both files: 114 passed on CPU with build /home/smarton/fasth3/data/builds/f1d42f712847
+  (`TT_METAL_HOME=$B PYTHONPATH=$W:$B/ttnn:$B/tools LD_LIBRARY_PATH=$B/build_Release/lib`).
+- Commits here need `SKIP=check-models-do-not-import-tests`: that hook fails on ltx-rt's own
+  models/tt_dit/tools/diffvae_bench.py:756, not on my files.
+- Land worktree ../t1842-land, branch ttp/t1842-flash-reference-overhead-next-exact-piec-land: ONE piece (b) commit
+  14e5f5e16c25 on origin/ltx-rt 721c4cfd08d2 (squash of 883c85eb7128 + the fix; models diff to the task branch: 0).
+  Not pushed. Old head 883c85eb7128 had checks rc 0 and the 9 clips byte-equal (job t1842-jb): both must be redone
+  on 14e5f5e16c25.
+- Export of the 4-forward clips done (t1842-exp rc 0, 12 clips in
+  /home/smarton/fasth3/data/flash-ref-overhead/clips/tree-721c4cfd08d2/). Root files exp1842.sh and post1842.sh are
+  untracked in tt-project/t1842: tp-commit them. judge1842.py not written yet.
+- Next, in this order: (1) stage tree-14e5f5e16c25 on yyz2-d30u08 (`--link-dest` against tree-56e843dbbcb0, ledger
+  entry), device-lint, `send1842.sh send t1842-jc tree-14e5f5e16c25 a c cs` detached; clips must be byte-equal to
+  1809's again and the warm set-up row near 0.09 s; (2) `ttp checks --target origin/ltx-rt --detach` in the land
+  worktree; (3) ponytail lane again on 14e5f5e16c25 until ponytail.json says pass for that head; (4) `ttp push
+  --detach` from the land worktree; notes `landed:`, serve line, sulphur note; (5) piece (a) rule rows (post1842.sh
+  through fasth3-cpu, fasth3-score list, looks), then its commit (scratch/tidy-20784.patch + the reads_floor line).
