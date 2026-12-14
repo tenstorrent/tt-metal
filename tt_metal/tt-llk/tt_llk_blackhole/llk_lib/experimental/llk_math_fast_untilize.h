@@ -47,6 +47,7 @@ inline constexpr std::uint32_t MAX_DEST_ROW = 1023;
 
 // Eight SrcA rows into Dest at dest_row through the adder (SrcA + zero SrcB), for native fp32 Dest; SrcA advances by
 // AddrMod5.
+template <typename = void>
 inline __attribute__((always_inline)) void srca_8_rows_to_dest_by_add(const std::uint32_t dest_row)
 {
     LLK_ASSERT(dest_row + 8 <= MAX_DEST_ROW + 1, "Dest row out of range");
@@ -100,6 +101,7 @@ inline void _llk_math_fast_untilize_init_()
     _llk_math_fast_untilize_configure_addrmod_();
 }
 
+template <typename = void>
 inline void _llk_math_fast_untilize_copy_face_(const std::uint32_t dst_row)
 {
     namespace fast_untilize_math = hal_lib::fast_untilize_math;
@@ -114,6 +116,7 @@ inline void _llk_math_fast_untilize_copy_face_(const std::uint32_t dst_row)
     hal::counters::rwc::set<fast_untilize_math::CLR_A_SET_AB>();
 }
 
+template <typename = void>
 inline void _llk_math_fast_untilize_copy_face_fp32_(const std::uint32_t dst_row)
 {
     namespace fast_untilize_math = hal_lib::fast_untilize_math;

@@ -122,6 +122,7 @@ inline void _llk_math_sdpa_bcast_col_srcb_reuse_preamble_()
     }
 }
 
+template <typename = void>
 inline void _llk_math_sdpa_bcast_col_srcb_reuse_postamble_()
 {
     namespace rwc = hal::counters::rwc;

@@ -36,6 +36,7 @@ using namespace ckernel::math;
 // The first three MVMULs of a weight tile; the execute issues the fourth itself, as its Src clears differ by position.
 constexpr std::uint32_t COMPRESSED_CUSTOM_MM_REPLAY_LEN = 3;
 
+template <typename = void>
 inline void _llk_math_compressed_custom_mm_mop_config_()
 {
     hal::replay::record<hal::replay::BufferRange {ckernel::math::replay_buf_offset, COMPRESSED_CUSTOM_MM_REPLAY_LEN}>(

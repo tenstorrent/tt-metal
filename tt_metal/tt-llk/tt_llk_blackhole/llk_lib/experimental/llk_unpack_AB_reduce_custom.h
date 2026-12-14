@@ -42,6 +42,7 @@ inline constexpr hal::Operation unpack_srca_op = reduce_unpack(hal::unpack::Engi
 // The scaler face.
 inline constexpr hal::Operation unpack_srcb_op = reduce_unpack(hal::unpack::Engine::Unpacker1, 0, 0, hal::unpack::SrcHandoff::FlipAndSetDataValid);
 
+template <typename = void>
 inline void program_mop(const std::uint32_t outerloop)
 {
     hal::mop::program(hal::mop::loop(outerloop, hal::mop::loop(1, unpack_srca_op)));
@@ -52,6 +53,7 @@ inline constexpr const hal::cfg::Field &TileXDim = hal::cfg::Thcon[hal::cfg::Reg
 inline constexpr const hal::cfg::Field &TileYZ   = hal::cfg::Thcon[hal::cfg::Reg0].TileDescriptor.YDim;
 
 // Shared body of the two inits: haloize, X ends, save tile x/y dims to the SR GPRs, then program the reduce dims.
+template <typename = void>
 inline void configure(const ckernel::TensorShape tensor_shape)
 {
     namespace cfg    = hal::cfg;
@@ -96,6 +98,7 @@ inline void configure(const ckernel::TensorShape tensor_shape)
 }
 
 // Per-call prologue: reset counters, acquire a context, program the addresses, unpack the scaler.
+template <typename = void>
 inline __attribute__((always_inline)) void begin(const std::uint32_t address_a, const std::uint32_t address_b)
 {
     // Reset counters
@@ -120,6 +123,7 @@ inline __attribute__((always_inline)) void begin(const std::uint32_t address_a, 
 }
 
 // Per-call epilogue: release the context and switch the unpacker config context.
+template <typename = void>
 inline __attribute__((always_inline)) void end()
 {
     // T6::SEMGET for context release
@@ -137,6 +141,7 @@ inline __attribute__((always_inline)) void wait_while_zero()
 }
 
 // Uninit: restore the tile x/y dims saved by configure.
+template <typename = void>
 inline void restore()
 {
     namespace cfg = hal::cfg;

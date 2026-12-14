@@ -303,6 +303,7 @@ inline void _llk_unpack_AB_face_compressed_mm_init_(const std::uint32_t unpB_fac
  *                        @ref _llk_unpack_AB_face_compressed_mm_init_ forced to a single face.
  * @note Call after the last @ref _llk_unpack_AB_face_compressed_mm_.
  */
+template <typename = void>
 inline void _llk_unpack_AB_face_compressed_mm_uninit_(const std::uint32_t unpA_num_faces)
 {
     namespace cfg = hal::cfg;

@@ -30,6 +30,7 @@ inline void _llk_math_welfords_sfpu_start_(const std::uint32_t dst_index)
     hal::sync::wait::stall<hal::sync::StallTarget::Sfpu, hal::sync::StallCondition::MathIdle>();
 }
 
+template <typename = void>
 inline void _llk_math_welfords_sfpu_done_()
 {
     hal_lib::clear_dst_reg_addr();
@@ -37,6 +38,7 @@ inline void _llk_math_welfords_sfpu_done_()
     hal::sync::wait::stall<hal::sync::StallTarget::Config, hal::sync::StallCondition::SfpuIdle>();
 }
 
+template <typename = void>
 inline void _llk_math_welfords_sfpu_inc_dst_face_addr_()
 {
     namespace rwc = hal::counters::rwc;
@@ -44,6 +46,7 @@ inline void _llk_math_welfords_sfpu_inc_dst_face_addr_()
     rwc::set<rwc::MathCounter {.dest = rwc::AdvanceAndReset(8)}>();
 }
 
+template <typename = void>
 inline void _llk_math_welfords_sfpu_init_()
 {
     sfpu::_init_sfpu_config_reg();
@@ -57,6 +60,7 @@ inline void _llk_math_welfords_sfpu_init_()
  * @note Call @ref _two_pass_clear_stats_ before accumulating a new population; initialisation does not clear the
  * running register state.
  */
+template <typename = void>
 inline void _llk_math_two_pass_sfpu_init_()
 {
     sfpu::_init_sfpu_config_reg();

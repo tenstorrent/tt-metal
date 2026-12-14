@@ -87,6 +87,7 @@ inline void _llk_math_hw_configure_(const std::uint32_t srca_data_format, const 
  *
  * @param remap_enable: True to enable the stride-of-16 remap (untilize), false to restore linear addressing.
  */
+template <typename = void>
 inline void _llk_math_reconfig_remap_(const bool remap_enable)
 {
     namespace cfg  = hal::cfg;
@@ -298,6 +299,7 @@ inline void _llk_math_reconfig_data_format_(const std::uint32_t srca_data_format
  *
  * @return Raw value of the FPU sticky bits register.
  */
+template <typename = void>
 inline std::uint32_t _llk_math_get_compute_special_value_flags_()
 {
     return hal::fpu::MatrixUnit.special_value_flags();
@@ -308,6 +310,7 @@ inline std::uint32_t _llk_math_get_compute_special_value_flags_()
  *
  * @note Read with @ref _llk_math_get_compute_special_value_flags_ to observe flags accumulated after this clear.
  */
+template <typename = void>
 inline void _llk_math_clear_compute_special_value_flags_()
 {
     hal::fpu::MatrixUnit.clear_special_value_flags();

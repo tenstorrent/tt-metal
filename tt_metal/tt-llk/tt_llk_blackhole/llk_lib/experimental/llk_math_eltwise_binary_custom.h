@@ -256,6 +256,7 @@ inline void _llk_math_sub_bcast_cols_compensated_init_()
  * @param src_row First SrcB row containing the values to broadcast.
  * @param dst_row First destination row to write.
  */
+template <typename = void>
 inline void _compensated_move_broadcast_col_to_dest_(const std::uint32_t src_row, const std::uint32_t dst_row)
 {
     // Blackhole forces MOVB2D's effective SrcA format to TF32 when FP32 DEST accumulation is

@@ -18,6 +18,7 @@
 namespace ckernel
 {
 
+template <typename = void>
 inline void _llk_math_eltwise_mul_scalar_block_init_()
 {
     namespace cfg = hal::cfg;
@@ -44,6 +45,7 @@ inline void _llk_math_eltwise_mul_scalar_block_addrmod_set_()
  *
  * @note Call after the last CallerScoped @ref _llk_math_eltwise_mul_scalar_block_ of a run, before any other math op.
  */
+template <typename = void>
 inline void _llk_math_eltwise_mul_scalar_block_addrmod_restore_()
 {
     hal_lib::addr_mod::restore_addr_mod7();

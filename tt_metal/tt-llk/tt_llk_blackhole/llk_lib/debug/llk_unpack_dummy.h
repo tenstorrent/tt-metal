@@ -31,6 +31,7 @@
  * @param dfb_id  Unused on Blackhole; accepted only to match the Quasar signature, where it names the
  *                drained dataflow buffer.
  */
+template <typename = void>
 inline void llk_unpack_dummy([[maybe_unused]] const std::uint32_t dfb_id)
 {
     hal::sync::wait::stall<hal::sync::StallTarget::Unpack, hal::sync::StallCondition::SrcACleared>();

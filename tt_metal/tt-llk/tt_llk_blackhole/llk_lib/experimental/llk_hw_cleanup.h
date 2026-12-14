@@ -41,6 +41,7 @@ constexpr std::uint32_t PACK_CONFIGURE    = 0x434C4E31;
 constexpr std::uint32_t PACK_CONFIGURED   = 0x434C4E32;
 constexpr std::uint32_t CLEANUP_DONE      = 0x434C4E40;
 
+template <typename = void>
 inline void select_cfg_state(const std::uint32_t state_id)
 {
     LLK_ASSERT(state_id <= 1, "Blackhole cleanup configuration state must be zero or one.");

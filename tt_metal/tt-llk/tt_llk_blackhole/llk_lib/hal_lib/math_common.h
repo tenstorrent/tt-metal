@@ -74,11 +74,13 @@ inline void set_disable_implied_srca_fmt()
 inline constexpr sync::Semaphore MATH_DONE_SEM = sync::Semaphore::S7;
 
 // MOVD2B writes SrcB, so it is outside the Src auto-wait.
+template <typename = void>
 inline void srcb_bank_wait()
 {
     sync::wait::stall<sync::StallTarget::Math, sync::StallCondition::MathIdle | sync::StallCondition::SrcBValid>();
 }
 
+template <typename = void>
 inline void math_unpack_to_dest_math_ready()
 {
     // t6_semaphore_wait_on_max<STALL_SYNC>(MATH_DONE)
@@ -92,6 +94,7 @@ inline void math_unpack_to_dest_math_ready()
     sync::semaphore::get<sync::Access::MMIO, MATH_DONE_SEM>();
 }
 
+template <typename = void>
 inline void math_unpack_to_dest_tile_ready()
 {
     // t6_semaphore_wait_on_zero<STALL_SYNC>(UNPACK_TO_DEST)
@@ -102,6 +105,7 @@ inline void math_unpack_to_dest_tile_ready()
 }
 
 // Let the Matrix Unit clear SrcA and SrcB data-valid when it releases them.
+template <typename = void>
 inline void enable_src_dvalid_clear()
 {
     cfg::write<cfg::Access::TensixCfgUnit>(
@@ -109,6 +113,7 @@ inline void enable_src_dvalid_clear()
 }
 
 // SET_ABD_F: reset the A, B and D counters and the fidelity phase.
+template <typename = void>
 inline void reset_counters_abd_f()
 {
     rwc::set<rwc::MathCounter {.src_a = rwc::Set(0), .src_b = rwc::Set(0), .dest = rwc::Set(0), .clear_fidelity = true}>();
@@ -138,6 +143,7 @@ inline void move_d2b_fixed_face()
         .from_row = move::face(0).row(0), .to_row = move::face(0).row(0), .rows = move::rows::Face, .address_modifier = addrmod}>();
 }
 
+template <typename = void>
 inline void set_math_semaphores()
 {
     // Tell packer that it has something to pack: t6_semaphore_post<MATH | WAIT_SFPU>(MATH_PACK)
@@ -169,16 +175,19 @@ inline void set_dst_write_addr(std::uint32_t tile_index)
     }
 }
 
+template <typename = void>
 inline void clear_dst_reg_addr()
 {
     rwc::set<rwc::MathCounter {.dest = rwc::Set(0)}>();
 }
 
+template <typename = void>
 inline void math_dest_wait()
 {
     sync::wait::semaphore<sync::StallTarget::Math | sync::StallTarget::Sfpu | sync::StallTarget::Sync, sync::SemaphoreCondition::WhileMaximum, MATH_PACK_SEM>();
 }
 
+template <typename = void>
 inline void dest_section_flip()
 {
     ckernel::update_dest_offset_id();
@@ -201,6 +210,7 @@ inline void set_dest_section_base()
 }
 
 // Shared body of the three _llk_math_reconfig_data_format*_ functions.
+template <typename = void>
 inline __attribute__((always_inline)) void reconfig_int8_math_enabled(const bool int8_math_enabled)
 {
     // Only INT8_math_enabled is written here; it is FPU-only (the SFPU never reads it, and on Blackhole SrcB

@@ -105,6 +105,7 @@ inline void _llk_math_hash_cb_init_()
  * @param dst_tile_idx: Unused — the orchestration always folds DEST slot 0.
  * @pre @ref _llk_math_hash_cb_init_, and the tile's data already in DEST slot 0.
  */
+template <typename = void>
 inline void _llk_math_hash_cb_tile_(std::uint32_t /*dst_tile_idx*/)
 {
     hal_lib::reset_counters_abd_f();
@@ -135,6 +136,7 @@ inline void _llk_math_hash_cb_tile_(std::uint32_t /*dst_tile_idx*/)
  * @post Caller packs DEST and the host XOR-folds the result tile.
  * @note Clobbers all of DEST slot 0 and LREG_ZERO.
  */
+template <typename = void>
 inline void _llk_math_hash_cb_store_to_dest_()
 {
     TTI_SFPLOADI(LREG_ZERO, sfpi::SFPLOADI_MOD0_LOWER, 0u);

@@ -119,6 +119,7 @@ inline __attribute__((always_inline)) void matmul_unpack_and_advance(const bool 
  * column-streaming path (ct_dim >= rt_dim, no in1 kernel broadcast) uses this step.
  * A stride of one restores the normal contiguous-tile step.
  */
+template <typename = void>
 inline void _llk_unpack_AB_matmul_set_in1_column_stride_(const std::uint32_t tile_size, const std::uint32_t stride_tiles)
 {
     LLK_ASSERT(tile_size > 0 && tile_size <= 0xffff, "Matmul tile size must fit the SrcA address-step register");

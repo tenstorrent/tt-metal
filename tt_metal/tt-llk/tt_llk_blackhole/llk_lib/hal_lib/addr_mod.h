@@ -219,18 +219,21 @@ inline constexpr Math InvariantAddrMod7 {};
 inline constexpr Math InvariantAddrMod6 {.dest = {.incr = 2}};
 
 /// Restore the ADDR_MOD_7 invariant after an op that reprogrammed the slot.
+template <typename = void>
 inline void restore_addr_mod7()
 {
     set<hal::AddressModifier::AddrMod7, InvariantAddrMod7>();
 }
 
 /// Restore the ADDR_MOD_6 invariant after an op that reprogrammed the slot.
+template <typename = void>
 inline void restore_addr_mod6()
 {
     set<hal::AddressModifier::AddrMod6, InvariantAddrMod6>();
 }
 
 /// Establish the ADDR_MOD_6/7 invariants this thread's SFPU ops assume.
+template <typename = void>
 inline void set_invariants()
 {
     restore_addr_mod7();

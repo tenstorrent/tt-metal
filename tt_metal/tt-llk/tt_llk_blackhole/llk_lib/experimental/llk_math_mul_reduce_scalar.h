@@ -29,11 +29,13 @@ namespace mul_reduce_scalar
 {
 namespace move = hal::move;
 
+template <typename = void>
 inline void srca_bank_wait()
 {
     sync::wait::stall<sync::StallTarget::Math, sync::StallCondition::MathIdle | sync::StallCondition::SrcAValid>();
 }
 
+template <typename = void>
 inline void wait_sfpu()
 {
     sync::wait::stall<sync::StallTarget::Math, sync::StallCondition::SfpuIdle>();
@@ -48,6 +50,7 @@ inline constexpr move::Span<move::Dst, move::SrcA> dest_tile_to_srca {
 inline constexpr move::Span<move::Dst, move::SrcB> dest_tile_to_srcb {
     .from_row = move::face(0).row(0), .to_row = move::face(0).row(0), .rows = move::rows::faces(4), .address_modifier = hal::AddressModifier::AddrMod1};
 
+template <typename = void>
 inline __attribute__((always_inline)) void srca_cr_plus_8()
 {
     hal::counters::rwc::set<hal::counters::rwc::MathCounter {.src_a = hal::counters::rwc::AdvanceAndReset(8)}>();
@@ -312,6 +315,7 @@ inline void _llk_math_mul_reduce_scalar_()
  * Clears DVALID flags and resets all counters. Should be called after
  * mul_reduce_scalar operations are complete.
  */
+template <typename = void>
 inline void _llk_math_mul_reduce_scalar_clear_dvalid_()
 {
     (hal::tensix_registers::SrcA | hal::tensix_registers::SrcB).release();

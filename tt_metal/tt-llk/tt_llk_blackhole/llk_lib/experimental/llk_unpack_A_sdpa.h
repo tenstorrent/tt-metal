@@ -85,6 +85,7 @@ inline void _llk_unpack_A_sdpa_init_(
         transpose_of_faces > 0, num_faces, unpack_src_format, unpack_dst_format);
 }
 
+template <typename = void>
 inline void _llk_unpack_A_sdpa_set_srcb_dummy_valid_()
 {
     namespace sync = hal::sync;
@@ -93,6 +94,7 @@ inline void _llk_unpack_A_sdpa_set_srcb_dummy_valid_()
     hal::unpack::Unpacker1.clear<hal::unpack::Clear {.handoff = hal::unpack::SrcHandoff::FlipAndSetDataValid}>();
 }
 
+template <typename = void>
 inline void _llk_unpack_A_sdpa_set_srca_srcb_dummy_valid_()
 {
     namespace sync = hal::sync;

@@ -51,6 +51,7 @@ inline constexpr auto TileDsc = cfg::Thcon[cfg::Reg0].TileDescriptor;
 // (32 reads total, 4 dvalids per unit).
 // ============================================================================
 
+template <typename = void>
 inline void _llk_unpack_fast_tilize_mop_config_()
 {
     // addr_mode: CH0_Z+=1 (next L1 row), CH1_Z+=1 (next SrcA dest with gap)
@@ -69,6 +70,7 @@ inline void _llk_unpack_fast_tilize_mop_config_()
 // init_unit_dim: unit_dim of the first chunk (= decompose_row(ct_dim)[0]).
 // Initialising X to the first chunk's width avoids one reinit_xdim call per row.
 // Formula: ct_dim > 5 ? 4 : ct_dim == 5 ? 2 : ct_dim.
+template <typename = void>
 inline void _llk_unpack_fast_tilize_init_(const std::uint32_t unpack_dst_format, const std::uint32_t ct_dim, const std::uint32_t init_unit_dim)
 {
     namespace cfg         = hal::cfg;
@@ -143,6 +145,7 @@ inline void _llk_unpack_fast_tilize_init_(const std::uint32_t unpack_dst_format,
 
 // Reconfigure X counter for a different unit_dim without full reinit.
 // CH1_Z stride and MOP stay unchanged - only the read width changes.
+template <typename = void>
 inline void _llk_unpack_fast_tilize_reinit_xdim_(const std::uint32_t unit_dim)
 {
     namespace adc = hal::counters::adc;

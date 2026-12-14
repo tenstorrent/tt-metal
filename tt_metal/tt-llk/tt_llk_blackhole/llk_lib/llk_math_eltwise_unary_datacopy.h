@@ -95,6 +95,7 @@ inline constexpr std::uint32_t SETRWC_CLR_AB_CR_B   = rwc::MathCounter {.src_b =
 
 // Copy through the adder: SrcA + SrcB into Dest, with the other operand zero; Accumulate adds onto Dest instead
 // (acc_to_dest, against a zeroed SrcA).
+template <typename = void>
 inline std::uint32_t copy_by_add(
     const hal::fpu::SrcBBroadcast broadcast, const hal::AddressModifier addr_mod, const hal::fpu::DestWriteMode dest_write = hal::fpu::DestWriteMode::Overwrite)
 {
@@ -108,6 +109,7 @@ inline std::uint32_t copy_by_add(
 }
 
 // SrcB rows into Dest, broadcast as given.
+template <typename = void>
 inline std::uint32_t srcb_rows_to_dest(const move::RowCount rows, const move::Broadcast broadcast, const hal::AddressModifier addr_mod)
 {
     return hal::fpu::MatrixUnit.operation().transfer(

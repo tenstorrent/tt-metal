@@ -35,6 +35,7 @@ using namespace ckernel;
  * This function should NOT be used as a substitute for native reduce LLK configuration.
  * Use the standard reduce configuration functions for general-purpose reduction operations.
  */
+template <typename = void>
 inline void reduce_max_row_configure_addrmod_runtime()
 {
     namespace reduce_block_max_math = hal_lib::reduce_block_max_math;
@@ -43,6 +44,7 @@ inline void reduce_max_row_configure_addrmod_runtime()
     reduce_block_max_math::set_addr_mod_3(); // ADDR_MOD_3: face-boundary jump used with the final MOVB2D in each face (Dest += 20)
 }
 
+template <typename = void>
 inline void reduce_max_row_configure_addrmod_reinit_runtime()
 {
     namespace reduce_block_max_math = hal_lib::reduce_block_max_math;
@@ -54,6 +56,7 @@ inline void reduce_max_row_configure_addrmod_reinit_runtime()
 // Minimal reinit: ADDR_MOD_1 + ADDR_MOD_2 (clobbered by matmul). Skips ADDR_MOD_3 which is preserved from the
 // previous reduce (matmul doesn't touch 3, sub_exp custom doesn't touch 3,
 // copy_tile_custom_v2 doesn't touch 3).
+template <typename = void>
 inline void reduce_max_row_configure_addrmod_reinit_minimal_runtime()
 {
     namespace reduce_block_max_math = hal_lib::reduce_block_max_math;
@@ -168,6 +171,7 @@ inline void _llk_math_reduce_block_max_row_runtime_(const std::uint32_t dst_inde
  * the native llk_math_reduce_block_max_row_init LLK. This function is highly specialized
  * for a certain use case and the LLK team does not guarantee any degree of generality.
  */
+template <typename = void>
 inline void _llk_math_reduce_block_max_row_reinit_runtime_()
 {
     reduce_max_row_configure_addrmod_reinit_runtime();
@@ -194,6 +198,7 @@ inline void _llk_math_reduce_block_max_row_reinit_short_runtime_(std::uint32_t b
  * Only reconfigures ADDR_MOD_1 and ADDR_MOD_2 (preserves ADDR_MOD_3).
  * Used when only specific addrmods were clobbered by previous operations.
  */
+template <typename = void>
 inline void _llk_math_reduce_block_max_row_reinit_minimal_runtime_()
 {
     reduce_max_row_configure_addrmod_reinit_minimal_runtime();

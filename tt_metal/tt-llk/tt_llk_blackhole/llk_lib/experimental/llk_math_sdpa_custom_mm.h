@@ -104,6 +104,7 @@ inline void _llk_math_sdpa_custom_mm_init_(const std::uint32_t operandB_face_r_d
     ckernel::math::_configure_default_zero_flag_state_();
 }
 
+template <typename = void>
 inline void _llk_math_sdpa_custom_mm_mask_dest_(const std::uint32_t dst_index, const std::uint32_t ct_dim, bool mask_chunk = false)
 {
     namespace cfg  = hal::cfg;

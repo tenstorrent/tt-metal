@@ -49,6 +49,7 @@ inline constexpr hal::Operation custom_mm_unpack_b_face1_no_wrap = hal::unpack::
 // fidelity: LoFi only
 // throttle: not supported
 
+template <typename = void>
 inline void _llk_unpack_AB_custom_mm_iter_insns(const bool post1)
 {
     // Unpack SrcA (in1, full tile, uses CFGSHIFTMASK to manipulate L1 addr and keeps SrcA addr fixed at 0)
@@ -85,6 +86,7 @@ inline void _llk_unpack_AB_custom_mm_iter_insns(const bool post1)
 // TT_MOP has a 7-bit loop count.
 constexpr std::uint32_t CUSTOM_MM_MAX_MOP_ITERATIONS = 128;
 
+template <typename = void>
 inline void _llk_unpack_AB_custom_mm_mop_config_(const std::uint32_t ct_dim, const bool post1)
 {
     LLK_ASSERT(ct_dim >= 1 && ct_dim <= CUSTOM_MM_MAX_CT_DIM, "custom_mm: ct_dim must be 1 to 34");
@@ -262,6 +264,7 @@ constexpr std::uint32_t CUSTOM_MM_MAX_KT_PER_WALK = 255;
  * @param inner_increment: SrcA address step from the last tile of a k-row to the next k-row, in 16-byte words.
  * @param kt_dim: Inner dimension in tiles, 1 or more.
  */
+template <typename = void>
 inline void _llk_unpack_AB_custom_mm_run_(
     const hal::cfg::StateBank bank,
     std::uint32_t address_a,

@@ -121,6 +121,7 @@ inline void _llk_pack_fast_untilize_configure_addrmod_()
 //
 // MOP runs once per phase (top/bottom). For unit_dim=4 this is exactly
 // 2 phases x 16 rows x 2 PACRs = 64 PACRs.
+template <typename = void>
 inline std::uint32_t _llk_pack_fast_untilize_row_pacr_(
     const hal::AddressModifier addr_mod, const std::uint32_t read_intf_sel, const std::uint32_t last, const std::uint32_t concat)
 {
@@ -138,11 +139,13 @@ inline std::uint32_t _llk_pack_fast_untilize_tail_read_intf_(const std::uint32_t
     return unit_dim == 3 ? p_pacr::TWO_INTFS_ACTIVE : p_pacr::ALL_INTF_ACTIVE;
 }
 
+template <typename = void>
 inline std::uint32_t _llk_pack_fast_untilize_last_outer_pacr_(const std::uint32_t unit_dim, const bool last)
 {
     return _llk_pack_fast_untilize_row_pacr_(hal::AddressModifier::AddrMod1, _llk_pack_fast_untilize_tail_read_intf_(unit_dim), last ? 1 : 0, 0);
 }
 
+template <typename = void>
 inline void _llk_pack_fast_untilize_mop_config_(const std::uint32_t unit_dim, const bool last)
 {
     namespace mop = hal::mop;
@@ -173,6 +176,7 @@ inline void _llk_pack_fast_untilize_mop_config_(const std::uint32_t unit_dim, co
     }
 }
 
+template <typename = void>
 inline void _llk_pack_fast_untilize_mop_patch_last_(const std::uint32_t unit_dim, const bool last)
 {
     LLK_ASSERT(unit_dim >= 2 && unit_dim <= 4, "fast_untilize pack supports unit_dim 2, 3, or 4");
@@ -186,6 +190,7 @@ inline void _llk_pack_fast_untilize_mop_patch_last_(const std::uint32_t unit_dim
     hal::mop::update(hal::mop::last_outer, last_outer_pacr); // mop_sync(), then MopCfg[7] = last_outer_pacr
 }
 
+template <typename = void>
 inline void _llk_pack_fast_untilize_reset_src_counters_()
 {
     namespace adc = hal::counters::adc;
@@ -196,12 +201,14 @@ inline void _llk_pack_fast_untilize_reset_src_counters_()
     adc::set<adc::AddrCounter {.channel0 = {.z = 0}, .channel1 = {.z = 0}}.for_clients<adc::Client::Packers>()>();
 }
 
+template <typename = void>
 inline void _llk_pack_fast_untilize_reset_output_row_counter_()
 {
     namespace adc = hal::counters::adc;
     adc::set<adc::AddrCounter {.channel1 = {.y = 0}}.for_clients<adc::Client::Packers>()>();
 }
 
+template <typename = void>
 inline void _llk_pack_fast_untilize_strided_mop_config_(const std::uint32_t unit_dim, const std::uint32_t rows_per_run)
 {
     namespace mop = hal::mop;
@@ -231,6 +238,7 @@ inline void _llk_pack_fast_untilize_strided_mop_config_(const std::uint32_t unit
     }
 }
 
+template <typename = void>
 inline void _llk_pack_fast_untilize_program_output_row_stride_(const std::uint32_t output_row_stride_bytes)
 {
     namespace cfg                = hal::cfg;
@@ -449,6 +457,7 @@ inline void _llk_pack_fast_untilize_block_strided_(
     _llk_pack_fast_untilize_restore_pack_counters_<true>();
 }
 
+template <typename = void>
 inline void _llk_pack_fast_untilize_uninit_(const std::uint32_t pack_src_format)
 {
     // set_packer_strides also zeroes the channel-1 Y stride the strided path programs.

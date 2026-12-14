@@ -123,6 +123,7 @@ __attribute__((noinline)) void _llk_pack_fast_tilize_load_replay_()
 
 // Multi-tile MOP: outerloop=unit_dim tiles, each with tile replay + addr update.
 // end_ops fire per outer iteration = per tile.
+template <typename = void>
 inline void _llk_pack_fast_tilize_mop_config_(const std::uint32_t unit_dim)
 {
     namespace mop              = hal::mop;
@@ -235,6 +236,7 @@ __attribute__((noinline)) void _llk_pack_fast_tilize_init_(
 // row_end:   no-op (placeholder for future cleanup hooks).
 // ===========================================================================
 
+template <typename = void>
 inline void _llk_pack_fast_tilize_row_begin_(const std::uint32_t address)
 {
     namespace adc = hal::counters::adc;
@@ -246,6 +248,7 @@ inline void _llk_pack_fast_tilize_row_begin_(const std::uint32_t address)
     hal_lib::program_packer_destination(address);
 }
 
+template <typename = void>
 inline void _llk_pack_fast_tilize_row_chunk_(
     [[maybe_unused]] const std::uint32_t tile_index, [[maybe_unused]] const std::uint32_t unit_dim, [[maybe_unused]] const std::uint32_t num_faces = 4)
 {
@@ -264,6 +267,7 @@ inline void _llk_pack_fast_tilize_row_end_()
 }
 
 // Reprogram MOP outerloop for a different unit_dim.
+template <typename = void>
 inline void _llk_pack_fast_tilize_reinit_unit_dim_([[maybe_unused]] const std::uint32_t pack_dst_format, const std::uint32_t new_unit_dim)
 {
     _llk_pack_fast_tilize_mop_config_(new_unit_dim);
@@ -271,6 +275,7 @@ inline void _llk_pack_fast_tilize_reinit_unit_dim_([[maybe_unused]] const std::u
 
 // One call = one row-chunk (one MOP run). num_units loop removed; block
 // height is always 1 and chunk iteration is in the caller.
+template <typename = void>
 inline void _llk_pack_fast_tilize_block_(
     [[maybe_unused]] const std::uint32_t tile_index,
     const std::uint32_t address,

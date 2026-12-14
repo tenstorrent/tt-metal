@@ -43,6 +43,7 @@ inline constexpr std::uint32_t UNPACK_SRCB_SET_DVALID =
     hal::unpack::Unpacker1.operation().clear<hal::unpack::Clear {.handoff = hal::unpack::SrcHandoff::FlipAndSetDataValid}>();
 
 // Z and W of both channels of both unpackers.
+template <typename = void>
 inline __attribute__((always_inline)) void reset_zw_counters()
 {
     namespace adc = hal::counters::adc;
@@ -97,6 +98,7 @@ inline void _llk_unpack_fast_untilize_reinit_unit_dim_(const std::uint32_t unit_
     _llk_unpack_fast_untilize_mop_config_<is_fp32_dest_acc_en>(unit_dim);
 }
 
+template <typename = void>
 inline void _llk_unpack_fast_untilize_block_(const std::uint32_t address, const std::uint32_t unit_dim)
 {
     namespace sync                 = hal::sync;
@@ -130,6 +132,7 @@ inline void _llk_unpack_fast_untilize_block_(const std::uint32_t address, const 
     hal_lib::switch_config_context(unp_cfg_context);
 }
 
+template <typename = void>
 inline void _llk_unpack_fast_untilize_bfp_block_(const std::uint32_t address, const std::uint32_t tile_stride_16B, const std::uint32_t unit_dim)
 {
     namespace cfg                  = hal::cfg;

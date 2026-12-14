@@ -63,6 +63,7 @@ inline void _llk_math_topk_xl_copy_init_([[maybe_unused]] const std::uint32_t ds
 }
 
 // Minimal slice of _llk_math_eltwise_unary_datacopy_: A2D, no SrcB broadcast, TopK-XL MOP already programmed in init.
+template <typename = void>
 inline void _llk_math_topk_xl_copy_(const std::uint32_t dst_index, const std::uint32_t dst_format, const std::uint32_t elements_this_tile)
 {
     namespace tr = hal::tensix_registers;

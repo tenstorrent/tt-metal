@@ -21,6 +21,7 @@
 namespace ckernel
 {
 
+template <typename = void>
 inline void _llk_unpack_AB_scalar_block_init_(const ckernel::TensorShape& tensor_shape_a, const ckernel::TensorShape& tensor_shape_b)
 {
     namespace cfg = hal::cfg;
@@ -32,6 +33,7 @@ inline void _llk_unpack_AB_scalar_block_init_(const ckernel::TensorShape& tensor
     adc::set(adc::AddrCounter {.channel0 = {.x = 0}, .channel1 = {.x = tensor_shape_b.total_tensor_size() - 1u}}.for_clients<adc::Client::Unpacker1>());
 }
 
+template <typename = void>
 inline void _llk_unpack_AB_scalar_block_(const std::uint32_t address_a, const std::uint32_t address_b, const std::uint32_t block_size)
 {
     namespace adc  = hal::counters::adc;

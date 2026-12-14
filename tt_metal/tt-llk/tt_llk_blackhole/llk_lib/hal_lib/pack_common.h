@@ -73,6 +73,7 @@ public:
 };
 
 // Set unpacker offsets to 0, except for unpacker 0, channel 1, X, which is the tile X dimension
+template <typename = void>
 inline void packer_addr_counter_init()
 {
     adc::set<adc::AddrCounter {.channel0 = {.x = 0, .y = 0, .z = 0, .w = 0}, .channel1 = {.y = 0, .z = 0, .w = 0}}.for_clients<adc::Client::Packers>()>();
@@ -329,6 +330,7 @@ inline void configure_pack(
  * @param nop_count  Number of nop operations to ensure configuration writes complete (default 10)
  * @return true if the packer counter matches expected, false otherwise.
  */
+template <typename = void>
 inline __attribute__((noinline)) bool is_pack_reads_per_xy_plane(const std::uint32_t expected, const std::uint32_t nop_count = 10)
 {
     // Ensure configuration writes complete before reading back
@@ -467,6 +469,7 @@ inline void select_packer_dest_registers()
 }
 
 // Program packer destination addresses from GPRs
+template <typename = void>
 inline void program_packer_destination(const std::uint32_t addr)
 {
     LLK_ASSERT(is_valid_L1_address(addr), "L1 address must be in valid L1 memory region");

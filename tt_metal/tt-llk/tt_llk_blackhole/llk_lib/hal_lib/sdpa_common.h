@@ -16,6 +16,7 @@
 namespace hal_lib
 {
 
+template <typename = void>
 inline void sdpa_post_fpu_sfpu()
 {
     namespace sync = hal::sync;

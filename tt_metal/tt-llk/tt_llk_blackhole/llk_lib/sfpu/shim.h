@@ -75,12 +75,14 @@ __attribute__((always_inline)) inline void with_legacy_shape(const VectorMode ve
 } // namespace llk::sfpu::detail
 
 /// Legacy name of @ref llk::sfpu::calculation_start.
+template <typename = void>
 inline void _llk_math_eltwise_sfpu_start_(const std::uint32_t dst_index)
 {
     llk::sfpu::calculation_start(dst_index);
 }
 
 /// Legacy name of @ref llk::sfpu::calculation_end.
+template <typename = void>
 inline void _llk_math_eltwise_sfpu_done_()
 {
     llk::sfpu::calculation_end();

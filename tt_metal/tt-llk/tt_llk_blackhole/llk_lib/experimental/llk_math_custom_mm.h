@@ -63,6 +63,7 @@ inline constexpr hal::move::Transfer<hal::move::Dst, hal::move::SrcB> custom_mm_
     .from_row = 16 + 8 + 4, .to_row = 16 + 4, .number_of_rows = hal::move::rows::Four, .address_modifier = hal::AddressModifier::AddrMod7};
 
 // Zero the math-side current SrcA bank.
+template <typename = void>
 inline __attribute__((always_inline)) void custom_mm_zero_srca()
 {
     constexpr hal::Operation op = hal::tensix_registers::SrcA.operation().zero_out();

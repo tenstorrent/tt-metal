@@ -38,6 +38,7 @@ using namespace ckernel::unpacker;
  * Use the standard _llk_unpack_AB_mop_config_ for general-purpose block reduction operations.
  */
 
+template <typename = void>
 inline void _llk_unpack_AB_reduce_block_max_row_mop_config_runtime_(std::uint32_t block_ct_dim, bool respect_trigger = false)
 {
     const std::uint32_t outerloop = respect_trigger ? (block_ct_dim / 2) : block_ct_dim;
@@ -83,6 +84,7 @@ inline void _llk_unpack_AB_reduce_block_max_row_init_runtime_(std::uint32_t bloc
  * This function should NOT be used as a substitute for the native _llk_unpack_AB_ LLK.
  * Use the standard _llk_unpack_AB_ in a loop for general-purpose block reduction operations.
  */
+template <typename = void>
 inline void _llk_unpack_AB_reduce_block_max_row_runtime_(
     const std::uint32_t address_a, const std::uint32_t address_b, bool respect_trigger = false, bool overlap_first_half = false)
 {
@@ -131,6 +133,7 @@ inline void _llk_unpack_AB_reduce_block_max_row_runtime_(
  * This function should NOT be used as a substitute for native reduce unpacking cleanup.
  * Standard _llk_unpack_AB_reduce_init_ operations typically don't require explicit cleanup.
  */
+template <typename = void>
 inline void _llk_unpack_AB_reduce_block_max_row_uninit_runtime_(bool respect_trigger = false, bool overlap_first_half = false)
 {
     namespace reduce_block_max = hal_lib::reduce_block_max;

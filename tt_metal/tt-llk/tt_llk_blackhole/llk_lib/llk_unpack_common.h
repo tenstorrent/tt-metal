@@ -365,6 +365,7 @@ inline void _llk_unpack_reconfig_data_format_srcb_impl_(
  *
  * @ref _llk_math_transpose_dest_ on the math thread relies on this to mark SrcB valid for its MOVD2B/MOVB2D sequence.
  */
+template <typename = void>
 inline void _llk_unpack_set_srcb_dummy_valid_()
 {
     namespace sync = hal::sync;
@@ -389,6 +390,7 @@ inline void _llk_unpack_set_srcb_dummy_valid_()
  * @param bank: State-CFG bank to write; take it once, before waiting for the context, as production does with get_cfg_pointer().
  * @param context: Unpack config context (0 or 1) whose base registers are written; defaults to unp_cfg_context.
  */
+template <typename = void>
 inline void _llk_unpack_configure_addresses_(
     const std::uint32_t address_a,
     const std::uint32_t address_b,
@@ -423,6 +425,7 @@ inline void _llk_unpack_configure_addresses_(
  * @param address: Address for unpacker A (THCON_SEC0).
  * @param bank: State-CFG bank to write; take it once, before waiting for the context, as production does with get_cfg_pointer().
  */
+template <typename = void>
 inline void _llk_unpack_configure_single_address_(const std::uint32_t address, const hal::cfg::StateBank bank = hal::cfg::state_bank())
 {
     namespace hcfg = hal::cfg;
@@ -436,6 +439,7 @@ inline void _llk_unpack_configure_single_address_(const std::uint32_t address, c
  *        ttnn kernels) shared with Wormhole, which pass get_cfg_pointer(). That pointer is the current state bank,
  *        which the HAL version writes through on its own, so cfg is not read.
  */
+template <typename = void>
 inline void _llk_unpack_configure_addresses_(
     const std::uint32_t address_a, const std::uint32_t address_b, [[maybe_unused]] volatile std::uint32_t tt_reg_ptr *cfg)
 {
@@ -443,6 +447,7 @@ inline void _llk_unpack_configure_addresses_(
 }
 
 /// @brief Production signature of _llk_unpack_configure_single_address_; cfg is the current state bank and is not read.
+template <typename = void>
 inline void _llk_unpack_configure_single_address_(const std::uint32_t address, [[maybe_unused]] volatile std::uint32_t tt_reg_ptr *cfg)
 {
     _llk_unpack_configure_single_address_(address, hal::cfg::state_bank());

@@ -114,6 +114,7 @@ inline void _llk_pack_rows_init_(const std::uint32_t num_rows)
  * @note Call @ref _llk_pack_rows_init_ to program the row count and counters before this function, and
  *       @ref _llk_pack_rows_uninit_ once all row-pack calls are complete.
  */
+template <typename = void>
 inline void _llk_pack_rows_(const std::uint32_t tile_index, const std::uint32_t address)
 {
     // Set the tile index in dest to read from

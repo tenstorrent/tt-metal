@@ -58,6 +58,7 @@ inline void set_dst_write_addr(const std::uint32_t tile_index)
  * Waits on the MATH_PACK semaphore so the packer does not run ahead of the math result.
  */
 // wait until math is done and has produced something to pack
+template <typename = void>
 inline void _llk_packer_wait_for_math_done_()
 {
     // The mask must cover STALL_SYNC as well as STALL_TDMA: the Wait Gate only blocks classes named in it, so with a
@@ -221,6 +222,7 @@ TT_ALWAYS_INLINE void _llk_pack_relu_config_(const ckernel::ReluConfig& relu_con
  *
  * @param enable: Non-zero to accumulate packed output into existing L1 data, zero to overwrite.
  */
+template <typename = void>
 inline void _llk_pack_reconfig_l1_acc_(const std::uint32_t enable)
 {
     hal_lib::reconfigure_packer_l1_acc(enable);
@@ -383,6 +385,7 @@ inline void _llk_pack_reduce_mask_config_(const TensorShape& tensor_shape = DEFA
  *
  * @note Pairs with @ref _llk_pack_reduce_mask_config_.
  */
+template <typename = void>
 inline void _llk_pack_reduce_mask_clear_()
 {
     namespace cfg  = hal::cfg;

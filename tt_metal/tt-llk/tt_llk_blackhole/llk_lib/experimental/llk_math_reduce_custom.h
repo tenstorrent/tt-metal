@@ -108,12 +108,14 @@ inline __attribute__((always_inline)) void transposed_column_to_dest_stepping()
 }
 
 // Clear B valid bits and all address counters
+template <typename = void>
 inline __attribute__((always_inline)) void clear_b_reset_abd()
 {
     rwc::set<rwc::MathCounter {.src_a = rwc::Set(0), .src_b = rwc::Set(0), .dest = rwc::Set(0), .flip = rwc::Src::B}>();
 }
 
 // Two GMPOOLs to pool F0 and F1 (or F2 and F3) together
+template <typename = void>
 inline __attribute__((always_inline)) void two_gmpools()
 {
     hal::run(gmpool);
@@ -193,6 +195,7 @@ inline constexpr std::uint32_t dest_cr_plus_8 = rwc::MathCounter {.dest = rwc::A
 
 // The per-tile MOP: start REPLAY(0, 2); for two face-rows, inner 4x Dest += 8 then REPLAY(0, 2) and CLR_A;
 // for one face-row, inner NOP then CLR_A.
+template <typename = void>
 inline void program_mop(const std::uint32_t outer_loop, const ckernel::TensorShape &tensor_shape)
 {
     if (tensor_shape.num_faces_r_dim == 1)
@@ -271,6 +274,7 @@ inline __attribute__((always_inline)) void run_tile(const std::uint32_t dst_inde
     addr_mod::restore_addr_mod6();
 }
 
+template <typename = void>
 inline void enable_clear_dvalid_and_reset_counters()
 {
     hal_lib::enable_src_dvalid_clear();
@@ -298,6 +302,7 @@ inline void enable_clear_dvalid_and_reset_counters()
  * This function should NOT be used as a substitute for native reduce LLK configuration.
  * Use the standard reduce configuration functions for general-purpose reduction operations.
  */
+template <typename = void>
 inline void reduce_max_row_configure_addrmod()
 {
     namespace reduce_block_max_math = hal_lib::reduce_block_max_math;
@@ -309,6 +314,7 @@ inline void reduce_max_row_configure_addrmod()
 // Minimal reinit: ADDR_MOD_1 + ADDR_MOD_2 (clobbered by matmul). Skips ADDR_MOD_3 which is preserved from the
 // previous reduce (matmul doesn't touch 3, sub_exp custom doesn't touch 3,
 // copy_tile_custom_v2 doesn't touch 3).
+template <typename = void>
 inline void reduce_max_row_configure_addrmod_reinit_minimal()
 {
     namespace reduce_block_max_math = hal_lib::reduce_block_max_math;

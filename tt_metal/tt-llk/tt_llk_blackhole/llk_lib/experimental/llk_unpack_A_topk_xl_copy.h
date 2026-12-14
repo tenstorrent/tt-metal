@@ -45,6 +45,7 @@ inline constexpr std::uint32_t CLEAR_SRCB_DVALID =
 namespace ckernel
 {
 
+template <typename = void>
 inline void _llk_unpack_topk_xl_copy_init_(const std::uint32_t unpack_src_format, const std::uint32_t unpack_dst_format)
 {
     namespace mop          = hal::mop;
@@ -61,6 +62,7 @@ inline void _llk_unpack_topk_xl_copy_init_(const std::uint32_t unpack_src_format
 }
 
 // Minimal unpack-to-dest execute path for TopK-XL copy (one TTI_UNPACR per tile).
+template <typename = void>
 inline void _llk_unpack_topk_xl_copy_(
     const std::uint32_t address, const std::uint32_t unpack_src_format, const std::uint32_t unpack_dst_format, const std::uint32_t elements_this_tile)
 {

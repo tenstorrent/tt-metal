@@ -37,6 +37,7 @@ inline __attribute__((always_inline)) void custom_mm_reuse_in0_faces_to_srcb()
     hal::fpu::MatrixUnit.transfer<face1>();
 }
 
+template <typename = void>
 inline __attribute__((always_inline)) void custom_mm_reuse_set_dest_offset(const std::uint32_t offset)
 {
     hal::cfg::write<hal::cfg::Access::TensixCfgUnit, hal::cfg::DestTargetRegCfgMath::Offset, hal::cfg::Sec::S0>(offset);
@@ -100,6 +101,7 @@ static_assert(
     CUSTOM_MM_REUSE_REPLAY_OFFSET + CUSTOM_MM_REUSE_REPLAY_LEN <= ckernel::math::replay_buf_offset + CUSTOM_MM_REUSE_FPU_REPLAY_LEN,
     "replay program runs past the FPU half of the math replay window");
 
+template <typename = void>
 inline void custom_mm_reuse_dest_srcb_configure_mop()
 {
     // One output tile = 4 MVMULs (2 SrcA faces along K x 2 along N), all
@@ -120,6 +122,7 @@ inline void custom_mm_reuse_dest_srcb_configure_mop()
 
 // Loads the replay program.  May run before the first matmul: custom_mm reloads only
 // the base of the window, which this program sits clear of.
+template <typename = void>
 inline void _llk_math_custom_mm_reuse_dest_srcb_replay_init_()
 {
     custom_mm_reuse_dest_srcb_configure_mop();

@@ -47,6 +47,7 @@ inline void zero_math_addr_mods(std::index_sequence<Slot...>)
  * ADDR_MOD_6/7 are left at their @ref _llk_math_hw_configure_ invariants (dest += 2 / zero advance),
  * which the SFPU ops after cleanup assume.
  */
+template <typename = void>
 inline void _llk_math_hw_cleanup_poison_addr_mods_()
 {
     // for (mod_index = 0; mod_index < 6; ++mod_index) addr_mod_t {}.set(mod_index): three zero SETC16 per slot.

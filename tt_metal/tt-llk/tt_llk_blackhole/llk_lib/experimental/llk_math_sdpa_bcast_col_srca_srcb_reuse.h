@@ -43,6 +43,7 @@ constexpr std::uint32_t sdpa_bcast_col_srca_elw(
 inline constexpr hal::replay::BufferRange sdpa_bcast_col_srca_d2a_replay {ckernel::math::replay_buf_offset, 2};
 
 // Dst face 0, rows 0..7 -> SrcA face 0, rows 0..7: two four-row MOVD2A.
+template <typename = void>
 inline __attribute__((always_inline)) void sdpa_bcast_col_srca_d2a()
 {
     hal_lib::move<hal::move::Span<hal::move::Dst, hal::move::SrcA> {

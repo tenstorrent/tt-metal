@@ -45,6 +45,7 @@ constexpr std::uint32_t field_bits(const std::uint32_t value)
 }
 
 // Set unpacker offsets to 0, except for unpacker 0, channel 1, X, which is the tile X dimension
+template <typename = void>
 inline void unpacker_addr_counter_init()
 {
     // Channel 0 X and Y, channel 1 Y
@@ -54,6 +55,7 @@ inline void unpacker_addr_counter_init()
 }
 
 // Wait for threshold of busy contexts to fall below total available contexts
+template <typename = void>
 inline void wait_for_next_context(const std::uint32_t num_contexts)
 {
     while (hal::sync::semaphore::read<UNPACK_SYNC_SEM>() >= num_contexts)
@@ -67,6 +69,7 @@ inline void wait_for_next_context(const std::uint32_t num_contexts)
  * For the tilize tile loop, where storing 1 - context is smaller than the constant stores of
  * @ref switch_config_context.
  */
+template <typename = void>
 inline void switch_config_context_branched(std::uint32_t &unp_cfg_context)
 {
     namespace cfg   = hal::cfg;
@@ -86,6 +89,7 @@ inline void switch_config_context_branched(std::uint32_t &unp_cfg_context)
 // Switch config context, branching between the two immediate SETC16 encodings. Each branch stores a constant
 // context instead of 1 - context, so a tile loop keeps the next context in a register and drops
 // the per-tile recompute of 1 - context (one RISC instruction plus a jump per tile in the unpack AB loops).
+template <typename = void>
 inline void switch_config_context(std::uint32_t &unp_cfg_context)
 {
     namespace cfg = hal::cfg;
@@ -104,6 +108,7 @@ inline void switch_config_context(std::uint32_t &unp_cfg_context)
     }
 }
 
+template <typename = void>
 inline void reset_config_context()
 {
     namespace cfg = hal::cfg;
@@ -114,6 +119,7 @@ inline void reset_config_context()
 }
 
 // Auto TTSync setting used by the unpack thread: track backend config (split per unpacker) against Tensix instructions.
+template <typename = void>
 inline void enable_unpack_auto_ttsync()
 {
     namespace cfg = hal::cfg;
@@ -133,6 +139,7 @@ inline void enable_unpack_auto_ttsync()
 
 // Turn Auto TTSync off again for the unpack thread. The setting is sticky per thread, so code relying on the
 // two-context handshake (or on Auto TTSync being off for performance) must restore it.
+template <typename = void>
 inline void disable_unpack_auto_ttsync()
 {
     namespace cfg = hal::cfg;
@@ -146,6 +153,7 @@ inline void disable_unpack_auto_ttsync()
 }
 
 // Sync on unpacker idle via waiting busy contexts counter 0
+template <typename = void>
 inline void wait_for_idle()
 {
     while (hal::sync::semaphore::read<UNPACK_SYNC_SEM>() > 0)
@@ -320,6 +328,7 @@ inline void set_unpacker_x_end()
 }
 
 // Wait (on the unpacker) until math has freed dest for an unpack-to-dest tile.
+template <typename = void>
 inline void wait_for_dest_available()
 {
     // t6_semaphore_wait_on_max<p_stall::STALL_UNPACK>(semaphore::UNPACK_TO_DEST)

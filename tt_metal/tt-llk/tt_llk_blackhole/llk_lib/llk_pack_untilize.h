@@ -312,6 +312,7 @@ inline void _llk_pack_untilize_(const std::uint32_t address, const std::uint32_t
  * @param pack_src_format: Source (dest register) data format used to size the default Z stride.
  * @note Pairs with @ref _llk_pack_untilize_init_.
  */
+template <typename = void>
 inline void _llk_pack_untilize_uninit_(const std::uint32_t pack_src_format)
 {
     hal::sync::wait::stall<hal::sync::StallTarget::Config, hal::sync::StallCondition::PackerIdle>();

@@ -27,6 +27,7 @@ using namespace ckernel;
  *
  * Must be called after multiply phase and before reduce phase.
  */
+template <typename = void>
 inline void _llk_unpack_mul_reduce_scalar_switch_to_reduce_()
 {
     namespace adc = hal::counters::adc;

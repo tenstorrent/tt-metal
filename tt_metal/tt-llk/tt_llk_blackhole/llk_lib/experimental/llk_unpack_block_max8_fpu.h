@@ -25,6 +25,7 @@ namespace ckernel
  * @note Unpackers A and B must be configured to write Float16_b, which
  *       @ref _llk_math_block_max8_fpu_ requires.
  */
+template <typename = void>
 inline void _llk_unpack_block_max8_fpu_()
 {
     namespace sync = hal::sync;

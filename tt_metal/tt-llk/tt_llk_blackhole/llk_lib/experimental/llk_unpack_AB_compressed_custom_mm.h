@@ -38,6 +38,7 @@ inline __attribute__((always_inline)) void compressed_custom_mm_write_tile_descr
     cfg::write<cfg::Access::TensixCfgUnit, TileDsc.InDataFormat, cfg::Sec::S0, cfg::GprTransferSize::Bits32, cfg::WrcfgCompletion::Deferred>(hal::gpr<Gpr>());
 }
 
+template <typename = void>
 inline __attribute__((always_inline)) void compressed_custom_mm_clr_srca_stall()
 {
     hal::unpack::Unpacker0.clear<hal::unpack::Clear {.handoff = hal::unpack::SrcHandoff::Keep}>();
@@ -70,6 +71,7 @@ inline __attribute__((always_inline)) void compressed_custom_mm_record_format()
 // fidelity: LoFi only
 // throttle: not supported
 
+template <typename = void>
 inline void _llk_unpack_AB_compressed_custom_mm_mop_config_()
 {
     hal::replay::record<hal::replay::BufferRange {0 /*start*/, 25 /*count*/}>(
@@ -201,6 +203,7 @@ constexpr hal::Operation get_replay_insn_for_combo(const std::uint8_t combo)
  *       previous-format sentinel (0) without encoding one.
  * @note On the math thread, pair with @ref _llk_math_compressed_custom_mm_.
  */
+template <typename = void>
 inline void _llk_unpack_AB_compressed_custom_mm_(
     const std::uint32_t base_address_a,
     const std::uint32_t base_address_b,

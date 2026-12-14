@@ -36,6 +36,7 @@ inline constexpr hal::Operation custom_mm_unpack_b_face1 = hal::unpack::Unpacker
 });
 
 // Z and W of both channels, then Y of both channels, for both unpackers.
+template <typename = void>
 inline __attribute__((always_inline)) void custom_mm_reset_unpack_counters()
 {
     namespace adc = hal::counters::adc;

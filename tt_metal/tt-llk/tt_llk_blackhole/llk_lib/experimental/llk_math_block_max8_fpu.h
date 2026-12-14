@@ -68,6 +68,7 @@ inline constexpr move::Transfer<move::Dst, move::SrcB> dest_row_to_srcb {
 inline constexpr move::Span<move::SrcB, move::Dst> gathered_maxima_to_dest {
     .from_row = move::face(1).row(0), .to_row = 0, .rows = move::rows::Face, .address_modifier = ADDR_MOD};
 
+template <typename = void>
 inline __attribute__((always_inline)) void gate_src_reset()
 {
     (hal::tensix_registers::SrcA | hal::tensix_registers::SrcB).reset_gate_control();
@@ -189,6 +190,7 @@ inline void gather_all(std::integer_sequence<std::uint32_t, P...>)
 /**
  * @brief Prepare the FPU moves on the tile at the DST base and return the caller's Src zero flag for @ref finish_moves.
  */
+template <typename = void>
 inline std::uint32_t start_moves()
 {
     namespace sync = hal::sync;
@@ -214,6 +216,7 @@ inline std::uint32_t start_moves()
  * @param saved_zero_flag: Value of math::src_zero_flag_hw that @ref start_moves saved. 0xff means that
  *        the flag state is unknown, so it is invalidated instead of restored.
  */
+template <typename = void>
 inline void finish_moves(std::uint32_t saved_zero_flag)
 {
     namespace rwc = hal::counters::rwc;
@@ -258,6 +261,7 @@ inline void _llk_math_block_max8_fpu_init_()
  * @note SrcA and SrcB must be configured as Float16_b. The moves and GMPOOL read
  *       them in their configured format, and Float16 gives wrong maxima.
  */
+template <typename = void>
 inline void _llk_math_block_max8_fpu_(std::uint32_t dst_index, std::uint32_t valid_scores)
 {
     namespace sync = hal::sync;

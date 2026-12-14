@@ -21,6 +21,7 @@
 using namespace ckernel;
 using namespace ckernel::unpacker;
 
+template <typename = void>
 inline void _llk_unpack_A_custom_(const std::uint32_t address)
 {
     namespace hcfg = hal::cfg;

@@ -44,6 +44,7 @@ inline constexpr hal::Operation unpack_srcb_set_dvalid =
     hal::unpack::Unpacker1.operation().clear<hal::unpack::Clear {.handoff = hal::unpack::SrcHandoff::FlipAndSetDataValid}>();
 
 // Write the unpack config word 0 (THCON_SEC0_REG2 word 0) through GPR TMP0:
+template <typename = void>
 inline void write_unpack_config_word0(const std::uint32_t word)
 {
     namespace cfg  = hal::cfg;
@@ -55,6 +56,7 @@ inline void write_unpack_config_word0(const std::uint32_t word)
 }
 
 // Write SCRATCH_SEC0_val (the CFGSHIFTMASK increment) through GPR TMP0, as write_unpack_config_word0.
+template <typename = void>
 inline void write_scratch_sec0(const std::uint32_t value)
 {
     namespace cfg  = hal::cfg;
@@ -75,6 +77,7 @@ inline void write_scratch_sec0(const std::uint32_t value)
  *
  * @param unpack_to_dest: Unpack directly into the dest register (32-bit datums).
  */
+template <typename = void>
 inline void _llk_unpack_tilize_mop_config_(const bool unpack_to_dest = false)
 {
     // SrcB SET_DVALID + UNP_ZEROSRC: math's ELWADD branch (FP32 dest-accumulate) reads SrcB,

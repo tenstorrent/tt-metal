@@ -27,6 +27,7 @@ namespace generalized_moe_gate_transpose
 {
 namespace move = hal::move;
 
+template <typename = void>
 inline __attribute__((always_inline)) void transpose_srcb()
 {
     hal::tensix_registers::SrcB.transpose();
@@ -62,6 +63,7 @@ inline constexpr hal_lib::Strided<move::Dst, move::SrcB> four_rows_to_scratch_en
     .from_stride = 0,
     .to_stride   = 12};
 
+template <typename = void>
 inline __attribute__((always_inline)) void wait_sfpu_math_srcb()
 {
     namespace sync = hal::sync;

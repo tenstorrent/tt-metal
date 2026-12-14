@@ -44,6 +44,7 @@ inline void assert_dest_index_valid(std::uint32_t dst_index, [[maybe_unused]] co
 }
 
 /// Start an SFPU calculation on Dest tile @p dst_index: point Dest at it and wait for the math pipe to drain.
+template <typename = void>
 inline void calculation_start(const std::uint32_t dst_index)
 {
     hal_lib::set_dst_write_addr<DstTileShape::Tile32x32, UnpackDestination::SrcRegs>(dst_index);
@@ -51,6 +52,7 @@ inline void calculation_start(const std::uint32_t dst_index)
 }
 
 /// End an SFPU calculation: reset the Dest address.
+template <typename = void>
 inline void calculation_end()
 {
     hal_lib::clear_dst_reg_addr();

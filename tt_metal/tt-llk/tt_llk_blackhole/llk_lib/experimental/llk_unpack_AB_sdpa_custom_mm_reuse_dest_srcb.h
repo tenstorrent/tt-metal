@@ -33,6 +33,7 @@ constexpr std::uint32_t SDPA_CUSTOM_MM_REUSE_REPLAY_BUF_LEN           = (SDPA_CU
 namespace hal_lib
 {
 // Z and W of both channels, then Y of both channels, for both unpackers.
+template <typename = void>
 inline void sdpa_custom_mm_reuse_reset_unpack_counters()
 {
     namespace adc = hal::counters::adc;
@@ -141,6 +142,7 @@ inline void _llk_unpack_AB_sdpa_custom_mm_reuse_dest_srcb_mop_config_(const std:
     hal::mop::Runner<hal::mop::MopTemplate::Template0>::configure_mask_high<0>();
 }
 
+template <typename = void>
 __attribute__((always_inline)) inline void _llk_unpack_AB_sdpa_custom_mm_reuse_dest_srcb_init_(
     const std::uint32_t nt_dim = 1, const std::uint32_t unpA_face_r_dim = FACE_R_DIM, const std::uint32_t unpA_num_faces = 4)
 {
@@ -163,6 +165,7 @@ __attribute__((always_inline)) inline void _llk_unpack_AB_sdpa_custom_mm_reuse_d
 //   SCRATCH_SEC0 = block_increment (tile_size_a, advances within a k-row)
 //   SCRATCH_SEC1 = inner_increment (jumps from end of one k-row to start of next)
 // - in1_k_stride: stride between K tiles in in1 (default 1 for contiguous, use out_w for row-major layout)
+template <typename = void>
 inline void _llk_unpack_AB_sdpa_custom_mm_reuse_dest_srcb_(
     const std::uint32_t base_address_a,
     const std::uint32_t tile_index_a,
