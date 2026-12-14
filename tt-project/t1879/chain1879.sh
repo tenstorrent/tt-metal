@@ -26,6 +26,16 @@ say() { echo "$(pst) $*" | tee -a "$D/chain.log"; }
 tell() { "$B/ttp" note "$*" > /dev/null 2>&1 || true; }
 fail() { say "FAILED: $*"; echo "$*" > "$D/FAILED"; tell "t1879 chain FAILED on $A: $*"; exit 1; }
 late() { [ "$(date +%s)" -ge "$END" ]; }
+waitup() {  # the host reads not usable (no CPUs free for scoring, Quad's row busy): ask every 2 min until the limit
+  local n=0 rc
+  while :; do
+    "$W/fasth3-score-bean" up --fresh > "$D/route.$A.json" 2>&1; rc=$?
+    [ "$rc" = 0 ] && return 0
+    late && return 1
+    [ $(( n % 15 )) = 0 ] && say "waiting for $A: up rc $rc $(tail -1 "$D/route.$A.json" | cut -c1-200)"
+    n=$(( n + 1 )); sleep 120
+  done
+}
 onbox() {  # onbox <seconds>: the script on stdin runs on the box (a plain read: no lock)
   timeout "$1" "$B/ssh" -o BatchMode=yes -o ConnectTimeout=15 "$A" bash -s
 }
@@ -96,7 +106,7 @@ say "parity passed on $A: $rows"
 # the probe, timed: this host alone, then the tool's own list
 t1=$(date +%s); "$W/fasth3-score-bean" up --fresh > "$D/route.$A.json" 2>&1; rc=$?
 say "up, $A alone: rc $rc in $(( $(date +%s) - t1 )) s $(tail -1 "$D/route.$A.json" | cut -c1-200)"
-[ "$rc" = 0 ] || fail "$A does not read usable after its parity file ($(tail -1 "$D/route.$A.json" | cut -c1-240))"
+[ "$rc" = 0 ] || waitup || fail "$A does not read usable after its parity file ($(tail -1 "$D/route.$A.json" | cut -c1-240))"
 t1=$(date +%s); env -u FASTH3_SCORE_BEAN_HOST "$W/fasth3-score-bean" up --fresh > "$D/route.json" 2>&1; rc=$?
 say "up, the tool's list: rc $rc in $(( $(date +%s) - t1 )) s $(tail -1 "$D/route.json" | cut -c1-200)"
 tell "t1879: $A scores since $(pst): parity clip $rows; fasth3-score-bean up rc $rc in $(( $(date +%s) - t1 )) s; the six clips of cell A-fl next"
@@ -108,13 +118,16 @@ bad=""
 for L in "$LIST" $(cat "$D/more-lists.txt" 2> /dev/null); do
   k=$(basename "$L" .list); [ "$L" = "$LIST" ] && k=list
   [ -s "$L" ] || { say "$k: $L is missing or empty"; bad="$bad $k(no list)"; continue; }
-  n=$(grep -c . "$L"); have=0; rc=none
-  for try in 1 2 3; do
-    late && break
+  n=$(grep -c . "$L"); have=0; rc=none; try=0; idle=0
+  # a try that scores no further clip counts as idle; three idle tries end the list (a wait for the host is no try)
+  while [ "$idle" -lt 3 ] && ! late; do
+    waitup || break
+    try=$(( try + 1 )); before=$have
     "$B/fasth3-score" --bean --list "$L" > "$D/$k.out.$try" 2>&1; rc=$?
     have=$(awk '{print $NF}' "$L" | xargs grep -l '^VB {' 2> /dev/null | grep -c .)
     say "$k try $try: rc $rc, $have of $n clips have a VB line; $(tail -1 "$D/$k.out.$try" | cut -c1-200)"
     [ "$have" = "$n" ] && break
+    if [ "$have" -gt "$before" ]; then idle=0; else idle=$(( idle + 1 )); fi
     sleep 60
   done
   if [ "$have" = "$n" ]; then
