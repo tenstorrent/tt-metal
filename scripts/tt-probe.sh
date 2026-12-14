@@ -57,6 +57,7 @@ tt_device_lock_setup
 LOCK_FILE="$TT_DEVICE_LOCK_FILE"
 DIRTY_FLAG="$TT_DEVICE_DIRTY_FLAG"
 TRIAGE_LOG="/tmp/tt-probe-triage-$$.log"
+PREEMPT_FILE="/tmp/tt-probe-preempt-$$.flag"  # written when a pending reset stopped this probe (tt_device_preempt_on_reset)
 
 # --- Device-lock contention profiling (see run_safe_pytest.sh for details) ---
 TT_TIMING_ENTRY_MS=$(date +%s%3N)
@@ -303,14 +304,20 @@ trap '_signal_cleanup INT'  SIGINT
 python3 "$PROBE_FILE" > >(tee "$PROBE_STDOUT_LOG") 2>&1 &
 CHILD_PID=$!
 # A dispatch timeout ends the probe once its triage is written (tt_device_end_on_hang), as in run_safe_pytest.sh.
-HANG_WATCH_PID=
+# A reset waiting for the running jobs stops the probe once it has run TT_DEVICE_PREEMPT_S (300 s), as in run_safe_pytest.sh.
+HANG_WATCH_PID= PREEMPT_WATCH_PID=
+rm -f "$PREEMPT_FILE"
 if [[ "${SIM_MODE:-false}" == false ]] && declare -F tt_device_end_on_hang >/dev/null; then
     tt_device_end_on_hang "$CHILD_PID" "$TRIAGE_LOG" &
     HANG_WATCH_PID=$!
 fi
+if [[ "${SIM_MODE:-false}" == false ]] && declare -F tt_device_preempt_on_reset >/dev/null; then
+    tt_device_preempt_on_reset "$CHILD_PID" "$PREEMPT_FILE" &
+    PREEMPT_WATCH_PID=$!
+fi
 wait "$CHILD_PID"
 EXIT_CODE=$?
-[[ -n "$HANG_WATCH_PID" ]] && { kill "$HANG_WATCH_PID" 2>/dev/null; wait "$HANG_WATCH_PID" 2>/dev/null; }
+for _w in $HANG_WATCH_PID $PREEMPT_WATCH_PID; do kill "$_w" 2>/dev/null; wait "$_w" 2>/dev/null; done
 wait 2>/dev/null  # let tee flush before we grep
 CHILD_PID=
 
@@ -322,6 +329,13 @@ if [[ $EXIT_CODE -ne 0 ]]; then
         pkill -9 -P "$child_pid" 2>/dev/null || true
         kill -9 "$child_pid" 2>/dev/null || true
     done
+fi
+
+# --- Stopped by a pending reset: not a hang; the region keeps its dirty flag for that reset to clear. Exit 75. ---
+if [[ -s "$PREEMPT_FILE" ]]; then
+    rm -f "$PREEMPT_FILE" "$TRIAGE_LOG"
+    echo "TT_PROBE_RESULT: PREEMPTED (exit code: $EXIT_CODE): a reset needed the device after ${TT_DEVICE_PREEMPT_S:-300} s; run it again"
+    exit 75
 fi
 
 # --- Reset device (hardware only) ---

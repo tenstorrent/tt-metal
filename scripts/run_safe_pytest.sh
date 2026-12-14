@@ -105,6 +105,7 @@ tt_device_lock_setup
 LOCK_FILE="$TT_DEVICE_LOCK_FILE"
 DIRTY_FLAG="$TT_DEVICE_DIRTY_FLAG"
 TRIAGE_LOG="/tmp/safe-pytest-triage-$$.log"
+PREEMPT_FILE="/tmp/safe-pytest-preempt-$$.flag"  # written when a pending reset stopped this session (tt_device_preempt_on_reset)
 TRIAGE_REPORT="${TRIAGE_OUT_DIR}/triage.txt"
 PROFILE_REPORTS_DIR="${REPO_DIR}/generated/profiler/reports"
 
@@ -838,14 +839,21 @@ trap '_signal_cleanup INT'  SIGINT
 CHILD_PID=$!
 # On hardware a dispatch timeout ends the session once its triage is written (tt_device_end_on_hang): the device is
 # dead, and the rest of a --run-all selection would only fail slowly against it.
-HANG_WATCH_PID=
+# And a reset waiting for the running jobs stops this session once it has run TT_DEVICE_PREEMPT_S (300 s), so no reset
+# waits longer than that for it (tt_device_preempt_on_reset).
+HANG_WATCH_PID= PREEMPT_WATCH_PID=
+rm -f "$PREEMPT_FILE"
 if [[ "$SIM_MODE" == false ]] && declare -F tt_device_end_on_hang >/dev/null; then
     tt_device_end_on_hang "$CHILD_PID" "$TRIAGE_LOG" &
     HANG_WATCH_PID=$!
 fi
+if [[ "$SIM_MODE" == false ]] && declare -F tt_device_preempt_on_reset >/dev/null; then
+    tt_device_preempt_on_reset "$CHILD_PID" "$PREEMPT_FILE" &
+    PREEMPT_WATCH_PID=$!
+fi
 wait "$CHILD_PID"
 EXIT_CODE=$?
-[[ -n "$HANG_WATCH_PID" ]] && { kill "$HANG_WATCH_PID" 2>/dev/null; wait "$HANG_WATCH_PID" 2>/dev/null; }
+for _w in $HANG_WATCH_PID $PREEMPT_WATCH_PID; do kill "$_w" 2>/dev/null; wait "$_w" 2>/dev/null; done
 wait 2>/dev/null  # let tee flush before we grep
 CHILD_PID=
 
@@ -928,6 +936,15 @@ if [[ $EXIT_CODE -eq 4 || $EXIT_CODE -eq 5 ]]; then
         echo "SAFE_PYTEST_ERROR: No tests collected"
     fi
     exit 3
+fi
+
+# Stopped by a pending reset (tt_device_preempt_on_reset): not a hang. The region keeps its dirty flag; the reset that
+# preempted the session clears it with the rest of the machine. Exit 75: run it again.
+if [[ -s "$PREEMPT_FILE" ]]; then
+    pkill -9 -P $$ 2>/dev/null || true
+    rm -f "$PREEMPT_FILE" "$TRIAGE_LOG"
+    echo "SAFE_PYTEST_RESULT: PREEMPTED (exit code: $EXIT_CODE): a reset needed the device after ${TT_DEVICE_PREEMPT_S:-300} s; run it again"
+    exit 75
 fi
 
 # Kill any remaining child processes (pytest may have left orphans)

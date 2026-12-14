@@ -301,3 +301,49 @@ def test_a_dispatch_timeout_ends_the_session_once_its_triage_is_written():
 def test_without_a_triage_the_session_is_left_alone():
     state, out, _ = _end_on_hang("", write_after=None, timeout=4)
     assert state == "alive"
+
+
+def _preempt(pending: bool, after: int, pending_at: float = 0.0, limit: float = 8.0) -> dict:
+    """A stand-in session (sleep 600) and tt_device_preempt_on_reset watching it (0.2 s polls), in a private /tmp;
+    a reset becomes pending `pending_at` s in (its marker names a live process) when `pending`."""
+    script = f"""
+set -u
+mount -t tmpfs none /tmp || exit 99
+. "{LOCK}"
+tt_device_lock_setup
+sleep 600 >/dev/null 2>&1 & s=$!
+owner=
+start=$(date +%s%N)
+tt_device_preempt_on_reset "$s" /tmp/pre.flag {after} 0.2 & w=$!
+if [[ {str(pending).lower()} == true ]]; then
+    sleep {pending_at}; sleep 600 >/dev/null 2>&1 & owner=$!; echo "$owner" > /tmp/tt-device.reset-pending
+fi
+for _ in $(seq 1 {int(limit * 10)}); do kill -0 "$s" 2>/dev/null || break; sleep 0.1; done
+if kill -0 "$s" 2>/dev/null; then echo state=alive; kill -9 "$s"; else echo state=killed; fi
+echo after_ms=$(( ($(date +%s%N) - start) / 1000000 ))
+wait "$w"; echo watch=$?
+[[ -s /tmp/pre.flag ]] && echo flag=1 || echo flag=0
+[[ -n "$owner" ]] && kill -9 "$owner" 2>/dev/null
+"""
+    r = subprocess.run(["unshare", "-rm", "bash", "-c", script], capture_output=True, text=True, timeout=60)
+    assert r.returncode != 99, r.stderr
+    out = dict(line.split("=", 1) for line in r.stdout.split() if "=" in line)
+    out["stderr"] = r.stderr
+    return out
+
+
+def test_a_pending_reset_preempts_a_session_once_it_has_run_the_limit():
+    out = _preempt(pending=True, after=2, pending_at=0.3)
+    assert out["state"] == "killed" and out["flag"] == "1" and out["watch"] == "0"
+    assert int(out["after_ms"]) >= 1900  # not before the session had run the limit
+    assert "preempted after" in out["stderr"]
+
+
+def test_no_pending_reset_never_preempts():
+    out = _preempt(pending=False, after=1, limit=4)
+    assert out["state"] == "alive" and out["flag"] == "0"
+
+
+def test_preemption_off_with_zero_limit():
+    out = _preempt(pending=True, after=0, limit=3)
+    assert out["state"] == "alive" and out["flag"] == "0"

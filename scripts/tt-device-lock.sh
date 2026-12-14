@@ -488,6 +488,30 @@ tt_device_end_on_hang() {
     return 1
 }
 
+# --- A pending reset preempts long sessions ---
+
+# tt_device_preempt_on_reset <pid> <preempt file> [after seconds] [poll seconds]
+# Run in the background next to a session (pid). A machine (or host) reset waits for every running region job. So
+# that it never waits more than about <after> seconds (TT_DEVICE_PREEMPT_S, default 300; 0 = never) for any of them,
+# a session that has run that long while a reset is pending is stopped, and the preempt file records it: the caller
+# reports PREEMPTED (run it again), not a hang, and the reset clears the session's region with the rest. A session is
+# never stopped while no reset is pending, however long it runs.
+tt_device_preempt_on_reset() {
+    local pid=$1 mark=$2 after=${3:-${TT_DEVICE_PREEMPT_S:-300}} poll=${4:-10} t0=$SECONDS
+    (( after > 0 )) || return 1
+    while kill -0 "$pid" 2>/dev/null; do
+        sleep "$poll"
+        if (( SECONDS - t0 >= after )) && _tt_device_reset_pending; then
+            echo "SAFE_PYTEST: preempted after $((SECONDS - t0)) s: a reset (pid $(cat "$TT_DEVICE_RESET_PENDING" 2>/dev/null)) is waiting for the running jobs" >&2
+            echo "$(date +%s) $(cat "$TT_DEVICE_RESET_PENDING" 2>/dev/null)" > "$mark"
+            pkill -KILL -P "$pid" 2>/dev/null || true
+            kill -KILL "$pid" 2>/dev/null || true
+            return 0
+        fi
+    done
+    return 1
+}
+
 # --- Repeat-hang guard (see the header) ---
 
 # Any reset=none region in the pool, or a leased one.
