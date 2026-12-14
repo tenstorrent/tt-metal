@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # t1913: starts the landing of 866e64f2e43c once `ttp checks` passed on it (the wait's on_pass_cmd; also fine by hand).
-# The worktree sits on the land branch since the checks started; this starts `ttp push --detach` there and goes back
-# to the task branch. Log: $LOG (the push marker and its --result probe are in it). Starts nothing when the checks
+# The worktree sits on the land branch since the checks started; this starts `ttp push --detach` there and stays on it
+# (switch back to the task branch only after the push ended). Log: $LOG (the push marker and its --result probe are in it). Starts nothing when the checks
 # did not pass, the head is not the landing head, the tree is not clean or a push was started already.
 set -u
 TTP=/home/smarton/fasth3/tt-metal/tt-project/harness/bin/ttp
@@ -24,5 +24,5 @@ git fetch -q origin ltx-rt; echo "ltx-rt tip $(git rev-parse --short=12 origin/l
 timeout 240 "$TTP" push --detach; rc=$?
 echo "push --detach rc $rc"
 [ $rc = 0 ] && : > "$RUN/t1913-push.started"
-git switch -q "$TASK"
+# stay on the land branch: the detached push reads the worktree head until it ends (the first try switched back and was refused)
 exit $rc
