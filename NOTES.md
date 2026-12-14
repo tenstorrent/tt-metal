@@ -41,3 +41,24 @@ See the bottom section "State" (updated as jobs go).
 - Landing: land branch = 6529b06a6551 itself (child of ltx-rt tip 91b739f8f40b, so the landed sha is the proven one)
   unless ltx-rt moved; ponytail lane and `ttp checks --target origin/ltx-rt` first; note to ltx-rt-mac before the push.
 - Next: read proof.log and rows/sec.jsonl; then steps 4 and 5 of the spec.
+
+## Update 14:05 PST (12-14)
+
+- Job 334 (cell lxvs, try 1) ended rc 6 at 13:59 PST with no clip: build-91b739f8f40b has a cold kernel cache on the
+  box (707 of 2137 found; two firmware commits since task 1908's build-a29b7b89691c), the forward-first arm hit pytest's
+  405 s limit while compiling. Not the fix. Each kind pays this once.
+- Chain sent again at 14:00 PST as detach `t1916-chain2` (old chain.sh: stops on rc 6). `chain.sh` now resends a cell
+  whose arm ran into `Failed: Timeout` (up to 3 tries) and counts every clip of a resent tag. `chain-sup.sh` (detach
+  `t1916-chain3`) waits for chain2's rc and runs chain.sh again (up to 3 times) while it stopped on rc 6.
+  Wait probe: `ttp detach --check <run>/t1916-chain3.rc` and `<run>/t1916-time.rc`.
+- Seconds job is broker job 336 (tag `sec`), queued behind job 335 (task 1913). It may also end with few or no timed
+  clips (cold cache): then `tt-project/t1916/time.sh sec2 first 4`.
+- Review (opus, fresh context): Ship, no block. One note: pipeline_minimax_h3.py:5396 comment ("one projection a
+  block (one FSDP gather of its weight a denoise)") is now inexact; with dit_fsdp on, each of the 8 calls gathers the
+  2688 x 24192 weight again (7 more gathers a block a job). dit_fsdp is on only for dynamic-length ref2va and the
+  Wormhole preset; the proof rig's voice cell is ref2va with dynamic_length false (no FSDP). Seconds on an FSDP worker:
+  not measured yet (driver has no FSDP option): a row to add or a follow-up; say so in the hand-off and the serving note.
+  `ponytail.json` written for head 6529b06a6551054d40fc44b489c42a85f0533deb, verdict pass.
+- Times note sent 14:04 PST: on ltx-rt about 17:15 PST, 18:00 PST stands unless a kind needs more than two tries.
+- Checks: `ttp checks --target origin/ltx-rt --detach` started 13:56 PST (result: `ttp checks --result <run>`).
+- Land: branch at 6529b06a6551 itself (child of the ltx-rt tip), `ttp push --detach`, only after every cell is PASS.

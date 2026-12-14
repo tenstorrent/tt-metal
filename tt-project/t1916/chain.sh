@@ -24,7 +24,11 @@ while read -r tag want wantsound args; do
     order
     $K/send.sh run $BOX 1916 $tag 570 "t1916 set-up fix proof $tag" -- bash $Q/bin/job1916.sh $TREE $SHA $B $args
     rc=$?; echo "chain: $tag try $try rc $rc at $(TZ=America/Los_Angeles date +%H:%M:%S) PST"
-    [ $rc = 7 ] || break
+    [ $rc = 7 ] && continue
+    # a cold kernel cache (the first jobs of a new build): an arm that ran into pytest's timeout compiled kernels the
+    # next try finds, so that try is sent again; any other failure stops the chain
+    [ $rc = 6 ] && timeout 40 ssh -o BatchMode=yes -o ConnectTimeout=15 $BOX "ls -t $Q/out/$tag/run-*.log | head -1 | xargs grep -q 'Failed: Timeout'" && continue
+    break
   done
   timeout 60 ssh -o BatchMode=yes -o ConnectTimeout=15 $BOX "cat $Q/out/$tag/rows.jsonl; grep -E \"^job1916|=== arm\" $Q/out/$tag/job.log" > $D/rows/$tag.jsonl 2> /dev/null
   python3 - $D/rows/$tag.jsonl $tag $want $wantsound <<'PY' | tee -a $D/proof.log
@@ -38,7 +42,8 @@ for line in open(path):
         continue
     if isinstance(row, dict) and row.get("kind") == "clip":
         clips.append(row)
-ok = len(clips) == 2 and all(c["sha"] == want and c["sound_sha"] == wantsound for c in clips)
+# a resent tag appends to its rows: every clip of every try counts, and both set-ups must be there
+ok = {c.get("arm") for c in clips} == {"lazy", "first"} and all(c["sha"] == want and c["sound_sha"] == wantsound for c in clips)
 for c in clips:
     print(f"CLIP {tag} arm {c.get('arm')} sha {c['sha']} sound {c['sound_sha']} wall_s {c.get('wall_s')} want {want} {wantsound}")
 print(f"CELL {tag} clips {len(clips)} {'PASS' if ok else 'FAIL'}")
