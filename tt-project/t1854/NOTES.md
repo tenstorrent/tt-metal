@@ -3,9 +3,9 @@
 Continues task 1849 (`tt-project/t1849/NOTES.md`). Lane folder on the box: `/mnt/raid/smarton/fasth3-d35u02`.
 Copies on blx04: `/home/smarton/fasth3/data/d35u02-out/` (same relative paths). Times are PST.
 
-## State at 23:00 PST 12-13 (run 7232)
+## State at 22:50 PST 12-13 (run 7232)
 
-- **t1735: removed** at 22:53 (404 MiB; all 152 files on blx04 with equal sha256). Free on /mnt/raid after: 215246 MiB.
+- **t1735: removed** at 22:47 (404 MiB; all 152 files on blx04 with equal sha256). Free on /mnt/raid after: 215246 MiB.
   Ledger 9868 edited (folder gone, `bin/job1735d.sh` stays).
 - **Copies running detached** (run folder `tt-project/state/runs/7232`):
   - `copy-mid` (`copy-mid.rc`): the 405 files of `tt-project/t1849/list-mid.txt`, 5.3 GB.
