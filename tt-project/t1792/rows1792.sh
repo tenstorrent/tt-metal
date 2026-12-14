@@ -57,7 +57,7 @@ do_small() {
 }
 do_clips() {
   [ -s $D/ref-$C-s42/authors-export.mp4 ] || { echo "clips $C: no reference clip yet in $D/ref-$C-s42"; exit 3; }
-  START=(); [ $KIND != fl ] || START=(--start $D/in/ex4-first.png)
+  START=(); [ $KIND != fl ] || START=(--start $D/in/first.png)
   for arm in $ARMS; do
     # the arm's clip: the name its row in rows.jsonl gives
     clip=$(python3 -I - $D/dev-$C-s42/rows.jsonl $arm <<'EOF'
