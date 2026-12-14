@@ -145,7 +145,7 @@ class Qwen3(AbstractModuleBase):
     def _snapshot(self, x, fwd_label: str, bwd_label: str):
         if not self.track_memory:
             return x
-        from utils.memory import memory_snapshot
+        from ttml.common.memory_utils import memory_snapshot
 
         return memory_snapshot(x, fwd_label, bwd_label)
 
