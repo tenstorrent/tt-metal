@@ -440,6 +440,11 @@ std::vector<KernelDescriptor> ChipProgram::engine(std::vector<CBDescriptor>& cbs
     };
     for (uint32_t core_x = 0; core_x < engine_columns; ++core_x) {
         const auto down_passes = reduce_scatter.column_passes(position, core_x);
+        // Concurrent weight reads on NoC 1 return along the reader's row.
+        // Move the reader up two rows per column to spread those responses.
+        // One row per column would put adjacent router weight leads on the same row.
+        constexpr uint32_t weight_row_stride = 2;
+        const uint32_t shift = weight_row_stride * core_x % engine_rows;
         const uint32_t family0_index = family_index(sizing.family0_columns, core_x),
                        family1_index = family_index(sizing.family1_columns, core_x);
         for (uint32_t core_y = 0; core_y < engine_rows; ++core_y) {
@@ -476,11 +481,15 @@ std::vector<KernelDescriptor> ChipProgram::engine(std::vector<CBDescriptor>& cbs
                     logits_destinations[sizing.global_row_tile(
                         row_tile / row_tiles_per_core, core_y * row_tiles_per_core + row_tile % row_tiles_per_core)]);
             }
+            // Only the weight stream moves. Keep the original DRAM layout
+            // and use the inverse permutation for the owners' credit addresses.
+            const uint32_t weight_row = (core_y + shift) % engine_rows;
+            const uint32_t region = core_x * engine_rows + weight_row;
             Args ncrisc_args = {
-                core_y,
+                weight_row,
                 u32(model.engine_virtual_core(core_x, core_y).x),
-                u32(((core_x * engine_rows + core_y) / num_dram_banks) * sizing.w_own_tiles * sizing.w_tile_bytes),
-                (core_x * engine_rows + core_y) % num_dram_banks};
+                u32((region / num_dram_banks) * sizing.w_own_tiles * sizing.w_tile_bytes),
+                region % num_dram_banks};
             add(ncrisc_args, router_logits_args);
             add(ncrisc_args, sizing.gate_up_pass_words(core_x));
             for (const auto& pass : down_passes) {
@@ -494,7 +503,8 @@ std::vector<KernelDescriptor> ChipProgram::engine(std::vector<CBDescriptor>& cbs
             add(ncrisc_args, Args{arena_arg("wown"), arena_arg("win"), arena_arg("words")});
             add(ncrisc_args, source_arg(SOURCE_Y));
             for (uint32_t row = 0; row < engine_rows; ++row) {
-                add(ncrisc_args, u32(model.engine_virtual_core(core_x, row).y));
+                const uint32_t owner = (row + engine_rows - shift) % engine_rows;
+                add(ncrisc_args, u32(model.engine_virtual_core(core_x, owner).y));
             }
             add(ncrisc_args, shard_order);
             add(ncrisc_args, tail);

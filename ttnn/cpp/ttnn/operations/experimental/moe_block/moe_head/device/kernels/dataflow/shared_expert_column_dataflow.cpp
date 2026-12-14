@@ -120,7 +120,7 @@ using ArgTable = const volatile tt_l1_ptr uint32_t*;
 // head_workload.cpp head_args_to_dram; common arg 0 is ewords), read once by kernel_main
 struct ColumnDataflowArgs {
     uint32_t phase_words_address;  // common [0]: the router-phase words (ewords)
-    uint32_t row;                  // [0] my row
+    uint32_t weight_row;           // [0] logical row in the weight stream
     uint32_t column_noc_x;         // [1] my column's NoC x
     uint32_t w_own_offset;         // [2] my W-own region's offset in its DRAM bank (per-bank layout)
     uint32_t w_own_bank;           // [3] the DRAM bank holding it
@@ -138,7 +138,7 @@ struct ColumnDataflowArgs {
     uint32_t w_in_address;         // CB 1 (the W slots)
     uint32_t w_valid_word;         // source of the W-valid multicast
     uint32_t y_address;            // y (row block 0's)
-    ArgTable row_noc_y_table;      // the column's NoC y [engine_rows]
+    ArgTable weight_row_noc_y_table;  // NoC y by logical weight row [engine_rows]
     ArgTable shard_order_table;
     // then the gather's ports: their count, (their "x loaded" word: not read here), (NoC x, y) a port, my x-loaded
     // semaphore id, the "router done" word
@@ -195,7 +195,7 @@ struct ColumnDataflowArgs {
     // (a pass word: width | latent tiles << 8)
     uint32_t gate_up_pass_width(uint32_t pass) const { return gate_up_pass_width_table[pass] & 0xFF; }
     uint32_t down_pass_width(uint32_t pass) const { return down_pass_width_table[pass]; }
-    uint32_t row_noc_y(uint32_t row_index) const { return row_noc_y_table[row_index]; }
+    uint32_t weight_row_noc_y(uint32_t row_index) const { return weight_row_noc_y_table[row_index]; }
     uint32_t shard_order(uint32_t rank) const { return shard_order_table[rank]; }
     uint32_t port_noc_x(uint32_t port) const { return port_table[2 * port]; }
     uint32_t port_noc_y(uint32_t port) const { return port_table[2 * port + 1]; }
@@ -212,7 +212,7 @@ struct ColumnDataflowArgs {
 ColumnDataflowArgs read_column_dataflow_args() {
     ColumnDataflowArgs args;
     args.phase_words_address = moe_block_args::common(0);
-    args.row = moe_block_args::arg(0);
+    args.weight_row = moe_block_args::arg(0);
     args.column_noc_x = moe_block_args::arg(1);
     args.w_own_offset = moe_block_args::arg(2);
     args.w_own_bank = moe_block_args::arg(3);
@@ -233,7 +233,7 @@ ColumnDataflowArgs read_column_dataflow_args() {
     args.w_valid_word = moe_block_args::arg(column_at + 5);
     args.y_address = moe_block_args::arg(column_at + 6);
     constexpr uint32_t row_noc_y_at = column_at + 7;
-    args.row_noc_y_table = moe_block_args::arg_pointer(row_noc_y_at);
+    args.weight_row_noc_y_table = moe_block_args::arg_pointer(row_noc_y_at);
     args.shard_order_table = moe_block_args::arg_pointer(row_noc_y_at + engine_rows);
     constexpr uint32_t ports_at = row_noc_y_at + engine_rows + get_named_compile_time_arg_val(names::kKShards);
     args.ports = moe_block_args::arg(ports_at);
@@ -313,8 +313,8 @@ void process_row_block(const ColumnDataflowArgs& args, uint32_t block, uint32_t&
     uint32_t mapped = 0, owned_count = 0;
     auto append_round = [&](uint32_t block) {
         const uint32_t owner = block % engine_rows;
-        credit_y[engine_rows == 1 ? 0 : mapped] = static_cast<uint8_t>(args.row_noc_y(owner));
-        if (owner == args.row) {
+        credit_y[engine_rows == 1 ? 0 : mapped] = static_cast<uint8_t>(args.weight_row_noc_y(owner));
+        if (owner == args.weight_row) {
             owned[owned_count++] = {static_cast<uint16_t>(mapped), static_cast<uint16_t>(block)};
         }
         ++mapped;
@@ -330,10 +330,10 @@ void process_row_block(const ColumnDataflowArgs& args, uint32_t block, uint32_t&
     while (mapped < w_blocks_per_chunk) {
         append_round(mapped);  // down projection uses natural weight order
     }
-    for (uint32_t my_index = 0, offset = 0; args.row + my_index * engine_rows < w_blocks_per_chunk;
+    for (uint32_t my_index = 0, offset = 0; args.weight_row + my_index * engine_rows < w_blocks_per_chunk;
          ++my_index) {  // (my W blocks: row, row + engine_rows, ..)
         my_w_block_offset[my_index] = offset;
-        offset += w_block_tiles(args.row + my_index * engine_rows);
+        offset += w_block_tiles(args.weight_row + my_index * engine_rows);
     }
     // Keep the round absolute for the prefetch window, W slots and credits.
     // A cursor wraps only its local list when it crosses a chunk boundary.
@@ -439,11 +439,11 @@ void process_row_block(const ColumnDataflowArgs& args, uint32_t block, uint32_t&
             // The row processor supplies X independently. Only streamed weights require
             // fresh multicasts and receiver credits after the first iteration.
             DeviceZoneScopedN("SE-RTRLD");
-            // (the column's W_r^T lead on row NoC x % engine_rows, not row 0: the NOC1 read responses come back along
-            // the lead's row (-y, then -x), and 11 leads on one row shared its links - ~3 us a round's reads vs ~0.6
-            // for the x leads, who sit on different rows)
-            const uint32_t router_w_lead_noc_y = args.row_noc_y(args.column_noc_x % engine_rows);
-            const bool is_router_w_lead = args.router_expert_tiles && args.row == args.column_noc_x % engine_rows;
+            // The router uses the same logical row numbering as the shared weights.
+            // Its lead advances one logical row per NoC column.
+            const uint32_t router_w_lead_noc_y = args.weight_row_noc_y(args.column_noc_x % engine_rows);
+            const bool is_router_w_lead =
+                args.router_expert_tiles && args.weight_row == args.column_noc_x % engine_rows;
             const auto router_w_accessor =
                 TensorAccessor(router_w_args, args.router_w_address, moe_block_tiles::kBf16TileBytes);
             constexpr uint32_t router_k_chunks = router_k_tiles / router_k_chunk_tiles,
