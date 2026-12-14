@@ -2329,116 +2329,119 @@ TEST_F(SDPAForwardTest, SDPAForwardTest_ChunkKnobs_DefaultPick) {
     // where L1 allows, and always something that fits.
     using namespace ttml::metal::ops::sdpa_fw::device;
     constexpr uint64_t kBudget = 1'300'000U;  // a test budget a little under a Blackhole core's L1
-    constexpr uint32_t kCores = 130U;         // the Blackhole p150 compute grid
-    const SDPAForwardShape tinyllama{
-        .batch = 1U,
-        .q_heads = 32U,
-        .kv_heads = 4U,
-        .St = 64U,
-        .qWt = 2U,
-        .vWt = 2U,
-        .mask_type = ttml::metal::AttentionMaskType::Causal,
-        .has_gate = false,
-        .return_intermediates = true};
-    // The partials' CBs count only when the schedule cuts; these 32-head shapes never cut.
-    const auto fits = [&](const SDPAForwardShape& shape, const SDPAForwardChunks& chunks) {
-        const bool cuts = schedule_for({}, shape, chunks, kCores).num_slots > 0U;
-        return l1_bytes(cb_tiles(shape, chunks, cuts)) <= kBudget;
-    };
-    const auto picked = resolve_chunks({}, tinyllama, kBudget, kCores);
-    EXPECT_GE(picked.rows(), 4U) << "Sq=" << picked.Sq_chunk_t << " h=" << picked.heads_per_item;
-    EXPECT_GE(picked.Sk_chunk_t, 4U);
-    EXPECT_TRUE(fits(tinyllama, picked));
+    // 110 cores is the grid CI and the Qwen3.8 TP4 run use, 130 the full p150 grid.
+    for (const uint32_t kCores : {110U, 130U}) {
+        SCOPED_TRACE(fmt::format("cores={}", kCores));
+        const SDPAForwardShape tinyllama{
+            .batch = 1U,
+            .q_heads = 32U,
+            .kv_heads = 4U,
+            .St = 64U,
+            .qWt = 2U,
+            .vWt = 2U,
+            .mask_type = ttml::metal::AttentionMaskType::Causal,
+            .has_gate = false,
+            .return_intermediates = true};
+        // The partials' CBs count only when the schedule cuts; these 32-head shapes never cut.
+        const auto fits = [&](const SDPAForwardShape& shape, const SDPAForwardChunks& chunks) {
+            const bool cuts = schedule_for({}, shape, chunks, kCores).num_slots > 0U;
+            return l1_bytes(cb_tiles(shape, chunks, cuts)) <= kBudget;
+        };
+        const auto picked = resolve_chunks({}, tinyllama, kBudget, kCores);
+        EXPECT_GE(picked.rows(), 4U) << "Sq=" << picked.Sq_chunk_t << " h=" << picked.heads_per_item;
+        EXPECT_GE(picked.Sk_chunk_t, 4U);
+        EXPECT_TRUE(fits(tinyllama, picked));
 
-    SDPAForwardShape wide = tinyllama;  // head dim 512: the biggest chunks do not fit, the pick must degrade
-    wide.qWt = 16U;
-    wide.vWt = 16U;
-    const auto picked_wide = resolve_chunks({}, wide, kBudget, kCores);
-    EXPECT_TRUE(fits(wide, picked_wide));
-    EXPECT_GT(l1_bytes(cb_tiles(wide, picked_wide, /* with_partials */ true)), kBudget)
-        << "the uncut pick uses the L1 the partials would have taken";
+        SDPAForwardShape wide = tinyllama;  // head dim 512: the biggest chunks do not fit, the pick must degrade
+        wide.qWt = 16U;
+        wide.vWt = 16U;
+        const auto picked_wide = resolve_chunks({}, wide, kBudget, kCores);
+        EXPECT_TRUE(fits(wide, picked_wide));
+        EXPECT_GT(l1_bytes(cb_tiles(wide, picked_wide, /* with_partials */ true)), kBudget)
+            << "the uncut pick uses the L1 the partials would have taken";
 
-    // A user knob pins its axis; the others are still picked.
-    const auto pinned = resolve_chunks({.k_chunk_size = 32U}, tinyllama, kBudget, kCores);
-    EXPECT_EQ(pinned.Sk_chunk_t, 1U);
-    EXPECT_GE(pinned.rows(), 4U);
+        // A user knob pins its axis; the others are still picked.
+        const auto pinned = resolve_chunks({.k_chunk_size = 32U}, tinyllama, kBudget, kCores);
+        EXPECT_EQ(pinned.Sk_chunk_t, 1U);
+        EXPECT_GE(pinned.rows(), 4U);
 
-    // Few causal sequences (8 heads, S=2048): four-row chunks give 128 items for 130 cores. The scheduler
-    // keeps the cores busy by cutting the heavy ones, which beats two-row chunks (256 items) uncut, so the
-    // pick stays at four rows and the schedule cuts; with cutting off the pick shrinks to two rows.
-    SDPAForwardShape few_seqs = tinyllama;
-    few_seqs.q_heads = 8U;
-    few_seqs.kv_heads = 8U;
-    const auto picked_few = resolve_chunks({}, few_seqs, kBudget, kCores);
-    EXPECT_EQ(picked_few.Sq_chunk_t, 4U);
-    EXPECT_GT(schedule_for({}, few_seqs, picked_few, kCores).num_slots, 0U) << "the pick must let the cut engage";
-    EXPECT_EQ(picked_few.Sk_chunk_t, picked.Sk_chunk_t) << "the K/V step does not depend on the core count";
-    const auto picked_few_uncut = resolve_chunks({.max_pieces = 1U}, few_seqs, kBudget, kCores);
-    EXPECT_EQ(picked_few_uncut.Sq_chunk_t, 2U);
-    EXPECT_GE(num_work_items(few_seqs, picked_few_uncut), kCores);
+        // Few causal sequences (6 heads, S=2048): four-row chunks give 96 items for 110 or 130 cores. The
+        // scheduler keeps the cores busy by cutting the heavy ones, which beats two-row chunks (192 items) uncut,
+        // so the pick stays at four rows and the schedule cuts; with cutting off the pick shrinks to two rows.
+        SDPAForwardShape few_seqs = tinyllama;
+        few_seqs.q_heads = 6U;
+        few_seqs.kv_heads = 6U;
+        const auto picked_few = resolve_chunks({}, few_seqs, kBudget, kCores);
+        EXPECT_EQ(picked_few.Sq_chunk_t, 4U);
+        EXPECT_GT(schedule_for({}, few_seqs, picked_few, kCores).num_slots, 0U) << "the pick must let the cut engage";
+        EXPECT_EQ(picked_few.Sk_chunk_t, picked.Sk_chunk_t) << "the K/V step does not depend on the core count";
+        const auto picked_few_uncut = resolve_chunks({.max_pieces = 1U}, few_seqs, kBudget, kCores);
+        EXPECT_EQ(picked_few_uncut.Sq_chunk_t, 2U);
+        EXPECT_GE(num_work_items(few_seqs, picked_few_uncut), kCores);
 
-    // The benchmark's per-chip tensor-parallel rows at S=8192 (one K/V head; Llama-70B TP8 at D=128, Qwen3.8
-    // TP4 at D=256): qWt >= 4 takes four K/V tiles per step instead of eight, and with 384 or more items the
-    // four-row chunks keep every core busy.
-    SDPAForwardShape llama70b_tp8 = tinyllama;
-    llama70b_tp8.q_heads = 8U;
-    llama70b_tp8.kv_heads = 1U;
-    llama70b_tp8.St = 256U;
-    llama70b_tp8.qWt = 4U;
-    llama70b_tp8.vWt = 4U;
-    SDPAForwardShape qwen38_tp4 = llama70b_tp8;
-    qwen38_tp4.q_heads = 6U;
-    qwen38_tp4.qWt = 8U;
-    qwen38_tp4.vWt = 8U;
-    for (const auto& [name, tp_shape] :
-         {std::pair{"llama70b_tp8", llama70b_tp8}, std::pair{"qwen3_8_tp4", qwen38_tp4}}) {
-        const auto picked_tp = resolve_chunks({}, tp_shape, kBudget, kCores);
-        EXPECT_EQ(picked_tp.Sq_chunk_t, 4U) << name;
-        EXPECT_EQ(picked_tp.Sk_chunk_t, 4U) << name;
-        EXPECT_EQ(picked_tp.heads_per_item, 1U) << name;
+        // The benchmark's per-chip tensor-parallel rows at S=8192 (one K/V head; Llama-70B TP8 at D=128, Qwen3.8
+        // TP4 at D=256): qWt >= 4 takes four K/V tiles per step instead of eight, and with 384 or more items the
+        // four-row chunks keep every core busy.
+        SDPAForwardShape llama70b_tp8 = tinyllama;
+        llama70b_tp8.q_heads = 8U;
+        llama70b_tp8.kv_heads = 1U;
+        llama70b_tp8.St = 256U;
+        llama70b_tp8.qWt = 4U;
+        llama70b_tp8.vWt = 4U;
+        SDPAForwardShape qwen38_tp4 = llama70b_tp8;
+        qwen38_tp4.q_heads = 6U;
+        qwen38_tp4.qWt = 8U;
+        qwen38_tp4.vWt = 8U;
+        for (const auto& [name, tp_shape] :
+             {std::pair{"llama70b_tp8", llama70b_tp8}, std::pair{"qwen3_8_tp4", qwen38_tp4}}) {
+            const auto picked_tp = resolve_chunks({}, tp_shape, kBudget, kCores);
+            EXPECT_EQ(picked_tp.Sq_chunk_t, 4U) << name;
+            EXPECT_EQ(picked_tp.Sk_chunk_t, 4U) << name;
+            EXPECT_EQ(picked_tp.heads_per_item, 1U) << name;
+        }
+        // A mask tensor: the item stacks four heads of the K/V group (they share the step's mask tiles) and keeps
+        // four rows, so one row per head, with the eight-tile K/V step of D=64; MHA has nothing to stack and gets
+        // the single-head mask rule (four rows, four K/V tiles).
+        SDPAForwardShape masked = tinyllama;
+        masked.mask_type = ttml::metal::AttentionMaskType::Arbitrary;
+        const auto picked_masked = resolve_chunks({}, masked, kBudget, kCores);
+        EXPECT_EQ(picked_masked.heads_per_item, 4U);
+        EXPECT_EQ(picked_masked.Sq_chunk_t, 1U);
+        EXPECT_EQ(picked_masked.Sk_chunk_t, 8U);
+        SDPAForwardShape masked_mha = masked;
+        masked_mha.kv_heads = masked_mha.q_heads;
+        const auto picked_mha = resolve_chunks({}, masked_mha, kBudget, kCores);
+        EXPECT_EQ(picked_mha.heads_per_item, 1U);
+        EXPECT_EQ(picked_mha.Sq_chunk_t, 4U);
+        EXPECT_EQ(picked_mha.Sk_chunk_t, 4U);
+        // A group of two stacks two heads with two rows each; a short masked shape (8 heads, S=256: 16 items at
+        // the full stacking) unstacks down to one head once the rows are at one, and still has only 64 items.
+        SDPAForwardShape masked_pairs = masked;
+        masked_pairs.kv_heads = 16U;
+        const auto picked_pairs = resolve_chunks({}, masked_pairs, kBudget, kCores);
+        EXPECT_EQ(picked_pairs.heads_per_item, 2U);
+        EXPECT_EQ(picked_pairs.Sq_chunk_t, 2U);
+        SDPAForwardShape masked_short = masked;
+        masked_short.q_heads = 8U;
+        masked_short.kv_heads = 2U;
+        masked_short.St = 8U;
+        const auto picked_short = resolve_chunks({}, masked_short, kBudget, kCores);
+        EXPECT_EQ(picked_short.heads_per_item, 1U);
+        EXPECT_EQ(picked_short.Sq_chunk_t, 1U);
+        EXPECT_EQ(num_work_items(masked_short, picked_short), 64U);
+        EXPECT_EQ(picked_short.Sk_chunk_t, 4U);
+
+        // Balancing can remove the stacking even when the K/V group has eight query heads.
+        masked_short.kv_heads = 1U;
+        masked_short.St = 16U;
+        const auto unstacked = resolve_chunks({}, masked_short, kBudget, kCores);
+        EXPECT_EQ(unstacked.heads_per_item, 1U);
+        EXPECT_EQ(unstacked.Sq_chunk_t, 1U);
+        EXPECT_EQ(unstacked.Sk_chunk_t, 4U);
+        const auto pinned_k = resolve_chunks({.k_chunk_size = 256U}, masked_short, kBudget, kCores);
+        EXPECT_EQ(pinned_k.heads_per_item, 1U);
+        EXPECT_EQ(pinned_k.Sk_chunk_t, 8U) << "balancing must preserve the user's K/V step";
     }
-    // A mask tensor: the item stacks four heads of the K/V group (they share the step's mask tiles) and keeps
-    // four rows, so one row per head, with the eight-tile K/V step of D=64; MHA has nothing to stack and gets
-    // the single-head mask rule (four rows, four K/V tiles).
-    SDPAForwardShape masked = tinyllama;
-    masked.mask_type = ttml::metal::AttentionMaskType::Arbitrary;
-    const auto picked_masked = resolve_chunks({}, masked, kBudget, kCores);
-    EXPECT_EQ(picked_masked.heads_per_item, 4U);
-    EXPECT_EQ(picked_masked.Sq_chunk_t, 1U);
-    EXPECT_EQ(picked_masked.Sk_chunk_t, 8U);
-    SDPAForwardShape masked_mha = masked;
-    masked_mha.kv_heads = masked_mha.q_heads;
-    const auto picked_mha = resolve_chunks({}, masked_mha, kBudget, kCores);
-    EXPECT_EQ(picked_mha.heads_per_item, 1U);
-    EXPECT_EQ(picked_mha.Sq_chunk_t, 4U);
-    EXPECT_EQ(picked_mha.Sk_chunk_t, 4U);
-    // A group of two stacks two heads with two rows each; a short masked shape (8 heads, S=256: 16 items at
-    // the full stacking) unstacks down to one head once the rows are at one, and still has only 64 items.
-    SDPAForwardShape masked_pairs = masked;
-    masked_pairs.kv_heads = 16U;
-    const auto picked_pairs = resolve_chunks({}, masked_pairs, kBudget, kCores);
-    EXPECT_EQ(picked_pairs.heads_per_item, 2U);
-    EXPECT_EQ(picked_pairs.Sq_chunk_t, 2U);
-    SDPAForwardShape masked_short = masked;
-    masked_short.q_heads = 8U;
-    masked_short.kv_heads = 2U;
-    masked_short.St = 8U;
-    const auto picked_short = resolve_chunks({}, masked_short, kBudget, kCores);
-    EXPECT_EQ(picked_short.heads_per_item, 1U);
-    EXPECT_EQ(picked_short.Sq_chunk_t, 1U);
-    EXPECT_EQ(num_work_items(masked_short, picked_short), 64U);
-    EXPECT_EQ(picked_short.Sk_chunk_t, 4U);
-
-    // Balancing can remove the stacking even when the K/V group has eight query heads.
-    masked_short.kv_heads = 1U;
-    masked_short.St = 16U;
-    const auto unstacked = resolve_chunks({}, masked_short, kBudget, kCores);
-    EXPECT_EQ(unstacked.heads_per_item, 1U);
-    EXPECT_EQ(unstacked.Sq_chunk_t, 1U);
-    EXPECT_EQ(unstacked.Sk_chunk_t, 4U);
-    const auto pinned_k = resolve_chunks({.k_chunk_size = 256U}, masked_short, kBudget, kCores);
-    EXPECT_EQ(pinned_k.heads_per_item, 1U);
-    EXPECT_EQ(pinned_k.Sk_chunk_t, 8U) << "balancing must preserve the user's K/V step";
 }
 
 namespace {
@@ -3490,7 +3493,7 @@ TEST_F(SDPAForwardTest, SDPAForwardTest_ChunkKnobs_ScheduleFuzz) {
     std::mt19937 rng(20261102U);
     auto pick = [&](const std::vector<uint32_t>& v) { return pick_from(rng, v); };
     const std::vector<uint32_t> st_choices{1, 2, 3, 4, 6, 8, 12, 16, 24, 32, 48, 64, 96, 128, 192, 256, 512};
-    const std::vector<uint32_t> cores_choices{1, 2, 3, 4, 5, 7, 8, 13, 16, 31, 32, 64, 100, 120, 130};
+    const std::vector<uint32_t> cores_choices{1, 2, 3, 4, 5, 7, 8, 13, 16, 31, 32, 64, 100, 110, 120, 130};
     const std::vector<uint32_t> pieces_choices{1, 2, 3, 4, 5, 8, 16, 63};
     uint32_t cut_schedules = 0;
     uint32_t most_mergers = 0;
@@ -3572,7 +3575,7 @@ TEST_F(SDPAForwardTest, SDPAForwardTest_ChunkKnobs_ScheduleFuzz) {
             // ratings are not on the same scale, which is why make_schedule compares the cut against an
             // uncut schedule on its own core count instead of against this one. There is no assertion to
             // make: on the shapes where it happens the comparison itself is meaningless. It is counted and
-            // printed instead, so a change in how often it happens shows up (33 of 216 on this seed).
+            // printed instead, so a change in how often it happens shows up.
             const SDPAForwardSchedule uncut = make_schedule(shape, chunks, cores, 1U, false);
             if (s.predicted_us > uncut.predicted_us) {
                 ++cut_rated_slower_than_fewer_cores;
@@ -3632,7 +3635,7 @@ TEST_F(SDPAForwardTest, SDPAForwardTest_ChunkKnobs_PickFuzz) {
     std::mt19937 rng(42U);
     auto pick = [&](const std::vector<uint32_t>& v) { return pick_from(rng, v); };
     const std::vector<uint32_t> st_choices{1, 2, 3, 4, 6, 8, 12, 16, 24, 32, 48, 64, 96, 128, 256, 512, 1024};
-    const std::vector<uint32_t> grid_choices{1, 2, 8, 64, 120, 130, 140};
+    const std::vector<uint32_t> grid_choices{1, 2, 8, 64, 110, 120, 130, 140};
     const std::vector<uint64_t> budgets{200'000U, 600'000U, 1'300'000U, 1'400'000U};
     uint32_t accepted = 0;
     uint32_t cut_picks = 0;
@@ -3672,7 +3675,7 @@ TEST_F(SDPAForwardTest, SDPAForwardTest_ChunkKnobs_PickFuzz) {
         if (config.causal_pairs && config.max_pieces > 1U) {
             config.max_pieces = 1U;
         }
-        const uint32_t grid = few_item_causal ? pick({120, 130}) : pick(grid_choices);
+        const uint32_t grid = few_item_causal ? pick({110, 120, 130}) : pick(grid_choices);
         if (config.num_cores > grid) {
             config.num_cores = grid;
         }
