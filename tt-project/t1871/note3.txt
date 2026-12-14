@@ -1,0 +1,7 @@
+Hand-over file addendum 2, 01:37 PST 12-14 (FastH3 task 1871). File: /home/smarton/fasth3/private/flash-handover/FLASH-HANDOVER.md on blx04, new lines stamped 01:37 (items b and j).
+
+New, measured: six-forward first + last hedgehog rows, forwards 1 and 2 of 6 so far (107 frames, 1344x768, seed 42; authors' fp32 at dc67ea77 on the CPU of yyz2-c21u08; ours on its device, tree 46dfa072d6a5; rows/fl-early-forwards.txt of 01:30 PST). Dense video velocity PCC 0.9978, 0.9927 (relative error 6.67 %, 12.08 %); audio 0.9967, 0.9956. Sparse on forwards 2-4: video 0.9978, 0.9860; audio 0.9967, 0.9819. With start + last pictures the forward-2 drop of the text case (0.9238 at 4 forwards, 0.9503 at 6) does not show (0.9925, 0.9927).
+
+Still out, with task 1792's new times: 4-step clip and flicker rows about 03:20 PST (03:40 at the latest), not 02:15-02:30; six-forward forwards 3-6 by about 03:25, its clip rows about 04:00-04:30. Job 096's half-block result and the six-forward bf16 control (task 1843): about 02:30-02:40. Voice compare (task 1841): arm B at block 32 of 50 of forward 1 at 01:24 PST, compare about 03:00-03:30; arm A at block 12 of 50. Task 1846 has not begun; the ltx-rt tip is still bd5ff4ccf50e.
+
+[Authored by AI]

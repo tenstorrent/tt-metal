@@ -11,6 +11,8 @@ Files: main `/home/smarton/fasth3/private/flash-handover/FLASH-HANDOVER.md`, tra
   forwards 1 and 2 (ROWS/fl-early-forwards.txt of 01:30 PST), two more 4-step figures, task 1792's new times
   (4-step clip and flicker rows about 03:20, 03:40 PST at the latest) and a not-found line; item b: arm B block 32
   of 50 at 01:24 PST, arm A block 12 of 50 at 01:27 PST; the missing list and "Still to come" lines to match.
+- Short reply with the new rows and times sent at 01:37 PST as note 1ed98f462e020dab (text: `tt-project/t1871/note3.txt`).
+  Commit of the file sync and these notes: 28ccae406995.
 - Not arrived at 01:35 PST: ROWS/fl4-forwards.txt, ROWS/bf16-flicker/fl4-*.txt, cmp/halves-f1-hifi4mid-vs-abf16.txt
   (job 096), cmp/OK-refend (six-forward bf16 control), any line in watch/rows.txt. ltx-rt tip bd5ff4ccf50e at the
   01:32 PST fetch; task 1846 queued.
