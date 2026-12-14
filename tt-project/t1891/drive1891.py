@@ -403,6 +403,16 @@ if os.environ.get("T1891_MESH") == "serving":
     _MESHES = [
         pytest.param((4, 8), {**ring_params, "trace_region_size": 640 << 20, "l1_small_size": 32768}, id="4x8_serving")
     ]
+if os.environ.get("T1891_MESH") == "serving8k":
+    # The serving worker's params with one change, the tree's 8192 B packet payload: clean here while "serving"
+    # hangs names the payload as the trigger.
+    from models.tt_dit.utils.test import ring_params_8k
+
+    _MESHES = [
+        pytest.param(
+            (4, 8), {**ring_params_8k, "trace_region_size": 640 << 20, "l1_small_size": 32768}, id="4x8_serving8k"
+        )
+    ]
 
 
 @pytest.mark.parametrize(("mesh_device", "device_params"), _MESHES, indirect=["mesh_device", "device_params"])
