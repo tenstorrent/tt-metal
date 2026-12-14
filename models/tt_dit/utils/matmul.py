@@ -843,8 +843,9 @@ def get_matmul_config(
             on the mesh of `mesh_shape` (`_ROW_INDEPENDENT_CONFIGS`), so the op compiles one program. It takes
             precedence over everything below; a shape without one warns and resolves as usual.
         mesh_shape: The mesh `row_independent` looks the shape up for.
-        shape_table: Whether the minimal_matmul exact-shape rows (matmul_shape_configs) apply. Callers that feed the
-            config to another op (all_gather_minimal_matmul_async) pass False.
+        shape_table: True (default): a minimal_matmul exact-shape row (matmul_shape_configs) for this shape wins.
+            False: those rows are skipped; for callers that feed the config to another op
+            (all_gather_minimal_matmul_async).
 
         Algorithm order:
             - Default block size
@@ -1427,8 +1428,8 @@ def _clear_config_caches() -> None:
 
 
 def register_shape_configs(agmm: dict | None = None, matmul: dict | None = None) -> None:
-    """Register exact-shape entries: `agmm_shape_configs` (all-gather matmul) and `matmul_shape_configs`
-    (minimal_matmul)."""
+    """Register exact-shape entries: `agmm` into `agmm_shape_configs` (all-gather matmul) and `matmul` into
+    `matmul_shape_configs` (minimal_matmul); a None argument leaves its table unchanged."""
     agmm_shape_configs.update(agmm or {})
     matmul_shape_configs.update(matmul or {})
     _clear_config_caches()

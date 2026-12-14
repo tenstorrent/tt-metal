@@ -615,8 +615,9 @@ class Attention(Module):
         (sequence_1_length, plus sequence_2_length with a prompt projection) as a
         `total_sequence_length_tensor`, for the ring SDPA that takes the token
         count at run time; without it, that SDPA builds one for this call, so a
-        traced caller must pass it. ``precomputed_qkv_flat`` is sequence_1's
-        (q, k, v) from a caller that fused the projection into another op; to_qkv is skipped.
+        traced caller must pass it. ``precomputed_qkv_flat`` set: sequence_1's
+        (q, k, v) from a caller that fused the projection into another op, and to_qkv is skipped; None (default):
+        to_qkv projects sequence_1.
         """
 
         assert len(sequence_1.shape) == 3

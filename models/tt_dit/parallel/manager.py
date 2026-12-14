@@ -43,6 +43,17 @@ class CCLOp(Enum):
     REDUCE_SCATTER = "reduce_scatter"
 
 
+def _deallocate_entry(entry):
+    # A flat [ping, pong] pair, or [[intermediate, output], ...] pairs; a None entry or half is skipped.
+    if entry is None:
+        return
+    if isinstance(entry, (list, tuple)):
+        for item in entry:
+            _deallocate_entry(item)
+    else:
+        ttnn.deallocate(entry)
+
+
 class CCLManager:
     """
     Manages parallelization of DiT model.

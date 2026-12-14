@@ -59,9 +59,12 @@ class Qwen3VlContext:
     # One program set for every sequence length up to `kv_gather_capacity`, bar the 1D matmul and the attention
     # chunk up to their row limits; inputs arrive split per chip.
     dynamic_length: bool = False
-    # Hidden states stay [batch, 1, seq, hidden] through the decoder layers.
+    # True: hidden states (and the deepstack rows) are [batch, 1, seq, hidden] through the decoder layers, squeezed
+    # back at the output. False: they stay [batch, seq, hidden].
     rank4_hidden_states: bool = False
-    # RoPE with the fused rotary_embedding_llama on the adjacent-pair layout (see `_apply_rope`).
+    # True: the q/k projection and q/k norm weights and the cos/sin tables use the adjacent-pair layout and RoPE
+    # runs as the fused rotary_embedding_llama (batch 1 only). False: half-split layout and the unfused RoPE of
+    # `_apply_rope`.
     fused_rope: bool = False
 
     def __post_init__(self) -> None:
@@ -679,6 +682,8 @@ class Qwen3VlAttention(Module):
 
     def _prepare_torch_state(self, state: dict[str, torch.Tensor]) -> None:
         if self._fused_rope:
+            # The q/k rows, the q/k norm weights and create_rope_tensors change layout together: mixing the two
+            # layouts regresses PCC silently.
             perm = rope_halfsplit_to_interleaved_perm(self._head_dim)
             for key in ("q_proj.weight", "k_proj.weight"):
                 if key in state:
@@ -1053,11 +1058,6 @@ def prompt_warm_walk(
 def _apply_rope(x: ttnn.Tensor, cos: ttnn.Tensor, sin: ttnn.Tensor, rotate_half) -> ttnn.Tensor:
     # Half-split RoPE (rotate_half), matching the HF reference layout directly. Holds PCC >=0.99
     # (real weights) and 0.9899-0.9953 per tapped layer (random init, bf16 error over 36 layers).
-    #
-    # `fused_rope` instead permutes Q/K + cos/sin to the interleaved (adjacent-pair) layout of the
-    # fused ttnn.experimental.rotary_embedding_llama (rope_halfsplit_to_interleaved*): the q/k
-    # projection rows, the q/k norm weights and `create_rope_tensors` change together -- mixing the
-    # two layouts regresses PCC silently.
     return x * cos + rotate_half(x) * sin
 
 
