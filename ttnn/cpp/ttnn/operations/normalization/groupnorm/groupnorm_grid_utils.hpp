@@ -52,7 +52,7 @@ uint32_t compute_num_virtual_cols(uint32_t grid_x, int num_groups, uint32_t num_
 // Returns std::nullopt if no valid grid exists.
 [[deprecated(
     "find_expected_dram_grid served the native group_norm, which ttnn.group_norm no longer runs; "
-    "it will be removed after the deprecation period. TODO(#<removal issue>)")]]
+    "it will be removed after the deprecation period; see #69654.")]]
 std::optional<ttnn::CoreGrid> find_expected_dram_grid(
     uint32_t max_x,
     uint32_t max_y,
