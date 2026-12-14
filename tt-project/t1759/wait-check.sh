@@ -6,7 +6,7 @@
 # Also 0 once LATE has passed (then: read its driver state, no second ask).
 AFTER="--after e4a5316811038be3 --after 642319252cb3a092 --after 0a2999830b360b92"
 T0=1797203040     # the serving project's note 19850624f2ff5b9a, 15:03 PST 12-13 (the newest one read)
-LATE=1797213600   # 18:00 PST 12-13 (its own time for the rows: at the latest about 17:15 PST)
+LATE=1797222600   # 20:30 PST 12-13 (its driver starts no leg after 20:00 PST)
 READ=""           # sets already read, for rows-check.py: "<box>:<tag>=<N>" (tag lx or em) and "end"
 RUN=33364
 HERE=$(dirname "$0")
@@ -29,7 +29,7 @@ if [ "$st" = waiting ] && ! echo "$show" | grep -q "runs/$RUN/"; then
     echo "the serving project's task 10744 no longer waits on run $RUN: find its new driver and rows"; exit 0
 fi
 if [ "$(date +%s)" -ge "$LATE" ]; then
-    echo "past 18:00 PST 12-13 with no new voice rows from sulphur: read its driver state (run $RUN), no second ask"
+    echo "past 20:30 PST 12-13 with no new voice rows from sulphur: its driver is past its last start (run $RUN); read its end state, no second ask"
     exit 0
 fi
 echo "no new voice rows from sulphur yet (its task 10744's driver, run $RUN)"

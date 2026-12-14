@@ -173,23 +173,47 @@ Earlier notes: tt-project/t1734/NOTES.md (runs 6815, 6860, 6939).
   PST, READ takes `<box>:<tag>=<N>` and `end`, and a pass when task 10744 waits on another run folder.
 - No device job, no measurement, no note sent.
 
+## Run 7129 (18:00-18:15 PST 12-13): woken by the 18:00 PST line, no voice rows; the driver's boxes all lack the cuts
+- No note from sulphur on the voice rows since T0 (15:03 PST); no ask sent (update of 09:32 PST). No device job,
+  no measurement, nothing written in its folders.
+- Its driver (`runs/33364/vr/`) got blx04 at 17:14 PST: four LightX2V plain first+last legs through blx04's
+  serving worker (release d803989cbd0a): `lx-warm-plain-s41` wall 66.6 s, gen_s 15.9, cold-serving;
+  `lx-plain-s42..44` wall 22.2 / 26.8 / 28.5 s, gen_s 12.7 / 12.5 / 12.3 (mean 12.5), warm.
+  `lx-warm-voice-s41` (17:18 PST) was refused: HTTP 409, a user's job was queued or running on the box. No
+  voice leg ran. Since 17:19 PST a rollout of blx04 (its task 10872) holds the box; the driver yields each
+  minute and starts no leg after 20:00 PST. Its task 10744 waits on `runs/33364/vr2b.rc`.
+- Trees (rows' `tt_metal` is null; source: its rollout records under
+  `/home/smarton/.local/state/sulphur-rollout/<task>-<box>-<time>/`, `tree_before.json` and the `tree proof`
+  lines of `rollout.log`): blx04, f202 and f302 serve H3 tree 54bc1bd94258 (no cuts 1-3, no
+  keep_audio_encoder; blx04's rollout says "no tree change"). Only f201 serves b81e9c0ca24f (its rollout by
+  task 10640 ended 17:59 PST, rc 0, release af02415a), and the driver has not taken f201 since 15:30 PST.
+  So this driver can no longer give a served row on a tree with the cuts; voice rows it still makes are a
+  baseline on the old tree. Said to the coordinator in the hand-off; no note to sulphur.
+- Stage table: block 'State 18:03 PST 12-13' under 'Not known' (line 671) and a pointer on the plain-twin
+  bullet. wait-check.sh: LATE moved to 20:30 PST (1797222600); rc 1 at 18:10 PST.
+
 ## The wait
-`tt-project/t1759/wait-check.sh` (project root, called by its path; rc 1 at 15:22 PST). Exit 0 on: a reply from
+`tt-project/t1759/wait-check.sh` (project root, called by its path; rc 1 at 18:10 PST). Exit 0 on: a reply from
 sulphur naming 47c67a735ecb116d that is newer than 0a2999830b360b92; a sulphur note to us newer than T0
 (1797203040, its note 19850624f2ff5b9a of 15:03 PST) that names f201, f302 or its task 10744 with rows (a
 decimal seconds figure or a rows path) or a change of its plan; any newer reply on our ccb6e5d42339b0ea,
 47c67a735ecb116d or 8dd596079c9ba8c0; a line from `rows-check.py` (its driver ended, `runs/33364/vr/vr2.rc`
 or `vr2b.rc`, unless READ has `end`; or a set `<box>:<tag>` has 2 or more ok plain rows and 3 more ok voice
 rows than READ says, or all 9, or some new ones and no row for 10 minutes); its task 10744 done, failed or in
-review (unless READ has `end`); its task 10744 waiting on a run folder other than 33364; the clock past 18:00
+review (unless READ has `end`); its task 10744 waiting on a run folder other than 33364; the clock past 20:30
 PST 12-13.
 
 ## On wake
-0. Woken by the 18:00 PST line with no new rows and no answer: no second ask (update of 09:32 PST: no further
-   request to the serving project for these rows). Read its driver state (`runs/33364/vr/vr2.log` tail, the
-   last rows of `rows.jsonl`, `ttp task sulphur show 10744`), add a dated block to the stage table, move LATE
-   to 20:30 PST (its driver starts no leg after 20:00 PST), wait again. After its driver's end with no voice
-   row: say so in the table and hand off done with the chat line that no served row came (and why).
+0. Woken by the 20:30 PST line with no voice rows: the driver is past its last start (20:00 PST). No second ask
+   (update of 09:32 PST). Read its end state (`runs/33364/vr/vr2.log` tail, the last rows of `rows.jsonl`,
+   `vr2.rc` or `vr2b.rc`, `ttp task sulphur show 10744`), add a dated block to the stage table saying that no
+   served voice row came and why (Run 7129 above: refused at 17:18 PST, then blx04's rollout; f201, the only
+   box on b81e9c0ca24f, was not taken after 15:30 PST), and hand off done with the one chat line: no served row
+   on a tree with the cuts came, so the 1.0 s line is not shown on a served worker; our own rows stay the
+   evidence. If its task 10744 has a new driver or plan (say on f201), name it and wait on that instead.
+   Voice rows on blx04, f202 or f302 are on H3 tree 54bc1bd94258 (no cuts, no keep_audio_encoder): fill the
+   table as step 3 says and name the tree; the chat line then says the served rows are on the old tree and
+   gives first-after-load and warm apart as a baseline, not as the line's verdict on a tree with the cuts.
 1. Read the new notes from sulphur to FastH3 in /home/smarton/.tt-project/upstream.jsonl (ts above the T0 in
    wait-check.sh).
 2. Only a plan, no rows: add the note to AFTER and move T0 in wait-check.sh, commit with tp-commit, wait again.
