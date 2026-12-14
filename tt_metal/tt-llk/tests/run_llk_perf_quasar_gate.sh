@@ -8,7 +8,8 @@
 #
 # Builds the Quasar perf ELFs of both commits in one worktree path and keeps only the files a
 # simulation reads (quasar_gate_artefacts.py pack): <out dir>/{base,head}/. The simulation runs
-# outside tt-metal.
+# outside tt-metal. TT_METAL_SIMULATOR names a Quasar ttsim library: the build then takes the
+# ttsim code paths, so the ELFs match a --run-simulator run.
 #
 # Optional: LLK_PERF_GATE_WORK (work dir), LLK_PERF_GATE_JOBS (pytest workers).
 set -euo pipefail
@@ -34,6 +35,7 @@ log() { echo "[$(date -u +%H:%M:%S)] $*"; }
 
 compile() {
     local base=${1:?$USAGE} head=${2:?$USAGE}
+    : "${TT_METAL_SIMULATOR:?set TT_METAL_SIMULATOR to a Quasar ttsim library}"
     local out
     out="$(mkdir -p "${3:?$USAGE}" && cd "$3" && pwd)"
     local src="$W/src"
@@ -50,7 +52,7 @@ compile() {
         (cd "$src/tt_metal/tt-llk/tests" && ./setup_testing_env.sh >/dev/null)
         rm -rf "$ART"
         (cd "$src/tt_metal/tt-llk/tests/python_tests" &&
-            pytest --compile-producer -n "$JOBS" "${SEL[@]}" quasar >"$out/$side.compile.log" 2>&1) || {
+            pytest --compile-producer --run-simulator -n "$JOBS" "${SEL[@]}" quasar >"$out/$side.compile.log" 2>&1) || {
             tail -50 "$out/$side.compile.log"
             exit 1
         }

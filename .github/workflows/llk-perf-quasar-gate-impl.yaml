@@ -19,8 +19,33 @@ env:
   LLK_PATH: tt_metal/tt-llk
 
 jobs:
+  fetch-ttsim:
+    runs-on: ubuntu-slim
+    # Same group as the other ttsim jobs of this run, so only one of them publishes the library.
+    concurrency:
+      group: ttsim-lib-${{ github.run_id }}-libttsim_qsr.so
+      cancel-in-progress: false
+      queue: max
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout fetch-ttsim action and pinned ttsim version
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2 cachew: keep
+        timeout-minutes: 20
+        with:
+          sparse-checkout: |
+            .github/actions/fetch-ttsim
+            tt_metal/ttsim-version
+          sparse-checkout-cone-mode: false
+      - name: Fetch ttsim
+        uses: ./.github/actions/fetch-ttsim
+        timeout-minutes: 10
+        with:
+          lib: libttsim_qsr.so
+
   quasar-perf-compile:
     name: "Quasar perf gate: compile"
+    needs: fetch-ttsim
     runs-on: tt-ubuntu-2204-xlarge-stable
     timeout-minutes: 60
     container:
@@ -31,6 +56,20 @@ jobs:
         timeout-minutes: 20
         with:
           fetch-depth: 2
+
+      # ${{ github.workspace }} is the host path; $GITHUB_WORKSPACE is the path in the container.
+      - name: Resolve in-container workspace path
+        id: workspace
+        shell: bash
+        run: echo "path=$GITHUB_WORKSPACE" >> "$GITHUB_OUTPUT"
+
+      # Public ttsim: the build takes the ttsim code paths, as a simulator run does.
+      - name: Setup TTSim
+        uses: ./.github/actions/setup-ttsim
+        timeout-minutes: 5
+        with:
+          sku: sim_quasar_xl
+          root: ${{ steps.workspace.outputs.path }}
 
       - name: Compile base and PR
         shell: bash
