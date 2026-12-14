@@ -39,13 +39,17 @@ void bind_copy(nb::module_& mod) {
                      - TILE, ROW_MAJOR
                    * - BFLOAT8_B, BFLOAT4_B
                      - TILE
+                   * - MX formats (Quasar only): MXFP8_E4M3, MXFP8_E5M2, MXFP6_E2M3, MXFP6_E3M2, MXFP4,
+                       MXINT8, MXINT4, MXINT2
+                     - TILE
 
                 TILE tensors must have 32x32 tiles, with the last two dimensions padded only up to the next multiple
                 of 32.
 
                 `input_b` can have a dtype other than that of `input_a` when both are in TILE layout: a ``BFLOAT8_B`` or
                 ``BFLOAT4_B`` `input_a` can be copied into a ``FLOAT32`` or ``BFLOAT16`` `input_b`, and a ``BFLOAT16``
-                `input_a` into a ``FLOAT32`` `input_b` when its values are not NaN or -0.0.
+                `input_a` into a ``FLOAT32`` `input_b` when its values are not NaN or -0.0. A copy of an MX tensor must
+                keep its dtype: converting to or from MX needs the packer, so it goes through ``ttnn.typecast``.
 
                 On Blackhole, `input_a` and `input_b` can also be ``FP8_E4M3`` tensors in ROW_MAJOR layout.
 
@@ -97,13 +101,17 @@ void bind_assign(nb::module_& mod) {
                      - TILE, ROW_MAJOR
                    * - BFLOAT8_B, BFLOAT4_B
                      - TILE
+                   * - MX formats (Quasar only): MXFP8_E4M3, MXFP8_E5M2, MXFP6_E2M3, MXFP6_E3M2, MXFP4,
+                       MXINT8, MXINT4, MXINT2
+                     - TILE
 
                 TILE tensors must have 32x32 tiles, with the last two dimensions padded only up to the next multiple
                 of 32.
 
                 An output dtype other than the input's needs a TILE input: a ``BFLOAT8_B`` or ``BFLOAT4_B`` input can
                 give a ``FLOAT32`` or ``BFLOAT16`` output, and a ``BFLOAT16`` input a ``FLOAT32`` output when its
-                values are not NaN or -0.0.
+                values are not NaN or -0.0. An MX input must keep its dtype: converting to or from MX needs the
+                packer, so it goes through ``ttnn.typecast``.
 
                 On Blackhole, the input and the output can also be ``FP8_E4M3`` tensors in ROW_MAJOR layout.
 

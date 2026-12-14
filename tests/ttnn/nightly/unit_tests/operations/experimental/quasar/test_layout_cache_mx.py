@@ -2,7 +2,8 @@
 
 # SPDX-License-Identifier: Apache-2.0
 
-"""typecast, untilize, to_layout and paged_update_cache with MX (OCP microscaling) tensors on Quasar."""
+"""typecast, untilize, to_layout, to_memory_config and paged_update_cache with MX (OCP microscaling) tensors on
+Quasar."""
 
 import pytest
 import torch
@@ -109,6 +110,76 @@ def test_typecast_mx_row_major_output_rejected(device, expect_error):
     rm = ttnn.from_torch(torch.randn(1, 1, 64, 96).to(torch.bfloat16), layout=ttnn.ROW_MAJOR_LAYOUT, device=device)
     with expect_error(RuntimeError, "requires TILE output layout"):
         ttnn.typecast(rm, ttnn.mxint8, output_layout=ttnn.ROW_MAJOR_LAYOUT)
+
+
+# A same-dtype copy moves MX tiles as raw bytes (reader -> writer, no compute), so it must round trip bit exactly.
+# Converting to or from MX needs the packer and stays out of ttnn.copy, which the last test pins.
+ALL_MX_DTYPES = DTYPES + [ttnn.mxfp8_e5m2, ttnn.mxfp6_e2m3, ttnn.mxfp6_e3m2, ttnn.mxfp4, ttnn.mxint2]
+
+# 6 tiles spans one work-split block, 34 spans several cores: an MX tile is 1056 B, which the buffer alignment
+# rounds to 1088 B, so a program that moved the padded entry per page corrupted every page after the first.
+MX_COPY_SHAPES = [(1, 1, 64, 96), (1, 1, 544, 64)]
+
+
+@pytest.mark.parametrize("dtype", ALL_MX_DTYPES)
+@pytest.mark.parametrize("shape", MX_COPY_SHAPES, ids=["6_tiles", "34_tiles"])
+@pytest.mark.parametrize("dst", [ttnn.L1_MEMORY_CONFIG, ttnn.DRAM_MEMORY_CONFIG], ids=["L1", "DRAM"])
+def test_to_memory_config_mx_interleaved(device, dtype, shape, dst):
+    torch.manual_seed(0)
+    x = torch.randn(shape)
+    # Start in the buffer the move is not targeting: a same-config request short-circuits to a no-op.
+    src = ttnn.DRAM_MEMORY_CONFIG if dst.buffer_type == ttnn.BufferType.L1 else ttnn.L1_MEMORY_CONFIG
+    mx = to_device(device, x, dtype, memory_config=src)
+    moved = ttnn.to_memory_config(mx, dst)
+    assert moved.dtype == dtype
+    assert moved.memory_config().buffer_type == dst.buffer_type
+    assert torch.equal(ttnn.to_torch(mx), ttnn.to_torch(moved))
+    back = ttnn.to_memory_config(moved, src)
+    assert torch.equal(ttnn.to_torch(back), ttnn.to_torch(mx))
+
+
+@pytest.mark.parametrize("dtype", [ttnn.mxint8, ttnn.mxfp8_e4m3])
+def test_to_memory_config_mx_sharded(device, dtype):
+    # DRAM interleaved -> HEIGHT_SHARDED L1 goes through interleaved_to_sharded rather than the copy fallback;
+    # the sharded -> interleaved direction then reads the shards back through ttnn.copy.
+    torch.manual_seed(0)
+    x = torch.randn(1, 1, 64, 96)
+    shard_grid = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(1, 0))})
+    spec = ttnn.ShardSpec(shard_grid, [32, 96], ttnn.ShardOrientation.ROW_MAJOR)
+    sharded = ttnn.MemoryConfig(ttnn.TensorMemoryLayout.HEIGHT_SHARDED, ttnn.BufferType.L1, spec)
+
+    mx = to_device(device, x, dtype)
+    on_device = ttnn.to_memory_config(mx, sharded)
+    assert on_device.dtype == dtype
+    assert on_device.memory_config().is_sharded()
+    assert torch.equal(ttnn.to_torch(on_device), ttnn.to_torch(mx))
+
+    back = ttnn.to_memory_config(on_device, ttnn.DRAM_MEMORY_CONFIG)
+    assert torch.equal(ttnn.to_torch(back), ttnn.to_torch(mx))
+
+
+@pytest.mark.parametrize("dtype", [ttnn.mxint8, ttnn.mxfp4])
+@pytest.mark.parametrize("dst", [ttnn.L1_MEMORY_CONFIG, ttnn.DRAM_MEMORY_CONFIG], ids=["L1", "DRAM"])
+def test_copy_mx_same_memory_config(device, dtype, dst):
+    # ttnn.copy into a tensor with the input's own memory config takes the same-memory-config factory rather than
+    # the interleaved one above; both move MX tiles as raw bytes and must round trip bit exactly.
+    torch.manual_seed(0)
+    shape = (1, 1, 544, 64)  # 34 tiles
+    x = torch.randn(shape)
+    mx = to_device(device, x, dtype, memory_config=dst)
+    dst_tensor = ttnn.from_torch(
+        torch.zeros(shape), dtype=dtype, layout=ttnn.TILE_LAYOUT, device=device, memory_config=dst
+    )
+    ttnn.copy(mx, dst_tensor)
+    assert dst_tensor.dtype == dtype
+    assert torch.equal(ttnn.to_torch(mx), ttnn.to_torch(dst_tensor))
+
+
+@pytest.mark.parametrize("src, dst", [(ttnn.mxfp8_e5m2, ttnn.bfloat16), (ttnn.bfloat16, ttnn.mxfp8_e5m2)])
+def test_to_memory_config_mx_dtype_change_rejected(device, src, dst, expect_error):
+    x = to_device(device, torch.randn(1, 1, 64, 96), src)
+    with expect_error(RuntimeError, "must keep its dtype"):
+        ttnn.to_memory_config(x, ttnn.L1_MEMORY_CONFIG, dtype=dst)
 
 
 @pytest.mark.parametrize("dtype", DTYPES)
