@@ -334,6 +334,7 @@ ttnn::device_operation::ProgramArtifacts LayerNormShardedProgramFactory::create_
         .is_post_all_gather = is_post_all_gather,
         .rms_norm = rms_norm,
         .use_welford = use_welford,
+        .use_row_major_kernel = use_row_major_kernel,
         .has_b = b.has_value(),
         .has_gamma = gamma.has_value(),
         .has_beta = beta.has_value(),

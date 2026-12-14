@@ -35,9 +35,6 @@ void kernel_main() {
 #else
     constexpr bool do_beta = false;
 #endif
-    const uint32_t num_reduce_tiles_per_block_h = get_arg(
-        args::num_reduce_tiles_per_block_h);  // This value is the same for all cores, except ones that have
-                                              // padding tiles in it. In that case, skip reduce for padding tiles.
     // Only the cores that gather reduce the gathered statistics. They alone read that reduction's
     // runtime arguments and touch its buffers, so the distinction is a compile-time one and
     // everything the reduction needs lives inside it.

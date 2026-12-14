@@ -171,7 +171,6 @@ void kernel_main() {
     constexpr auto num_blocks_second_stage = get_arg(args::num_blocks_second_stage);
     constexpr auto tile_width = get_arg(args::tile_width);
     constexpr auto last_tile_w = get_arg(args::last_tile_w);
-    constexpr auto W = get_arg(args::W);
     constexpr auto eps = get_arg(args::eps);
     constexpr auto per_core_recip_lut_size = get_arg(args::per_core_recip_lut_size);
     // Valid (logical) tile count of the final width block: the number of its tiles that hold any

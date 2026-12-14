@@ -630,6 +630,9 @@ bool post_all_gather_reads_mean_back(const SpecConfig& c) {
 
 // After the all-gather, x only holds the normalised block on its way to gamma or beta. With neither,
 // the compute kernel packs straight to the output and never touches x.
+// The Welford compute kernel exists only for the non-distributed stage.
+bool compute_is_welford(const SpecConfig& c) { return c.use_welford && !c.is_pre_all_gather && !c.is_post_all_gather; }
+
 bool compute_uses_x(const SpecConfig& c) {
     return !c.is_post_all_gather || c.has_gamma || c.has_beta;
 }
@@ -895,52 +898,62 @@ m2::KernelSpec::CompileTimeArgs reader_sender_compile_time_args(
             {"num_tiles_per_worker_bytes", workers.num_rows_per_all_to_all_worker * c.single_tile_size},
         };
     }
-    return {
+    m2::KernelSpec::CompileTimeArgs args{
         {"num_blocks", grid.num_blocks},
         {"block_h", c.block_ht},
-        {"num_all_to_all_workers_first_stage", workers.num_cores_all_to_all_first_stage},
         {"num_tiles_per_worker", workers.num_rows_per_all_to_all_worker},
-        {"num_tiles_per_worker_bytes", workers.num_rows_per_all_to_all_worker * c.single_tile_size},
-        {"num_tiles_per_worker_last", workers.num_rows_per_all_to_all_worker_last},
-        {"num_tiles_per_worker_last_bytes", workers.num_rows_per_all_to_all_worker_last * c.single_tile_size},
         {"row_major", static_cast<uint32_t>(grid.row_wise)},
         {"num_x", core_ranges.num_cores_x_mcast},
         {"num_y", core_ranges.num_cores_y_mcast},
         {"use_two_stage_reduce", static_cast<uint32_t>(grid.use_two_stage_reduce)},
         {"num_blocks_first_stage", workers.num_blocks_first_stage},
         {"num_blocks_second_stage", workers.num_blocks_second_stage},
-        {"num_mcast_dests", core_ranges.num_mcast_dests},
     };
+    // Before the all-gather the sender gathers but multicasts nothing.
+    if (!c.is_pre_all_gather) {
+        args.emplace("num_all_to_all_workers_first_stage", workers.num_cores_all_to_all_first_stage);
+        args.emplace("num_tiles_per_worker_bytes", workers.num_rows_per_all_to_all_worker * c.single_tile_size);
+        args.emplace(
+            "num_tiles_per_worker_last_bytes", workers.num_rows_per_all_to_all_worker_last * c.single_tile_size);
+        args.emplace("num_mcast_dests", core_ranges.num_mcast_dests);
+    }
+    return args;
 }
 
-// The receiver kernel runs both on the all-to-all workers and on the workers that only wait for the
-// multicast. The two differ in the IS_ALLGATHER_WORKER define and, for the workers that never gather,
-// in the multicast grid dimensions, which legacy pinned to 1 x 1 so the coordinate block shrinks to
-// the one sender coordinate.
+// The receiver kernel runs both on the all-to-all workers, which gather the other cores' partials, and
+// on the workers that only wait for the multicast. Only the gathering build (IS_ALLGATHER_WORKER)
+// reads the arguments that describe the gather.
 m2::KernelSpec::CompileTimeArgs reader_receiver_compile_time_args(
     const GridParams& grid,
     const WorkerDistribution& workers,
     const CoreRanges& core_ranges,
     const SpecConfig& c,
-    bool is_all_to_all_worker) {
-    // After the all-gather the receiver only waits for the multicast, so the two receiver groups run
-    // the same build.
+    bool gathers) {
+    m2::KernelSpec::CompileTimeArgs args{{"block_h", c.block_ht}};
     if (c.is_post_all_gather) {
-        return {{"block_h", c.block_ht}};
+        return args;
     }
-    return {
-        {"num_blocks", grid.num_blocks},
-        {"block_h", c.block_ht},
-        {"num_all_to_all_workers", workers.num_cores_all_to_all_first_stage},
-        {"num_tiles_per_worker", workers.num_rows_per_all_to_all_worker},
-        {"num_tiles_per_worker_last", workers.num_rows_per_all_to_all_worker_last},
-        {"row_major", static_cast<uint32_t>(grid.row_wise)},
-        {"num_x", is_all_to_all_worker ? core_ranges.num_cores_x_mcast : 1},
-        {"num_y", is_all_to_all_worker ? core_ranges.num_cores_y_mcast : 1},
-        {"use_two_stage_reduce", static_cast<uint32_t>(is_all_to_all_worker && grid.use_two_stage_reduce)},
-        {"num_blocks_first_stage", is_all_to_all_worker ? workers.num_blocks_first_stage : 0},
-        {"num_blocks_second_stage", is_all_to_all_worker ? workers.num_blocks_second_stage : 0},
-    };
+    // Before the all-gather nothing is multicast back, so only the gather needs the row counts.
+    if (gathers || !c.is_pre_all_gather) {
+        args.emplace("num_tiles_per_worker", workers.num_rows_per_all_to_all_worker);
+        args.emplace("num_tiles_per_worker_last", workers.num_rows_per_all_to_all_worker_last);
+    }
+    if (c.is_pre_all_gather) {
+        if (gathers) {
+            args.emplace("num_blocks", grid.num_blocks);
+        }
+    } else {
+        args.emplace("num_all_to_all_workers", workers.num_cores_all_to_all_first_stage);
+    }
+    if (gathers) {
+        args.emplace("row_major", static_cast<uint32_t>(grid.row_wise));
+        args.emplace("num_x", core_ranges.num_cores_x_mcast);
+        args.emplace("num_y", core_ranges.num_cores_y_mcast);
+        args.emplace("use_two_stage_reduce", static_cast<uint32_t>(grid.use_two_stage_reduce));
+        args.emplace("num_blocks_first_stage", workers.num_blocks_first_stage);
+        args.emplace("num_blocks_second_stage", workers.num_blocks_second_stage);
+    }
+    return args;
 }
 
 // `is_all_to_all_worker` is true for the reader instances placed on the all-to-all group: after the
@@ -1005,17 +1018,23 @@ void add_reader_defines(m2::KernelSpec& kernel, const SpecConfig& c) {
 //--------------------------------------------------------------------------
 
 m2::KernelSpec::CompileTimeArgs writer_compile_time_args(const SpecConfig& c, uint32_t writer_num_varargs) {
-    m2::KernelSpec::CompileTimeArgs args{
-        {"block_w", c.block_wt},
-    };
+    m2::KernelSpec::CompileTimeArgs args;
     if (c.do_col_mask) {
         args.emplace("logical_K", c.logical_K);
     }
-    if (!c.is_pre_all_gather) {
+    // The pre-all-gather writer only generates scalers and, with a column mask, that mask.
+    if (c.is_pre_all_gather) {
+        if (c.do_col_mask) {
+            args.emplace("block_w", c.block_wt);
+        }
+        return args;
+    }
+    args.emplace("block_w", c.block_wt);
+    if (c.use_row_major_kernel) {
         args.emplace("gamma_is_float32", static_cast<uint32_t>(c.gamma_dfb_data_format == tt::DataFormat::Float32));
         args.emplace("beta_is_float32", static_cast<uint32_t>(c.beta_dfb_data_format == tt::DataFormat::Float32));
     }
-    // Interleaved input/output blocks (unused, but declared, otherwise).
+    // The kernel branches on these at compile time, so it reads them whether or not either is set.
     args.emplace("in0_interleaved", static_cast<uint32_t>(c.interleaved_input));
     args.emplace("out_interleaved", static_cast<uint32_t>(c.interleaved_output));
     args.emplace("io_Kt", c.K / c.tile_width);
@@ -1107,21 +1126,27 @@ void add_writer_defines(m2::KernelSpec& kernel, const SpecConfig& c) {
 m2::KernelSpec::CompileTimeArgs compute_compile_time_args(
     const GridParams& grid, const WorkerDistribution& workers, const SpecConfig& c) {
     m2::KernelSpec::CompileTimeArgs args{
-        {"num_blocks_first_stage", workers.num_blocks_first_stage},
         {"block_h", c.block_ht},
         {"block_w", c.block_wt},
         {"subblock_w", c.subblock_wt},
-        {"in0_streamed", static_cast<uint32_t>(c.interleaved_input)},
         {"num_subblocks_w", c.block_wt / c.subblock_wt},
         {"num_tiles_per_block", c.block_ht * c.block_wt},
-        {"num_blocks_second_stage", workers.num_blocks_second_stage},
     };
+    // After the all-gather the reduction covers the gathered statistics, not the other cores' blocks.
+    if (!c.is_post_all_gather) {
+        args.emplace("num_blocks_first_stage", workers.num_blocks_first_stage);
+        args.emplace("num_blocks_second_stage", workers.num_blocks_second_stage);
+    }
     // The two distributed stages' compute kernels do not branch on the accumulator format.
     if (!c.is_pre_all_gather && !c.is_post_all_gather) {
         args.emplace("float32_dtype", static_cast<uint32_t>(c.fp32_dest_acc_en));
+        // Welford does not support an interleaved input.
+        if (!c.use_welford) {
+            args.emplace("in0_streamed", static_cast<uint32_t>(c.interleaved_input));
+        }
     }
 
-    if (c.use_welford) {
+    if (compute_is_welford(c)) {
         // Number of valid (logical) columns in the final tile of the width. The kernel uses this
         // both to bound the partial Welford tile and, via last_block_w, to weight the final width
         // shard in the cross-core combine, so it must reflect the logical width, not padded K.
@@ -1146,7 +1171,6 @@ m2::KernelSpec::CompileTimeArgs compute_compile_time_args(
 
         args.emplace("tile_width", c.tile_width);
         args.emplace("last_tile_w", last_tile_w);
-        args.emplace("W", c.logical_K);
         args.emplace("eps", std::bit_cast<uint32_t>(c.eps));
         args.emplace("per_core_recip_lut_size", c.per_core_recip_lut_size);
         args.emplace("last_block_wt", last_block_wt);
@@ -1400,7 +1424,7 @@ void add_kernel_and_work_unit_specs(
         m2::KernelSpec kernel{
             .unique_id = name,
             .source = c.reader_receiver_path,
-            .compile_time_args = reader_receiver_compile_time_args(grid, workers, core_ranges, c, is_all_to_all_worker),
+            .compile_time_args = reader_receiver_compile_time_args(grid, workers, core_ranges, c, gathers),
             .runtime_arg_schema = gathers ? gathering_receiver_schema : m2::KernelSpec::RuntimeArgSchema{},
             .hw_config = reader_hw,
         };
@@ -1485,7 +1509,11 @@ void add_kernel_and_work_unit_specs(
     //----------------------------------------------------------------------
     auto compute_schema = [&](bool is_all_to_all_worker) {
         m2::KernelSpec::RuntimeArgSchema schema;
-        schema.runtime_arg_names.push_back("num_reduce_tiles_per_block_h");
+        // Welford reduces by column count (welford_reduce_w), and after the all-gather the reduction
+        // covers the gathered statistics.
+        if (!compute_is_welford(c) && !c.is_post_all_gather) {
+            schema.runtime_arg_names.push_back("num_reduce_tiles_per_block_h");
+        }
         if (is_all_to_all_worker) {
             // After the all-gather the reduction covers the gathered statistics, not this core's rows.
             if (!c.is_post_all_gather) {
@@ -1497,7 +1525,7 @@ void add_kernel_and_work_unit_specs(
                 schema.common_runtime_arg_names.push_back("num_distributed_blocks");
             }
         }
-        if (c.use_welford) {
+        if (compute_is_welford(c)) {
             schema.runtime_arg_names.push_back("welford_reduce_w");
             if (is_all_to_all_worker) {
                 schema.common_runtime_arg_names.push_back("boundary_width_index");
@@ -1549,8 +1577,6 @@ void add_kernel_and_work_unit_specs(
         m2::KernelSpec idle_reader{
             .unique_id = IDLE_READER,
             .source = c.reader_receiver_path,
-            .compile_time_args =
-                reader_receiver_compile_time_args(grid, workers, core_ranges, c, /*is_all_to_all_worker=*/false),
             .hw_config = reader_hw,
         };
         add_reader_defines(idle_reader, c);
@@ -1561,7 +1587,6 @@ void add_kernel_and_work_unit_specs(
         m2::KernelSpec idle_writer{
             .unique_id = IDLE_WRITER,
             .source = c.writer_path,
-            .compile_time_args = writer_compile_time_args(c, writer_num_varargs),
             .hw_config = writer_hw,
         };
         add_writer_defines(idle_writer, c);
@@ -1573,7 +1598,6 @@ void add_kernel_and_work_unit_specs(
             .unique_id = IDLE_COMPUTE,
             .source = c.compute_path,
             .compiler_options = {.opt_level = KernelBuildOptLevel::O3},
-            .compile_time_args = compute_compile_time_args(grid, workers, c),
             .hw_config = c.compute_hw,
         };
         add_compute_defines(idle_compute, c, /*is_all_to_all_worker=*/false);
@@ -1866,7 +1890,7 @@ RunArgsAndWriterVarargs build_run_args(
     if (ctx.is_post_all_gather) {
         compute_all_to_all.common_runtime_arg_values.emplace("num_distributed_blocks", ctx.num_distributed_devices);
     }
-    if (config.use_welford) {
+    if (compute_is_welford(config)) {
         // The global width-block index of the last real (partial) block. The Welford cross-core combine
         // weights each combined block or row by its true logical width, and the partial block sits at
         // this single global position, not in every row.
@@ -1885,8 +1909,10 @@ RunArgsAndWriterVarargs build_run_args(
         // Compute
         //------------------------------------------------------------------
         auto& compute = is_all_to_all ? compute_all_to_all : *compute_not_all_to_all;
-        m2::AddRuntimeArgsForNode(
-            compute.runtime_arg_values, core, {{"num_reduce_tiles_per_block_h", idx.num_reduce_tiles_per_block_h}});
+        if (!compute_is_welford(config) && !ctx.is_post_all_gather) {
+            m2::AddRuntimeArgsForNode(
+                compute.runtime_arg_values, core, {{"num_reduce_tiles_per_block_h", idx.num_reduce_tiles_per_block_h}});
+        }
         if (is_all_to_all) {
             const bool is_second_stage_reader =
                 ctx.grid.use_two_stage_reduce && idx.width_index < ctx.workers.num_cores_all_to_all_first_stage;
@@ -1905,7 +1931,7 @@ RunArgsAndWriterVarargs build_run_args(
                     compute.runtime_arg_values, core, {{"num_rows_per_all_to_all_worker", num_rows}});
             }
         }
-        if (config.use_welford) {
+        if (compute_is_welford(config)) {
             m2::AddRuntimeArgsForNode(compute.runtime_arg_values, core, {{"welford_reduce_w", idx.welford_reduce_w}});
             if (is_all_to_all) {
                 // This core's own width-block index, which the Welford cross-core combine compares

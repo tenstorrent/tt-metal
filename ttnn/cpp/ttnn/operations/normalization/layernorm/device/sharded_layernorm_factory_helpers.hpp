@@ -256,6 +256,8 @@ struct SpecConfig {
     bool is_post_all_gather = false;
     bool rms_norm = false;
     bool use_welford = false;
+    // Gamma or beta is row-major, so the writer is the build that tilizes them.
+    bool use_row_major_kernel = false;
     bool has_b = false;
     bool has_gamma = false;
     bool has_beta = false;

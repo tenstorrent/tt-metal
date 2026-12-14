@@ -18,8 +18,9 @@ struct RemoteCoord {
 
 // split REDUCE across cores
 void kernel_main() {
-    constexpr auto num_blocks = get_arg(args::num_blocks);
     constexpr auto block_h = get_arg(args::block_h);
+#ifdef IS_ALLGATHER_WORKER
+    constexpr auto num_blocks = get_arg(args::num_blocks);
     constexpr auto num_tiles_per_worker = get_arg(args::num_tiles_per_worker);
     constexpr auto num_tiles_per_worker_last = get_arg(args::num_tiles_per_worker_last);
     constexpr bool row_major = static_cast<bool>(get_arg(args::row_major));
@@ -28,6 +29,10 @@ void kernel_main() {
     constexpr bool use_two_stage_reduce = static_cast<bool>(get_arg(args::use_two_stage_reduce));
     constexpr auto num_blocks_first_stage = get_arg(args::num_blocks_first_stage);
     constexpr auto num_blocks_second_stage = get_arg(args::num_blocks_second_stage);
+#else
+    constexpr uint32_t num_x = 1;
+    constexpr uint32_t num_y = 1;
+#endif
 #ifdef RMSNORM
     constexpr bool rms_norm = true;
 #else
@@ -44,7 +49,7 @@ void kernel_main() {
 #endif
 
     // The NOC coordinates of this core's remote peers arrive as a positional block: num_x X
-    // coordinates followed by num_y Y coordinates. A core that only waits for the multicast is given a
+    // coordinates followed by num_y Y coordinates. A core that only waits for the multicast has a
     // 1 x 1 grid, so its block is just the sender's coordinate pair.
     uint32_t in0_remote_noc_x[num_x];
     uint32_t in0_remote_noc_y[num_y];
