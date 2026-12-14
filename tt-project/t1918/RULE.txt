@@ -1,0 +1,12 @@
+Task 1918 reading rule, written 12-14 before any clip is opened; not rewritten.
+Measure: clip decoded to grey 336x192 (area scale), mean absolute difference in grey levels (0-255).
+ step(n) = frame n against frame n-1, n = 1..40; d22 = frame 0 against frame 22; d40 = frame 0 against frame 40.
+A clip CUTS when max step(1..40) >= 6.0 and max(d22, d40) >= 25.0.
+A clip KEEPS its start when max step(1..40) < 4.0 and max(d22, d40) < 20.0.
+Anything between is UNCLEAR and is settled by the look grid (frames 8 / 24 / 120 beside the start picture): same place, people and framing as the start picture = keeps; another scene = cuts; said as such.
+Reading, per forward count:
+ (1) cuts and (3) keeps: the model's answer to that scene and voice on a job the authors' code refuses; a policy matter for ltx-rt-mac.
+ (3) cuts too: a setting (forwards, sequence length, a key, or a tree change since b5fe2096ada7); named by one more arm in a second job.
+ (1) keeps: the cut is not reproduced without the server's first-frame pin at these forwards and keys; the serving project's own keys or its pin are the next thing to match.
+ (2) says whether the start passed also as a plain picture reference removes the cut (meaningful only if (1) cuts).
+First pass by grey steps and a look grid: no quality verdict.
