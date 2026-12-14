@@ -143,8 +143,6 @@ using tt::tt_metal::TensorParamName;
 constexpr const char* kPlanesKernelDir = "ttnn/cpp/ttnn/operations/experimental/quasar/conv2d/device/kernels_codegen/";
 // One hart hands the plane shard to the NEOs and stores the output.
 constexpr i64 kPlanesWriters = 1;
-// The streamed head-first wave's landing words, one a share.
-constexpr i64 kPlanesHeadMaxShares = 9;
 
 // The op's wave semaphores and arguments (as kWmc* in conv2d_codegen_program_factory.cpp).
 const std::vector<std::string> kPlanesWmcSemaphores = {
@@ -254,7 +252,7 @@ ttnn::device_operation::ProgramArtifacts Conv2dCodegenPlanesProgramFactory::crea
     const bool wmc_bias = plan.wmc_bias_inject();
     std::vector<std::string> wave_semaphores;
     if (head) {
-        for (i64 j = 0; j < kPlanesHeadMaxShares; ++j) {
+        for (i64 j = 0; j < cg::kHeadMaxShares; ++j) {
             wave_semaphores.push_back("wmc_w" + std::to_string(j));
         }
     } else {
@@ -347,6 +345,9 @@ ttnn::device_operation::ProgramArtifacts Conv2dCodegenPlanesProgramFactory::crea
             defines["CONV2D_WMC_BIAS_ROWS"] = "1";
         }
         defines[head ? "CONV2D_WMC_HEAD" : "CONV2D_WMC_PIPE"] = "1";
+        if (head) {
+            defines["CONV2D_WMC_HEAD_MAX_SHARES"] = std::to_string(cg::kHeadMaxShares);
+        }
         weight_reader.compiler_options.defines = defines;
     }
     weight_reader.dfb_bindings.push_back(tt::tt_metal::ProducerOf(DFBSpecName{"cb_weight"}, "cb_weight"));

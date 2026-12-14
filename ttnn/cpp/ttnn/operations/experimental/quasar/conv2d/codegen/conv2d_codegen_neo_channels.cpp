@@ -81,8 +81,6 @@ constexpr const char* kNeoChannelsWeightReader = "a_weight_reader";
 // The row-pairs of a band whose reads are in flight at once (each on a NoC transaction id of its own: at most 7).
 constexpr i64 kNeoChannelsBandAhead = 1;
 constexpr i64 kNeoChannelsBandAheadMost = 7;
-// The streamed head-first wave's landing words, one a share.
-constexpr i64 kNeoChannelsHeadMaxShares = 9;
 
 // The op's wave semaphores and arguments (as kWmc* in conv2d_codegen_program_factory.cpp).
 const std::vector<std::string> kNeoChannelsWmcSemaphores = {
@@ -214,7 +212,7 @@ ttnn::device_operation::ProgramArtifacts Conv2dCodegenNeoChannelsProgramFactory:
     const bool wmc_bias = wave_plan.wmc_bias_inject();
     std::vector<std::string> wave_semaphores;
     if (head) {
-        for (i64 j = 0; j < kNeoChannelsHeadMaxShares; ++j) {
+        for (i64 j = 0; j < cg::kHeadMaxShares; ++j) {
             wave_semaphores.push_back("wmc_w" + std::to_string(j));
         }
     } else {
@@ -329,6 +327,7 @@ ttnn::device_operation::ProgramArtifacts Conv2dCodegenNeoChannelsProgramFactory:
         }
         if (head) {
             defines["CONV2D_WMC_HEAD"] = "1";
+            defines["CONV2D_WMC_HEAD_MAX_SHARES"] = std::to_string(cg::kHeadMaxShares);
         } else if (plan.wmc_pipe()) {
             defines["CONV2D_WMC_PIPE"] = "1";
         }

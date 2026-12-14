@@ -64,6 +64,9 @@ inline constexpr i64 kWmcShareTilesTaps = 48;
 inline constexpr i64 kWmcShareMinTiles = 16;
 inline constexpr i64 kWmcBiasInjectMinTiles = 64;
 inline constexpr i64 kWmcMaxRects = 3;
+// The head-first wave: the most shares a group, one landing word each (the semaphores wmc_w<j>). The weight reader is
+// built with it (CONV2D_WMC_HEAD_MAX_SHARES) and checks it against the words it declares.
+inline constexpr i64 kHeadMaxShares = 9;
 inline constexpr i64 kWmcDramReaders = 6;
 inline constexpr i64 kMinWindowDepthBlocks = 1;
 inline constexpr i64 kWmcSelfMax = 1;
