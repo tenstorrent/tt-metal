@@ -1,0 +1,33 @@
+Request: take these stages as a speed target that costs no quality. They all run before the first forward and change no pixel. Ordered by the owner's agent (message id 5886) for FastH3 task 1893.
+
+What a job pays on inputs the worker has not seen (new prompt, new pictures, new voice), beside the warm row. Measured 12-14 on yyz2-d30u08 through the broker, ltx-rt bd5ff4ccf50e over build a29b7b89691c, 10 s 1344x768, 4 forwards dense, seeds 41-43, our own test prompts, pictures and voice files.
+
+Whole clip, fresh | warm | gap to 8.0 s (fresh, warm):
+- Flash text: 10.05 | 9.85 s | +2.05, +1.85
+- Flash first + last: 10.82 | 10.30 s | +2.82, +2.30
+- Flash first + last + voice (host load 8-10, not clean): 11.86 | 11.22 s | +3.86, +3.22
+@@L34@@
+
+Stages before forward 1, fresh | same job again | third run | where:
+- text encode: 0.20 (text), 0.39 (with two pictures), 0.45 (with a voice) | the same | 0.003-0.03 | device. The prompt copy is kept on run 2 and used from run 3.
+- picture read, decode, prep: 0.03 | 0.03 | 0.03 | host, never cached
+- picture (VAE) encode: 0.16 | 0 | 0 | device; kept from run 2
+- voice: 0.126 (encode 0.111 device + read 0.015 host) | 0.015 | 0.015
+- conditioning, packing, tables: 0.06-0.10 on a new row count, 0.04-0.05 on a seen one | host + device
+- other, unmarked: 0.10-0.13 on every clip, warm too
+- all: 0.42 / 0.76 / 0.99 fresh against 0.16 / 0.24 / 0.25 on the third run
+The forwards do not move with fresh input (8.20 against 8.21 s, 8.62 against 8.63 s).
+
+Cuts, named and not built here (seconds a clip):
+1. keep the prompt copy from run 1: 0.20 text, 0.37-0.43 with pictures, on the first repeat
+2. prompt encode beside the picture and voice encodes: up to 0.16-0.27 on fresh input (guess from stage sizes)
+3. keep the vision tower's rows per picture: 0.08 on a new prompt over seen pictures
+4. keep the read voice by file: 0.015 on every voice clip
+5. keep tables of the last few row counts: 0.03-0.06
+6. split and trim the unmarked 0.10-0.13 s: 0-0.10 on every clip (guess)
+7. warm each kind's path at worker load: the first first + last clip of a process took 14.10 s against 10.68 s for the next (3.4 s, once a kind)
+
+Not measured: a prompt that crosses a 2048-row rung, a picture of another size or format, a serving worker's own reload of the voice encoder.
+
+Table: /home/smarton/fasth3/private/best-timings/FRESH-INPUT.md (blx04). Rows: /home/smarton/fasth3/private/best-timings/fresh-input/j*-results.jsonl. Kit that prints fresh beside warm: tt-project/harness/templates/broker-box/fresh_rows.py and stage_marks.py (harness commit cf5b9c79). Broker jobs @@JOBS@@.
+[Authored by AI]
