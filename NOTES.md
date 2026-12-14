@@ -98,7 +98,7 @@ Next step, exactly:
 3. Then the tip cfce12888e58 the same way (stage its tree with rsync --link-dest; reuse the build only if
    `git diff --stat 33060df8d39f cfce12888e58 -- ttnn/cpp tt_metal` is empty).
 
-## State at 06:20 PST 12-14 (after the 8th compaction; run 7375 hands off `waiting` here)
+## State at 06:10 PST 12-14 (after the 8th compaction; run 7375 hands off `waiting` here)
 
 Done since 06:00 PST:
 - Job a2 (broker job 190, rc `0 461`), tree 33060df8d39f over build a29b7b89691c, yyz2-d30u08, timeout 60 s,
@@ -116,7 +116,7 @@ Done since 06:00 PST:
 - Tip tree staged on the box: /mnt/raid/smarton/fasth3-d30u08/t1891/tree-cfce12888e58 (cp -al of the 33060 tree
   + the 7 files the tip changes, all under models/tt_dit; `git diff --stat 33060df8d39f cfce12888e58 -- ttnn/cpp
   tt_metal` is empty, so build a29b7b89691c serves it).
-- Chain sent 06:18 PST, detached (`tt-project/t1891/chain1891.sh`; log and rc `t1891-chain.log/.rc` in run
+- Chain sent 06:08 PST (first job: broker job 196), detached (`tt-project/t1891/chain1891.sh`; log and rc `t1891-chain.log/.rc` in run
   folder 7375): one arm per broker job so each has the whole 570 s; it stops at the first job that does not end 0.
   a3 = 33060df8d39f off x60, a4 = 33060df8d39f on x200, a5 = tip cfce12888e58 off x60, a6 = tip on x200.
   Rows: /mnt/raid/smarton/fasth3-d30u08/t1891/out/<tag>/rows.jsonl, code in .../t1891/rc/<tag>.
