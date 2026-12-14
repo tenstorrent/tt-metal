@@ -19,3 +19,14 @@ State at 18:47 PST 12-13 (run 7137).
    clips seeds 44/42/43; proc 2 plain t2va v1t. Hashes to match: /home/smarton/fasth3/data/split-voice/out1803/lh2/results.jsonl.
 3. checks, slop, ponytail (opus), size check, land branch + `ttp push --detach`, `landed:` note.
 4. Note to sulphur as a REPLY: `ttp note --reply 4f8a602a28c8411f ...`; SENT, ROWS notes; obligation o891 receipt.
+
+## State 18:57 PST 12-13 (after step 3, rebased)
+- Code + CPU test committed: d539145b41c1 (was c37e97ea3688 before the rebase) on ltx-rt tip 3813ba32da5b.
+  Key `MINIMAX_H3_WARMUP_SPLIT_VOICE` = the served request keys, space-separated KEY=VALUE; public method
+  `pipeline.warm_split_voice()` (a host that sets its own bucket_ladder after the load calls it after that).
+- Tests after rebase: `scratch/pt.sh <test_lowres_steps, test_h3_audio_ccl_preparation, test_decode_order> -q` -> 218 passed.
+- Base-commit run for self_check: pipeline file of e0173af8d3b3 + new test ->
+  `ImportError: cannot import name 'WARMUP_SPLIT_VOICE_ENV'` (1 error), restored after.
+- Next: step 4 device job on yyz2-d30u08 before 20:45 PST (t1814 files under tt-project/t1814/, copies of 1803's
+  driver/job with warm_split_voice() timed before and after served_ladder; procs: card ref2va voice seeds 44/42/43
+  with no -w clip, plain t2va v1t). Then checks, ponytail, push, reply note to sulphur (--reply 4f8a602a28c8411f).
