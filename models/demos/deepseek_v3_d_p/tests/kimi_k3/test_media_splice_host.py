@@ -17,8 +17,10 @@ import pytest
 import torch
 
 from models.common.multimedia_store.reader import FetchRequest, Missing, StoreUnavailable
+from models.demos.common.prefill.media.fetch import fetch_media, image_rows, media_rows, report_failed
 from models.demos.common.prefill.media.plan import plan_media_splice
 from models.demos.common.prefill.media.stub_keys import stub_media_key
+from models.demos.common.prefill.media.stub_reader import StubEmbeddingReader
 from models.demos.common.prefill.prefill_chunk import MediaRef, PrefillChunk
 from models.demos.common.prefill.runners.runner_utils import SP_AXIS, TP_AXIS
 from models.demos.deepseek_v3_d_p.tests.kimi_k3.media_helpers import (
@@ -28,8 +30,7 @@ from models.demos.deepseek_v3_d_p.tests.kimi_k3.media_helpers import (
     chip_major_positions,
     forward_of_fullest_chunks,
 )
-from models.demos.deepseek_v3_d_p.tt.kimi_k3.media_splice import KimiMediaSplice, fetch_media, report_failed
-from models.demos.deepseek_v3_d_p.tt.kimi_k3.media_stub_reader import StubEmbeddingReader
+from models.demos.deepseek_v3_d_p.tt.kimi_k3.media_splice import KimiMediaSplice
 from models.experimental.kimi_k3_moonvit_v2.service import format as service_format
 
 PLACEHOLDER = PLACEHOLDER_TOKEN_ID
@@ -112,7 +113,9 @@ def test_video_manifest_serves_the_longest_video_of_the_smallest_blocks(expect_e
     assert len(raw) <= _page_bytes(env)
     assert decode_media_refs(raw, forward_chunks, max_refs) == refs
     hidden = 8
-    kept, rows_of, failed = fetch_media(StubEmbeddingReader(hidden), hidden, refs)
+    kept, rows_of, failed = fetch_media(
+        StubEmbeddingReader(service_format, hidden), refs, media_rows(service_format, hidden)
+    )
     assert kept == refs and failed == {}
     plan = plan_media_splice(refs, chunks, rows_of, sp=sp, chunk_local=chunk // sp, by_position=True)
     pads_in_forward = sum(
@@ -199,7 +202,9 @@ def test_media_manifest_holds_every_image_a_forward_can_carry(expect_error):
         raw = pack_forward_metadata(chunks, forward_chunks, refs, max_refs)
         assert decode_media_refs(raw, forward_chunks, max_refs) == refs
         hidden = 8
-        _, rows_of, failed = fetch_media(StubEmbeddingReader(hidden), hidden, refs)
+        _, rows_of, failed = fetch_media(
+            StubEmbeddingReader(service_format, hidden), refs, image_rows(service_format, hidden)
+        )
         assert failed == {}
         plan = plan_media_splice(refs, chunks, rows_of, sp=sp, chunk_local=chunk // sp, by_position=True)
         assert int(plan.is_img.sum()) == forward_chunks * sum(image_tokens)
@@ -296,7 +301,7 @@ def test_4x4_device_test_setup_crosses_the_chunk_boundary():
 
 def test_stub_reader_matches_the_encoder_layout(expect_error):
     hidden = 16
-    reader = StubEmbeddingReader(hidden)
+    reader = StubEmbeddingReader(service_format, hidden)
     key = stub_media_key(4, 1)
     buf = reader.fetch(key)
     assert service_format.Header.read(buf).kind == "image"
@@ -314,18 +319,18 @@ def test_stub_reader_matches_the_encoder_layout(expect_error):
     with expect_error(StoreUnavailable, "closed"):
         reader.fetch(key)
 
-    fresh = StubEmbeddingReader(hidden)
+    fresh = StubEmbeddingReader(service_format, hidden)
     bad = bytearray(16 + hidden * 2)
     struct.pack_into("<B15x", bad, 0, 255)
     foreign = SimpleNamespace(fetch_batch=lambda reqs: [memoryview(bad)])
     with expect_error(ValueError, "unknown media kind"):
-        fetch_media(foreign, hidden, [MediaRef(0, 0, 1, b"k" * 32)])
+        fetch_media(foreign, [MediaRef(0, 0, 1, b"k" * 32)], image_rows(service_format, hidden))
     # Every ref is checked against its value up front, not only the refs plan_media_splice asks for.
     with expect_error(ValueError, "stored value has 4 tokens"):
-        fetch_media(fresh, hidden, [MediaRef(0, 0, 4, key), MediaRef(1, 0, 8, key)])
+        fetch_media(fresh, [MediaRef(0, 0, 4, key), MediaRef(1, 0, 8, key)], image_rows(service_format, hidden))
     # Without a chunk failure sink, a key's error is raised.
     with expect_error(Missing, (b"k" * 32).hex()):
-        fetch_media(fresh, hidden, [MediaRef(0, 0, 1, b"k" * 32)])
+        fetch_media(fresh, [MediaRef(0, 0, 1, b"k" * 32)], image_rows(service_format, hidden))
     # The stub's fetch_batch fails only the request it can't serve.
     zero_tokens = stub_media_key(0, 2)
     got = fresh.fetch_batch([FetchRequest(key), FetchRequest(zero_tokens), FetchRequest(b"k" * 32)])
@@ -479,7 +484,7 @@ def test_adapter_falls_back_to_the_stub_reader_then_refuses(monkeypatch, expect_
     monkeypatch.delenv("PREFILL_MEDIA_STORE_MASTER", raising=False)
     monkeypatch.setenv("PREFILL_MEDIA_STUB_EMBEDDINGS", "1")
     reader = KimiK3Adapter._open_media_reader(SimpleNamespace(hidden_size=64), _reader_params())
-    assert isinstance(reader, StubEmbeddingReader) and reader.hidden == 64
+    assert isinstance(reader, StubEmbeddingReader) and reader.hidden == 64 and reader.media_format is service_format
     monkeypatch.delenv("PREFILL_MEDIA_STUB_EMBEDDINGS")
     with expect_error(ValueError, "PREFILL_MEDIA_STORE_MASTER"):
         KimiK3Adapter._open_media_reader(SimpleNamespace(hidden_size=64), _reader_params())
@@ -594,7 +599,7 @@ def test_the_encoder_stub_encode_decodes_to_its_bf16_rows():
     key = b"k" * 32
     reader = SimpleNamespace(fetch_batch=lambda reqs: [memoryview(bytes(slot))])
     ref = MediaRef(0, 0, item.n_tokens, key)
-    rows = fetch_media(reader, hidden, [ref])[1](ref)
+    rows = fetch_media(reader, [ref], image_rows(service_format, hidden))[1](ref)
     assert rows.dtype == np.uint16 and rows.shape == (item.n_tokens, hidden)
     header = 16  # format.py: one kind byte, padded to 16 so the rows stay aligned
     expected = np.frombuffer(bytes(slot), np.uint16, offset=header).reshape(item.n_tokens, hidden)
@@ -630,9 +635,9 @@ def _spliced_rows(plan, hidden: int) -> np.ndarray:
     return table[plan.lookup.numpy()[0]]
 
 
-def test_image_video_blocks_image_splice_in_prompt_order(monkeypatch, expect_error):
+def test_image_video_blocks_image_splice_in_prompt_order(expect_error):
     """Images and video blocks come back from one fetch and splice where their refs say, the block that crosses the
-    chunk boundary into both chunks. A value of the wrong size is refused before it is copied."""
+    chunk boundary into both chunks. A value of the wrong size is refused."""
     hidden = 8
     chunks, values, refs, expected = _image_video_blocks_image(hidden)
 
@@ -640,24 +645,22 @@ def test_image_video_blocks_image_splice_in_prompt_order(monkeypatch, expect_err
         assert [(r.media_key, r.offset, r.length) for r in requests] == [(key, 0, -1) for key in values]
         return list(values.values())
 
-    kept, rows_of, failed = fetch_media(SimpleNamespace(fetch_batch=fetch), hidden, refs)
+    kept, rows_of, failed = fetch_media(SimpleNamespace(fetch_batch=fetch), refs, media_rows(service_format, hidden))
     assert kept == refs and failed == {}
     plan = plan_media_splice(kept, chunks, rows_of, sp=1, chunk_local=32, by_position=True)
     np.testing.assert_array_equal(plan.is_img.numpy(), expected[:, 0] != 0)
     np.testing.assert_array_equal(_spliced_rows(plan, hidden), expected)
 
-    # Accidentally sending the old aggregate video value for one pad run must still fail before staging, and before
-    # the value is copied: a wrong video value can be far larger than the block the ref names.
+    # A value that holds two segments' rows for one pad run must still fail before staging.
     first, second = list(values.values())[1:3]
     aggregate = memoryview(bytes(first) + bytes(second[16:]))
-    monkeypatch.setattr(np, "copy", lambda *_: pytest.fail("a wrong-sized value was copied"))
     with expect_error(ValueError, "stored value has 12 tokens, the ref names 6"):
-        fetch_media(SimpleNamespace(fetch_batch=lambda _: [aggregate]), hidden, [refs[1]])
+        fetch_media(SimpleNamespace(fetch_batch=lambda _: [aggregate]), [refs[1]], media_rows(service_format, hidden))
 
 
-def test_a_missing_video_block_that_spans_two_chunks_fails_both(monkeypatch):
+def test_a_missing_video_block_that_spans_two_chunks_fails_both():
     """The video block that crosses the chunk boundary is Missing: both chunks that hold its pads fail, each once,
-    and nothing of theirs is spliced or copied. A third chunk, another request's, still gets its image's rows."""
+    and nothing of theirs is spliced. A third chunk, another request's, still gets its image's rows."""
     hidden = 8
     chunks, values, refs, _ = _image_video_blocks_image(hidden)
     spanning = refs[1].media_key
@@ -672,12 +675,11 @@ def test_a_missing_video_block_that_spans_two_chunks_fails_both(monkeypatch):
     def fetch(requests):
         return [Missing(r.media_key) if r.media_key == spanning else values[r.media_key] for r in requests]
 
-    copied = []
-    copy = np.copy
-    monkeypatch.setattr(np, "copy", lambda rows: copied.append(len(rows)) or copy(rows))
     sink, failures = Mock(), Counter()
-    kept, rows_of, failed = fetch_media(SimpleNamespace(fetch_batch=fetch), hidden, refs, sink, failures)
-    assert kept == [refs[-1]] and copied == [4]
+    kept, rows_of, failed = fetch_media(
+        SimpleNamespace(fetch_batch=fetch), refs, media_rows(service_format, hidden), sink, failures
+    )
+    assert kept == [refs[-1]]
     assert list(failed) == [0, 1] and all(isinstance(e, Missing) for e in failed.values())
     report_failed(chunks, failed, sink, failures)
     assert sink.chunk_failed.call_args_list == [call(0, 0, 32), call(0, 32, 64)]
@@ -887,7 +889,7 @@ def test_traced_runtime_stages_every_forward_and_hands_no_refs_on(monkeypatch, e
     runtime.model = SimpleNamespace(
         media_refs_hook=None, traced_media=Traced(), chunk_failure_sink=None, media_failures=Counter()
     )
-    runtime.media_embedding_reader = StubEmbeddingReader(8)
+    runtime.media_embedding_reader = StubEmbeddingReader(service_format, 8)
     runtime.config = SimpleNamespace(
         is_first_rank=True, use_trace=True, chunk_size=32, forward_chunks=2, num_users=2, max_seq_len=64
     )
@@ -1309,7 +1311,7 @@ def _unknown_kind(hidden=8):
 
 def _reader(bad):
     """The stub reader, with bad[key] (an error or a stored value) in place of those keys' values."""
-    stub = StubEmbeddingReader(8)
+    stub = StubEmbeddingReader(service_format, 8)
     return SimpleNamespace(
         fetch_batch=lambda reqs: [bad[r.media_key] if r.media_key in bad else stub.fetch_batch([r])[0] for r in reqs]
     )

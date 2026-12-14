@@ -40,6 +40,7 @@ from helpers.param_config import (
     runtime,
     unique_quasar_sfpu_formats,
 )
+from helpers.perf.blaze import compile_only
 from helpers.perf.core import create_test_or_perf_config
 from helpers.sfpu_dispatch_constants import (
     DROPOUT_PROBABILITY_MAX,
@@ -68,7 +69,6 @@ from helpers.stimuli_generator import (
     generate_stimuli,
 )
 from helpers.target_config import TestTargetConfig
-from helpers.test_config import BuildMode, TestConfig
 from helpers.test_variant_parameters import (
     APPROX_MODE,
     DATA_COPY_TYPE,
@@ -1768,17 +1768,6 @@ _QSR_EXTRA_MATHOPS = (
 )
 _BH_UNARY_OPS = sfpu_unary_ops()
 
-_TTSIM_DROPOUT_CFG_REASON = (
-    "Quasar ttsim does not implement the tensix_cfg_wr32 register 82 write used "
-    "by dropout_init; Dropout remains covered on silicon"
-)
-
-
-def _skip_ttsim_dropout(request, mathop):
-    if mathop == MathOperation.Dropout and request.config.getoption("--run-simulator"):
-        pytest.skip(_TTSIM_DROPOUT_CFG_REASON)
-
-
 # int32_to_int8 is SFP_STOCH_RND mode 13. ttsim reports that mode as unimplemented.
 # Float sources use the direct sign-magnitude convert and stay enabled.
 _TTSIM_INT32_TO_INT8_SOURCES = (DataFormat.Int16, DataFormat.UInt8, DataFormat.Int32)
@@ -2082,7 +2071,8 @@ def run_eltwise_unary_sfpu_quasar(
     """Shared unary SFPU runner for the functional and perf tests.
 
     *format_variant* overrides the resolved route, for routes the resolver never picks.
-    *compute_api_kernels* runs exp through ``calculate_exponential`` instead of the op type.
+    *compute_api_kernels* runs exp and square through ``calculate_exponential`` / ``calculate_square`` instead of
+    the op types; perf ids always do.
     *inverse_trig_edges* swaps the stimulus for prepare_inverse_trig_edge_inputs.
     *power_iterative_exponent* sets the exponent and swaps in the power_iterative stimulus and model;
     *power_iterative_runtime* has the kernel see it as a runtime value.
@@ -2273,7 +2263,12 @@ def run_eltwise_unary_sfpu_quasar(
                 if is_max_min and max_min_sign_magnitude
                 else []
             ),
-            *([SFPU_COMPUTE_API_KERNELS(True)] if compute_api_kernels else []),
+            # Perf ids time the kernels the compute API calls.
+            *(
+                [compile_only(SFPU_COMPUTE_API_KERNELS(True))]
+                if compute_api_kernels or is_perf
+                else []
+            ),
             *(
                 [
                     SFPU_POWER_ITERATIVE_EXPONENT(
@@ -2326,10 +2321,6 @@ def run_eltwise_unary_sfpu_quasar(
     format_variant.apply_formats(configuration.formats_config)
 
     if is_perf:
-        # PerfConfig.run writes no stimuli, so write them here as the Wormhole/Blackhole perf path
-        # does: the SFPU timing is data-dependent. A compile-only run has no device to write to.
-        if TestConfig.BUILD_MODE != BuildMode.PRODUCE:
-            configuration.variant_stimuli.write(TestConfig.TENSIX_LOCATION)
         configuration.run(perf_report)
         return
 
@@ -2642,34 +2633,24 @@ def test_eltwise_unary_sfpu_tail_iterations_quasar(
     )
 
 
-# exp_tile reaches the kernel through calculate_exponential, which takes the HW-implied Dest format. The
-# sweeps above run exp through the Dest op type (SfpuDestOp) with an explicit layout, so this keeps that entry covered.
-_EXP_COMPUTE_API_FORMATS = [
-    InputOutputFormat(DataFormat.Float16_b, DataFormat.Float16_b),
-    InputOutputFormat(DataFormat.Float32, DataFormat.Float32),
-]
-
-
-def _exp_compute_api_dest_acc(formats):
-    """A 16-bit Dest for Float16_b, a 32-bit Dest for Float32."""
-    if formats.output_format == DataFormat.Float32:
-        return [DestAccumulation.Yes]
-    return [DestAccumulation.No]
-
-
+# exp_tile and square_tile reach the kernels through calculate_exponential and calculate_square, which take the
+# HW-implied Dest format. The sweeps above run the op types with an explicit layout, so this keeps those entries covered.
+# Perf ids time these kernels, so the axes are the ones the perf sweep builds (test_perf_eltwise_unary_sfpu_quasar uses
+# the same three helpers): every (format, Dest mode, approximation mode) a perf id times has a golden-checked run here.
 @pytest.mark.quasar
 @parametrize(
-    mathop=[MathOperation.Exp],
-    formats=_EXP_COMPUTE_API_FORMATS,
-    dest_acc=_exp_compute_api_dest_acc,
+    mathop=[MathOperation.Exp, MathOperation.Square],
+    formats=_float_formats_for_mathop,
+    dest_acc=_dest_acc_for_mathop_formats,
+    approx_mode=_approx_modes_for_mathop,
 )
-def test_exp_compute_api_kernel_quasar(mathop, formats, dest_acc):
-    """exp through calculate_exponential, the kernel exp_tile calls, on a 16-bit and a 32-bit Dest."""
+def test_unary_compute_api_kernel_quasar(mathop, formats, dest_acc, approx_mode):
+    """exp and square through the kernels exp_tile and square_tile call, on every format and Dest mode the perf ids time."""
     run_eltwise_unary_sfpu_quasar(
         formats,
         dest_acc,
         mathop,
-        ApproximationMode.No,
+        approx_mode,
         [64, 64],
         compute_api_kernels=True,
     )
@@ -2741,7 +2722,6 @@ def test_eltwise_unary_sfpu_int32_quasar(
     input_dimensions=runtime(list(TENSOR_DIMS)),
 )
 def test_eltwise_unary_sfpu_qsr_extra_quasar(
-    request,
     mathop,
     formats,
     dest_acc,
@@ -2750,7 +2730,6 @@ def test_eltwise_unary_sfpu_qsr_extra_quasar(
     input_dimensions,
 ):
     """Quasar-only ops that are in OP_CONFIGS but not in BH sfpu_unary_ops()."""
-    _skip_ttsim_dropout(request, mathop)
     run_eltwise_unary_sfpu_quasar(
         formats,
         dest_acc,
@@ -4461,9 +4440,8 @@ def _check_row_pair_masks_vary(name, dropped):
         )
     ],
 )
-def test_dropout_reseed_quasar(request, dropout_variant):
+def test_dropout_reseed_quasar(dropout_variant):
     """Seeds A, A, B at p = 1/2: masks look random, the same seed repeats the mask, a different one changes it."""
-    _skip_ttsim_dropout(request, MathOperation.Dropout)
     _, variant = dropout_variant[0]
     formats = variant.formats
 

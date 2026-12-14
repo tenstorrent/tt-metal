@@ -372,8 +372,8 @@ class KimiK3Media:
         encoder trace, and a merge-and-project trace (merger and projector) per frame count t, 1 to `pos_emb_time`.
 
         mesh_device: the (1, 4) ring, opened by the service with `device_params`; it is not opened, closed or reset
-        here, and any other width along axis 1 raises ValueError. weights_path: the Kimi-K3 checkpoint folder; only
-        the shards that hold the vision tower and projector are read. options:
+        here, and any other width along axis 1, or 4 chips wired as a line, raises ValueError. weights_path: the
+        Kimi-K3 checkpoint folder; only the shards that hold the vision tower and projector are read. options:
         - `cache_dir` (optional): a folder that keeps the converted weights for the next load
           (`tt/module.py:load_cached`); valid only for this mesh shape.
         - `stub_embeddings` (optional, bool): encode writes seeded stand-in embeddings; mesh_device and weights_path
@@ -398,7 +398,12 @@ class KimiK3Media:
             raise ValueError("mesh_device is None: load runs the encoder on the ring that the service opened")
         import ttnn
         from models.experimental.kimi_k3_moonvit_v2.reference.checkpoint import load_vision_state_dict
-        from models.experimental.kimi_k3_moonvit_v2.tt.ccl import RING_NUM_LINKS, TT_CCL, ParallelFactor
+        from models.experimental.kimi_k3_moonvit_v2.tt.ccl import (
+            RING_NUM_LINKS,
+            TT_CCL,
+            ParallelFactor,
+            check_ring,
+        )
         from models.experimental.kimi_k3_moonvit_v2.tt.module import load_cached
         from models.experimental.kimi_k3_moonvit_v2.tt.trace import ModelTraces
         from models.experimental.kimi_k3_moonvit_v2.tt.vision_model import TT_MoonViT_Vision_Model
@@ -409,6 +414,7 @@ class KimiK3Media:
             model = self._model = TT_MoonViT_Vision_Model(
                 self.config, mesh_device=mesh_device, sequence_parallel=ParallelFactor(RING_SIZE, SP_AXIS), ccl=ccl
             )
+            check_ring(mesh_device, SP_AXIS)
             load_cached(model, options.get("cache_dir"), lambda: load_vision_state_dict(weights_path))
             # The inputs are written in place on every call, so traces captured on this image replay any other grid.
             # Allocated here, before any capture (`ModelTraces`). merge_and_project untilizes on the chips, inside its
