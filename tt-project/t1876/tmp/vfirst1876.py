@@ -1,5 +1,5 @@
 import torch, json, sys
-d='/home/smarton/fasth3/data/lightx2v-block-read/dev/dev-f1-ptext/'
+d=sys.argv[1].rstrip('/')+'/'
 def ld(p): return torch.load(p, map_location='cpu', weights_only=False)
 v=ld(d+'v.pt'); va=ld(d+'va.pt')
 def T(x):
@@ -38,5 +38,5 @@ out['authors_frame_f_vs_f+1_rel_pct']=[round(100*rel(tv[(f+1)*1008:(f+2)*1008],t
 # per-frame norm ratio and pcc
 out['norm_ratio_by_frame']=[round(float(v[i*1008:(i+1)*1008].norm()/tv[i*1008:(i+1)*1008].norm()),3) for i in range(32)]
 out['pcc_by_frame']=[round(pcc(v[i*1008:(i+1)*1008],tv[i*1008:(i+1)*1008]),4) for i in range(32)]
-json.dump(out,open('/home/smarton/fasth3/data/lightx2v-block-read/velocity-first.json','w'),indent=1)
+json.dump(out,open(sys.argv[2],'w'),indent=1)
 for k,x in out.items(): print(k, json.dumps(x)[:900])

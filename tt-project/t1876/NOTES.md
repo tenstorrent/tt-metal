@@ -116,3 +116,18 @@ Next steps:
 3. Wait (hand off `waiting`) for the authors' fp32 block 29 (rule's blocks 0..29), then the full compare, RULE.txt,
    tables + RESULT.md, `ROWS lightx2v block read:` lines, the reply to ltx-rt-mac (`ttp note --reply e507442db34a726d`),
    obligation o928 receipt, result.json.
+
+## State at 04:27 PST (run 7342)
+
+- Fed arm's velocity (job 161): ours vs the authors' fp32 video 40.02 %, audio 11.39 % (same noise arm: 40.16 % /
+  11.56 %): feeding the authors' block 0 inputs changes nothing at the velocity. File: blx04
+  `/home/smarton/fasth3/data/lightx2v-block-read/velocity-fed.json` (tmp/vfirst1876.py DEVFOLDER OUT.json, fasth3-cpu).
+- rule1876.py TABLE.json applies RULE.txt to a cmpsub1876.py table. "Same as Flash" is final as soon as block 0 (fed
+  arm) has ratio > 2.0 and 16 of the blocks 0..29 have ratio >= 2.0 (more than half of 30), so it does not need block 29.
+- Detached from run 7342 (they survive the hand-off; logs and rc in tt-project/state/runs/7342/):
+  - `early` (early1876.sh): waits for hop-ptext.rc and fedchain.rc (device rows on yyz2-d26u08), then
+    final1876.sh T-blocks-early: tables on blx04 `tables/T-blocks-early.{md,json,rule.json}`.
+  - `final50` (final1876.sh T-blocks-all detach/blk-fp32.rc): waits for the authors' fp32 run to end (about 06:06 PST),
+    then `tables/T-blocks-all.{md,json,rule.json}`.
+- Next: read T-blocks-early.rule.json; if the verdict is final: RESULT.md, `ROWS lightx2v block read:` lines, the reply
+  to ltx-rt-mac, obligation o928 receipt. Then wait (light) for final50.rc, add the 50-block rows to RESULT.md.
