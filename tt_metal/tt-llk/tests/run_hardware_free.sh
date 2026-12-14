@@ -49,8 +49,10 @@ pytest "${COMMON[@]}" "${XDIST[@]}" \
     || pytest_exit=$?
 
 export CHIP_ARCH=quasar
-# By file, not by directory: the harness directory has a module that cannot be collected under quasar.
-pytest "${COMMON[@]}" ../hardware_free/harness/test_fused_perf_counters.py \
+# The harness directory plus -k, not the file, for the junit classname; test_run_elf_files.py does not collect under quasar.
+pytest "${COMMON[@]}" ../hardware_free/harness \
+    --ignore=../hardware_free/harness/test_run_elf_files.py \
+    -k test_fused_perf_counters \
     --junitxml=pytest-report-hardware-free-quasar.xml \
     || pytest_exit=$?
 
