@@ -115,7 +115,9 @@ class RealM4Weights:
         from .m4ref.keymap_dequant import CheckpointReader
 
         self.cfg, self.path = cfg, Path(path)
-        self.reader = CheckpointReader(self.path)
+        # M4_CKPT_ALLOW_PARTIAL=1 reads a checkpoint still being written (_INCOMPLETE present): only the layers whose
+        # shards exist load; reading any other layer raises from the reader.
+        self.reader = CheckpointReader(self.path, allow_partial=os.environ.get("M4_CKPT_ALLOW_PARTIAL") == "1")
 
     def _l(self, layer: int, name: str) -> torch.Tensor:
         return self.reader.layer(layer, name)

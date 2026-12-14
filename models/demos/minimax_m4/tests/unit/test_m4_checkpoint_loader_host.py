@@ -136,3 +136,17 @@ def test_device_inputs_match_decode_fold(tiny, layer):
     assert set(got) == set(want)
     for k in want:
         _eq(got[k].contiguous(), want[k].contiguous(), f"L{layer} {k}")
+
+
+def test_partial_checkpoint_gate(tiny, monkeypatch, expect_error):
+    cfg, _, w = tiny
+    (w.path / "_INCOMPLETE").touch()
+    try:
+        monkeypatch.delenv("M4_CKPT_ALLOW_PARTIAL", raising=False)
+        with expect_error(ValueError, "_INCOMPLETE"):
+            RealM4Weights(cfg, w.path)
+        monkeypatch.setenv("M4_CKPT_ALLOW_PARTIAL", "1")
+        part = RealM4Weights(cfg, w.path)
+        _eq(part.attention(LAYERS[0])["q"], w.attention(LAYERS[0])["q"], "partial read")
+    finally:
+        (w.path / "_INCOMPLETE").unlink()
