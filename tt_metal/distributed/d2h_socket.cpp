@@ -27,7 +27,7 @@
 #include <tt-metalium/utils/math.hpp>
 #include <internal/mesh_device.hpp>
 #include <tt-logger/tt-logger.hpp>
-#include "impl/dispatch/system_memory_manager.hpp"
+#include "impl/dispatch/host_cq.hpp"
 #include "impl/threading/thread_pool.hpp"
 #include <tt-umd/io_window/io_window.hpp>
 #include <algorithm>
@@ -155,14 +155,14 @@ D2HSocket::PinnedBufferInfo D2HSocket::init_host_buffer_hugepage(const std::shar
 
     auto* device = internal::get_device(*mesh_device, sender_core_.device_coord);
     auto device_id = device->id();
-    auto& sysmem_mgr = device->sysmem_manager();
+    AuxRegionAllocator& aux_region_allocator = cq_backing(*device).aux_region_allocator();
     TT_FATAL(
-        sysmem_mgr.aux_region_allocator().has_d2h_fallback_reserve(),
+        aux_region_allocator.has_d2h_fallback_reserve(),
         "D2H socket on device {} needs the hugepage fallback (no 64-bit PCIe addressing and no IOMMU), but the "
         "device's command queues have no fallback reserve; DRAM-backed command queues don't provide one.",
         device_id);
 
-    auto [data_host_ptr, data_dev_addr] = sysmem_mgr.aux_region_allocator().allocate(fifo_size_);
+    auto [data_host_ptr, data_dev_addr] = aux_region_allocator.allocate(fifo_size_);
     hugepage_data_host_ptr_ = static_cast<uint32_t*>(data_host_ptr);
     std::memset(hugepage_data_host_ptr_, 0, fifo_size_);
 
@@ -392,8 +392,7 @@ void D2HSocket::init_common(const std::shared_ptr<MeshDevice>& mesh_device) {
         data_info = init_host_buffer_hugepage(mesh_device);
 
         auto* device = internal::get_device(*mesh_device, sender_core_.device_coord);
-        auto& sysmem_mgr = device->sysmem_manager();
-        auto [bs_host_ptr, bs_dev_addr] = sysmem_mgr.aux_region_allocator().allocate(sizeof(uint32_t));
+        auto [bs_host_ptr, bs_dev_addr] = cq_backing(*device).aux_region_allocator().allocate(sizeof(uint32_t));
         hugepage_bytes_sent_host_ptr_ = static_cast<volatile uint32_t*>(bs_host_ptr);
         *const_cast<uint32_t*>(hugepage_bytes_sent_host_ptr_) = 0;
 
@@ -616,9 +615,9 @@ void D2HSocket::set_page_size(uint32_t page_size) {
         uint32_t bytes_adjustment = fifo_size_ - next_fifo_rd_ptr;
         uint32_t bytes_recv = bytes_sent_ - bytes_acked_;
 
-        tt::tt_metal::internal::L1EccHaltWatch ecc_watch(mesh_device_);
+        tt::tt_metal::internal::DeviceErrorWatch error_watch(mesh_device_);
         while (bytes_recv < bytes_adjustment) {
-            ecc_watch.poll();
+            error_watch.poll();
             // On mock, synthesize the wrap padding that bytes_acked_ consumes below.
             if (mock_flow_control_enabled_) {
                 simulate_device_sent(bytes_adjustment);
@@ -660,9 +659,9 @@ void D2HSocket::wait_for_bytes(uint32_t num_bytes) {
         num_bytes += fifo_size_ - fifo_curr_size_;
     }
     uint32_t bytes_recv = bytes_sent_ - bytes_acked_;
-    tt::tt_metal::internal::L1EccHaltWatch ecc_watch(mesh_device_);
+    tt::tt_metal::internal::DeviceErrorWatch error_watch(mesh_device_);
     while (bytes_recv < num_bytes) {
-        ecc_watch.poll();
+        error_watch.poll();
         // On mock, synthesize exactly the wrap-adjusted bytes this read needs.
         if (mock_flow_control_enabled_) {
             simulate_device_sent(num_bytes);
@@ -774,9 +773,9 @@ void D2HSocket::barrier(std::optional<uint32_t> timeout_ms) {
     refresh_connector_read_state();
     volatile uint32_t bytes_sent_value = read_bytes_sent();
     auto start_time = std::chrono::high_resolution_clock::now();
-    tt::tt_metal::internal::L1EccHaltWatch ecc_watch(mesh_device_);
+    tt::tt_metal::internal::DeviceErrorWatch error_watch(mesh_device_);
     while (bytes_acked_ - bytes_sent_value != 0) {
-        ecc_watch.poll();
+        error_watch.poll();
         refresh_connector_read_state();
         bytes_sent_value = read_bytes_sent();
         if (timeout_ms.has_value()) {
@@ -784,7 +783,7 @@ void D2HSocket::barrier(std::optional<uint32_t> timeout_ms) {
                                   std::chrono::high_resolution_clock::now() - start_time)
                                   .count();
             if (elapsed_ms > timeout_ms.value()) {
-                ecc_watch.check_now();
+                error_watch.check_now();
                 TT_THROW(
                     "Timeout waiting for host to acknowledge data over D2H socket. Bytes sent: {}, Bytes "
                     "acknowledged: {}. Barrier was potentially issued on host before all required reads were "

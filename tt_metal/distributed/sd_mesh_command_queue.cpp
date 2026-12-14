@@ -149,7 +149,9 @@ bool SDMeshCommandQueue::write_shard_to_device(
     const std::optional<BufferRegion>& region,
     ttsl::Span<const SubDeviceId> sub_device_ids,
     std::shared_ptr<experimental::PinnedMemory> pinned_memory,
-    const tt::tt_metal::CoreRangeSet* logical_core_filter) {
+    const tt::tt_metal::CoreRangeSet* logical_core_filter,
+    uint64_t host_page_stride) {
+    TT_FATAL(host_page_stride == 0, "A host page stride needs fast dispatch");
     if (!mesh_device_->impl().is_local(device_coord)) {
         return false;
     }

@@ -10,6 +10,7 @@
 #include "api/compute/reconfig_data_format.h"
 #include "api/compute/pack.h"
 #include "api/dataflow/dataflow_buffer.h"
+#include "experimental/kernel_args.h"
 
 #include "topk_common_funcs.hpp"
 
@@ -93,30 +94,35 @@
 
 void kernel_main() {
     // Compile time args
-    constexpr std::uint32_t input_dfb_index = get_compile_time_arg_val(0);
-    constexpr std::uint32_t index_dfb_index = get_compile_time_arg_val(1);
-    constexpr std::uint32_t input_transposed_dfb_index = get_compile_time_arg_val(2);
-    constexpr std::uint32_t index_transposed_dfb_index = get_compile_time_arg_val(3);
-    constexpr std::uint32_t values_dfb_index = get_compile_time_arg_val(4);
-    constexpr std::uint32_t output_ind_dfb_index = get_compile_time_arg_val(5);
-    constexpr std::uint32_t Ht = get_compile_time_arg_val(6);
-    constexpr std::uint32_t Wt = get_compile_time_arg_val(7);
-    constexpr std::uint32_t K = get_compile_time_arg_val(8);
-    constexpr std::uint32_t Kt = get_compile_time_arg_val(9);
-    constexpr std::uint32_t logk = get_compile_time_arg_val(10);
-    constexpr std::uint32_t logWt = get_compile_time_arg_val(11);
-    constexpr std::uint32_t largest = get_compile_time_arg_val(12);
-    constexpr std::uint32_t sorted = get_compile_time_arg_val(13);
-    constexpr bool stable_sort = get_compile_time_arg_val(14) == 1;  // Ties keep the lowest index
+    constexpr std::uint32_t Ht = get_arg(args::Ht);
+    constexpr std::uint32_t Wt = get_arg(args::Wt);
+    constexpr std::uint32_t K = get_arg(args::K);
+    constexpr std::uint32_t Kt = get_arg(args::Kt);
+    constexpr std::uint32_t logk = get_arg(args::logk);
+    constexpr std::uint32_t logWt = get_arg(args::logWt);
+    constexpr std::uint32_t largest = get_arg(args::largest);
+    constexpr std::uint32_t sorted = get_arg(args::sorted);
+    constexpr bool stable_sort = get_arg(args::stable_sort) == 1;  // Ties keep the lowest index
 
     // Fused-key stable mode: sort packed [bf16|u16] keys with the unstable network instead of
     // running the comparator-stable network on separate value/index tiles.
-    constexpr bool fused_keys = get_compile_time_arg_val(15) == 1;
+    constexpr bool fused_keys = get_arg(args::fused_keys) == 1;
     // The packed key IS the stable tie-break; the network itself runs unstable in fused mode.
     constexpr bool network_stable = stable_sort && !fused_keys;
 
+    constexpr std::uint32_t input_dfb_index = dfb::input;
+    constexpr std::uint32_t index_dfb_index = dfb::index;
+    constexpr std::uint32_t input_transposed_dfb_index = dfb::input_transposed;
+    constexpr std::uint32_t values_dfb_index = dfb::values;
+    // Fused-key mode binds no index workspace or index output DFB here (the indices ride inside the
+    // packed value tiles); the value DFBs stand in for the ids it never touches.
+    constexpr std::uint32_t index_transposed_dfb_index =
+        fused_keys ? input_transposed_dfb_index : std::uint32_t{*dfb::get_token_if_present<"index_transposed">()};
+    constexpr std::uint32_t output_ind_dfb_index =
+        fused_keys ? values_dfb_index : std::uint32_t{*dfb::get_token_if_present<"output_ind">()};
+
     // Runtime args
-    const auto direction_init = get_arg_val<std::uint32_t>(0);
+    const auto direction_init = get_arg(args::direction_init);
 
     // Constants
     // Dest indices for where to unpack the tiles for the llk
@@ -134,6 +140,8 @@ void kernel_main() {
     ckernel::topk_tile_init<fused_keys>();
     constexpr auto tie_order = ckernel::topk_tie_order_from_global_direction(largest != 0);
 
+    DataflowBuffer input_dfb(input_dfb_index);
+    DataflowBuffer index_dfb(index_dfb_index);
     DataflowBuffer input_transposed_dfb(input_transposed_dfb_index);
     DataflowBuffer index_transposed_dfb(index_transposed_dfb_index);
     DataflowBuffer values_dfb(values_dfb_index);
@@ -148,14 +156,14 @@ void kernel_main() {
 
         // Initial bitonic sort on local width chunk
         process_and_sort_tiles<network_stable, fused_keys, largest != 0, tie_order>(
-            input_dfb_index,             // Input values buffer (double-buffered)
-            index_dfb_index,             // Input indices buffer (double-buffered)
-            input_transposed_dfb_index,  // Transposed values staging buffer
-            index_transposed_dfb_index,  // Transposed indices staging buffer
-            Wt,                          // Width tiles for this local chunk
-            switch_dir,                  // Whether to alternate sort direction
-            ascending,                   // Current sort direction
-            end_phase);                  // Ending phase for local sort
+            input_dfb,             // Input values buffer (double-buffered)
+            index_dfb,             // Input indices buffer (double-buffered)
+            input_transposed_dfb,  // Transposed values staging buffer
+            index_transposed_dfb,  // Transposed indices staging buffer
+            Wt,                    // Width tiles for this local chunk
+            switch_dir,            // Whether to alternate sort direction
+            ascending,             // Current sort direction
+            end_phase);            // Ending phase for local sort
 
         std::uint32_t num_k_sequences = (Wt * 32) / K;  // Number of K-element sequences in chunk
 
@@ -167,22 +175,22 @@ void kernel_main() {
         // Final iteration produces locally sorted TopK results for this width chunk.
         for (std::uint32_t m_iter = 0; m_iter < logWt; ++m_iter) {
             process_iteration<network_stable, fused_keys, tie_order>(
-                m_iter,                      // Current merge iteration (0 to logWt-1)
-                K,                           // TopK value (number of elements to find)
-                Wt,                          // Width tiles in local chunk
-                num_k_sequences,             // Number of K-element sequences (updated each iter)
-                tiles_per_seq,               // Tiles per sequence (ceil(K/32))
-                input_transposed_dfb_index,  // Values buffer for in-place operations
-                index_transposed_dfb_index,  // Indices buffer for in-place operations
-                input_dest_start,            // Destination register 0 (first tile)
-                input_dest_end,              // Destination register 1 (second tile)
-                index_dest_start,            // Destination register 2 (first indices)
-                index_dest_end,              // Destination register 3 (second indices)
-                direction_init == 0,         // Base sort direction
-                switch_dir,                  // Whether to switch direction per iteration
-                logk,                        // log2(K) for bitonic network depth
-                seq_per_2tiles,              // Sequences that fit in 2 tiles
-                largest != 0);               // Find largest (true) or smallest (false)
+                m_iter,                // Current merge iteration (0 to logWt-1)
+                K,                     // TopK value (number of elements to find)
+                Wt,                    // Width tiles in local chunk
+                num_k_sequences,       // Number of K-element sequences (updated each iter)
+                tiles_per_seq,         // Tiles per sequence (ceil(K/32))
+                input_transposed_dfb,  // Values buffer for in-place operations
+                index_transposed_dfb,  // Indices buffer for in-place operations
+                input_dest_start,      // Destination register 0 (first tile)
+                input_dest_end,        // Destination register 1 (second tile)
+                index_dest_start,      // Destination register 2 (first indices)
+                index_dest_end,        // Destination register 3 (second indices)
+                direction_init == 0,   // Base sort direction
+                switch_dir,            // Whether to switch direction per iteration
+                logk,                  // log2(K) for bitonic network depth
+                seq_per_2tiles,        // Sequences that fit in 2 tiles
+                largest != 0);         // Find largest (true) or smallest (false)
         }  // m_iter loop
 
         // Extract and prepare local TopK results for transmission

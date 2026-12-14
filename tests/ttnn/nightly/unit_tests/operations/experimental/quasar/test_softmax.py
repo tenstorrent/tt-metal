@@ -108,6 +108,57 @@ def test_quasar_softmax_unaligned_mx_input(device, width):
     _assert_rows_sum_to_one(out, 0.1)
 
 
+def _compute_config(device, approx=False, fp32_dest_acc_en=True):
+    return ttnn.init_device_compute_kernel_config(
+        device.arch(),
+        math_fidelity=ttnn.MathFidelity.HiFi4,
+        math_approx_mode=approx,
+        fp32_dest_acc_en=fp32_dest_acc_en,
+        packer_l1_acc=False,
+    )
+
+
+def _max_error_fp32(device, x, numeric_stable=True, compute_kernel_config=None, **kwargs):
+    tx = ttnn.from_torch(x, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=device)
+    out = ttnn.experimental.quasar.softmax(
+        tx, dim=-1, numeric_stable=numeric_stable, compute_kernel_config=compute_kernel_config, **kwargs
+    )
+    return (ttnn.to_torch(out).double() - torch.softmax(x.double(), dim=-1)).abs().max().item()
+
+
+# FP32 input runs on the SFPU in an FP32 Dest, so softmax(x + shift) keeps FP32 accuracy for any shift; through the
+# FPU's TF32 source registers the error grows with the shift (about 4e-2 at 4096).
+@pytest.mark.parametrize(
+    "shape",
+    [
+        (1, 1, 32, 64),  # Wt=2: one block of 2
+        (1, 1, 32, 160),  # Wt=5: five blocks of 1, row sum carried across them
+        (1, 1, 64, 1024),  # Wt=32: sixteen blocks of 2, two rows
+    ],
+)
+@pytest.mark.parametrize("numeric_stable, shift", [(True, 4096.0), (False, 0.0)])
+@pytest.mark.parametrize("fast_and_approximate_mode", [False, True])
+def test_quasar_softmax_fp32(device, shape, numeric_stable, shift, fast_and_approximate_mode):
+    if device.arch() != ttnn.device.Arch.QUASAR:
+        pytest.skip(QUASAR_ONLY)
+    torch.manual_seed(0)
+    err = _max_error_fp32(
+        device, torch.randn(shape) + shift, numeric_stable, fast_and_approximate_mode=fast_and_approximate_mode
+    )
+    # The fast mode keeps x - max exact but sums and normalizes through TF32: two truncations of an output up to 1,
+    # a floor that does not grow with the shift.
+    assert err < (2e-3 if fast_and_approximate_mode else 1e-6)
+
+
+# Approximate exp sets the error floor; the shift does not raise it.
+def test_quasar_softmax_fp32_approx(device):
+    if device.arch() != ttnn.device.Arch.QUASAR:
+        pytest.skip(QUASAR_ONLY)
+    torch.manual_seed(0)
+    x = torch.randn((1, 1, 64, 1024)) + 4096.0
+    assert _max_error_fp32(device, x, compute_kernel_config=_compute_config(device, approx=True)) < 5e-3
+
+
 # Second round per core: with the default 4 NEOs, five tile rows per core leave the second round partially
 # occupied (3 of 4 NEOs recompute NEO 0's row), which exercises the lock-step duplicate path and the reuse
 # of the per-NEO stat rings / scaler tile across rounds.
@@ -140,6 +191,14 @@ def test_quasar_softmax_unaligned_program_cache(device):
         _run_softmax(device, (1, 1, 32, w), numeric_stable=True)
 
 
+def test_quasar_softmax_fp32_multiple_rounds(device):
+    if device.arch() != ttnn.device.Arch.QUASAR:
+        pytest.skip(QUASAR_ONLY)
+    torch.manual_seed(0)
+    grid = device.compute_with_storage_grid_size()
+    assert _max_error_fp32(device, torch.randn((1, 1, 32 * 5 * grid.x * grid.y, 96)) + 4096.0) < 1e-6
+
+
 def test_quasar_softmax_program_cache_reuse(device):
     if device.arch() != ttnn.device.Arch.QUASAR:
         pytest.skip(QUASAR_ONLY)
@@ -163,9 +222,21 @@ def test_quasar_softmax_rejects_non_last_dim(device, expect_error):
         ttnn.experimental.quasar.softmax(x, dim=2)
 
 
-def test_quasar_softmax_rejects_fp32_input(device, expect_error):
+@pytest.mark.parametrize("fast_and_approximate_mode", [False, True])
+def test_quasar_softmax_rejects_fp32_input_without_fp32_dest(device, expect_error, fast_and_approximate_mode):
     x = ttnn.from_torch(torch.randn((1, 1, 32, 64), dtype=torch.float32), layout=ttnn.TILE_LAYOUT, device=device)
-    with expect_error(RuntimeError, "input must be BFLOAT16"):
+    with expect_error(RuntimeError, "FLOAT32 input requires fp32_dest_acc_en"):
+        ttnn.experimental.quasar.softmax(
+            x,
+            dim=-1,
+            compute_kernel_config=_compute_config(device, fp32_dest_acc_en=False),
+            fast_and_approximate_mode=fast_and_approximate_mode,
+        )
+
+
+def test_quasar_softmax_rejects_unaligned_fp32_input(device, expect_error):
+    x = ttnn.from_torch(torch.randn((1, 1, 32, 100), dtype=torch.float32), layout=ttnn.TILE_LAYOUT, device=device)
+    with expect_error(RuntimeError, "FLOAT32 input requires the last dimension"):
         ttnn.experimental.quasar.softmax(x, dim=-1)
 
 

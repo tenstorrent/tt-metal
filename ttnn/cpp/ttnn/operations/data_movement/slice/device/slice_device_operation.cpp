@@ -217,9 +217,7 @@ void SliceDeviceOperation::validate_on_program_cache_miss(
             if (!nd.has_value() || nd->shard_shape.rank() != 1) {
                 return;
             }
-            const uint32_t alignment = mc.buffer_type() == tt::tt_metal::BufferType::DRAM
-                                           ? props.dram_alignment()
-                                           : props.node_local_mem_alignment();
+            const uint32_t alignment = props.alignment(mc.buffer_type());
             const uint32_t shard_bytes = nd->shard_shape[0] * element_size;
             if (shard_bytes % alignment == 0) {
                 return;
@@ -526,6 +524,18 @@ ttsl::hash::hash_t SliceDeviceOperation::compute_program_hash(
         output_spec.layout(),
         output_spec.data_type(),
         output_spec.memory_config());
+
+    // On Quasar the tile program can batch or not depending on the L1 that is free when it is built, so two
+    // calls with the same specs can need different programs. The tile count is taken from the tensor the
+    // program will write, as the factory takes it.
+    const auto& destination_padded_shape = tensor_args.preallocated_output.has_value()
+                                               ? tensor_args.preallocated_output->padded_shape()
+                                               : output_spec.padded_shape();
+    const bool tile_program_batches =
+        std::holds_alternative<SliceTileProgramFactory>(factory) &&
+        SliceTileProgramFactory::batches_tiles(
+            operation_attributes, input, destination_padded_shape.volume() / tt::constants::TILE_HW);
+    hash = ttsl::hash::hash_objects(hash, tile_program_batches);
 
     // compute_output_specs derives the spec above from operation_attributes.output_mem_config, but
     // create_output_tensors hands the program the caller's tensor verbatim when one is supplied, and

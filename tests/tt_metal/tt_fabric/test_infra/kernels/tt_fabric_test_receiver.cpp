@@ -97,7 +97,12 @@ void kernel_main() {
     bool failed = false;
     uint64_t total_packets_received = 0;
 
-    constexpr uint32_t PROGRESS_UPDATE_INTERVAL = 1000;
+    // How many packets pass between updates of the counts in the result buffer. The host sets it to 1 for a core
+    // whose counts it paces traffic on.
+#ifndef FABRIC_TEST_RECEIVER_PROGRESS_INTERVAL
+#define FABRIC_TEST_RECEIVER_PROGRESS_INTERVAL 1000
+#endif
+    constexpr uint32_t PROGRESS_UPDATE_INTERVAL = FABRIC_TEST_RECEIVER_PROGRESS_INTERVAL;
 
     PERF_BD_SET_SINCE(0, perf_t0);  // R_SETUP
     [[maybe_unused]] const uint64_t loop_t0 = PERF_BD_NOW64();

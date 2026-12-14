@@ -862,3 +862,62 @@ def test_double_iterations():
     assert env == {"TT_DET_SWEEP_ITERS": "20", "MATMUL_ITERS": "4"}
     assert used == {"--didt-workload-iterations": 14, "TT_DET_SWEEP_ITERS": 20, "MATMUL_ITERS": 4}
     assert double_iterations(["--timeout=0"], {}) == (["--timeout=0"], {}, {})
+
+
+MLA_LINE = (
+    "✓ Chunked prefill determinism: {} eager runs, 10 replays and traced vs eager identical for every forward "
+    "(1 iter(s) x 1 user(s))\n"
+)
+
+
+def _run_mla(tmp_path, outcome):
+    run_dir = tmp_path / "r"
+    run_dir.mkdir()
+    shell = FakeShell(run_dir, outcomes={"nd/mla-soak": outcome})
+    rc = run(
+        load(Path(__file__).parents[1] / "runner_configs" / "weekly.json"),
+        run_dir,
+        CHIPS,
+        {"nd:mla-soak"},
+        set(),
+        False,
+        shell=shell,
+    )
+    (s,) = [s for s in json.loads((run_dir / "status.json").read_text())["steps"] if s["key"] == "nd:mla-soak"]
+    return rc, s, shell
+
+
+def test_mla_soak_passes_on_its_line(tmp_path):
+    rc, s, shell = _run_mla(tmp_path, (MLA_LINE.format(2500) + "=== 1 passed in 9.00s ===\n", 0))
+    assert rc == 0 and s["status"] == "PASS"
+    (cmd,) = [c["cmd"] for c in shell.calls if "test_mla.py" in c["cmd"] and "--collect-only" not in c["cmd"]]
+    assert "--mla-determinism-reps=2500" in cmd
+
+
+@pytest.mark.parametrize(
+    "text, why",
+    [
+        ("=== 1 passed in 9.00s ===\n", "(no determinism line)"),
+        (MLA_LINE.format(10) + "=== 1 passed in 9.00s ===\n", "(the line says 10)"),
+    ],
+)
+def test_mla_soak_pass_without_the_runs_fails(tmp_path, text, why):
+    rc, s, _ = _run_mla(tmp_path, (text, 0))
+    assert rc == 1 and s["status"] == "FAIL" and s["reason"] == f"passed without the 2500-run determinism line {why}"
+
+
+def test_mla_soak_failure_lists_the_chips(tmp_path):
+    line = "user 0 iter 0: eager runs differ on chips [3, 17] (device ids [11, 25])"
+    log = (
+        "E           Failed: Chunked prefill is not deterministic:\n"
+        f"E           {line}\n"
+        "FAILED models/x.py::t[p] - Failed: Chunked prefill is not deterministic:\n"
+        "=== 1 failed in 9.00s ===\n"
+    )
+    rc, s, _ = _run_mla(tmp_path, (log, 1))
+    assert rc == 1 and s["status"] == "FAIL"
+    assert [(d["dev"], d["bdf"], d["differs"]) for d in s["devices"]] == [
+        (11, CHIPS[11].bdf, ["eager runs"]),
+        (25, CHIPS[25].bdf, ["eager runs"]),
+    ]
+    assert s["details"][0].startswith("device 11 bdf=") and s["details"][0].endswith("eager runs differ")
