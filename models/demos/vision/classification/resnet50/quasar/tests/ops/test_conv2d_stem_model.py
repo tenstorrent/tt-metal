@@ -57,13 +57,20 @@ from tt_py_test_utils_common.utils_for_testing import assert_with_pcc
                 reason="ttsim doesn't model the Quasar address generator used by the sharded transpose",
             ),
         ),
+        # On the 32-core ttsim grid batch 16 fits L1 and reaches the same sharded transpose, so skip it there too.
         pytest.param(
             16,
-            marks=pytest.mark.xfail(
-                condition=is_quasar(),
-                reason="Expected: Wormhole repro case; the batch-16 input doesn't fit L1 on the 2-core Quasar grid",
-                strict=False,
-            ),
+            marks=[
+                pytest.mark.skipif(
+                    is_ttsim() and is_quasar(),
+                    reason="ttsim doesn't model the Quasar address generator used by the sharded transpose",
+                ),
+                pytest.mark.xfail(
+                    condition=is_quasar(),
+                    reason="Expected: Wormhole repro case; the batch-16 input doesn't fit L1 on the 2-core Quasar grid",
+                    strict=False,
+                ),
+            ],
         ),
     ],
 )

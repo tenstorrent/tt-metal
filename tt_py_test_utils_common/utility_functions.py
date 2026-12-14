@@ -852,7 +852,8 @@ def is_quasar():
 
 def is_ttsim():
     """True when running on ttsim, the software chip simulator (TT_METAL_SIMULATOR names a libttsim .so file).
-    The hardware emulators set TT_METAL_SIMULATOR to a folder instead."""
+    A ttsim run through a simulation server (TT_METAL_SIMULATOR names a folder) isn't detected: the runtime only
+    learns the backend after connecting to the server."""
     return os.environ.get("TT_METAL_SIMULATOR", "").endswith(".so")
 
 
