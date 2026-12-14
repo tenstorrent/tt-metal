@@ -143,9 +143,9 @@ inline __attribute__((always_inline)) void reshuffle_row_replayed(const std::uin
     const std::uint32_t add_fields = row_words[32];
 
     TT_INSN(offset_write + tile_base);
-    lltt::replay(replay_output_load, 5);
+    TTI_REPLAY(replay_output_load, 5, 0, 0);
     TT_INSN(word(TT_OP_SFPADD(input_row_lreg, p_sfpu::LCONST_1, p_sfpu::LREG4, p_sfpu::LREG4, 0)) | add_fields);
-    lltt::replay(replay_output_store, 5);
+    TTI_REPLAY(replay_output_store, 5, 0, 0);
 }
 
 }  // namespace reshuffle_rows_detail
@@ -207,7 +207,7 @@ inline void calculate_reshuffle_rows_replayed(uint idx_addr, uint dst_index) {
         }
         TT_INSN(
             tile_offset_write + reshuffle_rows_detail::row_group_addr(group * reshuffle_rows_detail::rows_per_group));
-        lltt::replay(reshuffle_rows_detail::replay_input, 4);
+        TTI_REPLAY(reshuffle_rows_detail::replay_input, 4, 0, 0);
         reshuffle_rows_detail::reshuffle_row_replayed<0>(tile_base, idx_word);
         reshuffle_rows_detail::reshuffle_row_replayed<1>(tile_base, idx_word);
         reshuffle_rows_detail::reshuffle_row_replayed<2>(tile_base, idx_word);
