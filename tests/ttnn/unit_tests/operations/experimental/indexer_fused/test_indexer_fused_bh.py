@@ -964,3 +964,41 @@ def test_output_topology(sp_axis, mesh_device):
     ), f"weights {_placements(weights)}, matmul_reduce_scatter_prefill gives {_placements(want_w)}"
     for t in (q, weights, want_q, want_w):
         ttnn.deallocate(t)
+
+
+@pytest.mark.parametrize("sp_axis", REGRESSION_SP_AXES[:1])
+def test_bfp4_cache_pack(sp_axis, mesh_device):
+    """Force post-rotation keys with known amplitudes on either side of BFP4 rounding boundaries."""
+    from tests.ttnn.unit_tests.operations.experimental.indexer_fused.indexer_fused_test_utils import (
+        create_ttnn_replicated,
+    )
+
+    axes = {**_REGRESSION_AXES, "variant": "rope_hadamard", "sp_axis": sp_axis}
+    case = IndexerCase(REGRESSION_INPUTS, mesh_device=mesh_device, **axes)
+    # Zero gamma makes every key equal to beta. Put the signal in the unrotated half
+    # so identity rotation yields exactly these values at every position.
+    bias = torch.zeros(128, dtype=torch.bfloat16)
+    bias[64:] = torch.tensor([1, -1, 0.24609375, 0.15625, 0.3125, -0.4375, 1.1875, -1.6875]).repeat(8)
+    case.k_norm_weight = torch.zeros_like(bias)
+    case.k_norm_bias = bias
+    case.rotation = torch.eye(128, dtype=torch.bfloat16)
+    case.tt_k_norm_weight = create_ttnn_replicated(case.k_norm_weight, mesh_device, dtype=ttnn.bfloat16)
+    case.tt_k_norm_bias = create_ttnn_replicated(bias, mesh_device, dtype=ttnn.bfloat16)
+    case.tt_rotation = create_ttnn_replicated(case.rotation.reshape(1, 1, 128, 128), mesh_device, dtype=ttnn.bfloat16)
+    shape = (*case.mesh_shape, *case.tt_cache.shape)
+    case.tt_cache = create_ttnn_input_tensor(torch.zeros(shape), mesh_device, dtype=ttnn.bfloat4_b)
+    case.call()
+    actual = case.read_cache()
+    _, _, writes = case.reference(0)
+    # Native BFP4 pack truncates a 7-bit magnitude to 3 bits (tt-llk
+    # tests/python_tests/helpers/bfp_format_utils.py, bfp4b_to_float16b).
+    # Shared exponent 0 in each nonzero block. 0.24609375 rounds up to 1/4
+    # in the first stage. 0.15625 then truncates to zero, whereas direct
+    # host rounding to three bits would produce 1/4.
+    magnitude = torch.floor(bias.abs().float() * 64 + 0.5)
+    expected_row = bias.sign() * torch.floor(magnitude / 16) / 4
+    for device, data in actual.items():
+        expected = torch.zeros_like(data)
+        rows, _ = writes[device]
+        expected[case.slot * NUM_LAYERS + case.layer, 0, rows] = expected_row.to(data.dtype)
+        torch.testing.assert_close(data, expected, atol=0, rtol=0)
