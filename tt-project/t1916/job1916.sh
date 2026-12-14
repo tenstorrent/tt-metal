@@ -16,6 +16,8 @@ W=${1:?tree}; WANT=${2:?sha}; B=${3:?build}; ARMS=${4:-lazy,first}; REQ=${5:-voi
 # build whose host libraries run: a build with a cold kernel cache then runs on the warm cache of a build whose
 # kernel-side files are the same
 HB=${10:-$B}
+# the runtime takes its root from TT_METAL_RUNTIME_ROOT, else from where the ttnn package lies (the build dir)
+RR=; [ "$HB" = "$B" ] || RR="TT_METAL_RUNTIME_ROOT=$HB"
 DRV=$Q/bin/drive1908.py; IN=$Q/in
 LORA=$T/models/lightx2v-h3-turbo/minimax_h3_ref2v_turbo_4step_v1.0_768p_bf16.safetensors
 [ "${5:-voice}" = voice ] || LORA=$T/models/lightx2v-h3-turbo/minimax_h3_fl2v_turbo_4step_v1.3_768p_bf16.safetensors  # as served for t2va
@@ -64,7 +66,7 @@ for ARM in $(echo $ARMS | tr , " "); do
   RUNLOG=$O/run-$ARM-$(TZ=America/Los_Angeles date +%m%d-%H%M%S).log
   (cd $Q/cwd && exec env -i PATH=$T/venv/bin:/usr/local/bin:/usr/bin:/bin HOME=$Q/home TMPDIR=$T/tmp/job LANG=C.UTF-8 \
     LD_LIBRARY_PATH=$B/build_Release/lib TT_METAL_HOME=$HB TT_METAL_KERNEL_PATH=$KP PYTHONPATH=$W:$B/ttnn:$B/tools PYTHONDONTWRITEBYTECODE=1 \
-    HF_HUB_OFFLINE=1 TT_METAL_CACHE=$T/cache/jit TT_DIT_CACHE_DIR=$T/cache/dit $MASK \
+    HF_HUB_OFFLINE=1 TT_METAL_CACHE=$T/cache/jit TT_DIT_CACHE_DIR=$T/cache/dit $MASK $RR \
     MINIMAX_H3_MODEL_PATH=$T/models/minimax-h3 MINIMAX_H3_DYNAMIC_LENGTH=0 LTX_TRACED=1 H3_SOL_ATTN=0 \
     $MENV TT_DIT_HOST_WEIGHT_CACHE=1 \
     TT_METAL_OPERATION_TIMEOUT_SECONDS=60 MINIMAX_H3_AUDIO_T_SHARD=0 $KEY \

@@ -176,3 +176,25 @@ libraries on the box first, `fasth3-build --key`). If the serve line cannot be m
    per kind, device row / by code, commit, seconds, the serve line; never the load key), `ROWS set-up fix: ...`
    with each cell's build, obligation receipts o939 and o942, result.json (`done`, `no_push`).
 5. Times word in chat: on ltx-rt about 17:15 PST, latest 18:00 PST; a slip -> `ROWS set-up fix, times: ...` at once.
+
+## Run 7522, state at 15:10 PST 12-14 (5th compaction): correction for the hybrid cell lxvs91
+
+- The runtime root is NOT taken from `TT_METAL_HOME`. `tt_metal/llrt/rtoptions.cpp:358-378`: `TT_METAL_RUNTIME_ROOT`, else the root
+  ttnn sets at import (`ttnn/ttnn/__init__.py:737-746`: the build dir whose ttnn package is imported). So job1916.sh now puts
+  `TT_METAL_RUNTIME_ROOT=$HB` into the arm's env when the 10th argument names another kernel root (restaged at 15:02 PST, before
+  job 363 started). `realpath` of build-a29b7b89691c on the box is the same string, so the kernel hashes are the warm ones.
+- Queue at 15:06 PST: 361 (t1891) running, 362 (t1891), 363 lxvs91 (lane2), 364 eros (lane3), 365 lxfl (chain5); then fltext, flfl,
+  lxtext and the seconds job `sec` (lane2, after lxvs91). Expected end of all lanes about 16:10 PST.
+- lxvt PASS (job 360, build a29b, tree's set): both start orders cb3e5994dbb07653 / 6de36759eb4e705f.
+
+### Next step at the wake
+1. `bash tt-project/t1916/read.sh`: every lane's rc, every CELL verdict, lxvs91's JIT stats (hits near all lookups = it ran on build
+   a29b's warm kernels), the seconds rows. A cell that is not byte-equal: stop, land nothing, report the rows.
+2. Box hours for each job after 360 (`fasth3-box-hours add yyz2-d30u08 1916 <s> "<what>"`).
+3. Seconds: N (32 rows a call) against O (one 256-row call) from rows/sec.jsonl; over 0.05 s a clip: `bash tt-project/t1916/time.sh sec2 first,tabfirst 3`.
+4. `git fetch origin ltx-rt`. Tip still 866e64f2e43c: note to ltx-rt-mac (`ttp note --reply e507442db34a726d`), copy
+   tt-project/t1916/ponytail-03e000630779.json to `$TTP_RUN_DIR/ponytail.json`, `ttp push --detach` from the land branch. Tip moved
+   (task 1891's audio_ops.py): rebase the land branch, host tests, restage the tree, rerun the voice cell on the new head, new review record.
+5. After the landing: `landed:` note, serve line (line 1 of /home/smarton/fasth3/private/serve/LTX-RT-SERVE.txt) only if lxvs91 passed,
+   `ROWS serve line:` note, the per-kind note to serving (`--reply 2b6c5549fcdfea25`), `ROWS set-up fix:` notes, receipts o939 and o942,
+   final result.json with `no_push` naming the landed commit.
