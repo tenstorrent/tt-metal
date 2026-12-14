@@ -42,3 +42,30 @@ Stage copies (detached), write drivers in tt-project/t1899/, send arm S, then ar
   /mnt/raid/smarton/fasth3-d30u08/t1899/r1899.sh <job> <s|m> <plan>` after device-lint.sh.
 - Next: kit staging, lint, send s1; when the main copy is in, m1 then m2; two record subagents (optimization list;
   quality rows and serving seconds); CONSOLE-PATH.md; notes ROWS/TIME; result.json.
+
+## State 09:15 PST (8th compaction: hand-off `waiting`)
+
+- Job s1 (broker job 246) opened nothing: rc 75 after 2 s, the start frame is at `$T/in/frames/ex4-first.png`.
+  Fixed in `box/r1899.sh` and both plans, kit restaged. Arm S re-sent as **s1b = broker job 254** (detach
+  `t1899-s1b`, queued behind jobs 251-253 at 09:01 PST).
+- Main tree copy (`t1899-stage-main`): 2301 MB of about 7 GiB (less the excludes) at 08:58 PST, about 2 MB/s.
+- Arm M is sent by `chain-m.sh` (detach `t1899-chain-m`): waits for `t1899-stage-main.rc` = 0, sends m1, then
+  m2/m3 while the job before ends rc 7 (stopped on time; m1 compiles main's kernels). Gives up at 10:40 PST.
+- Both record reads (optimization list; quality rows, serving seconds, model card) are written out in
+  `/home/smarton/fasth3/private/best-timings/CONSOLE-PATH.md` (sections 2-6) with a draft answer on top.
+  Section 1's `pending` cells take this task's rows.
+- yyz2-c21u08's broker was idle at 08:58 PST and holds the weights and build a29b7b89691c, but no tip tree,
+  kit or main tree: stayed on yyz2-d30u08 (both arms on one box).
+
+Next run, in order:
+1. `ttp detach --check tt-project/state/runs/7414/t1899-s1b.rc` and `...t1899-chain-m.rc`; logs beside them.
+2. Rows: `ssh yyz2-d30u08 '/mnt/raid/smarton/fasth3-d30u08/venv/bin/python -I /mnt/raid/smarton/fasth3-d30u08/t1899/rows1899.py /mnt/raid/smarton/fasth3-d30u08/t1899/out/<job>/results.jsonl'` for s1b, m1, m2 (m3).
+   A failed job: last 20 lines of `$T/t1899/jobs/<job>.log` and its first error line before naming a cause.
+3. Fill section 1 of CONSOLE-PATH.md (warm rows = c2, c3; fresh = first; seeds 44 and 42; load, AICLK, clean),
+   redo the difference column and the answer's second point from the measured rows; reconcile per arm.
+4. `ttp note "ROWS console path: ..."`; if arm M has no rows by about 11:15 PST, `ttp note "TIME console path: ..."`
+   and answer from the record (task 1205) with that limit named.
+5. result.json `done` with `message` = the chat answer (lead with the two answers), `cells`, `no_push`,
+   what changed for order o937; `ttp obligation receipt o936 "<evidence>"`; `tp-commit --check`.
+6. Ledger entry #10487 (staged trees on yyz2-d30u08, expires 12-15): undo it once the rows are in, then
+   `ttp machines change close 10487`.

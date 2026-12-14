@@ -16,7 +16,7 @@ case $ARM in
   *) echo "r1899: arm $ARM: s or m"; exit 75 ;;
 esac
 [ "$(hostname -s)" = bh-glx-803-d30u08 ] || { echo "r1899: host $(hostname -s) is not yyz2-d30u08: nothing opened"; exit 75; }
-for f in "$PLAN" $DRV $K/stage_marks.py $K/rows1899.py $W/COMMIT $W/pytest.ini $W/conftest.py $B/build_Release/lib $B/ttnn/ttnn/_ttnn.so $AD $T/in/cases.json $T/in/ex4-first.png; do
+for f in "$PLAN" $DRV $K/stage_marks.py $K/rows1899.py $W/COMMIT $W/pytest.ini $W/conftest.py $B/build_Release/lib $B/ttnn/ttnn/_ttnn.so $AD $T/in/cases.json $T/in/frames/ex4-first.png; do
   [ -e "$f" ] || { echo "r1899: $f is missing: nothing opened"; exit 75; }
 done
 if [ -n "${TT_VISIBLE_DEVICES+x}" ]; then
