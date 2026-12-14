@@ -33,6 +33,10 @@ struct SDPAProgramConfig {
     // narrowest pack, in tiles, that goes out as one block rather than tile by tile. Unset keeps the architecture
     // default, 8 on Wormhole and 2 on Blackhole.
     std::optional<uint32_t> min_blocked_pack_tiles;
+    // Ring joint SDPA only, for diagnosis: run the compute path that fp32_dest_acc_en selects while storage stays
+    // bf16, so the streaming compute path and bf16 storage can be told apart. Accepted for full non-causal prefill
+    // with a separate V and no joint tokens; every other op refuses it.
+    bool force_legacy_compute = false;
 };
 
 // Paired geometry for an HMA-shared paged K/V cache (chunked prefill SDPA and

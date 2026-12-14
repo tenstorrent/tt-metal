@@ -407,6 +407,9 @@ std::optional<tt::tt_metal::TensorSpec> optional_spec(const std::optional<Tensor
 
 void Gemma4SlidingRingSDPADeviceOperation::validate_on_program_cache_miss(
     const Gemma4SlidingRingSDPAParams& args, const Gemma4SlidingRingSDPAInputs& tensor_args) {
+    TT_FATAL(
+        !(args.program_config.has_value() && args.program_config->force_legacy_compute),
+        "force_legacy_compute is supported only by ring joint SDPA");
     const auto& input_tensor_q = tensor_args.input_q;
     const auto& gathered_input_tensor_k = tensor_args.gathered_k;
 

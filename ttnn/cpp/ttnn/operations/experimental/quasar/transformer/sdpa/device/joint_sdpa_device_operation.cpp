@@ -21,6 +21,9 @@ using namespace tt::tt_metal;
 namespace ttnn::prim::qsr {
 void JointSDPADeviceOperation::validate_on_program_cache_miss(
     const JointSDPAParams& args, const JointSDPAInputs& tensor_args) {
+    TT_FATAL(
+        !(args.program_config.has_value() && args.program_config->force_legacy_compute),
+        "force_legacy_compute is supported only by ring joint SDPA");
     const auto& input_tensor_q = tensor_args.input_q;
     const auto& input_tensor_k = tensor_args.input_k;
     const auto& input_tensor_v = tensor_args.input_v;

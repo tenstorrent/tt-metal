@@ -19,6 +19,9 @@ using namespace tt::tt_metal;
 namespace ttnn::prim {
 void RingDistributedSdpaDeviceOperation::validate_on_program_cache_miss(
     const RingDistributedSDPAParams& operation_attributes, const RingDistributedSDPAInputs& tensor_args) {
+    TT_FATAL(
+        !(operation_attributes.program_config.has_value() && operation_attributes.program_config->force_legacy_compute),
+        "force_legacy_compute is supported only by ring joint SDPA");
     std::vector<Tensor> input_tensors = {tensor_args.q, tensor_args.k, tensor_args.v};
 
     const auto& input_tensor_q = tensor_args.q;

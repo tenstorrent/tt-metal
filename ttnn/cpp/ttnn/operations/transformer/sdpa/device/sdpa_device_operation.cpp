@@ -16,6 +16,9 @@ using namespace tt::tt_metal;
 namespace ttnn::prim {
 
 void SDPAOperation::validate_on_program_cache_miss(const SDPAParams& attrs, const SDPAInputs& tensors) {
+    TT_FATAL(
+        !(attrs.program_config.has_value() && attrs.program_config->force_legacy_compute),
+        "force_legacy_compute is supported only by ring joint SDPA");
     const bool use_mla = attrs.use_mla;
 
     // Common validations for both modes

@@ -24,6 +24,9 @@ namespace ttnn::prim {
 
 void ExpRingJointSDPADeviceOperation::validate_on_program_cache_miss(
     const ExpRingJointSDPAParams& args, const ExpRingJointSDPAInputs& tensor_args) {
+    TT_FATAL(
+        !(args.program_config.has_value() && args.program_config->force_legacy_compute),
+        "force_legacy_compute is supported only by ring joint SDPA");
     const auto& input_tensor_q = tensor_args.input_q;
 
     const bool has_joint = tensor_args.joint_q.has_value();

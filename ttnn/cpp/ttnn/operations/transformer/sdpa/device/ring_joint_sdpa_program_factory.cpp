@@ -1926,8 +1926,9 @@ tt::tt_metal::ProgramDescriptor build_ring_joint_sdpa_program_descriptor(
     // now for out0
     const uint32_t out_in0_block_w = Sk_chunk_t;
 
-    // Ring-joint streaming supports single-Q-subblock shapes; only fp32 dest acc stays on the legacy path.
-    const bool use_streaming_compute = !fp32_dest_acc_en;
+    // Ring-joint streaming supports single-Q-subblock shapes; fp32 dest acc and the diagnostic force_legacy_compute
+    // stay on the legacy path.
+    const bool use_streaming_compute = ring_joint_streaming_compute(args);
     // Validated in validate_on_program_cache_miss.
     TT_ASSERT(args.kv_stripe_split == 1 || use_streaming_compute);
     TT_FATAL(
@@ -1982,7 +1983,7 @@ tt::tt_metal::ProgramDescriptor build_ring_joint_sdpa_program_descriptor(
             return "is_balanced is set";
         }
         if (!use_streaming_compute) {
-            return "fp32_dest_acc_en is set";
+            return "fp32_dest_acc_en or force_legacy_compute is set";
         }
         if (B != 1) {
             return fmt::format("the batch is {}", B);

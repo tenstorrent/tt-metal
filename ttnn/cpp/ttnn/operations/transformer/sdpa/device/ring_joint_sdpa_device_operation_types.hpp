@@ -254,6 +254,13 @@ inline bool kv_pad_rotation_active(const RingJointSDPAParams& args, const RingJo
     return args.has_kv_pad_rotation() || tensor_args.kv_pad_from_metadata(args.kv_stripe_split);
 }
 
+// Streaming compute (sdpa_ring_v2) unless fp32_dest_acc_en or the diagnostic force_legacy_compute selects the legacy
+// path (compute_common.hpp). Validation and the program factory both go through this rule.
+inline bool ring_joint_streaming_compute(const RingJointSDPAParams& args) {
+    return !get_fp32_dest_acc_en(args.compute_kernel_config) &&
+           !(args.program_config.has_value() && args.program_config->force_legacy_compute);
+}
+
 // Single-slot indexed KV cache: the host passes kv_cache_batch_idx, or the metadata path supplies the slot on-device.
 inline bool indexed_kv_cache_active(const RingJointSDPAParams& args, const RingJointSDPAInputs& tensor_args) {
     return args.has_indexed_kv_cache() || tensor_args.has_metadata();

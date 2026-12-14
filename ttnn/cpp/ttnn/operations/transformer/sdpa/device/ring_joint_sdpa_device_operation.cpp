@@ -628,8 +628,9 @@ void RingJointSDPADeviceOperation::validate_on_program_cache_miss(
         TT_FATAL(sink_shape[2] == 1, "Attention sink sequence dimension must be 1, got {}", sink_shape[2]);
         TT_FATAL(sink_shape[3] == 1, "Attention sink hidden dimension must be 1, got {}", sink_shape[3]);
         TT_FATAL(
-            !get_fp32_dest_acc_en(args.compute_kernel_config),
-            "RingJointSDPA attention_sink requires streaming compute; set fp32_dest_acc_en=false");
+            ring_joint_streaming_compute(args),
+            "RingJointSDPA attention_sink requires streaming compute; set fp32_dest_acc_en=false and leave "
+            "force_legacy_compute unset");
     }
 
     std::vector<Tensor> sdpa_input_tensors = {input_tensor_q, gathered_input_tensor_k};
@@ -746,6 +747,34 @@ void RingJointSDPADeviceOperation::validate_on_program_cache_miss(
         (args.has_sliding_window() || args.kv_stripe_split > 1) ? N_local_kv * args.ring_size : gathered_buffer_n;
     const auto L = has_joint_tensors ? joint_q_shape[2] : 0;
     const auto DH = q_shape[3];
+
+    if (args.program_config->force_legacy_compute) {
+        // A diagnostic for one case. The legacy path has none of the streaming-only features below, and its kernel
+        // would stall or misread on them rather than fail, so each is refused here, before a kernel runs.
+        TT_FATAL(
+            !args.is_causal && !is_chunked && !args.is_cross && !args.is_balanced,
+            "force_legacy_compute supports only full non-causal prefill. Got is_causal={}, chunked={}, is_cross={}, "
+            "is_balanced={}",
+            args.is_causal,
+            is_chunked,
+            args.is_cross,
+            args.is_balanced);
+        TT_FATAL(L == 0, "force_legacy_compute does not support joint tokens (joint length {})", L);
+        TT_FATAL(has_input_v && !has_latent_v, "force_legacy_compute requires a separate V tensor");
+        TT_FATAL(!tensor_args.attention_sink.has_value(), "force_legacy_compute does not support an attention sink");
+        TT_FATAL(
+            args.kv_stripe_split == 1 && args.program_config->k_splits <= 1,
+            "force_legacy_compute does not support split KV (kv_stripe_split={}, k_splits={})",
+            args.kv_stripe_split,
+            args.program_config->k_splits);
+        TT_FATAL(!kv_pad_rotation_active(args, tensor_args), "force_legacy_compute does not support KV-pad rotation");
+        TT_FATAL(!args.has_sliding_window(), "force_legacy_compute does not support a sliding window");
+        TT_FATAL(!args.circular_kv_cache, "force_legacy_compute does not support a circular KV cache");
+        TT_FATAL(
+            !args.program_config->matmul_math_fidelity.has_value(),
+            "force_legacy_compute does not support matmul_math_fidelity (streaming compute only); the legacy path "
+            "takes its fidelity from the compute kernel config");
+    }
     const uint32_t v_local_seq =
         has_input_v ? static_cast<uint32_t>(tensor_args.input_v->logical_shape()[2]) : N_local_kv;
 
@@ -901,8 +930,8 @@ void RingJointSDPADeviceOperation::validate_on_program_cache_miss(
             args.circular_kv_cache,
             has_joint_tensors);
         TT_FATAL(
-            !get_fp32_dest_acc_en(args.compute_kernel_config),
-            "Split KV requires streaming compute; set fp32_dest_acc_en=false");
+            ring_joint_streaming_compute(args),
+            "Split KV requires streaming compute; set fp32_dest_acc_en=false and leave force_legacy_compute unset");
     }
 
     TT_FATAL(
