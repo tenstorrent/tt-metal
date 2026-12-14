@@ -37,7 +37,6 @@ void run_kernel(RUNTIME_PARAMETERS params)
 #endif
 
 #ifndef SPEED_OF_LIGHT
-    const std::uint32_t LOOP_FACTOR = params.LOOP_FACTOR;
     const std::uint32_t num_faces   = params.num_faces;
 
     const std::uint32_t TILE_CNT = params.TILE_CNT;
@@ -108,7 +107,6 @@ void run_kernel(RUNTIME_PARAMETERS params)
 #endif
 
 #ifndef SPEED_OF_LIGHT
-    const std::uint32_t LOOP_FACTOR = params.LOOP_FACTOR;
     const std::uint32_t num_faces   = params.num_faces;
     const std::uint32_t TILE_CNT    = params.TILE_CNT;
 #endif
@@ -133,6 +131,11 @@ void run_kernel(RUNTIME_PARAMETERS params)
             DataFormat::Invalid /* TYPECAST_IN */,
             DataFormat::Invalid /* TYPECAST_OUT */,
             FUSED_SORT>(formats.math);
+#if defined(MM_THROTTLE) && MM_THROTTLE > 0
+        // A throttled matmul reprograms ADDR_MOD_6 between the op's init and its body; a hostile value here
+        // breaks any body that still advances Dest through it.
+        ckernel::addr_mod_t {.srca = {.incr = 0}, .srcb = {.incr = 0}, .dest = {.incr = 0, .clr = 1}}.set(ADDR_MOD_6);
+#endif
         PROFILER_SYNC();
     }
     {
@@ -261,7 +264,6 @@ void run_kernel(RUNTIME_PARAMETERS params)
 #endif
 
 #ifndef SPEED_OF_LIGHT
-    const std::uint32_t LOOP_FACTOR = params.LOOP_FACTOR;
     const std::uint32_t num_faces   = params.num_faces;
     const std::uint32_t TILE_CNT    = params.TILE_CNT;
     const auto& buffer_Res          = params.buffer_Res;

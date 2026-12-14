@@ -8,11 +8,11 @@
 #include <map>
 #include <optional>
 #include <ostream>
-#include <tt-metalium/experimental/fabric/control_plane.hpp>
+#include "tt_metal/fabric/control_plane.hpp"
 #include <tt-metalium/experimental/fabric/fabric_edm_types.hpp>
 #include <tt-metalium/experimental/fabric/fabric_types.hpp>
-#include <tt-metalium/experimental/fabric/physical_system_descriptor.hpp>
-#include <tt-metalium/experimental/fabric/topology_mapper.hpp>
+#include "tt_metal/fabric/physical_system_descriptor.hpp"
+#include "tt_metal/fabric/topology_mapper.hpp"
 #include <tt_stl/assert.hpp>
 #include <enchantum/enchantum.hpp>
 #include <tt_stl/reflection.hpp>
@@ -267,6 +267,27 @@ bool FabricContext::is_wrap_around_mesh(MeshId mesh_id) const {
     return it->second;
 }
 
+void FabricContext::keep_vc2_links_on_planes() {
+    if (!this->inter_domain_mesh_) {
+        return;
+    }
+    const auto planes = this->control_plane_.get_domain_routing_plane_count();
+    if (!planes) {
+        return;
+    }
+    auto& vc2_links = this->inter_domain_mesh_->vc2_links;
+    const auto all = vc2_links.size();
+    vc2_links = links_on_planes(vc2_links, *planes);
+    if (vc2_links.size() < all) {
+        log_info(
+            tt::LogFabric,
+            "inter-domain: VC2-only links on {} routing planes, {} of {} left unused",
+            *planes,
+            all - vc2_links.size(),
+            all);
+    }
+}
+
 bool FabricContext::is_switch_mesh(MeshId mesh_id) const {
     // Stub: returns false for now (all meshes are compute meshes)
     // TODO: Implement when switch mesh support lands - delegate to ControlPlane
@@ -307,6 +328,10 @@ bool FabricContext::need_deadlock_avoidance_support(
         return true;
     }
     if (topology_ == Topology::Torus) {
+        // Express meshes returned above, so a Z port here is an inter-mesh link or inter-domain cable: on no ring.
+        if (direction == eth_chan_directions::Z) {
+            return false;
+        }
         const auto fabric_type = get_fabric_type(fabric_config_, is_ubb_galaxy_);
         // if we are not torused along a dimension, we dont need deadlock avoidance for that direction
         const bool is_north_south =

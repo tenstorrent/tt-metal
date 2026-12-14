@@ -22,7 +22,7 @@ RowSlot row_slot(uint32_t W) {
     return p;
 }
 
-StateLayout state_layout(uint32_t N, uint32_t A, uint32_t grants_per_source) {
+StateLayout state_layout(uint32_t N, uint32_t A, uint32_t grants_per_source, uint32_t row_headers) {
     const uint32_t AP = (A + 3) / 4 * 4;
     const uint32_t rw = align64(4ull * N * AP);
     StateLayout s;
@@ -42,7 +42,7 @@ StateLayout state_layout(uint32_t N, uint32_t A, uint32_t grants_per_source) {
     s.misc_words_offset = s.counts_offset + 512;
     s.row_headers_offset = s.misc_words_offset + kMiscBytes;
     s.rings_offset = align64(
-        s.row_headers_offset + N * kNumHeaders * kHeaderStride + kNumHeaders * 4 * AP * (1 + grants_per_source));
+        s.row_headers_offset + N * row_headers * kHeaderStride + row_headers * 4 * AP * (1 + grants_per_source));
     return s;
 }
 
@@ -64,10 +64,11 @@ CombineLayout combine_l1_layout(
     uint32_t depth,
     uint32_t local_ring_slots_reserved,
     bool shared_landing,
-    uint32_t pool_slots) {
+    uint32_t pool_slots,
+    uint32_t row_headers) {
     const auto pc = row_slot(W);
     const int64_t slot_bytes = pc.slot_bytes;
-    const int64_t state_bytes = state_layout(N, A, shared_landing ? kGrants : 0).rings_offset;
+    const int64_t state_bytes = state_layout(N, A, shared_landing ? kGrants : 0, row_headers).rings_offset;
     const uint32_t max_tokens_per_accumulator = (S + A - 1) / A;
     CombineLayout out;
     out.slot_bytes = pc.slot_bytes;
@@ -161,7 +162,8 @@ CombineAuto combine_auto(
     uint32_t a_max,
     std::optional<CombineMode> mode,
     CombineLanding landing,
-    uint32_t pool_slots) {
+    uint32_t pool_slots,
+    uint32_t row_headers) {
     const bool shared_landing = landing_shared(landing);
     if (!landing_on_flat(landing)) {
         pool_slots = 0;
@@ -207,7 +209,8 @@ CombineAuto combine_auto(
                     depth,
                     local_reserve,
                     shared_landing,
-                    pool_slots);
+                    pool_slots,
+                    row_headers);
                 if (!lay.fits) {
                     last = lay;
                     continue;

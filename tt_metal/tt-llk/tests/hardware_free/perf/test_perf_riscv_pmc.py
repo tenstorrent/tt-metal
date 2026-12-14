@@ -4,6 +4,9 @@
 
 """Hardware-free checks of the RISC-V performance monitor tables and decoder in tt_llk_perf."""
 
+import re
+from pathlib import Path
+
 import pandas as pd
 import pytest
 from helpers.perf.marker_rows import marker_row, tracy_analysis, write_device_log
@@ -278,6 +281,20 @@ def test_tracy_decoder_names_blackhole_ethernet_events():
     assert df["mcycle"][0] == 1000 and df["riscv_ipc_ratio"][0] == 0.4
 
 
+def test_tracy_decoder_keeps_ethernet_cores_apart():
+    analysis = tracy_analysis()
+    rows = []
+    for core, cycles in (((9, 1), 1000), ((9, 6), 2000)):
+        rows += [
+            marker_row(4, "ERISC", 9092, 10, (7 << 32) | 9, core),
+            marker_row(4, "ERISC", 9093, 11, (400 << 32) | cycles, core),
+            marker_row(4, "ERISC", 9094, 12, (0xA0000000 << 32) | 0x10110111, core),
+        ]
+    df = analysis.decode_riscv_pmc_markers(rows, "blackhole")
+    assert sorted(df["mcycle"]) == [1000, 2000]
+    assert set(df["risc_type"]) == {"ERISC"}
+
+
 def test_tracy_decoder_pairs_the_upper_dm_markers():
     analysis = tracy_analysis()
     rows = []
@@ -450,3 +467,61 @@ def test_ops_report_is_not_written_without_riscv_markers(tmp_path):
     assert analysis.write_riscv_pmc_report(log, tmp_path) is None
     assert analysis.write_riscv_pmc_report(tmp_path / "missing.csv", tmp_path) is None
     assert not (tmp_path / "riscv_pmc_report.csv").exists()
+
+
+def _live_source(text):
+    """The source without comments and without `#if 0` branches."""
+    text = re.sub(r"//[^\n]*|/\*.*?\*/", "", text, flags=re.S)
+    kept, stack = [], []  # one [is_if_0, dead] entry per open conditional
+    for line in text.splitlines():
+        directive = re.match(r"\s*#\s*(if|ifdef|ifndef|elif|else|endif)\b(.*)", line)
+        if directive:
+            kind, rest = directive.groups()
+            if kind in ("if", "ifdef", "ifndef"):
+                zero = kind == "if" and rest.strip() == "0"
+                stack.append([zero, zero])
+            elif kind == "else" and stack and stack[-1][0]:
+                stack[-1][1] = not stack[-1][1]
+            elif kind == "elif" and stack and stack[-1][0]:
+                stack[-1][1] = False
+            elif kind == "endif" and stack:
+                stack.pop()
+        elif not any(dead for _, dead in stack):
+            kept.append(line)
+    return "\n".join(kept)
+
+
+def test_live_source_drops_comments_and_if_0_branches():
+    text = "a();\n// b();\n/* c(); */\n#if 0\nd();\n#if X\ne();\n#endif\n#else\nf();\n#endif\ng();\n"
+    assert _live_source(text).split() == ["a();", "f();", "g();"]
+
+
+def _firmware(name):
+    path = Path(__file__).resolve().parents[4] / "hw/firmware/src/tt-1xx" / name
+    if not path.is_file():
+        pytest.skip("not inside a tt-metal checkout")
+    return _live_source(path.read_text())
+
+
+# The Tensix and idle ethernet hooks are in the kernel entries, so those firmware images keep their region size.
+@pytest.mark.parametrize(
+    "firmware, hooked",
+    (
+        ("brisck.cc", True),
+        ("ncrisck.cc", True),
+        ("trisck.cc", True),
+        ("brisc.cc", False),
+        ("ncrisc.cc", False),
+        ("trisc.cc", False),
+        ("active_erisc.cc", False),
+        ("active_erisck.cc", True),
+        ("idle_erisck.cc", True),
+        ("idle_erisc.cc", False),
+        ("subordinate_erisc.cc", False),
+        ("drisc.cc", False),
+    ),
+)
+def test_firmware_hooks_match_the_cores_the_host_reads(firmware, hooked):
+    text = _firmware(firmware)
+    assert ("RiscvPmcBegin()" in text) == hooked
+    assert ("RiscvPmcEnd()" in text) == hooked

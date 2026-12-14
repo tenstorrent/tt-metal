@@ -392,6 +392,7 @@ def pair_split_sdpa(
     mesh_config,
     ccl_manager,
     group=False,
+    k_from_v=True,
 ):
     """One chip's pair-split decode attention merged with its partner's: ``SdpaDecodeLse(pair_split=True)`` over
     this chip's half (``c % 2``) of the row's key chunks, with the stock call's program config and compute config,
@@ -405,7 +406,10 @@ def pair_split_sdpa(
 
     ``group`` (``GEMMA4_SDPA_GROUP_SPLIT``, ``weights`` the group view): part ``i % G`` of the keys on device ``i`` of
     the view's TP axis (``weights.split_parts`` / ``split_axis``), merged by ``pair_merge`` (G = 2) or ``group_merge``
-    (G > 2); the caller scales a refused call's stock output by ``1 / G``. Never half-block."""
+    (G > 2); the caller scales a refused call's stock output by ``1 / G``. Never half-block.
+
+    ``k_from_v=False`` reads every K tile from the K cache even where the view sets ``k_tiles`` (the vision-row
+    prefill recompute: K from V is measured on the decode call only)."""
     from models.demos.gemma4.custom_ops.sdpa_decode_lse import SdpaDecodeLse
 
     parts = int(weights.split_parts) if group else 2
@@ -420,6 +424,8 @@ def pair_split_sdpa(
         compute_kernel_config=None,  # the stock call passes none: the op default (HiFi2, fp32 dest off)
     )
     half_block = kv_pair_shard_enabled() and not group
+    # GEMMA4_SDPA_K_FROM_V: K's rotated tiles from the K cache, V * w_k elsewhere (w_k folded into q below)
+    k_tiles = weights.k_tiles if k_from_v else None  # set on the pair / group view, weights._load_pair_weights
     # pair_split=True: the half-block mode runs on the pair split's meshes too (one program per column parity)
     reason = SdpaDecodeLse.unsupported_reason(
         tt_q,
@@ -430,6 +436,7 @@ def pair_split_sdpa(
         memory_config=ttnn.DRAM_MEMORY_CONFIG,
         pair_split=True,
         half_block=half_block,
+        k_tiles=k_tiles,
         **split_kw,
         **kwargs,
     )
@@ -444,8 +451,9 @@ def pair_split_sdpa(
         else:
             log_once(f"sdpa_decode_lse refuses the call; the stock op attends every key on both chips: {reason}")
         return None
+    q_in = tt_q if k_tiles is None else ttnn.multiply(tt_q, weights.k_from_v_q_scale)
     out, stats = SdpaDecodeLse.op(
-        tt_q,
+        q_in,
         k_cache,
         v_cache,
         cache_pos,
@@ -454,9 +462,12 @@ def pair_split_sdpa(
         stats_memory_config=ttnn.DRAM_MEMORY_CONFIG,
         pair_split=not half_block,
         half_block=half_block,
+        k_tiles=k_tiles,
         **split_kw,
         **kwargs,
     )
+    if q_in is not tt_q:
+        q_in.deallocate(True)
     if parts > 2:
         return group_merge(out, stats, weights.group_mask, mesh_config, ccl_manager, scale=kwargs["scale"])
     return pair_merge(out, stats, weights.pair_selector, mesh_config, ccl_manager, scale=kwargs["scale"])
@@ -1713,6 +1724,7 @@ def _prefix_lse_verify_rows(
         )
         if reason is not None:
             raise ValueError(f"packed verify: sdpa_decode_lse refuses the prefix call ({plan.describe()}): {reason}")
+        # no k_tiles: K from V (GEMMA4_SDPA_K_FROM_V) is measured on the pair / group split's decode call only
         out1, stats = SdpaDecodeLse.op(
             q_t,
             k_cache,

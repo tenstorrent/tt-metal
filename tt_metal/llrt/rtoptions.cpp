@@ -28,7 +28,7 @@
 #include <tt_stl/assert.hpp>
 #include <tt-logger/tt-logger.hpp>
 #include <tt-umd/types/core_coordinates.hpp>
-#include <experimental/fabric/control_plane.hpp>
+#include "tt_metal/fabric/control_plane.hpp"
 #include <tt-metalium/workload/legacy/kernel_types.hpp>
 #include <tt-metalium/discovery/system_mesh.hpp>
 
@@ -121,6 +121,7 @@ enum class EnvVarID {
     TT_METAL_ENABLE_FABRIC_MESH_PASS_THROUGH,           // Enable experimental VC1 inter-mesh pass-through
     TT_METAL_FABRIC_GRAPH_BUILDER,                      // Build fabric routers from the fabric graph
     TT_METAL_FABRIC_INTER_DOMAIN,                       // Inter-domain routers on unused links leaving the domain
+    TT_METAL_FABRIC_INTER_DOMAIN_DOWN_PLANES,           // Test: treat these perimeter planes' links as down
     TT_METAL_FORCE_REINIT,                              // Force context reinitialization
     TT_METAL_DISABLE_FABRIC_TWO_ERISC,                  // Disable fabric 2-ERISC mode
     TT_METAL_LOG_KERNELS_COMPILE_COMMANDS,              // Log kernel compilation commands
@@ -158,6 +159,7 @@ enum class EnvVarID {
     TT_METAL_STREAMING_PROFILER_OPS_CSV,           // Streaming profiler ops CSV path
     TT_METAL_STREAMING_PROFILER_ZONE_CSV,          // Streaming profiler zone CSV path
     TT_METAL_DEVICE_PROFILER_DISPATCH,             // Enable dispatch core profiling
+    TT_METAL_DEVICE_PROFILER_IDLE_ETH,             // Read the idle ethernet cores
     TT_METAL_PROFILER_SYNC,                        // Enable synchronous profiling
     TT_METAL_DEVICE_PROFILER_NOC_EVENTS,           // Enable NoC events profiling
     TT_METAL_DEVICE_PROFILER_NOC_EVENTS_RPT_PATH,  // NoC events report path
@@ -458,12 +460,14 @@ RunTimeOptions::RunTimeOptions() : system_kernel_dir("/usr/share/tenstorrent/ker
     // Mock devices mirror real silicon of the same architecture: leave the 2-erisc default (and any
     // TT_METAL_DISABLE_MULTI_AERISC override) intact so that HAL construction and kernel compilation match
     // what a real device would produce. Architecture gating still happens downstream (only Blackhole's HAL
-    // acts on the flag). The simulator and emule backends cannot model dual-erisc, so force it off for them.
-    // ttsim exits on any access to the ECC registers, so the L1 ECC halt is forced off too.
+    // acts on the flag). The simulator runs silicon's 2-erisc mode too; emule cannot model it, so it is forced off
+    // there. ttsim exits on any access to the ECC registers, so the L1 ECC halt is forced off for both.
     if (this->runtime_target_device_ == tt::TargetDevice::Simulator ||
         this->runtime_target_device_ == tt::TargetDevice::Emule) {
-        log_info(tt::LogMetal, "Disabling multi-erisc mode with simulator/emule target device");
-        this->enable_2_erisc_mode = false;
+        if (this->runtime_target_device_ == tt::TargetDevice::Emule) {
+            log_info(tt::LogMetal, "Disabling multi-erisc mode with emule target device");
+            this->enable_2_erisc_mode = false;
+        }
         this->disable_l1_ecc_halt = true;
     }
 
@@ -991,6 +995,9 @@ void RunTimeOptions::HandleEnvVar(EnvVarID id, const char* value) {
         // boundary. Selects IntermeshVCConfig::full_mesh_with_pass_through() when intermesh VC is active.
         // WARNING: This reuses VC1 for both in-mesh delivery and cross-mesh pass-through and is NOT
         // guaranteed deadlock-free; a fully deadlock-free implementation requires a dedicated VC.
+        // Inter-domain fabrics whose meshes are more than one hop apart select this mode without the
+        // env var. That traffic uses VC1 only on the way to a cable that sinks into the peer's VC2.
+        // Opposing VC1 flows can still cycle; the warning above still applies.
         // Default: false
         // Usage: export TT_METAL_ENABLE_FABRIC_MESH_PASS_THROUGH=1
         case EnvVarID::TT_METAL_ENABLE_FABRIC_MESH_PASS_THROUGH: this->enable_fabric_mesh_pass_through = true; break;
@@ -1008,6 +1015,31 @@ void RunTimeOptions::HandleEnvVar(EnvVarID id, const char* value) {
         // Default: false
         // Usage: export TT_METAL_FABRIC_INTER_DOMAIN=1
         case EnvVarID::TT_METAL_FABRIC_INTER_DOMAIN: this->fabric_inter_domain = is_env_enabled(value); break;
+
+        // TT_METAL_FABRIC_INTER_DOMAIN_DOWN_PLANES
+        // TEST ONLY: treat the inter-domain links on these perimeter planes as down, whatever their training state.
+        // Both domains of a link must set the same planes.
+        // Default: none
+        // Usage: export TT_METAL_FABRIC_INTER_DOMAIN_DOWN_PLANES=1,3
+        case EnvVarID::TT_METAL_FABRIC_INTER_DOMAIN_DOWN_PLANES: {
+            this->fabric_inter_domain_down_planes.clear();
+            std::stringstream planes{std::string(value)};
+            for (std::string plane; std::getline(planes, plane, ',');) {
+                if (plane.empty()) {
+                    continue;
+                }
+                // the whole token, as a plane index: a typo must not take down another plane
+                uint32_t index = 0;
+                const auto [end, error] = std::from_chars(plane.data(), plane.data() + plane.size(), index);
+                TT_FATAL(
+                    error == std::errc{} && end == plane.data() + plane.size(),
+                    "TT_METAL_FABRIC_INTER_DOMAIN_DOWN_PLANES: '{}' is not a plane index (in '{}')",
+                    plane,
+                    value);
+                this->fabric_inter_domain_down_planes.insert(index);
+            }
+            break;
+        }
 
         // RELIABILITY_MODE
         // Sets the fabric reliability mode (STRICT, RELAXED, or DYNAMIC).
@@ -1370,6 +1402,18 @@ void RunTimeOptions::HandleEnvVar(EnvVarID id, const char* value) {
             // Only enable dispatch profiling if device profiler is also enabled
             if (this->profiler_enabled && is_env_enabled(value)) {
                 this->profile_dispatch_cores = true;
+            }
+            break;
+        }
+
+        // TT_METAL_DEVICE_PROFILER_IDLE_ETH
+        // Reads the idle ethernet profiler buffers on Blackhole, as TT_METAL_PROFILE_RISCV_PMC also does.
+        // Other architectures log a warning and read nothing. Requires TT_METAL_DEVICE_PROFILER=1.
+        // Default: 0 (idle ethernet cores are not read)
+        // Usage: export TT_METAL_DEVICE_PROFILER_IDLE_ETH=1
+        case EnvVarID::TT_METAL_DEVICE_PROFILER_IDLE_ETH: {
+            if (this->profiler_enabled && is_env_enabled(value)) {
+                this->profile_idle_eth_cores = true;
             }
             break;
         }

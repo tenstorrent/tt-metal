@@ -30,9 +30,6 @@ import torch
 
 import ttnn
 from tests.ttnn.nightly.unit_tests.operations.experimental.quasar import mx_reference_codec as ref
-from tests.ttnn.nightly.unit_tests.operations.experimental.quasar.binary_ng_quasar_test_utils import (
-    bound_kernel_sources,
-)
 from tt_py_test_utils_common.utils_for_testing import ulp_distance
 
 # The reference codec's name of each ttnn MX dtype.
@@ -183,24 +180,3 @@ def mx_output_wrong(t, golden):
 def bf16_output_wrong(t, golden):
     """The elements of the bfloat16 device tensor `t` that differ from the bfloat16 result `golden`."""
     return wrong_elements(ttnn.to_torch(t), golden)
-
-
-def _binary_ng_since(before):
-    """The binary_ng kernel sources bound since `before`, a list of bound_kernel_sources(). kernels.yaml grows as ops
-    build programs, so the sources after a recorded length are those of the ops that ran since."""
-    return [s for s in bound_kernel_sources()[len(before) :] if "/binary_ng/device/kernels" in s]
-
-
-def assert_native(before, what):
-    """The op that ran since `before` bound binary_ng kernels from kernels_qsr/ only: the native factory ran it.
-    The deprecated Metal 2.0 factory (kernels_dfb/) is not a valid path for MX."""
-    bound = _binary_ng_since(before)
-    qsr = [s for s in bound if "/kernels_qsr/" in s]
-    assert qsr and len(qsr) == len(bound), f"{what}: not on the native factory, the op bound {bound}"
-
-
-def assert_not_native(before, what):
-    """The op that ran since `before` bound no kernels_qsr/ source. Returns the binary_ng sources that it bound."""
-    bound = _binary_ng_since(before)
-    assert not [s for s in bound if "/kernels_qsr/" in s], f"{what}: the native factory ran it, the op bound {bound}"
-    return bound

@@ -6,9 +6,9 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <tt-metalium/memory/buffer/mesh_buffer.hpp>
 #include <tt-metalium/workload/legacy/program_descriptors.hpp>
 #include <tt-metalium/utils/work_split.hpp>
-#include <tt-metalium/discovery/hal.hpp>
 #include <tt-metalium/workload/legacy/host_api.hpp>
 #include <tt-metalium/workload/legacy/tensor_accessor_args.hpp>
 
@@ -103,9 +103,7 @@ SliceWriteRuntimeArgs get_slice_write_runtime_args_rm(
     }
 
     using namespace tt::tt_metal::experimental;
-    auto src_buffer_alignment = input_tensor.buffer()->buffer_type() == tt::tt_metal::BufferType::DRAM
-                                    ? hal::get_dram_alignment()
-                                    : hal::get_l1_alignment();
+    auto src_buffer_alignment = input_tensor.mesh_buffer().alignment();
     uint32_t page_alignment_offset = (output_tensor_start[-1] * input_tensor.element_size()) % src_buffer_alignment;
     uint32_t input_row_size_bytes_offset =
         tt::round_up(input_row_size_bytes + page_alignment_offset, src_buffer_alignment);
@@ -215,10 +213,8 @@ ProgramDescriptor SliceWriteRMInterleavedProgramFactory::create_descriptor(
 
     uint32_t max_read_size = kSliceWriteInterleavedMaxReadSize;
 
-    auto src_buffer_alignment = src0_buffer->buffer_type() == tt::tt_metal::BufferType::DRAM ? hal::get_dram_alignment()
-                                                                                             : hal::get_l1_alignment();
-    auto dst_buffer_alignment = dst_buffer->buffer_type() == tt::tt_metal::BufferType::DRAM ? hal::get_dram_alignment()
-                                                                                            : hal::get_l1_alignment();
+    auto src_buffer_alignment = input.mesh_buffer().alignment();
+    auto dst_buffer_alignment = output.mesh_buffer().alignment();
     auto alignment = std::max(src_buffer_alignment, dst_buffer_alignment);
 
     // if begins is not aligned then we need to pad the cb size, so that we can read from the nearest aligned address
