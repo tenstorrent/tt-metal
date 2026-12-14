@@ -597,7 +597,7 @@ def test_variant_hash_ignores_launch_state(sandbox, monkeypatch):
         assert config.variant_id == fresh
 
 
-# --- review round: Quasar-only counters and the operand L1 bound ---------------------------------------------
+# --- Quasar-only counters and the operand L1 bound -----------------------------------------------------------
 
 
 @pytest.mark.parametrize(
