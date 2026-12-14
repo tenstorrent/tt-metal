@@ -16,6 +16,8 @@ import ttnn
 from ttnn.operations.pool import golden_grid_sample
 from tests.ttnn.utils_for_testing import assert_with_pcc
 
+pytestmark = pytest.mark.use_module_device
+
 INPUT_SHAPE = (1, 12, 40, 256)  # N, H, W, C (OFT 1/32-scale features)
 ROWS, K = 64, 7  # grid rows, points batched per row
 

@@ -35,16 +35,11 @@ jobs:
           name: packages-ubuntu-24.04-amd64-ASan-x86_64-linux-clang-20-libstdcpp
           install: [tt-metalium, tt-nn, tt-ml-validation]
     env:
-      - name: TT_METAL_CACHE
-        value: /tmp/tt-metal-cache
-      - name: LOGURU_LEVEL
-        value: INFO
-      - name: TT_LOGGER_LEVEL
-        value: warn
-      - name: LSAN_OPTIONS
-        value: "suppressions=/usr/share/tt-metalium/lsan.supp"
-      - name: UBSAN_OPTIONS
-        value: "print_stacktrace=1:halt_on_error=1"
+      TT_METAL_CACHE: /tmp/tt-metal-cache
+      LOGURU_LEVEL: INFO
+      TT_LOGGER_LEVEL: warn
+      LSAN_OPTIONS: "suppressions=/usr/share/tt-metalium/lsan.supp"
+      UBSAN_OPTIONS: "print_stacktrace=1:halt_on_error=1"
     steps:
       - id: train-smoke
         kind: shell

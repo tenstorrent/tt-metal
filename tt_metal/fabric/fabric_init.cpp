@@ -201,7 +201,7 @@ void configure_fabric_cores(tt::tt_metal::MetalEnvImpl& env_impl, tt::tt_metal::
             sender_bookkeeping_zeros,
             CoreType::ETH);
         if (router_config.inter_domain_ctrl_address != 0) {
-            std::vector<uint32_t> ctrl_zeros(sizeof(InterDomainRouterControl) / sizeof(uint32_t), 0);
+            std::vector<uint32_t> ctrl_zeros(router_config.inter_domain_ctrl_size / sizeof(uint32_t), 0);
             tt::tt_metal::detail::WriteToDeviceL1(
                 device, router_logical_core, router_config.inter_domain_ctrl_address, ctrl_zeros, CoreType::ETH);
         }

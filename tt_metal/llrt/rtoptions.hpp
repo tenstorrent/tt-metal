@@ -376,6 +376,7 @@ class RunTimeOptions {
 
     // feature flag to enable 2-erisc mode on Blackhole (general, not fabric-specific)
     bool enable_2_erisc_mode = true;
+    bool simulation_backend_is_ttsim = false;  // the connected simulator runs ttsim (set by the cluster)
 
     // Only Blackhole acts on this; resolved down when base FW predates debug_buf_t::scratchpad.
     bool eth_ptp_trace = true;
@@ -422,6 +423,7 @@ class RunTimeOptions {
     bool fabric_graph_builder = false;
 
     bool fabric_inter_domain = false;
+    std::set<uint32_t> fabric_inter_domain_down_planes;
 
     // Enable fabric telemetry
     bool enable_fabric_telemetry = false;
@@ -952,8 +954,12 @@ public:
         return std::filesystem::path(simulator).filename().string();
     }
     bool is_qsr_s1_simulator() const { return get_simulator_name().starts_with("emu-qsr-s1"); }
-    // UMD picks ttsim over RTL emulation by the .so extension.
-    bool is_ttsim_simulator() const { return get_simulator_enabled() && simulator_path.extension() == ".so"; }
+    // UMD picks ttsim over RTL emulation by the .so extension. A simulation server's client (a directory) learns
+    // the host's backend from the served devices once the cluster connects.
+    bool is_ttsim_simulator() const {
+        return get_simulator_enabled() && (simulator_path.extension() == ".so" || simulation_backend_is_ttsim);
+    }
+    void set_simulation_backend_is_ttsim(bool ttsim) { simulation_backend_is_ttsim = ttsim; }
 
     bool get_erisc_iram_enabled() const {
         // Disabled when debug tools are enabled due to IRAM size
@@ -1082,6 +1088,10 @@ public:
 
     bool get_fabric_inter_domain() const { return fabric_inter_domain; }
     void set_fabric_inter_domain(bool enable) { fabric_inter_domain = enable; }
+    const std::set<uint32_t>& get_fabric_inter_domain_down_planes() const { return fabric_inter_domain_down_planes; }
+    void set_fabric_inter_domain_down_planes(std::set<uint32_t> planes) {
+        fabric_inter_domain_down_planes = std::move(planes);
+    }
 
     // Reliability mode override accessor
     std::optional<tt::tt_fabric::FabricReliabilityMode> get_reliability_mode() const { return reliability_mode; }

@@ -11,7 +11,7 @@
 #include <tt-metalium/workload/legacy/program_descriptors.hpp>
 #include <tt-metalium/mesh/allocator.hpp>
 #include <tt-metalium/workload/legacy/tensor_accessor_args.hpp>
-#include <tt-metalium/discovery/hal.hpp>
+#include <tt-metalium/experimental/mesh_device_properties.hpp>
 #include <tt-metalium/utils/math.hpp>
 
 namespace ttnn::prim {
@@ -30,9 +30,11 @@ uint32_t move_l1_cb_limit(const Tensor& input, const Tensor& output) {
 }
 
 uint32_t move_bank_split_staging_page_size(const Tensor& input, const Tensor& output) {
+    const uint32_t l1_alignment =
+        tt::tt_metal::experimental::get_device_properties(*output.device()).node_local_mem_alignment();
     return tt::align(
         input.mesh_buffer().page_size(),
-        std::max({hal::get_l1_alignment(), input.buffer()->alignment(), output.buffer()->alignment()}));
+        std::max({l1_alignment, input.buffer()->alignment(), output.buffer()->alignment()}));
 }
 
 uint32_t move_bank_split_pages_per_batch(const Tensor& input, const Tensor& output) {

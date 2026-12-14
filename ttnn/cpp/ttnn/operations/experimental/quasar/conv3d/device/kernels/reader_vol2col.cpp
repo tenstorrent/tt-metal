@@ -5,7 +5,10 @@
 #include <stdint.h>
 #include <type_traits>
 #include "api/dataflow/dataflow_api.h"
+#include "api/dataflow/dataflow_buffer.h"
 #include "api/core_local_mem.h"
+#include "api/scratchpad.h"
+#include "experimental/kernel_args.h"
 #include <ttnn/operations/pool/device/kernels/experimental_device_api.hpp>
 #include <ttnn/operations/experimental/quasar/conv3d/device/kernels/conv3d_gather_tuning.hpp>
 
@@ -39,16 +42,17 @@ inline void zeroPad(Noc noc, const Dst& dst, uint32_t offset) {
     noc.async_write_zeros(dst, in_row_size_bytes, {.offset_bytes = offset});
 }
 
-template <typename Reader>
+template <typename Reader, typename Dst>
 FORCE_INLINE void read_input_row(
     Noc noc,
     const Reader& reader,
     uint32_t page_idx,
     uint32_t c_in_offset_bytes,
     uint32_t in_row_size_bytes,
-    const experimental::CB& dst,
+    const Dst& dst,
     uint32_t dst_offset,
-    uint32_t size_bytes) {
+    uint32_t size_bytes,
+    uint32_t trid) {
     if constexpr (Reader::DSpec::tensor_shape_static) {
         if constexpr ((reader.dspec().rank() > 1) && (reader.dspec().tensor_shape()[1] > 1)) {
             // Width/block sharded RowMajor tensors may split a logical row across multiple pages.
@@ -58,34 +62,54 @@ FORCE_INLINE void read_input_row(
             const uint32_t in_offset_bytes = c_in_offset_bytes - (col_page_idx * in_row_size_bytes);
             ASSERT(col_page_idx < width_in_pages);
             const uint32_t in_page_id = page_idx * width_in_pages + col_page_idx;
-            noc.async_read(
-                reader,
-                dst,
-                size_bytes,
-                {.page_id = in_page_id, .offset_bytes = in_offset_bytes},
-                {.offset_bytes = dst_offset});
+            if (trid != 0) {
+                noc.async_read<NocOptions::TXN_ID>(
+                    reader,
+                    dst,
+                    size_bytes,
+                    {.page_id = in_page_id, .offset_bytes = in_offset_bytes},
+                    {.offset_bytes = dst_offset},
+                    {.trid = trid});
+            } else {
+                noc.async_read(
+                    reader,
+                    dst,
+                    size_bytes,
+                    {.page_id = in_page_id, .offset_bytes = in_offset_bytes},
+                    {.offset_bytes = dst_offset});
+            }
             return;
         }
     }
 
-    noc.async_read(
-        reader,
-        dst,
-        size_bytes,
-        {.page_id = page_idx, .offset_bytes = c_in_offset_bytes},
-        {.offset_bytes = dst_offset});
+    if (trid != 0) {
+        noc.async_read<NocOptions::TXN_ID>(
+            reader,
+            dst,
+            size_bytes,
+            {.page_id = page_idx, .offset_bytes = c_in_offset_bytes},
+            {.offset_bytes = dst_offset},
+            {.trid = trid});
+    } else {
+        noc.async_read(
+            reader,
+            dst,
+            size_bytes,
+            {.page_id = page_idx, .offset_bytes = c_in_offset_bytes},
+            {.offset_bytes = dst_offset});
+    }
 }
 
-template <uint32_t dram_read_alignment, typename Reader>
+template <uint32_t dram_read_alignment, typename Reader, typename Dst>
 FORCE_INLINE void read_input_row_staged_from_dram(
     Noc noc,
     const Reader& reader,
     uint32_t page_idx,
     uint32_t c_in_offset_bytes,
-    const experimental::CB& dst,
+    const Dst& dst,
     uint32_t dst_offset,
     uint32_t size_bytes,
-    const experimental::CB& scratch_cb) {
+    uint32_t scratch_unaligned) {
     static_assert(Reader::DSpec::is_interleaved && Reader::DSpec::is_dram);
     static_assert(dram_read_alignment > 0);
     static_assert((dram_read_alignment & (dram_read_alignment - 1)) == 0);
@@ -99,19 +123,18 @@ FORCE_INLINE void read_input_row_staged_from_dram(
     const uint32_t aligned_c_in_offset_bytes = c_in_offset_bytes - src_align_offset;
     const uint32_t aligned_read_size = (src_align_offset + size_bytes + alignment_mask) & ~alignment_mask;
 
-    const uint32_t scratch_unaligned = scratch_cb.get_write_ptr();
     const uint32_t scratch_l1_addr = (scratch_unaligned + alignment_mask) & ~alignment_mask;
 
     noc.async_read(
         reader,
-        scratch_cb,
+        CoreLocalMem<uint32_t>(scratch_l1_addr),
         aligned_read_size,
         {.page_id = page_idx, .offset_bytes = aligned_c_in_offset_bytes},
-        {.offset_bytes = scratch_l1_addr - scratch_unaligned});
+        {});
     // Scratch must be populated before it is used as the source for the local L1 copy.
     noc.async_read_barrier();
 
-    // The scratch CB is a single staging page reused by each call.  After issuing the
+    // The scratch is a single staging page reused by each call.  After issuing the
     // local copy, drain it before returning so the next staged read cannot overwrite
     // scratch while it is still the source for an in-flight L1->L1 read.
     UnicastEndpoint self_ep;
@@ -124,28 +147,29 @@ FORCE_INLINE void read_input_row_staged_from_dram(
     noc.async_read_barrier();
 }
 
-template <bool EnableDramReadStaging, uint32_t dram_read_alignment, typename Reader>
+template <bool EnableDramReadStaging, uint32_t dram_read_alignment, typename Reader, typename Dst>
 FORCE_INLINE void read_input_row_maybe_staged(
     Noc noc,
     const Reader& reader,
     uint32_t page_idx,
     uint32_t c_in_offset_bytes,
     uint32_t in_row_size_bytes,
-    const experimental::CB& dst,
+    const Dst& dst,
     uint32_t dst_offset,
     uint32_t size_bytes,
-    const experimental::CB& scratch_cb) {
+    uint32_t dram_read_scratch_base,
+    uint32_t trid = 0) {
     if constexpr (EnableDramReadStaging && Reader::DSpec::is_interleaved && Reader::DSpec::is_dram) {
         read_input_row_staged_from_dram<dram_read_alignment>(
-            noc, reader, page_idx, c_in_offset_bytes, dst, dst_offset, size_bytes, scratch_cb);
+            noc, reader, page_idx, c_in_offset_bytes, dst, dst_offset, size_bytes, dram_read_scratch_base);
     } else {
-        read_input_row(noc, reader, page_idx, c_in_offset_bytes, in_row_size_bytes, dst, dst_offset, size_bytes);
+        read_input_row(noc, reader, page_idx, c_in_offset_bytes, in_row_size_bytes, dst, dst_offset, size_bytes, trid);
     }
 }
 
-// Manages chunked CB writes: reserves TILE_HEIGHT pages, tracks patches written,
+// Manages chunked DFB writes: reserves TILE_HEIGHT entries, tracks patches written,
 // pushes when full, and flushes remaining at the end of a block.
-template <uint32_t cb_id, uint32_t padded_page_bytes, uint32_t patch_pad_bytes>
+template <typename DFB, uint32_t padded_page_bytes, uint32_t patch_pad_bytes>
 struct ChunkWriter {
     static constexpr uint32_t chunk_max = 32;  // TILE_HEIGHT
     uint32_t remaining;
@@ -153,9 +177,9 @@ struct ChunkWriter {
     uint32_t in_chunk;
     uint32_t write_offset;
     Noc noc;
-    experimental::CB cb;
+    DFB& cb;
 
-    ChunkWriter(Noc n) : noc(n), cb(cb_id) {}
+    ChunkWriter(Noc n, DFB& dfb) : noc(n), cb(dfb) {}
 
     void init(uint32_t total_patches) {
         remaining = total_patches;
@@ -234,7 +258,7 @@ struct CoalescedRowLayout {
     }
 };
 
-// Copy one (t, h) row of patches from the L1 shard into the vol2col CB.
+// Copy one (t, h) row of patches from the L1 shard into the vol2col DFB.
 // Iterates over w positions in [w_block, w_block_end), extracting kT×kH×kW patches
 // via one_packet NOC reads.  Calls chunk.advance() after each patch.
 template <
@@ -245,9 +269,7 @@ template <
     uint32_t H_shard_max_W_shard_max,
     uint32_t W_shard_max,
     uint32_t stride_w,
-    uint32_t cb_id,
-    uint32_t padded_page_bytes,
-    uint32_t patch_pad_bytes>
+    typename Chunk>
 void vol2col_shard_to_cb(
     Noc noc,
     uint32_t shard_l1_base,
@@ -255,7 +277,7 @@ void vol2col_shard_to_cb(
     uint32_t h_base,
     uint32_t w_block,
     uint32_t w_block_end,
-    ChunkWriter<cb_id, padded_page_bytes, patch_pad_bytes>& chunk) {
+    Chunk& chunk) {
     constexpr uint32_t kW_bytes = kW * C_in_block_bytes;
     experimental::set_read_state<kW_bytes>(noc, shard_l1_base);
     for (uint32_t w = w_block; w < w_block_end; w++) {
@@ -286,19 +308,18 @@ template <
     uint32_t W_shard_max,
     uint32_t kW,
     uint32_t stride_w>
-void shift_retained_w_columns(
-    Noc noc, const experimental::CB& shard_cb, uint32_t T_shard_cur, uint32_t h_rows_gathered) {
+void shift_retained_w_columns(Noc noc, uint32_t shard_l1_base, uint32_t T_shard_cur, uint32_t h_rows_gathered) {
     constexpr uint32_t overlap_w = kW > stride_w ? kW - stride_w : 0;
     constexpr uint32_t shift_bytes = overlap_w * C_in_block_bytes;
     constexpr uint32_t src_off = (W_shard_max - overlap_w) * C_in_block_bytes;
     UnicastEndpoint self_ep;
-    const uint32_t shard_l1_base = shard_cb.get_write_ptr();
+    const CoreLocalMem<uint32_t> shard(shard_l1_base);
     for (uint32_t t_local = 0; t_local < T_shard_cur; t_local++) {
         for (uint32_t h_local = 0; h_local < h_rows_gathered; h_local++) {
             const uint32_t row_base = (t_local * H_shard_max_W_shard_max + h_local * W_shard_max) * C_in_block_bytes;
             noc.async_read(
                 self_ep,
-                shard_cb,
+                shard,
                 shift_bytes,
                 experimental::local_addr(shard_l1_base + row_base + src_off, noc.get_noc_id()),
                 {.offset_bytes = row_base});
@@ -356,8 +377,8 @@ void gather_rows_to_shard(
     const Reader& in_reader,
     const HaloReader& halo_reader,
     uint32_t halo_frame_base,
-    const experimental::CB& shard_cb,
-    const experimental::CB& dram_read_scratch_cb,
+    uint32_t shard_l1_base,
+    uint32_t dram_read_scratch_base,
     uint32_t batch_page_base,
     uint32_t c_in_offset_bytes,
     int32_t t_shard_start,
@@ -368,6 +389,7 @@ void gather_rows_to_shard(
     int32_t w_shard_start,
     uint32_t w_col_start,
     uint32_t w_count) {
+    const CoreLocalMem<uint32_t> shard(shard_l1_base);
     // N_TRIDS == 0 is a compile-time sentinel: the host-side classifier disabled the trid
     // ring for this shape (compute-bound or scratch-backed reader mode — see
     // conv3d_program_factory.cpp).  In that case all ring code is constexpr-elided and the
@@ -406,15 +428,16 @@ void gather_rows_to_shard(
             for (uint32_t w_idx = 0; w_idx < w_count; w_idx++) {
                 const int32_t w_in = w_shard_start + static_cast<int32_t>(w_col_start + w_idx);
                 // Trid ring: free this slot if it's been used N_TRIDS reads ago, then tag the
-                // upcoming read with this iteration's trid.  Both N_TRIDS==0 (host-disabled)
-                // and use_ring=false (small-burst fallback) bypass; the constexpr branch keeps
-                // the disabled binary clean.
+                // upcoming read with this iteration's trid (0 = untagged).  Both N_TRIDS==0
+                // (host-disabled) and use_ring=false (small-burst fallback) bypass; the constexpr
+                // branch keeps the disabled binary clean.
+                uint32_t trid = 0;
                 if constexpr (N_TRIDS != 0) {
                     if (use_ring) {
                         if (issued >= N_TRIDS) {
-                            experimental::async_read_barrier_with_trid(noc, trid_for(issued - N_TRIDS));
+                            noc.async_read_barrier<NocOptions::TXN_ID>({.trid = trid_for(issued - N_TRIDS)});
                         }
-                        experimental::set_read_trid(noc, trid_for(issued));
+                        trid = trid_for(issued);
                     }
                 }
                 if constexpr (check_padding) {
@@ -432,7 +455,7 @@ void gather_rows_to_shard(
                         }
                     }
                     if (logical_masked) {
-                        zeroPad<C_in_block_bytes>(noc, shard_cb, shard_offset);
+                        zeroPad<C_in_block_bytes>(noc, shard, shard_offset);
                     } else {
                         const bool w_outside = (w_in < 0 || w_in >= static_cast<int32_t>(W_in));
                         const bool in_padding = t_outside || h_outside || w_outside;
@@ -441,7 +464,7 @@ void gather_rows_to_shard(
                                 // Temporal boundary stays zero; spatial boundary reads
                                 // the neighbor's stick from the compact [Htop|Hbot|Wleft|Wright] halo buffer.
                                 if (t_outside) {
-                                    zeroPad<C_in_block_bytes>(noc, shard_cb, shard_offset);
+                                    zeroPad<C_in_block_bytes>(noc, shard, shard_offset);
                                 } else {
                                     const uint32_t frame = halo_frame_base + static_cast<uint32_t>(t_in);
                                     uint32_t halo_page;
@@ -477,13 +500,14 @@ void gather_rows_to_shard(
                                         halo_page,
                                         c_in_offset_bytes,
                                         in_row_size_bytes,
-                                        shard_cb,
+                                        shard,
                                         shard_offset,
                                         C_in_block_bytes,
-                                        dram_read_scratch_cb);
+                                        dram_read_scratch_base,
+                                        trid);
                                 }
                             } else if constexpr (is_padding_zeros) {
-                                zeroPad<C_in_block_bytes>(noc, shard_cb, shard_offset);
+                                zeroPad<C_in_block_bytes>(noc, shard, shard_offset);
                             } else {
                                 const int32_t w_clamped = clampIndex(w_in, 0, static_cast<int32_t>(W_in) - 1);
                                 const uint32_t page_idx =
@@ -495,10 +519,11 @@ void gather_rows_to_shard(
                                     page_idx,
                                     c_in_offset_bytes,
                                     in_row_size_bytes,
-                                    shard_cb,
+                                    shard,
                                     shard_offset,
                                     C_in_block_bytes,
-                                    dram_read_scratch_cb);
+                                    dram_read_scratch_base,
+                                    trid);
                             }
                         } else {
                             const uint32_t page_idx = batch_page_base + static_cast<uint32_t>(t_in) * H_in_W_in +
@@ -509,10 +534,11 @@ void gather_rows_to_shard(
                                 page_idx,
                                 c_in_offset_bytes,
                                 in_row_size_bytes,
-                                shard_cb,
+                                shard,
                                 shard_offset,
                                 C_in_block_bytes,
-                                dram_read_scratch_cb);
+                                dram_read_scratch_base,
+                                trid);
                         }
                     }  // end logical_masked else
                 } else {
@@ -530,7 +556,7 @@ void gather_rows_to_shard(
                         }
                     }
                     if (logical_masked) {
-                        zeroPad<C_in_block_bytes>(noc, shard_cb, shard_offset);
+                        zeroPad<C_in_block_bytes>(noc, shard, shard_offset);
                     } else {
                         const uint32_t page_idx = batch_page_base + static_cast<uint32_t>(t_in) * H_in_W_in +
                                                   static_cast<uint32_t>(h_in) * W_in + static_cast<uint32_t>(w_in);
@@ -540,10 +566,11 @@ void gather_rows_to_shard(
                             page_idx,
                             c_in_offset_bytes,
                             in_row_size_bytes,
-                            shard_cb,
+                            shard,
                             shard_offset,
                             C_in_block_bytes,
-                            dram_read_scratch_cb);
+                            dram_read_scratch_base,
+                            trid);
                     }
                 }
                 if constexpr (N_TRIDS != 0) {
@@ -562,11 +589,14 @@ void gather_rows_to_shard(
             // trid_for(issued - to_drain).
             const uint32_t to_drain = issued < N_TRIDS ? issued : N_TRIDS;
             for (uint32_t k = 0; k < to_drain; k++) {
-                experimental::async_read_barrier_with_trid(noc, trid_for(issued - to_drain + k));
+                noc.async_read_barrier<NocOptions::TXN_ID>({.trid = trid_for(issued - to_drain + k)});
             }
-            // Restore untagged state so vol2col / pre_zero / shift reads (which use trid 0)
-            // don't get accounted against a stale per-trid counter.
-            experimental::set_read_trid(noc, 0);
+            // The read cmd buf's packet tag is sticky: restore trid 0 so the untagged vol2col / shift
+            // reads that follow are not counted against a ring trid. Setting read state is the Noc API's
+            // only tag write without a transfer; vol2col_shard_to_cb sets its own read state before reading.
+            UnicastEndpoint self_ep;
+            noc.set_async_read_state<NocOptions::TXN_ID>(
+                self_ep, 0, experimental::local_addr(shard_l1_base, noc.get_noc_id()), {.trid = 0});
         } else {
             // Small-burst fallback: ring code never set a trid this call, so no reset needed.
             noc.async_read_barrier();
@@ -593,7 +623,6 @@ template <
 void gather_rows_to_shard_coalesced(
     Noc noc,
     const Reader& in_reader,
-    const experimental::CB& shard_cb,
     uint32_t shard_l1_base,
     uint32_t scratch_row_offset,
     uint32_t batch_page_base,
@@ -614,6 +643,7 @@ void gather_rows_to_shard_coalesced(
     ASSERT(w_count > NUM_DRAM_BANKS);
     ASSERT(scratch_rows > 0);
 
+    const CoreLocalMem<uint32_t> shard(shard_l1_base);
     CoalescedRowLayout<C_in_block_bytes> row_layout;
     row_layout.compute(w_count);
 
@@ -641,7 +671,7 @@ void gather_rows_to_shard_coalesced(
                 }
                 noc.async_read(
                     in_reader,
-                    shard_cb,
+                    shard,
                     pages * C_in_block_bytes,
                     {.page_id = page_base + w_col_start + slot, .offset_bytes = 0},
                     {.offset_bytes = scratch_base + row_layout.slot_chunk_offset[slot]});
@@ -663,12 +693,12 @@ void gather_rows_to_shard_coalesced(
                 const uint32_t src_l1_addr = shard_l1_base + scratch_base + row_layout.offset_for_w(w_idx);
                 const uint32_t dst_offset = row_base + (w_col_start + w_idx) * C_in_block_bytes;
                 if constexpr (C_in_block_bytes <= NOC_MAX_BURST_SIZE) {
-                    experimental::read_with_state(noc, shard_cb, src_l1_addr, {.offset_bytes = dst_offset});
+                    experimental::read_with_state(noc, shard, src_l1_addr, {.offset_bytes = dst_offset});
                 } else {
                     UnicastEndpoint self_ep;
                     noc.async_read(
                         self_ep,
-                        shard_cb,
+                        shard,
                         C_in_block_bytes,
                         experimental::local_addr(src_l1_addr, noc.get_noc_id()),
                         {.offset_bytes = dst_offset});
@@ -713,9 +743,8 @@ void gather_rows_to_shard_selected(
     const Reader& in_reader,
     const HaloReader& halo_reader,
     uint32_t halo_frame_base,
-    const experimental::CB& shard_cb,
-    const experimental::CB& dram_read_scratch_cb,
-    [[maybe_unused]] uint32_t shard_l1_base,
+    uint32_t shard_l1_base,
+    uint32_t dram_read_scratch_base,
     [[maybe_unused]] uint32_t coalesced_scratch_offset,
     bool all_in_bounds,
     [[maybe_unused]] bool use_coalesced,
@@ -742,7 +771,6 @@ void gather_rows_to_shard_selected(
                 GatherTrids>(
                 noc,
                 in_reader,
-                shard_cb,
                 shard_l1_base,
                 coalesced_scratch_offset,
                 batch_page_base,
@@ -794,8 +822,8 @@ void gather_rows_to_shard_selected(
             in_reader,
             halo_reader,
             halo_frame_base,
-            shard_cb,
-            dram_read_scratch_cb,
+            shard_l1_base,
+            dram_read_scratch_base,
             batch_page_base,
             c_in_offset_bytes,
             t_shard_start,
@@ -815,103 +843,84 @@ void gather_rows_to_shard_selected(
 }
 
 void kernel_main() {
-    constexpr uint32_t cb_vol2col = get_compile_time_arg_val(0);
-    constexpr uint32_t N = get_compile_time_arg_val(1);
-    constexpr uint32_t T_in = get_compile_time_arg_val(2);
-    constexpr uint32_t H_in = get_compile_time_arg_val(3);
-    constexpr uint32_t W_in = get_compile_time_arg_val(4);
-    constexpr uint32_t C_in = get_compile_time_arg_val(5);
-    constexpr uint32_t T_out = get_compile_time_arg_val(6);
-    constexpr uint32_t H_out = get_compile_time_arg_val(7);
-    constexpr uint32_t W_out = get_compile_time_arg_val(8);
-    constexpr uint32_t C_out = get_compile_time_arg_val(9);
-    constexpr uint32_t padding_t = get_compile_time_arg_val(10);
-    constexpr uint32_t padding_h = get_compile_time_arg_val(11);
-    constexpr uint32_t padding_w = get_compile_time_arg_val(12);
-    constexpr uint32_t kT = get_compile_time_arg_val(13);
-    constexpr uint32_t kH = get_compile_time_arg_val(14);
-    constexpr uint32_t kW = get_compile_time_arg_val(15);
-    constexpr uint32_t T_block_size = get_compile_time_arg_val(16);
-    constexpr uint32_t H_block_size = get_compile_time_arg_val(17);
-    constexpr uint32_t W_block_size = get_compile_time_arg_val(18);
-    constexpr uint32_t C_out_num_blocks = get_compile_time_arg_val(19);
-    constexpr uint32_t in_row_size_bytes = get_compile_time_arg_val(20);
-    constexpr uint32_t C_in_block_bytes = get_compile_time_arg_val(21);
-    constexpr uint32_t out_row_size_bytes = get_compile_time_arg_val(22);
-    constexpr bool is_padding_zeros = get_compile_time_arg_val(23) == 1;
-    constexpr uint32_t semaphore_id = get_compile_time_arg_val(24);
-    constexpr uint32_t stride_t = get_compile_time_arg_val(25);
-    constexpr uint32_t stride_h = get_compile_time_arg_val(26);
-    constexpr uint32_t stride_w = get_compile_time_arg_val(27);
-    constexpr uint32_t dilation_t = get_compile_time_arg_val(28);
-    constexpr uint32_t dilation_h = get_compile_time_arg_val(29);
-    constexpr uint32_t dilation_w = get_compile_time_arg_val(30);
+    constexpr uint32_t N = get_arg(args::N);
+    constexpr uint32_t T_in = get_arg(args::T_in);
+    constexpr uint32_t H_in = get_arg(args::H_in);
+    constexpr uint32_t W_in = get_arg(args::W_in);
+    constexpr uint32_t padding_t = get_arg(args::padding_t);
+    constexpr uint32_t padding_h = get_arg(args::padding_h);
+    constexpr uint32_t padding_w = get_arg(args::padding_w);
+    constexpr uint32_t kT = get_arg(args::kT);
+    constexpr uint32_t kH = get_arg(args::kH);
+    constexpr uint32_t kW = get_arg(args::kW);
+    constexpr uint32_t T_block_size = get_arg(args::T_block_size);
+    constexpr uint32_t H_block_size = get_arg(args::H_block_size);
+    constexpr uint32_t W_block_size = get_arg(args::W_block_size);
+    constexpr uint32_t in_row_size_bytes = get_arg(args::in_row_size_bytes);
+    constexpr uint32_t C_in_block_bytes = get_arg(args::C_in_block_bytes);
+    constexpr bool is_padding_zeros = get_arg(args::is_padding_zeros) == 1;
+    constexpr uint32_t stride_t = get_arg(args::stride_t);
+    constexpr uint32_t stride_h = get_arg(args::stride_h);
+    constexpr uint32_t stride_w = get_arg(args::stride_w);
+    constexpr uint32_t dilation_t = get_arg(args::dilation_t);
+    constexpr uint32_t dilation_h = get_arg(args::dilation_h);
+    constexpr uint32_t dilation_w = get_arg(args::dilation_w);
     // L1 prefetch buffer parameters
-    constexpr uint32_t cb_input_shard = get_compile_time_arg_val(31);
-    constexpr uint32_t T_shard_max = get_compile_time_arg_val(32);
-    constexpr uint32_t H_shard_max = get_compile_time_arg_val(33);
-    constexpr uint32_t W_shard_max = get_compile_time_arg_val(34);
+    constexpr uint32_t T_shard_max = get_arg(args::T_shard_max);
+    constexpr uint32_t H_shard_max = get_arg(args::H_shard_max);
+    constexpr uint32_t W_shard_max = get_arg(args::W_shard_max);
 
-    // Padding bytes to append after each patch row to reach tile-aligned CB page width
-    constexpr uint32_t patch_pad_bytes = get_compile_time_arg_val(35);
+    // Padding bytes to append after each patch row to reach tile-aligned DFB entry width
+    constexpr uint32_t patch_pad_bytes = get_arg(args::patch_pad_bytes);
     // Trid-ring depth for gather_rows_to_shard.  See plan in conv3d_gather_trid_pipeline_plan.md.
-    constexpr uint32_t gather_trids = get_compile_time_arg_val(36);
-    constexpr bool enable_coalesced_shard_reads = get_compile_time_arg_val(37) == 1;
-    constexpr uint32_t coalesced_scratch_rows = get_compile_time_arg_val(38);
-    constexpr uint32_t cb_dram_read_scratch = get_compile_time_arg_val(39);
-    constexpr bool enable_dram_read_staging = get_compile_time_arg_val(40) == 1;
-    constexpr uint32_t dram_read_alignment = get_compile_time_arg_val(41);
+    constexpr uint32_t gather_trids = get_arg(args::gather_trids);
+    constexpr bool enable_coalesced_shard_reads = get_arg(args::enable_coalesced_shard_reads) == 1;
+    constexpr uint32_t coalesced_scratch_rows = get_arg(args::coalesced_scratch_rows);
+    constexpr bool enable_dram_read_staging = get_arg(args::enable_dram_read_staging) == 1;
+    constexpr uint32_t dram_read_alignment = get_arg(args::dram_read_alignment);
     // The staged DRAM read issues untagged reads; the factory never pairs it with the trid ring.
     static_assert(
         !(enable_dram_read_staging && gather_trids != 0), "DRAM read staging and the trid ring are exclusive");
-    constexpr bool halo_mode = get_compile_time_arg_val(42) == 1;
     // Logical-pad masking
-    constexpr bool mask_mode = get_compile_time_arg_val(43) == 1;
-    constexpr uint32_t logical_h_mask = get_compile_time_arg_val(44);
-    constexpr uint32_t logical_w_mask = get_compile_time_arg_val(45);
-    constexpr uint32_t cb_pad_offset = get_compile_time_arg_val(46);
+    constexpr bool mask_mode = get_arg(args::mask_mode) == 1;
+    constexpr uint32_t logical_h_mask = get_arg(args::logical_h_mask);
+    constexpr uint32_t logical_w_mask = get_arg(args::logical_w_mask);
     constexpr uint32_t padded_page_bytes = kT * kH * kW * C_in_block_bytes + patch_pad_bytes;
 
-    // Load input/output addresses and range parameters
-    uint32_t argidx = 0;
-    const uint32_t in_addr = get_arg_val<uint32_t>(argidx++);
-    const uint32_t c_in_block_start = get_arg_val<uint32_t>(argidx++);
-    const uint32_t c_in_block_end = get_arg_val<uint32_t>(argidx++);
-    const uint32_t c_out_block_start = get_arg_val<uint32_t>(argidx++);
-    const uint32_t c_out_block_end = get_arg_val<uint32_t>(argidx++);
-    const uint32_t t_out_start = get_arg_val<uint32_t>(argidx++);
-    const uint32_t t_out_end = get_arg_val<uint32_t>(argidx++);
-    const uint32_t h_out_start = get_arg_val<uint32_t>(argidx++);
-    const uint32_t h_out_end = get_arg_val<uint32_t>(argidx++);
-    const uint32_t w_out_start = get_arg_val<uint32_t>(argidx++);
-    const uint32_t w_out_end = get_arg_val<uint32_t>(argidx++);
-    // Trailing halo buffer address (halo mode only), then the per-device offset addr (mask mode only).
-    const uint32_t halo_addr = halo_mode ? get_arg_val<uint32_t>(argidx++) : 0u;
-    const uint32_t pad_offset_addr = mask_mode ? get_arg_val<uint32_t>(argidx++) : 0u;
+    // Range parameters
+    const uint32_t c_in_block_start = get_arg(args::c_in_block_start);
+    const uint32_t c_in_block_end = get_arg(args::c_in_block_end);
+    const uint32_t c_out_block_start = get_arg(args::c_out_block_start);
+    const uint32_t c_out_block_end = get_arg(args::c_out_block_end);
+    const uint32_t t_out_start = get_arg(args::t_out_start);
+    const uint32_t t_out_end = get_arg(args::t_out_end);
+    const uint32_t h_out_start = get_arg(args::h_out_start);
+    const uint32_t h_out_end = get_arg(args::h_out_end);
+    const uint32_t w_out_start = get_arg(args::w_out_start);
+    const uint32_t w_out_end = get_arg(args::w_out_end);
 
-    // Tensor accessor for input tensor (CT args 42..46 are scalar flags; input accessor starts at 47).
-    constexpr auto in_args = TensorAccessorArgs<47>();
-    const auto in_reader = TensorAccessor(in_args, in_addr);
-    // Halo buffer accessor follows the input accessor.
-    constexpr auto halo_args = TensorAccessorArgs<in_args.next_compile_time_args_offset()>();
-    const auto halo_reader = TensorAccessor(halo_args, halo_addr);
+    const auto in_reader = TensorAccessor(tensor::input);
+#ifdef HALO_MODE
+    constexpr bool halo_mode = true;
+    const auto halo_reader = TensorAccessor(tensor::halo);
+#else
+    // Without a halo buffer the gather never reads halo_reader.
+    constexpr bool halo_mode = false;
+    const auto& halo_reader = in_reader;
+#endif
     // Reset mask globals every invocation
     g_mask_h_start = 0;
     g_mask_w_start = 0;
-    // Per-device [h_start, w_start] offset accessor follows the halo accessor
+    // Per-device [h_start, w_start] offset page
     if constexpr (mask_mode) {
-        constexpr auto offset_args = TensorAccessorArgs<halo_args.next_compile_time_args_offset()>();
-        const auto offset_reader = TensorAccessor(offset_args, pad_offset_addr);
+        const auto offset_reader = TensorAccessor(*tensor::get_token_if_present<"pad_offset">());
+        const Scratchpad<volatile uint32_t> pad_offset(*scratch::get_token_if_present<"pad_offset_scratch">());
         Noc off_noc;
-        experimental::CB pad_off_cb(cb_pad_offset);
-        pad_off_cb.reserve_back(1);
-        const uint32_t off_l1 = pad_off_cb.get_write_ptr();
         off_noc.async_read(
-            offset_reader, pad_off_cb, 2u * sizeof(uint32_t), {.page_id = 0, .offset_bytes = 0}, {.offset_bytes = 0});
+            offset_reader, pad_offset, 2u * sizeof(uint32_t), {.page_id = 0, .offset_bytes = 0}, {.offset_bytes = 0});
         off_noc.async_read_barrier();
-        CoreLocalMem<volatile uint32_t> off_p(off_l1);
-        g_mask_h_start = off_p[0];
-        g_mask_w_start = off_p[1];
+        g_mask_h_start = pad_offset[0];
+        g_mask_w_start = pad_offset[1];
     }
 
     // Compact halo section bases (pages), layout [H-top | H-bot | W-left | W-right]
@@ -923,6 +932,7 @@ void kernel_main() {
     constexpr uint32_t halo_wright_base = halo_wleft_base + halo_outer * padding_w * halo_h_total;
 
     Noc noc;
+    DataflowBuffer vol2col_rm(dfb::vol2col_rm);
 
     constexpr uint32_t num_patches = T_block_size * H_block_size * W_block_size;
     constexpr uint32_t H_in_W_in = H_in * W_in;
@@ -933,19 +943,17 @@ void kernel_main() {
     constexpr bool use_l1_prefetch = (T_shard_max > 0);
     constexpr uint32_t H_shard_max_W_shard_max = H_shard_max * W_shard_max;
 
-    // Reserve shard buffer once (used as scratch space, not streaming CB)
-    experimental::CB shard_cb(cb_input_shard);
-    experimental::CB dram_read_scratch_cb(cb_dram_read_scratch);
+    // The shard and the DRAM read staging page are this kernel's scratchpads.
+    uint32_t dram_read_scratch_base = 0;
     if constexpr (enable_dram_read_staging) {
-        dram_read_scratch_cb.reserve_back(1);
+        const Scratchpad<uint32_t> dram_read_scratch(*scratch::get_token_if_present<"dram_read_scratch">());
+        dram_read_scratch_base =
+            static_cast<uint32_t>(local_mem::detail::AddressAccess::address(dram_read_scratch.local_mem()));
     }
     uint32_t shard_l1_base = 0;
     if constexpr (use_l1_prefetch) {
-        constexpr uint32_t shard_total = T_shard_max * H_shard_max_W_shard_max;
-        constexpr uint32_t coalesced_scratch_pages =
-            enable_coalesced_shard_reads ? coalesced_scratch_rows * W_shard_max : 0;
-        shard_cb.reserve_back(shard_total + coalesced_scratch_pages);
-        shard_l1_base = shard_cb.get_write_ptr();
+        const Scratchpad<uint32_t> input_shard(*scratch::get_token_if_present<"input_shard">());
+        shard_l1_base = static_cast<uint32_t>(local_mem::detail::AddressAccess::address(input_shard.local_mem()));
     }
 
     // Process each batch element
@@ -1027,7 +1035,7 @@ void kernel_main() {
                                         H_shard_max_W_shard_max,
                                         W_shard_max,
                                         kW,
-                                        stride_w>(noc, shard_cb, T_shard_cur, h_rows_gathered);
+                                        stride_w>(noc, shard_l1_base, T_shard_cur, h_rows_gathered);
 
                                     // Gather new W columns for existing h-rows
                                     const uint32_t new_w_cols = W_shard_cur - overlap_w;
@@ -1060,9 +1068,8 @@ void kernel_main() {
                                         in_reader,
                                         halo_reader,
                                         batch_idx * T_in,
-                                        shard_cb,
-                                        dram_read_scratch_cb,
                                         shard_l1_base,
+                                        dram_read_scratch_base,
                                         coalesced_scratch_offset,
                                         shard_all_in_bounds,
                                         shard_all_in_bounds && new_w_cols > NUM_DRAM_BANKS,
@@ -1079,7 +1086,8 @@ void kernel_main() {
                                         coalesced_scratch_rows);
                                 }
 
-                                ChunkWriter<cb_vol2col, padded_page_bytes, patch_pad_bytes> chunk(noc);
+                                ChunkWriter<decltype(vol2col_rm), padded_page_bytes, patch_pad_bytes> chunk(
+                                    noc, vol2col_rm);
                                 chunk.init(num_patches);
 
                                 for (uint32_t t = t_block; t < t_block_end; t++) {
@@ -1119,9 +1127,8 @@ void kernel_main() {
                                                 in_reader,
                                                 halo_reader,
                                                 batch_idx * T_in,
-                                                shard_cb,
-                                                dram_read_scratch_cb,
                                                 shard_l1_base,
+                                                dram_read_scratch_base,
                                                 coalesced_scratch_offset,
                                                 shard_all_in_bounds,
                                                 coalesce_this_block,
@@ -1148,11 +1155,7 @@ void kernel_main() {
                                             C_in_block_bytes,
                                             H_shard_max_W_shard_max,
                                             W_shard_max,
-                                            stride_w,
-                                            cb_vol2col,
-                                            padded_page_bytes,
-                                            patch_pad_bytes>(
-                                            noc, shard_l1_base, t_base, h_base, w_block, w_block_end, chunk);
+                                            stride_w>(noc, shard_l1_base, t_base, h_base, w_block, w_block_end, chunk);
                                     }
                                 }
                                 chunk.flush();
@@ -1169,7 +1172,8 @@ void kernel_main() {
                                 const uint32_t w_block_s_start = w_block * stride_w;
                                 const uint32_t w_block_s_end = w_block_end * stride_w;
 
-                                ChunkWriter<cb_vol2col, padded_page_bytes, patch_pad_bytes> chunk(noc);
+                                ChunkWriter<decltype(vol2col_rm), padded_page_bytes, patch_pad_bytes> chunk(
+                                    noc, vol2col_rm);
                                 chunk.init(num_patches);
 
                                 for (uint32_t t = t_block_s_start; t < t_block_s_end; t += stride_t) {
@@ -1221,7 +1225,7 @@ void kernel_main() {
                                                             chunk.cb,
                                                             chunk.write_offset,
                                                             C_in_block_bytes,
-                                                            dram_read_scratch_cb);
+                                                            dram_read_scratch_base);
                                                         chunk.write_offset += C_in_block_bytes;
                                                     }
                                                 }

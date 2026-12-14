@@ -8,6 +8,7 @@ import os
 import yaml
 from dataclasses import dataclass
 from typing import Union
+import ttml
 from ttml.common.utils import get_tt_metal_runtime_root, validate_precision
 from ttml.fsdp import _compile_replicate_patterns
 
@@ -31,6 +32,8 @@ class DeviceConfig:
         self.device_ids = device_config.get("device_ids", None)
         self.enable_tp = device_config.get("enable_tp", False)
         self.enable_ddp = device_config.get("enable_ddp", False)
+        self.cp_config = ttml.autograd.read_cp_config(device_config)
+        self.enable_cp = self.cp_config is not None
         # MoE expert-parallel axis index in `mesh_shape`. -1 (default)
         # disables MoE-only EP; 0/1/... selects which mesh axis to partition the
         # MoE experts across. The axis is registered on the mesh under the name
@@ -50,6 +53,8 @@ class DeviceConfig:
         replicate = [] if replicate is None else replicate
         _compile_replicate_patterns(replicate, what="device_config.fsdp_replicate_params")
         self.fsdp_replicate_params = list(replicate)
+        if self.enable_cp and (self.enable_ddp or self.enable_fsdp or self.enable_sp):
+            raise ValueError("enable_cp runs alone or with enable_tp; DDP, FSDP and SP with CP are not supported yet")
 
     def total_devices(self) -> int:
         """Get total number of devices in mesh.

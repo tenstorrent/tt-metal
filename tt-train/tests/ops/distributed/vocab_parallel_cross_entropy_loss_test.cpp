@@ -490,7 +490,7 @@ TEST_F(ShardedCrossEntropyLossTest, MatchesNonShardedImplementation) {
 // cluster_axis = 1.  This exercises the grouped-by-tp_rank branch in
 // {select,subtract}_at_target's create_mesh_workload (the implicit-nullopt tests above
 // hit the per-coord branch on this 1x2 mesh because every coord has a distinct flat
-// tp_rank).  cluster_axis=1 also matches the production call site in nano_gpt.
+// tp_rank).  cluster_axis=1 is also the TP axis of the 2D DDP+TP training configs.
 TEST_F(ShardedCrossEntropyLossTest, MatchesNonShardedImplementationExplicitClusterAxis) {
     SKIP_FOR_WATCHER();
 

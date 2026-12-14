@@ -21,13 +21,10 @@ jobs:
             memory: 80Gi
             ephemeral-storage: 30Gi
     env:
-      - name: CHIP_ARCH
-        value: quasar
+      CHIP_ARCH: quasar
       # ttsim runs with slow (synchronous) dispatch and without SFPLOADMACRO kernels.
-      - name: TT_METAL_SLOW_DISPATCH_MODE
-        value: '1'
-      - name: TT_METAL_DISABLE_SFPLOADMACRO
-        value: '1'
+      TT_METAL_SLOW_DISPATCH_MODE: '1'
+      TT_METAL_DISABLE_SFPLOADMACRO: '1'
     steps:
       - id: setup
         kind: shell
@@ -62,13 +59,10 @@ jobs:
             memory: 80Gi
             ephemeral-storage: 30Gi
     env:
-      - name: CHIP_ARCH
-        value: quasar
+      CHIP_ARCH: quasar
       # ttsim runs with slow (synchronous) dispatch and without SFPLOADMACRO kernels.
-      - name: TT_METAL_SLOW_DISPATCH_MODE
-        value: '1'
-      - name: TT_METAL_DISABLE_SFPLOADMACRO
-        value: '1'
+      TT_METAL_SLOW_DISPATCH_MODE: '1'
+      TT_METAL_DISABLE_SFPLOADMACRO: '1'
     steps:
       - id: setup
         kind: shell

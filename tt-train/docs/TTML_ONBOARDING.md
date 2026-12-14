@@ -93,43 +93,9 @@ TTML aims for a **very similar API and developer experience** to PyTorch:
 
 ### WanDB Integration
 
-TTML supports Weights & Biases (wandb) for experiment tracking. Training metrics are automatically logged during training.
+Built-in Weights & Biases (wandb) logging is available only in the GRPO trainer: set `report_to="wandb"` in `GRPOConfig` and the built-in `GRPOMonitor` calls `wandb.init()` for you (project/entity/mode come from the `WANDB_PROJECT` / `WANDB_ENTITY` / `WANDB_MODE` env vars). See [GRPO_TRAINER.md](GRPO_TRAINER.md) for details.
 
-**Setup:**
-
-1. **Install wandb** (if not already installed):
-```bash
-pip install wandb
-```
-
-2. **Login to wandb** (first time only):
-```bash
-wandb login
-```
-
-3. **Configure in training config**:
-```yaml
-training_config:
-  project_name: "my_training_project"  # wandb project name
-```
-
-4. **Disable wandb** (if desired):
-```bash
-# Option 1: Use offline mode
-wandb offline
-
-# Option 2: Disable in code (C++ examples)
-# Pass -w 0 flag to disable wandb logging
-```
-
-**What gets logged:**
-- Training loss per step
-- Learning rate (if using scheduler)
-- Model parameters count
-- Training metrics (samples/sec, tokens/sec)
-
-**Example wandb dashboard:**
-See the [NanoGPT training example](https://wandb.ai/tenstorrent-ml/tt_train_nano_gpt) for a live dashboard.
+The NanoGPT example (Python `train.py`) does not log to wandb and has no flag to enable or disable it.
 
 
 ## **Getting Started**
@@ -261,25 +227,7 @@ print(f"Generated: {generated_text}")
 ctx.close_device()
 ```
 
-**Quick Command (C++):**
-
-The model configuration defaults to `tt-train/configs/model_configs/tinyllama_bpe.yaml`;
-pass `--model-config <path>` if your weights use a different one.
-
-```bash
-# Build the inference example
-cd "$TT_METAL_HOME"
-cmake --build build --target llama_inference
-
-# Run with pre-trained weights
-./build/tt-train/sources/examples/nano_gpt/llama_inference \
-  --model-path path/to/model.msgpack \
-  --prompt "1,2,3" \
-  --max-tokens 50
-```
-
 **Next Steps:**
-- See [llm_inference.ipynb](../sources/examples/llm_inference/llm_inference.ipynb) for a complete Jupyter notebook example
 - Try training your own model (see examples below)
 - Explore distributed training with multiple devices
 
@@ -438,15 +386,6 @@ python3 tt-train/sources/examples/train/train.py -c training_shakespeare_nanogpt
 
 # BPE tokenization (full 50k vocab, realistic parameter counts)
 python3 tt-train/sources/examples/train/train.py -c training_shakespeare_nanogpt_bpe.yaml
-```
-
-[Full C++ nanogpt training example](/tt-train/sources/examples/nano_gpt/main.cpp).
-
-To run the nanogpt C++ training example:
-```bash
-export TT_METAL_RUNTIME_ROOT=/path/to/tt-metal
-cd "$TT_METAL_RUNTIME_ROOT"
-./build/tt-train/sources/examples/nano_gpt/nano_gpt -c ./tt-train/configs/training_configs/training_shakespeare_nanogpt_char.yaml
 ```
 
 A complete language model training example:
@@ -733,38 +672,46 @@ class GPTMLP(AbstractModuleBase):
 
 #### C++ module
 C++ modules are fairly similar to Python modules, with one small difference: they require manual `register_module`, `register_tensor`, and `create_name` calls.
-[linear_module.hpp](/tt-train/sources/ttml/modules/linear_module.hpp), [linear_module.cpp](/tt-train/sources/ttml/modules/linear_module.cpp), [gpt_block.hpp](/tt-train/sources/ttml/modules/gpt_block.hpp), [gpt_block.cpp](/tt-train/sources/ttml/modules/gpt_block.cpp)
+[linear_module.hpp](/tt-train/sources/ttml/modules/linear_module.hpp), [linear_module.cpp](/tt-train/sources/ttml/modules/linear_module.cpp), [multi_layer_perceptron.hpp](/tt-train/sources/ttml/modules/multi_layer_perceptron.hpp), [multi_layer_perceptron.cpp](/tt-train/sources/ttml/modules/multi_layer_perceptron.cpp)
 
 ```cpp
-// gpt_block.hpp
-class GPTMLP : public modules::ModuleBase {
-    std::shared_ptr<LinearLayer> fc1;
-    std::shared_ptr<LinearLayer> fc2;
-    std::shared_ptr<DropoutLayer> dropout;
+// multi_layer_perceptron.hpp
+class MultiLayerPerceptron : public ModuleBase {
+private:
+    std::vector<std::shared_ptr<LinearLayer>> m_layers;
 
 public:
-    GPTMLP(uint32_t embedding_size, float dropout_prob);
+    explicit MultiLayerPerceptron(const MultiLayerPerceptronParameters& params);
 
-    [[nodiscard]] autograd::TensorPtr operator()(const autograd::TensorPtr& input) override;
+    [[nodiscard]] autograd::TensorPtr operator()(const autograd::TensorPtr& tensor) override;
 };
 
-// gpt_block.cpp
-GPTMLP::GPTMLP(uint32_t embedding_size, float dropout_prob) {
-    fc1 = std::make_shared<LinearLayer>(embedding_size, embedding_size * 4);
-    fc2 = std::make_shared<LinearLayer>(embedding_size * 4, embedding_size);
-    dropout = std::make_shared<DropoutLayer>(dropout_prob);
+// multi_layer_perceptron.cpp
+MultiLayerPerceptron::MultiLayerPerceptron(const MultiLayerPerceptronParameters& params) {
+    m_layers.reserve(params.hidden_features.size() + 1UL);
+    uint32_t current_input_features = params.input_features;
+    for (auto hidden_features : params.hidden_features) {
+        add_linear_layer(m_layers, current_input_features, hidden_features);
+        current_input_features = hidden_features;
+    }
+    add_linear_layer(m_layers, current_input_features, params.output_features);
 
-    create_name("gpt_mlp");
-    register_module(fc1, "fc1");
-    register_module(fc2, "fc2");
-    register_module(dropout, "dropout");
+    create_name("mlp");
+
+    for (size_t idx = 0; idx < m_layers.size(); ++idx) {
+        register_module(m_layers[idx], "layer_" + std::to_string(idx));
+    }
 }
 
-autograd::TensorPtr GPTMLP::operator()(const autograd::TensorPtr& input) {
-    auto x = (*fc1)(input);
-    x = ops::gelu(x);
-    x = (*fc2)(x);
-    x = (*dropout)(x);
+autograd::TensorPtr MultiLayerPerceptron::operator()(const autograd::TensorPtr& tensor) {
+    auto x = tensor;
+    for (size_t index = 0; index < m_layers.size(); ++index) {
+        x = (*m_layers[index])(x);
+        if (index + 1 != m_layers.size()) {
+            x = ops::relu(x);
+        }
+    }
+
     return x;
 }
 ```
@@ -1034,7 +981,7 @@ Profile kernel execution times and identify bottlenecks:
 export TT_METAL_RUNTIME_ROOT="$PWD"
 env -u TT_METAL_DPRINT_CORES \
 TT_METAL_WATCHER_NOINLINE=1 \
-python -m tracy -r -v -p ./build/tt-train/sources/examples/nano_gpt/nano_gpt \
+python -m tracy -r -v -p tt-train/sources/examples/train/train.py \
   --config tt-train/configs/training_configs/training_shakespeare_nanogpt_char.yaml
 ```
 
@@ -1150,7 +1097,6 @@ tt-train/
 │   │   │   ├── attention.hpp
 │   │   │   └── distributed/     # TP modules
 │   │   ├── models/              # Full model implementations
-│   │   │   ├── gpt2.hpp
 │   │   │   └── llama.hpp
 │   │   ├── optimizers/          # AdamW, SGD
 │   │   ├── schedulers/          # LR schedulers
@@ -1378,7 +1324,7 @@ export TT_METAL_RUNTIME_ROOT="$PWD"
 ./build_metal.sh -b Release --build-tt-train
 
 # Run with Tracy
-python -m tracy -r -v -p ./build/tt-train/sources/examples/nano_gpt/nano_gpt \
+python -m tracy -r -v -p tt-train/sources/examples/train/train.py \
   --config tt-train/configs/training_configs/training_shakespeare_nanogpt_char.yaml
 ```
 

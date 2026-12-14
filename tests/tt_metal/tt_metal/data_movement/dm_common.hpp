@@ -36,6 +36,12 @@ DramAddressInfo get_dram_address_and_size();
 // Function to compute physical constraints
 std::tuple<uint32_t, uint32_t, uint32_t> compute_physical_constraints(distributed::MeshDevice& mesh_device);
 
+// `size`, shrunk where needed so a grid of it starting at `start` fits in the device's worker grid
+CoreCoord fit_grid_size(distributed::MeshDevice& mesh_device, CoreCoord start, CoreCoord size);
+
+// `start`, moved toward the origin where needed so a grid of `size` starting there fits in the device's worker grid
+CoreCoord fit_grid_start(distributed::MeshDevice& mesh_device, CoreCoord start, CoreCoord size);
+
 }  // namespace tt::tt_metal::unit_tests::dm
 
 #endif  // DM_COMMON_HPP

@@ -41,9 +41,10 @@ void kernel_main() {
     ///////////////////////////////////////////////////
 
     size_t arg_idx = 0;
-    // Load the input tensor spec
+    // The host passes the id of the reduction CB first. Its write pointer is where the remote slots start.
     uint32_t reduction_input_cb_id = get_arg_val<address_t>(arg_idx++);
-    address_t reduction_input_addr = get_write_ptr(reduction_input_cb_id);
+    CircularBuffer cb_reduction_input(reduction_input_cb_id);
+    address_t reduction_input_addr = cb_reduction_input.get_write_ptr();
 
     const size_t out_ready_sem_bank_addr =
         get_common_arg_val<uint32_t>(ttnn::ccl::AllReduceSemaphoreCommonArgs::semaphore);
@@ -55,17 +56,12 @@ void kernel_main() {
     const uint8_t out_ready_sem_noc0_x = get_arg_val<uint32_t>(arg_idx++);
     const uint8_t out_ready_sem_noc0_y = get_arg_val<uint32_t>(arg_idx++);
     uint32_t out_ready_sem_wait_value = get_arg_val<uint32_t>(arg_idx++);
-    const uint32_t reduction_semaphore_send_id = get_arg_val<uint32_t>(arg_idx++);
     const uint32_t num_mcast_ranges = get_arg_val<uint32_t>(arg_idx++);
     const uint32_t link = get_arg_val<uint32_t>(arg_idx++);
 
     Noc noc_obj;
     CircularBuffer cb_packet_header(reserved_packet_header_cb_id);
     CircularBuffer cb0(cb0_id);
-
-    // Set up for mcasting to reduction workers
-    Semaphore<> reduction_semaphore_send(reduction_semaphore_send_id);
-    reduction_semaphore_send.set(VALID);
 
     tt_l1_ptr uint32_t* core_noc_x = (tt_l1_ptr uint32_t*)(get_arg_addr(arg_idx));
     arg_idx += num_cores;
@@ -134,6 +130,7 @@ void kernel_main() {
         if (shard_tile_id + num_tiles_to_read_this_core >= num_tiles_per_core ||
             tiles_read + num_tiles_to_read_this_core >= num_tiles_to_read) {
             fused_write_atomic_and_advance_local_read_address_for_fabric_write(
+                noc_obj,
                 noc0_dest_noc_addr,
                 pkt_hdr_forward,
                 pkt_hdr_backward,
@@ -146,6 +143,7 @@ void kernel_main() {
             noc_obj.async_writes_flushed();
         } else {
             write_and_advance_local_read_address_for_fabric_write(
+                noc_obj,
                 noc0_dest_noc_addr,
                 pkt_hdr_forward,
                 pkt_hdr_backward,

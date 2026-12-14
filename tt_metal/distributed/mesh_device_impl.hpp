@@ -501,6 +501,10 @@ public:
     // all of them. Computed once -- the walk costs one control-plane lookup per device.
     const std::vector<int>& coowner_ranks() const;
 
+    // The MPI rank driving the device at `coord`, in the rank space of coowner_ranks(). Answers for
+    // devices other ranks drive too, without communicating.
+    int owner_rank(const MeshCoordinate& coord) const;
+
     // Sub-context over coowner_ranks(), or null when this mesh is not co-owned. Created on first
     // use, since building one per carved submesh up front would create communicators for the many
     // slots that never allocate. All co-owners reach their first co-owned allocation together,

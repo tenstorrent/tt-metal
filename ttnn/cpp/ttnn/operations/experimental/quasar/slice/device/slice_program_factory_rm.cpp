@@ -26,6 +26,13 @@ namespace {
 
 constexpr uint32_t MAX_READ_SIZE = 4096;
 
+// Per-stick CB page/stride: must cover the reader's `unpadded + misalignment` byte read or it spills
+// into the next ring page (#57382). May be smaller than the old `round_up(unpadded, 2*align)` and that
+// is fine. Single source of truth for the host stride and the CB page so the two cannot drift apart.
+inline uint32_t aligned_stick_stride(uint32_t unpadded_row_size_bytes, uint32_t misalignment, uint32_t alignment) {
+    return tt::round_up(unpadded_row_size_bytes + misalignment, alignment);
+}
+
 // Per-core runtime args computed by the host. The fixed reader fields shared by all cores
 // (src_addr, reader_page_size, unpadded_row_size_bytes, stick_size_offset, misalignment) are
 // supplied as common runtime args; the per-core fields (start_id, num_sticks_per_core,
@@ -99,7 +106,7 @@ SliceRmRuntimeArgs get_slice_runtime_args_rm(
     auto alignment = std::max(src_buffer_alignment, dst_buffer_alignment);
     uint32_t begins_bytes = output_tensor_start[-1] * input_tensor.element_size();
     uint32_t misalignment = begins_bytes % src_buffer_alignment;
-    uint32_t unpadded_row_size_bytes_offset = tt::round_up(unpadded_row_size_bytes, alignment);
+    uint32_t unpadded_row_size_bytes_offset = aligned_stick_stride(unpadded_row_size_bytes, misalignment, alignment);
 
     // A sharded RM page is one shard row, which an ND shard narrower than the tensor makes shorter than a
     // tensor row. HEIGHT and ND sharded tensors take the buffer's aligned page size; BLOCK and WIDTH sharded
@@ -186,17 +193,14 @@ std::tuple<uint32_t, uint32_t, uint32_t> compute_cb_size(
                                     ? props.dram_alignment()
                                     : props.node_local_mem_alignment();
     const auto single_alignment = std::max(src_buffer_alignment, dst_buffer_alignment);
-    auto alignment = single_alignment;
 
     uint32_t begins_bytes = output_tensor_start[-1] * input.element_size();
     uint32_t misalignment = begins_bytes % src_buffer_alignment;
 
-    if (misalignment != 0) {
-        alignment *= 2;
-    }
     const uint32_t unpadded_row_size_bytes = output.padded_shape()[-1] * input.element_size();
-    const uint32_t cb_page_size = tt::round_up(unpadded_row_size_bytes, alignment);
-    const uint32_t stick_stride_for_merge = tt::round_up(unpadded_row_size_bytes, single_alignment);
+    const uint32_t cb_page_size = aligned_stick_stride(unpadded_row_size_bytes, misalignment, single_alignment);
+    // Must match the host's per-stick stride so `num_read_per_barrier` agrees and the ring is sized right.
+    const uint32_t stick_stride_for_merge = cb_page_size;
     const uint32_t num_input_pages = num_sticks_per_core_group_1 > num_sticks_per_core_group_2
                                          ? num_sticks_per_core_group_1
                                          : num_sticks_per_core_group_2;

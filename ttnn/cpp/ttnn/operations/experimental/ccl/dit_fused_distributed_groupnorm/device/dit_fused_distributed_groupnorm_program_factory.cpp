@@ -415,10 +415,15 @@ DitFusedDistributedGroupnormMeshWorkloadFactory::create_at(
         single_tile_size,
         num_groups_per_core,
         cb_data_format);  // ex2pe
+    // Per-channel mean and 1/std rows: welford_groupnorm.cpp uses c_1 for these when a tile holds several groups.
+    if (ttnn::prim::groupnorm_uses_row_stats_cb(
+            /*use_welford=*/true, fp32_sfpu_normalizer, num_channels_per_group, tile_w)) {
+        create_cb(tt::CBIndex::c_1, program, all_reduction_cores, single_tile_size, 2 * per_core_Nt, cb_data_format);
+    }
 
     // Fabric AG staging CBs (masters) + packet CB (grid-uniform L1 addr) + header CB (forwarder).
     // fp32 is a byte container here; the payload is bf16 [mean, var] pairs (see stick_bytes).
-    constexpr uint32_t stats_local_cb_id = tt::CBIndex::c_1;
+    constexpr uint32_t stats_local_cb_id = tt::CBIndex::c_12;  // c_1 holds the row stats
     constexpr uint32_t stats_gathered_cb_id = tt::CBIndex::c_10;
     constexpr uint32_t packet_cb_id = tt::CBIndex::c_7;
     constexpr uint32_t reserved_packet_header_cb_id = tt::CBIndex::c_11;

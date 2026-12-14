@@ -221,6 +221,23 @@ def test_set_state_dict_after_steps_inprocess_roundtrip(optimizer_name):
 
 
 @pytest.mark.requires_device
+@pytest.mark.parametrize("optimizer_name", _PY_BOUND_OPTIMIZERS)
+def test_get_set_steps(optimizer_name):
+    """``get_steps`` / ``set_steps`` are callable from Python on every C++ optimizer and agree with the state dict."""
+    params = _make_simple_params()
+    opt = _make_optimizer(optimizer_name, params)
+    assert opt.get_steps() == 0
+
+    for _ in range(3):
+        opt.step()
+    assert opt.get_steps() == 3
+
+    opt.set_steps(11)
+    assert opt.get_steps() == 11
+    assert opt.get_state_dict()["steps"] == 11
+
+
+@pytest.mark.requires_device
 @pytest.mark.parametrize("optimizer_name", _LR_OPTIMIZERS)
 def test_lr_present_in_state_dict(optimizer_name):
     """``get_state_dict()`` includes ``lr`` as a float for all lr-bearing optimizers."""

@@ -48,7 +48,7 @@ def __getitem__(input_tensor: ttnn.Tensor, slices) -> ttnn.Tensor:
 
     # Gather some basic info
     input_rank = len(input_tensor.shape)
-    shape = input_tensor.shape  # Or input_tensor.logical_shape, depending on your library's conventions
+    shape = input_tensor.shape  # logical shape; the stop clamp below relies on this being logical, not padded
 
     # 1) Normalize slices into a tuple.
     #    e.g. if user wrote a[3], slices is just int(3), so wrap it into (3,).
@@ -132,6 +132,18 @@ def __getitem__(input_tensor: ttnn.Tensor, slices) -> ttnn.Tensor:
                 raise ValueError("slice step cannot be zero")
             elif step < 0:
                 raise ValueError("step must be greater than zero")
+
+            # Normalize start/stop like torch for step > 0: wrap a negative once, then clamp to
+            # [0, size] so a stop past the logical size returns data, not tile padding.
+            size = shape[dim_idx]
+            if start < 0:
+                start += size
+            start = max(0, min(start, size))
+            if stop < 0:
+                stop += size
+            stop = max(0, min(stop, size))
+            # torch yields an empty slice when stop < start; ttnn.slice rejects end < begin, so lift stop to start.
+            stop = max(stop, start)
 
             final_slices.append(slice(start, stop, step))
         else:

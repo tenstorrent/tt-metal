@@ -7,6 +7,7 @@
 #include "tt_metal/fabric/builder/fabric_builder_config.hpp"
 #include <tt-metalium/vocabulary/core_coord.hpp>
 #include "tt_metal/fabric/builder/fabric_static_sized_channels_allocator.hpp"
+#include "tt_metal/fabric/builder/router_runtime_args.hpp"
 #include "tt_metal/hostdevcommon/api/hostdevcommon/fabric_common.h"
 #include <unordered_set>
 #include <vector>
@@ -64,8 +65,10 @@ public:
         tt::tt_metal::CoreCoord downstream_noc_xy,
         bool is_2D_routing) = 0;
 
-    virtual void pack_inbound_channel_rt_args(uint32_t vc_idx, std::vector<uint32_t>& args_out) const = 0;
-    virtual void pack_adaptor_to_relay_rt_args(std::vector<uint32_t>& args_out) const = 0;
+    // Fills one VC's downstream block of the router's runtime args.
+    virtual void fill_downstream_block(uint32_t vc_idx, RouterDownstreamBlockValues& block) const = 0;
+    // Fills the relay block of the router's runtime args (UDM). Not present when no relay is connected.
+    virtual void fill_relay_block(RouterRelay& relay) const = 0;
     virtual void emit_ct_args(std::vector<uint32_t>& ct_args_out, size_t num_fwd_paths) const = 0;
 
     // Add connection to local tensix (relay in UDM mode)
@@ -131,8 +134,8 @@ public:
         eth_chan_directions tensix_direction,
         tt::tt_metal::CoreCoord tensix_noc_xy) override;
 
-    void pack_inbound_channel_rt_args(uint32_t vc_idx, std::vector<uint32_t>& args_out) const override;
-    void pack_adaptor_to_relay_rt_args(std::vector<uint32_t>& args_out) const override;
+    void fill_downstream_block(uint32_t vc_idx, RouterDownstreamBlockValues& block) const override;
+    void fill_relay_block(RouterRelay& relay) const override;
 
     uint32_t get_downstream_edms_connected() const;
 

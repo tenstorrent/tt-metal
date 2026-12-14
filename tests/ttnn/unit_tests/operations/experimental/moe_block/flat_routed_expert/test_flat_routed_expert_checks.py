@@ -15,7 +15,6 @@ device time the op is expected to take there.
 Weights: flat_cases.weight_sets (seeded random, N_W sets round-robin over the experts)."""
 
 import importlib.util
-import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -24,12 +23,18 @@ import torch
 from loguru import logger
 
 import ttnn
+from tt_py_test_utils_common.moe_block_op_checks import (
+    PERF_RUNS,
+    DeterminismMarker,
+    check_perf,
+    machine,
+    median_us,
+    op_device_times,
+)
 from tt_py_test_utils_common.utility_functions import comp_pcc
 
 HERE = Path(__file__).resolve().parent
 REPO = HERE.parents[6]
-sys.path.insert(0, str(HERE.parent))
-from op_checks import PERF_RUNS, DeterminismMarker, check_perf, machine, median_us, op_device_times  # noqa: E402
 
 
 def _load(name, path):

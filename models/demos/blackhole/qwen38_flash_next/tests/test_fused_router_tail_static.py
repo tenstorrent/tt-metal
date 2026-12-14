@@ -130,22 +130,18 @@ def test_live_exp_is_the_llk_precise_loop_with_a_vector_guard():
     assert _code('static_assert(is_fp32_dest_acc_en, "the live-vector exp is the precise fp32-dest path') in _code(
         header
     )
-    # the face loop is the LLK's VectorMode::RC dispatch: start, four faces each followed by the face increment, done
-    common = (fp.REPO_ROOT / "tt_metal/tt-llk/tt_llk_blackhole/llk_lib/llk_math_eltwise_sfpu_common.h").read_text()
-    rc = common[
-        common.index("if (vector_mode == VectorMode::RC)") : common.index("else if (vector_mode == VectorMode::R)")
-    ]
-    assert (
-        "for (int face = 0; face < 4; face++)" in rc and rc.count("_llk_math_eltwise_sfpu_inc_dst_face_addr_();") == 1
-    )
-    params = (
-        fp.REPO_ROOT / "tt_metal/tt-llk/tt_llk_blackhole/llk_lib/llk_math_eltwise_unary_sfpu_params.h"
-    ).read_text()
-    assert (
-        params.index("_llk_math_eltwise_sfpu_start_(dst_index);")
-        < params.index("_llk_math_eltwise_sfpu_apply_vector_mode_(")
-        < params.index("_llk_math_eltwise_sfpu_done_();")
-    )
+    # the face loop is the LLK's VectorMode::RC dispatch: one calculation scope around the walk of the four faces of
+    # the default shape, each face followed by a one-face step
+    llk_lib = fp.REPO_ROOT / "tt_metal/tt-llk/tt_llk_blackhole/llk_lib"
+    params = (llk_lib / "llk_math_eltwise_unary_sfpu_params.h").read_text()
+    assert "llk::sfpu::walk_faces<llk::sfpu::detail::vector_mode_shape<VectorMode::RC>>(dst_index, face);" in params
+    shim = (llk_lib / "sfpu/shim.h").read_text()
+    assert "if constexpr (Mode == VectorMode::RC)\n    {\n        return ckernel::DEFAULT_TENSOR_SHAPE;" in shim
+    traverse = (llk_lib / "sfpu/traverse.h").read_text()
+    walk = traverse[traverse.index("inline void walk_faces") :]
+    loop = walk.index("detail::repeat<face_count(Shape), UnrollFaces>(")
+    assert walk.index("CalculationScope scope(output_index);") < loop
+    assert loop < walk.index("functor();\n                step_faces<face_stride>();")
     math = header[header.index("inline void exp_tile_live_math") : header.index("}  // namespace sfpu")]
     assert (
         math.index("_llk_math_eltwise_sfpu_start_(dst_index);")
@@ -154,8 +150,9 @@ def test_live_exp_is_the_llk_precise_loop_with_a_vector_guard():
         < math.index("_llk_math_eltwise_sfpu_inc_dst_face_addr_();")
         < math.index("_llk_math_eltwise_sfpu_done_();")
     )
-    # the face increment is two 8-row steps = 16 DST rows = one face of the fp32 tile; a vector is two rows
-    assert "math::inc_dst_addr<8>();\n    math::inc_dst_addr<8>();" in common
+    # the face increment is the walk's one-face step: 16 DST rows = one face of the fp32 tile; a vector is two rows
+    assert "inline void _llk_math_eltwise_sfpu_inc_dst_face_addr_()\n{\n    llk::sfpu::step_faces<1>();\n}" in shim
+    assert "constexpr std::size_t rows = (Faces * 8) << 1;" in traverse
     assert "_sfpu_check_<DST_SYNC_MODE>(idst, VectorMode::RC)" in header
     exp_api = (fp.REPO_ROOT / "tt_metal/hw/inc/api/compute/eltwise_unary/exp.h").read_text()
     assert (

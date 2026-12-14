@@ -126,6 +126,43 @@ void validate_rows(
     }
 }
 
+using BlockSizes = std::tuple<uint32_t, uint32_t, uint32_t, uint32_t, uint32_t>;
+
+// The padded shape, orientation, grid and M / N blocks the factory builds the program with, for the program hash and
+// validation. Without a config the factory picks the block sizes from the shape (default_blocks).
+struct AgmmLayout {
+    uint32_t M = 0, K = 0, N = 0;
+    bool fabric_2d = false, transposed = false;
+    CoreCoord grid;
+    std::optional<BlockSizes> default_blocks;
+    uint32_t M_block_tiles = 0, N_block_tiles = 0;
+};
+
+AgmmLayout agmm_layout(
+    const AllGatherMinimalMatmulAsyncParams& attributes, const AllGatherMinimalMatmulAsyncInputs& tensor_args) {
+    const auto& act_tensor = tensor_args.input_tensor;
+    const auto& config = attributes.config;
+    AgmmLayout layout;
+    layout.M = agmm_m(attributes, act_tensor);
+    layout.K = agmm_k_per_device(attributes, act_tensor) * attributes.ring_size;
+    layout.N = agmm_n(attributes, tensor_args.weight_tensor);
+    layout.fabric_2d = tt::tt_fabric::is_2d_fabric_config(tt::tt_fabric::GetFabricConfig(*act_tensor.device()));
+    layout.transposed = resolve_transpose_core_grid(attributes, layout.M, layout.N, layout.fabric_2d);
+    layout.grid = config.has_value() ? config->compute_with_storage_grid_size
+                                     : act_tensor.device()->compute_with_storage_grid_size();
+    if (config.has_value()) {
+        layout.M_block_tiles = config->M_block_size;
+        layout.N_block_tiles = config->N_block_size;
+    } else {
+        const bool fp32_dest_acc_en =
+            std::get<2>(get_compute_kernel_config_args(act_tensor.device()->arch(), attributes.compute_kernel_config));
+        layout.default_blocks = default_block_sizes(layout.M, layout.K, layout.N, fp32_dest_acc_en);
+        layout.M_block_tiles = std::get<0>(*layout.default_blocks);
+        layout.N_block_tiles = std::get<2>(*layout.default_blocks);
+    }
+    return layout;
+}
+
 }  // namespace
 
 AllGatherMinimalMatmulAsyncOp::program_factory_t AllGatherMinimalMatmulAsyncOp::select_program_factory(
@@ -147,9 +184,6 @@ ttsl::hash::hash_t AllGatherMinimalMatmulAsyncOp::compute_program_hash(
     const operation_attributes_t& attributes, const tensor_args_t& tensor_args) {
     const auto& act_tensor = tensor_args.input_tensor;
     const auto& weight_tensor = tensor_args.weight_tensor;
-    const uint32_t M = agmm_m(attributes, act_tensor);
-    const uint32_t K = agmm_k_per_device(attributes, act_tensor) * attributes.ring_size;
-    const uint32_t N = agmm_n(attributes, weight_tensor);
     const auto rows_free = [](const std::optional<Tensor>& tensor) -> ttsl::hash::hash_t {
         if (tensor.has_value() && tensor->is_sharded()) {
             return ttsl::hash::hash_objects_with_default_seed(true, tensor->tensor_spec());
@@ -157,30 +191,17 @@ ttsl::hash::hash_t AllGatherMinimalMatmulAsyncOp::compute_program_hash(
         return ttnn::operations::common::hash_spec_without_rows(tensor);
     };
     const bool output_sharded = attributes.output_mem_config.value_or(act_tensor.memory_config()).is_sharded();
-    const bool fp32_dest_acc_en =
-        std::get<2>(get_compute_kernel_config_args(act_tensor.device()->arch(), attributes.compute_kernel_config));
     // An explicit config is in `attributes`; without one the factory picks the block sizes from the shape, so
     // fold the ones it would pick.
-    using BlockSizes = std::tuple<uint32_t, uint32_t, uint32_t, uint32_t, uint32_t>;
-    const std::optional<BlockSizes> default_blocks =
-        attributes.config.has_value() ? std::nullopt
-                                      : std::optional<BlockSizes>(default_block_sizes(M, K, N, fp32_dest_acc_en));
+    const AgmmLayout layout = agmm_layout(attributes, tensor_args);
     // The factory sizes the output buffer to one row when each core has a single M block (agmm_single_m_block); the
-    // row count is not in the hash.
-    const bool fabric_2d = tt::tt_fabric::is_2d_fabric_config(tt::tt_fabric::GetFabricConfig(*act_tensor.device()));
-    const bool transposed = resolve_transpose_core_grid(attributes, M, N, fabric_2d);
-    const auto grid = attributes.config.has_value() ? attributes.config->compute_with_storage_grid_size
-                                                    : act_tensor.device()->compute_with_storage_grid_size();
-    const uint32_t M_block_tiles =
-        attributes.config.has_value() ? attributes.config->M_block_size : std::get<0>(*default_blocks);
-    // Whether the factory may give the output buffer one row: a superset of where it does, which only splits the cache
-    // further.
-    const bool one_row_output =
-        agmm_single_m_block(M / tt::constants::TILE_HEIGHT, M_block_tiles, transposed ? grid.x : grid.y);
+    // row count is not in the hash. Whether it may: a superset of where it does, which only splits the cache further.
+    const bool one_row_output = agmm_single_m_block(
+        layout.M / tt::constants::TILE_HEIGHT, layout.M_block_tiles, layout.transposed ? layout.grid.x : layout.grid.y);
     return ttsl::hash::hash_objects_with_default_seed(
         attributes,
-        transposed,
-        default_blocks,
+        layout.transposed,
+        layout.default_blocks,
         // With gather_in1 the gathered operand is in1, not the activation whose rows change per call: all of its spec
         // stays in the key.
         output_sharded || attributes.gather_in1
@@ -290,6 +311,19 @@ void AllGatherMinimalMatmulAsyncOp::validate_on_program_cache_miss(
                     *act_tensor.device()),
             "all_gather_minimal_matmul_async gather_in1 does not support a bias, addcmul, SwiGLU, an activation, "
             "chunks, FSDP fusion, use_mcast or the transposed core grid.");
+    }
+
+    if (attributes.swiglu_last_chunk) {
+        TT_FATAL(attributes.chunks >= 2, "swiglu_last_chunk needs at least 2 chunks, got {}", attributes.chunks);
+        TT_FATAL(
+            !attributes.fuse_swiglu && !attributes.fused_activation.has_value() &&
+                !attributes.fused_ternary_scalar.has_value() && !tensor_args.bias_tensor.has_value() &&
+                !attributes.fsdp_cluster_axis.has_value(),
+            "swiglu_last_chunk does not combine with fuse_swiglu / fused_activation / addcmul / bias / FSDP");
+        TT_FATAL(
+            attributes.chunk_sizes.size() == static_cast<size_t>(attributes.chunks) &&
+                attributes.chunk_sizes.back() % (2 * tt::constants::TILE_WIDTH) == 0,
+            "swiglu_last_chunk needs explicit chunk_sizes with an even tile count for the SwiGLU chunk");
     }
 
     if (attributes.fuse_swiglu) {
@@ -532,6 +566,22 @@ void AllGatherMinimalMatmulAsyncOp::validate_on_program_cache_miss(
         TT_FATAL(
             cfg.subblock_h * cfg.subblock_w <= max_dest_volume, "subblock_h * subblock_w must be <= max_dest_volume");
     }
+
+    if (attributes.swiglu_last_chunk) {
+        // The grouped N split's layout, on the grid and blocks the program will use (as in compute_program_hash).
+        const AgmmLayout layout = agmm_layout(attributes, tensor_args);
+        agmm_grouped_n_split(
+            attributes.chunk_sizes,
+            layout.transposed,
+            layout.fabric_2d,
+            attributes.use_mcast,
+            attributes.topology == ttnn::ccl::Topology::Linear,
+            layout.M / TILE_HEIGHT,
+            layout.M_block_tiles,
+            layout.N_block_tiles,
+            layout.transposed ? layout.grid.x : layout.grid.y,
+            layout.transposed ? layout.grid.y : layout.grid.x);
+    }
 }
 
 AllGatherMinimalMatmulAsyncOp::spec_return_value_t AllGatherMinimalMatmulAsyncOp::compute_output_specs(
@@ -589,7 +639,9 @@ AllGatherMinimalMatmulAsyncOp::spec_return_value_t AllGatherMinimalMatmulAsyncOp
 
     // Per-chunk widths: explicit when given, else the uniform N/chunks split.
     const auto chunk_sizes = resolve_chunk_sizes(attributes, N);
-    for (const uint32_t chunk_width : chunk_sizes) {
+    for (uint32_t c = 0; c < chunk_sizes.size(); ++c) {
+        const bool swiglu = attributes.swiglu_last_chunk && c + 1 == chunk_sizes.size();
+        const uint32_t chunk_width = swiglu ? chunk_sizes[c] / 2 : chunk_sizes[c];
         ttnn::Shape output_shape(in0_input_tensor_shape);
         output_shape[-1] = chunk_width;
         output_specs.push_back(
@@ -741,7 +793,8 @@ std::vector<ttnn::Tensor> all_gather_minimal_matmul_async(
     std::optional<bool> transpose_core_grid,
     bool use_mcast,
     bool gather_in1,
-    bool transpose_b) {
+    bool transpose_b,
+    bool swiglu_last_chunk) {
     using OperationType = ttnn::experimental::prim::AllGatherMinimalMatmulAsyncOp;
 
     auto kernel_config_val = init_device_compute_kernel_config(
@@ -793,7 +846,8 @@ std::vector<ttnn::Tensor> all_gather_minimal_matmul_async(
         transpose_core_grid,
         use_mcast,
         gather_in1,
-        transpose_b};
+        transpose_b,
+        swiglu_last_chunk};
     // With gather_in1 the weight is the gathered operand and the activation the local one.
     auto tensor_args = OperationType::tensor_args_t{
         gather_in1 ? weight_tensor : input_tensor,

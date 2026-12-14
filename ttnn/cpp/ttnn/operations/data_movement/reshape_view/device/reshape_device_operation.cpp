@@ -56,6 +56,13 @@ ttsl::hash::hash_t ReshapeViewDeviceOperation::compute_program_hash(
                                               ? reshape_rm_num_dest_write_slots(operation_attributes, tensor_args)
                                               : 0u;
 
+    // On Quasar the tiled program's pair count can depend on the L1 free at build time, so two calls with the same
+    // specs can need different programs.
+    const uint32_t tiled_num_pairs =
+        std::holds_alternative<ReshapeViewTiledProgramFactory>(program_factory)
+            ? ReshapeViewTiledProgramFactory::num_pairs(operation_attributes, tensor_args.input)
+            : 0u;
+
     // don't hash on operation_attributes_t::recreate_mapping_tensor
     return tt::tt_metal::operation::hash_operation<ReshapeViewDeviceOperation>(
         operation_attributes.logical_output_shape,
@@ -66,7 +73,8 @@ ttsl::hash::hash_t ReshapeViewDeviceOperation::compute_program_hash(
         operation_attributes.sub_core_grid.has_value() ? operation_attributes.sub_core_grid.value()
                                                        : CoreRangeSet(CoreRange({0, 0}, {0, 0})),
         tensor_args,
-        program_factory.index());
+        program_factory.index(),
+        tiled_num_pairs);
 }
 
 ttnn::Tensor reshape_view(

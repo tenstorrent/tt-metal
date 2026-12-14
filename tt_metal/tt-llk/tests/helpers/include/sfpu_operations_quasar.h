@@ -155,6 +155,11 @@
 #define RAND_SEED 0x12345678u
 #endif
 
+// Per-face iterations of the unary harness; the SFPU_TEST_ITERATIONS template parameter overrides it.
+#ifndef SFPU_TEST_ITERATIONS
+#define SFPU_TEST_ITERATIONS SFPU_ITERATIONS
+#endif
+
 namespace test_utils
 {
 

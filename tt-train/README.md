@@ -48,7 +48,7 @@ The MNIST example is a Python notebook: [`sources/examples/mnist_mlp/mnist_examp
 ```
 # Navigate to the root directory of the repository
 export TT_METAL_RUNTIME_ROOT="$PWD"
-TT_LOGGER_LEVEL=FATAL ./build/tt-train/sources/examples/nano_gpt/nano_gpt \
+TT_LOGGER_LEVEL=FATAL python tt-train/sources/examples/train/train.py \
     --config tt-train/configs/training_configs/training_shakespeare_nanogpt_char.yaml
 ```
 
@@ -57,11 +57,6 @@ TT-Train CMake configuration, without a separate tokenization step.
 
 Training loss example from [wandb project](https://wandb.ai/tenstorrent-ml/tt_train_nano_gpt):
 ![NanoGPT training wandb chart](./images/nano-gpt-training-example.png)
-
-
-For more information on training with the C++ version, please see the [NanoGPT Example README](sources/examples/nano_gpt/README.md).
-
-For both training and evaluation, we encourage you to use the Python version of NanoGPT, which can be used via Jupyter Notebook found in the NanoGPT example directory.
 
 More information on available configuration options can be found in the [configs directory](configs/README.md).
 
@@ -86,7 +81,7 @@ or thresholds. To run them in GitHub Actions, search for `Nightly tt-metal L2
 tests`.
 
 ### wandb support
-If you don't have an account to wandb (or don't want to use it), use `-w 0` argument or run `wandb offline` beforehand (creates `wandb/settings` file)
+The NanoGPT example (Python `train.py`) does not log to wandb and has no wandb flag. Built-in wandb logging is available only in the GRPO trainer (`report_to="wandb"`); see [GRPO_TRAINER.md](docs/GRPO_TRAINER.md).
 
 ### GPU baseline
 [This repository](https://github.com/philei-tt/tt-train_nanoGPT-gpu-baseline) can be used to compare speed and accuracy to GPU implementation of nanoGPT and gpt2s

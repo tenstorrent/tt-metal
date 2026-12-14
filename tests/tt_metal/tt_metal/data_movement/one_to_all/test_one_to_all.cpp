@@ -461,6 +461,7 @@ void packet_sizes_test(
 
     bool use_semaphore = false,
     uint32_t max_pages_override_factor = 1) {
+    sub_grid_size = unit_tests::dm::fit_grid_size(mesh_device, sub_start_core_coord, sub_grid_size);
     // Parameters
     NOC noc_id = NOC::NOC_0;
     auto [bytes_per_page, max_bytes_reservable, max_pages_reservable] =

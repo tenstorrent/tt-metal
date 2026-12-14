@@ -334,7 +334,7 @@ public:
         if (new_fabric_config != current_fabric_config_ || fabric_tensix_config != current_fabric_tensix_config_ ||
             reliability_mode != current_fabric_reliability_mode_ ||
             fabric_setup.max_packet_size != current_max_packet_size_ || trimming != current_channel_trimming_ ||
-            fabric_setup.use_vc2 != current_use_vc2_) {
+            fabric_setup.use_vc2 != current_use_vc2_ || fabric_setup.host_rdma != current_host_rdma_) {
             if (are_devices_open_) {
                 log_info(tt::LogTest, "Closing devices and switching to new fabric config: {}", new_fabric_config);
                 close_devices();
@@ -458,6 +458,7 @@ public:
         current_max_packet_size_ = std::nullopt;
         current_channel_trimming_ = {};
         current_use_vc2_ = false;
+        current_host_rdma_ = false;
         are_devices_open_ = false;
     }
 
@@ -2130,6 +2131,7 @@ private:
     std::optional<uint32_t> current_max_packet_size_{std::nullopt};
     ChannelTrimmingSettings current_channel_trimming_{};
     bool current_use_vc2_{false};
+    bool current_host_rdma_{false};
     // Env-derived trimming rtoptions state, captured once before any test-driven modification
     // (see snapshot_trimming_rtoptions / resolve_channel_trimming_settings).
     struct TrimmingRtOptionsSnapshot {
@@ -2250,6 +2252,7 @@ private:
         current_fabric_reliability_mode_ = reliability_mode;
         current_max_packet_size_ = fabric_setup.max_packet_size;
         current_use_vc2_ = fabric_setup.use_vc2;
+        current_host_rdma_ = fabric_setup.host_rdma;
         are_devices_open_ = true;
     }
 
