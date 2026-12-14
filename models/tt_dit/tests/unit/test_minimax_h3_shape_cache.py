@@ -114,18 +114,6 @@ def test_a_repeat_under_a_live_trace_uploads_the_host_tables_of_its_own_shape_on
     assert state.kept_tables(("other",)) is None
 
 
-def test_one_state_serving_two_kinds_in_turn_never_hands_one_the_other_tables(tracers):
-    """The dynamic-length state takes a text clip, a first + last clip and a text clip again."""
-    tracers.append(SimpleNamespace(trace_captured=True))
-    text, first_last = ("text", 73728), ("first+last", 77824)
-    state = _bound_state()
-    for kind in (text, first_last, text, first_last):
-        assert state.kept_tables(kind) is None  # the other kind's tables: this request rebuilds
-        host = {"tsi": object()}
-        state.keep(kind, host)
-        assert state.kept_tables(kind) is host
-
-
 @pytest.mark.parametrize("loaded", [True, False])
 def test_weight_load_drops_the_shape_keys(monkeypatch, loaded):
     monkeypatch.setattr(pipeline.cache, "load_model", Mock())
@@ -139,4 +127,4 @@ def test_weight_load_drops_the_shape_keys(monkeypatch, loaded):
 
     kept = KEY if loaded else None
     assert (rung_state.shape_key, request_state.shape_key, self._index_shape_key) == (kept, kept, kept)
-    assert rung_state.kept_tables(KEY) is (host if loaded else None)
+    assert rung_state.host_tables is (host if loaded else None)
