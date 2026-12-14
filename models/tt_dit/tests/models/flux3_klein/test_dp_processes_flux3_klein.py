@@ -571,3 +571,39 @@ def test_processes_may_not_share_chips(expect_error):
 def test_no_chip_sets_is_dp4():
     default = inspect.signature(dp.Flux3KleinProcessGroups).parameters["processes"].default
     assert default == dp.HALF_PCIE_IDS
+
+
+@pytest.mark.parametrize(
+    ("mesh_shape", "tp_axis", "topology", "tp_rs"),
+    [
+        ((2, 2), 1, "Linear", "Ring"),  # DP8's (2, 2) group: proj_out's reduce-scatter runs the fused 2-device Ring
+        ((4, 8), 0, "Linear", "Linear"),  # a 4-chip TP axis: a Linear request stays Linear
+        ((4, 2), 1, None, "Ring"),  # DP4: the default request already rings the pair's reduce-scatter
+    ],
+    ids=["dp8_pair", "linear_4x8", "dp4_default"],
+)
+def test_dit_ccl_manager_rings_the_reduce_scatter_on_a_linear_tp_pair(
+    monkeypatch, mesh_shape, tp_axis, topology, tp_rs
+):
+    """No device: the fabric resolves every axis to Linear (DP8's FABRIC_1D block; a 2-chip axis never rings)."""
+    import ttnn
+
+    from ....parallel.manager import CCLManager, CCLOp
+
+    def manager(mesh_device, num_links, topology):
+        m = CCLManager.__new__(CCLManager)
+        m.mesh_device, m.num_links, m.topology = mesh_device, num_links, topology
+        m._usable = (
+            lambda t: [ttnn.Topology.Linear] * len(mesh_device.shape) if t is None else [t] * len(mesh_device.shape)
+        )
+        m._topologies, m._op_topologies = m._usable(topology), {}
+        return m
+
+    monkeypatch.setattr(pl, "CCLManager", manager)
+    monkeypatch.setattr(ttnn, "get_num_links", lambda mesh_device, axis: 2)
+    request = None if topology is None else getattr(ttnn.Topology, topology)
+    ccl = pl.dit_ccl_manager(type("Mesh", (), {"shape": mesh_shape})(), num_links=2, topology=request, tp_axis=tp_axis)
+    assert ccl.get_topology(tp_axis, CCLOp.REDUCE_SCATTER) == getattr(ttnn.Topology, tp_rs)
+    assert ccl.get_topology(tp_axis) == ttnn.Topology.Linear  # every other op on the TP axis stays a line
+    if tp_rs == "Ring":
+        assert ccl.get_num_links(tp_axis, CCLOp.REDUCE_SCATTER) == 1  # half the pair's 2 links

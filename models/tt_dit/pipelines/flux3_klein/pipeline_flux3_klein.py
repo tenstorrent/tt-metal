@@ -127,6 +127,16 @@ class _Prepared:
     text: tuple[ttnn.Tensor, torch.Tensor, int] | None = None
 
 
+def dit_ccl_manager(mesh_device, *, num_links: int, topology: ttnn.Topology | None, tp_axis: int) -> CCLManager:
+    """The transformer's CCLManager. A Linear request on a 2-chip TP axis (DP8's (2, 2) groups) runs every CCL as a
+    line, but proj_out's reduce-scatter as the fused 2-device Ring; any other request or TP axis keeps the manager's
+    own topology."""
+    ccl = CCLManager(mesh_device=mesh_device, num_links=num_links, topology=topology)
+    if topology == ttnn.Topology.Linear and tuple(mesh_device.shape)[tp_axis] == 2:
+        ccl.set_topology(CCLOp.REDUCE_SCATTER, ttnn.Topology.Ring, tp_axis)
+    return ccl
+
+
 def make_noise(seed: int, h: int, w: int) -> torch.Tensor:
     generator = torch.Generator().manual_seed(seed)
     noise = torch.randn((h * w, IN_CHANNELS["image"]), generator=generator)
@@ -266,11 +276,7 @@ class Flux3KleinPipeline:
         self._text_encoder = encoder
         self._prompt_encoder = Flux3KleinPromptEncoder(encoder, shared, mesh_device)
 
-        self._ccl = CCLManager(mesh_device=mesh_device, num_links=num_links, topology=topology)
-        if topology == ttnn.Topology.Linear and mesh_shape[tp_axis] == 2:
-            # A Linear request on a TP pair (DP8's (2, 2) groups) runs every CCL as a line, but proj_out's
-            # reduce-scatter as the fused 2-device Ring
-            self._ccl.set_topology(CCLOp.REDUCE_SCATTER, ttnn.Topology.Ring, tp_axis)
+        self._ccl = dit_ccl_manager(mesh_device, num_links=num_links, topology=topology, tp_axis=tp_axis)
         parallel = DiTGParallelConfigNoCFG(
             tensor_parallel=ParallelFactor(factor=mesh_shape[tp_axis], mesh_axis=tp_axis),
             sequence_parallel=ParallelFactor(factor=mesh_shape[sp_axis], mesh_axis=sp_axis),
