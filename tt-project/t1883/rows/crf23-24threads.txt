@@ -1,0 +1,9 @@
+flickfair x264 defaults crf 23, the encode of task 1792 on yyz2-c21u08 (24 encoder threads; here 12): still-area flicker in grey levels of 255, frames 24-106, 16x16 blocks, a set = the 20% that move least (754 blocks); reference = fp32; ffmpeg rgb24 (/usr/bin/ffmpeg), luma BT.709 on 8-bit RGB
+a cell: reference / clip (clip : reference) on the same blocks; own: each on its own stillest blocks
+clip                   still in both      strict both [blocks]              still in all              own stillestref's stillest (not comp.)       the clip's stillest
+fp32            0.043 / 0.043 (1.00)0.043 / 0.043 (1.00) [754]      0.054 / 0.054 (1.00)      0.043 / 0.043 (1.00)      0.043 / 0.043 (1.00)      0.043 / 0.043 (1.00)
+ours            0.054 / 0.059 (1.10)0.040 / 0.047 (1.19) [385]      0.054 / 0.059 (1.10)      0.043 / 0.051 (1.19)      0.043 / 0.089 (2.10)      0.089 / 0.051 (0.57)
+matrix, grey levels: row = clip measured, column = whose stillest blocks
+                fp32      ours
+fp32           0.043     0.089
+ours           0.089     0.051

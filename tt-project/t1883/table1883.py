@@ -9,7 +9,7 @@ ENC = [("lossless", "no codec loss"), ("crf20", "crf 20 (ours)"), ("crf23", "crf
 SETS = [("both", "still in both"), ("strict", "strict both [blocks]"), ("all", "still in all three"), ("own", "own stillest"),
         ("ref", "fp32's stillest"), ("turned", "the clip's stillest")]
 print("a cell: fp32 / clip (clip : fp32) in grey levels of 255 on the same blocks; own stillest: each clip on its own blocks")
-print(f"{'encode':<16}{'clip':<6}" + "".join(f"{name:>25}" for _, name in SETS[:4]) + "  | not comparable:"
+print(f"{'encode':<16}{'clip':<6}" + "".join(f"{name:>29}" for _, name in SETS[:4]) + "  | not comparable:"
       + "".join(f"{name:>23}" for _, name in SETS[4:]))
 others = {}
 for tag, label in ENC:
@@ -31,7 +31,7 @@ for tag, label in ENC:
                 text = f"{c['ref']:.3f} / {c['clip']:.3f} ({c['ratio']:.2f})"
                 if key == "strict":
                     text += f" [{c['blocks']}]"
-            out += ("  |               " if i == 4 else "") + f"{text:>{25 if i < 4 else 23}}"
+            out += ("  |               " if i == 4 else "") + f"{text:>{29 if i < 4 else 23}}"
         print(out)
     for name, r in j.get("others", {}).items():
         others[name] = (label, r, j["clips"])

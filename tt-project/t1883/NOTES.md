@@ -22,3 +22,28 @@ Next
 3. Header line in clip-bf16-vs-fp32.txt: the reference-block column is not comparable between different pictures.
 4. `ttp note --reply 099500074bcf7011 "<at most 1000 characters>"`, `ttp note "ROWS flash flicker fair: ..."`,
    `ttp obligation receipt o931 "<table file>"`, result.json with `message` (five lines) and `cells`.
+
+## State 04:07 PST 12-14 (after the tables)
+
+Done:
+- All three clips at three equal encodes (no codec loss = x264 qp 0, crf 20 ultrafast = our export, crf 23 defaults = the authors'
+  export), one encoder on blx04 (PyAV 17.1.0, x264 core 165, 12 threads); bf16 from its 107 PNG frames (copied from yyz2-d30u08),
+  fp32 and ours from task 1792's lossless clips. Clips: `/home/smarton/fasth3/data/flash-drift/t1883/clips/`.
+- Tables: `/home/smarton/fasth3/data/flash-drift/t1843/rows/flicker-fair.txt` (sha256 3b0060fdba49c273...), per-encode rows and
+  JSON in `.../rows/flicker-fair/`; copies of the text files in `tt-project/t1883/rows/`.
+- Result (RULE item 4): with no codec loss ours reads 1.05 x fp32 on blocks still in both (0.446 / 0.468) and 1.09 x on each
+  clip's own stillest (0.413 / 0.449); the bf16 control 1.01 x and 1.02 x. That stands. At crf 23: 1.04-1.11 x encoded here,
+  1.10-1.19 x on task 1792's 24-thread encode (the row on record, 0.043 against 0.051, is reproduced: top of the crf 23 range;
+  the bf16 control reads 0.83-0.85 x at crf 23, so crf 23 alone moves a ratio by about 15 %). At our export's own encode
+  (ultrafast crf 20): ours 1.12-1.26 x, bf16 1.01-1.03 x. Not standing: 3.814 x and 1.248 x (reference-block pick; 3.814 also
+  mixed encodes). Console LightX2V own stillest at crf 23: 0.183 against ours 0.048: at or under Console: yes.
+- Update of 03:53 PST (provenance): the clip's tree is ltx-rt 46dfa072d6a5 (Python overlay by git archive) on build
+  a29b7b89691c (compiled at 3dba04a274bc); 721c4cfd08d2 was a wrong label from `tt-project/t1843/NOTES.md` line 702 (task 1843's
+  own job tree, committed four hours after the clip); corrected there. Noise hashes: one noise in two layouts (f03b6144 = tree
+  rows [32256, 96]; 205fdba9 = the same values unpacked to [1, 24, 32, 48, 84]; `tt-project/t1446/noise1446.py` checks the round
+  trip bit for bit).
+- Header lines added (numbers kept; copies from before in `/home/smarton/fasth3/data/flash-drift/t1883/*.before`):
+  `/home/smarton/fasth3/data/flash-drift/t1843/rows/clip-bf16-vs-fp32.txt`, `/home/smarton/fasth3/data/flash-authors-ref/rows/text-clip-dense.txt`.
+
+Next (in order): reply note(s) on thread 099500074bcf7011, the `ROWS flash flicker fair` note, `ttp obligation receipt o931`,
+`tp-commit --check`, result.json.

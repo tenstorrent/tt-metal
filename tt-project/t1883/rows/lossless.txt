@@ -1,0 +1,11 @@
+flickfair no codec loss (x264 veryfast qp 0): still-area flicker in grey levels of 255, frames 24-106, 16x16 blocks, a set = the 20% that move least (754 blocks); reference = fp32; ffmpeg rgb24 (/usr/bin/ffmpeg), luma BT.709 on 8-bit RGB
+a cell: reference / clip (clip : reference) on the same blocks; own: each on its own stillest blocks
+clip                   still in both      strict both [blocks]              still in all              own stillestref's stillest (not comp.)       the clip's stillest
+fp32            0.413 / 0.413 (1.00)0.413 / 0.413 (1.00) [754]      0.450 / 0.450 (1.00)      0.413 / 0.413 (1.00)      0.413 / 0.413 (1.00)      0.413 / 0.413 (1.00)
+bf16            0.429 / 0.431 (1.01)0.397 / 0.399 (1.00) [539]      0.450 / 0.453 (1.01)      0.413 / 0.420 (1.02)      0.413 / 0.470 (1.14)      0.467 / 0.420 (0.90)
+ours            0.446 / 0.468 (1.05)0.393 / 0.429 (1.09) [442]      0.450 / 0.476 (1.06)      0.413 / 0.449 (1.09)      0.413 / 0.556 (1.34)      0.519 / 0.449 (0.86)
+matrix, grey levels: row = clip measured, column = whose stillest blocks
+                fp32      bf16      ours
+fp32           0.413     0.467     0.519
+bf16           0.470     0.420     0.504
+ours           0.556     0.590     0.449

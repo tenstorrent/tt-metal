@@ -1,0 +1,11 @@
+flickfair x264 ultrafast crf 20 (our export): still-area flicker in grey levels of 255, frames 24-106, 16x16 blocks, a set = the 20% that move least (754 blocks); reference = fp32; ffmpeg rgb24 (/usr/bin/ffmpeg), luma BT.709 on 8-bit RGB
+a cell: reference / clip (clip : reference) on the same blocks; own: each on its own stillest blocks
+clip                   still in both      strict both [blocks]              still in all              own stillestref's stillest (not comp.)       the clip's stillest
+fp32            0.069 / 0.069 (1.00)0.069 / 0.069 (1.00) [754]      0.087 / 0.087 (1.00)      0.069 / 0.069 (1.00)      0.069 / 0.069 (1.00)      0.069 / 0.069 (1.00)
+bf16            0.078 / 0.079 (1.01)0.065 / 0.066 (1.02) [508]      0.087 / 0.086 (0.99)      0.069 / 0.071 (1.03)      0.069 / 0.105 (1.51)      0.110 / 0.071 (0.65)
+ours            0.086 / 0.096 (1.12)0.068 / 0.083 (1.23) [443]      0.087 / 0.099 (1.14)      0.069 / 0.087 (1.26)      0.069 / 0.159 (2.29)      0.146 / 0.087 (0.60)
+matrix, grey levels: row = clip measured, column = whose stillest blocks
+                fp32      bf16      ours
+fp32           0.069     0.110     0.146
+bf16           0.105     0.071     0.119
+ours           0.159     0.198     0.087

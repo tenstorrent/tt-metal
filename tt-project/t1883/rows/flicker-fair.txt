@@ -1,0 +1,76 @@
+Flash text clip, seed 42, 6 forwards, 107 frames 1344x768: still-area flicker on fair block sets (task 1883, 04:02 PST 12-14)
+Order: message id 5815. Rule fixed before any figure: flicker-fair/RULE.txt. CPU read of clips at hand: no render, no device job.
+
+How each clip was made and encoded
+  fp32  the authors' code in fp32 on CPU (yyz2-c21u08, task 1792), frames kept as PNG; its own export: x264 High, crf 23, about 0.9 Mbit/s
+        (flash-authors-ref/ref-text-s42/authors-export.mp4)
+  bf16  the authors' code in bf16 on CPU (yyz2-d30u08, task 1843), same start noise, frames kept as PNG; its own export: x264 High,
+        crf 23, about 0.9 Mbit/s (flash-drift/t1843/ref-text-s42-bf16/authors-export.mp4)
+  ours  our port on the device (yyz2-c21u08 device lane, task 1792), every forward dense (arm d5: the metric file shows all six forwards dense; job t1792text-1214003947), VAE decode on the device, raw yuv420p
+        frames kept; its own export (YuvVideoExport): x264 ultrafast (Constrained Baseline), crf 20, about 5.2 Mbit/s
+        clip t1792text-served-st1s-n107-f6-t-s42-d5.mp4, sha256 01888b892312dfd6818dd70f046f07945cb7804d7e530d37cc0e5f5253fb64af
+        source tree: ltx-rt 46dfa072d6a5 (the clip's metric file: tree = overlay_commit = 46dfa072d6a5b8c6521fc04c147d21977cb9365d);
+        overlay: the Python folders of that commit (git archive: models, tests) laid over the lane's compiled build;
+        build: a29b7b89691c (compiled at 3dba04a274bc; the send script refuses unless ttnn, tt_metal and runtime are the same in both)
+  The rows on record compared these exports as they were: fp32 against bf16 both at crf 23, fp32 (crf 23) against ours (crf 20 ultrafast).
+  Console LightX2V clip (other content, 243 frames, crf 23): flash-still/console-text/clips/ttc-lx-st1s-t-s42/ttc-lx-st1s-t-s42.mp4
+
+Which commit made our clip: 46dfa072d6a5, not 721c4cfd08d2
+  46dfa072d6a5 is right: it is in the clip's metric file, in the job's env file name (served-sol5d1-46dfa072d6a5-a29b7b89691c.env) and in
+  the send script (tt-project/t1792/devsend1792.sh). 721c4cfd08d2 is a wrong label, not an overlay on a base: that commit was made at
+  20:47 PST 12-13, four hours after the clip was on disk (job started 16:39 PST 12-13, clip written 16:41 PST). It is the ltx-rt tip that task 1843's own device jobs ran on
+  yyz2-d30u08, and task 1843's notes put it on task 1792's clip. 46dfa072d6a5 is its ancestor, 21 commits earlier on ltx-rt; 13 of the 21
+  touch the H3 pipeline files (pipeline_minimax_h3.py, pipeline_minimax_h3_flash.py, policy.py), so this clip is not a clip of 721c4cfd08d2.
+
+The two video-noise hashes: one noise, two layouts
+  f03b6144... (ours) and 205fdba9... (the authors') are in one file, flash-authors-ref/noise-text-s42/noise.json, made by
+  tt-project/t1446/noise1446.py from the tree's own draw at 46dfa072d6a5, seed 42:
+    rows-video  [32256, 96]          float32  sha256 f03b6144...   the tree's transformer rows (patch 1x2x2 packed); our job's metric file names it
+    video       [1, 24, 32, 48, 84]  float32  sha256 205fdba9...   the same numbers unpacked to the authors' layout (B, C, T, H, W); the authors'
+                                                                   record names it, with equals_authors_draw = True
+  The script stops unless packing the second with the tree's patchify gives the first bit for bit. The byte order differs, so the hashes do;
+  the values are the same. The audio noise has one layout and one hash on both sides (a8841bfe...).
+
+Equal encode
+  All clips of a row come from frames with no codec loss through one encoder on blx04 (PyAV 17.1.0, x264 core 165, 12 threads):
+  no codec loss = x264 qp 0; crf 20 (ours) = x264 ultrafast crf 20; crf 23 = x264 defaults crf 23 (the authors' export, Console's clips).
+  RGB to yuv420p here equals the conversion on yyz2-c21u08: frame 30, 0 of 1548288 bytes differ.
+  Row "crf 23, 24 thr.": the crf 23 clips task 1792 encoded on yyz2-c21u08 with 24 encoder threads (same settings otherwise).
+
+Still-area flicker, luma, mean |frame n+1 - frame n| over frames 24-106, 16x16 blocks, a set = the 20 % of blocks that move least (754)
+a cell: fp32 / clip (clip : fp32) in grey levels of 255 on the same blocks; own stillest: each clip on its own blocks
+encode          clip                  still in both         strict both [blocks]           still in all three                 own stillest  | not comparable:        fp32's stillest    the clip's stillest
+no codec loss   bf16           0.429 / 0.431 (1.01)   0.397 / 0.399 (1.00) [539]         0.450 / 0.453 (1.01)         0.413 / 0.420 (1.02)  |                  0.413 / 0.470 (1.14)   0.467 / 0.420 (0.90)
+no codec loss   ours           0.446 / 0.468 (1.05)   0.393 / 0.429 (1.09) [442]         0.450 / 0.476 (1.06)         0.413 / 0.449 (1.09)  |                  0.413 / 0.556 (1.34)   0.519 / 0.449 (0.86)
+crf 20 (ours)   bf16           0.078 / 0.079 (1.01)   0.065 / 0.066 (1.02) [508]         0.087 / 0.086 (0.99)         0.069 / 0.071 (1.03)  |                  0.069 / 0.105 (1.51)   0.110 / 0.071 (0.65)
+crf 20 (ours)   ours           0.086 / 0.096 (1.12)   0.068 / 0.083 (1.23) [443]         0.087 / 0.099 (1.14)         0.069 / 0.087 (1.26)  |                  0.069 / 0.159 (2.29)   0.146 / 0.087 (0.60)
+crf 23          bf16           0.049 / 0.042 (0.85)   0.040 / 0.032 (0.80) [431]         0.055 / 0.049 (0.88)         0.043 / 0.036 (0.83)  |                  0.043 / 0.055 (1.28)   0.069 / 0.036 (0.52)
+crf 23          ours           0.054 / 0.056 (1.04)   0.040 / 0.045 (1.13) [390]         0.055 / 0.058 (1.05)         0.043 / 0.048 (1.11)  |                  0.043 / 0.086 (2.00)   0.093 / 0.048 (0.51)
+crf 23, 24 thr. ours           0.054 / 0.059 (1.10)   0.040 / 0.047 (1.19) [385]                            -         0.043 / 0.051 (1.19)  |                  0.043 / 0.089 (2.10)   0.089 / 0.051 (0.57)
+console, crf 23, own stillest (other content, read on its own blocks, frames 24-106 of 243): 0.183; fp32 0.043 (at or under); bf16 0.036 (at or under); ours 0.048 (at or under)
+luma lines are read on raw clips; the serving host corrects them for users
+
+The pick turned round (rule 2), no codec loss, grey levels: row = clip measured, column = whose stillest blocks
+              fp32    bf16    ours
+  fp32       0.413   0.467   0.519
+  bf16       0.470   0.420   0.504
+  ours       0.556   0.590   0.449
+  Each clip reads lowest on its own blocks and higher on another clip's: on fp32's blocks ours is 1.34 x fp32, on our blocks fp32 is
+  1.16 x ours (the last column above reads ours : fp32 = 0.86). The side flips with the pick, so the pick makes that figure, not the clip.
+
+Which number stands (rule 4, fixed before computing)
+  1. With no codec loss our clip reads 1.05 x the authors' fp32 on blocks still in both and 1.09 x on each clip's own stillest blocks
+     (0.446 / 0.468 and 0.413 / 0.449 grey levels); the authors' own bf16 control reads 1.01 x and 1.02 x. That stands: inside the
+     0.90-1.10 band called "the same", and 4 to 7 points above the bf16 control.
+  2. At crf 23 the row on record, 0.043 against 0.051 (1.19 x, own stillest), is reproduced on task 1792's 24-thread encode and is the top
+     of the crf 23 range: 1.04-1.11 x encoded here, 1.10-1.19 x on that encode. The bf16 control reads 0.83-0.85 x at crf 23, so a crf 23
+     ratio moves by about 15 % from the encode alone and says less than line 1.
+  Not standing: 3.814 x (blocks picked on fp32 alone, ours at crf 20 ultrafast against theirs at crf 23; the same pick at an equal encode
+  reads 1.34 to 2.29 x and 0.51 to 0.86 x turned round) and 1.248 x for bf16 (same pick; 0.52 to 0.90 x turned round; fair: 1.01-1.02 x).
+  To know: at our export's own encode (ultrafast crf 20) ours reads 1.12 x (still in both) to 1.26 x (own stillest), bf16 1.01-1.03 x:
+  our clip keeps more flicker through that encode than the authors' frames do. Over the band; not the standing figure by rule 4.
+  Console LightX2V, crf 23, own stillest blocks: 0.183; ours 0.048. At or under Console: yes (also fp32 0.043 and bf16 0.036).
+  PSNR, PCC and flicker figures are output observations of two different pictures of one prompt, not shares of a cause.
+
+Files: flicker-fair/{lossless,crf20,crf23,crf23-24threads}.{json,txt}, flicker-fair/RULE.txt; clips /home/smarton/fasth3/data/flash-drift/t1883/clips/;
+scripts tt-project/t1883/{flickfair1883.py,enc1883.sh,run1883.sh,table1883.py,swcheck1883.py} (measure: tt-project/t1792/clipcmp1792.py).
