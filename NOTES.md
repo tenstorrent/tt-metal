@@ -310,3 +310,20 @@ Next run, in order:
   the serve line 721c4cfd08d2 -> dc803793a692 (read the file first, fresh backup, ancestor check, `SERVE line:` note);
   sulphur note + `SENT flash ref pieces:`; judge when VBench is in (`python3 -I tt-project/t1842/judge1842.py` from the
   root); `ROWS flash ref pieces:` and `DUE flash ref pieces:` notes; `tp-commit --check`; result.json.
+
+## State at 23:52 PST 12-13
+
+- Update of 23:45 PST (orders 5689 / 5688): FastH3 lands no change to the Flash model path without telling ltx-rt-mac
+  first. My push of dc803793a692 landed at 23:44 PST, before the update reached this run (23:46 PST). Told ltx-rt-mac
+  after the fact: note df47619260e9e313 (`ttp note --reply a63c65cbf6b9ebc4`; `--to ltx-rt-mac` does not work from
+  this machine). Say so in the hand-off. No further Flash-path push without a note first.
+- Job jd (sheet arm on 14e5f5e16c25): 3 clips byte-equal to 1809's (host load 63-65, no seconds rows).
+- Serve line was moved by another task to 6c3371f0f70e at 23:30 PST. Mine is HELD until the landed head itself passes
+  on a device: tree-dc803793a692 staged on yyz2-d30u08 (ledger 10263), job t1842-je = broker job 059, arms cs c a,
+  sent 23:47:45 PST, detached as `runs/7235/t1842-e` (queued behind job 049 at 23:49 PST). d30u08 reason: tree, build
+  and Flash weights sit only there; c21u08's device rows are suspect (order 5668); picker read 23:46 PST.
+- `scratch/after-je.sh` does the rest mechanically (dry run: `--dry`): checks je's clips byte-equal (voice + sheet at
+  least 6, none differing), moves the serve line forward with a backup, `SERVE line:` note, the sulphur note (987
+  characters), `SENT flash ref pieces:` note, a line in ROWS-floor.md; then, when `runs/7235/t1842-vb.rc` is 0, the
+  judge's VERDICT lines into ROWS-floor.md. It prints `RESULT ok` or why it held. Run it again if VBench was not in.
+- `ROWS flash ref pieces:` note sent 23:52 PST. Still owed: `DUE flash ref pieces:` note, result.json.
