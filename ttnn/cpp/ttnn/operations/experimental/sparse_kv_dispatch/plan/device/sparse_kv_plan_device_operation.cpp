@@ -91,6 +91,9 @@ void SparseKvPlanDeviceOperation::validate_on_program_cache_miss(
     TT_FATAL(
         !(attrs.chunk_start.has_value() && args.chunk_start_tensor.has_value()),
         "sparse_kv_plan takes chunk_start or chunk_start_tensor, not both");
+    TT_FATAL(
+        attrs.active_from == 0 || attrs.chunk_start.has_value() || args.chunk_start_tensor.has_value(),
+        "sparse_kv_plan active_from needs chunk_start or chunk_start_tensor");
     if (args.chunk_start_tensor.has_value()) {
         const auto& start = *args.chunk_start_tensor;
         TT_FATAL(
@@ -109,7 +112,7 @@ ttsl::hash::hash_t SparseKvPlanDeviceOperation::compute_program_hash(
     const operation_attributes_t& attrs, const tensor_args_t& args) {
     // A host chunk start is a runtime arg: only whether there is one, and in which form, shapes the program.
     return tt::tt_metal::operation::hash_operation<SparseKvPlanDeviceOperation>(
-        attrs.stripe_chunk, attrs.max_rows, attrs.chunk_start.has_value(), args);
+        attrs.stripe_chunk, attrs.max_rows, attrs.chunk_start.has_value(), attrs.active_from, attrs.table_only, args);
 }
 
 SparseKvPlanDeviceOperation::spec_return_value_t SparseKvPlanDeviceOperation::compute_output_specs(
@@ -117,19 +120,20 @@ SparseKvPlanDeviceOperation::spec_return_value_t SparseKvPlanDeviceOperation::co
     const tt::tt_metal::TensorLayout rm(
         DataType::UINT32, tt::tt_metal::PageConfig(Layout::ROW_MAJOR), MemoryConfig{BufferType::DRAM});
     const uint32_t num_devices = args.indices.device()->shape().mesh_size();
-    return {
-        tt::tt_metal::TensorSpec(
-            Shape({1, 1, num_devices, inbox_slot_bytes(attrs.max_rows, attrs.stripe_chunk, num_devices) / 4}), rm),
-        tt::tt_metal::TensorSpec(args.indices.logical_shape(), rm),
-        tt::tt_metal::TensorSpec(
-            Shape({1, 1, 1 + attrs.max_rows / attrs.stripe_chunk, rank_table_page_words(attrs.stripe_chunk)}), rm)};
+    spec_return_value_t specs{tt::tt_metal::TensorSpec(
+        Shape({1, 1, num_devices, inbox_slot_bytes(attrs.max_rows, attrs.stripe_chunk, num_devices) / 4}), rm)};
+    if (!attrs.table_only) {
+        specs.emplace_back(args.indices.logical_shape(), rm);
+        specs.emplace_back(
+            Shape({1, 1, 1 + attrs.max_rows / attrs.stripe_chunk, rank_table_page_words(attrs.stripe_chunk)}), rm);
+    }
+    return specs;
 }
 
 SparseKvPlanDeviceOperation::topology_return_value_t SparseKvPlanDeviceOperation::compute_output_topologies(
-    const operation_attributes_t& /*attrs*/, const tensor_args_t& args) {
+    const operation_attributes_t& attrs, const tensor_args_t& args) {
     // Each chip plans its own top-k: every output is per chip, like the indices.
-    const auto& topology = args.indices.tensor_topology();
-    return {topology, topology, topology};
+    return topology_return_value_t(attrs.table_only ? 1 : 3, args.indices.tensor_topology());
 }
 
 SparseKvPlanDeviceOperation::tensor_return_value_t SparseKvPlanDeviceOperation::create_output_tensors(
@@ -151,10 +155,17 @@ std::vector<Tensor> sparse_kv_plan(
     uint32_t stripe_chunk,
     uint32_t max_rows,
     std::optional<uint32_t> chunk_start,
-    const std::optional<Tensor>& chunk_start_tensor) {
+    const std::optional<Tensor>& chunk_start_tensor,
+    uint32_t active_from,
+    bool table_only) {
     using Op = ttnn::operations::experimental::sparse_kv_dispatch::SparseKvPlanDeviceOperation;
     return ttnn::device_operation::launch<Op>(
-        Op::operation_attributes_t{.stripe_chunk = stripe_chunk, .max_rows = max_rows, .chunk_start = chunk_start},
+        Op::operation_attributes_t{
+            .stripe_chunk = stripe_chunk,
+            .max_rows = max_rows,
+            .chunk_start = chunk_start,
+            .active_from = active_from,
+            .table_only = table_only},
         Op::tensor_args_t{.indices = indices, .chunk_start_tensor = chunk_start_tensor});
 }
 

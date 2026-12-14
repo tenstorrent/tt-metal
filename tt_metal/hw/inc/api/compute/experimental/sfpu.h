@@ -1,0 +1,341 @@
+// SPDX-FileCopyrightText: © 2026 Tenstorrent AI ULC
+//
+// SPDX-License-Identifier: Apache-2.0
+
+// Quasar SFPU compute API: SfpuOp<OP, REG, TILES...> names one op, the route it runs on and the tiles it works on; its
+// functions run it. The tile formats come from TILES at compile time. Call init() before the per-tile calls, and
+// again after any other SFPU init.
+
+#pragma once
+
+#ifndef ARCH_QUASAR
+#error "api/compute/experimental/sfpu.h is Quasar-only"
+#endif
+
+#include <type_traits>
+
+#include "api/compute/common_globals.h"
+#include "api/compute/compute_kernel_api.h"
+#include "ckernel_defs.h"
+#include "ckernel_sfpu_ops.h"
+#include "sfpi.h"  // sfpi::DataLayout in Dest<> is named on every thread
+#include "sfpu_reg.h"
+
+// The ops, on the two threads that run them. Each op header brings both op types.
+#if defined(TRISC_MATH) || defined(TRISC_ISOLATE_SFPU)
+#include "ckernel_sfpu_add.h"
+#include "ckernel_sfpu_exp.h"
+#include "ckernel_sfpu_square.h"
+#endif
+#ifdef TRISC_ISOLATE_SFPU
+#include "cpack_common.h"
+#include "llk_sfpu_srcs_api.h"
+#endif
+
+namespace ckernel {
+
+using sfpu::SfpuReg;
+
+// The op tags are in ckernel_sfpu_ops.h; op::Exp<> defaults to the kernel's APPROX constant.
+namespace op {
+
+template <bool APPROXIMATION_MODE = APPROX>
+struct Exp;
+
+}  // namespace op
+
+// clang-format off
+/**
+ * The tiles of an SfpuOp, named in its alias. DFB ids are compile-time (constexpr uint32_t id = dfb::in;).
+ *
+ * | Tag                      | The tiles                                                                          |
+ * |--------------------------|------------------------------------------------------------------------------------|
+ * | Dest<DFB_IDS...>         | Float tiles in Dest that came from these DFBs: copied (copy_tile) or left by an    |
+ * |                          | FPU op that read them. Every DFB named must give the same Dest layout.             |
+ * | Dest<sfpi::DataLayout>   | Tiles in Dest in this layout, stated outright. Integer tiles are always stated:    |
+ * |                          | I32 is two's-complement Int32, SM32 is sign-magnitude Int32 (what the FPU leaves). |
+ * | Unpack<DFB_IDS...>       | The L1 inputs of a SrcS op, one DFB per input, in the order unpack() takes them.   |
+ * | Pack<DFB_ID>             | The L1 output of a SrcS op: the DFB pack() takes.                                  |
+ */
+// clang-format on
+template <auto... TILES>
+struct Dest {};
+// TODO: Unpack<> and Pack<> will also take an LLKOperand type, so a tile from any source (not only a DFB) can be used.
+template <auto... DFB_IDS>
+struct Unpack {};
+template <auto DFB_ID>
+struct Pack {};
+
+namespace detail {
+
+#if defined(TRISC_MATH) || defined(TRISC_ISOLATE_SFPU)
+// True when every one of these DFBs holds 32x32 tiles: the only Dest slot an op addresses, and what the SrcS pipeline
+// moves (a smaller DFB entry would be overrun).
+template <auto... DFB_IDS>
+inline constexpr bool sfpu_tiles_32x32 =
+    ((unpack_tile_r_dim[DFB_IDS] == TILE_R_DIM && unpack_tile_c_dim[DFB_IDS] == TILE_C_DIM) && ...);
+
+// Layout of float Dest tiles that came from one DFB. An integer DFB does not say how Dest encodes its values.
+template <auto DFB_ID>
+constexpr sfpi::DataLayout sfpu_dest_layout_of() {
+    static_assert(std::is_integral_v<decltype(DFB_ID)>, "Dest<> takes DFB ids or one sfpi::DataLayout");
+    constexpr DataFormat format = static_cast<DataFormat>(unpack_dst_format[DFB_ID]);
+    static_assert(
+        !sfpu::detail::format_in(kInt32DestCompatibleMask, format),
+        "integer Dest tiles: state the layout, Dest<sfpi::DataLayout::I32> (two's complement) or "
+        "Dest<sfpi::DataLayout::SM32> (sign-magnitude)");
+    return sfpu::dest_layout<format, DST_ACCUM_MODE>();
+}
+
+// Layout of the Dest tiles a Dest<> tag names.
+template <typename DEST>
+struct sfpu_dest_tiles {
+    static_assert(sizeof(DEST) == 0, "Dest tiles are named Dest<dfb ids...> or Dest<sfpi::DataLayout>");
+};
+template <auto FIRST, auto... MORE>
+struct sfpu_dest_tiles<Dest<FIRST, MORE...>> {
+    static constexpr sfpi::DataLayout layout = [] {
+        if constexpr (std::is_same_v<decltype(FIRST), sfpi::DataLayout>) {
+            static_assert(sizeof...(MORE) == 0, "Dest<> takes one sfpi::DataLayout");
+            constexpr bool is_32bit =
+                FIRST == sfpi::DataLayout::F32 || FIRST == sfpi::DataLayout::I32 || FIRST == sfpi::DataLayout::SM32;
+            static_assert(is_32bit == DST_ACCUM_MODE, "this layout does not match the Dest width of the kernel");
+            return FIRST;
+        } else {
+            static_assert(sfpu_tiles_32x32<FIRST, MORE...>, "SfpuOp takes 32x32 Dest tiles");
+            static_assert(
+                ((sfpu_dest_layout_of<FIRST>() == sfpu_dest_layout_of<MORE>()) && ...),
+                "the DFBs of Dest<> must give the same Dest layout");
+            return sfpu_dest_layout_of<FIRST>();
+        }
+    }();
+};
+#endif
+
+#ifdef TRISC_ISOLATE_SFPU
+// L1 format of a DFB unpack() reads, and of a DFB pack() writes.
+template <auto DFB_ID>
+inline constexpr DataFormat sfpu_l1_in_format = static_cast<DataFormat>(unpack_src_format[DFB_ID]);
+template <auto DFB_ID>
+inline constexpr DataFormat sfpu_l1_out_format = static_cast<DataFormat>(pack_dst_format[DFB_ID]);
+
+template <auto DFB_ID>
+inline constexpr bool sfpu_l1_out_tiles_32x32 =
+    pack_tile_r_dim[DFB_ID] == TILE_R_DIM && pack_tile_c_dim[DFB_ID] == TILE_C_DIM;
+
+// L1 format of the first input, and whether every input has it: unpacker 2 takes one L1 format per tile.
+template <auto DFB_ID, auto... MORE>
+inline constexpr DataFormat sfpu_l1_first_format = sfpu_l1_in_format<DFB_ID>;
+template <auto DFB_ID, auto... MORE>
+inline constexpr bool sfpu_l1_same_format = ((sfpu_l1_in_format<DFB_ID> == sfpu_l1_in_format<MORE>) && ...);
+
+// True when the packer converts SrcS tiles of LAYOUT to the L1 format of this DFB (the packer conversion table).
+template <sfpi::DataLayout LAYOUT, auto DFB_ID>
+inline constexpr bool sfpu_l1_out_packs_from = pack::is_quasar_pack_reconfig_pair_supported(
+    static_cast<std::uint32_t>(sfpu::SrcsLayout<LAYOUT>::format), static_cast<std::uint32_t>(pack_dst_format[DFB_ID]));
+
+// Debug check: the DFB passed to unpack() or pack() is the one the alias names.
+template <typename DFB>
+ALWI void sfpu_srcs_check_dfb(const DFB& dfb, const std::uint32_t dfb_id) {
+    LLK_ASSERT(dfb.get_id() == dfb_id, "SfpuOp: unpack() and pack() take the DFBs of Unpack<> and Pack<>, in order");
+}
+#endif
+
+}  // namespace detail
+
+// clang-format off
+/**
+ * One SFPU op on one route, on 32x32 tiles. Name it once with a using-alias and call its functions; every function
+ * expands to nothing on the threads that do not run the op.
+ *
+ * | Template Parameter | Description                                             | Type          | Valid Range                  | Required |
+ * |--------------------|---------------------------------------------------------|---------------|------------------------------|----------|
+ * | OP                 | The op tag (namespace op)                               | struct        | op::*                        | True     |
+ * | REG                | Dest: MATH thread. SrcS: the SrcS pipeline, SFPU thread | SfpuReg       | SfpuReg::Dest, SfpuReg::SrcS | True     |
+ * | TILES              | The tiles the op works on (see each REG)                | Dest, Unpack, Pack |                         | True     |
+ */
+// clang-format on
+template <typename OP, SfpuReg REG, typename... TILES>
+struct SfpuOp {
+    static_assert(
+        sizeof(OP) == 0,
+        "SfpuOp<OP, SfpuReg::Dest, Dest<...>> or SfpuOp<OP, SfpuReg::SrcS, [Dest<...>,] Unpack<input dfb ids...>, "
+        "Pack<output dfb id>>");
+};
+
+// clang-format off
+/**
+ * OP on Dest, on the MATH thread. Call init() before the first tile(), and again after any other SFPU init.
+ *
+ * | Template Parameter | Description                                                    | Type | Valid Range                               | Required |
+ * |--------------------|----------------------------------------------------------------|------|-------------------------------------------|----------|
+ * | DEST               | The Dest tiles: every input and the output are in this layout  | Dest | Dest<dfb ids...>, Dest<sfpi::DataLayout>  | True     |
+ */
+// clang-format on
+template <typename OP, typename DEST>
+struct SfpuOp<OP, SfpuReg::Dest, DEST> {
+    // Set up the SFPU for this op.
+    ALWI static void init() { MATH((Op::init())); }
+
+    // clang-format off
+    /**
+     * Run a one-input op on one Dest tile, in place. DST must be acquired via *acquire_dst*.
+     *
+     * Return value: None
+     *
+     * | Argument    | Description                     | Type       | Valid Range                                    | Required |
+     * |-------------|---------------------------------|------------|------------------------------------------------|----------|
+     * | idst        | The index of the tile in DST    | uint32_t   | Must be less than the acquired size of DST REG | True     |
+     * | vector_mode | The faces to compute            | VectorMode | R, C, RC, None, RC_custom                      | False    |
+     */
+    // clang-format on
+    ALWI static void tile(uint32_t idst, VectorMode vector_mode = VectorMode::RC) {
+#ifdef TRISC_MATH
+        static_assert(inputs == 1, "this op takes two Dest tiles: tile(idst0, idst1, odst)");
+#endif
+        MATH((Op::template run<DST_SYNC_MODE, DST_ACCUM_MODE>(idst, vector_mode)));
+    }
+
+    // clang-format off
+    /**
+     * Run a two-input op on two Dest tiles, writing a third (odst may equal idst0 or idst1). DST must be
+     * acquired via *acquire_dst*.
+     *
+     * Return value: None
+     *
+     * | Argument    | Description                            | Type       | Valid Range                                    | Required |
+     * |-------------|----------------------------------------|------------|------------------------------------------------|----------|
+     * | idst0       | The index of the first operand in DST  | uint32_t   | Must be less than the acquired size of DST REG | True     |
+     * | idst1       | The index of the second operand in DST | uint32_t   | Must be less than the acquired size of DST REG | True     |
+     * | odst        | The index of the output tile in DST    | uint32_t   | Must be less than the acquired size of DST REG | True     |
+     * | vector_mode | The faces to compute                   | VectorMode | R, C, RC, None, RC_custom                      | False    |
+     */
+    // clang-format on
+    ALWI static void tile(uint32_t idst0, uint32_t idst1, uint32_t odst, VectorMode vector_mode = VectorMode::RC) {
+#ifdef TRISC_MATH
+        static_assert(inputs == 2, "this op takes one Dest tile: tile(idst)");
+#endif
+        MATH((Op::template run<DST_SYNC_MODE, DST_ACCUM_MODE>(idst0, idst1, odst, vector_mode)));
+    }
+
+#ifdef TRISC_MATH
+
+private:
+    static constexpr sfpi::DataLayout layout = detail::sfpu_dest_tiles<DEST>::layout;
+    static_assert(sfpu::op_takes_layout<OP, layout>, "this op does not take tiles of this format");
+    static constexpr int inputs = sfpu::math_arity<sfpu::math_for_t<OP, layout>>;
+    using Op = sfpu::dest_op_t<OP, layout>;
+#endif
+};
+
+// clang-format off
+/**
+ * OP on the SrcS pipeline, on the SFPU thread (TRISC3), every input from L1. Call init() first. Per tile: unpack() and
+ * pack() take the L1 tiles, then tile() runs the op on them. Int32 tiles are sign-magnitude in SrcS.
+ *
+ * | Template Parameter | Description                                                         | Type   | Valid Range                                     | Required |
+ * |--------------------|---------------------------------------------------------------------|--------|-------------------------------------------------|----------|
+ * | Unpack<IN_DFB_IDS> | One DFB per input of the op; their L1 format gives the SrcS format  | Unpack | DFBs of one format: Float16, Float16_b, Float32, Int32 or MX | True |
+ * | Pack<OUT_DFB_ID>   | The DFB of the result                                               | Pack   | A format the packer converts the SrcS format to | True     |
+ */
+// clang-format on
+template <typename OP, auto... IN_DFB_IDS, auto OUT_DFB_ID>
+struct SfpuOp<OP, SfpuReg::SrcS, Unpack<IN_DFB_IDS...>, Pack<OUT_DFB_ID>> {
+    // Set up unpacker 2, packer 1 and the SFPU for this op.
+    ALWI static void init() { SFPU((Op::init())); }
+
+    // The tiles unpacker 2 unpacks into SrcS: the front entry of each DFB of Unpack<>, in that order.
+    template <typename... DFBS>
+    ALWI static void unpack([[maybe_unused]] const DFBS&... in) {
+        static_assert(sizeof...(DFBS) == sizeof...(IN_DFB_IDS), "unpack() takes the DFBs of Unpack<>, in that order");
+        SFPU(((detail::sfpu_srcs_check_dfb(in, IN_DFB_IDS), ...)));
+        SFPU((Op::unpack(in.get_read_ptr()..., l1_in_format)));
+    }
+
+    // The tile packer 1 packs the result to: the back entry of the DFB of Pack<>.
+    template <typename DFB>
+    ALWI static void pack([[maybe_unused]] const DFB& out) {
+        SFPU((detail::sfpu_srcs_check_dfb(out, OUT_DFB_ID)));
+        SFPU((Op::pack(out.get_write_ptr(), detail::sfpu_l1_out_format<OUT_DFB_ID>)));
+    }
+
+    // Run the op on the tiles unpack() and pack() took: unpack, compute and pack, slice by slice.
+    ALWI static void tile() { SFPU((Op::run())); }
+
+#ifdef TRISC_ISOLATE_SFPU
+
+private:
+    static_assert(sizeof...(IN_DFB_IDS) >= 1, "Unpack<> names the DFB of every L1 input");
+    static constexpr DataFormat l1_in_format = detail::sfpu_l1_first_format<IN_DFB_IDS...>;
+    static constexpr sfpi::DataLayout layout = sfpu::srcs_layout<l1_in_format>();
+    static_assert(
+        sfpu::op_takes_layout<OP, sfpu::srcs_math_layout<layout>>, "this op does not take tiles of this format");
+    static_assert(
+        sizeof...(IN_DFB_IDS) == sfpu::math_arity<sfpu::math_for_t<OP, sfpu::srcs_math_layout<layout>>>,
+        "Unpack<> names one DFB per input of the op");
+    static_assert(detail::sfpu_l1_same_format<IN_DFB_IDS...>, "the DFBs of Unpack<> must have the same L1 format");
+    static_assert(
+        detail::sfpu_l1_out_packs_from<layout, OUT_DFB_ID>,
+        "the packer does not convert the SrcS format of this op to the L1 format of the DFB of Pack<>");
+    static_assert(
+        detail::sfpu_tiles_32x32<IN_DFB_IDS...> && detail::sfpu_l1_out_tiles_32x32<OUT_DFB_ID>,
+        "SfpuOp: SrcS takes DFBs of 32x32 tiles");
+    using Op = sfpu::srcs_op_t<OP, layout>;
+#endif
+};
+
+// clang-format off
+/**
+ * A two-input float OP on the SrcS pipeline with a Dest tile as input 0 and an L1 tile as input 1. Call init() first.
+ * Per tile: unpack() and pack() take the L1 tiles, then tile(idst) runs the op.
+ *
+ * | Template Parameter | Description                                                      | Type   | Valid Range                                     | Required |
+ * |--------------------|------------------------------------------------------------------|--------|-------------------------------------------------|----------|
+ * | DEST               | Input 0, the Dest tile                                           | Dest   | Dest<dfb ids...>, Dest<sfpi::DataLayout>        | True     |
+ * | Unpack<IN_DFB_ID>  | Input 1, from L1; its L1 format gives the SrcS format            | Unpack | DFB of Float16, Float16_b, Float32 or MX        | True     |
+ * | Pack<OUT_DFB_ID>   | The DFB of the result                                            | Pack   | A format the packer converts the SrcS format to | True     |
+ */
+// clang-format on
+template <typename OP, typename DEST, auto IN_DFB_ID, auto OUT_DFB_ID>
+struct SfpuOp<OP, SfpuReg::SrcS, DEST, Unpack<IN_DFB_ID>, Pack<OUT_DFB_ID>> {
+    // Set up unpacker 2, packer 1 and the SFPU for this op.
+    ALWI static void init() { SFPU((Op::init())); }
+
+    // The tile unpacker 2 unpacks into SrcS: the front entry of the DFB of Unpack<>.
+    template <typename DFB>
+    ALWI static void unpack([[maybe_unused]] const DFB& in) {
+        SFPU((detail::sfpu_srcs_check_dfb(in, IN_DFB_ID)));
+        SFPU((Op::unpack(in.get_read_ptr(), detail::sfpu_l1_in_format<IN_DFB_ID>)));
+    }
+
+    // The tile packer 1 packs the result to: the back entry of the DFB of Pack<>.
+    template <typename DFB>
+    ALWI static void pack([[maybe_unused]] const DFB& out) {
+        SFPU((detail::sfpu_srcs_check_dfb(out, OUT_DFB_ID)));
+        SFPU((Op::pack(out.get_write_ptr(), detail::sfpu_l1_out_format<OUT_DFB_ID>)));
+    }
+
+    // Run the op with Dest tile idst as input 0. The SFPU thread must hold the Dest loan: tile_regs_borrow.
+    ALWI static void tile([[maybe_unused]] uint32_t idst) {
+        SFPU((Op::template run<DST_SYNC_MODE, DST_ACCUM_MODE>(idst)));
+    }
+
+#ifdef TRISC_ISOLATE_SFPU
+
+private:
+    static constexpr sfpi::DataLayout layout = sfpu::srcs_layout<detail::sfpu_l1_in_format<IN_DFB_ID>>();
+    static_assert(sfpu::op_takes_layout<OP, layout>, "this op does not take tiles of this format");
+    static_assert(
+        sfpu::math_arity<sfpu::math_for_t<OP, layout>> == 2,
+        "a Dest tile and an L1 tile are the two inputs of a two-input op");
+    static_assert(
+        detail::sfpu_l1_out_packs_from<layout, OUT_DFB_ID>,
+        "the packer does not convert the SrcS format of this op to the L1 format of the DFB of Pack<>");
+    static_assert(
+        detail::sfpu_tiles_32x32<IN_DFB_ID> && detail::sfpu_l1_out_tiles_32x32<OUT_DFB_ID>,
+        "SfpuOp: SrcS takes DFBs of 32x32 tiles");
+    using Op = sfpu::srcs_dest_op_t<OP, layout, detail::sfpu_dest_tiles<DEST>::layout>;
+#endif
+};
+
+}  // namespace ckernel

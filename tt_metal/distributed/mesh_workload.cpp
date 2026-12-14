@@ -829,6 +829,9 @@ void MeshWorkloadImpl::load_binaries(MeshCommandQueue& mesh_cq) {
             kernel_bin_buf_ =
                 MeshBuffer::create(global_kernel_bin_buf_config, device_local_kernel_bin_buf_config, mesh_device);
             MeshCommandQueueBase::ScopedProgramBinaryUpload program_binary_upload;
+            // Dispatch reads only a kernel binary view's address and page layout, the same on every device, so build
+            // the views on any local device. Allocating kernel_bin_buf_ above already required one.
+            Device* view_device = mesh_device->impl().get_devices().front();
             // Iterate over the sub-grids and EnqueueWriteMeshBuffer to each sub-grid that runs an individual program
             for (auto& [device_range, program] : this->programs_) {
                 std::size_t kernel_bin_size =
@@ -847,14 +850,14 @@ void MeshWorkloadImpl::load_binaries(MeshCommandQueue& mesh_cq) {
                     false);
 
                 std::shared_ptr<Buffer> buffer_view = BufferImpl::create(
-                    mesh_device,
+                    view_device,
                     kernel_bin_buf_->address(),
                     kernel_bin_size,
                     HostMemDeviceCommand::PROGRAM_PAGE_SIZE,
                     BufferType::DRAM,
                     std::nullopt,
                     false);
-                program.impl().set_kernels_bin_buffer(buffer_view);
+                program.impl().set_kernels_bin_buffer(*mesh_device, buffer_view);
             }
         }
         set_program_binary_status(mesh_device->id(), ProgramBinaryStatus::InFlight);
@@ -1226,17 +1229,17 @@ void compile(distributed::MeshDevice& mesh_device, distributed::MeshWorkload& wo
     // Slow dispatch launches each program on its own (slow_dispatch::LaunchProgramAsync), compiling and laying it out
     // on the first device it runs on and reusing that on the others. Do the same on the first local device.
     for (auto& [device_range, program] : workload.get_programs()) {
-        IDevice* first_device = nullptr;
         for (const auto& coord : device_range) {
             if (mesh_device.is_local(coord)) {
-                first_device = mesh_device.impl().get_device(coord);
+                mesh_device.enqueue_to_thread_pool(
+                    [device = mesh_device.impl().get_device(coord), program = &program]() {
+                        slow_dispatch::PrepareProgram(*device, *program);
+                    });
                 break;
             }
         }
-        if (first_device != nullptr) {
-            slow_dispatch::PrepareProgram(*first_device, program);
-        }
     }
+    mesh_device.wait_for_thread_pool();
 }
 
 }  // namespace tt::tt_metal::experimental::program_preparation

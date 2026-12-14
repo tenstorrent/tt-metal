@@ -1169,7 +1169,7 @@ TEST_F(LLKQuasarMeshDeviceSingleCardFixture, TensixComputeReduceColumnMxFp4) {
 
 // Quasar-only: MxFp4 column-reduce (SUM) with an MxFp4 scaler, which runs the 2x-packed src-register
 // format (both operands MxFp4), then an ordinary add on the same buffers to check that reduce_uninit
-// restores both unpackers and the ALU. The metal-layer counterpart of the LLK test_reduce_quasar_mxfp4_2x_gapool
+// restores both unpackers and the ALU. The metal-layer counterpart of the LLK test_reduce_mxfp4_2x_gapool_quasar
 // python test (which drives the LLK directly, not the llk_api init/uninit), for SUM with 16- and 32-bit Dest.
 // AVG takes the same GAPOOL path with a different scaler value, so SUM covers it.
 TEST_F(LLKQuasarMeshDeviceSingleCardFixture, TensixComputeReduceColumnMxFp4X2) {

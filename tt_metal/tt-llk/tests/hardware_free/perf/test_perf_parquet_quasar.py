@@ -193,7 +193,7 @@ def test_convert_keeps_quasar_sfpu_where_vector_mode(tmp_path):
             "tile_cnt": [3],
         }
     )
-    p = _write_csv(tmp_path, "perf_sfpu_where_quasar.csv", df)
+    p = _write_csv(tmp_path, "perf_sfpu_ternary_quasar.csv", df)
 
     diag = convert_csvs_to_parquet([p], tmp_path / "out.parquet", **_QSR_PROV)
 

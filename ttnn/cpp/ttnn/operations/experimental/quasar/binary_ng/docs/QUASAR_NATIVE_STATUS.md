@@ -20,6 +20,41 @@ retired craq-sim on 2026-11-13. The *hardware emulator* is the closest thing to 
 available but far less accessible, so it is spent deliberately and rarely. **Never mix numbers from the simulator
 and the emulator.**
 
+# ► Week of 2026-11-30 — where with two tensors and one scalar runs native
+
+## 1. TL;DR
+
+- **`ttnn.experimental.quasar.where` is new.** It takes the arguments of `ttnn.where`. `where(c, s, t)` (WHERE_TST)
+  and `where(c, t, s)` (WHERE_TTS), two tensors and one scalar, run the native factory. The form of three tensors
+  and the form of one tensor and two scalars call the mainline `ttnn.where`, which runs them on Quasar. The OFT
+  `test_where` calls the entry for all three forms, so its tensor-scalar-tensor case (tt-metal#66119) runs on Quasar.
+- **The native gate admits where for a bf16 condition, tensor value and output of one shape**, in 32x32 tiles, each
+  interleaved in L1 or DRAM, with no activation. It refuses every other where with a scalar with "not supported":
+  fp32, block floats, mixed dtypes, a subtile or outer-dim broadcast, a shard and row-major. The entry does no
+  typecast of the condition. As the mainline where does, the output takes `memory_config`, else the tensor value's
+  memory config.
+- **The SFPU kernel has a where branch** under its own defines (`WHERE_TST`, `WHERE_TTS`). It copies c into DST
+  slot 3i and t into 3i + 2 (TST) or 3i + 1 (TTS), fills the scalar into the other slot (`fill_tile_bitcast`), and
+  runs `where_tile(3i, 3i + 1, 3i + 2, 3i)`. The code of every other op is the same. The branch does not compile
+  beside a tail ring, a broadcast mode or an activation, which the gate refuses for where.
+- **The batch rule counts DST slots per tile**: 1 on the FPU kernel, 2 on the SFPU kernel, 3 on its where branch. So
+  where runs a DM batch and a compute batch of 2 in a 16-bit DST, and a set `TTNN_QSR_TILES_PER_CYCLE` above 2 is
+  refused. Every other op keeps its batch.
+- **The host rounds the scalar to bf16, to nearest even** (`bfloat16(float)`, torch's result for a Python scalar
+  beside a bf16 tensor), and passes it to the compute kernel as fp32 bits in a runtime arg. The scalar stays in the
+  program hash, because a cache hit sets only the tensor bindings again.
+- **The oracle is exact**: `torch.where` on the device operands, with the scalar rounded to bf16. where selects a
+  value and computes none.
+- **One known defect, D1, predicted.** Quasar's where LLK (`calculate_where_operands`, which the mainline where runs
+  too) reads a -0 or negative-subnormal condition as true and a positive-subnormal one as false, and the copy into DST
+  flushes a subnormal value to the zero of its sign. torch reads -0 as false and every subnormal as true. The
+  special-value cases differ from torch on exactly the predicted elements (945 of 4,096 for TST and 1,575 for TTS,
+  measured on ttsim v1.17.0 with the mainline where), and are strict expected failures that assert that set.
+  tt-metal#56522 reports the -0 part, and PR #65600 fixes it in the Quasar LLK; when it merges, the prediction
+  follows.
+
+---
+
 # ► Week of 2026-11-16 — native binary_ng at parity with the Metal 2.0 factory, which is fenced on Quasar
 
 ## 1. TL;DR

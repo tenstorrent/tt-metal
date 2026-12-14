@@ -78,9 +78,6 @@ inline constexpr TtsimUnsupportedTest kTtsimUnsupportedTests[] = {
     {"LLKMeshDeviceFixture.TensixComputeDropoutAfterFpuAdd", "tensix_cfg_wr32 reg=82: the PRNG is out of scope"},
     {"SingleCoreSfpuCompute/SingleCoreSingleMeshDeviceSfpuRandomParameterizedFixture.*",
      "tensix_cfg_wr32 reg=80/82: the PRNG is out of scope"},
-    {"SingleCoreSfpuBinaryCompute/SingleCoreSingleMeshDeviceSfpuBinaryParameterizedFixture.TensixSfpuBinaryCompute/"
-     "div_int32_1tiles",
-     "sfpu_dest_mode: fmt=8"},
     // Never completes on ttsim v1.17.0.
     {"LLKQuasarMeshDeviceSingleCardFixture.QuasarBfdDatacopy", "kernel hangs"},
 };
