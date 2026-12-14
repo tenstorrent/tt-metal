@@ -11,7 +11,7 @@ import pytest
 import ttnn
 
 from ....models.transformers.flux3_klein import transformer_block_flux3_klein as block
-from ....models.transformers.flux3_klein import transformer_flux3_klein as transformer
+from ....models.transformers.flux3_klein import matmul_configs_flux3_klein as configs
 from ....models.transformers.flux3_klein.transformer_flux3_klein import Flux3KleinSequenceLayout
 from ....pipelines.flux3_klein.packing import TEXT_BUCKETS, TEXT_BUCKETS_BY_LAYOUT
 from ....pipelines.flux3_klein.pipeline_flux3_klein import MULTI_REFERENCE_TOKEN_BUCKETS, REFERENCE_TOKEN_BUCKETS, SIZES
@@ -39,8 +39,8 @@ def reachable_rows(sp: int) -> set[int]:
             8,
             [
                 block.RING_SDPA_CHUNKS_BY_LOCAL_ROWS,
-                {m for m, *_ in transformer.SP8_AGMM_SHAPE_CONFIGS},
-                {m for m, *_ in transformer.SP8_MLP_BLOCKINGS},
+                {m for m, *_ in configs.SP8_AGMM_SHAPE_CONFIGS},
+                {m for m, *_ in configs.SP8_MLP_BLOCKINGS},
             ],
         ),
         (
@@ -49,9 +49,9 @@ def reachable_rows(sp: int) -> set[int]:
                 block.SP4_TP2_RING_SDPA_CHUNKS_BY_LOCAL_ROWS,
                 block.SP4_TP2_QFAST_RING_SDPA_CHUNKS_BY_LOCAL_ROWS,
                 block.SP4_TP2_K256_RING_SDPA_CHUNKS_BY_LOCAL_ROWS,
-                {m for m, *_ in transformer.DP4_AGMM_SHAPE_CONFIGS},
-                {m for m, *_ in transformer.DP4_MATMUL_SHAPE_CONFIGS},
-                {m for m, *_ in transformer.DP4_MLP_BLOCKINGS},
+                {m for m, *_ in configs.DP4_AGMM_SHAPE_CONFIGS},
+                {m for m, *_ in configs.DP4_MATMUL_SHAPE_CONFIGS},
+                {m for m, *_ in configs.DP4_MLP_BLOCKINGS},
             ],
         ),
         (2, [block.SP2_TP2_RING_SDPA_CHUNKS_BY_LOCAL_ROWS, block.GATHER_ONCE_MATMUL_BLOCKS[(2, 2)]]),
@@ -93,7 +93,7 @@ def test_dp8_pick_cells_are_tabled(size, ref):
 def test_gather_once_blocks_fit_l1():
     for rows, blocks in block.GATHER_ONCE_MATMUL_BLOCKS[(2, 2)].items():
         for m, k, n, *_ in blocks:
-            assert m * k + k * n + m * n <= transformer.L1_FIT_BLOCK_TILES, (rows, (m, k, n))
+            assert m * k + k * n + m * n <= configs.L1_FIT_BLOCK_TILES, (rows, (m, k, n))
 
 
 @pytest.fixture
@@ -102,7 +102,7 @@ def register(monkeypatch):  # a layout's registrations, undone after the test
     monkeypatch.setattr(matmul, "agmm_shape_configs", {})
     monkeypatch.setattr(matmul, "matmul_shape_configs", {})
     matmul._clear_config_caches()
-    yield transformer.register_layout_shape_configs
+    yield configs.register_layout_shape_configs
     matmul.grid_12_9_configs.clear()
     matmul.grid_12_9_configs.update(grid)
     monkeypatch.undo()
@@ -121,11 +121,11 @@ def test_sp8_rows_keep_their_blockings(register):
     before = {s: mlp_blocking(*s) for s in shapes}
     register(8, 4)
     assert {s: mlp_blocking(*s) for s in shapes} == before
-    installed = [k for k, v in transformer.DP4_MLP_BLOCKINGS.items() if matmul.grid_12_9_configs.get(k) == v]
+    installed = [k for k, v in configs.DP4_MLP_BLOCKINGS.items() if matmul.grid_12_9_configs.get(k) == v]
     assert not installed, installed
 
 
 def test_dp4_rows_take_the_dp4_mlp_blockings(register):
     register(4, 2)
-    for (m, _, n), (mb, kb, nb, _) in transformer.DP4_MLP_BLOCKINGS.items():
+    for (m, _, n), (mb, kb, nb, _) in configs.DP4_MLP_BLOCKINGS.items():
         assert mlp_blocking(m, n) == (mb, kb, nb), (m, n)

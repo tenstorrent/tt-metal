@@ -16,7 +16,8 @@ from ....models.transformers.flux3_klein.transformer_block_flux3_klein import (
     LINEAR1_N_CORES,
     Flux3KleinTransformerBlock,
 )
-from ....models.transformers.flux3_klein.transformer_flux3_klein import DP4_MLP_ROWS, Flux3KleinSequenceLayout
+from ....models.transformers.flux3_klein.matmul_configs_flux3_klein import DP4_MLP_ROWS, register_layout_shape_configs
+from ....models.transformers.flux3_klein.transformer_flux3_klein import Flux3KleinSequenceLayout
 from ....parallel.manager import CCLManager
 from ....pipelines.flux3_klein.packing import TEXT_BUCKETS, TEXT_BUCKETS_BY_LAYOUT
 from ....pipelines.flux3_klein.pipeline_flux3_klein import (
@@ -163,7 +164,7 @@ def test_dp4_mlp_rows_have_blockings(monkeypatch) -> None:
     monkeypatch.setattr(matmul, "agmm_shape_configs", {})
     monkeypatch.setattr(matmul, "matmul_shape_configs", {})
     try:
-        transformer_flux3_klein.register_layout_shape_configs(4, 2)
+        register_layout_shape_configs(4, 2)
         for m in DP4_MLP_ROWS:
             assert (m, 3072, 9216) in matmul.grid_12_9_configs, m
             if m not in (2048, 2304):
