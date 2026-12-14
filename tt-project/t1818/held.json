@@ -1,0 +1,12 @@
+{
+  "e": {
+    "42": [true, "ginger cat on screen at frames 60, 120, 180 (walks across the counter); look: ghost second copy of the shop sign, the price tag, the hose reel and the rabbit at frames 24-60, product box repeated three times"],
+    "43": [true, "ginger cat on screen at frames 60, 120, 180; look: sign text grows letters ('Greenfielddd', 'Home & Gandenen'), second price tag and second product box"],
+    "44": [true, "ginger cat on screen at frames 24 (edge), 60, 120; look: ghost second sign and price tag at frame 24, and from frame 120 two panels of the reference sheet (cat photos on grey) are pasted as rectangles into the top of the picture (frames 120, 180, 235)"]
+  },
+  "w": {
+    "42": [true, "ginger cat on screen at frames 24 (edge), 60, 120, 180; look: clean, one sign, one box"],
+    "43": [true, "ginger cat on screen at frames 120, 180; look: clean, but the scene dims from frame 60 like arm (a)"],
+    "44": [true, "ginger cat on screen at frames 24, 60, 120, 180; look: clean, but the hedgehog's dark back fills the left third from frame 60 to 180 (the wall and sign behind stay bright)"]
+  }
+}

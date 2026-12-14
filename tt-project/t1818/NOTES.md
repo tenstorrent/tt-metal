@@ -62,3 +62,22 @@ All times PST (2026-12-13). Run 7144 started 18:47.
    result.json with cells s42-e ... s44-w, `no_push`, the standing lines (no VBench: the rule is the read; sources;
    model card), the one-arm-per-job deviation, arm (e)'s missing sparse preset, strength scales only the LoRA deltas,
    the v1.1 8-step file upstream, machine change #10155.
+
+## Run 7163 (12-13, 19:46 to about 20:05 PST): read, table, notes: done
+- Jobs: t1818-w-1 19:16-19:24 PST rc 0 (453 s); t1818-e-1 19:33-19:39 PST rc 7, the job's own planned stop (cold build
+  of the 8-step file's device weights; no error line; the wake's "run1818b rc=5" is this stop); t1818-e-2 19:41-19:43
+  PST rc 0 (143 s, warm). Box-hours recorded by send1818.sh.
+- Result by RULE-carry.txt: arm e carried 3 of 3, held 3 of 3, soft 0 of 3 (middles 120.3 / 119.8 / 122.3 against
+  128.5; arm a 67.5 / 83.2 / 78.7); arm w carried 1 of 3 (118.8 / 94.2 / 94.6), held 3 of 3, soft 0 of 3.
+- Look (held.json, scratch/side1818.py): arm e has doubled objects on 3 of 3 seeds and reference-sheet panels pasted
+  into the frame on seed 44: keeps the level, not ready to serve. Arm w clean. Added read (scratch/half1818.py): w s43
+  really dims; w s44's low middle is the hedgehog's dark back (content).
+- Table: section 'Added 2026-12-13 19:55 PST (task #1818)' and the fix-line update applied to
+  /home/smarton/fasth3/private/fl2v-ref/CELLS-base.md by apply_section.py (copy from before:
+  /home/smarton/fasth3/data/ref-cells-base/out/carry-lx/read/CELLS-base.before-t1818.md). Sheets in cells-base/:
+  carry-lx-grid.jpg, carry-lx-side-s42/43/44.jpg.
+- Notes ROWS and PATHS posted. Machine change #10155 on yyz2-d30u08 stays open (expires in 3 days).
+- Side-by-side clips a | e | w: scratch/pair1818.sh queued detached at the box's CPU lock (run 7163, t1818-pair.log);
+  it starts only until 20:28 PST and copies cells-base/carry-lx-s<seed>.mp4 itself. Not there = it got no turn.
+- Next: nothing in this task. Proposed follow-up: arm e's artifacts (video shift 6 / 3, the v1.1 8-step file, the
+  'lightx2v-ref' preset forced), look line for doubled objects and sheet panels in the rule before any clip.
