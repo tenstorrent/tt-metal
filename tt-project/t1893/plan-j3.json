@@ -1,0 +1,87 @@
+{
+ "what": "task 1893 job 3: LightX2V first + last as served (Turbo pipeline, fl2v v1.3 adapter, t2va, 4 forwards dense); our own test prompts and pictures only",
+ "sets": {
+  "f0": {
+   "prompt": "@/mnt/raid/smarton/fasth3-t1793/in/voice/prompt.txt",
+   "first": "/mnt/raid/smarton/fasth3-t1793/in/voice/first.png",
+   "last": "/mnt/raid/smarton/fasth3-t1793/in/voice/last.png"
+  },
+  "f1": {
+   "prompt": "A cat sits beside a blue postbox on a cobbled old-town street in soft morning light, then turns its head toward the camera and blinks slowly while a bicycle passes behind it.",
+   "first": "/mnt/raid/smarton/fasth3-d30u08/t1857/in-B/first.png",
+   "last": "/mnt/raid/smarton/fasth3-d30u08/t1857/in-B/last.png"
+  },
+  "f1b": {
+   "prompt": "A cat sits beside a cobbled postbox on a blue old-town street in soft morning light, then turns its head toward the camera and blinks slowly while a bicycle passes behind it.",
+   "first": "/mnt/raid/smarton/fasth3-d30u08/t1857/in-B/first.png",
+   "last": "/mnt/raid/smarton/fasth3-d30u08/t1857/in-B/last.png"
+  },
+  "f2": {
+   "prompt": "A cat steps carefully between rows of clay pots in a walled garden, pauses to sniff a leaf, and looks up as a breeze moves the plants around it.",
+   "first": "/mnt/raid/smarton/fasth3-d30u08/t1857/in-A/first.png",
+   "last": "/mnt/raid/smarton/fasth3-d30u08/t1857/in-A/last.png"
+  }
+ },
+ "clips": [
+  {
+   "kind": "fl",
+   "tag": "warm",
+   "set": "f0",
+   "seed": 41
+  },
+  {
+   "kind": "fl",
+   "tag": "warm",
+   "set": "f0",
+   "seed": 41
+  },
+  {
+   "kind": "fl",
+   "tag": "warm_timed",
+   "set": "f0",
+   "seed": 42
+  },
+  {
+   "kind": "fl",
+   "tag": "warm_sync",
+   "set": "f0",
+   "seed": 42,
+   "sync": 1
+  },
+  {
+   "kind": "fl",
+   "tag": "fresh",
+   "set": "f1",
+   "seed": 42,
+   "sync": 1,
+   "export": 1
+  },
+  {
+   "kind": "fl",
+   "tag": "repeat",
+   "set": "f1",
+   "seed": 42,
+   "sync": 1
+  },
+  {
+   "kind": "fl",
+   "tag": "repeat2",
+   "set": "f1",
+   "seed": 42,
+   "sync": 1
+  },
+  {
+   "kind": "fl",
+   "tag": "fresh_len",
+   "set": "f1b",
+   "seed": 42,
+   "sync": 1
+  },
+  {
+   "kind": "fl",
+   "tag": "fresh_nosync",
+   "set": "f2",
+   "seed": 42
+  }
+ ]
+}

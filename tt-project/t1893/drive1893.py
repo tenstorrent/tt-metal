@@ -42,16 +42,24 @@ import stage_marks as sm  # noqa: E402
 ROOT = Path(os.environ["T1809_ROOT"])
 ARM = os.environ["T1809_ARM"]
 MODE = os.environ["T1809_MODE"]  # fl: the t2va worker (text and first + last); ref: the ref2va worker (voice)
-FLASH = os.environ["T1809_FLASH"]
+MODEL = os.environ.get("T1893_MODEL") or "flash"  # flash | lightx2v (Turbo pipeline + adapter) | erosmax (v1t, two passes)
+FLASH = os.environ.get("T1809_FLASH")
+ADAPTER = os.environ.get("T1893_ADAPTER")
 DEADLINE = float(os.environ.get("T1809_DEADLINE", "0") or 0)
 PLAN = json.loads(Path(os.environ["T1893_PLAN"]).read_text())
 QSH = os.environ.get("QUIET_SH")
+# request keys of the plan (serving sets them per request): set for each pipeline call, gone at load
+REQ = {str(k): str(v) for k, v in (PLAN.get("request_env") or {}).items()}
+for _k in REQ:
+    os.environ.pop(_k, None)
 W, H = 1344, 768
 FRAMES = 243
 FORWARDS = int(os.environ.get("T1809_FORWARDS") or pf.FLASH_DEFAULT_FORWARDS)
 SWITCHES = ("MINIMAX_H3_DYNAMIC_LENGTH", "LTX_TRACED", "MINIMAX_H3_WARMUP_SKIP_DECODE_WARM", "MINIMAX_H3_LOWRES_STEPS",
             "H3_SOL_ATTN", "MINIMAX_H3_AUDIO_T_SHARD", "MINIMAX_H3_PROMPT_REUSE", "MINIMAX_H3_KEYFRAME_REUSE",
-            "MINIMAX_H3_REFERENCE_ROWS_KEPT")
+            "MINIMAX_H3_REFERENCE_ROWS_KEPT", "H3_TRANSFORMER_LAYOUT", "H3_TRANSFORMER_FILE", "H3_VAE_TILE_OVERLAP",
+            "MINIMAX_H3_QKV_MM_FIDELITY", "MINIMAX_H3_AGMM_MODE", "MINIMAX_H3_FF_UP_MM_FIDELITY",
+            "MINIMAX_H3_SDPA_MM_FIDELITY", "MINIMAX_H3_LOWRES_UPSCALER")
 KEEP = re.compile(r"packed sequence|denoise breakdown|adaLN|audio enc|encoder|recaptur|trace|prompt encode|keyframe encode"
                   r"|reused|presentation|rotary|rope|reference", re.I)
 KEPT = []
@@ -151,9 +159,22 @@ def _run(mesh_device):
                format="{message}")
     t0 = time.time()
     try:
-        pipeline = pf.MiniMaxH3FlashPipeline.create_pipeline(
-            mesh_device=mesh_device, weights_dir=weights_dir("text_encoder", "vae", "audio_vae"), task=task,
-            dit_fsdp=False, vae_output_type="yuv420", warmup=False, flash_path=FLASH)
+        if MODEL == "flash":
+            pipeline = pf.MiniMaxH3FlashPipeline.create_pipeline(
+                mesh_device=mesh_device, weights_dir=weights_dir("text_encoder", "vae", "audio_vae"), task=task,
+                dit_fsdp=False, vae_output_type="yuv420", warmup=False, flash_path=FLASH)
+        elif MODEL == "lightx2v":  # as served: the first + last adapter on the base weights, task t2va
+            from models.tt_dit.pipelines.minimax_h3 import pipeline_minimax_h3_turbo as pt
+
+            pipeline = pt.MiniMaxH3TurboPipeline.create_pipeline(
+                mesh_device=mesh_device, weights_dir=weights_dir("transformer", "text_encoder", "vae", "audio_vae"),
+                task=task, dit_fsdp=False, vae_output_type="yuv420", warmup=False, lora_path=ADAPTER, lora_strength=1.0)
+        elif MODEL == "erosmax":  # the weights file and its load keys come from the job's environment
+            pipeline = pm.MiniMaxH3Pipeline.create_pipeline(
+                mesh_device=mesh_device, weights_dir=weights_dir("transformer", "text_encoder", "vae", "audio_vae"),
+                task=task, vae_output_type="yuv420", warmup=False)
+        else:
+            raise ValueError(f"T1893_MODEL {MODEL}: flash, lightx2v or erosmax")
         ladder = _serve_ladder(pipeline)
         missing = sm.install(pm, pipeline, mesh_device)
     except Exception as exc:  # noqa: BLE001
@@ -162,7 +183,8 @@ def _run(mesh_device):
     gate = _quiet("gate")  # waits for a quiet host while the warm clips run
     _append("setup.jsonl", {"kind": "load", "arm": ARM, "mode": MODE, "task": pipeline.task, **_host(),
                             "load_s": round(time.time() - t0, 1), "ladder_near": [r for r in ladder if 71000 < r < 84000],
-                            "forwards": FORWARDS, "tree": os.environ.get("T1809_SHA"), "job": os.environ.get("T1809_JOB"),
+                            "forwards": FORWARDS, "model": MODEL, "adapter": ADAPTER and os.path.basename(ADAPTER),
+                            "request_env": REQ, "tree": os.environ.get("T1809_SHA"), "job": os.environ.get("T1809_JOB"),
                             "marks_missing": missing, "quiet": bool(QSH), "clips": len(PLAN["clips"]),
                             "switches": {k: os.environ[k] for k in SWITCHES if k in os.environ}, "log": KEPT[:40]})
     logger.info(f"T1893 LOAD {time.time() - t0:.1f} s task {pipeline.task} marks missing {missing}")
@@ -206,6 +228,7 @@ def _run(mesh_device):
             _wait(_quiet("mark", "start"), 20)
         host = _host()
         st.update(open={}, sec={}, start={}, steps=[])
+        os.environ.update(REQ)
         st["t1"] = sm.clip_start(bool(clip.get("sync")))
         try:
             pics = _pictures([ins["first"], ins["last"]]) if kind != "text" else []
@@ -221,6 +244,8 @@ def _run(mesh_device):
                 result = pipeline(prompt, image=pics[0], last_image=pics[1], **kw)
         except Stop:
             sm.clip_end()
+            for k in REQ:
+                os.environ.pop(k, None)
             (ROOT / "stopped").write_text(f"inside clip {n} ({kind} {tag}): stop asked\n")
             break
         except Exception as exc:  # noqa: BLE001
@@ -229,6 +254,8 @@ def _run(mesh_device):
             return
         wall = time.perf_counter() - st["t1"]
         marks = sm.clip_end()
+        for k in REQ:
+            os.environ.pop(k, None)
         load_end = round(os.getloadavg()[0], 1)
         if timed:
             _wait(_quiet("mark", "end"), 20)
@@ -236,7 +263,7 @@ def _run(mesh_device):
         frames = np.ascontiguousarray(np.asarray(result.video))
         seq = pipeline.last_seq_len
         seq = [int(seq.logical), int(seq.padded)]
-        row = {"kind": kind, "tag": tag, "set": clip["set"], "seed": seed, "n": n, "arm": ARM, "mode": MODE,
+        row = {"kind": kind, "tag": tag, "set": clip["set"], "seed": seed, "n": n, "arm": ARM, "mode": MODE, "model": MODEL,
                "job": os.environ.get("T1809_JOB"), "wall_s": round(wall, 3), "pre1_s": marks["pre1_s"],
                "sections_s": {k: round(v, 3) for k, v in st["sec"].items()}, "section_start_s": dict(st["start"]),
                "step_end_s": [round(v, 3) for v in st["steps"]], "fwd_start_s": marks["fwd_start_s"], "sync": marks["sync"],

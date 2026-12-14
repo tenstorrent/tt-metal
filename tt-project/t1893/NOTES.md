@@ -137,3 +137,9 @@ Next: (a) T1893_MODEL switch in drive1893.py (flash | lightx2v | erosmax), 4th a
 (LightX2V) and plan-j4.json (ErosMax), stage on the box with sha256 check; (b) send j3 then j4 when task 1891's chain
 has nothing waiting; (c) the table, the ROWS notes, the note to ltx-rt-mac, the o933 receipt, result.json.
 Told times: voice row 08:40 PST, table and kit 10:00 PST. Run 7407 ends about 09:38 PST: hand off by 09:08 PST.
+
+## State 08:02 PST 12-14 (4th compaction)
+- drive1893.py: T1893_MODEL flash | lightx2v | erosmax, T1893_ADAPTER, plan-level `request_env` set per clip (popped at load and after each clip). box/r1893.sh: 4th argument is the model.
+- plan-j3.json (LightX2V first+last as served: fl2v v1.3 adapter on the Turbo pipeline, t2va, Sol attention and low-res stage off) and plan-j4.json (ErosMax v1t stream recipe, two passes 4 small + 2 full, new start picture on the fresh clip) written; 9 clips each.
+- Next: stage drive1893.py, r1893.sh, plan-j3.json, plan-j4.json on yyz2-d30u08 (sha256 check); send j3 (`r1893.sh j3 plan-j3.json fl lightx2v`), then j4 (`r1893.sh j4 plan-j4.json fl erosmax`), each when task 1891's chain has nothing waiting; voice-row chat note (told 08:40 PST); FRESH-INPUT.md; ROWS notes; note to ltx-rt-mac; o933 receipt; result.json.
+- Broker jobs used: 219 (j1), 221 (j2). 3 left of 5.

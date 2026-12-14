@@ -1,17 +1,28 @@
 #!/bin/bash
-# tt-project/t1893/box/r1893.sh <job> <plan file> <fl|ref>: one fresh-input timing job of task 1893 on yyz2-d30u08.
+# tt-project/t1893/box/r1893.sh <job> <plan file> <fl|ref> [flash|lightx2v|erosmax]: one fresh-input timing job of task 1893 on yyz2-d30u08.
 # The broker kit runs it (templates/broker-box/send.sh -> job.sh -> quiet.sh job -> this); it opens the device only
 # inside that broker job. One model load (HyperFlow H3 Flash, tree bd5ff4ccf50e over build a29b7b89691c, 10 s
 # 1344x768, 4 forwards dense, tree defaults), the clips of the plan file (drive1893.py), then the kit's fresh rows
-# (fresh_rows.py). From task 1842's job1842.sh and task 1868's r2.sh; no lock or holder check of its own (job.sh's).
+# (fresh_rows.py). Model lightx2v: the Turbo pipeline with the first + last adapter serving uses (fl2v v1.3, 4 forwards,
+# Sol attention and the low-res stage off). Model erosmax: v1t with the load keys of $T/bin/job1856.sh (serving's);
+# the two-pass request keys are in the plan file. From task 1842's job1842.sh and task 1868's r2.sh; no lock or holder check of its own (job.sh's).
 # Codes: 0 all clips; 7 stopped on time (rows so far are kept; a re-send starts the plan again); 75 nothing opened.
 set -u
 T=/mnt/raid/smarton/fasth3-d30u08
 K=$T/t1893 W=$T/tree-bd5ff4ccf50e B=$T/build-a29b7b89691c F=/mnt/raid/smarton/fasth3-t1793/flash
-JOB=${1:?job name} PLAN=$K/${2:?plan file} MODE=${3:?fl or ref}
+JOB=${1:?job name} PLAN=$K/${2:?plan file} MODE=${3:?fl or ref} MODEL=${4:-flash}
+AD=$T/models/lightx2v-h3-turbo/minimax_h3_fl2v_turbo_4step_v1.3_768p_bf16.safetensors
+V1T=$T/models/v1/v1t.safetensors UP=$T/models/upscaler/upscaler.safetensors
+case $MODEL in
+  flash) need="$F" mextra="MINIMAX_H3_FLASH_PATH=$F T1809_FLASH=$F" ;;
+  lightx2v) need="$AD" mextra="T1893_ADAPTER=$AD MINIMAX_H3_LOWRES_STEPS=0 H3_SOL_ATTN=0" ;;
+  erosmax) need="$V1T $UP"
+    mextra="H3_TRANSFORMER_LAYOUT=comfy_pruned H3_TRANSFORMER_FILE=$V1T H3_SOL_ATTN=0 H3_VAE_TILE_OVERLAP=32 MINIMAX_H3_QKV_MM_FIDELITY=hifi2 MINIMAX_H3_AGMM_MODE=balanced MINIMAX_H3_FF_UP_MM_FIDELITY=lofi MINIMAX_H3_SDPA_MM_FIDELITY=lofi MINIMAX_H3_LOWRES_UPSCALER=$UP" ;;
+  *) echo "r1893: model $MODEL: flash, lightx2v or erosmax"; exit 75 ;;
+esac
 JOB=${JOB//[!A-Za-z0-9._-]/}
 [ "$(hostname -s)" = bh-glx-803-d30u08 ] || { echo "r1893: host $(hostname -s) is not yyz2-d30u08: nothing opened"; exit 75; }
-for f in "$PLAN" $K/drive1893.py $K/stage_marks.py $K/fresh_rows.py $W/COMMIT $W/pytest.ini $B/build_Release/lib "$F"; do
+for f in "$PLAN" $K/drive1893.py $K/stage_marks.py $K/fresh_rows.py $W/COMMIT $W/pytest.ini $B/build_Release/lib $need; do
   [ -e "$f" ] || { echo "r1893: $f is missing: nothing opened"; exit 75; }
 done
 case $MODE in
@@ -31,13 +42,13 @@ O=$K/out/$JOB RUNLOG=$K/jobs/$JOB.log SHA=$(cut -c1-12 $W/COMMIT)
 mkdir -p $K/out $K/jobs $K/cwd $K/home $T/tmp/job || exit 75
 [ ! -e $O ] || mv $O $O.old-$now
 mkdir -p $O
-echo "r1893 $JOB: tree $SHA build $(basename $B) mode $MODE plan $(basename $PLAN) left $left s load1 $(cut -d' ' -f1 /proc/loadavg) aiclk $(cat /sys/class/tenstorrent/*/tt_aiclk 2> /dev/null | sort -n | sed -n '1p;$p' | tr '\n' ' ')quiet ${QUIET_SH:+yes}"
+echo "r1893 $JOB: tree $SHA build $(basename $B) mode $MODE model $MODEL plan $(basename $PLAN) left $left s load1 $(cut -d' ' -f1 /proc/loadavg) aiclk $(cat /sys/class/tenstorrent/*/tt_aiclk 2> /dev/null | sort -n | sed -n '1p;$p' | tr '\n' ' ')quiet ${QUIET_SH:+yes}"
 cd $K/cwd || exit 75
 env -i PATH=$T/venv/bin:/usr/local/bin:/usr/bin:/bin HOME=$K/home TMPDIR=$T/tmp/job LANG=C.UTF-8 \
   LD_LIBRARY_PATH=$B/build_Release/lib TT_METAL_HOME=$B TT_METAL_KERNEL_PATH=$W PYTHONPATH=$W:$B/ttnn:$B/tools PYTHONDONTWRITEBYTECODE=1 \
   HF_HUB_OFFLINE=1 TT_METAL_CACHE=$T/cache/jit TT_DIT_CACHE_DIR=$T/cache/dit $MASK \
   MINIMAX_H3_MODEL_PATH=$T/models/minimax-h3 MINIMAX_H3_DYNAMIC_LENGTH=0 LTX_TRACED=1 MINIMAX_H3_WARMUP_SKIP_DECODE_WARM=1 $extra \
-  MINIMAX_H3_FLASH_PATH=$F T1809_FLASH=$F T1809_ROOT=$O T1809_MODE=$MODE T1809_ARM=$JOB T1893_PLAN=$PLAN \
+  $mextra T1893_MODEL=$MODEL T1809_ROOT=$O T1809_MODE=$MODE T1809_ARM=$JOB T1893_PLAN=$PLAN \
   T1809_DEADLINE=$((now + left - 30)) T1809_SHA=$SHA T1809_JOB=${BROKER_JOB_TAG:-$JOB} \
   QUIET_SH=${QUIET_SH:-} QUIET_DIR=${QUIET_DIR:-} QUIET_TAG=${QUIET_TAG:-} \
   nice -n 5 timeout --foreground -k 10 $((left + 25)) $T/venv/bin/python -u -m pytest -c $W/pytest.ini --rootdir=$W -p conftest \

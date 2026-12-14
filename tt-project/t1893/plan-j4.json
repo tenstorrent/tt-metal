@@ -1,0 +1,95 @@
+{
+ "what": "task 1893 job 4: ErosMax (v1t) stream recipe, first + last, two passes (4 small LCM forwards at 2/3 size, learned upscale, 2 full forwards); serving's load keys from job1856.sh; our own test prompts and pictures only",
+ "request_env": {
+  "MINIMAX_H3_PROMPT_KEYFRAMES": "0",
+  "MINIMAX_H3_SAMPLER": "lcm",
+  "MINIMAX_H3_LOWRES_SCALE": "2/3",
+  "MINIMAX_H3_LOWRES_UPSCALE": "learned",
+  "MINIMAX_H3_REFINE_STEPS": "2",
+  "MINIMAX_H3_LOWRES_STEPS": "4"
+ },
+ "sets": {
+  "f0": {
+   "prompt": "A man in a dark jacket stands in a quiet room and speaks calmly to the camera, then nods and gives a small smile as the light shifts across his face.",
+   "first": "/mnt/raid/smarton/fasth3-d30u08/in/t1856/frames/man-first.png",
+   "last": "/mnt/raid/smarton/fasth3-d30u08/in/t1856/frames/man-last.png"
+  },
+  "f1": {
+   "prompt": "A small hedgehog walks along a mossy stone wall beside a painted shop sign, stops to sniff the air, and then trots on while leaves move in the wind.",
+   "first": "/mnt/raid/smarton/fasth3-d30u08/in/t1856/frames/ex4-first.png",
+   "last": "/mnt/raid/smarton/fasth3-d30u08/in/t1856/frames/ex4-last.png"
+  },
+  "f1b": {
+   "prompt": "A small hedgehog walks along a painted stone wall beside a mossy shop sign, stops to sniff the air, and then trots on while leaves move in the wind.",
+   "first": "/mnt/raid/smarton/fasth3-d30u08/in/t1856/frames/ex4-first.png",
+   "last": "/mnt/raid/smarton/fasth3-d30u08/in/t1856/frames/ex4-last.png"
+  },
+  "f2": {
+   "prompt": "A woman with short hair sits at a window table, lifts a cup, looks out at the street and turns back to the camera with a relaxed smile.",
+   "first": "/mnt/raid/smarton/fasth3-d30u08/in/t1856/frames/wom-first.png",
+   "last": "/mnt/raid/smarton/fasth3-d30u08/in/t1856/frames/wom-last.png"
+  }
+ },
+ "clips": [
+  {
+   "kind": "fl",
+   "tag": "warm",
+   "set": "f0",
+   "seed": 41
+  },
+  {
+   "kind": "fl",
+   "tag": "warm",
+   "set": "f0",
+   "seed": 41
+  },
+  {
+   "kind": "fl",
+   "tag": "warm_timed",
+   "set": "f0",
+   "seed": 42
+  },
+  {
+   "kind": "fl",
+   "tag": "warm_sync",
+   "set": "f0",
+   "seed": 42,
+   "sync": 1
+  },
+  {
+   "kind": "fl",
+   "tag": "fresh",
+   "set": "f1",
+   "seed": 42,
+   "sync": 1,
+   "export": 1
+  },
+  {
+   "kind": "fl",
+   "tag": "repeat",
+   "set": "f1",
+   "seed": 42,
+   "sync": 1
+  },
+  {
+   "kind": "fl",
+   "tag": "repeat2",
+   "set": "f1",
+   "seed": 42,
+   "sync": 1
+  },
+  {
+   "kind": "fl",
+   "tag": "fresh_len",
+   "set": "f1b",
+   "seed": 42,
+   "sync": 1
+  },
+  {
+   "kind": "fl",
+   "tag": "fresh_nosync",
+   "set": "f2",
+   "seed": 42
+  }
+ ]
+}
