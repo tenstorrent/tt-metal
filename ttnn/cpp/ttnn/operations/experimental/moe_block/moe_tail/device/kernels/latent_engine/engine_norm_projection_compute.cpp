@@ -78,6 +78,68 @@ ALWI void copy_sums() {
 #endif
 }
 
+ALWI void prepare_rows(uint32_t own_steps) {
+    // my shares of my own rows tilized into their landing slots (no separate tilize: the combine's rows read once);
+    // the reader pushes whole max_share_tiles blocks. (Not compute_kernel_lib::tilize: the share's width is a
+    // runtime value smaller than the block it pushes / pops, which the helper's compile-time block width cannot
+    // express.)
+    for (uint32_t own_step = 0; own_step < own_steps; ++own_step) {
+        DeviceZoneScopedN("TL-TILIZE");
+        const uint32_t share_tiles = get_arg_val<uint32_t>(7);
+        cb_wait_front(CB_OWN_ROWS, max_share_tiles);
+        cb_reserve_back(CB_LANDING, max_share_tiles);
+        // A column without a transport share still consumes the same
+        // number of input pages and reserves the same landing addresses.
+        if (share_tiles != 0) {
+            reconfig_data_format_srca(CB_OWN_ROWS);
+            pack_reconfig_data_format(CB_LANDING);
+            tilize_init(CB_OWN_ROWS, share_tiles, CB_LANDING);
+            tilize_block(CB_OWN_ROWS, share_tiles, CB_LANDING);
+            tilize_uninit(CB_OWN_ROWS, CB_LANDING);
+        }
+        cb_push_back(CB_LANDING, max_share_tiles);
+        cb_pop_front(CB_OWN_ROWS, max_share_tiles);
+    }
+    // (the other steps' slots - landed by the gather: filler, so the CB's pointer is back at its base once the
+    // writer pops the block's whole CB)
+    if (own_steps < max_steps) {
+        cb_reserve_back(CB_LANDING, (max_steps - own_steps) * max_share_tiles);
+        cb_push_back(CB_LANDING, (max_steps - own_steps) * max_share_tiles);
+    }
+}
+
+// The final tile on PACK overlaps the second matmul on MATH.
+ALWI void output_step(uint32_t finished_count) {
+    DeviceZoneScopedN("TL-OUT");
+    cb_wait_front(CB_EXCHANGE_RECEIVE, exchange_tiles);
+    cb_wait_front(CB_SUM_OF_SQUARES, 1);
+    cb_wait_front(CB_FINISHED, finished_count);
+    cb_wait_front(CB_SHARED_EXPERT, finished_count);
+    cb_reserve_back(CB_OUTPUT, finished_count);
+    pack_reconfig_data_format(CB_OUTPUT);
+    for (uint32_t j = 0; j < finished_count; ++j) {
+        tile_regs_acquire();
+        reconfig_data_format_srca(CB_EXCHANGE_RECEIVE);
+        copy_init(CB_EXCHANGE_RECEIVE);
+        copy_tile(CB_EXCHANGE_RECEIVE, j, 2);
+        copy_tile(CB_FINISHED, j, 1);
+        copy_sums();
+        reconfig_data_format_srca(CB_SHARED_EXPERT);
+        copy_init(CB_SHARED_EXPERT);
+        copy_tile(CB_SHARED_EXPERT, j, 3);
+        tile_regs_commit();
+        tile_regs_wait();
+        finish_output_tile(j == 0);
+        pack_tile(1, CB_OUTPUT);
+        tile_regs_release();
+    }
+    cb_push_back(CB_OUTPUT, finished_count);
+    cb_pop_front(CB_EXCHANGE_RECEIVE, exchange_tiles);
+    cb_pop_front(CB_SUM_OF_SQUARES, 1);
+    cb_pop_front(CB_FINISHED, finished_count);
+    cb_pop_front(CB_SHARED_EXPERT, finished_count);
+}
+
 void kernel_main() {
     // args: my column's tiles, my finished columns' offset in them and count, squares K range, steps, own steps,
     // local tilize width, engine column, then the W' K range bounds after the first (the writer pushes W' range by
@@ -92,38 +154,9 @@ void kernel_main() {
     constexpr uint32_t w_k_bounds_arg = 9;
     uint32_t w_ranges_waited = 0, w_k_next = 0;
     compute_kernel_hw_startup<SrcOrder::Reverse>(CB_RING, CB_UP_WEIGHTS, CB_FINISHED);
-    auto prepare_rows = [&]() {
-        // my shares of my own rows tilized into their landing slots (no separate tilize: the combine's rows read once);
-        // the reader pushes whole max_share_tiles blocks. (Not compute_kernel_lib::tilize: the share's width is a
-        // runtime value smaller than the block it pushes / pops, which the helper's compile-time block width cannot
-        // express.)
-        for (uint32_t own_step = 0; own_step < own_steps; ++own_step) {
-            DeviceZoneScopedN("TL-TILIZE");
-            const uint32_t share_tiles = get_arg_val<uint32_t>(7);
-            cb_wait_front(CB_OWN_ROWS, max_share_tiles);
-            cb_reserve_back(CB_LANDING, max_share_tiles);
-            // A column without a transport share still consumes the same
-            // number of input pages and reserves the same landing addresses.
-            if (share_tiles != 0) {
-                reconfig_data_format_srca(CB_OWN_ROWS);
-                pack_reconfig_data_format(CB_LANDING);
-                tilize_init(CB_OWN_ROWS, share_tiles, CB_LANDING);
-                tilize_block(CB_OWN_ROWS, share_tiles, CB_LANDING);
-                tilize_uninit(CB_OWN_ROWS, CB_LANDING);
-            }
-            cb_push_back(CB_LANDING, max_share_tiles);
-            cb_pop_front(CB_OWN_ROWS, max_share_tiles);
-        }
-        // (the other steps' slots - landed by the gather: filler, so the CB's pointer is back at its base once the
-        // writer pops the block's whole CB)
-        if (own_steps < max_steps) {
-            cb_reserve_back(CB_LANDING, (max_steps - own_steps) * max_share_tiles);
-            cb_push_back(CB_LANDING, (max_steps - own_steps) * max_share_tiles);
-        }
-    };
     for (uint32_t block = 0; block < row_blocks; ++block) {
         if (!pipeline_blocks || block == 0) {
-            prepare_rows();
+            prepare_rows(own_steps);
         }
         constexpr bool short_projection =
             moe_tail_transport::is_short_projection(transport_mask, row_blocks, max_steps);
@@ -131,40 +164,9 @@ void kernel_main() {
             cb_wait_front(CB_ONES, 1);  // (once a call: never popped)
         }
         // Finish the previous step between this step's two projection groups.
-        // The final tile on PACK overlaps the second matmul on MATH.
-        auto output_step = [&]() {
-            DeviceZoneScopedN("TL-OUT");
-            cb_wait_front(CB_EXCHANGE_RECEIVE, exchange_tiles);
-            cb_wait_front(CB_SUM_OF_SQUARES, 1);
-            cb_wait_front(CB_FINISHED, finished_count);
-            cb_wait_front(CB_SHARED_EXPERT, finished_count);
-            cb_reserve_back(CB_OUTPUT, finished_count);
-            pack_reconfig_data_format(CB_OUTPUT);
-            for (uint32_t j = 0; j < finished_count; ++j) {
-                tile_regs_acquire();
-                reconfig_data_format_srca(CB_EXCHANGE_RECEIVE);
-                copy_init(CB_EXCHANGE_RECEIVE);
-                copy_tile(CB_EXCHANGE_RECEIVE, j, 2);
-                copy_tile(CB_FINISHED, j, 1);
-                copy_sums();
-                reconfig_data_format_srca(CB_SHARED_EXPERT);
-                copy_init(CB_SHARED_EXPERT);
-                copy_tile(CB_SHARED_EXPERT, j, 3);
-                tile_regs_commit();
-                tile_regs_wait();
-                finish_output_tile(j == 0);
-                pack_tile(1, CB_OUTPUT);
-                tile_regs_release();
-            }
-            cb_push_back(CB_OUTPUT, finished_count);
-            cb_pop_front(CB_EXCHANGE_RECEIVE, exchange_tiles);
-            cb_pop_front(CB_SUM_OF_SQUARES, 1);
-            cb_pop_front(CB_FINISHED, finished_count);
-            cb_pop_front(CB_SHARED_EXPERT, finished_count);
-        };
         for (uint32_t step = 0; step < steps; ++step) {
             if (pipeline_blocks && block + 1 < row_blocks && step == 1) {
-                prepare_rows();
+                prepare_rows(own_steps);
             }
             // The four-step writer publishes 42 tiles before the final 14
             // for the workers that square columns 5..7.
@@ -254,7 +256,7 @@ void kernel_main() {
                 const uint32_t first_width = (column_tiles + 1) / 2;
                 for (uint32_t start = 0; start < column_tiles; start += first_width) {
                     if (start && !delegated && step > 0) {
-                        output_step();
+                        output_step(finished_count);
                         reconfig_data_format(CB_UP_WEIGHTS, CB_RING);
                         pack_reconfig_data_format(CB_FINISHED);
                     }
@@ -313,7 +315,7 @@ void kernel_main() {
             }
         }
         if (!delegated && steps) {
-            output_step();
+            output_step(finished_count);
             if (block + 1 < row_blocks) {
                 // Drain the final PACK SFPU call before MATH reuses its vector
                 // registers for the next block. Mid-block the second MM does this.

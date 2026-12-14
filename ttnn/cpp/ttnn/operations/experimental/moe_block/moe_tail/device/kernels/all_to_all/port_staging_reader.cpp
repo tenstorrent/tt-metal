@@ -9,14 +9,40 @@
 #include "ttnn/cpp/ttnn/operations/experimental/moe_block/moe_tail/device/kernels/all_to_all/port_common.hpp"
 #include "ttnn/cpp/ttnn/operations/experimental/moe_block/moe_tail/device/kernels/all_to_all/padded_row_tiles.hpp"
 
+using namespace moe_tail_all_to_all;
+constexpr uint32_t worker_columns = get_named_compile_time_arg_val(moe_tail_named_args::kWorkerColumns);
+constexpr uint32_t slots = get_named_compile_time_arg_val(moe_tail_named_args::kOutputSlots);
+constexpr bool recycle = get_named_compile_time_arg_val(moe_tail_named_args::kRecycleSlots) != 0;
+constexpr uint32_t ready_words = get_named_compile_time_arg_val(moe_tail_named_args::kReadyWords);
+constexpr uint32_t row_blocks = get_named_compile_time_arg_val(moe_tail_named_args::kRowBlocks);
+
+FORCE_INLINE void publish(uint32_t& pending) {
+    if (pending) {
+        noc_async_read_barrier_with_trid(pending);
+        cb_push_back(CB_PORT_STAGING, packet_pages);
+        pending = 0;
+    }
+}
+
+FORCE_INLINE void arm_window(
+    volatile tt_l1_ptr uint32_t* z_ready,
+    uint32_t destinations,
+    uint32_t num_destinations,
+    uint32_t workers_per_destination) {
+    for (uint32_t i = 0; i < slots * ready_words; ++i) {
+        z_ready[i] = 0;
+    }
+    for (uint32_t d = 0; d < num_destinations; ++d) {
+        const uint32_t first = moe_block_args::arg(destinations + d) * workers_per_destination;
+        for (uint32_t i = 0; i < workers_per_destination; ++i) {
+            const uint32_t xy = moe_block_args::arg(destinations + num_destinations + first + i);
+            noc_semaphore_inc(get_noc_addr(xy & 0xFFFF, xy >> 16, get_semaphore(ZERO_GATE_SEM)), 1);
+        }
+    }
+}
+
 void kernel_main() {
-    using namespace moe_tail_all_to_all;
-    moe_block_args::load();  // (my args: this chip's block of the DRAM table, common/args_table.hpp)
-    constexpr uint32_t worker_columns = get_named_compile_time_arg_val(moe_tail_named_args::kWorkerColumns);
-    constexpr uint32_t slots = get_named_compile_time_arg_val(moe_tail_named_args::kOutputSlots);
-    constexpr bool recycle = get_named_compile_time_arg_val(moe_tail_named_args::kRecycleSlots) != 0;
-    constexpr uint32_t ready_words = get_named_compile_time_arg_val(moe_tail_named_args::kReadyWords);
-    constexpr uint32_t row_blocks = get_named_compile_time_arg_val(moe_tail_named_args::kRowBlocks);
+    moe_block_args::load();
     size_t arg_index = 0;
     const uint32_t z_ready_address = get_write_ptr(CB_Z_READY), owned_row_tiles = moe_block_args::arg(arg_index++);
     const uint32_t block_tiles = moe_block_args::arg(arg_index++);
@@ -35,27 +61,8 @@ void kernel_main() {
     // Read one packet ahead, publishing in order with two transaction IDs.
     const uint32_t ring_base = get_write_ptr(CB_PORT_STAGING);
     uint32_t next_group = 0, pending = 0;
-    auto publish = [&]() {
-        if (pending) {
-            noc_async_read_barrier_with_trid(pending);
-            cb_push_back(CB_PORT_STAGING, packet_pages);
-            pending = 0;
-        }
-    };
     const uint32_t workers_per_destination = block_tiles / worker_columns;
-    auto arm_window = [&]() {
-        for (uint32_t i = 0; i < slots * ready_words; ++i) {
-            z_ready[i] = 0;
-        }
-        for (uint32_t d = 0; d < num_destinations; ++d) {
-            const uint32_t first = moe_block_args::arg(destinations + d) * workers_per_destination;
-            for (uint32_t i = 0; i < workers_per_destination; ++i) {
-                const uint32_t xy = moe_block_args::arg(workers + first + i);
-                noc_semaphore_inc(get_noc_addr(xy & 0xFFFF, xy >> 16, get_semaphore(ZERO_GATE_SEM)), 1);
-            }
-        }
-    };
-    arm_window();
+    arm_window(z_ready, destinations, num_destinations, workers_per_destination);
     PaddedRows rows{};
     if constexpr (skip_padding) {
         rows = read_padded_rows(padding_args, get_write_ptr(CB_PADDING_SCRATCH));
@@ -75,7 +82,9 @@ void kernel_main() {
             for (uint32_t destination_index = 0; destination_index < num_destinations; ++destination_index) {
                 const uint32_t position = moe_block_args::arg(destinations + destination_index);
                 noc_semaphore_wait_min(counters + position, workers_per_destination);
-                for_each_run(block_tiles, link, [&](uint32_t run_first_page, uint32_t pages) {
+                BankRuns bank_runs{block_tiles, link};
+                uint32_t run_first_page, pages;
+                while (bank_runs.next(run_first_page, pages)) {
                     cb_reserve_back(CB_PORT_STAGING, pending ? 2 * packet_pages : packet_pages);
                     const uint32_t packet = ring_base + (next_group % kPacketSlots) * packet_pages * page_bytes;
                     const uint32_t payload = packet + header_pages * page_bytes;
@@ -88,23 +97,23 @@ void kernel_main() {
                             get_noc_addr(xy & 0xFFFF, xy >> 16, get_write_ptr(CB_OUTPUT) + tile * page_bytes);
                         noc_async_read(source, payload + i * page_bytes, page_bytes);
                     }
-                    publish();
+                    publish(pending);
                     pending = 1 + next_group % 2;
                     if (next_group++ == 0) {
-                        publish();  // Start the fabric on the first packet.
+                        publish(pending);  // Start the fabric on the first packet.
                     }
-                });
+                }
             }
             ++slot;
             if constexpr (recycle) {
                 if (slot == slots) {
-                    publish();
-                    arm_window();
+                    publish(pending);
+                    arm_window(z_ready, destinations, num_destinations, workers_per_destination);
                     slot = 0;
                 }
             }
         }
-        publish();
+        publish(pending);
         noc_async_atomic_barrier();
     }
 }

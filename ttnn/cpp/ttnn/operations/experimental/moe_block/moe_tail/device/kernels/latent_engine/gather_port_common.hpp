@@ -55,12 +55,24 @@ constexpr uint32_t packets_per_group = transport_mask ? 3 : 8;
 constexpr uint32_t group_pages = packets_per_group * staging_pages;
 static_assert(moe_tail_transport::kStagingPackets % packets_per_group == 0);
 
+// Row zero of a folded layout uses the alternate coordinates packed in each column.
+struct Owner {
+    uint32_t x, y;
+};
+
+FORCE_INLINE Owner owner_at(uint32_t column_xs, uint32_t column, uint32_t y) {
+    const uint32_t xy = moe_block_args::arg(column_xs + column);
+    if (finish_workers && y == 0) {
+        return {(xy >> 8) & 255, xy >> 24};
+    }
+    return {xy & 255, y};
+}
+
 // In the four-chip ring each active port sends its local chunk and then
 // relays half a row at a time. The forward port supplies the first
 // neighbor in compute order, so start its next row before finishing this one.
-template <typename Callback>
-FORCE_INLINE void regular_walk(
-    uint32_t units, uint32_t part, uint32_t position, uint32_t share_k_ranges, Callback&& callback) {
+template <typename Port>
+FORCE_INLINE void regular_walk(uint32_t units, uint32_t part, uint32_t position, uint32_t share_k_ranges, Port& port) {
     constexpr uint32_t packet_bytes = transport_mask ? (7 * tile_bytes / 2) : tiles_per_packet * tile_bytes;
     const bool both = finish_workers && part == 0;
     const bool local = transport_mask && part == 0 && share_k_ranges == units + 2;
@@ -98,7 +110,7 @@ FORCE_INLINE void regular_walk(
                                     : ((column - first + 1) % landed_group_columns == 0 || column + 1 == end);
             for (uint32_t offset = 0; offset < share_bytes; offset += packet_bytes) {
                 const uint32_t remaining = share_bytes - offset;
-                callback(
+                port.packet(
                     row_tile % num_pairs,
                     row_tile / num_pairs,
                     column,
@@ -110,7 +122,7 @@ FORCE_INLINE void regular_walk(
     }
 }
 
-template <typename Callback>
+template <typename Port>
 FORCE_INLINE void relay_walk(
     uint32_t block,
     uint32_t pair_ys,
@@ -118,9 +130,9 @@ FORCE_INLINE void relay_walk(
     uint32_t part,
     uint32_t position,
     uint32_t share_k_ranges,
-    Callback&& callback) {
+    Port& port) {
     if (!finish_workers || part == 0) {
-        regular_walk(units, part, position, share_k_ranges, callback);
+        regular_walk(units, part, position, share_k_ranges, port);
         return;
     }
     // This mask always has eight seven-tile owners. Emit two half-share packets
@@ -148,8 +160,8 @@ FORCE_INLINE void relay_walk(
         const uint32_t pair = extra && j == 0 ? num_pairs : row_tile % num_pairs;
         const uint32_t first = (i & 1) ? (part == 1 ? 5 : 9) : (part == 1 ? 0 : 3);
         for (uint32_t c = 0; c < 2; ++c) {
-            callback(pair, row_tile / num_pairs, first + c, 0, packet_bytes, false);
-            callback(pair, row_tile / num_pairs, first + c, packet_bytes, packet_bytes, c == 1);
+            port.packet(pair, row_tile / num_pairs, first + c, 0, packet_bytes, false);
+            port.packet(pair, row_tile / num_pairs, first + c, packet_bytes, packet_bytes, c == 1);
         }
     }
 }

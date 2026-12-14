@@ -24,14 +24,27 @@ constexpr bool skip_padding = get_named_compile_time_arg_val(moe_tail_named_args
 // the output's and the staging CB's pages: bfloat16 tiles
 constexpr uint32_t page_bytes = get_named_compile_time_arg_val(moe_tail_named_args::kPageBytes);
 static_assert(page_bytes == moe_block_tiles::kBf16TileBytes, "the all-to-all moves bfloat16 tiles");
-// Visit each bank assigned to this link. Each packet contains up to pages_per_run
-// tiles from a single bank, addressed by its first tile and count.
-template <typename Callback>
-FORCE_INLINE void for_each_run(uint32_t block_tiles, uint32_t link, Callback&& callback) {
-    for (uint32_t first = 0; first < block_tiles; first += pages_per_run * num_dram_banks) {
-        for (uint32_t bank = link; bank < num_dram_banks && first + bank < block_tiles; bank += num_links) {
-            const uint32_t pages_left = (block_tiles - first - bank + num_dram_banks - 1) / num_dram_banks;
-            callback(first + bank, pages_left < pages_per_run ? pages_left : pages_per_run);
+
+// The two ports walk the same packets. Each run contains consecutive pages
+// of one DRAM bank, then the link advances to its next assigned bank.
+struct BankRuns {
+    const uint32_t block_tiles;
+    const uint32_t link;
+    uint32_t bank = link;
+    uint32_t base = 0;
+
+    FORCE_INLINE bool next(uint32_t& first_page, uint32_t& pages) {
+        first_page = base + bank;
+        if (bank >= num_dram_banks || first_page >= block_tiles) {
+            return false;
         }
+        const uint32_t left = (block_tiles - first_page + num_dram_banks - 1) / num_dram_banks;
+        pages = left < pages_per_run ? left : pages_per_run;
+        bank += num_links;
+        if (bank >= num_dram_banks) {
+            bank = link;
+            base += pages_per_run * num_dram_banks;
+        }
+        return true;
     }
-}
+};

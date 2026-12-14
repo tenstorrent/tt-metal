@@ -9,6 +9,7 @@
 #pragma once
 
 #include <cstdint>
+#include "ttnn/cpp/ttnn/operations/experimental/moe_block/common/kernels/moe_block_args.hpp"
 #include "api/dataflow/dataflow_api.h"
 #include "ttnn/cpp/ttnn/operations/experimental/moe_block/common/kernels/tile_bytes.hpp"
 #include "ttnn/cpp/ttnn/operations/experimental/moe_block/moe_tail/device/kernels/latent_engine/resident_blocks.hpp"
@@ -135,4 +136,13 @@ constexpr uint32_t landing_step(uint32_t step, bool split_packets, uint32_t pair
         return step == 3 ? 4 : (step == 4 ? 3 : step);
     }
     return step;
+}
+
+FORCE_INLINE uint64_t peer_addr(uint32_t xy, uint32_t address) { return get_noc_addr(xy & 65535, xy >> 16, address); }
+
+// Restore the original TP chunk order for both the projection and finish workers.
+FORCE_INLINE uint32_t output_row(uint32_t step, uint32_t pair, uint32_t chunk_order) {
+    const uint32_t row = step_row_tile(landing_step(step, transport_mask != 0, pair), pair);
+    return moe_block_args::arg(chunk_order + row / row_tiles_per_chunk) * row_tiles_per_chunk +
+           row % row_tiles_per_chunk;
 }
