@@ -109,7 +109,7 @@ void kernel_main() {
     noc_async_read_barrier();
     const bool greedy = cfg[2] == 0 || cfg[0] == 1;
     const u32 k = !short_mode && cfg[0] >= vocab ? 0 : cfg[0];
-    const u32 q = cfg[1];
+    const u32 p_bits = cfg[1];
     const u32 u = mix(cfg[4] + cfg[5] * 0x9e3779b9u);
     for (u32 i = 0; i < out_words; ++i) {
         dst[i] = 0;
@@ -338,8 +338,8 @@ void kernel_main() {
             }
             noc_async_write(scratch, totals.get_noc_addr(unit), 2112);
             store64(dst + meta + 4, total);
-            if (q && total) {
-                u64 target = total - fraction(total, q) - 1;
+            if (p_bits && total) {
+                u64 target = nucleus_index(total, p_bits);
                 for (int h = best >> 8; h >= 0; --h) {
                     u64 m = load64(fine + 2 * h);
                     if (target >= m) {
@@ -368,7 +368,7 @@ void kernel_main() {
         if (!greedy && !src[meta + 2]) {
             noc_async_read(totals.get_noc_addr(unit), scratch, 2112);
             u64 total = load64(src + meta + 4), keep = total;
-            if (q && total) {
+            if (p_bits && total) {
                 const u32 h = src[meta + 6];
                 u64 target = load64(src + meta + 8);
                 for (int b0 = 255; b0 >= 0; --b0) {
@@ -385,7 +385,7 @@ void kernel_main() {
                         target -= w * n;
                         continue;
                     }
-                    keep = total - fraction(total, q) - 1 - target + w * (copies(target, w, n) + 1);
+                    keep = nucleus_index(total, p_bits) - target + w * (copies(target, w, n) + 1);
                     break;
                 }
             }
@@ -431,7 +431,7 @@ void kernel_main() {
                     dst[0] = invalid;
                 }
             } else if (k && k <= 64) {
-                selected = merge_lists(src, fine, cfg, part, k, q, u, ordinal);
+                selected = merge_lists(src, fine, cfg, part, k, p_bits, u, ordinal);
             }
         } else if (greedy) {
             dst[0] = src[meta + 1];

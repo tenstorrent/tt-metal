@@ -75,7 +75,7 @@ def _controls(top_k, top_p, temperature, min_p, seeds, counters, active):
         records.append(
             [
                 max(0, k),
-                _Q - max(1, round(p * _Q)),
+                _bits(p) if p < 1 else 0,
                 _bits(inv),
                 _bits(upper) if min_p else 0xFF800000,
                 seed,
@@ -280,7 +280,10 @@ def sample_full_vocab(
 
     The local input shape is [1, 1, 32, shard_width]. Apply temperature,
     min-p relative to the maximum, top-k including ties, then top-p with
-    increasing global ID for ties. Draw one ID per active stochastic row.
+    increasing global ID for ties. This tie order can differ from host
+    samplers that sort equal logits unstably. Weights use fixed-point
+    arithmetic and the top-p cutoff uses the FP32 request value.
+    Draw one ID per active stochastic row.
     The returned [1, 1, 1, 32] row-major UINT32 tensor is replicated on
     each chip. All tensors use interleaved DRAM.
 

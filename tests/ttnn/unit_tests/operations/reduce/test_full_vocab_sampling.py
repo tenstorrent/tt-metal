@@ -68,6 +68,10 @@ def test_full_vocab_sampling(mesh_device, short, expect_error):
         x[27, :41] = 0
         x[27, 41:125049] = -7
         x[27, 125049:vocab] = -torch.inf
+    # The FP32 values immediately below and above 1/65536 must not
+    # collapse to the same cutoff. Ties at k=64 retain all 65536 scores.
+    x[24:27, :65536] = 0
+    x[24:27, 65536:vocab] = -torch.inf
     x[28, 0] = torch.inf
     x[29, vocab - 1] = torch.nan
     x[30, :vocab] = -torch.inf
@@ -110,6 +114,11 @@ def test_full_vocab_sampling(mesh_device, short, expect_error):
         for i in range(3):
             rows = [params[(r + i) % len(params)] for r in range(32)]
             counters = [i * 13 + r for r in range(32)]
+            if i == 0:
+                for r, p in enumerate((2**-16 - 2**-40, 2**-16, 2**-16 + 2**-39), start=24):
+                    rows[r] = (64 if short else 0, p, 1, 0)
+                    seeds[r], counters[r] = 40, 0
+                    assert _expected(x[r, :vocab], rows[r], _draw(40, 0)) == int(r == 26)
             if not short and i == 0:
                 rows[27] = (0, 0.9, 1, 0)
                 seeds[27] = 2149984201

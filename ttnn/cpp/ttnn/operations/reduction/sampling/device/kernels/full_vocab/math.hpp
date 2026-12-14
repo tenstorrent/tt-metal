@@ -35,6 +35,26 @@ inline float score(u32 k) { return as_float((k ^ ((k & 0x8000) ? 0x8000u : 0xfff
 // Multiply a Q44 sum by a Q32 fraction without overflowing a 64-bit product.
 inline u64 fraction(u64 sum, u32 f) { return (sum >> 32) * f + ((static_cast<u64>(static_cast<u32>(sum)) * f) >> 32); }
 
+// Index the last unit needed to reach top-p in a nonempty distribution.
+// ceil(total*p)-1 = (total*significand-1) >> shift. Keep the full
+// 64-by-24-bit product until after subtracting one. Rounding p to Q32
+// first would collapse distinct small FP32 cutoffs. The largest total
+// is 262144 * 2^44, so p below 2^-62 always needs only the first unit.
+inline u64 nucleus_index(u64 total, u32 p_bits) {
+    const u32 exponent = p_bits >> 23;
+    if (exponent < 65) {
+        return 0;
+    }
+    const u32 shift = 150 - exponent;
+    const u32 significand = (p_bits & 0x7fffff) | 0x800000;
+    const u64 low = static_cast<u64>(static_cast<u32>(total)) * significand;
+    const u64 high = (total >> 32) * significand + (low >> 32) - (static_cast<u32>(low) == 0);
+    if (shift >= 32) {
+        return high >> (shift - 32);
+    }
+    return (high << (32 - shift)) | (static_cast<u32>(low - 1) >> shift);
+}
+
 inline u32 mix(u32 x) {
     x ^= x >> 16;
     x *= 0x7feb352du;

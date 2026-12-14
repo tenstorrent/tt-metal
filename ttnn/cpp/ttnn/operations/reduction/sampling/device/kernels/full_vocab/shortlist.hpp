@@ -151,7 +151,7 @@ inline void shortlist(LOCAL u16* row, u32 size, u32 k, Words heap, Words fine, L
 // Merge descending lists, retaining partition order within every tie.
 // Return this partition's packed (count,last) or zero when another owns
 // the result. The caller follows links only when the draw needs them.
-inline u32 merge_lists(Words src, Words tmp, Words cfg, u32 part, u32 k, u32 q, u32 u, u32& ordinal) {
+inline u32 merge_lists(Words src, Words tmp, Words cfg, u32 part, u32 k, u32 p_bits, u32 u, u32& ordinal) {
     Words cursors = tmp;
     Words items = tmp + parts;
     for (u32 j = 0; j < parts; ++j) {
@@ -200,8 +200,8 @@ inline u32 merge_lists(Words src, Words tmp, Words cfg, u32 part, u32 k, u32 q, 
         return 0;
     }
     u64 keep = total;
-    for (int pass = q ? 0 : 1; pass < 2; ++pass) {
-        const u64 point = pass ? fraction(keep, u) : total - fraction(total, q) - 1;
+    for (int pass = p_bits ? 0 : 1; pass < 2; ++pass) {
+        const u64 point = pass ? fraction(keep, u) : nucleus_index(total, p_bits);
         u64 target = point;
         for (u32 j = 0; j < used; ++j) {
             Words item = items + 4 * j;
