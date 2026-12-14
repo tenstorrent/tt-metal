@@ -56,6 +56,7 @@ KEEP = os.environ.get("T1891_KEEP", "0") == "1"  # keep_audio_encoder=True, as t
 SEMRESET = os.environ.get("T1891_SEMRESET", "0") == "1"  # reset the audio CCL semaphores before each clip
 NEWVOICE = os.environ.get("T1891_NEWVOICE", "0") == "1"  # a level no kept row has: each clip encodes its voice
 TRIAGE_AFTER = int(os.environ.get("T1891_TRIAGE_AFTER", "-1"))  # healthy-state check of the triage kit after this clip
+STAGES = os.environ.get("T1891_STAGES", "0") == "1"  # each clip row gets hashes of the request's stages
 TAIL = int(os.environ.get("T1891_TAIL", "0"))  # request-path tries stopped before the pack, a new voice each
 TAIL_WHOLE = int(os.environ.get("T1891_TAIL_WHOLE", "0"))  # every n-th tail try runs its whole clip
 FRAMES, H, W = 243, 768, 1344
@@ -126,6 +127,45 @@ def _quiet(*args):
         subprocess.run(["bash", QUIET[0], *args, "--dir", QUIET[1], "--tag", QUIET[2]], check=False, timeout=150)
 
 
+def _sha(x):
+    """A short hash of a stage's tensors (a device tensor: its first device's copy), None where there is none."""
+    if isinstance(x, (list, tuple)):
+        return [_sha(y) for y in x]
+    if isinstance(x, ttnn.Tensor):
+        try:
+            x = ttnn.to_torch(ttnn.get_device_tensors(x)[0])
+        except Exception as exc:  # noqa: BLE001 (a stage that cannot be read is named, the clip goes on)
+            return f"unread:{type(exc).__name__}"
+    if isinstance(x, torch.Tensor):
+        x = x.detach().float().cpu().contiguous().numpy()
+    if isinstance(x, np.ndarray):
+        return hashlib.sha256(np.ascontiguousarray(x).tobytes()).hexdigest()[:12]
+    return None
+
+
+def _stage_hooks(pipeline, st):
+    """T1891_STAGES: hash what each stage of a reference request hands on (reference rows, prompt, start, final rows)."""
+    real_enc, real_dd, real_dn = pm.encode_references, pipeline._denoise_and_decode, pipeline._denoise
+
+    def enc(*a, **k):
+        out = real_enc(*a, **k)
+        st["hash"].update(ref_rows=_sha(out[0]), ref_audio_rows=_sha(out[1]))
+        return out
+
+    def dd(*a, **k):
+        st["hash"].update(
+            {f"start_{name}": _sha(k.get(name)) for name in ("prompt_embeds", "video_rows", "audio_rows")}
+        )
+        return real_dd(*a, **k)
+
+    def dn(*a, **k):
+        out = real_dn(*a, **k)
+        st["hash"].update(final_video_rows=_sha(out[0]), final_audio_rows=_sha(out[1]))
+        return out
+
+    pm.encode_references, pipeline._denoise_and_decode, pipeline._denoise = enc, dd, dn
+
+
 def _clips(pipeline, stacks):
     """Whole clips through the pipeline's own request path: the voice, the first and the last picture."""
     prompt = (IN / "prompt.txt").read_text().strip()
@@ -142,6 +182,8 @@ def _clips(pipeline, stacks):
         elif kind == "DenoiseStep":
             st["steps"].append(round(now - st["t1"], 3))
 
+    if STAGES:
+        _stage_hooks(pipeline, st)
     need = float(os.environ.get("T1891_FIRST_CLIP_S", "200"))
     for n in range(CLIPS):
         left = DEADLINE - time.time()
@@ -169,7 +211,9 @@ def _clips(pipeline, stacks):
         if SEMRESET:  # the candidate cause: counts left on the audio manager's semaphores by a replayed decode trace
             ttnn.synchronize_device(pipeline.mesh_device)
             pipeline.audio_ccl_manager.reset_global_semaphores(all_pools=True)
-        st.update(open={}, sec={}, steps=[], t1=time.perf_counter())
+        if STAGES:  # every clip encodes its references anew: no kept row hides a stage
+            pipeline._reference_rows.clear()
+        st.update(open={}, sec={}, steps=[], hash={}, t1=time.perf_counter())
         _watch(stacks, True, 45)
         try:
             result = pipeline(
@@ -210,6 +254,8 @@ def _clips(pipeline, stacks):
             sound_sha=hashlib.sha256(sound.tobytes()).hexdigest()[:16],
             load1_end=round(os.getloadavg()[0], 1),
         )
+        if STAGES:
+            row["stage_sha"] = st["hash"]
         _append(row)
         if n == TRIAGE_AFTER:
             # The triage wrapper on the healthy, idle device (reads only): proves the kit before a hanging job uses it.
