@@ -74,3 +74,23 @@ swapped, new pictures, 3 or more each; then 6 clips where pictures change with t
 changes with the pictures kept, to tell picture content from layout), plain process warm-up + 7 clips.
 Route: `tt-device-mcp run-bg -t 600 --preemptable` on yyz2-d30u08 (update 21:27 and 21:33 PST), no box lock wait.
 Next step: write the four files, `bash -n`, stage, `ttp detach t1833send ... send1833.sh`, read rows, hand off.
+
+## State 21:44 PST (12-13)
+
+Done: job1833.sh (broker mask passed on, t1824 shapes, exit code file `$T/t1833/rc-<tag>`, chip clock in the log),
+job.procs (22 card clips, 8 plain), drive1833.py (chip clock `aiclk`, `aiclk_end` in each row: [lowest, highest, chips]
+in MHz), send1833.sh (stage, gates, `tt-device-mcp run-bg -t 600 --preemptable`, wait for the exit code file, pull,
+box-hours, read; a rerun adopts the job in `out1833/nr2/sent`), read1833.py (kinds from each clip's change against the
+clip before, the verdict rule above, set-up per stage with the timed calls, rows with a chip under 1350 MHz left out).
+Dry run of read1833.py on 1824's rows: works (no set-up split there).
+
+Card clips by place: 1 first | 2 steady | 3 new voice | 4 steady | 5 new pictures | 6 steady | 7 voice swapped |
+8 pictures swapped | 9 new pictures | 10 voice swapped | 11 pictures swapped | 12 voice swapped | 13 new pictures |
+14 pictures swapped | 15, 16 steady | 17 pictures changed, prompt kept | 18 steady | 19, 20 prompt changed, pictures
+kept | 21, 22 pictures changed, prompt kept. Plain: warm-up | steady | new | steady | new | steady | new | steady.
+
+Next step: `ttp detach t1833send --idle-ok "waits on the yyz2-d30u08 broker" --step none -- bash
+tt-project/t1833/send1833.sh nr2`; when it ends read `/home/smarton/fasth3/data/split-voice-newrefs/out1833/nr2/read.txt`
+(and `log/`), check each row's clock and load, apply the rule, send the ROWS note, write result.json.
+A job that ended with exit 7 twice: run the sender once more (it continues the plan). Rows capped or load over 20:
+one repeat with a new label later tonight.

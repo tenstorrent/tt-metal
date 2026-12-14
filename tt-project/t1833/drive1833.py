@@ -376,13 +376,25 @@ def _try(read):
         return "unread: " + repr(e)[:120]
 
 
+
+def _aiclk():
+    """The chips' clock in MHz as the driver's sysfs files give it now: [lowest, highest, chips read]."""
+    v = []
+    for f in Path("/sys/class/tenstorrent").glob("*/tt_aiclk"):
+        try:
+            v.append(int(f.read_text().split()[0]))
+        except (OSError, ValueError, IndexError):
+            pass
+    return [min(v), max(v), len(v)] if v else None
+
+
 def _host():
     mem = {}
     for line in Path("/proc/meminfo").read_text().splitlines():
         k, v = line.split(":")
         if k in ("MemAvailable", "MemFree"):
             mem[k] = int(v.split()[0]) // 1024
-    return {"load1": os.getloadavg()[0], "mem_available_mb": mem.get("MemAvailable"), "mem_free_mb": mem.get("MemFree")}
+    return {"load1": os.getloadavg()[0], "aiclk": _aiclk(), "mem_available_mb": mem.get("MemAvailable"), "mem_free_mb": mem.get("MemFree")}
 
 
 def _sha(t):
@@ -890,7 +902,7 @@ def _run_plan(mesh_device):
             "ff_up_env": os.environ.get("MINIMAX_H3_FF_UP_MM_FIDELITY"), "sdpa_env": os.environ.get("MINIMAX_H3_SDPA_MM_FIDELITY"),
             "lowres_env": {k: env.get(k) for k in ("MINIMAX_H3_LOWRES_STEPS", "MINIMAX_H3_LOWRES_SCALE", "MINIMAX_H3_LOWRES_UPSCALE", "MINIMAX_H3_REFINE_STEPS")},
             "build": os.environ.get("A1783_BUILD_KEY"), "overlay_commit": os.environ.get("A1783_SHA"), "host": host,
-            "tree": os.environ.get("A1783_SHA"), "load1": host["load1"], "load1_end": host_end["load1"],
+            "tree": os.environ.get("A1783_SHA"), "load1": host["load1"], "load1_end": host_end["load1"], "aiclk": host.get("aiclk"), "aiclk_end": host_end.get("aiclk"),
             "sampler_log": [x for x in lines if "sampler" in x][:4],
             "upscale_log": [x for x in lines if "upscale" in x or "refine" in x][:6],
         }  # fmt: skip

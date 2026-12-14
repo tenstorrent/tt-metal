@@ -1,0 +1,9 @@
+# t1833 label nr2: <name> <t2va|ref2va> <v1t|card> <tokens>. A clip's kind is its change from the clip before it.
+# card: 1 first | 2 steady | 3 new voice | 4 steady | 5 new pictures | 6 steady | 7 voice swapped | 8 pictures swapped
+# | 9 new pictures | 10 voice swapped | 11 pictures swapped | 12 voice swapped | 13 new pictures | 14 pictures swapped
+# | 15 steady | 16 steady | then, to tell picture content from layout (the prompt's length; -q<case> = that case's
+# prompt): 17 pictures changed, prompt kept | 18 steady | 19 prompt changed, pictures kept | 20 prompt changed,
+# pictures kept | 21 pictures changed, prompt kept | 22 pictures changed, prompt kept
+card ref2va card manfl-10-f2r2-2p-va-s42,manfl-10-f2r2-2p-va-s43,manfl-10-f2r2-2p-vb-s42,manfl-10-f2r2-2p-vb-s43,womfl-10-f2r2-2p-vb-s42,womfl-10-f2r2-2p-vb-s43,womfl-10-f2r2-2p-va-s42,manfl-10-f2r2-2p-va-s44,ex4fl-10-f2r2-2p-va-s42,ex4fl-10-f2r2-2p-vb-s42,womfl-10-f2r2-2p-vb-s44,womfl-10-f2r2-2p-va-s43,ex2fl-10-f2r2-2p-va-s42,ex4fl-10-f2r2-2p-va-s43,ex4fl-10-f2r2-2p-va-s44,ex4fl-10-f2r2-2p-va-s45,manfl-10-f2r2-2p-va-s45-qex4,manfl-10-f2r2-2p-va-s46-qex4,manfl-10-f2r2-2p-va-s47,manfl-10-f2r2-2p-va-s48-qwom,womfl-10-f2r2-2p-va-s45,ex4fl-10-f2r2-2p-va-s46-qwom
+# plain twin: warm-up | steady | new pictures | steady | new pictures | steady | new pictures | steady
+plain t2va v1t manfl-10-f2r2-2p-s44-w,manfl-10-f2r2-2p-s42,womfl-10-f2r2-2p-s42,womfl-10-f2r2-2p-s43,ex4fl-10-f2r2-2p-s42,ex4fl-10-f2r2-2p-s43,ex2fl-10-f2r2-2p-s42,ex2fl-10-f2r2-2p-s43
