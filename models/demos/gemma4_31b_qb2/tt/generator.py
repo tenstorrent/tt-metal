@@ -17,6 +17,7 @@ from transformers import AutoTokenizer, GenerationConfig
 from ttnn.tools.trace_allocation_tracker import corruptible_allocation_scope
 
 import ttnn
+from models.common.sampling.generator import FULL_VOCAB_SEED_MAX, _hash_request_seed_to_device_seed
 from models.common.sampling.tt_sampling import TTSampling
 from models.demos.gemma4_31b_qb2.tt.decoder import Decoder
 from models.demos.gemma4_31b_qb2.tt.model import Gemma4Model
@@ -258,13 +259,12 @@ class Gemma4Generator:
                 checked_tables.add(key)
 
     def configure_sampling(
-        self, *, top_k=1, top_p=0.0, temperature=1.0, seed=0, batch=1, do_sample=True, reset_seed=True
+        self, *, top_k=1, top_p=0.0, temperature=1.0, seed=0, seed_positions=0, batch=1, do_sample=True, reset_seed=True
     ):
         """Request-boundary update of stable per-slot common-sampler buffers.
 
-        The sampling kernel supports k1..32. k0/-1/unbounded and checkpoint k64
-        are explicitly unsupported, rather than silently clamped to another distribution.
-        Inactive rows' sampled tokens/seeds are ignored; activation configures their state.
+        Standalone sampling requires k in 1..32. The vLLM adapter can install
+        FullVocabSampler before trace capture for larger or unbounded k.
         """
         if not 1 <= batch <= 32:
             raise ValueError("Expected batch1..32")
@@ -275,23 +275,36 @@ class Gemma4Generator:
                 raise ValueError("Sampling parameters need one value per fixed slot")
             return values
 
+        wide = self.sampler.full_vocab
         ks, ps, ts, seeds = map(rows, (top_k, top_p, temperature, seed))
         for i in range(batch):
             if not math.isfinite(ts[i]) or ts[i] < 0 or not math.isfinite(ps[i]) or not 0 <= ps[i] <= 1:
                 raise ValueError("Temperature must be finite/nonnegative and top_p in [0,1]")
             if not do_sample or ts[i] == 0:
                 ks[i], ps[i], ts[i] = 1, 0.0, 1.0
-            elif not isinstance(ks[i], int) or not 1 <= ks[i] <= 32:
+            elif wide is None and (not isinstance(ks[i], int) or not 1 <= ks[i] <= 32):
                 raise ValueError("Canonical on-device sampling supports top_k1..32; no silent clamp")
             else:
                 ts[i] = 1.0 / ts[i]
-            if not isinstance(seeds[i], int) or not 0 <= seeds[i] < 2**31:
+            if wide is None and (not isinstance(seeds[i], int) or not 0 <= seeds[i] < 2**31):
                 raise ValueError("Seed must be an integer in [0,2**31)")
         self.sampler.reset_params(
             k=ks + [1] * (32 - batch), p=ps + [0.0] * (32 - batch), temp=ts + [1.0] * (32 - batch)
         )
         self.counters["sampling_param_refreshes"] += 1
-        if reset_seed:
+        if wide is not None:
+            if reset_seed:
+                positions = rows(seed_positions)
+                seeds = [_hash_request_seed_to_device_seed(seed, 0, limit=FULL_VOCAB_SEED_MAX) for seed in seeds]
+                seeds.extend([0] * (32 - batch))
+                counters = [max(0, pos) for pos in positions] + [0] * (32 - batch)
+                active = [i for i, pos in enumerate(positions) if pos >= 0]
+            else:
+                # A parameter-only reload can switch traces with stale host positions.
+                seeds, counters = wide.state.read_rng_state()
+                active = [i for i, live in enumerate(wide.active) if live]
+            wide.prepare(seeds, active, counters=counters)
+        elif reset_seed:
             self._refresh(
                 torch.tensor(seeds + [0] * (32 - batch), dtype=torch.int32),
                 self.sampler.seeds_tt_tensor,
@@ -464,11 +477,20 @@ class Gemma4Generator:
         # so a hot trace never replays with unrelated live postcapture buffers.
         outputs.clear()
         del merged
-        ttnn.execute_trace(self.mesh, entry["sampling_trace"], cq_id=0, blocking=False)
-        self.counters["sampling_replays"] += 1
+        self._replay_sampling(entry)
         return self._read_tokens(entry["tokens"], batch).reshape(-1, 1)
 
-    def _sample_step(self, entry):
+    def _replay_sampling(self, entry):
+        wide = self.sampler.full_vocab
+        short = wide is not None and wide.state.short
+        ttnn.execute_trace(self.mesh, entry["sampling_traces"][short], cq_id=0, blocking=False)
+        self.counters["sampling_replays"] += 1
+
+    def _sample_step(self, entry, controls=None):
+        if controls is not None:
+            # _entry owns tiled BF16 vocabulary shards and replicated UINT32 tokens.
+            ttnn.sample_full_vocab(entry["logits"], controls, output_tensor=entry["tokens"])
+            return
         self.sampler(entry["logits"], tt_out_tok=entry["tokens"])
         # Seed state advances on device, including when an explicit seed was set.
         ttnn.plus_one(self.sampler.seeds_tt_tensor)
@@ -517,11 +539,17 @@ class Gemma4Generator:
         logger.info("Warming sampling trace")
         # Setup must not consume a caller's random stream. Preserve the actual
         # on-device seed state even if a previous request already advanced it.
-        saved_seeds = ttnn.clone(self.sampler.seeds_tt_tensor)
-        self._sample_step(entry)
-        ttnn.copy(saved_seeds, self.sampler.seeds_tt_tensor)
+        wide = self.sampler.full_vocab
+        if wide is not None:
+            for controls in wide.warmup.values():
+                self._sample_step(entry, controls)
+        else:
+            saved_seeds = ttnn.clone(self.sampler.seeds_tt_tensor)
+            self._sample_step(entry)
+            ttnn.copy(saved_seeds, self.sampler.seeds_tt_tensor)
         ttnn.synchronize_device(self.mesh)
-        ttnn.deallocate(saved_seeds)
+        if wide is None:
+            ttnn.deallocate(saved_seeds)
         self.counters["synchronizations"] += 1
         for kind, table in state.device_tables.items():
             self._refresh(state.uploaded_tables[kind], table, "page_table_refreshes")
@@ -534,11 +562,21 @@ class Gemma4Generator:
             self._model_step(entry, state)
             ttnn.end_trace_capture(self.mesh, entry["model_trace"], cq_id=0)
         logger.info("Capturing sampling trace")
-        with corruptible_allocation_scope(self.mesh):
-            entry["sampling_trace"] = ttnn.begin_trace_capture(self.mesh, cq_id=0)
-            self._sample_step(entry)
-            ttnn.end_trace_capture(self.mesh, entry["sampling_trace"], cq_id=0)
+        entry["sampling_traces"] = {}
         self.traces[key] = entry
+        variants = wide.states if wide is not None else {False: None}
+        try:
+            for short, controls in variants.items():
+                with corruptible_allocation_scope(self.mesh):
+                    trace = ttnn.begin_trace_capture(self.mesh, cq_id=0)
+                    entry["sampling_traces"][short] = trace
+                    try:
+                        self._sample_step(entry, controls)
+                    finally:
+                        ttnn.end_trace_capture(self.mesh, trace, cq_id=0)
+        except Exception:
+            self._retire_traces()
+            raise
         return entry
 
     def replay(self, entry, *, sample=True):
@@ -551,8 +589,7 @@ class Gemma4Generator:
         entry["remaining_steps"] -= 1
         self.counters["model_replays"] += 1
         if sample:
-            ttnn.execute_trace(self.mesh, entry["sampling_trace"], cq_id=0, blocking=False)
-            self.counters["sampling_replays"] += 1
+            self._replay_sampling(entry)
 
     def prepare_decode(
         self,
@@ -682,8 +719,7 @@ class Gemma4Generator:
         if host_sampling:
             predictions = [int(self._host_logits(entry["logits"])[0, 0, 0].argmax())]
         else:
-            ttnn.execute_trace(self.mesh, entry["sampling_trace"], cq_id=0, blocking=False)
-            self.counters["sampling_replays"] += 1
+            self._replay_sampling(entry)
             predictions = [int(self._read_tokens(entry["tokens"], 1)[0])]
         self.last_ttft_s = time.perf_counter() - start
         start = time.perf_counter()
@@ -728,8 +764,8 @@ class Gemma4Generator:
             ttnn.synchronize_device(self.mesh)
             self.counters["synchronizations"] += 1
         for entry in self.traces.values():
-            for name in ("model_trace", "sampling_trace"):
-                ttnn.release_trace(self.mesh, entry[name])
+            for trace in (entry["model_trace"], *entry["sampling_traces"].values()):
+                ttnn.release_trace(self.mesh, trace)
         self.traces.clear()
 
     def close(self):
