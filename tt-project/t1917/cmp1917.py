@@ -2,7 +2,8 @@
 
 cmp1917.py --cpu DIR --out DIR --arm NAME [--passes free,fed,fedc] [--ref-final FILE]
 The run's files are <out>/<pass>-<arm>.pt (drive1917.py): x[k] rows held before forward k, v[k] the model output of
-forward k, final / finala the rows handed to the decodes. Figures: PCC (mean removed) and rel RMS = |a - ref| / |ref|,
+forward k, final / finala the rows handed to the decodes. Pass first (first-<arm>.pt) is free under the capture-first
+set-up and reads as free does. Figures: PCC (mean removed) and rel RMS = |a - ref| / |ref|,
 whole and by latent frame spans 0, 1-11, 12-42, 43-70, 71 of 72 (scaled for other lengths); sound by the same shares.
 The CPU run steps x_{k+1} = x_k + (s_k - s_{k+1}) v_k; a device output of the other sign is flipped for rel (said so).
 """
@@ -81,6 +82,8 @@ for ps in a.passes.split(","):
     nlf = int(rec.get("final_info", {}).get("nlf", 72))
     x, v, xa, va = rec["x"], rec["v"], rec["xa"], rec["va"]
     say(f"== pass {ps}: forwards {len(v)} latent frames {nlf}; cells: whole, then spans {spans(nlf)} as PCC/rel RMS")
+    if "setup" in rec or "prompt_len" in rec:
+        say(f"set-up {rec.get('setup')}; prompt rows {rec.get('prompt_len')}")
     if nc and "cond" in rec:
         say(f"condition rows against the CPU's: PCC {pcc(rec['cond'].float(), cpu[0]['x'][0][:nc].float()):.6f}")
     row(f"{ps} video noise (input of forward 1)", x[0], cx[0], nlf)
@@ -89,7 +92,7 @@ for ps in a.passes.split(","):
     sa = 1.0 if pcc(va[0].float(), cva[0]) >= 0 else -1.0
     say(f"sign of the device's model output against the CPU's: video {sv:+.0f} sound {sa:+.0f}")
     for k in range(len(v)):
-        what = "own input" if ps == "free" else "CPU input"
+        what = "own input" if ps in ("free", "first") else "CPU input"
         row(f"{ps} video model output of forward {k + 1} ({what})", v[k], cv[k], nlf, sv)
         after = x[k + 1] if k + 1 < len(x) else rec.get("final")
         if after is not None:

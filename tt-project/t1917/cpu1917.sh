@@ -33,7 +33,7 @@ DT=${DTYPE:?float32 or bfloat16}; REQ=${REQ:?lxr or fl}; FRAMES=${FRAMES:?}
 L=${LANE:-/mnt/raid/smarton/fasth3-c21u08}   # the device lane's folder: its weights are read, never written
 export PATH=/usr/local/bin:/usr/bin:/bin
 say() { echo "[1917 $OUTN $(date -u +%FT%TZ)] $*"; }
-case $T in /mnt/raid/smarton/*/*|/mnt/raid/smarton/fasth3-*) ;; *) say "STOP: T is $T, not a folder under /mnt/raid/smarton/"; exit 2 ;; esac
+case $T in /mnt/raid/smarton/*/*|/mnt/raid/smarton/fasth3-*|/home/smarton/fasth3-t1917*) ;; *) say "STOP: T is $T, not a folder under /mnt/raid/smarton/ (or /home/smarton/fasth3-t1917 on yyz2-d26u08)"; exit 2 ;; esac
 case $T in *[[:space:]]*|*..*) say "STOP: T has a space or .. in it"; exit 2 ;; esac
 case $OUTN in ""|*/*|.*|*[[:space:]]*) say "STOP: OUT must be a plain folder name"; exit 2 ;; esac
 case $DT in float32|bfloat16) ;; *) say "STOP: DTYPE $DT is not float32 or bfloat16"; exit 2 ;; esac

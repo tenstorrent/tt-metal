@@ -155,3 +155,36 @@ Hand-off file: $TTP_RUN_DIR/result.json. Obligation o942: progress every 2 h (fi
 - Next device job j2 (yyz2-d30u08 broker, <= 600 s): ref2v capture-first free (`ROWS per-forward read R1 (3), set-ups:`),
   fede (CPU embeds.pt from `ref1917.py --stage embeds`), ref2v-off (names the five defaults), fl107 free; record l_len.
 - Due: o942 progress by 16:50 PST; R5 sizing note by 17:00 PST; R3 time firmed by 16:15 PST.
+
+## 15:47 PST 12-14: state after compaction 6 of run 7531 (read this first)
+
+Running (both detached, nice 19, authors' code):
+- R3b lxr-fl half precision, yyz2-c21u08 CPUs 40-63, 24 threads, T=/mnt/raid/smarton/fasth3-c21u08/cpu1917, out `$T/ref-lxr-fl-s44-bf16`,
+  forward 1 from 15:15:03 PST, 204 s a block (50 blocks) at host load 53: forward 1 ends about 18:06 PST, each later forward +2 h 50 min
+  (forward 4 about 02:35 PST 12-15). Check: `ttp detach --check --host yyz2-c21u08 --mirror <run dir> $T/detach/t1917-r3b`.
+- R4 fp32 plain first + last, 107 frames, task 1792's request (ex4 prompt, first.png, last.png, seed 42, noise-fl-s42, kept text state),
+  adapter fl2v v1.3, yyz2-d26u08 CPUs 0,3-7,32,35-39 (6 cores, 12 threads), T=/home/smarton/fasth3-t1917 (ledger 10685), out
+  `$T/ref-fl107-s42-fp32`; set-up passed, `--workflow fl` works; forward 1 from 15:30:38 PST, 141 s a block at host load 46:
+  forward 1 ends about 17:28 PST, forward 4 about 23:20 PST. Check: `... --host yyz2-d26u08 ... $T/detach/t1917-r4-fp32`.
+  Command: `env T=$T LANE=$T/lane OUT=ref-fl107-s42-fp32 CPUS=0,3-7,32,35-39 THREADS=12 DTYPE=float32 REQ=fl FRAMES=107 SEED=42
+  VENV=/home/smarton/fasth3-t1876/venv TEXT_STATE=$T/in/fl/text-state.pt NOISE_DIR=$T/noise-fl-s42 PROMPT=$T/in/fl/ex4-prompt.txt
+  FIRST=$T/in/fl/first.png LAST=$T/in/fl/last.png bash $T/bin/cpu1917.sh` (cpu1917.sh line 36 now accepts /home/smarton/fasth3-t1917*).
+- R4 half-precision twin: no host yet (no box has free whole cores): yyz2-c31u02 after Quad's free note (about 16:50 PST, the
+  coordinator passes it) or yyz2-d30u08 when task 1895's renders leave. Same command with DTYPE=bfloat16 OUT=ref-fl107-s42-bf16.
+
+Sent since 15:30 PST: item 4 padding read (ltx-rt-mac reply 74b1a759a73163a9 + chat), R5 sizing note (chat), times note 15:28 PST
+(a 912-char copy may also be in the chat).
+
+Device job j2 (prepared by a subagent, not yet sent): drive1917.py has pass `first` (capture-first = drive1908.py:423-433: after the load
+and before the first forward `_warm_audio_decode()` then `_capture_audio(True)`; saves `first-<arm>.pt`), prints `PROMPT_LEN true= padded=`
+and `EMBEDS_PCC <v> rows=<n>`, `fede` now replaces rows [0, true length); `T1917_FL_PROMPT/FIRST/LAST` name the fl files.
+- j2a: `job1917.sh ref2v-off=fed+ref2v=first,fede a44 243` (about 320-350 s; short arm first).
+- j2b: `env T1917_FL_PROMPT=ex4-prompt.txt T1917_FL_FIRST=first.png T1917_FL_LAST=last.png bash $Q/bin/job1917.sh fl2v=free fl 107`
+  (about 95 s warm); its CPU side is R4 fp32's forward files (copy to `$Q/in/cpu-fl107` once forward00.pt exists; the free pass needs
+  none... check job1917.sh's gate) and the ex4 files in the fl input folder.
+- `embeds.pt` (sha df5241d11b7d2b7f) is in `$Q/in/cpu/` on yyz2-d30u08. Restage drive1917.py, job1917.sh, cmp1917.py to `$Q/bin`.
+- `-off` arm turns off: MINIMAX_H3_ADALN_PRECOMPUTE, MINIMAX_H3_FOLD_NORM_WEIGHT, MINIMAX_H3_PROMPT_REUSE, MINIMAX_H3_KEYFRAME_REUSE, LTX_TRACED.
+
+Next: times note (firmed) by 16:15 PST; send j2a through the broker (device-lint, two broker reads 40 s apart, task 1916 first);
+`ttp obligation progress o942` by 16:50 PST; R3 forward-1 row at about 18:06 PST (cmp against `$Q/out/j1/fed-ref2v.pt`); hand off
+`waiting` on forward00.pt.

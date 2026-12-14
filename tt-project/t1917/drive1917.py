@@ -1,14 +1,22 @@
 """t1917: the LightX2V job of task 1542's float32 CPU run on the device, read after each forward.
 
-Passes (T1917_PASSES, each one pipeline call in the same process, forward-first set-up):
+Passes (T1917_PASSES, each one pipeline call in the same process; the set-up is forward-first unless `first` leads):
   free   the device runs alone; saved per forward k: its input rows, the model output, and the rows handed to the decodes
+  first  free under the capture-first set-up of drive1908.py (T1908_SETUP=first, its lines 423-433): the sound decode
+         is warmed and its traces captured after the model load and before the first forward. Only as the first pass;
+         every later pass of the process then runs on that set-up too (its rows say so: "setup"). Saved with the keys
+         of free as first-<arm>.pt and frames-first-<arm>.npy.
   fed    before forward k the device's target rows and sound rows are replaced with the CPU run's input to its forward k
          (forwardNN.pt of ref1542.py: x, xa); the device keeps its own condition rows and prompt embeddings
   fedc   fed, and the condition rows are the CPU run's as well (only when the device's own agree in layout: PCC > 0.9)
-  fede   fedc, and the prompt embeddings are the CPU run's (T1917_CPU/embeds.pt, a plain tensor [1, n, 5120])
+  fede   fedc, and the prompt embeddings are the CPU run's (T1917_CPU/embeds.pt, a plain tensor [1, n, 5120]) on the
+         device's true prompt rows [0, n); the padded rows after them stay the device's own
 Requests (T1917_REQ): a44 (task 1524's arm lxr-fl: ref2va, first + last anchored, seed 44, noise by name) and
-fl (t2va, image= / last_image=, seed 42, the pipeline's own noise).
-Hooks live here; nothing in the tree changes. No seconds are read.
+fl (t2va, image= / last_image=, seed 42, the pipeline's own noise; its files are T1917_FL_PROMPT, T1917_FL_FIRST and
+T1917_FL_LAST under T1917_IN, by default prompt.txt, first.jpg, last.jpg; the prompt file is used whole, stripped).
+Every pass prints "PROMPT_LEN true=<n> padded=<m>" (the prompt's token rows and the rows the device padded them to)
+and, with embeds.pt at hand, "EMBEDS_PCC <value> rows=<n>" (the device's own embeddings against the CPU's on rows [0, n)).
+Hooks live here; nothing in the tree changes. The seconds in the rows (load_s, s) size the next job: they measure nothing.
 """
 
 import hashlib
@@ -43,6 +51,9 @@ FRAMES = int(os.environ.get("T1917_FRAMES", "243"))
 DEADLINE = float(os.environ.get("T1917_DEADLINE", "0"))
 H, W = 768, 1344
 TASK = "ref2va" if REQ == "a44" else "t2va"
+FL = {k: os.environ.get("T1917_FL_" + k.upper()) or d for k, d in (("prompt", "prompt.txt"), ("first", "first.jpg"), ("last", "last.jpg"))}
+OWN = ("free", "first")  # the passes that run on the device's own input
+KNOWN = OWN + ("fed", "fedc", "fede")
 
 
 def _append(row):
@@ -67,9 +78,11 @@ def _host(t, channels, n):
     return x.detach().float().reshape(-1, channels)[:n].to(torch.bfloat16).cpu().clone()
 
 
-def _refs():
-    src = IN / "a44" if REQ == "a44" else IN
-    return [Image.open(src / n).convert("RGB") for n in ("first.jpg", "last.jpg")]
+def _files():
+    """prompt, first picture, last picture of the request (an absolute T1917_FL_* name stands as it is)."""
+    if REQ == "a44":
+        return [IN / "a44" / n for n in ("prompt.txt", "first.jpg", "last.jpg")]
+    return [IN / FL[k] for k in ("prompt", "first", "last")]
 
 
 def _a44_noise():
@@ -134,7 +147,12 @@ def _hooks(pipeline, transformer, st):
         nc, nca = int(layout.num_condition_video_rows), int(layout.num_condition_audio_rows)
         st.update(nc=nc, nv=int(video_rows.shape[0]) - nc, c=int(video_rows.shape[-1]))
         st.update(na=int(audio_rows.shape[0]) - nca, ca=int(audio_rows.shape[-1]))
-        rec, info = st["rec"], {"kind": "denoise", "pass": st["pass"], "nc": nc, "nca": nca, "nv": st["nv"], "na": st["na"]}
+        rec, info = st["rec"], {"nc": nc, "nca": nca, "nv": st["nv"], "na": st["na"]}
+        head = {"kind": "denoise", "pass": st["pass"], "setup": st["setup"]}
+        try:  # the prompt's own token rows: what _denoise reads as l_len
+            n_true = int(layout.text_indices.shape[0])
+        except Exception as e:  # noqa: BLE001
+            n_true, head["l_len_error"] = None, repr(e)[:200]
         try:
             info["video_coef"] = [float(scheduler.step_coefficient(i)) for i in range(4)]
             info["audio_coef"] = [float(audio_scheduler.step_coefficient(i)) for i in range(4)]
@@ -144,11 +162,27 @@ def _hooks(pipeline, transformer, st):
         try:
             emb = pm.local_device_to_torch(prompt_embeds).detach().float()
             info["embeds"] = list(emb.shape)
-            if st["pass"] == "free":
+            if st["pass"] in OWN:
                 rec["embeds"] = emb.to(torch.bfloat16).clone()
         except Exception as e:  # noqa: BLE001
             info["embeds_error"] = repr(e)[:200]
             emb = None
+        try:
+            padded = int(emb.shape[1] if emb is not None else prompt_embeds.shape[1])
+        except Exception:  # noqa: BLE001
+            padded = None
+        head.update(l_len=n_true, padded=padded)
+        rec["prompt_len"] = {"true": n_true, "padded": padded}
+        print(f"\nPROMPT_LEN true={n_true} padded={padded} arm={ARM} pass={st['pass']}", flush=True)
+        ce = st.get("cpu_emb")  # the CPU run's embeddings, [n, 5120]
+        if ce is None or emb is None or not n_true:
+            print(f"\nEMBEDS_PCC not read ({st.get('cpu_emb_why', 'no device read')}) arm={ARM} pass={st['pass']}", flush=True)
+        else:
+            rows = min(n_true, int(ce.shape[0]))
+            val = _pcc(emb.reshape(-1, emb.shape[-1])[:rows], ce[:rows])
+            head.update(embeds_pcc_cpu=round(val, 6), embeds_rows=rows)
+            note = "" if int(ce.shape[0]) == n_true else f" (lengths differ: device {n_true}, cpu {int(ce.shape[0])})"
+            print(f"\nEMBEDS_PCC {val:.6f} rows={rows}{note} arm={ARM} pass={st['pass']}", flush=True)
         if st.get("cpu") and nc:
             cpu_cond = st["cpu"][0]["x"][0][:nc].float()
             info["cond_pcc_cpu"] = round(_pcc(video_rows[:nc], cpu_cond), 6)
@@ -160,14 +194,21 @@ def _hooks(pipeline, transformer, st):
                 else:
                     info["cond"] = "own (layout differs)"
         if st["pass"] == "fede":
-            cpu_emb = torch.load(CPU / "embeds.pt", map_location="cpu", weights_only=True).float()
-            if emb is not None and list(cpu_emb.shape) == list(emb.shape):
-                info["embeds_pcc_cpu"] = round(_pcc(emb, cpu_emb), 6)
-                prompt_embeds = pm.bf16_tensor(cpu_emb, device=pipeline.mesh_device)
-                info["embeds_fed"] = "cpu"
+            if ce is None or emb is None or not n_true:
+                head["embeds_fed"] = "own (no CPU embeddings, or the device's were not read)"
+            elif emb.dim() != 3 or int(emb.shape[0]) != 1 or int(ce.shape[0]) != n_true or ce.shape[1] != emb.shape[2]:
+                head["embeds_fed"] = f"own (cpu {list(ce.shape)}, device true rows {n_true} of {list(emb.shape)})"
+            elif k.get("keep_prompt") or k.get("stage") is not None:
+                head["embeds_fed"] = "own (the caller reads its prompt tensor again after this stage)"
             else:
-                info["embeds_fed"] = f"own (cpu shape {list(cpu_emb.shape)})"
-        _append(info)
+                # the device's padded tensor with its true rows replaced; the pipeline's own upload form (prompt reuse).
+                # The device's own tensor is freed first, as _denoise would free it: the copy takes its place.
+                fed = emb.clone()
+                fed[0, :n_true] = ce
+                ttnn.deallocate(prompt_embeds)
+                prompt_embeds = pm.bf16_tensor(fed, device=pipeline.mesh_device)
+                head["embeds_fed"] = f"cpu rows 0-{n_true - 1}, the device's own after"
+        _append({**head, **info})
         return dn0(tr, layout, prompt_embeds, video_rows, audio_rows, scheduler, audio_scheduler, *a, **k)
 
     def decode_video(vae, rows, nlf, lh, lw, cond, *a, **k):
@@ -197,6 +238,10 @@ def _hooks(pipeline, transformer, st):
 
 def _run(mesh_device):
     ROOT.mkdir(parents=True, exist_ok=True)
+    odd = [p for p in PASSES if p not in KNOWN]
+    if odd or "first" in PASSES[1:]:
+        raise RuntimeError(f"passes {PASSES}: unknown {odd}; first sets the process up and can only lead")
+    t0 = time.perf_counter()
     pipeline = pt.MiniMaxH3TurboPipeline.create_pipeline(
         lora_path=LORA,
         lora_strength=1.0,
@@ -217,6 +262,7 @@ def _run(mesh_device):
             "kind": "pipeline",
             "lora": Path(LORA).name,
             "passes": PASSES,
+            "load_s": round(time.perf_counter() - t0, 1),
             "trace_audio": pipeline.trace_audio,
             "trace_denoise": pipeline.trace_denoise,
             "adaln_precompute": getattr(pipeline, "_adaln_precompute", None),
@@ -225,34 +271,73 @@ def _run(mesh_device):
     )
     if pipeline.trace_denoise:
         raise RuntimeError("the denoise loop is traced: the per-forward reads do not see its forwards")
-    first, last = _refs()
+    files = _files()
+    first, last = (Image.open(f).convert("RGB") for f in files[1:])
     if REQ == "a44":
-        prompt = (IN / "a44" / "prompt.txt").read_text().split("Generated video:", 1)[-1].strip()
+        prompt = files[0].read_text().split("Generated video:", 1)[-1].strip()
         seed = 44
         kwargs = {"references": [MiniMaxH3Reference(image=first, anchor="first"), MiniMaxH3Reference(image=last, anchor="last")]}
         _a44_noise()
     else:
-        prompt = (IN / "prompt.txt").read_text().strip()
+        prompt = files[0].read_text().strip()
         seed = 42
         kwargs = {"image": first, "last_image": last}
-    st = {"on": False}
+    _append(
+        {
+            "kind": "request",
+            "seed": seed,
+            "files": [f.name for f in files],
+            "prompt_chars": len(prompt),
+            "prompt_sha": hashlib.sha256(prompt.encode()).hexdigest()[:16],
+            "pictures": [list(first.size), list(last.size)],
+        }
+    )
+    st = {"on": False, "setup": "forward-first", "cpu_emb_why": "no embeds.pt"}
     if CPU is not None and (CPU / "forward00.pt").exists():
         st["cpu"] = [torch.load(CPU / f"forward{k:02d}.pt", map_location="cpu", weights_only=True) for k in range(4)]
+    if CPU is not None and (CPU / "embeds.pt").exists():
+        try:
+            cpu_emb = torch.load(CPU / "embeds.pt", map_location="cpu", weights_only=True).float()
+            st["cpu_emb"] = cpu_emb.reshape(-1, cpu_emb.shape[-1])
+        except Exception as e:  # noqa: BLE001  the passes that do not feed it still count
+            st["cpu_emb_why"] = "embeds.pt did not load: " + repr(e)[:160]
     _hooks(pipeline, transformer, st)
-    for p in PASSES:
+    if PASSES[:1] == ["first"]:
+        if not pipeline.trace_audio:
+            _append({"kind": "pass-skipped", "pass": "first", "why": "trace_audio is off: there is nothing to capture first"})
+            PASSES.remove("first")
+        else:
+            # drive1908.py's capture-first set-up (T1908_SETUP=first, lines 423-433): no other key differs
+            t1 = time.perf_counter()
+            trace_audio = pipeline.trace_audio
+            pipeline._warming_audio_trace = True
+            pipeline.trace_audio = False
+            try:
+                pipeline._warm_audio_decode()
+                pipeline._capture_audio(True)
+            finally:
+                pipeline.trace_audio = trace_audio
+                pipeline._warming_audio_trace = False
+            st["setup"] = "capture-first"
+            _append({"kind": "traces", "setup": st["setup"], "s": round(time.perf_counter() - t1, 1)})
+    for p in list(PASSES):
         if (ROOT / "stop").exists():
             break
         if DEADLINE and DEADLINE - time.time() < 60:
             _append({"kind": "pass-skipped", "pass": p, "why": "under 60 s left"})
             break
-        if p != "free" and "cpu" not in st:
+        if p not in OWN and "cpu" not in st:
             _append({"kind": "pass-skipped", "pass": p, "why": "no CPU files"})
             continue
-        st.update({"pass": p, "on": True, "rec": {"v": [], "va": [], "x": [], "xa": []}})
+        if p == "fede" and "cpu_emb" not in st:
+            _append({"kind": "pass-skipped", "pass": p, "why": st["cpu_emb_why"]})
+            continue
+        st.update({"pass": p, "on": True, "rec": {"v": [], "va": [], "x": [], "xa": [], "setup": st["setup"]}})
+        t1 = time.perf_counter()
         try:
             result = pipeline(prompt, seed=seed, num_inference_steps=5, num_frames=FRAMES, height=H, width=W, **kwargs)
         except Exception as exc:  # noqa: BLE001
-            if p == "free":
+            if p in OWN:
                 raise
             _append({"kind": "pass-failed", "pass": p, "error": f"{type(exc).__name__}: {str(exc)[:400]}"})
             logger.error("T1917 PASS FAILED\n" + traceback.format_exc()[-2500:])
@@ -261,16 +346,18 @@ def _run(mesh_device):
             st["on"] = False
         rec = st["rec"]
         torch.save(rec, ROOT / f"{p}-{ARM}.pt")
-        row = {"kind": "pass", "pass": p, "forwards": len(rec["v"]), "final": "final" in rec, "finala": "finala" in rec}
+        row = {"kind": "pass", "pass": p, "setup": st["setup"], "s": round(time.perf_counter() - t1, 1)}
+        row.update(forwards=len(rec["v"]), final="final" in rec, finala="finala" in rec)
+        row["adaln_precompute_end"] = getattr(pipeline, "_adaln_precompute", None)
         if "cpu" in st and len(rec["x"]) > 0:
             row["noise_pcc_cpu"] = round(_pcc(rec["x"][0], st["cpu"][0]["x"][0][st["nc"] :]), 6)
             row["v0_pcc_cpu"] = round(_pcc(rec["v"][0], st["cpu"][0]["v"][0][st["nc"] :]), 6)
-        if p == "free":
+        if p in OWN:
             frames = np.asarray(result.video)
-            np.save(ROOT / f"frames-{ARM}.npy", frames)
+            np.save(ROOT / (f"frames-{ARM}.npy" if p == "free" else f"frames-{p}-{ARM}.npy"), frames)
             row["frames_shape"] = list(frames.shape)
         _append(row)
-        if p == "free":
+        if p in OWN:
             (ROOT / f"done-{ARM}").touch()
 
 
