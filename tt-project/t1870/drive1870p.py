@@ -1070,9 +1070,12 @@ def _sources():
     roots = [str(Path(r).resolve()) + os.sep for r in roots if r]
     mods = {}
     for name, m in sorted(list(sys.modules.items())):
-        f = getattr(m, "__file__", None)
-        if f and roots and str(Path(f).resolve()).startswith(tuple(roots)) and os.path.isfile(f):
-            mods[name] = {"path": f, "sha256": _fsha(f)}
+        try:
+            f = getattr(m, "__file__", None)
+            if isinstance(f, str) and roots and str(Path(f).resolve()).startswith(tuple(roots)) and os.path.isfile(f):
+                mods[name] = {"path": f, "sha256": _fsha(f)}
+        except Exception as e:  # noqa: BLE001 # one odd module is on record, it does not end the request
+            mods[name] = {"path": repr(getattr(m, "__file__", None))[:200], "error": _err(e)}
     out["loaded modules under the tree and the build"] = mods
     out["count"] = len(mods)
     out["tree commit"], out["tree parent commit"] = os.environ.get("T1870P_TREE"), os.environ.get("T1870P_TREE_PARENT")
