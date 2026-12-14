@@ -126,6 +126,10 @@ inline void assert_and_hang(uint32_t line_num, debug_assert_type_t assert_type) 
             v->which = neo_id * NUM_TRISC_CORES + trisc_id + NUM_DM_CORES;
 #endif
         }
+#if defined(ARCH_QUASAR) && defined(COMPILE_FOR_DM) && !defined(NOC_API_V1)
+        // The host acts on tripped, so the other fields must reach L1 first.
+        asm volatile("fence" ::: "memory");
+#endif
         v->tripped = assert_type;
 #if defined(ARCH_QUASAR) && defined(COMPILE_FOR_DM) && defined(NOC_API_V1)
         // Flush the cache range covering debug_assert_msg_t to L1 so host sees all fields via NOC; may span multiple cache lines
