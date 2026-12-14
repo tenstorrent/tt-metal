@@ -64,7 +64,7 @@ class MistralLarge4Adapter(MLAPrefillAdapter):
     # The serving golden (the producer's prompt pool + the KV PCC gate's reference): the trace below with token_ids =
     # its 60 prompt ids + the first 8132 completion ids, the 8192 tokens its KV rows hold (the trace's own token_ids are
     # the prompt only). Streams are links into the trace; its derive.py and metadata `derived_from` hold the
-    # provenance. KV-sharing consumers are scored against their source's KV (prefill_kv_validation.golden_kvpe_layer).
+    # provenance. KV-sharing consumers are scored against their source's KV (kv_sharing.kv_source).
     prefill_trace_default = (
         "/mnt/weka/model-cache/scratch/mistralai/Mistral-Large-4-Cache/golden_traces/vllm-97854ebb-8192tok-serving"
     )

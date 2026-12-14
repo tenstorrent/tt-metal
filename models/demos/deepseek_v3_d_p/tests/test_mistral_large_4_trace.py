@@ -48,7 +48,6 @@ from models.demos.deepseek_v3_d_p.reference.mistral_large_4_config import is_moe
 from models.demos.deepseek_v3_d_p.reference.mistral_large_4_config import mistral_large_4_hf_config
 from models.demos.deepseek_v3_d_p.reference.mistral_large_4_config import rope_dim as layer_rope_dim
 from models.demos.deepseek_v3_d_p.reference.mistral_large_4_config import runs_indexer as layer_runs_indexer
-from models.demos.deepseek_v3_d_p.reference.mistral_large_4_config import shares_kv as layer_shares_kv
 from models.demos.deepseek_v3_d_p.tests.long_context_accuracy.kimi_k3_1.blocks import (
     device_selection,
     moe_routing,
@@ -73,6 +72,7 @@ from models.demos.deepseek_v3_d_p.tt.mla.utils import blockcyclic_positions
 from models.demos.deepseek_v3_d_p.tt.moe.tt_moe_gate_prefill import GateComputeMode
 from models.demos.deepseek_v3_d_p.tt.tt_ccl import per_axis_topology
 from models.demos.deepseek_v3_d_p.tt.tt_prefill_block import TtPrefillBlock
+from models.demos.deepseek_v3_d_p.utils import kv_sharing
 from models.demos.deepseek_v3_d_p.utils.kv_cache_utils import MlaKvCacheFormat, init_kvpe_cache, init_mla_kv_cache
 from models.demos.deepseek_v3_d_p.utils.test_utils import (
     cache_halves,
@@ -176,7 +176,7 @@ def _family(layer: int) -> str:
     shared top-k; its own KV or a KV source's)."""
     if not layer_is_moe(CONFIG, layer):
         return "dense"
-    if layer_shares_kv(CONFIG, layer):
+    if not kv_sharing.owns_kv(CONFIG, layer):
         return "kv-consumer"
     rope = "rope" if layer_rope_dim(CONFIG, layer) else "nope"
     return f"moe-{rope}-{'own' if layer_runs_indexer(CONFIG, layer) else 'shared'}-idx"
@@ -286,14 +286,14 @@ def _run_layer(mesh_device, device_params, layer: int, chunks: int) -> Measured:
     ADAPTER.set_lerope_alpha(CONFIG)
     runs_indexer, owns_kv, is_moe = (
         layer_runs_indexer(CONFIG, layer),
-        not layer_shares_kv(CONFIG, layer),
+        kv_sharing.owns_kv(CONFIG, layer),
         layer_is_moe(CONFIG, layer),
     )
     layer_input = reader.get_decoder_input(layer, rows=rows).float()
     expected = reader.get_decoder_output(layer, rows=rows).float()
     trace_selection = _trace_selection(reader, layer, rows)
     # A consumer's slot is checked against its source's KV, which it is given.
-    trace_kv = reader.get_kv(layer if owns_kv else CONFIG.kv_source_layers[layer], rows=rows)
+    trace_kv = reader.get_kv(kv_sharing.kv_source(CONFIG, layer), rows=rows)
     trace_experts = reader.get_expert_ids(layer, rows=rows).long() if is_moe else None
 
     topology = per_axis_topology(device_params["fabric_config"])

@@ -20,8 +20,8 @@ import pytest
 from models.demos.common.prefill.adapter import PrefillRunParams, get_adapter
 from models.demos.common.prefill.runners.runner_utils import SP_AXIS, TP_AXIS, compute_layer_split
 from models.demos.deepseek_v3_d_p.reference.mistral_large_4_config import MistralLarge4Config, mistral_large_4_hf_config
-from models.demos.deepseek_v3_d_p.tt.mla import kv_sharing
 from models.demos.deepseek_v3_d_p.tt.runners.adapters import mistral_large_4
+from models.demos.deepseek_v3_d_p.utils import kv_sharing
 from models.demos.deepseek_v3_d_p.utils.assemble_pipeline_binding import mgd_mesh_count
 
 MANIFEST = Path(mistral_large_4.__file__).parents[1] / "manifests" / "mistral_large_4_4x4.json"

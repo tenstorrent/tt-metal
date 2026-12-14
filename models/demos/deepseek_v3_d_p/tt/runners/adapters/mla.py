@@ -150,7 +150,7 @@ class MLAPrefillAdapter(PrefillModelAdapter):
 
           * index 0 — the MLA KVPE cache sparse_sdpa reads natively, in the adapter's sparse format
             (resolve_sparse_kv_cache_format); never the dense bf8/TILE cache. One slot per layer, a layer that
-            attends to another layer's KV (kv_source_layers, tt/mla/kv_sharing.py) included: it writes the
+            attends to another layer's KV (kv_source_layers, utils/kv_sharing.py) included: it writes the
             source's record into its own slot.
           * index 1 — the lightning-indexer's per-user block-cyclic KEY cache (bfp8 TILE, ``index_head_dim``
             wide). Cross-layer indexer reuse (``indexer_types``): only ``full`` layers own an indexer and write

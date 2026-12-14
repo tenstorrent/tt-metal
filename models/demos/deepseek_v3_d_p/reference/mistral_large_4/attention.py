@@ -25,7 +25,8 @@ from dataclasses import dataclass
 import torch
 import torch.nn.functional as F
 
-from models.demos.deepseek_v3_d_p.reference.mistral_large_4_config import rope_dim, runs_indexer, shares_kv
+from models.demos.deepseek_v3_d_p.reference.mistral_large_4_config import rope_dim, runs_indexer
+from models.demos.deepseek_v3_d_p.utils.kv_sharing import owns_kv
 
 # Memory bounds of the blocked computations; they do not change any result.
 _MAX_SCORE_ELEMENTS = 2**28  # elements of one [heads, queries, keys] score block
@@ -256,7 +257,7 @@ def ml4_attention(
     """
     _check_input(hidden_states, start_pos, state)
     dtype = hidden_states.dtype
-    if shares_kv(config, layer):
+    if not owns_kv(config, layer):
         raise ValueError(f"layer {layer}: the attention oracle requires a layer with its own KV")
     owns_indexer = runs_indexer(config, layer)
     if (prev_topk is not None) == owns_indexer:

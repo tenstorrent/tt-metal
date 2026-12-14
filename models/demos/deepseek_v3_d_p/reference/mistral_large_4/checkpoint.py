@@ -32,8 +32,8 @@ from models.demos.deepseek_v3_d_p.reference.mistral_large_4_config import (
     is_moe,
     mistral_large_4_hf_config,
     runs_indexer,
-    shares_kv,
 )
+from models.demos.deepseek_v3_d_p.utils.kv_sharing import owns_kv
 
 INDEX_FILE = "consolidated.safetensors.index.json"
 QUANT_BLOCK = 128  # config.json quantization_config.weight_block_size, both axes
@@ -164,7 +164,7 @@ class ML4Checkpoint:
                 continue
             weights[NATIVE_TO_HF_ATTENTION[leaf]] = self.tensor(native)
         expected = set(NATIVE_TO_HF_ATTENTION.values())
-        if shares_kv(self.config, layer):
+        if not owns_kv(self.config, layer):
             expected -= {"kv_a_proj_with_mqa.weight", "kv_a_layernorm.weight"}
         if not runs_indexer(self.config, layer):
             expected = {name for name in expected if not name.startswith("indexer.")}

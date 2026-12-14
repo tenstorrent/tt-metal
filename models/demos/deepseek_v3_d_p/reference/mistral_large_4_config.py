@@ -240,11 +240,6 @@ def rope_dim(config, layer: int) -> int:
     return config.qk_rope_head_dim if config.no_rope_layers[layer] else 0
 
 
-def shares_kv(config, layer: int) -> bool:
-    """True when the layer attends to another layer's latent KV and owns none."""
-    return config.kv_source_layers[layer] != layer
-
-
 def runs_indexer(config, layer: int) -> bool:
     """True when the layer computes its own top-k (a ``full`` indexer layer)."""
     return config.indexer_types[layer] == "full"
