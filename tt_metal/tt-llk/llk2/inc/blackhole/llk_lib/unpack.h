@@ -223,6 +223,7 @@ struct unpacker
     cfg::Sec section;                    ///< its THCON section: its tile descriptor, config and base addresses
     hal::counters::adc::Client counters; ///< its address counters
     std::uint32_t per_tile_gpr;          ///< the GPR its replay body adds the per-tile address step from (platform/gpr_map.h)
+    std::uint32_t base_gpr[2];           ///< per config context: the GPR holding its running base address (platform/gpr_map.h)
 };
 
 /// Unpacker 0: writes SrcA, or Dest.
@@ -231,7 +232,8 @@ inline constexpr unpacker unpacker0 {
     .engine       = hal::unpack::Engine::Unpacker0,
     .section      = cfg::Sec::S0,
     .counters     = hal::counters::adc::Client::Unpacker0,
-    .per_tile_gpr = platform::gpr_map::unpack::unpacker0_tile_words};
+    .per_tile_gpr = platform::gpr_map::unpack::unpacker0_tile_words,
+    .base_gpr     = {platform::gpr_map::unpack::unpacker0_base_cntx0, platform::gpr_map::unpack::unpacker0_base_cntx1}};
 
 /// Unpacker 1: writes SrcB.
 inline constexpr unpacker unpacker1 {
@@ -239,7 +241,8 @@ inline constexpr unpacker unpacker1 {
     .engine       = hal::unpack::Engine::Unpacker1,
     .section      = cfg::Sec::S1,
     .counters     = hal::counters::adc::Client::Unpacker1,
-    .per_tile_gpr = platform::gpr_map::unpack::unpacker1_tile_words};
+    .per_tile_gpr = platform::gpr_map::unpack::unpacker1_tile_words,
+    .base_gpr     = {platform::gpr_map::unpack::unpacker1_base_cntx0, platform::gpr_map::unpack::unpacker1_base_cntx1}};
 
 /// Whether an operand whose Plan sends it to `to` goes through unpacker u: unpacker 0 writes SrcA or Dest, unpacker 1
 /// writes SrcB.
@@ -378,9 +381,9 @@ constexpr std::uint32_t unpack_dest_write_address(std::uint32_t row)
 
 // Replay slots, and the config context they belong to.
 
-/// Replay slots of one streamed operand's per-tile body: UNPACR, RDCFG, ADDDMAREG, STALLWAIT, WRCFG, NOP
+/// Replay slots of one streamed operand's per-tile body: UNPACR, ADDDMAREG, STALLWAIT, WRCFG, NOP
 /// (unpack_record_streamed_tile).
-inline constexpr std::uint32_t unpack_stream_body_slots = 6;
+inline constexpr std::uint32_t unpack_stream_body_slots = 5;
 /// Replay slots a context reserves: unpacker 0's stream body, then unpacker 1's.
 inline constexpr std::uint32_t unpack_context_slots = 2 * unpack_stream_body_slots;
 static_assert(
@@ -415,9 +418,10 @@ constexpr hal::replay::BufferRange unpack_tile_slots(const unpack_params& params
 // Stepping a stream with the address counter.
 //
 // unpack_record_streamed_tile (below) moves a streamed operand to its next tile by rewriting its base address: UNPACR, then
-// RDCFG, ADDDMAREG, a STALLWAIT until the add has landed, WRCFG and a NOP, per tile and per stream, one stream after
-// the other. The unpacker writes a tile in 16 cycles; that sequence takes the unpack thread about 14, of which 5 are
-// the wait. With two streamed operands (add, sub, mul) the thread is the limit: 30 cycles per tile, measured, while
+// ADDDMAREG on the context's base address GPR, a STALLWAIT until the add has landed, WRCFG and a NOP, per tile and per
+// stream, one stream after the other. (It used to read the base back with RDCFG first: ttsim does not model that read,
+// GAPS.md G1, and the GPR copy saves an instruction per tile.) The unpacker writes a tile in 16 cycles; with the RDCFG
+// that sequence took the unpack thread about 14, of which 5 were the wait. With two streamed operands (add, sub, mul) the thread is the limit: 30 cycles per tile, measured, while
 // the FPU needs 8 and the two unpackers could deliver a tile pair in 16.
 //
 // The unpacker can step by itself. It reads an uncompressed tile from
@@ -628,27 +632,29 @@ inline __attribute__((always_inline)) void unpack_tile_and_step()
 //   Dest     unpack_dest_write_begin writes the Dest row into both contexts through the instruction stream too: an MMIO
 //            store would reach the register while the previous op's unpacks may still read it.
 
-/// Replay body for unpacker Un's streamed operand in one context: unpack a tile, then base address (Base, the
-/// context's) += its per-tile address step. The step is in Un's per_tile_gpr (set by configure).
-template <unpacker Un, unpack_stream St, const cfg::Field& Base>
+/// Replay body for unpacker Un's streamed operand in config context Context: unpack a tile, then base address (the
+/// context's) += its per-tile address step. The step is in Un's per_tile_gpr (set by configure); the running base is
+/// in Un.base_gpr[Context] (set with the base address, unpack_set_context_base_addresses). The base is never read back
+/// from config: ttsim does not model RDCFG of it (GAPS.md G1).
+template <unpacker Un, unpack_stream St, std::uint32_t Context>
 inline __attribute__((always_inline)) void unpack_record_streamed_tile()
 {
     static_assert(!St.first_row_only, "a first-row-only tile does not fit a replay body (unpack_tile_first_rows)");
     static_assert(!unpack_face_by_face(St), "a stream unpacked face by face is held, not streamed: its UNPACRs do not fit the replay body");
+    constexpr std::uint32_t base = Un.base_gpr[Context];
     unpack_tile<Un, St>();
-    cfg::read<cfg::Access::TensixCfgUnit, Base, Un.section>(hal::gpr<platform::gpr_map::unpack::scratch0>());
-    hal::scalar::add(hal::gpr<platform::gpr_map::unpack::scratch0>(), hal::gpr<Un.per_tile_gpr>(), hal::gpr<platform::gpr_map::unpack::scratch0>());
+    hal::scalar::add(hal::gpr<base>(), hal::gpr<Un.per_tile_gpr>(), hal::gpr<base>());
     hal::sync::wait::stall<StallTarget::Config, StallCondition::ScalarIdle>(); // the add must land before WRCFG reads the GPR
-    cfg::write<cfg::Access::TensixCfgUnit, Base, Un.section, cfg::GprTransferSize::Bits32, cfg::WrcfgCompletion::Wait>(
-        hal::gpr<platform::gpr_map::unpack::scratch0>());
+    cfg::write<cfg::Access::TensixCfgUnit, unpack_base_address_field(Context), Un.section, cfg::GprTransferSize::Bits32, cfg::WrcfgCompletion::Wait>(
+        hal::gpr<base>());
 }
 
 /// Records unpacker Un's streamed operand's per-tile body in both contexts' slots.
 template <unpacker Un, unpack_stream St>
 inline __attribute__((always_inline)) void unpack_record_stream()
 {
-    hal::replay::record<unpack_stream_slots(Un, 0)>([] { unpack_record_streamed_tile<Un, St, unpack_base_address_field(0)>(); });
-    hal::replay::record<unpack_stream_slots(Un, 1)>([] { unpack_record_streamed_tile<Un, St, unpack_base_address_field(1)>(); });
+    hal::replay::record<unpack_stream_slots(Un, 0)>([] { unpack_record_streamed_tile<Un, St, 0>(); });
+    hal::replay::record<unpack_stream_slots(Un, 1)>([] { unpack_record_streamed_tile<Un, St, 1>(); });
 }
 
 /// Configure, step 1: the per-tile replay body of each streamed operand, in both contexts' slots. Not config: a
@@ -1268,6 +1274,16 @@ inline __attribute__((always_inline)) void unpack_set_context_base_addresses(std
     if constexpr (P.src_b.active)
     {
         cfg::write<cfg::Access::MMIO, unpack_base_address_field(Context), unpacker1.section>(src_b_base);
+    }
+    // The replayed streams' running base, for their bodies to step (unpack_record_streamed_tile). Through the
+    // instruction stream, so it lands behind this context's previous run, which may still be queued.
+    if constexpr (unpack_streams_a(P) && !unpack_counter_step_walk(P))
+    {
+        hal::scalar::set(hal::gpr<unpacker0.base_gpr[Context]>(), src_a_base);
+    }
+    if constexpr (unpack_streams_b(P) && !unpack_counter_step_walk(P))
+    {
+        hal::scalar::set(hal::gpr<unpacker1.base_gpr[Context]>(), src_b_base);
     }
 }
 
