@@ -180,7 +180,7 @@ If fin.log says "no tables/T-blocks-all.rule.json yet": look at final50.log's la
 `bash final1876.sh T-blocks-all detach/blk-fp32.rc` detached, then `bash finish1876.sh`.
 No further device job: jobs 147, 152 and 161 are the whole read. No fix is proposed (ltx-rt-mac owns it).
 
-## Final state at 05:58 PST 12-14 (run 7382): done
+## Final state at 05:53 PST 12-14 (run 7382): done
 
 - `fin` ended rc 0 at 05:50 PST. `tables/T-blocks-all.*` on blx04 has all 50 blocks with the three arms; `RESULT.md` was
   written again from it (rule applied 05:50 PST): **same as Flash, final**. 30 of 30 blocks 0-29 at ratio 2.0 or more on
