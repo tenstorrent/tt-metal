@@ -79,6 +79,9 @@ FLASH_SIGMA_GRIDS: dict[int, tuple[float, ...]] = {
     8: (1.0, 0.931506, 0.839236, 0.703462, 0.5, 0.296538, 0.160764, 0.068494, 0.0),
 }
 FLASH_DEFAULT_FORWARDS = 6
+# Per job: this request's forwards, "4" (the card's 4-step grid) or "6", whatever step count the request passes.
+# Unset or empty: the request's own count. Any other value is refused before device work. A warm-up does not read it.
+FLASH_STEPS_JOB_ENV = "MINIMAX_H3_FLASH_STEPS_JOB"
 
 _FLASH_CONFIG_KEYS = ("hyperflow_gate", "dropped_blocks", "lowrank_ranks", "quantization", "auto_map")
 _BLOCK_KEY = re.compile(r"^transformer_blocks\.(\d+)\.(.*)$")
@@ -402,6 +405,11 @@ class MiniMaxH3FlashPipeline(MiniMaxH3Pipeline):
         )
 
     def __call__(self, prompt: str, *, num_inference_steps: int | None = None, **kwargs):
+        job_forwards = os.environ.get(FLASH_STEPS_JOB_ENV)
+        if job_forwards and not self._warming:
+            if job_forwards not in ("4", "6"):
+                raise ValueError(f"{FLASH_STEPS_JOB_ENV}={job_forwards!r}: expected 4 or 6")
+            num_inference_steps = int(job_forwards) + 1
         if num_inference_steps is None:
             num_inference_steps = FLASH_DEFAULT_FORWARDS + 1
         return super().__call__(prompt, num_inference_steps=num_inference_steps, **kwargs)
@@ -491,6 +499,7 @@ __all__ = [
     "FLASH_DEFAULT_FORWARDS",
     "FLASH_PATH_ENV",
     "FLASH_SIGMA_GRIDS",
+    "FLASH_STEPS_JOB_ENV",
     "FLASH_SUBFOLDERS",
     "MiniMaxH3FlashLayout",
     "MiniMaxH3FlashPipeline",

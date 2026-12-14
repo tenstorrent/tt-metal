@@ -24,6 +24,7 @@ from ....pipelines.minimax_h3 import policy
 from ....pipelines.minimax_h3.pipeline_minimax_h3 import AUDIO_SHIFT, VIDEO_SHIFT, MiniMaxH3Pipeline
 from ....pipelines.minimax_h3.pipeline_minimax_h3_flash import (
     FLASH_SIGMA_GRIDS,
+    FLASH_STEPS_JOB_ENV,
     FLOOR_EVERY_CANVAS_FLAG,
     TABLE_FLOOR_FLAG,
     MiniMaxH3FlashLayout,
@@ -385,6 +386,66 @@ def test_flash_refuses_other_step_counts(tmp_path, expect_error):
     MiniMaxH3FlashPipeline.adopt(pipeline, flash_path=_toy_flash_folder(tmp_path))
     with expect_error(ValueError, "forwards"):
         pipeline._build_schedulers(51)
+
+
+CARD_4_STEP_GRID = (1.0, 0.681872, 0.205019, 0.036496, 0.0)
+
+
+@pytest.mark.parametrize(
+    ("job", "passed", "grid"),
+    [
+        ("4", None, CARD_4_STEP_GRID),
+        ("4", 7, CARD_4_STEP_GRID),  # the key wins over the count a request passes
+        (None, None, FLASH_SIGMA_GRIDS[6]),
+        ("", None, FLASH_SIGMA_GRIDS[6]),
+        ("6", None, FLASH_SIGMA_GRIDS[6]),
+        ("6", 5, FLASH_SIGMA_GRIDS[6]),
+        (None, 5, CARD_4_STEP_GRID),  # no key: the request's own count, as before the key
+    ],
+)
+@pytest.mark.parametrize("task", ["t2va", "ref2va"])  # text and first + last jobs; reference jobs
+def test_the_per_job_steps_key_picks_the_grid_a_request_samples(tmp_path, monkeypatch, job, passed, grid, task):
+    pipeline = _built_base_pipeline()
+    pipeline.task = task
+    (_toy_flash_folder(tmp_path) / "fl2va_bf16").rename(tmp_path / pf.FLASH_SUBFOLDERS[task])
+    MiniMaxH3FlashPipeline.adopt(pipeline, flash_path=tmp_path)
+    # The base call, cut down to the one thing it does with the count here: the schedulers of the request.
+    monkeypatch.setattr(
+        MiniMaxH3Pipeline,
+        "__call__",
+        lambda self, prompt, *, num_inference_steps, **kwargs: self._build_schedulers(num_inference_steps),
+    )
+    monkeypatch.delenv(FLASH_STEPS_JOB_ENV, raising=False)
+    if job is not None:
+        monkeypatch.setenv(FLASH_STEPS_JOB_ENV, job)
+
+    request = {"references": ["a reference"]} if task == "ref2va" else {}
+    if passed is not None:
+        request["num_inference_steps"] = passed
+    schedulers = pipeline("a prompt", **request)
+    contract = pipeline.contract(len(grid) - 1)
+    assert contract.sigmas == grid
+    for scheduler, shift in zip(schedulers, (VIDEO_SHIFT, AUDIO_SHIFT), strict=True):
+        torch.testing.assert_close(scheduler.sigmas, contract.modality_sigmas(shift), rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("job", ["8", "5", "4-6", "four"])
+def test_the_per_job_steps_key_refuses_any_value_but_4_and_6(tmp_path, monkeypatch, expect_error, job):
+    pipeline = _built_base_pipeline()
+    MiniMaxH3FlashPipeline.adopt(pipeline, flash_path=_toy_flash_folder(tmp_path))
+    monkeypatch.setattr(MiniMaxH3Pipeline, "__call__", lambda self, prompt, **kwargs: pytest.fail("reached the base"))
+    monkeypatch.setenv(FLASH_STEPS_JOB_ENV, job)
+    with expect_error(ValueError, FLASH_STEPS_JOB_ENV):
+        pipeline("a prompt")
+
+
+def test_a_warm_up_does_not_read_the_per_job_steps_key(tmp_path, monkeypatch):
+    pipeline = _built_base_pipeline()
+    MiniMaxH3FlashPipeline.adopt(pipeline, flash_path=_toy_flash_folder(tmp_path))
+    monkeypatch.setattr(MiniMaxH3Pipeline, "__call__", lambda self, prompt, *, num_inference_steps: num_inference_steps)
+    monkeypatch.setenv(FLASH_STEPS_JOB_ENV, "4")
+    pipeline._warming = True
+    assert pipeline("a prompt", num_inference_steps=3) == 3
 
 
 def _one_block_transformer(monkeypatch, floor_rows, balanced_rows=()):
