@@ -28,7 +28,7 @@ if TYPE_CHECKING:
     from .fuser_config import GlobalConfig
 
 # The zones that open a counter scope (counters.h fixes INIT=0 and TILE_LOOP=1).
-UNCOUNTED_ZONE_NAMES = ("INIT", "TILE_LOOP")
+COUNTER_SCOPE_ZONE_NAMES = ("INIT", "TILE_LOOP")
 
 
 def counter_scope(config: "GlobalConfig", stage_id: int, name: str) -> str:
@@ -39,7 +39,8 @@ def counter_scope(config: "GlobalConfig", stage_id: int, name: str) -> str:
 
 def _opens_counter_scope(config: "GlobalConfig", name: str) -> bool:
     return (
-        config.architecture == ChipArchitecture.QUASAR and name in UNCOUNTED_ZONE_NAMES
+        config.architecture == ChipArchitecture.QUASAR
+        and name in COUNTER_SCOPE_ZONE_NAMES
     )
 
 
