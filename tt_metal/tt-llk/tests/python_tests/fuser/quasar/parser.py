@@ -83,11 +83,9 @@ from .fpu.unary_broadcast import UnaryBroadcastFpu
 from .packer.matmul import MatmulPacker
 from .packer.packer import Packer
 from .packer.untilize import PackUntilize
-from .sfpu.binary import _APPROX_MATHOPS as BINARY_APPROX_MATHOPS
 from .sfpu.binary import BinarySfpu
 from .sfpu.ternary import TernarySfpu
 from .sfpu.topk import TopKSfpu
-from .sfpu.unary import _APPROX_MATHOPS as UNARY_APPROX_MATHOPS
 from .sfpu.unary import UnarySfpu
 from .unpacker.matmul import MatmulUnpacker
 from .unpacker.reduce import ReduceUnpacker
@@ -531,16 +529,6 @@ BINARY_SFPU_OPS = {
 TERNARY_SFPU_OPS = {
     MathOperation.SfpuWhere,
 }
-
-
-def sfpu_reads_approximation_mode(node: dict) -> bool:
-    """Whether the kernel of a swept SFPU node reads APPROX, so its approximate variant runs different code."""
-    operation = MathOperation[node["operation"]]
-    if node["type"] == "UnarySfpu":
-        return operation in UNARY_APPROX_MATHOPS
-    if node["type"] == "BinarySfpu":
-        return operation in BINARY_APPROX_MATHOPS
-    return True
 
 
 def _unpack_to_dest_per_tile(operation) -> None:
