@@ -15,7 +15,7 @@ from ....layers.module import Module
 from ....layers.normalization import DistributedLayerNorm
 from ....parallel.config import DiTParallelConfig
 from ....parallel.manager import CCLManager
-from ....utils.matmul import FusedMMRSConfig, agmm_shape_configs, get_agmm_config
+from ....utils.matmul import FusedMMRSConfig, _copy_matmul_config, agmm_shape_buffers, get_agmm_config
 from ....utils.tensor import prepare_weight_for_concatenated_input
 
 HIDDEN = 3072
@@ -303,31 +303,22 @@ class Flux3KleinTransformerBlock(Module):
         tp = self._parallel_config.tensor_parallel
         n_qkv = attn.to_qkv.weight.data.padded_shape[-1]
         n_mlp = self.proj_mlp.weight.data.padded_shape[-1]
+        rows = int(x_norm.padded_shape[-2])
         grid = ttnn.CoreCoord(self._mesh_device.compute_with_storage_grid_size().x, LINEAR1_N_CORES)
-        _, cfg, workers = self._agmm_config(x_norm.padded_shape[-2], n_qkv, grid)
-        # swiglu_last_chunk: an even N block that divides both groups' per-core widths (8 QKV / 16 MLP tiles), and
-        # subblock_w dividing it
-        cfg = ttnn.MinimalMatmulConfig(
-            M_block_size=cfg.M_block_size,
-            K_block_size=k_block,
-            N_block_size=cfg.N_block_size if cfg.N_block_size in (4, 8) else 8,
-            subblock_h=cfg.subblock_h,
-            subblock_w=min(cfg.subblock_w, 4),
-            compute_with_storage_grid_size=cfg.compute_with_storage_grid_size,
-        )
-        entry = agmm_shape_configs.get((int(x_norm.padded_shape[-2]), HIDDEN, n_qkv + n_mlp, tp.factor))
-        buffers = 48 if not is_blackhole() else 24  # ColParallelLinear's all-gather default
-        if entry is not None:  # this exact shape's grid, blocking (same K block) and buffers per channel
-            (grid_x, grid_y), (m_blk, k_blk, n_blk, (sub_h, sub_w)), buffers = entry
-            cfg = ttnn.MinimalMatmulConfig(
-                M_block_size=m_blk,
-                K_block_size=k_blk,
-                N_block_size=n_blk,
-                subblock_h=sub_h,
-                subblock_w=sub_w,
-                compute_with_storage_grid_size=ttnn.CoreCoord(grid_x, grid_y),
+        buffers = agmm_shape_buffers(rows, HIDDEN, n_qkv + n_mlp, tp.factor)
+        if buffers is not None:  # this exact shape's registered grid, blocking (same K block) and buffers per channel
+            _, cfg, workers = self._agmm_config(rows, n_qkv + n_mlp, grid)
+        else:
+            _, cfg, workers = self._agmm_config(rows, n_qkv, grid)
+            # swiglu_last_chunk: an even N block that divides both groups' per-core widths (8 QKV / 16 MLP tiles),
+            # and subblock_w dividing it
+            cfg = _copy_matmul_config(
+                cfg,
+                K_block_size=k_block,
+                N_block_size=cfg.N_block_size if cfg.N_block_size in (4, 8) else 8,
+                subblock_w=min(cfg.subblock_w, 4),
             )
-            workers = -(-grid_x // self._ccl_manager.num_links)
+            buffers = 48 if not is_blackhole() else 24  # ColParallelLinear's all-gather default
         third = n_qkv // 3
         return list(
             ttnn.experimental.all_gather_minimal_matmul_async(
