@@ -220,6 +220,19 @@ def c_controls(L, args, kw):
 
     hifi4 = ttnn.MathFidelity.HiFi4
     legacy = dict(matmul_math_fidelity=None, min_blocked_pack_tiles=None)  # streaming-only settings
+    if (C_OUT.parent / "k2x").exists():
+        # Update of 03:59 PST 12-14: only the streaming bf16 call and the forced legacy path at twice the model's k
+        # chunk. `orig` runs first as the anchor: its hash must equal the earlier job's.
+        chunks = dict(k_chunk_size=pc.k_chunk_size * 2)
+        facts["only"] = "k2x"
+        run("orig", pc, ckc)
+        run("stream_bf16_k2x", c_pc(pc, **chunks), ckc)
+        if has:
+            run("legacy_bf16_k2x", c_pc(pc, force_legacy_compute=True, **legacy, **chunks), ckc)
+        facts["end"] = c_box()
+        facts["ok"] = True
+        c_write(facts)
+        return
     if has:
         facts["stop_rule_fits"] = run("legacy_bf16", c_pc(pc, force_legacy_compute=True, **legacy), ckc)
     run("orig", pc, ckc)
