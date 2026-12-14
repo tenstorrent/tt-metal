@@ -319,3 +319,35 @@ tt-buddy's broker. This supersedes the 03:46 PST line "no further device job of 
   `gen1870.py --all`, `sha256sum -c SHA256SUMS`, rows to ltx-rt-mac (`ROWS flash fl voice cpu ref:` forward 2,
   constructed reference), then the final `done` hand-off with the conclusion. If the render pid is gone without
   FORWARDS-DONE: read the last 20 lines of `$T/ref-flv-s42/run.log` and its first error line before naming a cause.
+
+## 10:50 PST 12-14 (run 7462): the update of 10:27 PST (a matched forward-0 reference bound to job 259)
+
+- Read what job 259 (task 1903's job a1; a3 = job 265) saved. Copy of its dump on blx04:
+  `/home/smarton/fasth3/data/flash-fl-voice-cpu-ref/job259/{a1,a3}/` (the 27.9 MB video files stayed on
+  yyz2-d30u08: `/mnt/raid/smarton/fasth3-d30u08/t1896/out/a1/dump/`). Item by item with hashes:
+  `tt-project/t1870/MATCHED-REF-DUMP.md` section 1.
+- Result: all of the non-voice state at forward 0 is saved bit-exactly or by a hash-equal copy in `dev-v6/`
+  (request video rows 2a5edcbe = `dev-v6/start-video.npy`; cast of rows [0:2016] = 50c3ddae, the endpoint rows 32 of
+  32 devices consumed; target video eb6f20a7, target audio 89be6bc6; `D-voice-fed.npy` + v6 target audio = request
+  audio rows aab2366d), **except the prompt embeddings as the device consumed them** (`prompt_embeds`, recorded as
+  "<Tensor>"; no array, no hash). Jobs 259 and 265 agree on every shared hash (forward bit-reproducible).
+- So step 4 of the update: no matched CPU reference built, no D / R score claimed, **no device job sent by me**.
+  The dump job is written in MATCHED-REF-DUMP.md section 2 (D and R, one forward each, prompt embeddings saved,
+  link to job 259 by hashes; rig ledger at 6 of 6, needs 2 more forwards allowed). The coordinator queues it; by
+  order 6005 (10:47 PST update) it goes behind the clip set-up fault's jobs (task 1908).
+- Reply to ltx-rt-mac: note b993c775377a0e02 (10:46 PST, reply to 842fbd535c14f4ab, text `note-matched-ref.txt`).
+  Notes posted: `update:` (step 2), `TIME voice matched ref:`, `update:` (order 6005).
+- The v6 arm, in ltx-rt-mac's wording (its note f0237005567ad9d4): the saved driver builds the pipeline with
+  warmup=False, the wrapper sets MINIMAX_H3_WARMUP_SKIP_DECODE_WARM=1 and LTX_TRACED=1, and the outer driver runs
+  one complete untimed seed-41 clip before the measured seed 42. So the measured clip is not wholly cold and is no
+  controlled early / lazy pair. The delivered packet is not resent for this.
+- The old constructed reference: forward 2 left running (pid 3966564 on yyz2-d26u08), its last forward: after it,
+  no forward 3 (`cpujob1870.sh` leaves by itself with exit 75 once STOP_AFTER=2 forwards are saved; no decode).
+  If the dump arrives while forward 2 still
+  runs, the matched forward goes first and forward 2 is ended.
+- Boxes at 10:42 PST (64 cores each): yyz2-d26u08 load 49, 354 G memory available; yyz2-c31u02 42; yyz2-c21u08 37;
+  yyz2-d30u08 35 (no render there).
+- Next (on the probe passing, `bash tt-project/t1870/probe-ref.sh`): the "09:40 PST" next step above, but: the
+  forward-2 row goes to ltx-rt-mac as a row only (label: constructed reference, not matched to job 259's state);
+  the packet is not resent; then the final `done` hand-off. The matched reference and its `ROWS voice matched ref:`
+  are a follow-up that waits on the dump job.
