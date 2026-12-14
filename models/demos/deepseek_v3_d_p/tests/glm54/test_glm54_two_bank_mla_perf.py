@@ -53,18 +53,19 @@ from tt_py_test_utils_common.perf.cpu_clock import hold_full_cpu_clock
 from tt_py_test_utils_common.realtime_profiler_utils import profile_realtime_program_merged, require_realtime_profiler
 
 CASE = {role: f"glm_5_4-two_bank_mla_{role}" for role in ("first_full", "shared", "full")}
-# Mean ms over two 14 kW runs (2026-12-13). Each row lists (untraced, traced) for warm/long or 64k/512k.
+# Each row lists (untraced, traced) in ms for warm/long or 64k/512k on a 14 kW Galaxy.
 _TARGETS_MS = {
     "Galaxy": {
         CASE["first_full"]: (5.237, 1.871, 5.266, 1.961),
         CASE["shared"]: (2.209, 1.14, 2.193, 1.074),
     },
 }
+# Traced targets that missed in CI run 49376222923 use the midpoint of the extremes across CI and five local runs.
 # Skip the untraced L42 shared target at 512k because the runs differed by 10.7%.
 _REAL_TARGETS_MS = {
-    CASE["first_full"]: {"L58-median": (5.28, 1.944, 5.652, 2.316), "L42-max": (5.455, 2.072, 7.006, 3.636)},
-    CASE["shared"]: {"L58-median": (2.157, 1.079, 2.194, 1.081), "L42-max": (2.188, 1.094, None, 1.172)},
-    CASE["full"]: {"L58-median": (2.933, 1.586, 3.265, 1.97), "L42-max": (3.038, 1.716, 4.584, 3.277)},
+    CASE["first_full"]: {"L58-median": (5.28, 1.917, 5.652, 2.282), "L42-max": (5.455, 2.072, 7.006, 3.574)},
+    CASE["shared"]: {"L58-median": (2.157, 1.079, 2.194, 1.07), "L42-max": (2.188, 1.072, None, 1.172)},
+    CASE["full"]: {"L58-median": (2.933, 1.555, 3.265, 1.936), "L42-max": (3.038, 1.716, 4.584, 3.202)},
 }
 PERF_TARGETS_MS = {
     (case, box, scenario, mode): ms

@@ -369,8 +369,8 @@
           }
         },
         "14kw": {
-          "throughput_tok_s": 13253,
-          "ttft_s": 71.42
+          "throughput_tok_s": 13780,
+          "ttft_s": 69.34
         }
       }
     },
