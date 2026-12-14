@@ -243,6 +243,7 @@ def _run_where_quasar(
         "test_name": "sources/quasar/sfpu_where_quasar_test.cpp",
         "formats": formats,
         "templates": [
+            LOOP_FACTOR(loop_factor),
             MATH_OP(mathop=MathOperation.SfpuWhere),
             APPROX_MODE(ApproximationMode.No),
             DATA_COPY_TYPE(DataCopyType.A2D),
@@ -259,7 +260,6 @@ def _run_where_quasar(
             NUM_FACES(num_faces),
             TEST_FACE_DIMS(),
             DEST_INDEX(0),
-            LOOP_FACTOR(loop_factor),
         ],
         # Functional runs allocate one canary tile past the result tiles; perf keeps the plain layout.
         "variant_stimuli": (StimuliConfig if is_perf else _ResultCanaryStimuli)(

@@ -1894,17 +1894,6 @@ _QSR_EXTRA_MATHOPS = (
 )
 _BH_UNARY_OPS = sfpu_unary_ops()
 
-_TTSIM_DROPOUT_CFG_REASON = (
-    "Quasar ttsim does not implement the tensix_cfg_wr32 register 82 write used "
-    "by dropout_init; Dropout remains covered on silicon"
-)
-
-
-def _skip_ttsim_dropout(request, mathop):
-    if mathop == MathOperation.Dropout and request.config.getoption("--run-simulator"):
-        pytest.skip(_TTSIM_DROPOUT_CFG_REASON)
-
-
 # int32_to_int8 is SFP_STOCH_RND mode 13. ttsim reports that mode as unimplemented.
 # Float sources use the direct sign-magnitude convert and stay enabled.
 _TTSIM_INT32_TO_INT8_SOURCES = (DataFormat.Int16, DataFormat.UInt8, DataFormat.Int32)
@@ -2376,6 +2365,7 @@ def run_eltwise_unary_sfpu_quasar(
         "test_name": "sources/quasar/eltwise_unary_sfpu_quasar_test.cpp",
         "formats": formats,
         "templates": [
+            LOOP_FACTOR(loop_factor),
             MATH_OP(mathop=mathop),
             APPROX_MODE(approx_mode),
             DATA_COPY_TYPE(DataCopyType.A2D),
@@ -2435,7 +2425,6 @@ def run_eltwise_unary_sfpu_quasar(
             NUM_FACES(num_faces),
             TEST_FACE_DIMS(),
             DEST_INDEX(0),
-            LOOP_FACTOR(loop_factor),
         ],
         "variant_stimuli": StimuliConfig(
             device_src_A,
@@ -2906,7 +2895,6 @@ def test_eltwise_unary_sfpu_int32_quasar(
     input_dimensions=runtime(list(TENSOR_DIMS)),
 )
 def test_eltwise_unary_sfpu_qsr_extra_quasar(
-    request,
     mathop,
     formats,
     dest_acc,
@@ -2915,7 +2903,6 @@ def test_eltwise_unary_sfpu_qsr_extra_quasar(
     input_dimensions,
 ):
     """Quasar-only ops that are in OP_CONFIGS but not in BH sfpu_unary_ops()."""
-    _skip_ttsim_dropout(request, mathop)
     run_eltwise_unary_sfpu_quasar(
         formats,
         dest_acc,
@@ -3418,6 +3405,7 @@ def test_cumsum_tilized_dest_quasar(formats, dest_acc):
             "test_name": "sources/quasar/eltwise_unary_sfpu_quasar_test.cpp",
             "formats": formats,
             "templates": [
+                LOOP_FACTOR(1),
                 MATH_OP(mathop=MathOperation.Cumsum),
                 APPROX_MODE(ApproximationMode.No),
                 DATA_COPY_TYPE(DataCopyType.A2D),
@@ -3430,7 +3418,6 @@ def test_cumsum_tilized_dest_quasar(formats, dest_acc):
                 NUM_FACES(MAX_NUM_FACES),
                 TEST_FACE_DIMS(),
                 DEST_INDEX(0),
-                LOOP_FACTOR(1),
             ],
             "variant_stimuli": StimuliConfig(
                 device_src_A,
@@ -3612,6 +3599,7 @@ def test_eltwise_unary_sfpu_overwrite_quasar(mathop, format_variant, input_dimen
             "test_name": "sources/quasar/eltwise_unary_sfpu_quasar_test.cpp",
             "formats": formats,
             "templates": [
+                LOOP_FACTOR(1),
                 MATH_OP(mathop=mathop),
                 APPROX_MODE(ApproximationMode.No),
                 DATA_COPY_TYPE(DataCopyType.A2D),
@@ -3626,7 +3614,6 @@ def test_eltwise_unary_sfpu_overwrite_quasar(mathop, format_variant, input_dimen
                 NUM_FACES(MAX_NUM_FACES),
                 TEST_FACE_DIMS(),
                 DEST_INDEX(0),
-                LOOP_FACTOR(1),
             ],
             "variant_stimuli": StimuliConfig(
                 src_A,
@@ -3796,6 +3783,7 @@ def test_tiled_prod_bit_exact_quasar(mathop, format_variant):
             "test_name": "sources/quasar/eltwise_unary_sfpu_quasar_test.cpp",
             "formats": formats,
             "templates": [
+                LOOP_FACTOR(1),
                 MATH_OP(mathop=mathop),
                 APPROX_MODE(ApproximationMode.No),
                 DATA_COPY_TYPE(DataCopyType.A2D),
@@ -3810,7 +3798,6 @@ def test_tiled_prod_bit_exact_quasar(mathop, format_variant):
                 NUM_FACES(MAX_NUM_FACES),
                 TEST_FACE_DIMS(),
                 DEST_INDEX(0),
-                LOOP_FACTOR(1),
             ],
             "variant_stimuli": StimuliConfig(
                 src_A,
@@ -3933,6 +3920,7 @@ def test_reshuffle_rows_quasar(reshuffle_variant_mask):
             "test_name": "sources/quasar/eltwise_unary_sfpu_quasar_test.cpp",
             "formats": formats,
             "templates": [
+                LOOP_FACTOR(1),
                 MATH_OP(mathop=MathOperation.ReshuffleRows),
                 APPROX_MODE(ApproximationMode.No),
                 DATA_COPY_TYPE(DataCopyType.A2D),
@@ -3949,7 +3937,6 @@ def test_reshuffle_rows_quasar(reshuffle_variant_mask):
                 NUM_FACES(MAX_NUM_FACES),
                 TEST_FACE_DIMS(),
                 DEST_INDEX(0),
-                LOOP_FACTOR(1),
             ],
             "variant_stimuli": StimuliConfig(
                 device_src_A,
@@ -4227,6 +4214,7 @@ def _run_fp32_to_int_edge_case(
             "test_name": "sources/quasar/eltwise_unary_sfpu_quasar_test.cpp",
             "formats": formats,
             "templates": [
+                LOOP_FACTOR(1),
                 MATH_OP(mathop=MathOperation.Typecast),
                 APPROX_MODE(ApproximationMode.No),
                 DATA_COPY_TYPE(DataCopyType.A2D),
@@ -4246,7 +4234,6 @@ def _run_fp32_to_int_edge_case(
                 NUM_FACES(MAX_NUM_FACES),
                 TEST_FACE_DIMS(),
                 DEST_INDEX(0),
-                LOOP_FACTOR(1),
             ],
             "variant_stimuli": StimuliConfig(
                 src_A,
@@ -4485,6 +4472,7 @@ def test_typecast_uint16_to_fp32_quasar(dest_sync):
             "test_name": "sources/quasar/eltwise_unary_sfpu_quasar_test.cpp",
             "formats": formats,
             "templates": [
+                LOOP_FACTOR(1),
                 MATH_OP(mathop=MathOperation.Typecast),
                 APPROX_MODE(ApproximationMode.No),
                 DATA_COPY_TYPE(DataCopyType.A2D),
@@ -4504,7 +4492,6 @@ def test_typecast_uint16_to_fp32_quasar(dest_sync):
                 NUM_FACES(MAX_NUM_FACES),
                 TEST_FACE_DIMS(),
                 DEST_INDEX(0),
-                LOOP_FACTOR(1),
             ],
             "variant_stimuli": StimuliConfig(
                 src_A,
@@ -4570,6 +4557,7 @@ def _dropout_config(variant, src_A, src_B, tile_cnt, dropout_params):
             "test_name": "sources/quasar/eltwise_unary_sfpu_quasar_test.cpp",
             "formats": formats,
             "templates": [
+                LOOP_FACTOR(1),
                 MATH_OP(mathop=MathOperation.Dropout),
                 APPROX_MODE(ApproximationMode.No),
                 DATA_COPY_TYPE(DataCopyType.A2D),
@@ -4587,7 +4575,6 @@ def _dropout_config(variant, src_A, src_B, tile_cnt, dropout_params):
                 NUM_FACES(MAX_NUM_FACES),
                 TEST_FACE_DIMS(),
                 DEST_INDEX(0),
-                LOOP_FACTOR(1),
             ],
             "variant_stimuli": StimuliConfig(
                 src_A,
@@ -4653,9 +4640,8 @@ def _check_row_pair_masks_vary(name, dropped):
         )
     ],
 )
-def test_dropout_reseed_quasar(request, dropout_variant):
+def test_dropout_reseed_quasar(dropout_variant):
     """Seeds A, A, B at p = 1/2: masks look random, the same seed repeats the mask, a different one changes it."""
-    _skip_ttsim_dropout(request, MathOperation.Dropout)
     _, variant = dropout_variant[0]
     formats = variant.formats
 

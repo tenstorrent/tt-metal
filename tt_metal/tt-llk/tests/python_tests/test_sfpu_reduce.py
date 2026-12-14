@@ -277,7 +277,6 @@ def _sfpu_reduce_config_kwargs(
         NUM_BLOCKS(num_blocks),
         NUM_TILES_IN_BLOCK(num_tiles_in_block),
         TILE_COUNT(tile_cnt),
-        LOOP_FACTOR(loop_factor),
         # The kernel is written for full 32x32 tiles (four faces).
         NUM_FACES(4),
     ]
@@ -286,6 +285,7 @@ def _sfpu_reduce_config_kwargs(
         "test_name": "sources/sfpu_reduce_test.cpp",
         "formats": formats,
         "templates": [
+            LOOP_FACTOR(loop_factor),
             generate_input_dim(input_dimensions, input_dimensions),
             # The kernel only syncs Dest in halves.
             DEST_SYNC(DestSync.Half),

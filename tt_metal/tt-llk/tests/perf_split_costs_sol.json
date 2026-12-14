@@ -1,7 +1,7 @@
 {
  "wormhole": {
   "perf_eltwise_bcast_col_custom": 3.8,
-  "perf_eltwise_binary": 605.7,
+  "perf_eltwise_binary": 640.0,
   "perf_eltwise_binary_broadcast": 1497.9,
   "perf_eltwise_binary_reuse_dest": 214.5,
   "perf_eltwise_binary_sfpu": 403.2,
@@ -46,7 +46,7 @@
   "perf_dense_pack_untilize": 523.5,
   "perf_eltwise_add_scalar": 20.7,
   "perf_eltwise_bcast_col_custom": 251.3,
-  "perf_eltwise_binary": 1138.9,
+  "perf_eltwise_binary": 1203.4,
   "perf_eltwise_binary_broadcast": 2954.5,
   "perf_eltwise_binary_reuse_dest": 403.3,
   "perf_eltwise_binary_sfpu": 820.6,
