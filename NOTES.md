@@ -690,3 +690,37 @@ Exact next step: write the split and its CPU test (tests under models/tt_dit/tes
   project (`ttp note --reply 7879e336769ab439`), one 18-clip job on the landed head, then the preset commit (line 631).
   A hang (the fifth): send nothing, copy cwd/generated/inspector, never reset the box.
 - result.json of run 7437: `waiting`, retry_when greps t1891-fix.log for `CHAINFIX (f4 rc|stop|done)`.
+
+## State at 10:55 PST 12-14 (run 7459)
+
+- Land head ready: `tmp/land`, branch `...-light-land`, head 6302bd345d64 = origin/ltx-rt c1386094baad + the fix's two
+  files (150 added lines). CPU test 7 passed (7 failed on the base's audio_ops.py), `ttp checks` 4 passed, ponytail
+  pass (state/runs/7459/ponytail.json). Only the device rows are missing.
+- f1 (broker job 274, 10:15-10:25 PST): rc 0, 0 clips: cold kernel cache for the new tree path at load 36. Fixed with
+  key `TT_METAL_KERNEL_PATH=$L/t1891/tree-c1386094baad`.
+- f1b (broker job 284, 10:36:53-10:46:24 PST): rc "6 571", no clip row, NO hang. Sent without the quiet option; task
+  1895's two CPU renders took the load from 11 to 40; set-up 403 s (dit 35, sound warm 306, capture 62); clip 1 passed
+  the split voice encode at 4352 B on the ring and 3 of 4 forwards, then pytest-timeout ended it; device closed
+  normally. The non-zero end made the broker reset the mesh (job 287) and hold the box about 4 min.
+  Rule since: every job quiet (`CHAINH_QUIET=1`), `T1891_FIRST_CLIP_S=160` (a slow box ends 7, never 6).
+- Chain now: `tt-project/t1891/chainfix.sh` (commit 13d2fb6cb058) detached as `t1891-fix3`, log
+  state/runs/7459/t1891-fix3.log, rc file state/runs/7459/t1891-fix3.rc. Jobs: f1c (on1, ring 4352, 18 clips),
+  f3 (off,on1, line, 5 clips), f2 and f2b (on1, line, 18 clips each), f4 (on1, line8k, 18 clips). It stops at the
+  first job that is not clean and waits while a task 1908 job runs or waits (order o939). f1c = broker job 289.
+- Order o939 (10:47 PST): the clip set-up dependence is task 1908's and goes first. My change: no device time of mine
+  on it, my chain waits for 1908's jobs.
+- 10:38 PST update: (2) one matched Flash first + last + voice clip (204000-sample voice, serving's line set): base
+  split off, candidate split off, candidate split on; equal voice mean and log-variance on both channels, equal packed
+  conditioning, byte-equal video and audio; packet to ltx-rt-mac by `ttp note --reply aeee52ee9f426306`.
+  (3) the preset commit keeps the split off for Flash (add the off override in pipeline_minimax_h3_flash.py; it has
+  none today) and says so. Full text: state/runs/7459/steer.md.
+  Recipe to read for the Flash job: `$L/t1906/drive1906.py`, `plan-flash.json`, `plan-voice.json`, `weights.json` on
+  yyz2-d30u08 (task 1906's, read only). drive1891.py has no Flash path yet.
+- Notes sent this run: ack of o939, `TIME hang fix:` (jobs read by about 12:40 PST, fix on ltx-rt about 13:00 PST).
+- Obligation o932: progress last at 10:36 PST, next by 12:36 PST.
+- Next step: read the chain's `CHAINFIX <tag> rc:` lines and out/<tag>/rows.jsonl on the box (18 of 18 clips; f3 off
+  against on1 voice rows and clips byte-equal; new-voice encode seconds with load1). All clean and equal: note
+  `ROWS hang fix:`, `ttp push --detach` from tmp/land (rebase first if origin/ltx-rt moved, then checks and ponytail
+  again), note `landed:`, serve file line 1 by rename, replies (`--reply 7879e336769ab439`, `--reply aeee52ee9f426306`),
+  one 18-clip line job on the landed head, receipt o932. Then the Flash clip and the preset commit.
+  A hang: send nothing more, copy cwd/generated/inspector, never reset the box.
