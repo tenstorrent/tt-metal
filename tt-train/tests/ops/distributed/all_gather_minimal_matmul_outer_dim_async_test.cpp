@@ -809,7 +809,7 @@ TEST_F(Mesh4x1AllGatherMinimalMatmulOuterDimAsyncTest, GatherRowsSeveralBlocksPe
 
 // copy_local_stripe: the buffer holds the whole gathered tensor afterwards, the device's own stripe included. With
 // the default blocks, and with several N blocks per core, where an injector reads its rows once per N block.
-TEST_F(AllGatherMinimalMatmulOuterDimAsyncTest, GatherRowsCopiesTheLocalStripe) {
+TEST_F(Mesh4x1AllGatherMinimalMatmulOuterDimAsyncTest, GatherRowsCopiesTheLocalStripe) {
     const Problem p = make_problem({4096, 512, 960}, true);
     const Operands operands = make_operands(p, true);
     for (const std::optional<Block>& block : {std::optional<Block>{}, std::optional<Block>{Block{4, 8, 2, 2, 2}}}) {
