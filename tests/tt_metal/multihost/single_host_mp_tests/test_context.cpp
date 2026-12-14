@@ -290,6 +290,56 @@ TEST(DistributedContextExtraTest, IsendIrecvTestPolling) {
     }
 }
 
+TEST(DistributedContextExtraTest, CancelOrCompleteReceive) {
+    const auto& ctx = DistributedContext::get_current_world();
+    ASSERT_GT(*ctx->size(), 1);
+    const Tag tag{10};
+    int value = 0;
+    RequestPtr recv;
+    if (*ctx->rank() == 1) {
+        recv = ctx->irecv(int_to_byte_span(&value), Rank{0}, tag);
+        EXPECT_FALSE(recv->cancel_or_complete());
+        EXPECT_FALSE(recv->active());
+        recv = ctx->irecv(int_to_byte_span(&value), Rank{0}, tag);
+    }
+    ctx->barrier();
+
+    // A synchronous send must match the posted receive before rank 0 enters the barrier.
+    if (*ctx->rank() == 0) {
+        value = 42;
+        ctx->ssend(int_to_byte_span(&value), Rank{1}, tag);
+    }
+    ctx->barrier();
+    if (*ctx->rank() == 1) {
+        EXPECT_TRUE(recv->cancel_or_complete());
+        EXPECT_FALSE(recv->active());
+        EXPECT_EQ(value, 42);
+    }
+}
+
+TEST(DistributedContextExtraTest, ReceiveRacingCancellationPreservesSequence) {
+    const auto& ctx = DistributedContext::get_current_world();
+    ASSERT_GT(*ctx->size(), 1);
+    const Tag tag{11};
+    for (int sequence = 1; sequence <= 128; ++sequence) {
+        int value = 0;
+        RequestPtr recv;
+        if (*ctx->rank() == 1) {
+            recv = ctx->irecv(int_to_byte_span(&value), Rank{0}, tag);
+        }
+        ctx->barrier();
+        if (*ctx->rank() == 0) {
+            ctx->send(int_to_byte_span(&sequence), Rank{1}, tag);
+        } else if (*ctx->rank() == 1) {
+            if (!recv->cancel_or_complete()) {
+                ctx->recv(int_to_byte_span(&value), Rank{0}, tag);
+            }
+            EXPECT_FALSE(recv->active());
+            EXPECT_EQ(value, sequence);
+        }
+    }
+}
+
 // -----------------------------------------------------------------------------
 // Communicator management ------------------------------------------------------
 // -----------------------------------------------------------------------------
