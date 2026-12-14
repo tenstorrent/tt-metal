@@ -1,3 +1,42 @@
+# Task 1876 notes
+
+## State at 04:10 PST 12-14 (run 7342) — read this first
+
+Done:
+- Device jobs on yyz2-d30u08 through the broker: 147 (`dev-f1`, own prompt rows, rc 0) and 152 (`dev-f1-ptext`, the
+  authors' noise, prompt rows and picture rows, rc 0). Use 152. Box hours recorded for both.
+- Velocity level (blx04 `/home/smarton/fasth3/data/lightx2v-block-read/velocity-first.json`): ours vs the authors' fp32
+  video 40.16 %, audio 11.56 %; by latent frame 2.7 % (frame 0) rising to 60 % (frame 31). FIRST and DUE notes 03:45 PST.
+- Device row subset (`sub1876.py --layout text:0:1272,audio:2280:2636,video:1272:2280+2636:34892`) at
+  `yyz2-d30u08:/mnt/raid/smarton/fasth3-t1876/out/dev-f1-ptext/sub` (73 points). Round 1 of `hop1876.sh` (blocks 0-5 and
+  the head) is on blx04 `sub/dev-f1-ptext/` and on `yyz2-d26u08:/home/smarton/fasth3-t1876/sub-dev-f1-ptext/` (04:01 PST);
+  round 2 (the rest, about 220 MB, 0.15 MB/s) runs detached as `hop-ptext` of run 7342.
+- Block 0-5 rows (same noise, not the fed arm; `tables/T-blocks0-5.md` in the data folder; note posted 04:04 PST):
+  video block 0 ours 5.79 % | bf16 0.58 % | ours vs bf16 5.76 % | ratio 10.0; blocks 1-5 ours 2.81-3.36 % | bf16
+  0.54-0.63 % | ratio 5.2-5.6; block 0 input ours 0.46 % | bf16 0.17 %. By frame at block 0: picture rows 1.7 %, frame 0
+  8.5 %, frames 1-31 14.5-15.8 % (flat over frames; the velocity's frame slope is not there yet at blocks 0-5).
+- Position tables (tmp/ropecmp1876.py, tmp/ropecmp2.py; log `logs/ropecmp.log` on yyz2-d26u08): device 128 columns of
+  which 32 are padding, authors 96; with each row's cos values sorted the two agree to the bit on all kept rows of the
+  three streams (a column reorder only). Sin part and the pairing of columns not checked.
+- Authors' block 0 inputs: `pkg-b0` built on yyz2-d26u08 (fit 1.8e-07); `pkghop1876.sh` (detached `pkghop`) carries it to
+  `yyz2-d30u08:/mnt/raid/smarton/fasth3-t1876/in/b0-authors/` and runs mkproj1876.py there (proj_in.pt).
+
+Running (yyz2-d26u08, detached there): authors' bf16 forward 1 per block (ends about 04:13 PST, `detach/blk-bf16.rc`),
+authors' fp32 (191 s a block, block 12 at 04:08 PST; block 29 about 05:02 PST, block 49 about 06:06 PST,
+`detach/blk-fp32.rc`).
+
+Next, in order:
+1. When `pkghop` ends rc 0: `bash tt-project/t1876/send1876.sh dev-fed T1876_FEED_PACKED=b0-authors` (prints
+   `SENT <id> dev-fed`; exit 75 = not now), note line with the job id, `bin/fasth3-box-hours add yyz2-d30u08 1876 <s> <what>`.
+   Then on yyz2-d30u08 subset its dump with the same layout call into `out/dev-fed/sub`, copy block00.pt, packed.pt,
+   rows.json to yyz2-d26u08 `sub-dev-fed/` (hop1876.sh dev-fed), compare with `--ours-fed sub-dev-fed`.
+2. On yyz2-d26u08 refresh the subsets (`bin/sub1876.py out-fp32/blocks-f1 sub-fp32`, `bin/sub1876.py out-bf16/blocks-f1
+   sub-bf16 --bf16`; both resume) and run `bin/cmpsub1876.py --ours sub-dev-f1-ptext --fp32 sub-fp32 --bf16 sub-bf16
+   [--ours-fed sub-dev-fed] --out logs/T-blocks.md`. RULE.txt's "same as Flash" needs blocks 0..29 (fp32 has them about
+   05:02 PST); the full 50-block table needs the fp32 run's end.
+3. Tables and RESULT.md in the data folder; `ROWS lightx2v block read:` note (two lines); the note to ltx-rt-mac with
+   `ttp note --reply e507442db34a726d` (at most 1000 characters, `[Authored by AI]`); `ttp obligation receipt o928`.
+
 # Task 1876: LightX2V v1.3 forward 1 on a device, per block, against the authors' fp32 and bf16
 
 Run 7313 started 02:31 PST 12-14. Order: message id 5771 (02:16 PST), ledger o928, due 04:15 PST.
