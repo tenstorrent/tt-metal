@@ -6,7 +6,7 @@ Answer due in the chat by 12:00 PST 12-14 (user message id 5928). Obligation o93
 - FIRST note sent 08:28 PST. Nothing staged or sent to a device yet.
 - Console's deployment (tt-inference-server main f5abc7c1070d, copy in tt-project/state/runs/4795/tis/):
   runner tt-minimax-h3-fl2va-lightx2v, 4x8 Galaxy, adapter v1.2, MINIMAX_H3_VAE_OUTPUT=yuv420,
-  MINIMAX_H3_TOPOLOGY=linear, no trace/bucket env, no step count (4 forwards), task t2va, dit_fsdp False on BH,
+  MINIMAX_H3_TOPOLOGY=linear, no trace/bucket env, no step count in Console's call (on ef845e9eb28a that means 50 steps, see the 10:12 PST state: our driver gives 5), task t2va, dit_fsdp False on BH,
   warmup at creation, export libx264 crf 23 ultrafast (12-05 copy).
 - Record of main per stage (task 1205 job 370, blx04, main ef845e9eb28a, adapter v1.3, load 35, not clean):
   clip 2 (start picture, seed 44) call 27.44 s = encoder 13.19, vae_encode 0.08, denoising 9.19 (4 eager forwards),
@@ -93,3 +93,15 @@ The times in the section above named 09:15 PST were written at 09:02-09:04 PST.
   undo and close ledger entry 10487.
 - If arm M has no warm row by 11:15 PST: `TIME console path:` note and the answer from the
   task 1205 record (27.44 s warm call, blx04, load 35) with that limit named.
+
+## State 10:12 PST (run 7453, after its 2nd compaction)
+- Broker job 273 (m1 re-sent) ran 50 steps: ef845e9eb28a's `MiniMaxH3TurboPipeline.__call__` takes
+  `num_inference_steps=None` and, for a plain Turbo adapter, keeps the base default of 50
+  (pipeline_minimax_h3_turbo.py:142-149, pipeline_minimax_h3.py:2188). Console's runner passes no step
+  count and says its main defaults it to the adapter's: it is written against a later main. Job 273's
+  rows are not arm M rows; it only fills `cache/jit-main` with main's kernels.
+- Fixed: drive1899m.py passes `num_inference_steps=5` (4 forwards), commit 7c1d6ef77768, kit restaged
+  10:10 PST before job 273 ended, so the chain's m2 runs the fixed driver. Check in m2's log that the
+  pipeline line says 5 steps.
+- CONSOLE-PATH.md: section 1's preamble and the s1b line are corrected; the `M this job` column, the
+  difference column, the draft answer, the state line and Limits still wait on m2's rows.
