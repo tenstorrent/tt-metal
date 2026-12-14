@@ -326,3 +326,17 @@ legacy_fp32_khalf_hifi4  | 1.105/ 0.3529/0.999948 | 1.176/ 0.1388/0.999945 | 0.9
   append them to `rows.txt`; write `tmp/ladder.txt` (the lines) and `tmp/ladder.py` (LADJOB, LADNOTE, LADSAY, LADSUM,
   LADMET for tmp/mkfinal.py); short note to ltx-rt-mac and the chat; commit; `python3 tmp/mkfinal.py done '4 checks
   passed on 3be2ff94cf25 (later commits are notes and drivers only)'`.
+
+### 04:27 PST: ladder rows read and sent; coordinator update of 04:20 PST (turn 7358.2)
+
+- Oracle on `ctl-qlad` finished rc 0; rows in the table folder (`rows-qlad/`, `ctl-qlad.json`, section in `rows.txt`),
+  `tmp/ladder.txt` has the lines. Note to ltx-rt-mac 4af556fca3a0c24a (04:26 PST) and chat note `ROWS flash sdpa chunk:`.
+  q 64: streaming k 1024 1.892 / 3.274 / 1.990, k 512 2.412 / 4.621 / 2.108, k 256 3.644 / 7.060 / 2.494; forced legacy
+  2.002 / 2.658 / 2.068, 2.050 / 2.670 / 2.047, 2.074 / 2.642 / 2.016. q 128 k 1024 refused (L1).
+- Update 04:20 PST: (1) q chunk job: done. (2) Control (a), only the carried max and sum of the streaming path in
+  fp32: ltx-rt-mac told in note bdb3ae38f1ac2538 (04:23 PST) that I build it unless it objects or sends another
+  design by 05:00 PST; its answer comes only through the coordinator. With no coordinator update by 05:00 PST:
+  build it on this branch (opt-in, new build hash named, L1 check, default call bit-equal on the anchor b79ce44e),
+  one short broker job against the same oracle, rows as chat note `ROWS flash sdpa accum:` and to ltx-rt-mac.
+  (3) The logits / weights split stays unbuilt. No SDPA assertion bypassed, ring stays on, no_push stays.
+- `tmp/mkfinal.py` is ready (reads `tmp/ladder.txt`, `tmp/ladder.py`); it needs an accum part once control (a) ran.
