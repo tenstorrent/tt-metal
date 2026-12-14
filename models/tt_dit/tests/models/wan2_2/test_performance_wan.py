@@ -288,6 +288,37 @@ def test_pipeline_performance(
         qc = getattr(QuantConfig, quant_config_name)()
         set_quant_config(pipeline, qc)
 
+    # CI-ONLY (LLK 2.0 regen checkpoint c branch, not for merge): the final measurement (LLK Study protocol) runs this
+    # test in separate processes, each with WAN_PERF_WARMUP_RUNS=1 full-length warm-up video (untimed, same steps and
+    # seed as a timed run) and WAN_PERF_RUNS=3 timed videos, and with WAN_FINAL_LABEL=<leg> / WAN_FINAL_PROC=<n> prints
+    # one parseable line per timed video instead of the results table. Defaults (0 warm-up videos, 1 timed run, no
+    # label) keep the test as it is everywhere else.
+    num_warmup_videos = int(os.environ.get("WAN_PERF_WARMUP_RUNS", "0"))
+    final_label = os.environ.get("WAN_FINAL_LABEL")
+    final_proc = os.environ.get("WAN_FINAL_PROC", "1")
+    for w in range(num_warmup_videos):
+        logger.info(f"Warm-up video {w+1}/{num_warmup_videos} (untimed)...")
+        warmup_profiler = BenchmarkProfiler()
+        with warmup_profiler("run", iteration=0):
+            with torch.no_grad():
+                pipeline(
+                    prompts=[prompts[0]],
+                    image_prompt=image_prompt,
+                    num_inference_steps=num_inference_steps,
+                    on_event=profiler_event_callback(warmup_profiler, 0),
+                    seed=42,
+                    traced=traced,
+                    output_type="uint8",
+                )
+                ttnn.synchronize_device(mesh_device)
+        if final_label and is_global_rank_zero():
+            print(
+                f"REGEN_FINAL_WARMUP {final_label} proc={final_proc} video={w+1} "
+                f"denoising={warmup_profiler.get_duration('denoising', 0):.4f} "
+                f"total={warmup_profiler.get_duration('run', 0):.4f}",
+                flush=True,
+            )
+
     # Warmup run (not timed)
     logger.info("Running warmup iteration...")
 
@@ -306,6 +337,7 @@ def test_pipeline_performance(
     # Performance measurement runs
     logger.info("Running performance measurement iterations...")
     num_perf_runs = 1  # For now use 1 prompt to minimize test time.
+    num_perf_runs = int(os.environ.get("WAN_PERF_RUNS", num_perf_runs))  # CI-ONLY (checkpoint c), see above
 
     ttnn.synchronize_device(mesh_device)
     ttnn.distributed_context_barrier()
@@ -444,13 +476,24 @@ def test_pipeline_performance(
             f"{name:25} | Mean: {mean_time:8.4f}s | Std: {std_time:8.4f}s | Min: {min_time:8.4f}s | Max: {max_time:8.4f}s"
         )
 
-    print_stats("Text Encoding", text_encoder_times)
-    if model_type == "i2v":
-        print_stats("Image Encoding (total)", prepare_latents_times)
-        print_stats("  VAE Encoder only", vae_encode_times)
-    print_stats("Denoising", denoising_times)
-    print_stats("VAE Decoding", vae_times)
-    print_stats("Total Pipeline", total_times)
+    if final_label:
+        # CI-ONLY (checkpoint c): one line per timed video, and no "<name> | Mean:" rows, so the final measurement's
+        # numbers never mix with the checkpoint leg's rows that `regen ci metrics` reads (it takes a leg's last row).
+        for i in range(num_perf_runs):
+            if is_global_rank_zero():
+                print(
+                    f"REGEN_FINAL {final_label} proc={final_proc} run={i+1} encoder={text_encoder_times[i]:.4f} "
+                    f"denoising={denoising_times[i]:.4f} vae={vae_times[i]:.4f} total={total_times[i]:.4f}",
+                    flush=True,
+                )
+    else:
+        print_stats("Text Encoding", text_encoder_times)
+        if model_type == "i2v":
+            print_stats("Image Encoding (total)", prepare_latents_times)
+            print_stats("  VAE Encoder only", vae_encode_times)
+        print_stats("Denoising", denoising_times)
+        print_stats("VAE Decoding", vae_times)
+        print_stats("Total Pipeline", total_times)
     for index, timing in enumerate(gate_timings):
         print(
             f"VBench prompt {index} (mean of {len(VBENCH_SEEDS)} seeds) | "
