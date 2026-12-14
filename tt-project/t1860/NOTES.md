@@ -67,3 +67,11 @@ Write the three files, then stage.
 - Then: ROWS note; commit tt-project/t1860/broker/*; `git worktree remove tt-project/worktrees/t1847-land` (task 1847
   done); nothing of task 1847's on the boxes is removed (entries 10238, 10248 stay; follow-up). Own folder on the box:
   remove under the removal rule and close 10273 if equal; keep it if not equal.
+
+## State 00:21 PST 12-14: submitted, broker job 069 on yyz2-d30u08
+
+- The detached sender (pid 3812086) passed blx04's occupancy wait and device-lint and submitted: `JOB 069` (tag gv).
+- Hand-off of run 7261: waiting on `ttp detach --check tt-project/state/runs/7261/t1860-send.rc`.
+- On the wake: tail of `tt-project/state/runs/7261/t1860-send.log` (the `RC <code> SECONDS <s>` line), then one ssh for
+  `/mnt/raid/smarton/fasth3-d30u08/t1860/out/gv/rows.json` and `tt-device-mcp status -j 069` for the times.
+  Then the ROWS note, the land worktree removal, the final hand-off (see the section above).
