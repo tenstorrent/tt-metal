@@ -513,3 +513,18 @@ Next step: write them, rsync, mock-mesh compile check if the mock builds kernels
 - Next step: write `fx_carried_stats.py` and `fxjob1874.sh` (design in the 05:29 section), rsync to
   yyz2-d30u08 (`$W/tests/tt_metal/tt_metal/test_kernels/compute/fx1874_carried_stats.cpp`), lint + occupancy +
   `tt-device-mcp status`, send through the kit with -t 240. Hand off by 06:32 PST.
+
+## 05:43 PST 12-14 (run 7371, after the 7th compaction): fixture driver and job script on disk
+
+- `tt-project/t1874/fx_carried_stats.cpp`: `fx_pack_fp32_src_impl` and `fx_raw_page` are inside `#ifdef TRISC_PACK`
+  (they use pack-thread names). Not compiled yet: the first job is also the compile test.
+- `tt-project/t1874/fx_carried_stats.py`: plain Python driver (no pytest), `ttnn.open_mesh_device(MeshShape(1, 1))`,
+  arms `0:0,2:0,1:0,1:1` (mode:expb), M 4 merges, E 4 exp pages, scale table [0.25, 0.5, 1, 2, 4, 2^-60, 0] by
+  (3r + c) % 7, exp tiles [1, 2^-9, 2^-9, 2^-10], factors 0.5 / 0.75 / 0.625. Writes `fx-rows-<time>.json` after
+  each arm; a compile error or a device timeout is that arm's row (`failed`), and the job stops there.
+- `tt-project/t1874/fxjob1874.sh`: runs on yyz2-d30u08 from /mnt/raid/smarton/fasth3-t1874/, output in
+  /mnt/raid/smarton/fasth3-t1874/fx/, inner timeout 200 s, `TT_METAL_OPERATION_TIMEOUT_SECONDS=30`.
+- Not covered by the fixture: masks, tails, empty chunks, multi-Q DRAM state, the max path, NaN/inf, the real op
+  helpers, the final denominator reduction.
+- Next: rsync the three files to the box, device-lint, occupancy, `tt-device-mcp status`, send through the kit with
+  budget 240. Then the `ROWS flash sdpa accum:` note and the reply to bc33afe0ae0d1d44. Hand off by 06:32 PST.

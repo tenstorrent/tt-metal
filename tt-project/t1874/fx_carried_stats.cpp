@@ -44,6 +44,7 @@ constexpr bool RAW = (MODE != 0);  // Float32 state: dump the stored page as it 
 
 // The host table gives Float16_b as the packer source of every buffer when fp32_dest_acc_en is
 // off at compile time. Inside the bracket DST is 32 bit, so the packer is told so here.
+#ifdef TRISC_PACK
 inline void fx_pack_fp32_src_impl(uint32_t cb) {
     const uint32_t id = get_output_id(cb);
     using fmt_t = std::remove_cv_t<std::remove_reference_t<decltype(pack_src_format[0])>>;
@@ -55,6 +56,7 @@ inline void fx_pack_fp32_src_impl(uint32_t cb) {
         get_output_num_faces(id),
         false);
 }
+#endif
 ALWI void fx_pack_fp32_src(uint32_t cb) { PACK((fx_pack_fp32_src_impl(cb))); }
 
 ALWI void fx_bracket_off(uint32_t pack_cb) {
@@ -152,6 +154,7 @@ ALWI void fx_check16() {
 
 // pack thread only: the page just packed to src_cb (reserved, not pushed) copied word for
 // word to the reserved page of dst_cb
+#ifdef TRISC_PACK
 inline void fx_raw_page(uint32_t src_cb, uint32_t dst_cb, uint32_t nbytes) {
     tensix_sync();
     const volatile uint32_t* s =
@@ -162,6 +165,7 @@ inline void fx_raw_page(uint32_t src_cb, uint32_t dst_cb, uint32_t nbytes) {
         d[i] = s[i];
     }
 }
+#endif
 
 void kernel_main() {
     compute_kernel_hw_startup(cb_b, cb_b, cb_out);
