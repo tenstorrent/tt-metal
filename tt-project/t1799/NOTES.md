@@ -59,3 +59,25 @@ Next
   while `bin/fasth3-checks-spill-pre yyz2-d30u08` exits 0; then the reply note to 33d8fb86dd9101e8 (step 5), close the
   yyz2-c31u02 pack ledger entry once `t1799-pack-removed` exists, `tp-commit --check`, result.json.
 - yyz2-d26u08: nothing (message id 5096's rule, strict reading). yyz2-d35u02: not tagged, out of scope.
+
+## State at 16:15 PST 12-13 (run 7089, before its hand-off)
+
+- Harness commits: a28f2114 (tagged-box path, the FastH3 device-job guard, yyz2-d30u08 on the list) and 5c45b293
+  (`fasth3-checks-spill-pre --off <alias> "<why>"` / `--on <alias>`: one step each; file `<key>.off` beside the
+  stage records). 17 tests pass in bin/tests/test_fasth3_checks_spill.py.
+- Notes sent: reply to Quad 000dedd750f05940; `SENT quad windows`; `WINDOW c31u02: off: ... | on: ...`.
+- Route change: copy-stage.sh (1.5 GB from yyz2-c31u02 through blx04) ran at about 200 KiB/s with two dropped
+  connections, so it was stopped (`ttp detach --stop`), the packed copy on yyz2-c31u02 removed and its ledger
+  entry #10074 closed, the partial file on yyz2-c21u08 removed. Nothing was written on yyz2-d30u08.
+- Now running, detached from run 7089: `seed-stage.sh <alias>` (bin/fasth3-checks-stage itself, then the mirror):
+  `t1799-seed-c21u08` (ledger entry #10075 stands: same folder; its undo also names the old partial file) and
+  `t1799-seed-d30u08` (PROVE=1; it makes its own ledger entry before its first write; it waited behind FastH3
+  task 1783's device job). Logs: state/runs/7089/t1799-seed-{c21u08,d30u08}.log, per-box
+  state/fasth3-checks-stage/<key>.t1799-stage.log and d30u08.t1799-prove.log.
+- Next step, exactly: read the two logs' last lines. `SEED_STAGE_OK <alias>` = staged and mirrored. For
+  yyz2-d30u08 read the `PROVE rc` line; if it is not 0, run from a worktree at origin/ltx-rt
+  (tt-project/worktrees/t1799-prove): `ttp checks --target origin/ltx-rt --host yyz2-d30u08 --no-device --
+  pytest -q models/tt_dit/tests/unit/test_h3_clip_measures.py`, then `git worktree remove` that folder.
+  Then step 5: `ttp note --reply 33d8fb86dd9101e8 '<per box>'` (under 1000 characters, [Authored by AI]), and
+  the hand-off with the proposed `checks.test_run_max` (3 when all three hosts are staged, one run a host).
+- yyz2-d26u08: nothing done (message id 5096's rule, strict reading); yyz2-d35u02: not tagged, out of scope.
