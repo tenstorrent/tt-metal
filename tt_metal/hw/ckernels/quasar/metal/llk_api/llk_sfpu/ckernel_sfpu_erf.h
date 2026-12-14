@@ -46,17 +46,12 @@ constexpr int ERF_DEN_TERMS = 4;
 constexpr float ERF_DEN[ERF_DEN_TERMS] = {5.7439188334e-01f, 1.3675764810e-01f, 8.2844606784e-03f, 2.4813862145e-05f};
 #endif
 
-// Coefficient slots, highest power first (even: numerator, odd: denominator). The first stay in Prgm0..2
-// (erf_init; accurate mode keeps Newton's 2.0 in Prgm0) and up to five LRegs, not two SFPLOADIs per pass.
+// Coefficient slots, highest power first (even: numerator, odd: denominator). Slot k < 3 lives in Prgm k
+// (erf_init), except slot 0 in accurate mode, where Prgm0 holds Newton's 2.0. The others are one or two
+// SFPLOADIs a pass, each shared by the pass's two rows.
 template <bool APPROXIMATION_MODE>
-constexpr int erf_prgm_slots() {
-    return APPROXIMATION_MODE ? 3 : 2;
-}
-
-template <bool APPROXIMATION_MODE>
-constexpr int erf_lreg_slots() {
-    constexpr int SLOTS = ERF_NUM_TERMS + ERF_DEN_TERMS;
-    return (SLOTS - erf_prgm_slots<APPROXIMATION_MODE>() <= 5) ? 5 : 4;
+constexpr bool erf_in_prgm(int slot) {
+    return slot < 3 && (APPROXIMATION_MODE || slot > 0);
 }
 
 template <int SLOT>
@@ -68,60 +63,122 @@ constexpr float erf_slot_value() {
     }
 }
 
-struct ErfLRegs {
-    sfpi::vFloat h0, h1, h2, h3, h4;
-};
-
 template <bool APPROXIMATION_MODE, int SLOT>
-sfpi_inline sfpi::vFloat erf_coeff(const ErfLRegs& r) {
-    constexpr int NUM_PRGM = erf_prgm_slots<APPROXIMATION_MODE>();
-    constexpr int PRGM = APPROXIMATION_MODE ? SLOT : SLOT + 1;
-    constexpr int H = SLOT - NUM_PRGM;
-    if constexpr (SLOT < NUM_PRGM && PRGM == 0) {
+sfpi_inline sfpi::vFloat erf_coeff() {
+    if constexpr (!erf_in_prgm<APPROXIMATION_MODE>(SLOT)) {
+        return erf_slot_value<SLOT>();
+    } else if constexpr (SLOT == 0) {
         return sfpi::vConstFloatPrgm0;
-    } else if constexpr (SLOT < NUM_PRGM && PRGM == 1) {
+    } else if constexpr (SLOT == 1) {
         return sfpi::vConstFloatPrgm1;
-    } else if constexpr (SLOT < NUM_PRGM && PRGM == 2) {
+    } else {
         return sfpi::vConstFloatPrgm2;
-    } else if constexpr (H >= erf_lreg_slots<APPROXIMATION_MODE>()) {
-        return erf_slot_value<SLOT>();
-    } else if constexpr (H == 0) {
-        return r.h0;
-    } else if constexpr (H == 1) {
-        return r.h1;
-    } else if constexpr (H == 2) {
-        return r.h2;
-    } else if constexpr (H == 3) {
-        return r.h3;
-    } else {
-        return r.h4;
     }
 }
 
-template <bool APPROXIMATION_MODE, int H>
-sfpi_inline sfpi::vFloat erf_lreg_value() {
-    constexpr int SLOT = erf_prgm_slots<APPROXIMATION_MODE>() + H;
-    if constexpr (H < erf_lreg_slots<APPROXIMATION_MODE>()) {
-        return erf_slot_value<SLOT>();
-    } else {
-        return 0.0f;  // unused
-    }
-}
-
-// Horner step I adds the next coefficient to both chains; Q has one more step, its constant 1.
-// The two chains alternate so no SFPMAD waits on the one right before it.
-template <bool APPROXIMATION_MODE, int I>
-sfpi_inline void erf_horner(sfpi::vFloat& numer, sfpi::vFloat& denom, sfpi::vFloat x2, const ErfLRegs& r) {
+// Horner step I adds the next coefficient to both chains of each row; Q has one more step, its constant 1.
+// With two rows (TWO) one load of a coefficient serves both, and the four chains hide each other's SFPMAD
+// latency.
+template <bool APPROXIMATION_MODE, bool TWO, int I>
+sfpi_inline void erf_horner(
+    sfpi::vFloat& n0, sfpi::vFloat& d0, sfpi::vFloat x0, sfpi::vFloat& n1, sfpi::vFloat& d1, sfpi::vFloat x1) {
     if constexpr (I < ERF_DEN_TERMS) {
-        denom = denom * x2 + erf_coeff<APPROXIMATION_MODE, 2 * I + 1>(r);
+        const sfpi::vFloat c = erf_coeff<APPROXIMATION_MODE, 2 * I + 1>();
+        d0 = d0 * x0 + c;
+        if constexpr (TWO) {
+            d1 = d1 * x1 + c;
+        }
     } else if constexpr (I == ERF_DEN_TERMS) {
-        denom = denom * x2 + 1.0f;  // 1.0 is a constant register, no load
+        d0 = d0 * x0 + 1.0f;  // 1.0 is a constant register, no load
+        if constexpr (TWO) {
+            d1 = d1 * x1 + 1.0f;
+        }
     }
     if constexpr (I < ERF_NUM_TERMS) {
-        numer = numer * x2 + erf_coeff<APPROXIMATION_MODE, 2 * I>(r);
+        const sfpi::vFloat c = erf_coeff<APPROXIMATION_MODE, 2 * I>();
+        n0 = n0 * x0 + c;
+        if constexpr (TWO) {
+            n1 = n1 * x1 + c;
+        }
     }
     if constexpr (I < ERF_DEN_TERMS || I + 1 < ERF_NUM_TERMS) {
-        erf_horner<APPROXIMATION_MODE, I + 1>(numer, denom, x2, r);
+        erf_horner<APPROXIMATION_MODE, TWO, I + 1>(n0, d0, x0, n1, d1, x1);
+    }
+}
+
+// erf of Dest row 0, and of row 1 too when TWO.
+template <bool APPROXIMATION_MODE, bool TWO>
+sfpi_inline void erf_rows() {
+    // Clamping x^2 at 100 clamps |x| at 10, where erf is already +-1, and keeps the chains finite for inf.
+    // x0 / x1 hold x^2 from here on.
+    sfpi::vFloat x0 = sfpi::dst_reg[0];
+    sfpi::vFloat x1 = 0.0f, n1 = 0.0f, d1 = 0.0f;
+    if constexpr (TWO) {
+        x1 = sfpi::dst_reg[1];
+    }
+    x0 = x0 * x0;
+    if constexpr (TWO) {
+        x1 = x1 * x1;
+    }
+    x0 = sfpi::min(x0, 100.0f);
+    if constexpr (TWO) {
+        x1 = sfpi::min(x1, 100.0f);
+    }
+    sfpi::vFloat d0 = erf_coeff<APPROXIMATION_MODE, 1>() * x0 + erf_coeff<APPROXIMATION_MODE, 3>();
+    sfpi::vFloat n0 = erf_coeff<APPROXIMATION_MODE, 0>() * x0 + erf_coeff<APPROXIMATION_MODE, 2>();
+    if constexpr (TWO) {
+        d1 = erf_coeff<APPROXIMATION_MODE, 1>() * x1 + erf_coeff<APPROXIMATION_MODE, 3>();
+        n1 = erf_coeff<APPROXIMATION_MODE, 0>() * x1 + erf_coeff<APPROXIMATION_MODE, 2>();
+    }
+    erf_horner<APPROXIMATION_MODE, TWO, 2>(n0, d0, x0, n1, d1, x1);
+
+    // x is read again from Dest so neither row holds it in an LReg through the Horner chains. Q >= 1, so 1/Q
+    // needs no 0 / inf / NaN guard; accurate mode adds two Newton steps. The rows' steps alternate so no SFPMAD
+    // waits on the one before it.
+    n0 = n0 * sfpi::vFloat(sfpi::dst_reg[0]);
+    if constexpr (TWO) {
+        n1 = n1 * sfpi::vFloat(sfpi::dst_reg[1]);
+    }
+    sfpi::vFloat y0 = sfpi::approx_recip(d0);
+    sfpi::vFloat y1 = 0.0f;
+    if constexpr (TWO) {
+        y1 = sfpi::approx_recip(d1);
+    }
+    if constexpr (!APPROXIMATION_MODE) {
+        for (int i = 0; i < 2; i++) {
+            sfpi::vFloat t0 = sfpi::vConstFloatPrgm0 - d0 * y0;
+            if constexpr (TWO) {
+                sfpi::vFloat t1 = sfpi::vConstFloatPrgm0 - d1 * y1;
+                y0 = y0 * t0;
+                y1 = y1 * t1;
+            } else {
+                y0 = y0 * t0;
+            }
+        }
+    }
+    n0 = n0 * y0;
+    if constexpr (TWO) {
+        n1 = n1 * y1;
+    }
+    // The fit overshoots 1 slightly in the tail and x * P keeps growing past |x| = 10. Clamp it, since a
+    // value above 1 biases later ops (e.g. decomposed GELU in CLIP). copysgn(min(|r|, 1), r) is
+    // sfpi::symmetric_clamp(r, 1.0f), split so the two rows' steps alternate around SFPSWAP's bubble.
+    sfpi::vFloat a0 = sfpi::abs(n0);
+    sfpi::vFloat a1 = 0.0f;
+    if constexpr (TWO) {
+        a1 = sfpi::abs(n1);
+    }
+    a0 = sfpi::min(a0, 1.0f);
+    if constexpr (TWO) {
+        a1 = sfpi::min(a1, 1.0f);
+    }
+    n0 = sfpi::copysgn(a0, n0);
+    if constexpr (TWO) {
+        n1 = sfpi::copysgn(a1, n1);
+    }
+    sfpi::dst_reg[0] = n0;
+    if constexpr (TWO) {
+        sfpi::dst_reg[1] = n1;
     }
 }
 
@@ -131,37 +188,13 @@ inline constexpr bool erf_bf16_whole_tile = false;
 template <bool APPROXIMATION_MODE, int ITERATIONS = 8, bool is_fp32_dest_acc_en = true>
 inline void calculate_erf() {
     static_assert(ERF_NUM_TERMS >= 2 && ERF_DEN_TERMS >= 2, "Horner chains start from two coefficients");
-    const ErfLRegs r = {
-        erf_lreg_value<APPROXIMATION_MODE, 0>(),
-        erf_lreg_value<APPROXIMATION_MODE, 1>(),
-        erf_lreg_value<APPROXIMATION_MODE, 2>(),
-        erf_lreg_value<APPROXIMATION_MODE, 3>(),
-        erf_lreg_value<APPROXIMATION_MODE, 4>()};
-    // Unrolled so the coefficients above stay in LRegs; the compiler replays one pass.
-#pragma GCC unroll 8
-    for (int d = 0; d < ITERATIONS; d++) {
-        sfpi::vFloat x = sfpi::dst_reg[0];
-        // Clamping x^2 at 100 clamps |x| at 10, where erf is already +-1, and keeps the chains finite for inf.
-        sfpi::vFloat x2 = sfpi::min(x * x, 100.0f);
-
-        sfpi::vFloat denom = erf_coeff<APPROXIMATION_MODE, 1>(r) * x2 + erf_coeff<APPROXIMATION_MODE, 3>(r);
-        sfpi::vFloat numer = erf_coeff<APPROXIMATION_MODE, 0>(r) * x2 + erf_coeff<APPROXIMATION_MODE, 2>(r);
-        erf_horner<APPROXIMATION_MODE, 2>(numer, denom, x2, r);
-
-        // x is read again from Dest instead of kept in an LReg, which frees one for a coefficient.
-        numer = numer * sfpi::vFloat(sfpi::dst_reg[0]);
-
-        // Q >= 1, so 1/Q needs no 0 / inf / NaN guard. Accurate mode adds two Newton steps.
-        sfpi::vFloat y = sfpi::approx_recip(denom);
-        if constexpr (!APPROXIMATION_MODE) {
-            y = y * (sfpi::vConstFloatPrgm0 - denom * y);
-            y = y * (sfpi::vConstFloatPrgm0 - denom * y);
-        }
-        sfpi::vFloat result = numer * y;
-        // The fit overshoots 1 slightly in the tail and x * P keeps growing past |x| = 10. Clamp it, since a
-        // value above 1 biases later ops (e.g. decomposed GELU in CLIP).
-        result = sfpi::clamp(result, -1.0f, +1.0f);
-        sfpi::dst_reg[0] = result;
+    // Two rows a pass: a reloaded coefficient serves both, and their chains fill each other's SFPMAD latency.
+    for (int d = 0; d < ITERATIONS / 2; d++) {
+        erf_rows<APPROXIMATION_MODE, true>();
+        sfpi::dst_reg += 2;
+    }
+    if constexpr (ITERATIONS % 2) {
+        erf_rows<APPROXIMATION_MODE, false>();
         sfpi::dst_reg++;
     }
 }
@@ -172,12 +205,9 @@ void erf_init() {
     _init_reciprocal_<APPROXIMATION_MODE>();
     if constexpr (APPROXIMATION_MODE) {
         sfpi::vConstFloatPrgm0 = erf_slot_value<0>();
-        sfpi::vConstFloatPrgm1 = erf_slot_value<1>();
-        sfpi::vConstFloatPrgm2 = erf_slot_value<2>();
-    } else {
-        sfpi::vConstFloatPrgm1 = erf_slot_value<0>();
-        sfpi::vConstFloatPrgm2 = erf_slot_value<1>();
     }
+    sfpi::vConstFloatPrgm1 = erf_slot_value<1>();
+    sfpi::vConstFloatPrgm2 = erf_slot_value<2>();
 }
 
 }  // namespace ckernel::sfpu

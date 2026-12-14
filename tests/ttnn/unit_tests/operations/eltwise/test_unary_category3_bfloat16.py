@@ -16,6 +16,7 @@ from tests.ttnn.unit_tests.operations.eltwise.eltwise_test_utils import (
     SMALLEST_NORMAL_BF16,
     MAX_BF16,
 )
+from tt_py_test_utils_common.utility_functions import is_quasar
 
 pytestmark = pytest.mark.use_module_device
 
@@ -207,6 +208,21 @@ def test_exp_overflow(device, fast):
 def test_erf(device, fast):
     """erf over [-10, 10] (saturates to +-1 beyond ~+-4), ULP <= 2 both modes."""
     input_tensor = generate_bfloat16_bits_in_range(-10.0, 10.0)
+    tt_in = to_tt_tensor(input_tensor, device)
+
+    golden = torch.erf(input_tensor.float()).to(torch.bfloat16)
+    result = ttnn.to_torch(ttnn.erf(tt_in, fast_and_approximate_mode=fast)).to(torch.bfloat16)
+
+    assert_with_ulp(expected_result=golden, actual_result=result, ulp_threshold=2)
+
+
+@pytest.mark.skipif(not is_quasar(), reason="Bounds of the Quasar erf kernel")
+@pytest.mark.parametrize("fast", [False, True], ids=["accurate", "fast"])
+def test_erf_saturation(device, fast):
+    """erf on every bf16 |x| >= 4, +-inf included: +-1 within 2 ULP in both modes."""
+    x = generate_bfloat16_bits(include_spl_values=True).flatten()
+    x = x[x.abs() >= 4.0]
+    input_tensor = torch.cat([x, x[: -x.numel() % 1024]]).reshape(-1, 32)
     tt_in = to_tt_tensor(input_tensor, device)
 
     golden = torch.erf(input_tensor.float()).to(torch.bfloat16)
