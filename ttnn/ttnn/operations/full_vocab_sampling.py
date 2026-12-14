@@ -137,7 +137,8 @@ class SamplingState:
         chips = device.get_num_devices()
         return (
             cls.supports_device(device)
-            and 0 < vocab_size <= padded_vocab_size <= 262144
+            # Q44 total mass must fit in 63 bits. The tie count search uses 19 bits.
+            and 0 < vocab_size <= padded_vocab_size < (1 << 19)
             and padded_vocab_size % (32 * chips) == 0
             and padded_vocab_size <= 65504 * cls._workers_per_row(device) * chips
         )

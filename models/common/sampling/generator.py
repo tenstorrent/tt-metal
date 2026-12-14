@@ -161,7 +161,7 @@ class SamplingGenerator:
             and sampler._sampling_dp == 1
             and sampler.sub_core_grids is None
             and not sampler.log_probs_calculator._use_topk_logprobs
-            and hasattr(ttnn, "SamplingState")
+            and hasattr(getattr(ttnn, "SamplingState", None), "supports_layout")
             and ttnn.SamplingState.supports_layout(
                 self.mesh_device, vocab_size=sampler.vocab_size, padded_vocab_size=sampler.padded_vocab_size
             )

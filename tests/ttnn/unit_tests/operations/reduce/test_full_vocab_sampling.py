@@ -49,8 +49,8 @@ def test_full_vocab_sampling(mesh_device, short, expect_error):
     if not ttnn.SamplingState.supports_device(mesh_device):
         pytest.skip("Full-vocabulary sampling requires a supported mesh")
     # Include wide shards and padding that must never win.
-    width = 152064
-    vocab = width - 3
+    # Gemma 3 has 262208 real tokens and a 262400-token padded head.
+    width, vocab = (262400, 262208) if mesh_device.get_num_devices() == 8 else (152064, 152061)
     x = torch.randn(32, width, generator=torch.Generator().manual_seed(421)).bfloat16()
     x[:, vocab:] = 200
     x[0, [0, vocab - 1]] = 100
@@ -229,7 +229,8 @@ def test_full_vocab_tie_distribution(mesh_device, short):
         (False, 64, (1, 1), 262016, True),
         (False, 64, (1, 1), 262048, False),
         (True, 96, (1, 1), 262144, True),
-        (True, 96, (1, 1), 262176, False),
+        (False, 64, (1, 8), 262400, True),
+        (True, 96, (1, 8), 524288, False),
     ],
 )
 def test_full_vocab_layout(monkeypatch, blackhole, cores, shape, padded, expected):

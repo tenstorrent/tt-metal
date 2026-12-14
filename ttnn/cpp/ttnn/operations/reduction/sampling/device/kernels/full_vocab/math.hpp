@@ -38,11 +38,11 @@ inline u64 fraction(u64 sum, u32 f) { return (sum >> 32) * f + ((static_cast<u64
 // Index the last unit needed to reach top-p in a nonempty distribution.
 // ceil(total*p)-1 = (total*significand-1) >> shift. Keep the full
 // 64-by-24-bit product until after subtracting one. Rounding p to Q32
-// first would collapse distinct small FP32 cutoffs. The largest total
-// is 262144 * 2^44, so p below 2^-62 always needs only the first unit.
+// first would collapse distinct small FP32 cutoffs. With fewer than 2^19 tokens
+// the Q44 total is below 2^63, so p below 2^-63 needs only the first unit.
 inline u64 nucleus_index(u64 total, u32 p_bits) {
     const u32 exponent = p_bits >> 23;
-    if (exponent < 65) {
+    if (exponent < 64) {
         return 0;
     }
     const u32 shift = 150 - exponent;

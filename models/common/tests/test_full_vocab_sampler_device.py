@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: 2026 Tenstorrent USA, Inc.
 # SPDX-License-Identifier: Apache-2.0
-"""Replay the Llama sampling traces with synthetic LM head output."""
+"""Replay the shared sampling traces with synthetic LM head output."""
 
 from types import SimpleNamespace
 

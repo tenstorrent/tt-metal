@@ -64,7 +64,9 @@ def test_only_loaded_supported_sampler_drops_limit(monkeypatch, name, batch, dp,
         padded_vocab_size=128256,
     )
     sampler.can_sample_full_vocab.side_effect = partial(SamplingGenerator.can_sample_full_vocab, sampler)
-    backend = SimpleNamespace(sampling=sampler if has_sampler else None, mesh_device=mesh)
+    backend = SimpleNamespace(
+        sampling=sampler if has_sampler else None, mesh_device=mesh, _supports_on_device_sampling=has_sampler
+    )
     args = SimpleNamespace(base_model_name=name)
     monkeypatch.setattr(
         generator_vllm, "initialize_vllm_text_transformer", lambda *a, **k: ([backend] * dp, [args] * dp)
@@ -90,6 +92,28 @@ def test_only_loaded_supported_sampler_drops_limit(monkeypatch, name, batch, dp,
         expected.pop("supports_device_grammar", None)
     assert loaded.model_capabilities == expected
     assert cls.model_capabilities["supports_sample_on_device"] is True
+
+
+@pytest.mark.parametrize("adapter", ["Gemma3ForConditionalGeneration", "Exaone4_5_ForConditionalGeneration"])
+@pytest.mark.parametrize("enabled", [False, True])
+def test_hybrid_adapter_preserves_sampling_contract(monkeypatch, adapter, enabled):
+    stub_vllm_if_missing(monkeypatch)
+    from models.ttt_compat.tt import generator_vllm
+
+    cls = getattr(generator_vllm, adapter)
+    sampler = Mock()
+    sampler.can_sample_full_vocab.return_value = enabled
+    backend = SimpleNamespace(sampling=sampler, _supports_on_device_sampling=True)
+    instance = cls([backend], [SimpleNamespace()], Mock())
+    original = cls.model_capabilities.copy()
+    generator_vllm._configure_sampling(instance, 32)
+    assert cls.model_capabilities == original
+    if enabled:
+        sampler.enable_full_vocab_sampling.assert_called_once_with()
+        del original["max_device_top_k"]
+    else:
+        sampler.enable_full_vocab_sampling.assert_not_called()
+    assert instance.model_capabilities == original
 
 
 @pytest.mark.parametrize("batched", [False, True])

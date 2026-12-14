@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: 2026 Tenstorrent USA, Inc.
 # SPDX-License-Identifier: Apache-2.0
-"""Persistent sampling controls shared by Llama prefill and decode."""
+"""Persistent sampling controls shared by prefill and decode."""
 
 from __future__ import annotations
 
