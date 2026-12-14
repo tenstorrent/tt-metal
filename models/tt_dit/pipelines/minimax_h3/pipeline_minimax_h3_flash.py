@@ -276,6 +276,7 @@ def lofi_steps(
 class MiniMaxH3FlashPipeline(MiniMaxH3Pipeline):
     _lofi_steps: frozenset[int] = frozenset()  # 0-based steps of the request at hand, set by `_before_denoise`
     _all_dense = False  # whether the request at hand has `FLASH_DENSE_FORWARDS` forwards, set by `__call__`
+    _text_job = False  # whether the request at hand has no picture and no reference, set by `__call__`
 
     def __init__(self, *, flash_path: str | os.PathLike | None = None, **kwargs) -> None:
         if os.environ.get(_TRANSFORMER_FILE_ENV, "").strip():
@@ -420,7 +421,12 @@ class MiniMaxH3FlashPipeline(MiniMaxH3Pipeline):
         if num_inference_steps is None:
             num_inference_steps = FLASH_DEFAULT_FORWARDS + 1
         self._all_dense = num_inference_steps - 1 == FLASH_DENSE_FORWARDS
+        self._text_job = all(kwargs.get(name) is None for name in ("image", "last_image", "references"))
         return super().__call__(prompt, num_inference_steps=num_inference_steps, **kwargs)
+
+    def _lowres_stage(self, *request: int) -> tuple[int, int, int] | str | None:
+        # The owner's agent's rule: a low-res first stage is for text jobs of the fast setting (4 forwards) alone.
+        return super()._lowres_stage(*request) if self._all_dense and self._text_job else None
 
     def _is_sol_dense_step(self, step: int, first_stage: bool = False, **kwargs) -> bool:
         if self._all_dense and self._sol_schedule is not None:

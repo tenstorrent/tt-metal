@@ -1028,15 +1028,16 @@ def test_flash_asks_its_last_lowres_forward_for_the_grids_endpoint(monkeypatch, 
     calls = []
     flash = _refine_pipeline(calls, cls=MiniMaxH3FlashPipeline)
     flash._warming, flash.flash_layout = False, SimpleNamespace(gate=0.25)
-    scheduler, audio_scheduler = flash._build_schedulers(7)  # the vendor's 6-forward grid, under shifts 12 and 3
+    flash._all_dense = flash._text_job = True  # as `__call__` sets them for a text job of 4 forwards
+    scheduler, audio_scheduler = flash._build_schedulers(5)  # the card's 4-forward grid, under shifts 12 and 3
     _run_lowres(flash, scheduler, audio_scheduler)
     first, audio_first = calls[0][3:5]
 
     # Each low-res forward is asked for its own interval of the grid, as at full resolution, and the last one not
-    # for a jump to clean (1.0): the grid's 0.825217 and 0.471725 are sigma 0.982656 and 0.914643 under shift 12.
+    # for a jump to clean (1.0): the grid's 0.681872 and 0.205019 are sigma 0.962576 and 0.755782 under shift 12.
     video, audio = flash._step_endpoints(first, audio_first)
     assert torch.equal(video, 1.0 - scheduler.sigmas[1 : steps + 1])
-    assert video.tolist() == pytest.approx([0.017344, 0.085357][:steps], abs=1e-6)
+    assert video.tolist() == pytest.approx([0.037424, 0.244218][:steps], abs=1e-6)
     assert torch.equal(audio, 1.0 - audio_scheduler.sigmas[1 : steps + 1])
     # The video's last step still lands on clean, and a model that takes no endpoints is asked for none.
     assert torch.equal(first.sigmas, torch.cat([scheduler.sigmas[:steps], torch.zeros(1)]))

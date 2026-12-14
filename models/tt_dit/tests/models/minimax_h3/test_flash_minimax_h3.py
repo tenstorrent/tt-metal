@@ -500,6 +500,42 @@ def test_a_warm_up_keeps_its_step_count_under_the_per_job_steps_key(tmp_path, mo
     assert pipeline("a prompt", num_inference_steps=3) == 3
 
 
+_PICTURE = Image.new("RGB", (64, 64))
+
+
+@pytest.mark.parametrize(
+    "job, pictures, stage",
+    [
+        ("4", {}, (1, 64, 112)),  # the fast setting's text job: its first forward at 2/3 of 96x168
+        ("4", {"image": _PICTURE}, None),
+        ("4", {"image": _PICTURE, "last_image": _PICTURE}, None),
+        ("4", {"references": [pm.MiniMaxH3Reference(image=_PICTURE)]}, None),
+        ("6", {}, None),
+    ],
+)
+def test_only_a_text_job_of_4_forwards_takes_a_lowres_first_stage(tmp_path, monkeypatch, job, pictures, stage):
+    pipeline = _built_base_pipeline()
+    MiniMaxH3FlashPipeline.adopt(pipeline, flash_path=_toy_flash_folder(tmp_path))
+    pipeline.transformer_config = FL2VA_CONFIG
+    monkeypatch.setenv(FLASH_STEPS_JOB_ENV, job)
+
+    def first_stage(self, prompt, *, num_inference_steps, **kwargs):
+        """The base call, cut down to the low-res first stage it asks for a 10 s 1344x768 job."""
+        return self._lowres_stage(num_inference_steps - 1, 61, 96, 168)
+
+    monkeypatch.setattr(MiniMaxH3Pipeline, "__call__", first_stage)
+    # Without the keys, and under the 0 a server sends to turn the stage off, no job has one.
+    monkeypatch.delenv(pm.LOWRES_STEPS_ENV, raising=False)
+    monkeypatch.delenv(policy.LOWRES_SCALE_ENV, raising=False)
+    assert pipeline("a prompt", **pictures) is None
+    monkeypatch.setenv(pm.LOWRES_STEPS_ENV, "0")
+    assert pipeline("a prompt", **pictures) is None
+    # The keys reach a job through the environment, whether its request or its worker set them.
+    monkeypatch.setenv(pm.LOWRES_STEPS_ENV, "1")
+    monkeypatch.setenv(policy.LOWRES_SCALE_ENV, "2/3")
+    assert pipeline("a prompt", **pictures) == stage
+
+
 def _one_block_transformer(monkeypatch, floor_rows, balanced_rows=()):
     """Built with no device: two patched names upload at construction, and the SDPA config's arguments differ between
     builds."""
