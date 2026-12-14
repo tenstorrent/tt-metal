@@ -57,6 +57,7 @@ from ....pipelines.minimax_h3.policy import (
     PROMPT_KEYFRAMES_ENV,
     REFINE_COLOR_ENV,
     REFINE_DENOISE_ENV,
+    REFINE_SOUND_ENV,
     REFINE_STEPS_ENV,
     SAMPLER_ENV,
     SolSchedule,
@@ -411,6 +412,7 @@ def _frame_request(
         LOWRES_UPSCALE_ENV,
         REFINE_STEPS_ENV,
         REFINE_COLOR_ENV,
+        REFINE_SOUND_ENV,
         SAMPLER_ENV,
         FIRST_LATENT_HOLD_ENV,
     ):
@@ -727,8 +729,15 @@ def test_a_voice_request_with_a_free_picture_or_no_stage_asked_runs_one_pass_as_
     assert sum("its reference rows have no low-res form; one pass at full size" in line for line in lines) == said
 
 
-@pytest.mark.parametrize(("env", "lowres"), [(_asks(2, 2), True), ({REFINE_STEPS_ENV: "2"}, False)])
-def test_a_voice_request_decodes_its_refine_passs_sound_only_after_a_lowres_first_pass(monkeypatch, env, lowres):
+@pytest.mark.parametrize(
+    ("env", "forwards", "own"),
+    [
+        (_asks(2, 2), [2, 0, 2], True),
+        (_asks(2, 2) | {REFINE_SOUND_ENV: "off"}, [2, 0, 2], False),  # the job's off key: the low-res stage's sound
+        ({REFINE_STEPS_ENV: "2"}, [2, 2], False),
+    ],
+)
+def test_a_voice_request_decodes_its_refine_passs_sound_only_after_a_lowres_first_pass(monkeypatch, env, forwards, own):
     """A voice request that asks for the refine pass alone ran all its forwards at full size before it: the sound
     stays that first pass's, as it does for a request with no voice."""
     monkeypatch.setattr(ttnn, "deallocate", lambda tensor: None)  # the prompt is a stand-in
@@ -742,8 +751,41 @@ def test_a_voice_request_decodes_its_refine_passs_sound_only_after_a_lowres_firs
     monkeypatch.setattr(MiniMaxH3Pipeline, "_denoise_refine", denoise_refine)
     _encoded, stages, _draws = _voice_request(monkeypatch, env, ("first",))
 
-    assert [kwargs["forwards"] for _layout, _video, kwargs in stages] == ([2, 0, 2] if lowres else [2, 2])
-    assert kept == [not lowres]
+    assert [kwargs["forwards"] for _layout, _video, kwargs in stages] == forwards
+    assert kept == [not own]
+
+
+def test_a_request_with_a_bad_refine_sound_key_is_refused_before_any_device_work(monkeypatch, expect_error):
+    with expect_error(ValueError, "MINIMAX_H3_REFINE_SOUND is 'on' or 'off', got '0'"):
+        _voice_request(monkeypatch, {REFINE_SOUND_ENV: "0"}, ("first",))
+
+
+@pytest.mark.parametrize(
+    ("env", "voice"),
+    [
+        ({}, True),  # a voice and no split keys
+        (_asks(2, 2), False),  # the split keys and no voice
+        (_asks(2, 2) | {REFINE_SOUND_ENV: "off"}, False),
+    ],
+)
+def test_a_reference_request_with_no_split_keys_or_no_voice_runs_its_one_pass(monkeypatch, env, voice):
+    """The split recipe is a path a voice job asks for by its keys. Without them, or without a voice, a reference
+    request runs one pass at full size on the rows of the same request under no keys at all, and no refine pass."""
+    refined = []
+    monkeypatch.setattr(MiniMaxH3Pipeline, "_denoise_refine", lambda *args, **job: refined.append(job))
+
+    def request(env):
+        references = [MiniMaxH3Reference(image=Image.new("RGB", (1344, 768), (90, 60, 30)), anchor="first")]
+        references += [MiniMaxH3Reference(audio=VOICE)] * voice
+        return _frame_request(monkeypatch, env, forwards=2, references=references)
+
+    encoded, ((layout, video, kwargs),), draws = request(env)
+    plain_encoded, ((plain_layout, plain_video, plain_kwargs),), plain_draws = request({})
+
+    assert encoded == plain_encoded == [[(1344, 768)]] and draws == plain_draws and not refined
+    assert kwargs["forwards"] == 2 and "first_stage" not in kwargs and not kwargs["after_lowres"]
+    assert layout.sequence_length == plain_layout.sequence_length
+    assert torch.equal(video, plain_video) and torch.equal(kwargs["audio"], plain_kwargs["audio"])
 
 
 def test_the_refine_noise_is_drawn_on_the_host_while_the_first_pass_runs(monkeypatch):
@@ -1034,7 +1076,7 @@ def test_the_refine_pass_of_a_request_with_a_reference_soundtrack_returns_its_ow
     """The first pass of such a request is a few small forwards; the refine pass's forwards step the sound at full
     size beside the clean reference rows, and that is the sound the request decodes."""
     reference = 4
-    audio, sound, start = _refine_a_soundtrack_request(monkeypatch, reference, lowres_first_pass=True)
+    audio, sound, start = _refine_a_soundtrack_request(monkeypatch, reference, own_sound=True)
 
     assert sound is not audio
     # The target rows went back to the audio grid's first sigma under the pass's noise, and the stand-in model's
