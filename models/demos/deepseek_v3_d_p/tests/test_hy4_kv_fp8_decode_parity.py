@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Device, 8x4 Galaxy: the rows decode's own KV append writes with ``append="nearest"`` are byte-identical to the
 prefill pack of the same BF16 rows with ``per_token_cast_to_fp8(round_to_nearest=True)`` (the pack
-``Hy4Adapter``'s KVPE cache uses by default).
+``Hy4Adapter``'s KVPE cache uses with ``HY4_KV_FP8_ROUNDING=nearest``).
 
 It reuses decode's append test as it stands (``models/experimental/hy4_preview/fused/layer_attn/tests/test_append.py``,
 rungs "solo", chip (0, 0) alone, and "galaxy", all 32 chips): ``AppendCase(mode="nearest")`` builds P1 with

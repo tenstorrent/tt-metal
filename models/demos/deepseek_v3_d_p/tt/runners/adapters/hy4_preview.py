@@ -25,9 +25,11 @@ from its explicit ``indexer_types`` by ``full_indexer_rank``. What it changes:
     half compares directly (``kv_pe_interleave = False``).
   * KV stripe: the caches are allocated as GLM-5.3's, but on a 32-chip mesh the prefill chunk must write
     128-token blocks (chunk 4096), the layout decode reads (``tt/hy4/kv_cache.py``, #65886).
-  * KV rounding: the scaled-FP8 KVPE latent is rounded to nearest (ties away from zero), not truncated, which is
-    what decode's own append writes with ``append="nearest"``; ``HY4_KV_FP8_ROUNDING=truncate`` restores GLM-5.3's
-    truncation (``kvpe_fp8_rounding``).
+  * KV rounding: the scaled-FP8 KVPE latent is truncated by default, as GLM-5.3's (what every serving result so far
+    was taken with: decode appends truncating and folds latent_scale 1.0430 into its weights). ``HY4_KV_FP8_ROUNDING
+    =nearest`` opts in to round-to-nearest (ties away from zero), what decode's own append writes with
+    ``append="nearest"``; the serving decode model then appends that way, with no scalar (``kvpe_fp8_rounding``;
+    fused/model/prefill_decode_model.py append_form). The same for tencent/Hy4.
 """
 
 from __future__ import annotations
@@ -55,7 +57,8 @@ from models.demos.deepseek_v3_d_p.utils.fast_cache_checker import mesh_cache_key
 # and for checks that do not depend on them; KV PCC past the first layer will not match HF hy_v4.
 ALLOW_PENDING_DELTAS_ENV = "PREFILL_HY4_ALLOW_PENDING_DELTAS"
 
-# Rounding of the scaled-FP8 KVPE latent: "nearest" (default) or "truncate" (GLM-5.3's). The 78-layer CPU study at
+# Rounding of the scaled-FP8 KVPE latent: "truncate" (default, GLM-5.3's) or "nearest" (opt-in, until a 78-layer
+# serving run with decode measures it). The 78-layer CPU study at
 # 4K (last-token logits PCC vs BF16 KV): truncating 0.99858, round-to-nearest 0.99960, BFP8 0.99951.
 KV_FP8_ROUNDING_ENV = "HY4_KV_FP8_ROUNDING"
 
@@ -189,11 +192,11 @@ class Hy4Adapter(GLM53Adapter):
 
     @property
     def kvpe_fp8_rounding(self):
-        """Round-to-nearest for the scaled-FP8 KVPE latent (decode's ``append="nearest"`` rows, bit for bit), unless
-        ``HY4_KV_FP8_ROUNDING`` says ``truncate``."""
+        """Truncation for the scaled-FP8 KVPE latent (GLM-5.3's, what serving runs today), unless
+        ``HY4_KV_FP8_ROUNDING=nearest`` asks for round-to-nearest (decode's ``append="nearest"`` rows, bit for bit)."""
         from models.demos.deepseek_v3_d_p.utils.kv_cache_utils import MlaKvFp8Rounding
 
-        value = os.environ.get(KV_FP8_ROUNDING_ENV, MlaKvFp8Rounding.NEAREST.value).strip().lower()
+        value = os.environ.get(KV_FP8_ROUNDING_ENV, "").strip().lower() or MlaKvFp8Rounding.TRUNCATE.value
         try:
             return MlaKvFp8Rounding(value)
         except ValueError:

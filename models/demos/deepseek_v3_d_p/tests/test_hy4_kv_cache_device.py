@@ -230,7 +230,7 @@ def test_hy4_kv_stripe_golden_round_trip(mesh_device, device_params, stripe_id, 
         tp_axis=stripe.tp_axis,
         bank_aligned=True,
     )
-    # The pair GLM53Adapter.allocate_kv_cache allocates for Hy4, at test size (Hy4Adapter: "nearest" by default).
+    # The pair GLM53Adapter.allocate_kv_cache allocates for Hy4, at test size (Hy4Adapter: "truncate" by default, "nearest" opt-in).
     kvpe_cache = init_mla_kv_cache(
         cache_format=MlaKvCacheFormat.SCALED_FP8,
         hf_config=hf,

@@ -10,7 +10,7 @@
   source as decode's append kernel (``HY4A_FP8_NEAREST``), and decode's host emulation (``host_fp8_rows.e4m3``)
   agrees with our truncation everywhere and with our nearest everywhere except exact ties, where it rounds to even.
 * The cache carries its rounding: ``MlaKvCache.fp8_rounding`` reaches the op, survives ``dataclasses.replace`` and
-  shows in the hand-off descriptor; GLM-5.3 truncates, Hy4 rounds to nearest unless ``HY4_KV_FP8_ROUNDING`` says not.
+  shows in the hand-off descriptor; GLM-5.3 truncates, Hy4 truncates unless ``HY4_KV_FP8_ROUNDING=nearest``.
 """
 
 from __future__ import annotations
@@ -248,7 +248,9 @@ def test_adapter_defaults(monkeypatch, expect_error):
 
     monkeypatch.delenv(KV_FP8_ROUNDING_ENV, raising=False)
     assert GLM53Adapter().kvpe_fp8_rounding is TRUNCATE
-    assert Hy4Adapter().kvpe_fp8_rounding is NEAREST
+    assert Hy4Adapter().kvpe_fp8_rounding is TRUNCATE  # nearest is opt-in (serving's default unchanged)
+    monkeypatch.setenv(KV_FP8_ROUNDING_ENV, "")
+    assert Hy4Adapter().kvpe_fp8_rounding is TRUNCATE
     monkeypatch.setenv(KV_FP8_ROUNDING_ENV, "truncate")
     assert Hy4Adapter().kvpe_fp8_rounding is TRUNCATE
     monkeypatch.setenv(KV_FP8_ROUNDING_ENV, "Nearest")

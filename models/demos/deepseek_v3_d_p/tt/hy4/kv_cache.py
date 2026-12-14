@@ -31,9 +31,9 @@ On-device formats (unchanged from GLM-5.3, measured by ``test_hy4_kv_cache_devic
 
   * KVPE: ``MlaKvCacheFormat.SCALED_FP8``, ROW_MAJOR ``fp8_e4m3`` storage, one 656-byte packed row per token
     ``[512 FP8 latent | 4 FP32 scales, one per 128 latent values | 64 BF16 rope (interleaved pairs)]``, each row
-    padded to 704 bytes of DRAM (64-byte page alignment). The FP8 latent is rounded to nearest, ties away from
-    zero (``Hy4Adapter.kvpe_fp8_rounding``; ``HY4_KV_FP8_ROUNDING=truncate`` gives GLM-5.3's truncation): the rows
-    decode's own append writes with ``append="nearest"``. A row does not record its rounding, so the cache object
+    padded to 704 bytes of DRAM (64-byte page alignment). The FP8 latent is truncated by default, as GLM-5.3's;
+    ``HY4_KV_FP8_ROUNDING=nearest`` rounds it to nearest, ties away from zero (``Hy4Adapter.kvpe_fp8_rounding``): the
+    rows decode's own append writes with ``append="nearest"``. A row does not record its rounding, so the cache object
     does (``MlaKvCache.fp8_rounding``) and a hand-off record carries it (``KvStripe.descriptor(kvpe=...)``).
   * index keys: ``bfloat8_b`` TILE, 128 wide (``[rope 64 interleaved | nope 64]``, Hadamard-rotated), 136 bytes
     per token, one slot per full-indexer layer.
