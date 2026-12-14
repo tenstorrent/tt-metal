@@ -76,3 +76,48 @@
 
 Next: read t1842-j1 (`jobs/t1842-j1.res`, `out/tree-721c4cfd08d2/{c,cs,a}/results.jsonl` against
 `out/tree-4065f4f71152`), move the serve line on equality, then send `c4 c4o a4`, `cs4 cs4o as4`, `cp cpf ap`.
+
+## State at 21:50 PST 12-13 (run 7193, after the 6th compaction)
+
+Done:
+- Tip check PASSED: job t1842-j1 on yyz2-d30u08 (broker job 005, rc 0, 408 s, tree 721c4cfd08d2 over
+  build-a29b7b89691c, the build 1809's check ran over): twin, voice, sheet at 6 forwards, seeds 42-44: all 9 clips
+  byte-equal to 1809's clips, sound equal (cos 1.0). Its seconds were taken under the 1200 MHz clock cap: not counted
+  (twin 14.71 / 14.67 / 14.63, voice 16.06 / 16.03 / 16.00, sheet 16.32 / 16.26 / 16.29; 1809: 14.64 / 16.01 / 16.28).
+- Serve line moved 21:41 PST: fd342a5f7f68 -> 721c4cfd08d2 (backup LTX-RT-SERVE.txt.bak-1213-t1842). `SERVE line:`
+  note sent; sulphur note b741dc2b190eb259.
+- d35u02 disk update (21:46 PST): /mnt/raid/smarton/fasth3-flashref does not exist there; noted.
+
+Running:
+- Chain `t1842-a` (runs/7193/chain1842.sh; log runs/7193/t1842-a.log, rc runs/7193/t1842-a.rc): j2 `c4 c4o a4`
+  (broker job 007), j3 `cs4 cs4o as4`, j4 `cp cpf ap`. Check: `ttp detach --check
+  /home/smarton/fasth3/tt-metal/tt-project/state/runs/7193/t1842-a.rc`; results in
+  /home/smarton/fasth3/data/flash-ref-overhead/jobs/t1842-j{2,3,4}.res (`rc secs load brokerjob`) and
+  out/tree-721c4cfd08d2/<arm>/results.jsonl (rows: kind "timed", seed, sha, wall_s, against.pair_<arm>, aiclk).
+  rc 7 of a job = stopped at an arm boundary: send the arms left under a new job name.
+  Seconds count only from rows whose aiclk highest value is 1350.
+
+Not committed (worktree): test tidy of follow-up 20784 in test_flash_minimax_h3.py (literal `rows` column in the
+floor parametrize; `_one_canvas_rows() == {9984}`); 27 floor tests pass. It goes into the piece (a) commit with the
+`reads_floor` comment line or narrowing (pipeline_minimax_h3_flash.py:355).
+
+Set-up split from j1 (seed 43; capped clock, for the split only): twin steady 2.160 s a forward, set-up 0.090 s;
+voice 2.374 / 0.183; sheet 2.406 / 0.190. Voice over twin 1.36 s = 6 x 0.214 + set-up 0.093 + encoder 0.018 +
+vae_encode 0.008. The log's `denoise breakdown: preamble 0.2s` puts the set-up in the preamble (prepare + static
+sources), not the first forward. Ceiling of piece (b): 0.09-0.10 s a clip.
+
+Piece (b) more findings: `prompt_refine_rows` keeps a traced request's prompt at its cap on purpose (61440 rows
+on ref2va, against t2va's smaller cap), so part of the 0.09 s may be the prompt refiner at the cap, which the
+design keeps so captured programs do not depend on prompt length. Condition rows: pipeline 5163-5179 pads the
+real rows (voice 2016, sheet about 4040) to the cap 149632 and uploads; transformer prepare_static_sources runs
+proj_in over the cap and to_layout + slice_write. Padded rows are never read (_assembly_indices). Option A
+(short condition shape, a second StateTensor bound before capture, `row` advancing by the cap, a warm step before
+capture) touches the core pipeline and transformer of every ref2va model for at most 0.09 s, with no profiler
+allowed to split it. No code yet.
+
+Next steps:
+1. Read j2-j4 rows; piece (a) commit (test tidy + reads_floor comment or narrowing; a ref2va 77824 floor line only
+   if cpf's rows pass); `ttp checks --target origin/ltx-rt`; land branch; ponytail lane; `ttp push --detach`;
+   `landed:` note; serve line; sulphur note.
+2. ROWS-floor.md rows + `ROWS flash ref pieces:` note.
+3. Piece (b): decide build or hand on (design above).
