@@ -374,3 +374,22 @@ Next:
     3348a3 (g2: no audio traces), 733913 (g3: 9 audio traces captured at start), fa41e9 (g4: g3 + serving's device
     params); male0 42 likewise cb3e59 / b35bb3 / 48350f. First differing stage: not in my records (only clip hashes).
 - Next: read g5 -> op and chip note; g6 (serving8k); ROWS notes; o932 progress; result.json before 09:40 PST.
+
+## State at 08:40 PST 12-14 (run 7408): g5 hung without chip state, kit fixed and proven (v1), g6 running
+
+- g5 (broker job 231, rc 6, 316 s): 2nd hang of 2 with split on + serving's device params (`T1891_MESH=serving`), again
+  at clip 3 (female0, seed 42 = the 3rd voice encode). Its triage failed in all stages: the live Inspector RPC cannot
+  deliver getPrograms (290 MB, capnp limit; the RPC client returns None), and the folder loader had the same limit.
+- Fix: box copy `t1891/triage/triage/inspector_data.py` reads with `traversal_limit_in_words=2**60`; wrapper
+  `triage1891.sh` uses only the serialized folder (`--inspector-rpc-port=1`). `scratch/t1891_getters.py` checks every
+  getter host-only (all OK on `out/g5/inspector`).
+- v1 (broker job 237, healthy device, `T1891_TRIAGE_AFTER=0`): whole kit rc 0 in 43 s (ops 12 s, stacks 11 s, sem 20 s).
+  Idle device shows only dispatch cores 16-2 (12,0) cq_prefetch, 16-3 (12,1) cq_dispatch, 16-11 (12,9).
+- g6 sent 08:34 PST (hanging job 3 of 5; = g5 with the fixed kit). At the hang read `out/g6/triage.log`,
+  `triage-ops.txt` (op per chip), `triage-stacks.txt` (non-DONE worker cores), `triage-sem.txt`.
+- Coordinator update 08:35 PST: after the op and chip note, ONE broker job (at most 600 s, tree params, no hang) that
+  saves hashes of voice latents, start state and final latents under two worker set-ups (LOAD=dit against
+  LOAD=dit,traces); note line `ROWS clip set-up dependence:` (plain and to sulphur). The close-order crash on
+  yyz2-d35u02 broker job 078 is not a hang of this kind.
+- Next after g6: op and chip note (plain + `ttp note --to sulphur`), `ttp obligation progress o932`, payload split job
+  (`T1891_MESH=serving8k`, tag g7), the set-up dependence job, result.json before about 09:40 PST.
