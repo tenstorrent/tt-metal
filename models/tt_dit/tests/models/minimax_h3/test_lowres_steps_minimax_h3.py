@@ -727,6 +727,25 @@ def test_a_voice_request_with_a_free_picture_or_no_stage_asked_runs_one_pass_as_
     assert sum("its reference rows have no low-res form; one pass at full size" in line for line in lines) == said
 
 
+@pytest.mark.parametrize(("env", "lowres"), [(_asks(2, 2), True), ({REFINE_STEPS_ENV: "2"}, False)])
+def test_a_voice_request_decodes_its_refine_passs_sound_only_after_a_lowres_first_pass(monkeypatch, env, lowres):
+    """A voice request that asks for the refine pass alone ran all its forwards at full size before it: the sound
+    stays that first pass's, as it does for a request with no voice."""
+    monkeypatch.setattr(ttnn, "deallocate", lambda tensor: None)  # the prompt is a stand-in
+    kept, refine_pass = [], MiniMaxH3Pipeline._denoise_refine
+
+    def denoise_refine(self, transformer, layout, prompt, video, audio, *args, **job):
+        _video, sound = refine_pass(self, transformer, layout, prompt, video, audio, *args, **job)
+        kept.append(sound is audio)
+        return _video, sound
+
+    monkeypatch.setattr(MiniMaxH3Pipeline, "_denoise_refine", denoise_refine)
+    _encoded, stages, _draws = _voice_request(monkeypatch, env, ("first",))
+
+    assert [kwargs["forwards"] for _layout, _video, kwargs in stages] == ([2, 0, 2] if lowres else [2, 2])
+    assert kept == [not lowres]
+
+
 def test_the_refine_noise_is_drawn_on_the_host_while_the_first_pass_runs(monkeypatch):
     """The refine pass's noise hangs on the seed alone. Its draw does not wait for the passes before it: a host
     thread makes it while they hold the mesh, and the pass gets the rows the draw at the seed plus 1000 gives."""
@@ -993,26 +1012,43 @@ def test_the_refine_pass_renoises_the_target_rows_and_leaves_the_sound_alone(mon
     assert sound is audio and torch.equal(audio, torch.zeros_like(audio))
 
 
-def test_the_refine_pass_of_a_request_with_a_reference_soundtrack_returns_its_own_sound(monkeypatch):
-    """The first pass of such a request may be a few small forwards; the refine pass's forwards step the sound at
-    full size beside the clean reference rows, and that is the sound the request decodes."""
+def _refine_a_soundtrack_request(monkeypatch, reference, **job):
+    """The first pass's audio rows of a request with `reference` soundtrack rows ahead of the target rows, the
+    sound its refine pass of 2 returns, and the audio rows that pass starts its target rows from."""
     monkeypatch.setenv(REFINE_STEPS_ENV, "2")
     pipeline = _refine_pipeline([])
-    reference = 4  # the reference soundtrack's rows, ahead of the target rows
     layout = dataclasses.replace(_layout(), num_condition_audio_rows=reference)
     video = torch.ones((FRAMES * (HEIGHT // 2) * (WIDTH // 2), CHANNELS * 4))
     audio = torch.cat([torch.full((reference, 3), 5.0), torch.zeros((AUDIO_LATENTS * MINIMAX_H3_AUDIO_CHANNELS, 3))])
     first_pass = audio.clone()
     refine = pipeline._refine_schedulers()
     noise = pipeline._refine_noise(42, FRAMES, HEIGHT, WIDTH, AUDIO_LATENTS)
-    _video, sound = pipeline._denoise_refine("transformer", layout, "prompt", video, audio, *refine, 42, FRAMES, noise)
+    _video, sound = pipeline._denoise_refine(
+        "transformer", layout, "prompt", video, audio, *refine, 42, FRAMES, noise, **job
+    )
+    assert torch.equal(audio, first_pass)  # the pass steps a copy
+    return audio, sound, float(refine[1].sigmas[0]) * noise[1]
 
-    assert sound is not audio and torch.equal(audio, first_pass)
+
+def test_the_refine_pass_of_a_request_with_a_reference_soundtrack_returns_its_own_sound(monkeypatch):
+    """The first pass of such a request is a few small forwards; the refine pass's forwards step the sound at full
+    size beside the clean reference rows, and that is the sound the request decodes."""
+    reference = 4
+    audio, sound, start = _refine_a_soundtrack_request(monkeypatch, reference, lowres_first_pass=True)
+
+    assert sound is not audio
     # The target rows went back to the audio grid's first sigma under the pass's noise, and the stand-in model's
     # two steps added one each; the reference rows were not re-noised.
-    sigma = float(refine[1].sigmas[0])
-    assert torch.allclose(sound[reference:], sigma * noise[1] + 2.0)
+    assert torch.allclose(sound[reference:], start + 2.0)
     assert torch.equal(sound[:reference], torch.full((reference, 3), 7.0))
+
+
+def test_the_refine_pass_of_a_soundtrack_request_with_no_lowres_stage_keeps_the_first_passs_sound(monkeypatch):
+    """With no low-res stage the first pass is all the request's forwards at full size: its sound is not thrown
+    away for one that the refine pass re-noised and redid in its 2."""
+    audio, sound, _start = _refine_a_soundtrack_request(monkeypatch, 4)
+
+    assert sound is audio
 
 
 @pytest.mark.parametrize("anchors", [(), ("first", "last")])
