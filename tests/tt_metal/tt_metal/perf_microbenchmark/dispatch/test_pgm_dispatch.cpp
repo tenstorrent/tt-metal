@@ -124,6 +124,10 @@ std::tuple<uint32_t, uint32_t> get_core_count() {
         // Two columns harvested, plus a row and column used for dispatch cores.
         core_x = 10;
         core_y = 8;
+    } else if (arch_name == "quasar") {
+        // Emulator grids are small, so default to one core and let -x/-y widen it.
+        core_x = 0;
+        core_y = 0;
     } else {
         log_fatal(tt::LogTest, "Unexpected ARCH_NAME {}", arch_name);
         exit(0);
