@@ -116,3 +116,29 @@ Until this task's driver lands: tt-project/t1901/drive1901.py with `T1901_MESH=s
   yyz2-d30u08:/mnt/raid/smarton/fasth3-d30u08/t1906/, `python3 -I read1906.py out/<job>-proposed/results.jsonl
   out/<job>-serving/results.jsonl proposed`; notes `ROWS device set:`, `TIME device set:`; reply to 1ade5085a29d15d0 and
   to ltx-rt-mac (`--reply e507442db34a726d`); step 5 wording (section 5 + `T1901_MESH=proposed`); result.json.
+
+## 8. State at the waiting hand-off (10:45 PST 12-14, run 7455)
+
+- Reply 1 to the serving project is sent: note f9ad4227af5a9513 (text: reply1.txt), on its proposal 1ade5085a29d15d0.
+  It agrees with the one H3 set (ring, 8192 B, l1_small 65536, 640 MiB), gives the L1 cost and job fl2's Flash rows.
+- The fixed parts of the chat answer are in ANSWER-draft.md (tree row, serving's values, L1 cost, fl2 rows, the
+  `reconcile:`, `ab-check:` and `gap:` lines for Flash). Its TODO list names what the three jobs below fill in.
+- In flight, both detached from run 7455 (logs and .rc in tt-project/state/runs/7455/):
+  - `t1906-chain`: er2 (ErosMax stream, proposed then serving), then vo2 (LightX2V first + last + voice, split off).
+    At 10:42 PST it still waited before er2: a job of task 1891 was on the box.
+  - `t1906-chain2`: waits for t1906-chain.rc, then sends fl3 (Flash first + last, proposed then serving).
+- Next step, once `ttp detach --check tt-project/state/runs/7455/t1906-chain2.rc` passes:
+  1. `tail -n 30` of both chain logs: the RC and `clean:` lines of er2, vo2, fl3.
+  2. for j in er2 vo2 fl3, s in proposed serving: `timeout 60 scp -o BatchMode=yes
+     yyz2-d30u08:/mnt/raid/smarton/fasth3-d30u08/t1906/out/$j-$s/*.jsonl tt-project/t1906/out/$j-$s/`
+  3. in tt-project/t1906: `python3 -I read1906.py out/$j-proposed/results.jsonl out/$j-serving/results.jsonl proposed`
+  4. notes `ROWS device set:` and `TIME device set:`; reply 2 by `ttp note --reply 1ade5085a29d15d0` (the before and
+     after rows: serving's set of today against the proposed set, digests, clean flags with both loads, trace use);
+     the same rows to ltx-rt-mac by `ttp note --reply e507442db34a726d`.
+  5. step 5 wording (below), result.json `message` from ANSWER-draft.md, `ttp obligation receipt o938`.
+- Step 5, for other specs to cite: serving's set is `T1901_MESH=serving` on tt-project/t1906/drive1906.py (or
+  t1901/drive1901.py): `pytest.param((4, 8), {**ring_params, "trace_region_size": 640 << 20, "l1_small_size": 32768},
+  id="4x8_serving")`; the proposed set is `T1901_MESH=proposed` (the tree's 4x8 row plus a 640 MiB trace region, the
+  same values as the tree's `4x8_audio_trace` row). `box/r1906.sh <job> <plan> <fl|ref> <flash|lightx2v|erosmax>
+  [proposed|tree]` runs the first set, then serving's, in one broker job; t1901/box/r1901.sh takes `serving` as its
+  last argument.
