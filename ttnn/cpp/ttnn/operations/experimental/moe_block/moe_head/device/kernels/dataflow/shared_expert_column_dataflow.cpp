@@ -763,13 +763,10 @@ void process_row_block(const ColumnDataflowArgs& args, uint32_t block, uint32_t&
                 }
             }
         }
-        if (final_tiles_written < live_chunks * final_tiles &&
-            cb_pages_available_at_front(reduce_scatter_output_forward_cb, 1)) {
-            const uint32_t final_chunk = final_tiles_written / final_tiles,
-                           final_tile = final_tiles_written % final_tiles;
-            uint32_t y_tile;
+        auto output_tile = [&](uint32_t index) {
+            const uint32_t final_chunk = index / final_tiles, final_tile = index % final_tiles;
             if constexpr (reduce_scatter_final_rows) {
-                y_tile = args.final_row_first_y_tile(final_chunk, final_tile / final_width) + final_tile % final_width;
+                return args.final_row_first_y_tile(final_chunk, final_tile / final_width) + final_tile % final_width;
             } else if constexpr (shared_expert_reduce_scatter_passes > 0) {
                 // (the rows scatter's pass-major sub-block: pass p's final_rows x pass_width tiles after the earlier
                 // passes' - widths split_even(final_width, shared_expert_reduce_scatter_passes))
@@ -785,31 +782,45 @@ void process_row_block(const ColumnDataflowArgs& args, uint32_t block, uint32_t&
                     ++pass;
                 }
                 const uint32_t pass_width = base_pass_width + (pass < wider_passes ? 1 : 0);
-                y_tile = chunk_first_y_tile + (pass_tile / pass_width) * args.final_y_row_stride + pass_first_column +
-                         pass_tile % pass_width;
+                return chunk_first_y_tile + (pass_tile / pass_width) * args.final_y_row_stride + pass_first_column +
+                       pass_tile % pass_width;
             } else {
                 const uint32_t chunk_first_y_tile =
                     final_chunk == 0 ? args.final_first_y_tile : args.final_chunk_first_y_tile(final_chunk);
-                y_tile = chunk_first_y_tile + (final_tile / final_width) * args.final_y_row_stride +
-                         final_tile % final_width;
+                return chunk_first_y_tile + (final_tile / final_width) * args.final_y_row_stride +
+                       final_tile % final_width;
             }
-            cb_wait_front(reduce_scatter_output_forward_cb, 1);
-            // (posted, as the dispatch prep's: non-posted DRAM writes on NOC1 - their acks - while the column's W
-            // multicasts go down NOC1 wedge the chip's NOC1; landed by y's fence at the end. The bank's last y tile:
-            // its address and first word, for the fence)
-            const uint32_t y_source = get_read_ptr(reduce_scatter_output_forward_cb);
-            const uint64_t y_noc_address = y_accessor.get_noc_addr(y_tile);
-            noc_async_write<NOC_MAX_BURST_SIZE + 1, true, true>(
-                y_source, y_noc_address, moe_block_tiles::kBf16TileBytes);
-            const uint32_t y_bank = y_tile % NUM_DRAM_BANKS;
+        };
+        constexpr uint32_t output_cb = reduce_scatter_output_forward_cb;
+        if (final_tiles_written < live_chunks * final_tiles && cb_pages_available_at_front(output_cb, 1)) {
+            // Drain the contiguous pages already packed. Waiting for a full batch here can
+            // stall the arrival and weight traffic serviced by this same loop.
+            constexpr uint32_t tile_bytes = moe_block_tiles::kBf16TileBytes;
+            const auto& output = get_local_cb_interface(output_cb);
+            const uint32_t until_wrap = (output.fifo_limit - output.fifo_rd_ptr) / tile_bytes;
+            uint32_t pages = 1;
+            while (pages < until_wrap && cb_pages_available_at_front(output_cb, pages + 1)) {
+                ++pages;
+            }
+            cb_wait_front(output_cb, pages);
+            const uint32_t source = get_read_ptr(output_cb);
             invalidate_l1_cache();
-            *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(y_fence_words + y_bank * 16) =
-                *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(y_source);
-            y_fence_address[y_bank] = y_noc_address;
-            noc_async_posted_writes_flushed();  // (the page read out: free for the next final tiles - a barrier a
-                                                // tile serialized ~35 DRAM round trips behind the last final tile)
-            cb_pop_front(reduce_scatter_output_forward_cb, 1);
-            ++final_tiles_written;
+            for (uint32_t page = 0; page < pages; ++page) {
+                const uint32_t y_tile = output_tile(final_tiles_written + page);
+                // Non-posted DRAM acknowledgments can deadlock with weight multicasts on NoC1.
+                // Preserve the last address and first word per bank for the final write fence.
+                const uint32_t y_source = source + page * tile_bytes;
+                const uint64_t y_noc_address = y_accessor.get_noc_addr(y_tile);
+                noc_async_write<NOC_MAX_BURST_SIZE + 1, true, true>(y_source, y_noc_address, tile_bytes);
+                const uint32_t y_bank = y_tile % NUM_DRAM_BANKS;
+                *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(y_fence_words + y_bank * 16) =
+                    *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(y_source);
+                y_fence_address[y_bank] = y_noc_address;
+            }
+            // All sources must have left L1 before the packer can reuse this span.
+            noc_async_posted_writes_flushed();
+            cb_pop_front(output_cb, pages);
+            final_tiles_written += pages;
         }
         if (final_free_pushed < final_free_credits &&
             *final_free_counter >= (final_free_pushed + 1) * args.final_block_readers) {  // (the ports read chunk
