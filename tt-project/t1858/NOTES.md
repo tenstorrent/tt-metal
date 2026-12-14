@@ -28,3 +28,13 @@ State at 00:18 PST 12-14 (run 7257).
   Python trees over build-a29b7b89691c.
 - Next: reply series on a63c65cbf6b9ebc4 (3 parts, texts in /home/smarton/fasth3/private/flash-handover/notes/r1-r3.txt),
   replies to sulphur 17116117c96d6ad0 and 9bbefd54dd67a76b (s1.txt, s2.txt), obligation o922, result.json.
+
+
+## Replies sent (00:36 PST 12-14), run 7257
+- ltx-rt-mac, thread a63c65cbf6b9ebc4: reply 1 of 3 c9cd77e4c945682b (00:36 PST 12-14); reply 2 of 3 e421fe1f346448c6 (00:31 PST); reply 3 of 3 3cd6674848528500 (00:31 PST).
+- sulphur: e54b908f2676d88e to 17116117c96d6ad0 (00:32 PST); fa2d2aa0adf18682 to 9bbefd54dd67a76b (00:32 PST).
+- Texts as sent: /home/smarton/fasth3/private/flash-handover/notes/r1.txt r2.txt r3.txt s1.txt s2.txt (ttp's answers in the .out files, ids in sent.json).
+- Reply 1's first wording was refused by ttp note's guard (a local branch head on the same line as an ltx-rt commit); reworded, one sha kind per line.
+- GitHub: origin/fasth3-opt is at a commit of 10-06 (PST), local fasth3-opt is about 5010 commits ahead, so https://github.com/tenstorrent/tt-metal/blob/fasth3-opt/tt-project/t1858/FLASH-HANDOVER.md does not open until that branch is pushed. Not pushed by this task (no order). Reply 3 says so and asks ltx-rt-mac to say if it cannot read the file.
+- Obligation o922: progress and receipt written.
+- Left (follow-ups in result.json): add arriving results to the file (tasks 1792, 1843, 1841, 1859, 1851, 1856, 1846; the missing dumps and hashes on the first + last + voice route); get the file to ltx-rt-mac if the branch stays unpushed; a SHA256SUMS of build and kernel cache if sulphur asks.
