@@ -244,6 +244,7 @@ def test_a_built_pipeline_adopts_flash_and_release_puts_it_back(tmp_path, monkey
     pipeline = _built_base_pipeline()
     before = dict(vars(pipeline))
     assert pipeline._lowres_weights() is None and pipeline._select_bucket(77824, FIRST_LAST) == 82688
+    assert pipeline._reference_audio_pad_to_max_duration is True
     MiniMaxH3FlashPipeline.adopt(pipeline, flash_path=_toy_flash_folder(tmp_path))
 
     assert type(pipeline) is MiniMaxH3FlashPipeline
@@ -251,6 +252,7 @@ def test_a_built_pipeline_adopts_flash_and_release_puts_it_back(tmp_path, monkey
     assert pipeline._select_bucket(77824, FIRST_LAST) == 77824, "Flash's table-floor rung is served"
     # Its own name in the per-weights default tables: none of the plain model's rows apply to Flash.
     assert pipeline._lowres_weights() == pipeline._flash_digest != None  # noqa: E711
+    assert pipeline._reference_audio_pad_to_max_duration is False, "a reference voice is encoded at its own length"
 
     MiniMaxH3FlashPipeline.release(pipeline)
     assert type(pipeline) is MiniMaxH3Pipeline

@@ -203,6 +203,8 @@ from .policy import (
     validate_request,
 )
 from .references import (
+    MINIMAX_H3_AUDIO_HOP,
+    MINIMAX_H3_MAX_REFERENCE_AUDIO_LATENTS,
     encode_references,
     pad_waveform_to_max_duration,
     prepare_references,
@@ -1009,6 +1011,8 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
     # The `VAE_TILE_OVERLAP_32` jobs (latent frames, height, width) whose 32 px decode this pipeline has built.
     _overlap_32_built: frozenset[tuple[int, int, int]] = frozenset()
     transformer_file: Path | None = None
+    # Whether a reference soundtrack is encoded zero-padded to the fixed 604 hops (`encode_references`).
+    _reference_audio_pad_to_max_duration = True
     #: True: the ref2va audio encoder is a permanent row of the residency table (the vision tower's way): no module
     #: evicts it, so a new reference soundtrack pays no reload; its weights stay on device. None, with no word from
     #: the host: True beside a kept VAE (co-resident tasks, `vae_residency_mode` "keep") unless the denoise is traced
@@ -2658,6 +2662,8 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
             parallel_config=audio_parallel,
             ccl_manager=self.audio_ccl_manager if audio_parallel is not None else None,
             split_mode="weight",
+            # One device shape for every soundtrack length: the encoder's programs are compiled once.
+            pad_samples=MINIMAX_H3_MAX_REFERENCE_AUDIO_LATENTS * MINIMAX_H3_AUDIO_HOP,
         )
 
     def _audio_encoder_spec(self) -> dict:
@@ -3236,6 +3242,7 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
                 raw_pixels=True,
                 encode_clips=vae.encode_clips if has_visual else None,
                 kept=self._reference_rows,
+                audio_pad_to_max_duration=self._reference_audio_pad_to_max_duration,
             )
         self._log(f"ref2va: reference encode {time.perf_counter() - encode_start:.2f} s")
 

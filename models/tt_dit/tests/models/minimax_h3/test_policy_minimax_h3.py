@@ -16,6 +16,7 @@ from PIL import Image
 import ttnn
 
 from ....encoders.qwen3vl.model_qwen3vl import dynamic_length_warm_rows, prompt_warm_walk
+from ....models.audio_vae.minimax_h3 import encoder_minimax_h3_audio as audio_encoder
 from ....models.vae.minimax_h3.vae_minimax_h3 import (
     DEFAULT_TILE_OVERLAP,
     DEFAULT_TILE_SIZE,
@@ -490,6 +491,119 @@ def test_encode_references_keeps_the_most_recent_rows_up_to_its_bound():
     assert encoders.calls == []
     encoders.encode(_stand_in_references(1), kept=kept)
     assert encoders.calls == ["clip", "clip", "audio"]
+
+
+class _VoiceEncoder(torch.nn.Module):
+    """Two convs with a bias, as the audio encoder has many: rows near a waveform's end depend on what follows it.
+    With `pad_samples` it runs as the device encoder does, at that one length with the pad set to zero after each
+    conv, and returns the rows of the waveform's own length."""
+
+    def __init__(self, channels: int, pad_samples: int = 0):
+        super().__init__()
+        hop = references.MINIMAX_H3_AUDIO_HOP
+        torch.manual_seed(0)
+        self.convs = torch.nn.ModuleList(
+            [torch.nn.Conv1d(1, 2, 7, padding=3), torch.nn.Conv1d(2, channels, 2 * hop, stride=hop, padding=hop // 2)]
+        ).requires_grad_(False)
+        self.pad_samples, self.seen = pad_samples, []
+
+    def forward(self, waveform):
+        self.seen.append(waveform.shape[-1])
+        own = waveform.shape[-1]
+        x = torch.nn.functional.pad(waveform, (0, max(self.pad_samples - own, 0)))
+        for conv in self.convs:
+            x = conv(x)
+            own = own // conv.stride[0]
+            x[..., own:] = 0
+        return x[..., :own]
+
+
+def _encode_voice(waveform, encoder, **kwargs):
+    voice = rp.MiniMaxH3PreparedReference(kind="audio", has_audio=True, waveform=waveform)
+    channels = encoder.convs[-1].out_channels
+    _, rows = references.encode_references(
+        [voice],
+        encode_clip=None,
+        encode_video=None,
+        encode_audio=encoder,
+        latents_mean=[0.0],
+        latents_std=[1.0],
+        audio_latents_mean=[0.0] * channels,
+        audio_latents_std=[1.0] * channels,
+        audio_latent_channels=channels,
+        **kwargs,
+    )
+    return rows, voice.num_audio_latents
+
+
+_VOICE_HOPS = references.MINIMAX_H3_MAX_REFERENCE_AUDIO_LATENTS
+_VOICE_MAX = _VOICE_HOPS * references.MINIMAX_H3_AUDIO_HOP
+
+
+@pytest.mark.parametrize("samples", [204000, 203999, 204001, 165333, 1, 799, 800, 801, _VOICE_MAX])
+def test_encode_references_voice_rows_by_pad_policy(samples):
+    """By default the voice goes to the encoder padded to 604 hops, as it always has. With the pad off (Flash) its
+    rows are those of an encode at its own length, zero-padded to a whole hop as the audio VAE's own `encode` pads
+    it, and the device encoder's way (604 hops, the pad set to zero after each conv) gives those same rows."""
+    hop, channels = references.MINIMAX_H3_AUDIO_HOP, 4
+    waveform = torch.randn(2, samples, generator=torch.Generator().manual_seed(samples))
+    hops = -(-samples // hop)
+    plain = _VoiceEncoder(channels)
+
+    def expected(padded):  # every row of its own length, the whole left channel then the whole right one
+        return plain(padded[:, None])[..., :hops].transpose(1, 2).reshape(2 * hops, channels)
+
+    at_max = expected(torch.nn.functional.pad(waveform, (0, _VOICE_MAX - samples)))
+    at_own = expected(torch.nn.functional.pad(waveform, (0, hops * hop - samples)))
+
+    encoder = _VoiceEncoder(channels)
+    assert torch.equal(_encode_voice(waveform, encoder)[0], at_max)
+    rows, num_latents = _encode_voice(waveform, encoder, audio_pad_to_max_duration=False)
+    assert encoder.seen == [_VOICE_MAX, hops * hop] and num_latents == hops
+    assert torch.equal(rows, at_own)
+    assert (samples == _VOICE_MAX) == torch.equal(at_own[-1], at_max[-1]), "the pad to 604 hops changes the last row"
+
+    one_shape = _VoiceEncoder(channels, pad_samples=_VOICE_MAX)
+    rows, _ = _encode_voice(waveform, one_shape, audio_pad_to_max_duration=False)
+    torch.testing.assert_close(rows, at_own, rtol=0, atol=1e-4)
+
+
+@pytest.mark.parametrize("samples", [0, _VOICE_MAX + 1])
+def test_encode_references_refuses_an_empty_or_too_long_voice_at_its_own_length(samples, expect_error):
+    with expect_error(AssertionError, "1 to 483200 are encoded"):
+        _encode_voice(torch.zeros(2, samples), _VoiceEncoder(4), audio_pad_to_max_duration=False)
+
+
+@pytest.mark.parametrize("parallel_config", [None, SimpleNamespace(factor=1, mesh_axis=1)])
+def test_zero_tail_masks_an_encoder_that_is_not_t_sharded(parallel_config, monkeypatch):
+    """With the voice encoder's split across chips off, the pad rows are zeroed all the same."""
+
+    class Rows:
+        def __init__(self, rows):
+            self.rows, self.shape = rows, rows.shape
+
+        def get_dtype(self):
+            return "bf16"
+
+    monkeypatch.setattr(audio_encoder.ttnn, "from_torch", lambda mask, **kwargs: (mask, kwargs["mesh_mapper"]))
+    monkeypatch.setattr(audio_encoder.ttnn, "multiply", lambda x, mask: (x.rows * mask[0], mask[1]))
+    cache = {}
+    out, mapper = audio_encoder._zero_tail(
+        Rows(torch.ones(2, 6, 3)), 2, mesh_device=None, parallel_config=parallel_config, cache=cache
+    )
+    assert mapper is None and out[:, :4].eq(1).all() and out[:, 4:].eq(0).all()
+    assert list(cache) == [(6, 2, "bf16")]
+
+
+def test_encode_references_keeps_a_voice_once_per_pad_policy():
+    """A Flash pipeline adopts and releases a live base pipeline with its kept rows: neither reads the other's."""
+    waveform, encoder, kept = torch.randn(2, 2000), _VoiceEncoder(4), {}
+    base = _encode_voice(waveform, encoder, kept=kept)[0]
+    flash = _encode_voice(waveform, encoder, kept=kept, audio_pad_to_max_duration=False)[0]
+    assert encoder.seen == [_VOICE_MAX, 2400] and not torch.equal(base, flash)
+    assert torch.equal(_encode_voice(waveform, encoder, kept=kept)[0], base)
+    assert torch.equal(_encode_voice(waveform, encoder, kept=kept, audio_pad_to_max_duration=False)[0], flash)
+    assert len(encoder.seen) == 2, "the kept rows of each policy were read, not encoded again"
 
 
 @pytest.mark.parametrize("text,expected", [("16:9", (16, 9)), ("9:16", (9, 16)), ("1:1", (1, 1))])

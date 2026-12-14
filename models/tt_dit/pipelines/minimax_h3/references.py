@@ -213,12 +213,22 @@ def raw_reference_pixels(frames: np.ndarray, device: torch.device | str | None =
 def pad_waveform_to_max_duration(waveform: torch.Tensor) -> torch.Tensor:
     """Right-pad a waveform with zeros to the one fixed encode length, 604 hops.
 
-    The encoder is right-pad invariant, so trimming the pad latents afterwards recovers the unpadded answer.
+    The pad is not free: the encoder's convs read it as sound, not as their own padding at the waveform's end, so
+    the last rows kept after the trim differ from an encode at the waveform's own length (15 of 255 on a 6.375 s
+    voice). :func:`pad_waveform_to_hop` is the encode the audio VAE's own `encode` does.
     """
     samples = waveform.shape[-1]
     target = MINIMAX_H3_MAX_REFERENCE_AUDIO_LATENTS * MINIMAX_H3_AUDIO_HOP
     assert samples <= target, f"a reference soundtrack of {samples} samples exceeds the {target}-sample maximum"
     return torch.nn.functional.pad(waveform, (0, target - samples))
+
+
+def pad_waveform_to_hop(waveform: torch.Tensor) -> torch.Tensor:
+    """Right-pad a waveform with zeros to a whole hop, as the audio VAE's own `encode` does."""
+    samples = waveform.shape[-1]
+    target = MINIMAX_H3_MAX_REFERENCE_AUDIO_LATENTS * MINIMAX_H3_AUDIO_HOP
+    assert 0 < samples <= target, f"a reference soundtrack has {samples} samples: 1 to {target} are encoded"
+    return torch.nn.functional.pad(waveform, (0, -samples % MINIMAX_H3_AUDIO_HOP))
 
 
 # How many encoded pictures and soundtracks `encode_references` keeps for a caller: a request carries at most 12.
@@ -247,6 +257,7 @@ def encode_references(
     raw_pixels: bool = False,
     encode_clips: Callable[[list[torch.Tensor]], Sequence[torch.Tensor]] | None = None,
     kept: dict | None = None,
+    audio_pad_to_max_duration: bool = True,
 ) -> tuple[torch.Tensor | None, torch.Tensor | None]:
     """Encode the references into packed condition rows, resolving their geometry.
 
@@ -269,6 +280,9 @@ def encode_references(
             :func:`reference_media_key`, and one found there is not encoded again: the posterior draw
             has its own seed and the request's noise comes after this, so a reference's rows are the
             same in every request. A reference video's frames are always encoded.
+        audio_pad_to_max_duration: whether a soundtrack goes to ``encode_audio`` zero-padded to the fixed 604 hops
+            (:func:`pad_waveform_to_max_duration`) or at its own length (:func:`pad_waveform_to_hop`). The rows
+            kept are those of its own length either way; their last ones differ, and so does their ``kept`` key.
 
     A picture that repeats in the request is encoded once, and the pictures to encode go to the
     encoder together.
@@ -316,13 +330,13 @@ def encode_references(
             video_rows.append(rows)
 
         if reference.has_audio:
-            key = reference_media_key(reference.waveform)
+            key = ("audio", audio_pad_to_max_duration, reference_media_key(reference.waveform))
             if key not in kept:
                 waveform = reference.waveform.to(device) if device else reference.waveform
                 num_latents = math.ceil(waveform.shape[-1] / MINIMAX_H3_AUDIO_HOP)
-                waveform = pad_waveform_to_max_duration(waveform)
+                pad = pad_waveform_to_max_duration if audio_pad_to_max_duration else pad_waveform_to_hop
                 # The audio VAE is mono; the two stereo channels are two batch items.
-                latents = encode_audio(waveform[:, None]).float().cpu().transpose(1, 2)  # (2, T, C)
+                latents = encode_audio(pad(waveform)[:, None]).float().cpu().transpose(1, 2)  # (2, T, C)
                 normalized = (latents[:, :num_latents] - audio_mean) / audio_std
                 # Channel-major rows: the whole left channel, then the whole right one.
                 kept[key] = normalized.reshape(-1, audio_latent_channels), num_latents
