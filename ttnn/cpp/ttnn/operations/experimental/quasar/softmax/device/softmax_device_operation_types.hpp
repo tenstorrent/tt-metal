@@ -10,9 +10,10 @@
 
 namespace ttnn::prim::qsr {
 
-// Attributes of the Quasar softmax (last dimension only, so no dim is carried).
+// Attributes of the Quasar softmax, over the last dimension or (dim_h) over dim -2.
 struct SoftmaxParams {
     tt::tt_metal::MemoryConfig output_mem_config;
+    bool dim_h = false;
     DeviceComputeKernelConfig compute_kernel_config;
     bool numeric_stable = true;
     bool fast_and_approximate_mode = false;
