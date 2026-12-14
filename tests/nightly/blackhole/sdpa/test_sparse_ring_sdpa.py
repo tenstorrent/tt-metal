@@ -1227,8 +1227,7 @@ def test_production_vsa_15s(runtime, pooled):
     _check_vs_dense_floor(f"vsa 15s {_mode(pooled)}", r, _density(mask, geo, case.S, counts))
 
 
-# fp32 DEST (fp32_dest_acc_en, with the accurate exponential): fp32-grade sums, also over tens of thousands of keys.
-# Gated on PCC and on the RMS error relative to the reference's standard deviation, against the fp64 reference.
+# fp32 DEST bars against the fp64 reference: PCC, and RMS error relative to the reference's std.
 FP32_PCC_MIN = 0.99999
 FP32_REL_RMSE_MAX = 0.005
 
@@ -1272,8 +1271,7 @@ FP32_CASES = {  # id: (geometry, mask density, pooled route, passes, block_count
 
 @pytest.mark.parametrize("name", list(FP32_CASES))
 def test_fp32_dest(runtime, name):
-    """fp32 DEST over the op's features (pooled and kept-only routes, partial blocks, block counts, passes, one local
-    head) at the fp32 bars."""
+    """fp32 DEST across the op's features."""
     geom, density, pooled, passes, with_counts, heads_per_device = FP32_CASES[name]
     geo = GEOMETRIES[geom]
     case = Case(
@@ -1311,8 +1309,7 @@ LONG_GLOBAL_ROWS = 512  # global query rows, spread over the shards
 
 @pytest.mark.parametrize("fp32", [False, True], ids=["bf16_dest", "fp32_dest"])
 def test_long_keys(runtime, fp32):
-    """A few hundred query rows over ~38k keys at HiFi4 (kept-only, every block kept for those rows): a 16-bit DEST
-    with the fast exponential loses about 3 % RMS there; fp32 DEST meets the fp32 bars."""
+    """Global rows over ~38k keys at HiFi4: the 16-bit DEST loses about 3 % RMS, fp32 DEST meets the fp32 bars."""
     S = MESH_CONFIG.sp_size
     rows = -(-LONG_KEYS // (S * BLOCK)) * BLOCK
     geo = Geometry(rows, S * rows, 256)
@@ -1353,7 +1350,8 @@ INVALID = {  # id: (the one invalid argument, the TT_FATAL text it must raise)
     "q_blocks_per_pass_0": (dict(q_blocks_per_pass=0), "q_blocks_per_pass must be in"),
     "q_blocks_per_pass_33": (dict(q_blocks_per_pass=33), "q_blocks_per_pass must be in"),
     "batch_2": (dict(batch=2), "batch 1 only"),
-    "fp32_fast_exp": (dict(fp32_fast_exp=True), "with fp32_dest_acc_en uses the accurate exponential"),
+    "fp32_fast_exp": (dict(fp32=True, exp_approx_mode=True), "with fp32_dest_acc_en uses the accurate exponential"),
+    "fp32_head_dim_160": (dict(fp32=True, head_dim=160), "head_dim 160 must be a multiple of 2 tiles"),
 }
 
 
@@ -1364,11 +1362,11 @@ def test_invalid_args(runtime, expect_error, bad):
     spec = dict(spec)
     case = Case(runtime, ALIGNED["r512k512"])
     geo, S, H = case.geo, case.S, case.H
-    batch, kv_heads, n = spec.pop("batch", 1), spec.pop("kv_heads", H), S * geo.rows
-    q = case._upload(torch.zeros(batch, H, n, D), case.seq_dims, dtype=spec.pop("q_dtype", ttnn.bfloat16))
-    k, v = (case._upload(torch.zeros(batch, kv_heads, n, D), case.seq_dims) for _ in range(2))
+    batch, kv_heads, n, d = spec.pop("batch", 1), spec.pop("kv_heads", H), S * geo.rows, spec.pop("head_dim", D)
+    q = case._upload(torch.zeros(batch, H, n, d), case.seq_dims, dtype=spec.pop("q_dtype", ttnn.bfloat16))
+    k, v = (case._upload(torch.zeros(batch, kv_heads, n, d), case.seq_dims) for _ in range(2))
     bufs = {
-        f"persistent_output_buffer_{x}": case._upload(torch.zeros(batch, kv_heads, n, D), case.dims(None, 1))
+        f"persistent_output_buffer_{x}": case._upload(torch.zeros(batch, kv_heads, n, d), case.dims(None, 1))
         for x in "kv"
     }
     mask = torch.nn.functional.pad(make_mask(geo, S, H, density=KEEP_ALL), (0, spec.pop("mask_extra", 0)))
@@ -1378,20 +1376,21 @@ def test_invalid_args(runtime, expect_error, bad):
     pk = pv = None
     if pooled is not None:
         dtype = ttnn.bfloat16 if pooled == "k_only" else pooled
-        pk = case._upload(torch.zeros(1, H, S * geo.nb_pad(), D), case.dims(None, 1), dtype=dtype)
+        pk = case._upload(torch.zeros(1, H, S * geo.nb_pad(), d), case.dims(None, 1), dtype=dtype)
         pv = None if pooled == "k_only" else pk
     if "counts_rows" in spec:
         counts = torch.full((1, 1, spec.pop("counts_rows"), S * geo.nb_pad()), BLOCK, dtype=torch.int32)
         spec["block_counts"] = case._upload(
             counts, case.dims(None, None), dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT
         )
-    if spec.pop("fp32_fast_exp", False):
+    if spec.pop("fp32", False):
         spec["compute_kernel_config"] = compute_config(runtime, fp32=True)
+    if "exp_approx_mode" in spec:
         spec["program_config"] = ttnn.SDPAProgramConfig(
             compute_with_storage_grid_size=runtime.sdpa_compute_grid,
             q_chunk_size=BLOCK,
             k_chunk_size=geo.k_chunk,
-            exp_approx_mode=True,
+            exp_approx_mode=spec.pop("exp_approx_mode"),
         )
     with expect_error(RuntimeError, message):
         case.call(q, k, v, t_mask, pk, pv, **bufs, **spec)

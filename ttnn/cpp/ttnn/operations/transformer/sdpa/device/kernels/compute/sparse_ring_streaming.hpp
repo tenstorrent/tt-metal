@@ -266,9 +266,7 @@ static SR_WH_UNPACK_INLINE void res_s1_flush(ResidentStepState<kDst, kMaxMembers
     st.uu_tiles = 0;
 }
 
-// The step's exponential of the scores. With a 16-bit DEST: the fast approximate exp, with its headroom constant (see
-// the step's S5). With fp32 DEST (fp32_dest_acc_en): the accurate fp32 exp, so the probabilities are fp32 grade
-// before they are stored; the scale is applied as a bf16 multiplier.
+// S5's exp: the fast exp with its headroom constant on a 16-bit DEST, the accurate exp on an fp32 DEST.
 constexpr bool kResidentAccurateExp = DST_ACCUM_MODE;
 
 // S5 flush of the compact step: commit the open subtract batch, exp it in DEST on the pack thread (packer ReLU
@@ -512,8 +510,7 @@ static SR_WH_UNPACK_INLINE void sdpa_resident_piece_step_compact(
     constexpr uint32_t alpha_slots_per_acq = kDst / (2 * Sq_chunk_t);
     static_assert(alpha_slots_per_acq >= 1, "the alpha and the new max of one slot must fit DEST together");
     static_assert(Sq_chunk_t <= kDst, "salad_correct_fused needs one Q chunk column in DEST");
-    // The bf16 scale of the exps that take it as a multiplier (S3's alpha; S5's with the accurate exp): rounded to
-    // nearest with the accurate exp, truncated otherwise.
+    // bf16 scale multiplier of S3's alpha exp and of S5's accurate exp; rounded to nearest only with the accurate exp.
     constexpr uint16_t scale_bf16 =
         kResidentAccurateExp ? (scale_fp32 + 0x7FFFu + ((scale_fp32 >> 16) & 1u)) >> 16 : scale_fp32 >> 16;
 
@@ -677,10 +674,10 @@ static SR_WH_UNPACK_INLINE void sdpa_resident_piece_step_compact(
     // scratch. The step rescales (S3 alpha + S4) only when some initialized row's max grew by more than
     // kLazyThrRaw raw logit units; otherwise the stored max stays and S5 subtracts it, so the exp's input
     // (score - stored max) * scale is <= 16 ln 2, inside the shifted exp's range (see kExpOctaves). A rescale
-    // rounds every member's Float32 slots to bf16 (they pass through the 16-bit DEST; srcA's tf32 with an fp32
-    // DEST), so the threshold makes it
-    // rare: in practice only a row's first steps move its max that far. A slot's first step (uninitialized) only
-    // copies its new max into the slot. Either way S5 subtracts cb_max_in, after the S3 packs are drained.
+    // rounds every member's Float32 slots to bf16 (they pass through the 16-bit DEST; to tf32 with an fp32 DEST),
+    // so the threshold makes it rare: in practice only a row's first steps move its max that far. A slot's first
+    // step (uninitialized) only copies its new max into the slot. Either way S5 subtracts cb_max_in, after the S3
+    // packs are drained.
     constexpr float kScale = __builtin_bit_cast(float, scale_fp32);
     // The host rejects scales that are not finite and positive, so the threshold is positive: the unsigned compare
     // of bf16 bits below orders positive values. A scale so small that the quotient would overflow (below ~3e-38)
@@ -922,7 +919,7 @@ static SR_WH_UNPACK_INLINE void sdpa_resident_piece_step_compact(
     //      UNPACK takes it before that batch's first P@V, so few tokens are outstanding (capacity 15). The MOPs and
     //      the unpacker's srcA format are re-issued on every stage switch. ----
     if constexpr (kResidentAccurateExp) {
-        // The accurate exp has the range the scores need (at most 16 ln 2 above the stored max: 2^16).
+        // The accurate exp covers the scores' range (at most 16 ln 2 above the stored max).
         exp_packthread_tile_init<false, scale_fp32, InputClamping::None>();
     } else {
         exp_packthread_tile_init<true, scale_fp32, InputClamping::None>();

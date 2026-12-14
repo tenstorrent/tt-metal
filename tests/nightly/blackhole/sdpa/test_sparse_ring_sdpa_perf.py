@@ -392,8 +392,7 @@ def test_balance_perf(bench, results_file, rows, structure, pooled):
     time_mask(bench, results_file, rows, make, FAMILY_K_CHUNK, pooled, structure=f"balance_{structure}")
 
 
-# fp32 DEST (fp32_dest_acc_en) against the 16-bit default at the 5 s shape, on a density-0.2 kept-only mask and on
-# global rows (LONG_GLOBAL_ROWS query rows over every key, every other Q block only itself).
+# fp32 DEST against the 16-bit default, on a density-0.2 mask and on global rows.
 FP32_MODES = {
     "bf16-hifi2": (ttnn.MathFidelity.HiFi2, False),
     "fp32-hifi2": (ttnn.MathFidelity.HiFi2, True),
@@ -422,8 +421,7 @@ def test_fp32_perf(bench, results_file, structure, mode):
 
 
 def test_global_rows_dense_perf(bench, results_file):
-    """The global rows as a separate dense SDPA (fp32 DEST, HiFi4): each device's share of the rows against the
-    gathered K / V, as a model does without the fp32 mode."""
+    """The global rows as a separate dense SDPA (fp32 DEST, HiFi4) against the gathered K / V."""
     rows = 4736
     bench.baseline(rows)  # the dense ring op leaves the gathered K / V in the persistent buffers
     rt, case = bench.rt, bench.case
