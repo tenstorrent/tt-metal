@@ -224,7 +224,9 @@ def test_cache_passes_its_rounding_to_the_cast(monkeypatch, rounding):
     cache = _scaled_cache(rounding)
     assert cache.fp8_rounding is MlaKvFp8Rounding(rounding)
     cache.prepare_scaled_fp8_inputs("latent", "rope", keep_rope_tiled=True)
-    assert seen == {"round_scale_to_power_of_two": True, "round_to_nearest": rounding == "nearest"}
+    # truncate: the call a ttnn build from before round_to_nearest existed accepts (no new keyword)
+    want = {"round_scale_to_power_of_two": True, **({"round_to_nearest": True} if rounding == "nearest" else {})}
+    assert seen == want
     derived = dataclasses.replace(cache, storage=cache.storage)  # the compact / gathered views mla.py builds
     assert derived.fp8_rounding is cache.fp8_rounding
     assert cache.encoding == f"scaled_fp8/{rounding}"

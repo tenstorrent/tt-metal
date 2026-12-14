@@ -205,10 +205,11 @@ class MlaKvCache:
         self, latent: ttnn.Tensor, rope: ttnn.Tensor, *, keep_rope_tiled: bool = False
     ) -> tuple[ttnn.Tensor, ttnn.Tensor, ttnn.Tensor]:
         """Quantize latent directly and expose cache fields, optionally retaining tiled RoPE."""
+        # round_to_nearest is passed only when it is asked for: the truncating call is the one a ttnn build from before
+        # the option accepts, so this Python does not have to land together with the kernel change.
+        nearest = {"round_to_nearest": True} if self.fp8_rounding == MlaKvFp8Rounding.NEAREST else {}
         latent_fp8, scales = ttnn.experimental.deepseek_prefill.per_token_cast_to_fp8(
-            latent,
-            round_scale_to_power_of_two=True,
-            round_to_nearest=self.fp8_rounding == MlaKvFp8Rounding.NEAREST,
+            latent, round_scale_to_power_of_two=True, **nearest
         )
         rope_rm = rope if keep_rope_tiled else ttnn.to_layout(rope, ttnn.ROW_MAJOR_LAYOUT)
         return latent_fp8, scales, rope_rm
