@@ -60,12 +60,20 @@ HEAD_DEV = (
 # dense twin (6-step dense for the 6-step arms, 4-step dense for the 4-step arms), with the scene, regions, script and encode named
 OWN = {a: (TWIN if FW[a] == 6 else "f4-dense") for a in A}
 SPARSE = [a for a in A if "s" in FLAGS[a]]
+BAR, BAR_T2 = 1.2, 1.10  # line (2): RULE-1801.txt's bar; the bar of the T2 review
+JUDGED = (
+    "per seed on both scales: grey levels, and the ratio to the 6-step dense arm of the same seed (f6-dense; a 4-step sparse arm also to f4-dense). Judged against f6-dense of the same seed: a seed holds at or under 1.2x of it (RULE-1801.txt's bar for the measure's spread; the T2 review's bar is 1.10x, named per seed). Beside each: Console LightX2V's figure on its clip of the same scene and seed, same crf 23 encode and regions, with 'at or under Console: yes / no' (at or under Console alone is not a pass)"
+)  # fmt: skip
+T2_TEXT_OFF = (
+    "off for users since 17:07 PST 12-13: still-area flicker 1.4-2.2x stock on 5 of 6 of our clips, served check up on 3 of 3 "
+    "(message id 5530); first + last holds. Off on text for good by the owner's agent's call (message id 5541): f4-dense has the "
+    "same flicker class and is faster; T2 stays only as the 6-step first + last option"
+)
 FLK_HEAD = {
     "text": "still-area flicker: grey levels a frame, scene text cafe (st1, still camera), region the clip's own still area "
-    "(flicker1634c.py, on_own_mask), read on the crf 23 encode (enc1781a.py), per seed and as a ratio to the arm's own dense twin",
+    "(flicker1634c.py, on_own_mask), read on the crf 23 encode (enc1781a.py), " + JUDGED,
     "first+last": "still-area flicker: grey levels a frame, scene ex4 hedgehog (start + last pictures), regions first.py's two "
-    "windows, sign text / leaves (fine1781a.py), read on the crf 23 encode (enc1781a.py), per seed and as a ratio to the arm's "
-    "own dense twin",
+    "windows, sign text / leaves (fine1781a.py), read on the crf 23 encode (enc1781a.py), " + JUDGED,
 }
 F302 = "served check of T2 text on f302 read flicker up 1.5-1.9x; this arm's text flicker here: "
 DIMS = ["subject_consistency", "background_consistency", "imaging_quality", "motion_smoothness"]
@@ -658,6 +666,20 @@ def carry(n, kd):
     return f"line ({n}) {dict(LINES)[n]} on {kd}: {kw}: {w}"
 
 
+def ratio_fmt(r):
+    """Two decimals, three where two would hide which side of a bar the ratio is on."""
+    return f"{r:.3f}" if r not in (1.0, BAR_T2, BAR) and round(r, 2) in (1.0, BAR_T2, BAR) else f"{r:.2f}"
+
+
+def bar_word(r):
+    """A seed's flicker ratio to f6-dense against the two bars."""
+    if r <= 1.0:
+        return "at or under f6-dense"
+    if r <= BAR_T2:
+        return f"inside {BAR_T2:.2f}x"
+    return f"holds at {BAR:.1f}x, over {BAR_T2:.2f}x" if r <= BAR else f"over {BAR:.1f}x"
+
+
 def flk_word(a, kd):
     """Flicker per seed in grey levels, and as a ratio to the arm's own dense twin (and to f6-dense where that is another arm)."""
     out = []
@@ -673,12 +695,42 @@ def flk_word(a, kd):
             if ref == a or t is None:
                 continue
             tt = (t,) if kd == "text" else tuple(t)
-            rs.append(" / ".join(f"x {x / y:.2f}" for x, y in zip(vv, tt)) + f" of {ref}")
-        out.append(f"s{s} " + " / ".join(f"{x:.4f}" for x in vv) + (" (" + ", ".join(rs) + ")" if rs else ""))
+            w = " / ".join("x " + ratio_fmt(x / y) for x, y in zip(vv, tt)) + f" of {ref}"
+            if ref == TWIN:
+                w += ": " + " / ".join(bar_word(x / y) for x, y in zip(vv, tt))
+            rs.append(w)
+        c = CONSOLE[(kd, s)][0]
+        if c is None:
+            rs.append("no Console clip of this seed")
+        else:
+            cc = (c,) if kd == "text" else tuple(c)
+            rs.append(
+                "Console " + " / ".join(f"{y:.4f}" for y in cc)
+                + ", at or under Console: " + " / ".join("yes" if x <= y else "no" for x, y in zip(vv, cc))
+            )  # fmt: skip
+        out.append(f"s{s} " + " / ".join(f"{x:.4f}" for x in vv) + " (" + "; ".join(rs) + ")")
     return ", ".join(out)
 
 
 def fastest():
+    d, names = "f4-dense", dict(LINES)
+    secs = ", ".join(f"{sec_of(d, kd):.2f} s {kd}" if sec_of(d, kd) is not None else f"- {kd}" for kd in KINDS)
+    gap = f" ({gap_word(sec_of(d, 'text'))} on text)" if sec_of(d, "text") is not None else ""
+    miss = "; ".join(
+        f"{kd}: " + (", ".join(f"({n}) {names[n]} {w}" for n, (w, st) in arm_verdict(d, kd)[0].items() if st in ("MISSES", "pending")) or "none")
+        for kd in KINDS
+    )  # fmt: skip
+    return (
+        f"{d} (the card's 4-step grid, every forward dense) is Flash's fast setting by the owner's agent's call of 17:44 PST 12-13 "
+        f"(message id 5541), a per-job choice (MINIMAX_H3_FLASH_STEPS_JOB=4; 6 stays the default): {secs}{gap}. It does not hold "
+        f"every line of RULE-1801.txt; lines it misses or that are pending, in seeds held: {miss}. Its still-area flicker on both scales, "
+        f"text: {flk_word(d, 'text')}; first+last, sign text / leaves: {flk_word(d, 'first+last')}"
+        " | 4-step sparse arms (f4-s23, f4-s24): rows stay as measured, no more device time, reads or scores on them (message id 5541)"
+        " | by the lines alone: " + fastest_by_lines()
+    )
+
+
+def fastest_by_lines():
     v = {(a, kd): arm_verdict(a, kd) for a in A for kd in KINDS}
     sec = {(a, kd): sec_of(a, kd) for a in A for kd in KINDS}
 
@@ -1177,6 +1229,7 @@ def tails(st, v):
                 f"{a} {sw}, flicker {flk_word(a, kd)}, "
                 + " ".join(f"({n}) {w}" for n, (w, stt) in per.items() if stt != "-")
                 + f": {state}; the look: {look}"
+                + ("; " + T2_TEXT_OFF if (a, kd) == ("f6-t2", "text") else "")
             )
         cons = [
             (f"s{s} " + (f"{S['cons_secs'][(kd, s)][0]:.1f} s wall" if (kd, s) in S["cons_secs"] else "no seconds read") + ", flicker "
@@ -1320,15 +1373,15 @@ def selftest():
         for start in ("ROWS flash 4-step text: ", "ROWS flash 4-step first+last: ", "FASTEST flash 4-step holding the lines: ", "PATHS flash 4-step: "):  # fmt: skip
             assert sum(1 for ln in txt.splitlines() if ln.startswith(start)) >= 1, f"{scn}: no line '{start}'"
     last = {scn: [ln for ln in t.splitlines() if ln.startswith("FASTEST ")][-1] for scn, t in got.items()}
-    assert "holding the lines: pending" in last["empty"], last["empty"]
-    assert "holding the lines: pending" in last["records"], last["records"]
-    assert "holding the lines: f4-s23 " in last["full"], last["full"]
-    assert "holding the lines: none (" in last["none"] and "the 4-step grid itself" in last["none"], last["none"]
+    assert "by the lines alone: pending" in last["empty"], last["empty"]
+    assert "by the lines alone: pending" in last["records"], last["records"]
+    assert "by the lines alone: f4-s23 " in last["full"], last["full"]
+    assert "by the lines alone: none (" in last["none"] and "the 4-step grid itself" in last["none"], last["none"]
     assert "sparse forwards 2-3" in last["none"], last["none"]
     assert "CPU-NEED " + tok("f4-s23", "text", 43) in got["near"] and "CPU-NEED " + tok(TWIN, "text", 44) in got["near"]
-    assert "holding the lines: pending" in last["near"] or "not decided yet and faster" in last["near"], last["near"]
+    assert "by the lines alone: pending" in last["near"] or "not decided yet and faster" in last["near"], last["near"]
     assert "CPU-NEED " not in got["nearcpu"], "nearcpu: a CPU-NEED line is left"
-    assert "holding the lines: f4-s23 " in last["nearcpu"], last["nearcpu"]
+    assert "by the lines alone: f4-s23 " in last["nearcpu"], last["nearcpu"]
     rows_fl = [ln for ln in got["full"].splitlines() if ln.startswith("ROWS flash 4-step first+last: ")][-1]
     assert rows_fl.startswith("ROWS flash 4-step first+last: " + HEAD_LUMA), rows_fl
     assert "f4-s24" in got["full"] and "MISSES (over 1.2 x the twin)" in got["full"]

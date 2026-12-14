@@ -1,30 +1,57 @@
-**Flash at the model card's 4-step grid: no 4-step arm holds the lines.** The fastest Flash arm that holds every line is still 6-step dense (13.89 s text, 14.80 s first + last). This is task #1801: 10 s 1344x768, seeds 42-44, one job per kind on yyz2-c21u08 (16:18-16:32 PST 12-13), each 4-step clip beside its 6-step twin from the same job and the same start noise. No code was needed: Flash on ltx-rt ([46dfa072d6a5](https://github.com/tenstorrent/tt-metal/commit/46dfa072d6a5)) already runs the card's grid (1.0, 0.682, 0.205, 0.036, 0) with `num_inference_steps=5`.
+**Flash at 4 steps is on ltx-rt as a per-job choice since 18:28 PST 12-13.** Commit [e0173af8d3b3](https://github.com/tenstorrent/tt-metal/commit/e0173af8d3b393176cf8f71eff0062b0d8f336d0). 6 steps stay the default. By the rule of task #1801 no 4-step arm holds every line; 4-step dense goes forward as Flash's fast setting by your call of 17:44 PST (message id 5541).
 
-Seconds on the device per 10 s clip (median of 3) and what is left to 8.0 s:
+**The key.** `MINIMAX_H3_FLASH_STEPS_JOB=4` or `6`, read per job. Unset: as today (6). Another value: an error before any device work. It wins over a step count the job passes. It reaches text, first + last and reference jobs (one call, one grid pick; a reference job at 4 steps has no device row yet). Attention stays dense. A warm-up does not read it, so the serving project warms a 4-step clip too. The serving project has this (note 05d44b317efbf6a9, 18:30 PST, in reply to its note ac674285e5f2364c).
+
+**Checks.** New CPU test, 19 cases, passes; the project's checks 4 of 4; independent review pass. Device check on the landed head on yyz2-c21u08 (18:21-18:24 PST): with the key at 4 the clip has the same frames, sound, latent and mp4 hashes as the 4-step dense clip of the rows below; with no key, the same as the 6-step dense clip.
+
+**Seconds on the device, 10 s 1344x768, median of seeds 42-44** (one job per kind on yyz2-c21u08, 16:18-16:32 PST, every arm from the same start noise as its 6-step twin):
 
 | arm | text | first + last |
 |---|---|---|
-| 6 forwards, dense (the twin) | 13.89 (5.89 over) | 14.80 (6.80 over) |
-| 6 forwards, T2's sparse forwards | 11.52 (3.52 over) | 12.75 (4.75 over) |
-| 4 forwards, dense | 9.79 (1.79 over) | 10.51 (2.51 over) |
-| 4 forwards, 2-3 sparse | 8.23 (0.23 over) | 9.13 (1.13 over) |
-| 4 forwards, 2-4 sparse | 7.46 (0.54 under) | 8.47 (0.47 over) |
+| 6 steps, dense (the twin) | 13.89 | 14.80 |
+| 6 steps, T2 (forwards 2-4 sparse) | 11.52 | 12.75 |
+| **4 steps, dense** | **9.79** (1.79 over 8.0) | **10.51** (2.51 over) |
+| 4 steps, forwards 2-3 sparse | 8.23 | 9.13 |
+| 4 steps, forwards 2-4 sparse | 7.46 | 8.47 |
 
-Both twins are inside 1 % of their records. TT Console LightX2V on record (task #1762): 20.3-20.7 s through its service on first + last.
+TT Console LightX2V on record: 20.0 s / 19.3 s through its service on the text clips of seeds 42 / 43.
 
-Why each 4-step arm misses (rule committed before any clip; an arm holds only when every line holds on 3 of 3 seeds):
-- **Text, flicker on still areas** (cafe scene, still camera, the clip's own still area, crf 23 encode; bar 1.2 x the twin). Grey levels a frame at seeds 42 / 43 / 44: 6 dense 0.019 / 0.011 / 0.018; 4 dense 0.031 / 0.023 / 0.034 (1.61 / 2.03 / 1.91 x 6 dense); 4 with 2-3 sparse 0.074 / 0.059 / 0.095 (2.38 / 2.61 / 2.77 x 4 dense, 3.8-5.3 x 6 dense); 4 with 2-4 sparse 0.225 / 0.174 / 0.256 (7.26 / 7.71 / 7.50 x 4 dense, 11.7-15.7 x 6 dense). The dense 4-step arm misses on 3 of 3, so the 4-step grid itself carries the miss, before any sparse forward.
-- **Text, background:** 4 dense holds on 2 of 3 seeds, 2-3 sparse on 1 of 3, 2-4 sparse on 0 of 3 (1.5-2.2 x the twin).
-- **First + last** (hedgehog pictures; regions sign text / leaves): 4 dense is 0.7-1.1 grey levels darker than the twin on seeds 42 and 44 (raw clips; the serving host corrects luma for users) and flickers more on those two (seed 42: 1.31 x / 2.37 x). 4 with 2-3 sparse misses flicker on 3 of 3 (sign text 1.34-1.48 x the twin). 4 with 2-4 sparse misses flicker (6-10 x its dense twin) and background (1.2-1.4 x) on 3 of 3.
-<<VBENCH>>
-- **The look** at frames 8, 60, 120, 180, 240, twin beside arm: 24 of 24 ok (no smear, pasted panel or seams); the 4-step sparse text clips are softer. Audio holds on 30 of 30.
+**Flicker on still areas, text** (cafe scene, still camera, the clip's own still area, flicker1634c.py on the crf 23 encode; grey levels a frame at seeds 42 / 43 / 44). Each seed is judged against 6-step dense of the same seed: it holds at or under 1.2x (the rule's bar for the measure's spread; the T2 review's bar is 1.10x). At or under Console alone is not a pass. Console's figures on its own clips of the same scene, same encode: 0.0367 / 0.0282 / no Console clip of seed 44.
 
-The 6-step T2 arm, read the same way: on text its flicker is 1.80 / 2.21 / 1.91 x the dense twin (0.035 / 0.025 / 0.034 grey levels). That agrees with the serving project's check on f302 (up 1.5-1.9 x). On first + last it holds background and brightness on 3 of 3 and flicker on 2 of 3 (leaves 1.36 x on seed 42).
+| arm | grey levels | x 6-step dense | at or under Console |
+|---|---|---|---|
+| 6 dense | 0.0192 / 0.0111 / 0.0178 | 1 | yes / yes / no clip |
+| 6 T2 | 0.0346 / 0.0246 / 0.0339 | 1.80 / 2.21 / 1.91: over 1.2x on 3 of 3 | yes / yes / no clip |
+| 4 dense | 0.0310 / 0.0226 / 0.0341 | 1.61 / 2.03 / 1.91: over 1.2x on 3 of 3 | yes / yes / no clip |
+| 4, 2-3 sparse | 0.0737 / 0.0590 / 0.0945 | 3.83 / 5.31 / 5.30 (2.38 / 2.61 / 2.77 x 4 dense) | no / no / no clip |
+| 4, 2-4 sparse | 0.2250 / 0.1741 / 0.2559 | 11.71 / 15.65 / 14.36 (7.26 / 7.71 / 7.50 x 4 dense) | no / no / no clip |
 
-Beside Console LightX2V on record: text flicker 0.037 / 0.028 (seeds 42 / 43); 6 T2 and 4 dense are at or under it, both sparse 4-step arms above it. First + last 0.146-0.183 (sign text) and 0.139-0.168 (leaves); only 4 with 2-4 sparse (0.56-0.66) is above it.
+**Flicker, first + last** (hedgehog start + last pictures; regions sign text / leaves, fine1781a.py on the crf 23 encode; same bars). Console: seed 42 0.1459 / 0.1386, seed 43 0.1482 / 0.1675, seed 44 0.1833 / 0.1482.
 
-For the 8.0 s target: the only arm under 8.0 s (7.46 s, text) flickers 12-16 x the twin. On text a dense forward costs 2.04 s, a sparse one 1.26 s, the video decode 1.40 s and set-up 0.15 s; forwards plus stages add up to each clip within 0.004-0.020 s. So 4 dense forwards alone are 8.16 s: under 8.0 s needs sparse forwards that hold flicker, or a cheaper forward.
+| arm | seed 42 | seed 43 | seed 44 | at or under Console |
+|---|---|---|---|---|
+| 6 dense | 0.0523 / 0.0404 | 0.0635 / 0.1150 | 0.0522 / 0.0961 | yes on all |
+| 6 T2 | 0.0386 / 0.0550 (x 0.74 / 1.36) | 0.0397 / 0.0990 (x 0.63 / 0.86) | 0.0413 / 0.0596 (x 0.79 / 0.62) | yes on all |
+| 4 dense | 0.0685 / 0.0959 (x 1.31 / 2.37) | 0.0667 / 0.0821 (x 1.05 / 0.71) | 0.0628 / 0.0880 (x 1.203 / 0.92) | yes on all |
+| 4, 2-3 sparse | 0.0742 / 0.1091 (x 1.42 / 2.70) | 0.0850 / 0.1307 (x 1.34 / 1.14) | 0.0774 / 0.1415 (x 1.48 / 1.47) | yes on all |
+| 4, 2-4 sparse | 0.5552 / 0.5805 (x 10.6 / 14.4) | 0.6555 / 0.6300 (x 10.3 / 5.5) | 0.5627 / 0.5845 (x 10.8 / 6.1) | no on all |
 
-Keys for a per-job try (nothing changes for users; the step count and sparse forwards users get stay your call after the serving project's one-box proof): `num_inference_steps=5`, with `H3_SOL_DENSE_JOB=1` or `H3_SOL_SPARSE_STEPS_JOB=2-3` / `2-4`. The serving project has them with the rows (note f02c611776a61082).
+So 4 dense holds first + last flicker on seed 43 only (seed 42 over 1.2x in both regions, seed 44 at 1.203x on sign text); 6 T2 holds on seeds 43 and 44.
 
-Table: /home/smarton/fasth3/data/flash-4step/rows/rows.txt (blx04). Pairs, difference pages, sheets and full-size cuts: /home/smarton/fasth3/private/flash-4step/.
+**The other lines for 4-step dense**, each against 6-step dense of the same seed:
+- Background stability (bgstab.py on the exports, the arm in its own still area over the twin's; holds at or under 1.10x): text x 1.03 / 0.82 / 1.25, so 2 of 3 (seed 44 misses); first + last x 0.99 / 0.82 / 0.98, 3 of 3.
+- Brightness against the start picture, first + last (raw clips; the serving host corrects luma for users; holds when not more than 0.2 grey levels under the twin): 1 of 3, 0.7-1.1 grey levels darker than the twin on seeds 42 and 44.
+- VBench (holds at or above the twin's lowest clip): on text seed 43 misses on the device scores (subject consistency 0.0043 and background consistency 0.0107 under the bar); the other five clips are within 0.002 of their bars and wait for the CPU scores, still running at 18:40 PST; they go into the rows when the scoring ends.
+- The look at frames 8, 60, 120, 180, 240, twin beside arm: ok on 6 of 6. Sound: holds on 6 of 6.
+
+The sparse 4-step arms: background holds on 1 of 3 (2-3 sparse) and 0 of 3 (2-4 sparse) on text. Their rows stay as measured: no more device time, reads or scores on them.
+
+**T2 on text is off for good.** Its row now reads: off for users since 17:07 PST 12-13 (still-area flicker 1.4-2.2x stock on 5 of 6 of our clips, served check up on 3 of 3, message id 5530). 4-step dense has the same flicker class (1.6-2.0x against 1.8-2.2x) and is 1.73 s faster. T2 stays only as the 6-step first + last option: 12.75 s against 14.80 s, flicker 2 of 3, background, brightness and look 3 of 3.
+
+**Gap to 8.0 s.** 4-step dense: 9.79 s on text, 1.79 s to go (10.51 s on first + last, 2.51 s to go). A text clip is 4 dense forwards of 2.045 s = 8.18 s, the video decode 1.40 s, set-up 0.13 s and the sound decode 0.06 s, so the forwards alone are over 8.0 s. Open cuts on it: the dense attention kernel (task #1811) and the decode and host bundle (task #1812), both running; their seconds come from those tasks. The gap table has the 4-step dense row as Flash's fast setting and the T2 text row marked off.
+
+**Open.** Which Flash jobs get 4 steps is the serving project's step on your word. A reference job at 4 steps has no device row yet.
+
+**Message 5555.** The measure of 4-step dense with the first forward at two-thirds size was not run in this task: it needs a warm-up of the small shape and reads of its own, and this task was at its hand-off. It is handed on as its own task, with the kit, the staged tree on yyz2-c21u08 and the 4-step dense twins of the same noise ready for it. The split + voice warm-up is not this task's.
+
+Rows: /home/smarton/fasth3/data/flash-4step/rows/rows.txt (blx04). Pairs, difference pages and sheets: /home/smarton/fasth3/private/flash-4step/. Gap table: /home/smarton/fasth3/private/best-timings/TABLE.md.

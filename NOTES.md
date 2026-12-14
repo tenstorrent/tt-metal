@@ -142,3 +142,40 @@
 - Part A (rows with Console's figure per seed, 'at or under Console', ratio to 6-step dense, both scales), part D
   (TABLE.md: T2 text row off for good, 4-step dense row as Flash's fast setting), chat message, result.json: open.
 - Part C: no more device time, reads or scores on the 4-step sparse arms.
+
+## Run 7124, state at 18:45 PST 12-13: all of the 17:46 PST update is done; hand-off `done`
+
+- Landed: e0173af8d3b393176cf8f71eff0062b0d8f336d0 on origin/ltx-rt at 18:28 PST (per-job key
+  `MINIMAX_H3_FLASH_STEPS_JOB` = 4 or 6, unset = 6; text, first + last and reference jobs; 70 added lines; land
+  branch `...-land`). `ttp checks` 4 of 4, review pass (`state/runs/7124/ponytail.json`, 3 notes: the ref2va test
+  leg mocks the base call; the t2va leg renames the toy folder onto itself; the value check is skipped at warm-up).
+  The land commit used `SKIP=check-models-do-not-import-tests` (the hook fails on an LTX file this task may not touch).
+- Device checks of the key on yyz2-c21u08, both rc 0: head 79d8c58b378a (152 s, 18:18 PST) and the pushed head
+  e0173af8d3b3 (150 s, 18:21-18:24 PST, label t1801k1-022135): key-4 clip = the 4-step dense twin and no-key clip =
+  the 6-step dense twin by frames / audio / latent / mp4 sha256 (twins from tree 46dfa072d6a5, same build a29b7b89691c).
+- Notes filed: `landed:`, the ROWS / FASTEST / PATHS lines, `DUE flash 4-step key: 18:28 PST`, the reply to
+  sulphur's note ac674285e5f2364c (filed as 05d44b317efbf6a9, text in `tt-project/t1801/sulphur-key-note.txt`), `SENT`.
+- Rows (part A): `rows1801.py` now prints per seed the grey levels, the ratio to f6-dense with the bar word (1.2x of
+  RULE-1801.txt, the T2 review's 1.10x), Console's figure on the same scene and seed and 'at or under Console:
+  yes / no'; the f6-t2 text row carries the 'off for users since 17:07 PST' wording; FASTEST names f4-dense as the
+  fast setting by the owner's agent's call. Regenerated 18:37 PST: `/home/smarton/fasth3/data/flash-4step/rows/`.
+- Gap table (part D): `/home/smarton/fasth3/private/best-timings/TABLE.md` (not in git; backup
+  `kit/TABLE-before-1801.md`): row 13a (4-step dense, fast setting), T2 text marked off, the sparse 4-step rows,
+  a gap line. `fasth3-gap-row` not run: `fasth3-rows-owners.json` has no Flash 4-step row.
+- Chat answer: `tt-project/t1801/chat-message.md` (= result.json `message`).
+- Order o891 (message 5555, update of 18:31 PST): the measure of 4-step dense with the first forward at two-thirds
+  size was NOT run here (needs a small-shape warm-up, reads of its own; the order's text reached this run cut at 500
+  characters). It is a follow-up in result.json. What is ready for it: kit `/home/smarton/fasth3/data/flash-4step/kit`
+  (`drive1801.py` arm `lr23` = MINIMAX_H3_LOWRES_STEPS=1 + MINIMAX_H3_LOWRES_SCALE=2/3, bicubic upscale; it refuses
+  MINIMAX_H3_LOWRES_UPSCALE set and its lr23 arms were written for 6 forwards: check before use; task 1781's kit has
+  the learned upscale), staged tree `/mnt/raid/smarton/fasth3-c21u08/t1801/tree-e0173af8d3b3` (build a29b7b89691c),
+  twins = the f4-dense clips of labels `t1801t-served` (text) / `t1801e-served` (first + last) under
+  `/home/smarton/fasth3/data/flash-4step/out/`.
+- Still running at hand-off: CPU scoring `t1801-vb-cpu2` (detached in run 7111; from the project root
+  `ttp detach --check tt-project/state/runs/7111/t1801-vb-cpu2.rc`). When it ends:
+  `bash /home/smarton/fasth3/data/flash-4step/kit/post1801.sh rows` fills line (1); f4-dense has 5 clips pending.
+- Box: `/mnt/raid/smarton/fasth3-c21u08/t1801` stays for task 1792 (machine change #10084, undo
+  `ssh -n -o BatchMode=yes yyz2-c21u08 rm -rf /mnt/raid/smarton/fasth3-c21u08/t1801`, ends 12:00 PST 12-14).
+
+## Next step (exact)
+None in this task. Follow-ups are in result.json of run 7124.

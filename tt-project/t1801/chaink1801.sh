@@ -12,10 +12,10 @@
 # Last stdout line and $C/DONE-LINE: CHAIN1801K DONE rc=<the job's code>.
 set -u
 R=/home/smarton/fasth3/tt-metal; P=$R/tt-project; G=$P/worktrees/t1801
-D=/home/smarton/fasth3/data/flash-4step; K=$D/kit; C=$D/chain-k; LOG=$C/chain.log
+D=/home/smarton/fasth3/data/flash-4step; K=$D/kit; C=$D/chain-k${KS1801:-}; LOG=$C/chain.log
 BOX=yyz2-c21u08; T=/mnt/raid/smarton/fasth3-c21u08; X=$T/t1801
-CM=79d8c58b378a; BK=a29b7b89691c; TREE=tree-$CM; BASE=$X/tree-46dfa072d6a5
-EK=served-sol5d1-$CM-$BK.env; LK=t1801k-served
+CM=${CM1801:-79d8c58b378a}; BK=a29b7b89691c; TREE=tree-$CM; BASE=$X/tree-46dfa072d6a5
+EK=served-sol5d1-$CM-$BK.env; LK=t1801k${KS1801:-}-served
 PK=wst1s-n243-f6-t-s42-d5,st1s-n243-f6-t-s42-d5,wst1s-n243-f4-t-s42-d3,st1s-n243-f4-t-s42-d3
 KIT="job1801.sh drive1801.py cases1801.json tasks/$EK"
 SSH="ssh -n -o BatchMode=yes -o ConnectTimeout=20 -o ServerAliveInterval=30 -o ServerAliveCountMax=4"
