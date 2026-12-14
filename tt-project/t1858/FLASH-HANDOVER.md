@@ -51,6 +51,13 @@ of task 1876, whose per-block comparison is not yet in. The watched task-1792 4-
 remain absent at 03:41 PST; task 1846 remains queued. The remote ltx-rt tip read at 03:40 PST is cfce12888e58,
 task #1862's landed sheet-job block-table change (03:32 PST).
 
+Update 7, FastH3 task 1871, 07:16 PST 12-14 (records read 07:12-07:16 PST). Closing the outstanding result pointers:
+item c adds task 1868's R2-R4 re-times, with their per-row load qualification; item a adds task 1882's final corrected
+Sol table and task 1890's completed sparse-route capture; the voice paragraph adds ltx-rt 0ef5cfaa8ead and task 1886's
+acceptance rows; item g adds the landed 4x8 preset c1386094baad. Task 1792's final rows are already complete in item j
+(update 6), and task 1876's final 50-block result is already complete in item c (05:50). Task 1841 adds its own final
+section when its full comparison ends; it is no longer a wait of this task. No device job or render was made here.
+
 ## Split (agreed 00:00 PST 12-14, on ltx-rt-mac's terms)
 
 - ltx-rt-mac owns the hard diagnosis, the quality decisions and the fix design for Flash.
@@ -217,6 +224,13 @@ Short name: N = `/home/smarton/fasth3/tt-metal/tt-project/t1841/NOTES.md`.
   A's full 6-forward authors' run on yyz2-d26u08 (about 19:15-20:30 PST, **guess** in task 1841's hand-off). This
   compares picture + voice: the authors' CLI rejects first + last pictures with a reference, so no endpoints + voice
   verdict comes from it.
+- **measured 07:16** ltx-rt commit `0ef5cfaa8ead29bf1e51078c78cf12f53c338ca8` (Flash encodes a reference voice at its
+  own length) landed 06:22 PST. Task 1886's main acceptance passes on seven lengths, F=1 and F=8: all 68 bucket checks,
+  fixed shape bit-equal to own-length encoding; rows `/home/smarton/fasth3/data/t1886/par/accept.txt`. The encoder's
+  remaining 2.51 % real-voice error is unchanged before and after that fix. Shard-edge rows at 75-153 and 531 hops
+  also exist at `/home/smarton/fasth3/data/t1886/edge/accept.txt`: no bucket exceeds the 5 % threshold, but the file's
+  verdict is MISS because fixed-shape bit-equality was not tested at these lengths (`A==B None`; its rule expects a
+  second arm). This is encode acceptance, not a likeness verdict.
 - **measured 04:55** Arm A's authors' forward-1 dump at its default reference size is now saved (`watch/rows.txt:2`, saved 04:20:51 PST, 61,584,273 bytes); the d30u08 arm-B chain has ended status 0. Arm A's full six-forward render, decode and likeness remain pending; the watch at 04:44 PST reports forward 1 of 6 finished, not a completed run. The latest estimate in item b and the pending list remains 19:15-20:30 PST (**guess** from task 1841). This adds no new numeric comparison or final verdict.
 - **measured 00:50** Arm A, the authors' code as released (6 forwards and decode, seed 42, out ref-voice-s42): moved to yyz2-d26u08, folder /home/smarton/fasth3-t1841 (job upd1841), after the coordinator's word of 23:58 PST 12-13 that no new CPU render of ours starts on yyz2-d35u02 tonight. Not started: its weights fetch was at file 3 of 6 (sha256 ok) at 00:37 PST (N:186-210, :263-267). Fall-back: yyz2-c21u08, /mnt/raid/smarton/fasth3-t1841 (job upc1841).
 - **guess 00:50** Arm A: render start about 01:20 PST, the full run about 09:45 PST 12-14 (6 forwards at an estimated 76 min each), sound and voice likeness after that.
@@ -231,6 +245,7 @@ Roots: D = /home/smarton/fasth3/data, P = /home/smarton/fasth3/private. Device s
 - **measured** 4-step dense, text, padded 73728: 9.79 s (task 1801, same job, load 31.5-34.5; same file:12-14, 40); 9.76 s (FastH3 task 1815, job t1815a1-024749, yyz2-d30u08, 18:47 PST 12-13, commit 5d358a126b6f, load 16.4-20.2; D/flash-4step-twothirds/rows.txt:18); 9.83 s (FastH3 task 1811, job ab, yyz2-c21u08, seeds 42 / 44 / 45, commit 79d8c58b378a; D/flash-kernel-cuts/SPLIT-1811.md:10).
 - **measured** 4-step dense, first + last, padded 77824: 10.51 s in task 1801 (load 30.2-30.8; rows.txt:27-29, 50) and task 1815 (load 11.9-14.0; twothirds rows.txt:21).
 - **measured 03:00** Task 1868's R1 re-times (broker job 132 on yyz2-d30u08, 02:38-02:44 PST; rows `/home/smarton/fasth3/data/t1868/r1a/results.jsonl`, per-clip clock/load `t1868r1a.clips`, `tt-project/t1868/NOTES.md`; posted 02:49 PST): 10 s 1344x768, seeds 42-44, dense text padded 73728: 4 forwards median 9.79 s (9.903 / 9.708 / 9.787; load 26-29), 6 forwards median 13.95 s (13.952 / 13.951 / 13.896; load 21-22). First + last padded 77824: 4 forwards median 10.27 s (10.671 / 10.265 / 10.254; load 16-20), 6 forwards median 14.70 s (14.718 / 14.697 / 14.662; load 71-127). **Not clean by the under-8 load rule**: other projects' CPU work on yyz2-d30u08 kept the host above 8; the quiet kit paused two FastH3 render pids, and its QUIET row says `clean: no`. These are timings, not a speed-change arm; no clock or power setting was made.
+- **measured 07:16** Task 1868's remaining re-times, 10 s 1344x768, medians of seeds 42-44: R2 Flash twin / reference voice at 6 forwards 14.63 / 15.90 s (job 137, load 11-15, clean: no), at 4 forwards 10.29 / 11.19 s (job 143, kit clean: yes, load_start 7.82, load_end 7.48; the twin clips themselves ran at load 14-18). Twin padded 77824, voice 79872 (real 78025). R3 ErosMax steady 8.13 s parent / 8.48 s tip, changed 8.24 / 8.69 s (job 150, load 36-42, clean: no). R4 LightX2V sheet + first + last, scene A, padded 79872: twin 4 forwards 12.35 s, s7 8 forwards 22.87 s (job 153, clean: no; kit loads 7.04 / 18.82, clip loads up to 18.6). All rows and qualifications: `/home/smarton/fasth3/data/t1868/`, `tt-project/t1868/NOTES.md:96-110`, `/home/smarton/fasth3/private/best-timings/FLASH-LEFT.md` section 8.11 (R1-R2) and `/home/smarton/fasth3/private/audio-ref/STAGE-TABLE-1707.md` last section (R2-R4). These are re-times, not new speed-change arms.
 - **measured** two-thirds first forward at 4 steps, text: 8.62 s against the twin's 9.76 (task 1815, load 13.9-16.7; twothirds rows.txt:18); 8.59 s against 9.81 over seeds 42-51 (FastH3 task 1839, job t1839a1-051237, yyz2-d30u08, 21:50 PST 12-13, commit 0443ec2fe0de, load 10-17; same file:174). First + last: 9.37 s against 10.51 (line 21).
 - **measured** stage split, 4-step dense text, task 1801: 4 forwards x 2.045 s (seed 42: 8.16 s), set-up 0.14, video decode 1.40: device 0.80, joining 0.30 (the coordinator's figure was 0.34), other 0.26 on seed 42. rows.txt:12, 40-45; P/best-timings/FLASH-LEFT.md:15. Task 1811: 4 x 2.033 + set-up 0.218 + video decode 1.399 + audio 0.059 + rest 0.021 = 9.829 s.
 - **measured** chip clock (1350 MHz is the most a chip reads; "asked" in the first version of this line is explained in the next line): task 1811's profile header reads 1241 (D/flash-kernel-cuts/red.t1811c1.txt:19). FastH3 task 1844 (broker job 006, yyz2-c21u08, load 32-38): 1350 at clip start, lowest chip 1106-1168 mid-clip (FLASH-LEFT.md:253-293). Job logs of tasks 1801, 1815, 1839 hold no clock.
@@ -247,7 +262,9 @@ Roots: D = /home/smarton/fasth3/data, P = /home/smarton/fasth3/private. Device s
 - **measured** 4 forwards with a picture sheet, job j3 (same tree, load 55-60): 11.52 s with the floor, 12.18 s off (seeds 43, 44), twin 10.34 s. ROWS-floor.md:108-110.
 
 - **measured 04:55** Task 1876's LightX2V per-block read now has its first rule verdict. Case: hedgehog ex4 start picture, seed 44, 107 frames, 1344x768, forward 1 at sigma 1.0; our device tree bd5ff4ccf50e, yyz2-d30u08 jobs 152 (authors' noise / prompt / picture rows) and 161 (authors' fp32 block-0 inputs fed before block 0), both rc 0; authors' fp32 and bf16 CPU runs on yyz2-d26u08. Of the first 30 blocks, blocks 0-21 have all three arms; all 22 have ours/bf16 video-row error ratio >= 2.0 (range 4.40-10.00), so `RULE.txt` returns **same as Flash, final: True** for that rule. Block 0: fed arm 5.896381 % against the authors' fp32, authors' bf16 0.579358 % (ratio 10.18); same-noise arm 5.791514 %. Full-velocity video relative error ours 40.16 %, fed 40.022570 %, bf16 14.01 %; audio 11.56 %, fed 11.386180 %, bf16 4.03 %. Feeding the authors' inputs does not remove the excess; it arises inside the blocks from block 0 on. The magnitude is not identical to Flash: its block-0 ratio is 3.3, LightX2V's fed-arm ratio 10.2. Tables `/home/smarton/fasth3/data/lightx2v-block-read/RESULT.md` and `tables/T-blocks-first.{md,json,rule.json}`. The all-50-block table was still pending at this read; other seeds, later forwards and the operation inside a block are not tested, and no cause or fix is established.
-- **measured 05:50** Task 1876's all-blocks table is in (lightx2v-block-read/tables/T-blocks-all.json, .md, .rule.json; same case, forward 1): all 50 blocks have all three arms; ours/bf16 video-row error ratio is 2.99-10.00 (block 0 10.0, blocks 1-31 4.4-5.97, blocks 32-49 falling from 4.96 to 2.99); blocks 0-29 all >= 2, none <= 1.3. Rule verdict: **same as Flash, final: True**.
+- **measured 05:50** Task 1876's all-blocks table is in (lightx2v-block-read/tables/T-blocks-all.json, .md, .rule.json; same case, forward 1): all 50 blocks have all three arms; ours/bf16 video-row error ratio is 2.99-10.00 (block 0 10.0, blocks 1-31 4.4-5.97, blocks 32-49 falling from 4.96 to 2.99); blocks 0-29 all >= 2, none <= 1.3. Rule verdict: **same as Flash, final: True**. The final result document is `/home/smarton/fasth3/data/lightx2v-block-read/RESULT.md`.
+- **measured 07:16** Task 1882's final Sol-schedule table is `/home/smarton/fasth3/private/flash-sol/nvidia-schedule/TABLE.md`. All arms use 47 kept blocks, fl2va_bf16 and dense edges 0 / 1 / 45 / 46; the prefix sink is 910 rows for the text cells and 5,114 rows for first + last (receipts `/home/smarton/fasth3/data/flash-sol/nvidia-schedule/t1882bf-served/sol1736.jsonl` and `t1882af-served/sol1736.jsonl`). This is not the 49-block voice route. Generator and table corrected together in `tt-project/t1882/compose1882.py`.
+- **measured 07:16** Task 1890's completed sparse-route captures and policy isolation: rows `tt-project/t1890/rows1890.json`, captures `/home/smarton/fasth3/data/t1890/t6` and `v6`, Part-C text + sound sink capture `/home/smarton/fasth3/data/t1890/v6s/`; readable tables `/home/smarton/fasth3/data/t1890/notes/reply1-rows.txt` and `reply2-device.txt`. At forward 3 on the full sparse grid, mask agreement with the CPU transcription is 99.48593 % first + last, 95.58154 % with voice and 99.47597 % with the text + sound sink. The dense edge block ran dense as scheduled, so no observed device mask exists for it. Device captures jobs 183 / 184 / 200 on yyz2-d30u08, rc 0; NVIDIA figures are a CPU transcription of its kernels, not NVIDIA's binary. No new clip set or ltx-rt change.
 
 ## d. What is left toward 8.0 s
 
@@ -393,6 +410,9 @@ Links: `https://github.com/tenstorrent/tt-metal/commit/<sha>`.
   00:32 PST 12-14 (dc803793a692 from 00:01 to 00:32 PST) and lists the keys that stay off.
 - **measured 00:50** Open, not pushed: FastH3 task 1846 (still queued at 00:44 PST 12-14, not begun, no branch) and
   task 1811's local branch (see Split). Task 1856 is landed (first line of this item).
+- **measured 07:16** `c1386094baad14b1d04075ff3d4bfa0448e20296` is on ltx-rt: the 4x8 preset builds the reference
+  voice encoder unsharded (split off). `MINIMAX_H3_AUDIO_T_SHARD=1` turns the split on. Both this and the voice-encode
+  commit above are confirmed contained in origin/ltx-rt.
 - **guess** Open small exact cuts nobody has built: the attention mask kept across clips of one shape and the small
   text set-up rows under a content key (the two unbuilt pieces of FastH3 task 1850's change; 0.01-0.04 s a clip
   together, estimated); the per-clip set of the Sol route constants on a repeat of a shape. Not built, since speed
@@ -648,6 +668,8 @@ on ltx-rt (item g).
   5737): FastH3 task 1868, tonight, no time set; it sends them by note. Until then the YYZ2 seconds here are
   development timings (item c). **measured 03:00** Its R1 Flash rows arrived at 02:49 PST and are in item c;
   they are not clean under the under-8 rule because of other projects' CPU load on yyz2-d30u08. R2-R4 continue in task 1868.
+  **measured 07:16** R2-R4 have now arrived and are in item c with their per-row load qualification; the R2 4-forward
+  voice row is the only kit-clean row of the set. This wait is closed.
 - **measured 03:45** LightX2V's two forward-1 device dumps of task 1876 have arrived: broker jobs 147 (our prompt rows,
   108 s) and 152 (the authors' prompt rows, 84 s) on yyz2-d30u08 (**host corrected 04:55**; the authors' CPU runs
   are on yyz2-d26u08), tree bd5ff4ccf50e, both rc 0. Each `DONE-f1`

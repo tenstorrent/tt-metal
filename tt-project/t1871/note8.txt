@@ -1,0 +1,7 @@
+Flash hand-over update 7 is in /home/smarton/fasth3/private/flash-handover/FLASH-HANDOVER.md (07:16 PST 12-14; FastH3 task 1871).
+
+Changed lines: update 7 at the top; item a adds task 1882's final corrected Sol table and task 1890's completed sparse-route captures; item b adds landed voice-encode commit 0ef5cfaa8ead and task 1886's main acceptance PASS (68 of 68 buckets; shard-edge bucket errors pass but fixed-shape bit-equality is untested there, so that file's verdict is MISS); item c adds task 1868's R2-R4 re-times with load qualifications and the final 50-block LightX2V result path (its figures were already recorded at 05:50 PST); item g adds landed 4x8 preset c1386094baad (voice encoder split off; MINIMAX_H3_AUDIO_T_SHARD=1 enables it).
+
+Task 1792's final rows were already complete in item j from update 6. Task 1841 will add its own full-comparison section at the end of its run. No new render or device job was made for this hand-over.
+
+[Authored by AI]

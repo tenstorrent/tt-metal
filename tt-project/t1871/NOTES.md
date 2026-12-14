@@ -1,5 +1,19 @@
 # FastH3 task 1871: add the remaining Flash results to the hand-over file (notes only)
 
+## Run 7400, 07:12-07:16 PST 12-14: closing update, all requested final pointers
+
+- Confirmed both hand-over copies were byte-equal before editing; no other task's section was rewritten.
+- Task 1792's complete final rows and task 1876's all-50-block result were already present; no duplicate rows added.
+- Added update 7: final corrected task-1882 table, task-1890 capture rows, landed voice encode 0ef5cfaa8ead with
+  task 1886's main acceptance PASS and shard-edge MISS qualification, landed preset c1386094baad and key
+  MINIMAX_H3_AUDIO_T_SHARD=1, plus task 1868's final R2-R4 rows and load qualifications.
+- Task 1841 is left to add its own final full-comparison section, per the 07:05 PST coordinator update. This task
+  no longer waits for it. Task 1846 remains notes-only off ltx-rt, as already recorded.
+- Prepared note8.txt for `ttp note --reply e507442db34a726d`; this worker's outbound-note guard refuses it, so the
+  allowed sender must post it. Earlier unsent replies note5.txt, note6.txt and note7.txt also remain prepared.
+- No device job, render, code change or push. Final steps: sync tracked copy, tp-commit only own paths, tp-commit
+  --check, then hand off done with no_push (notes-only hand-over).
+
 ## Run 7398, 07:05-07:09 PST 12-14: already-recorded all-block table; corrected timestamp
 
 - Wake probe names `T-blocks-all.md` and `.rule.json`; both arrived at 05:49-05:50 PST and were added to the hand-over
