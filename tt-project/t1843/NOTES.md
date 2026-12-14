@@ -692,3 +692,14 @@ After the table: step-value line (equal), then the control's forwards 3-6 (`cmp/
   `cmp/OK-refend`, or when a send failed. Then: read its one line; no clip means quoting the last 20 lines of
   `run.log` in the hand-off and not rerunning; a control still paused or decoding means the same wait again with a
   later backstop (`T1843_BACKSTOP=<epoch>` before the probe command).
+
+## State at 03:28 PST 12-14 (task 1877, continues this task): the control's clip rows are in; nothing is left
+
+- The authors' bf16 control (pid 2113660 on yyz2-d30u08) ended by itself; `clip1843.sh` copied its clip, `run.log` and
+  the watcher's end table to `/home/smarton/fasth3/data/flash-drift/t1843/` and ran task 1792's `clipcmp1792.py` through fasth3-cpu.
+- **Clip rows** (text, seed 42, 6 forwards, 107 frames 1344x768, luma, each clip against the authors' fp32 clip; `/home/smarton/fasth3/data/flash-drift/t1843/rows/clip-bf16-vs-fp32.txt`):
+  - authors' bf16 clip (their code on CPU): PSNR 18.86 dB (min 18.70), PCC 0.8862 (min 0.8816), still-area flicker against fp32 1.248 x. Flicker values: bf16 0.056, fp32 0.045; on blocks still in both clips the ratio is 0.855.
+  - our clip (task #1792, served arm dense, ltx-rt 721c4cfd08d2): PSNR 16.24 dB (min 15.95), PCC 0.7869 (min 0.7727), still-area flicker against fp32 3.814 x.
+  - theirs minus ours: PSNR +2.62 dB, PCC +0.0993. Final video latent PCC of the same two runs: 0.938 theirs, 0.880 ours.
+- Sent: the `ROWS flash authors bf16 clip vs fp32` note line and the reply to ltx-rt-mac on note 099500074bcf7011.
+  No device job, no render, no fix (order 5751: ltx-rt-mac owns what to do).
