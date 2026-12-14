@@ -757,7 +757,21 @@ class LlamaForCausalLM(Generator):
                 else DecodersPrecision.performance
             ),
         )
-        return cls(tt_model, model_args, mesh_device)
+        generator = cls(tt_model, model_args, mesh_device)
+        # Keep the class and other loaded layouts bounded. The runner consults
+        # this instance for both prefill and decode, including masked sampling.
+        if (
+            tt_data_parallel == 1
+            and max_batch_size == 32
+            and model_args[0].base_model_name == "Llama-3.1-8B"
+            and tt_model[0].sampling is not None
+            and hasattr(ttnn, "SamplingState")
+            and ttnn.SamplingState.supports_device(tt_model[0].mesh_device)
+        ):
+            tt_model[0].sampling.enable_full_vocab_sampling()
+            generator.model_capabilities = generator.model_capabilities.copy()
+            del generator.model_capabilities["max_device_top_k"]
+        return generator
 
     @property
     def cache_path(self):

@@ -1,0 +1,109 @@
+# SPDX-FileCopyrightText: 2026 Tenstorrent USA, Inc.
+# SPDX-License-Identifier: Apache-2.0
+"""Check model sampling controls and trace lifetime without hardware."""
+
+from types import SimpleNamespace
+from unittest.mock import Mock
+
+import pytest
+
+from models.common.sampling import SamplingGenerator, SamplingParams, format_sampling_params, full_vocab
+
+
+@pytest.fixture
+def sampler(monkeypatch):
+    runtime = Mock()
+    runtime.SamplingState.side_effect = lambda *a, short, **k: Mock(short=short)
+    runtime.SamplingState.short_eligible.side_effect = lambda top_k, temperature: all(
+        t == 0 or 0 < k <= 64 for k, t in zip(top_k, temperature, strict=True)
+    )
+    monkeypatch.setattr(full_vocab, "ttnn", runtime)
+    return full_vocab.FullVocabSampler(Mock(get_num_devices=lambda: 2), 128256, 128256)
+
+
+@pytest.mark.parametrize("k", [-1, 0, 33, 64, 65, 128256])
+def test_decode_controls_preserve_k_and_skip_steady_uploads(sampler, k):
+    params = SamplingParams(temperature=[0.0, 0.5], top_p=[1.0, 0.9], top_k=[0, k])
+    assert format_sampling_params(params, 32).top_k[:2] == [1, 32]
+    fmt = format_sampling_params(params, 32, full_vocab=True)
+    sampler.set_params(fmt.top_k, fmt.top_p, fmt.temperature)
+    sampler.prepare(list(range(32)), [0, 1])
+    assert sampler.state.short == (1 <= k <= 64)
+    cmd = sampler.state.update.call_args.kwargs
+    assert cmd["temperature"][:2] == [0, 0.5]
+    assert cmd["top_k"][:2] == [1, k]
+    assert cmd["top_p"][:2] == [1, 0.9]
+    assert cmd["active"] == [True, True] + [False] * 30
+    assert cmd["seeds"] == list(range(32))
+    assert cmd["counters"] == [0] * 32
+    sampler.prepare([0xFFFFFFFF] * 32, [0, 1])
+    sampler.prepare(None, [0, 1])
+    sampler.state.update.assert_called_once()
+    sampler.prepare([421] * 32, [1])
+    assert sampler.state.update.call_args.kwargs["active"] == [False, True] + [False] * 30
+    assert sampler.state.update.call_args.kwargs["seeds"] == [421] * 32
+
+
+def test_prefill_uses_one_program_and_decode_can_switch(sampler):
+    for k in (64, 65, 64):
+        sampler.set_params([k] * 32, [1] * 32, [1] * 32)
+        sampler.prepare(None, None, prefill=True)
+        assert not sampler.state.short
+        assert all(sampler.state.update.call_args.kwargs["active"])
+        sampler.set_params([k] * 32, [1] * 32, [1] * 32)
+        sampler.prepare(None, [3])
+        assert sampler.state.short == (k == 64)
+        assert sampler.state.update.call_args.kwargs["active"] == [i == 3 for i in range(32)]
+
+
+def test_warmup_does_not_consume_request_draws(sampler, expect_error):
+    sg = SamplingGenerator.__new__(SamplingGenerator)
+    sg.tt_sampling = SimpleNamespace(full_vocab=sampler)
+    sg._penalties_active = False
+    sg._run_sampling = Mock(side_effect=RuntimeError("compile error"))
+    original = sampler.state
+    with expect_error(RuntimeError, "compile error"):
+        sg.precompile(Mock())
+    assert sampler.state is original
+    sg._run_sampling = lambda *a, **k: sampler.sample(Mock(), None)
+    sg.precompile(Mock())
+    assert full_vocab.ttnn.sample_full_vocab.call_args.args[1] is sampler.warmup[False]
+    assert sampler.state is original
+
+
+def test_shared_trace_keys_replay_and_reject_stale_buffers(sampler, monkeypatch, expect_error):
+    from models.common.sampling import generator
+
+    runtime = Mock()
+    monkeypatch.setattr(generator, "ttnn", runtime)
+    sg = SamplingGenerator.__new__(SamplingGenerator)
+    sg.tt_sampling = SimpleNamespace(full_vocab=sampler, force_argmax_sampling=False)
+    sg._penalties_active = False
+    sg.mesh_device, sg.cq_id = Mock(), 0
+    sg._active_trace_bucket, sg._trace_states = None, {}
+    logits, feedback = Mock(), Mock()
+    for short in (True, False, True):
+        sampler.state = sampler.states[short]
+        _, slot = sg._trace_slot(False, False, False)
+        slot.update(id=int(short) + 1, input=logits, output=(feedback, None))
+        assert sg.sample(logits, tt_out_tok=feedback, enable_trace=True)[0] is feedback
+    assert len(sg._trace_states) == 2
+    assert [c.args[1] for c in runtime.execute_trace.call_args_list] == [2, 1, 2]
+    with expect_error(ValueError, "logits tensor"):
+        sg.sample(Mock(), tt_out_tok=feedback, enable_trace=True)
+    sg.reset_trace()
+    sg.reset_trace()
+    assert runtime.release_trace.call_count == 2
+
+
+def test_remap_requires_authoritative_reload(sampler, expect_error):
+    sg = SamplingGenerator.__new__(SamplingGenerator)
+    sg.seed_manager = Mock(max_batch_size=32)
+    sg.tt_sampling = SimpleNamespace(full_vocab=sampler)
+    remap = [1, 0] + list(range(2, 32))
+    sg.apply_slot_remap(remap)
+    sg.seed_manager.apply_slot_remap.assert_called_once_with(remap)
+    with expect_error(ValueError, "remap"):
+        sg.validate_decode_state_commands(reload_sampling_params=False, reset_sampling_state=True)
+    sg.commit_decode_state_commands(reload_sampling_params=True, reset_sampling_state=True, sampling_state_slots=None)
+    sg.validate_decode_state_commands(reload_sampling_params=False, reset_sampling_state=False)

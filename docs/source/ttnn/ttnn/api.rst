@@ -429,12 +429,17 @@ Reduction
    ttnn.min
    ttnn.moe
    ttnn.prod
+   ttnn.sample_full_vocab
    ttnn.sampling
    ttnn.std
    ttnn.sum
    ttnn.experimental.topk_large_indices
    ttnn.topk
    ttnn.var
+
+.. autoclass:: ttnn.SamplingState
+   :members:
+   :special-members: __init__
 
 Data Movement
 =============

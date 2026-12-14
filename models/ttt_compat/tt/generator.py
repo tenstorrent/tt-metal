@@ -1657,15 +1657,18 @@ class Generator(ModelCapabilitiesMixin, WarmupForwardMixin):
             if sampling_enabled and not use_batched_prefill:
                 sampling_executed = True
                 sampling_dp = getattr(self.model[model_id], "sampling_dp", 1)
-                total_batch = self.model[model_id].sampling.tt_sampling.max_batch_size * sampling_dp
+                sampling_module = self.model[model_id].sampling
+                total_batch = sampling_module.tt_sampling.max_batch_size * sampling_dp
                 per_request_params = format_sampling_params(
-                    broadcast_sampling_params(sampling_params, idx, slot_len=total_batch), total_batch
+                    broadcast_sampling_params(sampling_params, idx, slot_len=total_batch),
+                    total_batch,
+                    full_vocab=getattr(sampling_module.tt_sampling, "full_vocab", None) is not None,
                 )
                 assert per_request_params is not None, "Sampling was executed but missing per-request sampling params"
                 # empty_slots uses max_batch_size_per_model (not total_batch) because
                 # the seed manager operates on per-row slots (0..31).  When sampling_dp > 1
                 # the params are already broadcast across all rows by broadcast_sampling_params.
-                self.model[model_id].sampling.apply_prefill_state(
+                sampling_module.apply_prefill_state(
                     sampling_params=per_request_params,
                     prompt_tokens=prefill_ids[:, :seq_len].repeat(total_batch, 1),
                     empty_slots=[user_id % max_batch_size_per_model],
@@ -1739,7 +1742,11 @@ class Generator(ModelCapabilitiesMixin, WarmupForwardMixin):
                     # ``combined_prompt_tokens`` above and the extracted hidden states
                     # are both laid out by slot, so the params have to be as well.
                     combined_params = scatter_sampling_params_to_slots(
-                        format_sampling_params(sampling_params, sampling_batch),
+                        format_sampling_params(
+                            sampling_params,
+                            sampling_batch,
+                            full_vocab=getattr(sampling_module.tt_sampling, "full_vocab", None) is not None,
+                        ),
                         empty_slots,
                         sampling_batch,
                     )
@@ -3072,7 +3079,10 @@ class Generator(ModelCapabilitiesMixin, WarmupForwardMixin):
             reset_sampling_state=reset_sampling_state,
         )
         for model, active_seed_slots in zip(self.model, active_seed_slots_per_model):
-            model.sampling.seed_manager.get_new_values(active_seed_slots)
+            seeds = model.sampling.seed_manager.get_new_values(active_seed_slots)
+            full_vocab = getattr(model.sampling.tt_sampling, "full_vocab", None)
+            if full_vocab is not None:
+                full_vocab.prepare(seeds, active_seed_slots)
 
         sampled_outputs = []
         for i in range(self.data_parallel):

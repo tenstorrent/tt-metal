@@ -256,6 +256,7 @@ class TTSampling(LightweightModule):
     ):
         super().__init__()
         self.mesh_device = mesh_device
+        self.full_vocab = None
         # Use the fast unstable top-k; _adjust_values_for_tiebreak guarantees the correctness
         # host-side. stable=True (lowest-index tie-break) is only cheap where the
         # multi-core factory can pack [bf16 value | u16 index] fused keys: otherwise a multi-step
@@ -873,6 +874,10 @@ class TTSampling(LightweightModule):
         log_probs_enable_temperature: list[bool] | None = None,
     ):
         """Update sampling parameters (k, p, temperature, logprobs) dynamically."""
+        full_vocab = getattr(self, "full_vocab", None)
+        if full_vocab is not None:
+            # Preserve k before the legacy candidate sampler normalizes it.
+            full_vocab.set_params(k, p, temp)
         k, temp = self._normalize_device_params(k, temp)
         if log_probs_enable_temperature is None:
             enable_temperature = torch.zeros_like(temp, dtype=torch.bool)
@@ -892,7 +897,9 @@ class TTSampling(LightweightModule):
         self.log_probs_calculator.set_log_probs_mode(
             enable_log_probs, num_logprobs=num_logprobs, empty_slots=empty_slots
         )
-        self._force_argmax_sampling = self._is_force_argmax_sampling(k, p, temp)
+        if full_vocab is not None and not self.log_probs_calculator.enable_log_probs:
+            return
+        self._force_argmax_sampling = full_vocab is None and self._is_force_argmax_sampling(k, p, temp)
         if not self._force_argmax_sampling:
             # When _sampling_dp > 1, create multi-device host tensors so
             # copy_host_to_device_tensor writes per-row shards correctly.
@@ -1134,6 +1141,17 @@ class TTSampling(LightweightModule):
                 )
             )
             x = self._apply_grammar_bitmask(x)
+
+        full_vocab = getattr(self, "full_vocab", None)
+        if full_vocab is not None:
+            tokens = full_vocab.sample(x, tt_out_tok)
+            scores = None
+            if self.log_probs_calculator.enable_log_probs:
+                raw_logits = self._raw_log_prob_logits(log_prob_logits if log_prob_logits is not None else x)
+                scores = self.log_probs_calculator.calculate_log_probs(
+                    raw_logits, tokens, scale_logprobs=self._scale_logprobs
+                )
+            return tokens, scores
 
         if self._force_argmax_sampling:
             logger.info("Forcing argmax sampling")
