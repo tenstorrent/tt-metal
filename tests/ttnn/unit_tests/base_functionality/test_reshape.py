@@ -654,7 +654,7 @@ def test_reshape_tile_program_cache(device, reshape_tile_mode):
 @pytest.mark.parametrize("channels", (32, 64))
 @pytest.mark.parametrize("dtype", [ttnn.bfloat16, ttnn.float32, ttnn.int32, ttnn.uint32])
 @pytest.mark.parametrize("memory_config", [ttnn.DRAM_MEMORY_CONFIG, ttnn.L1_MEMORY_CONFIG], ids=["dram", "l1"])
-def test_reshape_tile_runtime_shapes_one_program(device, channels, dtype, memory_config):
+def test_reshape_tile_runtime_rows_one_program(device, channels, dtype, memory_config):
     # The test flattens [1, H, W, C] to [1, 1, H * W, C] with W not whole tiles,
     # at row counts that give the grid's cores all, some or one output tile
     # each. One program serves them all. CACHE mode at a shape none of them
