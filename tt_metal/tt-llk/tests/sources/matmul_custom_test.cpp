@@ -71,13 +71,15 @@ void run_kernel(RUNTIME_PARAMETERS params)
         _llk_unpack_AB_matmul_init_<>(UNPACK_TRANSPOSE_FACES, CT_DIM, RT_DIM, KT_DIM, ckernel::DEFAULT_TENSOR_SHAPE, ckernel::DEFAULT_TENSOR_SHAPE);
         PROFILER_SYNC();
     }
+    // Out of line so the REINIT zone cannot change register allocation of the TILE_LOOP below.
+    [&]() __attribute__((noinline))
     {
         // mm_no_mop_reinit_short: SDPA re-arms the matmul per subblock after other ops ran in between.
         START_PERF_MEASURE("REINIT")
         _llk_unpack_AB_matmul_init_<>(UNPACK_TRANSPOSE_FACES, CT_DIM, RT_DIM, KT_DIM, ckernel::DEFAULT_TENSOR_SHAPE, ckernel::DEFAULT_TENSOR_SHAPE);
         PROFILER_SYNC();
         sync_reinit_zone<PERF_RUN_TYPE>();
-    }
+    }();
     {
         START_PERF_MEASURE("TILE_LOOP")
         if constexpr (PERF_RUN_TYPE == PerfRunType::PACK_ISOLATE)
