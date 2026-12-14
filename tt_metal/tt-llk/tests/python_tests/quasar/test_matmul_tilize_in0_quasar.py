@@ -11,8 +11,9 @@ product equals the ordinary matmul of the two, so the golden is MatmulGolden.
 
 Dimensions are output grids (rt, ct, kt): a single tile, a full-width row, a full-height column, a snake that turns on
 an odd row width, and one output three Dest sections tall (bank 0 -> 1 -> 0). Fidelity changes the math's phase loop,
-so it is swept on Float16 (Float16_b caps at LoFi). MX formats are not covered: the metal API above these functions
-rejects MxFp4 sources and 2x register formats.
+so it is swept on Float16 (Float16_b caps at LoFi), on stimuli that give every phase a share of the output well over
+the tolerance (_fidelity_stimuli): on uniform ones a phase that did not run goes unseen. MX formats are not covered:
+the metal API above these functions rejects MxFp4 sources and 2x register formats.
 
 Input 0's row pitch is a separate argument from K: the conv2d codegen kernels read their windows with a pitch of one
 stick, or of a stick's own channels (TAPS), while K spans several entries or taps. test_matmul_tilize_in0_quasar_row_pitch
@@ -39,6 +40,7 @@ from helpers.llk_params import (
     DestAccumulation,
     DestSync,
     MathFidelity,
+    format_dict,
 )
 from helpers.matmul_sweep import generate_tile_dims
 from helpers.param_config import (
@@ -148,6 +150,68 @@ def _output_grids(dest_acc, formats):
     return [_grid_dimensions(*grid) for grid in grids]
 
 
+def _fidelity_stimuli(input_A_dimensions, input_B_dimensions, stimuli_format):
+    """Row-major A and B on which each fidelity phase adds well over passed_test's tolerance to some outputs.
+
+    A phase multiplies the high 8 or the low 3 mantissa bits of A by those of B (FidelityMasking), so on uniform
+    values the phases after LoFi move an output by under 1 %. Here every value is 2^e * (1 + t / 1024) with t < 32 and
+    A's signs along K run +, -, -, +: the leading ones cancel in each output and the tails t remain. The tails of four
+    values along K (8 d, d in 1..2, is in the high bits; x and y in 4..7 are the low bits):
+
+        even row of A, even column of B   (8 d + x, 0, 0, y)   e = 2
+        odd row of A                      (x, x, 0, 0)         e = 6, last K tile only
+        odd column of B                   (x, 0, x, 0)         e = 6, last K tile only
+
+    Even row x even column: about half LoFi's, a quarter from each mixed phase. Even x odd and odd x even: half
+    LoFi's, half one mixed phase's. Odd x odd: low x low alone, 0 below HiFi4. Those tails are in the last K tile
+    because on ttsim a low x low sum already in Dest came back rounded after the next K step's leading ones (4096 a
+    product) were added to it, though they cancel.
+    """
+    rows, k = input_A_dimensions
+    cols = input_B_dimensions[1]
+    units = k // 4
+    generator = torch.Generator().manual_seed(0)
+
+    def high(*shape):
+        return 8 * torch.randint(1, 3, shape, generator=generator)
+
+    def low(*shape):
+        return torch.randint(4, 8, shape, generator=generator)
+
+    last_k_tile = torch.arange(units) >= units - TILE_DIM // 4
+    odd_row = (torch.arange(rows) % 2 == 1)[:, None]
+    odd_col = (torch.arange(cols) % 2 == 1)[None, :]
+    zero_A = torch.zeros(rows, units, dtype=torch.int64)
+    zero_B = torch.zeros(units, cols, dtype=torch.int64)
+    low_A = torch.where(last_k_tile[None, :], low(rows, units), zero_A)
+    low_B = torch.where(last_k_tile[:, None], low(units, cols), zero_B)
+    tail_A = torch.stack(
+        [
+            torch.where(odd_row, low_A, high(rows, units) + low(rows, units)),
+            torch.where(odd_row, low_A, zero_A),
+            zero_A,
+            torch.where(odd_row, zero_A, low(rows, units)),
+        ],
+        dim=2,
+    )
+    tail_B = torch.stack(
+        [
+            torch.where(odd_col, low_B, high(units, cols) + low(units, cols)),
+            zero_B,
+            torch.where(odd_col, low_B, zero_B),
+            torch.where(odd_col, zero_B, low(units, cols)),
+        ],
+        dim=1,
+    )
+    sign = torch.tensor([1.0, -1.0, -1.0, 1.0])
+    scale_A = torch.where(odd_row, 64.0, 4.0)[:, :, None]
+    scale_B = torch.where(odd_col, 64.0, 4.0)[:, None, :]
+    src_A = (sign * scale_A * (1 + tail_A / 1024)).reshape(rows, k)
+    src_B = (scale_B * (1 + tail_B / 1024)).reshape(k, cols)
+    torch_format = format_dict[stimuli_format]
+    return src_A.to(torch_format), src_B.to(torch_format)
+
+
 def _run_matmul_tilize_in0(
     math_fidelity,
     formats,
@@ -156,7 +220,9 @@ def _run_matmul_tilize_in0(
     input_B_dimensions,
     boot_mode,
     in0_layout=None,
+    stimuli=None,
 ):
+    """`stimuli`: row-major (A, B) for a dense A in place of the uniform ones."""
     rt = input_A_dimensions[0] // TILE_DIM
     kt = input_A_dimensions[1] // TILE_DIM
     if in0_layout is None:
@@ -178,6 +244,9 @@ def _run_matmul_tilize_in0(
         spec_B=stimuli_spec,
         output_format=formats.output_format,
     )
+    if stimuli is not None:
+        assert buffer_A_dimensions == input_A_dimensions, "stimuli: a dense A"
+        buffer_A, src_B = (operand.flatten() for operand in stimuli)
     # A as the unpacker reads it out of its buffer (the buffer itself for a dense A)
     src_A = buffer_A.flatten()[in0_layout.datum_index(rt, kt)].flatten()
 
@@ -275,7 +344,7 @@ def test_matmul_tilize_in0_quasar(
     )
 
 
-# The reuse math replays the fidelity phases per product.
+# The reuse math replays the fidelity phases per product: stimuli on which each phase shows (_fidelity_stimuli).
 @pytest.mark.quasar
 @parametrize(
     formats=input_output_formats([DataFormat.Float16]),
@@ -298,6 +367,9 @@ def test_matmul_tilize_in0_quasar_fidelity(
         input_A_dimensions,
         input_B_dimensions,
         boot_mode,
+        stimuli=_fidelity_stimuli(
+            input_A_dimensions, input_B_dimensions, formats.input_format
+        ),
     )
 
 
