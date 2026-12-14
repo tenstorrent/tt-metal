@@ -1,4 +1,31 @@
-# Task 1862 (runs 7267-7307): Flash floor for sheet jobs of 4 forwards
+# Task 1862 (runs 7267-7324): Flash floor for sheet jobs of 4 forwards
+
+## State at 03:15 PST 12-14 (run 7324: check job passed; `ttp push` refused; waiting on a landing line it reads)
+
+- Check job before the landing: PASS. Job t1862-jf, broker job 136 on yyz2-d30u08, 02:44-02:50 PST, exact head
+  cfce12888e58. One job, two processes (Flash holds one task a process): ref2va (sheet 4, sheet 6, voice 4, three
+  rounds each) then t2va (plain 4, three rounds). 12 of 12 clips byte-equal with the earlier clip of the same request
+  (sheet 4 fd9e9fa5782f, sheet 6 81bd86a32796, voice 4 709c9583bf87, plain 4 a81072738dfc); both processes ended 0
+  with no error line. Read by `tt-project/t1862/judge1862.py`. Rows in ROWS-floor.md (Task 1862 section).
+- CORRECTION of these notes: on a 4x8 mesh the denoise runs untraced (`pipeline_minimax_h3.py` 635-646:
+  `trace_denoise` is quad only). So the change adds no trace there: the first sheet job of 4 forwards in a process
+  only compiles one more set of programs (first sheet-4 denoise 13.6 s, 10.5 s after). "Decision 2" below and every
+  line marked [WRONG on 4x8] are wrong on that point; the "trace region's room" question does not arise on 4x8.
+  The quad mesh has no Flash floor table and was not run. ROWS-floor.md is corrected.
+- Push: NOT started. 03:05 PST I told ltx-rt-mac the push time (note 848d1eaf201caa6a), then `ttp push --detach`
+  refused ("task #1862's spec does not ask it to land on origin/ltx-rt") and `ttp push --land --detach` refused
+  ("`--land` needs a passed review of this exact commit"). Cause, read in the harness: `settinghold.lands` reads the
+  coordinator's 02:15 landing line as negated (its sentence says "no landing line" before "land on ltx-rt with
+  `ttp push`"), and "on origin/ltx-rt" in the next sentence does not count because `delivery.push_branch` is
+  "ltx-rt". 03:09 PST: `ttp note "missing-entry: task #1862 spec (landing line that ttp push reads) | ... | order #5689"`.
+  03:10 PST: correction to ltx-rt-mac, note ee0792d5f061b3cb (the push did not start; one line again before the real one).
+- origin/ltx-rt is still bd5ff4ccf50e. Serve line not moved, sulphur not told.
+- EXACT NEXT STEP: `python3 tt-project/t1862/landline1862.py` (exit 0 once the spec has a landing line `ttp push`
+  reads). Then `bash tt-project/t1862/land1862.sh` from a worker run (checks head and tip, one line to ltx-rt-mac,
+  `ttp push --detach` in the land worktree; exit 3 = the tip moved: rebase, CPU test, review lane, device check first).
+  Hand off waiting on the push's `retry_when`. After the landing: `bash tt-project/t1862/after1862.sh` (landed note,
+  serve line forward with a backup, sulphur note, line in ROWS-floor.md; it holds if the landed sha is not cfce12888e58).
+  Do NOT run `tt-project/t1862/push1862.sh` (older: it sends the long note again).
 
 ## State at 02:36 PST 12-14 (run 7307: the coordinator's landing step; one more broker job before the push)
 
@@ -31,7 +58,7 @@ files `done`, no `failed`) and `jobs/t1862-jf.log`; pass: the landing steps belo
   second captures its trace, its third runs from it (`pipeline_minimax_h3.py` 5178-5181, 5535-5538; trace key in
   `transformer_minimax_h3.py` 716-723 includes `_balanced_rows_pins`, so a sheet-4 job has its own trace at rung
   79872 beside voice-4 and the 6-forward one). Process 1: `s4 s6 v4` three times; process 2: `p4 p4 p4`. The
-  third round has every trace alive: that is the trace-region point.
+  third round has every trace alive: that is the trace-region point. [WRONG on 4x8: the denoise is untraced there, see the 03:15 PST section]
 - Earlier clips to compare (on the box, `/mnt/raid/smarton/fasth3-d30u08/t1842/out/`): s4 `tree-cfce12888e58/cs4`,
   s6 `tree-cfce12888e58/cs`, v4 `tree-cfce12888e58/c4`, p4 `tree-721c4cfd08d2/as4`. Env as those arms: reference
   process with `MINIMAX_H3_LOWRES_STEPS=0 H3_SOL_ATTN=0`, plain process without.
@@ -76,9 +103,9 @@ files `done`, no `failed`) and `jobs/t1862-jf.log`; pass: the landing steps belo
      cfce12888e58 (`tt-project/t1862/send1862.sh`, picker and reason line first); move the serve line with a backup
      (pattern: t1842 worktree `scratch/after-je.sh`); one note to sulphur (sheet jobs of 4 forwards read the table
      without the floor, about 0.7 s a clip slower, sound at the floor-off level, the first such job captures one
-     more trace at rung 79872).
+     more trace at rung 79872). [WRONG on 4x8: the denoise is untraced there, see the 03:15 PST section]
 - `tt-project/t1862/probe1862.sh` is retired (its wait is over).
-- Not checked: the trace region's room for the second trace at 79872; a sheet job of 4 forwards followed by one
+- Not checked: the trace region's room for the second trace at 79872; a sheet job of 4 forwards followed by one [WRONG on 4x8: the denoise is untraced there, see the 03:15 PST section]
   of 6 forwards in one process.
 
 ## State at 01:15 PST 12-14 (hand-off of run 7267: waiting for a host for the push's checks)
@@ -116,8 +143,8 @@ note to sulphur.
      and reason line first); then the serve line (`/home/smarton/fasth3/private/serve/LTX-RT-SERVE.txt`, backup
      beside it; pattern in the t1842 worktree's `scratch/after-je.sh`) and one note to sulphur: sheet jobs of 4
      forwards read the table without the floor (about 0.7 s a clip slower, sound back at the floor-off level), and
-     the first such job captures one more trace at rung 79872.
-- Not checked: the trace region's room for that second trace at 79872; a 4-forward sheet job followed by a
+     the first such job captures one more trace at rung 79872. [WRONG on 4x8: the denoise is untraced there, see the 03:15 PST section]
+- Not checked: the trace region's room for that second trace at 79872; a 4-forward sheet job followed by a [WRONG on 4x8: the denoise is untraced there, see the 03:15 PST section]
   6-forward sheet job in one process.
 
 ## State at 01:08 PST 12-14
