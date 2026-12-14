@@ -17,8 +17,8 @@ struct ReshapeViewParams {
     tt::tt_metal::MemoryConfig output_mem_config;
     bool recreate_mapping_tensor;
     std::optional<tt::tt_metal::CoreRangeSet> sub_core_grid;
-    // TileReshapeMapMode::RUNTIME_ROWS: a reshape that keeps the last dim runs
-    // the row factory.
+    // RUNTIME_ROWS: a reshape that keeps the last dim runs the row factory; for
+    // interleaved tensors one program serves every shape with the same last dim.
     bool runtime_rows = false;
 };
 
