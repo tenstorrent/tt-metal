@@ -49,3 +49,30 @@ Not done yet: data folder + ledger, voices, kit, drive1900.py, box/r1900.sh, pla
 Next: write the driver from tt-project/t1893/drive1893.py (run loop lines 150-311, without marks, quiet calls and
 timing rows), r1900.sh from t1893/box/r1893.sh, stage as tt-project/t1896/stage1896.sh, then
 `ttp detach --step none t1900-e1 --idle-ok "waits on the yyz2-d30u08 broker" -- <send.sh> run yyz2-d30u08 1900 e1 570 ...`.
+
+## State 08:47 PST 12-14 (after compaction 5)
+
+Settled since the last block (nothing written or sent yet beyond this file):
+- LightX2V reference route confirmed in tt-project/t1886/orig/drive1749.py: `pt.MiniMaxH3TurboPipeline.create_pipeline(...,
+  weights_dir=weights_dir("transformer_ref","text_encoder","vae","audio_vae"), task="ref2va", vae_output_type="yuv420",
+  warmup=False, lora_path=$T/models/lightx2v-h3-turbo/minimax_h3_ref2v_turbo_4step_v1.0_768p_bf16.safetensors,
+  lora_strength=1.0, dit_fsdp=False)`, keys `MINIMAX_H3_LOWRES_STEPS=0 H3_SOL_ATTN=0`, `num_inference_steps=5`.
+- ErosMax parts confirmed in tt-project/t1886/orig/drive1856.py:640-643 (`pm.MiniMaxH3Pipeline.create_pipeline`, same
+  parts, no adapter), `num_inference_steps=9`. Audio trace: copy drive1856's two lines
+  (`pipeline._warming_audio_trace, pipeline.trace_audio = pipeline.trace_audio, False`) for both models.
+- Cache leaves for both routes exist on the box ($T/cache/dit/minimax-h3/): keep `cache._publish_cache = _no_leaf`.
+- Box tree tree-721c4cfd08d2 has every name the driver uses (events.DenoiseStep, last_seq_len, bucket_ladder,
+  export_video_audio_yuv, decode_reference_audio, MiniMaxH3Reference, policy PROMPT_KEYFRAMES).
+- job.sh codes: 0 done, 7 stopped on time (send again with a new tag), 75 nothing opened; 7 and 75 end 0 for the broker.
+- Man and woman inputs are read in place on the box: $T/t1756/in-man and $T/t1756/in-woman (first.jpg, last.jpg, prompt.txt).
+
+Design (decided):
+- drive1900.py: env T1900_ROOT, T1900_MODEL, T1900_ADAPTER, T1900_PLAN, T1900_DEADLINE, T1900_FORWARDS, T1900_SHA,
+  T1900_JOB; each clip exported right after its render to ROOT/clips/<tag>.mp4, an existing mp4 is skipped (resume);
+  markers done / stopped / failed; rows to results.jsonl.
+- box/r1900.sh <models in order>: one process per model, out dir $K/out/<model>, a model whose `done` exists is skipped;
+  under 200 s left before a load: exit 7.
+- Clip order ErosMax: ex1+male3, man+male3, ex1 plain, man plain. LightX2V: ex1+female0, woman+female0.
+
+Next step: write drive1900.py, box/r1900.sh, plan-eros.json, plan-lx.json, stage1900.sh, rows1900.py; data folder and
+ledger entries; `TIME eros voice scene:` note; stage; send tag e1 (budget 570) with `r1900.sh erosmax lightx2v`.
