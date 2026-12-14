@@ -843,7 +843,7 @@ class Flux3KleinPipeline:
     @staticmethod
     def _velocity(transformer, samples, cond_embedded, step_inputs, dbcache, diff_masks, guidance_tt) -> ttnn.Tensor:
         """One step's velocity: each sample's DiT pass (through the DBCache when one is set), combined by CFG when
-        `guidance_tt` is set."""
+        `guidance_tt` is set. Frees the step's image tokens."""
         if dbcache is not None:
             for branch, diff_mask in enumerate(diff_masks):
                 dbcache.start(branch, traced=False, diff_mask=diff_mask, **step_inputs)
@@ -853,6 +853,7 @@ class Flux3KleinPipeline:
                 transformer(plan=plan, text_embedded=embedded, image_cond_embedded=cond_embedded, **step_inputs)
                 for plan, embedded in samples
             ]
+        ttnn.deallocate(step_inputs["image_tokens"])
         if guidance_tt is None:
             (velocity,) = velocities
             return velocity
@@ -924,7 +925,6 @@ class Flux3KleinPipeline:
             velocity = self._velocity(
                 transformer, samples, cond_embedded, step_inputs, dbcache, diff_masks, guidance_tt
             )
-            ttnn.deallocate(step_inputs["image_tokens"])
             x_new = euler_update(x, velocity, dt, mask)
             for t in (x, velocity, t_embed, t_ref_embed, dt):
                 if t is not None:
