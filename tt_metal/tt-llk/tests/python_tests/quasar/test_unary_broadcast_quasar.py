@@ -3,7 +3,6 @@
 
 import pytest
 import torch
-from helpers.data_format_inference import unpacks_to_dest
 from helpers.format_config import DataFormat
 from helpers.golden_generators import (
     BroadcastGolden,
@@ -18,6 +17,7 @@ from helpers.llk_params import (
 )
 from helpers.param_config import (
     BlocksCalculationAlgorithm,
+    generate_perf_input_dimensions,
     get_num_blocks_and_num_tiles_in_block,
     input_output_formats,
     parametrize,
@@ -54,16 +54,15 @@ from helpers.tile_constants import (
     get_tile_params,
     is_mx_unsupported_tile_dims,
 )
+from helpers.tile_shape import construct_tile_shape
 from helpers.utils import passed_test, result_tensor
 
 UNARY_BROADCAST_INPUT_TILES = 16
 
 
-def unary_broadcast_tile_dimensions(formats, dest_acc, broadcast_type):
-    """Tile shapes to sweep. COL and unpack-to-dest (32-bit formats) support only 32x32; the LLK asserts it."""
-    if broadcast_type == BroadcastType.Column or unpacks_to_dest(
-        formats.input_format, dest_acc
-    ):
+def unary_broadcast_tile_dimensions(formats, unpack_to_dest, broadcast_type):
+    """Tile shapes to sweep. COL supports only 32x32; the LLK asserts it."""
+    if broadcast_type == BroadcastType.Column:
         return [[32, 32]]
     return [
         list(dims)
@@ -74,9 +73,24 @@ def unary_broadcast_tile_dimensions(formats, dest_acc, broadcast_type):
     ]
 
 
-def unary_broadcast_input_dimensions(tile_dimensions):
+def perf_unary_broadcast_input_dimensions(dest_acc, dest_sync, tile_dimensions):
+    """The tall Dest-full matrix, as in Blackhole's perf_bcast.py, so both measure the same tile count."""
+    return generate_perf_input_dimensions(
+        dest_acc, dest_sync, construct_tile_shape(tuple(tile_dimensions))
+    )[:1]
+
+
+def unary_broadcast_input_dimensions(dest_acc, dest_sync, tile_dimensions):
+    """A 16-tile matrix that spans several Dest blocks, plus the perf geometry, so the shared
+    kernel is golden-checked at the shape perf_unary_broadcast_quasar.py measures."""
     tile_rows, tile_cols = tile_dimensions
-    return [[UNARY_BROADCAST_INPUT_TILES * tile_rows, tile_cols]]
+    dimensions = [[UNARY_BROADCAST_INPUT_TILES * tile_rows, tile_cols]]
+    for perf_dimensions in perf_unary_broadcast_input_dimensions(
+        dest_acc, dest_sync, tile_dimensions
+    ):
+        if perf_dimensions not in dimensions:
+            dimensions.append(perf_dimensions)
+    return dimensions
 
 
 _FLOAT32_WIDE_RANGE = 10_000.0
@@ -86,9 +100,14 @@ def _wide_range_spec(fmt: DataFormat):
     """Return a ``StimuliSpec`` with a wider-than-default range for 32-bit formats.
 
     The exact bounds are arbitrary but chosen to stress-test with a broader
-    range of values than the generator defaults provide.  Non-32-bit formats
-    return ``None`` so the generator falls back to its own defaults.
+    range of values than the generator defaults provide.  UInt16 is pinned to its
+    full range: it rides the Int16 container, so 0x8000 and above are the values a
+    signed path could corrupt.  The default reaches them too, but only because it
+    clamps an int32-sized range to 16 bits.  Other non-32-bit formats return
+    ``None`` so the generator falls back to its own defaults.
     """
+    if fmt == DataFormat.UInt16:
+        return StimuliSpec.uniform(low=0, high=65535)
     if not fmt.is_32_bit():
         return None
     if fmt.is_integer():
@@ -103,6 +122,9 @@ UNARY_BROADCAST_FORMATS = input_output_formats(
         DataFormat.Float16_b,
         DataFormat.Float32,
         DataFormat.Int32,
+        # Quasar has no UInt16 encoding in the unpacker, register files or packer, so UInt16
+        # rides the Int16 path end to end. UInt32 is not a Quasar DataFormat.
+        DataFormat.UInt16,
     ],
     same=True,  # input_fmt != output_fmt not tested, ISSUE: #47560
     # This test only runs input_fmt == output_fmt, so its MX pair carries both the
@@ -120,16 +142,31 @@ def get_valid_dest_acc_unary_broadcast(formats):
     """Valid dest accumulation modes for unary broadcast."""
     if formats.input_format.is_32_bit():
         return [DestAccumulation.Yes]
+    if formats.input_format == DataFormat.UInt16:
+        # Its Int16 container cannot reach a 32-bit Dest through the FPU path.
+        return [DestAccumulation.No]
     return [
         DestAccumulation.No,
         DestAccumulation.Yes,
     ]
 
 
+def get_valid_unpack_to_dest_unary_broadcast(formats, dest_acc):
+    """Valid unpack-to-dest routes: 32-bit input always unpacks to Dest and 16-bit inputs
+    unpack to Dest only into a 16-bit Dest (UNP_DEST does not widen), next to its SrcB route.
+    """
+    if formats.input_format.is_32_bit():
+        return [True]
+    if formats.input_format == DataFormat.Float16_b and dest_acc == DestAccumulation.No:
+        return [False, True]
+    return [False]
+
+
 @pytest.mark.quasar
 @parametrize(
     formats=UNARY_BROADCAST_FORMATS,
     dest_acc=lambda formats: get_valid_dest_acc_unary_broadcast(formats),
+    unpack_to_dest=get_valid_unpack_to_dest_unary_broadcast,
     broadcast_type=BROADCAST_TYPES,
     dest_sync=lambda: quasar_dest_sync_modes(is_perf=False),
     tile_dimensions=runtime(unary_broadcast_tile_dimensions),
@@ -140,6 +177,7 @@ def get_valid_dest_acc_unary_broadcast(formats):
 def test_unary_broadcast_quasar(
     formats,
     dest_acc,
+    unpack_to_dest,
     broadcast_type,
     dest_sync,
     tile_dimensions,
@@ -155,8 +193,6 @@ def test_unary_broadcast_quasar(
     """Unary broadcast of B, or with acc_to_dest set, a plain broadcast pass of A followed by an acc_to_dest
     broadcast pass of B (sources/quasar/eltwise_unary_broadcast_acc_to_dest_quasar_test.cpp).
     """
-    unpack_to_dest = unpacks_to_dest(formats.input_format, dest_acc)
-
     tile_rows, tile_cols = tile_dimensions
     face_r_dim, num_faces_r_dim, num_faces_c_dim = get_tile_params(
         [tile_rows, tile_cols]
@@ -303,13 +339,20 @@ UNARY_BROADCAST_ACC_INPUT_TILES = 8
 @parametrize(
     formats=UNARY_BROADCAST_ACC_FORMATS,
     dest_acc=[DestAccumulation.No, DestAccumulation.Yes],
+    unpack_to_dest=[False],  # the accumulate path never unpacks to dest
     broadcast_type=BROADCAST_TYPES,
     acc_to_dest=[False, True],
     dest_sync=lambda: quasar_dest_sync_modes(is_perf=False),
     tile_dimensions=runtime(unary_broadcast_tile_dimensions),
 )
 def test_unary_broadcast_acc_to_dest_quasar(
-    formats, dest_acc, broadcast_type, acc_to_dest, dest_sync, tile_dimensions
+    formats,
+    dest_acc,
+    unpack_to_dest,
+    broadcast_type,
+    acc_to_dest,
+    dest_sync,
+    tile_dimensions,
 ):
     """Seed Dest with a plain broadcast of A, then broadcast B with acc_to_dest.
 
@@ -320,6 +363,7 @@ def test_unary_broadcast_acc_to_dest_quasar(
     test_unary_broadcast_quasar(
         formats,
         dest_acc,
+        unpack_to_dest,
         broadcast_type,
         dest_sync,
         tile_dimensions,

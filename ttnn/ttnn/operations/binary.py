@@ -140,6 +140,13 @@ def _promotable_integer_dtypes():
     return {dtype for dtype in (torch.int32, getattr(torch, "uint32", None)) if dtype is not None}
 
 
+def _eight_bit_dtypes():
+    """Dtypes that wrap in an integer lane on device. Built lazily for the same reason."""
+    import torch
+
+    return {torch.int8, torch.uint8}
+
+
 def _has_float_scalar(input_tensor_a, input_tensor_b):
     """Whether either operand is a scalar the kernel receives on the float arm of its variant.
     That is the scalar's binding, not its value: 2.0 counts and 2 does not, matching the device,
@@ -186,14 +193,17 @@ def _integer_path_scalars(input_tensor_a, input_tensor_b):
     return _as_device_scalar(input_tensor_a), _as_device_scalar(input_tensor_b)
 
 
-def _integral_float_scalars_as_int(input_tensor_a, input_tensor_b):
-    """Integral float scalars against a 32-bit integer tensor, converted to the integers the device packs.
-    Without this, Torch promotes the arithmetic to float32, which changes the dtype and loses exactness.
+def _integral_float_scalars_as_int(input_tensor_a, input_tensor_b, tensor_dtypes=None):
+    """Integral float scalars against an integer tensor, converted to the integers the device packs. The tensor is
+    32-bit unless tensor_dtypes names other dtypes. Without this, Torch promotes the arithmetic to float32. That
+    changes the dtype, loses exactness and skips the wrap an 8-bit lane applies between activations.
     """
     import torch
 
+    if tensor_dtypes is None:
+        tensor_dtypes = _promotable_integer_dtypes()
     tensor_operand = _tensor_operand(input_tensor_a, input_tensor_b)
-    if not torch.is_tensor(tensor_operand) or tensor_operand.dtype not in _promotable_integer_dtypes():
+    if not torch.is_tensor(tensor_operand) or tensor_operand.dtype not in tensor_dtypes:
         return input_tensor_a, input_tensor_b
 
     # The binding receives a Python float as a C++ float, so the device sees it rounded to float32.
@@ -314,12 +324,26 @@ def apply_activations(tensor, activations, reference_tensor=None):
         ),
     }
 
+    # 8-bit operands compute in a wider lane on device and the lane is wrapped to the operand dtype between
+    # activations. Torch wraps each step of an 8-bit tensor the same way, so a cast to an integer dtype goes back to
+    # that dtype and the later steps wrap as the device does.
+    eight_bit_dtype = tensor.dtype if torch.is_tensor(tensor) and tensor.dtype in (torch.int8, torch.uint8) else None
+
     if activations is not None:
         for activation in activations:
             # The API accepts either a bare enum or a parameter descriptor for fused activations.
             # Normalize both forms before dispatching so comparison goldens match device-side overloads.
             activation_type = getattr(activation, "op_type", activation)
-            if activation_type == ttnn.UnaryOpType.NEG:
+            if activation_type == ttnn.UnaryOpType.TYPECAST:
+                params = getattr(activation, "params", ())
+                if len(params) < 2:
+                    raise ValueError(f"{activation_type} requires source and target dtype parameters")
+                tensor = ttnn.get_golden_function(ttnn.typecast)(
+                    tensor, ttnn.DataType(int(params[0])), ttnn.DataType(int(params[1]))
+                )
+                if eight_bit_dtype is not None and not tensor.dtype.is_floating_point:
+                    tensor = tensor.to(eight_bit_dtype)
+            elif activation_type == ttnn.UnaryOpType.NEG:
                 tensor = (
                     integer_golden.binary(tensor, 0, lambda value, _: -value)
                     if integer_golden.is_unsigned_dtype(tensor.dtype)
@@ -418,7 +442,9 @@ def _golden_function_subtract(
 ):
     # Captured before activations, which materialize a scalar operand into a tensor.
     has_scalar_operand = _is_scalar_like(input_tensor_a) or _is_scalar_like(input_tensor_b)
-    input_tensor_a, input_tensor_b = _integral_float_scalars_as_int(input_tensor_a, input_tensor_b)
+    input_tensor_a, input_tensor_b = _integral_float_scalars_as_int(
+        input_tensor_a, input_tensor_b, _promotable_integer_dtypes() | _eight_bit_dtypes()
+    )
     input_tensor_a, input_tensor_b = _integer_path_scalars(input_tensor_a, input_tensor_b)
     input_tensor_a = apply_activations(input_tensor_a, input_tensor_a_activations, input_tensor_b)
     input_tensor_b = apply_activations(input_tensor_b, input_tensor_b_activations, input_tensor_a)
@@ -518,6 +544,7 @@ def _golden_function_multiply(
 ):
     # Captured before activations, which materialize a scalar operand into a tensor.
     has_scalar_operand = _is_scalar_like(input_tensor_a) or _is_scalar_like(input_tensor_b)
+    input_tensor_a, input_tensor_b = _integral_float_scalars_as_int(input_tensor_a, input_tensor_b, _eight_bit_dtypes())
     input_tensor_a, input_tensor_b = _promoted_for_float_scalar(input_tensor_a, input_tensor_b)
     input_tensor_a = apply_activations(input_tensor_a, input_tensor_a_activations, input_tensor_b)
     input_tensor_b = apply_activations(input_tensor_b, input_tensor_b_activations, input_tensor_a)

@@ -20,7 +20,6 @@ from fuser.validator import (
     ELTWISE_DIMS,
     IN0_REQUIRED,
     IN1_REQUIRED,
-    INT32_NEEDS_UNPACK_TO_DEST,
     L1_ACC_FORMAT_SUPPORTED,
     LOFI_ONLY,
     MATMUL_DIMS,
@@ -42,9 +41,10 @@ from fuser.validator import (
     SCALAR_BCAST_NO_TRANSPOSE_FACES,
     SRC_A_DIMS,
     SUB_BCAST_COL_REQUIRED,
-    SUPPORTED_SRC_A_TILE,
     TRANSPOSE_NEEDS_FULL_TILE,
     TRANSPOSE_WITHIN_FACE_REQUIRED,
+    WH_BH_FPU_FORMAT_CHECKS,
+    WH_BH_PACK_FORMAT_CHECKS,
     BinarySfpuMathSchema,
     FpuMathSchemaBase,
     OperationSchemaBase,
@@ -99,7 +99,7 @@ _reduce_col_only = reject(
 UNPACKER_MAP = {
     "UnpackerA": (
         lambda s: UnpackerA(),
-        [IN0_REQUIRED, INT32_NEEDS_UNPACK_TO_DEST, NO_TRANSPOSE_UNPACK_TO_DEST],
+        [IN0_REQUIRED, NO_TRANSPOSE_UNPACK_TO_DEST],
     ),
     "UnpackerAB": (
         lambda s: UnpackerAB(),
@@ -162,7 +162,6 @@ UNPACKER_MAP = {
 _eltwise_checks = [
     DEST_TO_SRCA_NEEDS_ACC,
     *eltwise_unpacker_rules,
-    SUPPORTED_SRC_A_TILE,
     TRANSPOSE_NEEDS_FULL_TILE,
     NO_UNPACK_TO_DEST,
     NO_COL_ROW_BCAST_32X16,
@@ -196,7 +195,6 @@ FPU_MAP = {
         [
             NO_REUSE_DEST,
             forced_unpackers("UnpackerA", "UnpackerTilizeA"),
-            SUPPORTED_SRC_A_TILE,
             DATACOPY_TILE_32X32_ONLY,
         ],
     ),
@@ -214,7 +212,6 @@ FPU_MAP = {
             NO_REUSE_DEST,
             REDUCE_PARAMS_REQUIRED,
             forced_unpackers("ReduceUnpacker", "UnpackReduceTilize"),
-            SUPPORTED_SRC_A_TILE,
         ],
     ),
     "ReduceBlockMax": (
@@ -372,6 +369,8 @@ PackEntrySchema = Union[
 
 class OperationSchema(OperationSchemaBase):
     dest_consuming_operations: ClassVar = frozenset({"TransposeDest"})
+    _fpu_format_checks: ClassVar = WH_BH_FPU_FORMAT_CHECKS
+    _pack_format_checks: ClassVar = WH_BH_PACK_FORMAT_CHECKS
 
     math: List[MathSchema] = Field(..., min_length=1)
     pack: List[PackEntrySchema] = Field(..., min_length=1)

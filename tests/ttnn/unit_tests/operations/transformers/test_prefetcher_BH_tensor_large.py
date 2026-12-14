@@ -209,7 +209,7 @@ def test_tensor_prefetcher_pipes_sized_per_consumer(device, expect_error):
     _exact_space, exact_pipes = _make_tensor_prefetcher_pipes(
         device, gather["bank_to_receivers"], exact_ring, single_sender=True
     )
-    l1_alignment = ttnn.get_l1_alignment()  # a pipe ring is a whole number of these
+    l1_alignment = ttnn.get_l1_alignment(device)  # a pipe ring is a whole number of these
     _short_space, short_pipes = _make_tensor_prefetcher_pipes(
         device, gather["bank_to_receivers"], exact_ring - l1_alignment, single_sender=True
     )

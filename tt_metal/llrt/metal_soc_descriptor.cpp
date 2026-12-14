@@ -12,6 +12,7 @@
 #include <yaml-cpp/yaml.h>
 
 #include <tt-umd/types/arch.hpp>
+#include <tt-umd/firmware_telemetry/firmware_telemetry_reader.hpp>
 #include <tt-umd/tt_device/tt_device.hpp>
 
 #include "llrt/get_platform_architecture.hpp"
@@ -27,6 +28,7 @@ constexpr uint8_t k_num_dram_endpoint_nocs = 2;
 constexpr uint8_t kMriscPortsPerWord = 8;
 constexpr uint32_t kMriscPortNibbleMask = 0xF;
 constexpr uint32_t kMriscPortHarvested = 0xF;
+}  // namespace
 
 uint32_t mrisc_port_for_channel(uint32_t mrisc_noc2axi_ports, size_t channel) {
     if (channel >= kMriscPortsPerWord) {
@@ -35,6 +37,7 @@ uint32_t mrisc_port_for_channel(uint32_t mrisc_noc2axi_ports, size_t channel) {
     return (mrisc_noc2axi_ports >> (4 * channel)) & kMriscPortNibbleMask;
 }
 
+namespace {
 // True if physical DRAM `channel` is harvested per `dram_harvesting_mask`. Single home for the
 // bit-masking convention used across the DRAM-view helpers below.
 bool is_dram_channel_harvested(uint32_t dram_harvesting_mask, size_t channel) {
@@ -248,6 +251,15 @@ tt::tt_metal::CoreCoord metal_SocDescriptor::get_physical_dram_core_from_logical
     return dram_bank_endpoint_coords[logical_coord.x][logical_coord.y];
 }
 
+uint32_t metal_SocDescriptor::get_gddr_mpfe_port(const tt::tt_metal::CoreCoord& dram_logical_core) const {
+    const tt::tt_metal::CoreCoord translated = get_physical_dram_core_from_logical(dram_logical_core);
+    const tt::umd::CoreCoord umd_logical = translate_coord_to(
+        tt::umd::CoreCoord(translated.x, translated.y, tt::CoreType::DRAM, tt::CoordSystem::TRANSLATED),
+        tt::CoordSystem::LOGICAL);
+    return blackhole_gddr_mpfe_port(
+        get_physical_channel_for_dram_view(static_cast<int>(dram_logical_core.x)), umd_logical.y);
+}
+
 tt::tt_metal::CoreCoord metal_SocDescriptor::get_logical_dram_core_for_subchannel(int dram_view, int subchannel) const {
     const int channel = static_cast<int>(get_channel_for_dram_view(dram_view));
     const tt::umd::CoreCoord phys_umd = get_dram_core_for_channel(channel, subchannel, tt::CoordSystem::TRANSLATED);
@@ -344,6 +356,22 @@ std::optional<uint32_t> read_mrisc_noc2axi_ports(tt::umd::TTDevice* tt_device) {
         return std::nullopt;
     }
     return telemetry->read_entry(kGddrMriscNoc2AxiPortTag);
+}
+
+uint32_t blackhole_gddr_mpfe_port(size_t physical_channel, size_t subchannel) {
+    constexpr size_t num_channels = 8;
+    constexpr size_t num_subchannels = 3;
+    constexpr size_t first_mirrored_channel = 4;
+    TT_FATAL(
+        physical_channel < num_channels && subchannel < num_subchannels,
+        "Blackhole GDDR has {} channels of {} subchannels, got channel {} subchannel {}",
+        num_channels,
+        num_subchannels,
+        physical_channel,
+        subchannel);
+    // MPFE P0 is tied off, so subchannels enter through P1..P3, in reverse order on channels 4..7.
+    return static_cast<uint32_t>(
+        physical_channel < first_mirrored_channel ? subchannel + 1 : num_subchannels - subchannel);
 }
 
 namespace {

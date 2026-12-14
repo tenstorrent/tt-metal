@@ -9,6 +9,7 @@
 
 #include <ttnn/tensor/types.hpp>
 #include <tt-metalium/memory/buffer/mesh_buffer.hpp>
+#include <tt-metalium/memory/tensor/mesh_tensor.hpp>
 #include <tt-metalium/workload/specification/program_spec.hpp>
 #include <tt-metalium/workload/run_args/program_run_args.hpp>
 
@@ -24,12 +25,12 @@ constexpr uint32_t TILE_H = 32;
 constexpr uint32_t TILE_W = 32;
 
 // Compute geometry parameters for the given input tensor.
-// Returns the input DFB entry size and fills:
+// Returns the input scratchpad size (one page) and fills:
 //   - geom_args: the reader's named runtime args (name, value); the set depends on the input layout
 //   - aligned_output_bytes: aligned byte size of the output indices buffer page
 uint32_t compute_geometry(
-    const Tensor& input,
-    const Tensor& out_indices,
+    const MeshTensor& input,
+    const MeshTensor& out_indices,
     std::vector<std::pair<std::string, uint32_t>>& geom_args,
     uint32_t& aligned_output_bytes) {
     const bool is_tile = (input.layout() == Layout::TILE);
@@ -95,68 +96,48 @@ uint32_t compute_geometry(
 
 ttnn::device_operation::ProgramArtifacts NonZeroIndicesProgramFactory::create_program_artifacts(
     const NonzeroParams& /*operation_attributes*/, const NonzeroInputs& tensor_args, NonzeroResult& output_tensors) {
-    const auto& input = tensor_args.input;
-    const auto& out_num_indices = std::get<0>(output_tensors);
-    const auto& out_indices = std::get<1>(output_tensors);
-    const auto& input_mesh_tensor = input.mesh_tensor();
-    const auto& out_num_indices_mesh_tensor = out_num_indices.mesh_tensor();
-    const auto& out_indices_mesh_tensor = out_indices.mesh_tensor();
+    const auto& input_mesh_tensor = tensor_args.input.mesh_tensor();
+    const auto& out_num_indices_mesh_tensor = std::get<0>(output_tensors).mesh_tensor();
+    const auto& out_indices_mesh_tensor = std::get<1>(output_tensors).mesh_tensor();
 
-    const bool is_tile = (input.layout() == Layout::TILE);
+    const bool is_tile = (input_mesh_tensor.layout() == Layout::TILE);
 
     std::vector<std::pair<std::string, uint32_t>> geom_args;
     uint32_t aligned_output_bytes = 0;
-    const uint32_t input_page_size = compute_geometry(input, out_indices, geom_args, aligned_output_bytes);
+    const uint32_t input_page_size =
+        compute_geometry(input_mesh_tensor, out_indices_mesh_tensor, geom_args, aligned_output_bytes);
 
     const NodeCoord node = {0, 0};
 
-    const tt::DataFormat input_dfb_data_format = datatype_to_dataformat_converter(input.dtype());
-    const tt::DataFormat output_dfb_data_format = datatype_to_dataformat_converter(DataType::UINT32);
-
     // Resource names
     const KernelSpecName READER{"reader"};
-    const DFBSpecName INPUT_DFB{"input"};
-    const DFBSpecName OUTPUT_DFB_0{"output_0"};
-    const DFBSpecName OUTPUT_DFB_1{"output_1"};
+    const ScratchpadSpecName INPUT_SP{"input"};
+    const ScratchpadSpecName COUNT_SP{"count"};
+    const ScratchpadSpecName INDICES_SP{"indices"};
     const TensorParamName INPUT{"input"};
     const TensorParamName OUT_NUM_INDICES{"out_num_indices"};
     const TensorParamName OUT_INDICES{"out_indices"};
 
-    // The reader is the only kernel that touches each of the three DFBs: it fills each one and is its only
-    // user. So each is self-looped (bound to the reader as both PRODUCER and CONSUMER).
+    // The reader is the only kernel that touches these buffers, and none of them passes data between kernels:
+    // the NoC fills `input` and the CPU scans it; the CPU fills `count` and `indices` and the NoC copies them
+    // out. So each is a scratchpad rather than a dataflow buffer (Quasar rejects a data-movement kernel that
+    // both fills and drains the same dataflow buffer). No data format is set: no compute kernel reads them.
 
-    // Input DFB: single-buffered (barrier is issued after each read, no overlap benefit from double-buffering)
-    DataflowBufferSpec input_dfb{
-        .unique_id = INPUT_DFB,
-        .entry_size = input_page_size,
-        .num_entries = 1,
-        .data_format_metadata = input_dfb_data_format,
-    };
+    // One input page (row-major page or tile). A barrier follows each read, so one page is enough.
+    ScratchpadSpec input_sp{.unique_id = INPUT_SP, .size_per_node = input_page_size};
+    // The count tensor's single 32-byte page.
+    ScratchpadSpec count_sp{.unique_id = COUNT_SP, .size_per_node = 32};
+    // Every index tuple, staged before one NoC write (worst case: all elements non-zero, volume x 4 x 4 bytes).
+    ScratchpadSpec indices_sp{.unique_id = INDICES_SP, .size_per_node = aligned_output_bytes};
 
-    // Output DFB 0: count tensor (32 bytes fixed)
-    DataflowBufferSpec output_dfb_0{
-        .unique_id = OUTPUT_DFB_0,
-        .entry_size = 32,
-        .num_entries = 2,
-        .data_format_metadata = output_dfb_data_format,
-    };
-
-    // Output DFB 1: indices staging buffer (worst case: all elements non-zero → volume × 4 × 4 bytes)
-    DataflowBufferSpec output_dfb_1{
-        .unique_id = OUTPUT_DFB_1,
-        .entry_size = aligned_output_bytes,
-        .num_entries = 2,
-        .data_format_metadata = output_dfb_data_format,
-    };
-
-    KernelSpec::CompilerOptions::Defines defines = {{"NUM_BYTES", std::to_string(input.element_size())}};
+    KernelSpec::CompilerOptions::Defines defines = {{"NUM_BYTES", std::to_string(input_mesh_tensor.element_size())}};
     if (is_tile) {
         defines.insert({"INPUT_IS_TILE", "1"});
     }
     // IS_FLOAT: -0.0 has a non-zero bit pattern (sign bit set, all others clear).
     // The kernel must mask the sign bit before the != 0 check so that -0.0 is
     // treated as zero, matching torch.nonzero() semantics.
-    if (is_floating_point(input.dtype())) {
+    if (is_floating_point(input_mesh_tensor.dtype())) {
         defines.insert({"IS_FLOAT", "1"});
     }
 
@@ -179,38 +160,11 @@ ttnn::device_operation::ProgramArtifacts NonZeroIndicesProgramFactory::create_pr
             {
                 .defines = std::move(defines),
             },
-        .dfb_bindings =
+        .scratchpad_bindings =
             {
-                DFBBinding{
-                    .dfb_spec_name = INPUT_DFB,
-                    .accessor_name = "input",
-                    .endpoint_type = DFBEndpointType::PRODUCER,
-                },
-                DFBBinding{
-                    .dfb_spec_name = INPUT_DFB,
-                    .accessor_name = "input",
-                    .endpoint_type = DFBEndpointType::CONSUMER,
-                },
-                DFBBinding{
-                    .dfb_spec_name = OUTPUT_DFB_0,
-                    .accessor_name = "output_0",
-                    .endpoint_type = DFBEndpointType::PRODUCER,
-                },
-                DFBBinding{
-                    .dfb_spec_name = OUTPUT_DFB_0,
-                    .accessor_name = "output_0",
-                    .endpoint_type = DFBEndpointType::CONSUMER,
-                },
-                DFBBinding{
-                    .dfb_spec_name = OUTPUT_DFB_1,
-                    .accessor_name = "output_1",
-                    .endpoint_type = DFBEndpointType::PRODUCER,
-                },
-                DFBBinding{
-                    .dfb_spec_name = OUTPUT_DFB_1,
-                    .accessor_name = "output_1",
-                    .endpoint_type = DFBEndpointType::CONSUMER,
-                },
+                ScratchpadBinding{.scratchpad_spec_name = INPUT_SP, .accessor_name = "input"},
+                ScratchpadBinding{.scratchpad_spec_name = COUNT_SP, .accessor_name = "count"},
+                ScratchpadBinding{.scratchpad_spec_name = INDICES_SP, .accessor_name = "indices"},
             },
         .tensor_bindings =
             {
@@ -225,7 +179,7 @@ ttnn::device_operation::ProgramArtifacts NonZeroIndicesProgramFactory::create_pr
     ProgramSpec spec{
         .name = "non_zero_indices",
         .kernels = {std::move(reader)},
-        .dataflow_buffers = {input_dfb, output_dfb_0, output_dfb_1},
+        .scratchpads = {input_sp, count_sp, indices_sp},
         .tensor_parameters =
             {
                 TensorParameter{.unique_id = INPUT, .spec = input_mesh_tensor.tensor_spec()},

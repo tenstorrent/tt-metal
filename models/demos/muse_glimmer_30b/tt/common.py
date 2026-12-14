@@ -32,6 +32,15 @@ def norm_compute_config(mesh_device):
     return _cfg(mesh_device, ttnn.MathFidelity.HiFi4, False)
 
 
+def decode_norm_compute_config(mesh_device):
+    return ttnn.init_device_compute_kernel_config(
+        mesh_device.arch(),
+        math_fidelity=ttnn.MathFidelity.HiFi4,
+        math_approx_mode=True,
+        fp32_dest_acc_en=False,
+    )
+
+
 def sdpa_compute_config(mesh_device):
     if LOW_PRECISION:
         return _cfg(mesh_device, ttnn.MathFidelity.HiFi2, True)

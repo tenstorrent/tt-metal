@@ -111,7 +111,11 @@ void kernel_main() {
     DataflowBuffer dfb_repack(dfb::repack);
     DataflowBuffer dfb_repack_out(dfb::repack_out);
 #endif
+    // Tile output with both gamma and beta: compute owns out0 (see the program factory), so it
+    // isn't bound here.
+#if defined(UNTILIZE_OUT) or not(defined(FUSE_GAMMA) and defined(FUSE_BETA))
     DataflowBuffer dfb_out0(dfb::out0);
+#endif
 
 #if defined(TILIZE_IN) and not defined(READER_REPACK)
     // The input shard is already in L1. Compute tilizes it without waiting but pops every page, so mark the
@@ -151,7 +155,7 @@ void kernel_main() {
     // read each scalar at datum width; bf16 keeps the cheaper full-tile trick.
     constexpr bool stats_fp32_zero_fill = (datum_size_bytes >= 4);
     if constexpr (stats_fp32_zero_fill) {
-        zero_whole_dfb(dfb::ex_external, noc);
+        zero_whole_dfb(dfb_ex_external, noc);
     }
 
 #ifdef COMPUTE_OWNS_EX_PARTIAL
@@ -336,7 +340,7 @@ void kernel_main() {
     not(not defined(UNTILIZE_OUT) and defined(FUSE_GAMMA) and defined(FUSE_BETA))
     // out0 is the output shard. Compute pushes the whole block into it and nothing reads it as a stream, so
     // drain it here once compute is done. Skipped where compute pushes nothing into out0 (repack writes it
-    // directly) and where compute also reads it back (tile output with both gamma and beta).
+    // directly) and where compute owns it (tile output with both gamma and beta).
     constexpr uint16_t out0_pages = per_core_M * per_core_N;
     dfb_out0.wait_front(out0_pages);
     dfb_out0.pop_front(out0_pages);
