@@ -1,5 +1,19 @@
 # Task 1862 (run 7267): Flash floor for sheet jobs of 4 forwards
 
+## State at 01:08 PST 12-14
+
+- Job t1862-j3 (broker job 081): rc 0 after 184 s, load 55.03. Arm c byte-equal with c of tree-dc803793a692
+  (16.08 / 16.07 / 16.14 s). The device check on the exact head is complete: all four arms byte-equal.
+  Rows are in /home/smarton/fasth3/data/flash-ref-overhead/ROWS-floor.md ("Task 1862" section).
+- Checks route: `fasth3-checks-stage yyz2-d30u08 --checks` sent nothing (rc 75): the box guard refuses while the
+  1-minute load of yyz2-d30u08 is at or over 48 (it was 49.2; other owners' device jobs). yyz2-c21u08's box guard
+  passes; its stage refresh runs detached as t1862-stage-c21 ($TTP_RUN_DIR/t1862-stage-c21.rc, log beside it).
+- Landing step, once `fasth3-checks-spill-pre <host>` passes for yyz2-d30u08 or yyz2-c21u08:
+  `bash tt-project/t1862/push1862.sh` (note to ltx-rt-mac with the push time, then `ttp push --detach` from the
+  land worktree; outputs in /home/smarton/fasth3/data/flash-ref-overhead/jobs/t1862-{note-mac,push}.out).
+  Before it: stop my separate checks run by its pid ($TTP_RUN_DIR/checks.pid, json field pid) if it still waits.
+- A preliminary result.json (status waiting) is in the run folder since 01:07 PST.
+
 ## State at 01:03 PST 12-14 (after the 6th compaction)
 
 - Job t1862-j2 (broker job 075, tree-cfce12888e58): rc 7 after 478 s, load 51.31. Arms cs4, c4, cs done:
