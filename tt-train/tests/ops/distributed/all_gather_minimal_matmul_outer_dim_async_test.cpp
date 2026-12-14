@@ -748,7 +748,7 @@ TEST_F(Mesh4x1AllGatherMinimalMatmulOuterDimAsyncTest, GatherRowsSmall) {
     sweep({1024, 512, 256}, true);
 }
 
-TEST_F(AllGatherMinimalMatmulOuterDimAsyncTest, GatherRowsBatchEntries) {
+TEST_F(Mesh4x1AllGatherMinimalMatmulOuterDimAsyncTest, GatherRowsBatchEntries) {
     Problem p = make_problem({3 * 1024, 256, 128}, true);
     p.batch = 3;
     const Operands operands = make_operands(p, true);
