@@ -447,3 +447,39 @@ arms `^D,R$`), a stage script and the gated send script (`t1908|t1916` before RE
   the stage script, the gated send script (`t1908|t1916` before RECENT in `tt-device-mcp status`).
 - Exact next step: `python tt-project/t1870/patch1870p.py`; self-test; wrapper; stage; `ttp machines change add`;
   send ONE job (`BROKER_BOX_QUIET=1`, `send.sh run yyz2-d30u08 1870 <tag> 570`); hand off `waiting` on its probe.
+
+## 15:22 PST 12-14 (run 7529, after the 6th compaction)
+
+Done in this segment (step B, the bound D and R pair job for ltx-rt-mac's contract, note 9309bb51d2fda920):
+- `patch1870p.py` was applied ONCE to `drive1870p.py` (1322 lines now; never run the patch again: its anchors are
+  gone; the unpatched driver is commit 68df2c969385).
+- `arm1870p.sh` (the wrapper: new ledger `p/forwards-p.log`, cap 2, arms exactly `D,R`, the old ledger
+  `t1896/forwards.log` named and never opened; the quiet gate before the forward and the end mark after it),
+  `stage1870p.sh` (the kit: driver, wrapper, `drive1896.py`, `drive1842.py`, `in/{R,D,D32}.npy`, `DEV.sha256`),
+  `send-p1.sh` (the ONE send: waits up to 90 min while a job of task 1908 or 1916 runs or waits in the broker,
+  refuses when p1 was sent before, then `BROKER_BOX_QUIET=1 send.sh run yyz2-d30u08 1870 p1 570`).
+- Staged on yyz2-d30u08: `/mnt/raid/smarton/fasth3-d30u08/t1870/p/` (`STAGED 3be8e54924189aa5`), change ledger
+  entry #10680 (expires 2026-12-28). A later edit of the driver or the wrapper needs `bash stage1870p.sh` again.
+- On the box, devices hidden: `arm1870p.sh x collect` 1 test collected, rc 0; `x selftest` complete, ledger 2,
+  errors none, 2 seals, rc 0; `x selfbreak1` (prompt changed before the forward: refused, ledger 0), `selfbreak2`
+  (a mandatory read fails: refused, ledger 0), `selfbreak3` (arm R's shared inputs differ: refused, ledger 1): rc 0
+  each. The real ledger is unused (0 of 2); tag p1 is unused.
+- Queue at 15:20 PST: task 1916 runs job 363 and has 364 and 365 waiting; task 1891 has 366 and 367 waiting.
+  Host load there 29 while 1916's job ran (the quiet gate waits at most 150 s for a load under 8, then the row
+  says clean: no).
+
+Exact next step:
+1. `ttp detach --step none t1870-p1 --idle-ok "waits on the yyz2-d30u08 broker" -- bash tt-project/t1870/send-p1.sh`;
+   hand off `waiting` on `ttp detach --check <run dir>/t1870-p1.rc`, wake tier standard.
+2. On the wake: the detach log's last lines (`RC <code> SECONDS <s>`, the `QUIET` row), then on the box
+   `p/out/p1/` (`run-*.log`, `dump/meta.json`, `dump/SHA256SUMS`, `forwards-p.log`). rc 75 with "nothing sent":
+   launch the same detach again (nothing was opened). A refusal before the forward (ledger 0 of 2): read the first
+   error lines and the last 20 lines; no automatic second job.
+3. `TIME voice matched ref:` note (seconds, AICLK, 1-minute host load, the QUIET row); pull the dump with
+   `ttp copy -- rsync` to `/home/smarton/fasth3/data/flash-fl-voice-cpu-ref/job-dump/`; cross-check against job 259
+   (regression only, never proof of the old prompt bytes; list each mismatch; a velocity or saved hash that
+   differs: no second job, write what differs and each set-up).
+4. One matched CPU forward 0 (authors' code, fp32, this episode's shared inputs, production-cast R rows widened),
+   `ttp detach` on the CPU box with the cores (not blx04, not yyz2-d30u08), nice 19, at most 24 threads;
+   E_D / E_R rows; `ROWS voice matched ref:` note; rows to ltx-rt-mac (`ttp note --reply e507442db34a726d`).
+5. Correct MATCHED-REF-DUMP.md section 2.3 (a hash match is a cross-check, never proof of the historical bytes).
