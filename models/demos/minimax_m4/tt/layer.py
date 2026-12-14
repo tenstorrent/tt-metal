@@ -36,6 +36,47 @@ def _no_moe_hybrid():
             os.environ.pop("M3_MOE_HYBRID_THRESHOLD", None)
 
 
+def build_moe_ffn(
+    mesh_device,
+    cfg: M4Config,
+    weights,
+    layer: int,
+    *,
+    hf,
+    ccl,
+    mesh_config,
+    seq_len_per_chip: int,
+    expert_weight_dtype=ttnn.bfloat4_b,
+    cache_path=None,
+):
+    """The MoE FFN of `layer` (M3's MLP). The ONE constructor of the tilized FFN weights: the layer and the device-free
+    cache builder (tt/build_wcache.py) both call it, so their cache files are the same."""
+    layer_cache = None if cache_path is None else f"{cache_path}/layer{layer}"
+    cache_only = False
+    if os.environ.get("M4_WCACHE_CACHE_ONLY", "0") == "1" and layer_cache is not None:
+        from .expert_bank import wcache_layer_complete
+
+        cache_only = wcache_layer_complete(layer_cache)
+    # Cache-only: M3's empty-state_dict load, every tilized FFN weight from the wcache (no router / shared /
+    # routed-expert draws, no bank). Otherwise the full state_dict (as_tensor still hits the cache if present).
+    sd = {} if cache_only else moe_state_dict(weights, layer, cfg)
+    with _no_moe_hybrid():
+        return MLP(
+            mesh_device,
+            hf,
+            sd,
+            ccl,
+            mesh_config=mesh_config,
+            expert_weight_dtype=expert_weight_dtype,
+            use_ep_moe=True,
+            ep_seq_len_per_chip=seq_len_per_chip,
+            overlap_shared_expert=False,
+            # bfp8 like decode (the checkpoint stores it FP8): deliberate change from the 12-13 bf16 runs
+            shared_weight_dtype=ttnn.bfloat8_b,
+            tensor_cache_path=layer_cache,
+        )
+
+
 class M4PrefillLayer:
     def __init__(
         self,
@@ -69,28 +110,18 @@ class M4PrefillLayer:
         mesh_config = MeshConfig(tuple(mesh_device.shape), tp=1, tp_axis=1)
         ccl = CCLManager(mesh_device, num_links=num_links, topology=topology)
         if cfg.is_moe(layer):
-            layer_cache = None if cache_path is None else f"{cache_path}/layer{layer}"
-            cache_only = False
-            if os.environ.get("M4_WCACHE_CACHE_ONLY", "0") == "1" and layer_cache is not None:
-                from .expert_bank import wcache_layer_complete
-
-                cache_only = wcache_layer_complete(layer_cache)
-            # Cache-only: M3's empty-state_dict load, every tilized FFN weight from the wcache (no router / shared /
-            # routed-expert draws, no bank). Otherwise the full state_dict (as_tensor still hits the cache if present).
-            sd = {} if cache_only else moe_state_dict(weights, layer, cfg)
-            with _no_moe_hybrid():
-                self.ffn = MLP(
-                    mesh_device,
-                    hf,
-                    sd,
-                    ccl,
-                    mesh_config=mesh_config,
-                    expert_weight_dtype=expert_weight_dtype,
-                    use_ep_moe=True,
-                    ep_seq_len_per_chip=seq_len_per_chip,
-                    overlap_shared_expert=False,
-                    tensor_cache_path=None if cache_path is None else f"{cache_path}/layer{layer}",
-                )
+            self.ffn = build_moe_ffn(
+                mesh_device,
+                cfg,
+                weights,
+                layer,
+                hf=hf,
+                ccl=ccl,
+                mesh_config=mesh_config,
+                seq_len_per_chip=seq_len_per_chip,
+                expert_weight_dtype=expert_weight_dtype,
+                cache_path=cache_path,
+            )
         else:
             self.ffn = DenseMLP(
                 mesh_device,

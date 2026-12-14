@@ -115,18 +115,25 @@ def quant_mxfp4(w: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     """[out, in] float -> (codes uint8 [out, in/2], scales uint8 [out, in/32]). OCP MX v1.0, RNE.
 
     Same values as m4quant.formats.mxfp4_quant_kn on the transpose (blocks along 'in').
+    bf16 input stays bf16 (scaling by a power of two is exact), anything else goes through fp32.
     """
     out_f, in_f = w.shape
-    b = w.float().reshape(out_f, in_f // MX_BLOCK, MX_BLOCK)
-    amax = b.abs().amax(-1)
+    b = w.reshape(out_f, in_f // MX_BLOCK, MX_BLOCK)
+    if b.dtype != torch.bfloat16:
+        b = b.float()
+    a = b.abs()
+    amax = a.amax(-1).float()
     # floor(log2(amax)) exactly: frexp gives amax = m * 2^ex with m in [0.5, 1).
     _, ex = torch.frexp(torch.where(amax > 0, amax, torch.ones_like(amax)))
     e = (ex.to(torch.int32) - 1 - 2).clamp_(-127, 127)  # emax(E2M1) = 2
-    a = b.abs() * torch.ldexp(torch.ones_like(amax), -e)[..., None]
-    # Index on the E2M1 grid, ties to the even index (0.25->0, 0.75->1.0, 1.25->1.0, 1.75->2, 2.5->2, 3.5->4, 5->4).
-    idx = (a > 0.25).to(torch.uint8) + (a >= 0.75) + (a > 1.25) + (a >= 1.75) + (a > 2.5) + (a >= 3.5) + (a > 5.0)
-    code = idx | (((b < 0) & (idx > 0)).to(torch.uint8) << 3)
-    code = code.reshape(out_f, in_f)
+    a = a * torch.ldexp(torch.ones_like(amax), -e).to(a.dtype)[..., None]
+    # E2M1 index, ties to the even index (0.25->0, 0.75->1.0, 1.25->1.0, 1.75->2, 2.5->2, 3.5->4, 5->4):
+    # count of boundaries <= a, with the '>' boundaries nudged up one ulp.
+    top = torch.tensor(9.0, dtype=a.dtype)
+    up = [torch.nextafter(torch.tensor(t, dtype=a.dtype), top).item() for t in (0.25, 1.25, 2.5, 5.0)]
+    bounds = torch.tensor([up[0], 0.75, up[1], 1.75, up[2], 3.5, up[3]], dtype=a.dtype)
+    idx = torch.bucketize(a, bounds, right=True).to(torch.uint8)
+    code = (idx | ((torch.signbit(b) & (idx > 0)).to(torch.uint8) << 3)).reshape(out_f, in_f)
     packed = code[:, 0::2] | (code[:, 1::2] << 4)
     return packed.contiguous(), (e + 127).to(torch.uint8).contiguous()
 
@@ -135,7 +142,8 @@ def dequant_mxfp4(packed: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
     """(uint8 [out, in/2], uint8 [out, in/32]) -> bf16 [out, in] (exact)."""
     out_f = packed.shape[0]
     code = torch.stack((packed & 0xF, packed >> 4), -1).reshape(out_f, -1)
-    mag = E2M1[(code & 7).long()]
+    e2m1 = torch.tensor([0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0])  # local: cache transforms hash this code
+    mag = e2m1[(code & 7).long()]
     val = torch.where((code & 8) != 0, -mag, mag)
     e = scale.to(torch.int32) - 127
     val = val.reshape(out_f, -1, MX_BLOCK) * torch.ldexp(torch.ones(e.shape), e)[..., None]
