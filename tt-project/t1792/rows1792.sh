@@ -1,5 +1,5 @@
 #!/bin/bash
-# rows1792.sh put | cmp CASE | small CASE | clips CASE | all CASE   (task 1792; CASE: text, fl, text4, fl4)
+# rows1792.sh put | cmp CASE | own CASE | small CASE | clips CASE | all CASE   (task 1792; CASE: text, fl, text4, fl4)
 # The rows of our Flash port against the authors' CPU reference, made where the files are: the per-forward dumps
 # (0.5 GB a case) stay on yyz2-c21u08 and are compared there; only clips, records and the rows come back.
 #   put         copy cmp1792.py to /mnt/raid/smarton/fasth3-t1792/cmp/ (ttp copy rsync, a few KB)
@@ -40,6 +40,12 @@ nice -n 19 env OMP_NUM_THREADS=2 MKL_NUM_THREADS=2 venv/bin/python -I cmp/cmp179
   --forwards $FW --arms ${ARMS// /,} --noise noise-$KIND-s42 --out cmp/$C-forwards.jsonl > cmp/$C-forwards.txt.new 2>&1; rc=\$?
 mv cmp/$C-forwards.txt.new cmp/$C-forwards.txt; cat cmp/$C-forwards.txt; echo \"cmp $C: rc \$rc, reference DONE \$(ls $REF/DONE 2> /dev/null | wc -l)\"; exit \$rc"
 }
+do_own() {
+  # before a case's reference exists: our sparse arms against our own dense arm (the reference columns print "-")
+  timeout 280 $SSH $A "cd $TB && mkdir -p cmp/no-ref && nice -n 19 env OMP_NUM_THREADS=2 MKL_NUM_THREADS=2 venv/bin/python -I cmp/cmp1792.py \
+  --dev dev-out/$C --ref cmp/no-ref --case $KIND --forwards $FW --arms ${ARMS// /,} --noise noise-$KIND-s42 --out cmp/$C-own.jsonl > cmp/$C-own.txt 2>&1; rc=\$?
+grep -E 'against our own dense arm|Traceback|Error' cmp/$C-own.txt | cut -c1-400; echo \"own $C: rc \$rc\"; exit \$rc"
+}
 do_small() {
   mkdir -p $D/dev-$C-s42 $D/ref-$C-s42 $D/rows
   $TTP copy -- "${RS[@]}" --exclude='*.npy' --exclude='*.yuv' --exclude=frames/ --exclude=tmp/ --exclude=noise/ --exclude=pid \
@@ -78,6 +84,7 @@ put)
   $TTP copy -- "${RS[@]}" $X/cmp1792.py $A:$TB/cmp/
   timeout 60 $SSH $A "sha256sum $TB/cmp/cmp1792.py | cut -c1-16"; sha256sum $X/cmp1792.py | cut -c1-16 ;;
 cmp)   setcase "${2:-}"; do_cmp ;;
+own)   setcase "${2:-}"; do_own ;;
 small) setcase "${2:-}"; do_small ;;
 clips) setcase "${2:-}"; do_clips ;;
 all)   setcase "${2:-}"; do_cmp || echo "cmp $C: rc $?"; do_small; do_clips ;;
