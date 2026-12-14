@@ -126,3 +126,19 @@ def test_bounded_gather_is_read_from_this_models_full_layers(monkeypatch):
     kimi = SimpleNamespace(attention=SimpleNamespace(mla=layer(4).attention))
     rt.model.layers = [layer(8), kimi]
     assert rt._full_layer_gather_buffer_bounded()
+
+
+@pytest.mark.parametrize(
+    "bounded, start, dispatching",
+    [(True, None, True), (False, None, False), (True, 0, False), (True, 8, True), (False, 8, True)],
+)
+def test_a_chunk_without_a_host_start_replays_dispatching_when_bounded(bounded, start, dispatching):
+    """One-chunk replay: the start decides on the host; with the start only on device, the dispatching capture when
+    the gather buffer may hold too few rows for the prefix."""
+    rt = object.__new__(TtPrefillRuntime)
+    rt._dispatch_captures = (object(), {})
+    rt._full_layer_gathers_bounded = bounded
+    rt._full_layers_planner = lambda: SimpleNamespace(full_layers_from=8)
+    assert rt._chunk_replays_dispatching(start) == dispatching
+    rt._dispatch_captures = None
+    assert not rt._chunk_replays_dispatching(start)

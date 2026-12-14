@@ -1429,6 +1429,16 @@ class TtPrefillRuntime:
         planner = self._full_layers_planner()
         return planner is not None and start is not None and start >= planner.full_layers_from
 
+    def _chunk_replays_dispatching(self, actual_start: Optional[int]) -> bool:
+        """Whether a one-chunk traced forward replays the capture with full layers dispatching. Without a host start
+        (it is only in metadata_msg), it does when the gather buffer may hold too few rows for the prefix: its full
+        layers serve every start."""
+        if self._dispatch_captures is None:
+            return False
+        if actual_start is None:
+            return self._full_layer_gathers_bounded
+        return self._dispatches_at(actual_start)
+
     def _full_layer_gather_buffer_bounded(self) -> bool:
         """Whether a full layer of this model with the dispatch cutoff gathers into a buffer with fewer rows than its
         cache: then a forward with a chunk past the cutoff must replay the dispatching capture."""
@@ -2404,11 +2414,6 @@ class TtPrefillRuntime:
                         f"_prepare_llama4_scale_offsets)."
                     )
                 ttnn.copy(src, self._trace_metadata.llama4_scale)
-            if actual_start is None and self._full_layer_gathers_bounded:
-                raise RuntimeError(
-                    "use_trace: past the full-layer dispatch cutoff only the dispatching capture holds the chunk's KV "
-                    "prefix, and choosing it needs this chunk's actual_start on host"
-                )
             self._stage_trace_inputs(input_tensor, metadata_msg, mtp_tokens, mtp_id_segments)
             if indexer_indices is not None:
                 if self._extras_are_caller_filled:
@@ -2418,8 +2423,9 @@ class TtPrefillRuntime:
                 else:
                     ttnn.copy(indexer_indices, self._trace_indices_in)
                     ttnn.deallocate(indexer_indices)
-            dispatching = self._dispatch_captures is not None and self._dispatches_at(actual_start)
-            (self._dispatch_captures[0] if dispatching else self._controller).replay(variant=mtp_variant)
+            (self._dispatch_captures[0] if self._chunk_replays_dispatching(actual_start) else self._controller).replay(
+                variant=mtp_variant
+            )
 
             # Non-last rank: return the persistent output activation (replay just refreshed it) for the
             # driver to forward downstream over D2D. Last/single rank: the populated KV cache is the output.
