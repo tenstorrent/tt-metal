@@ -189,8 +189,8 @@ void kernel_main() {
     DataflowBuffer dfb_scaler_c(dfb_in_4);
     DataflowBuffer dfb_eps(dfb::eps);
 
-    const uint32_t single_tile_size_bytes = dfb_out.get_tile_size();
-    const uint32_t input_mask_single_tile_size_bytes = dfb_input_mask.get_tile_size();
+    const uint32_t single_tile_size_bytes = dfb_out.get_entry_size();
+    const uint32_t input_mask_single_tile_size_bytes = dfb_input_mask.get_entry_size();
 #ifdef UNTILIZE_OUT
     constexpr uint32_t tile_hw = get_arg(args::tile_hw);
     constexpr uint32_t tile_height = tile_hw / tile_width;
@@ -342,7 +342,7 @@ void kernel_main() {
 
 #ifdef FUSE_GAMMA
                 if constexpr (fuse_gamma) {
-                    const uint32_t gamma_tile_bytes = dfb_gamma.get_tile_size();
+                    const uint32_t gamma_tile_bytes = dfb_gamma.get_entry_size();
                     const uint32_t gamma_element_bytes = gamma_tile_bytes / tt::constants::TILE_HW;
                     const auto gamma = TensorAccessor(tensor::gamma);
 
@@ -369,7 +369,7 @@ void kernel_main() {
 
 #ifdef FUSE_BETA
                 if constexpr (fuse_beta) {
-                    const uint32_t beta_tile_bytes = dfb_beta.get_tile_size();
+                    const uint32_t beta_tile_bytes = dfb_beta.get_entry_size();
                     const uint32_t beta_element_bytes = beta_tile_bytes / tt::constants::TILE_HW;
                     const auto beta = TensorAccessor(tensor::beta);
 
