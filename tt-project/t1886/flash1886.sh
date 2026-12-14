@@ -27,13 +27,18 @@ F=$S/flash
 case $SIDE in
   before) W=$T/tree-cfce12888e58 FULL=cfce12888e58c3c4ad3cd104fcbef91d12ac13e3 SUMS=$T/tree-cfce12888e58.changed.sha256 ;;
   after) W=$T/tree-759b1ee379de FULL=759b1ee379de275fd32666144c8dac89e23bd5d5 SUMS=$Q/tree-759b1ee379de.changed.sha256 ;;
-  *) echo "flash1886: no side $SIDE (before, after)"; exit 2 ;;
+  ab) W=$T/tree-759b1ee379de FULL=759b1ee379de275fd32666144c8dac89e23bd5d5 SUMS=$Q/tree-759b1ee379de.changed.sha256 ;; # both pad policies in one process: drive1886ab.py
+  *) echo "flash1886: no side $SIDE (before, after, ab)"; exit 2 ;;
 esac
 case $CELL in
   ref) IN=$S/in/voice DRV=$Q/bin/drive1842.py KEY=test_t1809 ;;
   fl) IN=$T/t1870/in/hedgehog DRV=$Q/bin/drive1886fl.py KEY=test_t1886 ;;
   *) echo "flash1886: no cell $CELL (ref, fl)"; exit 2 ;;
 esac
+if [ $SIDE = ab ]; then
+  [ $CELL = ref ] || { echo "flash1886: side ab has cell ref only"; exit 2; }
+  DRV=$Q/bin/drive1886ab.py KEY=test_t1886ab
+fi
 O=$Q/out/$SIDE/$CELL
 [ "$(hostname -s)" = bh-glx-803-d30u08 ] || { echo "flash1886: not yyz2-d30u08: nothing opened"; exit 75; }
 [ ! -e $T/HOLD ] && [ ! -e $T/NOT-USABLE ] || { echo "flash1886: HOLD or NOT-USABLE: nothing opened"; exit 75; }
@@ -74,6 +79,7 @@ left=$((DL - NOW - 15))
 [ "$left" -ge 300 ] || { echo "flash1886: $left s left, 300 wanted: nothing opened"; exit 75; }
 # the clips this job is set against, from the same noise
 CMP=
+[ $SIDE != ab ] || CMP="after=$Q/out/after/$CELL"
 if [ $SIDE = after ]; then
   if [ -e "$Q/out/before/$CELL/done" ]; then CMP="before=$Q/out/before/$CELL"; else echo "flash1886: side before of cell $CELL is not done: these rows carry no compare against it"; fi
 fi
