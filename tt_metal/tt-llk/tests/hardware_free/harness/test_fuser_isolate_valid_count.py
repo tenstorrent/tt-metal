@@ -1,6 +1,9 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent AI ULC
 # SPDX-License-Identifier: Apache-2.0
-"""A Quasar isolate run mocks one valid per tile the real unpack call unpacks, or the other thread waits forever."""
+"""A Quasar isolate run mocks one valid per tile the real unpack call unpacks, or the other thread waits forever.
+
+SFPU_ISOLATE runs no Dest handoff between math and pack, as every skip_sync run type did on main.
+"""
 
 from __future__ import annotations
 
@@ -25,16 +28,18 @@ from helpers.llk_params import PerfRunType
 from helpers.test_config import TestConfig
 TestConfig.CHIP_ARCH = get_chip_architecture()
 rows = []
-for name in ("pack_untilize", "pack_untilize_32b"):
-    for case, config in validated_fuser_configs(name, FuserConfigSchema.load_definition(name)):
+for name, limit in (("pack_untilize", None), ("pack_untilize_32b", None), ("sfpu_unary", 1)):
+    for index, (case, config) in enumerate(validated_fuser_configs(name, FuserConfigSchema.load_definition(name))):
+        if limit is not None and index >= limit:
+            break
         config.operand_registry.allocate_l1_addresses()
         g = config.global_config
         kernels = {}
-        for run_type in (None, PerfRunType.MATH_ISOLATE, PerfRunType.UNPACK_ISOLATE):
+        for run_type in (None, PerfRunType.MATH_ISOLATE, PerfRunType.UNPACK_ISOLATE, PerfRunType.SFPU_ISOLATE):
             g.profiler_enabled = run_type is not None
             g.perf_run_type = run_type
             kernels[run_type.name if run_type else "FUNCTIONAL"] = generate_kernels(config)
-        rows.append([case, kernels])
+        rows.append([name, case, kernels])
 print("ROWS" + json.dumps(rows))
 """
 
@@ -63,10 +68,36 @@ def _rows():
 def test_untilize_isolate_mocks_one_valid_per_unpacked_tile():
     rows = _rows()
     assert rows
-    for case, kernels in rows:
+    for name, case, kernels in rows:
+        if not name.startswith("pack_untilize"):
+            continue
         tiles = set(INIT_TILES.findall(kernels["FUNCTIONAL"]["unpack"]))
         assert tiles == {"1"}, (case, tiles)
         set_counts = set(SET_VALID.findall(kernels["MATH_ISOLATE"]["unpack"]))
         clear_counts = set(CLEAR_VALID.findall(kernels["UNPACK_ISOLATE"]["math"]))
         assert set_counts == tiles, (case, "MATH_ISOLATE", set_counts)
         assert clear_counts == tiles, (case, "UNPACK_ISOLATE", clear_counts)
+
+
+# Dest handoff and sync set-up the idle math and pack threads must not emit in SFPU_ISOLATE: the TRISC3 SFPU works in
+# Dest alone, so a section done would post, SEMGET or ZEROACC a half the SFPU is using.
+SFPU_ISOLATE_FORBIDDEN = re.compile(
+    r"section_done|t6_semaphore_\w+|_llk_math_pack_sync_init_"
+)
+
+
+def test_sfpu_isolate_emits_no_dest_sync():
+    rows = _rows()
+    assert any(name == "sfpu_unary" for name, _, _ in rows)
+    for name, case, kernels in rows:
+        for thread in ("math", "pack"):
+            source = kernels["SFPU_ISOLATE"][thread]
+            found = SFPU_ISOLATE_FORBIDDEN.findall(source)
+            assert not found, (name, case, thread, found)
+        # The other run types keep the handoff their stand-ins rely on.
+        if name == "sfpu_unary":
+            assert "_llk_math_dest_section_done_" in kernels["FUNCTIONAL"]["math"], case
+            assert (
+                "_llk_pack_dest_semaphore_section_done_"
+                in kernels["FUNCTIONAL"]["pack"]
+            ), case

@@ -58,9 +58,13 @@ def math_pack_sync_init(config: "GlobalConfig", operation: "L1Operation") -> str
     if operation.stage_id != 1:
         return ""
     code = ""
-    # The member tests init the math-pack sync for the runs that use it: not PACK_ISOLATE, and UNPACK_ISOLATE only
-    # when its stand-in lender runs the section done (unpack to Dest).
-    if config.perf_run_type != PerfRunType.PACK_ISOLATE and (
+    # The member tests init the math-pack sync for the runs that use it: not PACK_ISOLATE, not SFPU_ISOLATE (no
+    # section done on either thread), and UNPACK_ISOLATE only when its stand-in lender runs the section done
+    # (unpack to Dest).
+    if config.perf_run_type not in (
+        PerfRunType.PACK_ISOLATE,
+        PerfRunType.SFPU_ISOLATE,
+    ) and (
         config.perf_run_type != PerfRunType.UNPACK_ISOLATE
         or config.quasar_unpack_to_dest
     ):
@@ -92,7 +96,8 @@ def math_dest_section_done(config: "GlobalConfig", operation: "L1Operation") -> 
         if config.skip_sync:
             return ""
         return f"_llk_math_set_dvalid_<p_cleardvalid::FPU, {dest_sync}>();\n"
-    if config.perf_run_type == PerfRunType.PACK_ISOLATE or (
+    # SFPU_ISOLATE runs no Dest handoff between math and pack, as every skip_sync run type did on main.
+    if config.perf_run_type in (PerfRunType.PACK_ISOLATE, PerfRunType.SFPU_ISOLATE) or (
         config.perf_run_type == PerfRunType.UNPACK_ISOLATE
         and not config.uses_unpack_to_dest_sync
     ):

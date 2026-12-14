@@ -82,7 +82,11 @@ def packer_dest_section_done(config: "GlobalConfig", operation: "L1Operation") -
         if config.skip_sync:
             return ""
         return f"_llk_pack_dest_dvalid_section_done_<{dest_sync}, {dest_acc}>();\n"
-    if config.perf_run_type in (PerfRunType.UNPACK_ISOLATE, PerfRunType.MATH_ISOLATE):
+    if config.perf_run_type in (
+        PerfRunType.UNPACK_ISOLATE,
+        PerfRunType.MATH_ISOLATE,
+        PerfRunType.SFPU_ISOLATE,
+    ):
         return ""
     code = ""
     if config.perf_run_type == PerfRunType.PACK_ISOLATE:
