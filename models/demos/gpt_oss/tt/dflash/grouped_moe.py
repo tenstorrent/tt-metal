@@ -38,6 +38,12 @@ MAX_SLOTS = 72  # sum over experts of ceil(count / 32) <= 256 x 5 / 32 + 32 (a B
 MAXS = 8  # slots per expert (256 rows); the down's A_g block (an expert with more: in groups of MAXS, gmoe_down_*)
 
 
+# DFLASH_COMBINE_1D_RT: passes of at most this many 32-row tiles run the combine as a 1D matmul (Pw multicast, the
+# hidden columns split over up to 90 cores) instead of the 10 x rows / 32 core 2D one (0: off, default; 2: lane 4 -1.7%,
+# lane 8 -2.5%, bit-identical)
+COMBINE_1D_MAX_RT = int(__import__("os").environ.get("DFLASH_COMBINE_1D_RT", "0"))
+
+
 def max_slots(rows):
     """The slots of a rows-row pass: rows x 5 / 32 + 31 at most routed (each expert's last slot partly full) + the bias
     slot, rounded up to a multiple of 8 (the combine's 8-tile K blocks; X_g's 8 core rows) and, for more than 256 rows,
@@ -204,6 +210,14 @@ class GroupedMoE:
         self.gather_pc = _pc2d(10, self.xr, bw, pm, self.kt // 10, 3)
         gy = min(kt_r, 8)
         self.combine_pc = _pc2d(10, gy, 8, kt_r // gy, self.kt // 10, 3)
+        if kt_r <= COMBINE_1D_MAX_RT:  # (a small pass: the 2D grid is only 10 x rows / 32 cores)
+            g = self.mesh.compute_with_storage_grid_size()
+            n_cores = max(c for c in range(1, g.x * g.y + 1) if self.kt % c == 0 and c <= g.x * (g.y - 1))
+            self.combine_pc = ttnn.MatmulMultiCoreReuseMultiCast1DProgramConfig(
+                compute_with_storage_grid_size=ttnn.CoreCoord(g.x, -(-n_cores // g.x)), in0_block_w=8,
+                out_subblock_h=1, out_subblock_w=1, out_block_h=kt_r, out_block_w=self.kt // n_cores, per_core_M=kt_r,
+                per_core_N=self.kt // n_cores, fuse_batch=True, fused_activation=None, mcast_in0=True,
+            )  # fmt: skip
 
     def _relayout(self, src0, src1, units, page, down, split=1):
         """Every unit's weight tiles into one contiguous page (fused_decode/kernels/gmoe_relayout.cpp): a [units, page]

@@ -19,6 +19,7 @@ Every helper keeps each user's rows bit-identical to the batch-1 prefill of that
 import torch
 
 import ttnn
+from models.demos.gpt_oss.tt.topo import ring_topology as _ring_topology
 from models.tt_transformers.tt.ccl import get_num_links
 
 # Per-device input size up to which ttnn.reduce_scatter (and the reduce-scatter half of ttnn.all_reduce) takes the
@@ -79,7 +80,7 @@ def _input_bytes(x):
     return lead * (shape[-2] // ttnn.TILE_SIZE) * (shape[-1] // ttnn.TILE_SIZE) * tile_bytes
 
 
-def ring_reduce_scatter(x, cluster_axis, num_links, topology=ttnn.Topology.Ring, memory_config=None):
+def ring_reduce_scatter(x, cluster_axis, num_links, topology=_ring_topology(), memory_config=None):
     """ttnn.reduce_scatter (dim 2) of a prefill partial sum, with RING_REDUCE_SCATTER_CHUNKS_PER_SYNC where the call
     takes the ring anyway. Any hyperparameter turns off the direct (one-shot) op in ttnn.reduce_scatter, which sums in
     another order, so an input of at most DIRECT_REDUCE_SCATTER_MAX_BYTES per device (or of unknown size, or another
@@ -133,7 +134,7 @@ def per_user_reduce(x, batch_size, cluster_axis, num_links, scatter=False):
         out = ttnn.all_reduce(
             xb,
             num_links=num_links,
-            topology=ttnn.Topology.Ring,
+            topology=_ring_topology(),
             cluster_axis=cluster_axis,
             memory_config=ttnn.DRAM_MEMORY_CONFIG,
         )
@@ -171,7 +172,7 @@ def _all_gather_rows(x, cluster_axis, ccl_manager):
         dim=2,
         cluster_axis=cluster_axis,
         mesh_device=ccl_manager.mesh_device,
-        topology=ttnn.Topology.Ring,
+        topology=_ring_topology(),
         multi_device_global_semaphore=ccl_manager.get_ag_ping_pong_semaphore(),
         num_links=batched_reduce_links(ccl_manager, cluster_axis),
         memory_config=ttnn.DRAM_MEMORY_CONFIG,
@@ -262,7 +263,7 @@ def last_token_rows(hidden, last_token_idx, seq_len, mesh_device, cluster_axis=N
     if num_dev > 1:
         summed = ttnn.all_reduce(
             picked,
-            topology=ttnn.Topology.Ring,
+            topology=_ring_topology(),
             cluster_axis=cluster_axis,
             memory_config=ttnn.DRAM_MEMORY_CONFIG,
         )

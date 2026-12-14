@@ -26,6 +26,18 @@ def prefill_residual_bf16():
     return flag("GPT_OSS_PREFILL_RESIDUAL_BF16")
 
 
+def _safe_move(t):
+    """ttnn.move (defragments DRAM on long prefills), skipped when its circular buffers do not fit below the resident
+    L1 (the batch-1 DFlash runner's buffers): the move is only an allocation aid, and the clash is raised when the
+    program is built, before anything is enqueued."""
+    try:
+        return ttnn.move(t)
+    except RuntimeError as e:
+        if "clash with L1 buffers" not in str(e):
+            raise
+        return t
+
+
 class DecoderLayer:
     def __init__(
         self,
@@ -289,15 +301,36 @@ class DecoderLayer:
         batch_size > 1 (batched prefill): residual holds rows d * S / TP onward of each of the B users, stacked by
         user ([1, 1, B * S / TP, H]); the gathers and reduce-scatters keep that layout (batched_prefill.py)."""
         cluster_axis = self.self_attn.mesh_config.tp_axis
+        from .attention import prefill as _apf_
+
+        _ot = _apf_.OPTIME and (
+            _apf_.CHUNK is not None or _apf_.FRESH_ON
+        )  # (diagnosis: a resumed prefill's per-part device time)
+
+        def _mark(name, _s=[None]):
+            if not _ot:
+                return
+            import time as _tm_
+
+            ttnn.synchronize_device(self.mesh_device)
+            t = _tm_.perf_counter()
+            if name is not None and _s[0] is not None:
+                k = ("swa_" if self.self_attn.config.sliding_window else "full_") + name
+                _apf_.OPT_ACC[k] = _apf_.OPT_ACC.get(k, 0.0) + (t - _s[0]) * 1e3
+            _s[0] = t
+
+        _mark(None)
         if self.capture_input is not None:  # DFlash: the previous layer's output, split by rows over the mesh row
             self.capture_input(residual, rows_split=True)
+        _mark("tap")
         if residual.shape[-2] * self.self_attn.mesh_config.tp > 32 * 1024:
             # As in __call__: reallocate the residual to limit DRAM fragmentation on long prefills.
-            residual = ttnn.move(residual)
+            residual = _safe_move(residual)
         x = self.input_layernorm(residual)
         x_full = gather_users(x, batch_size, cluster_axis, self.self_attn.ccl_manager)
         x.deallocate(True)
         seqlen = x_full.shape[-2] // batch_size  # per-user length, as in __call__
+        _mark("norm_gather")
         attn_rows = self.self_attn(
             x_full,
             rope_mats=position_embeddings,
@@ -308,6 +341,7 @@ class DecoderLayer:
             batch_size=batch_size,
             sequence_parallel=True,
         )
+        _mark("attn")
         # x_full is consumed (deallocated) by the attention's QKV projection.
         # Post-attention residual add as in __call__: bf16 output up to 32K, bf8 in place above.
         if seqlen <= 32 * 1024 and attn_rows.dtype == ttnn.bfloat8_b:
@@ -318,11 +352,14 @@ class DecoderLayer:
         residual.deallocate(True)
         residual = hidden
         x = self.post_attention_layernorm(residual)
+        _mark("add_norm2")
         moe_rows = self.mlp.prefill_sequence_parallel(x, cluster_axis, batch_size)
         x.deallocate(True)
+        _mark("moe")
         # bf8 in place whatever GPT_OSS_PREFILL_RESIDUAL_BF16 (prefill_residual_bf16 above)
         hidden = ttnn.add(residual, moe_rows, output_tensor=moe_rows)
         residual.deallocate(True)
+        _mark("add")
         return hidden
 
     def __call__(
@@ -350,14 +387,34 @@ class DecoderLayer:
         seqlen = hidden_states.shape[-2]
         if seqlen > 32 * 1024:
             # Reallocate hidden states to prevent memory fragmentation.
-            hidden_states = ttnn.move(hidden_states)
+            hidden_states = _safe_move(hidden_states)
 
         # hidden_states: [1, 1, tokens/num_rows, hidden_size/num_columns]
         # residual: [1, 1, tokens/num_rows, hidden_size/num_columns]
+        from .attention import prefill as _apf_
+
+        _ot = _apf_.OPTIME and (
+            _apf_.CHUNK is not None or _apf_.FRESH_ON
+        )  # (diagnosis: a resumed prefill's per-part device time)
+        if _ot:
+            import time as _tm_
+
+            def _mark(name, _s=[None]):
+                ttnn.synchronize_device(self.mesh_device)
+                t = _tm_.perf_counter()
+                if _s[0] is not None:
+                    _apf_.OPT_ACC[name] = _apf_.OPT_ACC.get(name, 0.0) + (t - _s[0]) * 1e3
+                _s[0] = t
+
+            _mark(None)
         if self.capture_input is not None:  # DFlash: the previous layer's output, one row per token
             self.capture_input(hidden_states)
+        if _ot:
+            _mark("tap")
         residual = hidden_states
         hidden_states_post_norm = self.input_layernorm(hidden_states)
+        if _ot:
+            _mark("norm1")
 
         # additional all_gather (cluster_axis=1) to get [1, 1, global_batch//num_rows, hidden_size]
         # hidden_states_post_norm: [1, 1, tokens/num_rows, hidden_size]
@@ -372,6 +429,8 @@ class DecoderLayer:
             batch_size=batch_size,
         )
         hidden_states_post_norm.deallocate(True)
+        if _ot:
+            _mark("attn")
 
         # after reduce scatter at end of attn: [1, 1, global_batch//num_rows, hidden_size/num_columns]
         # Per-user length, as attention/prefill.py gates its activation dtype on: with batch > 1 the total token count
@@ -392,8 +451,12 @@ class DecoderLayer:
         # another all_gather (cluster_axis=1) to get [1, 1, global_batch//num_rows, hidden_size]
 
         # diff with llama: router scores
+        if _ot:
+            _mark("add_norm2")
         hidden_states = self.mlp(hidden_states_post_norm, is_decode=is_decode, batch_size=batch_size)
         hidden_states_post_norm.deallocate(True)
+        if _ot:
+            _mark("mlp")
 
         # TODO: replace all_reduce at end of MLP with reduce_scatter so we get [1, 1, global_batch//num_rows, hidden_size/num_columns]
         if (

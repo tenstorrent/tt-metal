@@ -24,6 +24,10 @@
 
 #include "api/dataflow/dataflow_api.h"
 
+#ifndef RN_ARW
+#define RN_ARW 1
+#endif
+
 void kernel_main() {
     const uint32_t y_addr = get_common_arg_val<uint32_t>(0);
     const uint32_t g_addr = get_common_arg_val<uint32_t>(1);
@@ -131,19 +135,24 @@ void kernel_main() {
         const uint32_t rt = m * RN_MPC + mi;
         // the all-reduce output's NB tiles of row tile rt (RN_YPARTS: the output in parts of RN_YPART_RT row tiles,
         // part p > 0's address at common arg RN_YPART_ARG + p - 1)
+        // (RN_ARW column tiles per width shard: tile (rt, c) on shard core c / RN_ARW, at row-major tile index
+        // rt RN_ARW + c % RN_ARW of the shard)
 #ifdef RN_YPARTS
         const uint32_t yp = rt / RN_YPART_RT;
-        const uint32_t y_row =
-            (yp == 0 ? y_addr : get_common_arg_val<uint32_t>(RN_YPART_ARG + yp - 1)) + (rt % RN_YPART_RT) * tile;
+        const uint32_t y_base = yp == 0 ? y_addr : get_common_arg_val<uint32_t>(RN_YPART_ARG + yp - 1);
+        const uint32_t y_rt = rt % RN_YPART_RT;
 #else
-        const uint32_t y_row = y_addr + rt * tile;
+        const uint32_t y_base = y_addr;
+        const uint32_t y_rt = rt;
 #endif
         cb_reserve_back(cb_y, NB);
         const uint32_t yl1 = get_write_ptr(cb_y);
         for (uint32_t j = 0; j < NB; ++j) {
             const uint32_t c = nb * NB + j;
-            const uint32_t w = get_common_arg_val<uint32_t>(noc_arg + c / 2) >> (16 * (c % 2));
-            noc_async_read(get_noc_addr((w >> 8) & 0xFF, w & 0xFF, y_row), yl1 + j * tile, tile);
+            const uint32_t sc = c / RN_ARW;
+            const uint32_t w = get_common_arg_val<uint32_t>(noc_arg + sc / 2) >> (16 * (sc % 2));
+            const uint32_t y_tile = y_base + (y_rt * RN_ARW + c % RN_ARW) * tile;
+            noc_async_read(get_noc_addr((w >> 8) & 0xFF, w & 0xFF, y_tile), yl1 + j * tile, tile);
         }
         noc_async_read_barrier();
         cb_push_back(cb_y, NB);

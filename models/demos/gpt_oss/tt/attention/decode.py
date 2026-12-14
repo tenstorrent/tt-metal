@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import ttnn
+from models.demos.gpt_oss.tt.topo import ring_topology as _ring_topology
 
 from ..fused_decode.config import (
     OPROJ_DECODE_WEIGHT_DTYPE,
@@ -317,7 +318,7 @@ def decode_forward(
         tt_out = ttnn.all_reduce(
             tt_out,
             num_links=ccl_manager.num_links,
-            topology=ttnn.Topology.Ring,
+            topology=_ring_topology(),
             cluster_axis=mesh_config.tp_axis,
             memory_config=ttnn.L1_MEMORY_CONFIG,
         )

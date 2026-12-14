@@ -171,9 +171,17 @@ class MoEFused:
         gd = _noc(mesh, self.G) + _noc(mesh, self.D)
         router_rt = [ctr, len(gd)] + [v for p in gd for v in (p.x, p.y)]
         P = SPLIT_PRED_P if split else PRED_P
+        if self.router.rows == 16:  # (DFLASH_B1_LOOK16: the 16-row CBs leave L1 for one predicted expert fewer)
+            P -= 1
         pred_addr = self.pred.buffer_address() + 32 * layer
         pdef = [("MOE_PRED", str(P)), ("MOE_PRED_SEM", "4"), ("MOE_PRED_CB", "6")]
         router_rt += [pred_addr, 2 * (self.G.num_cores() + self.D.num_cores())]
+        cut_def = []
+        cb_ = getattr(self, "cut_buf", None)
+        if cb_ is not None:
+            cc = mesh.worker_core_from_logical_core(ttnn.CoreCoord(0, 0))
+            router_rt += [cc.x, cc.y, cb_.buffer_address()]
+            cut_def = [("MOE_CUT", str(128 + 64 * self.router.rows + 128 + 64 * self.router.rows))]
         rprog, rio = self.router(
             pending,
             router_ws,
@@ -184,7 +192,8 @@ class MoEFused:
             + self.split_defines
             + pdef
             + [("MOE_EARLY_UNION", "1")]
-            + ([("MOE_EXACT_TOP1", "1")] if split else []),
+            + ([("MOE_EXACT_TOP1", "1")] if split else [])
+            + cut_def,
             extra_writer_rt=router_rt,
         )
         x = pending.x

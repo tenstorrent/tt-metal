@@ -34,7 +34,11 @@
 #ifndef ROWS
 #define ROWS 1
 #endif
+#ifdef ROW_HALVES
+constexpr uint32_t kRowIters = 4;  // 16 rows as two [8, 32] tiles (DFLASH_B1_LOOK16): 8 rows per SFPU pass
+#else
 constexpr uint32_t kRowIters = ROWS <= 4 ? 2 : ROWS / 2;
+#endif
 ALWI void mul_rows(uint32_t a, uint32_t b, uint32_t out) {
     MATH((SFPU_BINARY_CALL(
         DST_SYNC_MODE,
@@ -78,6 +82,77 @@ void kernel_main() {
     custom_mm_block_init<transpose, dest_layout>(cb_in0, cb_w, cb_out);
 
     bool rope_inputs = false;
+#ifdef ROW_HALVES
+    // ROW_HALVES = 2 (16 rows): in0 holds half 0's kt tiles then half 1's; each column gives two [8, 32] tiles (rows
+    // 0-7, 8-15), rotated one at a time with half h's cos / sin tiles (cb_cs pages 2 h head_tiles + ..)
+    static_assert(ROW_HALVES == 2, "two 8-row halves");
+    cb_wait_front(cb_in0, 2 * kt);
+    for (uint32_t c = 0; c < cols; ++c) {
+        const uint32_t n = get_arg_val<uint32_t>(c);
+        const bool rope = n < rope_cols;
+        tile_regs_acquire();
+        cb_wait_front(cb_w, kt);
+        custom_mm_block<dest_layout>(cb_in0, cb_w, 0, 0, 0, kt);
+        custom_mm_block<dest_layout>(cb_in0, cb_w, kt, 0, 1, kt);
+        cb_pop_front(cb_w, kt);
+        tile_regs_commit();
+        const uint32_t cb_dst = rope ? cb_y : cb_out;
+        cb_reserve_back(cb_dst, 2);
+        tile_regs_wait();
+        pack_tile(0, cb_dst);
+        pack_tile(1, cb_dst);
+        tile_regs_release();
+        cb_push_back(cb_dst, 2);
+        if (!rope) {
+            continue;
+        }
+        constexpr uint32_t rot_tiles = 2;  // [I, T]
+        if (!rope_inputs) {
+            cb_wait_front(cb_rot, rot_tiles);
+            cb_wait_front(cb_cs, 4 * head_tiles);
+            rope_inputs = true;
+        }
+        const uint32_t t = (n < q_cols ? n : n - q_cols) % head_tiles;
+        cb_wait_front(cb_y, 2);
+        custom_mm_block_init_short<transpose, dest_layout>(cb_y, cb_rot, cb_out);
+        for (uint32_t h = 0; h < 2; ++h) {
+            const uint32_t cs0 = 2 * h * head_tiles;
+#ifdef QKV_ROPE_EXACT_LITE
+            tile_regs_acquire();
+            custom_mm_block<dest_layout>(cb_y, cb_rot, h, 1, 1, 1);  // y @ T (LoFi: y without its last bit)
+            reconfig_data_format_srca(cb_rot, cb_y);
+            copy_init(cb_y);
+            copy_tile(cb_y, h, 0);                      // y, exact
+            copy_tile(cb_cs, cs0 + t, 2);               // cos_t, exact
+            copy_tile(cb_cs, cs0 + head_tiles + t, 3);  // sin_t, exact
+            reconfig_data_format_srca(cb_y, cb_rot);
+#else
+            tile_regs_acquire();
+            custom_mm_block<dest_layout>(cb_y, cb_rot, h, 0, 0, 1);                      // y
+            custom_mm_block<dest_layout>(cb_y, cb_rot, h, 1, 1, 1);                      // y @ T
+            custom_mm_block<dest_layout>(cb_cs, cb_rot, cs0 + t, 0, 2, 1);               // cos_t
+            custom_mm_block<dest_layout>(cb_cs, cb_rot, cs0 + head_tiles + t, 0, 3, 1);  // sin_t
+#endif
+            mul_binary_tile_init();
+            mul_rows(0, 2, 0);
+            mul_rows(1, 3, 1);
+            add_binary_tile_init();
+            add_rows(0, 1, 0);
+            tile_regs_commit();
+            cb_reserve_back(cb_out, 1);
+            tile_regs_wait();
+            pack_tile(0, cb_out);
+            tile_regs_release();
+            cb_push_back(cb_out, 1);
+            if (h == 0) {
+                custom_mm_block_init_short<transpose, dest_layout>(cb_y, cb_rot, cb_out);  // (after the SFPU / copies)
+            }
+        }
+        cb_pop_front(cb_y, 2);
+        custom_mm_block_init_short<transpose, dest_layout>(cb_in0, cb_w, cb_out);
+    }
+    cb_pop_front(cb_in0, 2 * kt);
+#else
     cb_wait_front(cb_in0, kt);
     for (uint32_t c = 0; c < cols; ++c) {
         const uint32_t n = get_arg_val<uint32_t>(c);
@@ -136,5 +211,6 @@ void kernel_main() {
         custom_mm_block_init_short<transpose, dest_layout>(cb_in0, cb_w, cb_out);
     }
     cb_pop_front(cb_in0, kt);
+#endif
     custom_mm_block_uninit<dest_layout>(cb_out);
 }

@@ -1,6 +1,8 @@
 # SPDX-FileCopyrightText: © 2025 Tenstorrent USA, Inc.
 # SPDX-License-Identifier: Apache-2.0
 
+import os
+
 from loguru import logger
 
 import ttnn
@@ -22,6 +24,34 @@ from .weights import AttentionWeights, has_unpadded_o_proj
 
 # (seq_len, sliding window, prefill_l1_end, tuned q / k chunks) -> index of the prefill SDPA candidate that builds
 _SDPA_FIT = {}
+OPTIME = os.environ.get("DFLASH_PF_OPTIME", "0") == "1"  # (diagnosis) device time of the resumed SDPA, synced
+OPT_ACC = {}
+FRESH_OT = int(
+    os.environ.get("DFLASH_PF_OPTIME_FRESH", "0")
+)  # (diagnosis) per-part timing of fresh prompts of at least this many rows (untraced)
+FRESH_ON = False
+# (DFLASH_PF_NOPAD) a fresh batch-1 prompt padded to a bucket: rows at or past NOPAD_REAL (an upper bound on the real
+# length, set per call by model.ttnn_prefill_forward) never feed a real row under causal attention. The fresh SDPA then
+# runs on the first NOPAD_GRID-aligned rows only (same chunk config, so every real row is computed the same way) and the
+# routed MoE skips the rows past them; the skipped rows' outputs are zeros (finite, never read by a real row).
+NOPAD = os.environ.get("DFLASH_PF_NOPAD", "0") == "1"
+NOPAD_GRID = int(os.environ.get("DFLASH_PF_NOPAD_GRID", "4096"))
+NOPAD_REAL = None
+
+
+def nopad_rows(seq_len, multiple=1):
+    """Rows to compute for a seq_len-row fresh prefill (seq_len when NOPAD is off or it saves nothing): NOPAD_REAL
+    rounded up to a multiple of NOPAD_GRID and of `multiple`."""
+    if NOPAD_REAL is None:
+        return seq_len
+    import math as _m
+
+    g = NOPAD_GRID * multiple // _m.gcd(NOPAD_GRID, multiple)
+    r = -(-int(NOPAD_REAL) // g) * g
+    return r if r < seq_len else seq_len
+
+
+_RFID = os.environ.get("DFLASH_RESUME_SDPA_FID")  # a resumed prompt's full-attention SDPA math fidelity (e.g. LoFi)
 
 
 def prefill_sequence_parallel_supported(mesh_config, weights: AttentionWeights, x) -> bool:
@@ -35,6 +65,12 @@ def prefill_sequence_parallel_supported(mesh_config, weights: AttentionWeights, 
         and not is_shape_fused_mm_rs_supported(x)
         and x.padded_shape[-2] % (ttnn.TILE_SIZE * tp) == 0
     )
+
+
+# (chunk page table, cached length S) while a resumed prompt's prefill runs (model.py ttnn_prefill_forward), else None
+CHUNK = None
+SWR = None  # (dflash/vllm_batched.py _SlidingRings: the sliding-window layers' page tables)
+PCD = {}  # (diagnostic: program cache growth per op in the resumed path)
 
 
 def prefill_forward(
@@ -146,7 +182,25 @@ def prefill_forward(
     tt_k_pre_cast.deallocate(True)
     tt_v_pre_cast.deallocate(True)
 
-    if page_table is not None:
+    # sliding-window rings (dflash/vllm_batched.py DFLASH_SWR): this layer's KV is a small ring / snapshot pool, not
+    # the full-length cache: its own page tables (or all-zero tables outside a request: warmups)
+    chunk, swr_fill2, swr_fill3 = CHUNK, None, None
+    if SWR is not None and config.sliding_window:
+        tabs = SWR.prefill_tables(mesh_device, CHUNK, seq_len, batch_size, page_table)
+        page_table = tabs["pt"]
+        if tabs.get("user0"):
+            user_id = 0
+        if CHUNK is not None:
+            chunk = (tabs["fill1"], CHUNK[1], CHUNK[2], tabs["sdpa"])
+        swr_fill2 = tabs.get("fill2")
+        swr_fill3 = tabs.get("fill3")
+    if chunk is not None:
+        # resumed prompt: these rows are positions S .. (the chunk's own blocks: chunk_page_table)
+        _n0 = mesh_device.num_program_cache_entries()
+        ttnn.experimental.paged_fill_cache(k_cache, tt_k, chunk[0], batch_idx=0)
+        ttnn.experimental.paged_fill_cache(v_cache, tt_v, chunk[0], batch_idx=0)
+        PCD["fill"] = PCD.get("fill", 0) + mesh_device.num_program_cache_entries() - _n0
+    elif page_table is not None:
         block_size = k_cache.shape[2]
         page_len = page_table.shape[-1] * block_size
         if batch_size > 1:
@@ -188,21 +242,159 @@ def prefill_forward(
     # Scaled dot-product attention. With L1 held resident (prefill_l1_floor), the tuned chunks' circular
     # buffers may not fit below it: the first candidate config that builds is used (remembered per shape and L1 end).
     candidates = program_config.prefill_sdpa_config_candidates(mesh_device, seq_len, config.sliding_window)
+    _rs = os.environ.get(
+        "DFLASH_RESUME_SDPA"
+    )  # "q,k": the resumed prefill's full-attention SDPA chunks (long cached prefix)
+    if chunk is not None and _rs and not config.sliding_window:
+        q_, k_ = (int(x) for x in _rs.split(","))
+        candidates = [
+            ttnn.SDPAProgramConfig(
+                compute_with_storage_grid_size=mesh_device.compute_with_storage_grid_size(),
+                exp_approx_mode=False,
+                q_chunk_size=q_,
+                k_chunk_size=k_,
+            )
+        ] + candidates
+    _rm = os.environ.get(
+        "DFLASH_RESUME_MIN_CHUNK"
+    )  # "q,k": a resumed suffix below 2048 rows (the regimes give 32 x 32)
+    if chunk is not None and _rm and seq_len < 2048:
+        q_, k_ = (int(x) for x in _rm.split(","))
+        candidates = [
+            ttnn.SDPAProgramConfig(
+                compute_with_storage_grid_size=mesh_device.compute_with_storage_grid_size(),
+                exp_approx_mode=False,
+                q_chunk_size=q_,
+                k_chunk_size=k_,
+            )
+        ] + candidates
+    _rmap = os.environ.get("DFLASH_RESUME_SDPA_MAP")  # "S1:q,k;S2:q,k": the first entry with seq_len <= S wins
+    if chunk is not None and _rmap and not config.sliding_window:
+        for ent_ in _rmap.replace("/", ";").split(";"):
+            b_, qk_ = ent_.split(":")
+            if seq_len <= int(b_):
+                q_, k_ = (int(x) for x in qk_.split(","))
+                candidates = [
+                    ttnn.SDPAProgramConfig(
+                        compute_with_storage_grid_size=mesh_device.compute_with_storage_grid_size(),
+                        exp_approx_mode=False,
+                        q_chunk_size=q_,
+                        k_chunk_size=k_,
+                    )
+                ] + candidates
+                break
+    _fs = os.environ.get("DFLASH_FRESH_SDPA_MAP")  # "S1:q,k[,a];S2:q,k[,a]": a fresh prompt's full-attention chunks
+    _ff = os.environ.get("DFLASH_FRESH_SDPA_FILE")  # (diagnosis) the same, read from this file on every call
+    if _ff and os.path.exists(_ff):
+        _fs = open(_ff).read().strip() or _fs
+    _ffid = None  # (a fresh prompt's full-attention SDPA math fidelity: the map entry's 4th field, e.g. LoFi)
+    if chunk is None and _fs and not config.sliding_window:
+        for ent_ in _fs.replace("/", ";").split(";"):
+            b_, qk_ = ent_.split(":")
+            if seq_len <= int(b_):
+                f_ = qk_.split(",")
+                _ffid = f_[3] if len(f_) > 3 else None
+                v_ = [int(x) for x in f_[:3]]
+                if v_[0] == 0:  # (q 0: the tuned chunks, only the fidelity)
+                    break
+                candidates = [
+                    ttnn.SDPAProgramConfig(
+                        compute_with_storage_grid_size=mesh_device.compute_with_storage_grid_size(),
+                        exp_approx_mode=len(v_) > 2 and bool(v_[2]),
+                        q_chunk_size=v_[0],
+                        k_chunk_size=v_[1],
+                    )
+                ] + candidates
+                break
+    if chunk is not None and not config.sliding_window and os.environ.get("DFLASH_RESUME_QODD", "0") == "1":
+        # (the chunked SDPA hands out q chunks in pairs when their count is even (sdpa_program_factory.cpp
+        # global_q_pair_distribute): with every chunk over the same long cached prefix that only halves the cores in
+        # use, e.g. 2048 rows x q256 = 8 chunks -> 64 pairs, 2x the time of 7 chunks. An odd count of at most
+        # cores / heads chunks, q a multiple of 32; the k chunk (the accumulation order) is unchanged)
+        g_ = mesh_device.compute_with_storage_grid_size()
+        C_, H_ = g_.x * g_.y, max(1, tt_q.shape[1])
+        q0_, k0_ = candidates[0].q_chunk_size, candidates[0].k_chunk_size
+
+        def _cost(q):  # (rows the busiest core runs: chunks per core x q; pairs when the chunk count is even)
+            n = -(-seq_len // q)
+            per = 2 * -(-(n * H_ // 2) // C_) if n % 2 == 0 else -(-(n * H_) // C_)
+            return per * q
+
+        best_ = min(range(256, 513, 32), key=lambda q: (_cost(q), q))
+        if _cost(best_) < _cost(q0_):
+            candidates = [
+                ttnn.SDPAProgramConfig(
+                    compute_with_storage_grid_size=g_, exp_approx_mode=False, q_chunk_size=best_, k_chunk_size=k0_
+                )
+            ] + candidates
     c0 = candidates[0]
     l1_floor = program_config.prefill_l1_floor(mesh_device)
-    fit_key = (seq_len, config.sliding_window, l1_floor, c0.q_chunk_size, c0.k_chunk_size)
+    fit_key = (seq_len, config.sliding_window, l1_floor, c0.q_chunk_size, c0.k_chunk_size, c0.exp_approx_mode)
     fits = _SDPA_FIT
     i = fits.get(fit_key, 0)
-    while True:
+    while chunk is not None:
+        # resumed prompt: causal attention over the cached prefix + these rows, read from the paged cache
+        _n0 = mesh_device.num_program_cache_entries()
+        try:
+            if OPTIME:
+                import time as _t
+
+                ttnn.synchronize_device(mesh_device)
+                _t0 = _t.perf_counter()
+            heads = ttnn.transformer.chunked_scaled_dot_product_attention(
+                tt_q,
+                k_cache,
+                v_cache,
+                page_table if chunk[3] is None else chunk[3],
+                chunk_start_idx_tensor=chunk[2],
+                program_config=candidates[i],
+                compute_kernel_config=(
+                    program_config.get_compute_kernel_config(_RFID)
+                    if _RFID and not config.sliding_window
+                    else program_config.get_prefill_sdpa_compute_kernel_config(mesh_device)
+                ),
+                sliding_window_size=config.sliding_window,
+                attention_sink=weights.sinks,
+            )
+            if OPTIME:
+                ttnn.synchronize_device(mesh_device)
+                _k = f"sdpa{config.sliding_window}"
+                OPT_ACC[_k] = OPT_ACC.get(_k, 0.0) + (_t.perf_counter() - _t0) * 1e3
+            _n1 = mesh_device.num_program_cache_entries()
+            PCD[f"sdpa{config.sliding_window}"] = PCD.get(f"sdpa{config.sliding_window}", 0) + _n1 - _n0
+            tt_sdpa_out = ttnn.experimental.nlp_concat_heads(heads)
+            PCD["concat"] = PCD.get("concat", 0) + mesh_device.num_program_cache_entries() - _n1
+            heads.deallocate(True)
+            break
+        except RuntimeError as e:
+            if ("clash with L1 buffers" not in str(e) and "beyond max L1 size" not in str(e)) or i + 1 >= len(
+                candidates
+            ):
+                raise
+            i += 1
+    _np_q = _np_k = _np_v = None
+    _np_rows = seq_len
+    while chunk is None:
+        if NOPAD_REAL is not None and _np_q is None:
+            _np_rows = nopad_rows(seq_len, max(candidates[i].q_chunk_size, candidates[i].k_chunk_size))
+            if _np_rows < seq_len:
+                _np_q, _np_k, _np_v = (
+                    ttnn.slice(t_, (0, 0, 0, 0), (t_.shape[0], t_.shape[1], _np_rows, t_.shape[3]))
+                    for t_ in (tt_q, tt_k, tt_v)
+                )
         try:
             tt_sdpa_out = ttnn.transformer.scaled_dot_product_attention(
-                tt_q,
-                tt_k,
-                tt_v,
+                tt_q if _np_q is None else _np_q,
+                tt_k if _np_k is None else _np_k,
+                tt_v if _np_v is None else _np_v,
                 is_causal=True,
                 sliding_window_size=config.sliding_window,
                 program_config=candidates[i],
-                compute_kernel_config=program_config.get_prefill_sdpa_compute_kernel_config(mesh_device),
+                compute_kernel_config=(
+                    program_config.get_compute_kernel_config(_ffid)
+                    if _ffid
+                    else program_config.get_prefill_sdpa_compute_kernel_config(mesh_device)
+                ),
                 attention_sink=weights.sinks,
                 # Heads written side by side, [B, 1, S, nh * dh]: what nlp_concat_heads makes of the default layout,
                 # without that op (measured 8K 182.6 -> 179.7 ms TTFT, bit-identical).
@@ -213,6 +405,36 @@ def prefill_forward(
             if "clash with L1 buffers" not in str(e) or i + 1 >= len(candidates):
                 raise
             i += 1
+            if _np_q is not None:  # (the next candidate's chunks may round to another row count)
+                for t_ in (_np_q, _np_k, _np_v):
+                    t_.deallocate(True)
+                _np_q = _np_k = _np_v = None
+    if _np_q is not None:
+        for t_ in (_np_q, _np_k, _np_v):
+            t_.deallocate(True)
+        # rows past _np_rows: zeros (o_proj gives them its bias; no real row reads them)
+        _np_pad = ttnn.zeros(
+            [tt_sdpa_out.shape[0], tt_sdpa_out.shape[1], seq_len - _np_rows, tt_sdpa_out.shape[3]],
+            dtype=tt_sdpa_out.dtype,
+            layout=ttnn.TILE_LAYOUT,
+            device=mesh_device,
+            memory_config=tt_sdpa_out.memory_config(),
+        )
+        _np_full = ttnn.concat([tt_sdpa_out, _np_pad], dim=2)
+        tt_sdpa_out.deallocate(True)
+        _np_pad.deallocate(True)
+        tt_sdpa_out = _np_full
+        PCD["nopad_sdpa"] = PCD.get("nopad_sdpa", 0) + 1
+    if FRESH_ON and _ff:
+        logger.info(
+            f"DFLASH_FSDPA {seq_len} used q {candidates[i].q_chunk_size} k {candidates[i].k_chunk_size} approx {candidates[i].exp_approx_mode} (candidate {i})"
+        )
+    if swr_fill2 is not None:  # (sliding-window rings: the chunk's last blocks into the request's ring, snapshots)
+        ttnn.experimental.paged_fill_cache(k_cache, tt_k, swr_fill2, batch_idx=0)
+        ttnn.experimental.paged_fill_cache(v_cache, tt_v, swr_fill2, batch_idx=0)
+    if swr_fill3 is not None:  # (snapshots of blocks that went to the ring: other blocks to the null block 0)
+        ttnn.experimental.paged_fill_cache(k_cache, tt_k, swr_fill3, batch_idx=0)
+        ttnn.experimental.paged_fill_cache(v_cache, tt_v, swr_fill3, batch_idx=0)
     if fits.get(fit_key) != i:
         fits[fit_key] = i
         if i:

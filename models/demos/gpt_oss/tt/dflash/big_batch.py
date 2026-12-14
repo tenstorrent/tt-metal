@@ -104,7 +104,7 @@ class BigPlain:
             ttnn.ShardOrientation.ROW_MAJOR, use_height_and_width_as_shard_shape=True,
         )  # fmt: skip
         self.resnorm = _ResNorm(mesh, self.rows, self.hidden, self.residual_mc,
-                                width_sharded_memory_config(mesh, self.hidden, _TPAllReduce.CORES, rows=self.rows))  # fmt: skip
+                                width_sharded_memory_config(mesh, self.hidden, _TPAllReduce.cores_for(self.rows), rows=self.rows))  # fmt: skip
         for l in model.layers:  # (the weights' tiles made here, not during a trace capture)
             self.resnorm.gamma(l.input_layernorm)
             self.resnorm.gamma(l.post_attention_layernorm)

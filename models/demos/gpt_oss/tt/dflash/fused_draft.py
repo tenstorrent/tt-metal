@@ -70,6 +70,10 @@ class _Norm:
         self.tt_weight = tt_weight
 
 
+def verify_model_term(verify):
+    return verify.model.decode_terminal
+
+
 class FusedDraft:
     def __init__(self, draft, verify, dtype=ttnn.bfloat8_b):
         """draft: the DFlashDraft; verify: the FusedVerify it feeds (its boundary, partial buffer,
@@ -134,6 +138,26 @@ class FusedDraft:
         # often; the verify pass rescores its candidates in BF8)
         assert len(verify.lm_head.assignments) == LM_READERS * banks
         self.lm_w, n = verify.lm_weights, verify.lm_n4
+        self.vmap, _vd = None, draft.vd
+        if os.environ.get("DFLASH_DRAFT_VOCAB"):
+            import json as _json
+            from .lm_head import pruned_lm_head
+
+            _ids = _json.load(open(os.environ["DFLASH_DRAFT_VOCAB"]))[
+                : int(os.environ.get("DFLASH_DRAFT_VOCAB_N", "32768"))
+            ]
+            self.lm_w, n, _vd, self.vmap = pruned_lm_head(
+                mesh, verify_model_term(verify), LM_READERS, _ids, os.environ.get("DFLASH_DRAFT_VOCAB_CACHE")
+            )
+        import os as _os
+
+        self.rescore_k = 0
+        if _os.environ.get("DFLASH_DRAFT_RESCORE", "0") == "1":
+            from .verify import LM_PRESCREEN
+            from .lm_rescore import LMRescore
+
+            self.rescore_k = LM_PRESCREEN
+        lm_kw = dict(out_page_bytes=8 * self.rescore_k) if self.rescore_k else {}
         self.lm = LinearStream(
             mesh,
             H // TILE,
@@ -143,17 +167,39 @@ class FusedDraft:
             out_mode=6,
             prefetch_cols=LM_HEAD_STREAM_PREFETCH,
             rows=M,
+            **lm_kw,
         )
         rep = ttnn.ReplicateTensorToMesh(mesh)
+        if self.rescore_k:
+            # BF8 rescore of each row's prescreen candidates (as the verify pass does): the drafts' argmax is the BF8 head's
+            K_ = self.rescore_k
+            self.lm_w8 = verify.lm_w8
+            self.rescore = LMRescore(mesh, M, K_, len(self.lm.assignments), H)
+            self.lists1 = ttnn.from_torch(
+                torch.zeros(len(self.lm.assignments) * M, K_ * 2, dtype=torch.int32),
+                dtype=ttnn.uint32,
+                layout=ttnn.ROW_MAJOR_LAYOUT,
+                device=mesh,
+                memory_config=ttnn.L1_MEMORY_CONFIG,
+                mesh_mapper=rep,
+            )
         self.lists = ttnn.from_torch(
-            torch.zeros(1, len(self.lm.assignments) * M * 2, dtype=torch.int32),
+            torch.zeros(1, (self.rescore_k or len(self.lm.assignments)) * M * 2, dtype=torch.int32),
             dtype=ttnn.uint32,
             layout=ttnn.ROW_MAJOR_LAYOUT,
             device=mesh,
             memory_config=ttnn.L1_MEMORY_CONFIG,
             mesh_mapper=rep,
         )
-        self.gather = ArgmaxGather(mesh, M, len(self.lm.assignments), draft.vd, kind=0)
+        self.gather = ArgmaxGather(
+            mesh,
+            M,
+            self.rescore_k or len(self.lm.assignments),
+            _vd,
+            kind=0,
+            remap=self.vmap,
+            cut=None if getattr(verify, "cut_buf", None) is None else (verify.cut_buf, verify.cut_thr),
+        )
 
         def dram(t, dt=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, mc=ttnn.DRAM_MEMORY_CONFIG):
             return ttnn.from_torch(t, dtype=dt, layout=layout, device=mesh, memory_config=mc, mesh_mapper=rep)
@@ -492,9 +538,10 @@ class FusedDraft:
             self.w_down.append(put("down", self.down.weight_rows(S)))
         mark_cache_built(marker)
 
-    def forward(self):
+    def forward(self, tokens_out=None, out_rows=None, out_off=0):
         """The draft pass on the current inputs (d.t_toks / t_pos / t_rot / t_bound): [last token, 7 drafts] into the
-        verify pass's token input."""
+        verify pass's token input (tokens_out / out_rows / out_off: [last, out_rows - 1 drafts] at entries out_off ..
+        of tokens_out, one user's rows of a two-user verify block, dflash/two_user.py)."""
         d, v, b, M = self.d, self.v, self.b, self.M
         toks = ttnn.slice(d.t_toks, (0, 0), (1, M))  # the block's M rows only (the L1 embedding is 8 rows)
         emb = ttnn.embedding(
@@ -519,8 +566,14 @@ class FusedDraft:
             pending.x.deallocate(True)
             gamma = self.g_ln1[i + 1] if i + 1 < d.layers else self.g_final
             pending = PendingBoundary(b, res, gamma, v.partial, "moe", sent=True)
-        self.lm(pending, self.lm_w, self.lists)
+        if self.rescore_k:
+            self.lm(pending, self.lm_w, self.lists1, extra_defines=[("LM_TOPK", str(self.rescore_k))])
+            self.rescore(self.lists1, pending.x, self.lm_w8, self.lists)
+        else:
+            self.lm(pending, self.lm_w, self.lists)
         pending.x.deallocate(True)
         pending.residual.deallocate(True)
         pending.residual_out.deallocate(True)
-        self.gather(self.lists, d.t_toks, v.tokens)
+        self.gather(
+            self.lists, d.t_toks, v.tokens if tokens_out is None else tokens_out, out_rows=out_rows, out_off=out_off
+        )

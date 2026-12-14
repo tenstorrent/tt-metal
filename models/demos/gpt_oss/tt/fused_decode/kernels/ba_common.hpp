@@ -20,6 +20,25 @@ struct BaSlice {
 };
 
 // c_first: the history's first chunk (a window's start; 0 otherwise): the slices cut chunks [c_first, p_last / 32]
+#ifdef BA_SKEW
+// (img_b1att) the rounds in which slice s receives among `active` slices (as ba_recv_rounds below)
+inline uint32_t ba_rr_skew(uint32_t s, uint32_t active) {
+    uint32_t n = 0;
+    for (uint32_t r = 0; r < 8; ++r) {
+        const uint32_t bit = 1u << r;
+        if (s & bit) {
+            break;
+        }
+        if (s + bit < active) {
+            n = r + 1;
+        } else if (bit >= active) {
+            break;
+        }
+    }
+    return n;
+}
+#endif
+
 inline BaSlice ba_slice(
     uint32_t p_first, uint32_t p_last, uint32_t s, uint32_t S, uint32_t min_chunks, uint32_t c_first = 0) {
     BaSlice b;
@@ -32,6 +51,28 @@ inline BaSlice ba_slice(
     const uint32_t q = s;
     b.c_lo = s < b.active ? c_first + q * b.n_chunks / b.active : 0;
     b.c_hi = s < b.active ? c_first + (q + 1) * b.n_chunks / b.active : 0;
+#ifdef BA_SKEW
+    // (img_b1att) BA_SKEW = D: a slice that receives in rr merge rounds gets D chunks fewer per round than the mean (the
+    // leaves more): the merge tree's parents finish their own chunks earlier, when their children's partials arrive.
+    // D shrinks (to 0) so that every slice keeps >= min_chunks.
+    if (b.active > 1 && s < b.active) {
+        uint32_t sum_rr = 0, max_rr = 0, pre = 0;
+        for (uint32_t k = 0; k < b.active; ++k) {
+            const uint32_t r = ba_rr_skew(k, b.active);
+            sum_rr += r;
+            max_rr = r > max_rr ? r : max_rr;
+            pre += k < s ? r : 0;
+        }
+        const uint32_t per = b.n_chunks / b.active;
+        uint32_t D = BA_SKEW;
+        if (per < min_chunks + 1 + D * max_rr) {
+            D = per > min_chunks + 1 ? (per - min_chunks - 1) / max_rr : 0;
+        }
+        const uint32_t tot = b.n_chunks + D * sum_rr, pre1 = pre + ba_rr_skew(s, b.active);
+        b.c_lo = c_first + (s * tot - b.active * D * pre) / b.active;
+        b.c_hi = c_first + ((s + 1) * tot - b.active * D * pre1) / b.active;
+    }
+#endif
     b.c_block = p_first / 32;
     b.recv_rounds = 0;
     b.send_round = -1;

@@ -76,7 +76,12 @@ void kernel_main() {
     const uint32_t scr = get_write_ptr(cb_scr) + KV_SEL * 256;
     const uint32_t dst = get_write_ptr(cb_scr) + 512;
 
+#ifdef KV_PAR  // (the program's k-th user is lane user 2 k + KV_PAR: the even and odd users in two programs)
+    for (uint32_t uu = u0; uu < u1; ++uu) {
+        const uint32_t user = 2 * uu + KV_PAR;
+#else
     for (uint32_t user = u0; user < u1; ++user) {
+#endif
         const uint32_t pos_off = user * M * 4, pos_a = pos_off & ~63u;
         noc_async_read(s_pos.get_noc_addr(0) + pos_a, scr, 64);
         noc_async_read_barrier();

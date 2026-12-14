@@ -59,6 +59,7 @@ import torch
 from loguru import logger
 
 import ttnn
+from models.demos.gpt_oss.tt.topo import ring_topology as _ring_topology
 from models.demos.deepseek_v3_d_p.tt.moe.init_helpers import ExpertMapping, get_ep_mesh_mapper
 from models.demos.deepseek_v3_d_p.tt.moe.tt_routed_expert import TtRoutedExpert, routed_expert_weight_memory_config
 from models.demos.gpt_oss.config import Mode
@@ -319,6 +320,21 @@ def routed_prefill_supported(mesh_device, mesh_config, hf_config, use_throughput
         return False
     prefill = mesh_config.get_config(Mode.PREFILL)
     return prefill.tp == mesh_device.shape[1] and prefill.sp == 1 and prefill.ep == 1 and mesh_config.tp_axis == 1
+
+
+def _om(dev, name, _s=[None]):
+    """(diagnosis, DFLASH_PF_OPTIME) synced device time of the routed MoE parts, into attention.prefill.OPT_ACC"""
+    from ..attention import prefill as _apf_
+
+    if not (_apf_.OPTIME and (_apf_.CHUNK is not None or _apf_.FRESH_ON)):
+        return
+    import time as _tm_
+
+    ttnn.synchronize_device(dev)
+    t = _tm_.perf_counter()
+    if name is not None and _s[0] is not None:
+        _apf_.OPT_ACC["moe_" + name] = _apf_.OPT_ACC.get("moe_" + name, 0.0) + (t - _s[0]) * 1e3
+    _s[0] = t
 
 
 class _SharedPrefixTri:
@@ -1360,6 +1376,7 @@ class RoutedPrefillExperts:
         # A token picks k distinct experts, so one expert holds at most C pairs.
         max_tokens_per_expert = C
 
+        _om(self.mesh_device, None)
         consts = self._chunk_constants(C)
         if self._tp_route is not None:
             # TP mode: counts, regions, pair rows and the row -> token table in one program (tp_route.py)
@@ -1405,8 +1422,10 @@ class RoutedPrefillExperts:
         # The expert op reads each buffer row's x row through tok_of_row (x_row_index), straight from the token-ordered
         # row-major x: no dispatch gather writes the [k*C + pad, H] buffer (k copies of every token, 3/4 of its rows
         # never read). Measured at 8K: 230.7 -> 216.5 ms TTFT; x stays in DRAM (the op's contract) for the op.
+        _om(self.mesh_device, "route")
         x_rm = ttnn.to_layout(x, ttnn.ROW_MAJOR_LAYOUT, dtype=ttnn.bfloat16, memory_config=ttnn.DRAM_MEMORY_CONFIG)
         x_rm = ttnn.reshape(x_rm, (C, H))
+        _om(self.mesh_device, "x_rm")
         # Fresh ROW_MAJOR bf16 buffer out (output_row_major): the op untilizes its down-matmul output itself, so the
         # combine reads rows with no untilize of the whole buffer. Rows outside the expert regions stay uninitialized
         # except the spare row (zero_output_row), the row every non-local pair points at.
@@ -1434,6 +1453,7 @@ class RoutedPrefillExperts:
             zero_output_row=consts["spare"],
             **self._table_kwargs,
         )  # [rows, H] bf16 ROW_MAJOR
+        _om(self.mesh_device, "experts")
         ttnn.deallocate(x_rm)
         ttnn.deallocate(tok_of_row)
         ttnn.deallocate(counts)
@@ -1488,6 +1508,7 @@ class RoutedPrefillExperts:
         ttnn.deallocate(pos_tm)
         ttnn.deallocate(w_rm)
         ttnn.deallocate(idx_rm)
+        _om(self.mesh_device, "combine")
         return pieces
 
     def _reduce_by_chunk(self, x, topk_indices, topk_weights, C, user_len, axis, links, scatter):
@@ -1565,11 +1586,27 @@ class RoutedPrefillExperts:
         ):
             return self._reduce_by_chunk(x, topk_indices, topk_weights, C, user_len, axis, links, scatter)
         Cs = self._combine_block(C)
-        # More than one combine block: cast every block into its rows of one preallocated output (narrow views)
-        # instead of concatenating the blocks afterwards (a full read + write of the [S, H] bf8 output), when every
-        # block start is a view start.
+        # (DFLASH_PF_NOPAD) the rows of each chunk to run: up to the real length rounded up to NOPAD_GRID (a grid that
+        # keeps a chunk of >= 4096 tokens at >= 4096, so the op's group layout and K blocks, hence every real row's
+        # sums, are those of the padded run); the rest of the output stays zero.
+        from ..attention import prefill as _apf_
+
+        np_end = _apf_.nopad_rows(seq_len, 64) if batch_size == 1 else seq_len
         out = None
-        if seq_len > Cs:
+        if np_end < seq_len:
+            out = ttnn.zeros(
+                (1, 1, seq_len, self.hidden_size),
+                dtype=self.out_dtype,
+                layout=ttnn.TILE_LAYOUT,
+                device=self.mesh_device,
+                memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            )
+            starts = (c + b for c in range(0, np_end, C) for b in range(0, min(C, np_end - c), Cs))
+            if not all(_narrowable(out, 2, r) for r in starts):
+                ttnn.deallocate(out)
+                out = None
+                np_end = seq_len
+        if out is None and seq_len > Cs:
             out = ttnn.empty(
                 (1, 1, seq_len, self.hidden_size),
                 dtype=self.out_dtype,
@@ -1582,8 +1619,8 @@ class RoutedPrefillExperts:
                 ttnn.deallocate(out)
                 out = None
         outputs = []
-        for start in range(0, seq_len, C):
-            end = min(start + C, seq_len)
+        for start in range(0, np_end, C):
+            end = min(start + C, np_end)
             if start == 0 and end == seq_len:
                 chunk = [(x, False), (topk_indices, False), (topk_weights, False)]
             else:
@@ -1612,12 +1649,14 @@ class RoutedPrefillExperts:
             reduced = ring_reduce_scatter(out, self.mesh_config.tp_axis, links, memory_config=ttnn.DRAM_MEMORY_CONFIG)
             ttnn.deallocate(out)
             return reduced
+        _om(self.mesh_device, None)
         reduced = ttnn.all_reduce(
             out,
             num_links=links,
-            topology=ttnn.Topology.Ring,
+            topology=_ring_topology(),
             cluster_axis=self.mesh_config.tp_axis,
             memory_config=ttnn.DRAM_MEMORY_CONFIG,
         )
         ttnn.deallocate(out)
+        _om(self.mesh_device, "allreduce")
         return ttnn.reshape(reduced, (1, 1, seq_len, self.hidden_size))

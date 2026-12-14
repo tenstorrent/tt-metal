@@ -84,7 +84,8 @@ void kernel_main() {
     // 16 x the row at long context), read from the 64-byte boundary at or below the first
     const uint32_t a0 = (c0 / block * 4) & ~63u;
     const uint32_t a1 = ((static_cast<uint32_t>(p) / block + 1) * 4 + 63) & ~63u;
-    noc_async_read(s_pt.get_noc_addr(0) + a0, scr + 256, (a1 < pt_page_bytes ? a1 : pt_page_bytes) - a0);
+    // page-table row r: the row's own user (DFlash verify fills one row per block row; one user: every row the same)
+    noc_async_read(s_pt.get_noc_addr(r) + a0, scr + 256, (a1 < pt_page_bytes ? a1 : pt_page_bytes) - a0);
     const uint32_t pt_first = a0 / 4;
     noc_async_read_barrier();
     invalidate_l1_cache();
@@ -99,7 +100,14 @@ void kernel_main() {
     // fused into the QKV program (dflash/verify.py): the chunks entirely before the block's first position are in the
     // cache already (read now, while QKV runs); Q and the chunks holding the block's rows come after the QKV writers
     // signal (RA_WAIT_N increments of program semaphore RA_WAIT_SEM)
-    const uint32_t start = static_cast<uint32_t>(reinterpret_cast<volatile tt_l1_ptr int32_t*>(scr)[0]);
+    // (the block of this row's user: rows (r / RA_USER_ROWS) RA_USER_ROWS ..; with two users at other positions,
+    // user 0's first position would let user 1's block chunks be read before its QKV writes land)
+#ifndef RA_USER_ROWS
+#define RA_USER_ROWS 0
+#endif
+    constexpr uint32_t user_rows = RA_USER_ROWS;
+    const uint32_t first_row = user_rows ? (r / user_rows) * user_rows : 0;
+    const uint32_t start = static_cast<uint32_t>(reinterpret_cast<volatile tt_l1_ptr int32_t*>(scr)[first_row]);
     uint32_t j_new = 0;
     while (j_new < nk && c0 + 32 * j_new + 31 < start) {
         ++j_new;

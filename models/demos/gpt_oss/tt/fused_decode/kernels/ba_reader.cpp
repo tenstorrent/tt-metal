@@ -36,11 +36,19 @@
 #include "api/dataflow/dataflow_api.h"
 #include "ba_common.hpp"
 
+#ifdef BA_PHASES  // (diagnosis: phase timestamps for the device profiler)
+#include "api/debug/kernel_profiler.hpp"
+#define BA_PH(n) DeviceTimestampedData(n, 0u)
+#else
+#define BA_PH(n)
+#endif
+
 namespace {
 constexpr uint32_t rows8(uint32_t i, uint32_t f) { return ((i >> 1) * 2 + f) * 512 + (i & 1) * 256; }
 }  // namespace
 
 void kernel_main() {
+    BA_PH("R_START");
     const uint32_t q_addr = get_common_arg_val<uint32_t>(0);
     const uint32_t k_addr = get_common_arg_val<uint32_t>(1);
     const uint32_t v_addr = get_common_arg_val<uint32_t>(2);
@@ -48,10 +56,17 @@ void kernel_main() {
     const uint32_t pt_addr = get_common_arg_val<uint32_t>(4);
     const uint32_t sink_addr = get_common_arg_val<uint32_t>(5);
     const uint32_t lib_addr = get_common_arg_val<uint32_t>(6);
-    const uint32_t ci = ba_core_index(7);  // (kv head g, tile group t, slice s) = ((g BA_TQ + t) S + s)
-    const uint32_t g = (ci / get_compile_time_arg_val(12) / BA_TQ) % BA_NKV;
+    const uint32_t ci = ba_core_index(7);  // (kv head g, tile group, slice s) = ((g NTG + tile group) S + s)
+#ifndef BA_TQC
+#define BA_TQC 1
+#endif
+    // BA_TQC (BA_TQ2: 2): packed Q tiles per core, NTG = BA_TQ / BA_TQC tile groups with their own cores (1: one core
+    // runs both of the kv head's tiles over its slice, ba_compute_tq2.cpp; no leader / partner)
+    constexpr uint32_t TQC = BA_TQC, NTG = BA_TQ / BA_TQC;
+    static_assert(NTG * TQC == BA_TQ, "BA_TQC divides BA_TQ");
+    const uint32_t g = (ci / get_compile_time_arg_val(12) / NTG) % BA_NKV;
     const uint32_t s = ci % get_compile_time_arg_val(12);
-    const uint32_t t = (ci / get_compile_time_arg_val(12)) % BA_TQ;  // this core's packed Q tile
+    const uint32_t t = ((ci / get_compile_time_arg_val(12)) % NTG) * TQC;  // this core's (first) packed Q tile
 
     constexpr uint32_t cb_q = get_compile_time_arg_val(0);
     constexpr uint32_t cb_k = get_compile_time_arg_val(1);
@@ -84,8 +99,31 @@ void kernel_main() {
 
     constexpr uint32_t tile = 2048;  // BF16 tile
     constexpr uint32_t Tt = BA_TQ;   // packed Q tiles per kv head (M / 4, 1 for M < 4: the tile's first M row groups)
-    static_assert(Tt == (M + 3) / 4 && (M == 8 || M <= 4));
-    constexpr bool shared = Tt == 2;  // the 2 tile groups' cores share the K / V reads (leader / partner)
+    static_assert(Tt == (M + 3) / 4 && (M == 16 || M == 8 || M <= 4));
+#ifdef BA_TT_USERS
+#if defined(BA_TT_USER_ROWS) && BA_TT_USER_ROWS == 8
+    // BA_TT_USER_ROWS = 8 (DFLASH_B2_R8, M = 16): tile groups 2 u, 2 u + 1 are user u: block rows 8 u .. 8 u + 7,
+    // positions pos[8 u ..], page-table row 8 u; every tile group reads its own K / V (no leader / partner)
+    static_assert(M == 16 && Tt == 4 && TQC == 1, "two users of 8 rows");
+    constexpr uint32_t Mp = 8;  // this core's user's rows
+    constexpr bool shared = false;
+#else
+    // BA_TT_USERS (DFlash two-user verify, M = 8): tile group t is user t: block rows 4 t .. 4 t + 3, positions
+    // pos[4 t ..], page-table row 4 t; the tile groups read their own K / V (no leader / partner)
+    static_assert(M == 8 && Tt == 2 && TQC == 1, "two users of 4 rows");
+    constexpr uint32_t Mp = 4;  // this core's user's rows
+    constexpr bool shared = false;
+#endif
+#else
+    constexpr uint32_t Mp = M;
+#ifdef BA_NOSHARE
+    constexpr bool shared = false;  // (BA_NOSHARE: each tile group's core reads its own K / V from DRAM)
+#else
+    // the NTG tile groups' cores share the K / V reads: NTG = 2 one leader / partner pair; NTG = 4 (M = 16,
+    // DFLASH_B1_LOOK16 / DFLASH_B1_K15) one leader and 3 partners
+    constexpr bool shared = NTG == 2 || NTG == 4;
+#endif
+#endif
     constexpr uint32_t tpb = block / 32;
     const auto s_q = TensorAccessor(q_args, q_addr, tile);
     const auto s_k = TensorAccessor(k_args, k_addr, kv_tile_bytes);
@@ -100,7 +138,7 @@ void kernel_main() {
 #ifdef BA_USER_ARG
     // (several users per program: core list user-major, BA_NKV x BA_TQ x S cores per user)
     const uint32_t user =
-        get_common_arg_val<uint32_t>(BA_USER_ARG) + ci / (get_compile_time_arg_val(12) * BA_TQ * BA_NKV);
+        get_common_arg_val<uint32_t>(BA_USER_ARG) + ci / (get_compile_time_arg_val(12) * NTG * BA_NKV);
     // this user's M positions: the 64-byte aligned window holding them
     const uint32_t pos_off = user * M * 4, pos_a = pos_off & ~63u;
     noc_async_read(s_pos.get_noc_addr(0) + pos_a, scr, 64);
@@ -114,19 +152,41 @@ void kernel_main() {
     invalidate_l1_cache();
     volatile tt_l1_ptr int32_t* pos = reinterpret_cast<volatile tt_l1_ptr int32_t*>(scr);
 #endif
+#ifdef BA_TT_USERS
+#if defined(BA_TT_USER_ROWS) && BA_TT_USER_ROWS == 8
+    pos += 8 * (t / 2);  // this core's user's positions (BA_TT_USER_ROWS = 8)
+    const uint32_t pt_row = 8 * (t / 2);
+#else
+    pos += 4 * t;  // this core's user's positions
+    const uint32_t pt_row = 4 * t;
+#endif
+#else
+    const uint32_t pt_row = user;
+#endif
     {
         // the positions to this core's writer (BA_CB_POS): one DRAM read of them per core, not two
         cb_reserve_back(BA_CB_POS, 1);
         volatile tt_l1_ptr int32_t* wp = reinterpret_cast<volatile tt_l1_ptr int32_t*>(get_write_ptr(BA_CB_POS));
         for (uint32_t r = 0; r < M; ++r) {
-            wp[r] = pos[r];
+            wp[r] = pos[r < Mp ? r : Mp - 1];  // (BA_TT_USERS: the user's 4, the last repeated)
         }
         cb_push_back(BA_CB_POS, 1);
     }
     uint32_t p0 = static_cast<uint32_t>(pos[0]);  // the block's first position (its K / V rows written by QKV)
     // row group i of this core's tile is block row 4 t + i (M < 4: the rows past M take the last row's position; their
     // queries are zero and their outputs are not written)
-    auto rowp = [&](uint32_t i) -> int32_t { return pos[4 * t + i < M ? 4 * t + i : M - 1]; };
+#ifdef BA_TT_USERS
+#if defined(BA_TT_USER_ROWS) && BA_TT_USER_ROWS == 8
+    // (BA_TT_USER_ROWS = 8: this core's tile holds its user's rows 4 (t % 2) .. 4 (t % 2) + 3)
+    auto rowp = [&](uint32_t i, uint32_t tq = 0) -> int32_t { return pos[4 * (t % 2) + i]; };
+#else
+    auto rowp = [&](uint32_t i, uint32_t tq = 0) -> int32_t { return pos[i]; };
+#endif
+#else
+    auto rowp = [&](uint32_t i, uint32_t tq = 0) -> int32_t {
+        return pos[4 * (t + tq) + i < M ? 4 * (t + tq) + i : M - 1];
+    };
+#endif
 #ifdef BA_UNIFORM
     // every row attends [lo, hi = pos[M - 1]] (the drafter; lo = 0, or hi + 1 - BA_WINDOW with a window): the last
     // chunk masked past hi (mask e = 0), with a window the first chunk before lo (mask e = 1, slice 0's chunk 0), no
@@ -148,10 +208,10 @@ void kernel_main() {
     // >= lo(4 t + i)) on the window's first 2 chunks lo(0) / 32 + e; the history starts at chunk lo(0) / 32
     static_assert(BA_SWIN >= 128, "the window's first 2 chunks lie before the block's chunks");
     const uint32_t w_lo = static_cast<uint32_t>(pos[0]) + 1 >= BA_SWIN ? pos[0] + 1 - BA_SWIN : 0;
-    const BaSlice sl = ba_slice(p0, static_cast<uint32_t>(pos[M - 1]), s, S, min_chunks, w_lo / 32);
+    const BaSlice sl = ba_slice(p0, static_cast<uint32_t>(pos[Mp - 1]), s, S, min_chunks, w_lo / 32);
     constexpr bool has_sink = true;
 #else
-    const BaSlice sl = ba_slice(p0, static_cast<uint32_t>(pos[M - 1]), s, S, min_chunks);
+    const BaSlice sl = ba_slice(p0, static_cast<uint32_t>(pos[Mp - 1]), s, S, min_chunks);
     constexpr bool has_sink = true;
 #endif
 #ifdef BA_SWIN
@@ -181,27 +241,32 @@ void kernel_main() {
     const uint32_t e0 = sl.c_lo * 32 / block, e1 = (sl.c_hi * 32 - 1) / block + 1;
     const uint32_t a0 = (e0 * 4) & ~63u;
     const uint32_t a1 = (e1 * 4 + 63) & ~63u;
-    noc_async_read(s_pt.get_noc_addr(user) + a0, scr + 256, (a1 < pt_page_bytes ? a1 : pt_page_bytes) - a0);
+    noc_async_read(s_pt.get_noc_addr(pt_row) + a0, scr + 256, (a1 < pt_page_bytes ? a1 : pt_page_bytes) - a0);
     noc_async_read_barrier();
     const uint32_t pt_first = a0 / 4;  // the first entry read (pt[] below indexes entries from it)
     const uint32_t nc = sl.c_hi - sl.c_lo;
     const uint32_t n_groups = (nc + G - 1) / G;
 
     // aux: scaler, causal masks, sink-column mask, sink tile, zero tile
-    constexpr uint32_t n_aux = NM + 4;
+    constexpr uint32_t NMT = NM * TQC;  // the core's mask tiles (tile tq's at 1 + NM tq ..)
+#ifdef BA_LMM
+    constexpr uint32_t n_aux = NMT + 5;  // (+ a ones tile: the row sum of P as P . ones)
+#else
+    constexpr uint32_t n_aux = NMT + 4;
+#endif
     cb_reserve_back(cb_aux, n_aux);
     const uint32_t aux = get_write_ptr(cb_aux);
     const uint64_t zeros = get_noc_addr(MEM_ZEROS_BASE);
     for (uint32_t z = 0; z < tile; z += MEM_ZEROS_SIZE) {
         noc_async_read(zeros, aux + z, MEM_ZEROS_SIZE);
-        noc_async_read(zeros, aux + (NM + 3) * tile + z, MEM_ZEROS_SIZE);
+        noc_async_read(zeros, aux + (NMT + 3) * tile + z, MEM_ZEROS_SIZE);
     }
     if (has_sink &&
         s == 0) {  // the sink tile (aux NM + 2): kv head g's rows of the heads' sink tile, in every row group
         const uint64_t src = s_sink.get_noc_addr(0);
         for (uint32_t i = 0; i < 4; ++i) {
             for (uint32_t f = 0; f < 2; ++f) {
-                noc_async_read(src + rows8(g, f), aux + (NM + 2) * tile + rows8(i, f), 256);
+                noc_async_read(src + rows8(g, f), aux + (NMT + 2) * tile + rows8(i, f), 256);
             }
         }
     }
@@ -223,22 +288,24 @@ void kernel_main() {
         if (c < sl.c_lo || c >= sl.c_hi) {
             continue;
         }
-        uint32_t keep[4];
-        const int32_t c0 = static_cast<int32_t>(c * 32);
-        for (uint32_t i = 0; i < 4; ++i) {
+        for (uint32_t tq = 0; tq < TQC; ++tq) {
+            uint32_t keep[4];
+            const int32_t c0 = static_cast<int32_t>(c * 32);
+            for (uint32_t i = 0; i < 4; ++i) {
 #ifdef BA_UNIFORM
-            const int32_t k = pos[M - 1] - c0 + 1;
+                const int32_t k = pos[M - 1] - c0 + 1;
 #else
-            const int32_t k = rowp(i) - c0 + 1;
+                const int32_t k = rowp(i, tq) - c0 + 1;
 #endif
-            keep[i] = k < 0 ? 0 : (k > 32 ? 32 : static_cast<uint32_t>(k));
+                keep[i] = k < 0 ? 0 : (k > 32 ? 32 : static_cast<uint32_t>(k));
+            }
+#ifdef BA_UNIFORM
+            // the window's first chunk is this one too: keep [lo % 32, ..)
+            mask(1 + NM * tq + e, keep, c == lo / 32 ? lo % 32 : 0);
+#else
+            mask(1 + NM * tq + e, keep);
+#endif
         }
-#ifdef BA_UNIFORM
-        // the window's first chunk is this one too: keep [lo % 32, ..)
-        mask(1 + e, keep, c == lo / 32 ? lo % 32 : 0);
-#else
-        mask(1 + e, keep);
-#endif
     }
 #ifdef BA_UNIFORM
     // the window's first chunk (slice 0's chunk 0) when it is not the last: keep [lo % 32, 32)
@@ -266,7 +333,7 @@ void kernel_main() {
 #endif
     if (has_sink && s == 0) {
         const uint32_t keep1[4] = {1, 1, 1, 1};
-        mask(1 + NM, keep1);
+        mask(1 + NMT, keep1);
     }
     noc_async_read_barrier();  // the zero fill / sink / masks
     // scaler: 1.0 in row 0 of each face (BF16)
@@ -276,7 +343,16 @@ void kernel_main() {
             sc[f * 256 + c] = 0x3F80;
         }
     }
+#ifdef BA_LMM
+    {
+        volatile tt_l1_ptr uint32_t* on = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(aux + (NMT + 4) * tile);
+        for (uint32_t i = 0; i < 512; ++i) {
+            on[i] = 0x3F803F80;
+        }
+    }
+#endif
     cb_push_back(cb_aux, n_aux);
+    BA_PH("R_AUX");
 
     // K / V groups pipelined (up to cap_groups in flight, NOC transaction id 1 + slot), pushed in order as each
     // lands; Q as soon as the QKV writers have signalled (a group holding the block's rows waits for it too)
@@ -286,6 +362,9 @@ void kernel_main() {
     auto issue_group = [&](uint32_t gi) {
         const uint32_t slot = gi % cap_groups;
         noc_async_read_set_trid(1 + slot);
+#ifdef BA_V_NOC1
+        noc_async_read_set_trid(1 + slot, 1);
+#endif
         const uint32_t kl1 = k_base + slot * group_pages * kv_tile_bytes,
                        vl1 = v_base + slot * group_pages * kv_tile_bytes;
         const uint32_t j0 = gi * G, j1 = j0 + G < nc ? j0 + G : nc;
@@ -294,11 +373,26 @@ void kernel_main() {
             const uint32_t blk = static_cast<uint32_t>(pt[p / block - pt_first]);
             const uint32_t t0 = ((blk * nkv + g) * tpb + (p % block) / 32) * 2;
             for (uint32_t d = 0; d < 2; ++d) {
+#if !defined(BA_SKIP_KV) || BA_SKIP_KV == 1
+#ifdef BA_MMBLOCK  // (K group layout [d][j]: the compute kernel's matmul_block reads a row of chunks per inner tile)
+                noc_async_read(s_k.get_noc_addr(t0 + d), kl1 + (d * G + (j - j0)) * kv_tile_bytes, kv_tile_bytes);
+#else
                 noc_async_read(s_k.get_noc_addr(t0 + d), kl1 + (2 * (j - j0) + d) * kv_tile_bytes, kv_tile_bytes);
+#endif
+#endif
+#if !defined(BA_SKIP_KV)
+#ifdef BA_V_NOC1  // (img_b1att) the V reads on NOC 1 (the writer, BRISC, owns NOC 1 but reads nothing in the K / V phase)
+                noc_async_read(s_v.get_noc_addr(t0 + d, 0, 1), vl1 + (2 * (j - j0) + d) * kv_tile_bytes, kv_tile_bytes, 1);
+#else
                 noc_async_read(s_v.get_noc_addr(t0 + d), vl1 + (2 * (j - j0) + d) * kv_tile_bytes, kv_tile_bytes);
+#endif
+#endif
             }
         }
         noc_async_read_set_trid(0);
+#ifdef BA_V_NOC1
+        noc_async_read_set_trid(0, 1);
+#endif
     };
 #ifdef BA_PATCH
     const uint32_t kv_c0 = (hi + 1 - M) / 32;  // the block's first chunk
@@ -317,7 +411,7 @@ void kernel_main() {
     };
     bool q_done = false;
     auto read_q = [&]() {
-        cb_reserve_back(cb_q, 2);
+        cb_reserve_back(cb_q, 2 * TQC);
         const uint32_t ql1 = get_write_ptr(cb_q);
         if constexpr (M < 4) {  // the tile's rows past the block's M rows: zero queries
 #ifdef BA_Q_SPLIT
@@ -340,34 +434,38 @@ void kernel_main() {
 #else
         constexpr uint32_t n_qd = 2;
 #endif
+        for (uint32_t tq = 0; tq < TQC; ++tq) {  // (page 2 tq + d)
         for (uint32_t d = 0; d < n_qd; ++d) {
-            for (uint32_t i = 0; i < 4 && 4 * t + i < M; ++i) {
-                const uint32_t R = (4 * t + i) * BA_Q_RSTRIDE + user, rr = R % 32;
+            for (uint32_t i = 0; i < 4 && 4 * (t + tq) + i < M; ++i) {
+                const uint32_t R = (4 * (t + tq) + i) * BA_Q_RSTRIDE + user, rr = R % 32;
                 for (uint32_t j = 0; j < 8; ++j) {
                     const uint64_t src = s_q.get_noc_addr(((8 * g + j) * BA_Q_HEADS + R / 32) * 2 + d);
                     const uint32_t pr = 8 * i + j;
                     for (uint32_t f = 0; f < 2; ++f) {
                         noc_async_read(
                             src + ((rr / 16) * 2 + f) * 512 + (rr % 16) * 32,
-                            ql1 + d * tile + ((pr / 16) * 2 + f) * 512 + (pr % 16) * 32,
+                            ql1 + (2 * tq + d) * tile + ((pr / 16) * 2 + f) * 512 + (pr % 16) * 32,
                             32);
                     }
                 }
             }
         }
+        }
 #elif defined(BA_Q_ROWS)
         // Q in the rows layout [1, M, heads, 64] (row r's tiles 2 r + d, heads in tile rows): gather packed tile (t, d)
         // rows 8 i .. 8 i + 7 = row 4 t + i's heads 8 g .. 8 g + 7 (256-byte segments per 16-column half f)
+        for (uint32_t tq = 0; tq < TQC; ++tq) {
         for (uint32_t d = 0; d < 2; ++d) {
-            for (uint32_t i = 0; i < 4 && 4 * t + i < M; ++i) {
-                const uint64_t src = s_q.get_noc_addr(2 * (4 * t + i) + d);
+            for (uint32_t i = 0; i < 4 && 4 * (t + tq) + i < M; ++i) {
+                const uint64_t src = s_q.get_noc_addr(2 * (4 * (t + tq) + i) + d);
                 for (uint32_t f = 0; f < 2; ++f) {
-                    noc_async_read(src + rows8(g, f), ql1 + d * tile + rows8(i, f), 256);
+                    noc_async_read(src + rows8(g, f), ql1 + (2 * tq + d) * tile + rows8(i, f), 256);
                 }
             }
         }
+        }
 #else
-        for (uint32_t d = 0; d < 2; ++d) {
+        for (uint32_t d = 0; d < 2 * TQC; ++d) {
             noc_async_read(s_q.get_noc_addr((g * Tt + t) * 2 + d), ql1 + d * tile, tile);
         }
 #endif
@@ -382,7 +480,8 @@ void kernel_main() {
             *qf = 0;
         }
 #endif
-        cb_push_back(cb_q, 2);
+        cb_push_back(cb_q, 2 * TQC);
+        BA_PH("R_Q");
         q_done = true;
     };
 #ifdef BA_PATCH
@@ -409,7 +508,11 @@ void kernel_main() {
             for (uint32_t d = 0; d < 2; ++d) {
                 for (uint32_t f = 0; f < 2; ++f) {
                     const uint32_t so = d * tile + src_off + f * 512, dof = (2 * j + d) * tile + dst_off + f * 512;
+#ifdef BA_MMBLOCK
+                    noc_async_read(get_noc_addr(x, y, k_src + so), kl1 + (d * G + j) * tile + dst_off + f * 512, 32);
+#else
                     noc_async_read(get_noc_addr(x, y, k_src + so), kl1 + dof, 32);
+#endif
                     noc_async_read(get_noc_addr(x, y, v_src + so), vl1 + dof, 32);
                 }
             }
@@ -425,16 +528,47 @@ void kernel_main() {
     // (only readable after QKV, on the critical path) the partner reads from DRAM itself. Program semaphores:
     // BA_LAND_SEM on the partner (groups landed in the leader), BA_COPY_SEM on the leader (groups the partner has
     // copied: a slot is reused after).
-    const bool leader = !shared || (ci / S) % BA_TQ == 0;
+    const bool leader = !shared || (ci / S) % NTG == 0;
+#if BA_TQ == 4
+    // (Tt = 4: a partner's pnx / pny is its leader, tile group 0 of its (kv head, slice); a leader's the first partner)
+    const uint32_t partner = !shared ? ci : leader ? ci + S : ci - t * S;
+#else
     const uint32_t partner = !shared ? ci : leader ? ci + S : ci - S;  // (one tile per kv head: no partner)
+#endif
     const uint32_t pnw = get_common_arg_val<uint32_t>(7 + BA_NIDX + partner / 2) >> (16 * (partner % 2));
     const uint32_t pnx = (pnw >> 8) & 0xFF, pny = pnw & 0xFF;
     volatile tt_l1_ptr uint32_t* land_sem = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(BA_LAND_SEM));
     volatile tt_l1_ptr uint32_t* copy_sem = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(BA_COPY_SEM));
+#if BA_TQ == 4
+    // the leader's partners t = 1 .. 3 (cores ci + t S): noc coordinates; each partner t counts its copies in bits
+    // [10 (t - 1), 10 t) of the leader's BA_COPY_SEM (at most 1023 groups per slice)
+    constexpr uint32_t n_part = 3;
+    uint32_t px4[n_part], py4[n_part];
+    for (uint32_t k = 0; k < n_part; ++k) {
+        const uint32_t pk = shared && leader ? ci + (k + 1) * S : ci;
+        const uint32_t w = get_common_arg_val<uint32_t>(7 + BA_NIDX + pk / 2) >> (16 * (pk % 2));
+        px4[k] = (w >> 8) & 0xFF;
+        py4[k] = w & 0xFF;
+    }
+    auto copied_min = [&]() -> uint32_t {  // groups every partner has copied
+        const uint32_t v = *copy_sem;
+        uint32_t m = v & 0x3FF;
+        for (uint32_t k = 1; k < n_part; ++k) {
+            const uint32_t c = (v >> (10 * k)) & 0x3FF;
+            m = c < m ? c : m;
+        }
+        return m;
+    };
+    auto slot_free = [&](uint32_t gi) {  // every partner has copied what this slot held before
+        invalidate_l1_cache();
+        return !shared || gi < cap_groups || copied_min() >= gi - cap_groups + 1;
+    };
+#else
     auto slot_free = [&](uint32_t gi) {  // the partner has copied what this slot held before
         invalidate_l1_cache();
         return !shared || gi < cap_groups || *copy_sem >= gi - cap_groups + 1;
     };
+#endif
     if (!leader) {
         while (pushed < n_groups) {
             invalidate_l1_cache();
@@ -467,11 +601,21 @@ void kernel_main() {
             cb_push_back(cb_k, group_pages);
             cb_push_back(cb_v, group_pages);
             ++pushed;
+#if BA_TQ == 4
+            noc_semaphore_inc(get_noc_addr(pnx, pny, get_semaphore(BA_COPY_SEM)), 1u << (10 * (t - 1)));
+#else
             noc_semaphore_inc(get_noc_addr(pnx, pny, get_semaphore(BA_COPY_SEM)), 1);
+#endif
         }
         issued = n_groups;
     }
     while (pushed < n_groups) {
+#ifdef BA_Q_FIRST
+        // (BA_Q_FIRST: Q ahead of further K / V issues: the compute's first op waits for it)
+        if (!q_done && kv_ready()) {
+            read_q();
+        }
+#endif
         while (issued < n_groups && issued - pushed < cap_groups && (q_done || old_group(issued)) &&
                slot_free(issued) && cb_pages_reservable_at_back(cb_k, (issued - pushed + 1) * group_pages) &&
                cb_pages_reservable_at_back(cb_v, (issued - pushed + 1) * group_pages)) {  // V frees later than K
@@ -483,6 +627,9 @@ void kernel_main() {
         }
         if (issued > pushed) {
             noc_async_read_barrier_with_trid(1 + pushed % cap_groups);
+#ifdef BA_V_NOC1
+            noc_async_read_barrier_with_trid(1 + pushed % cap_groups, 1);
+#endif
 #ifdef BA_PATCH
             if (block_chunks(pushed)) {
                 if (!q_done) {
@@ -497,7 +644,13 @@ void kernel_main() {
             cb_push_back(cb_v, group_pages);
             ++pushed;
             if (shared) {
+#if BA_TQ == 4
+                for (uint32_t k = 0; k < n_part; ++k) {  // the partners may copy it
+                    noc_semaphore_inc(get_noc_addr(px4[k], py4[k], get_semaphore(BA_LAND_SEM)), 1);
+                }
+#else
                 noc_semaphore_inc(get_noc_addr(pnx, pny, get_semaphore(BA_LAND_SEM)), 1);  // the partner may copy it
+#endif
             }
         } else if (!q_done) {
             while (!kv_ready()) {  // nothing in flight: the next group needs the block's rows
@@ -514,19 +667,40 @@ void kernel_main() {
     if (shared && leader) {  // the slots stay readable until the partner has copied the last groups
         while (true) {
             invalidate_l1_cache();
+#if BA_TQ == 4
+            if (copied_min() >= n_groups) {
+#else
             if (*copy_sem >= n_groups) {
+#endif
                 break;
             }
         }
     }
+    BA_PH("R_KVDONE");
     noc_async_atomic_barrier();
 
     // the global read barrier too: the loops above wait on per-transaction-id counts only, and a read response still
     // to be counted in the NOC's received count at kernel exit leaves the next kernel's global read barrier waiting
     // forever (the same race hung the grouped MoE, gmoe_gu_reader.cpp)
     noc_async_read_barrier();
+#ifdef BA_V_NOC1
+    for (uint32_t i = 0; i < cap_groups; ++i) {  // (every NOC 1 read landed before exit)
+        noc_async_read_barrier_with_trid(1 + i, 1);
+    }
+#endif
     // the children's partials (their writers fill slot r of cb_recv and set bit r of the tree semaphore)
     volatile tt_l1_ptr uint32_t* tree_sem = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(BA_TREE_SEM));
+#ifdef BA_TREE_TILE
+    for (uint32_t i = 0; i < sl.recv_rounds; ++i) {
+        for (uint32_t t = 0; t < 2; ++t) {
+            cb_reserve_back(cb_recv, 4);
+            while ((*tree_sem & (1u << (2 * i + t))) == 0) {
+                invalidate_l1_cache();
+            }
+            cb_push_back(cb_recv, 4);
+        }
+    }
+#else
     for (uint32_t i = 0; i < sl.recv_rounds; ++i) {
         const uint32_t r = i;
         cb_reserve_back(cb_recv, partial_tiles);
@@ -535,32 +709,37 @@ void kernel_main() {
         }
         cb_push_back(cb_recv, partial_tiles);
     }
+#endif
     if (sl.recv_rounds) {
         noc_semaphore_set(tree_sem, 0);
     }
+    BA_PH("R_RECV");
 #ifdef BA_OUT_SPLIT
     // the root's output, column tile d = 1 of its packed tile (the writer writes d = 0; 64 32-byte writes each: the
     // writer alone left a ~5 us tail after the compute's last tile); the writer pops cb_out after this core's flag
     if (sl.send_round < 0) {
         const auto s_out = TensorAccessor(out_args, get_common_arg_val<uint32_t>(BA_OUT_SPLIT), tile);
-        cb_wait_front(BA_CB_OUT, 2);
+        cb_wait_front(BA_CB_OUT, 2 * TQC);
         const uint32_t src = get_read_ptr(BA_CB_OUT);
         constexpr uint32_t d = 1;
-        for (uint32_t i = 0; i < 4 && 4 * t + i < M; ++i) {
-            const uint32_t R = (4 * t + i) * BA_Q_RSTRIDE + user, rr = R % 32;
+        for (uint32_t tq = 0; tq < TQC; ++tq) {  // (cb_out page 2 tq + d)
+        for (uint32_t i = 0; i < 4 && 4 * (t + tq) + i < M; ++i) {
+            const uint32_t R = (4 * (t + tq) + i) * BA_Q_RSTRIDE + user, rr = R % 32;
             for (uint32_t j = 0; j < 8; ++j) {
                 const uint64_t dst = s_out.get_noc_addr((R / 32) * BA_OUT_CONCAT + 2 * (8 * g + j) + d);
                 const uint32_t pr = 8 * i + j;
                 for (uint32_t f = 0; f < 2; ++f) {
                     noc_async_write(
-                        src + d * tile + ((pr / 16) * 2 + f) * 512 + (pr % 16) * 32,
+                        src + (2 * tq + d) * tile + ((pr / 16) * 2 + f) * 512 + (pr % 16) * 32,
                         dst + ((rr / 16) * 2 + f) * 512 + (rr % 16) * 32,
                         32);
                 }
             }
         }
+        }
         noc_async_write_barrier();
         *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(BA_OUT_SEM)) = 1;
     }
 #endif
+    BA_PH("R_END");
 }

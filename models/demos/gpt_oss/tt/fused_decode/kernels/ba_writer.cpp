@@ -19,11 +19,23 @@
 #include "ckernel.h"
 #include "ckernel_defs.h"
 
+#ifdef BA_PHASES  // (diagnosis: phase timestamps for the device profiler)
+#include "api/debug/kernel_profiler.hpp"
+#define BA_PH(n) DeviceTimestampedData(n, 0u)
+#else
+#define BA_PH(n)
+#endif
+
 void kernel_main() {
+    BA_PH("W_START");
     const uint32_t out_addr = get_common_arg_val<uint32_t>(0);
     const uint32_t ci = ba_core_index(1);
     const uint32_t grp = ci / get_compile_time_arg_val(5), s = ci % get_compile_time_arg_val(5);
-    const uint32_t g = (grp / BA_TQ) % BA_NKV;
+#ifndef BA_TQC
+#define BA_TQC 1
+#endif
+    constexpr uint32_t TQC = BA_TQC, NTG = BA_TQ / BA_TQC;  // (BA_TQ2: one core per kv head runs both Q tiles)
+    const uint32_t g = (grp / NTG) % BA_NKV;
 
     constexpr uint32_t cb_out = get_compile_time_arg_val(0);
     constexpr uint32_t cb_scr = get_compile_time_arg_val(1);
@@ -39,7 +51,7 @@ void kernel_main() {
 #endif
     constexpr uint32_t tile = 2048;
     constexpr uint32_t Tt = BA_TQ;   // (M < 4: one tile, its first M row groups real)
-    const uint32_t t = grp % BA_TQ;  // this core's packed Q tile
+    const uint32_t t = (grp % NTG) * TQC;  // this core's (first) packed Q tile
     const auto s_out = TensorAccessor(out_args, out_addr, tile);
 
     // the positions, from this core's reader (cb_scr: BA_CB_POS)
@@ -99,7 +111,7 @@ void kernel_main() {
     {
         // column tile 1 of the packed Q tile (the reader reads tile 0; heads layout, as ba_reader.cpp read_q), into
         // the reader's cb_q pages (fresh: the CB's first two pages), then flag BA_Q_SEM
-        const uint32_t user = get_common_arg_val<uint32_t>(BA_USER_ARG_W) + grp / (BA_TQ * BA_NKV);
+        const uint32_t user = get_common_arg_val<uint32_t>(BA_USER_ARG_W) + grp / (NTG * BA_NKV);
         const auto s_q = TensorAccessor(q_args, get_common_arg_val<uint32_t>(BA_Q_SPLIT), tile);
         const uint32_t ql1 = get_write_ptr(BA_CB_Q);
         constexpr uint32_t d = 1;
@@ -109,53 +121,57 @@ void kernel_main() {
             }
             noc_async_read_barrier();
         }
-        for (uint32_t i = 0; i < 4 && 4 * t + i < M; ++i) {
-            const uint32_t R = (4 * t + i) * BA_Q_RSTRIDE + user, rr = R % 32;
+        for (uint32_t tq = 0; tq < TQC; ++tq) {  // (cb_q page 2 tq + d)
+        for (uint32_t i = 0; i < 4 && 4 * (t + tq) + i < M; ++i) {
+            const uint32_t R = (4 * (t + tq) + i) * BA_Q_RSTRIDE + user, rr = R % 32;
             for (uint32_t j = 0; j < 8; ++j) {
                 const uint64_t src = s_q.get_noc_addr(((8 * g + j) * BA_Q_HEADS + R / 32) * 2 + d);
                 const uint32_t pr = 8 * i + j;
                 for (uint32_t f = 0; f < 2; ++f) {
                     noc_async_read(
                         src + ((rr / 16) * 2 + f) * 512 + (rr % 16) * 32,
-                        ql1 + d * tile + ((pr / 16) * 2 + f) * 512 + (pr % 16) * 32,
+                        ql1 + (2 * tq + d) * tile + ((pr / 16) * 2 + f) * 512 + (pr % 16) * 32,
                         32);
                 }
             }
+        }
         }
         noc_async_read_barrier();
         *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(BA_Q_SEM)) = 1;
     }
 #endif
     if (sl.send_round < 0) {
-        cb_wait_front(cb_out, 2);
+        cb_wait_front(cb_out, 2 * TQC);
         const uint32_t src = get_read_ptr(cb_out);
 #ifdef BA_OUT_CONCAT
         // the concatenated-heads layout [1, 1, rows, heads * 64] (o_proj's input: row tile rt's column tile c at page
         // rt BA_OUT_CONCAT + c): packed row 8 i + j (block row 4 t + i, head 8 g + j) -> row R = (4 t + i) BA_Q_RSTRIDE
         // + user, column tiles 2 (8 g + j) + d, one 32-byte face row per (i, j, d, f)
-        const uint32_t user = get_common_arg_val<uint32_t>(BA_USER_ARG_W) + grp / (BA_TQ * BA_NKV);
+        const uint32_t user = get_common_arg_val<uint32_t>(BA_USER_ARG_W) + grp / (NTG * BA_NKV);
 #ifdef BA_OUT_SPLIT
         constexpr uint32_t n_d = 1;  // (the reader writes column tile 1)
 #else
         constexpr uint32_t n_d = 2;
 #endif
+        for (uint32_t tq = 0; tq < TQC; ++tq) {  // (cb_out page 2 tq + d)
         for (uint32_t d = 0; d < n_d; ++d) {
-            for (uint32_t i = 0; i < 4 && 4 * t + i < M; ++i) {
-                const uint32_t R = (4 * t + i) * BA_Q_RSTRIDE + user, rr = R % 32;
+            for (uint32_t i = 0; i < 4 && 4 * (t + tq) + i < M; ++i) {
+                const uint32_t R = (4 * (t + tq) + i) * BA_Q_RSTRIDE + user, rr = R % 32;
                 for (uint32_t j = 0; j < 8; ++j) {
                     const uint64_t dst = s_out.get_noc_addr((R / 32) * BA_OUT_CONCAT + 2 * (8 * g + j) + d);
                     const uint32_t pr = 8 * i + j;
                     for (uint32_t f = 0; f < 2; ++f) {
                         noc_async_write(
-                            src + d * tile + ((pr / 16) * 2 + f) * 512 + (pr % 16) * 32,
+                            src + (2 * tq + d) * tile + ((pr / 16) * 2 + f) * 512 + (pr % 16) * 32,
                             dst + ((rr / 16) * 2 + f) * 512 + (rr % 16) * 32,
                             32);
                     }
                 }
             }
         }
+        }
 #else
-        for (uint32_t d = 0; d < 2; ++d) {
+        for (uint32_t d = 0; d < 2 * TQC; ++d) {
             noc_async_write(src + d * tile, s_out.get_noc_addr((g * Tt + t) * 2 + d), tile);
         }
 #endif
@@ -179,7 +195,7 @@ void kernel_main() {
         }
         noc_async_atomic_barrier();
 #endif
-        cb_pop_front(cb_out, 2);
+        cb_pop_front(cb_out, 2 * TQC);
     } else {
         constexpr uint32_t fp32_tile = 4096;
         const uint32_t r = static_cast<uint32_t>(sl.send_round);
@@ -189,11 +205,24 @@ void kernel_main() {
         const uint32_t px = (nw >> 8) & 0xFF, py = nw & 0xFF;
         const uint32_t slot = r;
         const uint32_t dst = get_write_ptr(cb_recv) + slot * partial_tiles * fp32_tile;  // (no push on this RISC)
+#ifdef BA_TREE_TILE
+        // per Q tile t: pages 4 t .. of slot r, semaphore bit 2 r + t
+        for (uint32_t t = 0; t < 2; ++t) {
+            cb_wait_front(cb_send, 4);
+            noc_async_write(get_read_ptr(cb_send), get_noc_addr(px, py, dst + 4 * t * fp32_tile), 4 * fp32_tile);
+            noc_async_write_barrier();
+            noc_semaphore_inc(get_noc_addr(px, py, get_semaphore(BA_TREE_SEM)), 1u << (2 * r + t));
+            noc_async_atomic_barrier();
+            cb_pop_front(cb_send, 4);
+        }
+#else
         cb_wait_front(cb_send, partial_tiles);
         noc_async_write(get_read_ptr(cb_send), get_noc_addr(px, py, dst), partial_tiles * fp32_tile);
         noc_async_write_barrier();
         noc_semaphore_inc(get_noc_addr(px, py, get_semaphore(BA_TREE_SEM)), 1u << r);
         noc_async_atomic_barrier();
         cb_pop_front(cb_send, partial_tiles);
+#endif
     }
+    BA_PH("W_END");
 }
