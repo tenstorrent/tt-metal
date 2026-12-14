@@ -638,10 +638,10 @@ inline void q_chunk(
                     {
                         if (i == 1)
                         {
-                            b.v->wait_front(llk::pages_of<v_spec>);
+                            (void)front_if<v_spec>(*b.v, true); // pages only: the in-pass front is v_in_pass
                             if (!cc.first)
                             {
-                                b.alpha->wait_front(llk::pages_of<stat_spec>);
+                                (void)front_if<stat_spec>(*b.alpha, true);
                             }
                         }
                         u_row(b, cc, v_in_pass, alpha_in_pass, i - 1); // P's row i-1 long packed
