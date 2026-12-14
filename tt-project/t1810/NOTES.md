@@ -74,3 +74,18 @@
 - pair1810.py / pair1810.sh: side-by-side clips on the box's CPUs under the shared lock (only until 19:00 PST).
 - Left: pair clips (optional), the CELLS-base.md section + fix line (line 14), copy rule + grid (+ clips) to
   /home/smarton/fasth3/private/fl2v-ref/, PATHS note, tp-commit, result.json (done, no_push, six cells).
+
+## 18:28 PST write-up done (state at hand-off)
+
+- Pair clips made at 18:23 PST (CPU only on the box, shared lock, rc 0): `out/twolevel-lx/read/twolevel-s<seed>.mp4`
+  (1344x410, 243 frames, (a) left, (b) right); copies `private/fl2v-ref/cells-base/twolevel-lx-s<seed>.mp4`. One frame
+  looked at (s42 frame 120): labels and sides right, the cat in both panels, (a) darker than (b).
+- Section added to `/home/smarton/fasth3/private/fl2v-ref/CELLS-base.md` at 18:26 PST (line 320 on) and the fix line
+  (line 14) updated, by `apply_section.py` from `SECTION-cells-base.md` (both here; the script refuses a second run).
+- Rule copied to `private/fl2v-ref/RULE-twolevel.txt`; grid to `private/fl2v-ref/cells-base/twolevel-lx-grid.jpg`.
+- Notes posted: FIRST, ROWS (18:15 PST), PATHS (18:27 PST).
+- Nothing of ours runs on yyz2-d30u08 (the job ended 18:08:55 PST; the pair step ended 18:23:55 PST). Ledger entry
+  #10124 (our folder `/mnt/raid/smarton/fasth3-d30u08/t1810` on the box, raw frames in it) stays open, expires in 7 d.
+- Result: own level 3 of 3, fixed distance 0 of 3; reference held 3 of 3 per arm. No fix known; the one test job
+  (ref2v 8-step adapter at 8 forwards; 4-step adapter at strength 0.7) is the follow-up in result.json.
+- Next step: none here. A later read of the raw frames goes to yyz2-c21u08 (no FastH3 job on yyz2-d30u08 after 19:10 PST).
