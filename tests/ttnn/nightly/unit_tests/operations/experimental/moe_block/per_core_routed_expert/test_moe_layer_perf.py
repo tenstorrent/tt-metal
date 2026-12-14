@@ -445,7 +445,7 @@ def set_expert_opts(value):
 @pytest.mark.timeout(900)
 def test_moe_experts_opts(mesh_device, device_params, rows, precision):
     """The experts on the layer's inputs (split front, as MAGI-2 runs them) under each MOE_EXPERT_OPTS value of
-    MOE_EXPERT_AB (comma-separated, default "0"): output bit-identical to the first value's, and the traced time of
+    MOE_EXPERT_AB (comma- or colon-separated, default "0"): output bit-identical to the first value's, and the traced time of
     each value, the values interleaved over MOE_EXPERT_ROUNDS rounds (default 3). lp: bf8 expert weights and LoFi.
     MOE_EXPERTS_PROFILE=1: only a few eager calls per value (for the device profiler), no timing."""
     layer = Layer(mesh_device, rows)
@@ -470,7 +470,7 @@ def test_moe_experts_opts(mesh_device, device_params, rows, precision):
     def per_device(t):
         return ttnn.to_torch(t, mesh_composer=ttnn.ConcatMeshToTensor(mesh_device, dim=0))
 
-    values = [int(v, 0) for v in os.environ.get("MOE_EXPERT_AB", "0").split(",")]
+    values = [int(v, 0) for v in os.environ.get("MOE_EXPERT_AB", "0").replace(":", ",").split(",")]
     saved = os.environ.get("MOE_EXPERT_OPTS")
     try:
         if os.environ.get("MOE_EXPERTS_PROFILE"):
