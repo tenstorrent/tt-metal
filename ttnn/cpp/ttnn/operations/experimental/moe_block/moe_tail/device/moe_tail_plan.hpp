@@ -130,10 +130,6 @@ struct TailAllToAllPlan {
     uint32_t num_links = 0;
     TailSchedule schedule;
 
-    // Number of full packets per destination on each link, or zero when routes do not repeat within the staging buffer.
-    uint32_t packets_per_destination = 0;
-    uint32_t packet_slots = 2 * moe_tail_all_to_all::kFlushRuns;
-
     // port core of (chip, direction, link); only directions with a neighbour
     std::map<std::tuple<ChipCoord, TailDirection, uint32_t>, tt::tt_metal::CoreCoord> ports;
     tt::tt_metal::CoreRangeSet port_union;  // every chip's port cores (the persistent words live there)
@@ -148,7 +144,6 @@ std::shared_ptr<const TailAllToAllPlan> make_tail_all_to_all_plan(
 inline constexpr uint32_t kExchangeTiles = 4;  // a step's exchange: up to 3 partial tiles + the half's sum of squares
 inline constexpr uint32_t kMaxArenaBytes = 1400 * 1024;
 inline constexpr uint32_t kLandedGroupColumns = 3;  // one fused landed increment a 3 columns' shares
-inline constexpr uint32_t kPacketsPerGroup = 8;     // packets a gather port's staging group
 
 // The engine's geometry: rows of a mesh row, latent_dim, output_dim = H / TP, num_chunks = TP, an
 // engine_columns x engine_rows engine.
@@ -203,7 +198,6 @@ struct TailEnginePlan {
     // Nonzero only when eight columns transport seven tiles apiece. The physical
     // packet still has the model's payload limit. Staging rounds up to whole pages.
     uint32_t transport_mask = 0;
-    uint32_t packets_per_group = kPacketsPerGroup;
     uint32_t landed_group_columns = kLandedGroupColumns;
     uint32_t poll_bytes() const { return (1 + geometry.engine_columns) * 16; }
     uint32_t staging_pages_per_packet() const { return transport_mask ? 4 : tiles_per_packet; }

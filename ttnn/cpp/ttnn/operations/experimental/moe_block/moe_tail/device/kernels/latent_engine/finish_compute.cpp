@@ -12,8 +12,6 @@
 #include "api/compute/reconfig_data_format.h"
 #include "api/compute/eltwise_binary_sfpu.h"
 #include "api/compute/eltwise_unary/eltwise_unary.h"
-#include "api/compute/tilize.h"
-#include "api/debug/kernel_profiler.hpp"
 #include "ttnn/cpp/ttnn/operations/experimental/moe_block/moe_tail/device/kernels/latent_engine/output_math.hpp"
 #include "ttnn/cpp/ttnn/operations/experimental/moe_block/moe_tail/device/kernels/latent_engine/resident_blocks.hpp"
 
@@ -62,21 +60,7 @@ void kernel_main() {
             for (uint32_t j = 0; j < count; ++j) {
                 copy_tile(CB_EXCHANGE_RECEIVE, half * 7 + half * 3 + j, dest_mine + j);
             }
-            if (two_tiles) {
-                scaled_tile<2, true, share_scale || row_blocks == 2>(reuse_scale);
-            } else {
-                scaled_tile<3, true, share_scale || row_blocks == 2>(reuse_scale);
-            }
-            reconfig_data_format_srca(CB_SHARED_EXPERT);
-            copy_init(CB_SHARED_EXPERT);
-            for (uint32_t j = 0; j < count; ++j) {
-                copy_tile(CB_SHARED_EXPERT, j, dest_shared_expert + j);
-            }
-            if (two_tiles) {
-                add_residual_tile<2, true>();
-            } else {
-                add_residual_tile<3, true>();
-            }
+            finish_group<true>(count, CB_SHARED_EXPERT, reuse_scale);
             tile_regs_commit();
             tile_regs_wait();
             for (uint32_t j = 0; j < count; ++j) {

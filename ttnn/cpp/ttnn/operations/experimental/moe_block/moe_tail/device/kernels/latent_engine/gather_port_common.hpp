@@ -27,12 +27,8 @@ constexpr uint32_t max_share_tiles = get_named_compile_time_arg_val(moe_tail_nam
 constexpr uint32_t transport_mask = get_named_compile_time_arg_val(moe_tail_named_args::kTransportMask);
 // Staging slots are page-aligned even when the payload ends halfway through a tile.
 constexpr uint32_t staging_pages = transport_mask ? 4 : tiles_per_packet;
-// The host reserves space for three groups of this size.
-constexpr uint32_t reserved_group_packets = get_named_compile_time_arg_val(moe_tail_named_args::kPacketsPerGroup);
 constexpr uint32_t num_pairs = get_named_compile_time_arg_val(moe_tail_named_args::kNumPairs);
 constexpr uint32_t landed_group_columns = get_named_compile_time_arg_val(moe_tail_named_args::kLandedGroupColumns);
-// The port's landing CB has the same base as the remote engine slots. Save
-// that address before using local landing storage for additional staging.
 constexpr uint32_t staging_cb = get_named_compile_time_arg_val(moe_tail_named_args::kStagingCb);
 constexpr uint32_t packet_count_cb = get_named_compile_time_arg_val(moe_tail_named_args::kPacketCountCb);
 constexpr uint32_t poll_cb = get_named_compile_time_arg_val(moe_tail_named_args::kPollCb);
@@ -54,55 +50,20 @@ FORCE_INLINE void wait_zero_gate(uint32_t semaphore_id) {
     noc_async_atomic_barrier();
 }
 
-// The rectangular K3.1 ports have twelve staging slots. Use four
-// groups of three packets. With at least eight steps in L1, the port-local
-// landing buffer has room for another four groups. The actual landing
-// writes target engine workers, never the port's own landing buffer.
-constexpr bool short_groups =
-    transport_mask == moe_tail_transport::kRectangular && reserved_group_packets == 4 && num_pairs == 5 &&
-    engine_columns == 11 && row_blocks == resident_blocks &&
-    ((max_steps == 4 && row_tiles_per_chunk == 5) || (max_steps == 8 && row_tiles_per_chunk == 10));
-constexpr uint32_t landing_pages = resident_blocks * max_steps * max_share_tiles;
-constexpr bool alternate_staging = short_groups && resident_blocks * max_steps >= 8 && max_share_tiles == 7;
-
 // Part 0 covers both panels. Parts 1 and 2 each relay half a row. Both port
 // kernels walk identical byte ranges. At seven tiles per share, two 7,168-byte
 // packets reconstruct the original tiles contiguously on the receiving worker.
-// With one block, alternating the neighbor rows makes a full-row walk faster.
-constexpr bool pipeline_panels = finish_workers && transport_mask != 0 && row_tiles_per_chunk == 10 && num_pairs == 5;
-
 // Each folded relay takes two owners from each panel. Never split a
 // notification group between links. Each boundary starts an active pair.
-constexpr bool split_relay = pipeline_panels && transport_mask == moe_tail_transport::kFolded && engine_columns == 11 &&
-                             landed_group_columns == 2 && pipeline_blocks;
+static_assert(
+    !finish_workers || (pipeline_blocks && transport_mask == moe_tail_transport::kFolded && num_pairs == 5 &&
+                        engine_columns == 11 && row_tiles_per_chunk == 10 && landed_group_columns == 2));
 
-// Only the two-window schedule releases its first full group immediately.
-// Changing the grouping leaves the packet size and notifications intact.
-constexpr bool small_groups = split_relay && reserved_group_packets == 8;
-constexpr uint32_t packets_per_group = small_groups || short_groups ? 3 : reserved_group_packets;
-
-// The eight-group layouts reserve four pages per half-share. Place
-// the payload at the end of its slot, leaving room for a fabric header
-// immediately before it. The reader and sender must agree on this offset.
-constexpr bool inline_header = alternate_staging || small_groups;
-constexpr uint32_t payload_start = inline_header ? staging_pages * tile_bytes - 7 * tile_bytes / 2 : 0;
-constexpr uint32_t landing_group_pages = landing_pages / 4;
-static_assert(!alternate_staging || landing_group_pages >= packets_per_group * staging_pages);
-
-// Reader and sender advance once per group, including a partial group.
-// Four equal groups wrap exactly in each CB. Each port-local landing
-// group uses 12 of its 14 (eight steps) or 21 (twelve steps) pages.
-struct StagingCursor {
-    bool landing = false;
-
-    FORCE_INLINE uint32_t cb() const { return landing ? landing_cb : staging_cb; }
-    FORCE_INLINE uint32_t pages() const { return landing ? landing_group_pages : packets_per_group * staging_pages; }
-    FORCE_INLINE void advance() {
-        if constexpr (alternate_staging) {
-            landing = !landing;
-        }
-    }
-};
+// Both layouts use one 24-packet staging buffer. The seven-tile layout
+// publishes groups of three packets to start sending before a panel is complete.
+constexpr uint32_t packets_per_group = transport_mask ? 3 : 8;
+constexpr uint32_t group_pages = packets_per_group * staging_pages;
+static_assert(moe_tail_transport::kStagingPackets % packets_per_group == 0);
 
 // In the four-chip ring each active port sends its local chunk and then
 // relays half a row at a time. The forward port supplies the first
@@ -111,7 +72,7 @@ template <typename Callback>
 FORCE_INLINE void regular_walk(
     uint32_t units, uint32_t part, uint32_t position, uint32_t share_k_ranges, Callback&& callback) {
     constexpr uint32_t packet_bytes = transport_mask ? (7 * tile_bytes / 2) : tiles_per_packet * tile_bytes;
-    const bool both = pipeline_panels && part == 0;
+    const bool both = finish_workers && part == 0;
     const bool local = transport_mask && part == 0 && share_k_ranges == units + 2;
     const bool forward = local && (moe_block_args::arg(units + 1) & 255) == 1;
     const bool backward = local && (moe_block_args::arg(units + 1) & 255) == 2;
@@ -168,7 +129,7 @@ FORCE_INLINE void relay_walk(
     uint32_t position,
     uint32_t share_k_ranges,
     Callback&& callback) {
-    if (!split_relay || part == 0) {
+    if (!finish_workers || part == 0) {
         regular_walk(units, part, position, share_k_ranges, callback);
         return;
     }

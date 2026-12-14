@@ -5,7 +5,6 @@
 #include "port_placement.hpp"
 
 #include <algorithm>
-#include <array>
 #include <limits>
 #include <map>
 #include <set>
@@ -84,8 +83,7 @@ std::vector<CoreCoord> place_chip(
     ChipCoord chip,
     tt::tt_metal::NOC noc,
     const std::vector<CoreCoord>& allowed,
-    const FirstHops& first_hops,
-    bool joint_row) {
+    const FirstHops& first_hops) {
     const EthDistance dist(mesh_device, plan.topo, chip, noc);
     const uint32_t num_chips = plan.topo.num_chips();
     const uint32_t me = plan.topo.index(chip);
@@ -111,45 +109,6 @@ std::vector<CoreCoord> place_chip(
         }
     }
     std::vector<CoreCoord> out(wanted.size());
-    if (joint_row) {
-        // Two links in each direction carry equal amounts of data. Resolve competing nearest
-        // workers jointly. For 10 free workers there are 5040 assignments, with 40 NoC queries.
-        constexpr size_t n = 4;
-        TT_FATAL(
-            wanted.size() == n && allowed.size() >= n && allowed.size() <= 12,
-            "joint placement requires four ports and 4 to 12 candidates");
-        std::array<std::array<uint32_t, 12>, n> hops{};
-        for (size_t j = 0; j < allowed.size(); ++j) {
-            TT_FATAL(allowed[j].y == 0, "joint placement requires the first worker row");
-            for (const auto& w : wanted) {
-                hops[w.index][j] = dist.hops(allowed[j], w.eth);
-            }
-        }
-        std::array<uint32_t, 3> best{};
-        best.fill(std::numeric_limits<uint32_t>::max());
-        std::array<size_t, n> choice{};
-        auto search = [&](auto&& self, size_t i, uint32_t used, std::array<uint32_t, 3> cost) -> void {
-            if (cost >= best) {
-                return;
-            }
-            if (i == n) {
-                best = cost;
-                for (size_t j = 0; j < n; ++j) {
-                    out[j] = allowed[choice[j]];
-                }
-                return;
-            }
-            for (size_t j = 0; j < allowed.size(); ++j) {
-                if ((used & (1u << j)) == 0) {
-                    choice[i] = j;
-                    const auto d = hops[i][j];
-                    self(self, i + 1, used | (1u << j), {std::max(cost[0], d), cost[1] + d, cost[2] + d * d});
-                }
-            }
-        };
-        search(search, 0, 0, {});
-        return out;
-    }
     std::stable_sort(wanted.begin(), wanted.end(), [](const Port& a, const Port& b) { return a.load > b.load; });
     std::set<std::pair<size_t, size_t>> taken;
     std::map<size_t, uint32_t> column_load;
@@ -191,8 +150,7 @@ PortCores place_spread(
     const MeshPlan& plan,
     tt::tt_metal::NOC noc,
     const std::vector<CoreCoord>& allowed,
-    const FirstHops* first_hops_in,
-    bool joint_row) {
+    const FirstHops* first_hops_in) {
     const FirstHops first_hops = first_hops_in != nullptr ? *first_hops_in : fabric_first_hops(mesh_device, plan.topo);
     using ttnn::operations::ccl::common::RecordReader;
     using ttnn::operations::ccl::common::RecordWriter;
@@ -206,11 +164,11 @@ PortCores place_spread(
         mesh_device,
         ttnn::operations::ccl::common::mesh_distributed_context(mesh_device),
         words_per_chip,
-        [&mesh_device, &plan, noc, &allowed, &first_hops, words_per_chip, joint_row](const MeshCoordinate& coord) {
+        [&mesh_device, &plan, noc, &allowed, &first_hops, words_per_chip](const MeshCoordinate& coord) {
             RecordWriter writer(words_per_chip);
             const ChipCoord chip = chip_of(coord, plan.topo);
             if (plan.chips.contains(chip)) {
-                for (const auto& core : place_chip(mesh_device, plan, chip, noc, allowed, first_hops, joint_row)) {
+                for (const auto& core : place_chip(mesh_device, plan, chip, noc, allowed, first_hops)) {
                     writer.put_core(core);
                 }
             }
@@ -252,20 +210,11 @@ PortCores place_ports(
     tt::tt_metal::distributed::MeshDevice& mesh_device,
     const MeshPlan& plan,
     const std::optional<std::vector<tt::tt_metal::CoreCoord>>& allowed_in,
-    const FirstHops* first_hops,
-    bool joint_row) {
+    const FirstHops* first_hops) {
     auto allowed = allowed_in.value_or(placement_detail::all_worker_cores(mesh_device));
     std::sort(allowed.begin(), allowed.end(), placement_detail::row_major_less);
     allowed.erase(std::unique(allowed.begin(), allowed.end()), allowed.end());
-    return placement_detail::place_spread(mesh_device, plan, tt::tt_metal::NOC::NOC_1, allowed, first_hops, joint_row);
-}
-
-PortCores place_ports(
-    tt::tt_metal::distributed::MeshDevice& mesh_device,
-    const MeshPlan& plan,
-    const std::optional<std::vector<tt::tt_metal::CoreCoord>>& allowed,
-    const FirstHops* first_hops) {
-    return place_ports(mesh_device, plan, allowed, first_hops, false);
+    return placement_detail::place_spread(mesh_device, plan, tt::tt_metal::NOC::NOC_1, allowed, first_hops);
 }
 
 }  // namespace ttnn::operations::experimental::moe_block
