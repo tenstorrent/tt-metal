@@ -154,3 +154,25 @@ Design: ltx-rt-mac note 14e2619b8e43ece6 (reply route `ttp note --reply 14e2619b
   D,sham,R,Z`; probe `send.sh probe yyz2-d30u08 1896 a1`; (d) rows1896.py on the box CPU, conditional job a2
   `R0,Z0` only if R-Z is not detected in audio; (e) rows to ltx-rt-mac (`ttp note --reply 97119b03d94b1a0a`),
   `ROWS voice control:` note, result.json.
+
+## 09:05 PST (task 1903, run 7425): gaps verified, edit plan, box reads
+- All ten gaps above checked against the design file lines (sha256 0ad8e13ae154...): they hold. One more from L28:
+  per-channel values and earlier / last-15 / last-row buckets plus rows 30 and 74 in the prep rows (CPU only).
+- Box reads 08:57 PST: prompt.txt sha256 matches 98462429...; `<Q>/forwards.log` empty, no `out/`; broker: job 251
+  (t1891 g7) running, 252 (t1900 e1) and 253 (t1901 a1) queued. Weights `F=/mnt/raid/smarton/fasth3-t1793/flash`
+  (`SHA256SUMS.ref2va_bf16`, `ref2va_bf16/` 26 G 8 files); caches `<T>/cache/jit`, `<T>/cache/dit/minimax-h3`.
+- Tree fact (0ef5cfaa8ead transformer `prologue`): the sequence is `ttnn.embedding(assembly_indices, source_table)`;
+  source table = static prefix rows (text, picture projection, voice projection at their `first_row`) + projected
+  `audio_1BAC` rows from `_static_prefix_rows` + projected `video_1BVC` rows. So the design's sequence offsets are
+  derived from the saved `idx-assembly_indices.npy` plus those row ranges, never hard-coded.
+- Record keys the driver adds (rows1896.py judges them): `rec["layout"]` {logical_n, pad_to, voice_rows,
+  endpoint_rows, target_audio_rows, target_video_rows, static_prefix_rows, voice_first_row, sequence (runs of
+  [start, stop) per kind, from assembly_indices), how}; `rec["halted before any scheduler write"]`;
+  `rec["scheduler step calls during the arm"]` (0 wanted); meta `selftest`, `identities` (interpreter, command, cwd,
+  tree, build, weights folder listing + SHA256SUMS hash, model config hashes, cache dirs).
+- rows1896.py changes: den max(rms(D),1e-12) + reference RMS, abs RMS, max abs, finite counts; 'invalid replay'
+  label with no number of ours (asked); judged checks f (unchanged inputs byte-identical across arms), g (layout
+  78205 / 79872 / 810 / 510 / 2016 and offsets; not applied to a self-test dump), h (projections: sham == D, R and Z
+  differ, source table after == projection before); a2 judged against a1; identities block.
+- RULE: first file kept as `RULE.v1` (14288945...), amended RULE written before any device result.
+- Order from here: RULE.v1 + RULE; driver edits; rows edits; prep edits + rerun; self test; commit; stage; send a1.
