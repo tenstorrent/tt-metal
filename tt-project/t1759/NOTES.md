@@ -412,3 +412,12 @@ Next step (the wake of this task): the spec's steps 1-3 as written; put note id 
   paths appeared, no credential; nothing was copied. Do not open `*.resume.json` files again.
 - No job of ours, no request to the serving project, nothing written in its folders.
 Next step (a new task, not a wake of this one): read vr6's rows once after `vr6.rc` exists, into the same table.
+
+## Run 7366 (04:39-04:45 PST 12-14, task 1889): vr6 still runs, nothing read, waiting
+- Gate of the spec not passed: no `runs/34025/vr6.rc`; the serving project's driver vr6 (pid 57567 on blx04,
+  started 04:34 PST) is alive. Its `rows.jsonl` has 3 lines; NOT read (the one read comes after the end).
+- Wait probe (in result.json `retry_when`): rc file exists, or `/proc/57567` gone, or 10:20 PST 12-14
+  (1797276000). Rows expected about 06:00 PST; vr6's hard stop is 10:00 PST.
+- Next step on wake (one run): spec steps 1-3: read rows once with `python3 -I`, block after
+  '#### State 04:36 PST 12-14' in STAGE-TABLE-1707.md + four dated lines (pattern tt-project/t1888/add_block.py),
+  note `ROWS served voice: LightX2V ...`, chat line in result.json `message`. No `*.resume.json` opened.
