@@ -73,6 +73,7 @@ def clear_tt_ccl_cache():
     for tt_ccl in _tt_ccl_cache.values():
         tt_ccl.release_sparse_mla_overlap_manager()
         tt_ccl.release_all_to_all_matmul_resources()
+        tt_ccl.indexer_fused_semaphore = None
         if tt_ccl.sparse_kv_dispatch_planner is not None:
             tt_ccl.sparse_kv_dispatch_planner.release()
     _tt_ccl_cache.clear()
@@ -207,6 +208,8 @@ class TT_CCL:
         # ttnn.experimental.all_to_all_matmul's resources (its global semaphores), one per call signature; see
         # get_all_to_all_matmul_resources.
         self.all_to_all_matmul_resources = {}
+        # ttnn.experimental.indexer_fused's ready_semaphore; see get_indexer_fused_semaphore.
+        self.indexer_fused_semaphore = None
 
     def get_fused_rmsnorm_resources(self, x, weight, cluster_axis, num_links, memo=None):
         """The next (semaphores, stats) pair for this input. A caller that always passes the same axis and links can
@@ -266,6 +269,26 @@ class TT_CCL:
                 x, weight, **kwargs
             )
         return resources
+
+    def get_indexer_fused_semaphore(self):
+        """ttnn.experimental.indexer_fused's ready_semaphore for this mesh, made on first use (when the first indexer
+        layer is built) and shared by every layer: their calls run one after another and each returns it to zero. In
+        L1_SMALL when the mesh has one, like the other model-wide semaphores.
+
+        Dedicated to indexer_fused: do not hand indexer_fused_semaphore to any other op. The op relies on it being back
+        at zero after every call, and a neighbour's ready may land while this chip still runs an earlier op.
+        It lives on sub_device_crs, which must cover the worker grid's row 0 (the op's ports); the op refuses it
+        otherwise, so keep that in mind when changing the sub-device layout. One semaphore serves one (sp_axis,
+        num_links): every indexer layer of a model uses the same."""
+        if self.indexer_fused_semaphore is None:
+            l1_small_view = ttnn.get_memory_view(self.mesh_device, ttnn.BufferType.L1_SMALL)
+            buffer_type = ttnn.BufferType.L1_SMALL if l1_small_view.total_bytes_per_bank > 0 else ttnn.BufferType.L1
+            self.indexer_fused_semaphore = ttnn.create_global_semaphore(
+                self.mesh_device, self.sub_device_crs, 0, buffer_type
+            )
+            # Every chip must have zeroed its copy before any neighbour bumps it.
+            ttnn.synchronize_device(self.mesh_device)
+        return self.indexer_fused_semaphore
 
     def release_all_to_all_matmul_resources(self):
         """Drops every all_to_all_matmul resources object; the next call of each signature makes its resources again."""
