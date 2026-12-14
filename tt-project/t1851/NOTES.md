@@ -174,3 +174,12 @@ Next step (unchanged from the list above):
    rc 7 (stopped on time): send tag c with the same command (the driver skips the clips that exist), or with plan
    `xs3,<3 clips>,<arms not done>` as run1851.sh's 2nd argument. A device fault: one urgent note to Quad, no retry.
 2. Rows into FLASH-LEFT.md 8.10, kit report, clean-up of both lane folders (ledger #10246, #10247), result.json.
+
+## Run 7254 (00:10-00:40 PST 12-14): rows of broker job 032, close
+
+- Job 032 (tag b): broker completed, exit 0, 277.9 s; `rc/b` = `0 278`; sender log `RC 0 SECONDS 278`; box-hours row 278 s. Job 027 (tag a): failed exit 6, `rc/a` = `6 11`, box-hours 11 s. No difference between the three records.
+- Rows: `results.jsonl` (15 clips), table by `python3 rows1851.py results.jsonl ../t1844/results.jsonl`; job log `broker/b.job.log`.
+- Verdict: to_qkv (6,6,16) and to_out (8,8,8) byte-equal (frames, latent, sound), no gain beyond served's spread (served forwards 8.079 s a clip in its first block, 8.164 s in its last). (4,6,20) not byte-equal, no gain. to_out M 12 does not fit L1 (not run).
+- Driver fix: noise copy 0.028 s a clip after the end mark. Defect: the sha256 row hashes the kept reference after the clip changed it in place (differs from task 1844's row and between arms). Same noise shown by the served frames' sha256 equal to task 1844's. Fix is a follow-up (copy at the draw, or draw again after the clip).
+- Written into FLASH-LEFT.md 8.10 with the gap, reconcile, ab-check and conclusion lines.
+- Both lane folders removed and ledger #10246, #10247 closed (see result.json of run 7254).
