@@ -266,3 +266,27 @@ Next:
   before the encode (:3223), split on, many whole clips, against the same count without it.
 - Next: read g2 (rows.jsonl, job.log, stacks-on.txt; box hours); on a hang the FIRST note, the stack, the reset check;
   ROWS hang repro note (plain and `ttp note --reply 852d7bfed4361236`); hand-off by 08:05 PST.
+
+## State at 07:36 PST 12-14 (run 7389): g2 clean, g3 running
+
+- **g2** (broker job 218 on yyz2-d30u08, 07:26-07:33 PST, 362 s, rc 0; arm on1 = split on by key, tree c1386094baad,
+  LOAD dit, timeout 120 s, KEEP=1): serving worker 061's leg order x 4 passes: **20 of 20 whole clips clean**, 16 fresh
+  voice encodes (vae_encode 0.114-0.119 s; kept-row legs 0.006 s), cold clip 55.8 s (encoder 11.5, vae_encode 21.0,
+  denoising 13.1, audio 8.0, vae 2.1; no VAE warm before it), warm clips 12.79-13.34 s (denoising 11.25-11.39 s),
+  host load 5.1-7.9; legs 2 and 3 byte-identical (sha cb3e5994, sound 6de36759) like serving's 207 = 208; then 40
+  request-path tries with a new voice, 0.24-0.25 s each, clean. create_pipeline took 26 s (161 s in g1: page cache).
+  Box hours recorded (g1 440, g2 362). Hanging jobs used: 0 of 5.
+- **g3** (sent 07:33 PST, detach g3, rc $RD/g3.rc, box out t1891/out/g3): as g2 with LOAD dit,traces (the 9 audio
+  decode traces captured at start, as the serving worker does, then the legs): hang 2's situation (log 047 job 192:
+  first voice encode of the worker). Not yet read; record its box hours.
+- Serving's Inspector data: job 061's worker cwd /opt/ltx-server-releases/964b5b68... (not readable), TT_METAL_HOME
+  /home/smarton/tt-metal-ltx-rt-b (no generated/), TT_METAL_LOGS_PATH=/var/lib/ltx-host/scratch/tt-metal-logs: the dump
+  is under .../generated/inspector there, ltx-host only (permission denied for us), and later workers (063, 070) on the
+  same path probably overwrote it. Asked serving to list it and to copy it aside after any further hang: note
+  f9f27bea8d596c9e (reply on 852d7bfed4361236, 07:34 PST) with the rows so far and the candidate cause.
+- Obligation o932 progress recorded 07:34 PST (next by 09:34 PST).
+- Driver: T1891_SEMRESET=1 resets the audio CCL semaphores before each clip (untested; only useful once a job hangs).
+- Open differences between my jobs and serving's hung workers: the box (all three hangs on yyz2-d35u02, none of
+  FastH3's device jobs may run there), the weights and task switch before the legs (job 205: fl2va r1, back with a
+  retrace), the worker's other settings (its command line in log 061's COMMAND line).
+- Next: read g3; ROWS hang repro note (plain); hand-off by 08:05 PST with the `continue:` follow-up.
