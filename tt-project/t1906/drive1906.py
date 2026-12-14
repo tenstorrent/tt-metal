@@ -528,6 +528,10 @@ if os.environ.get("T1901_MESH") == "serving":
     _MESHES = [
         pytest.param((4, 8), {**ring_params, "trace_region_size": 640 << 20, "l1_small_size": 32768}, id="4x8_serving")
     ]
+elif os.environ.get("T1901_MESH") == "proposed":
+    # The set the serving project proposed for H3 (its note 1ade5085a29d15d0): the tree's 4x8 row (FABRIC_1D_RING, 8192 B
+    # payload, l1_small 65536) with serving's 640 MiB trace region: the tree's own `4x8_audio_trace` row.
+    _MESHES = [pytest.param((4, 8), {**GALAXY_MESHES[0].values[1], "trace_region_size": 640 << 20}, id="4x8_proposed")]
 
 
 @pytest.mark.parametrize(("mesh_device", "device_params"), _MESHES, indirect=["mesh_device", "device_params"])

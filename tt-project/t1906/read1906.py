@@ -40,7 +40,8 @@ def mem(m):
     return "; ".join(out)
 
 
-sets = {name: load(path) for name, path in zip(("tree", "serving"), sys.argv[1:3])}
+FIRST = sys.argv[3] if len(sys.argv) > 3 else "tree"
+sets = {name: load(path) for name, path in zip((FIRST, "serving"), sys.argv[1:3])}
 for name, clips in sets.items():
     for r in clips:
         d = split(r)
@@ -56,12 +57,12 @@ for name, clips in sets.items():
         w = [r.get("watch") or {} for r in clips]
         print(f"{name:<7} new programs a clip {[x.get('programs', {}).get('new') for x in w]}, loads {[len(x.get('loads', [])) for x in w]}, "
               f"frees {[len(x.get('frees', [])) for x in w]}, trace releases {[len(x.get('trace_releases', [])) for x in w]}")
-a = {(r["tag"], r["seed"]): r for r in sets["tree"]}
+a = {(r["tag"], r["seed"]): r for r in sets[FIRST]}
 b = {(r["tag"], r["seed"]): r for r in sets["serving"]}
 for key in a:
     if key in b:
         x, y = a[key], b[key]
         dx, dy = split(x), split(y)
         eq = lambda f: "missing" if not (x.get(f) and y.get(f)) else "equal" if x[f] == y[f] else "DIFFER"
-        print(f'PAIR {key[0]:<8} serving - tree: clip {y["wall_s"] - x["wall_s"]:+.2f} s, pre1 {dy["pre1"] - dx["pre1"]:+.2f}, forwards '
+        print(f'PAIR {key[0]:<8} serving - {FIRST}: clip {y["wall_s"] - x["wall_s"]:+.2f} s, pre1 {dy["pre1"] - dx["pre1"]:+.2f}, forwards '
               f'{dy["fwd"] - dx["fwd"]:+.2f}, vae {dy["vae"] - dx["vae"]:+.2f}; frames {eq("sha")}, sound {eq("sound_sha")}')

@@ -1,7 +1,9 @@
 #!/bin/bash
 # tt-project/t1906/box/r1906.sh <job> <plan file> <fl|ref> <flash|lightx2v|erosmax>: one timing job of task 1906 on
 # yyz2-d30u08: the same plan (inputs, seeds) run twice in one broker job, one process per device parameter set:
-#   tree     the tree's own 4x8 row (FABRIC_1D_RING, 8192 B fabric packet payload, l1_small 65536, no trace region)
+#   first    `proposed` (the default; the set the serving project proposed for H3: FABRIC_1D_RING, 8192 B fabric packet
+#            payload, l1_small 65536, a 640 MiB trace region) or, with a 5th argument `tree`, the tree's own 4x8 row
+#            (the same without a trace region; job fl2 ran that)
 #   serving  the serving worker's values (the fabric's default 4352 B payload, l1_small 32768, a 640 MiB trace region)
 # The broker kit runs it (templates/broker-box/send.sh -> job.sh -> quiet.sh job -> this); it opens the device only
 # inside that broker job. Tree c1386094baad over build a29b7b89691c, 10 s 1344x768, the switches serving sets
@@ -11,7 +13,8 @@
 set -u
 T=/mnt/raid/smarton/fasth3-d30u08
 K=$T/t1906 W=$T/tree-c1386094baad B=$T/build-a29b7b89691c F=/mnt/raid/smarton/fasth3-t1793/flash
-JOB=${1:?job name} PLAN=$K/${2:?plan file} MODE=${3:?fl or ref} MODEL=${4:?flash, lightx2v or erosmax}
+JOB=${1:?job name} PLAN=$K/${2:?plan file} MODE=${3:?fl or ref} MODEL=${4:?flash, lightx2v or erosmax} FIRST=${5:-proposed}
+case $FIRST in proposed) FMESH=proposed ;; tree) FMESH= ;; *) echo "r1906: first set $FIRST: proposed or tree"; exit 75 ;; esac
 AD=$T/models/lightx2v-h3-turbo/minimax_h3_fl2v_turbo_4step_v1.3_768p_bf16.safetensors
 ADR=$T/models/lightx2v-h3-turbo/minimax_h3_ref2v_turbo_4step_v1.0_768p_bf16.safetensors
 V1T=$T/models/v1/v1t.safetensors UP=$T/models/upscaler/upscaler.safetensors
@@ -44,7 +47,7 @@ left=$((${BROKER_JOB_DEADLINE:-$((now + 560))} - now - 8))
 END=$((now + left - 30)) SHA=$(cut -c1-12 $W/COMMIT)
 mkdir -p $K/out $K/jobs $K/cwd $K/home $T/tmp/job || exit 75
 aiclk() { cat /sys/class/tenstorrent/*/tt_aiclk 2> /dev/null | sort -n | sed -n '1p;$p' | tr '\n' ' '; }
-echo "r1906 $JOB: tree $SHA build $(basename $B) mode $MODE model $MODEL plan $(basename $PLAN) left $left s load1 $(cut -d' ' -f1 /proc/loadavg) aiclk $(aiclk)quiet ${QUIET_SH:+yes}"
+echo "r1906 $JOB: tree $SHA build $(basename $B) mode $MODE model $MODEL first set $FIRST plan $(basename $PLAN) left $left s load1 $(cut -d' ' -f1 /proc/loadavg) aiclk $(aiclk)quiet ${QUIET_SH:+yes}"
 cd $K/cwd || exit 75
 CH=
 trap 'echo "r1906: asked to end: SIGTERM to the run (pid $CH)"; STOP=1; [ -z "$CH" ] || kill -TERM $CH 2> /dev/null' TERM INT HUP
@@ -88,10 +91,10 @@ one() { # one <set name> <T1901_MESH value> <deadline epoch>: one process, one m
 }
 
 # The second set keeps 215 s: about 80 s of load, 70 s for its first clip, the timed clips and the close.
-one tree "" $((END - 215))
+one $FIRST "$FMESH" $((END - 215))
 [ $STOP -eq 1 ] || one serving serving $END
 trap - TERM INT HUP
-$T/venv/bin/python -I - $K/out/$JOB-tree/results.jsonl $K/out/$JOB-serving/results.jsonl << 'E' 2>&1 | cut -c1-240
+$T/venv/bin/python -I - $K/out/$JOB-$FIRST/results.jsonl $K/out/$JOB-serving/results.jsonl $FIRST << 'E' 2>&1 | cut -c1-240
 import json, os, sys
 rows = []
 for path in sys.argv[1:3]:
@@ -99,7 +102,7 @@ for path in sys.argv[1:3]:
 for key in sorted(set(rows[0]) | set(rows[1]), key=str):
     a, b = rows[0].get(key, {}), rows[1].get(key, {})
     same = lambda f: "missing" if not (a.get(f) and b.get(f)) else "equal" if a[f] == b[f] else "DIFFER"
-    print(f"SETS {key[0]} seed {key[1]}: wall tree {a.get('wall_s')} serving {b.get('wall_s')} s; frames {same('sha')} "
+    print(f"SETS {key[0]} seed {key[1]}: wall {sys.argv[3]} {a.get('wall_s')} serving {b.get('wall_s')} s; frames {same('sha')} "
           f"({a.get('sha')} / {b.get('sha')}); sound {same('sound_sha')}")
 E
 echo "r1906 $JOB: ended after $(($(date +%s) - now)) s, code $worst"
