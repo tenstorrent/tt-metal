@@ -189,7 +189,7 @@ class Checkpoints:
 
     def save(self, trainer: Any, path: Optional[str] = None) -> str:
         """The trainer's ``checkpoint_saver``: write ``<output_dir>/ckpt-step-<N>`` for its current step; returns it."""
-        from ttml.export import export_hf
+        from ttml.distributed_checkpointing.formats import hf
         from ttml.models.peft import export_peft
         from ttml.trainers.dcp_checkpointing import tt_metal_version
 
@@ -207,7 +207,7 @@ class Checkpoints:
                 lora_dropout=lora.dropout,
             )
         elif settings.format == "hf":
-            export_hf(built.base, built.layout, directory, hf_source_dir=built.hf_source_dir)
+            hf.export(built.base, directory, hf_source_dir=built.hf_source_dir, spec=built.layout)
         else:  # "tt": the dcp state below is the whole checkpoint
             directory.mkdir(parents=True, exist_ok=True)
         if settings.saves_state:
