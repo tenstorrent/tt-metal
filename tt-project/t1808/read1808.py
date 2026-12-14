@@ -204,6 +204,32 @@ def sheet():
         grid(crops, RD / "crops.jpg", 4, (480, 360), quality=90)
 
 
+def sheetf():
+    # still-area flicker of the sheet cell against its twin of the same seed (RULE.txt, sheet lines), as for the voice pairs
+    for seed in SEEDS:
+        ys = {}
+        for arm in ("sm", "smt"):
+            fr = clip(arm, seed)
+            if fr is None:
+                out({"arm": arm, "seed": seed, "error": "no clip"})
+                continue
+            y = fr[:, :H].astype(np.float32)
+            ys[arm] = hm.trim(y, M)[0]
+            out({"arm": arm, "seed": seed, "frames": len(y), "flicker": float(hm.still_flicker(y)), "still_share": float(hm.still_mask(ys[arm]).mean())})
+            del y
+        if len(ys) == 2:
+            a, b = ys["sm"], ys["smt"]
+            ma, mb = hm.still_mask(a), hm.still_mask(b)
+            both = ma & mb
+            row = {"pair": "sm/smt", "seed": seed, "still_cell": float(ma.mean()), "still_twin": float(mb.mean()),
+                   "still_both": float(both.mean()), "shared_of_union": float(both.sum() / max((ma | mb).sum(), 1))}
+            if both.sum() > 1000:
+                for name, c in (("sm", a), ("smt", b)):
+                    row[f"flicker_both_{name}"] = float(np.mean([np.abs(c[i + 1] - c[i])[both].mean() for i in range(24, len(c) - 1, 4)]))
+            out(row)
+        del ys
+
+
 RD.mkdir(parents=True, exist_ok=True)
-{"voice": voice, "sheet": sheet}[SET]()
+{"voice": voice, "sheet": sheet, "sheetf": sheetf}[SET]()
 print(f"T1808 READ {SET} over", flush=True)

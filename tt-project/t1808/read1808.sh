@@ -8,7 +8,7 @@ BOX=yyz2-d30u08; T=/mnt/raid/smarton/fasth3-d30u08; Q=/mnt/raid/smarton/fasth3-t
 D=/home/smarton/fasth3/data/flash-voice-arms
 SSH="ssh -o BatchMode=yes -o ConnectTimeout=15"
 SET=${1:?set}
-case $SET in voice | sheet) ;; *) echo "set voice|sheet"; exit 2 ;; esac
+case $SET in voice | sheet | sheetf) ;; *) echo "set voice|sheet|sheetf"; exit 2 ;; esac
 LEFT=$((1797223080 - $(date +%s))); [ $LEFT -gt 700 ] && LEFT=700
 [ $LEFT -ge 60 ] || { echo "read1808.sh: under a minute to 20:38 PST, not started"; exit 8; }
 [ "$($SSH $BOX hostname -s 2> /dev/null)" = bh-glx-803-d30u08 ] || { echo "the box did not answer"; exit 75; }
