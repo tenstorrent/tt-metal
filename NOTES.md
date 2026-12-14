@@ -60,3 +60,27 @@ State at 18:15 PST 12-13: no code change, no device job, no copy, no ledger entr
 - Next: read job 1 rows (c vs d steady step; d against base_c), send job 2 `b a79 d2` before 19:15 PST,
   note SPLIT; code change in pipeline_minimax_h3_flash.py (ref2va lines in FLASH_TABLE_FLOOR_RUNGS and
   FLASH_FLOOR_ONE_CANVAS_RUNGS; _request_ladder keeps a ref2va request's floor rung) + CPU test.
+
+## 18:42 PST state (7th compaction)
+
+- Code change committed: task branch 698b853489f3; land branch `ttp/t1809-flash-ref-floor-land` = origin/ltx-rt e0173af8d3b3
+  (the steps key MINIMAX_H3_FLASH_STEPS_JOB landed) + cherry-pick = **01eb7c1234e5** (2 files, +30 -7).
+  Commit needs `SKIP=check-models-do-not-import-tests` (hook fails on models/tt_dit/tools/diffvae_bench.py:756, not ours).
+- CPU tests: 20 passed with B=/home/smarton/fasth3/data/builds/a29b7b89691c (eead2da1685c is an empty shell). Still to do:
+  the other ids named in the summary, and the new test failing on base.
+- Job 1 (t1809-j1, base tree, 6 forwards, seeds 42-44; clip wall s / steady step s / first step s):
+  a twin 77824: 14.81 / 2.16 / 2.24 (same hash as t1793's)
+  c voice ref 79872 as is: 16.98 / 2.54 / 2.72 (same hash as t1793's; sound same)
+  d voice ref + floor: 16.04 / 2.375 / 2.56 -> floor gets back 0.94 s a clip (0.16 s a forward); 1.23 s over the twin left.
+  **d against c is NOT the same picture**: mean 2.5-4.8 grey levels, PSNR 26.1-28.6 dB, sound cos 0.66-0.80
+  (rms within 0.4 dB, clipping the same). The floor changes only matmul block sizes (agmm_config.py agmm_block_size):
+  exact maths, but the 6-forward sampler re-rolls. So the floor is a picture change: it lands only with quality rows
+  (VBench not worse, background stability, likeness), not on "hash or float noise".
+  Sections: all of the overhead is in denoising (15.43 vs 13.06); vae 1.39, audio 0.06, encoder 0.03 on both.
+- Job 2 (t1809-j2: cs ds a79, base tree) sent 18:36:53 PST: `split1809b.rc` in the run folder.
+- Head tree staged on the box: /mnt/raid/smarton/fasth3-d30u08/tree-01eb7c1234e5 (ledger #10146).
+- job1809.sh has arms c4 / a4 (4 forwards) (tp-commit 396c04e52d08).
+- Plan before 19:15 PST: job 3 head tree `c cs a c4` (head c must equal base d by hash, cs = base ds, a = base a);
+  job 4 head tree `a4 b b79` (b: spec arm, and the yardstick: what a re-blocking does to the twin's picture).
+- No ffmpeg on the box; frames.yuv stay there (376 MB a clip). Quality rows need clips off the box: open.
+- Order 5555 (cut at 500 chars) read and acked: nothing in it names this task.
