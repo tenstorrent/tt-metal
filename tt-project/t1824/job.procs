@@ -1,0 +1,8 @@
+# t1824, the one measure job on yyz2-d30u08 (body 570 s at most): which reference of a split + voice clip is new.
+# card: one reference process (warm-up by MINIMAX_H3_WARMUP_SPLIT_VOICE after the load), same recipe on every clip:
+#   1 all new (man pictures, voice a)   2 steady   3 new voice only (b)   4 steady   5 new pictures only (wom)
+#   6 steady   7 new pictures only (ex4)   8 all kept, voice back to a   9 all kept, pictures back to man
+# plain: the split recipe with start + last picture and no voice: warm-up clip, same pictures, new pictures (wom),
+#   same, new pictures (ex4).
+card ref2va card manfl-10-f2r2-2p-va-s42,manfl-10-f2r2-2p-va-s43,manfl-10-f2r2-2p-vb-s42,manfl-10-f2r2-2p-vb-s43,womfl-10-f2r2-2p-vb-s42,womfl-10-f2r2-2p-vb-s43,ex4fl-10-f2r2-2p-vb-s42,ex4fl-10-f2r2-2p-va-s42,manfl-10-f2r2-2p-va-s44
+plain t2va v1t manfl-10-f2r2-2p-s44-w,manfl-10-f2r2-2p-s42,womfl-10-f2r2-2p-s42,womfl-10-f2r2-2p-s43,ex4fl-10-f2r2-2p-s42
