@@ -434,3 +434,16 @@ Exact next step: apply the edits, self-test (normal + break), write `arm1870p.sh
 arms `^D,R$`), a stage script and the gated send script (`t1908|t1916` before RECENT in `tt-device-mcp status`), stage,
 `ttp machines change add` for the new folder, send ONE job with `BROKER_BOX_QUIET=1` through
 `tt-project/harness/templates/broker-box/send.sh run yyz2-d30u08 1870 <tag> 570 ...`, hand off `waiting` on its probe.
+
+## 15:09 PST 12-14 (run 7529, after the 5th compaction)
+
+- `tt-project/t1870/patch1870p.py` holds every contract edit as exact-string replacements on `drive1870p.py`
+  (cap 2, arms exactly D,R, named switches, `_must` / `_copies` / `_bind` / `_seal` / `_sources`, the encode
+  capture, both arms read every device, no placeholder, seal sha in the ledger line, self-test with break
+  modes `T1870P_SELFBREAK=1|2|3`). Not applied yet at the time of this note: run it once (it asserts each
+  anchor), then the self-test.
+- Still to write: `arm1870p.sh` (from `t1896/arm1896.sh`; new ledger `forwards-p.log`, `-le 2`, arms `^D,R$`,
+  `T1870P_*` names incl. `T1870P_TREE_PARENT` and `T1870P_OLD_LEDGER`, parent driver staged beside the driver),
+  the stage script, the gated send script (`t1908|t1916` before RECENT in `tt-device-mcp status`).
+- Exact next step: `python tt-project/t1870/patch1870p.py`; self-test; wrapper; stage; `ttp machines change add`;
+  send ONE job (`BROKER_BOX_QUIET=1`, `send.sh run yyz2-d30u08 1870 <tag> 570`); hand off `waiting` on its probe.
