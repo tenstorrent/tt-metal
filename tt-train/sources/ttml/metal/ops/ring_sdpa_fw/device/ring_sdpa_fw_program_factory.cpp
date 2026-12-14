@@ -18,9 +18,15 @@ namespace ttml::metal::ops::ring_sdpa_fw {
 
 TTML_ASSERT_DESCRIPTOR_OVERRIDE(RingSDPAFwDeviceOperation, RingSDPAFwProgramFactory);
 
-// See the header for what this config pins and why. Giving the ring its own chunking (and a ring CI run
-// for it) is https://github.com/tenstorrent/tt-metal/issues/66072.
-SDPAForwardProgramConfig ring_program_config(uint32_t St) {
+// Ring SDPA keeps the chunking main ran: one query tile-row per item and, as main's pick_sk_chunk_t, the
+// largest of four, two or one K/V tiles per step that divides the per-device sequence (a ring shard can be
+// a tile or two long). The causal items go to the cores as heavy/light pairs and are never cut, so they land
+// exactly as on main. The kernels it runs are the shared sdpa_fw ones, so sdpa_fw_op_test drives this config
+// through the ring steps on one device; the multi-device coverage is GalaxyRingSDPATest (Galaxy) and
+// Mesh1x2RingSDPATest (two chips), both in ring_sdpa_test.cpp. Giving the ring its own chunking and a ring CI
+// run is https://github.com/tenstorrent/tt-metal/issues/66072.
+SDPAForwardProgramConfig ring_chunking(uint32_t seq_len) {
+    const uint32_t St = seq_len / tt::constants::TILE_HEIGHT;
     uint32_t Sk_chunk_t = 4U;
     while (Sk_chunk_t > 1U && St % Sk_chunk_t != 0U) {
         Sk_chunk_t /= 2U;
@@ -35,10 +41,6 @@ SDPAForwardProgramConfig ring_program_config(uint32_t St) {
 
 namespace {
 
-SDPAForwardProgramConfig ring_program_config_of(const ttnn::Tensor& query) {
-    return ring_program_config(query.padded_shape()[-2] / tt::constants::TILE_HEIGHT);
-}
-
 namespace sdpa_fw = ttml::metal::ops::sdpa_fw::device;
 
 // Calls `fn(attrs, tensor_args, return_value)` with the SDPA forward arguments of the chunk one device computes at this
@@ -50,7 +52,7 @@ decltype(auto) with_sdpa_fw_args(const RingSDPAFwChunk& chunk, AttentionMaskType
         .return_intermediates = true,
         .mask_type = mask_type,
         .dropout_probability = 0.0F,
-        .program_config = ring_program_config_of(chunk.query)};
+        .program_config = ring_chunking(chunk.query.padded_shape()[-2])};
     const sdpa_fw::tensor_args_t sdpa_tensor_args{
         .query = chunk.query,
         .key = chunk.key,

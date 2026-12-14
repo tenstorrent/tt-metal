@@ -2793,7 +2793,7 @@ TEST_F(SDPAForwardTest, SDPAForwardTest_ChunkKnobs_Schedule) {
 // and St - 1 - p; otherwise split_work_to_cores over the rows. Items are rows here, so the sets match.
 TEST_F(SDPAForwardTest, SDPAForwardTest_ChunkKnobs_RingRunsMainProgram) {
     using namespace ttml::metal::ops::sdpa_fw::device;
-    using ttml::metal::ops::ring_sdpa_fw::ring_program_config;
+    using ttml::metal::ops::ring_sdpa_fw::ring_chunking;
     constexpr uint64_t kAnyBudget = 1ULL << 40U;
     uint32_t checked = 0;
     uint32_t paired_cases = 0;
@@ -2802,7 +2802,7 @@ TEST_F(SDPAForwardTest, SDPAForwardTest_ChunkKnobs_RingRunsMainProgram) {
             for (const auto& [batch, heads] :
                  std::vector<std::pair<uint32_t, uint32_t>>{{1U, 1U}, {1U, 8U}, {2U, 32U}, {4U, 32U}}) {
                 const SDPAForwardShape shape = causal_shape(batch, heads, heads, St, 2U);
-                const auto config = ring_program_config(St);
+                const auto config = ring_chunking(St * 32U);
                 // main's pick_sk_chunk_t: the largest of 4, 2, 1 that divides St; one row per item.
                 const uint32_t main_sk = St % 4U == 0U ? 4U : (St % 2U == 0U ? 2U : 1U);
                 const SDPAForwardChunks chunks = resolve_chunks(config, shape, kAnyBudget, cores);
@@ -2877,7 +2877,7 @@ TEST_F(SDPAForwardTest, SDPAForwardTest_ChunkKnobs_RingRunsMainProgram) {
 TEST_F(SDPAForwardTest, NIGHTLY_SDPAForwardTest_ChunkKnobs_RingProgramOnDevice) {
     SKIP_FOR_LLK_ASSERTS("Skip due to too large code size when assert is enabled.");
     using namespace ttml::metal::ops::sdpa_fw::device;
-    using ttml::metal::ops::ring_sdpa_fw::ring_program_config;
+    using ttml::metal::ops::ring_sdpa_fw::ring_chunking;
     auto* device = &ttml::autograd::ctx().get_device();
     const auto grid = device->compute_with_storage_grid_size();
     const uint32_t cores = static_cast<uint32_t>(grid.x * grid.y);
@@ -2889,7 +2889,7 @@ TEST_F(SDPAForwardTest, NIGHTLY_SDPAForwardTest_ChunkKnobs_RingProgramOnDevice) 
     };
     for (const Shard shard : {Shard{1U, 18U, 512U, true}, Shard{1U, 1U, 256U, false}}) {
         const uint32_t St = shard.S / 32U;
-        const auto config = ring_program_config(St);
+        const auto config = ring_chunking(St * 32U);
         const SDPAForwardShape shape = causal_shape(shard.batch, shard.heads, shard.heads, St, 1U);
         const auto chunks = resolve_chunks(config, shape, ttml::metal::available_l1_bytes(*device), cores);
         const SDPAForwardSchedule schedule = schedule_for(config, shape, chunks, cores);
@@ -3297,7 +3297,7 @@ TEST_F(SDPAForwardTest, SDPAForwardTest_RingPrimitive_SingleDevice) {
 }
 
 TEST_F(SDPAForwardTest, NIGHTLY_SDPAForwardTest_RingChunking_SingleDevice) {
-    // Ring SDPA runs this op once per ring step with ring_program_config and the mask the step calls for
+    // Ring SDPA runs this op once per ring step with ring_chunking's config and the mask the step calls for
     // (causal on the diagonal shard, none on the earlier shards), on per-device shards as short as a tile
     // or two. Only the Galaxy ring test runs that path end to end, so this walks the same steps on one
     // device: every (shard length, mask) the ring sends, each twice, so the second shard of a shape is a
@@ -3323,7 +3323,7 @@ TEST_F(SDPAForwardTest, NIGHTLY_SDPAForwardTest_RingChunking_SingleDevice) {
     auto* device = &autograd::ctx().get_device();
     device->enable_program_cache();
     for (const uint32_t shard_len : {32U, 64U, 96U, 256U}) {  // 1, 2, 3 (no pairs) and 8 tiles
-        const metal::SDPAForwardProgramConfig config = metal::ops::ring_sdpa_fw::ring_program_config(shard_len / 32U);
+        const metal::SDPAForwardProgramConfig config = metal::ops::ring_sdpa_fw::ring_chunking(shard_len);
         ASSERT_EQ(config.q_chunk_size, 32U) << "ring runs one query tile-row per item";
         ASSERT_EQ(shard_len % config.k_chunk_size, 0U) << "the K/V step must divide the shard";
         for (const auto mask_type : masks) {

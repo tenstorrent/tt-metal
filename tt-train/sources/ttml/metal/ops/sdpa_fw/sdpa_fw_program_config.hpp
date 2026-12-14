@@ -11,7 +11,7 @@ namespace ttml::metal {
 /**
  * SDPA forward tunables; 0 = let the program factory pick. Reachable from metal::sdpa_fw only (the
  * benchmark and the tests): the autograd op runs the factory's pick, ring SDPA pins main's program
- * (ring_program_config in ring_sdpa_fw_program_factory.cpp).
+ * (ring_chunking in ring_sdpa_fw_program_factory.cpp).
  * q_chunk_size:   query rows that share one pass over K/V (fewer K/V reads, more L1); elements, a
  *                 multiple of 32 that divides S.
  * k_chunk_size:   K/V rows per inner-loop step (fewer softmax corrections, more L1); same rule.
