@@ -166,3 +166,17 @@ The times in the section above named 09:15 PST were written at 09:02-09:04 PST.
   is read: `STATE-LINE`, `ANSWER-SPLIT`, `FORWARD-SPLIT`, `AB-GAP`.
 - Next: read `out/mf1/results.jsonl` with rows1899.py, fill the tokens, `ROWS console path:` note,
   obligation receipt, result.json (status done, message = the chat answer) before 12:00 PST.
+
+## State 10:57 PST (run 7460, after the 3rd compaction)
+- Arm mf read (broker job 285, rc 0, 172 s, out/mf1/results.jsonl): main with `MINIMAX_H3_DYNAMIC_LENGTH=0`, warm call
+  12.22-12.50 s, forwards 10.14-10.36 s (same as arm M's 10.08-10.25 s), sound decode 0.06 s (arm M 0.40-0.47 s).
+  So the fixed-length switch gives main 0 s on the forwards and 0.34-0.41 s on the sound decode; the forwards'
+  0.90-0.99 s is between the trees. Table for it is in CONSOLE-PATH.md section 1.
+- Arm sa sent 10:55 PST: ours with `MINIMAX_H3_ADALN_PRECOMPUTE=0` (new `sa` case in box/r1899.sh, plan-s1.json),
+  broker job 292, detach `t1899-sa1` (rc file tt-project/state/runs/7460/t1899-sa1.rc). It splits the forwards'
+  difference: sa minus S = the AdaLN tables kept on the device. Read:
+  `ssh yyz2-d30u08 '/mnt/raid/smarton/fasth3-d30u08/venv/bin/python -I /mnt/raid/smarton/fasth3-d30u08/t1899/rows1899.py /mnt/raid/smarton/fasth3-d30u08/t1899/out/sa1/results.jsonl'`
+- Still open, in this order: tokens in CONSOLE-PATH.md (STATE-LINE, ANSWER-SPLIT, FORWARD-SPLIT, AB-GAP), SPLIT in
+  scratch/msg.md, MFLINE in scratch/rows-note.txt, send the `ROWS console path:` note, box hours for job 292,
+  `ttp obligation receipt o936`, scratch/extra.py (SPLIT_SUMMARY, LEDGER) then scratch/mkresult.py -> result.json.
+  Nothing waits past 11:40 PST; the answer is due 12:00 PST.

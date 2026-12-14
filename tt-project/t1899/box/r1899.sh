@@ -1,6 +1,6 @@
 #!/bin/bash
 # Task 1899 on yyz2-d30u08, inside a broker job (templates/broker-box/job.sh -> quiet.sh -> this): one worker process.
-#   r1899.sh <job> <arm s|m|mf> <plan file>   (mf: arm m with MINIMAX_H3_DYNAMIC_LENGTH=0, the fixed-length path)
+#   r1899.sh <job> <arm s|sa|m|mf> <plan file>   (sa: arm s with MINIMAX_H3_ADALN_PRECOMPUTE=0; mf: arm m with MINIMAX_H3_DYNAMIC_LENGTH=0, the fixed-length path)
 # Arm s: our served LightX2V path, ltx-rt tip tree over build a29b7b89691c, served switches (traced, fixed length,
 #   dense attention, adapter v1.3, 4 forwards). Arm m: tt-metal main ef845e9eb28a with Console's runner settings
 #   (untraced, its own defaults, yuv420, linear topology), the same adapter file, its own kernel and leaf caches.
@@ -13,8 +13,9 @@ JOB=${JOB//[!A-Za-z0-9._-]/}
 case $ARM in
   s) W=$T/tree-c1386094baad B=$T/build-a29b7b89691c DRV=$K/drive1899s.py TEST=test_t1899 ;;
   m) W=$T/main-ef845e9eb28a B=$W DRV=$K/drive1899m.py TEST=test_t1899m ;;
+  sa) W=$T/tree-c1386094baad B=$T/build-a29b7b89691c DRV=$K/drive1899s.py TEST=test_t1899 XENV=MINIMAX_H3_ADALN_PRECOMPUTE=0 ;; # ours, AdaLN projected on the device each step
   mf) W=$T/main-ef845e9eb28a B=$W DRV=$K/drive1899m.py TEST=test_t1899m XENV=MINIMAX_H3_DYNAMIC_LENGTH=0 ;; # main with the one switch
-  *) echo "r1899: arm $ARM: s, m or mf"; exit 75 ;;
+  *) echo "r1899: arm $ARM: s, sa, m or mf"; exit 75 ;;
 esac
 [ "$(hostname -s)" = bh-glx-803-d30u08 ] || { echo "r1899: host $(hostname -s) is not yyz2-d30u08: nothing opened"; exit 75; }
 for f in "$PLAN" $DRV $K/stage_marks.py $K/rows1899.py $W/COMMIT $W/pytest.ini $W/conftest.py $B/build_Release/lib $B/ttnn/ttnn/_ttnn.so $AD $T/in/cases.json $T/in/frames/ex4-first.png; do
@@ -35,11 +36,11 @@ mkdir -p $K/out $K/jobs $K/cwd $K/home $T/tmp/job || exit 75
 mkdir -p $O
 echo "r1899 $JOB: arm $ARM tree $SHA build $(basename $B) plan $(basename $PLAN) left $left s load1 $(cut -d' ' -f1 /proc/loadavg) aiclk $(cat /sys/class/tenstorrent/*/tt_aiclk 2> /dev/null | sort -n | sed -n '1p;$p' | tr '\n' ' ')quiet ${QUIET_SH:+yes}"
 cd $K/cwd || exit 75
-if [ $ARM = s ]; then
+if [ $ARM = s ] || [ $ARM = sa ]; then
   env -i PATH=$T/venv/bin:/usr/local/bin:/usr/bin:/bin HOME=$K/home TMPDIR=$T/tmp/job LANG=C.UTF-8 \
     LD_LIBRARY_PATH=$B/build_Release/lib TT_METAL_HOME=$B TT_METAL_KERNEL_PATH=$W PYTHONPATH=$W:$B/ttnn:$B/tools PYTHONDONTWRITEBYTECODE=1 \
     HF_HUB_OFFLINE=1 TT_METAL_CACHE=$T/cache/jit TT_DIT_CACHE_DIR=$T/cache/dit $MASK \
-    MINIMAX_H3_MODEL_PATH=$T/models/minimax-h3 MINIMAX_H3_DYNAMIC_LENGTH=0 LTX_TRACED=1 MINIMAX_H3_WARMUP_SKIP_DECODE_WARM=1 T1809_FORWARDS=4 \
+    MINIMAX_H3_MODEL_PATH=$T/models/minimax-h3 MINIMAX_H3_DYNAMIC_LENGTH=0 LTX_TRACED=1 MINIMAX_H3_WARMUP_SKIP_DECODE_WARM=1 T1809_FORWARDS=4 ${XENV:-} \
     T1893_ADAPTER=$AD MINIMAX_H3_LOWRES_STEPS=0 H3_SOL_ATTN=0 T1893_MODEL=lightx2v T1809_ROOT=$O T1809_MODE=fl T1809_ARM=$JOB T1893_PLAN=$PLAN \
     T1809_DEADLINE=$((now + left - 30)) T1809_SHA=$SHA T1809_JOB=${BROKER_JOB_TAG:-$JOB} \
     QUIET_SH=${QUIET_SH:-} QUIET_DIR=${QUIET_DIR:-} QUIET_TAG=${QUIET_TAG:-} \
