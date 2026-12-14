@@ -200,13 +200,21 @@ def xfail_bf8_on_quasar(*names: str) -> None:
         )
 
 
+def is_mx_stand_in(name: str) -> bool:
+    """True when ``DTYPES`` key ``name`` is bfloat8_b and the switch replaces it with an MX format."""
+    return name == "bfp8" and BF8_STAND_IN in (ttnn.mxfp8_e5m2, ttnn.mxfp8_e4m3)
+
+
 def xfail_bf16_mx_activation_on_quasar(a_dt: str, b_dt: str) -> None:
     """xfail on Quasar for a bf16 + bfloat8_b binary op with a fused activation when bfloat8_b runs as MX.
 
     Quasar binary_ng refuses a bf16 and an MX operand with an activation (#69692).
     """
-    if BF8_STAND_IN in (ttnn.mxfp8_e5m2, ttnn.mxfp8_e4m3) and sorted((a_dt, b_dt)) == ["bf16", "bfp8"]:
-        xfail_on_quasar("Quasar binary_ng refuses a bf16 + MX pair with a fused activation (#69692)")
+    if sorted((a_dt, b_dt)) == ["bf16", "bfp8"] and is_mx_stand_in("bfp8"):
+        xfail_on_quasar(
+            "Quasar binary_ng refuses a bf16 + MX pair with a fused activation (#69692); "
+            "run it with TTNN_GRAPH_OPS_BF8_AS_BF16"
+        )
 
 
 # =============================================================================
@@ -334,6 +342,9 @@ def run_binary(
     random torch ``b`` into the op's valid domain (e.g. nonzero divisors). A ``"bfp8"`` operand
     runs as the ``TTNN_GRAPH_OPS_BF8_AS_*`` stand-in when one is set (see ``bf8_dtype``).
     """
+    # An MX operand moved from DRAM to interleaved L1 goes through ttnn.copy, which refuses MX.
+    if any(is_mx_stand_in(dt) and mem == "l1" for dt, mem in ((a_dt, a_mem), (b_dt, b_mem))):
+        xfail_on_quasar("ttnn.copy (the DRAM -> L1 move) refuses MX; run it with TTNN_GRAPH_OPS_BF8_AS_BF16")
     a_torch = torch_rand(a_shape)
     b_torch = torch_rand(b_shape)
     if b_transform is not None:
