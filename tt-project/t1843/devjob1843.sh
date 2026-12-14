@@ -22,7 +22,7 @@
 # 75 box not free. 2 usage. 3 a file is missing. 4 chips. 6 failed. The broker sees 0 for 7 and 75 as well (it resets
 # the mesh after a job that ends without 0); T1843_TRUE_EXIT=1 hands the true code on.
 set -uo pipefail
-Q=/mnt/raid/smarton/fasth3-t1843; O=$Q/dev-blocks
+Q=/mnt/raid/smarton/fasth3-t1843; O=$Q/${T1843_OUTNAME:-dev-blocks}
 if [ "${1:-}" != _body ]; then
   [ "${1:-}" = --mode ] && shift
   MODE=${1:-both}
@@ -35,7 +35,9 @@ if [ "${1:-}" != _body ]; then
   echo $rc > $O/job.rc
   echo "devjob1843 exit $rc"
   [ "${T1843_TRUE_EXIT:-0}" = 1 ] && exit $rc
-  case $rc in 7 | 75) exit 0 ;; esac
+  # the script's own stop codes end 0 for the broker (it resets the mesh and holds the box after any other code);
+  # a crash or a timeout of the body stays as it is. The true code is in job.rc.
+  case $rc in 2 | 3 | 4 | 7 | 75) exit 0 ;; 6) if [ -e $O/failed ]; then exit 0; fi ;; esac
   exit $rc
 fi
 
@@ -110,6 +112,7 @@ RUNLOG=$O/run-$(TZ=America/Los_Angeles date +%m%d-%H%M%S).log
   H3_SOL_ATTN=1 H3_SOL_TAU=1.25 H3_SOL_DENSE_STEPS=1 H3_SOL_DENSE_LAYERS=0 MINIMAX_H3_STEP_CACHE=0 MINIMAX_H3_LOWRES_STEPS=0 \
   MINIMAX_H3_FLASH_PATH=$F T1843_FLASH=$F T1843_OUT=$O T1843_MODE=$MODE T1843_PROMPT_FILE=$PROMPT T1843_NOISE=$NOISE \
   T1843_REF=$REF T1843_DEADLINE=$DL T1843_STOP_FILE=$O/stop T1843_SHA=$SHA T1843_BUILD=$(basename $B) \
+  ${T1843_ADALN:+MINIMAX_H3_ADALN_PRECOMPUTE=$T1843_ADALN} ${T1843_PRECOMP:+T1843_PRECOMP=$T1843_PRECOMP} \
   ${T1843_MID:+T1843_MID=$T1843_MID} ${T1843_SLOTS:+T1843_SLOTS=$T1843_SLOTS} ${T1843_REDO:+T1843_REDO=$T1843_REDO} \
   nice -n 5 timeout --foreground -k 15 $((left + 70)) $PYT --timeout=$((left + 60)) > $RUNLOG 2>&1) &
 PID=$!

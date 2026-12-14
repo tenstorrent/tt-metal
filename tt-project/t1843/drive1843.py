@@ -77,7 +77,8 @@ ABSENT_KEYS = ("H3_SOL_DENSE_JOB", "H3_SOL_SPARSE_STEPS_JOB", "H3_SOL_SPARSE_STE
                "H3_SOL_POOLED", "MINIMAX_H3_REFINE_STEPS", "MINIMAX_H3_FLASH_STEPS_JOB", "MINIMAX_H3_SDPA_LOFI_FORWARDS",
                "MINIMAX_H3_SAMPLER", "MINIMAX_H3_AGMM_MODE", "H3_TRANSFORMER_FILE")
 ZERO_KEYS = ("MINIMAX_H3_STEP_CACHE", "MINIMAX_H3_LOWRES_STEPS")  # "0" (off) or unset
-RECORD_KEYS = ("MINIMAX_H3_AGMM_TABLE_FLOOR", "MINIMAX_H3_DYNAMIC_LENGTH", "LTX_TRACED", "TT_VISIBLE_DEVICES")
+RECORD_KEYS = ("MINIMAX_H3_AGMM_TABLE_FLOOR", "MINIMAX_H3_DYNAMIC_LENGTH", "LTX_TRACED", "TT_VISIBLE_DEVICES",
+               "MINIMAX_H3_ADALN_PRECOMPUTE", "T1843_PRECOMP")
 
 if MODE not in ("f1", "f2", "both"):
     raise RuntimeError(f"T1843 refused: T1843_MODE is f1, f2 or both, not {MODE!r}")
@@ -878,7 +879,9 @@ def _run(mesh_device):
     try:
         pipeline = pf.MiniMaxH3FlashPipeline.create_pipeline(
             mesh_device=mesh_device, weights_dir=weights_dir("text_encoder", "vae", "audio_vae"), task="t2va",
-            dit_fsdp=False, vae_output_type="yuv420", warmup=False, flash_path=FLASH)
+            dit_fsdp=False, vae_output_type="yuv420", warmup=False, flash_path=FLASH,
+            # the arm with no AdaLN tables at all: T1843_PRECOMP=0 beside MINIMAX_H3_ADALN_PRECOMPUTE=0
+            **({"precompute_adaln_modulation": False} if os.environ.get("T1843_PRECOMP") == "0" else {}))
         ladder = _serve_ladder(pipeline)
         if pipeline.trace_denoise:
             raise RuntimeError("T1843 refused: this preset traces its denoise (trace_denoise); the read-backs need "

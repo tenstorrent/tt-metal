@@ -122,3 +122,19 @@ staged noise, forward 2 from `ref-text-s42-fp32/forward01.pt`). Steps 1-2 as soo
 `job1843.sh`, `chain1843.sh` (box side: setup and the two CPU runs), `stage1843.sh` (sender), `mkblk1843.py`
 (makes `blk1843.py` from task 1792's `ref1517.py` plus the recorders), `blk1843.py`, `cmpref1843.py`,
 `cmpblk1843.py`, `drive1843.py` (pytest driver with read-back hooks for our port), `devjob1843.sh`.
+
+## State at 23:03 PST 12-13 (run 7238)
+
+- Sender: `send1843.sh <f1|f2|both> [OUTNAME dev-*] [KEY=VALUE ...]` (occupancy, warm-cover, device-lint, then
+  `tt-device-mcp run-bg -t 600 --preemptable` with the exit mapping; `SENT <id> <OUTNAME>`; log `tmp/sent.log`).
+- Broker jobs sent 22:58 PST: 042 `dev-blocks` (mode both, default tables), 043 `dev-notables` (mode f2,
+  `T1843_ADALN=0 T1843_PRECOMP=0 T1843_SLOTS=0,24,49`). 042 started 23:01 PST. A job that stops early is sent again
+  with the same call and resumes from its files.
+- Three AdaLN routes of our tree: (A) default resident schedule tables + per-step selector; (B)
+  `MINIMAX_H3_ADALN_PRECOMPUTE=0` alone falls to the whole-denoise stacked tables; (C) that plus
+  `create_pipeline(precompute_adaln_modulation=False)` (key `T1843_PRECOMP=0`): each block projects temb on the device.
+  If forward-2 velocity PCC against the authors moves from about 0.95 (A) to about 0.998 (C), the tables or their
+  selector at step 2 are the cause.
+- Scalar check of update 5667: `cmpscal1843.py <authors>/blocks-f2 dev-blocks/blocks-f2` (on the box in bin1843/).
+- CPU runs: authors' bf16 control forward 1 ends about 23:18 PST, forward 2 about 23:52 PST, 6 forwards about
+  02:00 PST; authors' fp32 per-block forward 1 about 23:48 PST, forward 2 about 00:52 PST (`BLK-DONE`).
