@@ -1,0 +1,1859 @@
+ttp lock: waiting for yyz2-d30u08 (cpu-only) (held by Quad task #15904 (run 46932) since 02:50 PST, pid 3515110 alive (detached job t15904-broker, job pid 1071895); holder: not a landing, project at /home/smarton/quad; holders: 1 exclusive; 2 ahead in queue)
+ttp lock: waiting for yyz2-d30u08 (cpu-only) (held by Quad task #15904 (run 46932) since 02:50 PST, pid 3515110 alive (detached job t15904-broker, job pid 1071895); holder: not a landing, project at /home/smarton/quad; holders: 1 exclusive; 2 ahead in queue)
+ttp lock: got yyz2-d30u08 (cpu-only) after 3.6 min
+JSON-BEGIN
+{
+ "what": "t1870: token ids and packed layout rebuilt on CPU with the run's tree, checked against dump/meta.json",
+ "tree": "bd5ff4ccf50eb7234ecdc47f401e9c4c3e2b77ae",
+ "arms": {
+  "v6": {
+   "arm": "v6",
+   "mode": "ref",
+   "notes": [],
+   "prompt_sha256_ok": true,
+   "pictures": {
+    "first.png": {
+     "size_wh": [
+      1344,
+      768
+     ],
+     "mode": "RGB",
+     "rgb_bytes_sha256": "0f77b7270b5e4aa639f591e9568f330cd84d172432d0ffcf38d44f7dff92192b"
+    },
+    "last.png": {
+     "size_wh": [
+      1344,
+      768
+     ],
+     "mode": "RGB",
+     "rgb_bytes_sha256": "41821219e01b8006645c6af208e87416d5b794346cd15a251781e5da6356f38c"
+    }
+   },
+   "text_encoder_vision": {
+    "image_grid_thw": [
+     [
+      1,
+      48,
+      84
+     ],
+     [
+      1,
+      48,
+      84
+     ]
+    ],
+    "merge_size": 2,
+    "image_pad_tokens": [
+     1008,
+     1008
+    ],
+    "pixel_values_shape": [
+     8064,
+     1536
+    ],
+    "pixel_values_dtype": "torch.float32",
+    "pixel_values_sha256": "645d797304fc827047199178873e3392663d0d5cd509a89fbd965a2749d263cf"
+   },
+   "prompt_tokens": {
+    "count": 256,
+    "sha256_int64le": "492246ddd85afde3e863151caf6b26d1b6b3a89c042b15568fb66903bf916459",
+    "head": [
+     32,
+     9906,
+     11,
+     1550,
+     22092,
+     220
+    ],
+    "tail": [
+     323,
+     5810,
+     25938,
+     13
+    ]
+   },
+   "presentation_tokens": {
+    "count": 2293,
+    "sha256_int64le": "2cccb6048accef537ae56ccfa83c5b3959070f36ff611944e0e41200d650ff93",
+    "head": [
+     65406,
+     220,
+     16,
+     26818,
+     220,
+     21604,
+     3826,
+     220
+    ],
+    "text_tag_runs_start_stop_tag": [
+     [
+      0,
+      11,
+      1
+     ],
+     [
+      11,
+      1021,
+      0
+     ],
+     [
+      1021,
+      1027,
+      1
+     ],
+     [
+      1027,
+      2037,
+      0
+     ],
+     [
+      2037,
+      2293,
+      1
+     ]
+    ]
+   },
+   "labels": {
+    "<Audio 1>: ": [
+     65406,
+     220,
+     16,
+     26818,
+     220
+    ],
+    "<Picture 1>: ": [
+     21604,
+     3826,
+     220,
+     16,
+     26818,
+     220
+    ],
+    "<Picture 2>: ": [
+     21604,
+     3826,
+     220,
+     17,
+     26818,
+     220
+    ]
+   },
+   "check_against_meta": {
+    "prompt_rows": [
+     2293,
+     2293,
+     true
+    ],
+    "sequence_length": [
+     78205,
+     78205,
+     true
+    ],
+    "token_tags_sha256_equal": true,
+    "position_ids_sha256_equal": true,
+    "video_indices_sha256_equal": true,
+    "audio_indices_sha256_equal": true,
+    "text_indices_sha256_equal": true
+   },
+   "token_tag_runs_start_stop_tag": [
+    [
+     0,
+     11,
+     1
+    ],
+    [
+     11,
+     1021,
+     0
+    ],
+    [
+     1021,
+     1027,
+     1
+    ],
+    [
+     1027,
+     2037,
+     0
+    ],
+    [
+     2037,
+     2293,
+     1
+    ],
+    [
+     2293,
+     2803,
+     2
+    ],
+    [
+     2803,
+     4819,
+     0
+    ],
+    [
+     4819,
+     5629,
+     2
+    ],
+    [
+     5629,
+     78205,
+     0
+    ]
+   ],
+   "tag_values": {
+    "video": 0,
+    "text": 1,
+    "audio": 2
+   },
+   "rope_spans": [
+    {
+     "segment": "text rows (labels, picture blocks, prompt)",
+     "rows": [
+      0,
+      2293
+     ],
+     "t": {
+      "min": 0.0,
+      "max": 2292.0,
+      "distinct": 2293
+     },
+     "h": {
+      "min": 0.0,
+      "max": 0.0,
+      "distinct": 1
+     },
+     "w": {
+      "min": 0.0,
+      "max": 0.0,
+      "distinct": 1
+     }
+    },
+    {
+     "segment": "reference voice rows",
+     "rows": [
+      2293,
+      2803
+     ],
+     "t": {
+      "min": 2293.0,
+      "max": 2547.0,
+      "distinct": 255,
+      "first3": [
+       2293.0,
+       2294.0,
+       2295.0
+      ],
+      "last2": [
+       2546.0,
+       2547.0
+      ]
+     },
+     "h": {
+      "min": 0.0,
+      "max": 0.0,
+      "distinct": 1
+     },
+     "w": {
+      "min": -5.166010488516722,
+      "max": 36.15810522715877,
+      "distinct": 2
+     }
+    },
+    {
+     "segment": "first picture rows",
+     "rows": [
+      2803,
+      3811
+     ],
+     "t": {
+      "min": 2548.0,
+      "max": 2548.0,
+      "distinct": 1
+     },
+     "h": {
+      "min": 3.9051368637047297,
+      "max": 27.08695787493733,
+      "distinct": 24
+     },
+     "w": {
+      "min": -5.166010488516722,
+      "max": 36.15810522715877,
+      "distinct": 42
+     }
+    },
+    {
+     "segment": "last picture rows",
+     "rows": [
+      3811,
+      4819
+     ],
+     "t": {
+      "min": 2951.3333333333335,
+      "max": 2951.3333333333335,
+      "distinct": 1
+     },
+     "h": {
+      "min": 3.9051368637047297,
+      "max": 27.08695787493733,
+      "distinct": 24
+     },
+     "w": {
+      "min": -5.166010488516722,
+      "max": 36.15810522715877,
+      "distinct": 42
+     }
+    },
+    {
+     "segment": "target sound rows",
+     "rows": [
+      4819,
+      5629
+     ],
+     "t": {
+      "min": 2548.0,
+      "max": 2952.0,
+      "distinct": 405,
+      "first3": [
+       2548.0,
+       2549.0,
+       2550.0
+      ],
+      "last2": [
+       2951.0,
+       2952.0
+      ]
+     },
+     "h": {
+      "min": 0.0,
+      "max": 0.0,
+      "distinct": 1
+     },
+     "w": {
+      "min": -5.166010488516722,
+      "max": 36.15810522715877,
+      "distinct": 2
+     }
+    },
+    {
+     "segment": "target video rows",
+     "rows": [
+      5629,
+      78205
+     ],
+     "t": {
+      "min": 2548.0,
+      "max": 2946.3333333333335,
+      "distinct": 72,
+      "first3": [
+       2548.0,
+       2549.6666666666665,
+       2556.3333333333335
+      ],
+      "last2": [
+       2944.666666666667,
+       2946.3333333333335
+      ]
+     },
+     "h": {
+      "min": 3.9051368637047297,
+      "max": 27.08695787493733,
+      "distinct": 24
+     },
+     "w": {
+      "min": -5.166010488516722,
+      "max": 36.15810522715877,
+      "distinct": 42
+     }
+    }
+   ],
+   "padded_length": 79872,
+   "voice_decoded": {
+    "shape": [
+     2,
+     204000
+    ],
+    "dtype": "torch.float32",
+    "rate": 32000,
+    "sha256": "ccf776979d07c1e2e7f013f1bdb67481bb3ec2b34c47cea7933cd579e620ac55",
+    "used_by_this_arm": true
+   },
+   "voice_prepared": {
+    "shape": [
+     2,
+     204000
+    ],
+    "dtype": "torch.float32",
+    "rate": 32000,
+    "sha256": "ccf776979d07c1e2e7f013f1bdb67481bb3ec2b34c47cea7933cd579e620ac55",
+    "seconds": 6.375
+   }
+  },
+  "t6": {
+   "arm": "t6",
+   "mode": "fl",
+   "notes": [],
+   "prompt_sha256_ok": true,
+   "pictures": {
+    "first.png": {
+     "size_wh": [
+      1344,
+      768
+     ],
+     "mode": "RGB",
+     "rgb_bytes_sha256": "0f77b7270b5e4aa639f591e9568f330cd84d172432d0ffcf38d44f7dff92192b"
+    },
+    "last.png": {
+     "size_wh": [
+      1344,
+      768
+     ],
+     "mode": "RGB",
+     "rgb_bytes_sha256": "41821219e01b8006645c6af208e87416d5b794346cd15a251781e5da6356f38c"
+    }
+   },
+   "text_encoder_vision": {
+    "image_grid_thw": [
+     [
+      1,
+      48,
+      84
+     ],
+     [
+      1,
+      48,
+      84
+     ]
+    ],
+    "merge_size": 2,
+    "image_pad_tokens": [
+     1008,
+     1008
+    ],
+    "pixel_values_shape": [
+     8064,
+     1536
+    ],
+    "pixel_values_dtype": "torch.float32",
+    "pixel_values_sha256": "645d797304fc827047199178873e3392663d0d5cd509a89fbd965a2749d263cf"
+   },
+   "prompt_tokens": {
+    "count": 256,
+    "sha256_int64le": "492246ddd85afde3e863151caf6b26d1b6b3a89c042b15568fb66903bf916459",
+    "head": [
+     32,
+     9906,
+     11,
+     1550,
+     22092,
+     220
+    ],
+    "tail": [
+     323,
+     5810,
+     25938,
+     13
+    ]
+   },
+   "presentation_tokens": {
+    "count": 2288,
+    "sha256_int64le": "e0b9802afb9a88ba9606f922e0bfda44c4171b866280a86f0ec7c2b50b346a23",
+    "head": [
+     21604,
+     3826,
+     220,
+     16,
+     26818,
+     220,
+     151652,
+     151655
+    ],
+    "text_tag_runs_start_stop_tag": [
+     [
+      0,
+      6,
+      1
+     ],
+     [
+      6,
+      1016,
+      0
+     ],
+     [
+      1016,
+      1022,
+      1
+     ],
+     [
+      1022,
+      2032,
+      0
+     ],
+     [
+      2032,
+      2288,
+      1
+     ]
+    ]
+   },
+   "labels": {
+    "<Audio 1>: ": [
+     65406,
+     220,
+     16,
+     26818,
+     220
+    ],
+    "<Picture 1>: ": [
+     21604,
+     3826,
+     220,
+     16,
+     26818,
+     220
+    ],
+    "<Picture 2>: ": [
+     21604,
+     3826,
+     220,
+     17,
+     26818,
+     220
+    ]
+   },
+   "check_against_meta": {
+    "prompt_rows": [
+     2288,
+     2288,
+     true
+    ],
+    "sequence_length": [
+     77690,
+     77690,
+     true
+    ],
+    "token_tags_sha256_equal": true,
+    "position_ids_sha256_equal": true,
+    "video_indices_sha256_equal": true,
+    "audio_indices_sha256_equal": true,
+    "text_indices_sha256_equal": true
+   },
+   "token_tag_runs_start_stop_tag": [
+    [
+     0,
+     6,
+     1
+    ],
+    [
+     6,
+     1016,
+     0
+    ],
+    [
+     1016,
+     1022,
+     1
+    ],
+    [
+     1022,
+     2032,
+     0
+    ],
+    [
+     2032,
+     2288,
+     1
+    ],
+    [
+     2288,
+     4304,
+     0
+    ],
+    [
+     4304,
+     5114,
+     2
+    ],
+    [
+     5114,
+     77690,
+     0
+    ]
+   ],
+   "tag_values": {
+    "video": 0,
+    "text": 1,
+    "audio": 2
+   },
+   "rope_spans": [
+    {
+     "segment": "text rows (labels, picture blocks, prompt)",
+     "rows": [
+      0,
+      2288
+     ],
+     "t": {
+      "min": 0.0,
+      "max": 2287.0,
+      "distinct": 2288
+     },
+     "h": {
+      "min": 0.0,
+      "max": 0.0,
+      "distinct": 1
+     },
+     "w": {
+      "min": 0.0,
+      "max": 0.0,
+      "distinct": 1
+     }
+    },
+    {
+     "segment": "first picture rows",
+     "rows": [
+      2288,
+      3296
+     ],
+     "t": {
+      "min": 2288.0,
+      "max": 2288.0,
+      "distinct": 1
+     },
+     "h": {
+      "min": 3.9051368637047297,
+      "max": 27.08695787493733,
+      "distinct": 24
+     },
+     "w": {
+      "min": -5.166010488516722,
+      "max": 36.15810522715877,
+      "distinct": 42
+     }
+    },
+    {
+     "segment": "last picture rows",
+     "rows": [
+      3296,
+      4304
+     ],
+     "t": {
+      "min": 2691.3333333333335,
+      "max": 2691.3333333333335,
+      "distinct": 1
+     },
+     "h": {
+      "min": 3.9051368637047297,
+      "max": 27.08695787493733,
+      "distinct": 24
+     },
+     "w": {
+      "min": -5.166010488516722,
+      "max": 36.15810522715877,
+      "distinct": 42
+     }
+    },
+    {
+     "segment": "target sound rows",
+     "rows": [
+      4304,
+      5114
+     ],
+     "t": {
+      "min": 2288.0,
+      "max": 2692.0,
+      "distinct": 405,
+      "first3": [
+       2288.0,
+       2289.0,
+       2290.0
+      ],
+      "last2": [
+       2691.0,
+       2692.0
+      ]
+     },
+     "h": {
+      "min": 0.0,
+      "max": 0.0,
+      "distinct": 1
+     },
+     "w": {
+      "min": -5.166010488516722,
+      "max": 36.15810522715877,
+      "distinct": 2
+     }
+    },
+    {
+     "segment": "target video rows",
+     "rows": [
+      5114,
+      77690
+     ],
+     "t": {
+      "min": 2288.0,
+      "max": 2686.3333333333335,
+      "distinct": 72,
+      "first3": [
+       2288.0,
+       2289.6666666666665,
+       2296.3333333333335
+      ],
+      "last2": [
+       2684.666666666667,
+       2686.3333333333335
+      ]
+     },
+     "h": {
+      "min": 3.9051368637047297,
+      "max": 27.08695787493733,
+      "distinct": 24
+     },
+     "w": {
+      "min": -5.166010488516722,
+      "max": 36.15810522715877,
+      "distinct": 42
+     }
+    }
+   ],
+   "padded_length": 77824,
+   "voice_decoded": {
+    "shape": [
+     2,
+     204000
+    ],
+    "dtype": "torch.float32",
+    "rate": 32000,
+    "sha256": "ccf776979d07c1e2e7f013f1bdb67481bb3ec2b34c47cea7933cd579e620ac55",
+    "used_by_this_arm": false
+   },
+   "voice_prepared": {
+    "shape": [
+     2,
+     204000
+    ],
+    "dtype": "torch.float32",
+    "rate": 32000,
+    "sha256": "ccf776979d07c1e2e7f013f1bdb67481bb3ec2b34c47cea7933cd579e620ac55",
+    "seconds": 6.375
+   }
+  },
+  "v4": {
+   "arm": "v4",
+   "mode": "ref",
+   "notes": [],
+   "prompt_sha256_ok": true,
+   "pictures": {
+    "first.png": {
+     "size_wh": [
+      1344,
+      768
+     ],
+     "mode": "RGB",
+     "rgb_bytes_sha256": "0f77b7270b5e4aa639f591e9568f330cd84d172432d0ffcf38d44f7dff92192b"
+    },
+    "last.png": {
+     "size_wh": [
+      1344,
+      768
+     ],
+     "mode": "RGB",
+     "rgb_bytes_sha256": "41821219e01b8006645c6af208e87416d5b794346cd15a251781e5da6356f38c"
+    }
+   },
+   "text_encoder_vision": {
+    "image_grid_thw": [
+     [
+      1,
+      48,
+      84
+     ],
+     [
+      1,
+      48,
+      84
+     ]
+    ],
+    "merge_size": 2,
+    "image_pad_tokens": [
+     1008,
+     1008
+    ],
+    "pixel_values_shape": [
+     8064,
+     1536
+    ],
+    "pixel_values_dtype": "torch.float32",
+    "pixel_values_sha256": "645d797304fc827047199178873e3392663d0d5cd509a89fbd965a2749d263cf"
+   },
+   "prompt_tokens": {
+    "count": 256,
+    "sha256_int64le": "492246ddd85afde3e863151caf6b26d1b6b3a89c042b15568fb66903bf916459",
+    "head": [
+     32,
+     9906,
+     11,
+     1550,
+     22092,
+     220
+    ],
+    "tail": [
+     323,
+     5810,
+     25938,
+     13
+    ]
+   },
+   "presentation_tokens": {
+    "count": 2293,
+    "sha256_int64le": "2cccb6048accef537ae56ccfa83c5b3959070f36ff611944e0e41200d650ff93",
+    "head": [
+     65406,
+     220,
+     16,
+     26818,
+     220,
+     21604,
+     3826,
+     220
+    ],
+    "text_tag_runs_start_stop_tag": [
+     [
+      0,
+      11,
+      1
+     ],
+     [
+      11,
+      1021,
+      0
+     ],
+     [
+      1021,
+      1027,
+      1
+     ],
+     [
+      1027,
+      2037,
+      0
+     ],
+     [
+      2037,
+      2293,
+      1
+     ]
+    ]
+   },
+   "labels": {
+    "<Audio 1>: ": [
+     65406,
+     220,
+     16,
+     26818,
+     220
+    ],
+    "<Picture 1>: ": [
+     21604,
+     3826,
+     220,
+     16,
+     26818,
+     220
+    ],
+    "<Picture 2>: ": [
+     21604,
+     3826,
+     220,
+     17,
+     26818,
+     220
+    ]
+   },
+   "check_against_meta": {
+    "prompt_rows": [
+     2293,
+     2293,
+     true
+    ],
+    "sequence_length": [
+     78205,
+     78205,
+     true
+    ],
+    "token_tags_sha256_equal": true,
+    "position_ids_sha256_equal": true,
+    "video_indices_sha256_equal": true,
+    "audio_indices_sha256_equal": true,
+    "text_indices_sha256_equal": true
+   },
+   "token_tag_runs_start_stop_tag": [
+    [
+     0,
+     11,
+     1
+    ],
+    [
+     11,
+     1021,
+     0
+    ],
+    [
+     1021,
+     1027,
+     1
+    ],
+    [
+     1027,
+     2037,
+     0
+    ],
+    [
+     2037,
+     2293,
+     1
+    ],
+    [
+     2293,
+     2803,
+     2
+    ],
+    [
+     2803,
+     4819,
+     0
+    ],
+    [
+     4819,
+     5629,
+     2
+    ],
+    [
+     5629,
+     78205,
+     0
+    ]
+   ],
+   "tag_values": {
+    "video": 0,
+    "text": 1,
+    "audio": 2
+   },
+   "rope_spans": [
+    {
+     "segment": "text rows (labels, picture blocks, prompt)",
+     "rows": [
+      0,
+      2293
+     ],
+     "t": {
+      "min": 0.0,
+      "max": 2292.0,
+      "distinct": 2293
+     },
+     "h": {
+      "min": 0.0,
+      "max": 0.0,
+      "distinct": 1
+     },
+     "w": {
+      "min": 0.0,
+      "max": 0.0,
+      "distinct": 1
+     }
+    },
+    {
+     "segment": "reference voice rows",
+     "rows": [
+      2293,
+      2803
+     ],
+     "t": {
+      "min": 2293.0,
+      "max": 2547.0,
+      "distinct": 255,
+      "first3": [
+       2293.0,
+       2294.0,
+       2295.0
+      ],
+      "last2": [
+       2546.0,
+       2547.0
+      ]
+     },
+     "h": {
+      "min": 0.0,
+      "max": 0.0,
+      "distinct": 1
+     },
+     "w": {
+      "min": -5.166010488516722,
+      "max": 36.15810522715877,
+      "distinct": 2
+     }
+    },
+    {
+     "segment": "first picture rows",
+     "rows": [
+      2803,
+      3811
+     ],
+     "t": {
+      "min": 2548.0,
+      "max": 2548.0,
+      "distinct": 1
+     },
+     "h": {
+      "min": 3.9051368637047297,
+      "max": 27.08695787493733,
+      "distinct": 24
+     },
+     "w": {
+      "min": -5.166010488516722,
+      "max": 36.15810522715877,
+      "distinct": 42
+     }
+    },
+    {
+     "segment": "last picture rows",
+     "rows": [
+      3811,
+      4819
+     ],
+     "t": {
+      "min": 2951.3333333333335,
+      "max": 2951.3333333333335,
+      "distinct": 1
+     },
+     "h": {
+      "min": 3.9051368637047297,
+      "max": 27.08695787493733,
+      "distinct": 24
+     },
+     "w": {
+      "min": -5.166010488516722,
+      "max": 36.15810522715877,
+      "distinct": 42
+     }
+    },
+    {
+     "segment": "target sound rows",
+     "rows": [
+      4819,
+      5629
+     ],
+     "t": {
+      "min": 2548.0,
+      "max": 2952.0,
+      "distinct": 405,
+      "first3": [
+       2548.0,
+       2549.0,
+       2550.0
+      ],
+      "last2": [
+       2951.0,
+       2952.0
+      ]
+     },
+     "h": {
+      "min": 0.0,
+      "max": 0.0,
+      "distinct": 1
+     },
+     "w": {
+      "min": -5.166010488516722,
+      "max": 36.15810522715877,
+      "distinct": 2
+     }
+    },
+    {
+     "segment": "target video rows",
+     "rows": [
+      5629,
+      78205
+     ],
+     "t": {
+      "min": 2548.0,
+      "max": 2946.3333333333335,
+      "distinct": 72,
+      "first3": [
+       2548.0,
+       2549.6666666666665,
+       2556.3333333333335
+      ],
+      "last2": [
+       2944.666666666667,
+       2946.3333333333335
+      ]
+     },
+     "h": {
+      "min": 3.9051368637047297,
+      "max": 27.08695787493733,
+      "distinct": 24
+     },
+     "w": {
+      "min": -5.166010488516722,
+      "max": 36.15810522715877,
+      "distinct": 42
+     }
+    }
+   ],
+   "padded_length": 79872,
+   "voice_decoded": {
+    "shape": [
+     2,
+     204000
+    ],
+    "dtype": "torch.float32",
+    "rate": 32000,
+    "sha256": "ccf776979d07c1e2e7f013f1bdb67481bb3ec2b34c47cea7933cd579e620ac55",
+    "used_by_this_arm": true
+   },
+   "voice_prepared": {
+    "shape": [
+     2,
+     204000
+    ],
+    "dtype": "torch.float32",
+    "rate": 32000,
+    "sha256": "ccf776979d07c1e2e7f013f1bdb67481bb3ec2b34c47cea7933cd579e620ac55",
+    "seconds": 6.375
+   }
+  },
+  "t4": {
+   "arm": "t4",
+   "mode": "fl",
+   "notes": [],
+   "prompt_sha256_ok": true,
+   "pictures": {
+    "first.png": {
+     "size_wh": [
+      1344,
+      768
+     ],
+     "mode": "RGB",
+     "rgb_bytes_sha256": "0f77b7270b5e4aa639f591e9568f330cd84d172432d0ffcf38d44f7dff92192b"
+    },
+    "last.png": {
+     "size_wh": [
+      1344,
+      768
+     ],
+     "mode": "RGB",
+     "rgb_bytes_sha256": "41821219e01b8006645c6af208e87416d5b794346cd15a251781e5da6356f38c"
+    }
+   },
+   "text_encoder_vision": {
+    "image_grid_thw": [
+     [
+      1,
+      48,
+      84
+     ],
+     [
+      1,
+      48,
+      84
+     ]
+    ],
+    "merge_size": 2,
+    "image_pad_tokens": [
+     1008,
+     1008
+    ],
+    "pixel_values_shape": [
+     8064,
+     1536
+    ],
+    "pixel_values_dtype": "torch.float32",
+    "pixel_values_sha256": "645d797304fc827047199178873e3392663d0d5cd509a89fbd965a2749d263cf"
+   },
+   "prompt_tokens": {
+    "count": 256,
+    "sha256_int64le": "492246ddd85afde3e863151caf6b26d1b6b3a89c042b15568fb66903bf916459",
+    "head": [
+     32,
+     9906,
+     11,
+     1550,
+     22092,
+     220
+    ],
+    "tail": [
+     323,
+     5810,
+     25938,
+     13
+    ]
+   },
+   "presentation_tokens": {
+    "count": 2288,
+    "sha256_int64le": "e0b9802afb9a88ba9606f922e0bfda44c4171b866280a86f0ec7c2b50b346a23",
+    "head": [
+     21604,
+     3826,
+     220,
+     16,
+     26818,
+     220,
+     151652,
+     151655
+    ],
+    "text_tag_runs_start_stop_tag": [
+     [
+      0,
+      6,
+      1
+     ],
+     [
+      6,
+      1016,
+      0
+     ],
+     [
+      1016,
+      1022,
+      1
+     ],
+     [
+      1022,
+      2032,
+      0
+     ],
+     [
+      2032,
+      2288,
+      1
+     ]
+    ]
+   },
+   "labels": {
+    "<Audio 1>: ": [
+     65406,
+     220,
+     16,
+     26818,
+     220
+    ],
+    "<Picture 1>: ": [
+     21604,
+     3826,
+     220,
+     16,
+     26818,
+     220
+    ],
+    "<Picture 2>: ": [
+     21604,
+     3826,
+     220,
+     17,
+     26818,
+     220
+    ]
+   },
+   "check_against_meta": {
+    "prompt_rows": [
+     2288,
+     2288,
+     true
+    ],
+    "sequence_length": [
+     77690,
+     77690,
+     true
+    ],
+    "token_tags_sha256_equal": true,
+    "position_ids_sha256_equal": true,
+    "video_indices_sha256_equal": true,
+    "audio_indices_sha256_equal": true,
+    "text_indices_sha256_equal": true
+   },
+   "token_tag_runs_start_stop_tag": [
+    [
+     0,
+     6,
+     1
+    ],
+    [
+     6,
+     1016,
+     0
+    ],
+    [
+     1016,
+     1022,
+     1
+    ],
+    [
+     1022,
+     2032,
+     0
+    ],
+    [
+     2032,
+     2288,
+     1
+    ],
+    [
+     2288,
+     4304,
+     0
+    ],
+    [
+     4304,
+     5114,
+     2
+    ],
+    [
+     5114,
+     77690,
+     0
+    ]
+   ],
+   "tag_values": {
+    "video": 0,
+    "text": 1,
+    "audio": 2
+   },
+   "rope_spans": [
+    {
+     "segment": "text rows (labels, picture blocks, prompt)",
+     "rows": [
+      0,
+      2288
+     ],
+     "t": {
+      "min": 0.0,
+      "max": 2287.0,
+      "distinct": 2288
+     },
+     "h": {
+      "min": 0.0,
+      "max": 0.0,
+      "distinct": 1
+     },
+     "w": {
+      "min": 0.0,
+      "max": 0.0,
+      "distinct": 1
+     }
+    },
+    {
+     "segment": "first picture rows",
+     "rows": [
+      2288,
+      3296
+     ],
+     "t": {
+      "min": 2288.0,
+      "max": 2288.0,
+      "distinct": 1
+     },
+     "h": {
+      "min": 3.9051368637047297,
+      "max": 27.08695787493733,
+      "distinct": 24
+     },
+     "w": {
+      "min": -5.166010488516722,
+      "max": 36.15810522715877,
+      "distinct": 42
+     }
+    },
+    {
+     "segment": "last picture rows",
+     "rows": [
+      3296,
+      4304
+     ],
+     "t": {
+      "min": 2691.3333333333335,
+      "max": 2691.3333333333335,
+      "distinct": 1
+     },
+     "h": {
+      "min": 3.9051368637047297,
+      "max": 27.08695787493733,
+      "distinct": 24
+     },
+     "w": {
+      "min": -5.166010488516722,
+      "max": 36.15810522715877,
+      "distinct": 42
+     }
+    },
+    {
+     "segment": "target sound rows",
+     "rows": [
+      4304,
+      5114
+     ],
+     "t": {
+      "min": 2288.0,
+      "max": 2692.0,
+      "distinct": 405,
+      "first3": [
+       2288.0,
+       2289.0,
+       2290.0
+      ],
+      "last2": [
+       2691.0,
+       2692.0
+      ]
+     },
+     "h": {
+      "min": 0.0,
+      "max": 0.0,
+      "distinct": 1
+     },
+     "w": {
+      "min": -5.166010488516722,
+      "max": 36.15810522715877,
+      "distinct": 2
+     }
+    },
+    {
+     "segment": "target video rows",
+     "rows": [
+      5114,
+      77690
+     ],
+     "t": {
+      "min": 2288.0,
+      "max": 2686.3333333333335,
+      "distinct": 72,
+      "first3": [
+       2288.0,
+       2289.6666666666665,
+       2296.3333333333335
+      ],
+      "last2": [
+       2684.666666666667,
+       2686.3333333333335
+      ]
+     },
+     "h": {
+      "min": 3.9051368637047297,
+      "max": 27.08695787493733,
+      "distinct": 24
+     },
+     "w": {
+      "min": -5.166010488516722,
+      "max": 36.15810522715877,
+      "distinct": 42
+     }
+    }
+   ],
+   "padded_length": 77824,
+   "voice_decoded": {
+    "shape": [
+     2,
+     204000
+    ],
+    "dtype": "torch.float32",
+    "rate": 32000,
+    "sha256": "ccf776979d07c1e2e7f013f1bdb67481bb3ec2b34c47cea7933cd579e620ac55",
+    "used_by_this_arm": false
+   },
+   "voice_prepared": {
+    "shape": [
+     2,
+     204000
+    ],
+    "dtype": "torch.float32",
+    "rate": 32000,
+    "sha256": "ccf776979d07c1e2e7f013f1bdb67481bb3ec2b34c47cea7933cd579e620ac55",
+    "seconds": 6.375
+   }
+  },
+  "p6": {
+   "arm": "p6",
+   "mode": "ref",
+   "notes": [],
+   "prompt_sha256_ok": true,
+   "pictures": {
+    "first.png": {
+     "size_wh": [
+      1344,
+      768
+     ],
+     "mode": "RGB",
+     "rgb_bytes_sha256": "0f77b7270b5e4aa639f591e9568f330cd84d172432d0ffcf38d44f7dff92192b"
+    },
+    "last.png": {
+     "size_wh": [
+      1344,
+      768
+     ],
+     "mode": "RGB",
+     "rgb_bytes_sha256": "41821219e01b8006645c6af208e87416d5b794346cd15a251781e5da6356f38c"
+    }
+   },
+   "text_encoder_vision": {
+    "image_grid_thw": [
+     [
+      1,
+      48,
+      84
+     ],
+     [
+      1,
+      48,
+      84
+     ]
+    ],
+    "merge_size": 2,
+    "image_pad_tokens": [
+     1008,
+     1008
+    ],
+    "pixel_values_shape": [
+     8064,
+     1536
+    ],
+    "pixel_values_dtype": "torch.float32",
+    "pixel_values_sha256": "645d797304fc827047199178873e3392663d0d5cd509a89fbd965a2749d263cf"
+   },
+   "prompt_tokens": {
+    "count": 337,
+    "sha256_int64le": "a63eb2ec15cf556f8167ca88199b68b35b15bf42ecb08eecb9d00aa4d480ab82",
+    "head": [
+     11501,
+     84881,
+     510,
+     27,
+     13019,
+     220
+    ],
+    "tail": [
+     323,
+     5810,
+     25938,
+     13
+    ]
+   },
+   "presentation_tokens": {
+    "count": 2374,
+    "sha256_int64le": "23f7b37f19c9749e9fe02a1b22e02b2b94efbec049563df5dac25fc184d20bc6",
+    "head": [
+     65406,
+     220,
+     16,
+     26818,
+     220,
+     21604,
+     3826,
+     220
+    ],
+    "text_tag_runs_start_stop_tag": [
+     [
+      0,
+      11,
+      1
+     ],
+     [
+      11,
+      1021,
+      0
+     ],
+     [
+      1021,
+      1027,
+      1
+     ],
+     [
+      1027,
+      2037,
+      0
+     ],
+     [
+      2037,
+      2374,
+      1
+     ]
+    ]
+   },
+   "labels": {
+    "<Audio 1>: ": [
+     65406,
+     220,
+     16,
+     26818,
+     220
+    ],
+    "<Picture 1>: ": [
+     21604,
+     3826,
+     220,
+     16,
+     26818,
+     220
+    ],
+    "<Picture 2>: ": [
+     21604,
+     3826,
+     220,
+     17,
+     26818,
+     220
+    ]
+   },
+   "check_against_meta": {
+    "prompt_rows": [
+     2374,
+     2374,
+     true
+    ],
+    "sequence_length": [
+     78286,
+     78286,
+     true
+    ],
+    "token_tags_sha256_equal": true,
+    "position_ids_sha256_equal": true,
+    "video_indices_sha256_equal": true,
+    "audio_indices_sha256_equal": true,
+    "text_indices_sha256_equal": true
+   },
+   "token_tag_runs_start_stop_tag": [
+    [
+     0,
+     11,
+     1
+    ],
+    [
+     11,
+     1021,
+     0
+    ],
+    [
+     1021,
+     1027,
+     1
+    ],
+    [
+     1027,
+     2037,
+     0
+    ],
+    [
+     2037,
+     2374,
+     1
+    ],
+    [
+     2374,
+     2884,
+     2
+    ],
+    [
+     2884,
+     4900,
+     0
+    ],
+    [
+     4900,
+     5710,
+     2
+    ],
+    [
+     5710,
+     78286,
+     0
+    ]
+   ],
+   "tag_values": {
+    "video": 0,
+    "text": 1,
+    "audio": 2
+   },
+   "rope_spans": [
+    {
+     "segment": "text rows (labels, picture blocks, prompt)",
+     "rows": [
+      0,
+      2374
+     ],
+     "t": {
+      "min": 0.0,
+      "max": 2373.0,
+      "distinct": 2374
+     },
+     "h": {
+      "min": 0.0,
+      "max": 0.0,
+      "distinct": 1
+     },
+     "w": {
+      "min": 0.0,
+      "max": 0.0,
+      "distinct": 1
+     }
+    },
+    {
+     "segment": "reference voice rows",
+     "rows": [
+      2374,
+      2884
+     ],
+     "t": {
+      "min": 2374.0,
+      "max": 2628.0,
+      "distinct": 255,
+      "first3": [
+       2374.0,
+       2375.0,
+       2376.0
+      ],
+      "last2": [
+       2627.0,
+       2628.0
+      ]
+     },
+     "h": {
+      "min": 0.0,
+      "max": 0.0,
+      "distinct": 1
+     },
+     "w": {
+      "min": -5.166010488516722,
+      "max": 36.15810522715877,
+      "distinct": 2
+     }
+    },
+    {
+     "segment": "first picture rows",
+     "rows": [
+      2884,
+      3892
+     ],
+     "t": {
+      "min": 2629.0,
+      "max": 2629.0,
+      "distinct": 1
+     },
+     "h": {
+      "min": 3.9051368637047297,
+      "max": 27.08695787493733,
+      "distinct": 24
+     },
+     "w": {
+      "min": -5.166010488516722,
+      "max": 36.15810522715877,
+      "distinct": 42
+     }
+    },
+    {
+     "segment": "last picture rows",
+     "rows": [
+      3892,
+      4900
+     ],
+     "t": {
+      "min": 3032.3333333333335,
+      "max": 3032.3333333333335,
+      "distinct": 1
+     },
+     "h": {
+      "min": 3.9051368637047297,
+      "max": 27.08695787493733,
+      "distinct": 24
+     },
+     "w": {
+      "min": -5.166010488516722,
+      "max": 36.15810522715877,
+      "distinct": 42
+     }
+    },
+    {
+     "segment": "target sound rows",
+     "rows": [
+      4900,
+      5710
+     ],
+     "t": {
+      "min": 2629.0,
+      "max": 3033.0,
+      "distinct": 405,
+      "first3": [
+       2629.0,
+       2630.0,
+       2631.0
+      ],
+      "last2": [
+       3032.0,
+       3033.0
+      ]
+     },
+     "h": {
+      "min": 0.0,
+      "max": 0.0,
+      "distinct": 1
+     },
+     "w": {
+      "min": -5.166010488516722,
+      "max": 36.15810522715877,
+      "distinct": 2
+     }
+    },
+    {
+     "segment": "target video rows",
+     "rows": [
+      5710,
+      78286
+     ],
+     "t": {
+      "min": 2629.0,
+      "max": 3027.3333333333335,
+      "distinct": 72,
+      "first3": [
+       2629.0,
+       2630.6666666666665,
+       2637.3333333333335
+      ],
+      "last2": [
+       3025.666666666667,
+       3027.3333333333335
+      ]
+     },
+     "h": {
+      "min": 3.9051368637047297,
+      "max": 27.08695787493733,
+      "distinct": 24
+     },
+     "w": {
+      "min": -5.166010488516722,
+      "max": 36.15810522715877,
+      "distinct": 42
+     }
+    }
+   ],
+   "padded_length": 79872,
+   "voice_decoded": {
+    "shape": [
+     2,
+     204000
+    ],
+    "dtype": "torch.float32",
+    "rate": 32000,
+    "sha256": "ccf776979d07c1e2e7f013f1bdb67481bb3ec2b34c47cea7933cd579e620ac55",
+    "used_by_this_arm": true
+   },
+   "voice_prepared": {
+    "shape": [
+     2,
+     204000
+    ],
+    "dtype": "torch.float32",
+    "rate": 32000,
+    "sha256": "ccf776979d07c1e2e7f013f1bdb67481bb3ec2b34c47cea7933cd579e620ac55",
+    "seconds": 6.375
+   }
+  }
+ }
+}
+JSON-END

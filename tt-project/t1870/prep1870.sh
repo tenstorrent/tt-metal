@@ -4,14 +4,15 @@
 # with `git show` at the commit the device job runs; the root's HEAD is not moved). No model is loaded; the noise
 # draw takes seconds (through fasth3-cpu). From tt-project/t1792/prep1792.sh.
 # Environment: D1870 (the work folder), SHA (the ltx-rt commit of the device job), FIRST / LAST (the two pictures,
-# 1344x768), VOICE. Defaults: the hedgehog pictures task 1792 used, task 1841's voice, the ex4 prompt.
+# 1344x768), VOICE. Defaults: the two pictures of the device job (arm v6: data/t1543/lxr-rfl/anchor-first.png and
+# anchor-last.png), task 1841's voice, the ex4 prompt.
 set -euo pipefail
 R=/home/smarton/fasth3/tt-metal; X=$R/tt-project/t1870
 D=${D1870:-/home/smarton/fasth3/data/flash-fl-voice-cpu-ref}
 PY=/home/smarton/fasth3/data/t1124/venv-ref/bin/python; CPU=$R/tt-project/harness/bin/fasth3-cpu
 SHA=${SHA:-bd5ff4ccf50eb7234ecdc47f401e9c4c3e2b77ae}; TREE=$D/tree-${SHA:0:12}
-FIRST=${FIRST:-/home/smarton/fasth3/data/flash-authors-ref/in/first.png}   # = t1122/frames/ex4-first.png (fa775f75...)
-LAST=${LAST:-/home/smarton/fasth3/data/flash-authors-ref/in/last.png}      # ex4-last.png as task 1792 staged it (b7ceefb8...)
+FIRST=${FIRST:-/home/smarton/fasth3/data/t1543/lxr-rfl/anchor-first.png}   # the device job's first picture (arm v6: ddf36130...)
+LAST=${LAST:-/home/smarton/fasth3/data/t1543/lxr-rfl/anchor-last.png}      # the device job's last picture (arm v6: 049fa3e5...)
 VOICE=${VOICE:-/home/smarton/fasth3/data/flash-voice-authors/in/voice/voice.wav}
 say() { echo "[prep1870 $(date '+%F %T %Z')] $*"; }
 mkdir -p "$D/in" "$TREE/h3tree"

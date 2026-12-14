@@ -57,9 +57,12 @@ device job recorded for this noise stream (video 86f4a49f..., audio 0373310f...,
 
 - Prompt: key `ex4`, field `video_prompt` of `/home/smarton/fasth3/data/t1122/cases.json` (1215 chars, sha256
   f5588a0c...c085). Voice: `/home/smarton/fasth3/data/flash-voice-authors/in/voice/voice.wav` (e5c8efda...).
-- Pictures (defaults, the requester may name others with FIRST= / LAST=, they must be 1344x768):
-  `/home/smarton/fasth3/data/flash-authors-ref/in/first.png` (fa775f75..., equal to t1122/frames/ex4-first.png) and
-  `.../in/last.png` (b7ceefb8...). There is no `t1122/frames/ex4-last.png`.
+- Pictures (corrected 02:50 PST 12-14: the device job's, arm v6; they are now the defaults of `prep1870.sh`, FIRST= /
+  LAST= name others, they must be 1344x768):
+  `/home/smarton/fasth3/data/t1543/lxr-rfl/anchor-first.png` (sha256 ddf36130...) and
+  `/home/smarton/fasth3/data/t1543/lxr-rfl/anchor-last.png` (049fa3e5...). The first version of this plan named
+  `/home/smarton/fasth3/data/flash-authors-ref/in/first.png` (fa775f75...) and `.../in/last.png` (b7ceefb8...): those
+  are task 1792's pictures, NOT the device job's, and were not used. What was run: `CPU-REF-RUN.md`.
 - 243 frames at 1344x768 = 72 latent frames of 48x84; 6-forward grid (sigma 1.0, 0.825217, 0.471725, ...), seed 42,
   float32, dense attention. Sequence about 78,000 tokens (the port counts 78,025).
 - Start noise: one generator of seed 42, the two picture draws, then video, then sound (the port's

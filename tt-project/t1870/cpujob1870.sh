@@ -82,6 +82,8 @@ while :; do
   n=$((n + 1)); sleep 60
 done
 [ $n -gt 0 ] && say "the lane is free after $n min"
+# the device job's meta.json, when staged: the layout must hash as the device's, else no forward is run
+META=; [ -s $T/dev/meta.json ] && META="--device-meta $T/dev/meta.json"
 first=$(cpus "$CPUS" | head -n 1)
 say "CPUs $CPUS; CPU $first shares its core with: $(cat /sys/devices/system/cpu/cpu$first/topology/thread_siblings_list 2>/dev/null); 1-min load $(cut -d' ' -f1 /proc/loadavg)"
 echo $$ > $OUT/pid; hostname -s > $OUT/node
@@ -96,5 +98,5 @@ exec nice -n 19 taskset -c $CPUS env -i PATH=/usr/bin:/bin HOME=$T/home LANG=C.U
   --anchor-first $T/in/first.png --anchor-last $T/in/last.png --reference-image-short-edge 768 \
   --seed 42 --height 768 --width 1344 --num-frames 243 --lift-min-duration \
   --hyperflow-src $T/src-flash/repo/src --model $T/model --weights $T/weights \
-  --threads $THREADS --noise-dir $T/noise-s42 --transformer-dtype $DT --block-progress 4 \
+  --threads $THREADS --noise-dir $T/noise-s42 --transformer-dtype $DT --block-progress 4 $META \
   --yield-cmd "test -e $T/stop || test \$(ls $OUT/forward??.pt 2>/dev/null | wc -l) -ge $STOP_AFTER"

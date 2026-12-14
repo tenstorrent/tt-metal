@@ -134,6 +134,15 @@ ap.add_argument("--yield-cmd", default=None,
                      "run it: go on. A job always computes one forward, so a queue that never empties cannot stall it")
 ap.add_argument("--transformer-dtype", choices=("float32", "bfloat16"), default="float32",
                 help="task 1517: the Flash transformer's number format (the authors' own load_pipeline uses bfloat16)")
+ap.add_argument("--layout-only", action="store_true",
+                help="task 1870 smoke check: after the text state is read, build the constructed layout from empty "
+                     "latents (the two pictures at the target's frame size, --layout-voice-rows voice rows) and the "
+                     "time plan as the authors' set_timesteps block makes it, write layout.json and layout-only.json, "
+                     "compare both with --device-meta and stop. No VAE, no transformer is loaded")
+ap.add_argument("--layout-voice-rows", type=int, default=0, help="task 1870, --layout-only: rows of the reference voice")
+ap.add_argument("--device-meta", default=None,
+                help="task 1870: the device job's meta.json (drive1870.py). The constructed layout (position ids, tags, "
+                     "row indices) must hash as the device's; if not, the run stops before the first forward")
 ap.add_argument("--dry", action="store_true", help="build the blocks and read the files, load no model")
 ap.add_argument("--replay-only", action="store_true",
                 help="every forward is on disk (a run killed in its decode): the transformer is loaded as stored "
@@ -416,6 +425,186 @@ if a.text_only:
     (out / "TEXT-DONE").write_text(time.strftime("%Y-%m-%d %H:%M:%S %Z") + "\n")
     sys.exit(0)
 
+# ---- task 1870: the one constructed part, the positions of the anchored pictures ----
+# The official layout (before_denoise.py, MiniMaxH3Ref2VAPrepareLayoutStep.build_ref2va_packed_sequence) gives every
+# picture reference its own slot on the clock ahead of the target. Our port's rule for an anchored picture
+# (packing_ref2va.py at ltx-rt bd5ff4ccf50e, lines 311-322 and 371-377): no slot; its rows sit at the time of the
+# target's first frame ("first") or at origin + span - 5/3 ("last", the span summed as numpy sums it: the official
+# first+last code does the same, before_denoise.py build_packed_sequence), with the target's own frame grid.
+# How it is done here with the official function only: (1) the official layout of all references gives the row
+# order, tags and counts; (2) the official layout of the same request WITHOUT the anchored pictures gives the
+# positions of the target rows; (3) the anchored pictures' rows get the two times above. Nothing else is touched.
+if ANCHORS:
+    import numpy as np
+
+    _layout_step = before_denoise.MiniMaxH3Ref2VAPrepareLayoutStep
+    _official_layout = _layout_step.build_ref2va_packed_sequence
+
+    def anchored_layout(text_token_tags, references, condition_latents, audio_condition_latents, num_latent_frames,
+                        latent_height, latent_width, num_audio_latents, patch_size, audio_channels, audio_tag, video_tag):
+        tail = (num_latent_frames, latent_height, latent_width, num_audio_latents, patch_size, audio_channels,
+                audio_tag, video_tag)
+        full = _official_layout(text_token_tags, references, condition_latents, audio_condition_latents, *tail)
+        position_ids = full[0]
+        kinds = [reference.kind for reference in references]
+        if kinds != list(REFERENCE_KINDS.values()):
+            raise SystemExit(f"layout: references {kinds}, the command line gave {list(REFERENCE_KINDS.values())}")
+        if sorted(ANCHORS) != list(range(len(references) - len(ANCHORS), len(references))):
+            raise SystemExit(f"layout: the anchored pictures {ANCHORS} are not the last of {len(references)} references")
+        _, patch_h, patch_w = patch_size
+        frame_rows = (latent_height // patch_h) * (latent_width // patch_w)
+        visual, audio = iter(condition_latents), iter(audio_condition_latents)
+        cursor, spans, plain, plain_visual = int(text_token_tags.shape[0]), [], [], []
+        for index, reference in enumerate(references):  # the official cursor walk: rows of each reference
+            rows = 0
+            if reference.kind == "audio" or (reference.kind == "video" and reference.has_audio):
+                rows += int(next(audio).shape[0])
+            if reference.kind in ("image", "video"):
+                latents = next(visual)
+                frames, height, width = (int(v) for v in latents.shape[2:5])
+                rows += frames * (height // patch_h) * (width // patch_w)
+                if index in ANCHORS and (frames, height, width) != (1, latent_height, latent_width):
+                    raise SystemExit(f"layout: anchored picture {index} has latent size {(frames, height, width)}, "
+                                     f"the target frame {(1, latent_height, latent_width)}")
+                if index not in ANCHORS:
+                    plain_visual.append(latents)
+            if index not in ANCHORS:
+                plain.append(reference)
+            spans.append((cursor, cursor + rows))
+            cursor += rows
+        video_rows = num_latent_frames * frame_rows
+        target_rows = num_audio_latents * audio_channels + video_rows
+        if cursor + target_rows != position_ids.shape[0]:
+            raise SystemExit(f"layout: {cursor} rows ahead of {target_rows} target rows, the official layout has "
+                             f"{position_ids.shape[0]}")
+        bare = _official_layout(text_token_tags, plain, plain_visual, audio_condition_latents, *tail)[0]
+        head = spans[min(ANCHORS)][0]
+        if bare.shape[0] != head + target_rows or not torch.equal(bare[:head], position_ids[:head]):
+            raise SystemExit("layout: the rows ahead of the anchored pictures differ between the two official layouts")
+        official_origin = float(position_ids[-video_rows, 0])
+        position_ids[-target_rows:] = bare[-target_rows:]
+        origin = float(bare[-video_rows, 0])  # the time of the target's first frame: the clock after the other references
+        rescale, per_latent = before_denoise._ROPE_FRAME_RESCALE, before_denoise._ROPE_FRAMES_PER_LATENT
+        steps = np.ones(num_latent_frames, dtype=np.float64) * rescale
+        for offset in range(len(per_latent)):
+            steps[offset :: len(per_latent)] *= per_latent[offset]
+        times = {"first": origin, "last": origin + float(steps.sum()) - rescale}
+        grid = bare[-video_rows:][:frame_rows, 1:].clone()  # the target's frame grid (rows of its first frame)
+        for index, name in ANCHORS.items():
+            start, stop = spans[index]
+            if stop - start != frame_rows:
+                raise SystemExit(f"layout: anchored picture {index} has {stop - start} rows, a target frame {frame_rows}")
+            position_ids[start:stop, 0] = times[name]
+            position_ids[start:stop, 1:] = grid
+        layout = dict(
+            constructed=True, rule="our port's anchor rule (packing_ref2va.py at ltx-rt bd5ff4ccf50e) on the official ref2va layout",
+            anchors={str(i): n for i, n in ANCHORS.items()}, kinds=kinds, text_rows=int(text_token_tags.shape[0]),
+            reference_rows=[list(v) for v in spans], target_audio_rows=num_audio_latents * audio_channels,
+            target_video_rows=video_rows, sequence_length=int(position_ids.shape[0]),
+            origin=origin, origin_official_with_picture_slots=official_origin, time_first=times["first"],
+            time_last=times["last"], time_of_last_target_frame=float(bare[-1, 0]),
+            reference_video_rows=int(full[5]), reference_audio_rows=int(full[6]),
+        )
+        # the five layout tensors as the device job records them (drive1870.py _tinfo: sha256 of the tensor's bytes)
+        names = ("position_ids", "token_tags", "video_indices", "audio_indices", "text_indices")
+        tensors = dict(zip(names, (position_ids, *full[1:5])))
+        layout["tensors"] = {n: dict(shape=list(t.shape), dtype=str(t.dtype), sha256=hashlib.sha256(
+            np.ascontiguousarray(t.detach().cpu().numpy()).tobytes()).hexdigest()) for n, t in tensors.items()}
+        differs = []
+        if a.device_meta:
+            device = json.loads(Path(a.device_meta).read_text())["denoise"][0]["layout"]
+            for n, t in tensors.items():
+                want = device.get(n) or {}
+                as_device = t.detach().cpu().to(getattr(torch, str(want.get("dtype", "")).replace("torch.", ""), t.dtype))
+                same = (list(as_device.shape) == want.get("shape") and hashlib.sha256(
+                    np.ascontiguousarray(as_device.numpy()).tobytes()).hexdigest() == want.get("sha256"))
+                layout["tensors"][n].update(device_dtype=want.get("dtype"), device_sha256=want.get("sha256"),
+                                            equals_device=same)
+                if not same:
+                    differs.append(n)
+            layout["device_meta"] = str(a.device_meta)
+            layout["equals_device_layout"] = not differs
+        (out / "layout.json").write_text(json.dumps(layout, indent=1) + "\n")
+        if a.device_meta:
+            say("layout against the device's meta.json (position ids, tags, row indices, by sha256 in the device's "
+                f"dtype): {'ALL EQUAL' if not differs else 'DIFFERENT: ' + str(differs)}; position ids "
+                f"{layout['tensors']['position_ids']}")
+            if differs:
+                raise SystemExit(f"layout: {differs} do not hash as the device's layout ({a.device_meta}): stopping "
+                                 "before any forward; see layout.json")
+        say(f"CONSTRUCTED layout: {layout['sequence_length']} rows = {layout['text_rows']} text + references "
+            f"{layout['reference_rows']} + {layout['target_audio_rows']} audio + {video_rows} video; target origin "
+            f"{origin} (official with a slot per picture: {official_origin}); first picture at {times['first']}, last "
+            f"at {times['last']} (last target frame {layout['time_of_last_target_frame']})")
+        return (position_ids, *full[1:])
+
+    _layout_step.build_ref2va_packed_sequence = staticmethod(anchored_layout)
+
+if a.layout_only:
+    # task 1870 smoke check: the constructed layout and the time plan, with no VAE and no transformer
+    if not ANCHORS:
+        raise SystemExit("--layout-only is for a request with --anchor-first / --anchor-last")
+    probe = blocks.init_pipeline(a.model, components_manager=None)
+    probe.load_components(names=["scheduler", "audio_scheduler"], **load_kwargs)
+    ratio = probe.vae_spatial_compression_ratio
+    lat_t = before_denoise.video_latent_num_frames(a.num_frames, probe.vae_frames_per_chunk, probe.vae_latents_per_chunk)
+    lat_h, lat_w = a.height // ratio, a.width // ratio
+    audio_n = before_denoise.audio_latent_num_frames(a.num_frames)
+    kinds = list(REFERENCE_KINDS.values())
+    pictures = [torch.zeros(1, probe.vae_latent_channels, 1, lat_h, lat_w) for kind in kinds if kind == "image"]
+    voices = [torch.zeros(a.layout_voice_rows, 1) for kind in kinds if kind == "audio"]
+    (position_ids, token_tags, video_indices, audio_indices, text_indices, cond_v, cond_a) = \
+        _layout_step.build_ref2va_packed_sequence(
+            state.values["text_token_tags"], state.values["normalized_references"], pictures, voices, lat_t, lat_h,
+            lat_w, audio_n, probe.patch_size, probe.audio_channels, probe.audio_tag, probe.video_tag)
+    # the time plan, as hyperflow_h3_flash/blocks.py FlashSetTimestepsStep makes it
+    grid = flash_blocks_module.sigma_grid(a.steps)
+    video_sigmas = flash_blocks_module.shift_sigmas(grid, flash_blocks_module.VIDEO_SHIFT)
+    audio_sigmas = flash_blocks_module.shift_sigmas(grid, flash_blocks_module.AUDIO_SHIFT)
+    probe.scheduler.set_timesteps(sigmas=video_sigmas, device="cpu")
+    probe.audio_scheduler.set_timesteps(sigmas=audio_sigmas, device="cpu")
+    video_t, audio_t = probe.scheduler.timesteps.cpu(), probe.audio_scheduler.timesteps.cpu()
+    video_r, audio_r = 1.0 - video_sigmas[1:], 1.0 - audio_sigmas[1:]
+    plan = []
+    for i in range(len(grid) - 1):
+        hold = max(float(video_t[i]), probe.keyframe_noise_aug)
+        t, r, _ = flash_blocks_module.build_row_time_pairs(
+            video_indices=video_indices, audio_indices=audio_indices, num_condition_video_rows=cond_v,
+            num_condition_audio_rows=cond_a, num_text_tokens=text_indices.numel(),
+            video_time=(float(video_t[i]), float(video_r[i])), audio_time=(float(audio_t[i]), float(audio_r[i])),
+            condition_video_timestep=hold)
+        plan.append(dict(video=[float(video_t[i]), float(video_r[i])], audio=[float(audio_t[i]), float(audio_r[i])],
+                         condition_video=[float(hold), float(hold)], condition_audio=[1.0, 1.0],
+                         pairs_to_transformer=[[float(x), float(y)] for x, y in zip(t.tolist(), r.tolist())]))
+    record = dict(
+        what="task 1870 --layout-only: constructed layout from empty latents, time plan of the authors' block",
+        rows=dict(sequence=int(position_ids.shape[0]), text=int(text_indices.numel()), condition_video=int(cond_v),
+                  condition_audio=int(cond_a), video=int(video_indices.numel()), audio=int(audio_indices.numel())),
+        video_sigmas=[float(v) for v in probe.scheduler.sigmas], audio_sigmas=[float(v) for v in probe.audio_scheduler.sigmas],
+        video_shift=flash_blocks_module.VIDEO_SHIFT, audio_shift=flash_blocks_module.AUDIO_SHIFT, plan=plan)
+    say(f"--layout-only: rows {record['rows']}; forward 1 levels {plan[0]}; forward 2 levels {plan[1]}")
+    bad = []
+    if a.device_meta:
+        device = json.loads(Path(a.device_meta).read_text())["denoise"][0]
+        gaps = {}
+        for key in ("video_sigmas", "audio_sigmas"):
+            gaps[key] = max(abs(x - y) for x, y in zip(record[key], device[key])) if len(record[key]) == len(device[key]) else None
+        for i, levels in enumerate(device["levels"]):
+            # the device's float32 levels are stored as doubles; the authors' pairs reach the transformer as float32
+            gaps[f"forward {i + 1}"] = max(
+                abs(float(torch.tensor(plan[i][role][k], dtype=torch.float32)) - float(torch.tensor(levels[role][k], dtype=torch.float32)))
+                for role in levels for k in (0, 1)) if i < len(plan) and set(levels) <= set(plan[i]) else None
+        record["gaps_to_device"] = gaps
+        record["device_rows"] = {k: device.get(k) for k in ("sequence_length", "prompt_rows", "cond_video_rows",
+                                                             "cond_audio_rows", "target_video_rows", "target_audio_rows")}
+        bad = [k for k, v in gaps.items() if v is None or v != 0.0]
+        say(f"time plan against the device's meta.json (largest gap, float32): {gaps}; "
+            f"{'ALL EQUAL' if not bad else 'DIFFERENT: ' + str(bad)}")
+    (out / "layout-only.json").write_text(json.dumps(record, indent=1) + "\n")
+    say(f"--layout-only: done, {out / 'layout-only.json'}")
+    sys.exit(1 if bad else 0)
+
+
 # ---- the rest: transformer, VAEs ----
 t = time.time()
 pipe = blocks.init_pipeline(a.model, components_manager=None)
@@ -563,101 +752,29 @@ def recording_randn(*args, **kwargs):
 
 before_denoise.randn_tensor = recording_randn
 
-# ---- task 1870: the one constructed part, the positions of the anchored pictures ----
-# The official layout (before_denoise.py, MiniMaxH3Ref2VAPrepareLayoutStep.build_ref2va_packed_sequence) gives every
-# picture reference its own slot on the clock ahead of the target. Our port's rule for an anchored picture
-# (packing_ref2va.py at ltx-rt bd5ff4ccf50e, lines 311-322 and 371-377): no slot; its rows sit at the time of the
-# target's first frame ("first") or at origin + span - 5/3 ("last", the span summed as numpy sums it: the official
-# first+last code does the same, before_denoise.py build_packed_sequence), with the target's own frame grid.
-# How it is done here with the official function only: (1) the official layout of all references gives the row
-# order, tags and counts; (2) the official layout of the same request WITHOUT the anchored pictures gives the
-# positions of the target rows; (3) the anchored pictures' rows get the two times above. Nothing else is touched.
-if ANCHORS:
-    import numpy as np
-
-    _layout_step = before_denoise.MiniMaxH3Ref2VAPrepareLayoutStep
-    _official_layout = _layout_step.build_ref2va_packed_sequence
-
-    def anchored_layout(text_token_tags, references, condition_latents, audio_condition_latents, num_latent_frames,
-                        latent_height, latent_width, num_audio_latents, patch_size, audio_channels, audio_tag, video_tag):
-        tail = (num_latent_frames, latent_height, latent_width, num_audio_latents, patch_size, audio_channels,
-                audio_tag, video_tag)
-        full = _official_layout(text_token_tags, references, condition_latents, audio_condition_latents, *tail)
-        position_ids = full[0]
-        kinds = [reference.kind for reference in references]
-        if kinds != list(REFERENCE_KINDS.values()):
-            raise SystemExit(f"layout: references {kinds}, the command line gave {list(REFERENCE_KINDS.values())}")
-        if sorted(ANCHORS) != list(range(len(references) - len(ANCHORS), len(references))):
-            raise SystemExit(f"layout: the anchored pictures {ANCHORS} are not the last of {len(references)} references")
-        _, patch_h, patch_w = patch_size
-        frame_rows = (latent_height // patch_h) * (latent_width // patch_w)
-        visual, audio = iter(condition_latents), iter(audio_condition_latents)
-        cursor, spans, plain, plain_visual = int(text_token_tags.shape[0]), [], [], []
-        for index, reference in enumerate(references):  # the official cursor walk: rows of each reference
-            rows = 0
-            if reference.kind == "audio" or (reference.kind == "video" and reference.has_audio):
-                rows += int(next(audio).shape[0])
-            if reference.kind in ("image", "video"):
-                latents = next(visual)
-                frames, height, width = (int(v) for v in latents.shape[2:5])
-                rows += frames * (height // patch_h) * (width // patch_w)
-                if index in ANCHORS and (frames, height, width) != (1, latent_height, latent_width):
-                    raise SystemExit(f"layout: anchored picture {index} has latent size {(frames, height, width)}, "
-                                     f"the target frame {(1, latent_height, latent_width)}")
-                if index not in ANCHORS:
-                    plain_visual.append(latents)
-            if index not in ANCHORS:
-                plain.append(reference)
-            spans.append((cursor, cursor + rows))
-            cursor += rows
-        video_rows = num_latent_frames * frame_rows
-        target_rows = num_audio_latents * audio_channels + video_rows
-        if cursor + target_rows != position_ids.shape[0]:
-            raise SystemExit(f"layout: {cursor} rows ahead of {target_rows} target rows, the official layout has "
-                             f"{position_ids.shape[0]}")
-        bare = _official_layout(text_token_tags, plain, plain_visual, audio_condition_latents, *tail)[0]
-        head = spans[min(ANCHORS)][0]
-        if bare.shape[0] != head + target_rows or not torch.equal(bare[:head], position_ids[:head]):
-            raise SystemExit("layout: the rows ahead of the anchored pictures differ between the two official layouts")
-        official_origin = float(position_ids[-video_rows, 0])
-        position_ids[-target_rows:] = bare[-target_rows:]
-        origin = float(bare[-video_rows, 0])  # the time of the target's first frame: the clock after the other references
-        rescale, per_latent = before_denoise._ROPE_FRAME_RESCALE, before_denoise._ROPE_FRAMES_PER_LATENT
-        steps = np.ones(num_latent_frames, dtype=np.float64) * rescale
-        for offset in range(len(per_latent)):
-            steps[offset :: len(per_latent)] *= per_latent[offset]
-        times = {"first": origin, "last": origin + float(steps.sum()) - rescale}
-        grid = bare[-video_rows:][:frame_rows, 1:].clone()  # the target's frame grid (rows of its first frame)
-        for index, name in ANCHORS.items():
-            start, stop = spans[index]
-            if stop - start != frame_rows:
-                raise SystemExit(f"layout: anchored picture {index} has {stop - start} rows, a target frame {frame_rows}")
-            position_ids[start:stop, 0] = times[name]
-            position_ids[start:stop, 1:] = grid
-        layout = dict(
-            constructed=True, rule="our port's anchor rule (packing_ref2va.py at ltx-rt bd5ff4ccf50e) on the official ref2va layout",
-            anchors={str(i): n for i, n in ANCHORS.items()}, kinds=kinds, text_rows=int(text_token_tags.shape[0]),
-            reference_rows=[list(v) for v in spans], target_audio_rows=num_audio_latents * audio_channels,
-            target_video_rows=video_rows, sequence_length=int(position_ids.shape[0]),
-            origin=origin, origin_official_with_picture_slots=official_origin, time_first=times["first"],
-            time_last=times["last"], time_of_last_target_frame=float(bare[-1, 0]),
-            reference_video_rows=int(full[5]), reference_audio_rows=int(full[6]),
-        )
-        (out / "layout.json").write_text(json.dumps(layout, indent=1) + "\n")
-        say(f"CONSTRUCTED layout: {layout['sequence_length']} rows = {layout['text_rows']} text + references "
-            f"{layout['reference_rows']} + {layout['target_audio_rows']} audio + {video_rows} video; target origin "
-            f"{origin} (official with a slot per picture: {official_origin}); first picture at {times['first']}, last "
-            f"at {times['last']} (last target frame {layout['time_of_last_target_frame']})")
-        return (position_ids, *full[1:])
-
-    _layout_step.build_ref2va_packed_sequence = staticmethod(anchored_layout)
-
 forward = {"n": 0, "t": 0.0}
 
 
 def before_forward(module, args, kwargs):
     forward["t"] = time.time()
     forward["kwargs"] = kwargs
+    if forward["n"] == 0 and not (out / "start-rows.pt").exists():
+        # task 1870: the first forward's input rows and time levels, kept at once (its forward00.pt comes hours
+        # later), so the start can be compared with the device's start rows while the forward runs. Passive.
+        try:
+            timestep, endpoint = kwargs.get("timestep"), kwargs.get("endpoint_timestep")
+            torch.save({"x": kwargs["hidden_states"].detach().float().clone(),
+                        "xa": kwargs["audio_hidden_states"].detach().float().clone(),
+                        "timestep": None if timestep is None else timestep.detach().float().clone(),
+                        "r": None if endpoint is None else endpoint.detach().float().clone()},
+                       out / "start-rows.pt.tmp")
+            os.replace(out / "start-rows.pt.tmp", out / "start-rows.pt")
+            say(f"forward 1 input kept in start-rows.pt: x {tuple(kwargs['hidden_states'].shape)}, xa "
+                f"{tuple(kwargs['audio_hidden_states'].shape)}; timesteps "
+                f"{None if timestep is None else timestep.flatten().tolist()}; endpoint r "
+                f"{None if endpoint is None else endpoint.flatten().tolist()}")
+        except Exception as error:  # a record only
+            say(f"start-rows.pt not written: {error!r}")
 
 
 def after_forward(module, args, kwargs, output):
