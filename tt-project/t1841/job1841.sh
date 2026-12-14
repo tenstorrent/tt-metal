@@ -32,15 +32,19 @@ if [ ! -e $T/setup.ok ]; then
   M=$L/models/minimax-h3; W=$Q/flash
   (cd $M && nice -n 19 sha256sum -c --quiet $T/bin/SHA256SUMS.h3-parts) > $T/hash-h3.log 2>&1 ||
     { say "STOP: the lane's MiniMax-H3 parts do not hash to our list: $(head -2 $T/hash-h3.log | tr '\n' ' ')"; exit 5; }
-  (cd $W && nice -n 19 sha256sum -c --quiet $T/bin/SHA256SUMS.ref2va_bf16) > $T/hash-flash.log 2>&1 ||
+  # The box's copy (task 1793's, made for our port) has the weight files but not the folder's small code file: that
+  # one comes staged in bin/wpy and is checked against the same list.
+  (cd $W && grep -v '\.py$' $T/bin/SHA256SUMS.ref2va_bf16 | nice -n 19 sha256sum -c --quiet -) > $T/hash-flash.log 2>&1 &&
+    (mkdir -p $T/wchk && rm -rf $T/wchk/ref2va_bf16 && ln -sfn $T/bin/wpy $T/wchk/ref2va_bf16 && cd $T/wchk &&
+      grep '\.py$' $T/bin/SHA256SUMS.ref2va_bf16 | sha256sum -c --quiet -) >> $T/hash-flash.log 2>&1 ||
     { say "STOP: the Flash reference weights do not hash to our list: $(head -2 $T/hash-flash.log | tr '\n' ' ')"; exit 5; }
   (cd $Q/in/voice && nice -n 19 sha256sum -c --quiet $T/bin/SHA256SUMS.in-voice) > $T/hash-in.log 2>&1 ||
     { say "STOP: our port's inputs on this box do not hash to the staged ones: $(head -2 $T/hash-in.log | tr '\n' ' ')"; exit 5; }
   say "weights: the box's copies hash to the lists ($(grep -c . $T/bin/SHA256SUMS.h3-parts) + $(grep -c . $T/bin/SHA256SUMS.ref2va_bf16) files); inputs equal to our port's"
   for c in $PARTS model_index.json; do ln -sfn $M/$c $T/model/$c; done
   cp $T/bin/modular_model_index.json $T/model/
-  ln -sfn $W/ref2va_bf16 $T/weights
-  echo "model=$M weights=$W/ref2va_bf16" > $T/setup.ok
+  mkdir -p $T/weights; for f in $W/ref2va_bf16/*; do ln -sfn $f $T/weights/; done; cp $T/bin/wpy/*.py $T/weights/
+  echo "model=$M weights=$W/ref2va_bf16 (links in $T/weights, with the staged code file)" > $T/setup.ok
 fi
 [ "${1:-}" = setup ] && { say "set-up done"; exit 0; }
 [ -e $OUT/DONE ] && { say "already done"; exit 0; }

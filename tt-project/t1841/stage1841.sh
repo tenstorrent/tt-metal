@@ -12,6 +12,7 @@ mkdir -p $S/bin $S/in/voice $S/seed/voice
 cp $R/job1841.sh $R/guard1841.sh $R/ref1841.py $S/bin/
 cp $S1792/bin/requirements-ref.txt $S1792/bin/modular_model_index.json $S1792/bin/SHA256SUMS.h3-parts $S/bin/
 cp /home/smarton/fasth3/data/flash/SHA256SUMS.ref2va_bf16 $S/bin/
+mkdir -p $S/bin/wpy; cp /home/smarton/fasth3/data/flash/ref2va_bf16/*.py $S/bin/wpy/
 (cd $D/in/voice && sha256sum first.png last.png prompt.txt voice.wav) > $S/bin/SHA256SUMS.in-voice
 rsync -a --delete $S1792/src-flash/ $S/src-flash/; cp $S1792/src-flash.commit $S/
 rsync -a $D/in/voice/ $S/in/voice/

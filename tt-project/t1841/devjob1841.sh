@@ -46,7 +46,7 @@ if [ -n "${TT_VISIBLE_DEVICES+x}" ]; then
 else
   MASK=; echo "device mask from the broker: not set"
 fi
-exec 9> $T/job.lock; flock -n 9 || { echo "another job holds job.lock"; exit 75; }
+# no lock of our own: the broker runs one job at a time (order o918)
 N=$(ls /dev/tenstorrent 2> /dev/null | grep -c '^[0-9]'); [ "$N" = 32 ] || { echo "CHIPS: $N of 32; nothing opened"; exit 4; }
 holders() { local d p; for d in /proc/[0-9]*; do p=${d#/proc/}; [ "$p" != $$ ] || continue; ls -l $d/fd 2> /dev/null | grep -q /dev/tenstorrent && echo "open $p $(tr '\0' ' ' < $d/cmdline | cut -c1-100)"; done; return 0; }
 others() { holders | grep -v -E "tt-device|broker" | grep open; return 0; }
