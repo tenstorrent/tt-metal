@@ -20,6 +20,7 @@ from ....utils.matmul import get_matmul_config, get_matmul_core_grid
 from ....utils.tensor import from_torch, pad_single
 from ....utils.tracing import StateTensor, traced_function
 from .agmm_config import AgmmMode
+from .sol_attn import SolAttnState
 from .token_refiner_minimax_h3 import MiniMaxH3TokenRefiner
 from .transformer_block_minimax_h3 import MODALITY_NUM, MiniMaxH3TransformerBlock, onehot_identity
 from .vsa_prepass import MiniMaxH3VSAConfig, VSAPrepass
@@ -376,12 +377,25 @@ class MiniMaxH3Transformer3DModel(Module):
         # A plain tuple, not child modules, so the per-step heads stay out of the weight cache.
         self._output_projections: tuple[Linear, Linear] | None = None
 
+        self.sol_attn = SolAttnState.from_env(dynamic_length=dynamic_length, sp_factor=self.sp_factor)
+        if self.sol_attn is not None:
+            for block in self.transformer_blocks:
+                block.attn.sol = self.sol_attn
+
     def set_output_projections(self, projections: tuple[Linear, Linear] | None) -> None:
         """Run the next forwards with these `(proj_out, audio_proj_out)`; None restores the loaded ones.
 
         Outside the traced `run_blocks`, so a swap between steps needs no recapture.
         """
         self._output_projections = projections
+
+    def set_sol_request(
+        self, *, logical_n: int, sink_tokens: int, sink_ranges: tuple[tuple[int, int], ...] | None = None
+    ) -> None:
+        """The packed length, the prefix length (rows before the video rows) and, when the text and audio rows are not
+        a prefix, their row ranges, for the request about to denoise; a no-op while Sol-Attn is off."""
+        if self.sol_attn is not None:
+            self.sol_attn.set_request(logical_n=logical_n, sink_tokens=sink_tokens, sink_ranges=sink_ranges)
 
     def prepare_static_sources(
         self,

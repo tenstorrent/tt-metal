@@ -86,6 +86,7 @@ from ...models.transformers.minimax_h3.adaln_tilerow import DEFAULT_MAX_MIXED_TI
 from ...models.transformers.minimax_h3.agmm_config import AgmmMode, resolve_agmm_mode
 from ...models.transformers.minimax_h3.attention_minimax_h3 import prepare_rope_tables
 from ...models.transformers.minimax_h3.length_classes import uncovered_class_lengths
+from ...models.transformers.minimax_h3.sol_attn import SOL_ATTN_ENV, sol_attn_requested
 from ...models.transformers.minimax_h3.transformer_minimax_h3 import MiniMaxH3Transformer3DModel
 from ...models.transformers.minimax_h3.vsa_prepass import MiniMaxH3VSAConfig, VSAPrepass
 from ...models.vae.minimax_h3.vae_minimax_h3 import MiniMaxH3Vae, MiniMaxH3VaeConfig
@@ -383,6 +384,15 @@ def select_bucket(seq_len: int, ladder: tuple[int, ...]) -> int:
         f"packed sequence length {seq_len} exceeds the top bucket {ladder[-1]} "
         f"(ladder {ladder}); shorten the request or deploy with a taller ladder"
     )
+
+
+def _row_runs(rows: torch.Tensor) -> tuple[tuple[int, int], ...]:
+    """Half-open `(start, stop)` runs of consecutive row indices."""
+    rows = torch.unique(rows)
+    breaks = torch.nonzero(rows[1:] != rows[:-1] + 1).flatten() + 1
+    starts = torch.cat([rows[:1], rows[breaks]])
+    stops = torch.cat([rows[breaks - 1], rows[-1:]]) + 1
+    return tuple(zip(starts.tolist(), stops.tolist()))
 
 
 class SeqLen(NamedTuple):
@@ -946,6 +956,12 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
             raise ValueError(
                 "VSA with trace_denoise needs the bucketed path; dynamic_length re-captures per length "
                 "and would replay a stale routing plan (see tracked follow-up)"
+            )
+        if sol_attn_requested() and (self.dynamic_length or self.trace_denoise):
+            raise ValueError(
+                f"{SOL_ATTN_ENV}=1 needs the eager bucketed denoise path (denoise path: {path.name}): the packed "
+                f"length is a compile-time argument of the sparse kernels. Set {_DYNAMIC_LENGTH_ENV}=0 and "
+                "trace_denoise=False"
             )
         self.agmm_mode = resolve_agmm_mode(agmm_mode)
         self.precompute_adaln_modulation = precompute_adaln_modulation
@@ -3435,6 +3451,11 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
         self._tt_logical_n.update(self._logical_length(logical_n), traced=traced)
         audio_start = l_len + num_cond + num_cond_audio
         video_start = audio_start + a_target
+        # ref2va interleaves reference media between the text and audio rows, so its text + audio sink is not a prefix.
+        sink_ranges = (
+            _row_runs(torch.cat([layout.text_indices, layout.audio_indices])) if self.task == "ref2va" else None
+        )
+        transformer.set_sol_request(logical_n=layout.sequence_length, sink_tokens=video_start, sink_ranges=sink_ranges)
         self._tt_video_out_idx.update(
             self._output_indices(video_start, v_target, caps.video_rows, vsa_geometry), traced=traced
         )
@@ -3595,6 +3616,14 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
                 f"first step {t_first:.1f}s | steady {t_steady:.1f}s over {steady_steps} steps "
                 f"({t_steady / steady_steps * 1000:.0f} ms/step)"
             )
+            sol = transformer.sol_attn
+            if sol is not None and sol.density_log:
+                kept = sol.density_log
+                self._log(
+                    f"sol-attn kept fraction over {len(kept)} calls: mean {sum(kept) / len(kept):.3f}, "
+                    f"min {min(kept):.3f}, max {max(kept):.3f}"
+                )
+                kept.clear()
 
             ttnn.synchronize_device(self.mesh_device)
         if ttnn.using_distributed_env():
