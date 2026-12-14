@@ -103,3 +103,20 @@ Next step: write the scripts, stage, ledger entry, start the chain detached, DUE
 Next: read round 1 rows -> FIRST note; at chain A's end (about 00:55 PST) write
 /home/smarton/fasth3/data/flash-authors-ref/rows/bisect-bf16-groups.md and the ROWS note; hand off `waiting` on chain B
 by 01:16 PST with the small-clip table in result.json's message.
+
+## Final state at 00:49 PST 12-14 (hand-off)
+
+- FIRST note sent about 00:35 PST. Stop rule applied 00:38:31 PST (file `/mnt/raid/smarton/fasth3-t1859/STOP`): task 1792's
+  `ROWS flash bf16 flicker` read of 00:24 PST says the authors' bf16 clip stays near their fp32 clip (1.02-1.10 x, ours
+  1.06-1.30 x). The coordinator's update of 00:40 PST confirmed it.
+- Chain A: rounds 0-3 ran (00:23:09-00:43:29 PST), ended rc 0 after round 3. Arms with rows: ref, none, ctl (forward 1,
+  forward 2 own, forward 2 on the fp32 latent), a, f, n, c, r, t, p, i. Chain B (larger clip) began nothing, rc 0.
+- Not run: norm split (nr, nm, no), all-groups check (nafcr), larger-clip pass B (384x640, 39 frames), any full-size arm.
+- No process of mine is left on yyz2-c21u08 (pgrep count 0 at 00:45 PST). Folder `/mnt/raid/smarton/fasth3-t1859` stays
+  (ledger entry #10274, expires in 3 days; removal by the rule of message 5106).
+- Rows: `tmp/rows-a.txt` (copy of the box's rows.txt, sha256 2a6d5e70ef2e425c...).
+- Table: /home/smarton/fasth3/data/flash-authors-ref/rows/bisect-bf16-groups.md. ROWS note sent 00:48 PST.
+- To resume the parts not run (only on the coordinator's word): on yyz2-c21u08 remove `STOP`, then
+  `bin/chain1859.sh` continues at round 4 (norm split, then nafcr) and `bin/chainb1859.sh` runs the larger clip.
+- Orders: 5706: nothing of this task ran on yyz2-d35u02 or yyz2-c31u02; nothing copied to yyz2-d26u08 (no FastH3 Python
+  environment there; message 5096). 5718: no change; arm t bears on task 1843's time-embedding read.
