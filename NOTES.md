@@ -135,3 +135,43 @@ Next steps, in order:
    `ttp checks --target origin/ltx-rt`, line count, -land branch with the code commits, `ttp push --detach`; then
    `ttp note "landed: <sha> ..."`, line 1 of /home/smarton/fasth3/private/serve/LTX-RT-SERVE.txt, `ttp note --to sulphur`.
    A row worse: no push, hand off with the rows.
+
+## State at 05:32 PST 12-14 (run 7374, after its 3rd compaction)
+
+Code head for the landing: 759b1ee379de (7fb3b2075fbd + 759b1ee379de on cfce12888e58, the ltx-rt tip; 7 files, +159/-30).
+Nothing pushed yet.
+
+Done:
+- Four Flash jobs through the yyz2-d30u08 broker, rc 0: ref-before, fl-before (tree cfce12888e58), ref-after, fl-after
+  (tree 759b1ee379de). Rows on the project host: `/home/smarton/fasth3/data/t1886/rows-{ref,fl}.json`, `ecapa.json`,
+  sheets in `sheets/sheets-{ref,fl}/` (made with `scratch/sheet1886.py` on the box CPU).
+- Rows, before / after. Cell ref (Flash reference voice, 6 forwards, sequence 78025 -> padded 79872 both sides):
+  ECAPA span s42 0.6380/0.6247, s43 0.5559/0.5453, s44 0.4912/0.5625 (mean 0.5617/0.5775; line 0.68: below it on both
+  sides). RMS dBFS -15.81/-15.81, -13.87/-14.22, -15.41/-15.59; clipped samples 93/68, 117/104, 57/57; noise floor
+  -53.3/-51.0, -48.4/-50.8, -48.7/-48.5; speech share 0.783/0.779, 0.767/0.757, 0.747/0.767. PSNR-Y after vs before
+  mean/min 29.26/22.99, 26.51/22.43, 28.59/23.93. Frame 0 minus first picture -1.52/-1.57, -1.46/-1.51, -1.53/-1.52;
+  last frame minus last picture -0.72/-0.65, -0.58/-0.47, -0.48/-0.66. Seconds 15.90/15.98, 15.89/16.00, 15.90/15.96
+  at host load 52/107, 42/108, 45/113: not a clean row.
+- Cell fl (Flash first + last + voice hedgehog, 78205 -> 79872): ECAPA 0.0161/0.0568, 0.0265/0.0352, 0.0594/0.0592
+  (voice not matched on either side). RMS -11.93/-11.95, -11.84/-11.97, -11.48/-11.67; clipped 125/142, 218/196,
+  298/248; noise floor -51.5/-56.1, -54.7/-58.1, -58.4/-60.6. PSNR-Y mean/min 28.54/22.14, 31.40/23.78, 33.02/26.02.
+  Frame 0 minus first -1.34/-1.32, -1.48/-1.53, -1.48/-1.54; last minus last picture -2.85/-2.98, -2.77/-2.75,
+  -2.73/-2.79. Seconds 16.26/16.41, 15.90/16.02, 15.91/15.99 at load 10/45, 11/45, 10/38.
+- Both cells: traces 1 at the first clip and 0 after, both sides; program cache misses equal at the first clip and 0 on
+  every later clip, both sides; the script's defect list is empty.
+- Frames looked at (sheet-s42 of both cells, pair-s43 ref, pair-s42 fl): frame 0 is the start picture and the last
+  frame the last picture on both sides; the differences are other motion in the middle; no artifacts, seams, darkening.
+- Update of 05:15 PST (user order 5857, the hang of 33060df8d39f): acked; no job of mine for it; the optional LightX2V
+  and ErosMax reads are dropped to leave the broker free; my four Flash jobs ran clean on trees that hold 33060df8d39f.
+- Root kit commits on fasth3-opt: 0539538d91b7, 5b7177bafd26, 74fee02a0269 (side ab: `drive1886ab.py`).
+
+Running: `chain1886c` (detached; `chain1886.sh ref-ab`): one job, both pad policies in one process on the after tree,
+for a clean seconds row. Rows land in `$Q/out/ab/ref/results.jsonl` on the box (fields `pad_to_max`, `encode_again`,
+`clip`): clips 0-1 unread, 2-5 encode the voice again (padded, own, padded, own), 6-9 kept rows, clip 10 is seed 42 at
+the tree default and must equal the after job's s42. Check: `ttp detach --check $TTP_RUN_DIR/chain1886c.rc`.
+
+Left, in order: read the ab rows; `ttp note "ROWS h3 voice encode: ..."`; tell-first note to ltx-rt-mac
+(`ttp note --reply 4d92dbea565bc278 '...'`: what, files, rows, receipts, push time); opus ponytail review on
+`git diff origin/ltx-rt..759b1ee379de`; `ttp slop --diff`; `ttp checks --target origin/ltx-rt`; land branch from the
+tip with the two code commits; `ttp push`; `landed:` note; line 1 of LTX-RT-SERVE.txt; `ttp note --to sulphur`;
+result.json with `message`, `self_check`, note ids, `no_push`.
