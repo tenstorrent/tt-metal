@@ -115,7 +115,7 @@ protected:
         try {
             distributed::MeshWorkload workload;
             workload.add_program(distributed::MeshCoordinateRange(mesh_->shape()), std::move(program));
-            distributed::EnqueueMeshWorkload(mesh_->mesh_command_queue(), workload, /*blocking=*/true);
+            distributed::EnqueueMeshWorkload(mesh_->mesh_command_queue(0), workload, /*blocking=*/true);
         } catch (const std::exception& e) {
             const auto rs = read_words(*router, kRouterStatusOffset, kStatusWords);
             std::vector<uint32_t> ws(8, 0);

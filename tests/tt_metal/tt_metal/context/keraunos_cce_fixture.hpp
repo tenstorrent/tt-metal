@@ -133,7 +133,7 @@ protected:
         distributed::MeshWorkload workload;
         workload.add_program(distributed::MeshCoordinateRange(mesh_->shape()), std::move(program));
         try {
-            distributed::EnqueueMeshWorkload(mesh_->mesh_command_queue(), workload, /*blocking=*/true);
+            distributed::EnqueueMeshWorkload(mesh_->mesh_command_queue(0), workload, /*blocking=*/true);
         } catch (const std::exception& e) {
             const auto status = read_words(c, status_offset, kStatusWords);
             FAIL() << "launch failed: " << e.what() << "\nstatus: " << fmt::format("{:#010x}", fmt::join(status, " "));
