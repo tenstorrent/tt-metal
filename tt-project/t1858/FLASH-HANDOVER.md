@@ -225,12 +225,20 @@ Short name: N = `/home/smarton/fasth3/tt-metal/tt-project/t1841/NOTES.md`.
   compares picture + voice: the authors' CLI rejects first + last pictures with a reference, so no endpoints + voice
   verdict comes from it.
 - **measured 07:16** ltx-rt commit `0ef5cfaa8ead29bf1e51078c78cf12f53c338ca8` (Flash encodes a reference voice at its
-  own length) landed 06:22 PST. Task 1886's main acceptance passes on seven lengths, F=1 and F=8: all 68 bucket checks,
-  fixed shape bit-equal to own-length encoding; rows `/home/smarton/fasth3/data/t1886/par/accept.txt`. The encoder's
-  remaining 2.51 % real-voice error is unchanged before and after that fix. Shard-edge rows at 75-153 and 531 hops
-  also exist at `/home/smarton/fasth3/data/t1886/edge/accept.txt`: no bucket exceeds the 5 % threshold, but the file's
-  verdict is MISS because fixed-shape bit-equality was not tested at these lengths (`A==B None`; its rule expects a
-  second arm). This is encode acceptance, not a likeness verdict.
+  own length) landed 06:22 PST, and this padding fix stays. Task 1886's main run passes its diagnostic rule (each
+  bucket within 5 % of the author's CPU encode) on seven lengths at F=1 and F=8: 68 of 68 bucket rows; rows
+  `/home/smarton/fasth3/data/t1886/par/accept.txt`. That PASS is scoped to this diagnostic rule. The encoder's
+  remaining 2.51 % real-voice error is unchanged before and after that fix. Strict equality of the fixed shape (604
+  hops, arm A) with own-length encoding (arm B) was then tested at 12 edge lengths (75-77, 151-153, 531-533, 603 and
+  604 hops), with explicit F=1 and F=8: it holds at ten lengths and fails at 60800 and 60801 samples (stereo channel
+  1 only, largest difference 7.4e-4, the same at F=1 and F=8). Each shape agrees with itself across split counts
+  (A1 = A8 and B1 = B8 at all 12), which does not say which arm moved or which encoder layer differs first. All 178
+  diagnostic bucket rows of that run meet the producer's 5 % rule, worst 3.977 %; rows
+  `/home/smarton/fasth3/data/t1886/edge/accept.txt`. That is not zero-tolerance acceptance and not audiovisual
+  quality. Short lengths at F=8: direct B8 ran and equalled A8 at 48 and 56 hops; B8 at 40 hops and at 1 hop is
+  unsupported by neighbor_pad, so forty hops has A8 against the author only, not the earlier transitive equality
+  chain. Full historical loaded provenance and quality remain unproven. This is encode acceptance by a diagnostic
+  rule, not a likeness verdict.
 - **measured 04:55** Arm A's authors' forward-1 dump at its default reference size is now saved (`watch/rows.txt:2`, saved 04:20:51 PST, 61,584,273 bytes); the d30u08 arm-B chain has ended status 0. Arm A's full six-forward render, decode and likeness remain pending; the watch at 04:44 PST reports forward 1 of 6 finished, not a completed run. The latest estimate in item b and the pending list remains 19:15-20:30 PST (**guess** from task 1841). This adds no new numeric comparison or final verdict.
 - **measured 00:50** Arm A, the authors' code as released (6 forwards and decode, seed 42, out ref-voice-s42): moved to yyz2-d26u08, folder /home/smarton/fasth3-t1841 (job upd1841), after the coordinator's word of 23:58 PST 12-13 that no new CPU render of ours starts on yyz2-d35u02 tonight. Not started: its weights fetch was at file 3 of 6 (sha256 ok) at 00:37 PST (N:186-210, :263-267). Fall-back: yyz2-c21u08, /mnt/raid/smarton/fasth3-t1841 (job upc1841).
 - **guess 00:50** Arm A: render start about 01:20 PST, the full run about 09:45 PST 12-14 (6 forwards at an estimated 76 min each), sound and voice likeness after that.
