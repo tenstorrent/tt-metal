@@ -1651,6 +1651,10 @@
       pytest --timeout 3500 models/tt_dit/tests/models/wan2_2/test_performance_wan.py \
         -k "resolution_480p and t2v" || exit $?
     fi
+    # The job's Hugging Face OIDC token ends 60 min after it is issued, and on Blackhole the VBench
+    # gate above uses most of that time. The rest only loads the Wan2.2 checkpoint, which is already
+    # in the read-only HF cache, so it runs offline and does not need the token.
+    export HF_HUB_OFFLINE=1
     # The pipeline test's one-clip VBench gate is off: on Blackhole the perf test above gates on four
     # seeds, and the device scorer is not ported to Wormhole.
     RUN_VBENCH=0 pytest --timeout 3500 models/tt_dit/tests/models/wan2_2/test_pipeline_wan.py \
