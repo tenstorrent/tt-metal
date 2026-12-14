@@ -106,3 +106,45 @@ Next steps, in order:
    the chat; no_push reason; no seconds as results; name every ErosMax key; caveats (plain twin is ref2va without a
    voice, serving's was t2va/r1; serving's host steps not in the job; tree 3 commits before the served tree; audio trace
    off, serve ladder on; voices are 16 kHz mono copies; vr9's prompt file not compared; order o937 changed nothing).
+
+## State 08:58 PST 12-14: hand-off `waiting` on the chain
+
+- `rows1900.py` fixed (the ECAPA environment has no `av`: tracks are decoded by ffmpeg) and self-tested on two
+  synthetic clips (own voice 1.00, other voice 0.00). Commit b914b0c9d68b.
+- Chain `tt-project/t1900/chain1900.sh` (commit ae92d310ac94) runs detached as `t1900-chain`:
+  log `tt-project/state/runs/7416/t1900-chain.log`, rc `tt-project/state/runs/7416/t1900-chain.rc`.
+  It waits for e1's sender, sends e2 once if e1 ended with code 7 and at most 2 jobs wait at the broker, then fetches
+  `out/`, `jobs/`, `rc/` into `/home/smarton/fasth3/data/t1900/` and scores: `rows/table.md`, `rows/ecapa.json`,
+  `rows/stats.json`; one line in `/home/smarton/fasth3/data/t1900/chain.status` (`e1 <code> e2 <code> fetched .. clips N rows ..`).
+- Broker state: `tt-project/t1900/broker/e1.rec` (`RC <code> SECONDS <s>`), `e2.rec` if sent. Box-hours rows are booked
+  by send.sh collect.
+
+Next run, in order:
+1. `cat /home/smarton/fasth3/data/t1900/chain.status; tail -n 12 tt-project/state/runs/7416/t1900-chain.log | cut -c1-300;
+   cat /home/smarton/fasth3/data/t1900/rows/table.md`.
+2. Fewer than 6 clips: read why (`/home/smarton/fasth3/data/t1900/jobs/e?-<model>.log`, last 20 lines and first error
+   line before naming a cause). A third job (tag e3, same command) only if ErosMax's 4 clips are not all there and the
+   queue is short; LightX2V's pair missing after two jobs goes to `cells_unrunnable` with a `continue:` follow-up.
+3. Check `results-<model>.jsonl` rows: keys as named, seq, audio_rate, adapter, tree 721c4cfd08d2.
+4. Stage table section (draft below), `ttp note "ROWS eros voice scene: ..."`, `ttp note --to sulphur`, NOTES, result.json.
+
+Draft of the stage-table heading and lead (fill in the job ids and rows; no seconds):
+
+#### State HH:MM PST 12-14: the reference voice on a no-person scene and on a person scene, ErosMax as served and LightX2V (task 1900)
+
+Job e1 (broker job 252) on yyz2-d30u08, tree 721c4cfd08d2 over build a29b7b89691c (3 commits before the served tree
+33060df8d39f; they touch only the Flash pipeline, Flash's low-res endpoint and tests). 10 s 1344x768, start + last
+picture, seed 42, one model load per model, audio trace off, serving's 2048-row ladder.
+ErosMax as served for a reference job: file v1t.safetensors (sha256 204b9a5de028...bdb476b), task ref2va,
+`H3_TRANSFORMER_LAYOUT=comfy_pruned H3_TRANSFORMER_FILE=<v1t> H3_SOL_ATTN=0 H3_VAE_TILE_OVERLAP=32
+MINIMAX_H3_QKV_MM_FIDELITY=hifi2 MINIMAX_H3_AGMM_MODE=balanced MINIMAX_H3_FF_UP_MM_FIDELITY=lofi
+MINIMAX_H3_SDPA_MM_FIDELITY=lofi MINIMAX_H3_DYNAMIC_LENGTH=0 LTX_TRACED=1 MINIMAX_H3_LOWRES_STEPS=0`, per request
+`MINIMAX_H3_PROMPT_KEYFRAMES=1`, 8 dense forwards, the tree's Euler step, yuv420 export.
+LightX2V: h3-fast-r2v, adapter minimax_h3_ref2v_turbo_4step_v1.0_768p_bf16.safetensors at 1.0, 4 forwards,
+`H3_SOL_ATTN=0 MINIMAX_H3_LOWRES_STEPS=0 MINIMAX_H3_DYNAMIC_LENGTH=0 LTX_TRACED=1`.
+Not as served: serving's host steps (frame-0 lock, the -15 dB audio lift, export sharpen, ToneHold) are not in the job;
+the plain twin is the same ref2va job without the voice (serving's twin in vr9 was a t2va job on weights r1); the
+voices are 16 kHz mono copies of vr9's (its 32 kHz stereo originals are deleted); the no-person prompt is the ex1
+fixture prompt (vr9's own prompt file was not found to compare).
+Served rows to set beside: vr9 ErosMax male3 seed 42 on the no-person scene -0.08; LightX2V female0 seed 42 0.51 / 0.52;
+served ErosMax on the man's pictures 0.62 / 0.60; LightX2V female voice on the woman's picture 0.69-0.71. Line 0.68.
