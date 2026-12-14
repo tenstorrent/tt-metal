@@ -123,22 +123,13 @@ repos:
         )$
 - repo: local
   hooks:
-    - id: check-unit-tests-do-not-import-models
-      name: Forbid ttnn unit tests from importing demo and transformer model packages
-      entry: python3 scripts/check_unit_tests_do_not_import_models.py
+    - id: check-ttnn-test-imports
+      name: Forbid model-package imports in ttnn unit tests and shared-helper imports under tests/ttnn
+      entry: python3 scripts/check_ttnn_test_imports.py
       language: system
       pass_filenames: true
-      # Changed files are scanned as given. Editing the script or the shared loader rescans every unit test.
-      files: ^(tests/ttnn/unit_tests/.*\.py|scripts/check_unit_tests_do_not_import_models\.py|scripts/python_imports\.py)$
-- repo: local
-  hooks:
-    - id: check-ttnn-tests-do-not-import-shared-helpers
-      name: Forbid tests/ttnn from importing shared helpers through models
-      entry: python3 scripts/check_ttnn_tests_do_not_import_shared_helpers.py
-      language: system
-      pass_filenames: true
-      # Changed files are scanned as given. Editing the script or the shared loader rescans every tests/ttnn file.
-      files: ^(tests/ttnn/.*\.py|scripts/check_ttnn_tests_do_not_import_shared_helpers\.py|scripts/python_imports\.py)$
+      # A changed tests/ttnn file is parsed once. One rule script rescans that rule's tree; this script or the loader rescans both.
+      files: ^(tests/ttnn/.*\.py|scripts/check_ttnn_test_imports\.py|scripts/check_unit_tests_do_not_import_models\.py|scripts/check_ttnn_tests_do_not_import_shared_helpers\.py|scripts/python_imports\.py)$
 - repo: local
   hooks:
     - id: check-kernel-cb-ptrs
@@ -219,6 +210,7 @@ repos:
           scripts/validate_no_global_torch_imports\.py|
           scripts/(test_)?check_bool_from_arithmetic\.py|
           scripts/(test_)?python_imports\.py|
+          scripts/(test_)?check_ttnn_test_imports\.py|
           scripts/check_unit_tests_do_not_import_models\.py|
           scripts/(test_)?check_import_layering\.py|
           scripts/(test_)?check_redefined_helpers\.py|

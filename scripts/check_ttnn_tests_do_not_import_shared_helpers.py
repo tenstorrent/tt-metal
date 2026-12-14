@@ -8,8 +8,9 @@ Import these from tt_py_test_utils_common. The models.common and models.perf pat
 ``from models import perf`` loads that same shim package.
 A dotted name counts only where its root is bound to the models package or one of these shims.
 
-With filenames, only those files are checked. This is what pre-commit passes.
-With no filenames, or when this script or the shared loader is among them, every tests/ttnn file is scanned.
+With filenames, only those files are checked.
+With no filenames, or when this script, the shared loader, or scripts/check_ttnn_test_imports.py
+is among them, every tests/ttnn file is scanned.
 """
 
 import ast
@@ -21,6 +22,7 @@ from python_imports import iter_static_imports, parse_failure, parse_python, rea
 
 _REPO_ROOT = Path(__file__).resolve().parents[1]
 _SCRIPT = Path(__file__).resolve()
+_RUNNER = (_REPO_ROOT / "scripts" / "check_ttnn_test_imports.py").resolve()
 _TTNN_TESTS = _REPO_ROOT / "tests" / "ttnn"
 # models.perf is only re-export shims. The models.common names are the helpers that moved.
 _FORBIDDEN_MODULES = (
@@ -30,6 +32,9 @@ _FORBIDDEN_MODULES = (
     "models.perf",
 )
 _COMMON_HELPERS = ("utility_functions", "device_utils", "tensor_utils")
+HEADER = "tests/ttnn/ must not import shared helpers from models.common or models.perf:"
+CLEAN_GIVEN = "No shared-helper models imports found in the given files."
+CLEAN_TREE = "No shared-helper models imports found under tests/ttnn/."
 
 
 def _is_forbidden(name):
@@ -391,7 +396,7 @@ def _repo_path(arg):
 
 
 def _requests_full_audit(argv):
-    triggers = {_SCRIPT, _SHARED_LOADER}
+    triggers = {_SCRIPT, _SHARED_LOADER, _RUNNER}
     for arg in argv:
         try:
             if _repo_path(arg).resolve() in triggers:
@@ -406,6 +411,10 @@ def _scoped_argv(argv):
     if not argv or _requests_full_audit(argv):
         return []
     return argv
+
+
+def checks_whole_tree(argv):
+    return not _scoped_argv(argv)
 
 
 def paths_to_check(argv):
@@ -425,19 +434,15 @@ def paths_to_check(argv):
 
 
 def main(argv):
-    scoped = _scoped_argv(argv)
     violations = []
     for path in paths_to_check(argv):
         violations.extend(violations_in(path))
     if violations:
-        print("tests/ttnn/ must not import shared helpers from models.common or models.perf:")
+        print(HEADER)
         for violation in violations:
             print(violation)
         return 1
-    if scoped:
-        print("No shared-helper models imports found in the given files.")
-    else:
-        print("No shared-helper models imports found under tests/ttnn/.")
+    print(CLEAN_TREE if checks_whole_tree(argv) else CLEAN_GIVEN)
     return 0
 
 

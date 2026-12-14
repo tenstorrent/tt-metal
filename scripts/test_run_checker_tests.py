@@ -29,6 +29,7 @@ def test_shared_helper_runs_both_suites_that_import_it():
 def test_python_import_loader_runs_each_suite_that_uses_it():
     assert runner.tests_for(["scripts/python_imports.py"]) == [
         "scripts/test_python_imports.py",
+        "scripts/test_check_ttnn_test_imports.py",
         "scripts/test_check_import_layering.py",
         "scripts/test_check_ttnn_tests_do_not_import_shared_helpers.py",
     ]
@@ -150,20 +151,32 @@ def test_hook_receives_every_trigger_path():
 def test_import_checkers_watch_the_shared_loader():
     for hook_id in (
         "check-import-layering",
-        "check-unit-tests-do-not-import-models",
-        "check-ttnn-tests-do-not-import-shared-helpers",
+        "check-ttnn-test-imports",
     ):
         assert _files_regex(hook_id).search("scripts/python_imports.py"), hook_id
 
 
-def test_ttnn_import_hooks_scan_changed_files():
-    for hook_id in (
-        "check-unit-tests-do-not-import-models",
-        "check-ttnn-tests-do-not-import-shared-helpers",
+def test_ttnn_test_imports_use_one_hook():
+    text = open(CONFIG).read()
+    assert text.count("\n    - id: check-ttnn-test-imports\n") == 1
+    assert "\n    - id: check-unit-tests-do-not-import-models\n" not in text
+    assert "\n    - id: check-ttnn-tests-do-not-import-shared-helpers\n" not in text
+    body = _hook_body("check-ttnn-test-imports")
+    assert "entry: python3 scripts/check_ttnn_test_imports.py" in body
+    assert "pass_filenames: true" in body
+    assert "pass_filenames: false" not in body
+    pattern = _files_regex("check-ttnn-test-imports")
+    for path in (
+        "tests/ttnn/unit_tests/foo.py",
+        "tests/ttnn/integration.py",
+        "scripts/check_ttnn_test_imports.py",
+        "scripts/check_unit_tests_do_not_import_models.py",
+        "scripts/check_ttnn_tests_do_not_import_shared_helpers.py",
+        "scripts/python_imports.py",
     ):
-        body = _hook_body(hook_id)
-        assert "pass_filenames: true" in body
-        assert "pass_filenames: false" not in body
+        assert pattern.search(path), path
+    assert not pattern.search("ttnn/ttnn/device.py")
+    assert not pattern.search("models/demos/bert/bert.py")
 
 
 def test_torch_imports_hook_matches_ttnn_python_and_checker():
