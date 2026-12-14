@@ -1,0 +1,23 @@
+RULE for the still-area flicker read of the Flash 6-step text clips (task 1883, order of message id 5815)
+Written 03:41 PST 12-14, before any figure of this task was computed. Not rewritten after.
+
+1. Between two clips that are different pictures, the comparable still-area flicker figures are
+   (a) on blocks still in both clips: the 20 % of 16x16 blocks lowest by the larger of the two clips' motion
+       (also given: the strict set, blocks that are in both clips' own stillest 20 %, with its count), and
+   (b) each clip's own stillest 20 % of blocks,
+   at an equal encode that is named. A figure on one clip's still blocks alone (the reference's, or ours) is not a
+   ratio to post: blocks still in one picture can hold motion in the other.
+2. Proof the table must carry: the same pair read with the pick turned round (blocks stillest in the other clip).
+   If the ratio flips side with the pick, the pick makes the figure, not the clip.
+3. Equal encode: all clips of a row come from frames with no codec loss (the authors' PNG frames, our device job's
+   raw yuv420p frames) through one encoder call. Three encodes: no codec loss (x264 qp 0), ours (x264 ultrafast
+   crf 20, the export of YuvVideoExport) and crf 23 (x264 defaults, the authors' export and Console's clips).
+4. Which number stands (fixed here): the ratio to the authors' fp32 on (a) and on (b), read first with no codec loss
+   (the encoder is out of it: what the models made) and second at crf 23 (what a viewer of the exports sees, and the
+   encode of Console's clip). If (a) and (b) differ, both are given, as a range. The reference-block ratio stands at
+   no encode. A ratio is called "the same" inside 0.90-1.10, the spread the authors' own bf16 control shows against
+   their fp32 is given beside it as the yardstick.
+5. Console LightX2V: its clip is other content and only crf 23 exists, so only (b) at crf 23 is set beside it,
+   with "at or under Console: yes / no".
+Measure: clipcmp1792.py's (ffmpeg rgb24, luma BT.709 on 8-bit RGB, mean |frame n+1 - frame n| over frames 24-106,
+16x16 blocks, the outer ring of blocks left out). Grey levels of 255.
