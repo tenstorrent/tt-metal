@@ -728,19 +728,11 @@ FORCE_INLINE void plan_instance(const InstanceArgs& args, uint32_t region_base) 
     // straight to the plan, n_local to instance 0
     uint32_t returns_by_port[8] = {0, 0, 0, 0, 0, 0, 0, 0};  // (n_ret)
     {
-        uint8_t return_port[num_chips * links];  // n_ret's port: the first hop toward a source, its link
-        for (uint32_t source = 0; source < num_chips; ++source) {
-            for (uint32_t link = 0; link < links; ++link) {
-                return_port[source * links + link] =
-                    source == args.my_chip ? 0
-                                           : static_cast<uint8_t>(args.link_port(args.first_hop(source) * 2 + link));
-            }
-        }
         uint32_t* want_rows = reinterpret_cast<uint32_t*>(region_base + layout.want_offset);
         const auto plan_accessor =
             TensorAccessor(routing_accessors::plan, args.plan_address, moe_block_plan_words::kPlanBytes);
         for (uint32_t i = 0, accumulator = instance; accumulator < accumulators; ++i, accumulator += instances) {
-            uint32_t want[num_chips], local_entries = 0;
+            uint32_t want[num_chips];
             for (uint32_t source = 0; source < num_chips; ++source) {
                 want[source] = 0;
             }
@@ -753,20 +745,17 @@ FORCE_INLINE void plan_instance(const InstanceArgs& args, uint32_t region_base) 
                     const uint32_t expert_pair = row[pair];
                     const uint32_t first_source = (expert_pair & 0xFFFF) / experts_per_chip,
                                    second_source = (expert_pair >> 16) / experts_per_chip;
-                    if (first_source == args.my_chip) {
-                        ++local_entries;
-                    } else {
-                        ++want[first_source];
-                        ++returns_by_port
-                            [return_port[first_source * links + (accumulator + first_source + args.my_chip) % links]];
-                    }
-                    if (second_source == args.my_chip) {
-                        ++local_entries;
-                    } else {
-                        ++want[second_source];
-                        ++returns_by_port
-                            [return_port[second_source * links + (accumulator + second_source + args.my_chip) % links]];
-                    }
+                    ++want[first_source];
+                    ++want[second_source];
+                }
+            }
+            // All returns from one source to this accumulator take the same link.
+            const uint32_t local_entries = want[args.my_chip];
+            want[args.my_chip] = 0;
+            for (uint32_t source = 0; source < num_chips; ++source) {
+                if (want[source]) {
+                    const uint32_t link = (accumulator + source + args.my_chip) % links;
+                    returns_by_port[args.link_port(args.first_hop(source) * 2 + link)] += want[source];
                 }
             }
             for (uint32_t source = 0; source < moe_block_plan_words::kMaxChips; ++source) {

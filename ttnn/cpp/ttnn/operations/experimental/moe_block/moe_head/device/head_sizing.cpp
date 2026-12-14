@@ -1061,9 +1061,7 @@ SharedExpertSizing::SharedExpertSizing(const SharedExpertArgs& sizing_args) :
         gate_up_pass_widths.push_back(split_units_padded(2 * pair_count, gate_up_passes, 2));
         gate_up_pass_latent.push_back(std::vector<uint32_t>(gate_up_passes, 0));
     }
-    // (several row chunks: a column's pairs and latent tiles share passes - fewer passes, so fewer x / W rounds a chunk
-    // (a round costs at least its hand-off latency, however narrow the pass); one chunk keeps latent-only passes -
-    // there the routing chain is the tail and an earlier latent all-to-all only adds link contention to it)
+    // Fill unused gate/up slots with latent tiles to save X and weight rounds, even for a single chunk.
     latent_tiles = sizing_args.latent.value_or(0);
     if (sizing_args.latent) {
         latent_column_tiles = column_split(*sizing_args.latent, engine_columns, 1);
@@ -1076,7 +1074,7 @@ SharedExpertSizing::SharedExpertSizing(const SharedExpertArgs& sizing_args) :
             std::vector<std::vector<uint32_t>> widths, latent;
         };
         auto mixed = [&]() -> std::optional<MixedPasses> {
-            if (row_chunks == 1 || *sizing_args.latent < engine_columns) {
+            if (*sizing_args.latent < engine_columns) {
                 return std::nullopt;
             }
             MixedPasses out;

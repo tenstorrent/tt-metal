@@ -339,6 +339,13 @@ void process_row_block(uint32_t block, const FabricPortSenderArgs& args) {
         uint32_t reduce_scatter_chunks = 0;  // (reduce-scatter chunks sent)
         for (uint32_t chunk = 0; chunk < x_gather_num_live_chunks; ++chunk) {
             for (uint32_t entry = 0; entry < args.num_entries; ++entry) {
+                if constexpr (!router_logits_first) {
+                    // The local shard has gone out. Send ready logits before the
+                    // final relay so the router can score during the gather.
+                    if (entry != 0 && entry + 1 == args.num_entries) {
+                        poll_interleaved_sends();
+                    }
+                }
                 const uint32_t packets_per_chunk = args.entries.packets_per_chunk(entry);
                 uint32_t packets_sent = 0;
                 const auto real_row_tiles = x_gather_mask(chunk);  // (the chunk's real row tiles)

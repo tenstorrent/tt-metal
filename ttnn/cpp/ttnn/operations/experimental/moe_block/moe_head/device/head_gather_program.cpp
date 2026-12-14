@@ -6,6 +6,8 @@
 // exchange's Y senders: ChipProgram::gather, ChipProgram::y_kernels and their arg blocks.
 #include "head_chip_program.hpp"
 
+#include <algorithm>
+
 namespace ttnn::operations::experimental::moe_block::moe_head {
 
 namespace port_words = moe_head_port_words;  // (the port / router words' fields, shared with the kernels)
@@ -17,7 +19,16 @@ Args ChipProgram::reduce_scatter_block(XDirection direction, uint32_t link) cons
     const auto downstream = reduce_scatter.down(position, scatter_direction);
     const auto units = downstream ? reduce_scatter.port_units(position, scatter_direction)
                                   : std::vector<ReduceScatterPlan::PortUnit>{};
-    const auto cores = units.empty() ? std::vector<std::pair<uint32_t, uint32_t>>{} : reduce_scatter.port_cores(link);
+    auto cores = units.empty() ? std::vector<std::pair<uint32_t, uint32_t>>{} : reduce_scatter.port_cores(link);
+    // On the balanced ring the far half goes first. The other half can start
+    // the next reduction without waiting for a relay. Order both port RISCs
+    // identically, preserving each producer's packet order and credit chain.
+    if (reduce_scatter.kind == ReduceScatterKind::RingBalanced && units.size() > 1) {
+        std::stable_partition(cores.begin(), cores.end(), [&](const auto& core) {
+            const auto half = reduce_scatter.half(reduce_scatter.core_index(core.first, core.second));
+            return !(units.front().mask & (1u << half));
+        });
+    }
     namespace words = moe_head_reduce_scatter_words;  // (the unit / core words' fields, shared with the kernels)
     Args out = {u32(units.size())};
     for (const auto& unit : units) {

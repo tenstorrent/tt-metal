@@ -35,7 +35,14 @@ struct ReduceScatterUnit {
         return half ? moe_head_reduce_scatter_words::kUnitSlot1.get(slots_word)
                     : moe_head_reduce_scatter_words::kUnitSlot0.get(slots_word);
     }
+
+    // The final chunk streams each pass as soon as it is ready. Earlier chunks go out after the
+    // next X gather. Wait for all their handoffs and send each core's contiguous tiles together.
+    uint32_t send_passes(uint32_t chunk) const {
+        return in_pieces() && chunk + 1 == x_gather_num_live_chunks ? reduce_scatter_passes : 1;
+    }
 };
+
 // A matmul core of my link
 struct ReduceScatterCore {
     uint32_t word;    // NoC x | y << 8 | half << 16 | matmul core index << 20 | its pass columns << 27
@@ -152,8 +159,8 @@ FORCE_INLINE void reduce_scatter_gather(
     for (uint32_t unit_index = 0; unit_index < args.num_units; ++unit_index) {
         const ReduceScatterUnit unit = args.unit(unit_index);
         const uint32_t block = unit.block();
-        // (pieces: the cores hand it pass by pass - walk pass-major over my cores; else core by core whole)
-        const uint32_t passes = unit.in_pieces() ? reduce_scatter_passes : 1;
+        const uint32_t passes = unit.send_passes(chunk);
+        const uint32_t signals = unit.in_pieces() && passes == 1 ? reduce_scatter_passes : 1;
         for (uint32_t pass = 0; pass < passes; ++pass) {
             for (uint32_t core_index = 0; core_index < args.num_cores; ++core_index) {
                 const ReduceScatterCore core = args.core(core_index);
@@ -172,7 +179,8 @@ FORCE_INLINE void reduce_scatter_gather(
                 }
                 volatile tt_l1_ptr uint32_t* mailbox = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(
                     args.mailbox_address + x_gather_handoff_bytes * core.index());
-                const uint32_t target = ++handoffs_seen[core_index];
+                handoffs_seen[core_index] += signals;
+                const uint32_t target = handoffs_seen[core_index];
                 invalidate_l1_cache();
                 if (*mailbox < target && batch_packets > 0) {
                     flush();  // (never hold reads while blocked on a producer)
@@ -264,8 +272,7 @@ FORCE_INLINE void reduce_scatter_send(
     for (uint32_t unit_index = 0; unit_index < args.num_units; ++unit_index) {
         const ReduceScatterUnit unit = args.unit(unit_index);
         const uint32_t block = unit.block();
-        const uint32_t passes =
-            unit.in_pieces() ? reduce_scatter_passes : 1;  // (pieces: the stager's walk - pass-major over my cores)
+        const uint32_t passes = unit.send_passes(chunk);
         for (uint32_t pass = 0; pass < passes; ++pass) {
             for (uint32_t core_index = 0; core_index < args.num_cores; ++core_index) {
                 const ReduceScatterCore core = args.core(core_index);
