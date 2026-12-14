@@ -57,3 +57,12 @@ Next steps:
 - Update at 12:01 PST (order o939, for task 1908): does not touch this task, no further device job from here.
 - Left: readme1912.py -> momo/README.md; `ROWS momo:` note; `ttp obligation receipt o941`; box-hours check;
   tp-commit --check; delete /tmp/t1912-pipe.py and /tmp/t1912-cond.py; result.json (status done, message for chat c3897f6).
+
+## State 12:08 PST: finished
+- README.md written by tt-project/t1912/readme1912.py (asserts: sha256 of each of the 14 files equal on the box, in the
+  fetched list and recomputed here; one noise per seed across the four settings).
+- `ROWS momo:` note sent 12:06 PST; receipt on obligation o941 recorded 12:07 PST.
+- Box-hours: booked by the sender at 11:57:51 PST (249 s, job 308).
+- Clean (proof lines ok and host load under 8 at the clip's start and end): only seed 43's 4 dense and arm B.
+  Seed-42 rows: 6 dense 14.88 s, arm A 12.10 s, 4 dense 10.34 s, arm B 9.05 s; forwards 2.13-2.17 s dense, 1.52-1.53 s sparse.
+- Nothing left but the hand-off. The folder and the kit folder on the box are in the ledger (#10602, ends 2026-12-21).
