@@ -36,7 +36,7 @@ if [ ! -e $T/setup.ok ]; then
       { say "STOP: the Python environment did not build: $(tail -2 $T/venv.log | tr '\n' ' ' | cut -c1-300)"; exit 4; }
     touch $T/venv.ok; say "venv built: torch $($T/venv/bin/python -I -c 'import torch; print(torch.__version__)' 2>&1 | tail -n 1)"
   fi
-  if [ "${BUILD:-0}" = 1 ] && [ -n "${PARTLINK:-}" ]; then for c in vae audio_vae; do ln -sfn $PARTLINK/$c $M/$c; done; fi
+  if [ "${BUILD:-0}" = 1 ] && [ -n "${PARTLINK:-}" ]; then for f in $PARTLINK/vae/*.safetensors; do ln -sfn $f $M/vae/; done; fi
   [ "$(cat $SRCC 2>/dev/null)" = dc67ea77de7795a570a41f98dc97e48f66a5828b ] || { say "STOP: $SRCC does not read dc67ea77"; exit 3; }
   [ -x $VENV/bin/python ] && [ -d $SRC/hyperflow_h3_flash ] || { say "STOP: venv $VENV or source $SRC is missing"; exit 4; }
   (cd $M && nice -n 19 sha256sum -c --quiet $T/bin/SHA256SUMS.h3-parts) > $T/hash-h3.log 2>&1 \

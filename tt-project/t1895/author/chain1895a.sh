@@ -30,16 +30,20 @@ get() {
   done
   say "STOP: $2 did not arrive whole in 3 tries"; return 5
 }
+exec 8> $T/fetch.lock; flock 8   # run 7447: two chains may start together, one fetches
 if [ "${FETCH:-0}" = 1 ] && [ ! -e $T/weights.ok ]; then
   case $W in $T/w) ;; *) say "STOP: FETCH=1 but W=$W is not $T/w"; exit 3 ;; esac
   while read -r sha f; do
     [ -n "$f" ] || continue
     case $f in *hyperflow_h3_flash_int8.py) continue ;; esac   # the INT8 loader: not used, in none of our copies
+    # SEEDW: a partial copy already on the box; a file of it is taken first and must hash like a fetched one
+    [ -z "${SEEDW:-}" ] || [ -e $W/$f ] || [ ! -s $SEEDW/$f ] || { mkdir -p "$(dirname $W/$f)"; nice -n 19 cp $SEEDW/$f $W/$f; }
     get $URL/$f $W/$f $sha || { r=$?; echo $r > $T/fetch.rc; exit $r; }
     say "$f is here, sha256 ok"
   done < $T/bin/SHA256SUMS.fl2va_bf16
   touch $T/weights.ok; echo 0 > $T/fetch.rc; say "weights: fl2va_bf16 fetched and checked ($(du -sh $W/fl2va_bf16 | cut -f1))"
 fi
+flock -u 8; exec 8>&-
 [ "${1:-}" = fetch ] && exit 0
 S=${1:?fetch, or a scene}; K=${2:?seed}
 n=0  # the text state comes from the project host (prep1895a.sh sends it when it is made)

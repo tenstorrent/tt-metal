@@ -26,7 +26,9 @@ base)
   if grep -q '^BUILD=1' $X/box-$A.env; then
     rsync -a --exclude .git --exclude __pycache__ $S46/src-flash $ST.new/; cp $S46/src-flash.commit $ST.new/
     mkdir -p $ST.new/parts/minimax-h3
-    for c in audio_scheduler processor scheduler tokenizer model_index.json; do cp -r $H3/$c $ST.new/parts/minimax-h3/; done
+    for c in audio_scheduler audio_vae processor scheduler tokenizer model_index.json; do cp -r $H3/$c $ST.new/parts/minimax-h3/; done
+    mkdir -p $ST.new/parts/minimax-h3/vae   # its three shards are on the box already (PARTLINK), hash-checked by the job
+    cp $H3/vae/config.json $H3/vae/diffusion_pytorch_model.safetensors.index.json $ST.new/parts/minimax-h3/vae/
   fi
   cp $B/SHA256SUMS.h3-parts $B/SHA256SUMS.fl2va_bf16 $ST.new/bin/
   cp /home/smarton/fasth3/data/t1446/stage-bean/yyz2-c28u02/fasth3-ref1446/bin/modular_model_index.json $ST.new/bin/

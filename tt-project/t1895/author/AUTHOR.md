@@ -1,4 +1,7 @@
-# Task 1895: the authors' fp32 CPU reference renders (run 7405, helper)
+# Task 1895: the authors' fp32 CPU reference renders (run 7405, helper; run 7447, helper)
+
+**State of all six cases and how they were started: section 8 (run 7447).** Sections 5 to 7 are the plan of run
+7405 and are kept as its record; where they differ, section 8 holds.
 
 Written 2026-12-14, times UTC. One reference clip per cohort case: the authors' HyperFlow Flash code (source
 dc67ea77), float32 on host CPUs, dense attention, fl2va_bf16 weights, 243 frames at 1344x768, 6 forwards, first +
@@ -19,6 +22,9 @@ rerun of the same launch line goes on after the last saved one.
 | `chain1895a.sh fetch` or `SCENE SEED` | box | weights fetch (d26u08 only), waits up to 3 h for the staged text state, then the job |
 | `job1895a.sh SCENE SEED` | box | hash checks (once, `setup.ok`), CPU, load and memory checks, the render line |
 | `box-<host>.env` | box, as `$T/box.env` | the box's venv, source, parts and weights paths, load limit |
+| `text1895a.sh noise SEED` or `text SCENE` | box (yyz2-d30u08) | start noise with our tree's noise call; text state with the text encoder on the box (run 7447) |
+| `stage1895a.sh pull HOST NAME` | project host | what a box made (`made/noise-s46`, `made/text-ex2`, `made/text-ex5`) into `$D`, checked against the box's sha256 |
+| `relay1895a.sh FROM "SCENE[:TO] ..."` | project host | waits for the text states on box FROM, pulls them, sends one to box TO |
 
 Checks in `job1895a.sh` before a render starts: staged files against MANIFEST.sha256, source commit file reads
 dc67ea77, MiniMax-H3 parts and fl2va_bf16 against our lists (`tt-project/t1446/bean/SHA256SUMS.*`, int8 line left
@@ -152,3 +158,94 @@ From the project root, in this order:
 Expected time (from earlier renders, not measured here): task 1792's 107-frame first + last render took about 33 min
 per forward on yyz2-c21u08 with these CPUs; task 1841's 243-frame render takes about 4.9 h per forward on
 yyz2-d26u08 beside another render. 243 frames have 2.25 times the rows of 107.
+
+## 8. Run 7447 (helper, 2026-12-14, times PST = UTC-8): all six cases on four boxes
+
+Order (owner): renders off the project host, six clips in parallel on other boxes, venv and weights under
+/mnt/raid/smarton, no credentials. Nothing of this rig runs on the project host any more (read 10:11: no
+`ref1*.py`, `prep1895a` or noise process of ours; run 7405's prep job ended 143 when it was stopped at 08:47).
+
+| Case | Box | Detached name | Render pid | CPUs | Threads | Started |
+| --- | --- | --- | --- | --- | --- | --- |
+| ex4 s45 | yyz2-c21u08 | ref-ex4-s45 (run 7405) | 3430289 | 8-31 | 24 | 08:47 |
+| ex4 s46 | yyz2-d35u02 | ref-ex4-s46 | 304346 | 8-31 | 24 | 10:06 |
+| ex2 s45 | yyz2-d30u08 | ref-ex2-s45 | 2353541 | 4-17 | 14 | 10:10 |
+| ex2 s46 | yyz2-d30u08 | ref-ex2-s46 | 2355798 | 18-31 | 14 | 10:10 |
+| ex5 s45 | yyz2-c31u02 | ref-ex5-s45b | C31A | 4-17 | 14 | C31T |
+| ex5 s46 | yyz2-c31u02 | ref-ex5-s46b | C31B | 18-31 | 14 | C31T |
+
+All at nice 19, folder `/mnt/raid/smarton/fasth3-t1895` on each box, render pid in `$T/ref-<scene>-s<seed>/pid`.
+Launch lines (from the project root, `T=/mnt/raid/smarton/fasth3-t1895`):
+
+- `tt-project/harness/bin/ttp detach --remote yyz2-d35u02 --dir $T/detach ref-ex4-s46 -- env CPUS=8-31 THREADS=24 bash $T/bin/chain1895a.sh ex4 46`
+- `tt-project/harness/bin/ttp detach --remote yyz2-d30u08 --dir $T/detach ref-ex2-s45 -- env CPUS=4-17 THREADS=14 WAIT_MIN=90 bash $T/bin/chain1895a.sh ex2 45`
+- `tt-project/harness/bin/ttp detach --remote yyz2-d30u08 --dir $T/detach ref-ex2-s46 -- env CPUS=18-31 THREADS=14 WAIT_MIN=90 bash $T/bin/chain1895a.sh ex2 46`
+- `tt-project/harness/bin/ttp detach --remote yyz2-c31u02 --dir $T/detach ref-ex5-s45b -- env CPUS=4-17 THREADS=14 WAIT_MIN=30 bash $T/bin/chain1895a.sh ex5 45`
+- `tt-project/harness/bin/ttp detach --remote yyz2-c31u02 --dir $T/detach ref-ex5-s46b -- env CPUS=18-31 THREADS=14 WAIT_MIN=30 bash $T/bin/chain1895a.sh ex5 46`
+
+A stopped or failed render goes on after its last saved forward with the same line under a new detached name
+(`ttp detach` refuses a name that already ran in that folder; the render folder does not depend on the name).
+Ended check per render: `tt-project/harness/bin/ttp detach --check --host <box> --mirror
+/home/smarton/fasth3/tt-metal/tt-project/state/runs/7447 /mnt/raid/smarton/fasth3-t1895/detach/<detached name>`
+(ex4 s45: section 4's line with runs/7405). Status of a box: `bash tt-project/t1895/author/stage1895a.sh status <box>`.
+
+### Why these CPU sets
+
+The boxes have 32 cores with two threads each (CPU n and n+32 share a core; root's storage daemon holds CPUs 1
+and 2). Two renders of 24 threads on one box would share cores through the sibling threads: on yyz2-d26u08 that
+layout ran at 4.9 h a forward against 2.2 h for one render alone on 24 cores. So a box with two renders gives each
+14 whole cores (4-17 and 18-31, 14 threads, siblings left idle) and a box with one render keeps 8-31 with 24.
+- yyz2-c21u08: no second render. Its load of 40 to 45 at 09:55 is ex4 s45 (about 20) plus check runs of the
+  tt-project harness and Quad's suite (pytest and reliability.sh at nice 19, spread over all CPUs); the only free
+  CPUs for a second render are the sibling threads of ex4 s45's cores.
+- yyz2-d26u08: no render (unchanged from section 5: two renders of other tasks hold 40 threads).
+- yyz2-d35u02 (sulphur times jobs there): one render only (`ONE=1`, load limit 20 in its env). Sulphur was told
+  before the start (note e90fe51cf0f3ca89, 10:00): name, CPUs 8-31, nice 19, folder, and that we pause it on their
+  word. Pause: `touch /mnt/raid/smarton/fasth3-t1895/stop` (it leaves at the end of the running forward, up to
+  about 2.3 h; to free the box sooner stop render pid 304346, our own process, and relaunch later).
+- yyz2-d30u08: the box's timing jobs stop and continue both renders by themselves: `broker-box/quiet.sh` takes any
+  process of our account whose working folder lies under `/mnt/raid/smarton/fasth3-*` (ours: `$T/run`).
+- yyz2-c31u02: started after `ttp lock --probe yyz2-c31u02` read free (10:02, 10:06, 10:11). It may go to repair by
+  12-15: the saved forwards are `$T/ref-ex5-s4?/forward0N.pt`; copy them and `text-state.*` off the box first, then
+  the same launch line on another staged box goes on from them.
+
+### What was made where
+
+- Seed 46 noise: on yyz2-d30u08 (10:01, `ttp lock --cpu yyz2-d30u08 -- ssh ... text1895a.sh noise 46`, task 1841's
+  venv there, torch 2.14.0+cpu as on the project host), from the staged tree files at bd5ff4ccf50e with
+  `noise1446.py`. Check first: seed 45 made the same way on that box gave every tensor hash of section 3
+  (rows-video c7dde3354b3c..., rows-audio 63a343c5686e...). Pulled to `$D/noise-s46` (equal to the box).
+
+| Seed 46 | sha256 |
+| --- | --- |
+| rows-video | b37fc92522a06d384bc64259fdf1a05ce90e687b8e4686510566f6b28dfd63c1 |
+| rows-audio | 691cca40dc54fb099c0a3f5bb6ff53242c9862a370f192a1c915133827985ad8 |
+| rows-condition | 458df31a35beaa90f915e1060f67112e424320e25094f579c5c86e84589930ea |
+| video.pt | d56866360d9cf50d022121244fa86828dd6bcdaf1ee003aa661ba4157c457710 |
+| condition.pt / condition2.pt | 47f4bb7134527fac... / d34264a7bb5f5e7a... |
+
+- Text states of ex2 and ex5: on yyz2-d30u08 (detached `text-ex2` on CPUs 4-17 and `text-ex5` on 18-31, 14 threads,
+  nice 19, 10:02 to 10:10; 205 s each after the hash checks). Weights read in place and checked first: parts and
+  fl2va_bf16 against our lists, text encoder, tokenizer and processor against the project host's
+  `/home/smarton/models/minimax-h3/SHA256SUMS` (36 files, staged as `bin/SHA256SUMS.h3-text`). ex2: sha256
+  9e7b1c56ad3186614bab173b9c4807d56101ed3cea71a2151b6905b821a42268. ex5: sha256
+  df0f2cc1e49fb11589eeffe421fcac275dd36f960b616eae5b4af60e3d381139. Copies: `$D/text-ex2`, `$D/text-ex5` (pulled by
+  `relay1895a`, equal to the box); the stopped run's `text-ex2` folder is kept as `$D/text-ex2.before-pull-*`.
+- ex5 inputs: `$D/in/ex5-*` from the frozen files (`TEXT=0 SEEDS= prep1895a.sh`, no model code): prompt
+  efd49cd849ec1890... (equal to the cases file's sha256), ex5-first e66e4a0f0d3f1e08..., ex5-last 69e94d25f205b25c....
+
+### Per box
+
+- yyz2-d30u08 (ledger #10536): venv and source of task 1841 (`/mnt/raid/smarton/fasth3-t1841`), weights of the
+  device lane (`/mnt/raid/smarton/fasth3-d30u08/models`), all read only in place; set-up passed 10:03.
+- yyz2-d35u02 (ledger #10537): venv and source of task 1792 (`/mnt/raid/smarton/fasth3-t1792`), weights of the
+  device lane (`/mnt/raid/smarton/fasth3-d35u02/models`), read only in place.
+- yyz2-c31u02 (ledger #10538): task 1792's lane copy there is partial (3 vae shards and 2 of 6 fl2va_bf16 shards,
+  all hash to our lists). So: venv built in `$T/venv` with uv (public PyPI and PyTorch CPU index, no token, torch
+  2.14.0+cpu), authors' source and the small parts staged from the project host (`$T/src-flash`, `$T/parts`; the
+  605 MB audio_vae too), the vae shards linked from the lane copy, fl2va_bf16 fetched into `$T/w` from the public
+  URL of section 5 (detached `wfetch`; the two shards on the box copied first), each file checked against our list.
+  A first pair of chains (`ref-ex5-s45`, `ref-ex5-s46`, 10:06) was ended by me at 10:09 before any render (they
+  would have failed on the partial weights); the `b` names are the running ones.
+- The boxes yyz2-d30u08 and yyz2-d35u02 carry the rig files of commit 74fea74d0fe7; yyz2-c31u02 the later ones
+  (fetch lock, vae links). yyz2-c21u08 and yyz2-d26u08 were not restaged.
