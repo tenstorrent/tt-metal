@@ -25,16 +25,17 @@ constexpr bool any_option = perf_recorder || dynamic_stats;
 constexpr bool counts_sent = any_option && any_sender_channel_serviced;
 constexpr bool counts_received = dynamic_stats && any_receiver_channel_serviced;
 
-// The running counts of this ERISC, and where the current round started. The sender's totals are folded in once per
-// round: its packets from its channels' sent counts (round_end's tx_packets), its words from this round's counts.
+// The running counts of this ERISC, and where the current round started. The totals are folded in once per round: the
+// sender's packets from its channels' sent counts (round_end's tx_packets), the rest from this round's counts.
 struct Counters {
     uint64_t tx_packets;
     uint64_t tx_words;            // 4 B words (dynamic bandwidth)
-    uint64_t tx_eth_words;        // 16 B words, truncated per packet (perf recorder)
-    uint32_t round_tx_words;      // this round's (a round sends fewer than 2^32 words)
-    uint32_t round_tx_eth_words;  // this round's
+    uint32_t round_tx_words;      // this round's (a round moves fewer than 2^32 words)
+    uint32_t round_tx_eth_words;  // this round's 16 B words, truncated per packet (perf recorder)
     uint64_t rx_packets;
     uint64_t rx_words;
+    uint32_t round_rx_packets;  // this round's
+    uint32_t round_rx_words;    // this round's
     uint64_t tx_elapsed_cycles;
     uint64_t tx_active_cycles;
     uint64_t rx_elapsed_cycles;
@@ -43,7 +44,6 @@ struct Counters {
     uint64_t rx_heartbeat;
     uint64_t round_wall_clock;  // the round's start: the perf recorder's clock
     uint64_t round_timestamp;   // and the dynamic bandwidth's
-    uint64_t round_rx_packets;
 };
 inline Counters counters;  // used only with an option on; zeroed in init()
 
@@ -93,9 +93,9 @@ FORCE_INLINE void note_sent(uint32_t bytes) {
 // A packet taken off the link (forwarded, delivered or both), `bytes` with its header.
 FORCE_INLINE void note_received(uint32_t bytes) {
     if constexpr (counts_received) {
-        counters.rx_packets++;
+        counters.round_rx_packets++;
         if constexpr (FABRIC_TELEMETRY_BANDWIDTH) {
-            counters.rx_words += words_of(bytes);
+            counters.round_rx_words += words_of(bytes);
         }
     }
 }
@@ -109,9 +109,14 @@ __attribute__((noinline)) void round_start_impl() {
         counters.round_wall_clock = eth_read_wall_clock();
     }
     counters.round_timestamp = get_timestamp();
-    counters.round_tx_words = 0;
-    counters.round_tx_eth_words = 0;
-    counters.round_rx_packets = counters.rx_packets;
+    if constexpr (SENDER) {
+        counters.round_tx_words = 0;
+        counters.round_tx_eth_words = 0;
+    }
+    if constexpr (counts_received) {
+        counters.round_rx_packets = 0;
+        counters.round_rx_words = 0;
+    }
 }
 
 // Before a round's passes, for a loop that runs the sender side (SENDER) or only the receiver side.
@@ -141,9 +146,12 @@ __attribute__((noinline)) void round_end_impl(
     if constexpr (SENDER) {
         c.tx_packets += tx_packets;
         c.tx_words += c.round_tx_words;
-        c.tx_eth_words += c.round_tx_eth_words;
     }
-    const bool rx_progress = c.rx_packets != c.round_rx_packets;
+    const bool rx_progress = c.round_rx_packets != 0;
+    if constexpr (RECEIVER) {
+        c.rx_packets += c.round_rx_packets;
+        c.rx_words += c.round_rx_words;
+    }
     if constexpr (SENDER && perf_recorder) {
         const uint64_t now = eth_read_wall_clock();
         if (tx_progress || any_held()) {

@@ -7,10 +7,10 @@
 #include <initializer_list>
 #include <utility>
 
-#include <tt-metalium/constants.hpp>
-#include <tt-metalium/host_api.hpp>
-#include <tt-metalium/tensor_accessor_args.hpp>
-#include <tt-metalium/work_split.hpp>
+#include <tt-metalium/data_formats/tile_constants.hpp>
+#include <tt-metalium/workload/legacy/host_api.hpp>
+#include <tt-metalium/workload/legacy/tensor_accessor_args.hpp>
+#include <tt-metalium/utils/work_split.hpp>
 
 #include "kernels/csa_compressor_runtime_args.hpp"
 
@@ -187,13 +187,13 @@ KernelDescriptor state_kernel_descriptor(
     const uint32_t head_dim = factory_head_dim_of(args.kv);
     std::vector<uint32_t> compile_args = {
         2 * head_dim / tt::constants::TILE_WIDTH, head_dim / tt::constants::TILE_WIDTH};
-    TensorAccessorArgs(args.kv.buffer()).append_to(compile_args);
-    TensorAccessorArgs(args.gate.buffer()).append_to(compile_args);
-    TensorAccessorArgs(args.position_bias.buffer()).append_to(compile_args);
-    TensorAccessorArgs(args.base_kv_state.buffer()).append_to(compile_args);
-    TensorAccessorArgs(args.base_score_state.buffer()).append_to(compile_args);
-    TensorAccessorArgs(outputs[0].buffer()).append_to(compile_args);
-    TensorAccessorArgs(outputs[1].buffer()).append_to(compile_args);
+    TensorAccessorArgs(args.kv.mesh_tensor()).append_to(compile_args);
+    TensorAccessorArgs(args.gate.mesh_tensor()).append_to(compile_args);
+    TensorAccessorArgs(args.position_bias.mesh_tensor()).append_to(compile_args);
+    TensorAccessorArgs(args.base_kv_state.mesh_tensor()).append_to(compile_args);
+    TensorAccessorArgs(args.base_score_state.mesh_tensor()).append_to(compile_args);
+    TensorAccessorArgs(outputs[0].mesh_tensor()).append_to(compile_args);
+    TensorAccessorArgs(outputs[1].mesh_tensor()).append_to(compile_args);
 
     KernelDescriptor descriptor;
     descriptor.kernel_source = kStateKernel;
@@ -356,11 +356,11 @@ ProgramDescriptor CsaCompressionProgramFactory::create_descriptor(
 
     std::vector<uint32_t> reader_compile_args = {
         kCandidateKvCb, kCandidateScoreCb, kScratchCb, input_width_tiles, state_width_tiles, kCaBiasCb, kCbBiasCb};
-    TensorAccessorArgs(args.kv.buffer()).append_to(reader_compile_args);
-    TensorAccessorArgs(args.gate.buffer()).append_to(reader_compile_args);
-    TensorAccessorArgs(args.position_bias.buffer()).append_to(reader_compile_args);
-    TensorAccessorArgs(args.predecessor_kv_state.buffer()).append_to(reader_compile_args);
-    TensorAccessorArgs(args.predecessor_score_state.buffer()).append_to(reader_compile_args);
+    TensorAccessorArgs(args.kv.mesh_tensor()).append_to(reader_compile_args);
+    TensorAccessorArgs(args.gate.mesh_tensor()).append_to(reader_compile_args);
+    TensorAccessorArgs(args.position_bias.mesh_tensor()).append_to(reader_compile_args);
+    TensorAccessorArgs(args.predecessor_kv_state.mesh_tensor()).append_to(reader_compile_args);
+    TensorAccessorArgs(args.predecessor_score_state.mesh_tensor()).append_to(reader_compile_args);
 
     KernelDescriptor reader;
     reader.kernel_source = kReaderKernel;
@@ -375,10 +375,14 @@ ProgramDescriptor CsaCompressionProgramFactory::create_descriptor(
     compute.source_type = KernelDescriptor::SourceType::FILE_PATH;
     compute.core_ranges = compression_cores;
     compute.compile_time_args = {kCandidateKvCb, kCandidateScoreCb, kPooledCb, kCaBiasCb, kCbBiasCb};
-    compute.config = ComputeConfigDescriptor{.math_fidelity = tt::tt_metal::MathFidelity::HiFi4, .fp32_dest_acc_en = true};
+    // Due to hardware bug (#38306), HiFi4 + fp32_dest_acc_en can sometime produce incorrect results on Wormhole.
+    // Use HiFi3 with fp32_dest_acc_en on Wormhole (less likely to give bad results).
+    const auto math_fidelity = args.kv.device()->arch() == tt::ARCH::WORMHOLE_B0 ? tt::tt_metal::MathFidelity::HiFi3
+                                                                                 : tt::tt_metal::MathFidelity::HiFi4;
+    compute.config = ComputeConfigDescriptor{.math_fidelity = math_fidelity, .fp32_dest_acc_en = true};
 
     std::vector<uint32_t> writer_compile_args = {kPooledCb};
-    TensorAccessorArgs(outputs[0].buffer()).append_to(writer_compile_args);
+    TensorAccessorArgs(outputs[0].mesh_tensor()).append_to(writer_compile_args);
     KernelDescriptor writer;
     writer.kernel_source = kWriterKernel;
     writer.source_type = KernelDescriptor::SourceType::FILE_PATH;

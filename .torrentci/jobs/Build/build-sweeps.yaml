@@ -1,0 +1,269 @@
+---
+# Full builds (--build-all, no profiler) across OS, compiler and stdlib
+# combinations, so a toolchain-specific break fails the gate. Nothing is
+# published. Only the 24.04 clang-20 leg runs CPack; the others prove
+# `cmake --install` works into a temporary prefix.
+# The configure fetches the SFPI itself (no --use-system-sfpi) so the SFPI hash
+# check and the tt-metalium-jit package are exercised.
+jobs:
+  - id: build-sweep-2204-clang20-libstdcpp-debug
+    name: Build sweep (Ubuntu 22.04, clang-20 libstdc++, Debug)
+    description: Configure, compile and install tt-metal (--build-all) on Ubuntu 22.04, clang-20 libstdc++, Debug
+    # 90 min for the compile, the rest for configure and install.
+    timeout: 1h40m
+    compiler-cache: ccache
+    runs-on:
+      kubernetes:
+        os: linux
+        arch: amd64
+        image:
+          from-job: ci-build-image-2204
+          image: ci-build
+        resources:
+          requests:
+            cpu: '16'
+            memory: 24Gi
+            ephemeral-storage: 100Gi
+          limits:
+            memory: 32Gi
+            ephemeral-storage: 150Gi
+    env:
+      CMAKE_BUILD_PARALLEL_LEVEL: '16'
+      # Hash the compiler, not its mtime, so hits survive image rebuilds.
+      CCACHE_COMPILERCHECK: content
+      # Strips the workspace prefix from paths so cache keys do not depend on
+      # the checkout location.
+      CCACHE_BASEDIR: /workspace
+      CPM_SOURCE_CACHE: /workspace/.cpmcache
+      # Cached dependency sources have no .git; stop git there from walking up
+      # into tt-metal's repo and reporting its state.
+      GIT_CEILING_DIRECTORIES: /workspace/.cpmcache
+    steps:
+      - id: configure
+        kind: shell
+        shell:
+          run:
+            - >-
+              ./build_metal.sh --build-dir build --build-type Debug
+              --toolchain-path cmake/x86_64-linux-clang-20-libstdcpp-toolchain.cmake
+              --build-all --enable-ccache --configure-only
+              --disable-profiler
+      - id: compile
+        kind: shell
+        shell:
+          run:
+            - cmake --build build --target install
+      - id: install-check
+        kind: shell
+        shell:
+          run:
+            - install_dir="$(mktemp -d)" && cmake --install build --prefix "$install_dir" && rm -rf "$install_dir"
+  - id: build-sweep-2204-clang20-libcpp-release
+    name: Build sweep (Ubuntu 22.04, clang-20 libc++, Release)
+    description: Configure, compile and install tt-metal (--build-all) on Ubuntu 22.04, clang-20 libc++, Release
+    # 90 min for the compile, the rest for configure and install.
+    timeout: 1h40m
+    compiler-cache: ccache
+    runs-on:
+      kubernetes:
+        os: linux
+        arch: amd64
+        image:
+          from-job: ci-build-image-2204
+          image: ci-build
+        resources:
+          requests:
+            cpu: '16'
+            memory: 24Gi
+            ephemeral-storage: 100Gi
+          limits:
+            memory: 32Gi
+            ephemeral-storage: 150Gi
+    env:
+      CMAKE_BUILD_PARALLEL_LEVEL: '16'
+      # Hash the compiler, not its mtime, so hits survive image rebuilds.
+      CCACHE_COMPILERCHECK: content
+      # Strips the workspace prefix from paths so cache keys do not depend on
+      # the checkout location.
+      CCACHE_BASEDIR: /workspace
+      CPM_SOURCE_CACHE: /workspace/.cpmcache
+      # Cached dependency sources have no .git; stop git there from walking up
+      # into tt-metal's repo and reporting its state.
+      GIT_CEILING_DIRECTORIES: /workspace/.cpmcache
+    steps:
+      - id: configure
+        kind: shell
+        shell:
+          run:
+            - >-
+              ./build_metal.sh --build-dir build --build-type Release
+              --toolchain-path cmake/x86_64-linux-clang-20-libcpp-toolchain.cmake
+              --build-all --enable-ccache --configure-only
+              --disable-profiler
+      - id: compile
+        kind: shell
+        shell:
+          run:
+            - cmake --build build --target install
+      - id: install-check
+        kind: shell
+        shell:
+          run:
+            - install_dir="$(mktemp -d)" && cmake --install build --prefix "$install_dir" && rm -rf "$install_dir"
+  - id: build-sweep-2204-gcc12-release
+    name: Build sweep (Ubuntu 22.04, gcc-12, Release)
+    description: Configure, compile and install tt-metal (--build-all) on Ubuntu 22.04, gcc-12, Release
+    # 90 min for the compile, the rest for configure and install.
+    timeout: 1h40m
+    compiler-cache: ccache
+    runs-on:
+      kubernetes:
+        os: linux
+        arch: amd64
+        image:
+          from-job: ci-build-image-2204
+          image: ci-build
+        resources:
+          requests:
+            cpu: '16'
+            memory: 24Gi
+            ephemeral-storage: 100Gi
+          limits:
+            memory: 32Gi
+            ephemeral-storage: 150Gi
+    env:
+      CMAKE_BUILD_PARALLEL_LEVEL: '16'
+      # Hash the compiler, not its mtime, so hits survive image rebuilds.
+      CCACHE_COMPILERCHECK: content
+      # Strips the workspace prefix from paths so cache keys do not depend on
+      # the checkout location.
+      CCACHE_BASEDIR: /workspace
+      CPM_SOURCE_CACHE: /workspace/.cpmcache
+      # Cached dependency sources have no .git; stop git there from walking up
+      # into tt-metal's repo and reporting its state.
+      GIT_CEILING_DIRECTORIES: /workspace/.cpmcache
+    steps:
+      - id: configure
+        kind: shell
+        shell:
+          run:
+            - >-
+              ./build_metal.sh --build-dir build --build-type Release
+              --toolchain-path cmake/x86_64-linux-gcc-12-toolchain.cmake
+              --build-all --enable-ccache --configure-only
+              --disable-profiler
+      - id: compile
+        kind: shell
+        shell:
+          run:
+            - cmake --build build --target install
+      - id: install-check
+        kind: shell
+        shell:
+          run:
+            - install_dir="$(mktemp -d)" && cmake --install build --prefix "$install_dir" && rm -rf "$install_dir"
+  - id: build-sweep-2404-clang20-libstdcpp-release-lto
+    name: Build sweep (Ubuntu 24.04, clang-20 libstdc++, Release, LTO)
+    description: Configure, compile and install tt-metal (--build-all) on Ubuntu 24.04, clang-20 libstdc++, Release, LTO
+    # 90 min for the compile, the rest for configure and install.
+    timeout: 1h40m
+    compiler-cache: ccache
+    runs-on:
+      kubernetes:
+        os: linux
+        arch: amd64
+        image:
+          from-job: ci-build-image
+          image: ci-build
+        resources:
+          requests:
+            cpu: '16'
+            memory: 24Gi
+            ephemeral-storage: 100Gi
+          limits:
+            memory: 32Gi
+            ephemeral-storage: 150Gi
+    env:
+      CMAKE_BUILD_PARALLEL_LEVEL: '16'
+      # Hash the compiler, not its mtime, so hits survive image rebuilds.
+      CCACHE_COMPILERCHECK: content
+      # Strips the workspace prefix from paths so cache keys do not depend on
+      # the checkout location.
+      CCACHE_BASEDIR: /workspace
+      CPM_SOURCE_CACHE: /workspace/.cpmcache
+      # Cached dependency sources have no .git; stop git there from walking up
+      # into tt-metal's repo and reporting its state.
+      GIT_CEILING_DIRECTORIES: /workspace/.cpmcache
+    steps:
+      - id: configure
+        kind: shell
+        shell:
+          run:
+            - >-
+              ./build_metal.sh --build-dir build --build-type Release
+              --toolchain-path cmake/x86_64-linux-clang-20-libstdcpp-toolchain.cmake
+              --build-all --enable-ccache --configure-only
+              --disable-profiler --enable-lto
+      - id: compile
+        kind: shell
+        shell:
+          run:
+            - cmake --build build --target install
+      - id: package
+        kind: shell
+        shell:
+          run:
+            - cmake --build build --target package
+            - ls -1sh build/*.deb build/*.ddeb || true
+  - id: build-sweep-2404-gcc14-release
+    name: Build sweep (Ubuntu 24.04, gcc-14, Release)
+    description: Configure, compile and install tt-metal (--build-all) on Ubuntu 24.04, gcc-14, Release
+    # 90 min for the compile, the rest for configure and install.
+    timeout: 1h40m
+    compiler-cache: ccache
+    runs-on:
+      kubernetes:
+        os: linux
+        arch: amd64
+        image:
+          from-job: ci-build-image
+          image: ci-build
+        resources:
+          requests:
+            cpu: '16'
+            memory: 24Gi
+            ephemeral-storage: 100Gi
+          limits:
+            memory: 32Gi
+            ephemeral-storage: 150Gi
+    env:
+      CMAKE_BUILD_PARALLEL_LEVEL: '16'
+      # Hash the compiler, not its mtime, so hits survive image rebuilds.
+      CCACHE_COMPILERCHECK: content
+      # Strips the workspace prefix from paths so cache keys do not depend on
+      # the checkout location.
+      CCACHE_BASEDIR: /workspace
+      CPM_SOURCE_CACHE: /workspace/.cpmcache
+      # Cached dependency sources have no .git; stop git there from walking up
+      # into tt-metal's repo and reporting its state.
+      GIT_CEILING_DIRECTORIES: /workspace/.cpmcache
+    steps:
+      - id: configure
+        kind: shell
+        shell:
+          run:
+            - >-
+              ./build_metal.sh --build-dir build --build-type Release
+              --toolchain-path cmake/x86_64-linux-gcc-14-toolchain.cmake
+              --build-all --enable-ccache --configure-only
+              --disable-profiler
+      - id: compile
+        kind: shell
+        shell:
+          run:
+            - cmake --build build --target install
+      - id: install-check
+        kind: shell
+        shell:
+          run:
+            - install_dir="$(mktemp -d)" && cmake --install build --prefix "$install_dir" && rm -rf "$install_dir"

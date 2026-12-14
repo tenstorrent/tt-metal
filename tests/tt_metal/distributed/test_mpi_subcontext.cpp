@@ -20,9 +20,14 @@
 
 #include <gtest/gtest.h>
 #include <mpi.h>
-#include <tt-metalium/distributed_context.hpp>
+#include <tt-metalium/mesh/multihost/distributed_context.hpp>
+#include <tt-metalium/discovery/system_mesh.hpp>
+#include <tt-metalium/experimental/mesh_device_ownership.hpp>
+#include <tt-metalium/mesh/mesh_config.hpp>
+#include <tt-metalium/mesh/mesh_device.hpp>
+#include <tt-metalium/vocabulary/mesh_coord.hpp>
 #include <tt-metalium/experimental/fabric/fabric_types.hpp>
-#include <tt-metalium/tt_metal.hpp>
+#include <tt-metalium/execution/slow_dispatch.hpp>
 #include <llrt/tt_cluster.hpp>
 #include "impl/context/metal_context.hpp"
 #include <tt-logger/tt-logger.hpp>
@@ -386,6 +391,19 @@ TEST(MpiSubContext, SingleGalaxySplitContext) {
     }
 
     MPI_Barrier(MPI_COMM_WORLD);
+}
+
+// Owner ranks are not translated into a sub-context's communicator, so a split job gets a throw rather than ranks in
+// another numbering.
+TEST(MpiSubContext, OwnerRankRejectsSplitJob) {
+    if (!multihost::DistributedContext::get_current_world()->subcontext_id().has_value()) {
+        log_info(tt::LogTest, "Requires a split launch (TT_RUN_SUBCONTEXT_ID)");
+        GTEST_SKIP();
+    }
+
+    auto mesh = MeshDevice::create(MeshDeviceConfig(MetalContext::instance().get_system_mesh().shape()));
+    EXPECT_ANY_THROW(experimental::get_owner_rank(*mesh, MeshCoordinate::zero_coordinate(mesh->shape().dims())));
+    mesh->close();
 }
 
 }  // namespace tt::tt_metal::distributed

@@ -8,6 +8,8 @@
 #include <map>
 #include <optional>
 
+#include <tt-umd/types/arch.hpp>
+
 #include "ttnn/tensor/tensor.hpp"
 #include "ttnn/operations/sliding_window/sliding_window.hpp"
 #include "ttnn/tensor/types.hpp"
@@ -101,6 +103,9 @@ struct PoolCBSizes {
     // Config tensor L1 CB size (for DRAM config tensors)
     uint32_t config_tensor_l1_size{};
 
+    // DRAM alignment of the op's device, used to align the globally-allocated CB sizes
+    uint32_t dram_alignment{};
+
     // Sum of all locally-allocated (non-tensor-backed) CB sizes
     uint32_t local_cb_total() const;
     // Sum of all globally-allocated (tensor-backed) CB sizes, with alignment
@@ -109,6 +114,7 @@ struct PoolCBSizes {
     uint32_t total() const;
 };
 
+// pre_tilize_tile_rows: tile rows the TILE-output pre_tilize CB holds (the Quasar pool uses 2, see #64327).
 PoolCBSizes calculate_pool_cb_sizes(
     const FactoryParameters& params,
     bool one_scalar_per_core,
@@ -117,8 +123,10 @@ PoolCBSizes calculate_pool_cb_sizes(
     const DataType& output_dtype,
     const std::array<uint32_t, 2>& output_shard_shape,
     bool config_tensor_in_dram,
+    uint32_t dram_alignment,
     std::optional<uint32_t> reader_indices_actual_page_size = std::nullopt,
-    std::optional<uint32_t> scalar_config_actual_page_size = std::nullopt);
+    std::optional<uint32_t> scalar_config_actual_page_size = std::nullopt,
+    uint32_t pre_tilize_tile_rows = 1);
 
 // Separate L1 usage for local CBs vs globally-allocated tensor buffers.
 // Tracking these separately prevents two errors from cancelling out in validation
@@ -157,6 +165,7 @@ std::optional<sliding_window::ParallelConfig> determine_valid_parallel_config(
     uint32_t act_block_h_override = 0);
 
 std::optional<sliding_window::ParallelConfig> determine_pool_config_for_auto_shard(
+    const tt::tt_metal::distributed::MeshDevice& device,
     const DataType& input_dtype,
     const Layout& input_layout,
     CoreCoord compute_grid_size,
@@ -167,9 +176,10 @@ std::optional<sliding_window::ParallelConfig> determine_pool_config_for_auto_sha
     bool return_indices,
     const Layout& output_layout,
     const DataType& output_dtype,
-    bool config_tensor_in_dram);
+    bool config_tensor_in_dram,
+    uint32_t pre_tilize_tile_rows = 1);
 
-DataType get_index_data_type(uint32_t in_h, uint32_t in_w);
+DataType get_index_data_type(uint32_t in_h, uint32_t in_w, tt::ARCH arch);
 
 FactoryParameters get_factory_parameters(
     uint32_t num_shards_c,
@@ -183,9 +193,10 @@ FactoryParameters get_factory_parameters(
     uint32_t in_h,
     uint32_t in_w,
     const Layout& output_layout,
-    bool single_reader_stream = false);
+    tt::ARCH arch);
 
 pool_op_l1_usage calculate_L1_usage(
+    const tt::tt_metal::distributed::MeshDevice& device,
     DataType input_dtype,
     uint32_t in_h,
     uint32_t in_w,
@@ -205,7 +216,8 @@ pool_op_l1_usage calculate_L1_usage(
     std::optional<int32_t> divisor_override,
     const Layout& output_layout,
     const DataType& output_dtype,
-    bool config_tensor_in_dram);
+    bool config_tensor_in_dram,
+    uint32_t pre_tilize_tile_rows = 1);
 
 uint32_t get_aligned_stick_size(const ttnn::Shape& shape, const Tensor& tensor);
 
@@ -220,6 +232,7 @@ struct pool2d_slice_l1_usage {
 
 // Calculate complete L1 usage for a pool2d slice (for DRAM slicing auto-determination)
 pool2d_slice_l1_usage calculate_L1_usage_for_pool2d_slice(
+    const tt::tt_metal::distributed::MeshDevice& device,
     uint32_t slice_input_height,
     uint32_t slice_input_width,
     uint32_t slice_output_height,
@@ -236,7 +249,8 @@ pool2d_slice_l1_usage calculate_L1_usage_for_pool2d_slice(
     Layout output_layout,
     const tt::tt_metal::MemoryConfig& input_memory_config,
     const sliding_window::SlidingWindowConfig& sliding_window_config,
-    bool config_tensor_in_dram);
+    bool config_tensor_in_dram,
+    uint32_t pre_tilize_tile_rows = 1);
 
 // pool specific validations are done in validate_pool2d, but we want to validate basic inputs to ensure
 // they are sensical to avoid problems in sliding window config, halo and other setup procedures

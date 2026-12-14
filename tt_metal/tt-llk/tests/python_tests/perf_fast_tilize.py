@@ -14,39 +14,7 @@ from helpers.test_variant_parameters import (
     TILE_COUNT,
     generate_input_dim,
 )
-
-
-def generate_input_dimensions(max_size: int) -> list[tuple[int, int]]:
-    """
-    Generates a list of tuples representing width and height in tiles for input tensors,
-    up to the specified maximum size in tiles.
-    For tilize tensor width is important so all widths from 1 to max_size are generated.
-    In the interest of reducing the number of test cases, instead of generating all possible heights
-    critical subsets of valid heights are generated (three smallest, three largest and three middle heights).
-    Parameters:
-    max_size (int): Maximum number of tiles the resulting tensor can have.
-    Returns:
-    List[tuple[int, int]]: A list of tuples representing the width and height of the input tensor in tiles.
-    """
-    dimensions = []
-    for width in range(1, max_size + 1):
-        max_height = max_size // width
-        heights = [
-            1,
-            2,
-            3,
-            (max_height // 2) - 1,
-            max_height // 2,
-            (max_height // 2) + 1,
-            max_height - 2,
-            max_height - 1,
-            max_height,
-        ]
-        heights = [h for h in heights if h > 0 and h <= max_height]
-        heights = list(set(heights))
-        for height in heights:
-            dimensions.append((width, height))
-    return dimensions
+from test_fast_tilize import PERF_DIMENSIONS
 
 
 @skip_for_blackhole
@@ -55,7 +23,8 @@ def generate_input_dimensions(max_size: int) -> list[tuple[int, int]]:
     input_format=[DataFormat.Float32, DataFormat.Float16_b],
     output_format=[DataFormat.Float32, DataFormat.Float16_b, DataFormat.Bfp8_b],
     dest_acc=[DestAccumulation.Yes, DestAccumulation.No],
-    input_dimensions=generate_input_dimensions(16),
+    input_dimensions=PERF_DIMENSIONS,
+    loop_factor=[1024],
 )
 def test_fast_tilize_perf(
     perf_report,
@@ -63,9 +32,11 @@ def test_fast_tilize_perf(
     output_format,
     dest_acc,
     input_dimensions,
+    loop_factor,
 ):
-    tile_count = input_dimensions[0] * input_dimensions[1]
-    input_dimensions = (input_dimensions[0] * 32, input_dimensions[1] * 32)
+    rt_dim, ct_dim = input_dimensions
+    tile_count = rt_dim * ct_dim
+    input_dimensions = (rt_dim * 32, ct_dim * 32)
 
     formats = InputOutputFormat(input_format, output_format)
 
@@ -77,7 +48,7 @@ def test_fast_tilize_perf(
         runtimes=[
             generate_input_dim(input_dimensions, input_dimensions),
             TILE_COUNT(tile_count),
-            LOOP_FACTOR(1024),
+            LOOP_FACTOR(loop_factor),
             NUM_FACES(4),
         ],
         variant_stimuli=StimuliConfig(

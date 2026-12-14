@@ -454,6 +454,123 @@ def test_interleaved_to_sharded_partial_program_cache_reuse(device, H, num_cores
         assert passing, f"slice {slice_index} returned wrong data on cache hit (stale starting_idx_h): {output}"
 
 
+# Two tiled inputs with the same padded shape but a different logical shape and Alignment share one program: the key
+# pins the padded shape and frees Alignment via relax_tensor_layout_alignment, matching Metal 2.0 (#59915).
+def test_interleaved_to_sharded_partial_same_padded_shape_different_alignment(device, function_level_defaults):
+    # Each slice is a single shard, so any grid works; take the device's so smaller grids run too.
+    compute_grid = device.compute_with_storage_grid_size()
+    grid_size = (compute_grid.x, compute_grid.y)
+    num_slices = 2
+    interleaved_mem_config = ttnn.MemoryConfig(
+        memory_layout=ttnn.TensorMemoryLayout.INTERLEAVED,
+        buffer_type=ttnn.BufferType.L1,
+    )
+
+    torch.manual_seed(0)
+    # Padded to [1, 1, 64, 64] by the default 32x32 tile alignment.
+    tt_default = ttnn.from_torch(
+        torch.randn([1, 1, 64, 64]).bfloat16(),
+        layout=ttnn.TILE_LAYOUT,
+        device=device,
+        memory_config=interleaved_mem_config,
+    )
+    # Padded to the same [1, 1, 64, 64] explicitly, which gives it a different Alignment.
+    tt_explicit = ttnn.tilize_with_val_padding(
+        ttnn.from_torch(
+            torch.randn([1, 1, 30, 64]).bfloat16(),
+            layout=ttnn.ROW_MAJOR_LAYOUT,
+            device=device,
+            memory_config=interleaved_mem_config,
+        ),
+        [1, 1, 64, 64],
+        0.0,
+        memory_config=interleaved_mem_config,
+    )
+    assert list(tt_default.padded_shape) == list(tt_explicit.padded_shape) == [1, 1, 64, 64]
+
+    def run(tt_input):
+        return ttnn.to_torch(
+            ttnn.interleaved_to_sharded_partial(
+                tt_input,
+                grid_size,
+                [32, 64],
+                num_slices,
+                0,
+                ttnn.TensorMemoryLayout.HEIGHT_SHARDED,
+                ttnn.ShardOrientation.ROW_MAJOR,
+            )
+        )
+
+    # The factory works only from the padded shape, so the two inputs share one program: the key frees
+    # Alignment via relax_tensor_layout_alignment (#59915). Each cache-hit output must match a freshly
+    # built program's output.
+    device.disable_and_clear_program_cache()
+    expected = [run(t) for t in (tt_default, tt_explicit)]
+    device.enable_program_cache()
+
+    entries_before = device.num_program_cache_entries()
+    outputs = [run(t) for t in (tt_default, tt_explicit)]
+    assert device.num_program_cache_entries() - entries_before == 1
+    for output, reference in zip(outputs, expected):
+        assert torch.equal(output, reference)
+
+
+# An input stored wider than its tile rounding (logical width 32, padded width 64) has the same padded shape as a
+# plain 64-wide input, but its output keeps the logical width and so has a narrower padded shape. The key covers
+# the output's padded shape, so the two inputs get separate programs (#59915). Height sharding can't reach this:
+# there the shard width, which is keyed, must equal the output width.
+@pytest.mark.parametrize(
+    "shard_scheme",
+    [ttnn.TensorMemoryLayout.WIDTH_SHARDED, ttnn.TensorMemoryLayout.BLOCK_SHARDED],
+    ids=["width", "block"],
+)
+def test_interleaved_to_sharded_partial_width_overpadded_input_gets_own_program(
+    device, shard_scheme, function_level_defaults
+):
+    num_slices = 2
+    interleaved_mem_config = ttnn.MemoryConfig(
+        memory_layout=ttnn.TensorMemoryLayout.INTERLEAVED,
+        buffer_type=ttnn.BufferType.L1,
+    )
+
+    torch.manual_seed(0)
+    torch_plain = torch.randn([1, 1, 64, 64]).bfloat16()
+    torch_overpadded = torch.randn([1, 1, 64, 64]).bfloat16()
+    tt_plain = ttnn.from_torch(
+        torch_plain, layout=ttnn.TILE_LAYOUT, device=device, memory_config=interleaved_mem_config
+    )
+    # Logical width 32 stored at padded width 64.
+    tt_overpadded = ttnn.reshape(
+        ttnn.from_torch(torch_overpadded, layout=ttnn.TILE_LAYOUT, device=device, memory_config=interleaved_mem_config),
+        ttnn.Shape([1, 1, 64, 32]),
+        ttnn.Shape([1, 1, 64, 64]),
+    )
+    assert list(tt_plain.padded_shape) == list(tt_overpadded.padded_shape) == [1, 1, 64, 64]
+
+    def run(tt_input):
+        return ttnn.interleaved_to_sharded_partial(
+            tt_input,
+            (2, 1),
+            [32, 32],
+            num_slices,
+            0,
+            shard_scheme,
+            ttnn.ShardOrientation.ROW_MAJOR,
+        )
+
+    device.disable_and_clear_program_cache()
+    device.enable_program_cache()
+    entries_before = device.num_program_cache_entries()
+    out_plain = run(tt_plain)
+    out_overpadded = run(tt_overpadded)
+    assert device.num_program_cache_entries() - entries_before == 2
+
+    assert list(out_plain.padded_shape) == [1, 1, 32, 64]
+    assert list(out_overpadded.padded_shape) == [1, 1, 32, 32]
+    assert torch.equal(ttnn.to_torch(out_plain), torch_plain[:, :, :32, :])
+    assert torch.equal(ttnn.to_torch(out_overpadded), torch_overpadded[:, :, :32, :32])
+
+
 @pytest.mark.parametrize("H, W, num_cores, num_slices", [[32 * 32, 16 * 32, 64, 2], [2816, 16 * 32, 64, 11]])
 @pytest.mark.parametrize(
     "activations_dtype",

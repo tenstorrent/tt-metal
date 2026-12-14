@@ -68,8 +68,7 @@ def _make_mixed_binary_tensors(device, dtype_a, dtype_b, shape=TENSOR_SHAPE):
     [
         # arithmetic_fpu
         pytest.param(ttnn.add, ttnn.uint8, id="arithmetic_fpu_add_uint8"),
-        pytest.param(ttnn.mul, ttnn.uint8, id="arithmetic_fpu_mul_uint8"),
-        pytest.param(ttnn.subtract, ttnn.uint8, id="arithmetic_fpu_subtract_uint8"),
+        pytest.param(ttnn.add, ttnn.int8, id="arithmetic_fpu_add_int8"),
         # int32_only (GCD, LCM, DIV_FLOOR, DIV_TRUNC)
         pytest.param(ttnn.gcd, ttnn.uint8, id="int32_only_gcd_uint8"),
         pytest.param(ttnn.gcd, ttnn.uint16, id="int32_only_gcd_uint16"),
@@ -184,6 +183,10 @@ def test_isclose_mixed_float32_bfloat16_allowed(device, dtype_a, dtype_b):
         pytest.param(ttnn.add, ttnn.uint32, ttnn.uint16, id="add_uint32_uint16"),
         # arithmetic_fpu: float + int (int is outside the float family, so the mix is rejected)
         pytest.param(ttnn.add, ttnn.bfloat16, ttnn.int32, id="add_bfloat16_int32"),
+        # arithmetic_fpu_and_int8: an 8-bit dtype only pairs with itself
+        (ttnn.mul, ttnn.uint8, ttnn.int8),
+        (ttnn.mul, ttnn.uint8, ttnn.uint16),
+        (ttnn.mul, ttnn.uint8, ttnn.bfloat16),
         # float_only: POWER is SFPU-only, so even float-family mixes are rejected
         pytest.param(ttnn.pow, ttnn.float32, ttnn.bfloat16, id="pow_float32_bfloat16"),
         pytest.param(ttnn.pow, ttnn.bfloat16, ttnn.float32, id="pow_bfloat16_float32"),

@@ -11,6 +11,7 @@
 #include "api/compute/reduce.h"
 #include "api/compute/eltwise_binary_sfpu.h"
 #include "api/compute/eltwise_unary/eltwise_unary.h"
+#include "api/compute/sfpu_binary_bcast.h"
 #ifndef ARCH_QUASAR
 // Unused by this kernel; their SFPU LLKs (int_sum, fill) have no Quasar port, so the headers do not
 // compile there. WH/BH keep the includes untouched.
@@ -23,6 +24,17 @@
 #include "api/debug/assert.h"
 #include "api/dataflow/dataflow_buffer.h"
 #include "experimental/kernel_args.h"
+
+#ifdef FP32_SFPU_PRE_EXP
+constexpr auto max_fp32_mode = ReduceFp32Mode::Accurate;
+#else
+constexpr auto max_fp32_mode = ReduceFp32Mode::Fast;
+#endif
+#ifdef FP32_SFPU_POST_EXP
+constexpr auto sum_fp32_mode = ReduceFp32Mode::Accurate;
+#else
+constexpr auto sum_fp32_mode = ReduceFp32Mode::Fast;
+#endif
 
 // clang-format off
 // 3 Loops in code
@@ -122,6 +134,55 @@ ALWI void drain_dfb_pad(DFB& dfb, std::uint32_t pad) {
     dfb.pop_front(static_cast<uint16_t>(pad));
 }
 
+#ifdef FP32_SFPU_PRE_EXP
+// Dest tiles 0..aux_dst-1 hold data; aux_dst holds a broadcast or mask operand.
+constexpr std::uint32_t aux_dst = compute_kernel_lib::DEST_AUTO_LIMIT - 1;
+
+// Copies `len` tiles of in to Dest, applies op(n, t) to Dest tiles 0..n-1 (tiles t..t+n-1 of the pass) and packs them
+// to out. Groups stay inside one blk block, so no indexed read or packed group crosses the end of a ring.
+template <typename InDFB, typename OutDFB, typename Op>
+void sfpu_pass(InDFB& dfb_in_obj, OutDFB& dfb_out_obj, std::uint32_t len, std::uint32_t blk, Op op) {
+    const std::uint32_t dfb_in = dfb_in_obj.get_id();
+    const std::uint32_t dfb_out = dfb_out_obj.get_id();
+    pack_reconfig_data_format(dfb_out);
+    for (std::uint32_t cur_blk = 0; cur_blk < len; cur_blk += blk) {
+        const std::uint32_t rem = (cur_blk + blk > len) ? (len - cur_blk) : blk;
+        dfb_in_obj.wait_front(static_cast<uint16_t>(rem));
+        for (std::uint32_t sub = 0; sub < rem; sub += aux_dst) {
+            const std::uint32_t n = (sub + aux_dst > rem) ? (rem - sub) : aux_dst;
+            tile_regs_acquire();
+            reconfig_data_format_srca(dfb_in);
+            copy_init(dfb_in);
+            for (std::uint32_t i = 0; i < n; ++i) {
+                copy_tile(dfb_in, sub + i, i);
+            }
+            op(n, cur_blk + sub);
+            tile_regs_commit();
+            dfb_out_obj.reserve_back(static_cast<uint16_t>(n));
+            tile_regs_wait();
+            for (std::uint32_t i = 0; i < n; ++i) {
+                pack_tile(i, dfb_out);
+            }
+            tile_regs_release();
+            dfb_out_obj.push_back(static_cast<uint16_t>(n));
+        }
+        dfb_in_obj.pop_front(static_cast<uint16_t>(rem));
+    }
+}
+
+// Dest tile `dst` += the padding mask (-inf past the last valid column).
+template <typename MaskPaddedDFB>
+ALWI void sfpu_add_mask_padded(MaskPaddedDFB& dfb_mask_padded_obj, std::uint32_t dst) {
+    const std::uint32_t dfb_mask_padded = dfb_mask_padded_obj.get_id();
+    dfb_mask_padded_obj.wait_front(1);
+    reconfig_data_format_srca(dfb_mask_padded);
+    copy_init(dfb_mask_padded);
+    copy_tile(dfb_mask_padded, 0, aux_dst);
+    sfpu_bcast_row_init();
+    sfpu_add_bcast_row(dst, aux_dst);
+}
+#endif
+
 // for scale+mask+softmax:
 // bcast HW (mul by 1 tile)  example: (  [2,1,1024,64] * [1,1,32,32]  )
 // bcast add H               example: ( [2,1,1024,64] + [2,1,32,64] ) (bcast W -> H)
@@ -134,6 +195,23 @@ void apply_fused_scale_mask(
     // Requirements:
     //   dfb_length_t of dfb_in and dfb_out are the same.
     //   A partial final block (dfb_length_t not a multiple of blk) is handled by clamping rem below.
+#ifdef FP32_SFPU_PRE_EXP
+    // The scale stays parked in an SFPU register until exp_tile_init clobbers it, so load it on every pass.
+    tile_regs_acquire();
+    reconfig_data_format_srca(dfb_fused_scale_mask);
+    copy_init(dfb_fused_scale_mask);
+    copy_tile(dfb_fused_scale_mask, 0, 0);
+    sfpu_bcast_scalar_init();
+    sfpu_bcast_scalar_load(0);
+    tile_regs_commit();
+    tile_regs_wait();
+    tile_regs_release();
+    sfpu_pass(dfb_in_obj, dfb_out_obj, dfb_length_t, blk, [](std::uint32_t n, std::uint32_t) {
+        for (std::uint32_t i = 0; i < n; ++i) {
+            sfpu_mul_bcast_scalar(i);
+        }
+    });
+#else
     const std::uint32_t dfb_in = dfb_in_obj.get_id();
     const std::uint32_t dfb_out = dfb_out_obj.get_id();
     reconfig_data_format(dfb_in, dfb_fused_scale_mask);
@@ -162,6 +240,7 @@ void apply_fused_scale_mask(
         dfb_in_obj.pop_front(static_cast<uint16_t>(rem));
         tile_regs_release();
     }
+#endif
 }
 template <typename InDFB, typename FusedAttnMaskDFB, typename OutDFB, typename MaskPaddedDFB>
 void apply_fused_attn_mask(
@@ -172,6 +251,29 @@ void apply_fused_attn_mask(
     std::uint32_t dfb_length_t,
     std::uint32_t blk,
     bool do_mask) {
+#ifdef FP32_SFPU_PRE_EXP
+    // The reader pushes the pass's mask tiles with its input tiles, so the whole pass of mask is in the ring by now.
+    const std::uint32_t dfb_fused_attn_mask = dfb_fused_attn_mask_obj.get_id();
+    dfb_fused_attn_mask_obj.wait_front(static_cast<uint16_t>(dfb_length_t));
+    sfpu_pass(dfb_in_obj, dfb_out_obj, dfb_length_t, blk, [&](std::uint32_t n, std::uint32_t t) {
+        reconfig_data_format_srca(dfb_fused_attn_mask);
+        for (std::uint32_t i = 0; i < n; ++i) {
+            copy_init(dfb_fused_attn_mask);
+            copy_tile(dfb_fused_attn_mask, t + i, aux_dst);
+#ifdef CAUSAL_MASK
+            add_binary_tile_init();
+            add_binary_tile(i, aux_dst, i);
+#else
+            sfpu_bcast_row_init();
+            sfpu_add_bcast_row(i, aux_dst);
+#endif
+        }
+        if (do_mask && t + n == dfb_length_t) {
+            sfpu_add_mask_padded(dfb_mask_padded_obj, n - 1);
+        }
+    });
+    dfb_fused_attn_mask_obj.pop_front(static_cast<uint16_t>(dfb_length_t));
+#else
     constexpr auto dfb_mask_padded = dfb::mask_padded;
     const std::uint32_t dfb_in = dfb_in_obj.get_id();
     const std::uint32_t dfb_fused_attn_mask = dfb_fused_attn_mask_obj.get_id();
@@ -223,12 +325,20 @@ void apply_fused_attn_mask(
         dfb_fused_attn_mask_obj.pop_front(static_cast<uint16_t>(rem));
         tile_regs_release();
     }
+#endif
 }
 
 // applies pad to the last pass cb if needed
 template <typename InDFB, typename OutDFB, typename MaskPaddedDFB>
 void pad_input(
     InDFB& dfb_in_obj, OutDFB& dfb_out_obj, MaskPaddedDFB& dfb_mask_padded_obj, std::uint32_t dfb_length_t, std::uint32_t blk) {
+#ifdef FP32_SFPU_PRE_EXP
+    sfpu_pass(dfb_in_obj, dfb_out_obj, dfb_length_t, blk, [&](std::uint32_t n, std::uint32_t t) {
+        if (t + n == dfb_length_t) {
+            sfpu_add_mask_padded(dfb_mask_padded_obj, n - 1);
+        }
+    });
+#else
     constexpr auto dfb_mask_padded = dfb::mask_padded;
     const std::uint32_t dfb_in = dfb_in_obj.get_id();
     const std::uint32_t dfb_out = dfb_out_obj.get_id();
@@ -264,6 +374,7 @@ void pad_input(
         dfb_in_obj.pop_front(static_cast<uint16_t>(rem));
         tile_regs_release();
     }
+#endif
 }
 
 template <typename InDFB, typename OutDFB>
@@ -273,7 +384,23 @@ void exp_cb(InDFB& dfb_in_obj, OutDFB& dfb_out_obj, std::uint32_t dfb_max, const
     //   Calculates e^dfb_in for dfb_length_t num of tiles
     //      Also if numeric stable calcs e^(dfb_in- BCASTCOL(dfb_max))
     //   A partial final block (dfb_length_t not a multiple of blk) is handled by clamping rem below.
-
+#ifdef FP32_SFPU_PRE_EXP
+    sfpu_pass(dfb_in_obj, dfb_out_obj, dfb_length_t, blk, [dfb_max](std::uint32_t n, std::uint32_t) {
+#ifdef NUMERIC_STABLE
+        reconfig_data_format_srca(dfb_max);
+        copy_init(dfb_max);
+        copy_tile(dfb_max, 0, aux_dst);
+        sfpu_bcast_col_init();
+        for (std::uint32_t i = 0; i < n; ++i) {
+            sfpu_sub_bcast_col(i, aux_dst);
+        }
+#endif
+        exp_tile_init<EXP_APPROX>();
+        for (std::uint32_t i = 0; i < n; ++i) {
+            exp_tile<EXP_APPROX>(i);
+        }
+    });
+#else
     const std::uint32_t dfb_in = dfb_in_obj.get_id();
     const std::uint32_t dfb_out = dfb_out_obj.get_id();
     reconfig_data_format_srca(dfb_in);
@@ -317,6 +444,7 @@ void exp_cb(InDFB& dfb_in_obj, OutDFB& dfb_out_obj, std::uint32_t dfb_max, const
         dfb_out_obj.push_back(static_cast<uint16_t>(rem));
         tile_regs_release();
     }
+#endif
 }
 
 template <PoolType reduce_type, std::uint32_t dfb_in_id, std::uint32_t dfb_scaler_id, std::uint32_t dfb_prev_out_id, std::uint32_t dfb_out_id, typename InDFB, typename ScalerDFB, typename PrevOutDFB, typename OutDFB>
@@ -334,7 +462,15 @@ void reduce_cb(
     // the helper's pack_tile would land in the previous output ring. Retarget the packer to the reduce output.
     pack_init(dfb_out_id);
 #endif
-    compute_kernel_lib::reduce<reduce_type, ReduceDim::REDUCE_ROW, dfb_in_id, dfb_scaler_id, dfb_out_id>(
+    compute_kernel_lib::reduce<
+        reduce_type,
+        ReduceDim::REDUCE_ROW,
+        dfb_in_id,
+        dfb_scaler_id,
+        dfb_out_id,
+        compute_kernel_lib::ReduceInputPolicy::WaitAndPopPerTile,
+        compute_kernel_lib::ReduceDataFormatReconfigMode::INPUT_AND_OUTPUT,
+        reduce_type == PoolType::MAX ? max_fp32_mode : sum_fp32_mode>(
         dfb_in_obj,
         dfb_scaler_obj,
         dfb_out_obj,
@@ -392,6 +528,19 @@ ALWI void reduce_dfb_pass(
 template <typename InDFB, typename RecipDFB, typename OutDFB>
 void apply_recip(
     InDFB& dfb_in_obj, RecipDFB& dfb_recip_obj, OutDFB& dfb_out_obj, std::uint32_t dfb_length_t, std::uint32_t blk) {
+#ifdef FP32_SFPU_POST_EXP
+    const std::uint32_t dfb_recip = dfb_recip_obj.get_id();
+    dfb_recip_obj.wait_front(1);
+    sfpu_pass(dfb_in_obj, dfb_out_obj, dfb_length_t, blk, [dfb_recip](std::uint32_t n, std::uint32_t) {
+        reconfig_data_format_srca(dfb_recip);
+        copy_init(dfb_recip);
+        copy_tile(dfb_recip, 0, aux_dst);
+        sfpu_bcast_col_init();
+        for (std::uint32_t i = 0; i < n; ++i) {
+            sfpu_mul_bcast_col(i, aux_dst);
+        }
+    });
+#else
     const std::uint32_t dfb_in = dfb_in_obj.get_id();
     const std::uint32_t dfb_recip = dfb_recip_obj.get_id();
     const std::uint32_t dfb_out = dfb_out_obj.get_id();
@@ -422,6 +571,7 @@ void apply_recip(
         dfb_out_obj.push_back(static_cast<uint16_t>(rem));
         tile_regs_release();
     }
+#endif
 }
 
 void kernel_main() {
@@ -467,6 +617,7 @@ void kernel_main() {
     DataflowBuffer dfb_scale_mask_obj(dfb_scale_mask);
 #endif
     compute_kernel_hw_startup(dfb_in0, dfb_max_scaler, dfb_exps);
+    reconfig_data_format_srca(dfb_mask_padded);
     copy_init(dfb_mask_padded);
 
     dfb_max_scaler_obj.wait_front(1);  // comes from the reader

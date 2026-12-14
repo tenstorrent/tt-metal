@@ -9,7 +9,7 @@
 #include <variant>
 
 #include <tt_stl/assert.hpp>
-#include <tt-metalium/constants.hpp>
+#include <tt-metalium/data_formats/tile_constants.hpp>
 #include <ttnn/tensor/layout/tensor_layout.hpp>
 #include <ttnn/tensor/tensor_spec.hpp>
 
@@ -76,9 +76,25 @@ static float pad_value_as_float(const PadValue& pad_value, DataType dtype) {
         pad_value);
 }
 
+// fill_implicit_tile_padding for an interleaved rank-3 tensor. fill_pad has no UINT8 kernel, so UINT8 is filled
+// in BFLOAT16 (every value 0..255 is exact there) and cast back, which leaves the logical data untouched.
+static ttnn::Tensor fill_tile_padding_interleaved(const ttnn::Tensor& tensor, float fill_value) {
+    // typecast needs interleaved tensors, so callers with a sharded tensor convert it first.
+    TT_FATAL(!tensor.memory_config().is_sharded(), "fill_tile_padding_interleaved requires an interleaved tensor");
+    if (tensor.dtype() != DataType::UINT8) {
+        return ttnn::fill_implicit_tile_padding(tensor, fill_value, std::nullopt);
+    }
+    // Normalize first so a fractional or out-of-range pad_value ends up as the same uint8 every other
+    // data-movement op writes (truncated, saturated), not whatever BFLOAT16 rounds it to.
+    const float uint8_fill_value = static_cast<float>(pack_scalar_into_uint32(DataType::UINT8, fill_value) & 0xFFu);
+    auto as_bf16 = ttnn::typecast(tensor, DataType::BFLOAT16);
+    as_bf16 = ttnn::fill_implicit_tile_padding(as_bf16, uint8_fill_value, std::nullopt);
+    return ttnn::typecast(as_bf16, DataType::UINT8);
+}
+
 // True if the inner-2D of `shape` is not tile-aligned, i.e. the tiled output has implicit padding lanes.
 static bool has_inner_2d_tile_padding(const ttnn::Shape& shape) {
-    TT_ASSERT(shape.rank() >= 2, "has_inner_2d_tile_padding requires rank >= 2");
+    TT_FATAL(shape.rank() >= 2, "has_inner_2d_tile_padding requires rank at least 2 but rank is {}", shape.rank());
     return (shape[-1] % tt::constants::TILE_WIDTH != 0) || (shape[-2] % tt::constants::TILE_HEIGHT != 0);
 }
 
@@ -324,12 +340,34 @@ ttnn::Tensor PerformView(
     const ttnn::Shape& logical_shape,
     const ttnn::Shape& padded_shape,
     const uint32_t tile_first_dim = tt::constants::TILE_HEIGHT,
-    const uint32_t tile_second_dim = tt::constants::TILE_WIDTH) {
+    const uint32_t tile_second_dim = tt::constants::TILE_WIDTH,
+    const bool keep_input_tiles) {
     if (tensor.logical_shape() == logical_shape && tensor.padded_shape() == padded_shape) {
         return tensor;
     }
     if (logical_shape.rank() == 1) {
         return ttnn::experimental::view(tensor, logical_shape);
+    }
+    // A TILE tensor padded past the next tile multiple (e.g. by tilize_with_val_padding) keeps its tiles where they are
+    // in a view. When the last two dims don't change, the view keeps the input's padded last two dims and so reads the
+    // same tiles; a padded shape rebuilt from the logical shape would read one slice's padding as the next slice.
+    // Only view-style callers (ttnn.view and ttnn.reshape's view paths) ask for this: reshape_tiled's 3D view must
+    // keep the tight padded shape it asks for, since the reshape program it feeds assumes tight tiles.
+    const auto& input_logical_shape = tensor.logical_shape();
+    if (keep_input_tiles && tensor.layout() == ttnn::TILE_LAYOUT && input_logical_shape.rank() >= 2 &&
+        logical_shape[-1] == input_logical_shape[-1] && logical_shape[-2] == input_logical_shape[-2]) {
+        const auto& input_padded_shape = tensor.padded_shape();
+        const auto& tile = tensor.tensor_spec().tile();
+        const auto round_up = [](uint32_t value, uint32_t multiple) {
+            return (value + multiple - 1) / multiple * multiple;
+        };
+        if (input_padded_shape[-2] != round_up(input_logical_shape[-2], tile.get_height()) ||
+            input_padded_shape[-1] != round_up(input_logical_shape[-1], tile.get_width())) {
+            ttsl::SmallVector<uint32_t> view_padded_shape(logical_shape.cbegin(), logical_shape.cend());
+            view_padded_shape[view_padded_shape.size() - 2] = input_padded_shape[-2];
+            view_padded_shape[view_padded_shape.size() - 1] = input_padded_shape[-1];
+            return ttnn::experimental::view(tensor, logical_shape, ttnn::Shape(view_padded_shape));
+        }
     }
     if (tensor.layout() == ttnn::TILE_LAYOUT &&
         (logical_shape[-1] % tile_first_dim != 0 || logical_shape[-2] % tile_second_dim != 0)) {
@@ -488,10 +526,10 @@ ttnn::Tensor reshape_tiled(
                 const auto sharded_mem_config = output_tensor_3d.memory_config();
                 MemoryConfig interleaved_mem{TensorMemoryLayout::INTERLEAVED, sharded_mem_config.buffer_type()};
                 auto interleaved = ttnn::sharded_to_interleaved(output_tensor_3d, interleaved_mem, std::nullopt);
-                interleaved = ttnn::fill_implicit_tile_padding(interleaved, fill_value, std::nullopt);
+                interleaved = detail::fill_tile_padding_interleaved(interleaved, fill_value);
                 output_tensor_3d = ttnn::interleaved_to_sharded(interleaved, sharded_mem_config, std::nullopt);
             } else {
-                output_tensor_3d = ttnn::fill_implicit_tile_padding(output_tensor_3d, fill_value, std::nullopt);
+                output_tensor_3d = detail::fill_tile_padding_interleaved(output_tensor_3d, fill_value);
             }
         }
 
@@ -549,7 +587,7 @@ ttnn::Tensor reshape_tiled(
     const bool is_block_float_output = is_block_float(tensor.dtype());
     const bool should_fill = is_block_float_output || (pad_value_explicit && !skip_padding_fill);
     if (should_fill && detail::has_inner_2d_tile_padding(requested_shape_3d)) {
-        output_tensor_3d = ttnn::fill_implicit_tile_padding(output_tensor_3d, fill_value, std::nullopt);
+        output_tensor_3d = detail::fill_tile_padding_interleaved(output_tensor_3d, fill_value);
     }
 
     if (is_block_float(tensor.dtype())) {
@@ -719,7 +757,7 @@ ttnn::Tensor reshape_dispatch(
         tensor.memory_config().nd_shard_spec().has_value() && effective_view_padded_shape == tensor.padded_shape() &&
         shape_last_dim == tensor_shape_last_dim) {
         return operations::data_movement::PerformView(
-            tensor, logical_shape, padded_shape, tile_first_dim, tile_second_dim);
+            tensor, logical_shape, padded_shape, tile_first_dim, tile_second_dim, /*keep_input_tiles=*/true);
     }
 
     if (nd_output || nd_input) {
@@ -767,7 +805,7 @@ ttnn::Tensor reshape_dispatch(
 
     if (this_is_view) {
         return operations::data_movement::PerformView(
-            tensor, logical_shape, padded_shape, tile_first_dim, tile_second_dim);
+            tensor, logical_shape, padded_shape, tile_first_dim, tile_second_dim, /*keep_input_tiles=*/true);
     }
     if (impl == ReshapeImpl::ROUTED) {
         if (auto plan =

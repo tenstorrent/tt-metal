@@ -18,24 +18,31 @@ swaps in a walk. Nothing in the layer loop changes between them, which is the po
 
 from __future__ import annotations
 
+from collections import Counter
 from pathlib import Path
 from typing import Callable, Optional
 
+import numpy as np
+import torch
 from loguru import logger
 
 import ttnn
 from models.common.lightweightmodule import LightweightModule
+from models.demos.common.prefill.media.splice import splice_media
+from models.demos.common.prefill.prefill_chunk import PrefillChunk
 from models.demos.deepseek_v3_d_p.tt.attn_res.attn_res import TtAttnRes
 from models.demos.deepseek_v3_d_p.tt.attn_res.attn_res_stream import BLOCK_SIZE, TtAttnResWalk
 from models.demos.deepseek_v3_d_p.tt.attn_res.weights import CHECKPOINT_PREFIX, load_attn_res_weights
-from models.demos.deepseek_v3_d_p.tt.kda.kda import KdaState
-from models.demos.deepseek_v3_d_p.tt.kda.state_adapter import KdaStates, allocate_native_state
+from models.demos.deepseek_v3_d_p.tt.kda.state_adapter import KdaStates
 from models.demos.deepseek_v3_d_p.tt.kimi_k3.attention import K3AttnContext, build_attention, build_kda_scalars
 from models.demos.deepseek_v3_d_p.tt.kimi_k3.block import TtKimiK3Block
-from models.demos.deepseek_v3_d_p.tt.kimi_k3.kda_geometry import kimi_k3_kda_geometry
 from models.demos.deepseek_v3_d_p.tt.kimi_k3.layer_schedule import KimiK3LayerSchedule
+from models.demos.deepseek_v3_d_p.tt.kimi_k3.media_splice import KimiMediaSplice, fetch_media, report_failed
 from models.demos.deepseek_v3_d_p.tt.kimi_k3.residual import TtAttnResResidual
 from models.demos.deepseek_v3_d_p.tt.kimi_k3.weights import mark_layer_cached
+from models.demos.deepseek_v3_d_p.tt.mla.indexer import resolve_has_indexer
+from models.demos.deepseek_v3_d_p.tt.moe.init_helpers import mesh_shard_dims
+from models.demos.deepseek_v3_d_p.tt.moe.tt_moe_gate_prefill import packed_padding
 from models.demos.deepseek_v3_d_p.tt.tt_ccl import per_axis_topology
 from models.demos.deepseek_v3_d_p.tt.tt_distributed_rms_norm import TtDistributedRmsNorm
 from models.demos.deepseek_v3_d_p.tt.tt_parallel_embedding import TtParallelEmbedding
@@ -43,6 +50,10 @@ from models.demos.deepseek_v3_d_p.tt.tt_parallel_embedding import TtParallelEmbe
 
 class TtKimiK3Transformer(LightweightModule):
     """A slice of Kimi-K3's layers, plus the tail when this rank holds it."""
+
+    # forward_packed's traced form takes active_chunks (the empty tail skips its attention), so a traced packed
+    # runtime captures one forward per real-chunk count (TtPrefillRuntime._capture_trace_packed).
+    packed_trace_skips_empty_positions = True
 
     @staticmethod
     def check_cache_complete(
@@ -69,18 +80,21 @@ class TtKimiK3Transformer(LightweightModule):
         """
         from models.demos.deepseek_v3_d_p.reference.kimi_k3_config import KimiK3Config
         from models.demos.deepseek_v3_d_p.tt.kimi_k3.weights import layer_is_cached, layer_is_stale
+        from models.demos.deepseek_v3_d_p.utils.fast_cache_checker import FastCacheChecker
 
         if cache_path is None:
             return False
         model_cfg = model_cfg if model_cfg is not None else KimiK3Config
         layers = range(first_layer_idx, first_layer_idx + num_layers)
-        stale = [idx for idx in layers if layer_is_stale(Path(cache_path), idx, model_cfg)]
+        root = Path(cache_path)
+        listing = FastCacheChecker(root)  # one directory listing for the whole slice; nothing writes during the check
+        stale = [idx for idx in layers if layer_is_stale(root, idx, model_cfg, listing=listing)]
         if stale:
             logger.warning(
-                f"Kimi-K3 cache at {cache_path}: layers {stale} lack current-format KDA weights; rebuild them from "
-                f"the checkpoint (test_transformer_depth does this, rebuilding only the KDA weights)"
+                f"Kimi-K3 cache at {cache_path}: layers {stale} lack current-format attention weights (KDA or "
+                f"indexer); rebuild them from the checkpoint (load_layer_state_dict_cached rebuilds only those)"
             )
-        return all(layer_is_cached(Path(cache_path), idx, model_cfg) for idx in layers)
+        return all(layer_is_cached(root, idx, model_cfg, listing=listing) for idx in layers)
 
     def __init__(
         self,
@@ -114,25 +128,49 @@ class TtKimiK3Transformer(LightweightModule):
         mtp_predictor=None,
         # KV dedup for the MLA layers only; must match the KVPE cache allocation.
         tp_shard_kv: Optional[bool] = None,
+        # Chunks per packed forward (TtPrefillRuntime forward_tokens_budget); see forward_packed. Named so the
+        # runtime's value reaches every block explicitly rather than through **block_kwargs.
+        forward_chunks: int = 1,
+        # The MoE every MoE layer builds (tt/moe_impl.py: "block" - the MoE block's C++ ops, K3's default - or "ttmoe").
+        moe_impl: Optional[str] = None,
         **block_kwargs,
     ):
         super().__init__()
         if mtp_predictor is not None:
             raise ValueError("Kimi-K3 has no MTP predictor; got a non-None mtp_predictor")
-        # Kimi-K3's MLA cache is dense: `zero_padded_kv_cache` asserts TILE layout, which a sparse
-        # kvpe cache (bf16/fp8 ROW_MAJOR, read natively by sparse_sdpa) does not satisfy. Accepting a
-        # sparse format silently would produce a cache the pad-zero path cannot touch, so refuse it.
-        if sparse_kv_cache_format is not None:
+        assert forward_chunks >= 1, f"forward_chunks must be positive, got {forward_chunks}"
+        # Chunks per packed forward; seq_len stays the per-chunk size.
+        self.forward_chunks = forward_chunks
+        # K3's MLA cache is dense: `zero_padded_kv_cache` asserts TILE layout, which a sparse kvpe
+        # cache (bf16/fp8 ROW_MAJOR, read natively by sparse_sdpa) does not satisfy, so K3 refuses a
+        # sparse format. K3.1 turns the same layers into Gated DSA (its config carries the indexer
+        # fields): those read the sparse cache, and `zero_pad_and_ack` skips a ROW_MAJOR cache.
+        self.has_indexer = resolve_has_indexer(config)
+        if sparse_kv_cache_format is not None and not self.has_indexer:
             raise ValueError(
                 f"Kimi-K3 uses a dense MLA KV cache; got sparse_kv_cache_format={sparse_kv_cache_format!r}"
             )
         self.padding_side = padding_side
         self.mesh_device = mesh_device
+        self.sp_axis = sp_axis
+        self.tp_axis = tp_axis  # the media splices shard hidden over it
+        self.is_balanced = is_balanced
+        # First rank only. TtKimiK3Runtime sets the reader, and the hook for one forward: the shared runtime's calls
+        # into forward / forward_packed do not name media_refs. None leaves the token embedding as-is.
+        self.media_embedding_reader = None
+        self.media_refs_hook = None
+        # Where a chunk whose media can't be served is reported (report_failed); None raises instead.
+        self.chunk_failure_sink = None
+        self.media_failures = Counter()
+        self._media_splice: Optional[KimiMediaSplice] = None
+        # A traced packed forward's splice (enable_traced_media): persistent buffers the runtime stages before each
+        # replay, applied by every traced forward_packed. None: a traced forward splices nothing.
+        self.traced_media: Optional[KimiMediaSplice] = None
         # Resolve once, here, rather than letting `None` reach a collective. The MoE's
         # `reduce_scatter_minimal_async` validates `topology == Ring or Linear` and a None is a
         # TT_FATAL eight frames deep in `all_reduce_async`. Everything below wants the per-axis pair
         # the fabric actually opened, which is what `MLAPrefillAdapter.build_runtime` passes too.
-        topology = topology if topology is not None else per_axis_topology()
+        topology = topology if topology is not None else per_axis_topology(mesh_device=mesh_device)
         self.topology = topology
         self.schedule = KimiK3LayerSchedule.build(model_cfg, first_layer_idx, num_layers)
         self.first_layer_idx = first_layer_idx
@@ -161,7 +199,10 @@ class TtKimiK3Transformer(LightweightModule):
                 mesh_device,
                 hidden_size=model_cfg.EMB_SIZE,
                 eps=model_cfg.RMS_NORM_EPS,
+                sp_axis=sp_axis,
                 tp_axis=tp_axis,
+                # The rows per chip every read of a forward carries, so the read's exchange is made here.
+                num_tokens=seq_len * forward_chunks // tuple(mesh_device.shape)[sp_axis],
                 weights=load_attn_res_weights(
                     mesh_device,
                     state_dict.get("attn_res_weights"),
@@ -203,7 +244,22 @@ class TtKimiK3Transformer(LightweightModule):
             # Rejects a KDA last layer, which would compute a recurrence and write nothing.
             self.schedule.validate_kv_only_last_layer()
 
-        if is_first_rank:
+        if is_first_rank and first_layer_idx > 0:
+            # A first rank past layer 0 exists only under the runner's PREFILL_PP_LAYER_OFFSET (capacity probes),
+            # standing in for a stage whose input arrives over D2D and which holds no embedding. A one-tile
+            # random table gives the same [1, 1, seq/sp, emb/tp] output (ids clamp to its last row), so the
+            # stage's memory is measured without the 0.55 GiB of real embedding weights.
+            import torch
+
+            self.embed = TtParallelEmbedding(
+                mesh_device=mesh_device,
+                vocab_size=ttnn.TILE_SIZE,
+                emb_dim=config.hidden_size,
+                torch_weight=torch.randn(ttnn.TILE_SIZE, config.hidden_size, dtype=torch.bfloat16),
+                sp_axis=sp_axis,
+                tp_axis=tp_axis,
+            )
+        elif is_first_rank:
             self.embed = TtParallelEmbedding(
                 mesh_device=mesh_device,
                 vocab_size=config.vocab_size,
@@ -215,14 +271,9 @@ class TtKimiK3Transformer(LightweightModule):
             )
 
         # The KDA carries live in the engine-owned `KdaStates` slabs (one per rank, every slot and
-        # layer), handed over by the runtime at `compile()`. The model owns only one scratch carry,
-        # the state every KDA layer runs on: allocated once so a capture can bake in its address,
-        # from the same geometry the slabs use, and before the layers so each gets it at construction.
+        # layer), handed over by the runtime at `compile()`; the KDA layers read and write them in place.
         self.kda_states: KdaStates | None = None
-        self.kda_scratch: KdaState | None = None
-        if self.schedule.rank_kda_layer_ids():
-            geometry = kimi_k3_kda_geometry(mesh_device.shape, sp_axis, tp_axis)
-            self.kda_scratch = allocate_native_state(mesh_device, geometry)
+        self.has_kda_layers = bool(self.schedule.rank_kda_layer_ids())
 
         self.layers = []
         for local_idx in range(num_layers):
@@ -237,7 +288,6 @@ class TtKimiK3Transformer(LightweightModule):
                 layer_idx=layer_idx,
                 schedule=self.schedule,
                 seq_len=seq_len,
-                kda_scratch=self.kda_scratch,
                 sp_axis=sp_axis,
                 tp_axis=tp_axis,
                 num_links=num_links,
@@ -250,6 +300,7 @@ class TtKimiK3Transformer(LightweightModule):
                 is_balanced=is_balanced,
                 first_layer_idx=first_layer_idx,
                 tp_shard_kv=tp_shard_kv,
+                sparse_kv_cache_format=sparse_kv_cache_format,
             )
             self.layers.append(
                 TtKimiK3Block(
@@ -269,6 +320,8 @@ class TtKimiK3Transformer(LightweightModule):
                     gate_fallback_mode=gate_fallback_mode,
                     weight_cache_path=weight_cache_path,
                     kv_only=kv_only_last_layer and is_last,
+                    forward_chunks=forward_chunks,
+                    moe_impl=moe_impl,
                     **block_kwargs,
                 )
             )
@@ -289,6 +342,9 @@ class TtKimiK3Transformer(LightweightModule):
             if layer_state and not (kv_only_last_layer and is_last):
                 mark_layer_cached(weight_cache_path, layer_idx)
 
+        # The MoE layers' implementation (tt/moe_impl.py; one for the whole model): the MoE block takes a packed forward's
+        # padding as a MoEBlockPacking, TtMoe as a PackedPadding (forward_packed; TtPrefillRuntime's traced path).
+        self.moe_is_block = any(getattr(layer, "moe_block", False) for layer in self.layers)
         self.norm = None
         if is_last_rank and build_tail and not kv_only_last_layer:
             self.norm = TtDistributedRmsNorm(
@@ -309,8 +365,8 @@ class TtKimiK3Transformer(LightweightModule):
         Required by `TtPrefillRuntime._prepare_trace`, which calls this unconditionally when
         PREFILL_USE_TRACE=1; without it the runner dies with AttributeError during compile().
 
-        Kimi-K3 is trace-eligible for the reason `TtPrefillTransformer.set_trace_controller` gives:
-        its attention is KDA or dense MLA, never a sparse/DSA indexer. Its KDA carries are
+        Kimi-K3 is trace-eligible for the reasons `TtPrefillTransformer.set_trace_controller` gives
+        for dense and sparse/DSA MLA (K3.1's indexer reads its per-chunk scalars on device). Its KDA carries are
         capture-safe for every user slot: they live at fixed addresses in the engine's `KdaStates`
         slabs and every load and store selects the slot on device from `metadata[0]`, the way MLA
         selects its KV slot, so one capture serves any slot the request is on (#59977).
@@ -385,6 +441,114 @@ class TtKimiK3Transformer(LightweightModule):
         sealed = ttnn.slice(packed, [0, 1, 0, 0], [1, planes, tokens, width]) if planes > 1 else None
         return live, sealed
 
+    def _take_media_hook(self, media_refs):
+        """The runtime's one-shot ``media_refs_hook``, or the explicit argument. The hook is cleared first, so a
+        refused forward does not leave it armed for the next one."""
+        hooked, self.media_refs_hook = self.media_refs_hook, None
+        if hooked and media_refs:
+            raise ValueError("media refs were passed as an argument and on the runtime hook")
+        return hooked or media_refs
+
+    def _check_media(self, media_refs) -> None:
+        """Refuse media refs this rank cannot splice, before any device work."""
+        if not media_refs:
+            return
+        if not self.is_first_rank:
+            raise ValueError("media is spliced on the first rank only")
+        if self.is_balanced:
+            # plan_media_splice places rows by the block-cyclic chunk layout; a balanced layout reorders positions.
+            raise ValueError("a Kimi media splice needs the block-cyclic layout; is_balanced=True does not take media")
+
+    def _splice_media(self, hidden, chunks, media_refs, rows_of=None):
+        """Replace token embeddings at ``media_refs`` with image rows. First rank only.
+
+        ``hidden`` is the 1D embedding, ``[1, 1, rows, emb/tp]``. DeepSeek's embedding looks up each SP rank's own
+        positions, so the splice is ``by_position`` (no extra collective). ``rows_of(ref)`` gives a ref's rows; by
+        default they are read from ``media_embedding_reader``, and a chunk whose media can't be served fails alone
+        (fetch_media, report_failed).
+        """
+        if not media_refs:
+            return hidden
+        self._check_media(media_refs)
+        failed = {}
+        if rows_of is None:
+            if self.media_embedding_reader is None:
+                raise ValueError("media refs need a media_embedding_reader")
+            media_refs, rows_of, failed = fetch_media(
+                self.media_embedding_reader,
+                self.embed.emb_dim,
+                media_refs,
+                self.chunk_failure_sink,
+                self.media_failures,
+            )
+        if self._media_splice is None:
+            shape = tuple(self.mesh_device.shape)
+            self._media_splice = KimiMediaSplice(
+                self.mesh_device,
+                hidden=self.embed.emb_dim,
+                sp=shape[self.sp_axis],
+                mesh_shape=shape,
+                sp_axis=self.sp_axis,
+                tp_axis=self.tp_axis,
+                reader=self.media_embedding_reader,
+            )
+        out = self._media_splice.apply(hidden, chunks, media_refs, rows_of=rows_of)
+        report_failed(chunks, failed, self.chunk_failure_sink, self.media_failures)
+        return out
+
+    def enable_traced_media(self, s_total: int) -> None:
+        """Allocate the traced splice's persistent buffers for a packed forward of ``s_total`` positions. First rank
+        only, and before the runtime's warm passes and capture: a buffer allocated after a capture can land on the
+        trace's intermediates, and the warm pass compiles the splice against these buffers."""
+        if not self.is_first_rank:
+            raise ValueError("media is spliced on the first rank only")
+        if self.is_balanced:
+            raise ValueError("a Kimi media splice needs the block-cyclic layout; is_balanced=True does not take media")
+        if self.traced_media is None:
+            shape = tuple(self.mesh_device.shape)
+            self.traced_media = KimiMediaSplice(
+                self.mesh_device,
+                hidden=self.embed.emb_dim,
+                sp=shape[self.sp_axis],
+                mesh_shape=shape,
+                sp_axis=self.sp_axis,
+                tp_axis=self.tp_axis,
+                reader=self.media_embedding_reader,
+                s_total=s_total,
+            )
+
+    def warm_media(self, refs, chunk_size: int, n_chunks: int) -> None:
+        """Compile the splice for the table shape ``refs`` need: embed zeros, splice zero rows, free the result. Does
+        not run the layers or read the store: the program cache keys on shapes only. The splice's buffers stay
+        allocated for serving.
+
+        The id block is ``[sp, 1, n * chunk_size / sp]``, sharded on dim 0, the same upload as
+        ``input_prep._upload_ids``.
+        """
+        shape = tuple(self.mesh_device.shape)
+        sp = shape[self.sp_axis]
+        local = n_chunks * chunk_size // sp
+        ids = ttnn.from_torch(
+            torch.zeros(sp, 1, local, dtype=torch.int32),
+            device=self.mesh_device,
+            dtype=ttnn.uint32,
+            layout=ttnn.ROW_MAJOR_LAYOUT,
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            mesh_mapper=ttnn.ShardTensor2dMesh(
+                self.mesh_device, mesh_shape=shape, dims=mesh_shard_dims(0, self.sp_axis)
+            ),
+        )
+        zeros = np.zeros((chunk_size, self.embed.emb_dim), np.uint16)
+        hidden = ttnn.unsqueeze_to_4D(self.embed(ids))
+        hidden = self._splice_media(
+            hidden,
+            [PrefillChunk(k, 0, chunk_size) for k in range(n_chunks)],
+            refs,
+            rows_of=lambda ref: zeros[: ref.num_tokens],
+        )
+        ttnn.deallocate(hidden)
+        ttnn.deallocate(ids)
+
     def forward(
         self,
         token_ids,
@@ -411,8 +575,15 @@ class TtKimiK3Transformer(LightweightModule):
         input_is_embedded: bool = False,
         provided_levels: int = 0,
         mtp_geometry=None,
+        chunks: Optional[list] = None,
+        mtp_unions: Optional[list] = None,
+        ack_records: Optional[list] = None,
+        media_refs=(),
     ):
         """Run this rank's layers. Returns the post-norm hidden state, or the raw one mid-pipeline.
+
+        ``media_refs``: first rank only, the forward's MediaRefs. Their positions take stored image
+        rows instead of the token embedding. Empty leaves the embedding unchanged.
 
         `layer_tap(local_idx, hidden)` fires after each layer with the LIVE residual — which under
         AttnRes is the running sum, and is exactly what the vLLM traces record as
@@ -424,6 +595,7 @@ class TtKimiK3Transformer(LightweightModule):
         with that read, reported as the layer before it: under AttnRes a new read site would need its
         own query. `hidden` is borrowed from the stream, so use or copy it before returning.
         """
+        media_refs = self._take_media_hook(media_refs)
         attn_input_tap = None
         if on_layer_hidden is not None:
             first = self.first_layer_idx
@@ -431,8 +603,6 @@ class TtKimiK3Transformer(LightweightModule):
             def attn_input_tap(local_idx, hidden):
                 on_layer_hidden(first + local_idx - 1, hidden)
 
-        if index_kv_cache is not None:
-            raise ValueError("Kimi-K3 has no DSA indexer; index_kv_cache must be None")
         if return_intermediates:
             raise NotImplementedError("Kimi-K3 does not implement return_intermediates")
         if (
@@ -443,14 +613,44 @@ class TtKimiK3Transformer(LightweightModule):
             or mtp_geometry is not None
         ):
             raise ValueError("Kimi-K3 has no MTP predictor; MTP forward arguments must be left at their defaults")
+        if chunks is not None:
+            if metadata is not None or metadata_msg is not None:
+                raise ValueError("a Kimi-K3 packed forward reads no single-chunk metadata")
+            return self.forward_packed(
+                token_ids,
+                kvpe_cache,
+                chunks,
+                d2h_service=d2h_service,
+                ack_records=ack_records,
+                index_kv_cache=index_kv_cache,
+                on_layer_complete=on_layer_complete,
+                on_layer_hidden=on_layer_hidden,
+                rope_tensors=rope_tensors,
+                layer_tap=layer_tap,
+                media_refs=media_refs,
+            )
+        if index_kv_cache is not None and not self.has_indexer:
+            raise ValueError("Kimi-K3 has no DSA indexer; index_kv_cache must be None")
+        if index_kv_cache is None and self.has_indexer and self.schedule.num_mla_layers:
+            raise ValueError("Kimi-K3.1's DSA layers write and read an indexer key cache; pass index_kv_cache")
         # The constructor argument is the channel `TtPrefillTransformer` uses (it reads
         # `self.padding_side` and takes no per-call value), so defaulting the keyword to "right"
         # here made a `padding_side="left"` model mask the wrong end of every chunk.
         if padding_side is None:
             padding_side = self.padding_side
+        self._check_media(media_refs)
+        if media_refs and (actual_start is None or actual_end is None):
+            raise ValueError("a Kimi media splice needs the chunk's host bounds (actual_start, actual_end)")
 
         if self.is_first_rank:
             hidden, inherited = ttnn.unsqueeze_to_4D(self.embed(token_ids)), None
+            if media_refs:
+                hidden = self._splice_media(hidden, [PrefillChunk(cache_user_id, actual_start, actual_end)], media_refs)
+            if self.inbound_planes > 1:
+                # A first rank past layer 0 exists only under the runner's PREFILL_PP_LAYER_OFFSET (capacity
+                # probes): it takes tokens, so no upstream rank sends the sealed snapshots. Stand copies of the
+                # live stream in for them, at the shape and sharding the D2D receive would give.
+                inherited = ttnn.concat([hidden] * (self.inbound_planes - 1), dim=1)
         else:
             hidden, inherited = self._unpack_handoff(token_ids)
         residual = self._residual_factory(hidden, inherited)
@@ -468,7 +668,7 @@ class TtKimiK3Transformer(LightweightModule):
         # below. A rank without KDA layers builds nothing.
         kda_scalars, owned_scalars = (
             build_kda_scalars(self.mesh_device, metadata, cache_user_id, actual_start, actual_end)
-            if self.kda_scratch is not None
+            if self.has_kda_layers
             else (None, ())
         )
         try:
@@ -476,6 +676,7 @@ class TtKimiK3Transformer(LightweightModule):
                 ctx = K3AttnContext(
                     rope_tensors=rope_tensors,
                     kvpe_cache=kvpe_cache,
+                    index_kv_cache=index_kv_cache,
                     cache_layer_idx=self.schedule.kv_slot(local_idx),
                     cache_user_id=cache_user_id,
                     actual_start=actual_start,
@@ -511,5 +712,193 @@ class TtKimiK3Transformer(LightweightModule):
             # to the last rank. Hand the live stream and the sealed set on instead.
             return self._pack_handoff(*residual.handoff())
 
+        hidden = residual.finish()
+        return self.norm(hidden) if self.norm is not None else hidden
+
+    def forward_packed(
+        self,
+        token_ids,
+        kvpe_cache,
+        chunks: Optional[list],
+        index_kv_cache=None,
+        on_layer_complete: Optional[Callable] = None,
+        on_layer_hidden: Optional[Callable] = None,
+        metadata: Optional[list] = None,
+        padding_config=None,
+        rope_tensors=None,
+        layer_tap: Optional[Callable] = None,
+        seed_indexer_indices=None,
+        zero_pad: bool = False,
+        active_chunks: Optional[int] = None,
+        d2h_service=None,
+        ack_records: Optional[list] = None,
+        media_refs=(),
+    ):
+        """One packed forward of ``chunks`` (PrefillChunk, forward_chunks of them, any users at any depth): every
+        layer runs its attention once per non-empty chunk against that chunk's slot and offset (MLA: its KV slab;
+        KDA: its slot's carry in the engine's slabs), then its FFN once over every chunk's rows
+        (TtKimiK3Block.forward_packed). One AttnRes walk covers all rows: its state is per token.
+
+        Any pipeline rank. The handoff is forward()'s with every chunk's rows: a first rank embeds the forward's
+        tokens, a later rank takes the upstream packed activation (``[1, planes, n * chunk_local, emb/tp]``: the live
+        stream and the sealed AttnRes snapshots, each over all n chunks' rows back to back per SP chip), and a
+        non-last rank returns its own the same way. AttnRes state is per token, so the planes need nothing per chunk;
+        the KDA carries live per slot in this rank's own slabs.
+
+        on_layer_complete: ``(global layer index, chunk)`` once per non-empty chunk per layer.
+        layer_tap: ``(local_idx, hidden)`` after each layer with the live residual over every chunk's rows, as in
+            forward().
+        zero_pad: zero each chunk's KV pad window as it is written, acking only through d2h_service.
+        d2h_service / ack_records: one persistent 12 B record per chunk position, sent by each layer for every
+            running position (TtKimiK3Block.forward_packed).
+        index_kv_cache: K3.1's DSA indexer key cache (None on K3). Each DSA layer runs its own indexer per chunk, as
+            in forward(): the chunk's index-key write and top-k against that chunk's slot and prefix.
+        seed_indexer_indices: part of the shared packed contract (GLM-5.3's indexer reuse). No K3 or K3.1 layer reuses
+            another's top-k, so none cross a pipeline boundary and it must be None.
+        media_refs: first rank only, stored image rows spliced over the token embeddings at those positions.
+            Empty leaves the embedding unchanged. A traced packed forward takes none: with ``traced_media`` it
+            splices what the runtime staged into those buffers before the replay (TtKimiK3Runtime.prefill_forward).
+        metadata / padding_config: the traced form. One ``(slot, actual_start, actual_end)`` device triple per
+            chunk position replaces ``chunks`` (then None), and the runtime's persistent PackedPadding replaces the
+            one built from the chunks. No host acks. Without ``active_chunks`` every position runs (an empty one points
+            at a scratch slot and its ack record names no chunk).
+        active_chunks: traced form only. The first ``active_chunks`` positions hold the forward's real chunks and the
+            rest are empty (validate_chunks puts empties at the tail). The empty tail skips its attention, so it
+            writes no KV, index key or KDA state, and its rows pass through as in the eager form. None: every
+            position runs (TtPrefillRuntime captures one forward per real-chunk count when
+            packed_trace_skips_empty_positions).
+
+        Returns the post-norm hidden state over all rows, or None with kv_only_last_layer.
+        """
+        media_refs = self._take_media_hook(media_refs)
+        traced = metadata is not None
+        n = len(metadata) if traced else len(chunks)
+        if n != self.forward_chunks:
+            raise ValueError(f"{n} chunks for a model built for {self.forward_chunks}")
+        if seed_indexer_indices is not None:
+            raise ValueError("Kimi-K3 passes no indexer indices between ranks; seed_indexer_indices must be None")
+        if index_kv_cache is not None and not self.has_indexer:
+            raise ValueError("Kimi-K3 has no DSA indexer; index_kv_cache must be None")
+        if index_kv_cache is None and self.has_indexer and self.schedule.num_mla_layers:
+            raise ValueError("Kimi-K3.1's DSA layers write and read an indexer key cache; pass index_kv_cache")
+        if traced and (padding_config is None or on_layer_complete is not None):
+            raise ValueError("a traced packed forward takes the persistent padding_config and no host acks")
+        if active_chunks is not None and not (traced and 1 <= active_chunks <= n):
+            raise ValueError(f"active_chunks={active_chunks} needs the traced form and 1..{n}")
+        if d2h_service is not None and on_layer_complete is not None:
+            raise ValueError("d2h_service and on_layer_complete are mutually exclusive ack transports")
+        if media_refs and traced:
+            raise ValueError(
+                "a traced Kimi forward takes no media refs; the runtime stages them into traced_media before the replay"
+            )
+        self._check_media(media_refs)
+
+        attn_input_tap = None
+        if on_layer_hidden is not None:
+            first = self.first_layer_idx
+
+            def attn_input_tap(local_idx, hidden):
+                on_layer_hidden(first + local_idx - 1, hidden)
+
+        if self.is_first_rank:
+            hidden, inherited = ttnn.unsqueeze_to_4D(self.embed(token_ids)), None  # [1, 1, n * chunk_local, emb/tp]
+            if media_refs:
+                hidden = self._splice_media(hidden, chunks, media_refs)
+            elif traced and self.traced_media is not None:
+                embedded, hidden = hidden, splice_media(hidden, self.traced_media.buffers)
+                ttnn.deallocate(embedded)
+            if self.inbound_planes > 1:
+                # A capacity probe past layer 0 (PREFILL_PP_LAYER_OFFSET), as in forward: no upstream rank sends the
+                # sealed snapshots, so copies of the live stream stand in for them.
+                inherited = ttnn.concat([hidden] * (self.inbound_planes - 1), dim=1)
+        else:
+            hidden, inherited = self._unpack_handoff(token_ids)
+        residual = self._residual_factory(hidden, inherited)
+        assert residual.num_sealed == self.inbound_planes - 1, (
+            f"rank starting at layer {self.first_layer_idx} opened with {residual.num_sealed} sealed snapshots, "
+            f"expected {self.inbound_planes - 1}"
+        )
+        rows = hidden.shape[2] // n
+        sp_factor = tuple(self.mesh_device.shape)[self.sp_axis]
+        if traced:
+            active = n if active_chunks is None else active_chunks
+            empty = [k >= active for k in range(n)]
+        else:
+            empty = [c.is_empty for c in chunks]
+        if not traced:
+            # One MoE padding for every layer of the forward: the MoE block's planner reads the chunks themselves
+            # (MoEBlockPacking); TtMoe's PackedPadding is None when every row is real.
+            if self.moe_is_block:
+                from models.demos.deepseek_v3_d_p.tt.moe_block.moe_block_ffn import MoEBlockPacking
+
+                padding_config = MoEBlockPacking(chunks=list(chunks))
+            else:
+                padding_config = packed_padding(self.mesh_device, chunks, sp_factor, rows, sp_axis=self.sp_axis)
+
+        # Each chunk's KDA scalars, built once per forward like the single-chunk path builds them once per
+        # chunk: borrowed from its metadata when traced, uploaded from its host ints when eager.
+        ctxs, owned = [], []
+        try:
+            for k in range(n):
+                chunk = None if traced else chunks[k]
+                if empty[k]:
+                    ctxs.append(None)
+                    continue
+                slot = 0 if traced else chunk.slot_id
+                start = None if traced else chunk.actual_start
+                end = None if traced else chunk.actual_end
+                kda_scalars = None
+                if self.has_kda_layers:
+                    kda_scalars, owned_k = build_kda_scalars(
+                        self.mesh_device, metadata[k] if traced else None, slot, start, end
+                    )
+                    owned.extend(owned_k)
+                ctxs.append(
+                    dict(
+                        rope_tensors=rope_tensors,
+                        kvpe_cache=kvpe_cache,
+                        # K3.1: each DSA layer writes this chunk's indexer keys to its own slot and runs its own
+                        # top-k over the chunk's prefix, so nothing indexer-related crosses chunks or layers.
+                        index_kv_cache=index_kv_cache,
+                        cache_user_id=slot,
+                        actual_start=start,
+                        actual_end=end,
+                        metadata=metadata[k] if traced else None,
+                        kda_scalars=kda_scalars,
+                        kda_states=self.kda_states,
+                    )
+                )
+
+            for local_idx, layer in enumerate(self.layers):
+                cache_layer_idx = self.schedule.kv_slot(local_idx)
+                layer_ctxs = [None if c is None else K3AttnContext(cache_layer_idx=cache_layer_idx, **c) for c in ctxs]
+                layer.forward_packed(
+                    residual,
+                    layer_ctxs,
+                    empty,
+                    on_layer_complete=(
+                        None
+                        if on_layer_complete is None
+                        else (lambda layer_idx, k: on_layer_complete(layer_idx, chunks[k]))
+                    ),
+                    packed_padding_config=padding_config,
+                    attn_input_tap=attn_input_tap,
+                    zero_pad=zero_pad,
+                    d2h_service=d2h_service,
+                    ack_records=ack_records,
+                )
+                if layer_tap is not None and not layer.kv_only:
+                    layer_tap(local_idx, residual.current())
+        finally:
+            for scalar in owned:
+                ttnn.deallocate(scalar)
+            if not traced and padding_config is not None:
+                padding_config.deallocate()
+
+        if self.kv_only_last_layer:
+            residual.discard()
+            return None
+        if not self.is_last_rank:
+            return self._pack_handoff(*residual.handoff())
         hidden = residual.finish()
         return self.norm(hidden) if self.norm is not None else hidden

@@ -8,7 +8,6 @@ import json
 import math
 import os
 import random
-import struct
 import sys
 import threading
 import time
@@ -23,8 +22,10 @@ from loguru import logger
 import ttnn
 from models.demos.common.prefill.adapter import DEFAULT_MODEL, get_adapter
 from models.demos.common.prefill.chunk_layout import pack_forward_tokens, rotate_chunk_tokens
+from models.demos.common.prefill.media.stub_keys import stub_media_key
 from models.demos.common.prefill.prefill_chunk import (
     SHUTDOWN_WORD,
+    MediaRef,
     PrefillChunk,
     check_packed_forward_support,
     metadata_size_bytes,
@@ -32,6 +33,7 @@ from models.demos.common.prefill.prefill_chunk import (
     packed_forward_capabilities,
     pad_chunks,
     sentinel_metadata,
+    validate_media_refs,
 )
 from models.demos.common.prefill.runners.layer_completion_ring_reader import (
     chunk_key,
@@ -40,6 +42,7 @@ from models.demos.common.prefill.runners.layer_completion_ring_reader import (
     wait_for_layer_completions,
 )
 from models.demos.common.prefill.runners.migration import (
+    _host_tag_int,
     is_per_host_storage,
     migration_table_path,
     rank_scoped_device_map_path,
@@ -47,11 +50,14 @@ from models.demos.common.prefill.runners.migration import (
 from models.demos.common.prefill.runners.runner_utils import (
     MTP_PAD_TOKEN_ID,
     h2d_row_len,
+    install_crash_diagnostics,
     load_trace_token_ids,
     num_mtp_tokens,
     resolve_trace_dir,
 )
+from models.demos.common.prefill.runners.stage_layout import has_multi_host_stage, host_name_of_tag
 from models.demos.deepseek_v3_d_p.tt.mla.utils import mtp_lookahead_positions
+from models.demos.deepseek_v3_d_p.utils.chunk_config import prefill_chunk_tokens
 
 
 def _apply_manifest_env(manifest_path: str) -> dict:
@@ -108,29 +114,64 @@ def _apply_manifest_env(manifest_path: str) -> dict:
     return manifest
 
 
+def _parse_media(spec: str) -> list:
+    """PREFILL_PRODUCER_MEDIA "start:num_tokens,...": images sorted by position, not overlapping, within
+    PREFILL_MAX_SEQ_LEN."""
+    media = []
+    for item in filter(None, spec.split(",")):
+        start, sep, n = item.partition(":")
+        assert (
+            sep and start.isdigit() and n.isdigit() and int(n) > 0
+        ), f"PREFILL_PRODUCER_MEDIA item {item!r}: want start:num_tokens with num_tokens > 0"
+        media.append((int(start), int(n)))
+    for (s0, n0), (s1, _) in zip(media, media[1:]):
+        assert s1 >= s0 + n0, f"PREFILL_PRODUCER_MEDIA={spec!r}: images must be sorted and not overlap"
+    assert (
+        not media or sum(media[-1]) <= MAX_SEQ_LEN
+    ), f"PREFILL_PRODUCER_MEDIA={spec!r}: the last image ends past PREFILL_MAX_SEQ_LEN={MAX_SEQ_LEN}"
+    return media
+
+
 def _load_env_config(check_budget: bool = True) -> None:
-    global SP_AXIS, TP_AXIS, GLOBAL_MESH_SHAPE, CHUNK_SIZE, MAX_SEQ_LEN, NUM_LAYERS, ADAPTER, NUM_ACK_LAYERS, MTP_LEVELS
-    global MTP_DECODE_LEVELS, FORWARD_CHUNKS, CHUNK_METADATA_SIZE_BYTES
-    SP_AXIS = int(os.environ.get("PREFILL_SP", 8))
-    TP_AXIS = int(os.environ.get("PREFILL_TP", 4))
-    GLOBAL_MESH_SHAPE = (SP_AXIS, TP_AXIS)
-    CHUNK_SIZE = int(os.environ.get("PREFILL_CHUNK_SIZE", 5 * 1024))
+    global SP_FACTOR, CHUNK_SIZE, MAX_SEQ_LEN, NUM_LAYERS, ADAPTER, NUM_ACK_LAYERS, MTP_LEVELS
+    global MTP_DECODE_LEVELS, FORWARD_CHUNKS, H2D_METADATA_SIZE_BYTES, MEDIA_MAX_REFS, MEDIA, PASS_SCHEDULE
+    # The host payload is one row per SP chip, in SP order, whichever mesh axis SP runs on; the
+    # runner's H2D mapper places the rows, so the producer needs only the factor.
+    SP_FACTOR = int(os.environ.get("PREFILL_SP", 8))
+    CHUNK_SIZE = prefill_chunk_tokens()
     # Tokens per forward, a multiple of the chunk size; must match the runner's.
     forward_tokens_budget = int(os.environ.get("PREFILL_FORWARD_TOKENS_BUDGET", CHUNK_SIZE))
     assert not check_budget or (
         forward_tokens_budget >= CHUNK_SIZE and forward_tokens_budget % CHUNK_SIZE == 0
     ), f"PREFILL_FORWARD_TOKENS_BUDGET={forward_tokens_budget} must be a multiple of PREFILL_CHUNK_SIZE={CHUNK_SIZE}"
     FORWARD_CHUNKS = max(forward_tokens_budget // CHUNK_SIZE, 1)
-    CHUNK_METADATA_SIZE_BYTES = metadata_size_bytes(FORWARD_CHUNKS)
+    MAX_SEQ_LEN = int(os.environ.get("PREFILL_MAX_SEQ_LEN", CHUNK_SIZE * 16))
+    # Must match the runner's. PREFILL_PRODUCER_MEDIA="start:num_tokens,..." places synthetic images at those prompt
+    # positions of every request; the runner reads them from the metadata as the engine would send them.
+    MEDIA_MAX_REFS = int(os.environ.get("PREFILL_MEDIA_MAX_REFS", 0))
+    assert MEDIA_MAX_REFS >= 0, f"PREFILL_MEDIA_MAX_REFS={MEDIA_MAX_REFS} must be >= 0"
+    H2D_METADATA_SIZE_BYTES = metadata_size_bytes(FORWARD_CHUNKS, MEDIA_MAX_REFS)
+    MEDIA = _parse_media(os.environ.get("PREFILL_PRODUCER_MEDIA", ""))
+    assert not MEDIA or MEDIA_MAX_REFS, "PREFILL_PRODUCER_MEDIA needs PREFILL_MEDIA_MAX_REFS > 0"
+    # Every chunk of a forward may sit at the same positions (one per slot), so size K for the busiest window.
+    most = max(
+        (sum(s < e - 1 + CHUNK_SIZE and s + n > e - 1 for s, n in MEDIA) for e in (s + n for s, n in MEDIA)), default=0
+    )
+    assert FORWARD_CHUNKS * most <= MEDIA_MAX_REFS, (
+        f"PREFILL_PRODUCER_MEDIA: a chunk can overlap {most} images, so a forward of {FORWARD_CHUNKS} chunks needs "
+        f"PREFILL_MEDIA_MAX_REFS >= {FORWARD_CHUNKS * most}, not {MEDIA_MAX_REFS}"
+    )
     MTP_LEVELS = int(os.environ.get("PREFILL_MTP_LEVELS", 0))
     # Decode's level count: the levels past MTP_LEVELS are table aliases of level 0's rows, acked with it.
     MTP_DECODE_LEVELS = int(os.environ.get("PREFILL_MTP_DECODE_LEVELS", MTP_LEVELS))
-    MAX_SEQ_LEN = int(os.environ.get("PREFILL_MAX_SEQ_LEN", CHUNK_SIZE * 16))
     ADAPTER = get_adapter(os.environ.get("PREFILL_MODEL", DEFAULT_MODEL))
     # Default from the adapter's own depth (see prefill_runner.py's MODEL_CFG.NUM_LAYERS
     # pattern) rather than a literal -- a hardcoded default silently under-covers any model
     # deeper than that literal when a manifest omits PREFILL_NUM_LAYERS.
-    NUM_LAYERS = int(os.environ.get("PREFILL_NUM_LAYERS", ADAPTER.model_config.NUM_LAYERS))
+    # A looped model (GLM-5.4) counts layer PASSES, as the runner does (prefill_runner.MODEL_POSITIONS).
+    PASS_SCHEDULE = ADAPTER.pipeline_schedule()
+    model_depth = len(PASS_SCHEDULE) if PASS_SCHEDULE is not None else ADAPTER.model_config.NUM_LAYERS
+    NUM_LAYERS = int(os.environ.get("PREFILL_NUM_LAYERS", model_depth))
     NUM_ACK_LAYERS = NUM_LAYERS
 
 
@@ -138,8 +179,20 @@ def _load_env_config(check_budget: bool = True) -> None:
 _load_env_config(check_budget=False)
 
 
-def _pack_metadata(slot_id: int, actual_start: int, actual_end: int) -> bytes:
-    return struct.pack("<3I", slot_id, actual_start, actual_end)
+def _media_refs(chunks, prompt_lens) -> list:
+    """A ref for each image (MEDIA) a chunk overlaps, if its request holds the image: like the engine's admit, an
+    image must end before the prompt's last position. ``prompt_lens`` lists the non-empty chunks' prompt lengths."""
+    return [
+        MediaRef(k, start, start + n, stub_media_key(n, i))
+        for k, (c, prompt_len) in enumerate(zip(chunks, prompt_lens))
+        for i, (start, n) in enumerate(MEDIA)
+        if start + n < prompt_len and start < c.actual_end and start + n > c.actual_start
+    ]
+
+
+def _pack_metadata(chunks, refs=()) -> bytes:
+    validate_media_refs(refs, chunks)
+    return pack_forward_metadata(chunks, FORWARD_CHUNKS, refs, MEDIA_MAX_REFS)
 
 
 def _push(service, expect_bytes: int, tokens, mtp_tokens, metadata: bytes) -> None:
@@ -168,7 +221,7 @@ def _h2d_rows(tokens, actual_start: int = 0):
     # Same host-side reshuffle as the engine's H2D prefill connector: a chunk starting mid-slab (multi-turn
     # resume) is rotated so each SP chip receives the tokens the KV writer places on it (identity when the
     # start is chunk-aligned).
-    sp = GLOBAL_MESH_SHAPE[0]
+    sp = SP_FACTOR
     stride = h2d_row_len(CHUNK_SIZE, sp)
     assert len(tokens) == CHUNK_SIZE, f"expected {CHUNK_SIZE} tokens, got {len(tokens)}"
     tokens = rotate_chunk_tokens(list(tokens), actual_start, sp)
@@ -178,7 +231,7 @@ def _h2d_rows(tokens, actual_start: int = 0):
 def _h2d_forward_rows(chunks, starts):
     """``[sp, 1, FORWARD_CHUNKS * CHUNK_SIZE / sp]`` rows of one packed forward: chip c gets slice c of every
     chunk's rotated tokens, in chunk order (pack_forward_tokens). One chunk gives _h2d_rows."""
-    sp = GLOBAL_MESH_SHAPE[0]
+    sp = SP_FACTOR
     assert all(len(t) == CHUNK_SIZE for t in chunks), f"every chunk is {CHUNK_SIZE} tokens"
     tokens = pack_forward_tokens(chunks, starts, sp)
     return _to_host_array(torch.tensor(tokens, dtype=torch.int64).view(sp, 1, len(tokens) // sp))
@@ -198,22 +251,55 @@ def _forward_payload(pushes: list, pool_of) -> tuple:
     if FORWARD_CHUNKS == 1:
         (p,) = pushes
         pool = pool_of(p.slot_id)
+        chunks = [PrefillChunk(p.slot_id, p.actual_start, p.actual_end)]
         return (
             _h2d_rows(_chunk_slice(pool, p.actual_start, p.actual_isl), p.actual_start),
             _mtp_rows(pool, p.actual_start, p.actual_isl, actual_end=p.actual_end),
-            _pack_metadata(p.slot_id, p.actual_start, p.actual_end),
+            _pack_metadata(chunks, _media_refs(chunks, [p.actual_isl])),
         )
+    pushes = _partial_runs_last(pushes)
     chunks = pad_chunks([PrefillChunk(p.slot_id, p.actual_start, p.actual_end) for p in pushes], FORWARD_CHUNKS)
     tokens = [_chunk_slice(pool_of(p.slot_id), p.actual_start, p.actual_isl) for p in pushes]
     tokens += [[1] * CHUNK_SIZE] * (FORWARD_CHUNKS - len(pushes))
     rows = _h2d_forward_rows(tokens, [c.actual_start for c in chunks])
-    return rows, None, pack_forward_metadata(chunks, FORWARD_CHUNKS)
+    refs = _media_refs(chunks, [p.actual_isl for p in pushes])
+    return rows, _forward_mtp_rows(pushes, pool_of), _pack_metadata(chunks, refs)
+
+
+def _partial_runs_last(pushes: list) -> list:
+    """``pushes`` with the slot runs that end in a partial chunk after the others. The MoE masks every pad row wherever
+    it sits (PackedPadding), but its dispatch loop stops at each chip's last real row, so trailing pad rows cost
+    nothing and pad rows ahead of a non-empty chunk still cost a loop pass (packed_routed_pad_rows). Whole runs
+    move, so each slot's chunks stay one run in order (validate_chunks); only a run's last chunk can be partial."""
+    runs = []
+    for p in pushes:
+        if runs and runs[-1][-1].slot_id == p.slot_id:
+            runs[-1].append(p)
+        else:
+            runs.append([p])
+    runs.sort(key=lambda run: run[-1].actual_end - run[-1].actual_start < CHUNK_SIZE)
+    return [p for run in runs for p in run]
+
+
+def _forward_mtp_rows(pushes: list, pool_of):
+    """``[sp, 1, FORWARD_CHUNKS * num_mtp_tokens]`` lookahead ids of a packed forward, sent after every chunk's ids:
+    chunk k's block (_mtp_rows) at ``k * num_mtp_tokens``, an empty chunk's all MTP_PAD_TOKEN_ID. None without MTP."""
+    n_mtp = num_mtp_tokens(MTP_LEVELS)
+    if not n_mtp:
+        return None
+    sp = SP_FACTOR
+    blocks = [_mtp_rows(pool_of(p.slot_id), p.actual_start, p.actual_isl, actual_end=p.actual_end) for p in pushes]
+    blocks += [np.full((sp, 1, n_mtp), MTP_PAD_TOKEN_ID, dtype=np.uint32)] * (FORWARD_CHUNKS - len(pushes))
+    return np.concatenate(blocks, axis=-1)
 
 
 def _shutdown_payload() -> tuple:
     """(token rows, MTP rows, metadata) of the SHUTDOWN sentinel: every metadata word is SHUTDOWN_WORD."""
     rows = _h2d_forward_rows([[1] * CHUNK_SIZE] * FORWARD_CHUNKS, [0] * FORWARD_CHUNKS)
-    return rows, _mtp_rows([], 0), sentinel_metadata(SHUTDOWN_WORD, FORWARD_CHUNKS)
+    mtp = _mtp_rows([], 0)
+    if mtp is not None:
+        mtp = np.concatenate([mtp] * FORWARD_CHUNKS, axis=-1)  # one block per chunk position
+    return rows, mtp, sentinel_metadata(SHUTDOWN_WORD, FORWARD_CHUNKS, MEDIA_MAX_REFS)
 
 
 def _mtp_rows(pool, actual_start: int, actual_isl=None, actual_end=None):
@@ -223,7 +309,7 @@ def _mtp_rows(pool, actual_start: int, actual_isl=None, actual_end=None):
     n_mtp = num_mtp_tokens(MTP_LEVELS)
     if not n_mtp:
         return None
-    sp = GLOBAL_MESH_SHAPE[0]
+    sp = SP_FACTOR
     stride = h2d_row_len(CHUNK_SIZE, sp)
     actual_end = actual_start + CHUNK_SIZE if actual_end is None else actual_end
     slots = mtp_lookahead_positions(actual_start, sp, stride, actual_end, MTP_LEVELS)
@@ -356,8 +442,10 @@ def _completion_layers_per_chunk(kv_table) -> int:
 
 
 def _completion_layer_bound(chunk_layers: int) -> int:
-    """Global ack-layer axis per chunk: the model's layers plus the rows acked past them (MTP, DFlash)."""
-    return NUM_LAYERS + (chunk_layers - NUM_ACK_LAYERS)
+    """Global ack-layer axis per chunk: the model's layers plus the rows acked past them (MTP, DFlash). A looped
+    model's later passes ack under ids past its layers (pass_schedule.loop_ack_id), which the axis also covers."""
+    bound = NUM_LAYERS + (chunk_layers - NUM_ACK_LAYERS)
+    return bound if PASS_SCHEDULE is None else max(bound, PASS_SCHEDULE.ack_id_bound)
 
 
 def _decode_bfp8_chunk(raw: bytes, head_dim: int) -> torch.Tensor:
@@ -476,6 +564,9 @@ class ProducerConfig:
     seed: int
     verify: bool
     pcc_threshold: float
+    # A single producer without verification (a perf-only leg) still drains every rank's layer acks, which time its
+    # chunks (CHUNK_RETIRE lines), and fails unless one ack per layer per chunk arrived.
+    drain_acks: bool = False
     interleave: str = "random"
     slot_lengths: dict = None
     multi_turn_prob: float = 0.0
@@ -512,6 +603,7 @@ def _config_from_env() -> ProducerConfig:
         mid_chunk_end_prob=float(os.environ.get("PREFILL_PRODUCER_MID_END_PROB", "0.0")),
         seed=int(os.environ.get("PREFILL_PRODUCER_SEED", "1234")),
         verify=os.environ.get("PREFILL_PRODUCER_CHECK_PCC", "0") == "1",
+        drain_acks=os.environ.get("PREFILL_PRODUCER_DRAIN_ACKS", "0") == "1",
         pcc_threshold=float(os.environ.get("PREFILL_STANDALONE_CHUNKED_PCC", "0.93")),
         interleave=interleave,
         multi_turn_prob=float(os.environ.get("PREFILL_PRODUCER_MULTI_TURN_PROB", "0.0")),
@@ -786,6 +878,8 @@ def _read_slot_kv_and_check_pcc(
         return _read_slot_kv_and_check_pcc_llama(table, device_map, slot_id, real_len, trace_dir)
     if ADAPTER.name == "gpt_oss_d_p":
         return _read_slot_kv_and_check_pcc_gpt_oss(table, device_map, slot_id, real_len, trace_dir, num_ranks)
+    if hasattr(ADAPTER, "read_slot_kv_and_check_pcc"):
+        return ADAPTER.read_slot_kv_and_check_pcc(table, device_map, slot_id, real_len, trace_dir)
     return _read_slot_kv_and_check_pcc_mla(table, device_map, slot_id, real_len, trace_dir)
 
 
@@ -803,25 +897,48 @@ def _has_index_config(table) -> bool:
     return _num_model_configs(table) > 1 and ADAPTER.cache_kind(1) == "index"
 
 
-def _read_chunks(table, device_map, config_id, layer, slot_id, positions) -> list:
-    """Raw bytes of the chunk at each position of one layer, from a single batched read."""
+# A [RING,RING] seam stage spans two hosts, so each layer's KV lies on chips of both: a validator reads the chunks
+# on its own host's chips and scores those positions (the other host's validator scores the rest). The table records
+# the host of every chip (``chip_host_tags``, see stage_layout.collapse_to_stages), which says whose chip it is.
+_MULTI_HOST_STAGES = has_multi_host_stage()
+
+
+def _local_host_name(multi_host_stages: bool):
+    """This process's host name as the table records it; None when no stage spans hosts (every chip is local)."""
+    return host_name_of_tag(_host_tag_int()) if multi_host_stages else None
+
+
+def _read_chunks(table, device_map, config_id, layer, slot_id, positions, local_host=None) -> list:
+    """Raw bytes of the chunk at each position of one layer, from a single batched read. ``local_host``: the
+    table's name for this host; a chunk whose chips the table places on another host comes back as None, and
+    every chunk on this host is read (a failing read raises)."""
     locs = [table.lookup(layer, pos, slot_id, config_id) for pos in positions]
     unique_ids = {}
     for loc in locs:
-        if loc.device_group_index not in unique_ids:
-            unique_ids[loc.device_group_index] = _resolve_unique_id(
-                table.get_device_group(loc.device_group_index).fabric_node_ids, device_map
+        if loc.device_group_index in unique_ids:
+            continue
+        nodes = list(table.get_device_group(loc.device_group_index).fabric_node_ids)
+        if local_host is not None:
+            nodes = [node for node in nodes if table.get_host(node) == local_host]
+        unique_ids[loc.device_group_index] = _resolve_unique_id(nodes, device_map) if nodes else None
+    present = [loc for loc in locs if unique_ids[loc.device_group_index] is not None]
+    sizes = [loc.size_bytes for loc in present]
+    blob = (
+        memoryview(
+            ttnn.experimental.disaggregation.read_dram_umd_batch(
+                [unique_ids[loc.device_group_index] for loc in present], [loc.noc_addr for loc in present], sizes
             )
-    sizes = [loc.size_bytes for loc in locs]
-    blob = memoryview(
-        ttnn.experimental.disaggregation.read_dram_umd_batch(
-            [unique_ids[loc.device_group_index] for loc in locs], [loc.noc_addr for loc in locs], sizes
         )
+        if present
+        else memoryview(b"")
     )
     chunks, offset = [], 0
-    for size in sizes:
-        chunks.append(blob[offset : offset + size])
-        offset += size
+    for loc in locs:
+        if unique_ids[loc.device_group_index] is None:
+            chunks.append(None)
+            continue
+        chunks.append(blob[offset : offset + loc.size_bytes])
+        offset += loc.size_bytes
     return chunks
 
 
@@ -838,12 +955,60 @@ def _prefetched(items, load):
             yield item, loaded
 
 
-def _read_kv_slice(table, device_map, config_id, layer, slot_id, read_len, head_dim, decode, *, start=0):
+def _read_kv_slice_masked(table, device_map, config_id, layer, slot_id, read_len, head_dim, decode, *, start=0):
+    """Rows of one cache slice and a bool mask of the rows this process could read. Rows on another host's chips
+    are NaN placeholders with ``available`` False; availability comes from the read path, never from the data."""
     from models.demos.minimax_m3.tt.attention.kv_cache import NUM_CONTIGUOUS_TOKENS_IN_DRAM_BANK
 
     positions = range(start, read_len, NUM_CONTIGUOUS_TOKENS_IN_DRAM_BANK)
-    rows = [decode(raw, head_dim) for raw in _read_chunks(table, device_map, config_id, layer, slot_id, positions)]
-    return torch.cat(rows, dim=0)[: read_len - start]
+    raws = _read_chunks(
+        table, device_map, config_id, layer, slot_id, positions, local_host=_local_host_name(_MULTI_HOST_STAGES)
+    )
+    rows = [None if raw is None else decode(raw, head_dim) for raw in raws]
+    available = torch.tensor([r is not None for r in rows]).repeat_interleave(NUM_CONTIGUOUS_TOKENS_IN_DRAM_BANK)
+    dtype = next((r.dtype for r in rows if r is not None), torch.float32)
+    rows = [
+        torch.full((NUM_CONTIGUOUS_TOKENS_IN_DRAM_BANK, head_dim), float("nan"), dtype=dtype) if r is None else r
+        for r in rows
+    ]
+    return torch.cat(rows, dim=0)[: read_len - start], available[: read_len - start]
+
+
+def _read_kv_slice(table, device_map, config_id, layer, slot_id, read_len, head_dim, decode, *, start=0):
+    """Rows of one cache slice, all of which must be readable from this host's chips. A two-host stage has rows
+    that are not; callers that can score a subset use _read_kv_slice_masked."""
+    rows, available = _read_kv_slice_masked(
+        table, device_map, config_id, layer, slot_id, read_len, head_dim, decode, start=start
+    )
+    if not bool(available.all()):
+        raise RuntimeError(
+            f"_read_kv_slice: config {config_id} layer {layer} slot {slot_id}: "
+            f"{int((~available).sum())} of {available.numel()} rows lie on another host's chips; "
+            "use _read_kv_slice_masked to score the rows this host can read"
+        )
+    return rows
+
+
+def _visible_mask(device_rows: torch.Tensor, available: torch.Tensor, what: str) -> torch.Tensor:
+    """The rows to score: those ``available`` (read from this host's chips, see _read_kv_slice_masked). A host that
+    scores no row has not validated its share, and a NaN in a row that was read is corrupt data; both raise
+    instead of passing an empty or NaN-dropping comparison."""
+    if not bool(available.any()):
+        raise RuntimeError(f"{what}: none of the {available.numel()} rows lie on this host's chips, nothing to score")
+    bad = torch.isnan(device_rows[available].float()).any(dim=-1)
+    if bool(bad.any()):
+        raise RuntimeError(f"{what}: {int(bad.sum())} of the {int(available.sum())} rows read from the device are NaN")
+    if not bool(available.all()):
+        logger.info(
+            f"[producer]   {what}: scoring the {int(available.sum())}/{available.numel()} rows on this host's chips"
+        )
+    return available
+
+
+def _visible_rows(device_rows: torch.Tensor, available: torch.Tensor, golden: torch.Tensor, what: str):
+    """Drop the rows a seam-stage validator could not read from both sides."""
+    mask = _visible_mask(device_rows, available, what)
+    return device_rows[mask], golden[mask]
 
 
 def _golden_pe_as_device(golden_pe, layout: str):
@@ -856,7 +1021,7 @@ def _golden_pe_as_device(golden_pe, layout: str):
 
 
 def _kvpe_pcc_vs_golden(golden, device_kv, kv_lora: int, golden_pe_layout: str = "half_split"):
-    from tests.ttnn.utils_for_testing import comp_pcc
+    from tt_py_test_utils_common.utils_for_testing import comp_pcc
 
     _, pcc_nope = comp_pcc(golden[:, :kv_lora], device_kv[:, :kv_lora])
     _, pcc_pe = comp_pcc(_golden_pe_as_device(golden[:, kv_lora:], golden_pe_layout), device_kv[:, kv_lora:])
@@ -907,20 +1072,24 @@ def _check_mtp_kv_slots(
             _resolve_unique_id(table.get_device_group(loc0.device_group_index).fabric_node_ids, device_map)
         except KeyError:
             continue
-        kv = _read_kv_slice(
+        kv, available = _read_kv_slice_masked(
             table, device_map, 0, layer, slot_id, read_end, head_dim, _decode_kv_chunk, start=first_pos
-        )[skip_rows : skip_rows + cmp_len]
-        assert torch.isfinite(kv).all(), f"MTP level {k} KV (layer {layer}) has non-finite entries"
-        assert kv.abs().max() > 0, (
+        )
+        kv, available = kv[skip_rows : skip_rows + cmp_len], available[skip_rows : skip_rows + cmp_len]
+        # A two-host stage: the rows on the other host's chips belong to its validator.
+        local_kv = kv[_visible_mask(kv, available, f"MTP level {k} KV (layer {layer})")]
+        assert torch.isfinite(local_kv).all(), f"MTP level {k} KV (layer {layer}) has non-finite entries"
+        assert local_kv.abs().max() > 0, (
             f"MTP level {k} KV slot (layer {layer}) is all zeros over {span}: the level never "
             f"wrote it (cache slot never reached, or the level did not run)."
         )
-        logger.info(f"[producer] slot {slot_id} MTP level {k} (layer {layer:>2}) KV max|.|={kv.abs().max():.4f}")
-        per_level.append((k, kv))
+        logger.info(f"[producer] slot {slot_id} MTP level {k} (layer {layer:>2}) KV max|.|={local_kv.abs().max():.4f}")
+        per_level.append((k, kv, available))
     for i in range(len(per_level)):
         for j in range(i + 1, len(per_level)):
-            (a, ka), (b, kb) = per_level[i], per_level[j]
-            assert not torch.equal(ka, kb), (
+            (a, ka, avail_a), (b, kb, avail_b) = per_level[i], per_level[j]
+            both = avail_a & avail_b
+            assert not both.any() or not torch.equal(ka[both], kb[both]), (
                 f"MTP levels {a} and {b} wrote IDENTICAL KV over {span}: they are sharing one "
                 f"cache slot (level k must write slot NUM_LAYERS+k)."
             )
@@ -930,14 +1099,19 @@ def _check_mtp_kv_slots(
     )
     # Decode reads its later levels through their own rows, so read them that way too: they must return
     # level 0's KV bit for bit, which is what the golden scores below.
-    level0_kv = dict(per_level).get(0)
-    if level0_kv is not None and MTP_DECODE_LEVELS > MTP_LEVELS:
+    level0 = next(((kv, available) for k, kv, available in per_level if k == 0), None)
+    if level0 is not None and MTP_DECODE_LEVELS > MTP_LEVELS:
         for k in range(MTP_LEVELS, MTP_DECODE_LEVELS):
             layer = NUM_LAYERS + k
-            alias_kv = _read_kv_slice(
+            level0_kv, on_host = level0
+            alias_kv, alias_available = _read_kv_slice_masked(
                 table, device_map, 0, layer, slot_id, read_end, head_dim, _decode_kv_chunk, start=first_pos
-            )[skip_rows : skip_rows + cmp_len]
-            assert torch.equal(alias_kv, level0_kv), (
+            )
+            alias_kv, alias_available = (
+                alias_kv[skip_rows : skip_rows + cmp_len],
+                alias_available[skip_rows : skip_rows + cmp_len],
+            )
+            assert torch.equal(alias_available, on_host) and torch.equal(alias_kv[on_host], level0_kv[on_host]), (
                 f"MTP decode level {k} (layer {layer}) reads back different KV than level 0's row over {span}, "
                 f"though the table gives both the same addresses: something wrote that memory between the reads."
             )
@@ -950,7 +1124,7 @@ def _check_mtp_kv_slots(
         return None
 
     golden_dir, pe_layout, _ = _mtp_golden_source(trace_dir)
-    missing = [NUM_LAYERS + k for k, _ in per_level if not kvpe_golden_present(golden_dir, NUM_LAYERS + k)]
+    missing = [NUM_LAYERS + k for k, _, _ in per_level if not kvpe_golden_present(golden_dir, NUM_LAYERS + k)]
     if missing:
         logger.info(
             f"[producer] slot {slot_id} MTP: golden KV comparison SKIPPED -- {golden_dir} carries no "
@@ -960,13 +1134,14 @@ def _check_mtp_kv_slots(
         return None
     logger.info(f"[producer] slot {slot_id} MTP: golden KV from {golden_dir} (pe columns: {pe_layout})")
 
-    from tests.ttnn.utils_for_testing import comp_pcc
+    from tt_py_test_utils_common.utils_for_testing import comp_pcc
 
     rejected = "half_split" if pe_layout == "interleaved" else "interleaved"
     min_pcc = 1.0
-    for k, kv in per_level:
+    for k, kv, available in per_level:
         layer = NUM_LAYERS + k
         golden = _load_golden_kv_post(golden_dir, layer, cmp_len, start=golden_offset)
+        kv, golden = _visible_rows(kv, available, golden, f"MTP level {k} (layer {layer}) KV")
         pcc_nope, pcc_pe = _kvpe_pcc_vs_golden(golden, kv, kv_lora, pe_layout)
         min_pcc = min(min_pcc, pcc_nope, pcc_pe)
         _, pe_rejected = comp_pcc(_golden_pe_as_device(golden[:, kv_lora:], rejected), kv[:, kv_lora:])
@@ -990,7 +1165,7 @@ def _read_slot_kv_and_check_pcc_gpt_oss(
 
     from models.demos.gpt_oss_d_p.tt.attention.kv_cache import NUM_CONTIGUOUS_TOKENS_IN_DRAM_BANK
     from models.demos.gpt_oss_d_p.tt.runners.acceptance import validate_kv_for_pcc
-    from tests.ttnn.utils_for_testing import comp_pcc
+    from tt_py_test_utils_common.utils_for_testing import comp_pcc
 
     mc = ADAPTER.model_config
     n_kv, head_dim = mc.NUM_KEY_VALUE_HEADS, mc.HEAD_DIM
@@ -1077,7 +1252,7 @@ def _read_slot_kv_and_check_pcc_llama(table, device_map: dict, slot_id: int, rea
 
     from safetensors import safe_open
 
-    from tests.ttnn.utils_for_testing import comp_pcc
+    from tt_py_test_utils_common.utils_for_testing import comp_pcc
 
     mc = ADAPTER.model_config
     n_kv, head_dim = mc.NUM_KEY_VALUE_HEADS, mc.HEAD_DIM
@@ -1159,7 +1334,7 @@ def _read_slot_kv_and_check_pcc_m3(table, device_map: dict, slot_id: int, real_l
 
     from models.demos.minimax_m3.tt.attention.kv_cache import NUM_CONTIGUOUS_TOKENS_IN_DRAM_BANK
     from models.demos.minimax_m3.tt.runners.prefill_kv_validation import _hf_to_meta_rotary_perm
-    from tests.ttnn.utils_for_testing import comp_pcc
+    from tt_py_test_utils_common.utils_for_testing import comp_pcc
 
     mc = ADAPTER.model_config
     n_kv, head_dim, rotary_dim = mc.NUM_KEY_VALUE_HEADS, mc.HEAD_DIM, mc.ROTARY_DIM
@@ -1283,7 +1458,7 @@ def _resolve_pcc_window(trace_dir, real_len: int, tokens_per_block: int) -> tupl
 
 
 def _read_slot_kv_and_check_pcc_mla(table, device_map: dict, slot_id: int, real_len: int, trace_dir):
-    from models.demos.deepseek_v3_d_p.tt.mla.indexer import normalized_hadamard_matrix
+    from models.demos.deepseek_v3_d_p.tt.mla.indexer import rotate_index_keys
     from models.demos.deepseek_v3_d_p.tt.runners.prefill_kv_validation import (
         _load_golden_index_k,
         _load_golden_kv_post,
@@ -1292,7 +1467,7 @@ def _read_slot_kv_and_check_pcc_mla(table, device_map: dict, slot_id: int, real_
     )
     from models.demos.deepseek_v3_d_p.utils.kv_cache_utils import NUM_CONTIGUOUS_TOKENS_IN_DRAM_BANK
     from models.demos.deepseek_v3_d_p.utils.test_utils import cache_half_pccs
-    from tests.ttnn.utils_for_testing import comp_pcc
+    from tt_py_test_utils_common.utils_for_testing import comp_pcc
 
     # The pe half needs re-basing only if the model rotates it. The adapter's own declaration wins:
     # `cache_half_pccs` names a second case (a natively interleaved indexer RoPE) where the answer
@@ -1338,12 +1513,13 @@ def _read_slot_kv_and_check_pcc_mla(table, device_map: dict, slot_id: int, real_
         local_layers.append(layer)
 
     def read_kvpe(layer):
-        return _read_kv_slice(
+        kv, available = _read_kv_slice_masked(
             table, device_map, 0, layer, slot_id, read_end, HEAD_DIM, _decode_kv_chunk, start=first_pos
-        )[skip_rows : skip_rows + cmp_len]
+        )
+        return kv[skip_rows : skip_rows + cmp_len], available[skip_rows : skip_rows + cmp_len]
 
     logger.info(f"[producer] slot {slot_id} KV check: torch threads={torch.get_num_threads()}")
-    for layer, device_kv in _prefetched(local_layers, read_kvpe):
+    for layer, (device_kv, available) in _prefetched(local_layers, read_kvpe):
         # A single PCC scalar per half per layer cannot separate a static per-column error from one
         # that accumulates per token, which is the question the depth curve actually poses. The
         # tensor is already in host memory here, so dumping it costs no device time. bfloat16 is
@@ -1360,6 +1536,7 @@ def _read_slot_kv_and_check_pcc_mla(table, device_map: dict, slot_id: int, real_
                 logger.warning(f"[producer] KV dump for layer {layer} failed: {exc}")
 
         golden = _load_golden_kv_post(trace_dir, layer, cmp_len, start=golden_offset)
+        device_kv, golden = _visible_rows(device_kv, available, golden, f"layer {layer} KVPE")
         # Re-base the pe half only if the model rotates it. Kimi-K3 is NoPE (`mla_use_nope`): its 64
         # rope dims pass through unrotated, so applying the half-split re-interleave scores the
         # transform instead of the cache -- 0.02 against a nope half of 0.998.
@@ -1410,17 +1587,18 @@ def _read_slot_kv_and_check_pcc_mla(table, device_map: dict, slot_id: int, real_
         mins["mtp"] = mtp_min
     if _has_index_config(table):
         index_head_dim = ADAPTER.model_config.INDEX_HEAD_DIM
-        index_hadamard = normalized_hadamard_matrix(index_head_dim).float()
+        hf_config = ADAPTER.load_hf_config()
         n_index_layers = table.config(1).num_layers
         full_layers = _full_indexer_layer_indices(NUM_LAYERS)
         index_rows = []
         if index_golden_present(trace_dir):
-            index_rows = [
-                (layer, trace_dir) for layer in (range(n_index_layers) if full_layers is None else full_layers)
-            ]
-            assert full_layers is None or max(full_layers) < n_index_layers, (
+            # Without an `indexer_types` map every layer that owns a KV slab runs its own indexer: all of a
+            # dense DSA stack, only the DSA layers of a hybrid one (Kimi-K3.1's other rows hold KDA state).
+            index_layers = sorted(expected_slabs) if full_layers is None else full_layers
+            index_rows = [(layer, trace_dir) for layer in index_layers]
+            assert max(index_layers) < n_index_layers, (
                 f"config 1 has {n_index_layers} rows but layers [0,{NUM_LAYERS}) put a full indexer at layer "
-                f"{max(full_layers)}. On the layer axis the extent must cover the deepest full-indexer "
+                f"{max(index_layers)}. On the layer axis the extent must cover the deepest full-indexer "
                 f"layer; a compacted (rank-axis) table reaching here would read another layer's keys."
             )
         else:
@@ -1460,11 +1638,12 @@ def _read_slot_kv_and_check_pcc_mla(table, device_map: dict, slot_id: int, real_
             local_index_rows.append((layer, golden_dir))
 
         def read_index(row):
-            return _read_kv_slice(
+            ik, available = _read_kv_slice_masked(
                 table, device_map, 1, row[0], slot_id, read_end, index_head_dim, _decode_kv_chunk, start=first_pos
-            )[skip_rows : skip_rows + cmp_len]
+            )
+            return ik[skip_rows : skip_rows + cmp_len], available[skip_rows : skip_rows + cmp_len]
 
-        for (layer, golden_dir), dev_ik in _prefetched(local_index_rows, read_index):
+        for (layer, golden_dir), (dev_ik, available) in _prefetched(local_index_rows, read_index):
             is_mtp_row = layer == mtp_index_layer
             golden_ik = _load_golden_index_k(
                 golden_dir,
@@ -1474,14 +1653,15 @@ def _read_slot_kv_and_check_pcc_mla(table, device_map: dict, slot_id: int, real_
                 rope_layout=mtp_index_layout if is_mtp_row else "interleaved",
                 position0=first_pos + skip_rows,
             )
-            dev_ik = (dev_ik.float() @ index_hadamard).to(torch.bfloat16)
+            dev_ik = rotate_index_keys(hf_config, dev_ik.float()).to(torch.bfloat16)  # the golden's natural basis
+            visible = _visible_mask(dev_ik, available, f"layer {layer} index")
+            dev_ik, golden_ik = dev_ik[visible], golden_ik[visible]
             _, pcc_index = comp_pcc(golden_ik, dev_ik)
             if is_mtp_row:
                 mtp_index_pcc = pcc_index
                 if mtp_index_layout != "interleaved":
-                    _, pcc_stored = comp_pcc(
-                        _load_golden_index_k(golden_dir, layer, cmp_len, start=golden_offset), dev_ik
-                    )
+                    stored_ik = _load_golden_index_k(golden_dir, layer, cmp_len, start=golden_offset)
+                    _, pcc_stored = comp_pcc(stored_ik[visible], dev_ik)
                     logger.info(
                         f"[producer]   mtp_index golden as-stored ({mtp_index_layout}) {pcc_stored:.6f} -> "
                         f"re-based onto the device's rope pairing {pcc_index:.6f}"
@@ -1799,6 +1979,8 @@ def _run_validator(rank: int, world_size: int) -> None:
 
 
 def main() -> None:
+    # Stacks on SIGUSR1 and an uncaught-exception marker for run_multirank_pcc.sh's watchdogs.
+    install_crash_diagnostics()
     parser = argparse.ArgumentParser(
         prog="prefill_producer",
         description="H2D producer for the prefill runner. Config comes from a YAML manifest "
@@ -1832,7 +2014,8 @@ def main() -> None:
     logger.info(
         f"[producer] service_id={service_id!r} users={cfg.num_users} chunks=[{cfg.chunks_min},{cfg.chunks_max}] "
         f"max_requests={cfg.max_requests} duration={cfg.duration_s}s p_gap={cfg.p_gap} p_burst={cfg.p_burst} "
-        f"mid_end={cfg.mid_chunk_end_prob} interleave={cfg.interleave} verify={cfg.verify} seed={cfg.seed}"
+        f"mid_end={cfg.mid_chunk_end_prob} interleave={cfg.interleave} verify={cfg.verify} drain_acks={cfg.drain_acks} "
+        f"seed={cfg.seed}"
     )
 
     service = ttnn.H2DStreamService.connect(service_id, timeout_ms=timeout_s * 1000)
@@ -1841,16 +2024,18 @@ def main() -> None:
 
     kv_table = _read_kv_chunk_table(timeout_s) if cfg.verify else None
 
-    # Without verification the completions are left to whatever consumer owns the channel.
-    completion_channel = connect_layer_completion_channel(timeout_s) if cfg.verify else None
-    if cfg.verify and completion_channel is None:
+    # Without verification or PREFILL_PRODUCER_DRAIN_ACKS the completions are left to whatever consumer owns the
+    # channel.
+    consume_acks = cfg.verify or cfg.drain_acks
+    completion_channel = connect_layer_completion_channel(timeout_s) if consume_acks else None
+    if consume_acks and completion_channel is None:
         logger.error(
-            "[producer] CHECK_PCC=1 but LayerAck channel missing — UMD read would race the runner's "
-            "prefill (H2D push return ≠ layers done). The master rank always owns this channel, so "
-            "either the runner is not up yet or it died before wiring acks."
+            "[producer] CHECK_PCC=1 or DRAIN_ACKS=1 but LayerAck channel missing — the UMD read would race the "
+            "runner's prefill (H2D push return ≠ layers done), and no chunk can be timed. The master rank always owns "
+            "this channel, so either the runner is not up yet or it died before wiring acks."
         )
         sys.exit(1)
-    if not cfg.verify:
+    if not consume_acks:
         logger.info(
             "[producer] CHECK_PCC off — skipping the KV table read and not consuming the completion "
             "channel (pure token feeder; the real consumer owns it). Some consumer must be attached, or "
@@ -1938,7 +2123,9 @@ def main() -> None:
     elif cfg.verify:
         logger.error("[producer] PREFILL_PRODUCER_CHECK_PCC=1 but no KV chunk table available; skipping PCC.")
         verify_ok = False
-    if cfg.verify and ADAPTER.verify_layer_completions and received_completions != expected_completions:
+    if (cfg.drain_acks or (cfg.verify and ADAPTER.verify_layer_completions)) and (
+        received_completions != expected_completions
+    ):
         logger.error(f"[producer] layer completions: received {received_completions}/{expected_completions}")
         verify_ok = False
 
@@ -1950,7 +2137,7 @@ def main() -> None:
 
     if os.environ.get("PREFILL_SEND_SHUTDOWN", "0") == "1":
         rows, mtp_rows, sentinel = _shutdown_payload()
-        assert len(sentinel) == CHUNK_METADATA_SIZE_BYTES
+        assert len(sentinel) == H2D_METADATA_SIZE_BYTES
         logger.info("[producer] sending SHUTDOWN sentinel (metadata=-1,-1,-1)")
         _push(service, payload_bytes, rows, mtp_rows, sentinel)
         service.barrier()
@@ -1958,7 +2145,7 @@ def main() -> None:
     else:
         logger.info("[producer] exiting (the runner keeps its sync-op loop running).")
 
-    if cfg.verify and not verify_ok:
+    if not verify_ok:
         sys.exit(1)
 
 
