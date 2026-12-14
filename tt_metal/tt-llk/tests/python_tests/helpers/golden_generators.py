@@ -1235,14 +1235,12 @@ class TransposeGolden:
 
         if tile_shape is None:
             tile_shape = construct_tile_shape()
-        # Transposing a non-square tile swaps its row and column dims (16x32 -> 32x16),
-        # so the result no longer has the caller's tile shape. Only square tiles keep it.
-        if (
-            tile_shape.num_faces_r_dim != tile_shape.num_faces_c_dim
-            or tile_shape.face_r_dim != tile_shape.face_c_dim
-        ):
+        # A face is transposed in place, so it has to be square. A non-square face *grid*
+        # is fine, but the result is the transposed tile shape: 16x32 in gives 32x16 out.
+        if tile_shape.face_r_dim != tile_shape.face_c_dim:
             raise ValueError(
-                f"Transpose golden needs a square tile, got {tile_shape.tile_dims}"
+                f"Transpose golden needs square faces, got "
+                f"{tile_shape.face_r_dim}x{tile_shape.face_c_dim}"
             )
 
         # Convert and prepare tensor
@@ -1297,8 +1295,9 @@ class TransposeGolden:
 
         This function applies face transposition to each tile in a multi-tile tensor,
         rearranging the faces within a tile without reordering elements inside a face.
-        *tile_shape* defaults to a 32×32 tile (4 faces of 256 elements); a one-face tile
-        such as 16×16 has no face order to change, so the result is the input.
+        *tile_shape* defaults to a 32×32 tile (4 faces of 256 elements). Transposing the
+        face grid is the identity for any grid with one face row or one face column, so
+        16×16, 16×32 and 32×16 tiles come back unchanged and only 32×32 reorders.
 
         Args:
             operand: Input tensor containing concatenated tiles to transpose
@@ -1315,7 +1314,7 @@ class TransposeGolden:
         Raises:
             ValueError: If tensor size doesn't match expected size for num_tiles
             ValueError: If num_tiles is not positive
-            ValueError: If tile_shape is not square
+            ValueError: If tile_shape's faces are not square
 
         Example:
             >>> # Process 4 tiles with face transposition
@@ -1348,9 +1347,12 @@ class TransposeGolden:
 
         A 32x32 tile holds 4 faces of 256 elements; the transposition reorders elements
         inside a face and never crosses a face boundary. *tile_shape* gives the geometry of
-        one tile and must be square; it defaults to 32x32. *tilize* / *untilize* pre- and
-        post-process the input and result. Raises ValueError if *num_tiles* is not positive,
-        the tensor size does not match it, or *tile_shape* is not square.
+        one tile and must have square faces; it defaults to 32x32. Composed with
+        :meth:`transpose_faces_multi_tile` this is the whole-tile transpose, whose result
+        carries the transposed tile dims (a 16x32 operand gives a 32x16 result).
+        *tilize* / *untilize* pre- and post-process the input and result. Raises ValueError
+        if *num_tiles* is not positive, the tensor size does not match it, or the faces are
+        not square.
         """
         return self._transpose_multi_tile(
             operand=operand,

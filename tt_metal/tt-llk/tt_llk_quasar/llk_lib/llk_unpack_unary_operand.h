@@ -135,13 +135,46 @@ inline void _llk_unpack_unary_operand_mop_config_(const std::uint32_t buf_desc_i
 }
 
 /**
+ * @brief Programs the MOP that unpacks whole tiles in their stored face order.
+ *
+ * Picks the per-tile MOP when one hardware tile holds the whole software tile (a 32x32 four-face tile,
+ * or a single-face tile), and the face-by-face MOP otherwise, where the buffer descriptor has z_dim = 1
+ * and each face is its own hardware tile.
+ *
+ * @tparam UNP_SEL: Selects which unpacker resource to use, values = <p_unpacr::UNP_A/UNP_B>
+ * @tparam EN_32BIT_DEST: Enables using the math destination register in 32-bit mode, values = <true/false>
+ * @param buf_desc_id: The buffer descriptor ID where the buffer information is
+ * stored in the buffer descriptor table; the fixed per-engine BFD id (ckernel_buf_desc.h)
+ * @param num_tiles: number of tiles to unpack at a time for a single operand
+ * @param tensor_shape: Contains all the information of the tile shape: num faces, face row/col dim, etc
+ */
+template <std::uint32_t UNP_SEL, bool EN_32BIT_DEST>
+inline void _llk_unpack_unary_operand_face_order_mop_config_(const std::uint32_t buf_desc_id, const std::uint32_t num_tiles, const TensorShape& tensor_shape)
+{
+    if (tensor_shape.total_num_faces() == NUM_FACES || tensor_shape.total_num_faces() == 1)
+    {
+        _llk_unpack_unary_operand_mop_config_<UNP_SEL, EN_32BIT_DEST>(buf_desc_id, num_tiles);
+    }
+    else
+    {
+        _llk_unpack_unary_operand_variable_tile_size_mop_config_<UNP_SEL, EN_32BIT_DEST>(buf_desc_id, num_tiles, tensor_shape);
+    }
+}
+
+/**
  * @brief Builds the MOP for unpack to SrcA or SrcB with a tile transpose (A -> A^T or B -> B^T).
  *
- * Supports a 32x32 tile (4 faces) and a 16x16 tile (1 full face). The unpacker's transpose config bit
- * transposes within each face; rebuilding the tile transpose on top of it is a face reorder, which a
- * 16x16 tile does not need because it owns one face. Shapes whose transpose changes the tile geometry
- * (16x32 -> 32x16 and back) or whose faces are shorter than 16 rows (the within-face transpose is a
- * 16x16 operation) are rejected, the same two shapes the Blackhole unpack_A transpose path accepts.
+ * The unpacker's transpose config bit transposes within each face; this MOP adds the face reorder that
+ * rebuilds the whole-tile transpose on top of it. Transposing the face grid maps a face's linear index
+ * r * num_faces_c_dim + c to c * num_faces_r_dim + r, which is the identity unless the grid is 2x2, so
+ * only a 32x32 tile needs the reorder; every other supported grid unpacks in its stored face order.
+ *
+ * Faces shorter than 16 rows are rejected: the within-face transpose is a 16x16 operation.
+ *
+ * @note A tile whose face grid is not square comes out with its row and column dims swapped: a 16x32
+ *       operand yields a 32x16 result and vice versa. Both shapes share one buffer descriptor
+ *       (x_dim 16, y_dim 16, z_dim 1) and one face order, so the packer needs no separate shape, but
+ *       the caller owns the relabel - downstream ops must be told the transposed tile dims.
  *
  * @tparam UNP_SEL: Selects which unpacker resource to use, values = <p_unpacr::UNP_A/UNP_B>
  * @tparam EN_32BIT_DEST: Enables using the math destination register in 32-bit mode, values = <true/false>
@@ -155,18 +188,13 @@ inline void _llk_unpack_unary_operand_transpose_mop_config_(const std::uint32_t 
 {
     static_assert((UNP_SEL == p_unpacr::UNP_A) || (UNP_SEL == p_unpacr::UNP_B), "UNP_SEL can only be p_unpacr::UNP_A or p_unpacr::UNP_B for unpack transpose");
 
-    // A 16x16 tile; its buffer descriptor has z_dim = 1, so its one face is one hardware tile.
-    const bool single_full_face = tensor_shape.total_num_faces() == 1 && tensor_shape.face_r_dim == MAX_FACE_R_DIM;
+    LLK_ASSERT(tensor_shape.face_r_dim == MAX_FACE_R_DIM, "Transpose needs full 16-row faces; the within-face transpose is 16x16");
 
-    LLK_ASSERT(
-        tensor_shape.total_num_faces() == NUM_FACES || single_full_face,
-        "Transpose is only supported for a 32x32 tile (4 faces) or a 16x16 tile (1 full face)");
-
-    if (single_full_face)
+    if (tensor_shape.num_faces_r_dim == 1 || tensor_shape.num_faces_c_dim == 1)
     {
-        // The per-tile MOP already unpacks that one hardware tile and advances the source counter,
-        // and the transpose config bit set by the caller supplies the whole tile transpose.
-        _llk_unpack_unary_operand_mop_config_<UNP_SEL, EN_32BIT_DEST>(buf_desc_id, num_tiles);
+        // Single face row or column: transposing the grid leaves the face order unchanged, so the
+        // transpose config bit set by the caller is the whole job and the stored-order MOP does it.
+        _llk_unpack_unary_operand_face_order_mop_config_<UNP_SEL, EN_32BIT_DEST>(buf_desc_id, num_tiles, tensor_shape);
         return;
     }
 
@@ -359,14 +387,7 @@ inline void _llk_unpack_unary_operand_init_(const std::uint32_t buf_desc_id, con
     }
     else
     {
-        if (tensor_shape.total_num_faces() == NUM_FACES || tensor_shape.total_num_faces() == 1) // Using regular tile dimensions
-        {
-            _llk_unpack_unary_operand_mop_config_<UNP_SEL, EN_32BIT_DEST>(buf_desc_id, num_tiles);
-        }
-        else // Using tiny-tiles
-        {
-            _llk_unpack_unary_operand_variable_tile_size_mop_config_<UNP_SEL, EN_32BIT_DEST>(buf_desc_id, num_tiles, tensor_shape);
-        }
+        _llk_unpack_unary_operand_face_order_mop_config_<UNP_SEL, EN_32BIT_DEST>(buf_desc_id, num_tiles, tensor_shape);
     }
 }
 
