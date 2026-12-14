@@ -448,16 +448,17 @@ void run_kernel(RUNTIME_PARAMETERS params)
 #endif
 
     constexpr bool active = PERF_RUN_TYPE == PerfRunType::L1_TO_L1 || PERF_RUN_TYPE == PerfRunType::PACK_ISOLATE;
-    // compute_kernel_hw_startup's pack setup (llk_pack_hw_configure, llk_pack_init), outside INIT as in production.
-    // The SFPU leaves fp32 in Dest; the Int32 format inferred from the matmul does not apply.
-    if constexpr (active)
-    {
-        ckernel::trisc::program_bfd<ckernel::trisc::BFD_ID_PACK0>(output_shape, L1_ADDRESS(buffer_Res[0]), formats.pack_dst);
-        _llk_pack_hw_configure_<p_pacr::PACK0, is_fp32_dest_acc_en>(DataFormat::Float32, ckernel::ReluConfig::none());
-        _llk_pack_init_(ckernel::trisc::BFD_ID_PACK0, output_shape);
-    }
     {
         START_PERF_MEASURE("INIT")
+        // compute_kernel_hw_startup's pack setup (llk_pack_hw_configure, llk_pack_init). It sits in INIT like the unpack
+        // and math startup in this kernel and the pack startup of every other Quasar perf kernel.
+        // The SFPU leaves fp32 in Dest; the Int32 format inferred from the matmul does not apply.
+        if constexpr (active)
+        {
+            ckernel::trisc::program_bfd<ckernel::trisc::BFD_ID_PACK0>(output_shape, L1_ADDRESS(buffer_Res[0]), formats.pack_dst);
+            _llk_pack_hw_configure_<p_pacr::PACK0, is_fp32_dest_acc_en>(DataFormat::Float32, ckernel::ReluConfig::none());
+            _llk_pack_init_(ckernel::trisc::BFD_ID_PACK0, output_shape);
+        }
         if constexpr (PERF_RUN_TYPE == PerfRunType::L1_TO_L1)
         {
             set_up_fpu_to_sfpu_to_pack_dest_dvalid_chain<dest_dvalid_client::PACK>();
