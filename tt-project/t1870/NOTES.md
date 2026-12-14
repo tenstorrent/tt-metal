@@ -215,3 +215,27 @@ tt-buddy's broker. This supersedes the 03:46 PST line "no further device job of 
   tt-project/t1870/gen1870.py --all`; (5) the decode split: `bash tt-project/t1870/probe-dsplit.sh`, then
   `mkrows1870.sh`, the note with `--reply 754ad82f77b7df73`, stop pid 3577752 on yyz2-d26u08 after checking its args;
   (6) the constructed reference (not before 15:00 PST).
+
+## 05:03 PST 12-14 (run 7361): seeds rows in and sent; decode split frame 24 in
+
+- Seeds chain `chain1870s` ended 04:53 PST: 8 of 8 arms rc 0 (v6 t6 v4 t4 at seeds 43 and 44; broker jobs on
+  yyz2-d30u08, 80-101 s each). Reads: `reads43` rc 0, `reads44.sh` rc 0 at 05:01 PST (rows on the box, pull, fair
+  flicker of seeds 43 and 44, likeness of all 13 clips on blx04, table).
+- Table: `/home/smarton/fasth3/data/flash-fl-voice-packet/reads/rows-seeds.txt` (and `.json`), printed by
+  `python3 -I tt-project/t1870/rows1870s.py <packet>`.
+- Result on three seeds: both pictures held at 6 and 4 forwards (frame 0 32.5-32.9 dB voice arm, 33.4-34.2 twin; last
+  frame 33.5-33.8 dB Y voice arm, 33.6-34.1 twin). Voice not held on any seed: likeness 0.02 / 0.02 / 0.06 at 6
+  forwards, 0.08 / 0.07 / 0.08 at 4 (line 0.68; the voice file's halves 0.78; twins -0.09 to 0.02). Voice arm rms
+  -10.7 to -11.9 dB, peak 1.000, clipped 0.02-0.11 %.
+- Fair flicker (x264 ultrafast crf 20, our export of both clips; twin / voice, grey levels): blocks still in both, 6
+  forwards 0.060 / 0.128, 0.059 / 0.126, 0.059 / 0.128; 4 forwards 0.101 / 0.207, 0.247 / 0.771, 0.191 / 0.419. The
+  turned pick (voice : twin) at 6 forwards 1.91, 1.37, 0.68: seed 44 does not confirm on the voice clip's own blocks.
+- Likeness on blx04 (`/home/smarton/fasth3/data/ecapa`, built by `ecapa-env.sh`): the five seed-42 clips match the
+  yyz2-c31u02 values to 4 decimals. `bash tt-project/t1870/reads1870s.sh voice` reads all clips again.
+- Sent: `ROWS flash fl voice seeds:` to ltx-rt-mac at 05:02 PST (reply on 95813a398c618a3c, its inbox id
+  b45f91bd9c4c958c; text in `note-seeds.txt`).
+- Decode split: `probe-dsplit.sh` passed at 05:01 PST (frame 24 on yyz2-d26u08, FRAMES-DONE there); `mkrows1870.sh`
+  runs detached as `mkrows` (run 7361). Next: read `ROWS-decode-split.md`, send the note (reply on 754ad82f77b7df73),
+  `ttp note "ROWS flash fl decode split: ..."`, stop pid 3577752 on yyz2-d26u08 only if `ps -o args -p 3577752` names
+  dsplit1870.py and the whole-clip decode is not wanted (it is not: four frames answer the question).
+- Then only the constructed reference is open (forwards 1 and 2; FORWARDS-DONE on yyz2-d26u08, not before 15:00 PST).

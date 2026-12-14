@@ -1,0 +1,7 @@
+ROWS flash fl voice seeds (05:02 PST, FastH3 task #1870): hedgehog first + last + voice, Flash at bd5ff4ccf50e, seeds 42 / 43 / 44, voice arm and twin.
+Pictures: held on all three, 6 and 4 forwards. Frame 0 32.5-32.9 dB (twin 33.4-34.2), last frame 33.5-33.8 dB Y (twin 33.6-34.1).
+Voice: not held on any. Likeness (ECAPA cosine against the voice file, line 0.68, the file's halves 0.78): 6 forwards 0.02 / 0.02 / 0.06, 4 forwards 0.08 / 0.07 / 0.08; twins -0.09 to 0.02.
+Loudness: voice arm rms -10.7 to -11.9 dB, peak 1.000, clipped 0.02-0.11 %.
+Flicker twin / voice, grey levels, x264 ultrafast crf 20 (our export of both). Blocks still in both: 6 forwards 0.060 / 0.128, 0.059 / 0.126, 0.059 / 0.128; 4 forwards 0.101 / 0.207, 0.247 / 0.771, 0.191 / 0.419. Own stillest: 6 forwards 0.050-0.054 / 0.124-0.128. Turned pick, voice : twin: 6 forwards 1.91, 1.37, 0.68 (seed 44 not confirmed).
+All rows: /home/smarton/fasth3/data/flash-fl-voice-packet/reads/rows-seeds.txt
+[Authored by AI]
