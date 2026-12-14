@@ -21,10 +21,10 @@ from models.common.multimedia_store.reader import FetchRequest, Missing, StoreUn
 from models.demos.common.prefill.chunk_layout import pack_forward_tokens
 from models.demos.common.prefill.media.plan import plan_media_splice
 from models.demos.common.prefill.media.splice import MediaSpliceBuffers, splice_media
+from models.demos.common.prefill.media.stub_reader import StubEmbeddingReader
 from models.demos.common.prefill.prefill_chunk import MediaRef, PrefillChunk
 from models.demos.minimax_m3.config import MeshConfig
 from models.demos.minimax_m3.multimodal import format as media_format
-from models.demos.minimax_m3.multimodal.stub_reader import StubEmbeddingReader
 from models.demos.minimax_m3.tt import tt_prefill_runtime
 from models.demos.minimax_m3.tt.attention.kv_cache import allocate_kv_caches
 from models.demos.minimax_m3.tt.ccl import CCLManager
@@ -607,7 +607,9 @@ def test_failed_fetch_frees_the_input(monkeypatch, expect_error):
     freed = []
     monkeypatch.setattr(tt_prefill_runtime.ttnn, "deallocate", freed.append)
     runtime = TtPrefillRuntime.__new__(TtPrefillRuntime)
-    vars(runtime).update(vars(runtime_with(StubEmbeddingReader(HIDDEN), sp=1, chunk_size=CHUNK, mesh_shape=(1, 1))))
+    vars(runtime).update(
+        vars(runtime_with(StubEmbeddingReader(media_format, HIDDEN), sp=1, chunk_size=CHUNK, mesh_shape=(1, 1)))
+    )
     vars(runtime.config).update(forward_chunks=1, num_users=1, max_seq_len=CHUNK, is_first_rank=True)
     runtime.model_built = True
     runtime._embed_tokens = lambda tokens, media_fn: media_fn()
