@@ -288,3 +288,29 @@ Plan (kit under the root's tt-project/t1886, tp-commit):
 3. chain1892.sh (copy of chain1886.sh, send.sh with task 1892), `ttp detach ... --idle-ok "waits on the yyz2-d30u08 broker"`.
 4. After: copy par.jsonl / par.pt per side to /home/smarton/fasth3/data/t1886/edge/<side>/, accept1886.py (sides as
    arguments, the same rule), rows to ltx-rt-mac (`ttp note --reply 598c0015b02746e2`), `ttp note "ROWS voice encode acceptance: ..."`.
+
+## Task 1892, run 7390: state at the 4th compaction (about 07:00 PST 12-14)
+
+Coordinator update of 06:42 PST: task 1891 turns the voice split off in the 4x8 preset, so the F=8 sides
+set `MINIMAX_H3_AUDIO_T_SHARD=1` by its key and the rows say so; 1891's hang jobs go first on the broker;
+rule fixed before the rows are read; a miss or unequal bytes: rows and hand-off only, no fix or revert on ltx-rt;
+follow-ups 21657 / 21658 are not mine.
+
+Done (root kit, uncommitted until tp-commit): `tt-project/t1886/drive1886par.py` (T1886_LENGTHS, T1886_SMALL_B,
+deadline skip, save after each B, row A2), `flash1886.sh` (sides edge0a, edge0b, edge, edges on tree-0ef5cfaa8ead),
+`accept1886.py` (sides as arguments `side:F`), new `chain1892.sh`, new `tree-0ef5cfaa8ead.changed.sha256`,
+`flash1886.sha256` (driver line refreshed).
+Sides: edge0a (split off; 60000,60800,60801,61600,120800,121600,483200), edge0b (split off;
+122400,424800,425600,426400,482400,483200), edge (split on; all 12), edges (split on; 483200,44800,38400,32000,800
+with T1886_SMALL_B=1: own length at 56, 48, 40 hops and 1 hop; from code 48 hops and up run, under that the halo op refuses on the host).
+
+Box yyz2-d30u08: `/mnt/raid/smarton/fasth3-d30u08/tree-0ef5cfaa8ead.new` exists (hard-link copy of tree-759b1ee379de,
+COMMIT = 0ef5cfaa8ead...). Not yet verified: the 2 changed files in it, the kit copies in `t1886/bin`, the hash checks, the `mv`
+to `tree-0ef5cfaa8ead`. No job sent, no change-ledger entry yet.
+
+Next: (1) flash1886.sh: SHARD=MINIMAX_H3_AUDIO_T_SHARD=1 for sides edge, edges; (2) finish the staging in short steps,
+`sha256sum -c` of the three lists, `mv`; ledger entry; (3) tp-commit the six kit files; (4)
+`ttp detach chain1892 --idle-ok "waits on the yyz2-d30u08 broker" -- bash tt-project/t1886/chain1892.sh edge0a edge0b edge edges`;
+(5) after the jobs: par.jsonl / par.pt of `$Q/out/<side>/ref/` to `/home/smarton/fasth3/data/t1886/edge/<side>/`,
+`accept1886.py /home/smarton/fasth3/data/t1886/edge edge0a:1 edge0b:1 edge:8 edges:8` through fasth3-cpu,
+`ttp note --reply 598c0015b02746e2`, the `ROWS voice encode acceptance:` note, result.json with no_push.
