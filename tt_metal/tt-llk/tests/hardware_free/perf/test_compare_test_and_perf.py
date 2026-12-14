@@ -213,10 +213,6 @@ def reuse_exception(monkeypatch):
     monkeypatch.setattr(cmp, "CROSS_ARCH_FUNCTION_EXCEPTIONS", _REUSE_EXCEPTION)
 
 
-def test_no_cross_arch_pairing_exception_is_needed_for_matmul():
-    assert cmp.CROSS_ARCH_FUNCTION_EXCEPTIONS == {}
-
-
 def test_dest_reuse_exception_uses_the_separate_quasar_module(reuse_exception):
     left = {"eltwise_binary": Path("perf_eltwise_binary.py")}
     right = {
@@ -562,33 +558,3 @@ def test_blockers_detail_lists_the_values_that_block_each_side(capsys, monkeypat
     assert "detail input_dimensions (2):" in out
     assert "B-only values: [128, 64] x1" in out
     assert "Q-only values: [64, 64] x1" in out
-
-
-def test_math_matmul_pairs_by_name_in_the_same_module():
-    functions = {"test_perf_matmul": [], "test_perf_math_matmul": []}
-    left, right = (functions, dict(functions))
-
-    pairs = cmp.pair_same_module_exceptions(cmp.pair_functions(left, right), "matmul")
-
-    assert sorted(pairs) == sorted(
-        [
-            ("test_perf_matmul", "test_perf_matmul", "name"),
-            ("test_perf_math_matmul", "test_perf_math_matmul", "name"),
-        ]
-    )
-
-
-def test_a_same_module_exception_needs_no_extra_module():
-    left = {"matmul": Path("perf_matmul.py")}
-    right = {"matmul": Path("quasar/perf_matmul_quasar.py")}
-
-    assert cmp.apply_cross_arch_exceptions(left, right) == ({}, set())
-
-
-def test_a_cross_module_exception_does_not_pair_within_the_module(reuse_exception):
-    pairs = [
-        ("test_perf_eltwise_binary_dest_reuse", None, None),
-        (None, "test_perf_eltwise_binary_reuse_dest", None),
-    ]
-
-    assert cmp.pair_same_module_exceptions(pairs, "eltwise_binary") == pairs

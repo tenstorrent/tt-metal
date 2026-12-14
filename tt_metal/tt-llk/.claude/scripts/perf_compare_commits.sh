@@ -27,10 +27,8 @@
 #
 # Any ref git understands works on either side: a hash, a tag, origin/main, HEAD~5.
 #
-# A test renamed or merged into another keeps its old names in test_name_aliases
-# (helpers/perf/test_schemas.py of your checkout). <test> may be any of them; at each
-# commit every one of those modules that exists there is measured, so a baseline
-# from before a rename or merge still covers the whole test.
+# <test> may be an old name from test_name_aliases (helpers/perf/test_schemas.py): at
+# each commit every module the test has had that exists there is measured.
 #
 # Your checkout is never touched. Each commit is materialized as its own sparse
 # git worktree (see SPARSE_PATHS) with its own build tree, so no branch is checked
@@ -114,8 +112,6 @@ Usage: perf_compare_commits.sh <arch> <test> [options]
   perf_compare_commits.sh blackhole perf_matmul                     # branch vs branch point
   perf_compare_commits.sh blackhole perf_matmul --baseline v0.60.0  # any two refs
   perf_compare_commits.sh wormhole perf_matmul --baseline 1a2b3c4 --current 9f8e7d6
-
-  <test> may be an old name of a renamed or merged test (test_name_aliases).
 EOF
     exit 2
 }
@@ -197,33 +193,24 @@ esac
 TEST="${TEST%.py}"
 TEST="$(basename "$TEST")"
 
-# The current name of $TEST, then every module name it has had, from the schema
-# catalog of this checkout: older commits may still have the test under an old name,
-# or split across modules that have since been merged.
-SCHEMA_CATALOG="$LLK_PRIMARY/tests/python_tests/helpers/perf/test_schemas.py"
-[ -f "$SCHEMA_CATALOG" ] || die "$SCHEMA_CATALOG not found: it records renamed and merged tests"
-mapfile -t TEST_MODULES < <(python3 - "$SCHEMA_CATALOG" "$TEST" <<'PY'
+# $TEST's current name, then every older module name it has had (renamed or merged).
+mapfile -t TEST_MODULES < <(python3 - "$LLK_PRIMARY/tests/python_tests/helpers/perf/test_schemas.py" "$TEST" <<'PY'
 import runpy, sys
 
+old_to_new = {}
 catalog = runpy.run_path(sys.argv[1])
-aliases = {}
 for name in ("PERF_TEST_SCHEMAS", "PERF_TEST_SCHEMAS_QSR"):
-    for current, entry in catalog[name].items():
-        aliases.update(entry.get("test_name_aliases", {}))
-        aliases.setdefault(current, current)
-test = aliases.get(sys.argv[2], sys.argv[2])
+    for entry in catalog[name].values():
+        old_to_new.update(entry.get("test_name_aliases", {}))
+test = old_to_new.get(sys.argv[2], sys.argv[2])
 print(test)
-print(test)
-for old in sorted(old for old, new in aliases.items() if new == test and old != test):
+for old in sorted(o for o, n in old_to_new.items() if n == test and o != test):
     print(old)
 PY
 )
-[ ${#TEST_MODULES[@]} -ge 2 ] || die "could not read $SCHEMA_CATALOG"
-if [ "${TEST_MODULES[0]}" != "$TEST" ]; then
-    echo "note: $TEST is now ${TEST_MODULES[0]}; comparing ${TEST_MODULES[0]}"
-fi
+[ ${#TEST_MODULES[@]} -ge 1 ] || die "could not read the perf schema catalog"
+[ "${TEST_MODULES[0]}" = "$TEST" ] || echo "note: $TEST is now ${TEST_MODULES[0]}"
 TEST="${TEST_MODULES[0]}"
-TEST_MODULES=("${TEST_MODULES[@]:1}")
 
 VARIANT=runtime
 PYTEST_VARIANT_ARGS=()
@@ -462,7 +449,6 @@ write_meta() {
 
 measure_iteration() {
     # One producer+consumer sweep of modules $5 at commit $1, one CSV per module in $4.
-    # $4 appears only once every module reported, so a cached iteration is never partial.
     local sha="$1" wt="$2" side="$3" out_dir="$4" modules="$5"
     local llk="$wt/$LLK_RELPATH"
     local perf_data="$llk/perf_data"
@@ -491,9 +477,7 @@ measure_iteration() {
             ${PYTEST_VARIANT_ARGS+"${PYTEST_VARIANT_ARGS[@]}"} "${test_files[@]}"
     )
 
-    local staging="${out_dir%/*}/partial_${out_dir##*/}"
-    rm -rf "$staging"
-    mkdir -p "$staging"
+    mkdir -p "$out_dir"
     for m in $modules; do
         # Where a sweep lands depends on the commit being measured, and a compare
         # normally straddles the change: newer trees write perf_data/runs/<tag>/ and
@@ -510,10 +494,8 @@ measure_iteration() {
        does $m carry the 'perf' marker?"
         fi
         # The file name is the module name: the CSV has no module column.
-        cp "$csv" "$staging/$m.csv"
+        cp "$csv" "$out_dir/$m.csv"
     done
-    rm -rf "$out_dir"
-    mv "$staging" "$out_dir"
 }
 
 # --- plan: which iterations are missing per side (cache hit = nothing to run)
@@ -574,12 +556,15 @@ DONE=0
 for i in $(seq 1 "$ITERATIONS"); do
     for side in baseline current; do
         if [ "$side" = baseline ]; then
-            sha="$BASELINE_SHA" wt="${BASELINE_WT:-}" cache="$BASELINE_CACHE" modules="$BASELINE_MODULES"
+            if iteration_cached "$BASELINE_CACHE/run_$i" "$BASELINE_MODULES"; then
+                continue
+            fi
+            sha="$BASELINE_SHA" wt="$BASELINE_WT" cache="$BASELINE_CACHE" modules="$BASELINE_MODULES"
         else
-            sha="$CURRENT_SHA" wt="${CURRENT_WT:-}" cache="$CURRENT_CACHE" modules="$CURRENT_MODULES"
-        fi
-        if iteration_cached "$cache/run_$i" "$modules"; then
-            continue
+            if iteration_cached "$CURRENT_CACHE/run_$i" "$CURRENT_MODULES"; then
+                continue
+            fi
+            sha="$CURRENT_SHA" wt="$CURRENT_WT" cache="$CURRENT_CACHE" modules="$CURRENT_MODULES"
         fi
         DONE=$((DONE + 1))
         echo "== [$DONE/$TOTAL] $side ${sha:0:12}, iteration $i ($(date -u +%H:%M:%SZ))"
