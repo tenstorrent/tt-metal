@@ -332,11 +332,18 @@ inline __attribute__((always_inline)) void pack_set_addr_mod()
         cfg::set<AddrMod[cfg::Dest][cfg::Z].Clear, Slot, 0>());
 }
 
-/// Every 2-bit entry of TILE_ROW_SET_MAPPING_0 to 0 (every face row on edge mask set 0): one word, immediate writes.
-template <std::size_t... Entries>
-inline __attribute__((always_inline)) void pack_clear_row_set_mapping(std::index_sequence<Entries...>)
+/// Every 2-bit entry of TILE_ROW_SET_MAPPING_0 to 0 (every face row on edge mask set 0): the whole word, one WRCFG
+/// from the zero GPR. Not as immediate field writes: those are RMWCIBs, a read-modify-write of the word, and ttsim
+/// does not model reading it (GAPS.md G2). The word holds nothing but the 16 entries, so the whole-word write is exact.
+inline constexpr const cfg::Field& pack_row_set_mapping_anchor = cfg::TileRowSetMapping[0][0];
+static_assert(pack_row_set_mapping_anchor.shamt(cfg::Sec::S0) == 0, "the anchor is the field at bit 0 of TILE_ROW_SET_MAPPING_0");
+static_assert(
+    cfg::TileRowSetMapping[0][cfg::detail::TileSetMappingEntryCount - 1].addr32(cfg::Sec::S0) == pack_row_set_mapping_anchor.addr32(cfg::Sec::S0),
+    "all entries of mapping 0 are in one word");
+inline __attribute__((always_inline)) void pack_clear_row_set_mapping()
 {
-    cfg::write<cfg::Access::TensixCfgUnit>(cfg::set<cfg::TileRowSetMapping[0][Entries], cfg::Sec::S0, 0>()...);
+    cfg::write<cfg::Access::TensixCfgUnit, pack_row_set_mapping_anchor, cfg::Sec::S0, cfg::GprTransferSize::Bits32, cfg::WrcfgCompletion::Wait>(
+        hal::gpr<platform::gpr_map::pack::zero>());
 }
 
 /// One PACR of a tile: all four read interfaces, then the counters move by address modifier slot addr_mod; boundary
@@ -629,10 +636,10 @@ inline __attribute__((always_inline)) void pack_configure_edge_mask()
         cfg::set<cfg::PckEdgeOffsetSec0::mask, cfg::Sec::S0, pack_all_datums_mask>(),
         cfg::set<cfg::PckEdgeMode::mode, cfg::Sec::S0, 0>(),
         cfg::set<cfg::PckEdgeTileRowSetSelect::select, cfg::Sec::S0, 0>());
-    // Every 2-bit entry of TILE_ROW_SET_MAPPING_0 to 0, as immediate writes: a compiler that tracks Tensix state then
-    // knows the value (not just "what GPR 0 held") and, when it removes a repeat, nothing is left behind (a WRCFG's
-    // completion NOP stays as padding).
-    pack_clear_row_set_mapping(std::make_index_sequence<cfg::detail::TileSetMappingEntryCount> {});
+    // Every 2-bit entry of TILE_ROW_SET_MAPPING_0 to 0, whole, from the zero GPR (pack_clear_row_set_mapping). Immediate
+    // field writes would let a state-tracking compiler know the value without knowing GPR 0, but ttsim cannot run them
+    // (GAPS.md G2).
+    pack_clear_row_set_mapping();
 }
 
 /// Configure, the address modifiers the PACRs name: two, and for tiny tiles the face step, with Z cleared at the end.

@@ -25,6 +25,7 @@ namespace pack
 {
 inline constexpr std::uint32_t scratch0       = ckernel::p_gpr_pack::TMP0;        ///< scratch
 inline constexpr std::uint32_t output_address = ckernel::p_gpr_pack::OUTPUT_ADDR; ///< the L1 address the packer writes to
+inline constexpr std::uint32_t zero           = ckernel::p_gpr::ZERO;             ///< always 0 (ckernel's convention)
 } // namespace pack
 
 } // namespace llk::platform::gpr_map
