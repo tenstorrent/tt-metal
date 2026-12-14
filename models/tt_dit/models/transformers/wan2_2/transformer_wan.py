@@ -30,6 +30,7 @@ from ....utils.mochi import get_rot_transformation_mat
 from ....utils.padding import pad_vision_seq_parallel, torch_pad
 from ....utils.substate import pop_substate, rename_substate
 from ....utils.tensor import bf16_tensor, from_torch, unflatten
+from . import ccl_tuning
 from .attention_wan import WanAttention
 
 
@@ -152,6 +153,27 @@ class WanTransformerBlock(Module):
         device_grid = self.mesh_device.compute_with_storage_grid_size()
         self.core_grid = ttnn.CoreGrid(x=device_grid.x, y=device_grid.y)
 
+        # Linear topology: ff1's TP activation gather fused into its matmul (see ccl_tuning).
+        self.fused_linear_agmm = (
+            ccl_manager is not None
+            and ccl_manager.topology == ttnn.Topology.Linear
+            and parallel_config.tensor_parallel.factor > 1
+            and ccl_tuning.fused_agmm_enabled()
+        )
+        if self.fused_linear_agmm:
+            self.ffn.ff1.allow_linear_agmm = True
+            self.ffn.ff1.allow_linear_fsdp_agmm = ccl_tuning.fsdp_agmm_enabled()
+            self.ffn.ff1.agmm_overrides = ccl_tuning.agmm_overrides("FF1", (device_grid.x, device_grid.y))
+        # Linear topology, two-device TP axis: ff2 as the fused matmul + reduce-scatter + addcmul (see ccl_tuning).
+        self.fused_linear_mmrs = (
+            self.fused_linear_agmm and parallel_config.tensor_parallel.factor == 2 and ccl_tuning.fused_mmrs_enabled()
+        )
+        self.linear_mmrs_config = (
+            ccl_tuning.mmrs_config((device_grid.x, device_grid.y)) if self.fused_linear_mmrs else None
+        )
+        # only with a measured config (11x10 grid or WAN_MMRS): the generic fallback is slower than not fusing
+        self.fused_linear_mmrs = self.fused_linear_mmrs and self.linear_mmrs_config is not None
+
     def _prepare_torch_state(self, state: dict[str, torch.Tensor]) -> None:
         rename_substate(state, "ffn.net.0.proj", "ffn.ff1")
         rename_substate(state, "ffn.net.2", "ffn.ff2")
@@ -226,13 +248,32 @@ class WanTransformerBlock(Module):
             spatial_1BND, dynamic_weight=(1.0 + c_scale_msa_1B1D), dynamic_bias=c_shift_msa_1B1D
         )
 
-        if self.ccl_manager.topology == ttnn.Topology.Linear:
-            if self.parallel_config.tensor_parallel.factor > 1:
-                spatial_normed_1BND = self.ccl_manager.all_gather_persistent_buffer(
-                    spatial_normed_1BND, dim=3, mesh_axis=self.parallel_config.tensor_parallel.mesh_axis
+        if self.ccl_manager.topology == ttnn.Topology.Linear and self.fused_linear_mmrs:
+            # ff1: fused all-gather + matmul; ff2: fused matmul + reduce-scatter with the residual addcmul at the
+            # reduce-scatter's final write (two-device TP axis).
+            spatial_1BND = self.ffn.forward_fused_addcmul(
+                spatial_normed_1BND,
+                spatial_1BND,
+                c_gate_msa_1B1D,
+                scalar=1.0,
+                compute_kernel_config=self.ff_compute_kernel_config,
+                parallel_config=self.parallel_config,
+                mmrs_config=self.linear_mmrs_config,
+            )
+        elif self.ccl_manager.topology == ttnn.Topology.Linear:
+            if self.fused_linear_agmm:
+                # ff1 gathers its input inside the fused all-gather + matmul
+                spatial_ff_1BND = self.ffn(
+                    spatial_normed_1BND,
+                    compute_kernel_config=self.ff_compute_kernel_config,
+                    parallel_config=self.parallel_config,
                 )
-
-            spatial_ff_1BND = self.ffn(spatial_normed_1BND, compute_kernel_config=self.ff_compute_kernel_config)
+            else:
+                if self.parallel_config.tensor_parallel.factor > 1:
+                    spatial_normed_1BND = self.ccl_manager.all_gather_persistent_buffer(
+                        spatial_normed_1BND, dim=3, mesh_axis=self.parallel_config.tensor_parallel.mesh_axis
+                    )
+                spatial_ff_1BND = self.ffn(spatial_normed_1BND, compute_kernel_config=self.ff_compute_kernel_config)
             # spatial_1BND = spatial_1BND + spatial_ff_1BND * c_gate_msa_1B1D
             # NOTE: higher precision compute config in addcmul may be needed for correctness
             spatial_1BND = ttnn.addcmul(spatial_1BND, spatial_ff_1BND, c_gate_msa_1B1D)

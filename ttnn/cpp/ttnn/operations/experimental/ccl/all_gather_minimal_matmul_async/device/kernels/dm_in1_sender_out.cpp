@@ -462,7 +462,12 @@ void kernel_main() {
                         // first m-pass (in0's mirror uses n==0). The skewed sharding makes the
                         // consume order == the uni-ring receive order, so the standard wait gates
                         // correctly with no offset.
+#ifdef FSDP_UNSKEWED
+                        // Natural shards: the remote weight stripe is not always the second one; waited below.
+                        /*wait_for_forwarded_data=*/false,
+#else
                         /*wait_for_forwarded_data=*/(m_block_iter == 0),
+#endif
                         fsdp_sem_forward_ptr,
                         fsdp_sem_backward_ptr,
                         fsdp_sem_target_forward,
@@ -482,6 +487,16 @@ void kernel_main() {
                         }
                     }
                 }
+#ifdef FSDP_UNSKEWED
+                // Natural shards (fsdp ring of 2): in1 walks K in in0's order (rooted at the tp rank), so the remote
+                // weight stripe comes first on a device whose tp and fsdp ranks differ. One sem inc per relayed block.
+                if constexpr (is_injector_core) {
+                    if (m_block_iter == 0 && (k_block_left_tile / K_tiles_per_device) != fsdp_ring_index) {
+                        noc_semaphore_wait_min(fsdp_sem_forward_ptr, fsdp_sem_target_forward + 1);
+                        fsdp_sem_target_forward += 1;
+                    }
+                }
+#endif
                 if constexpr (is_injector_core) {
 #ifdef FSDP_FUSED
                     // Skewed-shard mirror of in0: the K-block's stripe == my_rank is this device's
@@ -490,7 +505,11 @@ void kernel_main() {
                     // happened inside compute_actual_k_block (Linear wait_for_forwarded_data), so the
                     // PWB data is guaranteed present here. Linear right-half is zero-fill padding
                     // (k_block_right_tile == K_tiles), filled with zeros.
+#ifdef FSDP_UNSKEWED
+                    const uint32_t local_k_start = fsdp_ring_index * K_tiles_per_device;
+#else
                     const uint32_t local_k_start = my_rank * K_tiles_per_device;
+#endif
                     const uint32_t local_k_end = local_k_start + K_tiles_per_device;
                     {
                         uint32_t write_ptr = in1_start_address;
@@ -686,12 +705,18 @@ void kernel_main() {
                 // the real (left) half is relayed; Linear-tail padding is re-zero-filled by the
                 // predecessor's own consume.
                 if constexpr (is_linear) {
+#ifdef FSDP_UNSKEWED
+                    // Relay the local stripe, wherever it falls in the walk.
+                    const bool fsdp_relay_this_block = (k_block_left_tile / K_tiles_per_device) == fsdp_ring_index;
+#else
+                    const bool fsdp_relay_this_block = k_block_iter < (K_num_blocks - K_blocks_per_device);
+#endif
                     if (m_block_iter == 0) {
                         if constexpr (fsdp_num_targets_backward == 0) {
                             // fsdp Dev 0 (chain head): long send via mux_backward + pkt_hdrs_forward
                             if constexpr (fsdp_num_targets_forward > 0) {
                                 if (in1_core_order_index == fsdp_backward_in1_core_order_index &&
-                                    k_block_iter < (K_num_blocks - K_blocks_per_device)) {
+                                    fsdp_relay_this_block) {
                                     forward_in1_half_block_to_fabric_neighbor(
                                         noc_obj,
                                         k_block_left_tile,
@@ -714,8 +739,7 @@ void kernel_main() {
                             }
                         } else {
                             // fsdp Dev k > 0: short send via mux_forward + pkt_hdrs_backward
-                            if (in1_core_order_index == fsdp_forward_in1_core_order_index &&
-                                k_block_iter < (K_num_blocks - K_blocks_per_device)) {
+                            if (in1_core_order_index == fsdp_forward_in1_core_order_index && fsdp_relay_this_block) {
                                 forward_in1_half_block_to_fabric_neighbor(
                                     noc_obj,
                                     k_block_left_tile,

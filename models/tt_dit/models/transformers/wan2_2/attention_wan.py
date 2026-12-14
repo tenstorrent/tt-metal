@@ -17,6 +17,7 @@ from ....parallel.manager import CCLManager
 from ....utils.matmul import get_matmul_config
 from ....utils.substate import pop_substate, rename_substate
 from ....utils.tensor import bf16_tensor
+from . import ccl_tuning
 
 
 class WanAttention(Module):
@@ -115,6 +116,23 @@ class WanAttention(Module):
             fsdp_mesh_axis=fsdp_mesh_axis,
             ccl_manager=ccl_manager,
         )
+
+        # Linear topology: fuse the TP activation gathers into their matmuls (Ring always does).
+        self.fused_linear_agmm = (
+            ccl_manager is not None
+            and ccl_manager.topology == ttnn.Topology.Linear
+            and parallel_config.tensor_parallel.factor > 1
+            and ccl_tuning.fused_agmm_enabled()
+        )
+        if self.fused_linear_agmm:
+            g = mesh_device.compute_with_storage_grid_size()
+            grid = (g.x, g.y)
+            fused_layers = [(self.to_qkv, "QKV")] if is_self else [(self.to_q, "Q2")]
+            fused_layers.append((self.to_out, "OUT1" if is_self else "OUT2"))
+            for layer, name in fused_layers:
+                layer.allow_linear_agmm = True
+                layer.allow_linear_fsdp_agmm = ccl_tuning.fsdp_agmm_enabled()
+                layer.agmm_overrides = ccl_tuning.agmm_overrides(name, grid)
 
         self.dummy_joint_input = bf16_tensor(torch.zeros((1, self.n_local_heads, 0, self.head_dim)), device=mesh_device)
 
@@ -253,6 +271,17 @@ class WanAttention(Module):
                 "construct to_out with lora_mode='fuse'"
             )
 
+        if self.fused_linear_agmm and parallel_config is not None and parallel_config.tensor_parallel.factor > 1:
+            # Linear topology: the layer's own fused all-gather + matmul path, addcmul in its epilogue.
+            return to_out(
+                x,
+                compute_kernel_config=compute_kernel_config,
+                parallel_config=parallel_config,
+                dtype=dtype,
+                addcmul_a=addcmul_residual,
+                addcmul_b=addcmul_gate,
+            )
+
         # Handle FSDP weight gathering (mirrors ColParallelLinear.forward)
         if to_out.fsdp_mesh_axis is not None and to_out.mesh_device.shape[to_out.fsdp_mesh_axis] > 1:
             unsqueezed_weight = ttnn.unsqueeze_to_4D(to_out.weight.data)
@@ -353,8 +382,10 @@ class WanAttention(Module):
             assert trans_mat is not None
             assert prompt_1BLP is None
 
-        use_nonfused_agmm = (self.ccl_manager.topology == ttnn.Topology.Linear) and (
-            self.parallel_config.tensor_parallel.factor > 1
+        use_nonfused_agmm = (
+            (self.ccl_manager.topology == ttnn.Topology.Linear)
+            and (self.parallel_config.tensor_parallel.factor > 1)
+            and not self.fused_linear_agmm
         )
         if use_nonfused_agmm:
             spatial_1BND = self.ccl_manager.all_gather_persistent_buffer(

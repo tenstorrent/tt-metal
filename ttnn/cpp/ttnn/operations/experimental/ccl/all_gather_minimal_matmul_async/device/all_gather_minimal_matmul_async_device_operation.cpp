@@ -374,6 +374,10 @@ void AllGatherMinimalMatmulAsyncOp::validate_on_program_cache_miss(
             "FSDP-fused all_gather_minimal_matmul_async requires FSDP topology Linear (got {})",
             static_cast<uint32_t>(attributes.fsdp_topology));
         TT_FATAL(
+            attributes.fsdp_skewed || attributes.fsdp_ring_size == 2,
+            "FSDP-fused all_gather_minimal_matmul_async with natural (unskewed) shards needs fsdp ring size 2 (got {})",
+            attributes.fsdp_ring_size);
+        TT_FATAL(
             attributes.ring_size == attributes.fsdp_ring_size,
             "FSDP-fused all_gather_minimal_matmul_async requires ring_size == fsdp_ring_size (got {} vs {})",
             attributes.ring_size,
@@ -816,7 +820,8 @@ std::vector<ttnn::Tensor> all_gather_minimal_matmul_async(
     bool transpose_b,
     bool swiglu_last_chunk,
     std::optional<float> situ_beta,
-    std::optional<float> situ_linear_beta) {
+    std::optional<float> situ_linear_beta,
+    bool fsdp_skewed) {
     using OperationType = ttnn::experimental::prim::AllGatherMinimalMatmulAsyncOp;
 
     auto kernel_config_val = init_device_compute_kernel_config(
@@ -871,7 +876,8 @@ std::vector<ttnn::Tensor> all_gather_minimal_matmul_async(
         transpose_b,
         swiglu_last_chunk,
         situ_beta,
-        situ_linear_beta};
+        situ_linear_beta,
+        fsdp_skewed};
     // With gather_in1 the weight is the gathered operand and the activation the local one.
     auto tensor_args = OperationType::tensor_args_t{
         gather_in1 ? weight_tensor : input_tensor,

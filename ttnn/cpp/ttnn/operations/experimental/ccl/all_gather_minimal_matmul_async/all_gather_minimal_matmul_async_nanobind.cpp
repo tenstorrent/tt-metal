@@ -294,7 +294,8 @@ void bind_all_gather_minimal_matmul_async(nb::module_& mod) {
             nb::arg("transpose_b") = false,
             nb::arg("swiglu_last_chunk") = false,
             nb::arg("situ_beta") = nb::none(),
-            nb::arg("situ_linear_beta") = nb::none()});
+            nb::arg("situ_linear_beta") = nb::none(),
+            nb::arg("fsdp_skewed") = true});
 }
 
 }  // namespace ttnn::operations::experimental::ccl

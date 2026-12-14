@@ -174,9 +174,13 @@ void MinimalMatmulStridedReduceScatterAsync::validate_on_program_cache_miss(
     TT_FATAL(
         tensor_args.input_tensor.padded_shape()[0] == 1 && tensor_args.input_tensor.padded_shape()[1] == 1,
         "MinimalMatmulStridedReduceScatterAsync requires input tensor to have batch size of 1.");
+    // A two-device Linear axis runs the ring algorithm unchanged: both ring directions reach the one
+    // peer, each over its own physical link (see the strided RS builder's link remap).
     TT_FATAL(
-        attributes.topology == ttnn::ccl::Topology::Ring,
-        "MinimalMatmulStridedReduceScatterAsync only supports Ring topology.");
+        attributes.topology == ttnn::ccl::Topology::Ring ||
+            (attributes.topology == ttnn::ccl::Topology::Linear && attributes.ring_size == 2),
+        "MinimalMatmulStridedReduceScatterAsync supports Ring topology, or Linear with two devices (got ring_size {}).",
+        attributes.ring_size);
     validate_operands_on_device(tensor_args);
 
     // Delegate matmul validation (dtype, layout, shape, tile alignment, config/subblock

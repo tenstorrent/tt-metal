@@ -327,7 +327,8 @@ tt::tt_metal::ProgramDescriptor all_gather_minimal_matmul_async_factory_helper(
     bool transpose_b = false,
     bool swiglu_last_chunk = false,
     std::optional<float> situ_beta = std::nullopt,
-    std::optional<float> situ_linear_beta = std::nullopt) {
+    std::optional<float> situ_linear_beta = std::nullopt,
+    bool fsdp_skewed = true) {
     tt::tt_metal::ProgramDescriptor desc;
     auto* device = input_tensor.device();
 
@@ -726,10 +727,38 @@ tt::tt_metal::ProgramDescriptor all_gather_minimal_matmul_async_factory_helper(
     // the +x/-x grain doesn't apply to it.
     const bool single_row_muxes = persistent_weight_buffer.has_value() && topology == ttnn::ccl::Topology::Linear &&
                                   fsdp_topology == ttnn::ccl::Topology::Linear;
-    TT_FATAL(
-        !single_row_muxes || num_workers_per_link == 2,
-        "Scheme-4 single-row mux interleave assumes num_workers_per_link==2 (got {})",
-        num_workers_per_link);
+    // Generalised from num_workers_per_link == 2 (Wormhole 8-wide, 4 links): link g's muxes sit at columns
+    // nwpl*g (fsdp) and nwpl*g + 1 (in0) of the last row, so any nwpl >= 2 keeps them distinct, provided the
+    // last link's in0 mux column exists, the matmul grid leaves the last row free (transposed grid narrower than
+    // the device in y), and both sender axes split into exactly num_links groups of nwpl (the fsdp mux of in1
+    // group g is link g's). Blackhole 11x9 at 2 links: nwpl 6, muxes at columns 0, 1, 6, 7 of row 9.
+    if (single_row_muxes) {
+        TT_FATAL(
+            num_workers_per_link >= 2,
+            "Single-row mux interleave needs num_workers_per_link >= 2 (got {})",
+            num_workers_per_link);
+        TT_FATAL(
+            (num_workers_per_link * (num_links - 1)) + 1 < full_grid_size.x,
+            "Single-row mux interleave: the last link's in0 mux column ({}) is outside the device grid ({} wide)",
+            (num_workers_per_link * (num_links - 1)) + 1,
+            full_grid_size.x);
+        TT_FATAL(
+            transpose_core_grid && grid_size.y < full_grid_size.y,
+            "Single-row mux interleave needs a transposed matmul grid that leaves the last row free (grid {}x{}, "
+            "device {}x{})",
+            grid_size.x,
+            grid_size.y,
+            full_grid_size.x,
+            full_grid_size.y);
+        const uint32_t in1_axis = transpose_core_grid ? grid_size.y : grid_size.x;
+        TT_FATAL(
+            (in1_axis + num_workers_per_link - 1) / num_workers_per_link == num_links,
+            "The in1 sender axis ({}) must form exactly num_links ({}) groups of num_workers_per_link ({}) for the "
+            "fsdp muxes",
+            in1_axis,
+            num_links,
+            num_workers_per_link);
+    }
     const uint32_t single_mux_row = full_grid_size.y - 1;
 
     // A mux must sit at the far end of the in0 forwarding chains it serves
@@ -970,6 +999,9 @@ tt::tt_metal::ProgramDescriptor all_gather_minimal_matmul_async_factory_helper(
     auto in1_defines = defines;
     if (persistent_weight_buffer.has_value()) {
         in1_defines["FSDP_FUSED"] = "1";
+        if (!fsdp_skewed) {
+            in1_defines["FSDP_UNSKEWED"] = "1";
+        }
         in1_defines["IS_IN1"] = "1";
         in1_defines["USE_MUX"] = "1";
     }
@@ -1029,7 +1061,7 @@ tt::tt_metal::ProgramDescriptor all_gather_minimal_matmul_async_factory_helper(
     // (ring_index + fsdp_ring_index) mod ring_size for BOTH operands, so both in0 (tp uni-ring)
     // and in1 (fsdp uni-ring) must root their K-walk there. Non-fsdp path: fsdp_ring_index==0 so
     // this is just ring_index. NOTE: routing/mcast still use the *physical* ring_index, not this.
-    const uint32_t skewed_rank = fsdp_fused ? (ring_index + fsdp_ring_index) % ring_size : ring_index;
+    const uint32_t skewed_rank = (fsdp_fused && fsdp_skewed) ? (ring_index + fsdp_ring_index) % ring_size : ring_index;
 
     // FSDP-axis ring metrics and fabric mux setup. Mirrors the in0 mux block (above) but
     // uses fsdp_ring_size / fsdp_ring_index / fsdp_topology and lives on row full_grid_size.y - 2.
@@ -2086,7 +2118,8 @@ tt::tt_metal::ProgramDescriptor all_gather_minimal_matmul_async_factory(
     bool transpose_b,
     bool swiglu_last_chunk,
     std::optional<float> situ_beta,
-    std::optional<float> situ_linear_beta) {
+    std::optional<float> situ_linear_beta,
+    bool fsdp_skewed) {
     return ::detail::all_gather_minimal_matmul_async_factory_helper(
         input_tensor,
         weight_tensor,
@@ -2128,7 +2161,8 @@ tt::tt_metal::ProgramDescriptor all_gather_minimal_matmul_async_factory(
         transpose_b,
         swiglu_last_chunk,
         situ_beta,
-        situ_linear_beta);
+        situ_linear_beta,
+        fsdp_skewed);
 }
 
 tt::tt_metal::ProgramDescriptor build_program_descriptor_at(
@@ -2229,7 +2263,8 @@ tt::tt_metal::ProgramDescriptor build_program_descriptor_at(
         attributes.transpose_b,
         attributes.swiglu_last_chunk,
         attributes.situ_beta,
-        attributes.situ_linear_beta);
+        attributes.situ_linear_beta,
+        attributes.fsdp_skewed);
 }
 
 AllGatherMinimalMatmulAsyncProgramFactory::cached_mesh_workload_t
