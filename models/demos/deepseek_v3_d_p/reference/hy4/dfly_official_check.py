@@ -20,6 +20,11 @@ So the check assembles the drafter from official pieces and runs them:
 The sparse index rows are built the way ``_build_dfly_reuse_indices_kernel`` builds them (history picks < anchor,
 then the causal block); vLLM's ``-1`` padding becomes a repeated valid index for transformers' scatter mask.
 What is NOT official here: that index builder (transcribed), the cache object, and the greedy ``sample_fn``.
+
+Also NOT checked by this script: the drafter's INPUT assembly. Both sides take their inputs from the same
+``history_from_decode_golden`` (source row, bonus token, which hidden state, which KV rows and picks), so an error
+there (an off-by-one in the anchor, say) would give identical drafts on both sides. What this checks is the drafter's
+computation given those inputs. ``main`` exits non-zero when any draft differs.
 """
 
 from __future__ import annotations
@@ -346,7 +351,14 @@ def main(argv=None) -> int:
     worst = max(r["logits_max_abs_diff"] for rows in summary["goldens"].values() for r in rows)
     same = all(r["drafts_equal"] for rows in summary["goldens"].values() for r in rows)
     print(f"max |logits diff| {worst:.3e}; drafts equal on every step: {same}; {summary['seconds']:.0f} s")
-    return 0
+    return exit_status(summary)
+
+
+def exit_status(summary: dict) -> int:
+    """0 when the reference and the official pieces drafted the same tokens on every checked step, else 1 (the
+    logits difference is reported, not gated: it depends on the prompt's length)."""
+    rows = [r for rows in summary["goldens"].values() for r in rows]
+    return 0 if rows and all(r["drafts_equal"] for r in rows) else 1
 
 
 if __name__ == "__main__":
