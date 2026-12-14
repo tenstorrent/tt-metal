@@ -239,3 +239,22 @@ tt-buddy's broker. This supersedes the 03:46 PST line "no further device job of 
   `ttp note "ROWS flash fl decode split: ..."`, stop pid 3577752 on yyz2-d26u08 only if `ps -o args -p 3577752` names
   dsplit1870.py and the whole-clip decode is not wanted (it is not: four frames answer the question).
 - Then only the constructed reference is open (forwards 1 and 2; FORWARDS-DONE on yyz2-d26u08, not before 15:00 PST).
+
+## 05:12 PST 12-14 (run 7361): decode split sent, the reference's CPU list changed, packet index rebuilt
+
+- Decode split: all four frames in. Note sent to ltx-rt-mac with `ttp note --reply 754ad82f77b7df73` at about 05:05 PST,
+  filed as 3fe892338406bc58 (text: `note-decode-split.txt`). Our decode job on yyz2-d26u08 (pid 3577752) stopped by pid.
+- Packet: `gen1870.py --all` ran at 05:07 PST (README 258 lines with a "Seeds 43 and 44" section and the decode split's
+  four frames; SHA256SUMS 367 files).
+- Constructed reference (render pid 3966564 on yyz2-d26u08): at 04:26 PST forward 1 was at block 4 of 50 after 4342 s,
+  1085 s a block against the plan's 430-490 s (about 15 h a forward). Cause: its CPU list 0-7,32-39 held CPUs 1 and 2,
+  which root `wekanode` processes fill at 100 % at nice 0, so two of its 16 threads got almost nothing and the other 14
+  waited on them (601 % CPU on average). At 05:06 PST: `taskset -a -cp 0,3-7,32,35-39,40-55 3966564` (40-55 were our
+  own decode job's; undo `taskset -a -cp 0-7,32-39 3966564`; change ledger #10386). At 05:10 PST the render took
+  1390 % CPU over 20 s. If seconds per block fall by the same factor (about 470 s a block): forward 1 at about 11:00 PST,
+  forward 2 at about 17:30 PST 12-14. Not measured yet: block 8's line gives the rate.
+- Wait: `tt-project/t1870/probe-ref.sh` (exit 0: forward 1's file there and `$D/F1-READ` not yet, both forwards DONE,
+  the pid gone, or 12:30 PST with no forward 1). Next step on a wake: `CPU-REF-RUN.md` section 6 steps 2 and 3 (with only
+  forward00.pt: pull it with layout.json, run.log, progress.jsonl, compare forward 1, `touch $D/F1-READ`, send the rows
+  as `ROWS flash fl voice cpu ref:` labelled constructed reference, hand off waiting on the same probe).
+- Open: only the constructed reference (cells cpu-ref-f1, cpu-ref-f2).

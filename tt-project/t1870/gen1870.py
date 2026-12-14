@@ -462,6 +462,27 @@ A("")
 A("`vae-rgb-raw.npy` [1, 3, 243, 768, 1344] float32: the device VAE's float output as returned, before the clamp (v6, t6 only); it is 2*rgb-1 ([-1, 1] coordinates, the de-normalize is folded into the VAE's last layer), so display RGB = clamp((raw + 1) / 2, 0, 1); `decode-split.json` calls it ImageNet-normalized, which is wrong: see `decode-split/in/LABEL-CORRECTION.md`. "
   "`frames.yuv`: raw yuv420, 243 frames of 1344x768. To bring the two 6-forward clips' frames here: `bash tt-project/t1870/pull1870.sh yuv` (about 750 MB).")
 A("")
+SEEDS = P + "/reads/rows-seeds.txt"
+if os.path.exists(SEEDS):  # rows1870s.py's table of the seeds job (reads1870s.sh, reads44.sh)
+    A("## Seeds 43 and 44 (added 12-14): the voice arm and its twin at 6 and 4 forwards")
+    A("")
+    A("Same case, tree, keys and kit as seed 42; arms `v6s43`, `t6s43`, `v4s43`, `t4s43` and the same four at seed 44 (eight broker jobs on "
+      "yyz2-d30u08, 04:39-04:53 PST 12-14, all rc 0; logs under `tt-project/t1870/broker/`). Here: each arm's `results.jsonl`, `setup.jsonl`, "
+      "`run-*.log`, `s4x/audio.npy`, `s4x/audio.wav`, `dump/meta.json`, `dump/decode-split.json`; `clips/<arm>-s4x.mp4`; "
+      "`reads/rows-video-s4x.json`; `reads/flickfair-f<forwards>-s<seed>.json` and `.txt`; `reads/snd/voice-blx04.jsonl` (ECAPA whole-track cosine "
+      "against `fixture/voice.wav`, read on the project host: the five seed-42 clips give the values of `reads/snd/voice.jsonl` to 4 decimals; "
+      "`reference-halves` is the voice file's two halves against each other). The dump arrays of these arms stay on the box "
+      "(`/mnt/raid/smarton/fasth3-d30u08/t1870/out/<arm>/dump/`).")
+    A("")
+    A("Rows (`reads/rows-seeds.txt`). f0: frame 0 against the first picture, PSNR RGB. last: the last frame against the last picture, PSNR Y / RGB. "
+      "Likeness: line 0.68. Flicker: grey levels of 255 on 16x16 blocks, frames 24-242, x264 ultrafast crf 20 (our export of both clips of a pair); "
+      "both = blocks still in both clips, strict = in each clip's own stillest 20 % [count], own = each on its own stillest, turned = on the voice "
+      "clip's stillest (`tt-project/t1883/RULE.txt`).")
+    A("")
+    A("```")
+    L.extend(open(SEEDS).read().rstrip("\n").split("\n"))
+    A("```")
+    A("")
 open(P + "/README.md", "w").write("\n".join(L) + "\n")
 
 # SHA256SUMS: every file of this part that is whole

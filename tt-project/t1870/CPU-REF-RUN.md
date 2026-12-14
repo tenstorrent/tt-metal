@@ -170,3 +170,16 @@ On the project host, from the project root.
   on these CPUs; at 03:17 the same rule does name pid 3856855, so its pin was set after that or the check missed
   it (not found out). None of these was touched. Whether two FastH3 renders should share these CPUs is for the
   coordinator: `touch /home/smarton/fasth3-t1870/stop` only stops this render between two forwards.
+
+## 9. 05:06 PST 12-14: the render's CPU list changed (run 7361)
+
+- Measured before: forward 1 at block 4 of 50 after 4342 s (04:26 PST): 1085 s a block, about 15 h a forward.
+- Cause: CPUs 1 and 2 of its list 0-7,32-39 are filled by root `wekanode` processes at nice 0 (100 % each; their
+  hyperthreads 33 and 34 idle). The render at nice 19 got almost nothing there and its other threads waited.
+- Change (our own pid only): `taskset -a -cp 0,3-7,32,35-39,40-55 3966564`. CPUs 40-55 were our own decode job's
+  (dsplit, ended). Task 1841's render (CPUs 8-31) and task 1876's job (56-63) are not touched. Undo:
+  `taskset -a -cp 0-7,32-39 3966564`. Change ledger #10386.
+- After: 1390 % CPU over 20 s at 05:10 PST (601 % on average before). Estimate if the block time falls by the same
+  factor (about 470 s a block): forward 1 at about 11:00 PST, forward 2 at about 17:30 PST 12-14. Section 5's
+  15:00-17:00 PST no longer holds. Read the true rate from the next `progress.jsonl` line (block 8).
+- Wait probe: `tt-project/t1870/probe-ref.sh`.
