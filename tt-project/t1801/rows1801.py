@@ -56,6 +56,18 @@ HEAD_DEV = (
     "device backend: wide sweeps and first reads; CPU scoring: any line within 0.002 of its bar and every figure on a "
     "page against Console"
 )
+# the coordinator's update of 17:14 PST 12-13 (turn 7109.3): flicker per seed in grey levels and as a ratio to the arm's own
+# dense twin (6-step dense for the 6-step arms, 4-step dense for the 4-step arms), with the scene, regions, script and encode named
+OWN = {a: (TWIN if FW[a] == 6 else "f4-dense") for a in A}
+SPARSE = [a for a in A if "s" in FLAGS[a]]
+FLK_HEAD = {
+    "text": "still-area flicker: grey levels a frame, scene text cafe (st1, still camera), region the clip's own still area "
+    "(flicker1634c.py, on_own_mask), read on the crf 23 encode (enc1781a.py), per seed and as a ratio to the arm's own dense twin",
+    "first+last": "still-area flicker: grey levels a frame, scene ex4 hedgehog (start + last pictures), regions first.py's two "
+    "windows, sign text / leaves (fine1781a.py), read on the crf 23 encode (enc1781a.py), per seed and as a ratio to the arm's "
+    "own dense twin",
+}
+F302 = "served check of T2 text on f302 read flicker up 1.5-1.9x; this arm's text flicker here: "
 DIMS = ["subject_consistency", "background_consistency", "imaging_quality", "motion_smoothness"]
 REP = (TWIN, "text", 42)  # the clip vb1801.sh lists twice: the scorer's spread
 LF = ("8", "24", "120")  # the frames of line (4)
@@ -646,6 +658,26 @@ def carry(n, kd):
     return f"line ({n}) {dict(LINES)[n]} on {kd}: {kw}: {w}"
 
 
+def flk_word(a, kd):
+    """Flicker per seed in grey levels, and as a ratio to the arm's own dense twin (and to f6-dense where that is another arm)."""
+    out = []
+    for s in SEEDS:
+        v = S["flk"].get((a, kd, s))
+        if v is None:
+            out.append(f"s{s} pending")
+            continue
+        vv = (v,) if kd == "text" else tuple(v)
+        rs = []
+        for ref in dict.fromkeys((OWN[a], TWIN)):
+            t = S["flk"].get((ref, kd, s))
+            if ref == a or t is None:
+                continue
+            tt = (t,) if kd == "text" else tuple(t)
+            rs.append(" / ".join(f"x {x / y:.2f}" for x, y in zip(vv, tt)) + f" of {ref}")
+        out.append(f"s{s} " + " / ".join(f"{x:.4f}" for x in vv) + (" (" + ", ".join(rs) + ")" if rs else ""))
+    return ", ".join(out)
+
+
 def fastest():
     v = {(a, kd): arm_verdict(a, kd) for a in A for kd in KINDS}
     sec = {(a, kd): sec_of(a, kd) for a in A for kd in KINDS}
@@ -664,6 +696,33 @@ def fastest():
             if v[(a, kd)][1] == "pending"
         )
 
+    def state(a):
+        return "; ".join(
+            f"{kd} {v[(a, kd)][1]}"
+            + (
+                " ("
+                + ", ".join(f"({n}) {w}" for n, (w, st) in v[(a, kd)][0].items() if st in ("MISSES", "pending"))
+                + ")"
+                if v[(a, kd)][1] != "holds"
+                else ""
+            )
+            for kd in KINDS
+        )
+
+    def beside(named):
+        d = "f4-dense"
+        w = f" | fastest dense arm: {d} {secs(d)}: {state(d)}"
+        if any(v[(d, kd)][1] != "holds" for kd in KINDS):
+            w += f"; the dense arm that holds every line is the twin {TWIN} {secs(TWIN)}"
+        sp = [a for a in SPARSE if a in named]
+        if sp:
+            w += " | arms with sparse forwards on text: " + "; ".join(
+                f"{a} {sec[(a, 'text')]:.2f} s text: " + F302 + flk_word(a, "text") if sec[(a, "text")] is not None
+                else f"{a}: " + F302 + flk_word(a, "text")
+                for a in sp
+            )  # fmt: skip
+        return w
+
     hold = [a for a in FOUR if all(v[(a, kd)][1] == "holds" for kd in KINDS)]
     und = [a for a in FOUR if a not in hold and not any(v[(a, kd)][1] == "MISSES" for kd in KINDS)]
     misses = [carry(n, kd) for kd in KINDS for n, _ in LINES if any(v[(a, kd)][0][n][1] == "MISSES" for a in FOUR)]
@@ -673,14 +732,15 @@ def fastest():
         fa = [a for a in und if rank(a) < rank(best)]
         if fa:
             w += " | not decided yet and faster: " + "; ".join(f"{a} {secs(a)} (pending {left(a)})" for a in fa)
-        return w
+        return w + beside([best] + fa)
     if und:
         return (
             "pending: no 4-step arm holds every line yet; not decided: "
             + "; ".join(f"{a} {secs(a)} (pending {left(a)})" for a in und)
             + (" | misses so far: " + "; ".join(misses) if misses else "")
+            + beside(und)
         )
-    return "none (" + "; ".join(misses) + ")"
+    return "none (" + "; ".join(misses) + ")" + beside(SPARSE)
 
 
 # ---- the parts of rows.txt
@@ -805,6 +865,13 @@ def flicker():
                 f"Console LightX2V | {KD[kd]['name']} s{s} | {console_word(kd, s)} (RULE-1801.txt line 2; task 1762's read {gw}, "
                 f"{rd[0]}" + (f" key {rd[1]}" if rd[1] else " arm.on_own_mask") + ")"
             )
+    print(
+        "each arm per seed, and as a ratio to its own dense twin (f6-dense for the 6-step arms, f4-dense for the 4-step arms):"
+    )
+    for kd in KINDS:
+        print(f"{kd} | {FLK_HEAD[kd]}")
+        for a in A:
+            print(f"own twin | {a} | {kd} | {flk_word(a, kd)}")
 
 
 def background():
@@ -1073,6 +1140,17 @@ def checks():
     )
 
 
+def short_look(w):
+    """The look's word for a ROWS line: ok or miss, with its borderline or remark part only (the whole line is in LOOK.txt)."""
+    w = str(w)
+    head = w.split(":", 1)[0].split()[0] if w else w
+    for k in ("borderline:", "remark:"):
+        if k in w:
+            t = w[w.index(k) :]
+            return head + " (" + (t if len(t) <= 110 else t[:107] + "...") + ")"
+    return w if len(w) <= 12 else head
+
+
 def tails(st, v):
     j = judge()
     for kd in KINDS:
@@ -1088,15 +1166,15 @@ def tails(st, v):
                 rw = record_word(a, kd, s["med"])
                 sw += (", " + rw if rw else "") + ")"
             if a == TWIN:
-                parts.append(f"{a} (the twin) {sw}, audio {per['audio'][0]}")
+                parts.append(f"{a} (the twin) {sw}, flicker {flk_word(a, kd)}, audio {per['audio'][0]}")
                 continue
             lk = [(sd, j[(a, kd, sd)][5]) for sd in SEEDS]
             if all(x[0] is None for _, x in lk):
                 look = "pending"
             else:
-                look = "; ".join(f"s{sd} {x[1]}" if x[0] is not None else f"s{sd} pending" for sd, x in lk)
+                look = "; ".join(f"s{sd} {short_look(x[1])}" if x[0] is not None else f"s{sd} pending" for sd, x in lk)
             parts.append(
-                f"{a} {sw}, "
+                f"{a} {sw}, flicker {flk_word(a, kd)}, "
                 + " ".join(f"({n}) {w}" for n, (w, stt) in per.items() if stt != "-")
                 + f": {state}; the look: {look}"
             )
@@ -1107,7 +1185,7 @@ def tails(st, v):
             for s in SEEDS
         ]  # fmt: skip
         print(
-            f"ROWS flash 4-step {kd}: " + (HEAD_LUMA + " | " if kd == "first+last" else "") + " | ".join(parts)
+            f"ROWS flash 4-step {kd}: " + (HEAD_LUMA + " | " if kd == "first+last" else "") + FLK_HEAD[kd] + " | " + " | ".join(parts)
             + " | Console LightX2V beside (from the records, decides nothing; wall seconds through its service): " + ", ".join(cons)
         )  # fmt: skip
     print("FASTEST flash 4-step holding the lines: " + fastest())
