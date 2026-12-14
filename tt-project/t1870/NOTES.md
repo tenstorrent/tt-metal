@@ -271,3 +271,23 @@ tt-buddy's broker. This supersedes the 03:46 PST line "no further device job of 
   task (v6, v4, p6 at seed 42; v6, v4 at seeds 43 and 44) all finished on yyz2-d30u08 through the broker.
 - State at the hand-off (05:20 PST): `waiting`, probe `bash tt-project/t1870/probe-ref.sh`. Next step on a wake: section
   "05:12 PST" above (forward 1: pull, compare, touch F1-READ, rows by note; FORWARDS-DONE: both, packet, hand off done).
+
+## 06:50 PST 12-14 (run 7392): task 1886's finding in the packet; the reference render is alive
+
+- Updates of 06:00 and 06:35 PST acted on.
+- Reference render on yyz2-d26u08: pid 3966564 alive (state RNl/SNl, nice 19, about 910 % CPU, host load 50-61 while
+  Quad runs device tests there until about 07:15 PST). Forward 1 at block 24 of 50 at 06:37 PST; blocks 20-24 took
+  339 s a block (256 s on blocks 8-12). Estimate: forward 1 about 09:05 PST (08:40 if the rate goes back to 256 s),
+  forward 2 about 12:15-13:45 PST. No restart, no move.
+- Finding of task 1886 (follow-up 21657) is in the packet: `tt-project/t1870/finding1886.py` copies
+  `/home/smarton/fasth3/data/t1886/rows-ref.json`, `rows-fl.json` and `par/accept.txt` to `findings/t1886/` and writes
+  `findings/FINDING-1886.md`; `gen1870.py` appends it to the README (line 259). `ecapa.json` named in the update is
+  not in task 1886's folder: the likeness values are in the two rows files.
+  README.md sha256 fcb6d0fb10f0..., SHA256SUMS 372 files (sha256 7984434d6c1a...), `sha256sum -c` clean.
+- Correction to the update's wording: task 1886's 0.562 -> 0.578 row is not "voice alone". Its cell `ref` is task
+  1842's arm c on task 1793's speaker case, with first + last pictures and the voice (drive1842.py lines 245-248).
+  So both cases carry both pictures: the pictures alone do not explain the lost voice on the hedgehog case.
+- Note to ltx-rt-mac: c974ac9fae215ade (06:49 PST, text in `note-finding-1886.txt`), a reply to 754ad82f77b7df73.
+- Next: unchanged. `bash tt-project/t1870/probe-ref.sh` exits 0 when forward 1's file is there; then CPU-REF-RUN.md
+  section 6 step 2 (pull forward00.pt, compare, `touch F1-READ`, rows to ltx-rt-mac as constructed reference), then
+  wait on the same probe for forward 2 (step 3), then the receipt for obligation o926 and the final hand-off.

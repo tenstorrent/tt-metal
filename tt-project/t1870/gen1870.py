@@ -483,6 +483,10 @@ if os.path.exists(SEEDS):  # rows1870s.py's table of the seeds job (reads1870s.s
     L.extend(open(SEEDS).read().rstrip("\n").split("\n"))
     A("```")
     A("")
+FIND = P + "/findings/FINDING-1886.md"
+if os.path.exists(FIND):  # finding1886.py: task 1886's rows before and after ltx-rt 0ef5cfaa8ead (the voice encode at its own length)
+    L.extend(open(FIND).read().rstrip("\n").split("\n"))
+    A("")
 open(P + "/README.md", "w").write("\n".join(L) + "\n")
 
 # SHA256SUMS: every file of this part that is whole

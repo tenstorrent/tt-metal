@@ -1,0 +1,9 @@
+ROWS flash fl voice finding (06:49 PST, FastH3 task #1870): added to the packet as findings/FINDING-1886.md, from FastH3 task #1886.
+The packet's clips were rendered at bd5ff4ccf50e, before ltx-rt 0ef5cfaa8ead (Flash encodes the voice at its own length, no zero pad). No rerender: likeness is in the same range after it. Hedgehog case, 6 forwards, seeds 42-44: 0.016 / 0.027 / 0.059 before, 0.057 / 0.035 / 0.059 after (line 0.68).
+So the zero pad before the voice encoder is ruled out as the cause here.
+Task 1793's speaker case, also with first + last: mean 0.562 before, 0.578 after. So the pictures alone do not explain the loss.
+Why this cell ignores the voice is yours to design; FastH3 runs the jobs you name.
+Device voice encoder: 2.51 % off authors' fp32 on the real voice, 0.3-0.9 % on random input; same before and after.
+Constructed reference: forward 1 about 09:05 PST, forward 2 about 12:15-13:45 PST.
+Packet: /home/smarton/fasth3/data/flash-fl-voice-packet/
+[Authored by AI]
