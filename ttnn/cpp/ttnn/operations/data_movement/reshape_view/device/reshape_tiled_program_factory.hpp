@@ -41,6 +41,19 @@ struct ReshapeViewTiledRowsProgramFactory {
         const ReshapeViewParams& operation_attributes,
         const ReshapeViewInputs& tensor_args,
         Tensor& tensor_return_value);
+
+    // Rebinds the tensors, and with reshape_view_tiled_rows_is_shape_free
+    // recomputes every core's args.
+    static tt::tt_metal::ProgramRunArgs override_runtime_arguments(
+        const ReshapeViewParams& operation_attributes,
+        const ReshapeViewInputs& tensor_args,
+        Tensor& tensor_return_value,
+        const std::optional<ttnn::MeshCoordinate>& mesh_dispatch_coordinate = std::nullopt);
 };
+
+// Returns true when one row-factory program can serve every shape with the same
+// last dim. This needs runtime_rows, an interleaved input and output, and no sub
+// core grid.
+bool reshape_view_tiled_rows_is_shape_free(const ReshapeViewParams& operation_attributes, const Tensor& input);
 
 }  // namespace ttnn::prim
