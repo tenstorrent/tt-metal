@@ -27,9 +27,9 @@
 #include "impl/buffers/tensor_prefetcher_cce_sender.hpp"
 #include "impl/buffers/tensor_prefetcher_manager.hpp"
 #include "impl/program/slow_dispatch.hpp"
-#include <tt-metalium/constants.hpp>
+#include <tt-metalium/data_formats/tile_constants.hpp>
 #include <tt-metalium/experimental/tensor_prefetcher.hpp>
-#include <tt-metalium/mesh_device.hpp>
+#include <tt-metalium/mesh/mesh_device.hpp>
 #include "tt_metal/tt_metal/dram/mimir_access.hpp"
 #include "tt_metal/tt_metal/test_kernels/cce/cce_pipe_receiver_abi.h"
 

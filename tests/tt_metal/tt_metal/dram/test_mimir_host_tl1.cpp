@@ -24,7 +24,7 @@
 #include "hostdev/cce_spa_routes.h"
 #include "tt-umd-utils/error.hpp"
 #include "llrt/rtoptions.hpp"
-#include <tt-metalium/distributed.hpp>
+#include <tt-metalium/execution/distributed.hpp>
 #include "tt_metal/tt_metal/dram/mimir_access.hpp"
 #include "tt_metal/tt_metal/dram/mimir_fw_loader.hpp"
 #include "tt_metal/tt_metal/dram/mimir_hw_state.hpp"

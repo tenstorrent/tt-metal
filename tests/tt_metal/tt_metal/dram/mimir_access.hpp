@@ -25,9 +25,9 @@
 #include "llrt/hal.hpp"
 #include "llrt/tt_cluster.hpp"
 #include "tt-umd/coordinates/grendel_noc_address_resolver.hpp"
-#include <tt-metalium/device.hpp>
-#include <tt-metalium/host_api.hpp>
-#include <tt-metalium/mesh_device.hpp>
+#include <tt-metalium/mesh/legacy/device.hpp>
+#include <tt-metalium/workload/legacy/host_api.hpp>
+#include <tt-metalium/mesh/mesh_device.hpp>
 #include "tt_metal/tt_metal/dram/mimir_contract.hpp"
 #include "tt_metal/tt_metal/dram/mimir_hw_state.hpp"
 #include "tt_metal/tt_metal/dram/mimir_gddr_map.hpp"

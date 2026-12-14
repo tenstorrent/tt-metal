@@ -12,8 +12,8 @@
 #include <optional>
 #include <span>
 
-#include <tt-metalium/core_coord.hpp>
-#include <tt-metalium/hal_types.hpp>
+#include <tt-metalium/vocabulary/core_coord.hpp>
+#include <tt-metalium/vocabulary/hal_types.hpp>
 #include <tt-umd/types/io_window_config.hpp>
 
 struct metal_SocDescriptor;

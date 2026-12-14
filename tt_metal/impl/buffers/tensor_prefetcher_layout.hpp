@@ -12,7 +12,7 @@
 #include <optional>
 #include <string>
 
-#include <tt-metalium/core_coord.hpp>
+#include <tt-metalium/vocabulary/core_coord.hpp>
 
 #include "impl/buffers/tensor_prefetcher_request.hpp"
 

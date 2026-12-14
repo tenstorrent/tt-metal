@@ -21,12 +21,12 @@
 #include <vector>
 
 #include "dev_mem_map.h"
-#include <tt-metalium/tt_align.hpp>
-#include <tt-metalium/tt_metal.hpp>
+#include <tt-metalium/utils/math.hpp>
+#include <tt-metalium/execution/slow_dispatch.hpp>
 #include "impl/context/metal_context.hpp"
 #include "llrt/hal.hpp"
-#include <tt-metalium/distributed.hpp>
-#include <tt-metalium/host_api.hpp>
+#include <tt-metalium/execution/distributed.hpp>
+#include <tt-metalium/workload/legacy/host_api.hpp>
 #include "tt_metal/tt_metal/dram/mimir_access.hpp"
 #include "tt_metal/tt_metal/dram/mimir_dm_common.hpp"
 #include "tt_metal/tt_metal/dram/mimir_idma_copy.hpp"

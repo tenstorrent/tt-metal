@@ -15,7 +15,7 @@
 #include <string>
 #include <vector>
 
-#include <tt-metalium/core_coord.hpp>
+#include <tt-metalium/vocabulary/core_coord.hpp>
 
 namespace tt::tt_metal {
 

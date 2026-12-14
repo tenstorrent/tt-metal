@@ -24,7 +24,7 @@
 #include <vector>
 
 #include <tt-metalium/experimental/tensor_prefetcher.hpp>
-#include <tt-metalium/mesh_coord.hpp>
+#include <tt-metalium/vocabulary/mesh_coord.hpp>
 #include <tt_stl/optional_reference.hpp>
 
 #include "impl/buffers/tensor_prefetcher_cce_abi.hpp"

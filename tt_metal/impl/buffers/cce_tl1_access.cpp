@@ -4,14 +4,14 @@
 
 #include "impl/buffers/cce_tl1_access.hpp"
 
-#include <device.hpp>
+#include <tt-metalium/mesh/legacy/device.hpp>
 
 #include "distributed/mesh_device_impl.hpp"
 #include "impl/context/metal_env_impl.hpp"
 #include "llrt/hal.hpp"
 #include "llrt/metal_soc_descriptor.hpp"
 #include "llrt/tt_cluster.hpp"
-#include "mesh_device.hpp"
+#include <tt-metalium/mesh/mesh_device.hpp>
 
 namespace tt::tt_metal {
 

@@ -8,11 +8,11 @@
 #include <cstdint>
 #include <vector>
 
-#include <tt-metalium/device.hpp>
+#include <tt-metalium/mesh/legacy/device.hpp>
 #include <tt-metalium/experimental/sockets/h2d_socket.hpp>
-#include <tt-metalium/hal.hpp>
-#include <tt-metalium/mesh_device.hpp>
-#include <tt-metalium/tt_align.hpp>
+#include <tt-metalium/discovery/hal.hpp>
+#include <tt-metalium/mesh/mesh_device.hpp>
+#include <tt-metalium/utils/math.hpp>
 
 #include "distributed/mesh_device_impl.hpp"
 #include "impl/buffers/h2d_socket_internal.hpp"
