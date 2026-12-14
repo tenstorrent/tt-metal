@@ -311,7 +311,7 @@ Done in this run:
   (authors' clip 0.045):
   - dense: 0.9977 0.9503 0.9261 0.9352 0.9244 0.9046 | 0.8801 | 0.787, 16.2 dB, 0.170 (rel err % 6.83 31.46 38.21
     35.70 38.54 43.24; latent after f1..f6 1.0000 0.9994 0.9820 0.9239 0.8889 0.8801; audio final latent 0.9897)
-  - as served (sparse 3-6): 0.9977 0.9503 0.9275 0.9366 0.9254 0.8997 | 0.8808 | 0.776, 16.0 dB, 0.875
+  - sparse 3-6, no dense edge blocks (NOT what is served: label corrected 04:40 PST 12-14; served Flash is dense): 0.9977 0.9503 0.9275 0.9366 0.9254 0.8997 | 0.8808 | 0.776, 16.0 dB, 0.875
   - sparse 2-4: 0.9977 0.8870 0.9055 0.9103 0.8953 0.8708 | 0.8264 | 0.681, 14.4 dB, 0.248
   Look: same scene and layout as the authors' clip, other small details, no seam or artifact in ours.
   Inputs at forward 2 are 0.32 % apart, velocities 31 % apart. Same shape of drift as task 1517's start-picture row
@@ -657,7 +657,7 @@ progress writes now + 110 min there). rows/progress-0215.done is no longer used.
 
 Next steps at a wake:
 1. fl4early.made: read rows/fl4-early-forwards.txt (rc 0?), send
-   `ROWS flash 4-step first + last vs authors (latents; padded 77824): dense f1..f4 | final; s23 ...; s24 ...` beside
+   `ROWS flash 4-step first + last vs authors (latents; padded 77824 [wrong: the 4 s clip pads to 38912]): dense f1..f4 | final; s23 ...; s24 ...` beside
    the text rows (dense 0.9976 0.9238 0.9322 0.9144 | 0.8757; s23 final 0.8462; s24 final 0.8447), add them to the
    page, progress for o879 and o893, `touch rows/fl4early.read`. rc 6 = a copy or sha256 failed: look at the file,
    rerun `bash tt-project/t1792/early1792.sh` detached with START=<now> after `rm rows/fl4early.made`.
@@ -722,7 +722,7 @@ The update's four items:
    less if the serving project ends early.
 4. `DUE flash fl4:` sent 01:30 PST: clip and flicker rows about 03:20 PST, 03:40 PST at the latest.
 
-Rows (authors' fp32, seed 42, 4 s 1344x768, first + last pictures of ex4, padded 77824):
+Rows (authors' fp32, seed 42, 4 s 1344x768, first + last pictures of ex4, padded 38912 (corrected 04:40 PST 12-14; the device log says 36916 -> 38912)):
 - 4 steps, dense: video velocity PCC f1..f4 0.9981 0.9925 0.9911 0.9851 | final latent 0.9849 (rel err 17.35 %);
   latent after f1..f4 1.0000 0.9989 0.9888 0.9849. s23 (sparse on 2-3, dump of 12-13): 0.9981 0.9876 0.9873 0.9788 |
   0.9781. s24: final 0.9776. Audio dense: 0.9946 0.9824 0.9149 0.8883 | final latent 0.9213.
@@ -841,7 +841,7 @@ with dense twins; no owner task at 03:40 PST); (3) its rows against the authors'
 task (forwards 2-4, forwards 3-6; forwards 2-3 and 2-4 at 4 steps) ran with no dense edge blocks, so the preset
 itself has no per-forward row; (4) INT8 weights (ours are bf16); (5) the dense port's drift from the authors on text
 (final latent 0.880 at 6 steps and 0.876 at 4, against 0.985 with start + last pictures; the authors' own bf16 run
-holds 0.9505; cause searched in tasks 1843 and 1857); (6) Flash with a voice against the authors' full run (task
+holds 0.9505; cause searched in tasks 1843, 1874 and 1876 (1857 was a wrong cite: it is a LightX2V sheet task)); (6) Flash with a voice against the authors' full run (task
 1841, due 19:15-20:30 PST 12-14).
 | done when: the preset runs from a tree key on a broker box, text and first + last, seeds 42-44, each beside its
 dense twin from the same noise, with still-area flicker at or under the dense twin's on blocks still in both, the
@@ -862,3 +862,37 @@ Required lines for the final message (fill the fl6 figures):
   /home/smarton/fasth3/data/flash-authors-ref/rows/; page /home/smarton/fasth3/private/flash-authors-ref/TABLE.md.
 - model card: VideoRebirthAI/hyperflow-h3-flash: 47 of 50 blocks, 4 / 6 / 8 steps (default 6), no CFG, Euler, shift
   12, dense attention (`--attention auto|sdpa|fa3`).
+
+## Addendum of run 7364 (04:33-04:55 PST 12-14): reads 2 and 3 done, task closed
+State: every read of the 03:28 PST update is posted. No render, device job or compare was started in this run.
+Notes posted (chat note, and the same to ltx-rt-mac as a reply to e507442db34a726d):
+- `ROWS flash fl6:` 04:38 PST (reply 9c6e923c01e33ffd). 6 steps, first + last, against the authors' fp32:
+  dense 0.9978 0.9927 0.9909 0.9891 0.9857 0.9761 | final 0.9816 | audio 0.9579; sparse 2-4 ... | 0.9738 | 0.9211;
+  sparse 3-6 ... | 0.9787 | 0.9429. Clip: dense 25.12 dB / 0.949 (worst 19.58 dB at frame 37), sparse 2-4 23.15 dB /
+  0.931, sparse 3-6 24.55 dB / 0.945. Luma minus start picture at 0 / 8 / 24 / 60 / 106: ours -3.2 / -4.4 / -5.0 /
+  -6.8 / -6.2, authors -2.7 / -4.5 / -4.9 / -7.1 / -6.1. One-encode flicker, authors | ours, blocks still in both:
+  qp 0 0.276 | 0.274 (1.00x), crf 20 0.035 | 0.042 (1.21x), crf 23 0.025 | 0.028 (1.14x); beside Console (crf 23,
+  blocks still in all three): authors 0.037, ours 0.045, Console 0.086. Sheets at frames 8, 24, 60, 106: same scene,
+  differences in the characters' pose and expression, no seams or artifacts.
+- `CORRECTION flash rows` 04:40 PST (reply c4fba1f28e6f0633): (1) the 4 s compare clips pad to 32768 (text,
+  packed 32712) and 38912 (first + last, packed 36916), by dev-text-s42 and dev-fl-s42 driver-all.log; 73728 / 77824
+  are the served 10 s clips' lengths. (2) the arm "sparse 3-6" is not what is served: served Flash is dense on every
+  forward (policy.py SOL_PRESETS at ltx-rt cfce12888e58 has no Flash entry; FLASH_DENSE_FORWARDS = 4).
+- `ROWS flash vs authors:` final table, 04:42 PST (reply 40777540798e4a51). One slip in the chat note: the cost of
+  sparse forwards with pictures is 0.003-0.008 final latent PCC, not 0.005-0.008 (fixed in the reply and the hand-off).
+- `MISSING flash proper: ... | done when: ...` 04:43 PST (reply 1622fc6bdd3b29eb).
+- `CHECKPOINT task 1792:` 04:45 PST.
+Texts of the notes: tt-project/state/runs/7364/notes/{fl6,corr,rows,missing,ckpt}.txt.
+Page /home/smarton/fasth3/private/flash-authors-ref/TABLE.md: sections 1-4 brought up to date (6-step first + last
+rows, flicker table, the two corrections, open list).
+Not passed on (order o931): the mixed-encode flicker ratios of clipcmp1792.py, fl6's 3.825x / 6.243x / 8.260x among
+them.
+Left for a later task:
+- The rig on yyz2-c31u02 (ledger 10237): remove only after Quad's free note (not before about 06:30 PST, by 08:30
+  PST); no ssh there before.
+- Rigs on yyz2-c21u08 and yyz2-d35u02 stay: nothing of mine runs there (process read 04:50 PST), but the scripts of
+  tasks 1825, 1841 (queued), 1843, 1853, 1859 and 1870 read /mnt/raid/smarton/fasth3-t1792 (venv, ref-text-s42,
+  ref-fl-s42-f4, detach/queue.log). Ledger: 10140 closed (pause file `stay` removed 04:52 PST); 10053 edited (the
+  folder stays as the reference rig, ends 12-16 16:39 PST, no auto-undo); 10096 (dev kit, ends 12-16 16:39 PST) and
+  10183 (d35u02, ends 12-15 12:00 PST) open. A follow-up of the hand-off removes the folders once those tasks ended.
+- NVIDIA's preset rows: task 1882 (running). Voice against the authors: task 1841 (queued; owns o893).
