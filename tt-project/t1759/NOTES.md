@@ -330,3 +330,35 @@ numbers as its rows.
   tree. No request to the serving project, no job of ours.
 Next step (a new task, not a wait of this one): after vr4 ends (04:30 PST 12-14 at the latest, or
 `runs/33887/vr4b.rc` exists) read `runs/33887/vr/rows.jsonl` with `python3 -I` once and add a dated block.
+
+## Run 7350 (03:56-04:05 PST 12-14, task 1872): vr4 ended with 0 legs; rows moved to d35u02 (vr5); one read, table written, task finished
+Spec (binding): read only, one run, no waiting runs; if vr4 ended with no voice row, say so and name whose step
+the missing cells are.
+- vr4 (`runs/33887`): `vr4b.rc` 137, `vr4b.lost`: stopped by its own task 10744 (run 33997) at 03:55 PST 12-14,
+  "voice rows move to d35u02 (ready first; f201 held by a user's stream)". `vr/rows.jsonl`: 114 rows = plan row +
+  113 gate rows `gate-before-lx-warm-plain-s41`, all yielded, 01:35-03:54 PST: 85 occupancy (a user's stream or
+  its quiet window), 27 warm-only (23 "a switch runs only on a drained box", 3 "other pool box holds h3-10eros
+  warm", 1 other), 1 "an H3 hold (a guest proof) is on f201" (03:46 PST). 0 of 14 legs, no clip row, no voice row.
+- vr5 (`runs/33997/vr/vr5.py`, started 03:56 PST): the same 14 LightX2V legs on d35u02 (test-stream box, no
+  users) through its own front door and broker; FINAL 1797256800 (05:00 PST 12-14); each clip row carries
+  `wall_s`, `outer_wall_s`, `t0/t1` and `log` (worker journal lines PERF, ready, load, switch, audio, last 25).
+  `vr/rows.jsonl` at 04:00 PST: one row, `tree`: slot `/home/smarton/tt-metal-ltx-rt-b`, head 33060df8d39f,
+  worker started 03:24 PST 12-14. Its hand-off: waiting, rows expected about 05:00 PST, `retry_when`
+  `.../ttp detach --check .../runs/33997/vr5.rc`; a Flash rollout on d35u02 about 04:45 PST may take the last legs.
+- Ancestry (our git, `merge-base --is-ancestor`): 33060df8d39f holds a23a4f6660ac, d57307c1cdd5 and
+  232250cdd29c; b81e9c0ca24f holds a23a4f6660ac only; 54bc1bd94258 holds none.
+- Served H3 tree per box (`~/.local/state/sulphur-rollout/served-trees.json` of 03:45 PST, rollout logs
+  t11007-blx04 and t10681-f301): f201 b81e9c0ca24f; blx04, cs04, f202, f301, f302 54bc1bd94258 (f301's rollout of
+  03:42-03:53 PST not deployed, fleet window closed, next 19:00 PST 12-14); d35u02 33060df8d39f by vr5's tree row
+  (the served-trees file still shows b81e9c0ca24f). No box that serves users is on 232250cdd29c or later.
+- Written: STAGE-TABLE-1707.md, block '#### State 04:00 PST 12-14' at the end of section 'Served rows' (before
+  '## Twin check') and 'State 04:00 PST 12-14' lines in four served-worker bullets of 'Not known'
+  (`tt-project/t1872/add_block.py`, one-off).
+- Note sent: `ROWS served voice: LightX2V ...` (none on a tree with the cuts; blx04 rows on 54bc1bd94258 stand).
+- Verdict handed off: neither line is shown on a served worker on a tree with the cuts; both miss on the old
+  tree. The missing cells are the serving project's step (vr5 on d35u02). ErosMax, the woman scene, seconds by
+  stage: still missing, in no driver. No request to the serving project, no job of ours.
+Next step (a new task, not a wait of this one): once `runs/33997/vr5.rc` exists (or after 05:20 PST 12-14) read
+`runs/33997/vr/rows.jsonl` with `python3 -I` once (name, voice, seed, ok, wall_s, outer_wall_s, log) and add a
+dated block: warm voice against plain (0.5 s), first voice after the load against warm (1.0 s), a warmed 79872
+from the `log` lines, tree 33060df8d39f.
