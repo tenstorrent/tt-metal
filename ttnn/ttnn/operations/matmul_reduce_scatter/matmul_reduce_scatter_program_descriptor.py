@@ -83,6 +83,18 @@ LINE_ROTATE = "piece"
 # shape). "Staggered": line g's sender is core g % line_len of its line (a diagonal: every sender on its own column
 # and row; est. 43 us). The kernels only ask "am I my line's sender", so either placement runs the same code.
 SENDER_PLACEMENT = "Staggered"
+# Split feed (bucket algorithms, 2026-12-14): every LOAD window is cut in two parts, each read and multicast by its own
+# sender of the line (second families "a2" / "w2", sender half a line from the first), as the ttnn op's resident
+# regime does. W splits only with kb >= 2. Override with _PLAN_OVERRIDES["feed_split"] or TT_MRS_FEED_SPLIT =
+# "none" | "a" | "w" | "aw".
+# Why it was tried: the stage ablation (a05u24, fastest chip) says the operand feed costs 30% of deepseek_v3_q_a_proj,
+# 18% of kimi_k31_o_proj, 16% of glm53_dense_ffn_down, mostly its DRAM-read half, and the perf calculator ranks
+# the split feed first for the q_a / o_proj / FC shapes.
+# Measured (eval/ccl_perf, 5 experiments, fastest / slowest chip vs "none"): "aw" deepseek_v3_q_a_proj -2.6 / +2.4%,
+# glm53_q_a_proj_rows +0.1 / +2.6%, glm53_o_proj +3.9 / +4.2%, kimi_k31_o_proj -3.1 / -0.5%, kimi_k27_dflash_fc
+# +0.7 / +1.5%, glm53_dense_ffn_down +2.4 / +1.8%; "w" alone is no better. Golden-correct on all six, but a second
+# sender does not recover the feed's share: the feed is not bound by one core's read issue. Off by default.
+FEED_SPLIT = "none"
 # Tiles per operand multicast round (Refinement 2): a LOAD window is read and multicast in rounds of about this many
 # tiles, the reads of round r + 1 in flight while round r is multicast (kernels: stream_window). 0 = one round per
 # window (the read-all / barrier / send schedule). Capped by MAX_ROUND_TILES (reads per transaction id).
@@ -149,6 +161,20 @@ def _ablations():
 # add right after its arrival). The middle chips keep the plan (they are compute-saturated: a smaller kb or the hold
 # pack/reload slows them). "plan" = no end-chip change.
 END_POLICY = "first_send"
+
+
+def _feed_split_mode():
+    """FEED_SPLIT, pinned by _PLAN_OVERRIDES["feed_split"] or (perf work) the TT_MRS_FEED_SPLIT environment variable."""
+    return str(_PLAN_OVERRIDES.get("feed_split", os.environ.get("TT_MRS_FEED_SPLIT", FEED_SPLIT)))
+
+
+def _feed_split(a_len, w_len, kb):
+    """(split A, split W) for one chip's program: each family splits only with a second core on its line, W only
+    with two k-rows per window to share."""
+    mode = _feed_split_mode()
+    if mode not in ("none", "a", "w", "aw"):
+        raise ValueError(f"feed_split={mode}: none, a, w or aw")
+    return ("a" in mode and a_len >= 2), ("w" in mode and w_len >= 2 and kb >= 2)
 
 
 def _end_policy(plan):
@@ -1096,6 +1122,7 @@ def create_mesh_program_descriptor(
                 _zones(),
                 fin_c,
                 sorted((d, l) for (c, d, l) in swapped if c == coord),
+                _feed_split_mode(),
             )
         )
         program.custom_program_hash = int.from_bytes(hashlib.sha1(key.encode()).digest()[:8], "little") >> 1
@@ -1238,6 +1265,7 @@ def create_mesh_program_descriptor(
             # both halves need the same A rows: the A-lines are whole rect columns (one sender per column; with
             # Staggered placement column g's sender is cell y = g, the W-line sender of row g)
             a_group = gy
+        split_a, split_w = _feed_split(a_group, w_group, pc.kb)
         mc_a = ttnn.Mcast(mesh, mc_cfg, rect, a_group, sender_cfg, a_order)
         # W multicast on NoC1, sent by the writer (BRISC, NoC1) from its polling loop, while the reader (NCRISC,
         # NoC0) only reads W and posts each landed round (Perf 2, w_mcast_brisc_noc1); receivers keep receive() on
@@ -1247,14 +1275,29 @@ def create_mesh_program_descriptor(
             mesh, ttnn.McastConfig(noc=ttnn.NOC.NOC_1, handshake=True), rect, w_group, sender_cfg, w_order
         )
         mc_a.attach(program, "a", [reader], SEM_COUNT)
+        per_family = mc_a.next_semaphore_id() - SEM_COUNT  # every family takes as many ids (same handshake config)
         w_first_sem = mc_a.next_semaphore_id()
-        sem_ready = w_first_sem + (w_first_sem - SEM_COUNT)  # W takes as many ids as A (same handshake config)
+        if split_a:
+            # second A sender half a line away (Staggered: line g's second sender is cell (g + len/2) % len)
+            mc_a2 = ttnn.Mcast(
+                mesh,
+                mc_cfg,
+                rect,
+                a_group,
+                ttnn.McastFixedSenderConfig(sender_index=a_group // 2, placement=sender_placement),
+                a_order,
+            )
+            mc_a2.attach(program, "a2", [reader], w_first_sem)
+            w_first_sem = mc_a2.next_semaphore_id()
+        sem_ready = w_first_sem + per_family * (2 if split_w else 1)
         sem_freed = sem_ready + 1
         wmc_defs = [
             ("MRS_WMC_RING", str(wmc_ring)),
             ("MRS_WMC_CB", str(CB_WMC_RING)),
             ("MRS_WMC_SEM_READY", str(sem_ready)),
             ("MRS_WMC_SEM_FREED", str(sem_freed)),
+            ("MRS_SPLIT_A", "1" if split_a else "0"),
+            ("MRS_SPLIT_W", "1" if split_w else "0"),
         ]
         reader.defines = list(reader.defines) + wmc_defs
         writer.defines = list(writer.defines) + wmc_defs
@@ -1263,9 +1306,21 @@ def create_mesh_program_descriptor(
             processor=ttnn.DataMovementProcessor.RISCV_1, noc=ttnn.NOC.NOC_1
         )
         mc_w.attach(program, "w", [reader, writer], w_first_sem)
+        last_w = mc_w
+        if split_w:
+            mc_w2 = ttnn.Mcast(
+                mesh,
+                ttnn.McastConfig(noc=ttnn.NOC.NOC_1, handshake=True),
+                rect,
+                w_group,
+                ttnn.McastFixedSenderConfig(sender_index=w_group // 2, placement=sender_placement),
+                w_order,
+            )
+            mc_w2.attach(program, "w2", [reader, writer], mc_w.next_semaphore_id())
+            last_w = mc_w2
         reader.config = reader_cfg
-        if mc_w.next_semaphore_id() != sem_ready:
-            raise RuntimeError(f"W multicast hand-off: semaphore ids {mc_w.next_semaphore_id()} != {sem_ready}")
+        if last_w.next_semaphore_id() != sem_ready:
+            raise RuntimeError(f"W multicast hand-off: semaphore ids {last_w.next_semaphore_id()} != {sem_ready}")
         program.semaphores = list(program.semaphores) + [
             ttnn.SemaphoreDescriptor(id=s, core_ranges=rect, initial_value=0) for s in (sem_ready, sem_freed)
         ]

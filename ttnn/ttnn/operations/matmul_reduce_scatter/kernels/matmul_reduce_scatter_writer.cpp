@@ -150,7 +150,37 @@ void kernel_main() {
             w_acks = get_arg_val<uint32_t>(W_RT + decltype(mc_w)::runtime_layout.ack);
         }
     }
-    bool w_done = !w_sender;
+#if MRS_SPLIT_W
+    // split feed: a core is the sender of at most one W family ("w" or "w2", half a line apart); the cursor below
+    // multicasts whichever one this core sends
+    constexpr uint32_t W2_CT = get_named_compile_time_arg_val("w2_ct_offset");
+    constexpr uint32_t W2_RT = get_named_compile_time_arg_val("w2_rt_offset");
+    constexpr auto mc_w2 = McastArgs<W2_CT, W2_RT>();
+    const bool w2_sender = mc_w2.can_send();
+    auto w2_tx = mc_w2.optional_sender(wnoc);
+    if (w2_sender) {
+        constexpr uint32_t ct_acks = decltype(mc_w2)::ack_count;
+        if constexpr (ct_acks != ACK_EQUALS_FANOUT) {
+            w_acks = ct_acks;
+        } else {
+            w_acks = get_arg_val<uint32_t>(W2_RT + decltype(mc_w2)::runtime_layout.ack);
+        }
+        constexpr uint32_t W2_CR_SEM = detail::positional_mcast_semaphore<W2_CT, mcast_wire::CONSUMER_READY>();
+        w_consumer_ready = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(W2_CR_SEM));
+    }
+#else
+    constexpr bool w2_sender = false;
+#endif
+    auto w_send = [&](uint32_t addr, uint32_t bytes) {
+#if MRS_SPLIT_W
+        if (w2_sender) {
+            w2_tx->template send<SourceL1Guard::CallerManaged>(addr, addr, bytes);
+            return;
+        }
+#endif
+        w_tx->template send<SourceL1Guard::CallerManaged>(addr, addr, bytes);
+    };
+    bool w_done = !(w_sender || w2_sender);
     uint32_t w_taken = 0, w_win_issued = 0, w_win_freed = 0;
     uint32_t landed_fwd = 0, landed_bwd = 0;  // arrivals pushed into cb_landing_*
     uint32_t sig = 0, popped = 0;             // items handed off / stored, items popped
@@ -184,7 +214,7 @@ void kernel_main() {
                 w_done = true;  // sentinel
                 ++w_taken;
             } else if (*w_consumer_ready >= w_acks) {
-                w_tx->template send<SourceL1Guard::CallerManaged>(addr, addr, bytes);
+                w_send(addr, bytes);
                 ++w_taken;
                 w_win_issued += (word & WMC_LAST) ? 1 : 0;
             }
@@ -224,7 +254,7 @@ void kernel_main() {
             }
         }
     }
-    if (w_sender) {
+    if (w_sender || w2_sender) {
         noc_async_write_barrier();  // every W multicast completed
         *wmc_ready = 0;  // re-arm the hand-off counters (the reader posted its sentinel: it is done with them)
         *wmc_freed = 0;

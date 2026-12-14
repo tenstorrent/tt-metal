@@ -122,6 +122,40 @@ FORCE_INLINE void stream_window(
     }
 }
 
+// Split feed (MRS_SPLIT_A / MRS_SPLIT_W, host FEED_SPLIT): every LOAD window is cut in two parts, each read and
+// multicast by its own sender of the line (families "a" + "a2", "w" + "w2"; the second sender sits half a line
+// away), so one core never serializes a whole window's DRAM read issue (stage ablation: the DRAM reads were the
+// larger half of the operand feed). Receivers ack both parts as soon as their slot is reserved and only then wait:
+// each part's sender is a receiver of the other part, so a fused ack + wait would order the two senders' reads one
+// behind the other. Only round 0 of a part is acked early; later rounds keep the fused receive (an ack must follow
+// the previous round's data, or the sender's consumer-ready count would run ahead of its reset).
+// Raw-API note: rx_ack / rx_wait are the two halves of ReceiverPipe::receive (Flag signal, pre-handshake, fixed
+// sender), issued separately; the helper fuses them.
+template <uint32_t CT_BASE, uint32_t RT_BASE>
+FORCE_INLINE void rx_ack(const McastArgs<CT_BASE, RT_BASE>& mc, const Noc& noc) {
+    using MC = McastArgs<CT_BASE, RT_BASE>;
+    if constexpr (MC::active && MC::receiver_available && !mrs::ablate::NO_MCAST) {
+        static_assert(MC::pre_handshake && MC::signal == DataReadySignal::Flag && !MC::rotating);
+        detail::make_mcast_semaphore<McastSemaphoreBinding{
+            detail::positional_mcast_semaphore<CT_BASE, mcast_wire::CONSUMER_READY>()}>()
+            .up(noc, mc.sender_x(), mc.sender_y(), 1);
+    }
+}
+// round 0's data (acked early by rx_ack), then the fused receive of every later round of the part
+template <uint32_t CT_BASE, uint32_t RT_BASE, typename Rx>
+FORCE_INLINE void rx_part(const McastArgs<CT_BASE, RT_BASE>&, Rx& rx, uint32_t rounds) {
+    using MC = McastArgs<CT_BASE, RT_BASE>;
+    if constexpr (MC::active && MC::receiver_available && !mrs::ablate::NO_MCAST) {
+        auto sem = detail::make_mcast_semaphore<McastSemaphoreBinding{
+            detail::positional_mcast_semaphore<CT_BASE, mcast_wire::DATA_READY>()}>();
+        sem.wait(VALID);
+        sem.set(INVALID);
+        for (uint32_t r = 1; r < rounds; ++r) {
+            rx->receive();
+        }
+    }
+}
+
 // w_mcast_brisc_noc1: the W sender core's reader only READS (NoC0) and posts each landed round to the writer
 // (BRISC, NoC1), which issues that round's multicast from its polling loop. Same two-deep trid pipeline as
 // stream_window; `post(addr, bytes, last)` hands one round over (last = the window's final round).
@@ -224,6 +258,22 @@ void kernel_main() {
     auto w_rx = mc_w.optional_receiver(noc);
     const bool a_sender = mc_a.can_send();
     const bool w_sender = mc_w.can_send();
+#if MRS_SPLIT_A
+    constexpr auto mc_a2 =
+        McastArgs<get_named_compile_time_arg_val("a2_ct_offset"), get_named_compile_time_arg_val("a2_rt_offset")>();
+    auto a2_tx = mc_a2.optional_sender(noc);
+    auto a2_rx = mc_a2.optional_receiver(noc);
+    const bool a2_sender = mc_a2.can_send();
+#endif
+#if MRS_SPLIT_W
+    constexpr auto mc_w2 =
+        McastArgs<get_named_compile_time_arg_val("w2_ct_offset"), get_named_compile_time_arg_val("w2_rt_offset")>();
+    auto w2_rx = mc_w2.optional_receiver(noc);
+    const bool w2_sender = mc_w2.can_send();
+    static_assert(kb >= 2, "split W needs two k-rows per window");
+#else
+    constexpr bool w2_sender = false;
+#endif
     // reader -> writer hand-off of the W rounds (w_mcast_brisc_noc1): ring of (addr, bytes | LAST) entries in a
     // scratch CB, `ready` = entries posted (reader), `freed` = W windows whose multicast left L1 (writer)
     constexpr uint32_t WMC_RING = MRS_WMC_RING;
@@ -275,12 +325,49 @@ void kernel_main() {
                     MaybeDeviceZoneScope("rd_a_load");  // sender: DRAM read + multicast; receiver: wait the line
                     const uint32_t dst = a_buf.get_write_ptr();
                     // the A window is dense (core_m x kb, m-major): rounds are flat tile ranges ("rows" of one tile)
+                    auto a_read = [&](uint32_t t0, uint32_t t1) {
+                        for (uint32_t t = t0; t < t1; ++t) {
+                            noc_async_read_page((row0 + t / kb) * Kt + k0 + t % kb, a_acc, dst + t * a_tile_bytes);
+                        }
+                    };
+#if MRS_SPLIT_A
+                    // part 0 = tiles [0, s) from the "a" sender, part 1 = [s, n) from the "a2" sender. Every member
+                    // of the line has the same core_m, so all agree on whether part 1 exists.
+                    const uint32_t n = core_m * kb;
+                    const uint32_t s = (n + 1) / 2;
+                    const bool two = n > s;
+                    if (!a_sender) {
+                        rx_ack(mc_a, noc);
+                    }
+                    if (two && !a2_sender) {
+                        rx_ack(mc_a2, noc);
+                    }
+                    if (a_sender) {
+                        stream_window<a_round_tiles, 1, async_mcast, a_single_slot>(
+                            noc, true, mc_a, a_tx, a_rx, dst, s, a_tile_bytes, a_read);
+                    }
+                    if (two && a2_sender) {
+                        stream_window<a_round_tiles, 1, async_mcast, a_single_slot>(
+                            noc,
+                            true,
+                            mc_a2,
+                            a2_tx,
+                            a2_rx,
+                            dst + s * a_tile_bytes,
+                            n - s,
+                            a_tile_bytes,
+                            [&](uint32_t t0, uint32_t t1) { a_read(t0 + s, t1 + s); });
+                    }
+                    if (!a_sender) {
+                        rx_part(mc_a, a_rx, (s + a_round_tiles - 1) / a_round_tiles);
+                    }
+                    if (two && !a2_sender) {
+                        rx_part(mc_a2, a2_rx, (n - s + a_round_tiles - 1) / a_round_tiles);
+                    }
+#else
                     stream_window<a_round_tiles, 1, async_mcast, a_single_slot>(
-                        noc, a_sender, mc_a, a_tx, a_rx, dst, core_m * kb, a_tile_bytes, [&](uint32_t t0, uint32_t t1) {
-                            for (uint32_t t = t0; t < t1; ++t) {
-                                noc_async_read_page((row0 + t / kb) * Kt + k0 + t % kb, a_acc, dst + t * a_tile_bytes);
-                            }
-                        });
+                        noc, a_sender, mc_a, a_tx, a_rx, dst, core_m * kb, a_tile_bytes, a_read);
+#endif
                 }
                 a_buf.push_back(a_push);
             };
@@ -298,7 +385,7 @@ void kernel_main() {
                     // row k + 1 sits w_row_step bytes after row k there: the page -> bank / address math (a divide and
                     // two table loads per tile) runs once per column per window.
                     if constexpr (w_bank_columns) {
-                        if (w_sender) {
+                        if (w_sender || w2_sender) {  // both W parts' senders read through the column bases
                             for (uint32_t n = 0; n < core_n; ++n) {
                                 w_col_base[n] = w_acc.get_noc_addr(k0 * Nt + col0 + n);
                                 // row stepping stays inside the low address word
@@ -328,10 +415,10 @@ void kernel_main() {
                             }
                         }
                     };
-                    if (w_sender) {
-                        // the slot this window reads into last sourced an earlier multicast: wait until it left L1.
-                        // The window right after the previous LOAD sits in another slot (CB holds >= 2 windows),
-                        // so only the LOAD before that one must be done; otherwise every earlier one.
+                    // the slot this window reads into last sourced an earlier multicast: wait until it left L1.
+                    // The window right after the previous LOAD sits in another slot (CB holds >= 2 windows),
+                    // so only the LOAD before that one must be done; otherwise every earlier one.
+                    auto wait_freed = [&]() {
                         const uint32_t need =
                             (!w_single_slot && wmc_pos == wmc_last_pos + 1) ? (wmc_win > 0 ? wmc_win - 1 : 0) : wmc_win;
                         if constexpr (!mrs::ablate::NO_MCAST) {  // ablated: nothing is posted, nothing is freed
@@ -340,6 +427,42 @@ void kernel_main() {
                                 invalidate_l1_cache();
                             } while (*wmc_freed < need);
                         }
+                    };
+#if MRS_SPLIT_W
+                    // part 0 = k-rows [0, sw) from the "w" sender, part 1 = [sw, kb) from the "w2" sender; each
+                    // sender's writer multicasts its part (one family per core: the senders sit half a line apart)
+                    constexpr uint32_t sw = (kb + 1) / 2;
+                    if (!w_sender) {
+                        rx_ack(mc_w, noc);
+                    }
+                    if (!w2_sender) {
+                        rx_ack(mc_w2, noc);
+                    }
+                    if (w_sender || w2_sender) {
+                        wait_freed();
+                        if (w_sender) {
+                            read_window_post<w_round_rows, nom_n>(noc, dst, sw, w_tile_bytes, w_read_rows, wmc_post);
+                        } else {
+                            read_window_post<w_round_rows, nom_n>(
+                                noc,
+                                dst + sw * nom_n * w_tile_bytes,
+                                kb - sw,
+                                w_tile_bytes,
+                                [&](uint32_t r0, uint32_t r1) { w_read_rows(r0 + sw, r1 + sw); },
+                                wmc_post);
+                        }
+                        ++wmc_win;
+                        wmc_last_pos = wmc_pos;
+                    }
+                    if (!w_sender) {
+                        rx_part(mc_w, w_rx, (sw + w_round_rows - 1) / w_round_rows);
+                    }
+                    if (!w2_sender) {
+                        rx_part(mc_w2, w2_rx, (kb - sw + w_round_rows - 1) / w_round_rows);
+                    }
+#else
+                    if (w_sender) {
+                        wait_freed();
                         read_window_post<w_round_rows, nom_n>(noc, dst, kb, w_tile_bytes, w_read_rows, wmc_post);
                         ++wmc_win;
                         wmc_last_pos = wmc_pos;
@@ -347,6 +470,7 @@ void kernel_main() {
                         stream_window<w_round_rows, nom_n, async_mcast, w_single_slot>(
                             noc, w_sender, mc_w, w_tx, w_rx, dst, kb, w_tile_bytes, w_read_rows);
                     }
+#endif
                 }
                 ++wmc_pos;
                 w_buf.push_back(w_push);
@@ -363,7 +487,7 @@ void kernel_main() {
             }
         }
     }
-    if (w_sender) {
+    if (w_sender || w2_sender) {
         wmc_post(0, 0, false);  // sentinel: no more W rounds this call
     }
     if constexpr (async_mcast) {
