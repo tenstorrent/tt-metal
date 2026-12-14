@@ -30,7 +30,8 @@ named by their layout (``mla2d_*``, ``*_8x4_h4ax1_i8ax0``, ``embed_vocab32_8x4``
 
 Env: ``HY4_HF_MODEL`` (checkpoint), ``TT_HY4_PREFILL_TTNN_CACHE`` / ``PREFILL_TTNN_CACHE`` (cache root),
 ``PREFILL_TRACE_DIR`` (golden), ``HY4_IHC_REF_STREAMS`` (reference streams dir), ``HY4_IHC_LAYERS`` (default 5),
-``HY4_IHC_REPORT`` (optional JSON path), ``HY4_PREFILL_EMBED_VOCAB32`` (tp32's embedding),
+``HY4_IHC_REPORT`` (optional JSON path), ``HY4_IHC_MIN_SCORED_SITES`` (default 10: the reference must score at least
+that many full-layer iHC sites, as a gap-free prefix), ``HY4_PREFILL_EMBED_VOCAB32`` (tp32's embedding),
 ``PREFILL_CHUNK_SIZE=4096``.
 """
 
@@ -70,6 +71,28 @@ pytestmark = smoke.pytestmark + [
 def _pcc(a, b) -> float:
     a, b = a.flatten().double(), b.flatten().double()
     return torch.corrcoef(torch.stack([a, b]))[0, 1].item()
+
+
+# Sites the reference must score (at least): the first MIN_SCORED_SITES iHC sites of the full layers (L0.attn, L0.ffn,
+# L1.attn, ...), capped by how many full layers run. The reference directory documented above covers layers 0-4 (10).
+MIN_SCORED_SITES = int(os.environ.get("HY4_IHC_MIN_SCORED_SITES", "10"))
+
+
+def expected_scored_sites(ref_dir: Path, num_layers: int, min_sites: int = MIN_SCORED_SITES) -> list[str]:
+    """The iHC sites of the full layers (all but the kv-only last) that have reference streams, checked to be a
+    prefix with no gap and at least ``min(min_sites, 2 * (num_layers - 1))`` long, so a partly populated reference
+    directory fails instead of passing on KV PCC alone."""
+    run = [(layer, s) for layer in range(max(num_layers - 1, 0)) for s in ("attn", "ffn")]
+    have = [(ref_dir / f"streams_L{layer}_{s}.pt").is_file() for layer, s in run]
+    n = have.index(False) if False in have else len(have)
+    gap = [f"L{layer}.{s}" for (layer, s), h in zip(run[n:], have[n:]) if h]
+    assert not gap, f"reference streams in {ref_dir} have a gap before {gap}: they must cover a prefix of the sites"
+    need = min(min_sites, len(run))
+    assert n >= need, (
+        f"reference streams in {ref_dir} cover {n} of the {len(run)} full-layer iHC sites, fewer than {need} "
+        f"(HY4_IHC_MIN_SCORED_SITES)"
+    )
+    return [f"L{layer}.{s}" for layer, s in run[:n]]
 
 
 def _ref_streams(name: str) -> torch.Tensor:
@@ -213,6 +236,8 @@ def test_hy4_prefill_ihc_layers_vs_golden(
     config_only = copy.deepcopy(config_only)
     variant.apply_layout_to_config(config_only, params)
 
+    want_scored = expected_scored_sites(REF_DIR, NUM_LAYERS)  # before the build: a partial reference fails fast
+
     cache = smoke._mesh_cache_dir(mesh_device.get_num_devices())
     if not cache.is_dir():
         pytest.skip(f"no Hy4 weight cache at {cache}: build it with the prefill runner (PREFILL_MODEL=hy4_preview)")
@@ -326,4 +351,6 @@ def test_hy4_prefill_ihc_layers_vs_golden(
         if k != "max_abs_out" and v < floor(name, k)
     ]
     assert len(kv_rows) == NUM_LAYERS, f"KV recorded for layers {sorted(kv_rows)}"
+    scored_full = [name for name in sites.rows if int(name[1 : name.index(".")]) < NUM_LAYERS - 1]
+    assert scored_full == want_scored, f"iHC sites scored {scored_full}, expected {want_scored}"
     assert not bad, f"below {PCC_FLOOR} (MoE update: {MOE_UPDATE_FLOOR}): {bad}"
