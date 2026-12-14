@@ -51,3 +51,10 @@ Run 7189 started about 21:01 PST; hand off by about 22:31 PST. Chat was told row
   Yardstick twin vs 6-step dense: over 1.10 on s43 (1.21), s48 (1.33). First+last (1815 clips): ex4s s42 1.70, s43 1.21.
 - Seconds: twin 9.81, arm 8.59 (1.22 less; 0.59 over 8.0), 6-step 13.96.
 - Left: crops verdicts, ROWS notes, rows.txt dated section, FLASH-LEFT.md lines 68/100/196, o908 receipt, result.json.
+
+## 21:49 PST: rows.txt written, verdicts formed
+- Dated section appended to /home/smarton/fasth3/data/flash-4step-twothirds/rows.txt (copy: tt-project/t1839/rows-section.txt); its two
+  'the serving host corrects them for users' lines corrected. Crop videos all local (24 mp4 in crops1839/).
+- Verdicts: text brightness within the range. Background misses: text s43 more motion, s45 swim (mild, low confidence), s48 more
+  motion; first+last ex4s s42 swim, ex4s s43 more motion.
+- Left: FLASH-LEFT.md (Table 2 4-step row, the 'darker by 3-10' line, row L1), two ROWS notes, o908 receipt, result.json.
