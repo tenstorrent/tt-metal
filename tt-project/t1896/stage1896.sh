@@ -1,6 +1,6 @@
 #!/bin/bash
 # tt-project/t1896/stage1896.sh: builds task 1896's device kit in /home/smarton/fasth3/data/t1896/kit (the two
-# drivers, the arm script, the row reader, the prepared voice rows, the RULE and its first writing RULE.v1, job.env, DEV.sha256), copies it to
+# drivers, the arm script, the row reader, the prepared voice rows, RULE, RULE.v1, job.env, DEV.sha256), copies it to
 # yyz2-d30u08:<lane>/t1896 (nothing is deleted there) and checks the sums on the box. No device is opened and no
 # job is sent. Ends with the line `STAGED <first 16 of the sha256 of DEV.sha256>`. Any failure: one line that says
 # what, and a code that is not 0 (3 the kit, 75 no route, 4 the copy or the sums on the box).
