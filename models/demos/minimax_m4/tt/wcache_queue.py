@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import argparse
 import os
+import resource
 import shutil
 import socket
 import subprocess
@@ -53,6 +54,21 @@ def mem_avail_gb() -> float:
         if line.startswith("MemAvailable:"):
             return int(line.split()[1]) / 1e6
     return 0.0
+
+
+def user_threads() -> int:
+    """Threads of this uid on the host (what RLIMIT_NPROC counts)."""
+    uid, n = str(os.getuid()), 0
+    for d in Path("/proc").iterdir():
+        if d.name.isdigit():
+            try:
+                st = (d / "status").read_text()
+            except OSError:
+                continue
+            f = dict(l.split(":", 1) for l in st.splitlines() if ":" in l)
+            if f.get("Uid", "").split()[:1] == [uid]:
+                n += int(f.get("Threads", "1"))
+    return n
 
 
 RESERVE = "RESERVE"
@@ -282,6 +298,10 @@ def worker(q: Queue, layers: list[int], args, out_root: Path, slot: int, stats: 
         with lock:  # one claim attempt at a time per host (the RAM check below is per host)
             # A running build keeps growing to ~--peak-gb; count what the running ones still need.
             need = args.min_avail_gb + sum(max(0.0, args.peak_gb - rss) for rss in child_rss_gb())
+            # RLIMIT_NPROC counts every thread of this uid on the host (srun steps: 1024): a build is ~115 threads.
+            nlim = resource.getrlimit(resource.RLIMIT_NPROC)[0]
+            if nlim != resource.RLIM_INFINITY and user_threads() + args.build_threads > 0.9 * nlim:
+                need = float("inf")
             if mem_avail_gb() < need:
                 got = -1
             else:
@@ -328,6 +348,7 @@ def main(argv=None) -> int:
     ap.add_argument("--workers", type=int, default=4, help="layers built at once on this host")
     ap.add_argument("--min-avail-gb", type=float, default=20.0, help="headroom kept free beyond the builds' peaks")
     ap.add_argument("--peak-gb", type=float, default=130.0, help="one layer build's peak RSS (measured ~120-125 GB)")
+    ap.add_argument("--build-threads", type=int, default=130, help="threads one build adds (measured ~115)")
     ap.add_argument("--stale-s", type=float, default=900.0)
     ap.add_argument("--heartbeat-s", type=float, default=30.0)
     ap.add_argument("--stagger-s", type=float, default=60.0)
