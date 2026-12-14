@@ -1,0 +1,33 @@
+{
+  "dtype": [
+    "BFLOAT16",
+    "BFLOAT8_B"
+  ],
+  "weight_dtype": [
+    "BFLOAT16",
+    "BFLOAT8_B",
+    "BFLOAT4_B"
+  ],
+  "layout": [
+    "TILE"
+  ],
+  "alignment": [
+    "tile_aligned"
+  ],
+  "cluster_axis": [
+    0,
+    1
+  ],
+  "scatter_dim": [
+    -2,
+    -1
+  ],
+  "topology": [
+    "Linear",
+    "Ring"
+  ],
+  "num_links": [
+    1,
+    2
+  ]
+}

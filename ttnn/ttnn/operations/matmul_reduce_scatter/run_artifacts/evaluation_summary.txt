@@ -1,0 +1,22 @@
+=== Evaluation Summary ===
+Date:      2026_12_09
+Time:      0703
+Prompts:   1 file(s)
+Branch:    dstoiljkovic/llk_helper_library_mrs_prefill_shapes
+Agent:     claude
+Runs:      1 per prompt
+
+Results:   1/1 passed
+  PASS:    1
+  FAIL:    0
+Golden:    1260/1260 passed (across 1 run(s))
+===========================
+
+=== Clone Repos ===
+  /home/dstoiljkovic/evalruns/2026_12_09/0703_dstoiljkovic_llk_helper_library_mrs_prefill_shapes/clones/matmul_reduce_scatter_proposal_run1/tt-metal
+
+=== Session IDs (claude --resume <id>) ===
+  [matmul_reduce_scatter_proposal:1]
+    planner: c119e294-4ae9-49b4-a8e4-dde91d9451c8
+    implementer: a8eb4d2c-1a2f-4e93-8752-85609f94670e
+    verifier: c1e4428e-d504-4a53-b149-acea5320ad90
