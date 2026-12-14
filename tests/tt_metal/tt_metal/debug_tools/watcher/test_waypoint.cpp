@@ -390,7 +390,7 @@ void RunCceTest(MeshWatcherFixture* fixture, const std::shared_ptr<distributed::
     distributed::MeshWorkload workload;
     auto zero_coord = distributed::MeshCoordinate(0, 0);
     workload.add_program(distributed::MeshCoordinateRange(zero_coord, zero_coord), std::move(program));
-    distributed::EnqueueMeshWorkload(mesh_device->mesh_command_queue(), workload, false);
+    distributed::EnqueueMeshWorkload(mesh_device->mesh_command_queue(0), workload, false);
 
     const std::string poll = fmt::format("dram core(x={:2},y={:2})*: {}", logical_core.x, logical_core.y, waypoint);
     constexpr int timeout_ms = 30000;
@@ -404,7 +404,7 @@ void RunCceTest(MeshWatcherFixture* fixture, const std::shared_ptr<distributed::
 
     std::vector<uint32_t> release_data = {1};
     MetalContext::instance().get_cluster().write_core(device->id(), virtual_core, release_data, sync_noc_addr);
-    distributed::Finish(mesh_device->mesh_command_queue());
+    distributed::Finish(mesh_device->mesh_command_queue(0));
 
     const std::string expected = fmt::format(
         "Device {} dram core(x={:2},y={:2}) virtual(x={:2},y={:2}): {}*rmsg:*",
