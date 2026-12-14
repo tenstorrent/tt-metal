@@ -1,0 +1,6 @@
+{"sets": {"ex1": {"prompt": "@/mnt/raid/smarton/fasth3-d30u08/t1900/in/ex1/prompt.txt", "first": "/mnt/raid/smarton/fasth3-d30u08/t1900/in/ex1/first.jpg", "last": "/mnt/raid/smarton/fasth3-d30u08/t1900/in/ex1/last.jpg"},
+          "woman": {"prompt": "@/mnt/raid/smarton/fasth3-d30u08/t1756/in-woman/prompt.txt", "first": "/mnt/raid/smarton/fasth3-d30u08/t1756/in-woman/first.jpg", "last": "/mnt/raid/smarton/fasth3-d30u08/t1756/in-woman/last.jpg"}},
+ "voices": {"female0": "/mnt/raid/smarton/fasth3-d30u08/t1900/in/voices/female0.wav"},
+ "request_env": {},
+ "clips": [{"tag": "lx-ex1-female0", "set": "ex1", "seed": 42, "voice": "female0"},
+           {"tag": "lx-woman-female0", "set": "woman", "seed": 42, "voice": "female0"}]}

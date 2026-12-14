@@ -1,0 +1,8 @@
+{"sets": {"ex1": {"prompt": "@/mnt/raid/smarton/fasth3-d30u08/t1900/in/ex1/prompt.txt", "first": "/mnt/raid/smarton/fasth3-d30u08/t1900/in/ex1/first.jpg", "last": "/mnt/raid/smarton/fasth3-d30u08/t1900/in/ex1/last.jpg"},
+          "man": {"prompt": "@/mnt/raid/smarton/fasth3-d30u08/t1756/in-man/prompt.txt", "first": "/mnt/raid/smarton/fasth3-d30u08/t1756/in-man/first.jpg", "last": "/mnt/raid/smarton/fasth3-d30u08/t1756/in-man/last.jpg"}},
+ "voices": {"male3": "/mnt/raid/smarton/fasth3-d30u08/t1900/in/voices/male3.wav"},
+ "request_env": {"MINIMAX_H3_PROMPT_KEYFRAMES": "1"},
+ "clips": [{"tag": "eros-ex1-male3", "set": "ex1", "seed": 42, "voice": "male3"},
+           {"tag": "eros-man-male3", "set": "man", "seed": 42, "voice": "male3"},
+           {"tag": "eros-ex1-plain", "set": "ex1", "seed": 42, "voice": null},
+           {"tag": "eros-man-plain", "set": "man", "seed": 42, "voice": null}]}
