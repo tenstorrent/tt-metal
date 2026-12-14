@@ -625,8 +625,10 @@ _PRESETS_BH: dict[tuple[int, ...], dict] = {
         "bucket_denoise": True,
         "bucket_ladder": {"t2va": MINIMAX_H3_BUCKET_LADDER_4X8, "ref2va": MINIMAX_H3_REF2VA_BUCKET_LADDER_4X8},
         "use_persistent_ccl_buffers": False,
-        # A reference soundtrack's encoder runs its waveform trunk time-sharded over the 8 columns.
-        "audio_t_shard": True,
+        # A reference soundtrack's encoder runs unsharded: with its waveform trunk time-sharded over the 8 columns
+        # a reference voice job hung the device in the encode (ltx-rt 33060df8d39f, 2 of 4 serving jobs).
+        # `MINIMAX_H3_AUDIO_T_SHARD=1` turns the split back on.
+        "audio_t_shard": False,
         "trace_audio": True,
     },
     # Quad Blackhole Galaxy, 4 MPI hosts x 32 chips. Same axes, links and topology; SP goes 8 -> 32,
