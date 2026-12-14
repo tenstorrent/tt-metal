@@ -57,3 +57,19 @@
   is 0: `bash tt-project/t1801/post1801.sh rows`; CPU scoring (`vb1801.sh cpu`) for CPU-NEED lines; then notes ROWS x2,
   FASTEST, PATHS; one note to sulphur (<= 1000 chars) + `SENT flash 4-step:`; remove box folder
   /mnt/raid/smarton/fasth3-c21u08/t1801 and close machine change 10084; `ttp obligation receipt o885`; result.json.
+
+## Hand-off of run 7097 at 16:50 PST: waiting on t1801-post and t1801-vb (both detached in run 7097)
+- Check: `ttp detach --check tt-project/state/runs/7097/t1801-post.rc` and `.../t1801-vb.rc` (project root).
+  Post log: state/runs/7097/t1801-post.log; box-step logs /home/smarton/fasth3/data/flash-4step/joblogs/.
+- Early rows from the records alone: /tmp/t1801-rows-early.txt (seconds sections final; note `SECONDS flash 4-step` posted).
+- On wake: 1) rc of both (a failed step: its last 20 log lines and first error line first; vb rc 75 = box busy, start
+  the same `ttp detach t1801-vb ...` command again); 2) the look: 24 sheets under
+  /home/smarton/fasth3/private/flash-4step/sheets (f6-dense | arm, frames 8/60/120/180/240), by subagents, 6 sheets each,
+  one line per clip `<label>-<token> ok|miss <what>` into /home/smarton/fasth3/data/flash-4step/rows/LOOK.txt (rule
+  line 5: smear, pasted panel, blur or tile seams the twin does not show = miss; a changed scene is not);
+  3) `bash tt-project/t1801/post1801.sh rows`; CPU-NEED lines in rows.txt -> `bash tt-project/t1801/vb1801.sh cpu` and
+  its start command, then rows again; 4) notes from /home/smarton/fasth3/data/flash-4step/rows/ROWS.txt and PATHS.txt
+  (ROWS text, ROWS first+last, FASTEST, PATHS); 5) one note to sulphur (<= 1000 chars, [Authored by AI]) and
+  `SENT flash 4-step: <id>`; 6) box folder /mnt/raid/smarton/fasth3-c21u08/t1801 removed under
+  `ttp lock --cpu yyz2-c21u08`, `ttp machines change close 10084`; 7) `ttp obligation receipt o885 "<rows path>"`;
+  8) result.json with `message` (the rows), `no_push`.
