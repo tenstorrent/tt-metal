@@ -60,11 +60,6 @@ constexpr uint32_t PARTNER_EXCHANGE_SEM = 0, W_LOADED_SEM = 1, W_GATE_COUNT_SEM 
 constexpr uint32_t FINISH_BASE_SEM = 6, FINISH_CREDIT_SEM = 7, HELPER_ADDRESS_SEM = 4;
 constexpr uint32_t PORT_READER_GO_SEM = 0, PORT_WRITER_GO_SEM = 1;
 
-// CB ids (moe_tail_program_factory's engine_cb, the same names)
-constexpr uint32_t CB_UP_WEIGHTS = 0, CB_RING = 1, CB_ROW_SQUARES = 2, CB_MY_SQUARES = 3, CB_ONES = 4,
-                   CB_EXCHANGE_SEND = 6, CB_SUM_OF_SQUARES = 7, CB_EXCHANGE_RECEIVE = 8, CB_SHARED_EXPERT = 9,
-                   CB_OUTPUT = 10, CB_LANDING = 11, CB_OWN_ROWS = 12, CB_STEP_WORDS = 16;
-
 // The per-step words: this call's (CB_STEP_WORDS, right after the landing CB on the engine and the port cores: one
 // address everywhere), zeroed once a call (block 0) by every engine core's reader before the zero gate, then counted
 // per reuse of their window. A fresh window needs one arrival per share.

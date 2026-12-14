@@ -33,7 +33,7 @@
 #include <map>
 #include <memory>
 #include <optional>
-#include <set>
+#include <span>
 #include <tuple>
 #include <utility>
 #include <vector>
@@ -42,6 +42,7 @@
 
 #include "ttnn/operations/experimental/moe_block/common/mesh_routing.hpp"
 #include "kernels/all_to_all/config.hpp"
+#include "kernels/latent_engine/transport.hpp"
 
 namespace ttnn::operations::experimental::moe_block {
 class MoEBlockResources;
@@ -84,12 +85,16 @@ struct TailAllToAllGeometry {
     uint32_t hidden_tiles = 0;     // hidden_dim / TILE_WIDTH
     uint32_t block_tiles = 0;      // a destination block's tile columns (hidden_tiles / tp_size)
     uint32_t worker_columns = 0;   // tile columns per worker, at most eight
-    uint32_t num_workers = 0;      // hidden_tiles / worker_columns
     uint32_t num_dram_banks = 0;
     uint32_t pages_per_run = 0;  // tiles a fabric packet (the fabric's max payload / a tile)
 
     static TailAllToAllGeometry make(
-        uint32_t tp_size, uint32_t rows, uint32_t hidden_dim, uint32_t num_dram_banks, size_t max_payload_bytes);
+        uint32_t tp_size,
+        uint32_t rows,
+        uint32_t hidden_dim,
+        uint32_t num_dram_banks,
+        size_t max_payload_bytes,
+        uint32_t free_cores);
 };
 
 // Who sends what to whom. Ports are (position, direction, link).
@@ -97,48 +102,48 @@ class TailSchedule {
 public:
     using Port = std::tuple<uint32_t, TailDirection, uint32_t>;
     TailSchedule() = default;
+    struct Peer {
+        uint32_t position;
+        TailDirection ready_direction;  // The peer's route back can break a ring tie differently.
+    };
     TailSchedule(
-        const TailAllToAllGeometry& geometry,
-        bool ring,
-        uint32_t num_links,
-        const std::map<std::pair<uint32_t, uint32_t>, TailDirection>& ties);
-
-    const std::vector<uint32_t>& destinations(uint32_t source, TailDirection toward) const {
+        const TailAllToAllGeometry& geometry, const MeshTopology& topology, uint32_t num_links, const FirstHops& hops);
+    std::span<const Peer> destinations(uint32_t source, TailDirection toward) const {
         return destinations_[source][static_cast<size_t>(toward)];
     }
     // Local workers start after the last remote destination in either direction.
     std::vector<uint32_t> start_groups(uint32_t source) const;
     uint32_t runs_per_block(uint32_t link) const { return runs_per_block_[link]; }
-    uint32_t hops(uint32_t source, uint32_t destination, TailDirection toward) const;
-    // Arrival increments a port expects in a call, and the ports a port sends a ready to.
     uint32_t expected_arrivals(const Port& port) const;
-    std::vector<Port> readies(const Port& port) const;  // sorted
 
 private:
     uint32_t tp_size = 0;
-    std::vector<std::array<std::vector<uint32_t>, 2>> destinations_;
+    std::vector<std::array<std::vector<Peer>, 2>> destinations_;
     std::vector<uint32_t> runs_per_block_;
     std::map<Port, uint32_t> expected_arrivals_;
-    std::map<Port, std::set<Port>> readies_;
 };
+
+using RowPorts = std::map<std::pair<TailDirection, uint32_t>, tt::tt_metal::CoreCoord>;
 
 // Everything an all-to-all program needs that does not change between calls (built once per resources).
 struct TailAllToAllPlan {
     TailAllToAllGeometry geometry;
     MeshTopology topology;  // the block's (SP rows x TP columns; transposed: SP on mesh axis 1)
-    bool ring = false;
     uint32_t num_links = 0;
     TailSchedule schedule;
+    uint32_t slots = 0;
+    uint32_t ready_words() const { return (geometry.tp_size + 3u) / 4u * 4u; }
+    uint32_t staging_pages() const { return moe_tail_all_to_all::kPacketSlots * (geometry.pages_per_run + 1); }
 
     // port core of (chip, direction, link); only directions with a neighbour
-    std::map<std::tuple<ChipCoord, TailDirection, uint32_t>, tt::tt_metal::CoreCoord> ports;
+    std::map<ChipCoord, RowPorts> chip_ports;
     tt::tt_metal::CoreRangeSet port_union;  // every chip's port cores (the persistent words live there)
     std::vector<tt::tt_metal::CoreCoord> workers;
     std::map<std::pair<ChipCoord, TailDirection>, std::vector<uint32_t>> links;  // fabric link ids to each neighbour
 };
 
 std::shared_ptr<const TailAllToAllPlan> make_tail_all_to_all_plan(
-    MoEBlockResources& resources, uint32_t rows, uint32_t hidden_dim);
+    MoEBlockResources& resources, uint32_t rows, uint32_t row_blocks);
 
 // ---- latent engine ----
 inline constexpr uint32_t kExchangeTiles = 4;  // a step's exchange: up to 3 partial tiles + the half's sum of squares
@@ -204,17 +209,16 @@ struct TailEnginePlan {
 
     // Keep every row contiguous but move the lower K half one worker right
     // to provide a second column for fabric ports.
-    bool shift_lower_half = false;
+    bool shift_lower_half() const { return transport_mask == moe_tail_transport::kRectangular; }
     // On the rectangular eight-step schedule the widest column can
     // finish on five unused edge workers without displacing the ports.
     bool edge_finish = false;
     // Rectangular calls use one port layout across all chips. The folded
     // two-block engine selects first-row workers separately for each chip.
-    using Ports = std::map<std::pair<TailDirection, uint32_t>, tt::tt_metal::CoreCoord>;
-    Ports ports;
-    std::map<ChipCoord, Ports> chip_ports;
-    bool has_folded_workers() const { return !chip_ports.empty(); }
-    const Ports& ports_for(ChipCoord chip) const { return has_folded_workers() ? chip_ports.at(chip) : ports; }
+    RowPorts ports;
+    std::map<ChipCoord, RowPorts> chip_ports;
+    bool has_folded_workers() const { return transport_mask == moe_tail_transport::kFolded; }
+    const RowPorts& ports_for(ChipCoord chip) const { return has_folded_workers() ? chip_ports.at(chip) : ports; }
     tt::tt_metal::CoreRangeSet engine_cores;
     tt::tt_metal::CoreRangeSet port_cores;
 };

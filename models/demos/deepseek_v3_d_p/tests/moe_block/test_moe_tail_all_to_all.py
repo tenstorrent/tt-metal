@@ -28,6 +28,10 @@ def cases():
         ("xy4", glm, 2560, 4, 2, True),  # fills the 20 L1 slots
         ("xy4", glm, 4096, 3, 3, True),  # wraps in the last block
         ("xy4", glm, 4096, 3, 3, False),  # no shared input
+        ("xy4", glm, 7168, 3, 1, True),  # restart after a gap within an owner's 42 tiles
+        ("xy4", glm, 8192, 4, 1, True),  # all 64 bits of the live mask
+        ("4x2", MODELS["minimax_m3"], 2048, 3, 1, True),
+        ("8x4", glm, 5120, 2, 1, True),
         ("xy4", MODELS["dsv41_flash"], 2560, 2, 1, True),
         ("xy4", MODELS["mistral_large_4"], 2560, 4, 2, True),
         ("xy4", MODELS["minimax_m4"], 2560, 3, 3, True),
@@ -131,8 +135,9 @@ def test_moe_tail_packed_replay(mesh_device, device_params, model, chunk, parts,
     output = step()
     ttnn.end_trace_capture(mesh, tid, cq_id=0)
     try:
-        # A gap before live rows exercises compaction. Empty chunks must still signal arrivals.
-        for lengths in (full, [1] + full[1:], [chunk - 33] + [0] * (parts - 1), [0] * parts, full):
+        # At 7168 x 3 the first SP row's second owner sees 5 live, 9 dead, then 28 live tiles.
+        # Restart the shared read after the gap and recycle the output window mid-run.
+        for lengths in (full, [1500] + full[1:], [1] + full[1:], [chunk - 33] + [0] * (parts - 1), empty, full):
             host = ttnn.from_torch(metadata(lengths), dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT)
             ttnn.copy_host_to_device_tensor(host, meta)
             ttnn.execute_trace(mesh, tid, cq_id=0, blocking=True)

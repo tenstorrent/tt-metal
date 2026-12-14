@@ -54,6 +54,7 @@ void kernel_main() {
     // wait for the same complete panels and perform the usual reduction and matmul.
     constexpr uint32_t transport_mask = get_named_compile_time_arg_val(moe_tail_named_args::kTransportMask);
     constexpr bool linked_weights = use_weight_flags(transport_mask);
+    static_assert(!finish_workers || (reader_exchange && linked_weights));
     auto transports = [](uint32_t column) { return !transport_mask || ((transport_mask >> column) & 1); };
     uint32_t previous = my_column;
     while (previous > 0 && !transports(previous - 1)) {
@@ -136,7 +137,7 @@ void kernel_main() {
         }
         const uint32_t expected = block / resident_blocks + 1;
         *word_value(STEP_SHARES, 0) = expected;  // (the share words' source)
-        if constexpr (reader_exchange || finish_workers) {
+        if constexpr (reader_exchange) {
             *word_value(STEP_SHARES, PARTNER_XY_SLOT) = partner_xy;
         }
         uint32_t next_share = ahead, owned = prefetched, watched_done = 0;
@@ -181,14 +182,9 @@ void kernel_main() {
                 const uint32_t source = weight_start + k0 * column_tiles * w_tile_bytes;
                 noc_async_write(source, get_noc_addr(dest_x, dest_y, source), (k1 - k0) * column_tiles * w_tile_bytes);
                 noc_async_write_barrier();
-                if constexpr (linked_weights) {
-                    // The displaced worker is outside the column multicast. Its
-                    // unicast has completed before we copy the same ready word.
-                    const uint32_t flag = reinterpret_cast<uint32_t>(weight_flag(words_base, wpart));
-                    noc_async_write(flag, get_noc_addr(dest_x, dest_y, flag), sizeof(uint32_t));
-                } else {
-                    noc_semaphore_inc(get_noc_addr(dest_x, dest_y, get_semaphore(W_LOADED_SEM)), 1u << wpart);
-                }
+                // A displaced worker is outside the multicast. Publish its ready word after the unicast.
+                const uint32_t flag = reinterpret_cast<uint32_t>(weight_flag(words_base, wpart));
+                noc_async_write(flag, get_noc_addr(dest_x, dest_y, flag), sizeof(uint32_t));
                 relay = false;
             }
             // (W' K range w_ranges_pushed landed: to the compute, in K order)

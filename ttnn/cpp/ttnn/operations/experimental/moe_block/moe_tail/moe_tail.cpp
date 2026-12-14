@@ -135,9 +135,14 @@ Tensor moe_tail(
         TT_FATAL(!w_up.has_value(), "moe_tail: a model without a latent takes no w_up");
         const auto& plan = resources.plan<AllToAllPlanPtr>(
             "moe_tail/all_to_all_plan/b" + std::to_string(row_blocks),
-            [&] { return make_tail_all_to_all_plan(resources, rows_of(resources, row_blocks), dims.emb_dim); });
+            [&] { return make_tail_all_to_all_plan(resources, rows_of(resources, row_blocks), row_blocks); });
         params.kind = TailKind::AllToAll;
         params.all_to_all_plan = plan;
+        params.ring_slots = plan->slots;
+        TT_FATAL(
+            !(metadata || actual_start) || plan->geometry.owned_row_tiles <= 64,
+            "moe_tail (all-to-all): a padded forward's {} row tiles a chip (at most 64)",
+            plan->geometry.owned_row_tiles);
         // (the fence's arrival and ready words; the z-ready words are a per-call CB on the ports)
         inputs.arrival = resources.persistent_words("moe_tail/all_to_all_arrival", plan->port_union, 4);
         inputs.ready = resources.persistent_words("moe_tail/all_to_all_ready", plan->port_union, 4);
@@ -150,7 +155,7 @@ void plan_moe_tail(MoEBlockResources& resources, uint32_t row_blocks, DataType d
     if (dims.latent_dim.has_value()) {
         (void)build_engine_plan(resources, w_up_tile_bytes(dtype), row_blocks);
     } else {
-        (void)make_tail_all_to_all_plan(resources, rows_of(resources, row_blocks), dims.emb_dim);
+        (void)make_tail_all_to_all_plan(resources, rows_of(resources, row_blocks), row_blocks);
     }
 }
 
