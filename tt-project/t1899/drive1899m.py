@@ -116,8 +116,8 @@ def _run(mesh_device):
             weights_dir=weights_dir("transformer", "text_encoder", "vae", "audio_vae"),
             task="t2va",
             dit_fsdp=False,
-            trace_denoise=False,
-            bucket_denoise=False,
+            trace_denoise=None,  # Console's runner passes None for both (MINIMAX_H3_TRACE_DENOISE and
+            bucket_denoise=None,  # MINIMAX_H3_BUCKET_DENOISE unset): the 4x8 preset's dynamic-length eager path
             vae_output_type="yuv420",
             warmup=False,
             lora_path=ADAPTER,
