@@ -634,6 +634,7 @@ class TtPrefillTransformer(LightweightModule):
         chunks: Optional[list] = None,
         mtp_unions: Optional[list] = None,
         ack_records: Optional[list] = None,
+        return_hidden: bool = False,
     ):
         """
         Forward pass: [embed] -> [block x N]. The populated KV cache is the output.
@@ -694,7 +695,7 @@ class TtPrefillTransformer(LightweightModule):
                         forward_packed); `provided_levels` is then one count per chunk.
 
         Returns:
-            On a non-last rank: the hidden-state activation tensor to hand to the next rank.
+            On a non-last rank or with return_hidden=True: the pre-norm hidden-state activation tensor to hand to the next rank.
 
             On the last rank (and single-rank): the intermediates dict when
             return_intermediates=True ("embed" on the first rank, then "layer_i" for every
@@ -702,6 +703,10 @@ class TtPrefillTransformer(LightweightModule):
             "norm" for h^0), otherwise None. No token is produced: the populated KV cache is
             the output.
         """
+        if return_hidden and (
+            chunks is not None or self.kv_only_last_layer or mtp_union is not None or return_intermediates
+        ):
+            raise ValueError("return_hidden requires one complete trunk forward without MTP or intermediates")
         # The two ack transports are mutually exclusive: the block takes the d2h_service branch and would
         # silently drop on_layer_complete, so a caller wiring both would get half the acks it asked for
         # with no diagnostic. The runner's single-rank and pipeline branches are disjoint today; keep it so.
@@ -797,7 +802,7 @@ class TtPrefillTransformer(LightweightModule):
 
         # Non-last pipeline ranks stop here: the layer slice's output activation is
         # handed to the next rank, which continues from this hidden state.
-        if not self.is_last_rank:
+        if not self.is_last_rank or return_hidden:
             return h
 
         if self.norm is not None:

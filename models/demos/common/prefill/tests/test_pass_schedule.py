@@ -84,9 +84,10 @@ def test_ack_ranges_are_runs_of_consecutive_ids_in_run_order():
     assert SCHEDULE.ack_ranges(0, 7) == [(0, 3), (6, 8), (3, 5)]
 
 
-def test_a_looped_model_publishes_no_kv_table(expect_error):
-    """A plain model always builds the KV chunk table; a looped one never does, and refuses a run that asks for
-    KV migration rather than leaving it silently unmigrated."""
+def test_a_looped_model_requires_explicit_table_support(expect_error):
+    """Only an eligible runtime can opt a looped model into table export."""
+    assert builds_kv_chunk_table(SCHEDULE, migration_requested=True, model_name="glm_5_4", loop_table=True)
+    assert not builds_kv_chunk_table(SCHEDULE, migration_requested=False, model_name="glm_5_4", loop_table=True)
     assert builds_kv_chunk_table(None, migration_requested=True, model_name="plain")
     assert builds_kv_chunk_table(None, migration_requested=False, model_name="plain")
     assert not builds_kv_chunk_table(SCHEDULE, migration_requested=False, model_name="looped")

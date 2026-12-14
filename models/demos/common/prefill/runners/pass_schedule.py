@@ -15,9 +15,7 @@ Contracts kept here, because the runner, the producer and the runtime must agree
   top-k of this one. So no rank starts strictly inside a loop pass (``valid_starts``).
 * Layer acks: a position of loop pass ``k >= 2`` acks as ``layer + (k - 1) * num_layers``, never as its layer, so it
   cannot collide with pass 1, the coda or the MTP rows (ids ``num_layers ..``).
-* KV migration: a looped model publishes no KV chunk table (``builds_kv_chunk_table``). Its decode KV handoff is not
-  defined yet (GLM-5.4 Q2.3), and no table could tell a layer's own KV from a rank's copy of it (G2's bank A) or
-  describe a pass-2 cache's window ring.
+* KV migration needs an explicit loop-aware runtime. A generic table cannot describe pass-2 storage.
 """
 
 from __future__ import annotations
@@ -25,17 +23,17 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 
-def builds_kv_chunk_table(pass_schedule, *, migration_requested: bool, model_name: str) -> bool:
-    """Whether the runner builds a KV chunk table: always for a plain model (``pass_schedule`` None), never for a looped
-    one, which then refuses a run that asks for KV migration (publish or file export) rather than skip it silently."""
+def builds_kv_chunk_table(pass_schedule, *, migration_requested: bool, model_name: str, loop_table=False) -> bool:
+    """Require an explicit runtime contract for a looped model."""
     if pass_schedule is None:
         return True
-    if migration_requested:
+    if migration_requested and not loop_table:
         raise RuntimeError(
-            f"{model_name}: KV migration of a looped model is not supported (its decode KV handoff is deferred); "
-            "run with PREFILL_ENABLE_MIGRATION=0 PREFILL_MIGRATION_EXPORT_TO_FILE=0"
+            f"{model_name}: KV migration of a looped model is not supported in this configuration. "
+            "GLM-5.4 allows one-stage eager file export only. "
+            "Disable PREFILL_ENABLE_MIGRATION and PREFILL_MIGRATION_EXPORT_TO_FILE otherwise."
         )
-    return False
+    return migration_requested
 
 
 def loop_ack_id(layer: int, loop_pass: int, num_layers: int) -> int:

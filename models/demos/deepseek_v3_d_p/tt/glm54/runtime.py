@@ -65,6 +65,46 @@ class TtGlm54Runtime(TtPrefillRuntime):
             self.config.chunk_size,
         )
 
+    @property
+    def supports_loop_table_export(self):
+        cfg = self.config
+        return (
+            cfg.is_first_rank
+            and cfg.is_last_rank
+            and cfg.first_layer_idx == 0
+            and cfg.num_layers == self.hf_config.num_hidden_layers
+            and cfg.loop_passes in (None, (1, 2))
+            and not cfg.use_trace
+            and cfg.forward_chunks == 1
+            and not cfg.mtp_levels
+            and not cfg.dflash_enabled
+            and cfg.sp_axis == 0
+            and cfg.tp_axis == 1
+        )
+
+    def build_kv_chunk_table(self, kv_caches, path, *, first_layer_idx=0, num_my_layers=None, stage_layouts=None):
+        """Diagnostic full-ring export. Split G2 needs its own copy of bank A."""
+        from models.demos.common.prefill.runners.migration import serialize_prebuilt_kv_chunk_table
+        from models.demos.deepseek_v3_d_p.tt.glm54.migration import device_layout
+
+        cfg = self.config
+        if (
+            not self.supports_loop_table_export
+            or first_layer_idx
+            or num_my_layers not in (None, cfg.num_layers)
+            or (stage_layouts is not None and any(len(stages) != 1 for stages in stage_layouts))
+        ):
+            raise ValueError("GLM-5.4 migration requires one complete eager stage without MTP")
+        layout = device_layout(
+            self.mesh_device,
+            self.hf_config,
+            kv_caches,
+            capacity=cfg.max_seq_len,
+            chunk=cfg.chunk_size,
+            slots=cfg.num_users,
+        )
+        return serialize_prebuilt_kv_chunk_table(table=layout.table(), path=path)
+
     def warmup_ack_count(self) -> int:
         """As the shared runtime's, per layer PASS: a looped rank acks once per block run (106 for the whole model)."""
         if not self.config.use_trace or self._trace_d2h_service is None:

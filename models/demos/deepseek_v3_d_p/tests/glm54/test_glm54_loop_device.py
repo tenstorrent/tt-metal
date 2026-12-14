@@ -205,8 +205,18 @@ def _layer_check(dev_in, dev_out, ref_out) -> tuple[dict, list]:
     return {"contribution": metrics}, failures
 
 
-def _build(mesh_device, device_params, num_links, config, weights, max_seq: int):
-    """The stack and its caches: one user slot of max_seq pass-1 positions (the cache adds the window ring)."""
+def _build(
+    mesh_device,
+    device_params,
+    num_links,
+    config,
+    weights,
+    max_seq: int,
+    *,
+    slots=1,
+    cache_format=MlaKvCacheFormat.BF16_RM,
+):
+    """The stack and its caches: user slots of max_seq pass-1 positions (the cache adds the window ring)."""
     n = config.num_hidden_layers
     transformer = TtGlm54Transformer(
         mesh_device=mesh_device,
@@ -223,15 +233,15 @@ def _build(mesh_device, device_params, num_links, config, weights, max_seq: int)
         tp_axis=TP_AXIS,
         gate_fallback_mode=GateComputeMode.DEVICE_FP32,
         is_chunked=True,
-        slot_num=1,
+        slot_num=slots,
         max_seq_len=max_seq,
         routing_use_l1_small_for_semaphores=GLM53Adapter.routing_use_l1_small_for_semaphores,
         tp_shard_kv=True,
-        sparse_kv_cache_format=MlaKvCacheFormat.BF16_RM,
+        sparse_kv_cache_format=cache_format,
     )
     # Pass 2 keeps its window in a ring past each slot's pass-1 positions: the transformer names the cache length.
     kvpe_cache = init_mla_kv_cache(
-        cache_format=MlaKvCacheFormat.BF16_RM,
+        cache_format=cache_format,
         hf_config=config,
         mesh_device=mesh_device,
         seq_len=transformer.kv_cache_seq_len,
@@ -239,7 +249,7 @@ def _build(mesh_device, device_params, num_links, config, weights, max_seq: int)
         sp_axis=SP_AXIS,
         tp_axis=TP_AXIS,
         num_kvpe_cache_layers=n,
-        num_users=1,
+        num_users=slots,
     )
     index_kv_cache = init_kvpe_cache(
         kvpe_cache_head_dim=config.index_head_dim,
@@ -249,7 +259,7 @@ def _build(mesh_device, device_params, num_links, config, weights, max_seq: int)
         sp_axis=SP_AXIS,
         tp_axis=TP_AXIS,
         num_kvpe_cache_layers=full_indexer_rank(config, n),
-        num_users=1,
+        num_users=slots,
         dtype=ttnn.bfloat8_b,
     )
     return transformer, kvpe_cache, index_kv_cache

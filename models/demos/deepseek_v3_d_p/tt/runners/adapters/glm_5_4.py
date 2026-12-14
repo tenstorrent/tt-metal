@@ -14,8 +14,8 @@
   sends G2 the loop handoff (``tt/loop_handoff.py``) after the activation.
 * Caches: a stage running loop pass 2 (one rank, or G2) keeps pass 2's window in a ring past each slot's pass-1
   positions (``kv_cache_slot_rows``, ``tt.mla.two_bank``).
-* Not supported yet: a packed forward (the loop runs per chunk) and KV migration (the decode handoff of a looped model
-  is deferred, Q2.3; ``prefill_runner`` builds no chunk table for a looped model).
+* The eager one-stage runner supports diagnostic full-ring table export. The local prefill receiver also supports
+  compact windows. Packed forwards, live native decode migration and split-stage migration remain unsupported.
 """
 
 from __future__ import annotations
@@ -95,8 +95,8 @@ class GLM54Adapter(GLM53Adapter):
     def kv_cache_slot_rows(self, hf_config, params) -> tuple[int, bool]:
         """The stage's slot length as its blocks address it (``stage_kv_cache_seq_len``, the model's own function): a
         stage that runs a loop layer in pass 2 (one rank, or G2) keeps pass 2's window in a ring past each slot's
-        pass-1 positions (tt.mla.two_bank). Such a cache is never migrated (prefill_runner builds no chunk table for a
-        looped model), so its slots need no bank alignment; any other stage's are GLM-5.3's."""
+        pass-1 positions (tt.mla.two_bank). The fixed-slot table follows the actual bank rotation
+        across users. This does not enable paging. Other stages use GLM-5.3's layout."""
         from models.demos.deepseek_v3_d_p.tt.glm54.transformer import stage_kv_cache_seq_len
 
         rows = stage_kv_cache_seq_len(
