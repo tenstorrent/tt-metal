@@ -388,7 +388,8 @@ In this layout:
   HSDP and TP: it adds up each sharded gradient's sum of squares over
   the mesh axes its parameter is sharded on and counts a replicated
   gradient once. Call it after `ttml.sync_gradients`, as `SFTTrainer`
-  and `GRPOTrainer` do, so that replicated gradients already match.
+  and `GRPOTrainer` do, so that replicated gradients already match. It
+  refuses a mesh with devices on other hosts for now.
 - **Parameters with no usable or divisible shard dim** (e.g. a `[1, 1, 1, 1]`
   scalar) stay replicated, with a warning.
 

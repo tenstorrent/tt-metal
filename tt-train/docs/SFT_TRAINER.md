@@ -330,6 +330,7 @@ sequence parallelism (with or without LoRA) it clips by the norm of the whole
 model: the sync averages the data-parallel copies and sums the gradients marked
 partial with `ttml.parallel.mark_partial`, and `clip_grad_norm` adds up each
 sharded gradient's sum of squares over the mesh axes its parameter is sharded on.
+A mesh with devices on other hosts is refused for now.
 
 ---
 
