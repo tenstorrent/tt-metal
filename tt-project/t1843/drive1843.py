@@ -53,9 +53,20 @@ from models.tt_dit.pipelines.minimax_h3 import pipeline_minimax_h3_flash as pf
 from models.tt_dit.tests.models.minimax_h3.common import GALAXY_MESHES
 from models.tt_dit.tests.models.minimax_h3.common_av import weights_dir
 from models.tt_dit.utils import cache
-from models.tt_dit.utils.tensor import local_device_to_torch, to_torch
+from models.tt_dit.utils.tensor import bf16_tensor, local_device_to_torch, to_torch
 
 OUT = Path(os.environ["T1843_OUT"])
+HIFI4 = {"calls": 0}
+if os.environ.get("T1843_HIFI4") == "1":  # arm: every compute config the models build is HiFi4 (device arithmetic)
+    _ckc0 = ttnn.init_device_compute_kernel_config
+
+    def _ckc(*args, **kw):
+        if len(args) <= 1:
+            kw["math_fidelity"] = ttnn.MathFidelity.HiFi4
+            HIFI4["calls"] += 1
+        return _ckc0(*args, **kw)
+
+    ttnn.init_device_compute_kernel_config = _ckc
 MODE = os.environ.get("T1843_MODE", "both")
 PROMPT_FILE = Path(os.environ["T1843_PROMPT_FILE"])
 NOISE = Path(os.environ["T1843_NOISE"])
@@ -78,7 +89,8 @@ ABSENT_KEYS = ("H3_SOL_DENSE_JOB", "H3_SOL_SPARSE_STEPS_JOB", "H3_SOL_SPARSE_STE
                "MINIMAX_H3_SAMPLER", "MINIMAX_H3_AGMM_MODE", "H3_TRANSFORMER_FILE")
 ZERO_KEYS = ("MINIMAX_H3_STEP_CACHE", "MINIMAX_H3_LOWRES_STEPS")  # "0" (off) or unset
 RECORD_KEYS = ("MINIMAX_H3_AGMM_TABLE_FLOOR", "MINIMAX_H3_DYNAMIC_LENGTH", "LTX_TRACED", "TT_VISIBLE_DEVICES",
-               "MINIMAX_H3_ADALN_PRECOMPUTE", "T1843_PRECOMP")
+               "MINIMAX_H3_ADALN_PRECOMPUTE", "T1843_PRECOMP", "T1843_HIFI4", "T1843_FEED_PROMPT", "T1843_PROMPT_ROWS",
+               "MINIMAX_H3_SDPA_MM_FIDELITY", "MINIMAX_H3_QKV_MM_FIDELITY", "MINIMAX_H3_FF_UP_MM_FIDELITY")
 
 if MODE not in ("f1", "f2", "both"):
     raise RuntimeError(f"T1843 refused: T1843_MODE is f1, f2 or both, not {MODE!r}")
@@ -649,10 +661,29 @@ def _denoise(self, *args, **kw):
     prompt_host = None
     try:
         pe = a["prompt_embeds"]
-        prompt_host = pe if torch.is_tensor(pe) else local_device_to_torch(pe)
-        prompt_host = prompt_host.reshape(-1, prompt_host.shape[-1])[:l_len].clone().unsqueeze(0)
+        prompt_full = pe if torch.is_tensor(pe) else local_device_to_torch(pe)
+        prompt_host = prompt_full.reshape(-1, prompt_full.shape[-1])[:l_len].clone().unsqueeze(0)
     except Exception as exc:  # noqa: BLE001 (inputs.pt then has no encoder_hidden_states)
         _log(f"prompt embeds not read: {type(exc).__name__}: {str(exc)[:200]}")
+    prompt_fed = None
+    if os.environ.get("T1843_FEED_PROMPT") == "1":  # arm: the authors' prompt rows in place of our text encoder's
+        theirs = _load(Path(os.environ["T1843_PROMPT_ROWS"]))["encoder_hidden_states"].float()
+        theirs = theirs.reshape(-1, theirs.shape[-1])
+        if prompt_host is None or torch.is_tensor(pe) or tuple(theirs.shape) != tuple(prompt_host.shape[1:]):
+            raise RuntimeError(f"T1843 refused: the authors' prompt rows {tuple(theirs.shape)} do not fit ours "
+                               f"{None if prompt_host is None else tuple(prompt_host.shape)}")
+        new = prompt_full.clone().float()
+        new.reshape(-1, new.shape[-1])[:l_len] = theirs
+        a["prompt_embeds"] = bf16_tensor(new, device=self.mesh_device)
+        back = local_device_to_torch(a["prompt_embeds"]).float()
+        if tuple(back.shape) != tuple(prompt_full.shape):
+            raise RuntimeError(f"T1843 refused: the fed prompt rows came back as {tuple(back.shape)}, ours were "
+                               f"{tuple(prompt_full.shape)}")
+        prompt_fed = {"ours_against_authors": _against(prompt_host[0].float(), theirs),
+                      "fed_against_authors": _against(back.reshape(-1, back.shape[-1])[:l_len], theirs),
+                      "source": os.environ["T1843_PROMPT_ROWS"]}
+        prompt_host = back.reshape(-1, back.shape[-1])[:l_len].clone().unsqueeze(0)
+        _log(f"prompt rows fed: {json.dumps(prompt_fed)[:600]}")
     po, apo = tr._output_projections or (tr.proj_out, tr.audio_proj_out)
     roles_map = {id(tr.proj_in): "proj_in", id(tr.audio_proj_in): "audio_proj_in",
                  id(tr.context_embedder): "context_embedder", id(tr.token_refiner): "token_refiner",
@@ -707,8 +738,11 @@ def _denoise(self, *args, **kw):
         _log("WARNING: the layout's index lists are not the device's row order [text | audio | video]")
     G["live"] = L
     t0 = time.time()
+    L["prompt_fed"] = prompt_fed
+    if HIFI4["calls"]:
+        _log(f"HiFi4 arm: {HIFI4['calls']} compute configs were built at HiFi4")
     try:
-        return _denoise0(self, *args, **kw)
+        return _denoise0(*bound.args, **bound.kwargs)
     finally:
         G["live"] = None
         G["last"] = L
