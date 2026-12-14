@@ -978,7 +978,7 @@ def test_bfp4_cache_pack(sp_axis, mesh_device):
     # Zero gamma makes every key equal to beta. Put the signal in the unrotated half
     # so identity rotation yields exactly these values at every position.
     bias = torch.zeros(128, dtype=torch.bfloat16)
-    bias[64:] = torch.tensor([1, -1, 0.09375, 0.15625, 0.3125, -0.4375, 1.1875, -1.6875]).repeat(8)
+    bias[64:] = torch.tensor([1, -1, 0.24609375, 0.15625, 0.3125, -0.4375, 1.1875, -1.6875]).repeat(8)
     case.k_norm_weight = torch.zeros_like(bias)
     case.k_norm_bias = bias
     case.rotation = torch.eye(128, dtype=torch.bfloat16)
@@ -990,10 +990,13 @@ def test_bfp4_cache_pack(sp_axis, mesh_device):
     case.call()
     actual = case.read_cache()
     _, _, writes = case.reference(0)
-    expected_row = ttnn.to_torch(
-        ttnn.from_torch(bias.repeat(32, 1).float(), dtype=ttnn.bfloat4_b, layout=ttnn.TILE_LAYOUT)
-    )[0]
-    assert not torch.equal(expected_row, bias)
+    # Native BFP4 pack truncates a 7-bit magnitude to 3 bits (tt-llk
+    # tests/python_tests/helpers/bfp_format_utils.py, bfp4b_to_float16b).
+    # Shared exponent 0 in each nonzero block. 0.24609375 rounds up to 1/4
+    # in the first stage. 0.15625 then truncates to zero, whereas direct
+    # host rounding to three bits would produce 1/4.
+    magnitude = torch.floor(bias.abs().float() * 64 + 0.5)
+    expected_row = bias.sign() * torch.floor(magnitude / 16) / 4
     for device, data in actual.items():
         expected = torch.zeros_like(data)
         rows, _ = writes[device]
