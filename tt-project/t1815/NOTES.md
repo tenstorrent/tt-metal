@@ -92,3 +92,18 @@ Next run, in this order:
    "first forward at two-thirds size" row).
 5. `ttp obligation receipt o891 "<evidence>"`; `ttp progress report result --key rows "<what>"`.
 6. `git worktree remove /tmp/t1815-wt`; tp-commit; `tp-commit --check`; result.json (done, `message`, `cells`, `no_push`).
+
+## Run 7161 (woken by the spec's Update, message 5585, 19:18 PST 12-13)
+
+- Update: the exact cuts of Table 1 on top of each path as rows labelled 'projection, not measured'.
+  Done in rows1815.py (part 3, `projection()`; also printed under each kind's row of the trade table and by
+  `rows1815.py projection <out dir>`); table in $D/projection.txt; note `ROWS flash 4-step two-thirds projection` posted 19:52 PST.
+  text dense 9.76 -> 9.11-9.41 | 8.67 at every ceiling; text two-thirds 8.62 -> 8.04-8.32 | 7.67;
+  first + last dense 10.51 -> 9.84-10.15 (new pictures), 9.66-9.99 (repeated) | 8.73;
+  first + last two-thirds 9.37 -> 8.77-9.06, 8.59-8.90 | 7.82. Scale for forward cuts on the two-thirds path 0.83.
+  Task 1811 (raw, no note yet): max pass skipped 0.49 s a clip (ceiling); rows 11-13 closed by records. Task 1812: no judged figure.
+- Post job t1815-post (pid 439806): reads done 19:40 PST; pairs, background, fetch still to come (rc file
+  tt-project/state/runs/7138/t1815-post.rc).
+- Left: rows.txt (`rows1815.py all ...`), the correction answer (`ttp note --status bbce8f8b289e47d7`), notes ROWS / ROWS correction /
+  PATHS, FLASH-LEFT.md Table 2 (dated 4-step row + projection rows), `ttp obligation receipt o891`, `git worktree remove /tmp/t1815-wt`,
+  result.json of this run (done, message, cells, no_push).
