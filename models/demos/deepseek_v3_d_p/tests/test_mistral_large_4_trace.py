@@ -129,7 +129,7 @@ class StreamBar:
 FAMILY_BARS = {
     "dense": {
         "update": StreamBar(pcc=0.99987, nrmse=0.016),  # worst PCC 0.999876 (L0), NRMSE 0.0158 (L0)
-        "latent": StreamBar(pcc=0.999969, nrmse=0.0081),  # worst PCC 0.999970 (L0), NRMSE 0.0081 (L0)
+        "latent": StreamBar(pcc=0.999969, nrmse=0.0082),  # worst PCC 0.999970 (L0), NRMSE 0.008137 (L0)
         "rope": StreamBar(pcc=0.999984, nrmse=0.0062),  # worst PCC 0.999985 (L0), NRMSE 0.0062 (L0)
         "output": StreamBar(pcc=0.999917),  # worst 0.999918 (L0)
         "selection_overlap": 0.984,  # worst 0.984278 (L0)
