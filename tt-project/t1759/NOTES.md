@@ -421,3 +421,36 @@ Next step (a new task, not a wake of this one): read vr6's rows once after `vr6.
 - Next step on wake (one run): spec steps 1-3: read rows once with `python3 -I`, block after
   '#### State 04:36 PST 12-14' in STAGE-TABLE-1707.md + four dated lines (pattern tt-project/t1888/add_block.py),
   note `ROWS served voice: LightX2V ...`, chat line in result.json `message`. No `*.resume.json` opened.
+
+## Run 7370 (05:01-05:15 PST 12-14, task 1889): vr6 ended after three failed legs; one read, table written, task finished
+- vr6 (the serving project's task 10744, run 34025, d35u02, release 8497ddc90eac, tree 33060df8d39f) ran
+  04:34-05:00 PST, `vr6.rc` 1 (row `stop-three-fails`). `vr6/rows.jsonl` read once with `python3 -I` at
+  05:02 PST; copy `tt-project/state/runs/7370/vr6-rows.copy.jsonl` (sha256 ff1681d1...df8ad0b1). The worker
+  lines are in each row's `perf` list (not `log`). All seconds are the serving project's measure on a test box.
+- Legs made (LightX2V h3-fast, 10 s, 1344x768, ex1, first + last + voice): warm-up female6 s41 video_189 ok,
+  generate 16.27 s (forwards 6.12 / 2.55 / 2.56 / 2.57; the job itself switched r1 -> h3-fast-r2v, 36.6 s);
+  male0 s42 video_191 FAILED 184 s and male0 s42 video_192 FAILED 558 s (after a cold start), both
+  `TT_THROW @ tt_metal/impl/dispatch/system_memory_manager.cpp:670` (the completion-queue timeout throw), each
+  about 3 min after the job's last line, no forward line; female0 s42 video_193 ok, first job after a cold
+  start, generate 27.59 s (forwards 6.28 / 2.55 / 2.55 / 2.55, 13.66 s outside them, audio encoder reload
+  1.15 s); male1 s43 video_194 WARM: 14.0 s wall, generate 12.90 s (2.83 + 3 x 2.55; 2.42 s outside), but the
+  driver's pixel check failed (hard cut at sampled frame 14 of 41). End step: a plain h3-10eros-max clip, s44,
+  34.2 s, pixel check passed (not the r2v twin, not a voice row).
+- Not run: male repeat s43/s44, male new s44, female new s43/s44, the plain twins, every ErosMax leg.
+- Line 1 (warm voice within 0.5 s of plain): one new-voice row, no same-release twin; against vr5's plain
+  12.4-12.8 s it is +1.2 to +1.6 s: not shown to hold, reads over. Repeated voice: no row.
+- Line 2 (first voice job after a load within 1.0 s of warm): MISSED, +3.4 s (switch inside the job) and
+  +14.7 s (after a cold start). The twin was not loaded before the warm-up leg. Both cold starts print
+  `h3_warm skipped=kernel_cache_complete mark=r1-mystic.t2va.243x768x1344`: no warmed 79872.
+- `keep_audio_encoder`: in no load line; `h3_audio_enc|ev=reload` (11.88 s, 1.15 s) only on the first voice
+  job after each cold start, none on the next job with a new voice.
+- Trees (served-trees file 05:03 PST): unchanged; no box that serves users is on 232250cdd29c or later; next
+  fleet window 19:00 PST 12-14.
+- Written: block '#### State 05:03 PST 12-14' before '## Twin check' in
+  `/home/smarton/fasth3/private/audio-ref/STAGE-TABLE-1707.md` and a 'State 05:03 PST 12-14' line in each of
+  the four served-worker bullets of 'Not known' (one-off `tt-project/t1889/add_block.py`). Note sent:
+  `ROWS served voice: LightX2V on d35u02 ...`.
+- No job of ours, no request to the serving project, nothing written in its folders, no `*.resume.json` opened.
+Next steps (new tasks, in the hand-off's follow-ups): reproduce the male0 s42 voice job that timed out on
+33060df8d39f through a broker lane of ours; look at the hard cut in a voice clip (male1, s43). The missing
+cells (repeated voice, same-release plain twins, ErosMax r2v, a user-serving box) are the serving project's.
