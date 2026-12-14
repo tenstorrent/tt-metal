@@ -83,6 +83,10 @@ class Attention(Module):
         },
     }
     default_ring_sdpa_chunk_size: tuple[int, int] = {-1: (256, 256)}
+    # Ring SDPA writes the heads side by side, so concatenate_heads is a reshape (self-attention only)
+    ring_sdpa_concat_heads: bool = False
+    # Ring SDPA reads V in the QKV projection's [1, 1, N, H * D] layout, so V needs no head split (self-attention only)
+    ring_sdpa_v_in_row: bool = False
 
     def __init__(
         self,
@@ -682,7 +686,8 @@ class Attention(Module):
             row_capacity=self.row_capacity,
         )
 
-        v = _split_heads(v_flat_c)  # [1, H, M_s+M_p, D]
+        # V in the QKV layout [1, 1, M_s+M_p, H * D]; split into heads below unless the ring SDPA reads it in row
+        v_rows = ttnn.unsqueeze(v_flat_c, 0)
 
         # No joint stream — dummies handled in the post-processing block below.
         add_q = add_k = add_v = self.dummy_joint_input
@@ -739,9 +744,14 @@ class Attention(Module):
             runtime_rows
             and not isinstance(sequence_1_length, ttnn.Tensor)
             and shard_prompt
-            and _whole_tiles(q, k, v)
+            and _whole_tiles(q, k, v_rows)
             and (not has_prompt or _whole_tiles(add_q, add_k, add_v))
         )
+
+        ring_self = not dynamic_sdpa and self.parallel_config.sequence_parallel.factor > 1 and int(add_q.shape[2]) == 0
+        concat_out = self.ring_sdpa_concat_heads and ring_self
+        v_in_row = self.ring_sdpa_v_in_row and ring_self
+        v = v_rows if v_in_row else _split_heads(v_flat_c)  # [1, H, M_s+M_p, D] unless in row
 
         if dynamic_sdpa and total_sequence_length is None:
             count = sequence_1_length + sequence_2_length if has_prompt else sequence_1_length
@@ -802,6 +812,8 @@ class Attention(Module):
                 ccl_core_grid_offset=(0, self.get_ring_sdpa_core_grid(config_length)[1]),
                 persistent_output_buffer_joint_k=persistent_joint_k,
                 persistent_output_buffer_joint_v=persistent_joint_v,
+                output_concat_heads=concat_out,
+                v_heads_in_row=v_in_row,
             )
         else:
             assert (
@@ -820,7 +832,10 @@ class Attention(Module):
                 compute_kernel_config=self.sdpa_compute_kernel_config,
             )
 
-        spatial = ttnn.transformer.concatenate_heads(spatial, runtime_rows=runtime_rows)
+        if concat_out:  # [B, 1, N, H * D] -> [B, N, H * D]
+            spatial = ttnn.reshape(spatial, (spatial.shape[0], spatial.shape[2], spatial.shape[3]))
+        else:
+            spatial = ttnn.transformer.concatenate_heads(spatial, runtime_rows=runtime_rows)
         if self.to_out is not None:
             spatial = self.to_out(
                 x=spatial,
