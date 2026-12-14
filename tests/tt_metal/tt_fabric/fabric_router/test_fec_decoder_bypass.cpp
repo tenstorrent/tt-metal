@@ -12,6 +12,7 @@
 #include <cstdint>
 #include <map>
 #include <memory>
+#include <numeric>
 #include <optional>
 #include <tuple>
 #include <vector>
@@ -59,10 +60,8 @@ template <typename F>
 void with_fabric(bool decoder_bypass, F&& while_up) {
     auto& rtoptions = tt::tt_metal::MetalContext::instance().rtoptions();
     rtoptions.set_fabric_eth_fec_decoder_bypass(decoder_bypass);
-    std::vector<ChipId> ids;
-    for (ChipId id = 0; id < static_cast<ChipId>(tt::tt_metal::GetNumAvailableDevices()); id++) {
-        ids.push_back(id);
-    }
+    std::vector<ChipId> ids(tt::tt_metal::GetNumAvailableDevices());
+    std::iota(ids.begin(), ids.end(), ChipId{0});
     tt::tt_fabric::SetFabricConfig(tt::tt_fabric::FabricConfig::FABRIC_2D);
     const auto& dispatch_core_config = tt::tt_metal::MetalContext::instance().resolve_dispatch_core_config();
     auto devices = tt::tt_metal::distributed::MeshDevice::create_unit_meshes(
