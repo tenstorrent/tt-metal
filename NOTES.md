@@ -73,3 +73,31 @@
   `SENT flash 4-step: <id>`; 6) box folder /mnt/raid/smarton/fasth3-c21u08/t1801 removed under
   `ttp lock --cpu yyz2-c21u08`, `ttp machines change close 10084`; 7) `ttp obligation receipt o885 "<rows path>"`;
   8) result.json with `message` (the rows), `no_push`.
+
+## Run 7111 (started 17:11 PST 12-13), state at 17:25 PST
+- t1801-post and t1801-vb (device scores) done rc 0. The look done: 24 of 24 ok, LOOK.txt in
+  /home/smarton/fasth3/data/flash-4step/rows/; full-size cuts by look1801.py in /home/smarton/fasth3/private/flash-4step/look/.
+- Update 7109.3 (17:14 PST) built into rows1801.py (commit 9076775063e4): flicker per seed in grey levels and as a ratio
+  to the arm's own dense twin, scene / regions / script / encode named, the f302 line beside each sparse text arm in
+  FASTEST, the fastest dense arm named. Rows regenerated: rows.txt, ROWS.txt (3 lines), PATHS.txt (1 line).
+- Verdict (does not hang on the CPU scores): FASTEST flash 4-step holding the lines: none. Every 4-step arm misses
+  flicker on text 3 of 3 (f4-dense x1.6-2.0 of f6-dense; f4-s23 x2.4-2.8 and f4-s24 x7.3-7.7 of f4-dense). f6-t2 text
+  x1.8-2.2 of f6-dense: agrees with the serving project's f302 read (1.5-1.9x).
+- Notes posted: FIRST, CARD, RULE, JOBS, FLASH4 tree, SECONDS, update ack, EARLY flash 4-step (17:23 PST).
+  `ttp obligation progress o885` filed 17:23 PST.
+- CPU VBench: first start `t1801-vb-cpu` ended rc 75 (route none: c31u02 held by Quad's CPU shard, d30u08 no parity
+  clip). `fasth3-score-bean up` passed at 17:23 PST, so started again as `t1801-vb-cpu2` (17:24 PST):
+  rc /home/smarton/fasth3/tt-metal/tt-project/state/runs/7111/t1801-vb-cpu2.rc, log beside it; list
+  /home/smarton/fasth3/data/flash-4step/vb/t1801-cpu.list (31 rows, resumes), logs .../vb/logs/t1801c-*.log.
+- Box folder /mnt/raid/smarton/fasth3-c21u08/t1801 STAYS: task 1792 (queued) needs tree-46dfa072d6a5 there (note
+  `FLASH4 tree:`). Machine change 10084 stays open (ends 12:00 PST 12-14): a follow-up removes the folder and closes it.
+
+## Next step (exact)
+1. `ttp detach --check .../runs/7111/t1801-vb-cpu2.rc` once. rc 0: `bash tt-project/t1801/post1801.sh rows`, re-read
+   rows.txt section 8 and ROWS.txt (line (1) pending marks gone). rc 75: `retry_when` fasth3-score-bean up, start the
+   same detach command again. Still running: hand off `waiting` on the rc check (wake_tier standard).
+2. Notes: `ttp note "$(sed -n 1p ROWS.txt)"`, line 2, line 3 (FASTEST), `ttp note "$(cat PATHS.txt)"`.
+3. One note to sulphur (<= 1000 chars, [Authored by AI]): keys (num_inference_steps=5, H3_SOL_SPARSE_STEPS_JOB=2-3 or
+   2-4, H3_SOL_DENSE_JOB=1), tree 46dfa072d6a5, no 4-step arm holds, per-job option only; then `SENT flash 4-step: <id>`.
+4. `tp-commit --check`; `ttp obligation receipt o885 "<rows path>"`; result.json: done, `message` (the rows for the chat),
+   `no_push`, follow-up for the box folder and change 10084.
