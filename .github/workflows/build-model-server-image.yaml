@@ -151,16 +151,44 @@ jobs:
           username: ${{ github.repository_owner }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      # A re-run of all jobs would put a plain image over the finished image of this run.
+      # A re-run of all jobs would put a plain image over the finished image of this run. The build
+      # goes on only when the registry itself answers that the tag is not there (404): docker
+      # manifest inspect exits 1 for an absent tag, a refused login and a registry that is down alike.
       - name: Refuse a tag that is already in the registry
         env:
           IMAGE: ${{ steps.reference.outputs.image }}
+          GH_TOKEN: ${{ github.token }}
         run: |
-          if docker manifest inspect "$IMAGE" > /dev/null 2>&1; then
-            echo "::error::the image tag of this run is already in the registry: start a new run" \
-              "(to repeat a failed build-kernels, re-run the failed jobs only)"
-            exit 1
-          fi
+          set -euo pipefail
+          name="${IMAGE#ghcr.io/}"
+          name="${name%:*}"
+          # Every manifest type a push makes: the registry answers 404 for a type that is not accepted.
+          accept="application/vnd.oci.image.index.v1+json, application/vnd.oci.image.manifest.v1+json"
+          accept+=", application/vnd.docker.distribution.manifest.list.v2+json"
+          accept+=", application/vnd.docker.distribution.manifest.v2+json"
+          for attempt in 1 2 3; do
+            status="no token"
+            if token="$(curl -fsS --max-time 30 --user "$GITHUB_REPOSITORY_OWNER:$GH_TOKEN" \
+              "https://ghcr.io/token?service=ghcr.io&scope=repository:$name:pull" | jq -er .token)"; then
+              status="$(curl -sS --max-time 30 --head --output /dev/null --write-out '%{http_code}' \
+                --header "Authorization: Bearer $token" --header "Accept: $accept" \
+                "https://ghcr.io/v2/$name/manifests/${IMAGE##*:}")" || status="no answer"
+            fi
+            case "$status" in
+              404)
+                exit 0
+                ;;
+              200)
+                echo "::error::the image tag of this run is already in the registry: start a new run" \
+                  "(to repeat a failed build-kernels, re-run the failed jobs only)"
+                exit 1
+                ;;
+            esac
+            echo "the registry did not say whether the tag is there ($status), attempt $attempt of 3"
+            [ "$attempt" -eq 3 ] || sleep 20
+          done
+          echo "::error::the registry did not say whether the image tag of this run is there: nothing is built"
+          exit 1
 
       # Only on the ephemeral VM runners: their image cache is a per-job copy.
       - name: Free the pre-seeded images the build does not use
