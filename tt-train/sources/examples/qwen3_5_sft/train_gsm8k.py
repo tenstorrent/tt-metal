@@ -162,7 +162,8 @@ def main() -> None:
         lr_lambda=warmup_cosine_lambda(args.warmup, steps, args.lr_floor),
         checkpoint_saver=save,
     )
-    print(f"training: {steps} steps x {batch} sequences x {args.seq} tokens", flush=True)
+    length = f"{args.seq}" if args.pack else f"up to {args.seq} (padded to a multiple of 64)"
+    print(f"training: {steps} steps x {batch} sequences x {length} tokens", flush=True)
     trainer.train()
 
 

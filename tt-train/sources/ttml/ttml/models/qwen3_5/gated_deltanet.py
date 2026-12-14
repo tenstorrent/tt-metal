@@ -124,7 +124,7 @@ class Qwen3_5GatedDeltaNet(AbstractModuleBase):
         q = self._l2norm_heads(q, self.num_k_heads)
         k = self._l2norm_heads(k, self.num_k_heads)
         beta = sigmoid_fp32(b)
-        reset = None if deltanet_reset is None else deltanet_reset.get_value()
+        reset = None if deltanet_reset is None else deltanet_reset.get_value(ttml.autograd.PreferredPrecision.NATIVE)
         g = deltanet_decay(a, self.A_log.tensor, self.dt_bias.tensor, reset)
 
         # Head-major output [B*HV, 1, T, V]; the op repeats each k head HV/HK times (HF repeat_interleave).

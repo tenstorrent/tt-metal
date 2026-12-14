@@ -23,6 +23,10 @@ __all__ = [
 ]
 
 
+FULL = ttml.autograd.PreferredPrecision.FULL
+NATIVE = ttml.autograd.PreferredPrecision.NATIVE
+
+
 def _fp32(t):
     return t if t.dtype == ttnn.float32 else ttnn.typecast(t, ttnn.float32)
 
@@ -43,22 +47,22 @@ def _sum_to_param(g, param_shape):
 class DeltaNetDecay(ttml.autograd.Function):
     """g = -exp(A_log) * softplus(a + dt_bias), in fp32 (HF Qwen3_5GatedDeltaNet).
 
-    a: [B,1,T,HV]; A_log, dt_bias: [1,1,1,HV], read at full precision (fp32 masters, as HF reads them);
-    reset: optional [B,1,T,1] fp32 offsets, broadcast over the heads. Returns g [B,1,T,HV] fp32.
+    a: [B,1,T,HV]; A_log, dt_bias: [1,1,1,HV]. Inputs are read at full precision (fp32 masters, as HF reads them)
+    and gradients returned in each input's native dtype. reset: optional [B,1,T,1] fp32 offsets, broadcast over the
+    heads. Returns g [B,1,T,HV] fp32.
     """
 
     @staticmethod
     def forward(ctx, a, a_log, dt_bias, reset=None):
-        full = ttml.autograd.PreferredPrecision.FULL
-        u = ttnn.add(_fp32(a.get_value()), _fp32(dt_bias.get_value(full)))
-        e = ttnn.exp(_fp32(a_log.get_value(full)))
+        u = ttnn.add(_fp32(a.get_value(FULL)), _fp32(dt_bias.get_value(FULL)))
+        e = ttnn.exp(_fp32(a_log.get_value(FULL)))
         g = ttnn.neg(ttnn.multiply(e, ttnn.softplus(u)))
         ctx.save_for_backward(u, e, g)
         if reset is not None:  # constant per-token offset (packed-sequence resets); its gradient is not needed
             g = ttnn.add(g, _fp32(reset))
-        ctx.a_ref = a.get_value()
-        ctx.alog_ref = a_log.get_value()
-        ctx.dtb_ref = dt_bias.get_value()
+        ctx.a_ref = a.get_value(NATIVE)
+        ctx.alog_ref = a_log.get_value(NATIVE)
+        ctx.dtb_ref = dt_bias.get_value(NATIVE)
         return g
 
     @staticmethod
@@ -82,9 +86,9 @@ class SigmoidFp32(ttml.autograd.Function):
 
     @staticmethod
     def forward(ctx, x):
-        y = ttnn.sigmoid(_fp32(x.get_value()))
+        y = ttnn.sigmoid(_fp32(x.get_value(FULL)))
         ctx.save_for_backward(y)
-        ctx.x_ref = x.get_value()
+        ctx.x_ref = x.get_value(NATIVE)
         return y
 
     @staticmethod

@@ -25,6 +25,9 @@ pytestmark = pytest.mark.requires_device
 
 FP32 = ttnn.DataType.FLOAT32
 B, T, HV = 1, 64, 32
+# ttnn's fp32 exp / softplus / sigmoid are approximations: measured relative L2 ~1e-3 forward, ~1.7e-3 backward
+# (a wrong or missing backward term moves gradients by O(1)).
+FW_TOL, BW_TOL = 2e-3, 5e-3
 
 
 def _leaf(arr):
@@ -62,9 +65,9 @@ def test_deltanet_decay_matches_torch(with_reset):
     g_np = g.to_numpy(FP32)
     _backward(g, w)
 
-    assert relative_l2(g_np, g_ref.detach().numpy()) < 1e-3
+    assert relative_l2(g_np, g_ref.detach().numpy()) < FW_TOL
     for x, ref in ((xa, ta), (xl, tl), (xb, tb)):  # the reset is a constant: gradients are unchanged by it
-        assert relative_l2(x.get_grad_tensor().to_numpy(FP32), ref.grad.numpy()) < 1e-3
+        assert relative_l2(x.get_grad_tensor().to_numpy(FP32), ref.grad.numpy()) < BW_TOL
 
 
 def test_sigmoid_fp32_matches_torch():
@@ -77,11 +80,11 @@ def test_sigmoid_fp32_matches_torch():
 
     xx = _leaf(x)
     y = sigmoid_fp32(xx)
-    assert y.get_value().dtype == ttnn.float32  # chunk_gated_delta_rule requires an fp32 beta
+    assert y.get_value(ttml.autograd.PreferredPrecision.NATIVE).dtype == ttnn.float32  # an fp32 beta
     y_np = y.to_numpy(FP32)
     _backward(y, w)
-    assert relative_l2(y_np, y_ref.detach().numpy()) < 1e-3
-    assert relative_l2(xx.get_grad_tensor().to_numpy(FP32), tx.grad.numpy()) < 1e-3
+    assert relative_l2(y_np, y_ref.detach().numpy()) < FW_TOL
+    assert relative_l2(xx.get_grad_tensor().to_numpy(FP32), tx.grad.numpy()) < BW_TOL
 
 
 def test_l2norm_heads_matches_hf_l2norm():

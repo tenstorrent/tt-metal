@@ -19,6 +19,7 @@ from safetensors.torch import load_file  # noqa: E402
 from ttml.datasets import InMemoryDataloader  # noqa: E402
 from ttml.models.qwen3_5 import export_hf_model, from_pretrained  # noqa: E402
 from ttml.models.qwen3_5.packing import pack, packed_collate  # noqa: E402
+from ttml.models.qwen3_5.safetensors_loader import hf_text_tensors  # noqa: E402
 from ttml.trainers import SFTConfig, SFTTrainer  # noqa: E402
 
 pytestmark = pytest.mark.requires_device
@@ -48,6 +49,7 @@ def test_fsdp_load_train_step_and_export(fsdp_mesh, tmp_path, tie):
     loaded = _load(tmp_path / "loaded")
     for name, t in source.items():
         torch.testing.assert_close(loaded[name].float(), t.float(), rtol=2**-7, atol=1e-6, msg=name)
+    before = dict(hf_text_tensors(model, cfg))  # gathered fp32 masters
 
     rng = np.random.default_rng(0)
     examples = [
@@ -74,15 +76,13 @@ def test_fsdp_load_train_step_and_export(fsdp_mesh, tmp_path, tie):
     )
     trainer.train()
     assert len(losses) == 1 and np.isfinite(losses[0])
+    # every text-model weight took a step (sharded or replicated, untied head or tied embedding)
+    unchanged = [n for n, w in hf_text_tensors(model, cfg) if np.array_equal(w, before[n])]
+    assert not unchanged, unchanged
 
     export_hf_model(model, cfg, tmp_path / "trained", hf_source_dir=path)
     trained = _load(tmp_path / "trained")
     assert set(trained) == set(source)
-    changed = set()
     for name, t in source.items():
         assert trained[name].dtype == t.dtype and trained[name].shape == t.shape, name
         assert torch.isfinite(trained[name].float()).all(), name
-        if not torch.equal(trained[name], t):
-            changed.add(name)
-    # every text-model weight takes a step (sharded or replicated, untied head or tied embedding)
-    assert changed == set(source), sorted(set(source) - changed)
