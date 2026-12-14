@@ -231,32 +231,26 @@ Tests:
       - type: neighbor_exchange
         mesh_scope: inter_mesh
 
-# ================================================
-# Cross-quad stress (inter-mesh only)
-# ================================================
-# One stress pass over the cables between meshes, on top of the sanity groups above. The groups
-# above check that every cable works, but send little traffic across meshes and mostly without
-# flow control. Run these two groups on their own with --filter 'name.CrossQuad*'.
+# Flow-controlled stress traffic between meshes. The groups above check that every inter-mesh
+# link works, with short bursts; these two keep each inter-mesh link under sustained load so a
+# marginal link fails during bring-up instead of later.
 #
-# Sized for <N>x32x4 (one 32x4 mesh per quad, 2 cables between each pair of quads), so each
-# cross-quad cable gets about the load of a 32-axis link in the 4x32 stability run: ~10.2M
-# packets per cable per direction for each ntype/size. See
-# test_fabric_multi_mesh_cross_quad_stress.yaml for the calculation and the 10-pass _long
-# versions used for bring-up and RMA.
-#   - CrossQuadNeighborExchange: the chips at both ends of each cable between meshes, so every
-#     cable is driven directly, whichever exit chip routing would pick.
-#   - CrossQuadAllToAll: every chip to every chip in the other meshes, through the fabric
-#     routers and exit-node routing.
+# Packet counts are sized per link, not per sender, so each inter-mesh link gets about the load of
+# a 32-axis link in the 4x32 stability run (test_fabric_2d_torus_stability.yaml): ~512 pairs per
+# link x 20,000 packets = ~10.2M packets per link per direction for each ntype/size.
+#   - Neighbour exchange: one pair per direction per link, so the full ~10.2M goes in one flow.
+#   - All-to-all on <N>x32x4 (128 chips per mesh, 2 links between each pair of meshes):
+#     128 x 128 = 16,384 pairs per mesh pair per direction, ~8,192 per link.
+#     10.2M / 8,192 = 1,250 packets per pair.
+# Run only these two with --filter 'name.FlowControl*Inter'.
 
-  - name: "CrossQuadNeighborExchange_short"
+  - name: "FlowControl2DTorusXYNeighborExchangeInter"
     enable_flow_control: true
     sync: true
     fabric_setup:
       topology: Torus
       torus_config: XY
       num_links: max
-
-    top_level_iterations: 1
 
     parametrization_params:
       ntype: [unicast_write, atomic_inc, fused_atomic_inc, unicast_scatter_write]
@@ -270,14 +264,12 @@ Tests:
       - type: neighbor_exchange
         mesh_scope: inter_mesh
 
-  - name: "CrossQuadAllToAll_short"
+  - name: "FlowControlMultiMeshAllToAllInter"
     enable_flow_control: true
     sync: true
     fabric_setup:
       topology: Mesh
       num_links: max
-
-    top_level_iterations: 1
 
     parametrization_params:
       ntype: [unicast_write, atomic_inc, fused_atomic_inc, unicast_scatter_write]

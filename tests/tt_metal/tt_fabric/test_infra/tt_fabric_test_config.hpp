@@ -353,6 +353,9 @@ public:
     void apply_overrides(std::vector<ParsedTestConfig>& test_configs);
     std::optional<uint32_t> get_master_seed();
     bool dump_built_tests();
+    // Fail any selected test group that builds no traffic (no senders after pattern expansion and
+    // filtering), instead of skipping it.
+    bool require_traffic();
     std::string get_built_tests_dump_file_name(const std::string& default_file_name);
     bool has_help_option();
     void print_help();
@@ -472,15 +475,6 @@ public:
     // TT_METAL_ENABLE_FABRIC_MESH_PASS_THROUGH runtime option is not set. The pattern is meaningless
     // (and far-mesh destinations are unreachable) without VC1 pass-through enabled, so we skip it.
     bool should_skip_test_for_disabled_mesh_passthrough(const ParsedTestConfig& test_config) const;
-
-    // True if the test has high-level patterns and every one of them is mesh_scope: inter_mesh, so it
-    // only sends traffic between meshes.
-    static bool is_inter_mesh_only(const ParsedTestConfig& test_config);
-
-    // Returns true if the test only sends inter-mesh traffic (is_inter_mesh_only) but the system has a
-    // single mesh. Such a test has no pairs to send between, and would otherwise run with no traffic
-    // and pass, so we skip it (SKIP:no_inter_mesh_pairs).
-    bool should_skip_test_for_no_inter_mesh_pairs(const ParsedTestConfig& test_config) const;
 
 private:
     static constexpr uint32_t MIN_RING_TOPOLOGY_DEVICES = 4;

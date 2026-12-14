@@ -1012,6 +1012,10 @@ void CmdlineParser::print_help() {
         "  --filter <type>.<value>                      Filter tests, e.g. name.LinearLooped_short, "
         "topology.Mesh. For 'name', <value> is an exact match unless it contains a '*' (gtest-style "
         "glob), e.g. name.'*_short', name.'FlowControl*'.");
+    log_info(
+        LogTest,
+        "  --require-traffic                            Fail a selected test group that builds no traffic "
+        "(e.g. no pairs match its patterns on this system). Without it, such a group is skipped.");
     log_info(LogTest, "");
     log_info(LogTest, "Display Options:");
     log_info(
@@ -1043,6 +1047,8 @@ void CmdlineParser::print_help() {
         "  --validation-detail-file <path>               Detailed report file path (default: "
         "pairwise_validation_detailed.log).");
 }
+
+bool CmdlineParser::require_traffic() { return test_args::has_command_option(input_args_, "--require-traffic"); }
 
 // Display methods
 bool CmdlineParser::show_workers() { return test_args::has_command_option(input_args_, "--show-workers"); }
@@ -2482,20 +2488,6 @@ bool TestConfigBuilder::should_skip_test_for_disabled_mesh_passthrough(const Par
     // Experimental VC1 pass-through must be explicitly enabled; otherwise far-mesh destinations are
     // unreachable and the pattern does not exercise pass-through, so skip the test group.
     return !tt::tt_metal::MetalContext::instance().rtoptions().get_enable_fabric_mesh_pass_through();
-}
-
-bool TestConfigBuilder::is_inter_mesh_only(const ParsedTestConfig& test_config) {
-    if (!test_config.patterns.has_value() || test_config.patterns.value().empty()) {
-        return false;
-    }
-    return std::all_of(
-        test_config.patterns.value().begin(), test_config.patterns.value().end(), [](const auto& pattern) {
-            return pattern.mesh_scope == MeshTrafficScope::INTER_MESH;
-        });
-}
-
-bool TestConfigBuilder::should_skip_test_for_no_inter_mesh_pairs(const ParsedTestConfig& test_config) const {
-    return is_inter_mesh_only(test_config) && !device_info_provider_.is_multi_mesh();
 }
 
 void TestConfigBuilder::expand_all_devices_uniform_pattern(
