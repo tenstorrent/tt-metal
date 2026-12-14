@@ -1,15 +1,16 @@
-# sfpi release 8.5.0
+# sfpi trial 0b10-ivan-rebuild
 
-sfpi_repo='https://github.com/tenstorrent/sfpi'
-sfpi_version='8.5.0'
+		#######################################
+		###   NOT A RELEASE, DO NOT DEPLOY  ###
+		#######################################
+
+# CI-only branch of an LLK 2.0 regen: kernels build with the prerelease 0b10-ivan-rebuild
+# (https://github.com/ncvetkovicTT/sfpi/releases/tag/0b10-ivan-rebuild). Kernel flags and the HAL visibility table as in run.yaml compilers.ivan-0b10-rebuild
+
+sfpi_repo='https://github.com/ncvetkovicTT/sfpi'
+sfpi_version='0b10-ivan-rebuild'
 sfpi_base=''
-sfpi_build='1139'
+sfpi_build=''
 sfpi_hashtype='sha256'
-sfpi_aarch64_debian_txz_hash='6008762c26932624870951b774c2e5914a2654dea5321083a92e97dee62b9145'
-sfpi_aarch64_debian_deb_hash='aa411a243440508f83019c85dda8f6a835046aa7a21d79dc931d3a3ec2dba298'
-sfpi_riscv64_debian_txz_hash='3b8b0be7324a2af71985908540a64719c3841708ebfe93b4967597d82ceb5a78'
-sfpi_riscv64_debian_deb_hash='d36c85a21ea3fb424991d4c392be06d872011d6617065c6179382672ebe43f78'
-sfpi_x86_64_debian_txz_hash='fdcbec8d31efe08c157765bc1fe6456d111303804e62d3663f1d52e1a807f589'
-sfpi_x86_64_debian_deb_hash='3b67c2de8bda655314aed7c44954a20ee3d86f14332a7b192cd0d546898084a8'
-sfpi_x86_64_fedora_txz_hash='8b4f068ba6b4c82c25df2df547c2581d5827312b140f721d6b5e4023a8881d53'
-sfpi_x86_64_fedora_rpm_hash='ca64490efebbddd1ebdc957edd1b418e44fba572575db52b5cab15ee92da9df4'
+sfpi_x86_64_debian_txz_hash='d6b43fc4fb242b8cf49142503d0cd513398227ce2369d8eb5a7bae37fd9398b0'
+sfpi_x86_64_debian_deb_hash='38ae232c927f4cc77d34ecc8cfed95c06236dc08fcb5fb3d72c6c781ee00543f'
