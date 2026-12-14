@@ -887,3 +887,15 @@ device timeout): stop, send nothing more, write what the Inspector shows, never 
   note, the serve file's line 1 by rename, the replies (7879e336769ab439, aeee52ee9f426306), one 18-clip line job on
   the landed head, the receipt for o932, box hours per job; then the Flash rows from `t1891-flash4.log` and the packet;
   then the second commit. A job that hung: stop, send nothing more, write what the broker shows, never reset the box.
+
+## State at 11:55 PST (run 7483, hand-off `waiting`)
+
+- w1b (broker job 306, line fabric, split off, 1 clip after the kernel cache job w1): rc 0, 311 s, 1 of 1 clip
+  clean; box hours recorded (311 s). The line set's kernel cache is warm now.
+- Chain t1891-fix5 waits behind task 1908's job 307 (c5, order o939), then sends f3b, f2, f2b, w8 (w8b), f4, f5.
+  Chain t1891-flash4 waits for `CHAINFIX done` (its log is still empty).
+- Logs: `tt-project/state/runs/7483/t1891-fix5.log`, `.../t1891-flash4.log`; rc files beside them.
+- Next step on the wake: as in "State at 11:50 PST" above. Box hours for each job that ended since (seconds from
+  the chain log's `rc:` lines: f3b, f2, f2b, w8, w8b, f4, f5, fA, fB, fC). Obligation o932: progress by about
+  13:50 PST if no receipt yet.
+- Order o941 (11:43 PST update): nothing changed for it in this task; I render no ErosMax clip.
