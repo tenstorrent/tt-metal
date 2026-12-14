@@ -613,3 +613,20 @@ tt-project/t1792/flflick1792.sh fl4 300`) and point wake1792.sh at the new rc. N
 After fl4: the d35u02 check and the reply to Quad's 6dc2febfbef76978, o900 receipt. After fl: final `ROWS flash vs
 authors:` and `MISSING flash proper:` notes, o879 receipt. c31u02 rig (ledger 10237): remove after Quad's free note,
 before 08:30 PST 12-14.
+
+## Addendum at 00:35 PST 12-14 (run 7256)
+
+- New row (`vsbf16-1792.sh`, 6 s on yyz2-c21u08 under the cpu lock): ours 4-step dense against the authors' bf16 run:
+  video velocity PCC 0.9978 0.9266 0.9328 0.9155 | final 0.8780 (audio final 0.9804). Against their fp32: 0.9976
+  0.9238 0.9322 0.9144 | 0.8757. Ours is as far from their bf16 as from their fp32 (0.122 against 0.124), their bf16
+  is 0.050 from their fp32. The line 'bf16 explains about 40 %' is withdrawn (note sent 00:33 PST, page corrected):
+  nearly all of our distance is the port's own; about a tenth lies along their bf16 shift.
+  File: /home/smarton/fasth3/data/flash-authors-ref/rows/text4-vs-bf16-forwards.txt.
+- Chain change: the first `fl4flick` (deadline about 02:44 PST) was stopped by its pid 2922348 at 00:28 PST (its rc
+  143 means nothing) and replaced by `fl4flickb` = `flflick1792.sh fl4 420` (deadline about 07:28 PST), so a long pause
+  of the d35u02 render does not end the chain. wake1792.sh reads fl4flickb.rc and flflick.rc, and passes once at
+  02:15 PST for the obligations' progress (then `touch rows/progress-0215.done`).
+- Watcher pid 1887162 and relay pid 1887609 (run 7194) end at 05:00 PST: if the d35u02 render is resumed too late for
+  that, the relay writes rows/queue2.failed and the wake relaunches relay and watcher with a later deadline.
+- Obligations: o923 receipt filed; o924 receipt filed with the hand-off of run 7256; o879, o893, o900 progress at
+  00:24 PST (next by 02:24 PST: the 02:15 PST wake).
