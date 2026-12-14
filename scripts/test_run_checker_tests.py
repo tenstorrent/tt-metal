@@ -179,11 +179,12 @@ def test_forbidden_imports_job_files_run_that_suite():
 def test_import_hooks_leave_tt_metal_tests_to_the_count_job():
     sample = "tests/tt_metal/tt_metal/test_example.py"
     for hook_id in (
-        "check-import-layering",
         "check-ttnn-test-imports",
         "check-torch-imports-in-ttnn",
     ):
         assert not _files_regex(hook_id).search(sample), hook_id
+    # A target-only edit can live anywhere, so the layering hook still receives this path.
+    assert _files_regex("check-import-layering").search(sample)
 
 
 def test_import_checkers_watch_the_shared_loader():

@@ -46,6 +46,10 @@ _TIMEIT_FLAGS = frozenset("cqot")
 _PRUN_WITH_ARG = frozenset("DlsT")
 _PRUN_FLAGS = frozenset("rq")
 _SUBPROCESS_PYTHON_CELLS = frozenset({"%%python", "%%python3"})
+# %%script runs the cell under the named program. These options precede that program.
+_SCRIPT_FLAGS = frozenset({"--bg"})
+_SCRIPT_OPTIONS_WITH_ARG = frozenset({"--out", "--err", "--proc"})
+_SCRIPT_PYTHON = frozenset({"python", "python3"})
 _TIMEIT_MARKER = "_tt_layering_timeit"
 _MAGIC_TOKEN = re.compile(r"^%{1,2}[A-Za-z_]")
 _SHELL_ASSIGN = re.compile(r"^(\s*)((?:[A-Za-z_]\w*)(?:\s*,\s*[A-Za-z_]\w*)*)\s*=(?!=)\s*!!?(?!=).*$")
@@ -433,6 +437,8 @@ class _ImportCollector(ast.NodeVisitor):
         self._replay = False
         # Cleanup result for one try and one incoming binding state.
         self._finally_cache = {}
+        # A break or continue has left this straight-line path.
+        self._terminated = False
 
     def _add(self, lineno, package, statement):
         if self.cell is None:
@@ -627,6 +633,7 @@ class _ImportCollector(ast.NodeVisitor):
         saved_frames = self._frames
         saved_writes = self._writes
         saved_anchor = self._anchor
+        saved_terminated = self._terminated
         saved_possible = self._install_possible(binding_snapshot)
         own = {}
         self.scope = defined_in
@@ -634,6 +641,7 @@ class _ImportCollector(ast.NodeVisitor):
         self._frames = [snapshot, own]
         self._writes = own
         self._anchor = defined_in
+        self._terminated = False
         try:
             self._push("function")
             self._bind_arguments(node.args)
@@ -652,6 +660,7 @@ class _ImportCollector(ast.NodeVisitor):
             self._frames = saved_frames
             self._writes = saved_writes
             self._anchor = saved_anchor
+            self._terminated = saved_terminated
 
     def _flush(self, scope):
         pending = scope.deferred
@@ -663,6 +672,8 @@ class _ImportCollector(ast.NodeVisitor):
         self._flush(self.scope)
 
     def visit(self, node):
+        if isinstance(node, ast.stmt) and self._terminated:
+            return
         if isinstance(node, ast.stmt) and self._exception_points is not None:
             self._exception_points.append(self._snapshot_state())
         super().visit(node)
@@ -800,29 +811,74 @@ class _ImportCollector(ast.NodeVisitor):
         if isinstance(pattern, ast.MatchStar) and pattern.name:
             self._bind(pattern.name, "")
 
+    def _visit_value_kind(self, node):
+        if isinstance(node, ast.IfExp):
+            return self._ifexp_kind(node)
+        if isinstance(node, ast.NamedExpr):
+            return self._named_expr_kind(node)
+        self.visit(node)
+        return _expr_kind(self.scope, node, self._frames) or ""
+
+    def _ifexp_kind(self, node):
+        # Resolve each arm before the join so the value keeps a loader from either arm.
+        scope = self.scope
+        true_state, false_state = self._condition_states(node.test)
+        self._restore_state(true_state)
+        body_kind = self._visit_value_kind(node.body)
+        body = self._snapshot_state()
+        self._restore_state(false_state)
+        else_kind = self._visit_value_kind(node.orelse)
+        orelse = self._snapshot_state()
+        self._merge_branches(scope, true_state, body, orelse)
+        merged = _merge_kinds([body_kind, else_kind])
+        if merged is _ABSENT:
+            return ""
+        return merged
+
+    def _named_expr_kind(self, node):
+        kind = self._visit_value_kind(node.value)
+        scope = self.scope
+        while scope.kind == "comp" and scope.parent is not None:
+            scope = scope.parent
+        saved = self.scope
+        self.scope = scope
+        for name in _target_names(node.target):
+            self._bind(name, kind)
+        self.scope = saved
+        return kind or ""
+
     def visit_If(self, node):
         scope = self.scope
         true_state, false_state = self._condition_states(node.test)
         self._restore_state(true_state)
+        self._terminated = False
         for statement in node.body:
             self.visit(statement)
         body = self._snapshot_state()
+        body_terminated = self._terminated
         self._restore_state(false_state)
+        self._terminated = False
         for statement in node.orelse:
             self.visit(statement)
         orelse = self._snapshot_state()
+        orelse_terminated = self._terminated
+        # A branch that breaks or continues is not a fallthrough binding.
+        live = []
+        if not body_terminated:
+            live.append(body)
+        if not orelse_terminated:
+            live.append(orelse)
+        if not live:
+            self._terminated = True
+            return
+        self._terminated = False
+        if len(live) == 1:
+            self._restore_state(live[0])
+            return
         self._merge_branches(scope, true_state, body, orelse)
 
     def visit_IfExp(self, node):
-        scope = self.scope
-        true_state, false_state = self._condition_states(node.test)
-        self._restore_state(true_state)
-        self.visit(node.body)
-        body = self._snapshot_state()
-        self._restore_state(false_state)
-        self.visit(node.orelse)
-        orelse = self._snapshot_state()
-        self._merge_branches(scope, true_state, body, orelse)
+        self._ifexp_kind(node)
 
     def visit_Assert(self, node):
         # The message runs only when the test fails, and that failure can enter a handler.
@@ -842,29 +898,49 @@ class _ImportCollector(ast.NodeVisitor):
         self.visit(node.subject)
         subject_kind = _expr_kind(self.scope, node.subject, self._frames) or ""
         scope = self.scope
-        incoming = self._snapshot_state()
+        pending = self._snapshot_state()
         exits = []
-        covered = False
         for case in node.cases:
-            self._restore_state(incoming)
+            self._restore_state(pending)
+            self._terminated = False
+            # The pattern may fail, so the next arm also keeps this state.
+            no_match = self._snapshot_state()
             # A capture replaces the name before the guard and the arm run.
             self._bind_match_pattern(case.pattern, subject_kind)
             if case.guard is not None:
-                self.visit(case.guard)
+                true_state, false_state = self._condition_states(case.guard)
+                self._restore_state(true_state)
+                self._terminated = False
+                for statement in case.body:
+                    self.visit(statement)
+                if not self._terminated:
+                    exits.append(self._snapshot_state())
+                # A failed guard still binds, and a refutable pattern may not have matched.
+                if _irrefutable_pattern(case.pattern):
+                    pending = false_state
+                else:
+                    pending = self._merge_saved(scope, [no_match, false_state])
+                continue
             for statement in case.body:
                 self.visit(statement)
-            exits.append(self._snapshot_state())
+            if not self._terminated:
+                exits.append(self._snapshot_state())
             # A later case is unreachable once one case always matches.
-            if case.guard is None and _irrefutable_pattern(case.pattern):
-                covered = True
+            if _irrefutable_pattern(case.pattern):
+                pending = None
                 break
-        if not covered:
-            exits.append(incoming)
-        self._collapse(scope, exits)
+            pending = no_match
+        self._terminated = False
+        if pending is None and not exits:
+            self._terminated = True
+            return
+        if pending is not None:
+            exits.append(pending)
+        if exits:
+            self._collapse(scope, exits)
 
     def visit_Assign(self, node):
-        self.visit(node.value)
-        kind = _expr_kind(self.scope, node.value, self._frames)
+        kind = self._visit_value_kind(node.value)
         names = []
         simple = True
         for target in node.targets:
@@ -881,8 +957,7 @@ class _ImportCollector(ast.NodeVisitor):
             self.visit(node.annotation)
         kind = ""
         if node.value is not None:
-            self.visit(node.value)
-            kind = _expr_kind(self.scope, node.value, self._frames)
+            kind = self._visit_value_kind(node.value)
         if isinstance(node.target, ast.Name):
             if node.value is not None or self.scope.kind == "function":
                 self._bind(node.target.id, kind)
@@ -898,23 +973,32 @@ class _ImportCollector(ast.NodeVisitor):
     def _collect_loop_exits(self, statements):
         saved_breaks = self._break_states
         saved_continues = self._continue_states
+        saved_terminated = self._terminated
         self._break_states = []
         self._continue_states = []
+        self._terminated = False
         try:
             for statement in statements:
                 self.visit(statement)
-            return list(self._break_states), list(self._continue_states)
+                if self._terminated:
+                    break
+            # A path that breaks does not carry its bindings into else or the next statement.
+            fallthrough = None if self._terminated else self._snapshot_state()
+            return list(self._break_states), list(self._continue_states), fallthrough
         finally:
             self._break_states = saved_breaks
             self._continue_states = saved_continues
+            self._terminated = saved_terminated
 
     def visit_Break(self, node):
         if self._break_states is not None:
             self._break_states.append(self._snapshot_state())
+        self._terminated = True
 
     def visit_Continue(self, node):
         if self._continue_states is not None:
             self._continue_states.append(self._snapshot_state())
+        self._terminated = True
 
     def _finish_loop(self, scope, incoming, breaks, continues, orelse):
         ran = self._snapshot_state()
@@ -940,13 +1024,15 @@ class _ImportCollector(ast.NodeVisitor):
         saved_replay = self._replay
         breaks = []
         continues = []
-        fallthrough = entry
+        fallthrough = None
         try:
             for _pass in range(_LOOP_PASS_LIMIT):
                 self._restore_state(entry)
-                result = step()
-                breaks, continues, fallthrough = result
-                new_entry = self._merge_saved(scope, [entry, fallthrough, *continues])
+                breaks, continues, fallthrough = step()
+                parts = [entry, *[state for state in continues if state is not None]]
+                if fallthrough is not None:
+                    parts.append(fallthrough)
+                new_entry = self._merge_saved(scope, parts)
                 if self._same_state(new_entry, entry):
                     break
                 entry = new_entry
@@ -956,7 +1042,8 @@ class _ImportCollector(ast.NodeVisitor):
         finally:
             self._widen_deferred = saved_widen
             self._replay = saved_replay
-        self._restore_state(fallthrough)
+        # A body that always breaks has no fallthrough. Else keeps the state from before the loop.
+        self._restore_state(fallthrough if fallthrough is not None else entry)
         return breaks, continues
 
     def visit_For(self, node):
@@ -969,8 +1056,7 @@ class _ImportCollector(ast.NodeVisitor):
             for name in targets:
                 self._bind(name, "")
             self.visit(node.target)
-            breaks, continues = self._collect_loop_exits(node.body)
-            return breaks, continues, self._snapshot_state()
+            return self._collect_loop_exits(node.body)
 
         breaks, continues = self._stabilize_loop(scope, incoming, step)
         self._finish_loop(scope, incoming, breaks, continues, node.orelse)
@@ -989,8 +1075,7 @@ class _ImportCollector(ast.NodeVisitor):
                 exits["false"] = false_state
             exits["last_false"] = false_state
             self._restore_state(true_state)
-            breaks, continues = self._collect_loop_exits(node.body)
-            return breaks, continues, self._snapshot_state()
+            return self._collect_loop_exits(node.body)
 
         breaks, continues = self._stabilize_loop(scope, incoming, step)
         self._finish_loop(
@@ -1060,9 +1145,16 @@ class _ImportCollector(ast.NodeVisitor):
         continues = self._continue_states
         break_base = len(breaks) if breaks is not None else None
         continue_base = len(continues) if continues is not None else None
-        for statement in node.finalbody:
-            self.visit(statement)
-        self._remember_finally(key, breaks, break_base, continues, continue_base)
+        # Break and continue still run finally. A jump inside finally replaces that exit.
+        saved_terminated = self._terminated
+        self._terminated = False
+        try:
+            for statement in node.finalbody:
+                self.visit(statement)
+            self._remember_finally(key, breaks, break_base, continues, continue_base)
+        finally:
+            if not self._terminated:
+                self._terminated = saved_terminated
 
     def _replay_finally_on_states(self, node, states, start, end):
         # A break or continue runs each enclosing finally before the loop merges that state.
@@ -1233,16 +1325,7 @@ class _ImportCollector(ast.NodeVisitor):
         saved_points.append(self._finally_on_state(node, exceptional_state))
 
     def visit_NamedExpr(self, node):
-        self.visit(node.value)
-        kind = _expr_kind(self.scope, node.value, self._frames)
-        scope = self.scope
-        while scope.kind == "comp" and scope.parent is not None:
-            scope = scope.parent
-        saved = self.scope
-        self.scope = scope
-        for name in _target_names(node.target):
-            self._bind(name, kind)
-        self.scope = saved
+        self._named_expr_kind(node)
 
     def visit_Global(self, node):
         self.scope.globals.update(node.names)
@@ -1843,14 +1926,34 @@ def _parse_notebook_source(source, filename):
     return parse_python(normalized, filename)
 
 
+def _script_program(rest):
+    tokens = rest.split()
+    index = 0
+    while index < len(tokens):
+        token = tokens[index]
+        if token in _SCRIPT_FLAGS:
+            index += 1
+            continue
+        option = token.split("=", 1)[0]
+        if option in _SCRIPT_OPTIONS_WITH_ARG:
+            index += 1 if "=" in token else 2
+            continue
+        if token.startswith("-"):
+            return None
+        return token
+    return None
+
+
 def _subprocess_python_source(source):
-    # %%python and %%python3 run the cell body in a new interpreter.
+    # %%python, %%python3, and %%script python/python3 run the cell body in a new interpreter.
     lines = source.splitlines(keepends=True)
     for index, line in enumerate(lines):
         token = _magic_token(line)
         if not token:
             continue
-        if token not in _SUBPROCESS_PYTHON_CELLS:
+        _indent, magic, rest, _ending = _split_magic_line(line)
+        script_python = magic == "%%script" and _script_program(rest) in _SCRIPT_PYTHON
+        if magic not in _SUBPROCESS_PYTHON_CELLS and not script_python:
             return None
         lines[index] = _blank_line(line)
         return "".join(lines)
@@ -1926,6 +2029,16 @@ def _hits_for_source(rel, suffix, text, forbidden):
     return hits_in_tree(tree, forbidden, _package_of(rel)), []
 
 
+def _regular_file_in_checkout(path):
+    # Follow a link only when it names a regular file inside this checkout.
+    try:
+        resolved = path.resolve()
+        resolved.relative_to(_REPO_ROOT)
+        return resolved.is_file()
+    except (OSError, ValueError):
+        return False
+
+
 def scan(argv):
     grouped = defaultdict(list)
     paths = _iter_paths(argv)
@@ -1934,6 +2047,8 @@ def scan(argv):
     errors = []
     for path in paths:
         rel = _rel(path)
+        if not _regular_file_in_checkout(path):
+            continue
         forbidden = _FORBIDDEN[_tree_name(rel)]
         try:
             raw = read_python_bytes(path)

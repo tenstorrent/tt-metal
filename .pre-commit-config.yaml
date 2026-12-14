@@ -113,15 +113,9 @@ repos:
       types: []
       types_or: [file, symlink]
       # Changed files are scanned as given, including symlinks.
+      # Any Python path is forwarded so a link target outside ttnn/ and models/ is matched by the scanner.
       # No arguments, this script, or the shared loader, rescans both trees.
-      files: |
-        (?x)^(
-          ttnn/.*\.(py|ipynb)|
-          models/.*\.(py|ipynb)|
-          tests/didt/test_deepseek_v3_128k_matmul\.py|
-          scripts/check_import_layering\.py|
-          scripts/python_imports\.py
-        )$
+      files: ^.*\.(py|ipynb)$
 - repo: local
   hooks:
     - id: check-ttnn-test-imports

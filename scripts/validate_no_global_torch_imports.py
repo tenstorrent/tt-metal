@@ -96,13 +96,26 @@ def _audit_triggers():
     return (_SCRIPT, _SHARED_LOADER)
 
 
+def _arguments_from_cwd(argv):
+    # A relative CLI path is the caller's file, not a path from the repo root.
+    converted = []
+    for arg in argv:
+        path = Path(arg)
+        if not path.is_absolute():
+            path = Path.cwd() / path
+        converted.append(str(path))
+    return converted
+
+
 def checks_whole_tree(argv):
     # No paths, or this script or the shared loader, selects the whole tree.
+    argv = _arguments_from_cwd(argv)
     return not argv or requests_full_audit(argv, _REPO_ROOT, _audit_triggers())
 
 
 def paths_to_check(argv):
     selected = []
+    argv = _arguments_from_cwd(argv)
     for path in select_python_files(argv, _REPO_ROOT, TTNN_DIR, _audit_triggers()):
         rel = ttnn_relative(path)
         if path.is_file() and rel is not None and not is_exception(rel):

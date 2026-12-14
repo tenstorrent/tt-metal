@@ -547,6 +547,42 @@ def test_conditional_override_keeps_a_reachable_loader():
     )
 
 
+def test_conditional_expression_keeps_a_loader_from_either_arm():
+    assert (
+        statements(
+            """
+        from importlib import import_module
+        load = import_module if enabled else fallback
+        load("models")
+        """,
+            _TTNN,
+        )
+        == ["load('models')"]
+    )
+    assert (
+        statements(
+            """
+        from importlib import import_module as load
+        load = other if enabled else load
+        load("models")
+        """,
+            _TTNN,
+        )
+        == ["load('models')"]
+    )
+    assert (
+        statements(
+            """
+        from importlib import import_module
+        load = fallback if enabled else other
+        load("models")
+        """,
+            _TTNN,
+        )
+        == []
+    )
+
+
 def test_branch_join_keeps_every_loader_kind():
     assert (
         statements(
@@ -727,6 +763,52 @@ def test_match_capture_replaces_a_loader_before_the_arm():
         from importlib import import_module as load
         match value:
             case {"callback": load} if ready:
+                load("tests")
+        """,
+            _TTNN,
+        )
+        == []
+    )
+
+
+def test_failed_match_guard_keeps_a_loader_for_the_next_arm():
+    assert (
+        statements(
+            """
+        from importlib import import_module
+        load = other
+        match value:
+            case _ if (load := import_module) and False:
+                pass
+            case _:
+                load("tests")
+        """,
+            _TTNN,
+        )
+        == ["load('tests')"]
+    )
+    assert (
+        statements(
+            """
+        from importlib import import_module as load
+        match value:
+            case 0 if (load := fallback) and False:
+                pass
+            case _:
+                load("tests")
+        """,
+            _TTNN,
+        )
+        == ["load('tests')"]
+    )
+    assert (
+        statements(
+            """
+        from importlib import import_module as load
+        match value:
+            case _ if (load := fallback) and False:
+                pass
+            case 1:
                 load("tests")
         """,
             _TTNN,
@@ -954,6 +1036,53 @@ def test_break_keeps_the_loader_from_before_a_later_rebind():
             _TTNN,
         )
         == ["load('models')"]
+    )
+
+
+def test_loop_else_ignores_a_loader_bound_only_on_break():
+    assert (
+        statements(
+            """
+        load = other
+        for item in items:
+            if stop:
+                from importlib import import_module as load
+                break
+        else:
+            load("models")
+        """,
+            _TTNN,
+        )
+        == []
+    )
+    assert (
+        statements(
+            """
+        load = other
+        for item in items:
+            if stop:
+                from importlib import import_module as load
+                break
+        load("models")
+        """,
+            _TTNN,
+        )
+        == ["load('models')"]
+    )
+    assert (
+        statements(
+            """
+        load = other
+        while enabled:
+            if stop:
+                from importlib import import_module as load
+                break
+        else:
+            load("models")
+        """,
+            _TTNN,
+        )
+        == []
     )
 
 
@@ -1738,6 +1867,28 @@ def test_subprocess_python_cell_is_checked_without_kernel_bindings():
     assert "load('models')" not in found
 
 
+def test_script_python_cell_is_checked_in_a_fresh_collector():
+    text = _notebook(
+        [
+            {"cell_type": "code", "source": "from importlib import import_module as load\n"},
+            {"cell_type": "code", "source": "%%script python\nimport models\n"},
+            {"cell_type": "code", "source": "%%script python3\nimport tests\nload('models')\n"},
+            {"cell_type": "code", "source": "%%script --bg --out captured python3\nimport models.foo\n"},
+            {"cell_type": "code", "source": "%%script bash\nimport tests.hidden\n"},
+            {"cell_type": "code", "source": "load('tests.foo')\n"},
+        ]
+    )
+    hits, errors = chk._notebook_hits("ttnn/example.ipynb", text, _TTNN)
+    assert errors == []
+    found = [statement for _lineno, _package, statement in hits]
+    assert "import models" in found
+    assert "import tests" in found
+    assert "import models.foo" in found
+    assert "load('tests.foo')" in found
+    assert "load('models')" not in found
+    assert "import tests.hidden" not in found
+
+
 def test_notebook_later_cell_rebind_does_not_hide_an_earlier_call():
     text = _notebook(
         [
@@ -1948,7 +2099,10 @@ def test_hook_filter_covers_notebooks_and_symlink_targets():
     assert pattern.search("models/demos/example.py")
     assert pattern.search("scripts/check_import_layering.py")
     assert pattern.search("scripts/python_imports.py")
-    assert not pattern.search("tests/ttnn/unit_tests/test_example.py")
+    assert pattern.search("tests/didt/test_deepseek_v3_128k_matmul.py")
+    assert pattern.search("tests/other/target_only.py")
+    assert pattern.search("tests/tt_metal/tt_metal/test_example.py")
+    assert not pattern.search("tests/other/notes.txt")
     external = False
     for path in chk._tracked_scan_paths():
         if not path.is_symlink():
@@ -2085,3 +2239,44 @@ def test_in_tree_symlink_target_is_checked_under_the_link_rules(tmp_path, monkey
     assert "models/shared.py:2: import tests" in messages
     assert "ttnn/shared.py:2: import tests" in messages
     assert not any(message.startswith("models/shared.py") and "import models" in message for message in messages)
+
+
+def test_symlink_outside_the_checkout_or_not_a_regular_file_is_not_read(tmp_path, monkeypatch, isolated_git_env):
+    repo = tmp_path / "repo"
+    (repo / "models").mkdir(parents=True)
+    (repo / "ttnn").mkdir()
+    (repo / "tests").mkdir()
+    outside = tmp_path / "outside.py"
+    outside.write_text("import tests\n", encoding="utf-8")
+    external = repo / "models" / "external.py"
+    external.symlink_to(outside)
+    target = repo / "tests" / "target.py"
+    target.write_text("import tests\n", encoding="utf-8")
+    internal = repo / "models" / "internal.py"
+    internal.symlink_to("../tests/target.py")
+    fifo = repo / "tests" / "pipe"
+    os.mkfifo(fifo)
+    piped = repo / "models" / "piped.py"
+    piped.symlink_to("../tests/pipe")
+    nested = repo / "models" / "nested.py"
+    nested.symlink_to("../tests")
+    _git(repo, "init", "-q")
+    _git(
+        repo,
+        "add",
+        "--",
+        "models/external.py",
+        "models/internal.py",
+        "models/piped.py",
+        "models/nested.py",
+        "tests/target.py",
+    )
+    monkeypatch.setattr(chk, "_REPO_ROOT", repo)
+
+    grouped, errors = chk.scan([])
+    assert errors == []
+    messages = chk.messages_over_pin(grouped, {})
+    assert any(message.startswith("models/internal.py") for message in messages)
+    assert not any("external.py" in message for message in messages)
+    assert not any("piped.py" in message for message in messages)
+    assert not any("nested.py" in message for message in messages)

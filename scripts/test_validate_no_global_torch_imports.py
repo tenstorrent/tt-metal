@@ -118,6 +118,7 @@ def test_exceptions_stay_allowed_and_changed_files_do_not_audit_the_tree(tmp_pat
     notes = ttnn / "notes.txt"
     notes.write_text("import torch\n", encoding="utf-8")
     _bind(monkeypatch, repo, ttnn, script, loader)
+    monkeypatch.chdir(repo)
 
     assert chk.paths_to_check([str(keep)]) == [keep]
     assert chk.paths_to_check(["ttnn/ttnn/keep.py"]) == [keep]
@@ -144,3 +145,17 @@ def test_exceptions_stay_allowed_and_changed_files_do_not_audit_the_tree(tmp_pat
     assert reported == "Global torch imports found:\nttnn/ttnn/ops/other.py:1: import torch\n"
     assert chk.main([]) == 1
     assert "ttnn/ttnn/ops/other.py:1: import torch" in capsys.readouterr().out
+
+
+def test_relative_cli_path_uses_the_callers_directory(tmp_path, monkeypatch, capsys):
+    repo, ttnn, script, loader, _runner = _repo(tmp_path)
+    pool = ttnn / "operations" / "pool.py"
+    pool.parent.mkdir()
+    pool.write_text("import torch\n", encoding="utf-8")
+    _bind(monkeypatch, repo, ttnn, script, loader)
+    monkeypatch.chdir(ttnn)
+
+    assert chk.paths_to_check(["operations/pool.py"]) == [pool]
+    assert chk.main(["operations/pool.py"]) == 1
+    assert "ttnn/ttnn/operations/pool.py:1: import torch" in capsys.readouterr().out
+    assert chk.paths_to_check(["ttnn/ttnn/operations/pool.py"]) == []
