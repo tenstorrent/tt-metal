@@ -185,3 +185,27 @@ one repeat with a new label later tonight.
   rc 75: no gap in 10 h or 4 jobs without the plan done (the log says which): start the waiter again
   (`ttp detach --step none --idle-ok "..." t1852wait -- bash tt-project/t1833/wait1852.sh`) or report without a repeat.
   rc 6: the mapping failed again or the lint refused: read the log, send nothing until fixed.
+
+## Task 1852, final state (23:12 PST 12-13): repeat called off, job 021's read is final and unrepeated
+
+- Coordinator's update of 23:00 PST 12-13: the repeat is not needed any more. The exact table-keeping change
+  (follow-up 20881) goes to a new code task whose one device job times before and after; the load of yyz2-d30u08
+  will not fall under 20 for hours (task 1841's long render). Read at 23:11 PST: 60.4 / 67.5 / 58.6.
+- 23:11 PST: waiter t1852wait (run 7236, pid 1052944) stopped with `ttp detach --stop`; it had sent nothing (its log
+  holds only load lines, 57-97). out1833/nr3/sent.all names one job, 028.
+- Broker queue of yyz2-d30u08 at 23:11 PST: running 045 (another project), queued 048 (task 1847) and 049 (another
+  project); none of task 1833 or 1852. No process of ours named 1833 on the box.
+- 23:12 PST: removed on the box /mnt/raid/smarton/fasth3-d30u08/t1833 (19 MB), in/t1833 (5.5 MB) and bin/job1833.sh,
+  after the checks of message 5106 (plain folders, no symlink, no file of another user, one file system, no process
+  with a cwd or command there, no broker job naming them). Before that nr2/run.log, the rc files and job.env were
+  copied to /home/smarton/fasth3/data/split-voice-newrefs/out1833/nr2/ (the result rows were there already).
+- Final read: job 021 (nr2), unrepeated, host load 31-40: steady 0.511 s between forwards (n 6, spread 0.024), voice
+  swapped 0.559, pictures swapped 0.571, new pictures 0.572, all nine changed +0.057 s. Task 1824's 0.10 s is not
+  confirmed by the rule written before the job; a rise of about 0.06 s is real and follows the packed row count.
+- Kept: the sender's exit mapping (commit 55413ef7b296) and the lint that refuses the old form (harness commit
+  2e8aebe7). Not yet proven on a box: the next FastH3 job that ends 75 or 7 must show `Exit: 0` in the broker's rows
+  and no reset after it.
+- Box-hours of 12-13: job 008 corrected by task 1848 (-594.2), job 021 corrected here (-138.3), job 028's 0.2 s and
+  its 183 s hold booked. Nothing more to correct.
+- Not done in this task: the folded follow-up of task 1831 (LightX2V arm s7 with first + last and a second scene):
+  handed on as a follow-up of its own.
