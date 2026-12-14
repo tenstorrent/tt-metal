@@ -92,3 +92,7 @@ Next, in this order:
   the bar is `COMPARE identical to job 317`, `case_done 5` and `after-lines not equal: 0`.
 - Next: when `t1913-job2.rc` exists, run the reader; then steps 2-4 of "State at 13:43 PST" (push, superseded, landed note,
   serving note, ltx-rt-mac follow-up, tp-commit of broker files + land1 rows, result.json).
+- 13:46 PST: follow-up note for ltx-rt-mac drafted: `tt-project/t1913/note-ltx-rt-mac-landed.txt` (placeholders `@SHA@`, `@JOBS@`,
+  `@CLIP@`; send with `ttp note --to ltx-rt-mac --reply 93374bac1f7430fe`). Serving draft: `note-serving.txt` (`@SHA@`, `@JOBS@`).
+  origin/ltx-rt re-fetched 13:45 PST: still 91b739f8f40b. Root commits: 36acc38bcae3 (reader), 186527d3492f (draft + partial rows).
+  The rows file and `broker/land1.*` change when job 332 ends: tp-commit them again.
