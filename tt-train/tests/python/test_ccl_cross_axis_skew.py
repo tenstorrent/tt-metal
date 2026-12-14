@@ -54,10 +54,6 @@ pytestmark = [
     pytest.mark.timeout(900, method="thread"),
 ]
 
-MESH_SHAPE = (2, 2)
-DP = 0  # axis 0: collectives within a mesh column
-TP = 1  # axis 1: collectives within a mesh row
-
 PER_DEVICE_SHAPE = (1, 1, 64, 256)
 # all_gather / reduce_scatter split the last dim into whole tiles, so neither falls back to the
 # composite path (which brings its own semaphores).
@@ -70,31 +66,26 @@ LAG_CYCLES = 300_000_000
 # Extra delay for row 1, column 1, so column 0's barrier signal is already waiting there (see the
 # module docstring). Only has to cover a fabric hop; ~20 ms leaves room for dispatch jitter.
 STAGGER_CYCLES = 30_000_000
+# One entry per device, laid out [row][column] like the mesh; the test checks it matches the mesh shape.
 DELAYS = [
     [0, 0],  # row 0 runs ahead
     [LAG_CYCLES, LAG_CYCLES + STAGGER_CYCLES],  # row 1 lags; its column 1 lags a bit more
 ]
 
-# Each sequence is row collectives followed by one column collective. The first and last ops use
-# the same barrier pool with exactly one draw from it in between, so a shared 2-deep pool gives
-# them the same semaphore. They are the same op type, so the last op places its workers on the same
-# cores as the first, and its stray signal reaches the cores the lagging row is waiting on.
+# Each sequence is row collectives ("tp") followed by one column collective ("dp"). The first and
+# last ops use the same barrier pool with exactly one draw from it in between, so a shared 2-deep
+# pool gives them the same semaphore. They are the same op type, so the last op places its workers
+# on the same cores as the first, and its stray signal reaches the cores the lagging row is waiting on.
 SEQUENCES = {
     # all_reduce: the CI hang (TP all_reduces in the model, then DP gradient all_reduces).
-    "all_reduce": [("all_reduce", TP), ("all_reduce", TP), ("all_reduce", DP)],
-    "all_gather": [("all_gather", TP), ("all_gather", TP), ("all_gather", DP)],
-    "reduce_scatter": [("reduce_scatter", TP), ("reduce_scatter", TP), ("reduce_scatter", DP)],
+    "all_reduce": [("all_reduce", "tp"), ("all_reduce", "tp"), ("all_reduce", "dp")],
+    "all_gather": [("all_gather", "tp"), ("all_gather", "tp"), ("all_gather", "dp")],
+    "reduce_scatter": [("reduce_scatter", "tp"), ("reduce_scatter", "tp"), ("reduce_scatter", "dp")],
     # all_gather and reduce_scatter share a barrier pool; all_reduce has its own. So the shared
     # pool sees all_gather, reduce_scatter, all_gather, and the all_reduce only advances the
     # all_gather / reduce_scatter data-semaphore pools.
-    "mixed": [("all_gather", TP), ("all_reduce", TP), ("reduce_scatter", TP), ("all_gather", DP)],
+    "mixed": [("all_gather", "tp"), ("all_reduce", "tp"), ("reduce_scatter", "tp"), ("all_gather", "dp")],
 }
-
-
-@pytest.fixture(scope="module")
-def mesh_2d(fresh_device_mesh):
-    with fresh_device_mesh(MESH_SHAPE, ("dp", "tp"), what="CCL cross-axis skew test", require_mgd=True) as mesh:
-        yield mesh
 
 
 def _device():
@@ -104,10 +95,10 @@ def _device():
 # ── host <-> device ──────────────────────────────────────────────────────────
 
 
-def _random_blocks(seed: int) -> np.ndarray:
+def _random_blocks(mesh_shape: tuple[int, int], seed: int) -> np.ndarray:
     """``[rows, cols, H, W]``: one block per device. Small integers, so bf16 sums are exact."""
     rng = np.random.default_rng(seed)
-    return rng.integers(-2, 3, size=(*MESH_SHAPE, *PER_DEVICE_SHAPE[2:])).astype(np.float32)
+    return rng.integers(-2, 3, size=(*mesh_shape, *PER_DEVICE_SHAPE[2:])).astype(np.float32)
 
 
 def _to_device(blocks: np.ndarray):
@@ -153,8 +144,11 @@ def _expected(op: str, blocks: np.ndarray, axis: int) -> np.ndarray:
 
 
 @pytest.mark.parametrize("sequence", list(SEQUENCES.values()), ids=list(SEQUENCES))
-def test_cross_axis_collectives_with_lagging_row(mesh_2d, sequence):
-    blocks = [_random_blocks(seed=i) for i in range(len(sequence))]
+def test_cross_axis_collectives_with_lagging_row(dp_tp_mesh, sequence):
+    mesh_shape = tuple(dp_tp_mesh.shape)
+    assert mesh_shape == np.shape(DELAYS), f"DELAYS is laid out for a {np.shape(DELAYS)} mesh, not {mesh_shape}"
+    sequence = [(op, dp_tp_mesh.axis_index(axis_name)) for op, axis_name in sequence]
+    blocks = [_random_blocks(mesh_shape, seed=i) for i in range(len(sequence))]
     inputs = [_to_device(b) for b in blocks]
 
     # Warm-up: compile every program, syncing after each op so compilation cannot hide the skew
