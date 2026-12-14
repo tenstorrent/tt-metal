@@ -117,7 +117,7 @@ class MmioRace(Check):
 
             hint = "LOCALLY_ORDERED" if local_ordering else "NO_LOCAL_ORDERING"
             # Quasar ENABLES Auto TTSync (on at HW reset; firmware sets
-            # set_ttsync_enables<TRACK_ALL> on each TRISC at boot; LLK never
+            # set_ttsync_enables<TRACK_ALL> on each TRISC before every kernel; LLK never
             # disables it), so the per-RISC TTSync HW-orders a TRACKED CFG/GPR
             # MMIO write against the consuming Tensix instruction at ISSUE (Confluence
             # "Every Conceivable TTSync Detail", page 1340276980) — the manual
