@@ -29,3 +29,25 @@ without its flock and holders loop. Box folder /mnt/raid/smarton/fasth3-d30u08/t
 
 ## Next step
 Write drive1893.py and the box script, stage $T/t1893 (ledger entry), send job f1 with ttp detach + send.sh run.
+
+## State 07:02 PST 12-14 (run 7393, after the 4th compaction)
+Done: reading (kit send.sh/job.sh/quiet.sh, drive1842.py, job1842.sh, pipeline at bd5ff4ccf50e), driver design. Nothing sent yet.
+Driver design (driver only, no model code): `drive1893.py` = drive1842.py's frame (imports, `_serve_ladder`, `_host`, `_fail`,
+create_pipeline call, on_event, test entry) + a plan file (env `T1893_PLAN`: `sets` name -> prompt/first/last/voice, `clips` list of
+kind/set/seed/sync) + marks: `_mark(name, fn, sync)` wrappers (inclusive s, self s, calls) set with setattr on the pipeline
+(`_encode_request_prompt`, `_encode_prompt_device`, `_build_presentation`, `_build_ref2va_presentation`, `_prepare_text_encoder`,
+`_prepare_vision_tower`, `_encode_request_keyframes`, `_encode_keyframes`, `_prepare_audio_encoder`, `_build_schedulers`,
+`_prepare_transformer`, `_select_bucket`, `_before_denoise`, `_device_metadata`, `_release_traces_for_recapture`,
+`_condition_video_buffer`, `_set_sol_attention`, `_adaln_segment`, `_before_step`) and on module names `pm.<name>`
+(`prepare_keyframe_image`, `prepare_references`, `encode_references`, `build_packed_sequence`, `build_ref2va_packed_sequence`,
+`build_slot_routing`, `draw_request_latents`). First `_before_step` of a clip = forward 1 starts: snapshot = time before forward 1.
+Sync flag per clip (`ttnn.synchronize_device` at stage ends); marks' own cost = warm_sync minus warm_timed.
+Prompt cache: run 1 encode, run 2 encode + readback, run 3+ reused -> each fresh job runs 3 times (fresh, repeat, repeat2).
+Keyframe cache: reused from run 2. Voice content is not in the prompt key.
+Job 1 (Flash t2va process, T1809_FORWARDS=4): text: warm x2, warm_timed, warm_sync, fresh, repeat, repeat2, fresh_nosync, fresh_len;
+first+last: the same with in-B pictures fresh, in-A for fresh_nosync. Job 2 (Flash ref2va process, MINIMAX_H3_LOWRES_STEPS=0
+H3_SOL_ATTN=0): the same with voiceB-ref.wav fresh, voiceA-2nd.wav as fresh_voice. Job 3 LightX2V first+last (drive1857.py base),
+Job 4 ErosMax stream recipe (t1856 kit), Job 5 spare.
+Next step: write drive1893.py whole, plan JSONs, job1893.sh (job1842.sh's run line, no flock, heartbeat, quiet gate/mark), read1893.py;
+py_compile; tp-commit; stage $T/t1893 on yyz2-d30u08 (+ ledger entry); send Job 1 quiet through send.sh under ttp detach.
+Obligation o933: `ttp obligation progress o933 "<evidence>"` at each job; receipt when table + kit + note exist.
