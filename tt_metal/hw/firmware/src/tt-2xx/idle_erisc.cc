@@ -13,6 +13,7 @@
 
 #if defined(ARCH_QUASAR) && defined(COMPILE_FOR_DM)
 #include "internal/tt-2xx/quasar/cache.h"
+#include "internal/tt-2xx/quasar/overlay/cmdbuff_api.hpp"
 #endif
 
 #include <cstddef>
@@ -90,6 +91,14 @@ inline void start_subordinate_kernel_run_early(uint32_t enables) {
     }
 }
 
+// A kernel that sets a transaction id leaves it on this hart's command buffers, and a later transfer that does not
+// set one would go out tagged with it. Each hart puts both of its buffers back to the default id at every launch,
+// as the Mimir CCE firmware does with overlay_cmd_buff_init.
+inline __attribute__((always_inline)) void reset_cmd_buf_trids() {
+    overlay::setup_trids_cmdbuf<overlay::CMDBUF_0>();
+    overlay::setup_trids_cmdbuf<overlay::CMDBUF_1>();
+}
+
 inline void wait_subordinates() {
     WAYPOINT("NTW");
     subordinate_sync->padding = 0;
@@ -134,6 +143,7 @@ extern "C" uint32_t _start1() {
             uint32_t launch_msg_rd_ptr = mailboxes->launch_msg_rd_ptr;
             launch_msg_t* launch_msg = &mailboxes->launch[launch_msg_rd_ptr];
             firmware_config_init(mailboxes, ProgrammableCoreType::IDLE_ETH, hartid);
+            reset_cmd_buf_trids();
             WAYPOINT("R1");
             while (*subordinate_sync_slot(hartid) != RUN_SYNC_MSG_GO) {
                 asm("nop; nop; nop; nop; nop");
@@ -166,6 +176,7 @@ extern "C" uint32_t _start1() {
         uint32_t enables = launch_msg->kernel_config.enables;
         firmware_config_init(mailboxes, ProgrammableCoreType::IDLE_ETH, hartid);
         start_subordinate_kernel_run_early(enables);
+        reset_cmd_buf_trids();
 
         // A stale GO from the previous launch would release subordinate harts before thread 0 finishes CRT.
         for (uint32_t i = 0; i < MaxNumKernels; i++) {
