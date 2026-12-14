@@ -260,3 +260,31 @@ Next: (1) receipt reply `ttp note --reply 48d5642ba8048e7b`; (2) `ttp push --det
 - Buckets from the saved parity tensors (tt-project/t1886/accept1886.py, root commit ef872a68ff22; rule in its header, 5 % per bucket, A bit-equal to B): pass, 0 of 68. Rows: /home/smarton/fasth3/data/t1886/par/accept.txt, accept.json.
 - Notes: receipt to ltx-rt-mac d9c24235c22df42c (reply to 598c0015b02746e2), landing tell 9b7ac54d9991c832 (reply to e507442db34a726d), `ROWS voice encode acceptance:` posted.
 - Left (follow-up in the hand-off): the F=8 shard-edge lengths (multiples of 76 hops) and B under 64 hops with the split on: two broker jobs, par0 then par.
+
+## Task 1892, run 7390: the shard-edge lengths (plan, 06:50 PST 12-14)
+
+State at the 3rd compaction: nothing changed yet, no job sent, nothing detached, no note sent.
+
+Findings (reads only):
+- origin/ltx-rt = 0ef5cfaa8ead. Box yyz2-d30u08: READY, no HOLD, no NOT-USABLE, broker idle at 06:48 PST (last job 200).
+  `tree-0ef5cfaa8ead` is NOT staged yet (recipe: the lines "tree of the landed commit" above; hard-link copy of
+  tree-759b1ee379de, the files that differ replaced by rsync without --inplace, COMMIT, `$Q/tree-0ef5cfaa8ead.changed.sha256`).
+- B under 64 hops with the split on: the halo op (`neighbor_pad`, validate: padding <= rows on a chip in that dim) refuses
+  a halo wider than a chip's rows on the host, a Python exception, no program sent. Rows a chip at the input of block k
+  for H hops a chip: 800H, 400H, 100H, 25H, 5H (rates 2,4,4,5,5); the dilation-9 k=7 conv needs 27 rows, so 5H >= 27,
+  H >= 6: own-length shapes of 48 hops and up are supported, 8..40 hops are refused. The F=8 job tries 56, 48, 40 and 1 hop last.
+- Time: par0 job 195 took 201 s with 3 new B shapes: about 56 s fixed + 46-52 s a new B shape. F=1: every hop count is its
+  own shape, so the 10 edges run as two jobs of 5 new shapes; F=8: shapes round up to 80 / 152 / 160 / 536 (4 new) + small B's.
+- accept1886.py hardcodes sides par0/par and fits the affine map on case randn483200: every job's list holds 483200 and
+  the script gets its sides as arguments.
+
+Plan (kit under the root's tt-project/t1886, tp-commit):
+1. drive1886par.py: lengths from env `T1886_LENGTHS` (unset = the old list), par.pt saved after the A loop and after each B,
+   a deadline guard from `T1809_DEADLINE`, B's under 64 hops with the split on behind `T1886_SMALL_B=1`, run last, then one
+   more A of 483200 to show the encoder still works.
+2. flash1886.sh: sides edge0a, edge0b (split off) and edge (the preset's split) on tree-0ef5cfaa8ead, cell ref.
+   Lengths (samples): edge0a 60000,60800,60801,61600,120800,121600,483200; edge0b 122400,424800,425600,426400,482400,483200;
+   edge = all of them + 44800,38400,32000,800 for the small B's.
+3. chain1892.sh (copy of chain1886.sh, send.sh with task 1892), `ttp detach ... --idle-ok "waits on the yyz2-d30u08 broker"`.
+4. After: copy par.jsonl / par.pt per side to /home/smarton/fasth3/data/t1886/edge/<side>/, accept1886.py (sides as
+   arguments, the same rule), rows to ltx-rt-mac (`ttp note --reply 598c0015b02746e2`), `ttp note "ROWS voice encode acceptance: ..."`.
