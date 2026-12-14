@@ -360,12 +360,14 @@ void sub_exp_block_bcast_cols(
     // inout_cb assumed ready (max_cb was already computed from it)
     CircularBuffer(max_cb).wait_front((q_subblock + 1) * tiles_per_row);
 
+#ifdef T1874_PV_ONES_CB
     // t1874 PV hook: inout_cb already holds the weights. No subtract of the max, no exp, no row sums.
     // The init above is kept (same unpack/math state for the matmul reinit that follows); the packer is
     // left as the full body leaves it on exit (L1 accumulation off).
     PACK((llk_pack_reconfig_l1_acc(0)));
     return;
 
+#endif /* T1874_PV_ONES_CB */
     tile_regs_acquire();
     {
         MaybeDeviceZoneScopedN(profiling_enabled, "SUB");
@@ -1160,7 +1162,11 @@ static void sdpa_inner_loop_step(
             // Lightweight stamp: causal and/or padding masks. Active for ring, causal non-ring, or
             // non-causal padded with a partial-tile mask (single-chip streaming partial-K case).
             // should_apply_lightweight_mask hoisted above the kt loop.
+#ifndef T1874_PV_ONES_CB
+            if (should_apply_lightweight_mask) {
+#else /* T1874_PV_ONES_CB */
             if (false && should_apply_lightweight_mask) {  // t1874 PV hook: no mask stamp on the weights
+#endif /* T1874_PV_ONES_CB */
                 begin_mask_l1_accumulate<false>(cb_qkt_im, cb_mask_in);
                 apply_lightweight_mask_streaming<
                     KT_stride,
