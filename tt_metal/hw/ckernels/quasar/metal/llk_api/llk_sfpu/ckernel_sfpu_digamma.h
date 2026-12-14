@@ -25,8 +25,8 @@ namespace ckernel::sfpu {
 #ifdef INP_FLOAT32
 constexpr uint32_t DIGAMMA_NUM_DEGREE = 10;
 constexpr uint32_t DIGAMMA_DEN_DEGREE = 9;
-// Layout: num coeffs a0..a10 (ascending degree), then den coeffs b0..b9. a0, a1, b0, b1 also sit in
-// vConstFloatPrgm0-3 (digamma_init), so a pass loads none of them.
+// Layout: num coeffs a0..a10 (ascending degree), then den coeffs b0..b9. a0, a1, b0 also sit in
+// vConstFloatPrgm0-2 (digamma_init), so a pass loads none of them.
 constexpr std::array<float, 21> DIGAMMA_LUT = {
     {-4.2596286535e-01f, -1.2459139824e+00f, -7.0374596119e-01f, 3.5418295860e-01f, 3.9686101675e-01f,
      1.0760356486e-01f,  1.1159370653e-02f,  4.5299832709e-04f,  6.4513715188e-06f, 2.3348954770e-08f,
@@ -36,7 +36,7 @@ constexpr std::array<float, 21> DIGAMMA_LUT = {
 constexpr float DIGAMMA_ASYMPTOTIC_LO = 5.1005000000e+01f;
 
 // ln(a) for finite a > 1: calculate_log_body's fp32 polynomial without its special cases, its program constants as
-// literals (vConstFloatPrgm0-3 hold rational coefficients here).
+// literals (vConstFloatPrgm0-2 hold rational coefficients here).
 sfpi_inline sfpi::vFloat digamma_log_fp32(sfpi::vFloat a) {
     sfpi::vFloat three_quarters = 0.75f;
     sfpi::vInt e = sfpi::as<sfpi::vInt>(a) - sfpi::as<sfpi::vInt>(three_quarters);
@@ -60,7 +60,7 @@ sfpi_inline sfpi::vFloat digamma_log_fp32(sfpi::vFloat a) {
 
 #else
 
-// n6/d5 on [0.01, 102]: P = a0 + ... + a6 x^6, Q = 1 + ... + b5 x^5. a1, a2, b1, b2 sit in vConstFloatPrgm0-3, a0, a3,
+// n6/d5 on [0.01, 102]: P = a0 + ... + a6 x^6, Q = 1 + ... + b5 x^5. a1, a2, b1 sit in vConstFloatPrgm0-2, a0, a3,
 // b3 in registers. {32-bit, 16-bit Dest}: the 16-bit entries are fp16-exact, a0 keeping P's root at 1.4616321.
 constexpr float DIGAMMA_A1 = -6.0287050000e+05f;
 constexpr float DIGAMMA_A2 = 2.1532992188e+05f;
@@ -91,7 +91,7 @@ inline void calculate_digamma() {
             numer = numer * x + DIGAMMA_LUT[i];
             denom = denom * x + DIGAMMA_LUT[DIGAMMA_NUM_DEGREE + 1 + i];
         }
-        denom = denom * x + sfpi::vConstFloatPrgm3;
+        denom = denom * x + DIGAMMA_LUT[DIGAMMA_NUM_DEGREE + 2];
         numer = numer * x + sfpi::vConstFloatPrgm1;
         denom = denom * x + sfpi::vConstFloatPrgm2;
         numer = numer * x + sfpi::vConstFloatPrgm0;
@@ -135,7 +135,7 @@ inline void calculate_digamma() {
         numer = numer * x + DIGAMMA_A4[W];
         denom = denom * x + b3;
         numer = numer * x + a3;
-        denom = denom * x + sfpi::vConstFloatPrgm3;
+        denom = denom * x + DIGAMMA_B2;
         numer = numer * x + sfpi::vConstFloatPrgm1;
         denom = denom * x + sfpi::vConstFloatPrgm2;
         numer = numer * x + sfpi::vConstFloatPrgm0;
@@ -181,12 +181,10 @@ void digamma_init() {
     sfpi::vConstFloatPrgm0 = DIGAMMA_LUT[0];
     sfpi::vConstFloatPrgm1 = DIGAMMA_LUT[1];
     sfpi::vConstFloatPrgm2 = DIGAMMA_LUT[DIGAMMA_NUM_DEGREE + 1];
-    sfpi::vConstFloatPrgm3 = DIGAMMA_LUT[DIGAMMA_NUM_DEGREE + 2];
 #else
     sfpi::vConstFloatPrgm0 = DIGAMMA_A1;
     sfpi::vConstFloatPrgm1 = DIGAMMA_A2;
     sfpi::vConstFloatPrgm2 = DIGAMMA_B1;
-    sfpi::vConstFloatPrgm3 = DIGAMMA_B2;
 #endif
 }
 
