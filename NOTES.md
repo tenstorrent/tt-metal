@@ -121,3 +121,21 @@ Next step, exactly:
 - Next run: read `tt-project/t1856/drafts.md` (note texts, landing steps), then `tail -5` of the sender log and
   `read.txt`. Stop rule first. A failed job: last 20 log lines + first error line from `out/ab/log/<tag>/`.
 - `tmp/land` (detached worktree of the land commit) still exists: remove it before the switch to the land branch.
+
+## 00:30 PST 12-14 (run 7272): job 066 read, decision to push
+
+- Job 066 (yyz2-d30u08, 00:05-00:13 PST 12-14, 32 chips 1350 MHz, load 60-74) stopped at the driver's 500 s budget
+  (code 7, broker saw 0, no reset) after 28 of 36 clips: block t:Y never ran, so the tip arm has 2 clips a kind.
+- Rows (`/home/smarton/fasth3/data/t1856/out/ab/read.txt`): table calls a changed clip tip 0.132 s (n 6, median 0.111)
+  -> head 0.070 s (n 10, median 0.066); full-pass call (between forwards) 0.075 -> 0.044 s, ranges do not overlap;
+  small-pass call (before the first forward) 0.057 -> 0.027 s (median 0.036 -> 0.024). Steady 0 in both.
+- Between forwards as a whole: changed tip 0.809 / head 0.882; steady tip 0.708 / head 0.732. Same code on steady
+  clips, so this is drift of other host steps between blocks (StateTensor.update 0.33-0.38 s, _pad_host_rows
+  0.04-0.06 s, upscale 0.35-0.56 s are higher in the head blocks on steady clips too). The row cannot resolve 0.03 s.
+- 9 of 9 clip pairs byte-equal (frames, sound, latent sha256). No compile in a measured clip, no trace capture.
+- Stop rule: saving by the timer on the changed call 0.062 s mean, 0.045 s median (>= 0.03 s): push. No second job
+  (spec: ONE job; yyz2-d30u08 carries Quad's 12 h run; more clips at this load would not resolve the whole-gap row).
+- Note to ltx-rt-mac before the push: id 8ac1bcd0f53e2395 (00:27 PST, route ltx-rt-mac@Steve-Martons-Mac).
+- Next: `ttp push --detach` from the land branch (bd5ff4ccf50e on tip dc803793a692); after it lands: `ttp note
+  "landed: ..."`, serve line 1 (only if the pushed sha is bd5ff4ccf50e), note to sulphur (drafts.md 2, with the
+  table-call rows), `bin/fasth3-gap-row`, box hours, clean-up of my folders on yyz2-d30u08, result.json.
