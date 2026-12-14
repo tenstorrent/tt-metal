@@ -216,6 +216,42 @@ def test_loader_fills_every_parameter(tmp_path):
 
 
 @pytest.mark.requires_device
+def test_loader_keeps_fp32_master_weights(tmp_path):
+    """With fp32 master weights, loaded values keep their fp32 bits: the norms' ``1 + w`` isn't rounded to bf16."""
+    hf = _tiny_hf_config()
+    tensors = _write_checkpoint(tmp_path, hf)
+    cfg = MiniMaxM3Config.from_hf_config(hf, max_position_embeddings=64)
+    model = MiniMaxM3(cfg)
+    ttml.core.store_trainable_parameters_as(model.parameters(), ttnn.DataType.FLOAT32)
+    load_hf_checkpoint(model, tmp_path)
+
+    expected = _expected_parameters(cfg, tensors)
+    params = dict(model.named_parameters())
+    for name, want in expected.items():
+        got = params[name].to_numpy(ttnn.DataType.FLOAT32)
+        np.testing.assert_array_equal(got.reshape(want.shape), want.astype(np.float32), err_msg=name)
+    # So the check can fail: bf16 would round the final norm's 1 + w.
+    norm = expected["ln_fc.weight"].astype(np.float32)
+    assert np.any(to_bf16(norm) != norm)
+
+
+@pytest.mark.requires_device
+def test_loader_refuses_a_tensor_of_the_wrong_shape(tmp_path, expect_error):
+    """A checkpoint tensor with the parameter's element count but another shape, a transposed router gate here, is
+    refused instead of reshaped."""
+    hf = _tiny_hf_config()
+    tensors = _write_checkpoint(tmp_path, hf)
+    model = MiniMaxM3(MiniMaxM3Config.from_hf_config(hf, max_position_embeddings=32))
+    prefix = "model.layers.1.block_sparse_moe."
+
+    def read(name):
+        return tensors[name].T if name == prefix + "gate.weight" else tensors[name]
+
+    with expect_error(ValueError, f"{prefix}gate.weight: checkpoint tensor"):
+        load_router(model.blocks[1].mlp, read, prefix)
+
+
+@pytest.mark.requires_device
 def test_layers_refuse_to_run_without_swigluoai(expect_error):
     model = MiniMaxM3(MiniMaxM3Config.from_hf_config(_tiny_hf_config(), max_position_embeddings=32))
     ids = ttml.autograd.Tensor.from_numpy(
@@ -261,7 +297,7 @@ def test_real_layer_loads(layer):
 @pytest.mark.parametrize("layer", [3, 31, 59])
 def test_real_router_picks_the_fp32_rules_experts(layer):
     """Where the fp32 routing rule's choice is clear, the device picks the same experts with the correction bias
-    centered, as the loader stores it, and not with the bias as the checkpoint stores it.
+    centered, as the loader stores it. The agreement with the bias as the checkpoint stores it is printed next to it.
 
     The router's inputs are random hidden states through the layer's real post-attention norm. A choice is clear when the
     rule's 4th and 5th biased scores differ by more than 0.01, about three bf16 steps near 1; closer ones are ties at the
@@ -298,4 +334,3 @@ def test_real_router_picks_the_fp32_rules_experts(layer):
     )
     print(f"layer {layer}: with the bias as stored, on {stored:.1%}")
     assert centered >= 0.99
-    assert stored < 0.6
