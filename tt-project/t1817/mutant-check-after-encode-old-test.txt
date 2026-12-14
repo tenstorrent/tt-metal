@@ -1,0 +1,3 @@
+=========================== short test summary info ============================
+PASSED models/tt_dit/tests/models/minimax_h3/test_lowres_steps_minimax_h3.py::test_a_request_with_a_bad_refine_sound_key_is_refused_before_any_device_work
+====================== 1 passed, 180 deselected in 0.45s =======================

@@ -1,0 +1,40 @@
+category             seconds   %wall   count   notes
+untracked                0.0  100.0%
+--------------------------------------------------------------------------
+TOTAL (tracked)          0.0    0.0%
+TOTAL (wall)             0.0  100.0%
+
+ANOMALIES: none
+==========================================================================
+
+
+=================================== FAILURES ===================================
+_ test_the_refine_pass_of_a_split_request_with_no_reference_soundtrack_keeps_the_first_passs_sound _
+
+monkeypatch = <_pytest.monkeypatch.MonkeyPatch object at 0x7c812f1ef040>
+
+    def test_the_refine_pass_of_a_split_request_with_no_reference_soundtrack_keeps_the_first_passs_sound(monkeypatch):
+        """A plain split job is handed `own_sound` like a voice job (the caller asks by the keys alone). With no
+        reference rows to hold the sound in place its refine pass's own sound is not the one the request decodes."""
+        audio, sound, _start = _refine_a_soundtrack_request(monkeypatch, 0, own_sound=True)
+
+>       assert sound is audio
+E       assert tensor([[3.6427, 2.7215, 1.6499],\n        [1.6560, 1.6548, 1.6432],\n        [2.3617, 1.4081, 1.8626],\n        [1.9107, 2.4412, 2.0076],\n        [1.7684, 1.4620, 2.7954],\n        [2.3149, 1.5953, 1.3056],\n        [1.9173, 1.6855, 2.2614],\n        [1.8445, 0.9807, 1.7595],\n        [1.6915, 2.4520, 1.6436],\n        [1.8879, 2.9171, 2.5612]]) is tensor([[0., 0., 0.],\n        [0., 0., 0.],\n        [0., 0., 0.],\n        [0., 0., 0.],\n        [0., 0., 0.],\n        [0., 0., 0.],\n        [0., 0., 0.],\n        [0., 0., 0.],\n        [0., 0., 0.],\n        [0., 0., 0.]])
+
+models/tt_dit/tests/models/minimax_h3/test_lowres_steps_minimax_h3.py:1111: AssertionError
+==================================== PASSES ====================================
+- generated xml file: /home/smarton/fasth3/tt-metal/tt-project/worktrees/t1817/generated/test_reports/most_recent_tests.xml -
+============================= slowest 25 durations =============================
+0.22s setup    models/tt_dit/tests/models/minimax_h3/test_lowres_steps_minimax_h3.py::test_the_refine_pass_of_a_file_with_pdd_heads_steps_through_its_own_nodes
+0.21s setup    models/tt_dit/tests/models/minimax_h3/test_lowres_steps_minimax_h3.py::test_the_refine_pass_of_a_soundtrack_request_with_no_lowres_stage_keeps_the_first_passs_sound
+0.20s setup    models/tt_dit/tests/models/minimax_h3/test_lowres_steps_minimax_h3.py::test_the_refine_pass_of_a_request_with_a_reference_soundtrack_returns_its_own_sound
+0.20s setup    models/tt_dit/tests/models/minimax_h3/test_lowres_steps_minimax_h3.py::test_the_refine_pass_of_a_split_request_with_no_reference_soundtrack_keeps_the_first_passs_sound
+0.01s call     models/tt_dit/tests/models/minimax_h3/test_lowres_steps_minimax_h3.py::test_the_refine_pass_of_a_split_request_with_no_reference_soundtrack_keeps_the_first_passs_sound
+
+(7 durations < 0.005s hidden.  Use -vv to show these durations.)
+=========================== short test summary info ============================
+PASSED models/tt_dit/tests/models/minimax_h3/test_lowres_steps_minimax_h3.py::test_the_refine_pass_of_a_file_with_pdd_heads_steps_through_its_own_nodes
+PASSED models/tt_dit/tests/models/minimax_h3/test_lowres_steps_minimax_h3.py::test_the_refine_pass_of_a_request_with_a_reference_soundtrack_returns_its_own_sound
+PASSED models/tt_dit/tests/models/minimax_h3/test_lowres_steps_minimax_h3.py::test_the_refine_pass_of_a_soundtrack_request_with_no_lowres_stage_keeps_the_first_passs_sound
+FAILED models/tt_dit/tests/models/minimax_h3/test_lowres_steps_minimax_h3.py::test_the_refine_pass_of_a_split_request_with_no_reference_soundtrack_keeps_the_first_passs_sound
+================= 1 failed, 3 passed, 178 deselected in 2.39s ==================

@@ -1,0 +1,30 @@
+
+monkeypatch = <_pytest.monkeypatch.MonkeyPatch object at 0x75fab7fa72b0>
+expect_error = <function expect_error.<locals>.expect_error_ at 0x75fafe201bd0>
+
+    def test_a_request_with_a_bad_refine_sound_key_is_refused_before_any_device_work(monkeypatch, expect_error):
+        prompts = _prompt_encodes(monkeypatch)  # the prompt encode is a reference request's first device call
+        with expect_error(ValueError, "MINIMAX_H3_REFINE_SOUND is 'on' or 'off', got '0'"):
+            _voice_request(monkeypatch, {REFINE_SOUND_ENV: "0"}, ("first",))
+>       assert prompts == []
+E       AssertionError: assert [('ref2va', [])] == []
+E
+E         Left contains one more item: ('ref2va', [])
+E
+E         Full diff:
+E         - []
+E         + [
+E         +     (...
+E
+E         ...Full output truncated (4 lines hidden), use '-vv' to show
+
+models/tt_dit/tests/models/minimax_h3/test_lowres_steps_minimax_h3.py:767: AssertionError
+- generated xml file: /home/smarton/fasth3/tt-metal/tt-project/worktrees/t1817/generated/test_reports/most_recent_tests.xml -
+============================= slowest 25 durations =============================
+0.18s setup    models/tt_dit/tests/models/minimax_h3/test_lowres_steps_minimax_h3.py::test_a_request_with_a_bad_refine_sound_key_is_refused_before_any_device_work
+0.01s call     models/tt_dit/tests/models/minimax_h3/test_lowres_steps_minimax_h3.py::test_a_request_with_a_bad_refine_sound_key_is_refused_before_any_device_work
+
+(1 durations < 0.005s hidden.  Use -vv to show these durations.)
+=========================== short test summary info ============================
+FAILED models/tt_dit/tests/models/minimax_h3/test_lowres_steps_minimax_h3.py::test_a_request_with_a_bad_refine_sound_key_is_refused_before_any_device_work
+====================== 1 failed, 181 deselected in 0.51s =======================
