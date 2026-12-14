@@ -11,6 +11,17 @@
 #include "api/dataflow/dataflow_buffer.h"
 #include "experimental/kernel_args.h"
 
+// Copies the front tile of `dfb_id` into DST[dst_index]. On Quasar the unpacker can write straight to Dest (the
+// program factory selects this per dtype), and it does not synchronize with MATH, which owns the Dest section here.
+// So MATH lends the section to the unpacker for the copy: tile_regs_borrow starts the loan, tile_regs_return ends
+// it. Without the loan the unpacker can write into the wrong Dest section. tile_regs_borrow and tile_regs_return
+// compile to nothing on Wormhole and Blackhole, and same on Quasar when the kernel unpacks to SrcA.
+ALWI void copy_tile_with_dest_loan(std::uint32_t dfb_id, std::uint32_t dst_index) {
+    tile_regs_borrow<DstClient::MATH, DstClient::UNPACK>();
+    copy_tile(dfb_id, 0, dst_index);
+    tile_regs_return<DstClient::MATH, DstClient::UNPACK>();
+}
+
 template <typename DFBIn, typename DFBMask, typename DFBOut>
 ALWI void process_masked_tile(DFBIn& dfb_data_in, DFBMask& dfb_mask, DFBOut& dfb_data_out, std::uint32_t fill_bits) {
     constexpr std::uint32_t CB_DATA_IN = 0;
@@ -23,10 +34,10 @@ ALWI void process_masked_tile(DFBIn& dfb_data_in, DFBMask& dfb_mask, DFBOut& dfb
     tile_regs_acquire();
 
     copy_init(dfb_data_in.get_id());
-    copy_tile(dfb_data_in.get_id(), 0, CB_DATA_IN);  // data → DST[0]
+    copy_tile_with_dest_loan(dfb_data_in.get_id(), CB_DATA_IN);  // data → DST[0]
 
     copy_init(dfb_mask.get_id());
-    copy_tile(dfb_mask.get_id(), 0, CB_MASK);  // mask → DST[2]
+    copy_tile_with_dest_loan(dfb_mask.get_id(), CB_MASK);  // mask → DST[2]
 
     fill_tile_init();
     FILL_PAD_FILL_FN(CB_DATA_PADDING, FILL_PAD_FILL_ARG);  // fill → DST
@@ -62,13 +73,13 @@ ALWI void process_corner_tile(
     tile_regs_acquire();
 
     copy_init(dfb_data_in.get_id());
-    copy_tile(dfb_data_in.get_id(), 0, CB_DATA_IN);  // data       → DST[0]
+    copy_tile_with_dest_loan(dfb_data_in.get_id(), CB_DATA_IN);  // data       → DST[0]
 
     copy_init(dfb_right_mask.get_id());
-    copy_tile(dfb_right_mask.get_id(), 0, CB_RIGHT_MASK);  // right_mask → DST[2]
+    copy_tile_with_dest_loan(dfb_right_mask.get_id(), CB_RIGHT_MASK);  // right_mask → DST[2]
 
     copy_init(dfb_bot_mask.get_id());
-    copy_tile(dfb_bot_mask.get_id(), 0, CB_BOTTOM_MASK);  // bot_mask   → DST[3]
+    copy_tile_with_dest_loan(dfb_bot_mask.get_id(), CB_BOTTOM_MASK);  // bot_mask   → DST[3]
 
     fill_tile_init();
     FILL_PAD_FILL_FN(CB_DATA_PADDING, FILL_PAD_FILL_ARG);  // fill → DST[1]
@@ -152,10 +163,19 @@ void kernel_main() {
 #endif
 
     // Clean-up
+    // Quasar needs an unpacker operation on a DFB between the wait_front and the pop_front of that DFB. A core
+    // with right-phase tiles only never unpacks the bottom mask, and a core with bottom-phase tiles only never
+    // unpacks the right mask, so on Quasar each mask gets a no-op unpack before the mask is popped.
 #ifdef HAS_RIGHT_PAD
+#ifdef ARCH_QUASAR
+    dummy_unpack(dfb::right_mask);
+#endif
     dfb_right_mask.pop_front(1);
 #endif
 #ifdef HAS_BOTTOM_PAD
+#ifdef ARCH_QUASAR
+    dummy_unpack(dfb::bot_mask);
+#endif
     dfb_bot_mask.pop_front(1);
 #endif
 }

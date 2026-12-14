@@ -9,17 +9,16 @@ Return a fresh dictionary for every ``pytest.param`` so cases cannot share mutab
 import re
 from pathlib import Path
 
-import pytest
-
 import ttnn
-from models.demos.common.prefill.runners.runner_utils import stage_sp_axis
 from models.demos.deepseek_v3_d_p.reference.glm_5_3_config import GLM53Config
+from models.demos.deepseek_v3_d_p.reference.glm_5_4_config import GLM54Config
 from models.demos.deepseek_v3_d_p.reference.kimi_k3_1_config import KimiK31Config
 from models.demos.deepseek_v3_d_p.tt.moe.init_helpers import (
     create_fabric_router_config,
     get_max_payload_size,
     moe_fabric_payload_size,
 )
+from models.demos.deepseek_v3_d_p.tt.moe_impl import moe_block_fabric_payload_size
 
 
 def moe_fabric_payload(model_config):
@@ -29,13 +28,15 @@ def moe_fabric_payload(model_config):
 
 
 # Each model opens the fabric at its production packet size; other variants at the arch maximum.
-MODEL_PAYLOAD_CONFIGS = {"kimi_k3_1": KimiK31Config, "glm_5_3": GLM53Config}
+MODEL_PAYLOAD_CONFIGS = {"kimi_k3_1": KimiK31Config, "glm_5_3": GLM53Config, "glm_5_4": GLM54Config}
 
 
 def model_fabric_payload(variant_name):
-    """The production fabric packet size for `variant_name`, or None (the arch maximum) for a variant without one."""
+    """The production fabric packet size for `variant_name` - the runner's: TtMoe's payload, through
+    moe_impl.moe_block_fabric_payload_size for a model whose MoE is the MoE block - or None (the arch maximum) for a
+    variant without one."""
     config = MODEL_PAYLOAD_CONFIGS.get(variant_name)
-    return moe_fabric_payload(config) if config else None
+    return moe_block_fabric_payload_size(config, moe_fabric_payload(config)) if config else None
 
 
 def fabric2d_device_params(*, fabric_payload_size=None, **overrides) -> dict:
@@ -164,13 +165,7 @@ def assert_torus_xy_descriptor(path: str) -> None:
     ), f"{descriptor_path}: TorusXY requires every device topology to be 8x4 Ring/Ring; found {topologies}"
 
 
-# The 8x4 stage runs SP on axis 0 only: SP on its axis 1 (SP=4, TP=8) has no chunk, slot count or weight cache yet,
-# so an 8x4 row carries this mark and skips when the SP-axis knob ($PREFILL_SP_AXIS) asks for axis 1.
-SKIP_8X4_SP_AXIS_1 = pytest.mark.skipif(
-    stage_sp_axis((8, 4)) != 0, reason="SP on axis 1 of the 8x4 stage is not supported yet"
-)
-
-# One tray half as a 4x4 prefill stage: SP on the axis-1 ring, TP on the axis-0 line.
+# One tray half as a 4x4 prefill stage: SP on the axis-0 line, TP on the axis-1 ring.
 STAGE_4X4_TOPOLOGY = ("4", "4", "LINE", "RING")
 # The single-Galaxy [RING, RING] carve (ASICs 3, 4, 7, 8 of trays 1-4): rings on both axes.
 STAGE_4X4_RING_RING_TOPOLOGY = ("4", "4", "RING", "RING")

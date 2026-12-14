@@ -67,6 +67,7 @@ struct RingIndexerScoreDsaMeshWorkloadFactory {
         uint32_t cache_batch;
         uint32_t num_layers;
         uint32_t layer_index;
+        uint32_t block_max_from_tiles;
         uint32_t backward_semaphore;
         uint32_t forward_semaphore;
 

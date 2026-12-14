@@ -44,6 +44,7 @@ from ..data_transfer_blocks.data_transfer_blocks import (
     as_dest_acc,
 )
 from ..data_transfer_blocks.l1_codec import datums_per_tile, tile_bytes_for
+from ..data_transfer_blocks.storage import flush_output_subnormals
 from .chain import Chain, In, Reg, Registers, Slot, StageRecord, Step
 
 if TYPE_CHECKING:
@@ -651,7 +652,9 @@ class Golden:
                 f"operands this operation takes."
             )
         l1_out = self.last_chain.run(regs, result=Reg.OUT, trace=trace)
-        return self.blocks.unpack_from_l1(l1_out, out_format, **geometry)
+        return flush_output_subnormals(
+            self.blocks.unpack_from_l1(l1_out, out_format, **geometry), out_format
+        )
 
     def _run_blocked(
         self,
@@ -717,7 +720,10 @@ class Golden:
             packed_blocks.extend(
                 chain.run(regs, result=Reg.OUT, trace=trace, block=block)
             )
-        return self.blocks.unpack_from_l1(packed_blocks, cfg.out_format, **cfg.geometry)
+        return flush_output_subnormals(
+            self.blocks.unpack_from_l1(packed_blocks, cfg.out_format, **cfg.geometry),
+            cfg.out_format,
+        )
 
     def run_l1(
         self,
