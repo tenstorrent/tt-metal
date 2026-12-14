@@ -257,6 +257,19 @@ def test_checkpoint_revision_requires_current_metadata_for_every_shard(tmp_path)
     assert ML4Checkpoint(tmp_path).identity != complete
 
 
+def test_preparation_requires_the_mesh_replicas_even_when_startup_can_gather(tmp_path):
+    layer = 17  # shared indexer
+    mesh = types.SimpleNamespace(shape=MESH_SHAPE, arch=lambda: ttnn.Arch.BLACKHOLE)
+    cache = _cache(tmp_path, _build_files(layer))
+    assert weights.layer_cache_complete(cache, layer, mesh, CONFIG)
+    for name in ("wkv_b1", "wkv_b2"):
+        replica = cache / f"layer_{layer}.mla_repl.{name}{BF8_TILE}.tensorbin"
+        replica.unlink()
+        assert _start_up_check(cache, layer)
+        assert not weights.layer_cache_complete(cache, layer, mesh, CONFIG)
+        replica.touch()
+
+
 def test_partial_cache_cannot_change_checkpoint(tmp_path, indexer_cache, monkeypatch, expect_error):
     """A complete layer and embedding in a partial cache cannot satisfy or seed a build for another source."""
     mesh = types.SimpleNamespace(shape=MESH_SHAPE, arch=lambda: ttnn.Arch.BLACKHOLE)
