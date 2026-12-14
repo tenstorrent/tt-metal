@@ -278,6 +278,23 @@ jobs:
           git -C vllm-source fetch --depth 1 origin "refs/tags/v${VLLM_VERSION}"
           git -C vllm-source checkout --detach FETCH_HEAD
 
+      - name: Prepare the local Qwen cache and FP64 audit
+        if: ${{ matrix.test-group.sampling-probe }}
+        run: |
+          echo "Metal $(git rev-parse HEAD), plugin $(git -C "$PLUGIN_DIR" rev-parse HEAD)"
+          python3 - <<'PY'
+          from pathlib import Path
+          base = Path("/mnt/MLPerf/huggingface/tt_cache/Qwen/Qwen3-32B")
+          dest = Path("/tmp/pathb-qwen-cache")
+          dest.mkdir(exist_ok=True)
+          for item in base.rglob("*"):
+              if item.is_file() and not item.name.startswith(("empty_kcache", "empty_vcache")):
+                  link = dest / item.relative_to(base)
+                  link.parent.mkdir(parents=True, exist_ok=True)
+                  link.symlink_to(item)
+          PY
+          python3 audit_install.py
+
       - name: 🚀 Run server
         timeout-minutes: 1
         run: |
@@ -507,6 +524,14 @@ jobs:
           echo "❌ Server did not become ready in time (${timeout_seconds}s)."
           echo "Check out the server log in a step below."
           exit 1
+
+      - name: Compare every Qwen decode against FP64, all four replicas and HTTP
+        if: ${{ matrix.test-group.sampling-probe }}
+        timeout-minutes: 20
+        run: |
+          set -o pipefail
+          python3 audit_client.py "${{ matrix.test-group.model }}" | tee output/qwen-fp64.log
+          grep -q '^PASS QWEN_FP64' output/qwen-fp64.log
 
       - name: 📐 Run benchmark
         timeout-minutes: ${{ matrix.test-group.benchmark-timeout }}
