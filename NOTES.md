@@ -13,7 +13,7 @@ Serving logs (yyz2-d35u02, read only, log times UTC): /var/log/tt-device-broker/
   In 046 job 191: prompt reused 04:37:22.4, no reload line, throw 04:40:23 → same stage (reference not kept → device encode).
 - 046 job 187 (first job, same shape) ran CLEAN: worker 046 spawned with kernels cold (misses=32), load-time warm ran; reference
   encode 103.68 s (reload 31.75 s + compiles). 047 spawned with kernels warm: `PERF|load|h3_warm skipped=kernel_cache_complete`,
-  i.e. NO warmup(); only h3_audio_built (9 lengths, build only), h3_image_encoders_built, h3_decode_warm (canvases=6), then 9 audio
+  i.e. NO warmup(); only h3_audio_built (9 lengths; corrected 08:00 PST: an eager untraced decode at each length with the CCL pairs kept, 67.7 s, not build only), h3_image_encoders_built, h3_decode_warm (canvases=6), then 9 audio
   decode traces captured (`audio_trace_kept length=178..603`), then job 192 → hang.
 - Serving keys: LTX_TRACED=1 H3_TASK=ref2va H3_STEPS=5 MINIMAX_H3_DYNAMIC_LENGTH=0 MINIMAX_H3_LOWRES_STEPS=0 H3_SOL_ATTN=0
   MINIMAX_H3_VIDEO_SHIFT=12.0 MINIMAX_H3_AUDIO_SHIFT=3.0 MINIMAX_H3_LORA_STRENGTH=1.0 TT_DIT_WARM_BUILD_ONLY=1
@@ -322,3 +322,30 @@ Next:
   arm (inside `T1891_KEYS`) as the test of the candidate cause. Hanging jobs used: 0 of 5. Real fix design: a `CCLManager` of
   its own for the reference voice encoder, built at init beside pipeline_minimax_h3.py:1268, or the semaphore reset before
   the encode (:3223); then the split returns to the 4x8 preset once serving's sequence runs clean repeatedly.
+
+## State at 08:15 PST 12-14 (run 7408): THE HANG REPRODUCES on yyz2-d30u08 with serving's device params
+
+- Job g3 (broker job 220, 412 s, rc 0): tree params, serving's keys, 9 audio traces, split on: 14/14 whole clips + 37/37
+  tries clean.
+- Job g4 (broker job 224, sent 07:57:38 PST, rc 6 after 441 s): the same legs with `T1891_MESH=serving` (driver commit
+  20e9dbbe3502): the serving worker's device params = plain `ring_params` (fabric default packet payload 4352 B; the
+  tree's test row asks for 8192 B), `l1_small_size` 32768 (row: 65536), trace region 640 MiB. Split on by key.
+  Clips 0-2 passed (86.4 s cold, 13.4 s, 12.9 s); whole clip 3 (voice female0, a new voice, seed 42) HUNG: dispatch
+  timeout after 120 s at 08:04:58 PST, `Timeout detected (metal_context.cpp:822)`, `Serializing Inspector RPC data`,
+  TT_THROW system_memory_manager.cpp:670. Python stack at 45 s and 90 s of the clip and at the throw: the same as serving's
+  hangs: `_call_ref2va` 3231 -> `encode_references` references.py:339 -> the voice encoder's forward
+  encoder_minimax_h3_audio.py:533 `read(self.mean_proj(projected))` -> `ttnn.to_torch` -> `from_device`.
+  Files on the box: `/mnt/raid/smarton/fasth3-d30u08/t1891/out/g4/` (rows.jsonl 16 rows, error-on.txt, stacks-on.txt,
+  run-on1-1214-075744.log); Inspector folder `/mnt/raid/smarton/fasth3-d30u08/t1891/cwd/generated/inspector`.
+  The broker recovered the box by itself (its jobs 228 fabric-check rc 0, 229 "device RECOVERED, hold ended"); task
+  1893's job 225 ran right after. Hanging jobs used: 1 of 5.
+- So the difference between my earlier clean jobs (about 550 split-on encodes) and serving's worker is the device params,
+  not the box. Which of the three (packet payload, l1_small, trace region) is not yet split.
+- Corrections to earlier notes: 047's `h3_audio_built` is an eager decode with the CCL pairs kept (line 16, fixed); my
+  warm (`_warming_audio_trace=True`) keeps the pairs too (the transient is a nullcontext then).
+- ttexalens: not in the box venv; blx04's python_env has tt_exalens 0.3.30; the tree's tools/triage/requirements.txt
+  pins tt-exalens==0.4.1. `TT_METAL_DISPATCH_TIMEOUT_COMMAND_TO_EXECUTE` (rtoptions.cpp:1459) runs a command at the
+  dispatch timeout, before the throw: the route to name program, chip and core inside the hanging broker job.
+- NEXT: (1) job g5 = g4 again with tt-triage's read-only scripts run at the timeout (names program, chip, core);
+  (2) job g6 = serving's params but the 8192 B packet payload (clean = the payload is the cause);
+  (3) ROWS / TIME notes, obligation o932 progress, result.json (no_push: c1386094baad landed by my own push).
