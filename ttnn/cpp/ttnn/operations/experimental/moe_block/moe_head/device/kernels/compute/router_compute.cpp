@@ -63,6 +63,25 @@ namespace ckernel::sfpu {
 // (an SFPLOAD / SFPSTORE address offset is in DEST rows: a 32 x 32 tile is 64 rows of 16 lanes - the id tile two tiles
 // on is 128 rows on, as ttnn.topk's index tile in ckernel_sfpu_topk.h)
 constexpr uint32_t kDestRowsPerTile = 64, kIdTileDestOffset = 2 * kDestRowsPerTile;
+
+// Keep each vector in the SFPU until all staged TP partials have been
+// added in arrival order. Only the final FP32 sum goes back to DEST.
+template <uint32_t count>
+inline void sum_router_partials() {
+    constexpr uint32_t vectors_per_tile = kDestRowsPerTile / SFP_DESTREG_STRIDE;
+    // One 16x16 face per unrolled group of eight 32-lane vectors.
+#pragma GCC unroll 8
+    for (uint32_t vector = 0; vector < vectors_per_tile; ++vector) {
+        sfpi::vFloat sum = sfpi::dst_reg[0];
+        for (uint32_t i = 1; i <= count; ++i) {
+            sfpi::vFloat partial = sfpi::dst_reg[i * vectors_per_tile];
+            sum += partial;
+        }
+        sfpi::dst_reg[0] = sum;
+        sfpi::dst_reg++;
+    }
+}
+
 // a score tile's top-K keys: the fp32 score with its low mantissa bits (id_mask) replaced by the expert id (the uint16
 // id tile two DEST tiles on): ttnn.topk's fused keys at fp32 - 9 bits instead of bf16, raw INT32 words
 template <uint32_t id_mask>
@@ -82,6 +101,21 @@ inline void router_topk_key() {
 }
 }  // namespace ckernel::sfpu
 #endif
+
+// DEST tile 0 holds the running sum. The other three FP32 tiles are
+// available for remote partials until we need the bias and expert IDs.
+template <uint32_t remaining>
+ALWI void add_router_partials(const uint32_t* offsets, uint32_t tile) {
+    constexpr uint32_t count = std::min(remaining, uint32_t{3});
+    copy_init(cb_arrivals);
+    for (uint32_t i = 0; i < count; ++i) {
+        copy_tile(cb_arrivals, offsets[i] + tile, 1 + i);
+    }
+    MATH((_llk_math_eltwise_unary_sfpu_params_(ckernel::sfpu::sum_router_partials<count>, 0, VectorMode::RC_custom)));
+    if constexpr (remaining > count) {
+        add_router_partials<remaining - count>(offsets + count, tile);
+    }
+}
 
 // DEST tile idst's top-K keys (router_topk_key; its id tile at idst + 2). No compute API packs an id into an fp32
 // score's low mantissa bits (ttnn.topk's fused keys are bf16-width), so this hand-written SFPU kernel goes through the
@@ -206,20 +240,7 @@ void process_row_block(const RouterComputeArgs& args) {
                 copy_tile(cb_logits, owner_block * expert_tiles + tile, 0);
                 if constexpr (remote_sources > 0) {
                     reconfig_data_format_srca(cb_logits, cb_arrivals);
-                    // DEST 0 holds the running FP32 sum. Stage up to three sources
-                    // in the remaining FP32 tiles, then reuse them for the bias and key.
-                    constexpr uint32_t operands = 3;
-                    for (uint32_t first = 0; first < remote_sources; first += operands) {
-                        const uint32_t count = std::min(operands, remote_sources - first);
-                        copy_init(cb_arrivals);
-                        for (uint32_t i = 0; i < count; ++i) {
-                            copy_tile(cb_arrivals, offsets[first + i] + tile, 1 + i);
-                        }
-                        add_binary_tile_init();
-                        for (uint32_t i = 0; i < count; ++i) {
-                            add_binary_tile(0, 1 + i, 0);
-                        }
-                    }
+                    add_router_partials<remote_sources>(offsets, tile);
                 }
                 {  // the owner: scores = sigmoid(logits) (ROUTER_SQRTSOFTPLUS: sqrt(softplus), ROUTER_SOFTMAX: exp), biased = scores + bias
                    // (bias^T: per row)
