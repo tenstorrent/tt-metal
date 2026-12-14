@@ -533,7 +533,8 @@ def test_gpt_oss_demo(
     if eval_prompts_file:
         assert not long_context_mode and not is_seqlen_sweep, "GPT_OSS_DEMO_PROMPTS is for plain batched runs"
         with open(eval_prompts_file) as f:
-            eval_prompts = [p["prompt"] for p in json.load(f)]
+            eval_items = json.load(f)
+        eval_prompts = [p["prompt"] for p in eval_items]
         num_eval_batches = -(-len(eval_prompts) // global_batch_size)
         input_prompts = eval_prompts_file  # load_inputs reads the first batch; repeat_batch_prompts slices the rest
         repeat_batches = num_eval_batches
@@ -543,6 +544,12 @@ def test_gpt_oss_demo(
             f"{global_batch_size}, up to {max_generated_tokens} generated tokens"
         )
     eval_results = []
+    # GPT_OSS_DEMO_PREFILL_ONLY=1: score each prompt's next token from the prefill logits (log-probs of the prompt's
+    # "score_token_ids") and skip decode. Needs host sampling (GPT_OSS_HOST_SAMPLING=1) so the prefill returns logits.
+    eval_prefill_only = eval_prompts is not None and os.environ.get("GPT_OSS_DEMO_PREFILL_ONLY") == "1"
+    if os.environ.get("GPT_OSS_DEMO_DECODE_TRACE") is not None:
+        enable_decode_trace = os.environ["GPT_OSS_DEMO_DECODE_TRACE"] == "1"
+        logger.info(f"enable_decode_trace={enable_decode_trace} (GPT_OSS_DEMO_DECODE_TRACE)")
 
     seqlen_sweep_files = None
     if is_seqlen_sweep:  # seqlen-sweep: list of file paths, loaded per step during repeat_batch_prompts construction
@@ -794,7 +801,7 @@ def test_gpt_oss_demo(
                 prompt_lens=decoding_pos,
                 enable_trace=enable_prefill_trace,
                 warmup_prefill=warmup_prefill,
-                sampling_params=device_sampling_params,
+                sampling_params=device_sampling_params if on_device_sampling_supported else None,
             )
             profiler.end(f"compile_prefill", iteration=batch_idx)
             logger.info("Row-parallel prefill compilation done")
@@ -814,7 +821,7 @@ def test_gpt_oss_demo(
                 prompt_lens=decoding_pos,
                 enable_trace=enable_prefill_trace,
                 warmup_prefill=False,
-                sampling_params=device_sampling_params,
+                sampling_params=device_sampling_params if on_device_sampling_supported else None,
             )
             if isinstance(prefill_result, tuple):
                 prefilled_token = prefill_result[0].squeeze(-1)
@@ -822,6 +829,29 @@ def test_gpt_oss_demo(
                 prefilled_token = torch.argmax(prefill_result, dim=-1)
             profiler.end(f"inference_prefill", iteration=batch_idx)
             logger.info("Row-parallel batched prefill finished")
+            if eval_prefill_only:
+                assert not isinstance(prefill_result, tuple), "prefill-only scoring needs GPT_OSS_HOST_SAMPLING=1"
+                logits = prefill_result.float().reshape(global_batch_size, -1)
+                logprobs = torch.log_softmax(logits[:, : tokenizer.vocab_size], dim=-1)
+                for i in range(global_batch_size):
+                    prompt_idx = batch_idx * global_batch_size + i
+                    if prompt_idx >= len(eval_prompts):
+                        continue
+                    ids = eval_items[prompt_idx].get("score_token_ids", [])
+                    eval_results.append(
+                        {
+                            "index": prompt_idx,
+                            "argmax_token": int(logprobs[i].argmax()),
+                            "argmax_text": tokenizer.decode([int(logprobs[i].argmax())]),
+                            "score_logprobs": [float(logprobs[i, t]) for t in ids],
+                            "prefill_len": int(prefill_lens[i]),
+                        }
+                    )
+                if eval_output_json:
+                    with open(eval_output_json, "w") as f:
+                        json.dump(eval_results, f, indent=1)
+                logger.info(f"Prefill-only eval: batch {batch_idx} scored, {len(eval_results)} results so far")
+                continue
 
         else:
             # Standard sequential prefill (batch_size < num_rows)
@@ -989,6 +1019,9 @@ def test_gpt_oss_demo(
 
     # Performance metrics calculation (like tt-transformers)
     profiler.end("run")
+    if eval_prefill_only:
+        logger.info(f"Prefill-only eval done: {len(eval_results)} results in {eval_output_json}")
+        return
 
     # Calculate performance metrics for the first batch only
     compile_prefill_time = profiler.get_duration("compile_prefill")

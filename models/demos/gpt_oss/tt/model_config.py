@@ -273,7 +273,10 @@ class ModelArgs:
         """
         assert not instruct, "GPT-OSS does not support instruct mode"
         chat = []
-        if isinstance(prompt_text, str):
+        if isinstance(prompt_text, str) and prompt_text.startswith("<|start|>"):
+            # already a rendered harmony conversation (e.g. a pre-filled assistant turn): tokenize as is
+            encoded = self.tokenizer.encode(prompt_text, add_special_tokens=False)
+        elif isinstance(prompt_text, str):
             if system_prompt_text:
                 chat.append({"role": "system", "content": system_prompt_text})
             if prompt_text:

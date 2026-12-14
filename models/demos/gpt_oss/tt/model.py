@@ -347,6 +347,9 @@ class Model:
 
         # Initialize on-device sampling (supported when padded per-device vocab fits in 64K)
         self._supports_on_device_sampling = per_device_padded <= 64 * 1024
+        if os.getenv("GPT_OSS_HOST_SAMPLING") == "1":
+            # greedy argmax on the host from the gathered logits (no on-device sampling ops)
+            self._supports_on_device_sampling = False
         self._prefill_sampling_active = False
         # sampling_dp: number of independent sampling groups (one per mesh row for row-sharded users)
         self.sampling_dp = mesh_device.shape[0] if users_row_sharded else 1
