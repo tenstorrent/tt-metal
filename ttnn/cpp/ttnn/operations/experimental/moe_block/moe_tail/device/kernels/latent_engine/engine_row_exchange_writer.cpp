@@ -15,37 +15,14 @@
 // Note: the landing, ring, squares and exchange slots are CBs at one address on every engine core of every chip; their
 //       bases are read before this kernel pushes any of them
 
-#include "ttnn/cpp/ttnn/operations/experimental/moe_block/moe_tail/device/kernels/latent_engine/engine_input.hpp"
-#include "ttnn/cpp/ttnn/operations/experimental/moe_block/moe_tail/device/kernels/latent_engine/short_ports.hpp"
+#include "ttnn/cpp/ttnn/operations/experimental/moe_block/common/kernels/moe_block_args.hpp"
+#include "ttnn/cpp/ttnn/operations/experimental/moe_block/moe_tail/device/kernels/latent_engine/engine_common.hpp"
 #include "api/debug/kernel_profiler.hpp"
-
-namespace short_ports = moe_tail_short_ports;
 
 constexpr uint32_t row_blocks = get_named_compile_time_arg_val(moe_tail_named_args::kRowBlocks);
 
-// The reader reserves column nine's unused arrival word for one
-// weight suffix per worker on the four-step rectangular layout.
-FORCE_INLINE void progress_weight_read() {
-    const uint32_t slot_base = get_write_ptr(CB_STEP_WORDS);
-    if constexpr (split_input) {
-        auto* const request = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(slot_base + share_word_offset(0, 9));
-        // Size in bytes while pending, one while in flight, zero when done.
-        const uint32_t bytes = *request;
-        if (bytes > 1) {
-            const uint32_t owner = get_absolute_logical_y() % num_pairs;
-            if (!owner || weight_ready(true, slot_base, owner - 1)) {
-                noc_async_read(get_noc_addr_from_bank_id<true>(request[1], request[2]), request[3], bytes);
-                *request = 1;
-            }
-        } else if (bytes && ncrisc_noc_reads_flushed(noc_index)) {
-            noc_async_read_barrier();
-            *request = 0;
-        }
-    }
-}
-
 void kernel_main() {
-    load_engine_args<true>();
+    moe_block_args::load();
     constexpr uint32_t tile_bytes = moe_block_tiles::kBf16TileBytes;       // (landing, ring: bfloat16)
     constexpr uint32_t fp32_tile_bytes = moe_block_tiles::kFp32TileBytes;  // (squares, exchange: fp32)
     const uint32_t landing_base = get_write_ptr(CB_LANDING), ring = get_write_ptr(CB_RING);
@@ -99,18 +76,13 @@ void kernel_main() {
     const uint32_t input_offset = watched + max_steps + 1 + (finish_workers ? 3 : 0);
     const uint32_t pair = moe_block_args::arg(input_offset + 1);
     const bool writer_input = split_input || writer_reads_input(share_k_first, pair);
-    const bool separate_rows = publish_rows_separately(pair, share_tiles);
     if (writer_input) {
         constexpr auto input_args = TensorAccessorArgs<0>();
         constexpr uint32_t tile_row_bytes = tile_bytes / tt::constants::TILE_HEIGHT;
         const auto rows = TensorAccessor(input_args, moe_block_args::arg(input_offset), latent_tiles * tile_row_bytes);
         const uint32_t k_half_first = moe_block_args::arg(input_offset + 2);
         const uint32_t base = get_write_ptr(CB_OWN_ROWS);
-        const uint32_t begin = launch_input && pair < input_pairs ? 1 : 0;
-        for (uint32_t step = begin; share_tiles && step < own_steps; ++step) {
-            if (separate_rows) {
-                noc_async_read_set_trid(step + 1);
-            }
+        for (uint32_t step = 0; share_tiles && step < own_steps; ++step) {
             const uint32_t row_tile = step_row_tile(step, pair);
             const uint32_t destination = base + step * max_share_tiles * tile_bytes;
             const uint32_t first_row = split_input ? input_reader_rows(share_k_first) : 0;
@@ -154,15 +126,8 @@ void kernel_main() {
         }
         if (block == 0 && writer_input) {
             // The gate guarantees that the reader has cleared the ready word.
-            if (separate_rows) {
-                noc_async_read_barrier_with_trid(1);
-                *word_value(STEP_SHARES, INPUT_READY_SLOT) = 1;
-                noc_async_read_barrier_with_trid(2);
-                *word_value(STEP_SHARES, INPUT_READY_SLOT + 1) = 1;
-            } else {
-                noc_async_read_barrier();
-                *word_value(STEP_SHARES, INPUT_READY_SLOT) = 1;
-            }
+            noc_async_read_barrier();
+            *word_value(STEP_SHARES, INPUT_READY_SLOT) = 1;
         }
         // Retire the previous window. Pipelined calls never reuse landing addresses.
         if (block > 0) {
@@ -179,14 +144,8 @@ void kernel_main() {
         ahead = 0;
         prefetched = 0;
         const bool has_next_window = pipeline_blocks && block + 1 < row_blocks;
-        // NoC 0 publishes this request before the zero gate. Poll for
-        // completion while driving row transfers. It is safe to acknowledge
-        // only after the NoC 1 read barrier retires the suffix.
         auto publish_ready = [&]() {
             invalidate_l1_cache();
-            if constexpr (split_input) {
-                progress_weight_read();
-            }
             for (uint32_t i = 0; i < num_watched;
                  ++i) {  // (any order: the directions land their row tiles independently)
                 const uint32_t entry = moe_block_args::arg(watched + i), step = entry & 0xFF;
@@ -202,32 +161,6 @@ void kernel_main() {
             }
             // (my own share tilized)
             while (owned < own_steps && cb_pages_available_at_front(CB_LANDING, max_share_tiles * (owned + 1))) {
-                if constexpr (get_named_compile_time_arg_val(moe_tail_named_args::kDirectStart) != 0) {
-                    // The first two owners send a full share to the port-local landing
-                    // buffers. Neither port reads these bytes through its staging CB.
-                    if (short_ports::pushes(pair, my_column)) {
-                        const bool lower = moe_block_args::arg(input_offset + 2) != 0;
-                        auto port = [](uint32_t row) {
-                            return get_virtual_coord_from_worker_logical_coord(short_ports::port_column(row), row);
-                        };
-                        const auto forward = port(short_ports::forward_row(lower));
-                        const auto backward = port(short_ports::backward_row(lower));
-                        const uint32_t address = landing_base + share_k_first * tile_bytes;
-                        auto copy = [&](coord_t xy) {
-                            noc_async_write(landing_base, get_noc_addr(xy.x, xy.y, address), share_tiles * tile_bytes);
-                        };
-                        auto signal = [&](coord_t xy) {
-                            noc_semaphore_inc(
-                                get_noc_addr(xy.x, xy.y, get_semaphore(PORT_WRITER_GO_SEM)),
-                                short_ports::ready_bit(my_column));
-                        };
-                        copy(backward);
-                        copy(forward);
-                        noc_async_write_barrier();
-                        signal(backward);
-                        signal(forward);
-                    }
-                }
                 noc_semaphore_inc(get_noc_addr(word(STEP_LANDED, owned)), 1);
                 ++owned;
             }
@@ -268,41 +201,12 @@ void kernel_main() {
                 ++w_ranges_pushed;
             }
         };
-#ifdef MOE_TAIL_ISOLATE_GATHER
-        // Keep the engine and the output checks intact, but postpone row multicast until
-        // the lead sees all local receivers. The ports still relay over the normal route.
-        // A weight arrival can race the relay check inside publish_ready(). A
-        // non-sender may never poll again before the displaced peer counts in.
-        while (relay || owned < own_steps || w_ranges_pushed < num_pairs) {
-            publish_ready();
-        }
-        noc_async_atomic_barrier();
-        auto count_in = [&](uint32_t id) {
-            noc_semaphore_inc(get_noc_addr(lead_xy & 0xFFFF, lead_xy >> 16, get_semaphore(id)), 1);
-        };
-        count_in(BLOCK_GATE_COUNT_SEM);
-        // Projection-only columns count in at both gates but receive no remote shares.
-        for (uint32_t step = 0; transports(my_column) && step < steps; ++step) {
-            while (*word_value(STEP_LANDED, step) < expected) {
-                publish_ready();
-            }
-        }
-        while (watched_done != (num_watched ? (2u << (num_watched - 1)) - 1 : 0u)) {
-            publish_ready();
-        }
-        count_in(W_GATE_COUNT_SEM);
-        noc_semaphore_wait(semaphore(W_GATE_GO_SEM), 1);
-        *semaphore(W_GATE_GO_SEM) = 0;
-#endif
         // Pace row multicasts so they leave bandwidth for the gather ports.
         constexpr uint32_t panel_columns = get_named_compile_time_arg_val(moe_tail_named_args::kPanelColumns);
         constexpr bool short_call = row_blocks == 1 && panel_columns < engine_columns && ring_slots > 2;
-        // With four steps the reducer projects before returning the row sum.
-        // Start the next multicast once both input panels are published so it
-        // can overlap that projection. The eight-step window keeps its pacing.
-        constexpr bool pace_on_publish =
-            (finish_workers && pipeline_blocks && ring_slots >= 3) || (short_call && linked_weights && max_steps == 4);
-        constexpr uint32_t lookahead = (pace_on_publish || short_call) ? 2 : ring_slots;
+        // A producer may start the next multicast only after the previous panel is visible.
+        constexpr bool pace_on_publish = finish_workers || (short_call && linked_weights && max_steps == 4);
+        constexpr uint32_t lookahead = (finish_workers || short_call) ? 2 : ring_slots;
         auto pump = [&]() {
             publish_ready();
             if (!transports(my_column)) {
@@ -330,41 +234,21 @@ void kernel_main() {
             const uint32_t source = landing + (slot + (extra ? max_steps : 0)) * max_share_tiles * tile_bytes;
             const uint32_t destination =
                 ring + ((global_step % ring_slots) * k_half_tiles + share_k_first) * tile_bytes;
-            // The nine contiguous workers share one multicast. The other two
-            // receive unicasts, acknowledged before their ready increments.
-            constexpr bool split_fold =
-                finish_workers && transport_mask == moe_tail_transport::kFolded && engine_columns == 11;
-            auto publish = [&](uint32_t first, uint32_t last) {
-                auto range = [&](uint32_t a) {
-                    return get_noc_multicast_addr(xx(last), yy(last), xx(first), yy(first), a);
-                };
-                const uint32_t n = last - first + 1;
-                if (my_column >= first && my_column <= last) {
+            // The folded row has nine contiguous cores and two displaced peers.
+            if (fold) {
+                auto range = [&](uint32_t a) { return get_noc_multicast_addr(xx(8), yy(8), xx(0), yy(0), a); };
+                constexpr uint32_t n = 9;
+                if (my_column < n) {
                     noc_async_write_multicast_loopback_src(
-                        source, range(destination), share_tiles * tile_bytes, n, /*linked=*/split_fold);
+                        source, range(destination), share_tiles * tile_bytes, n, /*linked=*/true);
                     noc_semaphore_set_multicast_loopback_src(
                         word(STEP_SHARES, 0), range(share_word(step, my_column) + offset), n);
                 } else {
-                    noc_async_write_multicast(
-                        source, range(destination), share_tiles * tile_bytes, n, /*linked=*/split_fold);
+                    noc_async_write_multicast(source, range(destination), share_tiles * tile_bytes, n, /*linked=*/true);
                     noc_semaphore_set_multicast(word(STEP_SHARES, 0), range(share_word(step, my_column) + offset), n);
                 }
-            };
-            if (fold) {
-                if constexpr (split_fold) {
-                    // Each active owner has seven tiles. Start both displaced copies
-                    // before the linked multicast, then send the remaining tile.
-                    constexpr uint32_t prefix = 6 * tile_bytes;
-                    noc_async_write(source, get_noc_addr(xx(10), yy(10), destination), prefix);
-                    noc_async_write(source, get_noc_addr(xx(9), yy(9), destination), prefix);
-                    publish(0, 8);
-                    noc_async_write(source + prefix, get_noc_addr(xx(10), yy(10), destination + prefix), tile_bytes);
-                    noc_async_write(source + prefix, get_noc_addr(xx(9), yy(9), destination + prefix), tile_bytes);
-                } else {
-                    publish(0, 8);
-                    for (uint32_t c = 9; c < 11; ++c) {
-                        noc_async_write(source, get_noc_addr(xx(c), yy(c), destination), share_tiles * tile_bytes);
-                    }
+                for (uint32_t c = 9; c < 11; ++c) {
+                    noc_async_write(source, get_noc_addr(xx(c), yy(c), destination), share_tiles * tile_bytes);
                 }
                 // Both unicast ranges must arrive before either ready increment.
                 noc_async_write_barrier();
@@ -403,91 +287,23 @@ void kernel_main() {
             const uint32_t global_step = block_first_step + step;
             {
                 DeviceZoneScopedN("TL-AWAIT");
-                constexpr bool early_panel = edge_finish && row_blocks == 1 && max_steps == 8 && k_half_tiles == 56 &&
-                                             engine_columns == 11 && panel_columns == 5 &&
-                                             transport_mask == moe_tail_transport::kRectangular;
-                const uint32_t front = !early_panel     ? 0u
-                                       : my_column == 0 ? 7u
-                                       : my_column == 1 ? 14u
-                                       : my_column == 2 ? 21u
-                                       : my_column == 3 ? 21u
-                                                        : 0u;
-                // On the final two-block step the writer publishes K in runs of 28, 21 and 7.
-                // Only complete seven-tile owners count. The last two owners
-                // share a fabric notification but multicast separately on the row.
-                const bool stream49 = finish_workers && pipeline_blocks && row_blocks == 2 && engine_columns == 11 &&
-                                      k_half_tiles == 56 && panel_columns == 5 &&
-                                      transport_mask == moe_tail_transport::kFolded && block == 1 && step + 1 == steps;
-                if (stream49) {
-                    uint32_t pushed = 0;
-                    for (uint32_t col = 0; col < engine_columns; ++col) {
-                        if (!transports(col)) {
-                            continue;
-                        }
-                        wait(share_word_value(step, col), expected);
-                        if (col == 4 || col == 9 || col == 10) {
-                            const uint32_t end = col == 4 ? 28 : col == 9 ? 49 : 56;
-                            cb_reserve_back(CB_RING, end - pushed);
-                            cb_push_back(CB_RING, end - pushed);
-                            pushed = end;
+                constexpr uint32_t panels = panel_columns < engine_columns ? 2 : 1;
+                // Columns 5..7 need at most 41 K tiles to square their inputs.
+                // Six of the eight owners cover 42 tiles through column seven.
+                const bool third_quarter =
+                    moe_tail_transport::is_short_projection(transport_mask, row_blocks, max_steps) && my_column >= 5 &&
+                    my_column <= 7;
+                uint32_t column = 0;
+                for (uint32_t panel = 1; panel <= panels; ++panel) {
+                    const uint32_t until = panel == panels ? engine_columns : (third_quarter ? 8 : panel_columns);
+                    const uint32_t panel_tiles = third_quarter ? (panel == 1 ? 42 : 14) : k_half_tiles / panels;
+                    for (; column < until; ++column) {
+                        if (transports(column)) {
+                            wait(share_word_value(step, column), expected);
                         }
                     }
-                } else if (front) {
-                    // Columns 1..4 each supply seven tiles of the first panel.
-                    // Publish the local square range, the rest of that panel,
-                    // then the entire second panel.
-                    uint32_t pushed = 0;
-                    for (uint32_t col = 0; col < engine_columns; ++col) {
-                        if (transports(col)) {
-                            wait(share_word_value(step, col), expected);
-                            const uint32_t end = (col < 5 ? col : 8) * 7;
-                            if (col < 5 && (end == front || end == 28)) {
-                                cb_reserve_back(CB_RING, end - pushed);
-                                cb_push_back(CB_RING, end - pushed);
-                                pushed = end;
-                            }
-                        }
-                    }
-                    cb_reserve_back(CB_RING, 56 - pushed);
-                    cb_push_back(CB_RING, 56 - pushed);
-                } else if constexpr (early_panel) {
-                    // On the last step columns 5..8 can square after seven owners.
-                    // Keep the 28-tile front for starting projection, then publish
-                    // another 21 tiles before waiting for the last seven.
-                    const bool partial = (step + 1 == steps) && my_column >= 5 && my_column <= 8;
-                    uint32_t col = 0, pushed = 0;
-                    for (uint32_t panel = 0; panel < (partial ? 3u : 2u); ++panel) {
-                        const uint32_t until = panel == 0 ? 5 : panel == 1 && partial ? 10 : engine_columns;
-                        const uint32_t end = panel == 0 ? 28 : panel == 1 && partial ? 49 : 56;
-                        for (; col < until; ++col) {
-                            if (transports(col)) {
-                                wait(share_word_value(step, col), expected);
-                            }
-                        }
-                        cb_reserve_back(CB_RING, end - pushed);
-                        cb_push_back(CB_RING, end - pushed);
-                        pushed = end;
-                    }
-                } else {
-                    constexpr uint32_t panels = panel_columns < engine_columns ? 2 : 1;
-                    // Columns 5..7 need at most 41 K tiles to square their inputs.
-                    // Six of the eight owners cover 42 tiles through column seven.
-                    const bool third_quarter = row_blocks == 1 && max_steps == 4 && k_half_tiles == 56 &&
-                                               engine_columns == 11 && panel_columns == 5 &&
-                                               transport_mask == moe_tail_transport::kRectangular && my_column >= 5 &&
-                                               my_column <= 7;
-                    uint32_t column = 0;
-                    for (uint32_t panel = 1; panel <= panels; ++panel) {
-                        const uint32_t until = panel == panels ? engine_columns : (third_quarter ? 8 : panel_columns);
-                        const uint32_t panel_tiles = third_quarter ? (panel == 1 ? 42 : 14) : k_half_tiles / panels;
-                        for (; column < until; ++column) {
-                            if (transports(column)) {
-                                wait(share_word_value(step, column), expected);
-                            }
-                        }
-                        cb_reserve_back(CB_RING, panel_tiles);
-                        cb_push_back(CB_RING, panel_tiles);
-                    }
+                    cb_reserve_back(CB_RING, panel_tiles);
+                    cb_push_back(CB_RING, panel_tiles);
                 }
             }
             // All columns use the same double-buffered sum address. By the time

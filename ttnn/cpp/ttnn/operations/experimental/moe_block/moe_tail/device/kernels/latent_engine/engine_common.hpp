@@ -95,8 +95,7 @@ constexpr uint32_t PARTNER_XY_SLOT = 1, SUM_READY_SLOT = 2;
 constexpr bool reader_exchange = num_chunks == 4 && num_pairs == 5 && engine_columns == 11 && k_half_tiles == 56 &&
                                  exchange_tiles == 4 && ring_slots >= 3 && (max_steps == 4 || max_steps == 8) &&
                                  row_tiles_per_chunk * num_chunks == max_steps * num_pairs &&
-                                 get_named_compile_time_arg_val(moe_tail_named_args::kRowBlocks) == resident_blocks &&
-                                 (resident_blocks == 1 || pipeline_blocks);
+                                 get_named_compile_time_arg_val(moe_tail_named_args::kRowBlocks) == resident_blocks;
 #else
 constexpr bool reader_exchange = false;
 #endif
@@ -107,15 +106,6 @@ constexpr bool reader_exchange = false;
 constexpr uint32_t INPUT_READY_SLOT = 3;
 FORCE_INLINE bool writer_reads_input(uint32_t share_k_first, uint32_t pair) {
     return reader_exchange && (share_k_first >= k_half_tiles / 2 || (pipeline_blocks && pair == 0));
-}
-
-// In the pipelined K3.1 schedule pair zero has two local rows. The first
-// can enter tilization while reads for the second are still outstanding.
-// Slots 3 and 4 are separate from the partner and sum words in slots 1 and 2.
-FORCE_INLINE bool publish_rows_separately(uint32_t pair, uint32_t share_tiles) {
-    return reader_exchange && pipeline_blocks && finish_workers && max_steps == 8 &&
-           get_named_compile_time_arg_val(moe_tail_named_args::kTransportMask) == moe_tail_transport::kFolded &&
-           pair == 0 && share_tiles != 0;
 }
 
 // At four steps the local input is one 32-row tile per pair. Both networks

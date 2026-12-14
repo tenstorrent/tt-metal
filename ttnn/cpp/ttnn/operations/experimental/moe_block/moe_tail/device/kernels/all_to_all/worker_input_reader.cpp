@@ -23,25 +23,11 @@ void kernel_main() {
     // (a row-major row of one tile column: TILE_WIDTH bfloat16 values)
     constexpr uint32_t tile_row_bytes = moe_block_tiles::kBf16TileBytes / tt::constants::TILE_HEIGHT;
 
-    uint32_t rows_address, first_column, owned_row_tiles, hidden_tiles;
-    if constexpr (!skip_padding && moe_block_args::kEnabled) {
-        // Source 0 in sources_of is refreshed on every cache hit. The writer handles
-        // the shared expert. All remaining reader arguments are kept in runtime args.
-        rows_address = moe_block_args::source_address(0);
-        first_column = get_arg_val<uint32_t>(0);
-        owned_row_tiles = get_arg_val<uint32_t>(1);
-        hidden_tiles = get_arg_val<uint32_t>(2);
-        const uint32_t start_delay = get_arg_val<uint32_t>(3);
-        if (start_delay != 0) {
-            riscv_wait(start_delay);
-        }
-    } else {
-        moe_block_args::load();
-        rows_address = moe_block_args::arg(0);
-        first_column = moe_block_args::arg(1);
-        owned_row_tiles = moe_block_args::arg(2);
-        hidden_tiles = moe_block_args::arg(3);
-    }
+    moe_block_args::load();
+    const uint32_t rows_address = moe_block_args::arg(0);
+    const uint32_t first_column = moe_block_args::arg(1);
+    const uint32_t owned_row_tiles = moe_block_args::arg(2);
+    const uint32_t hidden_tiles = moe_block_args::arg(3);
     constexpr uint32_t padding_args = 4;
     PaddedRows padded_rows{};
     if constexpr (skip_padding) {
@@ -58,11 +44,11 @@ void kernel_main() {
             reinterpret_cast<volatile tt_l1_ptr uint32_t*>(page)[0] = static_cast<uint32_t>(live_mask);
             reinterpret_cast<volatile tt_l1_ptr uint32_t*>(page)[1] = static_cast<uint32_t>(live_mask >> 32);
             cb_push_back(CB_LIVE_ROW_TILES, 1);
-            if (block == 0 && live_mask != 0) {
-                const uint32_t delay = moe_block_args::arg(padding_args + kPaddingArgs);
-                if (delay != 0) {
-                    riscv_wait(delay);
-                }
+        }
+        if (block == 0 && (!skip_padding || live_mask != 0)) {
+            const uint32_t delay = moe_block_args::arg(padding_args + (skip_padding ? kPaddingArgs : 0));
+            if (delay != 0) {
+                riscv_wait(delay);
             }
         }
         for (uint32_t row_tile = 0; row_tile < owned_row_tiles; ++row_tile) {

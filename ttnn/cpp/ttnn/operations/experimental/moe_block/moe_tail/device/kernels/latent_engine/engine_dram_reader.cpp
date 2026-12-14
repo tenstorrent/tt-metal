@@ -15,7 +15,8 @@
 //    row block (engine_common.hpp): releases the writers (BLOCK_GATE_GO_SEM multicast) and the gather ports
 //    (PORT_READER_GO_SEM / PORT_WRITER_GO_SEM increments)
 
-#include "ttnn/cpp/ttnn/operations/experimental/moe_block/moe_tail/device/kernels/latent_engine/engine_input.hpp"
+#include "ttnn/cpp/ttnn/operations/experimental/moe_block/common/kernels/moe_block_args.hpp"
+#include "ttnn/cpp/ttnn/operations/experimental/moe_block/moe_tail/device/kernels/latent_engine/engine_common.hpp"
 #include "ttnn/cpp/ttnn/operations/experimental/moe_block/moe_tail/device/kernels/latent_engine/output_partition.hpp"
 #include "api/debug/kernel_profiler.hpp"
 
@@ -34,7 +35,7 @@ constexpr uint32_t shared_expert_block_stride_bytes =
 constexpr uint32_t max_share_tiles = get_named_compile_time_arg_val(moe_tail_named_args::kMaxShareTiles);
 
 void kernel_main() {
-    load_engine_args<false>();
+    moe_block_args::load();
     constexpr uint32_t tile_bytes = moe_block_tiles::kBf16TileBytes;
     constexpr uint32_t tile_row_bytes = tile_bytes / tt::constants::TILE_HEIGHT;  // (a tile column's row-major row)
     size_t arg_index = 0;
@@ -72,8 +73,8 @@ void kernel_main() {
     auto extra = [&](uint32_t i) { return moe_block_args::arg(chunk_order + num_chunks + i); };
     constexpr bool shift_lower_half = get_named_compile_time_arg_val(moe_tail_named_args::kShiftLowerHalf) != 0;
     auto broadcast = [&](uint32_t from, uint32_t to) {
-        // The leader belongs to the upper rectangle. Every startup, weight
-        // and diagnostic gate must also reach the shifted lower rectangle.
+        // The leader belongs to the upper rectangle. Every startup and weight
+        // gate must also reach the shifted lower rectangle.
         noc_semaphore_set_multicast_loopback_src(
             from,
             get_noc_multicast_addr(engine_start_x, engine_start_y, engine_end_x, engine_end_y, to),
@@ -87,13 +88,6 @@ void kernel_main() {
             noc_semaphore_set_multicast(from, get_noc_multicast_addr(a & 65535, a >> 16, b & 65535, b >> 16, to), 2);
         }
     };
-    auto release_ports = [&]() {
-        for (uint32_t i = 0; i < num_port_cores; ++i) {
-            const uint32_t port_xy = moe_block_args::arg(port_cores + i);
-            noc_semaphore_inc(get_noc_addr(port_xy & 0xFFFF, port_xy >> 16, get_semaphore(PORT_READER_GO_SEM)), 1);
-            noc_semaphore_inc(get_noc_addr(port_xy & 0xFFFF, port_xy >> 16, get_semaphore(PORT_WRITER_GO_SEM)), 1);
-        }
-    };
     // the lead's gate a block: wait for `expected` count-ins on its BLOCK_GATE_COUNT_SEM, then release the writers
     // (BLOCK_GATE_GO_SEM) and the ports. Loop 0: every engine core zeroed its step words; block b > 0: every engine
     // writer and every port reader is done with block b - 1 (they count in at their block's end).
@@ -105,9 +99,11 @@ void kernel_main() {
         // possibly before the multicast has read it)
         *block_go_source = 1;
         broadcast(reinterpret_cast<uint32_t>(block_go_source), get_semaphore(BLOCK_GATE_GO_SEM));
-#ifndef MOE_TAIL_ISOLATE_GATHER
-        release_ports();
-#endif
+        for (uint32_t i = 0; i < num_port_cores; ++i) {
+            const uint32_t port_xy = moe_block_args::arg(port_cores + i);
+            noc_semaphore_inc(get_noc_addr(port_xy & 0xFFFF, port_xy >> 16, get_semaphore(PORT_READER_GO_SEM)), 1);
+            noc_semaphore_inc(get_noc_addr(port_xy & 0xFFFF, port_xy >> 16, get_semaphore(PORT_WRITER_GO_SEM)), 1);
+        }
         noc_async_write_barrier();
         noc_async_atomic_barrier();
     };
@@ -145,53 +141,18 @@ void kernel_main() {
         }
     };
     // Match the compute kernel's CB_ONES wait on every block layout.
-    // Keep the longer calls' existing spacing between initial reads.
-    constexpr bool reducer_only_ones = shift_lower_half && row_blocks == 1 && max_steps == 4;
-    // Let pair zero start reading while clearing the step words. The
-    // input stays private until the usual read barrier below.
-#if defined(ARCH_BLACKHOLE)
-    constexpr bool first_row = row_blocks == 1 && (reducer_only_ones || max_steps == 8) && k_half_tiles == 56 &&
-                               engine_columns == 11 && num_pairs == 5 && num_chunks == 4;
-#else
-    constexpr bool first_row = false;
-#endif
-    const bool writer_input = split_input || writer_reads_input(share_k_first, pair);
-    const bool early = launch_input && pair < input_pairs && (split_input || !writer_input);
-    const bool issued = early || (first_row && own_steps && pair == 0 && (split_input || !writer_input));
-    if (early) {
-        // The read used the first empty slot. Reserve it here before the
-        // ordinary input barrier and CB push, even for inactive columns.
-        cb_reserve_back(CB_OWN_ROWS, max_share_tiles);
-    } else if (issued) {
-        const auto first_rows = TensorAccessor(own_rows_args, own_rows_address, latent_tiles * tile_row_bytes);
-        issue_own_share(first_rows, 0);
+    constexpr uint32_t transport_mask = get_named_compile_time_arg_val(moe_tail_named_args::kTransportMask);
+    constexpr bool short_projection = moe_tail_transport::is_short_projection(transport_mask, row_blocks, max_steps);
+    constexpr bool linked_weights = use_weight_flags(transport_mask);
+    // Pair zero can read its first tile while the step counters are cleared.
+    const bool writer_only_input = !split_input && writer_reads_input(share_k_first, pair);
+    const bool issued = linked_weights && row_blocks == 1 && pair == 0 && !writer_only_input && own_steps;
+    if (issued) {
+        const auto rows = TensorAccessor(own_rows_args, own_rows_address, latent_tiles * tile_row_bytes);
+        issue_own_share(rows, 0);
     }
-    // On either eight-step schedule, eligible workers initially have
-    // no local input traffic on NoC 0. Keep the weight read independent of
-    // the writer's NoC 1 input fence. The weight barrier below covers both
-    // this prefix and the remaining bytes issued after the gate.
-    constexpr bool linked_weights =
-        use_weight_flags(get_named_compile_time_arg_val(moe_tail_named_args::kTransportMask));
-    constexpr bool overlap_weights = linked_weights && row_blocks == 1 && max_steps == 8 && !finish_workers;
-    constexpr bool prime_second =
-        linked_weights && finish_workers && pipeline_blocks && row_blocks == 2 && max_steps == 8;
     const uint32_t weight_source = get_write_ptr(CB_UP_WEIGHTS) + w_k_first * column_tiles * w_tile_bytes;
     const uint32_t weight_bytes = (w_k_end - w_k_first) * column_tiles * w_tile_bytes;
-    constexpr uint32_t first_limit = prime_second ? 16 * 1024 : 8 * 1024;
-    const bool early_range = prime_second ? pair == 1 && k_half_first == 0 : overlap_weights && pair == 0;
-    const uint32_t first_bytes = early_range && (writer_input || share_tiles == 0)
-                                     ? (weight_bytes < first_limit ? weight_bytes : first_limit)
-                                     : 0;
-    // On the four-step schedule, use NoC 1 for the tail of the weight
-    // range on the wide and reduction columns. The mask leaves column
-    // nine empty. Its step-zero arrival slot holds four local words.
-    constexpr uint32_t suffix = 24 * 1024;
-    const bool assist = split_input && weight_bytes > suffix && (column_tiles == 6 || share_k_first == 21);
-    const uint32_t reader_bytes = assist ? weight_bytes - suffix : weight_bytes;
-    auto* const request = step_words + share_word_offset(0, 9) / sizeof(uint32_t);
-    if (first_bytes) {
-        read_weights(weight_source, first_bytes);
-    }
     if (prefetch) {
         read_weights(weight_source, weight_bytes);
     }
@@ -202,18 +163,12 @@ void kernel_main() {
         for (uint32_t i = 0; i < resident_blocks * STEP_WORDS_BYTES / STEP_WORD_BYTES; ++i) {
             step_words[i * (STEP_WORD_BYTES / sizeof(uint32_t))] = 0;
         }
-        if (assist) {
-            request[1] = w_bank;
-            request[2] = w_address + w_offset + reader_bytes;
-            request[3] = weight_source + reader_bytes;
-            request[0] = suffix;
-        }
         noc_semaphore_inc(get_noc_addr(lead_xy & 0xFFFF, lead_xy >> 16, get_semaphore(BLOCK_GATE_COUNT_SEM)), 1);
         if (is_lead) {
             release(engine_cores);
         }
     }
-    if (!reducer_only_ones || extra(2) != 0) {
+    if (!short_projection || extra(2) != 0) {
         cb_reserve_back(CB_ONES, 1);
         constexpr uint32_t two_bf16_ones = 0x3F803F80u;
         volatile tt_l1_ptr uint32_t* ones = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(CB_ONES));
@@ -226,11 +181,7 @@ void kernel_main() {
         if (!already_issued) {
             issue_own_share(own_rows, own_step);
         }
-        // Empty slots can advance while weights arrive. Always fence real
-        // tiles here, including later windows on a NoC 1 input worker.
-        if (first_bytes == 0 || share_tiles != 0) {
-            noc_async_read_barrier();
-        }
+        noc_async_read_barrier();
         if constexpr (split_input) {
             // The local barrier covers only the NoC 0 slice. The writer signals
             // after its own barrier and after this worker cleared the word.
@@ -251,14 +202,10 @@ void kernel_main() {
         }
         if (!pipeline_blocks || block == 0) {
             DeviceZoneScopedN("TL-RMREAD");
-            if (block == 0 && writer_input && !split_input) {
-                // A single signal still covers both local rows on the other pairs.
+            if (block == 0 && writer_only_input) {
+                // The writer signals after all local rows are ready.
                 noc_semaphore_wait(step_words + step_word_offset(STEP_SHARES, INPUT_READY_SLOT) / sizeof(uint32_t), 1);
                 for (uint32_t own_step = 0; own_step < own_steps; ++own_step) {
-                    if (own_step != 0 && publish_rows_separately(pair, share_tiles)) {
-                        noc_semaphore_wait(
-                            step_words + step_word_offset(STEP_SHARES, INPUT_READY_SLOT + 1) / sizeof(uint32_t), 1);
-                    }
                     cb_reserve_back(CB_OWN_ROWS, max_share_tiles);
                     cb_push_back(CB_OWN_ROWS, max_share_tiles);
                 }
@@ -298,59 +245,15 @@ void kernel_main() {
                         invalidate_l1_cache();
                     }
                 };
-                const uint32_t source = weight_source;
-                const uint32_t bytes = weight_bytes;
-                uint32_t issued_bytes = first_bytes;
-                if constexpr (overlap_weights) {
-                    // Read up to 32 KiB one range ahead. Pair 1 starts at
-                    // the gate along with pair 0. Each later pair waits for
-                    // the flag two ranges back. The remaining read and the
-                    // multicast both wait for the immediately preceding flag.
-                    if (pair > 0) {
-                        while (pair > 1 && !weight_ready(true, words, pair - 2)) {
-                            invalidate_l1_cache();
-                        }
-                        constexpr uint32_t ahead_limit = 32 * 1024;
-                        issued_bytes = bytes < ahead_limit ? bytes : ahead_limit;
-                        read_weights(source, issued_bytes);
-                    }
-                }
-                // On the four-step schedule column zero projects six tiles. Start
-                // its final weight read when pair three is ready to multicast.
-                // The unused column-zero arrival word in step three is outside
-                // the five weight flags. The zero gate clears it once per call.
-                const bool overlap_last = split_input && column_tiles == 6;
-                const uint32_t read_go = words + share_word_offset(3, 0);
-                if (overlap_last && pair == 4) {
-                    noc_semaphore_wait(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(read_go), 1);
-                } else if (!pipeline_blocks) {
+                // Pipelined calls overlap bank reads. Serialize the multicasts in K order.
+                if constexpr (!pipeline_blocks) {
                     wait_previous_range();
-                } else if constexpr (!linked_weights && finish_workers && max_steps == 8 && row_blocks == 2) {
-                    // On the two-block bitmask path, give earlier K ranges
-                    // priority at the DRAM banks. This only spaces requests.
-                    // The wait below still orders the weight multicasts.
-                    constexpr uint32_t pair_spacing_cycles = 345;
-                    if (pair > 0) {
-                        riscv_wait(pair * pair_spacing_cycles);
-                    }
                 }
                 if (!prefetch) {
-                    if (issued_bytes < reader_bytes) {
-                        noc_async_read(
-                            get_noc_addr_from_bank_id<true>(w_bank, w_address + w_offset + issued_bytes),
-                            source + issued_bytes,
-                            reader_bytes - issued_bytes);
-                    }
+                    read_weights(weight_source, weight_bytes);
                 }
-                // A row-ready signal from NoC 1 does not retire the NoC 0 prefetch.
                 noc_async_read_barrier();
-                // Neither network can publish the range on its own.
-                // The multicast below always covers the full weight_bytes.
-                if (assist) {
-                    noc_semaphore_wait(request, 0);
-                }
-                // Reads may overlap the preceding transfer. Multicasts stay in K order.
-                if (pipeline_blocks || (overlap_last && pair == 4)) {
+                if constexpr (pipeline_blocks) {
                     wait_previous_range();
                 }
                 const uint32_t x = finish_workers ? extra(0) : my_noc_x;
@@ -370,15 +273,13 @@ void kernel_main() {
                     auto* ready = weight_flag(words, pair);
                     *ready = 1;
                     const uint32_t flag = reinterpret_cast<uint32_t>(ready);
-                    if (overlap_last && pair == 3) {
-                        noc_semaphore_inc(get_noc_addr(my_noc_x, half_column_bottom, read_go), 1);
-                    }
-                    noc_async_write_multicast(source, range(source), bytes, count, /*linked=*/true);
+                    noc_async_write_multicast(
+                        weight_source, range(weight_source), weight_bytes, count, /*linked=*/true);
                     noc_semaphore_set_multicast(flag, range(flag), count);
                 } else {
                     if (count != 0) {
-                        if (bytes != 0) {
-                            noc_async_write_multicast(source, range(source), bytes, count);
+                        if (weight_bytes != 0) {
+                            noc_async_write_multicast(weight_source, range(weight_source), weight_bytes, count);
                         }
                         noc_async_writes_flushed();
                         noc_semaphore_inc_multicast(range(get_semaphore(W_LOADED_SEM)), 1u << pair, count);
@@ -395,28 +296,7 @@ void kernel_main() {
                 read_own_share(next_rows, own_step);
             }
         }
-#ifdef MOE_TAIL_ISOLATE_GATHER
-        // Diagnostic only. Count prefilled landing slots before starting the real port kernels.
-        // No second use of the block counter by a port is possible before release_ports().
-        if (is_lead) {
-            volatile tt_l1_ptr uint32_t* ready = semaphore(BLOCK_GATE_COUNT_SEM);
-            noc_semaphore_wait(ready, engine_cores);
-            *ready = 0;
-            {
-                DeviceZoneScopedN("TL-GATHER");
-                release_ports();
-                // The weight gate is idle once all weights are in L1. Reuse its counter for
-                // receiver completion, including the notification to every non-watcher.
-                volatile tt_l1_ptr uint32_t* received = semaphore(W_GATE_COUNT_SEM);
-                noc_semaphore_wait(received, engine_cores);
-                *received = 0;
-            }
-            broadcast(reinterpret_cast<uint32_t>(block_go_source), get_semaphore(W_GATE_GO_SEM));
-            noc_async_write_barrier();
-        }
-#endif
-        constexpr bool two_columns = get_named_compile_time_arg_val(moe_tail_named_args::kSecondFinishTile) != 0;
-        const bool second = two_columns && extra(5);
+        const bool second = finish_workers && extra(5);
         // The second column finishes its last step locally, in parallel
         // with the helper's last output for column zero.
         const bool local_last = second && block + 1 == row_blocks;
@@ -436,10 +316,10 @@ void kernel_main() {
             for (uint32_t step = 0; step < delegated; ++step) {
                 cb_wait_front(finished_cb, 6);
                 cb_wait_front(CB_SUM_OF_SQUARES, 1);
-                if (two_columns && block) {
+                if (finish_workers && block) {
                     noc_semaphore_wait_min(semaphore(FINISH_CREDIT_SEM), step + 1);
                 }
-                const uint32_t slot = two_columns ? 2 * step + second : block * steps + step;
+                const uint32_t slot = finish_workers ? 2 * step + second : block * steps + step;
                 const uint32_t target = base + (slot * finish_group_pages + half * finish_half_pages) * fp32_tile_bytes;
                 noc_async_write(get_read_ptr(finished_cb), dst(target), column_tiles * fp32_tile_bytes);
                 noc_async_write(get_read_ptr(CB_SUM_OF_SQUARES), dst(target + 6 * fp32_tile_bytes), fp32_tile_bytes);
@@ -453,7 +333,7 @@ void kernel_main() {
             }
         }
         static_assert(!balance_outputs || reader_exchange);
-        const OutputPartition partition{finished_count, column_tiles == 5 && !second, finished_first};
+        const OutputPartition partition{finished_count, column_tiles == 5 && !second};
         auto exchange = [&](uint32_t step, bool pack_ready) {
             constexpr uint32_t bytes = moe_block_tiles::kFp32TileBytes;
             const uint32_t global_step = block * steps + step;
@@ -495,26 +375,18 @@ void kernel_main() {
         };
         const auto output = TensorAccessor(output_args, output_address + block * output_block_stride_bytes, tile_bytes);
         auto first_tile = [&](uint32_t step) {
-            const uint32_t row_tile = step_row_tile(
-                landing_step(step, get_named_compile_time_arg_val(moe_tail_named_args::kTransportMask) != 0, pair),
-                pair);
+            const uint32_t row_tile = step_row_tile(landing_step(step, transport_mask != 0, pair), pair);
             const uint32_t output_row_tile =
                 moe_block_args::arg(chunk_order + row_tile / row_tiles_per_chunk) * row_tiles_per_chunk +
                 row_tile % row_tiles_per_chunk;
             return output_row_tile * output_tiles + partition.first(finished_first, step);
         };
         auto write_output = [&](uint32_t step) {
-            constexpr bool striped_output =
-                balance_outputs && finish_workers && pipeline_blocks && max_steps == 8 && row_blocks == 2 &&
-                get_named_compile_time_arg_val(moe_tail_named_args::kTransportMask) == moe_tail_transport::kFolded;
             cb_wait_front(CB_OUTPUT, partition.pages());
             const uint32_t source = get_read_ptr(CB_OUTPUT);
             const uint32_t first = first_tile(step);
-            // Rotate the unicast channel between steps. Adjacent outputs have disjoint
-            // destinations and the block write barrier retires every channel.
-            const uint32_t vc = striped_output ? (step & 3) : NOC_UNICAST_WRITE_VC;
             for (uint32_t j = 0; j < partition.count(step); ++j) {
-                noc_async_write(source + j * tile_bytes, output.get_noc_addr(first + j), tile_bytes, noc_index, vc);
+                noc_async_write(source + j * tile_bytes, output.get_noc_addr(first + j), tile_bytes);
             }
             // Source storage can be reused once the writes leave L1. Wait for
             // the DRAM acknowledgments together at the block boundary.

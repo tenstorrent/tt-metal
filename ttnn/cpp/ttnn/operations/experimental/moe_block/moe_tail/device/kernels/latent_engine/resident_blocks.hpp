@@ -15,11 +15,7 @@ constexpr bool edge_finish = finish_layout == 2;
 // Pipelined calls have a distinct landing window and arrival words for every
 // block. The ports need a single start gate because no window is reused.
 constexpr uint32_t resident_blocks = get_named_compile_time_arg_val(moe_tail_named_args::kResidentBlocks);
-#ifdef MOE_TAIL_ISOLATE_GATHER
-constexpr bool pipeline_blocks = false;  // measure each block with prefilled local rows
-#else
 constexpr bool pipeline_blocks = resident_blocks > 1;
-#endif
 
 // The two halves each send up to six FP32 projection tiles and their row sum.
 constexpr uint32_t finish_half_pages = 7;

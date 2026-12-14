@@ -243,7 +243,6 @@ uint32_t block_stride(const Tensor& tensor, uint32_t row_blocks, const char* wha
 struct DataMovementPair {
     size_t reader, writer;
     CoreRangeSet cores;
-    bool keep_worker_start = false;
     bool fabric_sender = false;
 };
 
@@ -280,21 +279,11 @@ std::pair<ChipWorkload, ProgramAddresses> one_program(
         return args_block_bytes(as_uint32(words), as_uint32(fixups));
     };
     std::vector<ArgsTableKernel> kernels;
-    for (const auto& [reader, writer, cores, keep_worker_start, fabric_sender] : pairs) {
+    for (const auto& [reader, writer, cores, fabric_sender] : pairs) {
         ArgsTableKernel reader_kernel{.kernel = reader, .block_cb = cb_id};
         ArgsTableKernel writer_kernel{.kernel = writer, .block_cb = cb_id};
         fixups_from_buffer_bindings(chips, reader_kernel, sources);
         fixups_from_buffer_bindings(chips, writer_kernel, sources);
-        // Keep the first-read arguments in L1. The reader needs the column, shape
-        // and delay. The writer needs just the column and delay before its table arrives.
-        if (keep_worker_start) {
-            for (size_t c = 0; c < chips.size(); ++c) {
-                for (const auto& [core, args] : chips[c].second.kernels[writer].runtime_args) {
-                    reader_kernel.kept[c][{core.x, core.y}] = {1, 4};
-                    writer_kernel.kept[c][{core.x, core.y}] = {2, 2};
-                }
-            }
-        }
         // a fabric sender's connection args (its block's last three) stay runtime args too (kept: from index 0),
         // opened with build_from_args; their eth channel differs by chip - a per-device runtime arg of the one program
         if (fabric_sender) {
@@ -425,10 +414,7 @@ TailAllToAllFactory::cached_mesh_workload_t TailAllToAllFactory::create_mesh_wor
         all_to_all_workload(attributes, tensor_args, output, tensor_coordinates),
         *tensor_args.y_own.device(),
         moe_tail_all_to_all::CB_ARGS,
-        {{0,
-          2,
-          core_ranges_of(plan.workers),
-          !tensor_args.metadata.has_value() && !tensor_args.actual_start.has_value()},
+        {{0, 2, core_ranges_of(plan.workers)},
          {.reader = 3, .writer = 4, .cores = plan.port_union, .fabric_sender = true}},
         sources_of(tensor_args, output),
         "all-to-all");
@@ -492,8 +478,7 @@ tt::tt_metal::WorkloadDescriptor moe_tail_factory_detail::engine_workload(
     const CoreRangeSet& engine = plan.engine_cores;
     const CoreRangeSet& ports = plan.port_cores;
     const CoreRangeSet engine_and_ports = engine.merge(ports);
-    // (a port's staging: three groups - one sending, one landing, one being issued)
-    const uint32_t port_staging_pages = 3 * plan.packets_per_group * plan.staging_pages_per_packet();
+    const uint32_t port_staging_pages = moe_tail_transport::kStagingPackets * plan.staging_pages_per_packet();
 
     // Trade one projection ring slot for independent landing windows and counters.
     // This covers one extra eight-step block or two extra four-step blocks.
@@ -638,10 +623,6 @@ tt::tt_metal::WorkloadDescriptor moe_tail_factory_detail::engine_workload(
     }
     // the engine's dataflow kernels' named compile-time args (engine_common.hpp)
     namespace names = moe_tail_named_args;
-    // On a line the endpoint has only one neighbor. Relay units carry
-    // full rows too, so the two-port shortcut is valid only on a ring.
-    const bool direct_start = plan.ring && plan.shift_lower_half && geometry.max_steps == 4 && row_blocks == 1 &&
-                              ring_slots >= 3 && geometry.max_share_tiles == 7;
     const NamedArgs engine_named_args = {
         {names::kSecondFinishTile, second_finish_tile},
         {names::kKHalfTiles, geometry.k_half_tiles},
@@ -758,7 +739,6 @@ tt::tt_metal::WorkloadDescriptor moe_tail_factory_detail::engine_workload(
             writer,
             {{names::kMaxShareTiles, geometry.max_share_tiles},
              {names::kReductionColumn, reduction_column},
-             {names::kDirectStart, static_cast<uint32_t>(direct_start)},
              {names::kTransportMask, plan.transport_mask}});
         ComputeConfigDescriptor compute_config{
             .math_fidelity = attributes.math_fidelity,
@@ -915,12 +895,10 @@ tt::tt_metal::WorkloadDescriptor moe_tail_factory_detail::engine_workload(
 
         // ---- the gather's ports ---- (named compile-time args: gather_port_common.hpp)
         const NamedArgs port_named_args = {
-            {names::kDirectStart, static_cast<uint32_t>(direct_start)},
             {names::kRowTilesPerChunk, geometry.row_tiles_per_chunk},
             {names::kEngineColumns, engine_columns},
             {names::kTilesPerPacket, plan.tiles_per_packet},
             {names::kMaxShareTiles, geometry.max_share_tiles},
-            {names::kPacketsPerGroup, plan.packets_per_group},
             {names::kTransportMask, plan.transport_mask},
             {names::kNumPairs, num_pairs},
             {names::kLandedGroupColumns, plan.landed_group_columns},
@@ -1146,7 +1124,7 @@ tt::tt_metal::WorkloadDescriptor moe_tail_factory_detail::all_to_all_workload(
     const uint32_t ready_words = (geometry.tp_size + 3u) / 4u * 4u;
     const uint32_t ready_bytes = slots * ready_words * sizeof(uint32_t);
     // Each of the port slots fits a packet plus a page for its inline fabric header.
-    const uint32_t staging_pages = plan.packet_slots * (geometry.pages_per_run + 1);
+    const uint32_t staging_pages = moe_tail_all_to_all::kPacketSlots * (geometry.pages_per_run + 1);
     TT_FATAL(
         !skip_padding || geometry.owned_row_tiles <= 64,
         "moe_tail (all-to-all): a padded forward's {} row tiles a chip (at most 64)",
@@ -1272,8 +1250,6 @@ tt::tt_metal::WorkloadDescriptor moe_tail_factory_detail::all_to_all_workload(
              {names::kOutputBlockStrideBytes, output_block_stride_bytes}});
         // (the port kernels' named compile-time args: port_common.hpp)
         const NamedArgs port_named_args = {
-            {names::kPacketsPerDestination, plan.packets_per_destination},
-            {names::kPacketSlots, plan.packet_slots},
             {names::kTailLinks, plan.num_links},
             {names::kOutputSlots, slots},
             {names::kRecycleSlots, total_rows > slots},

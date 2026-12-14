@@ -17,10 +17,6 @@
 // a run: up to pages_per_run pages of one DRAM bank (the fabric's max payload / a tile)
 constexpr uint32_t pages_per_run = get_named_compile_time_arg_val(moe_tail_named_args::kPagesPerRun);
 constexpr uint32_t num_dram_banks = get_named_compile_time_arg_val(moe_tail_named_args::kNumDramBanks);
-// Each link interleaves one subset of banks. Complete passes have a constant packet count.
-constexpr uint32_t packets_per_destination =
-    get_named_compile_time_arg_val(moe_tail_named_args::kPacketsPerDestination);
-constexpr uint32_t packet_slots = get_named_compile_time_arg_val(moe_tail_named_args::kPacketSlots);
 constexpr uint32_t num_links = get_named_compile_time_arg_val(moe_tail_named_args::kTailLinks);
 constexpr uint32_t header_pages = 1;
 constexpr uint32_t packet_pages = pages_per_run + header_pages;
@@ -31,26 +27,11 @@ static_assert(page_bytes == moe_block_tiles::kBf16TileBytes, "the all-to-all mov
 // Visit each bank assigned to this link. Each packet contains up to pages_per_run
 // tiles from a single bank, addressed by its first tile and count.
 template <typename Callback>
-FORCE_INLINE void for_each_run(uint32_t block_tiles, uint32_t link, uint32_t destination_index, Callback&& callback) {
-    if constexpr (packets_per_destination > 0) {
-        // Visit every bank on this link before starting its next packet. Rotate the initial
-        // bank so adjacent destinations do not issue in lockstep at the receiver.
-        constexpr uint32_t banks = num_dram_banks / num_links;
-        for (uint32_t packet = 0; packet < packets_per_destination; ++packet) {
-            const uint32_t bank = link + num_links * ((packet + destination_index) % banks);
-            callback(bank + (packet / banks) * pages_per_run * num_dram_banks, pages_per_run);
-        }
-        return;
-    }
-    const uint32_t banks_used = block_tiles < num_dram_banks ? block_tiles : num_dram_banks;
-    const uint32_t my_offsets = banks_used > link ? (banks_used - link + num_links - 1) / num_links : 0;
-    for (uint32_t i = 0; i < my_offsets; ++i) {
-        const uint32_t index = (i + destination_index) % my_offsets;
-        const uint32_t bank_offset = link + index * num_links;
-        for (uint32_t run_first_page = bank_offset; run_first_page < block_tiles;
-             run_first_page += pages_per_run * num_dram_banks) {
-            const uint32_t pages_left = (block_tiles - run_first_page + num_dram_banks - 1) / num_dram_banks;
-            callback(run_first_page, pages_left < pages_per_run ? pages_left : pages_per_run);
+FORCE_INLINE void for_each_run(uint32_t block_tiles, uint32_t link, Callback&& callback) {
+    for (uint32_t first = 0; first < block_tiles; first += pages_per_run * num_dram_banks) {
+        for (uint32_t bank = link; bank < num_dram_banks && first + bank < block_tiles; bank += num_links) {
+            const uint32_t pages_left = (block_tiles - first - bank + num_dram_banks - 1) / num_dram_banks;
+            callback(first + bank, pages_left < pages_per_run ? pages_left : pages_per_run);
         }
     }
 }

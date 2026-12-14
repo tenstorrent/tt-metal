@@ -75,9 +75,9 @@ void kernel_main() {
             for (uint32_t destination_index = 0; destination_index < num_destinations; ++destination_index) {
                 const uint32_t position = moe_block_args::arg(destinations + destination_index);
                 noc_semaphore_wait_min(counters + position, workers_per_destination);
-                for_each_run(block_tiles, link, destination_index, [&](uint32_t run_first_page, uint32_t pages) {
+                for_each_run(block_tiles, link, [&](uint32_t run_first_page, uint32_t pages) {
                     cb_reserve_back(CB_PORT_STAGING, pending ? 2 * packet_pages : packet_pages);
-                    const uint32_t packet = ring_base + (next_group % packet_slots) * packet_pages * page_bytes;
+                    const uint32_t packet = ring_base + (next_group % kPacketSlots) * packet_pages * page_bytes;
                     const uint32_t payload = packet + header_pages * page_bytes;
                     noc_async_read_set_trid(1 + next_group % 2);
                     for (uint32_t i = 0; i < pages; ++i) {
