@@ -951,7 +951,7 @@ class CCLManager:
         return self._topologies[mesh_axis]
 
     def get_num_links(self, mesh_axis, op=None):
-        if self._pair_ring(op, mesh_axis) and self.get_topology(mesh_axis, op) == ttnn.Topology.Ring:
+        if self.get_topology(mesh_axis, op) == ttnn.Topology.Ring and self._pair_ring(op, mesh_axis):
             return self._pair_links(mesh_axis)
         return self.num_links
 
