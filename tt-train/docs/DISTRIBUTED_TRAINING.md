@@ -719,4 +719,4 @@ Check that your mesh graph descriptor specifies the correct topology
 - **MGD Format Documentation**: `$TT_METAL_RUNTIME_ROOT/tt_metal/fabric/MGD_README.md`
 - **Multihost Examples**: `$TT_METAL_RUNTIME_ROOT/tt-train/sources/examples/python/multihost/`
 - **Device Config Examples**: `$TT_METAL_RUNTIME_ROOT/tt-train/configs/training_configs/`
-- **TP+DP Example (Python)**: `$TT_METAL_RUNTIME_ROOT/tt-train/sources/examples/linear_regression_tp_dp/linear_regression_tp_dp.py` - Complete example demonstrating combined Tensor Parallelism and Data Parallelism with proper mesh configuration, parallelism context initialization, and distributed tensor mapping
+- **TP+DP Example**: `$TT_METAL_RUNTIME_ROOT/tt-train/configs/training_configs/llama8b/training_shakespeare_llama_8b_tp8_ddp4.yaml` and `training_shakespeare_llama_8b_tp4_ddp8.yaml` - Llama 8B with combined Tensor Parallelism and Data Parallelism, trained with `train.py` in the Galaxy nightly
