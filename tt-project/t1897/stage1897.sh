@@ -47,6 +47,6 @@ done
 $SSH $BOX "cd $Q && sha256sum -c --quiet DEV.sha256" || { echo "stage1897: the kit on the box differs"; exit 4; }
 echo "sums on the box: ok"
 rc=0
-timeout 280 ttp lock --cpu $BOX -- timeout 200 ssh -o BatchMode=yes -o ConnectTimeout=15 $BOX "bash $Q/bin/arm1897.sh collect" || rc=$?
+timeout 400 ttp lock --cpu $BOX -- timeout 330 ssh -o BatchMode=yes -o ConnectTimeout=15 $BOX "bash $Q/bin/arm1897.sh collect" || rc=$?
 [ $rc = 0 ] || { echo "stage1897: collect rc $rc"; exit 5; }
 echo STAGED-OK
