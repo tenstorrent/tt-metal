@@ -1,0 +1,32 @@
+Task 1804: rule for LightX2V + reference sheet with NO anchored picture (no start picture, no last picture).
+Written 16:49 PST 2026-12-13, before any clip of this task exists and before one is opened. Never rewritten after the clips.
+
+Question
+Does LightX2V with a reference sheet go dark by itself, with no anchored picture, or only when a picture is anchored?
+
+Set-up
+- Box yyz2-d30u08, tree b5fe2096ada7 on build a29b7b89691c, 10 s (243 frames), 1344x768, seeds 42, 43, 44, 4 forwards,
+  raw clips (no host brightness step). One device job, one arm.
+- Arm noanc: MiniMaxH3TurboPipeline, transformer_ref + ref2v 4-step adapter v1.0, task ref2va, strength 1.0;
+  references = the sheet only (sheet.png with the ginger tabby); no start picture and no last picture.
+- Inputs: /home/smarton/fasth3/data/ref-cells-base/in-novel/ (sheet.png, prompt.txt), the inputs of tasks 1789 and 1802.
+- Noise: video and audio noise per seed equal to task 1789's and task 1802's clips (the request generator draws the
+  anchor's block first; the driver draws that block and drops it); the sheet's block from the same second generator
+  (seed + 3000003). The sha256 of each block is set beside task 1789's rows.
+- Beside it, read again from their raw frames: task 1789's sheet + start picture clip at 4 forwards and its plain
+  start-only twin, same seeds; and task 1802's rows as printed in CELLS-base.md.
+
+Lines (per seed)
+- dark by itself: the mean luma of frames 60-180 is more than 20 levels under the start picture's level 128.5
+  AND the clip is dark by the look at frames 8 / 24 / 60 / 120 / 180 / 235. Both must hold. Reported as k of 3 seeds.
+  (Luma: mean Y of the frame with a 16-pixel border left out, full range, as in task 1802's reader.)
+- reference held: the ginger cat by the look at the same six frames. Reported as k of 3 seeds.
+- Given beside, with no line: luma against 128.5 at frames 8 / 24 / 120, the luma curve, the clip's own frame 0 level
+  (the arm has no start picture, so its frame 0 is the model's own), still-area flicker at equal encode.
+- A changed scene is not a miss. No seconds row. A miss or an unclear look is reported as it is, never dropped.
+
+What each outcome leaves as the cause
+- dark on 2 or 3 of 3: the dark level comes with the reference recipe itself (reference transformer + ref2v adapter
+  with a sheet); an anchored picture is not needed for it.
+- dark on 0 or 1 of 3: the dark level needs an anchored picture beside the sheet; the cause sits in how the anchored
+  picture and the reference rows meet.
