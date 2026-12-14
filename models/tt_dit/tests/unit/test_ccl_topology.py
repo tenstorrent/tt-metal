@@ -19,9 +19,10 @@ from ...utils.check import assert_quality
 Ring, Linear = ttnn.Topology.Ring, ttnn.Topology.Linear
 
 
-def _manager(ring: list) -> CCLManager:
+def _manager(ring: list, shape: tuple = (4, 8), topology=None) -> CCLManager:
     """No device: `ring` is what the fabric resolves per axis (Linear on a 2-chip axis); Linear stays Linear."""
     manager = CCLManager.__new__(CCLManager)
+    manager.mesh_device, manager.topology = SimpleNamespace(shape=shape), topology
     manager._usable = lambda topology: list(ring) if topology is None else [topology] * len(ring)
     manager._topologies, manager._op_topologies = manager._usable(None), {}
     return manager
@@ -40,6 +41,19 @@ def test_set_topology_refuses_a_topology_the_axis_cannot_run(expect_error) -> No
     with expect_error(ValueError, "can't run"):
         manager.set_topology(CCLOp.REDUCE_SCATTER, Ring, 1)
     assert manager.get_topology(1, CCLOp.REDUCE_SCATTER) == Linear
+
+
+def test_reduce_scatter_rings_on_a_device_pair() -> None:
+    """On a 2-chip axis the strided and fused matmul reduce-scatters run Ring, unless the manager was asked for Linear;
+    every other op stays Linear there, and so does the manager's own reduce_scatter_minimal_async."""
+    manager = _manager([Ring, Linear], shape=(4, 2))
+    assert [manager.get_topology(1), manager.get_topology(1, CCLOp.REDUCE_SCATTER)] == [Linear, Ring]
+    assert manager._minimal_rs_topology(1) == Linear
+    manager.set_topology(CCLOp.REDUCE_SCATTER, Linear, 1)
+    assert manager.get_topology(1, CCLOp.REDUCE_SCATTER) == Linear
+    manager.set_topology(CCLOp.REDUCE_SCATTER, Ring, 1)
+    assert manager.get_topology(1, CCLOp.REDUCE_SCATTER) == Ring
+    assert _manager([Linear, Linear], shape=(4, 2), topology=Linear).get_topology(1, CCLOp.REDUCE_SCATTER) == Linear
 
 
 @pytest.mark.parametrize("topology", ["ring", ttnn.FabricType.TORUS_X], ids=["str", "fabric_type"])
@@ -102,9 +116,9 @@ _CELLS = [
 def test_get_topology_matches_the_ops(
     mesh_device: ttnn.MeshDevice, submesh_shape, axis, topology, expect_error
 ) -> None:
-    """The manager's topology on `axis` is `topology`, set_topology takes Ring only where that is Ring, a Ring request
-    warns about an axis that doesn't ring and raises when none does, and a reduce-scatter through the persistent buffers it sizes sums correctly.
-    """
+    """The manager's topology on `axis` is `topology`, set_topology takes a reduce-scatter Ring only where that is Ring
+    or the axis is a 2-chip pair, a Ring request warns about an axis that doesn't ring and raises when none does, and a
+    reduce-scatter through the persistent buffers it sizes sums correctly."""
     submesh = mesh_device.create_submesh(ttnn.MeshShape(*submesh_shape))
     if any(n == g for n, g in zip(submesh_shape, _GALAXY)):
         warnings = []
@@ -124,7 +138,7 @@ def test_get_topology_matches_the_ops(
     x = torch.randn(1, 1, 32, 32 * n)
     tt_x = tensor.from_torch(x, device=submesh)
     assert manager.get_topology(axis) == topology
-    if topology == Ring:
+    if topology == Ring or n == 2:
         manager.set_topology(CCLOp.REDUCE_SCATTER, Ring, axis)
     else:
         with expect_error(ValueError, "can't run"):
