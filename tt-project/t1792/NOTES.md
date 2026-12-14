@@ -273,3 +273,6 @@ Next run (the probe passed): `ls /home/smarton/fasth3/data/flash-authors-ref/row
   `defer` on the box and run `send1792.sh queue "<what is still open, in the ordered sequence>"`; start the watcher
   again (`ttp detach watch1792b --idle-ok "waits on the CPU renders" --step none -- bash
   tt-project/t1792/watch1792.sh <deadline epoch>`) and use its rc path in the probe.
+- 18:21 PST: `clips` is now tested end to end: clipcmp1792.py through fasth3-cpu on two of our own text clips (dense
+  as --ref, the -d2 clip as --ours, with --start) ended rc 0 in under a minute with 5 sheets, clipcmp.json and the
+  FINAL line; the dry folder is removed. Run 7123's hand-off (waiting, same probe) is written.
