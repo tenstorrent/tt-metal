@@ -35,8 +35,10 @@ from models.demos.deepseek_v3_d_p.tests.mistral_large_4_media import (
     DictReader,
     emulate_splice,
     hf_reference,
+    line_refs,
+    line_rows,
+    line_spans,
     pixtral_image_tokens,
-    pixtral_stored_rows,
     stored_value,
 )
 from models.demos.deepseek_v3_d_p.tt.runners.adapters.mistral_large_4 import (
@@ -51,6 +53,8 @@ HIDDEN = MistralLarge4Config.EMB_SIZE
 SP = STAGE_MESH_SHAPE[STAGE_SP_AXIS]  # 4
 CHUNK = MAX_CHUNK_SIZE  # 2560, the manifest's chunk
 CHUNK_LOCAL = CHUNK // SP  # 640
+# The largest image from here puts line 9 ([2514, 2569)) across the 2560 boundary of the stage's chunks.
+BOUNDARY_IMAGE_START = 2010
 MANIFEST = Path(__file__).resolve().parents[1] / "tt" / "runners" / "manifests" / "mistral_large_4_4x4.json"
 
 
@@ -58,7 +62,7 @@ def _rows(ref, hidden=HIDDEN):
     return np.zeros((ref.num_tokens, hidden), np.uint16)
 
 
-# --- The Pixtral image layout and what one ref per image must store ------------------------------------------------
+# --- The Pixtral image layout and one ref per [IMG] line ------------------------------------------------
 
 
 def test_the_image_layout_is_pixtrals():
@@ -81,70 +85,81 @@ def test_the_image_layout_is_pixtrals():
 
 def test_the_largest_image_spans_two_chunks():
     """A 1540-pixel image is 55 x 55 [IMG] tokens, 3080 positions with its breaks: more than one 2560-token chunk, so
-    its rows always cross a chunk boundary and two chunks' refs name it."""
+    its lines always cross a chunk boundary and two chunks' refs name it."""
     span = len(pixtral_image_tokens(MAX_IMAGE_TOKENS_A_SIDE, MAX_IMAGE_TOKENS_A_SIDE))
     assert (MAX_IMAGE_TOKENS_A_SIDE, span) == (55, 3080) and span > CHUNK
 
 
-def test_a_ref_over_the_whole_image_matches_the_models_img_only_scatter(expect_error):
-    """The model scatters the projector rows over the [IMG] positions only. One ref over the image's whole span, its
-    stored value holding [IMG_BREAK] / [IMG_END]'s token embeddings at their positions, gives the same embedding,
-    bit for bit, through the by-position plan at the stage's SP and chunk size. A value with any other row there
-    does not."""
+def test_line_spans_are_the_img_runs():
+    """line_spans covers exactly the image's [IMG] positions, one run of ``cols`` per line, [IMG_BREAK] / [IMG_END]
+    between them."""
+    for start, rows, cols in ((0, 1, 1), (7, 2, 3), (BOUNDARY_IMAGE_START, 55, 55)):
+        ids = torch.full((start + rows * (cols + 1),), IMG_END + 1)
+        ids[start:] = torch.tensor(pixtral_image_tokens(rows, cols))
+        covered = torch.zeros_like(ids, dtype=torch.bool)
+        for lo, hi in line_spans(start, rows, cols):
+            assert hi - lo == cols
+            covered[lo:hi] = True
+        assert torch.equal(covered, ids == IMG)
+
+
+def test_one_ref_per_line_matches_the_models_img_only_scatter(expect_error):
+    """The model scatters the projector rows over the [IMG] positions only. One ref per line, each line's stored value
+    its ``cols`` projector rows, gives the same embedding, bit for bit, through the by-position plan at the stage's SP
+    and chunk size, the line across the 2560 boundary named by both chunks. A whole-image value under a line's ref
+    is refused up front."""
     hidden, vocab = 64, 32
     g = torch.Generator().manual_seed(0)
     table = (torch.randn(vocab, hidden, generator=g) * 0.02).to(torch.bfloat16)
     chunks = [PrefillChunk(0, 0, CHUNK), PrefillChunk(0, CHUNK, 2 * CHUNK)]
     seq = torch.randint(IMG_END + 1, vocab, (2 * CHUNK,), generator=g)
-    images = [(100, 4, 6), (2000, MAX_IMAGE_TOKENS_A_SIDE, MAX_IMAGE_TOKENS_A_SIDE)]
-    refs, values, features = [], {}, []
+    images = [(100, 4, 6), (BOUNDARY_IMAGE_START, MAX_IMAGE_TOKENS_A_SIDE, MAX_IMAGE_TOKENS_A_SIDE)]
+    lines, values, features = [], {}, []
     for i, (start, rows, cols) in enumerate(images):
-        span = rows * (cols + 1)
-        seq[start : start + span] = torch.tensor(pixtral_image_tokens(rows, cols))
+        seq[start : start + rows * (cols + 1)] = torch.tensor(pixtral_image_tokens(rows, cols))
         image = (torch.randn(rows * cols, hidden, generator=g) * 0.02).to(torch.bfloat16)
         features.append(image)
-        key = bytes([i + 1]) * 32
-        values[key] = stored_value(pixtral_stored_rows(image, rows, cols, table))
-        refs += [
-            MediaRef(k, start, start + span, key)
-            for k, c in enumerate(chunks)
-            if start < c.actual_end and start + span > c.actual_start
-        ]
+        for r, (span, rows_r) in enumerate(zip(line_spans(start, rows, cols), line_rows(image, cols))):
+            key = bytes([i + 1, r]) * 16
+            values[key] = stored_value(rows_r)
+            lines.append((span, key))
+    refs = line_refs(chunks, lines)
     validate_media_refs(refs, chunks)
-    assert [r.chunk_index for r in refs] == [0, 0, 1]
+    crossing = [r for r in refs if r.start_pos < CHUNK < r.end_pos]
+    assert [(r.chunk_index, r.start_pos, r.end_pos) for r in crossing] == [(0, 2514, 2569), (1, 2514, 2569)]
+    assert len(refs) == 4 + MAX_IMAGE_TOKENS_A_SIDE + 1
     refs, rows_of, failed = fetch_media(DictReader(values), refs, image_rows(media_format, hidden))
     assert not failed
     want = hf_reference(table, seq, torch.cat(features))
     got = emulate_splice(table[seq.long()], refs, chunks, rows_of, SP, CHUNK_LOCAL)
     assert torch.equal(got.view(torch.int16), want.view(torch.int16))
 
-    # Stored [IMG]-rows-only values (no break / end rows) do not fit the ref: the token count is refused up front.
-    rows, cols = images[0][1:]
-    short = {bytes([1]) * 32: stored_value(features[0])}
-    with expect_error(ValueError, "stored value has 24 tokens, the ref names 28"):
-        ref = MediaRef(0, 100, 100 + rows * (cols + 1), bytes([1]) * 32)
-        fetch_media(DictReader(short), [ref], image_rows(media_format, hidden))
+    # A value with the whole image's [IMG] rows does not fit a line's ref: the token count is refused up front.
+    whole = {bytes([1]) * 32: stored_value(features[0])}
+    with expect_error(ValueError, "stored value has 24 tokens, the ref names 6"):
+        fetch_media(DictReader(whole), [MediaRef(0, 100, 106, bytes([1]) * 32)], image_rows(media_format, hidden))
 
 
 # --- The by-position plan at Mistral Large 4's stage shape --------------------------------------------------------
 
 
 def test_plan_places_an_image_across_the_chunk_boundary_on_the_stage():
-    """SP 4, 2560-token chunks, hidden 6144: the largest image from position 2000 fills chunk 0's tail and chunk 1's
-    head; each SP rank gets exactly the image positions it holds, in consecutive slots."""
+    """SP 4, 2560-token chunks, hidden 6144: the largest image's lines from position 2010 fill chunk 0's tail and chunk
+    1's head, line 9 in both; each SP rank gets exactly the [IMG] positions it holds, in consecutive slots."""
     chunks = [PrefillChunk(0, 0, CHUNK), PrefillChunk(0, CHUNK, 2 * CHUNK)]
-    span = MAX_IMAGE_TOKENS_A_SIDE * (MAX_IMAGE_TOKENS_A_SIDE + 1)
-    key = stub_media_key(span, 0)
-    refs = [MediaRef(0, 2000, 2000 + span, key), MediaRef(1, 2000, 2000 + span, key)]
+    n = MAX_IMAGE_TOKENS_A_SIDE
+    spans = line_spans(BOUNDARY_IMAGE_START, n, n)
+    refs = line_refs(chunks, [(span, stub_media_key(n, r)) for r, span in enumerate(spans)])
     validate_media_refs(refs, chunks)
+    assert len(refs) == n + 1
     plan = plan_media_splice(refs, chunks, _rows, SP, CHUNK_LOCAL, by_position=True)
     assert tuple(plan.lookup.shape) == (SP, 2 * CHUNK_LOCAL)
-    assert int(plan.is_img.sum()) == span
+    assert int(plan.is_img.sum()) == n * n
     per_rank = Counter()
     for rank, slot, rows in plan.runs:
         assert rows.shape[1] == HIDDEN
         per_rank[rank] += len(rows)
-    assert sum(per_rank.values()) == span
+    assert sum(per_rank.values()) == n * n
     # Each rank's slots are 1..count, so its lookup's largest slot is its image-row count.
     for rank in range(SP):
         assert int(plan.lookup[rank].max()) == per_rank[rank]
@@ -526,7 +541,7 @@ def test_the_splice_reads_the_reader_and_reports_a_bad_chunk(monkeypatch):
 
 def test_the_device_test_setup_matches_the_models_scatter():
     """test_mistral_large_4_media_splice.py's cases, built and spliced on host: the Pixtral-layout case equals the
-    model's [IMG]-only scatter, the stub case writes the stub's rows over every position its refs cover."""
+    model's [IMG]-only scatter, the stub case writes the stub's rows over every [IMG] line its refs cover."""
     from models.demos.deepseek_v3_d_p.tests import test_mistral_large_4_media_splice as device_test
 
     for mesh in ((1, 1), (4, 4)):
@@ -537,13 +552,13 @@ def test_the_device_test_setup_matches_the_models_scatter():
             natural = s.table[s.seq.long()]
             got = emulate_splice(natural, refs, s.chunks, rows_of, s.sp, s.chunk_local)
             assert torch.equal(got.view(torch.int16), s.want.view(torch.int16)), (mesh, pixtral)
-            # The ids the device would read, chip-major, are the image tokens wherever a ref covers them.
+            # The refs cover exactly the [IMG] positions, one ref per line (two for a line across the boundary).
             covered = torch.zeros_like(s.seq, dtype=torch.bool)
             for ref in s.refs:
                 covered[ref.start_pos : ref.end_pos] = True
-            image_ids = torch.tensor([IMG, IMG_BREAK, IMG_END])
-            assert bool(torch.isin(s.seq[covered], image_ids).all())
-            assert not bool(torch.isin(s.seq[~covered], image_ids).any())
+            assert torch.equal(covered, s.seq == IMG), (mesh, pixtral)
+            assert len({r.media_key for r in s.refs}) == sum(rows for _, rows, _ in device_test.CASES[mesh][1])
+            assert any(r.start_pos < s.chunks[1].actual_start < r.end_pos for r in s.refs), (mesh, pixtral)
 
 
 # --- Traced media at one chunk a forward: the model's fixed buffers, staged by prefill_chunk before each replay -------

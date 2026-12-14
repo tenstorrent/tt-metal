@@ -10,9 +10,11 @@ each row's ``cols`` [IMG] tokens then [IMG_BREAK], the last [IMG_BREAK] replaced
 positions, ``rows * cols`` of them [IMG]. The model (``MistralLarge4Model.get_placeholder_mask``) scatters the
 projector's ``rows * cols`` rows over the [IMG] positions only; [IMG_BREAK] and [IMG_END] keep their token embedding.
 
-A MediaRef is one contiguous span whose stored value has a row for every position, so the ref spans the whole image,
-breaks included, and the encoder service stores [IMG_BREAK] / [IMG_END]'s token-embedding rows at those positions
-(pixtral_stored_rows). Splicing such a value is the same as the model's [IMG]-only scatter, bit for bit.
+The prefill splice takes contiguous spans, so an image is one MediaRef per line: line ``r`` is the run of ``cols``
+[IMG] positions ``line_spans`` gives, and its stored value is the projector's ``cols`` rows of that line
+(``line_rows``), under its own media key. [IMG_BREAK] and [IMG_END] sit between the spans, are in no ref and no
+stored value, and keep their token embedding. A line that crosses a chunk boundary is named by both chunks' refs.
+Splicing the lines is the model's [IMG]-only scatter, bit for bit.
 """
 
 from __future__ import annotations
@@ -22,6 +24,7 @@ import torch
 
 from models.demos.common.prefill.chunk_layout import rotated_chunk_positions
 from models.demos.common.prefill.media.plan import plan_media_splice
+from models.demos.common.prefill.prefill_chunk import MediaRef
 from models.experimental.kimi_k3_moonvit_v2.service import format as media_format
 
 IMG, IMG_BREAK, IMG_END = 10, 12, 13
@@ -37,13 +40,26 @@ def pixtral_image_tokens(rows: int, cols: int) -> list[int]:
     return ids
 
 
-def pixtral_stored_rows(features: torch.Tensor, rows: int, cols: int, table: torch.Tensor) -> torch.Tensor:
-    """The rows an encoder service stores for one image under one MediaRef: ``features`` (``rows * cols`` projector
-    rows, bf16) at the [IMG] positions, the token embedding of [IMG_BREAK] / [IMG_END] (``table``'s rows) at theirs."""
-    ids = torch.tensor(pixtral_image_tokens(rows, cols))
-    out = table[ids].clone()
-    out[ids == IMG] = features
-    return out
+def line_spans(start: int, rows: int, cols: int) -> list[tuple[int, int]]:
+    """The [IMG] runs, one per line, of an image laid out from ``start``: [lo, hi) absolute positions."""
+    return [(start + r * (cols + 1), start + r * (cols + 1) + cols) for r in range(rows)]
+
+
+def line_rows(features: torch.Tensor, cols: int) -> list[torch.Tensor]:
+    """``features`` (``rows * cols`` projector rows, row-major) split into each line's stored rows."""
+    return list(features.split(cols))
+
+
+def line_refs(chunks, spans_and_keys) -> list[MediaRef]:
+    """One MediaRef per (chunk, line) the chunk overlaps, in chunk then position order, as the engine sends them.
+    ``spans_and_keys`` lists each line's ``((lo, hi), media_key)``."""
+    refs = [
+        MediaRef(k, lo, hi, key)
+        for k, c in enumerate(chunks)
+        for (lo, hi), key in spans_and_keys
+        if lo < c.actual_end and hi > c.actual_start
+    ]
+    return sorted(refs, key=lambda r: (r.chunk_index, r.start_pos))
 
 
 def stored_value(rows: torch.Tensor) -> memoryview:

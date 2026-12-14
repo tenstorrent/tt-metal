@@ -7,14 +7,16 @@ The splice runs as TtPrefillTransformer runs it (ByPositionMediaSplicing._splice
 embedding: fetch, plan, KimiMediaSplice), at Mistral Large 4's hidden size (6144) over a small random
 vocabulary. Two readers:
   * the stub reader (PREFILL_MEDIA_STUB_EMBEDDINGS=1's): every position a ref covers takes the stub's rows;
-  * fixed stored values in the Pixtral layout (mistral_large_4_media.py): the result must equal the model's own
-    [IMG]-only masked_scatter, [IMG_BREAK] / [IMG_END] keeping their token embedding.
+  * fixed stored values, one per [IMG] line of the Pixtral layout (mistral_large_4_media.py): the result must equal the
+    model's own [IMG]-only masked_scatter, [IMG_BREAK] / [IMG_END] keeping their token embedding.
+Both name one ref per line, as the engine does for this model; [IMG_BREAK] / [IMG_END] are in no ref.
 
 Hardware:
   * ``1x1``: one Blackhole p150 (no fabric).
         pytest models/demos/deepseek_v3_d_p/tests/test_mistral_large_4_media_splice.py -k 1x1
   * ``4x4``: one 4x4 Galaxy tray half, the model's stage mesh (SP 4 on axis 0, TP 4 on the ring), at the manifest's
-    2560-token chunks; a 55x55-token image (1540 px, the largest) crosses the boundary of two chunks.
+    2560-token chunks; a 55x55-token image (1540 px, the largest) crosses the boundary of two chunks, one of its
+    lines across it.
         models/demos/deepseek_v3_d_p/tests/run_4x4_stage_tests.sh -- \\
             models/demos/deepseek_v3_d_p/tests/test_mistral_large_4_media_splice.py -k 4x4
 
@@ -42,19 +44,22 @@ import torch
 import ttnn
 from models.demos.common.prefill.media.stub_keys import stub_media_key
 from models.demos.common.prefill.media.stub_reader import StubEmbeddingReader
-from models.demos.common.prefill.prefill_chunk import MediaRef, PrefillChunk, validate_media_refs
+from models.demos.common.prefill.prefill_chunk import PrefillChunk, validate_media_refs
 from models.demos.common.prefill.runners.runner_utils import SP_AXIS, TP_AXIS
 from models.demos.deepseek_v3_d_p.reference.mistral_large_4_config import MistralLarge4Config
 from models.demos.deepseek_v3_d_p.tests.fabric_profiles import torus_x_device_params
 from models.demos.deepseek_v3_d_p.tests.mistral_large_4_media import (
+    IMG,
     IMG_BREAK,
     IMG_END,
     MAX_IMAGE_TOKENS_A_SIDE,
     DictReader,
     chip_major_positions,
     hf_reference,
+    line_refs,
+    line_rows,
+    line_spans,
     pixtral_image_tokens,
-    pixtral_stored_rows,
     stored_value,
 )
 from models.demos.deepseek_v3_d_p.tt.media_prefill_runtime import TtMediaPrefillRuntime
@@ -69,14 +74,15 @@ TRACE_REGION_SIZE = 16 * 1024 * 1024  # one embed + splice capture
 VOCAB = 64  # small: the splice reads no vocabulary row past the image token ids
 CASES = {
     # mesh: (chunk size, the images as (first position, rows, cols), two chunks of one slot)
-    (1, 1): (256, [(20, 4, 6), (200, 3, 30)]),  # the second (93 positions) crosses the chunk boundary at 256
-    (4, 4): (2560, [(8, 2, 3), (2000, MAX_IMAGE_TOKENS_A_SIDE, MAX_IMAGE_TOKENS_A_SIDE)]),  # 3080 positions
+    (1, 1): (256, [(20, 4, 6), (200, 3, 30)]),  # the second's line [231, 261) crosses the chunk boundary at 256
+    # 3080 positions; line 9, [2514, 2569), crosses 2560
+    (4, 4): (2560, [(8, 2, 3), (2010, MAX_IMAGE_TOKENS_A_SIDE, MAX_IMAGE_TOKENS_A_SIDE)]),
 }
 
 
 def host_setup(mesh_shape, pixtral: bool) -> SimpleNamespace:
     """Everything a case builds before device work: two chunks of slot 0, the images in the Pixtral layout, one ref per
-    (chunk, image) it overlaps naming the whole image, the reader, the table, and the expected embedding."""
+    (chunk, [IMG] line) it overlaps, each line under its own key, the reader, the table, and the expected embedding."""
     sp = mesh_shape[SP_AXIS]
     chunk, images = CASES[tuple(mesh_shape)]
     chunk_local = chunk // sp
@@ -86,21 +92,20 @@ def host_setup(mesh_shape, pixtral: bool) -> SimpleNamespace:
     seq = torch.randint(IMG_END + 1, VOCAB, (2 * chunk,), generator=g)
     chunks = [PrefillChunk(0, 0, chunk), PrefillChunk(0, chunk, 2 * chunk)]
     stub = StubEmbeddingReader(media_format, HIDDEN)
-    values, refs, features = {}, [], []
+    values, lines, features = {}, [], []
     for i, (start, rows, cols) in enumerate(images):
-        span = rows * (cols + 1)
-        seq[start : start + span] = torch.tensor(pixtral_image_tokens(rows, cols))
+        seq[start : start + rows * (cols + 1)] = torch.tensor(pixtral_image_tokens(rows, cols))
+        spans = line_spans(start, rows, cols)
         if pixtral:
-            key = bytes([i + 1]) * 32
             image = (torch.randn(rows * cols, HIDDEN, generator=g) * 0.02).to(torch.bfloat16)
             features.append(image)
-            values[key] = stored_value(pixtral_stored_rows(image, rows, cols, table))
+            for r, (span, line) in enumerate(zip(spans, line_rows(image, cols))):
+                key = bytes([i + 1, r]) * 16
+                values[key] = stored_value(line)
+                lines.append((span, key))
         else:
-            key = stub_media_key(span, i)
-        for k, c in enumerate(chunks):
-            if start < c.actual_end and start + span > c.actual_start:
-                refs.append(MediaRef(k, start, start + span, key))
-    refs.sort(key=lambda r: (r.chunk_index, r.start_pos))
+            lines += [(span, stub_media_key(cols, len(lines) + r)) for r, span in enumerate(spans)]
+    refs = line_refs(chunks, lines)
     validate_media_refs(refs, chunks)
     if pixtral:
         reader = DictReader(values)
@@ -163,7 +168,9 @@ def composer_dims() -> tuple:
 def test_mistral_large_4_embed_splice_is_bit_exact(mesh_device, pixtral):
     mesh_shape = tuple(mesh_device.shape)
     s = host_setup(mesh_shape, pixtral)
-    assert int((s.seq == IMG_BREAK).sum()) and int((s.seq == IMG_END).sum()) == len({r.media_key for r in s.refs})
+    assert int((s.seq == IMG_BREAK).sum()) and int((s.seq == IMG_END).sum()) == len(CASES[mesh_shape][1])
+    assert len({r.media_key for r in s.refs}) == sum(rows for _, rows, _ in CASES[mesh_shape][1])
+    assert not any(bool((s.seq[r.start_pos : r.end_pos] != IMG).any()) for r in s.refs)
 
     embed = TtParallelEmbedding(
         mesh_device, vocab_size=VOCAB, emb_dim=HIDDEN, torch_weight=s.table, sp_axis=SP_AXIS, tp_axis=TP_AXIS

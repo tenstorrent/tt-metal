@@ -95,7 +95,9 @@ class MistralLarge4Adapter(MLAPrefillAdapter):
     # prefill_chunk stages each chunk's rows into fixed buffers before the replay (supports_traced_one_chunk_media);
     # Kimi-K3.1's packed traced media (supports_traced_media) does not apply. The reader is the media embedding store
     # (Mooncake), or the stub reader with PREFILL_MEDIA_STUB_EMBEDDINGS=1 (_open_media_reader). The Pixtral encoder is
-    # not started here: it is a separate service writing the rows.
+    # not started here: it is a separate service writing the rows. An image comes as one ref per line, the run of
+    # [IMG] tokens before each [IMG_BREAK] / [IMG_END], each line's rows stored under its own key; the break and end
+    # tokens are in no ref and keep their token embeddings, as in the model's [IMG]-only scatter.
     supports_media = True
     supports_traced_one_chunk_media = True
 
