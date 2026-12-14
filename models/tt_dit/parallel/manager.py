@@ -18,17 +18,6 @@ from ..utils.tensor import local_device_to_torch
 AG_LARGE_ROWS = 513
 
 
-def _deallocate_entry(entry):
-    # A flat [ping, pong] pair, or [[intermediate, output], ...] pairs where either half may be None.
-    if entry is None:
-        return
-    if isinstance(entry, (list, tuple)):
-        for item in entry:
-            _deallocate_entry(item)
-    else:
-        ttnn.deallocate(entry)
-
-
 _2D_FABRICS = {
     ttnn.FabricConfig.FABRIC_2D,
     ttnn.FabricConfig.FABRIC_2D_TORUS_X,

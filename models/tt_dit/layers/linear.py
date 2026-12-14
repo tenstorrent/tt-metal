@@ -439,7 +439,8 @@ class ColParallelLinear(Module):
 
         parallel_config_tp = parallel_config.tensor_parallel.factor if parallel_config is not None else 1
         needs_gather = x.padded_shape[-1] != weight.padded_shape[-2]  # If gathered, switch to non fused AGMM
-        # the request, not get_topology(axis): a TP pair never rings, yet a None or Ring request takes the fused op
+        # the request, not get_topology(axis): a TP pair never rings, yet a Ring request (or None with a ringing
+        # axis) takes the fused op
         if parallel_config_tp > 1 and self.ccl_manager.topology != ttnn.Topology.Linear and needs_gather:
             if not use_persistent_buffer:
                 ttnn.synchronize_device(self.mesh_device)

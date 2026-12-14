@@ -575,19 +575,22 @@ def test_no_chip_sets_is_dp4():
 
 
 @pytest.mark.parametrize(
-    ("mesh_shape", "tp_axis", "topology", "tp_rs"),
+    ("mesh_shape", "tp_axis", "topology", "fabric", "ring_axes", "request", "tp_rs"),
     [
-        ((2, 2), 1, "Linear", "Ring"),  # DP8's (2, 2) group: proj_out's reduce-scatter runs the fused 2-device Ring
-        ((4, 8), 0, "Linear", "Linear"),  # a 4-chip TP axis: a Linear request stays Linear
-        ((4, 2), 1, None, "Ring"),  # DP4: the default request already rings the pair's reduce-scatter
+        # DP8's (2, 2) group on FABRIC_1D: proj_out's reduce-scatter runs the fused 2-device Ring
+        ((2, 2), 1, "Linear", "FABRIC_1D", (), "Linear", "Ring"),
+        ((4, 8), 0, "Linear", "FABRIC_1D", (), "Linear", "Linear"),  # a 4-chip TP axis: a Linear request stays Linear
+        # DP4's (4, 2) group on FABRIC_1D_RING: the SP axis rings, so the default request reads Ring (what the fused
+        # all-gather matmul gate takes) and the pair rule rings the TP pair's reduce-scatter
+        ((4, 2), 1, None, "FABRIC_1D_RING", (0,), "Ring", "Ring"),
     ],
     ids=["dp8_pair", "linear_4x8", "dp4_default"],
 )
 def test_dit_ccl_manager_rings_the_reduce_scatter_on_a_linear_tp_pair(
-    monkeypatch, mesh_shape, tp_axis, topology, tp_rs
+    monkeypatch, mesh_shape, tp_axis, topology, fabric, ring_axes, request, tp_rs
 ):
-    """A real CCLManager without a device: no sub-device or semaphores, a FABRIC_1D fabric on which no axis wraps (as
-    on DP8's 2 x 4 block), and 2 forwarding links per pair."""
+    """A real CCLManager without a device: no sub-device or semaphores, `fabric` wrapping only `ring_axes`, and 2
+    forwarding links per pair."""
     import ttnn
 
     from ....parallel.manager import CCLManager, CCLOp
@@ -595,12 +598,18 @@ def test_dit_ccl_manager_rings_the_reduce_scatter_on_a_linear_tp_pair(
     monkeypatch.setattr(CCLManager, "_init_subdevice", lambda self: None)
     monkeypatch.setattr(CCLManager, "_init_semaphores", lambda self: None)
     monkeypatch.setattr(ttnn, "synchronize_device", lambda mesh_device: None)
-    monkeypatch.setattr(ttnn, "get_fabric_config", lambda mesh_device=None: ttnn.FabricConfig.FABRIC_1D)
-    monkeypatch.setattr(ttnn, "get_axis_topology", lambda mesh_device, fabric, axis: ttnn.Topology.Linear)
+    monkeypatch.setattr(ttnn, "get_fabric_config", lambda mesh_device=None: getattr(ttnn.FabricConfig, fabric))
+    monkeypatch.setattr(
+        ttnn,
+        "get_axis_topology",
+        lambda mesh_device, fabric, axis: ttnn.Topology.Ring if axis in ring_axes else ttnn.Topology.Linear,
+    )
     monkeypatch.setattr(ttnn, "get_num_links", lambda mesh_device, axis: 2)
     mesh = SimpleNamespace(shape=ttnn.MeshShape(*mesh_shape))
-    request = None if topology is None else getattr(ttnn.Topology, topology)
-    ccl = pl.dit_ccl_manager(mesh, num_links=2, topology=request, tp_axis=tp_axis)
+    ccl = pl.dit_ccl_manager(
+        mesh, num_links=2, topology=None if topology is None else getattr(ttnn.Topology, topology), tp_axis=tp_axis
+    )
+    assert ccl.topology == getattr(ttnn.Topology, request)  # what ColParallelLinear's fused all-gather gate reads
     assert ccl.get_topology(tp_axis, CCLOp.REDUCE_SCATTER) == getattr(ttnn.Topology, tp_rs)
     assert ccl.get_topology(tp_axis) == ttnn.Topology.Linear  # every other op on the TP axis stays a line
     if tp_rs == "Ring":
