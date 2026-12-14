@@ -2,8 +2,7 @@
 
 # SPDX-License-Identifier: Apache-2.0
 
-"""The OpenVDN linear branch's kernels on one chip vs float64 / the CPU reference (`reference_openvdn.py`,
-`reference_hybrid_openvdn.py`).
+"""The OpenVDN linear branch's kernels on one chip vs float64 / the CPU reference (the released code, `common.py`).
 
 fp32 kernels (statistics, alpha, the solve's transition, the scans, the gather) must reach the fp32 bars, the bf16
 outputs (features, the gated readout) the bf16 bars. The injection `B (I + A)^-1` and the chained state use INV_* and
@@ -22,12 +21,14 @@ import math
 import pytest
 import torch
 import torch.nn.functional as F
+from src.models.linear_attention.delta_rule import VdnDelta
+from src.models.linear_attention.features import LinearAttentionSepConv
+from src.models.linear_attention.scan import _run_scans, frame_statistics, gather_linear_state
+from src.models.softmax_attention.window import window_bounds
 
 import ttnn
 from models.tt_dit.models.transformers.openvdn import kernels_openvdn as kernels
-from models.tt_dit.tests.models.openvdn import reference_openvdn as ref
 from models.tt_dit.tests.models.openvdn.common import BF16_PCC, BF16_RMSE, CHUNK, FP32_PCC, FP32_RMSE, RADIUS, check
-from models.tt_dit.tests.models.openvdn.reference_hybrid_openvdn import LinearAttentionSepConv
 from models.tt_dit.utils import tensor
 
 # A device bf16 x bf16 -> fp32 matmul keeps ~3e-4 relative to |a||b| whatever the operand split, and the inverse's
@@ -281,9 +282,9 @@ def test_delta_solve(mesh_device, kind):
     gen = torch.Generator().manual_seed(9)
     frames = 35
     key, value, beta = _stats(frames, HEADS, TOKENS_PER_FRAME, kind, gen)
-    a_ref, b_ref = ref.frame_statistics(key, value, beta)
+    a_ref, b_ref = frame_statistics(key, value, beta)
     alpha = _alpha((frames, HEADS, HEAD_DIM), gen)
-    t_ref, j_ref = ref.vdn_factor_apply(alpha, a_ref, b_ref)
+    t_ref, j_ref = VdnDelta().factor_apply(alpha, a_ref, b_ref)
 
     (t_hi, t_lo), j = kernels.delta_solve(
         _to_device(a_ref, mesh_device),
@@ -315,10 +316,10 @@ def test_delta_solve_text(mesh_device):
     frames' outputs equal those of a launch without it, bit for bit; the text injection meets the INV bars."""
     gen = torch.Generator().manual_seed(10)
     frames, text_rows = 35, 64
-    a_ref, b_ref = ref.frame_statistics(*_stats(frames, HEADS, TOKENS_PER_FRAME, "correlated", gen))
-    ta_ref, tb_ref = ref.frame_statistics(*_stats(1, HEADS, text_rows, "correlated", gen))
+    a_ref, b_ref = frame_statistics(*_stats(frames, HEADS, TOKENS_PER_FRAME, "correlated", gen))
+    ta_ref, tb_ref = frame_statistics(*_stats(1, HEADS, text_rows, "correlated", gen))
     alpha = _alpha((frames, HEADS, HEAD_DIM), gen)
-    _, tj_ref = ref.vdn_factor_apply(torch.ones(1, HEADS, HEAD_DIM), ta_ref, tb_ref)
+    _, tj_ref = VdnDelta().factor_apply(torch.ones(1, HEADS, HEAD_DIM), ta_ref, tb_ref)
 
     a, b, ta, tb = (_to_device(x, mesh_device) for x in (a_ref, b_ref, ta_ref, tb_ref))
     alpha_tt = _alpha_device(alpha, mesh_device)
@@ -335,14 +336,15 @@ def test_delta_solve_text(mesh_device):
 @pytest.mark.parametrize("frames", [35, 102])
 @pytest.mark.parametrize("text_state", [False, True], ids=["zero_start", "text_start"])
 def test_frame_scan(mesh_device, frames, text_state):
-    """Forward and reverse scans vs the reference's `run_scans`, at 35 frames and 102 (error compounds through the
+    """Forward and reverse scans vs the reference's `_run_scans`, at 35 frames and 102 (error compounds through the
     serial recurrence); the transition as the delta solve writes it, bf16 hi and lo parts."""
     gen = torch.Generator().manual_seed(3)
     key, value, beta = _stats(frames, HEADS, TOKENS_PER_FRAME, "correlated", gen)
-    a_ref, b_ref = ref.frame_statistics(key, value, beta)
-    t_ref, j_ref = ref.vdn_factor_apply(_alpha((frames, HEADS, HEAD_DIM), gen), a_ref, b_ref)
+    a_ref, b_ref = frame_statistics(key, value, beta)
+    alpha = _alpha((frames, HEADS, HEAD_DIM), gen)
+    t_ref, j_ref = VdnDelta().factor_apply(alpha, a_ref, b_ref)
     start = 0.5 * j_ref[0] if text_state else None
-    prefix_ref, suffix_ref = ref.run_scans(t_ref, j_ref, start)
+    prefix_ref, suffix_ref = _run_scans(VdnDelta(), alpha, a_ref, b_ref, text_state=start)
 
     t_parts = tuple(_to_device(p, mesh_device, ttnn.bfloat16) for p in _split(t_ref.float()))
     start_tt = None if start is None else _to_device(start.unsqueeze(0), mesh_device)
@@ -372,12 +374,12 @@ def test_state_gather(mesh_device, text_state):
     gen = torch.Generator().manual_seed(4)
     total_frames = 37
     f = total_frames - 2
-    bounds = [(lo - 1, hi - 1) for lo, hi in ref.window_bounds(total_frames, RADIUS, CHUNK)[1:-1]]
+    bounds = [(lo - 1, hi - 1) for lo, hi in window_bounds(total_frames, RADIUS, CHUNK)[1:-1]]
     prefix = torch.randn(f, HEADS, HEAD_DIM, HEAD_DIM, generator=gen)
     suffix = torch.randn(f, HEADS, HEAD_DIM, HEAD_DIM, generator=gen)
     alpha = _alpha((f, HEADS, HEAD_DIM), gen)
     start = torch.randn(HEADS, HEAD_DIM, HEAD_DIM, generator=gen) if text_state else None
-    expected = ref.gather_linear_state(prefix.double(), suffix.double(), alpha.double(), bounds, start)
+    expected = gather_linear_state(prefix.double(), suffix.double(), alpha.double(), bounds, text_state=start)
 
     hi, lo = kernels.state_gather(
         _to_device(prefix, mesh_device),
@@ -450,17 +452,16 @@ def test_linear_state_chain(mesh_device):
     gen = torch.Generator().manual_seed(5)
     total_frames, text_rows, slot = 14, 128, 1024
     f = total_frames - 2
-    bounds = [(lo - 1, hi - 1) for lo, hi in ref.window_bounds(total_frames, RADIUS, CHUNK)[1:-1]]
+    bounds = [(lo - 1, hi - 1) for lo, hi in window_bounds(total_frames, RADIUS, CHUNK)[1:-1]]
     key, value, beta = _stats(f, HEADS, TOKENS_PER_FRAME, "correlated", gen)
     t_key, t_value, t_beta = _stats(1, HEADS, text_rows, "correlated", gen)
     alpha = _alpha((f, HEADS, HEAD_DIM), gen)
 
-    a_ref, b_ref = ref.frame_statistics(key, value, beta)
-    ta_ref, tb_ref = ref.frame_statistics(t_key, t_value, t_beta)
-    text_ref = 0.5 * ref.vdn_factor_apply(torch.ones(1, HEADS, HEAD_DIM), ta_ref, tb_ref)[1][0]
-    t_ref, j_ref = ref.vdn_factor_apply(alpha, a_ref, b_ref)
-    prefix_ref, suffix_ref = ref.run_scans(t_ref, j_ref, text_ref)
-    expected = ref.gather_linear_state(prefix_ref, suffix_ref, alpha, bounds, text_ref)
+    a_ref, b_ref = frame_statistics(key, value, beta)
+    ta_ref, tb_ref = frame_statistics(t_key, t_value, t_beta)
+    text_ref = 0.5 * VdnDelta().factor_apply(torch.ones(1, HEADS, HEAD_DIM), ta_ref, tb_ref)[1][0]
+    prefix_ref, suffix_ref = _run_scans(VdnDelta(), alpha, a_ref, b_ref, text_state=text_ref)
+    expected = gather_linear_state(prefix_ref, suffix_ref, alpha, bounds, text_state=text_ref)
 
     def statistics(k, v, b, stride):
         beta_rows = _to_device(_beta_rows(b, 0, stride, k.shape[0] * stride), mesh_device, ttnn.bfloat16)
@@ -496,7 +497,7 @@ def test_conv_features(mesh_device, proj):
             getattr(conv, f"{name}_tm").weight.copy_(torch.randn(channels, 1, 5, generator=gen) / 5**0.5)
     x = tokens.float()
     if proj != "q":
-        x = conv.apply_conv(proj, x, f, (gh, gw))
+        x = conv.apply(proj, x, f, (gh, gw))
     x = F.silu(x)
     if proj != "v":
         x = F.normalize(x, dim=-1, eps=1e-6)

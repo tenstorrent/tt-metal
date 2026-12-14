@@ -59,12 +59,12 @@ from models.tt_dit.tests.models.minimax_h3.common_av import (
     warm_quietly,
     write_artifacts,
 )
-from models.tt_dit.tests.models.openvdn import reference_hybrid_openvdn as ref_h
 from models.tt_dit.tests.models.openvdn.common import (
     CHUNK,
     RADIUS,
     Packing,
     bf16,
+    hybrid_attention,
     layouts,
     parallel,
     randomize_hybrid,
@@ -131,7 +131,7 @@ def test_openvdn_block_performance(mesh_device: ttnn.MeshDevice, traced: bool) -
     torch.manual_seed(7)
     block = TorchMiniMaxH3Block(**REAL_BLOCK_CONFIG)
     randomize_norm_weights(block)
-    block.attn = ref_h.HybridAttention(block.attn, HIDDEN, radius=RADIUS, chunk=CHUNK)
+    block.attn = hybrid_attention(block.attn, HIDDEN)
     randomize_hybrid(block.attn, gen)
     state = round_params(block).eval().state_dict()
     del block

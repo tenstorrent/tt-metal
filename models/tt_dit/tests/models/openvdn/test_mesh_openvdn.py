@@ -11,7 +11,7 @@ weights rounded to bf16 (the checkpoint's dtype); the reference runs in fp32. Th
 block loop runs on two such layouts of one padded length against its own eager output.
 
 Run: pytest models/tt_dit/tests/models/openvdn/test_mesh_openvdn.py
-Needs the pinned diffusers (models/tt_dit/models/MiniMaxH3.md, "Setup").
+Needs the OpenVDN reference package and the pinned diffusers (`common.py`).
 """
 
 from __future__ import annotations
@@ -33,7 +33,6 @@ from models.tt_dit.tests.models.minimax_h3.common import (
     packed_layout,
     randomize_norm_weights,
 )
-from models.tt_dit.tests.models.openvdn import reference_hybrid_openvdn as ref_h
 from models.tt_dit.tests.models.openvdn.common import (
     BF16_PCC,
     BF16_RMSE,
@@ -43,6 +42,7 @@ from models.tt_dit.tests.models.openvdn.common import (
     Packing,
     bf16,
     check,
+    hybrid_attention,
     layouts,
     parallel,
     randomize_hybrid,
@@ -118,7 +118,7 @@ def test_hybrid_attention_mesh(mesh_device: ttnn.MeshDevice) -> None:
         hidden_size=HIDDEN, heads=HEADS, dim_head=HEAD_DIM, qk_norm_eps=REAL_BLOCK_CONFIG["qk_norm_eps"]
     )
     randomize_norm_weights(orig)
-    model = ref_h.HybridAttention(orig, HIDDEN, radius=RADIUS, chunk=CHUNK)
+    model = hybrid_attention(orig, HIDDEN)
     randomize_hybrid(model, gen)
     model = round_params(model).eval()
 
@@ -130,6 +130,7 @@ def test_hybrid_attention_mesh(mesh_device: ttnn.MeshDevice) -> None:
     for num_text in (NUM_TEXT, 0):
         ref_layout, tt_layout = layouts(num_text=num_text, num_audio=NUM_AUDIO, num_frames=NUM_FRAMES, grid=GRID)
         model.layout = ref_layout
+        model.enable_text_state = num_text > 0
         packing = Packing(mesh_device, tt_layout)
         rope, (tt_cos, tt_sin), _, _ = _rope(mesh_device, packing, num_text)
         if tt_model is None:
@@ -173,7 +174,7 @@ def test_transformer_block_mesh(mesh_device: ttnn.MeshDevice) -> None:
     torch.manual_seed(7)
     block = TorchMiniMaxH3Block(**REAL_BLOCK_CONFIG)
     randomize_norm_weights(block)
-    block.attn = ref_h.HybridAttention(block.attn, HIDDEN, radius=RADIUS, chunk=CHUNK)
+    block.attn = hybrid_attention(block.attn, HIDDEN)
     randomize_hybrid(block.attn, gen)
     block = round_params(block).eval()
     ref_layout, tt_layout = layouts(num_text=NUM_TEXT, num_audio=NUM_AUDIO, num_frames=NUM_FRAMES, grid=GRID)
@@ -231,7 +232,7 @@ def test_transformer_traced_layouts(mesh_device: ttnn.MeshDevice) -> None:
     torch_model = TorchMiniMaxH3Transformer(**TRANSFORMER_CONFIG, rope_freq_dim=ROPE_FREQ_DIM, rope_theta=ROPE_THETA)
     randomize_norm_weights(torch_model)
     block = torch_model.transformer_blocks[0]
-    block.attn = ref_h.HybridAttention(block.attn, HIDDEN, radius=RADIUS, chunk=CHUNK)
+    block.attn = hybrid_attention(block.attn, HIDDEN)
     randomize_hybrid(block.attn, gen)
     state = round_params(torch_model).state_dict()
     del torch_model, block

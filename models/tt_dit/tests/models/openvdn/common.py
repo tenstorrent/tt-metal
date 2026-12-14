@@ -3,7 +3,10 @@
 # SPDX-License-Identifier: Apache-2.0
 
 """Shared pieces of the OpenVDN tests: accuracy bars and checks, reference-model setup, the 4x8 parallel config and
-the frame-aligned packing the device takes."""
+the frame-aligned packing the device takes.
+
+The torch reference is the released code, OpenVDN/vdn-minimax-h3 @e262cb57 (top-level package `src`), on PYTHONPATH
+with triton and the pinned diffusers: see the OpenVDN entry in tests/pipeline_reorg/models_unit_tests.yaml."""
 
 from __future__ import annotations
 
@@ -11,13 +14,13 @@ import math
 
 import torch
 from loguru import logger
+from src.models.sequence_layout import SequenceLayout
 
 import ttnn
 from models.tt_dit.models.transformers.openvdn.hybrid_attention_openvdn import HybridLayout
 from models.tt_dit.parallel.config import DiTParallelConfig, ParallelFactor
 from models.tt_dit.parallel.manager import CCLManager
 from models.tt_dit.tests.models.minimax_h3.common import fabric_topology
-from models.tt_dit.tests.models.openvdn import reference_hybrid_openvdn as ref_h
 from models.tt_dit.utils import tensor
 
 FP32_PCC, FP32_RMSE = 0.99999, 0.005
@@ -28,6 +31,8 @@ BF16_PCC, BF16_RMSE = 0.9999, 0.01
 GLOBAL_ROWS_RMSE = 0.02
 
 CHUNK, RADIUS = 5, 1  # the released checkpoints: c1 window, anchor frames dense both ways
+# ...and their linear branch: the exact delta-rule solve, the short conv on k and v.
+LINEAR_BRANCH = dict(delta_rule="vdn_solve", short_conv=("k", "v"))
 TP_AXIS, SP_AXIS = 0, 1
 
 
@@ -59,7 +64,22 @@ def round_params(module: torch.nn.Module) -> torch.nn.Module:
     return module
 
 
-def randomize_hybrid(model: ref_h.HybridAttention, gen: torch.Generator) -> None:
+def hybrid_attention(orig_attn: torch.nn.Module, hidden_size: int) -> torch.nn.Module:
+    """The reference `HybridAttention` around a diffusers `MiniMaxH3Attention`, as the released checkpoints run it."""
+    from src.models.hybrid_attention import HybridAttention  # imports the pinned diffusers
+
+    return HybridAttention(
+        orig_attn,
+        hidden_size,
+        radius=RADIUS,
+        chunk=CHUNK,
+        anchor_frames="both",
+        enable_text_state=True,
+        **LINEAR_BRANCH,
+    )
+
+
+def randomize_hybrid(model: torch.nn.Module, gen: torch.Generator) -> None:
     """A live softmax gate (it initialises to a constant 0.99) and a non-trivial branch norm."""
     model.softmax_gate.up.weight.data = 0.02 * torch.randn(model.softmax_gate.up.weight.shape, generator=gen)
     norm = model.linear_attention.norm.weight
@@ -80,7 +100,7 @@ def parallel(mesh_device: ttnn.MeshDevice) -> tuple[CCLManager, DiTParallelConfi
 
 def layouts(
     *, num_text: int, num_audio: int, num_frames: int, grid: tuple[int, int]
-) -> tuple[ref_h.SequenceLayout, HybridLayout]:
+) -> tuple[SequenceLayout, HybridLayout]:
     """The reference's and the device's view of a packed `[text, audio, video]` sequence."""
     common = dict(
         seq_len=num_text + num_audio + num_frames * grid[0] * grid[1],
@@ -91,7 +111,7 @@ def layouts(
         text_start=0,
         text_len=num_text,
     )
-    return ref_h.SequenceLayout(tokens_per_frame=grid[0] * grid[1], **common), HybridLayout(**common)
+    return SequenceLayout(tokens_per_frame=grid[0] * grid[1], **common), HybridLayout(**common)
 
 
 class Packing:

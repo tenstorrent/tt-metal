@@ -2,7 +2,7 @@
 
 # SPDX-License-Identifier: Apache-2.0
 
-"""The OpenVDN linear branch on one chip vs the CPU reference (`reference_hybrid_openvdn.py`), as the released
+"""The OpenVDN linear branch on one chip vs the CPU reference (the released code, `common.py`), as the released
 checkpoints run it: anchor frames skipped, both scans from the text state. Its pieces are tested in
 `test_ops_openvdn.py`; inside the hybrid attention it runs on the mesh (`test_mesh_openvdn.py`).
 
@@ -18,13 +18,22 @@ from __future__ import annotations
 
 import pytest
 import torch
+from src.models.linear_attention import BidirectionalLinearBranch
+from src.models.softmax_attention.window import window_bounds
 
 import ttnn
 from models.tt_dit.models.transformers.openvdn.linear_branch_openvdn import OpenVDNLinearBranch, RowInputs
 from models.tt_dit.tests.models.minimax_h3.common import REAL_BLOCK_CONFIG
-from models.tt_dit.tests.models.openvdn import reference_hybrid_openvdn as ref_h
-from models.tt_dit.tests.models.openvdn.common import BF16_PCC, BF16_RMSE, CHUNK, RADIUS, bf16, check, round_params
-from models.tt_dit.tests.models.openvdn.reference_openvdn import window_bounds
+from models.tt_dit.tests.models.openvdn.common import (
+    BF16_PCC,
+    BF16_RMSE,
+    CHUNK,
+    LINEAR_BRANCH,
+    RADIUS,
+    bf16,
+    check,
+    round_params,
+)
 from models.tt_dit.utils import tensor
 
 HIDDEN = REAL_BLOCK_CONFIG["hidden_size"]
@@ -44,9 +53,9 @@ ROWS = NUM_TEXT + GAP + NUM_FRAMES * SLOT
 ONE_CHIP = pytest.mark.parametrize("mesh_device", [(1, 1)], indirect=True)
 
 
-def _branch() -> ref_h.BidirectionalLinearBranch:
+def _branch() -> BidirectionalLinearBranch:
     torch.manual_seed(0)
-    branch = ref_h.BidirectionalLinearBranch(HIDDEN, HEADS, HEAD_DIM)
+    branch = BidirectionalLinearBranch(HIDDEN, HEADS, HEAD_DIM, **LINEAR_BRANCH)
     branch.norm.weight.data = 1.0 + 0.5 * torch.randn(HEAD_DIM)
     return round_params(branch).eval()
 
