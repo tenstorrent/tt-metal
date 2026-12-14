@@ -7,6 +7,7 @@ import contextlib
 import json
 import os
 import random
+import shutil
 import subprocess
 from datetime import datetime
 from functools import partial
@@ -153,7 +154,7 @@ class CIv2ModelDownloadUtils_:
                     dst = download_dir.joinpath(*[d for d in parts[:-1][5:] if d], parts[-1])
                     dst.parent.mkdir(parents=True, exist_ok=True)
                     if not dst.exists():
-                        dst.symlink_to(src)
+                        shutil.copyfile(src, dst)
                 return download_dir / Path(model_path)
             logger.info(f"{ci_data_path} not found, downloading from {endpoint}")
 
