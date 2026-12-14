@@ -1,0 +1,142 @@
+{
+ "what": "task 1901 job a1: Flash t2va worker, job kinds alternated in one process; a new prompt, new pictures and a new seed (51-62) on every clip; pictures: three source pairs of our own (fA, fB, fC) and changed copies of them (fD, fE, fF mirrored; fG mirrored and dimmed); the last three clips sync the device at each stage mark",
+ "sets": {
+  "fA": {
+   "prompt": "@/mnt/raid/smarton/fasth3-t1793/in/voice/prompt.txt",
+   "first": "/mnt/raid/smarton/fasth3-t1793/in/voice/first.png",
+   "last": "/mnt/raid/smarton/fasth3-t1793/in/voice/last.png"
+  },
+  "fB": {
+   "prompt": "A cat sits beside a red postbox on a cobbled old-town street and watches people walk past. It stands up, stretches and trots along the pavement toward a bakery door while a bicycle rolls by in the background. A passerby says: \"Look at that, the cat is off to buy its own breakfast again.\" Late afternoon sun, steady tracking shot.",
+   "first": "/mnt/raid/smarton/fasth3-d30u08/t1857/in-B/first.png",
+   "last": "/mnt/raid/smarton/fasth3-d30u08/t1857/in-B/last.png"
+  },
+  "fC": {
+   "prompt": "A cat walks slowly between rows of potted plants in a garden center and stops to sniff a tall fern. Sunlight falls through the glass roof and a watering can drips beside the path. A gardener off screen says: \"Mind the seedlings, little one, they only came in this morning.\" The cat looks up and then walks on. Bright daylight, slow dolly shot.",
+   "first": "/mnt/raid/smarton/fasth3-d30u08/t1857/in-A/first.png",
+   "last": "/mnt/raid/smarton/fasth3-d30u08/t1857/in-A/last.png"
+  },
+  "fD": {
+   "prompt": "A cat pads along a quiet greenhouse aisle, brushes against a clay pot and pauses under a hanging basket of ivy. Water drips from a hose onto the stone floor and a radio plays softly somewhere behind the shelves. A woman's voice says: \"There you are, I wondered who had been rearranging my tomatoes.\" The cat blinks and strolls away. Soft daylight, gentle handheld shot.",
+   "first": "/mnt/raid/smarton/fasth3-d30u08/t1901/in/D/first.png",
+   "last": "/mnt/raid/smarton/fasth3-d30u08/t1901/in/D/last.png"
+  },
+  "fE": {
+   "prompt": "A cat waits on the kerb of a narrow market street, flicks its tail and then crosses between two parked scooters toward a fish stall. Awnings flap in the breeze and a church bell rings twice in the distance. The fishmonger laughs and says: \"Right on time, as always, and never once with any money.\" Warm evening light, low tracking shot.",
+   "first": "/mnt/raid/smarton/fasth3-d30u08/t1901/in/E/first.png",
+   "last": "/mnt/raid/smarton/fasth3-d30u08/t1901/in/E/last.png"
+  },
+  "fF": {
+   "prompt": "@/mnt/raid/smarton/fasth3-d30u08/t1901/in/F/prompt.txt",
+   "first": "/mnt/raid/smarton/fasth3-d30u08/t1901/in/F/first.png",
+   "last": "/mnt/raid/smarton/fasth3-d30u08/t1901/in/F/last.png"
+  },
+  "fG": {
+   "prompt": "A cat steps out from behind a stack of wooden crates in a plant nursery, yawns widely and hops onto a low bench between trays of herbs. Bees drift over the lavender and a wind chime rings by the open door. A man calls from outside: \"If you are sleeping on the basil again, at least leave room for the customers.\" Hazy morning light, slow pan.",
+   "first": "/mnt/raid/smarton/fasth3-d30u08/t1901/in/G/first.png",
+   "last": "/mnt/raid/smarton/fasth3-d30u08/t1901/in/G/last.png"
+  },
+  "t1": {
+   "prompt": "A woman in a yellow raincoat stands on a wooden pier at dawn and looks out over a calm grey lake. Mist drifts low across the water and a small red boat rocks gently beside her. She turns to the camera, smiles and says: \"The early ferry leaves at seven, so we should walk down to the dock now.\" Soft morning light, handheld camera, natural colors."
+  },
+  "t2": {
+   "prompt": "An old man in a green wool sweater sits at a workbench in a small clock shop and holds a brass pocket watch up to the lamp. Dozens of clocks tick on the wall behind him. He looks into the camera and says: \"This one has kept good time for ninety years and it will keep it for ninety more.\" Warm lamp light, slow push in, shallow depth of field."
+  },
+  "t3": {
+   "prompt": "A young baker in a flour-dusted apron slides a tray of round loaves out of a brick oven and sets it on a long wooden table. Steam rises in the cool air of the bakery and a window behind her shows a street still dark before sunrise. She wipes her hands, looks up and says: \"Give them ten minutes, the crust needs to sing before we cut one.\" Warm oven glow, static wide shot."
+  },
+  "t4": {
+   "prompt": "A boy in a blue jacket crouches at the edge of a tide pool on a rocky beach and points at a small orange crab moving between the stones. Waves break behind him and gulls circle over a white lighthouse on the headland. He turns to the camera and says: \"He keeps hiding under the same rock, I think that one is his house.\" Overcast daylight, slow zoom in."
+  },
+  "t5": {
+   "prompt": "A train conductor in a dark uniform walks down the aisle of an old carriage and checks the brass luggage racks while fields of yellow rapeseed slide past the windows. A kettle rattles in the small galley at the end of the car. She stops, smiles at a passenger and says: \"We reach the coast in twenty minutes, the sea will be on your left.\" Bright afternoon light, steady follow shot."
+  }
+ },
+ "clips": [
+  {
+   "kind": "fl",
+   "tag": "first_of_process",
+   "set": "fA",
+   "seed": 51,
+   "sync": 0,
+   "ungated": 1
+  },
+  {
+   "kind": "text",
+   "tag": "text_1_first_text",
+   "set": "t1",
+   "seed": 52,
+   "sync": 0
+  },
+  {
+   "kind": "fl",
+   "tag": "fl_after_text_1",
+   "set": "fB",
+   "seed": 53,
+   "sync": 0
+  },
+  {
+   "kind": "text",
+   "tag": "text_after_fl_2",
+   "set": "t2",
+   "seed": 54,
+   "sync": 0
+  },
+  {
+   "kind": "fl",
+   "tag": "fl_after_text_2",
+   "set": "fC",
+   "seed": 55,
+   "sync": 0
+  },
+  {
+   "kind": "text",
+   "tag": "text_after_fl_3",
+   "set": "t3",
+   "seed": 56,
+   "sync": 0
+  },
+  {
+   "kind": "text",
+   "tag": "text_after_text",
+   "set": "t4",
+   "seed": 57,
+   "sync": 0
+  },
+  {
+   "kind": "fl",
+   "tag": "fl_after_text_3",
+   "set": "fD",
+   "seed": 58,
+   "sync": 0
+  },
+  {
+   "kind": "fl",
+   "tag": "fl_after_fl",
+   "set": "fE",
+   "seed": 59,
+   "sync": 0
+  },
+  {
+   "kind": "text",
+   "tag": "text_after_fl_sync",
+   "set": "t5",
+   "seed": 60,
+   "sync": 1
+  },
+  {
+   "kind": "fl",
+   "tag": "fl_after_text_sync",
+   "set": "fF",
+   "seed": 61,
+   "sync": 1
+  },
+  {
+   "kind": "fl",
+   "tag": "fl_after_fl_sync",
+   "set": "fG",
+   "seed": 62,
+   "sync": 1
+  }
+ ]
+}
