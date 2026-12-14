@@ -96,3 +96,29 @@ Next, in this order:
   `@CLIP@`; send with `ttp note --to ltx-rt-mac --reply 93374bac1f7430fe`). Serving draft: `note-serving.txt` (`@SHA@`, `@JOBS@`).
   origin/ltx-rt re-fetched 13:45 PST: still 91b739f8f40b. Root commits: 36acc38bcae3 (reader), 186527d3492f (draft + partial rows).
   The rows file and `broker/land1.*` change when job 332 ends: tp-commit them again.
+
+## State at 13:58 PST 12-14: LANDED, only the clip is open
+
+- Landed: 866e64f2e43c is the ltx-rt tip since 13:56 PST (`ttp checks` passed 13:54 PST; `ttp push` marker
+  `tt-project/state/pushes/t1913-20261214-215441-2959999.json`, "pushed 866e64f2e43c... to origin/ltx-rt"). The first push
+  try was refused only because the worktree had been switched back to the task branch too early.
+- Device proof (pass): broker jobs 330 (280 s) + 332 (361 s) on yyz2-d30u08, tag land1, F=1, serving's device set, this
+  head's Python on a build of tip 91b739f8f40b: 5 of 5 cases, all 45 compare lines identical to job 317, fixed shape = own
+  length after the change in all five, weight cache unchanged (175 files, digest 5f56e40cac61), clean close. Rows:
+  `tt-project/t1913/land1.loc.jsonl`, `land1.compare.txt`, `job317.compare.txt`. Box-hours rows of both jobs are written.
+- Done after the landing: task 1909 recorded as superseded by 866e64f2e43c; the `landed:` note; serving told (note
+  482526b4cf1ccfb3, reply to 7879e336769ab439: clip queued, its row follows); ltx-rt-mac told (note 389ff876bf2bcc7e, reply
+  to 93374bac1f7430fe; queued until its machine is reachable). Sent texts: `tt-project/t1913/note-*.out.txt`.
+- Open: the clip (LightX2V 10 s, a voice + first + last pictures) = broker job 335, queued since 13:49 PST (detached
+  `t1913-job3`, rc in `tt-project/state/runs/7509/t1913-job3.rc`). `tt-project/t1913/after-clip.sh` (the wait's on_pass_cmd)
+  writes `tt-project/t1913/land1.after-clip.txt` and commits the records.
+
+Next (the wake after job 335 ended)
+1. Read `tt-project/t1913/land1.after-clip.txt` (run `after-clip.sh` from the root if it is missing). rc 0 with a clip row:
+   the clip ran on the exact head. rc 7: the clip did not fit again (say so; do not send a fourth time unless the wait was
+   short). rc 6: quote the last 20 log lines and the first error line.
+2. One line to serving with the clip's outcome: `ttp note --reply 7879e336769ab439 "..."` (ends `[Authored by AI]`), and a
+   `ttp note` for the project. Check the box-hours row of job 335; `tp-commit --check` lists none of mine.
+3. result.json `done`: `message` for the chat (landed commit with link, device row, what is not covered, the clip),
+   `no_push` "landed by my own ttp push from the land branch: 866e64f2e43c", `self_check` kept from the draft, ledger entry
+   #10645 open until 2026-12-21 (the kit and rows on yyz2-d30u08), order o942 changed nothing here.
