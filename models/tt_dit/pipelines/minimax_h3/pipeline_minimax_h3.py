@@ -543,7 +543,8 @@ class _BucketState:
     The dynamic-length pipeline keeps a single one, rebound at the live padded length per request.
 
     Its values depend only on the request's shape (`shape_key`), so a request of the shape they were
-    last written for reuses them without rebuilding or uploading anything."""
+    last written for rebuilds nothing: it uploads nothing either while the device copies are trusted, and
+    uploads the kept host tensors again where a trace replay may have overwritten them."""
 
     rope_cos: StateTensor = field(default_factory=StateTensor)
     rope_sin: StateTensor = field(default_factory=StateTensor)
@@ -556,6 +557,8 @@ class _BucketState:
     # Warm with the swept table at the rows `agmm_balanced_rows` pins too (a request `_balanced_pins_at` turns down).
     warm_table: bool = False
     shape_key: tuple | None = None
+    # The shape's tables as host tensors, by field name; kept only beside device copies that are not trusted.
+    host_tables: dict[str, ttnn.Tensor] | None = None
     tile_rows: bool = False
     # The rung's VSA pre-pass; each request writes its geometry into it in place, so the rung's trace replays.
     vsa_prepass: VSAPrepass | None = None
@@ -566,6 +569,15 @@ class _BucketState:
         if self.tile_rows:
             tensors += [self.adaln_tile_map, self.adaln_expanded]
         return self.shape_key == shape_key and all(tensor.keeps_value for tensor in tensors)
+
+    def kept_tables(self, shape_key: tuple) -> dict[str, ttnn.Tensor] | None:
+        """The host tensors a request of this shape uploads again instead of building them."""
+        return self.host_tables if self.shape_key == shape_key else None
+
+    def keep(self, shape_key: tuple, host_tables: dict[str, ttnn.Tensor]) -> None:
+        """Record the shape the tensors were written for, with its host tensors unless every copy is trusted."""
+        self.shape_key = shape_key
+        self.host_tables = None if self.holds(shape_key) else host_tables
 
 
 @dataclass(frozen=True)
@@ -2213,7 +2225,7 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
         if not self._transformer.is_loaded():
             # Per-shape tensors are reused only for as long as the weights they were bound beside stay loaded.
             for state in (*self._buckets.values(), self._request_state):
-                state.shape_key = None
+                state.shape_key = state.host_tables = None
             self._index_shape_key = None
         self._load_resident(self._transformer)
         return self._transformer
@@ -2241,7 +2253,8 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
     def _device_metadata(
         self, layout: MiniMaxH3PackedSequence, padded_len: int, vsa_geometry: MiniMaxH3VSAGeometry | None = None
     ) -> tuple[ttnn.Tensor, ttnn.Tensor]:
-        """Rotary tables for the padded global sequence, sharded on SP the way the model fractures it.
+        """Rotary tables for the padded global sequence as host tensors, sharded on SP the way the model
+        fractures it.
 
         Pad rows are excluded from attention by ring attention's `logical_n`, so their rotary values
         are arbitrary --- but they must exist, hence the zero tail rather than a shorter table.
@@ -2260,20 +2273,19 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
         def seq_sharded(t):
             # tt_dit's own from_torch, not ttnn's: `mesh_axes` is the wrapper's mesh-distribution
             # spec, and the row axis is fractured on SP exactly as the model fractures the sequence.
-            table = from_torch(
+            return from_torch(
                 t.reshape(1, 1, padded_len, rotary_dim),
                 device=self.mesh_device,
                 dtype=ttnn.float32,
                 mesh_axes=[..., self.sp_axis, None],
-                on_host=self.dynamic_length,  # tilized on the host: no device tilize keyed on the length
+                on_host=True,  # tilized on the host: no device tilize keyed on the length
             )
-            return ttnn.to_device(table, self.mesh_device) if self.dynamic_length else table
 
         return seq_sharded(cos), seq_sharded(sin)
 
     def _row_indices(self, values: torch.Tensor, padded_len: int) -> ttnn.Tensor:
-        """A per-row index tensor, ROW_MAJOR uint32 (what `ttnn.embedding` takes, so no device typecast; the
-        builders emit only values >= 0, so the bits equal int32's) and sharded on SP along the row axis."""
+        """A per-row index tensor on the host, ROW_MAJOR uint32 (what `ttnn.embedding` takes, so no device typecast;
+        the builders emit only values >= 0, so the bits equal int32's) and sharded on SP along the row axis."""
         pad = padded_len - values.shape[0]
         if pad:
             values = torch.cat([values, torch.zeros(pad, dtype=values.dtype)])
@@ -2283,6 +2295,7 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
             dtype=ttnn.uint32,
             layout=ttnn.Layout.ROW_MAJOR,
             mesh_axes=[..., None, self.sp_axis],
+            on_host=True,
         )
 
     def _logical_length(self, value: int) -> ttnn.Tensor:
@@ -2295,7 +2308,7 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
             mesh_axes=[..., None, None],
         )
 
-    def _replicated_indices(self, values: torch.Tensor) -> ttnn.Tensor:
+    def _replicated_indices(self, values: torch.Tensor, on_host: bool = False) -> ttnn.Tensor:
         """An index tensor, ROW_MAJOR uint32 and replicated -- `_row_indices` without the shard."""
         return from_torch(
             values.to(torch.int32).reshape(1, 1, 1, -1),
@@ -2303,6 +2316,7 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
             dtype=ttnn.uint32,
             layout=ttnn.Layout.ROW_MAJOR,
             mesh_axes=[..., None, None],
+            on_host=on_host,
         )
 
     def _request_ladder(
@@ -2369,7 +2383,7 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
         rung: int,
         vsa_geometry: MiniMaxH3VSAGeometry | None = None,
     ) -> ttnn.Tensor:
-        """Source-table row of each packed row: `[text | condition blocks | audio | video | pad]`.
+        """Source-table row of each packed row, on the host: `[text | condition blocks | audio | video | pad]`.
 
         Pad rows point at source row 0 so the gathered content is finite. Under VSA the rows are in tile order.
         """
@@ -2390,7 +2404,7 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
             indices = vsa_geometry.permute_metadata(indices[: vsa_geometry.seq_len])
         if self._shard_assembly_indices:
             return self._row_indices(indices, rung)
-        return self._replicated_indices(indices)
+        return self._replicated_indices(indices, on_host=True)
 
     def _output_indices(
         self, start: int, count: int, capacity: int, vsa_geometry: MiniMaxH3VSAGeometry | None = None
@@ -5148,14 +5162,19 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
             max_mixed_tiles,
             vsa_grid,
         )
-        # A repeat of the shape this rung last served finds its RoPE tables and indices already on the devices.
-        rebuild = not state.holds(shape_key)
+        # A repeat of the shape this rung last served finds its RoPE tables and indices already on the devices;
+        # where a trace replay may have overwritten them it uploads their host tensors again and builds nothing.
+        held = state.holds(shape_key)
+        host = None if held else state.kept_tables(shape_key)
+        rebuild = not held and host is None
         t_rope = time.time()
         if rebuild:
-            state.shape_key = None
+            state.shape_key = state.host_tables = None
             rope_cos, rope_sin = self._device_metadata(layout, rung, vsa_geometry)
-            state.rope_cos.update(rope_cos, traced=traced)
-            state.rope_sin.update(rope_sin, traced=traced)
+            host = {"rope_cos": rope_cos, "rope_sin": rope_sin}
+        if not held:
+            state.rope_cos.update(ttnn.to_device(host["rope_cos"], self.mesh_device), traced=traced)
+            state.rope_sin.update(ttnn.to_device(host["rope_sin"], self.mesh_device), traced=traced)
         t_rope = time.time() - t_rope
 
         prompt_device = ttnn.reshape(prompt_embeds, (1, 1, prompt_embeds.shape[1], prompt_embeds.shape[2]))
@@ -5211,7 +5230,7 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
         dram_probe.report(f"after prepare_static_sources, rung {rung}")
 
         if rebuild:
-            state.adaln.update(self._row_indices(row_adaln, rung), traced=traced)
+            host["adaln"] = self._row_indices(row_adaln, rung)
             # The norms read their modulation through a per-tile-row map built once per shape; a request with
             # more run-boundary tiles than the map has slots falls back to the per-token one-hot gather.
             padded_adaln = torch.cat([row_adaln, torch.zeros(rung - row_adaln.shape[0], dtype=row_adaln.dtype)])
@@ -5225,16 +5244,19 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
             except ValueError as err:
                 self._log(f"adaLN tile-row map not used for this request ({err}); per-token gather instead")
                 tile_map = None
-            state.tile_rows = tile_map is not None
-            if state.tile_rows:
-                state.adaln_tile_map.update(self._row_indices(tile_map, tile_map.shape[0]), traced=traced)
-                state.adaln_expanded.update(self._row_indices(expanded, expanded.shape[0]), traced=traced)
-            state.tsi.update(self._row_indices(row_slot, rung), traced=traced)
-            state.assembly_idx.update(
-                self._assembly_indices(condition_spec, caps, l_len, a_target, v_target, rung, vsa_geometry),
-                traced=traced,
+            if tile_map is not None:
+                host["adaln_tile_map"] = self._row_indices(tile_map, tile_map.shape[0])
+                host["adaln_expanded"] = self._row_indices(expanded, expanded.shape[0])
+            host["tsi"] = self._row_indices(row_slot, rung)
+            host["assembly_idx"] = self._assembly_indices(
+                condition_spec, caps, l_len, a_target, v_target, rung, vsa_geometry
             )
-            state.shape_key = shape_key
+        if not held:
+            state.tile_rows = "adaln_tile_map" in host
+            for name in ("adaln", "adaln_tile_map", "adaln_expanded", "tsi", "assembly_idx"):
+                if name in host:
+                    getattr(state, name).update(ttnn.to_device(host[name], self.mesh_device), traced=traced)
+            state.keep(shape_key, host)
         tilerow_kwargs = {}
         if state.tile_rows:
             tilerow_kwargs = {

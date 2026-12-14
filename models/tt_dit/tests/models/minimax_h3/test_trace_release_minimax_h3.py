@@ -50,7 +50,7 @@ def _fake_pipeline(*, trace_denoise):
         adaln_slot_roles=None,
         trace_denoise=trace_denoise,
         _buckets={},
-        _request_state=SimpleNamespace(warm=False, holds=lambda shape_key: False),
+        _request_state=SimpleNamespace(warm=False, holds=lambda shape_key: False, kept_tables=lambda shape_key: None),
         _audio_decoder=_audio_decoder(),
         _transformer=transformer,
         _pdd=None,
