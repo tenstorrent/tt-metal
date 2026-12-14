@@ -75,3 +75,19 @@ Next step, exactly:
   Rows: between_forwards_s, call_s, _device_metadata seconds, load1, aiclk, per kind and arm; sha compare across arms.
 - Next step: build tt-project/t1856/{patch1856.py,job1856.sh,send1856.sh,job.procs,rows1856.py}, stage, device-lint,
   send detached (`ttp detach t1856-ab --step none --idle-ok "waits on the yyz2-d30u08 broker" -- ...`), hand off waiting.
+
+## 23:50 PST 12-13: tip moved, land commit, kit (state after compaction 6)
+
+- origin/ltx-rt is dc803793a692 (task 1850 landed, 0030bbca542e: `_device_metadata` returns host tensors; a NEW shape still
+  builds from scratch, so this change still applies).
+- Land branch `ttp/t1856-split-recipe-h3-base-pipeline-no-table-r-land` = dc803793a692 + cherry-pick = bd5ff4ccf50e (one
+  commit, two files). Temp worktree `tmp/land` (remove before the hand-off). Its CPU tests: 90 passed, 5 skipped
+  (`tmp/land-tests.log`).
+- Coordinator update 23:45 PST: before `ttp push` send `ttp note --to ltx-rt-mac` (what, files, rows, push time; < 1000
+  chars, `[Authored by AI]`), id in the hand-off; no job on yyz2-d35u02; pushed diff = pipeline file + its test only.
+- Kit in `tt-project/t1856/`: `patch1856.py` (makes drive1856.py + job1856.sh from task 1833's kit), `job.procs` (36 clips,
+  one process, blocks t:X h:X h:Y t:Y, token suffix -at/-ah picks the rope build; first clip of each block dropped),
+  then `send1856.sh` (stage, lint, broker send, pull) and `rows1856.py` (rows per kind and arm, byte compare).
+- Box: yyz2-d30u08 (the 40 GB card file, weight cache, voices and build are only there).
+- Next: finish send1856.sh + rows1856.py, stage, lint, send detached (`ttp detach t1856-ab --step none --idle-ok ...`),
+  hand off `waiting`; then rows -> stop rule (< 0.03 s: no push) -> checks, ponytail, note to ltx-rt-mac, `ttp push`.
