@@ -1143,7 +1143,10 @@ class TtPrefillRuntime:
             else:
                 self._capture_trace_chunk(kv_caches)
         except BaseException:
-            self.release_captures()  # a capture that failed leaves none behind
+            try:
+                self.release_captures()  # a capture that failed leaves none behind
+            except Exception:
+                logger.exception("[trace] releasing the captures after a failed capture")  # (re-raises the failure)
             raise
 
     def _capture_trace_chunk(self, kv_caches: MlaKvCaches) -> None:
@@ -1509,10 +1512,19 @@ class TtPrefillRuntime:
     def _capture_into(self, controller: SubDeviceTraceController, forward):
         """Captures `forward()` into `controller`, made the model's; returns what it returns."""
         self.model.set_trace_controller(controller)
-        controller.begin_capture()
-        out = forward()
-        controller.end_capture()
-        ttnn.synchronize_device(self.mesh_device)
+        try:
+            controller.begin_capture()
+            out = forward()
+            controller.end_capture()
+            ttnn.synchronize_device(self.mesh_device)
+        except BaseException:
+            # Its segments, also for a controller not yet registered where release_captures() finds it.
+            for cleanup in (controller.abort_capture, controller.release):
+                try:
+                    cleanup()
+                except BaseException:
+                    logger.exception("[trace] cleaning up a failed capture")  # (re-raises the failure)
+            raise
         # Allocated inside the capture: the trace owns that address.
         get_tt_ccl(self.mesh_device).set_shared_rs_input_keepalive(None)
         return out
