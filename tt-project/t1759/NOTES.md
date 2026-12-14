@@ -304,3 +304,29 @@ leg has ended, name each missing cell and whose step it is. Read only; no job, n
 Next step (the follow-up `continue: served voice rows from f201 ...`): once f201-rows-check.sh passes, read
 `runs/33644/vr/rows.jsonl` with `python3 -I`, add a dated block after 'State 20:10 PST 12-13', send the ROWS notes
 and the one chat line. A first-after-load row may never come from vr3 (it never loads the twin for a test).
+
+## Run 7296 (01:34-01:45 PST 12-14, task 1827): vr3 ended with 0 legs; one read, table written, task finished
+Coordinator update (binding): one read at start, no waiting runs; write the rows that exist with the tree of each
+leg, say whose step each missing cell is, finish. Second update: table the serving project's blx04 card-file
+numbers as its rows.
+- vr3 (`runs/33644`): `vr3.rc` 137, `vr3.lost`: stopped by its own task 10744 (run 33887) at 01:34 PST 12-14,
+  replaced by vr4. `vr/vr3.log`: only wait lines 19:55 PST 12-13 to 01:13 PST 12-14 (f201 held h3-10eros). No
+  rows file: 0 of 14 legs, no voice row.
+- vr4 (`runs/33887/vr/vr4.py`, detached as vr4b, started 01:35 PST): vr2's run mode on the LightX2V legs on
+  f201; may switch f201 to h3-fast by the ordered load path (no user job waiting, 10 min since the last user job,
+  out of the stream hour, warm cover), reloads the users' model at the end, no leg after 04:30 PST 12-14
+  (FINAL 1797251400). `runs/33887/vr/rows.jsonl` at 01:38 PST: plan row + 3 yielded gate rows (a user's stream
+  holds f201), no clip row.
+- Served H3 tree per box (the serving project's rollout logs under `~/.local/state/sulphur-rollout/`): f201
+  b81e9c0ca24f (has a23a4f6660ac, lacks d57307c1cdd5 and 232250cdd29c); blx04, f202, f301, f302 54bc1bd94258;
+  d35u02 not flipped (33060df8d39f built, its note 699b1cb56a6c8833). None on 232250cdd29c or later.
+- The serving project's rows (notes f94b7dd4e9bd0083, 574c0e55d6a35f87; its private card-file worker on blx04,
+  tree b81e9c0ca24f, no MINIMAX_H3_WARMUP_SPLIT_VOICE): start 889 s (20:57-21:12 PST 12-13), first split + voice
+  clip 31.4 s, steady 2 + 2 8.6-8.7 s, 3 + 2 9.9-10.1 s, card one pass 13.8-13.9 s; with the key: none yet.
+- Written: STAGE-TABLE-1707.md, block '#### State 01:38 PST 12-14' at the end of section 'Served rows' and
+  'State 01:38 PST 12-14' lines in four served-worker bullets of 'Not known'.
+- Note sent: `ROWS served voice: LightX2V ...` (no row on b81e9c0ca24f; blx04 rows on 54bc1bd94258 stand).
+- Verdict handed off: neither line is shown on a served worker on a tree with the cuts; both miss on the old
+  tree. No request to the serving project, no job of ours.
+Next step (a new task, not a wait of this one): after vr4 ends (04:30 PST 12-14 at the latest, or
+`runs/33887/vr4b.rc` exists) read `runs/33887/vr/rows.jsonl` with `python3 -I` once and add a dated block.
