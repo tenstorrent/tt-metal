@@ -162,8 +162,36 @@ struct llk_pack_sfpu_api<1>
 #include "llk_pack_block.h"
 #endif
 
+#if __has_include("llk_fp32_dest_acc.h")
+#include "llk_fp32_dest_acc.h"
+#define PACK_API_SHIM_FP32_SWITCH 1
+#endif
+
 namespace pack_api_shim
 {
+
+#ifdef PACK_API_SHIM_FP32_SWITCH
+// The compute API's llk_pack_wait_fp32_dest_acc (llk_pack_common_api.h): the run-time FP32 DEST switch's pack side.
+inline void pack_wait_fp32_dest_acc(const bool enable)
+{
+    _llk_set_fp32_dest_acc_<ThreadId::PackThreadId>(enable);
+#ifdef LLK_PACK_SHARED_THRESHOLD_API
+    // As llk_pack_wait_fp32_dest_acc: back at the kernel's mode, write the threshold word every pack CB shares again.
+    constexpr ckernel::packer::llk_pack_threshold_t shared =
+        ckernel::packer::llk_pack_shared_threshold<is_fp32_dest_acc_en, DST_SYNC_MODE>(pack_src_format, pack_dst_format);
+    if constexpr (shared.shared)
+    {
+        if (enable == is_fp32_dest_acc_en)
+        {
+            ckernel::packer::reconfigure_exp_threshold_word(shared.bits);
+        }
+    }
+#endif
+#ifdef LLK_PACK_LIVE_OUTPUT
+    ckernel::packer::llk_pack_live_forget();
+#endif
+}
+#endif
 
 // A CB of num_pages pages of page_words over L1 from wr_ptr, empty, as the firmware sets one up; in 16 byte words, as
 // the metal CB pointers.
@@ -339,6 +367,76 @@ inline void pack_reconfig_data_format_body(const std::uint32_t new_output)
         false /* partial_face */);
 }
 
+#if PACK_API_SHIM_PR && defined(LLK_PACK_LIVE_OUTPUT) && defined(LLK_PACK_LATE_START)
+// llk_pack_live_skip (llk_pack_common_api.h); the harness has no size mode. Trees without the late start marker build the
+// shim without it.
+template <bool is_fp32_dest_acc_en>
+constexpr bool pack_live_skip()
+{
+    constexpr bool skip_all = (ckernel::packer::llk_pack_reconfig_skip_all<is_fp32_dest_acc_en, DST_SYNC_MODE, sizeof(pack_dst_format), true>(
+                                   pack_src_format, pack_dst_format, pack_tile_num_faces, pack_partial_face) &
+                               ckernel::packer::LLK_PACK_RECONFIG_SKIP_ALL) != 0;
+    return pack_mask_ok<is_fp32_dest_acc_en>() && !skip_all && !ckernel::packer::llk_pack_reconfig_u2d_half<is_fp32_dest_acc_en, DST_SYNC_MODE>() &&
+           !(DST_SYNC_MODE == DstSync::SyncHalf &&
+             ckernel::packer::llk_pack_late_start<static_cast<std::uint32_t>(is_fp32_dest_acc_en)>(is_fp32_dest_acc_en));
+}
+
+// llk_pack_live_one_format_of and llk_pack_live_class (llk_pack_common_api.h), as production has them: the kernel's reconfigure marks
+// (llk_pack_out_set, the front end's PACK_RECONFIG_MARK) all name outputs of one pack format, and the live byte of an output is
+// 1 + the first output of the same pack configuration, so a reconfigure between two CBs of one class writes nothing.
+template <std::uint32_t dep, int... n>
+constexpr bool pack_live_one_format_of(std::integer_sequence<int, n...>)
+{
+    constexpr bool m[] = {ckernel::packer::llk_pack_out_marked<ckernel::packer::LLK_PACK_MARK_BASE + n, dep>(0)...};
+    if (ckernel::packer::llk_pack_out_marked<ckernel::packer::LLK_PACK_MARK_BASE + ckernel::packer::LLK_PACK_MARK_RUNTIME, dep>(0))
+    {
+        return false;
+    }
+    constexpr DstSync sync = static_cast<DstSync>(static_cast<std::uint32_t>(DST_SYNC_MODE) + dep * 0);
+    constexpr int tag      = static_cast<int>(dep * 0);
+    if (ckernel::packer::pack_fast_tilize_linked<sync> || ckernel::packer::pack_fast_untilize_linked<sync> ||
+        ckernel::packer::pack_strides_writer<tag + ckernel::packer::LLK_PACK_TAG_UNTILIZE> ||
+        ckernel::packer::pack_strides_writer<tag + ckernel::packer::LLK_PACK_TAG_TILIZE>)
+    {
+        return false;
+    }
+    int f = -1;
+    for (int i = 0; i < static_cast<int>(sizeof...(n)); i++)
+    {
+        if (m[i])
+        {
+            if (f >= 0 && pack_dst_format[i] != f)
+            {
+                return false;
+            }
+            f = pack_dst_format[i];
+        }
+    }
+    return true;
+}
+
+template <std::uint32_t dep>
+constexpr bool pack_live_one_format()
+{
+    return pack_live_one_format_of<dep>(std::make_integer_sequence<int, sizeof(pack_dst_format)>{});
+}
+
+template <std::uint32_t o>
+constexpr std::uint8_t pack_live_class()
+{
+    for (std::uint32_t i = 0; i < o; i++)
+    {
+        if (pack_src_format[i] == pack_src_format[o] && pack_dst_format[i] == pack_dst_format[o] && pack_tile_num_faces[i] == pack_tile_num_faces[o] &&
+            pack_partial_face[i] == pack_partial_face[o] && pack_tile_face_r_dim[i] == pack_tile_face_r_dim[o] && pack_narrow_tile[i] == pack_narrow_tile[o] &&
+            pack_tile_r_dim[i] == pack_tile_r_dim[o] && pack_tile_c_dim[i] == pack_tile_c_dim[o])
+        {
+            return static_cast<std::uint8_t>(i + 1);
+        }
+    }
+    return static_cast<std::uint8_t>(o + 1);
+}
+#endif
+
 template <bool is_fp32_dest_acc_en>
 inline void pack_reconfig_data_format(const std::uint32_t new_output)
 {
@@ -430,6 +528,17 @@ __attribute__((always_inline)) inline void pack_reconfig_data_format()
             pack_reconfig_data_format_gate<is_fp32_dest_acc_en, new_output, false>();
         }
     }
+#if defined(LLK_PACK_LIVE_OUTPUT) && defined(LLK_PACK_LATE_START)
+    else if constexpr (pack_live_skip<is_fp32_dest_acc_en>() && pack_live_one_format<new_output>())
+    {
+        constexpr std::uint8_t live = pack_live_class<new_output>();
+        if (ckernel::packer::pack_live_output != live)
+        {
+            pack_reconfig_data_format_gate<is_fp32_dest_acc_en, new_output, true>();
+            ckernel::packer::pack_live_output = live;
+        }
+    }
+#endif
     else
     {
         pack_reconfig_data_format_gate<is_fp32_dest_acc_en, new_output, true>();
