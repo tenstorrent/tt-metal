@@ -78,3 +78,26 @@ Measure and notes only. no_push. Rule: RULE-fl.txt (committed before any clip).
 - Next: stage in-B; write post1857.py (box CPU post step: colour mp4, difference mp4, flicker, pairs), read1857.py,
   console1857.py; when job 065 ends read cell A, apply the stop rule, then (picker first) send B-start / B-fl and s6 only
   if s7 passes A-fl 3 of 3.
+
+## State at 00:12 PST 12-14 (7th compaction of run 7250)
+
+- Update 00:01 PST (owner's agent message id 5706): sender proof first. DONE, PASSED, on yyz2-c21u08: broker jobs 034
+  (exit 75), 036 (exit 7, by `send.sh run`), 035 (exit 7; I collected by hand before the probe passed, collect booked rc 137
+  with the right 1 s; rc file says `7 1`, broker row exit 0). File /home/smarton/fasth3/data/broker-sender-proof.txt, ROWS note
+  sent 00:09 PST. Box folder /mnt/raid/smarton/fasth3-c21u08/t1857 (ledger #10268, ends 12-20). Follow-up owed: collect
+  should read the rc file again once the broker status says ended.
+- Cell A-fl: broker job 065 on yyz2-d30u08 ended rc 0 in 401 s (collected 00:05 PST). Rows copied to
+  /home/smarton/fasth3/data/t1857/out/A-fl (setup.jsonl, tw/ s7/ results.jsonl, look-/full- JPEGs; raw frames stay on the box).
+  `python_env/bin/python tt-project/t1857/read1857.py /home/smarton/fasth3/data/t1857/out A-fl` prints the numeric table.
+  Numeric lines (raw clips): s7 level kept 3 of 3 (M - P -9.6 / -9.8 / -9.0), soft 0 of 3 (sharpness 0.92-1.01 of the twin),
+  last level -3.2..-3.5 against L (ok), no flash / jump / fade. Twin: level kept 1 of 3 (M - P -12.7 / -58.9 / -46.8), jump on
+  s42 (6.46) and s43 (21.72), fade on s43 (+26.1). Noise hashes equal between arms on all seeds.
+  Seconds (host load 63-66, chip clock 1350 MHz on all 32 chips: NOT clean): tw 13.38 / 12.55 / 12.89 s (4 forwards),
+  s7 23.89 / 23.18 / 23.06 s (8 forwards). s7 s42: 8 forwards x 2.62 s = 20.98 + set-up 0.25 + before 1.13 + after 1.50.
+- Look lines of cell A: read by three subagents (one per seed) from the full-size frames; results in the next section.
+- Console LightX2V clips of scene A with first + last, seeds 42-44 (c1857, done 3 of 3):
+  /home/smarton/fasth3/data/t1857/console/clips/ttc-lx-nvs-e-s4{2,3,4}/. Prompt has no reference grammar (no sheet).
+- yyz2-d30u08's broker answers again (job 066 of task 1856 running at 00:09 PST, Quad's 062 queued).
+- Not done yet: B-start, B-fl, the 6-forward try, post step on the box (colour + difference clips, pairs, 2x crop pair, raw
+  still flicker), flicker beside Console on equal encodes, sheet page, background-stability, VBench, CELLS-base.md section,
+  ROWS note of the cells, a clean time.

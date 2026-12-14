@@ -1,0 +1,30 @@
+
+arton 4096 08:03:42 .
+arton 4096 08:03:40 ..
+arton    4 08:03:42 p7
+arton    5 08:03:29 p75
+7 1
+
+RUNNING
+  (none)
+
+QUEUED
+  (none)
+
+RECENT (last 15)
+Los Angeles JOB ID OWNER              RUNTIME    WAIT STATUS      EXIT  COMMAND
+14 00:03:41 035    👤 smarton            1.2s       - completed      0  bash /mnt/raid/smarton/fasth3-c21u08/t1857/job.sh run p7 60 /mnt/raid/
+14 00:03:28 034    👤 smarton            1.2s    1.4s completed      0  bash /mnt/raid/smarton/fasth3-c21u08/t1857/job.sh run p75 60 /mnt/raid
+13 23:45:20 033    👤 smarton          180.6s    1.5s completed      0  bash /mnt/raid/smarton/fasth3-c21u08/t1758/job.sh run t1855-trial.list
+13 23:28:24 032    👤 smarton          277.9s    1.4s completed      0  bash /mnt/raid/smarton/fasth3-c21u08/t1851/job.sh run b 570 /mnt/raid/
+13 23:21:02 027    👤 smarton           11.2s  458.8s failed         6  bash /mnt/raid/smarton/fasth3-c21u08/t1851/job.sh run a 570 /mnt/raid/
+13 23:21:02 031    🔧 hold             152.8s       - ended          0  device RECOVERED, hold ended: ready for tenants
+13 23:20:40 030    🔧 fabric-check      21.6s       - completed      0  /opt/tt-device-broker/fabric-check.sh
+13 23:18:30 029    🔧 health-gate       33.5s       - completed      0  tt-smi -glx_reset
+13 23:18:29 028    🔧 hold               0.0s       - started        0  device HELD, refused to tenants: device unverified: gate/post-job: unh
+13 23:16:25 026    👤 smarton          119.0s  366.9s failed         7  bash /home/smarton/.tt-project/model-bench/optbench-3try/spool-bf/.job
+13 23:10:17 025    👤 smarton          365.2s       - completed      0  c=0; bash /mnt/raid/smarton/fasth3-c21u08/t1850/run1850.sh a || c=$?; 
+13 23:08:15 024    👤 smarton           83.3s    1.4s completed      0  bash /home/smarton/.tt-project/model-bench/optbench-3try/spool-bf/.mea
+13 22:58:11 023    🔧 hold             161.1s       - ended          0  device RECOVERED, hold ended: ready for tenants
+13 22:57:42 022    🔧 fabric-check      21.9s       - completed      0  /opt/tt-device-broker/fabric-check.sh
+13 22:55:31 021    🔧 health-gate       34.2s       - completed      0  tt-smi -glx_reset
