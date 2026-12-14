@@ -159,3 +159,9 @@ Told times: voice row 08:40 PST, table and kit 10:00 PST. Run 7407 ends about 09
 - Table /home/smarton/fasth3/private/best-timings/FRESH-INPUT.md: Flash and LightX2V filled; ErosMax placeholders @@ROWS4@@ @@STAGES4@@ @@ADDS4@@ @@DIFF4@@ @@NOT4@@ left, plus section 4 (first clip of a kind) and section 5 (ab-check) rows for LightX2V and ErosMax.
 - Sent: FIRST (07:44), ROWS 1/3 (08:01), ROWS 2/3 (08:13). o933 progress recorded up to job 3.
 - Next: o933 progress for job 4; fill the table; ROWS 3/3; note to ltx-rt-mac (`ttp note --reply e507442db34a726d`, draft scratch/note-ltx-rt-mac.txt, fill @@L34@@ and @@JOBS@@); o933 receipt; tp-commit --check; result.json (done, no_push).
+
+## State 08:40 PST 12-14: done
+- Table filled (no placeholders): /home/smarton/fasth3/private/best-timings/FRESH-INPUT.md, with serving's figures of today (its note 980baf118156f152, coordinator update 08:15 PST) beside ours and cuts 1-8.
+- ROWS 3/3 sent; note to ltx-rt-mac sent as b8a90d950eae3161 (text: scratch/note-ltx-rt-mac.txt); o933 progress for job 4 and the receipt recorded.
+- Nothing runs on the box for this task; 4 of 5 broker jobs used. Nothing on ltx-rt (no_push).
+- Left: result.json only.
