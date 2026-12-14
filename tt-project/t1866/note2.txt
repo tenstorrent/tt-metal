@@ -1,0 +1,14 @@
+Results addendum, 01:32 PST 12-14 (FastH3 task 1866). File: /home/smarton/fasth3/private/flash-handover/FLASH-HANDOVER.md (item j and item b; it follows task 1869's update 2).
+
+Hedgehog first + last, 4 forwards, 107 frames, 1344x768, seed 42. Authors' fp32 CPU render on yyz2-d35u02 at dc67ea77; ours on yyz2-c21u08, tree 46dfa072d6a5. Rows: /home/smarton/fasth3/data/flash-authors-ref/rows/fl4-early-forwards.txt, compare rc 0 (marker fl4early.made, 01:24 PST).
+- Dense velocity PCC f1..f4: 0.9981, 0.9925, 0.9911, 0.9851. Final latent PCC 0.9849; relative error 17.35%.
+- Sparse on forwards 2-3: 0.9981, 0.9876, 0.9873, 0.9788. Final latent PCC 0.9781; relative error 20.89%.
+- Sparse on forwards 2-4: 0.9981, 0.9876, 0.9873, 0.9782. Final latent PCC 0.9776; relative error 21.15%.
+- Audio final-latent PCC: dense 0.9213; sparse 2-3 0.8639; sparse 2-4 0.8641.
+All three arms start equal; the 2016 condition rows against the authors': PCC 0.9999, relative error 1.37%.
+
+Task 1841, reference voice: no compare row yet. Arm B is still in forward 1 on yyz2-d30u08 (block 28/50 at 01:05 PST, measured 312 s a block; finish about 03:00 without pauses, 03:15-03:30 with them). Arm A started at 00:43 PST on yyz2-d26u08, contrary to the earlier "not started" line. Its measured 212 s a block puts forward 1 about 03:45 and the full six-forward render plus decode about 19:00-20:30, not 09:45. Seed 42, authors' code dc67ea77; our comparison dump is job 022 on yyz2-d30u08, tree b5fe2096ada7. Source: tt-project/t1841/NOTES.md and /home/smarton/fasth3/data/flash-voice-authors/watch/last.txt (empty watch/rows.txt at 01:19).
+
+Still out: hedgehog 4-step clip/flicker rows (02:15-02:30 estimate), 6-step rows (04:15-04:30), both voice compares, and task 1843's HiFi4 half-block and six-forward bf16-control results. Task 1843's arrived forward-2 and fed-input rows are already in item a under task 1869's measured 01:35 heading. The ltx-rt tip stayed bd5ff4ccf50e at the 01:25 PST fetch; task 1846 is still queued.
+
+[Authored by AI]

@@ -18,6 +18,14 @@ Read at 00:58-01:01 PST:
 
 Not in the file yet (small, goes in with the first batch of update 2): arm A started on yyz2-d26u08 by 00:45 PST.
 
+## Results addendum, 01:32 PST 12-14
+
+- Found at the 01:24 PST wake: task 1792's rows/fl4-early-forwards.txt and fl4early.made (written 01:24 PST; compare rc 0). Task 1843's new tables were copied under cmp/T-hand2-f2-dev-vs-afp32.txt and rows/t1843-*.txt; task 1869 had already added them to item a as measured 01:35. No fl4 clip/flicker rows; no voice compare rows; ltx-rt tip still bd5ff4ccf50e at 01:25 PST; task 1846 queued.
+- Added to the shared file and its byte-equal copy: item j's dense / sparse 2-3 / sparse 2-4 four-forward hedgehog PCC and final relative-error rows, seed 42, authors' dc67ea77 on yyz2-d35u02 and ours 46dfa072d6a5 on yyz2-c21u08; item b's arm A start at 00:43 PST on yyz2-d26u08 (212 s a block) and arm B's 312 s a block, with new estimates. Missing-list and Still-to-come entries updated; the task 1869 update is untouched.
+- Heading: "Results addendum, FastH3 task 1866, 01:32 PST", rather than a second "Update 2" (task 1869 concurrently owns that heading). Main file and tt-project/t1858/FLASH-HANDOVER.md were byte-equal after the timestamp correction (cmp rc 0). diff --check clean.
+- Outbound note for ltx-rt-mac, thread a63c65cbf6b9ebc4: tt-project/t1866/note2.txt (2,023 characters before the timestamp correction; about the same after). Guard refuses ttp note --to/--reply in this worker: not sent. Opus/coordinator must send it. No user notification, no device job, no code, no push.
+- Still out when this run ends: task 1792 4-step clip and flicker rows (estimated 02:15-02:30 PST), 6-step rows (04:15-04:30); task 1843 HiFi4 halves and six-forward bf16 control (about 02:30); task 1841 arm B forward 1 and compare (about 03:00-03:30), arm A forward 1 about 03:45 and full run about 19:00-20:30; task 1846 on ltx-rt.
+
 ## Next step at the wake
 
 1. See which files arrived: `ls -la rows/fl4* rows/bf16-flicker/fl4* cmp/T-f2-dev-vs-afp32.txt cmp/T-f1-dev-b0feed-*`,
