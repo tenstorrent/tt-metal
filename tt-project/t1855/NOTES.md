@@ -22,3 +22,17 @@ State at 23:25 PST 12-13 (run 7243, after its 3rd compaction): design final, no 
 Edit the four scripts and the test, run the tests, commit (harness repo; tp-commit for t1758/box1758.sh and t1855/),
 copy box1758.sh to the box (temp name, mv), stage job.env, ledger entry, then one trial list through
 `fasth3-score --device --list` under `ttp detach` with TTP_TASK_ID=1855.
+
+## State 23:35 PST 12-13 (after the 4th compaction)
+Done, not yet committed in the harness repo: templates/broker-box/send.sh takes BROKER_BOX_Q (a job folder under
+the lane folder that is not the task's own; checked).
+Done, edited in the project root (tp-commit with this note): t1758/box1758.sh: its own job.lock, the soak look
+(exit 76) and the name look at other accounts are out of the device path; a device job runs only with
+BROKER_JOB_DEADLINE set (the kit's job.sh), else 75 and nothing opened; the chip clock (AICLK) is read at the start
+and written in the start and end lines beside the seconds and the load. Not yet copied to the box.
+Order 5677 (d30u08 last): acked; the trial goes to c21u08 only.
+Next, in order: (1) bin/fasth3-score-device: remove lines 93-94, lint before the copy, stage $M/job.env, send with
+BROKER_BOX_STATE=$D/broker BROKER_BOX_Q=$M send.sh run ... 570 ... -- bash $M/drv/box1758.sh folder 1 $IN 570,
+append the job's own [stdout] lines of the broker log to the send log, header; (2) the note in bin/fasth3-score
+lines 38-43; (3) bin/tests/test_fasth3_broker_boxes.py: open-route test, BROKER_BOX_Q test; (4) commit, copy
+box1758.sh to the box (temp name, mv), ledger entry; (5) trial list (t1758 clips a-d) under ttp detach.

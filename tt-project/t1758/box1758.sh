@@ -6,12 +6,17 @@
 #   box1758.sh asm                      put the build together and check it and the weights (CPU only)
 #   box1758.sh cpu <tag>                CPU backend, one clip, 24 threads at nice 19 (CPU only)
 #   box1758.sh tt <job> <budget> <run>  device backend, every clip not yet in run <run>; one process; at most 570 s
-#   box1758.sh folder <run> <dir>       device backend on every *.mp4 of <dir> (the hand-back command); out/<basename of dir>
+#   box1758.sh folder <run> <dir> [budget]  device backend on every *.mp4 of <dir> (the hand-back command); out/<basename of dir>
 #   box1758.sh holders                  read only: who has a chip open
-# The caller holds the box lock on the project host: ttp lock yyz2-c21u08 -- ssh ... box1758.sh tt ...  (cpu, asm: --cpu).
+# A device job (tt, folder) runs only as a job of tt-buddy's broker (task 1855; the owner's agent, message id 5651:
+# 'No direct device job, no private lock.'): harness bin/fasth3-score-device sends `folder` with
+# templates/broker-box/send.sh, whose job.sh is the broker's command (it ends 0 for the broker on 7 and 75, and it
+# refuses on a HOLD file or a process of our own account with a chip open). Started any other way it opens nothing
+# (75). No lock of our own, no look at a soak or at other accounts' processes: the broker keeps the jobs apart.
+# cpu and asm use host CPUs only. The start and end lines of a device job carry the chip clock and the host load.
 # No reset, no chip write, no sudo. A stop (signal to this body, the budget) goes to the driver as its stop file, SIGTERM
 # 4 s later only if the driver catches it, never SIGKILL: the driver's own exit closes the device.
-# Exit: 0 done, 7 stopped on time (send it again), 6 failed, 75 busy, 76 a soak is live, 4 fewer than 32 chips, 3 a file is missing.
+# Exit: 0 done, 7 stopped on time (send it again), 6 failed, 75 nothing opened, 4 fewer than 32 chips, 3 a file is missing.
 set -uo pipefail
 MODE=${1:?asm, cpu, tt, folder or holders}
 [ "$(hostname -s)" = bh-glx-803-c21u08 ] || { echo "box1758: this is $(hostname -s), not yyz2-c21u08"; exit 2; }
@@ -36,14 +41,7 @@ holders() {
   done
   return 0
 }
-soak() {
-  local d p
-  for d in ${T%/*}/traytest-land-*/relwork/log; do
-    [ -s $d/reliability.pid ] || continue
-    p=$(head -n 1 $d/reliability.pid | cut -d' ' -f1 | tr -dc 0-9); [ -n "$p" ] && [ -d /proc/$p ] || continue
-    case "$( { tr '\0' ' ' < /proc/$p/cmdline; } 2> /dev/null)" in *reliability.sh*) echo $d ;; esac
-  done
-}
+clk() { cat /sys/class/tenstorrent/*/tt_aiclk 2> /dev/null | sort -n | uniq -c | awk '{printf "%s chips at %s MHz; ", $1, $2}'; }
 case $MODE in
 holders) holders; exit 0 ;;
 asm)
@@ -98,22 +96,21 @@ else
 fi
 case $BUDGET in ''|*[!0-9]*) echo "budget in seconds"; exit 2 ;; esac
 [ $BUDGET -ge 100 ] && [ $BUDGET -le 570 ] || { echo "budget 100..570 s"; exit 2; }
+case ${BROKER_JOB_DEADLINE:-} in ''|*[!0-9]*) say "a device job here runs only as a broker job (harness templates/broker-box/send.sh; message id 5651); nothing opened"; exit 75 ;; esac
+[ $((BROKER_JOB_DEADLINE - START)) -ge $BUDGET ] || BUDGET=$((BROKER_JOB_DEADLINE - START))
+[ $BUDGET -ge 100 ] || { say "$BUDGET s are left of the broker job's time: under 100 s; nothing opened"; exit 75; }
 [ -e $T/READY ] || { say "the lane has no READY file; nothing opened"; exit 75; }
 for f in $M/DONE-build $B/ttnn/ttnn/_ttnn.so $W/models/tt_dit/vbench_tt/scorer.py $M/drv/score1758.py $CLIPS $M/site $M/vbcache/amt_model/amt-s.pth; do
   [ -e $f ] || { say "not staged: $f is missing; nothing opened"; exit 3; }
 done
 if [ "${TT_VISIBLE_DEVICES+set}" = set ] && [ -z "${TT_VISIBLE_DEVICES}" ]; then say "the chips are masked here (TT_VISIBLE_DEVICES is empty); nothing opened"; exit 75; fi
-exec 9> $T/job.lock
-flock -n 9 || { say "another FastH3 job holds $T/job.lock; nothing opened"; exit 75; }
-for d in $(soak); do [ -e $d/YIELDED ] || { say "SOAK live and not handed over ($d); nothing opened"; exit 76; }; done
-H=$(holders)
-if [ -n "$H" ]; then say "not started, the chips are held:"; echo "$H" | head -n 8; exit 75; fi
 N=$(ls /dev/tenstorrent 2> /dev/null | grep -c '^[0-9]')
 [ "$N" = 32 ] || { say "not started: $N of 32 chips in /dev/tenstorrent; nothing opened"; exit 4; }
 J=$M/jobs/$JOB-$(date +%s); mkdir -p $J $OUT $M/tmp $M/cache/jit || exit 3
 STOPF=$J/stop; rm -f $STOPF; LOG=$J/tt.log
 TERMED=; trap 'TERMED=1' TERM INT HUP
-say "job $JOB run $RUN: budget $BUDGET s, load $(cut -d' ' -f1-3 /proc/loadavg), $N chips, jit cache $(ls $M/cache/jit 2> /dev/null | wc -l) entries, clips $(grep -c . $CLIPS)"
+CLK0=$(clk)
+say "job $JOB run $RUN: budget $BUDGET s, load $(cut -d' ' -f1-3 /proc/loadavg), $N chips, clock at the start: ${CLK0:-not read}, jit cache $(ls $M/cache/jit 2> /dev/null | wc -l) entries, clips $(grep -c . $CLIPS)"
 left=$((BUDGET - 25 - ($(date +%s) - START)))
 env -i PATH=$T/venv/bin:/usr/local/bin:/usr/bin:/bin HOME=$M/vbcache/home TMPDIR=$M/tmp LANG=C.UTF-8 \
   ${TT_VISIBLE_DEVICES+TT_VISIBLE_DEVICES=$TT_VISIBLE_DEVICES} \
@@ -138,7 +135,7 @@ done
 wait $PID; rc=$?
 rm -f $J/pid
 secs=$(($(date +%s) - START)); echo $secs > $J/secs
-say "job $JOB run $RUN ended rc $rc after $secs s, load $(cut -d' ' -f1-3 /proc/loadavg)"
+say "job $JOB run $RUN ended rc $rc after $secs s, load $(cut -d' ' -f1-3 /proc/loadavg), clock at the start: ${CLK0:-not read}, at the end: $(clk)"
 grep -a 'loaded:\|CLIP \|RESULT\|closed\|close failed' $LOG | cut -c1-420
 if [ $rc != 0 ] && [ $rc != 7 ]; then
   echo "--- first error line:"; grep -anE 'error|Error|FAILED|Traceback|refus' $LOG | head -n 1 | cut -c1-400
