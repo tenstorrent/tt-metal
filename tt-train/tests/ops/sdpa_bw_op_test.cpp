@@ -2219,7 +2219,7 @@ TEST_F(SDPABackwardTest, UnequalSeqLen_ProgramCacheHitOnFreshTensors) {
         const auto ref = float_sdpa_backward(
             second_host.query, second_host.key, second_host.value, second_host.grad_output, second_host.mask);
         const std::array<std::pair<const char*, const xt::xarray<float>*>, 5> expected{
-            {{"output", &ref[4]}, {"LSE", &ref[3]}, {"dQ", &ref[0]}, {"dK", &ref[1]}, {"dV", &ref[2]}}};
+            {{"output", &ref[4]}, {"LSE", &ref[3]}, {"dQ", ref.data()}, {"dK", &ref[1]}, {"dV", &ref[2]}}};
         for (std::size_t i = 0; i < expected.size(); ++i) {
             EXPECT_TRUE(xt::allclose(core::to_xtensor(second_out[i]), *expected[i].second, rtol, atol))
                 << label << ": " << expected[i].first << " of the launch on fresh tensors";
