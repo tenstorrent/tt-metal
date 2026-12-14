@@ -76,3 +76,33 @@ Design (decided):
 
 Next step: write drive1900.py, box/r1900.sh, plan-eros.json, plan-lx.json, stage1900.sh, rows1900.py; data folder and
 ledger entries; `TIME eros voice scene:` note; stage; send tag e1 (budget 570) with `r1900.sh erosmax lightx2v`.
+
+## State 08:53 PST 12-14 (after compaction 6)
+
+Done:
+- Driver, box script, plans, stage script committed (04d9191fe0e9). Data folder `/home/smarton/fasth3/data/t1900`
+  (ledger #10492), box folder `/mnt/raid/smarton/fasth3-d30u08/t1900` (ledger #10493). Kit staged with
+  `tt-project/t1900/stage1900.sh` (10 files, hashes checked on the box). No-device collect check passed for both models.
+- Plan note posted (`TIME eros voice scene: ...`).
+- Job e1 sent about 08:50 PST: broker job 252 on yyz2-d30u08, through
+  `ttp detach --step none t1900-e1 --idle-ok ... -- templates/broker-box/send.sh run yyz2-d30u08 1900 e1 570 ... -- bash /mnt/raid/smarton/fasth3-d30u08/t1900/r1900.sh erosmax lightx2v`.
+  Detach rc file: `tt-project/state/runs/7416/t1900-e1.rc`, log `.../t1900-e1.log`. Never resend a job that waits.
+- Scoring script `tt-project/t1900/rows1900.py` written (prep / table; ECAPA step is task 1886's `rows1886.py ecapa`).
+
+Next steps, in order:
+1. `ttp detach --check tt-project/state/runs/7416/t1900-e1.rc`. On the box: `cat $Q/rc/e1`, `ls $Q/out/*/clips`,
+   `tail $Q/jobs/e1-<model>.log` (Q=/mnt/raid/smarton/fasth3-d30u08/t1900).
+   - code 7 (stopped on time) or LightX2V not run: send again with tag `e2`, same command, when the queue is short.
+   - a failure: quote the last 20 log lines and the first error line; fix, `stage1900.sh`, send with a new tag.
+2. Fetch to `/home/smarton/fasth3/data/t1900/clips`: `out/<model>/clips/*.mp4`, `*.npy`, and `out/<model>/results.jsonl`
+   as `results-<model>.jsonl` (rows1900.py reads `results-*.jsonl` there for the sample rates).
+3. Score (blx04, one process, through fasth3-cpu):
+   `tt-project/harness/bin/fasth3-cpu /home/smarton/fasth3/data/ecapa/venv/bin/python -I tt-project/t1900/rows1900.py prep /home/smarton/fasth3/data/t1900/clips /home/smarton/fasth3/data/t1900/rows`
+   `HF_HUB_OFFLINE=1 tt-project/harness/bin/fasth3-cpu /home/smarton/fasth3/data/ecapa/venv/bin/python -I tt-project/t1886/rows1886.py ecapa /home/smarton/fasth3/data/t1900/rows /home/smarton/fasth3/data/ecapa/dl-ecapa`
+   `... rows1900.py table /home/smarton/fasth3/data/t1900/rows`
+4. Section under a new dated heading of `/home/smarton/fasth3/private/audio-ref/STAGE-TABLE-1707.md` (before `## Twin check`);
+   `ttp note "ROWS eros voice scene: ..."`; `ttp note --to sulphur` (under 4,000 characters, ends `[Authored by AI]`).
+5. result.json: cells plan, eros-no-person, eros-person, twins, lightx2v-pair, ecapa, table, note-sulphur; `message` for
+   the chat; no_push reason; no seconds as results; name every ErosMax key; caveats (plain twin is ref2va without a
+   voice, serving's was t2va/r1; serving's host steps not in the job; tree 3 commits before the served tree; audio trace
+   off, serve ladder on; voices are 16 kHz mono copies; vr9's prompt file not compared; order o937 changed nothing).
