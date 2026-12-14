@@ -234,3 +234,15 @@ result.json with `message`, `self_check`, note ids, `no_push`.
 - Then: reply to ltx-rt-mac (`ttp note --reply 48d5642ba8048e7b`, the receipt), fetch + rebase if the tip moved, slop,
   checks, `ttp push --detach`, landed note, LTX-RT-SERVE.txt line 1, note to sulphur, result.json.
 - Push time told to ltx-rt-mac: about 07:00 PST. Past it: `ttp note "TIME voice encode: <new time>"`.
+
+## State at 06:15 PST 12-14 (run 7374, after its 7th compaction)
+
+Land head 0ef5cfaa8ead29bf1e51078c78cf12f53c338ca8 on ltx-rt cfce12888e58 (tip unchanged at 06:14 PST). Slop clean, `ttp checks --target origin/ltx-rt` passed on it.
+
+Native parity of the voice encoder alone (jobs ref-par try b, split on F=8, 608 hops; ref-par0 try a, split off F=1, 604 hops; both rc 0 on yyz2-d30u08, tree 759b1ee379de, modules byte-equal to the land head). Rows: /home/smarton/fasth3/data/t1886/par/{par,par0}/par.jsonl, table by tt-project/t1886/parsum.py (root commit baf532d24e4a).
+- A (device bf16, fixed shape) against the authors' CPU fp32 at own length, posterior mean, rel RMSE: 1 sample 0.35 %, 799 0.39 %, 800 0.32 %, 801 0.41 %, 204000 0.84 %, 483200 0.89 %, voice.wav 2.51 % (PCC 0.99969); last 16 rows <= 0.46 %.
+- A equals the device encode at own length bit for bit at every length run (split off: all 7; split on: 204000, 483200, voice). Split on equals split off bit for bit, all 7.
+- Program cache: split on 20 -> 170 at the first encode, then flat for every length; split off 20 -> 126, then flat. Masks 0 before, 12 at release, 0 after.
+- voice.wav error sits in few rows: row 30 rmse 0.25, row 74 0.11, 6 of 255 rows over 0.05, median 0.016. Device bf16 error, the same before and after this change: a follow-up, not this task.
+
+Next: (1) receipt reply `ttp note --reply 48d5642ba8048e7b`; (2) `ttp push --detach`; (3) after it lands: `landed:` note with the 40-char sha, line 1 of /home/smarton/fasth3/private/serve/LTX-RT-SERVE.txt, `ttp note --to sulphur`; (4) result.json.
