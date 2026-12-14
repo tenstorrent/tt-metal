@@ -8,6 +8,7 @@
 
 #include "ckernel.h"
 #include "ckernel_ops.h"
+#include "tt_t6_trisc_map.h"
 #include "utils/gpr.h"
 #include "utils/helpers.h"
 #include "utils/memory_ordering.h"
@@ -16,11 +17,18 @@
 
 /**
  * @brief Quasar Scalar Unit (ThCon): GPR immediate loads, routed packer signal capture,
- *        arithmetic, bitwise, shift, comparison, and RISC MMIO GPR access.
+ *        local-register and indirect L1 transfers, arithmetic, bitwise, shift, comparison,
+ *        and RISC MMIO GPR access.
  *
- * @note Scalar-unit instructions write their destination GPR asynchronously from the RISC. Precede
- *       a WRCFG reading a scalar-written GPR (e.g. @ref hal::cfg::write from a GPR) with
- *       @ref hal::sync::wait::stall<StallTarget::Cfg, StallCondition::ScalarIdle>().
+ * @note Scalar-unit instructions execute asynchronously from the RISC. In particular, @ref load_local
+ *       (LOADREG) and @ref load_l1 (LOADIND) release the instruction queue once the memory request
+ *       is issued while the read data returns to the destination GPR later:
+ *       - Precede a following scalar instruction consuming a loaded GPR with
+ *         @ref hal::sync::wait::stall<StallTarget::Scalar, StallCondition::ScalarIdle>().
+ *       - Precede a WRCFG reading a scalar-written GPR (e.g. @ref hal::cfg::write from a GPR) with
+ *         @ref hal::sync::wait::stall<StallTarget::Cfg, StallCondition::ScalarIdle>().
+ *       - Drain the Scalar unit (e.g. @ref hal::sync::wait::unit_idle<BusyUnit::Scalar>()) before
+ *         reading scalar-written GPRs through RISC MMIO or observing scalar stores from the RISC.
  */
 namespace hal::scalar
 {
@@ -84,6 +92,83 @@ enum class SignalWidth : std::uint8_t
     Bits128 = 2
 };
 
+/**
+ * @brief Select the transfer size for indirect L1 loads and stores (LOADIND / STOREIND SizeSel).
+ *
+ * @note Hardware transfer semantics:
+ *       - @ref Bits128 transfers 16 bytes across four consecutive GPRs from a 4-word-aligned data
+ *         GPR (Data..Data+3); the effective L1 address is 16-byte aligned.
+ *       - @ref Bits32 transfers one 32-bit GPR at a 4-byte-aligned L1 address.
+ *       - @ref Bits16 transfers the low 16 bits of the data GPR at a 2-byte-aligned L1 address.
+ *         LOADIND preserves bits [31:16] of the destination GPR (no zero-extension).
+ *       - @ref Bits8 transfers the low 8 bits of the data GPR at any L1 byte address.
+ *         LOADIND preserves bits [31:8] of the destination GPR (no zero-extension).
+ */
+enum class TransferWidth : std::uint8_t
+{
+    Bits128 = 0,
+    Bits32  = 1,
+    Bits16  = 2,
+    Bits8   = 3
+};
+
+/**
+ * @brief Select the issue-time byte auto-increment applied to the 16-bit offset half-GPR
+ *        by indirect L1 loads and stores (LOADIND / STOREIND AutoIncSpec).
+ *
+ * @note Applied when the instruction issues (before LOADIND read data returns), with unsigned
+ *       16-bit wraparound.
+ */
+enum class AutoIncrement : std::uint8_t
+{
+    None    = 0,
+    Bytes2  = 1,
+    Bytes4  = 2,
+    Bytes16 = 3
+};
+
+/** @brief Select no byte offset (OffsetIndex = 0, AutoIncrement::None) for indirect L1 transfers. */
+struct NoOffset
+{
+    static constexpr std::uint32_t word  = 0u;
+    static constexpr bool high           = false;
+    static constexpr std::uint32_t index = 0u;
+    static constexpr AutoIncrement inc   = AutoIncrement::None;
+};
+
+/**
+ * @brief Compile-time 16-bit byte-offset half-GPR and issue-time auto-increment operand for
+ *        @ref load_l1 and @ref store_l1 (construct via @ref offset or @ref auto_inc).
+ */
+template <std::uint32_t Word, bool High, AutoIncrement Inc>
+struct ByteOffset
+{
+    static constexpr std::uint32_t word  = Word;
+    static constexpr bool high           = High;
+    static constexpr std::uint32_t index = hal::GprHalf<Word, High>::index;
+    static constexpr AutoIncrement inc   = Inc;
+
+    static_assert(
+        index != 0u,
+        "Indirect L1 byte offset cannot use hal::gpr_low<0>() (hardware hardcodes OffsetIndex 0 to literal 0); omit the offset operand for zero offset");
+    static_assert(hal::to_underlying(Inc) <= hal::to_underlying(AutoIncrement::Bytes16), "Scalar-unit auto-increment must be None, Bytes2, Bytes4, or Bytes16");
+};
+
+/** @brief Construct a non-incrementing 16-bit byte-offset operand for @ref load_l1 / @ref store_l1. */
+template <std::uint32_t Word, bool High>
+[[nodiscard]] inline constexpr ByteOffset<Word, High, AutoIncrement::None> offset(const hal::GprHalf<Word, High>) noexcept
+{
+    return {};
+}
+
+/** @brief Construct an issue-time auto-incrementing 16-bit byte-offset operand for @ref load_l1 / @ref store_l1. */
+template <AutoIncrement Inc, std::uint32_t Word, bool High>
+[[nodiscard]] inline constexpr ByteOffset<Word, High, Inc> auto_inc(const hal::GprHalf<Word, High>) noexcept
+{
+    static_assert(Inc != AutoIncrement::None, "auto_inc() requires a non-zero AutoIncrement (Bytes2, Bytes4, or Bytes16); use offset() for no increment");
+    return {};
+}
+
 /** @brief Explicit unsigned immediate RHS operand for binary scalar-unit ALU operations. */
 struct Immediate
 {
@@ -117,6 +202,20 @@ inline constexpr std::uint32_t SetGprImmediateMode        = 0u;
 inline constexpr std::uint32_t SetGprSignalMode           = 1u;
 inline constexpr std::uint32_t SetGprSignalBits16         = 0u;
 
+// LOADREG and STOREREG address LOCAL_REGS_BASE + 4 * RegAddr across the local-register aperture
+// [LOCAL_REGS_BASE, TILE_COUNTERS_BASE) (debug/mailbox regs, PIC, TRISC0..3 LDM, L1 client regs,
+// and tile-counter mirror). Higher TRISC MMIO regions lie outside this aperture.
+inline constexpr std::uint32_t LocalRegisterBase      = LOCAL_REGS_BASE;
+inline constexpr std::uint32_t LocalRegisterEnd       = TILE_COUNTERS_BASE;
+inline constexpr std::uint32_t LocalRegisterWordShift = 2u;
+inline constexpr std::uint32_t LocalRegisterIndexMask = (1u << 18u) - 1u;
+static_assert(
+    ((LocalRegisterEnd - LocalRegisterBase) >> LocalRegisterWordShift) <= (LocalRegisterIndexMask + 1u),
+    "Local-register aperture exceeds the 18-bit LOADREG/STOREREG word-index field");
+
+inline constexpr std::uint32_t StoreIndMemSelLocal = 0u;
+inline constexpr std::uint32_t StoreIndMemSelL1    = 1u;
+
 constexpr bool is_valid(const Completion completion)
 {
     return completion == Completion::Deferred || completion == Completion::Wait;
@@ -135,6 +234,39 @@ constexpr bool is_valid(const Signal signal)
 constexpr bool is_valid(const SignalWidth width)
 {
     return width == SignalWidth::Bits32 || width == SignalWidth::Bits128;
+}
+
+constexpr bool is_valid(const TransferWidth width)
+{
+    return hal::to_underlying(width) <= hal::to_underlying(TransferWidth::Bits8);
+}
+
+constexpr bool is_valid_local_register(const std::uint32_t address)
+{
+    return address >= LocalRegisterBase && address < LocalRegisterEnd && (address & 0x3u) == 0u;
+}
+
+constexpr std::uint32_t local_register_word_index(const std::uint32_t address)
+{
+    return ((address - LocalRegisterBase) >> LocalRegisterWordShift) & LocalRegisterIndexMask;
+}
+
+template <typename T>
+inline constexpr bool is_offset_operand_v = false;
+
+template <>
+inline constexpr bool is_offset_operand_v<NoOffset> = true;
+
+template <std::uint32_t Word, bool High, AutoIncrement Inc>
+inline constexpr bool is_offset_operand_v<ByteOffset<Word, High, Inc>> = true;
+
+template <TransferWidth W, typename Offset>
+constexpr bool validate_l1_operands()
+{
+    static_assert(is_valid(W), "Scalar-unit transfer width must be Bits128, Bits32, Bits16, or Bits8");
+    static_assert(
+        is_offset_operand_v<Offset>, "Scalar-unit L1 offset operand must be omitted, hal::scalar::offset(gpr_half), or hal::scalar::auto_inc<Inc>(gpr_half)");
+    return is_offset_operand_v<Offset>;
 }
 
 constexpr bool is_supported(const Signal signal, const SignalWidth width)
@@ -479,6 +611,154 @@ template <Compare Predicate, std::uint32_t Dst, std::uint32_t Lhs, typename Rhs>
 inline __attribute__((always_inline)) void compare(const hal::Gpr<Dst> destination, const hal::Gpr<Lhs> lhs, const Rhs rhs)
 {
     hal::run(compare_operation<Predicate>(destination, lhs, rhs));
+}
+
+/**
+ * @brief Encode LOADREG reading a 32-bit local register into a GPR without issuing it.
+ *
+ * @param destination Destination 32-bit GPR.
+ * @param address Word-aligned byte address in [LOCAL_REGS_BASE, TILE_COUNTERS_BASE) (debug/mailbox
+ *                regs, PIC, TRISC0..3 LDM, L1 client regs, tile-counter mirror).
+ * @note Completes asynchronously after issue; stall on @ref hal::sync::StallCondition::ScalarIdle
+ *       before reading @p destination from a subsequent scalar instruction or WRCFG, or drain the
+ *       Scalar unit before reading through RISC MMIO.
+ */
+template <std::uint32_t Dst>
+inline constexpr __attribute__((always_inline)) hal::Operation load_local_operation(const hal::Gpr<Dst>, const std::uint32_t address)
+{
+    hal::detail::require(
+        detail::is_valid_local_register(address), "LOADREG address must be a word-aligned local register in [LOCAL_REGS_BASE, TILE_COUNTERS_BASE)");
+    return hal::detail::make_operation(TT_OP_LOADREG(Dst, detail::local_register_word_index(address)));
+}
+
+/** @brief Issue LOADREG (@see load_local_operation). */
+template <std::uint32_t Dst>
+inline __attribute__((always_inline)) void load_local(const hal::Gpr<Dst> destination, const std::uint32_t address)
+{
+    hal::run(load_local_operation(destination, address));
+}
+
+/**
+ * @brief Encode STOREREG writing a GPR to a 32-bit local register without issuing it.
+ *
+ * @param source Source 32-bit GPR.
+ * @param address Word-aligned byte address in [LOCAL_REGS_BASE, TILE_COUNTERS_BASE).
+ */
+template <std::uint32_t Src>
+inline constexpr __attribute__((always_inline)) hal::Operation store_local_operation(const hal::Gpr<Src>, const std::uint32_t address)
+{
+    hal::detail::require(
+        detail::is_valid_local_register(address), "STOREREG address must be a word-aligned local register in [LOCAL_REGS_BASE, TILE_COUNTERS_BASE)");
+    return hal::detail::make_operation(TT_OP_STOREREG(Src, detail::local_register_word_index(address)));
+}
+
+/** @brief Issue STOREREG (@see store_local_operation). */
+template <std::uint32_t Src>
+inline __attribute__((always_inline)) void store_local(const hal::Gpr<Src> source, const std::uint32_t address)
+{
+    hal::run(store_local_operation(source, address));
+}
+
+/**
+ * @brief Encode 32-bit zero-offset indirect local-register store (STOREIND, MemSel = 0) without issuing it.
+ *
+ * @param source Source 32-bit GPR holding the value to store.
+ * @param address GPR holding a word-aligned 32-bit byte address in [LOCAL_REGS_BASE, TILE_COUNTERS_BASE).
+ * @note Only 32-bit zero-offset indirect writes are supported for the local-register aperture.
+ */
+template <std::uint32_t Src, std::uint32_t Addr>
+inline constexpr __attribute__((always_inline)) hal::Operation store_local_indirect_operation(const hal::Gpr<Src>, const hal::Gpr<Addr>)
+{
+    return hal::detail::make_operation(
+        TT_OP_STOREIND(hal::to_underlying(TransferWidth::Bits32), detail::StoreIndMemSelLocal, NoOffset::index, hal::to_underlying(NoOffset::inc), Src, Addr));
+}
+
+/** @brief Issue 32-bit indirect local-register STOREIND (@see store_local_indirect_operation). */
+template <std::uint32_t Src, std::uint32_t Addr>
+inline __attribute__((always_inline)) void store_local_indirect(const hal::Gpr<Src> source, const hal::Gpr<Addr> address)
+{
+    hal::run(store_local_indirect_operation(source, address));
+}
+
+/**
+ * @brief Encode indirect L1 load (LOADIND) without issuing it.
+ *
+ * @tparam W Transfer width (@ref TransferWidth); @ref TransferWidth::Bits128 requires 4-word
+ *           alignment on @p destination.
+ * @param destination Destination GPR (or 4-word-aligned base GPR for @ref TransferWidth::Bits128).
+ * @param base_16B GPR holding the L1 base address in 16-byte units (byte_addr >> 4); effective
+ *                 L1 byte addresses must stay within the 4 MB L1 aperture and be aligned to @p W.
+ * @param byte_offset Optional byte-offset operand: omit for zero offset, @ref offset(gpr_half), or
+ *                    @ref auto_inc<Inc>(gpr_half).
+ * @note Completes asynchronously after issue; stall on @ref hal::sync::StallCondition::ScalarIdle
+ *       before reading @p destination from a subsequent scalar instruction or WRCFG, or drain the
+ *       Scalar unit before reading through RISC MMIO.
+ */
+template <TransferWidth W, std::uint32_t Dst, std::uint32_t Addr, typename Offset = NoOffset>
+inline constexpr __attribute__((always_inline)) hal::Operation load_l1_operation(const hal::Gpr<Dst>, const hal::Gpr<Addr>, const Offset = {})
+{
+    if constexpr (detail::validate_l1_operands<W, Offset>())
+    {
+        if constexpr (W == TransferWidth::Bits128)
+        {
+            static_assert((Dst & 0x3u) == 0u, "128-bit LOADIND destination GPR must be four-word aligned");
+        }
+        if constexpr (Offset::inc != AutoIncrement::None)
+        {
+            constexpr std::uint32_t dst_words = (W == TransferWidth::Bits128) ? 4u : 1u;
+            constexpr bool dst_preserves_high = (W == TransferWidth::Bits16 || W == TransferWidth::Bits8);
+            constexpr bool overlaps           = (Offset::word >= Dst && Offset::word < Dst + dst_words) && !(dst_preserves_high && Offset::high);
+            static_assert(!overlaps, "LOADIND destination GPR overlaps auto-incremented offset GPR (async load return overwrites the increment)");
+        }
+        return hal::detail::make_operation(TT_OP_LOADIND(hal::to_underlying(W), Offset::index, hal::to_underlying(Offset::inc), Dst, Addr));
+    }
+    else
+    {
+        return hal::detail::make_operation(0u);
+    }
+}
+
+/** @brief Issue indirect L1 LOADIND (@see load_l1_operation). */
+template <TransferWidth W, std::uint32_t Dst, std::uint32_t Addr, typename Offset = NoOffset>
+inline __attribute__((always_inline)) void load_l1(const hal::Gpr<Dst> destination, const hal::Gpr<Addr> base_16B, const Offset byte_offset = {})
+{
+    hal::run(load_l1_operation<W>(destination, base_16B, byte_offset));
+}
+
+/**
+ * @brief Encode indirect L1 store (STOREIND, MemSel = 1) without issuing it.
+ *
+ * @tparam W Transfer width (@ref TransferWidth); @ref TransferWidth::Bits128 requires 4-word
+ *           alignment on @p source.
+ * @param source Source GPR (or 4-word-aligned base GPR for @ref TransferWidth::Bits128).
+ * @param base_16B GPR holding the L1 base address in 16-byte units (byte_addr >> 4); effective
+ *                 L1 byte addresses must stay within the 4 MB L1 aperture and be aligned to @p W.
+ * @param byte_offset Optional byte-offset operand: omit for zero offset, @ref offset(gpr_half), or
+ *                    @ref auto_inc<Inc>(gpr_half).
+ */
+template <TransferWidth W, std::uint32_t Src, std::uint32_t Addr, typename Offset = NoOffset>
+inline constexpr __attribute__((always_inline)) hal::Operation store_l1_operation(const hal::Gpr<Src>, const hal::Gpr<Addr>, const Offset = {})
+{
+    if constexpr (detail::validate_l1_operands<W, Offset>())
+    {
+        if constexpr (W == TransferWidth::Bits128)
+        {
+            static_assert((Src & 0x3u) == 0u, "128-bit STOREIND source GPR must be four-word aligned");
+        }
+        return hal::detail::make_operation(
+            TT_OP_STOREIND(hal::to_underlying(W), detail::StoreIndMemSelL1, Offset::index, hal::to_underlying(Offset::inc), Src, Addr));
+    }
+    else
+    {
+        return hal::detail::make_operation(0u);
+    }
+}
+
+/** @brief Issue indirect L1 STOREIND (@see store_l1_operation). */
+template <TransferWidth W, std::uint32_t Src, std::uint32_t Addr, typename Offset = NoOffset>
+inline __attribute__((always_inline)) void store_l1(const hal::Gpr<Src> source, const hal::Gpr<Addr> base_16B, const Offset byte_offset = {})
+{
+    hal::run(store_l1_operation<W>(source, base_16B, byte_offset));
 }
 
 /**
