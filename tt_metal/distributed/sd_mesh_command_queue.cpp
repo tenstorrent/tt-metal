@@ -4,6 +4,8 @@
 
 #include "impl/buffers/buffer_impl.hpp"
 #include <tt_stl/fmt.hpp>
+#include <algorithm>
+#include <iterator>
 #include <mutex>
 #include "sd_mesh_command_queue.hpp"
 #include "mesh_event_impl.hpp"
@@ -241,17 +243,19 @@ void SDMeshCommandQueue::wait_for_cores_idle() {
     // lock waits on every device and clears the map; the rest find it empty.
     std::lock_guard<std::mutex> guard(logical_cores_mutex_);
     auto& context = mesh_device_->impl().metal_context();
-    if (!logical_cores_for_previous_workload_.empty()) {
+    if (!programs_in_flight_.empty()) {
         // In emulated mode this map is always empty (LaunchProgram is synchronous),
         // so this block is effectively a no-op for emulated devices.
-        for (const auto& [device_id, logical_cores] : logical_cores_for_previous_workload_) {
-            tt::llrt::internal_::wait_for_idle(context, device_id, logical_cores);
+        for (const auto& [device_id, programs] : programs_in_flight_) {
+            for (const auto& logical_cores : programs) {
+                tt::llrt::internal_::wait_for_idle(context, device_id, logical_cores);
+            }
         }
         // Windows close after the last wait, so one device's closing reads do not run while another device still works.
-        for (const auto& [device_id, logical_cores] : logical_cores_for_previous_workload_) {
+        for (const auto& [device_id, programs] : programs_in_flight_) {
             tt::tt_metal::host_capture::end_pending(context, device_id);
         }
-        logical_cores_for_previous_workload_.clear();
+        programs_in_flight_.clear();
     }
 }
 
@@ -274,30 +278,38 @@ void SDMeshCommandQueue::dispatch_program(
         }
         local_coord_indices.push_back(coordinate_index_in_range(coord_range, coord));
         auto* device = mesh_device_->impl().get_device(coord);
-        bool need_wait = false;
-        std::vector<std::vector<CoreCoord>> cores_to_wait;
-        ChipId device_id = 0;
+        const ChipId device_id = device->id();
+        std::vector<ProgramCores> programs_to_wait;
+        bool others_in_flight = false;
         {
             std::lock_guard<std::mutex> guard(logical_cores_mutex_);
             if (asynchronous_slow_dispatch_enabled_) {
-                auto it = logical_cores_for_previous_workload_.find(device->id());
-                if (it != logical_cores_for_previous_workload_.end()) {
-                    const auto& previous_cores = it->second;
-                    if (logical_cores_intersect(previous_cores, program_cores)) {
-                        // Store the data so the thread does waiting after exiting
-                        // the critical section
-                        need_wait = true;
-                        cores_to_wait = previous_cores;
-                        device_id = device->id();
-                        logical_cores_for_previous_workload_.erase(device_id);
-                    }
+                auto it = programs_in_flight_.find(device_id);
+                if (it != programs_in_flight_.end()) {
+                    // Wait for every core of the programs this one overlaps, since it may read what they write, but not
+                    // for the others: a long-running program may itself be waiting for this launch. The wait happens
+                    // after exiting the critical section.
+                    auto& programs = it->second;
+                    const auto overlapping =
+                        std::stable_partition(programs.begin(), programs.end(), [&](const ProgramCores& cores) {
+                            return !logical_cores_intersect(cores, program_cores);
+                        });
+                    programs_to_wait.assign(
+                        std::make_move_iterator(overlapping), std::make_move_iterator(programs.end()));
+                    programs.erase(overlapping, programs.end());
+                    others_in_flight = !programs.empty();
                 }
             }
         }
 
-        if (need_wait) {
-            tt::llrt::internal_::wait_for_idle(context, device_id, cores_to_wait);
-            tt::tt_metal::host_capture::end_pending(context, device_id);
+        if (!programs_to_wait.empty()) {
+            for (const auto& cores : programs_to_wait) {
+                tt::llrt::internal_::wait_for_idle(context, device_id, cores);
+            }
+            // With another program still running, begin_program closes the open window as overlapped instead.
+            if (!others_in_flight) {
+                tt::tt_metal::host_capture::end_pending(context, device_id);
+            }
         }
 
         local_devices.push_back(device);
@@ -406,22 +418,11 @@ void SDMeshCommandQueue::dispatch_program(
         {
             std::lock_guard<std::mutex> guard(logical_cores_mutex_);
             for (auto* device : local_devices) {
-                if (!asynchronous_slow_dispatch_enabled_ ||
-                    !logical_cores_for_previous_workload_.contains(device->id())) {
-                    logical_cores_for_previous_workload_[device->id()] = program_cores;
-                } else {
-                    // Device had active cores before this program was launched
-                    // Merge the active cores from the previous program with the active cores from the current
-                    // program
-                    const auto& hal = mesh_device_->impl().metal_env().get_hal();
-                    auto program_cores = program.impl().logical_cores();
-                    for (uint32_t core_type_index = 0; core_type_index < hal.get_programmable_core_type_count();
-                         core_type_index++) {
-                        auto& active_cores = logical_cores_for_previous_workload_[device->id()][core_type_index];
-                        auto curr_active_cores = program_cores[core_type_index];
-                        active_cores.insert(active_cores.end(), curr_active_cores.begin(), curr_active_cores.end());
-                    }
+                auto& programs = programs_in_flight_[device->id()];
+                if (!asynchronous_slow_dispatch_enabled_) {
+                    programs.clear();
                 }
+                programs.push_back(program_cores);
             }
         }
     }
@@ -487,7 +488,7 @@ void SDMeshCommandQueue::enqueue_mesh_workload_impl(
             // still run here — its caller is entitled to assume the work completed on return.
             tt::tt_metal::emule::register_deferred_mesh_dispatch_queue(this);
             std::lock_guard<std::mutex> guard(logical_cores_mutex_);
-            logical_cores_for_previous_workload_.clear();
+            programs_in_flight_.clear();
             return;
         }
         tt::tt_metal::emule::run_mesh_dispatch();  // one concurrent run across all programs/chips
@@ -495,7 +496,7 @@ void SDMeshCommandQueue::enqueue_mesh_workload_impl(
         // "previous workload cores" map empty (the emule invariant wait_for_cores_idle relies on).
         {
             std::lock_guard<std::mutex> guard(logical_cores_mutex_);
-            logical_cores_for_previous_workload_.clear();
+            programs_in_flight_.clear();
         }
         return;
     }
