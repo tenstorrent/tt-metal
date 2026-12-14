@@ -181,7 +181,7 @@ The times in the section above named 09:15 PST were written at 09:02-09:04 PST.
   `ttp obligation receipt o936`, scratch/extra.py (SPLIT_SUMMARY, LEDGER) then scratch/mkresult.py -> result.json.
   Nothing waits past 11:40 PST; the answer is due 12:00 PST.
 
-## State 11:12 PST (run 7460, final)
+## State 11:09 PST (run 7460, final)
 
 Done. All four arms are measured on yyz2-d30u08 through its broker; nothing is running or queued for this task.
 
