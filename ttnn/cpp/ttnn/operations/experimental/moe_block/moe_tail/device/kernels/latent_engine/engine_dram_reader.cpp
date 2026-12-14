@@ -9,7 +9,7 @@
 //    row-major) and its shared expert tiles every row block; pushes them to engine_norm_projection_compute's CBs
 //  - the NoC 1 writer can fill the first block's row shares. This kernel still owns all CB_OWN_ROWS pushes.
 //  - writes the finished output tiles to DRAM on NoC 0, leaving NoC 1 free for the row and fabric senders
-//  - exchanges partial projections and sums on NoC 0 for the K3.1 panel schedule
+//  - exchanges projection partials and sums with the worker on the other K half
 //  - multicasts W' down its half column (NoC 0) with a ready flag or a W_LOADED_SEM bit
 //  - zeroes this call's step words and counts in on the lead (BLOCK_GATE_COUNT_SEM); the lead core runs the gate a
 //    row block (engine_common.hpp): releases the writers (BLOCK_GATE_GO_SEM multicast) and the gather ports
@@ -17,7 +17,6 @@
 
 #include "ttnn/cpp/ttnn/operations/experimental/moe_block/common/kernels/moe_block_args.hpp"
 #include "ttnn/cpp/ttnn/operations/experimental/moe_block/moe_tail/device/kernels/latent_engine/engine_common.hpp"
-#include "ttnn/cpp/ttnn/operations/experimental/moe_block/moe_tail/device/kernels/latent_engine/output_partition.hpp"
 #include "api/debug/kernel_profiler.hpp"
 
 // (the combine's output: this chip's owned rows, row-major)
@@ -26,13 +25,9 @@ constexpr auto shared_expert_args = TensorAccessorArgs<own_rows_args.next_compil
 constexpr auto output_args = TensorAccessorArgs<shared_expert_args.next_compile_time_args_offset()>();
 constexpr uint32_t output_block_stride_bytes =
     get_named_compile_time_arg_val(moe_tail_named_args::kOutputBlockStrideBytes);
-// row blocks: their count and, a block, the own rows' / shared expert's rows that much further in every bank (bytes)
-constexpr uint32_t row_blocks = get_named_compile_time_arg_val(moe_tail_named_args::kRowBlocks);
 constexpr uint32_t rows_block_stride_bytes = get_named_compile_time_arg_val(moe_tail_named_args::kRowsBlockStrideBytes);
 constexpr uint32_t shared_expert_block_stride_bytes =
     get_named_compile_time_arg_val(moe_tail_named_args::kSharedExpertBlockStrideBytes);
-// (a share's tiles at most: the CB_OWN_ROWS block pushed for every own step)
-constexpr uint32_t max_share_tiles = get_named_compile_time_arg_val(moe_tail_named_args::kMaxShareTiles);
 
 void kernel_main() {
     moe_block_args::load();
@@ -55,6 +50,10 @@ void kernel_main() {
     const uint32_t finished_first = moe_block_args::arg(arg_index++);
     const uint32_t finished_count = moe_block_args::arg(arg_index++), steps = moe_block_args::arg(arg_index++);
     const uint32_t own_steps = moe_block_args::arg(arg_index++);
+    constexpr uint32_t reduction_column = get_named_compile_time_arg_val(moe_tail_named_args::kReductionColumn);
+    const uint32_t column = moe_block_args::arg(arg_index++);
+    const bool reduce_row = column == reduction_column;
+    const uint32_t partner = moe_block_args::arg(arg_index++);
     // (the gates: the lead core (its NoC x | y << 16), the engine's NoC rectangle, its cores, am I the lead)
     const uint32_t lead_xy = moe_block_args::arg(arg_index++), engine_start_x = moe_block_args::arg(arg_index++);
     const uint32_t engine_start_y = moe_block_args::arg(arg_index++);
@@ -66,12 +65,11 @@ void kernel_main() {
     const uint32_t chunk_order = port_cores + num_port_cores;  // (chunk position -> its owner's TP position)
     volatile tt_l1_ptr uint32_t* step_words =
         reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(CB_STEP_WORDS));
-    volatile tt_l1_ptr uint32_t* block_go_source = step_words + step_word_offset(STEP_BLOCK_GO, 0) / sizeof(uint32_t);
-    // Save both bases before the first exchange. The sum CB holds two pages.
+    volatile tt_l1_ptr uint32_t* block_go_source =
+        step_words + step_word_offset(STEP_SHARES, BLOCK_GO_SLOT) / sizeof(uint32_t);
+    // The writer publishes sums into alternating slots.
     const uint32_t sum_base = get_write_ptr(CB_SUM_OF_SQUARES);
-    const uint32_t peer_base = get_write_ptr(CB_EXCHANGE_RECEIVE);
     auto extra = [&](uint32_t i) { return moe_block_args::arg(chunk_order + num_chunks + i); };
-    constexpr uint32_t transport_mask = get_named_compile_time_arg_val(moe_tail_named_args::kTransportMask);
     constexpr bool shift_lower_half = transport_mask == moe_tail_transport::kRectangular;
     auto broadcast = [&](uint32_t from, uint32_t to) {
         // The leader belongs to the upper rectangle. Every startup and weight
@@ -108,50 +106,39 @@ void kernel_main() {
         noc_async_write_barrier();
         noc_async_atomic_barrier();
     };
-    // In the two-window layout, prefetch the first weight range on all lower
-    // workers of pair zero and on the upper six-tile worker. The six-tile column
-    // needs both halves to finish before its output worker can start.
-    // Wait for the prefetched weights immediately before multicast.
-    const bool prefetch = finish_workers && pair == 0 && (k_half_first != 0 || column_tiles == 6);
+    // Prefetch the first weight range for the lower half and the widest column.
+    const bool prefetch = finish_workers && pair == 0 && (k_half_first != 0 || column == 0);
     auto read_weights = [&](uint32_t dest, uint32_t size) {
         noc_async_read(get_noc_addr_from_bank_id<true>(w_bank, w_address + w_offset), dest, size);
     };
     const uint32_t share_tiles = share_k_end - share_k_first;
-    // my share of my own rows of a block, row-major (the combine's output: the TILE_HEIGHT rows of row tile t, K tiles
-    // k_half_first + share_k_first ..), own step by own step, a whole max_share_tiles block each (the CB's pointer
-    // then wraps on whole blocks, block after block): the compute tilizes each into its landing slot (the other steps'
-    // shares land by the fabric)
-    auto issue_own_share = [&](const auto& own_rows, uint32_t own_step) {
-        const uint32_t row_tile = step_row_tile(own_step, pair);
-        cb_reserve_back(CB_OWN_ROWS, max_share_tiles);
-        const uint32_t destination = get_write_ptr(CB_OWN_ROWS);
-        // Inactive transport columns still advance their CBs for each local step.
-        if (share_tiles == 0) {
-            return;
-        }
-        // Rotate the first DRAM bank across workers without changing the tilize layout.
-        const uint32_t rows = split_input ? input_reader_rows(share_k_first) : tt::constants::TILE_HEIGHT;
-        for (uint32_t j = 0; j < rows; ++j) {
-            const uint32_t i =
-                split_input ? input_row(j, pair, share_k_first) : (j + my_noc_x + pair) % tt::constants::TILE_HEIGHT;
-            noc_async_read(
-                own_rows.get_noc_addr(
-                    row_tile * tt::constants::TILE_HEIGHT + i, (k_half_first + share_k_first) * tile_row_bytes),
-                destination + i * share_tiles * tile_row_bytes,
-                share_tiles * tile_row_bytes);
+    const uint32_t first_rows = reader_rows(share_k_first, pair);
+    auto load_rows = [&](uint32_t block) {
+        const auto rows = TensorAccessor(
+            own_rows_args, own_rows_address + block * rows_block_stride_bytes, latent_tiles * tile_row_bytes);
+        const uint32_t count = block == 0 ? first_rows : tile_height;
+        const uint32_t rotation = split_input ? pair + share_k_first / 7 : my_noc_x + pair;
+        for (uint32_t step = 0; step < own_steps; ++step) {
+            cb_reserve_back(CB_OWN_ROWS, max_share_tiles);
+            if (count != 0) {
+                read_input_share(
+                    rows,
+                    get_write_ptr(CB_OWN_ROWS),
+                    step_row_tile(step, pair),
+                    k_half_first + share_k_first,
+                    share_tiles,
+                    rotation,
+                    0,
+                    count);
+                noc_async_read_barrier();
+            }
+            if (count < tile_height && step == 0) {
+                // The writer publishes all of its first-block rows together.
+                noc_semaphore_wait(step_words + step_word_offset(STEP_SHARES, INPUT_READY_SLOT) / sizeof(uint32_t), 1);
+            }
+            cb_push_back(CB_OWN_ROWS, max_share_tiles);
         }
     };
-    // Match the compute kernel's CB_ONES wait on every block layout.
-    constexpr bool short_projection = moe_tail_transport::is_short_projection(transport_mask, row_blocks, max_steps);
-    constexpr bool linked_weights = use_weight_flags(transport_mask);
-    static_assert(!finish_workers || reader_exchange);
-    // Pair zero can read its first tile while the step counters are cleared.
-    const bool writer_only_input = !split_input && writer_reads_input(share_k_first, pair);
-    const bool issued = linked_weights && row_blocks == 1 && pair == 0 && !writer_only_input && own_steps;
-    if (issued) {
-        const auto rows = TensorAccessor(own_rows_args, own_rows_address, latent_tiles * tile_row_bytes);
-        issue_own_share(rows, 0);
-    }
     const uint32_t weight_source = get_write_ptr(CB_UP_WEIGHTS) + w_k_first * column_tiles * w_tile_bytes;
     const uint32_t weight_bytes = (w_k_end - w_k_first) * column_tiles * w_tile_bytes;
     if (prefetch) {
@@ -169,7 +156,7 @@ void kernel_main() {
             release(engine_cores);
         }
     }
-    if (!short_projection || extra(2) != 0) {
+    if (reduce_row) {
         cb_reserve_back(CB_ONES, 1);
         constexpr uint32_t two_bf16_ones = 0x3F803F80u;
         volatile tt_l1_ptr uint32_t* ones = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(CB_ONES));
@@ -178,22 +165,7 @@ void kernel_main() {
         }
         cb_push_back(CB_ONES, 1);
     }
-    auto read_own_share = [&](const auto& own_rows, uint32_t own_step, bool already_issued = false) {
-        if (!already_issued) {
-            issue_own_share(own_rows, own_step);
-        }
-        noc_async_read_barrier();
-        if constexpr (split_input) {
-            // The local barrier covers only the NoC 0 slice. The writer signals
-            // after its own barrier and after this worker cleared the word.
-            noc_semaphore_wait(step_words + step_word_offset(STEP_SHARES, INPUT_READY_SLOT) / sizeof(uint32_t), 1);
-        }
-        cb_push_back(CB_OWN_ROWS, max_share_tiles);
-    };
     for (uint32_t block = 0; block < row_blocks; ++block) {
-        // (a page: one latent row)
-        const auto own_rows = TensorAccessor(
-            own_rows_args, own_rows_address + block * rows_block_stride_bytes, latent_tiles * tile_row_bytes);
         const auto shared_expert = TensorAccessor(
             shared_expert_args, shared_expert_address + block * shared_expert_block_stride_bytes, tile_bytes);
         if (!pipeline_blocks && block > 0 &&
@@ -203,18 +175,7 @@ void kernel_main() {
         }
         if (!pipeline_blocks || block == 0) {
             DeviceZoneScopedN("TL-RMREAD");
-            if (block == 0 && writer_only_input) {
-                // The writer signals after all local rows are ready.
-                noc_semaphore_wait(step_words + step_word_offset(STEP_SHARES, INPUT_READY_SLOT) / sizeof(uint32_t), 1);
-                for (uint32_t own_step = 0; own_step < own_steps; ++own_step) {
-                    cb_reserve_back(CB_OWN_ROWS, max_share_tiles);
-                    cb_push_back(CB_OWN_ROWS, max_share_tiles);
-                }
-            } else {
-                for (uint32_t own_step = 0; own_step < own_steps; ++own_step) {
-                    read_own_share(own_rows, own_step, issued && block == 0 && own_step == 0);
-                }
-            }
+            load_rows(block);
         }
         if (block == 0) {  // W' once a call: resident in CB_UP_WEIGHTS for every block
             {              // Finish the first local reads before the main wave of weight requests.
@@ -242,7 +203,7 @@ void kernel_main() {
                 // row reads can start earlier. Keep the multicast order unchanged.
                 const uint32_t words = reinterpret_cast<uint32_t>(step_words);
                 auto wait_previous_range = [&]() {
-                    while (pair > 0 && !weight_ready(linked_weights, words, pair - 1)) {
+                    while (pair > 0 && !weight_ready(words, pair - 1)) {
                         invalidate_l1_cache();
                     }
                 };
@@ -291,74 +252,50 @@ void kernel_main() {
         }
         if (pipeline_blocks && block + 1 < row_blocks) {
             // Compute consumes this block's local rows before projecting it.
-            const auto next_rows = TensorAccessor(
-                own_rows_args, own_rows_address + (block + 1) * rows_block_stride_bytes, latent_tiles * tile_row_bytes);
-            for (uint32_t own_step = 0; own_step < own_steps; ++own_step) {
-                read_own_share(next_rows, own_step);
-            }
+            load_rows(block + 1);
         }
-        const bool second = finish_workers && extra(5);
-        // The second column finishes its last step locally, in parallel
-        // with the helper's last output for column zero.
-        const bool local_last = second && block + 1 == row_blocks;
-        const uint32_t delegated =
-            ((finish_workers || edge_finish) && (column_tiles == 6 || second)) ? steps - local_last : 0;
-        if (delegated) {
+        if (delegates_output(column, reduction_column)) {
             constexpr uint32_t fp32_tile_bytes = moe_block_tiles::kFp32TileBytes;
-            // Two gate coordinates precede the helper on rectangular rows.
-            // The folded layout passes three coordinates.
-            constexpr uint32_t helper_arg = edge_finish ? 2 : 3;
-            const uint32_t helper = extra(helper_arg);
-            const uint32_t half = extra(helper_arg + 1);
+            const uint32_t helper = extra(3);
+            const uint32_t half = extra(4);
+            const uint32_t group = reduce_row;
             auto dst = [&](uint32_t addr) { return get_noc_addr(helper & 65535, helper >> 16, addr); };
             noc_semaphore_wait_min(semaphore(FINISH_BASE_SEM), 1);
             const uint32_t base = *semaphore(FINISH_BASE_SEM);
-            for (uint32_t step = 0; step < delegated; ++step) {
-                cb_wait_front(CB_FINISHED, 6);
+            for (uint32_t step = 0; step < steps; ++step) {
+                cb_wait_front(CB_FINISHED, moe_tail_finish::partials);
                 cb_wait_front(CB_SUM_OF_SQUARES, 1);
-                if (finish_workers && block) {
+                if (block) {
                     noc_semaphore_wait_min(semaphore(FINISH_CREDIT_SEM), step + 1);
                 }
-                const uint32_t slot = finish_workers ? 2 * step + second : block * steps + step;
+                const uint32_t slot = moe_tail_finish::groups * step + group;
                 const uint32_t target =
                     base + (slot * moe_tail_finish::group_pages + half * moe_tail_finish::half_pages) * fp32_tile_bytes;
                 noc_async_write(get_read_ptr(CB_FINISHED), dst(target), column_tiles * fp32_tile_bytes);
-                noc_async_write(get_read_ptr(CB_SUM_OF_SQUARES), dst(target + 6 * fp32_tile_bytes), fp32_tile_bytes);
+                noc_async_write(
+                    get_read_ptr(CB_SUM_OF_SQUARES),
+                    dst(target + moe_tail_finish::partials * fp32_tile_bytes),
+                    fp32_tile_bytes);
                 noc_async_write_barrier();
-                noc_semaphore_inc(dst(get_semaphore(2 * second + half)), 1);
-                cb_pop_front(CB_FINISHED, 6);
+                noc_semaphore_inc(dst(get_semaphore(2 * group + half)), 1);
+                cb_pop_front(CB_FINISHED, moe_tail_finish::partials);
                 cb_pop_front(CB_SUM_OF_SQUARES, 1);
             }
-            if (!local_last) {
-                continue;
-            }
+            continue;
         }
-        static_assert(!balance_outputs || reader_exchange);
-        const OutputPartition partition{finished_count, column_tiles == 5 && !second};
-        auto exchange = [&](uint32_t step, bool pack_ready) {
+        auto exchange = [&](uint32_t step) {
             constexpr uint32_t bytes = moe_block_tiles::kFp32TileBytes;
             const uint32_t global_step = block * steps + step;
-            auto local = [&](uint32_t slot) {
-                return step_words + (block * STEP_WORDS_BYTES + step_word_offset(STEP_SHARES, slot)) / sizeof(uint32_t);
-            };
-            // The writer can advance to the next panel once it has published
-            // the sum. Copy this sum before compute can release its slot.
-            if (local_last) {
-                // Only the reader consumes this column's sum CB. Supply the final
-                // local sum beside the peer data in the unused exchange window.
-                cb_wait_front(CB_SUM_OF_SQUARES, 1);
-                noc_async_write(
-                    get_read_ptr(CB_SUM_OF_SQUARES), get_noc_addr(peer_base + exchange_tiles * bytes), bytes);
-            } else {
-                noc_semaphore_wait_min(local(SUM_READY_SLOT), step + 1);
-            }
-            const uint32_t partner = *local(PARTNER_XY_SLOT);
-            const uint32_t slot = peer_base + (local_last ? 0 : step) * exchange_tiles * bytes;
+            // Both partners advance one slot per exchange. The peer sent g-1
+            // after consuming g-2, so the double-buffered slot is free on both.
+            cb_reserve_back(CB_EXCHANGE_RECEIVE, exchange_tiles);
+            const uint32_t slot = get_write_ptr(CB_EXCHANGE_RECEIVE);
+            const uint32_t window = block % resident_blocks;
+            const uint32_t ready = window * STEP_WORDS_BYTES + step_word_offset(STEP_SHARES, SUM_READY_SLOT);
+            noc_semaphore_wait_min(step_words + ready / sizeof(uint32_t), global_step + 1);
             auto dest = [&](uint32_t offset) { return get_noc_addr(partner & 65535, partner >> 16, offset); };
-            if (!pack_ready) {
-                cb_wait_front(CB_EXCHANGE_SEND, exchange_tiles);
-            }
-            noc_async_write(get_read_ptr(CB_EXCHANGE_SEND), dest(slot), (column_tiles - partition.count(step)) * bytes);
+
+            noc_async_write(get_read_ptr(CB_EXCHANGE_SEND), dest(slot), (column_tiles - finished_count) * bytes);
             noc_async_write(sum_base + (global_step % 2) * bytes, dest(slot + (exchange_tiles - 1) * bytes), bytes);
             noc_async_write_barrier();
             noc_semaphore_inc(dest(get_semaphore(PARTNER_EXCHANGE_SEM)), 1);
@@ -366,13 +303,8 @@ void kernel_main() {
 
             // Compute needs this notification before consuming and popping
             // the local sum. The preceding barrier has retired both sources.
-            noc_semaphore_wait_min(semaphore(PARTNER_EXCHANGE_SEM), local_last ? 1 : global_step + 1);
-            if (local_last) {
-                cb_pop_front(CB_SUM_OF_SQUARES, 1);
-            }
-            const uint32_t pages = local_last ? 2 * exchange_tiles : exchange_tiles;
-            cb_reserve_back(CB_EXCHANGE_RECEIVE, pages);
-            cb_push_back(CB_EXCHANGE_RECEIVE, pages);
+            noc_semaphore_wait_min(semaphore(PARTNER_EXCHANGE_SEM), global_step + 1);
+            cb_push_back(CB_EXCHANGE_RECEIVE, exchange_tiles);
         };
         const auto output = TensorAccessor(output_args, output_address + block * output_block_stride_bytes, tile_bytes);
         auto first_tile = [&](uint32_t step) {
@@ -380,42 +312,41 @@ void kernel_main() {
             const uint32_t output_row_tile =
                 moe_block_args::arg(chunk_order + row_tile / row_tiles_per_chunk) * row_tiles_per_chunk +
                 row_tile % row_tiles_per_chunk;
-            return output_row_tile * output_tiles + partition.first(finished_first, step);
+            return output_row_tile * output_tiles + finished_first;
         };
         auto write_output = [&](uint32_t step) {
-            cb_wait_front(CB_OUTPUT, partition.pages());
+            cb_wait_front(CB_OUTPUT, finished_count);
             const uint32_t source = get_read_ptr(CB_OUTPUT);
             const uint32_t first = first_tile(step);
-            for (uint32_t j = 0; j < partition.count(step); ++j) {
+            for (uint32_t j = 0; j < finished_count; ++j) {
                 noc_async_write(source + j * tile_bytes, output.get_noc_addr(first + j), tile_bytes);
             }
             // Source storage can be reused once the writes leave L1. Wait for
             // the DRAM acknowledgments together at the block boundary.
             noc_async_writes_flushed();
-            cb_pop_front(CB_OUTPUT, partition.pages());
+            cb_pop_front(CB_OUTPUT, finished_count);
         };
-        for (uint32_t step = delegated; step < steps; ++step) {
-            // Let this worker finish loading its weights before the
-            // first residual read. Move the projection pack wait here while
-            // compute still has the next projection to hide the read.
-            const bool pack_ready = split_input && step + 1 < steps;
-            if (pack_ready) {
+        for (uint32_t step = 0; step < steps; ++step) {
+            // On four-step calls, defer the residual read while weights are still loading.
+            const bool pack_first = split_input && step + 1 < steps;
+            if (pack_first) {
                 cb_wait_front(CB_EXCHANGE_SEND, exchange_tiles);
             }
             const uint32_t first = first_tile(step);
-            cb_reserve_back(CB_SHARED_EXPERT, partition.pages());
+            cb_reserve_back(CB_SHARED_EXPERT, finished_count);
             const uint32_t destination = get_write_ptr(CB_SHARED_EXPERT);
-            for (uint32_t j = 0; j < partition.count(step); ++j) {
+            for (uint32_t j = 0; j < finished_count; ++j) {
                 noc_async_read(shared_expert.get_noc_addr(first + j), destination + j * tile_bytes, tile_bytes);
             }
             noc_async_read_barrier();
-            cb_push_back(CB_SHARED_EXPERT, partition.pages());
-            if (reader_exchange) {
-                exchange(step, pack_ready);
+            cb_push_back(CB_SHARED_EXPERT, finished_count);
+            if (!pack_first) {
+                cb_wait_front(CB_EXCHANGE_SEND, exchange_tiles);
             }
+            exchange(step);
             // Compute finishes step g-1 after projecting g. The residual CB holds
             // at least two steps, so the next residual can always be queued first.
-            if (step > delegated) {
+            if (step > 0) {
                 write_output(step - 1);
             }
         }

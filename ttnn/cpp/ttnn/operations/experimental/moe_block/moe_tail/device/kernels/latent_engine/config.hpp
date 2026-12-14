@@ -16,7 +16,7 @@ enum : uint8_t {
     CB_FINISHED = 5,          // my finished columns' partials (fp32)
     CB_EXCHANGE_SEND = 6,     // the partner's partials (fp32), padded to exchange_tiles
     CB_SUM_OF_SQUARES = 7,    // my half's sum of squares (fp32)
-    CB_EXCHANGE_RECEIVE = 8,  // the partner's exchange (fp32, a slot a step of a block)
+    CB_EXCHANGE_RECEIVE = 8,  // the partner's exchange (fp32, double buffered)
     CB_SHARED_EXPERT = 9,
     CB_OUTPUT = 10,
     CB_LANDING = 11,   // the landing slots of every step: own steps tilized here, the others landed by the gather
@@ -30,7 +30,14 @@ enum : uint8_t {
 }  // namespace engine_cb
 
 namespace moe_tail_finish {
-inline constexpr uint32_t half_pages = 7;  // six FP32 partials and their sum of squares
+// Each K half sends six FP32 partials and a sum. The second group
+// uses only five partials but keeps the same slot size.
+inline constexpr uint32_t groups = 2;
+inline constexpr uint32_t slot_tiles = 3;
+inline constexpr uint32_t partials = 2 * slot_tiles;
+inline constexpr uint32_t half_pages = partials + 1;
+inline constexpr uint32_t address_sem = 4;  // follows the four arrival counters
+constexpr uint32_t tiles(uint32_t group, uint32_t half) { return group && half ? slot_tiles - 1 : slot_tiles; }
 inline constexpr uint32_t group_pages = 2 * half_pages;
 inline constexpr uint32_t buffer_pages = 24;  // four six-tile groups for each BF16 buffer
 }  // namespace moe_tail_finish

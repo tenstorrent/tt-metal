@@ -2,41 +2,28 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-// engine_row_exchange_writer: a latent engine core's writer - shares along the row and partner exchange
-// Runs on: latent engine cores (plan.engine_cores, engine_columns x 2 num_pairs), RISCV_1 (NCRISC), NoC 1
-// Responsibilities:
-//  - reads selected local input shares into the first block's empty own-row buffer
-//  - multicasts my landed / tilized share of each step along my row (NoC 1) into the row's ring slots + its share word;
-//    sends squares to one reducer and distributes the sum. Outside the NoC0 path it also sends partner partials
-//    (CB_EXCHANGE_RECEIVE / PARTNER_EXCHANGE_SEM)
-//  - watcher: counts a landed step for the other cores of its column group.
-//    Feeds the compute its CBs, waits for BLOCK_GATE_GO_SEM and counts in
-//    on the lead (BLOCK_GATE_COUNT_SEM) after each block but the last
-// Note: the landing, ring, squares and exchange slots are CBs at one address on every engine core of every chip; their
-//       bases are read before this kernel pushes any of them
+// The NoC 1 writer reads selected input shares, multicasts landed tiles,
+// gathers squares at the reducer and distributes each row sum. It keeps
+// the next row moving while waiting for weights, tiles and NoC writes.
 
 #include "ttnn/cpp/ttnn/operations/experimental/moe_block/common/kernels/moe_block_args.hpp"
 #include "ttnn/cpp/ttnn/operations/experimental/moe_block/moe_tail/device/kernels/latent_engine/engine_common.hpp"
 #include "api/debug/kernel_profiler.hpp"
-
-constexpr uint32_t row_blocks = get_named_compile_time_arg_val(moe_tail_named_args::kRowBlocks);
 
 void kernel_main() {
     moe_block_args::load();
     constexpr uint32_t tile_bytes = moe_block_tiles::kBf16TileBytes;       // (landing, ring: bfloat16)
     constexpr uint32_t fp32_tile_bytes = moe_block_tiles::kFp32TileBytes;  // (squares, exchange: fp32)
     const uint32_t landing_base = get_write_ptr(CB_LANDING), ring = get_write_ptr(CB_RING);
-    const uint32_t row_squares = get_write_ptr(CB_ROW_SQUARES), exchange_receive = get_write_ptr(CB_EXCHANGE_RECEIVE);
+    const uint32_t row_squares = get_write_ptr(CB_ROW_SQUARES);
     size_t arg_index = 0;
     const uint32_t column_tiles = moe_block_args::arg(arg_index++);
-    const uint32_t finished_count = moe_block_args::arg(arg_index++), share_k_first = moe_block_args::arg(arg_index++);
+    const uint32_t share_k_first = moe_block_args::arg(arg_index++);
     const uint32_t share_k_end = moe_block_args::arg(arg_index++);
     // (my row's left and right end NoC x, my column)
     const uint32_t row_left_x = moe_block_args::arg(arg_index++), row_right_x = moe_block_args::arg(arg_index++);
     const uint32_t my_column = moe_block_args::arg(arg_index++);
-    constexpr uint32_t max_share_tiles = get_named_compile_time_arg_val(moe_tail_named_args::kMaxShareTiles);
     const uint32_t my_y = moe_block_args::arg(arg_index++);
-    const uint32_t partner_xy = moe_block_args::arg(arg_index++);
     const uint32_t words_base = get_write_ptr(CB_STEP_WORDS), steps = moe_block_args::arg(arg_index++);
     const uint32_t own_steps = moe_block_args::arg(arg_index++);
     // (my row's packed NoC x/y by column; W' K range bounds)
@@ -52,10 +39,7 @@ void kernel_main() {
     const uint32_t share_tiles = share_k_end - share_k_first;
     // Only senders participate in the row multicast chain. The other workers
     // wait for the same complete panels and perform the usual reduction and matmul.
-    constexpr uint32_t transport_mask = get_named_compile_time_arg_val(moe_tail_named_args::kTransportMask);
-    constexpr bool linked_weights = use_weight_flags(transport_mask);
-    static_assert(!finish_workers || (reader_exchange && linked_weights));
-    auto transports = [](uint32_t column) { return !transport_mask || ((transport_mask >> column) & 1); };
+    static_assert(!finish_workers || linked_weights);
     uint32_t previous = my_column;
     while (previous > 0 && !transports(previous - 1)) {
         --previous;
@@ -76,7 +60,8 @@ void kernel_main() {
     // Use its fixed slots for block zero only. The reader alone advances the CB.
     const uint32_t input_offset = watched + max_steps + 1 + (finish_workers ? 3 : 0);
     const uint32_t pair = moe_block_args::arg(input_offset + 1);
-    const bool writer_input = split_input || writer_reads_input(share_k_first, pair);
+    const uint32_t first_row = reader_rows(share_k_first, pair);
+    const bool writer_input = first_row < tile_height;
     if (writer_input) {
         constexpr auto input_args = TensorAccessorArgs<0>();
         constexpr uint32_t tile_row_bytes = tile_bytes / tt::constants::TILE_HEIGHT;
@@ -86,16 +71,16 @@ void kernel_main() {
         for (uint32_t step = 0; share_tiles && step < own_steps; ++step) {
             const uint32_t row_tile = step_row_tile(step, pair);
             const uint32_t destination = base + step * max_share_tiles * tile_bytes;
-            const uint32_t first_row = split_input ? input_reader_rows(share_k_first) : 0;
-            for (uint32_t j = first_row; j < tt::constants::TILE_HEIGHT; ++j) {
-                const uint32_t i =
-                    split_input ? input_row(j, pair, share_k_first) : (j + my_column) % tt::constants::TILE_HEIGHT;
-                noc_async_read(
-                    rows.get_noc_addr(
-                        row_tile * tt::constants::TILE_HEIGHT + i, (k_half_first + share_k_first) * tile_row_bytes),
-                    destination + i * share_tiles * tile_row_bytes,
-                    share_tiles * tile_row_bytes);
-            }
+            const uint32_t rotation = split_input ? pair + share_k_first / 7 : my_column;
+            read_input_share(
+                rows,
+                destination,
+                row_tile,
+                k_half_first + share_k_first,
+                share_tiles,
+                rotation,
+                first_row,
+                tile_height);
         }
     }
     uint32_t row_progress = 0;
@@ -137,9 +122,6 @@ void kernel_main() {
         }
         const uint32_t expected = block / resident_blocks + 1;
         *word_value(STEP_SHARES, 0) = expected;  // (the share words' source)
-        if constexpr (reader_exchange) {
-            *word_value(STEP_SHARES, PARTNER_XY_SLOT) = partner_xy;
-        }
         uint32_t next_share = ahead, owned = prefetched, watched_done = 0;
         // The carried counts belong to this block. Start the next window at zero.
         ahead = 0;
@@ -173,7 +155,7 @@ void kernel_main() {
                     ++prefetched;
                 }
             }
-            if (relay && weight_ready(linked_weights, words_base, wpart)) {
+            if (relay && weight_ready(words_base, wpart)) {
                 // This worker has already published its W range down the
                 // regular column. Supply the displaced worker on NoC 1.
                 const uint32_t dest_x = displaced & 65535, dest_y = displaced >> 16;
@@ -188,7 +170,7 @@ void kernel_main() {
                 relay = false;
             }
             // (W' K range w_ranges_pushed landed: to the compute, in K order)
-            while (w_ranges_pushed < num_pairs && weight_ready(linked_weights, words_base, w_ranges_pushed)) {
+            while (w_ranges_pushed < num_pairs && weight_ready(words_base, w_ranges_pushed)) {
                 const uint32_t tiles = (moe_block_args::arg(w_k_bounds + w_ranges_pushed + 1) -
                                         moe_block_args::arg(w_k_bounds + w_ranges_pushed)) *
                                        column_tiles;
@@ -317,11 +299,8 @@ void kernel_main() {
                 DeviceZoneScopedN("TL-PWAIT");
                 wait_front(CB_MY_SQUARES, 1);
                 const uint32_t ready = word(STEP_SQUARES, step);
-                // On the seven-tile schedule the reducer packed its own
-                // partial directly into the row. Its CB token is the local
-                // completion fence. Count only remote arrivals on the NoC.
-                constexpr uint32_t arrivals = engine_columns - (transport_mask != 0);
-                if (!transport_mask || my_column != reduction_column) {
+                // Compute packs the reducer's own square directly into its row slot.
+                if (my_column != reduction_column) {
                     const uint32_t destination =
                         row_squares + ((global_step % ring_slots) * engine_columns + my_column) * fp32_tile_bytes;
                     noc_async_write(
@@ -331,27 +310,21 @@ void kernel_main() {
                 }
                 cb_pop_front(CB_MY_SQUARES, 1);
                 if (my_column == reduction_column) {
-                    wait(word_value(STEP_SQUARES, step), expected * arrivals);
+                    wait(word_value(STEP_SQUARES, step), expected * (engine_columns - 1));
                     cb_reserve_back(CB_ROW_SQUARES, engine_columns);
                     cb_push_back(CB_ROW_SQUARES, engine_columns);
                     wait_front(CB_MY_SQUARES, 1);
-                    // The second token confirms that the sum is packed.
-                    // With a direct pack only the other workers need a copy.
-                    const uint32_t source = transport_mask ? sum : get_read_ptr(CB_MY_SQUARES);
-                    if constexpr (row_blocks == 1 && panel_columns < engine_columns && !finish_workers) {
-                        if constexpr (transport_mask != 0) {
-                            noc_async_write_multicast(source, row(sum), fp32_tile_bytes, engine_columns - 1);
-                        } else {
-                            noc_async_write_multicast_loopback_src(source, row(sum), fp32_tile_bytes, engine_columns);
-                        }
+                    // The second token confirms the reducer packed the sum into its final slot.
+                    if constexpr (row_blocks == 1 && panel_columns < engine_columns) {
+                        noc_async_write_multicast(sum, row(sum), fp32_tile_bytes, engine_columns - 1);
                         // Send readiness after the data on the same multicast VC.
                         // Exclude the reducer to preserve its arrival count.
                         noc_semaphore_set_multicast(word(STEP_SHARES, 0), row(ready), engine_columns - 1);
                         barrier();
                     } else {
                         for (uint32_t i = 0; i < engine_columns; ++i) {
-                            if (!transport_mask || i != my_column) {
-                                noc_async_write(source, get_noc_addr(xx(i), yy(i), sum), fp32_tile_bytes);
+                            if (i != my_column) {
+                                noc_async_write(sum, get_noc_addr(xx(i), yy(i), sum), fp32_tile_bytes);
                             }
                         }
                         barrier();
@@ -371,45 +344,11 @@ void kernel_main() {
                 }
             }
             cb_push_back(CB_SUM_OF_SQUARES, 1);
-            // The reader handles both delegated columns, including the
-            // reducer's single local exchange at the end of the call.
-            if ((finish_workers && (my_column == 0 || my_column == reduction_column)) ||
-                (edge_finish && my_column == 0)) {
-                continue;
+            // The reader exchanges partials on NoC 0. Publish the sum only
+            // after the data is ready, even when reusing a landing window.
+            if (!delegates_output(my_column, reduction_column)) {
+                *word_value(STEP_SHARES, SUM_READY_SLOT) = global_step + 1;
             }
-            if constexpr (reader_exchange) {
-                // The reader owns both exchange CBs for the entire call. Use
-                // a cumulative count so it can observe two ready sums at once.
-                *word_value(STEP_SHARES, SUM_READY_SLOT) = step + 1;
-                continue;
-            }
-            {  // The preceding PARTNER_EXCHANGE_SEM wait guarantees the partner has produced
-               // g-1, so it has already consumed g-3. The pipelined case has eight slots,
-               // hence the previous occupant of g % max_steps is no longer live.
-                wait_front(CB_EXCHANGE_SEND, exchange_tiles);
-                const uint32_t partner_slot =
-                    exchange_receive + (global_step % max_steps) * exchange_tiles * fp32_tile_bytes;
-                // Leave padding untouched when the partner finishes fewer tiles.
-                noc_async_write(
-                    get_read_ptr(CB_EXCHANGE_SEND),
-                    get_noc_addr(partner_xy & 65535, partner_xy >> 16, partner_slot),
-                    (column_tiles - finished_count) * fp32_tile_bytes);
-                noc_async_write(
-                    sum,
-                    get_noc_addr(
-                        partner_xy & 65535, partner_xy >> 16, partner_slot + (exchange_tiles - 1) * fp32_tile_bytes),
-                    fp32_tile_bytes);
-                barrier();
-                noc_semaphore_inc(
-                    get_noc_addr(partner_xy & 65535, partner_xy >> 16, get_semaphore(PARTNER_EXCHANGE_SEM)), 1);
-                cb_pop_front(CB_EXCHANGE_SEND, exchange_tiles);
-            }
-            {
-                DeviceZoneScopedN("TL-XWAIT");
-                wait(semaphore(PARTNER_EXCHANGE_SEM), global_step + 1);
-            }
-            cb_reserve_back(CB_EXCHANGE_RECEIVE, exchange_tiles);
-            cb_push_back(CB_EXCHANGE_RECEIVE, exchange_tiles);
         }
         while (relay || w_ranges_pushed < num_pairs || (transports(my_column) && next_share < steps) ||
                owned < own_steps || watched_done != (num_watched ? (2u << (num_watched - 1)) - 1 : 0u)) {

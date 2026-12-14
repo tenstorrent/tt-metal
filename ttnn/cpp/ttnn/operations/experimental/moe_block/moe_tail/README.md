@@ -22,7 +22,8 @@ The model's `resources.dims().latent_dim` selects the implementation.
 
 The combine output `y_own` contains this chip's rows in row-major order. Its shape is
 `[1, 1, S/N, H]` for all-to-all or `[1, 1, S/N, latent_dim]` for the latent engine.
-The tiled `shared_expert` tensor comes from the head and is optional for all-to-all.
+The head supplies `shared_expert` in standard 32×32 BF16 tiles. It is optional for all-to-all.
+Both inputs must use compact storage. The kernels compute row strides from the logical width.
 The latent engine also requires `w_up`. Call
 `prepare_moe_tail_weights(latent_up, latent_norm, *, resources, row_blocks, dtype=bfloat8_b)`
 once per layer to fold the norm weights into the projection and pack the result.
@@ -81,7 +82,8 @@ Padding consumes no packet slots.
 - Pairs of workers each project one K half. The gather ports send latent rows into L1.
   `engine_row_exchange_writer` shares them across each logical row, and
   `engine_norm_projection_compute` accumulates the squares and projection in FP32.
-  `engine_dram_reader` loads W', local rows and shared-expert tiles, then writes output over NoC 0.
+  Both data movers can load disjoint rows of the first block. The reader loads W' and
+  shared-expert tiles, exchanges projection partials and writes output over NoC 0.
 - The general layout uses the last column for the four gather ports. On Blackhole, the
   seven-tile layout places the ports on both edges or folds the first projection row to make
   room for them alongside five output workers.
@@ -123,7 +125,7 @@ The block requires a torus on at least one axis for latent models.
 | 640 | 1 | Four steps with staged sends | Four steps with staged sends |
 | 640 | 3 | Three independent windows if they fit | Reuse one window |
 | 640 | Other multi-block | Reuse one window | Reuse one window |
-| 1,280 | 1 | Eight steps with edge workers if they fit | Same |
+| 1,280 | 1 | Eight steps with local output | Same |
 | 1,280 | 2 | Folded layout with two windows if they fit | Rectangular layout with one window |
 
 Other row shapes retain the general schedule. On a TP line an endpoint has only one
@@ -136,7 +138,7 @@ of three packets for the seven-tile layout and eight packets for the general lay
 At 7,680 tokens on a 4×4 TP ring the head supplies three four-step blocks.
 One projection slot holds 56 BF16 tiles and 11 FP32 tiles (159,744 bytes).
 Trading one of four slots leaves three projection slots and pays for two extra
-landing windows of 57,344 bytes plus 912 bytes of counters each. The host
+landing windows of 57,344 bytes plus 896 bytes of counters each. The host
 also checks the ports' separate staging budget.
 
 The ports wait for the initial gate once. While the engine projects one block,
@@ -154,10 +156,23 @@ and start the projection as each panel becomes available. Weight multicasts stay
 The reducer sums the FP32 squares in column order. Each partner exchanges its partial
 projection and row sum before applying the normalization and adding the shared output.
 
-On the eight-step layout, five extra workers help finish the widest column. With two
-resident blocks on a ring the first worker row also hosts four fabric ports. The displaced
-projection cores occupy the rightmost column and the gap between the ports. Both halves
-retain contiguous multicast ranges for the remaining cores.
+Projection workers alternate between two four-tile FP32 DEST halves. They split
+the matmul at the existing partner boundary, retaining the full weight row stride.
+Between groups, PACK normalizes the previous step's output one tile at a time.
+Each half holds both row sums in one tile, two partials and the shared output.
+The second matmul can start while PACK finishes the last tile. The workers
+publish both projection groups together, so the exchange still sees a single step.
+Dedicated output workers use full DEST.
+
+Each pair exchanges partials through two alternating receive slots. Before sending step
+`g`, the reader has received step `g-1` from its partner. The partner consumed `g-2`
+before publishing `g-1`, so its slot for `g` is free. The writer signals the reader
+when the sum is ready. Only the reader sends partials and publishes received tiles.
+
+Only the folded two-block ring uses dedicated output workers. The first worker row hosts
+four ports and five output workers. Each output worker finishes column zero and the
+reduction column for its pair on every step. The displaced projection cores occupy the
+rightmost column and the gap between the ports.
 
 ## Timing the isolated tail
 

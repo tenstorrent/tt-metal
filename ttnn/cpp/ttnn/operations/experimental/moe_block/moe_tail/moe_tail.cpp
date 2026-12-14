@@ -216,22 +216,20 @@ Tensor prepare_moe_tail_weights(
     for (uint32_t mesh_column = 0; mesh_column < topology.C; ++mesh_column) {
         std::vector<float> host(spec.logical_shape().volume(), 0.0f);
         uint32_t region = 0;
-        for (const auto& [half_first, half_end] : geometry.k_halves) {
-            for (uint32_t column = 0; column < geometry.engine_columns; ++column) {
+        for (uint32_t half_first : {0u, geometry.k_half_tiles}) {
+            for (const auto& [first, end] : geometry.column_ranges) {
                 for (const auto& [k_first, k_end] : geometry.w_k_ranges) {
                     const uint32_t bank = region % banks, slot = region / banks;
                     uint32_t tile = 0;  // (tile in the region)
                     for (uint32_t k_tile = k_first; k_tile < k_end; ++k_tile) {
-                        for (uint32_t column_tile = 0; column_tile < geometry.column_tiles[column];
-                             ++column_tile, ++tile) {
+                        for (uint32_t column_tile = first; column_tile < end; ++column_tile, ++tile) {
                             for (uint32_t tile_row = 0; tile_row < TILE_HEIGHT; ++tile_row) {
                                 const uint32_t latent_row = (half_first + k_tile) * TILE_HEIGHT + tile_row;
                                 const size_t row =
                                     static_cast<size_t>(slot * region_tiles + tile) * TILE_HEIGHT + tile_row;
                                 for (uint32_t tile_column = 0; tile_column < TILE_WIDTH; ++tile_column) {
                                     const uint32_t output_column =
-                                        mesh_column * output_dim +
-                                        (geometry.column_first_tile[column] + column_tile) * TILE_WIDTH + tile_column;
+                                        mesh_column * output_dim + column_tile * TILE_WIDTH + tile_column;
                                     host[row * host_columns + bank * TILE_WIDTH + tile_column] =
                                         latent_up_values[static_cast<size_t>(output_column) * latent_dim + latent_row] *
                                         norm_weight[latent_row];

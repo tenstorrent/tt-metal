@@ -325,7 +325,6 @@ TailEngineGeometry TailEngineGeometry::make(
     }
     geometry.max_steps = *std::max_element(geometry.steps.begin(), geometry.steps.end());
     geometry.max_own_steps = *std::max_element(geometry.own_steps.begin(), geometry.own_steps.end());
-    geometry.k_halves = even_split(geometry.latent_tiles, 2);
     geometry.k_half_tiles = geometry.latent_tiles / 2;
     TT_FATAL(
         geometry.k_half_tiles >= engine_columns && geometry.k_half_tiles >= geometry.num_pairs,
@@ -333,28 +332,19 @@ TailEngineGeometry TailEngineGeometry::make(
         geometry.k_half_tiles,
         engine_columns,
         geometry.num_pairs);
-    for (const auto& [first, end] : even_split(geometry.output_tiles, engine_columns)) {
-        geometry.column_first_tile.push_back(first);
-        geometry.column_tiles.push_back(end - first);
-    }
-    geometry.max_column_tiles = *std::max_element(geometry.column_tiles.begin(), geometry.column_tiles.end());
-    // (a step's column tiles in DEST at once: 8 fp32 tiles at full sync, one kept for the scale)
-    TT_FATAL(
-        geometry.max_column_tiles <= 7, "moe_tail (engine): a step's {} fp32 tiles in DEST", geometry.max_column_tiles);
-    // (the columns a core finishes: half 0 the first ceil(tiles / 2), half 1 the rest - at most kExchangeTiles - 1
-    // either way)
+    // Each half finishes one projection group. The peer's partials share
+    // the exchange with one tile for the sum of squares.
+    geometry.column_ranges = even_split(geometry.output_tiles, engine_columns);
     std::set<uint32_t> counts;
-    for (uint32_t tiles : geometry.column_tiles) {
-        const uint32_t first_half = ceil_div(tiles, 2);
-        geometry.finished_columns.push_back(
-            {std::make_pair(0u, first_half), std::make_pair(first_half, tiles - first_half)});
-        for (const auto& [offset, count] : geometry.finished_columns.back()) {
-            TT_FATAL(
-                count > 0 && count <= kExchangeTiles - 1 && tiles - count <= kExchangeTiles - 1,
-                "moe_tail (engine): {} columns a core",
-                tiles);
-            counts.insert(count);
-        }
+    for (const auto& [first, end] : geometry.column_ranges) {
+        const uint32_t tiles = end - first;
+        TT_FATAL(
+            tiles >= 2 && tiles <= 2 * (kExchangeTiles - 1),
+            "moe_tail (engine): cannot split {} tiles into two exchange groups",
+            tiles);
+        geometry.max_column_tiles = std::max(geometry.max_column_tiles, tiles);
+        counts.insert(tiles / 2);
+        counts.insert(ceil_div(tiles, 2));
     }
     geometry.finished_counts.assign(counts.begin(), counts.end());
     // Every possible finish count (1, 2, 3) divides twice the largest count present.
@@ -398,7 +388,7 @@ uint32_t TailEngineGeometry::arena_size_bytes(uint32_t slots) const {
         finished_ring_pages * kFp32TileBytes,              // finished
         2 * kExchangeTiles * kFp32TileBytes,               // exchange send
         2 * kFp32TileBytes,                                // sum of squares
-        max_steps * kExchangeTiles * kFp32TileBytes,       // exchange receive
+        2 * kExchangeTiles * kFp32TileBytes,               // exchange receive
         finished_ring_pages * kBf16TileBytes,              // shared expert
         finished_ring_pages * kBf16TileBytes,              // output
         max_own_steps * max_share_tiles * kBf16TileBytes,  // own rows
@@ -521,8 +511,9 @@ std::shared_ptr<const TailEnginePlan> make_tail_engine_plan(
     // ranks leaves the gather and projection unchanged at equal local work.
     const uint32_t blocks = resources.config().split_tokens() / topology.R / rows;
     const bool one_block = blocks == 1;
-    const uint32_t finish_bytes = moe_tail_finish::group_pages * g.max_steps * blocks * kFp32TileBytes +
-                                  2 * moe_tail_finish::buffer_pages * kBf16TileBytes;
+    const uint32_t finish_bytes =
+        moe_tail_finish::group_pages * g.max_steps * moe_tail_finish::groups * kFp32TileBytes +
+        2 * moe_tail_finish::buffer_pages * kBf16TileBytes;
     const bool short_rows = g.row_tiles_per_chunk == g.num_pairs;
     const bool long_rows = g.row_tiles_per_chunk == 2 * g.num_pairs;
     // Seven BF16 tiles fit in two packets of 7,168 bytes at the model's
@@ -532,22 +523,22 @@ std::shared_ptr<const TailEnginePlan> make_tail_engine_plan(
                                    g.output_tiles == 56 && w_tile_bytes == tt::tile_size(tt::DataFormat::Bfp8_b) &&
                                    resources.fabric_max_payload_bytes() == 7232;
     // Only a ring can split its opposite rank's rows across two directions.
-    const bool split_finish = seven_tile_owners && plan->ring && blocks == 2 && long_rows &&
-                              capacity_bytes >= finish_bytes && g.ring_slots >= 4 && g.finished_ring_pages == 6;
+    const bool folded = seven_tile_owners && plan->ring && blocks == 2 && long_rows && capacity_bytes >= finish_bytes &&
+                        g.ring_slots >= 4 && g.finished_ring_pages == 6;
     // Repeated four-step blocks reuse the same landing window. Two
     // eight-step blocks on a line also use this rectangular layout.
     const bool rectangular =
         seven_tile_owners && (short_rows || (long_rows && (one_block || (!plan->ring && blocks == 2))));
-    if (split_finish || rectangular) {
+    if (folded || rectangular) {
         auto wide = g;
         wide.max_share_tiles = 7;
         wide.arena_bytes = wide.arena_size_bytes(wide.ring_slots);
         if (wide.arena_bytes <= capacity_bytes) {
             // Bit i selects logical column i, counting from the low bit.
-            plan->transport_mask = split_finish ? moe_tail_transport::kFolded : moe_tail_transport::kRectangular;
+            plan->transport_mask = folded ? moe_tail_transport::kFolded : moe_tail_transport::kRectangular;
             // Each rectangular owner can start when its second packet arrives.
             // Folded streams amortize one flushed increment across two owners.
-            plan->landed_group_columns = split_finish ? 2 : 1;
+            plan->landed_group_columns = folded ? 2 : 1;
             uint32_t first = 0;
             for (uint32_t column = 0; column < engine_columns; ++column) {
                 const uint32_t width = ((plan->transport_mask >> column) & 1) ? wide.max_share_tiles : 0;
@@ -575,8 +566,6 @@ std::shared_ptr<const TailEnginePlan> make_tail_engine_plan(
         // Split the rectangular senders between the two edges. Each K half
         // keeps contiguous row and weight multicasts. F1 moves one row closer
         // to the middle on the eight-step schedule. Order is F0, F1, B0, B1.
-        plan->edge_finish = plan->shift_lower_half() && one_block && long_rows &&
-                            plan->geometry.finished_ring_pages == 6 && capacity_bytes >= finish_bytes;
         const uint32_t half_rows = engine_rows / 2;
         const std::array<uint32_t, 4> edge_rows = {0, short_rows ? 9u : 8u, 5, 2};
         const std::array<uint32_t, 4> port_rows =
@@ -604,17 +593,25 @@ std::shared_ptr<const TailEnginePlan> make_tail_engine_plan(
                 CoreRangeSet(CoreRange(CoreCoord(0, 0), CoreCoord(engine_columns - 1, engine_rows - 1)));
         }
     }
-    const auto& geometry = plan->geometry;
-    // Ports reserve the same landing addresses as the engine, plus a packet ring and polling scratch.
-    const uint32_t port_bytes =
-        moe_tail_transport::step_words_bytes(geometry.max_steps, geometry.engine_columns) +
-        geometry.max_steps * geometry.max_share_tiles * kBf16TileBytes +
-        moe_tail_transport::kStagingPackets * plan->staging_pages_per_packet() * kBf16TileBytes + 64 +
-        plan->poll_bytes();
+    // Ports share the landing windows and have their own packet ring and polling scratch.
+    const uint32_t window_bytes = moe_tail_transport::step_words_bytes(g.max_steps, engine_columns) +
+                                  g.max_steps * g.max_share_tiles * kBf16TileBytes;
+    const uint32_t port_bytes = plan->staging_pages() * kBf16TileBytes + 64 + plan->poll_bytes();
+    // Trade a projection ring slot for a second eight-step window or two extra four-step windows.
+    const bool two_long = blocks == 2 && g.max_steps == 8 && long_rows;
+    const bool three_short = blocks == 3 && g.max_steps == 4 && short_rows && plan->shift_lower_half();
+    const uint32_t slot_bytes = g.k_half_tiles * kBf16TileBytes + engine_columns * kFp32TileBytes;
+    if ((two_long || three_short) && g.ring_slots >= 4 && engine_columns == 11 && g.k_half_tiles == 56 &&
+        topology.C == 4 && plan->ring && (blocks - 1) * window_bytes <= slot_bytes &&
+        blocks * window_bytes + port_bytes <= g.arena_bytes) {
+        plan->resident_blocks = blocks;
+    }
+    TT_FATAL(!plan->has_folded_workers() || plan->resident_blocks == 2, "moe_tail: folded workers need both windows");
+    const uint32_t total = plan->resident_blocks * window_bytes + port_bytes;
     TT_FATAL(
-        port_bytes <= capacity_bytes,
+        total <= capacity_bytes,
         "moe_tail (engine): a port core's L1 {} KB > {} KB",
-        port_bytes >> 10,
+        total >> 10,
         capacity_bytes >> 10);
     return plan;
 }

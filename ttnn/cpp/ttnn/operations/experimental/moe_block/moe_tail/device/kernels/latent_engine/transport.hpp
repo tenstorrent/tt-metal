@@ -17,7 +17,7 @@ constexpr bool is_short_projection(unsigned mask, unsigned blocks, unsigned step
 }
 
 constexpr unsigned step_words_bytes(unsigned steps, unsigned columns) {
-    // Three per-step counters, one block gate and one arrival per step and column.
-    return kStepWordBytes * (3 * steps + 1 + steps * columns);
+    // Landing and square counters, four control words and one arrival per step and column.
+    return kStepWordBytes * (2 * steps + 4 + steps * columns);
 }
 }  // namespace moe_tail_transport

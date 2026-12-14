@@ -66,14 +66,14 @@ void kernel_main() {
             DeviceZoneScopedN("TP-RUNIT");
             const uint32_t unit = moe_block_args::arg(units + unit_index), part = unit & 0xFF, position = unit >> 8;
             uint32_t first_column = part == 2 ? engine_columns / 2 : 0;
-            while (transport_mask && !(transport_mask & (1u << first_column))) {
+            while (!transports(first_column)) {
                 ++first_column;
             }
             const uint32_t end_column = part == 1 ? engine_columns / 2 : engine_columns;
             auto poll_row = [&](uint32_t step, uint32_t py, uint32_t begin, uint32_t end) {
                 noc_async_read_set_trid(poll_id);
                 for (uint32_t column = begin; column < end; ++column) {
-                    if (transport_mask && !(transport_mask & (1u << column))) {
+                    if (!transports(column)) {
                         continue;
                     }
                     const uint32_t xy = moe_block_args::arg(column_xs + column);

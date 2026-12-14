@@ -31,8 +31,10 @@ void kernel_main() {
         uint64_t live_mask = 0;
         if constexpr (skip_padding) {
             cb_wait_front(CB_LIVE_ROW_TILES, 1);  // (the reader's live row tiles of this block: every thread the same)
-            live_mask =
-                read_tile_value(CB_LIVE_ROW_TILES, 0, 0) | (uint64_t(read_tile_value(CB_LIVE_ROW_TILES, 0, 1)) << 32);
+            // All three threads must read the mailbox words in the same order.
+            const uint32_t low = read_tile_value(CB_LIVE_ROW_TILES, 0, 0);
+            const uint32_t high = read_tile_value(CB_LIVE_ROW_TILES, 0, 1);
+            live_mask = low | (uint64_t{high} << 32);
         }
         for (uint32_t row_tile = 0; row_tile < owned_row_tiles; ++row_tile) {
             if (!row_tile_is_live<skip_padding>(live_mask, row_tile)) {
