@@ -651,6 +651,22 @@ def test_reshape_tile_program_cache(device, reshape_tile_mode):
             assert_equal(torch_result, output)
 
 
+@pytest.mark.parametrize("channels", (32, 64))
+def test_reshape_tile_runtime_shapes_one_program(device, channels):
+    # The test flattens [1, H, W, C] to [1, 1, H * W, C] with W not whole tiles,
+    # at row counts that give the grid's cores all, some or one output tile
+    # each. One program serves them all.
+    entries = None
+    for h, w in ((128, 40), (3, 20), (61, 33), (1, 5), (37, 50)):
+        torch_input = torch.randn(1, h, w, channels, dtype=torch.bfloat16)
+        x = ttnn.from_torch(torch_input, layout=ttnn.TILE_LAYOUT, dtype=ttnn.bfloat16, device=device)
+        y = ttnn.reshape(x, (1, 1, h * w, channels), reshape_tile_mode=ttnn.TileReshapeMapMode.RUNTIME_ROWS)
+        assert_equal(torch_input.reshape(1, 1, h * w, channels), ttnn.to_torch(y))
+        if entries is None:
+            entries = device.num_program_cache_entries()
+        assert device.num_program_cache_entries() == entries, (h, w)
+
+
 # issue 15048
 def test_previously_failing_test(device):
     src_shape = (1, 56, 56, 64)
@@ -1444,8 +1460,8 @@ def test_reshape_tiled_keeps_last_dim_uint8(device):
 
 def test_reshape_tiled_keeps_last_dim_two_shapes_same_channels(device):
     """Shapes A, B, A with the same last dim and different rows: with
-    RUNTIME_ROWS, A and B build a program each, the second A hits A's, and every
-    result is exact."""
+    RUNTIME_ROWS the interleaved row reshape builds one program for A and
+    reuses it for B and the second A, and every result is exact."""
     torch.manual_seed(0)
     shape_a, shape_b = ((1, 2, 40, 32), (1, 1, 80, 32)), ((1, 3, 19, 32), (1, 1, 57, 32))
     added = []
@@ -1456,7 +1472,7 @@ def test_reshape_tiled_keeps_last_dim_two_shapes_same_channels(device):
         y = ttnn.reshape(x, output_shape, reshape_tile_mode=ttnn.TileReshapeMapMode.RUNTIME_ROWS)
         added.append(device.num_program_cache_entries() - entries)
         assert torch.equal(ttnn.to_torch(y), torch_input.reshape(output_shape)), input_shape
-    assert added == [1, 1, 0], added
+    assert added == [1, 0, 0], added
 
 
 @pytest.mark.parametrize("output_sharded", [True, False], ids=["to_sharded", "to_interleaved"])
