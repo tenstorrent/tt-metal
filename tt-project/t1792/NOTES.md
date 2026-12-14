@@ -276,3 +276,29 @@ Next run (the probe passed): `ls /home/smarton/fasth3/data/flash-authors-ref/row
 - 18:21 PST: `clips` is now tested end to end: clipcmp1792.py through fasth3-cpu on two of our own text clips (dense
   as --ref, the -d2 clip as --ours, with --start) ended rc 0 in under a minute with 5 sheets, clipcmp.json and the
   FINAL line; the dry folder is removed. Run 7123's hand-off (waiting, same probe) is written.
+
+## 18:35 PST 12-13 (run 7136): guard is pause-file only (Quad's yes)
+
+- Order (coordinator update 18:25 PST, relaying Quad's reply note e1a86a435c70d2f9): the CPU-only render may stay on
+  yyz2-c21u08 beside Quad's 12 h soak, with the guard switched to pause-file only; flip it without touching the
+  running render; send no note to Quad (the coordinator answers).
+- Done 18:33 PST: `/mnt/raid/smarton/fasth3-t1792/stay` written (so each later job starts its guard with
+  CHIP_STOP=0), the old guard (pid 2383822) stopped by its pid, a new guard started for the running render
+  (`CHIP_STOP=0 setsid bash bin/guard1792.sh 2235264`, pid 1085071). The render (pid 2235264, nice 19) was not
+  touched; it had no guard for about 35 s (18:33:01-18:33:36 PST), no chip holder was there. guard-text.log has the
+  line "guard restarted with CHIP_STOP=0 (pause-file only; Quad note e1a86a435c70d2f9)".
+  From now on only an empty `stop` file (an owner's pause) makes the render leave between forwards.
+- Note posted: `GUARD render: pause-file only since 18:33 PST 12-13 ...` with the box load 34.8 of 64 (1 min): my
+  render about 18 of it, task 1801's 8 scoring processes about 15, the box's services about 2.
+- Ledger: #10140 on yyz2-c21u08 (undo: `ssh yyz2-c21u08 rm -f /mnt/raid/smarton/fasth3-t1792/stay`; latest
+  2026-12-20). Close it with #10053 and #10096 when the folder is removed at the end of the task.
+- Lessons of the flip: the stopped guard stays a zombie under the render's python (its parent does not reap it), so
+  `/proc/<pid>` still exists: check the state column (Z), not the path. `pgrep -f` matches the ssh command line
+  itself: list live guards with `ps -eo pid,stat,args | awk '$3=="bash" && $4=="<T>/bin/guard1792.sh" && $2 !~ /^Z/'`.
+  Never read `/proc/<pid>/environ` for the mode: the start command and the log line are the evidence.
+- Render at 18:34 PST: 6-step text reference, 4 of 6 forwards saved (16:46, 17:13, 17:44, 18:23 PST; forward 4 took
+  38 min under load), forward 5 at block 16 of 50 at 37-38 s a block: forward 5 about 18:55, forward 6 about 19:27,
+  DONE about 19:35-19:50 PST. The DUE times of 18:20 PST stand: 6-step text about 19:45 (compare by 20:45), 4-step
+  text about 22:00 (by 23:00), 4-step first + last about 00:15 12-14 (by 01:15), 6-step first + last about 03:30
+  (by 04:30). Watcher watch1792 alive (18:24 PST: text 4), tail pid 602978 alive, `defer` holds fl:6, no `stop`.
+- Next run: unchanged (see "Next run" above); a queue.failed with rc 75 can now only come from an owner's pause file.
