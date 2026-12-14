@@ -1865,6 +1865,7 @@ class TtWindowAttention:
                 attention_sink=self.sink,
                 kv_window=window,
                 max_grid=max_grid(),
+                kv_staging=settings.get("SDPA_KV_STAGING") == "on",  # SP.2: main's KV staging decides
             )
         if table is self.region or self.tables.window_rows is not None:  # WINDOW_KV_FORMAT=bf16_tiles (P.26): the bf16
             # region rows (P.38: or, where a chip owns < 128 rows, the replicated bf16 row table); the fork for

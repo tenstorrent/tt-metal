@@ -2697,3 +2697,38 @@ in-program (L1 words and a program semaphore); no host table, no runtime arg cha
   layers (DS41-556). Re-run: `python -m models.demos.common.bringup.resident submit --spec $BRINGUP_SPEC --task MO.2
   --results /scratch/$USER/mo2/rerun --cmd "BRINGUP_CHUNK=8192 scripts/run_safe_pytest.sh --run-all --no-precompile
   models/demos/deepseek_v41_flash_d_p/tests/packed/test_chunk8192_reference.py"`.
+
+## SP.2 (perf, OWNER 2026-12-14): sparse_sdpa fork = main's sparse_sdpa + a thin diff; ROW_BFP4 in main's KV staging
+- Expected saving (the estimate from SP.1's data, written down only after the op probe: an omission): device only,
+  and only if the model's picks repeat:
+  SP.1's synthetic hot131k (every pick in one block) bounds it at ~-4 % a compressed call (~-0.3 ms a chunk on 19
+  calls), minus staging's own sample / plan / copy / two barriers; host 0 (no launch, no host work added).
+- What: (1) `gather_bfp4_records` takes main's KvStage: a pick inside a staged block reads its copy in a core's L1 (a
+  record = a kv page = a staged slot), the rest DRAM; the reader / writer pass `stage`; the sampler reads the top-k part
+  of `[window | top-k]` lists (`window_keys`). (2) select_plan stages any kv gathered row by row from its pages
+  (`OpDims::stage_row_bytes`: scaled FP8 as main, ROW_BFP4 records); main's sampler / planner / cost model / copy /
+  table unchanged; the K FIFO depth sweep stays scaled-FP8 only. (3) `max_grid` left the device op: the host API turns
+  it into main's `sub_core_grids` (same program; out of params / hash). (4) `kv_staging` op option (default True) +
+  Setting SDPA_KV_STAGING (on): the A/B switch, read per call in tt/packed_onecall.sdpa_lanes and
+  TtSparseAttention._sdpa (ROW_BFP4). NOT in hooks.batch_call_settings (bringup/hooks.py is outside SP.2's paths): a
+  held model takes the value its load froze unless a test flips it (packed_common.switch, as the probe does).
+- Probe (results/probes/SP.2.json, pays): synthetic random picks (test_sp2_sdpa_probe.py) +3 to +9 % with staging on;
+  the model's real picks (test_sp2_model_probe.py, layer 2 captured in the chunk, 4x2k): in the chunk 0.5679 -> 0.4414
+  ms (-22 %) at 131k, 0.5665 -> 0.5444 (-4 %) at 1M; walls (layers 0-2, 2 calls) paired -0.11 / -0.15 ms (noise
+  +-0.8). Every layer byte-identical off / on; 0 builds after warm-up. DS41-567 (real picks are bank bound).
+- Decision: SDPA_KV_STAGING default on (main's planner decides per call, no format special case). Off = SP.1's bytes
+  and time (kv_staging=False: c131k 0.4171 vs SP.1 0.4162, c1m 0.4129 vs 0.4125).
+- Gotcha: the 1x8k packed cell never calls sdpa_lanes (its compressed attention goes another way); the probe's
+  capture only covers sdpa_lanes cells.
+- Per-chunk values (rule 20): none added. The staged block list is device data (core 0's plan, multicast); the plan's
+  stage_pages / block_shift depend on free L1 and the lane buffer's fixed capacity (532480 rows), not on the chunk:
+  0 program builds after warm-up in the probe.
+- Core map (rule 18): unchanged (110 cores, max_grid 11 x 10; staging copies are data movement on the same cores).
+- Re-run: op `python -m models.demos.common.bringup.resident submit --spec $BRINGUP_SPEC --task SP.2 --cmd
+  "scripts/run_safe_pytest.sh --run-all --no-precompile models/demos/deepseek_v41_flash_d_p/tests/perf/test_sp2_sdpa_probe.py"`;
+  model: the same with the gate's packed env (test_packed_walls' unit) + `SP2M_LAYERS=3 SP2M_N=10` and
+  tests/perf/test_sp2_model_probe.py; gate `PYTHONPATH=$PWD python -m models.demos.common.bringup gate SP.2 --spec
+  $BRINGUP_SPEC --check`.
+- Gate --check: PASS, all units (4633 s); all 297 accuracy metrics = MO.2 (the committed code) bit for bit;
+  determinism 0.0; 0 builds after warm-up; ladder device -1.00 ms a cell mean vs MO.2 (14 of 16 lower), walls in noise
+  (results/SP.2_report.md). Diff vs main: main's copy built as DS41-559 / DS41-563 (/tmp/sp2/main, not kept).

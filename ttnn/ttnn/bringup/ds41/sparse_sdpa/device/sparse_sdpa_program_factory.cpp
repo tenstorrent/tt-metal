@@ -95,6 +95,7 @@ struct OpDims {
     uint32_t Skt;                // tiles per chunk along keys
     uint32_t Sqt;                // query tile-rows (32 heads each)
     uint32_t packed_page_bytes;  // scaled FP8 packed row stride (0 otherwise)
+    uint32_t stage_row_bytes;    // staged KV slot = kv's page (scaled FP8; fork: ROW_BFP4 records), 0: not staged
     tt::DataFormat q_df;         // native (row-major) Q format
     tt::DataFormat kv_df;        // native (row-major) format of the rows cb_k_rm carries (the window's, fork options)
     // Bring-up fork options.
@@ -141,6 +142,8 @@ OpDims op_dims(const SparseSDPAParams& attrs, const SparseSDPAInputs& t) {
         .Skt = attrs.k_chunk_size / TILE_WIDTH,
         .Sqt = H / TILE_HEIGHT,
         .packed_page_bytes = scaled_kv ? static_cast<uint32_t>(t.kv.mesh_buffer().aligned_page_size()) : 0u,
+        .stage_row_bytes =
+            (scaled_kv || attrs.has_row_bfp4()) ? static_cast<uint32_t>(t.kv.mesh_buffer().aligned_page_size()) : 0u,
         .q_df = tt::tt_metal::datatype_to_dataformat_converter(t.q.dtype()),
         .kv_df = window_bfp8
                      ? tt::DataFormat::Float16_b
@@ -285,7 +288,7 @@ tt::tt_metal::ProgramDescriptor::CBDescriptors make_cbs(
         }
     }
     if (stage_pages > 0) {
-        cb(cb_stage, d.packed_page_bytes, stage_pages, d.kv_df);  // staging metadata, then the rows
+        cb(cb_stage, d.stage_row_bytes, stage_pages, d.kv_df);  // staging metadata, then the rows
     }
     return cbs;
 }
@@ -372,7 +375,10 @@ SparseSDPAOperation::SparseSDPAProgramFactory::Plan SparseSDPAOperation::SparseS
         plan = Plan{.split_k = false, .num_used = num_cores};
     }
     plan.k_slabs = min_slabs;
-    if (!attrs.has_scaled_kv()) {
+    // A kv whose picks are gathered row by row from its pages (stage_row_bytes: scaled FP8; fork: ROW_BFP4 records);
+    // the fork option kv_staging=false stages nothing.
+    const uint32_t slot_bytes = op_dims(attrs, t).stage_row_bytes;
+    if (slot_bytes == 0 || !attrs.kv_staging) {
         return plan;
     }
     // KV staging (kv_stage in sparse_sdpa_common.hpp) takes the L1 left after the op's other CBs (scaled FP8 kv, in
@@ -390,7 +396,6 @@ SparseSDPAOperation::SparseSDPAProgramFactory::Plan SparseSDPAOperation::SparseS
         !t.kv.memory_config().is_sharded() &&
         attrs.worker_core_grid.merge_ranges().ranges().size() <= dataflow_kernel_lib::MAX_MCAST_RECTANGLES &&
         ks::supported(bc, chunk_local, banks) && (kv_rows >> shift) > 0;
-    const uint32_t slot_bytes = op_dims(attrs, t).packed_page_bytes;
     const uint32_t run = ks::run_rows(bc, chunk_local, banks);
     const auto stage_align = stage_alignment(*t.q.device());
     const auto blocks_for = [&](uint32_t stage_pages) {
@@ -421,7 +426,8 @@ SparseSDPAOperation::SparseSDPAProgramFactory::Plan SparseSDPAOperation::SparseS
         }
     };
     const uint32_t chunk_slabs = attrs.k_chunk_size / tt::constants::TILE_HEIGHT;
-    for (uint32_t slabs = chunk_slabs; slabs > min_slabs; slabs /= 2) {
+    // (fork: only a scaled kv has a K FIFO depth to trade; ROW_BFP4 takes the one fixed FIFO)
+    for (uint32_t slabs = chunk_slabs; attrs.has_scaled_kv() && slabs > min_slabs; slabs /= 2) {
         if (chunk_slabs % slabs == 0) {
             add_depth(slabs, false);
         }
@@ -525,7 +531,7 @@ tt::tt_metal::ProgramDescriptor SparseSDPAOperation::SparseSDPAProgramFactory::c
     reader_ct.insert(reader_ct.end(), block_cyclic_ct.begin(), block_cyclic_ct.end());
     reader_ct.insert(
         reader_ct.end(),
-        {scaled_kv, v_dim, cb_k_scale_bcast, packed_page_bytes, cb_kreq, cb_kack, split_k, fused_dequant});
+        {scaled_kv, v_dim, cb_k_scale_bcast, d.stage_row_bytes, cb_kreq, cb_kack, split_k, fused_dequant});
     reader_ct.insert(reader_ct.end(), stage_ct.begin(), stage_ct.end());
     reader_ct.push_back(dq_slab_group);
     TT_FATAL(
@@ -555,7 +561,7 @@ tt::tt_metal::ProgramDescriptor SparseSDPAOperation::SparseSDPAProgramFactory::c
     // The writer is the lighter dataflow kernel, so it builds the three persistent compute-input tiles.
     std::vector<uint32_t> writer_ct = {H, S, vDHt, cb_out_rm, cb_scale, cb_col_identity, cb_neginf, out_elem_bytes};
     writer_ct.insert(writer_ct.end(), block_cyclic_ct.begin(), block_cyclic_ct.end());
-    writer_ct.insert(writer_ct.end(), {scaled_kv, k_dim, kv_elem_bytes, cb_idx, cb_kreq, cb_kack, packed_page_bytes});
+    writer_ct.insert(writer_ct.end(), {scaled_kv, k_dim, kv_elem_bytes, cb_idx, cb_kreq, cb_kack, d.stage_row_bytes});
     writer_ct.insert(writer_ct.end(), {use_attention_sink, cb_attention_sink, cb_sink_scratch});
     writer_ct.insert(
         writer_ct.end(),

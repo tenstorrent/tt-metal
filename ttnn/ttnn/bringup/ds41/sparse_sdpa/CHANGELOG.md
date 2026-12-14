@@ -62,3 +62,26 @@ Mechanical copy changes (fork_op.py): C++ namespace `ttnn::operations::bringup::
   dataflow/sparse_sdpa_reader.cpp, dataflow/sparse_sdpa_writer.cpp, dataflow/sparse_sdpa_gather.hpp},
   device/sparse_sdpa_device_operation{.cpp,.hpp,_types.hpp}, device/sparse_sdpa_program_factory.cpp,
   sparse_sdpa{.cpp,.hpp}, sdpa_nanobind.cpp, README.md; tests/unit/test_sparse_sdpa_high_precision.py removed.
+
+### ROW_BFP4 records as a format of main's KV staging; max_grid as main's sub_core_grids (SP.2)
+- What: (1) the ROW_BFP4 record gather (`gather_bfp4_records`) takes main's `KvStage` and reads a pick inside a staged
+  block from its staged copy (a record = a kv page = a staged slot), the rest from DRAM, as main's
+  `trid_ring_gather_staged`; the host plan (`select_plan`) stages for any kv gathered row by row from its pages
+  (`OpDims::stage_row_bytes`: scaled FP8 as before, ROW_BFP4 records), main's sampler / planner / cost model / copy /
+  per-pick table unchanged; the sampler reads the top-k part of a `[window | top-k]` list (`window_keys`); the K FIFO
+  depth sweep stays scaled-FP8 only (ROW_BFP4 has one fixed FIFO). (2) `max_grid` left the device op (params, hash,
+  `sparse_sdpa_worker_grid`): the host API cuts main's `sub_core_grids` (or the first sub-device's cores) to the
+  rectangle and passes it as `sub_core_grids` (the same program). (3) `kv_staging` (default True = main's plan): False
+  stages nothing, any format (an A/B switch; the model's SDPA_KV_STAGING).
+- Why: OWNER 2026-12-14 (agent rule 24): the fork = main + thin deltas, every DS41 feature an extension of main's own
+  path; no "staging off for our format" special case.
+- Measured (SP.2 probe, 8x4, device ms a call, slowest chip): the model's real picks (layer 2, 4x2k lanes,
+  tests/perf/test_sp2_model_probe.py): in the chunk 0.5679 -> 0.4414 (-22 %) at 131k, 0.5665 -> 0.5444 (-4 %) at 1M.
+  Synthetic picks spread over a dense table (tests/perf/test_sp2_sdpa_probe.py): c131k +3.1 %, c1m +8.1 %, lanes131k
+  +5.1 %, lanes1m +8.8 %, hot131k (every pick in one block) +3.1 %. kv_staging=False is SP.1's committed fork byte for
+  byte and in time (c131k 0.4171 vs 0.4162, c1m 0.4129 vs 0.4125, lanes 0.4092 / 0.4092 vs 0.4109 / 0.4122,
+  window-only 0.1949 vs 0.1954). Outputs bit-identical on / off (results/SP.2_report.md).
+- Needed by: deepseek_v41_flash_d_p SP.2 (OWNER 2026-12-14)
+- Files: device/kernels/dataflow/{sparse_sdpa_gather.hpp, sparse_sdpa_reader.cpp, sparse_sdpa_writer.cpp},
+  device/sparse_sdpa_program_factory.cpp, device/sparse_sdpa_device_operation{.cpp,.hpp,_types.hpp},
+  sparse_sdpa{.cpp,.hpp}, sdpa_nanobind.cpp, README.md.

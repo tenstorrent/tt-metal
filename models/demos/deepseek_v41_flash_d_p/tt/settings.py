@@ -476,6 +476,16 @@ TABLE = {
         "packs at each region, every owned send building its key from str(memory_config()) of every buffer. The same "
         "programs, row ranges and bytes either way",
     ),
+    "SDPA_KV_STAGING": Setting(
+        "on",
+        ("on", "off"),
+        "SP.2 (OWNER 2026-12-14): the sparse_sdpa fork's ROW_BFP4 records ride main's KV staging (#67925 / #68547): "
+        "main's sampler, planner and cost model decide per call which 1024-row blocks of the compressed history are "
+        "copied into the free L1 of the op's cores, and picks inside them are read from there (fork option "
+        "kv_staging). on = main's plan decides (it may stage nothing); off = no staging, the record gathers of SP.1 "
+        "(every pick from DRAM). The same bytes either way (bit-identical attention). Read per call "
+        "(tt/packed_onecall.sdpa_lanes, tt/attention.TtSparseAttention._sdpa)",
+    ),
     "SDPA_HIST_READ": Setting(
         "history",
         ("history", "capacity"),

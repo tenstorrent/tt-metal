@@ -75,13 +75,6 @@ Tensor sparse_sdpa(
     const std::optional<tt::tt_metal::CoreRangeSet>& sub_core_grids = std::nullopt,
     const std::optional<tt::tt_metal::MemoryConfig>& memory_config = std::nullopt,
     const std::optional<Tensor>& kv_window = std::nullopt,
-    std::optional<tt::tt_metal::CoreCoord> max_grid = std::nullopt);
-
-// The op's worker cores: sub_core_grids, or every Tensix core of q's device's first sub-device (the source's rule),
-// cut to the rectangle (0, 0) .. (max_grid.x - 1, max_grid.y - 1) when the fork option max_grid is set.
-tt::tt_metal::CoreRangeSet sparse_sdpa_worker_grid(
-    const Tensor& q,
-    const std::optional<tt::tt_metal::CoreRangeSet>& sub_core_grids,
-    const std::optional<tt::tt_metal::CoreCoord>& max_grid);
+    bool kv_staging = true);
 
 }  // namespace ttnn::prim::bringup::ds41

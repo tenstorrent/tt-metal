@@ -294,8 +294,8 @@ void kernel_main() {
             }
 #if defined(SPARSE_SDPA_ROW_BFP4)
             else if (!window) {
-                sparse_sdpa::gather_bfp4_records<k_dim, k_chunk, sparse_sdpa::tuning::SCALED_K_TRID_RING>(
-                    noc, kv, dst_l1, k4_rec_l1, idx_ptr, base, 0, split, kv_batch_page_offset);
+                sparse_sdpa::gather_bfp4_records<staging, k_dim, k_chunk, sparse_sdpa::tuning::SCALED_K_TRID_RING>(
+                    noc, kv, stage, dst_l1, k4_rec_l1, idx_ptr, base, 0, split, kv_batch_page_offset);
             } else {
 #if defined(SPARSE_SDPA_WINDOW_BLOCKS)
                 sparse_sdpa::gather_bfp8_window_blocks<k_dim, k_chunk>(noc, kvw, dst_l1, idx_ptr[base], 0, split);

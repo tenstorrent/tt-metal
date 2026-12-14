@@ -365,8 +365,6 @@ ttsl::hash::hash_t SparseSDPAOperation::compute_program_hash(const SparseSDPAPar
         plan.k_slabs,
         plan.stage_pages,
         plan.block_shift,
-        attrs.max_grid.has_value() ? attrs.max_grid->x : 0u,
-        attrs.max_grid.has_value() ? attrs.max_grid->y : 0u,
         // ROW_BFP4: the window tensor's memory config (its accessor's compile-time args); absent otherwise.
         t.kv_window.has_value() ? std::optional<tt::tt_metal::MemoryConfig>(t.kv_window->memory_config())
                                 : std::nullopt,
@@ -376,21 +374,6 @@ ttsl::hash::hash_t SparseSDPAOperation::compute_program_hash(const SparseSDPAPar
         t.kv_window.has_value() ? t.kv_window->logical_shape()[-1]
         : attrs.has_row_bfp8()  ? t.kv.logical_shape()[-1]
                                 : 0u);
-}
-
-tt::tt_metal::CoreRangeSet sparse_sdpa_worker_grid(
-    const Tensor& q,
-    const std::optional<tt::tt_metal::CoreRangeSet>& sub_core_grids,
-    const std::optional<tt::tt_metal::CoreCoord>& max_grid) {
-    auto* device = q.device();
-    auto grid = sub_core_grids.value_or(
-        device->worker_cores(tt::tt_metal::HalProgrammableCoreType::TENSIX, device->get_sub_device_ids().at(0)));
-    if (max_grid.has_value()) {  // fork option max_grid (FIX.15): only the cores inside the rectangle
-        TT_FATAL(max_grid->x > 0 && max_grid->y > 0, "sparse_sdpa max_grid must be at least 1 x 1, got {}", *max_grid);
-        grid = grid.intersection(
-            tt::tt_metal::CoreRangeSet(tt::tt_metal::CoreRange({0, 0}, {max_grid->x - 1, max_grid->y - 1})));
-    }
-    return grid;
 }
 
 Tensor sparse_sdpa(
@@ -408,10 +391,12 @@ Tensor sparse_sdpa(
     const std::optional<tt::tt_metal::CoreRangeSet>& sub_core_grids,
     const std::optional<tt::tt_metal::MemoryConfig>& memory_config,
     const std::optional<Tensor>& kv_window,
-    std::optional<tt::tt_metal::CoreCoord> max_grid) {
+    bool kv_staging) {
     using OperationType = ttnn::prim::bringup::ds41::SparseSDPAOperation;
     // Validated (non-empty, inside the first subdevice) in validate_non_hashed, on every dispatch.
-    const auto worker_core_grid = sparse_sdpa_worker_grid(q, sub_core_grids, max_grid);
+    auto* device = q.device();
+    const auto worker_core_grid = sub_core_grids.value_or(
+        device->worker_cores(tt::tt_metal::HalProgrammableCoreType::TENSIX, device->get_sub_device_ids().at(0)));
     return ttnn::device_operation::launch<OperationType>(
         OperationType::operation_attributes_t{
             .scale = scale,
@@ -421,7 +406,7 @@ Tensor sparse_sdpa(
             .compute_kernel_config = compute_kernel_config,
             .cache_batch_idx = cache_batch_idx,
             .block_cyclic = block_cyclic,
-            .max_grid = max_grid,
+            .kv_staging = kv_staging,
             .worker_core_grid = worker_core_grid,
             .output_mem_config = memory_config.value_or(tt::tt_metal::MemoryConfig{
                 tt::tt_metal::TensorMemoryLayout::INTERLEAVED, tt::tt_metal::BufferType::DRAM}),

@@ -1,0 +1,85 @@
+{
+ "used": [
+  {
+   "id": "DS41-559",
+   "how": "built main's sparse_sdpa @ 05a10441d31 through fork_op's mechanical copy with the ::bringup::ds41 nesting mapped back and clang-format 19.1.4, so the per-file diff vs main in SP.2_report.md counts only real deltas",
+   "traced": null,
+   "cited": true
+  },
+  {
+   "id": "DS41-563",
+   "how": "un-nested sparse_sdpa::tuning in that main copy (tuning::bringup::ds41 -> tuning) so the tuning header compares equal",
+   "traced": true,
+   "cited": true
+  },
+  {
+   "id": "DS41-378",
+   "how": "expected staging to buy little on a per-query-bound call; the real-pick capture showed the model's call is bank bound instead (contradicted below)",
+   "traced": true,
+   "cited": true
+  }
+ ],
+ "contradicted": [
+  {
+   "id": "DS41-564",
+   "evidence": "SP.2 probe (tests/perf/test_sp2_model_probe.py, 8x4): on the model's REAL picks (layer 2, 4x2k lanes) main's KV staging of the ROW_BFP4 records pays: the op inside the chunk 0.5679 -> 0.4414 ms (-22 %) at 131k, 0.5665 -> 0.5444 (-4 %) at 1M; SP.1's hot131k / random cases were synthetic picks on a dense table (staging +3 to +9 % there, test_sp2_sdpa_probe.py).",
+   "cited": true
+  },
+  {
+   "id": "DS41-378",
+   "evidence": "SP.2: on the real lane history buffers (532480-row capacity, owner-strided) the compressed layer's sparse_sdpa takes 0.66 ms alone (0.57 in the chunk) vs 0.41 on SP.1's dense synthetic table at the same shape: with the model's clustered picks (8-20 distinct 1024-row blocks a chip) it is DRAM-bank bound, not per-query bound (staging the hot blocks in L1: -22 % at 131k).",
+   "cited": true
+  }
+ ],
+ "missing": [
+  "how the model's real sparse_sdpa picks are distributed over the lane history buffers (now DS41-567): SP.1 and PB.AR judged gather changes on synthetic picks"
+ ],
+ "overseer": [
+  {
+   "id": "OV-3",
+   "answer": "done",
+   "evidence": "nothing padded or inflated: the records are staged at their own 320 B page size (OpDims::stage_row_bytes = kv's aligned page), the staging CB sized by main's planner from the free L1"
+  }
+ ],
+ "cited_only": [
+  "DS41-523",
+  "DS41-562",
+  "DS41-567"
+ ],
+ "meta": {
+  "model": "deepseek_v41_flash_d_p",
+  "run": "run1",
+  "task": "SP.2",
+  "role": "perf",
+  "attempt": 1,
+  "agent": "bringup-engineer",
+  "t": "2026-12-14T23:40:52",
+  "head": "8df18a9a0cd",
+  "touched": [
+   "models/demos/deepseek_v41_flash_d_p/bringup/BREADCRUMBS.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/known_issues.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/SP.2.json",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/SP.2_report.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/knowledge_use/SP.2.perf.1.json",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/probes/SP.2.json",
+   "models/demos/deepseek_v41_flash_d_p/tests/perf/test_sp2_model_probe.py",
+   "models/demos/deepseek_v41_flash_d_p/tests/perf/test_sp2_sdpa_probe.py",
+   "models/demos/deepseek_v41_flash_d_p/tt/attention.py",
+   "models/demos/deepseek_v41_flash_d_p/tt/packed_onecall.py",
+   "models/demos/deepseek_v41_flash_d_p/tt/settings.py",
+   "ttnn/ttnn/bringup/INDEX.md",
+   "ttnn/ttnn/bringup/ds41/sparse_sdpa/CHANGELOG.md",
+   "ttnn/ttnn/bringup/ds41/sparse_sdpa/README.md",
+   "ttnn/ttnn/bringup/ds41/sparse_sdpa/device/kernels/dataflow/sparse_sdpa_gather.hpp",
+   "ttnn/ttnn/bringup/ds41/sparse_sdpa/device/kernels/dataflow/sparse_sdpa_reader.cpp",
+   "ttnn/ttnn/bringup/ds41/sparse_sdpa/device/kernels/dataflow/sparse_sdpa_writer.cpp",
+   "ttnn/ttnn/bringup/ds41/sparse_sdpa/device/sparse_sdpa_device_operation.cpp",
+   "ttnn/ttnn/bringup/ds41/sparse_sdpa/device/sparse_sdpa_device_operation.hpp",
+   "ttnn/ttnn/bringup/ds41/sparse_sdpa/device/sparse_sdpa_device_operation_types.hpp",
+   "ttnn/ttnn/bringup/ds41/sparse_sdpa/device/sparse_sdpa_program_factory.cpp",
+   "ttnn/ttnn/bringup/ds41/sparse_sdpa/sdpa_nanobind.cpp",
+   "ttnn/ttnn/bringup/ds41/sparse_sdpa/sparse_sdpa.cpp",
+   "ttnn/ttnn/bringup/ds41/sparse_sdpa/sparse_sdpa.hpp"
+  ]
+ }
+}

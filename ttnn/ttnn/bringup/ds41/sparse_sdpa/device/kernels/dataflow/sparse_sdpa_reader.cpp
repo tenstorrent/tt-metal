@@ -136,6 +136,11 @@ constexpr uint32_t k4_eb = sparse_sdpa::row_bfp4_exp_bytes(k_dim);
 #endif
 
 constexpr uint32_t n_chunks = topk / k_chunk;
+#ifdef SPARSE_SDPA_SPLIT_WINDOW
+constexpr uint32_t window_keys = k_chunk;  // the index list's window part (read from kv_window, not kv)
+#else
+constexpr uint32_t window_keys = 0;
+#endif
 constexpr uint32_t q_row_bytes = k_dim * q_elem_bytes;   // Q row (bf16)
 constexpr uint32_t k_row_bytes = k_dim * kv_elem_bytes;  // K row (native dtype: fp8 or bf16)
 constexpr uint32_t latent_row_bytes = latent_width;
@@ -191,7 +196,8 @@ __attribute__((cold, noinline)) void stage_kv(
         if (first_tok < end_tok) {  // this core has a token
             noc.async_read(idx, idx_cb, idx_row_bytes, {.page_id = first_tok}, {.offset_bytes = 0});
             noc.async_read_barrier();
-            sparse_sdpa::sample_picks<topk, stage_block_shift>(idx_ptr, slot);
+            // [window k_chunk | top-k] lists (fork options): the samples come from the top-k part (kv's rows)
+            sparse_sdpa::sample_picks<topk - window_keys, stage_block_shift>(idx_ptr + window_keys, slot);
         }
         dataflow_kernel_lib::l1_stores_landed(scratch);  // slot[0] is stored last
         noc_async_write(
@@ -483,8 +489,8 @@ void kernel_main() {
                 const uint32_t block_l1 = page_l1 + block_off;
                 send_gather_request(
                     kreq_cb, {.kind = k_kind, .base = base, .dst_l1 = block_l1, .split = half, .window = gather::TOPK});
-                sparse_sdpa::gather_bfp4_records<k_dim, k_chunk, sparse_sdpa::tuning::SCALED_K_TRID_RING>(
-                    noc, kv, block_l1, k4_rec_l1, idx_ptr, base, half, valid, kv_batch_page_offset);
+                sparse_sdpa::gather_bfp4_records<staging, k_dim, k_chunk, sparse_sdpa::tuning::SCALED_K_TRID_RING>(
+                    noc, kv, stage, block_l1, k4_rec_l1, idx_ptr, base, half, valid, kv_batch_page_offset);
                 if (valid < k_chunk) {
                     noc.async_write_zeros(
                         k4_rm_cb, (k_chunk - valid) * k4_eb, {.offset_bytes = block_off + valid * k4_eb});

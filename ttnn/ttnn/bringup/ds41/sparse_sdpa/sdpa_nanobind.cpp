@@ -83,7 +83,8 @@ void bind_sdpa(nb::module_& mod) {
                 TOPK == k_chunk_size, no kv_window.
             max_grid (ttnn.CoreCoord, optional): bring-up fork option, default None (the worker grid as above). The
                 op runs on the worker grid's cores inside the rectangle (0, 0) .. (max_grid.x - 1, max_grid.y - 1)
-                (a Galaxy matmul op's 110-core cap, deepseek_v41_flash_d_p FIX.15).
+                (a Galaxy matmul op's 110-core cap, deepseek_v41_flash_d_p FIX.15): the same program as
+                sub_core_grids = those cores.
             kv_lanes (list[ttnn.Tensor], optional), kv_lane_of_chip (list[int], optional): bring-up fork option
                 (deepseek_v41_flash_d_p PB.3A, packed prefill), default None (the source program). Each device reads
                 its own kv: kv_lanes[kv_lane_of_chip[c]], c its row-major chip index (r * mesh columns + col); every
@@ -91,6 +92,8 @@ void bind_sdpa(nb::module_& mod) {
             kv_lane_map_runtime (bool): bring-up fork option (deepseek_v41_flash_d_p PB.9G, chip-aligned packed lanes;
                 needs kv_lanes), default False (kv_lane_of_chip is part of the program's key). True: the lane map is a
                 runtime value (each device's kv re-bound to its lane's tensor every call): any map reuses the program.
+            kv_staging (bool): bring-up fork option (deepseek_v41_flash_d_p SP.2, an A/B switch), default True (the
+                plan stages the hot KV blocks where it pays: scaled FP8 rows, ROW_BFP4 records). False: no staging.
         Returns:
             ttnn.Tensor: [1, H, S, v_dim] ROW-MAJOR, interleaved, bf16 (for bf16 and fp8 q).
         )doc",
@@ -115,7 +118,8 @@ void bind_sdpa(nb::module_& mod) {
         nb::arg("max_grid") = nb::none(),
         nb::arg("kv_lanes") = nb::none(),
         nb::arg("kv_lane_of_chip") = nb::none(),
-        nb::arg("kv_lane_map_runtime") = false);
+        nb::arg("kv_lane_map_runtime") = false,
+        nb::arg("kv_staging") = true);
 }
 
 }  // namespace ttnn::operations::bringup::ds41

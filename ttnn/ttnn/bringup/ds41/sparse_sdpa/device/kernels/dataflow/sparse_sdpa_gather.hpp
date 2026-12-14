@@ -227,13 +227,16 @@ FORCE_INLINE void gather_bfp4_rows(
     experimental::set_read_trid(noc, 0);
 }
 
-// gather_bfp4_rows with one DRAM read a row: each whole record (exponents twice, then the values) lands in the
-// record scratch rec_l1 (64 B aligned, ROW_BYTES apart), then two local NoC copies put its exponents (the copy in the
-// staging slot's 64 B phase) and its values in place. A 32 B DRAM read costs nearly as much as the row's values.
-template <uint32_t K_DIM, uint32_t K_CHUNK, uint32_t RingDepth, typename Accessor>
+// gather_bfp4_rows with one read a row: each whole record (exponents twice, then the values) lands in the record
+// scratch rec_l1 (64 B aligned, ROW_BYTES apart), then two local NoC copies put its exponents (the copy in the staging
+// slot's 64 B phase) and its values in place. A 32 B DRAM read costs nearly as much as the row's values. Staging (the
+// KV staging above, a record = a kv page = a staged slot): a pick inside a staged block reads its copy in a core's L1,
+// the rest read DRAM, as trid_ring_gather_staged.
+template <bool Staging, uint32_t K_DIM, uint32_t K_CHUNK, uint32_t RingDepth, typename Stage, typename Accessor>
 FORCE_INLINE void gather_bfp4_records(
     Noc& noc,
     const Accessor& kv,
+    const Stage& stage,
     uint32_t block_l1,
     uint32_t rec_l1,
     volatile tt_l1_ptr uint32_t* idx_ptr,
@@ -263,7 +266,17 @@ FORCE_INLINE void gather_bfp4_records(
             split(p - D);
         }
         experimental::set_read_trid(noc, trid);
-        noc.async_read(kv, local_l1, rb, {.page_id = page_offset + idx_ptr[base + p]}, {.addr = rec_l1 + p * rb});
+        const uint32_t n = idx_ptr[base + p];
+        if constexpr (Staging) {
+            const uint32_t staged = stage.staged_row(n);
+            if (staged < stage.rows) {
+                uint32_t coord, src;
+                stage.slot_src(staged, coord, src);
+                noc_async_read(noc_addr_at(coord, src), rec_l1 + p * rb, rb, nid);
+                continue;
+            }
+        }
+        noc.async_read(kv, local_l1, rb, {.page_id = page_offset + n}, {.addr = rec_l1 + p * rb});
     }
     const uint32_t to_drain = (cnt < D) ? cnt : D;
     for (uint32_t d = 0; d < to_drain; ++d) {

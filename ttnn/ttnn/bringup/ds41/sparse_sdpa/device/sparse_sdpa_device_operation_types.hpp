@@ -27,10 +27,9 @@ struct SparseSDPAParams {
     // The remap configuration is compile-time; T is part of the program hash for this path.
     std::optional<BlockCyclicLayout> block_cyclic = std::nullopt;
     bool has_block_cyclic() const { return block_cyclic.has_value(); }
-    // Fork option (deepseek_v41_flash_d_p FIX.15, agent rule 18: a matmul op stays within 110 Tensix cores on a
-    // Galaxy): worker_core_grid is cut to the rectangle (0, 0) .. (max_grid.x - 1, max_grid.y - 1)
-    // (sparse_sdpa_worker_grid). Default (none) = the source's worker grid. Compile-time; hashed.
-    std::optional<tt::tt_metal::CoreCoord> max_grid = std::nullopt;
+    // Fork option (A/B switch, deepseek_v41_flash_d_p SP.2): false = the plan stages no KV (select_plan), any format.
+    // Default true (the source's plan). Only through the plan, which is hashed.
+    bool kv_staging = true;
     bool has_scaled_kv() const { return kv_format == transformer::bringup::ds41::SparseKVFormat::SCALED_FP8; }
     // Fork option: bfloat4_b row records + a bf16 window tensor (define SPARSE_SDPA_ROW_BFP4; hashed via kv_format).
     bool has_row_bfp4() const { return kv_format == transformer::bringup::ds41::SparseKVFormat::ROW_BFP4; }

@@ -10,6 +10,25 @@
 
 namespace ttnn::transformer::bringup::ds41 {
 
+namespace {
+// Fork option max_grid (deepseek_v41_flash_d_p FIX.15): the source's sub_core_grids, here sub_core_grids (or every
+// Tensix core of q's device's first sub-device, the source's default) inside the rectangle (0, 0) .. (max_grid - 1).
+std::optional<tt::tt_metal::CoreRangeSet> cut_to_max_grid(
+    const ttnn::Tensor& q,
+    const std::optional<tt::tt_metal::CoreRangeSet>& sub_core_grids,
+    const std::optional<tt::tt_metal::CoreCoord>& max_grid) {
+    if (!max_grid.has_value()) {
+        return sub_core_grids;
+    }
+    TT_FATAL(max_grid->x > 0 && max_grid->y > 0, "sparse_sdpa max_grid must be at least 1 x 1, got {}", *max_grid);
+    auto* device = q.device();
+    const auto grid = sub_core_grids.value_or(
+        device->worker_cores(tt::tt_metal::HalProgrammableCoreType::TENSIX, device->get_sub_device_ids().at(0)));
+    return grid.intersection(
+        tt::tt_metal::CoreRangeSet(tt::tt_metal::CoreRange({0, 0}, {max_grid->x - 1, max_grid->y - 1})));
+}
+}  // namespace
+
 ttnn::Tensor sparse_sdpa(
     const ttnn::Tensor& q,
     const ttnn::Tensor& kv,
@@ -24,13 +43,15 @@ ttnn::Tensor sparse_sdpa(
     std::optional<uint32_t> block_cyclic_chunk_local,
     bool block_cyclic_cache_tp_sharded,
     const std::optional<ttnn::Tensor>& attention_sink,
-    const std::optional<tt::tt_metal::CoreRangeSet>& sub_core_grids,
+    const std::optional<tt::tt_metal::CoreRangeSet>& sub_core_grids_in,
     const std::optional<tt::tt_metal::MemoryConfig>& memory_config,
     const std::optional<ttnn::Tensor>& kv_window,
     std::optional<tt::tt_metal::CoreCoord> max_grid,
     const std::optional<std::vector<ttnn::Tensor>>& kv_lanes,
     const std::optional<std::vector<uint32_t>>& kv_lane_of_chip,
-    bool kv_lane_map_runtime) {
+    bool kv_lane_map_runtime,
+    bool kv_staging) {
+    const auto sub_core_grids = cut_to_max_grid(q, sub_core_grids_in, max_grid);
     TT_FATAL(
         kv_lanes.has_value() == kv_lane_of_chip.has_value(),
         "sparse_sdpa: kv_lanes and kv_lane_of_chip must both be set or both unset");
@@ -111,8 +132,9 @@ ttnn::Tensor sparse_sdpa(
                 .compute_kernel_config = kernel_config,
                 .cache_batch_idx = std::nullopt,
                 .block_cyclic = block_cyclic,
-                .max_grid = max_grid,
-                .worker_core_grid = ttnn::prim::bringup::ds41::sparse_sdpa_worker_grid(q, sub_core_grids, max_grid),
+                .kv_staging = kv_staging,
+                .worker_core_grid = sub_core_grids.value_or(q.device()->worker_cores(
+                    tt::tt_metal::HalProgrammableCoreType::TENSIX, q.device()->get_sub_device_ids().at(0))),
                 .output_mem_config = memory_config.value_or(tt::tt_metal::MemoryConfig{
                     tt::tt_metal::TensorMemoryLayout::INTERLEAVED, tt::tt_metal::BufferType::DRAM}),
             },
@@ -134,7 +156,7 @@ ttnn::Tensor sparse_sdpa(
         sub_core_grids,
         memory_config,
         kv_window,
-        max_grid);
+        kv_staging);
 }
 
 }  // namespace ttnn::transformer::bringup::ds41

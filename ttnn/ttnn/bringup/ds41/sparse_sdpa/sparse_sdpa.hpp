@@ -108,6 +108,9 @@ ttnn::Tensor sparse_sdpa(
     const std::optional<std::vector<uint32_t>>& kv_lane_of_chip = std::nullopt,
     // PB.9G (deepseek_v41_flash_d_p, chip-aligned packed lanes; needs kv_lanes): kv_lane_of_chip is a runtime value
     // (not in the program's key): any lane map reuses the program. Default false (the map is hashed).
-    bool kv_lane_map_runtime = false);
+    bool kv_lane_map_runtime = false,
+    // Bring-up fork option (deepseek_v41_flash_d_p SP.2, an A/B switch): false = no KV staging, any kv format.
+    // Default true (the source's plan decides).
+    bool kv_staging = true);
 
 }  // namespace ttnn::transformer::bringup::ds41

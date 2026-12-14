@@ -185,6 +185,7 @@ def sdpa_lanes(att, q_rm, bufs: list, lane_of_chip: list, index, window) -> ttnn
         kv_lanes=list(bufs),
         kv_lane_of_chip=[int(v) for v in lane_of_chip],
         kv_lane_map_runtime=True,
+        kv_staging=settings.get("SDPA_KV_STAGING") == "on",  # SP.2: main's KV staging decides for the records
     )
 
 
