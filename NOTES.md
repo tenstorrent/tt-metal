@@ -817,3 +817,31 @@ and to g7's; f2, f2b 18 of 18; f4 18 of 18; f5's sums equal off vs on. Then send
 (7879e336769ab439, aeee52ee9f426306), one 18-clip line job on the landed head, the receipt for o932. Then the Flash
 rows (`CHAINFLASH` lines in `$TTP_RUN_DIR/t1891-flash3.log`) and the packet. A hang (a `hang` row, rc 6 with a
 device timeout): stop, send nothing more, write what the Inspector shows, never reset.
+
+## State at 11:36 PST 12-14 (run 7459, after the 8th compaction: hand-off `waiting`)
+
+- w1 (line fabric set, split off, one clip: warms the kernel cache) went out as broker job 300 at 11:31 PST from chain
+  `t1891-fix4`. After it the chain sends f3b, f2, f2b, w8, f4, f5; chain `t1891-flash3` then sends fA, fB, fC. Both wait
+  behind task 1908's jobs (order o939). Logs: `tt-project/state/runs/7459/t1891-fix4.log`, `t1891-flash3.log`.
+- Obligation o932: progress recorded at 11:32 PST; the next is due by 13:32 PST. A `ROWS hang fix:` note with f1c's rows
+  and f3's rc 6 (cold kernel cache, no hang) went out at 11:32 PST.
+- Nothing is landed beyond the hard cut c1386094baad. Land head 6302bd345d64 waits in `tmp/land` for rows (a)-(e).
+- Order o940, part (1), from records (a subagent's read, two records checked by me):
+  - The layers kept factored were timed in three tasks, none landed. Task 1634 (both layers, yyz2-c21u08, 3 seeds):
+    10 s text 13.99 -> 13.45 s, first + last 15.43 -> 14.74 s; every cell missed a per-seed picture line, code shelved
+    (tag `archive/t1634-factored-312cd588a078`). Task 1656 (one layer at a time, first + last): to_qkv 0.18 s, ff1
+    0.32 s, all four arms missed the picture rule (tag `archive/t1656-flash-factored-fold-9bde64099fa8`, switch
+    `MINIMAX_H3_FLASH_FACTORED`). Task 1669 (to_qkv only, text): 0.09-0.15 s, luma miss.
+  - Share of a forward (`tt-project/t1629/NOTES.md` lines 14-17, Flash first + last, forward 2,224.8 ms): ff1 231,
+    to_qkv 171, to_out 118, ff2 + reduce-scatter 100 ms: 620 ms, 28 %. That counts every linear of all 50 blocks with
+    its gather and scatter, not only the low-rank ones. No figure for the low-rank layers alone was found.
+  - Multiply-back at load: `pipeline_minimax_h3_flash.py` lines 172-182 (`densify_lowrank`, line 179), called from
+    `flash_state_to_base` line 211.
+  - Part (2) of the order reached this task cut at 500 characters: not answered.
+- Next step (the wake): `tail -n 30 tt-project/state/runs/7459/t1891-fix4.log`; on the box
+  `cd /mnt/raid/smarton/fasth3-d30u08/t1891 && python3 bin/sum1891.py f3b f2 f2b f4 f5 g7 | cut -c1-900`.
+  Rows (a)-(e) hold when f3b off = on at every place (frames and sound) and = g7's, f2 and f2b 18 of 18, f4 18 of 18,
+  f5's sums equal off and on. Then: `ROWS hang fix:` note, `ttp push --detach` from `tmp/land`, the landed note, the
+  serve file's line 1, the replies (7879e336769ab439, aeee52ee9f426306), one 18-clip line job on the landed head, the
+  receipt for o932; then the Flash rows from `t1891-flash3.log` and the packet. A job that hung: stop, send nothing
+  more, write what the broker shows, never reset the box.
