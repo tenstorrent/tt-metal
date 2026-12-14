@@ -13,7 +13,6 @@ mesh open for theirs.
 import ml_dtypes
 import pytest
 from llama_safetensors_helpers import (
-    VOCAB,
     assert_same_tensors,
     e2e_config,
     hf_tensors,
@@ -46,7 +45,7 @@ def tp4_mesh(fresh_device_mesh):
 
 @pytest.mark.parametrize("tying", [WeightTyingType.Disabled, WeightTyingType.Enabled], ids=["untied", "tied"])
 def test_a_tp4_model_and_its_checkpoint_export_the_files_it_was_loaded_from(tp4_mesh, tmp_path, tying):
-    vocab = VOCAB - 8  # padded to 128 rows, 32 per shard
+    vocab = 72  # padded to 128 rows at TP=4 (32 per shard) vs 96 at TP=1, spreading padding across shards
     tied = tying == WeightTyingType.Enabled
     source = tmp_path / "source"
     source.mkdir()

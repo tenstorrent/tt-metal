@@ -113,32 +113,22 @@ def check_canonical_shape(name: str, held: HfTensors, canonical_shape: Sequence[
         raise RuntimeError(f"{name}: canonical shape {tuple(canonical_shape)} does not match expected 2-D {expected}")
 
 
-def split_hf_tensors(array: np.ndarray, held: HfTensors, *, apply_to_hf: bool = True) -> dict[str, np.ndarray]:
+def split_hf_tensors(array: np.ndarray, held: HfTensors) -> dict[str, np.ndarray]:
     """The HF tensors one parameter holds, from its canonical values: the inverse of how a loader assembles the
     parameter from them. *array* is ``[rows, cols]`` (or the parameter's ``[1, 1, rows, cols]``) and must have exactly
     the tensors' elements: a canonical array carries no vocab padding. 2-D tensors are cut from its rows, 1-D ones from
-    its one row. Pass ``apply_to_hf=False`` to keep TTML's internal row order (e.g. tt-transformers / rollout sync).
-    Each tensor is a copy, never a view of *array*."""
+    its one row. Each tensor is a copy, never a view of *array*."""
     names = [tensor.name for tensor in held.tensors]
     array = np.asarray(array)
-    if array.ndim > 2:
-        if any(n != 1 for n in array.shape[:-2]):
-            raise RuntimeError(f"{names}: the leading dims of {array.shape} must be 1")
-        array = array.reshape(array.shape[-2:])
+    check_canonical_shape(str(names), held, array.shape)
+    array = array.reshape(array.shape[-2:])
     if held.is_row_vector:
         sizes = [tensor.shape[0] for tensor in held.tensors]
-        if array.ndim != 2 or array.shape != (1, sum(sizes)):
-            raise RuntimeError(f"{names}: need one row of {sum(sizes)} values, got {array.shape}")
         blocks = np.split(array.reshape(-1), np.cumsum(sizes)[:-1])
     else:
         rows = [tensor.rows for tensor in held.tensors]
-        cols = held.tensors[0].shape[1]
-        if array.ndim != 2 or array.shape[0] != sum(rows):
-            raise RuntimeError(f"{names}: need a 2-D array of {sum(rows)} rows, got {array.shape}")
-        if array.shape[1] != cols:
-            raise RuntimeError(f"{names}: need a 2-D array of shape {(sum(rows), cols)}, got {array.shape}")
         blocks = np.split(array, np.cumsum(rows)[:-1])
-    if apply_to_hf and held.to_hf is not None:
+    if held.to_hf is not None:
         blocks = held.to_hf(*blocks)
     if len(blocks) != len(held.tensors):
         raise RuntimeError(f"{names}: to_hf returned {len(blocks)} blocks, expected {len(held.tensors)}")

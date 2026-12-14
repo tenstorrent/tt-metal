@@ -79,6 +79,7 @@ def test_fsdp_bf16_model_and_checkpoint_export_bit_for_bit(fsdp_mesh, tmp_path):
     model = Llama(coverage_config())
     load_from_safetensors(model, source)
     ttml.fsdp.fully_shard(model)
+    assert model._fsdp_state.sharded_state == _ShardedState.SHARDED
 
     assert_same_tensors(read_safetensors_dir(hf.export(model, tmp_path / "export")), hf_expected)
 

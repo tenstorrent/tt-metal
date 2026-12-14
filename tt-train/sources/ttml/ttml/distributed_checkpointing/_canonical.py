@@ -130,10 +130,13 @@ def _select(
 
 def _yield_aliases(names: list[str], canonical: np.ndarray) -> Iterator[tuple[str, np.ndarray]]:
     """Yield ``(name, array)`` for each requested name, copying every entry before the last so callers can edit
-    yielded arrays in place without allocating an extra copy when only one name is requested."""
+    yielded arrays in place without allocating an extra copy when only one name is requested. Drops this frame's
+    reference to the last array before yielding so the caller can release it before the next parameter is read."""
+    box = [canonical]
+    del canonical
     last = len(names) - 1
     for index, name in enumerate(names):
-        yield (name, canonical if index == last else canonical.copy())
+        yield (name, box.pop() if index == last else box[0].copy())
 
 
 def to_canonical(device: np.ndarray, transform, canonical_shape) -> np.ndarray:
@@ -237,8 +240,9 @@ def canonical_parameters(model, names: Iterable[str] | None = None) -> Iterator[
     local = set(local_coords())
     planned = [(live, req_names, _local_chunks(live, local)) for live, req_names in selected]
     for live, req_names, chunks in planned:
-        canonical = to_canonical(_read_live(live, chunks), live.info.transform, live.info.canonical_shape)
-        yield from _yield_aliases(req_names, canonical)
+        yield from _yield_aliases(
+            req_names, to_canonical(_read_live(live, chunks), live.info.transform, live.info.canonical_shape)
+        )
 
 
 def from_canonical(canonical: np.ndarray, transform, global_shape) -> np.ndarray:
@@ -540,10 +544,10 @@ def iter_canonical(
     try:
         for key, req_names in selected:
             entry = index.entries[key]
-            canonical = to_canonical(
-                _read_chunks(ckpt_dir, index, entry, files), entry.transform, entry.canonical_shape
+            yield from _yield_aliases(
+                req_names,
+                to_canonical(_read_chunks(ckpt_dir, index, entry, files), entry.transform, entry.canonical_shape),
             )
-            yield from _yield_aliases(req_names, canonical)
     finally:
         for fd, _, _ in files.values():
             os.close(fd)
