@@ -35,51 +35,52 @@ inline uint32_t min_u32(uint32_t a, uint32_t b) { return a < b ? a : b; }
 template <typename F>
 inline void for_each_run(uint32_t out_tile, const Geometry& g, F&& f) {
     const uint32_t tiles_per_slab = g.out_row_tiles * g.c_tiles;
-    const uint32_t b = out_tile / tiles_per_slab;
-    const uint32_t in_slab = out_tile - b * tiles_per_slab;
+    const uint32_t out_batch = out_tile / tiles_per_slab;
+    const uint32_t in_slab = out_tile - out_batch * tiles_per_slab;
     const uint32_t row_tile = in_slab / g.c_tiles;
     const uint32_t c_tile = in_slab - row_tile * g.c_tiles;
 
-    uint32_t r = row_tile * TILE_ROWS;
+    uint32_t out_row = row_tile * TILE_ROWS;
     // row_tile < out_row_tiles = ceil(out_rows / 32), and this factory never
     // gets zero rows, so the tile's first row is a real row.
-    ASSERT(r < g.out_rows);
+    ASSERT(out_row < g.out_rows);
     // Position of the tile's first row among all rows, and the input row that
     // holds it.
-    const uint32_t flat = b * g.out_rows + r;
-    uint32_t a = flat / g.in_rows;
-    uint32_t w = flat - a * g.in_rows;
+    const uint32_t flat_row = out_batch * g.out_rows + out_row;
+    uint32_t in_batch = flat_row / g.in_rows;
+    uint32_t in_row = flat_row - in_batch * g.in_rows;
 
-    uint32_t i = 0;
-    while (i < TILE_ROWS && r < g.out_rows) {
-        const uint32_t j = w % TILE_ROWS;
-        uint32_t n = FACE_ROWS - (i % FACE_ROWS);
-        n = min_u32(n, FACE_ROWS - (j % FACE_ROWS));
-        n = min_u32(n, g.in_rows - w);
-        n = min_u32(n, g.out_rows - r);
-        const uint32_t in_tile = (a * g.in_row_tiles + w / TILE_ROWS) * g.c_tiles + c_tile;
-        f(in_tile, j, i, n);
-        i += n;
-        r += n;
-        w += n;
-        if (w == g.in_rows) {
-            w = 0;
-            ++a;
+    uint32_t out_row_in_tile = 0;
+    while (out_row_in_tile < TILE_ROWS && out_row < g.out_rows) {
+        const uint32_t in_row_in_tile = in_row % TILE_ROWS;
+        uint32_t run_rows = FACE_ROWS - (out_row_in_tile % FACE_ROWS);
+        run_rows = min_u32(run_rows, FACE_ROWS - (in_row_in_tile % FACE_ROWS));
+        run_rows = min_u32(run_rows, g.in_rows - in_row);
+        run_rows = min_u32(run_rows, g.out_rows - out_row);
+        const uint32_t in_tile = (in_batch * g.in_row_tiles + in_row / TILE_ROWS) * g.c_tiles + c_tile;
+        f(in_tile, in_row_in_tile, out_row_in_tile, run_rows);
+        out_row_in_tile += run_rows;
+        out_row += run_rows;
+        in_row += run_rows;
+        if (in_row == g.in_rows) {
+            in_row = 0;
+            ++in_batch;
         }
     }
 }
 
-// The cores walk the output tiles column by column within each slab (b, c_tile,
-// row_tile), so that consecutive output tiles share the input tile at their
-// boundary and each kernel keeps it instead of reading it again. Maps that
-// order to the output tile's page index.
-inline uint32_t output_tile_at(uint32_t k, const Geometry& g) {
+// The cores walk the output tiles column by column within each slab
+// (out_batch, c_tile, row_tile), so that consecutive output tiles share the
+// input tile at their boundary and each kernel keeps it instead of reading it
+// again. Maps position `walk_index` in that order to the output tile's page
+// index.
+inline uint32_t output_tile_at(uint32_t walk_index, const Geometry& g) {
     const uint32_t tiles_per_slab = g.out_row_tiles * g.c_tiles;
-    const uint32_t b = k / tiles_per_slab;
-    const uint32_t in_slab = k - b * tiles_per_slab;
+    const uint32_t out_batch = walk_index / tiles_per_slab;
+    const uint32_t in_slab = walk_index - out_batch * tiles_per_slab;
     const uint32_t c_tile = in_slab / g.out_row_tiles;
     const uint32_t row_tile = in_slab - c_tile * g.out_row_tiles;
-    return (b * g.out_row_tiles + row_tile) * g.c_tiles + c_tile;
+    return (out_batch * g.out_row_tiles + row_tile) * g.c_tiles + c_tile;
 }
 
 // Returns the element offset of row `row` of face column `face_col` in a 32x32
