@@ -128,7 +128,6 @@ void kernel_main() {
 
     // Compute the NOC coordinates for remote cores that interact with this core
     df::RemoteNocCoords<num_blocks> remote_coords{};
-    // The sender is the first core of the coordinate block it was given, so its walk starts at (0, 0).
     df::compute_single_stage_noc_addrs<row_major, num_blocks>(
         remote_coords, in0_remote_noc_x, in0_remote_noc_y, 0, 0, num_x, num_y);
 

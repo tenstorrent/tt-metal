@@ -61,7 +61,6 @@ void kernel_main() {
     const uint32_t single_tile_size_bytes = dfb_ex_partial2_obj.get_tile_size();
 
     RemoteCoord remote_coords[num_blocks];
-    // The sender is the first core of the coordinate block it was given, so its walk starts at (0, 0).
     uint32_t x = 0;
     uint32_t y = 0;
     for (auto& coord : remote_coords) {

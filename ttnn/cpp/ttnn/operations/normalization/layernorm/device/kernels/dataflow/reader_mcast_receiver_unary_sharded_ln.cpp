@@ -62,8 +62,6 @@ void kernel_main() {
     // ---------------------------------------------------------------------------
     // Runtime arguments
     // ---------------------------------------------------------------------------
-    // Only the all-to-all group gathers the other cores' partials and is given named runtime
-    // arguments, so everything that gathers is guarded by the preprocessor.
 #ifdef IS_ALLGATHER_WORKER
     const bool is_last_all_to_all_worker = get_arg(args::is_last_all_to_all_worker) == 1;
     const uint32_t all_to_all_tile_offset_bytes = get_arg(args::all_to_all_tile_offset_bytes);
@@ -136,10 +134,7 @@ void kernel_main() {
     df::RemoteNocCoords<num_remote_noc_addrs_first_stage> remote_coords_first_stage{};
     df::RemoteNocCoords<num_remote_noc_addrs_second_stage> remote_coords_second_stage{};
     if constexpr (use_two_stage_reduce) {
-        df::compute_two_stage_noc_addrs<
-            row_major,
-            num_remote_noc_addrs_first_stage,
-            num_remote_noc_addrs_second_stage>(
+        df::compute_two_stage_noc_addrs<row_major, num_remote_noc_addrs_first_stage, num_remote_noc_addrs_second_stage>(
             remote_coords_first_stage,
             remote_coords_second_stage,
             in0_remote_noc_x,
@@ -186,132 +181,126 @@ void kernel_main() {
         // Combined results written to the E[x] buffer.
         // ============================================================================
 #ifdef IS_ALLGATHER_WORKER
-        {
-            uint32_t l1_read_addr_ex_par = dfb_partial_obj.get_read_ptr();
-            l1_read_addr_ex_par += all_to_all_tile_offset_bytes * num_tiles_scaler;
-            uint32_t l1_read_addr_ex = 0;
-            if constexpr (use_two_stage_reduce) {
-                l1_read_addr_ex = dfb_reduce_first_stage_obj.get_read_ptr();
-            }
-            // The reads start at this core's own block to spread them over the NoC, but each partial lands
-            // in its block's slot, so compute combines the blocks in width order on every worker: the sum's
-            // rounding does not depend on which worker combines a row (on the shard height), and Welford
-            // weighs each slot as that block. The split exchange (Wormhole, not Welford) pushes the partials
-            // a few at a time and keeps the read order.
-            const uint32_t first_block =
-                df::first_remote_block<row_major, use_two_stage_reduce>(start_x, start_y, num_x, num_y);
-            const uint32_t partial_bytes = num_tiles_scaler * single_tile_size_bytes;
-            for (uint32_t i = 0; i < num_tiles_to_read; i++) {
-                dfb_external_obj.reserve_back(static_cast<uint16_t>(num_blocks_first_stage * num_tiles_scaler));
-                uint32_t write_offset = 0;
-                uint32_t num_pushed = 0;
-                uint32_t num_read = 0;
-                uint32_t slot = first_block;
-                for (const auto& coord : remote_coords_first_stage) {
-                    if constexpr (!split_exchange) {
-                        write_offset = slot * partial_bytes;
-                        if (++slot == num_blocks_first_stage) {
-                            slot = 0;
-                        }
+        uint32_t l1_read_addr_ex_par = dfb_partial_obj.get_read_ptr();
+        l1_read_addr_ex_par += all_to_all_tile_offset_bytes * num_tiles_scaler;
+        uint32_t l1_read_addr_ex = 0;
+        if constexpr (use_two_stage_reduce) {
+            l1_read_addr_ex = dfb_reduce_first_stage_obj.get_read_ptr();
+        }
+        // The reads start at this core's own block to spread them over the NoC, but each partial lands
+        // in its block's slot, so compute combines the blocks in width order on every worker: the sum's
+        // rounding does not depend on which worker combines a row (on the shard height), and Welford
+        // weighs each slot as that block. The split exchange (Wormhole, not Welford) pushes the partials
+        // a few at a time and keeps the read order.
+        const uint32_t first_block =
+            df::first_remote_block<row_major, use_two_stage_reduce>(start_x, start_y, num_x, num_y);
+        const uint32_t partial_bytes = num_tiles_scaler * single_tile_size_bytes;
+        for (uint32_t i = 0; i < num_tiles_to_read; i++) {
+            dfb_external_obj.reserve_back(static_cast<uint16_t>(num_blocks_first_stage * num_tiles_scaler));
+            uint32_t write_offset = 0;
+            uint32_t num_pushed = 0;
+            uint32_t num_read = 0;
+            uint32_t slot = first_block;
+            for (const auto& coord : remote_coords_first_stage) {
+                if constexpr (!split_exchange) {
+                    write_offset = slot * partial_bytes;
+                    if (++slot == num_blocks_first_stage) {
+                        slot = 0;
                     }
-                    if (read_half_tiles) {
-                        noc.async_read<NocOptions::DEFAULT, NOC_MAX_BURST_SIZE>(
-                            remote_ep,
-                            dfb_external_obj,
-                            face_bytes,
-                            {.noc_x = coord.x, .noc_y = coord.y, .addr = l1_read_addr_ex_par},
-                            {.offset_bytes = write_offset});
-                        noc.async_read<NocOptions::DEFAULT, NOC_MAX_BURST_SIZE>(
-                            remote_ep,
-                            dfb_external_obj,
-                            face_bytes,
-                            {.noc_x = coord.x, .noc_y = coord.y, .addr = l1_read_addr_ex_par + 2 * face_bytes},
-                            {.offset_bytes = write_offset + 2 * face_bytes});
+                }
+                if (read_half_tiles) {
+                    noc.async_read<NocOptions::DEFAULT, NOC_MAX_BURST_SIZE>(
+                        remote_ep,
+                        dfb_external_obj,
+                        face_bytes,
+                        {.noc_x = coord.x, .noc_y = coord.y, .addr = l1_read_addr_ex_par},
+                        {.offset_bytes = write_offset});
+                    noc.async_read<NocOptions::DEFAULT, NOC_MAX_BURST_SIZE>(
+                        remote_ep,
+                        dfb_external_obj,
+                        face_bytes,
+                        {.noc_x = coord.x, .noc_y = coord.y, .addr = l1_read_addr_ex_par + 2 * face_bytes},
+                        {.offset_bytes = write_offset + 2 * face_bytes});
 #ifdef ARCH_WORMHOLE
-                        const uint32_t l1_write_addr = dfb_external_obj.get_write_ptr() + write_offset;
-                        noc_async_read(zeros_noc_addr, l1_write_addr + face_bytes, face_bytes);
-                        noc_async_read(zeros_noc_addr, l1_write_addr + 3 * face_bytes, face_bytes);
+                    const uint32_t l1_write_addr = dfb_external_obj.get_write_ptr() + write_offset;
+                    noc_async_read(zeros_noc_addr, l1_write_addr + face_bytes, face_bytes);
+                    noc_async_read(zeros_noc_addr, l1_write_addr + 3 * face_bytes, face_bytes);
 #endif
-                    } else {
-                        noc.async_read<NocOptions::DEFAULT, NOC_MAX_BURST_SIZE>(
-                            remote_ep,
-                            dfb_external_obj,
-                            partial_bytes,
-                            {.noc_x = coord.x, .noc_y = coord.y, .addr = l1_read_addr_ex_par},
-                            {.offset_bytes = write_offset});
-                    }
-                    ++num_read;
-                    if constexpr (split_exchange) {
-                        write_offset += partial_bytes;
-                        if (num_read % partial_push_blocks == 0 && num_read < num_blocks_first_stage) {
-                            noc.async_read_barrier();
-                            dfb_external_obj.push_back(static_cast<uint16_t>(partial_push_blocks * num_tiles_scaler));
-                            num_pushed += partial_push_blocks;
-                            write_offset = 0;
-                        }
-                    }
+                } else {
+                    noc.async_read<NocOptions::DEFAULT, NOC_MAX_BURST_SIZE>(
+                        remote_ep,
+                        dfb_external_obj,
+                        partial_bytes,
+                        {.noc_x = coord.x, .noc_y = coord.y, .addr = l1_read_addr_ex_par},
+                        {.offset_bytes = write_offset});
                 }
-                l1_read_addr_ex_par += num_tiles_scaler * single_tile_size_bytes;
-                noc.async_read_barrier();
-                dfb_external_obj.push_back(
-                    static_cast<uint16_t>((num_blocks_first_stage - num_pushed) * num_tiles_scaler));
-
-                // ---------------------------------------------------------------------------
-                // Handle the two-stage reduce
-                // ---------------------------------------------------------------------------
-                if constexpr (use_two_stage_reduce) {
-                    if (is_second_stage_reader) {
-                        if (i == 0) {
-                            reduce_second_stage_sem.wait(num_blocks_second_stage - 1);
-                            reduce_second_stage_sem.set(0);
-                        }
-
-                        dfb_external_obj.reserve_back(
-                            static_cast<uint16_t>((num_blocks_second_stage - 1) * num_tiles_scaler));
-                        write_offset = 0;
-                        for (uint32_t block = 0; block < num_blocks_second_stage - 1; ++block) {
-                            noc.async_read<NocOptions::DEFAULT, NOC_MAX_BURST_SIZE>(
-                                remote_ep,
-                                dfb_external_obj,
-                                num_tiles_scaler * single_tile_size_bytes,
-                                {.noc_x = remote_coords_second_stage[block + 1].x,
-                                 .noc_y = remote_coords_second_stage[block + 1].y,
-                                 .addr = l1_read_addr_ex},
-                                {.offset_bytes = write_offset});
-                            write_offset += num_tiles_scaler * single_tile_size_bytes;
-                        }
-                        l1_read_addr_ex += num_tiles_scaler * single_tile_size_bytes;
+                ++num_read;
+                if constexpr (split_exchange) {
+                    write_offset += partial_bytes;
+                    if (num_read % partial_push_blocks == 0 && num_read < num_blocks_first_stage) {
                         noc.async_read_barrier();
-                        dfb_external_obj.push_back(
-                            static_cast<uint16_t>((num_blocks_second_stage - 1) * num_tiles_scaler));
-                    } else {
-                        // If we're not a second stage reader (i.e. we're not in the top
-                        // row of cores), we don't do any additional combines, so we just
-                        // do a dummy push so that we move in lockstep with the other cores
-                        dfb_external_obj.reserve_back(
-                            static_cast<uint16_t>((num_blocks_second_stage - 1) * num_tiles_scaler));
-                        dfb_external_obj.push_back(
-                            static_cast<uint16_t>((num_blocks_second_stage - 1) * num_tiles_scaler));
+                        dfb_external_obj.push_back(static_cast<uint16_t>(partial_push_blocks * num_tiles_scaler));
+                        num_pushed += partial_push_blocks;
+                        write_offset = 0;
                     }
                 }
             }
+            l1_read_addr_ex_par += num_tiles_scaler * single_tile_size_bytes;
+            noc.async_read_barrier();
+            dfb_external_obj.push_back(static_cast<uint16_t>((num_blocks_first_stage - num_pushed) * num_tiles_scaler));
 
             // ---------------------------------------------------------------------------
-            // Wait for all final combined results to be ready and notify sender
+            // Handle the two-stage reduce
             // ---------------------------------------------------------------------------
             if constexpr (use_two_stage_reduce) {
                 if (is_second_stage_reader) {
-                    dfb_ex_obj.wait_front(static_cast<uint16_t>(num_tiles_to_read * num_tiles_scaler));
-                    reduce_receiver_sem.up(noc, in0_remote_noc_x[0], in0_remote_noc_y[0], 1);
+                    if (i == 0) {
+                        reduce_second_stage_sem.wait(num_blocks_second_stage - 1);
+                        reduce_second_stage_sem.set(0);
+                    }
+
+                    dfb_external_obj.reserve_back(
+                        static_cast<uint16_t>((num_blocks_second_stage - 1) * num_tiles_scaler));
+                    write_offset = 0;
+                    for (uint32_t block = 0; block < num_blocks_second_stage - 1; ++block) {
+                        noc.async_read<NocOptions::DEFAULT, NOC_MAX_BURST_SIZE>(
+                            remote_ep,
+                            dfb_external_obj,
+                            num_tiles_scaler * single_tile_size_bytes,
+                            {.noc_x = remote_coords_second_stage[block + 1].x,
+                             .noc_y = remote_coords_second_stage[block + 1].y,
+                             .addr = l1_read_addr_ex},
+                            {.offset_bytes = write_offset});
+                        write_offset += num_tiles_scaler * single_tile_size_bytes;
+                    }
+                    l1_read_addr_ex += num_tiles_scaler * single_tile_size_bytes;
+                    noc.async_read_barrier();
+                    dfb_external_obj.push_back(static_cast<uint16_t>((num_blocks_second_stage - 1) * num_tiles_scaler));
                 } else {
-                    dfb_reduce_first_stage_obj.wait_front(static_cast<uint16_t>(num_tiles_to_read * num_tiles_scaler));
-                    reduce_second_stage_sem.up(
-                        noc, remote_coords_second_stage[0].x, remote_coords_second_stage[0].y, 1);
+                    // If we're not a second stage reader (i.e. we're not in the top
+                    // row of cores), we don't do any additional combines, so we just
+                    // do a dummy push so that we move in lockstep with the other cores
+                    dfb_external_obj.reserve_back(
+                        static_cast<uint16_t>((num_blocks_second_stage - 1) * num_tiles_scaler));
+                    dfb_external_obj.push_back(static_cast<uint16_t>((num_blocks_second_stage - 1) * num_tiles_scaler));
                 }
-            } else {
+            }
+        }
+
+        // ---------------------------------------------------------------------------
+        // Wait for all final combined results to be ready and notify sender
+        // ---------------------------------------------------------------------------
+        if constexpr (use_two_stage_reduce) {
+            if (is_second_stage_reader) {
                 dfb_ex_obj.wait_front(static_cast<uint16_t>(num_tiles_to_read * num_tiles_scaler));
                 reduce_receiver_sem.up(noc, in0_remote_noc_x[0], in0_remote_noc_y[0], 1);
+            } else {
+                dfb_reduce_first_stage_obj.wait_front(static_cast<uint16_t>(num_tiles_to_read * num_tiles_scaler));
+                reduce_second_stage_sem.up(noc, remote_coords_second_stage[0].x, remote_coords_second_stage[0].y, 1);
             }
+        } else {
+            dfb_ex_obj.wait_front(static_cast<uint16_t>(num_tiles_to_read * num_tiles_scaler));
+            reduce_receiver_sem.up(noc, in0_remote_noc_x[0], in0_remote_noc_y[0], 1);
         }
 #endif
 
@@ -331,8 +320,8 @@ void kernel_main() {
         // balanced.
         dfb_partial_obj.pop_front(static_cast<uint16_t>(block_h * num_tiles_scaler));
 
-        // Pop the same count that was waited for, in the same branch, to leave the buffer balanced.
 #ifdef IS_ALLGATHER_WORKER
+        // Pop the same count that was waited for, in the same branch, to leave the buffer balanced.
         if constexpr (use_two_stage_reduce) {
             if (is_second_stage_reader) {
                 dfb_ex_obj.pop_front(static_cast<uint16_t>(num_tiles_to_read * num_tiles_scaler));

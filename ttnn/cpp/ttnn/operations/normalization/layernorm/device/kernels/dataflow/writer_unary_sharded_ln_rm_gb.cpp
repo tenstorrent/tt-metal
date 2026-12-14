@@ -103,15 +103,12 @@ void kernel_main() {
         generate_col_mask(dfb_col_mask_obj, block_w, get_arg(args::logical_K), width_shard_tile_start_id);
 #endif
 
-        // Not `if constexpr`: only the all-to-all build is given scalar_c.
 #ifdef IS_ALLGATHER_WORKER
-        {
-            const uint32_t scalar_c_bits = get_arg(args::scalar_c);
-            const float scalar_c_f = __builtin_bit_cast(float, scalar_c_bits);
-            dataflow_kernel_lib::
-                prepare_reduce_scaler<dfb::scaler_global, ckernel::PoolType::AVG, ckernel::ReduceDim::REDUCE_ROW>(
-                    dfb_scaler_global_obj, scalar_c_f);
-        }
+        const uint32_t scalar_c_bits = get_arg(args::scalar_c);
+        const float scalar_c_f = __builtin_bit_cast(float, scalar_c_bits);
+        dataflow_kernel_lib::
+            prepare_reduce_scaler<dfb::scaler_global, ckernel::PoolType::AVG, ckernel::ReduceDim::REDUCE_ROW>(
+                dfb_scaler_global_obj, scalar_c_f);
 #endif
     }
 #endif
