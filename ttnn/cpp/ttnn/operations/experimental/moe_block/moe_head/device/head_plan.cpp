@@ -171,7 +171,6 @@ std::string cores_check(
         region_of(router_offsets, "bias"),
         router_bytes,
         arena,
-        0,
         num_planner_only_cores);
     const uint32_t planner_instances = placement.planner_instances;
     if (!placement.ok) {
@@ -181,26 +180,6 @@ std::string cores_check(
                                      : to_text(regions_per_core) + " region(s) of " + kilobytes(placement.step) +
                                            " KB past " + kilobytes(placement.router_region_start) + " KB";
         return "routing planner: " + what + " > the arena's " + kilobytes(arena) + " KB";
-    }
-    if (shape.row_blocks >
-        1) {  // (an earlier block's: the planner_instances instances planning no token, past the router's bytes)
-        const auto idle_placement = place_planner(
-            num_chips,
-            kPlannerIdleTokens,
-            top_k,
-            experts_per_chip,
-            accumulators,
-            num_router_cores,
-            region_of(router_offsets, "arr"),
-            router_bytes,
-            arena,
-            planner_instances,
-            num_planner_only_cores);
-        if (!idle_placement.ok) {
-            return "routing planner: an earlier row block's " + to_text(planner_instances) +
-                   " instances past the router's " + kilobytes(router_bytes) + " KB > the arena's " + kilobytes(arena) +
-                   " KB";
-        }
     }
     const auto paths = routing_paths(shape.sp_rows, tp_size, ring, links, shape.first_hops);
     if (std::holds_alternative<std::string>(paths)) {

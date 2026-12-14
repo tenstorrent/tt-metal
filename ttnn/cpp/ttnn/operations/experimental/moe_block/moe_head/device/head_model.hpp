@@ -122,9 +122,6 @@ public:
     int64_t routing_header_padded_bytes = 0, expert_count_block_bytes = 0, instance_block_bytes = 0,
             routing_slot_capacity_bytes = 0, max_payload_bytes = 0;
     std::vector<int64_t> planner_bases;  // the planner instances' regions, arena offsets
-    // row blocks: an earlier block's planner (no token): its instances' regions past the router's bytes, its caps
-    std::vector<int64_t> idle_planner_bases;
-    uint32_t idle_rows_capacity = 0, idle_entries_capacity = 0;
     int64_t port_routing_offset = 0;
     int64_t x_gather_cb_offset = 0,
             x_gather_cb_bytes = 0;  // the x-gather packet staging on the port cores (kXGatherCb), arena offset / bytes

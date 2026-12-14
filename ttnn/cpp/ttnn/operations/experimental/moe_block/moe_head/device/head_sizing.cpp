@@ -1821,18 +1821,13 @@ PlannerPlace place_planner(
     int64_t overlay,
     int64_t router_bytes,
     int64_t arena,
-    uint32_t fixed_instances,
     uint32_t num_planner_only_cores) {
     PlannerPlace place;
     place.num_router_cores = num_router_cores;
     place.num_planner_only_cores = num_planner_only_cores;
     const int64_t rows_capacity = routing_worst_rows(num_chips, tokens_per_chip, top_k, experts_per_chip);
-    uint32_t instances = fixed_instances ? fixed_instances
-                                         : std::min(
-                                               {num_router_cores + num_planner_only_cores,
-                                                experts_per_chip,
-                                                accumulators,
-                                                kPlannerCores});  // (one instance a core: planner_slot)
+    uint32_t instances =
+        std::min({num_router_cores + num_planner_only_cores, experts_per_chip, accumulators, kPlannerCores});
     for (; instances > 0; --instances) {
         place.sizes = routing_exchange_sizes(
             num_chips, tokens_per_chip, top_k, experts_per_chip, accumulators, rows_capacity, instances);
@@ -1848,9 +1843,6 @@ PlannerPlace place_planner(
             place.ok = true;
             place.planner_instances = instances;
             return place;
-        }
-        if (fixed_instances) {
-            break;
         }
     }
     place.planner_instances = instances;

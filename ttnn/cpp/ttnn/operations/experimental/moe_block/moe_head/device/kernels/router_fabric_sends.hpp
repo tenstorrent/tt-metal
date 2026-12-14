@@ -293,11 +293,21 @@ struct RoutingExchangeSend {
         calls[0] = calls[0] + 1;
         for (uint32_t destination = 0; destination < args.num_destinations; ++destination) {
             const uint32_t packet_address = args.packets_address + destination * args.slot_bytes;
-            // (the per-expert totals: the planners' - the destination's owner instance wrote them into the header)
-            reinterpret_cast<uint32_t*>(packet_address)[14] = parity;   // (the call's parity and the source: a hang
-            reinterpret_cast<uint32_t*>(packet_address)[15] = my_chip;  // dump reads them)
-            const uint32_t bytes =
-                routing_exchange_bytes(packet_address, exchange::planner_instances, exchange::header_bytes);
+            // A barrier still needs the same ordered fabric delivery and arrival increment.
+            // Clear the control line so a reused slot cannot expose the preceding payload.
+            constexpr uint32_t control_bytes = moe_head_alignment::kAlignBytes;
+            constexpr uint32_t control_words = control_bytes / sizeof(uint32_t);
+            auto* control = reinterpret_cast<uint32_t*>(packet_address);
+            uint32_t bytes = control_bytes;
+            if (routing_exchange::barrier_only()) {
+                for (uint32_t i = 0; i < control_words - 2; ++i) {
+                    control[i] = 0;
+                }
+            } else {
+                bytes = routing_exchange_bytes(packet_address, exchange::planner_instances, exchange::header_bytes);
+            }
+            control[control_words - 2] = parity;  // The final two words identify the packet in a hang dump.
+            control[control_words - 1] = my_chip;
             if (destination < args.num_remote) {
                 routing_exchange_hop(
                     connection,

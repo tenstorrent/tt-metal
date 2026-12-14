@@ -302,8 +302,8 @@ struct SharedExpertSizing {
 // ---- the router cores ----
 // (offsets, bytes) of the router cores' arena regions.
 // arrivals_first (row blocks): the peers' logits arrivals before the bias, so the last block's routing planner overlays
-// them too (they are dead once every router core's rows are written; an earlier block's planner never overlays them - a
-// peer one block ahead writes its next logits there).
+// them once all router rows are written. Earlier blocks leave the region intact because a peer
+// one block ahead can already be writing the next logits there.
 // full_expert_tiles: the bias's expert tiles (0: expert_tiles; else a "part" region too).
 std::pair<Regions, int64_t> router_layout(
     uint32_t tp_size,
@@ -337,8 +337,7 @@ RoutingSizes routing_exchange_sizes(
 // The routing planner's instances on the router cores (num_router_cores of them, one each - its BRISC, NOC1): the
 // most instances (<= num_router_cores + num_planner_only_cores, experts_per_chip, accumulators, kPlannerCores) whose
 // regions (one a core, step bytes) fit - over the router's dead buffers [0, overlay) when they fit there, else past the
-// router's bytes (router_bytes) - in the arena. fixed_instances: that many (an earlier row block's planner: the last's
-// instances over the router's local buffers [0, arr) - never the peers' logits arrivals).
+// router's bytes (router_bytes) - in the arena.
 // num_planner_only_cores (row blocks): planner-only cores - their whole arena the planner's. The instances fill the
 // planner-only cores first (instance < num_planner_only_cores: that core), then the router cores (instance -
 // num_planner_only_cores); without planner-only cores instance i is router core i's.
@@ -381,7 +380,6 @@ PlannerPlace place_planner(
     int64_t overlay,
     int64_t router_bytes,
     int64_t arena,
-    uint32_t fixed_instances = 0,
     uint32_t num_planner_only_cores = 0);
 // The routing planner's instances at most, one a core (place_planner, planner_slot), and so the planner-only cores a
 // head takes at most (row blocks: planner_only_cores) - under routing_exchange_sizes' 16 instances. (source not
@@ -410,18 +408,13 @@ inline std::vector<std::pair<uint32_t, uint32_t>> head_free_cells(
     }
     return cells;
 }
-// row blocks: how many planner-only cores a head with num_router_cores router cores takes, of `free` free cells - up to
-// every instance's (kPlannerCores at most, one a core): with them all past the router cores, the router kernels carry
-// no planner (one program running every block holds both planners - an earlier block's and the last's - and the router
-// cores' would not fit the kernel config buffer)
+// Dedicate spare cores to the full routing plan for multi-block heads.
 inline uint32_t planner_only_cores(uint32_t row_blocks, size_t free) {
     if (row_blocks <= 1) {
         return 0;
     }
     return static_cast<uint32_t>(std::min<size_t>(free, kPlannerCores));
 }
-// an earlier row block's planner plans no token: sized for one row tile
-inline constexpr uint32_t kPlannerIdleTokens = 32;
 // ---- routing_paths ----
 struct RoutingPaths {
     uint32_t max_x_packets;  // the most packets an X sender sends

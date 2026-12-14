@@ -635,39 +635,12 @@ std::shared_ptr<const HeadModel> make_head_model(
             bias,
             model.router_bytes,
             model.arena_bytes,
-            0,
             num_planner_only);
         TT_FATAL(placement.ok, "moe_head: routing planner: no room ({})", placement.sizes.reason);
         model.planner_instances = placement.planner_instances;
         model.entries_capacity = u32(placement.sizes.entries_capacity);
         for (uint32_t instance = 0; instance < model.planner_instances; ++instance) {
             model.planner_bases.push_back(placement.planner_base(instance));
-        }
-        if (model.row_blocks >
-            1) {  // (an earlier row block's planner: the same instances, no token, past the router's bytes)
-            const int64_t arrivals_offset = region_bytes(model.router_offsets, "arr");
-            const auto idle_placement = place_planner(
-                model.num_chips,
-                kPlannerIdleTokens,
-                model.top_k,
-                model.experts_per_chip,
-                model.accumulators,
-                router_core_count,
-                arrivals_offset,
-                model.router_bytes,
-                model.arena_bytes,
-                model.planner_instances,
-                num_planner_only);
-            TT_FATAL(
-                idle_placement.ok,
-                "moe_head: an earlier row block's routing planner: no room ({})",
-                idle_placement.sizes.reason);
-            model.idle_rows_capacity =
-                u32(routing_worst_rows(model.num_chips, kPlannerIdleTokens, model.top_k, model.experts_per_chip));
-            model.idle_entries_capacity = u32(idle_placement.sizes.entries_capacity);
-            for (uint32_t instance = 0; instance < model.planner_instances; ++instance) {
-                model.idle_planner_bases.push_back(idle_placement.planner_base(instance));
-            }
         }
     }
     model.routing_header_padded_bytes = routing_header_bytes(model.experts_per_chip, model.planner_instances);

@@ -83,10 +83,11 @@ maps the owner rows back to the residual in the same layout (`moe_tail(row_block
 What moves from one block to the next - x / y (`row_block_x_stride_bytes` / `row_block_y_stride_bytes` bytes a
 bank), the dispatch rows (`row_block_dispatch_row_stride`), the padded span's first row (`row_block_padded_row_stride`,
 block b's first SP row = b S C), the router's owner page and route words (`row_block_router_page_stride` /
-`row_block_route_words_stride`) - each kernel adds `block x delta` itself. An earlier block's routing planner plans no
-token (`routing_planner_idle`: the exchange still runs empty); the last block's plans every block's tokens and overlays
-the router's dead buffers up to the bias (`router_layout(arr_first)`); the planner picks the earlier blocks' layout or
-the last's (`routing_planner_per_block`). A padded chunk's planner counts every block's real tokens
+`row_block_route_words_stride`) - each kernel adds `block x delta` itself.
+Each intermediate block sends a 64-byte synchronization packet per destination. The same parity counters and
+arrival barrier protect the next block. Only the final block builds the routing plan. It reads all blocks' routing rows
+and reuses the router's dead buffers up to the bias (`router_layout(arr_first)`) when the planner fits.
+For a padded chunk the planner counts only real tokens from each block
 (`padded_real_owned`: a prefix of the owned order `b S + t`). Heads with blocks also take planner-only cores
 (`dataflow/routing_planner_core.cpp`, up to `kPlannerCores`) so the planner does not share a router core's L1 with the
 router's buffers. The host builds block 0's program; a cache miss also builds block 1's and the last block's and checks

@@ -14,6 +14,7 @@ namespace ttnn::operations::experimental::moe_block::moe_head {
 void ChipProgram::routing_args(KernelDescriptor& kernel_descriptor) const {
     namespace names = moe_head_named_args;
     for (const auto& [name, value] : std::vector<std::pair<const char*, int64_t>>{
+             {names::kRoutingPlannerIdle, !buffers.merged && buffers.block + 1 < buffers.row_blocks},
              {names::kRoutingExchangeRouterCores, int64_t(model.planner_cores.size())},
              {names::kRoutingExchangeRouterRowTiles, model.router_row_tiles},
              {names::kRoutingExchangeNumChips, model.num_chips},
@@ -34,21 +35,10 @@ void ChipProgram::routing_args(KernelDescriptor& kernel_descriptor) const {
 void ChipProgram::planner_args_named(
     KernelDescriptor& kernel_descriptor, uint32_t accessor_compile_time_args_offset) const {
     namespace names = moe_head_named_args;
-    // (row blocks in one program: both planners, the block picks - routing_planner.hpp; the idle_* values below the
-    // last's, 0 elsewhere)
-    const bool dual = buffers.merged && buffers.row_blocks > 1;
-    const bool idle = !dual && idle_planner();
     named_arg(kernel_descriptor, names::kRoutingPlannerNone, 0);  // (router_planner_none sets it)
-    // (row blocks: an earlier block's planner plans no token - the exchange still runs, the chips' barrier between
-    // blocks; the last plans every block's)
-    named_arg(kernel_descriptor, names::kRoutingPlannerIdle, idle);
-    named_arg(kernel_descriptor, names::kRoutingPlannerPerBlock, dual);
-    named_arg(kernel_descriptor, names::kRoutingPlannerIdleTokens, dual ? kPlannerIdleTokens : 0);
-    named_arg(kernel_descriptor, names::kRoutingPlannerIdleRowsCapacity, dual ? model.idle_rows_capacity : 0);
-    named_arg(kernel_descriptor, names::kRoutingPlannerIdleEntriesCapacity, dual ? model.idle_entries_capacity : 0);
     routing_args(kernel_descriptor);
     for (const auto& [name, value] : std::vector<std::pair<const char*, int64_t>>{
-             {names::kRoutingPlannerTokens, idle ? kPlannerIdleTokens : model.tokens_per_chip_all_blocks},
+             {names::kRoutingPlannerTokens, model.tokens_per_chip_all_blocks},
              {names::kTopK, model.top_k},
              {names::kSpRows, model.mesh_rows},
              {names::kTpColumns, model.mesh_columns},
@@ -56,8 +46,8 @@ void ChipProgram::planner_args_named(
              {names::kRoutingPlannerLinks, model.routing_links},
              {names::kRoutingPlannerTokensPerPage, 32},
              {names::kRoutingPlannerSlotBytes, model.routing_slot_capacity_bytes},
-             {names::kRoutingPlannerRowsCapacity, idle ? model.idle_rows_capacity : model.rows_capacity},
-             {names::kRoutingPlannerEntriesCapacity, idle ? model.idle_entries_capacity : model.entries_capacity},
+             {names::kRoutingPlannerRowsCapacity, model.rows_capacity},
+             {names::kRoutingPlannerEntriesCapacity, model.entries_capacity},
              {names::kRoutingPlannerAccessorsOffset, accessor_compile_time_args_offset}}) {
         named_arg(kernel_descriptor, name, value);
     }
@@ -137,7 +127,7 @@ std::function<Args(uint32_t)> ChipProgram::planner_args() const {
         planner_core_coordinates.push_back(u32(planner_core.y));
     }
     Args instance_args;
-    for (int64_t planner_base : planner_bases()) {
+    for (int64_t planner_base : model.planner_bases) {
         instance_args.push_back(arena_base + u32(planner_base));
     }
     for (uint32_t instance = 0; instance < model.planner_instances; ++instance) {
@@ -145,11 +135,6 @@ std::function<Args(uint32_t)> ChipProgram::planner_args() const {
     }
     for (uint32_t instance = 0; instance < model.planner_instances; ++instance) {
         instance_args.push_back(on_risc0(instance) ? routing_words.at("go") : routing_words.at("go2"));
-    }
-    if (dual_planner()) {  // (an earlier row block's instances: routing_planner.hpp reads them after the go words)
-        for (int64_t planner_base : model.idle_planner_bases) {
-            instance_args.push_back(arena_base + u32(planner_base));
-        }
     }
     Args destination_args;
     for (uint32_t chip = 0; chip < model.num_chips; ++chip) {
@@ -211,7 +196,7 @@ Args ChipProgram::routing_output_writer_args(uint32_t router_core_index) const {
         add(args, planner_core_coordinates);
         return args;
     }
-    Args args = {routing_words.at("rows"), routing_words.at("rows2"), arena_base + u32(planner_bases()[instance])};
+    Args args = {routing_words.at("rows"), routing_words.at("rows2"), arena_base + u32(model.planner_bases[instance])};
     add(args, planner_core_coordinates);
     add(args, planner_args()(u32(instance)));
     return args;
@@ -225,7 +210,7 @@ Args ChipProgram::planner_risc_args(uint32_t core_index, uint32_t risc) const {
             risc == 1 && model.instance_at(core_index, 0) >= 0 && core_index < model.router_cores.size();
         return {rows, 0u, u32(helper)};
     }
-    Args args = {rows, arena_base + u32(planner_bases()[instance])};
+    Args args = {rows, arena_base + u32(model.planner_bases[instance])};
     add(args, planner_args()(u32(instance)));
     return args;
 }

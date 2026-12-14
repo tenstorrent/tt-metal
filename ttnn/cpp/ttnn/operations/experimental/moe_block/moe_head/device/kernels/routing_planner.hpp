@@ -6,9 +6,8 @@
 // and routing_exchange_* (head_named_args.hpp; head_router_program.cpp planner_args_named / routing_args). The host's
 // kernels that run a planner instance - router_input_feeder, router_output_writer, routing_planner_core - include it:
 // the padded chunk's args and metadata read (padded_chunk), then the planner - routing_planner::read_planner_args once
-// in kernel_main, routing_planner::plan per row block. Row blocks in one program (routing_planner_per_block,
-// row_block.hpp): one planner, its tokens' layout and instance bases picked by the block (an earlier block's plans no
-// token: routing_planner_idle_*). routing_planner_none: no instance on this kernel's cores - the same names, no
+// in kernel_main, routing_planner::plan per row block. Earlier blocks only synchronize the chips.
+// Only the final block uses the planner region. routing_planner_none disables the
 // planner code (a PlannerArgs with nothing in it, a plan that does nothing). The routing kernels' DRAM tensors are
 // routing_accessors.hpp's.
 #pragma once
@@ -95,16 +94,9 @@ constexpr uint32_t expert_count_block_bytes =
 constexpr uint32_t instance_block_bytes = get_named_compile_time_arg_val(names::kRoutingExchangeInstanceBlockBytes);
 // (a DRAM slot: a packet's capacity)
 constexpr uint32_t slot_bytes = get_named_compile_time_arg_val(names::kRoutingPlannerSlotBytes);
-// (the last block's / this program's tokens and capacities; row blocks in one program: an earlier block's own
-// routing_planner_idle_*, picked at run time)
 constexpr uint32_t planner_tokens = get_named_compile_time_arg_val(names::kRoutingPlannerTokens);
 constexpr uint32_t planner_rows_capacity = get_named_compile_time_arg_val(names::kRoutingPlannerRowsCapacity);
 constexpr uint32_t planner_entries_capacity = get_named_compile_time_arg_val(names::kRoutingPlannerEntriesCapacity);
-constexpr bool per_block = get_named_compile_time_arg_val(names::kRoutingPlannerPerBlock) != 0;
-constexpr bool idle_program = get_named_compile_time_arg_val(names::kRoutingPlannerIdle) != 0;
-constexpr uint32_t idle_tokens = get_named_compile_time_arg_val(names::kRoutingPlannerIdleTokens);
-constexpr uint32_t idle_rows_capacity = get_named_compile_time_arg_val(names::kRoutingPlannerIdleRowsCapacity);
-constexpr uint32_t idle_entries_capacity = get_named_compile_time_arg_val(names::kRoutingPlannerIdleEntriesCapacity);
 // (no instance on this kernel's cores: no planner code)
 constexpr bool none = get_named_compile_time_arg_val(names::kRoutingPlannerNone) != 0;
 // (the padded chunk's args and metadata: the router / planner kernels' padded_chunk)
@@ -117,9 +109,7 @@ constexpr uint32_t align_64(uint32_t value) { return align(value, moe_head_align
 // (destinations an instance owns the header totals of: destination % instances == instance)
 constexpr uint32_t owned_destinations_max = (num_chips + instances - 1) / instances;
 // The tokens' layout of an instance's region (offsets from its base): tokens (planner_tokens),
-// rows_capacity / entries_capacity (an instance's entries, worst case). Row blocks in one program
-// (per_block): an earlier block's planner (idle_*: no token, a small region) or the
-// last block's - the block picks at run time; else compile-time.
+// rows_capacity / entries_capacity (an instance's entries, worst case).
 struct PlannerLayout {
     uint32_t tokens, rows_capacity, entries_capacity;
     uint32_t instance_rows;    // an instance's rows: its entries' worst case + an expert's padding, within the capacity
@@ -182,6 +172,7 @@ struct PlannerLayout {
         count_slices_offset(expert_counts_offset + num_chips * expert_count_block_bytes),
         header_totals_offset(count_slices_offset + owned_destinations_max * instances * expert_count_block_bytes) {}
 };
+constexpr PlannerLayout layout(planner_tokens, planner_rows_capacity, planner_entries_capacity);
 // local-memory counters: per global expert, later per (my expert, token) if they fit
 constexpr uint32_t local_counter_words = moe_head_routing_words::kLocalCounterWords;
 static_assert(global_experts <= local_counter_words, "local counters: global experts up to 1024");
@@ -189,7 +180,6 @@ static_assert(
     planner_tokens <= moe_head_routing_words::kMaxTokens &&
         experts_per_chip <= moe_head_routing_words::kMaxExpertsPerChip,
     "an entry: token (11 bits) | expert (6 bits) | weight (15 bits)");
-static_assert(!per_block || idle_tokens <= planner_tokens, "an earlier block's planner: fewer tokens than the last's");
 static_assert(
     accumulators <= moe_block_plan_words::kAccMax && num_chips <= moe_block_plan_words::kMaxChips,
     "the plan's want[accumulators][num_chips]");
@@ -208,9 +198,9 @@ constexpr uint32_t link_port_words = 8;  // (the port of each (direction, link):
 //   [0] the routing rows' address, [1] the exchange slots', [2] / [3] the arrival counters (even / odd call),
 //   [4] the call counter word, [5] counts', [6] regions', [7] token index', [8] table's, [9] the plan's address,
 //   [10] link_port_words ports, then first_hop_words first-hop words, my instance, (x, y) of every instance's core,
-//   every instance's region base, exchange semaphore, go semaphore, (per_block) every earlier-block
-//   instance's region base, per destination chip (x, y, packet buffer), per served port (x, y, semaphore), the ports'
-//   ready semaphore (the sender's, skipped), my go, parts, exchange semaphores, the planner helper flag.
+//   every instance's region base, exchange semaphore, go semaphore, per destination chip (x, y, packet buffer), per
+//   served port (x, y, semaphore), the ports' ready semaphore (the sender's, skipped), my go, parts, exchange
+//   semaphores, the planner helper flag.
 struct InstanceArgs {
     static constexpr uint32_t link_ports_at = 10;
     static constexpr uint32_t first_hops_at = link_ports_at + link_port_words;
@@ -219,10 +209,7 @@ struct InstanceArgs {
     static constexpr uint32_t instance_bases_at = instance_cores_at + 2 * instances;
     static constexpr uint32_t instance_exchange_semaphores_at = instance_bases_at + instances;
     static constexpr uint32_t instance_go_semaphores_at = instance_exchange_semaphores_at + instances;
-    // (per_block only: the earlier blocks' instance bases)
-    static constexpr uint32_t idle_instance_bases_at = instance_go_semaphores_at + instances;
-    static constexpr uint32_t destinations_at =
-        per_block ? idle_instance_bases_at + instances : instance_go_semaphores_at + instances;
+    static constexpr uint32_t destinations_at = instance_go_semaphores_at + instances;
     static constexpr uint32_t ports_at = destinations_at + 3 * num_chips;
 
     const volatile tt_l1_ptr uint32_t* words = nullptr;
@@ -254,7 +241,6 @@ struct InstanceArgs {
         return words[instance_exchange_semaphores_at + other];
     }
     uint32_t instance_go_semaphore(uint32_t other) const { return words[instance_go_semaphores_at + other]; }
-    uint32_t idle_instance_base(uint32_t other) const { return words[idle_instance_bases_at + other]; }  // per_block
     // per destination chip: its port core (x, y) and its packet buffer's address there
     uint32_t destination_x(uint32_t chip) const { return words[destinations_at + 3 * chip]; }
     uint32_t destination_y(uint32_t chip) const { return words[destinations_at + 3 * chip + 1]; }
@@ -310,7 +296,6 @@ struct Step6Block {  // (the BRISC -> NCRISC hand-off, in the instance's staging
     uint32_t region_base, first_expert, first_row, range_first, range_end;
     uint32_t injections[8];
     uint32_t expert_regions[experts_per_chip];
-    PlannerLayout layout;
     InstanceArgs args;
 };
 static_assert(
@@ -321,7 +306,6 @@ static_assert(
 inline void step6_range(
     const InstanceArgs& args,
     uint32_t region_base,
-    const PlannerLayout& layout,
     uint32_t first_expert,
     uint32_t first_row,
     const uint32_t* expert_regions,
@@ -334,10 +318,16 @@ inline void step6_range(
     }
     uint32_t* token_index = reinterpret_cast<uint32_t*>(region_base + layout.token_index_offset);
     uint32_t* table_rows = reinterpret_cast<uint32_t*>(region_base + layout.table_offset);
-    uint32_t home_port[num_chips][links];  // (the port toward home `source`, per link)
+    // Rotate each source's link table once. If all lanes repeat after a full
+    // set of accumulators, remote traffic needs only the token's link index.
+    uint32_t home_port[num_chips][links];
     for (uint32_t source = 0; source < num_chips; ++source) {
-        for (uint32_t link = 0; link < links; ++link) {
-            home_port[source][link] = source == args.my_chip ? 0 : args.link_port(args.first_hop(source) * 2 + link);
+        if (source == args.my_chip) {
+            continue;
+        }
+        for (uint32_t lane = 0; lane < links; ++lane) {
+            const uint32_t link = (lane + args.my_chip + source) % links;
+            home_port[source][lane] = args.link_port(args.first_hop(source) * 2 + link);
         }
     }
     const uint32_t range_experts = range_end - range_first;
@@ -403,12 +393,12 @@ inline void step6_range(
             if (row >= layout.instance_rows || first_row + row >= layout.rows_capacity) {
                 return;  // (past the worst case only: never)
             }
-            const uint32_t accumulator = token % accumulators;
             uint32_t destination;
             if (source == args.my_chip) {
-                destination = args.chip_ports + accumulator;
+                destination = args.chip_ports + token % accumulators;
             } else {
-                destination = home_port[source][(accumulator + args.my_chip + source) % links];
+                const uint32_t lane = accumulators % links == 0 ? token : token % accumulators;
+                destination = home_port[source][lane % links];
                 ++injections_by_port[destination];
             }
             token_index[row] = source * layout.tokens + token;
@@ -500,10 +490,13 @@ inline void stage_back(const Outgoing& job, uint16_t* cursors) {
     stage_entries<true>(job.rows, job.begin, job.end, reinterpret_cast<uint32_t*>(job.staging), cursors);
 }
 
-// The NCRISC helps twice per block, including idle blocks. Clear the
+// The NCRISC helps twice in the final block. Clear the
 // mailbox after staging, then wait for the placement task in the same word.
 inline void planner_helper(uint32_t word_address) {
     if constexpr (!none) {
+        if (routing_exchange::barrier_only()) {
+            return;
+        }
         volatile tt_l1_ptr uint32_t* word = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(word_address);
         while (*word == 0) {
             invalidate_l1_cache();
@@ -525,7 +518,6 @@ inline void planner_helper(uint32_t word_address) {
         invalidate_l1_cache();
         uint32_t injections[8] = {0, 0, 0, 0, 0, 0, 0, 0};
         const InstanceArgs args = block->args;
-        const PlannerLayout layout = block->layout;
         uint32_t expert_regions[experts_per_chip];
         for (uint32_t expert = 0; expert < experts_per_chip; ++expert) {
             expert_regions[expert] = block->expert_regions[expert];
@@ -533,7 +525,6 @@ inline void planner_helper(uint32_t word_address) {
         step6_range(
             args,
             block->region_base,
-            layout,
             block->first_expert,
             block->first_row,
             expert_regions,
@@ -551,38 +542,46 @@ inline void planner_helper(uint32_t word_address) {
 }
 
 FORCE_INLINE void plan_instance(const InstanceArgs& args, uint32_t region_base) {
-    // (per_block, row blocks in one program: an earlier row block's planner has no token - picked at run time; else
-    // the program's own: an earlier row block's own program is idle at compile time)
-    const bool idle = per_block ? !row_block::is_last() : idle_program;
-    const PlannerLayout layout = per_block && idle
-                                     ? PlannerLayout(idle_tokens, idle_rows_capacity, idle_entries_capacity)
-                                     : PlannerLayout(planner_tokens, planner_rows_capacity, planner_entries_capacity);
-    // (row blocks in one program: an earlier block's planner instances have their own bases - the args past the go
-    // semaphores; the last block's (every block's tokens) are the instance bases. An earlier block's instance works in
-    // its own region too: the host passes the last block's base as region_base, and that region may overlap the
-    // router's expert-id tiles, which every later block reads)
-    auto instance_region = [&](uint32_t other) __attribute__((always_inline)) {
-        if constexpr (per_block) {
-            return idle ? args.idle_instance_base(other) : args.instance_base(other);
-        } else {
-            return args.instance_base(other);
+    const uint32_t instance = args.instance;
+    volatile tt_l1_ptr uint32_t* calls = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(args.calls_word_address);
+    const uint32_t parity = calls[0] & 1;
+    calls[0] = calls[0] + 1;
+    auto notify_ports = [&]() {
+        for (uint32_t port = 0; port < args.served_ports; ++port) {
+            noc_semaphore_inc(get_noc_addr(args.port_x(port), args.port_y(port), args.port_semaphore(port)), 1);
         }
     };
-    if constexpr (per_block) {
-        if (idle) {
-            region_base = args.idle_instance_base(args.instance);
+    // Each call, including a barrier, consumes one parity slot on every chip.
+    auto wait_for_arrivals = [&]() {
+        DeviceZoneScopedN("SE-RPWAIT");
+        if (instance == 0) {
+            const uint32_t arrival_counter = args.arrival_counter(parity);
+            noc_semaphore_wait_min(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(arrival_counter), num_chips);
+            noc_semaphore_inc(get_noc_addr(arrival_counter), 0u - num_chips);
+            for (uint32_t other = 1; other < instances; ++other) {
+                noc_semaphore_inc(
+                    get_noc_addr(args.instance_x(other), args.instance_y(other), args.instance_go_semaphore(other)), 1);
+            }
+        } else {
+            noc_semaphore_wait(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(args.go_semaphore), 1);
+            *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(args.go_semaphore) = 0;
         }
+    };
+    // The router still owns its scratch until the final block. Earlier blocks
+    // use only the port counters and never touch the planner region.
+    if (routing_exchange::barrier_only()) {
+        notify_ports();
+        wait_for_arrivals();
+        noc_async_atomic_barrier();
+        return;
     }
-    const uint32_t instance = args.instance;
     // (the RISC's L1 data cache - off by default: every L1 load is then ~10+ cycles; write-through, so only NoC
     // arrivals need the invalidations this kernel already does; off again before returning, for the firmware)
     set_l1_data_cache<true>();
 
-    // Only the final block plans tokens. Earlier blocks still run the empty exchange as a barrier.
     // Fetch the pages covering this instance's contiguous range first, including any shared edge pages.
-    const uint32_t planned_tokens = idle ? 0 : layout.tokens;
-    const uint32_t first_token = instance * planned_tokens / instances;
-    const uint32_t end_token = (instance + 1) * planned_tokens / instances;
+    const uint32_t first_token = instance * planner_tokens / instances;
+    const uint32_t end_token = (instance + 1) * planner_tokens / instances;
     const uint32_t first_page = first_token / tokens_per_page;
     const uint32_t end_page = (end_token + tokens_per_page - 1) / tokens_per_page;
     auto prefetch_pages = [&](uint32_t start, uint32_t end) {
@@ -594,22 +593,15 @@ FORCE_INLINE void plan_instance(const InstanceArgs& args, uint32_t region_base) 
                 page_bytes);
         }
     };
-    if (!idle) {
-        prefetch_pages(first_page, end_page);
-    }
+    prefetch_pages(first_page, end_page);
     // (padded_chunk: a padded chunk's actual_start / actual_end, into want_offset: local scratch of step 4 - nothing
     // writes it before)
     [[maybe_unused]] uint32_t metadata_l1 = 0;
     static_assert(align_64(128 * owned_accumulators_max) >= 128, "the scalars' slots: 64 B aligned in want, 128 B");
     if constexpr (padded_chunk) {
-        if (!idle) {
-            metadata_l1 = padded_metadata_slot(region_base + layout.want_offset);
-            padded_metadata_read(args.padding.forward, metadata_l1);
-        }
+        metadata_l1 = padded_metadata_slot(region_base + layout.want_offset);
+        padded_metadata_read(args.padding.forward, metadata_l1);
     }
-    volatile tt_l1_ptr uint32_t* calls = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(args.calls_word_address);
-    const uint32_t parity = calls[0] & 1;
-    calls[0] = calls[0] + 1;
     alignas(4) uint16_t local_counters[local_counter_words];  // (local memory: entries per global expert, then cursors;
                                                               // later per (my expert, token))
     for (uint32_t i = 0; i < global_experts; ++i) {
@@ -621,16 +613,14 @@ FORCE_INLINE void plan_instance(const InstanceArgs& args, uint32_t region_base) 
     PaddedRows padded_rows{};
     bool all_real = true;
     if constexpr (padded_chunk) {
-        if (!idle) {
-            padded_rows = padded_rows_of(metadata_l1, padding.forward);
-            // A packed forward can have no padding on this chip. Check each owned range once so
-            // counting, staging and home routing can skip the per-token row mapping in that case.
-            uint32_t first = padding.first_block_first_row;
-            for (uint32_t t = 0; t < planned_tokens; t += padding.owner_rows, first += padding.block_rows) {
-                if (padded_rows.count(first, padding.owner_rows) != padding.owner_rows) {
-                    all_real = false;
-                    break;
-                }
+        padded_rows = padded_rows_of(metadata_l1, padding.forward);
+        // A packed forward can have no padding on this chip. Check each owned range once so
+        // counting, staging and home routing can skip the per-token row mapping in that case.
+        uint32_t first = padding.first_block_first_row;
+        for (uint32_t t = 0; t < planner_tokens; t += padding.owner_rows, first += padding.block_rows) {
+            if (padded_rows.count(first, padding.owner_rows) != padding.owner_rows) {
+                all_real = false;
+                break;
             }
         }
     }
@@ -643,10 +633,8 @@ FORCE_INLINE void plan_instance(const InstanceArgs& args, uint32_t region_base) 
         all_real};
 
     // Steps 1-3 only touch our range. Overlap the remaining reads with counting and packet staging.
-    if (!idle) {
-        prefetch_pages(end_page, layout.pages);
-        prefetch_pages(0, first_page);
-    }
+    prefetch_pages(end_page, layout.pages);
+    prefetch_pages(0, first_page);
     // (1) Split the input into contiguous token ranges. The receiving planner
     // can finish one range at a time in token order. Step 4 still owns whole
     // accumulators, independently of how the entries travel.
@@ -691,7 +679,7 @@ FORCE_INLINE void plan_instance(const InstanceArgs& args, uint32_t region_base) 
             get_noc_addr(
                 args.instance_x(other),
                 args.instance_y(other),
-                instance_region(other) + layout.instance_totals_offset + instance * num_chips * 4),
+                args.instance_base(other) + layout.instance_totals_offset + instance * num_chips * 4),
             num_chips * 4);
     }
     {  // my per-expert counts of destination d to its owner instance d % instances (slot `instance`): the owner sums
@@ -703,7 +691,7 @@ FORCE_INLINE void plan_instance(const InstanceArgs& args, uint32_t region_base) 
                 get_noc_addr(
                     args.instance_x(owner),
                     args.instance_y(owner),
-                    instance_region(owner) + layout.count_slices_offset +
+                    args.instance_base(owner) + layout.count_slices_offset +
                         ((destination / instances) * instances + instance) * expert_count_block_bytes),
                 expert_count_block_bytes);
         }
@@ -810,9 +798,7 @@ FORCE_INLINE void plan_instance(const InstanceArgs& args, uint32_t region_base) 
             }
         }
         noc_async_write_barrier();
-        for (uint32_t port = 0; port < args.served_ports; ++port) {
-            noc_semaphore_inc(get_noc_addr(args.port_x(port), args.port_y(port), args.port_semaphore(port)), 1);
-        }
+        notify_ports();
     }
     // Home routing can read any token, including pages prefetched outside our range.
     noc_async_read_barrier();
@@ -829,7 +815,7 @@ FORCE_INLINE void plan_instance(const InstanceArgs& args, uint32_t region_base) 
             for (uint32_t source = 0; source < num_chips; ++source) {
                 want[source] = 0;
             }
-            for (uint32_t token = accumulator; token < planned_tokens; token += accumulators) {
+            for (uint32_t token = accumulator; token < planner_tokens; token += accumulators) {
                 if (!rows.real(token)) {
                     continue;
                 }
@@ -863,26 +849,12 @@ FORCE_INLINE void plan_instance(const InstanceArgs& args, uint32_t region_base) 
                 get_noc_addr(
                     args.instance_x(0),
                     args.instance_y(0),
-                    instance_region(0) + layout.plan_offset + (moe_block_plan_words::kPlanNloc + accumulator) * 4),
+                    args.instance_base(0) + layout.plan_offset + (moe_block_plan_words::kPlanNloc + accumulator) * 4),
                 local_entries);
         }
     }
-    // (5) every packet of the call: instance 0 waits, then wakes the others
-    {
-        DeviceZoneScopedN("SE-RPWAIT");
-        if (instance == 0) {
-            const uint32_t arrival_counter = args.arrival_counter(parity);
-            noc_semaphore_wait_min(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(arrival_counter), num_chips);
-            noc_semaphore_inc(get_noc_addr(arrival_counter), 0u - num_chips);
-            for (uint32_t other = 1; other < instances; ++other) {
-                noc_semaphore_inc(
-                    get_noc_addr(args.instance_x(other), args.instance_y(other), args.instance_go_semaphore(other)), 1);
-            }
-        } else {
-            noc_semaphore_wait(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(args.go_semaphore), 1);
-            *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(args.go_semaphore) = 0;
-        }
-    }
+    // (5) Wait for this parity before reading the slots.
+    wait_for_arrivals();
     // (6) the headers (every expert's total -> regions; my experts: a contiguous range balanced by rows), then every
     // packet's entries
     const auto slots = TensorAccessor(slots_accessor_args, args.slots_address, slot_bytes);
@@ -1053,7 +1025,6 @@ FORCE_INLINE void plan_instance(const InstanceArgs& args, uint32_t region_base) 
         for (uint32_t expert = 0; expert < experts_per_chip; ++expert) {
             block->expert_regions[expert] = expert_regions[expert];
         }
-        block->layout = layout;
         block->args = args;
         asm volatile("fence" ::: "memory");
         *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(args.planner_helper_word) = reinterpret_cast<uint32_t>(block);
@@ -1061,7 +1032,6 @@ FORCE_INLINE void plan_instance(const InstanceArgs& args, uint32_t region_base) 
     step6_range(
         args,
         region_base,
-        layout,
         first_expert,
         first_row,
         expert_regions,
@@ -1119,7 +1089,7 @@ FORCE_INLINE void plan_instance(const InstanceArgs& args, uint32_t region_base) 
                 get_noc_addr(
                     args.instance_x(0),
                     args.instance_y(0),
-                    instance_region(0) + layout.partials_offset + instance * 64),
+                    args.instance_base(0) + layout.partials_offset + instance * 64),
                 64);
             noc_async_write_barrier();
             noc_semaphore_inc(get_noc_addr(args.instance_x(0), args.instance_y(0), args.parts_semaphore), 1);

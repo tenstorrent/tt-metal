@@ -100,11 +100,6 @@ inline constexpr const char* kRoutingPlannerSlotBytes = "routing_planner_slot_by
 inline constexpr const char* kRoutingPlannerRowsCapacity = "routing_planner_rows_capacity";
 inline constexpr const char* kRoutingPlannerEntriesCapacity = "routing_planner_entries_capacity";
 inline constexpr const char* kRoutingPlannerIdle = "routing_planner_idle";  // 1: an earlier row block's own program
-// (1: both planners, the block picks)
-inline constexpr const char* kRoutingPlannerPerBlock = "routing_planner_per_block";
-inline constexpr const char* kRoutingPlannerIdleTokens = "routing_planner_idle_tokens";
-inline constexpr const char* kRoutingPlannerIdleRowsCapacity = "routing_planner_idle_rows_capacity";
-inline constexpr const char* kRoutingPlannerIdleEntriesCapacity = "routing_planner_idle_entries_capacity";
 inline constexpr const char* kRoutingPlannerNone = "routing_planner_none";  // 1: no instance on this kernel's cores
 
 // ---- the router cores (router_common.hpp, router_input_feeder, router_compute, router_output_writer) ----

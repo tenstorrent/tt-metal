@@ -256,14 +256,6 @@ private:
             moe_head_named_args::kRoutingPlannerNone,
             buffers.merged && buffers.row_blocks > 1 && model.planner_instances <= model.num_planner_only_cores);
     }
-    // row blocks: an earlier block's planner plans no token (the exchange runs empty: the chips' barrier)
-    bool idle_planner() const { return buffers.block + 1 < buffers.row_blocks; }
-    // (row blocks in one program: the last block's - every block's tokens - with the earlier blocks' after them, the
-    // kernel picks: routing_planner.hpp routing_planner_per_block)
-    bool dual_planner() const { return buffers.merged && buffers.row_blocks > 1; }
-    const std::vector<int64_t>& planner_bases() const {
-        return idle_planner() && !dual_planner() ? model.idle_planner_bases : model.planner_bases;
-    }
     std::function<Args(uint32_t)> planner_args() const;
     Args routing_output_writer_args(uint32_t router_core_index) const;
     Args planner_risc_args(uint32_t core_index, uint32_t risc) const;  // (rows word, planner base, planner_args)
