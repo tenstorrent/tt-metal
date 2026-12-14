@@ -92,3 +92,26 @@
   nothing to pause). Ends by 03:33 PST. Then `bash tt-project/t1868/collect.sh r4`.
 - Left: R4 note and "### R4" in STAGE-TABLE-1707.md, `ttp obligation receipt o926`, result.json
   (`RES_EXTRA=<json> python3 -I /home/smarton/fasth3/data/t1868/mkresult.py done /home/smarton/fasth3/data/t1868/r3-msg.txt <r4 text>`).
+
+## State 03:42 PST 12-14: all four row groups are in (final)
+
+- R4 (broker job 153, r4a, rc 0, 281 s, on the device 03:23:16-03:27:56 PST): LightX2V sheet + first + last, scene A, dense,
+  padded 79872. Twin 4 forwards 12.76 / 12.26 / 12.35 s (median 12.35, load 7.0-10.7); s7 8 forwards 23.39 / 22.87 / 22.82 s
+  (median 22.87, load 9.6-18.6). +10.52 s for 8 forwards over 4. Kit row: load_start 7.04, load_end 18.82, paused 0 (the
+  render of task 1843 had ended), clean: no. Gap to 8.0 s: 4.35 / 14.87 s.
+- Notes posted for R1, R2, R3, R4 (`ROWS clean timing R<n>:`). Docs: /home/smarton/fasth3/private/best-timings/FLASH-LEFT.md
+  section 8.11 (R1, R2) and /home/smarton/fasth3/private/audio-ref/STAGE-TABLE-1707.md last section (R2, R3, R4).
+- Chain chain234 ended rc 0; nothing of this task runs on yyz2-d30u08. Raw clips of R4 (18 .yuv, 2.2 G) stay under
+  /mnt/raid/smarton/fasth3-d30u08/t1868/r4/out.
+- Kit, second commit: send.sh's continue over ssh (the backstop after collect) gets a second try; at r4a the first try
+  failed once (a dropped connection; the job's own trap had already run). Test case 4 in test-quiet-send.sh.
+- Conclusion: the kit pauses and continues FastH3's own renders every time; yyz2-d30u08 stayed under load 8 for one job of
+  five (job 143), other projects' checks hold it at 7-42. Flash and LightX2V rows match the record within 0.1-0.5 s at any
+  load; the ErosMax split recipe reads 1.2-1.6 s lower with our render paused.
+- Open (follow-up, not done here): the load gate should hold the driver before its first timed clip and `clean` should be
+  written per clip.
+- Order o930 (message 5809) reached this task as an update at 03:33 PST: not this task's work, nothing changed.
+- Hand-off: `RES_EXTRA=/home/smarton/fasth3/data/t1868/extra-done.json python3 -I /home/smarton/fasth3/data/t1868/mkresult.py done
+  /home/smarton/fasth3/data/t1868/r3-msg.txt /home/smarton/fasth3/data/t1868/r4-msg.txt`.
+- Order o931 (message 5815, a flicker figure) reached this task as an update at 03:38 PST: not this task's work, nothing changed.
+- Kit commit of the second try: harness afe60f770f70 (test-quiet 24 of 24, test-quiet-send 11 of 11, test-collect passed).
