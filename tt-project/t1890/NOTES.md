@@ -265,8 +265,8 @@ interior capture on v6 through the broker), else the exact change to ltx-rt-mac.
 
 ## State at 06:50 PST 12-14 (run 7383, closing: all three parts read, hand-off written)
 
-- Part C on the device is read. Fetch of job 200's dump: 27 of 34 files (all the read needs) sha256-equal to its meta.json; the
-  rest are the per-token Q / K rows over 60 MB (left on the box) and three block-047 files the read does not use.
+- Part C on the device is read. Fetch of job 200's dump: 29 of 34 files sha256-equal to its meta.json (fetch rc 0); the
+  rest are the per-token Q / K rows and the byte mask, each over 60 MB (left on the box).
 - `out/iso-v6s.json` (iso1890.py ... text_audio): device constants 0 differences against the text + sound constants; 74,065
   mismatches of 75,288,472 threshold words on fp32 means (67,763 on bf16 means), 0 where a policy decides, 0 at pad query blocks,
   margins 0.087 / 0.009; sink violations 0; composed with the sink switched 438,215 triples differ (99.47597 %).
