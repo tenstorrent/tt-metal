@@ -1,0 +1,166 @@
+{
+ "frames_sha256": {
+  "twin": "709c9583bf877b5d85488e86a134d21693e403af35e0da6cd2fb1448a140d798",
+  "keys": "709c9583bf877b5d85488e86a134d21693e403af35e0da6cd2fb1448a140d798",
+  "twin2": "709c9583bf877b5d85488e86a134d21693e403af35e0da6cd2fb1448a140d798"
+ },
+ "sound_sha256": {
+  "twin": "050552f2dd202d67633cebc1431f2a44a1f754036a157109a34dd38d0c154321",
+  "keys": "050552f2dd202d67633cebc1431f2a44a1f754036a157109a34dd38d0c154321",
+  "twin2": "050552f2dd202d67633cebc1431f2a44a1f754036a157109a34dd38d0c154321"
+ },
+ "equal_frames": true,
+ "equal_sound": true,
+ "control_equal": true,
+ "forwards": {
+  "twin": 4,
+  "keys": 4,
+  "twin2": 4
+ },
+ "lowres": {
+  "twin": [
+   {
+    "request": [
+     4,
+     72,
+     48,
+     84
+    ],
+    "flash": null,
+    "base_would": null,
+    "text_job": false,
+    "all_dense": true
+   }
+  ],
+  "keys": [
+   {
+    "request": [
+     4,
+     72,
+     48,
+     84
+    ],
+    "flash": null,
+    "base_would": [
+     1,
+     32,
+     56
+    ],
+    "text_job": false,
+    "all_dense": true
+   },
+   {
+    "request": [
+     4,
+     72,
+     48,
+     84
+    ],
+    "flash": null,
+    "base_would": [
+     1,
+     32,
+     56
+    ],
+    "text_job": false,
+    "all_dense": true
+   }
+  ],
+  "twin2": [
+   {
+    "request": [
+     4,
+     72,
+     48,
+     84
+    ],
+    "flash": null,
+    "base_would": null,
+    "text_job": false,
+    "all_dense": true
+   }
+  ]
+ },
+ "stages": {
+  "twin": [
+   {
+    "rung": 79872,
+    "canvas": [
+     48,
+     84
+    ],
+    "forwards": 4
+   }
+  ],
+  "keys": [
+   {
+    "rung": 79872,
+    "canvas": [
+     48,
+     84
+    ],
+    "forwards": 4
+   }
+  ],
+  "twin2": [
+   {
+    "rung": 79872,
+    "canvas": [
+     48,
+     84
+    ],
+    "forwards": 4
+   }
+  ]
+ },
+ "env": {
+  "twin": {
+   "MINIMAX_H3_FLASH_STEPS_JOB": "4",
+   "MINIMAX_H3_LOWRES_STEPS": null,
+   "MINIMAX_H3_LOWRES_SCALE": null
+  },
+  "keys": {
+   "MINIMAX_H3_FLASH_STEPS_JOB": "4",
+   "MINIMAX_H3_LOWRES_STEPS": "1",
+   "MINIMAX_H3_LOWRES_SCALE": "2/3"
+  },
+  "twin2": {
+   "MINIMAX_H3_FLASH_STEPS_JOB": "4",
+   "MINIMAX_H3_LOWRES_STEPS": null,
+   "MINIMAX_H3_LOWRES_SCALE": null
+  }
+ },
+ "seq": {
+  "twin": [
+   78025,
+   79872
+  ],
+  "keys": [
+   78025,
+   79872
+  ],
+  "twin2": [
+   78025,
+   79872
+  ]
+ },
+ "noise": {
+  "twin": {
+   "cond": "d53b5df415da332cd106",
+   "video": "86f4a49fd5b0211e64e8",
+   "audio": "0373310fab9b8f55dd36"
+  },
+  "keys": {
+   "cond": "d53b5df415da332cd106",
+   "video": "86f4a49fd5b0211e64e8",
+   "audio": "0373310fab9b8f55dd36"
+  },
+  "twin2": {
+   "cond": "d53b5df415da332cd106",
+   "video": "86f4a49fd5b0211e64e8",
+   "audio": "0373310fab9b8f55dd36"
+  }
+ },
+ "tree": "33060df8d39f",
+ "job": "gv"
+}

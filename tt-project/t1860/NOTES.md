@@ -75,3 +75,19 @@ Write the three files, then stage.
 - On the wake: tail of `tt-project/state/runs/7261/t1860-send.log` (the `RC <code> SECONDS <s>` line), then one ssh for
   `/mnt/raid/smarton/fasth3-d30u08/t1860/out/gv/rows.json` and `tt-device-mcp status -j 069` for the times.
   Then the ROWS note, the land worktree removal, the final hand-off (see the section above).
+
+## Result 00:27 PST 12-14 (run 7275): EQUAL, task finished
+
+- Broker job 069 on yyz2-d30u08 (tag gv): 00:19:50-00:22:52 PST 12-14, 182 s, exit 0, sender `RC 0 SECONDS 182`.
+- Frames sha256 709c9583bf877b5d85488e86a134d21693e403af35e0da6cd2fb1448a140d798 on twin, keys and twin2.
+- Sound sha256 050552f2dd202d67633cebc1431f2a44a1f754036a157109a34dd38d0c154321 on twin, keys and twin2.
+- With the keys the base pipeline would have run 1 forward at 32x56 (`base_would` [1, 32, 56]); Flash's
+  `_lowres_stage` answered None; every clip ran one pass of 4 forwards at 48x84 (sequence 78025, bucket 79872).
+- Files of the job: out-gv/ here (rows.json, results.jsonl, setup.jsonl, the run log). The three clips were not kept
+  (equal).
+- ROWS note sent. Box-hours row written by the sender.
+- Removed: task 1847's land worktree on blx04 (clean, head 33060df8d39f on origin/ltx-rt, no process in it); this
+  task's own folder on the box /mnt/raid/smarton/fasth3-d30u08/t1860 (only our files, no symlink or mount point, no
+  process, no job of ours running or queued), ledger entry 10273 closed.
+- Left as ordered: task 1847's kit folders on yyz2-c21u08 and yyz2-d30u08, ledger entries 10238 and 10248 open
+  (the serving project copies the built tree from them); their removal is a follow-up in the hand-off.
