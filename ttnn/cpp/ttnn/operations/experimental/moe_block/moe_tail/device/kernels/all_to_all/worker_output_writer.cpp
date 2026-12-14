@@ -12,29 +12,41 @@
 #include "ttnn/cpp/ttnn/operations/experimental/moe_block/moe_tail/device/kernels/all_to_all/padded_row_tiles.hpp"
 #include "ttnn/cpp/ttnn/operations/experimental/moe_block/moe_tail/device/kernels/tail_named_args.hpp"
 
+using namespace moe_tail_all_to_all;
+constexpr bool has_shared = get_named_compile_time_arg_val(moe_tail_named_args::kHasSharedExpert) != 0;
+constexpr uint32_t slots = get_named_compile_time_arg_val(moe_tail_named_args::kOutputSlots);
+constexpr bool recycle = get_named_compile_time_arg_val(moe_tail_named_args::kRecycleSlots) != 0;
+constexpr uint32_t ready_words = get_named_compile_time_arg_val(moe_tail_named_args::kReadyWords);
+constexpr uint32_t worker_columns = get_named_compile_time_arg_val(moe_tail_named_args::kWorkerColumns);
+constexpr auto output_args = TensorAccessorArgs<0>();
+constexpr auto aux_args = TensorAccessorArgs<output_args.next_compile_time_args_offset()>();
+// row blocks: their count and, a block, the output's rows that much further in every bank (bytes)
+constexpr uint32_t row_blocks = get_named_compile_time_arg_val(moe_tail_named_args::kRowBlocks);
+constexpr uint32_t output_block_stride_bytes =
+    get_named_compile_time_arg_val(moe_tail_named_args::kOutputBlockStrideBytes);
+constexpr bool skip_padding = get_named_compile_time_arg_val(moe_tail_named_args::kSkipPadding) != 0;
+constexpr uint32_t tile_bytes = moe_block_tiles::kBf16TileBytes;
+
+FORCE_INLINE void read_shared(uint32_t address, uint32_t first_tile) {
+    const auto shared = TensorAccessor(aux_args, address, tile_bytes);
+    cb_reserve_back(CB_SHARED_EXPERT, worker_columns);
+    const uint32_t dest = get_write_ptr(CB_SHARED_EXPERT);
+    for (uint32_t col = 0; col < worker_columns; ++col) {
+        noc_async_read(shared.get_noc_addr(first_tile + col), dest + col * tile_bytes, tile_bytes);
+    }
+}
+
+FORCE_INLINE void await_ports(uint32_t num_carrying_ports) {
+    if (num_carrying_ports == 0) {
+        return;  // Local columns are written directly to DRAM.
+    }
+    volatile tt_l1_ptr uint32_t* gate = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(ZERO_GATE_SEM));
+    noc_semaphore_wait_min(gate, num_carrying_ports);
+    noc_semaphore_inc(get_noc_addr(get_semaphore(ZERO_GATE_SEM)), 0u - num_carrying_ports);
+    noc_async_atomic_barrier();
+}
+
 void kernel_main() {
-    using namespace moe_tail_all_to_all;
-    constexpr bool has_shared = get_named_compile_time_arg_val(moe_tail_named_args::kHasSharedExpert) != 0;
-    constexpr uint32_t slots = get_named_compile_time_arg_val(moe_tail_named_args::kOutputSlots);
-    constexpr bool recycle = get_named_compile_time_arg_val(moe_tail_named_args::kRecycleSlots) != 0;
-    constexpr uint32_t ready_words = get_named_compile_time_arg_val(moe_tail_named_args::kReadyWords);
-    constexpr uint32_t worker_columns = get_named_compile_time_arg_val(moe_tail_named_args::kWorkerColumns);
-    constexpr auto output_args = TensorAccessorArgs<0>();
-    constexpr auto aux_args = TensorAccessorArgs<output_args.next_compile_time_args_offset()>();
-    // row blocks: their count and, a block, the output's rows that much further in every bank (bytes)
-    constexpr uint32_t row_blocks = get_named_compile_time_arg_val(moe_tail_named_args::kRowBlocks);
-    constexpr uint32_t output_block_stride_bytes =
-        get_named_compile_time_arg_val(moe_tail_named_args::kOutputBlockStrideBytes);
-    constexpr bool skip_padding = get_named_compile_time_arg_val(moe_tail_named_args::kSkipPadding) != 0;
-    constexpr uint32_t tile_bytes = moe_block_tiles::kBf16TileBytes;
-    auto read_shared = [&](uint32_t address, uint32_t first_tile) {
-        const auto shared = TensorAccessor(aux_args, address, tile_bytes);
-        cb_reserve_back(CB_SHARED_EXPERT, worker_columns);
-        const uint32_t dest = get_write_ptr(CB_SHARED_EXPERT);
-        for (uint32_t col = 0; col < worker_columns; ++col) {
-            noc_async_read(shared.get_noc_addr(first_tile + col), dest + col * tile_bytes, tile_bytes);
-        }
-    };
     moe_block_args::load();
     size_t arg_index = 0;
     const uint32_t output_address = moe_block_args::arg(arg_index++), aux_address = moe_block_args::arg(arg_index++);
@@ -51,16 +63,6 @@ void kernel_main() {
     constexpr uint32_t shared_stride =
         get_named_compile_time_arg_val(moe_tail_named_args::kSharedExpertBlockStrideBytes);
     const uint32_t my_block_owner = first_column / block_tiles;  // (the TP position my columns' block goes to)
-    auto await_ports = [&]() {
-        if (num_carrying_ports == 0) {
-            return;  // Local columns are written directly to DRAM.
-        }
-        volatile tt_l1_ptr uint32_t* gate =
-            reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(ZERO_GATE_SEM));
-        noc_semaphore_wait_min(gate, num_carrying_ports);
-        noc_semaphore_inc(get_noc_addr(get_semaphore(ZERO_GATE_SEM)), 0u - num_carrying_ports);
-        noc_async_atomic_barrier();
-    };
     PaddedRows padded_rows{};
     if constexpr (skip_padding) {
         padded_rows = read_padded_rows(padding_args, get_write_ptr(CB_PADDING_SCRATCH) + PADDING_SCRATCH_WRITER_OFFSET);
@@ -76,7 +78,7 @@ void kernel_main() {
         }
         const auto output = TensorAccessor(output_args, output_address + block * output_block_stride_bytes, tile_bytes);
         if (block == 0) {
-            await_ports();
+            await_ports(num_carrying_ports);
         }
         uint32_t first_row = 0;
         uint64_t live_mask = 0;
@@ -127,7 +129,7 @@ void kernel_main() {
             if constexpr (recycle) {
                 // Hold the whole window until every carrying port has pulled the last remote tile.
                 if (slot == slots) {
-                    await_ports();
+                    await_ports(num_carrying_ports);
                     cb_pop_front(CB_OUTPUT, slots * worker_columns);
                     slot = 0;
                 }

@@ -21,6 +21,56 @@
 #include "tt_metal/fabric/hw/inc/tt_fabric_api.h"
 using namespace tt::tt_fabric;
 
+struct GatherSender {
+    WorkerToFabricEdmSender& connection;
+    volatile tt_l1_ptr PACKET_HEADER_TYPE** headers;
+    uint32_t column_xs, pair_ys, landing, step_words;
+    uint32_t group_index = 0, group_packets = 0;
+
+    FORCE_INLINE void release_group() {
+        if (group_packets > 0) {
+            noc_async_writes_flushed();
+            cb_pop_front(CB_PORT_STAGING, group_pages);
+        }
+    }
+
+    FORCE_INLINE void next_group() {
+        release_group();
+        {
+            DeviceZoneScopedN("TP-SGWAIT");  // (the reader's next group not read yet)
+            cb_wait_front(CB_PORT_PACKET_COUNTS, 1);
+        }
+        group_packets = *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_read_ptr(CB_PORT_PACKET_COUNTS));
+        cb_pop_front(CB_PORT_PACKET_COUNTS, 1);
+        cb_wait_front(CB_PORT_STAGING, group_pages);
+        group_index = 0;
+    }
+
+    FORCE_INLINE void packet(
+        uint32_t pair, uint32_t step, uint32_t column, uint32_t offset, uint32_t bytes, bool notify) {
+        if (group_index == group_packets) {
+            next_group();
+        }
+        const uint32_t y = finish_workers && pair == num_pairs ? 0 : moe_block_args::arg(pair_ys + pair);
+        const auto owner = owner_at(column_xs, column, y);
+        const uint64_t destination =
+            get_noc_addr(owner.x, owner.y, landing + step * max_share_tiles * tile_bytes + offset, 0);
+        const uint32_t packet = get_read_ptr(CB_PORT_STAGING) + group_index * staging_pages * tile_bytes;
+        auto* header = headers[group_index];
+        if (notify) {
+            header->to_noc_fused_unicast_write_atomic_inc(
+                NocUnicastAtomicIncFusedCommandHeader{
+                    destination, get_noc_addr(owner.x, owner.y, step_words + STEP_WORD_BYTES * step, 0), 1, true},
+                bytes);
+        } else {
+            header->to_noc_unicast_write(NocUnicastCommandHeader{destination}, bytes);
+        }
+        connection.wait_for_empty_write_slot();
+        connection.send_current_slot_non_blocking(packet, bytes, reinterpret_cast<uint32_t>(header));
+        ++group_index;
+    }
+};
+
 void kernel_main() {
     moe_block_args::load();  // (my args: this chip's block of the DRAM table, common/args_table.hpp)
     const uint32_t landing_base = get_write_ptr(CB_LANDING);
@@ -74,61 +124,14 @@ void kernel_main() {
                 noc_async_atomic_barrier();
             }
         }
-        uint32_t group_index = 0, group_packets = 0;
-        auto next_group = [&]() {
-            if (group_packets > 0) {
-                noc_async_writes_flushed();  // (the group's packets and headers have left L1)
-                cb_pop_front(CB_PORT_STAGING, group_pages);
-            }
-            {
-                DeviceZoneScopedN("TP-SGWAIT");  // (the reader's next group not read yet)
-                cb_wait_front(CB_PORT_PACKET_COUNTS, 1);
-            }
-            group_packets = *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_read_ptr(CB_PORT_PACKET_COUNTS));
-            cb_pop_front(CB_PORT_PACKET_COUNTS, 1);
-            cb_wait_front(CB_PORT_STAGING, group_pages);
-            group_index = 0;
-        };
+        GatherSender sender{connection, headers, column_xs, pair_ys, landing, step_words};
         for (uint32_t unit_index = 0; unit_index < num_units; ++unit_index) {
             DeviceZoneScopedN("TP-SUNIT");
             // (position: on the next chip)
             const uint32_t unit = moe_block_args::arg(units + unit_index), part = unit & 0xFF, position = unit >> 8;
-            auto send =
-                [&](uint32_t pair, uint32_t step, uint32_t column, uint32_t offset, uint32_t bytes, bool notify) {
-                    if (group_index == group_packets) {
-                        next_group();
-                    }
-                    const uint32_t coord = moe_block_args::arg(column_xs + column);
-                    const uint32_t y = finish_workers && pair == num_pairs ? 0 : moe_block_args::arg(pair_ys + pair);
-                    const uint32_t owner_x = !finish_workers || y ? coord & 255 : (coord >> 8) & 255;
-                    const uint32_t owner_y = !finish_workers || y ? y : coord >> 24;
-                    const uint64_t destination =
-                        get_noc_addr(owner_x, owner_y, landing + step * max_share_tiles * tile_bytes + offset, 0);
-                    const uint32_t packet = get_read_ptr(CB_PORT_STAGING) + group_index * staging_pages * tile_bytes;
-                    auto* header = headers[group_index];
-                    if (notify) {
-                        header->to_noc_fused_unicast_write_atomic_inc(
-                            NocUnicastAtomicIncFusedCommandHeader{
-                                destination,
-                                get_noc_addr(owner_x, owner_y, step_words + STEP_WORD_BYTES * step, 0),
-                                1,
-                                true},
-                            bytes);
-                    } else {
-                        header->to_noc_unicast_write(NocUnicastCommandHeader{destination}, bytes);
-                    }
-                    connection.wait_for_empty_write_slot();
-                    connection.send_current_slot_non_blocking(packet, bytes, reinterpret_cast<uint32_t>(header));
-                    ++group_index;
-                };
-            // The reader and sender visit the same row pairs, including
-            // the backward port order in the four-step schedule.
-            relay_walk(block, pair_ys, units, part, position, share_k_ranges, send);
+            relay_walk(block, pair_ys, units, part, position, share_k_ranges, sender);
         }
-        if (group_packets > 0) {
-            noc_async_writes_flushed();
-            cb_pop_front(CB_PORT_STAGING, group_pages);
-        }
+        sender.release_group();
     }
     connection.close();
 }
