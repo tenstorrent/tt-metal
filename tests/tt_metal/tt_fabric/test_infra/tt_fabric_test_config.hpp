@@ -24,7 +24,7 @@
 #include <tt-metalium/experimental/fabric/fabric_edm_types.hpp>
 #include <tt-metalium/experimental/fabric/mesh_graph.hpp>
 #include <tt-metalium/mesh/legacy/device.hpp>
-#include <tt-metalium/experimental/fabric/routing_table_generator.hpp>
+#include "tt_metal/fabric/routing_table_generator.hpp"
 #include <tt-umd/types/cluster_descriptor_types.hpp>
 
 #include "tt_fabric_test_interfaces.hpp"

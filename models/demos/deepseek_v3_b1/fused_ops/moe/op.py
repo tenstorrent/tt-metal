@@ -638,7 +638,7 @@ class MoeRoutedExpertOp:
         # K-split: num_subblocks_k_local = num_subblocks_k / k_parallel; each core's fmt
         # covers only its K-slice. With k_parallel=1, num_subblocks_k_local == num_subblocks_k.
         num_subblocks_k_local = num_subblocks_k // k_parallel_per_bank
-        _DRAM_ALIGNMENT = ttnn._ttnn.bfp_utils.get_dram_alignment(mesh_device)
+        _DRAM_ALIGNMENT = ttnn.get_dram_alignment(mesh_device)
         tiles_per_block = subblock_k * subblock_n
         num_iterations_local = num_subblocks_k_local * (per_core_n // subblock_n)
         fmt_words_per_expert = num_iterations_local * _meta_words_for_tiles(tiles_per_block)

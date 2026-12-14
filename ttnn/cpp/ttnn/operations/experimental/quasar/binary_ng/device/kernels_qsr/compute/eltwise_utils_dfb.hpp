@@ -142,6 +142,8 @@ ALWI void expand_dfb(
     tile_regs_release();
     dfb_dst.push_back(n);
 
+    // The binary op's copies expect SrcA in the physical-LHS format, as preprocess_impl_dfb leaves it.
+    reconfig_data_format_srca(/*old*/ dfb_src_id, /*new*/ QSR_BINARY_SRCA_FORMAT_DFB);
     pack_reconfig_data_format(/*old*/ dfb_dst_id, /*new*/ dfb_out_id);
 #ifdef ARCH_QUASAR
     pack_init(dfb_out_id);
