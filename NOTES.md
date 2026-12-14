@@ -310,3 +310,19 @@ legacy_fp32_khalf_hifi4  | 1.105/ 0.3529/0.999948 | 1.176/ 0.1388/0.999945 | 0.9
   `oracle1874.py` on its folder, rows to `rows.txt`, a short note to ltx-rt-mac and the chat.
 - Then: update `tmp/mkfinal.py` (job 159, 11 tests, test commit 3be2ff94cf25, new diff stat, note ids, what was not
   done), commit, `tp-commit --check`, `python3 tmp/mkfinal.py done '<checks text>'`.
+
+### 04:20 PST: the q chunk ladder (job 163) ran
+
+- Driver switch `qladder` (commit 4a31089b5006), box copy sha256 3fede55e3800df41. Broker job 163 on yyz2-d30u08, 89 s,
+  rc 0, box-hours row booked; out folder `/mnt/raid/smarton/fasth3-t1874/ctl-qlad`, record copied to
+  `/home/smarton/fasth3/data/flash-drift/t1874/ctl-qlad.json`. Anchor `orig` b79ce44e again.
+- q 128, k 1024: still no program (L1): streaming bf16 1706048 B, forced legacy bf16 1687552 B of 1572864 B. So the
+  driver also ran q 64, where k 1024 fits. Every control that ran: second call bit-equal.
+- Forced legacy bf16 at k 512 has the same hash (a4e2f634) at q 256, q 128 and q 64: the legacy result does not
+  depend on the q chunk.
+- Oracle running detached as `t1874-oracle-qlad` (rc file in run 7346's folder; box log
+  `/mnt/raid/smarton/fasth3-t1874/rows-qlad.log`, output `rows-qlad/rows.{json,txt}`).
+- Next: copy `rows-qlad/` to the table folder, `python3 tmp/ladrows.py <table>/rows-qlad/rows.json` gives the lines;
+  append them to `rows.txt`; write `tmp/ladder.txt` (the lines) and `tmp/ladder.py` (LADJOB, LADNOTE, LADSAY, LADSUM,
+  LADMET for tmp/mkfinal.py); short note to ltx-rt-mac and the chat; commit; `python3 tmp/mkfinal.py done '4 checks
+  passed on 3be2ff94cf25 (later commits are notes and drivers only)'`.
