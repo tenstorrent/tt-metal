@@ -548,7 +548,7 @@ def _log_sweep_cells():
     ]
 
 
-def _run_log(formats, dest_acc, thread, src_A, form="Exact", chunk_tiles=0):
+def _run_log(formats, dest_acc, thread, src_A, form="Exact", chunk_tiles=0, function="Log"):
     tiles = src_A.numel() // TILE_DATUMS
     configuration = TestConfig(
         cpp_source("llk2_vec_compute_api_test.cpp"),
@@ -556,7 +556,7 @@ def _run_log(formats, dest_acc, thread, src_A, form="Exact", chunk_tiles=0):
         templates=[
             DEST_SYNC(),
             LLK2_VEC(
-                "Log",
+                function,
                 form,
                 VEC_THREADS[thread],
                 32,
@@ -584,6 +584,18 @@ def _run_log(formats, dest_acc, thread, src_A, form="Exact", chunk_tiles=0):
     res = configuration.run().result
     assert len(res) == src_A.numel()
     return torch.tensor(res, dtype=format_dict[formats.output_format])
+
+
+def _worst_lanes(src, golden, result, distance, band, n=12):
+    """The n worst lanes of band: input (and its bits), result, golden, ULP, for a failure message."""
+    flat = torch.where(band.flatten(), distance.flatten().to(torch.float64), torch.tensor(-1.0, dtype=torch.float64))
+    order = torch.argsort(flat, descending=True)[:n]
+    bits = src.flatten().view(torch.int32 if src.dtype == torch.float32 else torch.int16)
+    return "worst lanes: " + "; ".join(
+        f"#{int(i)} x={float(src.flatten()[i]):.9g} (0x{int(bits[i]) & (0xFFFFFFFF if src.dtype == torch.float32 else 0xFFFF):x})"
+        f" got {float(result.flatten()[i]):.9g} want {float(golden.flatten()[i]):.9g} ({int(distance.flatten()[i])})"
+        for i in order
+    )
 
 
 @pytest.mark.parametrize("cell", _log_sweep_cells())
@@ -644,7 +656,38 @@ def test_llk2_vec_log_ulp(cell):
         band = mask & (x >= d.low) & (x < d.high)
         assert band.any()
         worst = int(distance[band].max())
-        assert worst <= d.ulp, f"x in [{d.low}, {d.high}): {worst} ULP over LLK 1.0's {d.ulp}"
+        assert worst <= d.ulp, f"x in [{d.low}, {d.high}): {worst} ULP over LLK 1.0's {d.ulp}; " + _worst_lanes(
+            src_A, golden, result, distance, band
+        )
+
+
+@pytest.mark.parametrize("cell", _log_sweep_cells())
+def test_llk2_vec_log_input_probe(cell):
+    """What log's ULP sweep hands the SFPU, through the same copy: relu, the identity on x >= 0, bit for bit."""
+    from helpers import ulp_sweep
+
+    in_fmt, out_fmt, _, dest_acc = cell
+    if in_fmt == DataFormat.Float16 and TestConfig.TEST_TARGET.run_simulator:
+        pytest.skip("ttsim: FP16 SrcA copy unsupported")
+    dims = [32, 32 * LOG_SWEEP_TILES]
+    src_A, _, _, _ = generate_stimuli(
+        stimuli_format_A=in_fmt,
+        input_dimensions_A=dims,
+        stimuli_format_B=in_fmt,
+        input_dimensions_B=dims,
+        spec_A=ulp_sweep.sweep_spec(in_fmt),
+    )
+    src_A = src_A.abs()
+    result = _run_log(
+        InputOutputFormat(in_fmt, out_fmt), dest_acc, "math", src_A, chunk_tiles=LOG_SWEEP_CHUNK, function="Relu"
+    ).to(torch.float64)
+    want = src_A.to(format_dict[out_fmt]).to(torch.float64)
+    differ = (result != want) & ~(torch.isnan(result) & torch.isnan(want))
+    lanes = torch.nonzero(differ).flatten()[:16].tolist()
+    print(
+        f"LOG_INPUT_PROBE {in_fmt.name}->{out_fmt.name} dest_acc={dest_acc.name}: {int(differ.sum())} lanes differ; "
+        + "; ".join(f"x={float(src_A[i]):.9g} got {float(result[i]):.9g} want {float(want[i]):.9g}" for i in lanes)
+    )
 
 
 # ---- log: the special values and the fast form ----
@@ -680,7 +723,10 @@ def test_llk2_vec_log_specials(form, format_and_dest, thread):
     if formats.output_format != DataFormat.Float32:
         # The packer's rounding to an 8-bit exponent turns a NaN into +inf (Packers/FormatConversion.md, "Rounding"):
         # a NaN lane reads +inf in bf16, whichever SFPU NaN it was.
-        assert torch.all(torch.isposinf(res[nan_ref]) | torch.isnan(res[nan_ref])), "a NaN lane is not NaN / +inf"
+        bad = nan_ref & ~(torch.isposinf(res) | torch.isnan(res))
+        assert not bad.any(), "a NaN lane is not NaN / +inf: " + "; ".join(
+            f"x={float(src_A[i]):.9g} got {float(res[i]):.9g}" for i in torch.nonzero(bad).flatten().tolist()
+        )
         nan_res = nan_ref.clone()
         res = torch.where(nan_ref, torch.nan, res)
     assert torch.equal(nan_ref, nan_res), f"NaN lanes differ: {torch.nonzero(nan_ref ^ nan_res).flatten().tolist()}"
