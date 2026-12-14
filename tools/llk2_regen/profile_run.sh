@@ -70,7 +70,11 @@ step ops_data sh -c 'timeout 15m "$1" -m -s ";" "$2" >"$3"' _ "$BIN/tracy-csvexp
     "$L/tracy_ops_data.csv" && gzip -c "$L/tracy_ops_data.csv" >"$RAW/tracy_ops_data.csv.gz"
 ls -l "$RAW"
 
-# 3. ops report
+# 3. ops report (CI-ONLY rtexp: REPORT_MIN 0 skips it)
+if [ "$REP_MIN" = 0 ]; then
+    echo "LLK2_PROFILE_REPORT_SKIPPED"
+    exit $rc
+fi
 CHILD=$(python -c 'from tracy import DEFAULT_CHILD_CALLS; print(",".join(DEFAULT_CHILD_CALLS))') || CHILD=
 step ops_times sh -c 'timeout 15m "$1" -u -t TT_ ${2:+-x "$2"} "$3" | awk '"'"'substr($0, 1, 21) != "readDeviceMarkerData,"'"'"' >"$4"' \
     _ "$BIN/tracy-csvexport" "$CHILD" "$TRACY_FILE" "$L/tracy_ops_times.csv"

@@ -1634,104 +1634,150 @@
   team: ttnn
   budget_type: e2e
 
-- name: TT-DiT Wan2.2-T2V-A14B e2e tests
-  # CI-ONLY (LLK 2.0 regen checkpoint c branch, not for merge): one QB2 job checks the whole model with LLK 2.0 and
-  # takes the final measurement (run branch 131bbd6d82, stage 6 ended).
-  # 1. The model's unit tests (the commands of "TT-DiT Wan2.2-T2V-A14B unit tests", watcher on) with TT_LLK2=1, under
-  #    one shared 60-minute deadline (the unit entry's QB2 timeout) so a hang cannot eat the e2e legs. No unit test
-  #    that skips on QB2 (attention, UMT5, embeddings) has an id of 4 or fewer devices, so none is added.
-  # 2. The 480p T2V perf test with its VBench gate (seeds 42-45, scored on the device by the 1.0 scorer) for 1.0, then
-  #    for 2.0 (TT_LLK2=1), each in its own process after a REGEN_LEG llk1-<compiler> / llk2-<compiler> line. The
-  #    compiler is the build's: ivan when tt_metal/sfpi-version names 0b10-ivan-rebuild, else stock.
-  #    After each leg's perf + VBench step, the pipeline test (2x2 linear fsdp1 480p; its CLIP mean >= 30 gate prints
-  #    "CLIP scores: ... mean=" into the leg; its one-clip VBench gate off with RUN_VBENCH=0, as main does on Blackhole)
-  #    with the leg's TT_LLK2.
-  #    Then the leg's final measurement (LLK Study protocol): 2 separate processes of the same perf test at the same
-  #    config (480p, 81 frames, 40 steps, 2x2 sp0tp1), each with one untimed full-length warm-up video and 3 timed
-  #    videos (WAN_PERF_WARMUP_RUNS=1, WAN_PERF_RUNS=3; test-side knobs), no VBench. With WAN_FINAL_LABEL=<leg> and
-  #    WAN_FINAL_PROC=<n> the test prints one "REGEN_FINAL <leg> proc=<n> run=<i> encoder= denoising= vae= total="
-  #    line per timed video (seconds) instead of its results table, so these runs never overwrite the leg's rows.
-  # 3. The final latent and frames of 2.0 against 1.0 (timed run, seed 42; WAN_SAVE_LATENT): reported, never gated.
-  # Dropped: the 4x8 perf test (another SKU); wh_galaxy_perf is dropped so only QB2 runs. The perf test's benchmark JSON is removed: these experiment-build numbers are not model numbers for the
-  # dashboards. Every step runs whatever happened before it, so a failed unit test cannot hide the e2e numbers (the
-  # lint-pipeline-cmds rule asks for `|| exit $?`; this CI-only entry keeps going instead and resets the devices with
-  # tt-smi -r before a perf, pipeline or final step that follows a new failure). The job fails if any unit, perf,
-  # VBench, pipeline (CLIP) or final-measurement step failed.
+- name: TT-DiT Wan2.2-T2V-A14B e2e tests (rtexp primary)
+  # CI-ONLY (LLK 2.0 rtexp, not for merge). Three guarded copies of this entry (pattern of the LLK 2.0 regen's
+  # dac9e54559): runner qb2-120-p03t03 fails every job before its first step and labels cannot exclude it, so the
+  # first copy that starts on a healthy runner runs; the others exit as decoys (tools/rtexp/ci_copy_guard.py).
+  # Primary pair of the rtexp combined tree (9e943139c9 + CI-only commits) on Ivan's compiler (SFPI prerelease
+  # 0b10-ivan-rebuild, as the regen's Ivan jobs), one build, one job, one runner (tools/rtexp/wan_e2e_abba.sh):
+  # baseline 1.0 (= f71aabd8dc 1.0: WAN_RING_Q_CHUNK=128, WAN_LINEAR_FUSED_AGMM=0, WAN_LINEAR_FUSED_MMRS=0, TT_LLK2=0)
+  # against combined 2.0 with LoFi P x V (tree defaults, TT_LLK2=1), LLK Study protocol (2 processes per leg, each a
+  # warm-up + 3 timed videos) in ABBA order; then one timed video of baseline 2.0 (f71aabd8dc 2.0) for its final latent,
+  # the pipeline test with its CLIP gate for both legs, and the final-latent comparisons (measured, never gated).
+  # Timeout: first process ~65 min (weight cache + JIT), first 2.0 process ~40, others ~25, single ~20, 2 CLIP ~16:
+  # ~190 min, +55% = 300 (inside GitHub's 360-min job cap).
   cmd: |
-    unset HF_HUB_OFFLINE TT_LLK2 TT_LLK2_KEEP_1_0 TT_LLK2_TRACE_DIR
-    export NO_PROMPT=1 TT_DIT_CACHE_DIR=/tmp/TT_DIT_CACHE VBENCH_CACHE_DIR=/mnt/MLPerf/vbench TORCH_HOME=/mnt/MLPerf/vbench/torch_hub
-    C=stock
-    if grep -q 0b10-ivan-rebuild tt_metal/sfpi-version; then C=ivan; fi
-    for g in runtime/sfpi/compiler/bin/riscv-tt-elf-g++ /opt/tenstorrent/sfpi/compiler/bin/riscv-tt-elf-g++; do
-      if [ -x "$g" ]; then echo "REGEN_COMPILER $C $g: $("$g" --version | head -n 1)"; fi
-    done
-    T=models/tt_dit/tests/models/wan2_2
-    fails=""
-    # run NAME CMD...: run CMD, print its status, remember a failure; never stops the script.
-    run() { local n=$1 rc=0; shift; "$@" || rc=$?; echo "REGEN_STEP $n rc=$rc"; if [ $rc != 0 ]; then fails="$fails $n"; fi; }
-    # Nothing resets the devices between commands (tt-metal#57706): before a device step that follows a failure not
-    # yet reset for, reset them (as ensure-bh-links-online does) so no step starts on devices a failure left behind.
-    reset_fails=""
-    reset_if_failed() {
-      if [ "$fails" != "$reset_fails" ] && command -v tt-smi >/dev/null; then
-        reset_fails=$fails
-        timeout 300 tt-smi -r >/dev/null 2>&1 && echo "REGEN_RESET before $1 rc=0" || echo "REGEN_RESET before $1 rc=$?"
-      fi
-    }
-    # 1. unit tests, 2.0 on
-    UNIT_END=$((SECONDS + 3600))
-    unit() { local n=$1 left=$((UNIT_END - SECONDS)); shift; if [ $left -lt 60 ]; then left=60; fi
-      run "unit_$n" timeout -k 60 "$left" env TT_LLK2=1 TT_METAL_WATCHER=30 pytest "$@"; }
-    unit rope --timeout 1000 $T/test_rope.py
-    unit attention --timeout 1000 $T/test_attention_wan.py
-    unit vae --maxfail 10 --timeout 10000 $T/test_vae_wan2_1.py -k "not f32 and not 720p and not f81"
-    unit transformer --maxfail 10 --timeout 10000 $T/test_transformer_wan.py -k "not 720p"
-    unit umt5 --timeout 1000 models/tt_dit/tests/encoders/umt5/test_umt5.py -k "wh_glx"
-    unit embeddings --timeout 1000 models/tt_dit/tests/unit/test_embeddings.py::test_wan_time_text_image_embedding -k "wh_glx"
-    # 2. e2e perf test with its VBench gate, then the pipeline test with its CLIP gate: 1.0, then 2.0
-    for L in 1 2; do
-      lab=llk$L-$C
-      B=/tmp/wan_vbench_t2v_llk$L
-      SW=TT_LLK2=0
-      if [ $L = 2 ]; then SW=TT_LLK2=1; fi
-      # The leg marker is quoted apart so only the echoed line, not this script in the step header, matches it.
-      echo "REGEN_LEG" "$lab"
-      reset_if_failed "perf_$lab"
-      run "perf_$lab" env $SW RUN_VBENCH=1 VBENCH_EXPORT_DIR="$B" WAN_SAVE_LATENT=/tmp/wan_latent_$lab.pt \
-        pytest --timeout 5400 $T/test_performance_wan.py -k "resolution_480p and t2v"
-      if [ -f "$B/manifest.json" ]; then
-        run "vbench_$lab" python3 -m models.tt_dit.utils.vbench_bundle evaluate --bundle "$B" \
-          --scorer models.tt_dit.vbench_tt.scorer:score_clip --scorer-kwargs '{"backend": "tt"}'
-      else
-        echo "REGEN_STEP vbench_$lab rc=no_bundle"
-        fails="$fails vbench_$lab"
-      fi
-      reset_if_failed "pipeline_$lab"
-      run "pipeline_$lab" env $SW RUN_VBENCH=0 pytest --timeout 3500 $T/test_pipeline_wan.py \
-        -k "t2v and ((4x8sp1tp0nl4_ring_is_fsdp1 and resolution_720p) or (2x2sp0tp1nl2_linear_is_fsdp1 and resolution_480p))"
-      # final measurement: 2 processes, each 1 warm-up + 3 timed videos, no VBench, no latent capture
-      for P in 1 2; do
-        reset_if_failed "final_${lab}_p$P"
-        run "final_${lab}_p$P" env $SW RUN_VBENCH=0 WAN_PERF_WARMUP_RUNS=1 WAN_PERF_RUNS=3 WAN_FINAL_LABEL="$lab" \
-          WAN_FINAL_PROC=$P pytest --timeout 5400 $T/test_performance_wan.py -k "resolution_480p and t2v"
-      done
-    done
-    # 3. final latent of 2.0 against 1.0 (same seed): reported, never gated
-    python3 tools/llk2_regen/latent_compare.py /tmp/wan_latent_llk1-$C.pt /tmp/wan_latent_llk2-$C.pt "llk2-$C-vs-llk1-$C" || true
-    rm -rf generated/benchmark_data
-    echo "REGEN_DONE compiler=$C failed=[${fails# }]"
-    if [ -n "$fails" ]; then exit 1; fi
+    python3 tools/rtexp/ci_copy_guard.py "TT-DiT Wan2.2-T2V-A14B e2e tests (rtexp primary)" 1 3 || { rc=$?; if [ $rc = 3 ]; then echo "REGEN_DONE decoy"; exit 0; fi; }
+    bash tools/rtexp/wan_e2e_abba.sh --order "base1:1 c2on:1 c2on:2 base1:2" --single "base2" --clip "base1 c2on" --compare "c2on:base1 c2on:base2"
   model: wan-2.2-t2v
   model_family: Wan
   skus:
     bh_quietbox_2:
-      # CI-ONLY: estimate from the checkpoint-ab stock job (48990956073, 159 min: units 46, leg 1 70 incl. the weight
-      # cache build, leg 2 42) plus 2 final processes per leg (~28 min each: load ~2 + 4 videos x ~6.5) = ~270 min;
-      # +20% = 325, rounded to 330. The job itself is capped at GitHub's 360-min default.
+      timeout: 300
+      tier: 1
+      release_ready: true
+  owner_id: ""
+  team: models
+  budget_type: e2e
+
+- name: TT-DiT Wan2.2-T2V-A14B e2e tests (rtexp primary) (copy 2)
+  # CI-ONLY (LLK 2.0 rtexp, not for merge). Three guarded copies of this entry (pattern of the LLK 2.0 regen's
+  # dac9e54559): runner qb2-120-p03t03 fails every job before its first step and labels cannot exclude it, so the
+  # first copy that starts on a healthy runner runs; the others exit as decoys (tools/rtexp/ci_copy_guard.py).
+  # Primary pair of the rtexp combined tree (9e943139c9 + CI-only commits) on Ivan's compiler (SFPI prerelease
+  # 0b10-ivan-rebuild, as the regen's Ivan jobs), one build, one job, one runner (tools/rtexp/wan_e2e_abba.sh):
+  # baseline 1.0 (= f71aabd8dc 1.0: WAN_RING_Q_CHUNK=128, WAN_LINEAR_FUSED_AGMM=0, WAN_LINEAR_FUSED_MMRS=0, TT_LLK2=0)
+  # against combined 2.0 with LoFi P x V (tree defaults, TT_LLK2=1), LLK Study protocol (2 processes per leg, each a
+  # warm-up + 3 timed videos) in ABBA order; then one timed video of baseline 2.0 (f71aabd8dc 2.0) for its final latent,
+  # the pipeline test with its CLIP gate for both legs, and the final-latent comparisons (measured, never gated).
+  # Timeout: first process ~65 min (weight cache + JIT), first 2.0 process ~40, others ~25, single ~20, 2 CLIP ~16:
+  # ~190 min, +55% = 300 (inside GitHub's 360-min job cap).
+  cmd: |
+    python3 tools/rtexp/ci_copy_guard.py "TT-DiT Wan2.2-T2V-A14B e2e tests (rtexp primary)" 2 3 || { rc=$?; if [ $rc = 3 ]; then echo "REGEN_DONE decoy"; exit 0; fi; }
+    bash tools/rtexp/wan_e2e_abba.sh --order "base1:1 c2on:1 c2on:2 base1:2" --single "base2" --clip "base1 c2on" --compare "c2on:base1 c2on:base2"
+  model: wan-2.2-t2v
+  model_family: Wan
+  skus:
+    bh_quietbox_2:
+      timeout: 300
+      tier: 1
+      release_ready: true
+  owner_id: ""
+  team: models
+  budget_type: e2e
+
+- name: TT-DiT Wan2.2-T2V-A14B e2e tests (rtexp primary) (copy 3)
+  # CI-ONLY (LLK 2.0 rtexp, not for merge). Three guarded copies of this entry (pattern of the LLK 2.0 regen's
+  # dac9e54559): runner qb2-120-p03t03 fails every job before its first step and labels cannot exclude it, so the
+  # first copy that starts on a healthy runner runs; the others exit as decoys (tools/rtexp/ci_copy_guard.py).
+  # Primary pair of the rtexp combined tree (9e943139c9 + CI-only commits) on Ivan's compiler (SFPI prerelease
+  # 0b10-ivan-rebuild, as the regen's Ivan jobs), one build, one job, one runner (tools/rtexp/wan_e2e_abba.sh):
+  # baseline 1.0 (= f71aabd8dc 1.0: WAN_RING_Q_CHUNK=128, WAN_LINEAR_FUSED_AGMM=0, WAN_LINEAR_FUSED_MMRS=0, TT_LLK2=0)
+  # against combined 2.0 with LoFi P x V (tree defaults, TT_LLK2=1), LLK Study protocol (2 processes per leg, each a
+  # warm-up + 3 timed videos) in ABBA order; then one timed video of baseline 2.0 (f71aabd8dc 2.0) for its final latent,
+  # the pipeline test with its CLIP gate for both legs, and the final-latent comparisons (measured, never gated).
+  # Timeout: first process ~65 min (weight cache + JIT), first 2.0 process ~40, others ~25, single ~20, 2 CLIP ~16:
+  # ~190 min, +55% = 300 (inside GitHub's 360-min job cap).
+  cmd: |
+    python3 tools/rtexp/ci_copy_guard.py "TT-DiT Wan2.2-T2V-A14B e2e tests (rtexp primary)" 3 3 || { rc=$?; if [ $rc = 3 ]; then echo "REGEN_DONE decoy"; exit 0; fi; }
+    bash tools/rtexp/wan_e2e_abba.sh --order "base1:1 c2on:1 c2on:2 base1:2" --single "base2" --clip "base1 c2on" --compare "c2on:base1 c2on:base2"
+  model: wan-2.2-t2v
+  model_family: Wan
+  skus:
+    bh_quietbox_2:
+      timeout: 300
+      tier: 1
+      release_ready: true
+  owner_id: ""
+  team: models
+  budget_type: e2e
+
+- name: TT-DiT Wan2.2-T2V-A14B e2e tests (rtexp secondary)
+  # CI-ONLY (LLK 2.0 rtexp, not for merge). Three guarded copies of this entry (pattern of the LLK 2.0 regen's
+  # dac9e54559): runner qb2-120-p03t03 fails every job before its first step and labels cannot exclude it, so the
+  # first copy that starts on a healthy runner runs; the others exit as decoys (tools/rtexp/ci_copy_guard.py).
+  # Secondary legs of the rtexp combined tree on Ivan's compiler, same build and protocol as the primary entry, own
+  # job (another runner): baseline 1.0 (as in the primary entry), combined 1.0 (tree defaults, TT_LLK2=0) and combined
+  # 2.0 with LoFi off (LLK2_SDPA_DEFINES=LLK2_SDPA_NO_Q8_TUNE, TT_LLK2=1), processes in A B C C B A order; then the
+  # pipeline test with its CLIP gate for the two combined legs and the final-latent comparisons (never gated).
+  # Timeout: ~65 + 25 + 40 + 3 x 25 + 2 CLIP ~16 = ~220 min, +50% = 330 (inside GitHub's 360-min job cap).
+  cmd: |
+    python3 tools/rtexp/ci_copy_guard.py "TT-DiT Wan2.2-T2V-A14B e2e tests (rtexp secondary)" 1 3 || { rc=$?; if [ $rc = 3 ]; then echo "REGEN_DONE decoy"; exit 0; fi; }
+    bash tools/rtexp/wan_e2e_abba.sh --order "base1:1 c1:1 c2off:1 c2off:2 c1:2 base1:2" --clip "c1 c2off" --compare "c1:base1 c2off:c1"
+  model: wan-2.2-t2v
+  model_family: Wan
+  skus:
+    bh_quietbox_2:
       timeout: 330
       tier: 1
       release_ready: true
-  owner_id: U0ATR08RCQ0 # James Lee
+  owner_id: ""
+  team: models
+  budget_type: e2e
+
+- name: TT-DiT Wan2.2-T2V-A14B e2e tests (rtexp secondary) (copy 2)
+  # CI-ONLY (LLK 2.0 rtexp, not for merge). Three guarded copies of this entry (pattern of the LLK 2.0 regen's
+  # dac9e54559): runner qb2-120-p03t03 fails every job before its first step and labels cannot exclude it, so the
+  # first copy that starts on a healthy runner runs; the others exit as decoys (tools/rtexp/ci_copy_guard.py).
+  # Secondary legs of the rtexp combined tree on Ivan's compiler, same build and protocol as the primary entry, own
+  # job (another runner): baseline 1.0 (as in the primary entry), combined 1.0 (tree defaults, TT_LLK2=0) and combined
+  # 2.0 with LoFi off (LLK2_SDPA_DEFINES=LLK2_SDPA_NO_Q8_TUNE, TT_LLK2=1), processes in A B C C B A order; then the
+  # pipeline test with its CLIP gate for the two combined legs and the final-latent comparisons (never gated).
+  # Timeout: ~65 + 25 + 40 + 3 x 25 + 2 CLIP ~16 = ~220 min, +50% = 330 (inside GitHub's 360-min job cap).
+  cmd: |
+    python3 tools/rtexp/ci_copy_guard.py "TT-DiT Wan2.2-T2V-A14B e2e tests (rtexp secondary)" 2 3 || { rc=$?; if [ $rc = 3 ]; then echo "REGEN_DONE decoy"; exit 0; fi; }
+    bash tools/rtexp/wan_e2e_abba.sh --order "base1:1 c1:1 c2off:1 c2off:2 c1:2 base1:2" --clip "c1 c2off" --compare "c1:base1 c2off:c1"
+  model: wan-2.2-t2v
+  model_family: Wan
+  skus:
+    bh_quietbox_2:
+      timeout: 330
+      tier: 1
+      release_ready: true
+  owner_id: ""
+  team: models
+  budget_type: e2e
+
+- name: TT-DiT Wan2.2-T2V-A14B e2e tests (rtexp secondary) (copy 3)
+  # CI-ONLY (LLK 2.0 rtexp, not for merge). Three guarded copies of this entry (pattern of the LLK 2.0 regen's
+  # dac9e54559): runner qb2-120-p03t03 fails every job before its first step and labels cannot exclude it, so the
+  # first copy that starts on a healthy runner runs; the others exit as decoys (tools/rtexp/ci_copy_guard.py).
+  # Secondary legs of the rtexp combined tree on Ivan's compiler, same build and protocol as the primary entry, own
+  # job (another runner): baseline 1.0 (as in the primary entry), combined 1.0 (tree defaults, TT_LLK2=0) and combined
+  # 2.0 with LoFi off (LLK2_SDPA_DEFINES=LLK2_SDPA_NO_Q8_TUNE, TT_LLK2=1), processes in A B C C B A order; then the
+  # pipeline test with its CLIP gate for the two combined legs and the final-latent comparisons (never gated).
+  # Timeout: ~65 + 25 + 40 + 3 x 25 + 2 CLIP ~16 = ~220 min, +50% = 330 (inside GitHub's 360-min job cap).
+  cmd: |
+    python3 tools/rtexp/ci_copy_guard.py "TT-DiT Wan2.2-T2V-A14B e2e tests (rtexp secondary)" 3 3 || { rc=$?; if [ $rc = 3 ]; then echo "REGEN_DONE decoy"; exit 0; fi; }
+    bash tools/rtexp/wan_e2e_abba.sh --order "base1:1 c1:1 c2off:1 c2off:2 c1:2 base1:2" --clip "c1 c2off" --compare "c1:base1 c2off:c1"
+  model: wan-2.2-t2v
+  model_family: Wan
+  skus:
+    bh_quietbox_2:
+      timeout: 330
+      tier: 1
+      release_ready: true
+  owner_id: ""
   team: models
   budget_type: e2e
 
