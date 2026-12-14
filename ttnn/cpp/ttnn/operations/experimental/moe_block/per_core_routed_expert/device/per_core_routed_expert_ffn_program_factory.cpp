@@ -61,6 +61,7 @@ uint32_t row_ids_bytes(uint32_t unit_tiles) { return tt::round_up(unit_tiles * T
 // MOE_EXPERT_OPTS bits (experimental_options)
 constexpr uint32_t OPT_PROF = 1;      // per-core cycle counters (expert_prof.hpp)
 constexpr uint32_t OPT_PREFETCH = 2;  // the reader takes the next unit early and gathers its x rows meanwhile
+constexpr uint32_t OPT_PROF_FINE = 4;  // with OPT_PROF: per dest acquire matmul / activation / pack times (pipe drains)
 
 }  // namespace
 
@@ -207,6 +208,7 @@ tt::tt_metal::ProgramDescriptor PerCoreRoutedExpertFfnProgramFactory::create_des
         {"swiglu_oai", op.activation == RoutedExpertActivation::SwiGluOai ? 1u : 0u},
         {"prof", (options & OPT_PROF) != 0 ? 1u : 0u},
         {"prefetch", (options & OPT_PREFETCH) != 0 ? 1u : 0u},
+        {"prof_fine", (options & OPT_PROF_FINE) != 0 ? 1u : 0u},
     };
 
     // Without x_row_index its accessor slot holds x's args and its address 0 (never read).

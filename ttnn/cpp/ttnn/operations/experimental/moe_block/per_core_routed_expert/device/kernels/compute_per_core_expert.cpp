@@ -43,6 +43,7 @@ constexpr uint32_t MT = get_named_compile_time_arg_val("unit_tiles");
 constexpr uint32_t DN_CT = get_named_compile_time_arg_val("down_pack_tiles");  // down output tiles per dest acquire
 constexpr bool SWIGLU_OAI = get_named_compile_time_arg_val("swiglu_oai") != 0;
 constexpr bool PROF = get_named_compile_time_arg_val("prof") != 0;
+constexpr bool FINE = PROF && get_named_compile_time_arg_val("prof_fine") != 0;
 
 constexpr uint32_t NUM_BLOCKS = get_named_compile_time_arg_val("num_blocks");
 constexpr uint32_t GU_WIDTH = 2 * NB;
@@ -99,10 +100,24 @@ void kernel_main() {
     CircularBuffer cbxrm(cb_x_rm), cbgu(cb_gate_up), cbdn(cb_down), cbx(cb_x), cbh(cb_hidden), cbpart(cb_partial),
         cbout(cb_out), cbplan(cb_plan);
     // slots (each thread its own): 2 unit page waits, 3 tilize phase, 4 x row waits, 5 weight block waits, 6 gate / up
-    // phase, 7 down phase, 8 untilize phase, 9 dest waits in gate / up (math: acquire, pack: wait), 10 dest waits in
-    // down, 11 activation (pack), 12 hidden waits, 13 units, 14 row tiles, 15 output room waits
+    // phase, 7 down phase, 8 untilize phase, 9 / 10 / 11 see FINE, 12 hidden waits, 13 units, 14 row tiles, 15 output
+    // room waits
     expert_prof::Counters<PROF> pc;
     uint32_t tp = 0;  // phase start
+    // FINE (profiling only): per dest acquire, the thread's pipe drained before and after its work, slot 9 the gate /
+    // up matmul (math) or activation (pack), 10 the down matmul (math) or down packs (pack), 11 the hidden packs
+    const auto fine_mark = [&]() {
+        if constexpr (FINE) {
+            ckernel::tensix_sync();
+            pc.mark();
+        }
+    };
+    const auto fine_add = [&](uint32_t k) {
+        if constexpr (FINE) {
+            ckernel::tensix_sync();
+            pc.add(k);
+        }
+    };
     // units one page each from the reader (the work queue), up to a page with no row tiles
     while (true) {
         pc.mark();
@@ -158,15 +173,20 @@ void kernel_main() {
             for (uint32_t m = 0; m < mt; ++m) {
                 for (uint32_t s = 0; s < NB / 2; ++s) {
                     tile_regs_acquire();
+                    fine_mark();
                     matmul_block_k(cb_x, cb_gate_up, m * DT, 4 * s, 0, 0, 4, 1, DT, DT, GU_WIDTH);
+                    MATH(fine_add(9));
                     tile_regs_commit();
                     tile_regs_wait();
+                    fine_mark();
                     PACK(TT_SETC16(DEST_TARGET_REG_CFG_MATH_Offset_ADDR32, ckernel::packer::get_packer_dest_offset()));
                     PACK((glu(0, 1, 0)));
                     PACK((glu(2, 3, 2)));
+                    PACK(fine_add(9));
                     PACK(TTI_STALLWAIT(p_stall::STALL_PACK, p_stall::WAIT_SFPU));
                     pack_tile<true>(0, cb_hidden, m * NB + 2 * s);
                     pack_tile<true>(2, cb_hidden, m * NB + 2 * s + 1);
+                    PACK(fine_add(11));
                     tile_regs_release();
                 }
             }
@@ -187,12 +207,16 @@ void kernel_main() {
             for (uint32_t m = 0; m < mt; ++m) {
                 for (uint32_t c = 0; c < DT; c += DN_CT) {
                     tile_regs_acquire();
+                    fine_mark();
                     matmul_block_k(cb_hidden, cb_down, m * NB, c, 0, 0, DN_CT, 1, NB, NB, DT);
+                    MATH(fine_add(10));
                     tile_regs_commit();
                     tile_regs_wait();
+                    fine_mark();
                     for (uint32_t i = 0; i < DN_CT; ++i) {
                         pack_tile<true>(i, cb_partial, m * DT + c + i);
                     }
+                    PACK(fine_add(10));
                     tile_regs_release();
                 }
             }

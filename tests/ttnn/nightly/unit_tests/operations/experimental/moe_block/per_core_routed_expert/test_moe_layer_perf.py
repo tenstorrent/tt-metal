@@ -447,7 +447,8 @@ def test_moe_experts_opts(mesh_device, device_params, rows, precision):
     """The experts on the layer's inputs (split front, as MAGI-2 runs them) under each MOE_EXPERT_OPTS value of
     MOE_EXPERT_AB (comma- or colon-separated, default "0"): output bit-identical to the first value's, and the traced time of
     each value, the values interleaved over MOE_EXPERT_ROUNDS rounds (default 3). lp: bf8 expert weights and LoFi.
-    MOE_EXPERTS_PROFILE=1: only a few eager calls per value (for the device profiler), no timing."""
+    MOE_EXPERTS_PROFILE=1: only a few eager calls per value (for the device profiler), no timing; values with bit 0
+    are repeated with bit 2 (per-acquire counters)."""
     layer = Layer(mesh_device, rows)
     if precision == "lp":
         layer.w_gate, layer.w_up, layer.w_down = (
@@ -474,6 +475,8 @@ def test_moe_experts_opts(mesh_device, device_params, rows, precision):
     saved = os.environ.get("MOE_EXPERT_OPTS")
     try:
         if os.environ.get("MOE_EXPERTS_PROFILE"):
+            # each value with the counters (bit 0) is run again with the per-acquire counters (bit 2) as well
+            values += [v | 4 for v in values if v & 1 and not v & 4]
             for v in values:
                 set_expert_opts(v)
                 for _ in range(3):
