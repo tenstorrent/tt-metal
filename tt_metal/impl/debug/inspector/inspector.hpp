@@ -7,8 +7,11 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <string_view>
+#include <vector>
 #include "impl/context/context_types.hpp"
 #include "impl/program/program_impl.hpp"
+#include <tt-metalium/experimental/inspector.hpp>
 #include <tt-metalium/memory/tensor/spec/tensor_spec.hpp>
 #include <tt-metalium/vocabulary/mesh_trace_id.hpp>
 #include "impl/dispatch/dispatch_core_common.hpp"
@@ -26,6 +29,8 @@ struct MeshCoreCoord;
 namespace inspector {
 class Data;
 class RpcServer;  // NOLINT(cppcoreguidelines-virtual-class-destructor)
+struct OperationTensorData;
+struct RecordedOperationTensors;
 }  // namespace inspector
 
 class Inspector {
@@ -71,13 +76,30 @@ public:
     static void global_semaphore_created(const distributed::MeshBuffer* buffer, const CoreRangeSet& cores) noexcept;
     static void global_semaphore_reset(const distributed::MeshBuffer* buffer, uint32_t value) noexcept;
 
+    static void set_tensor_lookup(experimental::inspector::TensorLookup lookup) noexcept;
+    static experimental::inspector::TensorLookup get_tensor_lookup() noexcept;
+    static bool tensor_created(
+        const void* key, uint64_t tensor_id, int mesh_id, const distributed::MeshBuffer* memory) noexcept;
+    static void tensor_destroyed(const void* key) noexcept;
+
     static void emit_debug_entry(
         const distributed::MeshWorkloadImpl* mesh_workload,
         uint64_t runtime_id,
         std::string_view operation_name,
-        std::vector<TensorSpec> tensor_specs,
-        std::optional<distributed::MeshTraceId> trace_id = std::nullopt) noexcept;
+        std::vector<inspector::OperationTensorData> tensors,
+        std::optional<distributed::MeshTraceId> trace_id = std::nullopt,
+        std::optional<uint64_t> tensor_id_counter = std::nullopt) noexcept;
     static void release_trace(distributed::MeshTraceId trace_id) noexcept;
+    // The recorded tensors among an operation's, by their keys; nothing if no tensors are recorded.
+    static std::optional<inspector::RecordedOperationTensors> recorded_operation_tensors(
+        const std::vector<const void*>& keys) noexcept;
+    // The programs of an operation that ttnn launched: when (as an id above every tensor recorded by then), as which
+    // operation, and on which MeshDevice.
+    static void programs_launched(
+        const std::vector<uint64_t>& program_ids,
+        uint64_t runtime_id,
+        uint64_t tensor_id_counter,
+        int mesh_id) noexcept;
 
     // static method for logging dispatch core info
     static void set_dispatch_core_info(

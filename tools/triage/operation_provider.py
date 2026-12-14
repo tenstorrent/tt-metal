@@ -32,7 +32,7 @@ Owner:
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from dispatcher_data import run as get_dispatcher_data, DispatcherData, DispatcherCoreData
 from inspector_data import run as get_inspector_data, InspectorData
@@ -74,6 +74,10 @@ class OperationInfo:
     name: str
     parameters: str
     trace_id: int | None
+    # (tensor id, is output, place among the inputs or outputs): inputs, then outputs
+    tensors: list[tuple[int, bool, int]] = field(default_factory=list)
+    # At its launch, an id above every tensor recorded by then: its kernel args mean older ones; None if not known
+    tensor_id_counter: int | None = None
 
     @staticmethod
     def empty() -> "OperationInfo":
@@ -124,6 +128,7 @@ class RunningOperationAggregation:
         previous_host_assigned_id: int | None = None,
         previous_operation_name: str = "",
         previous_operation_parameters: str = "",
+        operation_tensors: list[tuple[int, bool, int]] | None = None,
     ):
         self.host_assigned_id = host_assigned_id
         self.operation_name = operation_name
@@ -132,6 +137,7 @@ class RunningOperationAggregation:
         self.previous_host_assigned_id = previous_host_assigned_id
         self.previous_operation_name = previous_operation_name
         self.previous_operation_parameters = previous_operation_parameters
+        self.operation_tensors = operation_tensors or []
         self.core_locations: set[str] = set()
         self.device_labels: set[str] = set()
         self.kernels: dict[int, RunningKernel] = {}
@@ -162,6 +168,8 @@ def _build_runtime_id_map(inspector_data: InspectorData) -> OperationRuntimeMap:
                 name=entry.operationName,
                 parameters=entry.operationParameters,
                 trace_id=trace_id,
+                tensors=[(int(t.tensorId), bool(t.isOutput), int(t.position)) for t in entry.tensors],
+                tensor_id_counter=int(entry.tensorIdCounter) or None,
             )
         log_check(True, f"Built runtime_id map with {len(runtime_id_map)} operation(s)")
     except Exception as e:
@@ -262,6 +270,7 @@ def run(args, context: Context) -> RunningOpsAggregation:
                     prev_runtime_id if prev_runtime_id and prev_runtime_id > 0 else None,
                     prev_op_info.name,
                     prev_op_info.parameters,
+                    op_info.tensors,
                 ),
             )
 

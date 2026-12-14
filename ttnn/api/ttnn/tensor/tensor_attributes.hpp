@@ -19,6 +19,7 @@ public:
     TensorAttributes(TensorAttributes&&) = default;
     TensorAttributes& operator=(const TensorAttributes&) = default;
     TensorAttributes& operator=(TensorAttributes&&) = default;
+    ~TensorAttributes();  // drops the tensor's Inspector record, if it has one
 
     // Getters and setters.
     const Storage& get_storage() const;

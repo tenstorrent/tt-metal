@@ -82,11 +82,83 @@ struct ProgramData {
     semaphores @4 :List(SemaphoreData);
 }
 
+# A named kernel arg and its value: a compile-time arg, a common runtime arg, or a runtime arg on some cores.
+struct NamedKernelArg {
+    name @0 :Text;
+    value @1 :UInt32;
+    isRuntime @2 :Bool;  # set at each launch: the value from the last one
+    cores @3 :List(LogicalCoord);  # the cores a runtime arg has this value on; empty: all of the kernel's cores
+}
+
+struct KernelNamedArgs {
+    watcherKernelId @0 :Int32;
+    coreRanges @1 :List(LogicalCoreRange);  # the kernel's cores
+    args @2 :List(NamedKernelArg);
+}
+
+# The named kernel args of a program ttnn launched, and when it last launched it, in ttnn's tensor ids.
+struct ProgramNamedArgs {
+    programId @0 :UInt64;
+    runtimeId @1 :UInt64;  # its last launch, as MeshWorkloadRuntimeEntry.runtimeId
+    tensorIdCounter @2 :UInt64;  # at its last launch: above the id of every tensor recorded by then
+    meshId @3 :Int32;  # the MeshDevice of its last launch, as TensorRecord.meshId; -1 if not known
+    kernels @4 :List(KernelNamedArgs);
+}
+
 struct GlobalSemaphoreRecord {
     address @0 :UInt64;
     coreRanges @1 :List(LogicalCoreRange);
     chipIds @2 :List(UInt32);  # metal device ids this rank owns
     resetValue @3 :Int64;  # last value the host wrote (initial value or reset), -1 if none
+}
+
+# Pages of a tensor that are contiguous on one core.
+# Page i is at address + i * alignedPageSize and is tensor page hostPageStart + i * hostPageStride.
+struct TensorRegion {
+    coreX @0 :UInt32;  # logical for L1; DRAM: the bank's endpoint for NOC0, in NOC0 coordinates
+    coreY @1 :UInt32;
+    isDram @2 :Bool;
+    address @3 :UInt64;  # of the first page, bank offset included
+    hostPageStart @4 :UInt32;
+    numPages @5 :UInt32;
+    hostPageStride @6 :UInt32;
+    hasShardCore @7 :Bool;
+    shardCore @8 :LogicalCoord;  # core that owns the shard; for DRAM, (bank, 0)
+    noc1CoreX @9 :UInt32;  # DRAM: the bank's endpoint for NOC1, in NOC0 coordinates
+    noc1CoreY @10 :UInt32;
+    devicePage @11 :UInt32;  # sharded: position of the first page among its core's pages
+}
+
+struct TensorChipRegions {
+    chipId @0 :UInt32;
+    regions @1 :List(TensorRegion);
+}
+
+struct TensorRecord {
+    tensorId @0 :UInt64;  # ttnn's tensor id when the tensor was made (tensor.tensor_id in Python, unless given a new one)
+    address @1 :UInt64;  # MeshBuffer address; 0 for a per-core allocated tensor (each core's is in the regions)
+    dataType @2 :Text;  # e.g. BFLOAT16
+    layout @3 :Text;  # ROW_MAJOR or TILE
+    bufferType @4 :Text;  # DRAM, L1 or L1_SMALL
+    memoryLayout @5 :Text;  # e.g. HEIGHT_SHARDED
+    logicalShape @6 :List(UInt32);
+    paddedShape @7 :List(UInt32);
+    physicalShape @8 :List(UInt32);  # [height, width] the pages cover
+    tileShape @9 :List(UInt32);
+    faceShape @10 :List(UInt32);
+    transposeWithinFace @11 :Bool;  # tile flags; false for ROW_MAJOR
+    transposeOfFaces @12 :Bool;
+    pageSize @13 :UInt64;  # bytes of data in a page
+    alignedPageSize @14 :UInt64;  # bytes between pages
+    numPages @15 :UInt32;  # per device
+    shardShapeInPages @16 :List(UInt32);  # N-D, not squeezed; empty if not sharded or not known
+    chipIds @17 :List(UInt32);  # metal device ids on this rank that hold it
+    regions @18 :List(TensorRegion);  # when the same on every device
+    chipRegions @19 :List(TensorChipRegions);  # otherwise, one entry per device
+    meshId @20 :Int32;  # the MeshDevice it was made on
+    # The first tensor recorded in the memory it was made in, if another one: it is a view of that tensor, as a reshape
+    # of an op's result is. All ones if none.
+    viewOf @21 :UInt64 = 0xffffffffffffffff;
 }
 
 struct MeshDeviceData {
@@ -125,12 +197,21 @@ struct MeshSocketRecord {
     peerIsHost @9 :Bool;
 }
 
+# A tensor of an operation.
+struct OperationTensorRecord {
+    tensorId @0 :UInt64;  # as in TensorRecord; its current id if it is not recorded, like a host tensor
+    isOutput @1 :Bool;
+    position @2 :UInt32;  # among the inputs, or outputs; an input that is also an output is left out but counted
+}
+
 struct MeshWorkloadRuntimeEntry {
     workloadId @0 :UInt64;
     runtimeId @1 :UInt64;
     operationName @2 :Text;
     operationParameters @3 :Text;
     traceId @4 :UInt32 = 0xFFFFFFFF;
+    tensors @5 :List(OperationTensorRecord);  # inputs, then outputs; empty if not captured
+    tensorIdCounter @6 :UInt64;  # at its launch: above the id of every tensor recorded by then; 0 if not known
 }
 
 # Build environment info for a specific device
@@ -297,4 +378,10 @@ interface Inspector {
 
     # Get GlobalSemaphores currently alive.
     getGlobalSemaphores @12 () -> (semaphores :List(GlobalSemaphoreRecord));
+
+    # Get the device tensors that exist and whose memory is allocated, with where their pages are.
+    getTensors @13 () -> (tensors :List(TensorRecord));
+
+    # Get the named kernel args of the programs ttnn launched, with their values, for naming tensors.
+    getProgramNamedArgs @14 () -> (programs :List(ProgramNamedArgs));
 }

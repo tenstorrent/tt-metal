@@ -6,6 +6,7 @@
 #include "ttnn/tensor/tensor_attributes.hpp"
 
 #include <tt-metalium/experimental/distributed_tensor/distributed_tensor_apis.hpp>
+#include <tt-metalium/experimental/inspector.hpp>
 #include <tt_stl/overloaded.hpp>
 
 namespace ttnn {
@@ -16,6 +17,8 @@ using tt::tt_metal::TensorTopology;
 TensorAttributes::TensorAttributes(HostStorage storage) : storage_(std::move(storage)) {}
 
 TensorAttributes::TensorAttributes(DeviceStorage storage) : storage_(std::move(storage)) {}
+
+TensorAttributes::~TensorAttributes() { tt::tt_metal::experimental::inspector::TensorDestroyed(this); }
 
 const Storage& TensorAttributes::get_storage() const { return storage_; }
 Storage& TensorAttributes::get_storage() { return storage_; }
