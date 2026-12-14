@@ -731,6 +731,64 @@ def test_quasar_pad_tile_block_float_nonzero_fill(dtype, shape, padding, device)
     assert torch.equal(ttnn.to_torch(output), expected)
 
 
+# A nonzero pad value through each factory but the width-only one: (layout, use_multicore, HEIGHT_SHARDED). The pad
+# value is packed per dtype; a FLOAT32 one is its own bits, not two bfloat16 halves.
+_QUASAR_PAD_VALUE_FACTORY_CASES = {
+    "rm_default": (ttnn.ROW_MAJOR_LAYOUT, True, False),
+    "rm_single_core": (ttnn.ROW_MAJOR_LAYOUT, False, False),
+    "rm_height_only": (ttnn.ROW_MAJOR_LAYOUT, True, True),
+    "tile_multicore": (ttnn.TILE_LAYOUT, True, False),
+    "tile_single_core": (ttnn.TILE_LAYOUT, False, False),
+}
+_QUASAR_PAD_VALUE_DTYPES = {
+    "bfloat16": (ttnn.bfloat16, torch.bfloat16, -2.5),
+    "float32": (ttnn.float32, torch.float32, -2.5),
+    "int32": (ttnn.int32, torch.int32, -5.0),
+    "uint16": (ttnn.uint16, torch.int32, 7.0),
+}
+
+
+@pytest.mark.parametrize(
+    "dtype",
+    [
+        pytest.param(name, marks=pytest.mark.skipif(is_quasar(), reason="Quasar DFBs don't take UInt16"))
+        if name == "uint16"
+        else name
+        for name in _QUASAR_PAD_VALUE_DTYPES
+    ],
+)
+@pytest.mark.parametrize("factory", list(_QUASAR_PAD_VALUE_FACTORY_CASES))
+def test_quasar_pad_nonzero_value_each_factory(device, factory, dtype):
+    layout, use_multicore, height_sharded = _QUASAR_PAD_VALUE_FACTORY_CASES[factory]
+    tt_dtype, torch_dtype, value = _QUASAR_PAD_VALUE_DTYPES[dtype]
+    torch.manual_seed(0)
+    memory_config, output_memory_config = ttnn.DRAM_MEMORY_CONFIG, None
+    if height_sharded:
+        # Rows of 16 on cores (0, 0) and (1, 0), padded in height only.
+        shape, padding = (1, 1, 64, 16), ((0, 0), (0, 0), (0, 32), (0, 0))
+        cores = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(1, 0))})
+
+        def height_sharded_config(shard_height):
+            shard_spec = ttnn.ShardSpec(cores, (shard_height, 16), ttnn.ShardOrientation.ROW_MAJOR)
+            return ttnn.MemoryConfig(ttnn.TensorMemoryLayout.HEIGHT_SHARDED, ttnn.BufferType.L1, shard_spec)
+
+        memory_config, output_memory_config = height_sharded_config(32), height_sharded_config(48)
+    elif layout == ttnn.TILE_LAYOUT:
+        shape, padding = (1, 2, 32, 64), ((0, 0), (0, 1), (0, 32), (0, 64))
+    else:
+        shape, padding = (1, 2, 30, 16), ((0, 0), (0, 1), (0, 2), (0, 16))
+    torch_input = torch.randint(0, 100, shape, dtype=torch.int32).to(torch_dtype)
+    tt_input = ttnn.from_torch(torch_input, dtype=tt_dtype, layout=layout, device=device, memory_config=memory_config)
+
+    tt_output = ttnn.experimental.quasar.pad(
+        tt_input, padding=padding, value=value, use_multicore=use_multicore, memory_config=output_memory_config
+    )
+
+    torch_padding = [size for before_after in reversed(padding) for size in before_after]
+    expected = torch.nn.functional.pad(torch_input, torch_padding, value=value)
+    assert_equal(expected, ttnn.to_torch(tt_output).to(torch_dtype))
+
+
 def test_quasar_pad_tile_rank1(device):
     torch_input_tensor = torch.rand(40, dtype=torch.bfloat16)
     tt_input = ttnn.from_torch(torch_input_tensor, layout=ttnn.TILE_LAYOUT, device=device)
