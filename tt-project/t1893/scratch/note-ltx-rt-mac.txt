@@ -6,7 +6,8 @@ Whole clip, fresh | warm | gap to 8.0 s (fresh, warm):
 - Flash text: 10.05 | 9.85 s | +2.05, +1.85
 - Flash first + last: 10.82 | 10.30 s | +2.82, +2.30
 - Flash first + last + voice (host load 8-10, not clean): 11.86 | 11.22 s | +3.86, +3.22
-@@L34@@
+- LightX2V first + last as served (fresh clip at host load 8-10, not clean): 12.37 | 11.76 s | +4.37, +3.76; stages as Flash first + last
+- ErosMax stream recipe, 4 small + 2 full forwards, first + last (warm clip not clean): 8.85 | 8.35 s | +0.85, +0.35. Its stages: text encode 0.20 (prompt without the pictures), picture read + prep 0.07 on every clip, picture encode 0.25 fresh. A stream has a new start picture on every clip, so it pays the picture stages each time.
 
 Stages before forward 1, fresh | same job again | third run | where:
 - text encode: 0.20 (text), 0.39 (with two pictures), 0.45 (with a voice) | the same | 0.003-0.03 | device. The prompt copy is kept on run 2 and used from run 3.
@@ -26,8 +27,9 @@ Cuts, named and not built here (seconds a clip):
 5. keep tables of the last few row counts: 0.03-0.06
 6. split and trim the unmarked 0.10-0.13 s: 0-0.10 on every clip (guess)
 7. warm each kind's path at worker load: the first first + last clip of a process took 14.10 s against 10.68 s for the next (3.4 s, once a kind)
+8. keep the prepared pictures by file: 0.03 (0.07 on the two-pass recipe), on pictures seen before
 
 Not measured: a prompt that crosses a 2048-row rung, a picture of another size or format, a serving worker's own reload of the voice encoder.
 
-Table: /home/smarton/fasth3/private/best-timings/FRESH-INPUT.md (blx04). Rows: /home/smarton/fasth3/private/best-timings/fresh-input/j*-results.jsonl. Kit that prints fresh beside warm: tt-project/harness/templates/broker-box/fresh_rows.py and stage_marks.py (harness commit cf5b9c79). Broker jobs @@JOBS@@.
+Table: /home/smarton/fasth3/private/best-timings/FRESH-INPUT.md (blx04). Rows: /home/smarton/fasth3/private/best-timings/fresh-input/j*-results.jsonl. Kit that prints fresh beside warm: tt-project/harness/templates/broker-box/fresh_rows.py and stage_marks.py (harness commit cf5b9c79). Broker jobs 219, 221, 225, 230 on yyz2-d30u08.
 [Authored by AI]
