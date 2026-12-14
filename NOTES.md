@@ -109,3 +109,37 @@ job1812.sh from the 1801 recipe; box folder /mnt/raid/smarton/fasth3-c21u08/t181
   `ttp detach dec1812 --lock yyz2-d35u02 -- ssh ... /mnt/raid/smarton/fasth3-d35u02/t1812/job1812.sh flash <tag> 570`,
   then the lightx2v job. Results to /home/smarton/fasth3/data/decode-bundle/. Then slop, ponytail (opus),
   `ttp checks --target origin/ltx-rt`, `ttp push --detach` from the land branch, notes (landed, SENT, ROWS), sulphur note.
+
+## State 19:15 PST (after compaction 8): Flash device job submitted, hand-off `waiting`
+
+- origin/ltx-rt tip 3813ba32da5b (tests only since e0173af8d3b3; the VAE file of e0173af8d3b3 is still today's).
+- Land branch `ttp/t1812-h3-decode-and-host-bundle-byte-equal-fol-land` head 7e3cde4ae487 (6657da7ef7be keyframe keep,
+  7e3cde4ae487 frame skip + clamp fold). Nothing pushed yet.
+- Driver commit 1c772dc29c0e (tt-project/t1812/drive1812.py, job1812.sh, cases1812.json): task branch only.
+- Box: lane yyz2-d35u02 (yyz2-c21u08 route down, port 2244 refused; yyz2-d30u08 held by task 1809).
+  On the box under /mnt/raid/smarton/fasth3-d35u02/t1812/: tree-7e3cde4ae487 (link-dest tree-b81e9c0ca24f, build
+  build-7521c0d87053, same build inputs), drive1812.py, job1812.sh, cases1812.json, vae_base_e0173af8d3b3.py.
+- Job 1 (Flash): `ttp detach dec1812 --lock yyz2-d35u02 -- ssh ... job1812.sh flash f1 570`, submitted 19:14 PST.
+  Log/rc: tt-project/state/runs/7133/dec1812.log, dec1812.rc. Rows on the box: t1812/out/f1/results.jsonl, run.log;
+  exported files t1812/out/f1/*.mp4. Exit 0 done, 7 stopped on time (rows stay), 6 failed, 75 busy, 3 missing file.
+
+### Exact next step (next wake)
+1. `cat tt-project/state/runs/7133/dec1812.rc; tail -30 .../dec1812.log`; copy `out/f1/results.jsonl` + `run.log` to
+   /home/smarton/fasth3/data/decode-bundle/f1/ (rsync from the box; the mp4s only if small, hashes are in the rows).
+   `bin/fasth3-box-hours add yyz2-d35u02 1812 <seconds> "decode bundle byte check, Flash"`.
+2. Judge rows: `decode:fl:<arm>` and `decode:t:<arm>` sha equal across base / fold / head (k of k), decode profile
+   parts (device, joining, other) per arm over the timed rows; `vae_encode` section of fl-miss against fl-hit
+   (keyframe keep); `encoder` section of fl-hit-newprompt / t-newprompt against the cached-prompt clips (row 10,
+   measured only); `export:*` file_sha base-a against base-b (is the container stable) and against head-a.
+   An `error` row on the head arm (5D slice/concat) or no gain from the frame skip: rework 7e3cde4ae487 to the clamp
+   fold only (new land head, CPU tests, re-stage, one more job) and say so.
+3. Job 2 (LightX2V): `ttp detach dec1812l --lock yyz2-d35u02 -- ssh ... job1812.sh lightx2v l1 570` (same pre-checks:
+   READY, no HOLD, `ttp lock --probe yyz2-d35u02`). If the land head changed, change W and the COMMIT guard in job1812.sh.
+4. Landing: `ttp slop --diff origin/ltx-rt..<land head>`, ponytail review (opus subagent, SKILL.md of
+   ~/.tt-project/lib/0.2.2279/skills/tt-ponytail-review), `ttp checks --target origin/ltx-rt`, numstat under 400,
+   `ttp push --detach` from the land branch, `ttp note "landed: <40-char sha> ..."`, `bin/fasth3-gap-row`,
+   note to sulphur (commit, seconds, off key MINIMAX_H3_KEYFRAME_REUSE=0, nothing to set), notes `SENT decode
+   bundle:` and `ROWS decode bundle:`, `tp-commit --check`, result.json with `message`.
+5. Not built, to report: prompt encode beside the picture encode (both are device waves on the same chips: no
+   byte-equal overlap to build; measured only); kernel-level fold of the small decode ops (C++ kernel + tree build:
+   `continue:` follow-up); host tail already on ltx-rt (task 903 via 957).
