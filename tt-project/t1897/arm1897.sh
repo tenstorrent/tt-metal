@@ -12,7 +12,7 @@ set -u
 WHAT=${1:-run}
 T=/mnt/raid/smarton/fasth3-d30u08; Q=$T/t1897
 W=$Q/tree; B=$T/build-a29b7b89691c
-FULL=11272af129835f4622df86a05e2200520be91465
+FULL=4fad409bc6e82be66d6f297c5d3a86d8dc178448
 O=$Q/out; P=f3-k002-
 V6=$T/t1890/out/v6/dump; V6S=$T/t1890/out/v6s/dump; SINK=$T/t1890/in/sink-text_audio-v6.npy
 case $WHAT in
