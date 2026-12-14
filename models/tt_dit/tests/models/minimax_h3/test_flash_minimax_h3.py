@@ -244,6 +244,7 @@ def test_a_built_pipeline_adopts_flash_and_release_puts_it_back(tmp_path, monkey
     pipeline = _built_base_pipeline()
     before = dict(vars(pipeline))
     assert pipeline._lowres_weights() is None and pipeline._select_bucket(77824, FIRST_LAST) == 82688
+    assert pipeline._reference_audio_pad_to_max_duration is True
     MiniMaxH3FlashPipeline.adopt(pipeline, flash_path=_toy_flash_folder(tmp_path))
 
     assert type(pipeline) is MiniMaxH3FlashPipeline
@@ -251,6 +252,7 @@ def test_a_built_pipeline_adopts_flash_and_release_puts_it_back(tmp_path, monkey
     assert pipeline._select_bucket(77824, FIRST_LAST) == 77824, "Flash's table-floor rung is served"
     # Its own name in the per-weights default tables: none of the plain model's rows apply to Flash.
     assert pipeline._lowres_weights() == pipeline._flash_digest != None  # noqa: E711
+    assert pipeline._reference_audio_pad_to_max_duration is False, "a reference voice is encoded at its own length"
 
     MiniMaxH3FlashPipeline.release(pipeline)
     assert type(pipeline) is MiniMaxH3Pipeline
@@ -691,8 +693,8 @@ def test_warmup_of_named_rungs_binds_them_all_then_captures_them_and_runs_nothin
             (79872, "audio", "capture"),
         ]
     assert set(pipeline._buckets) == set(requests) and (pipeline.trace_audio, pipeline._warming) == (True, False)
-    silence = (2, 1, pm.MINIMAX_H3_AUDIO_HOP)
-    assert encodes == [(silence, [])] + [(silence, ran)], "one encode a call, ahead of the binds"
+    padded = tuple(pm.pad_waveform_to_max_duration(torch.zeros(2, 1))[:, None].shape)
+    assert encodes == [(padded, [])] + [(padded, ran)], "one padded encode a call, ahead of the binds"
     pipeline.task = "t2va"
     pipeline.warmup(rungs=tuple(requests), rung_requests=requests)
     assert len(encodes) == 2, "a task with no reference audio loads and runs no encoder"

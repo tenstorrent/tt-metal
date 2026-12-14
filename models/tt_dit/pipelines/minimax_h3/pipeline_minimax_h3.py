@@ -206,6 +206,7 @@ from .references import (
     MINIMAX_H3_AUDIO_HOP,
     MINIMAX_H3_MAX_REFERENCE_AUDIO_LATENTS,
     encode_references,
+    pad_waveform_to_max_duration,
     prepare_references,
     reference_condition_shapes,
     split_condition_blocks,
@@ -1010,6 +1011,8 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
     # The `VAE_TILE_OVERLAP_32` jobs (latent frames, height, width) whose 32 px decode this pipeline has built.
     _overlap_32_built: frozenset[tuple[int, int, int]] = frozenset()
     transformer_file: Path | None = None
+    # Whether a reference soundtrack is encoded zero-padded to the fixed 604 hops (`encode_references`).
+    _reference_audio_pad_to_max_duration = True
     #: True: the ref2va audio encoder is a permanent row of the residency table (the vision tower's way): no module
     #: evicts it, so a new reference soundtrack pays no reload; its weights stay on device. None, with no word from
     #: the host: True beside a kept VAE (co-resident tasks, `vae_residency_mode` "keep") unless the denoise is traced
@@ -3239,6 +3242,7 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
                 raw_pixels=True,
                 encode_clips=vae.encode_clips if has_visual else None,
                 kept=self._reference_rows,
+                audio_pad_to_max_duration=self._reference_audio_pad_to_max_duration,
             )
         self._log(f"ref2va: reference encode {time.perf_counter() - encode_start:.2f} s")
 
@@ -3753,7 +3757,8 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
                 # A kept reference-audio encoder runs once here, at the one padded length every soundtrack is encoded
                 # at and before any capture: else the first soundtrack after a load pays its first forward.
                 with self._audio_ccl_transient():
-                    self._prepare_audio_encoder()(torch.zeros(MINIMAX_H3_AUDIO_CHANNELS, 1, MINIMAX_H3_AUDIO_HOP))
+                    silence = pad_waveform_to_max_duration(torch.zeros(MINIMAX_H3_AUDIO_CHANNELS, 1))
+                    self._prepare_audio_encoder()(silence[:, None])
             # The ladder walk goes before the rest: it is the only stage that can run out of DRAM (each rung's
             # forced request binds the DiT's buffers and compiles its own decodes on the way), and on a
             # memory-tight mesh an OOM should surface minutes after launch, not after the compile-only

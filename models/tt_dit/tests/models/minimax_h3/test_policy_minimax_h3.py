@@ -492,17 +492,34 @@ def test_encode_references_keeps_the_most_recent_rows_up_to_its_bound():
     assert encoders.calls == ["clip", "clip", "audio"]
 
 
-def test_encode_references_encodes_a_voice_at_its_own_length():
-    """The rows are the encoder's rows for the voice alone, zero-padded to a whole hop as the audio VAE's own
-    `encode` pads it: zeros sent after its last hop change the last rows of an encoder with more than one conv."""
-    hop, channels = references.MINIMAX_H3_AUDIO_HOP, 4
-    torch.manual_seed(0)
-    encoder = torch.nn.Sequential(
-        torch.nn.Conv1d(1, 2, 7, padding=3), torch.nn.Conv1d(2, channels, 2 * hop, stride=hop, padding=hop // 2)
-    ).requires_grad_(False)
-    waveform = torch.randn(2, 3 * hop - 100)
-    voice = rp.MiniMaxH3PreparedReference(kind="audio", has_audio=True, waveform=waveform)
+class _VoiceEncoder(torch.nn.Module):
+    """Two convs with a bias, as the audio encoder has many: rows near a waveform's end depend on what follows it.
+    With `pad_samples` it runs as the device encoder does, at that one length with the pad set to zero after each
+    conv, and returns the rows of the waveform's own length."""
 
+    def __init__(self, channels: int, pad_samples: int = 0):
+        super().__init__()
+        hop = references.MINIMAX_H3_AUDIO_HOP
+        torch.manual_seed(0)
+        self.convs = torch.nn.ModuleList(
+            [torch.nn.Conv1d(1, 2, 7, padding=3), torch.nn.Conv1d(2, channels, 2 * hop, stride=hop, padding=hop // 2)]
+        ).requires_grad_(False)
+        self.pad_samples, self.seen = pad_samples, []
+
+    def forward(self, waveform):
+        self.seen.append(waveform.shape[-1])
+        own = waveform.shape[-1]
+        x = torch.nn.functional.pad(waveform, (0, max(self.pad_samples - own, 0)))
+        for conv in self.convs:
+            x = conv(x)
+            own = own // conv.stride[0]
+            x[..., own:] = 0
+        return x[..., :own]
+
+
+def _encode_voice(waveform, encoder, **kwargs):
+    voice = rp.MiniMaxH3PreparedReference(kind="audio", has_audio=True, waveform=waveform)
+    channels = encoder.convs[-1].out_channels
     _, rows = references.encode_references(
         [voice],
         encode_clip=None,
@@ -513,11 +530,58 @@ def test_encode_references_encodes_a_voice_at_its_own_length():
         audio_latents_mean=[0.0] * channels,
         audio_latents_std=[1.0] * channels,
         audio_latent_channels=channels,
+        **kwargs,
     )
+    return rows, voice.num_audio_latents
 
-    own_length = encoder(torch.nn.functional.pad(waveform, (0, 100))[:, None])  # (2, C, 3)
-    assert voice.num_audio_latents == 3
-    assert torch.equal(rows, own_length.transpose(1, 2).reshape(-1, channels))
+
+_VOICE_HOPS = references.MINIMAX_H3_MAX_REFERENCE_AUDIO_LATENTS
+_VOICE_MAX = _VOICE_HOPS * references.MINIMAX_H3_AUDIO_HOP
+
+
+@pytest.mark.parametrize("samples", [204000, 203999, 204001, 165333, 799, _VOICE_MAX])
+def test_encode_references_voice_rows_by_pad_policy(samples):
+    """By default the voice goes to the encoder padded to 604 hops, as it always has. With the pad off (Flash) its
+    rows are those of an encode at its own length, zero-padded to a whole hop as the audio VAE's own `encode` pads
+    it, and the device encoder's way (604 hops, the pad set to zero after each conv) gives those same rows."""
+    hop, channels = references.MINIMAX_H3_AUDIO_HOP, 4
+    waveform = torch.randn(2, samples, generator=torch.Generator().manual_seed(samples))
+    hops = -(-samples // hop)
+    plain = _VoiceEncoder(channels)
+
+    def expected(padded):  # every row of its own length, the whole left channel then the whole right one
+        return plain(padded[:, None])[..., :hops].transpose(1, 2).reshape(2 * hops, channels)
+
+    at_max = expected(torch.nn.functional.pad(waveform, (0, _VOICE_MAX - samples)))
+    at_own = expected(torch.nn.functional.pad(waveform, (0, hops * hop - samples)))
+
+    encoder = _VoiceEncoder(channels)
+    assert torch.equal(_encode_voice(waveform, encoder)[0], at_max)
+    rows, num_latents = _encode_voice(waveform, encoder, audio_pad_to_max_duration=False)
+    assert encoder.seen == [_VOICE_MAX, hops * hop] and num_latents == hops
+    assert torch.equal(rows, at_own)
+    assert (samples == _VOICE_MAX) == torch.equal(at_own[-1], at_max[-1]), "the pad to 604 hops changes the last row"
+
+    one_shape = _VoiceEncoder(channels, pad_samples=_VOICE_MAX)
+    rows, _ = _encode_voice(waveform, one_shape, audio_pad_to_max_duration=False)
+    torch.testing.assert_close(rows, at_own, rtol=0, atol=1e-4)
+
+
+@pytest.mark.parametrize("samples", [0, _VOICE_MAX + 1])
+def test_encode_references_refuses_an_empty_or_too_long_voice_at_its_own_length(samples, expect_error):
+    with expect_error(AssertionError, "1 to 483200 are encoded"):
+        _encode_voice(torch.zeros(2, samples), _VoiceEncoder(4), audio_pad_to_max_duration=False)
+
+
+def test_encode_references_keeps_a_voice_once_per_pad_policy():
+    """A Flash pipeline adopts and releases a live base pipeline with its kept rows: neither reads the other's."""
+    waveform, encoder, kept = torch.randn(2, 2000), _VoiceEncoder(4), {}
+    base = _encode_voice(waveform, encoder, kept=kept)[0]
+    flash = _encode_voice(waveform, encoder, kept=kept, audio_pad_to_max_duration=False)[0]
+    assert encoder.seen == [_VOICE_MAX, 2400] and not torch.equal(base, flash)
+    assert torch.equal(_encode_voice(waveform, encoder, kept=kept)[0], base)
+    assert torch.equal(_encode_voice(waveform, encoder, kept=kept, audio_pad_to_max_duration=False)[0], flash)
+    assert len(encoder.seen) == 2, "the kept rows of each policy were read, not encoded again"
 
 
 @pytest.mark.parametrize("text,expected", [("16:9", (16, 9)), ("9:16", (9, 16)), ("1:1", (1, 1))])
