@@ -85,11 +85,11 @@ inline void eltwise_di_binary_func(
 // Set by init when each destination-reuse face must issue a non-accumulating phase 0 before its MOP run.
 static bool eltwise_binary_reuse_phase0 = false;
 
-/// ELWADD/ELWSUB with DEST_TO_SRCA need no Dest->SrcA move: the unpacker zeroes SrcA, so the op accumulates SrcB straight into Dest.
+/// ELWADD/ELWSUB with DEST_TO_SRCA (and ELWADD with DEST_TO_SRCB, which commutes, see eltwise_binary_reuse_dest_layout) need no Dest->SrcA move: the unpacker zeroes SrcA, so the op accumulates SrcB straight into Dest.
 template <EltwiseBinaryType ELTWISE_BINARY_TYPE, EltwiseBinaryReuseDestType reuse_dest>
 constexpr bool eltwise_binary_reuse_dest_move_free()
 {
-    return reuse_dest == EltwiseBinaryReuseDestType::DEST_TO_SRCA &&
+    return eltwise_binary_reuse_dest_layout<ELTWISE_BINARY_TYPE, reuse_dest>() == EltwiseBinaryReuseDestType::DEST_TO_SRCA &&
            (ELTWISE_BINARY_TYPE == EltwiseBinaryType::ELWADD || ELTWISE_BINARY_TYPE == EltwiseBinaryType::ELWSUB);
 }
 

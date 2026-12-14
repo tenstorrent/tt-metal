@@ -45,7 +45,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
     constexpr bool IS_32B_DEST_EN           = false;
     // The reuse MOP picks the engine itself; llk_unpack_A_init passes UNP_A and programs the BFD that MOP reads.
     constexpr std::uint8_t bfd_phase2 =
-        (REUSE_DEST_TYPE == EltwiseBinaryReuseDestType::DEST_TO_SRCA) ? ckernel::trisc::BFD_ID_UNP1 : ckernel::trisc::BFD_ID_UNP0;
+        (eltwise_binary_reuse_dest_layout<ELTWISE_BINARY_OP, REUSE_DEST_TYPE>() == EltwiseBinaryReuseDestType::DEST_TO_SRCA) ? ckernel::trisc::BFD_ID_UNP1 : ckernel::trisc::BFD_ID_UNP0;
     const ckernel::TensorShape tensor_shape = ckernel::tensor_shape_from_num_faces(TEST_FACE_R_DIM, num_faces);
 
     {
@@ -91,17 +91,17 @@ void run_kernel(RUNTIME_PARAMETERS params)
                 // Select the reuse-dest phase 2 MOP after phase 1 completes.
                 if constexpr (bfd_phase2 == ckernel::trisc::BFD_ID_UNP1)
                 {
-                    ckernel::trisc::program_bfd<ckernel::trisc::BFD_ID_UNP1>(tensor_shape, L1_ADDRESS(buffer_B[0]), formats.unpack_B_src);
+                    ckernel::trisc::program_bfd<ckernel::trisc::BFD_ID_UNP1>(tensor_shape, L1_ADDRESS((REUSE_DEST_TYPE == EltwiseBinaryReuseDestType::DEST_TO_SRCB ? buffer_A : buffer_B)[0]), REUSE_DEST_TYPE == EltwiseBinaryReuseDestType::DEST_TO_SRCB ? formats.unpack_A_src : formats.unpack_B_src); // ELWADD DEST_TO_SRCB: CB operand is buffer A on Unp1
                 }
                 else
                 {
                     ckernel::trisc::program_bfd<ckernel::trisc::BFD_ID_UNP0>(tensor_shape, L1_ADDRESS(buffer_A[0]), formats.unpack_A_src);
                 }
-                _llk_unpack_unary_operand_init_<p_unpacr::UNP_A, TRANSPOSE_EN, IS_32B_DEST_EN, REUSE_DEST_TYPE>(
+                _llk_unpack_unary_operand_init_<p_unpacr::UNP_A, TRANSPOSE_EN, IS_32B_DEST_EN, REUSE_DEST_TYPE, ELTWISE_BINARY_OP>(
                     bfd_phase2, tensor_shape, 1 /*num_tiles_per_unpack*/);
                 for (std::uint32_t i = 0; i < TILE_CNT; ++i)
                 {
-                    _llk_unpack_unary_operand_<p_unpacr::UNP_A, REUSE_DEST_TYPE>(i, tensor_shape);
+                    _llk_unpack_unary_operand_<p_unpacr::UNP_A, REUSE_DEST_TYPE, ELTWISE_BINARY_OP>(i, tensor_shape);
                 }
             }
         }
