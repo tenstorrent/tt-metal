@@ -389,7 +389,7 @@ Done:
   stopped by its pid and the new one started with `NS=6` (pid 2411280): only the 6-step text bf16 control runs there.
   `ref1517.py` and `requirements-ref.txt` are the same on both boxes (ae6ea518..., dc95e1a6...).
   The text f4 render there (started 19:46 PST) was in forward 2 at 20:20 PST: a forward takes about 29 min.
-- relay: `relay1792.sh` detached from run 7165 (`state/runs/7165/relay1792.{log,rc}`, deadline 05:00 PST 12-14). It
+- relay: `relay1792.sh` detached from run 7165 as relay1792b with `ttp detach --step none` (`state/runs/7165/relay1792b.{log,rc}`; the first start, relay1792, waited on the project host's occupancy and was stopped, deadline 05:00 PST 12-14). It
   copies `ref-fl-s42-f4`, then `ref-text-s42-f4-bf16`, from yyz2-d35u02 through this host to yyz2-c21u08 (DONE last):
   the watcher of run 7104 then makes the fl4 rows; for the bf16 one the relay runs cmpref1792.py against
   `ref-text-s42-f4` and writes `rows/text4bf16.cmpref.txt` and `rows/text4bf16.made`. A failure writes
