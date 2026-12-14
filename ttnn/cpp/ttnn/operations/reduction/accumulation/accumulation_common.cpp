@@ -7,6 +7,9 @@
 #include "ttnn/operations/data_movement/clone/clone.hpp"
 #include "ttnn/operations/data_movement/copy/copy.hpp"
 #include "ttnn/operations/copy/typecast/typecast.hpp"
+#include "ttnn/tensor/layout/tensor_layout.hpp"
+#include "ttnn/tensor/tensor_ops.hpp"
+#include "ttnn/tensor/tensor_spec.hpp"
 
 namespace ttnn::operations::reduction::accumulation::common {
 
@@ -123,9 +126,9 @@ Tensor accumulation_invoke(
         }
         // Nothing to copy, and a clone that changes dtype would build a program with no work.
         return create_device_tensor(
-            TensorSpec(
+            tt::tt_metal::TensorSpec(
                 input_shape,
-                TensorLayout(
+                tt::tt_metal::TensorLayout(
                     dtype.value_or(input_tensor.dtype()),
                     input_tensor.tensor_spec().page_config(),
                     memory_config.value_or(input_tensor.memory_config()))),
