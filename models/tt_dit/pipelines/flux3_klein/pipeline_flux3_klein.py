@@ -14,6 +14,7 @@ from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
+from typing import NamedTuple
 
 import numpy as np
 import torch
@@ -337,6 +338,8 @@ class Flux3KleinPipeline:
         self._trace_scalars: dict[tuple[str, int], list] = {}
         if trace:
             self._text_batch = 1
+        # builds each request's noise and latent host tensor while this thread dispatches the text encoder
+        self._prestep_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="flux3_klein_prestep")
 
     @classmethod
     def create(
@@ -505,7 +508,7 @@ class Flux3KleinPipeline:
         # The noise and the latent's host tensor are built on a helper thread while this thread dispatches the text
         # encoder; the device copy stays on this thread
         sp = self._transformers[request.model].sp_factor
-        latent_job = self._prestep_pool().submit(self._prepare_latent_host, seed, *latent_shape(size, size), sp)
+        latent_job = self._prestep_executor.submit(self._prepare_latent_host, seed, *latent_shape(size, size), sp)
 
         t0 = time.time()
         text_rows = text_rows or self._text_rows(prompt, size, ref_bucket)
@@ -762,11 +765,6 @@ class Flux3KleinPipeline:
         for index, key in stale:
             self._ccl_managers[index].free_ping_pong_buffers([key])
 
-    def _prestep_pool(self) -> ThreadPoolExecutor:
-        if getattr(self, "_prestep_executor", None) is None:
-            self._prestep_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="flux3_klein_prestep")
-        return self._prestep_executor
-
     def _prepare_latent_host(self, seed: int, h: int, w: int, sp: int) -> tuple[torch.Tensor, ttnn.Tensor]:
         """The noise and its padded, SP-sharded fp32 host tensor (no device access)."""
         noise = make_noise(seed, h, w)
@@ -785,7 +783,7 @@ class Flux3KleinPipeline:
         reference encoder and the denoise need their DRAM (a TP2 group holds twice the DiT weights)."""
         self._release_traces()
         for key in list(self._plan_cache):
-            lengths = dict(key[3])
+            lengths = dict(key.lengths)
             if lengths["image"] != image_rows or cond_rows is not None and lengths["image_cond"] != cond_rows:
                 self._plan_cache.pop(key).deallocate()
 
@@ -972,9 +970,19 @@ class Flux3KleinPipeline:
         self._mask_cache.clear()
 
 
-def _plan_key(model: str, index: int, sp: int, lengths: dict[str, int], text_valid: int, ids: dict) -> tuple:
-    """The plan cache key; `Flux3KleinPipeline._free_other_plans` reads the lengths at index 3."""
-    return (model, index, sp, tuple(sorted(lengths.items())), text_valid, _ids_digest(ids))
+class _PlanKey(NamedTuple):
+    """The plan cache key: one sample's layout and token ids."""
+
+    model: str
+    sample: int
+    sp_factor: int
+    lengths: tuple[tuple[str, int], ...]
+    text_valid: int
+    ids_digest: tuple
+
+
+def _plan_key(model: str, index: int, sp: int, lengths: dict[str, int], text_valid: int, ids: dict) -> _PlanKey:
+    return _PlanKey(model, index, sp, tuple(sorted(lengths.items())), text_valid, _ids_digest(ids))
 
 
 def _ids_digest(ids: dict[str, torch.Tensor]) -> tuple:
