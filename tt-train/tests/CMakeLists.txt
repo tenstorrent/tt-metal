@@ -43,6 +43,7 @@ set(SOURCES
     optimizers/muon_composite_test.cpp
     ops/newton_schulz_op_test.cpp
     ops/frobenius_normalize_test.cpp
+    ops/clip_grad_norm_op_test.cpp
     ops/k_split_gram_matmul_op_test.cpp
     ops/all_gather_minimal_matmul_outer_dim_stripe_layout_test.cpp
     optimizers/adamw_fp32_parameter_test.cpp
@@ -182,6 +183,15 @@ target_link_libraries(
         TTNN::TTNN
 )
 tt_reuse_precompile_headers(moe_ffn_swiglu_benchmark ttml_pch)
+
+add_executable(sdpa_fw_benchmark benchmark/sdpa_fw_benchmark.cpp)
+target_link_libraries(
+    sdpa_fw_benchmark
+    PUBLIC
+        ttml
+        TTNN::TTNN
+)
+tt_reuse_precompile_headers(sdpa_fw_benchmark ttml_pch)
 
 add_executable(swiglu_packed_benchmark benchmark/swiglu_packed_benchmark.cpp)
 target_link_libraries(

@@ -847,7 +847,7 @@ tt::tt_metal::ProgramDescriptor create_descriptor(
     }
 
     auto acc = [](std::vector<uint32_t>& ct, const Tensor& x) {
-        tt::tt_metal::TensorAccessorArgs(x.buffer()).append_to(ct);
+        tt::tt_metal::TensorAccessorArgs(x.mesh_tensor()).append_to(ct);
     };
     // Last on every data movement kernel: the chunk start's accessor (dispatch_active.hpp), at the named arg
     // chunk_start_args_base (without one, any valid accessor).
