@@ -1473,13 +1473,13 @@ EltwiseUnaryWithParam without_runtime_scalars(const EltwiseUnaryWithParam& op) {
     if (!takes_runtime_scalars(op.type())) {
         return op;
     }
-    // Float-backed whatever backs op, so an int32 scalar (3) and a uint32 one (2^31) share a program.
     return std::visit(
         [&](auto params) -> EltwiseUnaryWithParam {
-            std::vector<float> kept(params.size(), 0.0f);
+            using T = std::remove_const_t<typename decltype(params)::element_type>;
+            std::vector<T> kept(params.size(), T{0});
             // RDIV's rounding mode is a template argument of rdiv_tile.
             if (op.type() == UnaryOpType::RDIV && params.size() > 1) {
-                kept[1] = static_cast<float>(params[1]);
+                kept[1] = params[1];
             }
             return EltwiseUnaryWithParam(op.type(), kept);
         },
