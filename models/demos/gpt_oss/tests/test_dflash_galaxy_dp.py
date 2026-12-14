@@ -67,13 +67,16 @@ def run_replicas(rings, cpus, bdfs, users, out_dir):
             with open(log, "w") as f:
                 procs.append((subprocess.Popen(cmd, env=env, stdout=f, stderr=subprocess.STDOUT,
                                                preexec_fn=galaxy_dp.pin(share)), log))  # fmt: skip
-        # all replicas at once: a failed one stops the rest (finally below) instead of leaving them at the barrier
+        # all replicas at once: a failed one stops the rest (finally below) instead of leaving them at the barrier; so
+        # does one that exits 0 without a result (it skipped, so it never reaches the barrier)
         while True:
             rcs = [p.poll() for p, _ in procs]
             for i, rc in enumerate(rcs):
-                if rc not in (None, 0):
+                if rc not in (None, 0) or (rc == 0 and not (out_dir / f"replica{i}.json").exists()):
                     tail = procs[i][1].read_text()[-4000:]
-                    raise RuntimeError(f"replica {i} on {rings[i]} exited with {rc}:\n{tail}")
+                    raise RuntimeError(
+                        f"replica {i} on {rings[i]} exited with {rc}{'' if rc else ' without a result'}:\n{tail}"
+                    )
             if all(rc is not None for rc in rcs):
                 break
             time.sleep(0.5)
