@@ -187,6 +187,20 @@ def cache_guard(cache_path: Optional[Path], mesh_shape: Sequence[int], sp_axis: 
     return LayoutCacheGuard(cache_path, name, f"{name}_dtype_*.tensorbin", descriptor)
 
 
+def discard_unstamped_table(guard: LayoutCacheGuard) -> list[Path]:
+    """Table files with no stamp beside them (the stamp is written only after the file, so a process that stopped in
+    between leaves exactly this): delete them, so a load WITH the checkpoint's weights rebuilds and stamps the table
+    instead of refusing until someone deletes it by hand. A stamp of another layout is left alone (``check`` refuses
+    it: that table is someone's, not a torn write). Returns the files removed."""
+    if guard.stamp is None or guard.stamp.exists():
+        return []
+    removed = guard.shards()
+    for f in removed:
+        logger.warning(f"{f}: table file without its layout stamp (an interrupted cache write); rebuilding it")
+        f.unlink()
+    return removed
+
+
 def cache_file(cache_path: Path, mesh_shape: Sequence[int]) -> Path:
     return as_tensor_file(Path(cache_path) / cache_name(mesh_shape), TABLE_DTYPE, ttnn.ROW_MAJOR_LAYOUT)
 
@@ -245,7 +259,9 @@ class TtHy4PrefillEmbedding(TtHy4Embedding):
             assert (shared_table.cfg.vocab_size, shared_table.cfg.hidden_size) == (vocab_size, emb_dim)
             assert tuple(shared_table.chip_shape) == tuple(self.chip_shape), (shared_table.chip_shape, self.chip_shape)
             self.table, self.row_origin = shared_table.table, shared_table.row_origin
+            self.owns_table = False  # decode's tensors: deallocate() leaves them to their owner
             return
+        self.owns_table = True
         self.table = self._load_table(torch_weight, weight_cache_path)
         self.row_origin = ttnn.from_torch(
             (self.shards.offsets() - 1).to(torch.int32).reshape(*self.chip_shape, 1, 1),
@@ -273,6 +289,8 @@ class TtHy4PrefillEmbedding(TtHy4Embedding):
     def _load_table(self, torch_weight, cache_path):
         vocab, hidden = self.cfg.vocab_size, self.cfg.hidden_size
         guard = cache_guard(cache_path, self.mesh_shape, self.sp_axis, vocab)
+        if torch_weight is not None:
+            discard_unstamped_table(guard)  # a write that stopped before its stamp: rebuilt below from the weights
         guard.check()  # a table cut for another mesh / split, or unstamped, refuses to load
         if torch_weight is not None:
             assert tuple(torch_weight.shape) == (vocab, hidden), tuple(torch_weight.shape)
@@ -312,6 +330,9 @@ class TtHy4PrefillEmbedding(TtHy4Embedding):
         emb.deallocate()
 
     def deallocate(self):
+        """Frees the table only if this module loaded it: one built by ``sharing`` reads decode's tensors."""
+        if not self.owns_table:
+            return
         ttnn.deallocate(self.table)
         ttnn.deallocate(self.row_origin)
 

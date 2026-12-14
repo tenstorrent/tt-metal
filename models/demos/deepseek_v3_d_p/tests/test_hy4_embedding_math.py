@@ -110,6 +110,39 @@ def test_model_config_switch(monkeypatch, expect_error):
     assert not emb.vocab_sharded(None)
 
 
+def test_interrupted_table_write_is_rebuilt_not_refused(tmp_path, expect_error):
+    """A table file without its stamp (the process stopped between the file and the stamp): a load with the
+    checkpoint's weights deletes it and rebuilds; a load without weights still refuses; another layout's stamp is
+    never discarded."""
+    guard = emb.cache_guard(tmp_path, SC1, 0, Hy4Config.VOCAB_SIZE)
+    f = emb.cache_file(tmp_path, SC1)
+    f.write_bytes(b"torn")
+    with expect_error(RuntimeError, "no layout stamp"):
+        guard.check()
+    with expect_error(RuntimeError, "no matching stamp"):
+        guard.require_cached([f])
+    assert emb.discard_unstamped_table(guard) == [f] and not f.exists()
+    guard.check()  # a cold cache now: the build writes the file, then the stamp
+    f.write_bytes(b"x")
+    emb.cache_guard(tmp_path, SC1, 0, 32 * 10).write()  # another split's stamp
+    assert emb.discard_unstamped_table(guard) == [] and f.exists()
+    with expect_error(RuntimeError, "records layout"):
+        guard.check()
+
+
+def test_deallocate_frees_only_an_owned_table(monkeypatch):
+    freed = []
+    monkeypatch.setattr(emb.ttnn, "deallocate", freed.append)
+    shared = emb.TtHy4PrefillEmbedding.__new__(emb.TtHy4PrefillEmbedding)
+    shared.table, shared.row_origin, shared.owns_table = "decode_table", "decode_origin", False
+    shared.deallocate()
+    assert freed == []
+    own = emb.TtHy4PrefillEmbedding.__new__(emb.TtHy4PrefillEmbedding)
+    own.table, own.row_origin, own.owns_table = "table", "origin", True
+    own.deallocate()
+    assert freed == ["table", "origin"]
+
+
 def test_cache_names_and_stamp(tmp_path, expect_error):
     import ttnn
 
