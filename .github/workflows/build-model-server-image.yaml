@@ -19,7 +19,7 @@ on:
         options:
           - blackhole_galaxy
       inference-server-ref:
-        description: "tt-inference-server branch, tag or commit; it has to be on main when the weights are published"
+        description: "tt-inference-server branch, tag or commit; the commit has to be on that repository's main"
         required: false
         type: string
         default: "main"
@@ -91,9 +91,9 @@ jobs:
           fetch-depth: 1
           persist-credentials: false
 
-      # The upload has a write token: only tool code that is on main runs with it.
-      - name: Require a tt-inference-server commit on main for the upload
-        if: ${{ inputs.tt-weights-repo == 'auto' }}
+      # Both jobs can write packages, and build-kernels runs the tool on a device runner: only
+      # tt-inference-server code that is on main runs here, also when no weights are published.
+      - name: Require a tt-inference-server commit on main
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -104,7 +104,7 @@ jobs:
             | jq -r .status)" || status="unknown"
           if [[ "$status" != behind && "$status" != identical ]]; then
             echo "::error::tt-inference-server $sha is not on its main ($status):" \
-              "the weights are published with merged code only; tt-weights-repo none takes any ref"
+              "the image is built, and the weights are published, with merged code only"
             exit 1
           fi
 
@@ -286,7 +286,7 @@ jobs:
         working-directory: tt-inference-server
         env:
           HF_TOKEN: ${{ steps.hf-oidc.outputs.token }}
-          # Only a run that publishes weights gets the write token: none takes any tool ref.
+          # Only a run that publishes weights gets the write token.
           HF_TT_WEIGHTS_TOKEN: ${{ inputs.tt-weights-repo == 'auto' && secrets.HF_TT_WEIGHTS_TOKEN || '' }}
           SERVER_SHA: ${{ needs.build-image.outputs.server-sha }}
           TT_WEIGHTS_ORG: Tenstorrent
