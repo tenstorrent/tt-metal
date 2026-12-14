@@ -54,6 +54,27 @@ def hidden(trace: Path, capture: Path | None, start: int) -> torch.Tensor:
         return f.get_slice(key)[start : start + CHUNK].float()
 
 
+def project_chunk(
+    x: torch.Tensor, labels: torch.Tensor, norm: torch.Tensor, head: torch.Tensor, eps: float
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Project a single prompt chunk. The last row has a label only when a subsequent token is in scope."""
+    if x.shape != (CHUNK, norm.numel()) or x.dtype != torch.float32 or labels.shape not in ((CHUNK - 1,), (CHUNK,)):
+        raise ValueError(f"Invalid chunk or labels: {x.shape}, {x.dtype}, {labels.shape}")
+    top1 = torch.empty(CHUNK, dtype=torch.long)
+    nll = torch.empty(len(labels))
+    # Limit logits to ~300 MiB at a time.
+    for offset, batch in enumerate(F.rms_norm(x, norm.shape, norm, eps).split(BATCH)):
+        start = offset * BATCH
+        logits = F.linear(batch, head)
+        if not torch.isfinite(logits).all():
+            raise ValueError(f"Nonfinite logits at batch starting {start}")
+        top1[start : start + len(batch)] = logits.argmax(dim=1)
+        targets = labels[start : start + len(batch)]
+        nll[start : start + len(targets)] = F.cross_entropy(logits[: len(targets)], targets, reduction="none")
+        del logits
+    return top1, nll
+
+
 def summarize(nll: torch.Tensor, top1: torch.Tensor, tokens: torch.Tensor, compare: list[Path]) -> None:
     mean = nll.double().mean().item()
     accuracy = (top1[:-1] == tokens[1:]).double().mean().item()
@@ -101,21 +122,11 @@ def main() -> None:
     nll = torch.empty(COUNT - 1)
     for start in range(0, COUNT, CHUNK):
         x = hidden(args.trace, args.capture, start)
-        if x.shape != (CHUNK, norm.numel()) or x.dtype != torch.float32:
-            raise ValueError(f"Bad hidden chunk at {start}: {x.dtype} {x.shape}")
-        normalized = F.rms_norm(x, norm.shape, norm, eps)
-        # Limit logits to ~300 MiB at a time. Shift globally to retain targets across chunk boundaries.
-        for offset, batch in enumerate(normalized.split(BATCH)):
-            i = start + offset * BATCH
-            logits = F.linear(batch, head)
-            if not torch.isfinite(logits).all():
-                raise ValueError(f"Nonfinite logits at batch starting {i}")
-            top1[i : i + len(batch)] = logits.argmax(dim=1)
-            targets = tokens[i + 1 : i + len(batch) + 1]
-            nll[i : i + len(targets)] = F.cross_entropy(logits[: len(targets)], targets, reduction="none")
-            del logits
-            if offset % 5 == 4:
-                log(f"scored through position {i + len(batch) - 1}")
+        labels = tokens[start + 1 : start + CHUNK + 1]
+        preds, loss = project_chunk(x, labels, norm, head, eps)
+        top1[start : start + CHUNK] = preds
+        nll[start : start + len(labels)] = loss
+        log(f"scored through position {start + CHUNK - 1}")
     if not args.capture and (
         metadata["sampling"]["mode"] != "greedy" or top1[-1].item() != metadata["completion_token_ids"][0]
     ):
