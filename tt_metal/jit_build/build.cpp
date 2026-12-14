@@ -26,6 +26,7 @@
 #include <iostream>
 #include <iterator>
 #include <mutex>
+#include <regex>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -857,6 +858,39 @@ void JitBuildState::write_reuse_cache(std::string_view kernel_name) const {
     write_build_state_hash(out_dir);
 }
 
+namespace {
+
+// Macros a compute kernel defines ahead of the headers it includes: its host defines (written to
+// defines_generated.h) and the #defines in its source, which the generated chlkc_*.cpp includes by path or inline.
+// Includes of the kernel source itself are not followed.
+std::vector<std::string> kernel_defined_macros(const JitBuildEnv& env, const JitBuildSettings& settings) {
+    std::vector<std::string> macros;
+    settings.process_defines([&macros](const std::string& define, const std::string&) { macros.push_back(define); });
+
+    static const std::regex define_re(R"(^\s*#\s*define\s+(\w+))");
+    static const std::regex include_re(R"re(^\s*#\s*include\s+"(/[^"]+)")re");
+    const auto scan = [&macros](const std::string& path, std::vector<std::string>* includes) {
+        std::ifstream in(path);
+        std::string line;
+        std::smatch match;
+        while (std::getline(in, line)) {
+            if (std::regex_search(line, match, define_re)) {
+                macros.push_back(match[1]);
+            } else if (includes != nullptr && std::regex_search(line, match, include_re)) {
+                includes->push_back(match[1]);
+            }
+        }
+    };
+    std::vector<std::string> sources;
+    scan(env.get_out_kernel_root_path() + settings.get_full_kernel_name() + "/chlkc_math.cpp", &sources);
+    for (const std::string& source : sources) {
+        scan(source, nullptr);
+    }
+    return macros;
+}
+
+}  // namespace
+
 void JitBuildState::compile_one(const string& out_dir, const JitBuildSettings* settings, size_t src_index) const {
     TTZoneScopedD(JIT);
 
@@ -872,8 +906,29 @@ void JitBuildState::compile_one(const string& out_dir, const JitBuildSettings* s
 
     // Add the machine-local PCH here so exported recipes remain portable.
     // Exclude build-map dump flags from the PCH profile.
-    const std::string pch = tt::jit_build::ensure_pch(
-        env_.gpp_, recipe.compiler_opt_level, recipe.cflags, recipe.pch_umbrella, fs::path(env_.out_root_) / "pch");
+    // A compute kernel also precompiles ckernel.h and the HAL, built from this target's include paths and defines,
+    // which all its kernels share; a kernel whose sources define a macro those headers test keeps the STL-only PCH.
+    std::string pch;
+    std::string pch_dephash;
+    if (this->is_compute_ && settings != nullptr) {
+        tt::jit_build::ProjectPch compute_pch = tt::jit_build::ensure_project_pch(
+            env_.gpp_,
+            recipe.compiler_opt_level,
+            recipe.cflags,
+            includes_,
+            tt::jit_build::utils::tokenize_flags(defines_),
+            fs::path(env_.root_) / jit_build::COMPUTE_PCH_UMBRELLA,
+            fs::path(env_.out_root_) / "pch");
+        if (!compute_pch.header.empty() &&
+            !tt::jit_build::conflicts_with(compute_pch, kernel_defined_macros(env_, *settings))) {
+            pch = std::move(compute_pch.header);
+            pch_dephash = std::move(compute_pch.dephash);
+        }
+    }
+    if (pch.empty()) {
+        pch = tt::jit_build::ensure_pch(
+            env_.gpp_, recipe.compiler_opt_level, recipe.cflags, recipe.pch_umbrella, fs::path(env_.out_root_) / "pch");
+    }
 
     // Preserve the recipe's defines for watcher logging.
     std::vector<std::string> defines = recipe.defines;
@@ -932,6 +987,9 @@ void JitBuildState::compile_one(const string& out_dir, const JitBuildSettings* s
     bool result = tt::jit_build::utils::exec_command(args, out_dir, log_file.path());
     report_result(this->target_name_, "compile", fmt::format("{}", fmt::join(args, " ")), log_file.path(), result);
     jit_build::write_dependency_hashes(out_dir, obj_temp_path, obj_temp_path + ".dephash", recipe.pch_umbrella);
+    if (!pch_dephash.empty()) {
+        jit_build::append_dependency_hashes(obj_temp_path + ".dephash", pch_dephash);
+    }
     fs::remove(temp_d_path);  // .d file not needed after hash is written
 }
 
