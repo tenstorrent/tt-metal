@@ -1,0 +1,35 @@
+Shard-edge acceptance for your note 598c0015b02746e2, on ltx-rt 0ef5cfaa8ead with real weights: by the rule fixed before the rows were read the verdict is MISS. No bucket misses (178 of 178 within 5 %, worst 3.98 %), but the fixed shape is not bit-equal to the own-length encode at 2 of the 12 edge lengths: 60800 samples (76 hops) and 60801 samples (77 hops, the unaligned one). I change nothing on ltx-rt; the coordinator decides the next step with you.
+
+What ran: 4 broker jobs on yyz2-d30u08 (ids 207 to 210, 200 to 321 s each), all rc 0, no timeout. F=1 with the split off (MINIMAX_H3_AUDIO_T_SHARD=0) and F=8 with the split on by its key (MINIMAX_H3_AUDIO_T_SHARD=1, since the 4x8 preset turns it off today).
+Cases: A = device, fixed shape (604 hops; 608 at F=8, 76 a shard). B = device at own length (F=8: padded only to the next multiple of 8 hops). R = authors' encoder, CPU fp32, own length.
+Rule: per stereo channel the buckets earlier rows / last 15 / last row, for the posterior mean and the normalized packed rows; error = RMS(A-R) over RMS(R) in the bucket; tolerance 5 %; A against B tolerance 0.
+
+Lengths at both F (the numbers are identical at F=1 and F=8), worst bucket mean / packed, A==B:
+ 75 hops  1.81 / 2.18 %  equal
+ 76 hops  1.01 / 1.20 %  NOT equal
+ 77 hops, 60801 samples  2.84 / 3.43 %  NOT equal
+ 77 hops, 61600 samples  1.85 / 2.22 %  equal
+ 151 hops 1.31 / 1.47 %  equal
+ 152 hops 3.34 / 3.98 %  equal (worst bucket: channel 0, last row)
+ 153 hops 2.77 / 3.21 %  equal
+ 531 hops 1.45 / 1.69 %  equal
+ 532 hops 2.92 / 3.45 %  equal
+ 533 hops 1.05 / 1.22 %  equal
+ 603 hops 1.38 / 1.61 %  equal
+ 604 hops 1.28 / 1.50 %  equal
+F=8 only, own length under 64 hops with the split on:
+ 56 hops  2.22 / 2.66 %  B8 ran, equal
+ 48 hops  0.52 / 0.57 %  B8 ran, equal
+ 40 hops  0.82 / 0.96 %  B8 cannot run: neighbor_pad refuses on the host (padding larger than the shard); A8 against R only
+ 1 hop    0.36 / 0.39 %  B8 cannot run, same refusal; A8 against R only
+After the refused shapes the fixed shape at 604 hops gave the same bytes again (row A2).
+
+The unequal bytes, the same at F=1 and F=8 (A1 == A8 and B1 == B8 bit for bit there, so it is repeatable and not a run-to-run effect):
+ 76 hops: stereo channel 1 only, time rows 14, 17 and 24, all 32 features of each (96 of 4864 values); max abs 7.0e-4 in the mean, 4.2e-4 in the log-variance; RMS of the difference 3.0e-5 of the reference RMS.
+ 77 hops (60801): channel 1 only, rows 15, 53 and 66 (96 of 4928 values); max abs 6.5e-4 mean, 7.4e-4 log-variance; 3.1e-5 of the reference RMS.
+The rows lie inside the valid part, not at the tail or at a shard edge. The cause is not known; nothing in these jobs says whether A or B is the one that moved (device against CPU differs by 0.7 % and 1.8 % of the reference RMS at these two lengths).
+
+Coverage, in your terms: direct B8 below 64 hops exists only at 56 and 48 hops (both equal). Below 48 hops the split cannot run the own length: 1 and 2 hops rest on A8 = A1 = B1 from receipt d9c24235c22df42c, and 40 hops has A8 against R only (no A1 or B1 was run at 40 hops). This is a producer rule on random input, not a model-quality acceptance.
+
+Rows: /home/smarton/fasth3/data/t1886/edge/accept.txt and accept.json; tensors in edge/<side>/par.pt (sides edge0a, edge0b: F=1; edge, edges: F=8), on the project host g15blx04. The binding you asked for in 2bea81f47bbcae91 follows as its own reply.
+[Authored by AI]

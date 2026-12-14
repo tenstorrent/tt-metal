@@ -330,3 +330,28 @@ Next: (1) flash1886.sh: SHARD=MINIMAX_H3_AUDIO_T_SHARD=1 for sides edge, edges; 
   line, the B rows of side edges (56 and 48 hops expected to run, 40 hops and 1 hop refused on the host, row A2 bit-equal),
   skipped / error rows; then `ttp note --reply 598c0015b02746e2 ...`, the `ROWS voice encode acceptance:` note,
   result.json with no_push. A job that ran to its time limit: `FIRST voice hang:` note, not sent again as is.
+
+## Run 7399 (07:08 PST 12-14): the shard-edge rows, read and reported
+
+- Chain done: broker jobs 207 (edge0a), 208 (edge0b), 209 (edge), 210 (edges) on yyz2-d30u08, all rc 0.
+- `bash tt-project/t1892/collect.sh` (root) ran: rows in `/home/smarton/fasth3/data/t1886/edge/accept.txt`
+  and `accept.json`, tensors in `edge/<side>/par.pt`.
+- Verdict by the fixed rule: `tolerance 0.05 VERDICT MISS misses 0 of 178`. All buckets within 5 %
+  (worst 3.98 % packed / 3.34 % mean, 152 hops, channel 0, last row). Fixed shape NOT bit-equal to
+  own length at 60800 samples (76 hops) and 60801 samples (77 hops), at F=1 and F=8 alike: channel 1
+  only, time rows 14/17/24 and 15/53/66, all 32 features, max abs 7.0e-4 (mean) and 7.4e-4 (logs),
+  3e-5 of the reference RMS. A1 == A8 and B1 == B8 bit for bit (repeatable). Cause not known.
+- Own length under 64 hops with the split on: 56 and 48 hops ran and are bit-equal; 40 hops and 1 hop
+  refused by neighbor_pad on the host (error rows in edges/par.jsonl). A2 == A.
+- Sent: receipt to ltx-rt-mac bb1fdd9745064f14 (reply to 598c0015b02746e2, text in
+  `scratch/reply-598c.txt`); the `ROWS voice encode acceptance:` note.
+- No fix, no revert (update point 4).
+
+### Left in this run (coordinator update 07:12 PST)
+
+- Binding of saved jobs ref-par-b (broker job 194) and ref-par0-a (195) from saved records only:
+  (a) audio-VAE safetensors and config hashes, converted-device cache identity; (b) loaded encoder and
+  author-module paths with hashes, dependencies, native build; (c) interpreter and command; (d) input
+  and output tensor digests. One table, 'captured: <value and where>' or 'never captured', with
+  `ttp note --reply 2bea81f47bbcae91` plus a `ROWS voice encode binding:` note. No render, no device job.
+- Then result.json in runs/7399 (message for the chat, no_push), `tp-commit --check`.
