@@ -17,14 +17,12 @@
 // (the unit / core / router-done words' fields and kMaxPortCores, shared with the host - head_gather_program.cpp)
 #include "ttnn/cpp/ttnn/operations/experimental/moe_block/moe_head/device/kernels/head_shared_words.hpp"
 
-// A unit: one entry's block for my direction, from the cores of the halves in its mask
+// A unit sends one block from the producers selected by the host.
 struct ReduceScatterUnit {
-    // entry | block << 8 | half mask << 16 | zone prefix masks << 20 (4 bits a half) | pieces << 28
     uint32_t word;
-    uint32_t slots_word;  // the zone slot of half 0 | of half 1 << 16
+    uint32_t slots_and_range;
     uint32_t entry() const { return moe_head_reduce_scatter_words::kUnitEntry.get(word); }
     uint32_t block() const { return moe_head_reduce_scatter_words::kUnitBlock.get(word); }
-    uint32_t half_mask() const { return moe_head_reduce_scatter_words::kUnitHalfMask.get(word); }
     // (compact zones) the blocks before this unit's in the zone of the half: a core's slot is its tiles of them
     uint32_t zone_prefix_mask(uint32_t half) const {
         return moe_head_reduce_scatter_words::unit_zone_prefix_mask(half).get(word);
@@ -32,8 +30,8 @@ struct ReduceScatterUnit {
     // the cores hand the unit over pass by pass (reduce_scatter_passes pieces a core), else each core whole
     bool in_pieces() const { return moe_head_reduce_scatter_words::kUnitPieces.get(word); }
     uint32_t zone_slot(uint32_t half) const {
-        return half ? moe_head_reduce_scatter_words::kUnitSlot1.get(slots_word)
-                    : moe_head_reduce_scatter_words::kUnitSlot0.get(slots_word);
+        return half ? moe_head_reduce_scatter_words::kUnitSlot1.get(slots_and_range)
+                    : moe_head_reduce_scatter_words::kUnitSlot0.get(slots_and_range);
     }
 
     // The final chunk streams each pass as soon as it is ready. Earlier chunks go out after the
@@ -57,12 +55,12 @@ struct ReduceScatterCore {
 };
 
 // A fabric port's reduce-scatter block, the same in the stager's and the sender's args (head_gather_program.cpp
-// ChipProgram::reduce_scatter_block): num_units, num_units x (unit word, slots word), num_cores, num_cores x (core
+// ChipProgram::reduce_scatter_block): num_units, num_units x (unit word, slots and range), num_cores, num_cores x (core
 // word, counts word), the chip's entry order [tp_size], then the 12 words from final_block_address on. Read once in
 // kernel_main (read_reduce_scatter_args).
 struct ReduceScatterArgs {
     uint32_t num_units;
-    volatile tt_l1_ptr uint32_t* units;  // in place: num_units x (word, slots word)
+    volatile tt_l1_ptr uint32_t* units;  // in place: num_units x (word, slots and range)
     uint32_t num_cores;
     volatile tt_l1_ptr uint32_t* cores;        // in place: num_cores x (word, counts)
     volatile tt_l1_ptr uint32_t* entry_order;  // in place: the chip's entries [tp_size]
@@ -130,6 +128,29 @@ FORCE_INLINE ReduceScatterPiece reduce_scatter_piece(uint32_t pass, uint32_t pas
         rows * (base_width + (pass < remainder ? 1 : 0))};
 }
 
+// Both RISCs must visit exactly the same pieces in the same order. A
+// row-scattered block can have empty producers inside its range.
+template <typename Visit>
+FORCE_INLINE void for_each_reduce_scatter_piece(
+    const ReduceScatterArgs& args, ReduceScatterUnit unit, uint32_t passes, Visit&& visit) {
+    namespace words = moe_head_reduce_scatter_words;
+    const uint32_t begin = words::kRangeBegin.get(unit.slots_and_range);
+    const uint32_t end = words::kRangeEnd.get(unit.slots_and_range);
+    for (uint32_t pass = 0; pass < passes; ++pass) {
+        for (uint32_t i = begin; i < end; ++i) {
+            const ReduceScatterCore core = args.core(i);
+            const uint32_t tiles = tiles_of_block(core.counts, unit.block());
+            if (!tiles || !core.sends_on_pass(pass, passes)) {
+                continue;
+            }
+            const ReduceScatterPiece piece = passes > 1 && core.pass_columns()
+                                                 ? reduce_scatter_piece(pass, core.pass_columns(), tiles)
+                                                 : ReduceScatterPiece{0, tiles};
+            visit(i, core, piece, pass + 1 == passes);
+        }
+    }
+}
+
 // (the stager) gather my units of chunk `chunk`: per unit, per core of my link in the unit's halves holding tiles of
 // its block: wait its hand-off on my mailbox word of it, NoC-read its bf16 sub-block from its FINB (compact in the
 // chip's entry order) in packets of tiles_per_packet tiles into the staging buffer. Flush each unit before
@@ -152,21 +173,11 @@ FORCE_INLINE void reduce_scatter_gather(
         const uint32_t block = unit.block();
         const uint32_t passes = unit.send_passes(chunk);
         const uint32_t signals = unit.in_pieces() && passes == 1 ? reduce_scatter_passes : 1;
-        for (uint32_t pass = 0; pass < passes; ++pass) {
-            for (uint32_t core_index = 0; core_index < args.num_cores; ++core_index) {
-                const ReduceScatterCore core = args.core(core_index);
-                uint32_t tiles = tiles_of_block(core.counts, block);
-                if (!((unit.half_mask() >> core.half()) & 1) || tiles == 0 || !core.sends_on_pass(pass, passes)) {
-                    continue;
-                }
-                uint32_t final_block_offset = 0;  // (the sub-block's FINB offset: the core's tiles of earlier entries)
+        for_each_reduce_scatter_piece(
+            args, unit, passes, [&](uint32_t core_index, ReduceScatterCore core, ReduceScatterPiece piece, bool) {
+                uint32_t final_block_offset = piece.offset;
                 for (uint32_t entry = 0; entry < unit.entry(); ++entry) {
                     final_block_offset += tiles_of_block(core.counts, args.entry_order[entry]);
-                }
-                if (passes > 1 && core.pass_columns()) {
-                    const ReduceScatterPiece piece = reduce_scatter_piece(pass, core.pass_columns(), tiles);
-                    final_block_offset += piece.offset;
-                    tiles = piece.tiles;
                 }
                 volatile tt_l1_ptr uint32_t* mailbox = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(
                     args.mailbox_address + x_gather_handoff_bytes * core.index());
@@ -179,9 +190,8 @@ FORCE_INLINE void reduce_scatter_gather(
                     core.noc_y(),
                     args.final_block_address + final_block_offset * moe_block_tiles::kBf16TileBytes);
                 const bool live = x_gather_block_real(chunk, core.index(), block);  // (padding rows only: not read)
-                stager.stage(source_noc_address, tiles, live);
-            }
-        }
+                stager.stage(source_noc_address, piece.tiles, live);
+            });
         stager.flush();
     }
     if (chunk + 1 < x_gather_num_live_chunks) {  // (every read of the chunk landed - each unit ends in a flush)
@@ -239,21 +249,9 @@ FORCE_INLINE void reduce_scatter_send(
         const ReduceScatterUnit unit = args.unit(unit_index);
         const uint32_t block = unit.block();
         const uint32_t passes = unit.send_passes(chunk);
-        for (uint32_t pass = 0; pass < passes; ++pass) {
-            for (uint32_t core_index = 0; core_index < args.num_cores; ++core_index) {
-                const ReduceScatterCore core = args.core(core_index);
-                uint32_t tiles = tiles_of_block(core.counts, block);
-                const uint32_t half = core.half();
-                if (!((unit.half_mask() >> half) & 1) || tiles == 0 || !core.sends_on_pass(pass, passes)) {
-                    continue;
-                }
-                uint32_t piece_offset = 0;  // (the piece's tile offset in the sub-block)
-                if (passes > 1 && core.pass_columns()) {
-                    const ReduceScatterPiece piece = reduce_scatter_piece(pass, core.pass_columns(), tiles);
-                    piece_offset = piece.offset;
-                    tiles = piece.tiles;
-                }
-                const bool last_piece = pass + 1 == passes;  // (the core's last piece carries its arrival increment)
+        for_each_reduce_scatter_piece(
+            args, unit, passes, [&](uint32_t, ReduceScatterCore core, ReduceScatterPiece piece, bool last_piece) {
+                const uint32_t half = core.half(), tiles = piece.tiles;
                 const uint32_t noc_x = core.noc_x(), noc_y = core.noc_y();
                 uint32_t zone_offset;
                 if (args.zone_slot_tiles) {
@@ -268,7 +266,7 @@ FORCE_INLINE void reduce_scatter_send(
                     }
                 }
                 const uint32_t destination_address =
-                    args.zone_address + (zone_offset + piece_offset) * moe_block_tiles::kBf16TileBytes;
+                    args.zone_address + (zone_offset + piece.offset) * moe_block_tiles::kBf16TileBytes;
                 const uint64_t arrival_counter_noc_address = get_noc_addr(noc_x, noc_y, args.arrival_counter_address);
                 const bool live = x_gather_block_real(chunk, core.index(), block);  // (padding rows only: no payload)
                 for (uint32_t first_tile = 0; first_tile < tiles; first_tile += tiles_per_packet) {
@@ -307,8 +305,7 @@ FORCE_INLINE void reduce_scatter_send(
                         pop_batch();
                     }
                 }
-            }
-        }
+            });
         if (batch_packets > 0) {
             pop_batch();
         }

@@ -203,6 +203,9 @@ public:
     // per direction (forward, backward): [(entry, zone slot, threshold)]
     std::array<std::vector<Arrival>, 2> arrivals(uint32_t position, uint32_t core_x, uint32_t core_y) const;
     std::vector<PortUnit> port_units(uint32_t position, ReduceScatterDirection direction) const;
+    std::pair<uint32_t, uint32_t> producer_range(
+        const PortUnit& unit, const std::vector<std::pair<uint32_t, uint32_t>>& cores) const;
+    bool reads_final_block(const PortUnit& unit, uint32_t core_x, uint32_t core_y) const;
     bool reads_final_block(const std::vector<PortUnit>& units, uint32_t core_x, uint32_t core_y) const;
     std::vector<ReduceScatterDirection> final_block_readers(uint32_t position, uint32_t core_x, uint32_t core_y) const;
     // (core_x, core_y) of link link_index, in core index order

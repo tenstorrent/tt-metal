@@ -80,15 +80,18 @@ using moe_head_words::Field;
 // index field; head_plan.cpp checks the cores a link)
 inline constexpr uint32_t kMaxPortCores = 128;
 
-// (a unit word: entry | block << 8 | half mask << 16 | zone prefix masks << 20 (4 bits a half) | pieces << 28)
-inline constexpr Field kUnitEntry{0, 8}, kUnitBlock{kUnitEntry.end(), 8}, kUnitHalfMask{kUnitBlock.end(), 2};
+// (a unit word: entry | block << 8 | zone prefix masks << 20 (4 bits a half) | pieces << 28)
+inline constexpr Field kUnitEntry{0, 8}, kUnitBlock{kUnitEntry.end(), 8};
 inline constexpr uint32_t kUnitZonePrefixMaskShift = 20, kUnitZonePrefixMaskBits = 4;
 constexpr Field unit_zone_prefix_mask(uint32_t half) {
     return Field{kUnitZonePrefixMaskShift + kUnitZonePrefixMaskBits * half, kUnitZonePrefixMaskBits};
 }
 inline constexpr Field kUnitPieces{unit_zone_prefix_mask(2).shift, 1};
-// (a unit's slots word: the zone slot of half 0 | of half 1 << 16)
-inline constexpr Field kUnitSlot0{0, 16}, kUnitSlot1{kUnitSlot0.end(), 16};
+// Each zone has at most one slot per TP block. Store both slots and
+// the half-open producer range in the same runtime argument.
+inline constexpr Field kUnitSlot0{0, 8}, kUnitSlot1{kUnitSlot0.end(), 8}, kRangeBegin{kUnitSlot1.end(), 8},
+    kRangeEnd{kRangeBegin.end(), 8};
+static_assert(kRangeEnd.end() == 32 && kMaxPortCores < kRangeEnd.limit());
 
 // (a core word: NoC x | y << 8 | half << 16 | matmul core index << 20 | its pass columns << 27)
 inline constexpr Field kCoreNocX{0, 8}, kCoreNocY{kCoreNocX.end(), 8}, kCoreHalf{kCoreNocY.end(), 1};
@@ -118,7 +121,7 @@ inline constexpr Field kHandoffCount{0, 16}, kHandoffsDeferred{kHandoffCount.end
 // shared_expert_column_dataflow.cpp: its threshold | its zone pages << 16)
 inline constexpr Field kArrivalThreshold{0, 16}, kArrivalZonePages{kArrivalThreshold.end(), 16};
 
-static_assert(kUnitHalfMask.end() <= kUnitZonePrefixMaskShift && kUnitPieces.shift == 28, "the unit word's layout");
+static_assert(kUnitBlock.end() <= kUnitZonePrefixMaskShift && kUnitPieces.shift == 28, "the unit word's layout");
 static_assert(kCoreHalf.end() <= kCoreIndex.shift && kCorePassColumns.end() == 32, "the core word's layout");
 static_assert(kCoreIndex.limit() == kMaxPortCores, "a core word's index: every port core");
 static_assert(kCountsBlocks == 4 && kPairCount1.end() == 32 && kCountsNoBlock == 0xFF, "the counts word's layout");

@@ -53,10 +53,12 @@ Args ChipProgram::reduce_scatter_block(XDirection direction, uint32_t link) cons
                                           : 0;
         out.push_back(
             words::kUnitEntry.pack(unit.entry) | words::kUnitBlock.pack(unit.block) |
-            words::kUnitHalfMask.pack(unit.mask) | words::unit_zone_prefix_mask(0).pack(prefix_mask0) |
-            words::unit_zone_prefix_mask(1).pack(prefix_mask1) |
+            words::unit_zone_prefix_mask(0).pack(prefix_mask0) | words::unit_zone_prefix_mask(1).pack(prefix_mask1) |
             words::kUnitPieces.pack(static_cast<uint32_t>(unit.pieces)));
-        out.push_back(words::kUnitSlot0.pack(unit.slot0) | words::kUnitSlot1.pack(unit.slot1));
+        const auto [begin, end] = reduce_scatter.producer_range(unit, cores);
+        out.push_back(
+            words::kUnitSlot0.pack(unit.slot0) | words::kUnitSlot1.pack(unit.slot1) | words::kRangeBegin.pack(begin) |
+            words::kRangeEnd.pack(end));
     }
     out.push_back(u32(cores.size()));
     for (const auto& [core_x, core_y] : cores) {

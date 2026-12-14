@@ -936,11 +936,27 @@ std::vector<ReduceScatterPlan::PortUnit> ReduceScatterPlan::port_units(
     return out;
 }
 
-bool ReduceScatterPlan::reads_final_block(const std::vector<PortUnit>& units, uint32_t core_x, uint32_t core_y) const {
+bool ReduceScatterPlan::reads_final_block(const PortUnit& unit, uint32_t core_x, uint32_t core_y) const {
     const uint32_t half_index = half(core_index(core_x, core_y));
-    return std::any_of(units.begin(), units.end(), [&](const PortUnit& unit) {
-        return ((unit.mask >> half_index) & 1) && count(core_x, core_y, unit.block) > 0;
-    });
+    return ((unit.mask >> half_index) & 1) && count(core_x, core_y, unit.block) > 0;
+}
+
+bool ReduceScatterPlan::reads_final_block(const std::vector<PortUnit>& units, uint32_t core_x, uint32_t core_y) const {
+    return std::any_of(
+        units.begin(), units.end(), [&](const PortUnit& unit) { return reads_final_block(unit, core_x, core_y); });
+}
+
+// The port orders producers by half. The first and last contributors
+// bound the unit's work. Row scatter can leave empty rows between them.
+std::pair<uint32_t, uint32_t> ReduceScatterPlan::producer_range(
+    const PortUnit& unit, const std::vector<std::pair<uint32_t, uint32_t>>& cores) const {
+    const auto sends = [&](const auto& core) { return reads_final_block(unit, core.first, core.second); };
+    const auto first = std::find_if(cores.begin(), cores.end(), sends);
+    if (first == cores.end()) {
+        return {};
+    }
+    const auto end = std::find_if(cores.rbegin(), cores.rend(), sends).base();
+    return {first - cores.begin(), end - cores.begin()};
 }
 
 std::vector<ReduceScatterDirection> ReduceScatterPlan::final_block_readers(
