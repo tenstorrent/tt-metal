@@ -301,6 +301,16 @@ def _layout(self, b, L):
         else:
             fields[name] = _plain(v)
     L["layout"] = fields
+    if SINK_MODE == "text_audio":
+        try:
+            rows = torch.cat([layout.text_indices.reshape(-1), layout.audio_indices.reshape(-1)]).detach().cpu().numpy()
+            live = np.unique(rows.astype(np.int64) // BLOCK)
+            L["sink"] = {"mode": SINK_MODE, "sink_rows": int(np.unique(rows).size), "sink_blocks": int(live.size),
+                         "matches_file": bool(np.array_equal(live, SINK_BLOCKS))}
+            if not L["sink"]["matches_file"]:
+                _note_error("sink set", RuntimeError(f"layout gives {live.size} sink blocks, the file {SINK_BLOCKS.size}"))
+        except Exception as e:  # noqa: BLE001
+            _note_error("sink set", e)
     seq = getattr(layout, "sequence_length", None)
     L["layout_sequence_length"] = None if seq is None else int(seq)
     L["layout_type"] = type(layout).__name__
@@ -430,6 +440,75 @@ for _name in ("ring_joint_scaled_dot_product_attention", "exp_ring_joint_scaled_
     _wrap_op(_name)
 
 # --- the device pre-pass of the interior block's call: its block means, its mask words, its constants
+# ---- sink control (task 1890 part C): NVIDIA's text_audio sink as a rig patch, off unless T1890_SINK=text_audio.
+# The sink is a set of real 64-row blocks (global index, as a file made from the layout's text_indices and
+# audio_indices); a block with any sink row is a sink block, forced as sink key and as dense query. It replaces the
+# prefix sink in the factorized device constants (route_factors) and in the host constants (build_constants), and
+# its digest is in the constants' cache identity (SolRouteConstants.set).
+SINK_MODE = os.environ.get("T1890_SINK", "prefix")
+if SINK_MODE not in ("prefix", "text_audio"):
+    raise RuntimeError(f"T1890 refused: unknown T1890_SINK {SINK_MODE}")
+if SINK_MODE == "text_audio":
+    SINK_BLOCKS = np.unique(np.load(os.environ["T1890_SINK_FILE"]).astype(np.int64))
+    SINK_DIGEST = hashlib.sha256(SINK_BLOCKS.tobytes()).hexdigest()[:16]
+    _rf0, _bc0, _set0 = spm.route_factors, spm.build_constants, spm.SolRouteConstants.set
+    ST["sink"] = {"mode": SINK_MODE, "digest": SINK_DIGEST, "blocks": int(SINK_BLOCKS.size), "sets": []}
+
+    def _sink_pad(geo):
+        """[S, nb_pad] bool: the sink blocks in the padded per-shard block grid."""
+        assert geo.rows == geo.nb * geo.block, (geo.rows, geo.nb, geo.block)
+        g = torch.from_numpy(SINK_BLOCKS)
+        assert int(g.min()) >= 0 and int(g.max()) < geo.shards * geo.nb, (int(g.max()), geo.shards, geo.nb)
+        m = torch.zeros(geo.shards, geo.nb_pad, dtype=torch.bool)
+        m[g // geo.nb, g % geo.nb] = True
+        assert bool((geo.block_lengths()[m] > 0).all()), "a sink block with no row"
+        return m
+
+    def _rf1890(geo, **kw):
+        f = _rf0(geo, **kw)
+        m = _sink_pad(geo)
+        f["sink_cols"] = m.float().reshape(1, 1, 1, geo.n_blocks_pad)
+        f["prefix_rows"] = (m & bool(kw["dense_prefix_queries"])).float().reshape(geo.shards, 1, geo.nb_pad, 1)
+        return f
+
+    def _bc1890(geo, **kw):
+        c = _bc0(geo, **{**kw, "sink_tokens": 0})
+        valid = c["valid_row"].reshape(-1)
+        for s, b in torch.nonzero(_sink_pad(geo)).tolist():
+            if kw.get("dense_prefix_queries", True):
+                c["band"][s, 0, b] = valid
+            c["sink_row"][0, 0, 0, s * geo.nb_pad + b] = 1.0
+        return c
+
+    def _set1890(self, geo, sink_tokens):
+        ident = (SINK_MODE, SINK_DIGEST)
+        if getattr(self, "_t1890_sink", None) != ident:
+            self._request = None  # the sink set is part of the cache identity: a new set rewrites the vectors
+            self._t1890_sink = ident
+        out = _set0(self, geo, sink_tokens)
+        key = (int(geo.logical_n), int(geo.rows), int(sink_tokens))
+        if key not in [tuple(x["key"]) for x in ST["sink"]["sets"]]:
+            row = {"key": list(key)}
+            try:  # host constants against the factorized ones, both with this sink (host only, once per request)
+                rule = dict(band=1, sink_tokens=int(sink_tokens), force_first_block=True, dense_prefix_queries=True)
+                f = _rf1890(geo, **rule)
+                c = _bc1890(geo, scale=128**-0.5, **rule)
+                fac = ((f["base"] + f["sink_cols"] + f["prefix_rows"]) > 0.5).float() * f["q_full"] * f["full_cols"]
+                host = ((c["band"] + c["sink_row"] + c["force_row"]) > 0.5).float() * c["full_row"] * c["q_row"]
+                row.update(sink_key_blocks=int(f["sink_cols"].sum()), dense_query_blocks=int(f["prefix_rows"].sum()),
+                           host_vs_factorized_differ=int((fac != host.expand_as(fac)).sum()), words=int(fac.numel()),
+                           prefix_sink_tokens_asked=int(sink_tokens))
+                if row["host_vs_factorized_differ"]:
+                    _note_error("sink constants", RuntimeError(f"host and factorized constants differ: {row}"))
+            except Exception as e:  # noqa: BLE001
+                _note_error("sink constants", e)
+            ST["sink"]["sets"].append(row)
+            logger.info(f"T1890 sink set {SINK_MODE} {SINK_DIGEST}: {row}")
+        return out
+
+    spm.route_factors, spm.build_constants, spm.SolRouteConstants.set = _rf1890, _bc1890, _set1890
+
+
 _route0 = spm.SolPrepass._run_route
 _pp0 = spm.SolPrepass.forward
 
@@ -624,6 +703,7 @@ def _finish():
         meta["dense_blocks_by_forward"] = {str(n): [c["kept"] for c in calls if c["forward"] == n and not c["sparse"]][:60] for n in range(1, 8)}
         meta["denoise"] = [{k: v for k, v in L.items() if k != "calls"} for L in ST["denoise"]]
         meta["switches"] = {k: os.environ[k] for k in sorted(os.environ) if k.startswith(PREFIXES)}
+        meta["sink"] = ST.get("sink", {"mode": SINK_MODE})
         meta["box"] = {"host": d._host(), "aiclk_end": d._aiclk(), "job": os.environ.get("T1809_JOB")}
         meta["identity"] = {"source_commit": os.environ.get("T1890_SHA"), "build_key": os.environ.get("T1890_BUILD"),
                             "build_home": os.environ.get("TT_METAL_HOME"), "inputs": _inputs(), "sources": _sources(),

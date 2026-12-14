@@ -1,6 +1,7 @@
 #!/bin/bash
 # t1890 arm on yyz2-d30u08 (run by the broker-box job.sh, or with `collect` for an import check with devices hidden).
 #   arm1890.sh <arm> [collect]     arm: t6 = first + last, no voice (fl2va_bf16); v6 = first + last + voice (ref2va_bf16)
+#   v6s = v6 with the text + sound sink (text_indices and both sound spans) in place of the prefix sink, rig patch only
 # One clip of the hedgehog case (seed 42, 243 frames, 1344x768, Flash at 6 forwards) under schedule S with the dumps of
 # drive1890.py. Modelled on the voice packet's arm1870.sh: same tree, build, weights, inputs and base driver.
 # Codes: 0 done, 7 stopped on time, 75 nothing opened, 6 failed.
@@ -9,10 +10,11 @@ ARM=${1:?arm}; WHAT=${2:-run}
 T=/mnt/raid/smarton/fasth3-d30u08; Q=$T/t1890; S=/mnt/raid/smarton/fasth3-t1793
 W=$T/tree-bd5ff4ccf50e; B=$T/build-a29b7b89691c; F=$S/flash
 FULL=bd5ff4ccf50eb7234ecdc47f401e9c4c3e2b77ae
-CELL=hedgehog FORW=6
+CELL=hedgehog FORW=6 SINK=
 case $ARM in
   t6) MODE=fl EDGE=45 ;;
   v6) MODE=ref EDGE=47 ;;
+  v6s) MODE=ref EDGE=47 SINK="T1890_SINK=text_audio T1890_SINK_FILE=$Q/in/sink-text_audio-v6.npy" ;;  # part C: text + sound sink
   *) echo "unknown arm $ARM: nothing opened"; exit 75 ;;
 esac
 O=$Q/out/$ARM; D=$O/dump; IN=$Q/in/$CELL
@@ -23,6 +25,7 @@ for f in "$W/COMMIT" "$W/pytest.ini" "$B/build_Release/lib" "$T/venv/bin/python"
   [ -e "$f" ] || { echo "missing $f: nothing opened"; exit 75; }
 done
 [ "$(cat "$W/COMMIT")" = $FULL ] || { echo "tree is not $FULL: nothing opened"; exit 75; }
+[ -z "$SINK" ] || [ -e "$Q/in/sink-text_audio-v6.npy" ] || { echo "missing the sink file: nothing opened"; exit 75; }
 (cd "$Q" && sha256sum -c --quiet DEV.sha256) || { echo "staged files differ from DEV.sha256: nothing opened"; exit 75; }
 mkdir -p "$O" "$Q/home" "$Q/cwd" "$T/tmp/job" || exit 75
 PYT="$T/venv/bin/python -u -m pytest -c $W/pytest.ini --rootdir=$W -p conftest -sv -p no:cacheprovider $Q/bin/drive1890.py -k test_t1890"
@@ -39,7 +42,7 @@ run_env() {
     MINIMAX_H3_FLASH_PATH="$F" T1809_FLASH="$F" T1809_CELL=voice T1809_ROOT="$O" T1809_IN="$IN" T1809_MODE=$MODE \
     T1809_ARM="$ARM" T1809_OVR= T1809_DEADLINE=$((DL - 40)) T1809_SHA=bd5ff4ccf50e T1809_JOB="${BROKER_JOB_TAG:-$ARM}" \
     T1809_CMP= T1809_FORWARDS=$FORW T1890_BASE="$Q/bin/drive1842.py" T1890_DUMP="$D" T1890_SHA=$FULL \
-    T1890_BUILD=7521c0d87053 T1890_FORWARD=3 T1890_INTERIOR=2 T1890_EDGE=$EDGE "$@"
+    T1890_BUILD=7521c0d87053 T1890_FORWARD=3 T1890_INTERIOR=2 T1890_EDGE=$EDGE $SINK "$@"
 }
 if [ "$WHAT" = collect ]; then
   run_env TT_VISIBLE_DEVICES= nice -n 19 timeout -k 10 150 $PYT --collect-only -q 2>&1 | tail -n 6 | cut -c1-300

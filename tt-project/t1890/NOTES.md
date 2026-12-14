@@ -223,3 +223,26 @@ interior capture on v6 through the broker), else the exact change to ltx-rt-mac.
 - Still open whatever happens: assertion (6) of the design (a pad-only change leaves the output unchanged) was not run
   as a test; the captures ran on yyz2-d30u08 at AICLK 1350 with no power readback, not on TYO2 at 160 W; no answer from
   ltx-rt-mac on the preset question (note 9d95baf870a6a358), so follow-up 21543 was not run.
+
+## State at 06:45 PST 12-14 (run 7383, after the 7th compaction)
+
+- Follow-up 21543 (the proposed short preset job): answered no by ltx-rt-mac at 06:08 PST (its note 854c92343fed9e68,
+  relayed by the coordinator at 06:20 PST); not run. No `ROWS flash preset per forward` note is sent.
+- Chat notes sent: `FIRST flash route capture:` (05:50 PST), `ROWS flash route capture:` (about 06:27 PST).
+- Part C on the device, rig patch written: drive1890.py under `T1890_SINK=text_audio T1890_SINK_FILE=<npy>` wraps
+  `spm.route_factors` (sink_cols, prefix_rows from the block set), `spm.build_constants` (band rows of the sink query
+  blocks, sink_row) and `spm.SolRouteConstants.set` (the set's digest resets the cache request: the sink is part of the
+  cache identity); `_layout` checks the live layout's text_indices + audio_indices blocks against the file; `set`
+  cross-checks host constants against the factorized ones host-side and logs `T1890 sink set ...`; meta.json gets `sink`.
+- Sink file: `/home/smarton/fasth3/data/t1890/in/sink-text_audio-v6.npy` (57 blocks 0..43 + 75..87 from 3,613 rows;
+  sha256 c576db133e0e255452001477e51a0865d243535700df197088cb8e0f8665b9b8; array digest 983842dc945fc70b), staged at
+  `/mnt/raid/smarton/fasth3-d30u08/t1890/in/` on yyz2-d30u08 (hash matches); DEV.sha256 rebuilt there.
+- Arm `v6s` in arm1890.sh (ref route, edge 47, forward 3, interior 2, the sink switch). Import check with devices
+  hidden: 1 test collected. Sent through the broker as job 200 (detached `send1890-v6s`, log and rc in
+  `tt-project/state/runs/7383/`; records `tt-project/t1890/broker/v6s.*`). Dump: `/mnt/raid/smarton/fasth3-d30u08/t1890/out/v6s/dump/`.
+- Ledger: #10423 (box, out/v6s and the sink file, 7 d), #10424 (blx04, `/home/smarton/fasth3/data/t1890`, 7 d).
+- Next step: when job 200 is done, fetch the small files
+  (`ttp copy -- rsync -a --partial --max-size=60m yyz2-d30u08:/mnt/raid/smarton/fasth3-d30u08/t1890/out/v6s/dump/ /home/smarton/fasth3/data/t1890/v6s/`),
+  sha256 against meta.json, read `meta["sink"]`, `errors`; run `iso1890.py capture <v6s folder> 2 ref2va 4 text_audio`
+  (option to add: constants with the block-set sink, our sink = text_audio); add `v6s` to rows1890.json; then the
+  reply to ltx-rt-mac (`ttp note --reply 6efd183ceb90cfcc`, text under `/home/smarton/fasth3/data/t1890/notes/`) and result.json.
