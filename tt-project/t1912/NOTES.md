@@ -46,3 +46,14 @@ Next steps:
 - Next: `python tt-project/t1882/secs1882.py /home/smarton/fasth3/private/flash-sol/momo/records t1912momo-served`,
   README.md (rows per clip; AICLK and load per clip from `records/jobs/momo1.clips`), sha256 compare, frames look
   of the four seed-42 clips, `ROWS momo:` note, `ttp obligation receipt o941`, result.json.
+
+## State 12:02 PST (after the 4th compaction)
+- Fetch ended 11:59:04 PST rc 0: 14 clips flat in /home/smarton/fasth3/private/flash-sol/momo/, sha256 equal both sides for all 14
+  (records/box-sha256.txt against records/here-sha256.txt).
+- records/secs1882.json made with tt-project/t1882/secs1882.py (arm n=6 call 10.576 s, twin n=6 call 12.515 s).
+- Look (tt-project/t1912/look1912.sh, sheet /home/smarton/fasth3/data/t1912/look/sheet.png): the four seed-42 clips are
+  h264 1344x768 24 fps 243 frames + aac; mean luma 114-115 at frames 0 / 121 / 242; sheet read once: no clip black,
+  garbage or wrong size.
+- Update at 12:01 PST (order o939, for task 1908): does not touch this task, no further device job from here.
+- Left: readme1912.py -> momo/README.md; `ROWS momo:` note; `ttp obligation receipt o941`; box-hours check;
+  tp-commit --check; delete /tmp/t1912-pipe.py and /tmp/t1912-cond.py; result.json (status done, message for chat c3897f6).
