@@ -203,8 +203,9 @@ from .policy import (
     validate_request,
 )
 from .references import (
+    MINIMAX_H3_AUDIO_HOP,
+    MINIMAX_H3_MAX_REFERENCE_AUDIO_LATENTS,
     encode_references,
-    pad_waveform_to_max_duration,
     prepare_references,
     reference_condition_shapes,
     split_condition_blocks,
@@ -2658,6 +2659,8 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
             parallel_config=audio_parallel,
             ccl_manager=self.audio_ccl_manager if audio_parallel is not None else None,
             split_mode="weight",
+            # One device shape for every soundtrack length: the encoder's programs are compiled once.
+            pad_samples=MINIMAX_H3_MAX_REFERENCE_AUDIO_LATENTS * MINIMAX_H3_AUDIO_HOP,
         )
 
     def _audio_encoder_spec(self) -> dict:
@@ -3750,8 +3753,7 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
                 # A kept reference-audio encoder runs once here, at the one padded length every soundtrack is encoded
                 # at and before any capture: else the first soundtrack after a load pays its first forward.
                 with self._audio_ccl_transient():
-                    silence = pad_waveform_to_max_duration(torch.zeros(MINIMAX_H3_AUDIO_CHANNELS, 1))
-                    self._prepare_audio_encoder()(silence[:, None])
+                    self._prepare_audio_encoder()(torch.zeros(MINIMAX_H3_AUDIO_CHANNELS, 1, MINIMAX_H3_AUDIO_HOP))
             # The ladder walk goes before the rest: it is the only stage that can run out of DRAM (each rung's
             # forced request binds the DiT's buffers and compiles its own decodes on the way), and on a
             # memory-tight mesh an OOM should surface minutes after launch, not after the compile-only

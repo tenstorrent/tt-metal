@@ -210,15 +210,9 @@ def raw_reference_pixels(frames: np.ndarray, device: torch.device | str | None =
     return torch.from_numpy(np.ascontiguousarray(frames)).to(device).permute(3, 0, 1, 2)[None]
 
 
-def pad_waveform_to_max_duration(waveform: torch.Tensor) -> torch.Tensor:
-    """Right-pad a waveform with zeros to the one fixed encode length, 604 hops.
-
-    The encoder is right-pad invariant, so trimming the pad latents afterwards recovers the unpadded answer.
-    """
-    samples = waveform.shape[-1]
-    target = MINIMAX_H3_MAX_REFERENCE_AUDIO_LATENTS * MINIMAX_H3_AUDIO_HOP
-    assert samples <= target, f"a reference soundtrack of {samples} samples exceeds the {target}-sample maximum"
-    return torch.nn.functional.pad(waveform, (0, target - samples))
+def pad_waveform_to_hop(waveform: torch.Tensor) -> torch.Tensor:
+    """Right-pad a waveform with zeros to a whole hop, as the audio VAE's own `encode` does."""
+    return torch.nn.functional.pad(waveform, (0, -waveform.shape[-1] % MINIMAX_H3_AUDIO_HOP))
 
 
 # How many encoded pictures and soundtracks `encode_references` keeps for a caller: a request carries at most 12.
@@ -319,11 +313,12 @@ def encode_references(
             key = reference_media_key(reference.waveform)
             if key not in kept:
                 waveform = reference.waveform.to(device) if device else reference.waveform
-                num_latents = math.ceil(waveform.shape[-1] / MINIMAX_H3_AUDIO_HOP)
-                waveform = pad_waveform_to_max_duration(waveform)
+                # Encoded at its own length: zeros past its last hop would change its last rows.
+                waveform = pad_waveform_to_hop(waveform)
+                num_latents = waveform.shape[-1] // MINIMAX_H3_AUDIO_HOP
                 # The audio VAE is mono; the two stereo channels are two batch items.
                 latents = encode_audio(waveform[:, None]).float().cpu().transpose(1, 2)  # (2, T, C)
-                normalized = (latents[:, :num_latents] - audio_mean) / audio_std
+                normalized = (latents - audio_mean) / audio_std
                 # Channel-major rows: the whole left channel, then the whole right one.
                 kept[key] = normalized.reshape(-1, audio_latent_channels), num_latents
             rows, reference.num_audio_latents = recent(key)

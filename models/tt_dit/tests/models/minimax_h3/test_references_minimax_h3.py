@@ -197,16 +197,6 @@ def test_a_derived_duration_outside_the_models_range_is_rejected(seconds, expect
         R.prepare_references(references, None, AUDIO_RATE, target_height=TARGET_HEIGHT, target_width=TARGET_WIDTH)
 
 
-@pytest.mark.parametrize("seconds", [DURATION, 5.0, 8.0, 15.0])
-def test_pad_waveform_to_max_duration_is_one_fixed_shape(seconds):
-    waveform = _waveform(seconds)
-    padded = R.pad_waveform_to_max_duration(waveform)
-
-    assert padded.shape[-1] == R.MINIMAX_H3_MAX_REFERENCE_AUDIO_LATENTS * R.MINIMAX_H3_AUDIO_HOP
-    assert torch.equal(padded[:, : waveform.shape[-1]], waveform), "padding must not disturb the samples"
-    assert (padded[:, waveform.shape[-1] :] == 0).all(), "the pad is zeros, as F.pad's default is"
-
-
 def test_max_reference_audio_latents_covers_the_longest_soundtrack():
     """604 hops: 15 s of frames aligns up to 362 (15.083 s), and the encoder count is a ceil."""
     assert R.MINIMAX_H3_MAX_REFERENCE_AUDIO_LATENTS == 604

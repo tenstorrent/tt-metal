@@ -244,7 +244,7 @@ def test_conv_operand_split_improves_precision(mesh_device):
     assert errors["full"] < errors["weight"], f"full split should beat weight-only: {errors}"
 
 
-def _tt_encoder(config: dict, mesh_device, split_mode: str = "full"):
+def _tt_encoder(config: dict, mesh_device, split_mode: str = "full", pad_samples: int = 0):
     from ....models.audio_vae.minimax_h3.encoder_minimax_h3_audio import MiniMaxH3AudioEncoder
 
     return MiniMaxH3AudioEncoder(
@@ -255,6 +255,7 @@ def _tt_encoder(config: dict, mesh_device, split_mode: str = "full"):
         num_attention_heads=config["num_attention_heads"],
         mesh_device=mesh_device,
         split_mode=split_mode,
+        pad_samples=pad_samples,
     )
 
 
@@ -285,24 +286,29 @@ def test_encode(mesh_device, num_latent_frames, split_mode):
 
 
 @pytest.mark.parametrize(("mesh_device", "device_params"), SINGLE_DEVICE, indirect=["mesh_device", "device_params"])
-def test_encode_pad_to_max_then_trim(mesh_device):
-    """Pad-to-604-hops-then-trim equals the direct encode (the invariance `encode_references` relies on)."""
-    from ....pipelines.minimax_h3.references import MINIMAX_H3_MAX_REFERENCE_AUDIO_LATENTS, pad_waveform_to_max_duration
+def test_encode_padded_on_device_gives_the_own_length_rows(mesh_device):
+    """An encoder that pads every waveform to 604 hops on device gives the rows of the waveform's own length,
+    its last rows too: those are the ones zeros after the waveform would change."""
+    from ....pipelines.minimax_h3.references import MINIMAX_H3_MAX_REFERENCE_AUDIO_LATENTS
 
     reference, config = _build_reference()
     torch.manual_seed(4)
     num_latents = 207
     waveform = torch.randn(2, 1, num_latents * HOP_LENGTH) * 0.1
+    state = convert_minimax_h3_audio_state_dict(dict(reference.state_dict()))
 
     tt_encoder = _tt_encoder(config, mesh_device)
-    tt_encoder.load_torch_state_dict(convert_minimax_h3_audio_state_dict(dict(reference.state_dict())), strict=False)
-
+    tt_encoder.load_torch_state_dict(state, strict=False)
     direct_mean, direct_logs = tt_encoder(waveform)
-    padded_mean, padded_logs = tt_encoder(pad_waveform_to_max_duration(waveform))
 
-    assert padded_mean.shape[2] == MINIMAX_H3_MAX_REFERENCE_AUDIO_LATENTS
-    assert_quality(direct_mean, padded_mean[:, :, :num_latents], pcc=0.9999)
-    assert_quality(direct_logs, padded_logs[:, :, :num_latents], pcc=0.9999)
+    padding = _tt_encoder(config, mesh_device, pad_samples=MINIMAX_H3_MAX_REFERENCE_AUDIO_LATENTS * HOP_LENGTH)
+    padding.load_torch_state_dict(state, strict=False)
+    padded_mean, padded_logs = padding(waveform)
+
+    assert padded_mean.shape[2] == num_latents
+    assert_quality(direct_mean, padded_mean, pcc=0.9999)
+    assert_quality(direct_logs, padded_logs, pcc=0.9999)
+    assert_quality(direct_mean[:, :, -16:], padded_mean[:, :, -16:], pcc=0.9999)
 
 
 @pytest.mark.parametrize(("mesh_device", "device_params"), SINGLE_DEVICE, indirect=["mesh_device", "device_params"])

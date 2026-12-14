@@ -492,6 +492,34 @@ def test_encode_references_keeps_the_most_recent_rows_up_to_its_bound():
     assert encoders.calls == ["clip", "clip", "audio"]
 
 
+def test_encode_references_encodes_a_voice_at_its_own_length():
+    """The rows are the encoder's rows for the voice alone, zero-padded to a whole hop as the audio VAE's own
+    `encode` pads it: zeros sent after its last hop change the last rows of an encoder with more than one conv."""
+    hop, channels = references.MINIMAX_H3_AUDIO_HOP, 4
+    torch.manual_seed(0)
+    encoder = torch.nn.Sequential(
+        torch.nn.Conv1d(1, 2, 7, padding=3), torch.nn.Conv1d(2, channels, 2 * hop, stride=hop, padding=hop // 2)
+    ).requires_grad_(False)
+    waveform = torch.randn(2, 3 * hop - 100)
+    voice = rp.MiniMaxH3PreparedReference(kind="audio", has_audio=True, waveform=waveform)
+
+    _, rows = references.encode_references(
+        [voice],
+        encode_clip=None,
+        encode_video=None,
+        encode_audio=encoder,
+        latents_mean=[0.0],
+        latents_std=[1.0],
+        audio_latents_mean=[0.0] * channels,
+        audio_latents_std=[1.0] * channels,
+        audio_latent_channels=channels,
+    )
+
+    own_length = encoder(torch.nn.functional.pad(waveform, (0, 100))[:, None])  # (2, C, 3)
+    assert voice.num_audio_latents == 3
+    assert torch.equal(rows, own_length.transpose(1, 2).reshape(-1, channels))
+
+
 @pytest.mark.parametrize("text,expected", [("16:9", (16, 9)), ("9:16", (9, 16)), ("1:1", (1, 1))])
 def test_parse_aspect_ratio_published(text, expected):
     assert policy.minimax_h3_parse_aspect_ratio(text) == expected

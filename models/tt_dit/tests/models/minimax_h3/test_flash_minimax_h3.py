@@ -691,8 +691,8 @@ def test_warmup_of_named_rungs_binds_them_all_then_captures_them_and_runs_nothin
             (79872, "audio", "capture"),
         ]
     assert set(pipeline._buckets) == set(requests) and (pipeline.trace_audio, pipeline._warming) == (True, False)
-    padded = tuple(pm.pad_waveform_to_max_duration(torch.zeros(2, 1))[:, None].shape)
-    assert encodes == [(padded, [])] + [(padded, ran)], "one padded encode a call, ahead of the binds"
+    silence = (2, 1, pm.MINIMAX_H3_AUDIO_HOP)
+    assert encodes == [(silence, [])] + [(silence, ran)], "one encode a call, ahead of the binds"
     pipeline.task = "t2va"
     pipeline.warmup(rungs=tuple(requests), rung_requests=requests)
     assert len(encodes) == 2, "a task with no reference audio loads and runs no encoder"
