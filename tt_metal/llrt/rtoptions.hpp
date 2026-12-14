@@ -615,7 +615,7 @@ public:
 
     bool get_socket_coowners_mirror() const { return socket_coowners_mirror; }
 
-    // TT_METAL_EXECUTOR_THREADS: the host executor pool size (unset: hardware_concurrency()), process-wide.
+    // TT_METAL_EXECUTOR_THREADS: the host executor pool size (unset: the CPUs in the affinity mask), process-wide.
     static size_t get_executor_threads();
     static bool get_trace_allocation_tracking_enabled();
     static bool get_trace_allocation_diagnostics_enabled();

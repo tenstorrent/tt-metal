@@ -24,6 +24,7 @@
 #include <thread>
 #include <unordered_set>
 #include <utility>
+#include <sched.h>
 #include <enchantum/enchantum.hpp>
 #include <tt_stl/assert.hpp>
 #include <tt-logger/tt-logger.hpp>
@@ -546,6 +547,10 @@ size_t RunTimeOptions::get_executor_threads() {
     static const size_t threads = [] {
         const char* value = std::getenv("TT_METAL_EXECUTOR_THREADS");
         if (value == nullptr) {
+            cpu_set_t mask;
+            if (sched_getaffinity(0, sizeof(mask), &mask) == 0) {
+                return static_cast<size_t>(CPU_COUNT(&mask));
+            }
             return std::max<size_t>(1, std::thread::hardware_concurrency());
         }
         size_t n = 0;
@@ -785,7 +790,7 @@ void RunTimeOptions::HandleEnvVar(EnvVarID id, const char* value) {
 
         // TT_METAL_EXECUTOR_THREADS
         // Size of one process's host executor thread pool, e.g. for several device processes on one host.
-        // Default: hardware_concurrency()
+        // Default: the CPUs in the affinity mask (hardware_concurrency() if sched_getaffinity fails)
         // Usage: export TT_METAL_EXECUTOR_THREADS=8
         // Parsed by get_executor_threads() at the executor's first use, a process-wide snapshot; a value that is not
         // a whole positive integer raises there.
