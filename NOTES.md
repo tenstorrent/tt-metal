@@ -410,3 +410,10 @@ Oracle for it: detached `t1874-oracle-seg` (started 04:53:51 PST), rc file
 2. Build control (a) as above, fixture first. New build on the box under /mnt/raid/smarton/fasth3-t1874/b/ (no native build
    on blx04), the build hash named. Device jobs: yyz2-d30u08 through the broker with the kit, -t at most 600.
 3. Then the two second-stage controls. Code and notes / drivers in separate commits; an independent review of the code.
+
+## 05:08 PST 12-14: seg rows read and sent; step 1 above is done
+q 608 / k 64, rel L2 % against the oracle as condition / audio / video: streaming bf16 10.787 / 14.211 / 5.606 (the seg arm
+the same, bit-equal); forced legacy bf16 2.462 / 2.810 / 2.219; anchor 2.425 / 4.592 / 2.167. Table folder: rows-seg/,
+ctl-seg.json, rows appended to rows.txt. Sent to ltx-rt-mac as note fdb35ad12bf0030f (reply to d3056191b8569bb7) and to the
+chat as `ROWS flash sdpa chunk:`. Hand-off of run 7346: done, with a `continue:` follow-up for control (a) and the two
+second-stage controls. The next step is step 2 above: build control (a), fixture first.
