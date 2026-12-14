@@ -50,7 +50,7 @@ def build_moe_ffn(
     cache_path=None,
 ):
     """The MoE FFN of `layer` (M3's MLP). The ONE constructor of the tilized FFN weights: the layer and the device-free
-    cache builder (tt/build_wcache.py) both call it, so their cache files are the same."""
+    cache builder (tt/wcache_builder.py) both call it, so their cache files are the same."""
     layer_cache = None if cache_path is None else f"{cache_path}/layer{layer}"
     cache_only = False
     if os.environ.get("M4_WCACHE_CACHE_ONLY", "0") == "1" and layer_cache is not None:
