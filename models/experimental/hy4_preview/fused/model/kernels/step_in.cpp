@@ -14,6 +14,10 @@
 //            read it)
 //   16..31   what a live row's position advances by when the pass has taken its inputs (1: plain decode)
 //   32       passes that took their inputs from this page (counted here)
+//   40..47   (HY4_STEP_DELTA, 8 rows) the row's M-RoPE delta, int32 (spec 2.3; 0 for text): the RoPE tiles are the
+//            table's at position + delta (clamped to the table); the positions, the contexts and every storage
+//            address keep the position itself (the token index). The host writes the words; the kernel copies them
+//            into the next page as they are.
 // Per pass:
 //   1. the page -> L1;
 //   2. per row one page of the RoPE table (DRAM, 128 B a position: the 32 pairs' cos, then their sin, BF16) -> L1:
@@ -44,6 +48,9 @@
 #ifndef HY4_IN_WALK
 #define HY4_IN_WALK 0
 #endif
+#ifndef HY4_STEP_DELTA
+#define HY4_STEP_DELTA 0
+#endif
 #if HY4_IN_WALK
 #include "layer_common.hpp"
 #endif
@@ -54,6 +61,7 @@ constexpr uint32_t PAGE = 192;        // the step page
 constexpr uint32_t POS_BYTES = 64;    // its positions: 16 words
 constexpr uint32_t W_STEP = 16;       // its increments
 constexpr uint32_t W_PASSES = 32;     // its pass counter
+constexpr uint32_t W_DELTA = 40;      // its rows' RoPE deltas (HY4_STEP_DELTA)
 constexpr uint32_t TABLE_PAGE = 128;  // a position of the RoPE table: 32 cos | 32 sin, BF16
 constexpr uint32_t PAIRS = 32;
 constexpr uint32_t PIECE = 32;        // 16 BF16 values: a row of a face
@@ -79,6 +87,7 @@ void kernel_main() {
     constexpr uint32_t FACE = rows * PIECE;          // the token rows of a face of a standard tile
     static_assert(rows == 8 || rows == 16, "8 or 16 token rows");
     static_assert(users <= rows && table_positions > 0);
+    static_assert(!HY4_STEP_DELTA || rows == 8, "the page holds 8 rows' deltas");
     static_assert(FACE % 64 == 0);
 
     const uint32_t page_addr = get_arg_val<uint32_t>(0);
@@ -115,6 +124,12 @@ void kernel_main() {
         const uint32_t p = page[r];
         const bool live = p < IDLE_FROM;
         uint32_t q = live ? p : 0;
+#if HY4_STEP_DELTA
+        if (live) {  // (the RoPE angle's position: the token index + the request's delta; below 0 reads position 0)
+            const int32_t s = static_cast<int32_t>(q) + static_cast<int32_t>(page[W_DELTA + r]);
+            q = s < 0 ? 0u : static_cast<uint32_t>(s);
+        }
+#endif
         if (q >= table_positions) {
             q = table_positions - 1;
         }

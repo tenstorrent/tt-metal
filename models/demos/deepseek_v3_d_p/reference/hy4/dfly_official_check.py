@@ -325,8 +325,10 @@ def main(argv=None) -> int:
     ns, draft, attns, _ = build_official(weights, args.model_dir, dims, Path(args.vllm_src))
     draft.lm_head = weights["lm_head"]
     summary = {"block_size": W, "goldens": {}}
+    from models.experimental.hy4_preview.checkpoint import checkpoint
+
     for f in args.decode_golden:
-        golden = load_golden(f)
+        golden = load_golden(f, checkpoint(args.model_dir))  # (the golden's model record against the drafter's)
         steps = range(golden["meta"]["steps"]) if args.steps == "all" else [int(s) for s in args.steps.split(",")]
         rows = []
         for step in steps:

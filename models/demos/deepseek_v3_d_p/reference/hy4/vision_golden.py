@@ -333,18 +333,18 @@ def run_image(
 
 def record_image_decode(model_dir: Path, image_dir: Path, steps: int, stamp: dict) -> dict:
     """The first ``steps`` greedy tokens of an image golden's prompt from the official transformers 5.24.0
-    ``HYV4VLTextModel`` (78 layers, the checkpoint's bf16, eager; hf_harness.load_truncated_model), fed the golden's
+    ``HYV4VLTextModel`` (78 layers, bf16, eager; hf_harness.load_official_hy4_text_model), fed the golden's
     ``inputs_embeds`` and 3-axis ``position_ids``; every decode step's positions come from the official
     ``HYV4VLModel.compute_3d_position_ids`` (cache length + rope delta on all three axes). Saved as
     ``<image_dir>/hf_decode.pt``."""
     from safetensors.torch import load_file
     from transformers.models.hy_v4_vl.modeling_hy_v4_vl import HYV4VLModel
 
-    from models.experimental.hy4_preview.reference.hf_harness import checkpoint_tensors, load_truncated_model
+    from models.experimental.hy4_preview.reference.hf_harness import checkpoint_tensors, load_official_hy4_text_model
 
     t0 = time.perf_counter()
     pr = load_file(str(image_dir / "prompt.safetensors"))
-    model = load_truncated_model(model_dir, 78, torch.bfloat16)
+    model = load_official_hy4_text_model(model_dir, 78, torch.bfloat16)
     (head,) = checkpoint_tensors(["lm_head.weight"], model_dir, F32)
     embed = model.embed_tokens.weight
     fake = type("M", (), {})()

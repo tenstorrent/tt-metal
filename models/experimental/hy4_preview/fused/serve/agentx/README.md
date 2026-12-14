@@ -42,6 +42,9 @@ The model-build switches are the same 35, and the scheduler's settings are the s
 | `serve_r30.sh` | starts the server: the model-build switches, the engine arguments, the scheduler's settings |
 | `r30.env` | the 35 model-build switches of the form, r29's (a 36th, `HY4_MLP2_PRE_TABLE`, is set by `serve_r30.sh`) |
 | `run_r30.sh` | one run: the store cleared, the settings read back from `/stats` (set through `/admin` only where they differ), then the client |
+| `serve_hy4.sh`, `run_hy4.sh` | the `tencent/Hy4` companions (DFly2 or plain; `serve_hy4.sh` loads `SWITCHES`, default `hy4.env`, for both forms before `EXTRA_ENV`, `SWITCHES=none` for none; `run_hy4.sh` keeps the server's `block_max` and logs `draft_stats.py`) |
+| `hy4.env` | the 20 default model-build switches for `tencent/Hy4` (5 prefill, 15 decode; measured 2026-12-10 at 78 layers, `dfly2`: 74.4 tokens/s/user, 50.6 E2E) |
+| `draft_stats.py` | speculative-decoding / walk summary line and result table across preview MTP, official DFly2, and plain run directories |
 | `agentx_client.sh` | the client command with every argument written out (no helper of another kit) |
 | `prepare_mtp_shared.py` | writes the draft (MTP) layer's expert files in the shared order (needed) |
 | `pre_table.pt`, `pre_table.py` | the pre-fetch guesses of the MLP half and how the file was made (optional) |
@@ -95,8 +98,11 @@ from the checkpoint whatever is missing or incomplete; then the build goes on as
   import the module again: its worker relies on the front having built or checked the files. A failure is printed
   as one line `HY4_PREPARE error: ...` on stderr, since vLLM reports only that the architecture failed to load.
 
-It builds what the model's arguments read (`HY4_VLLM_MODEL_ARGS`, or the engine's): layer 0, and with shared layers
-every MoE layer and, with drafts, the draft layer. A variable that is not set is not looked at; nothing is done on
+It builds what the model's arguments read (`HY4_VLLM_MODEL_ARGS`, or the engine's): layer 0; with shared layers
+every MoE layer in the shared order (`HY4_SHARED_STREAMS`) and, with drafts, the draft layer; without shared layers
+every MoE layer in the paired order of `mlp_split` (`HY4_MOE_STREAMS/layer<N>/tp8g4`). A layer whose model record
+names another checkpoint (or another revision) is never built over; one without a record is stale, and the error
+names the adoption command (a source check and the record, no conversion) beside `HY4_PREPARE_EXPERTS=rebuild`. A variable that is not set is not looked at; nothing is done on
 the simulated mesh. Each of these says so in a line ("HY4_PREPARE nothing checked: ..."). `prepare_on_start` itself
 runs without `TT_METAL_MOCK_CLUSTER_DESC_PATH` (it sets it for its builders); the two tools below need it.
 
@@ -237,8 +243,12 @@ without it, start with `EXTRA_ENV="HY4_MLP2_PRE=0"`.
 ### The client
 AIPerf at the pin tt-inference-server uses for its agentic traces runs, in an environment of its own
 (`AIPERF_PYTHON`). The arguments are those of tt-inference-server's AgentX configuration ("ci" shape: 900 s, 8
-users), `--max-context-length 1048576` included: the kit's own value, which this form serves. The tokenizer
-`tencent/Hy4-preview` and the public trace dataset are read through the caller's Hugging Face variables.
+users), `--max-context-length 1048576` included: the kit's own value, which this form serves. `agentx_client.sh`
+discovers `MODEL` from `/v1/models` and defaults `TOKENIZER` to `MODEL` (set `TOKENIZER` explicitly if `MODEL` is a
+served alias); the tokenizer (`models--<org>--<name>` for the served model — `tencent/Hy4` and `tencent/Hy4-preview`
+have different tokenizers) and the public trace dataset are read through the caller's Hugging Face variables (for the
+older `../run_agentx.sh` and `../run_agentx_client.sh` scripts, `$RUNS/hf_hub` must hold `models--<org>--<name>` for
+`TOKENIZER`).
 
 ## Running
     export HY4_HOST_ROOT=<work area>

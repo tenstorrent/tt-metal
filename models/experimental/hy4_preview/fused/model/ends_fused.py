@@ -338,7 +338,16 @@ class EndsIn:
         root's is read), "steps": the draft steps' pages (PageViews or tensors, at most two)}: the root does the
         acceptance walk in the gather (kernels/embed_hub.cpp HY4_IN_WALK, fused/model/walk.py), every chip's hub
         writes the pass's positions into its step page and the steps' pages and releases its step kernel. ``ids``
-        must then be slot 0 of a read pack with a fifth page (what the pass feeds)."""
+        must then be slot 0 of a read pack with a fifth page (what the pass feeds).
+        The DFly2 form (DecodeModel(dfly=True); walk.py dfly_walk): also "drafts": the draft page and "source": the
+        host's source page (PageViews), "steps" empty; the read pack's slot 1 is then what the pass fed and slot 2
+        the rows' sources (HY4_IN_WALK == 2).
+        A DFly2 pass WITH a draft section (spec 3.6, WP6; walk.py dfly_in_walk / dfly_in_feed): "form": 3 (D-in, on
+        the drafter's fusion table: the walk, the 128-B broadcast, every chip's step page and "block": its BLOCK page
+        (a DRAM page of 16 uint32 a chip), "mask": the table id of a DRAFT row) or 4 (the verify's IN behind the
+        section: no walk, no step kernel; ``step`` None). "form": 5 (WP7, a correction step's gather of a token table
+        TG / TU, fused/dfly2 correction.py: no walk, no step kernel, no page write; the root broadcasts the PREV ids of
+        walk.py dfly_prev from FED and the DRAFT page; ``step`` None)."""
         if not self.sharded:
             assert walk is None, "the walk rides in the sharded table's gather (EndsIn(sharded=True))"
             return [self.program(ids, force, step)]
@@ -353,6 +362,8 @@ class EndsIn:
         hx, hy = mt.hub_core
         partial = a.at(st.hub_out)
         assert partial % 64 == 0
+        form = None if walk is None else int(walk.get("form", 2 if walk.get("drafts") is not None else 1))
+        assert form in (None, 1, 2, 3, 4, 5), form
         sender_noc, staging, ready, bit = mt.x_source_args()
         ct = list(ttnn.TensorAccessorArgs(self.table).get_compile_time_args())
         ct += list(ttnn.TensorAccessorArgs(real(ids)).get_compile_time_args())
@@ -380,18 +391,35 @@ class EndsIn:
             )
             defines = mt.defines
             if walk is not None:
-                assert step is not None and coord in steps and isinstance(ids, PageView) and ids.slot == 0
-                assert ids.pack.slots >= 5 and ids.pack.page_words == ID_WORDS, "the read pack with its fifth page"
+                # (the DFly2 form, walk["drafts"] given: kernels/embed_hub.cpp HY4_IN_WALK == 2: the draft page and the
+                # host's source page in, the read pack's slots 1 (what the pass fed) and 2 (the rows' sources) out)
+                dfly = walk.get("drafts") is not None
+                assert (step is None) == (form in (4, 5)) and isinstance(ids, PageView) and ids.slot == 0
+                assert form in (4, 5) or coord in steps
+                assert dfly == (form >= 2), "the DFly2 forms carry the draft page and the host's source page"
+                assert (
+                    ids.pack.slots >= (3 if dfly else 5) and ids.pack.page_words == ID_WORDS
+                ), "the read pack with its fed page (and, in the DFly2 form, its source page)"
                 dev = lambda t: (
                     t.buffer_address(chip)
                     if isinstance(t, PageView)
                     else ttnn.get_device_tensors(t)[chip].buffer_address()
                 )
-                pages = [dev(step.page)] + [dev(t) for t in walk["steps"]]
+                pages = ([] if step is None else [dev(step.page)]) + [dev(t) for t in walk["steps"]]
+                if form == 3:  # (the BLOCK page in the slot of the draft steps' first page: 0 in form 2)
+                    assert not walk["steps"] and walk.get("block") is not None
+                    pages.append(dev(walk["block"]))
                 assert len(pages) <= 3 and all(v % 64 == 0 for v in pages)
-                defines = mt.defines + [("HY4_IN_WALK", "1"), ("HY4_IN_WALK_ARGS", str(len(args)))]
+                defines = mt.defines + [("HY4_IN_WALK", str(form)), ("HY4_IN_WALK_ARGS", str(len(args)))]
                 args = args + [dev(walk["page"])] + pages + [0] * (3 - len(pages))
-                args += [mt.noc_word(step.core), mt.word_address(tp.W_GATHER)]
+                args += [0, 0] if step is None else [mt.noc_word(step.core), mt.word_address(tp.W_GATHER)]
+                if dfly:
+                    assert not walk["steps"], "the DFly2 form has no draft steps' pages"
+                    assert dev(walk["drafts"]) % 64 == 0 and dev(walk["source"]) % 64 == 0
+                    args += [dev(walk["drafts"]), dev(walk["source"])]
+                if form == 3:
+                    assert 0 <= int(walk["mask"]) < self.vocab, (walk["mask"], self.vocab)
+                    args.append(int(walk["mask"]))
             rt[hx][hy] = args
             desc.kernels = [
                 ttnn.KernelDescriptor(
@@ -406,7 +434,8 @@ class EndsIn:
                     compiler_include_paths=mt.include_paths,
                 )
             ]
-            scratch = 320 if walk is None else 768  # (the walk: the root's pages 512 B, the three pages' images 192 B)
+            # (the walk: the root's pages 512 B, the three pages' images 192 B; form 3: 576 B and two images of 64 B)
+            scratch = 320 if walk is None else 768
             desc.cbs = [
                 ttnn.CBDescriptor(
                     total_size=scratch,
@@ -420,11 +449,13 @@ class EndsIn:
                 mt.add_reduce(desc, coord, targets if root else None, xn)
             sender = Sender(self.mesh, coord, mt.sender_core(coord), mt.word_address(tp.W_READY), mt.wait_limit)
             if root:
-                # (64 bytes, the 8 ids, into the first words of every chip's partial; the root's own by a NoC copy)
+                # (64 bytes, the 8 ids, into the first words of every chip's partial; the root's own by a NoC copy;
+                # form 3: 128 bytes, the table ids | positions | sources | starts)
+                nbytes = (8 if form == 3 else 4) * ID_WORDS
                 op = sender.op(
                     mt.staging_address,
-                    4 * ID_WORDS,
-                    4 * ID_WORDS,
+                    nbytes,
+                    nbytes,
                     mt.hub_core,
                     partial,
                     mt.word_address(tp.W_X),
@@ -449,6 +480,7 @@ class EndsIn:
         io += step.io() if step is not None else []
         if walk is not None:
             io += [real(walk["page"])] + [real(t) for t in walk["steps"]]
+            io += [real(walk[k]) for k in ("drafts", "source", "block") if walk.get(k) is not None]
         io = [t for n, t in enumerate(io) if isinstance(t, ttnn.Tensor) and not any(t is u for u in io[:n])]
         return io, mesh_desc
 
@@ -535,6 +567,7 @@ IDLE = 0xFFFFFFFF  # an idle row's position
 IDLE_FROM = 1 << 27  # (the appends and kernels/step_in.cpp: a position from here on is an idle row)
 PAGE_WORDS = 48  # the step page: 16 positions, 16 increments, the pass counter, 15 spare words
 W_STEP, W_PASSES = 16, 32
+W_DELTA = 40  # StepInputs(delta=True): the 8 rows' M-RoPE deltas (int32) in words 40 .. 47 (kernels/step_in.cpp)
 ROPE_PAIRS = 32
 CB_STEP = 1
 
@@ -574,9 +607,25 @@ class StepInputs:
     ``positions``: positions in the RoPE table (a row's position is below it). ``rows``: 8 | 16 token rows.
     ``users``: the scan's users (default: 8 with a step tensor). ``chips``: the coordinates that get the kernel."""
 
-    def __init__(self, mesh_device, core, targets, positions, rows=ROWS, users=None, chips=None, table=None, page=None):
+    def __init__(
+        self,
+        mesh_device,
+        core,
+        targets,
+        positions,
+        rows=ROWS,
+        users=None,
+        chips=None,
+        table=None,
+        page=None,
+        delta=False,
+    ):
         """page: a PageView of a Pack of 192-byte pages in place of a page tensor of this object's own: the host's
-        write of the page is then the pack's (with the pass's other pages)."""
+        write of the page is then the pack's (with the pass's other pages).
+        delta (8 rows): the page carries each row's M-RoPE delta (spec 2.3: the RoPE angle's position is the token
+        index + the request's delta; storage, contexts and the scan keep the index): kernels/step_in.cpp
+        HY4_STEP_DELTA, words W_DELTA .. W_DELTA + 7; 0 for every row until set_deltas (text: 0 always). Off: the
+        kernel and the page as before."""
         self.mesh, self.core, self.rows = mesh_device, tuple(core), int(rows)
         assert self.rows in (ROWS, 2 * ROWS)
         self.rope, self.positions = targets["rope"], targets["positions"]
@@ -603,6 +652,8 @@ class StepInputs:
         self.held = None  # what the chips' pages hold as the next pass's positions (None: not written yet)
         self.steps = [1] * self.rows
         self.passes = 0
+        assert not delta or self.rows == ROWS, "the page holds 8 rows' deltas"
+        self.deltas = [0] * self.rows if delta else None
 
     def _page_now(self) -> list:
         """The page as the chips hold it (the host's count of it): ``held`` positions, the increments, the passes
@@ -615,7 +666,20 @@ class StepInputs:
         for r, v in enumerate(self.steps):
             words[W_STEP + r] = int(v)
         words[W_PASSES] = int(self.passes)
+        for r, d in enumerate(self.deltas or ()):
+            words[W_DELTA + r] = int(d) & 0xFFFFFFFF
         return words
+
+    def set_deltas(self, deltas) -> None:
+        """delta=True: the rows' M-RoPE deltas (ints, <= 0 with images; 0 for text), written with the page's next
+        host write (the pack's flush, or ``write``)."""
+        assert self.deltas is not None, "StepInputs(delta=True)"
+        deltas = [int(d) for d in deltas]
+        assert len(deltas) == self.rows and all(-(1 << 31) <= d < (1 << 31) for d in deltas), deltas
+        if deltas != self.deltas:
+            self.deltas = deltas
+            if isinstance(self.page, PageView):
+                self.page.pack.touch()
 
     @classmethod
     def of_stack(cls, stack, positions, attn=None, **kwargs):
@@ -661,7 +725,8 @@ class StepInputs:
             core_ranges=cores,
             compile_time_args=[CB_STEP, self.rows, self.users, self.table_positions],
             runtime_args=rt,
-            defines=[] if wait is None else list(wait[0]) + [("HY4_IN_WALK", "1")],
+            defines=([] if wait is None else list(wait[0]) + [("HY4_IN_WALK", "1")])
+            + ([("HY4_STEP_DELTA", "1")] if self.deltas is not None else []),
             config=ttnn.DataMovementConfigDescriptor(processor=ttnn.DataMovementProcessor.RISCV_0, noc=ttnn.NOC.NOC_0),
             **({} if wait is None else {"compiler_include_paths": list(wait[1])}),
         )
@@ -705,6 +770,8 @@ class StepInputs:
         for r, v in enumerate(steps if steps is not None else self.steps):
             words[W_STEP + r] = int(v)
         words[W_PASSES] = int(passes)
+        for r, d in enumerate(self.deltas or ()):
+            words[W_DELTA + r] = int(d) & 0xFFFFFFFF
         return words
 
     def write(self, positions, steps=None) -> None:
@@ -756,7 +823,10 @@ class StepInputs:
         from models.experimental.hy4_preview.tt import frames
 
         live = [p is not None and int(p) < IDLE_FROM for p in positions]
-        pos = [min(int(p), self.table_positions - 1) if ok else 0 for p, ok in zip(positions, live)]
+        deltas = self.deltas or [0] * len(positions)
+        pos = [
+            min(max(0, int(p) + d), self.table_positions - 1) if ok else 0 for p, ok, d in zip(positions, live, deltas)
+        ]
         cos, sin = frames.rope_tables(*rope_cos_sin(torch.tensor(pos), AttentionConfig()))
         bits = lambda t: t.to(torch.bfloat16).contiguous().view(torch.int16).to(torch.int64) & 0xFFFF
         tiles = PL.to_row_tiles(torch.cat((PL.rope_tile(cos), PL.rope_tile(sin)), dim=1))
@@ -1037,8 +1107,23 @@ class EndsHead:
         return [int(v) for v in page.flatten()[: len(want)]], list(want)
 
     def __init__(
-        self, stack, site_index, stream, K=1, virtual=None, wait_limit=None, rows=ROWS, resident=False, relay_next=None
+        self,
+        stack,
+        site_index,
+        stream,
+        K=1,
+        virtual=None,
+        wait_limit=None,
+        rows=ROWS,
+        resident=False,
+        relay_next=None,
+        share=None,
     ):
+        """share (the DFly2 drafter's step head, fused/dfly2 correction.py; spec 3.4 R6): another EndsHead of the same
+        Stack, rows and K whose units' sync words this head uses as its own (no L1 tensor of its own: the two never run
+        at the same time and their units are the same cores). A stream other than ``share``'s (the BFP8 draft head)
+        reaches the units' streamer as the launch's common runtime argument (moe/kernels/stream_reader.cpp
+        HY4_STREAM_RT) instead of from the sync words, which keep ``share``'s."""
         self.st, self.mesh = stack, stack.mesh
         st = stack
         assert st.mt is not None and st.hub is not None, "add a layer first: the HEAD uses the MLP half's transport"
@@ -1061,6 +1146,11 @@ class EndsHead:
         # (the MTP layer's P1 behind the block input's four).
         self.relay_next = None if relay_next is None else int(relay_next)
         assert self.relay_next is None or self.resident, "relay_next: a HEAD with a resident site"
+        # rs_stat (the DFly2 drafter's keep, fused/dfly2 state.py Keep; spec 3.4): the root's site also derives the
+        # rows' scalar rsqrt(mean(h^2) + eps) of the h it hands over (fused/ihc_site IhcSite.program(rs_stat=True)) and
+        # leaves it in face 1 of its statistic page for the keep's RS-scale. Off: the HEAD's programs as they were. Set
+        # before the first launch (a trace keeps what it captured).
+        self.rs_stat = False
         self.rows = int(rows)
         assert self.rows in (ROWS, 2 * ROWS)
         wide = self.rows != ROWS
@@ -1094,8 +1184,16 @@ class EndsHead:
         self.grid = (grid.x, grid.y)
         self.grid_crs = tp.grid_set(self.mesh)
         self.unit_crs = tp.core_set([c for c, _, _ in self.units])
-        self.sync = tp.core_buffer(self.mesh, self.grid_crs, 64, ttnn.uint32, width=16)
-        self._write_sync()
+        self.share = share
+        self.stream_rt = False
+        if share is None:
+            self.sync = tp.core_buffer(self.mesh, self.grid_crs, 64, ttnn.uint32, width=16)
+            self._write_sync()
+        else:
+            assert share.share is None and share.st is stack and (share.rows, share.K) == (self.rows, self.K)
+            assert share.units == self.units and share.grid == self.grid, "a shared head: the same unit cores"
+            self.sync = share.sync
+            self.stream_rt = stream is not share.stream
         # (its accessor arguments stand in when a launch keeps no logits)
         self._like = logits_tensor(self.mesh, self.rows)
         self.parsed = {}
@@ -1121,6 +1219,9 @@ class EndsHead:
         return words
 
     def _write_sync(self):
+        if self.share is not None:  # (the words are the sharing head's: its stream address)
+            self.share._write_sync()
+            return
         host = ttnn.from_torch(
             self.sync_words().to(torch.int32),
             dtype=ttnn.uint32,
@@ -1275,8 +1376,9 @@ class EndsHead:
         item = K_TILES * self.w_tile  # (ITEM for a BF16 stream)
         reader_ct = [CB_W, CB_CTL, CB_META, 1, item, K_TILES // KB, KB, KB * self.w_tile, 1, 4, 2, item, 1, 0, 2 * item]
 
-        def kernel(source, cores, ct, rt, config, extra=()):
+        def kernel(source, cores, ct, rt, config, extra=(), common=None):
             names = {k for k, _ in extra}
+            more = {} if common is None else {"common_runtime_args": list(common)}
             return ttnn.KernelDescriptor(
                 kernel_source=str(source),
                 core_ranges=cores,
@@ -1285,6 +1387,7 @@ class EndsHead:
                 config=config,
                 defines=[d for d in defines if d[0] not in names] + list(extra),
                 compiler_include_paths=includes,
+                **more,
             )
 
         kernels = [
@@ -1295,7 +1398,8 @@ class EndsHead:
                 reader_ct,
                 ttnn.RuntimeArgs(),
                 reader_cfg,
-                [("STREAM_FIXED", "1")],
+                [("STREAM_FIXED", "1")] + ([("HY4_STREAM_RT", "1")] if self.stream_rt else []),
+                common=[self.stream.buffer_address()] if self.stream_rt else None,
             ),
             # (a unit waits for its release through the site's pass, X1' and the hub's own bounded wait: four times
             # the hub's bound, so that a unit never gives up before a hub that is still going to release it)
@@ -1368,6 +1472,9 @@ class EndsHead:
                         dead_sem = site.sem_base + sf.DEAD_SEM
                         res["dead"] = dict(sem=dead_sem, to=[mt.noc_word(c) for c in fetch.relay_of(relays)])
                         res["pad"] = site.pads["headr"]
+                if self.rs_stat:  # (the DFly2 keep: the rows' RS-stat behind the hand-over of h, spec 3.4)
+                    assert not wide, "rs_stat: the 8-row HEAD"
+                    res["rs_stat"] = True
                 s_io, s_desc = site.program(
                     streams, f=f, params=SiteRef(st.table, self.site_index), y=y, norm_out=norm_out, **res
                 )

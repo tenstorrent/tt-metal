@@ -55,7 +55,14 @@ import torch
 from loguru import logger
 
 import ttnn
-from models.experimental.hy4_preview.reference.attention import AttentionConfig, Hy4Attention, causal_mask, rope_cos_sin
+from models.experimental.hy4_preview.checkpoint import checkpoint_or_none
+from models.experimental.hy4_preview.reference.attention import (
+    AttentionConfig,
+    Hy4Attention,
+    causal_mask,
+    configs,
+    rope_cos_sin,
+)
 from models.experimental.hy4_preview.reference.attention_prefill import Hy4AttentionPrefill, additive_mask
 from models.experimental.hy4_preview.reference.indexer import (
     NEG,
@@ -533,13 +540,17 @@ def _checkpoint_layer(layer, full):
     names = {n: prefix + n + ("" if n == "learnable_sink_param" else ".weight") for n in Hy4Attention.PARAMETER_NAMES}
     indexer_names = list(Hy4Indexer.CHECKPOINT_NAMES.values()) if full else []
     tensors = hy4_tensors(list(names.values()) + [prefix + "indexer." + n for n in indexer_names])
-    attention = Hy4Attention(HY4_ATTENTION).eval()
+    attention = Hy4Attention(configs(checkpoint_or_none()).attention).eval()
     with torch.no_grad():
         for name, value in zip(names, tensors):
             getattr(attention, name).copy_(value.reshape(getattr(attention, name).shape))
     indexer = None
     if full:
-        indexer = Hy4Indexer(IndexerConfig()).eval().load_weights(dict(zip(indexer_names, tensors[len(names) :])))
+        indexer = (
+            Hy4Indexer(configs(checkpoint_or_none()).indexer)
+            .eval()
+            .load_weights(dict(zip(indexer_names, tensors[len(names) :])))
+        )
     return Hy4AttentionPrefill(attention, indexer).eval()
 
 

@@ -259,7 +259,9 @@ def validate_hy4_vl_config_dict(cfg: Mapping[str, Any], model_cfg: type = Hy4VLT
     backbone["rope_parameters"] = {
         k: v for k, v in (text.get("rope_parameters") or {}).items() if k in ("rope_type", "rope_theta")
     }
-    problems += [f"text_config: {p}" for p in validate_hy4_config_dict(backbone, model_cfg)]
+    # (as a hy_v4_vl file: hy4_config reads it through its text view, the latent eps from ``architectures``)
+    as_vl = {"architectures": HF_ARCHITECTURES, "text_config": backbone}
+    problems += [f"text_config: {p}" for p in validate_hy4_config_dict(as_vl, model_cfg)]
     for key, value in cfg.items():
         if key in _TOP_VS_TEXT_EXEMPT or key.startswith("dfly_") or key in _TOP_LEVEL_TOKEN_IDS:
             continue

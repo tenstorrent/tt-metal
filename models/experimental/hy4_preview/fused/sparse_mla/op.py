@@ -77,6 +77,9 @@ NUM_SEMAPHORES = 6
 TINY_ROWS = 8
 # Columns of the [8, 32] max/sum tile the flash-attention LLKs pack (row = head).
 MS_MAX_COL, MS_SUM_COL = 0, 1
+# The count scratch (R_HDR, A_HDR_IO, A_HDR_K) in the source form: four pieces at 0, 32, 64, 128 (kernels/sm_dm.hpp
+# read_source, SOURCE_SCRATCH_BYTES 160), in 64-byte units
+HDR_SOURCE = 192
 STATUS_MAGIC = float(struct.unpack("<f", struct.pack("<I", 0x4D4B << 16))[0])  # the bf16 0x4D4B a root core writes
 
 
@@ -189,6 +192,19 @@ class LayerIo:
         self.own_group, self.keep_out = int(own_group), keep_out
 
 
+def source_drops_tensor(mesh):
+    """A drop counter's page (SparseMla.source_drops): [1, 1, 1, 16] uint32 zeros in DRAM on every chip."""
+    t = ttnn.from_torch(
+        torch.zeros(1, 1, 1, 16, dtype=torch.int32),
+        dtype=ttnn.uint32,
+        layout=ttnn.ROW_MAJOR_LAYOUT,
+        device=mesh,
+        memory_config=ttnn.DRAM_MEMORY_CONFIG,
+    )
+    ttnn.synchronize_device(mesh)
+    return t
+
+
 class SparseMla:
     def __init__(self, cfg: SparseMlaConfig, device, k_first: bool = False, frames=None, split_noc=None):
         """k_first: declare the K buffer before the readers' own buffers. It is one buffer over readers and
@@ -270,6 +286,13 @@ class SparseMla:
         # slot arithmetic (kernels/sm_reader.cpp SM_FRAMES). True: today's slot-major store (identity tables: the
         # same bytes); a kv_store Geometry: that layout (a frame-major pool), tables from set_frames.
         self.device, self.mcast_defines, self.timing = device, [], None
+        # source_drops: the drop counter of the SOURCE form (kernels/sm_reader.cpp SM_SOURCE_DROPS), one DRAM page of
+        # 16 uint32 a chip (word 0 the count; spec hy4_specs/dfly2_device_spec.md 3.5, R1 and R6: it survives a prefill
+        # pass and takes no L1). A model with a draft section hands it the page it made while it was built
+        # (source_drops_tensor(), fused/dfly2 section.py Drafter.build: inside the serving form's decode range and
+        # before its captures); else source_drops_page() makes it with the first program in that form;
+        # read_source_drops(), write_source_drops()
+        self.source_drops = None
         # More token rows than S-blocks (16 on 8; layer_attn PLAN.md section 19): rows u and u + groups queue on the
         # same S-blocks, a user's partial ends on S-block u % groups, and only the (user, step) pairs in which a merge
         # partial is due get a receive slot. The kernels' other form (SM_ROWS); with users == groups nothing changes.
@@ -386,7 +409,8 @@ class SparseMla:
             [("cb_frames", R_FRAMES), ("slot_bytes", self.geometry.slot_bytes(1))] if self.geometry is not None else []
         )
 
-    def _reader_cbs(self, readers, chip=None):
+    def _reader_cbs(self, readers, chip=None, hdr=64):
+        """hdr: the bytes of the reader cores' count scratch (R_HDR); 64, or HDR_SOURCE in the source form."""
         cfg = self.cfg
         bf16, fp32 = ttnn.bfloat16, ttnn.float32
         own = -(-cfg.slabs // cfg.converters)  # slabs of a chunk one converter makes
@@ -398,7 +422,7 @@ class SparseMla:
             _cb(readers, R_LAT, bf16, 2048, cfg.vdht),
             _cb(readers, R_CTRL, bf16, 16, 4),
             _cb(readers, R_IDX, bf16, self.idx_scratch_bytes, 1),
-            _cb(readers, R_HDR, bf16, 64, 1),
+            _cb(readers, R_HDR, bf16, hdr, 1),
         ] + (
             [ttnn.cb_descriptor_from_sharded_tensor(R_FRAMES, self._frames_tensor(chip))]
             if self.geometry is not None
@@ -406,11 +430,15 @@ class SparseMla:
         )
 
     @staticmethod
-    def _selection_form(ranges, counts, at):
+    def _selection_form(ranges, counts, at, source=None):
         """(defines, extra common runtime arguments) of a kernel whose common arguments end at index ``at``: the
         range form (ranges = (positions page address, starts page address, chip index): kernels/sm_dm.hpp
-        SM_RANGES) or the count page of its own (counts = its address: SM_COUNTS), or neither."""
-        assert ranges is None or counts is None
+        SM_RANGES), the count page of its own (counts = its address: SM_COUNTS), the source form of a DFly2 draft
+        row (source = (positions page address, starts page address, source page address, chip index):
+        kernels/sm_dm.hpp SM_SOURCE), or none of them."""
+        assert sum(v is not None for v in (ranges, counts, source)) <= 1, "one form of the selection at a time"
+        if source is not None:
+            return [("SM_SOURCE", f"{at}u")], [int(v) for v in source]
         if ranges is not None:
             return [("SM_RANGES", f"{at}u")], [int(v) for v in ranges]
         if counts is not None:
@@ -418,7 +446,16 @@ class SparseMla:
         return [], []
 
     def _reader_kernels(
-        self, kv, sel, layer, fidelity=ttnn.MathFidelity.LoFi, defines=(), ranges=None, counts=None, stamp=()
+        self,
+        kv,
+        sel,
+        layer,
+        fidelity=ttnn.MathFidelity.LoFi,
+        defines=(),
+        ranges=None,
+        counts=None,
+        stamp=(),
+        source=None,
     ):
         """The row reader and the converter on every reader core. ``fidelity`` is the converter's scale multiply:
         a power-of-two scale times a 4-bit significand is exact at any fidelity (tests/test_read_rows.py)."""
@@ -428,7 +465,9 @@ class SparseMla:
         modes = [_pd.UnpackToDestMode.Default] * 64
         modes[R_ROWS] = _pd.UnpackToDestMode.UnpackToDestFp32  # FP8 unpacks into a 32-bit DEST
         compute.unpack_to_dest_mode = _pd.VectorUnpackToDestMode(modes)
-        form_defines, form_args = self._selection_form(ranges, counts, 3)
+        form_defines, form_args = self._selection_form(ranges, counts, 3, source)
+        if source is not None:
+            form_defines = form_defines + [("SM_SOURCE_DROPS", f"{self._source_drops_address()}u")]
         return [
             ttnn.KernelDescriptor(
                 kernel_source=KERNEL_DIR + "sm_reader.cpp",
@@ -457,6 +496,42 @@ class SparseMla:
                 config=compute,
             ),
         ]
+
+    def _source_drops_address(self) -> int:
+        """The DRAM address (bank 0: a one-page tensor) of the drop counter's page, the same on every chip."""
+        return int(self.source_drops_page().buffer_address())
+
+    def source_drops_page(self):
+        """The drop counter's DRAM page (a mesh tensor [1, 1, 1, 16] uint32, word 0 the count), made on the first
+        call."""
+        if self.source_drops is None:
+            self.source_drops = source_drops_tensor(self.device)
+        return self.source_drops
+
+    def read_source_drops(self, device_index: int = 0) -> int:
+        """The source form's drop counter (kernels/sm_reader.cpp SM_SOURCE_DROPS) on one chip: token rows whose
+        history was cut to keep a list within topk, summed over every launch in that form since the counter was made
+        (spec 3.5: expected 0). A DRAM word: it survives a prefill pass and KV copies. None before the first program
+        in the source form."""
+        if self.source_drops is None:
+            return None
+        t = ttnn.to_torch(ttnn.get_device_tensors(self.source_drops)[device_index]).to(torch.int64) & 0xFFFFFFFF
+        return int(t.reshape(-1)[0])
+
+    def write_source_drops(self, values) -> None:
+        """Host-write word 0 of the counter's page on every chip: values[chip] (the counter is set back with 0s;
+        a test writes marks to see that the page survives a prefill pass)."""
+        page = self.source_drops_page()
+        chips = self.device.get_num_devices()
+        assert len(values) == chips, (len(values), chips)
+        shards = []
+        for v in values:
+            row = torch.zeros(1, 1, 1, 16, dtype=torch.int32)
+            v = int(v) & 0xFFFFFFFF
+            row[0, 0, 0, 0] = v - (1 << 32) if v >= 1 << 31 else v
+            shards.append(ttnn.from_torch(row, dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT))
+        ttnn.copy_host_to_device_tensor(ttnn.from_host_shards(shards, self.device.shape), page)
+        ttnn.synchronize_device(self.device)
 
     # ---- the reader alone ------------------------------------------------------------------------------------
     def read_rows_program(self, kv, sel, out, layer: int, drop: bool = False, fidelity=ttnn.MathFidelity.LoFi):
@@ -539,6 +614,7 @@ class SparseMla:
         chip=None,
         ranges=None,
         counts=None,
+        source=None,
     ):
         """ranges (default None: the selection table as it is): (positions page address, starts page address, chip
         index): the RANGE form of the selection. A token row attends to the newest positions [max(start, top + 1 -
@@ -548,6 +624,14 @@ class SparseMla:
         (kernels/sm_common.hpp row_range) and ``sel`` is not read (it only gives the accessor its arguments).
         counts (default None): the address of a count page of its own (one DRAM page of 16 uint32) read instead of
         the table's row 0; the id rows come from ``sel``.
+        source (default None): (positions page address, starts page address, source page address, chip index): the
+        SOURCE form of a DFly2 draft row (spec 3.5 "source row + own block"; kernels/sm_common.hpp source_list).
+        ``sel`` is then the snapshot of the source pass's selection (row 0 its counts, row 1 + s source row s's
+        stripe rows), and token row u reads table row 1 + src_u (word u of the source page, 0xFFFFFFFF none) up to
+        its count, followed by the stripe rows of its block's positions [start_u, top_u] (start_u word 8 + u of the
+        starts page: the block's first position; top_u word u of the positions page). A chip's list keeps at most
+        topk entries: the history's tail is dropped first, and the readers count the rows cut (read_source_drops).
+        8 token rows at most.
         q:   [1, 1, users * head_groups, q_page_values] BF16 ROW_MAJOR; page (u, g) = the absorbed queries of
                 head group g of user u as DHt [8, 32] tiles (queries_to_pages).
         out: [1, 1, users * head_groups, out_page_values] BF16 ROW_MAJOR; page (u, g) = the partial of user u,
@@ -558,6 +642,8 @@ class SparseMla:
         pages only (and the partials with keep_out)."""
         cfg = self.cfg
         self.check_kv(kv)
+        assert source is None or not self.rows, "the source form: 8 token rows (pages of 8 words)"
+        hdr = 64 if source is None else HDR_SOURCE
         assert cfg.users == cfg.groups or (
             self.rows and cfg.users % cfg.groups == 0 and (layer_io is None or cfg.users == 2 * cfg.groups)
         ), "user u's partial ends on S-block u % groups; the layer form hands over one or two partials per attention core"
@@ -690,7 +776,7 @@ class SparseMla:
         cb_part_o = big(A_PART_O, n_part * cfg.vdht)
         cbs = (
             ([k_cb] if self.k_first else [])
-            + self._reader_cbs(self.readers, chip)
+            + self._reader_cbs(self.readers, chip, hdr)
             + ([] if self.k_first else [k_cb])
             + [
                 cb_q,
@@ -706,8 +792,8 @@ class SparseMla:
                 _tiny_cb(att, A_TMP_O, cfg.vdht),
                 _tiny_cb(att, A_TMP_MS, 1),
                 _cb(att, A_CTRL, ttnn.bfloat16, 64, 1),
-                _cb(att, A_HDR_IO, ttnn.bfloat16, 64, 1),
-                _cb(att, A_HDR_K, ttnn.bfloat16, 64, 1),
+                _cb(att, A_HDR_IO, ttnn.bfloat16, hdr, 1),
+                _cb(att, A_HDR_K, ttnn.bfloat16, hdr, 1),
             ]
         )
 
@@ -746,8 +832,8 @@ class SparseMla:
             named_io += [("tbl_s2", len(io_rt))]
             io_defines += [("SM_LAYER_S2", "1")]
             io_rt += [layer_io.sender2[1], s2.x, s2.y]
-        k_defines, k_args = self._selection_form(ranges, counts, 1 + len(self.coords))
-        io_form_defines, io_form_args = self._selection_form(ranges, counts, len(io_rt))
+        k_defines, k_args = self._selection_form(ranges, counts, 1 + len(self.coords), source)
+        io_form_defines, io_form_args = self._selection_form(ranges, counts, len(io_rt), source)
         io_defines, io_rt = io_defines + io_form_defines, io_rt + io_form_args
         # (measurement: the reader cores' stamps, kernels/sm_reader.cpp and sm_mcast.cpp SM_STAMP_R, in the same words
         # of their cores as the attention cores' io stamps)
@@ -779,7 +865,15 @@ class SparseMla:
             assert relay_at % 64 == 0, relay_at
             relay = [("SM_K_RELAY", f"{relay_at}u")]
         kernels = self._reader_kernels(
-            kv, sel, layer, fidelity=convert_fidelity, defines=defines, ranges=ranges, counts=counts, stamp=stamp_r
+            kv,
+            sel,
+            layer,
+            fidelity=convert_fidelity,
+            defines=defines,
+            ranges=ranges,
+            counts=counts,
+            stamp=stamp_r,
+            source=source,
         ) + [
             ttnn.KernelDescriptor(
                 kernel_source=KERNEL_DIR + "sm_mcast.cpp",

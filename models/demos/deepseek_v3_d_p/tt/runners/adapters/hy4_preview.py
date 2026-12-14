@@ -108,13 +108,19 @@ class Hy4Adapter(GLM53Adapter):
 
     def load_hf_config(self):
         """Hand-built ``hy_v4`` config. If the checkpoint's config.json is readable it is validated against
-        ``Hy4Config`` (a mismatch raises) and supplies ``indexer_types``; otherwise the constants do. The
-        runner overwrites ``max_seq_len`` afterwards; seed the builder with it so the rope config agrees."""
+        ``Hy4Config`` (a mismatch raises) and supplies ``indexer_types``, the MTP count and the latent norms' eps
+        (``checkpoint_values``); otherwise the constants do. The runner overwrites ``max_seq_len`` afterwards; seed
+        the builder with it so the rope config agrees."""
         max_seq = int(os.environ.get("PREFILL_MAX_SEQ_LEN", 8192))
         cfg_json = Path(self._checkpoint_dir()) / "config.json"
         if cfg_json.is_file():
-            logger.info(f"Hy4: building the hy_v4 config from {cfg_json} (validated against Hy4Config)")
-            return hy4_hf_config(max_seq=max_seq, config_dict=load_hy4_config_json(cfg_json))
+            cfg = hy4_hf_config(max_seq=max_seq, config_dict=load_hy4_config_json(cfg_json))
+            logger.info(
+                f"Hy4: built the hy_v4 config from {cfg_json} (validated against Hy4Config): "
+                f"num_nextn_predict_layers {cfg.num_nextn_predict_layers}, latent norms' eps "
+                f"{cfg.mla_low_rank_norm_eps}"
+            )
+            return cfg
         logger.warning(f"Hy4: no config.json at {cfg_json}; using the Hy4Config constants")
         return hy4_hf_config(max_seq=max_seq)
 
@@ -180,7 +186,21 @@ class Hy4Adapter(GLM53Adapter):
         # (cache_chunk: a stack of fewer rows a pass that keeps the caches in the stripe of cache_chunk)
         return hy4_stripe(params.mesh_shape, params.sp_axis, getattr(params, "cache_chunk", 0) or params.chunk_size)
 
+    @staticmethod
+    def _check_mtp_levels(hf_config, params) -> None:
+        """Refuse MTP levels on a checkpoint without an MTP layer, before anything takes DRAM. ``mtp_levels`` counts
+        prediction levels (a serving choice) and ``num_nextn_predict_layers`` weight modules (MTPConfig): levels
+        above a non-zero module count run over the same weights and stay the stack's to accept, as before."""
+        levels = int(getattr(params, "mtp_levels", 0) or 0)
+        have = int(hf_config.num_nextn_predict_layers)
+        if levels > 0 and have == 0:
+            raise ValueError(
+                f"Hy4: mtp_levels={levels} but this checkpoint has no MTP layer (num_nextn_predict_layers 0): "
+                "mtp_levels must be 0"
+            )
+
     def allocate_kv_cache(self, *, mesh_device, hf_config, params):
+        self._check_mtp_levels(hf_config, params)
         self._check_layout(params)
         self._check_pending_deltas(hf_config)  # before the cache takes DRAM, not after
         stripe = self.kv_stripe(params)
@@ -204,6 +224,7 @@ class Hy4Adapter(GLM53Adapter):
             layout.apply_to_config(hf_config)
 
     def build_runtime(self, *, mesh_device, hf_config, params):
+        self._check_mtp_levels(hf_config, params)
         self._check_layout(params)
         self._check_pending_deltas(hf_config)
         self.apply_layout_to_config(hf_config, params)

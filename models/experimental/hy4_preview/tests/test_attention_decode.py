@@ -48,7 +48,8 @@ from loguru import logger
 
 import ttnn
 from models.experimental.hy4_preview.reference import hf_harness
-from models.experimental.hy4_preview.reference.attention import AttentionConfig, Hy4Attention
+from models.experimental.hy4_preview.checkpoint import checkpoint_or_none
+from models.experimental.hy4_preview.reference.attention import AttentionConfig, Hy4Attention, configs
 from models.experimental.hy4_preview.reference.attention_decode import DecodeCache, Hy4AttentionDecode
 from models.experimental.hy4_preview.reference.indexer import (
     Hy4Indexer,
@@ -217,18 +218,25 @@ def _reference(acfg, icfg, full, seed) -> Hy4AttentionDecode:
     return Hy4AttentionDecode(attention, indexer)
 
 
+def _checkpoint_width():
+    """FULL_WIDTH at the process's checkpoint's eps (configs): the device of a test on checkpoint weights runs the
+    configs its reference (_checkpoint_reference) runs (the preview: FULL_WIDTH itself)."""
+    c = configs(checkpoint_or_none())
+    return (c.attention, c.indexer)
+
+
 def _checkpoint_reference(layer, full) -> Hy4AttentionDecode:
     """The reference with layer ``layer``'s attention (and indexer) weights from the checkpoint."""
     prefix = f"model.layers.{layer}.self_attn."
     names = [prefix + n + ("" if n == "learnable_sink_param" else ".weight") for n in Hy4Attention.PARAMETER_NAMES]
-    attention = Hy4Attention(AttentionConfig()).eval()
+    attention = Hy4Attention(configs(checkpoint_or_none()).attention).eval()
     with torch.no_grad():
         for name, value in zip(Hy4Attention.PARAMETER_NAMES, hy4_tensors(names)):
             getattr(attention, name).copy_(value.reshape(getattr(attention, name).shape))
     indexer = None
     if full:
         keys = list(Hy4Indexer.CHECKPOINT_NAMES.values())
-        indexer = Hy4Indexer(IndexerConfig()).eval()
+        indexer = Hy4Indexer(configs(checkpoint_or_none()).indexer).eval()
         indexer.load_weights(dict(zip(keys, hy4_tensors([prefix + "indexer." + k for k in keys]))))
     return Hy4AttentionDecode(attention, indexer)
 
@@ -299,6 +307,9 @@ class _Model:
         self.queries, self._ref16 = {}, {}
         for n in self.layers:
             ref = refs[n] if n in refs else _reference(self.acfg, self.icfg, self.types[n] == "full", seed + n)
+            # the device runs the configs (eps included) of the reference it is compared with
+            same = ref.cfg == self.acfg and (ref.indexer is None or ref.indexer.cfg == self.icfg)
+            assert same, f"layer {n}: the device would run other configs (eps) than its reference"
             attention = TtHy4Attention(plan, self.acfg, ref.attention.weights(), weight_dtype=self.weight_dtype)
             indexer = None
             if ref.is_full:
@@ -960,7 +971,7 @@ def test_decode_step_sc1_golden(mesh_device, layer, dtype):
     plan = MeshPlan(mesh_device, hidden_axis=SC1_HIDDEN_AXIS)
     model = _Model(
         plan,
-        FULL_WIDTH,
+        _checkpoint_width(),
         dtype,
         max_context=ROUND,
         types=types,
@@ -1001,7 +1012,14 @@ def test_decode_step_sc1_checkpoint_long_context(mesh_device, dtype, head_sum):
     refs = {1: _checkpoint_reference(1, True), 2: _checkpoint_reference(2, False)}
     plan = MeshPlan(mesh_device, hidden_axis=SC1_HIDDEN_AXIS)
     model = _Model(
-        plan, FULL_WIDTH, dtype, max_context=context + ROUND, types=types, layers=(1, 2), refs=refs, head_sum=head_sum
+        plan,
+        _checkpoint_width(),
+        dtype,
+        max_context=context + ROUND,
+        types=types,
+        layers=(1, 2),
+        refs=refs,
+        head_sum=head_sum,
     )
     model.prefill(model.inputs(context, seed=21))
     xs = model.inputs(2, seed=22)

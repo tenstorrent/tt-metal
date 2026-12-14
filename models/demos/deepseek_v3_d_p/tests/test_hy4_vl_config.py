@@ -159,14 +159,14 @@ def test_preview_config_refused_where_hy4_is_expected(expect_error):
         validate_hy4_vl_config_dict(_preview_text())
 
 
-def test_hy4_config_refused_by_the_preview_readers(expect_error):
+def test_hy4_config_and_the_preview_readers(expect_error):
+    """hy4_config.validate_hy4_config_dict reads a hy_v4_vl file through its text view (hy4/dev: the stack runs
+    tencent/Hy4 with Hy4Config's constants); its text_config alone names no class and is refused. The CPU
+    reference's own reader (Hy4RefConfig.from_dict) keeps refusing Hy4's text_config."""
     hy4 = _hy4()
-    # the whole file: model_type hy_v4_vl
-    assert any("model_type" in p for p in validate_hy4_config_dict(hy4))
-    # its text_config: model_type hy_v4 like the preview's, refused for its architectures, qk_norm, mrope and MTP
+    assert validate_hy4_config_dict(hy4) == []
     problems = validate_hy4_config_dict(hy4["text_config"])
-    for needle in ("architectures", "qk_norm", "mrope", "num_nextn_predict_layers"):
-        assert any(needle in p for p in problems), (needle, problems)
+    assert any("architectures" in p for p in problems), problems
     with expect_error(NotImplementedError, "HYV4ForCausalLM"):
         Hy4RefConfig.from_dict(hy4["text_config"])
     with expect_error(ValueError, "expected model_type hy_v4"):

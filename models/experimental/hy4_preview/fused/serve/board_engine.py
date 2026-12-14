@@ -18,6 +18,7 @@ loop's modules stay importable without it).
 
 from __future__ import annotations
 
+import math
 import os
 import time
 from typing import Sequence
@@ -53,12 +54,42 @@ def serving_loop_revision() -> str:
     return f"vllm_tt_plugin from {src} at commit {commit}{'+ (uncommitted changes in src)' if dirty else ''}"
 
 
+def _pass_plane(pass_base_ms, pass_row_ms) -> tuple[float, float] | None:
+    """Validate optional measured pass-time plane (ms) and return (base_s, row_s), or None when neither is given."""
+    if pass_base_ms is None and pass_row_ms is None:
+        return None
+    assert pass_base_ms is not None and pass_row_ms is not None, (
+        f"pass_base_ms and pass_row_ms must both be given or neither "
+        f"(pass_base_ms={pass_base_ms!r}, pass_row_ms={pass_row_ms!r})"
+    )
+    assert not isinstance(pass_base_ms, bool) and not isinstance(pass_row_ms, bool), (
+        f"pass_base_ms and pass_row_ms must be numbers " f"(pass_base_ms={pass_base_ms!r}, pass_row_ms={pass_row_ms!r})"
+    )
+    base_s, row_s = float(pass_base_ms) / 1e3, float(pass_row_ms) / 1e3
+    assert math.isfinite(base_s) and math.isfinite(row_s) and base_s > 0.0 and row_s >= 0.0, (
+        f"pass_base_ms must be finite > 0 and pass_row_ms finite >= 0 "
+        f"(pass_base_ms={pass_base_ms!r}, pass_row_ms={pass_row_ms!r})"
+    )
+    return (base_s, row_s)
+
+
 class BoardEngine:
-    def __init__(self, model, clock=None):
+    def __init__(self, model, clock=None, pass_base_ms=None, pass_row_ms=None):
         """model: a PrefillDecodeModel in the workbench + pool form. clock: the host calls of a decode pass timed
-        one by one (pass_clock.PassClock, shown by /stats as ``pass_clock``); None: HY4_PASS_CLOCK=1."""
+        one by one (pass_clock.PassClock, shown by /stats as ``pass_clock``); None: HY4_PASS_CLOCK=1.
+        pass_base_ms, pass_row_ms: optional measured decode pass plane (ms), T(rows) = pass_base_ms + pass_row_ms * rows
+        (both given or neither; neither uses ServeConfig's calibrated pass_rows curve)."""
         assert getattr(model, "pooled", False), "PrefillDecodeModel(pool_frames=): the workbench + pool form"
+        # a decode model with a FOREIGN latent eps (DecodeModel(latent_eps=) other than its checkpoint's: a bare
+        # model for the eps-site tests) serves nothing (hy4_backbone_decode_spec.md 3.3); PrefillDecodeModel refuses
+        # one already, this holds for any model handed in
+        stamp = getattr(getattr(model, "dm", None), "stamp", None) or {}
+        assert not stamp.get("latent_eps_foreign"), (
+            f"the decode model runs at a latent eps foreign to its checkpoint ({stamp.get('latent_eps')}, "
+            f"{(stamp.get('model') or {}).get('name')}): a serving engine takes the checkpoint's eps only"
+        )
         self.model = model
+        self._checkpoint = None  # (the checkpoint whose vision tokens a request may not carry: text_only)
         if clock is None:
             clock = os.environ.get("HY4_PASS_CLOCK", "0") == "1"
         self.clock = getattr(model, "_pass_clock", None)  # (one clock a model: a second engine on it shares it)
@@ -83,6 +114,7 @@ class BoardEngine:
         self.rows_in_passes = 0
         self.block_rows, self.accepted = {}, {}  # blocks by their rows; by (drafts, drafts accepted)
         self._cost = None
+        self._pass_plane = _pass_plane(pass_base_ms, pass_row_ms)
         # PROBES (probe_every > 0; POST /admin/model?probe_every=N[&probe_replays=R]): behind every Nth pass of
         # blocks the SAME pass again R times back to back behind one synchronize (DecodeModel.time_pass: the same
         # rows, tokens and positions; idempotent), next to what the host waited for that pass in the loop: the
@@ -95,6 +127,22 @@ class BoardEngine:
         # ahead although it was asked to (None: it did, or was not asked).
         self.walk = bool(getattr(model, "walk", False))
         self.ahead_refused = None
+        # The DFly2 drafter on the device (WP8; PrefillDecodeModel(dfly=True, drafter=, attach_drafter=)): every pass
+        # makes its blocks' drafts itself; a block carries no drafts, its rows behind the first are DRAFT rows and
+        # ``Block.src`` names the source row (fused/model/walk.py DflyWalkDriver). The loop sees ``drafts_on_device``;
+        # ``block_max`` caps the blocks (the drafter's 7; the card's N = 5: 6). R3 is asserted here, by conversation
+        # (the first pool frame of a block's first row as the tables hold it): a block wider than one row drafts from the
+        # source row its conversation had in the immediately preceding decode pass whose results were used.
+        dm = getattr(model, "dm", None)
+        dr = getattr(dm, "drafter", None)
+        self.drafts_on_device = bool(dr is not None and dr.d_in is not None and getattr(dr, "per_pass", False))
+        self.block_max = None
+        self.validity = None
+        if self.drafts_on_device:
+            from models.experimental.hy4_preview.fused.dfly2.state import Validity
+
+            assert self.walk, "the drafter on the device: the walk (HY4_DM_WALK=1)"
+            self.validity = Validity()
 
     def set_grid(self, grid: int) -> None:
         """A prefill pass may start at a multiple of ``grid`` from now on: PrefillDecodeModel.prefill_grid (the
@@ -133,7 +181,34 @@ class BoardEngine:
         clock = kwargs.pop("pass_clock", None)
         sync = kwargs.pop("sync_before_read", None)  # (DecodeModel.sync_before_read: the wait releases the lock)
         spin = kwargs.pop("spin_wait", None)  # (serve/spin_wait.py: the host busy for most of a pass's wait)
-        engine = cls(build(**kwargs), clock=clock)
+        pass_base_ms = kwargs.pop("pass_base_ms", None)
+        pass_row_ms = kwargs.pop("pass_row_ms", None)
+        _pass_plane(pass_base_ms, pass_row_ms)  # (validate before the model is built: both given or neither)
+        # (WP8: dfly2="bf16" | "bfp8": the DFly2 drafter on the device with that step head; it SERVES: the drafter's
+        # stamp must be the Hy4 configuration unless dfly2_mechanical (the preview backbone with Hy4's drafter: the
+        # lead's board tests); block_max: the widest block the loop may ask for)
+        dfly2 = kwargs.pop("dfly2", None)
+        mechanical = bool(kwargs.pop("dfly2_mechanical", False))
+        block_max = kwargs.pop("block_max", None)
+        if dfly2:
+            from models.experimental.hy4_preview.fused.dfly2 import section as SE
+            from models.experimental.hy4_preview.fused.dfly2 import weights as WT
+
+            # (spec 3.4 R6, decision 1: the ring the serving mesh opens is PrefillDecodeModel.open's, the DEFAULT one
+            # unless HY4_RING_EXTRA; the drafter's L1 budget was checked on the default ring only (test_pass_board
+            # E2's LB.report: 16,320 B of margin at 6 and 78 + 5 layers on the mock, below the longer ring's 16,384))
+            ring = int(os.environ.get("HY4_RING_EXTRA", "0") or 0)
+            assert ring == 0, f"dfly2: the drafter's L1 budget holds on the default ring only (HY4_RING_EXTRA={ring})"
+            drafter = SE.Drafter()
+            if not mechanical:
+                WT.refuse_mechanical(drafter._want())
+            kwargs.update(dfly=True, drafter=drafter, attach_drafter="bfp8" if dfly2 == "bfp8" else "bf16")
+            kwargs.setdefault("shard_tables", True)
+        engine = cls(build(**kwargs), clock=clock, pass_base_ms=pass_base_ms, pass_row_ms=pass_row_ms)
+        # (what the engine serves, as the decode model names it: form, RoPE pairing, latent eps, slots, checkpoint)
+        print(f"HY4_BE the model: {getattr(getattr(engine.model, 'dm', None), 'stamp', None)}", flush=True)
+        if block_max is not None:
+            engine.block_max = int(block_max)
         if sync is not None:
             engine.model.dm.sync_before_read = bool(sync)
         if spin:
@@ -232,7 +307,37 @@ class BoardEngine:
         self.frames_copied += len(pairs)
         self._spent("copy", "copy_pool", t0)
 
+    def text_only(self, ids, where: str = "", start: int = 0) -> None:
+        """Refuse PROMPT token ids that are vision tokens of the checkpoint (checkpoint.py assert_text_only): the
+        decode engine runs text only (no image / video embedding; the RoPE delta stays 0). The checkpoint is the
+        model's (PrefillDecodeModel.checkpoint), else the process's; none (a stand-in without HY4_HF_MODEL): no
+        vision tokens. ``start``: the conversation position of ids[0], so that the error names the position in the
+        conversation; ``where``: the call it came through.
+
+        Which tokens are covered: every prompt token the engine is handed, i.e. the tokens of a prefill pass
+        (prefill_pass) and of a prompt-forced block (decode_blocks: its first row's ``token`` and ``forced``). NOT
+        covered: the tokens of decode_pass and of a block without ``forced`` (the model's own output fed back; a
+        prompt that reaches the device only that way, by a driver other than the plugin's loop, is that driver's to
+        check with checkpoint.assert_text_only on the whole prompt, as section 8's driver does)."""
+        from models.experimental.hy4_preview.checkpoint import assert_text_only, checkpoint_or_none
+
+        if self._checkpoint is None:
+            self._checkpoint = getattr(self.model, "checkpoint", None) or checkpoint_or_none() or False
+        if not self._checkpoint:
+            return
+        try:
+            assert_text_only(ids, self._checkpoint)
+        except ValueError as error:  # (the position as the conversation counts it, and the call)
+            text = str(error)
+            pos = text.split(" at position ", 1)[-1].split(" ", 1)[0]
+            if pos.isdigit():  # (ids of one dimension, as both callers hand in)
+                text = text.replace(f" at position {pos} ", f" at position {start + int(pos)} of the conversation ", 1)
+            raise ValueError(text + (f" ({where})" if where else "")) from None
+
     def prefill_pass(self, start: int, end: int, ids) -> None:
+        # (a request's prompt reaches the device here: the pass's tokens ids[start:end] only, so that a long prompt is
+        # not converted again at every pass)
+        self.text_only(ids[start:end], "prefill_pass", start)
         t0 = time.perf_counter()
         self.model.prefill_bench(ids, start, end)
         self._spent("prefill", "prefill", t0)
@@ -262,12 +367,22 @@ class BoardEngine:
         out = self.model.decode(steps)
         self._spent("decode", "decode", t0)
         self.rows_in_passes += len(steps)
+        if self.validity is not None:  # (a plain pass rewrites every row's draft state: each row its own source)
+            self.validity.decode_pass([(self._conversation(row), row, 1, 0) for row, _, _ in steps])
         return out
+
+    def _conversation(self, row: int):
+        """The conversation of a decode row: the first pool frame of its table as the device holds it (R3's key; a
+        conversation's frames are reserved at its admission, and no two conversations share a frame)."""
+        frames = self._written[int(row)]
+        return int(frames[0]) if frames else None
 
     # ---- verify blocks (a model built with draft_steps=) -----------------------------------------------------------
     @property
     def max_block(self) -> int:
-        return self.model.max_block
+        """The widest verify block: the model's (the DFly2 form: 7), at most ``block_max`` when set."""
+        top = self.model.max_block
+        return top if self.block_max is None else max(1, min(top, int(self.block_max)))
 
     @property
     def in_flight(self) -> bool:
@@ -278,6 +393,8 @@ class BoardEngine:
         t0 = time.perf_counter()
         rows = self.model.drop_flight()
         self.busy_s["decode"] += time.perf_counter() - t0
+        if self.validity is not None and rows:  # (it ran: it rewrote every row's draft state, R3)
+            self.validity.dropped_pass()
         return rows
 
     def walk_stats(self) -> dict:
@@ -293,6 +410,18 @@ class BoardEngine:
 
         live = sum(len(b.rows) for b in blocks)
         assert 0 < live <= self.rows
+        for b in blocks:  # (a prompt-forced block feeds a request's prompt tokens through decode: token at P, forced)
+            if getattr(b, "forced", ()):
+                self.text_only((b.token,) + tuple(b.forced), "decode_blocks, a prompt-forced block", b.position)
+        if self.validity is not None:  # (R3: a block wider than one row drafts from its conversation's source row)
+            assert all(len(b.rows) <= self.max_block for b in blocks), ([len(b.rows) for b in blocks], self.max_block)
+            self.validity.check(
+                [
+                    (self._conversation(b.rows[0]), getattr(b, "src", -1), len(b.rows))
+                    for b in blocks
+                    if not getattr(b, "forced", ())
+                ]
+            )
         if self.clock is not None:
             self.clock.in_decode = True
         t0 = time.perf_counter()
@@ -308,7 +437,8 @@ class BoardEngine:
         if self.probe_every and self.count["decode"] % self.probe_every == 0 and len(self.probes) < 5000:
             dm, t1 = self.model.dm, time.perf_counter()
             wait = dm.last_wait_s
-            if wait is not None and dm._trace_id is not None:
+            r4 = getattr(dm, "_r4", False) and dm._r4_ready()  # (WP8: the pass as traces)
+            if wait is not None and (dm._trace_id is not None or r4):
                 replay = dm.time_pass(self.probe_replays)
                 self.probes.append(
                     (
@@ -320,9 +450,13 @@ class BoardEngine:
                     )
                 )
                 self.probe_s += time.perf_counter() - t1
+        if self.validity is not None:  # (the results are used: each conversation's source row for the next pass)
+            self.validity.decode_pass(
+                [(self._conversation(b.rows[0]), b.rows[0], len(b.rows), r.accepted) for b, r in zip(blocks, out)]
+            )
         for b, r in zip(blocks, out):  # (the scheduler's statistics: blocks by rows, by (drafts, accepted))
             self.block_rows[len(b.rows)] = self.block_rows.get(len(b.rows), 0) + 1
-            key = (len(b.drafts), r.accepted)
+            key = (len(b.rows) - 1 if self.drafts_on_device else len(b.drafts), r.accepted)
             self.accepted[key] = self.accepted.get(key, 0) + 1
         return out
 
@@ -351,8 +485,13 @@ class BoardEngine:
         )
 
     def pass_cost(self, live_rows: int) -> float:
-        """Seconds of a pass with that many rows in use: the measured pass by its live rows (serve/config.py: the
-        8-row program's MLP half by live rows, the rest of the loop's pass), what the scheduler weighs a row against."""
+        """Seconds of a pass with that many rows in use: when ``pass_base_ms`` and ``pass_row_ms`` were given, the
+        measured plane ``(pass_base_ms + pass_row_ms * live_rows) / 1e3``; otherwise the calibrated pass by live rows
+        (serve/config.py: the 8-row program's MLP half by live rows, the rest of the loop's pass), what the scheduler
+        weighs a row against."""
+        if self._pass_plane is not None:
+            base_s, row_s = self._pass_plane
+            return base_s + row_s * live_rows
         from models.experimental.hy4_preview.fused.serve.config import ServeConfig
 
         if self._cost is None:

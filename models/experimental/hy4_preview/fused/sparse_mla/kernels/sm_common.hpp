@@ -213,6 +213,40 @@ constexpr Range row_range(uint32_t top, uint32_t start, uint32_t chip, uint32_t 
     return Range{first, visible_rows(top + 1, chip) - first};
 }
 
+#ifdef SM_SOURCE
+// ---- the SOURCE form of a row's selection (SM_SOURCE; op.py attend_program(source=)): a DFly2 draft row ----
+// Token row u of a draft block (first position `start`, the row's own position `top`) reads, on this chip,
+//   list(u) = table row 1 + src[u], entries [0, hist)          the source row's picks on this chip (a snapshot)
+//          ++ stripe rows first .. first + own - 1              its block's positions start .. top (the range form)
+// src[u] is the row of the preceding decode pass whose picks the block takes (the source page; SOURCE_NONE or any
+// value that names no row of the table: no history). A chip's list holds at most `cap` entries; when the two parts
+// do not fit, the history's tail is dropped (the table is best first) and the block's own rows are kept: `dropped`
+// entries were cut. An idle row (top >= RANGE_IDLE) has nothing.
+constexpr uint32_t SOURCE_NONE = 0xFFFFFFFFu;
+
+struct SourceList {
+    uint32_t hist;     // entries taken from the source row's table row
+    uint32_t first;    // the chip's first stripe row of the block's own positions
+    uint32_t own;      // rows of the block's own positions on this chip
+    uint32_t dropped;  // history entries cut to keep the list within cap
+};
+
+constexpr SourceList source_list(
+    uint32_t table_count, uint32_t src, uint32_t users, uint32_t top, uint32_t start, uint32_t chip, uint32_t cap) {
+    if (top >= RANGE_IDLE) {
+        return SourceList{0, 0, 0, 0};
+    }
+    const Range block = row_range(top, start, chip, cap);
+    uint32_t hist = src < users ? (table_count > cap ? cap : table_count) : 0;
+    uint32_t dropped = 0;
+    if (hist + block.n > cap) {
+        dropped = hist + block.n - cap;
+        hist = cap - block.n;
+    }
+    return SourceList{hist, block.first, block.n, dropped};
+}
+#endif  // SM_SOURCE (only a draft layer's kernels compile it; tests/host_source.cpp defines it)
+
 // ---- where a packed row is in DRAM ----
 // The prefill stack's KV storage is [slots, 1, R, 656] fp8_e4m3 ROW_MAJOR, one row per page, pages padded to
 // `stride` bytes, ND-sharded [1, 1, 32, 656] ROUND_ROBIN_1D over the chip's `BANKS` DRAM banks, slot-major

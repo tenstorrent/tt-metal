@@ -7,13 +7,24 @@
 
 What the build reads (agentx/README.md, "Files the build reads") and what this module makes of each, from the
 checkpoint in $HY4_HF_MODEL:
-    HY4_MOE_STREAMS          layer 0's dense FFN, <root>/layer0/tp32 (fused/moe/prepare.py prepare_layer, format 1)
+    HY4_MOE_STREAMS          layer 0's dense FFN, <root>/layer0/tp32 (fused/moe/prepare.py prepare_layer, format 1);
+                             for a model WITHOUT shared_layers also its MoE layers 1 .. layers - 1 in the paired order,
+                             <root>/layer<N>/<mlp_split> (default tp8g4; prepare_layer, format 1: DecodeModel's
+                             expert_order "present")
     HY4_SHARED_STREAMS       MoE layers 1 .. layers - 1 in the shared order, <root>/layer<N>/tp8g4, gate | up and down
-                             (prepare.py prepare_shared_layer, format 2); only for a model with shared_layers
+                             (prepare.py prepare_shared_layer, format 2); only for a model with shared_layers (then
+                             EVERY MoE layer is read in this order, the shared ones and the decode side's own:
+                             DecodeModel's expert_order "shared"; the paired files are not read)
     HY4_MTP_SHARED_STREAMS   the draft layer, <root>/layer78/tp8g4, format 2 (as agentx/prepare_mtp_shared.py); only
-                             for a model with shared_layers and draft_steps
+                             for a model with shared_layers and draft_steps, and a checkpoint with an MTP layer
+                             (checkpoint.CheckpointInfo.mtp_layers; a checkpoint without one, tencent/Hy4, has no
+                             such files: the variable is not looked at, and the model's build refuses draft_steps)
 The model's arguments (layers, shared_layers, draft_steps) are the launch's: $HY4_VLLM_MODEL_ARGS, or BoardEngine.open's.
 An item whose variable is not set is not looked at (the reader's default applies, as before).
+
+The checkpoint. $HY4_HF_MODEL of the launch, read through checkpoint.py (CheckpointInfo) when its directory has a
+config.json: its MTP layer count (above) and its identity, which the files' model record must name (``state``). A
+directory without config.json (a stand-in) decides nothing: every item is planned and no record is compared.
 
 Complete. A layer's directory is complete when its manifest (``manifest.json``; ``manifest.shared.json`` in the shared
 order) is there, its container stamp is the one this tree reads (prepare.container_stamp / shared_stamp), its
@@ -24,9 +35,21 @@ into place file by file with the manifest LAST (an older manifest is removed fir
 that container format the new build did not write), so a start that is interrupted anywhere leaves no layer that
 reads as complete. Files of another container beside it (format 1 next to format 2) stay.
 
-Stale. A layer whose manifest has another container's stamp, or none, or another layer's number, is NOT built again
-by default: the start ends with an error that names the root, the layer and the difference (the files may be another
-tree's, in a root that several trees share). HY4_PREPARE_EXPERTS=rebuild builds such layers again in place.
+Stale. A layer whose manifest has another container's stamp, or none, or another layer's number, or (with a
+checkpoint) no model record, is NOT built again by default: the start ends with an error that names the root, the
+layer and the difference (the files may be another tree's, in a root that several trees share).
+HY4_PREPARE_EXPERTS=rebuild builds such layers again in place. Files without a model record (converted by a tree from
+before the record) are usually adopted instead (the source check, then the record; no conversion): the error names
+the adoption command beside the rebuild.
+
+Foreign. A layer whose model record names another checkpoint than $HY4_HF_MODEL's (fused/moe/prepare.py
+model_difference: name and fingerprint, the revision when both know one; the container stamps of the two checkpoints'
+files are equal) is never built over, not even with HY4_PREPARE_EXPERTS=rebuild (the tools refuse it too): the start
+ends with an error that names the root, the layer and the difference, before the device is opened (the loaders would
+refuse the record at the build). The record is compared FIRST, before the stamp and the layer number: another
+checkpoint's layer is foreign whatever else differs. A record of the same checkpoint (name and fingerprint) with
+another revision is foreign too, with its own message (HY4_HF_REVISION, checkpoint.py hub_revision). install() checks
+the installed layer's record once more before it replaces anything.
 
 Building. Each missing layer is one process (``--build``) on the simulated mesh (TT_METAL_MOCK_CLUSTER_DESC_PATH:
 ttnn's host conversion would open the board otherwise, and a process cannot hold both), HY4_PREPARE_WORKERS of them
@@ -89,14 +112,21 @@ MTP_LAYER = 78  # fused/mtp/weights.py MTP_LAYER (the draft layer's slot; the te
 KINDS = ("gate_up", "down")
 CHIPS = 32
 # bytes of a layer's tensors (what the runs of record loaded), for the free-space check
-BYTES = {"dense": 382_230_528, "shared": 5_605_711_872, "mtp": 5_605_711_872}
+BYTES = {"dense": 382_230_528, "moe": 5_605_711_872, "shared": 5_605_711_872, "mtp": 5_605_711_872}
 COMMANDS = {
     "dense": "python -m models.experimental.hy4_preview.fused.moe.prepare --layers 0 --split tp32 --out {root}",
+    "moe": "python -m models.experimental.hy4_preview.fused.moe.prepare --layers {layers} --split {split} --out {root}",
     "shared": "python -m models.experimental.hy4_preview.fused.moe.prepare --layers {layers} --split tp8g4 "
     "--order shared --kinds gate_up down --out {root}",
     "mtp": "python models/experimental/hy4_preview/fused/serve/agentx/prepare_mtp_shared.py {root}",
 }
-ENVS = {"dense": "HY4_MOE_STREAMS", "shared": "HY4_SHARED_STREAMS", "mtp": "HY4_MTP_SHARED_STREAMS"}
+ENVS = {
+    "dense": "HY4_MOE_STREAMS",
+    "moe": "HY4_MOE_STREAMS",
+    "shared": "HY4_SHARED_STREAMS",
+    "mtp": "HY4_MTP_SHARED_STREAMS",
+}
+KIND_ORDER = ("dense", "moe", "shared", "mtp")
 
 
 class PrepareError(RuntimeError):
@@ -105,23 +135,31 @@ class PrepareError(RuntimeError):
 
 @dataclass(frozen=True)
 class Item:
-    """One layer's directory of one container: kind "dense" (layer 0, tp32, format 1), "shared" or "mtp" (tp8g4,
-    format 2)."""
+    """One layer's directory of one container: kind "dense" (layer 0, tp32, format 1), "moe" (a MoE layer in the
+    paired order, ``mlp_split``, format 1), "shared" or "mtp" (tp8g4, format 2)."""
 
     kind: str
     root: str
     layer: int
+    mlp_split: str = "tp8g4"  # (kind "moe" only: the model's mlp_split)
 
     @property
     def split(self) -> str:
-        return "tp32" if self.kind == "dense" else "tp8g4"
+        if self.kind == "dense":
+            return "tp32"
+        return self.mlp_split if self.kind == "moe" else "tp8g4"
+
+    @property
+    def shared_order(self) -> bool:
+        """Format 2 (prepare.py's shared order: names with ".shared.")."""
+        return self.kind in ("shared", "mtp")
 
     @property
     def marker(self) -> str:
-        return "manifest.json" if self.kind == "dense" else "manifest.shared.json"
+        return "manifest.shared.json" if self.shared_order else "manifest.json"
 
     def files(self) -> list:
-        suffix = "tensorbin" if self.kind == "dense" else "shared.tensorbin"
+        suffix = "shared.tensorbin" if self.shared_order else "tensorbin"
         return [f"chip{chip:02d}.{kind}.{suffix}" for chip in range(CHIPS) for kind in KINDS]
 
     def directory(self, root=None) -> Path:
@@ -129,33 +167,81 @@ class Item:
 
     def sidecar(self, name: str) -> bool:
         """A JSON file of this item's container format (the names of format 2 have ".shared.")."""
-        return name.endswith(".json") and (".shared." in name) == (self.kind != "dense")
+        return name.endswith(".json") and (".shared." in name) == self.shared_order
 
     def stamp(self) -> dict:
         from models.experimental.hy4_preview.fused.moe import prepare
 
         if self.kind == "dense":
             return prepare.container_stamp("tp32", dense=True)
+        if self.kind == "moe":
+            return prepare.container_stamp(self.split)
         return prepare.shared_stamp("tp8g4", kinds=KINDS)
+
+    def adoption(self, layers) -> str:
+        """The command that gives complete files without a model record their record (after the source check)."""
+        from models.experimental.hy4_preview.fused.moe import prepare
+
+        if self.kind == "mtp":
+            return f"python {COMMANDS['mtp'].split(' ', 2)[1]} {self.root} --adopt-model"
+        hint = prepare.ADOPT_HINT["shared" if self.shared_order else "paired"]
+        return f"{hint} --split {self.split} --layers {_dashes(layers)} --out {self.root}"
+
+
+def checkpoint_info(env=os.environ):
+    """The launch's checkpoint (checkpoint.py CheckpointInfo of $HY4_HF_MODEL in ``env``), or None when the variable
+    is unset or its directory has no config.json (a stand-in directory). A config.json that is not a checkpoint this
+    engine runs is a PrepareError."""
+    root = env.get("HY4_HF_MODEL")
+    if not root or not (Path(root) / "config.json").is_file():
+        return None
+    from models.experimental.hy4_preview import checkpoint as CK
+
+    try:
+        return CK.checkpoint(root)
+    except (CK.CheckpointError, OSError, ValueError) as error:
+        raise PrepareError(f"HY4_HF_MODEL={root}: {error}") from error
 
 
 def plan(args: dict, env=os.environ) -> list:
     """The items a model with these arguments reads (PrefillDecodeModel's: layers 78, no shared layers, no drafts
-    by default), for the variables that are set."""
+    by default), for the variables that are set. The draft layer only for a checkpoint with an MTP layer.
+    The MoE layers: with shared_layers every one in the shared order (DecodeModel's expert_order "shared" reads the
+    shared layers and its own from HY4_SHARED_STREAMS alike); without, every one in the paired order of mlp_split
+    from HY4_MOE_STREAMS (expert_order "present")."""
     layers = int(args.get("layers", 78))
     shared = bool(args.get("shared_layers"))
+    moe_layers = range(1, min(layers, MTP_LAYER))
     items = []
     if env.get(ENVS["dense"]):
         items.append(Item("dense", env[ENVS["dense"]], 0))
+        if not shared:
+            split = str(args.get("mlp_split") or "tp8g4")
+            items += [Item("moe", env[ENVS["moe"]], n, split) for n in moe_layers]
     if shared and env.get(ENVS["mtp"]) and args.get("draft_steps") is not None:
-        items.append(Item("mtp", env[ENVS["mtp"]], MTP_LAYER))
+        ck = checkpoint_info(env)
+        if ck is None or ck.mtp_layers > 0:
+            items.append(Item("mtp", env[ENVS["mtp"]], MTP_LAYER))
+        else:  # (the model's build refuses draft_steps on this checkpoint with its own message)
+            log(f"{ENVS['mtp']} not looked at: {ck.name} has no MTP layer")
     if shared and env.get(ENVS["shared"]):
-        items += [Item("shared", env[ENVS["shared"]], n) for n in range(1, min(layers, MTP_LAYER))]
+        items += [Item("shared", env[ENVS["shared"]], n) for n in moe_layers]
     return items
 
 
-def state(item: Item) -> str:
-    """A layer on disk: "complete", "missing", "incomplete: <why>" or "stale: <stamp difference>"."""
+def identity(env=os.environ):
+    """The model record the files must name (CheckpointInfo.stamp() of the launch's checkpoint), None without one."""
+    ck = checkpoint_info(env)
+    return None if ck is None else ck.stamp()
+
+
+def state(item: Item, want=None) -> str:
+    """A layer on disk: "complete", "missing", "incomplete: <why>", "stale: <stamp difference>" or "foreign: <model
+    record difference>" ("foreign: another revision: ..." when only the revision differs). ``want``: the identity the
+    model record must name (``identity``), or a function that returns it (called only when a manifest is there to
+    compare with); None, or a function that returns None: not compared. The record is compared before the stamp and
+    the layer number: another checkpoint's layer is "foreign" whatever else differs, never "stale" (which
+    HY4_PREPARE_EXPERTS=rebuild would build over)."""
     d = item.directory()
     marker = d / item.marker
     if not marker.is_file():
@@ -167,11 +253,19 @@ def state(item: Item) -> str:
         return f"incomplete: manifest unreadable ({type(error).__name__})"
     from models.experimental.hy4_preview.fused.moe import prepare
 
+    want = want() if callable(want) else want
+    record = info.get(prepare.RECORD) if want is not None else None
+    if record:  # (the loaders take model="backbone": the record must name the run's checkpoint)
+        diff = prepare.model_difference(record, want)
+        if diff:
+            return f"foreign: {'another revision: ' if set(diff) == {'revision'} else ''}{diff}"
     diff = prepare.stamp_difference(info.get("stamp"), item.stamp())
     if diff:
         return f"stale: {diff}"
     if info.get("layer") != item.layer:  # (another layer's files: not overwritten unless asked, as a stamp)
         return f"stale: {dict(layer=(info.get('layer'), item.layer))}"
+    if want is not None and not record:
+        return "stale: no model record"
     sizes = {}
     for name in item.files():
         try:
@@ -186,25 +280,45 @@ def state(item: Item) -> str:
     return "complete"
 
 
-def not_complete(items) -> list:
-    return [(item, s) for item in items for s in [state(item)] if s != "complete"]
+def not_complete(items, want=None) -> list:
+    return [(item, s) for item in items for s in [state(item, want)] if s != "complete"]
 
 
 def describe(found) -> str:
     """The items by variable and root, their layers and states, and the command that makes each."""
     lines = []
-    for kind in ("dense", "shared", "mtp"):
+    for kind in KIND_ORDER:
         mine = [(item, s) for item, s in found if item.kind == kind]
         if not mine:
             continue
-        root = mine[0][0].root
+        root, split = mine[0][0].root, mine[0][0].split
         layers = [item.layer for item, _ in mine]
         states = sorted({s.split(":")[0] for _, s in mine})
         lines.append(
             f"{ENVS[kind]}={root}: layer{'s' if len(layers) > 1 else ''} {_ranges(layers)} ({', '.join(states)}); "
-            f"made by: {COMMANDS[kind].format(root=root, layers=' '.join(map(str, layers)))}"
+            f"made by: {COMMANDS[kind].format(root=root, layers=' '.join(map(str, layers)), split=split)}"
         )
     return "\n  ".join(lines)
+
+
+def _dashes(numbers) -> str:
+    """Layer numbers as fused/model/convert.py --layers reads them ("1-3,5")."""
+    return _ranges(numbers).replace(" .. ", "-").replace(", ", ",")
+
+
+def _adoptions(stale) -> str:
+    """The adoption commands of the layers that are stale only for want of a model record ("" when none is)."""
+    groups = {}
+    for item, s in stale:
+        if s == "stale: no model record":
+            groups.setdefault((item.kind, item.root, item.split), []).append(item)
+    lines = [items[0].adoption([i.layer for i in items]) for items in groups.values()]
+    if not lines:
+        return ""
+    return (
+        "\n  files without a model record (converted before the record existed) are adopted, not converted again: "
+        "after their source check the adoption writes the record (JSON files only):\n    " + "\n    ".join(lines)
+    )
 
 
 def _ranges(numbers) -> str:
@@ -241,10 +355,13 @@ def ensure(args: dict | None = None, env=os.environ, build=None, check_only=Fals
         return []
     items = plan(args, env)
     if not items:
-        log(f"nothing checked: none of {', '.join(ENVS.values())} names a root this model reads")
+        log(f"nothing checked: none of {', '.join(dict.fromkeys(ENVS.values()))} names a root this model reads")
         return []
     t0 = time.time()
-    found = not_complete(items)
+    # (the checkpoint is read when the first manifest is compared, a root with nothing in it needs none; plan() reads
+    # it already for a model with draft_steps and HY4_MTP_SHARED_STREAMS set: whether the checkpoint has an MTP layer)
+    want = functools.lru_cache(maxsize=None)(lambda: identity(env))
+    found = not_complete(items, want)
     if not found:
         log(f"expert files complete: {len(items)} layer directories checked in {time.time() - t0:.1f} s")
         return []
@@ -255,7 +372,7 @@ def ensure(args: dict | None = None, env=os.environ, build=None, check_only=Fals
         try:
             for root in roots:
                 locks.append(_lock(root, env))
-            found = not_complete(items)  # (another start may have built them while this one waited)
+            found = not_complete(items, want)  # (another start may have built them while this one waited)
             if found:
                 _refuse(found, args, env, check_only)
                 for root in roots:
@@ -263,7 +380,7 @@ def ensure(args: dict | None = None, env=os.environ, build=None, check_only=Fals
                 _check_space(found)
                 _check_checkpoint(env)
                 _build_all(found, env, build or functools.partial(_spawn, locks=tuple(locks)))
-            bad = not_complete(items)
+            bad = not_complete(items, want)
             if bad:
                 raise PrepareError("expert files still not complete after the build:\n  " + describe(bad))
         finally:
@@ -279,10 +396,31 @@ def ensure(args: dict | None = None, env=os.environ, build=None, check_only=Fals
 
 def _refuse(found, args, env, check_only) -> None:
     """A PrepareError unless this start may build what ``found`` holds: never with check_only or the switch off; a
-    stale layer (another container's stamp, none, or another layer's) only with HY4_PREPARE_EXPERTS=rebuild."""
+    stale layer (another container's stamp, none, another layer's, or no model record) only with
+    HY4_PREPARE_EXPERTS=rebuild; a foreign layer (another checkpoint's model record) never."""
     switch = env.get(SWITCH, "1")
+    foreign = [(item, s) for item, s in found if s.startswith("foreign")]
+    other = [(item, s) for item, s in foreign if not s.startswith("foreign: another revision")]
+    revision = [(item, s) for item, s in foreign if s.startswith("foreign: another revision")]
+    if other:  # (another checkpoint's files: never built over, whatever the switch says)
+        raise PrepareError(
+            f"expert files of another checkpoint than {env.get('HY4_HF_MODEL')} (their model record; the container "
+            f"stamps of the two checkpoints' files are equal) are never built over, not even with {SWITCH}=rebuild: "
+            f"point the variable at the root of this checkpoint's files:\n  "
+            + "\n  ".join(f"{ENVS[item.kind]}={item.root}: layer {item.layer}: {s}" for item, s in other)
+        )
+    if revision:  # (the same checkpoint by name and fingerprint; the recorded Hub revision differs)
+        raise PrepareError(
+            f"expert files converted from another revision of {env.get('HY4_HF_MODEL')}'s checkpoint (name and "
+            f"fingerprint equal, the recorded revision differs from this launch's: HY4_HF_REVISION, or what the "
+            f"checkpoint's directory records) are not built over, not even with {SWITCH}=rebuild: if the files are of "
+            f"the checkpoint on disk, set HY4_HF_REVISION to their revision; else point the variable at this "
+            f"revision's files:\n  "
+            + "\n  ".join(f"{ENVS[item.kind]}={item.root}: layer {item.layer}: {s}" for item, s in revision)
+        )
     stale = [(item, s) for item, s in found if s.startswith("stale")]
     stale_lines = "\n  ".join(f"{ENVS[item.kind]}={item.root}: layer {item.layer}: {s}" for item, s in stale)
+    stale_lines += _adoptions(stale)
     if check_only or switch == "0":
         why = f"{SWITCH}=0" if switch == "0" else "this call only checks (BoardEngine.open never builds)"
         rest = [(item, s) for item, s in found if not s.startswith("stale")]
@@ -297,8 +435,8 @@ def _refuse(found, args, env, check_only) -> None:
             )
         if stale:
             text += (
-                f"\n  stale (another container's stamp, none, or another layer's; built again in place only with "
-                f"{SWITCH}=rebuild, or point the variable at another root):\n  " + stale_lines
+                f"\n  stale (another container's stamp, none, another layer's, or no model record; built again in place "
+                f"only with {SWITCH}=rebuild, or point the variable at another root):\n  " + stale_lines
             )
         raise PrepareError(
             text
@@ -307,9 +445,9 @@ def _refuse(found, args, env, check_only) -> None:
         )
     if stale and switch != "rebuild":
         raise PrepareError(
-            f"expert files of another container than this tree reads (or with no stamp, or of another layer) are not "
-            f"built again in place unless {SWITCH}=rebuild; move them away or point the variable at another root:\n  "
-            + stale_lines
+            f"expert files of another container than this tree reads (or with no stamp, of another layer, or with no "
+            f"model record) are not built again in place unless {SWITCH}=rebuild; move them away or point the "
+            f"variable at another root:\n  " + stale_lines
         )
 
 
@@ -441,6 +579,7 @@ def _spawn(item: Item, env: dict, locks=()) -> subprocess.Popen:
     """A builder in a session of its own (its process group is what _end stops); it inherits the roots' lock
     descriptors, so a root stays locked until the builder is gone even if this process is killed."""
     cmd = [sys.executable, "-m", MODULE, "--build", item.kind, "--root", item.root, "--layer", str(item.layer)]
+    cmd += ["--split", item.mlp_split]
     return subprocess.Popen(cmd, env=env, cwd=str(TREE), start_new_session=True, pass_fds=tuple(locks))
 
 
@@ -464,7 +603,7 @@ def _end(procs, grace_s=30.0) -> None:
 def _build_all(found, env, build) -> None:
     workers = max(1, int(_number(env, WORKERS, 3)))
     limit = _number(env, LAYER_TIMEOUT, 1800)
-    todo = sorted((item for item, _ in found), key=lambda i: (i.kind == "shared", i.layer))
+    todo = sorted((item for item, _ in found), key=lambda i: (i.kind in ("moe", "shared"), i.layer))
     log(
         f"building {len(todo)} layer directories with {workers} processes on the simulated mesh "
         f"(set {SWITCH}=0 to only check):\n  " + describe(found)
@@ -520,11 +659,21 @@ def install(item: Item, staged: Path) -> None:
     every tensor file, their sizes, the manifest), else a PrepareError and nothing of the installed layer is touched.
     Then the old manifest is removed, the older JSON files of this container format that the new build did not
     write, every other file the tool wrote, the manifest last (each a rename in one filesystem; data synced before
-    the manifest appears)."""
+    the manifest appears). An installed layer whose model record names another checkpoint (or revision) than the
+    staged one's is never replaced: a PrepareError, nothing touched."""
+    from models.experimental.hy4_preview.fused.moe import prepare
+
     src, dst = item.directory(staged), item.directory()
-    staged_state = state(Item(item.kind, str(staged), item.layer))
+    staged_state = state(Item(item.kind, str(staged), item.layer, item.mlp_split))
     if staged_state != "complete":
         raise PrepareError(f"the staged layer {src} is not complete ({staged_state}); {dst} is left as it was")
+    new, old = (_record(d / item.marker) for d in (src, dst))
+    diff = prepare.model_difference(old, new) if old and new else {}
+    if diff:
+        raise PrepareError(
+            f"{dst} holds the files of another checkpoint than the staged layer's ((installed, staged): {diff}); "
+            "never built over: it is left as it was"
+        )
     names = sorted(p.name for p in src.iterdir() if p.is_file() and p.name != item.marker)
     dst.mkdir(parents=True, exist_ok=True)
     (dst / item.marker).unlink(missing_ok=True)
@@ -543,6 +692,16 @@ def install(item: Item, staged: Path) -> None:
         os.close(fd)
 
 
+def _record(marker: Path):
+    """The model record of a manifest, None when there is none (or no readable manifest)."""
+    from models.experimental.hy4_preview.fused.moe import prepare
+
+    try:
+        return json.loads(marker.read_text()).get(prepare.RECORD) if marker.is_file() else None
+    except (OSError, ValueError):
+        return None
+
+
 def build_one(item: Item) -> dict:
     """One layer, in this process (on the simulated mesh), staged under <root>/.hy4-prepare/ and installed."""
     assert os.environ.get("TT_METAL_MOCK_CLUSTER_DESC_PATH"), "host only: set TT_METAL_MOCK_CLUSTER_DESC_PATH"
@@ -555,6 +714,8 @@ def build_one(item: Item) -> dict:
     t0 = time.time()
     if item.kind == "dense":
         info = prepare.prepare_layer(str(staged), 0, "tp32", dense=True)
+    elif item.kind == "moe":
+        info = prepare.prepare_layer(str(staged), item.layer, item.split)
     elif item.kind == "shared":
         info = prepare.prepare_shared_layer(str(staged), item.layer, "tp8g4", kinds=KINDS)
     else:
@@ -611,9 +772,10 @@ def main(argv=None) -> int:
     ap.add_argument("--build", choices=sorted(BYTES), help=argparse.SUPPRESS)  # (one layer: a builder process)
     ap.add_argument("--root", help=argparse.SUPPRESS)
     ap.add_argument("--layer", type=int, help=argparse.SUPPRESS)
+    ap.add_argument("--split", default="tp8g4", help=argparse.SUPPRESS)  # (kind "moe": the model's mlp_split)
     a = ap.parse_args(argv)
     if a.build:
-        build_one(Item(a.build, a.root, a.layer))
+        build_one(Item(a.build, a.root, a.layer, a.split))
         return 0
     env = dict(os.environ, **({SWITCH: "0"} if a.check else {}))
     if skipped(env):
