@@ -194,6 +194,13 @@ other would leave a gate-admitted op silently unvalidated. Still uncovered:
 - Derived (FPU + supported activation): `squared_difference`, `hypot`, `logical_and`/`or`/`xor` — their
   activation pieces are `✓` (matrix Table 1).
 
+**MX beside a bfloat16 operand** — admitted, not yet exercised (tt-metal#69692 tested RELU and SQUARE only):
+- an activation other than RELU or SQUARE beside one bfloat16 and one MX operand (the gate admits any);
+- the pair on the SFPU kernel (multiply, divide, maximum, minimum) without an activation.
+
+**MX refusals with no test:** MX (one format or the pair) with a subtile broadcast and an activation; the pair with
+an output outside the rule (a's format, bfloat16 from an MX input, or MX from a bfloat16 a).
+
 **Config coverage** (within the validated slice): rhs pre-activation (only lhs is tested) ·
 block-sharded **+** activation · divide **+** activation · larger / nD interleaved shapes (group-2 / nD
 stride path) · interleaved program-cache-hit. (Uneven height/block shards ARE covered by the resnet canary.)

@@ -20,6 +20,39 @@ retired craq-sim on 2026-11-13. The *hardware emulator* is the closest thing to 
 available but far less accessible, so it is spent deliberately and rarely. **Never mix numbers from the simulator
 and the emulator.**
 
+# ► Week of 2026-12-14 — one bfloat16 and one MX operand take an activation
+
+## 1. TL;DR
+
+- **A bfloat16 + MX pair takes an activation** (tt-metal#69692). The native gate admitted one bfloat16 and one MX
+  operand only without an activation, so the VAD and OFT ResNet residual adds (a fused RELU) could not run with an MX
+  operand. It now admits an activation on a, on b or on the result. MX with a subtile broadcast and an activation
+  stays refused, and the output rule does not change: a's format, bfloat16 from an MX input, or MX from a bfloat16 a.
+- **One condition changes, and no kernel.** The old refusal and the new one differ only for the pair with an
+  activation, no subtile broadcast and an admitted output, so no other op changes its route. The unpacker expands
+  each operand to Float16_b; an activation on an operand runs into a ring of its own (Float16_b for the MX operand);
+  a RELU on the result alone is the packer's, which clamps before it picks each MX block's scale.
+- **89 new exact cases** in `test_binary_ng_mx.py`: add (FPU kernel) and multiply (SFPU kernel), the MX operand as a
+  or as b, a RELU or a SQUARE on the result, on a or on b, and a RELU on both operands with a SQUARE on the result,
+  into bfloat16 or MX (56); the three MX tile sizes at five placements with a RELU on the result or on the MX operand
+  (30); an outer-dim broadcast (2); and the issue's repro, a bfloat16 a and an mxfp8_e5m2 b with a RELU (1).
+- **Green on ttsim v1.18.0:** the 89 new cases passed (all 89 were refused before the change). The MX module gave
+  236 passed, 2 skipped and 1 known expected failure; the codec's host test gave 40 passed and its 13 known expected
+  failures. Three planted defects were each caught on every case they were predicted to fail: the packer's RELU off
+  (25 cases), an operand's activation skipped (56), the SFPU activation on the result skipped (16).
+- **The packer's RELU on Quasar silicon stays open.** The LLK ResNet bring-up found a packer RELU that left about
+  one 16x16 face per tile unclamped in conv (root cause not confirmed). The risk holds for every RELU on the result
+  of a native binary op, not only this pair, and ttsim cannot show it. The two options: run a RELU-on-the-result case
+  on the emulator, or send a RELU on the result to the SFPU on Quasar. The packer's RELU stays for now (dchen,
+  2026-12-14).
+- **Generality to-dos** (`QUASAR_PARITY_GAPS.md` §5): the gate admits any activation beside the pair, but only RELU
+  and SQUARE ran; a bfloat16 x MX multiply without an activation has no test; no test asserts the refusals that stay.
+- **The public MX docstrings are corrected.** The six `ttnn.experimental.quasar` binary ops with MX text said that
+  activations are not supported with MX. They now say that a subtile broadcast or an activation is supported, but not
+  both in one call, and that a scalar is not supported beside an MX tensor.
+
+---
+
 # ► Week of 2026-12-07 — row-major runs through the front end, and a float32/bfloat16 pair runs native
 
 ## 1. TL;DR

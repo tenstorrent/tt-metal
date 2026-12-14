@@ -941,12 +941,13 @@ bool BinaryNgDeviceOperation::matches_quasar_native_slice(
     if ((mx_in || mx_out) && (!mx_validated_op || (is_scalar && mx_in))) {
         return false;
     }
-    // A subtile broadcast with MX, and one bf16 and one MX operand, are validated without an activation, and only
-    // with a's format, bf16 from an MX input, or MX from a bf16 a as the output.
+    // A subtile broadcast with MX is validated without an activation. One bf16 and one MX operand are validated with
+    // one: the unpacker expands each operand to Float16_b, where the activation runs. Both take only a's format, bf16
+    // from an MX input, or MX from a bf16 a as the output.
     const bool mx_subtile_broadcast = (mx_in || mx_out) && bcast != SubtileBroadcastType::NONE;
     const bool mixed_format_out =
         out_dtype == dtype || (mx_in && out_dtype == DataType::BFLOAT16) || (dtype == DataType::BFLOAT16 && mx_out);
-    if ((mx_subtile_broadcast || mixed_bf16_mx) && (user_activation || !mixed_format_out)) {
+    if ((mx_subtile_broadcast && user_activation) || ((mx_subtile_broadcast || mixed_bf16_mx) && !mixed_format_out)) {
         return false;
     }
     // get_shard_volumes counts every operand's shard in the output's tiles, so those must be 32x32 too.
