@@ -18,7 +18,8 @@
 //     to the row tile's owner);
 //   - (owned row tile i - LAG) the owner's merge: the group's GS run tiles (CB 5) through the same network (moe_head's
 //     loop over score tiles) -> the token's top K keys on top of DEST 0; then DEST 1 = their logits (ids cleared),
-//     exp -> CB 7 (keys) and CB 8 (exp of the picks' logits) for the NCRISC's weights and records.
+//     exp, normalized over the K picks on the SFPU (normalize_picks) -> CB 7 (keys) and CB 8 (the gate weights) for
+//     the NCRISC's weight rows and records.
 // The keys compare sign-magnitude in the network (SFPSWAP), the floats' order: clearing low mantissa bits keeps the
 // order of distinct logits of either sign (ties at the key's resolution, 2^-13 relative, go by id).
 // RT: 0 group row tiles, 1 c, 2 stamps (8: start, 9: end; wall-clock cycles: 10 waiting for x pieces, 11 waiting
@@ -102,19 +103,68 @@ inline void key_to_logit() {
         TTI_INCRWC(0, 2, 0, 0);
     }
 }
+// (owner) rows 0 .. K - 1 of a DEST tile, each token column's picks' exp -> the gate weights e / sum e (fp32), in
+// place. An SFPU load is 4 rows x 8 columns (lane p 8 + c: row p of the load's 4, column slice c); per face (0, 1) and
+// column half (even, odd): the K / 4 row blocks summed lanewise, SFPTRANSP (new[i][8 j + c] = old[j][8 i + c]) puts
+// row p's partial sum in register p's position 0, the four added; 1 / sum (softmax_k's: SFPARECIP, then
+// r (1 + e + e^2 + e^3), e = 1 - sum r); a second SFPTRANSP of four copies broadcasts it to every row position; the
+// blocks scaled and stored.
+template <uint32_t K>
+inline void normalize_picks() {
+    static_assert(K % 4 == 0 && K <= 16, "the picks in whole 4-row blocks of the upper faces");
+#pragma GCC unroll 4
+    for (uint32_t q = 0; q < 4; ++q) {
+        const uint32_t base = (q >> 1) * 16 + (q & 1) * 2;  // (faces 0, 1; even, odd columns)
+        TT_SFPLOAD(p_sfpu::LREG0, InstrModLoadStore::FP32, ADDR_MOD_7, base);
+        for (uint32_t b = 1; b < K / 4; ++b) {
+            TT_SFPLOAD(p_sfpu::LREG1, InstrModLoadStore::FP32, ADDR_MOD_7, base + 4 * b);
+            TTI_SFPADD(p_sfpu::LREG0, p_sfpu::LCONST_1, p_sfpu::LREG1, p_sfpu::LREG0, 0);
+        }
+        TTI_SFPMOV(0, p_sfpu::LCONST_0, p_sfpu::LREG1, 0);
+        TTI_SFPMOV(0, p_sfpu::LCONST_0, p_sfpu::LREG2, 0);
+        TTI_SFPMOV(0, p_sfpu::LCONST_0, p_sfpu::LREG3, 0);
+        TTI_SFPTRANSP(0, 0, 0, 0);
+        TTI_SFPADD(p_sfpu::LREG0, p_sfpu::LCONST_1, p_sfpu::LREG1, p_sfpu::LREG0, 0);
+        TTI_SFPADD(p_sfpu::LREG2, p_sfpu::LCONST_1, p_sfpu::LREG3, p_sfpu::LREG2, 0);
+        TTI_SFPADD(p_sfpu::LREG0, p_sfpu::LCONST_1, p_sfpu::LREG2, p_sfpu::LREG0, 0);
+        TTI_SFPARECIP(0, p_sfpu::LREG0, p_sfpu::LREG1, sfpi::SFPARECIP_MOD1_RECIP);
+        TTI_SFPMAD(p_sfpu::LREG0, p_sfpu::LREG1, p_sfpu::LCONST_1, p_sfpu::LREG2, 1);
+        TTI_SFPMAD(p_sfpu::LREG2, p_sfpu::LREG2, p_sfpu::LREG2, p_sfpu::LREG3, 0);
+        TTI_SFPMAD(p_sfpu::LREG3, p_sfpu::LREG2, p_sfpu::LREG2, p_sfpu::LREG3, 0);
+        TTI_SFPSWAP(0, p_sfpu::LCONST_1, p_sfpu::LREG3, sfpi::SFPSWAP_MOD1_VEC_MIN_MAX);
+        TTI_SFPMAD(p_sfpu::LREG3, p_sfpu::LREG1, p_sfpu::LREG1, p_sfpu::LREG0, 0);
+        TTI_SFPMOV(0, p_sfpu::LREG0, p_sfpu::LREG1, 0);
+        TTI_SFPMOV(0, p_sfpu::LREG0, p_sfpu::LREG2, 0);
+        TTI_SFPMOV(0, p_sfpu::LREG0, p_sfpu::LREG3, 0);
+        TTI_SFPTRANSP(0, 0, 0, 0);
+        for (uint32_t b = 0; b < K / 4; ++b) {
+            TT_SFPLOAD(p_sfpu::LREG1, InstrModLoadStore::FP32, ADDR_MOD_7, base + 4 * b);
+            TTI_SFPMUL(p_sfpu::LREG1, p_sfpu::LREG0, p_sfpu::LCONST_0, p_sfpu::LREG1, 0);
+            TT_SFPSTORE(p_sfpu::LREG1, InstrModLoadStore::FP32, ADDR_MOD_7, base + 4 * b);
+        }
+    }
+}
 }  // namespace ckernel::sfpu
 #endif
 
 // my pieces of a row tile: each its 32 rows' BK K tiles (CB 3, row-major) -> BK tiles (CB 2)
+uint32_t t_tw3 = 0, t_tw2 = 0, t_ti = 0;  // (scratch: tilize waiting for x rows (UNPACK), for CB 2 room (PACK), init)
 void tilize_pieces(uint32_t pieces) {
     const uint32_t a = wall();
     reconfig_data_format_srca(x_rows_cb);
     pack_reconfig_data_format(tilized_cb);
     tilize_init(x_rows_cb, BK, tilized_cb);
+    t_ti += wall() - a;
     for (uint32_t b = 0; b < pieces; ++b) {
+        uint32_t w0 = wall();
         cb_wait_front(x_rows_cb, BK);
+        t_tw3 += wall() - w0;
+        w0 = wall();
         cb_reserve_back(tilized_cb, BK);
+        t_tw2 += wall() - w0;
+#ifndef HKO_TZ  // (scratch, timing only: the pieces passed on untilized)
         tilize_block(x_rows_cb, BK, tilized_cb);
+#endif
         cb_push_back(tilized_cb, BK);
         cb_pop_front(x_rows_cb, BK);
     }
@@ -124,6 +174,9 @@ void tilize_pieces(uint32_t pieces) {
 
 // the pair in DEST 0, 1 (keys) -> its best sort_run keys, descending, on top of tile 0 (moe_head's first pair)
 FORCE_INLINE void pair_best_run() {
+#ifdef HKO_SORT  // (scratch, timing only: no network)
+    return;
+#endif
     ckernel::topk_local_sort<false, DST_ACCUM_MODE, true, false, tie_order>(0, 0, log2_sort_run - 1);
     for (uint32_t merge = 0; merge + 1 < merge_rounds; ++merge) {
         ckernel::topk_merge<false, false, DST_ACCUM_MODE, true, false, tie_order>(0, merge, sort_run);
@@ -149,9 +202,11 @@ void router_row_tile(bool first) {
         const uint32_t a = wall();
         cb_wait_front(x_ring_cb, BK);
         t_xw += wall() - a;
+#ifndef HKO_MM  // (scratch, timing only: no router matmuls)
         for (uint32_t k = 0; k < BK; ++k) {
             matmul_block(w_cb, x_ring_cb, (b * BK + k) * EPC, k, 0, true, 1, EPC, 1);
         }
+#endif
         cb_pop_front(x_ring_cb, BK);
     }
     const uint32_t a1 = wall();
@@ -191,46 +246,52 @@ void owner_merge() {
     copy_init(gather_cb);
     ckernel::topk_tile_init<true, false>();
     // run tiles a pair at a time; the best run so far waits in DEST 2 between pairs
-    for (uint32_t tile = 0; tile < run_tiles; tile += 2) {
-        const bool alone = tile + 1 == run_tiles;
-        const bool fold = tile > 0 && !alone;  // (a later full pair: merged, then folded with DEST 2)
-        if (alone) {                           // (an odd last run tile, paired with the best so far, or with -inf keys)
-            if constexpr (run_tiles > 1) {
-                copy_dest_values<DataFormat::Int32>(2, 0);
+#ifdef HKO_SORT
+    if constexpr (false)
+#endif
+        for (uint32_t tile = 0; tile < run_tiles; tile += 2) {
+            const bool alone = tile + 1 == run_tiles;
+            const bool fold = tile > 0 && !alone;  // (a later full pair: merged, then folded with DEST 2)
+            if (alone) {  // (an odd last run tile, paired with the best so far, or with -inf keys)
+                if constexpr (run_tiles > 1) {
+                    copy_dest_values<DataFormat::Int32>(2, 0);
+                }
+                copy_tile(gather_cb, tile, 1);
+            } else {
+                copy_tile(gather_cb, tile, 0);
+                copy_tile(gather_cb, tile + 1, 1);
             }
-            copy_tile(gather_cb, tile, 1);
-        } else {
-            copy_tile(gather_cb, tile, 0);
-            copy_tile(gather_cb, tile + 1, 1);
+            ckernel::topk_local_sort<false, DST_ACCUM_MODE, true, false, tie_order>(0, 0, log2_sort_run - 1);
+            for (uint32_t merge = 0; merge + 1 < merge_rounds; ++merge) {
+                ckernel::topk_merge<false, false, DST_ACCUM_MODE, true, false, tie_order>(0, merge, sort_run);
+                ckernel::topk_rebuild<false, DST_ACCUM_MODE, true, false, tie_order>(
+                    0, 0, merge, sort_run, log2_sort_run, false);
+            }
+            if (!fold) {
+                ckernel::topk_merge<false, false, DST_ACCUM_MODE, true, false, tie_order>(
+                    0, merge_rounds - 1, sort_run);
+                ckernel::topk_rebuild<false, DST_ACCUM_MODE, true, false, tie_order>(
+                    0, 0, merge_rounds - 1, sort_run, log2_sort_run, true);
+            } else {
+                ckernel::topk_merge<true, false, DST_ACCUM_MODE, true, false, tie_order>(0, merge_rounds - 1, sort_run);
+                ckernel::topk_rebuild<false, DST_ACCUM_MODE, true, false, tie_order>(
+                    0, 0, merge_rounds - 1, sort_run, log2_sort_run, false);
+                copy_dest_values<DataFormat::Int32>(2, 0);
+                ckernel::topk_merge<false, false, DST_ACCUM_MODE, true, false, tie_order>(
+                    0, merge_rounds - 1, sort_run);
+                ckernel::topk_rebuild<false, DST_ACCUM_MODE, true, false, tie_order>(
+                    0, 0, merge_rounds - 1, sort_run, log2_sort_run, true);
+            }
+            if (tile + 2 < run_tiles) {
+                copy_dest_values<DataFormat::Int32>(0, 2);
+            }
         }
-        ckernel::topk_local_sort<false, DST_ACCUM_MODE, true, false, tie_order>(0, 0, log2_sort_run - 1);
-        for (uint32_t merge = 0; merge + 1 < merge_rounds; ++merge) {
-            ckernel::topk_merge<false, false, DST_ACCUM_MODE, true, false, tie_order>(0, merge, sort_run);
-            ckernel::topk_rebuild<false, DST_ACCUM_MODE, true, false, tie_order>(
-                0, 0, merge, sort_run, log2_sort_run, false);
-        }
-        if (!fold) {
-            ckernel::topk_merge<false, false, DST_ACCUM_MODE, true, false, tie_order>(0, merge_rounds - 1, sort_run);
-            ckernel::topk_rebuild<false, DST_ACCUM_MODE, true, false, tie_order>(
-                0, 0, merge_rounds - 1, sort_run, log2_sort_run, true);
-        } else {
-            ckernel::topk_merge<true, false, DST_ACCUM_MODE, true, false, tie_order>(0, merge_rounds - 1, sort_run);
-            ckernel::topk_rebuild<false, DST_ACCUM_MODE, true, false, tie_order>(
-                0, 0, merge_rounds - 1, sort_run, log2_sort_run, false);
-            copy_dest_values<DataFormat::Int32>(2, 0);
-            ckernel::topk_merge<false, false, DST_ACCUM_MODE, true, false, tie_order>(0, merge_rounds - 1, sort_run);
-            ckernel::topk_rebuild<false, DST_ACCUM_MODE, true, false, tie_order>(
-                0, 0, merge_rounds - 1, sort_run, log2_sort_run, true);
-        }
-        if (tile + 2 < run_tiles) {
-            copy_dest_values<DataFormat::Int32>(0, 2);
-        }
-    }
     // DEST 1: the picks' logits (ids cleared), then exp
     copy_dest_values<DataFormat::Int32>(0, 1);
     MATH((_llk_math_eltwise_unary_sfpu_params_(ckernel::sfpu::key_to_logit<id_mask>, 1, VectorMode::RC_custom)));
     exp_tile_init();
     exp_tile(1);
+    MATH((_llk_math_eltwise_unary_sfpu_params_(ckernel::sfpu::normalize_picks<top_k>, 1, VectorMode::RC_custom)));
     tile_regs_commit();
     cb_reserve_back(keys_cb, 1);
     cb_reserve_back(exp_cb, 1);
@@ -253,7 +314,11 @@ void kernel_main() {
     UNPACK(stamps[8] = wall());
     auto owns = [&](uint32_t i) { return i % GS == c; };
     const uint32_t my_pieces = c < NP ? (NP - c + GS - 1) / GS : 0;  // (my pieces of each row tile)
+#ifdef HEAD_TA
+    constexpr uint32_t TILIZE_AHEAD = HEAD_TA;  // (scratch)
+#else
     constexpr uint32_t TILIZE_AHEAD = (NP + GS - 1) / GS == 1 ? 2 : 1;
+#endif
     for (uint32_t i = 0; i < TILIZE_AHEAD && i < n; ++i) {
         tilize_pieces(my_pieces);
     }
@@ -278,4 +343,7 @@ void kernel_main() {
     UNPACK(stamps[13] = t_mm);
     MATH(stamps[14] = t_ks);
     MATH(stamps[15] = t_om);
+    UNPACK(stamps[16] = t_tw3);
+    PACK(stamps[17] = t_tw2);
+    UNPACK(stamps[18] = t_ti);
 }

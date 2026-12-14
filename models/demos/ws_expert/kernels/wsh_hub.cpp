@@ -95,6 +95,60 @@ void kernel_main() {
     PACK(st[10] = t_out);
     PACK(st[11] = wall());
 }
+#elif WSH_ROLE == 3
+// The h hub (WSS_HHUB, a core of the rectangle without weights, BRISC, NOC0): the QM loop of role 2 on the other NoC,
+// so the h rows and the x blocks leave from two multicasters. Row q once every cluster core's h tiles of it landed in
+// this core's h ring slot q % NS -> the whole row into slot q % NS of every other rectangle core + flag (q + 1).
+// RT: 0 rows, 1-4 the rectangle's NOC0 multicast corners (start = the smaller), 5 its other cores, 6 stamps, 7 the
+// start barrier's master. CT: 0 KTD, 1 NS, 2 GC, 3 hring, 4 hflags, 5 hcnt, 6 h tile bytes.
+// Stamps: 0 start, 1 h multicasts (issue to sent), 2 rows waiting for arrivals, 3 end.
+void kernel_main() {
+    constexpr uint32_t KTD = get_compile_time_arg_val(0);
+    constexpr uint32_t NS = get_compile_time_arg_val(1);
+    constexpr uint32_t GC = get_compile_time_arg_val(2);
+    constexpr uint32_t hring = get_compile_time_arg_val(3);
+    constexpr uint32_t hflags = get_compile_time_arg_val(4);
+    constexpr uint32_t hcnt = get_compile_time_arg_val(5);
+    constexpr uint32_t htile = get_compile_time_arg_val(6);
+    const uint32_t rows = get_arg_val<uint32_t>(0);
+    const uint32_t x0 = get_arg_val<uint32_t>(1), y0 = get_arg_val<uint32_t>(2);
+    const uint32_t x1 = get_arg_val<uint32_t>(3), y1 = get_arg_val<uint32_t>(4);
+    const uint32_t nd = get_arg_val<uint32_t>(5);
+    volatile tt_l1_ptr uint32_t* st = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_arg_val<uint32_t>(6));
+    for (uint32_t i = 0; i < NS; ++i) {
+        *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(hflags + i * 16) = 0;
+        *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(hcnt + i * 16) = 0;
+    }
+    {
+        const uint32_t mxy = get_arg_val<uint32_t>(7);
+        noc_semaphore_inc(get_noc_addr(mxy & 0xFF, mxy >> 8, get_semaphore(2)), 1);
+        noc_async_atomic_barrier();
+        noc_semaphore_wait(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(3)), 1);
+    }
+    const uint32_t hscr_addr = get_semaphore(1);
+    volatile tt_l1_ptr uint32_t* hscr = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(hscr_addr);
+    st[0] = wall();
+    uint32_t t_hm = 0, t_ar = 0;
+    for (uint32_t q = 0; q < rows; ++q) {
+        const uint32_t hs = q % NS;
+        uint32_t a = wall();
+        do {
+            invalidate_l1_cache();
+        } while (*reinterpret_cast<volatile tt_l1_ptr uint32_t*>(hcnt + hs * 16) < GC * (q / NS + 1));
+        t_ar += wall() - a;
+        a = wall();
+        *hscr = q + 1;
+        const uint32_t slot = hring + hs * KTD * htile;
+        noc_async_write_multicast(slot, get_noc_multicast_addr(x0, y0, x1, y1, slot), KTD * htile, nd, true);
+        noc_async_write_multicast(hscr_addr, get_noc_multicast_addr(x0, y0, x1, y1, hflags + hs * 16), 4, nd, false);
+        noc_async_writes_flushed();
+        t_hm += wall() - a;
+    }
+    noc_async_write_barrier();
+    st[1] = t_hm;
+    st[2] = t_ar;
+    st[3] = wall();
+}
 #else
 void kernel_main() {
     constexpr uint32_t BK = get_compile_time_arg_val(0);

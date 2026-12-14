@@ -396,13 +396,21 @@ def wss_cfgs(mesh, lc: EP4Cfg, G=4):
 
     from models.demos.weight_streaming.config import StreamConfig, group_config
 
+    from dataclasses import replace
+
+    from models.demos.weight_streaming.config import bfp8_stream
+
     assert G == 4 and not lc.oeast, "EP4_WSS: G 4, no EP4_OEAST"
     RS = list_width(lc)
-    cfg = group_config(lc.EPC, G, RS)
+    w8 = os.environ.get("EP4_WDT", "bfp4") == "bfp8"  # (the routed experts' weights; the shared expert's stay bfp4)
+    fids = {"lofi": ttnn.MathFidelity.LoFi, "hifi2": ttnn.MathFidelity.HiFi2, "hifi4": ttnn.MathFidelity.HiFi4}
+    fid = fids[os.environ["EP4_FID"]] if os.environ.get("EP4_FID") else None  # (None: LoFi bfp4, HiFi2 bfp8)
+    cfg = group_config(lc.EPC, G, RS, w_dt=ttnn.bfloat8_b if w8 else ttnn.bfloat4_b, fidelity=fid)
     kw = dict(cycles=column_cycles(mesh), subcycles=True, oneway=True, slots="d0,d0,any,any", keep=2, sched_c=7)
     kw |= dict(CHT=20, x_reads=3, own_reads=2, y_ring=3, fk_t4=True, fk_x_ring=3, fk_xst=8, fk_tl=8, nbuf=3)
-    kw |= dict(oside=lc.oside) | json.loads(os.environ.get("EP4_SC", "{}"))
-    return cfg, StreamConfig(**kw), None
+    sc = StreamConfig(**kw, oside=lc.oside)
+    sc = bfp8_stream(sc) if w8 else sc
+    return cfg, replace(sc, **json.loads(os.environ.get("EP4_SC", "{}"))), None
 
 
 def lane_tables(mesh, cfg, lane):

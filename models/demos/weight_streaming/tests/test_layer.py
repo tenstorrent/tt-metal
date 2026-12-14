@@ -107,6 +107,12 @@ def _weights(sc):
     return replace(sc, matmul=mm, overlap=ovl)
 
 
+def _torus():
+    """The Galaxy's stream: two-way lanes, or one-way (WS_ONEWAY=1; the default with bfp8 weights, WS_ONEWAY=0 their
+    two-way lanes: config.bfp8_stream)."""
+    return torus_stream((8, 4), oneway=os.environ.get("WS_ONEWAY", "1" if W8 else "0") == "1")
+
+
 def _sweep():
     """WS_SWEEP "name:k=v,k=v|name:..." (StreamConfig fields that keep the tables: matmul, overlap, ...) as
     [(name, {field: int})]; WS_SWEEP_REPS repeats the list."""
@@ -305,7 +311,7 @@ def test_layer_trace_qb(mesh_device):
 def test_layer_galaxy(mesh_device):
     lc = _layer()
     tag = f"galaxy e{lc.nexp} T {lc.T}"
-    sc = _weights(torus_stream((8, 4)))
+    sc = _weights(_torus())
     res = run_layer(mesh_device, lc, sc, tag, _chips("0,31"), TOKENS, WARM, MEAS, HASH and not PERF, FULL)
     _assert_ok(res)
 
@@ -317,7 +323,7 @@ def test_layer_trace_galaxy(mesh_device):
     run_trace(
         mesh_device,
         lc,
-        _weights(torus_stream((8, 4))),
+        _weights(_torus()),
         f"trace galaxy e{lc.nexp} T {lc.T}",
         _chips("0,31"),
         TOKENS,
@@ -335,7 +341,7 @@ def test_layer_galaxy_sweep(mesh_device):
     from models.demos.weight_streaming.layer import make_layer
 
     lc = _layer()
-    base = _weights(torus_stream((8, 4)))
+    base = _weights(_torus())
     prepared = make_layer(mesh_device, lc, base)
     warm, meas = int(os.environ.get("WS_WARM", "2")), int(os.environ.get("WS_MEAS", "3"))
     chips = _chips("0,31") if os.environ.get("WS_CHIPS") else []
@@ -377,7 +383,7 @@ def test_layer_galaxy_hot(mesh_device):
     from models.demos.weight_streaming.layer import hot_routing, make_layer, set_routing
 
     lc = _layer()
-    sc = _weights(torus_stream((8, 4)))
+    sc = _weights(_torus())
     prepared = make_layer(mesh_device, lc, sc)
     st, host = prepared
     x0, wr0 = host["x"], host["wr"]
@@ -409,7 +415,7 @@ def test_layer_trace_galaxy_sweep(mesh_device):
     from models.demos.weight_streaming.layer import make_layer
 
     lc = _layer()
-    base = _weights(torus_stream((8, 4)))
+    base = _weights(_torus())
     prepared = make_layer(mesh_device, lc, base)
     failed = []
     for name, kv in _sweep():
@@ -436,4 +442,4 @@ def test_layer_trace_galaxy_sweep(mesh_device):
 def test_layer_soak_galaxy(mesh_device):
     lc = _layer()
     iters, every = int(os.environ.get("WS_SOAK_ITERS", "10000")), int(os.environ.get("WS_SOAK_CHECK", "500"))
-    run_soak(mesh_device, lc, _weights(torus_stream((8, 4))), "soak galaxy", _chips("0,31"), iters, every, WARM)
+    run_soak(mesh_device, lc, _weights(_torus()), "soak galaxy", _chips("0,31"), iters, every, WARM)

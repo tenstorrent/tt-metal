@@ -7,7 +7,8 @@
 //   ACT 0: all RT x CT tiles; ACT 1: gate/up pairs (in1 columns interleaved g, u): silu(g) * u on the PACK thread's
 //   SFPU, RT x CT/2 h tiles.
 // Wall-clock stamps (cycles) at the L1 address RT 0: [0, 1] UNPACK start / end, [2, 3] MATH, [4, 5] PACK.
-// CT: 0 RT, 1 CT, 2 KT, 3 NBR, 4 NBC, 5 PASSES, 6 ACT
+// CT: 0 RT, 1 CT, 2 KT, 3 NBR, 4 NBC, 5 PASSES, 6 ACT, 7 KB (K steps a call in MM_MODE 1 / 2; KT % KB == 0)
+// MM_MODE (define): 0 one matmul_block a K step, 1 matmul_block_k KB steps a call, 2 as 1 with the row MOP
 #include <cstdint>
 #include "api/compute/matmul.h"
 #include "api/compute/compute_kernel_hw_startup.h"
@@ -22,6 +23,12 @@ constexpr uint32_t nbr = get_compile_time_arg_val(3);
 constexpr uint32_t nbc = get_compile_time_arg_val(4);
 constexpr uint32_t passes = get_compile_time_arg_val(5);
 constexpr uint32_t act = get_compile_time_arg_val(6);
+constexpr uint32_t KB = get_compile_time_arg_val(7);
+#ifndef MM_MODE
+#define MM_MODE 0
+#endif
+constexpr bool ROW_MOP = MM_MODE == 2;
+static_assert(kt % KB == 0);
 constexpr uint32_t nc = nbc * ct;
 constexpr uint32_t out_per_blk = act ? rt * ct / 2 : rt * ct;
 
@@ -30,7 +37,7 @@ FORCE_INLINE uint32_t wall() { return *reinterpret_cast<volatile uint32_t*>(RISC
 void kernel_main() {
     volatile tt_l1_ptr uint32_t* stamps = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_arg_val<uint32_t>(0));
     compute_kernel_hw_startup<SrcOrder::Reverse>(0, 1, 16);
-    matmul_block_init(0, 1, false, ct, rt, kt);
+    matmul_block_init<ROW_MOP>(0, 1, false, ct, rt, kt);
     if constexpr (act) {
         expert_activation::init<expert_activation::Kind::Silu>();
     }
@@ -43,8 +50,15 @@ void kernel_main() {
         for (uint32_t br = 0; br < nbr; ++br) {
             for (uint32_t bc = 0; bc < nbc; ++bc) {
                 tile_regs_acquire();
-                for (uint32_t k = 0; k < kt; ++k) {
-                    matmul_block(0, 1, br * rt * kt + k, k * nc + bc * ct, 0, false, ct, rt, kt);
+                if constexpr (MM_MODE == 0) {
+                    for (uint32_t k = 0; k < kt; ++k) {
+                        matmul_block(0, 1, br * rt * kt + k, k * nc + bc * ct, 0, false, ct, rt, kt);
+                    }
+                } else {
+                    for (uint32_t k0 = 0; k0 < kt; k0 += KB) {
+                        matmul_block_k<ROW_MOP>(
+                            0, 1, br * rt * kt + k0, k0 * nc + bc * ct, 0, false, ct, rt, kt, KB, nc);
+                    }
                 }
                 tile_regs_commit();
                 cb_reserve_back(16, out_per_blk);

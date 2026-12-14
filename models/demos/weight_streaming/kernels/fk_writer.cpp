@@ -24,6 +24,7 @@
 //     fk_x_rows_top; core 0: FK_XW0).
 // Scratch words (16 B apart): 6 h tile flag, 7 x block flag (this RISC's).
 #include "api/dataflow/dataflow_api.h"
+#include "read_vc.hpp"
 #include "mclink.hpp"
 #include "rowts.hpp"
 
@@ -83,7 +84,11 @@ void kernel_main() {
     constexpr uint32_t NBK = 1;
 #ifdef FK_T4
     // (row 4 tilizes: core (c, 4) block c of every row; the owners gather nothing)
+#ifdef FK_FEED
+    const bool TIL = Y == NR - 1 && C < FK_XA;  // (blocks FK_XA .. are the feeder's)
+#else
     const bool TIL = Y == NR - 1;
+#endif
     constexpr uint32_t FSTEP = 1;
     auto blk = [&](uint32_t) { return C; };
     auto mine = [&](uint32_t) { return true; };
@@ -129,7 +134,16 @@ void kernel_main() {
             noc_async_read_set_trid(GTRID);
             while (g_i < 32 && NOC_MAX_TRANSACTION_ID_COUNT - noc_available_transactions(noc_index, GTRID) < XWJ) {
                 const uint32_t off = blk(g_b) * BK * 64;
+#if defined(FK_KO) && (FK_KO & 1)
+                noc_async_read(get_noc_addr(my_x[noc_index], my_y[noc_index], g_l1), g_l1, BK * 64);  // (scratch)
+#else
+#ifndef WS_RVC_W
+                ws_rvc::before(idx[g_i]);
+#else
+                ws_rvc::set(1);
+#endif
                 noc_async_read(xs.get_noc_addr(idx[g_i]) + off, g_l1, BK * 64);
+#endif
                 g_l1 += BK * 64;
                 ++g_i;
                 did = true;
@@ -220,8 +234,14 @@ void kernel_main() {
     McastGate mgate;
     const uint64_t all = get_noc_multicast_addr(cx[0], ry[0], cx[NCOL - 1], ry[NR - 1], 0);
     uint32_t m_h = 0;
+#ifdef FK_FEED
+    constexpr bool HHUB0 = false;  // (the feeder multicasts the h rows)
+    const uint32_t fxy = get_arg_val<uint32_t>(17), fx = fxy & 0xFF, fy = fxy >> 8;
+#else
+    constexpr bool HHUB0 = true;
+#endif
     auto qm = [&]() -> bool {
-        if (J != 0 || m_h >= total_rows || !mgate.ready(noc_index)) {
+        if (!HHUB0 || J != 0 || m_h >= total_rows || !mgate.ready(noc_index)) {
             return false;
         }
         const uint32_t s = m_h % NS;
@@ -238,7 +258,11 @@ void kernel_main() {
         *W(scr + 2 * 16) = m_h + 1;
         const uint32_t slot = hring + s * KTD * htile;
         noc_async_writes_flushed();  // (nothing else of this RISC's in flight during the linked chain)
+#if defined(FK_KO) && (FK_KO & 32)
+        noc_async_write_multicast_loopback_src(slot, all | slot, 64, GC, WS_MC_LINKED);  // (scratch)
+#else
         noc_async_write_multicast_loopback_src(slot, all | slot, KTD * htile, GC, WS_MC_LINKED);
+#endif
         noc_async_write_multicast_loopback_src(scr + 2 * 16, all | (hcolf + s * NCOL * 16), 4, GC, false);
         mgate.issued(noc_index);
         RTS(13, m_h);
@@ -247,7 +271,7 @@ void kernel_main() {
     };
     uint32_t z_sent = 0;
     auto qz = [&]() -> bool {
-        if (J != 0 || z_sent >= total_rows) {
+        if (!HHUB0 || J != 0 || z_sent >= total_rows) {
             return false;
         }
         invalidate_l1_cache();
@@ -282,6 +306,9 @@ void kernel_main() {
             x_last = a;
             while (x_pages / XRT > x_cons) {
                 noc_semaphore_inc(get_noc_addr(hx, hy, xcnt + (x_cons % NXR) * 16), 1);
+#ifdef FK_FEED
+                noc_semaphore_inc(get_noc_addr(fx, fy, xcnt + (x_cons % NXR) * 16), 1);  // (the feeder's slot)
+#endif
                 ++x_cons;
                 did = true;
             }
@@ -338,6 +365,11 @@ void kernel_main() {
             const uint32_t u = o_issued;
             const uint32_t q = entry(s, k)[3] * PKE + CH0 + u;  // (weights.slice_layout's chunk q: one DRAM bank)
             noc_async_read_set_trid(1 + u % RD);
+#ifndef WS_RVC_X
+            ws_rvc::before(q);
+#else
+            ws_rvc::set(1);
+#endif
             noc_async_read(ws.get_noc_addr((q / 8) * CHT * 8 + q % 8), slot_addr(s, u), CHT * wtile);
             noc_async_read_set_trid(0);
             ++o_issued;
@@ -390,11 +422,12 @@ void kernel_main() {
         dbg[34] = noc_nonposted_writes_acked[noc_index];
 #endif
         if (!any && g_n >= nexp_g && g_state == 0 && f_q >= total_rows && !f_out && (!OWN || x_cons >= total_rows) &&
-            (J != 0 || (m_h >= total_rows && z_sent >= total_rows)) && qo_done()) {
+            (!HHUB0 || J != 0 || (m_h >= total_rows && z_sent >= total_rows)) && qo_done()) {
             break;
         }
     }
     noc_async_write_barrier();
     noc_async_atomic_barrier();
     noc_async_read_barrier();
+    ws_rvc::restore();
 }

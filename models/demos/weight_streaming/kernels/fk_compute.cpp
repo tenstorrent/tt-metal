@@ -55,6 +55,12 @@ constexpr uint32_t XSTP = get_compile_time_arg_val(10);  // CB 8 pages
 constexpr uint32_t NTR = 5;  // x rows are dealt q % 5 to the group's columns (core (c, r): K block r)
 constexpr uint32_t WGU = OWN ? 2 * BK * XB : 0, WDN = ktd * dcols;
 constexpr bool DN = dcols > 0;  // (the x hub, core 24, runs no downs: it only tilizes)
+#ifndef FK_ROWMOP
+#define FK_ROWMOP 1
+#endif
+// the matmuls as matmul_block_k with the row MOP (Blackhole: one math MOP per K step, the DEST offset written once a
+// call): 1 x 2 gate/up 18.14 -> 17.36 cycles a tile product, 1 x 3 downs 17.5 -> 16.3-16.7 (ws_expert test_mm_bench_k)
+constexpr bool ROW_MOP = FK_ROWMOP != 0;
 static_assert(dcols % DB == 0);
 
 FORCE_INLINE uint32_t wall() { return *reinterpret_cast<volatile uint32_t*>(RISCV_DEBUG_REG_WALL_CLOCK_L); }
@@ -88,20 +94,41 @@ FORCE_INLINE void use_slot(uint32_t cb, uint32_t s, uint32_t tiles) {
 }
 
 uint32_t mst = 2;  // the matmul configured for: 0 gate/up, 1 down, 2 neither (needs a full init)
+// x block kb (BK tiles at CB 0's front) x the pair's gate / up tiles of that block -> DEST 0 / 1
+FORCE_INLINE void mm_gu(uint32_t kb) {
+    if constexpr (ROW_MOP) {
+        matmul_block_k<true>(xr_cb, w_cb, 0, kb * BK * 2, 0, false, 2, 1, BK, BK, 2);
+    } else {
+        for (uint32_t k = 0; k < BK; ++k) {
+            matmul_block(xr_cb, w_cb, k, (kb * BK + k) * 2, 0, false, 2, 1, BK);
+        }
+    }
+}
+// the h row (KTD tiles) x down columns [b DB, b DB + DB) -> DEST 0 .. DB - 1
+FORCE_INLINE void mm_down(uint32_t b) {
+    if constexpr (ROW_MOP) {
+        matmul_block_k<true>(hr_cb, wd_cb, 0, b * DB, 0, false, DB, 1, ktd, ktd, dcols);
+    } else {
+        for (uint32_t k = 0; k < ktd; ++k) {
+            matmul_block(hr_cb, wd_cb, k, k * dcols + b * DB, 0, false, DB, 1, ktd);
+        }
+    }
+}
+
 FORCE_INLINE void to_gu() {
     if (mst == 2) {
         reconfig_data_format(w_cb, xr_cb);
-        matmul_block_init(xr_cb, w_cb, false, 2, 1, BK);
+        matmul_block_init<ROW_MOP>(xr_cb, w_cb, false, 2, 1, BK);
     } else if (mst == 1) {
         reconfig_data_format(w_cb, xr_cb);
-        matmul_block_init(xr_cb, w_cb, false, 2, 1, BK);
+        matmul_block_init<ROW_MOP>(xr_cb, w_cb, false, 2, 1, BK);
     }
     mst = 0;
 }
 FORCE_INLINE void to_dn() {
     if (mst != 1) {
         reconfig_data_format(wd_cb, hr_cb);
-        matmul_block_init(hr_cb, wd_cb, false, DB, 1, ktd);
+        matmul_block_init<ROW_MOP>(hr_cb, wd_cb, false, DB, 1, ktd);
     }
     mst = 1;
 }
@@ -155,9 +182,7 @@ FORCE_INLINE void down_row(F&& idle) {
         ZW(
             8, for (uint32_t b = 0; b < dcols / DB; ++b) {
                 tile_regs_acquire();
-                for (uint32_t k = 0; k < ktd; ++k) {
-                    matmul_block(hr_cb, wd_cb, k, k * dcols + b * DB, 0, false, DB, 1, ktd);
-                }
+                mm_down(b);
                 tile_regs_commit();
                 tile_regs_wait();
                 pack_untilize_dest<DB, dcols>(y_cb, 1, b);
@@ -182,9 +207,7 @@ FORCE_INLINE void gu_row(uint32_t q) {
         if (kb == 0) {
             UNPACK(RTS(0, q));
         }
-        for (uint32_t k = 0; k < BK; ++k) {
-            matmul_block(xr_cb, w_cb, k, (kb * BK + k) * 2, 0, false, 2, 1, BK);
-        }
+        mm_gu(kb);
         cb_pop_front(xr_cb, BK);
     }
     tile_regs_commit();
@@ -225,7 +248,11 @@ void kernel_main() {
     uint16_t x_iss = 0;       // (UNPACK) CB 8 pages issued
 #ifdef FK_T4
     // (row 4 tilizes: core (c, 4) block c of every row; the owners none)
+#ifdef FK_FEED
+    const bool TIL = get_arg_val<uint32_t>(1) % 5 == 4 && get_arg_val<uint32_t>(1) / 5 < FK_XA;  // (the feeder's rest)
+#else
     const bool TIL = get_arg_val<uint32_t>(1) % 5 == 4;
+#endif
     auto own_before = [&](uint32_t n) { return TIL ? n : 0u; };
 #else
     const uint32_t M = get_arg_val<uint32_t>(1) / 5;  // (core (c, r) tilizes block r of the rows q % 5 == c)

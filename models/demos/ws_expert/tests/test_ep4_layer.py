@@ -550,7 +550,7 @@ def test_ep4_experts(mesh_device, routing):
     assert all(int(c.max()) < 0xFFFFFFFF for c in counts), "an owner over CAP"
     clk = aiclk_mhz(0)
     chips = list(range(N))
-    exp_bytes = 4.147e6  # (an expert's bfp4 slices)
+    exp_bytes = 4.147e6 * (1088 / 576 if cfg.w_dt == ttnn.bfloat8_b else 1)  # (an expert's slices: bfp4 4.147 MB)
     # weights only: the same lane with zero counts
     zc = ttnn.from_torch(
         torch.zeros(1, EPC, dtype=torch.int32),

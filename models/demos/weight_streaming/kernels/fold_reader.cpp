@@ -31,6 +31,7 @@
 //     the slots' flags), 5 + j: writer j's NoC x | y << 8 (GC of them), then the master's, then (the master only) the
 //     barrier's member count and every member's NoC x | y << 8.
 #include "api/dataflow/dataflow_api.h"
+#include "read_vc.hpp"
 
 FORCE_INLINE uint32_t wall() { return *reinterpret_cast<volatile uint32_t*>(RISCV_DEBUG_REG_WALL_CLOCK_L); }
 
@@ -109,40 +110,76 @@ void kernel_main() {
     }
     uint32_t t_read_wait = 0, t_space_wait = 0, t_flag_wait = 0;
     uint32_t issued = 0, landed = 0;  // tokens whose reads were issued / have landed
-    while (landed < n_tokens) {
-        while (issued < n_tokens && issued - landed < NBUF) {
-            const uint32_t i = issued % 32, h = i / 16, m = 2 * (issued / 32) + h, t = token_of(issued);
-            if (i % 16 == 0) {  // (the slot's rows all in: every writer's flag)
-                const uint32_t a = wall();
-                for (uint32_t j = 0; j < GC; ++j) {
-                    do {
-                        invalidate_l1_cache();
-                    } while (state_word(end_flags, h * GC + j) < m + 1);
-                }
-                t_flag_wait += wall() - a;
-            }
-            const uint32_t a = wall();
-            cb_reserve_back(rows_cb, (issued - landed + 1) * tok_pages);
-            t_space_wait += wall() - a;
-            const uint32_t buf = issued % NBUF, dst = rows_base + buf * tok_bytes;
-            noc_async_read_set_trid(1 + buf);
 #ifndef FOLD_ABL
 #define FOLD_ABL 0
 #endif
-            if constexpr (!(FOLD_ABL & 1)) {  // (scratch ablation WS_FABL: 1 no routed-row reads, timing only)
-                for (uint32_t j = 0; j < K; ++j) {
-                    noc_async_read_page(t * K + j, routed_rows, dst + j * TPR * tile_bytes);
+#ifndef FOLD_PW
+#define FOLD_PW 0  // (routed-row pages in flight, over the tokens' transaction ids; 0: unbounded - a token's K at once)
+#endif
+    auto inflight = [&]() {
+        uint32_t n = 0;
+        for (uint32_t b = 0; b < NBUF; ++b) {
+            n += NOC_MAX_TRANSACTION_ID_COUNT - noc_available_transactions(noc_index, 1 + b);
+        }
+        return n;
+    };
+    uint32_t ip = 0, dst = 0;  // (the token being issued: its next routed row, its buffer)
+    bool waiting = false;
+    uint32_t w0 = 0;
+    while (landed < n_tokens) {
+        while (issued < n_tokens && issued - landed < NBUF) {
+            const uint32_t i = issued % 32, h = i / 16, m = 2 * (issued / 32) + h, t = token_of(issued);
+            const uint32_t buf = issued % NBUF;
+            if (ip == 0) {
+                if (i % 16 == 0) {  // (the slot's rows all in: every writer's flag)
+                    const uint32_t a = wall();
+                    for (uint32_t j = 0; j < GC; ++j) {
+                        do {
+                            invalidate_l1_cache();
+                        } while (state_word(end_flags, h * GC + j) < m + 1);
+                    }
+                    t_flag_wait += wall() - a;
                 }
+                const uint32_t a = wall();
+                cb_reserve_back(rows_cb, (issued - landed + 1) * tok_pages);
+                t_space_wait += wall() - a;
+                dst = rows_base + buf * tok_bytes;
+            }
+            noc_async_read_set_trid(1 + buf);
+            if constexpr (!(FOLD_ABL & 1)) {  // (scratch ablation WS_FABL: 1 no routed-row reads, timing only)
+                while (ip < K && (FOLD_PW == 0 || inflight() < FOLD_PW)) {
+                    ws_rvc::before(t * K + ip);
+                    noc_async_read_page(t * K + ip, routed_rows, dst + ip * TPR * tile_bytes);
+                    ++ip;
+                }
+            } else {
+                ip = K;
+            }
+            if (ip < K) {
+                noc_async_read_set_trid(0);
+                break;
             }
             noc_async_read(self | (end_ring + (h * 16 + i % 16) * row_bytes), dst + K * TPR * tile_bytes, row_bytes);
             noc_async_read_page(t, gate_weights, w_scratch + buf * 64);
             noc_async_read_set_trid(0);
+            ip = 0;
             ++issued;
         }
+        if (landed == issued) {
+            continue;  // (the window holds only the current token's rows)
+        }
         const uint32_t buf = landed % NBUF;
-        const uint32_t a = wall();
-        noc_async_read_barrier_with_trid(1 + buf);
-        t_read_wait += wall() - a;
+        if (!ncrisc_noc_read_with_transaction_id_flushed(noc_index, 1 + buf)) {
+            if (!waiting) {
+                waiting = true;
+                w0 = wall();
+            }
+            continue;
+        }
+        if (waiting) {
+            t_read_wait += wall() - w0;
+            waiting = false;
+        }
         cb_reserve_back(w_cb, S);
         const uint32_t w_tiles = get_write_ptr(w_cb);
         volatile tt_l1_ptr uint32_t* w_fp32 = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(w_scratch + buf * 64);
@@ -162,6 +199,8 @@ void kernel_main() {
         ++landed;
     }
     noc_async_write_barrier();
+    noc_async_read_barrier();
+    ws_rvc::restore();
     stamps[3] = t_read_wait;
     stamps[4] = t_space_wait;
     stamps[7] = t_flag_wait;

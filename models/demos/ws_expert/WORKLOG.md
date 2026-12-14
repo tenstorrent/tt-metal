@@ -2279,3 +2279,102 @@ Scripts are jobs/cmds/comb_nbuf.sh, comb_sptb.sh, comb_pq.sh and comb_pull.sh. R
     The limit has moved to the adders' input: O reads (~2.9 GB a chip at 1M, ~270 GB/s) plus the relayed rows.
   - OSIDE 3 control (4 banks a side, sides swapped), 1M, no relay: experts 22.78 ms, against 18.14 (OSIDE 1) and 18.61 (interleaved). Combine 13.09, the same as OSIDE 1. The experts' gain from OSIDE 1 is NoC locality: each half writes its own DRAM column. Swapped, the rows cross the chip and cost +4.6 ms.
   - Pacing control, OSIDE 1, 1M, no relay: combine nbuf 8 / 2 / 4 = 13.07 / 13.05 / 13.04. Fewer O rows in flight an adder do nothing, so OSIDE 2's lower combine (12.44) is not explained by per-adder read pacing; still open. With the relay the combine is no longer link-bound, and OSIDE 1 stays the layout.
+- Every length, run 20261210-171649-ep4_lens (c02u08): the best config (DSH + WSS FK + OSIDE 1 + EP4_RELAY=8, rnoc 0), uniform routing. y PCC passes on every chip, two layers bit-identical. Device ms:
+
+| phase | 302K | 588K | 874K | 1M |
+|---|---|---|---|---|
+| head | 0.91 | 1.50 | 2.12 | 2.38 |
+| exch | 0.13 | 0.13 | 0.17 | 0.19 |
+| disp+shared | 3.11 | 5.97 | 8.77 | 9.92 |
+| lists | 0.56 | 1.07 | 1.63 | 1.85 |
+| experts | 7.35 | 11.05 | 16.04 | 18.12 |
+| combine | 3.36 | 6.44 | 9.49 | 10.86 |
+| home | 1.05 | 2.02 | 3.12 | 3.51 |
+| **sum** | **16.47** | **28.19** | **41.33** | **46.82** |
+
+  - Against the 12-09 sweep (20.9 / 38.3 / 55.7 / 63.7): -21 / -26 / -26 / -27%.
+  - Against WS fk4 (21.0 / 25.7 / 31.3 / 34.8): EP-4 ahead at 302K, behind from 588K; the crossover moves from ~370K to ~490K (linear between 302K and 588K).
+  - AICLK dropped to 1300 MHz at 874K / 1M (1331 at 302K).
+- Short lengths, run 20261210-181749-lens8 (c02u08, AICLK 1350 throughout): EP-4 best config at 23K / 39K / 77K / 112K, WS fk4 at the same (WS 302K..1M not re-run: 12-10 morning, run 20261210-085446; the run was stopped before w302K). All pass (EP-4 y PCC every chip; WS chips 0, 31 at 23K). Device ms:
+
+| tokens | EP-4 | EP-4 experts | EP-4 disp+shared / combine | WS (head + stream + fold) | WS stream |
+|---|---|---|---|---|---|
+| 23K | 8.10 | 6.70 | 0.48 / 0.39 | 16.43 | 15.58 |
+| 39K | 8.79 | 6.86 | 0.63 / 0.58 | 16.67 | 15.64 |
+| 77K | 9.88 | 6.92 | 0.99 / 0.98 | 17.30 | 15.84 |
+| 112K | 10.87 | 7.02 | 1.29 / 1.35 | 17.87 | 16.01 |
+| 302K | 16.47 | 7.35 | 3.11 / 3.36 | 21.0 | 16.87 |
+| 588K | 28.19 | 11.05 | 5.97 / 6.44 | 25.7 | 18.28 |
+| 874K | 41.33 | 16.04 | 8.77 / 9.49 | 31.3 | 20.61 |
+| 1M | 46.82 | 18.12 | 9.92 / 10.86 | 34.8 | 22.61 |
+
+  - Up to 302K both are bound by weight delivery: EP-4's experts by its column's quarter of the weights over Y (~6.7 ms against 5.8 at link SOL), WS's stream by all of them (~15.6 ms against 12.85).
+  - At these lengths an EP-32 split reads 1/32 of the weights from DRAM (0.16 ms); the split model puts it at 2.7 / 4.4 / 8.6 / 12.4 ms at speed of light, so EP-32 is the one to compare against below ~80K.
+
+## 2026-12-11 — MoE block (EP-32, main a413dda) at H3840 I640 E640 k12, 8x4 Galaxy
+
+Job 271152 (b09u02), tree tt-metal-moe3840 (block_cases H3840E640K12Config + cases). I=640 plans and runs
+with no plan change; accuracy 23K: PCC 0.9974 over 23296 real rows (floor 0.98).
+
+Traced, slowest chip, us per call (calls per layer in brackets); layer = sum x calls + other:
+
+| tokens | calls | head | dispatch | experts+combine | tail | layer ms | layer w/o head | EP-4 |
+|---|---|---|---|---|---|---|---|---|
+| 5120 | 1 | 263 | 175 | 761 | 49 | 1.32 | 1.05 | - |
+| 10240 | 1 | 515 | 296 | 1415 | 83 | 2.38 | 1.86 | - |
+| 23296 (23552 pad) | 1 | 4672 | 633 | 2988 | 203 | 8.56 | 3.89 | 8.10 |
+| 38912 | 2 | 3865 | 536 | 2508 | 177 | 14.36 | 6.63 | 8.79 |
+| 76800 | 3 | 5078 | 695 | 3532 | 218 | 28.85 | 13.6 | 9.88 |
+| 111616 | - | fit failure: 4 calls of 3488 rows a mesh row (not a multiple of 128); combine landing pool -43 < 31 slots at 46 cores | | | | | | |
+
+- experts+combine is linear at ~0.13 ms per 1K tokens; with the head at its 10K rate the block beats EP-4 to ~50K.
+- head jumps 10x above a 10240 chunk (515 us -> 4672 us; predicted 156 us at 23K, engine 11x4 MT 1).
+  The routing planner fits at most 1280 rows a mesh row (chunk 10240) in L1; the slow path above that is the miss.
+- 112K requeued as 114688 pad (0, 111616) = 4 calls of 3584 rows a mesh row (job 272082).
+- 112K (job 272082, c02u08): 114688 pad (0, 111616) plans as 7 calls of 16384 (bigger calls: head arena 1378 KB > 1344 KB).
+  Per call: head 974, dispatch 447, experts+combine 2175, tail 129 us; other 461 us a layer. Layer 26.5 ms
+  (19.7 without the head) vs EP-4 10.87. Head per 1K tokens a call: 10K 50 us, 16K 59 us, 19.5K 199 us, 23K 200 us,
+  25.6K 198 us: the head cliff sits between 16K and 19.5K a call, so 39K / 77K would gain from 16K calls.
+- With router + shared replicated (tens of MB a chip) the head is a single-chip matmul + top-k (~0.15 ms at 23K).
+- Stephen Osborne's ExpertBackend branch (d491aaba, base main 12-07; node-local tree on b08u08, hold 272171): same
+  h3840 cases, all pass (acc 23K pass). Within noise of main a413dda at every length: experts+combine 765 / 1412 / 3008 /
+  2521 / 3533 / 2182 us a call (main 761 / 1415 / 2988 / 2508 / 3532 / 2175); head and dispatch identical.
+- PR 68654 (Stephen Osborne, per-core MoE ops, MAGI-2) own tests on b08u08 (node-local build of 4935e6dc): all pass,
+  fused == unfused bit-exact. MAGI-2 routed layer 4x8: rows 7264 bf16 5.55 / bf8 5.21 ms; rows 14528 bf16 10.54 /
+  bf8 9.25 ms. Raw-SOL floor (AG x + experts + RS, 2 links a direction): 14528 bf8 4.2 serial / 3.1 overlapped ->
+  2.2-3x off; weight dtype moves it ~12%, so links / row traffic, not weights. Op alone, 1 chip, 96 experts d 256
+  I 1280 bf16: uniform 33K rows per-core LoFi 0.75 ms (DRAM floor 0.44) vs unified_routed_expert_moe 3.81 ms (5x);
+  zipf 1.2 (hot 3796 rows) 1.01 vs 3.67.
+- MAGI-2 layer op by op (real-time profiler, traced, slowest chip, rows 14528; run/272171/magiprof-1), bf8 / bf16 us:
+  pack_rows 262 / 262, router+AG(x 1/3) 975 / 977, other 435 / 436, router 167 / 168, AG(routing) 258 / 268,
+  routing_index+AG(x 2/3) 1160 / 1158, experts 3297 / 4534, combine+RS 2674 / 2874; sum = wall 9.25 / 10.55 ms.
+  experts ~0.57 GB (bf8) in 3.3 ms = ~175 GB/s (34% of DRAM SOL, 3x its floor; 512 B row reads / writes);
+  combine+RS 156 MB in 2.67 ms = 58 GB/s on 2 links a direction (SOL 100); AG of x 2/3 104 MB in 1.16 ms = 90 GB/s.
+  (The unfused path does host reads: not traceable, not measured.)
+
+### 2026-12-11 MAGI experts op: GLU knockouts (b08u08, rows 14528 bf8, traced)
+- noglu (SwiGLU-OAI SFPU removed): experts 3295 -> 2525 us; layer 9.25 -> 8.44 ms.
+- now+nox+noout+noglu: experts 1083 us (vs 3157 with GLU kept); layer 7.00 ms.
+- Read: the pack-thread GLU is the critical path (~770 us) and hides data movement; with GLU gone, x/w reads and O writes cost ~1.4 ms over pure compute (1.08 ms, 1.27x the 0.85 ms LoFi floor). Both need fixing: cheaper/moved GLU, then more NoC parallelism on reads and writes.
+
+### 2026-12-11: EP-4 at the target lengths (b08u08, 130 W, AICLK 1350; best config, bfp4 LoFi, uniform; QB baa59a7)
+
+Run qb_ep4s (112K / 150K / 200K; 302K from qb_remeas). y PCC passes, two layers bit-identical. Device ms:
+
+| phase | 112K | 150K | 200K | 302K |
+|---|---|---|---|---|
+| head | 0.49 | 0.56 | 0.69 | 0.91 |
+| exchange | 0.11 | 0.09 | 0.10 | 0.11 |
+| disp+shared (dispatch alone) | 1.30 (1.03) | 1.74 (1.45) | 2.23 (1.87) | 3.15 (2.71) |
+| lists | 0.23 | 0.30 | 0.40 | 0.56 |
+| experts | 7.06 | 7.20 | 7.12 | 7.32 |
+| combine | 1.34 | 1.78 | 2.32 | 3.38 |
+| home | 0.40 | 0.61 | 0.72 | 1.06 |
+| **sum** | **10.93** | **12.29** | **13.58** | **16.48** |
+
+The experts are flat (~7.1 ms, weight delivery over Y) across 112K-302K; everything else scales with tokens and runs on
+the X links / DRAM while the Y links idle. Combine overlapped with the experts hides 1.3-3.4 ms (12-21%). A token's
+pre-sum on a chip waits for its ~3 local experts; with the static stream order its completion step is known from the
+lists, and a queue estimate (completions ~f^3 over the phase, the combine's standalone rate) leaves a tail of ~0.2 ms
+at 302K and ~0 at 112K. DRAM during the overlap at 302K: x reads + O writes + O reads ~2.6 GB in ~7.3 ms ~360 GB/s,
+near the ~390 GB/s read ceiling (qb_drb2); 200K and below have room.

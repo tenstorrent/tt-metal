@@ -39,8 +39,11 @@ from models.demos.weight_streaming.common import (
 
 EPC = 2  # expert tiles a core (the pair the network sorts in DEST)
 BK = 12  # K tiles an x piece
-NX = 20  # x ring pieces
-NR = 6  # hub relay slots (pieces)
+_E = __import__("os").environ
+NX = int(_E.get("WS_HEAD_NX", "20"))  # x ring pieces (scratch override)
+NR = int(_E.get("WS_HEAD_NR", "6"))  # hub relay slots (pieces) (scratch override)
+NT2 = int(_E.get("WS_HEAD_CB2", "3"))  # tilized pieces a core (CB 2) (scratch override)
+NT3 = int(_E.get("WS_HEAD_CB3", "2"))  # row-major pieces a core (CB 3) (scratch override)
 NG = 2  # gather ring slots (an owned row tile's GS run tiles each)
 LAG = 2  # row tiles between a row tile's router and its owner's merge
 
@@ -147,7 +150,7 @@ def build_head(mesh, lc, x_rm, wrT, ids_t, outs, east=None):
     wl1 = tl(EPC * KT, ttnn.bfloat16)  # W_r^T slice (CB 0); after the barrier the exchange's buffers
     ring = tl(NX * BK, ttnn.bfloat16)  # x ring (CB 1)
     relay = tl(NR * BK, ttnn.bfloat16)  # the hub's relay ring
-    xst = tl(2 * BK, ttnn.bfloat16)  # x's row-major pieces (CB 3; DRAM reads: 64 B aligned)
+    xst = tl(NT3 * BK, ttnn.bfloat16)  # x's row-major pieces (CB 3; DRAM reads: 64 B aligned)
     gring = tl(NG * GS, ttnn.float32)  # gather ring (CB 5)
     idl1 = tl(EPC, ttnn.uint16)  # id tiles (CB 6)
     bufs = dict(
@@ -206,7 +209,9 @@ def build_head(mesh, lc, x_rm, wrT, ids_t, outs, east=None):
             )
             me += 1
     ccfg = ttnn.ComputeConfigDescriptor(
-        math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True, math_approx_mode=False
+        math_fidelity=getattr(ttnn.MathFidelity, __import__("os").environ.get("WS_HEAD_FID", "HiFi4")),  # (scratch)
+        fp32_dest_acc_en=True,
+        math_approx_mode=False,
     )
     utd = ttnn._ttnn.program_descriptor.VectorUnpackToDestMode([ttnn.UnpackToDestMode.Default] * 64)
     utd[5] = utd[10] = ttnn.UnpackToDestMode.UnpackToDestFp32
@@ -238,13 +243,15 @@ def build_head(mesh, lc, x_rm, wrT, ids_t, outs, east=None):
             + ta(wrT)
             + ta(ids_t),
             runtime_args=rd_rt,
+            defines=[("HEAD_KO_W", "1")] if __import__("os").environ.get("WS_HEAD_KO_W") else [],  # (scratch)
             config=dm(0),
         ),
         ttnn.KernelDescriptor(
             kernel_source=kernel("head_compute.cpp"),
             core_ranges=cset,
             compile_time_args=[KT, BK, EPC, GS, K, LAG, NET],
-            defines=[],
+            defines=[(d, "1") for d in _E.get("WS_HEAD_KO", "").split(",") if d]
+            + ([("HEAD_TA", _E["WS_HEAD_TA"])] if _E.get("WS_HEAD_TA") else []),  # (scratch)
             runtime_args=cp_rt,
             config=ccfg,
         ),
@@ -257,7 +264,9 @@ def build_head(mesh, lc, x_rm, wrT, ids_t, outs, east=None):
             + [gring.buffer_address(), idm, RTX, NR, relay.buffer_address()]
             + [bufs[k].buffer_address() for k in ("rflags", "rgrant")]
             + ta(logd),
-            defines=route_defs(m),
+            defines=route_defs(m)
+            + [(d, "1") for d in _E.get("WS_HEAD_KO", "").split(",") if d]
+            + ([("HEAD_TAP", _E["WS_HEAD_TAP"])] if _E.get("WS_HEAD_TAP") else []),  # (scratch)
             runtime_args=rt_rt,
             config=dm(1),
         ),
@@ -265,7 +274,7 @@ def build_head(mesh, lc, x_rm, wrT, ids_t, outs, east=None):
     cbs = [
         ttnn.cb_descriptor_from_sharded_tensor(0, wl1),
         ttnn.cb_descriptor_from_sharded_tensor(1, ring),
-        cb(2, ttnn.bfloat16, 3 * BK, cset),
+        cb(2, ttnn.bfloat16, NT2 * BK, cset),
         ttnn.cb_descriptor_from_sharded_tensor(3, xst),
         cb(4, ttnn.float32, 2, cset),
         ttnn.cb_descriptor_from_sharded_tensor(5, gring),
@@ -299,6 +308,11 @@ def head_span_us(st, ci, clk):
     rel = lambda v: ((v - s0 + (1 << 31)) & 0xFFFFFFFF) - (1 << 31)
     out = {k: int(rel(s[:, i]).max()) / clk for k, i in (("weights", 5), ("loop", 2), ("exchange", 3), ("lists", 4))}
     out["end"] = int(rel(s[:, 63]).max()) / clk
+    own = ((s[:, 5] - s[:, 0]) & 0xFFFFFFFF).double() / clk  # (weights in, from the core's own start)
+    out["w_own_max"], out["w_own_mean"] = float(own.max()), float(own.mean())
+    out["start_spread"] = int(rel(s[:, 0]).max()) / clk
+    sp = (rel(s[:, 2]) - rel(s[:, 0])).double() / clk  # (the core's loop, from its own start)
+    out["loop_own_max"], out["loop_own_mean"] = float(sp.max()), float(sp.mean())
     for k, i in (
         ("x_wait", 10),
         ("gather_wait", 11),
@@ -312,6 +326,9 @@ def head_span_us(st, ci, clk):
         ("x_credit", 21),
         ("run_credit", 22),
         ("ncrisc_qa", 23),
+        ("tz_wait_rows", 16),
+        ("tz_wait_room", 17),
+        ("tz_init", 18),
     ):
         v = s[:, i].double() / clk
         out[f"{k}_max"], out[f"{k}_mean"] = float(v.max()), float(v.mean())

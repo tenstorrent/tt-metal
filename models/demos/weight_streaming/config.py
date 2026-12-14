@@ -190,14 +190,29 @@ class StreamConfig:
     # full K: row 4 tilizes (core (c, 4) gathers / tilizes block c of every row; the owners none), so the funnel into
     # the x hub runs east along row 4 only; fk_t4_reads their gather reads in flight
     fk_t4: bool = False
-    fk_t4_reads: int = 8
+    fk_t4_reads: object = 8  # (an int, or one a rectangle in `origins` order)
+    # full K with a feeder (kernels/fk_feed.cpp): a core of the mux column on the group's top row gathers / tilizes x
+    # blocks fk_feed_xa .. of every row and multicasts them and the h rows on NOC0 (the x hub keeps blocks 0 ..
+    # fk_feed_xa - 1 on NOC1); fk_feed_xst its tilized rows ahead, fk_feed_reads its gather reads in flight
+    fk_feed: bool = False
+    fk_feed_xa: int = 3
+    fk_feed_xst: int = 4
+    fk_feed_reads: int = 12  # (one chip: 6 starved the tilize - 20.0 ms; 12-28 17.40 vs row 4 alone 17.95)
     origins: tuple = ((1, 0), (1, 5), (7, 0), (7, 5))
     mux_cols: tuple = (0, 0, 6, 6)
     mux_rows: tuple = ((1, 3), (6, 8), (1, 3), (6, 8))
+    # the muxes vs the DRAM NOC1 endpoint rows (stream.fit_mux_rows): "move" a used mux on such a row to the nearest
+    # free row of its rectangle's band, "warn" (log only), "off"
+    mux_rows_fit: str = "warn"
 
 
-def torus_stream(shape, **kw):
-    """The Galaxy (an R x C torus, both >= 3): two edge-disjoint Hamiltonian cycles x 2 links = 4 lanes."""
+def torus_stream(shape, oneway=False, **kw):
+    """The Galaxy (an R x C torus, both >= 3): two edge-disjoint Hamiltonian cycles x 2 links = 4 lanes. oneway (bfp8
+    weights, bfp8_stream): the first cycle only, each (cycle, link) one lane a direction - still 4 lanes, but each
+    enters a chip on one link direction, so half the two-way lanes' link bandwidth into a chip."""
+    if oneway:
+        kw.setdefault("slots", "d0,d0,any,any")
+        return StreamConfig(cycles=torus_cycles(*shape)[:1], oneway=True, **kw)
     return StreamConfig(cycles=torus_cycles(*shape), **kw)
 
 
@@ -213,10 +228,13 @@ def ring_stream(n, oneway=True, **kw):
     # QB 640 experts M 586: 23.9-24.1 ms vs the K split's 27.0 (2026-12-10); one chip keeps the 25-core tilize (DRAM-bound
     # there: 21.5 vs 23.7 with row 4's)
     kw.setdefault("fk_t4", True)
+    kw.setdefault("fk_t4_reads", 6)  # (400G: 6 in flight 22.1-22.3 ms, 8 22.2-22.5, 4 23.8; more congests)
     kw.setdefault("fk_x_ring", 3)
     kw.setdefault("fk_xst", 8)
     kw.setdefault("fk_tl", 8)
     kw.setdefault("nbuf", 3)
+    # (the data muxes on a DRAM NOC1 endpoint row: 22.2 -> 32-37 ms at 400G; stream.fit_mux_rows)
+    kw.setdefault("mux_rows_fit", "move")
     return StreamConfig(cycles=[[(0, c) for c in range(n)]], oneway=oneway, **kw)
 
 
@@ -236,7 +254,8 @@ def chip_stream(**kw):
 def bfp8_stream(sc: StreamConfig):
     """sc for bfp8 weights (1088 B a tile, 1.89 x bfp4's): 10-tile packets (20 would pass the router's payload; 10 is
     the largest that fits and divides every core's slice) and 2 weight slots (4 x 320 bfp8 tiles do not fit a core's
-    L1; 2 take 680 KB, about bfp4's 4). One-way lanes only: with 2 slots a bidirectional lane's schedule deadlocks
-    (its smallest working spec is "d0,d1,any", 3 slots, about 180 KB more than a core has)."""
-    assert sc.oneway, "bfp8 weights: one-way lanes only (2 slots)"
-    return replace(sc, CHT=10, slots="d0,any", keep=0, sched_c=2 * sc.sched_c)
+    L1; 2 take 680 KB, about bfp4's 4). With 2 slots a bidirectional lane's schedule deadlocks: two-way lanes take
+    "d0,d1,any", 3 slots, which fit only with a smaller x ring and tilized-x CB (full K: fk_x_ring 2, fk_xst 4)."""
+    if sc.oneway:
+        return replace(sc, CHT=10, slots="d0,any", keep=0, sched_c=2 * sc.sched_c)
+    return replace(sc, CHT=10, slots="d0,d1,any", keep=1, sched_c=2 * sc.sched_c, fk_x_ring=2, fk_xst=4)
