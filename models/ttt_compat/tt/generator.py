@@ -756,7 +756,10 @@ class Generator(ModelCapabilitiesMixin, WarmupForwardMixin):
     def _post_prefill_tail(self, model_id, logits, sampling_enabled):
         """The part of the post-prefill body that runs on already-computed logits."""
         if sampling_enabled:
-            return self.model[model_id].sampling.sample(logits, enable_trace=False)
+            result = self.model[model_id].sampling.sample(logits, enable_trace=False)
+            from prefill_probe import check
+            check(self.model[model_id].sampling.tt_sampling.full_vocab, logits, result[0])
+            return result
         return ttnn.untilize(logits, use_multicore=True)
 
     def _append_prefill_result(self, prefill_results, idx, model_id, last_token_idx, tail_out, sampling_enabled):
