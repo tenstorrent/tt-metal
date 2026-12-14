@@ -234,6 +234,27 @@ def c_controls(L, args, kw):
                 c_ckc(mesh, ckc, math_fidelity=hifi4),
             )
         run("legacy_fp32_hifi4", c_pc(pc, **legacy), c_ckc(mesh, ckc, math_fidelity=hifi4, fp32_dest_acc_en=True))
+
+    # Job 151: the fp32 legacy program does not fit L1 at the model's chunks (1712128 B of 1572864 B). The same
+    # three at half the k chunk, and at half of both chunks if fp32 still does not fit, so fp32 has matched twins.
+    def trio(tag, **chunks):
+        fits = True
+        for fid_tag, fid in (("", {}), ("_hifi4", {"math_fidelity": hifi4})):
+            if fid and ckc.math_fidelity == hifi4:
+                continue
+            bf16 = c_ckc(mesh, ckc, **fid) if fid else ckc
+            run(f"stream_bf16_{tag}{fid_tag}", c_pc(pc, **chunks), bf16)
+            if has and facts["stop_rule_fits"]:
+                run(f"legacy_bf16_{tag}{fid_tag}", c_pc(pc, force_legacy_compute=True, **legacy, **chunks), bf16)
+            fits &= run(
+                f"legacy_fp32_{tag}{fid_tag}",
+                c_pc(pc, **legacy, **chunks),
+                c_ckc(mesh, ckc, fp32_dest_acc_en=True, **fid),
+            )
+        return fits
+
+    if not trio("khalf", k_chunk_size=pc.k_chunk_size // 2):
+        trio("qkhalf", q_chunk_size=pc.q_chunk_size // 2, k_chunk_size=pc.k_chunk_size // 2)
     facts["end"] = c_box()
     facts["ok"] = True
     c_write(facts)
