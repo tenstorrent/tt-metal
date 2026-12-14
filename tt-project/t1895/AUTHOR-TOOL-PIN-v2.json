@@ -1,0 +1,40 @@
+{
+ "task": "FastH3 1895: Flash arm A first + last, the corrected author tool pin (successor of AUTHOR-TOOL-PIN.json, which stays as it is)",
+ "pinned": "2026-12-14 12:38 PST, while no author render R of the cohort exists (the furthest, ex4 seed 45, is inside its second of six forwards) and no D-R or A-R figure has been computed by any version of the tool",
+ "why": "ltx-rt-mac's preflight of 12-14 11:40 PST (note ea34e6db1dfd6bb1) found three faults in the tool pinned at 10:57 PST; A first + last stays unaccepted under the frozen protocol",
+ "predecessor": {
+  "file": "AUTHOR-TOOL-PIN.json",
+  "file_sha256": "e7a9ffebd7e98c3da544b936c80507a62b28fabf17723f21ae153cb1a17fb8ac",
+  "acc1895author.py": "f4ee56fa58650b9444737278fe131ec191c2384a4905564ef1deadcf60ab9c60",
+  "commit": "d0770132a655",
+  "status": "kept beside this file, not overwritten; never run on a cohort byte"
+ },
+ "tools": {
+  "tt-project/t1895/acc1895author.py": "bd95271404477394c30982e3c2c4214f96e708b070a0c1dbdb67cda4a48d42f8",
+  "tt-project/t1895/acc1895v2.py": "7388edfc5ce68aae8021fd94de2f54aa15854255bce512ff9ac71580c6e68be8"
+ },
+ "commit": "27e6643d86ed",
+ "rule": {
+  "file": "RULE-v2.json",
+  "sha256": "924524bfee8ab1291048beb63015ce4e27da0a9839bed9ed701e4fcc21ee6cd6"
+ },
+ "protocol_sha256": "0a99173556d1aaadb5c52e922055ef440481952ba053b8b3d8d30d2cda7492a5",
+ "selftest": "acc1895author.py selftest on the project host, 12:36 PST: ok (exact margins, receipts, margins checked before A). Synthetic arrays, and a synthetic cohort of two cases of three frames through calib x3, eps, freeze and case; no cohort byte read. PyAV 17.1.0 (libavcodec 62.28.101, libswscale 9.5.101), numpy 2.2.6",
+ "fixes": {
+  "1 exact": "eps reads the stored word exact. Three runs that are all exact with identical summaries (mean, minimum, its frame, count of exact frames) give the margin 0.0. Exact in one run and finite in another, exact runs with unlike summaries, or a run with no number give the word pending and that gate is PENDING. Extended PSNR, the per-frame mean and minimum and the exact counts are stored as before; nothing is clipped to 99 dB and no statistic changed.",
+  "2 receipts": "calib takes the cohort's frozen pair record of the case (acc1895v2.py pair, rows-v2/<case>.json): its D files must be the bytes that record names as dense, never the bytes it names as arm, and must decode to the rgb24 hash it holds. Every calibration file carries a receipt: mode, case, tool and acc1895v2.py hashes, decoder string, dependencies (python, numpy, PyAV, libav libraries, machine), frame count, size, the cohort record, and per representation the source hash and decoded rgb24 hash of D and of R. eps wants three files of mode calib from three runs whose receipts are equal and match their own rows. freeze and case read the same receipts: case wants D and R files with the receipt's source hashes, the arm files the cohort record names, the same decoder and dependencies, and the same decoded bytes.",
+  "3 margins": "case checks every control of the addendum before it opens A: a margin is a finite number >= 0 (no boolean, Infinity, NaN, negative or string but pending), it must equal the margin the three stored summaries give, and every stored statistic must be valid (finite and in range, or exact for PSNR, or no number). A gate whose D-R value in the case run is not a value of its calibration is PENDING. Undefined PCC stays PENDING."
+ },
+ "tests": "one per fix in selftest_fixes: margin_of on exact, mixed, no-number, finite and invalid cells; calib and eps refusals (arm bytes under a dense name, another mode, decoder, dependency, source or decoded bytes, a receipt that does not match its rows, one run given three times); case refusals with an A path that does not exist, so a refusal proves A was not opened (margin Infinity, NaN, -0.1, true, false, a string, null, a changed finite margin, an invalid statistic, a missing control, another decoder, changed D bytes)",
+ "control_freeze": "the addendum RULE-v2-author.json is written by mode freeze only from the three-repeat D/R control of all six cohort cases (ex4-s45, ex4-s46, ex2-s45, ex2-s46, ex5-s45, ex5-s46), each on identical bytes; the first finished R alone cannot close it. Early controls are kept: calib, eps, freeze and case never write over a file.",
+ "margins": "per case (its own D/R control), per statistic (mean, minimum) and per representation (lossless, delivered); none is taken from another case, none is averaged",
+ "representations": {
+  "lossless": "D and A: the yuv420p frames the device job kept (.yuv). R: the 8-bit RGB PNG frames the authors' decode writes (frames/NNNN.png, 243 files). R is RGB 4:4:4, ours are yuv420p: one chroma subsampling on our side, D and A alike. Same decoder call for all (PyAV rgb24).",
+  "delivered": "D and A: the delivered mp4 of the device job (our export, libx264 ultrafast crf 20). R: authors-export.mp4 as the authors' own export step writes it. Lossy on each side and not the same encode: labelled so in every row."
+ },
+ "labels_kept": "lossless: R's RGB PNG frames against our yuv420p frames, a representation difference on our side; delivered: lossy on each side with unequal encoders, includes full-pipeline error. Labelled in every row; no normalization.",
+ "frames": "all 243, aligned by index; no window, no time warp, no registration, no histogram or exposure change",
+ "gates": "RULE-v2.json's author gate, unchanged: per representation and per q in rgb_psnr_db, luma_psnr_db, luma_pcc: mean_f q(A,R) >= mean_f q(D,R) - eps AND min_f q(A,R) >= min_f q(D,R) - eps; 12 gates a case; a frame with no number = PENDING; A-D rows carry no pass line",
+ "unchanged": "cohort, cases, seeds, statistics, gates, thresholds, windows; no averaging; RULE-v2.json and MANIFEST.json as frozen",
+ "still_owed_before_any_A_R_figure": "per case, once its R exists: mode calib three times on the identical D and R bytes with the case's rows-v2 pair record, in the environment that made rows-v2; mode eps; when all six eps files exist, mode freeze; only then mode case"
+}
