@@ -169,6 +169,20 @@ def test_without_bars_the_verdict_is_pcc_only_and_blind_to_the_scale(mla_slot):
     assert set(verdict) == {"rank", "ok", "min_pcc", "per_cache", "slots_checked", "threshold"}
 
 
+def test_kv_consumer_slot_must_match_its_source(mla_slot):
+    verify, bars = mla_slot
+    prefill_producer.ADAPTER.model_config.kv_source_layers = lambda: [0, 1, 0]
+    bars(range(LAYERS))
+    verify.device[2] = verify.device[0]
+    assert verify()[0]
+
+    # Still a valid KV record, but from the wrong owner. Score the consumer's own slot.
+    verify.device[2] = verify.device[1]
+    ok, verdict = verify()
+    assert not ok
+    assert any(failure.startswith("layer 2 nope PCC") for failure in verdict["kv_error_bars"]["failures"])
+
+
 def test_bars_fail_the_scaled_layer_and_name_it(mla_slot):
     verify, bars = mla_slot
     path = bars(range(LAYERS))

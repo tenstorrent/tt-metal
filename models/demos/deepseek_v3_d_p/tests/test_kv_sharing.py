@@ -2,7 +2,7 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
-"""Host-only tests of the KV-sharing helpers (tt/mla/kv_sharing.py): which layers own KV and which layer shares it, for
+"""Host-only tests of the KV-sharing helpers (utils/kv_sharing.py): which layers own KV and which layer shares it, for
 a hand-made schedule and for models without one; and the model's refusal of a packed forward under KV sharing. Mistral
 Large 4's schedule itself (layers 39, 43, ..., 71 attend to layer 35) is test_mistral_large_4_config.py's; that the
 model's one layout keeps the source with its consumers is test_mistral_large_4_layout.py's.
@@ -12,8 +12,8 @@ import types
 
 from models.demos.deepseek_v3_d_p.reference.glm_5_3_config import glm_5_3_hf_config
 from models.demos.deepseek_v3_d_p.reference.mistral_large_4_config import mistral_large_4_hf_config
-from models.demos.deepseek_v3_d_p.tt.mla import kv_sharing
 from models.demos.deepseek_v3_d_p.tt.tt_prefill_transformer import TtPrefillTransformer
+from models.demos.deepseek_v3_d_p.utils import kv_sharing
 
 ML4 = mistral_large_4_hf_config()
 
@@ -29,7 +29,7 @@ def test_owners_and_sources_follow_the_schedule():
 def test_models_without_a_schedule_share_nothing():
     for config in (glm_5_3_hf_config(), types.SimpleNamespace()):
         assert kv_sharing.kv_shared_source(config) is None
-        for layer in (0, 27, 36, 63):
+        for layer in range(72):
             assert kv_sharing.owns_kv(config, layer) and kv_sharing.kv_source(config, layer) == layer
 
 

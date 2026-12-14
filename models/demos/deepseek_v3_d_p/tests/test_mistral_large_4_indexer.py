@@ -35,7 +35,7 @@ from ttnn.device import is_blackhole
 
 import ttnn
 from models.demos.deepseek_v3_d_p.reference.mistral_large_4 import attention as oracle
-from models.demos.deepseek_v3_d_p.reference.mistral_large_4_config import MistralLarge4Config, runs_indexer, shares_kv
+from models.demos.deepseek_v3_d_p.reference.mistral_large_4_config import MistralLarge4Config, runs_indexer
 from models.demos.deepseek_v3_d_p.tests.fabric_profiles import torus_x_device_params
 from models.demos.deepseek_v3_d_p.tests.long_context_accuracy.kimi_k3_1.blocks import (
     device_selection,
@@ -57,6 +57,7 @@ from models.demos.deepseek_v3_d_p.tt.mla.rope import RotarySetup
 from models.demos.deepseek_v3_d_p.tt.tt_ccl import per_axis_topology
 from models.demos.deepseek_v3_d_p.utils.fast_cache_checker import init_checker
 from models.demos.deepseek_v3_d_p.utils.kv_cache_utils import MlaKvCacheFormat, init_kvpe_cache, init_mla_kv_cache
+from models.demos.deepseek_v3_d_p.utils.kv_sharing import owns_kv
 
 # case -> (ssmax_lerope_config_weights' case, which sets the hidden width and attention heads; index_topk). "ml4" is
 # the model's top-k and 4x4-stage chunk; "reduced" keeps the model's 32 x 128 indexer heads.
@@ -325,7 +326,7 @@ def _run(mesh_device, device_params, monkeypatch, case, layers, weight_cache_pat
     each layer's TTNN cache is built there first (ttMLA.build_ttnn_cache) and the layers load from it alone."""
     config, chunk = _config(case)
     assert runs_indexer(config, layers[0]), f"layer {layers[0]} reuses a top-k: start the window at a full layer"
-    assert all(not shares_kv(config, layer) for layer in layers), "KV sharing is not part of this test"
+    assert all(owns_kv(config, layer) for layer in layers), "KV sharing is not part of this test"
     seq_len = _CHUNKS * chunk
     weights = {layer: _layer_weights(config, layer, seed=100 + layer) for layer in layers}
     hidden = {layer: _hidden(seq_len, config.hidden_size, seed=200 + layer) for layer in layers}

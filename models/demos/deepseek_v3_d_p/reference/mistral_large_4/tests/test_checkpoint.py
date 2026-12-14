@@ -19,7 +19,8 @@ from models.demos.deepseek_v3_d_p.reference.mistral_large_4.checkpoint import (
 )
 from models.demos.deepseek_v3_d_p.reference.mistral_large_4.tests.real_checkpoint import REAL_LAYERS, open_checkpoint
 from models.demos.deepseek_v3_d_p.reference.mistral_large_4.tests.reduced import reduced_hf_config
-from models.demos.deepseek_v3_d_p.reference.mistral_large_4_config import is_moe, rope_dim, runs_indexer, shares_kv
+from models.demos.deepseek_v3_d_p.reference.mistral_large_4_config import is_moe, rope_dim, runs_indexer
+from models.demos.deepseek_v3_d_p.utils.kv_sharing import owns_kv
 
 
 @pytest.fixture(scope="module")
@@ -107,7 +108,7 @@ def test_layer_attention_tensors_follow_the_schedules(checkpoint, layer):
         "softmax_scaling.scale": (config.num_attention_heads,),
         "softmax_scaling.bias": (config.num_attention_heads,),
     }
-    if not shares_kv(config, layer):
+    if owns_kv(config, layer):
         expected["kv_a_proj_with_mqa.weight"] = (config.kv_lora_rank + rope_dim(config, layer), config.hidden_size)
         expected["kv_a_layernorm.weight"] = (config.kv_lora_rank,)
     if runs_indexer(config, layer):
@@ -135,7 +136,7 @@ def test_every_layer_has_the_tensors_its_schedule_implies(checkpoint):
     for layer in range(config.num_hidden_layers):
         names = set(checkpoint.native_names(f"layers.{layer}."))
         prefix = f"layers.{layer}."
-        assert (f"{prefix}attention.wkv_a_with_mqa.weight" in names) != shares_kv(config, layer), layer
+        assert (f"{prefix}attention.wkv_a_with_mqa.weight" in names) == owns_kv(config, layer), layer
         assert (f"{prefix}attention.indexer.wk.weight" in names) == runs_indexer(config, layer), layer
         assert (f"{prefix}feed_forward.w1.weight" in names) != is_moe(config, layer), layer
         assert (f"{prefix}gate.weight" in names) == is_moe(config, layer), layer
