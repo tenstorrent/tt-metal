@@ -451,8 +451,6 @@ def test_the_per_job_steps_key_refuses_any_value_but_4_and_6(tmp_path, monkeypat
         pipeline("a prompt")
 
 
-_SOL_ARM = {"H3_SOL_ATTN": "1", "H3_SOL_TAU": "1.25", "H3_SOL_DENSE_STEPS": "1", "H3_SOL_DENSE_LAYERS": "0"}
-_SOL_JOB_KEYS = (policy.SOL_DENSE_JOB_ENV, policy.SOL_SPARSE_STEPS_ENV, policy.SOL_SPARSE_STEPS_JOB_ENV)
 _SPARSE_2_TO_4 = [True, False, False, False, True, True]
 
 
@@ -470,14 +468,14 @@ _SPARSE_2_TO_4 = [True, False, False, False, True, True]
 )
 def test_a_request_of_4_forwards_runs_every_forward_dense(tmp_path, monkeypatch, sparse_key, job, passed, dense):
     pipeline = _built_base_pipeline()
-    pipeline.dynamic_length = False
     MiniMaxH3FlashPipeline.adopt(pipeline, flash_path=_toy_flash_folder(tmp_path))
-    for name in (*_SOL_JOB_KEYS, FLASH_STEPS_JOB_ENV):
+    pipeline._sol_schedule = policy.SolSchedule(tau=1.25, dense_steps=1, dense_layers=0)
+    for name in (policy.SOL_DENSE_JOB_ENV, policy.SOL_SPARSE_STEPS_ENV, policy.SOL_SPARSE_STEPS_JOB_ENV):
         monkeypatch.delenv(name, raising=False)
-    for name, value in {**_SOL_ARM, sparse_key: "2-4", **({FLASH_STEPS_JOB_ENV: job} if job else {})}.items():
-        monkeypatch.setenv(name, value)
-    pipeline._sol_schedule = pipeline._requested_sol_schedule()
-    assert pipeline._sol_schedule == policy.SolSchedule(tau=1.25, dense_steps=1, dense_layers=0)
+    monkeypatch.setenv(sparse_key, "2-4")
+    monkeypatch.delenv(FLASH_STEPS_JOB_ENV, raising=False)
+    if job:
+        monkeypatch.setenv(FLASH_STEPS_JOB_ENV, job)
 
     def dense_forwards(self, prompt, *, num_inference_steps):
         """The base call, cut down to what `_denoise` asks of each forward of a 10 s text job with no low-res stage."""
@@ -488,11 +486,8 @@ def test_a_request_of_4_forwards_runs_every_forward_dense(tmp_path, monkeypatch,
     request = {} if passed is None else {"num_inference_steps": passed}
     assert pipeline("a prompt", **request) == dense
 
-    # A warm-up of 4 forwards keeps the schedule's sparse forwards, so both traces are captured; and with no Sol-Attn
-    # schedule in force there is no dense step to name.
-    pipeline._warming = True
-    assert pipeline("a prompt", num_inference_steps=5) == [True, False, False, False]
-    pipeline._warming, pipeline._sol_schedule = False, None
+    # With no Sol-Attn schedule in force there is no dense step to name.
+    pipeline._sol_schedule = None
     assert not any(pipeline("a prompt", **request))
 
 

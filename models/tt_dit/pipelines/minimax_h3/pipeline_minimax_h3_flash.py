@@ -423,8 +423,7 @@ class MiniMaxH3FlashPipeline(MiniMaxH3Pipeline):
         return super().__call__(prompt, num_inference_steps=num_inference_steps, **kwargs)
 
     def _is_sol_dense_step(self, step: int, first_stage: bool = False, **kwargs) -> bool:
-        # A warm-up still captures both traces, so the worker's later requests find them warm.
-        if self._all_dense and self._sol_schedule is not None and not self._warming:
+        if self._all_dense and self._sol_schedule is not None:
             return True
         return super()._is_sol_dense_step(step, first_stage, **kwargs)
 
