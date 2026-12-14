@@ -17,15 +17,14 @@ jobs:
         resources:
           requests:
             cpu: '16'
-            memory: 32Gi
+            memory: 16Gi
             ephemeral-storage: 30Gi
           limits:
             cpu: '16'
-            memory: 32Gi
+            memory: 16Gi
             ephemeral-storage: 30Gi
     env:
-      - name: CHIP_ARCH
-        value: blackhole
+      CHIP_ARCH: blackhole
     steps:
       - id: ulp-check
         kind: shell
@@ -51,15 +50,14 @@ jobs:
         resources:
           requests:
             cpu: '16'
-            memory: 32Gi
+            memory: 16Gi
             ephemeral-storage: 30Gi
           limits:
             cpu: '16'
-            memory: 32Gi
+            memory: 16Gi
             ephemeral-storage: 30Gi
     env:
-      - name: CHIP_ARCH
-        value: wormhole
+      CHIP_ARCH: wormhole
     steps:
       - id: ulp-check
         kind: shell

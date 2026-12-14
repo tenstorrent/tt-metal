@@ -36,15 +36,7 @@ struct ReduceDeviceOperation {
             tensor_return_value_t& tensor_return_value);
     };
 
-    struct ReduceMultiCoreWProgramFactory {
-        static tt::tt_metal::ProgramDescriptor create_descriptor(
-            const operation_attributes_t& operation_attributes,
-            const tensor_args_t& tensor_args,
-            tensor_return_value_t& tensor_return_value);
-    };
-
-    using program_factory_t =
-        std::variant<ReduceSingleCoreHwProgramFactory, ReduceMultiCoreHProgramFactory, ReduceMultiCoreWProgramFactory>;
+    using program_factory_t = std::variant<ReduceSingleCoreHwProgramFactory, ReduceMultiCoreHProgramFactory>;
 
     static program_factory_t select_program_factory(
         const operation_attributes_t& operation_attributes, const tensor_args_t& tensor_args);

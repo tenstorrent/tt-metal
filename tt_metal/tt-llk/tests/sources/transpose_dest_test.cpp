@@ -59,33 +59,12 @@ void run_kernel(RUNTIME_PARAMETERS params)
         }
         else if constexpr (PERF_RUN_TYPE == PerfRunType::MATH_ISOLATE)
         {
-            for (std::uint32_t loop = 0; loop < LOOP_FACTOR; ++loop)
-            {
-                for (std::uint32_t block = 0; block < NUM_BLOCKS; ++block)
-                {
-                    if constexpr (unpack_to_dest)
-                    {
-                        // Service math's direct-unpack handshake without
-                        // moving data, then publish the transpose operands.
-                        for (std::uint32_t tile = 0; tile < NUM_TILES_IN_BLOCK; ++tile)
-                        {
-                            (void)mailbox_read(ThreadId::MathThreadId);
-                            wait_for_dest_available();
-                            t6_semaphore_post<p_stall::UNPACK0>(semaphore::UNPACK_TO_DEST);
-                        }
-                    }
-                    else
-                    {
-                        // Plain WH/BH unpack_A publishes SrcA plus a zeroed
-                        // SrcB for every face, including 16-bit Dest.
-                        _perf_unpack_stream_set_valid<true /* set_a */, true /* set_b */, PERF_RUN_TYPE>(
-                            _perf_src_handshake_iters_(false /* tilize_en */, NUM_TILES_IN_BLOCK, num_faces));
-                    }
-                    // transpose_dest consumes the one SrcA/SrcB pulse emitted
-                    // by each dummy-valid call.
-                    _perf_unpack_stream_set_valid<true /* set_a */, true /* set_b */, PERF_RUN_TYPE>(NUM_TILES_IN_BLOCK);
-                }
-            }
+            // Plain unpack_A publishes SrcA plus a zeroed SrcB per face for the
+            // datacopy (unpack_to_dest skips that copy, see math), and each
+            // dummy-valid call one pulse for transpose_dest. All pulses are the
+            // same kind and need no block boundary, so post them as one stream.
+            const std::uint32_t copy_pulses = unpack_to_dest ? 0 : _perf_src_handshake_iters_(false /* tilize_en */, NUM_TILES_IN_BLOCK, num_faces);
+            _perf_unpack_stream_set_valid<true /* set_a */, true /* set_b */, PERF_RUN_TYPE>(LOOP_FACTOR * NUM_BLOCKS * (copy_pulses + NUM_TILES_IN_BLOCK));
         }
         else
         {
@@ -120,6 +99,39 @@ void run_kernel(RUNTIME_PARAMETERS params)
 
 using namespace ckernel;
 
+// One Dest block of work, shared by L1_TO_L1 and MATH_ISOLATE: copy the block
+// into Dest, then transpose it. Both inits run once per block, as production
+// re-runs transpose_dest_init before each short run of transpose_dest calls, so
+// the per-init cost is measured too. MATH_ISOLATE skips the copy only with
+// unpack_to_dest, where it is the unpacker handshake and does no FPU work.
+inline void math_block(const ckernel::TensorShape& tensor_shape, const std::uint32_t math_format, const std::uint32_t num_tiles_in_block)
+{
+    if constexpr (!(unpack_to_dest && PERF_RUN_TYPE == PerfRunType::MATH_ISOLATE))
+    {
+        // A2D datacopy and transpose_dest need different ALU data-format
+        // state, so reconfigure before every block.
+        _llk_math_eltwise_unary_datacopy_init_wrapper_<
+            DataCopyType::A2D,
+            is_fp32_dest_acc_en,
+            BroadcastType::NONE,
+            false /* is_int_fpu_en */,
+            PackMode::Default>(tensor_shape, math_format);
+        for (std::uint32_t tile = 0; tile < num_tiles_in_block; ++tile)
+        {
+            LLK_ASSERT(
+                (tile < get_dest_max_tiles<dest_sync, is_fp32_dest_acc_en, DstTileShape::Tile32x32>()), "Block tile index exceeds maximum destination tiles");
+            _llk_math_eltwise_unary_datacopy_wrapper_<DataCopyType::A2D, dest_sync, is_fp32_dest_acc_en, BroadcastType::NONE, unpack_to_dest>(
+                tile, math_format, math_format, tensor_shape);
+        }
+    }
+
+    _llk_math_transpose_dest_init_<MATH_TRANSPOSE_FACES, is_fp32_dest_acc_en>();
+    for (std::uint32_t tile = 0; tile < num_tiles_in_block; ++tile)
+    {
+        _llk_math_transpose_dest_wrapper_<is_fp32_dest_acc_en, MATH_TRANSPOSE_FACES, is_fp32_dest_acc_en>(tile);
+    }
+}
+
 void run_kernel(RUNTIME_PARAMETERS params)
 {
 #if defined(RUNTIME_FORMATS) && !defined(SPEED_OF_LIGHT)
@@ -131,7 +143,6 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const std::uint32_t NUM_TILES_IN_BLOCK = params.NUM_TILES_IN_BLOCK;
     const std::uint32_t num_faces          = params.num_faces;
 #endif
-    constexpr bool is32 = is_fp32_dest_acc_en;
     const ckernel::TensorShape tensor_shape = ckernel::make_tensor_shape_from_legacy(FACE_R_DIM, num_faces);
 
     {
@@ -176,44 +187,26 @@ void run_kernel(RUNTIME_PARAMETERS params)
                 }
             }
         }
+        else if constexpr (PERF_RUN_TYPE == PerfRunType::MATH_ISOLATE)
+        {
+            for (std::uint32_t loop = 0; loop < LOOP_FACTOR; ++loop)
+            {
+                for (std::uint32_t block = 0; block < NUM_BLOCKS; ++block)
+                {
+                    math_block(tensor_shape, formats.math, NUM_TILES_IN_BLOCK);
+                }
+            }
+        }
         else
         {
             for (std::uint32_t loop = 0; loop < LOOP_FACTOR; ++loop)
             {
                 for (std::uint32_t block = 0; block < NUM_BLOCKS; ++block)
                 {
-                    if constexpr (PERF_RUN_TYPE == PerfRunType::L1_TO_L1)
-                    {
-                        _llk_math_wait_for_dest_available_<dest_sync>();
-                    }
+                    _llk_math_wait_for_dest_available_<dest_sync>();
+                    math_block(tensor_shape, formats.math, NUM_TILES_IN_BLOCK);
 
-                    // A2D datacopy and transpose_dest need different ALU
-                    // data-format state, so reconfigure before every block.
-                    _llk_math_eltwise_unary_datacopy_init_wrapper_<
-                        DataCopyType::A2D,
-                        is_fp32_dest_acc_en,
-                        BroadcastType::NONE,
-                        false /* is_int_fpu_en */,
-                        PackMode::Default>(tensor_shape, formats.math);
-                    for (std::uint32_t tile = 0; tile < NUM_TILES_IN_BLOCK; ++tile)
-                    {
-                        LLK_ASSERT(
-                            (tile < get_dest_max_tiles<dest_sync, is_fp32_dest_acc_en, DstTileShape::Tile32x32>()),
-                            "Block tile index exceeds maximum destination tiles");
-                        _llk_math_eltwise_unary_datacopy_wrapper_<DataCopyType::A2D, dest_sync, is_fp32_dest_acc_en, BroadcastType::NONE, unpack_to_dest>(
-                            tile, formats.math, formats.math, tensor_shape);
-                    }
-
-                    _llk_math_transpose_dest_init_<MATH_TRANSPOSE_FACES, is32>();
-                    for (std::uint32_t tile = 0; tile < NUM_TILES_IN_BLOCK; ++tile)
-                    {
-                        _llk_math_transpose_dest_wrapper_<is_fp32_dest_acc_en, MATH_TRANSPOSE_FACES, is32>(tile);
-                    }
-
-                    if constexpr (PERF_RUN_TYPE == PerfRunType::L1_TO_L1)
-                    {
-                        _llk_math_dest_section_done_<dest_sync, is_fp32_dest_acc_en>();
-                    }
+                    _llk_math_dest_section_done_<dest_sync, is_fp32_dest_acc_en>();
                 }
             }
         }

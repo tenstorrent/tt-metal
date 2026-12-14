@@ -15,6 +15,7 @@ struct SoftmaxParams {
     tt::tt_metal::MemoryConfig output_mem_config;
     DeviceComputeKernelConfig compute_kernel_config;
     bool numeric_stable = true;
+    bool fast_and_approximate_mode = false;
     ThreadPlan threads;
 };
 

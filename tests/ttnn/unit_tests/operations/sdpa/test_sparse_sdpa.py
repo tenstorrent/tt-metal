@@ -1037,19 +1037,28 @@ def test_sparse_sdpa_production_pcc(device, H, nv_id, cols):
     assert_pcc_per_token(ttnn.to_torch(out), golden(q, reconstructed, indices, SCALE, V_DIM), f"H={H} ")
 
 
+# Logical kv rows per staged block (kv_stage: 2^tuning::BLOCK_SHIFT), and the cache length from which the block table
+# overflows at that size, so blocks double.
+STAGE_BLOCK_ROWS = 1024
+STAGE_WIDE_BLOCKS_FROM = (1024 - 1) * STAGE_BLOCK_ROWS
+
+
 @run_for_blackhole()
 @pytest.mark.parametrize(
-    "T,TOPK", [(1500, 1024), (3 * 2048 + 700, 2048)], ids=["below_one_block", "staged_blocks_and_partial_tail"]
+    "T,TOPK",
+    [(1000, 512), (3 * 2048 + 700, 2048), (STAGE_WIDE_BLOCKS_FROM + 700, 2048)],
+    ids=["below_one_block", "staged_blocks_and_partial_tail", "wide_blocks_and_partial_tail"],
 )
 @pytest.mark.parametrize("nv_id", ["all", "causal"])
 @pytest.mark.parametrize("grid", [None, "reversed_ranges", "four_rects"])
 def test_sparse_sdpa_staged_kv_exact(device, T, TOPK, nv_id, grid):
     """KV staging changes where picks are read from, never the output: staged and unstaged runs are bit-identical,
-    with picks in staged blocks, in the never-staged partial last block and sentinel tails. reversed_ranges lists the
-    grid's right half first, so the op's core 0 (which plans and multicasts) is not the grid's first core in row-major
-    order; four_rects is more rectangles than one multicast covers, so staging is skipped."""
-    if grid is not None and T < 2048:
-        pytest.skip("the grid cases need staged blocks")
+    with picks in staged blocks, in the never-staged partial last block and sentinel tails. A cache below one block
+    does not stage; one too long for the block table at STAGE_BLOCK_ROWS stages larger blocks. reversed_ranges lists
+    the grid's right half first, so the op's core 0 (which plans and multicasts) is not the grid's first core in
+    row-major order; four_rects is more rectangles than one multicast covers, so staging is skipped."""
+    if grid is not None and not STAGE_BLOCK_ROWS <= T < STAGE_WIDE_BLOCKS_FROM:
+        pytest.skip("the grid cases run on a short cache with staged blocks")
     H, S, kc = 64, 160, 256
     nv_fn = {"all": lambda s: TOPK, "causal": lambda s: min(TOPK, 1 + s * 13)}[nv_id]
     q, _, indices = make_inputs(H, S, T, TOPK, K_DIM, nv_fn, seed=91)
@@ -1073,6 +1082,8 @@ def test_sparse_sdpa_staged_kv_exact(device, T, TOPK, nv_id, grid):
         assert staged_cbs == unstaged_cbs, "no staging on a grid one multicast does not cover"
     elif not kv_staging_supported(device):
         assert staged_cbs == unstaged_cbs, "no staging when the DRAM banks do not divide a block"
+    elif T < STAGE_BLOCK_ROWS:
+        assert staged_cbs == unstaged_cbs, "no staging for a cache below one block"
     else:
         assert staged_cbs == unstaged_cbs + 1, "staging must take the free L1"
     assert torch.equal(staged, unstaged)

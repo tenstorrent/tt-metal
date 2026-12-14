@@ -2,8 +2,6 @@
 
 # SPDX-License-Identifier: Apache-2.0
 
-from typing import Optional
-
 import torch
 
 import ttnn
@@ -124,6 +122,7 @@ class TtEmbeddings:
 
         self.position_embedding_type = getattr(config, "position_embedding_type", "absolute")
         self.position_ids = torch.arange(config.max_position_embeddings).expand((1, -1))
+        self.position_ids_on_device = {}
         self.token_type_ids = torch.zeros(self.position_ids.size(), dtype=torch.long)
 
     def preprocess_embedding_inputs(
@@ -131,38 +130,37 @@ class TtEmbeddings:
         input_ids: torch.LongTensor,
         attention_mask: torch.LongTensor,
         token_type_ids: torch.LongTensor,
-        position_ids: Optional[torch.LongTensor] = None,
-        past_key_values_length: int = 0,
     ):
-        input_shape = input_ids.size()
-
-        batch_size = input_shape[0]
-        seq_length = input_shape[1]
-        input_ids_shape = (batch_size, 1, 1, seq_length)
-        input_ids_torch = torch.reshape(input_ids, input_ids_shape)
-        input_tt_tensor = ttnn.Tensor(input_ids_torch, ttnn.uint32)
-        token_type_ids_torch = torch.reshape(token_type_ids, input_ids_shape)
-        token_type_ids_tt_tensor = ttnn.Tensor(token_type_ids_torch, ttnn.uint32)
-        position_ids_tt_tensor = None
-        if position_ids is None:
-            position_ids = self.position_ids[:, past_key_values_length : seq_length + past_key_values_length]
-
-        if self.position_embedding_type == "absolute":
-            position_ids_torch = torch.reshape(position_ids, (1, 1, seq_length))
-            position_ids_torch = position_ids_torch.unsqueeze(0).repeat(batch_size, 1, 1, 1)
-            position_ids_tt_tensor = ttnn.Tensor(position_ids_torch, ttnn.uint32)
+        input_ids_shape = (input_ids.shape[0], 1, 1, input_ids.shape[1])
         return {
-            "input_ids": input_tt_tensor,
-            "token_type_ids": token_type_ids_tt_tensor,
-            "position_ids": position_ids_tt_tensor,
+            "input_ids": ttnn.Tensor(torch.reshape(input_ids, input_ids_shape), ttnn.uint32),
+            "token_type_ids": ttnn.Tensor(torch.reshape(token_type_ids, input_ids_shape), ttnn.uint32),
         }
+
+    def device_position_ids(self, batch_size, seq_length):
+        """The position ids 0..seq_length-1 of every sequence in the batch, made once per shape and kept on device:
+        they do not depend on the input."""
+        key = (batch_size, seq_length)
+        if key not in self.position_ids_on_device:
+            position_ids = self.position_ids[:, :seq_length].reshape(1, 1, 1, seq_length).repeat(batch_size, 1, 1, 1)
+            self.position_ids_on_device[key] = ttnn.Tensor(position_ids, ttnn.uint32).to(
+                self.device, ttnn.DRAM_MEMORY_CONFIG
+            )
+        return self.position_ids_on_device[key]
+
+    def layer_norm_output_dtype(self, layer_norm_input):
+        """The QKV matmul's input dtype, or None when the layernorm already produces it: an explicit dtype equal to
+        the input's still changes the program hash, and the layernorm would stop sharing its program with the
+        encoder's."""
+        dtype = self.model_config["OP1_FUSED_QKV_MM_INPUT_DTYPE"]
+        return None if layer_norm_input.dtype == dtype else dtype
 
     def __call__(
         self,
         input_ids: ttnn.Tensor,
         token_type_ids: ttnn.Tensor,
-        position_ids: Optional[ttnn.Tensor] = None,
     ) -> ttnn.Tensor:
+        batch_size, seq_length = input_ids.shape[0], input_ids.shape[-1]
         inputs_embeds = ttnn.embedding(
             input_ids,
             self.word_embeddings_weight,
@@ -194,7 +192,7 @@ class TtEmbeddings:
                 token_type_embeddings.deallocate()
 
             position_embeddings_tt_tensor = ttnn.embedding(
-                position_ids,
+                self.device_position_ids(batch_size, seq_length),
                 self.position_embeddings_weight,
                 layout=ttnn.TILE_LAYOUT,
                 embeddings_type=ttnn.EmbeddingsType.GENERIC,
@@ -222,7 +220,6 @@ class TtEmbeddings:
             if self.model_config["DEALLOC_INPUT_EMBEDS_AFTER_POSITION_EMBEDS"]:
                 inputs_embeds.deallocate()
                 token_type_embeddings.deallocate()
-            position_ids.deallocate()
 
             embeddings_tt_tensor_layerNorm = ttnn.layer_norm(
                 position_embeddings_tt_tensor,
@@ -231,6 +228,7 @@ class TtEmbeddings:
                 weight=self.layerNorm_gamma,
                 bias=self.layerNorm_beta,
                 memory_config=self.model_config["OP1_FUSED_QKV_MM_INPUT_MEMCFG"],
+                dtype=self.layer_norm_output_dtype(position_embeddings_tt_tensor),
                 compute_kernel_config=ttnn.WormholeComputeKernelConfig(math_fidelity=ttnn.MathFidelity.HiFi4),
             )
         else:
@@ -241,6 +239,7 @@ class TtEmbeddings:
                 weight=self.layerNorm_gamma,
                 bias=self.layerNorm_beta,
                 memory_config=self.model_config["OP1_FUSED_QKV_MM_INPUT_MEMCFG"],
+                dtype=self.layer_norm_output_dtype(inputs_embeds),
                 compute_kernel_config=ttnn.WormholeComputeKernelConfig(math_fidelity=ttnn.MathFidelity.HiFi4),
             )
         return embeddings_tt_tensor_layerNorm

@@ -256,6 +256,10 @@ run_t3000_ccl_tests() {
     tests/nightly/t3000/ccl/test_minimal_all_gather_matmul_async.py::test_all_gather_matmul_async_1d_fp32_reload_precision \
     tests/nightly/t3000/ccl/test_minimal_all_gather_matmul_async.py::test_all_gather_matmul_async_1d_sharded_decode
 
+  # matmul output labels with K split on a mesh axis (#35362): all_reduce / reduce_scatter of a row-parallel matmul
+  # composes by label alone
+  pytest tests/nightly/t3000/ccl/test_matmul_contracted_split_labels.py
+
   # Record the end time
   end_time=$(date +%s)
   duration=$((end_time - start_time))

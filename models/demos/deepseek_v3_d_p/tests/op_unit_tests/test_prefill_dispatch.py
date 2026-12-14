@@ -574,12 +574,9 @@ def _ci_unsupported_param_combos(**params):
 )
 @pytest.mark.parametrize("output_dtype", [ttnn.bfloat16, ttnn.fp8_e4m3], ids=["bf16_out", "fp8_out"])
 @pytest.mark.parametrize("verbose", [False])
-# The SP (dispatch) axis. sp1 is the 4x4-stage layout, where the SP ring runs along mesh axis 1.
-@pytest.mark.parametrize("sp_axis", [0, 1], ids=["sp0", "sp1"])
 def test_ttnn_dispatch(
     mesh_device,
     device_params,
-    sp_axis,
     model_name,
     seq_len_per_chip,
     emb_dim,
@@ -595,9 +592,7 @@ def test_ttnn_dispatch(
     verbose,
     run_pcc_check,
 ):
-    if mesh_device.shape[sp_axis] == 1:
-        pytest.skip(f"mesh {tuple(mesh_device.shape)} has no extent along sp_axis={sp_axis}")
-    topology = per_axis_topology(device_params["fabric_config"])[sp_axis]
+    topology = per_axis_topology(device_params["fabric_config"])[0]
     run_dispatch(
         mesh_device,
         model_name,
@@ -615,5 +610,4 @@ def test_ttnn_dispatch(
         fp8_scaled_input,
         verbose,
         run_pcc_check,
-        sp_axis=sp_axis,
     )
