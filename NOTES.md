@@ -23,9 +23,21 @@
 See the bottom section "State" (updated as jobs go).
 
 ## State
-- 13:55 PST: update of 13:39 PST acked (go confirmed, no load key in notes, serving note to thread 2b6c5549fcdfea25 per kind).
-- Rig: tt-project/t1916/job1916.sh (task 1908's job script, folder t1916, kernel path left at t1908's tree),
-  drive1908.py (unchanged), chain.sh (7 cells, compares with the forward-first hashes; rows in tt-project/t1916/rows,
-  verdict lines in tt-project/t1916/proof.log, broker state in tt-project/t1916/broker).
-- Next: stage /mnt/raid/smarton/fasth3-d30u08/t1916 (tree-6529b06a6551 with COMMIT, bin, job.env, in), ledger entry,
-  `ttp detach t1916-chain --idle-ok ... --step none -- bash tt-project/t1916/chain.sh`, then the seconds job.
+- 13:39 PST update acked (go confirmed, no load key in notes, serving note goes to thread 2b6c5549fcdfea25 per kind);
+  13:46 PST update (o942 is mine too) acked; `ttp obligation progress` sent for o939 and o942.
+- Ledger entry #10650 for /mnt/raid/smarton/fasth3-d30u08/t1916 on yyz2-d30u08 (expires 12-21).
+- Proof chain: `ttp detach t1916-chain` started about 13:44 PST (tt-project/t1916/chain.sh; log and rc in the run folder
+  of run 7513, t1916-chain.{log,rc}). Cells in order lxvs lxvt lxfl lxtext flfl fltext eros; results in
+  tt-project/t1916/proof.log (`CELL <tag> clips 2 PASS|FAIL`) and rows/<tag>.jsonl; a rerun of chain.sh resumes at the
+  first cell without rows/<tag>.ok. First job 334 (lxvs) ran from about 13:51 PST.
+- Seconds cell: `ttp detach t1916-time` started 13:52 PST (tt-project/t1916/time.sh sec first 4; quiet option; rig
+  commit 6b1762d20bd1). Driver time1916.py: LightX2V plain first + last (the 10 s clip), serving's device set,
+  capture-first; arms N (tree's 32-row prepare) and O (old one-call body) switched on the block class per clip;
+  clips N first, O drop, N drop, then timed pairs NO ON NO, sync N O (prepare between two device synchronizes),
+  pair ON, sync O N; rows in rows/sec.jsonl (kind clip: arm, role, wall_s, sections_s, step_end_s, prep_s, sha, seq,
+  load1, aiclk, load_end) plus the QUIET rows. Expected hashes: N 7af952b15179b38c, O 1bbec331d069274c.
+  If N costs over 0.05 s a clip more than O: `time.sh sec2 first,tabfirst 3` (one job, both set-ups) and say which
+  is cheaper.
+- Landing: land branch = 6529b06a6551 itself (child of ltx-rt tip 91b739f8f40b, so the landed sha is the proven one)
+  unless ltx-rt moved; ponytail lane and `ttp checks --target origin/ltx-rt` first; note to ltx-rt-mac before the push.
+- Next: read proof.log and rows/sec.jsonl; then steps 4 and 5 of the spec.
