@@ -5,261 +5,103 @@
 #pragma once
 
 #include "api/compute/compute_kernel_api.h"
+#include "api/compute/eltwise_binary_sfpu.h"
 #include "api/compute/reconfig_data_format.h"
 #include "api/compute/tile_move_copy.h"
-#include "api/compute/eltwise_unary/binop_with_scalar.h"
 #include "api/compute/eltwise_unary/rsqrt.h"
+#include "ttnn/cpp/ttnn/operations/experimental/moe_block/moe_tail/device/kernels/latent_engine/config.hpp"
 #include "ttnn/cpp/ttnn/operations/experimental/moe_block/moe_tail/device/kernels/tail_named_args.hpp"
 
-// (fp32 bit patterns: 1 / latent_dim and the rmsnorm's eps)
+// FP32 bit patterns supplied by the host.
 constexpr uint32_t inverse_latent_dim_bits = get_named_compile_time_arg_val(moe_tail_named_args::kInverseLatentDimBits);
 constexpr uint32_t norm_eps_bits = get_named_compile_time_arg_val(moe_tail_named_args::kNormEpsBits);
-// the output step's DEST: 0 the scale, 1 .. my finished columns (at most exchange_tiles - 1 = 3), 4 the partner's sum
-// of squares then the shared expert's tiles, 5 .. the partner's partials
+// Full DEST layout on dedicated finish workers. The partner sum and
+// shared-expert tiles use slot 4 at different times.
 constexpr uint32_t dest_scale = 0, dest_mine = 1, dest_partner_sum = 4, dest_shared_expert = 4, dest_partner = 5;
 
-#ifdef TRISC_MATH
+#ifdef TRISC_PACK
+#include "llk_math_eltwise_unary_sfpu_macros.h"
+#include "ckernel_sfpu_rsqrt.h"
+#endif
+
+#if defined(TRISC_MATH) || defined(TRISC_PACK)
 namespace ckernel::sfpu {
-// The all-ones reduction repeats each row sum across all 32 columns.
-// On Blackhole adjacent SFPU vectors cover the even and odd columns
-// of the same four rows. VectorMode::C visits the two left faces.
-// Reuse each scale for both parities and the matching right face.
-#ifdef ARCH_BLACKHOLE
-constexpr uint32_t vectors_per_scale = 2;
-#else
-constexpr uint32_t vectors_per_scale = 1;
-#endif
-
-template <uint32_t Count, bool Grouped>
-inline void tail_scale() {
-    constexpr uint32_t stride = Grouped ? vectors_per_scale : 1;
-#pragma GCC unroll 8
-    for (uint32_t offset = 0; offset < 8; offset += stride) {
-        const sfpi::vFloat value = sfpi::dst_reg[offset];
-        sfpi::vFloat scale = value;
-#ifdef ARCH_BLACKHOLE
-        if constexpr (Grouped) {
-            const sfpi::vFloat eps = __builtin_bit_cast(float, norm_eps_bits);
-            scale = _calculate_sqrt_body_<APPROX, true, false>(value + eps);
-        }
-#endif
-#pragma GCC unroll 3
-        for (uint32_t i = 0; i < Count; ++i) {
-#pragma GCC unroll 2
-            for (uint32_t face = 0; face < 2; ++face) {
-#pragma GCC unroll 2
-                for (uint32_t parity = 0; parity < stride; ++parity) {
-                    const uint32_t index = offset + face * 8 + parity;
-                    const sfpi::vFloat mine = sfpi::dst_reg[(dest_mine + i) * 32 + index];
-                    const sfpi::vFloat other = sfpi::dst_reg[(dest_partner + i) * 32 + index];
-                    sfpi::dst_reg[(dest_mine + i) * 32 + index] = (mine + other) * scale;
-                }
-            }
-        }
-    }
-}
-
-// The grouped path uses one mean per pair of vectors in each left face.
-// Keep this FP32 store separate from the epsilon addition in tail_scale.
-inline void tail_mean() {
+// Projection workers have half DEST and both sums in slot 0, then a local
+// partial, a peer partial and the residual. Dedicated finish workers have
+// full DEST and load the residual after scaling two or three tile pairs.
+template <uint32_t Count, bool HalfDest>
+inline void normalize_projection() {
+    constexpr uint32_t vectors_per_face = 8;
+    constexpr uint32_t vectors_per_tile = 4 * vectors_per_face;
+    constexpr uint32_t other_sum = HalfDest ? vectors_per_face : dest_partner_sum * vectors_per_tile;
+    constexpr uint32_t other = HalfDest ? 2 : dest_partner;
     const sfpi::vFloat inv = __builtin_bit_cast(float, inverse_latent_dim_bits);
-#pragma GCC unroll 8
-    for (uint32_t offset = 0; offset < 8; offset += vectors_per_scale) {
-        const sfpi::vFloat a = sfpi::dst_reg[offset];
-        const sfpi::vFloat b = sfpi::dst_reg[dest_partner_sum * 32 + offset];
-        sfpi::dst_reg[offset] = (a + b) * inv;
-    }
-}
-
-template <uint32_t Count>
-inline void tail_residual() {
-#pragma GCC unroll 8
-    for (int row = 0; row < 8; ++row) {
-#pragma GCC unroll 3
-        for (uint32_t i = 0; i < Count; ++i) {
-            const sfpi::vFloat a = sfpi::dst_reg[(dest_mine + i) * 32];
-            const sfpi::vFloat b = sfpi::dst_reg[(dest_shared_expert + i) * 32];
-            sfpi::dst_reg[(dest_mine + i) * 32] = a + b;
-        }
-        sfpi::dst_reg++;
-    }
-}
-}  // namespace ckernel::sfpu
-#endif
-
-template <uint32_t Count, bool Grouped>
-ALWI void tail_scale_tile() {
-    if constexpr (Grouped) {
-        rsqrt_tile_init();
-    } else {
-        MATH((SFPU_UNARY_INIT(unused)));
-    }
-    MATH((SFPU_UNARY_CALL(DST_SYNC_MODE, DST_ACCUM_MODE, tail_scale, (Count, Grouped), 0, VectorMode::C)));
-}
-
-ALWI void tail_mean_tile() {
-    binop_with_scalar_tile_init();
-    MATH((SFPU_UNARY_CALL_NO_TEMPLATE_ARGS(DST_SYNC_MODE, DST_ACCUM_MODE, tail_mean, 0, VectorMode::C)));
-}
-
-template <uint32_t Count>
-ALWI void tail_residual_tile() {
-    MATH((SFPU_UNARY_INIT(unused)));
-    MATH((SFPU_UNARY_CALL(DST_SYNC_MODE, DST_ACCUM_MODE, tail_residual, (Count), 0, VectorMode::RC)));
-}
-
-#if defined(ARCH_BLACKHOLE) && !defined(DISABLE_SFPLOADMACRO)
-#ifdef TRISC_MATH
-namespace ckernel::sfpu {
-// One macro sequence has a byte per SFPU subunit. Use only the MAD and
-// store bytes. The template index is encoded as 4 + slot. Each new
-// sequence is installed after the preceding vector work has drained.
-template <uint32_t Slot, uint32_t Mad, uint32_t Store = 0>
-inline void tail_macro() {
-    TTI_SFPLOADI(0, sfpi::SFPLOADI_MOD0_LOWER, Mad << 8);
-    TTI_SFPLOADI(0, sfpi::SFPLOADI_MOD0_UPPER, Store << 8);
-    TTI_SFPCONFIG(0, 4 + Slot, 0);
-}
-
-inline void init_add_macros() {
-    // The load selects VC and VD. Add the preceding shared expert
-    // load one cycle later and store the sum back three cycles later.
-    TTI_SFPMAD(0, p_sfpu::LCONST_1, 0, 12, 0);
-    TTI_SFPMAD(1, p_sfpu::LCONST_1, 0, 13, 0);
-    constexpr uint32_t store = (2 << 3) | 3;
-    tail_macro<0, 4, store>();
-    tail_macro<1, 5, store>();
-    TTI_SFPCONFIG(0x330, 8, 1);  // Count instructions and store in the same format as the load.
-}
-
-template <uint32_t Count>
-inline void add_vectors() {
-#pragma GCC unroll 8
-    for (uint32_t row = 0; row < 8; ++row) {
-#pragma GCC unroll 3
-        for (uint32_t i = 0; i < Count; ++i) {
-            // Alternate across row boundaries even for a two-tile output.
-            const uint32_t reg = (row * Count + i) & 1;
-            TTI_SFPLOAD(reg, InstrModLoadStore::DEFAULT, ADDR_MOD_7, (dest_shared_expert + i) * 64);
-            TTI_SFPLOADMACRO(
-                (reg << 2) | (2 + reg),
-                InstrModLoadStore::DEFAULT,
-                i + 1 == Count ? ADDR_MOD_6 : ADDR_MOD_7,
-                (dest_mine + i) * 64);
-        }
-    }
-    // Drain the last scheduled store before returning to the LLK.
-    TTI_SFPNOP;
-    TTI_SFPNOP;
-    TTI_SFPNOP;
-}
-
-// One template per register pair. After loading the local partial,
-// add its partner two issues later, then store six issues after the
-// load. Both units count SFPU instructions so an issue gap cannot
-// move the store ahead of the intervening scale multiplication.
-inline void init_scale_macros() {
-    TTI_SFPMAD(3, p_sfpu::LCONST_1, 0, 12, 0);
-    TTI_SFPMAD(4, p_sfpu::LCONST_1, 0, 13, 0);
-    TTI_SFPMAD(5, p_sfpu::LCONST_1, 0, 14, 0);
-    constexpr uint32_t store = (5 << 3) | 3;
-    tail_macro<0, 8 | 4, store>();
-    tail_macro<1, 8 | 5, store>();
-    tail_macro<2, 8 | 6, store>();
-    TTI_SFPCONFIG(0xB70, 8, 1);  // Instruction delays and matching formats for slots 0..2.
-}
-
-// The left faces hold one mean square per group of four rows.
-// Use the original rsqrt and reuse each result for both faces.
-inline void inv_vectors() {
+    const sfpi::vFloat eps = __builtin_bit_cast(float, norm_eps_bits);
+    // The reduction repeats each sum across the row. Reuse its scale for
+    // both column parities and both faces. Store the FP32 mean before adding eps.
 #pragma GCC unroll 4
-    for (uint32_t i = 0; i < 4; ++i) {
-        const sfpi::vFloat eps = __builtin_bit_cast(float, norm_eps_bits);
-        const sfpi::vFloat value = sfpi::dst_reg[2 * i];
-        sfpi::dst_reg[2 * i] = _calculate_sqrt_body_<APPROX, true, false>(value + eps);
+    for (uint32_t i = 0; i < vectors_per_face; i += 2) {
+        const sfpi::vFloat a = sfpi::dst_reg[i];
+        const sfpi::vFloat b = sfpi::dst_reg[other_sum + i];
+        sfpi::dst_reg[i] = (a + b) * inv;
     }
-}
-
-// Each group issues the partner load, the local load and the
-// multiplication of the previous sum by the shared scale in L6.
-// Three pairs of registers keep the sum live through the store.
-template <uint32_t Count>
-inline void scale_vectors() {
 #pragma GCC unroll 4
-    for (uint32_t i = 0; i < 4; ++i) {
-        TTI_SFPLOAD(6, InstrModLoadStore::DEFAULT, ADDR_MOD_7, i * 4);
-#pragma GCC unroll 12
-        for (uint32_t j = 0; j < 4 * Count; ++j) {
-            const uint32_t t = j / 4;
-            const uint32_t sub = 4 * i + (j & 1) * 2 + (j & 2) * 8;
-            const uint32_t reg = j % 3;
-            TTI_SFPLOAD(3 + reg, InstrModLoadStore::DEFAULT, ADDR_MOD_7, 64 * (dest_partner + t) + sub);
-            TTI_SFPLOADMACRO(5 * reg, InstrModLoadStore::DEFAULT, ADDR_MOD_7, 64 * (dest_mine + t) + sub);
-            if (j) {
-                TTI_SFPMUL((j + 2) % 3, 6, p_sfpu::LCONST_0, (j + 2) % 3, 0);
-            } else {
-                TTI_SFPNOP;
+    for (uint32_t i = 0; i < vectors_per_face; i += 2) {
+        const sfpi::vFloat mean = sfpi::dst_reg[i];
+        const sfpi::vFloat scale = _calculate_sqrt_body_<APPROX, true, false>(mean + eps);
+#pragma GCC unroll 3
+        for (uint32_t tile = 0; tile < Count; ++tile) {
+#pragma GCC unroll 4
+            for (uint32_t j = 0; j < 4; ++j) {
+                const uint32_t k = i + (j / 2) * vectors_per_face + j % 2;
+                const uint32_t mine = (dest_mine + tile) * vectors_per_tile + k;
+                const sfpi::vFloat a = sfpi::dst_reg[mine];
+                const sfpi::vFloat b = sfpi::dst_reg[(other + tile) * vectors_per_tile + k];
+                sfpi::dst_reg[mine] = (a + b) * scale;
             }
         }
-        TTI_SFPNOP;
-        TTI_SFPNOP;
-        TTI_SFPMUL((4 * Count - 1) % 3, 6, p_sfpu::LCONST_0, (4 * Count - 1) % 3, 0);
-        TTI_SFPNOP;
-        TTI_SFPNOP;
+    }
+    if constexpr (HalfDest) {
+        // Keep the FP32 multiplication separate from the residual addition.
+#pragma GCC unroll 16
+        for (uint32_t k = 0; k < 2 * vectors_per_face; ++k) {
+            const sfpi::vFloat projected = sfpi::dst_reg[vectors_per_tile + k];
+            const sfpi::vFloat residual = sfpi::dst_reg[3 * vectors_per_tile + k];
+            sfpi::dst_reg[vectors_per_tile + k] = projected + residual;
+        }
     }
 }
-
 }  // namespace ckernel::sfpu
 #endif
-#endif
 
-template <uint32_t Count, bool Scheduled>
-ALWI void scaled_tile(bool reuse_scale = false) {
-#if defined(ARCH_BLACKHOLE) && !defined(DISABLE_SFPLOADMACRO)
-    if constexpr (Scheduled) {
-        if (reuse_scale) {
-            MATH((SFPU_UNARY_INIT(unused)));
-        } else {
-            rsqrt_tile_init();
-            MATH((SFPU_UNARY_CALL_NO_TEMPLATE_ARGS(DST_SYNC_MODE, DST_ACCUM_MODE, inv_vectors, 0, VectorMode::C)));
-        }
-        MATH((ckernel::sfpu::init_scale_macros()));
-        MATH((SFPU_UNARY_CALL(DST_SYNC_MODE, DST_ACCUM_MODE, scale_vectors, (Count), 0, VectorMode::C)));
-        return;
+ALWI void finish_output_tile(bool first) {
+    if (first) {
+        PACK((SFPU_UNARY_INIT_FN(rsqrt, sfpu::rsqrt_init, (APPROX))));
     }
-#endif
-    tail_scale_tile<Count, true>();
+    PACK((SFPU_UNARY_CALL(DST_SYNC_MODE, DST_ACCUM_MODE, normalize_projection, (1, true), 0, VectorMode::C)));
+    PACK(TTI_STALLWAIT(p_stall::STALL_PACK, p_stall::WAIT_SFPU));
 }
 
 template <uint32_t Count>
-ALWI void add_residual_tile() {
-#if defined(ARCH_BLACKHOLE) && !defined(DISABLE_SFPLOADMACRO)
-
-    MATH((SFPU_UNARY_INIT(unused)));
-    MATH((ckernel::sfpu::init_add_macros()));
-    MATH((SFPU_UNARY_CALL(DST_SYNC_MODE, DST_ACCUM_MODE, add_vectors, (Count), 0, VectorMode::RC)));
-#else
-    tail_residual_tile<Count>();
-#endif
+ALWI void tail_scale_tile() {
+    rsqrt_tile_init();
+    MATH((SFPU_UNARY_CALL(DST_SYNC_MODE, DST_ACCUM_MODE, normalize_projection, (Count, false), 0, VectorMode::C)));
 }
 
-// Each half of a five- or six-tile column owns two or three output tiles.
-// Projection cores and finish workers use the same FP32 rounding order.
-template <bool Scheduled>
-ALWI void finish_group(uint32_t count, uint32_t shared_cb, bool reuse_scale = false) {
-    if (count == 2) {
-        scaled_tile<2, Scheduled>(reuse_scale);
+// The dedicated finish workers get two or three tiles and have all of DEST.
+ALWI void finish_group(uint32_t count) {
+    if (count == 3) {
+        tail_scale_tile<3>();
     } else {
-        scaled_tile<3, Scheduled>(reuse_scale);
+        tail_scale_tile<2>();
     }
-    reconfig_data_format_srca(shared_cb);
-    copy_init(shared_cb);
+    reconfig_data_format_srca(engine_cb::CB_SHARED_EXPERT);
+    copy_init(engine_cb::CB_SHARED_EXPERT);
     for (uint32_t j = 0; j < count; ++j) {
-        copy_tile(shared_cb, j, dest_shared_expert + j);
+        copy_tile(engine_cb::CB_SHARED_EXPERT, j, dest_shared_expert + j);
     }
-    if (count == 2) {
-        add_residual_tile<2>();
-    } else {
-        add_residual_tile<3>();
+    add_binary_tile_init();
+    for (uint32_t j = 0; j < count; ++j) {
+        add_binary_tile(dest_mine + j, dest_shared_expert + j, dest_mine + j);
     }
 }

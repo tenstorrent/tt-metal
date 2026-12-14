@@ -2,28 +2,8 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-// The MoE tail kernels' named compile-time args: one name for each meaning, shared by the host
-// (moe_tail_program_factory.cpp: `set_named_compile_time_arg(kernel, moe_tail_named_args::kName, value)`) and the
-// kernels (`get_named_compile_time_arg_val(moe_tail_named_args::kName)`). Plain constexpr only (no includes): the
-// kernels include it as is.
-//
-// Which kernel takes which names:
-//   latent engine, engine_dram_reader / engine_row_exchange_writer (engine_common.hpp): the engine group, the row
-//     blocks and kTransportMask; the reader also kRowsBlockStrideBytes, kSharedExpertBlockStrideBytes, kMaxShareTiles
-//     and kOutputBlockStrideBytes; the writer also kReductionColumn
-//   latent engine, engine_norm_projection_compute: kKHalfTiles, kEngineColumns, kMaxShareTiles,
-//     kInverseLatentDimBits, kNormEpsBits, kExchangeTiles, kRowBlocks, kMaxSteps
-//   latent engine, gather_port_staging_reader / gather_port_fabric_sender (gather_port_common.hpp): the gather port
-//     group, kRowBlocks
-//   all-to-all, the workers: kWorkerColumns, kHasSharedExpert (writer and compute), kRowBlocks and the block strides of
-//     the buffers the kernel addresses, kSkipPadding, kOutputSlots (worker writer and port reader)
-//   all-to-all, port_staging_reader / port_fabric_sender (port_common.hpp): the all-to-all port group, kRowBlocks (the
-//     sender also kOutputBlockStrideBytes), kSkipPadding
-//   the all-to-all's dataflow kernels also read the padded forward's names of moe_head_named_args
-//     (padded_forward_chunks, padded_forward_metadata: moe_head's padded_rows.hpp, shared by both ops)
-//
-// What is not a named arg: the TensorAccessorArgs chains (positional compile-time args from offset 0: each kernel's
-// tensor accessors come first, in the order the host appends them).
+// Shared by the host program factory and device kernels. TensorAccessorArgs
+// remain positional and start at offset zero in the order the host appends them.
 #pragma once
 
 namespace moe_tail_named_args {
@@ -47,11 +27,11 @@ inline constexpr const char* kRingSlots = "ring_slots";
 inline constexpr const char* kLatentTiles = "latent_tiles";
 inline constexpr const char* kExchangeTiles = "exchange_tiles";
 inline constexpr const char* kNumPairs = "num_pairs";
-// First output tile of the second column assigned to each output worker. Zero selects one column.
+inline constexpr const char* kOutputTiles = "output_tiles";
+// The second output group starts here. Zero selects a single group.
 inline constexpr const char* kSecondFinishTile = "second_finish_tile";
 inline constexpr const char* kReductionColumn = "reduction_column";
 inline constexpr const char* kPanelColumns = "panel_columns";
-inline constexpr const char* kFinishWorkers = "finish_workers";
 inline constexpr const char* kResidentBlocks = "resident_blocks";
 inline constexpr const char* kMaxSteps = "max_steps";
 inline constexpr const char* kMaxShareTiles = "max_share_tiles";

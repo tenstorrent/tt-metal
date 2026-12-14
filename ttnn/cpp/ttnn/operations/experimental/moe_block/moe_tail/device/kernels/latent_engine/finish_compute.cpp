@@ -6,75 +6,47 @@
 
 #include <cstdint>
 #include "api/compute/compute_kernel_api.h"
+#include "api/compute/compute_kernel_hw_startup.h"
+#include "api/compute/reg_api.h"
 #include "api/compute/pack.h"
 #include "api/compute/cb_api.h"
 #include "api/compute/tile_move_copy.h"
 #include "api/compute/reconfig_data_format.h"
-#include "api/compute/eltwise_binary_sfpu.h"
-#include "api/compute/eltwise_unary/eltwise_unary.h"
 #include "ttnn/cpp/ttnn/operations/experimental/moe_block/moe_tail/device/kernels/latent_engine/output_math.hpp"
 #include "ttnn/cpp/ttnn/operations/experimental/moe_block/moe_tail/device/kernels/latent_engine/resident_blocks.hpp"
 
-constexpr uint32_t row_blocks = get_named_compile_time_arg_val(moe_tail_named_args::kRowBlocks);
-constexpr uint32_t max_steps = get_named_compile_time_arg_val(moe_tail_named_args::kMaxSteps);
-
 void kernel_main() {
-    // Two adjacent groups of seven FP32 pages. Pages 0..5 are partials and page 6 is the sum of squares.
-    constexpr uint32_t finished_count = 3;
-#if defined(ARCH_BLACKHOLE) && !defined(DISABLE_SFPLOADMACRO)
-    constexpr bool share_scale = DST_SYNC_MODE == DstSync::SyncFull;
-#else
-    constexpr bool share_scale = false;
-#endif
+    using namespace moe_tail_finish;
     compute_kernel_hw_startup<SrcOrder::Reverse>(CB_EXCHANGE_RECEIVE, CB_SHARED_EXPERT, CB_OUTPUT);
-    // Visit columns in producer order. The last five-tile group stays local.
-    constexpr uint32_t batches = max_steps * row_blocks * finish_groups - (finish_groups - 1);
+    constexpr uint32_t batches = max_steps * row_blocks * groups;
     for (uint32_t batch = 0; batch < batches; ++batch) {
-        cb_wait_front(CB_EXCHANGE_RECEIVE, moe_tail_finish::group_pages);
+        cb_wait_front(CB_EXCHANGE_RECEIVE, group_pages);
         for (uint32_t half = 0; half < 2; ++half) {
-            const bool two_tiles = batch % finish_groups && half;
-            const uint32_t count = two_tiles ? 2 : finished_count;
-            cb_wait_front(CB_SHARED_EXPERT, finished_count);
-            cb_reserve_back(CB_OUTPUT, finished_count);
+            const uint32_t count = tiles(batch % groups, half);
+            cb_wait_front(CB_SHARED_EXPERT, slot_tiles);
+            cb_reserve_back(CB_OUTPUT, slot_tiles);
             pack_reconfig_data_format(CB_OUTPUT);
             tile_regs_acquire();
             reconfig_data_format_srca(CB_EXCHANGE_RECEIVE);
             copy_init(CB_EXCHANGE_RECEIVE);
-            // Both halves normalize the same rows. Tile zero keeps the scale
-            // across the pack of tiles 1..3 when the full bank can be reused.
-            const bool reuse_scale = share_scale && half == 1;
-            if (!reuse_scale) {
-                copy_tile(CB_EXCHANGE_RECEIVE, half * moe_tail_finish::half_pages + 6, dest_scale);
-                copy_tile(CB_EXCHANGE_RECEIVE, (1 - half) * moe_tail_finish::half_pages + 6, dest_partner_sum);
+            copy_tile(CB_EXCHANGE_RECEIVE, half * half_pages + partials, dest_scale);
+            copy_tile(CB_EXCHANGE_RECEIVE, (1 - half) * half_pages + partials, dest_partner_sum);
+            for (uint32_t j = 0; j < count; ++j) {
+                copy_tile(CB_EXCHANGE_RECEIVE, (1 - half) * half_pages + half * slot_tiles + j, dest_partner + j);
             }
             for (uint32_t j = 0; j < count; ++j) {
-                copy_tile(
-                    CB_EXCHANGE_RECEIVE, (1 - half) * moe_tail_finish::half_pages + half * 3 + j, dest_partner + j);
+                copy_tile(CB_EXCHANGE_RECEIVE, half * half_pages + half * slot_tiles + j, dest_mine + j);
             }
-            if (!reuse_scale) {
-                tail_mean_tile();
-            }
-            for (uint32_t j = 0; j < count; ++j) {
-                copy_tile(CB_EXCHANGE_RECEIVE, half * moe_tail_finish::half_pages + half * 3 + j, dest_mine + j);
-            }
-            finish_group<true>(count, CB_SHARED_EXPERT, reuse_scale);
+            finish_group(count);
             tile_regs_commit();
             tile_regs_wait();
             for (uint32_t j = 0; j < count; ++j) {
                 pack_tile(dest_mine + j, CB_OUTPUT);
             }
-#if defined(ARCH_BLACKHOLE) && !defined(DISABLE_SFPLOADMACRO)
-            if (share_scale && half == 0) {
-                // Return the bank after packing without clearing the saved scale.
-                PACK((_llk_pack_dest_section_done_<DST_SYNC_MODE, DST_ACCUM_MODE, false>()));
-            } else
-#endif
-            {
-                tile_regs_release();
-            }
-            cb_push_back(CB_OUTPUT, finished_count);
-            cb_pop_front(CB_SHARED_EXPERT, 3);
+            tile_regs_release();
+            cb_push_back(CB_OUTPUT, slot_tiles);
+            cb_pop_front(CB_SHARED_EXPERT, slot_tiles);
         }
-        cb_pop_front(CB_EXCHANGE_RECEIVE, moe_tail_finish::group_pages);
+        cb_pop_front(CB_EXCHANGE_RECEIVE, group_pages);
     }
 }

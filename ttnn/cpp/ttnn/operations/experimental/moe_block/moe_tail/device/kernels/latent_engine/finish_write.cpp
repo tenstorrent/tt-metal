@@ -5,7 +5,6 @@
 // Send the landing address to each producer and drain output tiles to their original DRAM rows.
 
 #include "ttnn/cpp/ttnn/operations/experimental/moe_block/moe_tail/device/kernels/latent_engine/finish_common.hpp"
-#include "api/debug/kernel_profiler.hpp"
 
 constexpr auto tensor_args = TensorAccessorArgs<0>();
 constexpr uint32_t stride = get_named_compile_time_arg_val(moe_tail_named_args::kOutputBlockStrideBytes);
@@ -16,27 +15,31 @@ void kernel_main() {
     const uint32_t base = moe_block_args::arg(0);
     const uint32_t pair = moe_block_args::arg(1);
 
-    *semaphore(HELPER_ADDRESS_SEM) = get_write_ptr(CB_EXCHANGE_RECEIVE);
-    for (uint32_t producer = 0; producer < 2 * finish_groups; ++producer) {
+    *semaphore(moe_tail_finish::address_sem) = get_write_ptr(CB_EXCHANGE_RECEIVE);
+    for (uint32_t producer = 0; producer < 2 * moe_tail_finish::groups; ++producer) {
         const auto dest = moe_block_args::arg(2 + num_chunks + producer);
         noc_semaphore_set_remote(
-            get_semaphore(HELPER_ADDRESS_SEM), get_noc_addr(dest & 65535, dest >> 16, get_semaphore(FINISH_BASE_SEM)));
+            get_semaphore(moe_tail_finish::address_sem),
+            get_noc_addr(dest & 65535, dest >> 16, get_semaphore(FINISH_BASE_SEM)));
     }
     noc_async_write_barrier();
 
-    for (uint32_t block = 0; block < blocks; ++block) {
+    for (uint32_t block = 0; block < row_blocks; ++block) {
         const auto tensor = TensorAccessor(tensor_args, base + block * stride, tile_bytes);
         for_each_finish_group(block, pair, [&](uint32_t group, uint32_t first, uint32_t) {
             for (uint32_t half = 0; half < 2; ++half) {
                 // Keep three-page CB slots. The second column has only five tiles.
-                const uint32_t count = group && half ? 2 : 3;
-                cb_wait_front(CB_OUTPUT, 3);
+                const uint32_t count = moe_tail_finish::tiles(group, half);
+                cb_wait_front(CB_OUTPUT, moe_tail_finish::slot_tiles);
                 const auto offset = get_read_ptr(CB_OUTPUT);
                 for (uint32_t j = 0; j < count; ++j) {
-                    noc_async_write(offset + j * tile_bytes, tensor.get_noc_addr(first + half * 3 + j), tile_bytes);
+                    noc_async_write(
+                        offset + j * tile_bytes,
+                        tensor.get_noc_addr(first + half * moe_tail_finish::slot_tiles + j),
+                        tile_bytes);
                 }
                 noc_async_writes_flushed();
-                cb_pop_front(CB_OUTPUT, 3);
+                cb_pop_front(CB_OUTPUT, moe_tail_finish::slot_tiles);
             }
         });
     }

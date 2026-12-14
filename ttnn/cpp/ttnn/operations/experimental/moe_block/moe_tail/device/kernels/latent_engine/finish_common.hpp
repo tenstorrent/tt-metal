@@ -7,8 +7,8 @@
 #include "ttnn/cpp/ttnn/operations/experimental/moe_block/common/kernels/moe_block_args.hpp"
 #include "ttnn/cpp/ttnn/operations/experimental/moe_block/moe_tail/device/kernels/latent_engine/engine_common.hpp"
 
-// Both data movers visit the same rows. The last five-tile group stays on the engine.
-constexpr uint32_t blocks = get_named_compile_time_arg_val(moe_tail_named_args::kRowBlocks);
+// Both data movers visit the same rows.
+constexpr uint32_t output_tiles = get_named_compile_time_arg_val(moe_tail_named_args::kOutputTiles);
 constexpr uint32_t second_tile = get_named_compile_time_arg_val(moe_tail_named_args::kSecondFinishTile);
 static_assert((second_tile != 0) == finish_workers);
 
@@ -18,9 +18,8 @@ FORCE_INLINE void for_each_finish_group(uint32_t block, uint32_t pair, F visit) 
         const auto row = step_row_tile(landing_step(step, true, pair), pair);
         const auto out_row =
             moe_block_args::arg(2 + row / row_tiles_per_chunk) * row_tiles_per_chunk + row % row_tiles_per_chunk;
-        const bool last = block + 1 == blocks && step + 1 == max_steps;
-        for (uint32_t group = 0; group < (last ? 1 : finish_groups); ++group) {
-            const auto first = out_row * 56 + (group ? second_tile : 0);
+        for (uint32_t group = 0; group < moe_tail_finish::groups; ++group) {
+            const auto first = out_row * output_tiles + (group ? second_tile : 0);
             visit(group, first, step);
         }
     }
