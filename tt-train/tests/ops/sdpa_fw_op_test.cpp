@@ -2177,7 +2177,7 @@ TEST_F(SDPAForwardTest, SDPAForwardTest_ChunkKnobs_SplitUnits_Backward) {
             cfg);
         auto [dQ, dK, dV, dGate] = metal::sdpa_bw(
             grad_output, fw[0].value(), query, key, value, fw[1].value(), metal::AttentionMaskType::Causal);
-        return Grads{core::to_xtensor(dQ), core::to_xtensor(dK), core::to_xtensor(dV)};
+        return Grads{core::to_xtensor(dQ.value()), core::to_xtensor(dK.value()), core::to_xtensor(dV.value())};
     };
     const Grads split = grads_of({});
     const Grads unsplit = grads_of({.max_pieces = 1U});
