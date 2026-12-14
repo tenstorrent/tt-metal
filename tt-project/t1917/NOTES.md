@@ -81,3 +81,37 @@ Hand-off file: $TTP_RUN_DIR/result.json. Obligation o942: progress every 2 h (fi
   Told times: R3 forward 1 about 16:45 PST (will move: write `ROWS per-forward read, times:`), R4 18:30-20:30 PST,
   R5 sizing note by 17:00 PST.
 - Sent to ltx-rt-mac so far (thread e507442db34a726d): 9d5c056fd3258c96, fa299a315ec95ae9, 6edb6149eaefb97b (adapter).
+
+## 15:08 PST: state after compaction 3 of run 7531 (R1, R2 done; R3 running)
+- Job j1 = broker job 358 (14:43 PST, yyz2-d30u08, tree c1386094baad on build a29b7b89691c, forward-first, dense
+  attention, speed defaults on). Rows in /home/smarton/fasth3/private/t1917/j1/ (cmp-*.txt, pix-*.txt, rows.jsonl);
+  box outputs $Q/out/j1/ (free-fl2v.pt, free-ref2v.pt, fed-ref2v.pt, fedc-ref2v.pt, frames-*.npy). PCC / rel RMS:
+  - arm A fl2v v1.3 (not like for like) free: final video latent 0.6741/0.852, sound 0.3723, pixels 15.99 dB.
+  - arm B ref2v v1.0 free: video model output forward 1-4 0.8459/0.557, 0.8690, 0.8769, 0.8774; latent after forward
+    1-4 0.9998, 0.9984, 0.9868, 0.7521/0.701; sound latent 0.9993, 0.9879, 0.9117, 0.7024; pixels 18.85 dB.
+  - arm B fed in: video output 0.8459/0.557, 0.9978/0.067, 0.9994/0.036, 0.9997/0.025 (forward 1 by latent frames
+    0 / 1-11 / 12-42 / 43-70 / 71: 0.9998, 0.8957, 0.7363, 0.9365, 0.9995); sound 0.9725, 0.9939, 0.9970, 0.9984.
+  - fedc (CPU condition rows too): 0.8417, 0.9979, 0.9993, 0.9997. Noise against the CPU's 1.0000; condition rows 0.999942.
+  First-pass reading: one forward is off, the first. Whether that is the device or half precision: R3 forward 1.
+- Notes sent (texts in state/runs/7531/notes/): FIRST, R1, R1 (2), R2 to the chat and as replies to ltx-rt-mac
+  (ids e3208c33e6296f78, 3397962261a6da95, 88b710e35fd1b1bf, 84674ee2870f1220; before them 9d5c056fd3258c96,
+  fa299a315ec95ae9 = correctness item, 6edb6149eaefb97b = adapter).
+- Updates acked: 14:53 PST (CPU places yyz2-d26u08 and yyz2-c21u08; yyz2-c31u02 only after Quad's free note about
+  16:50 PST), 15:03 PST (six items: note ids in a progress note; serving note --reply 2b6c5549fcdfea25 on adapter
+  files (a)(b)(c); R3 forward 1 row at once; prompt-token padding read from code; job j2 = CPU embeddings, defaults
+  off (name the five), capture-first with ref2v v1.0 as `R1 (3), set-ups:`; a times note `ROWS per-forward read, times:`).
+- R3 RUNNING: yyz2-c21u08, started 15:03:39 PST, detached pid 3658024, T=/mnt/raid/smarton/fasth3-c21u08/cpu1917,
+  OUT=ref-lxr-fl-s44-bf16, CPUs 40-63 (SMT siblings of task 1895's render on 8-31), 24 threads, nice 19, transformer
+  bfloat16, rest fp32, text state of the fp32 run, adapter ref2v v1.0 fetched by the script, venv of task 1792.
+  Log $T/detach/t1917-r3.log, rc $T/detach/t1917-r3.rc. Ledger entry 10678. `--results` is refused with --remote.
+  When forward00.pt exists: x against the fp32 forward00 x, v / va PCC and rel RMS overall and by latent frames,
+  device forward 1 ($Q/out/j1/fed-ref2v.pt on yyz2-d30u08) against it; post `ROWS per-forward read R3 (forward 1)`.
+- Hosts: on yyz2-c21u08 and yyz2-d26u08 logical CPU N and N+32 are siblings; "idle" 40-63 share cores with another
+  task's render on 8-31. yyz2-d26u08 free physical cores: 0,3-7 (logical 0,3-7,32,35-39). `ttp copy` is 2 MB/s.
+- R4 OPEN: device fl files yyz2-d30u08:/mnt/raid/smarton/fasth3-d30u08/t1908/in/{prompt.txt,first.jpg,last.jpg}
+  (prompt sha 94c26bb6) differ from task 1792's Flash first + last request on yyz2-c21u08
+  (/mnt/raid/smarton/fasth3-t1792/in/ex4-prompt.txt sha f5588a0c, first.png, last.png, noise-fl-s42, ref-fl-s42 text
+  state at 107 frames). Pick one request for both sides. On yyz2-d26u08: folder under the home folder, cpu1917.sh's T
+  check (line 36) widened, LANE with links to /home/smarton/fasth3-t1876/{model,lx}, VENV=/home/smarton/fasth3-t1876/venv
+  (model there has no text_encoder: the text state must come from yyz2-c21u08).
+- Still to do: times note, serving note, note-id progress note, padding read, R4 start, job j2, R5 sizing, sheet.
