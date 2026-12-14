@@ -853,3 +853,42 @@ NEXT (the wake after the wait; read the on-pass output tail first):
 - The woken run starts with `bash tt-project/t1740/ended1770.sh` by hand (same script, same exit codes as above,
   safe to run twice): it sends ttproject the render-ended note once and notes `SENT render-ended: <id>`. The rest of
   NEXT above holds unchanged; "read the on-pass output" there means the output of that command.
+
+## Run 7146, 19:00-19:25 PST 12-13: the forwards ended, a detached driver takes the end of the render
+
+- Woken because the probe `wait1770.sh` exited 255 on a short ssh drop (19:00 PST; ssh answered again 19:01 PST).
+  The probe now answers a failing ssh with its waiting line and exit 1 (it is no longer the wait's probe, see below).
+- Hold 39 on yyz2-c31u02 (update of 16:22 PST) was lifted at 16:19:51 PST (`~/.tt-project/fleet-holds.json`); no
+  minute was lost, so no `HELD c31u02:` note is owed.
+- Render lxlong243b at 19:01 PST: all 4 forwards ended 18:47:30 PST (165.40 / 155.83 / 167.80 / 133.11 min, 10 h 22 min
+  in all); final video latents (1, 24, 72, 48, 84), std 1.9995, tensor sha256 ef111910482b071f; the VAE decode runs
+  (pid 2605648 on the box), expected end about 19:45-19:50 PST.
+- Copied off the box at 19:03 PST into /home/smarton/fasth3/data/t1740/lx243/early/: final-latents.pt (27,870,867
+  bytes), render.log, progress.jsonl, run.log. The driver below adds forward00-03.pt, noise-*.pt and text-state.pt
+  (sha256 against the box; mark `early/COPIED`). A lost decode can be redone from these on another host.
+- Our folder on the box (looked at 19:10 PST): 66 G, 63 G of it `dl` (the downloaded model files), all files ours,
+  `lnk/venv` and `model/*` are links (rm does not follow them).
+- Copies from the box run at about 1.4 MB/s through `ttp copy -- rsync` (the bridge copy lane).
+- Detached driver `tt-project/t1740/end1770.sh` (started 19:17 PST, job end1770 of run 7146, log
+  tt-project/state/runs/7146/end1770.log, stage files in /home/smarton/fasth3/data/t1740/lx243/end/): 0 the early
+  copy; 1 a look a minute at the render's rc file (still running at 20:20 PST: exit 5); 2 `FETCH_ONLY=1 lx243.sh`
+  (frames.tar, final latents, record; FILES.sha256); 3 `ended1770.sh` (note to ttproject, `SENT render-ended:`);
+  4 removal of /mnt/raid/smarton/fasth3-t1740 on the box (only when 0 and 2 passed, nothing uses it, all files ours;
+  mark `end/GONE`); 5 if no process with fasth3 in its command line runs there: the reply to Quad's note
+  dab26b34338cddb6 (id in lx243/quad-note.id) and `SENT render-ended quad:`; 6 `lx243.sh` (encode, dark96.py,
+  darkL.py rows). Exit 0 all stages ran; 4 render failed or gone; 5 slip; 7 fetch not complete.
+- hb1770b: stop file touched 19:19 PST (it ends at its next round, about 19:20 PST), so nothing of ours looks at the
+  box after the notes.
+
+NEXT (the wake after `ttp detach --check tt-project/state/runs/7146/end1770.rc`):
+1. Read tt-project/state/runs/7146/end1770.log. Any stage it left to the run: do it by hand in the driver's order
+   (ttproject note: `bash tt-project/t1740/ended1770.sh`; removal and Quad note: the blocks of end1770.sh). After the
+   Quad note nothing of ours touches the box until Quad's free note (a removal still owed then waits for it; ledger
+   9900 ends 05:45 PST 12-14).
+   Exit 5: read the decode's state once, send ttproject and Quad the new end time once, start the driver again.
+   Exit 4: last 20 log lines and first error line; the decode can be redone from early/final-latents.pt elsewhere.
+2. Read /home/smarton/fasth3/data/t1740/lx243/rows.txt and b1.txt: B1 at frames 8 / 24 / 96 / 194 against +2.0,
+   beside ours (+2.10 / +2.10 / +2.45 full range; +1.7 / +1.7 / +2.1 limited range: say which range). Note `ROWS swap
+   next:`, reply to sulphur (`ttp note --reply 2d7faed7a749c5f4`, under 1000 characters, ending [Authored by AI]).
+3. `ttp machines change close 9900 --why "..."` once `end/GONE` exists; `ttp obligation receipt o772`; result.json
+   `done`, `no_push`, `message` = the 10 s reference row and what it means for v1.3 against v1.2.

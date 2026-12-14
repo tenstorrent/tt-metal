@@ -7,12 +7,12 @@
 cd /home/smarton/fasth3/tt-metal || exit 1
 D=/home/smarton/fasth3/data/t1740/lx243; H=yyz2-c31u02; RD=/mnt/raid/smarton/fasth3-t1740/out-n243; N=243
 PIC=/home/smarton/fasth3/data/t1431/frames/ex4-first.png; PY=python_env/bin/python; CPU=tt-project/harness/bin/fasth3-cpu
-T=tt-project/harness/bin/ttp; REF=$D/ref-lx-n$N-s44.mp4; L=ref-lx243
+T=/home/smarton/fasth3/tt-metal/tt-project/harness/bin/ttp; REF=$D/ref-lx-n$N-s44.mp4; L=ref-lx243
 mkdir -p $D/in
 if [ ! -e $D/in/CHECKED ]; then
   rc=1
   for try in 1 2 3 4; do
-    $T lock --cpu $H -- timeout 270 rsync -a --partial --inplace -e "ssh -o BatchMode=yes -o ConnectTimeout=12" \
+    $T lock --cpu $H -- $T copy -- rsync -a --partial --inplace --timeout=120 -e "ssh -o BatchMode=yes -o ConnectTimeout=12" \
       $H:$RD/FILES.sha256 $H:$RD/record.json $H:$RD/render.log $H:$RD/progress.jsonl $H:$RD/final-latents.pt $H:$RD/frames.tar $D/in/
     rc=$?; [ $rc = 0 ] && break
     echo "fetch: try $try not complete (rc $rc), $(du -s --block-size=1M $D/in | cut -f1) MB here"
@@ -21,6 +21,7 @@ if [ ! -e $D/in/CHECKED ]; then
   (cd $D/in && sha256sum -c FILES.sha256 > sha.txt 2>&1) || { echo "fetch: sha256 differs: $(grep -v ': OK' $D/in/sha.txt | head -3 | tr '\n' ' ')"; exit 2; }
   touch $D/in/CHECKED; echo "fetch: files equal to FILES.sha256"
 fi
+[ -z "${FETCH_ONLY:-}" ] || exit 0   # end1770.sh: the fetch first, the reads after its notes
 if [ ! -s $REF ]; then
   n=$(tar -tf $D/in/frames.tar | grep -c -E '^frames/[0-9]{4}\.png$'); t=$(tar -tf $D/in/frames.tar | grep -c -v -E '^frames/$')
   [ "$n" = $N ] && [ "$t" = $N ] || { echo "untar: $n numbered png of $t entries, expected $N of $N"; exit 3; }
