@@ -45,10 +45,8 @@ public:
         x_loaded = x_gather_word + kFlagBytes * (2 + 2 * model.gather_links);
         router_arrival0 = word("slot_words");
         local_logit_counters = word("rt");
-        const std::vector<std::string> planner_word_keys = {
-            "calls_p", "calls_p2", "go", "go2", "parts", "ex", "ex2", "rows", "rows2"};
-        for (uint32_t i = 0; i < planner_word_keys.size(); ++i) {
-            routing_words[planner_word_keys[i]] = word("ra_p") + kFlagBytes * i;
+        for (uint32_t i = 0; i < model.planner_word_keys.size(); ++i) {
+            routing_words[model.planner_word_keys[i]] = word("ra_p") + kFlagBytes * i;
         }
         routing_words["c0"] = word("ra_c");
         routing_words["c1"] = word("ra_c") + kFlagBytes;
@@ -258,7 +256,7 @@ private:
     }
     std::function<Args(uint32_t)> planner_args() const;
     Args routing_output_writer_args(uint32_t router_core_index) const;
-    Args planner_risc_args(uint32_t core_index, uint32_t risc) const;  // (rows word, planner base, planner_args)
+    Args planner_core_args(uint32_t core_index) const;
     // (the first marked: its kernel opens the connection with build_from_args on the runtime args the args table keeps)
     Args fabric_connection_args(const Coord& peer, uint32_t link, const CoreCoord& core) {
         std::vector<uint32_t> words;

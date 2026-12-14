@@ -198,18 +198,15 @@ constexpr uint32_t link_port_words = 8;  // (the port of each (direction, link):
 //   [0] the routing rows' address, [1] the exchange slots', [2] / [3] the arrival counters (even / odd call),
 //   [4] the call counter word, [5] counts', [6] regions', [7] token index', [8] table's, [9] the plan's address,
 //   [10] link_port_words ports, then first_hop_words first-hop words, my instance, (x, y) of every instance's core,
-//   every instance's region base, exchange semaphore, go semaphore, per destination chip (x, y, packet buffer), per
-//   served port (x, y, semaphore), the ports' ready semaphore (the sender's, skipped), my go, parts, exchange
-//   semaphores, the planner helper flag.
+//   every instance's region base, per destination chip (x, y, packet buffer), per served port (x, y, semaphore),
+//   the common go, parts and exchange semaphores, then the planner helper flag.
 struct InstanceArgs {
     static constexpr uint32_t link_ports_at = 10;
     static constexpr uint32_t first_hops_at = link_ports_at + link_port_words;
     static constexpr uint32_t instance_at = first_hops_at + first_hop_words;
     static constexpr uint32_t instance_cores_at = instance_at + 1;
     static constexpr uint32_t instance_bases_at = instance_cores_at + 2 * instances;
-    static constexpr uint32_t instance_exchange_semaphores_at = instance_bases_at + instances;
-    static constexpr uint32_t instance_go_semaphores_at = instance_exchange_semaphores_at + instances;
-    static constexpr uint32_t destinations_at = instance_go_semaphores_at + instances;
+    static constexpr uint32_t destinations_at = instance_bases_at + instances;
     static constexpr uint32_t ports_at = destinations_at + 3 * num_chips;
 
     const volatile tt_l1_ptr uint32_t* words = nullptr;
@@ -221,11 +218,11 @@ struct InstanceArgs {
     // chip's common args
     // (head_program.cpp chip_values), so they are run-time values, read here once
     uint32_t my_chip = 0, my_first_expert = 0, chip_ports = 0, served_ports = 0;
-    // (the semaphores: past the served ports and the ports' ready semaphore)
-    uint32_t semaphores_at() const { return ports_at + 3 * served_ports + 1; }
+    // Every planner uses the same local semaphore addresses.
+    uint32_t semaphores_at() const { return ports_at + 3 * served_ports; }
     uint32_t go_semaphore = 0, parts_semaphore = 0, exchange_semaphore = 0;
-    // The NCRISC helps stage outgoing entries and places my upper experts (its BRISC's instance, no NCRISC instance:
-    // the host's flag after the semaphores); the router output writer turns the flag into the word the NCRISC polls
+    // On a router core the NCRISC helps stage entries and place rows. The output
+    // writer supplies its local mailbox. Dedicated planner cores work alone.
     uint32_t planner_helper = 0, planner_helper_word = 0;
     RouterPaddingArgs padding{};  // (padded_chunk only)
     // the arrival counter of a call of this parity (every chip's packet counted)
@@ -237,10 +234,6 @@ struct InstanceArgs {
     uint32_t instance_x(uint32_t other) const { return words[instance_cores_at + 2 * other]; }
     uint32_t instance_y(uint32_t other) const { return words[instance_cores_at + 2 * other + 1]; }
     uint32_t instance_base(uint32_t other) const { return words[instance_bases_at + other]; }
-    uint32_t instance_exchange_semaphore(uint32_t other) const {
-        return words[instance_exchange_semaphores_at + other];
-    }
-    uint32_t instance_go_semaphore(uint32_t other) const { return words[instance_go_semaphores_at + other]; }
     // per destination chip: its port core (x, y) and its packet buffer's address there
     uint32_t destination_x(uint32_t chip) const { return words[destinations_at + 3 * chip]; }
     uint32_t destination_y(uint32_t chip) const { return words[destinations_at + 3 * chip + 1]; }
@@ -570,8 +563,7 @@ FORCE_INLINE void plan_instance(const InstanceArgs& args, uint32_t region_base) 
             noc_semaphore_wait_min(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(arrival_counter), num_chips);
             noc_semaphore_inc(get_noc_addr(arrival_counter), 0u - num_chips);
             for (uint32_t other = 1; other < instances; ++other) {
-                noc_semaphore_inc(
-                    get_noc_addr(args.instance_x(other), args.instance_y(other), args.instance_go_semaphore(other)), 1);
+                noc_semaphore_inc(get_noc_addr(args.instance_x(other), args.instance_y(other), args.go_semaphore), 1);
             }
         } else {
             noc_semaphore_wait(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(args.go_semaphore), 1);
@@ -710,9 +702,7 @@ FORCE_INLINE void plan_instance(const InstanceArgs& args, uint32_t region_base) 
     noc_async_write_barrier();
     for (uint32_t other = 0; other < instances; ++other) {
         if (other != instance) {
-            noc_semaphore_inc(
-                get_noc_addr(args.instance_x(other), args.instance_y(other), args.instance_exchange_semaphore(other)),
-                1);
+            noc_semaphore_inc(get_noc_addr(args.instance_x(other), args.instance_y(other), args.exchange_semaphore), 1);
         }
     }
     noc_semaphore_wait(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(args.exchange_semaphore), instances - 1);

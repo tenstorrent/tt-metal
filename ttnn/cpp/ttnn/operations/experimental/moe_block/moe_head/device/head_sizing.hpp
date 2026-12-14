@@ -349,28 +349,14 @@ RoutingSizes routing_exchange_sizes(
 // written through (a read through the other NoC's endpoint can return the page's previous contents after the write's
 // ack: the BH DRAM cross-port stale read). One NOC1 RISC a core (two RISCs on one NoC share its counters).
 // planner_base(instance): its region's offset.
-struct PlannerSlot {
-    bool router;    // a router core's (else a planner-only core's)
-    uint32_t core;  // its index among the router / the planner-only cores
-    uint32_t risc;  // 0 BRISC, 1 NCRISC (its region: the core's risc-th)
-};
-inline PlannerSlot planner_slot(uint32_t instance, uint32_t num_router_cores, uint32_t num_planner_only_cores) {
-    if (instance < num_planner_only_cores) {
-        return {false, instance, 0};
-    }
-    instance -= num_planner_only_cores;
-    // (place_planner: instances <= num_router_cores + num_planner_only_cores - one instance a core)
-    return {true, instance % num_router_cores, 0};
-}
 struct PlannerPlace {
     bool ok = false;
     uint32_t planner_instances = 0;
     RoutingSizes sizes{};
     int64_t step = 0, router_region_start = 0;
-    uint32_t num_router_cores = 0, num_planner_only_cores = 0;
+    uint32_t num_planner_only_cores = 0;
     int64_t planner_base(uint32_t instance) const {
-        const auto slot = planner_slot(instance, num_router_cores, num_planner_only_cores);
-        return (slot.router ? router_region_start : 0) + int64_t(slot.risc) * step;
+        return instance < num_planner_only_cores ? 0 : router_region_start;
     }
 };
 PlannerPlace place_planner(
@@ -384,7 +370,7 @@ PlannerPlace place_planner(
     int64_t router_bytes,
     int64_t arena,
     uint32_t num_planner_only_cores = 0);
-// The routing planner's instances at most, one a core (place_planner, planner_slot), and so the planner-only cores a
+// The routing planner's instances at most, one a core (place_planner), and so the planner-only cores a
 // head takes at most (row blocks: planner_only_cores) - under routing_exchange_sizes' 16 instances. (source not
 // recorded) TODO: record where 14 comes from
 inline constexpr uint32_t kPlannerCores = 14;

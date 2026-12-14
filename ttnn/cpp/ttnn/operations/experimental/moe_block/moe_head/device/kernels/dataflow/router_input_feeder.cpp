@@ -8,8 +8,7 @@
 //  - reads the router bias and expert index tiles from DRAM into CBs 5 / 11 (once a call)
 //  - waits for all local and remote partials, then publishes the ready page to the compute
 //  - builds tokens 8 .. 15 of the joint routing rows in L1 once the top-K is done
-//  - waits for its rows word, then routing_planner::plan if the host gave it an instance (planner_slot currently
-//    places every instance on a BRISC)
+//  - helps the BRISC stage and place routes when this core has a planner
 #include "ttnn/cpp/ttnn/operations/experimental/moe_block/moe_head/device/kernels/row_block.hpp"
 #include "ttnn/cpp/ttnn/operations/experimental/moe_block/common/kernels/tile_bytes.hpp"
 #include "ttnn/cpp/ttnn/operations/experimental/moe_block/moe_head/device/kernels/router_common.hpp"
@@ -29,9 +28,6 @@ constexpr uint32_t top_k = get_named_compile_time_arg_val(names::kTopK);
 constexpr uint32_t router_iterations = get_named_compile_time_arg_val(names::kRouterIterations);
 // (a padded forward: the BRISC's live row tiles reach the compute through the ready page)
 constexpr bool padded_chunk = get_named_compile_time_arg_val(names::kPaddedChunk) != 0;
-// (the routing exchange: every router core's rows count)
-constexpr uint32_t routing_exchange_router_row_tiles =
-    get_named_compile_time_arg_val(names::kRoutingExchangeRouterRowTiles);
 // (the accessors' positional compile-time args: the bias's, the expert index's, then the routing kernels')
 constexpr auto bias_accessor_args = TensorAccessorArgs<0>();
 constexpr auto expert_index_accessor_args = TensorAccessorArgs<bias_accessor_args.next_compile_time_args_offset()>();
@@ -51,18 +47,12 @@ struct InputFeederArgs {
     uint32_t rows_l1;       // the joint routing rows
     uint32_t scale_bits;    // the route scale's fp32 bits
     uint32_t scores_l1;     // exact scores in HOLD
-    // (the routing exchange, after the tail: my planner rows word, my planner instance's region (0: none here), then
-    // routing_planner's args)
-    uint32_t planner_rows_word;
-    uint32_t planner_region_base;
-    uint32_t planner_helper;  // (no instance here: my BRISC's instance shares staging and placement)
-    routing_planner::PlannerArgs planner;
+    uint32_t planner_helper;
     uint32_t engine_done_semaphore_address;  // (common [1])
 };
 InputFeederArgs read_input_feeder_args(const volatile tt_l1_ptr uint32_t* args, const RouterCommonArgs& common_args) {
     constexpr uint32_t tail_at = 3;
     constexpr uint32_t planner_at = tail_at + 5;
-    const uint32_t planner_region_base = args[planner_at + 1];
     return InputFeederArgs{
         args[0],
         args[1],
@@ -73,12 +63,6 @@ InputFeederArgs read_input_feeder_args(const volatile tt_l1_ptr uint32_t* args, 
         args[tail_at + 3],
         args[tail_at + 4],
         args[planner_at],
-        planner_region_base,
-        planner_region_base ? 0u : args[planner_at + 2],
-        // (no instance here: no planner args follow)
-        planner_region_base
-            ? routing_planner::read_planner_args(args + planner_at + 2, moe_block_args::common_pointer(2))
-            : routing_planner::PlannerArgs{},
         common_args.engine_done_semaphore_address};
 }
 
@@ -203,15 +187,9 @@ void process_row_block(const InputFeederArgs& args, uint32_t block) {
         // (the live row tiles read: zero for the next row block's BRISC write - see the top)
         *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(args.done_words + router_done_words::kLiveRowTiles) = 0;
     }
-    {  // the second planner instance on this core (the routing exchange + planner: always here)
-        noc_semaphore_wait(
-            reinterpret_cast<volatile tt_l1_ptr uint32_t*>(args.planner_rows_word), routing_exchange_router_row_tiles);
-        *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(args.planner_rows_word) = 0;
-        if (args.planner_region_base) {  // (no instance here when the chip has fewer experts than planner RISCs)
-            routing_planner::plan(args.planner, args.planner_region_base);
-        } else if (args.planner_helper) {
-            routing_planner::planner_helper(args.done_words + router_done_words::kPlannerHelper);
-        }
+    // The BRISC waits for all rows before publishing the helper's first task.
+    if (args.planner_helper) {
+        routing_planner::planner_helper(args.done_words + router_done_words::kPlannerHelper);
     }
 }
 

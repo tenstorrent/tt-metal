@@ -174,11 +174,9 @@ std::string cores_check(
         num_planner_only_cores);
     const uint32_t planner_instances = placement.planner_instances;
     if (!placement.ok) {
-        const int64_t regions_per_core = ceil_div(std::max<uint32_t>(planner_instances, 1), num_router_cores);
-        const std::string what = !placement.sizes.reason.empty()
-                                     ? placement.sizes.reason
-                                     : to_text(regions_per_core) + " region(s) of " + kilobytes(placement.step) +
-                                           " KB past " + kilobytes(placement.router_region_start) + " KB";
+        const std::string what = !placement.sizes.reason.empty() ? placement.sizes.reason
+                                                                 : kilobytes(placement.step) + " KB past " +
+                                                                       kilobytes(placement.router_region_start) + " KB";
         return "routing planner: " + what + " > the arena's " + kilobytes(arena) + " KB";
     }
     const auto paths = routing_paths(shape.sp_rows, tp_size, ring, links, shape.first_hops);
@@ -202,11 +200,16 @@ std::string cores_check(
                " KB > the arena's " + kilobytes(arena_cap) + " KB";
     }
     arena = std::max({arena, align_to_64(port_bytes), align_to_64(2 * int64_t(max_y_packets) * slot_bytes)});
-    const int64_t planner_args_length =
-        26 + 5 * int64_t(planner_instances) + 3 * int64_t(num_chips) + 3 * int64_t(max_senders);
+    // Mirror ChipProgram::planner_args. The per-instance table holds only x, y and region base.
+    const int64_t planner_args_length = 10 + 8 + ceil_div(num_chips, 16) + 1 + 3 * int64_t(planner_instances) +
+                                        3 * int64_t(num_chips) + 3 * int64_t(max_senders) + 4;
+    const int64_t iteration_args =
+        layout.router_iterations > 1 ? 8 + 2 * links + layout.engine_columns + layout.engine_rows : 0;
+    const int64_t writer_args = 10 + iteration_args + 2 + 2 * (num_router_cores + num_planner_only_cores);
     const std::vector<std::pair<std::string, int64_t>> runtime_args_counts = {
-        {"BRISC", 1 + 10 + 3 + 2 * int64_t(num_router_cores) + planner_args_length},
-        {"NCRISC", 2 * int64_t(tp_size) + 10 + (num_router_cores < planner_instances ? 2 + planner_args_length : 2)},
+        {"BRISC", writer_args + (planner_instances > num_planner_only_cores ? planner_args_length : 0)},
+        {"planner BRISC", 2 + planner_args_length},
+        {"NCRISC", 9},
         {"compute", tp_size + 9},
     };
     std::string too_many;

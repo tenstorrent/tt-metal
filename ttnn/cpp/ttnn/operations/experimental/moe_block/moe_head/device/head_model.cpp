@@ -751,7 +751,7 @@ std::vector<HeadWordsSpec> head_words(const HeadModel& model) {
         // (the logits arrivals: a word a peer slot, TP - 1)
         {"slot_words", cells(model.router_cores), kFlagWords * std::max<uint32_t>(1, model.tp_size - 1)},
         {"ra_c", cells({model.first_planner_core()}), kFlagWords * 2},
-        {"ra_p", cells(model.planner_cores), kFlagWords * 9},
+        {"ra_p", cells(model.planner_cores), kFlagWords * u32(model.planner_word_keys.size())},
         {"ra_s", cells(ports_and_watcher), kFlagWords * 4},
         // (the Y hello word: one flag, 64 B taken)
         {"yhello", cells({model.watcher}), 16},

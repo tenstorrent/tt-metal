@@ -1839,7 +1839,6 @@ PlannerPlace place_planner(
     int64_t arena,
     uint32_t num_planner_only_cores) {
     PlannerPlace place;
-    place.num_router_cores = num_router_cores;
     place.num_planner_only_cores = num_planner_only_cores;
     const int64_t rows_capacity = routing_worst_rows(num_chips, tokens_per_chip, top_k, experts_per_chip);
     uint32_t instances =
@@ -1848,14 +1847,9 @@ PlannerPlace place_planner(
         place.sizes = routing_exchange_sizes(
             num_chips, tokens_per_chip, top_k, experts_per_chip, accumulators, rows_capacity, instances);
         place.step = align_to_64(place.sizes.planner_l1_bytes);
-        // (the regions a planner-only core and a router core hold at most)
-        const int64_t planner_only_core_regions = num_planner_only_cores && instances ? 1 : 0;
-        const int64_t router_core_instances =
-            std::max<int64_t>(0, int64_t(instances) - int64_t(num_planner_only_cores));
-        const int64_t router_core_regions = ceil_div(router_core_instances, int64_t(num_router_cores));
-        place.router_region_start = router_core_regions * place.step <= overlay ? 0 : align_to_64(router_bytes);
-        if (place.sizes.fits && place.router_region_start + router_core_regions * place.step <= arena &&
-            planner_only_core_regions * place.step <= arena) {
+        const bool uses_routers = instances > num_planner_only_cores;
+        place.router_region_start = uses_routers && place.step > overlay ? align_to_64(router_bytes) : 0;
+        if (place.sizes.fits && place.router_region_start + place.step <= arena) {
             place.ok = true;
             place.planner_instances = instances;
             return place;

@@ -7,6 +7,8 @@
 // Built once a configuration (make_head_model, head_model.cpp). Internal to moe_head.
 #pragma once
 
+#include <array>
+
 #include "head_program_common.hpp"
 
 namespace ttnn::operations::experimental::moe_block::moe_head {
@@ -87,26 +89,21 @@ public:
     std::map<std::pair<uint32_t, uint32_t>, XDirection> ties;  // (from, to) of a ring's far side -> the fabric's way
     // router
     std::vector<CoreCoord> router_cores;
-    // the routing planner's cores: the router cores, then (row blocks) planner-only cores - an instance on
-    // the core and RISC instance_slot(instance) gives
+    static constexpr std::array<const char*, 5> planner_word_keys = {"calls_p", "go", "parts", "ex", "rows"};
+    // Router cores precede dedicated planner cores in the grid list. Assign
+    // instances to the dedicated cores first, one BRISC per core.
     std::vector<CoreCoord> planner_cores;
-    uint32_t num_planner_only_cores = 0;  // planner-only cores (planner_cores past the router cores)
-    // an instance's planner core (planner_cores index) and RISC (head_sizing planner_slot)
-    std::pair<uint32_t, uint32_t> instance_slot(uint32_t instance) const {
-        const auto slot = planner_slot(instance, u32(router_cores.size()), num_planner_only_cores);
-        return {slot.router ? slot.core : u32(router_cores.size()) + slot.core, slot.risc};
+    uint32_t num_planner_only_cores = 0;
+    uint32_t instance_core(uint32_t instance) const {
+        return instance < num_planner_only_cores ? u32(router_cores.size()) + instance
+                                                 : instance - num_planner_only_cores;
     }
-    // the instance on planner_cores[core]'s RISC risc, or -1
-    int32_t instance_at(uint32_t core, uint32_t risc) const {
-        for (uint32_t instance = 0; instance < planner_instances; ++instance) {
-            if (instance_slot(instance) == std::make_pair(core, risc)) {
-                return int32_t(instance);
-            }
-        }
-        return -1;
+    int32_t instance_at(uint32_t core) const {
+        const uint32_t routers = u32(router_cores.size());
+        const uint32_t instance = core < routers ? core + num_planner_only_cores : core - routers;
+        return instance < planner_instances ? int32_t(instance) : -1;
     }
-    // instance 0's core: the routing packets' arrival counters, the planners' parts
-    CoreCoord first_planner_core() const { return planner_cores[instance_slot(0).first]; }
+    CoreCoord first_planner_core() const { return planner_cores[instance_core(0)]; }
     uint32_t router_row_tiles = 0, router_k_tiles = 0, expert_tiles = 0, top_k = 0, router_cores_per_link = 1;
     // router iterations (HeadLayout.router_iterations): the router stage over router_row_tiles_per_iteration =
     // router_row_tiles / router_iterations of my owned row tiles at a time, one router core each

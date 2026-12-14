@@ -6,7 +6,7 @@
 // Runs on: router cores, RISCV_0 (BRISC), NoC 1
 // Responsibilities:
 //  - builds tokens 0 .. 7 of the joint routing rows, waits for the other shares, writes the owner page to the routing
-//    rows in DRAM, then +1 on every planner core's rows words; writes the compute's route words to DRAM
+//    rows in DRAM, then +1 on the planners' rows counter; writes the compute's route words to DRAM
 //  - padded chunk: reads actual_start / actual_end from DRAM, publishes the live row tiles, zero routes for padding
 //  - router iterations: +1 on the ports' and router core 0's iteration words; router core 0 tells the matmul cores go
 //  - once every router core's rows are in, routing_planner::plan (reads the exchange's DRAM slots; writes counts /
@@ -71,10 +71,9 @@ struct OutputWriterArgs {
     const volatile tt_l1_ptr uint32_t* engine_column_noc_x;
     uint32_t engine_rows;  // the matmul cores' rows, then their NoC y's
     const volatile tt_l1_ptr uint32_t* engine_row_noc_y;
-    // the routing exchange (after the iteration args): every planner core's rows words, my planner instance's region
+    // the routing exchange (after the iteration args): the planners' rows counter, my planner instance's region
     // (0: none here), the planner cores' NoC (x, y) [routing_exchange_router_cores], then routing_planner's args
     uint32_t planner_rows_word;
-    uint32_t planner_second_rows_word;
     uint32_t planner_region_base;
     const volatile tt_l1_ptr uint32_t* planner_core_noc;
     routing_planner::PlannerArgs planner;
@@ -112,12 +111,11 @@ OutputWriterArgs read_output_writer_args(const volatile tt_l1_ptr uint32_t* args
     }
     constexpr uint32_t routing_at = 10 + router_iteration_args;
     result.planner_rows_word = args[routing_at];
-    result.planner_second_rows_word = args[routing_at + 1];
-    result.planner_region_base = args[routing_at + 2];
-    result.planner_core_noc = args + routing_at + 3;
+    result.planner_region_base = args[routing_at + 1];
+    result.planner_core_noc = args + routing_at + 2;
     if (result.planner_region_base) {  // (no instance here: no planner args follow)
         result.planner = routing_planner::read_planner_args(
-            args + routing_at + 3 + 2 * routing_exchange_router_cores, moe_block_args::common_pointer(2));
+            args + routing_at + 2 + 2 * routing_exchange_router_cores, moe_block_args::common_pointer(2));
         // (my NCRISC helps stage and place entries if the host says: it polls this word)
         routing_planner::set_planner_helper_word(result.planner, result.done_words + router_done_words::kPlannerHelper);
     }
@@ -309,12 +307,9 @@ void process_row_block(const OutputWriterArgs& args, uint32_t block) {
                 iterating ? owner_page + iteration * router_row_tiles_per_iteration : owner_page),
             tt::constants::TILE_HEIGHT * sizeof(uint32_t) * top_k);  // (my row tile of iteration `iteration`)
         noc_async_write_barrier();
-        {  // (my rows of this iteration are written: every router core's two planner RISCs told - always here)
-            for (uint32_t core = 0; core < routing_exchange_router_cores; ++core) {
-                const uint32_t noc_x = args.planner_core_noc_x(core), noc_y = args.planner_core_noc_y(core);
-                noc_semaphore_inc(get_noc_addr(noc_x, noc_y, args.planner_rows_word), 1);
-                noc_semaphore_inc(get_noc_addr(noc_x, noc_y, args.planner_second_rows_word), 1);
-            }
+        for (uint32_t core = 0; core < routing_exchange_router_cores; ++core) {
+            noc_semaphore_inc(
+                get_noc_addr(args.planner_core_noc_x(core), args.planner_core_noc_y(core), args.planner_rows_word), 1);
         }
         if (iteration + 1 < router_iterations) {  // (not the last iteration: its route words now - the L1 is reused -
                                                   // then this core is free)
