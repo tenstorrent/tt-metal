@@ -180,7 +180,7 @@ def test_conv2d_fixed_slices(device, case):
     print(f"new program-cache entries per size: {entries}")
     # The first size builds the layer's programs and prepares the weights. After
     # it, every program is reused, the final flatten's too, as its
-    # RUNTIME_SHAPES mode serves every shape, also with fewer output tiles than
+    # RUNTIME_ROWS mode serves every shape, also with fewer output tiles than
     # cores.
     assert entries[1:] == [0] * (len(entries) - 1), entries
 

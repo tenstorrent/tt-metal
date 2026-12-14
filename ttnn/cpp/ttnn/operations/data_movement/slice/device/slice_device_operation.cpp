@@ -602,7 +602,8 @@ SliceDeviceOperation::tensor_return_value_t slice(
     const std::optional<uint32_t>& num_devices,
     const std::optional<CoreRangeSet>& sub_core_grids,
     const std::optional<Tensor>& preallocated_output,
-    bool output_mem_config_inherited) {
+    bool output_mem_config_inherited,
+    bool runtime_rows) {
     using OperationType = ttnn::prim::SliceDeviceOperation;
     const auto attributes = [&](const tt::tt_metal::MemoryConfig& mem_config, bool inherited) {
         return OperationType::operation_attributes_t{
@@ -614,7 +615,8 @@ SliceDeviceOperation::tensor_return_value_t slice(
             slice_dim,
             num_devices,
             sub_core_grids,
-            inherited};
+            inherited,
+            runtime_rows};
     };
     return ttnn::operations::data_movement::launch_with_aligned_shard_rows(
         input,

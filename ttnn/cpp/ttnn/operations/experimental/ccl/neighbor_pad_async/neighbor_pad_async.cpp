@@ -22,7 +22,7 @@ ttnn::Tensor neighbor_pad_async(
     const std::optional<ttnn::Tensor>& persistent_output_buffer,
     uint32_t logical_h,
     uint32_t t_front_pad,
-    bool runtime_shapes) {
+    bool runtime_shape) {
     TT_FATAL(!dim.empty() && dim.size() <= 2, "dim must have 1 or 2 elements, got {}", dim.size());
     const size_t num_dims = dim.size();
     for (size_t i = 0; i < num_dims; i++) {
@@ -90,7 +90,7 @@ ttnn::Tensor neighbor_pad_async(
         persistent_output_buffer,
         logical_h,
         t_front_pad,
-        runtime_shapes);
+        runtime_shape);
 }
 
 }  // namespace ttnn::experimental

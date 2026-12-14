@@ -153,7 +153,7 @@ Tensor NeighborPadAsyncDeviceOperation::create_output_tensors(
 
 ttsl::hash::hash_t NeighborPadAsyncDeviceOperation::compute_program_hash(
     const operation_attributes_t& args, const tensor_args_t& tensor_args) {
-    // runtime_shapes is not among the hashed attributes, so this is the default
+    // runtime_shape is not among the hashed attributes, so this is the default
     // hash.
     if (!neighbor_pad_async_is_shape_free(args, tensor_args)) {
         return ttsl::hash::hash_objects_with_default_seed(
@@ -214,7 +214,7 @@ Tensor neighbor_pad_async(
     const std::optional<Tensor>& persistent_output_buffer,
     uint32_t logical_h,
     uint32_t t_front_pad,
-    bool runtime_shapes) {
+    bool runtime_shape) {
     using OperationType = ttnn::experimental::prim::NeighborPadAsyncDeviceOperation;
 
     auto* mesh_device = input_tensor.device();
@@ -246,7 +246,7 @@ Tensor neighbor_pad_async(
         persistent_output_buffer.has_value(),
         logical_h,
         t_front_pad,
-        runtime_shapes);
+        runtime_shape);
 
     auto tensor_args =
         OperationType::tensor_args_t{.input_tensor = input_tensor, .preallocated_output = persistent_output_buffer};

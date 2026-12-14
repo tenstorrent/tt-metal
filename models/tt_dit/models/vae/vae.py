@@ -49,10 +49,10 @@ class VaeContext:
     group_norm_max_block_rows: int | None = None
     # Layout conversions of interleaved bfloat16 and float32 activations,
     # row-major upsamples and the convs' halo exchange use one program for every
-    # image size (`runtime_shapes=True` of `ttnn.to_layout`, `ttnn.upsample` and
+    # image size (`runtime_rows=True` of `ttnn.to_layout`, `runtime_shape=True` of `ttnn.upsample` and
     # `ttnn.experimental.neighbor_pad_async`), at more host time per call.
     # Sharded and other activations keep a program per size.
-    runtime_shapes: bool = False
+    runtime_shape: bool = False
 
 
 @dataclass(frozen=True)
@@ -83,7 +83,7 @@ def _all_gather_hw(ctx: VaeContext, x: ttnn.Tensor) -> ttnn.Tensor:
         return x
     assert ctx.ccl_manager is not None
     if x.layout != ttnn.TILE_LAYOUT:
-        x = ttnn.to_layout(x, ttnn.TILE_LAYOUT, runtime_shapes=ctx.runtime_shapes)
+        x = ttnn.to_layout(x, ttnn.TILE_LAYOUT, runtime_rows=ctx.runtime_shape)
     if ctx.h_factor > 1:
         x = ctx.ccl_manager.all_gather(x, dim=1, mesh_axis=ctx.h_mesh_axis, use_hyperparams=True)
     if ctx.w_factor > 1:
@@ -162,10 +162,12 @@ def _all_gather_tokens(ctx: VaeContext, x: ttnn.Tensor) -> ttnn.Tensor:
     assert ctx.ccl_manager is not None
     # T follows the image size, and CCLManager's hyperparameters, whose worker
     # count is compiled into the gather's kernels, change at T = 512, within
-    # FLUX.2's size range on a BH Galaxy. A VAE with runtime_shapes uses the
-    # large-row ones at every T; the others keep choosing by T.
-    rows = AG_LARGE_ROWS if ctx.runtime_shapes else None
-    gather = dict(dim=2, use_hyperparams=True, hyperparam_rows=rows)
+    # FLUX.2's size range on a BH Galaxy. A VAE with runtime_shape uses the
+    # large-row ones at every T; the others keep choosing by T. When T is not
+    # whole tiles, runtime_rows gives the composite gather one program for
+    # every T.
+    rows = AG_LARGE_ROWS if ctx.runtime_shape else None
+    gather = dict(dim=2, use_hyperparams=True, hyperparam_rows=rows, runtime_rows=ctx.runtime_shape)
     if ctx.h_factor > 1:
         x = ctx.ccl_manager.all_gather(x, mesh_axis=ctx.h_mesh_axis, **gather)
     if ctx.w_factor > 1:
@@ -353,7 +355,7 @@ class _VaeConv2dConv3d(Module):
 
     def forward(self, x: ttnn.Tensor) -> ttnn.Tensor:
         if x.layout != ttnn.ROW_MAJOR_LAYOUT:
-            x = ttnn.to_layout(x, ttnn.ROW_MAJOR_LAYOUT, runtime_shapes=self._ctx.runtime_shapes)
+            x = ttnn.to_layout(x, ttnn.ROW_MAJOR_LAYOUT, runtime_rows=self._ctx.runtime_shape)
 
         if self._input_padding is not None:
             x = ttnn.pad(x, self._input_padding, value=0.0)
@@ -388,7 +390,7 @@ class _VaeConv2dConv3d(Module):
         else:
             x = x[:, 0, :, :, :]
 
-        return ttnn.to_layout(x, ttnn.TILE_LAYOUT, runtime_shapes=self._ctx.runtime_shapes)
+        return ttnn.to_layout(x, ttnn.TILE_LAYOUT, runtime_rows=self._ctx.runtime_shape)
 
 
 class VaeConv2d(Module):
@@ -472,7 +474,7 @@ class VaeConv2d(Module):
         whole tiles."""
         if hw is not None:
             if x.layout != ttnn.ROW_MAJOR_LAYOUT:
-                x = ttnn.to_layout(x, ttnn.ROW_MAJOR_LAYOUT, runtime_shapes=self._ctx.runtime_shapes)
+                x = ttnn.to_layout(x, ttnn.ROW_MAJOR_LAYOUT, runtime_rows=self._ctx.runtime_shape)
             x = ttnn.reshape(x, (x.shape[0], hw[0], hw[1], x.shape[-1]))
 
         if self._needs_neighbor_pad:
@@ -480,7 +482,7 @@ class VaeConv2d(Module):
             assert ccl is not None
             # neighbor_pad_async requires ROW_MAJOR; conv handles either layout.
             if x.layout != ttnn.ROW_MAJOR_LAYOUT:
-                x = ttnn.to_layout(x, ttnn.ROW_MAJOR_LAYOUT, runtime_shapes=self._ctx.runtime_shapes)
+                x = ttnn.to_layout(x, ttnn.ROW_MAJOR_LAYOUT, runtime_rows=self._ctx.runtime_shape)
             # Unsqueeze to matches the neighbor_pad kernel's expected rank for HW exchange. dims
             # shift up by 1.
             x = ttnn.unsqueeze(x, 0)  # [1, N, H_local, W_local, C]
@@ -508,7 +510,7 @@ class VaeConv2d(Module):
                 axes=axes,
                 neighbor_sems=sems,
                 num_links=links,
-                runtime_shapes=self._ctx.runtime_shapes,
+                runtime_shape=self._ctx.runtime_shape,
             )
             x = ttnn.squeeze(x, 0)  # back to [N, H_local+pad, W_local+pad, C]
 
@@ -523,12 +525,12 @@ class VaeConv2d(Module):
         return self.inner.forward(x, use_persistent_buffer=False, flat_output=hw is not None)
 
 
-def flat_to_row_major(x: ttnn.Tensor, hw: tuple[int, int], *, runtime_shapes: bool = False) -> ttnn.Tensor:
+def flat_to_row_major(x: ttnn.Tensor, hw: tuple[int, int], *, runtime_shape: bool = False) -> ttnn.Tensor:
     """Convert a flat tiled [N, 1, H * W, C] tensor to row major [N, H, W, C],
     where `hw` is (H, W). The untilize is of the flat tensor and the reshape a
-    view, so neither depends on whether W is whole tiles. With `runtime_shapes`,
+    view, so neither depends on whether W is whole tiles. With `runtime_shape`,
     the untilize serves every size with one program."""
-    x = ttnn.to_layout(x, ttnn.ROW_MAJOR_LAYOUT, runtime_shapes=runtime_shapes)
+    x = ttnn.to_layout(x, ttnn.ROW_MAJOR_LAYOUT, runtime_rows=runtime_shape)
     return ttnn.reshape(x, (x.shape[0], hw[0], hw[1], x.shape[-1]))
 
 
@@ -539,7 +541,7 @@ class VaeUpsampler(Module):
     def __init__(self, *, in_channels: int, out_channels: int, ctx: VaeContext) -> None:
         super().__init__()
         self.conv = VaeConv2d(in_channels, out_channels, kernel_size=3, padding=1, ctx=ctx)
-        self._runtime_shapes = ctx.runtime_shapes
+        self._runtime_shape = ctx.runtime_shape
 
     def forward(
         self, x: ttnn.Tensor, hw: tuple[int, int] | None = None, padding: ImagePadding | None = None
@@ -549,12 +551,12 @@ class VaeUpsampler(Module):
         `padding` is the input's."""
         x = zero_padding(x, padding)
         if hw is None:
-            x = tensor.upsample(x, scale_factor=2, runtime_shapes=self._runtime_shapes)
+            x = tensor.upsample(x, scale_factor=2, runtime_shape=self._runtime_shape)
             return self.conv.forward(x)
         if x.layout != ttnn.ROW_MAJOR_LAYOUT:
-            x = ttnn.to_layout(x, ttnn.ROW_MAJOR_LAYOUT, runtime_shapes=self._runtime_shapes)
+            x = ttnn.to_layout(x, ttnn.ROW_MAJOR_LAYOUT, runtime_rows=self._runtime_shape)
         x = ttnn.reshape(x, (x.shape[0], hw[0], hw[1], x.shape[-1]))
-        x = ttnn.upsample(x, scale_factor=2, runtime_shapes=self._runtime_shapes)
+        x = ttnn.upsample(x, scale_factor=2, runtime_shape=self._runtime_shape)
         return self.conv.forward(x, (2 * hw[0], 2 * hw[1]))
 
 
@@ -631,7 +633,7 @@ class VaeAttention(Module):
         if ctx.tp_axis is not None:
             assert ctx.ccl_manager is not None
 
-        # The token count follows the image size, so with runtime_shapes the
+        # The token count follows the image size, so with runtime_shape the
         # projections take one matmul config for every row count where
         # _ROW_INDEPENDENT_CONFIGS has their shape. The table holds only FLUX.2's
         # shapes.
@@ -639,7 +641,7 @@ class VaeAttention(Module):
             mesh_axis=ctx.tp_axis,
             mesh_device=ctx.device,
             ccl_manager=ctx.ccl_manager,
-            row_independent_matmul_config=ctx.runtime_shapes,
+            row_independent_matmul_config=ctx.runtime_shape,
         )
 
         # The norm runs on the local spatial shard before the H+W all-gather, so
@@ -1012,7 +1014,7 @@ class _VaeSpatialGroupNorm(Module):
         activation_fn: str | None = None,
     ) -> None:
         super().__init__()
-        self._runtime_shapes = ctx.runtime_shapes
+        self._runtime_shape = ctx.runtime_shape
         h_sp = ctx.h_factor > 1
         w_sp = ctx.w_factor > 1
         cluster_axis = ctx.h_mesh_axis if h_sp else ctx.w_mesh_axis
@@ -1043,7 +1045,7 @@ class _VaeSpatialGroupNorm(Module):
         with zeros to split over the devices; the statistics then leave the
         zeros out."""
         if x.layout != ttnn.TILE_LAYOUT:
-            x = ttnn.to_layout(x, ttnn.TILE_LAYOUT, runtime_shapes=self._runtime_shapes)
+            x = ttnn.to_layout(x, ttnn.TILE_LAYOUT, runtime_rows=self._runtime_shape)
 
         return self.inner.forward(
             x, compute_kernel_config=self._compute_kernel_config, padded_to_real_ratio=padded_to_real_ratio

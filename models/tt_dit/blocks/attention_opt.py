@@ -745,18 +745,19 @@ class Attention(Module):
         if dynamic_sdpa and has_prompt:
             # Attention is the same for any order of the keys, so the prompt
             # shard is folded in front of each device's spatial shard; with
-            # whole tiles per device, nothing needs masking. runtime_shapes
-            # keeps one concat program for every spatial row count.
+            # whole tiles per device, nothing needs masking. runtime_rows
+            # keeps one concat and one slice program for every spatial row
+            # count.
             prompt_rows = add_q.shape[2]
             out = self._ring_sdpa_dynamic(
-                ttnn.concat([add_q, q], dim=2, runtime_shapes=True),
-                ttnn.concat([add_k, k], dim=2, runtime_shapes=True),
-                ttnn.concat([add_v, v], dim=2, runtime_shapes=True),
+                ttnn.concat([add_q, q], dim=2, runtime_rows=True),
+                ttnn.concat([add_k, k], dim=2, runtime_rows=True),
+                ttnn.concat([add_v, v], dim=2, runtime_rows=True),
                 logical_n=total_sequence_length,
             )
             heads, rows, head_dim = out.shape[1], out.shape[2], out.shape[3]
-            sequence_2 = ttnn.slice(out, [0, 0, 0, 0], [1, heads, prompt_rows, head_dim])
-            spatial = ttnn.slice(out, [0, 0, prompt_rows, 0], [1, heads, rows, head_dim])
+            sequence_2 = ttnn.slice(out, [0, 0, 0, 0], [1, heads, prompt_rows, head_dim], runtime_rows=True)
+            spatial = ttnn.slice(out, [0, 0, prompt_rows, 0], [1, heads, rows, head_dim], runtime_rows=True)
             ttnn.deallocate(out)
         elif dynamic_sdpa:
             spatial = self._ring_sdpa_dynamic(q, k, v, logical_n=total_sequence_length)

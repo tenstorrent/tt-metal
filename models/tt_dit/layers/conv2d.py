@@ -557,7 +557,7 @@ class Conv2d(Module):
             # leaves it tiled. Fixed slices are size-free, so the untilize is
             # too.
             if x.layout != ttnn.ROW_MAJOR_LAYOUT:
-                x = ttnn.to_layout(x, ttnn.ROW_MAJOR_LAYOUT, runtime_shapes=True)
+                x = ttnn.to_layout(x, ttnn.ROW_MAJOR_LAYOUT, runtime_rows=True)
             num_slices = None
             slice_config = ttnn.Conv2dSliceConfig(
                 slice_height=self.fixed_slice_hw[0], slice_width=self.fixed_slice_hw[1]
@@ -699,7 +699,7 @@ def warm_fixed_slice_flatten(
             memory_config=ttnn.DRAM_MEMORY_CONFIG,
             mesh_mapper=ttnn.ReplicateTensorToMesh(mesh_device),
         )
-        y = ttnn.reshape(x, (1, 1, 128 * 40, c), reshape_tile_mode=ttnn.TileReshapeMapMode.RUNTIME_SHAPES)
+        y = ttnn.reshape(x, (1, 1, 128 * 40, c), reshape_tile_mode=ttnn.TileReshapeMapMode.RUNTIME_ROWS)
         ttnn.deallocate(y)
         ttnn.deallocate(x)
 
