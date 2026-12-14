@@ -336,7 +336,20 @@ def _identity(pipeline, mesh_device):
     except Exception as exc:  # noqa: BLE001
         out["weights"] = f"no manifest check: {type(exc).__name__}: {str(exc)[:120]}"
     out["flash_dir"] = _listing(FLASH, 3)
-    out["caches"] = [_listing(os.environ[k], 2) for k in ("TT_DIT_CACHE_DIR",) if os.environ.get(k)]
+    out["caches"] = {}
+    for top in sorted(Path(os.environ.get("TT_DIT_CACHE_DIR", "/nonexistent")).glob("*/*")):
+        if top.is_dir():  # one digest a cache leaf (names, sizes, mtimes)
+            leaf = _listing(top, 3)
+            out["caches"][f"{top.parent.name}/{top.name}"] = [leaf["files"], leaf["names_sizes_mtimes_sha256"]]
+    sums, check = Path(FLASH) / "SHA256SUMS.ref2va_bf16", Path(os.environ.get("T1891_FLASHCHECK", "/nonexistent"))
+    out["flash_sums"] = {
+        "file": sums.name,
+        "sha256": _file_sha(sums) if sums.is_file() else None,
+        # sha256sum -c of that list, run once on the box off the device: lines that end OK, and all lines
+        "checked_ok": (
+            [check.read_text().count(": OK\n"), len(check.read_text().splitlines())] if check.is_file() else None
+        ),
+    }
     out["inputs"] = {p.name: _file_sha(p) for p in sorted(IN.iterdir()) if p.is_file() and p.stat().st_size < 1 << 28}
     fabric = {}
     for name in dir(ttnn):
