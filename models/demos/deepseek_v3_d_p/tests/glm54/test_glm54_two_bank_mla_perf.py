@@ -352,8 +352,8 @@ def test_glm54_two_bank_mla_real_data_perf(request, mesh_device, device_params, 
 @pytest.mark.parametrize("layer", list(REAL_DATA_LAYERS))
 def test_glm54_two_bank_mla_full_perf(request, mesh_device, device_params, variant, config_only, layer, data):
     """The ``full`` role (MLA only) on the real prompt: a full layer that is NOT the first of the loop, the full layer of
-    the second top-k group (L3 of the case; the layer ``layer`` of the prompt: its pretrained weights, its real top-k,
-    the captured input), after the first group's two layers (the L58 top-k). It builds its own joint list and plan,
+    the second top-k group (the prompt layer's pretrained weights, real top-k and captured input), after the first
+    group's two layers (the L58 top-k). It builds its own joint list and plan,
     pre-sends to the group's shared layer, and runs no ``start_chunk``. Its decoder-layer counterpart on the same setup
     is tests/glm54/test_glm54_two_bank_layer_perf.py::test_glm54_two_bank_layer_full_perf, which runs both
     measurements from one setup."""
