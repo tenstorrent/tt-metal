@@ -1,0 +1,53 @@
+Task 1801 rule: Flash at the model card's 4-step grid. Written 16:07 PST 2026-12-13, before any clip of this task is
+rendered or opened. Never rewritten; later lines are added below with their time.
+Order: message id 5511 (15:41 PST 12-13, the owner's word via the owner's agent), order o885. The lines are the ones
+T2 was judged by (message id 5296 point 3), as the task's spec gives them.
+
+Clip: HyperFlow Flash on H3, 10 s (243 frames), 1344x768, tau 1.25, ltx-rt tree 46dfa072d6a5 (build a29b7b89691c),
+the tree's own keys. Kinds: text (cafe, the still-camera scene st1) and first + last (the hedgehog pictures with the
+plain prompt, key ex4 of task 1781's case list, padded length 77824). Seeds 42, 43, 44. All arms of a kind run in one
+job from the same start noise per seed.
+Arms:
+  f6-dense = 6 forwards, the card's 6-step grid, every forward dense (H3_SOL_DENSE_JOB=1). The twin.
+  f6-t2    = 6 forwards, forward 1 dense, 2-4 sparse on every block, 5-6 dense (H3_SOL_SPARSE_STEPS_JOB=2-4).
+  f4-dense = 4 forwards, the card's 4-step grid (1.0, 0.681872, 0.205019, 0.036496, 0.0), every forward dense.
+  f4-s23   = 4 forwards, forwards 2-3 sparse, 1 and 4 dense (H3_SOL_SPARSE_STEPS_JOB=2-3).
+  f4-s24   = 4 forwards, forwards 2-4 sparse, 1 dense (H3_SOL_SPARSE_STEPS_JOB=2-4, the T2 key as it stands).
+No arm is stacked with a LoFi cut. No small first forwards. No variant model.
+
+Lines, each read per seed against f6-dense of the same job, kind and seed ("the twin"), and reported as k of 3:
+ (1) VBench: per dimension (the dimensions of task 1781's rows) and per kind, a dimension holds when each of the
+     arm's three clips scores at or above the twin's lowest score over the three seeds, less the scorer's own spread
+     (the absolute difference of one clip scored twice on the same backend, per dimension). The arm's mean beside
+     the twin's mean is printed. Device backend first; a line within 0.002 of its bar and every figure set beside
+     Console is scored on CPU.
+ (2) Flicker on still areas at crf 23 (our clip re-encoded on the box at crf 23, the same encode as Console's
+     figure): at most 1.2 x the twin's of the same seed (the project's standing margin for this measure); the plain
+     ratio is printed, and a figure above the twin's but inside the margin reads "holds, above the twin by x %".
+     Text: on the clip's own still area (flicker1634c.py, key arm.on_own_mask). First + last: first.py's two
+     windows (sign text, leaves), each judged by itself. Console LightX2V's figure of the same prompt and seed is
+     set beside it from the records (text cafe 42 0.0367, 43 0.0282; first + last sign text / leaves: 42 0.1459 /
+     0.1386, 43 0.1482 / 0.1675, 44 0.1833 / 0.1482; a seed with no Console figure on record is said so) and whether
+     the arm is at or under it; that comparison is shown, the twin decides.
+ (3) Background stability (/home/smarton/fasth3/private/background-stability/TOOL), read where the still area is at
+     least 10% of the frame: at most 1.10 x the twin's on the same seed. A cell that swims does not go.
+ (4) First + last only: brightness against the start picture not worse than the twin. dark.py's fit on still pixels
+     at frames 8, 24, 120: the mean luma change it implies not lower than the twin's by more than 0.2 grey levels.
+     The last frame against the last picture is printed beside and decides nothing.
+     Luma lines are read on raw clips; the serving host corrects them for users.
+ (5) Frames 8, 60, 120, 180, 240 looked at, twin | arm, on every clip. Smear, a pasted panel, blur or tile seams
+     that the twin does not show fail. A changed scene is not a miss.
+ Audio is read by its own quality (task 1781's audio script, the arm's figures beside the twin's): a track that is
+ silent, clipped or cut short fails; a different sound is not a miss.
+Per-pixel lines against the twin's clip (PSNR, PCC, frame differences) are not in the rule. Difference videos under
+their colour videos are made for the reader and for the look of line (5), not as a number.
+
+An arm "holds the lines" for a kind only when lines (1), (2), (3), (5) and audio, and (4) on first + last, hold on
+3 of 3 seeds. f6-t2 is judged by the same lines so the reader sees which misses are T2's own.
+Seconds: device seconds per 10 s clip with the split per forward and stage, the padded length and the 1-minute host
+load, each arm as a block behind a warm-up clip of its step count; the three clips are all printed, and the range
+leaves out an arm's first clip where it reads over the other two. Target 8.0 s; the gap is given per arm and kind.
+If the 6-step twins read over 3 % above the records (dense 13.76-14.05 text, 14.77-15.11 first + last; T2 11.43-11.78
+/ 12.75-12.84), that is said and each 4-step arm is also given as a ratio to its twin.
+Fastest arm = the lowest seconds among the 4-step arms that hold the lines on both kinds; if none, "none", with the
+line and the forward that carry the miss.
