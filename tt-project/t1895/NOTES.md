@@ -39,16 +39,35 @@ No verdict of ours: ltx-rt-mac judges. Nothing lands on ltx-rt (`no_push`).
   tt-project/t1841/upd26-1841.sh:23-53, text state as tt-project/t1792/prep1792.sh:47-56 with 243 frames,
   noise via tt-project/t1446/noise1446.py --keyframes 2, launch as tt-project/t1870/CPU-REF-RUN.md:12-13).
 
-## State (07:58 PST)
+## State (08:07 PST)
 
-- Done: notes above, acc1895.py and enc1895.py written (not yet run).
-- Not done: manifest skeleton, box folder + ledger entry, calibration, RULE file, FIRST note, cohort, rows,
-  scorer list, author rig.
+- Calibration DONE (15:59:20-15:59:46 UTC on yyz2-d30u08 host CPUs, load 12.8-18; box folder
+  `/mnt/raid/smarton/fasth3-d30u08/t1895/` with acc1895.py, enc1895.py, cal1895.sh, cal/; ledger entry #10467,
+  undo `ssh yyz2-d30u08 rm -r /mnt/raid/smarton/fasth3-d30u08/t1895`, ends 2026-12-21).
+  Three encodes of the control are byte-identical to the job's own mp4 (sha256 a69e9fab...), `single` output three
+  times sha256 708fe2a3..., clipcmp1792 three times: 350 floats, spread 0. Everything deterministic: every epsilon 0.
+  Outputs fetched to `/home/smarton/fasth3/data/flash-sol/a-fl-acceptance/cal/`.
+- RULE frozen: `/home/smarton/fasth3/data/flash-sol/a-fl-acceptance/RULE.json` (chmod 444, never rewritten),
+  sha256 bb774f6ca2124189afe378adb87fc7c3920637da624831a4ef58a1865ad08887; copy `tt-project/t1895/RULE.json`.
+  It pins acc1895.py 9d52c7dc..., clipcmp1792.py 4b7aa55d..., enc1895.py 979b8504..., video.py f063b9bb...:
+  do not edit acc1895.py or enc1895.py.
+- Sent: reply to ltx-rt-mac efc5634f476216fe (FIRST a-fl acceptance: RULE sha256, epsilons 0, author-render hours,
+  "No cohort job goes before the fixture manifest is frozen and its sha256 is with you"); plain `FIRST a-fl
+  acceptance:` note.
+- Open: sulphur has not answered 14830a0d90278dd2 (two held-out scenes). Fixtures not frozen. Manifest skeleton
+  not written. Cohort rig (drive1895.py, job1895.sh, r1895.sh, cases1895.json, chain1895.sh, fetch1895.sh) not
+  built. No cohort clip, no rows, no scorer list, no author rig.
 
 ## Exact next step
 
-1. `ssh yyz2-d30u08 mkdir /mnt/raid/smarton/fasth3-d30u08/t1895`; ledger entry; copy acc1895.py + enc1895.py.
-2. Broker list empty of 1891/1893 timing jobs -> under `ttp lock --cpu yyz2-d30u08`, nice 19: three encodes of
-   the control, `acc1895.py hash` on the four mp4s, `acc1895.py single` three times.
-3. clipcmp1792 three times on blx04; write RULE.json + RULE.txt in
-   /home/smarton/fasth3/data/flash-sol/a-fl-acceptance/, freeze, send sha256 (`FIRST a-fl acceptance:`).
+1. Write `MANIFEST.json` skeleton (data folder + copy here): cases ex4 + two held-out (pending), seeds 45/46,
+   retained source, driver/job sha256, keys, weights sha256, per-job fields.
+2. Build the rig from 1882's kit: driver regex (drive1882.py line 259) widened by the two scene names, job script
+   with `P=$T/t1895`, per-scene T1205_FRAME/T1205_END, one scene per job, plan
+   `w<sc>s-n243-f6-e-s45-d0,<sc>s-n243-f6-e-s45-d5,<sc>s-n243-f6-e-s45-d0,<sc>s-n243-f6-e-s46-d5,<sc>s-n243-f6-e-s46-d0`.
+3. 09:00 PST with no answer from sulphur: propose ex3 + ex5 to ltx-rt-mac (`ttp note --reply 5bcf94692d604a20`)
+   and to sulphur, wait for one yes. Then freeze the fixture manifest, send its sha256 to ltx-rt-mac, and only
+   then send cohort jobs (device-lint, kit send.sh, behind 1891's and 1893's jobs).
+4. Rows: `acc1895.py pair CASE D.yuv A.yuv D.mp4 A.mp4 OUT.json RULE.json` on the box's host CPUs
+   (`ttp lock --cpu yyz2-d30u08`, nice 19); background-stability row; scorer list + `LIST a-fl cohort:` note.
+5. Hand off by about 09:07 PST (75 % of the run) with result.json.
