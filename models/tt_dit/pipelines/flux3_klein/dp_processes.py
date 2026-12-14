@@ -37,7 +37,7 @@ SERVE_DEFAULTS = {
 # Each group shape's (sp_axis, tp_axis): the sequence runs on the group's ring axis.
 GROUP_AXES = {(4, 2): (0, 1), (2, 2): (0, 1)}
 # DP8: (2, 2) groups, two per process on a 2 x 4 block (QUARTER_PCIE_IDS). No axis closes a ring: the block opens on
-# FABRIC_1D, so every CCL runs as a line except the TP pair's reduce-scatter, a 2-device Ring.
+# FABRIC_1D and its pipelines run every CCL as a line (topology Linear).
 LINE_GROUP_SHAPE = (2, 2)
 # By process mesh shape: one (4, 2) group, two of them (a 4x4 half), two (2, 2) groups (a 2 x 4 block).
 MESH_GRAPH_DESCRIPTORS = {
@@ -193,6 +193,7 @@ def open_groups(
                     submesh,
                     sp_axis=sp_axis,
                     tp_axis=tp_axis,
+                    **({"topology": ttnn.Topology.Linear} if group_shape == LINE_GROUP_SHAPE else {}),
                     **pipeline_kwargs,
                 )
             )
