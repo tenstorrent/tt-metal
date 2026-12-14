@@ -59,11 +59,10 @@ FORCE_INLINE volatile tt_l1_ptr InterDomainRouterControl* inter_domain_control()
 
 constexpr bool is_teardown_master = MY_ERISC_ID == 0 || NUM_ACTIVE_ERISCS == 1;  // a single ERISC may be ERISC 1
 
-// The last request this ERISC has handled in SERVICE_TRAFFIC, initialized from command_ack.
+// Each ERISC tracks the request independently so both observe a disconnect.
 uint32_t served_request;
 
-// DISCONNECT and FORCE_DISCONNECT end service. For every other request, each ERISC updates served_request
-// and only the teardown master writes command_ack.
+// Only the teardown master owns command_ack. Both ERISCs must leave service before it acknowledges a disconnect.
 __attribute__((noinline, cold)) bool ends_service(uint32_t request) {
     const InterDomainCommand command = inter_domain_command_of(request);
     if (command == InterDomainCommand::DISCONNECT || command == InterDomainCommand::FORCE_DISCONNECT) {
@@ -76,7 +75,6 @@ __attribute__((noinline, cold)) bool ends_service(uint32_t request) {
     return false;
 }
 
-// A disconnect remains visible on repeated checks because ends_service leaves served_request unchanged.
 FORCE_INLINE bool disconnect_requested() {
     if constexpr (is_inter_domain_router) {
         const uint32_t request = inter_domain_control()->command;
@@ -92,8 +90,7 @@ FORCE_INLINE uint32_t inter_domain_request() {
     router_invalidate_l1_cache<ENABLE_RISC_CPU_DATA_CACHE>();
     return inter_domain_control()->command;
 }
-// Wait for a matching readback before signaling another ERISC or submitting a TX queue command that uses
-// the word. The caller must prevent competing writes until the readback completes.
+// The readback precedes publication to another ERISC or the TX queue. The caller must own the word exclusively.
 template <typename T>
 FORCE_INLINE void store_in_l1(volatile T& word, T value) {
     word = value;

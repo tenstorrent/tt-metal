@@ -68,7 +68,6 @@ void write_and_flush(const tt::Cluster& cluster, const void* data, uint32_t size
     cluster.l1_barrier(core.chip, {tt::tt_metal::CoreCoord(core.x, core.y)});
 }
 
-// Consecutive words of the control block from `offset`, flushed to L1.
 void write_words(const InterDomainPort& port, size_t offset, std::initializer_list<uint32_t> words) {
     write_and_flush(
         fabric_context(port).get_cluster(),
@@ -95,7 +94,7 @@ void set_split(const InterDomainPort& port, bool enabled) {
         port.eth_chan);
 }
 
-// Writes and flushes the next request word and returns it. The caller must serialize updates to this port.
+// Request numbering relies on a single host writer per port.
 uint32_t send_command(const InterDomainPort& port, uint32_t replaced, InterDomainCommand command) {
     const uint32_t request = next_inter_domain_request(replaced, command);
     write_words(port, control_offset(port, ControlBlock::Field::command), {request});
@@ -120,8 +119,8 @@ std::optional<InterDomainRouterControl> wait_for(const InterDomainPort& port, Cl
     }
 }
 
-// Polls for the matching acknowledgment and, when requested, DRAIN. Returns false if a poll fails after
-// `deadline`. A single read can sample state before acknowledgment, so reread the block to decide the outcome.
+// A control block read can span a state transition. Callers that need the outcome must sample the state
+// again after observing the acknowledgment.
 bool wait_finished(const InterDomainPort& port, uint32_t request, Clock::time_point deadline, bool in_drain) {
     return wait_for(
                port,
@@ -138,9 +137,9 @@ const RouterChannelLayout& layout_of(const InterDomainPort& port) {
     return *layout;
 }
 
-// The packets-received stream of the router's VC2 receiver channel: the peer's sender increments the stream of that id.
+// The peer increments this stream directly, so its ID must agree across both router layouts.
 uint32_t vc2_packets_received_stream(const InterDomainPort& port) {
-    // mirrors VC2_RECEIVER_CHANNEL in fabric_erisc_router_ct_args.hpp: (ACTUAL_VC1_SENDER_CHANNELS > 0) ? 2 : 1
+    // VC2 follows VC0 directly on routers without VC1, as in VC2_RECEIVER_CHANNEL.
     const uint32_t channel = layout_of(port).senders[1].empty() ? 1 : 2;
     const auto& streams = fabric_context(port).get_builder_context().get_stream_assignment(port.node.mesh_id);
     TT_FATAL(
@@ -179,7 +178,6 @@ uint32_t layout_fingerprint(const InterDomainPort& port) {
     return h;
 }
 
-// A zero target disables the wave. Otherwise a count below target is pending and a count above target throws.
 bool wave_pending(const InterDomainPort& port, const InterDomainRouterControl& c) {
     TT_FATAL(
         c.marker_target == 0 || c.marker_count <= c.marker_target,
@@ -191,7 +189,6 @@ bool wave_pending(const InterDomainPort& port, const InterDomainRouterControl& c
     return c.marker_target != 0 && c.marker_count < c.marker_target;
 }
 
-// Whether either drop count differs from the values recorded for a completed wave.
 bool drops_moved_since_confirmed(const InterDomainPort& port, const InterDomainRouterControl& c) {
     return c.marker_target != 0 && !wave_pending(port, c) &&
            (c.sender_drained_packets != c.confirmed_sender_drained_packets ||
@@ -202,7 +199,6 @@ void write_wave(const InterDomainPort& port, uint32_t count, uint32_t target) {
     write_words(port, control_offset(port, ControlBlock::Field::marker_count), {count, target, 0, 0});
 }
 
-// The router has finished its last request and rests in DRAIN.
 bool drained(const InterDomainRouterControl& c) { return !request_pending(c) && c.state == InterDomainState::DRAIN; }
 
 }  // namespace
@@ -331,7 +327,6 @@ void connect_inter_domain(
                 enchantum::to_string(now.state));
         }
     }
-    // begun after the last request was seen finished: the router stores its final state, read back, before command_ack
     const auto c = get_inter_domain_control(port);
     if (c.state != InterDomainState::SERVICE_TRAFFIC) {
         TT_FATAL(
@@ -371,7 +366,6 @@ void disconnect_inter_domain(const InterDomainPort& port, std::chrono::milliseco
         "inter-domain: {} eth channel {} has no connectable router (its link is down or it has none)",
         port.node,
         port.eth_chan);
-    // Disable new splits before checking DRAIN, even when no disconnect request is needed.
     set_split(port, false);
     const auto c = get_inter_domain_control(port);
     if (drained(c)) {
@@ -381,7 +375,6 @@ void disconnect_inter_domain(const InterDomainPort& port, std::chrono::milliseco
     if (wait_finished(port, request, Clock::now() + timeout, true)) {
         return;
     }
-    // read after the deadline: the peer's marker can land after the last poll
     const auto now = get_inter_domain_control(port);
     if (!drained(now)) {
         TT_THROW(
@@ -397,12 +390,11 @@ std::vector<InterDomainPort> force_disconnect_inter_domain_peer(
     const tt::tt_metal::distributed::MeshDevice& mesh_device,
     uint32_t peer_domain_id,
     std::chrono::milliseconds timeout) {
-    // Seed each wave with the exit chip's count before forcing the router. The host replaces the entire counter
-    // line, so other chips must contribute only after initialization. This call waits for those counts.
+    // The exit chip contributes the initial count because the host writes the whole line. Other chips must
+    // contribute only after initialization.
     const auto target = static_cast<uint32_t>(mesh_device.num_devices());
     std::vector<InterDomainPort> wave;
     for (const auto& port : get_inter_domain_ports(mesh_device)) {
-        // a relaying router (link down) never connects and never takes a request
         if (!port.has_router || !port.link_trained) {
             continue;
         }

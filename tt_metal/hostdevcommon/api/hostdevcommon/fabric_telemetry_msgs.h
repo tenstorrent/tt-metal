@@ -116,7 +116,7 @@ enum class InterDomainState : uint32_t {
 };
 
 struct InterDomainRouterControl {
-    uint32_t command;  // the host's latest request word; written only by the host, never by the router
+    uint32_t command;  // Host-owned request word.
     InterDomainState state;
     uint32_t local_domain_id;
     uint32_t peer_domain_id;
@@ -126,27 +126,26 @@ struct InterDomainRouterControl {
     uint32_t connect_failures;
     uint32_t drained_packets;
     uint32_t connects;
-    uint32_t sender_drained_packets;  // dropped from the forwarding channels in DRAIN, by the sender ERISC
-    uint32_t command_ack;             // the request word the sender ERISC has finished with; written only by it
+    uint32_t sender_drained_packets;  // Forwarding-channel drops in DRAIN.
+    uint32_t command_ack;             // The teardown master owns acknowledgments.
     uint32_t peer_marker;
     uint32_t padding1[3];
     uint32_t marker[4];
-    // The host initializes this line with one count for the exit chip. A zero target disables the wave.
-    // When marker_count reaches a nonzero target, the host records both drop counts here. Keep the router's
-    // own writes on separate lines so they cannot overwrite a marker increment.
+    // The host and marker producers share this line. Keep router stores on separate lines because marker
+    // increments have independent writers. A zero target denotes no active wave.
     uint32_t marker_count;
     uint32_t marker_target;
     uint32_t confirmed_sender_drained_packets;
     uint32_t confirmed_drained_packets;
     uint32_t marker_payload[4];  // Reserved for a 16-byte marker payload.
-    // The peer writes its marker line here. The local sender clears peer_flag before the handshake.
-    uint32_t peer_flag_reserved;  // the peer's marker[0], whatever it holds when its flag is sent; never read
+    // The peer transmits its entire marker line. Only the second word carries the flag.
+    uint32_t peer_flag_reserved;  // Reserved for the peer's marker[0].
     // Bits 15..0 encode the echoed local attempt and bits 31..16 the peer's attempt. Each half holds
     // (attempt % 65535) + 1. A zero word means no flag.
     uint32_t peer_flag;
     uint32_t padding2[2];
-    // The host sets this word on the owner to enable splitting onto a same-side auxiliary router.
-    // It clears the word before disconnecting that router. Keep it on a separate line.
+    // A plane owner can split traffic onto a same-side auxiliary router. The host owns this line independently
+    // of the peer's flag writes.
     uint32_t split_enabled;
     uint32_t padding3[3];
 };

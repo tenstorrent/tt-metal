@@ -37,8 +37,7 @@ public:
     // Issue resume (RUN) command to all routers
     void resume_routers() const;
 
-    // Writes the router command without waiting for a state change. read_router_state samples the current state
-    // and cannot distinguish repeated commands with the same result.
+    // Submission is asynchronous. Use read_router_state to observe the router's current state.
     void issue_command_to_router(
         const FabricNodeId& fabric_node_id, chan_id_t channel_id, RouterCommand router_command) const;
 

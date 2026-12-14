@@ -202,7 +202,7 @@ void run(Mode mode) {
     const auto my_rank = control_plane.get_local_host_rank_id_binding();
     // a process: its domain, mesh and host rank
     using Process = std::tuple<uint32_t, uint32_t, uint32_t>;
-    // named per test: the tests of one gtest run share TT_INTER_DOMAIN_DIR, and a file never goes away
+    // Rendezvous files persist across tests that share TT_INTER_DOMAIN_DIR.
     const std::string test = ::testing::UnitTest::GetInstance()->current_test_info()->name();
     auto file = [&](const Process& p, const std::string& what) {
         const auto& [d, m, r] = p;
@@ -850,7 +850,7 @@ TEST(InterDomain, RelayingPlanes) {
     // A domain may run several processes (a mesh, or a mesh's host rank, each): each writes its own files, and reads
     // all of the peer domain's
     using Process = std::tuple<uint32_t, uint32_t, uint32_t>;  // domain, mesh, host rank
-    // named per test: the tests of one gtest run share TT_INTER_DOMAIN_DIR, and a file never goes away
+    // Rendezvous files persist across tests that share TT_INTER_DOMAIN_DIR.
     const std::string test = ::testing::UnitTest::GetInstance()->current_test_info()->name();
     auto file = [&](const Process& p, const std::string& what) {
         const auto& [d, m, r] = p;

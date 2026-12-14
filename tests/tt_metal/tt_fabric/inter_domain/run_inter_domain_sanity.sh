@@ -11,7 +11,7 @@
 #     One domain on fewer planes: MGD_1=tests/tt_metal/tt_fabric/inter_domain/p300_3_link_mesh_graph_descriptor.textproto
 # Select a test by name, e.g. TEST=CleanupIdle. Cleanup tests require one process per domain.
 # TT_INTER_DOMAIN_FAILED_ID selects the simulated failed domain (default 2).
-# Each log must contain at least one RUN line, as many OK lines as RUN lines, and no SKIPPED lines.
+# A successful run requires both domains to execute at least one test and pass every selected test.
 set -u
 : "${TT_METAL_HOME:?}"
 A=$1

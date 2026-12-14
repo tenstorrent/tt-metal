@@ -553,8 +553,7 @@ FORCE_INLINE uint32_t channels_with_packets(uint32_t* connection_semaphores = nu
     return channels_holding_packets<MASK>(registers);
 }
 
-// Return the increase since `taken` modulo 2^32. Inter-domain routers reject increases larger than the
-// outstanding packet count. A stale count within that range is indistinguishable from a valid update.
+// Inter-domain peers can restart independently. Only outstanding sends in this session can earn credits.
 FORCE_INLINE uint32_t credits_since(uint32_t reported, uint32_t taken, uint32_t sent) {
     const uint32_t n = reported - taken;
     if constexpr (is_inter_domain_router) {

@@ -1160,11 +1160,10 @@ constexpr InterDomainCommand inter_domain_command_of(std::uint32_t request) {
     return static_cast<InterDomainCommand>(request & 0xFFu);
 }
 constexpr std::uint32_t inter_domain_request_number(std::uint32_t request) { return request >> 8; }
-// The request word for `command` that replaces the request word `replaced`.
 constexpr std::uint32_t next_inter_domain_request(std::uint32_t replaced, InterDomainCommand command) {
     return ((inter_domain_request_number(replaced) + 1) << 8) | static_cast<std::uint32_t>(command);
 }
-// A request is pending while the router has not finished it: the request word differs from command_ack.
+// Acknowledgment covers the entire request word so consecutive commands may use the same opcode.
 constexpr bool inter_domain_request_pending(std::uint32_t command, std::uint32_t command_ack) {
     return command != command_ack;
 }
