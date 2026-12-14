@@ -45,3 +45,39 @@ Hand-off file: $TTP_RUN_DIR/result.json. Obligation o942: progress every 2 h (fi
   cmp1917.py (per-forward rows), pix1917.py (the one pixel measure: pix1908's luma PSNR, whole clip + spans).
 - Next: stage bin/ + job.env on yyz2-d30u08:/mnt/raid/smarton/fasth3-d30u08/t1917, read the broker twice 40 s apart
   (task 1916 first), send tag j1 with send.sh run, then cmp1917.py + pix1917.py on the box at nice 19.
+
+## 14:33 PST: kit staged on yyz2-d30u08, job j1 sent (run 7515 hands off here)
+- yyz2-d30u08 lost its route 14:09-14:13 PST (broker power-cycled the box at 14:12 PST after task 1916's job 334). Every
+  row from it after 14:13 PST carries the words: after the 14:12 PST power cycle; Quad's 32/32 word open.
+- Staged: $Q/bin (drive1917.py, job1917.sh, cmp1917.py, pix1917.py), $Q/job.env, $Q/in/cpu (forward00-03.pt, final),
+  Q=/mnt/raid/smarton/fasth3-d30u08/t1917. job1917.sh now: a pass starts only with 60 s to DL-60; arm 2 needs 300 s.
+- Job j1 (tag j1): `job1917.sh fl2v=free+ref2v=free,fed,fedc`, sent detached as t1917-j1 (send.sh run). If arm ref2v was
+  not started (time), send tag j2 with `ref2v=free,fed,fedc` alone. Rule: no job cut inside a forward.
+- NEXT when j1 ended (rc in the run folder's t1917-j1.rc, log t1917-j1.log; box log $Q/out/j1/job.log):
+  1. on the box, nice 19: `$T/venv/bin/python $Q/bin/cmp1917.py --cpu $Q/in/cpu --out $Q/out/j1 --arm fl2v --passes free`
+     (final video row must read 0.6741 / 0.852, else the job is not counted), then `--arm ref2v --passes free,fed,fedc`,
+     then `pix1917.py $Q/out/j1/frames-ref2v.npy $T/t1908/in/a44/cpu-frames ref2v` (and frames-fl2v.npy).
+  2. copy cmp-*.txt, rows.jsonl to /home/smarton/fasth3/private/t1917/ ; FIRST: + ROWS per-forward read R1: / R2: notes
+     (ttp note, and --reply e507442db34a726d), each under 900 chars. R1 note carries: adapter of each side (device arm
+     fl2v = fl2v v1.3; arm ref2v = ref2v v1.0; fp32 run = ref2v v1.0; task 1524's 12-03 rows = ref2v v1.0), which
+     adapter the tree picks for a LightX2V reference job without a voice (read from the tree's code and records: still
+     to do), the pixel measure (pix1917: luma PSNR per frame, device raw Y plane against BT.601 studio luma of the fp32
+     PNG frames, mean of per-frame dB; 15.99/16.00 dB = frames 0-242, 14.98/15.08 dB = frames 9-46), speed defaults on,
+     and with arm ref2v one line on forward-first against capture-first distance (task 1908 g1 rows; rows only).
+  3. `ttp obligation progress o942 "<rows>"` (due about 15:46 PST).
+- CPU rig (written by a subagent, NOT yet run for real; bf16 and fl paths untested): tt-project/t1917/ref1917.py
+  (--transformer-dtype float32|bfloat16 as ref1517.py; --stage embeds writes embeds.pt [1,2288,5120]; --workflow fl;
+  --noise-dir) and cpu1917.sh (env T OUT CPUS THREADS DTYPE REQ FRAMES VENV TEXT_STATE NOISE_DIR; watch $T/$OUT/forward??.pt).
+  Stage to T=/mnt/raid/smarton/fasth3-c21u08/cpu1917: bin/ (ref1917.py, cpu1917.sh, tt-project/t1542/anchor1542.py,
+  /home/smarton/models/minimax-h3/SHA256SUMS as SHA256SUMS.h3, /home/smarton/models/lightx2v-h3-turbo/SHA256SUMS as
+  SHA256SUMS.lx, modular_model_index.json), in/ from /home/smarton/fasth3/data/t1542/stage/fasth3-t1542/in/, in/fl/
+  {prompt.txt,first.jpg,last.jpg} (the device job's files, yyz2-d30u08 $T/t1908/in), dl-lx/ the ref2v v1.0 adapter
+  (1.38 GB; not on yyz2-c21u08), text-state.pt of the fp32 run. Reuse VENV=/mnt/raid/smarton/fasth3-t1792/venv and the
+  weights in /mnt/raid/smarton/fasth3-c21u08/models (read only). Task 1542's run: CPUs 40-63, 24 threads, in/ex4-prompt.txt,
+  seed 44, 243 frames, in/anchor-first.png, in/anchor-last.png, in/arm.json; 7500-7700 s a forward fp32, peak 174 GB.
+  R3: `env T=... OUT=ref-lxr-fl-s44-bf16 CPUS=<idle> THREADS=24 DTYPE=bfloat16 REQ=lxr FRAMES=243 VENV=... TEXT_STATE=... bash $T/bin/cpu1917.sh`
+  R4: REQ=fl FRAMES=107 DTYPE=float32 and DTYPE=bfloat16 on two other hosts (adapter fl2v v1.3 on both sides).
+  Start each with `ttp detach --remote <alias> <name> --results '<glob>' -- ...`, ledger entry, nice 19, idle cores only.
+  Told times: R3 forward 1 about 16:45 PST (will move: write `ROWS per-forward read, times:`), R4 18:30-20:30 PST,
+  R5 sizing note by 17:00 PST.
+- Sent to ltx-rt-mac so far (thread e507442db34a726d): 9d5c056fd3258c96, fa299a315ec95ae9, 6edb6149eaefb97b (adapter).

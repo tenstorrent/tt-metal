@@ -43,7 +43,7 @@ for A in $(echo $SPEC | tr + " "); do
   esac
   KEY=
   case $ARM in *-off) KEY="MINIMAX_H3_ADALN_PRECOMPUTE=0 MINIMAX_H3_FOLD_NORM_WEIGHT=0 MINIMAX_H3_PROMPT_REUSE=0 MINIMAX_H3_KEYFRAME_REUSE=0 LTX_TRACED=0" ;; esac
-  now=$(date +%s); share=$((DL - now)); NEED=150
+  now=$(date +%s); share=$((DL - now)); NEED=300
   [ $share -ge $NEED ] || { echo "job1917: arm $ARM has only $share s of $NEED; not started"; break; }
   rm -f $O/failed-$ARM $O/done-$ARM
   RUNLOG=$O/run-$ARM-$(TZ=America/Los_Angeles date +%m%d-%H%M%S).log
@@ -54,7 +54,7 @@ for A in $(echo $SPEC | tr + " "); do
     $MENV TT_DIT_HOST_WEIGHT_CACHE=1 \
     TT_METAL_OPERATION_TIMEOUT_SECONDS=60 MINIMAX_H3_AUDIO_T_SHARD=0 $KEY \
     T1917_ROOT=$O T1917_IN=$IN T1917_LORA=$LORA T1917_ARM=$ARM T1917_REQ=$REQ T1917_PASSES=$PASSES T1917_CPU=$CPU \
-    T1917_FRAMES=$FRAMES T1917_DEADLINE=$((DL - 15)) \
+    T1917_FRAMES=$FRAMES T1917_DEADLINE=$((DL - 60)) \
     nice -n 5 timeout --foreground -k 10 $((share + 10)) $PYT --timeout=$((share + 5)) > $RUNLOG 2>&1) &
   PID=$!; wait $PID; rc=$?; if [ $STOP = 1 ]; then wait $PID; rc=$?; fi; PID=
   echo "=== arm $ARM passes $PASSES rc $rc log $RUNLOG"
