@@ -142,3 +142,14 @@ cost of its job (one build of about 6-10 min + three clips).
 - `clips1831.sh` (detached, run 7237): copies arm s7's three raw clips to blx04, checks sha256, encodes
   `out/read/clip-s7-s{42,43,44}.mp4` for viewing and drops the raw copy.
 - yyz2-d30u08 clean-up: see the end of this section.
+- yyz2-d30u08 clean-up, done 23:00 PST: the task folder `/mnt/raid/smarton/fasth3-d30u08/t1831` (5.5 GiB: the 12
+  raw clips, the v1.1 file, logs) and the v1.1 x1.0 device-weight entry (62 G) are removed (only my files, no
+  symlink or mount inside, no process on them). Kept: the lane cache's
+  `cache/dit/minimax-h3/transformer_ref_resident_adaln_minimax_h3_ref2v_turbo_8step_v1.0_768p_bf16_9bac880b1a5d_x0.7`
+  (63 G, arm s7's device weights), in ledger #10209 with its undo (ends 12-16 21:29 PST): a follow-up read of
+  arm s7 uses it or removes it.
+- Clip for viewing: only seed 42 of arm s7 was copied (the copy from the box ran at 1 MB/s; stopped after the
+  first clip): `/home/smarton/fasth3/data/ref-8step-arms/out/read/clip-s7-s42.mp4` (sha256 of its raw source
+  85071f26c0bb...). `clips1831.sh` cannot run again: its source folder is gone.
+- Left: nothing for this task. Follow-ups are in run 7237's result.json (arm s7 with first + last pictures and
+  on a second scene with background-stability and VBench rows; then the preset change).
