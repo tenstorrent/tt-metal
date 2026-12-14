@@ -60,3 +60,32 @@ Nothing sent to a device yet. Plan, box yyz2-d30u08 (lane folder T=/mnt/raid/sma
 - chain detached: `ttp detach chain1886 --idle-ok "waits on the yyz2-d30u08 broker" -- ...`; hand off `waiting`.
 - after the rows: ROWS note, note to ltx-rt-mac (`ttp note --reply 1179cf75653eeb40`), review, checks, push (land branch
   with only 7fb3b2075fbd), landed note, LTX-RT-SERVE.txt line 1, note to sulphur.
+
+## State at 04:57 PST 12-14 (run 7353, after the coordinator update of 04:43 PST)
+
+Update (ltx-rt-mac's design, note 4d92dbea565bc278; it wins over the spec): the tree change is Flash only.
+- references.py `encode_references(..., audio_pad_to_max_duration=True)`; True = today's call (`pad_waveform_to_max_duration`).
+- pipeline_minimax_h3.py class attribute `_reference_audio_pad_to_max_duration = True`, passed to the call;
+  `MiniMaxH3FlashPipeline` overrides False (voice encoded at 800 * ceil(N / 800); empty and over-long checks).
+- audio cache key `(audio, policy, reference_media_key(waveform))`; pictures unchanged.
+- leave the fixed silent warm-up alone (head 7fb3b2075fbd changed it: revert); fix the helper's invariance comment.
+- CPU tests through the real `encode_references` with a boundary-sensitive stub (204000, 203999, 204001, 165333,
+  under one hop, 604 hops, empty, over-long; stereo order; cache base -> Flash -> base; default unchanged).
+- my call kept: Flash gets the own-length rows through the one 604-hop device shape, pad rows zeroed after each conv
+  (encoder `pad_samples`); show in a CPU test that this equals an 800 * L encode; tell ltx-rt-mac.
+- notes to ltx-rt-mac: `ttp note --reply 4d92dbea565bc278 '<text>'`. Only the two Flash cells decide.
+
+Done: kits in <root>/tt-project/t1886/ (flash1886.sh + drive1886fl.py, voice1886.sh, rows1886.sh + rows1886.py,
+chain1886.sh), staged on the box under /mnt/raid/smarton/fasth3-d30u08/t1886 (ledger #10375); old-head after tree
+/mnt/raid/smarton/fasth3-d30u08/tree-7fb3b2075fbd. Chain started 04:55 PST:
+`ttp detach chain1886 ... chain1886.sh ref-before fl-before ref-after fl-after` (sent with BROKER_BOX_QUIET=1; the
+drivers have no quiet marks, so seconds rows are "not clean": report them with load and chip clock).
+State: <root>/tt-project/t1886/broker/{chain.log,<cell>-<side>-<try>.*}; rc file
+<root>/tt-project/state/runs/7353/chain1886.rc.
+
+Next: 1) rework the code to the design, host tests (scratch/h3host.sh), commit; 2) stage the reworked head as a new
+after tree (flash1886.sh checks tree sums: add the mapping and its sums file, replace by rename), re-run
+`chain1886.sh ref-after fl-after` after removing those .done/.rcseen files; 3) `bash <root>/tt-project/t1886/rows1886.sh ref`
+and `fl` (ECAPA is a stub: no speechbrain here; files only on yyz2-c31u02, which this spec rules out); 4) ROWS note,
+receipts from /home/smarton/fasth3/data/t1881, tell-first note to ltx-rt-mac; 5) review, slop, checks, -land branch
+with the code commits only, `ttp push --detach`; 6) landed note, LTX-RT-SERVE.txt line 1, note to sulphur.
