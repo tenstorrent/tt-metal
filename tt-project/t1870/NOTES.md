@@ -291,3 +291,31 @@ tt-buddy's broker. This supersedes the 03:46 PST line "no further device job of 
 - Next: unchanged. `bash tt-project/t1870/probe-ref.sh` exits 0 when forward 1's file is there; then CPU-REF-RUN.md
   section 6 step 2 (pull forward00.pt, compare, `touch F1-READ`, rows to ltx-rt-mac as constructed reference), then
   wait on the same probe for forward 2 (step 3), then the receipt for obligation o926 and the final hand-off.
+
+## 09:40 PST 12-14 (run 7444): forward 1 read, start digests, tree labels
+
+- Update 07:25 PST acted on. (1) `TREES.md` (copied to the packet's `findings/TREES.md`, appended to the README by
+  `gen1870.py`): the tree of each hedgehog render (this task's 13 clips and the device dump: ltx-rt bd5ff4ccf50e,
+  build key 7521c0d87053, zero-pad voice encode; task 1886 before cfce12888e58, after 759b1ee379de, source
+  `tt-project/t1886/flash1886.sh` lines 6, 28-29). (2) `startdig1870.py` writes sha256 digests of each part of
+  forward 1's start state on both sides (`$D/startdig1870.json`, `.md`): video and audio noise and the layout equal;
+  first / last picture rows and voice rows not equal (rel L2 1.32 %, 1.27 %, 6.91 %); prompt embeddings: reference
+  0317dddc502859f4, device not dumped. So the non-voice start is matched only in noise and layout.
+- Forward 1 of the constructed reference: done on yyz2-d26u08 at 09:27 PST (22399 s). Pulled `forward00.pt`
+  (sha256 74beb190aa3f... equal on both ends), `layout.json`, `run.log`, `progress.jsonl`. `cmp1870.py` rows
+  (`$D/cmp1870.json`, log `$D/cmp1870.log`): velocity video cos 0.998103 rel L2 6.22 %, audio cos 0.964435 rel L2
+  26.46 %; after the step video 0.28 %, audio 2.05 %; time levels equal. `$D/F1-READ` is set.
+- Packet: `refmd1870.py` writes `cpu-ref/REF.md` (rows + digest table, every row "constructed reference") and
+  copies `cmp1870.json`, `startdig1870.json`, `.md` to `cpu-ref/`; `gen1870.py --all` appends TREES.md and REF.md.
+  README 328 lines, sha256 72a4d42429b8..., SHA256SUMS 377 files (794e48358327...), `sha256sum -c` clean.
+- Note to ltx-rt-mac: 1b438caa94edfa37 (09:37 PST, reply to 14e2619b8e43ece6, text in `note-ref-f1.txt`).
+- Obligation o926 already reads "received" (task 1869 passed the three-clip table, note af3c7a064766d667): no
+  receipt of mine is owed.
+- Forward 2: running (pid 3966564, state R, nice 19) since 09:27 PST; forward 1's last blocks took 395 s each, so
+  about 15:00 PST (14:30-15:30; conservative 17:00). The route to yyz2-d26u08 dropped twice at 09:31 PST and came
+  back by 09:32.
+- Next (on the probe passing, `bash tt-project/t1870/probe-ref.sh`): CPU-REF-RUN.md section 6 with `forward01.pt`
+  and `FORWARDS.sha256` (`sha256sum -c` there), `cmp1870.py` again, `python3 -I tt-project/t1870/refmd1870.py`,
+  `gen1870.py --all`, `sha256sum -c SHA256SUMS`, rows to ltx-rt-mac (`ROWS flash fl voice cpu ref:` forward 2,
+  constructed reference), then the final `done` hand-off with the conclusion. If the render pid is gone without
+  FORWARDS-DONE: read the last 20 lines of `$T/ref-flv-s42/run.log` and its first error line before naming a cause.
