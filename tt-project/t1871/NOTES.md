@@ -1,5 +1,24 @@
 # FastH3 task 1871: add the remaining Flash results to the hand-over file (notes only)
 
+## Run 7328, 03:22-03:28 PST 12-14: update 4
+
+- Probe passed for `SOL-RECIPE-COMPARE.md` and `watch/rows.txt:1`. The 4-step clip and three flicker files,
+  task 1877's clip compare and task 1876's block tables remain pending at 03:26 PST.
+- Added update 4 with the measured task 1878 recipe compare: no named sparse arm ran dense_layers 2; Parshwa's
+  47-of-47 sparse blocks, T1736_SOL_ALL=1 for tasks 1736/1762 and H3_SOL_DENSE_LAYERS=0 for task 1801 are named.
+  NVIDIA's schedule (tau 1.25, dense steps 0-1, blocks 0/1/48/49, prefix sink for text/first+last) and task 1581's
+  exact first+last driver-patch run are recorded from the compare file. No new experiment.
+- Added arm B's measured forward-1 voice compare from task 1841's run-7320 hand-off and notes: velocity PCC
+  0.998434 video / 0.993681 audio, picture reference 0.999831 and voice reference 0.997620; the last 15 of 255
+  encoded voice rows differ by 28% against 2.9% in rows 0-239. Full arm A is still running; estimate 19:15-20:30.
+- The ltx-rt remote tip was read with ls-remote at 03:24 PST and remains bd5ff4ccf50e; task 1846 is still queued.
+  No refs changed, no fetch was made. No outbound note: the guard refuses it. Update-4 text for the allowed sender
+  is `tt-project/t1871/note5.txt`, ending [Authored by AI].
+- Watch state: handled.txt records the recipe file and rows.txt:1; notbefore 04:15 PST (epoch 1797250500),
+  backstop 04:45 PST (epoch 1797252300). Next wake: read new files named by the probe and update only those rows.
+- No device job, render, code change, push or notification. Unrelated task-1870 tracked edits left untouched.
+
+
 Files: main `/home/smarton/fasth3/private/flash-handover/FLASH-HANDOVER.md`, tracked copy
 `tt-project/t1858/FLASH-HANDOVER.md` (kept byte-equal). No device job, code change or push.
 

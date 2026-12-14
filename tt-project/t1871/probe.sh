@@ -26,5 +26,5 @@ r=$(sed -n 's/^rows.txt://p' "$D/handled.txt" 2>/dev/null | tail -1)
 [ "${n:-0}" -gt "${r:-0}" ] && new="$new rows.txt:$n"
 if [ -n "$new" ] && [ "$now" -ge "$nb" ]; then echo "t1871: arrived:$new"; exit 0; fi
 if [ "$bs" -gt 0 ] && [ "$now" -ge "$bs" ]; then echo "t1871: backstop reached; arrived:${new:- none}"; exit 0; fi
-echo "t1871: waiting for rows of tasks 1792 and 1841; task 1877 clip, task 1876 blocks and recipe compare"
+echo "t1871: waiting for rows of tasks 1792 and 1841; task 1877 clip and task 1876 blocks"
 exit 1
