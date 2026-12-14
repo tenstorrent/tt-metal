@@ -279,6 +279,21 @@ inline void llk_math_eltwise_unary_sfpu_topk_large_indices_mark_neginf_indices_a
     TTI_SETRWC(ckernel::p_setrwc::CLR_NONE, 0, 0, 0, 0, ckernel::p_setrwc::SET_D);
 }
 
+// Tie keys in the low 16 bits of an unfused operand's value words, before an unfused merge; see
+// _topk_large_indices_stamp_tie_keys_. Must be followed by topk_xl_init<K, false>.
+inline void llk_math_eltwise_unary_sfpu_topk_large_indices_stamp_tie_keys_init() {
+    SAN_HOOK(unsupported());
+    // Through the common init: it also resets the SFPU config register, which an earlier unfused merge left in
+    // index-tracking mode (a mode in which these stamps come out wrong).
+    llk_math_eltwise_unary_sfpu_init<SfpuType::unused>(ckernel::sfpu::_topk_large_indices_stamp_tie_keys_init_);
+}
+template <std::uint32_t K>
+inline void llk_math_eltwise_unary_sfpu_topk_large_indices_stamp_tie_keys(
+    std::uint32_t dst_index, std::uint32_t key_xor) {
+    SAN_HOOK(unsupported());
+    _llk_math_eltwise_unary_sfpu_params_(
+        ckernel::sfpu::_topk_large_indices_stamp_tie_keys_<K>, dst_index, VectorMode::RC_custom, key_xor);
+}
 template <std::uint32_t K>
 inline void llk_math_eltwise_unary_sfpu_topk_large_indices_move_segment_result_at_split() {
     static_assert(K == 2048, "the segment-result move is hard-wired to K = 2048");

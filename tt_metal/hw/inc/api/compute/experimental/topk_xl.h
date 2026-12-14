@@ -602,6 +602,20 @@ ALWI void topk_large_indices_mark_neginf_indices(std::uint32_t idst) {
     MATH((llk_math_eltwise_unary_sfpu_topk_large_indices_mark_neginf_indices<K>(idst)));
 }
 
+/**
+ * Stamps a tie key into the low 16 bits of each value word of the unfused K-entry operand at idst (a sorted
+ * sequence followed by its index tiles), so the unfused merge that follows orders equal values as one fused
+ * reduction of the whole row would. `later` marks the operand whose positions all follow the other operand's;
+ * `ascending` is the operand's sort direction. Stamp both operands, then run topk_xl_init<K, false>() before the
+ * merge: this reprograms ADDR_MOD_2 and ADDR_MOD_3. K is 1024 or 2048.
+ */
+template <std::uint32_t K>
+ALWI void topk_large_indices_stamp_tie_keys(std::uint32_t idst, bool ascending, bool later) {
+    const std::uint32_t key_xor = (later ? 0x8000u : 0u) | (ascending ? K - 1 : 0u);
+    MATH((llk_math_eltwise_unary_sfpu_topk_large_indices_stamp_tie_keys_init()));
+    MATH((llk_math_eltwise_unary_sfpu_topk_large_indices_stamp_tie_keys<K>(idst, key_xor)));
+}
+
 // Thread-agnostic prefetch eligibility query; callable from code compiled for all three threads.
 template <std::uint32_t K>
 ALWI bool topk_xl_split_can_prefetch(std::uint32_t num_chunks) {
