@@ -742,8 +742,6 @@ class RowParallelLinear(Module):
         dtype=None,
         use_persistent_buffer: bool = True,
         mmrs_config=None,
-        topology: ttnn.Topology | None = None,
-        num_links: int | None = None,
     ) -> ttnn.Tensor:
         """Fused RowParallel matmul + reduce-scatter + addcmul at the RS final write step.
 
@@ -806,11 +804,10 @@ class RowParallelLinear(Module):
         # array is the RS->MM return path that lets the matmul recycle window slots. A config
         # with mm_window_blocks=None opts out and falls back to self.mm_memory_config (the op
         # rejects an L1 MM output without a window).
-        links = self.ccl_manager.num_links if num_links is None else num_links
         if mmrs_config is not None:
-            mmrs_params = mmrs_config.get_params(core_grid, links, M=M)
+            mmrs_params = mmrs_config.get_params(core_grid, self.ccl_manager.num_links, M=M)
         else:
-            mmrs_params = get_fused_mmrs_config(M, K, N, core_grid, links)
+            mmrs_params = get_fused_mmrs_config(M, K, N, core_grid, self.ccl_manager.num_links)
         use_l1_handoff = mmrs_params["mm_window_blocks"] is not None
         _, output = ttnn.experimental.minimal_matmul_strided_reduce_scatter_async(
             input_tensor=[x, x_second] if x_second is not None else x,
