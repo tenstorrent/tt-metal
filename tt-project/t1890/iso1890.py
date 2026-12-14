@@ -202,7 +202,8 @@ def composed(hit_us, hit_nv, m_us, m_nv, margin, *, band, sink, sink_nv, force_k
 # ----------------------------------------------------------------------------- one capture
 
 
-def capture(folder, kept, route, threads):
+def capture(folder, kept, route, threads, sink_mode="prefix"):
+    assert sink_mode in ("prefix", "text_audio"), sink_mode
     torch.set_num_threads(threads)
     ns, rc = tree_code(), route_cmp()
     L2S = D**-0.5 * ns["LOG2E"]
@@ -227,6 +228,19 @@ def capture(folder, kept, route, threads):
     c = ns["build_constants"](geo, scale=D**-0.5, **rule)
     c.pop("pool_t")
     rf = ns["route_factors"](geo, **rule)
+    if sink_mode == "text_audio":
+        # part C on the device: the rig's block-set sink (drive1890.py under T1890_SINK=text_audio), the same
+        # construction: a block with a text or sound row is a sink key block and a dense query block
+        g = torch.from_numpy(np.unique(np.concatenate([lay["text_indices"], lay["audio_indices"]]) // B))
+        ta_pad = torch.zeros(S, nbp, dtype=torch.bool)
+        ta_pad[g // nb, g % nb] = True
+        rf["sink_cols"] = ta_pad.float().reshape(1, 1, 1, nbg)
+        rf["prefix_rows"] = ta_pad.float().reshape(S, 1, nbp, 1)
+        c = ns["build_constants"](geo, scale=D**-0.5, **{**rule, "sink_tokens": 0})
+        c.pop("pool_t")
+        for s_i, b_i in torch.nonzero(ta_pad).tolist():
+            c["band"][s_i, 0, b_i] = c["valid_row"].reshape(-1)
+            c["sink_row"][0, 0, 0, s_i * nbp + b_i] = 1.0
     lens = geo.block_lengths()  # [S, nbp]
     n_real = int((lens > 0).sum())
     assert bool((lens.reshape(S, nbp)[:, :nb].reshape(-1)[:n_real] > 0).all()), "real blocks are not one run"
@@ -419,10 +433,10 @@ def capture(folder, kept, route, threads):
     ta = torch.zeros(n_real, dtype=torch.bool)
     ta[torch.from_numpy(np.unique(ta_rows // B))] = True
     rows_in = torch.bincount(torch.from_numpy(ta_rows // B), minlength=n_real)
-    sink_us = (prefix, prefix)
+    sink_us = (ta, ta) if sink_mode == "text_audio" else (prefix, prefix)
     sink_nv = (ta, ta) if route == "ref2va" else (prefix, prefix)
     out["sink_sets"] = {
-        "ours": "prefix", "nvidia_preset": "text_audio" if route == "ref2va" else "prefix",
+        "ours": sink_mode, "nvidia_preset": "text_audio" if route == "ref2va" else "prefix",
         "prefix_blocks": n(prefix), "text_audio_rows": int(len(np.unique(ta_rows))), "text_audio_blocks": n(ta),
         "text_rows": int(lay["text_indices"].shape[0]), "sound_rows": int(lay["audio_indices"].shape[0]),
         "prefix_not_text_audio_blocks": [int(x) for x in torch.nonzero(prefix & ~ta).flatten()][:: max(1, n(prefix & ~ta) - 1)],
@@ -449,7 +463,7 @@ def capture(folder, kept, route, threads):
             "of": n_real,
         }
         iso[label] = t
-        if label == "hits_ours_fp32" and route == "ref2va":
+        if label == "hits_ours_fp32" and route == "ref2va" and sink_mode == "prefix":
             # part C on CPU: ours with the text_audio sink (tail and forced first key as ours), against ours as run
             ctl = final(hit, band=band, sink=(ta, ta), force_k=force_k, full_k=fullk, tail_us=True, force_us=True)
             gone = prefix & ~ta  # the picture-condition blocks
@@ -549,7 +563,7 @@ def fixture1880(folder, threads):
 
 if __name__ == "__main__":
     if sys.argv[1] == "capture":
-        res = capture(sys.argv[2], int(sys.argv[3]), sys.argv[4], int(sys.argv[5]))
+        res = capture(sys.argv[2], int(sys.argv[3]), sys.argv[4], int(sys.argv[5]), *sys.argv[6:7])
     else:
         res = fixture1880(sys.argv[2], int(sys.argv[3]))
     json.dump(res, sys.stdout, indent=1)

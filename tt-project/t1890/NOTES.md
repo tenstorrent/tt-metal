@@ -224,7 +224,7 @@ interior capture on v6 through the broker), else the exact change to ltx-rt-mac.
   as a test; the captures ran on yyz2-d30u08 at AICLK 1350 with no power readback, not on TYO2 at 160 W; no answer from
   ltx-rt-mac on the preset question (note 9d95baf870a6a358), so follow-up 21543 was not run.
 
-## State at 06:45 PST 12-14 (run 7383, after the 7th compaction)
+## State at 06:30 PST 12-14 (run 7383, after the 7th compaction)
 
 - Follow-up 21543 (the proposed short preset job): answered no by ltx-rt-mac at 06:08 PST (its note 854c92343fed9e68,
   relayed by the coordinator at 06:20 PST); not run. No `ROWS flash preset per forward` note is sent.
@@ -246,3 +246,19 @@ interior capture on v6 through the broker), else the exact change to ltx-rt-mac.
   sha256 against meta.json, read `meta["sink"]`, `errors`; run `iso1890.py capture <v6s folder> 2 ref2va 4 text_audio`
   (option to add: constants with the block-set sink, our sink = text_audio); add `v6s` to rows1890.json; then the
   reply to ltx-rt-mac (`ttp note --reply 6efd183ceb90cfcc`, text under `/home/smarton/fasth3/data/t1890/notes/`) and result.json.
+
+## State at 06:40 PST 12-14 (run 7383, after the 8th compaction: finish the v6s read, then hand off)
+
+- Job 200 (arm `v6s`, text + sound sink on the rig, broker on yyz2-d30u08): rc 0 in 140 s, ended about 06:34 PST
+  (`tt-project/state/runs/7383/send1890-v6s.log`).
+- Note 1 to ltx-rt-mac (rows of Parts A and B): 5cd2fe4e7dac1dbd, filed 06:32 PST; text in
+  `/home/smarton/fasth3/data/t1890/notes/reply1-rows.txt`.
+- `iso1890.py capture <folder> <kept> <route> <threads> text_audio`: the device check against the text_audio
+  constants (sink_cols / prefix_rows from text_indices union audio_indices, host constants with band and sink_row
+  set for the sink blocks). Control on the prefix-sink v6 capture: `out/iso-v6-control-text_audio.json`
+  (248 sink_cols and 31 prefix_rows entries differ, 3,373,366 mask mismatches): the check sees the sink.
+- `cmp1890.py <v6 folder> <v6s folder>`: device v6 against device v6s (Q / K block means, mask words by place).
+- Fetch of the v6s small files: `ttp detach fetch1890v6s` (run 7383), into `/home/smarton/fasth3/data/t1890/v6s/`.
+- Next: sha256 against meta.json; `iso1890.py capture .../v6s 2 ref2va 4 text_audio > out/iso-v6s.json`;
+  `cmp1890.py .../v6 .../v6s > out/cmp-v6-v6s.json`; rows into rows1890.json; box hours for job 200 (140 s);
+  note 2 to ltx-rt-mac (`ttp note --reply 6efd183ceb90cfcc`); result.json.
