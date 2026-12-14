@@ -17,7 +17,7 @@
 #
 # Env:
 #   PREFILL_HOSTS         comma list, rank-0 host first; 12rank: the three galaxies in CABLED CHAIN order
-#                         [4rank: $(hostname)]
+#                         [the first 1 / 3 hosts of the CI hostfile ${TTRUN_DIR:-/etc/ttop}/hostfile, else $(hostname)]
 #   PREFILL_M4_BINDINGS   12rank only, REQUIRED: a 12-rank rank_bindings yaml (TT_VISIBLE_DEVICES per rank, ranks
 #                         4h..4h+3 on host h) whose columns carry the cross-galaxy cables. The per-host column probe
 #                         left both hops with zero links on Quad2; the Phase-1 bindings did not.
@@ -36,15 +36,18 @@ HERE=models/demos/minimax_m4/scripts/ci
 TOPO=models/demos/common/prefill/runners/topology_configuration
 PY="${PYTHON:-python3}"
 
+HOSTFILE=${TTRUN_DIR:-/etc/ttop}/hostfile
+CI_HOSTS=$( [ -s "${HOSTFILE}" ] && awk 'NF && $1 !~ /^#/ {printf "%s,", $1}' "${HOSTFILE}" | sed 's/,$//' )
+first() { echo "$2" | cut -d, -f1-"$1"; }
 case "${MODE}" in
   4rank)
-    IFS=, read -r -a HOSTS <<< "${PREFILL_HOSTS:-$(hostname)}"
+    IFS=, read -r -a HOSTS <<< "${PREFILL_HOSTS:-$(first 1 "${CI_HOSTS:-$(hostname)}")}"
     [ "${#HOSTS[@]}" = 1 ] || { echo "4rank runs on one galaxy (PREFILL_HOSTS=${PREFILL_HOSTS})" >&2; exit 2; }
     COUNTS=5,5,5,5; NUM_LAYERS=20; RANKS=4
     MGD=tt_metal/fabric/mesh_graph_descriptors/single_bh_galaxy_4x8x1_z_chain_torus_y_graph_descriptor.textproto ;;
   12rank)
-    IFS=, read -r -a HOSTS <<< "${PREFILL_HOSTS:?12rank needs PREFILL_HOSTS (3 galaxies, cabled chain order)}"
-    [ "${#HOSTS[@]}" = 3 ] || { echo "12rank needs 3 hosts" >&2; exit 2; }
+    IFS=, read -r -a HOSTS <<< "${PREFILL_HOSTS:-$(first 3 "${CI_HOSTS}")}"
+    [ "${#HOSTS[@]}" = 3 ] || { echo "12rank needs 3 hosts (PREFILL_HOSTS or ${HOSTFILE})" >&2; exit 2; }
     : "${PREFILL_M4_BINDINGS:?12rank needs PREFILL_M4_BINDINGS (cable-carrying columns per rank)}"
     COUNTS=5,5,5,5,6,6,6,6,6,6,6,6; NUM_LAYERS=68; RANKS=12
     MGD=${HERE}/m4_3glx_12x8x1_chain_torus_y_mgd.textproto ;;
