@@ -6,10 +6,20 @@ from contextlib import contextmanager
 from enum import Enum
 
 import torch
+from loguru import logger
 
 import ttnn
 
 from ..utils.tensor import local_device_to_torch
+
+_2D_FABRICS = {
+    ttnn.FabricConfig.FABRIC_2D,
+    ttnn.FabricConfig.FABRIC_2D_TORUS_X,
+    ttnn.FabricConfig.FABRIC_2D_TORUS_Y,
+    ttnn.FabricConfig.FABRIC_2D_TORUS_XY,
+    ttnn.FabricConfig.MGD_DEFAULT,
+}
+_REQUESTS = (ttnn.Topology.Linear, ttnn.Topology.Ring, ttnn.Topology.Mesh, ttnn.Topology.Torus)
 
 
 class CCLOp(Enum):
@@ -896,19 +906,32 @@ class CCLManager:
         )
 
     def _usable(self, topology):
-        # Per mesh axis: Ring where the fabric wraps that axis and `topology` (None: the fabric's own) allows a
-        # ring, else Linear. Per-axis CCLs run only Ring or Linear.
-        if topology not in (None, ttnn.Topology.Ring, ttnn.Topology.Linear):
-            raise ValueError(f"CCLManager runs per-axis CCLs: topology must be None, Ring or Linear, got {topology}")
+        # `topology` is a request. None: Ring on each axis the fabric wraps, else Linear. Linear and Mesh: Linear on
+        # every axis. Ring and Torus: Ring on each axis that wraps, with a warning for an axis that doesn't, and an
+        # error if none does. Mesh and Torus need a 2-D fabric.
+        if topology is not None and topology not in _REQUESTS:
+            raise ValueError(f"CCLManager can't take topology {topology}")
         fabric = ttnn.get_fabric_config(self.mesh_device)
-        ring_ok = topology != ttnn.Topology.Linear
-        return [
-            ttnn.get_axis_topology(self.mesh_device, fabric, axis) if ring_ok else ttnn.Topology.Linear
-            for axis in range(self.mesh_device.shape.dims())
-        ]
+        shape = self.mesh_device.shape
+        axes = range(shape.dims())
+        wraps = [ttnn.get_axis_topology(self.mesh_device, fabric, axis) for axis in axes]
+        if topology is None:
+            return wraps
+        if topology in (ttnn.Topology.Mesh, ttnn.Topology.Torus) and fabric not in _2D_FABRICS:
+            raise ValueError(f"CCLManager can't run {topology}: it needs a 2-D fabric, got {fabric}")
+        if topology in (ttnn.Topology.Linear, ttnn.Topology.Mesh):
+            return [ttnn.Topology.Linear for _ in axes]
+        open_axes = [axis for axis in axes if shape[axis] > 1 and wraps[axis] != ttnn.Topology.Ring]
+        if open_axes and ttnn.Topology.Ring not in wraps:
+            raise ValueError(f"CCLManager can't run {topology}: no axis of mesh {shape} wraps under {fabric}")
+        if open_axes:
+            logger.warning(
+                f"CCLManager runs {topology} as {wraps}: mesh axis {open_axes} of {shape} doesn't wrap under {fabric}"
+            )
+        return wraps
 
     def set_topology(self, op, topology, mesh_axis):
-        if self._usable(topology)[mesh_axis] != topology:
+        if self._usable(None if topology == ttnn.Topology.Ring else topology)[mesh_axis] != topology:
             raise ValueError(f"{op} can't run {topology} on mesh axis {mesh_axis}")
         self._op_topologies[op, mesh_axis] = topology
 
