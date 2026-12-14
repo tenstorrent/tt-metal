@@ -659,3 +659,20 @@ After the table: step-value line (equal), then the control's forwards 3-6 (`cmp/
   the authors' fp32 clip under `/home/smarton/fasth3/data/flash-authors-ref/` on blx04 and against ours) are the one
   thing left: `fasth3-cpu ffmpeg -i A -i B -lavfi "[0:v][1:v]ssim;[0:v][1:v]psnr" -f null -` once
   `ref-text-s42-bf16/flash.mp4` (or the authors' export) exists; probe `tt-project/t1843/probe1843c.sh`.
+
+## State at 02:48 PST 12-14 (run 7302): hand-off; only the control's clip rows are left
+
+- Sent: note 132b92ca01d1adb7 to ltx-rt-mac (six-forward control rows beside ours); o913 receipt recorded 02:47 PST.
+- Order 5771 (LightX2V device job, user order o928) is task 1876's; nothing changed here for it beyond committing the
+  kit it copies (564755c8d758, 84a165a11341).
+- `clip1843.sh` (commit 833113bb5144): at `cmp/OK-refend` it copies the control's clip and the watcher's end table to
+  `/home/smarton/fasth3/data/flash-drift/t1843/` and runs task 1792's `clipcmp1792.py` (fasth3-cpu) against the
+  authors' fp32 clip `/home/smarton/fasth3/data/flash-authors-ref/ref-text-s42/authors-export.mp4`; rows in
+  `.../t1843/rows/clip-bf16-vs-fp32.txt`. Ours on record (task 1792, `flash-authors-ref/rows/text-clip-*.txt`):
+  served arm `dense` PSNR 16.24 dB, PCC 0.7869; `nv` 16.02 dB, 0.7759; `t2` 14.41 dB, 0.6814.
+- Control pid 2113660 at 02:47 PST: running (state R), in the video decode since 02:25:42 PST, paused for a while in
+  between; the authors' fp32 decode took 1307 s. No mp4, no `OK-refend` yet.
+- **Exact next step**: when `tt-project/t1843/probe1843c.sh` exits 0, run `tt-project/t1843/clip1843.sh`; post its
+  FINAL line (`ROWS flash authors bf16 clip vs fp32: ...`) beside ours, reply to ltx-rt-mac
+  (`ttp note --reply 099500074bcf7011`), add the rows here. No device job, no render, no fix (order 5751: ltx-rt-mac
+  owns what to do). The hand-off text is built by `tmp/mkresult.py [clip line]`.
