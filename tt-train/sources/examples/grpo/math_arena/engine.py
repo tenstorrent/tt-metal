@@ -13,6 +13,7 @@ see only some chips through TT_VISIBLE_DEVICES, for example one engine per chip 
 from __future__ import annotations
 
 import ast
+import fcntl
 import json
 import os
 import re
@@ -184,6 +185,10 @@ def engine_main(cfg, in_q, out_q, cancel):
 
     import torch
     import ttnn
+
+    # Every engine is a process with its own torch thread pool. With the default (one thread per core) eight
+    # engines oversubscribe the host and slow each other down, so each gets its share of the cores.
+    torch.set_num_threads(cfg["torch_threads"])
     from transformers import AutoTokenizer
 
     from models.ttt_compat.tt.common import PagedAttentionConfig, create_tt_model
@@ -210,16 +215,22 @@ def engine_main(cfg, in_q, out_q, cancel):
         # ModelArgs reads the checkpoint and tokenizer from HF_MODEL. TT_CACHE_PATH (converted weights) does not
         # include the model name, so each model gets its own directory or they all load the first one's weights.
         os.environ["HF_MODEL"] = model["repo"]
-        os.environ["TT_CACHE_PATH"] = str(cache_root / model["repo"].replace("/", "--"))
+        model_cache = cache_root / model["repo"].replace("/", "--")
+        model_cache.mkdir(parents=True, exist_ok=True)
+        os.environ["TT_CACHE_PATH"] = str(model_cache)
         device = submeshes[cfg["placement"][model["id"]]]
-        model_args, tt_model, kv, _ = create_tt_model(
-            device,
-            instruct=True,
-            max_batch_size=1,
-            optimizations=optimizations,
-            max_seq_len=cfg["max_seq_len"],
-            paged_attention_config=paged,
-        )
+        # Engines of different replicas load the same model into the same cache directory. Take turns, so that
+        # one engine converts the weights and the others load the finished files instead of half-written ones.
+        with open(model_cache / ".lock", "w") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            model_args, tt_model, kv, _ = create_tt_model(
+                device,
+                instruct=True,
+                max_batch_size=1,
+                optimizations=optimizations,
+                max_seq_len=cfg["max_seq_len"],
+                paged_attention_config=paged,
+            )
         ms[model["id"]] = {
             "model": model,
             "gen": Generator([tt_model], [model_args], device, tokenizer=model_args.tokenizer),

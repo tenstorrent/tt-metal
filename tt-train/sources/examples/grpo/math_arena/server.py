@@ -19,6 +19,7 @@ import asyncio
 import json
 import functools
 import multiprocessing as mp
+import os
 import random
 import threading
 import uuid
@@ -57,6 +58,7 @@ def load_config(args):
     engines, placed = [], {}
     for i, e in enumerate(cfg["engines"]):
         e = {**shared, "replica": 0, **e, "index": i}
+        e["torch_threads"] = max(1, len(os.sched_getaffinity(0)) // len(cfg["engines"]))
         num_devices = e["mesh_shape"][0] * e["mesh_shape"][1]
         for mid, dev in e["placement"].items():
             if mid not in by_id:
