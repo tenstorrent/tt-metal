@@ -6,6 +6,8 @@
 
 #include <stdint.h>
 
+#include "api/debug/assert.h"
+
 // Helpers for a tiled reshape [A, in_rows, C] -> [B, out_rows, C] that keeps the
 // rows in order. Each run of rows stays within one input tile and one 16-row half
 // of both tiles, so it is one contiguous span per face column.
@@ -35,9 +37,9 @@ inline void for_each_run(uint32_t out_tile, const Geometry& g, F&& f) {
     const uint32_t c_tile = in_slab - row_tile * g.c_tiles;
 
     uint32_t r = row_tile * TILE_ROWS;
-    if (r >= g.out_rows) {
-        return;
-    }
+    // row_tile < out_row_tiles = ceil(out_rows / 32), and this factory never
+    // gets zero rows, so the tile's first row is a real row.
+    ASSERT(r < g.out_rows);
     // Position of the tile's first row among all rows, and the input row that
     // holds it.
     const uint32_t flat = b * g.out_rows + r;
