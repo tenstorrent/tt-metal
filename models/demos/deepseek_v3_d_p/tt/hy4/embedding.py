@@ -3,6 +3,9 @@
 
 """Hy4-preview prefill token embedding, vocab-sharded over all 32 chips (#65892), on decode's table.
 
+Opt-in: only a config that supports it (``Hy4TP32Config``) and only with ``HY4_PREFILL_EMBED_VOCAB32=1`` (or a config
+that sets ``EMBED_VOCAB_SHARDED = True``); by default tp32, serving's prefill layout, keeps ``TtParallelEmbedding``.
+
 The table and the lookup are decode's ``TtHy4Embedding`` (models/experimental/hy4_preview/tt/embedding.py): chip
 ``c = 4 * row + col`` (row-major over the 8x4 mesh, ``VocabShards``) holds token ids ``[3776 c, 3776 (c + 1))`` as a
 ``[3778, 6144]`` BF16 table with a zero row on each side, and a token id ``t`` reads row
@@ -44,6 +47,7 @@ Weight cache: one tensorbin, ``embed_vocab{chips}_{rows}x{cols}``, with a ``Layo
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 from typing import Optional, Sequence
 
@@ -63,16 +67,36 @@ TABLE_DTYPE = ttnn.bfloat16
 
 
 # ----------------------------------------------------------------------------------------------- model config
+# Opt-in for the vocab-sharded table on a config that supports it (EMBED_VOCAB_SHARDED_SUPPORTED: Hy4TP32Config):
+# "1" turns it on, "0" off; unset, the config's EMBED_VOCAB_SHARDED decides (False for every shipped config). Off by
+# default because serving's prefill runs tp32 (traced) and the vocab-sharded forward has run eager only so far.
+EMBED_VOCAB32_ENV = "HY4_PREFILL_EMBED_VOCAB32"
+
+
+def vocab_sharded_supported(model_cfg) -> bool:
+    """Whether a model config can embed with the vocab-sharded table (the tp32 mesh: ``FFN_2D_MESH``)."""
+    return bool(getattr(model_cfg, "EMBED_VOCAB_SHARDED_SUPPORTED", False)) and hasattr(model_cfg, "FFN_2D_MESH")
+
+
 def vocab_sharded(model_cfg) -> bool:
-    """Whether a model config embeds with the vocab-sharded table (``EMBED_VOCAB_SHARDED``; default off)."""
+    """Whether a model config embeds with the vocab-sharded table: only where supported, and only when opted in
+    (``HY4_PREFILL_EMBED_VOCAB32=1``, or ``EMBED_VOCAB_SHARDED = True`` on the config with the variable unset)."""
+    if not vocab_sharded_supported(model_cfg):
+        return False
+    value = os.environ.get(EMBED_VOCAB32_ENV, "").strip()
+    if value:
+        if value not in ("0", "1"):
+            raise ValueError(f"{EMBED_VOCAB32_ENV}={value!r}: expected 0 or 1")
+        return value == "1"
     return bool(getattr(model_cfg, "EMBED_VOCAB_SHARDED", False))
 
 
 def embedding_mesh(model_cfg) -> tuple[tuple[int, int], int]:
-    """(mesh shape, SP axis) an ``EMBED_VOCAB_SHARDED`` config runs on, which its cache name and stamp carry: the
-    tp32 mesh of the 2D FFN (``FFN_2D_MESH``; the hidden on ``FFN_2D_HIDDEN_AXIS``, the sequence on the other)."""
-    if not vocab_sharded(model_cfg):
-        raise ValueError(f"{getattr(model_cfg, '__name__', model_cfg)} does not set EMBED_VOCAB_SHARDED")
+    """(mesh shape, SP axis) a config that supports the vocab-sharded table runs it on, which its cache name and stamp
+    carry: the tp32 mesh of the 2D FFN (``FFN_2D_MESH``; the hidden on ``FFN_2D_HIDDEN_AXIS``, the sequence on the
+    other)."""
+    if not vocab_sharded_supported(model_cfg):
+        raise ValueError(f"{getattr(model_cfg, '__name__', model_cfg)} does not support EMBED_VOCAB_SHARDED")
     return tuple(int(n) for n in model_cfg.FFN_2D_MESH), 1 - int(model_cfg.FFN_2D_HIDDEN_AXIS)
 
 

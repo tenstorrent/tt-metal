@@ -74,7 +74,8 @@ SC1_CHIPS = 32
 # ``mla_2d_tp`` (tp32, ``Hy4PrefillLayout.apply_to_config``).
 # The token embedding (#65892) is decode's vocab-32 table (TtHy4PrefillEmbedding, tt/hy4/embedding.py: 3776 ids per
 # chip, combined into [S/8, 6144/4] by a reduce-scatter over the sequence on axis 0 and one over the hidden on axis 1),
-# which the transformer builds when the model config sets EMBED_VOCAB_SHARDED (Hy4TP32Config).
+# which the transformer builds when the model config opts in (Hy4TP32Config supports it; off by default, opt in with
+# HY4_PREFILL_EMBED_VOCAB32=1). Without it tp32 embeds with TtParallelEmbedding, as serving's prefill does.
 TP32_BLOCKERS: tuple = ()
 
 # L1_SMALL carve-out (B per bank) the Hy4 prefill opens the mesh with: GLM-5.3's 1536 B (glm_5_3.py) is exactly full

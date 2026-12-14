@@ -65,7 +65,7 @@ def _row_fold_width(n: int, max_cols: int = 2048) -> int:
 
 
 def embedding_cache_complete(cache_path: Path, model_cfg) -> bool:
-    """The token-embedding table's cache: the vocab-sharded one (``EMBED_VOCAB_SHARDED``, Hy4 tp32) or
+    """The token-embedding table's cache: the vocab-sharded one (Hy4 tp32 opted in: ``hy4/embedding.vocab_sharded``) or
     ``TtParallelEmbedding``'s."""
     if hy4_embedding.vocab_sharded(model_cfg):
         mesh, sp_axis = hy4_embedding.embedding_mesh(model_cfg)

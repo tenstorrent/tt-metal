@@ -90,8 +90,20 @@ def test_collective_bytes_per_chunk():
     assert b["id_gather"] == 7 * 512 * 4
 
 
-def test_model_config_switch(expect_error):
-    assert not emb.vocab_sharded(Hy4Config) and emb.vocab_sharded(Hy4TP32Config)
+def test_model_config_switch(monkeypatch, expect_error):
+    # Off by default everywhere (serving's tp32 prefill keeps TtParallelEmbedding); tp32 supports it, opt-in.
+    monkeypatch.delenv(emb.EMBED_VOCAB32_ENV, raising=False)
+    assert not emb.vocab_sharded(Hy4Config) and not emb.vocab_sharded(Hy4TP32Config)
+    assert emb.vocab_sharded_supported(Hy4TP32Config) and not emb.vocab_sharded_supported(Hy4Config)
+    monkeypatch.setenv(emb.EMBED_VOCAB32_ENV, "1")
+    assert emb.vocab_sharded(Hy4TP32Config) and not emb.vocab_sharded(Hy4Config)  # the dev layout cannot run it
+    monkeypatch.setenv(emb.EMBED_VOCAB32_ENV, "0")
+    assert not emb.vocab_sharded(type("OptedIn", (Hy4TP32Config,), {"EMBED_VOCAB_SHARDED": True}))
+    monkeypatch.delenv(emb.EMBED_VOCAB32_ENV)
+    assert emb.vocab_sharded(type("OptedIn", (Hy4TP32Config,), {"EMBED_VOCAB_SHARDED": True}))
+    monkeypatch.setenv(emb.EMBED_VOCAB32_ENV, "yes")
+    with expect_error(ValueError, "expected 0 or 1"):
+        emb.vocab_sharded(Hy4TP32Config)
     assert emb.embedding_mesh(Hy4TP32Config) == ((8, 4), 0)
     with expect_error(ValueError, "EMBED_VOCAB_SHARDED"):
         emb.embedding_mesh(Hy4Config)
@@ -129,11 +141,12 @@ def test_cache_names_and_stamp(tmp_path, expect_error):
         other_cache.check()
 
 
-def test_embedding_cache_check_follows_the_model_config(tmp_path):
+def test_embedding_cache_check_follows_the_model_config(tmp_path, monkeypatch):
     from models.demos.deepseek_v3_d_p.tt.runners import weight_categories as wc
     from models.demos.deepseek_v3_d_p.tt.tt_prefill_transformer import embedding_cache_complete
     from models.demos.deepseek_v3_d_p.utils.fast_cache_checker import init_checker
 
+    monkeypatch.setenv(emb.EMBED_VOCAB32_ENV, "1")  # the opt-in (off by default)
     init_checker(tmp_path)
     assert not embedding_cache_complete(tmp_path, Hy4TP32Config)
     assert not embedding_cache_complete(tmp_path, Hy4Config)
@@ -161,6 +174,11 @@ def test_embedding_cache_check_follows_the_model_config(tmp_path):
     assert not embedding_cache_complete(tmp_path, Hy4Config)
     assert wc.EMBEDDING not in missing(Hy4TP32Config)
     assert wc.EMBEDDING in missing(Hy4Config)
+    # Not opted in, tp32 wants TtParallelEmbedding's table like the dev config.
+    monkeypatch.delenv(emb.EMBED_VOCAB32_ENV)
+    init_checker(tmp_path)
+    assert not embedding_cache_complete(tmp_path, Hy4TP32Config)
+    assert wc.EMBEDDING in missing(Hy4TP32Config)
 
 
 def test_kv_only_last_layer_on_2d_tp_needs_its_stamped_layer(tmp_path):

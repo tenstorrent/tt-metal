@@ -489,9 +489,17 @@ def test_adapter_layout_gate_and_cache_key(adapter, tmp_path, monkeypatch, expec
     adapter._check_layout(params)
     monkeypatch.setenv(hy4_layout.LAYOUT_ENV, "tp32")
     adapter._check_layout(params)  # runnable on the shared stack (#65892 was its last blocker)
-    assert adapter.model_config_for(params).EMBED_VOCAB_SHARDED is True
+    # tp32 supports the vocab-sharded embedding (#65892) but keeps TtParallelEmbedding unless opted in.
+    from models.demos.deepseek_v3_d_p.tt.hy4 import embedding as hy4_embedding
+
+    monkeypatch.delenv(hy4_embedding.EMBED_VOCAB32_ENV, raising=False)
+    tp32_cfg = adapter.model_config_for(params)
+    assert hy4_embedding.vocab_sharded_supported(tp32_cfg) and not hy4_embedding.vocab_sharded(tp32_cfg)
+    monkeypatch.setenv(hy4_embedding.EMBED_VOCAB32_ENV, "1")
+    assert hy4_embedding.vocab_sharded(tp32_cfg)
     monkeypatch.setenv(hy4_layout.LAYOUT_ENV, "glm_prefill_sp8_tp4")
-    assert adapter.model_config_for(params).EMBED_VOCAB_SHARDED is False
+    dev_cfg = adapter.model_config_for(params)
+    assert not hy4_embedding.vocab_sharded_supported(dev_cfg) and not hy4_embedding.vocab_sharded(dev_cfg)
 
 
 def test_adapter_loads_and_validates_config_json(adapter, tmp_path, monkeypatch, expect_error):

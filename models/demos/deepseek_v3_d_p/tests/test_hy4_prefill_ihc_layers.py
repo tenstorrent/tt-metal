@@ -4,8 +4,9 @@
 
 Same driver and golden as ``test_hy4_prefill_device_smoke.py`` (``TtPrefillTransformer`` through the chunked driver,
 one 4096-token chunk = the whole 4K golden, on the 8x4 mesh), in two layouts: the dev / numerics layout
-``glm_prefill_sp8_tp4`` and the Hy4 layout ``tp32`` (#65884: vocab-sharded embedding, 2D-TP attention + indexer, 2D-TP
-FFN, EP32 MoE; the model config and hf_config switches the runner's adapter sets for it). The model runs iHC: embedding -> 4 fp32 streams -> per layer, an iHC site around attention and one around the FFN /
+``glm_prefill_sp8_tp4`` and the Hy4 layout ``tp32`` (#65884: 2D-TP attention + indexer, 2D-TP FFN, EP32 MoE; the model
+config and hf_config switches the runner's adapter sets for it; the vocab-sharded embedding of #65892 only with
+``HY4_PREFILL_EMBED_VOCAB32=1``, else ``TtParallelEmbedding`` as serving's prefill). The model runs iHC: embedding -> 4 fp32 streams -> per layer, an iHC site around attention and one around the FFN /
 MoE. Scored per layer:
 
   * the KVPE cache (nope / pe) and the index-key cache (full indexer layers), against the golden;
@@ -29,7 +30,8 @@ named by their layout (``mla2d_*``, ``*_8x4_h4ax1_i8ax0``, ``embed_vocab32_8x4``
 
 Env: ``HY4_HF_MODEL`` (checkpoint), ``TT_HY4_PREFILL_TTNN_CACHE`` / ``PREFILL_TTNN_CACHE`` (cache root),
 ``PREFILL_TRACE_DIR`` (golden), ``HY4_IHC_REF_STREAMS`` (reference streams dir), ``HY4_IHC_LAYERS`` (default 5),
-``HY4_IHC_REPORT`` (optional JSON path), ``PREFILL_CHUNK_SIZE=4096``.
+``HY4_IHC_REPORT`` (optional JSON path), ``HY4_PREFILL_EMBED_VOCAB32`` (tp32's embedding),
+``PREFILL_CHUNK_SIZE=4096``.
 """
 
 from __future__ import annotations
