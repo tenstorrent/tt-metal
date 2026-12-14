@@ -109,6 +109,14 @@ ttnn::device_operation::CompiledProgram compile_generic_op(
 ttnn::device_operation::CompiledProgram compile_generic_op(
     const std::vector<Tensor>& io_tensors, const tt::tt_metal::ProgramDescriptor& program_descriptor);
 
+// The program cache key compile_generic_op gives these arguments (CompiledProgram::key), which run_compiled_program
+// checks against the compiled program's, without compiling or touching the program cache.
+tt::tt_metal::program_cache::detail::ProgramCacheKey compute_generic_op_cache_key(
+    const std::vector<Tensor>& io_tensors,
+    const tt::tt_metal::experimental::MeshProgramDescriptor& mesh_program_descriptor);
+tt::tt_metal::program_cache::detail::ProgramCacheKey compute_generic_op_cache_key(
+    const std::vector<Tensor>& io_tensors, const tt::tt_metal::ProgramDescriptor& program_descriptor);
+
 // generic_op, launching `compiled` (from compile_generic_op) instead of a program from the program cache: the
 // descriptor's runtime arguments, and the buffers of its CBs, are applied to it as a cache hit applies them
 // (ttnn::device_operation::run). The descriptor must have the program cache key of the one `compiled` was compiled

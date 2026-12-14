@@ -422,6 +422,40 @@ void bind_generic_operation_compilation(nb::module_& mod) {
             nb::arg("io_tensors"),
             nb::arg("program_descriptor")));
 
+    const char* key_doc =
+        R"doc(
+        The program cache key ``ttnn.experimental.compile_generic_op`` gives these arguments, without compiling or
+        touching the program cache.
+
+        It equals the ``key`` of the program ``compile_generic_op`` compiles from them, and
+        ``ttnn.experimental.run_compiled_program`` runs a compiled program only with arguments of its key, so a caller
+        can look up a program it compiled before. Runtime-argument values and io tensor shapes are not part of it;
+        io tensor layouts are.
+
+        Args:
+            io_tensors (List[ttnn.Tensor]): The input and output tensors ``ttnn.generic_op`` would receive.
+            program_descriptor (ttnn.ProgramDescriptor): The program, in SPMD mode (same program on all devices).
+            mesh_program_descriptor (ttnn.MeshProgramDescriptor): The per-device programs. Pass exactly one of
+                ``program_descriptor`` and ``mesh_program_descriptor``.
+
+        Returns:
+            ttnn.experimental.ProgramCacheKey: The key.
+        )doc";
+    using tt::tt_metal::program_cache::detail::ProgramCacheKey;
+    ttnn::bind_function<"compute_generic_op_cache_key", "ttnn.experimental.">(
+        mod,
+        key_doc,
+        ttnn::overload_t(
+            static_cast<ProgramCacheKey (*)(const std::vector<Tensor>&, const MeshProgramDescriptor&)>(
+                &ttnn::experimental::compute_generic_op_cache_key),
+            nb::arg("io_tensors"),
+            nb::arg("mesh_program_descriptor")),
+        ttnn::overload_t(
+            static_cast<ProgramCacheKey (*)(const std::vector<Tensor>&, const ProgramDescriptor&)>(
+                &ttnn::experimental::compute_generic_op_cache_key),
+            nb::arg("io_tensors"),
+            nb::arg("program_descriptor")));
+
     const char* run_doc =
         R"doc(
         ``ttnn.generic_op``, launching a program from ``ttnn.experimental.compile_generic_op`` instead of one from the

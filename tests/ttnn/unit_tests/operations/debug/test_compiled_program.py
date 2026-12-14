@@ -136,6 +136,50 @@ def test_run_rejects_a_different_program(device, expect_error):
         ttnn.experimental.run_compiled_program(compiled, io_tensors, different)
 
 
+def row_major(device, shape):
+    return ttnn.from_torch(
+        torch.zeros(shape, dtype=torch.int32),
+        dtype=ttnn.uint32,
+        layout=ttnn.ROW_MAJOR_LAYOUT,
+        device=device,
+        memory_config=ttnn.DRAM_MEMORY_CONFIG,
+    )
+
+
+def test_cache_key(device):
+    _, input_tensor, output_tensor = make_io(device)
+    io_tensors = [input_tensor, output_tensor]
+    descriptor = copy_descriptor(input_tensor, output_tensor, plain_cb())
+    key = ttnn.experimental.compute_generic_op_cache_key(io_tensors, descriptor)
+    compiled = ttnn.experimental.compile_generic_op(io_tensors, descriptor)
+    assert compiled.key == key and hash(compiled.key) == hash(key)
+    assert "GenericOpDeviceOperation" in key.canonical
+
+    # Runtime-argument values, such as other tensors' addresses, are not part of it.
+    _, other_input, other_output = make_io(device)
+    other = copy_descriptor(other_input, other_output, plain_cb())
+    assert ttnn.experimental.compute_generic_op_cache_key([other_input, other_output], other) == key
+
+    # Another dtype is another layout.
+    float_input = ttnn.from_torch(
+        torch.zeros(SHAPE),
+        dtype=ttnn.float32,
+        layout=ttnn.TILE_LAYOUT,
+        device=device,
+        memory_config=ttnn.DRAM_MEMORY_CONFIG,
+    )
+    assert ttnn.experimental.compute_generic_op_cache_key([float_input, output_tensor], descriptor) != key
+
+    # A shape is not part of it, but the alignment a padded shape gives the layout is.
+    def key_with(tensor):
+        return ttnn.experimental.compute_generic_op_cache_key([tensor, output_tensor], descriptor)
+
+    plain = key_with(row_major(device, [1, 1, 32, 64]))
+    assert key_with(row_major(device, [1, 1, 30, 64])) == plain
+    padded = ttnn.reshape(row_major(device, [1, 1, 32, 64]), ttnn.Shape([1, 1, 30, 64]), ttnn.Shape([1, 1, 32, 64]))
+    assert key_with(padded) != plain
+
+
 @needs_kernel_config_buffer
 @pytest.mark.parametrize("bottom_up", [False, True])
 def test_run_from_kernel_config_buffer(mesh_device, bottom_up):

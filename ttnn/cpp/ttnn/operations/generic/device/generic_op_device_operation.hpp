@@ -51,6 +51,9 @@ void prepare_generic_op(
 ttnn::device_operation::CompiledProgram compile_generic_op(
     const std::vector<Tensor>& io_tensors,
     const ttnn::operations::generic::operation_attributes_t& operation_attributes);
+tt::tt_metal::program_cache::detail::ProgramCacheKey compute_generic_op_cache_key(
+    const std::vector<Tensor>& io_tensors,
+    const ttnn::operations::generic::operation_attributes_t& operation_attributes);
 ttnn::operations::generic::tensor_return_value_t run_compiled_generic_op(
     ttnn::device_operation::CompiledProgram& compiled,
     const std::vector<Tensor>& io_tensors,

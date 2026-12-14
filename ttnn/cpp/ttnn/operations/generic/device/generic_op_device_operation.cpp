@@ -195,6 +195,13 @@ ttnn::device_operation::CompiledProgram compile_generic_op(
     return ttnn::device_operation::compile<OperationType>(operation_attributes, make_tensor_args(io_tensors));
 }
 
+tt::tt_metal::program_cache::detail::ProgramCacheKey compute_generic_op_cache_key(
+    const std::vector<Tensor>& io_tensors,
+    const ttnn::operations::generic::operation_attributes_t& operation_attributes) {
+    using OperationType = ttnn::operations::generic::GenericOpDeviceOperation;
+    return ttnn::device_operation::program_cache_key<OperationType>(operation_attributes, make_tensor_args(io_tensors));
+}
+
 ttnn::operations::generic::tensor_return_value_t run_compiled_generic_op(
     ttnn::device_operation::CompiledProgram& compiled,
     const std::vector<Tensor>& io_tensors,

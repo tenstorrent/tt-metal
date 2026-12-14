@@ -4,7 +4,12 @@
 
 #include "compiled_program.hpp"
 
+#include <cstddef>
+
+#include <fmt/format.h>
+
 #include <nanobind/nanobind.h>
+#include <nanobind/operators.h>
 #include <nanobind/stl/string.h>
 
 #include <tt-metalium/experimental/kernel_config_buffer.hpp>
@@ -24,6 +29,23 @@ tt::tt_metal::experimental::KernelConfigBuffer create_kernel_config_buffer(
 }  // namespace
 
 void py_module(nb::module_& mod) {
+    using tt::tt_metal::program_cache::detail::ProgramCacheKey;
+    nb::class_<ProgramCacheKey>(mod, "ProgramCacheKey", R"doc(
+            An operation's program cache key: a 64-bit hash, and a canonical encoding that tells apart two keys whose
+            hashes collide. Arguments with equal keys can run the same compiled program. Experimental API; may change.
+        )doc")
+        .def_ro("hash", &ProgramCacheKey::hash, "The 64-bit hash.")
+        .def_ro(
+            "canonical",
+            &ProgramCacheKey::canonical,
+            "The canonical encoding: the operation's name, and for an operation without a custom program hash, what "
+            "the hash covers.")
+        .def(nb::self == nb::self)  // NOLINT(misc-redundant-expression)
+        .def("__hash__", [](const ProgramCacheKey& self) { return static_cast<std::size_t>(self.hash); })
+        .def("__repr__", [](const ProgramCacheKey& self) {
+            return fmt::format("ProgramCacheKey(hash={:#018x}, canonical='{}')", self.hash, self.canonical);
+        });
+
     nb::class_<ttnn::device_operation::CompiledProgram>(mod, "CompiledProgram", R"doc(
             An operation's program, compiled and laid out for one set of arguments, outside the program cache.
             Run it with arguments that have the same program cache key, optionally from a kernel config buffer.
@@ -33,7 +55,11 @@ void py_module(nb::module_& mod) {
         .def_prop_ro(
             "operation_name",
             &ttnn::device_operation::CompiledProgram::operation_name,
-            "The device operation it was compiled from.");
+            "The device operation it was compiled from.")
+        .def_prop_ro(
+            "key",
+            [](const ttnn::device_operation::CompiledProgram& self) { return self.key(); },
+            "The program cache key it was compiled for (ProgramCacheKey). It runs only with arguments of this key.");
 
     nb::class_<tt::tt_metal::experimental::KernelConfigBuffer>(mod, "KernelConfigBuffer", R"doc(
             L1 that a compiled program's Tensix kernel binaries run from, at a per-core address, instead of the

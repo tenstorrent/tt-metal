@@ -906,6 +906,19 @@ CompiledProgram compile(
 }
 
 /**
+ * The program cache key `compile` gives these operation attributes and tensors, which `run` checks against the compiled
+ * program's, without compiling or touching the program cache.
+ */
+template <DeviceOperationConcept device_operation_t>
+ProgramCacheKey program_cache_key(
+    const typename device_operation_t::operation_attributes_t& operation_attributes,
+    const typename device_operation_t::tensor_args_t& tensor_args) {
+    using mesh_device_operation_t = MeshDeviceOperationAdapter<device_operation_t>;
+    auto* mesh_device = mesh_device_operation_utils::get_mesh_device(operation_attributes, tensor_args);
+    return compute_program_cache_key<mesh_device_operation_t>(operation_attributes, tensor_args, mesh_device);
+}
+
+/**
  * Launch `compiled_program` with these operation attributes and tensors, as `launch` launches an operation whose
  * program is cached: their runtime arguments are applied to the compiled workload, which is then enqueued with the same
  * bookkeeping (runtime ID, inspector, graph capture, profiler). `kernel_config_buffer`, when given, holds the Tensix
@@ -945,6 +958,7 @@ typename device_operation_t::tensor_return_value_t invoke(
 using ttnn::device_operation::detail::compile;
 using ttnn::device_operation::detail::launch;
 using ttnn::device_operation::detail::prepare;
+using ttnn::device_operation::detail::program_cache_key;
 using ttnn::device_operation::detail::run;
 
 }  // namespace ttnn::device_operation

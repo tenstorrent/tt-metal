@@ -88,6 +88,17 @@ ttnn::device_operation::CompiledProgram compile_generic_op(
     return compile_generic_op(io_tensors, make_spmd_mesh_program_descriptor(io_tensors, program_descriptor));
 }
 
+tt::tt_metal::program_cache::detail::ProgramCacheKey compute_generic_op_cache_key(
+    const std::vector<Tensor>& io_tensors,
+    const tt::tt_metal::experimental::MeshProgramDescriptor& mesh_program_descriptor) {
+    return ttnn::prim::compute_generic_op_cache_key(io_tensors, mesh_program_descriptor);
+}
+
+tt::tt_metal::program_cache::detail::ProgramCacheKey compute_generic_op_cache_key(
+    const std::vector<Tensor>& io_tensors, const tt::tt_metal::ProgramDescriptor& program_descriptor) {
+    return compute_generic_op_cache_key(io_tensors, make_spmd_mesh_program_descriptor(io_tensors, program_descriptor));
+}
+
 Tensor run_compiled_program(
     ttnn::device_operation::CompiledProgram& compiled,
     const std::vector<Tensor>& io_tensors,

@@ -644,11 +644,13 @@ from ttnn._ttnn.operations.experimental import SparseKvDispatchPart
 
 experimental.SparseKvDispatchPart = SparseKvDispatchPart
 
-# A generic op compiled outside the program cache (compile_generic_op), and the kernel config buffer it can run from
-from ttnn._ttnn.operations.experimental import CompiledProgram, KernelConfigBuffer
+# A generic op compiled outside the program cache (compile_generic_op), its program cache key, and the kernel config
+# buffer it can run from
+from ttnn._ttnn.operations.experimental import CompiledProgram, KernelConfigBuffer, ProgramCacheKey
 
 experimental.CompiledProgram = CompiledProgram
 experimental.KernelConfigBuffer = KernelConfigBuffer
+experimental.ProgramCacheKey = ProgramCacheKey
 
 # PrefetcherPipe (Metal 2.0 durable cross-program remote DFB). Experimental-only surface.
 from ttnn._ttnn import prefetcher_pipe as _prefetcher_pipe
