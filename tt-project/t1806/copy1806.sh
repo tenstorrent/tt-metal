@@ -13,7 +13,7 @@ case "$1" in
 pull) mkdir -p $S; src=(); for d in $PARTS; do src+=("yyz2-c31u02:$R/$d"); done
   nice -n 19 ionice -c3 $TTP copy -- "${RS[@]}" "${src[@]}" $S/ ;;
 push) $SSH yyz2-c21u08 "mkdir -p $R" || exit 3
-  nice -n 19 ionice -c3 $TTP copy -- "${RS[@]}" $S/ yyz2-c21u08:$R/ ;;
+  nice -n 19 ionice -c3 $TTP copy -- "${RS[@]}" "${@:2}" $S/ yyz2-c21u08:$R/ ;;
 sums) case "$2" in
   c31) $SSH yyz2-c31u02 "bash -c '$SUMS' $R" ;;
   c21) $SSH yyz2-c21u08 "bash -c '$SUMS' $R" ;;
