@@ -309,6 +309,7 @@ def test_quasar_softmax_thread_plan_override(device, monkeypatch, plan, width):
         (1, 1, 100, 96),  # Ht=4
         (1, 1, 200, 32),  # Ht=7 (prime)
         (1, 30, 8, 16),  # ragged H and W
+        (2, 3, 40, 64),  # ragged H with several matrices and columns
         (40, 32),  # rank 2, unaligned
     ],
 )
@@ -321,6 +322,8 @@ def test_quasar_softmax_dim_h(device, shape, numeric_stable):
 
 
 # The VAD BEV softmax: 10000 rows (Ht=313, prime, 16 padded rows), fp32 accumulation off and approximate exp.
+# 16 leaked padded rows would move a column sum by only ~0.1%, so this checks the long column; the small-height
+# cases above check the mask.
 def test_quasar_softmax_dim_h_vad_bev(device):
     if device.arch() != ttnn.device.Arch.QUASAR:
         pytest.skip(QUASAR_ONLY)
@@ -357,6 +360,22 @@ def test_quasar_softmax_dim_h_unaligned_compute_config(
         sum_tol=0.02,
         dim=-2,
     )
+
+
+# MX input with padded rows: the masked tile is packed back as bf16.
+@pytest.mark.parametrize("height", [4, 100])
+def test_quasar_softmax_dim_h_unaligned_mx_input(device, height):
+    if device.arch() != ttnn.device.Arch.QUASAR:
+        pytest.skip(QUASAR_ONLY)
+    torch.manual_seed(0)
+    x = torch.randn((1, 1, height, 64), dtype=torch.bfloat16)
+    tx = ttnn.from_torch(x, layout=ttnn.TILE_LAYOUT, device=device, dtype=ttnn.mxfp8_e4m3)
+    ref = torch.softmax(ttnn.to_torch(tx).float(), dim=-2)
+    ref_mx = ttnn.to_torch(ttnn.from_torch(ref, layout=ttnn.TILE_LAYOUT, dtype=ttnn.mxfp8_e4m3)).float()
+    out = ttnn.to_torch(ttnn.experimental.quasar.softmax(tx, dim=-2)).float()
+    assert_with_pcc(ref, out, 0.998)
+    torch.testing.assert_close(out, ref_mx, rtol=0.13, atol=0.002)
+    _assert_rows_sum_to_one(out, 0.1, dim=-2)
 
 
 # All-negative columns: zero padding would win the max if it were not masked.

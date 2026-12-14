@@ -43,7 +43,8 @@ const DFBSpecName ROWSUM{"rowsum"};  // compute self-loop: running row-sum, colu
 const DFBSpecName RSUM{"rsum"};      // compute self-loop: 1 / row-sum, column 0
 const DFBSpecName OUT{"out"};        // compute -> writer
 // Only when the softmax dim is not a multiple of the tile size:
-const DFBSpecName MASK{"mask"};  // reader -> compute, one row-0 pad-mask tile per NEO (explicit sync)
+const DFBSpecName MASK{"mask"};  // reader -> compute, one pad-mask tile per NEO (explicit sync): row 0, or column 0
+                                 // over dim -2
 const DFBSpecName INM{"inm"};    // compute self-loop: the row's padded tile with the -inf mask added
 
 constexpr const char* KERNEL_DIR = "ttnn/cpp/ttnn/operations/experimental/quasar/softmax/device/kernels/";
