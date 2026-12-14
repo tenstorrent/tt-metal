@@ -12,7 +12,6 @@
 
 #include "autograd/auto_context.hpp"
 #include "autograd/tensor.hpp"
-#include "core/compute_kernel_config.hpp"
 #include "core/system_utils.hpp"
 #include "core/tt_tensor_utils.hpp"
 #include "metal/operations.hpp"
@@ -24,7 +23,6 @@
 #include "ttnn/operations/data_movement/repeat/repeat.hpp"
 #include "ttnn/operations/eltwise/binary/binary.hpp"
 #include "ttnn/operations/eltwise/unary/unary.hpp"
-#include "ttnn/operations/moreh/moreh_softmax_backward/moreh_softmax_backward.hpp"
 #include "ttnn/operations/reduction/generic/generic_reductions.hpp"
 #include "ttnn/tensor/tensor.hpp"
 #include "ttnn_fixed/matmuls.hpp"
@@ -454,15 +452,7 @@ std::vector<ttnn::Tensor> composite_sdpa(
     ttnn::Tensor dL_dattention_weights =
         groups_shared_matmul(dL_dout, value, /*transpose_a=*/false, /*transpose_b=*/true);
 
-    auto dL_dscaled_dot = ttnn::moreh_softmax_backward(
-        attention_weights,
-        dL_dattention_weights,
-        /* axis */ 3,
-        /* output */ std::nullopt,
-        ttnn::operations::moreh::moreh_softmax_backward::MorehSoftmaxBackwardOp::SOFTMAX,
-        ttnn::operations::moreh::moreh_softmax_backward::MorehSoftmaxBackwardOpParallelizationStrategy::NONE,
-        /* output_mem_config */ std::nullopt,
-        /* compute_kernel_config */ core::ComputeKernelConfig::precise());
+    auto dL_dscaled_dot = ttml::metal::softmax_backward(attention_weights, dL_dattention_weights, /* axis */ 3);
     dL_dattention_weights.deallocate();
 
     dL_dscaled_dot =

@@ -20,6 +20,7 @@
 #include "core/tt_tensor_utils.hpp"
 #include "metal/ops/sdpa_bw/device/sdpa_bw_kv_device_operation.hpp"
 #include "metal/ops/sdpa_bw/device/sdpa_bw_q_device_operation.hpp"
+#include "metal/ops/softmax_backward/device/softmax_backward_device_operation.hpp"
 #include "metal/ops/swiglu_elemwise_bw/device/swiglu_elemwise_bw_device_operation.hpp"
 #include "ops/binary_ops.hpp"
 #include "ops/layernorm_op.hpp"
@@ -35,7 +36,6 @@
 #include "ttnn/operations/experimental/reduction/fast_reduce_nc/device/fast_reduce_nc_device_operation.hpp"
 #include "ttnn/operations/experimental/transformer/nlp_concat_heads/device/nlp_concat_heads_device_operation.hpp"
 #include "ttnn/operations/matmul/device/matmul_device_operation.hpp"
-#include "ttnn/operations/moreh/moreh_softmax_backward/device/moreh_softmax_backward_device_operation.hpp"
 #include "ttnn/operations/reduction/generic/device/reduce_op_device_operation.hpp"
 
 namespace {
@@ -80,8 +80,7 @@ using ttml::test_utils::op_name;
 const std::string kBinary = op_name<ttnn::operations::binary_ng::BinaryNgDeviceOperation>();
 const std::string kUnary = op_name<ttnn::operations::unary::UnaryDeviceOperation>();
 const std::string kMatmul = op_name<ttnn::prim::MatmulDeviceOperation>();
-const std::string kMorehSoftmaxBw =
-    op_name<ttnn::operations::moreh::moreh_softmax_backward::MorehSoftmaxBackwardOperation>();
+const std::string kSoftmaxBw = op_name<ttml::metal::ops::softmax_backward::device::SoftmaxBackwardDeviceOperation>();
 const std::string kReduce = op_name<ttnn::prim::ReduceDeviceOperation>();
 // ttnn::sum over dims {0, 1, 2}, as in the broadcast reductions and composite layernorm, reduces dims 0 and 1 in one
 // FastReduceNC launch and dim 2 in one Reduce launch.
@@ -458,7 +457,7 @@ INSTANTIATE_TEST_SUITE_P(
             .name = "SDPAComposite_OnlyV",
             .make = [] { return attention(/*sigmoid=*/false); },
             .frozen = {0, 1},
-            .skips = {{kMatmul, 3}, {kMorehSoftmaxBw, 1}}},
+            .skips = {{kMatmul, 3}, {kSoftmaxBw, 1}}},
         GradSkipCase{
             .name = "SigmoidSDPA_FrozenQ",
             .make = [] { return attention(/*sigmoid=*/true); },

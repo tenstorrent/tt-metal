@@ -157,7 +157,7 @@ TEST_F(UnaryOpsTest, LogSoftmax) {
     std::vector<float> test_data = {-0.1F, -0.2F, -0.3F, -0.4F, 0.F, -0.2F, -0.3F, -0.4F};
     auto tensor = core::from_vector(test_data, ttnn::Shape({2, 1, 1, 4}), device);
     auto tensor_ptr = autograd::create_tensor(tensor, /* requires_grad */ true);
-    auto result = log_softmax_moreh(tensor_ptr, 3);
+    auto result = log_softmax(tensor_ptr, 3);
     auto result_data = core::to_vector(result->get_value());
     std::vector<float> expected_data = {
         -1.24253553F, -1.34253553F, -1.44253553F, -1.54253553F, -1.17244159F, -1.37244159F, -1.47244159F, -1.57244159F};

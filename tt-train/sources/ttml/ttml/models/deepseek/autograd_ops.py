@@ -167,7 +167,7 @@ class Softmax(ttml.autograd.Function):
     """Autograd-aware softmax on last dim.
 
     Forward: y = softmax(x, dim=-1)
-    Backward: uses ttnn.moreh_softmax_backward (fused kernel)
+    Backward: uses ttml.ops.metal.softmax_backward (fused kernel)
     """
 
     @staticmethod
@@ -179,7 +179,7 @@ class Softmax(ttml.autograd.Function):
     @staticmethod
     def backward(ctx, grad_output):
         y = ctx.y
-        grad_input = ttnn.moreh_softmax_backward(y, grad_output, 3)
+        grad_input = ttml.ops.metal.softmax_backward(y, grad_output, -1)
         return grad_input
 
 

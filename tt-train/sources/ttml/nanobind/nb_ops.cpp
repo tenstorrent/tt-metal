@@ -22,6 +22,7 @@
 #include "metal/ops/moe_ungroup/moe_ungroup.hpp"
 #include "metal/ops/rmsnorm_bw/rmsnorm_bw.hpp"
 #include "metal/ops/rmsnorm_fw/rmsnorm_fw.hpp"
+#include "metal/ops/softmax_backward/softmax_backward.hpp"
 #include "metal/ops/swiglu_packed_bw/swiglu_packed_bw.hpp"
 #include "metal/ops/swiglu_packed_fw/swiglu_packed_fw.hpp"
 #include "nb_export_enum.hpp"
@@ -790,7 +791,6 @@ void py_module(nb::module_& m) {
         //              nb::arg("tensor"));
         py_unary.def("broadcast_batch", &ttml::ops::broadcast_batch, nb::arg("tensor"), nb::arg("new_batch_dim"));
         py_unary.def("log_softmax", &ttml::ops::log_softmax, nb::arg("tensor"), nb::arg("dim"));
-        py_unary.def("log_softmax_moreh", &ttml::ops::log_softmax_moreh, nb::arg("tensor"), nb::arg("dim"));
     }
 
     {
@@ -874,6 +874,15 @@ void py_module(nb::module_& m) {
             nb::arg("gate") = nb::none(),
             nb::arg("compute_da") = true,
             "Backward of rmsnorm_fw -> [dL/dinput or None, dL/dgamma [1,1,1,V] or None, dL/dgate or None].");
+        py_metal.def(
+            "softmax_backward",
+            [](const ttnn::Tensor& softmax_output, const ttnn::Tensor& grad, int32_t dim) {
+                return ttml::metal::softmax_backward(softmax_output, grad, dim);
+            },
+            nb::arg("softmax_output"),
+            nb::arg("grad"),
+            nb::arg("dim"),
+            "Softmax backward on the last dim: softmax_output * (grad - sum(softmax_output * grad, dim)).");
     }
 }
 
