@@ -5,24 +5,38 @@
 # noise call for SEED. Render line of tt-project/t1792/job1792.sh (ref1517.py). No chip access, no token.
 # Each forward's state is saved (forwardNN.pt), so a rerun resumes after the last saved one. An owner pauses it with
 # an empty file named stop in this folder: the render leaves between two forwards (exit 75).
-# Env: CPUS (cpu list, required), THREADS (1 to 24, default 24), WAIT_MIN (minutes to wait for CPUS to be free of
+# `job1895a.sh setup` runs the set-up only (hash checks, links; with BUILD=1 in box.env also the venv build with uv).
+# Run 7447: THREADS up to 40 (a box with one render and low load), the set-up under a lock (two jobs may start together).
+# Env: CPUS (cpu list, required), THREADS (1 to 40, default 24), WAIT_MIN (minutes to wait for CPUS to be free of
 # our other renders, default 0: stop at once). The box's paths are read from box.env (venv, source, parts, weights).
 set -uo pipefail
-S=${1:?scene: ex4, ex2 or ex5}; K=${2:?seed: 45 or 46}
+S=${1:?scene: ex4, ex2 or ex5 (or setup)}; K=${2:-45}
 T=$(cd "$(dirname "$0")/.." && pwd); THREADS=${THREADS:-24}; WAIT_MIN=${WAIT_MIN:-0}
 export PATH=/usr/local/bin:/usr/bin:/bin
 say() { echo "[job1895a $S s$K $(date -u +%FT%TZ)] $*"; }
 case $T in /mnt/raid/smarton/fasth3-t1895) ;; *) say "STOP: this is $T, not the task's folder"; exit 3 ;; esac
-case $S in ex4|ex2|ex5) ;; *) say "STOP: scene $S is not ex4, ex2 or ex5"; exit 2 ;; esac
+case $S in ex4|ex2|ex5|setup) ;; *) say "STOP: scene $S is not ex4, ex2 or ex5"; exit 2 ;; esac
 case $K in 45|46) ;; *) say "STOP: seed $K is not 45 or 46"; exit 2 ;; esac
-[ -n "${CPUS:-}" ] || { say "STOP: CPUS is not set"; exit 2; }
-[ "$THREADS" -ge 1 ] && [ "$THREADS" -le 24 ] || { say "STOP: THREADS $THREADS is not 1 to 24"; exit 2; }
-. $T/box.env   # VENV SRC SRCC M W MAXLOAD ONE
+[ $S = setup ] || [ -n "${CPUS:-}" ] || { say "STOP: CPUS is not set"; exit 2; }
+[ "$THREADS" -ge 1 ] && [ "$THREADS" -le 40 ] || { say "STOP: THREADS $THREADS is not 1 to 40"; exit 2; }
+. $T/box.env   # VENV SRC SRCC M W MAXLOAD ONE, and BUILD PARTLINK where the box has no venv of ours
 OUT=$T/ref-$S-s$K
 PARTS="audio_scheduler audio_vae processor scheduler tokenizer vae"
-mkdir -p $T/home $T/run $T/model $OUT; cd $T/run
+mkdir -p $T/home $T/run $T/model; cd $T/run
+exec 9> $T/setup.lock; flock 9
 if [ ! -e $T/setup.ok ]; then
   (cd $T && nice -n 19 sha256sum -c --quiet MANIFEST.sha256) || { say "STOP: the staged files differ from MANIFEST.sha256"; exit 3; }
+  if [ "${BUILD:-0}" = 1 ] && [ ! -e $T/venv.ok ]; then   # recipe of tt-project/t1841/job1841.sh
+    UV=$(command -v uv || true); [ -n "$UV" ] || { say "STOP: no uv on this box"; exit 4; }
+    export UV_CACHE_DIR=$T/uv-cache UV_PYTHON_INSTALL_DIR=$T/uv-python
+    rm -rf $T/venv; PYV=3.10; [ -x /usr/bin/python3.10 ] && PYV=/usr/bin/python3.10
+    HOME=$T/home nice -n 19 $UV venv --python $PYV $T/venv > $T/venv.log 2>&1 &&
+      HOME=$T/home nice -n 19 $UV pip install --python $T/venv/bin/python --no-deps --index-strategy unsafe-best-match \
+        --extra-index-url https://download.pytorch.org/whl/cpu -r $T/bin/requirements-ref.txt >> $T/venv.log 2>&1 ||
+      { say "STOP: the Python environment did not build: $(tail -2 $T/venv.log | tr '\n' ' ' | cut -c1-300)"; exit 4; }
+    touch $T/venv.ok; say "venv built: torch $($T/venv/bin/python -I -c 'import torch; print(torch.__version__)' 2>&1 | tail -n 1)"
+  fi
+  if [ "${BUILD:-0}" = 1 ] && [ -n "${PARTLINK:-}" ]; then for c in vae audio_vae; do ln -sfn $PARTLINK/$c $M/$c; done; fi
   [ "$(cat $SRCC 2>/dev/null)" = dc67ea77de7795a570a41f98dc97e48f66a5828b ] || { say "STOP: $SRCC does not read dc67ea77"; exit 3; }
   [ -x $VENV/bin/python ] && [ -d $SRC/hyperflow_h3_flash ] || { say "STOP: venv $VENV or source $SRC is missing"; exit 4; }
   (cd $M && nice -n 19 sha256sum -c --quiet $T/bin/SHA256SUMS.h3-parts) > $T/hash-h3.log 2>&1 \
@@ -37,6 +51,9 @@ if [ ! -e $T/setup.ok ]; then
   ln -sfn $W/fl2va_bf16 $T/weights
   echo "model=$M weights=$W/fl2va_bf16 venv=$VENV src=$SRC" > $T/setup.ok
 fi
+flock -u 9; exec 9>&-
+[ $S = setup ] && { say "set-up: $(cat $T/setup.ok)"; exit 0; }
+mkdir -p $OUT
 [ -e $OUT/DONE ] && { say "already done"; exit 0; }
 (cd $T && sha256sum -c --quiet SEED-$S.sha256) || { say "STOP: the text state of $S is not whole (SEED-$S.sha256)"; exit 3; }
 (cd $T/noise-s$K && sha256sum -c --quiet ../noise-s$K.sha256) || { say "STOP: the noise files of seed $K are not whole"; exit 3; }

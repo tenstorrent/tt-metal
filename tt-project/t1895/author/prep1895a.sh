@@ -13,7 +13,10 @@ FX=/home/smarton/fasth3/data/flash-sol/a-fl-acceptance
 D=/home/smarton/fasth3/data/t1895-author
 PY=/home/smarton/fasth3/data/t1124/venv-ref/bin/python; CPU=$R/tt-project/harness/bin/fasth3-cpu
 SHA=bd5ff4ccf50eb7234ecdc47f401e9c4c3e2b77ae; TREE=$D/tree-bd5ff4ccf50e   # MANIFEST.json retained_commit
-SCENES=${SCENES:-"ex4 ex2"}; SEEDS=${SEEDS:-45}; SEND=${SEND:-}
+SCENES=${SCENES:-"ex4 ex2"}; SEEDS=${SEEDS-45}; SEND=${SEND:-}
+# Run 7447: TEXT=0 SEEDS= makes the inputs only. Text states and the seed 46 noise are made on a render box
+# (text1895a.sh on yyz2-d30u08), never here: no author code and no CPU work on the project host.
+TEXT=${TEXT:-1}
 say() { echo "[prep1895a $(date -u +%FT%TZ)] $*"; }
 mkdir -p "$D/in" "$TREE/h3tree"
 
@@ -56,6 +59,7 @@ done
 COMMON=(--weights /home/smarton/fasth3/data/flash/fl2va_bf16 --model /home/smarton/models/minimax-h3
   --hyperflow-src /home/smarton/fasth3/data/t1446/src-gh-flash/repo/src --seed 45 --height 768 --width 1344
   --num-frames 243 --lift-min-duration --threads 4)
+[ "$TEXT" = 1 ] || { say "PREP-DONE (inputs only)"; exit 0; }
 for s in $SCENES; do
   [ -e "$D/text-$s/TEXT-DONE" ] || "$CPU" "$PY" -I "$F/ref1517.py" flash --text-only \
     --out "$D/text-$s" --prompt-file "$D/in/$s-prompt.txt" --image "$D/in/$s-first.png" \
