@@ -204,7 +204,7 @@ def test_routed_expert_slot_holds_the_block_expert(monkeypatch, mock_mesh, check
     from models.demos.deepseek_v3_d_p.tt.moe_block.moe_block_ffn import block_order_perm
 
     cache = _cache_path(monkeypatch)
-    epc = W.experts_per_chip(CONFIG, MESH_SHAPE)
+    epc = 8  # 128 experts on the 4x4 stage
     perm = block_order_perm(mock_mesh, epc, SP_AXIS)
     for proj, native in (("gate", "w1"), ("up", "w3"), ("down", "w2")):
         cached = ttnn.load_tensor(
