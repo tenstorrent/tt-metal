@@ -110,6 +110,7 @@ constexpr uint32_t cb_local_partials = gn_args::cb::LOCAL_PARTIALS;
 constexpr uint32_t cb_gathered_partials = gn_args::cb::GATHERED_PARTIALS;
 constexpr uint32_t cb_stats_out = gn_args::cb::STATS_OUT;
 constexpr uint32_t cb_group_stats = gn_args::cb::GROUP_STATS;
+constexpr uint32_t cb_stats_export = gn_args::cb::STATS_EXPORT;  // GN_STATS_OUT: [mean, rstd] per image, stats dtype
 constexpr uint32_t cb_pilot_rows =
     gn_args::cb::PILOT_ROWS;  // -k per channel (row 0), held through pass 2 (centred normalize)
 constexpr uint32_t cb_group_shift =
@@ -1564,8 +1565,13 @@ sfpi_inline void sender_sum_finalize_sfpu(const uint32_t inv_n_bits, const uint3
         sfpi::vFloat k = sfpi::dst_reg[64], k1 = sfpi::dst_reg[65], k2 = sfpi::dst_reg[72], k3 = sfpi::dst_reg[73];
         sfpi::subvec_transp(a0, a1, a2, a3, k, k1, k2, k3);
         const sfpi::vFloat mp = ((a0 + a2) + (a1 + a3)) * sfpi::vFloat(ckernel::sfpu::Converter::as_float(inv_n_bits));
-        sfpi::dst_reg[64] = mp + k;  // mean
-        sfpi::dst_reg[66] = mp;      // mean'
+        const sfpi::vFloat mean = mp + k;
+        sfpi::dst_reg[64] = mean;
+#ifdef GN_STATS_OUT
+        // mean*rstd overwrites 64; the export keeps mean in tile 2's row-group-2 slot of vector 0, which no step reads.
+        sfpi::dst_reg[68] = mean;
+#endif
+        sfpi::dst_reg[66] = mp;  // mean'
     }
     sfpi::vFloat var;
     {
@@ -1599,6 +1605,15 @@ sfpi_inline void sender_sum_finalize_sfpu(const uint32_t inv_n_bits, const uint3
         sfpi::subvec_transp(p0, p1, p2, p3, p4, p5, p6, p7);
         sender_sum_store_rows<48>(p0, p1, p2, p3);  // mean'*rstd, rows 16..31
     }
+#ifdef GN_STATS_OUT
+    {
+        // mean on rows 0..15 of tile 2 (scratch from here on), for the export pack.
+        sfpi::vFloat s0 = sfpi::dst_reg[68];
+        sfpi::vFloat s1 = s0, s2 = s0, s3 = s0, s4 = s0, s5 = s0, s6 = s0, s7 = s0;
+        sfpi::subvec_transp(s0, s1, s2, s3, s4, s5, s6, s7);
+        sender_sum_store_rows<64>(s0, s1, s2, s3);
+    }
+#endif
 }
 #endif
 
@@ -1622,6 +1637,33 @@ constexpr uint32_t E_IDX = 2 * NU;             // e's page
 // One finalize per image of the unit (n_img): its R gathered pairs (image i at pair offset R*i) -> [rstd, mean*rstd]
 // in cb_stats_out (2 pages per image, image order).
 constexpr uint32_t SENDER_SUM_STAGE_DST = 3;  // R > 1: a gathered tile past the first pair (sfpi offset 96)
+// Both finalize paths leave mean on row 0 of DEST tile 2 (gn_finalize_vector: rows 0..3; sender_sum_finalize_sfpu:
+// rows 0..15) and rstd on every row of tile 0.
+constexpr uint32_t STATS_MEAN_DST = 2;
+
+// After the finalize's tile_regs_commit: [rstd, mean*rstd] -> cb_fin_out. GN_STATS_OUT (root, mean / rstd requested)
+// first packs [mean, rstd] to cb_stats_export; the packer rounds the fp32 DEST to the stats dtype, so the writer only
+// moves elements. The cb_fin_out pack runs as without the export, so the output does not change.
+ALWI void pack_finalize() {
+    cb_reserve_back(cb_fin_out, 2);
+#ifdef GN_STATS_OUT
+    cb_reserve_back(cb_stats_export, 2);
+    PACK((pack_reconfig_data_format(cb_stats_export)));
+    tile_regs_wait();
+    pack_tile(STATS_MEAN_DST, cb_stats_export);
+    pack_tile(0, cb_stats_export);
+    cb_push_back(cb_stats_export, 2);
+    PACK((pack_reconfig_data_format(cb_fin_out)));
+#else
+    PACK((pack_reconfig_data_format(cb_fin_out)));
+    tile_regs_wait();
+#endif
+    pack_tile(0, cb_fin_out);
+    pack_tile(1, cb_fin_out);
+    tile_regs_release();
+    cb_push_back(cb_fin_out, 2);
+}
+
 constexpr bool SENDER_SUM_ONE_PAIR = R == 1;
 ALWI void finalize_raw(uint32_t inv_n_bits, uint32_t eps_bits, uint32_t n_img) {
     cb_wait_front(cb_group_shift, 1);
@@ -1671,13 +1713,7 @@ ALWI void finalize_raw(uint32_t inv_n_bits, uint32_t eps_bits, uint32_t n_img) {
             MATH((_llk_math_eltwise_unary_sfpu_params_(
                 sender_sum_finalize_sfpu<SENDER_SUM_ONE_PAIR>, 0, ckernel::VectorMode::None, inv_n_bits, eps_bits)));
             tile_regs_commit();
-            cb_reserve_back(cb_fin_out, 2);
-            PACK((pack_reconfig_data_format(cb_fin_out)));
-            tile_regs_wait();
-            pack_tile(0, cb_fin_out);
-            pack_tile(1, cb_fin_out);
-            tile_regs_release();
-            cb_push_back(cb_fin_out, 2);
+            pack_finalize();
         }
     } else {
         constexpr uint32_t in0 = cb_neg_one;
@@ -1699,13 +1735,7 @@ ALWI void finalize_raw(uint32_t inv_n_bits, uint32_t eps_bits, uint32_t n_img) {
             MATH((_llk_math_eltwise_unary_sfpu_params_(
                 gn_finalize_sfpu, 0, ckernel::VectorMode::None, inv_n_bits ^ 0x80000000u, eps_bits)));
             tile_regs_commit();
-            cb_reserve_back(cb_fin_out, 2);
-            PACK((pack_reconfig_data_format(cb_fin_out)));
-            tile_regs_wait();
-            pack_tile(0, cb_fin_out);
-            pack_tile(1, cb_fin_out);
-            tile_regs_release();
-            cb_push_back(cb_fin_out, 2);
+            pack_finalize();
         }
     }
     cb_pop_front(cb_gathered_partials, 2 * R * NU);

@@ -90,6 +90,7 @@ struct Footprint {
     int64_t in_depth = D_IN;
     bool sfpu_shift = false;
     bool map_aliased = false;  // Plan::map_aliased: the group map takes no L1 of its own
+    int64_t stats_tile = 0;    // STATS_EXPORT page bytes (the input's tile), 0 when mean / rstd are not requested
 };
 
 // The L1 the program's static CBs take on one core. Invariant: Plan::footprint (this, plus the optional second writer
@@ -108,6 +109,7 @@ struct Footprint {
 //   fp32 2 * NSEG          LOCAL_PARTIALS
 //   fp32 4 * NU + 2        STATS_OUT (2 * NU) + GROUP_STATS (2 * NU + 1) + GROUP_SHIFT (1)
 //   staging                AFFINE_STAGING (staging_bytes)
+//   stats_tile 2 * NU      STATS_EXPORT (mean and rstd pages per image; zero without mean / rstd)
 int64_t footprint_bytes(const Footprint& f, const Formats& fmt) {
     const int64_t hg = f.has_gamma ? 1 : 0;
     const int64_t hb = f.has_beta ? 1 : 0;
@@ -129,8 +131,9 @@ int64_t footprint_bytes(const Footprint& f, const Formats& fmt) {
     const int64_t f32_bytes =
         out_ring + (F32_TILE_BYTES * ((2 * f.W) + (2 * f.R * f.NU) + (2 * f.NSEG) + (4 * f.NU) + 2));
     const int64_t staging = gn_staging_bytes(f.W, map_period, f.is_rm, hg + hb, fmt, f.sharded, f.pilot_cols);
+    const int64_t stats_export = 2 * f.NU * f.stats_tile;
     return (fmt.in_tile * in_pages) + (BF16_TILE_BYTES * bf16_pages) + pilot_bytes + (fmt.amap_tile * amap_pages) +
-           f32_bytes + staging;
+           f32_bytes + staging + stats_export;
 }
 
 [[noreturn]] void gn_not_implemented(const std::string& msg) { throw PlanNotImplemented(msg); }
@@ -165,6 +168,7 @@ struct InterleavedGeom {
     bool is_rm, has_gamma, has_beta;
     int64_t l1_budget, gather_rows, in_depth;
     bool sfpu_shift;
+    int64_t stats_tile;
 };
 
 std::optional<GxCandidate> evaluate_gx(int64_t gx, const InterleavedGeom& g, int64_t chunk_target, const Formats& fmt) {
@@ -194,6 +198,7 @@ std::optional<GxCandidate> evaluate_gx(int64_t gx, const InterleavedGeom& g, int
     f.has_beta = g.has_beta;
     f.in_depth = g.in_depth;
     f.sfpu_shift = g.sfpu_shift;
+    f.stats_tile = g.stats_tile;
     c.f_fixed = footprint_bytes(f, fmt);
     if (c.f_fixed > g.l1_budget) {
         // The streaming minimum holds in_depth ring chunks; with fewer chunks per core than that, keeping every chunk
@@ -265,6 +270,7 @@ Plan plan_interleaved(const PlanInputs& in, int64_t gather_rows, int64_t in_dept
             l1_budget -= out_bank_bytes;
         }
     }
+    const int64_t stats_tile = in.stats ? fmt.in_tile : 0;
     const InterleavedGeom g{
         N,
         Ht,
@@ -279,7 +285,8 @@ Plan plan_interleaved(const PlanInputs& in, int64_t gather_rows, int64_t in_dept
         l1_budget,
         gather_rows,
         in_depth,
-        sfpu_shift};
+        sfpu_shift,
+        stats_tile};
     auto best = choose_gx(g, chunk_target, fmt);
     while (!best.has_value() && chunk_target > 1) {
         chunk_target /= 2;
@@ -307,6 +314,7 @@ Plan plan_interleaved(const PlanInputs& in, int64_t gather_rows, int64_t in_dept
     f.has_beta = in.has_beta;
     f.in_depth = in_depth;
     f.sfpu_shift = sfpu_shift;
+    f.stats_tile = stats_tile;
     const int64_t f_resident = footprint_bytes(f, fmt);
     if (gn_floor_div(l1_budget - f_resident, chunk_bytes) >= B_max) {
         K_max = std::max(K_max, B_max);
@@ -361,6 +369,7 @@ Plan plan_interleaved(const PlanInputs& in, int64_t gather_rows, int64_t in_dept
     p.fmt = fmt;
     p.gather_rows = static_cast<uint32_t>(gather_rows);
     p.in_depth = static_cast<uint32_t>(in_depth);
+    p.stats = in.stats;
     return p;
 }
 
@@ -766,6 +775,7 @@ Plan plan_sharded(const PlanInputs& in, int64_t gather_rows, bool sfpu_shift, bo
 Plan plan_for(const PlanInputs& in, int64_t gather_rows, int64_t in_depth, bool sfpu_shift, bool map_aliased) {
     if (in.sharded) {
         TT_FATAL(!in.out_l1, "group_norm: a sharded input's output keeps the input's shard spec");
+        TT_FATAL(!in.stats, "group_norm: mean / rstd run on an interleaved copy of a sharded input");
         return plan_sharded(in, gather_rows, sfpu_shift, map_aliased);
     }
     TT_FATAL(!map_aliased, "group_norm: the group map is aliased on sharded inputs only");

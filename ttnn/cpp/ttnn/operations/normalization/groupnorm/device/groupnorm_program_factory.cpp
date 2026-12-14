@@ -96,24 +96,26 @@ std::vector<NodeRole> interleaved_node_roles(const planner::Plan& plan) {
 // address would be a common runtime arg, which dispatch writes once per core rectangle of each kernel group, behind
 // a NoC write barrier each; an interleaved plan's swapped columns make tens of rectangles.
 struct TensorAddrs {
-    uint32_t in, out, gamma, beta;
+    uint32_t in, out, gamma, beta, mean, rstd;
 };
 TensorAddrs tensor_addrs(const GroupNormInputs& t, const Tensor& output) {
     return TensorAddrs{
         .in = static_cast<uint32_t>(t.input.buffer()->address()),
         .out = static_cast<uint32_t>(output.buffer()->address()),
         .gamma = t.gamma.has_value() ? static_cast<uint32_t>(t.gamma->buffer()->address()) : 0u,
-        .beta = t.beta.has_value() ? static_cast<uint32_t>(t.beta->buffer()->address()) : 0u};
+        .beta = t.beta.has_value() ? static_cast<uint32_t>(t.beta->buffer()->address()) : 0u,
+        .mean = t.mean.has_value() ? static_cast<uint32_t>(t.mean->buffer()->address()) : 0u,
+        .rstd = t.rstd.has_value() ? static_cast<uint32_t>(t.rstd->buffer()->address()) : 0u};
 }
 
 // An interleaved plan's cache-hit run args with every value 0: each kernel's per-node address args and compute's
-// eps_bits. Memoized by core layout: a hit copies it and writes the values in place, because building the entries by
-// name costs tens of us per call on a 96-core plan.
+// eps_bits. Memoized by core layout and the stats export (the root writers' mean / rstd addresses): a hit copies it
+// and writes the values in place, because building the entries by name costs tens of us per call on a 96-core plan.
 ProgramRunArgs hit_run_args(const planner::Plan& plan) {
-    using Key = std::array<uint32_t, 4>;
+    using Key = std::array<uint32_t, 5>;
     static std::mutex mutex;
     static std::map<Key, ProgramRunArgs> memo;
-    const Key key{plan.grid_x, plan.U, plan.P, plan.cpi};
+    const Key key{plan.grid_x, plan.U, plan.P, plan.cpi, plan.stats ? 1u : 0u};
     const std::lock_guard lock(mutex);
     if (auto it = memo.find(key); it != memo.end()) {
         return it->second;
@@ -134,6 +136,10 @@ ProgramRunArgs hit_run_args(const planner::Plan& plan) {
             node.core,
             {{"in_addr", 0u}, {"out_addr", 0u}, {"gamma_addr", 0u}, {"beta_addr", 0u}});
         AddRuntimeArgsForNode(run_of(writer_name(role, sw)).runtime_arg_values, node.core, {{"out_addr", 0u}});
+        if (plan.stats && node.is_root) {
+            AddRuntimeArgsForNode(
+                run_of(writer_name(role, sw)).runtime_arg_values, node.core, {{"mean_addr", 0u}, {"rstd_addr", 0u}});
+        }
         AddRuntimeArgsForNode(run_of(compute_name(role)).runtime_arg_values, node.core, {{"eps_bits", 0u}});
     }
     ProgramRunArgs args;
@@ -195,6 +201,7 @@ planner::PlanInputs plan_inputs(const GroupNormParams& attrs, const GroupNormInp
         .l1_budget = attrs.l1_budget,
         .l1_num_banks = attrs.out_l1 ? static_cast<uint32_t>(device->allocator()->get_num_banks(BufferType::L1)) : 0u,
         .l1_alignment = attrs.out_l1 ? device->allocator()->get_alignment(BufferType::L1) : 0u,
+        .stats = t.mean.has_value() || t.rstd.has_value(),
     };
     const auto& mc = input.memory_config();
     if (input.is_sharded() && mc.shard_spec().has_value()) {
@@ -351,6 +358,10 @@ ttnn::device_operation::ProgramArtifacts GroupNormProgramFactory::create_program
     add_dfb("gathered_partials", 2 * R * NU * F32_TILE_BYTES, F32_TILE_BYTES, f32_df);
     add_dfb("stats_out", 2 * NU * F32_TILE_BYTES, F32_TILE_BYTES, f32_df);
     add_dfb("group_stats", (2 * NU + 1) * F32_TILE_BYTES, F32_TILE_BYTES, f32_df);
+    if (plan.stats) {
+        // [mean, rstd] per image in the stats dtype, the input's (planner Footprint::stats_tile).
+        add_dfb("stats_export", 2 * NU * in_tile, in_tile, in_df);
+    }
     const uint32_t stage = planner::staging_bytes(plan);
     add_dfb("affine_staging", stage, stage, bf16_df);
     const bool has_stage = plan.stage_pages > 0;
@@ -409,6 +420,10 @@ ttnn::device_operation::ProgramArtifacts GroupNormProgramFactory::create_program
         }
         return words;
     };
+    TT_FATAL(
+        plan.stats == (t.mean.has_value() || t.rstd.has_value()),
+        "group_norm: the plan's stats export must match the mean / rstd tensors");
+    TT_FATAL(!plan.stats || (!sharded && NU == 1), "group_norm: mean / rstd are exported by interleaved plans only");
     const Buffer* gamma_buffer = t.gamma.has_value() ? t.gamma->buffer() : nullptr;
     const Buffer* beta_buffer = t.beta.has_value() ? t.beta->buffer() : nullptr;
 
@@ -488,6 +503,13 @@ ttnn::device_operation::ProgramArtifacts GroupNormProgramFactory::create_program
             {"vc_last", vc_last},
             {"gather_rows_per_core", plan.gather_rows},
         };
+    };
+    // The root writer's mean / rstd export (GN_STATS_OUT): the elements are in the stats dtype, the input's.
+    auto add_stats_ct = [&](KernelSpec::CompileTimeArgs& ct) {
+        ct["stats_g"] = plan.G;
+        ct["stats_g_core"] = plan.G_core;
+        ct["stats_page_bytes"] = in_tile;
+        ct["stats_elem"] = in_tile / tt::constants::TILE_HW;
     };
 
     // Compute in double, round to fp32 where the value is packed.
@@ -700,10 +722,15 @@ ttnn::device_operation::ProgramArtifacts GroupNormProgramFactory::create_program
                 continue;
             }
             const uint32_t staged_size = longest(writer_work[role][sw], staged_words);
+            const bool stats_export = plan.stats && role == 0;
+            KernelSpec::CompileTimeArgs ct = writer_ct(role == 0);
+            if (stats_export) {
+                add_stats_ct(ct);
+            }
             KernelSpec k{
                 .unique_id = KernelSpecName(writer_name(role, sw)),
                 .source = factory_kernel_path("groupnorm_writer.cpp"),
-                .compile_time_args = writer_ct(role == 0),
+                .compile_time_args = std::move(ct),
                 .runtime_arg_schema =
                     {
                         .runtime_arg_names =
@@ -751,6 +778,26 @@ ttnn::device_operation::ProgramArtifacts GroupNormProgramFactory::create_program
                 k.runtime_arg_schema.runtime_arg_names.push_back("out_addr");
                 k.advanced_options.compile_time_varargs = accessor_varargs({output.buffer()});
             }
+            if (stats_export) {
+                // mean's then rstd's accessor layout follow the output's in the varargs, for those requested.
+                bind(k, "stats_export", CONSUMER);
+                k.compiler_options.defines.emplace("GN_STATS_OUT", "1");
+                k.runtime_arg_schema.runtime_arg_names.push_back("mean_addr");
+                k.runtime_arg_schema.runtime_arg_names.push_back("rstd_addr");
+                auto& varargs = k.advanced_options.compile_time_varargs;
+                for (const auto* stat : {&t.mean, &t.rstd}) {
+                    if (stat->has_value()) {
+                        const auto words = accessor_varargs({(*stat)->buffer()});
+                        varargs.insert(varargs.end(), words.begin(), words.end());
+                    }
+                }
+                if (t.mean.has_value()) {
+                    k.compiler_options.defines.emplace("GN_STATS_MEAN", "1");
+                }
+                if (t.rstd.has_value()) {
+                    k.compiler_options.defines.emplace("GN_STATS_RSTD", "1");
+                }
+            }
             k.semaphore_bindings.push_back(
                 SemaphoreBinding{.semaphore_spec_name = SemaphoreSpecName("gather"), .accessor_name = "gather"});
 
@@ -779,6 +826,10 @@ ttnn::device_operation::ProgramArtifacts GroupNormProgramFactory::create_program
                     });
                 if (!sharded) {
                     AddRuntimeArgsForNode(run.runtime_arg_values, wk->core, {{"out_addr", addrs.out}});
+                }
+                if (stats_export) {
+                    AddRuntimeArgsForNode(
+                        run.runtime_arg_values, wk->core, {{"mean_addr", addrs.mean}, {"rstd_addr", addrs.rstd}});
                 }
                 std::vector<uint32_t> staged(staged_size, 0u);
                 for (size_t i = 0; i < wk->staged.size(); ++i) {
@@ -813,6 +864,10 @@ ttnn::device_operation::ProgramArtifacts GroupNormProgramFactory::create_program
         }
         if (plan.map_aliased) {
             defines["GN_MAP_ALIASED"] = "1";
+        }
+        // Only the root finalizes; without mean / rstd the compute binaries stay as they are.
+        if (plan.stats && role == 0) {
+            defines["GN_STATS_OUT"] = "1";
         }
         const uint32_t ops_size = longest(compute_work[role], ops_words);
         KernelSpec k{
@@ -867,6 +922,9 @@ ttnn::device_operation::ProgramArtifacts GroupNormProgramFactory::create_program
         bind(k, "gathered_partials", CONSUMER);
         bind(k, "stats_out", PRODUCER);
         bind(k, "group_stats", CONSUMER);
+        if (plan.stats && role == 0) {
+            bind(k, "stats_export", PRODUCER);
+        }
         bind(k, "pilot_rows", CONSUMER);
         bind(k, "group_shift", CONSUMER);
         if (has_stage) {
@@ -1028,6 +1086,8 @@ ProgramRunArgs GroupNormProgramFactory::override_runtime_arguments(
                                    : name == "out_addr"   ? addrs.out
                                    : name == "gamma_addr" ? addrs.gamma
                                    : name == "beta_addr"  ? addrs.beta
+                                   : name == "mean_addr"  ? addrs.mean
+                                   : name == "rstd_addr"  ? addrs.rstd
                                                           : eps_bits;
             for (auto& [node, v] : per_node) {
                 v = value;

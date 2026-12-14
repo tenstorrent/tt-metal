@@ -81,6 +81,8 @@ struct PlanInputs {
     uint32_t shard_h = 0, shard_w = 0;
     uint32_t shard_x0 = 0, shard_y0 = 0, shard_bw = 0, shard_bh = 0;  // bounding box of the shard grid
     uint32_t shard_num_cores = 0;                                     // spec.grid.num_cores()
+    // mean / rstd requested (interleaved only): the roots export them through STATS_EXPORT, in the input's dtype.
+    bool stats = false;
     bool operator==(const PlanInputs&) const = default;
 };
 
@@ -142,6 +144,8 @@ struct Plan {
     // cb_gamma_rows. Compute reads the map at its one collapse and pops it; the reader then clears the map's ones and
     // builds the gamma / beta maps there. Only planned when no plan with a separate group map fits L1.
     bool map_aliased = false;
+    // PlanInputs::stats.
+    bool stats = false;
     Formats fmt;
     bool operator==(const Plan&) const = default;
 };

@@ -27,12 +27,18 @@ struct GroupNormParams {
     uint64_t l1_budget = 0;
 };
 
+// What an absent optional tensor argument of GroupNormInputs refers to.
+inline const std::optional<Tensor> kNoTensor{};
+
 struct GroupNormInputs {
     const Tensor& input;
     const std::optional<Tensor>& gamma;
     const std::optional<Tensor>& beta;
     // Preallocated output; in place is inplace=True, never an aliasing output_tensor.
     const std::optional<Tensor>& output;
+    // Preallocated [1, 1, N, num_groups] statistics (interleaved TILE, the input's dtype), filled in place.
+    const std::optional<Tensor>& mean = kNoTensor;
+    const std::optional<Tensor>& rstd = kNoTensor;
 };
 
 // Refusals of the support contract; the binding raises each as the builtin NotImplementedError.

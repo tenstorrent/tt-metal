@@ -55,15 +55,23 @@ void warn_once(std::string_view arg, std::string_view effect) {
 }
 
 void warn_sharded_fallback(operations::normalization::group_norm::ShardedFallback reason) {
-    const bool padded = reason == operations::normalization::group_norm::ShardedFallback::PaddedSticks;
-    if (first_warning(padded ? "sharded fallback: padded sticks" : "sharded fallback: group lanes")) {
+    using operations::normalization::group_norm::ShardedFallback;
+    const char* key = "sharded fallback: group lanes";
+    const char* why = "a shard holds more than 32 groups in one statistic unit, more than the sharded kernels support";
+    if (reason == ShardedFallback::PaddedSticks) {
+        key = "sharded fallback: padded sticks";
+        why =
+            "the input's ROW_MAJOR shard sticks are padded to the L1 alignment, which the sharded kernels cannot read";
+    } else if (reason == ShardedFallback::Stats) {
+        key = "sharded fallback: mean / rstd";
+        why = "mean / rstd are requested, which only the interleaved kernels write";
+    }
+    if (first_warning(key)) {
         log_warning(
             tt::LogOp,
             "ttnn.group_norm: {}, so the op runs on a DRAM interleaved copy of the input and moves the result back "
             "(slower: a DRAM round trip and two reshards, with intermediate allocations on every call).",
-            padded ? "the input's ROW_MAJOR shard sticks are padded to the L1 alignment, which the sharded kernels "
-                     "cannot read"
-                   : "a shard holds more than 32 groups in one statistic unit, more than the sharded kernels support");
+            why);
     }
 }
 
@@ -211,9 +219,6 @@ Tensor group_norm_impl(
     }
     namespace gn = operations::normalization::group_norm;
     TT_FATAL(num_groups > 0, "num_groups must be greater than 0");
-    TT_FATAL(
-        !mean.has_value() && !rstd.has_value(),
-        "group_norm: mean/rstd outputs are only supported by the native op (TTNN_GROUP_NORM_IMPL=native)");
 
     if (input_mask.has_value()) {
         warn_once("input_mask", "ignored: the op builds its own group masks");
@@ -279,6 +284,7 @@ Tensor group_norm_impl(
     // Native cloned a zero-volume input whatever inplace said, after checking only the arguments above, rank and
     // num_groups | C.
     if (input_tensor.logical_volume() == 0) [[unlikely]] {
+        TT_FATAL(!mean.has_value() && !rstd.has_value(), "group_norm mean/rstd are not supported for an empty input");
         const auto& shape = input_tensor.logical_shape();
         if (shape.rank() != 4) {
             throw std::invalid_argument(
@@ -308,12 +314,12 @@ Tensor group_norm_impl(
     const std::optional<Tensor> gamma = native_affine("weight", weight, input_tensor);
     const std::optional<Tensor> beta = native_affine("bias", bias, input_tensor);
 
-    const gn::ResolvedCall call =
-        gn::resolve_call(input_tensor, num_groups, epsilon, gamma, beta, in_place, memory_config, output_tensor);
+    const gn::ResolvedCall call = gn::resolve_call(
+        input_tensor, num_groups, epsilon, gamma, beta, in_place, memory_config, output_tensor, mean, rstd);
     if (call.sharded_fallback.has_value()) {
         warn_sharded_fallback(*call.sharded_fallback);
         const Tensor interleaved = ttnn::to_memory_config(input_tensor, ttnn::DRAM_MEMORY_CONFIG);
-        Tensor result = ttnn::prim::group_norm(interleaved, gamma, beta, std::nullopt, call.params);
+        Tensor result = ttnn::prim::group_norm(interleaved, gamma, beta, std::nullopt, call.params, mean, rstd);
         const Layout layout =
             output_tensor.has_value() ? output_tensor->layout() : output_layout.value_or(input_tensor.layout());
         if (result.layout() != layout) {
@@ -330,7 +336,7 @@ Tensor group_norm_impl(
         ttnn::copy(result, *dst);
         return *dst;
     }
-    Tensor output = ttnn::prim::group_norm(input_tensor, gamma, beta, output_tensor, call.params);
+    Tensor output = ttnn::prim::group_norm(input_tensor, gamma, beta, output_tensor, call.params, mean, rstd);
     // Native returned the requested layout, else the input's; a preallocated output keeps its own. The layout is
     // converted before the move: a requested shard spec may only be valid in the final layout.
     const Layout layout = output_layout.value_or(input_tensor.layout());
@@ -491,6 +497,8 @@ std::optional<ResolvedCall> resolve_attempt(
     bool in_place,
     const std::optional<MemoryConfig>& memory_config,
     const std::optional<Tensor>& output_tensor,
+    const std::optional<Tensor>& mean,
+    const std::optional<Tensor>& rstd,
     bool capturing,
     uint32_t rank) {
     TT_FATAL(num_groups > 0, "num_groups must be greater than 0");
@@ -526,13 +534,16 @@ std::optional<ResolvedCall> resolve_attempt(
     TT_FATAL(
         !(in_place && output_tensor.has_value()),
         "group_norm: output_tensor cannot be combined with inplace=True (the output is the input)");
-    const GroupNormInputs tensors{.input = input, .gamma = weight, .beta = bias, .output = output_tensor};
+    const GroupNormInputs tensors{
+        .input = input, .gamma = weight, .beta = bias, .output = output_tensor, .mean = mean, .rstd = rstd};
     bool warmed = false;
     // The planner takes the output's own bytes off the budget itself, so the budget is measured before the prim
     // allocates the output.
     measure_budget(call.params, tensors, output_tensor, capturing, rank, warmed);
     if (padded_sticks) {
         call.sharded_fallback = ShardedFallback::PaddedSticks;
+    } else if (input.is_sharded() && (mean.has_value() || rstd.has_value())) {
+        call.sharded_fallback = ShardedFallback::Stats;
     } else if (input.is_sharded() && planner::sharded_lanes_exceed(plan_inputs(call.params, tensors))) {
         call.sharded_fallback = ShardedFallback::GroupLanes;
     }
@@ -590,7 +601,9 @@ ResolvedCall resolve_call(
     const std::optional<Tensor>& bias,
     bool in_place,
     const std::optional<MemoryConfig>& memory_config,
-    const std::optional<Tensor>& output_tensor) {
+    const std::optional<Tensor>& output_tensor,
+    const std::optional<Tensor>& mean,
+    const std::optional<Tensor>& rstd) {
     const bool capturing = trace_capture_active(input);
     // Outside capture the first attempt is the answer. Under capture each rank is another warmed budget, until one
     // has its program cached. With none left the live budget is the last resort: a program cached for it is a hit, as
@@ -599,7 +612,18 @@ ResolvedCall resolve_call(
     for (uint32_t rank = 0;; ++rank) {
         try {
             if (std::optional<ResolvedCall> call = resolve_attempt(
-                    input, num_groups, epsilon, weight, bias, in_place, memory_config, output_tensor, capturing, rank);
+                    input,
+                    num_groups,
+                    epsilon,
+                    weight,
+                    bias,
+                    in_place,
+                    memory_config,
+                    output_tensor,
+                    mean,
+                    rstd,
+                    capturing,
+                    rank);
                 call.has_value()) {
                 return *std::move(call);
             }
@@ -609,7 +633,18 @@ ResolvedCall resolve_call(
         }
     }
     if (std::optional<ResolvedCall> call = resolve_attempt(
-            input, num_groups, epsilon, weight, bias, in_place, memory_config, output_tensor, capturing, kLiveBudget);
+            input,
+            num_groups,
+            epsilon,
+            weight,
+            bias,
+            in_place,
+            memory_config,
+            output_tensor,
+            mean,
+            rstd,
+            capturing,
+            kLiveBudget);
         call.has_value()) {
         return *std::move(call);
     }

@@ -123,6 +123,12 @@ constexpr uint32_t GROUP_STATS = dfb::group_stats;
 #else
 constexpr uint32_t GROUP_STATS = UNBOUND;
 #endif
+#ifdef GN_DFB_STATS_EXPORT
+constexpr uint32_t STATS_EXPORT = dfb::stats_export;  // root, mean / rstd requested: [mean, rstd] per image
+static_assert(STATS_EXPORT < UNBOUND, "a bound dataflow buffer id must sit below the placeholders");
+#else
+constexpr uint32_t STATS_EXPORT = UNBOUND;
+#endif
 #ifdef GN_DFB_AFFINE_STAGING
 constexpr uint32_t AFFINE_STAGING = dfb::affine_staging;
 #else

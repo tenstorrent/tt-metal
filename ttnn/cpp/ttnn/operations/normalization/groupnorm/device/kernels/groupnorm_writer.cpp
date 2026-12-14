@@ -15,6 +15,8 @@
 //              image's pairs and zero rows (from MEM_ZEROS) to the unit images it holds no rows of.
 //   root     : wait for cpi arrivals, publish the gathered tiles to compute; multicast [rstd, mean] per image from
 //              cb_stats_out into every unit core's cb_group_stats (McastArgs; cpi == 1 is a local copy).
+//              GN_STATS_OUT: the unit's group lanes of [mean, rstd] (cb_stats_export) -> their elements of the
+//              [1, 1, N, G] mean / rstd tensors.
 //   receiver : take the multicast into cb_group_stats.
 //   output   : this RISC's share of the pass-2 chunks -> DRAM via TensorAccessor. Compute packs each chunk for
 //              whichever DM RISC has a free output slot (this one's cb_output_tiles preferred, else the reader's
@@ -48,6 +50,7 @@ constexpr uint32_t cb_local_partials = gn_args::cb::LOCAL_PARTIALS;
 constexpr uint32_t cb_gathered_partials = gn_args::cb::GATHERED_PARTIALS;
 constexpr uint32_t cb_stats_out = gn_args::cb::STATS_OUT;
 constexpr uint32_t cb_group_stats = gn_args::cb::GROUP_STATS;
+constexpr uint32_t cb_stats_export = gn_args::cb::STATS_EXPORT;  // GN_STATS_OUT: [mean, rstd] per image, stats dtype
 constexpr uint32_t cb_rm_stage_out = gn_args::cb::RM_STAGE_OUT;  // sharded RM: normalized staged tile rows (untilized)
 constexpr uint32_t cb_out_seq_a = gn_args::cb::OUT_SEQ_A;        // DRAM interleaved: pass-2 index of each chunk
 constexpr uint32_t OUT_SEQ_END = gn_args::OUT_SEQ_END;
@@ -61,6 +64,36 @@ constexpr uint32_t F32_FACE_ROW_BYTES = 64;  // 16 fp32 lanes
 FORCE_INLINE uint32_t face_row_lo(uint32_t row) {
     return row < 16 ? row * F32_FACE_ROW_BYTES : 2 * F32_FACE_BYTES + (row - 16) * F32_FACE_ROW_BYTES;
 }
+
+#ifdef GN_STATS_OUT
+// Face-ordered element index of (row, col) in a 32x32 tile.
+FORCE_INLINE uint32_t tile_element(uint32_t row, uint32_t col) {
+    return (row / 16) * 512 + (col / 16) * 256 + (row % 16) * 16 + (col % 16);
+}
+
+// One cb_stats_export page (group lane l on row 0, column l) -> element (n, g0 + l) of a [1, 1, N, G] TILE tensor,
+// for lanes l < lanes. Each value is stored at its element's offset in the same page and the NoC write reads it back
+// from that offset, so source and destination share their alignment. The lanes are read before any store: row 0 of
+// the page is also where image rows n % 32 == 0 land.
+template <typename E, typename Accessor>
+FORCE_INLINE void export_stats_page(
+    uint32_t page, const Accessor& acc, uint32_t n, uint32_t g0, uint32_t lanes, uint32_t tiles_w) {
+    volatile tt_l1_ptr E* elems = reinterpret_cast<volatile tt_l1_ptr E*>(page);
+    E lane_vals[gn_args::MAX_GROUP_LANES];
+    for (uint32_t l = 0; l < lanes; ++l) {
+        lane_vals[l] = elems[tile_element(0, l)];
+    }
+    for (uint32_t l = 0; l < lanes; ++l) {
+        const uint32_t g = g0 + l;
+        const uint32_t idx = tile_element(n % 32, g % 32);
+        elems[idx] = lane_vals[l];
+        // The NoC reads L1 past this RISC's store queue: the store must land first.
+        (void)ckernel::load_blocking(elems + idx);
+        const uint32_t page_id = (n / 32) * tiles_w + g / 32;
+        noc_async_write(page + idx * sizeof(E), acc.get_noc_addr(page_id, idx * sizeof(E)), sizeof(E));
+    }
+}
+#endif
 }  // namespace
 
 void kernel_main() {
@@ -120,10 +153,31 @@ void kernel_main() {
     [[maybe_unused]] const auto staged_rows = get_arg(args::staged_rows);
 
 #ifdef GN_ADDR_RTA
-    // Compile-time varargs: the output's accessor layout.
-    const auto out_acc = TensorAccessor(TensorAccessorArgs<0>(), out_addr, OUT_PAGE_BYTES);
+    // Compile-time varargs: the output's accessor layout (then mean's and rstd's, with GN_STATS_OUT).
+    constexpr auto out_acc_args = TensorAccessorArgs<0>();
+    const auto out_acc = TensorAccessor(out_acc_args, out_addr, OUT_PAGE_BYTES);
 #else
     const auto out_acc = gn_args::tensor_accessor_of(tensor::out, OUT_PAGE_BYTES);
+#endif
+#ifdef GN_STATS_OUT
+    // Interleaved plans only, where every unit holds one image and the root writes its unit's groups.
+    static_assert(IS_ROOT && !SHARDED && NU == 1, "mean / rstd are exported by interleaved roots");
+    constexpr uint32_t STATS_G = get_arg(args::stats_g);
+    constexpr uint32_t STATS_G_CORE = get_arg(args::stats_g_core);
+    constexpr uint32_t STATS_TILES_W = (STATS_G + 31) / 32;
+    constexpr uint32_t STATS_PAGE_BYTES = get_arg(args::stats_page_bytes);
+    using StatsElem = std::conditional_t<get_arg(args::stats_elem) == 4, uint32_t, uint16_t>;
+#ifdef GN_STATS_MEAN
+    constexpr auto mean_acc_args = TensorAccessorArgs<out_acc_args.next_compile_time_args_offset()>();
+    const auto mean_acc = TensorAccessor(mean_acc_args, get_arg(args::mean_addr), STATS_PAGE_BYTES);
+    constexpr uint32_t RSTD_ACC_OFFSET = mean_acc_args.next_compile_time_args_offset();
+#else
+    constexpr uint32_t RSTD_ACC_OFFSET = out_acc_args.next_compile_time_args_offset();
+#endif
+#ifdef GN_STATS_RSTD
+    const auto rstd_acc =
+        TensorAccessor(TensorAccessorArgs<RSTD_ACC_OFFSET>(), get_arg(args::rstd_addr), STATS_PAGE_BYTES);
+#endif
 #endif
     Noc noc;
 
@@ -235,6 +289,26 @@ void kernel_main() {
             }
             cb_push_back(cb_group_stats, N_STATS);
             cb_pop_front(cb_stats_out, 2 * n_img);
+#ifdef GN_STATS_OUT
+            {
+                MaybeDeviceZoneScope("w_stats_export");
+                // Group lane l of slice s is group s * G_core + l; the last slice's lanes past G are padding.
+                const uint32_t g0 = (unit % GX) * STATS_G_CORE;
+                const uint32_t lanes = STATS_G - g0 < STATS_G_CORE ? STATS_G - g0 : STATS_G_CORE;
+                cb_wait_front(cb_stats_export, 2);
+                invalidate_l1_cache();
+                const uint32_t stats_page = get_read_ptr(cb_stats_export);
+#ifdef GN_STATS_MEAN
+                export_stats_page<StatsElem>(stats_page, mean_acc, n, g0, lanes, STATS_TILES_W);
+#endif
+#ifdef GN_STATS_RSTD
+                export_stats_page<StatsElem>(stats_page + STATS_PAGE_BYTES, rstd_acc, n, g0, lanes, STATS_TILES_W);
+#endif
+                // compute packs the next image's pages over these once they are popped.
+                noc_async_writes_flushed();
+                cb_pop_front(cb_stats_export, 2);
+            }
+#endif
         } else {
             // Member cores exist only when cpi > 1; their binary carries the receiver pipe only.
             cb_reserve_back(cb_group_stats, N_STATS);

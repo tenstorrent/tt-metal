@@ -71,6 +71,8 @@ Tensor group_norm(
     const std::optional<Tensor>& gamma,
     const std::optional<Tensor>& beta,
     const std::optional<Tensor>& output,
-    const ttnn::operations::normalization::group_norm::GroupNormParams& params);
+    const ttnn::operations::normalization::group_norm::GroupNormParams& params,
+    const std::optional<Tensor>& mean = std::nullopt,
+    const std::optional<Tensor>& rstd = std::nullopt);
 
 }  // namespace ttnn::prim
