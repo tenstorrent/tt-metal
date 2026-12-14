@@ -2,6 +2,12 @@
 
 ## State at 02:36 PST 12-14 (run 7307: the coordinator's landing step; one more broker job before the push)
 
+02:41 PST: the kit is written and committed: `tt-project/t1862/job1862.sh` (box side, parts `ref` and `plain`,
+outputs under `out/<tree>/mx-ref` and `mx-plain`), `brk1862.sh` (the broker's command), `sendmx1862.sh` (sender).
+Next: `ttp detach t1862-jf --idle-ok "waits on the yyz2-d30u08 broker" -- bash tt-project/t1862/sendmx1862.sh send t1862-jf tree-cfce12888e58`,
+then read `/home/smarton/fasth3/data/flash-ref-overhead/out/tree-cfce12888e58/mx-{ref,plain}/results.jsonl` (every row `same: true`,
+files `done`, no `failed`) and `jobs/t1862-jf.log`; pass: the landing steps below; no pass: no push, hand off with the error text.
+
 - Coordinator's update of 02:15 PST: this task lands cfce12888e58c3c4ad3cd104fcbef91d12ac13e3 itself with `ttp push`.
   Before the push one more broker job on the exact head on yyz2-d30u08: a 4-forward sheet job, a 6-forward sheet
   job, a 4-forward voice job, a plain 4-forward job (10 s 1344x768, start + last, seed 42). Pass = no trace-region
