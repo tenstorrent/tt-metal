@@ -36,7 +36,7 @@ struct DeviceEndpoint {
     uint32_t addr = 0;
 };
 
-// Addresses and the size are 16 B aligned.
+// Addresses and the size are 16 B aligned. A source on a DRAM core is aligned to ServiceInfo::dram_read_alignment.
 struct WriteRequest {
     DeviceEndpoint src;
     FabricNodeId dst{MeshId{0}, 0};
@@ -55,6 +55,10 @@ struct ServiceInfo {
     uint32_t layout_addr = 0;
     // The channel entries whose routers forward toward each destination.
     std::unordered_map<FabricNodeId, std::vector<uint32_t>> channels_toward;
+    // The chip's NoC read alignment for DRAM (Hal::get_read_alignment(HalMemType::DRAM)).
+    uint32_t dram_read_alignment = 0;
+    // The chip's DRAM cores, in the virtual coordinates requests use.
+    std::vector<tt_metal::CoreCoord> dram_cores;
 };
 
 // The service core's L1, by L1 address (an implementation adds any NoC offset).
@@ -112,6 +116,8 @@ private:
     };
 
     Channel& channel(uint32_t entry);
+    bool is_dram_core(const tt_metal::CoreCoord& core) const;
+    service_abi::Request encode(const WriteRequest& request) const;
     uint32_t channel_entry(const WriteRequest& request, uint32_t flow) const;
     uint32_t channel_addr(uint32_t entry) const;
     uint32_t read_consumed(uint32_t entry, Channel& ch) const;
@@ -119,6 +125,10 @@ private:
     std::unique_ptr<ServiceL1> l1_;
     ServiceInfo info_;
     std::unordered_map<uint32_t, Channel> channels_;
+    // Row-major over [0, dram_grid_width_) x [0, dram_grid_height_): whether each virtual core is a DRAM core.
+    std::vector<uint8_t> dram_grid_;
+    size_t dram_grid_width_ = 0;
+    size_t dram_grid_height_ = 0;
 };
 
 }  // namespace tt::tt_fabric::host_rdma

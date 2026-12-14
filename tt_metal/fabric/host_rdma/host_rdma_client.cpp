@@ -5,6 +5,7 @@
 #include "tt_metal/fabric/host_rdma/host_rdma_client.hpp"
 
 #include <algorithm>
+#include <bit>
 #include <chrono>
 
 #include <tt_stl/assert.hpp>
@@ -19,9 +20,18 @@ constexpr std::chrono::seconds kServiceTimeout{10};
 
 namespace sabi = tt::tt_fabric::host_rdma::service_abi;
 
-sabi::Request encode(const WriteRequest& request, FabricNodeId self) {
+}  // namespace
+
+bool HostRdmaClient::is_dram_core(const tt_metal::CoreCoord& core) const {
+    return core.x < dram_grid_width_ && core.y < dram_grid_height_ && dram_grid_[core.y * dram_grid_width_ + core.x];
+}
+
+sabi::Request HostRdmaClient::encode(const WriteRequest& request) const {
     TT_FATAL(request.size > 0, "A host_rdma write needs data");
-    TT_FATAL(request.dst != self, "A host_rdma write goes to another chip (the destination is the source, {})", self);
+    TT_FATAL(
+        request.dst != info_.node,
+        "A host_rdma write goes to another chip (the destination is the source, {})",
+        info_.node);
     TT_FATAL(
         request.src.addr % sabi::NOC_ALIGNMENT == 0 && request.dst_at.addr % sabi::NOC_ALIGNMENT == 0 &&
             request.size % sabi::NOC_ALIGNMENT == 0,
@@ -29,6 +39,12 @@ sabi::Request encode(const WriteRequest& request, FabricNodeId self) {
         request.src.addr,
         request.dst_at.addr,
         request.size);
+    TT_FATAL(
+        (request.src.addr & (info_.dram_read_alignment - 1)) == 0 || !is_dram_core(request.src.virtual_core),
+        "host_rdma write source 0x{:x} on DRAM core {} is not aligned to the DRAM read alignment of {} B",
+        request.src.addr,
+        request.src.virtual_core.str(),
+        info_.dram_read_alignment);
     sabi::Request r{};
     r.src = {
         request.src.addr,
@@ -50,8 +66,6 @@ sabi::Request encode(const WriteRequest& request, FabricNodeId self) {
     }
     return r;
 }
-
-}  // namespace
 
 UmdServiceL1::UmdServiceL1(tt::umd::Cluster& cluster, ChipId chip, const ServiceInfo& info) :
     cluster_(cluster),
@@ -78,6 +92,19 @@ void UmdServiceL1::fence() { tt_driver_atomics::sfence(); }
 HostRdmaClient::HostRdmaClient(std::unique_ptr<ServiceL1> l1, ServiceInfo info) :
     l1_(std::move(l1)), info_(std::move(info)) {
     TT_FATAL(l1_ != nullptr, "A host_rdma client needs the service core's L1");
+    TT_FATAL(
+        std::has_single_bit(info_.dram_read_alignment),
+        "A host_rdma client needs the chip's DRAM read alignment, a power of two (got {})",
+        info_.dram_read_alignment);
+    TT_FATAL(!info_.dram_cores.empty(), "A host_rdma client needs the chip's DRAM cores");
+    for (const auto& core : info_.dram_cores) {
+        dram_grid_width_ = std::max<size_t>(dram_grid_width_, core.x + 1);
+        dram_grid_height_ = std::max<size_t>(dram_grid_height_, core.y + 1);
+    }
+    dram_grid_.assign(dram_grid_width_ * dram_grid_height_, 0);
+    for (const auto& core : info_.dram_cores) {
+        dram_grid_[core.y * dram_grid_width_ + core.x] = 1;
+    }
     for (const auto& [dst, entries] : info_.channels_toward) {
         for (const uint32_t entry : entries) {
             channel(entry);
@@ -146,7 +173,7 @@ size_t HostRdmaClient::try_write_batch(std::span<const WriteRequest> requests, u
         run.clear();
         while (done + run.size() < requests.size() && run.size() < limit &&
                channel_entry(requests[done + run.size()], flow) == entry) {
-            run.push_back(encode(requests[done + run.size()], info_.node));
+            run.push_back(encode(requests[done + run.size()]));
         }
         const uint32_t base = channel_addr(entry);
         l1_->write(
