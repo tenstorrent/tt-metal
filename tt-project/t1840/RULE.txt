@@ -1,0 +1,16 @@
+Task 1840: pass rule for the picture of Flash 4-step dense with the max pass skipped (arm) against its twin
+(the kernel as it is), same noise, same process build. Written 21:04 PST 2026-12-13, before any clip of this task.
+
+'same picture' when both hold, per clip pair (arm against twin, same kind, same seed):
+  1. every frame pair has a PSNR of 40 dB or more (the lowest frame PSNR of the clip decides; read on the
+     lossless yuv420p exports, luma plane, 8 bit, peak 255);
+  2. the look at frames 8, 24, 120 and 230 with 2x crops shows no difference.
+Else the clip is reported as a 'changed picture' with its rows. A first-pass miss is reported, never dropped.
+
+Rows beside it (they inform the owner, they do not change the verdict above):
+  PSNR and PCC per clip; still-area flicker on both scales (grey levels, beside Console LightX2V's figure on the
+  same clip and encode: at or under Console yes / no, and the ratio against the twin); background ratio arm / twin
+  (pass at 1.10); luma at frames 0, 8, 24, 120 on raw clips (first + last also against the start picture);
+  detail at frames 0, 8, 24.
+Head line of every luma row: "luma lines are read on raw clips; the serving host corrects them for users".
+The arm stays off whatever the verdict: the owner judges.
