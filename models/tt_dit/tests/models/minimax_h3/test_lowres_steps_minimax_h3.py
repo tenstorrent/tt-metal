@@ -431,6 +431,7 @@ def _frame_request(
     pipeline.audio_config["latent_channels"] = 3
     pipeline.encode_prompt = lambda prompt, keyframes, references=(): (None, torch.ones(7, dtype=torch.long))
     monkeypatch.setenv(PROMPT_REUSE_ENV, "0")  # the encode is a stand-in: nothing to keep
+    monkeypatch.setenv(pipeline_minimax_h3._KEYFRAME_REUSE_ENV, "0")  # every call's keyframe encode is counted
     pipeline._lowres_weights = lambda: weights
     if log is not None:
         pipeline._log = log.append

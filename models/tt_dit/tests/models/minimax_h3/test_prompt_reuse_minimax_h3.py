@@ -2,7 +2,8 @@
 
 # SPDX-License-Identifier: Apache-2.0
 
-"""Device-free checks of a request's prompt-encode reuse: its key, the encodes it keeps and its off switch."""
+"""Device-free checks of a request's prompt-encode and keyframe-encode reuse: the key, what is kept and the off
+switches."""
 
 from types import SimpleNamespace
 
@@ -123,3 +124,45 @@ def test_the_off_switch_encodes_every_request(monkeypatch):
     fake = _fake_pipeline(monkeypatch)
     assert _encode(fake, "a cat") == _encode(fake, "a cat") == ("device", "a cat")
     assert fake.encoded == ["a cat", "a cat"] and not fake._prompt_reuse
+
+
+def _fake_keyframe_pipeline():
+    fake = SimpleNamespace(_keyframe_reuse={}, _vae="vae", encoded=[], _log=lambda message: None)
+
+    def encode_keyframes(vae, keyframes):
+        fake.encoded.append([k.getpixel((0, 0))[0] for k in keyframes])
+        return torch.full((len(keyframes), 2), float(len(fake.encoded)))
+
+    fake._encode_keyframes = encode_keyframes
+    return fake
+
+
+def _rows(fake, *reds, size=(32, 16)):
+    return pm.MiniMaxH3Pipeline._encode_request_keyframes(fake, [_keyframe(red, size) for red in reds])
+
+
+def test_a_repeated_set_of_keyframes_runs_one_encode(monkeypatch):
+    monkeypatch.delenv(pm._KEYFRAME_REUSE_ENV, raising=False)
+    fake = _fake_keyframe_pipeline()
+    first = _rows(fake, 1, 2)
+    assert _rows(fake, 1, 2) is first and fake.encoded == [[1, 2]]
+    # Another order, picture, size or count is another set: one device pass encodes a whole set.
+    for reds, size in (((2, 1), (32, 16)), ((1, 3), (32, 16)), ((1, 2), (16, 32)), ((1,), (32, 16))):
+        assert _rows(fake, *reds, size=size) is not first
+    assert len(fake.encoded) == 5
+
+
+def test_keyframe_rows_are_kept_for_the_last_few_sets(monkeypatch):
+    monkeypatch.delenv(pm._KEYFRAME_REUSE_ENV, raising=False)
+    fake = _fake_keyframe_pipeline()
+    for red in (1, 2, 1, 3, 4, 5, 1, 2):  # 1 is used again before the fifth set arrives: 2 is the one dropped
+        _rows(fake, red)
+    assert fake.encoded == [[1], [2], [3], [4], [5], [2]]
+    assert len(fake._keyframe_reuse) == pm._KEYFRAME_REUSE_KEPT
+
+
+def test_the_keyframe_off_switch_encodes_every_request(monkeypatch):
+    monkeypatch.setenv(pm._KEYFRAME_REUSE_ENV, "0")
+    fake = _fake_keyframe_pipeline()
+    first, second = _rows(fake, 1), _rows(fake, 1)
+    assert first is not second and fake.encoded == [[1], [1]] and not fake._keyframe_reuse
