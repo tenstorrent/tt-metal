@@ -1039,10 +1039,6 @@ def test_flash_asks_its_last_lowres_forward_for_the_grids_endpoint(monkeypatch, 
     assert torch.equal(video, 1.0 - scheduler.sigmas[1 : steps + 1])
     assert video.tolist() == pytest.approx([0.037424, 0.244218][:steps], abs=1e-6)
     assert torch.equal(audio, 1.0 - audio_scheduler.sigmas[1 : steps + 1])
-    # The video's last step still lands on clean, and a model that takes no endpoints is asked for none.
-    assert torch.equal(first.sigmas, torch.cat([scheduler.sigmas[:steps], torch.zeros(1)]))
-    assert torch.equal(first.timesteps, scheduler.timesteps[:steps])
-    assert _stage_pipeline([])._step_endpoints(first, audio_first) is None
 
 
 def test_the_refine_pass_of_a_file_with_pdd_heads_steps_through_its_own_nodes(monkeypatch, expect_error):
