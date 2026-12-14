@@ -81,3 +81,31 @@ Next
   Then step 5: `ttp note --reply 33d8fb86dd9101e8 '<per box>'` (under 1000 characters, [Authored by AI]), and
   the hand-off with the proposed `checks.test_run_max` (3 when all three hosts are staged, one run a host).
 - yyz2-d26u08: nothing done (message id 5096's rule, strict reading); yyz2-d35u02: not tagged, out of scope.
+
+## State at 17:40 PST 12-13 (run 7117)
+
+- Both boxes staged: yyz2-d30u08 3.9 GB (17:25 PST), yyz2-c21u08 4.0 GB (17:23 PST, 63 GB free).
+- Mirror base was under `mirror/`; ttp accepts only `.../check-mirrors/<key>.git`. Renamed on both boxes at
+  17:27 PST (same folder /mnt/raid/smarton/fasth3-checks, so the undo of ledger entries 10079 and 10075 still
+  covers it); seed-stage.sh fixed. Before that, run 7114's checks (task 1803) lost two tries to it (exit 75,
+  about 14 s each), then passed on yyz2-c21u08 at 17:29 PST (state/runs/7114/checks.log: ltx-unit 42.7 s,
+  ltx-ref 38.4 s, h3-host 36.2 s, exit 0).
+- `ttp checks --host <spill host>` is the wrong way to prove: it sends push-branch-code-only.sh (a path of the
+  project host) to the box, exit 127. A natural spill keeps that check here. To aim one run of ours at one box:
+  `TTP_CHECKS_NO_SPILL="yyz2-c31u02:busy,yyz2-c21u08:busy" ttp checks --target origin/ltx-rt --no-device --fresh
+  --detach -- pytest -q models/tt_dit/tests/unit/test_h3_clip_measures.py` from tt-project/worktrees/t1799-prove,
+  only after `harness/bin/fasth3-checks-spill-pre yyz2-d30u08` exits 0. Started 17:38:57 PST in run 7117.
+- bin/fasth3-checks-stage asks the guard before every step now (harness commit 5e78d9c2, with a test): the
+  16:06-17:04 PST stage try had asked once and ran on beside task 1802's device job; the 17:23:50-17:25:34 PST
+  stage began in a gap between two device jobs of task 1803.
+- Coordinator's order of 17:38 PST: no change to the spill set-up before the landing push (about 19:00 PST) is
+  out; a set-up failure of a spilled run: `fasth3-checks-spill-pre --off <alias> '<why>'` at once and a note;
+  prove runs on yyz2-d30u08 end by 19:10 PST (Quad's 12 h run from about 19:30 PST; the coordinator takes the box
+  off the spill at about 19:20 PST and puts it back).
+- Left: read the prove run; LOAD d30u08 note; reply to 33d8fb86dd9101e8; remove the prove worktree; result.json
+  (checks.test_run_max 3 proposed).
+- Prove of 17:38:57 PST did not reach yyz2-d30u08: ttp skipped it for 300 s (BUSY_COOL_S) after its on-box
+  wrapper declined another run at about 17:36 PST (a device job held the device), and with the other two hosts
+  kept off the run fell back to the project host; stopped by its pid 3942202 after about 26 s (checks.rc 143),
+  nothing left. Before the next try: the guard exits 0 and the cool-off is over; read checks.out at once and
+  stop the run by its pid if it says "waiting here". `--spill-free` ignores TTP_CHECKS_NO_SPILL.

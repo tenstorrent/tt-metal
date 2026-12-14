@@ -35,7 +35,7 @@ while :; do
     [ "$n" -gt "${TRIES:-240}" ] && { say "the box stayed busy"; exit 75; }
     out=$(guard) || { say "not now (try $n): $out"; sleep 30; continue; }
     if [ ! -s "$S/$K.t1799-ledger" ]; then
-        ttp machines change add "$A" "FastH3 task 1799: checks stage under $T (made by bin/fasth3-checks-stage, about 4 GB) and the check mirror's base under $T/mirror (link ~/.tt-project/check-mirrors/$key.git), so FastH3's CPU-only checks spill here" \
+        ttp machines change add "$A" "FastH3 task 1799: checks stage under $T (made by bin/fasth3-checks-stage, about 4 GB) and the check mirror's base under $T/check-mirrors (ttp accepts only a path ending check-mirrors/<key>.git; link ~/.tt-project/check-mirrors/$key.git), so FastH3's CPU-only checks spill here" \
             --undo "ssh $A 'rm -rf $T; rm -f /home/smarton/.tt-project/check-mirrors/$key.git'; rm -f $S/$K.json $S/$K.mirror $S/$K.t1799-done" \
             --expires 2026-12-20T23:59 > "$S/$K.t1799-ledger.tmp" 2>&1 || { say "ledger entry failed: $(tail -n 1 "$S/$K.t1799-ledger.tmp" | cut -c1-200)"; exit 1; }
         mv "$S/$K.t1799-ledger.tmp" "$S/$K.t1799-ledger"
@@ -52,7 +52,7 @@ done
 
 # 2. the check mirror's base, kept under /mnt/raid/smarton (a link in ttp's mirror folder)
 out=$(guard) || { say "busy before the mirror: $out"; exit 75; }
-out=$(on 60 "m=\$HOME/.tt-project/check-mirrors/$key.git; [ -e \"\$m\" ] || { mkdir -p \$HOME/.tt-project/check-mirrors $T/mirror/$key.git && ln -s $T/mirror/$key.git \"\$m\"; }; ls -ld \"\$m\" | cut -c1-200" 2>&1 | tail -n 1)
+out=$(on 60 "m=\$HOME/.tt-project/check-mirrors/$key.git; [ -e \"\$m\" ] || { mkdir -p \$HOME/.tt-project/check-mirrors $T/check-mirrors/$key.git && ln -s $T/check-mirrors/$key.git \"\$m\"; }; ls -ld \"\$m\" | cut -c1-200" 2>&1 | tail -n 1)
 say "mirror folder: $out"
 out=$("$H/bin/fasth3-checks-seed-mirror" "$A" 2>&1 | tail -n 2)
 case $out in *MIRROR_OK*) say "$(printf '%s' "$out" | tail -n 1 | cut -c1-240)" ;; *) say "the mirror base failed: $out"; exit 1 ;; esac
@@ -67,7 +67,7 @@ echo "SEED_STAGE_OK $A"
 if [ "${PROVE:-0}" = 1 ]; then
     W=$ROOT/tt-project/worktrees/t1799-prove
     [ -d "$W" ] || nice -n 19 git -C "$ROOT" worktree add -q --detach "$W" origin/ltx-rt > "$S/$K.t1799-prove.log" 2>&1
-    (cd "$W" && timeout 1200 ttp checks --target origin/ltx-rt --host "$A" --no-device -- pytest -q models/tt_dit/tests/unit/test_h3_clip_measures.py) >> "$S/$K.t1799-prove.log" 2>&1 < /dev/null
+    (cd "$W" && ttp checks --target origin/ltx-rt --host "$A" --no-device -- pytest -q models/tt_dit/tests/unit/test_h3_clip_measures.py) >> "$S/$K.t1799-prove.log" 2>&1 < /dev/null
     say "PROVE rc $?: $(tail -n 3 "$S/$K.t1799-prove.log" | cut -c1-200 | tr '\n' '|')"
 fi
 exit 0
