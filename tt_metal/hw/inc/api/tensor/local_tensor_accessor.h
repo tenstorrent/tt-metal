@@ -6,6 +6,7 @@
 
 #include <array>
 #include <cstdint>
+#include <optional>
 #include <tuple>
 
 #include "api/core_local_mem.h"
@@ -133,7 +134,7 @@ public:
     [[nodiscard]] T& operator[](uint32_t index) const {
 #if defined(ENABLE_LLK_ASSERT)
         // The element is in a page that holds tensor data.
-        ASSERT(holds_tensor_data_at(index * sizeof(T)));
+        ASSERT(holds_tensor_data_at(index * sizeof(T)).value_or(true));
 #endif
         return mem_[index];
     }
@@ -197,10 +198,13 @@ private:
         checks_pages_ = true;
     }
 
-    // Returns true if the page check is off, or the byte at `byte_offset` in the region is in a page that holds
-    // tensor data.
-    [[nodiscard]] bool holds_tensor_data_at(uint32_t byte_offset) const noexcept {
-        return !checks_pages_ || tensor_accessor::is_local_page_valid(page_layout_, byte_offset / aligned_page_size_);
+    // Returns whether the byte at `byte_offset` in the region is in a page that holds tensor data, or no value when
+    // the page check is off.
+    [[nodiscard]] std::optional<bool> holds_tensor_data_at(uint32_t byte_offset) const noexcept {
+        if (!checks_pages_) {
+            return std::nullopt;
+        }
+        return tensor_accessor::is_local_page_valid(page_layout_, byte_offset / aligned_page_size_);
     }
 #endif
 

@@ -17,6 +17,7 @@
 #include "llk_assert.h"
 
 #if defined(ENABLE_LLK_ASSERT)
+#include <optional>
 #include <variant>
 
 #include "internal/tensor/lta_layout.h"
@@ -57,12 +58,13 @@ struct LtaPages {
 // What an operand knows about which of its pages hold data. Plain data, copied with the operand.
 using PageCheck = std::variant<UncheckedPages, LtaPages>;
 
-// Returns whether the byte at `byte_offset` from the operand's base is in a page that holds data.
-inline bool holds_data_at(const PageCheck& check, std::uint32_t byte_offset) {
+// Returns whether the byte at `byte_offset` from the operand's base is in a page that holds data, or no value when
+// the operand does not say which of its pages hold data.
+inline std::optional<bool> holds_data_at(const PageCheck& check, std::uint32_t byte_offset) {
     if (const LtaPages* lta = std::get_if<LtaPages>(&check)) {
         return tensor_accessor::is_local_page_valid(lta->layout, byte_offset / lta->page_size_bytes);
     }
-    return true;
+    return std::nullopt;
 }
 
 }  // namespace detail
@@ -109,7 +111,9 @@ ALWI std::uint32_t tile_address(const LLKOperand<Format, Shape>& op, std::uint32
     constexpr std::uint32_t stride = tile_stride_words(Format, Shape);
 #if defined(ENABLE_LLK_ASSERT)
     constexpr std::uint32_t stride_bytes = stride * 16;
-    LLK_ASSERT(holds_data_at(op.page_check, tile_index * stride_bytes), "LLK operand tile is in a page with no data");
+    LLK_ASSERT(
+        holds_data_at(op.page_check, tile_index * stride_bytes).value_or(true),
+        "LLK operand tile is in a page with no data");
 #endif
     return op.l1_address + tile_index * stride;
 }
