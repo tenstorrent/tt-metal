@@ -26,7 +26,7 @@
 #include <tt_stl/assert.hpp>
 #include <tt-logger/tt-logger.hpp>
 #include <tt-umd/types/core_coordinates.hpp>
-#include <experimental/fabric/control_plane.hpp>
+#include "tt_metal/fabric/control_plane.hpp"
 #include <tt-metalium/workload/legacy/kernel_types.hpp>
 #include <tt-metalium/discovery/system_mesh.hpp>
 
@@ -963,6 +963,9 @@ void RunTimeOptions::HandleEnvVar(EnvVarID id, const char* value) {
         // boundary. Selects IntermeshVCConfig::full_mesh_with_pass_through() when intermesh VC is active.
         // WARNING: This reuses VC1 for both in-mesh delivery and cross-mesh pass-through and is NOT
         // guaranteed deadlock-free; a fully deadlock-free implementation requires a dedicated VC.
+        // Inter-domain fabrics whose meshes are more than one hop apart select this mode without the
+        // env var. That traffic uses VC1 only on the way to a cable that sinks into the peer's VC2.
+        // Opposing VC1 flows can still cycle; the warning above still applies.
         // Default: false
         // Usage: export TT_METAL_ENABLE_FABRIC_MESH_PASS_THROUGH=1
         case EnvVarID::TT_METAL_ENABLE_FABRIC_MESH_PASS_THROUGH: this->enable_fabric_mesh_pass_through = true; break;

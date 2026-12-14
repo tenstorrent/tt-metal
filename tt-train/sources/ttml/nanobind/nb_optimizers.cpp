@@ -31,7 +31,6 @@ NB_MAKE_OPAQUE(ttml::serialization::NamedParameters)
 #include "optimizers/no_op.hpp"
 #include "optimizers/optimizer_base.hpp"
 #include "optimizers/optimizer_registry.hpp"
-#include "optimizers/remote_optimizer.hpp"
 #include "optimizers/sgd.hpp"
 
 namespace {
@@ -140,7 +139,6 @@ void py_module_types(nb::module_& m) {
     nb::class_<MuonConfig>(m, "MuonConfig");
     nb::class_<MuonComposite, OptimizerBase>(m, "MuonComposite");
     nb::class_<NoOp, OptimizerBase>(m, "NoOp");
-    nb::class_<RemoteOptimizer, OptimizerBase>(m, "RemoteOptimizer");
 }
 
 namespace {
@@ -392,15 +390,6 @@ void py_module(nb::module_& m) {
     {
         auto py_no_op = static_cast<nb::class_<NoOp, OptimizerBase>>(m.attr("NoOp"));
         py_no_op.def(nb::init<serialization::NamedParameters>(), nb::arg("parameters"));
-    }
-
-    {
-        auto py_remote_optimizer = static_cast<nb::class_<RemoteOptimizer, OptimizerBase>>(m.attr("RemoteOptimizer"));
-        py_remote_optimizer.def(
-            nb::init<serialization::NamedParameters, int>(), nb::arg("parameters"), nb::arg("aggregator_rank"));
-        py_remote_optimizer.def("send_gradients", &RemoteOptimizer::send_gradients);
-        py_remote_optimizer.def("receive_weights", &RemoteOptimizer::receive_weights);
-        py_remote_optimizer.def("get_sorted_parameters", &RemoteOptimizer::get_sorted_parameters);
     }
 }
 

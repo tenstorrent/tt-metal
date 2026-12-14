@@ -314,11 +314,11 @@ def test_matmul(device):
 def exp_program(input_tensor, output_tensor, compute_threads=1):
     """(spec, run_args) for output = exp(input), with the tiles split over the cores.
 
-    With compute_threads > 1 (Quasar only), each compute thread takes every compute_threads-th tile of its core.
+    With compute_threads > 1 (Quasar only), each compute thread takes every compute_threads-th tile of its core's
+    num_tiles.
     """
     num_tiles = input_tensor.volume() // (32 * 32)
     cores, num_pages, start_id = split_tiles(input_tensor.device(), num_tiles)
-    assert all(count % compute_threads == 0 for count in num_pages.values())
 
     dm_schema = E.KernelSpec.RuntimeArgSchema(runtime_arg_names=["num_pages", "start_id"])
     spec = E.ProgramSpec(
@@ -366,12 +366,11 @@ def exp_program(input_tensor, output_tensor, compute_threads=1):
         work_units=[E.WorkUnitSpec(name="exp", kernels=["reader", "writer", "compute"], target_nodes=cores)],
     )
     dm_args = {"num_pages": num_pages, "start_id": start_id}
-    tiles_per_thread = {core: count // compute_threads for core, count in num_pages.items()}
     run_args = E.ProgramRunArgs(
         kernel_run_args=[
             E.KernelRunArgs(kernel="reader", runtime_arg_values=dm_args),
             E.KernelRunArgs(kernel="writer", runtime_arg_values=dm_args),
-            E.KernelRunArgs(kernel="compute", runtime_arg_values={"num_tiles": tiles_per_thread}),
+            E.KernelRunArgs(kernel="compute", runtime_arg_values={"num_tiles": num_pages}),
         ],
         tensor_args={"input": input_tensor, "output": output_tensor},
     )
@@ -560,6 +559,8 @@ def test_sharded_typecast_on_borrowed_buffers(device):
                 unique_id="compute",
                 source="ttnn/cpp/ttnn/operations/copy/typecast/device/kernels/compute/eltwise_typecast.cpp",
                 # No writer drains the output buffer, so the compute kernel both produces and consumes it.
+                # OUT_SELF_LOOP makes it pop what it pushed, or Quasar hangs at kernel exit.
+                compiler_options=E.KernelSpec.CompilerOptions(defines={"OUT_SELF_LOOP": "1"}),
                 dfb_bindings=[
                     E.consumer_of("in", "in"),
                     E.producer_of("out", "out"),
