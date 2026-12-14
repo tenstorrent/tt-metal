@@ -131,3 +131,30 @@ def test_experimental_matmul_prefetch_unsupported_width_falls_back(ttnn_mesh_dev
     )
     got = ttnn.to_torch(output).float().reshape(m, n)
     assert _pcc(got, pt_act[0, 0].float() @ pt_weight.float()) > 0.99
+
+
+@G.with_default_mesh()
+def test_experimental_matmul_prefetch_row_chunks(ttnn_mesh_device, monkeypatch, prefetch_cleanup):
+    """A tall activation whose output slice would not fit runs in row chunks that are joined."""
+    _require_two_node_prefetcher(ttnn_mesh_device)
+    monkeypatch.setenv("PREFETCH_WITH_EXPERIMENTAL_MATMUL", "1")
+    monkeypatch.setattr(prefetch, "_dense_chunk_tiles", lambda *args: 1)
+    torch.manual_seed(6)
+    m, k, n = 96, 64, 128
+    pt_act = torch.randn(1, 1, m, k)
+    pt_weight = torch.randn(k, n)
+
+    def to_device(t):
+        return ttnn.from_torch(
+            t,
+            device=ttnn_mesh_device,
+            dtype=ttnn.bfloat16,
+            layout=ttnn.TILE_LAYOUT,
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        )
+
+    output = prefetch.experimental_matmul(
+        to_device(pt_act), to_device(pt_weight), dtype=ttnn.bfloat16, memory_config=ttnn.DRAM_MEMORY_CONFIG
+    )
+    got = ttnn.to_torch(output).float().reshape(m, n)
+    assert _pcc(got, pt_act[0, 0].float() @ pt_weight.float()) > 0.99

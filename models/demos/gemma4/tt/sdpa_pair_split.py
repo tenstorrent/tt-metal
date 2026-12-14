@@ -37,7 +37,12 @@ from typing import Optional
 import torch
 from loguru import logger
 
-from models.demos.gemma4.tt.mesh_orientation import SDPA_GROUP_SPLIT_ENV, SDPA_PAIR_SPLIT_ENV, decode_flag
+from models.demos.gemma4.tt.mesh_orientation import (
+    SDPA_GROUP_SPLIT_ENV,
+    SDPA_K_FROM_V_ENV,
+    SDPA_PAIR_SPLIT_ENV,
+    decode_flag,
+)
 
 PAIR_SPLIT_ENV = SDPA_PAIR_SPLIT_ENV
 GROUP_SPLIT_ENV = SDPA_GROUP_SPLIT_ENV
@@ -66,6 +71,33 @@ def pair_split_enabled() -> bool:
     """The knob: ``GEMMA4_SDPA_PAIR_SPLIT=1`` (``decode_flag``: the env when set, else the build profile: on in
     ``GALAXY_LINE_PAIR_ON``, the 31B on the (1,8) line; off elsewhere)."""
     return decode_flag(PAIR_SPLIT_ENV) == "1"
+
+
+def k_from_v_enabled() -> bool:
+    """The knob: ``GEMMA4_SDPA_K_FROM_V=1`` (``decode_flag``; on in the pair split's line profile, from the env for
+    the group split)."""
+    return decode_flag(SDPA_K_FROM_V_ENV) == "1"
+
+
+def k_from_v_tiles(head_dim: int, partial_rotary_factor: float, tile: int = 32) -> Optional[tuple]:
+    """The head-dim tiles proportional RoPE rotates: rotate_half pairs ``(i, i + D/2)`` for ``i`` below
+    ``int(factor * D // 2)`` (HF ``_compute_proportional_rope_parameters``; the rest get frequency 0), so the dims
+    ``[0, a)`` and ``[D/2, D/2 + a)``. None when they are not whole tiles, or every dim rotates."""
+    a, half = int(partial_rotary_factor * head_dim // 2), int(head_dim) // 2
+    if a <= 0 or a >= half or a % tile or half % tile:
+        return None
+    n = a // tile
+    return tuple(range(n)) + tuple(half // tile + i for i in range(n))
+
+
+def k_from_v_q_scale(k_norm_weight: torch.Tensor, k_tiles, tile: int = 32) -> torch.Tensor:
+    """``s`` [D] fp32 with ``q * s . [K on k_tiles, V elsewhere] = q . K`` for a K=V-tied layer: K = rope(k_norm(x)),
+    V = v_norm(x) share x's RMS, so K = V * w_k on the dims RoPE leaves alone -- ``s`` is ``w_k`` there, 1 on
+    ``k_tiles``."""
+    s = k_norm_weight.float().reshape(-1).clone()
+    for t in k_tiles:
+        s[int(t) * tile : (int(t) + 1) * tile] = 1.0
+    return s
 
 
 def pair_split_mesh(mesh_shape) -> bool:

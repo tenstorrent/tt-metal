@@ -101,6 +101,13 @@ class TopKRouter:
         else:
             self._bias_torch = None
 
+        # Move the weight to the prefetch layout once, here, so no forward call moves it, and so its ring is
+        # reserved before the pipes are made. The fused router reads the original weight, which then stays too.
+        self.prefetched_weight = prefetch.prepare_dense_weight(self.weight)
+        if self.prefetched_weight is not self.weight and not self.use_fused_op:
+            self.weight.deallocate(True)
+            self.weight = self.prefetched_weight
+
     def _init_fused_op(self, device, B):
         """Lazily initialize fused op tensors (bias broadcast + output pre-alloc)."""
         mesh_mapper = ttnn.ReplicateTensorToMesh(device) if isinstance(device, ttnn.MeshDevice) else None
@@ -138,7 +145,7 @@ class TopKRouter:
         mem_config = ttnn.L1_MEMORY_CONFIG if is_decode else ttnn.DRAM_MEMORY_CONFIG
         router_logits = prefetch.experimental_linear(
             hidden_states,
-            self.weight,
+            self.prefetched_weight,
             bias=self.bias,
             memory_config=mem_config,
             compute_kernel_config=self.compute_config,

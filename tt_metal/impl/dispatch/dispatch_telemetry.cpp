@@ -108,7 +108,7 @@ std::optional<T> read_telemetry_impl(
     }
 
     T telemetry{};
-    tt_device.read_from_device(&telemetry, virtual_core, addr_offset, sizeof(telemetry));
+    tt_device.read_data(&telemetry, virtual_core, addr_offset, sizeof(telemetry));
 
     if (telemetry.signature != signature) {
         // Copy to avoid taking a reference to a packed struct's member variable, which could be unaligned.
@@ -158,7 +158,7 @@ std::optional<dispatch_telemetry_types::SMCDispatchTelemetryControl> read_smc_di
     const auto& smcBufferInfo = maybeSmcBufferInfo.value();
 
     dispatch_telemetry_types::SMCDispatchTelemetryControl control{};
-    tt_device.read_from_device(&control, smcBufferInfo.arc_core, smcBufferInfo.addr, sizeof(control));
+    tt_device.read_data(&control, smcBufferInfo.arc_core, smcBufferInfo.addr, sizeof(control));
 
     if (control.signature != dispatch_telemetry_types::SMC_TELEMETRY_SIGNATURE) {
         uint32_t control_signature = control.signature;
@@ -189,7 +189,7 @@ bool write_smc_dispatch_telemetry_control(
         return false;
     }
     const auto& smcBufferInfo = maybeSmcBufferInfo.value();
-    tt_device.write_to_device(&control, smcBufferInfo.arc_core, smcBufferInfo.addr, sizeof(control));
+    tt_device.write_data(&control, smcBufferInfo.arc_core, smcBufferInfo.addr, sizeof(control));
     return true;
 }
 
@@ -201,7 +201,7 @@ bool invalidate_smc_dispatch_telemetry_control(tt::umd::TTDevice& tt_device) {
     const auto& smcBufferInfo = maybeSmcBufferInfo.value();
 
     uint32_t invalid_signature = dispatch_telemetry_types::INVALID_TELEMETRY_SIGNATURE;
-    tt_device.write_to_device(
+    tt_device.write_data(
         &invalid_signature,
         smcBufferInfo.arc_core,
         smcBufferInfo.addr + offsetof(dispatch_telemetry_types::SMCDispatchTelemetryControl, signature),

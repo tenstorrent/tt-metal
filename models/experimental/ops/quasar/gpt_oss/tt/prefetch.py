@@ -22,6 +22,12 @@ Limits:
 * Device trace is not supported. Each sparse_matmul waits for its mask with a host synchronize, and a weight
   that is not yet in the two-node layout is read back to the host, both of which a trace region rejects. The
   demo turns trace off when either switch is set.
+* A matmul over pipes keeps each receiver's slice of C, and its partial sums, for every row of A. A tall A (a long
+  prefill) therefore runs in chunks of rows sized so both buffers fit the dataflow-buffer extent and the L1 budget;
+  the outputs are joined. The sizing rounds the slice up to the planner's four compute threads and counts bf16 (or
+  fp32) partial sums. It is a bound, not the planner's own check: a shape it admits can still be refused there.
+* Weights should be prepared up front (``prepare_*``): that moves each once, and reserves the pipes' ring before
+  the pipes exist. A weight first seen by a matmul call is moved then, once, and its original stays allocated.
 * Multi-device meshes use the ordinary ops: the relayout reads a weight back without a mesh composer, which
   only works on one device.
 """
@@ -36,6 +42,8 @@ import ttnn
 from models.experimental.ops.quasar.gpt_oss.utils.general_utils import get_compute_grid_size
 
 NUM_PREFETCH_NODES = 2
+_NODES_ENV = "GPT_OSS_PREFETCH_NODES"
+_DRAM_BANKS_ENV = "GPT_OSS_PREFETCH_DRAM_BANKS"
 _TILE = 32
 # Two K-blocks have to sit in the pipe while the matmul still has L1 for its own buffers.
 _RING_BUDGET = 1 << 20
@@ -44,8 +52,19 @@ _MAX_IN0_BLOCK_W = 2
 _SPARSE_FLAG = "PREFETCH_WITH_SPARSE_MATMUL"
 _EXPERIMENTAL_FLAG = "PREFETCH_WITH_EXPERIMENTAL_MATMUL"
 
-# Rows of C one receiver can hold in a single dataflow buffer (the unified matmul planner's limit).
-_C_BUDGET = 1048560
+# A dataflow buffer one thread can address is at most this long (a 16-bit count of 16-byte units), which caps each
+# of the C slice and the partial sums a matmul keeps per receiver.
+_MAX_DFB_BYTES = 65535 * 16
+# The unified matmul splits the C slice of each receiver across four compute threads and rounds its tiles up to a
+# multiple of four, so a chunk is sized by the rounded count.
+_COMPUTE_THREADS = 4
+# Partial sums are bf16, or fp32 when the compute kernel accumulates in fp32. The matmul may alias them onto C when
+# the formats match; sizing as if they were separate is the safe side.
+_BF16_TILE_BYTES = 2048
+_FP32_TILE_BYTES = 4096
+# Share of a core's L1, after the pipes' ring, that one matmul's buffers may take. The rest is for tensors that stay
+# live around the op and for the other circular buffers.
+_L1_SHARE = 0.75
 
 _sessions: dict[int, "_Session"] = {}
 _warned: set[str] = set()
@@ -60,6 +79,27 @@ def sparse_matmul_prefetch_enabled() -> bool:
 
 def experimental_matmul_prefetch_enabled() -> bool:
     return _flag(_EXPERIMENTAL_FLAG)
+
+
+def num_prefetch_nodes(device=None) -> int:
+    """Number of compute nodes receiving prefetched weight shards.
+
+    Controlled by ``GPT_OSS_PREFETCH_NODES`` (default ``NUM_PREFETCH_NODES`` = 2):
+    an integer >= 1 (e.g. 3 for Saturn 1x3, 8/16/32 for fast QSR ttsim) or
+    ``auto``/``max`` to use every compute core on ``device``.
+    """
+    raw = os.environ.get(_NODES_ENV, "").strip().lower()
+    if not raw:
+        return NUM_PREFETCH_NODES
+    if raw in {"auto", "max"}:
+        if device is None:
+            raise ValueError(f"{_NODES_ENV}={raw!r} requires a device to resolve the compute grid")
+        grid = get_compute_grid_size(device)
+        return max(int(grid.x) * int(grid.y), 1)
+    nodes = int(raw)
+    if nodes < 1:
+        raise ValueError(f"{_NODES_ENV} must be >= 1, got {nodes}")
+    return nodes
 
 
 class _Session:
@@ -85,7 +125,10 @@ def sparse_matmul(input_a, input_b, **kwargs):
         _warn_once("multi-device", _MULTI_DEVICE_MESSAGE)
         return ttnn.sparse_matmul(input_a, input_b, **kwargs)
     weight = _as_grouped_weight(input_b)
-    program_config = _sparse_program_config(kwargs.pop("program_config"), weight)
+    if weight is None:
+        return ttnn.sparse_matmul(input_a, input_b, **kwargs)
+    caller_config = kwargs.pop("program_config")
+    program_config = _sparse_program_config(caller_config, weight)
     _ensure_started(device)
     pipes = _ensure_pipes(device, _sparse_ring_bytes(program_config, weight.dtype))
     # The prefetcher reads the mask from device memory on its own schedule, after this call has returned, not in
@@ -105,8 +148,8 @@ def sparse_matmul(input_a, input_b, **kwargs):
     for i in range(len(input_a.shape) - 2):
         groups *= input_a.shape[i]
     if groups == 1 or kwargs.get("is_input_a_sparse", False):
-        out = ttnn.sparse_matmul(
-            input_a, weight, sparsity=sparsity, program_config=program_config, prefetcher_pipes=pipes, **kwargs
+        out = _sparse_matmul_in_row_chunks(
+            input_a, weight, sparsity, caller_config, program_config, pipes, device, kwargs
         )
         _release_after_idle(device, temporaries)
         return out
@@ -114,6 +157,7 @@ def sparse_matmul(input_a, input_b, **kwargs):
     # mask row) is a separate call, and the weights stream once per group.
     a_shape = input_a.shape
     nnz = kwargs.pop("nnz", None)
+    nnz = _split_nnz(nnz, groups)
     slices = []
     for g in range(groups):
         a_g = ttnn.slice(input_a, [0, g, 0, 0], [1, g + 1, a_shape[-2], a_shape[-1]])
@@ -129,17 +173,79 @@ def sparse_matmul(input_a, input_b, **kwargs):
                 a_g,
                 weight,
                 sparsity=s_g,
-                nnz=None if nnz is None else nnz // groups,
+                nnz=nnz,
                 program_config=program_config,
                 prefetcher_pipes=pipes,
                 **kwargs,
             )
         )
-    out = ttnn.concat(outs, dim=1)
+    out = ttnn.concat(outs, dim=1, memory_config=kwargs.get("memory_config"))
     for o in outs:
         o.deallocate(True)
     _release_after_idle(device, temporaries)
     return out
+
+
+def _sparse_matmul_in_row_chunks(input_a, weight, sparsity, caller_config, program_config, pipes, device, kwargs):
+    """One sparse_matmul over pipes, or several over row chunks of A when one output block would not fit L1.
+
+    Over pipes each worker computes one output block, the whole per-core output, so a tall A makes a block of
+    ``per_core_M * per_core_N`` tiles, plus the partial sums. The mask is the same for every row of A (the batch
+    dim is the expert dim), so each chunk takes the same mask and nnz.
+    """
+    # From A, as the dense path does: a caller config with a smaller per_core_M must not under-size the chunks.
+    per_core_m = -(-int(input_a.shape[-2]) // _TILE)
+    per_core_n = program_config.per_core_N
+    c_dtype = kwargs.get("dtype") or input_a.dtype
+    chunk_tiles = _sparse_chunk_tiles(
+        per_core_m,
+        per_core_n,
+        c_dtype,
+        _partial_tile_bytes(kwargs, c_dtype),
+        _l1_budget(device),
+    )
+    if chunk_tiles >= per_core_m:
+        if program_config.per_core_M != per_core_m:
+            program_config = _sparse_program_config(caller_config, weight, per_core_m=per_core_m)
+        return ttnn.sparse_matmul(
+            input_a, weight, sparsity=sparsity, program_config=program_config, prefetcher_pipes=pipes, **kwargs
+        )
+    shape = [int(d) for d in input_a.shape]
+    rows = shape[-2]
+    chunk_rows = chunk_tiles * _TILE
+    outs = []
+    for start in range(0, rows, chunk_rows):
+        end = min(start + chunk_rows, rows)
+        chunk = ttnn.slice(input_a, [0] * (len(shape) - 2) + [start, 0], shape[:-2] + [end, shape[-1]])
+        chunk_config = _sparse_program_config(caller_config, weight, per_core_m=-(-(end - start) // _TILE))
+        outs.append(
+            ttnn.sparse_matmul(
+                chunk, weight, sparsity=sparsity, program_config=chunk_config, prefetcher_pipes=pipes, **kwargs
+            )
+        )
+        chunk.deallocate(True)
+    out = ttnn.concat(outs, dim=-2, memory_config=kwargs.get("memory_config"))
+    for o in outs:
+        o.deallocate(True)
+    return out
+
+
+def _split_nnz(nnz, groups):
+    """The static nnz of one group, from the caller's nnz for all of them (``None`` stays ``None``, inferred).
+
+    The caller's nnz counts the active experts of all groups. Splitting it evenly holds only when every group
+    activates the same number of experts, as the prefill mask does (it selects every local expert for each group,
+    see Experts._create_prefill_sparsity). A routing-dependent mask would give groups different counts, and a static
+    nnz that differs from the mask's count deadlocks the kernels, so an uneven split is refused, not guessed.
+    """
+    if nnz is None:
+        return None
+    if nnz % groups != 0:
+        raise ValueError(
+            f"nnz={nnz} does not split evenly over {groups} groups; every group must have the same number of "
+            "active experts, or pass nnz=None to infer the count at runtime"
+        )
+    return nnz // groups
 
 
 def _release_after_idle(device, temporaries) -> None:
@@ -180,30 +286,35 @@ def experimental_linear(input_a, input_b, **kwargs):
 
 
 def prepare_expert_weights(weights):
-    """Move gate/up/down onto the two-node receiver-contiguous layout when sparse prefetch is on."""
+    """Move gate/up/down onto the receiver-contiguous layout when sparse prefetch is on."""
     if not sparse_matmul_prefetch_enabled():
         return weights
     device = weights.gate_proj.device()
     if _multi_device(device):
         _warn_once("multi-device", _MULTI_DEVICE_MESSAGE)
         return weights
+    installed_fields = []
     for field in ("gate_proj", "up_proj", "down_proj"):
-        _install(weights, field, grouped=True)
-    _ensure_started(device)
-    _reserve_ring(device, _expert_ring_bytes(weights.gate_proj))
+        if _install(weights, field, grouped=True):
+            installed_fields.append(field)
+    if installed_fields:
+        _ensure_started(device)
+        for field in installed_fields:
+            _reserve_ring(device, _expert_ring_bytes(getattr(weights, field)))
     return weights
 
 
 def prepare_attention_weights(weights):
-    """Move QKV and the output projection onto the two-node layout when experimental prefetch is on."""
+    """Move QKV and the output projection onto the receiver-contiguous layout when experimental prefetch is on."""
     if not experimental_matmul_prefetch_enabled():
         return weights
     if _multi_device(weights.wqkv.device()):
         _warn_once("multi-device", _MULTI_DEVICE_MESSAGE)
         return weights
     for field in ("wqkv", "o_proj"):
-        _install(weights, field, grouped=False)
-        _reserve_ring(getattr(weights, field).device(), _dense_ring_bytes(getattr(weights, field)))
+        if _install(weights, field, grouped=False):
+            weight = getattr(weights, field)
+            _reserve_ring(weight.device(), _dense_ring_bytes(weight))
     return weights
 
 
@@ -219,11 +330,12 @@ def prepare_dense_weight(weight):
     cached = _prepared_dense.get(id(weight))
     if cached is not None and cached[0] is weight:
         return cached[1]
-    if not _width_fits(weight):
+    nodes = num_prefetch_nodes(weight.device())
+    if not _width_fits(weight, nodes=nodes):
         _warn_once(
-            f"dense {_shape(weight)}",
+            f"dense {_shape(weight)} nodes={nodes}",
             f"PREFETCH_WITH_EXPERIMENTAL_MATMUL: leaving weight {_shape(weight)} on DRAM. "
-            f"N must be a multiple of {NUM_PREFETCH_NODES * _TILE} and two K-blocks of one node's "
+            f"N must be a multiple of {nodes * _TILE} and two K-blocks of one node's "
             f"slice must fit in {_RING_BUDGET} bytes.",
         )
         return weight
@@ -257,17 +369,22 @@ def _experimental(op, input_a, weight, **kwargs):
         kwargs["memory_config"] = _interleaved(memory_config)
     device = input_a.device()
     _ensure_started(device)
+    nodes = num_prefetch_nodes(device)
     n_tiles = _padded_shape(weight)[-1] // _TILE
-    per_core_n = n_tiles // NUM_PREFETCH_NODES
+    per_core_n = n_tiles // nodes
     pipes = _ensure_pipes(device, _dense_ring_bytes(weight))
-    # Each receiver holds its slice of C for every row of A in one buffer, so a long A is run in row chunks that
-    # fit, and the outputs are joined.
-    c_tile_bytes = _tile_bytes(kwargs.get("dtype") or input_a.dtype)
-    max_chunk_tiles = _C_BUDGET // (per_core_n * c_tile_bytes)
-    if max_chunk_tiles < 1:
-        raise RuntimeError(f"one row of tiles of C ({per_core_n} N-tiles) does not fit in {_C_BUDGET} bytes")
+    # Each receiver holds its slice of C, and its partial sums, for every row of A at once, so a tall A runs in
+    # chunks of rows that fit, and the outputs are joined.
     rows = int(input_a.shape[-2])
-    chunk_rows = max_chunk_tiles * _TILE
+    c_dtype = kwargs.get("dtype") or input_a.dtype
+    chunk_tiles = _dense_chunk_tiles(
+        -(-rows // _TILE),
+        per_core_n,
+        c_dtype,
+        _partial_tile_bytes(kwargs, c_dtype),
+        _l1_budget(device),
+    )
+    chunk_rows = chunk_tiles * _TILE
     if rows <= chunk_rows:
         return op(input_a, weight, prefetcher_pipes=pipes, **kwargs)
     shape = [int(d) for d in input_a.shape]
@@ -277,34 +394,44 @@ def _experimental(op, input_a, weight, **kwargs):
         chunk = ttnn.slice(input_a, [0] * (len(shape) - 2) + [start, 0], shape[:-2] + [end, shape[-1]])
         outs.append(op(chunk, weight, prefetcher_pipes=pipes, **kwargs))
         chunk.deallocate(True)
-    out = ttnn.concat(outs, dim=-2)
+    out = ttnn.concat(outs, dim=-2, memory_config=kwargs.get("memory_config"))
     for o in outs:
         o.deallocate(True)
     return out
 
 
-def _install(container, field: str, *, grouped: bool) -> None:
+def _install(container, field: str, *, grouped: bool) -> bool:
     old = getattr(container, field)
     if old.memory_config().nd_shard_spec is not None:
-        return
-    if not _width_fits(old):
-        raise RuntimeError(
-            f"{field} {_shape(old)} cannot be split across {NUM_PREFETCH_NODES} prefetch nodes: "
-            f"N must be a multiple of {NUM_PREFETCH_NODES * _TILE}"
+        return True
+    nodes = num_prefetch_nodes(old.device())
+    if not _width_fits(old, nodes=nodes):
+        flag = _SPARSE_FLAG if grouped else _EXPERIMENTAL_FLAG
+        _warn_once(
+            f"{field} {_shape(old)} nodes={nodes}",
+            f"{flag}: leaving {field} {_shape(old)} on DRAM. "
+            f"N must be a multiple of {nodes * _TILE} and two K-blocks of one node's "
+            f"slice must fit in {_RING_BUDGET} bytes.",
         )
+        return False
     new = _relayout(old, grouped=grouped)
     object.__setattr__(container, field, new)
     old.deallocate(True)
+    return True
 
 
 def _as_grouped_weight(weight):
     if weight.memory_config().nd_shard_spec is not None:
         return weight
-    if not _width_fits(weight):
-        raise RuntimeError(
-            f"PREFETCH_WITH_SPARSE_MATMUL: weight {_shape(weight)} cannot be split across "
-            f"{NUM_PREFETCH_NODES} nodes"
+    nodes = num_prefetch_nodes(weight.device())
+    if not _width_fits(weight, nodes=nodes):
+        _warn_once(
+            f"sparse {_shape(weight)} nodes={nodes}",
+            f"{_SPARSE_FLAG}: leaving weight {_shape(weight)} on DRAM. "
+            f"N must be a multiple of {nodes * _TILE} and two K-blocks of one node's "
+            f"slice must fit in {_RING_BUDGET} bytes.",
         )
+        return None
     return _relayout(weight, grouped=True)
 
 
@@ -319,11 +446,12 @@ def _relayout(weight, *, grouped: bool):
     )
 
 
-def _weight_memory_config(device, shape, *, grouped: bool):
-    banks = _dram_banks(device)
+def _weight_memory_config(device, shape, *, grouped: bool, nodes: int | None = None):
+    n_nodes = num_prefetch_nodes(device) if nodes is None else nodes
+    banks = _dram_banks(device, nodes=n_nodes)
     k = int(shape[-2])
     n = int(shape[-1])
-    n_per_node = n // NUM_PREFETCH_NODES
+    n_per_node = n // n_nodes
     dram_grid = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(banks - 1, 0))})
     shard_shape = (
         [int(shape[-3]), k, n_per_node] if grouped and len(shape) >= 3 and int(shape[-3]) > 1 else [k, n_per_node]
@@ -337,12 +465,13 @@ def _weight_memory_config(device, shape, *, grouped: bool):
     return ttnn.MemoryConfig(ttnn.BufferType.DRAM, spec)
 
 
-def _sparse_program_config(program_config, weight):
-    """The caller's 1D config, placed on the two prefetch nodes with a K block the pipe can hold."""
-    cols, rows = _receiver_grid(weight.device())
+def _sparse_program_config(program_config, weight, per_core_m=None):
+    """The caller's 1D config, placed on the prefetch nodes with a K block the pipe can hold."""
+    nodes = num_prefetch_nodes(weight.device())
+    cols, rows = _receiver_grid(weight.device(), nodes=nodes)
     n_tiles = _padded_shape(weight)[-1] // _TILE
     k_tiles = _padded_shape(weight)[-2] // _TILE
-    per_core_n = n_tiles // NUM_PREFETCH_NODES
+    per_core_n = n_tiles // nodes
     in0_block_w = _in0_block_w(
         1 if program_config is None else getattr(program_config, "in0_block_w", 1),
         k_tiles,
@@ -352,7 +481,8 @@ def _sparse_program_config(program_config, weight):
     out_subblock_w = min(1 if program_config is None else getattr(program_config, "out_subblock_w", 1), 8, per_core_n)
     while per_core_n % out_subblock_w != 0:
         out_subblock_w -= 1
-    per_core_m = 1 if program_config is None else program_config.per_core_M
+    if per_core_m is None:
+        per_core_m = 1 if program_config is None else program_config.per_core_M
     # Over pipes each worker computes one output block, so the block is the whole per-core output.
     return ttnn.MatmulMultiCoreReuseMultiCast1DProgramConfig(
         compute_with_storage_grid_size=ttnn.CoreCoord(cols, rows),
@@ -387,15 +517,71 @@ def _in0_block_w(requested: int, k_tiles: int, per_core_n: int, dtype) -> int:
 
 
 def _expert_ring_bytes(weight) -> int:
+    nodes = num_prefetch_nodes(weight.device())
     n_tiles = _padded_shape(weight)[-1] // _TILE
     k_tiles = _padded_shape(weight)[-2] // _TILE
-    per_core_n = n_tiles // NUM_PREFETCH_NODES
+    per_core_n = n_tiles // nodes
     block = _in0_block_w(_MAX_IN0_BLOCK_W, k_tiles, per_core_n, weight.dtype)
     return _block_bytes(block, per_core_n, weight.dtype) * 2
 
 
-def _dense_ring_bytes(weight) -> int:
-    per_core_n = (_padded_shape(weight)[-1] // _TILE) // NUM_PREFETCH_NODES
+def _l1_budget(device) -> int:
+    """Bytes of one core's L1 that a matmul's output buffers may take: a share of what the pipes' ring leaves."""
+    session = _sessions.get(id(device))
+    ring = 0 if session is None else session.ring_bytes or session.required_ring
+    l1_bank_size = ttnn._ttnn.reports.get_device_info(device).l1_bank_size
+    return int(max(l1_bank_size - ring, 0) * _L1_SHARE)
+
+
+def _partial_tile_bytes(kwargs, c_dtype=None) -> int:
+    """Bytes of one partial-sum tile, as the planner's ``get_interm_data_format`` picks the format.
+
+    fp32 accumulation keeps Float32 partials. Packer L1 accumulation keeps Float16_b (the planner enables it only
+    with enough K chunks, which is not known here, so it is assumed whenever the config allows it, and no config
+    is read as allowing it). Otherwise the partials take the output format, and Float16_b stands in for it when
+    the output is block-float.
+    """
+    config = kwargs.get("compute_kernel_config")
+    if config is not None and getattr(config, "fp32_dest_acc_en", False):
+        return _FP32_TILE_BYTES
+    if config is None or getattr(config, "packer_l1_acc", True):
+        return _BF16_TILE_BYTES
+    if c_dtype is None or c_dtype in (ttnn.bfloat8_b, ttnn.bfloat4_b):
+        return _BF16_TILE_BYTES
+    return _tile_bytes(c_dtype)
+
+
+def _output_slice_bytes(tiles: int, c_tile_bytes: int, partial_tile_bytes: int) -> tuple[int, int]:
+    """Bytes of the C slice and of its partial sums for ``tiles`` output tiles per receiver."""
+    entries = -(-tiles // _COMPUTE_THREADS) * _COMPUTE_THREADS
+    return entries * c_tile_bytes, entries * partial_tile_bytes
+
+
+def _chunk_tiles(rows_tiles: int, per_core_n: int, c_tile_bytes: int, partial_tile_bytes: int, l1_budget: int) -> int:
+    """The most rows of tiles of A one op may take, so each receiver's C slice and partial sums fit.
+
+    Each receiver computes every row of A for its ``per_core_n`` columns of N, so its C slice has
+    ``rows * per_core_n`` tiles. Both buffers must fit the dataflow-buffer extent, and together they must fit the
+    L1 budget. At least one row is always returned; whether a single row fits is for the op to say.
+    """
+    for rows in range(rows_tiles, 0, -1):
+        c_bytes, partial_bytes = _output_slice_bytes(rows * per_core_n, c_tile_bytes, partial_tile_bytes)
+        if max(c_bytes, partial_bytes) <= _MAX_DFB_BYTES and c_bytes + partial_bytes <= l1_budget:
+            return rows
+    return 1
+
+
+def _dense_chunk_tiles(rows_tiles: int, per_core_n: int, c_dtype, partial_tile_bytes: int, l1_budget: int) -> int:
+    return _chunk_tiles(rows_tiles, per_core_n, _tile_bytes(c_dtype), partial_tile_bytes, l1_budget)
+
+
+def _sparse_chunk_tiles(rows_tiles: int, per_core_n: int, c_dtype, partial_tile_bytes: int, l1_budget: int) -> int:
+    return _chunk_tiles(rows_tiles, per_core_n, _tile_bytes(c_dtype), partial_tile_bytes, l1_budget)
+
+
+def _dense_ring_bytes(weight, nodes: int | None = None) -> int:
+    n_nodes = num_prefetch_nodes(weight.device()) if nodes is None else nodes
+    per_core_n = (_padded_shape(weight)[-1] // _TILE) // n_nodes
     return _block_bytes(1, per_core_n, weight.dtype) * 2
 
 
@@ -437,19 +623,17 @@ def _ensure_pipes(device, ring_bytes: int):
                 f"prefetcher pipes were created with a {session.ring_bytes} byte ring; this matmul needs {ring_bytes}"
             )
         return session.pipes
-    receivers, (cols, rows) = _receivers(device)
-    banks = _dram_banks(device)
-    if banks == 1:
-        bank_to_receivers = [(0, _core_ranges(receivers))]
-    else:
-        bank_to_receivers = [(bank, _core_ranges([receivers[bank]])) for bank in range(banks)]
+    nodes = num_prefetch_nodes(device)
+    receivers, (cols, rows) = _receivers(device, nodes=nodes)
+    banks = _dram_banks(device, nodes=nodes)
+    bank_to_receivers = [(bank, _core_ranges(cores)) for bank, cores in _bank_to_receivers(receivers, banks)]
     receiver_domain = _core_ranges(receivers)
     session.space = ttnn.experimental.create_prefetcher_pipe_space(
         device,
         sender_cores=ttnn.CoreRangeSet(set()),
         receiver_domain=receiver_domain,
         ring_size=ring_bytes,
-        max_receivers_per_pipe=max(receivers.num_cores() for _, receivers in bank_to_receivers),
+        max_receivers_per_pipe=max(cores.num_cores() for _, cores in bank_to_receivers),
         num_dram_senders=2 * banks,
     )
     session.pipes = ttnn.experimental.create_prefetcher_pipes_for_tensor_prefetcher(
@@ -459,44 +643,75 @@ def _ensure_pipes(device, ring_bytes: int):
     session.receivers = receivers
     session.grid = (cols, rows)
     logger.info(
-        f"gpt-oss prefetch: {NUM_PREFETCH_NODES} compute nodes on grid {cols}x{rows}, "
+        f"gpt-oss prefetch: {nodes} compute nodes on grid {cols}x{rows}, "
         f"{banks} DRAM bank(s), ring {ring_bytes} bytes"
     )
     return session.pipes
 
 
-def _receivers(device) -> tuple[list[tuple[int, int]], tuple[int, int]]:
-    cols, rows = _receiver_grid(device)
+def _bank_to_receivers(receivers: list[tuple[int, int]], banks: int) -> list[tuple[int, list[tuple[int, int]]]]:
+    """Pair each DRAM bank with its strided receivers matching ROUND_ROBIN_1D slab placement."""
+    if banks < 1 or len(receivers) % banks != 0:
+        raise ValueError(
+            f"prefetch topology requires uniform receivers per bank: {len(receivers)} receivers vs {banks} banks"
+        )
+    per_bank = len(receivers) // banks
+    return [(bank, [receivers[bank + slab * banks] for slab in range(per_bank)]) for bank in range(banks)]
+
+
+def _receivers(device, nodes: int | None = None) -> tuple[list[tuple[int, int]], tuple[int, int]]:
+    cols, rows = _receiver_grid(device, nodes=nodes)
     cores = [(x, y) for y in range(rows) for x in range(cols)]
     return cores, (cols, rows)
 
 
-def _receiver_grid(device) -> tuple[int, int]:
+def _receiver_grid(device, nodes: int | None = None) -> tuple[int, int]:
+    n = num_prefetch_nodes(device) if nodes is None else nodes
     grid = get_compute_grid_size(device)
-    if grid.x >= NUM_PREFETCH_NODES:
-        return NUM_PREFETCH_NODES, 1
-    if grid.y >= NUM_PREFETCH_NODES:
-        return 1, NUM_PREFETCH_NODES
-    raise RuntimeError(f"prefetch uses {NUM_PREFETCH_NODES} compute nodes; this device grid is {grid.x}x{grid.y}")
+    max_x, max_y = int(grid.x), int(grid.y)
+    for cols in range(min(n, max_x), 0, -1):
+        if n % cols == 0:
+            rows = n // cols
+            if rows <= max_y:
+                return cols, rows
+    raise RuntimeError(f"prefetch uses {n} compute nodes; no rectangle fits device grid {max_x}x{max_y}")
 
 
-def _dram_banks(device) -> int:
+def _dram_banks(device, nodes: int | None = None) -> int:
+    n = num_prefetch_nodes(device) if nodes is None else nodes
     dram = device.dram_grid_size()
-    banks = max(int(dram.x), 1)
-    # Two nodes share one bank when the device has a single DRAM channel, and take one bank each
-    # when it has more. Extra banks stay unused so the shard map matches the two receivers.
-    return min(banks, NUM_PREFETCH_NODES)
+    available = max(int(dram.x), 1)
+    raw = os.environ.get(_DRAM_BANKS_ENV, "").strip()
+    if raw:
+        banks = int(raw)
+        if not (1 <= banks <= available):
+            raise ValueError(f"{_DRAM_BANKS_ENV}={banks} out of range for device with {available} DRAM bank(s)")
+        if n % banks != 0:
+            raise ValueError(
+                f"{_DRAM_BANKS_ENV}={banks} must divide {n} prefetch compute nodes "
+                "for uniform receiver-contiguous pipes"
+            )
+        return banks
+    # TensorPrefetcherManager requires every DRAM bank in the topology to serve the exact same
+    # number of receivers (total_receivers % num_banks == 0). Pick the largest divisor of `n`
+    # that fits the device's DRAM bank count (e.g. 2 on 2-bank 2-node, 3 on 3/8/12-bank 3-node,
+    # 1 on 2-bank 3-node, and 8 on 8-bank 32 GiB ttsim with 8/16/32 nodes).
+    for banks in range(min(available, n), 0, -1):
+        if n % banks == 0:
+            return banks
+    return 1
 
 
 def _core_ranges(cores: list[tuple[int, int]]):
     return ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(x, y), ttnn.CoreCoord(x, y)) for x, y in cores])
 
 
-def _width_fits(weight) -> bool:
+def _width_fits(weight, nodes: int | None = None) -> bool:
+    n_nodes = num_prefetch_nodes(weight.device()) if nodes is None else nodes
     n = _padded_shape(weight)[-1]
-    if n % (NUM_PREFETCH_NODES * _TILE) != 0:
+    if n % (n_nodes * _TILE) != 0:
         return False
-    per_core_n = (n // _TILE) // NUM_PREFETCH_NODES
+    per_core_n = (n // _TILE) // n_nodes
     return _block_bytes(1, per_core_n, weight.dtype) * 2 <= _RING_BUDGET
 
 
@@ -513,10 +728,25 @@ def _block_bytes(k_tiles: int, n_tiles: int, dtype) -> int:
 
 
 def _tile_bytes(dtype) -> int:
+    """Packed 32x32 tile size in bytes, matching tt::tile_size(DataFormat) in data_format.hpp."""
     if dtype == ttnn.bfloat8_b:
         return 1088
     if dtype == ttnn.bfloat4_b:
         return 576
+    if dtype == getattr(ttnn, "float32", None):
+        return 4096
+    if dtype in (getattr(ttnn, "mxfp4", None), getattr(ttnn, "mxint4", None)):
+        return 544
+    if dtype == getattr(ttnn, "mxint2", None):
+        return 288
+    if dtype in (
+        getattr(ttnn, "mxfp8_e4m3", None),
+        getattr(ttnn, "mxfp8_e5m2", None),
+        getattr(ttnn, "mxint8", None),
+        getattr(ttnn, "mxfp6_e3m2", None),
+        getattr(ttnn, "mxfp6_e2m3", None),
+    ):
+        return 1056
     return 2048
 
 

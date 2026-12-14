@@ -150,6 +150,27 @@ void label_grad_like_parameter_shards(const ttnn::Tensor& parameter, ttnn::Tenso
     }
 }
 
+void relabel_output_shard_dim(const ttnn::Tensor& input, int input_dim, ttnn::Tensor& output, int output_dim) {
+    if (input.device() == nullptr || input.device()->shape().mesh_size() == 1U) {
+        return;
+    }
+    const auto input_placements = placements_per_axis(input);
+    const int input_rank = static_cast<int>(input.logical_shape().rank());
+    std::optional<Placements> placements;
+    for (size_t axis = 0; axis < input_placements.size(); ++axis) {
+        if (shard_dim(input_placements[axis], input_rank) == input_rank + input_dim) {
+            if (!placements) {
+                placements = placements_per_axis(output);
+            }
+            (*placements)[axis] = tt::tt_metal::distributed::MeshMapperConfig::Shard{
+                static_cast<int>(output.logical_shape().rank()) + output_dim};
+        }
+    }
+    if (placements) {
+        set_placements_per_axis(output, *placements);
+    }
+}
+
 void check_reduce_dtype(std::optional<ttnn::DataType> reduce_dtype) {
     if (reduce_dtype.has_value() && *reduce_dtype != ttnn::DataType::BFLOAT16 &&
         *reduce_dtype != ttnn::DataType::FLOAT32) {

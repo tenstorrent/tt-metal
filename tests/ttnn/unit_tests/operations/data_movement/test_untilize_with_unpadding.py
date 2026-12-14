@@ -1764,3 +1764,53 @@ def test_untilize_with_unpadding_rank_5_empty_crop_of_folded_dim(device):
 
     assert list(output.shape) == [2, 1, 1, 0, 64]
     assert output.layout == ttnn.ROW_MAJOR_LAYOUT
+
+
+# HEIGHT_SHARDED writers map each core's slabs linearly across all input batch slices and do not
+# remap or skip cropped leading dimensions, so changing any leading dim before [-2:] must raise
+# rather than silently corrupting adjacent slices or writing past the output buffer.
+@pytest.mark.parametrize(
+    "shape, shard_shape, num_cores, output_end",
+    [
+        ((2, 3, 32, 32), (96, 32), 2, [1, 1, 31, 31]),  # inner leading-dim crop
+        ((2, 3, 32, 32), (96, 32), 2, [0, 2, 31, 31]),  # outer leading-dim crop
+        ((2, 3, 20, 32), (96, 32), 2, [1, 1, 19, 31]),  # unaligned H with inner leading-dim crop
+        ((2, 2, 2, 32, 32), (128, 32), 2, [1, 1, 0, 31, 31]),  # rank-5 inner leading-dim crop
+    ],
+)
+@pytest.mark.parametrize("output_sharded", [False, True], ids=["interleaved", "height_sharded"])
+def test_untilize_with_unpadding_height_sharded_leading_dim_crop_raises(
+    device, expect_error, shape, shard_shape, num_cores, output_end, output_sharded
+):
+    grid = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(0, num_cores - 1))})
+    in_mem = ttnn.create_sharded_memory_config(
+        shape=shard_shape,
+        core_grid=grid,
+        strategy=ttnn.ShardStrategy.HEIGHT,
+        orientation=ttnn.ShardOrientation.ROW_MAJOR,
+        use_height_and_width_as_shard_shape=True,
+    )
+    tilized = ttnn.from_torch(
+        torch.rand(shape, dtype=torch.bfloat16),
+        dtype=ttnn.bfloat16,
+        layout=ttnn.TILE_LAYOUT,
+        device=device,
+        memory_config=in_mem,
+    )
+
+    kwargs = {}
+    if output_sharded:
+        out_h = 1
+        for dim_end in output_end[:-1]:
+            out_h *= dim_end + 1
+        out_h //= num_cores
+        kwargs["memory_config"] = ttnn.create_sharded_memory_config(
+            shape=(out_h, output_end[-1] + 1),
+            core_grid=grid,
+            strategy=ttnn.ShardStrategy.HEIGHT,
+            orientation=ttnn.ShardOrientation.ROW_MAJOR,
+            use_height_and_width_as_shard_shape=True,
+        )
+
+    with expect_error(RuntimeError, "must equal output shape"):
+        ttnn.untilize_with_unpadding(tilized, ttnn.Shape(output_end), **kwargs)

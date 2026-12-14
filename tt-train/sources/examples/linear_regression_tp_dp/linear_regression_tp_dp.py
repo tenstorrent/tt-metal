@@ -89,13 +89,13 @@ class RowParallelLinear(ttml.modules.ModuleBase):
 
         # Create sharded weight tensor - shard along last dim (in_features)
         mapper = ttml.core.distributed.shard_tensor_to_mesh_mapper(device, 3, shard_dim)
-        self.weight = ttml.autograd.Tensor.from_numpy(weight_data, ttnn.Layout.TILE, None, mapper)
+        self.weight = ttml.autograd.Tensor.from_numpy(weight_data, ttnn.Layout.TILE, ttnn.DataType.BFLOAT16, mapper)
 
         self.bias = None
         if has_bias:
             # Bias is replicated across TP devices, uniform init like C++ (using same rng for reproducibility)
             bias_data = rng.uniform(-init_k, init_k, (1, 1, 1, out_features)).astype(np.float32)
-            self.bias = ttml.autograd.Tensor.from_numpy(bias_data, ttnn.Layout.TILE)
+            self.bias = ttml.autograd.Tensor.from_numpy(bias_data, ttnn.Layout.TILE, ttnn.DataType.BFLOAT16)
 
         self.create_name("row_parallel_linear")
         self.register_tensor(self.weight, "weight")
@@ -168,14 +168,18 @@ class ColumnParallelLinear(ttml.modules.ModuleBase):
 
         # Create sharded weight tensor - shard along out_features (dim 2)
         weight_mapper = ttml.core.distributed.shard_tensor_to_mesh_mapper(device, 2, shard_dim)
-        self.weight = ttml.autograd.Tensor.from_numpy(weight_data, ttnn.Layout.TILE, None, weight_mapper)
+        self.weight = ttml.autograd.Tensor.from_numpy(
+            weight_data, ttnn.Layout.TILE, ttnn.DataType.BFLOAT16, weight_mapper
+        )
 
         self.bias = None
         if has_bias:
             # Bias shape: [1, 1, 1, out_features] - shard along last dim, uniform init like C++ (using same rng)
             bias_data = rng.uniform(-init_k, init_k, (1, 1, 1, out_features)).astype(np.float32)
             bias_mapper = ttml.core.distributed.shard_tensor_to_mesh_mapper(device, 3, shard_dim)
-            self.bias = ttml.autograd.Tensor.from_numpy(bias_data, ttnn.Layout.TILE, None, bias_mapper)
+            self.bias = ttml.autograd.Tensor.from_numpy(
+                bias_data, ttnn.Layout.TILE, ttnn.DataType.BFLOAT16, bias_mapper
+            )
 
         self.create_name("column_parallel_linear")
         self.register_tensor(self.weight, "weight")

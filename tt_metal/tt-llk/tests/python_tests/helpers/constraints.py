@@ -177,7 +177,7 @@ REUSE_DEST_MATH_OPS = [
 
 def get_perf_math_operations():
     """Return the elementwise math operations covered by Quasar perf tests."""
-    return [MathOperation.Elwadd, MathOperation.Elwmul]
+    return [MathOperation.Elwadd, MathOperation.Elwsub, MathOperation.Elwmul]
 
 
 def get_valid_dest_indices(
