@@ -26,3 +26,26 @@ Frames: tt-project/t1893/drive1893.py (driver), tt-project/t1893/box/r1893.sh an
 tt-project/t1898/prep1898.py + tt-project/t1886/rows1886.py (scoring).
 
 Next step: find male3.wav / female0.wav, write drive1900.py, box/r1900.sh and plans, stage, lint, send.
+
+## State 08:45 PST 12-14 (after compaction 4)
+Settled since 08:35:
+- Tree on the box: `tree-721c4cfd08d2` over `build-a29b7b89691c` (3 commits before served 33060df8d39f; they touch only
+  the Flash pipeline, 7 scheduler lines of Flash's low-res endpoint and tests: served code for ErosMax one pass and LightX2V).
+- Voices: vr9's original files are gone (serving's runs/33347/vr/in holds only prompt.txt). Rebuilt from task 1898's 16 kHz
+  copies `/home/smarton/fasth3/data/t1898/rows/snd/ref-{male3,female0}.npy` as 16 kHz mono wav (the originals were 32 kHz
+  stereo): caveat in the rows and in context_gaps. Other speaker for scoring: the other vr9 voice.
+- Scenes: (a) no person = serving's ex1 first.jpg/last.jpg + its fixture prompt (by `ltx_cases.prompt_for`, python -I);
+  (b) man = box `$T/t1756/in-man/{first,last}.jpg,prompt.txt`; woman = box `$T/t1756/in-woman/...` (all three exist).
+- Pipelines (as tt-project/t1886/orig/drive1749.py and drive1856.py, which made the earlier voice rows):
+  ErosMax `pm.MiniMaxH3Pipeline.create_pipeline(weights_dir("transformer_ref","text_encoder","vae","audio_vae"),
+  task="ref2va", vae_output_type="yuv420", warmup=False)` with the v1t load keys; LightX2V `pt.MiniMaxH3TurboPipeline`
+  same parts, `lora_path=$T/models/lightx2v-h3-turbo/minimax_h3_ref2v_turbo_4step_v1.0_768p_bf16.safetensors`,
+  `lora_strength=1.0, dit_fsdp=False`, keys `MINIMAX_H3_LOWRES_STEPS=0 H3_SOL_ATTN=0`, 4 forwards.
+- Job shape: one job tag `e1` (570): ErosMax process (4 clips: ex1+male3, ex1 plain, man+male3, man plain; seed 42,
+  8 forwards), then a LightX2V process if time is left (ex1+female0, woman+female0; seed 42); else a job `l1` for it.
+  The driver keeps each mp4 under out/<model>/clips and skips a clip whose mp4 exists.
+- Order o937 (task 1895's) changes nothing here (acked).
+Not done yet: data folder + ledger, voices, kit, drive1900.py, box/r1900.sh, plans, stage script, plan note, the send.
+Next: write the driver from tt-project/t1893/drive1893.py (run loop lines 150-311, without marks, quiet calls and
+timing rows), r1900.sh from t1893/box/r1893.sh, stage as tt-project/t1896/stage1896.sh, then
+`ttp detach --step none t1900-e1 --idle-ok "waits on the yyz2-d30u08 broker" -- <send.sh> run yyz2-d30u08 1900 e1 570 ...`.
