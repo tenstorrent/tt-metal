@@ -169,18 +169,30 @@ inline void _llk_math_reduce_row_max_addrmod_(const TensorShape& tensor_shape)
  * In order to get 32x1 column output (which means 2 output faces, 16x1 col each), then all faces are transposed, Face 0 + Face 1 are pooled together, and
  * Face 2 & 3 are pooled together.
  *
+ * @tparam EN_32BIT_DEST: 16-bit Dest copies the transposed rows with MOVB2D; 32-bit Dest keeps ZEROSRC + ELWADDDI
+ *         (MOVB2D skips the SrcB-to-fp32 conversion GMPOOL needs, and a 32-bit MOVB2D at Dest bank 1 writes bank 0).
  * @param tensor_shape: Contains all the information of the tile shape: num faces, face row/col dim, etc
  */
+template <bool EN_32BIT_DEST>
 inline void _llk_math_reduce_row_max_mop_config_(const TensorShape& tensor_shape)
 {
-    load_replay_buf<0, 7 + REDUCE_ROW_GROUPS>(
+    // 16-bit Dest: no SrcA read after the pools, so the last GMPOOL frees SrcA and ZEROSRC goes.
+    constexpr std::uint32_t pool_ops = EN_32BIT_DEST ? 5 : 4;
+    load_replay_buf<0, pool_ops + 2 + REDUCE_ROW_GROUPS>(
         []
         {
             TTI_GMPOOL(p_gpool::CLR_SRCA_VLD, p_gpool::DIM_16X16, ADDR_MOD_1, p_gpool::INDEX_DIS, 0 /*dst*/);
             TTI_GMPOOL(p_gpool::CLR_SRCA_VLD, p_gpool::DIM_16X16, ADDR_MOD_2, p_gpool::INDEX_DIS, 0 /*dst*/);
             TTI_GMPOOL(p_gpool::CLR_SRCA_VLD, p_gpool::DIM_16X16, ADDR_MOD_1, p_gpool::INDEX_DIS, 0 /*dst*/);
-            TTI_GMPOOL(p_gpool::CLR_NONE, p_gpool::DIM_16X16, ADDR_MOD_3, p_gpool::INDEX_DIS, 0 /*dst*/);
-            TTI_ZEROSRC(0 /*packed_fmt*/, 0 /*int_fmt*/, 0 /*exp_bias*/, 0 /*zero_val*/, p_zerosrc::READ_BANK, p_zerosrc::CURR_BANK, p_zerosrc::CLR_A);
+            if constexpr (EN_32BIT_DEST)
+            {
+                TTI_GMPOOL(p_gpool::CLR_NONE, p_gpool::DIM_16X16, ADDR_MOD_3, p_gpool::INDEX_DIS, 0 /*dst*/);
+                TTI_ZEROSRC(0 /*packed_fmt*/, 0 /*int_fmt*/, 0 /*exp_bias*/, 0 /*zero_val*/, p_zerosrc::READ_BANK, p_zerosrc::CURR_BANK, p_zerosrc::CLR_A);
+            }
+            else
+            {
+                TTI_GMPOOL(p_gpool::CLR_SRCA_VLD, p_gpool::DIM_16X16, ADDR_MOD_3, p_gpool::INDEX_DIS, 0 /*dst*/);
+            }
 
             // Src B can only transpose rows [16-31], and output them at [32-47]
             TTI_MOVD2B(0 /*dest_32b_lo*/, p_movd2b::SRC_ROW32_OFFSET, ADDR_MOD_0, p_movd2b::MOV_1_ROW, 1 /*transpose*/, 0 /*dst*/);
@@ -193,9 +205,23 @@ inline void _llk_math_reduce_row_max_mop_config_(const TensorShape& tensor_shape
 #pragma GCC unroll 4
             for (std::uint32_t row_group = 1; row_group < REDUCE_ROW_GROUPS; row_group++)
             {
-                TTI_ELWADDDI(p_elwise::CLR_NONE, 0x0 /*ins_mod*/, p_movd2b::SRC_ROW32_OFFSET >> 2, 0x0 /*srca_addr*/, ADDR_MOD_4, 0 /*dst*/);
+                if constexpr (EN_32BIT_DEST)
+                {
+                    TTI_ELWADDDI(p_elwise::CLR_NONE, 0x0 /*ins_mod*/, p_movd2b::SRC_ROW32_OFFSET >> 2, 0x0 /*srca_addr*/, ADDR_MOD_4, 0 /*dst*/);
+                }
+                else
+                {
+                    TTI_MOVB2D(p_mov::DEST_NORM, p_mov_src_to_dest::SRC_ROW32_OFFSET, ADDR_MOD_4, p_mov_src_to_dest::MOV_8_ROWS, p_movb2d::BCAST_OFF, 0 /*dst*/);
+                }
             }
-            TTI_ELWADDDI(p_elwise::CLR_NONE, 0x0 /*ins_mod*/, p_movd2b::SRC_ROW32_OFFSET >> 2, 0x0 /*srca_addr*/, ADDR_MOD_5, 0 /*dst*/);
+            if constexpr (EN_32BIT_DEST)
+            {
+                TTI_ELWADDDI(p_elwise::CLR_NONE, 0x0 /*ins_mod*/, p_movd2b::SRC_ROW32_OFFSET >> 2, 0x0 /*srca_addr*/, ADDR_MOD_5, 0 /*dst*/);
+            }
+            else
+            {
+                TTI_MOVB2D(p_mov::DEST_NORM, p_mov_src_to_dest::SRC_ROW32_OFFSET, ADDR_MOD_5, p_mov_src_to_dest::MOV_8_ROWS, p_movb2d::BCAST_OFF, 0 /*dst*/);
+            }
         });
 
     const std::uint32_t num_faces  = tensor_shape.total_num_faces();
@@ -204,10 +230,10 @@ inline void _llk_math_reduce_row_max_mop_config_(const TensorShape& tensor_shape
     ckernel_template temp(
         1 /*outer loop*/,
         tensor_shape.num_faces_r_dim,
-        TT_OP_REPLAY(5 /*start_idx*/, 2, 0 /*last*/, 0 /*set_mutex*/, 0 /*execute_while_loading*/, 0 /*load_mode*/),
-        TT_OP_REPLAY(7 + REDUCE_ROW_GROUPS - row_groups, row_groups, 0 /*last*/, 0 /*set_mutex*/, 0 /*execute_while_loading*/, 0 /*load_mode*/));
-    temp.set_start_op(TT_OP_REPLAY(4 - num_faces, num_faces + 1, 0 /*last*/, 0 /*set_mutex*/, 0 /*execute_while_loading*/, 0 /*load_mode*/));
-    temp.set_end_op(TT_OP_SETRWC(p_setrwc::CLR_A, 0 /*rwc_cr*/, 0 /*rwc_val*/, p_setrwc::SET_ABD_F));
+        TT_OP_REPLAY(pool_ops /*start_idx*/, 2, 0 /*last*/, 0 /*set_mutex*/, 0 /*execute_while_loading*/, 0 /*load_mode*/),
+        TT_OP_REPLAY(pool_ops + 2 + REDUCE_ROW_GROUPS - row_groups, row_groups, 0 /*last*/, 0 /*set_mutex*/, 0 /*execute_while_loading*/, 0 /*load_mode*/));
+    temp.set_start_op(TT_OP_REPLAY(4 - num_faces, num_faces + pool_ops - 4, 0 /*last*/, 0 /*set_mutex*/, 0 /*execute_while_loading*/, 0 /*load_mode*/));
+    temp.set_end_op(TT_OP_SETRWC(EN_32BIT_DEST ? p_setrwc::CLR_A : p_setrwc::CLR_NONE, 0 /*rwc_cr*/, 0 /*rwc_val*/, p_setrwc::SET_ABD_F));
     temp.program_bank0_sw_cntl(instrn_buffer);
 }
 
@@ -446,7 +472,7 @@ inline void _llk_math_reduce_init_(const DataFormat src_a_format, const DataForm
     if constexpr (REDUCE_DIMENSION == ReduceDim::REDUCE_ROW && POOL_TYPE == PoolType::MAX)
     {
         _llk_math_reduce_row_max_addrmod_(tensor_shape);
-        _llk_math_reduce_row_max_mop_config_(tensor_shape);
+        _llk_math_reduce_row_max_mop_config_<EN_32BIT_DEST>(tensor_shape);
     }
     else if constexpr (REDUCE_DIMENSION == ReduceDim::REDUCE_ROW)
     {
