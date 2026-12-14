@@ -54,6 +54,7 @@
 #include "api/dataflow/dataflow_api.h"
 #include "api/dataflow/noc.h"
 #include "api/dataflow/dataflow_buffer.h"
+#include "ckernel.h"
 #include "experimental/kernel_args.h"
 #include "ttnn/cpp/ttnn/kernel_lib/l1_helpers.hpp"
 #include "vendor/gn_perf_instrumentation.hpp"
@@ -147,7 +148,8 @@ FORCE_INLINE uint32_t lane_elem(uint32_t v) { return (v >> 5) * 1024 + (v & 16) 
 // NCRISC is in-order, so per-lane index math - not the stores - set its cost). E = 1: one element per lane;
 // E = 2 (bf16 lane pairs in one word): v and v1 even.
 template <uint32_t E, typename T>
-FORCE_INLINE void fill_lanes(volatile tt_l1_ptr T* base, uint32_t v, uint32_t v1, T val) {
+FORCE_INLINE volatile tt_l1_ptr T* fill_lanes(volatile tt_l1_ptr T* base, uint32_t v, uint32_t v1, T val) {
+    volatile tt_l1_ptr T* last = nullptr;
     while (v < v1) {
         const uint32_t run_end = ((v | 15) + 1) < v1 ? ((v | 15) + 1) : v1;
         volatile tt_l1_ptr T* p = base + lane_elem(v) / E;
@@ -163,8 +165,10 @@ FORCE_INLINE void fill_lanes(volatile tt_l1_ptr T* base, uint32_t v, uint32_t v1
                 p[i] = val;
             }
         }
+        last = p + n - 1;
         v = run_end;
     }
+    return last;
 }
 
 // n (<= 16) words src -> dst, each xor x. Whole 8-word runs (a bf16 half row; half of a Float32 one) load every
@@ -184,6 +188,25 @@ FORCE_INLINE void copy_run(volatile tt_l1_ptr uint32_t* d, volatile tt_l1_ptr ui
     for (uint32_t i = 0; i < n; ++i) {
         d[i] = s[i] ^ x;
     }
+}
+
+// A RISC store can retire before its write reaches L1, and neither cb_push_back (a stream register) nor a later NoC
+// request waits for it. A blocking load of the last store's exact address does: L1 stores complete in order, and
+// Wormhole matches a pending store to a load by start address only.
+template <typename T>
+FORCE_INLINE void drain_store(volatile tt_l1_ptr T* last) {
+    (void)ckernel::load_blocking(last);
+}
+
+// drain_store for a byte store (load_blocking is 16/32-bit): re-store the halfword holding byte b (value v) and block
+// on it. The other byte is read at the halfword's start address, so a pending store there is waited for; b must be
+// the highest byte stored, so b + 1 (b even) has no pending store.
+FORCE_INLINE void drain_byte_store(volatile tt_l1_ptr uint8_t* b, uint8_t v) {
+    const uint32_t a = reinterpret_cast<uint32_t>(b);
+    volatile tt_l1_ptr uint16_t* h = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(a & ~1u);
+    const uint32_t cur = *h;
+    *h = static_cast<uint16_t>((a & 1) ? (cur & 0x00FFu) | (static_cast<uint32_t>(v) << 8) : (cur & 0xFF00u) | v);
+    drain_store(h);
 }
 
 }  // namespace
@@ -407,6 +430,7 @@ void kernel_main() {
         volatile tt_l1_ptr uint16_t* map = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(map_base);
         // Row r = v & 31 of tile v >> 5 has its one at column `lane`: per run, one strided store loop (16 elements
         // per face row).
+        volatile tt_l1_ptr uint16_t* last = nullptr;
         for_each_run(l0, off0, vc, [&](uint32_t v, uint32_t ve, uint32_t lane, uint32_t) {
             const uint32_t r = v & 31;
             volatile tt_l1_ptr uint16_t* p =
@@ -414,7 +438,11 @@ void kernel_main() {
             for (uint32_t i = 0, n = ve - v; i < n; ++i) {
                 p[i * 16] = BF16_ONE;
             }
+            last = p + (ve - v - 1) * 16;
         });
+        if (last != nullptr) {
+            drain_store(last);
+        }
         cb_push_back(cb_group_map, W);
     };
 
@@ -450,22 +478,31 @@ void kernel_main() {
             MaybeDeviceZoneScope("r_shift_rows");
             cb_reserve_back(cb_pilot_rows, W);
             const uint32_t pbase = get_write_ptr(cb_pilot_rows);
+            volatile tt_l1_ptr uint32_t* last32 = nullptr;
+            volatile tt_l1_ptr uint16_t* last16 = nullptr;
             for_each_run(l0, off0, vc, [&](uint32_t v, uint32_t ve, uint32_t lane, uint32_t) {
                 const uint32_t nk16 = kv[lane] ^ 0x8000u;  // -k
                 if constexpr (F32_IN) {
                     // -k on rows 0..3 of faces 0 / 1: compute's SFPU reads it as one 4-row vector per face and parity.
                     volatile tt_l1_ptr uint32_t* p = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(pbase);
                     for (uint32_t r = 0; r < 4; ++r) {
-                        fill_lanes<1>(p + r * 16, v, ve, kv[lane] ^ 0x80000000u);
+                        last32 = fill_lanes<1>(p + r * 16, v, ve, kv[lane] ^ 0x80000000u);
                     }
                 } else if constexpr (CG % 2 == 0) {
                     // Even groups: lanes (v, v + 1), v even, share a group and one word of a face row.
-                    fill_lanes<2>(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(pbase), v, ve, nk16 | (nk16 << 16));
+                    last32 = fill_lanes<2>(
+                        reinterpret_cast<volatile tt_l1_ptr uint32_t*>(pbase), v, ve, nk16 | (nk16 << 16));
                 } else {
-                    fill_lanes<1>(
+                    last16 = fill_lanes<1>(
                         reinterpret_cast<volatile tt_l1_ptr uint16_t*>(pbase), v, ve, static_cast<uint16_t>(nk16));
                 }
             });
+            if (last32 != nullptr) {
+                drain_store(last32);
+            }
+            if (last16 != nullptr) {
+                drain_store(last16);
+            }
             cb_push_back(cb_pilot_rows, W);  // compute's pass-1 moments walk starts here
         }
         if (is_root) {
@@ -486,6 +523,7 @@ void kernel_main() {
             for (uint32_t g = 0; g < 32; ++g) {
                 gv[row0_lane(g)] = g < lanes ? (F32_IN ? kv[g] : kv[g] << 16) : 0;
             }
+            drain_store(gv + row0_lane(31));
             cb_push_back(cb_group_shift, 1);
         }
     };
@@ -570,6 +608,8 @@ void kernel_main() {
                 }
             }
             const uint32_t am = get_write_ptr(cb_gamma_rows);
+            volatile tt_l1_ptr uint32_t* last32 = nullptr;
+            volatile tt_l1_ptr uint16_t* last16 = nullptr;
             if constexpr (AFF_ELEM == 4 || CG % 2 == 0) {
                 // Runs of one group inside one half row (<= 16 lanes; bf16: 8 words - the run starts, the skew and
                 // CG are even, so a word never straddles a group; Float32: one word per lane): gamma -> row g(c) of
@@ -599,6 +639,9 @@ void kernel_main() {
                     if constexpr (HAS_BETA) {
                         copy_run(bm + base, bs + w, nw, NEG);  // -beta
                     }
+                    if (nw != 0) {
+                        last32 = (HAS_BETA ? bm + base : gd) + nw - 1;
+                    }
                 });
             } else {
                 volatile tt_l1_ptr uint16_t* gs = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(staging);
@@ -620,7 +663,15 @@ void kernel_main() {
                             bm[col] = bs[si] ^ 0x8000;  // -beta
                         }
                     }
+                    const uint32_t col = ((ve - 1) >> 5) * 1024 + row0_lane((ve - 1) & 31);
+                    last16 = HAS_BETA ? bm + col : gm + col + (lane >> 4) * 512 + (lane & 15) * 16;
                 });
+            }
+            if (last32 != nullptr) {
+                drain_store(last32);
+            }
+            if (last16 != nullptr) {
+                drain_store(last16);
             }
             cb_push_back(cb_gamma_rows, AMAP_TILES);
         }
@@ -787,6 +838,12 @@ void kernel_main() {
                         sv[ch] = 0;
                     }
                 }
+                // Channel P - 1 is the last store of the two loops; the NoC write below reads the stick.
+                if constexpr (F32_IN) {
+                    drain_store(sv32 + P - 1);
+                } else {
+                    drain_store(sv + P - 1);
+                }
             }
             cb_reserve_back(cb_rm_stage_in, n_staged * W);
             const uint32_t stage_base = get_write_ptr(cb_rm_stage_in);
@@ -895,6 +952,10 @@ void kernel_main() {
     // row (16 lanes) per tile. The writes complete before the chunk's push.
     [[maybe_unused]] auto k_fill_last_row = [&](uint32_t base, uint32_t lr, uint32_t vc, uint32_t w_blk) {
         MaybeDeviceZoneScope("r_k_fill");
+        [[maybe_unused]] volatile tt_l1_ptr uint8_t* last8 = nullptr;
+        [[maybe_unused]] uint8_t last8_val = 0;
+        [[maybe_unused]] volatile tt_l1_ptr uint32_t* last32 = nullptr;
+        [[maybe_unused]] volatile tt_l1_ptr uint16_t* last16 = nullptr;
         for_each_run(0, 0, vc, [&](uint32_t v, uint32_t ve, uint32_t lane, uint32_t) {
             if constexpr (IN_BFP8) {
                 // Mantissa bytes at the common exponent k_exp (exact: kv was truncated to it by extract_kv).
@@ -903,22 +964,41 @@ void kernel_main() {
                 for (uint32_t i = v; i < ve; ++i) {
                     kr[i] = kb;
                 }
+                last8 = kr + ve - 1;
+                last8_val = kb;
             } else if constexpr (IN_ELEM == 4) {
                 volatile tt_l1_ptr uint32_t* kr = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(staging);
                 for (uint32_t i = v; i < ve; ++i) {
                     kr[i] = F32_IN ? kv[lane] : kv[lane] << 16;
                 }
+                last32 = kr + ve - 1;
             } else {
                 for (uint32_t i = v; i < ve; ++i) {
                     sv[i] = static_cast<uint16_t>(kv[lane]);
                 }
+                last16 = sv + ve - 1;
             }
         });
+        // The NoC writes below read the k row. for_each_run walks v upward, so the last store is the highest byte.
+        if constexpr (IN_BFP8) {
+            if (last8 != nullptr) {
+                drain_byte_store(last8, last8_val);
+            }
+        } else if constexpr (IN_ELEM == 4) {
+            if (last32 != nullptr) {
+                drain_store(last32);
+            }
+        } else {
+            if (last16 != nullptr) {
+                drain_store(last16);
+            }
+        }
         if constexpr (IS_RM) {
             for (uint32_t s = HR; s < 32; ++s) {
                 noc_async_write(staging, get_noc_addr(base + (lr * 32 + s) * SLICE_BYTES), SLICE_BYTES);
             }
         } else {
+            [[maybe_unused]] volatile tt_l1_ptr uint8_t* last_ex = nullptr;
             noc_async_write_one_packet_set_state(get_noc_addr(base), FACE_ROW_BYTES);
             for (uint32_t wt = 0; wt < w_blk; ++wt) {
                 const uint32_t tile = base + (lr * W + wt) * IN_TILE_BYTES;
@@ -932,7 +1012,15 @@ void kernel_main() {
                         const uint32_t f0 = (r >> 4) * 2;
                         ex[f0 * 16 + (r & 15)] = static_cast<uint8_t>(k_exp);
                         ex[(f0 + 1) * 16 + (r & 15)] = static_cast<uint8_t>(k_exp);
+                        last_ex = ex + (f0 + 1) * 16 + (r & 15);
                     }
+                }
+            }
+            if constexpr (IN_BFP8) {
+                // The chunk's push makes the exponents visible to the unpacker; the last one (tile w_blk - 1, row 31:
+                // header byte 63) is the highest byte stored in that tile.
+                if (last_ex != nullptr) {
+                    drain_byte_store(last_ex, static_cast<uint8_t>(k_exp));
                 }
             }
         }
