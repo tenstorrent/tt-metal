@@ -47,6 +47,20 @@ if [ -z "$JOB" ]; then
   [ -n "${NODE_JOB:-}" ] && echo "[on-node] using job $JOB" >&2
 fi
 
+# Nodes still on slurmd 23.11 reject the login node's 25.05 srun ("Header lengths are longer than data received"): reach
+# them with the 23.11 client (XRUN_SRUN23, default /data/$USER/tmp/slurm23/srun23: the admins' 23.11 slurm-client
+# unpacked with its own slurm.conf). XRUN_SRUN overrides the choice.
+SRUN="${XRUN_SRUN:-}"
+if [ -z "$SRUN" ]; then
+  SRUN=srun
+  _node="$(squeue -h -j "$JOB" -o %N 2>/dev/null)"
+  _srun23="${XRUN_SRUN23:-/data/$USER/tmp/slurm23/srun23}"
+  if [ -n "$_node" ] && [ -x "$_srun23" ] \
+     && scontrol show node "$_node" -o 2>/dev/null | grep -qE '(^| )Version=23\.'; then
+    SRUN="$_srun23"
+  fi
+fi
+
 LOCK=""
 case "${XRUN_REPO_LOCK:-shared}" in
   none) ;;
@@ -70,7 +84,7 @@ STEP="ulimit -S -u hard 2>/dev/null; ${LOCK}cd $(printf %q "${XRUN_CWD:-$XRUN_RE
 # detection, and the caller's timeout only returns late (124). SIGKILL of srun, or scancel, still stop it.
 if [ -n "${TT_DEVICE_REGIONS:-}" ] && grep -qE '"reset"[[:space:]]*:[[:space:]]*"none"' "$TT_DEVICE_REGIONS" 2>/dev/null; then
   trap '' TERM
-  setsid -w srun --jobid="$JOB" --overlap -N1 bash -c "$STEP"
+  setsid -w "$SRUN" --jobid="$JOB" --overlap -N1 bash -c "$STEP"
   exit $?
 fi
-exec srun --jobid="$JOB" --overlap -N1 bash -c "$STEP"
+exec "$SRUN" --jobid="$JOB" --overlap -N1 bash -c "$STEP"
