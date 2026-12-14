@@ -409,9 +409,8 @@ ttnn::Tensor composite_all_gather(
         use_l1_small_for_semaphores);
 
     // Do the gather itself. With runtime_rows, a tiled gather on dim -2 takes
-    // concat's row-shift program, which serves every row count, instead of
-    // untilize, a row-major concat and retilize for rows that are not whole
-    // tiles.
+    // concat's row-shift program instead of untilize, a row-major concat and
+    // retilize for rows that are not whole tiles.
     ttnn::Tensor all_gather_output_tensor = ttnn::concat(
         broadcasted_tensors,
         gather_dim,
