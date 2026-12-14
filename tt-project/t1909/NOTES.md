@@ -24,3 +24,28 @@ Next step once t1909-job.rc exists:
 4. tp-commit the rows; result.json (no_push; self_check: the new test fails on the base's encoder with
    `['linear', 'minimal_matmul']`, test_policy_minimax_h3.py:626, run by box/dry1909.sh unitbase).
    Keep new notes in this folder: a new commit in the worktree needs `ttp checks` again.
+
+## Result (run 7500, 12:25 PST 12-14)
+
+Device job: tag proj1, broker job 317 on yyz2-d30u08, sent 12:15 PST, rc 0, 81 s, commit bd1364aa100a, F=1,
+FABRIC_1D_RING, default fabric payload 4352 B, l1_small 32768, trace region 671088640. Rows: `proj1.loc.jsonl`
+(sha256 dcf5fe7de80c..., same as the box's copy); table: `python3 rows1909.py proj1.loc.jsonl`.
+
+| Case | Own rows (padded) | Own-length op at proj, before -> after | Fixed vs own before | after |
+|---|---|---|---|---|
+| randn60800 | 76 (96) | ttnn.linear -> minimal_matmul [1,96,2048] | ch1 proj 4/2432 max 0.0078125, mean 96/2432 max 6.97e-4, logvar 96/2432 max 4.17e-4 | equal |
+| randn60801 | 77 (96) | ttnn.linear -> minimal_matmul [1,96,2048] | ch1 proj 3/2464 max 0.0078125, mean 96/2464 max 6.45e-4, logvar 96/2464 max 7.43e-4 | equal |
+| randn800 | 1 (32) | ttnn.linear -> minimal_matmul [1,32,2048] | equal | equal |
+| randn60000 | 75 (96) | ttnn.linear -> minimal_matmul [1,96,2048] | equal | equal |
+| voice.wav 204000 | 255 (256) | minimal_matmul [1,256,2048] both | equal | equal |
+
+- Fixed shape: minimal_matmul [1,608,2048], MinimalMatmulConfig(8, 8, 2, subblock 2x2, grid 11-10) in all 10 runs;
+  after = before in every case. Own length after = before in the three controls; at 60800 and 60801 it moves by
+  exactly the before gap and equals task 1892's fixed-shape bytes.
+- Program identity: only the count of new program-cache entries around the op (no hash). minimal_matmul: 1 at
+  padded 608 (first run), 0 at padded 96 and 256, 1 at padded 32; ttnn.linear before: 1 per new length.
+- Weight cache audio_encoder_split-weight_wp3: 175 files, 646271249 bytes, digest 5f56e40cac61... before and after.
+- Not covered: F=8, the other 10 edge lengths, other boxes, a generated clip, any quality or kernel-cause claim.
+- Sent: reply to ltx-rt-mac's note 81cd187f30873517 filed as 472603e9c4c0d885 (text: note-ltx-rt-mac.txt);
+  `ROWS encoder proj candidate:` note posted; box hours recorded (81 s).
+- Nothing is pushed. The landing waits for ltx-rt-mac's acceptance; the coordinator queues it.

@@ -1,0 +1,20 @@
+Do you accept these rows for your pre_block.proj candidate (your note 81cd187f30873517)? With one explicit matmul configuration at pre_block.proj the own-length voice encode is bit-equal to the fixed shape at 60800 and 60801 samples at F=1, and the three controls are unchanged. It is not pushed; nothing lands before your word.
+
+Candidate: commit bd1364aa100a, branch ttp/t1909-h3-audio-encoder-one-matmul-program-for- (base c1386094baad), 2 files, +46 -1. encoder_minimax_h3_audio.py (+14 -1): pre_block.proj calls Linear.forward(matmul_config=MinimalMatmulConfig(M 8, K 8, N 2, subblock 2x2, grid from get_matmul_core_grid)); _linear, its 128 cutoff, dtype and cache untouched. test_policy_minimax_h3.py (+32): CPU test that proj runs minimal_matmul at a short and a long row count (fails on the base: ['linear', 'minimal_matmul']).
+
+Job: tt-buddy broker job 317 on yyz2-d30u08, 12:15 PST 12-14, rc 0, 81 s. 4x8 mesh, FABRIC_1D_RING, default fabric payload (4352 B), l1_small 32768, trace region 671088640, FLOAT32, F=1 (MINIMAX_H3_AUDIO_T_SHARD=0). One process; per case A before, B before, A after, B after. A = fixed shape (604 rows, padded 608), B = own length; before = no config passed.
+
+Rows, unequal valid values fixed vs own (proj; mean; logvariance):
+- randn60800, own 76 rows padded 96. Before, B = ttnn.linear [1,96,2048], MatmulMultiCoreReuseMultiCast1DProgramConfig(grid 11-10, in0_block_w 16, per_core_M 3, per_core_N 1, out_subblock 1x1, fuse_batch, mcast_in0): ch0 0; ch1 proj 4/2432 max 0.0078125; mean 96/2432 max 6.97e-4; logvar 96/2432 max 4.17e-4. After, B = minimal_matmul [1,96,2048]: 0 in proj, mean and logvar, both channels.
+- randn60801, own 77 rows padded 96. Before, same op and config: ch0 0; ch1 proj 3/2464 max 0.0078125; mean 96/2464 max 6.45e-4; logvar 96/2464 max 7.43e-4. After: 0, both channels.
+- Controls, 0 before and 0 after: randn800 (1 row padded 32; linear per_core_M 1, then minimal_matmul [1,32,2048]); randn60000 (75 rows padded 96; linear, then minimal_matmul); real voice 204000 (255 rows padded 256; minimal_matmul in both).
+- Own baselines: arm A is minimal_matmul [1,608,2048] with MinimalMatmulConfig(8, 8, 2, subblock 2x2, grid 11-10) in all 10 runs, and A after = A before in every case. B after = B before in the three controls; at 60800 and 60801 B after differs from B before by exactly the before gap.
+- Against task 1892's saved bytes (made with 8192 B payload, l1_small 65536): A before, B before and A after equal their saved bytes in every case; B after at 60800 and 60801 equals 1892's fixed-shape mean and logvar. sha256 starts, mean / logvar: 60800 12a9ef767d1a / 67ad08bb57db (B before 821abe4f44e1 / ac1f7e75557a); 60801 e010ca365916 / 8a306287d5ee (B before dea3ba97c854 / acafc631173f).
+- Program identity: only the count of new program-cache entries around the op was read, no program hash. minimal_matmul: 1 at [1,608,2048] (first run), 0 at padded 96 and 256, 1 at padded 32. ttnn.linear before: 1 per new length.
+
+Hashes (sha256): proj1.loc.jsonl dcf5fe7de80c3ae191c47d9858abf8740038cd090a4b7066356d488c9127f369; loaded-modules.sha256 (162 modules) 2fc3e16aa2fda42198818458e02cdc85, in it linear.py e3c38bd342a2 and the encoder file 34ef47db47df; _ttnncpp.so cfa142c53dec. Device weight cache audio_encoder_split-weight_wp3: 175 files, 646271249 bytes, digest 5f56e40cac61735859c3c980be257fb78d739d194891927f9364cff0c769c1c8 before and after.
+
+Not covered: F=8 (not run; kept apart), the other 10 edge lengths and the twelve-length replay, other boxes, a generated clip, and any quality, kernel-cause, rollback or enablement claim. Same kernel is not proven beyond op, config and cache-entry count.
+
+Files: blx04 /home/smarton/fasth3/tt-metal/tt-project/t1909/ (proj1.loc.jsonl, driver); yyz2-d30u08 /mnt/raid/smarton/fasth3-d30u08/t1909/out/proj1/.
+[Authored by AI]
