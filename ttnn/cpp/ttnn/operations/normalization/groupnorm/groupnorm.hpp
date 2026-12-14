@@ -36,7 +36,7 @@ namespace ttnn {
 //   output_tensor          preallocated output matching the spec the op would allocate (not the input)
 //
 // The parameter positions are the native op's, so positional C++ callers written against it keep their meaning.
-// Deprecated (warn once per process each, removal tracked by TODO(#<removal issue>)):
+// Deprecated (warn once per process each, removal tracked by #69654):
 //   input_mask, negative_mask, core_grid, num_out_blocks, use_welford  ignored
 //   dtype                  must equal the input's dtype, as on the native op (the output always has it)
 //   output_layout          the result's layout, via ttnn::to_layout when it differs from the op's own; nullopt =
