@@ -166,8 +166,10 @@ void run_kernel(RUNTIME_PARAMETERS params)
 
 #include "llk_sfpu/ckernel_sfpu_exp.h"
 #include "llk_sfpu/ckernel_sfpu_srcs.h"
+#include "llk_sfpu_common.h"
 #include "llk_sfpu_srcs_api.h"
 #include "params.h"
+#include "sfpu_srcs_test_helpers.h"
 
 using namespace ckernel;
 using namespace ckernel::sfpu;
@@ -179,9 +181,6 @@ constexpr SfpuImpl EXP_IMPL = SFPU_IMPL_LOADMACRO ? SfpuImpl::LoadMacro : SfpuIm
 // resolve_sfpu_impl would quietly build Sfpi here; fail instead so a LoadMacro variant never reports Sfpi results.
 static_assert(!SFPU_IMPL_LOADMACRO, "SFPLOADMACRO is disabled; only the Sfpi variant can be built");
 #endif
-
-template <sfpi::DataLayout LAYOUT>
-using ExpOp = ExpSrcs<LAYOUT, APPROX_MODE, EXP_IMPL>;
 
 void run_kernel(RUNTIME_PARAMETERS params)
 {
@@ -200,8 +199,9 @@ void run_kernel(RUNTIME_PARAMETERS params)
 
     {
         START_PERF_MEASURE("INIT")
+        _llk_sfpu_hw_configure_<is_fp32_dest_acc_en>();
         // The SrcS layout is known only at runtime, so init and the tile loop each dispatch once.
-        dispatch_sfpu_srcs_op<ExpOp>(
+        dispatch_sfpu_srcs_op<op::Exp<APPROX_MODE>, EXP_IMPL>(
             unpack_S_dst,
             pack_S_src,
             [&](auto op)
@@ -219,7 +219,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
         if constexpr (PERF_RUN_TYPE == PerfRunType::L1_TO_L1 || PERF_RUN_TYPE == PerfRunType::SFPU_ISOLATE)
         {
             // UNP_S -> SFPU exp -> PACK1; the op type decides Sfpi or LoadMacro and who clears the SrcS valids.
-            dispatch_sfpu_srcs_op<ExpOp>(
+            dispatch_sfpu_srcs_op<op::Exp<APPROX_MODE>, EXP_IMPL>(
                 unpack_S_dst,
                 pack_S_src,
                 [&](auto op)

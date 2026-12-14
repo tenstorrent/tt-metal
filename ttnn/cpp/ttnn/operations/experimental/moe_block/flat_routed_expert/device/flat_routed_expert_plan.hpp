@@ -79,7 +79,8 @@ struct FlatRoutedExpertPlan {
     uint32_t weight_block_tiles = 1;     // a gate/up weight block: kKBlk x gate_up_weight_tiles_per_row
     uint32_t column_groups_per_weight_slot = 1;  // gate/up column groups a weight slot holds
     uint32_t gate_up_cores_per_weight_slot = 1;  // gate/up cores reading a weight slot (as many as its column groups)
-    uint32_t gate_up_weight_ring_blocks = 1;     // the gate/up weight ring: 2 expert slices (K-blocks)
+    uint32_t gate_up_ring_experts = 2;           // expert slices the gate/up weight ring holds (2, or 1 where 2 do not fit)
+    uint32_t gate_up_weight_ring_blocks = 1;     // the gate/up weight ring: gate_up_ring_experts slices (K-blocks)
     // half-width gate / up tiles (16-column units): a unit's weight tile holds [gate | up] of 16 columns (the
     // activation runs face-wise, glu_faces.hpp)
     bool half_width_gate_up = false;
@@ -190,8 +191,8 @@ uint32_t flat_schedule_max_experts(uint32_t experts_per_chip);
 uint32_t flat_schedule_page_bytes(uint32_t experts_per_chip);
 // - one schedule scratch buffer (CB 7 holds four, two a data-movement RISC: expert_schedule.hpp schedule_scratch): the
 //   counts row (4 B a global expert) then the ids (4 B a local expert), each rounded up to 64 B, in the first power of
-//   two from 512 B that holds both.
-uint32_t flat_schedule_scratch_bytes(uint32_t global_experts, uint32_t experts_per_chip);
+//   two from 512 B that holds both. `dram_alignment` is the device's DRAM read alignment.
+uint32_t flat_schedule_scratch_bytes(uint32_t global_experts, uint32_t experts_per_chip, uint32_t dram_alignment);
 
 // Builds the plan for the mesh device's chips (all of them laid out as its first local chip, as the program is).
 FlatRoutedExpertPlan make_flat_routed_expert_plan(

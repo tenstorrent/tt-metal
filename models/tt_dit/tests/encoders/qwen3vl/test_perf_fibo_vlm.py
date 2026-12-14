@@ -17,7 +17,6 @@ import transformers
 from loguru import logger
 
 import ttnn
-from models.common.tt_ccl import default_topology
 from models.tt_dit.encoders.qwen3vl.model_qwen3vl_v2 import Qwen3VlEncoder
 from models.tt_dit.encoders.transformer import MAX_CHUNK_SIZE, Cache
 from models.tt_dit.parallel.config import EncoderParallelConfig, ParallelFactor
@@ -49,7 +48,7 @@ def _encoder(hf_config: transformers.PretrainedConfig, mesh_device: ttnn.MeshDev
     parallel_config = EncoderParallelConfig(
         tensor_parallel=ParallelFactor(factor=mesh_device.shape[tp_axis], mesh_axis=tp_axis)
     )
-    ccl_manager = CCLManager(mesh_device, num_links=1, topology=default_topology(mesh_device) or ttnn.Topology.Linear)
+    ccl_manager = CCLManager(mesh_device, num_links=1, topology=ttnn.Topology.Linear)
     encoder = Qwen3VlEncoder(
         Qwen3VlEncoder.config_from_hf(hf_config),
         device=mesh_device,

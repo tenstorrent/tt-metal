@@ -79,7 +79,7 @@ def ds_ff1_3_ttnn(
     # Compute program config for prefill if needed
     program_config = None
     if mode == "prefill":
-        program_config = MLP._get_prefill_pc(seq_len=seq_len, is_w2=False, **cfg["linear_pc_gen"])
+        program_config = MLP._get_prefill_pc(seq_len=seq_len, is_w2=False, device=x.device(), **cfg["linear_pc_gen"])
 
     return MLP._fwd_ff1_3(x, cfg["w1"], cfg["w3"], program_config=program_config)
 

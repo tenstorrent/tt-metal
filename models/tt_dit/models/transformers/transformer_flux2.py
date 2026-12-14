@@ -16,6 +16,7 @@ from ...layers.embeddings import CombinedTimestepGuidanceTextProjEmbeddings
 from ...layers.linear import ColParallelLinear, RowParallelLinear, prepare_chunked_linear_output
 from ...layers.module import Module, ModuleList
 from ...layers.normalization import DistributedLayerNorm
+from ...parallel.manager import CCLOp
 from ...utils.substate import rename_substate
 from ...utils.tensor import prepare_weight_for_concatenated_input
 
@@ -189,7 +190,7 @@ class Flux2SingleTransformerBlock(Module):
             core_grid=Attention.get_core_grid(x_c.shape[-2], self._mesh_device.compute_with_storage_grid_size()),
         )
 
-        if self._ccl_manager.topology == ttnn.Topology.Ring:
+        if self._ccl_manager.get_topology(self._tp_axis, CCLOp.REDUCE_SCATTER) == ttnn.Topology.Ring:
             return self.proj_out.forward_fused_addcmul([x_c_attn, x_c_mlp], spatial_prompt_concat, gate_msa, scalar=1.0)
         return ttnn.addcmul(spatial_prompt_concat, self.proj_out([x_c_attn, x_c_mlp]), gate_msa)
 

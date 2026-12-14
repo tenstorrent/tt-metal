@@ -13,8 +13,8 @@ from helpers.param_config import parametrize
 from helpers.perf.core import ALL_PERF_RUN_TYPES
 from test_eltwise_binary import (
     BFP4_PERF_MATH_OPS,
+    _get_valid_formats,
     _run_eltwise_binary_test,
-    get_base_perf_formats,
     get_bfp4_formats,
     get_eltwise_binary_math_ops,
     get_eltwise_binary_perf_acc_to_dest,
@@ -31,7 +31,7 @@ PERF_LOOP_FACTOR = 32
     dest_acc=[DestAccumulation.No, DestAccumulation.Yes],
     dest_sync=[DestSync.Half],
     unpack_to_dest=[False],
-    formats=get_base_perf_formats,
+    formats=_get_valid_formats,
     mathop=lambda formats: get_eltwise_binary_math_ops(formats, is_perf=True),
     math_fidelity=lambda formats, mathop: get_valid_math_fidelities(formats, mathop),
     transpose_srca=get_eltwise_binary_transpose,

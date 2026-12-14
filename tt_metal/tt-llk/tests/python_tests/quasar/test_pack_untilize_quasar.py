@@ -190,12 +190,22 @@ PERF_PACK_UNTILIZE_COMBINATIONS = generate_pack_untilize_combinations(
     is_perf=True,
 )
 # Float32 unpacks straight to a 32-bit Dest, then packs untilized to Float32 or Float16_b.
-PACK_UNTILIZE_FLOAT32_COMBINATIONS = generate_pack_untilize_combinations(
-    [
-        InputOutputFormat(DataFormat.Float32, DataFormat.Float32),
-        InputOutputFormat(DataFormat.Float32, DataFormat.Float16_b),
-    ]
+_PACK_UNTILIZE_FLOAT32_FORMATS = [
+    InputOutputFormat(DataFormat.Float32, DataFormat.Float32),
+    InputOutputFormat(DataFormat.Float32, DataFormat.Float16_b),
+]
+PERF_PACK_UNTILIZE_FLOAT32_COMBINATIONS = generate_pack_untilize_combinations(
+    _PACK_UNTILIZE_FLOAT32_FORMATS, is_perf=True
 )
+PACK_UNTILIZE_FLOAT32_COMBINATIONS = generate_pack_untilize_combinations(
+    _PACK_UNTILIZE_FLOAT32_FORMATS
+)
+# The perf sweep must stay inside the functional one, so every timed Float32 row is also checked.
+PACK_UNTILIZE_FLOAT32_COMBINATIONS += [
+    combination
+    for combination in PERF_PACK_UNTILIZE_FLOAT32_COMBINATIONS
+    if combination not in PACK_UNTILIZE_FLOAT32_COMBINATIONS
+]
 
 
 @pytest.mark.quasar

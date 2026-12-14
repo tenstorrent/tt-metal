@@ -4,20 +4,19 @@
 
 #include "convert_to_hwc_program_factory.hpp"
 
-#include "ttnn/operations/experimental/quasar/cnn/cnn_cb_descriptor.hpp"
-
 #include "tt-metalium/data_formats/data_format.hpp"
 #include <tt-metalium/mesh/allocator.hpp>
 #include <tt-metalium/data_formats/tile_constants.hpp>
-#include <tt-metalium/discovery/hal.hpp>
+#include <tt-metalium/experimental/mesh_device_properties.hpp>
 #include <tt-metalium/utils/math.hpp>
 #include <tt-metalium/mesh/mesh_device.hpp>
-#include <tt-metalium/workload/legacy/tensor_accessor_args.hpp>
+#include <tt-metalium/workload/run_args/program_run_args.hpp>
+#include <tt-metalium/workload/specification/program_spec.hpp>
 #include <tt-logger/tt-logger.hpp>
 #include <tt_stl/assert.hpp>
 
 #include "ttnn/tensor/types.hpp"
-#include "ttnn/operations/data_movement/sharded/sharded_common.hpp"
+#include "ttnn/operations/core/data_movement_kernel/datamovement_kernel_config.hpp"
 
 #include "gather.hpp"
 
@@ -31,6 +30,21 @@ using namespace tt::constants;
 using tt::tt_metal::CoreCoord;
 
 namespace {
+
+// Nested so they cannot collide with the convert_to_chw factory's names in the unity build.
+namespace hwc {
+const tt::tt_metal::KernelSpecName WRITER_0{"writer_0"};
+const tt::tt_metal::KernelSpecName WRITER_1{"writer_1"};
+const tt::tt_metal::KernelSpecName COMPUTE{"compute"};
+const tt::tt_metal::DFBSpecName IN{"in"};
+const tt::tt_metal::DFBSpecName IN_BATCH{"in_batch"};
+const tt::tt_metal::DFBSpecName IN_TILED{"in_tiled"};
+const tt::tt_metal::DFBSpecName IN_TRANSPOSE_0{"in_transpose_0"};
+const tt::tt_metal::DFBSpecName IN_TRANSPOSE_1{"in_transpose_1"};
+const tt::tt_metal::DFBSpecName OUT{"out"};
+const tt::tt_metal::TensorParamName INPUT{"input"};
+const tt::tt_metal::TensorParamName OUTPUT{"output"};
+}  // namespace hwc
 
 // Per-core tiling and addressing parameters used by the writers and compute kernels
 struct BlockTilingParams {
@@ -70,43 +84,6 @@ inline BlockTilingParams compute_block_tiling_params(
         tiles_per_block_writer1,
         output_addr_stride,
         block_size_bytes};
-}
-
-inline std::vector<uint32_t> make_writer_compile_args(
-    bool is_reader,
-    uint32_t cb_in_transpose_index,
-    const ConvertToHwcConfig& config,
-    const BlockTilingParams& tiling,
-    uint32_t tiles_per_block_for_writer,
-    uint32_t initial_write_stick_offset,
-    uint32_t num_blocks) {
-    return {
-        CBIndex::CB_IN,
-        CBIndex::CB_IN_BATCH,
-        cb_in_transpose_index,
-        CBIndex::CB_OUT,
-        config.output_shard_width,
-        tiles_per_block_for_writer,
-        initial_write_stick_offset,
-        config.output_element_size_bytes,
-        static_cast<uint32_t>(config.is_input_in_dram),
-        static_cast<uint32_t>(is_reader),
-        is_reader ? config.gather_l1_output_shard_height : 0u,
-        num_blocks,
-        tiling.output_addr_stride,
-        tiling.block_size_bytes};
-}
-
-inline std::vector<uint32_t> make_compute_compile_args(
-    uint32_t total_tiles_per_block, uint32_t total_sticks_per_block, uint32_t num_blocks) {
-    return {
-        CBIndex::CB_IN_BATCH,
-        CBIndex::CB_IN_TILED,
-        CBIndex::CB_IN_TRANSPOSE_0,
-        CBIndex::CB_IN_TRANSPOSE_1,
-        total_tiles_per_block,
-        total_sticks_per_block,
-        num_blocks};
 }
 
 // Select an appropriate block size that evenly divides gather_l1_output_shard_width
@@ -251,7 +228,8 @@ ConvertToHwcConfig ConvertToHwcConfig::create_from_tensors(const Tensor& input, 
     config.gather_l1_output_shard_width = config.output_shard_height;
 
     // Alignment requirements
-    config.alignment_elements = compute_alignment_requirement_in_elements(output.dtype());
+    config.alignment_elements = compute_alignment_requirement_in_elements(
+        output.dtype(), tt::tt_metal::experimental::get_device_properties(*output.device()).node_local_mem_alignment());
 
     log_debug(
         tt::LogType::LogOp,
@@ -295,67 +273,65 @@ void ConvertToHwcConfig::validate() const {
     }
 }
 
-// Setup all circular buffers for the convert_to_hwc operation
-void setup_circular_buffers(
-    tt::tt_metal::ProgramDescriptor& desc,
-    const tt::tt_metal::CoreRangeSet& core_grid,
-    const ConvertToHwcConfig& config,
-    const Tensor& input,
-    const Tensor& output,
-    uint32_t block_size_width) {
+// Setup all dataflow buffers for the convert_to_hwc operation
+void setup_dataflow_buffers(
+    tt::tt_metal::ProgramSpec& spec, const ConvertToHwcConfig& config, uint32_t block_size_width) {
+    using tt::tt_metal::DataflowBufferSpec;
     const tt::DataFormat intermediary_format = tt::DataFormat::Float16_b;
     const uint32_t intermediary_tile_size = tt::tile_size(intermediary_format);
 
-    // CB_IN: the L1 input's shard, which the writers gather from. A DRAM input is read from its
-    // banks directly, so it takes no CB; one would hold a whole bank's shard on every core.
+    // in: the L1 input's shard, which the writers gather from. A DRAM input is read from its
+    // banks directly, so it takes no buffer; one would hold a whole bank's shard on every core.
     if (!config.is_input_in_dram) {
-        const uint32_t cb_in_page_size = config.l1_input_shard_width * config.element_size_bytes;
-        const uint32_t cb_in_total_size = config.l1_input_shard_height * cb_in_page_size;
-        desc.cbs.push_back(make_cnn_circular_buffer(
-            core_grid, CBIndex::CB_IN, cb_in_total_size, cb_in_page_size, config.input_format, input.buffer()));
+        spec.dataflow_buffers.push_back(DataflowBufferSpec{
+            .unique_id = hwc::IN,
+            .entry_size = config.l1_input_shard_width * config.element_size_bytes,
+            .num_entries = config.l1_input_shard_height,
+            .data_format_metadata = config.input_format,
+            .borrowed_from = hwc::INPUT,
+        });
     }
 
-    // CB_IN_BATCH: [C x block_size_width] staging for gathered sticks
-    const uint32_t cb_in_batch_page_size = block_size_width * config.element_size_bytes;
-    const uint32_t cb_in_batch_total_size = config.gather_l1_output_shard_height * cb_in_batch_page_size;
-    desc.cbs.push_back(make_cnn_circular_buffer(
-        core_grid, CBIndex::CB_IN_BATCH, cb_in_batch_total_size, cb_in_batch_page_size, config.input_format, nullptr));
+    // in_batch: [C x block_size_width] staging for gathered sticks
+    spec.dataflow_buffers.push_back(DataflowBufferSpec{
+        .unique_id = hwc::IN_BATCH,
+        .entry_size = block_size_width * config.element_size_bytes,
+        .num_entries = config.gather_l1_output_shard_height,
+        .data_format_metadata = config.input_format,
+    });
 
-    // CB_IN_TILED: intermediate tiles
-    const uint32_t cb_in_tiled_page_size = intermediary_tile_size;
-    const uint32_t cb_in_tiled_total_size = tt::div_up(block_size_width, TILE_WIDTH) * intermediary_tile_size;
-    desc.cbs.push_back(make_cnn_circular_buffer(
-        core_grid, CBIndex::CB_IN_TILED, cb_in_tiled_total_size, cb_in_tiled_page_size, intermediary_format, nullptr));
+    // in_tiled: intermediate tiles
+    const uint32_t tiles_per_block = tt::div_up(block_size_width, TILE_WIDTH);
+    spec.dataflow_buffers.push_back(DataflowBufferSpec{
+        .unique_id = hwc::IN_TILED,
+        .entry_size = intermediary_tile_size,
+        .num_entries = tiles_per_block,
+        .data_format_metadata = intermediary_format,
+    });
 
-    // CB_IN_TRANSPOSE_[0/1]: pack_untilize writes these, so they are in the output format
+    // in_transpose_[0/1]: pack_untilize writes these, so they are in the output format
     const uint32_t output_tile_size = tt::tile_size(config.output_format);
-    const uint32_t cb_in_transpose_page_size = output_tile_size;
-    const uint32_t cb_in_transpose_total_size = tt::div_up(block_size_width, TILE_WIDTH) * output_tile_size;
-    desc.cbs.push_back(make_cnn_circular_buffer(
-        core_grid,
-        CBIndex::CB_IN_TRANSPOSE_0,
-        cb_in_transpose_total_size,
-        cb_in_transpose_page_size,
-        config.output_format,
-        nullptr));
-    desc.cbs.push_back(make_cnn_circular_buffer(
-        core_grid,
-        CBIndex::CB_IN_TRANSPOSE_1,
-        cb_in_transpose_total_size,
-        cb_in_transpose_page_size,
-        config.output_format,
-        nullptr));
+    for (const auto& name : {hwc::IN_TRANSPOSE_0, hwc::IN_TRANSPOSE_1}) {
+        spec.dataflow_buffers.push_back(DataflowBufferSpec{
+            .unique_id = name,
+            .entry_size = output_tile_size,
+            .num_entries = tiles_per_block,
+            .data_format_metadata = config.output_format,
+        });
+    }
 
-    // CB_OUT: output shard per core
-    const uint32_t cb_out_page_size = config.output_shard_width * config.output_element_size_bytes;
-    const uint32_t cb_out_total_size = cb_out_page_size * config.output_shard_height;  // same size as input
-    desc.cbs.push_back(make_cnn_circular_buffer(
-        core_grid, CBIndex::CB_OUT, cb_out_total_size, cb_out_page_size, config.output_format, output.buffer()));
+    // out: output shard per core
+    spec.dataflow_buffers.push_back(DataflowBufferSpec{
+        .unique_id = hwc::OUT,
+        .entry_size = config.output_shard_width * config.output_element_size_bytes,
+        .num_entries = config.output_shard_height,
+        .data_format_metadata = config.output_format,
+        .borrowed_from = hwc::OUTPUT,
+    });
 }
 
-uint32_t compute_alignment_requirement_in_elements(tt::tt_metal::DataType output_dtype) {
+uint32_t compute_alignment_requirement_in_elements(tt::tt_metal::DataType output_dtype, uint32_t l1_alignment_bytes) {
     const uint32_t element_size_bytes = tt::datum_size(tt::tt_metal::datatype_to_dataformat_converter(output_dtype));
-    const uint32_t l1_alignment_bytes = tt::tt_metal::hal::get_l1_alignment();
     return l1_alignment_bytes / element_size_bytes;
 }
 
@@ -363,36 +339,11 @@ uint32_t compute_alignment_requirement_in_elements(tt::tt_metal::DataType output
 
 namespace ttnn::experimental::prim::qsr {
 
-namespace {
-
-// Set per-core runtime arguments for writer kernels.
-// Arg 0 is the input buffer so a cache hit patches the DRAM base and the sharded CBs.
-void emplace_writer_runtime_args(
-    tt::tt_metal::KernelDescriptor& writer_kernel_0,
-    tt::tt_metal::KernelDescriptor& writer_kernel_1,
-    const std::vector<tt::tt_metal::CoreCoord>& output_cores,
-    const std::vector<std::vector<uint32_t>>& per_core_serialized_transfers,
-    tt::tt_metal::Buffer* input_buffer) {
-    writer_kernel_0.runtime_args.reserve(output_cores.size());
-    writer_kernel_1.runtime_args.reserve(output_cores.size());
-    for (uint32_t core_idx = 0; core_idx < output_cores.size(); core_idx++) {
-        const auto& transfer_args = per_core_serialized_transfers.at(core_idx);
-        tt::tt_metal::KernelDescriptor::RTArgList runtime_args;
-        runtime_args.reserve(1 + transfer_args.size());
-        runtime_args.push_back(input_buffer);
-        runtime_args.append(transfer_args);
-        writer_kernel_0.emplace_runtime_args(output_cores[core_idx], runtime_args);
-        writer_kernel_1.emplace_runtime_args(output_cores[core_idx], runtime_args);
-    }
-}
-
-}  // namespace
-
-tt::tt_metal::ProgramDescriptor ConvertToHWCProgramFactory::create_descriptor(
+ttnn::device_operation::ProgramArtifacts ConvertToHWCProgramFactory::create_program_artifacts(
     const ConvertToHwcParams& /*operation_attributes*/,
     const ConvertToHwcInputs& tensor_args,
     Tensor& tensor_return_value) {
-    tt::tt_metal::ProgramDescriptor desc;
+    using namespace tt::tt_metal;
 
     const auto& a = tensor_args.input;
     auto& output = tensor_return_value;
@@ -411,11 +362,15 @@ tt::tt_metal::ProgramDescriptor ConvertToHWCProgramFactory::create_descriptor(
 
     // Use smaller block size to reduce L1 consumption
     // Find a block size that evenly divides gather_l1_output_shard_width
-    // This reduces the CB_IN_BATCH buffer size significantly
+    // This reduces the in_batch buffer size significantly
     const auto block_width = select_block_size(config.gather_l1_output_shard_width);
 
-    // Setup circular buffers on the output cores (where the kernels execute)
-    setup_circular_buffers(desc, config.output_core_grid, config, a, output, block_width);
+    ProgramSpec spec{.name = "convert_to_hwc"};
+    spec.tensor_parameters.push_back(TensorParameter{.unique_id = hwc::INPUT, .spec = a.tensor_spec()});
+    spec.tensor_parameters.push_back(TensorParameter{.unique_id = hwc::OUTPUT, .spec = output.tensor_spec()});
+
+    // Setup dataflow buffers on the output cores (where the kernels execute)
+    setup_dataflow_buffers(spec, config, block_width);
     auto grouping = group_and_coalesce_transfers(config, in_cores, effective_hw_for_gather, block_width);
     const uint32_t num_blocks = grouping.num_blocks;
 
@@ -448,79 +403,148 @@ tt::tt_metal::ProgramDescriptor ConvertToHWCProgramFactory::create_descriptor(
     // Compute per-core tiling/state based on the chosen block width
     const BlockTilingParams tiling = compute_block_tiling_params(config, block_width, num_blocks);
 
-    // Split tiles within each block between the two writers
-    const uint32_t tiles_per_block_writer0 = tiling.tiles_per_block_writer0;
-    const uint32_t tiles_per_block_writer1 = tiling.tiles_per_block_writer1;
-
     // Ensure tiles divide evenly across blocks
     TT_FATAL(
         tiling.total_tiles_per_core % num_blocks == 0,
         "total_tiles_per_core={} must be divisible by num_blocks={}",
         tiling.total_tiles_per_core,
         num_blocks);
-    auto writer_compile_time_args0 = make_writer_compile_args(
-        /*is_reader=*/true,
-        CBIndex::CB_IN_TRANSPOSE_0,
-        config,
-        tiling,
-        tiles_per_block_writer0,
-        /*initial_write_stick_offset=*/0,
-        num_blocks);
 
-    auto writer_compile_time_args1 = make_writer_compile_args(
-        /*is_reader=*/false,
-        CBIndex::CB_IN_TRANSPOSE_1,
-        config,
-        tiling,
-        tiles_per_block_writer1,
-        /*initial_write_stick_offset=*/tt::constants::TILE_WIDTH,
-        num_blocks);
+    // One array length for every core: shorter transfer lists are zero-padded, and the kernel walks
+    // only as far as its block and group counts take it.
+    uint32_t num_transfer_words = 0;
+    for (const auto& transfer_args : per_core_serialized_transfers) {
+        num_transfer_words = std::max(num_transfer_words, static_cast<uint32_t>(transfer_args.size()));
+    }
 
-    // Input TensorAccessorArgs at CTA 14 of both writers (after the 14 args from make_writer_compile_args); the
-    // reader uses them for its BankView DRAM reads. Real args for L1 inputs too, so the layout never changes.
-    tt::tt_metal::TensorAccessorArgs(*a.buffer()).append_to(writer_compile_time_args0);
-    tt::tt_metal::TensorAccessorArgs(*a.buffer()).append_to(writer_compile_time_args1);
-
-    auto compute_compile_time_args =
-        make_compute_compile_args(tiling.total_tiles_per_block, config.gather_l1_output_shard_height, num_blocks);
-
-    tt::tt_metal::KernelDescriptor writer_kernel_0;
-    writer_kernel_0.kernel_source =
-        "ttnn/cpp/ttnn/operations/experimental/quasar/cnn/convert_to_hwc/device/kernels/writer_convert_to_hwc.cpp";
-    writer_kernel_0.source_type = tt::tt_metal::KernelDescriptor::SourceType::FILE_PATH;
-    writer_kernel_0.core_ranges = config.output_core_grid;
-    writer_kernel_0.compile_time_args = std::move(writer_compile_time_args0);
-    writer_kernel_0.config = tt::tt_metal::ReaderConfigDescriptor{};
-
-    tt::tt_metal::KernelDescriptor writer_kernel_1;
-    writer_kernel_1.kernel_source =
-        "ttnn/cpp/ttnn/operations/experimental/quasar/cnn/convert_to_hwc/device/kernels/writer_convert_to_hwc.cpp";
-    writer_kernel_1.source_type = tt::tt_metal::KernelDescriptor::SourceType::FILE_PATH;
-    writer_kernel_1.core_ranges = config.output_core_grid;
-    writer_kernel_1.compile_time_args = std::move(writer_compile_time_args1);
-    writer_kernel_1.config = tt::tt_metal::WriterConfigDescriptor{};
-
-    tt::tt_metal::KernelDescriptor compute_kernel;
-    compute_kernel.kernel_source =
-        "ttnn/cpp/ttnn/operations/experimental/quasar/cnn/convert_to_hwc/device/kernels/convert_to_hwc.cpp";
-    compute_kernel.source_type = tt::tt_metal::KernelDescriptor::SourceType::FILE_PATH;
-    compute_kernel.core_ranges = config.output_core_grid;
-    compute_kernel.compile_time_args = std::move(compute_compile_time_args);
-    compute_kernel.config = tt::tt_metal::ComputeConfigDescriptor{
-        .math_fidelity = tt::tt_metal::MathFidelity::HiFi4,
-        .fp32_dest_acc_en = false,
-        .dst_full_sync_en = false,
-        .math_approx_mode = false,
+    // Split tiles within each block between the two writers. Writer 0 also gathers the input.
+    const auto make_writer = [&](const KernelSpecName& id,
+                                 bool is_reader,
+                                 const DFBSpecName& in_transpose,
+                                 uint32_t tiles_per_block_for_writer,
+                                 uint32_t initial_write_stick_offset) {
+        // The resident shards (in, out) are only address sources: the writers reach them through their
+        // pointers and nothing fills or drains them, so writer 0 is bound as producer and writer 1 as
+        // consumer (a data-movement self-loop is Gen1-only).
+        const DFBEndpointType shard_endpoint = is_reader ? DFBEndpointType::PRODUCER : DFBEndpointType::CONSUMER;
+        KernelSpec writer{
+            .unique_id = id,
+            .source =
+                "ttnn/cpp/ttnn/operations/experimental/quasar/cnn/convert_to_hwc/device/kernels/"
+                "writer_convert_to_hwc.cpp",
+            .dfb_bindings =
+                {DFBBinding{
+                     .dfb_spec_name = in_transpose,
+                     .accessor_name = "in_transpose",
+                     .endpoint_type = DFBEndpointType::CONSUMER},
+                 DFBBinding{.dfb_spec_name = hwc::OUT, .accessor_name = "out", .endpoint_type = shard_endpoint}},
+            .compile_time_args =
+                {{"num_output_channels_padded", config.output_shard_width},
+                 {"num_full_tiles", tiles_per_block_for_writer},
+                 {"initial_l1_write_stick_offset", initial_write_stick_offset},
+                 {"element_size_bytes", config.output_element_size_bytes},
+                 {"input_num_blocks", num_blocks},
+                 {"l1_write_output_addr_stride", tiling.output_addr_stride},
+                 {"block_size_bytes", tiling.block_size_bytes}},
+            // Stick-sized transfers into in_batch: its credits follow the explicit reserve/push.
+            .hw_config = is_reader
+                             ? ttnn::create_reader_datamovement_config(/*disable_dfb_implicit_sync_for_all=*/true)
+                             : ttnn::create_writer_datamovement_config(/*disable_dfb_implicit_sync_for_all=*/true),
+        };
+        if (!config.is_input_in_dram) {
+            writer.dfb_bindings.push_back(
+                DFBBinding{.dfb_spec_name = hwc::IN, .accessor_name = "in", .endpoint_type = shard_endpoint});
+        }
+        if (is_reader) {
+            writer.compiler_options.defines.emplace("IS_READER", "1");
+            writer.dfb_bindings.push_back(DFBBinding{
+                .dfb_spec_name = hwc::IN_BATCH,
+                .accessor_name = "in_batch",
+                .endpoint_type = DFBEndpointType::PRODUCER});
+            writer.compile_time_args.emplace("input_block_size_sticks_per_core", config.gather_l1_output_shard_height);
+            writer.runtime_arg_schema.runtime_array_args.push_back(
+                ArrayArgDecl{.name = "transfers", .size = num_transfer_words});
+            if (config.is_input_in_dram) {
+                writer.compiler_options.defines.emplace("INPUT_IN_DRAM", "1");
+                writer.tensor_bindings.push_back(
+                    TensorBinding{.tensor_parameter_name = hwc::INPUT, .accessor_name = "input"});
+            }
+        }
+        return writer;
     };
+    spec.kernels.push_back(make_writer(
+        hwc::WRITER_0,
+        /*is_reader=*/true,
+        hwc::IN_TRANSPOSE_0,
+        tiling.tiles_per_block_writer0,
+        /*initial_write_stick_offset=*/0));
+    spec.kernels.push_back(make_writer(
+        hwc::WRITER_1,
+        /*is_reader=*/false,
+        hwc::IN_TRANSPOSE_1,
+        tiling.tiles_per_block_writer1,
+        /*initial_write_stick_offset=*/tt::constants::TILE_WIDTH));
 
-    // Set runtime arguments during program creation (required to prevent hangs)
-    emplace_writer_runtime_args(
-        writer_kernel_0, writer_kernel_1, config.output_cores, per_core_serialized_transfers, a.buffer());
+    spec.kernels.push_back(KernelSpec{
+        .unique_id = hwc::COMPUTE,
+        .source = "ttnn/cpp/ttnn/operations/experimental/quasar/cnn/convert_to_hwc/device/kernels/convert_to_hwc.cpp",
+        // A ComputeConfigDescriptor with no opt_level builds at O3, while a KernelSpec defaults to O2.
+        .compiler_options = {.opt_level = KernelBuildOptLevel::O3},
+        .dfb_bindings =
+            {DFBBinding{
+                 .dfb_spec_name = hwc::IN_BATCH,
+                 .accessor_name = "in_batch",
+                 .endpoint_type = DFBEndpointType::CONSUMER},
+             DFBBinding{
+                 .dfb_spec_name = hwc::IN_TILED,
+                 .accessor_name = "tiled_in",
+                 .endpoint_type = DFBEndpointType::PRODUCER},
+             DFBBinding{
+                 .dfb_spec_name = hwc::IN_TILED,
+                 .accessor_name = "tiled_in",
+                 .endpoint_type = DFBEndpointType::CONSUMER},
+             DFBBinding{
+                 .dfb_spec_name = hwc::IN_TRANSPOSE_0,
+                 .accessor_name = "transpose_in0",
+                 .endpoint_type = DFBEndpointType::PRODUCER},
+             DFBBinding{
+                 .dfb_spec_name = hwc::IN_TRANSPOSE_1,
+                 .accessor_name = "transpose_in1",
+                 .endpoint_type = DFBEndpointType::PRODUCER}},
+        .compile_time_args =
+            {{"total_tiles_per_block", tiling.total_tiles_per_block},
+             {"total_sticks_per_block", config.gather_l1_output_shard_height},
+             {"total_num_blocks", num_blocks}},
+        .hw_config =
+            ComputeHardwareConfig{
+                .fpu_math_fidelity = MathFidelity::HiFi4,
+                .sfpu_precision_mode = Precision::Precise,
+                .enable_32_bit_dest = false,
+                .double_buffer_dest = true,
+            },
+    });
 
-    desc.kernels.push_back(std::move(writer_kernel_0));
-    desc.kernels.push_back(std::move(writer_kernel_1));
-    desc.kernels.push_back(std::move(compute_kernel));
-    return desc;
+    spec.work_units.push_back(WorkUnitSpec{
+        .name = "convert_to_hwc",
+        .kernels = {hwc::WRITER_0, hwc::WRITER_1, hwc::COMPUTE},
+        .target_nodes = config.output_core_grid,
+    });
+
+    // Per-core transfer lists depend only on the hashed tensor specs and the device, so they stay
+    // valid on a cache hit; the input and output addresses come from the tensor arguments.
+    KernelRunArgs writer_run_args{.kernel = hwc::WRITER_0};
+    for (uint32_t core_idx = 0; core_idx < config.output_cores.size(); core_idx++) {
+        std::vector<uint32_t>& transfers = per_core_serialized_transfers.at(core_idx);
+        transfers.resize(num_transfer_words, 0u);
+        writer_run_args.runtime_array_arg_values["transfers"][config.output_cores[core_idx]] = transfers;
+    }
+
+    ProgramRunArgs run_args;
+    run_args.kernel_run_args.push_back(std::move(writer_run_args));
+    run_args.tensor_args.emplace(hwc::INPUT, a.mesh_tensor());
+    run_args.tensor_args.emplace(hwc::OUTPUT, output.mesh_tensor());
+
+    return ttnn::device_operation::ProgramArtifacts{.spec = std::move(spec), .run_params = std::move(run_args)};
 }
 
 }  // namespace ttnn::experimental::prim::qsr

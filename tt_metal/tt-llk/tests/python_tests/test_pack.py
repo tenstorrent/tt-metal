@@ -30,6 +30,7 @@ from helpers.llk_params import (
     DestAccumulation,
     DestSync,
     PackerReluType,
+    PackReconfig,
     PerfRunType,
 )
 from helpers.param_config import (
@@ -47,6 +48,7 @@ from helpers.test_variant_parameters import (
     NUM_BLOCKS,
     NUM_FACES,
     NUM_TILES_IN_BLOCK,
+    PACK_RECONFIG,
     RELU_CONFIG,
     RELU_TYPE,
     TILE_COUNT,
@@ -98,6 +100,7 @@ def test_pack(
     perf_report=None,
     run_types=None,
     loop_factor: int = 1,
+    pack_reconfig: PackReconfig = PackReconfig.No,
 ):
     if (formats.input_format == DataFormat.Int32) ^ (
         formats.output_format == DataFormat.Int32
@@ -202,6 +205,7 @@ def test_pack(
             TILIZE(),
             DEST_SYNC(dest_sync),
             RELU_TYPE(relu_type),
+            PACK_RECONFIG(pack_reconfig),
         ],
         "runtimes": [
             TILE_COUNT(tile_cnt_A),

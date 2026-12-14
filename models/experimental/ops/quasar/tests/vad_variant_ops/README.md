@@ -113,7 +113,6 @@ These mirror `tests/yolo_ops/`:
   - `test_max_pool2d*` with TILE output: the tiled-output pool path is broken on Quasar
     (pre-existing; see `tests/ttnn/nightly/unit_tests/operations/experimental/quasar/test_pool2d.py`,
     `tiled_out_*`). `test_max_pool2d_small[rm-out]` keeps ROW_MAJOR pool coverage.
-  - `test_nonzero`: no Quasar port of `ttnn.nonzero` yet.
 
 Known low-confidence areas:
 

@@ -61,6 +61,7 @@
 #include "program/program_impl.hpp"
 #include "program/slow_dispatch.hpp"
 #include "impl/dataflow_buffer/cross_node_dfb.hpp"
+#include "impl/profiler/host_capture.hpp"
 #include "impl/buffers/semaphore.hpp"
 #include "tracy/Tracy.hpp"
 #include <tt-umd/types/xy_pair.hpp>
@@ -69,7 +70,7 @@
 #include <tt_stl/overloaded.hpp>
 #include "get_platform_architecture.hpp"
 #include "common/tt_backend_api_types.hpp"
-#include <experimental/fabric/control_plane.hpp>
+#include "tt_metal/fabric/control_plane.hpp"
 #include "impl/buffers/circular_buffer.hpp"
 #include <tt-metalium/memory/tensor/mesh_tensor.hpp>
 #include <internal/service/service_core_manager.hpp>
@@ -347,7 +348,7 @@ void ConfigureProgramWithoutLaunch(
     log_debug(tt::LogMetal, "ConfigureProgramWithoutLaunch[{}] launch msgs written, done", device_id);
 }
 
-void DispatchCompiledProgram(
+bool StageCompiledProgram(
     IDevice* device, Program& program, const experimental::KernelConfigBufferImpl* kernel_config_buffer) {
     ZoneScoped;
 
@@ -364,7 +365,7 @@ void DispatchCompiledProgram(
         ConfigureDeviceWithProgram(*device, program, /*force_slow_dispatch=*/false, kernel_config_buffer);
         WriteRuntimeArgsToDevice(*device, program, /*force_slow_dispatch=*/false, kernel_config_buffer);
         emule::execute_program_emulated(device, program);
-        return;
+        return false;
     }
 #endif
 
@@ -395,6 +396,14 @@ void DispatchCompiledProgram(
 
     metal_ctx.get_cluster().dram_barrier(device_id);
     metal_ctx.get_cluster().l1_barrier(device_id);
+    return true;
+}
+
+void SendCompiledProgramGo(
+    IDevice* device, Program& program, const experimental::KernelConfigBufferImpl* kernel_config_buffer) {
+    auto device_id = device->id();
+    MetalContext& metal_ctx = MetalContext::instance(extract_context_id(device));
+    std::vector<std::vector<CoreCoord>> logical_cores_used_in_program = program.impl().logical_cores();
     const auto& hal = metal_ctx.hal();
     for (uint32_t programmable_core_type_index = 0; programmable_core_type_index < logical_cores_used_in_program.size();
          programmable_core_type_index++) {
@@ -424,6 +433,15 @@ void DispatchCompiledProgram(
                 hal.get_dev_addr(programmable_core_type, HalL1MemAddrType::LAUNCH));
         }
     }
+}
+
+void DispatchCompiledProgram(
+    IDevice* device, Program& program, const experimental::KernelConfigBufferImpl* kernel_config_buffer) {
+    if (!StageCompiledProgram(device, program, kernel_config_buffer)) {
+        return;
+    }
+    host_capture::begin_program(MetalContext::instance(extract_context_id(device)), *device, program);
+    SendCompiledProgramGo(device, program, kernel_config_buffer);
 }
 
 }  // namespace slow_dispatch

@@ -98,6 +98,15 @@ _QUASAR_L1 = L1Support(
 )
 
 
+#: Src formats whose datums carry mantissa bits below the multiplier's first
+#: phase. The FPU skips a phase no operand can feed, so a multiply on two
+#: narrow operands runs one phase whatever the fidelity asked for. Named in
+#: ``has_low_mantissa``, Quasar's ``cmath_common.h``.
+_QUASAR_LOW_MANTISSA_SRC_FORMATS = frozenset(
+    {DataFormat.Float16, DataFormat.Tf32, DataFormat.Float32}
+)
+
+
 class QuasarArch(ArchGolden):
     """Quasar, the only architecture with a SrcS register."""
 
@@ -138,7 +147,12 @@ class QuasarArch(ArchGolden):
         has_srcs=True,
         src_mantissa_bits={DataFormat.Float16_b: SRC_MANT_BITS},
     )
-    fpu = Fpu(_QUASAR_L1, mantissa_split=(7, 7), dest_ties_away=False)
+    fpu = Fpu(
+        _QUASAR_L1,
+        mantissa_split=(7, 7),
+        dest_ties_away=False,
+        low_mantissa_src_formats=_QUASAR_LOW_MANTISSA_SRC_FORMATS,
+    )
 
     #: Quasar inverts the edge-mask register, so a set bit masks the datum.
     #: ``TestConfig`` also skips the outlier promotion here.

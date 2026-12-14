@@ -17,7 +17,7 @@ from ....layers.linear import ColParallelLinear, Linear, prepare_chunked_linear_
 from ....layers.module import Module, ModuleList
 from ....layers.normalization import DistributedLayerNorm
 from ....parallel.config import DiTParallelConfig
-from ....parallel.manager import CCLManager
+from ....parallel.manager import CCLManager, CCLOp
 from ....utils import tensor
 from ....utils.matmul import register_matmul_configs
 from ....utils.substate import rename_substate
@@ -290,7 +290,8 @@ class Flux3KleinEarlyStacks(Module):
         self, *, device: ttnn.MeshDevice, ccl_manager: CCLManager, parallel_config: DiTParallelConfig, is_fsdp: bool
     ) -> None:
         super().__init__()
-        self._ring = ccl_manager.topology == ttnn.Topology.Ring
+        self._ccl_manager = ccl_manager
+        self._tp_axis = parallel_config.tensor_parallel.mesh_axis
         for mode in MODES:
             setattr(
                 self,
@@ -314,7 +315,7 @@ class Flux3KleinEarlyStacks(Module):
     def forward(self, mode: str, x: ttnn.Tensor, **kwargs) -> ttnn.Tensor:
         for block in getattr(self, mode):
             x = block(x, **kwargs)
-        if self._ring:
+        if self._ccl_manager.get_topology(self._tp_axis, CCLOp.REDUCE_SCATTER) == ttnn.Topology.Ring:
             x = ttnn.clone(x)
         return x
 

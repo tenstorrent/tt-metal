@@ -2,23 +2,19 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
+import os
 from copy import deepcopy
 from dataclasses import dataclass
 from itertools import product
 from typing import Callable, Iterable, Iterator, Mapping
 
-from helpers.chip_architecture import ChipArchitecture, get_chip_architecture
-from helpers.format_config import (
-    BLACKHOLE_DATA_FORMAT_ENUM_VALUES,
-    QUASAR_DATA_FORMAT_ENUM_VALUES,
-    WORMHOLE_DATA_FORMAT_ENUM_VALUES,
-)
+from helpers.chip_architecture import get_chip_architecture
 from helpers.logger import logger
 
 from .arch_common import _get_parser
 from .config_parser import FUSER_CONFIG_DIR, FuserConfigSchema
+from .format_inference import supported_operand_formats
 from .fuser_config import FuserConfig
-from .operand import L1_PACKERS
 from .validator import SUPPORTED_TILE_SIZES
 
 SweepValue = str | bool | int | float | tuple[int, int]
@@ -55,12 +51,9 @@ def _sfpu_operations(node: dict) -> list[str]:
 
 
 def _operand_formats(_node: dict) -> list[str]:
-    formats = {
-        ChipArchitecture.WORMHOLE: WORMHOLE_DATA_FORMAT_ENUM_VALUES,
-        ChipArchitecture.BLACKHOLE: BLACKHOLE_DATA_FORMAT_ENUM_VALUES,
-        ChipArchitecture.QUASAR: QUASAR_DATA_FORMAT_ENUM_VALUES,
-    }[get_chip_architecture()]
-    return sorted(fmt.name for fmt in formats if fmt in L1_PACKERS)
+    return sorted(
+        fmt.name for fmt in supported_operand_formats(get_chip_architecture())
+    )
 
 
 _SFPU_OPERATION = SweepParameter(
@@ -77,13 +70,20 @@ _SFPU_APPROXIMATION_MODE = SweepParameter(
 
 # Register new fields here; discovery and expansion are shared by every parameter.
 SWEEP_PARAMETERS: dict[str, dict[str, SweepParameter]] = {
-    "config": {},
-    "operation": {},
+    "config": {
+        "dest_acc": SweepParameter(value_type=bool, all_values=(False, True)),
+    },
+    "operation": {
+        "dest_sync": SweepParameter(all_values=("SyncHalf", "SyncFull")),
+    },
     "math": {
         "operation": _SFPU_OPERATION,
         "approximation_mode": _SFPU_APPROXIMATION_MODE,
         "unpack_to_dest": SweepParameter(
             value_type=bool, all_values=(False, True), node_types=("Fpu",)
+        ),
+        "reduce_pool": SweepParameter(
+            all_values=("SUM", "AVG", "MAX"), node_types=("Fpu",)
         ),
     },
     "pack": {
@@ -289,18 +289,44 @@ def validated_fuser_configs(
             if not has_sweep:
                 raise
             rejected_count += 1
-            logger.debug(f"Excluding invalid fuser sweep case {case_name}: {error}")
+            logger.debug("REJECTED {}\n{}", case_name, error)
             continue
         valid_count += 1
         yield case_name, config
 
+    if has_sweep:
+        logger.debug(
+            "SWEEP {}: {} valid, {} rejected", test_name, valid_count, rejected_count
+        )
     if not valid_count:
         raise ValueError(
             f"Fuser sweep '{test_name}' has no valid cases ({rejected_count} rejected)"
         )
 
 
+FUSER_LOG_FILE = "fuser_{time:YYYY-MM-DD_HH-mm-ss}.log"
+_fuser_log_sink = None
+
+
+def _log_fuser_to_file():
+    global _fuser_log_sink
+    # Each xdist worker collects the same cases, so only the first one writes the file.
+    if (
+        _fuser_log_sink is not None
+        or os.environ.get("PYTEST_XDIST_WORKER", "gw0") != "gw0"
+    ):
+        return
+    _fuser_log_sink = logger.add(
+        FUSER_LOG_FILE,
+        format="{time:YYYY-MM-DD HH:mm:ss} | {level: <8} | {message}",
+        filter=lambda record: record["name"].split(".")[0] == "fuser",
+        level="DEBUG",
+        colorize=False,
+    )
+
+
 def collect_fuser_cases(yaml_files):
+    _log_fuser_to_file()
     cases = {}
     for yaml_path in yaml_files:
         test_name = str(yaml_path.relative_to(FUSER_CONFIG_DIR).with_suffix(""))

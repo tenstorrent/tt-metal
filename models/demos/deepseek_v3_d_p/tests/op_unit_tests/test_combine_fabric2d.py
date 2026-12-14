@@ -26,7 +26,7 @@ seq_len_per_chip is 640. `test_combine_fabric2d_partial_last_tile` varies it on 
 
 H is the dispatch group size (the mesh extent along the SP axis), G the number of groups (the extent
 along the other axis). Routing tensors are indexed (G, H, ...), device tensors (H, G, ...); `sp_axis`
-says which mesh axis H runs along (1 for the 4x4-stage layout).
+says which mesh axis H runs along (0 in every case here).
 """
 
 import functools
@@ -42,7 +42,6 @@ from models.demos.deepseek_v3_d_p.reference.deepseek_v3_config import DeepSeekV3
 from models.demos.deepseek_v3_d_p.tests.mesh_local import local_device_tensors
 from models.demos.deepseek_v3_d_p.tests.pcc.mesh_configs import ALL_MESH_CONFIGS
 from models.demos.deepseek_v3_d_p.tt.moe.init_helpers import extract_mesh_config, get_gate_outputs
-from models.demos.deepseek_v3_d_p.tt.tt_ccl import per_axis_topology
 
 # One 5120-token chunk spread over the 8-chip dispatch group.
 CHUNK = 5 * 1024
@@ -56,31 +55,19 @@ SEQ_LEN_PER_CHIP = CHUNK // DISPATCH_GROUP_SIZE
 FWD_VC_PAGES = DeepSeekV3Config.MOE_FWD_VC_PAGES
 
 # The production Galaxy row and its 8x1 TorusY LoudBox proxy. The proxy is one dispatch group on a
-# single-axis ring, so it covers neither cross-group routing nor the 2D torus. The 4x4 row is one
-# 4x4 prefill stage, whose SP ring is mesh axis 1.
+# single-axis ring, so it covers neither cross-group routing nor the 2D torus. The 4x4 row is the
+# [RING, RING] 4x4 prefill stage; a tray-half stage has no SP ring (SP runs on its axis-0 line), so the
+# op does not run there.
 _MESH_IDS = (
     "fabric2d-torus-xy-8x4-2link",
-    "fabric2d-torus-x-4x4-2link",
     "fabric2d-torus-xy-4x4-2link",
     "fabric2d-torus-y-8x1-2link",
-    "fabric2d-torus-x-1x8-2link",
 )
 _MESH_CONFIGS = [param for param in ALL_MESH_CONFIGS if param.id in _MESH_IDS]
 assert len(_MESH_CONFIGS) == len(_MESH_IDS), "combine_fabric2d mesh configs missing from ALL_MESH_CONFIGS"
 
 # The production 8x4 mesh on its own, for the tests about how the op is called, not the ring geometry.
 _PRODUCTION_MESH = [param for param in _MESH_CONFIGS if param.id == "fabric2d-torus-xy-8x4-2link"]
-
-
-def _ring_sp_axis(mesh_device, device_params) -> int:
-    """The SP axis a mesh config runs combine on: axis 0 when it has extent and wraps, else axis 1.
-
-    For the tests that cover one layout per mesh rather than both SP axes: the 8x4 and 8x1 rows ring on
-    axis 0, the 4x4 tray half and the 1x8 row on axis 1.
-    """
-    if mesh_device.shape[0] > 1 and per_axis_topology(device_params["fabric_config"])[0] == ttnn.Topology.Ring:
-        return 0
-    return 1
 
 
 def _expert_dispatch_table(num_routed_experts: int, dispatch_group_size: int, num_dispatch_groups: int):
@@ -431,25 +418,15 @@ class _Fixture:
         pytest.param(ttnn.TILE_LAYOUT, ttnn.bfloat8_b, 2, id="tile_bfp8"),
     ],
 )
-# sp1 runs the ring along mesh axis 1, as in the 4x4 stages.
-@pytest.mark.parametrize("sp_axis", [0, 1], ids=["sp0", "sp1"])
 @pytest.mark.timeout(900)
-def test_combine_fabric2d(
-    mesh_device, device_params, num_links, routing, input_layout, input_dtype, payload_shift, sp_axis
-):
-    if mesh_device.shape[sp_axis] == 1:
-        pytest.skip(f"mesh {tuple(mesh_device.shape)} has no extent along sp_axis={sp_axis}")
-    # The op relays tokens around a ring on the SP axis, and TtMoe only picks it when that axis
-    # wraps. On a 4x4 tray half only axis 1 does, so sp0 there is a layout the model never runs.
-    if per_axis_topology(device_params["fabric_config"])[sp_axis] != ttnn.Topology.Ring:
-        pytest.skip(f"sp_axis={sp_axis} is not a ring under {device_params['fabric_config']}")
-    cfg = extract_mesh_config(mesh_device, sp_axis)
+def test_combine_fabric2d(mesh_device, device_params, num_links, routing, input_layout, input_dtype, payload_shift):
+    cfg = extract_mesh_config(mesh_device)
     H, G = cfg.dispatch_group_size, cfg.num_dispatch_groups
     if routing == "production" and G == 1:
         pytest.skip("production routing sends most picks to other dispatch groups; this mesh has only one")
-    fx = _Fixture(mesh_device, H, G, seed=7, routing=routing, payload_shift=payload_shift, sp_axis=sp_axis)
+    fx = _Fixture(mesh_device, H, G, seed=7, routing=routing, payload_shift=payload_shift)
     logger.info(
-        f"combine_fabric2d: mesh={tuple(mesh_device.shape)} sp_axis={sp_axis} H={H} G={G} experts_per_chip={fx.experts_per_chip} "
+        f"combine_fabric2d: mesh={tuple(mesh_device.shape)} H={H} G={G} experts_per_chip={fx.experts_per_chip} "
         f"seq={fx.seq_len_per_chip} topk={fx.topk} capacity={fx.capacity}"
     )
 
@@ -483,7 +460,7 @@ def test_combine_fabric2d_relaunch(mesh_device, device_params, num_links, emb_di
     - Handshake counters: they outlive the launch and only the kernels zero them. A stale one makes the
       next launch read or overwrite slots early; a new draw per launch turns that into wrong slots.
     """
-    cfg = extract_mesh_config(mesh_device, _ring_sp_axis(mesh_device, device_params))
+    cfg = extract_mesh_config(mesh_device)
     plan = [
         ("row-major", ttnn.ROW_MAJOR_LAYOUT, ttnn.bfloat16),
         ("tile", ttnn.TILE_LAYOUT, ttnn.bfloat16),
@@ -632,7 +609,7 @@ def test_combine_fabric2d_unsupported_dtype(
     Tokens are sized as BFLOAT16 whatever the input, so a float32 TILE buffer would otherwise pass every
     size check and be moved as the wrong bytes.
     """
-    cfg = extract_mesh_config(mesh_device, _ring_sp_axis(mesh_device, device_params))
+    cfg = extract_mesh_config(mesh_device)
     fx = _Fixture(mesh_device, cfg.dispatch_group_size, cfg.num_dispatch_groups, sp_axis=cfg.sp_axis)
     fx.tt_payload(input_layout, input_dtype)
     with expect_error(RuntimeError, "dispatched_buffer must be BFLOAT16"):
@@ -825,7 +802,6 @@ def test_combine_fabric2d_external_forwarding_buffer_rebind(mesh_device, device_
     ],
     ids=["undersized", "page_size", "aliased"],
 )
-@pytest.mark.timeout(300)
 def test_combine_fabric2d_external_forwarding_buffer_refused(
     mesh_device, device_params, num_links, case, message, expect_error
 ):
@@ -962,7 +938,7 @@ def test_combine_fabric2d_overlapped_skew(mesh_device, device_params, num_links)
     Four payloads in rotation over one routing. A stale page then carries the right destination and fails as
     wrong bytes, rather than as a misrouted token that could hang the ring.
     """
-    cfg = extract_mesh_config(mesh_device, _ring_sp_axis(mesh_device, device_params))
+    cfg = extract_mesh_config(mesh_device)
     H, G = cfg.dispatch_group_size, cfg.num_dispatch_groups
     launches = 8
     indices = _starved_relay_indices(G, H, SEQ_LEN_PER_CHIP, topk=8, num_routed_experts=256)
