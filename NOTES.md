@@ -143,3 +143,30 @@ Next step, exactly (the wake reads rows and judges, standard tier):
    (pipeline path to the pack) is written but has never run; its errors are fatal (rc 6 = one broker reset).
 4. Times told: preset change on ltx-rt 08:30 PST "if the rows name it", op and chip 10:00 PST: write a
    `TIME hang:` note before either passes if it will be missed. `ttp obligation progress o932` with each rows note.
+
+## State at 06:42 PST 12-14 (run 7389, after its 3rd compaction)
+Update 06:20 PST (wins): the preset change goes first, then the reproduction with the split on by its key.
+- Serving's rows (its data): d35u02, tree 33060df8d39f, `MINIMAX_H3_AUDIO_T_SHARD=0`: 0 of 6 hangs (video_197..202) against
+  2 of 4 with the split on. Rows: /home/smarton/sulphur/ltx-server/tt-project/state/runs/34093/so6/rows.jsonl (read only).
+- Own loop jobs on yyz2-d30u08 (build a29b7b89691c, timeout 60 s, voice encode alone, no DiT on the device, no traced
+  denoise): 33060df8d39f a2 on 12/12, a3 off 60/60 (job 196), a4 on 200/200 (job 197, 268 s); tip cfce12888e58 a5 off
+  60/60 (job 198, 399 s), a6 on 200/200 (job 199, 255 s). Not reproduced: 412/412 on, 120/120 off, shas equal
+  (male0 378f240390b4, female0 231f7907efbd).
+- Land branch `...-light-land`, head c1386094baad on 0ef5cfaa8ead: the 4x8 preset's `audio_t_shard` False, key kept,
+  one CPU test (13 added lines). `ttp checks --target origin/ltx-rt`: 4 checks passed on c1386094baad.
+- Reply to serving sent: note 0b04e2749777b424 (thread 805cacbc33e97f25), landing told for about 07:45 PST.
+- Drivers now take `T1891_TRACE=1` (traced denoise), `T1891_UNTIMED`, the quiet kit's gate and marks, arm `def` (key
+  unset, the tree's preset decides) and `T1891_KEYS`. `chainh.sh` sends one job through send.sh (which runs the lint
+  itself: no lint call of our own) with `BROKER_BOX_QUIET=1`.
+- Head tree on the box: /mnt/raid/smarton/fasth3-d30u08/t1891/tree-c1386094baad.
+- Job h1 sent 06:40 PST (detached, `$TTP_RUN_DIR/h1.rc`, run 7389): arm def, 4 whole voice clips traced (2 untimed),
+  then 40 voice encodes. Rows: `$L/t1891/out/h1/rows.jsonl`, rc `$L/t1891/rc/h1`, QUIET row in `$L/quiet/rows.log`.
+
+### Next steps, in order
+1. Read h1 (pipeline row: audio_t_shard false, trace_denoise true; clips' seconds; tries clean, shas as above).
+2. `ROWS hang repro:` note (ttp note and to sulphur), `ttp obligation progress o932` by 07:55 PST.
+3. Tell-first note `ttp note --reply e507442db34a726d`, ponytail review (opus subagent), `ttp push` from the land branch.
+4. After the landing: `landed:` note, serve file line 1 by rename with backup + `SERVE line:` note, reply on thread
+   805cacbc33e97f25, box hours for a3-a6 and h1.
+5. Step (g): arm `on1` on the head with `T1891_TRACE=1`, whole clips of male0 seed 42, `T1891_TIMEOUT=180`,
+   `T1891_KEYS="TT_DIT_WARM_BUILD_ONLY=1 LTX_QUALITY=high"`; at most 5 hanging jobs; op, program, chip, core.

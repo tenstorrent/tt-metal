@@ -1,6 +1,8 @@
 #!/bin/bash
 # t1891 job on yyz2-d30u08 (through the broker only): the reference voice encode looped, arm off then arm on.
 # usage: job1891.sh <tree dir> <sha12> <build dir> <arms, e.g. off,on> [tries per arm]
+# arms: off (key =0), on (key unset on a tree whose preset splits), on1 (key =1), def (key unset: the preset's own, off
+#   from c1386094baad on). T1891_CLIPS/SEEDS/TRACE/UNTIMED/WARMUP/LOAD/TIMEOUT/KEYS go to the driver (see drive1891.py).
 # Codes: 0 every arm ended, 7 stopped on time, 75 nothing opened, 6 an arm failed (a device timeout among them).
 set -uo pipefail
 T=/mnt/raid/smarton/fasth3-d30u08; Q=$T/t1891
@@ -24,14 +26,16 @@ O=$Q/out/${BROKER_JOB_TAG:-run}; mkdir -p $O $Q/cwd $Q/home $T/tmp/job; rm -f $O
 exec > >(tee -a $O/job.log) 2>&1
 STOP=0; PID=; trap 'STOP=1; touch $O/stop; [ -n "$PID" ] && kill -TERM $PID 2> /dev/null' TERM INT HUP; trap ":" PIPE
 PYT="$T/venv/bin/python -u -X faulthandler -m pytest -c $W/pytest.ini --rootdir=$W -p conftest -sv -p no:cacheprovider $DRV -k test_t1891"
+# T1891_KEYS: more keys for the run, e.g. "TT_DIT_WARM_BUILD_ONLY=1 LTX_QUALITY=high" (names and values without spaces)
+EXTRA=${T1891_KEYS:-}
 narms=$(echo $ARMS | tr , "\n" | grep -c .); k=0; bad=0
 echo "job1891 tree $SHA build $(basename $B) arms $ARMS tries $TRIES left $left s load $(cut -d" " -f1 /proc/loadavg)"
 for ARM in $(echo $ARMS | tr , " "); do
   [ $STOP = 0 ] || break
   now=$(date +%s); share=$(((DL - now) / (narms - k))); k=$((k + 1)); adl=$((now + share))
   [ $share -ge 150 ] || { echo "job1891: arm $ARM has only $share s; not started"; break; }
-  case $ARM in off) KEY="MINIMAX_H3_AUDIO_T_SHARD=0" ;; on) KEY= ;; on1) KEY="MINIMAX_H3_AUDIO_T_SHARD=1" ;; *) echo "job1891: arm $ARM unknown"; exit 75 ;; esac
-  A=$ARM; [ $ARM = on1 ] && A=on
+  case $ARM in off) KEY="MINIMAX_H3_AUDIO_T_SHARD=0" ;; on | def) KEY= ;; on1) KEY="MINIMAX_H3_AUDIO_T_SHARD=1" ;; *) echo "job1891: arm $ARM unknown"; exit 75 ;; esac
+  A=$ARM; [ $ARM = on1 ] && A=on; [ $ARM = def ] && A=${T1891_DEF:-off} # def: the key unset, the tree's preset decides
   RUNLOG=$O/run-$ARM-$(TZ=America/Los_Angeles date +%m%d-%H%M%S).log
   (cd $Q/cwd && exec env -i PATH=$T/venv/bin:/usr/local/bin:/usr/bin:/bin HOME=$Q/home TMPDIR=$T/tmp/job LANG=C.UTF-8 \
     LD_LIBRARY_PATH=$B/build_Release/lib TT_METAL_HOME=$B TT_METAL_KERNEL_PATH=$W PYTHONPATH=$W:$B/ttnn:$B/tools PYTHONDONTWRITEBYTECODE=1 \
@@ -41,6 +45,9 @@ for ARM in $(echo $ARMS | tr , " "); do
     TT_METAL_OPERATION_TIMEOUT_SECONDS=${T1891_TIMEOUT:-60} $KEY \
     T1891_ROOT=$O T1891_IN=$IN T1891_LORA=$LORA T1891_ARM=$A T1891_DEADLINE=$adl T1891_TRIES=$TRIES \
     T1891_VOICES=${T1891_VOICES:-male0,female0} T1891_LOAD=${T1891_LOAD:-dit,traces} T1891_PIPE=${T1891_PIPE:-0} \
+    T1891_CLIPS=${T1891_CLIPS:-0} T1891_SEEDS=${T1891_SEEDS:-42} T1891_WARMUP=${T1891_WARMUP:-0} T1891_TRACE=${T1891_TRACE:-0} \
+    T1891_UNTIMED=${T1891_UNTIMED:-1} T1891_FIRST_CLIP_S=${T1891_FIRST_CLIP_S:-200} \
+    QUIET_SH=${QUIET_SH:-} QUIET_DIR=${QUIET_DIR:-} QUIET_TAG=${QUIET_TAG:-} $EXTRA \
     nice -n 5 timeout --foreground -k 10 $((share + 20)) $PYT --timeout=$((share + 15)) > $RUNLOG 2>&1) &
   PID=$!; wait $PID; rc=$?; if [ $STOP = 1 ]; then wait $PID; rc=$?; fi; PID=
   echo "=== arm $ARM rc $rc after $(($(date +%s) - now)) s (share $share s) log $RUNLOG"

@@ -5,6 +5,9 @@ Load like the serving worker: LightX2V reference weights, the audio decode warme
 its traces captured and kept. Then tries: unload the voice encoder, load it again, encode one padded voice
 under the scopes the pipeline's reference encode holds. One row per try in rows.jsonl. A device timeout
 (TT_METAL_OPERATION_TIMEOUT_SECONDS, 60 s in the job) ends the process with code 6 and stacks-<arm>.txt.
+
+T1891_CLIPS=n runs n whole clips first (voice + first and last picture, 243 frames, 5 steps), one row each with
+its seconds, sections, picture and sound hash and the host's load; T1891_WARMUP=1 loads with the pipeline's warm-up.
 """
 
 import faulthandler
@@ -12,10 +15,13 @@ import hashlib
 import json
 import os
 import signal
+import subprocess
 import time
 import traceback
+from glob import glob
 from pathlib import Path
 
+import numpy as np
 import pytest
 import torch
 import ttnn  # noqa: F401  (the build's library must load before the pipeline's modules)
@@ -39,6 +45,12 @@ TRIES = int(os.environ.get("T1891_TRIES", "12"))
 VOICES = os.environ.get("T1891_VOICES", "male0,female0").split(",")
 LOAD = set(filter(None, os.environ.get("T1891_LOAD", "dit,traces").split(",")))
 PIPE = os.environ.get("T1891_PIPE", "0") == "1"
+CLIPS = int(os.environ.get("T1891_CLIPS", "0"))
+SEEDS = [int(x) for x in os.environ.get("T1891_SEEDS", "42").split(",")]
+WARMUP = os.environ.get("T1891_WARMUP", "0") == "1"
+TRACE = os.environ.get("T1891_TRACE", "0") == "1"  # trace_denoise=True, as the serving worker builds it
+UNTIMED = int(os.environ.get("T1891_UNTIMED", "1"))  # the first clips compile and capture: not timed
+QUIET = [os.environ.get(k, "") for k in ("QUIET_SH", "QUIET_DIR", "QUIET_TAG")]
 HANG_MARGIN = float(os.environ.get("TT_METAL_OPERATION_TIMEOUT_SECONDS", "60")) + 15
 FRAMES, H, W = 243, 768, 1344
 T0 = time.time()
@@ -92,6 +104,101 @@ def _watch(stacks, on):
         faulthandler.cancel_dump_traceback_later()
 
 
+def _host():
+    clk = sorted(int(open(f).read().split()[0]) for f in glob("/sys/class/tenstorrent/*/tt_aiclk"))
+    mem = dict(line.split(":") for line in open("/proc/meminfo"))
+    return {
+        "load1": round(os.getloadavg()[0], 1),
+        "aiclk": [clk[0], clk[-1]] if clk else None,
+        "mem_avail_gb": round(int(mem["MemAvailable"].split()[0]) / 2**20, 1),
+    }
+
+
+def _quiet(*args):
+    """The broker kit's quiet-timing marks (quiet.sh): the gate before the first timed clip, a mark at each end."""
+    if all(QUIET):
+        subprocess.run(["bash", QUIET[0], *args, "--dir", QUIET[1], "--tag", QUIET[2]], check=False, timeout=150)
+
+
+def _clips(pipeline, stacks):
+    """Whole clips through the pipeline's own request path: the voice, the first and the last picture."""
+    prompt = (IN / "prompt.txt").read_text().strip()
+    first = Image.open(IN / "first.jpg").convert("RGB")
+    last = Image.open(IN / "last.jpg").convert("RGB")
+    st = {}
+
+    def on_event(ev):
+        now, kind = time.perf_counter(), type(ev).__name__
+        if kind == "SectionStart":
+            st["open"][ev.name] = now
+        elif kind == "SectionEnd":
+            st["sec"][ev.name] = round(st["sec"].get(ev.name, 0.0) + now - st["open"].pop(ev.name, now), 3)
+        elif kind == "DenoiseStep":
+            st["steps"].append(round(now - st["t1"], 3))
+
+    need = float(os.environ.get("T1891_FIRST_CLIP_S", "200"))
+    for n in range(CLIPS):
+        left = DEADLINE - time.time()
+        if (ROOT / "stop").exists() or left < need + 20:
+            _append({"kind": "clips_stop", "before": n, "left_s": round(left), "need_s": round(need)})
+            return n
+        voice, seed = VOICES[n % len(VOICES)], SEEDS[n % len(SEEDS)]
+        wave_, rate = decode_reference_audio(str(IN / f"{voice}.wav"))
+        refs = [
+            MiniMaxH3Reference(image=first, anchor="first"),
+            MiniMaxH3Reference(image=last, anchor="last"),
+            MiniMaxH3Reference(audio=wave_, sample_rate=rate),
+        ]
+        timed = n >= UNTIMED
+        if n == UNTIMED:
+            _quiet("gate")
+        if timed:
+            _quiet("mark", "start")
+        row = {"kind": "clip", "n": n, "timed": timed, "voice": voice, "seed": seed, **_host()}
+        logger.info(f"T1891 CLIP {ARM} {n} voice={voice} seed={seed} start")
+        st.update(open={}, sec={}, steps=[], t1=time.perf_counter())
+        try:
+            result = pipeline(
+                prompt,
+                references=refs,
+                seed=seed,
+                on_event=on_event,
+                num_inference_steps=5,
+                num_frames=FRAMES,
+                height=H,
+                width=W,
+            )
+        except Exception as exc:  # noqa: BLE001
+            row.update(
+                s_to_throw=round(time.perf_counter() - st["t1"], 1), sections_s=st["sec"], step_end_s=st["steps"]
+            )
+            row["open"] = sorted(st["open"])
+            _append(row)
+            _fail(f"clip {n} voice {voice} seed {seed}", exc)
+            stacks.flush()
+            os._exit(6)
+        wall = time.perf_counter() - st["t1"]
+        if timed:
+            _quiet("mark", "end")
+        need = wall * 1.3 + 12.0
+        frames = np.ascontiguousarray(np.asarray(result.video))
+        sound = np.ascontiguousarray(
+            np.asarray(result.audio.float().cpu() if torch.is_tensor(result.audio) else result.audio)
+        )
+        row.update(
+            wall_s=round(wall, 3),
+            sections_s=st["sec"],
+            step_end_s=st["steps"],
+            frames=list(frames.shape),
+            sha=hashlib.sha256(frames.tobytes()).hexdigest()[:16],
+            sound=list(sound.shape),
+            sound_sha=hashlib.sha256(sound.tobytes()).hexdigest()[:16],
+            load1_end=round(os.getloadavg()[0], 1),
+        )
+        _append(row)
+    return CLIPS
+
+
 def _encode(pipeline, enc, wave):
     with pipeline.vae_ccl_manager.transient_ping_pong_buffers(), pipeline._audio_ccl_transient():
         return enc(wave)[0].float().cpu()
@@ -109,10 +216,11 @@ def _run(mesh_device):
                 weights_dir=weights_dir("text_encoder", "vae", "audio_vae"),
                 task="ref2va",
                 vae_output_type="yuv420",
-                warmup=False,
+                warmup=WARMUP,
                 lora_path=LORA,
                 lora_strength=1.0,
                 dit_fsdp=False,
+                **({"trace_denoise": True} if TRACE else {}),
             )
         _append(
             {
@@ -170,6 +278,10 @@ def _run(mesh_device):
         _fail("load", exc)
         stacks.flush()
         os._exit(6)
+
+    if CLIPS:
+        ran = _clips(pipeline, stacks)
+        _append({"kind": "clips_end", "clips": ran})
 
     if PIPE:
         # One try through the pipeline's own request path, stopped before the pack (no denoise).
