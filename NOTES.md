@@ -70,3 +70,30 @@ the padded wave under vae_ccl transient + _audio_ccl_transient; one row per try.
 
 ## Next step
 Write the driver and job script, stage under /mnt/raid/smarton/fasth3-d30u08/t1891, lint, send through the kit.
+
+## State at 06:00 PST 12-14 (after the 7th compaction)
+
+Done:
+- Job a1 (broker job 186, 05:52 PST, tree 33060df8d39f, arm off): RC 6 after 36 s, my driver's own error
+  (`ValueError: an audio reference must be paired with at least one image or video reference`), no hang. It cost
+  one broker reset. Fixed in 8a9e2bead999: the voice goes through `prepare_references` with first + last pictures.
+- Job a2 (broker job 190, sent 05:57 PST): tree 33060df8d39f over build a29b7b89691c, arms off then on, 12 tries
+  per arm, voices male0 and female0, operation timeout 60 s, load = dit + 9 kept audio decode traces.
+  Sender: `$TTP_RUN_DIR/t1891-a2.log/.rc` (run 7375). Rows on the box:
+  `/mnt/raid/smarton/fasth3-d30u08/t1891/out/a2/rows.jsonl`, code in `.../t1891/rc/a2`.
+- Hard cut of job 194's clip: read on the host, a scene cut by the model at frame 14 (0.58 s), not a fault.
+  `ROWS hard cut:` note sent; the same to sulphur on thread e4847ffda3a79e4f (note 95620fa36edde279, with my
+  times: first rows 06:55 PST, preset change on ltx-rt 08:30 PST, op and chip 10:00 PST).
+- Notes so far: tt-buddy 532d696aa76b1ea6; sulphur 052be0b0440b87c1, dc3f9462b9b72164, 95620fa36edde279.
+- `ttp obligation progress o932` sent 05:55 PST.
+
+Next step, exactly:
+1. Read a2's rows. Off clean on all tries and on hangs: `FIRST hang repro:` note (also on thread
+   e4847ffda3a79e4f), then the preset change (`"audio_t_shard": False` in the two 4x8 presets of
+   `models/tt_dit/pipelines/minimax_h3/pipeline_minimax_h3.py`, key kept) with its CPU test, the same loop on the
+   exact head, the ltx-rt-mac tell-first note (`ttp note --reply e507442db34a726d`), checks, review, `ttp push`.
+2. Nothing hangs: add what serving's worker has and my loop lacks, one at a time: the pipeline-path try
+   (`T1891_PIPE=1`), `T1891_LOAD=dit,traces,vaewarm`, timeout 180 s, then whole clips; `ROWS hang repro:` note
+   with every difference.
+3. Then the tip cfce12888e58 the same way (stage its tree with rsync --link-dest; reuse the build only if
+   `git diff --stat 33060df8d39f cfce12888e58 -- ttnn/cpp tt_metal` is empty).
