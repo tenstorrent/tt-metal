@@ -69,3 +69,26 @@ So no `out/<arm>/frames` folder is kept on the box.
 4. Ledger: close 9826 (t1736 folder removed); edit 9810 (results folders out/fl1736-* removed, copies in
    d35u02-out; its job files stay); 9791 stays open; 9867, 9806, 9809, 9827 untouched.
 5. `tp-commit` the updated notes; hand off done with the freed GiB and `no_push`.
+
+## State at 00:00 PST 12-14 (run 7259)
+
+- copy-extra ended rc 0 at 23:13 PST. copy-mid (pid 126903, run 7232) was alive at 23:53 PST: 358 of 405 files,
+  4.86 of 5.55 GB on blx04, about 1.1-1.5 MB/s, behind no other copy. Nothing was resent.
+- Early precheck at 23:55 PST (`precheck-early.out`): box files unchanged since the manifest (2376); 739 copies
+  checked, 0 failed; 39 files not yet on blx04 (27 in t1736, 12 in t1812), all 39 in list-mid.txt: copy-mid had not
+  brought them yet.
+- The rest runs detached as `drive1854` of run 7259 (`drive1854.sh`; log and rc in
+  `tt-project/state/runs/7259/drive1854.log` and `.rc`): it waits for copy-mid to end 0, runs the precheck into
+  `precheck.out`, removes t1736, t1812 and the 18 out folders with `remove1854.sh` (one helper call per folder,
+  output in `remove-<name>.out`), sends the FREED notes, closes ledger entry 9826, edits 9810, writes and commits
+  `drive-result.txt`. Its last log line is then `CHAIN DONE: ...`.
+- Hand-off of run 7259: waiting on `waitdrive1854.sh`; `finish1854.sh` (on_pass_cmd) writes the done hand-off when
+  the chain ended 0.
+- If the chain ended non-zero, its log has one `FAIL step <name> (exit N)` line. 20/21: copy-mid did not end 0
+  (start it again with its line from runs/7232/detached.json, then the chain). 22: the precheck did not pass (read
+  `precheck.out`, `uncovered.txt`, `relist.diff`; never remove a folder with a file that is not on blx04). 23/25: a
+  removal stopped (read `rm-<group>.try<N>.log` and `remove-<name>.out`; a folder the helper calls IN USE or KEEP
+  stays, say so). 24: a ledger command failed (its text is in `drive1854.sh`; run it by hand). 26: tp-commit failed.
+  The chain can be started again (removed folders and finished ledger steps are skipped):
+  `ttp detach drive1854b --step none --idle-ok "waits on the box" -- <abs path>/tt-project/t1854/drive1854.sh`.
+- When `drive-result.txt` is committed and the log ends with CHAIN DONE, nothing is left for this task.
