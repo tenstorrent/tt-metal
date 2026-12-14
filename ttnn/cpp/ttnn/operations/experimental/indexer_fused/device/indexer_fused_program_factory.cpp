@@ -212,10 +212,10 @@ ProgramDescriptor IndexerFusedProgramFactory::create_descriptor(
     for (const auto& c : pl::q_cbs(plan, kb_q, rope_rows, row_blocks)) {
         desc.cbs.push_back(local_cb(c, q_group));
     }
-    // Retain the BFP8 planner budget and blocking in both arms. Only the final K pack
-    // changes format. A BFP4 page fits within the BFP8 reservation.
+    // Native BFP4 fits within the BFP8 reservation. The direct rounder instead
+    // consumes BF16 tiles, already accounted for in the planner.
     for (auto c : pl::a_cbs(plan, depth_wp, row_blocks)) {
-        if (c.id == ifa::cb::K_CACHE) {
+        if (c.id == ifa::cb::K_CACHE && !attrs.round_bfp4) {
             c.dtype = cache.dtype();
         }
         desc.cbs.push_back(local_cb(c, a_group));
@@ -558,6 +558,7 @@ ProgramDescriptor IndexerFusedProgramFactory::create_descriptor(
         c[ct::S] = plan.in.S;
         c[ct::L] = plan.L;
         c[ct::CACHE_TILE_BYTES] = dtype_tile_bytes(cache.dtype());
+        c[ct::ROUND_BFP4] = attrs.round_bfp4;
         c[ct::WEIGHTS_TILE_BYTES] = bf16_tile;
         c[ct::POS_PAGE_BYTES] = pos_page;
         c[ct::POS_IS_SCALAR] = pos_scalar ? 1u : 0u;

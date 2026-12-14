@@ -191,6 +191,7 @@ planner::PlanInputs plan_inputs_of(
                 .wp = weights_proj.dtype(),
                 .affine = k_norm_weight.dtype()},
         .rope = attrs.rope,
+        .round_bfp4 = attrs.round_bfp4,
     };
 }
 
@@ -239,6 +240,7 @@ ttsl::hash::hash_t IndexerFusedDeviceOperation::compute_program_hash(
         attrs.epsilon,
         attrs.pos_scalar,
         attrs.rope,
+        attrs.round_bfp4,
         attrs.ring,
         attrs.num_links,
         attrs.math_fidelity,

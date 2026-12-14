@@ -345,6 +345,7 @@ enum : uint32_t {
     S,
     L,
     CACHE_TILE_BYTES,
+    ROUND_BFP4,
     WEIGHTS_TILE_BYTES,
     POS_PAGE_BYTES,
     POS_IS_SCALAR,  // 1: the position common args (SLOT/KV/VALID_ADDR) hold the values, not tensor addresses

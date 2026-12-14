@@ -1002,3 +1002,38 @@ def test_bfp4_cache_pack(sp_axis, mesh_device):
         rows, _ = writes[device]
         expected[case.slot * NUM_LAYERS + case.layer, 0, rows] = expected_row.to(data.dtype)
         torch.testing.assert_close(data, expected, atol=0, rtol=0)
+
+    # Keep the same op, shape and placement. Change the bias to test non-unit
+    # exponents, both signs, half-way values, saturation, and an input where
+    # first rounding to BF8 would produce a different result (0.126953125).
+    values = torch.tensor(
+        [
+            1.9375,
+            -1.9375,
+            0,
+            0.125,
+            0.126953125,
+            -0.375,
+            0.625,
+            0.875,
+            -1.125,
+            1.375,
+            1.625,
+            1.875,
+            -0.15625,
+            0.24609375,
+            -0.123046875,
+            0.00390625,
+        ]
+    )
+    bias[64:] = (values[None, :] * torch.tensor([0.125, 1, 2, 8])[:, None]).flatten()
+    case.tt_k_norm_bias = create_ttnn_replicated(bias, mesh_device, dtype=ttnn.bfloat16)
+    case.call(round_bfp4=True)
+    oracle = ttnn.from_torch(bias.repeat(32, 1), dtype=ttnn.bfloat4_b, layout=ttnn.TILE_LAYOUT)
+    reference_row = ttnn.to_torch(oracle)[0]
+    assert reference_row[84].item() == 0.25 and reference_row[83].item() == 0
+    for device, data in case.read_cache().items():
+        expected = torch.zeros_like(data)
+        rows, _ = writes[device]
+        expected[case.slot * NUM_LAYERS + case.layer, 0, rows] = reference_row.to(data.dtype)
+        torch.testing.assert_close(data, expected, atol=0, rtol=0)

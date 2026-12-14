@@ -85,7 +85,8 @@ std::tuple<Tensor, Tensor> indexer_fused_any_rope(
     std::optional<int32_t> num_links,
     const std::optional<ttnn::DeviceComputeKernelConfig>& compute_kernel_config,
     const std::optional<std::vector<std::optional<Tensor>>>& output_tensors,
-    std::optional<int32_t> row_blocks) {
+    std::optional<int32_t> row_blocks,
+    bool round_bfp4) {
     const auto rope = rope_map_of(rope_tensors);
     const nb::gil_scoped_release release;
     return ttnn::experimental::indexer_fused(
@@ -111,7 +112,8 @@ std::tuple<Tensor, Tensor> indexer_fused_any_rope(
         num_links,
         compute_kernel_config,
         output_tensors,
-        row_blocks);
+        row_blocks,
+        round_bfp4);
 }
 
 }  // namespace
@@ -177,6 +179,7 @@ void bind_indexer_fused_operation(nb::module_& mod) {
             compute_kernel_config (ttnn.WormholeComputeKernelConfig, optional): defaults to HiFi2, fp32 DEST. HiFi2 or
                 higher and fp32_dest_acc_en=True are required.
             output_tensors (list of ttnn.Tensor or None, optional): preallocated [q, weights].
+            round_bfp4 (bool): round BF16 post-rotation keys directly to nearest-even BFP4 in the writer.
             row_blocks (int, optional): run the rows in this many passes, each holding a 1 / row_blocks share of the
                 rows in L1 (the weights are multicast once per pass). It must divide S / (32 * G). When None, the
                 fewest passes whose buffers fit the free L1: one up to about 5,120 rows per device (Kimi-K3.1) /
@@ -215,7 +218,8 @@ void bind_indexer_fused_operation(nb::module_& mod) {
             nb::arg("num_links") = nb::none(),
             nb::arg("compute_kernel_config") = nb::none(),
             nb::arg("output_tensors") = nb::none(),
-            nb::arg("row_blocks") = nb::none()),
+            nb::arg("row_blocks") = nb::none(),
+            nb::arg("round_bfp4") = false),
         ttnn::gil_held_overload_t(
             &indexer_fused_any_rope,
             nb::arg("hidden_states"),
@@ -241,7 +245,8 @@ void bind_indexer_fused_operation(nb::module_& mod) {
             nb::arg("num_links") = nb::none(),
             nb::arg("compute_kernel_config") = nb::none(),
             nb::arg("output_tensors") = nb::none(),
-            nb::arg("row_blocks") = nb::none()));
+            nb::arg("row_blocks") = nb::none(),
+            nb::arg("round_bfp4") = false));
 }
 
 }  // namespace ttnn::operations::experimental::indexer_fused

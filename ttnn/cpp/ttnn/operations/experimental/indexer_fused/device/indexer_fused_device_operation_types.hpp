@@ -38,6 +38,7 @@ struct IndexerFusedParams {
     uint32_t tp_axis = 1;
     double epsilon = 1e-6;  // packed to fp32 bits for the A compute (compile-time)
     bool rope = false;      // variant rope_hadamard (rope tensors + rotation given)
+    bool round_bfp4 = false;
     bool ring = false;      // the open fabric rings the TP axis (planner::discover_tp_fabric)
     uint32_t num_links = 1;
     tt::tt_metal::MathFidelity math_fidelity = tt::tt_metal::MathFidelity::HiFi2;

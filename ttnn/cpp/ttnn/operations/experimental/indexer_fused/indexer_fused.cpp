@@ -275,6 +275,7 @@ Resolved resolve(
     std::optional<int32_t> num_links,
     const std::optional<ttnn::DeviceComputeKernelConfig>& compute_kernel_config,
     std::optional<int32_t> row_blocks,
+    bool round_bfp4,
     const tt::tt_metal::GlobalSemaphore& ready_semaphore) {
     if ((sp_axis != 0 && sp_axis != 1) || tp_axis != 1 - sp_axis) {
         value_error(
@@ -427,6 +428,9 @@ Resolved resolve(
     const auto& cs = index_kv_cache.logical_shape();
     const bool key_format_ok =
         index_kv_cache.dtype() == DataType::BFLOAT8_B || index_kv_cache.dtype() == DataType::BFLOAT4_B;
+    if (round_bfp4 && (index_kv_cache.dtype() != DataType::BFLOAT4_B || !rope)) {
+        value_error("indexer_fused: round_bfp4 requires the rope_hadamard variant and a bfloat4_b cache");
+    }
     const bool cache_bad_before_div = !key_format_ok || index_kv_cache.layout() != Layout::TILE || cs.rank() != 4 ||
                                       cs[1] != 1 || cs[3] != D || cs[2] % tt::constants::TILE_HEIGHT != 0;
     if (num_layers <= 0) {
@@ -507,6 +511,7 @@ Resolved resolve(
         .tp_axis = static_cast<uint32_t>(tp_axis),
         .epsilon = epsilon,
         .rope = rope,
+        .round_bfp4 = round_bfp4,
         .ring = ring,
         .num_links = static_cast<uint32_t>(links),
         .math_fidelity = math_fidelity,
@@ -556,7 +561,8 @@ std::tuple<Tensor, Tensor> indexer_fused(
     std::optional<int32_t> num_links,
     const std::optional<ttnn::DeviceComputeKernelConfig>& compute_kernel_config,
     const std::optional<std::vector<std::optional<Tensor>>>& output_tensors,
-    std::optional<int32_t> row_blocks) {
+    std::optional<int32_t> row_blocks,
+    bool round_bfp4) {
     const Resolved r = resolve(
         hidden_states,
         qr,
@@ -579,6 +585,7 @@ std::tuple<Tensor, Tensor> indexer_fused(
         num_links,
         compute_kernel_config,
         row_blocks,
+        round_bfp4,
         ready_semaphore);
     std::optional<Tensor> q_output;
     std::optional<Tensor> weights_output;

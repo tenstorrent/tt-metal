@@ -87,6 +87,7 @@ struct PlanInputs {
     uint32_t num_links;
     CallDtypes dtypes;
     bool rope;
+    bool round_bfp4 = false;
 };
 
 // The values solved against free L1; they go into the attributes and the key. row_blocks: the call runs its rows in
