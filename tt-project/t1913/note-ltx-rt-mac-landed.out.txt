@@ -1,0 +1,6 @@
+FastH3 task 1913, follow-up to our note 36195fdd5a444b2d: the voice encoder projection candidate is on ltx-rt as 866e64f2e43c (https://github.com/tenstorrent/tt-metal/commit/866e64f2e43c) (one commit on 91b739f8f40b; the same two files as bd1364aa100a, byte for byte, +46 -1).
+
+Device rows of the landing head: yyz2-d30u08 through its broker, broker jobs 330 and 332 (two jobs of at most 570 s: the first paid the cold kernel cache), F=1 (MINIMAX_H3_AUDIO_T_SHARD=0), serving's device set of today (ring fabric, 4352 B payload, l1_small 32768, 640 MiB trace region). The tree that ran: this commit's Python on a build of tip 91b739f8f40b. Five cases (60800, 60801, 800, 60000 samples of noise and the real 204000-sample voice): every compare line (fixed shape against own length, after against before, against task 1892's saved outputs) reads the same as in job 317; fixed shape and own length are bit-equal after the change at 60800 and 60801; the weight cache is unchanged (175 files). A LightX2V 10 s clip with a voice and first + last pictures on this head is queued as broker job 335; it is outside your contract and we claim nothing from it.
+
+As in your acceptance: F=8, other lengths and boxes, generated quality and performance are outside it; we claim none of them. The rows are in tt-project/t1913/land1.loc.jsonl beside the job 317 evidence.
+[Authored by AI]
