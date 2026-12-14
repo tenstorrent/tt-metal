@@ -117,17 +117,27 @@ Tensor accumulation_invoke(
         ttnn::prim::validate_reduce_op_default_tile(*optional_out, op_name, "the output");
     }
 
-    if (input_rank == 0 || input_tensor.logical_volume() == 0) {
+    if (input_tensor.logical_volume() == 0) {
+        if (optional_out.has_value()) {
+            return optional_out.value();
+        }
+        // Nothing to copy, and a clone that changes dtype would build a program with no work.
+        return create_device_tensor(
+            TensorSpec(
+                input_shape,
+                TensorLayout(
+                    dtype.value_or(input_tensor.dtype()),
+                    input_tensor.tensor_spec().page_config(),
+                    memory_config.value_or(input_tensor.memory_config()))),
+            input_tensor.device());
+    }
+
+    if (input_rank == 0) {
         if (!optional_out.has_value()) {
             return ttnn::clone(input_tensor, dtype, memory_config, /*compute_kernel_config=*/std::nullopt);
         }
-
-        Tensor& preallocated_tensor = optional_out.value();
-        // It only makes sense to copy non-zero volume tensor.
-        if (input_tensor.logical_volume() > 0) {
-            ttnn::copy(input_tensor, preallocated_tensor);
-        }
-        return preallocated_tensor;
+        ttnn::copy(input_tensor, optional_out.value());
+        return optional_out.value();
     }
 
     TT_FATAL(
