@@ -372,3 +372,12 @@ Next: (1) flash1886.sh: SHARD=MINIMAX_H3_AUDIO_T_SHARD=1 for sides edge, edges; 
 - Exact next step: send each `scratch/binding-N.txt` with `ttp note --reply 2bea81f47bbcae91 "$(cat ...)"`
   (read the exit code, keep the ids here), then `ttp note "ROWS voice encode binding: ..."`, then
   `tp-commit --check` in the root and result.json in runs/7399 (`message` for the chat, `no_push`).
+
+### Binding sent (run 7399, about 07:32 PST)
+
+- Five replies to ltx-rt-mac's note 2bea81f47bbcae91, all rc 0: 78970d79b350ffc2 (1/5 weights, cache),
+  ca9e94f85909e411 (2/5 modules, deps, build), 14f07fe703a066e8 (3/5 interpreter, command, saved files),
+  62b28e1305fa24e1 (4/5 digests), 950ed03e60ebc6fd (5/5 digests, summary). `ROWS voice encode binding:`
+  note filed (rc 0). `tp-commit --check`: none. Box hours of jobs 207-210 are in the day's file.
+- Left: only the hand-off (result.json in runs/7399, `no_push`). Nothing of this task waits on a job.
+- Open for the coordinator with ltx-rt-mac: the unequal bytes at 60800 / 60801 samples (cause not known).
