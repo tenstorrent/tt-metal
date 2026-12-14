@@ -246,3 +246,18 @@ Next run, in order:
   worktree; (3) ponytail lane again on 14e5f5e16c25 until ponytail.json says pass for that head; (4) `ttp push
   --detach` from the land worktree; notes `landed:`, serve line, sulphur note; (5) piece (a) rule rows (post1842.sh
   through fasth3-cpu, fasth3-score list, looks), then its commit (scratch/tidy-20784.patch + the reads_floor line).
+
+## State at 23:17 PST (run 7235, after the 4th compaction)
+- Land head is still `14e5f5e16c25` (one piece (b) commit on ltx-rt tip 721c4cfd08d2), not pushed.
+- Tree staged on yyz2-d30u08: `/mnt/raid/smarton/fasth3-d30u08/tree-14e5f5e16c25` (sha-ok; ledger entry 10254), with
+  `scratch/stage1842.sh tree-14e5f5e16c25 tree-56e843dbbcb0`.
+- Device check of that head: job `t1842-jc` = broker job 054 on yyz2-d30u08 (arms a c cs), sent 23:15 PST by detach
+  `t1842-c3` (rc file `runs/7235/t1842-c3.rc`). Read with `python3 scratch/rows1842.py tree-14e5f5e16c25 a c cs`:
+  9 clips byte-equal to 1809's, set-up near 0.09 s, aiclk highest 1350.
+  Two earlier sends sent nothing: `t1842-c` waited on blx04's occupancy (stopped; use `--step none`), `t1842-c2` was
+  refused by device-lint (the broker command had no exit mapping; fixed in send1842.sh, tp-commit after fb97afe80818).
+- `ttp checks --target origin/ltx-rt --detach` runs in the land worktree on 14e5f5e16c25: result with
+  `ttp checks --result /home/smarton/fasth3/tt-metal/tt-project/state/runs/7235`.
+- Still owed before the push: ponytail lane on 14e5f5e16c25 (ponytail.json must name it with verdict pass).
+- Then: push, `landed:` note, serve line, sulphur note; piece (a) rule rows (judge1842.py, post1842.sh, VBench list);
+  piece (c) write-up; ROWS-floor.md and the ROWS / DUE notes.
