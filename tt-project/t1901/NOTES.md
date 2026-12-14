@@ -26,7 +26,19 @@ no_push. One timing job (two at most) on yyz2-d30u08 through tt-buddy's broker w
   (check: `tt-project/harness/bin/ttp detach --check tt-project/state/runs/7420/t1901-a1.rc`). `ttp obligation progress o937` recorded.
 - On the box: rows in t1901/out/a1/{results,setup}.jsonl, run log t1901/jobs/a1.log, quiet rows in
   /mnt/raid/smarton/fasth3-d30u08/quiet/rows.log. Exit 0 = all 12 clips, 7 = stopped on time (rows kept), 75 = nothing opened.
-- Next: (a) task 1893's table corrections (counts and seeds only) in /home/smarton/fasth3/private/best-timings/FRESH-INPUT.md
+- 08:58 PST: (a) is DONE: FRESH-INPUT.md corrected (counts and seeds only; line 'Correction 08:56 PST 12-14'), answer sent
+  as note 981d9335eb81af9f (reply to 15de16499ccfef3b). Do not redo.
+- 08:59 PST: read1901.py written (`python3 tt-project/t1901/read1901.py tt-project/t1901/out/a1/results.jsonl [quiet rows.log]`).
+  Second-arm option written LOCALLY ONLY (drive1901.py T1901_MESH=serving, r1901.sh fifth argument `serving`): the box still
+  holds a1's copies (commit 336fe8955b09). For the second arm: scp drive1901.py and box/r1901.sh to
+  yyz2-d30u08:/mnt/raid/smarton/fasth3-d30u08/t1901/ (after a1 has ended), then send.sh run ... 1901 a2 570 ... --
+  bash /mnt/raid/smarton/fasth3-d30u08/t1901/r1901.sh a2 plan-a1.json fl flash serving. Only if a1 shows no returning cost.
+- Broker at 08:58 PST: job 251 (task 1891) running since 08:52, 252 (task 1900) next, then 253 (mine): start by about
+  09:10 PST, end by about 09:20 PST. Host load 10.6 (the quiet gate waits up to 150 s, rows then say clean: no).
+- Fetch after the end: `mkdir -p tt-project/t1901/out/a1 && scp yyz2-d30u08:/mnt/raid/smarton/fasth3-d30u08/t1901/out/a1/{results,setup}.jsonl
+  yyz2-d30u08:/mnt/raid/smarton/fasth3-d30u08/t1901/jobs/a1.log tt-project/t1901/out/a1/` and the lines of
+  /mnt/raid/smarton/fasth3-d30u08/quiet/rows.log that name 1901.
+- Next: [(a) done] (a) task 1893's table corrections (counts and seeds only) in /home/smarton/fasth3/private/best-timings/FRESH-INPUT.md
   and the answer by `ttp note --reply 15de16499ccfef3b`; (b) when a1 has ended: copy out/a1 + jobs/a1.log to
   tt-project/t1901/out/a1/, write read1901.py (after t1893/read1893.py): per clip wall, before forward 1 by stage, each
   forward, decodes, new programs, loads, frees, trace releases, device memory, load, chip clock, clean, digests;

@@ -514,7 +514,18 @@ def _run(mesh_device):
         logger.info(f"T1901 ROW {json.dumps(row)}")
 
 
-@pytest.mark.parametrize(("mesh_device", "device_params"), GALAXY_MESHES[:1], indirect=["mesh_device", "device_params"])
+_MESHES = GALAXY_MESHES[:1]
+if os.environ.get("T1901_MESH") == "serving":
+    # The second arm: the serving worker's device parameters (as task 1891's job g4): the fabric's default packet payload
+    # (4352 B; the tree's test row asks for 8192 B), l1_small_size 32768 (the row: 65536), its 640 MiB trace region.
+    from models.tt_dit.utils.test import ring_params
+
+    _MESHES = [
+        pytest.param((4, 8), {**ring_params, "trace_region_size": 640 << 20, "l1_small_size": 32768}, id="4x8_serving")
+    ]
+
+
+@pytest.mark.parametrize(("mesh_device", "device_params"), _MESHES, indirect=["mesh_device", "device_params"])
 def test_t1901(mesh_device):
     signal.signal(signal.SIGTERM, lambda *_: (ROOT / "stop").touch())
     _run(mesh_device)

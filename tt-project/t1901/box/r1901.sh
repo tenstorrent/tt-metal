@@ -1,15 +1,17 @@
 #!/bin/bash
-# tt-project/t1901/box/r1901.sh <job> <plan file> <fl|ref> [flash|lightx2v|erosmax]: one timing job of task 1901 on
+# tt-project/t1901/box/r1901.sh <job> <plan file> <fl|ref> [flash|lightx2v|erosmax] [serving]: one timing job of task 1901 on
 # yyz2-d30u08: job kinds alternated in one process (first + last, text, first + last, ...).
 # The broker kit runs it (templates/broker-box/send.sh -> job.sh -> quiet.sh job -> this); it opens the device only
 # inside that broker job. One model load (HyperFlow H3 Flash, tree c1386094baad over build a29b7b89691c, 10 s
 # 1344x768, 4 forwards dense, tree defaults, the switches serving sets), the clips of the plan file (drive1901.py),
 # then the kit's fresh rows (fresh_rows.py). From task 1893's r1893.sh; no lock or holder check of its own (job.sh's).
+# A fifth argument `serving` opens the mesh with the serving worker's device parameters (the second arm: the fabric's
+# default 4352 B packet payload, l1_small 32768, a 640 MiB trace region, as task 1891's job g4).
 # Codes: 0 all clips; 7 stopped on time (rows so far are kept; a re-send starts the plan again); 75 nothing opened.
 set -u
 T=/mnt/raid/smarton/fasth3-d30u08
 K=$T/t1901 W=$T/tree-c1386094baad B=$T/build-a29b7b89691c F=/mnt/raid/smarton/fasth3-t1793/flash
-JOB=${1:?job name} PLAN=$K/${2:?plan file} MODE=${3:?fl or ref} MODEL=${4:-flash}
+JOB=${1:?job name} PLAN=$K/${2:?plan file} MODE=${3:?fl or ref} MODEL=${4:-flash} MESH=${5:-}
 AD=$T/models/lightx2v-h3-turbo/minimax_h3_fl2v_turbo_4step_v1.3_768p_bf16.safetensors
 V1T=$T/models/v1/v1t.safetensors UP=$T/models/upscaler/upscaler.safetensors
 case $MODEL in
@@ -47,7 +49,7 @@ env -i PATH=$T/venv/bin:/usr/local/bin:/usr/bin:/bin HOME=$K/home TMPDIR=$T/tmp/
   LD_LIBRARY_PATH=$B/build_Release/lib TT_METAL_HOME=$B TT_METAL_KERNEL_PATH=$W PYTHONPATH=$W:$B/ttnn:$B/tools PYTHONDONTWRITEBYTECODE=1 \
   HF_HUB_OFFLINE=1 TT_METAL_CACHE=$T/cache/jit TT_DIT_CACHE_DIR=$T/cache/dit $MASK \
   MINIMAX_H3_MODEL_PATH=$T/models/minimax-h3 MINIMAX_H3_DYNAMIC_LENGTH=0 LTX_TRACED=1 MINIMAX_H3_WARMUP_SKIP_DECODE_WARM=1 $extra \
-  $mextra T1901_MODEL=$MODEL T1809_ROOT=$O T1809_MODE=$MODE T1809_ARM=$JOB T1901_PLAN=$PLAN \
+  $mextra T1901_MODEL=$MODEL T1901_MESH=$MESH T1809_ROOT=$O T1809_MODE=$MODE T1809_ARM=$JOB T1901_PLAN=$PLAN \
   T1809_DEADLINE=$((now + left - 30)) T1809_SHA=$SHA T1809_JOB=${BROKER_JOB_TAG:-$JOB} \
   QUIET_SH=${QUIET_SH:-} QUIET_DIR=${QUIET_DIR:-} QUIET_TAG=${QUIET_TAG:-} \
   nice -n 5 timeout --foreground -k 10 $((left + 25)) $T/venv/bin/python -u -m pytest -c $W/pytest.ini --rootdir=$W -p conftest \
