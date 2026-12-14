@@ -38,6 +38,8 @@ from models.tt_dit.tests.models.openvdn.common import (
     BF16_PCC,
     BF16_RMSE,
     CHUNK,
+    DENSE_PCC,
+    DENSE_RMSE,
     GLOBAL_ROWS_RMSE,
     RADIUS,
     Packing,
@@ -160,6 +162,11 @@ def test_hybrid_attention_mesh(mesh_device: ttnn.MeshDevice) -> None:
 
         vs, ve = ref_layout.video_start, ref_layout.video_end
         name = f"hybrid_attention[text{num_text}-f{num_frames}]"
+        if tt_model.full_cover(tt_layout):
+            check(f"{name}_video_rows", out[vs:ve], expected[vs:ve], pcc=DENSE_PCC, rmse=DENSE_RMSE)
+            check(f"{name}_global_rows", out[:vs], expected[:vs], pcc=DENSE_PCC, rmse=DENSE_RMSE)
+            check(name, out, expected, pcc=DENSE_PCC, rmse=DENSE_RMSE)
+            continue
         check(name, out, expected, pcc=BF16_PCC, rmse=BF16_RMSE)
         check(f"{name}_video_rows", out[vs:ve], expected[vs:ve], pcc=BF16_PCC, rmse=BF16_RMSE)
         check(f"{name}_global_rows", out[:vs], expected[:vs], pcc=BF16_PCC, rmse=GLOBAL_ROWS_RMSE)

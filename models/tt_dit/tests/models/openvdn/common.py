@@ -26,6 +26,11 @@ BF16_PCC, BF16_RMSE = 0.9999, 0.01
 # whole sequence with bf16 q/k/v; the floor is that bf16 dense softmax (HiFi4 H3 projections do not move it), and the
 # stock H3 attention, dense for every row, is further from the reference on the same inputs.
 GLOBAL_ROWS_RMSE = 0.02
+# LOWERED, for a layout every window covers whole (10 frames or fewer): the output is then the dense softmax alone,
+# every row over the whole sequence at H3's own SDPA setting, with no linear readout to dilute its error. Measured
+# PCC 0.99969, RMSE/std 2.6 %; the stock dense H3 attention measures PCC 0.9997 on its own test
+# (`test_minimax_h3_attention`). The bug this case guards against (the readout added anyway) scores PCC 0.09.
+DENSE_PCC, DENSE_RMSE = 0.9995, 0.03
 
 CHUNK, RADIUS = 5, 1  # the released checkpoints: c1 window, anchor frames dense both ways
 TP_AXIS, SP_AXIS = 0, 1
