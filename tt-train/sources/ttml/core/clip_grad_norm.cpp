@@ -102,6 +102,13 @@ autograd::TensorPtr clip_grad_norm(
     if (groups.empty()) {
         throw std::logic_error("clip_grad_norm: no gradients to clip");
     }
+    // The gathers and error_if_nonfinite's read-back have only run on one host's mesh, so a mesh with devices on other
+    // hosts is refused rather than clipped by a norm that could miss their pieces.
+    const auto* mesh = groups.begin()->second.front().device();
+    if (distributed::spans_several_hosts(mesh->shape(), mesh->get_view().get_local_mesh_coord_range())) {
+        throw std::logic_error(
+            "clip_grad_norm: the gradients' mesh has devices on other hosts, which clipping does not support yet");
+    }
 
     // Each group's Sum[|g|^p] per device, gathered over the axes its gradients are sharded on: the gathered pieces add
     // up to the group's sum, while along the other axes each device holds a copy that is counted once. clip_grads adds
