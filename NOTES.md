@@ -724,3 +724,23 @@ Exact next step: write the split and its CPU test (tests under models/tt_dit/tes
   again), note `landed:`, serve file line 1 by rename, replies (`--reply 7879e336769ab439`, `--reply aeee52ee9f426306`),
   one 18-clip line job on the landed head, receipt o932. Then the Flash clip and the preset commit.
   A hang: send nothing more, copy cwd/generated/inspector, never reset the box.
+
+## State at 10:58 PST 12-14 (run 7459, after the 4th compaction)
+
+- Chain `t1891-fix3` runs: f1c = broker job 289 started 10:52:37 PST, 7 clips at 311 s (ring, 4352 B, split on by key), no hang so far.
+  Behind it in the queue: task 1899's sa1 (292), task 1908's a1 (293); my chain waits for task 1908's jobs (order o939).
+- Flash matched clip (10:38 PST update, item 2), design, not yet written:
+  - `T1891_MODEL=flash` in drive1891.py: `pf.MiniMaxH3FlashPipeline.create_pipeline(mesh_device=..., weights_dir=..., task="ref2va",
+    dit_fsdp=False, vae_output_type="yuv420", warmup=WARMUP, flash_path=$T1891_FLASH)`, `num_inference_steps=pf.FLASH_DEFAULT_FORWARDS + 1` (6 + 1),
+    inputs `/mnt/raid/smarton/fasth3-t1793/in/voice/{voice.wav,first.png,last.png,prompt.txt}` (voice [2, 204000] at 32000 Hz = 255 hops),
+    Flash weights `/mnt/raid/smarton/fasth3-t1793/flash`; 1 clip an arm; same set-up order as the LightX2V jobs; `T1891_MESH=line`; quiet.
+  - Flash sends the voice at its own length (`_reference_audio_pad_to_max_duration = False`, pipeline_minimax_h3_flash.py line 286).
+  - Encoder `forward(waveform_BCT)` returns (mean, logs) as host tensors (encoder_minimax_h3_audio.py lines 464-536).
+  - Arms: `boff` = base tree c1386094baad with the key =0; `off` = fix tree, key =0; `on1` = fix tree, key =1. Two jobs (three arms with
+    trace set-up do not fit 540 s): fA = boff,off and fB = off,on1; candidate off is the bridge. Never on1 on the base tree (the old hang).
+  - Each arm dumps arrays (encoder mean, logs, input waveform; ref rows; start rows; final rows; frames; sound) with sha256, shape, dtype;
+    a later arm compares with earlier dumps and writes mismatch counts. One identity row an arm (tree COMMIT, loaded source shas, build
+    `.so` shas, driver shas, Flash weights manifest of task 1906 `weights.json`, payload readback, mesh set, split flag, t_factor).
+  - New file names on the box (drive1891f.py, job1891f.sh) so the running chain's files stay untouched; a follow-on detached chain sends
+    fA, fB only after `CHAINFIX done`.
+- Next: write that, CPU syntax check, copy to the box, start the follow-on chain; read f1c .. f4 rows; ROWS note; land 6302bd345d64.
