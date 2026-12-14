@@ -19,6 +19,7 @@
 #include <utility>
 #include <variant>
 #include <vector>
+#include <tuple>
 #include <algorithm>
 
 #include <tt-metalium/data_formats/bfloat16.hpp>
@@ -1293,31 +1294,36 @@ void run_matmul_block_resident(
     ASSERT_TRUE(pass);
 }
 
-// Pairs validate_matmul_tensor_shapes_ accepts, incl. Blackhole custom_mm's 1/8x32 in0 with 32x32 and
-// 32x16 in1. (rt, ct, kt): one tile; K accumulation; reuse_a over several output tiles; !reuse_a.
-void run_tiny_matmul_sweep(const std::shared_ptr<distributed::MeshDevice>& mesh_device, bool no_mop) {
-    using Tile2 = std::array<std::uint32_t, 2>;
-    const std::vector<std::pair<Tile2, Tile2>> shapes = {
+// in0/in1 shape pairs validate_matmul_tensor_shapes_ accepts, incl. Blackhole custom_mm's 1/8x32 in0
+// with 32x32 and 32x16 in1.
+std::vector<std::pair<std::array<std::uint32_t, 2>, std::array<std::uint32_t, 2>>> tiny_matmul_shapes() {
+    return {
         {{32, 32}, {32, 32}},
         {{1, 32}, {32, 32}},
         {{8, 32}, {32, 16}},
         {{16, 16}, {16, 16}},
         {{32, 16}, {16, 32}},
     };
+}
+
+// (rt, ct, kt): one tile; K accumulation; reuse_a over several output tiles; !reuse_a.
+void run_tiny_matmul(
+    const std::shared_ptr<distributed::MeshDevice>& mesh_device,
+    std::array<std::uint32_t, 2> in0_tile,
+    std::array<std::uint32_t, 2> in1_tile,
+    bool no_mop) {
     const std::vector<std::array<std::uint32_t, 3>> dims = {{1, 1, 1}, {1, 1, 2}, {2, 2, 2}, {2, 4, 2}, {4, 2, 2}};
-    for (const auto& [in0_tile, in1_tile] : shapes) {
-        for (const auto& [rt, ct, kt] : dims) {
-            run_matmul_block_resident(
-                mesh_device,
-                MatmulConfig{
-                    .rt_dim = rt,
-                    .ct_dim = ct,
-                    .kt_dim = kt,
-                    .in0_tile = in0_tile,
-                    .in1_tile = in1_tile,
-                    .no_mop = no_mop,
-                });
-        }
+    for (const auto& [rt, ct, kt] : dims) {
+        run_matmul_block_resident(
+            mesh_device,
+            MatmulConfig{
+                .rt_dim = rt,
+                .ct_dim = ct,
+                .kt_dim = kt,
+                .in0_tile = in0_tile,
+                .in1_tile = in1_tile,
+                .no_mop = no_mop,
+            });
     }
 }
 
@@ -1520,12 +1526,20 @@ TEST_F(LLKBlackholeSingleCardFixture, TensixMatmulBlockIdFreeGolden) {
 }
 
 // Tiny tiles through the Compute API: the operand shapes come from the DFB tile metadata.
-TEST_F(LLKQuasarMeshDeviceSingleCardFixture, TensixTestSingleCoreComputeMatmulTinyTiles) {
-    unit_tests::compute::matmul::run_tiny_matmul_sweep(this->devices_.at(0), false /*no_mop*/);
+// One test per shape pair and kernel (false = MOP, true = no-MOP).
+class MatmulTinyTilesFixture
+    : public LLKQuasarMeshDeviceSingleCardFixture,
+      public ::testing::WithParamInterface<
+          std::tuple<std::pair<std::array<std::uint32_t, 2>, std::array<std::uint32_t, 2>>, bool>> {};
+
+TEST_P(MatmulTinyTilesFixture, TensixTestSingleCoreComputeMatmulTinyTiles) {
+    const auto& [shapes, no_mop] = GetParam();
+    unit_tests::compute::matmul::run_tiny_matmul(this->devices_.at(0), shapes.first, shapes.second, no_mop);
 }
 
-TEST_F(LLKQuasarMeshDeviceSingleCardFixture, TensixTestSingleCoreComputeMatmulNoMopTinyTiles) {
-    unit_tests::compute::matmul::run_tiny_matmul_sweep(this->devices_.at(0), true /*no_mop*/);
-}
+INSTANTIATE_TEST_SUITE_P(
+    Quasar,
+    MatmulTinyTilesFixture,
+    ::testing::Combine(::testing::ValuesIn(unit_tests::compute::matmul::tiny_matmul_shapes()), ::testing::Bool()));
 
 }  // namespace tt::tt_metal
