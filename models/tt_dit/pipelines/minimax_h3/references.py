@@ -214,7 +214,7 @@ def pad_waveform_to_max_duration(waveform: torch.Tensor) -> torch.Tensor:
     """Right-pad a waveform with zeros to the one fixed encode length, 604 hops.
 
     The pad is not free: the encoder's convs read it as sound, not as their own padding at the waveform's end, so
-    the last rows kept after the trim differ from an encode at the waveform's own length (15 of 255 on a 4.25 s
+    the last rows kept after the trim differ from an encode at the waveform's own length (15 of 255 on a 6.375 s
     voice). :func:`pad_waveform_to_hop` is the encode the audio VAE's own `encode` does.
     """
     samples = waveform.shape[-1]
