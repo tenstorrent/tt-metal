@@ -33,7 +33,7 @@ enum class SparseKVFormat : uint8_t {
 //   indices [1, 1, S, TOPK] uint32 ROW_MAJOR (0xFFFFFFFF = masked; sentinels are a contiguous tail)
 //   v_dim   width of V (leading v_dim cols of the K_DIM-wide cache); the output width.
 //   kv_format explicitly identifies the KV representation and must agree with its dtype and logical width.
-// Returns out [1, H, S, v_dim] ROW_MAJOR; the output dtype MATCHES q (bf16 q -> bf16 out, fp8 q -> fp8 out).
+// Returns BF16 row-major output of shape [1, H, S, v_dim] for either Q dtype.
 // (K_DIM is taken from q/kv; scale defaults to K_DIM**-0.5.)
 //
 // cache_batch_idx: when set, kv is a shared [B, 1, T, K_DIM] cache and this selects the batch slot to attend
@@ -53,30 +53,6 @@ enum class SparseKVFormat : uint8_t {
 //   block_cyclic_cache_tp_sharded : true = the cache is striped across ALL sp*tp devices (linear chip = sp_coord*tp
 //                             + tp_coord), so stripes = sp*tp and per-stripe chunk = chunk_local/tp.
 //
-// high_precision (bring-up fork option, default false = the source program): keep the flash running state that is
-// L1-accumulated across k_chunks (output and row-sum ping-pong CBs) in Float32 instead of bf16, and compute the
-// softmax exp exactly (the source always uses the fast approximate exp there; the scale then multiplies in as a
-// bf16 immediate, rounded to nearest). Needs fp32_dest_acc_en, bf16 q and a BF16 kv. An attention_sink is
-// supported (its exp uses the same rounded-to-nearest bf16 scale).
-//
-// fp32_output (bring-up fork option, default false = output in q's dtype; needs high_precision): return the
-// normalized output in Float32 (the fp32 DEST value, untilized exactly) instead of rounding it to bf16.
-//
-// fp32_scores (bring-up fork option, default false = bf16 scores / probabilities; needs high_precision and
-// fp32_output): keep the scores Q@Kᵀ and the softmax probabilities (the operand of probs@V) in a Float32 CB instead
-// of rounding them to bf16, and accept a FLOAT32 q (tilized to a Float32 CB). The FPU reads Float32 operands at TF32
-// by truncation (a coherent bias), so every Float32 value it reads later is rounded to TF32 to nearest-even in DEST
-// (SFPU, pack thread) before it is packed: the scores, the probabilities, the running output (probs@V), the row-sum
-// (summed in DEST when a k_chunk's key tiles fit DEST) and 1/sum. A Float32 q is read as given (round it first). The
-// running max stays bf16 (it is subtracted from the scores and the sink alike).
-//
-// bf16_probs (bring-up fork option, default false = TF32 probabilities and a bf16 running max; needs fp32_scores and
-// a bf16 q): DeepSeek's sparse_attn kernel precision. The running max is Float32 (the max score's probability is
-// exp(0) = 1); the row-sum is summed from the TF32 probabilities; then the probabilities are rounded to bf16
-// (nearest-even) in DEST, in place, before probs@V (the Float32 CB holds bf16 values, which the FPU reads exactly).
-// fp32_output may be false: the output is then rounded to bf16 by the packer (the kernel's bf16 output). The flash
-// correction (more than one k_chunk) stays bf16.
-//
 // kv_format ROW_BFP4 (bring-up fork option, deepseek_v41_flash_d_p 4-bit compressed KV): kv is [B,1,T,320] uint8
 // ROW_MAJOR bfloat4_b row records (K_DIM 512: the 32 shared exponents twice, then 256 bytes of nibbles; written by
 // ttnn.bringup.ds41.ckv_bfp4) and kv_window [1,1,Tw,K_DIM] bf16 ROW_MAJOR. The index list is [window k_chunk | top-k]:
@@ -84,7 +60,7 @@ enum class SparseKVFormat : uint8_t {
 // none valid is allowed). A top-k chunk's rows are gathered by plain NoC reads into a row-major bfloat4_b block
 // (exponents | nibbles) that the unpacker turns into bfloat4_b K tiles (one UNPACR a face row, datacopy, pack): no
 // data-movement RISC byte work, no scale multiply; the window chunk is tilized in bf16 as with BF16. bf16 q only; K_DIM
-// 512; not with block_cyclic or high_precision. kv_window may instead be [1,1,Tw,576] uint8 bfloat8_b row records (the
+// 512; not with block_cyclic. kv_window may instead be [1,1,Tw,576] uint8 bfloat8_b row records (the
 // 32 shared exponents twice, then 512 sign-magnitude bytes; ttnn.bringup.ds41.ckv_bfp4(dtype=bfloat8_b)): the window
 // chunk is then read like the top-k chunks into bfloat8_b K tiles.
 //
@@ -102,7 +78,9 @@ enum class SparseKVFormat : uint8_t {
 // Scaled FP8 cache: pass SparseKVFormat::SCALED_FP8 and one byte-addressed fp8_e4m3 tensor with each token row packed
 // as [v_dim FP8 latent bytes | v_dim/128 FP32 scales | K_DIM-v_dim BF16 RoPE values]. For the DSA 512+64 geometry this
 // is 656 logical bytes. Sparse gather writes each selected packed row once into a shared L1 allocation; compute reads
-// aliased FP8-latent and BF16-RoPE views and applies the scales while tilizing.
+// aliased FP8-latent and BF16-RoPE views and applies the scales while tilizing. Every scale must be a power of two from
+// 2^-23 to 2^7 (per_token_cast_to_fp8 with round_scale_to_power_of_two=True, block max |x| at most 57344). The op
+// does not check this; other scales give incorrect output.
 ttnn::Tensor sparse_sdpa(
     const ttnn::Tensor& q,
     const ttnn::Tensor& kv,
@@ -119,10 +97,6 @@ ttnn::Tensor sparse_sdpa(
     const std::optional<ttnn::Tensor>& attention_sink = std::nullopt,
     const std::optional<tt::tt_metal::CoreRangeSet>& sub_core_grids = std::nullopt,
     const std::optional<tt::tt_metal::MemoryConfig>& memory_config = std::nullopt,
-    bool high_precision = false,
-    bool fp32_output = false,
-    bool fp32_scores = false,
-    bool bf16_probs = false,
     const std::optional<ttnn::Tensor>& kv_window = std::nullopt,
     // Bring-up fork option (deepseek_v41_flash_d_p FIX.15): the worker grid (sub_core_grids, or the first sub-device's
     // cores) cut to the rectangle (0, 0) .. (max_grid.x - 1, max_grid.y - 1).

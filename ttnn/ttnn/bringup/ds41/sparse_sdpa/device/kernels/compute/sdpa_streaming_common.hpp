@@ -61,14 +61,6 @@ ALWI void sdpa_pv_mm_setup(
     }
 }
 
-/**
- * full_tiles (default false: the stock call): the operands are full 32x32 tiles and a CB id may be chosen at run time
- * (sparse_sdpa's K chunk, cb_k = bfp4_chunk ? cb_k4 : cb_k8). Since d8954a394ca (#67131, lltt::replay -> TTI_REPLAY)
- * the no-mop matmul's replay length is an instruction immediate that matmul_block_no_mop derives from the operand
- * CBs' tile geometry, so a runtime CB id does not compile. With full_tiles the math takes the full-tile geometry
- * (the LLK's defaults: the replay matmul_block_no_mop derives for 32x32 CBs) and the unpack the real CBs.
- */
-template <bool full_tiles = false>
 ALWI void sdpa_matmul_block_no_mop(
     uint32_t in0_cb,
     uint32_t in1_cb,
@@ -79,14 +71,7 @@ ALWI void sdpa_matmul_block_no_mop(
     uint32_t ct_dim,
     uint32_t rt_dim,
     uint32_t kt_dim) {
-    if constexpr (full_tiles) {
-        UNPACK((llk_unpack_AB_matmul(in0_cb, in1_cb, in0_index, in1_index, ct_dim, rt_dim, kt_dim)));
-        if constexpr (sdpa_matmul_fidelity_set) {
-            MATH((_llk_math_matmul_no_mop_<sdpa_matmul_fidelity, MM_THROTTLE>(idst, ct_dim, rt_dim)));
-        } else {
-            MATH((_llk_math_matmul_no_mop_<MATH_FIDELITY, MM_THROTTLE>(idst, ct_dim, rt_dim)));
-        }
-    } else if constexpr (sdpa_matmul_fidelity_set) {
+    if constexpr (sdpa_matmul_fidelity_set) {
         matmul_block_no_mop_fidelity<sdpa_matmul_fidelity>(
             in0_cb, in1_cb, in0_index, in1_index, idst, transpose, ct_dim, rt_dim, kt_dim);
     } else {
@@ -466,14 +451,6 @@ static __attribute__((noinline, noclone)) void normalize_row_streaming(
             // Pack format follows scratch_cb for the reciprocal intermediate. The old/new form folds away
             // when scratch and normalized output formats match, and reconfigures after rows that packed output.
             sdpa_maybe_pack_reconfig_data_format<normalized_out_cb, scratch_cb>();
-#ifdef SPARSE_SDPA_HIGH_PRECISION
-            reconfig_data_format(col_identity_cb, cur_sum_cb);  // srcA identity (bf16), srcB Float32 sum
-#endif
-#ifdef SPARSE_SDPA_FP32_OUTPUT
-            // the packer is in the bf16 state here (high_precision restores it after the running-state packs), and
-            // the compile-time check above skips the change when normalized_out_cb is Float32 like scratch_cb
-            pack_reconfig_data_format(scratch_cb);
-#endif
 
             CircularBuffer(col_identity_cb).wait_front(N);
             CircularBuffer(cur_sum_cb).wait_front(1);
@@ -491,10 +468,6 @@ static __attribute__((noinline, noclone)) void normalize_row_streaming(
                 sdpa_maybe_reconfig_data_format<col_identity_cb, scratch_cb, scratch_cb, cb_attention_sink>();
                 if constexpr (sink_per_row) {
                     // Sparse SDPA packs different heads in each row; both inputs hold a first-column vector.
-#ifdef SPARSE_SDPA_HIGH_PRECISION
-                    // srcB is the Float32 row-sum here (see above); the max and the sink are bf16
-                    reconfig_data_format(cur_max_cb_rt, cb_attention_sink);
-#endif
                     sub_init(cur_max_cb_rt, cb_attention_sink);
                     sub_tiles(cur_max_cb_rt, cb_attention_sink, sink_row_offset + s, sink_row_offset + s, 1);
                 } else {
@@ -505,13 +478,7 @@ static __attribute__((noinline, noclone)) void normalize_row_streaming(
                 // The custom first-column exp needs generic unary SFPU addrmod state, but not the
                 // Blackhole approximate exp_init macro/replay setup used by exp_tile<true>.
                 MATH((llk_math_eltwise_unary_sfpu_init<SfpuType::exponential, DST_ACCUM_MODE>()));
-#ifdef SPARSE_SDPA_HIGH_PRECISION
-                // the scale the scores' exact exp uses (sub_exp_block_bcast_cols): bf16, rounded to nearest
-                constexpr uint16_t scale_bf16 =
-                    static_cast<uint16_t>((scale_fp32 + 0x7FFFu + ((scale_fp32 >> 16) & 1u)) >> 16);
-#else
                 constexpr uint16_t scale_bf16 = scale_fp32 >> 16;
-#endif
                 constexpr uint16_t negated_scale_bf16 = scale_bf16 ^ 0x8000;
                 MATH((exp_tile_first_column<EXP_APPROX_MODE, negated_scale_bf16>(1)));
                 add_binary_tile_init();
@@ -527,11 +494,6 @@ static __attribute__((noinline, noclone)) void normalize_row_streaming(
             tile_regs_commit();
 
             tile_regs_wait();
-#ifdef SPARSE_SDPA_FP32_SCORES
-            // sparse_sdpa fp32_scores: 1/sum rounded to TF32 (nearest); the normalize multiply reads it via the FPU
-            round_tf32_packthread_tile(0);
-            PACK(TTI_STALLWAIT(p_stall::STALL_PACK, p_stall::WAIT_SFPU));
-#endif
             pack_tile(0, scratch_cb);
             tile_regs_release();
             CircularBuffer(scratch_cb).push_back(1);
@@ -545,9 +507,6 @@ static __attribute__((noinline, noclone)) void normalize_row_streaming(
             MaybeDeviceZoneScopedN(profiling_enabled, "NORM_MUL_BCAST");
             constexpr uint32_t batch = (head_dim_t_ < dst_size) ? head_dim_t_ : dst_size;
             mul_bcast_cols_init(cur_out_cb, scratch_cb);
-#ifdef SPARSE_SDPA_HIGH_PRECISION
-            reconfig_data_format(cur_out_cb, scratch_cb);  // srcA Float32 out, srcB bf16 1/sum
-#endif
             // Pack output to normalized_out_cb; old/new skips when it has the same format as scratch.
             sdpa_maybe_pack_reconfig_data_format<scratch_cb, normalized_out_cb>();
             CircularBuffer(cur_out_cb).wait_front(head_dim_t_);
@@ -580,9 +539,4 @@ static __attribute__((noinline, noclone)) void normalize_row_streaming(
     // format (e.g. Bfp8 output dtype), the format register stays Bfp8 and the next
     // pack to a F16b CB writes garbage that's later mis-decoded by F16b unpacks.
     sdpa_maybe_pack_reconfig_data_format<normalized_out_cb, scratch_cb>();
-#ifdef SPARSE_SDPA_HIGH_PRECISION
-    // scratch and the running state are Float32 here: go back to the bf16 unpack / pack state (identity is bf16)
-    reconfig_data_format(col_identity_cb, col_identity_cb);
-    pack_reconfig_data_format(col_identity_cb);
-#endif
 }

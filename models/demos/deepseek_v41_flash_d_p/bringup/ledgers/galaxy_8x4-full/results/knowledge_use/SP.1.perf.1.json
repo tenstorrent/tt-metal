@@ -1,0 +1,92 @@
+{
+ "used": [
+  {
+   "id": "DS41-559",
+   "how": "mechanical-copied the base (d8954a394ca) as well as main through fork_op.rewrite and checked it equals the fork on every untouched file before git merge-file",
+   "traced": null,
+   "cited": true
+  },
+  {
+   "id": "DS41-414",
+   "how": "knew main's no-mop matmul replay length is an immediate, so the run-time K CB of ROW_BFP4 unpacks from the chunk's CB while MATH takes cb_k_in's geometry (DS41-562)",
+   "traced": true,
+   "cited": false
+  },
+  {
+   "id": "DS41-425",
+   "how": "the new request word (window) is written on every gather request (send_gather_request sets every field), so no stale L1 word reaches the writer",
+   "traced": true,
+   "cited": false
+  },
+  {
+   "id": "DS41-378",
+   "how": "the per-query-bound finding framed the KV-staging question; the hot-picks probe case (DS41-564) measured the bound on the merged code",
+   "traced": true,
+   "cited": true
+  },
+  {
+   "id": "DS41-560",
+   "how": "kept the gate as given (test_served_isolation.py is in SP.1's gate), so the fork-kernel change is reached by an isolation test",
+   "traced": true,
+   "cited": false
+  }
+ ],
+ "contradicted": [],
+ "missing": [
+  "how to time the off side of a C++ fork sync when the task forbids an in-process switch: stash the fork folder (and move new untracked files away), rebuild, run the same probe in its own process, then restore and rebuild; never leave sources and the built .so on different sides (now in BREADCRUMBS SP.1 gotchas)",
+  "resident submit --cmd joins runs with && (a ; is refused)",
+  "fork_op's isolate_namespaces also nests kernel-only namespaces a sync adds (DS41-563)"
+ ],
+ "overseer": [
+  {
+   "id": "OV-3",
+   "answer": "done",
+   "evidence": "nothing padded or inflated: the row records keep their 320 B / 576 B layouts and the window its real rows; the K CB per chunk is handled in the kernel (DS41-562), not by widening tensors"
+  }
+ ],
+ "cited_only": [
+  "DS41-562",
+  "DS41-563",
+  "DS41-564"
+ ],
+ "meta": {
+  "model": "deepseek_v41_flash_d_p",
+  "run": "run1",
+  "task": "SP.1",
+  "role": "perf",
+  "attempt": 1,
+  "agent": "bringup-engineer",
+  "t": "2026-12-14T20:25:31",
+  "head": "a20b5fbb367",
+  "touched": [
+   "models/demos/deepseek_v41_flash_d_p/bringup/BREADCRUMBS.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/known_issues.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/SP.1.json",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/SP.1_report.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/knowledge_use/SP.1.perf.1.json",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/probes/SP.1.json",
+   "models/demos/deepseek_v41_flash_d_p/bringup/repo_map.md",
+   "models/demos/deepseek_v41_flash_d_p/tests/perf/test_sp1_sdpa_probe.py",
+   "ttnn/ttnn/bringup/INDEX.md",
+   "ttnn/ttnn/bringup/ds41/sparse_sdpa/CHANGELOG.md",
+   "ttnn/ttnn/bringup/ds41/sparse_sdpa/README.md",
+   "ttnn/ttnn/bringup/ds41/sparse_sdpa/device/kernels/compute/compute_streaming.hpp",
+   "ttnn/ttnn/bringup/ds41/sparse_sdpa/device/kernels/compute/sdpa_streaming_common.hpp",
+   "ttnn/ttnn/bringup/ds41/sparse_sdpa/device/kernels/compute/sparse_sdpa_compute.cpp",
+   "ttnn/ttnn/bringup/ds41/sparse_sdpa/device/kernels/compute/sparse_sdpa_fused_dequant.hpp",
+   "ttnn/ttnn/bringup/ds41/sparse_sdpa/device/kernels/dataflow/sparse_sdpa_gather.hpp",
+   "ttnn/ttnn/bringup/ds41/sparse_sdpa/device/kernels/dataflow/sparse_sdpa_reader.cpp",
+   "ttnn/ttnn/bringup/ds41/sparse_sdpa/device/kernels/dataflow/sparse_sdpa_writer.cpp",
+   "ttnn/ttnn/bringup/ds41/sparse_sdpa/device/kernels/sparse_sdpa_common.hpp",
+   "ttnn/ttnn/bringup/ds41/sparse_sdpa/device/kernels/sparse_sdpa_tuning.hpp",
+   "ttnn/ttnn/bringup/ds41/sparse_sdpa/device/sparse_sdpa_device_operation.cpp",
+   "ttnn/ttnn/bringup/ds41/sparse_sdpa/device/sparse_sdpa_device_operation.hpp",
+   "ttnn/ttnn/bringup/ds41/sparse_sdpa/device/sparse_sdpa_device_operation_types.hpp",
+   "ttnn/ttnn/bringup/ds41/sparse_sdpa/device/sparse_sdpa_program_factory.cpp",
+   "ttnn/ttnn/bringup/ds41/sparse_sdpa/sdpa_nanobind.cpp",
+   "ttnn/ttnn/bringup/ds41/sparse_sdpa/sparse_sdpa.cpp",
+   "ttnn/ttnn/bringup/ds41/sparse_sdpa/sparse_sdpa.hpp",
+   "ttnn/ttnn/bringup/ds41/sparse_sdpa/tests/unit/test_sparse_sdpa_high_precision.py"
+  ]
+ }
+}

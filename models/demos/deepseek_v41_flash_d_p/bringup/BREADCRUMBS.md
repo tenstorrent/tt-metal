@@ -2608,3 +2608,44 @@ in-program (L1 words and a program semaphore); no host table, no runtime arg cha
   (2) Any tree change reruns every unit (code key = whole tree), and the gate runs the model units before the sanity
   group, so a sanity-group fix costs the whole gate again (~2 h 15 min).
 - Re-run: `PYTHONPATH=$PWD python -m models.demos.common.bringup gate MG.2 --spec $BRINGUP_SPEC --check`.
+
+## SP.1 (perf role, attempt 1, 2026-12-14): ds41 sparse_sdpa onto main's sparse_sdpa @ 05a10441d31
+
+- Expected saving a chunk (written before the first device run of the new code): device -1 to -2 ms (the compressed
+  layers' ROW_BFP4 sparse_sdpa, ~0.45 ms a call (DS41-378) x the compressed layers of a chunk, -5 to -10 %: main's
+  QK / PV / SALAD batches over DEST columns, the q_groups == 1 exp on MATH, the split first-Q fetch; main's sink-free
+  normalize and its KV staging (scaled-FP8 only) do not apply to DS41's calls, which all carry a sink); host 0 (same
+  launches, same program count).
+- Needs no full load for the op probe: tests/perf/test_sp1_sdpa_probe.py is mesh-only (BATCH_SHARED, synthetic DS41
+  shapes); the ladder cells need the model because the walls are model-level (MG.1's ladder is the 'before' side).
+- Method (DS41-559): `git archive` of stock sdpa at d8954a394ca (base) and 05a10441d31 (main) into /tmp/sp1/{base,theirs},
+  each through fork_op.rewrite + isolate_namespaces("bringup::ds41") + fix_relative_includes (script /tmp/sp1/rw.py,
+  not kept). The base copy equals the fork on every file the fork never changed, so `git merge-file` per file was
+  exact: 2 clean, 9 with conflicts; resolved by taking main's file and porting each fork delta by hand.
+- Decisions: (1) main's `sparse_sdpa::tuning` un-nested (DS41-563). (2) A per-chunk K CB on main's template-CB
+  matmuls: UNPACK from the runtime CB, MATH with cb_k_in's geometry (DS41-562; replaces the fork's full_tiles variant
+  in sdpa_streaming_common.hpp, DS41-414). (3) The request struct got a `window` word (TOPK / WINDOW), set on every
+  request (send_gather_request writes every field: DS41-425's lesson). (4) Writer accessors: out, kv, sink, q (main),
+  then the window; the staging xy words after the last accessor. (5) KV staging left scaled-FP8 only (DS41-564,
+  hot131k). (6) The precision-only options (high_precision, fp32_output, fp32_scores, bf16_probs) dropped with their
+  fork test: no caller since FIX.8, and main rewrote the code they patched; the output is BF16 for every q (main).
+- Gotchas: (1) one build per side: the resident runner restarts on any C++ / kernel change (a device open each); the
+  off side = `git stash push -- ttnn/ttnn/bringup/ds41/sparse_sdpa` + move the new untracked sparse_sdpa_tuning.hpp
+  away + ./build_metal.sh, and back. Never leave sources and the built .so on different sides (the runner would JIT
+  the new kernels against the old host code). (2) `resident submit --cmd` joins runs with `&&`, not `;`. (3) The
+  commit-hook run (pre-commit stashes unstaged changes) lost an untracked results/*.md once: write reports after it
+  or re-check they exist.
+- Probe: results/probes/SP.1.json (pays): op -3.1 to -4.1 % a compressed-layer call, -1.5 % window-only, every
+  output bit-identical to the committed fork; model (layers 0-20, 4x2k steady) device 79.28 -> 79.26 / 96.69 -> 96.01,
+  wall flat. results/SP.1_report.md has the delta table and both tables.
+- Core map (rule 18): unchanged: the op's reader / writer / compute on max_grid 11 x 10 = 110 cores (matmul on all
+  110, as before); main's staging multicast is not built for DS41's formats.
+- Per-chunk values (rule 20): kv / window / q / index / output addresses and KV_ROWS are common runtime args refreshed
+  on a cache hit (main + the fork's window slot); the lane map is a runtime value (kv_lane_map_runtime); main's new
+  program-key words (k_slabs, stage_pages, block_shift) are 0 for every DS41 call, so no program per position.
+- Re-run: op probe `python -m models.demos.common.bringup.resident submit --spec $BRINGUP_SPEC --cmd "SP1_SIDE=new
+  scripts/run_safe_pytest.sh --run-all --no-precompile models/demos/deepseek_v41_flash_d_p/tests/perf/test_sp1_sdpa_probe.py"`;
+  gate `PYTHONPATH=$PWD python -m models.demos.common.bringup gate SP.1 --spec $BRINGUP_SPEC --check`.
+- Gate --check: PASS, all 11 units (~70 min; the deep sweep 33 min). 305 / 306 accuracy metrics bit-identical to
+  MG.2 (determinism_s differs: a duration); device -0.34 ms a chunk mean over the 16 ladder cells, walls in noise,
+  0 new programs. Ladder side by side with MG.2 in results/SP.1_report.md.

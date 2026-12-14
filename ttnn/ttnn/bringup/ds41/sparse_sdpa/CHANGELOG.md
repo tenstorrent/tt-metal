@@ -29,3 +29,36 @@ Mechanical copy changes (fork_op.py): C++ namespace `ttnn::operations::bringup::
 - Why: the kernels no longer JIT-compile after the merge (the names left namespace ckernel).
 - Needed by: deepseek_v41_flash_d_p MG.1 (merge of green main d51c8e8e72d)
 - Files: device/kernels/compute/sparse_sdpa_compute.cpp, device/kernels/compute/sparse_sdpa_fused_dequant.hpp
+
+### Synced to main's sparse_sdpa @ 05a10441d31 (SP.1)
+- What: main's sparse SDPA since d8954a394ca taken whole: #67681 (68f31bef11c: BF16 row-major output, normalize
+  straight from DEST without a sink, QK / softmax / PV / SALAD batched over DEST columns, the softmax exp on MATH when
+  one query group fits DEST, the first Q fetch split between reader and writer, gather requests as a struct, plan
+  split-K first), #67925 (0b387d74f4d: KV staging of hot blocks in free L1, scaled-FP8 kv), #68789 (96c72f931fc),
+  #68547 (e4a137a259f: more staged KV, a faster plan, the plan in the program key), and the cleanups #67593 / #68630
+  (alignments from the op's device), #65815 (p_srcs). Method: `git archive 05a10441d31` of the stock folder ->
+  fork_op.rewrite + isolate_namespaces (as DS.3) -> a 3-way merge (base d8954a394ca) of this fork's deltas, the
+  conflicts resolved by hand. Namespace fix: main's new `sparse_sdpa::tuning` (sparse_sdpa_tuning.hpp) stays
+  un-nested (kernel-only constants, as `sparse_sdpa::`).
+- Kept (the fork's deltas, ported onto main's kernels): ROW_BFP4 / ROW_BFP8 row records and their unpacker
+  conversion, kv_window (bf16 rows, bfloat8_b records or blocks) with `[window | top-k]` lists (WINDOW_VALID in the
+  control message, a `window` word in main's gather request struct), KV_WINDOW (BF16), kv_lanes / kv_lane_of_chip /
+  kv_lane_map_runtime, max_grid, the MT.1 tilize include (ds41/common/kernel_lib), the window address after the
+  fixed common args. Main's QK / PV take the K CB as a template argument (the no-mop matmul's replay length is an
+  immediate): the fork unpacks K from the chunk's CB chosen at run time (cb_k_in / cb_k4 / cb_k8) and gives MATH
+  cb_k_in's geometry (every K CB holds full 32x32 tiles: the same replay), in `blocked_matmul_and_pack_at` /
+  `qk_field` (`in1_unpack_cb`, `k_rt`); the fork's full_tiles matmul variant in sdpa_streaming_common.hpp is gone.
+- Dropped: the precision-only options high_precision, fp32_output, fp32_scores, bf16_probs (no caller since FIX.8;
+  main rewrote the softmax / normalize paths they patched) and their test (tests/unit/test_sparse_sdpa_high_precision.py).
+  The output is BF16 for every q (main).
+- KV staging stays scaled-FP8 only (main's rule): the row-records path is per-query bound, not gather bound (SP.1
+  probe: picks all inside one 1024-row block vs random picks over the history; results/SP.1_report.md).
+- Bit identity: every probe case's output equals the committed fork's byte for byte (8x4, ROW_BFP4 + bf16 window at
+  131k / 1M histories, kv_lanes, window-only BF16).
+- Measured: README "Measured" (SP.1): -3.3 to -4.0 % a compressed-layer call, -1.4 % a window-only call.
+- Needed by: deepseek_v41_flash_d_p SP.1 (OWNER 2026-12-14)
+- Files: device/kernels/{sparse_sdpa_common.hpp, sparse_sdpa_tuning.hpp (new), compute/sparse_sdpa_compute.cpp,
+  compute/sparse_sdpa_fused_dequant.hpp, compute/compute_streaming.hpp, compute/sdpa_streaming_common.hpp,
+  dataflow/sparse_sdpa_reader.cpp, dataflow/sparse_sdpa_writer.cpp, dataflow/sparse_sdpa_gather.hpp},
+  device/sparse_sdpa_device_operation{.cpp,.hpp,_types.hpp}, device/sparse_sdpa_program_factory.cpp,
+  sparse_sdpa{.cpp,.hpp}, sdpa_nanobind.cpp, README.md; tests/unit/test_sparse_sdpa_high_precision.py removed.

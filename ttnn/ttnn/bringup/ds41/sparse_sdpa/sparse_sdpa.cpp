@@ -26,10 +26,6 @@ ttnn::Tensor sparse_sdpa(
     const std::optional<ttnn::Tensor>& attention_sink,
     const std::optional<tt::tt_metal::CoreRangeSet>& sub_core_grids,
     const std::optional<tt::tt_metal::MemoryConfig>& memory_config,
-    bool high_precision,
-    bool fp32_output,
-    bool fp32_scores,
-    bool bf16_probs,
     const std::optional<ttnn::Tensor>& kv_window,
     std::optional<tt::tt_metal::CoreCoord> max_grid,
     const std::optional<std::vector<ttnn::Tensor>>& kv_lanes,
@@ -115,10 +111,6 @@ ttnn::Tensor sparse_sdpa(
                 .compute_kernel_config = kernel_config,
                 .cache_batch_idx = std::nullopt,
                 .block_cyclic = block_cyclic,
-                .high_precision = high_precision,
-                .fp32_output = fp32_output,
-                .fp32_scores = fp32_scores,
-                .bf16_probs = bf16_probs,
                 .max_grid = max_grid,
                 .worker_core_grid = ttnn::prim::bringup::ds41::sparse_sdpa_worker_grid(q, sub_core_grids, max_grid),
                 .output_mem_config = memory_config.value_or(tt::tt_metal::MemoryConfig{
@@ -141,10 +133,6 @@ ttnn::Tensor sparse_sdpa(
         attention_sink,
         sub_core_grids,
         memory_config,
-        high_precision,
-        fp32_output,
-        fp32_scores,
-        bf16_probs,
         kv_window,
         max_grid);
 }

@@ -8,7 +8,7 @@
 #include "ttnn/operation.hpp"
 #include "ttnn/device.hpp"
 #include <tt-metalium/data_formats/tile_constants.hpp>
-#include <tt-metalium/discovery/hal.hpp>
+#include <tt-metalium/experimental/mesh_device_properties.hpp>
 #include <bit>
 
 namespace ttnn::prim::bringup::ds41 {
@@ -151,9 +151,7 @@ void SparseSDPAOperation::validate_on_program_cache_miss(const SparseSDPAParams&
     // fp8 inputs require fp32_dest_acc_en (the unpack-to-dest path); enforced below.
     const bool kv_is_fp8 = (kv.dtype() == DataType::FP8_E4M3);
     const bool q_is_fp8 = (q.dtype() == DataType::FP8_E4M3);
-    TT_FATAL(
-        q.dtype() == DataType::BFLOAT16 || q_is_fp8 || (q.dtype() == DataType::FLOAT32 && attrs.fp32_scores),
-        "q must be bf16 or fp8_e4m3 (float32 only with fp32_scores)");
+    TT_FATAL(q.dtype() == DataType::BFLOAT16 || q_is_fp8, "q must be bf16 or fp8_e4m3");
     TT_FATAL(
         kv.dtype() == DataType::BFLOAT16 || kv_is_fp8 || attrs.has_row_bfp4() || attrs.has_row_bfp8(),
         "kv must be bf16 or fp8_e4m3 (uint8 with ROW_BFP4 / ROW_BFP8)");
@@ -211,22 +209,6 @@ void SparseSDPAOperation::validate_on_program_cache_miss(const SparseSDPAParams&
             attrs.v_dim);
     }
     TT_FATAL(idx.dtype() == DataType::UINT32, "indices must be uint32");
-    if (attrs.high_precision) {
-        TT_FATAL(
-            get_fp32_dest_acc_en(attrs.compute_kernel_config),
-            "sparse_sdpa high_precision requires fp32_dest_acc_en=true");
-        TT_FATAL(
-            (q.dtype() == DataType::BFLOAT16 || (q.dtype() == DataType::FLOAT32 && attrs.fp32_scores)) &&
-                attrs.kv_format == transformer::bringup::ds41::SparseKVFormat::BF16,
-            "sparse_sdpa high_precision supports bf16 q and a BF16 kv only (a float32 q with fp32_scores)");
-    }
-    TT_FATAL(!attrs.fp32_output || attrs.high_precision, "sparse_sdpa fp32_output requires high_precision=true");
-    TT_FATAL(
-        !attrs.fp32_scores || (attrs.high_precision && (attrs.fp32_output || attrs.bf16_probs)),
-        "sparse_sdpa fp32_scores requires high_precision=true and fp32_output=true (or bf16_probs=true)");
-    TT_FATAL(
-        !attrs.bf16_probs || (attrs.fp32_scores && q.dtype() == DataType::BFLOAT16),
-        "sparse_sdpa bf16_probs requires fp32_scores=true and a bf16 q");
 
     const auto qs = q.logical_shape();
     const auto is = idx.logical_shape();
@@ -291,9 +273,9 @@ void SparseSDPAOperation::validate_on_program_cache_miss(const SparseSDPAParams&
     // Row-byte alignment: each Q/K/index/output row is a DRAM page the reader DMAs from / the writer DMAs
     // to (and tensors are unpadded, so the page == one row). The row byte count must be a multiple of the
     // DRAM access alignment; that also covers the in-L1 row offsets (DRAM alignment >= L1 alignment).
-    // Each Q/K row is one DRAM page in its native dtype (fp8 -> 1 byte, bf16 -> 2). The output dtype
-    // matches q (compute_output_specs), so its row width uses q's element size.
-    const uint32_t dram_align = tt::tt_metal::hal::get_dram_alignment();
+    // Each Q/K row is one DRAM page in its native dtype (fp8 -> 1 byte, bf16 -> 2). The output is BF16
+    // (compute_output_specs).
+    const uint32_t dram_align = tt::tt_metal::experimental::get_device_properties(*q.device()).dram_alignment();
     TT_FATAL((K_DIM * q.element_size()) % dram_align == 0, "Q row bytes must be {}B aligned", dram_align);
     if (!attrs.has_scaled_kv() && !attrs.has_row_bfp4() && !attrs.has_row_bfp8()) {
         TT_FATAL(
@@ -302,7 +284,7 @@ void SparseSDPAOperation::validate_on_program_cache_miss(const SparseSDPAParams&
             dram_align);
     }
     TT_FATAL((TOPK * idx.element_size()) % dram_align == 0, "indices row bytes must be {}B aligned", dram_align);
-    TT_FATAL((attrs.v_dim * q.element_size()) % dram_align == 0, "output row bytes must be {}B aligned", dram_align);
+    TT_FATAL((attrs.v_dim * sizeof(uint16_t)) % dram_align == 0, "output row bytes must be {}B aligned", dram_align);
 
     // fp8 q/kv tilizes through a 32-bit dest accumulator (fp8 unpacks to fp32 in DEST, packs to bf16/bfp8),
     // so it requires fp32_dest_acc_en. The op factory defaults it on for fp8 inputs (see sparse_sdpa.cpp).
@@ -317,14 +299,13 @@ SparseSDPAOperation::spec_return_value_t SparseSDPAOperation::compute_output_spe
     const SparseSDPAParams& attrs, const SparseSDPAInputs& t) {
     auto shape = t.q.logical_shape();  // [1, H, S, K_DIM]
     shape[3] = attrs.v_dim;            // [1, H, S, v_dim]
-    // Output dtype matches q (bf16 -> bf16, fp8_e4m3 -> fp8_e4m3): the final untilize packs the bf16
-    // accumulator to the output dtype (fp8 is a regular float8, not block-float, so it untilizes fine).
+    // BF16 output for BF16 and FP8 q alike: the normalized accumulator packs to it straight from DEST.
     // ROW_MAJOR and interleaved (DRAM or L1): the writer drains it with per-head-row paged noc writes through a
-    // TensorAccessor. fp32_output (fork option): Float32 instead of q's dtype.
-    const DataType out_dtype = attrs.fp32_output ? DataType::FLOAT32 : t.q.dtype();
+    // TensorAccessor.
     return tt::tt_metal::TensorSpec(
         shape,
-        tt::tt_metal::TensorLayout(out_dtype, tt::tt_metal::PageConfig(Layout::ROW_MAJOR), attrs.output_mem_config));
+        tt::tt_metal::TensorLayout(
+            tt::tt_metal::DataType::BFLOAT16, tt::tt_metal::PageConfig(Layout::ROW_MAJOR), attrs.output_mem_config));
 }
 
 SparseSDPAOperation::tensor_return_value_t SparseSDPAOperation::create_output_tensors(
@@ -334,9 +315,8 @@ SparseSDPAOperation::tensor_return_value_t SparseSDPAOperation::create_output_te
 
 ttsl::hash::hash_t SparseSDPAOperation::compute_program_hash(const SparseSDPAParams& attrs, const SparseSDPAInputs& t) {
     // kv_format + dtypes + compute_kernel_config MUST be in the hash: q/kv may be bf16 or fp8_e4m3 (different CB
-    // formats, row byte widths, fp32-dest/unpack modes, and output dtype), scaled FP8 changes row interpretation,
-    // and fp32_dest_acc_en changes
-    // the program. Same-shape-different-dtype (or -config) calls otherwise alias to one program and the
+    // formats, row byte widths, and unpack modes), scaled FP8 changes row interpretation, and fp32_dest_acc_en
+    // changes the program. Same-shape-different-dtype (or -config) calls otherwise alias to one program and the
     // second silently reuses the first's kernel (wrong results).
     //
     // kv's shape is hashed ONLY when kv is sharded. For an INTERLEAVED kv the per-page address is
@@ -363,7 +343,7 @@ ttsl::hash::hash_t SparseSDPAOperation::compute_program_hash(const SparseSDPAPar
         // kv.logical_shape() when sharded (see above) OR block-cyclic: the block-cyclic remap bakes its
         // T-dependent stride gap as a compile-time argument, so the cache length T must be in the hash (a
         // different cache size is a distinct program). A plain interleaved kv keeps T out of the hash by using
-        // a sentinel shape, so changing only T does not recompile.
+        // a sentinel shape, so changing only T does not recompile (unless it changes the plan below).
         (t.kv.memory_config().is_sharded() || attrs.has_block_cyclic()) ? t.kv.logical_shape() : tt::tt_metal::Shape{},
         // Only whether kv is indexed (not which slot): cache_batch_idx's VALUE is re-applied per dispatch
         // (see override_runtime_arguments), so indexing into a different slot reuses the same program.
@@ -379,13 +359,12 @@ ttsl::hash::hash_t SparseSDPAOperation::compute_program_hash(const SparseSDPAPar
         attrs.worker_core_grid,
         // The writer's output accessor differs between DRAM and L1.
         attrs.output_mem_config,
-        // The split-K plan depends on the free L1 (live L1 tensors), which the fields above do not pin.
+        // The plan depends on the free L1 (live L1 tensors) and on T, which the fields above do not pin.
         plan.split_k,
         plan.num_used,
-        attrs.high_precision,
-        attrs.fp32_output,
-        attrs.fp32_scores,
-        attrs.bf16_probs,
+        plan.k_slabs,
+        plan.stage_pages,
+        plan.block_shift,
         attrs.max_grid.has_value() ? attrs.max_grid->x : 0u,
         attrs.max_grid.has_value() ? attrs.max_grid->y : 0u,
         // ROW_BFP4: the window tensor's memory config (its accessor's compile-time args); absent otherwise.
@@ -428,10 +407,6 @@ Tensor sparse_sdpa(
     const std::optional<Tensor>& attention_sink,
     const std::optional<tt::tt_metal::CoreRangeSet>& sub_core_grids,
     const std::optional<tt::tt_metal::MemoryConfig>& memory_config,
-    bool high_precision,
-    bool fp32_output,
-    bool fp32_scores,
-    bool bf16_probs,
     const std::optional<Tensor>& kv_window,
     std::optional<tt::tt_metal::CoreCoord> max_grid) {
     using OperationType = ttnn::prim::bringup::ds41::SparseSDPAOperation;
@@ -446,10 +421,6 @@ Tensor sparse_sdpa(
             .compute_kernel_config = compute_kernel_config,
             .cache_batch_idx = cache_batch_idx,
             .block_cyclic = block_cyclic,
-            .high_precision = high_precision,
-            .fp32_output = fp32_output,
-            .fp32_scores = fp32_scores,
-            .bf16_probs = bf16_probs,
             .max_grid = max_grid,
             .worker_core_grid = worker_core_grid,
             .output_mem_config = memory_config.value_or(tt::tt_metal::MemoryConfig{

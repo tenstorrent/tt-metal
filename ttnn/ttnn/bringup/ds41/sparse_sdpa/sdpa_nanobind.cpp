@@ -41,6 +41,10 @@ void bind_sdpa(nb::module_& mod) {
             kv (ttnn.Tensor):      [1, 1, T, K_DIM] bf16/raw fp8, or one packed scaled-FP8 row per token;
                                    interpretation is selected only by `kv_format`, never inferred from width.
                                    The packed DSA row is [512 FP8 | 4 FP32 scales | 64 BF16 RoPE] = 656 bytes.
+                                   Every scale must be a power of two from 2^-23 to 2^7: per_token_cast_to_fp8
+                                   with round_scale_to_power_of_two=True, every 128-column block's max abs value at
+                                   most 448 * 2^7 = 57344. The op does not check this; other scales give
+                                   incorrect output.
                                    When cache_batch_idx is set, B may exceed 1 and kv may be ND-sharded.
             indices (ttnn.Tensor): [1, 1, S, TOPK] uint32
             v_dim (int):           width of V (leading v_dim cols of the K_DIM-wide cache); the output width.
@@ -71,23 +75,6 @@ void bind_sdpa(nb::module_& mod) {
             sub_core_grids (ttnn.CoreRangeSet, optional): restrict work to these cores (default: all cores of the
                 first subdevice). Part of the program-cache key.
             memory_config (ttnn.MemoryConfig, optional): interleaved output in DRAM (default) or L1.
-            high_precision (bool): bring-up fork option, default False (the source program). True keeps the flash
-                running output and row-sum (L1-accumulated across k_chunks) in Float32 CBs instead of bf16 and
-                computes the softmax exp exactly (the source always uses the fast approximate exp; the scale is then
-                a bf16 immediate, rounded to nearest). Needs fp32_dest_acc_en, bf16 q and kv_format BF16. Takes an
-                attention_sink (its exp uses the same rounded-to-nearest bf16 scale).
-            fp32_output (bool): bring-up fork option, default False (output in q's dtype). True (needs
-                high_precision) returns the normalized output in Float32 instead of rounding it to bf16.
-            fp32_scores (bool): bring-up fork option, default False (bf16 scores and probabilities). True (needs
-                high_precision and fp32_output) keeps the scores and the softmax probabilities (the probs@V operand)
-                in Float32 instead of rounding them to bf16, and accepts a float32 q. The FPU reads Float32 operands
-                at TF32 by truncation, so the scores, probabilities, running output, row-sum and 1/sum are rounded
-                to TF32 to nearest-even in DEST before they are packed (pre-round a float32 q the same way).
-            bf16_probs (bool): bring-up fork option, default False (TF32 probabilities under fp32_scores). True
-                (needs fp32_scores and a bf16 q) keeps the running max in Float32, sums the row from the TF32
-                probabilities, then rounds the probabilities to bf16 (nearest-even) in DEST before P@V, as DeepSeek's
-                sparse_attn kernel does; fp32_output may then be False (the output rounded to bf16, the kernel's
-                output dtype).
             kv_window (ttnn.Tensor, optional): kv_format ROW_BFP4 only (bring-up fork option): [1, 1, Tw, K_DIM] bf16
                 ROW_MAJOR rows read by the first k_chunk of each index row; kv then holds bfloat4_b row records
                 [B, 1, T, 320] uint8 (K_DIM 512; ttnn.bringup.ds41.ckv_bfp4) read by the rest. Or [1, 1, Tw, 576] uint8
@@ -105,8 +92,7 @@ void bind_sdpa(nb::module_& mod) {
                 needs kv_lanes), default False (kv_lane_of_chip is part of the program's key). True: the lane map is a
                 runtime value (each device's kv re-bound to its lane's tensor every call): any map reuses the program.
         Returns:
-            ttnn.Tensor: [1, H, S, v_dim] ROW-MAJOR, interleaved; dtype matches q (bf16->bf16, fp8->fp8), or
-            Float32 with fp32_output.
+            ttnn.Tensor: [1, H, S, v_dim] ROW-MAJOR, interleaved, bf16 (for bf16 and fp8 q).
         )doc",
         &ttnn::transformer::bringup::ds41::sparse_sdpa,
         nb::arg("q").noconvert(),
@@ -125,10 +111,6 @@ void bind_sdpa(nb::module_& mod) {
         nb::arg("attention_sink") = nb::none(),
         nb::arg("sub_core_grids") = nb::none(),
         nb::arg("memory_config") = nb::none(),
-        nb::arg("high_precision") = false,
-        nb::arg("fp32_output") = false,
-        nb::arg("fp32_scores") = false,
-        nb::arg("bf16_probs") = false,
         nb::arg("kv_window") = nb::none(),
         nb::arg("max_grid") = nb::none(),
         nb::arg("kv_lanes") = nb::none(),

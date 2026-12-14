@@ -169,7 +169,7 @@ ALWI void sdpa_maybe_reconfig_data_format(uint32_t runtime_srca_old_cb, uint32_t
  * noinline on Wormhole: keeps sdpa_inner_loop_step's frame off the TR0 stack to stay within budget
  * for the ring cases (it would otherwise overflow). WH-only to avoid the call overhead elsewhere.
  */
-template <bool transpose, uint32_t in1_stride, uint32_t out_num_cols, bool full_tiles = false>
+template <bool transpose, uint32_t in1_stride, uint32_t out_num_cols>
 #if defined(ARCH_WORMHOLE)
 __attribute__((noinline))
 #endif
@@ -191,7 +191,7 @@ void blocked_matmul_and_pack(
     uint32_t in0_index = in0_index_start;
     uint32_t in1_index = in1_index_start;
     for (uint32_t inner = 0; inner < inner_dim; ++inner) {
-        sdpa_matmul_block_no_mop<full_tiles>(
+        sdpa_matmul_block_no_mop(
             in0_cb, in1_cb, in0_index, in1_index, dst_index, transpose, subblock_w, subblock_h, matmul_stride);
         in0_index++;
         in1_index += in1_stride;
@@ -293,16 +293,10 @@ void reduce_c_row_group(
 
     if (do_eltwise_max) {
         CircularBuffer(prev_cb).wait_front(cumulative_prev_tiles);
-#ifdef SPARSE_SDPA_FP32_SCORES
-        reconfig_data_format_srca(prev_cb);  // sparse_sdpa fp32_scores: bf16 max, Float32 scores (in0_cb)
-#endif
         sdpa_reduce_copy_tile_to_dst_init_short(prev_cb);
         for (uint32_t i = 0; i < group_size; i++) {
             copy_tile(prev_cb, row_start + i, i);
         }
-#ifdef SPARSE_SDPA_FP32_SCORES
-        reconfig_data_format_srca(in0_cb);
-#endif
     }
 
     // Deferred: wait for in0_cb just before its first use (reduce_block_max_row).
@@ -386,28 +380,11 @@ void sub_exp_block_bcast_cols(
         uint32_t dst_index = 0;
         constexpr int iterations = 32;
         constexpr VectorMode vector_mode_exp = VectorMode::None;
-#ifdef SPARSE_SDPA_HIGH_PRECISION
-        // Exact exp with the scale as a bf16 immediate (rounded to nearest; exact for a power of two).
-        constexpr uint16_t scale_bf16_rne =
-            static_cast<uint16_t>((scale_fp32 + 0x7FFFu + ((scale_fp32 >> 16) & 1u)) >> 16);
-#endif
         for (uint32_t i = 0; i < tiles_per_row; i++) {
             for (uint32_t j = 0; j < tiles_per_column; j++) {
-#ifdef SPARSE_SDPA_HIGH_PRECISION
-                exp_packthread_tile<false, true, InputClamping::None, iterations>(
-                    dst_index++, vector_mode_exp, scale_bf16_rne);
-#else
                 exp_packthread_tile<true, false, InputClamping::None, iterations>(dst_index++, vector_mode_exp);
-#endif
             }
         }
-#ifdef SPARSE_SDPA_FP32_SCORES
-        // sparse_sdpa fp32_scores: the Float32 probabilities rounded to TF32 to nearest (the FPU reads them at TF32)
-        // (bf16_probs rounds them to bf16 after the row-sum, in sparse_sdpa_compute.cpp)
-        for (uint32_t t = 0; t < tiles_per_row * tiles_per_column; ++t) {
-            round_tf32_packthread_tile(t);
-        }
-#endif
         PACK(TTI_STALLWAIT(p_stall::STALL_PACK, p_stall::WAIT_SFPU));
     }
 
@@ -423,7 +400,6 @@ void sub_exp_block_bcast_cols(
         } else {
             pack_contiguous_rows(inout_cb, max_row_base, tiles_per_row, cols_in_row, global_col_base, tiles_per_column);
         }
-#ifndef SPARSE_SDPA_HIGH_PRECISION  // high precision: the caller sums the packed (bf16) probs
         configure_single_tile_pack(reduce_cb);
         {
             uint32_t dst_index = 0;
@@ -443,7 +419,6 @@ void sub_exp_block_bcast_cols(
                 }
             }
         }
-#endif
     }
 
     tile_regs_release();

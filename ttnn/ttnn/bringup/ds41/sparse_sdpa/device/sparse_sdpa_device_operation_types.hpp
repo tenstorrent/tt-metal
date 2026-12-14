@@ -27,20 +27,6 @@ struct SparseSDPAParams {
     // The remap configuration is compile-time; T is part of the program hash for this path.
     std::optional<BlockCyclicLayout> block_cyclic = std::nullopt;
     bool has_block_cyclic() const { return block_cyclic.has_value(); }
-    // Fork option: Float32 output / row-sum running-state CBs and exact softmax exp (compile-time; hashed).
-    // Default = the source program.
-    bool high_precision = false;
-    // Fork option (needs high_precision): the output in Float32 (default: q's dtype). The normalized output CB is
-    // Float32 and unpacks straight to the fp32 DEST for the untilize (exact). Compile-time; hashed.
-    bool fp32_output = false;
-    // Fork option (needs high_precision and fp32_output): scores / probabilities in a Float32 CB (default bf16), every
-    // Float32 value the FPU reads later rounded to TF32 (nearest) in DEST before its pack, and a FLOAT32 q accepted
-    // (Float32 Q CBs). Compile-time (define SPARSE_SDPA_FP32_SCORES); hashed.
-    bool fp32_scores = false;
-    // Fork option (needs fp32_scores and a bf16 q): a Float32 running max, and the probabilities rounded to bf16
-    // (nearest) in DEST after the row-sum, before P@V (DeepSeek's sparse_attn: fp32 scores / max / sum, bf16 P);
-    // fp32_output may then be false (bf16 output). Compile-time (define SPARSE_SDPA_BF16_PROBS); hashed.
-    bool bf16_probs = false;
     // Fork option (deepseek_v41_flash_d_p FIX.15, agent rule 18: a matmul op stays within 110 Tensix cores on a
     // Galaxy): worker_core_grid is cut to the rectangle (0, 0) .. (max_grid.x - 1, max_grid.y - 1)
     // (sparse_sdpa_worker_grid). Default (none) = the source's worker grid. Compile-time; hashed.
