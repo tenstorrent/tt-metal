@@ -29,3 +29,29 @@ d. Prompt overlap: both encoders are device jobs on the same chips; only host wo
 ## Next step
 Code a, then b+c with CPU tests that fail on base; write driver (before arm = base vae module swapped in) and job
 script in tt-project/t1812/; stage tree; one device job; push what passes.
+
+## State 18:43 PST 12-13 (after 4 compactions)
+
+Done: records read (FIRST note), DUE note (20:30 PST), order 5555 acked (changes nothing for 1812), kit of task 1801
+copied read-only to scratch/kit1801/ (job1801.sh, drive1801.py, cases1801.json, served env file).
+
+Decisions:
+- Keyframe keep: pipeline `_keyframe_reuse` dict beside `_prompt_reuse` (line ~1094), `_encode_request_keyframes`
+  keyed on `prompt_reuse_key("", "", keyframes)[2:]` (ordered per-picture sha256), kept 4, off key
+  `MINIMAX_H3_KEYFRAME_REUSE=0` (prompt reuse's convention). Call site line ~2988 (`keyframes + small`).
+  `scale_noise` and `hold_first_keyframe` are not in-place, so kept rows are safe.
+- Frame skip: keyword plumbed `_decode` -> `_decode_clips_device_stitched` -> strip path -> `readback` ->
+  `_read_canvas_yuv` (rows_partitioned branch): slices [3:20] and [23:28] on dim 2 + concat; host split
+  `split_clip(clip, chunk_num_frames - frame_pre_padding, 0, token_drop)`. Default keeps all 28 frames (device tests
+  call `_decode_clips_device_stitched` directly). No env key (the VAE file reads none).
+- Clamp fold: drop the float32 `ttnn.clamp` before the typecast in the rows_partitioned branch;
+  `fast_device_to_host_yuv` clips again on bf16 (yuv_d2h.py:106). Prove by sha256 on device.
+- Prompt overlap (row 10): prompt encode and keyframe encode are both device waves on the same chips; no byte-equal
+  overlap to build. Measure the dispatch/wait split in the job and report.
+- Kernel-level fold (head split into q/k/v matmul): C++ kernel + tree build, not in this run: `continue:` follow-up.
+- Device A/B: one process, same latents, "before" = base vae_minimax_h3.py of tree-e0173af8d3b3 loaded under another
+  module name and `vae.__class__` swapped; arms as blocks, first two decodes dropped; sha256 of frames and mp4.
+
+Next: code (a) keyframe keep + test, (b) frame skip + clamp fold + test; then tt-project/t1812/drive1812.py and
+job1812.sh from the 1801 recipe; box folder /mnt/raid/smarton/fasth3-c21u08/t1812/; one detached job under
+`ttp lock yyz2-c21u08`.
