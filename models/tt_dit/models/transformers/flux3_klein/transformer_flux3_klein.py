@@ -463,11 +463,8 @@ class Flux3KleinEarlyStacks(Module):
         linear1: bool,
     ) -> None:
         super().__init__()
-        # the fused proj_out (its reduce-scatter runs Ring, a TP pair's included) returns its persistent reduce-scatter
-        # buffer: the stacks' outputs are deallocated after the join, so they hand back a copy; an unfused proj_out's
-        # output is returned as is
-        tp_axis = parallel_config.tensor_parallel.mesh_axis
-        self._fused_proj_out = ccl_manager.get_topology(tp_axis, CCLOp.REDUCE_SCATTER) == ttnn.Topology.Ring
+        self._ccl_manager = ccl_manager
+        self._tp_axis = parallel_config.tensor_parallel.mesh_axis
         for mode in MODES:
             setattr(
                 self,
@@ -495,7 +492,10 @@ class Flux3KleinEarlyStacks(Module):
     def forward(self, mode: str, x: ttnn.Tensor, **kwargs) -> ttnn.Tensor:
         for block in getattr(self, mode):
             x = block(x, **kwargs)
-        if self._fused_proj_out:
+        # the fused proj_out (its reduce-scatter runs Ring, a TP pair's included) returns its persistent reduce-scatter
+        # buffer: the stacks' outputs are deallocated after the join, so they hand back a copy; an unfused proj_out's
+        # output is returned as is
+        if self._ccl_manager.get_topology(self._tp_axis, CCLOp.REDUCE_SCATTER) == ttnn.Topology.Ring:
             x = ttnn.clone(x)
         return x
 

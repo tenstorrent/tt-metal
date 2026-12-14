@@ -104,6 +104,7 @@ def test_col_parallel_linear_takes_the_rows_buffer_count(monkeypatch, exact_rows
     linear.weight, linear.bias = _weight(), None
     linear.mesh_device = SimpleNamespace(compute_with_storage_grid_size=lambda: FULL_GRID)
     linear.ccl_manager = _ccl_manager()
+    linear.ccl_manager.topology = None  # the default request: the fused gate reads the per-axis get_topology
     linear.chunks = linear.chunk_sizes = linear.fused_activation_fn = linear.activation_fn = None
     linear.compute_config, linear.fuse_swiglu = None, False
     calls = _record(monkeypatch)
