@@ -1,3 +1,20 @@
+# Task 1862 (run 7267): Flash floor for sheet jobs of 4 forwards
+
+State at 00:30 PST 12-14.
+
+- Land worktree: tt-project/worktrees/t1862-land, branch ttp/t1862-continue-flash-floor-for-sheet-jobs-of-4-land
+  from origin/ltx-rt dc803793a692. Head 6e3fe3d26dc7 (one code commit: fix + test + tidy 20784; +60/-20 lines).
+- Change: `_sheet_job` set in Flash `__call__` (a reference that is no voice and no start or last picture);
+  `_balanced_pins_at` returns False at a one-canvas rung for a sheet job of FLASH_DENSE_FORWARDS forwards, so the
+  request keeps rung 79872 and the base sets `set_balanced_rows_pins(False)`: table read without the floor.
+- CPU: /tmp/t1862-pt.sh models/tt_dit/tests/models/minimax_h3/test_flash_minimax_h3.py -> 99 passed (build
+  /home/smarton/fasth3/data/builds/7521c0d87053). On the base (tidy + test, no fix): 1 failed, 4 passed
+  (`-k "sheet_job_of_4_forwards or reference_job_reads_the_floor"`; the case [4-references0-79700-False]).
+- Left, in order: ttp slop; stage tree-6e3fe3d26dc7 on yyz2-d30u08 (scratch/stage1842.sh) and send broker jobs
+  with brk1842.sh (arms cs4 c4 cs, then c a); compare clip hashes: cs4 == cs4o of tree-721c4cfd08d2, c4 == c4 of
+  721c, cs/c/a == tree-dc803793a692; ttp checks --target origin/ltx-rt; opus ponytail lane; note to ltx-rt-mac
+  (`ttp note --reply a63c65cbf6b9ebc4`) before `ttp push --detach`; then serve line + sulphur note + ROWS-floor.md.
+
 # Task 1842 notes (Flash reference overhead, next exact pieces)
 
 ## State at 21:22 PST 12-13 (run 7193)
