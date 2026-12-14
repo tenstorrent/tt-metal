@@ -159,7 +159,7 @@ Left: notes ROWS flash + voice, ROWS flash + pictures, PATHS flash refs; rows in
 /home/smarton/fasth3/private/fl2v-ref/TABLE.md; page under /home/smarton/fasth3/private/flash-ref-weights/; one note
 to sulphur, then SENT flash ref weights: <id>; o879 receipt; box-hours (365 s, 225 s); tp-commit --check; result.json.
 
-## State at 17:40 PST 12-13 (run 7112): all cells done, hand-off next
+## State at 17:32 PST 12-13 (run 7112): all cells done, hand-off next
 
 Posted: notes `ROWS flash + voice`, `ROWS flash + pictures`, `PATHS flash refs`, `SENT flash ref weights: f21bb6eb2fb9eee3`,
 `CARD flash refs`. Note to sulphur f21bb6eb2fb9eee3 (staged path, sha256 list, key MINIMAX_H3_FLASH_PATH, commit
