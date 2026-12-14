@@ -6,8 +6,10 @@
 //
 // Input 0 (A, RT_DIM x KT_DIM tiles) lies row-major in L1, input 1 (B, KT_DIM x CT_DIM tiles) tiled. UNPACKER1 tilizes
 // each A tile into SrcB as it loads it (llk_unpack_matmul_tilize_in0.h), so A is never staged through Dest and the
-// packer. The products run one at a time over a Dest section's rows x CT_DIM tiles in a serpentine order, so
-// consecutive products share one operand: the math releases only the source register the next product reloads
+// packer. Tile (r, k) of A starts IN0_COL0 + r * IN0_TILE_ROW_ROWS + k * IN0_K_STEP_ROWS rows one tile wide (32 datums)
+// into A's buffer and its rows are IN0_ROW_PITCH_FACES face rows apart: a dense A has a pitch of 2 KT_DIM, but the pitch
+// and the tile positions need not follow K, as in the conv2d windows this unpack reads. The products run one at a time over a Dest section's rows x CT_DIM
+// tiles in a serpentine order, so consecutive products share one operand: the math releases only the source register the next product reloads
 // (_llk_math_matmul_reuse_tile_: SrcA along a row, SrcB at a row change, both at the end of the K step), and every A
 // tile is loaded at its L1 row.
 // The output equals the ordinary matmul of A and B, so the golden is MatmulGolden.
@@ -52,6 +54,11 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const std::uint32_t KT_DIM = params.KT_DIM;
     const Operand& buffer_A    = params.buffer_A;
     const Operand& buffer_B    = params.buffer_B;
+
+    const std::uint32_t IN0_ROW_PITCH_FACES = params.IN0_ROW_PITCH_FACES;
+    const std::uint32_t IN0_TILE_ROW_ROWS   = params.IN0_TILE_ROW_ROWS;
+    const std::uint32_t IN0_K_STEP_ROWS     = params.IN0_K_STEP_ROWS;
+    const std::uint32_t IN0_COL0            = params.IN0_COL0;
 #endif
     const std::uint32_t rt_block   = matmul_rows_per_dest_section<dest_sync, is_fp32_dest_acc_en>(RT_DIM, CT_DIM);
     const std::uint32_t num_blocks = RT_DIM / rt_block;
@@ -68,12 +75,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
     _llk_unpack_hw_configure_<ckernel::p_unpacr::UNP_B>(static_cast<DataFormat>(formats.unpack_A_dst));
     _llk_unpack_hw_configure_<ckernel::p_unpacr::UNP_A>(static_cast<DataFormat>(formats.unpack_B_dst));
 
-    // A row of A is KT_DIM tiles wide: 2 KT_DIM face rows apart in L1. Positions are in L1 rows one tile wide: tile
-    // (r, k) of A starts at row r * rows_per_tile_row + k.
-    const std::uint32_t row_pitch_faces   = KT_DIM * shape.num_faces_c_dim;
-    const std::uint32_t tile_rows         = shape.num_faces_r_dim * shape.face_r_dim;
-    const std::uint32_t rows_per_tile_row = tile_rows * KT_DIM;
-    _llk_unpack_matmul_tilize_in0_init_(shape, shape, row_pitch_faces);
+    _llk_unpack_matmul_tilize_in0_init_(shape, shape, IN0_ROW_PITCH_FACES);
 
     const std::uint32_t num_products = rt_block * CT_DIM;
     for (std::uint32_t block = 0; block < num_blocks; block++)
@@ -91,7 +93,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
                 }
                 if (new_row)
                 {
-                    _llk_unpack_matmul_tilize_in0_load_in0_(shape, bfd_in0, (r0 + r) * rows_per_tile_row + k);
+                    _llk_unpack_matmul_tilize_in0_load_in0_(shape, bfd_in0, IN0_COL0 + (r0 + r) * IN0_TILE_ROW_ROWS + k * IN0_K_STEP_ROWS);
                 }
             }
         }
