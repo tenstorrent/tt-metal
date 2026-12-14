@@ -208,3 +208,27 @@ Order from here (the device job first, it needs only the driver, the arm script 
    D-sham reported, not judged; checks f, g, h; a2 against a1; identities and the not-tested lines). The reader runs
    after the job: its copy in the kit can be re-staged between jobs, or it runs here on the fetched meta and dumps.
 4. prep1896.py additions (means, statistics, channel and row buckets, allclose line): lowest priority, no device.
+
+## 09:40 PST (task 1903, run 7425): job a1 ran, rows read, check h open
+
+- Stagings: 09:14 PST `STAGED 1cee2bcbd5c66c7a` (the kit job a1 ran with); 09:35 PST `STAGED 9909578610551975`
+  (only rows1896.py differs: the reader with checks f, g, h). RULE amended 445e92f2105da918..., RULE.v1 14288945489adc8b...,
+  both in the kit's `in/`.
+- Job a1 = broker job 259 on yyz2-d30u08: queued 09:15, started 09:24 PST, rc 0, 80 s; arms D, sham, R, Z each halted
+  after forward 0, errors 0; ledger 4 of 6; send log `tt-project/state/runs/7425/t1896-a1.log`; box-hours row added.
+  Dump: `$Q/out/a1/dump` (36 files, 146M), reader output `$Q/out/a1/rows.out`.
+- Reader (box CPU): checks a-g pass; check h FAILS: the driver's flag "source table voice rows equal the voice
+  projection read before the forward" is False in all four arms.
+- Rows (relative RMS over rms(D); floor 1e-6): audio velocity D-sham 0 (bit-equal), D-R 0.1405, R-Z 0.5378, D-Z 0.5488;
+  video velocity D-sham 0 (bit-equal), D-R 0.03906, R-Z 0.1237, D-Z 0.1215. R-Z audio is detected: job a2 (R0, Z0) is
+  not called for.
+- Check h evidence so far: projection sha D bbd153bc66c4 / R ca9c553c46a2 / Z 0e211772dda1; table rows at 211072 after
+  the forward D e126ae39d446 (sham the same) / R 39aed848b68a / Z d23773d9ff59. The projection files are bf16-exact, so
+  a bf16 cast does not explain it. The table rows differ per arm (refreshed), but are not the projection's bytes.
+  Next: read transformer_minimax_h3.py L540-670 in tree 0ef5cfaa8ead (how `_pending_prefix` goes into `_source_table`,
+  what the forward writes at those rows afterwards).
+- prep2 (`/home/smarton/fasth3/data/t1896/prep2`): hashes equal to prep/; saved r_mean, a_mean, latents_mean / std;
+  Q-R per channel min 0.008679, median 0.026603, max 0.046970; rows 0-239 rms diff 0.015428, last 15 rows 0.001978,
+  row 30 0.143752, row 74 0.067997.
+- Left: settle check h (or report it failed), rows note to ltx-rt-mac (`ttp note --reply 97119b03d94b1a0a`), the
+  `ROWS voice control:` note, result.json with `no_push`.
