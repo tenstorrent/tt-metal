@@ -214,6 +214,60 @@ class HostSite(IhcSite):
         self.post(streams, f)
         return self.pre(streams, params, y, debug=debug)
 
+    # ------------------------------------------------------------------ norm_out, the DFly2 row scalar
+    def norm_out(self, y: HostTensor, gamma: torch.Tensor) -> HostTensor:
+        """The norm of program(norm_out=...) on the rows pages of ``y`` with the statistic of the last pre (core 0's
+        statistic page): x = (y * s) * gamma per element in fp32, packed as BF16 (the packer rounds a tie away from
+        zero: fused/collective to_bf16). Returns the xn tensor (the BF16 values as fp32)."""
+        from models.experimental.hy4_preview.fused.collective.collective import to_bf16
+
+        stat = layout.stat_from_page(self.stat.m[:, :32])
+        g = layout.rows_to_pages(gamma.float().reshape(1, -1).expand(layout.ROWS, -1))
+        s = layout.rows_to_pages(stat.reshape(-1, 1).expand(-1, self.C))
+        return HostTensor(to_bf16((y.m.float() * s) * g, "away"), ttnn.bfloat16)
+
+    def rs_stat(self, xn: HostTensor) -> torch.Tensor:
+        """program(rs_stat=True)'s RS-stat on the xn pages the site handed over: every core's lane sums of x^2 per
+        token-row group and lane (its rows pages in order, the 16 cells of a group per page), the K partials summed
+        on the root in core order, the 8 lanes summed (hsum8), s = rsqrt(sum * (1 / C) + norm eps) with the
+        constants page's fp32 values; s goes into face 1 of every core's statistic page (face 0 kept). Returns s [8]."""
+        X = xn.m.double()
+        parts = []
+        for core in range(self.K):
+            acc = [torch.zeros(4, 8, dtype=torch.float64) for _ in range(2)]
+            for b in range(core * self.py, (core + 1) * self.py):
+                xp = X[:, 32 * b : 32 * b + 32]
+                for g in range(2):
+                    for k in range(4):
+                        for hp in range(4):
+                            acc[g] += self._get(xp, 8 * k + _cell(g, hp >> 1, hp & 1)) ** 2
+            parts.append([a.float().double() for a in acc])
+        inv_c = torch.tensor(1.0 / self.C, dtype=torch.float32).double()
+        eps = torch.tensor(self.cfg.norm_eps, dtype=torch.float32).double()
+        s = torch.zeros(layout.ROWS)
+        for g in range(2):
+            total = sum(p[g] for p in parts).float().double().sum(1)  # [4 rows]
+            s[4 * g : 4 * g + 4] = torch.rsqrt(total * inv_c + eps).float()
+        stat = self.stat.m.clone()
+        for core in range(self.K):
+            stat[: layout.ROWS, 32 * core + 16 : 32 * core + 32] = s.reshape(-1, 1).expand(-1, 16)
+        self.stat.store(stat)
+        return s
+
+    def rs_to_torch(self, T: int = layout.ROWS, core: int = 0) -> torch.Tensor:
+        return self.stat.m[: layout.ROWS, 32 * core + IhcSite.RS_COLUMN][:T].clone()
+
+    def rs_scale(self, f: HostTensor, out_dtype=ttnn.bfloat16) -> HostTensor:
+        """rs_scale_program: F [rows pages] * s of its token row (face 1 of the statistic page), fp32, packed in the
+        output's format (BF16: ties away from zero, the packer's rounding). Returns the output's pages."""
+        from models.experimental.hy4_preview.fused.collective.collective import to_bf16
+
+        s = self.rs_to_torch()
+        v = f.m.float() * layout.rows_to_pages(s.reshape(-1, 1).expand(-1, self.C))
+        if out_dtype == ttnn.bfloat16:
+            return HostTensor(to_bf16(v, "away"), ttnn.bfloat16)
+        return HostTensor(v, ttnn.float32)
+
     def probe(self, page, const):
         out, stat = torch.zeros(32, 32), torch.zeros(32, 32)
         a = layout.unit_get(page, 0, self.lanes)

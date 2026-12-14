@@ -18,7 +18,14 @@ import pytest
 import torch
 
 import ttnn
-from models.experimental.hy4_preview.reference.attention import AttentionConfig, Hy4Attention, causal_mask, rope_cos_sin
+from models.experimental.hy4_preview.checkpoint import checkpoint_or_none
+from models.experimental.hy4_preview.reference.attention import (
+    AttentionConfig,
+    Hy4Attention,
+    causal_mask,
+    configs,
+    rope_cos_sin,
+)
 from models.experimental.hy4_preview.tests.common import (
     GALAXY_DEVICE_PARAMS,
     GALAXY_MESH,
@@ -210,7 +217,7 @@ def test_attention_sc1_real_weights(mesh_device, layer, dtype):
     """Layers 0-5 with the checkpoint's attention weights (random hidden states: the layer's real
     input needs the layers below it, which #65893 brings)."""
     weight_dtype, pcc_stage, pcc_e2e = DTYPES[dtype]
-    cfg = HY4
+    cfg = configs(checkpoint_or_none()).attention  # the checkpoint's weights
     prefix = f"model.layers.{layer}.self_attn."
     names = {n: prefix + n + ("" if n == "learnable_sink_param" else ".weight") for n in Hy4Attention.PARAMETER_NAMES}
     tensors = hy4_tensors(list(names.values()))

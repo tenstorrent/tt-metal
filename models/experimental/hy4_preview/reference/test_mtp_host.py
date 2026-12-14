@@ -25,6 +25,7 @@ from pathlib import Path
 import pytest
 import torch
 
+from models.experimental.hy4_preview.checkpoint import checkpoint_or_none
 from models.experimental.hy4_preview.reference import hf_harness
 from models.experimental.hy4_preview.reference import mtp as M
 from models.experimental.hy4_preview.reference.attention import AttentionConfig
@@ -70,6 +71,20 @@ def _small():
     return layer, embedding, lm_head
 
 
+def _skip_without_mtp():
+    """Skip when the process's checkpoint has no MTP layer (tencent/Hy4); without a checkpoint nothing is skipped."""
+    ck = checkpoint_or_none()
+    if ck is not None and "mtp" not in ck.forms:
+        pytest.skip(f"{ck.name} has no MTP layer")
+
+
+def _skip_without_the_layer():
+    """Skip a test of the real layer: no checkpoint ($HY4_HF_MODEL), or one without an MTP layer."""
+    if not os.environ.get(hf_harness.HY4_HF_MODEL_ENV):
+        pytest.skip(f"{hf_harness.HY4_HF_MODEL_ENV} is not set")
+    _skip_without_mtp()
+
+
 def _sequence(S, seed=3):
     g = torch.Generator().manual_seed(seed)
     return torch.randn(S, HIDDEN, generator=g), torch.randint(0, VOCAB, (S,), generator=g)
@@ -83,6 +98,7 @@ def test_parameter_map_is_the_27_tensors():
     root = os.environ.get(hf_harness.HY4_HF_MODEL_ENV)
     if not root:
         pytest.skip(f"{hf_harness.HY4_HF_MODEL_ENV} is not set: the checkpoint's own list is not compared")
+    _skip_without_mtp()
     weight_map = json.loads((Path(root) / "model.safetensors.index.json").read_text())["weight_map"]
     in_checkpoint = sorted(k for k in weight_map if k.startswith("model.mtp_layers."))
     assert in_checkpoint == sorted(M.checkpoint_names(0))
@@ -158,8 +174,9 @@ def test_context_longer_than_topk_is_refused():
 # ---------------------------------------------------------------------------------------------
 @pytest.fixture(scope="module")
 def real():
-    if not os.environ.get(hf_harness.HY4_HF_MODEL_ENV):
-        pytest.skip(f"{hf_harness.HY4_HF_MODEL_ENV} is not set")
+    """The real layer, embedding and head (about 42 GB). The tests ask for it (``request.getfixturevalue``) only
+    after their own reasons to skip: a test that would skip does not load it."""
+    _skip_without_the_layer()
     available_gb = int(Path("/proc/meminfo").read_text().split("MemAvailable:")[1].split()[0]) / 2**20
     if available_gb < 60:
         pytest.skip(f"only {available_gb:.0f} GB of host memory available (the layer is 39 GB in fp32)")
@@ -169,13 +186,14 @@ def real():
 
 
 @pytest.mark.parametrize("prompt_len", (31, 33))
-def test_draft_one_on_the_goldens(real, prompt_len):
+def test_draft_one_on_the_goldens(request, prompt_len):
     """A decode golden holds the final hidden of its decode rows only, so the layer's cache lacks the prompt here:
     a lower bound of what it does with the whole sequence. Measured: 29 of 31 and 26 of 31 rows."""
-    layer, embedding, lm_head = real
+    _skip_without_the_layer()
     golden = hf_harness.find_decode_golden(78, prompt_len)
     if golden is None:
         pytest.skip(f"no 78-layer decode golden of a {prompt_len}-token prompt under {hf_harness.GOLDEN_ROOT}")
+    layer, embedding, lm_head = request.getfixturevalue("real")
     N, steps, ids = golden["meta"]["prompt_len"], golden["meta"]["steps"], golden["input_ids"]
     positions = torch.arange(N - 1, N - 1 + steps)
     committed = ids[positions[:-1] + 2]  # what HF generated two positions after each row
@@ -192,11 +210,12 @@ def test_draft_one_on_the_goldens(real, prompt_len):
     assert hits["hc_head"] <= 0.1 * (steps - 1), hits
 
 
-def test_draft_three_on_a_recorded_sequence(real):
+def test_draft_three_on_a_recorded_sequence(request):
+    _skip_without_the_layer()
     path = os.environ.get("HY4_MTP_SEQ")
     if not path or not Path(path).is_file():
         pytest.skip("HY4_MTP_SEQ does not name a recorded sequence")
-    layer, embedding, lm_head = real
+    layer, embedding, lm_head = request.getfixturevalue("real")
     seq = torch.load(path, weights_only=False)
     ids, N = seq["input_ids"], seq["prompt_len"]
     S = seq["hidden"].shape[0]

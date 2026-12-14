@@ -43,7 +43,8 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 
 IDLE = 0xFFFFFFFF  # an idle row's position (fused/model/decode_model.py IDLE)
-MAX_WIDTH = 4  # rows of a block: 1 + 3 drafts (the model card's num_speculative_tokens)
+MAX_WIDTH = 7  # rows of a block: 1 + 6 drafts (Hy4's DFly2 drafter: dfly_block_size 7, bounded by the 8 rows)
+MTP_WIDTH = 4  # the preview's MTP form: 1 + 3 drafts (the model card's num_speculative_tokens); spread's default
 SBLOCKS = 8  # sparse_mla's S-blocks: rows u and u + 8 of a 16-row pass queue on the same one
 
 
@@ -54,8 +55,9 @@ SBLOCKS = 8  # sparse_mla's S-blocks: rows u and u + 8 of a 16-row pass queue on
 class Layout:
     """Which rows of a pass belong to which group. Group g has ``widths[g]`` consecutive rows, the groups one
     after the other from row 0; rows behind the last group are idle. Consecutive rows keep a block's rows on
-    different S-blocks (a block is at most 4 rows wide) and, in a pass of 16, fill rows 0 .. 7 first, which is the
-    fewest S-blocks with two live rows any placement of that many rows can have."""
+    different S-blocks (a block is at most MAX_WIDTH = 7 rows wide, fewer than the 8 S-blocks) and, in a pass of
+    16, fill rows 0 .. 7 first, which is the fewest S-blocks with two live rows any placement of that many rows can
+    have."""
 
     rows: int
     widths: tuple
@@ -101,7 +103,7 @@ class Layout:
         return Layout(rows, (width,) * n)
 
     @staticmethod
-    def spread(rows: int, conversations: int, max_width: int = MAX_WIDTH, first: int = 0) -> "Layout":
+    def spread(rows: int, conversations: int, max_width: int = MTP_WIDTH, first: int = 0) -> "Layout":
         """The rows of a pass dealt to ``conversations`` decoding conversations: every group gets rows // n rows
         (at most max_width) and the rows left over go, one each, to the groups from ``first`` on (rotate ``first``
         from pass to pass so that no conversation always has the wider block)."""

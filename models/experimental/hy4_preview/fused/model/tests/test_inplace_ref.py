@@ -49,6 +49,10 @@ def prompts():
 def test_inplace_reference(mesh_device):
     if is_mock():
         pytest.skip("the mock builds no prefill stack")
+    from models.experimental.hy4_preview.fused.model.prefill_decode_model import stack_eps_differs
+
+    if stack_eps_differs():  # (no PrefillDecodeModel while the prefill stack's eps is not the checkpoint's)
+        pytest.skip(stack_eps_differs())
     assert len(LENGTHS) <= ROWS and max(LENGTHS) < MAX_SEQ
     model = PrefillDecodeModel(
         mesh_device, layers=TD.LAYERS, max_positions=MAX_SEQ, keep_logits=True, mlp_split=os.environ.get("HY4_DM_SPLIT", "tp8g4"),

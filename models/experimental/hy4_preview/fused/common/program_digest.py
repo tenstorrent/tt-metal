@@ -17,6 +17,21 @@ them could change the program).
 The file: {"programs": the count, "text": one sha1 over every program's text, "args": one over every program's
 arguments, "list": [[index, the chip range, the kernels' file names, text sha1, args sha1], ..]}. Nothing of the
 programs is changed; without HY4_PROGRAM_DIGEST nothing is installed.
+
+The digest of a MODEL (hy4_backbone_decode_spec.md 3.5, B4), two forms; ``write`` / ``compare`` take both as they
+take the plugin's file:
+    recording()         every program of the process (the plugin's hook, in a ``with`` block, no file): IN, the
+                        layers, HEAD, the MTP layer and its draft tail, the drafter's section and keep programs, on
+                        every chip range. This is the form for B4's comparison of the ``mtp`` and ``dfly2`` forms:
+                        only it sees the programs that tell them apart from ``plain``. The plugin form above is the
+                        same digest for a whole pytest run.
+    model_digest(model) the short form: the LAYERS' programs only (``model.programs``, built at the first pass:
+                        (name, io, MeshProgramDescriptor) triples) on the chips COORDS, each through ``describe``.
+                        It does NOT see IN, HEAD, the MTP layer, the draft tail or the drafter's programs.
+Two builds of the same form (two trees, the same checkpoint and switches) must give equal text; equal arguments need
+the same allocations as well. What neither form can see: a weight read from another directory, a runtime argument
+written per core, a load the build refused. This module needs ttnn only for the chip ranges (``at``) and the hook's
+default class, so that a tree without it can run a copy of this one file.
 """
 
 from __future__ import annotations
@@ -86,12 +101,17 @@ def describe(desc):
 
 
 class Digest:
-    def __init__(self, path: str):
-        import ttnn
+    """The hook on ``cls.__setitem__`` (default ttnn.MeshProgramDescriptor): every program placed on a chip range
+    while it is installed is one row. ``path``: the file ``write`` makes (None: ``result`` only)."""
 
+    def __init__(self, path=None, cls=None):
+        if cls is None:
+            import ttnn
+
+            cls = ttnn.MeshProgramDescriptor
         self.path, self.rows = path, []
         self.text, self.args = hashlib.sha1(), hashlib.sha1()
-        self.cls = ttnn.MeshProgramDescriptor
+        self.cls = cls
         self.original = self.cls.__setitem__
         original, this = self.original, self
 
@@ -111,10 +131,13 @@ class Digest:
         self.args.update(a.encode())
         self.rows.append([len(self.rows), str(where), names, t, a])
 
+    def result(self) -> dict:
+        """The digest so far, in the shape ``programs_digest`` returns and ``compare`` takes."""
+        return dict(programs=len(self.rows), text=self.text.hexdigest(), args=self.args.hexdigest(), list=self.rows)
+
     def write(self) -> None:
-        out = dict(programs=len(self.rows), text=self.text.hexdigest(), args=self.args.hexdigest(), list=self.rows)
         with open(self.path, "w") as f:
-            json.dump(out, f)
+            json.dump(self.result(), f)
 
     def uninstall(self) -> None:
         self.cls.__setitem__ = self.original
@@ -142,9 +165,71 @@ def pytest_unconfigure(config):
         _state = None
 
 
-def compare(a: str, b: str) -> str:
-    """One line: are the two digest files the same build, and where the first difference is."""
-    x, y = json.load(open(a)), json.load(open(b))
+# ------------------------------------------------------------------------------------------------- a model's programs
+COORDS = ((0, 0), (0, 1), (3, 2))  # three chips: the root, its column neighbour, one far from both
+
+
+def at(desc, coord):
+    """The ProgramDescriptor a MeshProgramDescriptor places on chip ``coord`` (row, column)."""
+    import ttnn
+
+    mc = ttnn.MeshCoordinate(*coord)
+    return desc[ttnn.MeshCoordinateRange(mc, mc)]
+
+
+def programs_digest(programs, coords=COORDS, pick=at) -> dict:
+    """The digest of ``programs`` ((name, io, MeshProgramDescriptor) triples, in their order) on each chip of
+    ``coords``: {"programs": the rows' count, "text": one sha1 over every row's text sha1, "args": one over every
+    row's arguments sha1, "list": [[index, "name (row, column)", the kernels' file names, text sha1, args sha1],
+    ..]}, one row a program and chip; the shape of the plugin's file, so ``write`` and ``compare`` take it.
+    ``pick(desc, coord)``: the chip's ProgramDescriptor (default ``at``)."""
+    text_h, args_h, rows = hashlib.sha1(), hashlib.sha1(), []
+    for name, _, desc in programs:
+        for coord in coords:
+            text, args, names = describe(pick(desc, coord))
+            t, a = hashlib.sha1(text.encode()).hexdigest(), hashlib.sha1(args.encode()).hexdigest()
+            text_h.update(t.encode())
+            args_h.update(a.encode())
+            rows.append([len(rows), f"{name} {tuple(coord)}", names, t, a])
+    return dict(programs=len(rows), text=text_h.hexdigest(), args=args_h.hexdigest(), list=rows)
+
+
+def model_digest(model, coords=COORDS) -> dict:
+    """The short form: ``programs_digest`` of ``model.programs`` (a DecodeModel's LAYER programs, built at its first
+    pass; run one pass before). IN, HEAD, the MTP layer and its draft tail and the drafter's section and keep programs
+    are NOT in ``model.programs``: a change there gives EQUAL here. Use ``recording`` (or the plugin) for those."""
+    assert model.programs is not None, "the model's programs are built at its first pass: run a pass first"
+    return programs_digest(model.programs, coords)
+
+
+class recording:
+    """``with recording() as r: <build the model and run its first pass>``, then ``r.result()``: the digest of EVERY
+    program placed through ``MeshProgramDescriptor.__setitem__`` inside the block, on every chip range (the plugin's
+    rows, without a file). Programs built before the block (a model built earlier) are not in it. ``cls``: the class
+    to hook (default ttnn.MeshProgramDescriptor; a stand-in in the host test)."""
+
+    def __init__(self, cls=None):
+        self.cls = cls
+
+    def __enter__(self) -> Digest:
+        self.digest = Digest(None, self.cls)
+        return self.digest
+
+    def __exit__(self, *exc) -> None:
+        self.digest.uninstall()
+
+
+def write(digest: dict, path: str) -> None:
+    """A digest (programs_digest / model_digest) as a file ``compare`` reads."""
+    with open(path, "w") as f:
+        json.dump(digest, f)
+
+
+def compare(a, b) -> str:
+    """One line: are the two digests (files, or dicts as programs_digest returns) the same build, and where the
+    first difference is."""
+    load = lambda d: d if isinstance(d, dict) else json.load(open(d))
+    x, y = load(a), load(b)
     line = (
         f"{x['programs']} / {y['programs']} programs; text {'EQUAL' if x['text'] == y['text'] else 'DIFFERENT'} "
         f"({x['text'][:12]} / {y['text'][:12]}); arguments {'EQUAL' if x['args'] == y['args'] else 'DIFFERENT'} "
