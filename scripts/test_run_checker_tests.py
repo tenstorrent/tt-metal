@@ -26,6 +26,14 @@ def test_shared_helper_runs_both_suites_that_import_it():
     assert runner.tests_for(["scripts/precommit_common.py"]) == [BOOL_TEST, HELPERS_TEST]
 
 
+def test_python_import_loader_runs_each_suite_that_uses_it():
+    assert runner.tests_for(["scripts/python_imports.py"]) == [
+        "scripts/test_python_imports.py",
+        "scripts/test_check_import_layering.py",
+        "scripts/test_check_ttnn_tests_do_not_import_shared_helpers.py",
+    ]
+
+
 def test_runner_change_runs_every_suite():
     assert runner.tests_for([runner.RUNNER]) == [test for test, _triggers in runner.CHECKS]
 
@@ -137,6 +145,15 @@ def test_hook_receives_every_trigger_path():
             assert pattern.search(path), path
     assert not pattern.search("tt_metal/tt-llk/tt_llk_blackhole/common/inc/ckernel.h")
     assert not pattern.search("scripts/check_format_field_mask.py")
+
+
+def test_import_checkers_watch_the_shared_loader():
+    for hook_id in (
+        "check-import-layering",
+        "check-unit-tests-do-not-import-models",
+        "check-ttnn-tests-do-not-import-shared-helpers",
+    ):
+        assert _files_regex(hook_id).search("scripts/python_imports.py"), hook_id
 
 
 def test_torch_imports_hook_matches_ttnn_python_and_checker():

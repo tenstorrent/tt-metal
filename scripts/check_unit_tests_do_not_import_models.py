@@ -7,23 +7,27 @@
 Integration tests may import those packages. A unit test that needs a model config inlines it.
 """
 
-import ast
 import sys
 from pathlib import Path
+
+from python_imports import iter_static_imports, parse_failure, parse_python, read_python_bytes
 
 _REPO_ROOT = Path(__file__).resolve().parents[1]
 _UNIT_TESTS = _REPO_ROOT / "tests" / "ttnn" / "unit_tests"
 _FORBIDDEN = ("models.demos", "models.tt_transformers")
 
 
-def _forbidden_import(node):
+def _forbidden_import(imp):
     # level 0 only: a relative import names a sibling, not the top-level models package.
-    if isinstance(node, ast.Import):
-        for alias in node.names:
+    if imp.level != 0:
+        return None
+    if imp.module is None:
+        for alias in imp.names:
             if _is_forbidden(alias.name):
                 return f"import {alias.name}"
-    elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module and _is_forbidden(node.module):
-        return f"from {node.module} import ..."
+        return None
+    if imp.module and _is_forbidden(imp.module):
+        return f"from {imp.module} import ..."
     return None
 
 
@@ -33,15 +37,16 @@ def _is_forbidden(name):
 
 def violations_in(path):
     path = path.resolve()
+    rel = path.relative_to(_REPO_ROOT)
     try:
-        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        tree = parse_python(read_python_bytes(path), path)
     except SyntaxError as exc:
-        return [f"{path.relative_to(_REPO_ROOT)}:{exc.lineno or 0}: failed to parse ({exc.msg})"]
+        return [parse_failure(rel, exc)]
     found = []
-    for node in ast.walk(tree):
-        statement = _forbidden_import(node)
+    for imp in iter_static_imports(tree):
+        statement = _forbidden_import(imp)
         if statement:
-            found.append(f"{path.relative_to(_REPO_ROOT)}:{node.lineno}: {statement}")
+            found.append(f"{rel}:{imp.lineno}: {statement}")
     return found
 
 

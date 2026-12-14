@@ -8,9 +8,9 @@ ttnn must not import models or tests. models must not import tests.
 Notebook code cells are checked with the Python modules.
 
 With filenames, only those files are checked. This is what pre-commit passes.
-With no filenames, or when this script is among them, every tracked file under
-ttnn/ and models/ is scanned. A changed symlink target is scanned through every
-link that points at it.
+With no filenames, or when this script or the shared loader is among them, every
+tracked file under ttnn/ and models/ is scanned. A changed symlink target is
+scanned through every link that points at it.
 """
 
 import ast
@@ -20,6 +20,9 @@ import subprocess
 import sys
 from collections import defaultdict
 from pathlib import Path
+
+from python_imports import SCRIPT as _PYTHON_IMPORTS
+from python_imports import package_root, parse_failure, parse_python, read_python_bytes, static_import
 
 _REPO_ROOT = Path(__file__).resolve().parents[1]
 _SCRIPT = Path(__file__).resolve()
@@ -59,12 +62,6 @@ _HELP_LINE = re.compile(
 _UNKNOWN = object()
 _MISSING = object()
 _ABSENT = object()
-
-
-def _package(module_name):
-    if not module_name:
-        return None
-    return module_name.split(".", 1)[0]
 
 
 def _import_statement(alias):
@@ -697,8 +694,8 @@ class _ImportCollector(ast.NodeVisitor):
         self._pop()
 
     def visit_Import(self, node):
-        for alias in node.names:
-            package = _package(alias.name)
+        for alias in static_import(node).names:
+            package = package_root(alias.name)
             if package in self.forbidden:
                 self._add(node.lineno, package, _import_statement(alias))
             if alias.asname:
@@ -719,18 +716,19 @@ class _ImportCollector(ast.NodeVisitor):
 
     def visit_ImportFrom(self, node):
         # level 0 only: a relative import names a sibling, not the top-level package.
-        if node.level == 0 and node.module:
-            package = _package(node.module)
+        found = static_import(node)
+        if found.level == 0 and found.module:
+            package = package_root(found.module)
             if package in self.forbidden:
-                self._add(node.lineno, package, _from_statement(node))
-        for alias in node.names:
+                self._add(node.lineno, package, _from_statement(found))
+        for alias in found.names:
             if alias.name == "*":
                 continue
             bound = alias.asname or alias.name
             kind = ""
-            if node.level == 0 and node.module == "importlib" and alias.name == "import_module":
+            if found.level == 0 and found.module == "importlib" and alias.name == "import_module":
                 kind = _LOADER
-            elif node.level == 0 and node.module == "builtins" and alias.name == "__import__":
+            elif found.level == 0 and found.module == "builtins" and alias.name == "__import__":
                 kind = _DUNDER
             self._bind(bound, kind)
 
@@ -1294,7 +1292,7 @@ class _ImportCollector(ast.NodeVisitor):
     def _visit_timeit_marker(self, node):
         source = node.args[0].value
         try:
-            tree = ast.parse(source)
+            tree = parse_python(source)
         except SyntaxError as exc:
             exc.lineno = node.lineno
             raise
@@ -1309,7 +1307,7 @@ class _ImportCollector(ast.NodeVisitor):
         label = _dynamic_label(self.scope, node.func, self._frames)
         if label is not None:
             for module_name in _resolved_dynamic_modules(self.scope, node, self.package, self._frames):
-                package = _package(module_name)
+                package = package_root(module_name)
                 if package in self.forbidden:
                     self._add(node.lineno, package, f"{label}({module_name!r})")
         self.generic_visit(node)
@@ -1383,9 +1381,10 @@ def _as_repo_path(arg):
 
 
 def _requests_full_audit(argv):
+    triggers = {_SCRIPT, _PYTHON_IMPORTS}
     for arg in argv:
         try:
-            if _as_repo_path(arg).resolve() == _SCRIPT:
+            if _as_repo_path(arg).resolve() in triggers:
                 return True
         except OSError:
             continue
@@ -1836,12 +1835,12 @@ def _notebook_cells(text):
 def _parse_notebook_source(source, filename):
     # Parse the cell as written. Normalize magics and shell escapes only when that fails.
     try:
-        return ast.parse(source, filename=filename)
+        return parse_python(source, filename)
     except SyntaxError:
         normalized = _normalize_cell(source)
     if not normalized.strip():
         return None
-    return ast.parse(normalized, filename=filename)
+    return parse_python(normalized, filename)
 
 
 def _subprocess_python_source(source):
@@ -1859,7 +1858,7 @@ def _subprocess_python_source(source):
 
 
 def _hits_in_fresh_collector(source, filename, forbidden, cell):
-    tree = ast.parse(source, filename=filename)
+    tree = parse_python(source, filename)
     collector = _ImportCollector(forbidden)
     collector.cell = cell
     collector.visit(tree)
@@ -1884,7 +1883,7 @@ def _notebook_hits(rel, text, forbidden):
             try:
                 found.extend(_hits_in_fresh_collector(separate, f"{rel} cell {index}", forbidden, index))
             except SyntaxError as exc:
-                errors.append(f"{rel}:cell {index}:{exc.lineno or 0}: failed to parse ({exc.msg})")
+                errors.append(parse_failure(f"{rel}:cell {index}", exc))
             continue
         timeit_source = _timeit_cell_source(source)
         if timeit_source is not None:
@@ -1894,7 +1893,7 @@ def _notebook_hits(rel, text, forbidden):
                     collector.cell = index
                     collector._visit_in_child(tree.body)
             except SyntaxError as exc:
-                errors.append(f"{rel}:cell {index}:{exc.lineno or 0}: failed to parse ({exc.msg})")
+                errors.append(parse_failure(f"{rel}:cell {index}", exc))
             continue
         try:
             tree = _parse_notebook_source(source, f"{rel} cell {index}")
@@ -1903,7 +1902,7 @@ def _notebook_hits(rel, text, forbidden):
             collector.cell = index
             collector.visit(tree)
         except SyntaxError as exc:
-            errors.append(f"{rel}:cell {index}:{exc.lineno or 0}: failed to parse ({exc.msg})")
+            errors.append(parse_failure(f"{rel}:cell {index}", exc))
             continue
     collector._finish()
     found.extend(collector.found)
@@ -1921,9 +1920,9 @@ def _hits_for_source(rel, suffix, text, forbidden):
     if suffix == ".ipynb":
         return _notebook_hits(rel, text, forbidden)
     try:
-        tree = ast.parse(text, filename=rel)
+        tree = parse_python(text, rel)
     except SyntaxError as exc:
-        return [], [f"{rel}:{exc.lineno or 0}: failed to parse ({exc.msg})"]
+        return [], [parse_failure(rel, exc)]
     return hits_in_tree(tree, forbidden, _package_of(rel)), []
 
 
@@ -1937,7 +1936,7 @@ def scan(argv):
         rel = _rel(path)
         forbidden = _FORBIDDEN[_tree_name(rel)]
         try:
-            raw = path.read_bytes()
+            raw = read_python_bytes(path)
         except FileNotFoundError:
             continue
         except OSError as exc:
@@ -1950,7 +1949,7 @@ def scan(argv):
                 errors.append(f"{rel}: failed to read ({exc})")
                 continue
         else:
-            # ast.parse reads the encoding cookie and a UTF-8 BOM from the raw bytes.
+            # parse_python reads the encoding cookie and a UTF-8 BOM from the raw bytes.
             source = raw
         hits, parse_errors = _hits_for_source(rel, path.suffix, source, forbidden)
         errors.extend(parse_errors)

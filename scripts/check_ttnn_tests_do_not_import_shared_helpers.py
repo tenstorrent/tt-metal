@@ -13,6 +13,8 @@ import ast
 import sys
 from pathlib import Path
 
+from python_imports import iter_static_imports, parse_failure, parse_python, read_python_bytes, static_import
+
 _REPO_ROOT = Path(__file__).resolve().parents[1]
 _TTNN_TESTS = _REPO_ROOT / "tests" / "ttnn"
 # models.perf is only re-export shims. The models.common names are the helpers that moved.
@@ -29,23 +31,27 @@ def _is_forbidden(name):
     return any(name == root or name.startswith(root + ".") for root in _FORBIDDEN_MODULES)
 
 
-def _forbidden_import(node):
+def _forbidden_import(imp):
     # level 0 only: a relative import names a sibling, not the top-level models package.
-    if isinstance(node, ast.Import):
-        for alias in node.names:
+    if imp.level != 0:
+        return None
+    if imp.module is None:
+        for alias in imp.names:
             if _is_forbidden(alias.name):
                 return f"import {alias.name}"
-    elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
-        if _is_forbidden(node.module):
-            return f"from {node.module} import ..."
-        if node.module == "models":
-            for alias in node.names:
-                if alias.name == "perf":
-                    return f"from {node.module} import {alias.name}"
-        if node.module == "models.common":
-            for alias in node.names:
-                if alias.name in _COMMON_HELPERS:
-                    return f"from {node.module} import {alias.name}"
+        return None
+    if not imp.module:
+        return None
+    if _is_forbidden(imp.module):
+        return f"from {imp.module} import ..."
+    if imp.module == "models":
+        for alias in imp.names:
+            if alias.name == "perf":
+                return f"from {imp.module} import {alias.name}"
+    if imp.module == "models.common":
+        for alias in imp.names:
+            if alias.name in _COMMON_HELPERS:
+                return f"from {imp.module} import {alias.name}"
     return None
 
 
@@ -207,7 +213,7 @@ class _ScopeCollector(ast.NodeVisitor):
         self._pop()
 
     def visit_Import(self, node):
-        for alias in node.names:
+        for alias in static_import(node).names:
             if alias.asname:
                 bound = alias.asname
                 module_path = alias.name
@@ -220,13 +226,14 @@ class _ScopeCollector(ast.NodeVisitor):
                 self._bind_local(bound)
 
     def visit_ImportFrom(self, node):
-        for alias in node.names:
+        found = static_import(node)
+        for alias in found.names:
             if alias.name == "*":
                 continue
             bound = alias.asname or alias.name
             module_path = None
-            if node.level == 0 and node.module:
-                module_path = _from_import_module(node.module, alias.name)
+            if found.level == 0 and found.module:
+                module_path = _from_import_module(found.module, alias.name)
             if module_path is not None:
                 self.scope.modules[bound] = module_path
             else:
@@ -353,21 +360,22 @@ def _attribute_hits(tree):
 
 def violations_in_tree(tree):
     found = []
-    for node in ast.walk(tree):
-        statement = _forbidden_import(node)
+    for imp in iter_static_imports(tree):
+        statement = _forbidden_import(imp)
         if statement:
-            found.append((node.lineno, statement))
+            found.append((imp.lineno, statement))
     found.extend(_attribute_hits(tree))
     return found
 
 
 def violations_in(path):
     path = path.resolve()
+    rel = path.relative_to(_REPO_ROOT)
     try:
-        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        tree = parse_python(read_python_bytes(path), path)
     except SyntaxError as exc:
-        return [f"{path.relative_to(_REPO_ROOT)}:{exc.lineno or 0}: failed to parse ({exc.msg})"]
-    return [f"{path.relative_to(_REPO_ROOT)}:{lineno}: {statement}" for lineno, statement in violations_in_tree(tree)]
+        return [parse_failure(rel, exc)]
+    return [f"{rel}:{lineno}: {statement}" for lineno, statement in violations_in_tree(tree)]
 
 
 def paths_to_check(argv):

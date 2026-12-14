@@ -54,10 +54,23 @@ CHECKS = (
         ),
     ),
     (
+        "scripts/test_python_imports.py",
+        frozenset(
+            {
+                RUNNER,
+                "scripts/python_imports.py",
+                "scripts/test_python_imports.py",
+                "scripts/check_unit_tests_do_not_import_models.py",
+                "scripts/check_ttnn_tests_do_not_import_shared_helpers.py",
+            }
+        ),
+    ),
+    (
         "scripts/test_check_import_layering.py",
         frozenset(
             {
                 RUNNER,
+                "scripts/python_imports.py",
                 "scripts/check_import_layering.py",
                 "scripts/test_check_import_layering.py",
                 ".pre-commit-config.yaml",
@@ -69,6 +82,7 @@ CHECKS = (
         frozenset(
             {
                 RUNNER,
+                "scripts/python_imports.py",
                 "scripts/check_ttnn_tests_do_not_import_shared_helpers.py",
                 "scripts/test_check_ttnn_tests_do_not_import_shared_helpers.py",
             }

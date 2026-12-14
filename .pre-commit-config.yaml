@@ -111,13 +111,15 @@ repos:
       pass_filenames: true
       types: []
       types_or: [file, symlink]
-      # Changed files are scanned as given, including symlinks. No arguments, or this script, rescans both trees.
+      # Changed files are scanned as given, including symlinks.
+      # No arguments, this script, or the shared loader, rescans both trees.
       files: |
         (?x)^(
           ttnn/.*\.(py|ipynb)|
           models/.*\.(py|ipynb)|
           tests/didt/test_deepseek_v3_128k_matmul\.py|
-          scripts/check_import_layering\.py
+          scripts/check_import_layering\.py|
+          scripts/python_imports\.py
         )$
 - repo: local
   hooks:
@@ -126,8 +128,8 @@ repos:
       entry: python3 scripts/check_unit_tests_do_not_import_models.py
       language: system
       pass_filenames: false
-      # Editing the script rescans every unit test.
-      files: ^(tests/ttnn/unit_tests/.*\.py|scripts/check_unit_tests_do_not_import_models\.py)$
+      # Editing the script or the shared loader rescans every unit test.
+      files: ^(tests/ttnn/unit_tests/.*\.py|scripts/check_unit_tests_do_not_import_models\.py|scripts/python_imports\.py)$
 - repo: local
   hooks:
     - id: check-ttnn-tests-do-not-import-shared-helpers
@@ -135,8 +137,8 @@ repos:
       entry: python3 scripts/check_ttnn_tests_do_not_import_shared_helpers.py
       language: system
       pass_filenames: false
-      # Editing the script rescans every tests/ttnn file.
-      files: ^(tests/ttnn/.*\.py|scripts/check_ttnn_tests_do_not_import_shared_helpers\.py)$
+      # Editing the script or the shared loader rescans every tests/ttnn file.
+      files: ^(tests/ttnn/.*\.py|scripts/check_ttnn_tests_do_not_import_shared_helpers\.py|scripts/python_imports\.py)$
 - repo: local
   hooks:
     - id: check-kernel-cb-ptrs
@@ -216,6 +218,8 @@ repos:
           scripts/precommit_common\.py|
           scripts/validate_no_global_torch_imports\.py|
           scripts/(test_)?check_bool_from_arithmetic\.py|
+          scripts/(test_)?python_imports\.py|
+          scripts/check_unit_tests_do_not_import_models\.py|
           scripts/(test_)?check_import_layering\.py|
           scripts/(test_)?check_redefined_helpers\.py|
           scripts/(test_)?check_ttnn_tests_do_not_import_shared_helpers\.py|

@@ -15,6 +15,7 @@ import pytest
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import check_import_layering as chk  # noqa: E402
+import python_imports  # noqa: E402
 import test_run_checker_tests as hook_config  # noqa: E402
 
 _TTNN = ("models", "tests")
@@ -1946,6 +1947,7 @@ def test_hook_filter_covers_notebooks_and_symlink_targets():
     assert pattern.search("ttnn/tutorials/ttnn_tracer_model.ipynb")
     assert pattern.search("models/demos/example.py")
     assert pattern.search("scripts/check_import_layering.py")
+    assert pattern.search("scripts/python_imports.py")
     assert not pattern.search("tests/ttnn/unit_tests/test_example.py")
     external = False
     for path in chk._tracked_scan_paths():
@@ -2050,6 +2052,7 @@ def test_full_scan_lists_tracked_files_in_a_temporary_repository(tmp_path, monke
     audited = listed([script])
     assert "ttnn/other.py" in audited
     assert "ttnn/_import_layering_untracked.py" not in audited
+    assert "ttnn/other.py" in listed([os.path.abspath(python_imports.__file__)])
 
 
 def test_in_tree_symlink_target_is_checked_under_the_link_rules(tmp_path, monkeypatch, isolated_git_env):
