@@ -392,5 +392,30 @@ TEST(ProtectedDomainEffectsTest, Vc1ShiftsProducerSlotsAndLandedCarrierAcquires)
     EXPECT_EQ(flags, std::vector<bool>({true, false, false, true}));
 }
 
+TEST(ProtectedDomainEffectsTest, IntermeshVcDisabledZBoundaryLandingAcquiresOnVc0) {
+    // Every edge protected, no shared directed ring: the axis rule alone decides.
+    ProtectedRingQueries q;
+    q.is_protected_ring_edge = [](RoutingDirection) { return true; };
+    q.are_same_directed_ring_edges = [](RoutingDirection, RoutingDirection) { return false; };
+    q.continuation_allowed = [](RoutingDirection, RoutingDirection) { return true; };
+    q.express_axis = ExpressAxis::Y;
+    auto caps = canonical_express_endpoint_capabilities();
+    caps.at(RoutingDirection::Z) = k_intermesh;
+
+    // N egress, VC0, slots [worker, E, W, S, Z]: with the inter-mesh VC off the Z boundary feeds N on
+    // VC0 and its landing acquires; with it on the boundary wires only on VC1.
+    const builder::RouterProducerSlots slots(
+        builder::routing_direction_to_eth_direction(RoutingDirection::N), {5, 0, 0});
+    const ExpressInjectionPolicy vc_off(
+        q, caps, ZPortRole::INTERMESH_BOUNDARY, RoutingDirection::N, k_cardinal, /*intermesh_vc_disabled=*/true);
+    const ExpressInjectionPolicy vc_on(q, caps, ZPortRole::INTERMESH_BOUNDARY, RoutingDirection::N, k_cardinal);
+    EXPECT_EQ(
+        compute_sender_channel_injection_flags(slots, /*vc=*/0, vc_off),
+        std::vector<bool>({true, false, false, true, true}));
+    EXPECT_EQ(
+        compute_sender_channel_injection_flags(slots, /*vc=*/0, vc_on),
+        std::vector<bool>({true, false, false, true, false}));
+}
+
 }  // namespace
 }  // namespace tt::tt_fabric

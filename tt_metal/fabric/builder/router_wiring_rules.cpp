@@ -5,6 +5,7 @@
 #include "tt_metal/fabric/builder/router_wiring_rules.hpp"
 
 #include "tt_metal/fabric/fabric_builder_context.hpp"
+#include "tt_metal/fabric/builder/fabric_builder_helpers.hpp"
 #include "tt_metal/fabric/builder/protected_domain_effect.hpp"
 
 #include <algorithm>
@@ -324,9 +325,15 @@ RouterVcShape router_vc_shape(
         } else if (
             intermesh_vc_disabled && chip_z_role == ZPortRole::INTERMESH_BOUNDARY &&
             !is_x_axis_direction(facing, express_axis)) {
-            TT_FATAL(!express_routing_enabled, "intermesh_vc_disabled does not support express routing");
-            // The Z router hands landed packets to N and S on VC0, so they get one more VC0 sender.
-            vc0_senders = non_express_vc0_sender_count() + 1;
+            // The Z router hands landed packets to N and S on VC0, into their Z producer slot: one more VC0 sender
+            // than non-express. The express family already has that slot (a chord's, and a boundary chip has no
+            // chord), so express keeps its width.
+            vc0_senders = express_routing_enabled ? express_vc0_sender_count() : non_express_vc0_sender_count() + 1;
+            TT_FATAL(
+                vc0_senders > builder::get_downstream_sender_channel_for_vc(
+                                  true, 0, eth_chan_directions::Z, builder::routing_direction_to_eth_direction(facing)),
+                "A router facing {} on an intermesh boundary chip needs the Z producer slot on VC0",
+                enchantum::to_string(facing));
         } else if (express_routing_enabled) {
             vc0_senders = express_vc0_sender_count();
         } else {
