@@ -66,7 +66,6 @@ from helpers.sfpu_dispatch_constants import (
     UNARY_MAX_MIN_VALUE,
 )
 from helpers.sfpu_domains import dest_truncation_mask, nan_survives_to_l1
-from helpers.tile_constants import MAX_NUM_FACES_C_DIM, MAX_NUM_FACES_R_DIM
 from helpers.tilize_untilize import tilize_block, untilize_block
 from helpers.unpack import (
     unpack_mxfp4,
@@ -1228,10 +1227,23 @@ class TransposeGolden:
         tilize: bool = False,
         untilize: bool = False,
         input_dimensions: tuple[int, int] = (32, 32),
+        tile_shape=None,
     ) -> torch.Tensor:
         # Input validation
         if num_tiles <= 0:
             raise ValueError(f"num_tiles must be positive, got {num_tiles}")
+
+        if tile_shape is None:
+            tile_shape = construct_tile_shape()
+        # Transposing a non-square tile swaps its row and column dims (16x32 -> 32x16),
+        # so the result no longer has the caller's tile shape. Only square tiles keep it.
+        if (
+            tile_shape.num_faces_r_dim != tile_shape.num_faces_c_dim
+            or tile_shape.face_r_dim != tile_shape.face_c_dim
+        ):
+            raise ValueError(
+                f"Transpose golden needs a square tile, got {tile_shape.tile_dims}"
+            )
 
         # Convert and prepare tensor
         tensor = self._to_format(operand, data_format)
@@ -1242,18 +1254,23 @@ class TransposeGolden:
             tensor = tilize_fn(tensor, input_dimensions, data_format).flatten()
 
         # Validate tensor dimensions
+        elements_per_tile = tile_shape.total_tile_size()
         total_elements = tensor.numel()
-        expected_elements = num_tiles * ELEMENTS_PER_TILE
+        expected_elements = num_tiles * elements_per_tile
         if total_elements != expected_elements:
             raise ValueError(
                 f"Tensor size mismatch: got {total_elements} elements for {num_tiles} tiles. "
                 f"Expected {expected_elements} elements "
-                f"({num_tiles} tiles × {ELEMENTS_PER_TILE} elements/tile)"
+                f"({num_tiles} tiles × {elements_per_tile} elements/tile)"
             )
 
         tensor = self._quantize_transpose_input(tensor, data_format)
         faces = tensor.reshape(
-            num_tiles, MAX_NUM_FACES_R_DIM, MAX_NUM_FACES_C_DIM, FACE_DIM, FACE_DIM
+            num_tiles,
+            tile_shape.num_faces_r_dim,
+            tile_shape.num_faces_c_dim,
+            tile_shape.face_r_dim,
+            tile_shape.face_c_dim,
         )
         axes = (0, 1, 2, 4, 3) if within_faces else (0, 2, 1, 3, 4)
         result = faces.permute(axes).reshape(-1)
@@ -1273,21 +1290,24 @@ class TransposeGolden:
         tilize: bool = False,
         untilize: bool = False,
         input_dimensions: tuple[int, int] = (32, 32),
+        tile_shape=None,
     ) -> torch.Tensor:
         """
         Transpose face arrangements across multiple tiles in a tensor.
 
-        This function applies face transposition to each 32×32 tile in a multi-tile tensor.
-        Each tile contains 1024 elements arranged as 4 faces of 256 elements each.
-        The operation rearranges the faces within each tile.
+        This function applies face transposition to each tile in a multi-tile tensor,
+        rearranging the faces within a tile without reordering elements inside a face.
+        *tile_shape* defaults to a 32×32 tile (4 faces of 256 elements); a one-face tile
+        such as 16×16 has no face order to change, so the result is the input.
 
         Args:
             operand: Input tensor containing concatenated tiles to transpose
             data_format: Target data format for the result tensor
-            num_tiles: Number of 32×32 tiles in the input tensor (must be positive)
+            num_tiles: Number of tiles in the input tensor (must be positive)
             tilize: If True, applies tilization preprocessing to the input
             untilize: If True, applies untilization postprocessing to the result
             input_dimensions: Overall input matrix dimensions as (rows, cols)
+            tile_shape: TileShape of one tile; must be square. Defaults to 32×32
 
         Returns:
             Tensor with face arrangements transposed for all tiles
@@ -1295,6 +1315,7 @@ class TransposeGolden:
         Raises:
             ValueError: If tensor size doesn't match expected size for num_tiles
             ValueError: If num_tiles is not positive
+            ValueError: If tile_shape is not square
 
         Example:
             >>> # Process 4 tiles with face transposition
@@ -1310,6 +1331,7 @@ class TransposeGolden:
             tilize=tilize,
             untilize=untilize,
             input_dimensions=input_dimensions,
+            tile_shape=tile_shape,
         )
 
     def transpose_within_faces_multi_tile(
@@ -1320,13 +1342,15 @@ class TransposeGolden:
         tilize: bool = False,
         untilize: bool = False,
         input_dimensions: tuple[int, int] = (32, 32),
+        tile_shape=None,
     ) -> torch.Tensor:
         """Transpose elements within each face, independently, across *num_tiles* tiles.
 
-        Each 32x32 tile holds 4 faces of 256 elements; the transposition reorders elements
-        inside a face and never crosses a face boundary. *tilize* / *untilize* pre- and
-        post-process the input and result. Raises ValueError if *num_tiles* is not positive
-        or the tensor size does not match it.
+        A 32x32 tile holds 4 faces of 256 elements; the transposition reorders elements
+        inside a face and never crosses a face boundary. *tile_shape* gives the geometry of
+        one tile and must be square; it defaults to 32x32. *tilize* / *untilize* pre- and
+        post-process the input and result. Raises ValueError if *num_tiles* is not positive,
+        the tensor size does not match it, or *tile_shape* is not square.
         """
         return self._transpose_multi_tile(
             operand=operand,
@@ -1336,6 +1360,7 @@ class TransposeGolden:
             tilize=tilize,
             untilize=untilize,
             input_dimensions=input_dimensions,
+            tile_shape=tile_shape,
         )
 
 

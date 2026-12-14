@@ -65,6 +65,11 @@ from helpers.tile_constants import (
 from helpers.tile_shape import construct_tile_shape
 from helpers.utils import passed_test, result_tensor
 
+# The two tile shapes the Quasar unpack transpose MOP supports: a 32x32 tile (4 faces,
+# unpacked face by face into transposed face order) and a 16x16 tile (one face, where the
+# within-face transpose is already the whole tile transpose).
+TRANSPOSE_TILE_SIZES = ((32, 32), (16, 16))
+
 
 def generate_unpack_unary_operand_combinations(
     formats_list: List[FormatConfig],
@@ -121,9 +126,11 @@ def generate_unpack_unary_operand_combinations(
                 continue
             for dest_sync in dest_sync_modes:
                 for transpose_en in transpose_modes:
-                    # transpose is not supported for tiny-tiles
+                    # Transpose needs a square tile of full 16-row faces: the unpacker
+                    # transposes within a face, so a short face or a non-square face grid
+                    # would change the tile shape the pack side writes back.
                     functional_tile_sizes = (
-                        ((32, 32),)
+                        TRANSPOSE_TILE_SIZES
                         if transpose_en == Transpose.Yes
                         else SUPPORTED_TILE_SIZES
                     )
@@ -257,6 +264,7 @@ def test_unpack_unary_operand_quasar(
             num_tiles=tile_cnt_A,
             tilize=False,
             input_dimensions=input_dimensions,
+            tile_shape=tile_shape,
         )
         golden_tensor = generate_golden.transpose_within_faces_multi_tile(
             golden_tensor,
@@ -264,6 +272,7 @@ def test_unpack_unary_operand_quasar(
             num_tiles=tile_cnt_A,
             untilize=False,
             input_dimensions=input_dimensions,
+            tile_shape=tile_shape,
         )
         # TransposeGolden only rearranges; it doesn't round-trip through the
         # output MX lattice the way DataCopyGolden does. For MxFp4 -> MxInt4

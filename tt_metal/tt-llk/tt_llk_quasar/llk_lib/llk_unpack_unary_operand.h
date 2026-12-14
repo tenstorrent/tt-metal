@@ -137,20 +137,38 @@ inline void _llk_unpack_unary_operand_mop_config_(const std::uint32_t buf_desc_i
 /**
  * @brief Builds the MOP for unpack to SrcA or SrcB with a tile transpose (A -> A^T or B -> B^T).
  *
+ * Supports a 32x32 tile (4 faces) and a 16x16 tile (1 full face). The unpacker's transpose config bit
+ * transposes within each face; rebuilding the tile transpose on top of it is a face reorder, which a
+ * 16x16 tile does not need because it owns one face. Shapes whose transpose changes the tile geometry
+ * (16x32 -> 32x16 and back) or whose faces are shorter than 16 rows (the within-face transpose is a
+ * 16x16 operation) are rejected, the same two shapes the Blackhole unpack_A transpose path accepts.
+ *
  * @tparam UNP_SEL: Selects which unpacker resource to use, values = <p_unpacr::UNP_A/UNP_B>
  * @tparam EN_32BIT_DEST: Enables using the math destination register in 32-bit mode, values = <true/false>
  * @param buf_desc_id: The buffer descriptor ID where the buffer information is
  * stored in the buffer descriptor table; the fixed per-engine BFD id (ckernel_buf_desc.h)
  * @param num_tiles: number of tiles to unpack at a time for a single operand
  * @param tensor_shape: Contains all the information of the tile shape: num faces, face row/col dim, etc
- * @note Does NOT support tiny-tiles
  */
 template <std::uint32_t UNP_SEL, bool EN_32BIT_DEST>
 inline void _llk_unpack_unary_operand_transpose_mop_config_(const std::uint32_t buf_desc_id, const std::uint32_t num_tiles, const TensorShape tensor_shape)
 {
     static_assert((UNP_SEL == p_unpacr::UNP_A) || (UNP_SEL == p_unpacr::UNP_B), "UNP_SEL can only be p_unpacr::UNP_A or p_unpacr::UNP_B for unpack transpose");
 
-    LLK_ASSERT(tensor_shape.total_num_faces() == NUM_FACES, "Transpose is only supported for regular tile dimensions with 4 faces");
+    // A 16x16 tile; its buffer descriptor has z_dim = 1, so its one face is one hardware tile.
+    const bool single_full_face = tensor_shape.total_num_faces() == 1 && tensor_shape.face_r_dim == MAX_FACE_R_DIM;
+
+    LLK_ASSERT(
+        tensor_shape.total_num_faces() == NUM_FACES || single_full_face,
+        "Transpose is only supported for a 32x32 tile (4 faces) or a 16x16 tile (1 full face)");
+
+    if (single_full_face)
+    {
+        // The per-tile MOP already unpacks that one hardware tile and advances the source counter,
+        // and the transpose config bit set by the caller supplies the whole tile transpose.
+        _llk_unpack_unary_operand_mop_config_<UNP_SEL, EN_32BIT_DEST>(buf_desc_id, num_tiles);
+        return;
+    }
 
     const std::uint32_t MOP_OUTER_LOOP = num_tiles;
     const std::uint32_t MOP_INNER_LOOP = 1;
