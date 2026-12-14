@@ -40,3 +40,26 @@ Nothing is traced or compiled again because of references.
 
 - 21:26 PST: notes written; kit (drive1833.py, job1833.sh, stage1833.sh, send1833.sh, read1833.py, job.procs)
   being made from task 1824's. Nothing staged or sent yet.
+
+## State 21:28 PST (after the 3rd compaction of run 7195)
+
+Done:
+- The broker (tt-device-mcp) answers on yyz2-d30u08 since 21:20 PST: the job goes through it
+  (`tt-device-mcp run-bg -w <cwd> -e job.env -t 600 --preemptable '<cmd>'`), not through the box lock.
+- Task 1824's rows read again with their `packed` field
+  (/home/smarton/fasth3/data/split-voice-newrefs/out1824/nr1/results.jsonl): the packed length N
+  changes exactly on the clips whose time between forwards rises (voice b has 32 more rows than
+  voice a; the wom prompt is 1 token longer than man's, ex4's 180 longer). So in 1824 every
+  changed-reference clip also changed the layout. Fits cause A (the per-rung `shape_key` in
+  `_denoise`, pipeline lines about 5113-5130 and 5185-5229: one shape kept per rung).
+- Code read by a subagent (lines above; spot-check before citing).
+
+Plan for the one job (label nr2):
+- drive1833.py = drive1824.py + `-q<case>` (prompt of another case, so pictures can change with N
+  kept, and N can change with pictures kept) + counters on `_device_metadata` and
+  `_assembly_indices` + fields setup_small_s, setup_full_s, gap_small_s, gap_full_s.
+- job1833.sh = job1824.sh with the broker's device mask passed on and a state file.
+- send1833.sh: gates, broker submit, wait for the state file, pull to
+  /home/smarton/fasth3/data/split-voice-newrefs/out1833/nr2, box-hours, read1833.py.
+
+Next step: write the kit, stage it (in/t1833 on the box), `ttp detach` the sender, note the JOB line.
