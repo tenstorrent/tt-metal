@@ -40,6 +40,8 @@ for ARM in "$@"; do
   a79) MODE=fl; extra=; OVR=r79; same=a ;;
   b79) MODE=fl; extra="MINIMAX_H3_AGMM_TABLE_FLOOR=0"; OVR=r79; same=a ;;
   c) ;;
+  c4) extra="$extra T1809_FORWARDS=4" ;;
+  a4) MODE=fl; extra="T1809_FORWARDS=4"; same=a ;;
   d) OVR=floor ;;
   d2) OVR=floor,pins ;;
   as) CELL=pics; MODE=fl; extra=; same=as ;;
