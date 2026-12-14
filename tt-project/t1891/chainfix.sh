@@ -58,13 +58,18 @@ job() { # <tag> <arms> <quiet 0|1> <clips> <least clips per arm> <mesh> <title>;
   done
   echo "CHAINFIX stop: $1 did not end in 3 jobs, nothing more is sent"; exit 0
 }
+warm() { # <tag> <mesh> <title>: a kernel cache job (split off, one clip). It is clean with 0 clips too (w1, broker
+  # job 300: the sound decode's kernels took 307 s cold, so no clip fitted, rc 0); then <tag>b runs the clip.
+  job "$1" off 1 1 0 "$2" "$3"
+  [ "$(clips "$1")" -ge 1 ] 2>/dev/null || job "${1}b" off 1 1 1 "$2" "$3 (second job: the first ended before its clip)"
+}
 ENDKIND=clips_end; TRIES=0
 job f1c on1 1 18 18 serving "t1891 f1c: the halo row fix, split on, ring fabric with serving's 4352 B set (where it hung at clip 3), the 18-clip sequence"
-job w1 off 1 1 1 line "t1891 w1: serving's line fabric set, split off, one clip: the kernel cache for the line fabric"
+warm w1 line "t1891 w1: serving's line fabric set, split off, one clip: the kernel cache for the line fabric"
 job f3b off,on1 1 5 3 line "t1891 f3b: the halo row fix, split off then on, serving's line fabric set, up to 5 clips each: byte equality and voice encode seconds"
 job f2 on1 1 18 18 line "t1891 f2: the halo row fix, split on, serving's line fabric set, the 18-clip sequence that hung"
 job f2b on1 1 18 18 line "t1891 f2b: the halo row fix, split on, serving's line fabric set, the 18-clip sequence, second job"
-job w8 off 1 1 1 line8k "t1891 w8: line fabric with the 8192 B payload, split off, one clip: the kernel cache for that set"
+warm w8 line8k "t1891 w8: line fabric with the 8192 B payload, split off, one clip: the kernel cache for that set"
 job f4 on1 1 18 18 line8k "t1891 f4: the halo row fix, split on, line fabric with the 8192 B payload, the 18-clip sequence"
 # the direct voice rows (the jobs above carry clip and sound shas only): 12 encodes per arm, no model loaded
 ENDKIND=end; TRIES=12
