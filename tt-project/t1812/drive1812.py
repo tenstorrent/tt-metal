@@ -59,22 +59,8 @@ def _base_module():
 BASE = _base_module()
 
 
-class _FoldOnly(head.MiniMaxH3Vae):
-    """Head without the frame skip: the strips read all frames, the host keeps the ones the assembly takes."""
-
-    def _decode_clips_device_stitched(self, chunk_latents, output_type="float", on_clip=None, kept_frames=None):
-        if kept_frames is None or on_clip is None:
-            return super()._decode_clips_device_stitched(chunk_latents, output_type, on_clip, kept_frames)
-
-        def keep(clip):
-            if not (isinstance(clip, np.ndarray) and clip.ndim == 3):
-                raise TypeError(f"fold arm: clip {type(clip).__name__} {getattr(clip, 'shape', None)}")
-            on_clip(np.concatenate([clip[start:stop] for start, stop in kept_frames]))
-
-        return super()._decode_clips_device_stitched(chunk_latents, output_type, keep, None)
-
-
-ARMS = {"base": BASE.MiniMaxH3Vae, "fold": _FoldOnly, "head": head.MiniMaxH3Vae}
+# Head 232250cdd29c: the VAE is ltx-rt's own (frame skip and clamp fold shelved), so the arms are base and head.
+ARMS = {"base": BASE.MiniMaxH3Vae, "head": head.MiniMaxH3Vae}
 
 
 def _row(**rec):
@@ -269,7 +255,7 @@ def _run(mesh_device):
             clip("fl-miss", P1, "fl", 45)
             out, _ = clip("fl-hit", P1, "fl", 45, cap)
             clips_class, vae.__class__ = vae.__class__, head.MiniMaxH3Vae
-            frames = _arms(vae, cap["z"], "fl", 3, ("base", "fold", "head"))
+            frames = _arms(vae, cap["z"], "fl", 3, ("base", "head"))
             _exports(frames, out, "fl", ("base-a", "base-b", "head-a"))
             vae.__class__ = clips_class
             clip("fl-hit-newprompt", P2, "fl", 45)
@@ -282,11 +268,16 @@ def _run(mesh_device):
             _exports(frames, out, "t", ("base-a", "head-a"))
             frames = _arms(vae, cap["z"], "t2", 2, ("head", "base"))
         else:
-            clip("l-fl-cold", P1, "fl", 150)
+            os.environ[KEY] = "0"
+            clip("l-fl-fresh-cold", P1, "fl", 150)
+            clip("l-fl-fresh", P1, "fl", 45)
+            os.environ.pop(KEY)
+            clip("l-fl-miss", P1, "fl", 45)
             out, _ = clip("l-fl-hit", P1, "fl", 45, cap)
-            frames = _arms(vae, cap["z"], "lfl", 3, ("base", "fold", "head"))
+            frames = _arms(vae, cap["z"], "lfl", 2, ("base", "head"))
             _exports(frames, out, "lfl", ("base-a", "head-a"))
             clip("l-fl-hit-newprompt", P2, "fl", 45)
+            clip("l-fl-hit-2", P1, "fl", 45)
         if _room(0):
             (OUT / "done").write_text("plan done\n")
         else:

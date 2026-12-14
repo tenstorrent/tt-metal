@@ -5,7 +5,7 @@
 # Exit 0 plan done, 7 stopped on time (rows stay), 6 failed, 3 file missing, 75 busy, 4 chips, 2 usage.
 set -uo pipefail
 MODEL=${1:?model}; TAG=${2:?tag}; BUDGET=${3:?budget}
-T=/mnt/raid/smarton/fasth3-d35u02; Q=$T/t1812; B=$T/build-7521c0d87053; W=$Q/tree-7e3cde4ae487; DRV=$Q/drive1812.py
+T=/mnt/raid/smarton/fasth3-d35u02; Q=$T/t1812; B=$T/build-7521c0d87053; W=$Q/tree-232250cdd29c; DRV=$Q/drive1812.py
 LIGHT=$T/models/lightx2v-h3-turbo/minimax_h3_fl2v_turbo_4step_v1.3_768p_bf16.safetensors; START=$(date +%s)
 [ "$(hostname -s)" = bh-glx-803-d35u02 ] || { echo "job1812: not yyz2-d35u02"; exit 2; }
 { [ "$BUDGET" -ge 150 ] && [ "$BUDGET" -le 570 ]; } || { echo "budget 150..570"; exit 2; }
@@ -16,7 +16,7 @@ for f in $DRV $Q/vae_base_e0173af8d3b3.py $Q/cases1812.json $W/COMMIT $W/pytest.
     $T/in/frames/ex4-first.png $T/in/frames/ex4-last.png $T/models/minimax-h3 $T/models/flash $LIGHT $T/venv/bin/python; do
   [ -e $f ] || { echo "job1812: missing $f"; exit 3; }
 done
-[ "$(cut -c1-12 $W/COMMIT)" = 7e3cde4ae487 ] || { echo "tree"; exit 3; }
+[ "$(cut -c1-12 $W/COMMIT)" = 232250cdd29c ] || { echo "tree"; exit 3; }
 O=$Q/out/$TAG; [ ! -e $O ] || { echo "job1812: $O exists, take a new tag"; exit 2; }
 mkdir -p $O $Q/cwd $Q/tmp $T/cache/jit $T/cache/dit $T/home
 exec 9> $T/job.lock; flock -n 9 || { echo "job1812: another job holds job.lock"; exit 75; }
