@@ -342,3 +342,9 @@ Box load 89 on 64 cores at 00:07 PST, so the watcher's stages run late.
    <slots> --points dev-hifi4mid/points.json`. Optional: one-key arms (SDPA, QKV, FF-up alone at HiFi4).
 4. `ttp obligation progress o913` near 01:50 PST; `ttp obligation receipt o913` once both ROWS notes of forward 2 and the
    six-forward control are posted; then the `done` hand-off with the fix as a code follow-up.
+
+**Reading corrected at 00:12 PST.** The FIRST note of 23:56 PST said the model amplifies forward-1 error at forward 2. The
+fed-in runs say more exactly: forward 2's error arises inside forward 2 (ours had the authors' own forward-1 output as input
+and is still 17.8 % off; the authors' bf16 is 17.2 % off from an input 0.064 % off). Forward 2 is about 9 times more
+sensitive to bf16 rounding than forward 1, in the authors' code as in ours, and HiFi4 matmuls move it little (15.8 %).
+The fix entry (code follow-up) goes into the `done` hand-off, after task 1792's flicker read of the authors' bf16 clip.
