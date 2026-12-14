@@ -149,10 +149,14 @@ public:
     uint32_t block_columns = 0, passes_per_block = 0;
     std::vector<uint32_t> block_column_widths, block_column_starts;
     // scatter -2
-    uint32_t block_row_tiles = 0, num_passes = 0;
+    uint32_t block_row_tiles = 0;
     std::vector<uint32_t> column_widths, column_starts;
     std::optional<uint32_t> half_split_column;
+    // A pass-major block is laid out by pass, then by row and column. Zero
+    // piece columns means that this producer hands off its entire block at once.
     bool pass_major = false;
+    uint32_t num_passes = 0;
+    std::vector<uint32_t> piece_columns;
 
     uint32_t core_index(uint32_t core_x, uint32_t core_y) const { return core_y * engine_columns + core_x; }
     uint32_t half(uint32_t core) const;
@@ -203,7 +207,6 @@ public:
     uint32_t prefix_mask(uint32_t position, uint32_t half_index, ReduceScatterDirection direction, uint32_t slot) const;
     uint32_t counts_word(uint32_t core_x, uint32_t core_y) const;
     uint32_t final_block_offset(uint32_t position, uint32_t core_x, uint32_t core_y, uint32_t entry) const;
-    std::vector<uint32_t> pass_widths(uint32_t core_x) const;
     std::vector<std::pair<uint32_t, std::vector<uint32_t>>> pass_bases(
         uint32_t position, uint32_t core_x, uint32_t core_y) const;
     std::vector<uint32_t> compute_args(uint32_t position, uint32_t core_x, uint32_t core_y) const;

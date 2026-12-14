@@ -51,7 +51,9 @@ struct ReduceScatterCore {
     uint32_t noc_y() const { return moe_head_reduce_scatter_words::kCoreNocY.get(word); }
     uint32_t half() const { return moe_head_reduce_scatter_words::kCoreHalf.get(word); }
     uint32_t index() const { return moe_head_reduce_scatter_words::kCoreIndex.get(word); }
+    // Zero keeps the whole producer together on the final pass.
     uint32_t pass_columns() const { return moe_head_reduce_scatter_words::kCorePassColumns.get(word); }
+    bool sends_on_pass(uint32_t pass, uint32_t passes) const { return pass + 1 == passes || pass_columns() != 0; }
 };
 
 // A fabric port's reduce-scatter block, the same in the stager's and the sender's args (head_gather_program.cpp
@@ -161,21 +163,22 @@ FORCE_INLINE void reduce_scatter_gather(
             for (uint32_t core_index = 0; core_index < args.num_cores; ++core_index) {
                 const ReduceScatterCore core = args.core(core_index);
                 uint32_t tiles = tiles_of_block(core.counts, block);
-                if (!((unit.half_mask() >> core.half()) & 1) || tiles == 0) {
+                if (!((unit.half_mask() >> core.half()) & 1) || tiles == 0 || !core.sends_on_pass(pass, passes)) {
                     continue;
                 }
                 uint32_t final_block_offset = 0;  // (the sub-block's FINB offset: the core's tiles of earlier entries)
                 for (uint32_t entry = 0; entry < unit.entry(); ++entry) {
                     final_block_offset += tiles_of_block(core.counts, args.entry_order[entry]);
                 }
-                if (passes > 1) {
+                if (passes > 1 && core.pass_columns()) {
                     const ReduceScatterPiece piece = reduce_scatter_piece(pass, core.pass_columns(), tiles);
                     final_block_offset += piece.offset;
                     tiles = piece.tiles;
                 }
                 volatile tt_l1_ptr uint32_t* mailbox = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(
                     args.mailbox_address + x_gather_handoff_bytes * core.index());
-                handoffs_seen[core_index] += signals;
+                // A whole-block producer posts once even when its peers stream.
+                handoffs_seen[core_index] += core.pass_columns() ? signals : 1;
                 const uint32_t target = handoffs_seen[core_index];
                 invalidate_l1_cache();
                 if (*mailbox < target && batch_packets > 0) {
@@ -271,11 +274,11 @@ FORCE_INLINE void reduce_scatter_send(
                 const ReduceScatterCore core = args.core(core_index);
                 uint32_t tiles = tiles_of_block(core.counts, block);
                 const uint32_t half = core.half();
-                if (!((unit.half_mask() >> half) & 1) || tiles == 0) {
+                if (!((unit.half_mask() >> half) & 1) || tiles == 0 || !core.sends_on_pass(pass, passes)) {
                     continue;
                 }
                 uint32_t piece_offset = 0;  // (the piece's tile offset in the sub-block)
-                if (passes > 1) {
+                if (passes > 1 && core.pass_columns()) {
                     const ReduceScatterPiece piece = reduce_scatter_piece(pass, core.pass_columns(), tiles);
                     piece_offset = piece.offset;
                     tiles = piece.tiles;

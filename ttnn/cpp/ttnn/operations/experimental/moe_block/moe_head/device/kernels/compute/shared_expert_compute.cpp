@@ -622,6 +622,14 @@ void process_row_block(const SharedExpertComputeArgs& args, uint32_t& output_til
                     h_column_offset += (pass_width - latent_width) / 2;
                     latent_column_offset += latent_width;
                     tile_regs_release();
+                    // The planner keeps the latent passes contiguous. Publish them once,
+                    // after the last shard has packed the entire projection.
+                    if constexpr (latent_enabled && gate_up_holds_dest) {
+                        if (latent_width && (pass + 1 == gate_up_passes || !args.gate_up_pass_latent(pass + 1))) {
+                            cb_reserve_back(latent_cb, latent_pages);
+                            cb_push_back(latent_cb, latent_pages);
+                        }
+                    }
                 }
             }
             while (pending.active()) {  // (the chunk's last wide pass: its final phase)
@@ -636,7 +644,7 @@ void process_row_block(const SharedExpertComputeArgs& args, uint32_t& output_til
                 cb_wait_front(cb_partial_sums, shared_expert_accumulator_pages - partial_pages_pushed);
                 cb_pop_front(cb_partial_sums, shared_expert_accumulator_pages - partial_pages_pushed);
             }
-            if constexpr (latent_enabled) {
+            if constexpr (latent_enabled && !gate_up_holds_dest) {
                 // (the latent: the BRISC hands it to the ports, the NCRISC writes mine; with chunks a chunk's latent
                 // pages, the next chunk's packed past them)
                 cb_reserve_back(latent_cb, latent_pages);

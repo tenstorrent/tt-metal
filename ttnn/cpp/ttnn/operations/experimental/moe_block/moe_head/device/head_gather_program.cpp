@@ -7,6 +7,7 @@
 #include "head_chip_program.hpp"
 
 #include <algorithm>
+#include <numeric>
 
 namespace ttnn::operations::experimental::moe_block::moe_head {
 
@@ -61,23 +62,18 @@ Args ChipProgram::reduce_scatter_block(XDirection direction, uint32_t link) cons
     for (const auto& [core_x, core_y] : cores) {
         const auto engine_core = model.engine_virtual_core(core_x, core_y);
         const uint32_t core_index = reduce_scatter.core_index(core_x, core_y);
-        uint32_t pass_width_sum = 0;
-        if (reduce_scatter.pass_major) {
-            for (uint32_t width : reduce_scatter.pass_widths(core_x)) {
-                pass_width_sum += width;
-            }
-        }
+        const uint32_t piece_columns = reduce_scatter.pass_major ? reduce_scatter.piece_columns[core_x] : 0;
         TT_FATAL(
-            core_index < words::kMaxPortCores && pass_width_sum < words::kCorePassColumns.limit(),
+            core_index < words::kMaxPortCores && piece_columns < words::kCorePassColumns.limit(),
             "moe_head: a core word's k {} < {}, pn {} < {}",
             core_index,
             words::kMaxPortCores,
-            pass_width_sum,
+            piece_columns,
             words::kCorePassColumns.limit());
         out.push_back(
             words::kCoreNocX.pack(u32(engine_core.x)) | words::kCoreNocY.pack(u32(engine_core.y)) |
             words::kCoreHalf.pack(reduce_scatter.half(core_index)) | words::kCoreIndex.pack(core_index) |
-            words::kCorePassColumns.pack(pass_width_sum));
+            words::kCorePassColumns.pack(piece_columns));
         out.push_back(reduce_scatter.counts_word(core_x, core_y));
     }
     const int direction_index = static_cast<int>(direction);
@@ -173,8 +169,14 @@ Args ChipProgram::latent_block(XDirection direction, uint32_t link) const {
     }
     std::vector<uint32_t> core_words;
     uint32_t num_cores = 0;
-    for (uint32_t core_y = 0; core_y < sizing.engine_rows; ++core_y) {
-        for (uint32_t core_x = 0; core_x < sizing.engine_columns; ++core_x) {
+    // Stage columns that finish the latent projection first so the port can
+    // send them while the remaining columns are still producing H.
+    std::vector<uint32_t> columns(sizing.engine_columns);
+    std::iota(columns.begin(), columns.end(), 0);
+    std::stable_partition(
+        columns.begin(), columns.end(), [&](uint32_t x) { return sizing.gate_up_pass_latent[x].front() != 0; });
+    for (uint32_t core_x : columns) {
+        for (uint32_t core_y = 0; core_y < sizing.engine_rows; ++core_y) {
             if ((core_y * sizing.engine_columns + core_x) % model.gather_links != link) {
                 continue;
             }

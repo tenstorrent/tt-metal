@@ -402,6 +402,21 @@ ReduceScatterPlan::ReduceScatterPlan(
         core_block_tiles = row_tiles_per_core * max_of(column_widths);
     }
     pass_major = scatter == -2;
+    if (pass_major) {
+        piece_columns = column_widths;
+    } else if (
+        overlap_ring_relay() && max_of(block_column_widths) < moe_head_reduce_scatter_words::kCorePassColumns.limit()) {
+        // Stream only producers whose pass boundaries do not create extra packets.
+        for (uint32_t width : block_column_widths) {
+            uint32_t packets = 0;
+            for (uint32_t part : split_even(width, passes_per_block)) {
+                packets += ceil_div(part * row_tiles_per_core, packet_tiles);
+            }
+            piece_columns.push_back(packets == ceil_div(width * row_tiles_per_core, packet_tiles) ? width : 0);
+        }
+        pass_major = max_of(piece_columns) > 0;
+        num_passes = passes_per_block;
+    }
     if (scatter == -2 && kind == ReduceScatterKind::RingBalanced && engine_columns > 1) {
         uint32_t best = 0;
         int64_t best_imbalance = -1;
@@ -650,7 +665,7 @@ std::vector<std::pair<ReduceScatterPlan::Operation, uint32_t>> ReduceScatterPlan
     std::vector<uint32_t> piece_entries;
     for (ReduceScatterDirection direction : {ReduceScatterDirection::Forward, ReduceScatterDirection::Backward}) {
         auto piece = piece_entry(position, half_index, direction);
-        if (piece && count(core_x, core_y, chip_entries[*piece])) {
+        if (piece && piece_columns[core_x] != 0 && count(core_x, core_y, chip_entries[*piece])) {
             piece_entries.push_back(*piece);
         }
     }
@@ -664,8 +679,12 @@ std::vector<std::pair<ReduceScatterPlan::Operation, uint32_t>> ReduceScatterPlan
     // that are written before the first down W round)
     for (uint32_t i = 0; i < passes.size(); ++i) {
         out.emplace_back(Operation::Pass, i);
+        // Row scatter contributes to every destination on each pass. A column
+        // pass only contributes to its own entry.
         for (uint32_t entry : piece_entries) {
-            out.emplace_back(Operation::Handoff, entry);
+            if (!passes[i].entry || *passes[i].entry == entry) {
+                out.emplace_back(Operation::Handoff, entry);
+            }
         }
         std::vector<uint32_t> finished;
         for (const auto& [entry, last_index] : last_pass) {
@@ -989,14 +1008,6 @@ uint32_t ReduceScatterPlan::final_block_offset(
     return offset;
 }
 
-std::vector<uint32_t> ReduceScatterPlan::pass_widths(uint32_t core_x) const {
-    std::vector<uint32_t> out;
-    for (const auto& pass : column_passes(0, core_x)) {
-        out.push_back(pass.width);
-    }
-    return out;
-}
-
 std::vector<std::pair<uint32_t, std::vector<uint32_t>>> ReduceScatterPlan::pass_bases(
     uint32_t position, uint32_t core_x, uint32_t core_y) const {
     std::vector<std::pair<uint32_t, std::vector<uint32_t>>> out;
@@ -1015,7 +1026,10 @@ std::vector<std::pair<uint32_t, std::vector<uint32_t>>> ReduceScatterPlan::pass_
             const uint32_t entry = *pass.entry, block = chip_entries[entry];
             const uint32_t offset_in_block = pass.first_column - block * block_columns - block_column_starts[core_x];
             for (uint32_t row = 0; row < row_tiles_per_core; ++row) {
-                bases.push_back(base_of(entry, row * block_column_widths[core_x] + offset_in_block));
+                bases.push_back(base_of(
+                    entry,
+                    pass_major ? row_tiles_per_core * offset_in_block + row * pass.width
+                               : row * block_column_widths[core_x] + offset_in_block));
             }
         } else {
             for (uint32_t row = 0; row < row_tiles_per_core; ++row) {
@@ -1227,6 +1241,21 @@ SharedExpertSizing::SharedExpertSizing(const SharedExpertArgs& sizing_args) :
                 gate_up_pass_latent[column].insert(gate_up_pass_latent[column].end(), extra.begin(), extra.end());
             }
             gate_up_passes += latent_passes;
+        }
+    }
+    if (sizing_args.latent && sizing_args.gate_up_holds_dest) {
+        // Overlap longer latent projections with the ordered H multicast.
+        // Rotate only a contiguous suffix of pure latent passes. This keeps
+        // the order of the pairs and of the latent tiles within each column.
+        for (uint32_t x = 0; x < engine_columns; ++x) {
+            auto& widths = gate_up_pass_widths[x];
+            auto& latent = gate_up_pass_latent[x];
+            const auto first = std::find_if(latent.begin(), latent.end(), [](auto tiles) { return tiles != 0; });
+            const auto start = first - latent.begin();
+            if (latent.end() - first > 1 && *first == widths[start]) {
+                std::rotate(widths.begin(), widths.begin() + start, widths.end());
+                std::rotate(latent.begin(), first, latent.end());
+            }
         }
     }
     latent_pages = sizing_args.latent

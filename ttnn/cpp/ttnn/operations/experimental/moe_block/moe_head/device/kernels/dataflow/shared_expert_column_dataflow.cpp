@@ -783,13 +783,8 @@ void process_row_block(const ColumnDataflowArgs& args, uint32_t block, uint32_t&
         }
         auto output_tile = [&](uint32_t index) {
             const uint32_t final_chunk = index / final_tiles, final_tile = index % final_tiles;
-            if constexpr (reduce_scatter_final_rows) {
-                return args.final_row_first_y_tile(final_chunk, final_tile / final_width) + final_tile % final_width;
-            } else if constexpr (shared_expert_reduce_scatter_passes > 0) {
-                // (the rows scatter's pass-major sub-block: pass p's final_rows x pass_width tiles after the earlier
-                // passes' - widths split_even(final_width, shared_expert_reduce_scatter_passes))
-                const uint32_t chunk_first_y_tile =
-                    final_chunk == 0 ? args.final_first_y_tile : args.final_chunk_first_y_tile(final_chunk);
+            uint32_t row, column;
+            if constexpr (shared_expert_reduce_scatter_passes > 0) {
                 const uint32_t final_rows = final_tiles / final_width,
                                base_pass_width = final_width / reduce_scatter_passes_divisor,
                                wider_passes = final_width % reduce_scatter_passes_divisor;
@@ -800,13 +795,18 @@ void process_row_block(const ColumnDataflowArgs& args, uint32_t block, uint32_t&
                     ++pass;
                 }
                 const uint32_t pass_width = base_pass_width + (pass < wider_passes ? 1 : 0);
-                return chunk_first_y_tile + (pass_tile / pass_width) * args.final_y_row_stride + pass_first_column +
-                       pass_tile % pass_width;
+                row = pass_tile / pass_width;
+                column = pass_first_column + pass_tile % pass_width;
+            } else {
+                row = final_tile / final_width;
+                column = final_tile % final_width;
+            }
+            if constexpr (reduce_scatter_final_rows) {
+                return args.final_row_first_y_tile(final_chunk, row) + column;
             } else {
                 const uint32_t chunk_first_y_tile =
                     final_chunk == 0 ? args.final_first_y_tile : args.final_chunk_first_y_tile(final_chunk);
-                return chunk_first_y_tile + (final_tile / final_width) * args.final_y_row_stride +
-                       final_tile % final_width;
+                return chunk_first_y_tile + row * args.final_y_row_stride + column;
             }
         };
         constexpr uint32_t output_cb = reduce_scatter_output_forward_cb;

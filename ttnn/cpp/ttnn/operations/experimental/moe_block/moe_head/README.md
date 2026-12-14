@@ -165,6 +165,18 @@ three tiles per packet, a width of three fills two packets. For 56 columns acros
 reduces the packet count per row of cores from 44 to 38. Weight packing and output addressing use
 the same column boundaries, so prepare the weights with the target fabric's packet capacity.
 
+A producer with multiple latent-only passes can run those passes first while other columns
+compute gate and up. The packer publishes the contiguous latent group once the last K shard
+is complete. The row processor signals the ports while feeding the remaining passes.
+Both port kernels visit the early columns first, so an unfinished column cannot hold up that group.
+
+On a four-rank ring with the relay overlapped, the final chunk can send the first destination
+one pass at a time. The planner checks the packet count for each producer. For example, two rows
+of six columns split into two six-tile sends, each filling two packets. A producer with only three
+columns sends all six tiles together because a four-tile and a two-tile send would cost an extra
+packet. The port waits for a single handoff from that producer on the last pass. Only the last
+packet signals arrival. The output writer converts pass order back to the original tensor order.
+
 The first down pass records the gathered activation tile offsets as it waits for each column. Later passes reuse
 those offsets until the chunk releases the gathered buffer. The K order and accumulation boundaries stay the same.
 

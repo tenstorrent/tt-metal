@@ -434,6 +434,18 @@ void process_row_block(const RowDataflowArgs& args, uint32_t block) {
     uint32_t remote_groups = 0;
     uint32_t deferred_next = 0, deferred_end = 0;  // (the last chunk's deferred hand-offs still to send)
     for (uint32_t chunk = 0; chunk < live_chunks; ++chunk) {
+        // Columns that project the latent first can hand it off while feeding
+        // the last shard. The H exchange drains any remaining handoffs.
+        bool latent_pending = latent_enabled;
+        auto send_latent = [&]() {
+            DeviceZoneScopedN("SE-LHAND");
+            cb_wait_front(latent_cb, (chunk + 1) * latent_pages);
+            for (uint32_t destination = 0; destination < args.latent_destinations; ++destination) {
+                noc_semaphore_inc(
+                    get_noc_addr(args.latent_noc_x(destination), args.latent_noc_y(destination), args.latent_word), 1);
+            }
+            latent_pending = false;
+        };
         {
             DeviceZoneScopedN("SE-XROUNDS");
             if constexpr (x_steps_cached > 2 && row_chunks > 1) {
@@ -446,6 +458,12 @@ void process_row_block(const RowDataflowArgs& args, uint32_t block) {
             for (uint32_t shard = 0; shard < shards; ++shard) {
                 bool need_ready = false;
                 for (uint32_t pass = 0; pass < gate_up_passes; ++pass) {
+                    if constexpr (latent_enabled && gate_up_holds_dest) {
+                        if (shard + 1 == shards && latent_pending &&
+                            cb_pages_available_at_front(latent_cb, (chunk + 1) * latent_pages)) {
+                            send_latent();
+                        }
+                    }
                     // Poll while feeding the second shard. The H exchange
                     // drains any handoff that is still pending.
                     if constexpr (gate_up_holds_dest && row_chunks > 1) {
@@ -497,18 +515,6 @@ void process_row_block(const RowDataflowArgs& args, uint32_t block) {
                 }
             }
         }
-        // The latent output may finish during the H exchange. Release it to the
-        // ports as soon as it is available, at the latest before leaving this chunk.
-        bool latent_pending = latent_enabled;
-        auto send_latent = [&]() {
-            DeviceZoneScopedN("SE-LHAND");
-            cb_wait_front(latent_cb, (chunk + 1) * latent_pages);
-            for (uint32_t destination = 0; destination < args.latent_destinations; ++destination) {
-                noc_semaphore_inc(
-                    get_noc_addr(args.latent_noc_x(destination), args.latent_noc_y(destination), args.latent_word), 1);
-            }
-            latent_pending = false;
-        };
         {  // (its own zone: the hand-offs below are not h exchange)
             DeviceZoneScopedN("SE-HX");
             // Every receiver reserves the whole row, so only the first sender needs credits.
