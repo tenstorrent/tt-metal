@@ -188,3 +188,23 @@ Design: ltx-rt-mac note 14e2619b8e43ece6 (reply route `ttp note --reply 14e2619b
 - Still to do in step (a): driver: scheduler-write count + `halted before any scheduler write`, `meta["selftest"]`,
   identities block; rows1896.py changes 1-7 (see the 09:05 section); prep1896.py (mean, statistics, buckets) and
   its rerun; stage1896.sh (RULE.v1, count 10); local self test o1/o2/o3 again; then (b) stage, (c) job a1.
+
+## 09:13 PST (task 1903, run 7425, after the 5th compaction)
+
+Done since 09:08 PST:
+- drive1896.py (commit 9563a5df95b1): per arm a count of scheduler step calls (`step`, `step_coefficient`, before and
+  after the forward; after the forward 0 is wanted) and the flag "halted before any scheduler write"; meta
+  `identities` (interpreter, module files, versions, tree COMMIT, flash weights folder with names / bytes / mtime and
+  its sums file, model config hashes, cache folder names); meta `selftest`; the inputs record hashes every file in the
+  rows folder (RULE.v1 too).
+- selftest1896.sh (new): local no-device self test, `timeout 280 tt-project/harness/bin/fasth3-cpu bash
+  tt-project/t1896/selftest1896.sh`; 09:10 PST: `SELFTEST1896 PASS` (o1 D,sham,R,Z; o2 R0,Z0; o3 refused, ledger 6).
+- stage1896.sh: RULE.v1 goes in the kit's `in/` (10 files).
+
+Order from here (the device job first, it needs only the driver, the arm script and the kit):
+1. `bash tt-project/t1896/stage1896.sh`; on the box `arm1896.sh x selftest`, `arm1896.sh x collect`.
+2. `ssh yyz2-d30u08 "tt-device-mcp status"`; no job of 1891 / 1893 running or waiting -> send a1 (command in the spec).
+3. While a1 waits: rows1896.py changes (den max(rms D, 1e-12); reference RMS, absolute RMS, max abs, finite counts;
+   D-sham reported, not judged; checks f, g, h; a2 against a1; identities and the not-tested lines). The reader runs
+   after the job: its copy in the kit can be re-staged between jobs, or it runs here on the fetched meta and dumps.
+4. prep1896.py additions (means, statistics, channel and row buckets, allclose line): lowest priority, no device.

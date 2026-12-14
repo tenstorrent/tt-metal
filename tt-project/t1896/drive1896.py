@@ -442,7 +442,7 @@ def _layout_errors(lay):
 
 
 def _before(tr, live, kw):
-    """Reads before the forward. Raises (before any forward is used) when the consumed voice rows are not the fed ones."""
+    """Reads before the forward. Raises (before any forward is used) when the consumed voice rows are not the fed."""
     rec, pipe, arm, first = live["rec"], live["pipe"], live["arm"], live["first"]
     held = pipe._tt_cond_audio.value
     got, total = _device_rows(held, VOICE, CH_A)  # no host fallback: an unreadable buffer stops the arm
