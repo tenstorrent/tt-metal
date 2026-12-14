@@ -180,3 +180,31 @@ The times in the section above named 09:15 PST were written at 09:02-09:04 PST.
   scratch/msg.md, MFLINE in scratch/rows-note.txt, send the `ROWS console path:` note, box hours for job 292,
   `ttp obligation receipt o936`, scratch/extra.py (SPLIT_SUMMARY, LEDGER) then scratch/mkresult.py -> result.json.
   Nothing waits past 11:40 PST; the answer is due 12:00 PST.
+
+## State 11:12 PST (run 7460, final)
+
+Done. All four arms are measured on yyz2-d30u08 through its broker; nothing is running or queued for this task.
+
+- Arm sa (ours with `MINIMAX_H3_ADALN_PRECOMPUTE=0`, broker job 292, rc 0, 246 s, ended 11:04 PST, host load
+  13.9-18.8): warm call 10.76-10.83 s (new prompt 11.06 s), forwards 9.17-9.28 s (2.26-2.29 s each), sound
+  decode 0.06 s, decode 1.38-1.39 s. Its log has no "adaLN tables: wrote" line and its frames differ from arm
+  S's, so the switch took effect. Level with arm S (10.78-10.82 s, forwards 9.18-9.25 s): the AdaLN tables give
+  0 s on this clip.
+- So neither switch (fixed length: arm mf, job 285; AdaLN tables: arm sa, job 292) explains the forwards'
+  0.19-0.22 s a forward against main. It sits in the other changes between the trees (kernels and attention
+  of build a29b7b89691c, pipeline of c1386094baad). Not split: named as the follow-up in the hand-off.
+- Table: `/home/smarton/fasth3/private/best-timings/CONSOLE-PATH.md` (State line 11:07 PST; section 1 has the
+  arm mf and arm sa tables). Chat answer: `scratch/msg.md` (in result.json `message`), with a "Missing" list.
+- Notes sent: FIRST console path (08:28 PST), FIRST console answer (10:42 PST, and again at 11:08 PST with the
+  'missing:' part the coordinator ordered at 11:00 PST), ROWS console path (11:08 PST).
+- For the order of message 6015 (yyz2-d30u08 reported down since 10:28 PST): no job went to yyz2-c21u08 (chip
+  out). yyz2-d30u08 took every job: 275, 276, 285 and 292 ended rc 0 there after 10:28 PST on 32 chips at
+  1350 MHz.
+- Box hours: jobs 246, 254, 268, 273, 275, 276, 285 and 292 are in
+  `/home/smarton/fasth3/data/box-hours/2026-12-14.tsv`.
+- Ledger entry 10487 (staged trees on yyz2-d30u08) stays to its expiry on 12-15.
+- Texts are rebuilt with `bash scratch/refill.sh scratch/sa.txt`, then `python3 scratch/extra.py scratch/sa.txt`
+  and `scratch/mkresult.py`.
+
+Next step: none in this task. The follow-up (split the forwards' difference: main's Python over our build, or
+the reverse, beside arm S in one job) is in the hand-off.
