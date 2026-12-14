@@ -83,16 +83,15 @@ _ML4_STAGE_4X4 = pytest.mark.parametrize(
     indirect=True,
 )
 
-# Gates per case: top-k recall, the main gate, and the scores' PCC (structural) and NRMSE (precision) against the
-# oracle. The clean values are bit-identical on repeat and on both 4x4 tray halves, so each is the case's worst clean
-# chunk with only the log's rounding as margin: its error (1 - recall, 1 - PCC, NRMSE) rounded up to two significant
-# digits; the clean value is beside it. The faults, on the oracle: recall 0.72 .. 0.89, score PCC 0.69 .. 0.94, score NRMSE 0.45 .. 1.42.
+# Worst clean chunk in two 4x4 runs at b17fed0a59a against the shared CPU reference. Round each error
+# (1 - recall, 1 - PCC, NRMSE) up to two significant digits for the gate.
 SCORE_BARS = {
     "reduced": {"pcc_threshold": 0.99949, "nrmse_threshold": 0.043},  # 0.99950, 0.04234
     "ml4": {"pcc_threshold": 0.99968, "nrmse_threshold": 0.038},  # 0.99969, 0.03714
 }
 RECALL_GATE = {"reduced": 0.977, "ml4": 0.989}  # 0.9778, 0.9899
-# The attention output's structural gate; its precision is test_mla's SSMax/LeRoPE rows'.
+# Lowest attention-output PCC was 0.98958 (reduced) and 0.98908 (ml4).
+# This is a structural gate. The SSMax/LeRoPE rows in test_mla also check precision.
 OUTPUT_PCC_GATE = 0.98
 _GATE_MESSAGE = "indexer"
 

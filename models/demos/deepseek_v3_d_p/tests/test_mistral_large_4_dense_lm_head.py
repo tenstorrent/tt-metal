@@ -60,13 +60,11 @@ _ML4_STAGE_4X4 = pytest.mark.parametrize(
     indirect=True,
 )
 
-# Gates, from the measurements below.
-# Mean |log p - log p_trace| over the trace's top-100 tokens: device 0.114 on 32 steps (host 0.054 on the same steps,
-# 0.016-0.050 on 8), no cap 16.1 (host, 8 steps) and 29.9 (device, 32 steps).
+# Two 4x4 runs at b17fed0a59a, 32 steps each. Mean absolute log-probability error on the trace's top 100
+# was 0.11372 with the cap and 29.89473 without. Top-1 agreement was 1.0 in both cases.
 LOGPROB_MEAN_ERROR_GATE = 0.15
-# Top-1 agreement with the trace over the checked rows (the cap does not move it).
 TOP1_AGREEMENT_GATE = 0.9
-# ttnn.softcap against torch on the same bf16 logits: bf16's spacing in [16, 32) is 0.125, so two ulps.
+# ttnn.softcap vs torch on the same BF16 logits had max error 0.0844. Two BF16 ulps in [16, 32) give 0.25.
 SOFTCAP_OP_MAX_ERROR = 0.25
 
 
