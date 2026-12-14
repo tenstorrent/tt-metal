@@ -170,6 +170,12 @@ class ttMLA:
     def check_supported(config, layer_idx: int, has_indexer: bool, tp_factor: int) -> None:
         """Refuse a layer whose config asks for something this class does not compute, so it cannot run as a
         different layer without an error."""
+        source = kv_sharing.kv_shared_source(config)
+        if source is not None and (layer_idx == source or not ttMLA.owns_kv(config, layer_idx)):
+            # Only the sparse cache write honors kvpe_borrowed. Direct Q bypasses the fused q_a/kv_a
+            # projection and kv_stem_beside, which writes and frees its own KV values.
+            if not has_indexer or config.q_lora_rank is not None:
+                raise ValueError(f"ttMLA layer {layer_idx}: KV sharing requires sparse attention with direct Q")
         if ttMLA.is_nope_layer(config, layer_idx) and config.q_lora_rank is not None:
             # pad_nope_layer_weights pads q_proj, the direct-Q weight; a q latent's q_b_proj would stay unpadded.
             raise ValueError(f"ttMLA layer {layer_idx}: a per-layer NoPE layer (no_rope_layers) needs direct Q")
@@ -703,11 +709,6 @@ class ttMLA:
         self._owns_kv = kv_sharing.owns_kv(model_config, layer_idx)
         self.is_kv_source = layer_idx == kv_sharing.kv_shared_source(model_config)
         self.last_kv_record = None
-        if not self._owns_kv:
-            assert is_chunked or self._has_indexer, (
-                f"ttMLA layer {layer_idx} attends to another layer's KV: only the chunked cache write takes a KV "
-                "record (single-shot dense attention reads the unpacked latent, which a record does not carry)"
-            )
 
         # The RoPE op is fixed by the configured mode. It is bound AFTER self._has_indexer is resolved
         # (below), because sparse always runs the block-cyclic path (single-shot is one full-seq chunk at
