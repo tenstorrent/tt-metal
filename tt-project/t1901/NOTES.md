@@ -65,3 +65,33 @@ no_push. One timing job (two at most) on yyz2-d30u08 through tt-buddy's broker w
   0-11 with a1 (times, new programs, loads, frees, trace releases, device memory with the trace region), read clips
   12-18 (first clip on rung 79872, the return to it, the long text rung 75776), then: section 9.3 in FRESH-INPUT.md,
   `ROWS kind change:` note, rows to sulphur and ltx-rt-mac, `ttp obligation receipt o937`, result.json. No third job.
+
+## 09:27 PST 12-14: arm a2 read (broker job 257, rc 0, 382 s, 09:15:18-09:21:39 PST); write-up in progress
+
+Rows: `python3 tt-project/t1901/read_a2.py a2` (out/a2/results.jsonl, 19 clips; quiet-rows.txt: every clip `clean: no`,
+host load 13-112, chip clock 1350 MHz x32 at each clip start).
+
+- Kind change on the serving worker's device parameters (4352 B fabric payload, l1_small 32768, 640 MiB trace region):
+  first + last after text 10.82 / 10.89 / 10.97 / 10.88 s, after first + last 10.90 / 10.88 s; text 10.05-10.15 s.
+  From clip 2 on: 0 new programs, 0 loads, 0 frees, 0 trace releases; DRAM constant 2178.7 used / 1815.7 free MiB.
+  The first-of-kind cost does not return; nothing is evicted. Same answer as a1.
+- Clips 0-11: same picture and sound digests as a1's clips (12 of 12): the device parameters change no output.
+- Clip 0 52.02 s (a1 31.42 s), first text clip 11.77 s (a1 10.65 s), same program counts (585, 41). The box's kernel
+  cache folder gained 445 + 127 folders in the job's first two minutes against 51 + 4 in a1's: most likely kernel
+  compiles for the changed device parameters (an inference; once per box, not per kind change).
+- Prompt rung 77824 -> 79872 (first + last, 475-487 tokens): first clip on it 13.07 s against 11.25-11.27 s steady on
+  that rung = about +1.8 s once (37 new programs: 20 in the text encoder for the new length, 16 in forward 1; text
+  encoder 1.85 against 0.35 s; forward 1 2.48 against 2.27 s). Steady: forwards 2.26-2.28 against 2.15-2.16 s =
+  +0.4 s a clip. Back on it after a text job and a short first + last job (clip 16): 11.25 s, 0 new programs.
+- First long text clip (444 tokens, rung 75776): 15.40 s, forward 1 5.68 s, 41 new programs: +5.3 s once.
+- 1722-token first + last prompt (clip 18, rung 79872): 16.22 s; text encoder 5.06 s with 22 new programs (new text
+  length); forwards 2.29-2.31 s. Its repeat was not run.
+- Reconcile, a2 clip 2: 0.75 + 8.58 + 0.056 + 1.402 = 10.79 of 10.824 s, residue 0.04 s.
+- Gap to 8.0 s: first + last 10.8-10.9 s -> 2.8-2.9 s; text 10.05-10.15 s -> 2.0-2.1 s. The kind change is 0 s.
+
+Both of my jobs are used (a1 = 253, a2 = 257). No third job.
+
+Next step (in order): section 9.3 in /home/smarton/fasth3/private/best-timings/FRESH-INPUT.md; `ttp note "ROWS kind
+change: ..."`; a2 rows to sulphur (`ttp note --to sulphur`) and ltx-rt-mac (`ttp note --reply e507442db34a726d`);
+`ttp obligation receipt o937`; box-hours rows for 231 s and 382 s (tt-project/harness/bin/fasth3-box-hours);
+tp-commit + `tp-commit --check`; result.json (status done, no_push).
