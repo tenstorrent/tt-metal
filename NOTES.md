@@ -121,3 +121,37 @@ Next steps:
    `landed:` note; serve line; sulphur note.
 2. ROWS-floor.md rows + `ROWS flash ref pieces:` note.
 3. Piece (b): decide build or hand on (design above).
+
+## State at 21:58 PST (7th compaction): piece (b) design decided, no code yet
+
+Facts since the 21:50 block:
+- Only `block_stack` is traced (transformer 805, 731-733); `prologue` and `prepare_static_sources` run eagerly on every
+  forward, so the trace never reads `_tt_cond_video`, the segments or the source table.
+- Real condition rows: voice 2016 (2 keyframes x 1008), sheet 3024 (start + last + one sheet picture). Today each ref2va
+  request pads them on the host to 149632 rows, uploads, copies on the device, then `proj_in` + `to_layout` +
+  `slice_write` over 149632 rows. The t2va twin does it at 2112 rows.
+- Warm-up compiles both shapes before `_capture_traces` (pipeline 3725): main ref2va warm request = one picture
+  (1008 rows, short shape), other rungs = 9 pictures / 10 s video (cap shape).
+- Advancing the next segment's table row by the cap keeps `total_rows`, so the source table is not reallocated;
+  `_assembly_source_offsets` already uses the caps; rows from the stream's end to the cap are never read.
+
+Design (Option A, Flash only; smallest change):
+- core pipeline: class attribute `condition_video_short_rows: int | None = None`; `self._tt_cond_video_short =
+  StateTensor()` beside 1107; in `_denoise` (5163) pick `(buffer, rows)`: short when the attribute is set,
+  `num_cond <= short < caps.condition_video_rows`, and (not traced or the short buffer is already bound), else the cap;
+  pass `condition_video_cap=caps.condition_video_rows` to `prepare_static_sources`.
+- transformer `prepare_static_sources`: keyword `condition_video_cap=None`; `row += condition_video_cap or shape[2]`.
+- Flash: `condition_video_short_rows = 8192`.
+- CPU tests in test_flash_minimax_h3.py: (1) the choice (untraced short; traced + unbound -> cap; traced + bound ->
+  short; 8193 rows -> cap; t2va cap 2112 -> cap; core default None -> cap); (2) the transformer row advance on a
+  SimpleNamespace fake (segment starts [0, cap, cap + 149632]).
+- Device check (a later run): stage a tree on yyz2-d30u08 (`--link-dest` against tree-721c4cfd08d2, own ledger entry),
+  one job `send1842.sh send t1842-jb <tree> a c cs`; rows compare by sha256 against 1809's clips (`against.t1809`);
+  seconds beside 16.01 / 16.28 s only with `aiclk` highest 1350.
+- Option B (smaller ref2va cap in a Flash preset) rejected: Flash would refuse video-clip references.
+
+Order o917 (21:56 PST update; two-thirds first forward for Flash 4-step text jobs): another task's lever, no piece of
+mine changes for it.
+
+Next: (1) chain t1842-a (`ttp detach --check .../runs/7193/t1842-a.rc`; j2 = broker job 007 was still queued at
+21:56 PST); (2) piece (b) code + tests as its own commit; (3) piece (a) commit once rows are in.
