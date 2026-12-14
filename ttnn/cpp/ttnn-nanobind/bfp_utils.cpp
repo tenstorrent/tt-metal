@@ -4,6 +4,8 @@
 
 #include "bfp_utils.hpp"
 
+#include "ttnn-nanobind/deprecation.hpp"
+
 #include <nanobind/nanobind.h>
 #include <nanobind/ndarray.h>
 #include <nanobind/stl/optional.h>
@@ -15,6 +17,8 @@
 #include <tt-metalium/data_formats/bfloat8.hpp>
 #include <tt-metalium/memory/buffer/buffer_distribution_spec.hpp>
 #include <tt-metalium/discovery/hal.hpp>
+#include <tt-metalium/experimental/mesh_device_properties.hpp>
+#include <tt-metalium/mesh/mesh_device.hpp>
 #include <tt_stl/span.hpp>
 
 namespace ttnn::bfp_utils {
@@ -124,9 +128,35 @@ void py_module(nb::module_& mod) {
         nb::arg("is_exp_a") = false,
         R"doc(Unpack raw BFP2 tile data back to float32.)doc");
 
-    mod.def("get_l1_alignment", &tt::tt_metal::hal::get_l1_alignment, R"doc(Get L1 memory alignment in bytes.)doc");
+    // Without a device these read the process-default context; pass the device whenever one is in scope.
     mod.def(
-        "get_dram_alignment", &tt::tt_metal::hal::get_dram_alignment, R"doc(Get DRAM memory alignment in bytes.)doc");
+        "get_l1_alignment",
+        [](std::optional<tt::tt_metal::distributed::MeshDevice*> device) -> uint32_t {
+            ttnn::warn_deprecated("ttnn._ttnn.bfp_utils.get_l1_alignment", "ttnn.get_l1_alignment");
+            return device.has_value()
+                       ? tt::tt_metal::experimental::get_device_properties(**device).node_local_mem_alignment()
+                       : tt::tt_metal::hal::get_l1_alignment();  // hal-allow: no-device fallback for Python
+        },
+        nb::arg("device") = nb::none(),
+        R"doc(Get L1 memory alignment in bytes, from `device` if given, else from the process-default context.
+
+.. deprecated:: 0.85
+   Use ``ttnn.get_l1_alignment`` instead.
+)doc");
+    mod.def(
+        "get_dram_alignment",
+        [](std::optional<tt::tt_metal::distributed::MeshDevice*> device) -> uint32_t {
+            ttnn::warn_deprecated("ttnn._ttnn.bfp_utils.get_dram_alignment", "ttnn.get_dram_alignment");
+            return device.has_value()
+                       ? tt::tt_metal::experimental::get_device_properties(**device).dram_alignment()
+                       : tt::tt_metal::hal::get_dram_alignment();  // hal-allow: no-device fallback for Python
+        },
+        nb::arg("device") = nb::none(),
+        R"doc(Get DRAM memory alignment in bytes, from `device` if given, else from the process-default context.
+
+.. deprecated:: 0.85
+   Use ``ttnn.get_dram_alignment`` instead.
+)doc");
 
     mod.def(
         "compute_shard_page_mapping",

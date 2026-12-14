@@ -21,6 +21,7 @@ from helpers.llk_params import (
     Tilize,
 )
 from helpers.param_config import (
+    DATACOPY_SHARED_INPUT_DIMENSIONS,
     get_num_blocks_and_num_tiles_in_block,
     input_output_formats,
     parametrize,
@@ -116,7 +117,7 @@ DATACOPY_SWEEP = dict(
     dest_acc=get_valid_dest_accumulation_modes,
     tile_dimensions=get_valid_tile_dimensions_datacopy,
     tilize=get_valid_tilize_datacopy,
-    input_dimensions=[[64, 64], [32, 256], [128, 256]],
+    input_dimensions=DATACOPY_SHARED_INPUT_DIMENSIONS,
 )
 DATACOPY_SUB_BYTE_SWEEP = dict(
     formats=SUB_BYTE_DATACOPY_FORMATS,

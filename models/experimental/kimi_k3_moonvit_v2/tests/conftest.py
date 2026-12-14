@@ -90,8 +90,9 @@ def mesh_device(request, device_params):
 
     params = get_updated_device_params(device_params)
     fabric_config = params.pop("fabric_config", None)
+    router_config = params.pop("fabric_router_config", ttnn.FabricRouterConfig())
     if fabric_config:
-        ttnn.set_fabric_config(fabric_config, ttnn.FabricReliabilityMode.STRICT_INIT)
+        ttnn.set_fabric_config(fabric_config, ttnn.FabricReliabilityMode.STRICT_INIT, router_config=router_config)
     parent = ttnn.open_mesh_device(mesh_shape=ttnn.MeshShape(*open_shape), **params)
     mesh = parent
     if open_shape != shape:

@@ -19,7 +19,6 @@
 #include <tt-metalium/mesh/mesh_device.hpp>
 #include <internal/fabric.hpp>
 #include <tt-metalium/experimental/fabric/fabric_types.hpp>
-#include <tt-metalium/experimental/fabric/routing_table_generator.hpp>
 
 namespace ttnn::fabric {
 

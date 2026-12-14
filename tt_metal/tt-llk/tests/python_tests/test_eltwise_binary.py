@@ -261,13 +261,12 @@ def _get_valid_formats(dest_acc):
         if formats.output_format != DataFormat.Float32:
             selected.append(formats)
     if dest_acc == DestAccumulation.Yes:
+        # 16-bit I/O with a 32-bit Dest; Quasar sweeps it too.
+        pair = InputOutputFormat(DataFormat.Float16_b, DataFormat.Float16_b)
+        if pair not in selected:
+            selected.append(pair)
         selected.append(INT8_FORMAT)
     return selected
-
-
-def get_base_perf_formats(dest_acc):
-    """Keep the base perf format axis identical to the functional base test."""
-    return _get_valid_formats(dest_acc)
 
 
 def get_bfp4_formats():

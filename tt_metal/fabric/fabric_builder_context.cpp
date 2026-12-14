@@ -10,7 +10,7 @@
 #include "tt_metal/fabric/channel_trimming_import.hpp"
 #include "tt_metal/fabric/channel_trimming_io.hpp"
 #include "tt_metal/fabric/channel_trimming_report.hpp"
-#include <tt-metalium/experimental/fabric/control_plane.hpp>
+#include "tt_metal/fabric/control_plane.hpp"
 #include "tt_metal/llrt/hal.hpp"
 #include "tt_metal/llrt/rtoptions.hpp"
 #include <tt_stl/assert.hpp>
@@ -143,6 +143,16 @@ void FabricBuilderContext::compute_max_channel_counts() {
             intermesh_vc_config_active ? &intermesh_vc_config_ : nullptr));
     }
 
+    // An inter-domain router may sit on a Z port (perimeter ports are found after this): VC0 from the worker and every
+    // cardinal, VC1 from every cardinal; and its landings are one more VC2 producer for each router beside it.
+    if (intermesh_vc_config_.vc2_forwards) {
+        RouterVcShape perimeter = possible_shapes.front();
+        perimeter.sender_counts[0] = boundary_vc0_sender_count();
+        perimeter.sender_counts[1] = intermesh_vc_config_.requires_vc1 ? boundary_vc1_sender_count() : 0;
+        perimeter.sender_counts[2] = builder_config::num_sender_channels_vc2_forwarding;
+        possible_shapes.push_back(perimeter);
+    }
+
     // Compute max channel counts across all router families in this fabric
     max_sender_channels_per_vc_.fill(0);
     max_receiver_channels_per_vc_.fill(0);
@@ -154,6 +164,15 @@ void FabricBuilderContext::compute_max_channel_counts() {
             max_receiver_channels_per_vc_[vc] =
                 std::max(max_receiver_channels_per_vc_[vc], static_cast<std::size_t>(shape.receiver_counts[vc]));
         }
+    }
+
+    // An inter-domain router that takes a relay (a down link on its side, scenario 1) or a split (an aux router,
+    // scenario 3) has one more VC0 sender, its relay sender. This is the fabric's capacity only: each router is laid
+    // out from its own channels (the graph's counts), so a router without a relay sender has no slots for one.
+    if (fabric_context_.get_rtoptions().get_fabric_inter_domain() &&
+        is_2D_topology(fabric_context_.get_fabric_topology())) {
+        max_sender_channels_per_vc_[0] =
+            std::max(max_sender_channels_per_vc_[0], builder_config::num_sender_channels_2d_vc0_inter_domain);
     }
 }
 
@@ -170,6 +189,12 @@ FabricBuilderContext::FabricBuilderContext(const FabricContext& fabric_context) 
         "TT_METAL_FABRIC_TRIMMING_OVERRIDE and TT_METAL_ENABLE_CHANNEL_TRIMMING_CAPTURE are mutually exclusive. "
         "Capture mode instruments routers to record usage; override mode applies forced channel settings. "
         "Enable only one at a time.");
+    TT_FATAL(
+        !(rtoptions.get_fabric_inter_domain() &&
+          (rtoptions.has_fabric_trimming_profile() || rtoptions.has_fabric_trimming_override() ||
+           rtoptions.get_enable_channel_trimming_capture())),
+        "Channel trimming isn't supported with TT_METAL_FABRIC_INTER_DOMAIN yet: its routers have more sender channels "
+        "than the trimming records hold.");
     if (rtoptions.has_fabric_trimming_profile()) {
         // Multi-rank: the profile path may be a directory of per-rank captures; each rank
         // resolves and loads only its own file (override lookups are per-local-router).
@@ -230,6 +255,7 @@ std::unique_ptr<FabricEriscDatamoverConfig> FabricBuilderContext::create_edm_con
         .fabric_tensix_config = fabric_tensix_config,
         .direction = direction,
         .arch = fabric_context_.get_hal().get_arch(),
+        .vc2_forwards = intermesh_vc_config_.vc2_forwards,
     };
 
     // MUX/UDM modes are mutually exclusive with VC2 — zero out VC2 channels
@@ -409,10 +435,7 @@ IntermeshVCConfig FabricBuilderContext::compute_intermesh_vc_config() const {
     }
     if (fabric_context_.get_rtoptions().get_fabric_inter_domain()) {
         TT_FATAL(config.requires_vc2, "inter-domain fabric needs VC2: Blackhole, no UDM or mux");
-        config.vc2_forwards = !config.requires_vc1;
-        if (config.requires_vc1) {
-            log_warning(tt::LogFabric, "inter-domain on a multi-mesh fabric: VC2 doesn't span the domain (#67139)");
-        }
+        config.vc2_forwards = true;
     }
 
     if (fabric_context_.get_rtoptions().get_enable_fabric_host_rdma()) {

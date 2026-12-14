@@ -547,12 +547,12 @@ GATHERING_BUILD_VARIANTS = [
     (
         "transpose_dest 32-bit",
         "test_transpose_dest.py::test_transpose_dest_float[formats:Float32->Float32-dest_acc:Yes-"
-        "math_transpose_faces:Yes-unpack_to_dest:True]",
+        "math_transpose_faces:Yes-unpack_to_dest:True-unpack_transpose_faces:No]",
         "math",
     ),
     (
         "gcd (shared with lcm)",
-        "test_eltwise_binary_sfpu.py::test_eltwise_binary_sfpu_int_uniform[mathop:SfpuGcd-dest_acc:Yes]",
+        "test_eltwise_binary_sfpu.py::test_eltwise_binary_sfpu_int[formats:Int32->Int32-mathop:SfpuGcd-dest_acc:Yes]",
         "math",
     ),
     (

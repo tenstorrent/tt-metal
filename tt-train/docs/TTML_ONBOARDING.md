@@ -50,7 +50,7 @@ TTML provides a PyTorch-like API optimized for Tenstorrent hardware:
 | **Autograd** | ✅ Dynamic graphs | ✅ Dynamic graphs |
 | **Device** | CUDA/CPU | Tenstorrent hardware |
 | **Tensor Layout** | Row-major | Tile-based (optimized for TT) |
-| **Distributed** | DDP, FSDP | DDP, TP (FSDP-style), PP (native) |
+| **Distributed** | DDP, FSDP | DDP, TP (FSDP-style) |
 
 **Key Differences:**
 - **Tensor shapes**: TTML expects `[B, 1, 1, features]` format for many operations (tile-aligned)
@@ -76,7 +76,6 @@ TTML aims for a **very similar API and developer experience** to PyTorch:
 * `AdamW` \- AdamW with weight decay
 * `MorehAdamW` \- Moreh-optimized AdamW
 * `SGD` \- Stochastic Gradient Descent
-* *Remote*  \- Used for multihost training
 
 ### Schedulers
 
@@ -89,47 +88,12 @@ TTML aims for a **very similar API and developer experience** to PyTorch:
 | ----- | ----- | ----- |
 | Data Parallel (DDP) | ✅ | Replicate model, shard data, synchronize gradients |
 | Tensor Parallel (TP) | ✅ | FSDP-style: Shard parameters across devices, gather/reduce as needed |
-| Pipeline Parallel (PP) | ✅ | Shard layers sequentially across devices |
 
 ### WanDB Integration
 
-TTML supports Weights & Biases (wandb) for experiment tracking. Training metrics are automatically logged during training.
+Built-in Weights & Biases (wandb) logging is available only in the GRPO trainer: set `report_to="wandb"` in `GRPOConfig` and the built-in `GRPOMonitor` calls `wandb.init()` for you (project/entity/mode come from the `WANDB_PROJECT` / `WANDB_ENTITY` / `WANDB_MODE` env vars). See [GRPO_TRAINER.md](GRPO_TRAINER.md) for details.
 
-**Setup:**
-
-1. **Install wandb** (if not already installed):
-```bash
-pip install wandb
-```
-
-2. **Login to wandb** (first time only):
-```bash
-wandb login
-```
-
-3. **Configure in training config**:
-```yaml
-training_config:
-  project_name: "my_training_project"  # wandb project name
-```
-
-4. **Disable wandb** (if desired):
-```bash
-# Option 1: Use offline mode
-wandb offline
-
-# Option 2: Disable in code (C++ examples)
-# Pass -w 0 flag to disable wandb logging
-```
-
-**What gets logged:**
-- Training loss per step
-- Learning rate (if using scheduler)
-- Model parameters count
-- Training metrics (samples/sec, tokens/sec)
-
-**Example wandb dashboard:**
-See the [NanoGPT training example](https://wandb.ai/tenstorrent-ml/tt_train_nano_gpt) for a live dashboard.
+The NanoGPT example (Python `train.py`) does not log to wandb and has no flag to enable or disable it.
 
 
 ## **Getting Started**
@@ -169,31 +133,30 @@ See the examples below for complete working code.
 
 ### **Quick Start: Run TinyLlama Inference**
 
-Get started quickly by running an existing model. This example loads TinyLlama from Hugging Face and runs inference:
+Get started quickly by running an existing model. This example loads TinyLlama from Hugging Face into the Python
+Llama (`ttml.models.llama`) and runs inference:
 
 ```python
-import os
-import sys
 import numpy as np
 import ttml
-from huggingface_hub import hf_hub_download
+import ttnn
+from huggingface_hub import snapshot_download
 from transformers import AutoTokenizer
-from ttml.common.config import load_config
-from ttml.common.model_factory import TransformerModelFactory
 from ttml.common.utils import initialize_device, set_seed
+from ttml.models.llama import Llama, LlamaConfig, load_from_safetensors
 
 # ============================================================
 # 1. Setup
 # ============================================================
 set_seed(42)
-os.chdir(os.path.join(os.environ.get("TT_METAL_HOME", "."), "tt-train"))
 
 # ============================================================
-# 2. Load Model Configuration
+# 2. Download the Weights and Read the Model Configuration
 # ============================================================
-model_config_path = "configs/model_configs/tinyllama_bpe.yaml"
-model_yaml = load_config(model_config_path)
-print(f"Loaded model config: {model_config_path}")
+model_path = "TinyLlama/TinyLlama-1.1B-Chat-v1.0"
+weights_dir = snapshot_download(model_path, allow_patterns=["*.safetensors", "config.json"])
+config = LlamaConfig.from_hf(weights_dir, max_position_embeddings=2048)
+print(f"Loaded model config from: {model_path}")
 
 # ============================================================
 # 3. Initialize Device
@@ -207,15 +170,9 @@ print("Device initialized")
 # ============================================================
 # 4. Create and Load Model
 # ============================================================
-model_factory = TransformerModelFactory(model_yaml)
-model = model_factory.create_model()
+model = Llama(config)
+load_from_safetensors(model, weights_dir)
 model.eval()
-
-# Download and load weights from Hugging Face
-model_path = "TinyLlama/TinyLlama-1.1B-Chat-v1.0"
-safetensors_dir = hf_hub_download(repo_id=model_path, filename="model.safetensors")
-safetensors_dir = safetensors_dir.replace("model.safetensors", "")
-model.load_from_safetensors(safetensors_dir)
 print(f"Model loaded from: {model_path}")
 
 # ============================================================
@@ -228,30 +185,33 @@ print(f"Tokenizer loaded (vocab size: {tokenizer.vocab_size})")
 # 6. Run Inference
 # ============================================================
 prompt = "The capital of France is"
-input_ids = tokenizer.encode(prompt, return_tensors="np")[0]
+input_ids = tokenizer.encode(prompt)
+seq_len = len(input_ids)
+padded_len = (seq_len + 31) // 32 * 32  # whole tiles of 32 tokens
 
-# Convert to TTML tensor format [B, 1, 1, seq_len]
+# Convert to TTML tensor format [B, 1, 1, padded_len], zero-padded
+tokens = np.zeros((1, 1, 1, padded_len), dtype=np.uint32)
+tokens[0, 0, 0, :seq_len] = input_ids
 input_tensor = ttml.autograd.Tensor.from_numpy(
-    input_ids.reshape(1, 1, 1, len(input_ids)),
-    layout=ttml.Layout.ROW_MAJOR,
-    new_type=ttml.DataType.UINT32
+    tokens,
+    layout=ttnn.Layout.ROW_MAJOR,
+    new_type=ttnn.DataType.UINT32
 )
 
 # Create causal mask
-seq_len = len(input_ids)
-mask_np = np.tril(np.ones((seq_len, seq_len), dtype=np.float32))
+mask_np = np.tril(np.ones((padded_len, padded_len), dtype=np.float32))
 mask = ttml.autograd.Tensor.from_numpy(
-    mask_np.reshape(1, 1, seq_len, seq_len),
-    layout=ttml.Layout.TILE,
-    new_type=ttml.DataType.BFLOAT16
+    mask_np.reshape(1, 1, padded_len, padded_len),
+    layout=ttnn.Layout.TILE,
+    new_type=ttnn.DataType.BFLOAT16
 )
 
-# Forward pass
+# Forward pass: the most likely next token at each prompt position
 logits = model(input_tensor, mask)
-output_ids = ttml.argmax(logits.get_value(), dim=-1).to_numpy(ttml.DataType.UINT32)
+output_ids = logits.to_numpy(ttnn.DataType.FLOAT32)[0, 0, :seq_len].argmax(axis=-1)
 
 # Decode output
-generated_text = tokenizer.decode(output_ids.flatten()[:len(input_ids)])
+generated_text = tokenizer.decode(output_ids)
 print(f"\nPrompt: {prompt}")
 print(f"Generated: {generated_text}")
 
@@ -261,25 +221,7 @@ print(f"Generated: {generated_text}")
 ctx.close_device()
 ```
 
-**Quick Command (C++):**
-
-The model configuration defaults to `tt-train/configs/model_configs/tinyllama_bpe.yaml`;
-pass `--model-config <path>` if your weights use a different one.
-
-```bash
-# Build the inference example
-cd "$TT_METAL_HOME"
-cmake --build build --target llama_inference
-
-# Run with pre-trained weights
-./build/tt-train/sources/examples/nano_gpt/llama_inference \
-  --model-path path/to/model.msgpack \
-  --prompt "1,2,3" \
-  --max-tokens 50
-```
-
 **Next Steps:**
-- See [llm_inference.ipynb](../sources/examples/llm_inference/llm_inference.ipynb) for a complete Jupyter notebook example
 - Try training your own model (see examples below)
 - Explore distributed training with multiple devices
 
@@ -438,15 +380,6 @@ python3 tt-train/sources/examples/train/train.py -c training_shakespeare_nanogpt
 
 # BPE tokenization (full 50k vocab, realistic parameter counts)
 python3 tt-train/sources/examples/train/train.py -c training_shakespeare_nanogpt_bpe.yaml
-```
-
-[Full C++ nanogpt training example](/tt-train/sources/examples/nano_gpt/main.cpp).
-
-To run the nanogpt C++ training example:
-```bash
-export TT_METAL_RUNTIME_ROOT=/path/to/tt-metal
-cd "$TT_METAL_RUNTIME_ROOT"
-./build/tt-train/sources/examples/nano_gpt/nano_gpt -c ./tt-train/configs/training_configs/training_shakespeare_nanogpt_char.yaml
 ```
 
 A complete language model training example:
@@ -733,38 +666,46 @@ class GPTMLP(AbstractModuleBase):
 
 #### C++ module
 C++ modules are fairly similar to Python modules, with one small difference: they require manual `register_module`, `register_tensor`, and `create_name` calls.
-[linear_module.hpp](/tt-train/sources/ttml/modules/linear_module.hpp), [linear_module.cpp](/tt-train/sources/ttml/modules/linear_module.cpp), [gpt_block.hpp](/tt-train/sources/ttml/modules/gpt_block.hpp), [gpt_block.cpp](/tt-train/sources/ttml/modules/gpt_block.cpp)
+[linear_module.hpp](/tt-train/sources/ttml/modules/linear_module.hpp), [linear_module.cpp](/tt-train/sources/ttml/modules/linear_module.cpp), [multi_layer_perceptron.hpp](/tt-train/sources/ttml/modules/multi_layer_perceptron.hpp), [multi_layer_perceptron.cpp](/tt-train/sources/ttml/modules/multi_layer_perceptron.cpp)
 
 ```cpp
-// gpt_block.hpp
-class GPTMLP : public modules::ModuleBase {
-    std::shared_ptr<LinearLayer> fc1;
-    std::shared_ptr<LinearLayer> fc2;
-    std::shared_ptr<DropoutLayer> dropout;
+// multi_layer_perceptron.hpp
+class MultiLayerPerceptron : public ModuleBase {
+private:
+    std::vector<std::shared_ptr<LinearLayer>> m_layers;
 
 public:
-    GPTMLP(uint32_t embedding_size, float dropout_prob);
+    explicit MultiLayerPerceptron(const MultiLayerPerceptronParameters& params);
 
-    [[nodiscard]] autograd::TensorPtr operator()(const autograd::TensorPtr& input) override;
+    [[nodiscard]] autograd::TensorPtr operator()(const autograd::TensorPtr& tensor) override;
 };
 
-// gpt_block.cpp
-GPTMLP::GPTMLP(uint32_t embedding_size, float dropout_prob) {
-    fc1 = std::make_shared<LinearLayer>(embedding_size, embedding_size * 4);
-    fc2 = std::make_shared<LinearLayer>(embedding_size * 4, embedding_size);
-    dropout = std::make_shared<DropoutLayer>(dropout_prob);
+// multi_layer_perceptron.cpp
+MultiLayerPerceptron::MultiLayerPerceptron(const MultiLayerPerceptronParameters& params) {
+    m_layers.reserve(params.hidden_features.size() + 1UL);
+    uint32_t current_input_features = params.input_features;
+    for (auto hidden_features : params.hidden_features) {
+        add_linear_layer(m_layers, current_input_features, hidden_features);
+        current_input_features = hidden_features;
+    }
+    add_linear_layer(m_layers, current_input_features, params.output_features);
 
-    create_name("gpt_mlp");
-    register_module(fc1, "fc1");
-    register_module(fc2, "fc2");
-    register_module(dropout, "dropout");
+    create_name("mlp");
+
+    for (size_t idx = 0; idx < m_layers.size(); ++idx) {
+        register_module(m_layers[idx], "layer_" + std::to_string(idx));
+    }
 }
 
-autograd::TensorPtr GPTMLP::operator()(const autograd::TensorPtr& input) {
-    auto x = (*fc1)(input);
-    x = ops::gelu(x);
-    x = (*fc2)(x);
-    x = (*dropout)(x);
+autograd::TensorPtr MultiLayerPerceptron::operator()(const autograd::TensorPtr& tensor) {
+    auto x = tensor;
+    for (size_t index = 0; index < m_layers.size(); ++index) {
+        x = (*m_layers[index])(x);
+        if (index + 1 != m_layers.size()) {
+            x = ops::relu(x);
+        }
+    }
+
     return x;
 }
 ```
@@ -940,24 +881,12 @@ training_config:
 ## **Scale Out**
 
 Scale out refers to distributed training across **multiple hosts** (each host can have multiple devices) using:
-- **Pipeline Parallel (PP)**: Shard layers sequentially across devices
 - **Multi-host**: Scale across multiple machines with unified mesh topology
 
 **Architecture:**
 - **Scale-up** (same host): A single process manages all devices via `mesh_shape: [1, N]` (e.g., `[1, 8]` for LoudBox)
 - **Scale-out** (multiple hosts): One process per host, coordinated via MPI or Fabric communication
 - **Unified API**: The same mesh configuration works for both single-host and multi-host scenarios
-
-
-**2/3-tier Architecture**
-
-Currently, we employ a 2- or 3-tier architecture when performing multi-host training.
-
-All hosts are split into 2 or 3 roles: Worker / AggregatorOptimizer (2-tier) or Worker / Aggregator / Optimizer (3-tier).
-
-In the 3-tier architecture, the Aggregator gathers and reduces gradients from every worker. Then it sends the gathered gradients to the Optimizer, which performs the optimizer step and sends new weights back to the Aggregator, which broadcasts them back to workers. In the 2-tier architecture, the Aggregator and Optimizer are merged into a single node.
-
-For more details and instructions on how to run, see [this doc](/tt-train/sources/examples/python/multihost/hierarchical_parallel/README.md)
 
 **Tensor Parallel Example (FSDP-style):**
 
@@ -981,23 +910,6 @@ transformer_config:
 **Key Differences from DDP:**
 - **DDP**: Full model replication → higher memory usage, only gradients synchronized
 - **TP (FSDP)**: Parameter sharding → lower memory usage per device, parameters gathered/reduced as needed
-
-**Pipeline Parallel Example:**
-
-```python
-# Multi-host pipeline parallel
-multihost_config:
-  enabled: true
-  num_workers: 4
-  socket_type: "fabric"  # or "mpi"
-  pipeline_parallel_config:
-    num_blocks: 24
-    blocks_per_rank:
-      0: 6  # First 6 blocks on rank 0
-      1: 6  # Next 6 blocks on rank 1
-      2: 6  # Next 6 blocks on rank 2
-      3: 6  # Last 6 blocks on rank 3
-```
 
 **Device Mesh Shapes:**
 - **Single device**: `[1, 1]` (N150, P150) - 1 process, 1 device
@@ -1034,7 +946,7 @@ Profile kernel execution times and identify bottlenecks:
 export TT_METAL_RUNTIME_ROOT="$PWD"
 env -u TT_METAL_DPRINT_CORES \
 TT_METAL_WATCHER_NOINLINE=1 \
-python -m tracy -r -v -p ./build/tt-train/sources/examples/nano_gpt/nano_gpt \
+python -m tracy -r -v -p tt-train/sources/examples/train/train.py \
   --config tt-train/configs/training_configs/training_shakespeare_nanogpt_char.yaml
 ```
 
@@ -1146,12 +1058,9 @@ tt-train/
 │   │   │   ├── losses.cpp       # MSE, CE, NLL
 │   │   │   └── distributed/     # all_reduce, all_gather, etc.
 │   │   ├── modules/             # Composable layers
-│   │   │   ├── linear_layer.hpp
-│   │   │   ├── attention.hpp
-│   │   │   └── distributed/     # TP modules
+│   │   │   └── linear_layer.hpp
 │   │   ├── models/              # Full model implementations
-│   │   │   ├── gpt2.hpp
-│   │   │   └── llama.hpp
+│   │   │   └── mlp.hpp
 │   │   ├── optimizers/          # AdamW, SGD
 │   │   ├── schedulers/          # LR schedulers
 │   │   ├── metal/               # Custom TT kernels
@@ -1363,7 +1272,6 @@ TEST(OpsTest, MatmulBackward) {
 Long-running tests are prefixed with `NIGHTLY_`:
 
 ```shell
-export ENABLE_NIGHTLY_TT_TRAIN_TESTS=1
 ctest --test-dir build -R NIGHTLY_
 ```
 
@@ -1378,7 +1286,7 @@ export TT_METAL_RUNTIME_ROOT="$PWD"
 ./build_metal.sh -b Release --build-tt-train
 
 # Run with Tracy
-python -m tracy -r -v -p ./build/tt-train/sources/examples/nano_gpt/nano_gpt \
+python -m tracy -r -v -p tt-train/sources/examples/train/train.py \
   --config tt-train/configs/training_configs/training_shakespeare_nanogpt_char.yaml
 ```
 

@@ -33,12 +33,19 @@ from helpers.tile_constants import DEFAULT_TILE_C_DIM, get_tile_params
 from helpers.tile_shape import construct_tile_shape
 from helpers.utils import passed_test, result_tensor
 
+# Tight enough that Average and Sum at LoFi instead of HiFi4 fail (the default rtol of
+# 0.05 passes both); HiFi4 passes it on Wormhole.
+SUM_AVG_RTOL = 0.005
 UNPACK_REDUCE_COL_TILIZEA_STRIDED_FORMATS = [
     InputOutputFormat(DataFormat.Float16_b, DataFormat.Float16_b),
     InputOutputFormat(DataFormat.Float32, DataFormat.Float32),
     InputOutputFormat(DataFormat.Float32, DataFormat.Float16_b),
 ]
-UNPACK_REDUCE_COL_TILIZEA_STRIDED_POOL_TYPES = [ReducePool.Max, ReducePool.Average]
+UNPACK_REDUCE_COL_TILIZEA_STRIDED_POOL_TYPES = [
+    ReducePool.Max,
+    ReducePool.Average,
+    ReducePool.Sum,
+]
 UNPACK_REDUCE_COL_TILIZEA_STRIDED_DEST_SYNC = [DestSync.Half, DestSync.Full]
 # 32x32 is a full four-face tile. 16x32 is one face-row (two faces), and the shorter 8x32 and 4x32
 # tiles are two faces with a partial face height.
@@ -47,6 +54,7 @@ UNPACK_REDUCE_COL_TILIZEA_STRIDED_TILE_DIMENSIONS = [
     [16, 32],
     [8, 32],
     [4, 32],
+    [1, 32],
 ]
 
 
@@ -180,5 +188,9 @@ def test_unpack_reduce_col_tilizeA_strided(
     res_from_L1 = configuration.run().result
     res_tensor = result_tensor(res_from_L1, formats.output_format, golden_tensor)
     assert passed_test(
-        golden_tensor, res_tensor, formats.output_format, tile_shape=tile_shape
+        golden_tensor,
+        res_tensor,
+        formats.output_format,
+        tile_shape=tile_shape,
+        custom_rtol=SUM_AVG_RTOL if pool_type != ReducePool.Max else None,
     ), "Assert against golden failed"

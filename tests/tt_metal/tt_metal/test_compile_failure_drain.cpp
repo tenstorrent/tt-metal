@@ -39,7 +39,8 @@
 #include <fstream>
 #include <string>
 
-#include <tt-metalium/workload/legacy/circular_buffer_config.hpp>
+#include <tt-metalium/workload/program.hpp>
+#include <tt-metalium/workload/specification/program_spec.hpp>
 #include <tt-metalium/workload/legacy/host_api.hpp>
 #include <tt-metalium/execution/slow_dispatch.hpp>
 
@@ -52,8 +53,23 @@
 namespace tt::tt_metal {
 namespace {
 
-constexpr uint32_t kSingleTileSize = 2 * 1024;
-const std::string kGoodComputeKernel = "tests/tt_metal/tt_metal/test_kernels/compute/eltwise_copy_3m.cpp";
+// A compute kernel without dataflow buffers; its compile-time arguments make each instance a distinct build.
+const std::string kGoodComputeKernel = "tests/tt_metal/tt_metal/test_kernels/compute/increment_runtime_arg_2_0.cpp";
+
+// A Metal 2.0 compute KernelSpec for kGoodComputeKernel. `unique_arg` only serves to give the kernel a unique hash
+// (the kernel is compiled here, never run).
+KernelSpec make_good_compute_kernel(const std::string& name, uint32_t unique_arg) {
+    return KernelSpec{
+        .unique_id = KernelSpecName{name},
+        .source = std::filesystem::path(kGoodComputeKernel),
+        .compile_time_args =
+            {{"num_unique_rt_args", 0u},
+             {"num_common_rt_args", 0u},
+             {"rt_args_base", unique_arg},
+             {"common_rt_args_base", 0u}},
+        .hw_config = ComputeHardwareConfig{},
+    };
+}
 
 std::filesystem::path regression_tmp_dir() {
     return std::filesystem::temp_directory_path() / "tt_sync_build_steps_regression";
@@ -61,7 +77,7 @@ std::filesystem::path regression_tmp_dir() {
 
 // Write a kernel source that fails to compile (an undeclared function call -- a realistic
 // kernel compile failure) and return its absolute path. Absolute kernel paths are accepted
-// verbatim by CreateKernel/resolve_path, so this needs no file in the source tree.
+// verbatim when the kernel path is resolved, so this needs no file in the source tree.
 std::filesystem::path write_uncompilable_kernel() {
     std::filesystem::create_directories(regression_tmp_dir());
     auto path = regression_tmp_dir() / "uncompilable_dm_kernel.cpp";
@@ -71,17 +87,6 @@ std::filesystem::path write_uncompilable_kernel() {
         << "    tt_sync_build_steps_regression_undefined_symbol();\n"
         << "}\n";
     return path;
-}
-
-void add_tile_cbs(Program& program, const CoreRange& cores) {
-    CircularBufferConfig cb_src =
-        CircularBufferConfig(8 * kSingleTileSize, {{tt::CBIndex::c_0, tt::DataFormat::Float16_b}})
-            .set_page_size(tt::CBIndex::c_0, kSingleTileSize);
-    CreateCircularBuffer(program, cores, cb_src);
-    CircularBufferConfig cb_out =
-        CircularBufferConfig(kSingleTileSize, {{tt::CBIndex::c_16, tt::DataFormat::Float16_b}})
-            .set_page_size(tt::CBIndex::c_16, kSingleTileSize);
-    CreateCircularBuffer(program, cores, cb_out);
 }
 
 // Drop all cached kernel binaries for this device so the repro program's kernels compile
@@ -106,10 +111,17 @@ TEST_F(UnitMeshAnyDispatchFixture, CompileProgramWithFailingKernelThrowsCleanly)
     // Sanity: prove the "good" compute kernel actually compiles on this device/arch, so the
     // throw below is attributable to the deliberately-broken kernel and not the valid ones.
     {
-        Program good = CreateProgram(this->device());
-        add_tile_cbs(good, CoreRange(CoreCoord(0, 0), CoreCoord(0, 0)));
-        CreateKernel(good, kGoodComputeKernel, CoreCoord(0, 0), ComputeConfig{.compile_args = {1u, 0u}});
-        EXPECT_NO_THROW(good.impl().compile(&this->device()));
+        const auto good_kernel = make_good_compute_kernel("good", 0u);
+        ProgramSpec good_spec{
+            .name = "good",
+            .kernels = {good_kernel},
+            .work_units = {WorkUnitSpec{
+                .name = "main", .kernels = {good_kernel.unique_id}, .target_nodes = CoreCoord(0, 0)}},
+        };
+        EXPECT_NO_THROW({
+            Program good = Program(this->device(), good_spec);
+            good.impl().compile(&this->device());
+        });
     }
 
     // Force every repro kernel to compile from scratch (see clear_kernel_cache) so the valid
@@ -119,36 +131,63 @@ TEST_F(UnitMeshAnyDispatchFixture, CompileProgramWithFailingKernelThrowsCleanly)
     // Repro program: a grid of valid compute kernels (unique compile args -> each misses the
     // JIT cache and really compiles, staying in flight) plus one uncompilable data-movement
     // kernel whose build step throws mid-flight.
-    Program program = CreateProgram(this->device());
 
-    // A small grid keeps several compute kernels (3 TRISC build steps each) genuinely in
-    // flight when the bad kernel's step throws, without inflating CI compile time.
+    // A small grid keeps several compute kernels (one build step per compute processor each)
+    // genuinely in flight when the bad kernel's step throws, without inflating CI compile time.
     CoreCoord grid = this->device().compute_with_storage_grid_size();
     const uint32_t gx = std::min<uint32_t>(grid.x, 2);
     const uint32_t gy = std::min<uint32_t>(grid.y, 2);
-    CoreRange all_cores(CoreCoord(0, 0), CoreCoord(gx - 1, gy - 1));
-    add_tile_cbs(program, all_cores);
+
+    // The one kernel that fails to compile, on a data-movement processor of core (0,0) (which
+    // already carries a valid compute kernel, so the two coexist).
+    const auto bad_kernel = write_uncompilable_kernel();
+    const KernelSpecName BAD_KERNEL{"bad"};
+    ProgramSpec spec{
+        .name = "failing_kernel",
+        .kernels = {KernelSpec{
+            .unique_id = BAD_KERNEL,
+            .source = bad_kernel,
+            .num_threads = 1,
+            .hw_config =
+                DataMovementHardwareConfig{
+                    .config_1xx =
+                        DataMovementHardwareConfig::DataMovement1XXConfig{
+                            .processor = DataMovementProcessor::RISCV_0,
+                            .noc = NOC::RISCV_0_default,
+                        },
+                },
+        }},
+    };
 
     uint32_t tiles = 0;
     for (uint32_t y = 0; y < gy; ++y) {
         for (uint32_t x = 0; x < gx; ++x) {
-            // arg0 (per_core_tile_cnt) varies per core -> unique hash -> real compile.
-            CreateKernel(program, kGoodComputeKernel, CoreCoord(x, y), ComputeConfig{.compile_args = {++tiles, 0u}});
+            // The compile-time argument varies per core -> unique hash -> real compile.
+            ++tiles;
+            const auto compute_kernel = make_good_compute_kernel("compute_" + std::to_string(tiles), tiles);
+            spec.kernels.push_back(compute_kernel);
+            WorkUnitSpec work_unit{
+                .name = "work_unit_" + std::to_string(tiles),
+                .kernels = {compute_kernel.unique_id},
+                .target_nodes = CoreCoord(x, y),
+            };
+            if (x == 0 && y == 0) {
+                work_unit.kernels.push_back(BAD_KERNEL);
+            }
+            spec.work_units.push_back(work_unit);
         }
     }
-
-    // The one kernel that fails to compile, on a data-movement RISC of core (0,0) (which
-    // already carries a valid compute kernel, so the two coexist).
-    const auto bad_kernel = write_uncompilable_kernel();
-    CreateKernel(
-        program,
-        bad_kernel.string(),
-        CoreCoord(0, 0),
-        DataMovementConfig{.processor = DataMovementProcessor::RISCV_0, .noc = NOC::RISCV_0_default});
-
     // sync_build_steps drains all in-flight steps, then rethrows the compile failure
     // -> a clean exception. Without the drain: abandons in-flight steps -> UAF -> SIGSEGV.
-    EXPECT_THROW(program.impl().compile(&this->device()), std::exception);
+    // Constructing a Program from a ProgramSpec compiles the kernels of the program it makes (it calls
+    // ProgramImpl::compile_and_allocate), so that is where the failure surfaces; a mock device compiles nothing, hence
+    // the explicit compile.
+    EXPECT_THROW(
+        {
+            Program program = Program(this->device(), spec);
+            program.impl().compile(&this->device());
+        },
+        std::exception);
 
     std::error_code ec;
     std::filesystem::remove_all(regression_tmp_dir(), ec);

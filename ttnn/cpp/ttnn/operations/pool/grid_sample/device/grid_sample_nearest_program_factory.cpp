@@ -17,6 +17,8 @@
 
 namespace ttnn::prim {
 
+using operations::pool::get_aligned_stick_size;
+
 using namespace tt::tt_metal;
 
 ProgramDescriptor GridSampleNearestProgramFactory::create_descriptor(

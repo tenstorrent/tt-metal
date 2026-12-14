@@ -1,0 +1,31 @@
+---
+# aspell-en is listed explicitly: aspell alone installs no dictionary.
+jobs:
+  - id: check-doc
+    name: Check docs spelling
+    description: Spell-check docs/source/**/*.rst with aspell
+    timeout: 10m
+    runs-on:
+      kubernetes:
+        os: linux
+        arch: amd64
+        image:
+          from-job: basic-dev-image
+          image: basic-dev
+        resources:
+          requests:
+            cpu: '2'
+            memory: 2Gi
+            ephemeral-storage: 4Gi
+          limits:
+            cpu: '2'
+            memory: 2Gi
+            ephemeral-storage: 4Gi
+    packages:
+      distro: [aspell, aspell-en]
+    steps:
+      - id: spellcheck
+        kind: shell
+        shell:
+          run:
+            - TT_METAL_HOME="$(pwd)" docs/spellcheck.sh

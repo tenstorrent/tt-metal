@@ -26,7 +26,6 @@ ELFs and reports a 1.00x delta that means nothing.
 
 import pytest
 import test_vif_equiv_sweep as _func
-from conftest import skip_for_blackhole
 from helpers.format_config import DataFormat
 from helpers.llk_params import (
     ApproximationMode,
@@ -38,10 +37,9 @@ from helpers.param_config import input_output_formats, parametrize
 from helpers.perf.core import ALL_PERF_RUN_TYPES
 from test_eltwise_unary_sfpu import eltwise_unary_sfpu
 
-_DIMS = [[128, 64]]  # tile_cnt: 8, same as the main perf sweep
+_DIMS = [[128, 64], [64, 64]]  # tile_cnt: 8 and 4, same as the main perf sweep
 
 
-@skip_for_blackhole
 @pytest.mark.perf
 @parametrize(
     formats=input_output_formats([DataFormat.Int32], same=True),

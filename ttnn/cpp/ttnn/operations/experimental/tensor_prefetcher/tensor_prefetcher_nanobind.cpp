@@ -50,6 +50,15 @@ nb::list create_prefetcher_pipes_for_tensor_prefetcher_py(
 }  // namespace
 
 void bind_tensor_prefetcher(nb::module_& mod) {
+    nb::enum_<tt::tt_metal::experimental::TensorPrefetcherGroupSelectorMode>(
+        mod,
+        "TensorPrefetcherSelectorMode",
+        "How a queue_tensor_prefetcher_request selector picks a grouped weight's groups: NONZERO_MASK streams, "
+        "in ascending order, the groups whose mask entry is non-zero; INDEX_LIST streams the groups the selector "
+        "lists, in list order.")
+        .value("NONZERO_MASK", tt::tt_metal::experimental::TensorPrefetcherGroupSelectorMode::NonzeroMask)
+        .value("INDEX_LIST", tt::tt_metal::experimental::TensorPrefetcherGroupSelectorMode::IndexList);
+
     ttnn::bind_function<"is_tensor_prefetcher_supported", "ttnn.experimental.">(
         mod,
         R"doc(
@@ -124,11 +133,12 @@ void bind_tensor_prefetcher(nb::module_& mod) {
             Args:
                 mesh_device (ttnn.MeshDevice): the mesh device whose prefetcher to queue on.
                 tensors (List[Tuple[ttnn.Tensor, int] | Tuple[ttnn.Tensor, int, List[int]] |
-                    Tuple[ttnn.Tensor, int, List[int], ttnn.Tensor]]): the full, flattened list of
-                    weights to prefetch (at least one), streamed in list order. Each item is
-                    (weight, block_count), (weight, block_count, rotation) to enable per-tensor
-                    streaming, or (weight, block_count, rotation, selector) for a grouped weight
-                    (see selector below; pass rotation=[] for batched delivery). block_count is the number of
+                    Tuple[ttnn.Tensor, int, List[int], ttnn.Tensor] |
+                    Tuple[ttnn.Tensor, int, List[int], ttnn.Tensor, TensorPrefetcherSelectorMode]]): the
+                    full, flattened list of weights to prefetch (at least one), streamed in list order.
+                    Each item is (weight, block_count), (weight, block_count, rotation) to enable
+                    per-tensor streaming, or (weight, block_count, rotation, selector[, mode]) for a
+                    grouped weight (see selector below; pass rotation=[] for batched delivery). block_count is the number of
                     K-blocks to divide that tensor's K dimension into (the consumer matmul
                     waits on block_count pages per layer). Pass distinct tensors for distinct
                     layers, or repeat a tensor to replay it.
@@ -147,8 +157,17 @@ void bind_tensor_prefetcher(nb::module_& mod) {
                     [1, E, K, N] expert stack. The prefetcher reads it on device and streams, in
                     ascending group order, only the groups whose mask entry is non-zero, which is
                     what ttnn.sparse_matmul consumes for the same mask. ROW_MAJOR BFLOAT16 or UINT16
-                    of shape [..., num_groups] (num_groups <= 256), DRAM interleaved or on one L1
-                    core. The mask must be written before the prefetcher reaches this request and
+                    of shape [..., num_groups] (num_groups <= 256), DRAM interleaved, L1 interleaved,
+                    or sharded onto one L1 core.
+
+                    With mode=TensorPrefetcherSelectorMode.INDEX_LIST the selector is instead the list
+                    of group ids to stream, in list order (unsorted, duplicates stream a group again):
+                    UINT16 of shape [..., k], 1 <= k <= 256, ROW_MAJOR, or TILE when k is no wider than
+                    a tile face (16) and the tile is not transposed within its faces, e.g. the indices
+                    ttnn.topk returns for one token. That is what
+                    ttnn.sparse_matmul consumes for the same `indices`: output slot i holds group
+                    ids[i]. An out-of-range id streams group 0. Placement and ordering rules are those
+                    of a mask. The mask must be written before the prefetcher reaches this request and
                     must not change until the consuming sparse_matmul has run, else the prefetcher
                     and the matmul disagree on which experts arrive and deadlock. Order the
                     prefetcher after a host-enqueued write with wait_for_cq_on_tensor_prefetcher,

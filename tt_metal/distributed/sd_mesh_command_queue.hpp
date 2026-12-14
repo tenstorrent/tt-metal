@@ -38,6 +38,7 @@ protected:
         const std::optional<BufferRegion>& region,
         std::unordered_map<IDevice*, uint32_t>& num_txns_per_device,
         ttsl::Span<const SubDeviceId> sub_device_ids = {}) override;
+    void prepare_shard_reads() override;
     void submit_memcpy_request(
         std::unordered_map<IDevice*, uint32_t>& num_txns_per_device,
         bool blocking,
@@ -55,6 +56,8 @@ public:
         std::function<std::lock_guard<std::mutex>()> lock_api_function,
         std::shared_ptr<distributed::multihost::DistributedContext> distributed_context);
     ~SDMeshCommandQueue() override;
+
+    bool should_pin_write(const MeshBuffer& buffer, size_t local_bytes, size_t max_shard_bytes) const override;
 
     std::optional<MeshTraceId> trace_id() const override;
 

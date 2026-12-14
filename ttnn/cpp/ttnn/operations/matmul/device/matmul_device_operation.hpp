@@ -25,7 +25,7 @@ struct MatmulDeviceOperation {
         MatmulMultiCoreProgramFactory,
         MatmulMultiCoreReuseOptimizedProgramFactory,
         MatmulMultiCoreReuseMcast1DProgramFactory,
-        MatmulMeshWorkloadMultiCoreReuseMcast1DProgramFactory,  // gather_in0 legacy path
+        MatmulMeshWorkloadMultiCoreReuseMcast1DProgramFactory,  // GlobalCircularBuffer in1
         MatmulMultiCoreReuseMcast2DProgramFactory,
         MatmulMultiCoreReuseMultiCastDRAMShardedProgramFactory,
         MatmulMultiCoreReuseBatchedHSDRAMShardedProgramFactory>;

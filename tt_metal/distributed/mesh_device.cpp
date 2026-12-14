@@ -41,15 +41,16 @@
 #include "tt-metalium/mesh/mesh_config.hpp"
 #include "mesh_trace.hpp"
 #include <tt-metalium/observability/profiler/profiler_types.hpp>
-#include <experimental/fabric/routing_table_generator.hpp>
+#include "tt_metal/fabric/routing_table_generator.hpp"
 #include "tt-metalium/vocabulary/shape_base.hpp"
 #include <tt_stl/cleanup.hpp>
 #include <tt_stl/span.hpp>
 #include <tt_stl/strong_type.hpp>
 #include "impl/threading/thread_pool.hpp"
 #include "device/device_manager.hpp"
-#include <experimental/fabric/control_plane.hpp>
-#include <experimental/fabric/topology_mapper.hpp>
+#include "tt_metal/fabric/control_plane.hpp"
+#include "tt_metal/fabric/topology_mapper.hpp"
+#include "tt_metal/fabric/physical_system_descriptor.hpp"
 #include <experimental/fabric/fabric_types.hpp>
 #include "distributed/fd_mesh_command_queue.hpp"
 #include "distributed/realtime_profiler_manager.hpp"
@@ -59,6 +60,8 @@
 #include "impl/buffers/drisc_l1_arena.hpp"
 #include "impl/buffers/dram_sender_topology.hpp"
 #include "impl/dispatch/dispatch_mem_map.hpp"
+#include "impl/internal/service/service_core_manager_impl.hpp"
+#include <internal/service/service_core_manager.hpp>
 #include "impl/dispatch/kernel_config/tensor_prefetcher.hpp"
 #include "distributed/sd_mesh_command_queue.hpp"
 #include "tools/profiler/tt_metal_tracy.hpp"
@@ -75,7 +78,7 @@
 #include <tt-umd/types/xy_pair.hpp>
 #include "context/metal_context.hpp"
 #include <experimental/context/metal_env.hpp>
-#include "dispatch/system_memory_manager.hpp"
+#include "dispatch/host_cq.hpp"
 #include <llrt/tt_cluster.hpp>
 #include <tt-umd/types/core_coordinates.hpp>
 #include "mesh_device_view_impl.hpp"
@@ -85,14 +88,9 @@
 #include "emule_mesh_command_queue.hpp"
 #endif
 
-namespace tt::tt_metal {
-class SystemMemoryManager;
-
-namespace program_cache::detail {
+namespace tt::tt_metal::program_cache::detail {
 struct ProgramCache;
-}  // namespace program_cache::detail
-
-}  // namespace tt::tt_metal
+}  // namespace tt::tt_metal::program_cache::detail
 
 namespace tt::tt_metal::distributed {
 namespace {
@@ -163,6 +161,25 @@ MeshCoordinate compute_system_mesh_offset(const MeshDeviceView& view, const Syst
         }
     }
     TT_THROW("Failed to find offset for mesh device view");
+}
+
+int owner_rank_of_chip(const tt_fabric::ControlPlane& control_plane, const tt_fabric::FabricNodeId& fabric_node_id) {
+    // The chip's own owner: the physical node the topology mapper placed this chip on, then the MPI rank that the
+    // mapper's physical system descriptor records for the ASIC at that node, which is where the mapper takes each
+    // chip's rank from. Not the mapper's (mesh id, host rank) lookup, which the control plane fills
+    // get_global_logical_bindings() from: for a host rank no process declared, that lookup falls back to the rank of
+    // another chip of the mesh, and the bindings it fills cannot tell the difference.
+    //
+    // The ASIC is found by physical node rather than with get_asic_id_from_fabric_node_id: on the factory-descriptor
+    // path the mapper keeps the live ASIC id, which is not the descriptor's own label. Both getters throw, naming the
+    // lookup that failed, for a chip the mapper has not mapped to a chip of the physical system.
+    //
+    // Note the fabric node, not a coordinate: a caller's coordinate may be submesh-local, so callers resolve it
+    // through their own mesh's get_fabric_node_id first, which is what makes the lookup valid.
+    const auto& topology_mapper = control_plane.get_topology_mapper();
+    const auto& descriptor = topology_mapper.get_physical_system_descriptor();
+    const auto node_id = topology_mapper.get_physical_node_id_from_fabric_node_id(fabric_node_id);
+    return static_cast<int>(descriptor.get_mpi_rank_for_asic(descriptor.get_asic_id(node_id)));
 }
 
 }  // namespace
@@ -986,10 +1003,7 @@ tt_fabric::FabricNodeId MeshDeviceImpl::get_fabric_node_id(const MeshCoordinate&
     return view_->get_fabric_node_id(coord);
 }
 
-MeshCommandQueue& MeshDeviceImpl::mesh_command_queue(std::optional<uint8_t> cq_id) const {
-    // An explicit id never consults the (deprecated) thread-local selection.
-    const uint8_t id = cq_id.has_value() ? *cq_id : MetalContext::current_command_queue_id_for_thread();
-
+MeshCommandQueue& MeshDeviceImpl::mesh_command_queue(uint8_t id) const {
     // If the mesh device has no local devices, return the dummy mesh command queue.
     if (local_devices_.empty()) {
         return *mesh_command_queues_[0];
@@ -1001,10 +1015,7 @@ MeshCommandQueue& MeshDeviceImpl::mesh_command_queue(std::optional<uint8_t> cq_i
     return *command_queue;
 }
 
-MeshCommandQueueBase& MeshDeviceImpl::mesh_command_queue_base(std::optional<uint8_t> cq_id) const {
-    // An explicit id never consults the (deprecated) thread-local selection.
-    const uint8_t id = cq_id.has_value() ? *cq_id : MetalContext::current_command_queue_id_for_thread();
-
+MeshCommandQueueBase& MeshDeviceImpl::mesh_command_queue_base(uint8_t id) const {
     // If the mesh device has no local devices, return the dummy mesh command queue.
     if (local_devices_.empty()) {
         return *mesh_command_queues_[0];
@@ -1030,8 +1041,19 @@ CoreCoord MeshDeviceImpl::compute_with_storage_grid_size() const {
     if (mesh_properties_.has_value()) {
         return mesh_properties_->compute_with_storage_grid_size;
     }
-    return validate_and_get_reference_value(
-        local_devices_, [](const auto* device) { return device->compute_with_storage_grid_size(); });
+    const auto& service_cores = metal_context().get_service_core_manager().impl();
+    if (!service_cores.has_any_claims() || local_devices_.empty()) {
+        return validate_and_get_reference_value(
+            local_devices_, [](const auto* device) { return device->compute_with_storage_grid_size(); });
+    }
+    // Service core claims shrink each chip's grid on their own, so chips can disagree. The mesh takes the smallest
+    // grid, which keeps a program sent to the whole mesh off every chip's service cores.
+    CoreCoord grid = local_devices_.front()->compute_with_storage_grid_size();
+    for (const auto* device : local_devices_) {
+        const CoreCoord device_grid = device->compute_with_storage_grid_size();
+        grid = CoreCoord(std::min(grid.x, device_grid.x), std::min(grid.y, device_grid.y));
+    }
+    return grid;
 }
 
 // Resolves every MeshProperties member. See MeshProperties for why these are worth establishing.
@@ -1055,6 +1077,24 @@ void MeshDeviceImpl::establish_device_property_caches() {
     properties.dram_size_per_channel = dram_size_per_channel();
     properties.ethernet_cores = ethernet_cores();
     mesh_properties_ = std::move(properties);
+}
+
+std::vector<SubDevice> MeshDeviceImpl::full_grid_sub_devices() const {
+    // For MeshDevice, we support uniform sub-devices across all devices and we do not support ethernet subdevices.
+    const auto& compute_grid_size = this->compute_with_storage_grid_size();
+    return {SubDevice(std::array{CoreRangeSet(CoreRange({0, 0}, {compute_grid_size.x - 1, compute_grid_size.y - 1}))})};
+}
+
+void MeshDeviceImpl::refresh_compute_grid() {
+    // Held for the same reason as in reshape: enqueue reads the property caches and the active sub-device.
+    auto lock = lock_api();
+    establish_device_property_caches();
+    validate_sub_device_manager_tracker();
+    TT_FATAL(
+        sub_device_manager_tracker_->get_active_sub_device_manager_id() ==
+            sub_device_manager_tracker_->get_default_sub_device_manager_id(),
+        "The compute grid can only change while the default sub-device manager is active");
+    sub_device_manager_tracker_->get_default_sub_device_manager()->reset_full_grid_sub_devices(full_grid_sub_devices());
 }
 
 tt::ARCH MeshDeviceImpl::arch() const { return metal_env().get_cluster().arch(); }
@@ -1254,7 +1294,6 @@ bool MeshDeviceImpl::close_impl(MeshDevice* pimpl_wrapper) {
         // handled by PersistentL1Arena::Seal's liveness token instead.
         sub_device_manager_tracker_.reset();
         scoped_devices_.reset();
-        parent_mesh_.reset();
         is_internal_state_initialized = false;
         if (distributed_context_) {
             distributed_context_.reset();
@@ -1267,6 +1306,8 @@ bool MeshDeviceImpl::close_impl(MeshDevice* pimpl_wrapper) {
         if (metal_env().get_cluster().get_target_device_type() != tt::TargetDevice::Mock) {
             experimental::PinnedMemoryCache::instance().release_for_device(*pimpl_wrapper);
         }
+        // Last: dropping it can destroy the parent, whose MetalContext owns this mesh's devices.
+        parent_mesh_.reset();
     }
 
     // TODO: This assumes only one MeshDevice per MetalEnv.
@@ -1477,12 +1518,6 @@ const std::vector<int>& MeshDeviceImpl::coowner_ranks() const {
 
     const auto& control_plane = metal_env().get_control_plane();
 
-    // (mesh id, host rank) -> MPI rank, inverted from the control plane's global bindings.
-    std::map<std::pair<uint32_t, uint32_t>, int> rank_of_binding;
-    for (const auto& [rank, binding] : control_plane.get_global_logical_bindings()) {
-        rank_of_binding[{*binding.first, *binding.second}] = *rank;
-    }
-
     std::set<int> ranks;
     std::optional<uint32_t> fabric_mesh_id;
     for (const auto& coord : MeshCoordinateRange(shape())) {
@@ -1505,30 +1540,44 @@ const std::vector<int>& MeshDeviceImpl::coowner_ranks() const {
             fabric_node_id.chip_id,
             coord_mesh_id);
 
-        // Resolve through the topology mapper, the same source get_global_logical_bindings() is
-        // keyed against, so the two views cannot disagree about who owns a chip.
-        //
-        // Note the chip id, not the coordinate: get_host_rank_for_chip converts to a PARENT-mesh
-        // coordinate internally, while `coord` here is submesh-local. get_fabric_node_id resolves
-        // that through this mesh's own handle first, which is what makes the lookup valid.
-        const auto host_rank =
-            control_plane.get_topology_mapper().get_host_rank_for_chip(fabric_node_id.mesh_id, fabric_node_id.chip_id);
-        TT_FATAL(
-            host_rank.has_value(),
-            "Cannot determine the co-owners of this mesh: chip {} of mesh {} has no host rank.",
-            fabric_node_id.chip_id,
-            *fabric_node_id.mesh_id);
-        auto it = rank_of_binding.find({*fabric_node_id.mesh_id, **host_rank});
-        TT_FATAL(
-            it != rank_of_binding.end(),
-            "Cannot determine the co-owners of this mesh: mesh {} host rank {} is not bound to any MPI rank.",
-            *fabric_node_id.mesh_id,
-            **host_rank);
-        ranks.insert(it->second);
+        ranks.insert(owner_rank_of_chip(control_plane, fabric_node_id));
     }
 
     coowner_ranks_ = ranks.size() <= 1 ? std::vector<int>{} : std::vector<int>(ranks.begin(), ranks.end());
     return *coowner_ranks_;
+}
+
+int MeshDeviceImpl::owner_rank(const MeshCoordinate& coord) const {
+    // get_fabric_node_id bounds-checks through a noexcept contains(), where MeshCoordinateRange::contains asserting on
+    // a rank mismatch would terminate instead of throw, so the rank is checked first.
+    TT_FATAL(
+        coord.dims() == shape().dims(),
+        "Mesh coordinate {} has {} dimensions, but mesh shape {} has {}",
+        coord,
+        coord.dims(),
+        shape(),
+        shape().dims());
+    const auto fabric_node_id = get_fabric_node_id(coord);
+    // The world communicator the MetalEnv retained when it was constructed. The current world would not do: callers can
+    // install another one with set_current_world() while the mesh and its owners stay the same. The owners' ranks come
+    // from the control plane, which read the current world when it initialized; the documented contract makes the two
+    // numberings the same.
+    const auto& world = metal_env().full_world_distributed_context();
+    // A split job's communicator is its sub-context's, and nothing here translates ranks into it (see the TODO in
+    // coowner_context). That includes the shortcut below, which a sub-context of one rank would also take.
+    TT_FATAL(
+        !world.subcontext_id().has_value(),
+        "Cannot determine the rank owning chip {} of mesh {}: owner ranks are not translated into a job split into "
+        "sub-contexts (TT_RUN_SUBCONTEXT_ID), and this process runs in sub-context {}.",
+        fabric_node_id.chip_id,
+        *fabric_node_id.mesh_id,
+        **world.subcontext_id());
+    // A single-process world, where this process drives every chip. The control plane binds no MPI ranks then, and
+    // the topology mapper numbers them by host rank rather than by communicator.
+    if (*world.size() == 1) {
+        return *world.rank();
+    }
+    return owner_rank_of_chip(metal_env().get_control_plane(), fabric_node_id);
 }
 
 const std::shared_ptr<distributed::multihost::DistributedContext>& MeshDeviceImpl::coowner_context() const {
@@ -1691,10 +1740,7 @@ uint32_t MeshDeviceImpl::get_noc_multicast_encoding(uint8_t noc_index, const Cor
 }
 
 // System memory and command queue management
-SystemMemoryManager& MeshDeviceImpl::sysmem_manager() {
-    TT_THROW("sysmem_manager() is not supported on MeshDevice - use individual devices instead");
-    return reference_device()->sysmem_manager();
-}
+SystemMemoryManager& MeshDeviceImpl::sysmem_manager() { TT_THROW("SystemMemoryManager was removed (tt-metal#64081)"); }
 
 void MeshDeviceImpl::release_mesh_trace(const MeshTraceId& trace_id) {
     TracyTTMetalReleaseMeshTrace(*this, this->get_device_ids(), *trace_id);
@@ -1864,10 +1910,7 @@ bool MeshDeviceImpl::initialize_impl(
 
     establish_device_property_caches();
 
-    // For MeshDevice, we support uniform sub-devices across all devices and we do not support ethernet subdevices.
-    const auto& compute_grid_size = this->compute_with_storage_grid_size();
-    auto sub_devices = {
-        SubDevice(std::array{CoreRangeSet(CoreRange({0, 0}, {compute_grid_size.x - 1, compute_grid_size.y - 1}))})};
+    const auto sub_devices = full_grid_sub_devices();
 
     // Resource shared across mesh command queues.
     auto cq_shared_state = std::make_shared<CQSharedState>();
@@ -2108,10 +2151,8 @@ void MeshDeviceImpl::quiesce_devices() {
     for (auto& command_queue : mesh_command_queues_) {
         for (auto& device : get_devices()) {
             TT_ASSERT(
-                device->sysmem_manager().get_last_completed_event(command_queue->id()) == 0,
-                "Last completed event is not 0");
-            TT_ASSERT(
-                device->sysmem_manager().get_last_issued_event(command_queue->id()) == 0, "Last issued event is not 0");
+                host_cq(*device, command_queue->id()).last_completed_event() == 0, "Last completed event is not 0");
+            TT_ASSERT(host_cq(*device, command_queue->id()).last_issued_event() == 0, "Last issued event is not 0");
         }
     }
 }
@@ -2261,7 +2302,7 @@ uint32_t MeshDevice::get_noc_unicast_encoding(uint8_t noc_index, const CoreCoord
 uint32_t MeshDevice::get_noc_multicast_encoding(uint8_t noc_index, const CoreRange& cores) const {
     return pimpl_->get_noc_multicast_encoding(noc_index, cores);
 }
-SystemMemoryManager& MeshDevice::sysmem_manager() { return pimpl_->sysmem_manager(); }
+SystemMemoryManager& MeshDevice::sysmem_manager() { TT_THROW("SystemMemoryManager was removed (tt-metal#64081)"); }
 MeshTraceId MeshDevice::begin_mesh_trace(MeshCommandQueue& cq) {
     TT_FATAL(cq.device() == this, "MeshCommandQueue belongs to a different MeshDevice");
     return pimpl_->begin_mesh_trace(static_cast<uint8_t>(cq.id()));
@@ -2365,6 +2406,13 @@ bool MeshDevice::is_local(const MeshCoordinate& coord) const { return pimpl_->is
 const MeshShape& MeshDevice::shape() const { return pimpl_->shape(); }
 void MeshDevice::reshape(const MeshShape& new_shape) { pimpl_->reshape(new_shape); }
 const MeshDeviceView& MeshDevice::get_view() const { return pimpl_->get_view(); }
+ttsl::optional_reference<const multihost::DistributedContext> MeshDevice::coowner_context() const {
+    const auto& context = pimpl_->coowner_context();
+    if (context == nullptr) {
+        return std::nullopt;
+    }
+    return *context;
+}
 uint32_t MeshDevice::get_system_mesh_id() const { return *get_view().mesh_id(); }
 std::string MeshDevice::to_string() const { return pimpl_->to_string(); }
 bool MeshDevice::is_parent_mesh() const { return pimpl_->is_parent_mesh(); }
@@ -2378,8 +2426,10 @@ std::shared_ptr<MeshDevice> MeshDevice::create_submesh(
 std::vector<std::shared_ptr<MeshDevice>> MeshDevice::create_submeshes(const MeshShape& submesh_shape) {
     return pimpl_->create_submeshes(shared_from_this(), submesh_shape);
 }
+MeshCommandQueue& MeshDevice::mesh_command_queue(uint8_t cq_id) const { return pimpl_->mesh_command_queue(cq_id); }
 MeshCommandQueue& MeshDevice::mesh_command_queue(std::optional<uint8_t> cq_id) const {
-    return pimpl_->mesh_command_queue(cq_id);
+    // Deprecated implicit selection; the thread-local lookup lives only here and is removed with this overload.
+    return pimpl_->mesh_command_queue(cq_id.has_value() ? *cq_id : MetalContext::current_command_queue_id_for_thread());
 }
 void MeshDevice::enqueue_to_thread_pool(ttsl::move_only_function<void()>&& f) {
     pimpl_->enqueue_to_thread_pool(std::move(f));
