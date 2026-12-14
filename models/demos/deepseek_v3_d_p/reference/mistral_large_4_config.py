@@ -34,6 +34,7 @@ differences, each of which the per-layer schedules or the HF-attribute config be
 9. Logits are soft-capped: ``tanh(logits / 30) * 30``.
 """
 
+import os
 import types
 
 
@@ -160,6 +161,7 @@ def mistral_large_4_hf_config(max_seq: int = 8192):
     one entry per layer and are read by layer index.
     """
     C = MistralLarge4Config
+    auto_overlap = os.getenv("TT_SPARSE_MLA_OVERLAP_PROFILE", "").lower() == "auto"
     return types.SimpleNamespace(
         vocab_size=C.VOCAB_SIZE,
         hidden_size=C.EMB_SIZE,
@@ -209,6 +211,10 @@ def mistral_large_4_hf_config(max_seq: int = 8192):
         index_n_heads=C.INDEX_N_HEADS,
         index_head_dim=C.INDEX_HEAD_DIM,
         index_topk=C.INDEX_TOPK,
+        # On two 4x4 stages the auto overlap profile first sustains a gain from sparse KV dispatch at
+        # 160K cached tokens (64 chunks of 2560). Dispatch checks the chunk start. Two-level top-k checks
+        # the search length, so it switches one full chunk earlier. Serial prefill keeps its single trace.
+        sparse_kv_full_layers_from=160 * 1024 if auto_overlap else None,
         index_rope_interleave=True,
         index_rope_dim=C.INDEX_ROPE_DIM,
         index_k_norm_eps=C.INDEX_K_NORM_EPS,

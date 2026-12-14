@@ -92,6 +92,17 @@ def test_kv_sharing_schedule():
     assert not uses_rope[35] and not any(uses_rope[i] for i in consumers)  # sharing is among NoPE layers only
 
 
+@pytest.mark.parametrize("profile,cutoff", [(None, None), ("off", None), ("auto", 64 * 2560)])
+def test_full_layer_dispatch_requires_auto_overlap(monkeypatch, profile, cutoff):
+    if profile is None:
+        monkeypatch.delenv("TT_SPARSE_MLA_OVERLAP_PROFILE", raising=False)
+    else:
+        monkeypatch.setenv("TT_SPARSE_MLA_OVERLAP_PROFILE", profile)
+    cfg = mistral_large_4_hf_config(max_seq=1064960)
+    assert cfg.sparse_kv_full_layers_from == cutoff
+    assert getattr(cfg, "sparse_mla_overlap_profile", None) is None
+
+
 def test_hf_config_carries_the_fields_the_device_reads():
     cfg = mistral_large_4_hf_config(max_seq=4096)
     assert cfg.max_seq_len == 4096
