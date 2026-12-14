@@ -26,6 +26,8 @@ from models.demos.deepseek_v3_d_p.reference.mla_reference import create_mla_refe
 # the 56320-token production depth, and it was recomputed on every single run. run_model already
 # caches its single-shot reference (test_mla.py, variant.mla_ref_cache_env); this is the chunked
 # equivalent, so depth verification and config bisects cost device time only after the first pass.
+# v2 uses ML4's configured epsilon for the KV latent instead of DeepSeek's default.
+_ML4_REF_VERSION = b"ml4-v2"
 _REF_CACHE_ENV = "MLA_CHUNKED_REF_CACHE"
 _REF_CACHE_DEFAULT = "/tmp/mla_chunked_ref_cache"
 
@@ -70,6 +72,7 @@ def _ref_cache_key(config, weights, hidden_2d, layer_idx=0) -> str:
     # has one, so every other model's keys stay as they were.
     uses_rope = getattr(config, "no_rope_layers", None)
     if uses_rope is not None:
+        h.update(_ML4_REF_VERSION)
         h.update(f"layer_uses_rope={bool(uses_rope[layer_idx])!r}".encode())
     # Mistral Large 4's SSMax and LeRoPE (its alpha is on the config, not in `weights`). Hashed only when set, as above.
     if getattr(config, "ssmax_scaling", False):

@@ -2,7 +2,7 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
-"""Host-only tests of what the device is given for Mistral Large 4's SSMax and LeRoPE (no device, no weights):
+"""Host-only tests of Mistral Large 4's SSMax and LeRoPE (no device or checkpoint):
 the rope tables, the per-chunk position terms and the per-layer SSMax weight.
 
 Expected values are HuggingFace's: transformers' own YaRN function and the text of
@@ -20,6 +20,7 @@ from transformers.modeling_rope_utils import _compute_yarn_parameters
 from models.demos.deepseek_v3_d_p.reference.glm_5_3_config import glm_5_3_hf_config
 from models.demos.deepseek_v3_d_p.reference.mistral_large_4_config import MistralLarge4Config, mistral_large_4_hf_config
 from models.demos.deepseek_v3_d_p.reference.mistral_small_4_config import mistral4_hf_config
+from models.demos.deepseek_v3_d_p.reference.mla_reference import SoftmaxScaling
 from models.demos.deepseek_v3_d_p.tt.mla.rope import (
     _llama4_scale_geometry,
     _llama4_scale_host_for,
@@ -89,6 +90,16 @@ def full_tables():
     """The interleaved device tables over every position of the model, [positions, 64] float32."""
     cos, sin = get_cos_sin_matrix(_config(), interleave=True)
     return cos[0, 0], sin[0, 0]
+
+
+def test_ml4_ssmax_bfloat16_query():
+    """ln(614) rounds to 6.40625 in BF16. Rounding 614 first would give ln(616), or 6.4375."""
+    scaling = SoftmaxScaling(1)
+    scaling.load_state_dict({"scale": torch.ones(1), "bias": torch.zeros(1)})
+    query = torch.ones((1, 1, 1, 1), dtype=torch.bfloat16)
+    result = scaling(query, torch.tensor([[613]]))
+    assert result.dtype == torch.bfloat16
+    assert result.item() == 6.40625
 
 
 def test_tables_are_hf_lerope_bit_for_bit_across_the_models_positions(full_tables):

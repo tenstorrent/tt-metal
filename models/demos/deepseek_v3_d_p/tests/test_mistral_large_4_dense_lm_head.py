@@ -91,10 +91,7 @@ def _topk_hidden_rows(reader, steps: int) -> list[int]:
 
 
 def _final_norm(hidden: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
-    """The model's final norm in fp32, by the oracle."""
-    from models.demos.deepseek_v3_d_p.reference.mistral_large_4.attention import rms_norm
-
-    return rms_norm(hidden.float(), weight.float(), CONFIG.rms_norm_eps)
+    return torch.nn.functional.rms_norm(hidden.float(), (CONFIG.hidden_size,), weight.float(), CONFIG.rms_norm_eps)
 
 
 def _logprob_error(logits: torch.Tensor, reader, steps: int) -> tuple[float, float, float]:
