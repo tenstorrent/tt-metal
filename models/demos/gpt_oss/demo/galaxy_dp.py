@@ -8,7 +8,9 @@ A QuietBox 2 is 4 Blackhole chips in a closed ring with 2 Ethernet links per edg
 decode / DFlash all-reduces) run their ring on it. A Galaxy's 32 chips form a grid, most edges with 2 links, and a 2 x 2
 square of 2-link edges is such a ring (a plain row of 4 is not: no link closes it). find_rings tiles the Galaxy with
 disjoint squares (8 of them), read from the cluster descriptor, and replica_env opens one process on one of them as a
-QuietBox 2: TT_VISIBLE_DEVICES = its chips' PCI addresses, the P300 x 2 mesh graph descriptor.
+QuietBox 2: TT_VISIBLE_DEVICES = its chips' PCI addresses, the P300 x 2 mesh graph descriptor, and
+GPT_OSS_RELEASE_DEFAULTS=1 (unless set): the release settings key on the P300_X2 cluster type, which 4 Galaxy chips do
+not report (models/demos/gpt_oss/settings.py).
 
 The rings use only chip pairs joined by exactly 2 links. Some pairs are joined by 4, and a ring on one of them hung in
 its first all-gather (the P300 x 2 mesh graph descriptor has 2 links per edge).
@@ -32,6 +34,7 @@ from pathlib import Path
 
 MESH_GRAPH_DESCRIPTOR = "tt_metal/fabric/mesh_graph_descriptors/p300_x2_mesh_graph_descriptor.textproto"
 RING_LINKS = 2  # Ethernet links per ring edge (a QuietBox 2's)
+RELEASE_ENV = "GPT_OSS_RELEASE_DEFAULTS"  # (settings.release_defaults_on)
 
 
 def discover_cluster():
@@ -113,6 +116,7 @@ def replica_env(ring, cpus, bdfs, base_env=None, tt_metal_home=None):
         OMP_NUM_THREADS=threads,
         MKL_NUM_THREADS=threads,
     )
+    env.setdefault(RELEASE_ENV, "1")  # (a QuietBox 2's settings; GPT_OSS_RELEASE_DEFAULTS=0 still turns them off)
     return env
 
 

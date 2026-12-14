@@ -9,7 +9,8 @@ K / V blocks). Checks the DFlash tokens against the target's own greedy
 decode, teacher-forced (the batch-32 decode fed DFlash's tokens, its argmax at every position compared with DFlash's
 next token; the first and last 32-user groups), and the mean accepted tokens per round; logs the tokens / s / user.
 
-    pytest models/demos/gpt_oss/tests/test_dflash_batched.py
+    pytest models/demos/gpt_oss/tests/test_dflash_batched.py -k "users_32 or users_128"   # (as CI; users_64 / users_256
+                                                                                         # were gated on a Galaxy ring)
 """
 
 import hashlib

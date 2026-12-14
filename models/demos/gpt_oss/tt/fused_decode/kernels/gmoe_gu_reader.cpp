@@ -5,8 +5,9 @@
 // (expert e, local column tile j of 23); per unit the expert's slot rows of X_g (all K tiles, once per expert while
 // they fit 4 slots, else per 4-slot group per unit), the gate and up column tiles of global column tile(e, j)
 // interleaved [k][gate, up] (the relaid weights, gmoe_relayout.cpp: GMOE_SPLIT consecutive pages in consecutive DRAM
-// banks, alternating NOCs), and the two column tiles of the 32-row gate / up bias; GMOE_DEPTH units buffered, their
-// reads in flight together (dynamic NOC mode).
+// banks, alternating NOCs), and the two column tiles of the 32-row gate / up bias; GMOE_DEPTH units buffered,
+// GMOE_INFLIGHT of them with reads in flight (dynamic NOC mode). GMOE_GU_GMAJOR (512 / 1024-row passes): fine units
+// (expert, slot group, column tile), each loading its group's in0 block when the (expert, group) changes.
 //
 // GMOE_GU_MCAST: a core's first in0 block (a slot group's; expert units: a small expert's) multicast by the first
 // core of the run of cores starting with it (gmoe_mcast.hpp) instead of every core reading it from X_g; later blocks
@@ -138,10 +139,10 @@ void kernel_main() {
         // bits); 4 slots' 360 reads under one id wrapped it, and the wait returned before every tile had landed
         noc_async_read_set_trid(X_TRID, 0);
         noc_async_read_set_trid(X_TRID, 1);
-        // X_g block sharded over a GMOE_XG_SX x GMOE_XG_SY core grid (the gather matmul's own output): slot s's row
-        // tile is row s % RS of the shards of core row s / RS, its KT tiles KT / SX contiguous tiles in each core of
-        // that row (common args GMOE_XG_ARG..: the grid's NOC x per column, then NOC y per row): SX reads per slot,
-        // half on each NOC
+        // X_g block sharded over a GMOE_XG_SX x GMOE_XG_R core grid (the gather matmul's own output): slot s0 + i is
+        // X_g row tile s = xg_row(s0 + i), row s % RS of the shards of core row s / RS, its KT tiles KT / SX contiguous
+        // tiles in each core of that row (common args GMOE_XG_ARG..: the grid's NOC x per column, then NOC y per
+        // row): SX reads per slot, half on each NOC
         constexpr uint32_t SX = GMOE_XG_SX, CS = KT / SX, RS = GMOE_XG_RS;
         for (uint32_t i = 0; i < n; ++i) {
             const uint32_t s = gmoe::xg_row(s0 + i, GMOE_XG_R * RS, GMOE_XG_R);  // (X_g's row tile of slot s0 + i)
@@ -167,9 +168,9 @@ void kernel_main() {
 #endif
         cb_push_back(cb_x, GROUP * KT);
     };
-    // weights + bias of up to DEPTH units in flight (transaction id 1 + slot on both NOCs; slot = unit count % DEPTH:
-    // the CBs hold exactly DEPTH units, fresh at slot 0); a unit's in0 rows are loaded when its weights are pushed
-    // (loading them at issue could block on cb_x while the compute waits for those weights)
+    // weights + bias of up to INFLIGHT units in flight (transaction id 1 + slot on both NOCs; slot = unit count %
+    // DEPTH: the CBs hold exactly DEPTH units, fresh at slot 0); a unit's in0 rows are loaded when its weights are
+    // pushed (loading them at issue could block on cb_x while the compute waits for those weights)
     constexpr uint32_t PW = 2 * KT;  // weight tiles per unit
     const uint32_t wbase = get_write_ptr(cb_w), bbase = get_write_ptr(cb_b);
     uint32_t ring[DEPTH];

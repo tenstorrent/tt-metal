@@ -101,7 +101,10 @@ def test_replica_env_selects_the_ring_by_pci_address():
     assert env["TT_VISIBLE_DEVICES"] == "0000:bd:00.0,0000:bc:00.0,0000:bb:00.0,0000:ba:00.0"
     assert env["TT_MESH_GRAPH_DESC_PATH"] == f"/tt/{galaxy_dp.MESH_GRAPH_DESCRIPTOR}"
     assert env["OMP_NUM_THREADS"] == env["MKL_NUM_THREADS"] == "4"
+    assert env["GPT_OSS_RELEASE_DEFAULTS"] == "1"  # (a QuietBox 2's release settings, as on a P300_X2 cluster)
     assert env["PATH"] == "/bin" and base["TT_VISIBLE_DEVICES"] == "0,1,2,3"  # (the base environment is not changed)
+    off = galaxy_dp.replica_env([4, 5, 6, 7], [8], bdfs, base_env={"GPT_OSS_RELEASE_DEFAULTS": "0"}, tt_metal_home="/")
+    assert off["GPT_OSS_RELEASE_DEFAULTS"] == "0"  # (an explicit setting is kept)
 
 
 def test_discover_cluster_closes_the_discovered_chips(monkeypatch):

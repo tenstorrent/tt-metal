@@ -32,7 +32,8 @@ MIN_OVERLAP = 0.9  # the replicas' common timed interval / their longest timed w
 
 
 def galaxy_rings():
-    """(The Galaxy's 2 x 2 rings, {chip: PCI address}), or skip (not a Blackhole Galaxy / no tt_umd)."""
+    """(The Galaxy's 2 x 2 rings, {chip: PCI address}); skips when this is not a Blackhole Galaxy (no tt_umd / no
+    devices / not 32 Blackhole chips) and fails when a Blackhole Galaxy does not tile into rings (a dead link, say)."""
     try:
         cluster = galaxy_dp.discover_cluster()
     except (ImportError, RuntimeError) as e:  # (no tt_umd bindings / no devices; any other error fails the test)
@@ -41,11 +42,9 @@ def galaxy_rings():
     if len(chips) != 32 or str(cluster.get_arch(next(iter(chips)))).split(".")[-1].upper() != "BLACKHOLE":
         pytest.skip("data-parallel DFlash runs on a Blackhole Galaxy (32 chips)")
     rings = galaxy_dp.find_rings(galaxy_dp.chip_links(cluster))
-    if not rings:
-        pytest.skip("the Galaxy's chips do not tile into 2 x 2 rings with 2 links per edge")
+    assert rings, "the Galaxy's chips do not tile into 2 x 2 rings with 2 links per edge (a dead Ethernet link?)"
     bdfs = galaxy_dp.chip_bdfs(cluster)
-    if not all(c in bdfs for r in rings for c in r):
-        pytest.skip("not every chip is on PCIe (TT_VISIBLE_DEVICES selects the replicas' chips by PCI address)")
+    assert all(c in bdfs for r in rings for c in r), "not every chip has a PCI address (TT_VISIBLE_DEVICES needs one)"
     return rings, bdfs
 
 
