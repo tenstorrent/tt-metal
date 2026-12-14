@@ -1,0 +1,28 @@
+# One HiFi2 Elwmul init, then for each of two tiles the multiply followed by approximate gelu. This is functional coverage of a plain HiFi Elwmul
+# followed by a per-tile SFPU stage: the fuser runs the SFPU stage on the SFPU thread, so its replay recording is in
+# sfpu.elf and not in math.elf, and this case does not reach a replay-slot overlap on the math thread. The plain multiply issues its
+# non-accumulating phase 0 from the math thread and records nothing into the replay buffer; the property that a binary init leaves an SFPU
+# body recorded at slot 0 on the math thread alone is covered by test_sfpu_mac_after_hifi_init_quasar. Float32 on both operands gives the full
+# HiFi schedule on the 32-bit Dest; acc_to_dest false makes the multiply issue a non-accumulating first phase.
+# Tolerance 0.05 (the default, as in sfpu_unary_sweep.yaml), not the 0.02 of the exact-Gelu and tanh files: the Quasar approximate Gelu
+# (ckernel_sfpu_gelu.h) is a 6-segment piecewise-linear table, 0.5 * x + LUT(|x|), and its own error against exact gelu reaches about 0.023
+# near x = 0.25, above 0.02 + 0.02 * |y|. The golden models exact gelu.
+supported_archs: [quasar]
+
+dest_acc: true
+
+operands:
+  - {name: a, dims: [64, 32], format: Float32}
+  - {name: b, dims: [64, 32], format: Float32}
+  - {name: out, dims: [64, 32], format: Float32, atol: 0.05, rtol: 0.05}
+
+operations:
+  - math:
+      - {type: Fpu, operation: Elwmul, unpacker: UnpackerAB, in0: a, in1: b, math_fidelity: HiFi2, acc_to_dest: false, block_size: [32, 32]}
+      - type: UnarySfpu
+        operation: [Gelu]
+        approximation_mode: [true]
+        iterations: 32
+        block_size: [32, 32]
+    pack:
+      - {output: out, packer: Packer, block_size: [32, 32]}

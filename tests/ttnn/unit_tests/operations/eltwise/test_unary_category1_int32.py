@@ -59,14 +59,11 @@ Accuracy criteria
 | bitwise_not, identity, |               |              | and every overflowing square wrap mod     |
 | relu, relu6            |               |              | 2^32, as in torch                         |
 | signbit, logical_not   | all           | exact        | 0 / 1 result                              |
+| gtz, lez               | all           | exact        | 0 / 1 result                              |
 | eqz, nez, ltz, gez     | all           | exact        | 0 / 1 result (Blackhole)                  |
 |   on Wormhole          | x ≠ INT32_MIN | exact        | 0 / 1 result                              |
 |   on Wormhole          | INT32_MIN     | strict xfail | INT32_MIN is read as zero: eqz and gez    |
 |                        |               |              | return 1, nez and ltz return 0            |
-| gtz, lez               | all           | exact        | 0 / 1 result (Wormhole)                   |
-|   on Blackhole         | x ≠ INT32_MIN | exact        | 0 / 1 result                              |
-|   on Blackhole         | INT32_MIN     | strict xfail | INT32_MIN is read as positive: gtz        |
-|                        |               |              | returns 1, lez returns 0                  |
 """
 
 
@@ -102,12 +99,9 @@ def test_int32_value_ops(device, ttnn_op):
 # signbit, comparison to zero, logical_not — exact 0 / 1
 # ─────────────────────────────────────────────────────────────────────────────
 
-INT_MIN_WRONG = [ttnn.gtz, ttnn.lez] if is_blackhole() else [ttnn.eqz, ttnn.nez, ttnn.ltz, ttnn.gez]
-INT_MIN_WRONG_REASON = (
-    "#58138: int32 gtz and lez read INT32_MIN (0x80000000) as positive"
-    if is_blackhole()
-    else "#60985: int32 eqz, nez, ltz and gez read INT32_MIN (0x80000000) as zero"
-)
+# Wormhole only: every comparison to zero is exact at INT32_MIN on Blackhole.
+INT_MIN_WRONG = [] if is_blackhole() else [ttnn.eqz, ttnn.nez, ttnn.ltz, ttnn.gez]
+INT_MIN_WRONG_REASON = "#60985: int32 eqz, nez, ltz and gez read INT32_MIN (0x80000000) as zero"
 
 
 @pytest.mark.parametrize(
@@ -121,9 +115,8 @@ def test_int32_predicate_ops(device, ttnn_op):
     |-----------------|-------|----------------------------------------------|
     | all             | exact | 0 / 1 result; torch returns bool, compared   |
     |                 |       | as int32                                     |
-    | INT32_MIN       | n/a   | left out for eqz, nez, ltz and gez on WH and |
-    |                 |       | for gtz and lez on BH; covered by            |
-    |                 |       | test_int32_predicate_int_min                 |
+    | INT32_MIN       | n/a   | left out for eqz, nez, ltz and gez on WH;    |
+    |                 |       | covered by test_int32_predicate_int_min      |
     """
     input_tensor = generate_int32_values(include_int_min=ttnn_op not in INT_MIN_WRONG)
 
@@ -145,11 +138,11 @@ def test_int32_predicate_int_min(device, ttnn_op):
     |-----------|-------|----------------------------------------------------|
     | INT32_MIN | exact | INT32_MIN is negative and non-zero; on WH the      |
     |           |       | device returns eqz = 1, nez = 0, ltz = 0 and       |
-    |           |       | gez = 1, on BH gtz = 1 and lez = 0                 |
+    |           |       | gez = 1                                            |
     | 0, ±1     | exact | control                                            |
 
-    signbit and logical_not are correct at INT32_MIN on both; gtz and lez are
-    correct on WH, eqz, nez, ltz and gez on BH.
+    signbit, logical_not, gtz and lez are correct at INT32_MIN on both; so are
+    eqz, nez, ltz and gez on BH, where this test has no cases.
     """
     input_tensor = torch.zeros(32, 32, dtype=torch.int32)
     input_tensor[:16] = INT32_MIN

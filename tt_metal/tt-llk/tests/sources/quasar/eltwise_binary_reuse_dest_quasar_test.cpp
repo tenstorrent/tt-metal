@@ -42,7 +42,9 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const Operand& buffer_B             = params.buffer_B;
 #endif
     constexpr bool TRANSPOSE_EN             = false;
-    constexpr bool IS_32B_DEST_EN           = false;
+    // Phase 1 is the datacopy into Dest. With a 32-bit Dest the math datacopy is an ELWADD that waits on SrcA and
+    // SrcB dvalid, so the unpack must feed (and zero) SrcB as every other datacopy kernel does. Phase 2 ignores it.
+    constexpr bool IS_32B_DEST_EN = is_fp32_dest_acc_en;
     // The reuse MOP picks the engine itself; llk_unpack_A_init passes UNP_A and programs the BFD that MOP reads.
     constexpr std::uint8_t bfd_phase2 =
         (REUSE_DEST_TYPE == EltwiseBinaryReuseDestType::DEST_TO_SRCA) ? ckernel::trisc::BFD_ID_UNP1 : ckernel::trisc::BFD_ID_UNP0;
@@ -179,12 +181,19 @@ void run_kernel(RUNTIME_PARAMETERS params)
                     _llk_math_eltwise_unary_datacopy_(i);
                 }
 
-                const DataFormat math_format     = static_cast<DataFormat>(formats.math);
-                const DataFormat dest_src_format = ckernel::math::dest_src_format<is_fp32_dest_acc_en>(math_format);
-                _llk_math_eltwise_binary_init_<ELTWISE_BINARY_OP, MATH_FIDELITY, REUSE_DEST_TYPE>(
-                    REUSE_DEST_TYPE == EltwiseBinaryReuseDestType::DEST_TO_SRCA ? dest_src_format : math_format,
-                    REUSE_DEST_TYPE == EltwiseBinaryReuseDestType::DEST_TO_SRCB ? dest_src_format : math_format,
-                    tensor_shape);
+                const DataFormat init_math_format = static_cast<DataFormat>(formats.math);
+                const DataFormat dest_src_format = ckernel::math::dest_src_format<is_fp32_dest_acc_en>(init_math_format);
+                const DataFormat src_a_format    = REUSE_DEST_TYPE == EltwiseBinaryReuseDestType::DEST_TO_SRCA ? dest_src_format : init_math_format;
+                const DataFormat src_b_format    = REUSE_DEST_TYPE == EltwiseBinaryReuseDestType::DEST_TO_SRCB ? dest_src_format : init_math_format;
+                if constexpr (is_fp32_dest_acc_en)
+                {
+                    // In a 32-bit Dest a Float16_b operand reaches its source register from Dest as Tf32, and the phase schedule counts the mantissa bits of both
+                    // operands in the Dest source format. The datacopy above ran with the data format; declare the Dest source format for both operands before
+                    // the binary init, as the reduce API does, so the ALU is told the format the schedule uses. Float16 and Float32 are their own Dest source format.
+                    const DataFormat alu_format = ckernel::math::dest_src_format<is_fp32_dest_acc_en>(static_cast<DataFormat>(formats.math));
+                    _llk_math_srcAB_hw_configure_<is_fp32_dest_acc_en>(alu_format, alu_format);
+                }
+                _llk_math_eltwise_binary_init_<ELTWISE_BINARY_OP, MATH_FIDELITY, REUSE_DEST_TYPE>(src_a_format, src_b_format, tensor_shape);
                 for (int block = 0; block < num_blocks; block++)
                 {
                     for (int n = 0; n < num_tiles_accum; n++)
@@ -192,7 +201,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
                         for (int tile = 0; tile < tiles_in_block; tile++)
                         {
                             const int global_tile_idx = block * tiles_in_block + tile;
-                            _llk_math_eltwise_binary_<ELTWISE_BINARY_OP, REUSE_DEST_TYPE>(global_tile_idx, tensor_shape);
+                            _llk_math_eltwise_binary_<ELTWISE_BINARY_OP, MATH_FIDELITY, REUSE_DEST_TYPE>(global_tile_idx, tensor_shape);
                         }
                     }
                     if constexpr (PERF_RUN_TYPE != PerfRunType::MATH_ISOLATE)

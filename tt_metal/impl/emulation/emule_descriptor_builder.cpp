@@ -40,7 +40,7 @@
 #include <tt-metalium/data_formats/tile.hpp>
 #include <tt_stl/assert.hpp>
 #include <tt-metalium/experimental/fabric/fabric.hpp>         // is_2d_fabric_config
-#include <tt-metalium/experimental/fabric/control_plane.hpp>  // get_fabric_node_id_from_physical_chip_id
+#include "tt_metal/fabric/control_plane.hpp"  // get_fabric_node_id_from_physical_chip_id
 
 namespace tt_emule {
 
