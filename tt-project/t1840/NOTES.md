@@ -81,3 +81,25 @@ State at 21:25 PST 12-13 (run 7190). Nothing is pushed (no_push: measure and not
 - Next: `python3 -I tt-project/t1840/rows1840.py $R/rows $R/looks $R`, read the flicker / background / luma / detail
   lines, look at the sheets, write `rows/look.json`, run it again, send the six ROWS notes and the PATHS note,
   add the dated row to Table 2 of FLASH-LEFT.md, delete the box folder (ledger entry 10194), result.json.
+
+## Result 21:47 PST 12-13: done
+- Verdict by RULE.txt: **changed picture** on both kinds, 6 of 6 clips; the first pass is missed and reported.
+  More than changed: the arm gives no picture. The define puts 1.0 in place of every row max (the kernel's own
+  comment: "the output is not to be used"), and the clips hold no scene: a flat brown (text) or olive (first + last)
+  field with a fine tile pattern at frames 8, 24, 120 and 230; the start and last pictures are not held.
+- Rows (seeds 42, 43, 44), arm against twin, same noise:
+  - text: lowest frame PSNR 12.2, 12.2, 11.5 dB; PCC -0.014, 0.036, -0.035; still-area flicker arm 3.43, 4.47, 5.88
+    against twin 0.031, 0.022, 0.034 (Console 0.037, 0.028, none); fine windows arm 2.6-4.8 against twin 0.07-0.36;
+    background ratio 10.4, 15.7, 17.3 (bar 1.10).
+  - first + last: lowest frame PSNR 13.4, 13.2, 13.7 dB; PCC 0.071, 0.059, 0.042; sign text arm 1.15, 1.41, 1.85
+    against twin 0.069, 0.067, 0.063 (Console 0.146, 0.148, 0.183); leaves arm 1.17, 1.47, 1.89 against twin 0.096,
+    0.082, 0.088 (Console 0.139, 0.168, 0.148); still area arm 2.52, 3.14, 3.42 against twin 0.029, 0.022, 0.024;
+    background ratio not judged, 1.71, 1.13.
+  - The twin is at or under Console on every scale that has a Console figure; the arm on none.
+  - Luma (raw clips) and detail are in rows.txt; they describe the flat field, not a scene.
+- Controls: twin repeat and arm repeat bit-equal (seed 42, both kinds, 243 of 243 frames).
+- Table 2 of /home/smarton/fasth3/private/best-timings/FLASH-LEFT.md has the dated row (line 83); the copy from
+  before is /home/smarton/fasth3/data/flash-skipmax/FLASH-LEFT.before-t1840.md.
+- Box: folder t1840 on yyz2-c21u08 removed, ledger entry 10194 closed. Box seconds: 481 + 148 + 366 = 995 s.
+- No seconds row is reported from these jobs (task 1811's seconds only), so the chip clock rule leaves out nothing.
+- Nothing is left to do. The arm stays off.
