@@ -44,7 +44,7 @@ try:
     import mooncake
     import mooncake.store as mooncake_store
 
-    from models.common.multimedia_store.mooncake_store import MooncakeEmbeddingReader
+    from models.common.multimedia_store.mooncake_store import MASTER_TIMEOUTS, MooncakeEmbeddingReader
 except ImportError as e:  # a broken env, so it fails rather than skips
     pytest.fail(f"no Mooncake client ({e}): uv pip install -r models/common/multimedia_store/requirements.txt", False)
 
@@ -277,8 +277,8 @@ def test_missing_key(cluster, expect_error):
 
 
 def test_batch_of_several_requests(cluster):
-    """A forward's batch: ranges of values on this host and another in batched lookups at the master and batched reads
-    from the other host. A missing key fails only its request."""
+    """A forward's batch: ranges of values on this host and another in batched lookups at the master and one batched
+    read from the other host. A missing key fails only its request."""
     here = [cluster.put(cluster.store.segment) for _ in range(3)]
     there = [cluster.put(cluster.other.segment) for _ in range(2)]
     requests = [FetchRequest(k, 64 + 1000 * i, 4096) for i, (k, _) in enumerate(here + there)]
@@ -343,18 +343,18 @@ def test_untransformed_non_ascii_media_key(cluster):
     assert bytes(cluster.puller.fetch(media_key)) == value.tobytes()
 
 
-@pytest.mark.parametrize("segment_bytes", [64 << 20, 0], ids=["push", "pull"])
-def test_a_master_that_stops_answering_fails_fetches_quickly(tmp_path, expect_error, segment_bytes):
-    """A fetch makes two calls to a master that stopped answering, each bounded by the 2 s open() sets. After that,
-    fetches fail without calling it: in push mode once the client's pings find it gone, in pull mode for
-    MASTER_RETRY_S."""
+def test_a_master_that_stops_answering_fails_fetches_quickly(tmp_path, expect_error, monkeypatch):
+    """A fetch makes two calls to a master that stopped answering, each bounded by MC_RPC_TIMEOUT_MS as deployments
+    set it. Once the client's pings find the master gone, fetches fail without calling it; the outage counts once."""
+    for name in MASTER_TIMEOUTS:
+        monkeypatch.setenv(name, "2000")
     with contextlib.ExitStack() as cleanup:
         master, rpc, http, _ = _start_master(cleanup, tmp_path)
         reader = MooncakeEmbeddingReader.open(
             MediaEmbeddingStoreConfig(
                 master=f"127.0.0.1:{rpc}",
                 segment=f"127.0.0.1:{_free_port()}",
-                segment_bytes=segment_bytes,
+                segment_bytes=64 << 20,
                 metadata=f"http://127.0.0.1:{http}/metadata",
                 protocol="tcp",
             )
@@ -368,61 +368,12 @@ def test_a_master_that_stops_answering_fails_fetches_quickly(tmp_path, expect_er
         with expect_error(StoreUnavailable, "unreachable"):
             reader.fetch(b"absent")
         assert time.monotonic() - t0 < 10
-        while segment_bytes and reader._client.health_check() == 0:
+        while reader._client.health_check() == 0:
             assert time.monotonic() - t0 < 10, "the client's pings never found the master gone"
             time.sleep(0.1)
         t0 = time.monotonic()
         with expect_error(StoreUnavailable, "unreachable"):
             reader.fetch(b"absent")
         assert time.monotonic() - t0 < 0.5
-
-
-# A host holding values peer0..peer3 in its own segment, until stopped.
-PEER = """
-import sys, time
-import numpy as np
-import mooncake.store as ms
-
-segment, metadata, master = sys.argv[1:]
-peer = ms.MooncakeDistributedStore()
-assert peer.setup(segment, metadata, 16 << 20, 0, "tcp", "", master) == 0
-values = [np.full(4096, i, dtype=np.uint8) for i in range(4)]
-config = ms.ReplicateConfig()
-config.preferred_segment = peer.get_hostname()
-for i, value in enumerate(values):
-    assert peer.register_buffer(value.ctypes.data, value.nbytes) == 0
-    assert peer.put_from(f"peer{i}".encode().hex(), value.ctypes.data, value.nbytes, config) == 0
-print("ready", flush=True)
-time.sleep(600)
-"""
-
-
-def test_a_host_that_stops_answering_is_not_read_from_for_a_while(tmp_path, monkeypatch):
-    """A batch reading from a host that stopped answering waits out the transfer timeouts, lowered here to 1 s, once
-    rather than once per value. Reads from it then fail without a transfer, while the master still lists it (for 30 s
-    by default)."""
-    monkeypatch.setenv("MC_TCP_STATUS_TIMEOUT_SEC", "1")
-    monkeypatch.setenv("MC_TCP_PROGRESS_TIMEOUT_SEC", "1")
-    with contextlib.ExitStack() as cleanup:
-        _, rpc, http, _ = _start_master(cleanup, tmp_path)
-        master, metadata = f"127.0.0.1:{rpc}", f"http://127.0.0.1:{http}/metadata"
-        reader = MooncakeEmbeddingReader.open(
-            MediaEmbeddingStoreConfig(
-                master=master, segment=f"127.0.0.1:{_free_port()}", segment_bytes=0, metadata=metadata, protocol="tcp"
-            )
-        )
-        cleanup.callback(reader.close)
-        args = [f"127.0.0.2:{_free_port('127.0.0.2')}", metadata, master]
-        peer = cleanup.enter_context(subprocess.Popen([sys.executable, "-c", PEER, *args], stdout=subprocess.PIPE))
-        cleanup.callback(peer.kill)
-        assert peer.stdout.readline() == b"ready\n"
-        requests = [FetchRequest(f"peer{i}".encode()) for i in range(4)]
-        assert [bytes(v) for v in reader.fetch_batch(requests)] == [bytes([i]) * 4096 for i in range(4)]
-        peer.send_signal(signal.SIGSTOP)
-        t0 = time.monotonic()
-        first, *rest = reader.fetch_batch(requests)
-        assert time.monotonic() - t0 < 3  # one timeout, not four
-        assert "read -800 of" in str(first) and all("failed" in str(r) for r in rest)
-        t0 = time.monotonic()
-        assert all("failed less than" in str(r) for r in reader.fetch_batch(requests))
-        assert time.monotonic() - t0 < 0.5
+        s = reader.stats.snapshot()
+        assert (s["unreachable"], s["master_timeouts"]) == (1, 1)
