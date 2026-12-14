@@ -66,3 +66,18 @@ State at 21:25 PST 12-13 (run 7190). Nothing is pushed (no_push: measure and not
   `rows/look.json`, run it again, send the ROWS and PATHS notes, add the dated row to Table 2 of
   `/home/smarton/fasth3/private/best-timings/FLASH-LEFT.md` (before-copy in $R), delete the box folder (undo of ledger entry
   10194) and close the entry, result.json. (R=/home/smarton/fasth3/data/flash-skipmax)
+
+## State 21:43 PST 12-13 (after the 8th compaction)
+- The 21:35 PST chip-fault line on yyz2-c21u08 is withdrawn (update 21:42 PST): the hold files are gone
+  (`chain/HOLD-c21u08.withdrawn-2142.txt` kept as a record). One reply went to ttproject (cd4ec3f53966fbad).
+- Device jobs done: p0 (twin cold, under the lock, 21:10-21:18 PST, rc 0), b0 (arm cold, broker job 004,
+  21:29-21:32 PST, rc 0), ab (the picture job, broker job 005, 21:32-21:38 PST, rc 0; both arms in it).
+- Reads on the box done 21:38-21:40 PST; `post1840` ended rc 0 at 21:41 PST: rows, looks and pairs are in
+  `/home/smarton/fasth3/data/flash-skipmax/{rows,looks,pairs}`.
+- First rows (arm against twin, lowest frame PSNR / clip PCC): text 12.23 / -0.014, 12.20 / 0.036, 11.47 / -0.035;
+  first + last 13.39 / 0.071, 13.22 / 0.059, 13.73 / 0.042 (seeds 42, 43, 44). Bar 40 dB: changed picture, 6 of 6.
+  Controls (seed 42, both kinds): twin repeat and arm repeat bit-equal, 243 of 243 frames.
+- rows1840.py: a bit-equal pair (psnr None) is read as inf.
+- Next: `python3 -I tt-project/t1840/rows1840.py $R/rows $R/looks $R`, read the flicker / background / luma / detail
+  lines, look at the sheets, write `rows/look.json`, run it again, send the six ROWS notes and the PATHS note,
+  add the dated row to Table 2 of FLASH-LEFT.md, delete the box folder (ledger entry 10194), result.json.

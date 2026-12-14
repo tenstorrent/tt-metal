@@ -52,6 +52,11 @@ def main(rows_dir, looks_dir, out_dir):
             if not r:
                 missing.append("psnr " + key)
                 continue
+            for k in ("psnr_min", "psnr_mean", "psnr_median", "psnr_chroma_min"):  # None: every frame pair bit-equal
+                if r.get(k) is None:
+                    r[k] = float("inf")
+            if r.get("psnr_min_frame") is None:
+                r["psnr_min_frame"] = -1
             L.append("psnr %s | lowest frame %.2f dB (frame %d) | mean %.2f | median %.2f | chroma lowest %.2f | PCC clip %.6f, lowest frame %.6f | mean |diff| %.3f grey levels, max %d | pixels that differ %.1f %%, by over 2 levels %.2f %% | frames bit-equal %d of %d | at 0/8/24/120: %s"
                      % (key, r["psnr_min"], r["psnr_min_frame"], r["psnr_mean"], r["psnr_median"], r["psnr_chroma_min"], r["pcc_clip"], r["pcc_min"],
                         r["mean_abs"], r["max_abs"], 100 * r["share_differ"], 100 * r["share_over2"], r["exact_frames"], r["frames"],
