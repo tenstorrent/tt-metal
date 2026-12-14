@@ -11,7 +11,7 @@
 // kernel when ht>8). Quasar always stages, so it always copies.
 //
 // Quasar copies each row with the plain NoC write by default. USE_IDMA_COPY_ROWS (set by the factory when
-// TT_METAL_IDMA_FOLD is set) selects the iDMA row copy instead; ttsim does not model iDMA or the RoCC address
+// TT_METAL_QSR_TRANSPOSE_IDMA is set) selects the iDMA row copy instead; ttsim does not model iDMA or the RoCC address
 // generator it uses.
 
 #include "api/dataflow/dataflow_api.h"

@@ -541,27 +541,9 @@ SKIP_ON_SIM: dict[str, dict[str, str]] = {
             "reserve_back/push_back on resident-shard DFBs with no pack; a dummy_pack fix hung)"
         )
     },
-    "ttnn.where": {"05_1x1x1x1_f32_i-dram_9279b4": "simulator abort: check_unpack_formats in_fmt=5 out_fmt=0"},
-    # Int32 unpacked through SrcA (Quasar has only the to-Dest path for Int32); not yet re-run since the fixes that
-    # made the other Int32 unary / tilize / typecast cases pass.
-    "ttnn.to_layout": {
-        "12_1x32_i32_i-dram_3929eb": "simulator abort: check_unpack_formats in_fmt=8 out_fmt=8 (Int32 through SrcA)"
-    },
-    "ttnn.permute": {
-        "09_1x32_i32_i-dram_5d03eb": "simulator abort: check_unpack_formats in_fmt=8 out_fmt=8 (Int32 through SrcA)"
-    },
-    "ttnn.untilize": {
-        "03_1x1x64x32_i32_i-dram_49ca06": "simulator abort: check_unpack_formats in_fmt=8 out_fmt=8 (Int32 through SrcA)"
-    },
     "ttnn.manual_seed": {
         "01_adb9c9": (
             "simulator abort: tensix_cfg_wr32 reg=80; ttsim does not model the Tensix PRNG by design (runs on silicon)"
-        )
-    },
-    "ttnn.fold": {
-        "00_1x3x4x8_bf16_hs-l1_b00bad": (
-            "simulator abort: rv64_rocc address generator in the transpose writer's iDMA row copy (ttsim does not "
-            "model iDMA); the plain NoC copy is now the default, TT_METAL_IDMA_FOLD selects iDMA; remove once re-run"
         )
     },
 }
