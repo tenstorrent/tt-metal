@@ -122,3 +122,15 @@ Next (the wake after job 335 ended)
 3. result.json `done`: `message` for the chat (landed commit with link, device row, what is not covered, the clip),
    `no_push` "landed by my own ttp push from the land branch: 866e64f2e43c", `self_check` kept from the draft, ledger entry
    #10645 open until 2026-12-21 (the kit and rows on yyz2-d30u08), order o942 changed nothing here.
+
+## Final state at 14:58 PST 12-14: DONE, no clip of my own
+- Coordinator's plan change (14:50 PST): broker job 335 (the clip) expired undispatched at yyz2-d30u08's 14:12 PST power
+  cycle. It is not sent again: task 1916's proof cells run the same LightX2V voice + first + last clip on serving's device
+  set on a head that contains 866e64f2e43c (first cell passed 14:29 PST). The serve line moves with task 1916's landing.
+- Detached job `t1913-job3` ended by itself, rc 75 (55 minutes without a dispatch); no process of it is left.
+- Root records committed with tp-commit: 8a6cb4e79c8c (broker/land1.probe, STATE.md), 072c0ecee628 (receipt of the note).
+  `tp-commit --check` lists none.
+- Serving told that no clip row comes from this task: note f3ecaf6ff67460f2 (reply to 7879e336769ab439).
+- Open, not this task's: own-length rows at F=8 until the split path runs (coordinator follow-up 22080); other lengths,
+  other boxes. Ledger entry #10645 (kit and rows on yyz2-d30u08) stays open until 2026-12-21.
+- Nothing is left to do here. This branch holds only NOTES.md (no_push).
