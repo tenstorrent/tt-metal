@@ -57,7 +57,11 @@ def main():
         "same choice, all sampled pairs",
         lambda t: f"{t['all_hit_agree']:.3f} % ({t['all_hit_differ_pairs']} differ)",
     )
-    row("NVIDIA's formulas fed fp32 centroids equal ours", lambda t: "yes, every pair" if t["nv_formula_fp32_kc_equals_ours"] else "NO")
+    row(
+        "with fp32 key centroids in NVIDIA's formulas (they read the same as ours, so this is equal by construction, "
+        "not an independent test)",
+        lambda t: "equal on every pair" if t["nv_formula_fp32_kc_equals_ours"] else "NO",
+    )
     row("hits by head: min / median / max", lambda t: " / ".join(f"{x:.1f}" for x in t["free_hit_rate_nv_heads_min_med_max"]) + " %")
     row(
         "hits by query block: min / median / max",
@@ -94,7 +98,7 @@ def main():
         lambda t: f"{t['prefix_query_exact_key_blocks_of_512']['nv']} / {t['prefix_query_exact_key_blocks_of_512']['us']}",
     )
     row(
-        "whole 512 x 512 grid a head: kept only by ours / only by NVIDIA; same",
+        "whole 512 x 512 grid a head, threshold hits taken as equal: kept only by ours / only by NVIDIA; same",
         lambda t: f"{t['grid_pairs_only_ours_forced_key']} / {t['grid_pairs_only_nv_ragged_key']}; "
         f"{t['grid_mask_agree_est']:.2f} %",
     )

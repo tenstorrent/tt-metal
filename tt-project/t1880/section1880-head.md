@@ -38,8 +38,10 @@ there. The one class where S is sparse has no fixture, and neither has the first
 ### Where the two routes differ
 
 1. Arithmetic: NVIDIA stores the key centroids in bf16 (`preprocess.py:102-134`), ours keeps fp32. That flips
-   @@DIFF@@ of @@FREE@@ threshold-only triples at tau 1.25, all close to the threshold. Fed fp32 centroids,
-   NVIDIA's formulas give our hits on every sampled triple.
+   @@DIFF@@ of @@FREE@@ threshold-only triples at tau 1.25, all close to the threshold. Read side by
+   side, the formulas for mean, variance, threshold and score are the same (`preprocess.py:142-241` against
+   `test_sol_prepass_minimax_h3.py:64-69`), so with fp32 centroids the hits are equal by construction: the script
+   models this one difference and is not an independent test of the formulas.
 2. Policy, ours only: the first key block of each device shard (blocks 64, 128, ..., 448: 7 beyond the sink) is
    always kept exact. NVIDIA keeps it only on a hit (@@RFORCE@@ % of the time on this fixture).
 3. Policy, ours only: the short last key block 511 (8 tokens) is never kept exact. NVIDIA keeps it on a hit
