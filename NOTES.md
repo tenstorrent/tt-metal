@@ -1,5 +1,23 @@
 # Task 1803: land full-sound on the split recipe (continues task 1783)
 
+## FINAL state at 17:55 PST 12-13 (run 7114): everything ordered is done, hand-off written - read this first
+
+- Landed: 13e7d49f95798ba1904ed4c88609d26ebca1c6a6 on origin/ltx-rt at about 17:43 PST (`ttp push` from the land
+  branch); `landed:` note posted 17:45 PST.
+- Note to sulphur: 149f5bed423ffe9e (reply to 7eef679da47e66ff; commit, keys, off key, rows, per-job path). `SENT` and
+  `ROWS` notes posted 17:46 PST. Obligation o887: receipt recorded 17:46 PST. Its "serve line moved" names no file or
+  command in the spec or the update: I moved none, said so in the hand-off (summary and context_gaps).
+- Extra read after the landing: background stability on the second scene, card file, split 2 + 2 (task 1783's job 5)
+  against one pass at 6 forwards (lh1's ceiling-arm clips), seeds 42 / 43 / 44: swim mean 0.068 / 0.072 / 0.091 against
+  0.099 / 0.114 / 0.099 px a frame; no cell swims. File `/home/smarton/fasth3/data/split-voice/rows/BACKGROUND-wom-1803.md`,
+  inputs and the still sheet `look-s44.jpg` under `/home/smarton/fasth3/data/split-voice/measures/bg1803/`.
+  Stills looked at (seed 44, frames 24 and 150): same person and room, no seam or artifact, split's face slightly darker.
+- Hand-off: `python3 $TTP_RUN_DIR/mkresult.py done 13e7d49f95798ba1904ed4c88609d26ebca1c6a6 149f5bed423ffe9e` (run 7114).
+- Nothing left to do in this task. Proposed follow-ups are in the hand-off (a test of which sound reaches the audio
+  decode; a warm-up for the split + voice rung; default-on after the serving project's one-box proof and the owner's
+  agent's word).
+- On yyz2-d30u08: ledger entries #10101 and #10107 (staged trees, job files) expire on their own in 3 days.
+
 ## State at 17:46 PST 12-13 (run 7114): LANDED on ltx-rt, notes to sulphur next - read this first
 
 - Job lh1 `t1803-lh1-1-010910` (yyz2-d30u08, 400 s, rc 0, on efeadf7e9c7d over 608e213b7de3): card file 2 + 2 with a
