@@ -26,7 +26,7 @@ from ....utils import tensor
 from ....utils.test import ring_params_8k
 
 # (width, height) before prepare_reference: the smallest reference, rows that split over the devices and rows that do
-# not, wide and tall 4 MP ones, and a small one the warm-up does not run. From MIN_ZERO_PROGRAM_SIDE per side a
+# not, wide and tall 4 MP ones, small ones at and above MIN_ZERO_PROGRAM_SIDE, and a small one the warm-up does not run. From MIN_ZERO_PROGRAM_SIDE per side a
 # reference builds no programs, even on its first encode; a smaller one may build them on its first encode only.
 REFERENCE_SIZES = (
     (64, 64),
@@ -38,6 +38,8 @@ REFERENCE_SIZES = (
     (2720, 1536),
     (1530, 2720),
     (2560, 1600),
+    (256, 256),
+    (512, 384),
     (128, 64),
 )
 # (width, height) before prepare_multi_reference, which has no minimum side: a reference below the warmed 64x64
