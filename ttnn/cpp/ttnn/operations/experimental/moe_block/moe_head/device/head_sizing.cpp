@@ -1279,6 +1279,7 @@ SharedExpertSizing::SharedExpertSizing(const SharedExpertArgs& sizing_args) :
     // Only the L1 buffers need the grid-wide maximum. Each DRAM region
     // holds the largest assignment for its own stream across ring positions.
     weight_region_tiles.resize(engine_columns * engine_rows);
+    gate_up_region_tiles.resize(weight_region_tiles.size());
     const uint32_t positions = reduce_scatter->column_rotation ? reduce_scatter->tp_size : 1;
     const uint32_t gate_up_blocks = gate_up_passes * num_k_steps;
     for (uint32_t position = 0; position < positions; ++position) {
@@ -1303,10 +1304,9 @@ SharedExpertSizing::SharedExpertSizing(const SharedExpertArgs& sizing_args) :
                         gate_up_tiles = sum;
                     }
                 }
-                auto& region = weight_region_tiles[column * engine_rows + core_y];
-                // Output-sharded down panels follow the gate/up regions in DRAM.
-                // Keep the full L1 allocation for the panel ring during down.
-                region = std::max(region, sizing_args.owner_down ? gate_up_tiles : sum);
+                const uint32_t region = column * engine_rows + core_y;
+                gate_up_region_tiles[region] = gate_up_tiles;
+                weight_region_tiles[region] = std::max(weight_region_tiles[region], sum);
                 w_own_tiles = std::max(w_own_tiles, sum);
             }
         }

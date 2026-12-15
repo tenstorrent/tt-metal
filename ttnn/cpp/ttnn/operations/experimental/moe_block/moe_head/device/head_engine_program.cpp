@@ -587,6 +587,16 @@ std::vector<KernelDescriptor> ChipProgram::engine(std::vector<CBDescriptor>& cbs
             add(ncrisc_args, tail);
             add(ncrisc_args, reduce_scatter_column_dataflow_args(core_x, core_y));
             add(ncrisc_args, latent_column_dataflow_args(core_y));
+            if (model.config.layout.separate_down) {
+                // The read index is relative to the whole logical weight stream.
+                // Subtract its gate/up prefix once, outside the device loop.
+                const uint32_t offset =
+                    model.config.layout.owner_down
+                        ? 0
+                        : (model.down_region_offsets[region] - u32(sizing.gate_up_region_tiles[region])) *
+                              sizing.w_tile_bytes;
+                add(ncrisc_args, source_arg(SOURCE_DOWN) + offset);
+            }
             if (model.config.layout.owner_down) {
                 add(ncrisc_args, core_x);
             }
@@ -621,7 +631,7 @@ std::vector<KernelDescriptor> ChipProgram::engine(std::vector<CBDescriptor>& cbs
         {pair::enabled, model.paired_down},
         {pair::cb_base, pair_base},
         {owner::enabled, model.config.layout.owner_down},
-        {owner::weight_start, model.pair_weight_start},
+        {owner::separate, model.config.layout.separate_down},
         // (the row / column dataflow's and the compute's grid and steps)
         {names::kEngineColumns, engine_columns},
         {names::kEngineRows, engine_rows},

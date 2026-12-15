@@ -349,21 +349,32 @@ std::shared_ptr<const HeadModel> make_head_model(
     sizing_args.w_dtype = shape.w_dtype;
     sizing_args.gate_up_holds_dest = shape.gate_up_holds_dest;
     sizing_args.whole_k_families = layout.whole_k_families;
-    sizing_args.owner_down = layout.owner_down;
     model.sizing.emplace(sizing_args);
     const SharedExpertSizing& sizing = *model.sizing;
 
     // Keep the existing bank assignment. Each bank packs its own regions
     // in order, then the paired panels start at the same page on every bank.
     model.weight_banks = u32(mesh.dram_grid_size().x);
-    std::vector<int64_t> bank_tiles(model.weight_banks);
+    std::vector<int64_t> bank_tiles(model.weight_banks), down_tiles(model.weight_banks);
     model.weight_region_offsets.resize(sizing.weight_region_tiles.size());
+    if (layout.separate_down) {
+        TT_FATAL(model.weight_banks == owner::banks, "Unexpected DRAM grid for shared gate/up weights");
+        model.down_region_offsets.resize(model.weight_region_offsets.size());
+    }
     for (size_t region = 0; region < sizing.weight_region_tiles.size(); ++region) {
-        auto& next = bank_tiles[region % model.weight_banks];
-        model.weight_region_offsets[region] = u32(next);
-        next += sizing.weight_region_tiles[region];
+        const auto bank = region % model.weight_banks;
+        model.weight_region_offsets[region] = u32(bank_tiles[bank]);
+        auto tiles = sizing.weight_region_tiles[region];
+        if (layout.separate_down) {
+            model.down_region_offsets[region] = u32(down_tiles[bank]);
+            down_tiles[bank] += tiles - sizing.gate_up_region_tiles[region];
+            tiles = sizing.gate_up_region_tiles[region];
+        }
+        bank_tiles[bank] += tiles;
     }
     model.pair_weight_start = u32(*std::max_element(bank_tiles.begin(), bank_tiles.end()));
+    model.down_bank_pages =
+        layout.owner_down ? owner::weight_pages_per_bank : u32(*std::max_element(down_tiles.begin(), down_tiles.end()));
 
     // the movers: ports, the watcher, the router cores - a router core a row tile of one router iteration
     model.router_iterations = layout.router_iterations;

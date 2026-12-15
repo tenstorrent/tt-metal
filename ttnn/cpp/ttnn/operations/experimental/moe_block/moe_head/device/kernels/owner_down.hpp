@@ -34,7 +34,7 @@ constexpr uint32_t output_batch = 4;  // FP32 DEST tiles per final add
 constexpr uint32_t group_ready = 4, pass_ready = group_ready;
 constexpr uint32_t credit = group_ready + groups, ready = credit + 1, sem_end = ready + 1;
 constexpr const char* enabled = "output_owner_down";
-constexpr const char* weight_start = "owner_weight_start";
+constexpr const char* separate = "separate_down_weights";
 constexpr const char* local_delta = "owner_hidden_before_latent";
 constexpr const char* remote_delta = "owner_arrival_before_latent";
 

@@ -28,6 +28,7 @@
 // Named compile-time args (head_engine_program.cpp engine(), head_named_args.hpp; the engine's three kernels take the
 // same list of the shared expert's values)
 namespace owner = moe_head_owner;
+constexpr bool separate_down = get_named_compile_time_arg_val(owner::separate) != 0;
 constexpr bool owner_down = get_named_compile_time_arg_val(owner::enabled) != 0;
 namespace pair = moe_head_pair;
 constexpr bool paired_down = get_named_compile_time_arg_val(pair::enabled) != 0;
@@ -198,6 +199,23 @@ FORCE_INLINE void send_deferred_handoffs(const RowDataflowArgs& args, uint32_t& 
         ++next;
     }
 }
+
+// Long calls use the same pass-major gate/up weights as the short call.
+// A column can finish several noncontiguous K positions. Only release
+// the prefix for which every contributing column has arrived.
+struct HiddenPrefix {
+    uint32_t tiles[owner::columns]{};
+    constexpr HiddenPrefix() {
+        uint32_t k = 0;
+        for (uint32_t column = 0; column < owner::columns; ++column) {
+            while (k < owner::input_tiles && owner::producer(owner::pairs.by_k[k]) <= column) {
+                ++k;
+            }
+            tiles[column] = k * owner::tile_rows;
+        }
+    }
+};
+constexpr HiddenPrefix hidden_prefix{};
 
 // One row block of this kernel's work: kernel_main below runs it once per block (row_block.hpp).
 // After the gate/up row gather, send strips from different columns in
@@ -653,8 +671,7 @@ void process_row_block(const RowDataflowArgs& args, uint32_t block, uint32_t& re
                 cb_push_back(cb_h_gathered, tiles);
             } else {
                 credit_row(0);
-                // Each sender packs [K][row]. Concatenate its live tiles directly into the
-                // down input, releasing complete K steps as soon as the row has them.
+                // Each sender packs [K][row]. Send the pairs to their original K offsets.
                 uint32_t received = 0, published = 0;
                 for (uint32_t column = 0; column < engine_columns; ++column) {
                     send_deferred_handoffs(args, deferred_next, deferred_end, false);
@@ -664,15 +681,40 @@ void process_row_block(const RowDataflowArgs& args, uint32_t block, uint32_t& re
                     const uint32_t live_tiles = args.column_pairs[column] * row_tiles_per_core;
                     if (column == args.column) {
                         cb_wait_front(cb_h_local, tiles);
-                        multicast_row(
-                            get_read_ptr(cb_h_local),
-                            destination + received * moe_block_tiles::kBf16TileBytes,
-                            live_tiles * moe_block_tiles::kBf16TileBytes,
-                            column);
+                        const uint32_t src = get_read_ptr(cb_h_local);
+                        if constexpr (separate_down) {
+                            for (uint32_t i = 0; i < args.column_pairs[column]; ++i) {
+                                const uint32_t index = received / owner::tile_rows + i;
+                                const uint32_t target = destination + owner::pairs.by_column[index] * owner::pair_bytes;
+                                const uint32_t pos = src + i * owner::pair_bytes;
+                                if (i + 1 == args.column_pairs[column]) {
+                                    multicast_row(pos, target, owner::pair_bytes, column);
+                                } else {
+                                    noc_async_write_multicast_loopback_src(
+                                        pos,
+                                        get_noc_multicast_addr(
+                                            args.row_first_noc_x,
+                                            args.row_noc_y,
+                                            args.row_last_noc_x,
+                                            args.row_noc_y,
+                                            target),
+                                        owner::pair_bytes,
+                                        engine_columns,
+                                        /*linked=*/true);
+                                }
+                            }
+                        } else {
+                            multicast_row(
+                                src,
+                                destination + received * moe_block_tiles::kBf16TileBytes,
+                                live_tiles * moe_block_tiles::kBf16TileBytes,
+                                column);
+                        }
                     }
                     wait_for_row(column);
                     received += live_tiles;
-                    while (published + h_step_tiles <= received) {
+                    const uint32_t complete = separate_down ? hidden_prefix.tiles[column] : received;
+                    while (published + h_step_tiles <= complete) {
                         cb_push_back(cb_h_gathered, h_step_tiles);
                         published += h_step_tiles;
                     }

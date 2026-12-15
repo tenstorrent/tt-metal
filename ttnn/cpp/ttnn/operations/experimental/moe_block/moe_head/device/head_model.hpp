@@ -72,6 +72,8 @@ public:
     std::optional<SharedExpertSizing> sizing;
     uint32_t weight_banks = 0;
     std::vector<uint32_t> weight_region_offsets;  // tiles from the start of the region's DRAM bank
+    std::vector<uint32_t> down_region_offsets;
+    uint32_t down_bank_pages = 0;
     uint32_t pair_weight_start = 0;
     // The FFN caches weights by grid, row tile count and K step across sequence
     // lengths. Keep the ordinary down layout for longer calls sharing this key.
@@ -84,10 +86,8 @@ public:
                sizing->k_step_tiles == 6;
     }
     bool paired_down = false;
+    tt::tt_metal::TensorSpec weight_spec(uint32_t bank_pages) const;
     uint32_t weight_bank_pages() const {
-        if (config.layout.owner_down) {
-            return pair_weight_start + owner::weight_pages_per_bank;
-        }
         return pair_weight_start + (pack_paired_down() ? pair::weight_pages_per_bank : 0);
     }
     // gather

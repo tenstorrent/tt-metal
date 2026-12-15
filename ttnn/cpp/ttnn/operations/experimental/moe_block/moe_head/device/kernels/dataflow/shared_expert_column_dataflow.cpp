@@ -28,6 +28,7 @@
 // Named compile-time args (head_engine_program.cpp engine(), head_named_args.hpp; the engine's three kernels take the
 // same list of the shared expert's values)
 namespace owner = moe_head_owner;
+constexpr bool separate_down = get_named_compile_time_arg_val(owner::separate) != 0;
 constexpr bool owner_down = get_named_compile_time_arg_val(owner::enabled) != 0;
 namespace pair = moe_head_pair;
 constexpr bool paired_down = get_named_compile_time_arg_val(pair::enabled) != 0;
@@ -139,8 +140,9 @@ struct ColumnDataflowArgs {
     // then the column's pass widths: gate / up [gate_up_passes], down [down_passes]
     ArgTable gate_up_pass_width_table;
     ArgTable down_pass_width_table;
-    uint32_t column_top_noc_y;        // then the column's first row's NoC y
-    uint32_t column_bottom_noc_y;     // its last row's
+    uint32_t column_top_noc_y;     // then the column's first row's NoC y
+    uint32_t column_bottom_noc_y;  // its last row's
+    uint32_t down_address;
     uint32_t w_address;               // W in DRAM
     uint32_t w_own_address;           // my W-own (L1)
     uint32_t w_in_address;            // CB 1 (the W slots)
@@ -272,6 +274,9 @@ ColumnDataflowArgs read_column_dataflow_args() {
         args.latent_counter_address = moe_block_args::arg(latent_at + 2);
     }
     uint32_t prep_at = latent_enabled ? final_chunk_at + 3 + final_chunk_args : final_chunk_at + final_chunk_args;
+    if constexpr (separate_down) {
+        args.down_address = moe_block_args::arg(prep_at++);
+    }
     if constexpr (paired_down) {
         args.paired = moe_block_args::arg_pointer(prep_at);
         prep_at += 5;
@@ -514,10 +519,12 @@ void process_row_block(const ColumnDataflowArgs& args, uint32_t block, WeightPro
                 cb_reserve_back(router_w_cb, std::min(pages, (end + tile_bytes - 1) / tile_bytes));
             }
             if (needs_read(prefetch_round, read_index)) {
+                const uint32_t base = separate_down && w_block >= gate_up_passes * gate_up_k_steps
+                                          ? args.down_address
+                                          : args.w_address + args.w_own_offset;
                 noc_async_read_set_trid(read_id(w_blocks_issued), w_read_noc);
                 noc_async_read(
-                    get_noc_addr_from_bank_id<true>(
-                        args.w_own_bank, args.w_address + args.w_own_offset + offset * w_tile_bytes, w_read_noc),
+                    get_noc_addr_from_bank_id<true>(args.w_own_bank, base + offset * w_tile_bytes, w_read_noc),
                     args.w_own_address + w_own_tile_offset * w_tile_bytes,
                     bytes,
                     w_read_noc);
@@ -967,7 +974,6 @@ void process_row_block(const ColumnDataflowArgs& args, uint32_t block, WeightPro
         const uint32_t rank = args.weight_row;
         const uint32_t nx = args.column_noc_x;
         const uint32_t ymax = args.column_bottom_noc_y, ymin = args.column_top_noc_y;
-        constexpr uint32_t base_page = get_named_compile_time_arg_val(owner::weight_start);
         const uint32_t credit = get_semaphore(owner::credit), ready = get_semaphore(owner::ready);
         constexpr uint32_t slots = owner::slots, tiles = owner::slot_tiles;
         noc_async_write_barrier();
@@ -977,12 +983,12 @@ void process_row_block(const ColumnDataflowArgs& args, uint32_t block, WeightPro
         auto request = [&](uint32_t i) {
             if (rank == i % engine_rows) {
                 const uint32_t dst = base + (i % slots) * tiles * w_tile_bytes;
-                const uint32_t page = base_page + owner::page(x, i);
+                const uint32_t page = owner::page(x, i);
                 const uint32_t bytes = owner::stripe_rows * n * w_tile_bytes;
                 for (uint32_t j = 0; j < owner::stripes; j++) {
                     uint32_t bank = owner::bank(x, i, j);
                     noc_async_read(
-                        get_noc_addr_from_bank_id<true>(bank, args.w_address + page * w_tile_bytes, noc_index),
+                        get_noc_addr_from_bank_id<true>(bank, args.down_address + page * w_tile_bytes, noc_index),
                         dst + j * bytes,
                         bytes);
                 }

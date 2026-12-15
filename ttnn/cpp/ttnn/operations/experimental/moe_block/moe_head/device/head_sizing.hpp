@@ -259,7 +259,6 @@ struct SharedExpertArgs {
     bool gate_up_holds_dest = false;
     // the x family sizes divide half the whole K's steps (owners rotate over the shards), else half a shard's
     bool whole_k_families = false;
-    bool owner_down = false;
 };
 
 struct SharedExpertSizing {
@@ -275,7 +274,8 @@ struct SharedExpertSizing {
                                latent_tiles = 0, w_ring_slots = 0, h_slots = 1, prep_full_column_tiles = 0,
                                prep_block_column_tiles = 0;
     int64_t latent_pages = 0, x_own_tiles = 0, w_own_tiles = 0, accumulator_pages = 0;
-    std::vector<int64_t> weight_region_tiles;  // largest assignment per (column, logical weight row) across ranks
+    std::vector<int64_t> gate_up_region_tiles;  // prefix before down in each logical stream
+    std::vector<int64_t> weight_region_tiles;   // largest assignment per (column, logical weight row) across ranks
     std::vector<uint32_t> family0_columns, family1_columns;  // the x families' owner columns
     std::vector<uint32_t> column_pairs, column_first_pair, latent_column_tiles, latent_column_first_tile;
     std::vector<std::vector<uint32_t>> gate_up_pass_widths;

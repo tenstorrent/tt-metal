@@ -23,6 +23,29 @@ plan: counts, regions, token_index, table, plan - the resources' tensors). `prep
 shared expert's and the router's weights in the head's layouts (`prepare_head_weights`) from host tensors. The first call plans the head, builds the host model and
 creates the persistent words in the resources (`moe_head/...`); later calls only launch.
 
+### Reusing Kimi weights across lengths
+
+For Kimi K3.1 on the Blackhole 4×4 Ring×Ring grid, the planner can set
+`separate_down` when the engine uses 11 columns, 10 rows, two row tiles per core and
+K steps of 14 tiles. The FFN keeps one gate/up and latent tensor and one set of
+router tensors per layer for that layout. The two down tensors are allocated on
+demand. Their BF8 tiles have identical contents and different owners.
+
+| Input tokens | Down weight partition | How each rank gets its output |
+| --- | --- | --- |
+| 2,560 | Output columns | Exchange hidden activations and project each source on the output rank |
+| 5,120 or 10,240 | Input rows | Project local activations and reduce-scatter the partial outputs |
+
+The common tensor packs gate/up pairs in the order they become available on the short
+schedule. For longer calls each sender multicasts the pairs to their original K offsets.
+The receiver releases each complete K step as soon as all its producers have sent it.
+Both schedules preserve the accumulation order and rounding points.
+
+When calling `prepare_moe_head_weights` directly, pass `shared=` only for another
+pack from the same layer, mesh and compatible layout. In this case the function
+uses the existing gate/up, latent and router tensors and prepares the requested
+down tensor. Keep those tensors alive while a captured trace references them.
+
 Design notes:
 - the arena is an L1 tensor given to the op (`arena=`; by default one the resources keep, which holds that L1 for
   good - a block passes one arena it shares between its ops), not one allocated each call: the CBs over its regions
@@ -233,7 +256,7 @@ columns sends all six tiles together because a four-tile and a two-tile send wou
 packet. The port waits for a single handoff from that producer on the last pass. Only the last
 packet signals arrival. The output writer converts pass order back to the original tensor order.
 
-Each column packs its activated gate/up pairs in `[K][row]` tile order. The row multicast concatenates
+Each column packs its activated gate/up pairs in `[K][row]` tile order. With ordinary packing the row multicast concatenates
 only the live tiles from each sender. For example, when 11 columns share 16 pairs, the gather holds
 16 tiles per row instead of 22. The first down pass can consume each complete K step as soon as it
 arrives. Later passes reuse the same buffer. Tile `(k, row)` is at `k * row_tiles_per_core + row`,
