@@ -484,6 +484,33 @@ def test_moe_experts_opts(mesh_device, device_params, rows, precision):
                 ttnn.synchronize_device(mesh_device)
                 logger.info(f"MOE EXPERTS PROFILE {precision} rows {rows} opts {v}: 3 calls")
             return
+        if os.environ.get("MOE_EXPERTS_SUSTAIN"):
+            # sustained load: 20 calls per trace, the trace replayed back to back for ~MOE_EXPERTS_SUSTAIN seconds;
+            # per-replay times show whether the chip slows down (AICLK / throttling) over a sustained run
+            for v in values:
+                set_expert_opts(v)
+                run()
+                ttnn.synchronize_device(mesh_device)
+                tid = ttnn.begin_trace_capture(mesh_device, cq_id=0)
+                outs = [run() for _ in range(20)]
+                ttnn.end_trace_capture(mesh_device, tid, cq_id=0)
+                ttnn.execute_trace(mesh_device, tid, cq_id=0, blocking=True)
+                per = []
+                t_end = time.time() + float(os.environ["MOE_EXPERTS_SUSTAIN"])
+                while time.time() < t_end:
+                    t0 = time.time()
+                    ttnn.execute_trace(mesh_device, tid, cq_id=0, blocking=True)
+                    per.append((time.time() - t0) * 1000 / 20)
+                ttnn.release_trace(mesh_device, tid)
+                del outs
+                n = len(per)
+                q = max(1, n // 10)
+                logger.info(
+                    f"MOE EXPERTS SUSTAIN {precision} rows {rows} opts {v}: {n} replays x 20 calls; ms per call "
+                    f"first {per[0]:.3f}, first 10 % {sum(per[:q]) / q:.3f}, last 10 % {sum(per[-q:]) / q:.3f}, "
+                    f"min {min(per):.3f}, max {max(per):.3f}"
+                )
+            return
         ref = None
         for v in values:
             set_expert_opts(v)
