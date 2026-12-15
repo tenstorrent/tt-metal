@@ -22,10 +22,12 @@ its chunks, each chunk being one run of the encoder and one stored value with it
 
   * At most `MAX_FRAMES_PER_VIDEO` (640) sampled frames, 160 chunks. 640 is what the patch budget gives a 448x448
     video, so only videos of smaller frames get fewer tokens than SGLang's plan gives them.
-  * At least `MIN_CHUNK_TOKENS` (39) tokens a chunk; a video of smaller frames is rejected. Kimi's prefill packs
-    four 2,560-token chunks into a forward and one page of its media metadata holds 231 refs, 57 a chunk. A
-    chunk's 7 timestamp tokens and 39 pads are 46 tokens, so no 2,560-token window overlaps more than 57 chunks;
-    at 38 pads it can overlap 58. 176x144 frames (42 tokens) pass, 168x168 (36) and 160x120 (30) do not.
+  * At least `MIN_CHUNK_TOKENS` (39) tokens a chunk; a video of smaller frames is rejected. Kimi's prefill takes
+    160 refs a forward of four 2,560-token chunks. A chunk's 7 timestamp tokens and 39 pads are 46 tokens, so no
+    2,560-token window overlaps more than 57 chunks and a single prefill chunk is never over its refs. The encoder
+    service's own floor is higher, 200 px on the shorter edge (64 tokens, under 40 chunks a window), so four
+    chunks of any video it takes fit a forward. 176x144 frames (42 tokens) pass here, 168x168 (36) and 160x120 (30)
+    do not.
 
 Each chunk becomes `grid_h * grid_w` tokens (the 2x2 merge, the frames averaged); its start time is its first
 frame's, from the source frame rate (`format_timestamp`).
@@ -112,7 +114,8 @@ def format_timestamp(frame_index: int, fps: float) -> str:
 @dataclasses.dataclass(frozen=True)
 class KimiK3VideoSegment:
     """One chunk of a video's plan: the frames MoonViT encodes as one grid and stores as one value
-    (`models/common/video_segment.py:VideoSegment`). It holds no pixels, so the prompt comes from it alone."""
+    The encoder service reads only `frame_indices`, the frames to decode. It holds no pixels, so the prompt comes
+    from it alone."""
 
     frame_indices: tuple[int, ...]
     """The source frames of this segment, ascending: `TEMPORAL_MERGE_KERNEL_SIZE` of them, fewer only in a video's

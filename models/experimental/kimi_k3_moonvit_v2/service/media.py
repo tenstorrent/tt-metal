@@ -26,8 +26,8 @@ trace has collectives (ring attention).
 
 ttnn is imported only where the chips are used, in `device_params` and `load`: `prepare`, `prepare_image`,
 `plan_video`, `prepare_video_segment`, `expansion` and `stored_nbytes` must also run in a process without ttnn, and
-they are thread safe. PyAV is never imported: `plan_video` and `prepare_video_segment` only read the stream and the
-frames the service hands them. With the option `stub_embeddings`, `load` and `encode` write
+they are thread safe. PyAV is never imported: `plan_video` reads the `VideoInfo` the service measured and
+`prepare_video_segment` the frames it hands over. With the option `stub_embeddings`, `load` and `encode` write
 seeded stand-in embeddings and use no chip, so the service and the prefill side can be tested without a ring.
 
 The constructor builds Kimi's tokenizer (`KimiTokenizer`; it needs `tiktoken`) from data files of a local checkpoint folder,
@@ -54,6 +54,7 @@ import numpy as np
 import torch
 from PIL import Image
 
+from models.common.video_info import VideoInfo
 from models.experimental.kimi_k3_moonvit_v2.reference.checkpoint import CHECKPOINT_ENV
 from models.experimental.kimi_k3_moonvit_v2.service import format as media_format
 from models.experimental.kimi_k3_moonvit_v2.tt.image_prep import resize_array, resize_image
@@ -287,26 +288,20 @@ class KimiK3Media:
         fh, fw = (k * self.config.patch_size for k in self.config.merge_kernel_size)
         return K3Image(pixels, pixels.shape[0] // fh, pixels.shape[1] // fw, width, height)
 
-    def plan_video(self, stream: av.video.stream.VideoStream) -> list[KimiK3VideoSegment]:
-        """The segments of the video in `stream`, in order, from its header alone (frame count, average frame rate,
-        frame size): which source frames are sampled, at up to 8 a second and fewer if the video is over 655,360
-        patches, and how they group in fours (`tt/video_prep.py:plan_segments`). Nothing is decoded and the stream is
-        not kept.
+    def plan_video(self, info: VideoInfo) -> list[KimiK3VideoSegment]:
+        """The segments of the video `info` describes, in order (frame count, average frame rate, displayed frame
+        size): which source frames are sampled, at up to 8 a second and fewer if the video is over 655,360 patches,
+        and how they group in fours (`tt/video_prep.py:plan_segments`). Nothing is decoded.
 
         The service decodes each segment's `frame_indices` and gives them to `prepare_video_segment`; `expansion`
-        takes the segment itself. ValueError for a stream whose header gives no frame count or no frame rate, since
-        the plan and its timestamps come from them, and for frames under the minimum size."""
-        if not stream.frames or not stream.average_rate:
-            raise ValueError(
-                f"the video's header gives {stream.frames} frames at an average rate of {stream.average_rate}: the"
-                " segments are planned from both"
-            )
-        return plan_segments(stream.frames, float(stream.average_rate), stream.width, stream.height, self.config)
+        takes the segment itself. ValueError for a video with no frames or no positive frame rate, since the plan
+        and its timestamps come from them, and for frames under the minimum size."""
+        return plan_segments(info.frame_count, float(info.average_rate), info.width, info.height, self.config)
 
     def prepare_video_segment(self, frames: Sequence[av.VideoFrame], segment: KimiK3VideoSegment) -> K3VideoItem:
         """Convert and resize one segment's decoded frames on the CPU, the video counterpart of `prepare_image`:
         `frames` are the frames `segment.frame_indices` names, in that order, in the pixel format they were decoded
-        to. Each is converted to RGB with the frame's own colour metadata (`av.VideoFrame.to_ndarray`) and resized at
+        to and already turned by the rotation tag, so of the size `plan_video` was given. Each is converted to RGB with the frame's own colour metadata (`av.VideoFrame.to_ndarray`) and resized at
         the per-frame limit (`tt/video_prep.py:segment_frames`). An alpha plane is dropped: Moonshot has published no
         video path whose handling of it this could match. The item holds no frame, so the service may free them, and
         it pickles as one array.

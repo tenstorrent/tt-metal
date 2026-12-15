@@ -12,7 +12,6 @@ import math
 import numpy as np
 import pytest
 
-from models.common.video_segment import VideoSegment
 from models.experimental.kimi_k3_moonvit_v2.tt import host_fill, image_prep, video_prep
 
 
@@ -73,13 +72,13 @@ def chunks_in_a_window(pads: int, timestamp: int = 7, window: int = 2560, chunks
     return max(sum(first < start + window and end > start for first, end in spans) for start in starts)
 
 
-def test_minimum_keeps_a_prefill_chunk_within_its_refs():
-    """Kimi's prefill: 231 refs a page over four 2,560-token chunks, 57 a chunk. The minimum is the smallest chunk
-    that fits."""
-    assert 231 // 4 == 57
-    assert chunks_in_a_window(video_prep.MIN_CHUNK_TOKENS) == 57
-    assert chunks_in_a_window(video_prep.MIN_CHUNK_TOKENS - 1) == 58
-    assert video_prep.MAX_FRAMES_PER_VIDEO // 4 == 160 <= 231
+def test_minimum_keeps_a_prefill_chunk_within_its_refs(config):
+    """Kimi's prefill: 160 refs a forward of four 2,560-token chunks. A chunk of the smallest segments overlaps 57,
+    so it is never refused; the smallest video the encoder service takes, 200 px on its shorter edge, makes 64
+    tokens a segment, under 40 a chunk, so four of its chunks fit a forward."""
+    assert chunks_in_a_window(video_prep.MIN_CHUNK_TOKENS) == 57 <= 160
+    assert video_prep.plan_video(8, 8.0, 200, 200, config).chunk_tokens == 64
+    assert chunks_in_a_window(64) == 37 <= 160 // 4
 
 
 def test_plan_budget_keeps_the_frame_size(config):
@@ -126,7 +125,6 @@ def test_segments_resize_each_frame_as_an_image_at_the_frame_limit(config):
     assert [(s.first, s.last) for s in segments] == [(True, False), (False, True)]
     size = (plan.frame.grid_w * 14, plan.frame.grid_h * 14)
     for segment, grid in zip(segments, grids):
-        assert isinstance(segment, VideoSegment)
         assert (segment.size, segment.source_size, segment.n_tokens) == (size, (300, 200), plan.chunk_tokens)
         assert grid.shape == (4, size[1], size[0], 3)
         for frame, i in zip(grid, segment.frame_indices):

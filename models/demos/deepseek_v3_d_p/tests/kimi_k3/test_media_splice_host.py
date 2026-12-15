@@ -40,12 +40,13 @@ MANIFESTS = Path(__file__).resolve().parents[2] / "tt" / "runners" / "manifests"
 # kimi_k3_1_media.json is kimi_k3_1_packed.json (SP axis 0, four 2560-token chunks per forward, traced) with media
 # on: the traced packed forward splices from buffers staged before each replay. The reader comes from the
 # deployment's env (PREFILL_MEDIA_STORE_*, or PREFILL_MEDIA_STUB_EMBEDDINGS=1 for a stand-in), not from the manifest.
-# kimi_k3_1_video.json is the same with the most refs the first rank's one H2D page holds: a video is one ref per
-# block in each chunk it overlaps, and MoonViT's smallest blocks (MIN_CHUNK_TOKENS) put 57 in a chunk.
+# Its 160 refs are four chunks of 40: a video is one ref per segment in each chunk it overlaps, and the smallest video
+# the encoder service takes (200 px on its shorter edge, 64 tokens a segment) puts under 40 in a chunk.
 MEDIA_MANIFEST_BASE = "kimi_k3_1_packed"
-MEDIA_MANIFESTS = {"kimi_k3_1_media": 40, "kimi_k3_1_video": 231}
+MEDIA_MANIFESTS = {"kimi_k3_1_media": 160}
 MEDIA_MANIFEST_NAMES = pytest.mark.parametrize("name", MEDIA_MANIFESTS)
 CHUNK_LOCAL = 32
+SERVED_MIN_SEGMENT_TOKENS = 64
 
 
 def _rows(ref):
@@ -92,22 +93,23 @@ def _page_refs(env: dict) -> int:
     return media_refs_capacity(budget // chunk, _page_bytes(env))
 
 
-def test_video_manifest_serves_the_longest_video_of_the_smallest_blocks(expect_error):
-    """kimi_k3_1_video.json's refs are the most its H2D page holds, and they serve every video MoonViT prepares: a
-    forward of four requests' fullest chunks, each the longest video of the smallest blocks, packs into the page,
-    decodes to the same refs and plans every pad row. Blocks one token smaller do not fit, which is what MoonViT's
-    minimum guards. The image manifest's refs do not hold one chunk of the smallest blocks (57 refs)."""
+def test_media_manifest_serves_the_longest_video_of_the_smallest_served_segments(expect_error):
+    """kimi_k3_1_media.json's refs serve every video the encoder service takes: a forward of four requests' fullest
+    chunks, each the longest video of the smallest segments the service admits (200 px on the shorter edge, 64
+    tokens), fits the refs and the H2D page, decodes to the same refs and plans every pad row. MoonViT's own
+    minimum is smaller: one chunk of those segments (57 refs) fits, and four do not, so the engine holds chunks back
+    from such a forward."""
     from models.demos.common.prefill.prefill_chunk import decode_media_refs, pack_forward_metadata, validate_media_refs
     from models.experimental.kimi_k3_moonvit_v2.tt.model_config import MAX_FRAMES_PER_VIDEO, MIN_CHUNK_TOKENS
 
-    env = _manifest_env("kimi_k3_1_video")
+    env = _manifest_env("kimi_k3_1_media")
     chunk, budget, sp = (int(env[k]) for k in ("PREFILL_CHUNK_SIZE", "PREFILL_FORWARD_TOKENS_BUDGET", "PREFILL_SP"))
     forward_chunks, max_refs = budget // chunk, int(env["PREFILL_MEDIA_MAX_REFS"])
-    assert max_refs == _page_refs(env) == MEDIA_MANIFESTS["kimi_k3_1_video"]
+    assert max_refs == MEDIA_MANIFESTS["kimi_k3_1_media"] <= _page_refs(env) == 231
     blocks = MAX_FRAMES_PER_VIDEO // 4
 
-    chunks, refs = forward_of_fullest_chunks(MIN_CHUNK_TOKENS, blocks, chunk, forward_chunks)
-    assert len(refs) == 4 * 57 <= max_refs
+    chunks, refs = forward_of_fullest_chunks(SERVED_MIN_SEGMENT_TOKENS, blocks, chunk, forward_chunks)
+    assert len(refs) == 4 * 37 <= max_refs
     validate_media_refs(refs, chunks)
     raw = pack_forward_metadata(chunks, forward_chunks, refs, max_refs)
     assert len(raw) <= _page_bytes(env)
@@ -124,15 +126,12 @@ def test_video_manifest_serves_the_longest_video_of_the_smallest_blocks(expect_e
     )
     assert int(plan.is_img.sum()) == pads_in_forward > 0
 
-    chunks, refs = forward_of_fullest_chunks(MIN_CHUNK_TOKENS - 1, blocks, chunk, forward_chunks)
-    assert len(refs) == 4 * 58
-    with expect_error(ValueError, f"{len(refs)} media refs, the metadata holds {max_refs}"):
-        pack_forward_metadata(chunks, forward_chunks, refs, max_refs)
-
-    image_refs = int(_manifest_env("kimi_k3_1_media")["PREFILL_MEDIA_MAX_REFS"])
     chunks, refs = forward_of_fullest_chunks(MIN_CHUNK_TOKENS, blocks, chunk, 1)
-    with expect_error(ValueError, f"57 media refs, the metadata holds {image_refs}"):
-        pack_forward_metadata(chunks, forward_chunks, refs, image_refs)
+    assert len(refs) == 57 <= max_refs
+    pack_forward_metadata(chunks, forward_chunks, refs, max_refs)
+    chunks, refs = forward_of_fullest_chunks(MIN_CHUNK_TOKENS, blocks, chunk, forward_chunks)
+    with expect_error(ValueError, f"{4 * 57} media refs, the metadata holds {max_refs}"):
+        pack_forward_metadata(chunks, forward_chunks, refs, max_refs)
 
 
 @MEDIA_MANIFEST_NAMES
@@ -179,8 +178,8 @@ def _forward_of_image_requests(image_tokens, chunk: int, forward_chunks: int, te
 
 
 def test_media_manifest_holds_every_image_a_forward_can_carry(expect_error):
-    """kimi_k3_1_media.json's refs hold a forward whose four chunks each carry every image of another request: 40,
-    four times tt_encoder's default of 10 images a request (--max-images). The engine refuses a request with more
+    """kimi_k3_1_media.json's refs hold a forward whose four chunks each carry every image of another request: 40
+    of its 160, four times tt_encoder's default of 10 images a request (--max-images). The engine refuses a request with more
     images in one chunk than the refs, and holds chunks back from a forward that would pass them.
 
     The sign-off sets need more than the 4 this manifest had: 21 of MMMU-Pro's 1,730 samples (standard, 10 options)
@@ -192,7 +191,7 @@ def test_media_manifest_holds_every_image_a_forward_can_carry(expect_error):
     chunk, budget, sp = (int(env[k]) for k in ("PREFILL_CHUNK_SIZE", "PREFILL_FORWARD_TOKENS_BUDGET", "PREFILL_SP"))
     forward_chunks, max_refs = budget // chunk, int(env["PREFILL_MEDIA_MAX_REFS"])
     encoder_max_images = 10
-    assert max_refs == forward_chunks * encoder_max_images
+    assert max_refs >= forward_chunks * encoder_max_images
     geography_252 = (312, 288, 288, 288, 288, 288, 288)
 
     for image_tokens in ((240,) * encoder_max_images, geography_252):
@@ -212,7 +211,7 @@ def test_media_manifest_holds_every_image_a_forward_can_carry(expect_error):
     chunks, refs = _forward_of_image_requests(geography_252, chunk, 1)
     with expect_error(ValueError, "7 media refs, the metadata holds 4"):
         pack_forward_metadata(chunks, forward_chunks, refs, 4)
-    chunks, refs = _forward_of_image_requests((50,) * (max_refs + 1), chunk, 1)
+    chunks, refs = _forward_of_image_requests((4,) * (max_refs + 1), chunk, 1)
     with expect_error(ValueError, f"{max_refs + 1} media refs, the metadata holds {max_refs}"):
         pack_forward_metadata(chunks, forward_chunks, refs, max_refs)
 

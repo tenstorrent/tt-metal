@@ -14,7 +14,6 @@ import os
 import time
 from fractions import Fraction
 from pathlib import Path
-from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -23,6 +22,7 @@ from loguru import logger
 
 import ttnn
 from models.common.utility_functions import comp_pcc
+from models.common.video_info import VideoInfo
 from models.experimental.kimi_k3_moonvit_v2.reference.checkpoint import (
     CHECKPOINT_ENV,
     checkpoint_path,
@@ -608,18 +608,18 @@ def write_synthetic_tokenizer(directory: Path) -> dict:
     return {**MEDIA_CONFIG, "media_placeholder_token_id": pad}
 
 
-def video_stream(num_frames: int, fps: float, width: int, height: int) -> SimpleNamespace:
-    """The header fields `KimiK3Media.plan_video` reads from a PyAV video stream."""
-    return SimpleNamespace(frames=num_frames, average_rate=Fraction(fps), width=width, height=height)
+def video_info(num_frames: int, fps: float, width: int, height: int) -> VideoInfo:
+    """What the service measures of a video and gives `KimiK3Media.plan_video`."""
+    return VideoInfo(num_frames, Fraction(fps), width, height)
 
 
 def video_segments(media, frames: np.ndarray, fps: float) -> list:
-    """A video's segments with their items, as the service makes them: `plan_video` on the stream's header, then
+    """A video's segments with their items, as the service makes them: `plan_video` on the video's `VideoInfo`, then
     `prepare_video_segment` on each segment's decoded frames, here RGB `av.VideoFrame`s of `frames`
     [N, height, width, 3]."""
     import av
 
-    segments = media.plan_video(video_stream(len(frames), fps, frames.shape[2], frames.shape[1]))
+    segments = media.plan_video(video_info(len(frames), fps, frames.shape[2], frames.shape[1]))
     return [
         (
             segment,

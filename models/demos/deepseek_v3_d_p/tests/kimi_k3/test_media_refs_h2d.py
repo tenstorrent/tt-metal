@@ -1,10 +1,10 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Device: kimi_k3_1_video.json's H2D metadata crosses the first rank's socket. With 231 refs the metadata is
-10,224 B, which fills the 10,240 B page of a 2,560-id row; the image manifest's is 236 B. One forward of token ids
-and the metadata of the most refs a video forward carries goes through an H2DStreamService built as the runner
-builds it, and every SP chip must read back the same refs and its own ids.
+"""Device: kimi_k3_1_media.json's H2D metadata crosses the first rank's socket. With 160 refs the metadata is
+7,100 B of the 10,240 B page of a 2,560-id row. One forward of token ids and the metadata of the most refs a forward
+of the smallest served video carries goes through an H2DStreamService built as the runner builds it, and every SP
+chip must read back the same refs and its own ids.
 
 Runs on a 2x4 mesh with SP on the axis of four chips: the same per-chip row, page and metadata as the manifest's
 4x4 stage.
@@ -30,25 +30,28 @@ from models.demos.common.prefill.prefill_chunk import (
 )
 from models.demos.common.prefill.runners.runner_utils import axis_mapper_config, build_h2d_service, make_h2d_spec
 from models.demos.deepseek_v3_d_p.tests.kimi_k3.media_helpers import forward_of_fullest_chunks
-from models.experimental.kimi_k3_moonvit_v2.tt.model_config import MAX_FRAMES_PER_VIDEO, MIN_CHUNK_TOKENS
+from models.experimental.kimi_k3_moonvit_v2.tt.model_config import MAX_FRAMES_PER_VIDEO
 
-MANIFEST = Path(__file__).resolve().parents[2] / "tt" / "runners" / "manifests" / "kimi_k3_1_video.json"
+MANIFEST = Path(__file__).resolve().parents[2] / "tt" / "runners" / "manifests" / "kimi_k3_1_media.json"
 SP_AXIS = 1
+SERVED_MIN_SEGMENT_TOKENS = 64
 
 
 @pytest.mark.parametrize("mesh_device", [(2, 4)], indirect=True)
-def test_video_manifest_refs_cross_the_h2d_socket(mesh_device):
+def test_media_manifest_refs_cross_the_h2d_socket(mesh_device):
     env = json.loads(MANIFEST.read_text())["env"]
     chunk, budget, sp = (int(env[k]) for k in ("PREFILL_CHUNK_SIZE", "PREFILL_FORWARD_TOKENS_BUDGET", "PREFILL_SP"))
     forward_chunks, max_refs = budget // chunk, int(env["PREFILL_MEDIA_MAX_REFS"])
     mesh = tuple(mesh_device.shape)
     assert mesh[SP_AXIS] == sp
 
-    chunks, refs = forward_of_fullest_chunks(MIN_CHUNK_TOKENS, MAX_FRAMES_PER_VIDEO // 4, chunk, forward_chunks)
+    chunks, refs = forward_of_fullest_chunks(
+        SERVED_MIN_SEGMENT_TOKENS, MAX_FRAMES_PER_VIDEO // 4, chunk, forward_chunks
+    )
     validate_media_refs(refs, chunks)
     raw = pack_forward_metadata(chunks, forward_chunks, refs, max_refs)
     size = metadata_size_bytes(forward_chunks, max_refs)
-    assert len(raw) == size == 10224
+    assert len(raw) == size == 7100
 
     spec = make_h2d_spec(mesh, budget, 0, SP_AXIS, forward_chunks)
     row = int(spec.shape[-1])

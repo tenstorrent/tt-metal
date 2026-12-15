@@ -14,7 +14,6 @@ import subprocess
 import sys
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -37,11 +36,10 @@ from models.experimental.kimi_k3_moonvit_v2.tests.common import (
     MEDIA_PAD,
     random_array,
     video_segments,
-    video_stream,
+    video_info,
     write_synthetic_tokenizer,
 )
 from models.experimental.kimi_k3_moonvit_v2.tests.test_image_prep import NON_RGB, NON_RGB_IDS, mode_image
-from models.common.video_segment import VideoSegment
 from models.experimental.kimi_k3_moonvit_v2.tt import video_prep
 from models.experimental.kimi_k3_moonvit_v2.tt.image_prep import pixels_to_patches
 from models.experimental.kimi_k3_moonvit_v2.tt.vision_model import check_output_rows
@@ -195,28 +193,27 @@ def test_prepare_rejects(media, expect_error, kind, array, message):
 
 
 @pytest.mark.parametrize(
-    "stream,message",
+    "info,message",
     [
-        (SimpleNamespace(frames=0, average_rate=30, width=224, height=168), "gives 0 frames"),
-        (SimpleNamespace(frames=8, average_rate=None, width=224, height=168), "average rate of None"),
-        (video_stream(8, 8.0, 168, 168), "36 tokens a chunk, under the minimum"),
+        (video_info(0, 30.0, 224, 168), "got 0 frames at 30.0 fps"),
+        (video_info(8, 0.0, 224, 168), "got 8 frames at 0.0 fps"),
+        (video_info(8, 8.0, 168, 168), "36 tokens a chunk, under the minimum"),
     ],
 )
-def test_plan_video_rejects(media, expect_error, stream, message):
-    """The plan comes from the header: a container that states no frame count or rate has none, and frames under the
-    minimum size are the model's to refuse."""
+def test_plan_video_rejects(media, expect_error, info, message):
+    """The plan comes from the frame count and rate the service measured: a video with neither has none, and frames
+    under the minimum size are the model's to refuse."""
     with expect_error(ValueError, message):
-        media.plan_video(stream)
+        media.plan_video(info)
 
 
 def test_plan_video_and_prepare_video_segment(media, expect_error):
-    """A video is planned from its stream's header into segments (video_prep.plan_segments), each naming the source
+    """A video is planned from its `VideoInfo` into segments (video_prep.plan_segments), each naming the source
     frames to decode; each segment's decoded frames become one item, resized at the per-frame limit
     (video_prep.segment_frames), with a stored value of its own."""
     frames = np.stack([random_array(200, 300, seed=s) for s in range(10)])
-    segments = media.plan_video(video_stream(10, 10.0, 300, 200))
+    segments = media.plan_video(video_info(10, 10.0, 300, 200))
     assert segments == video_prep.plan_segments(10, 10.0, 300, 200, media.config)
-    assert all(isinstance(segment, VideoSegment) for segment in segments)
     assert [segment.frame_indices for segment in segments] == [(0, 1, 3, 4), (5, 6, 8, 9)]
     prepared = video_segments(media, frames, 10.0)
     assert [segment for segment, _ in prepared] == segments
@@ -238,7 +235,7 @@ def test_prepare_video_segment_converts_with_the_frames_own_format(media):
 
     rgb = random_array(168, 224)
     frame = av.VideoFrame.from_ndarray(rgb, format="rgb24").reformat(format="yuv420p")
-    (segment,) = media.plan_video(video_stream(1, 8.0, 224, 168))
+    (segment,) = media.plan_video(video_info(1, 8.0, 224, 168))
     item = media.prepare_video_segment([frame], segment)
     want = video_prep.segment_frames([frame.to_ndarray(format="rgb24")], segment, media.config)
     assert np.array_equal(item.frames, want)
@@ -259,7 +256,7 @@ def test_video_expansion(media):
     """Each segment's expansion is its start time and its pads; the first opens the video with
     <|media_begin|>video WxH<|media_content|> and the last closes it with <|media_end|>. In order they make the
     video's whole prompt, and each segment has one run of pads, its item's embeddings."""
-    segments = media.plan_video(video_stream(10, 10.0, 300, 200))
+    segments = media.plan_video(video_info(10, 10.0, 300, 200))
     runs = [media.expansion(segment) for segment in segments]
     pad = media.embedding_token_ids["video"]
     for segment, segment_runs in zip(segments, runs):
@@ -346,12 +343,14 @@ def test_prepare_does_not_import_ttnn(media_args):
     PyAV: they read what the service hands them. A fresh interpreter, since this one has ttnn imported already."""
     code = (
         "import sys, numpy as np\n"
+        "from fractions import Fraction\n"
         "from types import SimpleNamespace as NS\n"
+        "from models.common.video_info import VideoInfo\n"
         "from models.experimental.kimi_k3_moonvit_v2.service.media import KimiK3Media\n"
         f"media = KimiK3Media(*{media_args!r})\n"
         "item = media.prepare('image', np.zeros((30, 40, 3), np.uint8))\n"
         "media.stored_nbytes(item)\n"
-        "segments = media.plan_video(NS(frames=5, average_rate=8, width=224, height=168))\n"
+        "segments = media.plan_video(VideoInfo(5, Fraction(8), 224, 168))\n"
         "frame = NS(to_ndarray=lambda format: np.zeros((168, 224, 3), np.uint8))\n"
         "for segment in segments:\n"
         "    media.expansion(segment)\n"
@@ -570,8 +569,10 @@ def test_stub_does_not_import_ttnn(media_args):
         f"media = KimiK3Media(*{media_args!r})\n"
         "media.load(None, '', 'image', {'stub_embeddings': True})\n"
         "item = media.prepare('image', np.zeros((30, 40, 3), np.uint8))\n"
+        "from fractions import Fraction\n"
         "from types import SimpleNamespace as NS\n"
-        "(segment,) = media.plan_video(NS(frames=3, average_rate=8, width=224, height=168))\n"
+        "from models.common.video_info import VideoInfo\n"
+        "(segment,) = media.plan_video(VideoInfo(3, Fraction(8), 224, 168))\n"
         "frame = NS(to_ndarray=lambda format: np.zeros((168, 224, 3), np.uint8))\n"
         "video = media.prepare_video_segment([frame] * 3, segment)\n"
         "media.encode([item, video], [memoryview(bytearray(media.stored_nbytes(i))) for i in (item, video)])\n"
