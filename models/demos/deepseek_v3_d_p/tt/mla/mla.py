@@ -794,8 +794,7 @@ class ttMLA:
         # a bare ttMLA keeps its own. Contents are layer-invariant -- see _llama4_scale.
         self._llama4_cache: dict = llama4_scale_cache if llama4_scale_cache is not None else {}
         # SSMax (Mistral Large 4): Q rows times the per-head scale * ln(pos + 1) + bias (_ssmax_scale). Its
-        # position terms use the same per-chunk buffer and cache as the llama4 scale (_llama4_scale); a model
-        # has one or the other (check_supported).
+        # position terms use the same per-chunk buffer and cache as the llama4 scale (_llama4_scale).
         self._ssmax = has_ssmax(config)
         assert not (self._ssmax and is_balanced), "SSMax positions are not derived for the balanced row order"
 
