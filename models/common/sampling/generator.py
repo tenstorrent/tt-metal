@@ -735,6 +735,7 @@ class SamplingGenerator:
             raise RuntimeError("Trace has not been captured yet.")
 
         ttnn.execute_trace(self.mesh_device, slot["id"], cq_id=self.cq_id, blocking=False)
+        self._qg_replayed=True
         if key.full_vocab_short is not None and ttnn.CONFIG.enable_comparison_mode:
             self.tt_sampling.ttnn_sampler.state.check_errors()
         return slot["output"]
