@@ -34,14 +34,14 @@ from ...models.transformers.flux3_klein.transformer_flux3_klein import (
     Flux3KleinTransformer,
     timestep_inputs,
 )
-from ...models.vae.vae_flux3_klein import WARM_REFERENCES, Flux3KleinVae
+from ...models.vae.vae_flux3_klein import WARMUP_REFERENCE_SIZES, Flux3KleinVae
 from ...parallel.config import DiTGParallelConfigNoCFG, EncoderParallelConfig, ParallelFactor
 from ...parallel.manager import CCLManager, CCLOp
 from ...utils import cache, tensor
 from ...utils.dbcache import DBCacheConfig
 from ...utils.dbcache_runner import DBCache
 from ...utils.tracing import Tracer
-from .dbcache_flux3_klein import Flux3KleinCachedSample, content_mask
+from .dbcache_flux3_klein import Flux3KleinCachedBranch, dbcache_diff_mask
 from .packing import (
     DOWNSAMPLING_RATIO,
     MAX_TEXT_LENGTH,
@@ -71,9 +71,9 @@ from .weights_flux3_klein import resolve_weights_dir
 SIZES = tuple(side for side, _ in FLUX3_KLEIN_SERVING_SIZES)
 DEFAULT_SIZE = FLUX3_KLEIN_DEFAULT_SIZE[0]
 MAX_REFERENCES = FLUX3_KLEIN_MAX_REFERENCES
-MATCH_MAX_PIXELS = FLUX3_KLEIN_REFERENCE_MAX_PIXELS
-MIN_SIDE, MAX_SIDE = FLUX3_KLEIN_REFERENCE_MIN_SIDE, FLUX3_KLEIN_REFERENCE_MAX_SIDE
-REFERENCE_TOKEN_BUCKETS = (4096, MATCH_MAX_PIXELS // DOWNSAMPLING_RATIO**2)
+SINGLE_REFERENCE_MAX_PIXELS = FLUX3_KLEIN_REFERENCE_MAX_PIXELS
+REFERENCE_MIN_SIDE, REFERENCE_MAX_SIDE = FLUX3_KLEIN_REFERENCE_MIN_SIDE, FLUX3_KLEIN_REFERENCE_MAX_SIDE
+REFERENCE_TOKEN_BUCKETS = (4096, SINGLE_REFERENCE_MAX_PIXELS // DOWNSAMPLING_RATIO**2)
 MULTI_REFERENCE_MAX_PIXELS = FLUX3_KLEIN_MULTI_REFERENCE_MAX_PIXELS
 # Several references: 1, 2, 4 or all 10 references of 1 MP each fill a bucket.
 MULTI_REFERENCE_TOKEN_BUCKETS = tuple(
@@ -81,7 +81,7 @@ MULTI_REFERENCE_TOKEN_BUCKETS = tuple(
 )
 WARMUP_PROMPT = "warmup"
 # Plans (RoPE tables, modulation / row-gather indices) kept on device: each is large and host-built at 4096.
-PLAN_CACHE_SIZE = 8
+TRANSFORMER_STATE_CACHE_SIZE = 8
 # Traced requests (`trace`): image traces kept per pipeline (each holds its text layout's plan), and the trace region a
 # group mesh opens with for them
 TRACE_CACHE_SIZE = 8
@@ -152,11 +152,13 @@ def caption_seed(caption: str) -> int:
 def reference_canvas(width: int, height: int) -> tuple[tuple[int, int], tuple[int, int]]:
     """(fitted size, canvas) of a single reference as BFL's pipeline.reference_canvas: scaled down to fit 4 MP and a
     4096 side, the canvas the fitted size rounded up to 16 (sides 64-4096) and at most 4 MP."""
-    scale = min(1.0, math.sqrt(MATCH_MAX_PIXELS / (width * height)), MAX_SIDE / max(width, height))
+    scale = min(1.0, math.sqrt(SINGLE_REFERENCE_MAX_PIXELS / (width * height)), REFERENCE_MAX_SIDE / max(width, height))
     while True:
         fit = (max(1, round(width * scale)), max(1, round(height * scale)))
-        canvas = tuple(min(MAX_SIDE, max(MIN_SIDE, ttnn.core.roundup(v, DOWNSAMPLING_RATIO))) for v in fit)
-        if canvas[0] * canvas[1] <= MATCH_MAX_PIXELS:
+        canvas = tuple(
+            min(REFERENCE_MAX_SIDE, max(REFERENCE_MIN_SIDE, ttnn.core.roundup(v, DOWNSAMPLING_RATIO))) for v in fit
+        )
+        if canvas[0] * canvas[1] <= SINGLE_REFERENCE_MAX_PIXELS:
             return fit, canvas
         scale *= 0.995
 
@@ -286,7 +288,7 @@ class Flux3KleinPipeline:
         self._transformers: dict[str, Flux3KleinTransformer] = {}
         for model, snapshot in snapshots.items():
             transformer = Flux3KleinTransformer(
-                flow_map=model == "distilled",
+                embeds_next_timestep=model == "distilled",
                 device=mesh_device,
                 ccl_manager=self._ccl,
                 parallel_config=parallel,
@@ -295,7 +297,8 @@ class Flux3KleinPipeline:
             cache.load_model(
                 transformer,
                 model_name=f"flux3_klein_{model}_{cache.checkpoint_id(Path(snapshot) / 'model.safetensors')}",
-                subfolder=f"transformer_D{EARLY_DEPTH}_S{SINGLE_DEPTH}{'_flowmap' if transformer.flow_map else ''}",
+                subfolder=f"transformer_D{EARLY_DEPTH}_S{SINGLE_DEPTH}"
+                + ("_flowmap" if transformer.embeds_next_timestep else ""),
                 parallel_config=parallel,
                 mesh_shape=mesh_shape,
                 mesh_device=mesh_device,
@@ -314,11 +317,11 @@ class Flux3KleinPipeline:
             w_axis=tp_axis,
             h_axis=sp_axis,
         )
-        self._null_text = None
+        self._empty_prompt_text = None
         if "base" in snapshots:
             null_rows = ttnn.core.roundup(self._prompt_encoder.tokenize("")[2], mesh_shape[sp_axis] * TILE)
-            self._null_text = self._prompt_encoder.encode("", null_rows)
-        self._plan_cache: OrderedDict[tuple, Flux3KleinTransformerState] = OrderedDict()
+            self._empty_prompt_text = self._prompt_encoder.encode("", null_rows)
+        self._transformer_states: OrderedDict[tuple, Flux3KleinTransformerState] = OrderedDict()
         self._ccl_managers = (encoder_ccl, self._ccl, vae_ccl)
         self._ccl_buffer_users: dict[tuple, set] = {}
         self._last_request_shape = None
@@ -340,7 +343,7 @@ class Flux3KleinPipeline:
         if trace:
             self._text_batch = 1
         # builds each request's noise and latent host tensor while this thread dispatches the text encoder
-        self._prestep_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="flux3_klein_prestep")
+        self._latents_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="flux3_klein_prestep")
 
     @classmethod
     def create(
@@ -359,11 +362,11 @@ class Flux3KleinPipeline:
     def warmup(self, sizes: tuple[int, ...] = SIZES) -> None:
         """Compile every program of the served shapes: each size without a reference and with one per reference token
         bucket (a square reference that fills the bucket), at each text bucket of that layout (a long prompt reaches the
-        larger ones), two steps each (every step runs the same programs), and the VAE encoder on WARM_REFERENCES, whose
-        programs serve every reference shape. A reference of any other shape runs its bucket's DiT programs.
-        The multi-reference buckets the single reference lacks run with 1 MP square references."""
+        larger ones), two steps each (every step runs the same programs), and the VAE encoder on WARMUP_REFERENCE_SIZES,
+        whose programs serve every reference shape. A reference of any other shape runs its bucket's DiT programs. The
+        multi-reference buckets the single reference lacks run with 1 MP square references."""
         multi = [b for b in MULTI_REFERENCE_TOKEN_BUCKETS if b not in REFERENCE_TOKEN_BUCKETS]
-        for size in WARM_REFERENCES:
+        for size in WARMUP_REFERENCE_SIZES:
             self._vae.encode(Image.new("RGB", size))
         for model in self._transformers:
             for size in sizes:
@@ -509,7 +512,7 @@ class Flux3KleinPipeline:
         # The noise and the latent's host tensor are built on a helper thread while this thread dispatches the text
         # encoder; the device copy stays on this thread
         sp = self._transformers[request.model].sp_factor
-        latent_job = self._prestep_executor.submit(self._prepare_latent_host, seed, *latent_shape(size, size), sp)
+        latent_job = self._latents_executor.submit(self._prepare_latent_host, seed, *latent_shape(size, size), sp)
 
         t0 = time.time()
         text_rows = text_rows or self._text_rows(prompt, size, ref_bucket)
@@ -525,7 +528,7 @@ class Flux3KleinPipeline:
             return self._run_traced(prepared)
         # the eager path may allocate long-lived buffers (plans, CCL pairs) a replay would overwrite
         self._release_traces()
-        return self._decode(prepared, *self._denoised(prepared))
+        return self._decode(prepared, *self._encode_and_denoise(prepared))
 
     def _traceable(self, prepared: _Prepared) -> bool:
         request = prepared.request
@@ -565,8 +568,10 @@ class Flux3KleinPipeline:
             self._free_unused_ccl_buffers((model, size, 0, prepared.text_rows), free_others=False)
         lengths = {"image": h * w, "image_cond": 0, "text": length}
         sample_ids = {"image": image_ids(h, w), "text": text_ids(length)}
-        key = _plan_key(model, 0, sp, lengths, valid, sample_ids)
-        plan = self._plan(key, transformer, Flux3KleinSequenceLayout(sp, lengths, valid, 0), sample_ids, sample=0)
+        key = _transformer_state_key(model, 0, sp, lengths, valid, sample_ids)
+        plan = self._transformer_state(
+            key, transformer, Flux3KleinSequenceLayout(sp, lengths, valid, 0), sample_ids, sample=0
+        )
         mask = self._image_mask(h * w, sp)
         scalars = self._trace_scalars.get((model, steps))
         if scalars is None:
@@ -584,7 +589,7 @@ class Flux3KleinPipeline:
 
         trace_key = (key, size, steps)
         entry = self._traces.get(trace_key)
-        if entry is not None and self._plan_cache.get(key) is not entry[1]:
+        if entry is not None and self._transformer_states.get(key) is not entry[1]:
             entry[0].release_trace()
             del self._traces[trace_key]
             entry = None
@@ -599,7 +604,7 @@ class Flux3KleinPipeline:
                 tokens = ttnn.concat(taps, dim=-1)
                 for t in taps:
                     ttnn.deallocate(t)
-                part = self._upload_rows(tokens, sp)
+                part = self._shard_tokens(tokens, sp)
                 ttnn.deallocate(tokens)
                 embedded = transformer.embed_text(part)
                 ttnn.deallocate(part)
@@ -650,7 +655,7 @@ class Flux3KleinPipeline:
         timings["to_host"] = 0.0
         return prepared, rows[0], 0
 
-    def _denoised(self, prepared: _Prepared) -> tuple[ttnn.Tensor, int]:
+    def _encode_and_denoise(self, prepared: _Prepared) -> tuple[ttnn.Tensor, int]:
         """A prepared request's denoised latent state and its cached steps."""
         request, canvases, ref_bucket, timings = (
             prepared.request,
@@ -675,7 +680,7 @@ class Flux3KleinPipeline:
                 free_other_sizes=switched,
             )
         if switched:
-            self._free_other_plans(math.prod(latent_shape(size, size)))
+            self._free_other_transformer_states(math.prod(latent_shape(size, size)))
         text = prepared.text or self._prompt_encoder.encode(prepared.prompt, prepared.text_rows, tokens=prepared.tokens)
         timings["encode"] += time.time() - t0
 
@@ -683,7 +688,7 @@ class Flux3KleinPipeline:
             t0 = time.time()
             image_cond = None
             if size == max(SIZES):
-                self._free_other_plans(math.prod(latent_shape(size, size)), ref_bucket)
+                self._free_other_transformer_states(math.prod(latent_shape(size, size)), ref_bucket)
             if canvases:
                 tokens, ids = [], []
                 for index, canvas in enumerate(canvases):
@@ -743,10 +748,11 @@ class Flux3KleinPipeline:
 
     def _free_unused_ccl_buffers(self, layout: tuple, free_others: bool, free_other_sizes: bool = False) -> None:
         """Credits the CCL ping-pong pairs (keyed by shape, never evicted) the previous request used to its layout and,
-        with `free_others`, frees the allocated pairs only other layouts of its size have used, as _free_other_plans
-        does for plans: a DP4 group warmed on every 4096 layout otherwise runs out of DRAM on them. Pairs of a shape the
-        layouts share stay once each has used them; pairs another size used stay too (freed, they would be re-created
-        mid-render on its next request), unless `free_other_sizes` frees every pair no layout of this size used."""
+        with `free_others`, frees the allocated pairs only other layouts of its size have used, as
+        _free_other_transformer_states does for plans: a DP4 group warmed on every 4096 layout otherwise runs out of
+        DRAM on them. Pairs of a shape the layouts share stay once each has used them; pairs another size used stay too
+        (freed, they would be re-created mid-render on its next request), unless `free_other_sizes` frees every pair no
+        layout of this size used."""
         for index, ccl in enumerate(self._ccl_managers):
             for key in ccl.take_used_ping_pong_keys():
                 self._ccl_buffer_users.setdefault((index, key), set()).add(self._last_request_shape)
@@ -781,16 +787,16 @@ class Flux3KleinPipeline:
         )
         return noise, x_host
 
-    def _free_other_plans(self, image_rows: int, cond_rows: int | None = None) -> None:
+    def _free_other_transformer_states(self, image_rows: int, cond_rows: int | None = None) -> None:
         """Frees the cached plans of every other layout (every other size without `cond_rows`): at the largest size, the
         reference encoder and the denoise need their DRAM (a TP2 group holds twice the DiT weights)."""
         self._release_traces()
-        for key in list(self._plan_cache):
+        for key in list(self._transformer_states):
             lengths = dict(key.lengths)
             if lengths["image"] != image_rows or cond_rows is not None and lengths["image_cond"] != cond_rows:
-                self._plan_cache.pop(key).deallocate()
+                self._transformer_states.pop(key).deallocate()
 
-    def _upload_rows(self, rows: torch.Tensor | ttnn.Tensor, sp_factor: int) -> ttnn.Tensor:
+    def _shard_tokens(self, rows: torch.Tensor | ttnn.Tensor, sp_factor: int) -> ttnn.Tensor:
         if isinstance(rows, ttnn.Tensor):
             if rows.shape[-2] % (sp_factor * TILE):
                 raise ValueError(f"{rows.shape[-2]} device rows are not a multiple of {sp_factor} tiles")
@@ -808,7 +814,7 @@ class Flux3KleinPipeline:
     ) -> tuple[ttnn.Tensor, ttnn.Tensor | None, ttnn.Tensor]:
         """A scheduler step's device scalars: the timestep embedding input, the flow map's next one, and dt."""
         t_embed, t_next_embed = timestep_inputs(
-            step.embedding_t, step.embedding_t_next if transformer.flow_map else None
+            step.embedding_t, step.embedding_t_next if transformer.embeds_next_timestep else None
         )
         return (
             self._scalar(t_embed),
@@ -816,17 +822,17 @@ class Flux3KleinPipeline:
             self._scalar(torch.full((1, 1), step.dt)),
         )
 
-    def _plan(self, key: tuple, transformer: Flux3KleinTransformer, layout, sample_ids: dict, sample: int):
+    def _transformer_state(self, key: tuple, transformer: Flux3KleinTransformer, layout, sample_ids: dict, sample: int):
         """The cached plan under `key`, else a new one (the image traces are released first: a replay would overwrite
-        it); the plan cache keeps the PLAN_CACHE_SIZE most recent."""
-        plan = self._plan_cache.get(key)
+        it); the plan cache keeps the TRANSFORMER_STATE_CACHE_SIZE most recent."""
+        plan = self._transformer_states.get(key)
         if plan is None:
             self._release_traces()
-            plan = self._plan_cache[key] = transformer.prepare_state(layout, sample_ids, sample=sample)
-            if len(self._plan_cache) > PLAN_CACHE_SIZE:
-                self._plan_cache.popitem(last=False)[1].deallocate()
+            plan = self._transformer_states[key] = transformer.prepare_state(layout, sample_ids, sample=sample)
+            if len(self._transformer_states) > TRANSFORMER_STATE_CACHE_SIZE:
+                self._transformer_states.popitem(last=False)[1].deallocate()
         else:
-            self._plan_cache.move_to_end(key)
+            self._transformer_states.move_to_end(key)
             transformer.write_logical_n(plan, sample=sample)
         return plan
 
@@ -883,7 +889,7 @@ class Flux3KleinPipeline:
         cond_valid = 0 if image_cond is None else image_cond[0].shape[0]
         cond_embedded = None
         if image_cond is not None:
-            tokens = self._upload_rows(pad_rows(image_cond[0], cond_rows), sp)
+            tokens = self._shard_tokens(pad_rows(image_cond[0], cond_rows), sp)
             cond_embedded = transformer.embed_image_cond(tokens)
             ttnn.deallocate(tokens)
 
@@ -893,28 +899,28 @@ class Flux3KleinPipeline:
             sample_ids = {"image": ids, "text": text_ids}
             if image_cond is not None:
                 sample_ids["image_cond"] = image_cond[1]
-            tokens = self._upload_rows(text_tokens, sp)
+            tokens = self._shard_tokens(text_tokens, sp)
             embedded = transformer.embed_text(tokens)
             ttnn.deallocate(tokens)
-            key = _plan_key(model, branch, sp, lengths, attended_text_length, sample_ids)
-            return self._plan(key, transformer, layout, sample_ids, sample=branch), embedded
+            key = _transformer_state_key(model, branch, sp, lengths, attended_text_length, sample_ids)
+            return self._transformer_state(key, transformer, layout, sample_ids, sample=branch), embedded
 
         samples = [prepare_branch(0, *text)]
         if guidance is not None:
-            samples.append(prepare_branch(1, *self._null_text))
+            samples.append(prepare_branch(1, *self._empty_prompt_text))
         x = ttnn.to_device(x_host, self._device, memory_config=ttnn.DRAM_MEMORY_CONFIG)
         mask = self._image_mask(noise.shape[0], sp)
         guidance_tt = self._scalar(torch.tensor([[guidance]])) if guidance is not None else None
         dbcache, diff_masks = None, []
         if cache_config:
             models = [
-                Flux3KleinCachedSample(
+                Flux3KleinCachedBranch(
                     transformer, plan=plan, text_embedded=embedded, image_cond_embedded=cond_embedded
                 )
                 for plan, embedded in samples
             ]
             dbcache = DBCache(models, cache_config, devices=[self._device] * len(models), name="flux3_klein")
-            diff_masks = [content_mask(plan.layout, self._device, self._sp_axis) for plan, _ in samples]
+            diff_masks = [dbcache_diff_mask(plan.layout, self._device, self._sp_axis) for plan, _ in samples]
 
         scheduler = Flux3KleinScheduler(steps)
         for index in range(len(scheduler)):
@@ -944,9 +950,9 @@ class Flux3KleinPipeline:
         return x, cached_steps
 
     def close(self) -> None:
-        if getattr(self, "_prestep_executor", None) is not None:
-            self._prestep_executor.shutdown(wait=True)
-            self._prestep_executor = None
+        if getattr(self, "_latents_executor", None) is not None:
+            self._latents_executor.shutdown(wait=True)
+            self._latents_executor = None
         if self._upsampler is not None:
             self._upsampler.close()
             for t in self._upsampler_ranges:
@@ -956,8 +962,8 @@ class Flux3KleinPipeline:
         for module in (*self._transformers.values(), self._text_encoder):
             module.deallocate_weights()
         self._vae.deallocate_weights()
-        if self._null_text is not None:
-            ttnn.deallocate(self._null_text[0])
+        if self._empty_prompt_text is not None:
+            ttnn.deallocate(self._empty_prompt_text[0])
 
     def clear_constant_caches(self) -> None:
         self._release_traces()
@@ -965,15 +971,15 @@ class Flux3KleinPipeline:
             for t in (t for triple in scalars for t in triple if t is not None):
                 ttnn.deallocate(t)
         self._trace_scalars.clear()
-        for plan in self._plan_cache.values():
+        for plan in self._transformer_states.values():
             plan.deallocate()
         for mask in self._mask_cache.values():
             ttnn.deallocate(mask)
-        self._plan_cache.clear()
+        self._transformer_states.clear()
         self._mask_cache.clear()
 
 
-class _PlanKey(NamedTuple):
+class _TransformerStateKey(NamedTuple):
     """The plan cache key: one sample's layout and token ids."""
 
     model: str
@@ -984,8 +990,10 @@ class _PlanKey(NamedTuple):
     ids_digest: tuple
 
 
-def _plan_key(model: str, index: int, sp: int, lengths: dict[str, int], text_valid: int, ids: dict) -> _PlanKey:
-    return _PlanKey(model, index, sp, tuple(sorted(lengths.items())), text_valid, _ids_digest(ids))
+def _transformer_state_key(
+    model: str, index: int, sp: int, lengths: dict[str, int], text_valid: int, ids: dict
+) -> _TransformerStateKey:
+    return _TransformerStateKey(model, index, sp, tuple(sorted(lengths.items())), text_valid, _ids_digest(ids))
 
 
 def _ids_digest(ids: dict[str, torch.Tensor]) -> tuple:

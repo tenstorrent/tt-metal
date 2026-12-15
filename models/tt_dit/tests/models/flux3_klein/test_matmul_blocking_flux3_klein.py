@@ -80,9 +80,9 @@ def shape_tables(monkeypatch):  # empty, as an import leaves them; a transformer
     matmul._clear_config_caches()
 
 
-register = matmul_configs_flux3_klein.register_layout_shape_configs
+register = matmul_configs_flux3_klein.register_split_matmul_configs
 LAYOUT_TABLES = {
-    (8, 4): (matmul_configs_flux3_klein.SP8_AGMM_SHAPE_CONFIGS, {}),
+    (8, 4): (matmul_configs_flux3_klein.SP8_TP4_AGMM_SHAPE_CONFIGS, {}),
     (4, 2): (
         matmul_configs_flux3_klein.SP4_TP2_AGMM_SHAPE_CONFIGS,
         matmul_configs_flux3_klein.SP4_TP2_PROJ_OUT_MATMUL_CONFIGS,

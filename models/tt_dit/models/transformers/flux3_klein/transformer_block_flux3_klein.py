@@ -38,7 +38,7 @@ RING_SDPA_CHUNKS_BY_LOCAL_ROWS: dict[int, tuple[int, int]] = {
 # SP4 x TP2 (DP4 groups) has no key in the shared table, whose default there is a 256 k chunk: twice SP8 x TP4's softmax
 # merges, which costs image quality at 4096. A length neither table has takes SP8 x TP4's default k 512 (q 128, Klein's
 # cap), and the 4096 image / single-stage rows (each reference and text bucket) take (224, 512).
-SP4_TP2_RING_SDPA_CHUNKS = (128, 512)
+UNTABLED_SPLIT_RING_SDPA_CHUNKS = (128, 512)
 SP4_TP2_RING_SDPA_CHUNKS_BY_LOCAL_ROWS: dict[int, tuple[int, int]] = {
     rows: (224, 512) for rows in (16384, 16640, 16896, 17408, 17920, 18432, 20736, 20992, 21504)
 }
@@ -62,7 +62,7 @@ SP4_TP2_K256_RING_SDPA_CHUNKS_BY_LOCAL_ROWS: dict[int, tuple[int, int]] = {256: 
 # A TP pair without wrap-around (DP8's (2, 2) groups): proj_out runs as the fused matmul + reduce-scatter + gated
 # residual on a 2-device Ring with one direction per link, instead of a matmul, a standalone reduce-scatter and an
 # addcmul
-PAIR_PROJ_OUT_MMRS_CONFIGS: dict[tuple[int, int], FusedMMRSConfig] = {
+PROJ_OUT_MMRS_CONFIG_BY_SPLIT: dict[tuple[int, int], FusedMMRSConfig] = {
     (2, 2): FusedMMRSConfig(
         compute_with_storage_grid_size=ttnn.CoreCoord(12, 8),
         M_block_size=5,
@@ -100,7 +100,7 @@ FUSED_QKV_MLP_IN_MIN_LOCAL_ROWS = 8192
 # (split into q, k, v) and MLP-in (fused SwiGLU) as plain matmuls on the full grid with these (M, K, N, subblock h,
 # subblock w) blocks. The two all-gather matmuls it replaces do not overlap their gathers with compute. Same HiFi2 /
 # fp32 accumulation; the K order differs from the all-gather matmuls (not bit-identical). K blocks keep the CBs in L1.
-GATHER_ONCE_MATMUL_BLOCKS: dict[tuple[int, int], dict[int, tuple[tuple[int, ...], tuple[int, ...]]]] = {
+SHARED_GATHER_QKV_MLP_IN_BLOCKS: dict[tuple[int, int], dict[int, tuple[tuple[int, ...], tuple[int, ...]]]] = {
     (2, 2): {
         2560: ((8, 6, 12, 2, 2), (8, 6, 12, 2, 2)),
         2048: ((7, 6, 12, 1, 4), (7, 6, 12, 1, 4)),
@@ -115,11 +115,11 @@ GATHER_ONCE_MATMUL_BLOCKS: dict[tuple[int, int], dict[int, tuple[tuple[int, ...]
 class Flux3KleinAttention(Attention):
     """Ring SDPA on the streaming compute path with fp32 dest accumulation (bf16 score block), also on the CCL row's
     cores from RING_SDPA_CCL_ROW_START_X on, with RING_SDPA_CHUNKS_BY_LOCAL_ROWS's chunks where it has the rows. Its
-    split's own table comes first: SP4_TP2_RING_SDPA_CHUNKS_BY_LOCAL_ROWS on SP4 (on SP4 x TP2 then the QFAST and
-    K256 tables), SP2_TP2_RING_SDPA_CHUNKS_BY_LOCAL_ROWS on SP2 x TP2. A length no table has takes
-    SP4_TP2_RING_SDPA_CHUNKS on a split without a shared-table key, else Attention's own config. On SP8 x TP4 the ring
-    SDPA writes the heads side by side and reads V in the QKV layout (bit-identical), and so on SP4 x TP2 (DP4 groups)
-    and SP2 x TP2 (DP8 groups): no concatenate_heads or V head split per block."""
+    split's own table comes first: SP4_TP2_RING_SDPA_CHUNKS_BY_LOCAL_ROWS on SP4 (on SP4 x TP2 then the QFAST and K256
+    tables), SP2_TP2_RING_SDPA_CHUNKS_BY_LOCAL_ROWS on SP2 x TP2. A length no table has takes
+    UNTABLED_SPLIT_RING_SDPA_CHUNKS on a split without a shared-table key, else Attention's own config. On SP8 x TP4 the
+    ring SDPA writes the heads side by side and reads V in the QKV layout (bit-identical), and so on SP4 x TP2 (DP4
+    groups) and SP2 x TP2 (DP8 groups): no concatenate_heads or V head split per block."""
 
     @property
     def _heads_in_row(self) -> bool:
@@ -143,7 +143,7 @@ class Flux3KleinAttention(Attention):
             elif (sp, tp) == (2, 2):
                 chunks = SP2_TP2_RING_SDPA_CHUNKS_BY_LOCAL_ROWS.get(rows, chunks)
             if chunks is None and (True, sp, tp) not in self.ring_sdpa_chunk_size_map:
-                chunks = SP4_TP2_RING_SDPA_CHUNKS
+                chunks = UNTABLED_SPLIT_RING_SDPA_CHUNKS
             if chunks is None:
                 config = super().get_ring_sdpa_program_config(per_device_seq_len)
             else:
@@ -349,12 +349,12 @@ class Flux3KleinTransformerBlock(Module):
             )
         )
 
-    def _gather_once_blocks(self, rows: int) -> tuple[tuple[int, ...], tuple[int, ...]] | None:
+    def _shared_gather_blocks(self, rows: int) -> tuple[tuple[int, ...], tuple[int, ...]] | None:
         parallel = self._parallel_config
         split = (parallel.sequence_parallel.factor, parallel.tensor_parallel.factor)
-        return GATHER_ONCE_MATMUL_BLOCKS.get(split, {}).get(rows)
+        return SHARED_GATHER_QKV_MLP_IN_BLOCKS.get(split, {}).get(rows)
 
-    def _gather_once_qkv_mlp(
+    def _shared_gather_qkv_mlp_in(
         self, x_norm: ttnn.Tensor, blocks: tuple[tuple[int, ...], tuple[int, ...]]
     ) -> tuple[ttnn.Tensor, ...]:
         """q, k, v and MLP-in from one TP all-gather of x_norm and two plain matmuls on the full grid."""
@@ -422,8 +422,8 @@ class Flux3KleinTransformerBlock(Module):
         )
         if k_block is not None:
             return tuple(self._fused_qkv_mlp_in(x_norm, k_block))
-        blocks = self._gather_once_blocks(rows)
-        return None if blocks is None else self._gather_once_qkv_mlp(x_norm, blocks)
+        blocks = self._shared_gather_blocks(rows)
+        return None if blocks is None else self._shared_gather_qkv_mlp_in(x_norm, blocks)
 
     def forward(
         self,
@@ -456,7 +456,7 @@ class Flux3KleinTransformerBlock(Module):
             self._tp_barrier()
         if self.fuses_proj_out:
             return self.proj_out.forward_fused_addcmul(
-                [attn, mlp], x, gate, scalar=1.0, mmrs_config=self.pair_proj_out_mmrs_config
+                [attn, mlp], x, gate, scalar=1.0, mmrs_config=self.proj_out_mmrs_config
             )
         return ttnn.addcmul(x, self.proj_out([attn, mlp]), gate)
 
@@ -467,12 +467,11 @@ class Flux3KleinTransformerBlock(Module):
         the fused op hangs on that pair."""
         tp = self._parallel_config.tensor_parallel
         return (
-            self._ccl_manager.get_topology(tp.mesh_axis) == ttnn.Topology.Ring
-            or self.pair_proj_out_mmrs_config is not None
+            self._ccl_manager.get_topology(tp.mesh_axis) == ttnn.Topology.Ring or self.proj_out_mmrs_config is not None
         )
 
     @property
-    def pair_proj_out_mmrs_config(self) -> FusedMMRSConfig | None:
+    def proj_out_mmrs_config(self) -> FusedMMRSConfig | None:
         """The fused proj_out's config on a TP pair without wrap-around, None where proj_out stays unfused."""
         parallel = self._parallel_config
-        return PAIR_PROJ_OUT_MMRS_CONFIGS.get((parallel.sequence_parallel.factor, parallel.tensor_parallel.factor))
+        return PROJ_OUT_MMRS_CONFIG_BY_SPLIT.get((parallel.sequence_parallel.factor, parallel.tensor_parallel.factor))

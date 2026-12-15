@@ -18,7 +18,7 @@ from PIL import Image
 
 import ttnn
 
-from ....models.vae.vae_flux3_klein import PATCH, SCALE, SUBFOLDER, WARM_REFERENCES, Flux3KleinVae
+from ....models.vae.vae_flux3_klein import PATCH, SCALE, SUBFOLDER, WARMUP_REFERENCE_SIZES, Flux3KleinVae
 from ....parallel.manager import CCLManager
 from ....pipelines.flux3_klein.pipeline_flux3_klein import prepare_multi_reference, prepare_reference
 from ....pipelines.flux3_klein.weights_flux3_klein import resolve_weights_dir
@@ -75,10 +75,10 @@ def klein_vae(mesh_device: ttnn.MeshDevice):
 @pytest.mark.parametrize("mesh_device", [(4, 8)], indirect=True)
 def test_vae_reference_encode(*, mesh_device: ttnn.MeshDevice, klein_vae) -> None:
     vae, torch_vae = klein_vae
-    for size in WARM_REFERENCES:
+    for size in WARMUP_REFERENCE_SIZES:
         vae.encode(Image.new("RGB", size))
     failures = []
-    for size in WARM_REFERENCES:
+    for size in WARMUP_REFERENCE_SIZES:
         programs = mesh_device.num_program_cache_entries()
         vae.encode(Image.new("RGB", size))
         if new_programs := mesh_device.num_program_cache_entries() - programs:

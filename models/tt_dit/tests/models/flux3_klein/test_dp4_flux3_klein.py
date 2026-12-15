@@ -18,7 +18,7 @@ from ....models.transformers.flux3_klein.transformer_block_flux3_klein import (
 )
 from ....models.transformers.flux3_klein.matmul_configs_flux3_klein import (
     SP4_TP2_LOCAL_ROWS,
-    register_layout_shape_configs,
+    register_split_matmul_configs,
 )
 from ....models.transformers.flux3_klein.transformer_flux3_klein import Flux3KleinSequenceLayout
 from ....parallel.manager import CCLManager
@@ -112,7 +112,7 @@ def test_proj_out_fuses_its_reduce_scatter_on_a_ring_tp_axis_or_a_tabled_pair(
         _parallel_config=parallel,
         _mesh_device=SimpleNamespace(compute_with_storage_grid_size=lambda: ttnn.CoreCoord(12, 10)),
         _precomputed_qkv_mlp=lambda x_norm: None,
-        pair_proj_out_mmrs_config=Flux3KleinTransformerBlock.pair_proj_out_mmrs_config.fget(
+        proj_out_mmrs_config=Flux3KleinTransformerBlock.proj_out_mmrs_config.fget(
             SimpleNamespace(_parallel_config=parallel)
         ),
     )
@@ -129,7 +129,7 @@ def test_proj_out_fuses_its_reduce_scatter_on_a_ring_tp_axis_or_a_tabled_pair(
 def test_early_stacks_clone_only_after_a_fused_proj_out(monkeypatch, ccl, mesh_shape, tp_axis, fused) -> None:
     class Block(Module):
         fuses_proj_out = Flux3KleinTransformerBlock.fuses_proj_out
-        pair_proj_out_mmrs_config = Flux3KleinTransformerBlock.pair_proj_out_mmrs_config
+        proj_out_mmrs_config = Flux3KleinTransformerBlock.proj_out_mmrs_config
 
         def __init__(self, *, ccl_manager, parallel_config, **kwargs) -> None:
             super().__init__()
@@ -167,7 +167,7 @@ def test_dp4_mlp_rows_have_blockings(monkeypatch) -> None:
     monkeypatch.setattr(matmul, "agmm_shape_configs", {})
     monkeypatch.setattr(matmul, "matmul_shape_configs", {})
     try:
-        register_layout_shape_configs(4, 2)
+        register_split_matmul_configs(4, 2)
         for m in SP4_TP2_LOCAL_ROWS:
             assert (m, 3072, 9216) in matmul.grid_12_9_configs, m
             if m not in (2048, 2304):

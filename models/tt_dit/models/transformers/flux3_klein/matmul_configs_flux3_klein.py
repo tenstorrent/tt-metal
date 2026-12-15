@@ -4,7 +4,7 @@
 
 """FLUX 3 Klein's matmul blockings per parallel layout, registered into utils/matmul's tables: the fused proj_out
 configs and the SP8 x TP4 MLP blockings when this module is imported, the per-layout exact-shape rows through
-register_layout_shape_configs when a transformer is built for that layout."""
+register_split_matmul_configs when a transformer is built for that layout."""
 
 from __future__ import annotations
 
@@ -22,7 +22,7 @@ from ....utils.matmul import (
 
 # proj_out at 4096x4096 (rows per device: no text / 1024 / 2048 text bucket): N block 8 = the core's whole 8 N tiles,
 # a 1x4 subblock and a 3-block L1 window (the K order is unchanged: bit-identical to 2x2 with the default window)
-PROJ_OUT_4096_CONFIG = FusedMMRSConfig(
+BLOCK_PROJ_OUT_MMRS_CONFIG_4096PX = FusedMMRSConfig(
     compute_with_storage_grid_size=ttnn.CoreCoord(12, 8),
     M_block_size=6,
     K_block_size=8,
@@ -34,7 +34,7 @@ PROJ_OUT_4096_CONFIG = FusedMMRSConfig(
     mm_window_blocks=3,
 )
 register_fused_mmrs_configs(
-    {ttnn.CoreCoord(12, 10): {(m, 3072, 3072): PROJ_OUT_4096_CONFIG for m in (8192, 8320, 8960)}}
+    {ttnn.CoreCoord(12, 10): {(m, 3072, 3072): BLOCK_PROJ_OUT_MMRS_CONFIG_4096PX for m in (8192, 8320, 8960)}}
 )
 
 
@@ -94,7 +94,7 @@ SP8_TP4_QKV_MLP_IN_BLOCKINGS = {
 register_matmul_configs({"12x9": SP8_TP4_QKV_MLP_IN_BLOCKINGS})
 # SP4 x TP2 (DP4 groups, (4, 2) submeshes): M_block 6 at the single-stage row counts of the served sizes, reference and
 # text buckets, and at the 4096 / 16384 image rows, where SP8 x TP4 has no entry of the same shape; N 4608 leaves the
-# rows 2048 / 2304 on the heuristic. Registered for SP4 x TP2 only (register_layout_shape_configs): DP4's QKV shares
+# rows 2048 / 2304 on the heuristic. Registered for SP4 x TP2 only (register_split_matmul_configs): DP4's QKV shares
 # N 4608 with SP8 x TP4's MLP-in.
 SP4_TP2_QKV_MLP_IN_BLOCKINGS = {
     (m, 3072, n): (6, 8, 16, (1, 4))
@@ -108,15 +108,15 @@ SP4_TP2_QKV_MLP_IN_BLOCKINGS = {
 # (image_cond alone, 40960 / 8 = 5120 rows at every output size) got 14x8x8, 2048 / 4096 + 2 references 9x8x16 /
 # 16x8x16. Block tiles M*K + K*N + M*N: 6x8x16 (272) runs, 14x8x8 (288) clashes. Past 272 the heuristic's
 # M_block is cut to the table's 240 (11x8x8, 4x8x16); every shape with an entry or within 272 keeps its blocking.
-L1_FIT_BLOCK_TILES = 272
-L1_CUT_BLOCK_TILES = 240
+L1_MAX_MATMUL_BLOCK_TILES = 272
+L1_CAPPED_MATMUL_BLOCK_TILES = 240
 
 
 def _l1_capped_blocking(m: int, k: int, n: int) -> tuple | None:
     mb, kb, nb, (_, sub_w) = _compute_heuristic_blocking(m, k, n, 12, 9)
-    if mb * kb + kb * nb + mb * nb <= L1_FIT_BLOCK_TILES:
+    if mb * kb + kb * nb + mb * nb <= L1_MAX_MATMUL_BLOCK_TILES:
         return None
-    return (L1_CUT_BLOCK_TILES - kb * nb) // (kb + nb), kb, nb, (1, sub_w)
+    return (L1_CAPPED_MATMUL_BLOCK_TILES - kb * nb) // (kb + nb), kb, nb, (1, sub_w)
 
 
 register_matmul_configs(
@@ -135,7 +135,7 @@ register_matmul_configs(
 # exact per-device shape, same output as today's config (same K block). QKV (N 2304) and MLP-in (N 4608) at the text,
 # reference and image rows of 1024 / 2048 / 4096, mostly 10 of the 12 M cores with N block 8 on QKV, and fuse_qkv_mlp_in
 # (N 6912) at 13440 rows.
-SP8_AGMM_SHAPE_CONFIGS = {
+SP8_TP4_AGMM_SHAPE_CONFIGS = {
     (128, 3072, 2304, 4): ((12, 9), (1, 8, 8, (1, 2)), 16),
     (512, 3072, 2304, 4): ((10, 9), (2, 8, 8, (2, 1)), 24),
     (640, 3072, 2304, 4): ((12, 8), (2, 8, 9, (2, 1)), 8),
@@ -191,9 +191,9 @@ SP4_TP2_PROJ_OUT_MATMUL_CONFIGS = {
 }
 
 
-def register_layout_shape_configs(sp_factor: int, tp_factor: int) -> None:
+def register_split_matmul_configs(sp_factor: int, tp_factor: int) -> None:
     if (sp_factor, tp_factor) == (8, 4):
-        register_shape_configs(agmm=SP8_AGMM_SHAPE_CONFIGS)
+        register_shape_configs(agmm=SP8_TP4_AGMM_SHAPE_CONFIGS)
     elif (sp_factor, tp_factor) == (4, 2):
         register_matmul_configs({"12x9": SP4_TP2_QKV_MLP_IN_BLOCKINGS})
         register_shape_configs(agmm=SP4_TP2_AGMM_SHAPE_CONFIGS, matmul=SP4_TP2_PROJ_OUT_MATMUL_CONFIGS)

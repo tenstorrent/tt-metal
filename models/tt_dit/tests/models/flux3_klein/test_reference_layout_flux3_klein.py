@@ -17,7 +17,7 @@ import pytest
 import torch
 from PIL import Image
 
-from ....models.transformers.flux3_klein.transformer_flux3_klein import MODES, Flux3KleinSequenceLayout
+from ....models.transformers.flux3_klein.transformer_flux3_klein import TOKEN_MODES, Flux3KleinSequenceLayout
 from ....pipelines.flux3_klein.pipeline_flux3_klein import (
     MAX_REFERENCES,
     MULTI_REFERENCE_TOKEN_BUCKETS,
@@ -120,13 +120,13 @@ def test_masked_rows_after_attended(cond_valid, cond_rows):
     assert sorted(i for m, i in head if m == "text") == list(range(300))
     ids = layout.mode_ids()
     assert len(ids) == layout.total_padded
-    assert ids[: layout.total].tolist() == [MODES.index(m) for m, _ in rows]
-    assert len(layout.assembly_indices()) == layout.total_padded
+    assert ids[: layout.total].tolist() == [TOKEN_MODES.index(m) for m, _ in rows]
+    assert len(layout.single_stage_gather_indices()) == layout.total_padded
 
 
 def test_full_bucket_keeps_unpadded_layout():
     full = _layout(4096, 4096)
     legacy = Flux3KleinSequenceLayout(8, {"image": 4096, "image_cond": 4096, "text": 512}, 300)
     assert full.single_rows() == [(m, i) for m in legacy.modes for i in range(legacy.lengths[m])]
-    assert torch.equal(full.assembly_indices(), legacy.assembly_indices())
+    assert torch.equal(full.single_stage_gather_indices(), legacy.single_stage_gather_indices())
     assert torch.equal(full.mode_ids(), legacy.mode_ids())

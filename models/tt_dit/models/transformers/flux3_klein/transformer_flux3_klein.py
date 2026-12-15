@@ -20,17 +20,17 @@ from ....parallel.config import DiTParallelConfig
 from ....parallel.manager import CCLManager
 from ....utils import tensor
 from ....utils.substate import rename_substate
-from .matmul_configs_flux3_klein import register_layout_shape_configs
+from .matmul_configs_flux3_klein import register_split_matmul_configs
 from .transformer_block_flux3_klein import HIDDEN, Flux3KleinTransformerBlock
 
-MODES = ("image", "image_cond", "text")
+TOKEN_MODES = ("image", "image_cond", "text")
 IN_CHANNELS = {"image": 128, "image_cond": 128, "text": 20480}
 PAD_MODE_ID = 3
 EARLY_DEPTH = 5
 SINGLE_DEPTH = 28
 TILE = 32
 MAX_SAMPLES = 2
-VARIABLE_MODES = ("image_cond", "text")
+BUCKETED_MODES = ("image_cond", "text")
 
 ROPE_THETA = 10000
 ROPE_AXES_DIM = (32, 32, 32, 32)
@@ -50,8 +50,8 @@ MOD_SOURCE_STARTS = tuple(itertools.accumulate((n for _, n in MOD_SOURCES), init
 MOD_CHUNKS = sum(n for _, n in MOD_SOURCES)
 MOD_SCALE_CHUNKS = tuple(start + 1 for start in MOD_SOURCE_STARTS)
 MOD_FINAL_SHIFT_CHUNK, MOD_FINAL_SCALE_CHUNK = MOD_SOURCE_STARTS[-1], MOD_SOURCE_STARTS[-1] + 1
-MOD_VEC_ROWS = 3
-VEC_ROW_OF_MODE_ID = (0, 1, 1, 2)
+MOD_TIMESTEP_ROWS = 3
+TIMESTEP_ROW_BY_MODE_ID = (0, 1, 1, 2)
 
 STATE_PREFIXES = (
     ("emb_in.image", "emb_in_image"),
@@ -89,13 +89,13 @@ class Flux3KleinSequenceLayout:
         if self.cond_valid is None:
             object.__setattr__(self, "cond_valid", self.lengths["image_cond"])
         assert 0 <= self.cond_valid <= self.lengths["image_cond"]
-        padded = {m: ttnn.core.roundup(self.lengths[m], self.sp_factor * TILE) for m in MODES}
+        padded = {m: ttnn.core.roundup(self.lengths[m], self.sp_factor * TILE) for m in TOKEN_MODES}
         object.__setattr__(self, "padded", padded)
-        object.__setattr__(self, "rows", {m: padded[m] // self.sp_factor for m in MODES})
+        object.__setattr__(self, "rows", {m: padded[m] // self.sp_factor for m in TOKEN_MODES})
 
     @property
     def modes(self) -> tuple[str, ...]:
-        return tuple(m for m in MODES if self.lengths[m] > 0)
+        return tuple(m for m in TOKEN_MODES if self.lengths[m] > 0)
 
     @property
     def total(self) -> int:
@@ -121,26 +121,26 @@ class Flux3KleinSequenceLayout:
 
     def _source_row(self, mode: str, i: int) -> int:
         device, local = divmod(i, self.rows[mode])
-        offset = sum(self.rows[m] for m in MODES[: MODES.index(mode)])
+        offset = sum(self.rows[m] for m in TOKEN_MODES[: TOKEN_MODES.index(mode)])
         return device * sum(self.rows.values()) + offset + local
 
-    def assembly_indices(self) -> torch.Tensor:
+    def single_stage_gather_indices(self) -> torch.Tensor:
         indices = [self._source_row(m, i) for m, i in self.single_rows()]
         if self.total_padded > self.total:
             m = next(m for m in self.modes if self.padded[m] > self.lengths[m])
             indices += [self._source_row(m, self.lengths[m])] * (self.total_padded - self.total)
         return torch.tensor(indices, dtype=torch.int64)
 
-    def image_out_indices(self) -> torch.Tensor:
+    def image_output_gather_indices(self) -> torch.Tensor:
         length = self.lengths["image"]
         return torch.tensor(list(range(length)) + [0] * (self.padded["image"] - length), dtype=torch.int64)
 
     def mode_ids(self, mode: str | None = None) -> torch.Tensor:
         if mode is None:
-            ids = [MODES.index(m) for m, _ in self.single_rows()]
+            ids = [TOKEN_MODES.index(m) for m, _ in self.single_rows()]
             return torch.tensor(ids + [PAD_MODE_ID] * (self.total_padded - self.total), dtype=torch.int64)
         pad = self.padded[mode] - self.lengths[mode]
-        return torch.tensor([MODES.index(mode)] * self.lengths[mode] + [PAD_MODE_ID] * pad, dtype=torch.int64)
+        return torch.tensor([TOKEN_MODES.index(mode)] * self.lengths[mode] + [PAD_MODE_ID] * pad, dtype=torch.int64)
 
 
 def rope_cos_sin(ids: torch.Tensor, padded: int) -> tuple[torch.Tensor, torch.Tensor]:
@@ -162,13 +162,13 @@ def rope_cos_sin(ids: torch.Tensor, padded: int) -> tuple[torch.Tensor, torch.Te
 
 
 def modulation_indices(mode_ids: torch.Tensor, stage: str) -> tuple[torch.Tensor, ...]:
-    """Rows of the [MOD_CHUNKS * MOD_VEC_ROWS, hidden] modulation table holding each row's (shift, scale, gate)."""
+    """Rows of the [MOD_CHUNKS * MOD_TIMESTEP_ROWS, hidden] modulation table holding each row's (shift, scale, gate)."""
     stage_offset = {"early": 0, "single": 9}[stage]
-    vec_row = torch.tensor(VEC_ROW_OF_MODE_ID)[mode_ids]
+    vec_row = torch.tensor(TIMESTEP_ROW_BY_MODE_ID)[mode_ids]
     out = []
     for param in range(3):
         chunk_of_mode = torch.tensor([stage_offset + 3 * m + param for m in (0, 1, 2, 0)])
-        out.append(MOD_VEC_ROWS * chunk_of_mode[mode_ids] + vec_row)
+        out.append(MOD_TIMESTEP_ROWS * chunk_of_mode[mode_ids] + vec_row)
     return tuple(out)
 
 
@@ -190,7 +190,12 @@ def gather_rows_over_sp(x: ttnn.Tensor, indices: ttnn.Tensor, *, ccl_manager: CC
 
 class Flux3KleinModulation(Module):
     def __init__(
-        self, *, flow_map: bool, device: ttnn.MeshDevice, ccl_manager: CCLManager, parallel_config: DiTParallelConfig
+        self,
+        *,
+        embeds_next_timestep: bool,
+        device: ttnn.MeshDevice,
+        ccl_manager: CCLManager,
+        parallel_config: DiTParallelConfig,
     ) -> None:
         super().__init__()
         self.device = device
@@ -207,7 +212,7 @@ class Flux3KleinModulation(Module):
             )
 
         self.time_in = embedding()
-        self.ref_time_in = embedding() if flow_map else None
+        self.ref_time_in = embedding() if embeds_next_timestep else None
         self.lin = ColParallelLinear(
             HIDDEN,
             MOD_CHUNKS * HIDDEN,
@@ -242,7 +247,7 @@ class Flux3KleinModulation(Module):
         self, t_embed: ttnn.Tensor, t_next_embed: ttnn.Tensor | None
     ) -> tuple[ttnn.Tensor, tuple[ttnn.Tensor, ttnn.Tensor]]:
         if self._row_mask is None:
-            mask = torch.tensor([[1.0], [1.0], [0.0]]).expand(MOD_VEC_ROWS, HIDDEN).contiguous()
+            mask = torch.tensor([[1.0], [1.0], [0.0]]).expand(MOD_TIMESTEP_ROWS, HIDDEN).contiguous()
             self._row_mask = tensor.from_torch(
                 mask[None], device=self.device, dtype=ttnn.float32, mesh_axes=[None, None, None]
             )
@@ -254,7 +259,7 @@ class Flux3KleinModulation(Module):
         chunks = self.lin(act, parallel_config=self.parallel_config, dtype=ttnn.bfloat16)
 
         table = ttnn.concat([ttnn.to_layout(c, ttnn.ROW_MAJOR_LAYOUT) for c in chunks], dim=1)
-        table = ttnn.reshape(table, (MOD_CHUNKS * MOD_VEC_ROWS, table.shape[-1]))
+        table = ttnn.reshape(table, (MOD_CHUNKS * MOD_TIMESTEP_ROWS, table.shape[-1]))
 
         def row0(chunk: ttnn.Tensor) -> ttnn.Tensor:
             c4 = ttnn.unsqueeze_to_4D(chunk)
@@ -276,7 +281,7 @@ class Flux3KleinModeBlocks(Module):
         fuse_qkv_mlp_in: bool,
     ) -> None:
         super().__init__()
-        for mode in MODES:
+        for mode in TOKEN_MODES:
             setattr(
                 self,
                 mode,
@@ -315,13 +320,13 @@ class Flux3KleinTransformerState:
     """Device-side per-request constants: RoPE tables, modulation row indices and row gathers."""
 
     layout: Flux3KleinSequenceLayout
-    early_rope: dict[str, tuple[ttnn.Tensor, ttnn.Tensor]]
-    early_mod: dict[str, tuple[ttnn.Tensor, ...]]
+    mode_rope: dict[str, tuple[ttnn.Tensor, ttnn.Tensor]]
+    mode_modulation_indices: dict[str, tuple[ttnn.Tensor, ...]]
     single_rope: tuple[ttnn.Tensor, ttnn.Tensor]
-    single_mod: tuple[ttnn.Tensor, ...]
+    single_modulation_indices: tuple[ttnn.Tensor, ...]
     assembly: ttnn.Tensor
     image_out: ttnn.Tensor
-    early_logical_n: dict[str, int | ttnn.Tensor]
+    mode_logical_n: dict[str, int | ttnn.Tensor]
     single_logical_n: int | ttnn.Tensor
     # Per schedule (a key such as the step count): each step's modulation rows, computed once (Flux3KleinTransformer.
     # modulation_rows) by a caller whose timestep inputs stay the same tensors for the plan's lifetime
@@ -329,10 +334,10 @@ class Flux3KleinTransformerState:
 
     def deallocate(self) -> None:
         for t in (
-            *(t for pair in self.early_rope.values() for t in pair),
-            *(t for idx in self.early_mod.values() for t in idx),
+            *(t for pair in self.mode_rope.values() for t in pair),
+            *(t for idx in self.mode_modulation_indices.values() for t in idx),
             *self.single_rope,
-            *self.single_mod,
+            *self.single_modulation_indices,
             self.assembly,
             self.image_out,
         ):
@@ -375,7 +380,7 @@ class Flux3KleinTransformer(Module):
     def __init__(
         self,
         *,
-        flow_map: bool,
+        embeds_next_timestep: bool,
         device: ttnn.MeshDevice,
         ccl_manager: CCLManager,
         parallel_config: DiTParallelConfig,
@@ -384,9 +389,9 @@ class Flux3KleinTransformer(Module):
     ) -> None:
         super().__init__()
         tp_axis = parallel_config.tensor_parallel.mesh_axis
-        self.flow_map = flow_map
+        self.embeds_next_timestep = embeds_next_timestep
         self.sp_factor = parallel_config.sequence_parallel.factor
-        register_layout_shape_configs(self.sp_factor, parallel_config.tensor_parallel.factor)
+        register_split_matmul_configs(self.sp_factor, parallel_config.tensor_parallel.factor)
         self._device = device
         self._ccl_manager = ccl_manager
         self._parallel_config = parallel_config
@@ -402,7 +407,10 @@ class Flux3KleinTransformer(Module):
         self.emb_in_image = embedding("image")
         self.emb_in_image_cond = embedding("image_cond")
         self.modulation = Flux3KleinModulation(
-            flow_map=flow_map, device=device, ccl_manager=ccl_manager, parallel_config=parallel_config
+            embeds_next_timestep=embeds_next_timestep,
+            device=device,
+            ccl_manager=ccl_manager,
+            parallel_config=parallel_config,
         )
         self.early = Flux3KleinModeBlocks(
             device=device,
@@ -435,7 +443,7 @@ class Flux3KleinTransformer(Module):
         self._logical_n = None
         if self.sp_factor > 1:
             self._logical_n = [
-                {stage: self._logical_n_tensor(0, on_host=False) for stage in (*VARIABLE_MODES, "single")}
+                {stage: self._logical_n_tensor(0, on_host=False) for stage in (*BUCKETED_MODES, "single")}
                 for _ in range(MAX_SAMPLES)
             ]
 
@@ -461,7 +469,7 @@ class Flux3KleinTransformer(Module):
         """Write ``plan``'s attended lengths into the logical_n buffers it refers to. A plan reused across requests
         keeps the buffers, not their values: another request with other lengths may have written them since."""
         layout = plan.layout
-        for mode in plan.early_logical_n:
+        for mode in plan.mode_logical_n:
             self._write_logical_n(sample, mode, layout.attended(mode))
         self._write_logical_n(sample, "single", layout.attended())
 
@@ -497,14 +505,16 @@ class Flux3KleinTransformer(Module):
         single_ids = torch.stack([ids[m][i] for m, i in layout.single_rows()])
         return Flux3KleinTransformerState(
             layout=layout,
-            early_rope={m: rope(ids[m], layout.padded[m]) for m in modes},
-            early_mod={m: tuple(indices(i) for i in modulation_indices(layout.mode_ids(m), "early")) for m in modes},
+            mode_rope={m: rope(ids[m], layout.padded[m]) for m in modes},
+            mode_modulation_indices={
+                m: tuple(indices(i) for i in modulation_indices(layout.mode_ids(m), "early")) for m in modes
+            },
             single_rope=rope(single_ids, layout.total_padded),
-            single_mod=tuple(indices(i) for i in modulation_indices(layout.mode_ids(), "single")),
-            assembly=indices(layout.assembly_indices()),
-            image_out=indices(layout.image_out_indices()),
-            early_logical_n={
-                m: self._write_logical_n(sample, m, layout.attended(m)) for m in modes if m in VARIABLE_MODES
+            single_modulation_indices=tuple(indices(i) for i in modulation_indices(layout.mode_ids(), "single")),
+            assembly=indices(layout.single_stage_gather_indices()),
+            image_out=indices(layout.image_output_gather_indices()),
+            mode_logical_n={
+                m: self._write_logical_n(sample, m, layout.attended(m)) for m in modes if m in BUCKETED_MODES
             },
             single_logical_n=self._write_logical_n(sample, "single", layout.attended()),
         )
@@ -546,8 +556,8 @@ class Flux3KleinTransformer(Module):
             x["image_cond"] = image_cond_embedded
         for mode in layout.modes:
             mod = modulation.early[mode]
-            logical_length = plan.early_logical_n.get(mode, layout.attended(mode))
-            x[mode] = self.early(mode, x[mode], rope=plan.early_rope[mode], mod=mod, logical_length=logical_length)
+            logical_length = plan.mode_logical_n.get(mode, layout.attended(mode))
+            x[mode] = self.early(mode, x[mode], rope=plan.mode_rope[mode], mod=mod, logical_length=logical_length)
 
         parts = [x[m] for m in layout.modes]
         local = parts[0] if len(parts) == 1 else ttnn.concat(parts, dim=1)
@@ -570,8 +580,11 @@ class Flux3KleinTransformer(Module):
         """A step's modulation table gathered into the plan's per-row (shift, scale + 1, gate) for every stage."""
         table, (final_shift, final_scale_plus_one) = self.modulation(t_embed, t_next_embed)
         return Flux3KleinModulationRows(
-            early={mode: tuple(gather_rows(table, idx) for idx in plan.early_mod[mode]) for mode in plan.layout.modes},
-            single=tuple(gather_rows(table, idx) for idx in plan.single_mod),
+            early={
+                mode: tuple(gather_rows(table, idx) for idx in plan.mode_modulation_indices[mode])
+                for mode in plan.layout.modes
+            },
+            single=tuple(gather_rows(table, idx) for idx in plan.single_modulation_indices),
             final_shift=final_shift,
             final_scale_plus_one=final_scale_plus_one,
         )

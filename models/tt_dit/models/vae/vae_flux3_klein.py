@@ -33,14 +33,14 @@ Z_CHANNELS = 32
 # References the pipeline's warm-up encodes (width, height): 4 MP reaches the mid-block SDPA's second program, rows that
 # do not split over the devices take the padded path, and the smallest reference (1 x 2 latent pixels per device at the
 # mid block) builds the programs its blocks take, which larger references do not
-WARM_REFERENCES = ((2048, 2048), (1024, 1008), (64, 64))
+WARMUP_REFERENCE_SIZES = ((2048, 2048), (1024, 1008), (64, 64))
 
 # Larger encoder GroupNorm blocks (e.g. 95 rows for a 1600x912 reference) collide with the pipeline's resident L1.
 GROUP_NORM_MAX_BLOCK_ROWS = 64
 # Decoder conv DRAM slices by mesh shape and per-device input (h, w, in, out); conv2d picks the others' slicing
 DECODER_SLICE_PARAMS = {mesh_shape: {(130, 258, 512, 512): 2} for mesh_shape in ((4, 8), (4, 2))}
 # (in, out) channels of the decoder's 3 x 3 convs per level, from the image's resolution to the latent's
-DECODER_CONVS_PER_LEVEL = (
+DECODER_CONV_CHANNELS_PER_LEVEL = (
     ((256, 256), (256, 128), (128, 128), (128, 3)),
     ((512, 512), (512, 256), (256, 256)),
     ((512, 512),),
@@ -70,7 +70,7 @@ def decoder_conv_params(
     configs, splits = {}, {}
     for size in sizes:
         h = w = size
-        for level in DECODER_CONVS_PER_LEVEL:
+        for level in DECODER_CONV_CHANNELS_PER_LEVEL:
             local_h = h // h_factor + 2 if h_factor > 1 else h
             local_w = w // w_factor + 2 if w_factor > 1 else w
             for cin, cout in level:
@@ -103,14 +103,14 @@ def decoder_conv_params(
     return configs, splits
 
 
-class KleinVaeDecoder(Flux2VaeDecoder):
+class Flux3KleinVaeDecoder(Flux2VaeDecoder):
     """Flux2VaeDecoder with conv2d's own slicing: Klein decodes only its served sizes, which the pipeline's warm-up
     decodes, so the per-size programs are all built there."""
 
     fixed_slice_hw_per_level = None
 
 
-class ReferenceVaeEncoder(Flux2VaeEncoder):
+class Flux3KleinVaeEncoder(Flux2VaeEncoder):
     """Flux2VaeEncoder on an image extended below and to the right with zeros to split over the H and W axes:
     `ImagePadding` per level keeps the extension zero for every conv and out of the group norms' statistics, as
     Flux2VaeDecoder does."""
@@ -195,7 +195,7 @@ class Flux3KleinVae:
             return module
 
         parallel = Flux2VaeParallelConfig.from_axes(device, tp_axis=None, h_axis=h_axis, w_axis=w_axis)
-        self._decoder = KleinVaeDecoder(parallel_config=parallel, use_conv3d=False, **common)
+        self._decoder = Flux3KleinVaeDecoder(parallel_config=parallel, use_conv3d=False, **common)
         conv_configs, conv_splits = decoder_conv_params(sizes, self._decoder._ctx.h_factor, self._decoder._ctx.w_factor)
         configure_conv2d(
             self._decoder,
@@ -207,7 +207,7 @@ class Flux3KleinVae:
         load(self._decoder, parallel, "vae_decoder")
         self._decoder.warm_sdpa((size, size) for size in sizes)
 
-        self._encoder = ReferenceVaeEncoder(
+        self._encoder = Flux3KleinVaeEncoder(
             parallel_config=parallel, group_norm_max_block_rows=GROUP_NORM_MAX_BLOCK_ROWS, **common
         )
         load(self._encoder, parallel, "vae_encoder")

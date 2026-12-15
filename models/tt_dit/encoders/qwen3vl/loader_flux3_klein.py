@@ -22,7 +22,7 @@ from ...utils import cache
 from .model_qwen3vl import Qwen3VlTextEncoder
 
 NUM_LAYERS = 32
-TAP_LAYERS = tuple(k - 1 for k in (4, 8, 12, 16, 20, 24, 28, 32))
+ACTIVATION_LAYERS = tuple(k - 1 for k in (4, 8, 12, 16, 20, 24, 28, 32))
 SUBFOLDER = "text_encoder"
 _CHECKPOINT_PREFIX = "model.language_model."
 
@@ -79,7 +79,7 @@ def build_flux3_klein_text_encoder(
         rope_theta=flux3_klein_rope_theta(config),
         mrope_section=config["rope_scaling"]["mrope_section"],
         head_dim=config["head_dim"],
-        activation_layers=TAP_LAYERS,
+        activation_layers=ACTIVATION_LAYERS,
         device=mesh_device,
         parallel_config=parallel_config,
         ccl_manager=ccl_manager,

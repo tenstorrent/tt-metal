@@ -39,7 +39,7 @@ def reachable_rows(sp: int) -> set[int]:
             8,
             [
                 block.RING_SDPA_CHUNKS_BY_LOCAL_ROWS,
-                {m for m, *_ in configs.SP8_AGMM_SHAPE_CONFIGS},
+                {m for m, *_ in configs.SP8_TP4_AGMM_SHAPE_CONFIGS},
                 {m for m, *_ in configs.SP8_TP4_QKV_MLP_IN_BLOCKINGS},
             ],
         ),
@@ -54,7 +54,7 @@ def reachable_rows(sp: int) -> set[int]:
                 {m for m, *_ in configs.SP4_TP2_QKV_MLP_IN_BLOCKINGS},
             ],
         ),
-        (2, [block.SP2_TP2_RING_SDPA_CHUNKS_BY_LOCAL_ROWS, block.GATHER_ONCE_MATMUL_BLOCKS[(2, 2)]]),
+        (2, [block.SP2_TP2_RING_SDPA_CHUNKS_BY_LOCAL_ROWS, block.SHARED_GATHER_QKV_MLP_IN_BLOCKS[(2, 2)]]),
     ],
     ids=["sp8", "sp4", "sp2"],
 )
@@ -83,7 +83,7 @@ def test_dp8_pick_cells_are_tabled(size, ref):
         2, {"image": (size // 16) ** 2, "image_cond": ref, "text": TEXT_BUCKETS[0]}, 1, ref
     )
     rows = {layout.padded[m] // 2 for m in layout.modes} | {layout.total_padded // 2}
-    gather_once = block.GATHER_ONCE_MATMUL_BLOCKS[(2, 2)]
+    gather_once = block.SHARED_GATHER_QKV_MLP_IN_BLOCKS[(2, 2)]
     chunks = block.SP2_TP2_RING_SDPA_CHUNKS_BY_LOCAL_ROWS.keys() | block.RING_SDPA_CHUNKS_BY_LOCAL_ROWS.keys()
     missing = rows - gather_once.keys() - {29184}
     assert not missing, f"rows without gather-once blocks: {sorted(missing)}"
@@ -91,9 +91,9 @@ def test_dp8_pick_cells_are_tabled(size, ref):
 
 
 def test_gather_once_blocks_fit_l1():
-    for rows, blocks in block.GATHER_ONCE_MATMUL_BLOCKS[(2, 2)].items():
+    for rows, blocks in block.SHARED_GATHER_QKV_MLP_IN_BLOCKS[(2, 2)].items():
         for m, k, n, *_ in blocks:
-            assert m * k + k * n + m * n <= configs.L1_FIT_BLOCK_TILES, (rows, (m, k, n))
+            assert m * k + k * n + m * n <= configs.L1_MAX_MATMUL_BLOCK_TILES, (rows, (m, k, n))
 
 
 @pytest.fixture
@@ -102,7 +102,7 @@ def register(monkeypatch):  # a layout's registrations, undone after the test
     monkeypatch.setattr(matmul, "agmm_shape_configs", {})
     monkeypatch.setattr(matmul, "matmul_shape_configs", {})
     matmul._clear_config_caches()
-    yield configs.register_layout_shape_configs
+    yield configs.register_split_matmul_configs
     matmul.grid_12_9_configs.clear()
     matmul.grid_12_9_configs.update(grid)
     monkeypatch.undo()
