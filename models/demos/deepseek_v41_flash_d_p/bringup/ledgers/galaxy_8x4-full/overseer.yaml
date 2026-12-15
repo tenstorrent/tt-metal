@@ -1546,6 +1546,14 @@ notes:
     do not re-measure those cells unless their record lacks a field the analysis needs (then measure only that). Write the
     new cells beside them. Its second run failed with NeedsFreshProcess (ENGRAM_TABLE differs from the runner''s held model):
     give every run of the sweep the same env so one load serves it.'
+- id: OV-148
+  tasks:
+  - CP.3
+  status: open
+  t: '2026-12-15T19:16:34'
+  text: 'The overseer stopped attempt 2 (perf): Overseer: attempt 1''s code is done; the gate failed on MY ledger error
+    (served_isolation''s env lacked DS41_ENGRAM_TABLE=resident, splitting the load). Fixing the gate and re-running it;
+    no agent work needed.'
 fixes:
 - id: FIX.1
   title: 'Owner order: no padding to get around a kernel limit'
