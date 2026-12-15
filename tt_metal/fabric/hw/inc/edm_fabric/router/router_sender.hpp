@@ -70,10 +70,9 @@ struct SenderChannel {
     static constexpr bool first_level_ack = is_vc_first_level_ack_enabled[vc];
     // Bubble flow control: on a deadlock-avoiding ring or torus an injection channel (the worker channel; on a torus a
     // channel fed from the other axis, a turn) sends only with the host's count of free remote slots, at least two
-    // (BUBBLE_FLOW_CONTROL_INJECTION_SENDER_CHANNEL_MIN_FREE_SLOTS[vc]); any other channel with one. (The
-    // untrimmed array: GCC rejects the trimmed one's operator[] in this constant expression.)
+    // (BUBBLE_FLOW_CONTROL_INJECTION_SENDER_CHANNEL_MIN_FREE_SLOTS[vc]); any other channel with one.
     static constexpr bool bubble_flow_control_injection =
-        enable_deadlock_avoidance && sender_channel_is_traffic_injection_channel_all_[CH];
+        enable_deadlock_avoidance && sender_channel_is_traffic_injection_channel[CH];
     static constexpr uint32_t remote_free_slots_to_send =
         bubble_flow_control_injection ? BUBBLE_FLOW_CONTROL_INJECTION_SENDER_CHANNEL_MIN_FREE_SLOTS[vc] : 1;
     // The NoC of its producer's credits and connection handshake (the library's, from SENDER_CH_<i>_ACK_NOC_ID).
@@ -1046,10 +1045,25 @@ FORCE_INLINE uint32_t total_sent(LoopCopy& loop_copy, SenderChannelStates& state
            sent_by_worker<2>(loop_copy, states);
 }
 
-// Whether a sender channel holds a packet (telemetry, once per round; the pass's register groups).
+// Nonzero exactly when a channel in MASK holds a packet (holds_packet: its free-slots register, in registers[CH],
+// doesn't read num_slots).
+template <uint32_t MASK>
+FORCE_INLINE uint32_t holding_bits(const uint32_t* registers) {
+    if constexpr (MASK != 0) {
+        constexpr size_t CH = lowest_bit(MASK);
+        return ((registers[CH] & stream_count_mask) ^ SenderChannel<CH>::num_slots) |
+               holding_bits<without_lowest_bit(MASK)>(registers);
+    } else {
+        return 0;
+    }
+}
+
+// Whether a sender channel holds a packet (telemetry, once per round).
 FORCE_INLINE bool any_channel_holds_packet() {
-    return (channels_with_packets<SenderChannels::read_at_pass_start>() |
-            channels_with_packets<SenderChannels::serviced & ~SenderChannels::read_at_pass_start>()) != 0;
+    constexpr uint32_t mask = SenderChannels::serviced;
+    uint32_t registers[mask == 0 ? 1 : mask_width(mask)];
+    read_free_slots_registers<mask>(registers);
+    return holding_bits<mask>(registers) != 0;
 }
 
 // The base firmware may have used the command buffers (router commands, the context switch): program each connected
@@ -1149,15 +1163,14 @@ FORCE_INLINE void before_round(SenderRound& round, LoopCopy& loop_copy, SenderCh
 template <bool RECEIVER, typename LoopCopy, typename RxRegisterEmpty>
 FORCE_INLINE void after_round(
     SenderRound& round, LoopCopy& loop_copy, SenderChannelStates& states, RxRegisterEmpty rx_register_empty) {
-    const bool firmware_ran = end_round(
-        round.counters,
-        !IDLE_CONTEXT_SWITCHING || round.send_yielded || total_sent(loop_copy, states) != round.sent_at_round_start);
+    const uint32_t sent = total_sent(loop_copy, states) - round.sent_at_round_start;
+    const bool firmware_ran = end_round(round.counters, !IDLE_CONTEXT_SWITCHING || round.send_yielded || sent != 0);
     if constexpr (telemetry::any_option) {
         // telemetry counts what crossed this router's link: not split packets (the aux router counts them as it sends)
         telemetry::round_end</*SENDER=*/true, RECEIVER>(
             [] { return any_channel_holds_packet(); },
             rx_register_empty,
-            total_sent(loop_copy, states) - round.sent_at_round_start - (split_count - round.split_at_round_start));
+            sent - (split_count - round.split_at_round_start));
     }
     if (firmware_ran) {
         restore_worker_credit_presets(loop_copy, states);
@@ -1215,11 +1228,9 @@ __attribute__((noinline)) void run() {
 
 // Before the Ethernet handshake and any producer connects (both ERISCs, before their first sync), every sender channel,
 // serviced or not: its free-slots register at its slot count, its first-level-ack and completion registers at 0 where
-// its VC takes stream credits. Positions past the router's own channels (arrays sized for the widest router) have none.
+// its VC takes stream credits.
 __attribute__((noinline)) void init_channel_streams() {
-    constexpr size_t own_channels =
-        ACTUAL_VC0_SENDER_CHANNELS + ACTUAL_VC1_SENDER_CHANNELS + ACTUAL_VC2_SENDER_CHANNELS;
-    for_each_index<own_channels>([](auto ch) {
+    for_each_index<OWN_SENDER_CHANNELS>([](auto ch) {
         constexpr size_t CH = decltype(ch)::value;
         constexpr size_t position = fabric_position_for_compact_sender(CH);
         init_ptr_val<sender_free_slots_streams[position]>(SENDER_NUM_BUFFERS_ARRAY[CH]);
