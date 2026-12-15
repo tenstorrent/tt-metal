@@ -31,22 +31,29 @@
 // Reader contract (dfb::scaler): one bf16 reduce-scaler tile (row 0 of every face = 1.0) per NEO, once.
 // Writer contract (dfb::out):    per row, tiles in the reader's order.
 //
+// FP32_SFPU_POST_EXP keeps the row sum a full tile and reduces it once on the last block; dfb::exps and dfb::psum are
+// unused.
+//
 // Compile-time args: Wt, block_size, compute_threads   Runtime args: NCHt
-// Defines: NUMERIC_STABLE, MASK_PADDED_DATA
+// Defines: NUMERIC_STABLE, MASK_PADDED_DATA, FP32_SFPU_PRE_EXP, FP32_SFPU_POST_EXP
 //
 // The pack destination is baked at pack_init; every pack-target switch re-inits.
 
 #include <cstdint>
 
 #include "api/compute/bcast.h"
+#include "api/compute/binary_max_min.h"
+#include "api/compute/compute_kernel_api.h"
 #include "api/compute/compute_kernel_hw_startup.h"
 #include "api/compute/eltwise_binary.h"
+#include "api/compute/eltwise_binary_sfpu.h"
 #include "api/compute/eltwise_unary/exp.h"
 #include "api/compute/eltwise_unary/recip.h"
 #include "api/compute/pack.h"
 #include "api/compute/reconfig_data_format.h"
 #include "api/compute/reduce.h"
 #include "api/compute/reg_api.h"
+#include "api/compute/sfpu_binary_bcast.h"
 #include "api/compute/tile_move_copy.h"
 #include "api/dataflow/dataflow_buffer.h"
 #include "api/kernel_thread_globals.h"
@@ -122,6 +129,130 @@ void kernel_main() {
         dst_obj.push_back(nb16);
     };
 
+#if defined(FP32_SFPU_PRE_EXP) && defined(MASK_PADDED_DATA)
+#error "FP32_SFPU_PRE_EXP needs a tile-aligned last dim"
+#endif
+
+#ifdef FP32_SFPU_PRE_EXP
+    static_assert(blk <= 2, "Dest tiles: data 0..1, row max 2, row sum or 1 / sum 3");
+    constexpr uint32_t max_dst = 2;
+
+    // Unpacks to Dest need a loan of the section from MATH; the loan ends before the tile is popped.
+    auto copy_to_dst = [&](uint32_t src_dfb, auto& src_obj, uint32_t dst, bool pop) __attribute__((always_inline)) {
+        src_obj.wait_front(1);
+        tile_regs_borrow<DstClient::MATH, DstClient::UNPACK>();
+        copy_tile(src_dfb, 0, dst);
+        tile_regs_return<DstClient::MATH, DstClient::UNPACK>();
+        if (pop) {
+            src_obj.pop_front(1);
+        }
+    };
+
+    // Dest tiles 0..nb-1 = exp(in - rowmax) (or exp(in) when not stable), consuming nb tiles of dfb::in.
+    auto exp_block_dst = [&](uint32_t nb) __attribute__((always_inline)) {
+        // Restores the Float32 unpack after an FPU op left TF32 configured (fast mode); a no-op otherwise.
+        reconfig_data_format_srca(dfb_in);
+        copy_init(dfb_in);
+        for (uint32_t i = 0; i < nb; ++i) {
+            copy_to_dst(dfb_in, in, i, true);
+        }
+        if constexpr (stable) {
+            copy_init(dfb_rowmax);
+            copy_to_dst(dfb_rowmax, rowmax, max_dst, false);
+            sfpu_bcast_col_init();
+            for (uint32_t i = 0; i < nb; ++i) {
+                sfpu_sub_bcast_col(i, max_dst);
+            }
+        }
+        exp_tile_init();
+        for (uint32_t i = 0; i < nb; ++i) {
+            exp_tile(i);
+        }
+    };
+
+    // Row max: elementwise max over the row's tiles in Dest tile 0, then over its columns.
+    auto row_max = [&]() __attribute__((always_inline)) {
+        tile_regs_acquire();
+        reconfig_data_format_srca(dfb_in);
+        for (uint32_t wt = 0; wt < Wt; ++wt) {
+            copy_init(dfb_in);
+            copy_to_dst(dfb_in, in, wt == 0 ? 0 : 1, true);
+            if (wt > 0) {
+                binary_max_tile_init();
+                binary_max_tile(0, 1, 0);
+            }
+        }
+        sfpu_reduce_init<PoolType::MAX, DataFormat::Float32>();
+        sfpu_reduce<PoolType::MAX, DataFormat::Float32, ReduceDim::REDUCE_ROW>(0);
+        tile_regs_commit();
+        pack_batch(dfb_rowmax, rowmax, 1);
+        rowmax.wait_front(1);
+    };
+#endif
+
+#ifdef FP32_SFPU_POST_EXP
+    constexpr uint32_t sum_dst = 3;
+    for (uint32_t round = 0; round < rounds; ++round) {
+        if constexpr (stable) {
+            row_max();
+        }
+
+        // Row sum: elementwise sum of exp over the row's tiles, carried across blocks in rowsum; the last block
+        // reduces it over the columns and packs 1 / sum to rsum.
+        for (uint32_t p = 0; p < Wt; p += blk) {
+            const uint32_t nb = (Wt - p) < blk ? (Wt - p) : blk;
+            const bool last = (p + nb == Wt);
+            tile_regs_acquire();
+            exp_block_dst(nb);
+            add_binary_tile_init();
+            for (uint32_t i = 1; i < nb; ++i) {
+                add_binary_tile(0, i, 0);
+            }
+            if (p > 0) {
+                copy_init(dfb_rowsum);
+                copy_to_dst(dfb_rowsum, rowsum, sum_dst, true);
+                add_binary_tile_init();
+                add_binary_tile(0, sum_dst, 0);
+            }
+            if (last) {
+                sfpu_reduce_init<PoolType::SUM, DataFormat::Float32>();
+                sfpu_reduce<PoolType::SUM, DataFormat::Float32, ReduceDim::REDUCE_ROW>(0);
+                recip_tile_init();
+                recip_tile(0);
+            }
+            tile_regs_commit();
+            if (last) {
+                pack_batch(dfb_rsum, rsum, 1);
+            } else {
+                pack_batch(dfb_rowsum, rowsum, 1);
+            }
+        }
+        if (round == rounds - 1) {
+            scaler.pop_front(1);  // unused here; released so the reader's drain of that ring can finish
+        }
+        rsum.wait_front(1);
+
+        // Normalise: exp(in - rowmax) * (1 / sum).
+        for (uint32_t p = 0; p < Wt; p += blk) {
+            const uint32_t nb = (Wt - p) < blk ? (Wt - p) : blk;
+            tile_regs_acquire();
+            exp_block_dst(nb);
+            copy_init(dfb_rsum);
+            copy_to_dst(dfb_rsum, rsum, sum_dst, false);
+            sfpu_bcast_col_init();
+            for (uint32_t i = 0; i < nb; ++i) {
+                sfpu_mul_bcast_col(i, sum_dst);
+            }
+            tile_regs_commit();
+            pack_batch(dfb_out, out, nb);
+        }
+
+        rsum.pop_front(1);
+        if constexpr (stable) {
+            rowmax.pop_front(1);
+        }
+    }
+#else
 #ifdef MASK_PADDED_DATA
     // inm = in + mask (row broadcast), consuming the pass's first dfb::in tile (the row's padded tile).
     auto mask_first = [&]() __attribute__((always_inline)) {
@@ -138,8 +269,11 @@ void kernel_main() {
 
     // exps[0..nb) = exp(in - rowmax) (or exp(in) when not stable), consuming nb tiles of dfb::in. With
     // `from_inm`, tile 0 comes from dfb::inm (the masked padded tile) and only nb - 1 from dfb::in.
-    auto exp_block = [&](uint32_t nb, bool from_inm) __attribute__((always_inline)) {
+    auto exp_block = [&](uint32_t nb, [[maybe_unused]] bool from_inm) __attribute__((always_inline)) {
         tile_regs_acquire();
+#ifdef FP32_SFPU_PRE_EXP
+        exp_block_dst(nb);
+#else
         uint32_t i0 = 0;
 #ifdef MASK_PADDED_DATA
         if (from_inm) {
@@ -180,6 +314,7 @@ void kernel_main() {
         for (uint32_t i = 0; i < nb; ++i) {
             exp_tile(i);
         }
+#endif
         tile_regs_commit();
         pack_batch(dfb_exps, exps, nb);
     };
@@ -187,6 +322,9 @@ void kernel_main() {
     for (uint32_t round = 0; round < rounds; ++round) {
         // ------------------------------------------------------------------ pass 1: row max
         if constexpr (stable) {
+#ifdef FP32_SFPU_PRE_EXP
+            row_max();
+#else
             uint32_t wt0 = 0;
 #ifdef MASK_PADDED_DATA
             mask_first();
@@ -218,6 +356,7 @@ void kernel_main() {
             tile_regs_release();
             rowmax.push_back(1);
             rowmax.wait_front(1);
+#endif
         }
 
         // ------------------------------------------------------------------ pass 2: row sum
@@ -260,6 +399,16 @@ void kernel_main() {
             } else {
                 psum.push_back(1);
                 tile_regs_acquire();
+#ifdef FP32_SFPU_PRE_EXP
+                // rowsum and psum unpack to Dest (FP32 has no copy through Src), so they are added on the SFPU.
+                reconfig_data_format_srca(dfb_rowsum);
+                copy_init(dfb_rowsum);
+                copy_to_dst(dfb_rowsum, rowsum, 0, true);
+                copy_init(dfb_psum);
+                copy_to_dst(dfb_psum, psum, 1, true);
+                add_binary_tile_init();
+                add_binary_tile(0, 1, 0);
+#else
                 reconfig_data_format(dfb_rowsum, dfb_psum);
                 add_init(dfb_rowsum, dfb_psum);
                 rowsum.wait_front(1);
@@ -267,6 +416,7 @@ void kernel_main() {
                 add_tiles(dfb_rowsum, dfb_psum, 0, 0, dst0);
                 rowsum.pop_front(1);
                 psum.pop_front(1);
+#endif
                 tile_regs_commit();
                 pack_batch(dfb_rowsum, rowsum, 1);
             }
@@ -277,11 +427,17 @@ void kernel_main() {
 
         // rsum = 1 / rowsum
         tile_regs_acquire();
+#ifdef FP32_SFPU_PRE_EXP
+        reconfig_data_format_srca(dfb_rowsum);
+        copy_init(dfb_rowsum);
+        copy_to_dst(dfb_rowsum, rowsum, dst0, true);
+#else
         reconfig_data_format_srca(dfb_rowsum);
         copy_init(dfb_rowsum);
         rowsum.wait_front(1);
         copy_tile(dfb_rowsum, 0, dst0);
         rowsum.pop_front(1);
+#endif
         recip_tile_init();
         recip_tile(dst0);
         tile_regs_commit();
@@ -315,6 +471,7 @@ void kernel_main() {
             rowmax.pop_front(1);
         }
     }
+#endif
 #ifdef MASK_PADDED_DATA
     mask.pop_front(1);  // release it so the reader's drain of that ring can finish
 #endif
