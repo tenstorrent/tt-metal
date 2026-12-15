@@ -1,4 +1,4 @@
-- name: "K3.1 and GLM CMD_STREAM versus ordinary, 16 clocks and three chunk sizes with streaming combine"
+- name: "Clock response to trace spacing, 16 clocks, ordinary and CMD_STREAM"
   fabric_profile: torus_xy
   cmd: |
     mkdir -p "$PREFILL_SUMMARIES/routed_profiles"
