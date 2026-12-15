@@ -6,8 +6,8 @@
 
 // Split PADGRID of the codegen conv2d: where a PadPlan's clusters and
 // its output's shards go on the grid (padgrid_slots, padgrid_cores, band_placement, holders_of,
-// padgrid_output_memory_config), the head-first wave decision, and the compaction's piece table
-// (row_pieces). The program itself is Conv2dCodegenPadgridProgramFactory (conv2d_codegen_program_factory.hpp).
+// padgrid_output_memory_config) and the head-first wave decision. The program itself is
+// Conv2dCodegenPadgridProgramFactory (conv2d_codegen_program_factory.hpp).
 
 #include <cstdint>
 #include <optional>
@@ -43,9 +43,6 @@ std::vector<CoreCoord> padgrid_cores(const Plan& plan, const CoreCoord& grid);
 std::optional<std::vector<CoreCoord>> holders_of(const Plan& plan, const std::vector<CoreCoord>& cores);
 
 tt::tt_metal::MemoryConfig padgrid_output_memory_config(const Plan& plan, const CoreCoord& grid);
-
-// The most pieces of the compaction a padded tile-row of the plan has (the writer's piece table a tile-row).
-i64 row_pieces(const Plan& plan);
 
 // The head-first wave's runtime arguments: its packed words a member.
 inline const std::vector<std::string> kHeadWaveArgs = {"wmc_head", "wmc_rc0", "wmc_rc1", "wmc_rc2"};

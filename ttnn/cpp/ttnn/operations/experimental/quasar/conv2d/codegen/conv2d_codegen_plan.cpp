@@ -1357,7 +1357,7 @@ i64 Plan::compact_landing() const {
                 i64 length = std::min(g.w_out - j, kTile - r);
                 i64 o = n * g.h_out * g.w_out + row * g.w_out + j;
                 while (length) {
-                    const i64 piece = std::min({length, 16 - r % 16, 16 - o % 16});
+                    const i64 piece = std::min({length, kFace - r % kFace, kFace - o % kFace});
                     landed[o / shard_rows] += 2 * n_b() * g_n;
                     mine += 2 * n_b();
                     r += piece;
@@ -1373,6 +1373,36 @@ i64 Plan::compact_landing() const {
         most = std::max(most, writes);
     }
     return std::max(most, issued);
+}
+
+i64 Plan::row_pieces() const {
+    const Geometry& g = geo;
+    i64 most = 1;
+    for (i64 p = 0; p < m_pad_t(); ++p) {
+        const i64 n = p * kTile / img_out();
+        const i64 q0 = p * kTile - n * img_out();
+        i64 r = 0;
+        i64 count = 0;
+        while (r < kTile) {
+            const i64 row = (q0 + r) / wp;
+            const i64 j = (q0 + r) % wp;
+            if (j >= g.w_out) {
+                r += wp - j;
+                continue;
+            }
+            i64 length = std::min(g.w_out - j, kTile - r);
+            i64 o = n * g.h_out * g.w_out + row * g.w_out + j;
+            while (length) {
+                const i64 piece = std::min({length, kFace - r % kFace, kFace - o % kFace});
+                ++count;
+                r += piece;
+                o += piece;
+                length -= piece;
+            }
+        }
+        most = std::max(most, count);
+    }
+    return most;
 }
 
 i64 Plan::stair_len() const {
@@ -1413,8 +1443,6 @@ double Plan::stair_engine_weight() const {
 double Plan::slot_engine_weight() const {
     return static_cast<double>(rounds_per_group * m_b * geo.k_t() * n_b()) * snake_weight(n_sub());
 }
-
-bool Plan::stair_better() const { return n_b() >= 2 && stair_tiles() < rounds_per_group * m_b * n_b(); }
 
 double Plan::compact_exposed() const {
     if (!stair) {
@@ -2174,14 +2202,36 @@ i64 padded_pitch(const Geometry& geo) {
     return ceil_div(need, step) * step;
 }
 
-std::optional<Plan> choose_padgrid_plan(const Geometry& geo, i64 num_clusters, i64 budget, i64 grid_x) {
+// PADGRID's plans of a call: `slots`, the best plan in the slots' form, on which the rule decides between PADGRID and
+// the base design, and `best`, the plan the call runs: the better of `slots` and the best plan in the STAIR form.
+struct PadgridPlans {
+    Plan slots;
+    Plan best;
+};
+
+// The cuts of the padded grid into M groups, for each split of the channel tiles: whole rounds, whole images where an
+// image is not whole rounds (regime IMG), and, for STAIR alone, any number of tile-rows a group (a STAIR pass takes
+// tiles, not rounds, so its groups need not be whole rounds). Each cut is ranked in the slots' form by (limit,
+// clusters, -N_b) and, where the kernels' tables hold the plan (a NEO's passes, a tile-row's pieces), in the STAIR
+// form by the same key.
+std::optional<PadgridPlans> choose_padgrid_plans(const Geometry& geo, i64 num_clusters, i64 budget, i64 grid_x) {
     const i64 wp = padded_pitch(geo);
     Plan probe = base_plan(geo, 1, 1, 1, 2, false, true, grid_x);
     probe.kind = PlanKind::Pad;
     probe.wp = wp;
     probe.grid_cores = num_clusters;
     const i64 r_m = probe.num_rounds();
-    std::optional<std::pair<std::tuple<double, i64, i64>, Plan>> best;
+    const i64 m_pad_t = probe.m_pad_t();
+    const i64 round_rows = kCompute * 2;
+    // STAIR's writer holds a pass's tile-rows of pieces: the call's most pieces a tile-row must fit its table.
+    const bool stair_fits = probe.row_pieces() <= kPadgridStairRowPieces;
+    struct Cut {
+        i64 g_m, rounds_per_group, group_rows;
+        bool stair_only;
+    };
+    using Key = std::tuple<double, i64, i64>;
+    std::optional<std::pair<Key, Plan>> best_slots;
+    std::optional<std::pair<Key, Plan>> best_stair;
     for (i64 g_n = 1; g_n <= geo.n_t(); ++g_n) {
         if (geo.n_t() % g_n || g_n > num_clusters) {
             continue;
@@ -2190,53 +2240,65 @@ std::optional<Plan> choose_padgrid_plan(const Geometry& geo, i64 num_clusters, i
         if (geo.k_t() * n_b * geo.tile_bytes > kRingCap) {
             continue;
         }
-        std::vector<std::tuple<i64, i64, i64>> cuts;  // (g_m, rounds_per_group, group_rows)
-        for (i64 g = 1; g <= num_clusters / g_n; ++g) {
-            const i64 rpg = ceil_div(r_m, g);
-            const std::tuple<i64, i64, i64> cut{ceil_div(r_m, rpg), rpg, 0};
-            if (std::find(cuts.begin(), cuts.end(), cut) == cuts.end()) {
+        std::vector<Cut> cuts;
+        auto add_cut = [&](const Cut& cut) {
+            const bool seen = std::any_of(cuts.begin(), cuts.end(), [&](const Cut& c) {
+                return c.g_m == cut.g_m && c.rounds_per_group == cut.rounds_per_group && c.group_rows == cut.group_rows;
+            });
+            if (!seen) {
                 cuts.push_back(cut);
             }
+        };
+        for (i64 g = 1; g <= num_clusters / g_n; ++g) {
+            const i64 rpg = ceil_div(r_m, g);
+            add_cut({ceil_div(r_m, rpg), rpg, 0, false});
         }
         const i64 img_t = probe.img_out() / kTile;
         for (i64 i = 1; i <= geo.n; ++i) {
             const i64 rows = i * img_t;
             const i64 g_m = ceil_div(geo.n, i);
-            if (rows % (kCompute * 2) && g_m * g_n <= num_clusters) {
-                cuts.emplace_back(g_m, ceil_div(rows, kCompute * 2), rows);
+            if (rows % round_rows && g_m * g_n <= num_clusters) {
+                add_cut({g_m, ceil_div(rows, round_rows), rows, false});
             }
         }
-        for (const auto& [g_m, rpg, rows] : cuts) {
-            Plan plan = base_plan(geo, g_m, g_n, rpg, 2, false, true, grid_x);
+        for (i64 g = 1; g <= num_clusters / g_n; ++g) {
+            const i64 rows = ceil_div(m_pad_t, g);
+            if (rows % round_rows) {
+                add_cut({ceil_div(m_pad_t, rows), ceil_div(rows, round_rows), rows, true});
+            }
+        }
+        for (const Cut& cut : cuts) {
+            Plan plan = base_plan(geo, cut.g_m, g_n, cut.rounds_per_group, 2, false, true, grid_x);
             plan.kind = PlanKind::Pad;
             plan.wp = wp;
             plan.grid_cores = num_clusters;
-            plan.group_rows_pad = rows;
+            plan.group_rows_pad = cut.group_rows;
             if (!plan.wmc()) {
                 continue;
             }
             if (plan.band_bytes() > kRingCap) {
                 continue;
             }
-            if (plan.footprint_bytes() > budget) {
-                continue;
+            if (!cut.stair_only && plan.footprint_bytes() <= budget) {
+                const Key key{plan.limit(), plan.clusters(), -n_b};
+                if (!best_slots || key < best_slots->first) {
+                    best_slots = std::make_pair(key, plan);
+                }
             }
-            const std::tuple<double, i64, i64> key{plan.limit(), plan.clusters(), -n_b};
-            if (!best || key < best->first) {
-                best = std::make_pair(key, plan);
+            plan.stair = true;
+            if (stair_fits && plan.stair_passes() <= kPadgridStairMaxPasses && plan.footprint_bytes() <= budget) {
+                const Key key{plan.limit(), plan.clusters(), -n_b};
+                if (!best_stair || key < best_stair->first) {
+                    best_stair = std::make_pair(key, plan);
+                }
             }
         }
     }
-    if (!best) {
+    if (!best_slots) {
         return std::nullopt;
     }
-    // STAIR is layered on the plan the rule chose by the slots' terms, where it gives the busiest NEO fewer tiles in
-    // passes the compute kernel's table holds.
-    Plan chosen = best->second;
-    if (chosen.stair_better() && chosen.stair_passes() <= kPadgridStairMaxPasses) {
-        chosen.stair = true;
-    }
-    return chosen;
+    const bool stair = best_stair && best_stair->first < best_slots->first;
+    return PadgridPlans{best_slots->second, stair ? best_stair->second : best_slots->second};
 }
 
 double op_land_pad(const Plan& plan) {
@@ -2257,18 +2319,16 @@ std::optional<Plan> padgrid_choice(
     if (padgrid_reason(geo)) {
         return std::nullopt;
     }
-    auto plan = choose_padgrid_plan(geo, num_clusters, budget, grid_x);
-    if (!plan) {
+    const auto plans = choose_padgrid_plans(geo, num_clusters, budget, grid_x);
+    if (!plans) {
         return std::nullopt;
     }
     if (!theirs) {
-        return plan;
+        return plans->best;
     }
-    // The rule's decision is the slots' form's (STAIR only makes PADGRID faster).
-    Plan slots = *plan;
-    slots.stair = false;
-    if (slots.limit() + kPadgridFixedTiles < std::max(theirs->unit_limit(), op_land_pad(*theirs))) {
-        return plan;
+    // The rule decides between the designs on the slots' form; STAIR is taken only where it makes PADGRID faster.
+    if (plans->slots.limit() + kPadgridFixedTiles < std::max(theirs->unit_limit(), op_land_pad(*theirs))) {
+        return plans->best;
     }
     return std::nullopt;
 }

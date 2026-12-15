@@ -73,6 +73,10 @@ inline constexpr i64 kWmcDramReaders = 6;
 // PADGRID's STAIR: the most passes a NEO runs. The compute kernel keeps a table of them (it is built with the cap,
 // stair_max_passes, and checks that the table fits its stack).
 inline constexpr i64 kPadgridStairMaxPasses = 8;
+// PADGRID's STAIR: the most pieces of the compaction a padded tile-row may have (Plan::row_pieces). The writer keeps a
+// pass's tile-rows of pieces a thread (it is built with the cap, stair_row_pieces, and checks that the tables of the
+// longest pass fit its data segment).
+inline constexpr i64 kPadgridStairRowPieces = 10;
 inline constexpr i64 kMinWindowDepthBlocks = 1;
 inline constexpr i64 kWmcSelfMax = 1;
 
@@ -151,10 +155,11 @@ struct Plan {
     bool out_dram = false;
     bool weight_mcast = false;
     i64 grid_x = 0;
-    // PADGRID (the slots' dealing: the rule decides on it); STAIR: the group's tiles dealt to the NEOs as runs of one
-    // staircase path; head_first: the plan as the head-first wave reads it (its own shares,
-    // readers, pipe and bias injector: head_rows, head_readers, wmc_pipe, wmc_bias_inject), set by the program factory
-    // only
+    // PADGRID: wp, the padded row's sticks; group_rows_pad, an M group's padded tile-rows where they are not whole
+    // rounds (whole images, or a cut of STAIR's own), else 0; stair, the group's tiles dealt to the NEOs as passes of
+    // one staircase path (STAIR) instead of the slots of its rounds. head_first: the plan as the head-first wave reads
+    // it (its own shares, readers, pipe and bias injector: head_rows, head_readers, wmc_pipe, wmc_bias_inject), set by
+    // the program factory only
     i64 wp = 0, grid_cores = 0, group_rows_pad = 0;
     bool stair = false;
     bool head_first = false;
@@ -294,6 +299,8 @@ struct Plan {
     i64 reach() const;
     i64 padded_base(i64 p) const;
     i64 compact_landing() const;
+    // The most pieces of the compaction a padded tile-row of the plan has (the writer's piece table a tile-row)
+    i64 row_pieces() const;
     // STAIR: a whole group's path of group_tile_rows() x n_b() tiles in passes of stair_len() tiles, dealt to the NEOs
     // in turn (NEO t's pass u is the path's pass u * C() + t). stair_len: the length, at most DEST's tiles, that costs
     // the busiest NEO least, a pass's fixed work included. The busiest NEO is the first: its passes (stair_passes), the
@@ -306,7 +313,6 @@ struct Plan {
     i64 stair_group_passes(i64 m) const;
     double stair_engine_weight() const;
     double slot_engine_weight() const;
-    bool stair_better() const;
     double compact_exposed() const;
     i64 out_block() const { return stair ? stair_len() : m_b * n_b(); }
     // [(first input stick, sticks)] of M group m's band that its reader reads, and {input shard core: bytes} of them

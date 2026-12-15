@@ -96,15 +96,26 @@ void kernel_main() {
     [[maybe_unused]] constexpr uint32_t blk = M_b * N_b;
     constexpr uint32_t ROWS = 32, FACE_ROWS = 16;
     [[maybe_unused]] constexpr uint32_t one_packet = NOC_MAX_BURST_SIZE;  // a piece is at most 16 face rows
+    // The threads' piece tables' share of the kernel's 4 KB data segment.
+    constexpr uint32_t TABLE_BYTES = 3072;
 #ifdef CONV2D_PADGRID_STAIR
     constexpr uint32_t L = get_arg(args::stair_len);
     constexpr uint32_t SLOTS = L;  // a STAIR pass's tile-rows (a new one where a tile's is not the previous tile's)
+    // The host takes STAIR for a plan of at most stair_row_pieces pieces a tile-row (kPadgridStairRowPieces), whatever
+    // its passes' length: the tables of the longest pass, DEST's tiles, must fit with that many.
+    constexpr uint32_t MAX_PASS_TILES = 8;
+    constexpr uint32_t row_pieces_cap = get_arg(args::stair_row_pieces);
+    static_assert(L <= MAX_PASS_TILES, "a pass is at most DEST's tiles");
+    static_assert(row_pieces <= row_pieces_cap, "the plan's pieces a tile-row must be within the host's cap");
+    static_assert(
+        W * MAX_PASS_TILES * (row_pieces_cap * sizeof(Piece) + 2 * sizeof(uint64_t)) <= TABLE_BYTES,
+        "the host's cap of pieces a tile-row must fit the piece tables of the longest pass");
 #else
     constexpr uint32_t SLOTS = M_b;  // a unit's tile-rows
 #endif
     static_assert(
-        W * SLOTS * (row_pieces * sizeof(Piece) + 2 * sizeof(uint64_t)) <= 3072,
-        "the threads' piece tables fit the kernel's 4 KB data segment");
+        W * SLOTS * (row_pieces * sizeof(Piece) + 2 * sizeof(uint64_t)) <= TABLE_BYTES,
+        "the threads' piece tables must fit their share of the kernel's data segment");
 
     const uint32_t num_rounds = get_arg(args::num_rounds);
     // The M group's first padded tile-row and its tile-rows (whole rounds, or whole images: the host's regime IMG).
