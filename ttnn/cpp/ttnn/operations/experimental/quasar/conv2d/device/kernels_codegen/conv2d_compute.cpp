@@ -58,6 +58,10 @@
 // (k_tile_block: the order of matmul_block with ct_dim = N_b), the two-tile-row units walk a snake over their 2 x N_b
 // accumulators. compute_kernel_lib::tilize can only tilize into a ring (through DEST and the packer), and both
 // matmul_tiles and matmul_block unpack in0 only from a tiled ring.
+// The two-tile-row units take their bias through the same API (mm_tilize_in0_bcast_row: a channel tile's bias loaded
+// once for the accumulators of both tile-rows, under the product's set-up), so they set the product up once a kernel
+// and a pass begins with its bias and goes straight on to its products. unary_bcast<ROW> loads the bias once an
+// accumulator and needs an init of its own and the product's again after it, every pass.
 //
 // The output ring (Conv2dCodegenProgramFactory): with the output in L1, cb_out_tiles is BLOCKED; with g_n = 1 it is the
 // output's own shard (borrowed), a block = one unit, and the NEOs pack the output in place: with several subblocks or
@@ -346,6 +350,12 @@ void kernel_main() {
     if constexpr (activation == ACT_RELU) {
         out_relu(true);  // the packer's ReLU, never turned off
     }
+    // The product is set up once for the kernel, on the unpackers' formats of the startup above: nothing between two
+    // passes changes it (the bias broadcast runs under it).
+    mm_tilize_in0_init(dfb::cb_window_rows, dfb::cb_weight, window_row_pitch<entry_tiles>());
+#ifdef CONV2D_HAS_BIAS
+    mm_tilize_in0_bcast_row_init(dfb::cb_window_rows, dfb::cb_weight, dfb::cb_bias);
+#endif
 
     uint32_t q = 0, landed = 0;  // the wave's shares waited for (unit 0, subblock 0)
     for (uint32_t u = 0; u < num_rounds; ++u) {
@@ -372,15 +382,14 @@ void kernel_main() {
             tile_regs_acquire();
 #ifdef CONV2D_HAS_BIAS
             // The bias row broadcast down the 32 rows of every accumulator: an exact copy, onto which the product adds.
-            unary_bcast_init<BroadcastType::ROW>(dfb::cb_bias);
-            for (uint32_t i = 0; i < M_b; ++i) {
-                for (uint32_t d = 0; d < N_sub; ++d) {
-                    unary_bcast<BroadcastType::ROW>(dfb::cb_bias, col0 + d, i * N_sub + d);
-                }
+            // A channel tile's bias is loaded once for the accumulators of both tile-rows, and the product's set-up
+            // stays as it is: the window's unpacker reads the bias in between.
+            mm_tilize_in0_bcast_row_begin(dfb::cb_bias);
+            for (uint32_t d = 0; d < N_sub; ++d) {
+                mm_tilize_in0_bcast_row(dfb::cb_bias, col0 + d, d, N_sub, M_b);
             }
+            mm_tilize_in0_bcast_row_end(dfb::cb_window_rows);
 #endif
-            reconfig_data_format<SrcOrder::Reverse>(dfb::cb_window_rows, dfb::cb_weight);
-            mm_tilize_in0_init(dfb::cb_window_rows, dfb::cb_weight, window_row_pitch<entry_tiles>());
             const uint32_t pass_w0 = unit_w0 + col0 * s_wt;  // the weight at the pass's first channel
             for (uint32_t k = 0; k < K_t; ++k) {
                 if (u == 0 && s == 0 && (k + 1) * N_b > landed) {  // the share holding weight tile-row k
@@ -533,6 +542,12 @@ void kernel_main() {
     if constexpr (activation == ACT_RELU) {
         out_relu(true);  // the packer's ReLU, never turned off
     }
+    // The product is set up once for the kernel, on the unpackers' formats of the startup above (and again where a
+    // unit's high K tiles re-aimed the weight's unpacker, below): the bias broadcast runs under it.
+    mm_tilize_in0_init(dfb::cb_window_rows, dfb::cb_weight, window_row_pitch<entry_tiles>());
+#ifdef CONV2D_HAS_BIAS
+    mm_tilize_in0_bcast_row_init(dfb::cb_window_rows, dfb::cb_weight, dfb::cb_bias);
+#endif
 
     uint32_t q = 0, landed = 0;  // the wave's shares waited for (unit 0)
     for (uint32_t u = 0; u < num_rounds; ++u) {
@@ -542,17 +557,21 @@ void kernel_main() {
         }
 #endif
         tile_regs_acquire();
-#ifdef CONV2D_HAS_BIAS
-        // The bias row broadcast down the 32 rows of every accumulator: an exact copy, onto which the product adds.
-        unary_bcast_init<BroadcastType::ROW>(dfb::cb_bias);
-        for (uint32_t i = 0; i < M_b; ++i) {
-            for (uint32_t d = 0; d < N_b; ++d) {
-                unary_bcast<BroadcastType::ROW>(dfb::cb_bias, d, i * N_b + d);
-            }
+#ifdef CONV2D_W_ONLY
+        if (u != 0) {  // the unit before ended on the slice's high ring: the unpackers back at cb_weight
+            mm_tilize_in0_init(dfb::cb_window_rows, dfb::cb_weight, window_row_pitch<entry_tiles>());
         }
 #endif
-        reconfig_data_format<SrcOrder::Reverse>(dfb::cb_window_rows, dfb::cb_weight);
-        mm_tilize_in0_init(dfb::cb_window_rows, dfb::cb_weight, window_row_pitch<entry_tiles>());
+#ifdef CONV2D_HAS_BIAS
+        // The bias row broadcast down the 32 rows of every accumulator: an exact copy, onto which the product adds.
+        // A channel tile's bias is loaded once for the accumulators of both tile-rows, and the product's set-up stays
+        // as it is: the window's unpacker reads the bias in between.
+        mm_tilize_in0_bcast_row_begin(dfb::cb_bias);
+        for (uint32_t d = 0; d < N_b; ++d) {
+            mm_tilize_in0_bcast_row(dfb::cb_bias, d, d, N_b, M_b);
+        }
+        mm_tilize_in0_bcast_row_end(dfb::cb_window_rows);
+#endif
         // Where the unit's weight lies, taken once a unit (the tap's entries once a tap) and not once a K tile, as in
         // the one-entry unit: the weight ring in use (its front, its stride, the K tile of its first
         // tile). The ring cursors move with the pops alone: the window's after a tap, the weight's at the kernel's end.
