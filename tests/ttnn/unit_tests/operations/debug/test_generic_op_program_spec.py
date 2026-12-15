@@ -10,7 +10,6 @@ compiled program with new tensors and argument values), the checks every call ru
 the mesh form, preparation without dispatch, and the hash the program cache keys on.
 """
 
-import os
 import pathlib
 import sys
 
@@ -516,8 +515,6 @@ def test_two_compute_threads_on_quasar(device):
 
 def test_sharded_typecast_on_borrowed_buffers(device):
     """Both buffers sit on the tensors' own L1 shards, as in ttnn's sharded typecast."""
-    if "quasar" in ttnn.get_arch_name() and os.environ.get("TT_METAL_SIMULATOR"):
-        pytest.skip("ttsim's Quasar model cannot pack bfloat16 into float32 yet")
     shape = (1, 1, 64, 64)
     memory_config = ttnn.create_sharded_memory_config(
         shape, core_grid=ttnn.CoreGrid(y=1, x=2), strategy=ttnn.ShardStrategy.HEIGHT
@@ -572,7 +569,11 @@ def test_sharded_typecast_on_borrowed_buffers(device):
                     "in_data_format": float16_b,
                     "out_data_format": float32,
                 },
-                hw_config=E.ComputeHardwareConfig(),
+                # A FLOAT32 output takes a 32-bit Dest, as in ttnn.typecast: Quasar's packer can't write a 16-bit Dest
+                # into a Float32 tile. The self-looped float32 output then needs an unpack mode.
+                hw_config=E.ComputeHardwareConfig(
+                    enable_32_bit_dest=True, unpack_modes={"out": E.UnpackMode.UnpackToSrc}
+                ),
             ),
         ],
         dataflow_buffers=[

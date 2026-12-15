@@ -117,6 +117,7 @@ def test_sfpu_ema_quasar(
         "test_name": "sources/quasar/sfpu_ema_quasar_test.cpp",
         "formats": formats,
         "templates": [
+            LOOP_FACTOR(loop_factor),
             MATH_OP(mathop=MathOperation.Ema),
             DATA_COPY_TYPE(DataCopyType.A2D),
             UNPACKER_ENGINE_SEL(UnpackerEngine.UnpA),
@@ -128,7 +129,6 @@ def test_sfpu_ema_quasar(
             TILE_COUNT(time_tiles),
             NUM_FACES(MAX_NUM_FACES),
             TEST_FACE_DIMS(),
-            LOOP_FACTOR(loop_factor),
         ],
         "variant_stimuli": StimuliConfig(
             device_src_A,

@@ -155,13 +155,14 @@ void bind_all_gather_minimal_matmul_async(nb::module_& mod) {
 
         transpose_core_grid : Optional[bool], default: None
             Pins the core-grid orientation: True transposes (M on grid.x), False does not (M on grid.y).
-            None keeps the `force_transpose or M > N` rule. Pin it when the same program must serve
+            None keeps the `force_transpose or M > N` rule (on Fabric2D `force_transpose` alone: the M > N
+            rule does not apply). Pin it when the same program must serve
             several row counts M: the program cache ignores M, so a pinned orientation keeps one
             cache entry per layer while the rule would re-orient (and rebuild) once M crosses N.
 
         use_mcast : bool, default: False
             Each input block reaches its whole row or column of the matmul grid in one NoC multicast instead of a
-            core-to-core relay. Independent of the fabric config; not supported with FSDP.
+            core-to-core relay. Not supported with FSDP, nor on the transposed grid on Fabric2D.
 
         gather_in1 : bool, default: False
             Gather in1 instead of in0. `weight_tensor` is then in1, [..., K / n, N], sharded along dim -2 over
