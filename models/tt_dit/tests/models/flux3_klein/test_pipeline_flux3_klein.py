@@ -84,28 +84,34 @@ _TRACED = {"l1_small_size": 65536, "trace_region_size": TRACE_REGION_BYTES}
 
 @pytest.mark.timeout(3600)
 @pytest.mark.parametrize(
-    ("mesh_device", "device_params", "sp_axis", "tp_axis", "topology"),
+    ("mesh_device", "device_params", "sp_axis", "tp_axis", "topology", "sp_ring", "fused_proj_out"),
     [
-        ((4, 8), {**ring_params_8k, **_TRACED}, 1, 0, None),  # SP8 x TP4 on the whole Galaxy
-        ((4, 2), {**ring_params_8k, **_TRACED}, 0, 1, None),  # a DP4 group
-        (
-            (2, 2),
-            {**line_params_8k, **_TRACED},
-            0,
-            1,
-            ttnn.Topology.Linear,
-        ),  # a DP8 group: its TP pair rings the fused proj_out
+        ((4, 8), {**ring_params_8k, **_TRACED}, 1, 0, None, True, True),  # SP8 x TP4 on the whole Galaxy
+        ((4, 2), {**ring_params_8k, **_TRACED}, 0, 1, None, True, False),  # a DP4 group: proj_out unfused on its pair
+        # a DP8 group: lines, but the TP pair's reduce-scatter rings the fused proj_out
+        ((2, 2), {**line_params_8k, **_TRACED}, 0, 1, ttnn.Topology.Linear, False, True),
     ],
     indirect=["mesh_device", "device_params"],
     ids=["sp8_tp4", "sp4_tp2", "sp2_tp2"],
 )
 def test_traced_request_matches_eager(
-    *, mesh_device: ttnn.MeshDevice, sp_axis: int, tp_axis: int, topology: ttnn.Topology | None
+    *,
+    mesh_device: ttnn.MeshDevice,
+    sp_axis: int,
+    tp_axis: int,
+    topology: ttnn.Topology | None,
+    sp_ring: bool,
+    fused_proj_out: bool,
 ) -> None:
     """A text-only distilled 1024 request: traced, its image matches the eager one, and its second request replays with
-    no new programs."""
+    no new programs. Each case first checks it runs its group's CCL path (a 4x2 block whose SP axis does not wrap would
+    test a line instead of DP4's ring)."""
     pipeline = Flux3KleinPipeline.create(mesh_device, sp_axis=sp_axis, tp_axis=tp_axis, topology=topology, trace=True)
     try:
+        ring = ttnn.Topology.Ring if sp_ring else ttnn.Topology.Linear
+        assert pipeline._ccl.get_topology(sp_axis) == ring, f"SP axis {sp_axis} is not {ring}"
+        block = pipeline._transformers["distilled"].single_blocks[0]
+        assert block.fuses_proj_out == fused_proj_out
         pipeline.warmup(sizes=(1024,))
         request = Flux3KleinRequest(PROMPT, width=1024, height=1024, seed=0)
         pipeline._trace = False
