@@ -213,6 +213,14 @@ public:
         return std::nullopt;
     }
 
+    std::vector<uint64_t> peer_chips() const {
+        std::vector<uint64_t> out;
+        for (const auto& r : peer_rx) {
+            out.push_back(r.asic);
+        }
+        return out;
+    }
+
     // Both hosts need the same cable and traversal order because each connect blocks until its peer joins.
     std::vector<size_t> cables() const {
         std::map<std::pair<uint64_t, uint64_t>, std::pair<uint32_t, size_t>> best;
@@ -557,10 +565,7 @@ TEST(InterDomain, CleanupAfterReceiverHang) {
     const auto cables = d.cables();
     ASSERT_FALSE(cables.empty()) << "no cable to domain " << d.peer;
     const size_t cable = cables.front();
-    std::vector<uint64_t> peer_chips;
-    for (const auto& r : d.peer_rx) {
-        peer_chips.push_back(r.asic);
-    }
+    const auto peer_chips = d.peer_chips();
     d.connect_all(cables);
     d.clear_rx();
     d.step("connected");
@@ -668,10 +673,7 @@ TEST(InterDomain, ReconnectAfterStaleCredit) {
     const auto cables = d.cables();
     ASSERT_FALSE(cables.empty()) << "no cable to domain " << d.peer;
     const size_t cable = cables.front();
-    std::vector<uint64_t> peer_chips;
-    for (const auto& r : d.peer_rx) {
-        peer_chips.push_back(r.asic);
-    }
+    const auto peer_chips = d.peer_chips();
     d.connect_all(cables);
     d.step("connected");
     if (d.is_failed()) {
@@ -750,10 +752,7 @@ void sender_ignores_credit_count(bool from_exit_chip, uint32_t count) {
     const auto cables = d.cables();
     ASSERT_FALSE(cables.empty()) << "no cable to domain " << d.peer;
     const size_t cable = cables.front();
-    std::vector<uint64_t> peer_chips;
-    for (const auto& r : d.peer_rx) {
-        peer_chips.push_back(r.asic);
-    }
+    const auto peer_chips = d.peer_chips();
     d.connect_all(cables);
     d.clear_rx();
     d.step("connected");
@@ -1245,10 +1244,7 @@ TEST(InterDomain, DisconnectInDrainLeavesThePortConnectable) {
     const auto cables = d.cables();
     ASSERT_FALSE(cables.empty()) << "no cable to domain " << d.peer;
     const size_t cable = cables.front();
-    std::vector<uint64_t> peer_chips;
-    for (const auto& r : d.peer_rx) {
-        peer_chips.push_back(r.asic);
-    }
+    const auto peer_chips = d.peer_chips();
     const auto expect_disconnect_untouched = [&] {
         for (size_t i : cables) {
             const auto was = get_inter_domain_control(d.ports[i]);
@@ -1293,6 +1289,76 @@ TEST(InterDomain, DisconnectInDrainLeavesThePortConnectable) {
     d.step("landed", std::to_string(landed));
     if (!d.is_failed()) {
         EXPECT_EQ(std::stoul(d.peer_text("landed")), sent);
+    }
+    for (size_t i : cables) {
+        disconnect_inter_domain(d.ports[i]);
+    }
+    d.step("done");
+    d.close();
+}
+
+TEST(InterDomain, WorkerSendsIntoDrain) {
+    START_OR_SKIP(d);
+    const auto cables = d.cables();
+    ASSERT_FALSE(cables.empty()) << "no cable to domain " << d.peer;
+    const size_t cable = cables.front();
+    const auto& port = d.ports[cable];
+    const auto peer_chips = d.peer_chips();
+    d.connect_all(cables);
+    d.step("connected");
+    if (d.is_failed()) {
+        d.set_routers(cables, RouterCommand::PAUSE);
+    }
+    d.step("hung");
+    if (!d.is_failed()) {
+        EXPECT_EQ(keys(d.cleanup(d.peer)), keys(d, cables));
+        expect_confirmed(d, cables);
+        const uint32_t dropped_before = get_inter_domain_control(port).sender_drained_packets;
+        const uint32_t sent = d.start_senders(cable, 0, true);
+        const uint32_t slots = MetalContext::instance()
+                                   .get_control_plane()
+                                   .get_router_connection_info(port.node, port.eth_chan, 0)
+                                   .num_buffers_per_channel;
+        ASSERT_GT(sent, slots) << "too few packets to fill the worker channel";
+        EXPECT_TRUE(d.finished_within(kFinishDeadline)) << "a worker sending into a router in DRAIN stalled";
+        EXPECT_TRUE(
+            d.control_when(
+                 port,
+                 [&](const InterDomainRouterControl& c) { return c.sender_drained_packets == dropped_before + sent; })
+                .has_value())
+            << port.node << ": dropped " << get_inter_domain_control(port).sender_drained_packets - dropped_before
+            << " of " << sent;
+        EXPECT_EQ(get_inter_domain_control(port).state, InterDomainState::DRAIN) << port.node;
+        EXPECT_THAT(
+            error_of([&] { connect_inter_domain(port, d.id, d.peer_end(cable)->md, std::chrono::seconds(5)); }),
+            HasSubstr("dropped packets after its drain was confirmed"));
+        EXPECT_EQ(keys(d.cleanup(d.peer)), keys(d, {cable}));
+        expect_confirmed(d, cables);
+    }
+    d.step("cleaned");
+    if (d.is_failed()) {
+        d.set_routers(cables, RouterCommand::RUN);
+        EXPECT_EQ(keys(d.cleanup(d.peer)), keys(d, cables));
+        expect_confirmed(d, cables);
+    }
+    d.clear_rx();
+    d.step("both-clean");
+    // the session starts where DRAIN left the worker channel
+    d.connect_all(cables);
+    d.step("reconnected");
+    uint32_t resent = 0;
+    if (!d.is_failed()) {
+        resent = d.start_senders(cable, 1, true);
+        EXPECT_TRUE(d.finished_within(kFinishDeadline)) << "traffic after the reconnect never finished";
+    }
+    d.step("resent");
+    uint32_t landed = 0;
+    if (d.is_failed()) {
+        landed = d.landed_when_still(peer_chips, 1);
+    }
+    d.step("landed", std::to_string(landed));
+    if (!d.is_failed()) {
+        EXPECT_EQ(std::stoul(d.peer_text("landed")), resent);
     }
     for (size_t i : cables) {
         disconnect_inter_domain(d.ports[i]);
@@ -1524,10 +1590,7 @@ TEST(InterDomain, ReconnectWhileThePeerStillSends) {
     ASSERT_FALSE(cables.empty()) << "no cable to domain " << d.peer;
     const size_t cable = cables.front();
     const auto& port = d.ports[cable];
-    std::vector<uint64_t> peer_chips;
-    for (const auto& r : d.peer_rx) {
-        peer_chips.push_back(r.asic);
-    }
+    const auto peer_chips = d.peer_chips();
     d.connect_all(cables);
     d.clear_rx();
     d.step("connected");
