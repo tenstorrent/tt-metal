@@ -8,6 +8,12 @@ import pytest
 import ttnn
 import torch.nn as nn
 from tests.ttnn.utils_for_testing import check_with_pcc
+from tests.ttnn.utils.docstring_support import (
+    check_readable,
+    docstring_dtype_layout_params,
+    docstring_interleaved_buffer_type_params,
+    interleaved_memory_config,
+)
 from tt_py_test_utils_common.utility_functions import skip_with_watcher
 
 pytestmark = pytest.mark.use_module_device
@@ -960,3 +966,44 @@ def test_prepare_conv3d_weights_rejects_zero_alignment(device, expect_error):
         ttnn.experimental.prepare_conv3d_weights(
             weight_tensor=weight, groups=1, C_in_block=32, alignment=0, device=device
         )
+
+
+# Docstring-driven test: runs ttnn.experimental.conv3d on every input dtype, layout and interleaved buffer type its
+# docstring lists, and compares the result with torch.
+@pytest.mark.parametrize("buffer_type", docstring_interleaved_buffer_type_params(ttnn.experimental.conv3d))
+@pytest.mark.parametrize(
+    "dtype, layout", docstring_dtype_layout_params(ttnn.experimental.conv3d, "Supported input dtypes and layouts")
+)
+def test_conv3d_docstring_supported_inputs(device, dtype, layout, buffer_type):
+    """Host weights in the torch.nn.Conv3d format, which the op prepares on the device, and a [1, out_channels] TILE
+    bias, both in the input's dtype. The output is ROW_MAJOR, in the input's dtype."""
+    check_readable(dtype, layout, buffer_type)
+    torch.manual_seed(0)
+    in_channels, out_channels = 32, 32
+    x = torch.randn(1, in_channels, 4, 8, 8)
+    w = torch.randn(out_channels, in_channels, 3, 3, 3)
+    b = torch.randn(out_channels)
+    input_tensor = ttnn.from_torch(
+        x.permute(0, 2, 3, 4, 1),
+        dtype=dtype,
+        layout=layout,
+        device=device,
+        memory_config=interleaved_memory_config(buffer_type),
+    )
+
+    output = ttnn.experimental.conv3d(
+        input_tensor=input_tensor,
+        weight_tensor=ttnn.from_torch(w, dtype=dtype),
+        device=device,
+        bias_tensor=ttnn.from_torch(b.reshape(1, -1), dtype=dtype, layout=ttnn.TILE_LAYOUT, device=device),
+        dtype=dtype,
+        output_channels=out_channels,
+        kernel_size=(3, 3, 3),
+        padding=(1, 1, 1),
+    )
+
+    assert output.dtype == dtype
+    assert output.layout == ttnn.ROW_MAJOR_LAYOUT
+    result = ttnn.to_torch(output).float().permute(0, 4, 1, 2, 3)
+    passed, message = check_with_pcc(torch.nn.functional.conv3d(x, w, b, padding=1), result, pcc=0.99)
+    assert passed, message
