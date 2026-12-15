@@ -11,8 +11,6 @@ Full-grid attention must match bit for bit. Overlapping attention with a pre-sen
 changes the core count and reduction order, so that case uses the pre-send tolerance.
 """
 
-import gc
-
 import pytest
 import torch
 from loguru import logger
@@ -44,11 +42,11 @@ def _bitwise_failure(expected, actual, layer):
     return None
 
 
-def _attention_outputs(stage, presend: bool):
+def _attention_outputs(case, presend: bool):
     """Capture each layer's query and attention output before the buffers are reused."""
     recorded = {}
     for layer in LOOP_LAYERS:
-        mla = stage.layers[layer]
+        mla = case.mla_by_layer[layer]
         original = mla._finish_sparse_chunked_attn
 
         def wrapper(*, tt_q, _layer=layer, _original=original, **kw):
@@ -60,23 +58,23 @@ def _attention_outputs(stage, presend: bool):
         mla._finish_sparse_chunked_attn = wrapper
     try:
         for layer in LOOP_LAYERS:
-            free(stage.forward(layer, presend=presend))
-        ttnn.synchronize_device(stage.mesh)
+            free(case.forward(layer, presend=presend))
+        ttnn.synchronize_device(case.mesh)
     finally:
         for layer in LOOP_LAYERS:
-            del stage.layers[layer]._finish_sparse_chunked_attn
+            del case.mla_by_layer[layer]._finish_sparse_chunked_attn
     return recorded
 
 
-def _dense_reference(stage, layer, q_copy):
+def _dense_reference(case, layer, q_copy):
     """Run attention on the full cache slot with the original joint list."""
-    mla = stage.layers[layer]
+    mla = case.mla_by_layer[layer]
     slot = mla._cache_batch_idx(0, LOOP_LAYERS.index(layer))
-    seq_local = mla.indexer_indices_shape()[2] * stage.tp
-    kv = mla._gather_kvpe_prefix(stage.cache, slot, stage.capacity, block_cyclic_chunk_local=seq_local, metadata=None)
+    seq_local = mla.indexer_indices_shape()[2] * case.tp
+    kv = mla._gather_kvpe_prefix(case.cache, slot, case.capacity, block_cyclic_chunk_local=seq_local, metadata=None)
     joint = mla._two_bank._joint[1]
     out = mla._sparse_mla(q_copy, kv, joint, block_cyclic_chunk_local=seq_local, cache_batch_idx=None, compact=False)
-    ttnn.synchronize_device(stage.mesh)
+    ttnn.synchronize_device(case.mesh)
     return out
 
 
@@ -85,17 +83,17 @@ def _dense_reference(stage, layer, q_copy):
 @pytest.mark.parametrize("mesh_device, device_params", _mesh_params(), indirect=True)
 @pytest.mark.parametrize("presend", [False, True], ids=["inline", "presend"])
 @pytest.mark.parametrize("layer", [14, 62], ids=["L14", "L62"])
-def test_glm54_two_bank_dispatch_matches_dense_gather(mesh_device, device_params, layer, presend):
-    stage = build_two_bank_sparse_sdpa_perf_case(
-        mesh_device, GLM_1M_START, staged_topk_layer=layer, groups=(LOOP_LAYERS,)
+def test_glm54_two_bank_dispatch_matches_dense_gather(request, mesh_device, device_params, layer, presend):
+    case = build_two_bank_sparse_sdpa_perf_case(
+        request, mesh_device, GLM_1M_START, staged_topk_layer=layer, groups=(LOOP_LAYERS,)
     )
-    recorded = _attention_outputs(stage, presend)
+    recorded = _attention_outputs(case, presend)
     failures = []
     refs = {}
     outputs = {}
     for loop_layer in LOOP_LAYERS:
         q_copy, got = recorded[loop_layer]
-        ref = _dense_reference(stage, loop_layer, q_copy)
+        ref = _dense_reference(case, loop_layer, q_copy)
         refs[loop_layer] = _per_chip(ref)
         outputs[loop_layer] = _per_chip(got)
         mismatch = _bitwise_failure(refs[loop_layer], outputs[loop_layer], loop_layer)
@@ -128,8 +126,6 @@ def test_glm54_two_bank_dispatch_matches_dense_gather(mesh_device, device_params
         if _bitwise_failure(refs[other[loop_layer]], outputs[loop_layer], loop_layer) is None:
             failures.append(f"layer {loop_layer}: equals layer {other[loop_layer]}'s reference (control)")
     free([recorded[L][1] for L in LOOP_LAYERS])
-    stage.free()
-    gc.collect()
     assert not failures, "; ".join(failures)
 
 
@@ -153,7 +149,7 @@ DISPATCH_CEILINGS_US = {
 @pytest.mark.timeout(1800)
 @pytest.mark.parametrize("mesh_device, device_params", _mesh_params(), indirect=True)
 @pytest.mark.parametrize("layer", [14, 62], ids=["L14", "L62"])
-def test_glm54_two_bank_dispatch_perf(mesh_device, device_params, layer):
+def test_glm54_two_bank_dispatch_perf(request, mesh_device, device_params, layer):
     """Time the six dispatch steps as mean host time per traced replay.
 
     The joint list has 128 window entries and 2,048 top-k entries. Its width
@@ -164,17 +160,17 @@ def test_glm54_two_bank_dispatch_perf(mesh_device, device_params, layer):
     from models.demos.deepseek_v3_d_p.utils.smbus_telemetry import require_high_power
 
     require_high_power("GLM-5.4 two-bank dispatch perf")
-    stage = build_two_bank_sparse_sdpa_perf_case(
-        mesh_device, GLM_1M_START, staged_topk_layer=layer, groups=(LOOP_LAYERS,)
+    case = build_two_bank_sparse_sdpa_perf_case(
+        request, mesh_device, GLM_1M_START, staged_topk_layer=layer, groups=(LOOP_LAYERS,)
     )
     first = LOOP_LAYERS[0]
-    free(stage.forward(first))  # Build the joint list and record dispatches.
+    free(case.forward(first))  # Build the joint list and record dispatches.
     ttnn.synchronize_device(mesh_device)
-    mla = stage.layers[first]
+    mla = case.mla_by_layer[first]
     joint = mla._two_bank._joint[1]
-    storage = stage.cache.storage
+    storage = case.cache.storage
     plan = mla._sparse_dispatch_plan(joint, mla._pass2_prefix_rows, None)
-    slot = mla._sparse_dispatch_slot_kwargs(storage, mla._cache_batch_idx(0, 0), stage.metadata)
+    slot = mla._sparse_dispatch_slot_kwargs(storage, mla._cache_batch_idx(0, 0), case.metadata)
     plan_kw = dict(
         stripe_chunk=mla._dispatch_stripe_chunk,
         max_rows=mla._sparse_kv_gather_buffer.shape[2],
@@ -183,7 +179,7 @@ def test_glm54_two_bank_dispatch_perf(mesh_device, device_params, layer):
 
     # Prefill the compact buffer so attention can run independently.
     buffer = mla._kv_send(storage, mla._pass2_buffer(None), plan, Part.ALL, slot)
-    next_slot = mla._sparse_dispatch_slot_kwargs(storage, mla._cache_batch_idx(0, 1), stage.metadata)
+    next_slot = mla._sparse_dispatch_slot_kwargs(storage, mla._cache_batch_idx(0, 1), case.metadata)
     rows = mla.indexer_indices_shape()[2]  # query rows per chip after the head-to-sequence reshard
     n = mesh_device.get_num_devices()
     k_dim = mla.kv_lora_rank + mla.qk_rope_head_dim
@@ -205,7 +201,7 @@ def test_glm54_two_bank_dispatch_perf(mesh_device, device_params, layer):
             buffer,
             plan.compact_indices,
             mla.kv_lora_rank,
-            kv_format=stage.cache.format.sparse_sdpa_format,
+            kv_format=case.cache.format.sparse_sdpa_format,
             scale=mla.scale,
             k_chunk_size=k_chunk,
         )
@@ -238,7 +234,6 @@ def test_glm54_two_bank_dispatch_perf(mesh_device, device_params, layer):
         print(f"GLM-5.4 two-bank dispatch perf L{layer} {name}: {us:.1f} us")
     print(f"GLM-5.4 two-bank dispatch perf L{layer}: attention over {width} keys, k_chunk {k_chunk}")
     free(q)
-    stage.free()
     assert all(us > 0 for us in measured.values())
     ceilings = DISPATCH_CEILINGS_US.get(layer, {})
     over = [

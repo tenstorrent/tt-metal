@@ -1,11 +1,11 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Time one GLM-5.4 pass-2 attention layer on a 5,120-token chunk (8x4 Galaxy, scaled FP8).
+"""Time one GLM-5.4 pass-2 MLA Block on a 5,120-token chunk (8x4 Galaxy, scaled FP8).
 
-Each full layer builds a joint list. Only the first starts the chunk.
+Each full MLA Block builds a joint list. Only the first starts the chunk.
 Both shared roles reuse the list and incoming prefix. Only shared_presend
-overlaps attention with sending the next shared layer its prefix.
+overlaps attention with sending the next shared MLA Block its prefix.
 The shared_presend timings are informational until calibrated.
 
 Host timing uses the fastest of 10 calls after 10 warm-ups and one traced replay.
@@ -83,13 +83,13 @@ PERF_TARGETS_MS = {
 MARGIN_OVERRIDES: dict = {}
 
 
-def _ring_write_us(mesh_device, stage: TwoBankSparseSdpaPerfCase, iters: int = 5):
-    """Return the median device time in microseconds for each of the first layer's two ring writes."""
+def _ring_write_us(mesh_device, case: TwoBankSparseSdpaPerfCase, iters: int = 5):
+    """Return the median device time in microseconds for each of the first MLA Block's two ring writes."""
     first, second = [], []
 
     def run():
         for _ in range(iters):
-            free(stage.forward(stage.ids[0]))
+            free(case.forward(case.ids[0]))
 
     _, per_program = profile_realtime_program_merged(mesh_device, run)
     writes = [
@@ -117,13 +117,13 @@ def test_glm54_two_bank_mla_perf(request, mesh_device, device_params, prior):
     print(f"two-bank perf host: {clock.status}")
 
     if prior == GLM_1M_START:
-        return _measure_1m(mesh_device, device_params)
+        return _measure_1m(request, mesh_device, device_params)
 
-    stage = build_two_bank_sparse_sdpa_perf_case(mesh_device, prior)
+    case = build_two_bank_sparse_sdpa_perf_case(request, mesh_device, prior)
     _measure_and_report(
         mesh_device,
         device_params,
-        stage,
+        case,
         prior=prior,
         scenario=PRIOR_SCENARIO[prior],
         weights=dict.fromkeys(ROLES, "random"),
@@ -133,49 +133,42 @@ def test_glm54_two_bank_mla_perf(request, mesh_device, device_params, prior):
 def _measure_and_report(
     mesh_device,
     device_params,
-    stage,
+    case,
     *,
     prior,
     scenario,
     weights,
     roles=ROLES,
-    free_stage=True,
 ):
-    """Measure each attention role and report ring write times.
-
-    With ``free_stage=False``, the caller retains the stage for decoder timing and frees it afterward.
-    """
-    storage = stage.cache.storage
-    groups = {role: stage.timed_group if role == "full" else 0 for role in roles}
-    distinct = {group: stage.distinct_rows_chip0(group) for group in set(groups.values())}
+    """Measure each attention role and report ring write times."""
+    storage = case.cache.storage
+    groups = {role: case.timed_group if role == "full" else 0 for role in roles}
+    distinct = {group: case.distinct_rows_chip0(group) for group in set(groups.values())}
     print(
-        f"{scenario}: cache slot {stage.capacity} positions ({stage.capacity - ring_rows(CHUNK_TOKENS)} + ring "
-        f"{ring_rows(CHUNK_TOKENS)}), {stage.cache_layers} layers, storage per chip "
+        f"{scenario}: cache slot {case.capacity} positions ({case.capacity - ring_rows(CHUNK_TOKENS)} + ring "
+        f"{ring_rows(CHUNK_TOKENS)}), {case.cache_layers} layers, storage per chip "
         f"{int(np.prod(ttnn.get_device_tensors(storage)[0].shape)) / 2**20:.1f} MiB per chip (fp8 bytes, all layers), "
-        f"top-k {stage.topk_rows}, profile {stage.profile}, distinct rows on chip 0 by group: {distinct}"
+        f"top-k {case.topk_rows}, profile {case.profile}, distinct rows on chip 0 by group: {distinct}"
     )
     measured, pcc = {}, {}
     for role in roles:
-        step = stage.role_steps(role)
-        untraced, traced, pcc[role] = measure_host(mesh_device, step, attach=stage.attach, detach=stage.detach)
+        step = case.role_steps(role)
+        untraced, traced, pcc[role] = measure_host(mesh_device, step, attach=case.attach, detach=case.detach)
         measured[role] = {"untraced": untraced, "traced": traced}
-    ring = _ring_write_us(mesh_device, stage)
-    profile = stage.profile
-    if free_stage:
-        stage.free()
+    ring = _ring_write_us(mesh_device, case)
 
     failures = []
     for role in roles:
-        case = CASE[role]
-        label = f"{case} two-bank {BOX.name} {scenario}"
+        metric = CASE[role]
+        label = f"{metric} two-bank {BOX.name} {scenario}"
         results = {}
         for mode in MODES:
             samples = measured[role][mode]
-            measured_ms, target = min(samples), PERF_TARGETS_MS.get((case, BOX.name, scenario, mode))
-            margin = MARGIN_OVERRIDES.get((case, BOX.name, scenario, mode), MARGIN[mode])
+            measured_ms, target = min(samples), PERF_TARGETS_MS.get((metric, BOX.name, scenario, mode))
+            margin = MARGIN_OVERRIDES.get((metric, BOX.name, scenario, mode), MARGIN[mode])
             results[mode] = (samples, measured_ms, target, margin)
             emit_perf_metrics(
-                f"{case.replace('-', '_')}_{BOX.name.lower()}_{scenario}_{mode}",
+                f"{metric.replace('-', '_')}_{BOX.name.lower()}_{scenario}_{mode}",
                 f"{label} ({mode})",
                 {
                     "box": BOX.name,
@@ -190,7 +183,7 @@ def _measure_and_report(
                     "fabric_payload_bytes": model_fabric_payload("glm_5_4"),
                     "kv_cache_format": KV_FORMAT,
                     "weights": weights[role],
-                    "topk_profile": profile,
+                    "topk_profile": case.profile,
                     "distinct_historical_rows_chip0": distinct[groups[role]],
                     "samples_ms": samples,
                     "measured_ms": measured_ms,
@@ -229,16 +222,16 @@ def test_glm54_two_bank_mla_real_data_perf(request, mesh_device, device_params, 
     print(f"two-bank real-data perf host: {clock.status}")
 
     prior = REAL_DATA_CASES[data]
-    stage = build_two_bank_sparse_sdpa_perf_case(mesh_device, prior, real_data=real_data)
+    case = build_two_bank_sparse_sdpa_perf_case(request, mesh_device, prior, real_data=real_data)
     _measure_and_report(
         mesh_device,
         device_params,
-        stage,
+        case,
         prior=prior,
         scenario=f"real_{layer}_{data}",
         weights={
             "first_full": "pretrained",
-            **dict.fromkeys(SHARED_ROLES, "random, reusing a pretrained full layer's top-k"),
+            **dict.fromkeys(SHARED_ROLES, "random, reusing a pretrained full MLA Block's top-k"),
         },
     )
 
@@ -251,18 +244,19 @@ def test_glm54_two_bank_mla_real_data_perf(request, mesh_device, device_params, 
 @pytest.mark.parametrize("data", list(REAL_DATA_CASES))
 @pytest.mark.parametrize("layer", list(REAL_DATA_LAYERS))
 def test_glm54_two_bank_mla_full_perf(request, mesh_device, device_params, layer, data):
-    """Run the L58 group during setup, then time a full layer that builds its own list without starting the chunk."""
+    """Run the L58 group during setup, then time a full MLA Block that builds its own list without starting the chunk."""
     real_data = real_data_for(CAPTURE_MODEL, layer)
     if reason := real_data.missing():
         pytest.fail(reason) if CI_RUN else pytest.skip(reason)
-    require_high_power(f"GLM-5.4 two-bank full layer perf, {layer} {data}")
+    require_high_power(f"GLM-5.4 two-bank full MLA perf, {layer} {data}")
     require_realtime_profiler("the ring-write device times")
     clock = hold_full_cpu_clock()
     request.addfinalizer(clock.restore)
-    print(f"two-bank full layer perf host: {clock.status}")
+    print(f"two-bank full MLA perf host: {clock.status}")
 
     prior = REAL_DATA_CASES[data]
-    stage = build_two_bank_sparse_sdpa_perf_case(
+    case = build_two_bank_sparse_sdpa_perf_case(
+        request,
         mesh_device,
         prior,
         real_data=real_data_for(CAPTURE_MODEL, "L58-median"),
@@ -272,7 +266,7 @@ def test_glm54_two_bank_mla_full_perf(request, mesh_device, device_params, layer
     _measure_and_report(
         mesh_device,
         device_params,
-        stage,
+        case,
         prior=prior,
         scenario=f"real_{layer}_{data}",
         weights={"full": "pretrained"},
@@ -297,18 +291,20 @@ def test_glm54_two_bank_mla_real_topk_1m_perf(request, mesh_device, device_param
     request.addfinalizer(clock.restore)
     print(f"two-bank 1M real top-k perf host: {clock.status}")
 
-    _measure_1m(mesh_device, device_params, layer)
+    _measure_1m(request, mesh_device, device_params, layer)
 
 
-def _measure_1m(mesh_device, device_params, layer=None):
+def _measure_1m(request, mesh_device, device_params, layer=None):
     """Time L26, L27 with and without a pre-send to L28, and L30 in the next group."""
-    stage = build_two_bank_sparse_sdpa_perf_case(mesh_device, GLM_1M_START, staged_topk_layer=layer, groups=LOOP_GROUPS)
+    case = build_two_bank_sparse_sdpa_perf_case(
+        request, mesh_device, GLM_1M_START, staged_topk_layer=layer, groups=LOOP_GROUPS
+    )
     roles = (*ROLES, "full")
     weights = "random" if layer is None else "random, staged real GLM-5.3 top-k"
     _measure_and_report(
         mesh_device,
         device_params,
-        stage,
+        case,
         prior=GLM_1M_START,
         scenario=PRIOR_SCENARIO[GLM_1M_START] if layer is None else f"real_topk_L{layer}_1M",
         weights=dict.fromkeys(roles, weights),

@@ -204,11 +204,11 @@ class TwoBankSparseSdpaPerfCase:
     """Set up one or two top-k groups over a single user's KV cache.
 
     Each group shares a pass-1 top-k set. Both 1M groups use the same top-k profile.
-    For GLM-5.3 captures, the full layer uses pretrained weights. Its captured input
-    stands in for the pass-2 inputs. Shared layers use random weights.
+    For GLM-5.3 captures, the full MLA Block uses pretrained weights. Its captured input
+    stands in for the pass-2 inputs. Shared MLA Blocks use random weights.
 
     Synthetic cases use seeded inputs and weights with generated top-k or recorded
-    1M top-k. The window history is synthetic. Decoder blocks take the raw input
+    1M top-k. The window history is synthetic. TransformerBlocks take the raw input
     before normalization.
     """
 
@@ -222,7 +222,7 @@ class TwoBankSparseSdpaPerfCase:
         *,
         groups=(FIRST_GROUP,),
         second_real_data: RealData | None = None,
-        layer_factory=None,
+        module_factory=None,
         raw_input: bool = False,
     ):
         self.mesh, self.prior, self.profile = mesh_device, prior, topk_profile
@@ -268,17 +268,17 @@ class TwoBankSparseSdpaPerfCase:
         for group, data in zip(self.groups, self.group_data):
             if data is not None:
                 weights[group[0]] = data.weights(self.config)
-        factory = layer_factory or (
-            lambda layer, w, stage: (
-                TtGlm54LoopMLA(stage.p2, w, mesh_device, layer_idx=layer, **stage.common),
+        factory = module_factory or (
+            lambda layer, w, case: (
+                TtGlm54LoopMLA(case.p2, w, mesh_device, layer_idx=layer, **case.common),
                 None,
             )
         )
-        self.layers, self.blocks = {}, {}
+        self.mla_by_layer, self.transformer_blocks = {}, {}
         for layer in self.ids:
-            self.layers[layer], block = factory(layer, weights[layer], self)
-            if block is not None:
-                self.blocks[layer] = block
+            self.mla_by_layer[layer], transformer_block = factory(layer, weights[layer], self)
+            if transformer_block is not None:
+                self.transformer_blocks[layer] = transformer_block
         self.cache = init_mla_kv_cache(
             cache_format=self.kv_format,
             hf_config=self.config,
@@ -299,7 +299,7 @@ class TwoBankSparseSdpaPerfCase:
         self.index_sets = {
             g: g for g in range(len(self.groups))
         }  # a group's top-k set number, its key in the held list
-        self.topk_rows = tuple(self.layers[self.ids[0]].indexer_indices_shape()[2:])
+        self.topk_rows = tuple(self.mla_by_layer[self.ids[0]].indexer_indices_shape()[2:])
         self.topks = {g: self._make_topk(g) for g, data in enumerate(self.group_data) if data is None}
         self.pass1_natural = {}  # Natural order, int32 [CHUNK_TOKENS, topk].
         self._pass1_weights = {group[0]: weights[group[0]] for group, data in zip(self.groups, self.group_data) if data}
@@ -358,7 +358,7 @@ class TwoBankSparseSdpaPerfCase:
 
     def _raw_chunk_input(self, data: RealData | None, start: int) -> ttnn.Tensor:
         """Load the decoder input before normalization and rotate it into chip order."""
-        assert data is not None, "a block's input is the real prompt's captured layer input"
+        assert data is not None, "a TransformerBlock's input is the real prompt's captured layer input"
         h = read_sharded_rows(data.captured, data.captured.name, start, start + CHUNK_TOKENS)
         return self._to_device(h.reshape(1, 1, CHUNK_TOKENS, -1)[:, :, _flat_chip_order(self.sp, start)])
 
@@ -395,8 +395,8 @@ class TwoBankSparseSdpaPerfCase:
             )
 
     def _fill_bank_a(self) -> None:
-        """Fill bank A through the timed chunk. For captured groups, pass 1 fills the full
-        layer's slot and the shared slots stay zero. Seed all other slots.
+        """Fill bank A through the timed chunk. For captured groups, pass 1 fills the full MLA
+        Block's slot and the shared slots stay zero. Seed all other slots.
         """
         real_groups = [g for g in range(len(self.groups)) if self.group_data[g] is not None]
         real_slots = {self.ids.index(layer) for g in real_groups for layer in self.groups[g]}
@@ -415,13 +415,13 @@ class TwoBankSparseSdpaPerfCase:
         free(variants)
 
     def _fill_bank_a_real(self, layer: int, data: RealData) -> np.ndarray:
-        """Replay the captured prefix and timed chunk with the full layer's pass-1 weights.
+        """Replay the captured prefix and timed chunk with the full MLA Block's pass-1 weights.
 
         The final forward writes the current KV rows and returns the group's top-k
         in natural row order as int32 [CHUNK_TOKENS, topk].
         """
         slot = self.ids.index(layer)
-        # Align the stage offset with the cache slot so the pre-send reads the shared layer's slot.
+        # Align the first layer index with the cache slot so the pre-send reads the shared MLA Block's slot.
         mla = ttMLA(
             self.config,
             self._pass1_weights[layer],
@@ -483,27 +483,29 @@ class TwoBankSparseSdpaPerfCase:
             cache_user_id=0,
             indexer_indices=self.topks[group],
             metadata=self.metadata,
-            attention=functools.partial(self.layers[layer].pass2_attention, index_set=self.index_sets[group]),
+            attention=functools.partial(self.mla_by_layer[layer].pass2_attention, index_set=self.index_sets[group]),
             next_step=PresendStep(layer_offset=1) if presend else None,
         )
 
     def forward(self, layer: int, *, presend: bool = True) -> ttnn.Tensor:
         """Run pass-2 attention with device metadata for trace replay."""
-        return self.layers[layer].forward(self.hidden, self.rope, self.cache, **self._step_kwargs(layer, presend))
+        return self.mla_by_layer[layer].forward(self.hidden, self.rope, self.cache, **self._step_kwargs(layer, presend))
 
-    def forward_block(self, layer: int, *, presend: bool = True) -> ttnn.Tensor:
-        """Run the pass-2 decoder block on the raw captured input."""
-        out, _ = self.blocks[layer].forward(self.hidden_raw, self.rope, self.cache, **self._step_kwargs(layer, presend))
+    def forward_transformer_block(self, layer: int, *, presend: bool = True) -> ttnn.Tensor:
+        """Run the pass-2 TransformerBlock on the raw captured input."""
+        out, _ = self.transformer_blocks[layer].forward(
+            self.hidden_raw, self.rope, self.cache, **self._step_kwargs(layer, presend)
+        )
         return out
 
-    def role_steps(self, role: str, level: str = "mla"):
+    def role_steps(self, role: str, *, transformer_block: bool = False):
         """Prepare one timed call and check its dispatch and list reuse before measurement.
 
         Time the same shared weights and incoming prefix in both roles. Ending
         the group at this layer disables only its outgoing pre-send. Restore the
         incoming record for each eager call and for capture.
         """
-        run = self.forward if level == "mla" else self.forward_block
+        run = self.forward_transformer_block if transformer_block else self.forward
         first, shared = self.ids[:2]
         if role == "first_full":
             layer = first
@@ -512,7 +514,7 @@ class TwoBankSparseSdpaPerfCase:
             layer = shared
             free(self.forward(first))
             ttnn.synchronize_device(self.mesh)
-            mla = self.layers[shared]
+            mla = self.mla_by_layer[shared]
             entry = mla._dispatch.prefetched[shared]
 
             def step():
@@ -525,7 +527,7 @@ class TwoBankSparseSdpaPerfCase:
                 free(self.forward(previous))
             ttnn.synchronize_device(self.mesh)
             layer = self.groups[1][0]
-            mla = self.layers[layer]
+            mla = self.mla_by_layer[layer]
 
             def step():
                 index = mla._two_bank
@@ -552,7 +554,7 @@ class TwoBankSparseSdpaPerfCase:
             "shared_last": ([part.REST], [False]),
             "full": ([part.ALL, part.PREFIX], [True]),
         }[role]
-        mla = self.layers[layer]
+        mla = self.mla_by_layer[layer]
         index = mla._two_bank
         send, joint_for = mla._kv_send, index.joint_for
         parts, built = [], []
@@ -578,8 +580,8 @@ class TwoBankSparseSdpaPerfCase:
         assert (parts, built) == want, f"{role}: got {(parts, built)}, expected {want}"
 
     def attach(self, controller) -> None:
-        """Register layers that switch sub-device managers during a pre-send."""
-        for mla in self.layers.values():
+        """Register MLA Blocks that switch sub-device managers during a pre-send."""
+        for mla in self.mla_by_layer.values():
             mla.set_trace_controller(controller)
 
     def detach(self) -> None:
@@ -587,14 +589,16 @@ class TwoBankSparseSdpaPerfCase:
 
     def free(self) -> None:
         free([*self.topks.values(), self.hidden, self.hidden_raw, *self.metadata, self.cache.storage])
-        self.layers.clear()
-        self.blocks.clear()
+        self.mla_by_layer.clear()
+        self.transformer_blocks.clear()
         gc.collect()
 
 
-def build_two_bank_sparse_sdpa_perf_case(mesh_device, prior: int, **kwargs) -> TwoBankSparseSdpaPerfCase:
-    """Build a two-bank case with ``prior`` cached tokens per layer."""
-    return TwoBankSparseSdpaPerfCase(mesh_device, prior, **kwargs)
+def build_two_bank_sparse_sdpa_perf_case(request, mesh_device, prior: int, **kwargs) -> TwoBankSparseSdpaPerfCase:
+    """Build a case and release its tensors at test teardown, including on failure."""
+    case = TwoBankSparseSdpaPerfCase(mesh_device, prior, **kwargs)
+    request.addfinalizer(case.free)
+    return case
 
 
 def _mesh_params():
