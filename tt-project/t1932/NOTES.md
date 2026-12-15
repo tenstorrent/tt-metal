@@ -67,14 +67,14 @@ Next:
 4. Table from `/home/smarton/fasth3/data/t1932/meas/{span.jsonl,measures.jsonl}` and `stats.jsonl`; ROWS note,
    times note, the two replies (e507442db34a726d to ltx-rt-mac, af2bdeceeab2b38a to serving), result.json.
 
-## State (05:24 PST 12-15, run 7655, after the 6th compaction)
+## State (05:21 PST 12-15, run 7655, after the 6th compaction)
 
 - Broker job 509 (sent 05:02 PST) never ran: yyz2-d30u08's broker power-cycled the box twice (05:13 and 05:16 PST,
   "idle escalation: 1/32 chip(s) off the bus") and the host rebooted, so the job expired in the queue
   (`tt-device-mcp status -j 509`: "Cause: the host rebooted since it was queued, so its client is gone"). The kit
   returned RC 75 SECONDS 0, chain 1 ended "END device job code 75: no post step". No device second was spent.
 - 05:18 PST: the box is back (startup "all 32 chips' ARC heartbeat advancing", fabric-check 0, queue empty), my files
-  on /mnt/raid are intact. Sent again at 05:23 PST with the same tag `a2`:
+  on /mnt/raid are intact. Sent again at 05:19 PST with the same tag `a2` (broker job 523):
   detached `t1932-a2b` (the kit's send.sh run) and behind it `t1932-chain2` (chain1932.sh on t1932-a2b.rc: on code 0
   decode on the box, pull, tracks, measure on yyz2-c21u08, own-window measure; on code 7 it sends again, twice at most).
   Wake check: `tt-project/harness/bin/ttp detach --check tt-project/state/runs/7655/t1932-chain2.rc`;
