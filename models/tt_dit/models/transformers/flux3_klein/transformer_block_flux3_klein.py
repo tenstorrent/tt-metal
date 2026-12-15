@@ -15,7 +15,7 @@ from ....layers.module import Module
 from ....layers.normalization import DistributedLayerNorm
 from ....parallel.config import DiTParallelConfig
 from ....parallel.manager import CCLManager
-from ....utils.matmul import FusedMMRSConfig, _copy_matmul_config, agmm_shape_buffers, get_agmm_config
+from ....utils.matmul import _copy_matmul_config, agmm_shape_buffers, get_agmm_config
 from ....utils.tensor import prepare_weight_for_concatenated_input
 
 HIDDEN = 3072
@@ -59,21 +59,6 @@ SP4_TP2_QFAST_RING_SDPA_CHUNKS_BY_LOCAL_ROWS: dict[int, tuple[int, int]] = {
 }
 # SP4 x TP2: k 256 where a 512 K chunk would be half padding (bit-identical to (128, 512))
 SP4_TP2_K256_RING_SDPA_CHUNKS_BY_LOCAL_ROWS: dict[int, tuple[int, int]] = {256: (128, 256)}
-# A TP pair without wrap-around (DP8's (2, 2) groups): proj_out runs as the fused matmul + reduce-scatter + gated
-# residual on a 2-device Ring with one direction per link, instead of a matmul, a standalone reduce-scatter and an
-# addcmul
-PROJ_OUT_MMRS_CONFIG_BY_SPLIT: dict[tuple[int, int], FusedMMRSConfig] = {
-    (2, 2): FusedMMRSConfig(
-        compute_with_storage_grid_size=ttnn.CoreCoord(12, 8),
-        M_block_size=5,
-        K_block_size=8,
-        N_block_size=8,
-        subblock_h=1,
-        subblock_w=4,
-        num_buffers_per_channel=None,
-        chunk_width_in_mm_blocks=1,
-    ),
-}
 # SP2 x TP2 (DP8 groups): k 256 and a q chunk per local row count so each ring step's work units fit one round of the
 # 116 cores (12 x 9 grid + the CCL row's from x 4; 2560 rows: 8 q chunks x 12 heads = 96 units) instead of two. Rows
 # past one round (1024 with references, 2048 with 10) keep k 512 with the fastest q (the q changes the reduction order);
@@ -455,23 +440,11 @@ class Flux3KleinTransformerBlock(Module):
             # into its peers
             self._tp_barrier()
         if self.fuses_proj_out:
-            return self.proj_out.forward_fused_addcmul(
-                [attn, mlp], x, gate, scalar=1.0, mmrs_config=self.proj_out_mmrs_config
-            )
+            return self.proj_out.forward_fused_addcmul([attn, mlp], x, gate, scalar=1.0)
         return ttnn.addcmul(x, self.proj_out([attn, mlp]), gate)
 
     @property
     def fuses_proj_out(self) -> bool:
-        """proj_out runs the fused matmul + reduce-scatter + gated residual on a ringing TP axis and on a TP pair with a
-        tuned config (DP8's (2, 2)); on any other pair (DP4's (4, 2)) it runs matmul, reduce-scatter and addcmul, since
-        the fused op hangs on that pair."""
-        tp = self._parallel_config.tensor_parallel
-        return (
-            self._ccl_manager.get_topology(tp.mesh_axis) == ttnn.Topology.Ring or self.proj_out_mmrs_config is not None
-        )
-
-    @property
-    def proj_out_mmrs_config(self) -> FusedMMRSConfig | None:
-        """The fused proj_out's config on a TP pair without wrap-around, None where proj_out stays unfused."""
-        parallel = self._parallel_config
-        return PROJ_OUT_MMRS_CONFIG_BY_SPLIT.get((parallel.sequence_parallel.factor, parallel.tensor_parallel.factor))
+        """proj_out runs the fused matmul + reduce-scatter + gated residual on a ringing TP axis; on a TP pair (DP4's
+        (4, 2), DP8's (2, 2)) it runs matmul, reduce-scatter and addcmul."""
+        return self._ccl_manager.get_topology(self._parallel_config.tensor_parallel.mesh_axis) == ttnn.Topology.Ring

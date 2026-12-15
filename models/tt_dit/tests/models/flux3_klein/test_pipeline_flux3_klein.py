@@ -88,8 +88,7 @@ _TRACED = {"l1_small_size": 65536, "trace_region_size": TRACE_REGION_BYTES}
     [
         ((4, 8), {**ring_params_8k, **_TRACED}, 1, 0, None, True, True),  # SP8 x TP4 on the whole Galaxy
         ((4, 2), {**ring_params_8k, **_TRACED}, 0, 1, None, True, False),  # a DP4 group: proj_out unfused on its pair
-        # a DP8 group: lines, but the TP pair's reduce-scatter rings the fused proj_out
-        ((2, 2), {**line_params_8k, **_TRACED}, 0, 1, ttnn.Topology.Linear, False, True),
+        ((2, 2), {**line_params_8k, **_TRACED}, 0, 1, ttnn.Topology.Linear, False, False),  # a DP8 group: all lines
     ],
     indirect=["mesh_device", "device_params"],
     ids=["sp8_tp4", "sp4_tp2", "sp2_tp2"],

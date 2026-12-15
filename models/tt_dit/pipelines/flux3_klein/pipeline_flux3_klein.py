@@ -33,7 +33,7 @@ from ...models.transformers.flux3_klein.transformer_flux3_klein import (
 )
 from ...models.vae.vae_flux3_klein import WARMUP_REFERENCE_SIZES, Flux3KleinVae
 from ...parallel.config import DiTGParallelConfigNoCFG, EncoderParallelConfig, ParallelFactor
-from ...parallel.manager import CCLManager, CCLOp
+from ...parallel.manager import CCLManager
 from ...utils import cache, tensor
 from ...utils.dbcache import DBCacheConfig
 from ...utils.dbcache_runner import DBCache
@@ -123,16 +123,6 @@ class _Prepared:
     text_rows: int
     tokens: tuple[torch.Tensor, torch.Tensor, int]
     timings: dict[str, float]
-
-
-def dit_ccl_manager(mesh_device, *, num_links: int, topology: ttnn.Topology | None, tp_axis: int) -> CCLManager:
-    """The transformer's CCLManager. A Linear request on a 2-chip TP axis (DP8's (2, 2) groups) runs every CCL as a
-    line, but proj_out's reduce-scatter as the fused 2-device Ring; any other request or TP axis keeps the manager's
-    own topology."""
-    ccl = CCLManager(mesh_device=mesh_device, num_links=num_links, topology=topology)
-    if topology == ttnn.Topology.Linear and tuple(mesh_device.shape)[tp_axis] == 2:
-        ccl.set_topology(CCLOp.REDUCE_SCATTER, ttnn.Topology.Ring, tp_axis)
-    return ccl
 
 
 def make_noise(seed: int, h: int, w: int) -> torch.Tensor:
@@ -274,7 +264,7 @@ class Flux3KleinPipeline:
         self._text_encoder = encoder
         self._prompt_encoder = Flux3KleinPromptEncoder(encoder, shared, mesh_device)
 
-        self._ccl = dit_ccl_manager(mesh_device, num_links=num_links, topology=topology, tp_axis=tp_axis)
+        self._ccl = CCLManager(mesh_device=mesh_device, num_links=num_links, topology=topology)
         parallel = DiTGParallelConfigNoCFG(
             tensor_parallel=ParallelFactor(factor=mesh_shape[tp_axis], mesh_axis=tp_axis),
             sequence_parallel=ParallelFactor(factor=mesh_shape[sp_axis], mesh_axis=sp_axis),

@@ -28,7 +28,6 @@ from ....pipelines.flux3_klein.pipeline_flux3_klein import (
     REFERENCE_TOKEN_BUCKETS,
     SIZES,
     Flux3KleinPipeline,
-    dit_ccl_manager,
 )
 from ....utils import matmul
 
@@ -53,7 +52,7 @@ def ccl(monkeypatch):
     def make(mesh_shape: tuple[int, int], tp_axis: int) -> CCLManager:
         topology = ttnn.Topology.Linear if mesh_shape == (2, 2) else None
         mesh = SimpleNamespace(shape=ttnn.MeshShape(*mesh_shape))
-        return dit_ccl_manager(mesh, num_links=2, topology=topology, tp_axis=tp_axis)
+        return CCLManager(mesh_device=mesh, num_links=2, topology=topology)
 
     return make
 
@@ -87,11 +86,9 @@ def test_fused_qkv_mlp_in_takes_a_ring_tp_axis(ccl, expect_error) -> None:
 
 @pytest.mark.parametrize(
     ("mesh_shape", "tp_axis", "path"),
-    [((4, 8), 0, "fused"), ((4, 2), 1, "addcmul"), ((2, 2), 1, "pair fused")],
+    [((4, 8), 0, "fused"), ((4, 2), 1, "addcmul"), ((2, 2), 1, "addcmul")],
 )
-def test_proj_out_fuses_its_reduce_scatter_on_a_ring_tp_axis_or_a_tabled_pair(
-    monkeypatch, ccl, mesh_shape, tp_axis, path
-) -> None:
+def test_proj_out_fuses_its_reduce_scatter_on_a_ring_tp_axis_only(monkeypatch, ccl, mesh_shape, tp_axis, path) -> None:
     used = []
 
     class ProjOut:
@@ -99,7 +96,7 @@ def test_proj_out_fuses_its_reduce_scatter_on_a_ring_tp_axis_or_a_tabled_pair(
             return "out"
 
         def forward_fused_addcmul(self, *args, **kwargs):
-            used.append("fused" if kwargs.get("mmrs_config") is None else "pair fused")
+            used.append("fused")
 
     parallel = _parallel(mesh_shape, tp_axis)
 
@@ -112,9 +109,6 @@ def test_proj_out_fuses_its_reduce_scatter_on_a_ring_tp_axis_or_a_tabled_pair(
         _parallel_config=parallel,
         _mesh_device=SimpleNamespace(compute_with_storage_grid_size=lambda: ttnn.CoreCoord(12, 10)),
         _precomputed_qkv_mlp=lambda x_norm: None,
-        proj_out_mmrs_config=Flux3KleinTransformerBlock.proj_out_mmrs_config.fget(
-            SimpleNamespace(_parallel_config=parallel)
-        ),
     )
     block.fuses_proj_out = Flux3KleinTransformerBlock.fuses_proj_out.fget(block)
     monkeypatch.setattr(ttnn, "unsqueeze", lambda x, dim: x)
@@ -125,11 +119,12 @@ def test_proj_out_fuses_its_reduce_scatter_on_a_ring_tp_axis_or_a_tabled_pair(
     assert used == [path]
 
 
-@pytest.mark.parametrize(("mesh_shape", "tp_axis", "fused"), [((4, 8), 0, True), ((4, 2), 1, False), ((2, 2), 1, True)])
+@pytest.mark.parametrize(
+    ("mesh_shape", "tp_axis", "fused"), [((4, 8), 0, True), ((4, 2), 1, False), ((2, 2), 1, False)]
+)
 def test_mode_blocks_clone_only_after_a_fused_proj_out(monkeypatch, ccl, mesh_shape, tp_axis, fused) -> None:
     class Block(Module):
         fuses_proj_out = Flux3KleinTransformerBlock.fuses_proj_out
-        proj_out_mmrs_config = Flux3KleinTransformerBlock.proj_out_mmrs_config
 
         def __init__(self, *, ccl_manager, parallel_config, **kwargs) -> None:
             super().__init__()
@@ -251,45 +246,3 @@ def test_a_size_switch_frees_only_pairs_other_sizes_used(monkeypatch) -> None:
 
 def test_pairs_are_freed_from_4096_on_dp4_and_from_2048_on_dp8() -> None:
     assert _FREE_CCL_BUFFERS_FROM_SIDE_BY_MESH_SHAPE == {(4, 2): max(SIZES), (2, 2): 2048}
-
-
-@pytest.mark.parametrize(
-    ("mesh_shape", "tp_axis", "topology", "fabric", "ring_axes", "requested", "tp_rs"),
-    [
-        # DP8's (2, 2) group on FABRIC_1D: proj_out's reduce-scatter runs the fused 2-device Ring
-        ((2, 2), 1, "Linear", "FABRIC_1D", (), "Linear", "Ring"),
-        ((4, 8), 0, "Linear", "FABRIC_1D", (), "Linear", "Linear"),  # a 4-chip TP axis: a Linear request stays Linear
-        # DP4's (4, 2) group on FABRIC_1D_RING: the SP axis rings, so the default request reads Ring (what the fused
-        # all-gather matmul gate takes) and the pair rule rings the TP pair's reduce-scatter
-        ((4, 2), 1, None, "FABRIC_1D_RING", (0,), "Ring", "Ring"),
-    ],
-    ids=["dp8_pair", "linear_4x8", "dp4_default"],
-)
-def test_dit_ccl_manager_rings_the_reduce_scatter_on_a_linear_tp_pair(
-    monkeypatch, mesh_shape, tp_axis, topology, fabric, ring_axes, requested, tp_rs
-):
-    """A real CCLManager without a device: no sub-device or semaphores, `fabric` wrapping only `ring_axes`, and 2
-    forwarding links per pair."""
-    import ttnn
-
-    from ....parallel.manager import CCLManager, CCLOp
-
-    monkeypatch.setattr(CCLManager, "_init_subdevice", lambda self: None)
-    monkeypatch.setattr(CCLManager, "_init_semaphores", lambda self: None)
-    monkeypatch.setattr(ttnn, "synchronize_device", lambda mesh_device: None)
-    monkeypatch.setattr(ttnn, "get_fabric_config", lambda mesh_device=None: getattr(ttnn.FabricConfig, fabric))
-    monkeypatch.setattr(
-        ttnn,
-        "get_axis_topology",
-        lambda mesh_device, fabric, axis: ttnn.Topology.Ring if axis in ring_axes else ttnn.Topology.Linear,
-    )
-    monkeypatch.setattr(ttnn, "get_num_links", lambda mesh_device, axis: 2)
-    mesh = SimpleNamespace(shape=ttnn.MeshShape(*mesh_shape))
-    ccl = dit_ccl_manager(
-        mesh, num_links=2, topology=None if topology is None else getattr(ttnn.Topology, topology), tp_axis=tp_axis
-    )
-    assert ccl.topology == getattr(ttnn.Topology, requested)  # what ColParallelLinear's fused all-gather gate reads
-    assert ccl.get_topology(tp_axis, CCLOp.REDUCE_SCATTER) == getattr(ttnn.Topology, tp_rs)
-    assert ccl.get_topology(tp_axis) == ttnn.Topology.Linear  # every other op on the TP axis stays a line
-    if tp_rs == "Ring":
-        assert ccl.get_num_links(tp_axis, CCLOp.REDUCE_SCATTER) == 1  # half the pair's 2 links
