@@ -92,9 +92,10 @@ void AllGatherMinimalMatmulOuterDimAsyncDeviceOperation::validate_on_program_cac
                 shape);
         }
     };
-    check_matrix(g_shape, "gathered");
     if (dims.gather_in0) {
         check_matrix(x_shape, "input");  // as the second operand it has no leading dims to fold into M
+    } else {
+        check_matrix(g_shape, "gathered");
     }
     TT_FATAL(
         x_shape[dims.input_k] == g_shape[dims.gathered_k],
