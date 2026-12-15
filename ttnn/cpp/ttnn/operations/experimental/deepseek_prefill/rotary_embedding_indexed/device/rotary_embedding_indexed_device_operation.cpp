@@ -955,9 +955,11 @@ void RotaryEmbeddingIndexedDeviceOperation::MeshWorkloadFactory::override_runtim
             tensor_args.concat_prefix.has_value() ? tensor_args.concat_prefix->mesh_tensor()
                                                   : tensor_args.input.mesh_tensor()});
 
-    const tt::tt_metal::ValidationMode validation = ttnn::device_operation::program_args_validation_mode();
+    // All programs share tensor specs and runtime schemas: validate once, then patch each without re-checking.
+    tt::tt_metal::ValidationMode validation = tt::tt_metal::ValidationMode::FULL;
     for (auto& [coordinate_range, program] : cached_workload.workload.get_programs()) {
         program.update_program_run_args(run_args, validation);
+        validation = tt::tt_metal::ValidationMode::SKIP;
     }
     record = std::move(key);
 }

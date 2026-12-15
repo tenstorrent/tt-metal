@@ -117,11 +117,11 @@ In addition, you can add the following environment variable to print currently e
       * `enable_fast_runtime_mode`: When turned on, op validation is always skipped
       * `enable_logging`: Turns on ttnn logging feature for ops, which makes every op blocking
 
-#### How do I enable Metal 2.0 cache-hit argument validation?
+#### How do I configure Metal 2.0 cache-hit argument validation?
 TT-NN always runs Metal 2.0's full legality checks on program-cache misses (`Program`/`MeshWorkload` construction and `Program::set_program_run_args`). On program-cache hits (`Program::update_tensor_args` and `Program::update_program_run_args`), re-validation is controlled by `ttnn.CONFIG.validate_program_args`:
-  * **Defaults**: `true` in `Debug` builds and in CI; `false` in `Release` and `RelWithDebInfo` builds to avoid per-op host overhead on cache hits.
-  * **Environment variable**: `export TTNN_CONFIG_OVERRIDES='{"validate_program_args": true}'` (or `false` to opt out in `Debug` builds).
-  * **Python API**: `ttnn.CONFIG.validate_program_args = True` or `with ttnn.manage_config("validate_program_args", True):`.
+  * **Default**: `true` across all build types (`Debug`, `Release`, `RelWithDebInfo`). The host overhead is negligible, while disabling it by default degrades developer experience by replacing clear user-facing validation errors with internal runtime errors.
+  * **Opting out via environment variable**: `export TTNN_CONFIG_OVERRIDES='{"validate_program_args": false}'` (for performance-sensitive runs).
+  * **Opting out via Python API**: `ttnn.CONFIG.validate_program_args = False` or `with ttnn.manage_config("validate_program_args", False):`.
 
 #### How to setup TT-NN tests from VSCode
 * Add the Makefile Tools extension to vscode

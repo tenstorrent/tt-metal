@@ -28,12 +28,10 @@ struct Config {
         bool enable_fast_runtime_mode = true;
         // Re-validate Metal 2.0 program args on the cache-hit fast path (Program::update_tensor_args /
         // Program::update_program_run_args). The cache-miss build path always validates.
-        // On by default in Debug builds and in CI; off by default in Release / RelWithDebInfo builds.
-#ifndef NDEBUG
+        // On by default across all build types (Debug and Release): the host overhead is negligible,
+        // whereas turning it off by default degrades developer experience by replacing clear user-facing
+        // validation errors with cryptic internal runtime TT_FATALs. Opt out for perf-sensitive runs.
         bool validate_program_args = true;
-#else
-        bool validate_program_args = false;
-#endif
         bool throw_exception_on_fallback = false;
         bool enable_logging = false;
         bool enable_graph_report = false;
