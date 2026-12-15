@@ -160,7 +160,8 @@ inline void llk_pack_dest_init([[maybe_unused]] const std::uint32_t pack_output)
  * @param  new_output          New output circular buffer / operand index to configure for.
  */
 template <bool is_fp32_dest_acc_en>
-inline void llk_pack_reconfig_data_format(const std::uint32_t new_output) {
+LLK_ASSERT_NOINLINE inline void llk_pack_reconfig_data_format(const std::uint32_t new_output) {
+    LLK_ASSERT_FP32_DEST_ACC_EN_MATCHES(is_fp32_dest_acc_en);
     const std::uint32_t output_id = get_output_id(new_output);
     const ckernel::TensorShape tensor_shape = get_output_tensor_shape(output_id);
 
@@ -172,7 +173,6 @@ inline void llk_pack_reconfig_data_format(const std::uint32_t new_output) {
         StateVal<Operand<Exu::Pack>::NumFaces>(tensor_shape.total_num_faces()),
         StateVal<Operand<Exu::Pack>::PartialFace>(false),
         StateDiscard<std::uint32_t>(get_local_cb_interface(output_id).fifo_page_size)));
-    LLK_ASSERT_FP32_DEST_ACC_EN_MATCHES(is_fp32_dest_acc_en);
     _llk_pack_reconfig_data_format_<is_fp32_dest_acc_en>(
         pack_src_format[output_id],
         pack_dst_format[output_id],
