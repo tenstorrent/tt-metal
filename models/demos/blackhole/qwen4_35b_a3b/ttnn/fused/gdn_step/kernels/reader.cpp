@@ -132,6 +132,12 @@ constexpr uint32_t cb_outs = 25, cb_outsb = 33;
 #ifndef GDN_CHUNK_ABL
 #define GDN_CHUNK_ABL 0
 #endif
+// GDN_CHUNK_OPT & 3 == 3 (compute.cpp / writer.cpp): the writer builds the chunk's replay row tiles and masks, not this
+// RISC
+#ifndef GDN_CHUNK_OPT
+#define GDN_CHUNK_OPT 0
+#endif
+constexpr bool chunk_prep_in_writer = (GDN_CHUNK_OPT & 1) && (GDN_CHUNK_OPT & 2);
 constexpr bool skip_state_write = (GDN_ABLATE & 16) || (GDN_CHUNK_ABL & 8192);
 // the state item's index in the state tensor (see writer.cpp)
 constexpr uint32_t item_page(uint32_t lane, uint32_t head, uint32_t rows) {
@@ -697,7 +703,7 @@ void kernel_main() {
                 CircularBuffer(cb_state).push_back(head_state_tiles);
             }
 #if GDN_ROWS_REC
-            if constexpr (replay_n) {
+            if constexpr (replay_n && !(GDN_ROWS_CHUNKED && chunk_prep_in_writer)) {
                 // V2 read side: the item's first P pending records -> row 0 of the k / u row tiles (every other row
                 // stays zero: the CBs are one set deep, the same L1 every pass) and g -> a decay tile
                 constexpr uint32_t rows = get_compile_time_arg_val(0);
@@ -746,7 +752,7 @@ void kernel_main() {
             }
 #endif
 #if GDN_ROWS_CHUNKED
-            {
+            if constexpr (!chunk_prep_in_writer) {
                 // G-A0c: the lane's masks, fp32 tiles of cb_cm: 0 strictly lower, 1 lower with the diagonal (both on
                 // the lane's R x R block, rows lane * R + a), 2 the head's one-hot column select (element (head, 0)),
                 // 3 identity, 4 ones.  The compute never needs the gate tiles from this RISC.

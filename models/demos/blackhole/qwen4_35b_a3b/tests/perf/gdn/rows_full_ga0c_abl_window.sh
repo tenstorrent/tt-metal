@@ -9,7 +9,10 @@
 #               compute 1 conv shifts, 2 commit pass, 4 KS / QS, 8 K^T + grams, 16 gate chain, 32 E, 64 L / QKE, 128 R, 256 solve, 512 U, 1024 record pack, 2048 o;  writer / reader 4096 record NoC writes, 8192 state write,
 #               16384 o merge, 32768 mask build;  4095 = every compute stage, 61440 = writer + reader bits, 65535 = all.  (t(chunk) - t(chunk@N) = the time of the stages of N on the critical path.)
 #   VARIANTS_B / REPS_B  the slope cells (default chunk,chunk+1 at R = 4, 5, 8 B = 4 and R = 4 B = 8 are taken from REPS_B / ROWS_B)
-#   SMOKE=1     run the chunked smoke (state, rows, records vs the serial chain) first on B = 4 R = 8 with the same QWEN4_GDN_CHUNK_OPT as the first OPT variant (SMOKE_OPT, default 1): a numerics failure stops the window
+#   SMOKE=1     run the chunked smoke (state, rows, records vs the serial chain) first on B = 4 R = 8 with QWEN4_GDN_CHUNK_OPT = SMOKE_OPT (default 1): a numerics failure stops the window; SMOKE=2 also B = 4 R = 5 and B = 8 R = 4
+#   QWEN4_GDN_CHUNK_OPT bits (real variants, results unchanged; a variant ``chunk+N`` / the smoke take their sum): 1 writer issues state + record writes before the o wait, one barrier; 2 (needs 1) the writer builds the replay row tiles + masks (unrolled fills);
+#               4 o pushed tile by tile + merged as it lands; 8 one conv init + no redundant pack reconfig; 16 two-tile DST sections (transposes, R, o); 32 cu / e^cum / beta e^cum in one section; 64 fused Neumann sections.  127 = all.
+#   a trailing ``!`` on a variant (``chunk+127!``) = QWEN4_GDN_FILL_UNROLL=1, the production lever F1 (ON by default at B = 4 | 8 in model.py); without it F1 is whatever the environment says (off: the pre-registered G-A0c figures)
 # A FAIL / hang stops the window (rc != 0); no run is retried here.
 set -u
 cd "$(dirname "$0")/../../../../../../.." || exit 1
@@ -36,9 +39,11 @@ step() {
   echo "END $name rc=$STEP_RC ($(left)s left)"
 }
 BENCH='^\{"ev": "(ga0b|ga0c|closed)"'
-if [ "$SMOKE" = 1 ]; then
-  step smoke_b4r8 300 200 'ROWS_FULL|Traceback|Error' env QWEN4_GDN_DEPTH_OUT=1 QWEN4_GDN_CHUNK_OPT=$SMOKE_OPT "$PY" $T/rows_full_smoke.py --label ${L}_smoke --rows 4 --reps 8 --modes 0:0:1
-  [ "$STEP_RC" = 0 ] || { echo "WINDOW STOP: smoke failed or was skipped (rc=$STEP_RC): no timing from a stub that is not known to be correct"; exit 3; }
+if [ "$SMOKE" != 0 ]; then
+  for cell in 4:8 $([ "$SMOKE" = 2 ] && echo 4:5 8:4); do
+    step smoke_b${cell/:/r} 300 200 'ROWS_FULL|Traceback|Error' env QWEN4_GDN_DEPTH_OUT=1 QWEN4_GDN_CHUNK_OPT=$SMOKE_OPT "$PY" $T/rows_full_smoke.py --label ${L}_smoke_${cell/:/_} --rows ${cell%:*} --reps ${cell#*:} --modes 0:0:1
+    [ "$STEP_RC" = 0 ] || { echo "WINDOW STOP: smoke $cell failed or was skipped (rc=$STEP_RC): no timing from a stub that is not known to be correct"; exit 3; }
+  done
 fi
 echo "== attribution cells, $(date -u +%H:%MZ): B=$ROWS_A R=$REPS_A $VARIANTS_A"
 step bench_a 600 300 "$BENCH" "$PY" $T/rows_full_bench.py --label ${L}_a --rows "$ROWS_A" --reps "$REPS_A" --variants "$VARIANTS_A" --depth-out 1 --secs "$SECS"

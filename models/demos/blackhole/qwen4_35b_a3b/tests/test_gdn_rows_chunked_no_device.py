@@ -128,22 +128,22 @@ def test_the_stub_is_the_real_structure():
             "log_tile(",
         )
     }
-    counts["cr_stage("] += counts.pop(
-        "cr_stage_a<"
-    )  # cr_stage_a<ablation bit>: the same stage with a perf-ablation skip
+    counts["cr_stage("] += counts.pop("cr_stage_a<")  # cr_stage_a<bit>: the same stage with a perf-ablation skip
+    # call SITES of the source: the default path plus the GDN_CHUNK_OPT branches (OPT 8 / 16 / 32 / 64 duplicate some stages as fewer, fatter
+    # DST sections); the default path alone is 12 / 14 / 5 / 1 / 2 / 8 / 17 / 1 / 1 / 1 / 2 / 2 / 1 (the numbers of KA_DESIGN.md section 3)
     assert counts == {
-        "matmul_tiles(": 12,
-        "copy_tile(": 14,
-        "mul_tiles_bcast_cols(": 5,
+        "matmul_tiles(": 21,
+        "copy_tile(": 18,
+        "mul_tiles_bcast_cols(": 11,
         "mul_tiles_bcast_rows(": 1,
-        "transpose_tile(": 2,
-        "pack_tile(": 8,
-        "cr_stage(": 17,
+        "transpose_tile(": 3,
+        "pack_tile(": 20,
+        "cr_stage(": 20,
         "triangle_solve_tile(": 1,
         "record_pack(": 1,
         "replay_pass(": 1,
         "mm_snew(": 2,
-        "exp_tile<": 2,
+        "exp_tile<": 3,
         "log_tile(": 1,
     }
     # the exponent is masked BEFORE the exp (inf * 0 = NaN otherwise) and the log of a padded gate entry stays finite
@@ -211,7 +211,7 @@ def test_ablation_and_opt_switches_are_compiled_out_by_default():
     """QWEN4_GDN_CHUNK_ABL (perf ablation: skipped stages, garbage) and QWEN4_GDN_CHUNK_OPT (real variants) default to 0 in all three kernels and only exist behind the chunked flag on the host."""
     for n in ("compute", "reader", "writer"):
         assert "#ifndef GDN_CHUNK_ABL #define GDN_CHUNK_ABL 0 #endif" in SRC[n], n
-    for n in ("compute", "writer"):
+    for n in ("compute", "writer", "reader"):
         assert "#ifndef GDN_CHUNK_OPT #define GDN_CHUNK_OPT 0 #endif" in SRC[n], n
     host = (KDIR.parent / "__init__.py").read_text()
     assert host.count("QWEN4_GDN_CHUNK_ABL") == 1 and host.count("QWEN4_GDN_CHUNK_OPT") == 1
