@@ -1550,6 +1550,62 @@ def assert_sigmoid_edge_result(
     )
 
 
+# Float32 rsqrt edge patterns: both zeros, the ends and middle of the subnormal band, the smallest
+# normals, and negative subnormals.
+_RSQRT_EDGE_BITS = (
+    0x00000000,
+    0x80000000,
+    0x00000001,
+    0x00000002,
+    0x00400000,
+    0x007FFFFF,
+    0x00800000,
+    0x00800001,
+    0x80000001,
+    0x807FFFFF,
+)
+RSQRT_EDGE_MAX_ULP = 1
+
+
+def prepare_rsqrt_edge_inputs(src_A: torch.Tensor) -> torch.Tensor:
+    """
+    Positive Float32 subnormals, log-uniform in their mantissa, with _RSQRT_EDGE_BITS down the diagonal
+    of every face, so the patterns fall in both Dest rows of the kernel's two-row pass.
+    """
+    n = src_A.numel()
+    mantissa = 2.0 ** (torch.rand(n, dtype=torch.float64) * 23)
+    bits = mantissa.to(torch.int32).clamp(1, (1 << 23) - 1)
+    for base in range(0, n, FACE_ELEMS):
+        for i, pattern in enumerate(_RSQRT_EDGE_BITS):
+            _write_raw_bits(bits, base + i * (FACE_C_DIM + 1), (pattern,), 32)
+    return bits.view(torch.float32).reshape(src_A.shape)
+
+
+def rsqrt_edge_expected(src: torch.Tensor) -> torch.Tensor:
+    """The fp64 reference rounded to Float32: +inf at +0, -inf at -0, NaN below zero."""
+    return torch.rsqrt(src.flatten().to(torch.float64)).to(torch.float32)
+
+
+def assert_rsqrt_edge_result(
+    src: torch.Tensor, res_tensor: torch.Tensor, golden_tensor: torch.Tensor
+) -> None:
+    """Positive inputs within RSQRT_EDGE_MAX_ULP of the reference, zeros to the signed infinity, negatives to NaN."""
+    x = src.flatten()
+    res = res_tensor.flatten().to(torch.float32)
+    pos, zero, neg = x > 0, x == 0, x < 0
+    dist = ulp_distance(golden_tensor[pos], res[pos], flush_subnormals=False)
+    bad = int(((dist < 0) | (dist > RSQRT_EDGE_MAX_ULP)).sum())
+    assert (
+        bad == 0
+    ), f"rsqrt of a positive subnormal or smallest normal off by more than {RSQRT_EDGE_MAX_ULP} ULP in {bad} lanes, max {int(dist.max())}"
+    assert torch.equal(
+        res[zero], golden_tensor[zero]
+    ), f"rsqrt(+-0) gave {res[zero].unique().tolist()}, expected +-inf"
+    assert bool(
+        torch.isnan(res[neg]).all()
+    ), f"rsqrt of a negative subnormal gave {res[neg][~torch.isnan(res[neg])].tolist()}"
+
+
 _INVERSE_TRIG_REFERENCE = {
     MathOperation.Atan: torch.atan,
     MathOperation.Asin: torch.asin,
@@ -2184,6 +2240,7 @@ def run_eltwise_unary_sfpu_quasar(
     power_iterative_runtime=False,
     zero_comp_edges=False,
     sigmoid_edges=False,
+    rsqrt_edges=False,
     int32_case=None,
     sfpu_iterations=None,
 ):
@@ -2197,6 +2254,7 @@ def run_eltwise_unary_sfpu_quasar(
     *power_iterative_runtime* has the kernel see it as a runtime value.
     *zero_comp_edges* swaps it for prepare_zero_comp_edge_inputs and the golden for zero_comp_expected.
     *sigmoid_edges* swaps the stimulus for prepare_sigmoid_edge_inputs and holds the result to assert_sigmoid_edge_result.
+    *rsqrt_edges* does the same with prepare_rsqrt_edge_inputs and assert_rsqrt_edge_result.
     *int32_case* (an :class:`Int32TwosComplementCase`) supplies the stimuli, kernel parameters
     and exact integer reference of a two's-complement Int32 run.
     *sfpu_iterations* runs that many SFPU iterations per face; the elements past them must come back unchanged.
@@ -2260,6 +2318,8 @@ def run_eltwise_unary_sfpu_quasar(
         )
     if sigmoid_edges:
         src_A = prepare_sigmoid_edge_inputs(src_A, formats.input_format)
+    if rsqrt_edges:
+        src_A = prepare_rsqrt_edge_inputs(src_A)
 
     num_faces = MAX_NUM_FACES
 
@@ -2286,6 +2346,8 @@ def run_eltwise_unary_sfpu_quasar(
             golden_tensor = float_class_expected(mathop, src_A, formats.output_format)
         elif sigmoid_edges:
             golden_tensor = sigmoid_edge_expected(mathop, src_A)
+        elif rsqrt_edges:
+            golden_tensor = rsqrt_edge_expected(src_A)
         elif inverse_trig_edges:
             golden_tensor = inverse_trig_expected(mathop, src_A, formats.output_format)
         elif power_iterative_exponent is not None:
@@ -2461,6 +2523,10 @@ def run_eltwise_unary_sfpu_quasar(
         assert_sigmoid_edge_result(
             mathop, src_A, res_tensor, golden_tensor, format_variant
         )
+        return
+
+    if rsqrt_edges:
+        assert_rsqrt_edge_result(src_A, res_tensor, golden_tensor)
         return
 
     if inverse_trig_edges:
@@ -3250,6 +3316,28 @@ def test_eltwise_unary_sfpu_sigmoid_edges_quasar(
         DestSync.Half,
         format_variant=format_variant,
         sigmoid_edges=True,
+    )
+
+
+@pytest.mark.quasar
+@parametrize(
+    mathop=[MathOperation.Rsqrt],
+    input_dimensions=runtime(list(TENSOR_DIMS[:1])),
+)
+def test_eltwise_unary_sfpu_rsqrt_edges_quasar(mathop, input_dimensions):
+    """Float32 rsqrt through a 32-bit Dest on subnormals, the smallest normals and both zeros.
+
+    Unpack-to-Dest keeps the subnormal bits, which the SFPU flushes as an operand. See
+    prepare_rsqrt_edge_inputs for the stimulus and assert_rsqrt_edge_result for the bound.
+    """
+    run_eltwise_unary_sfpu_quasar(
+        InputOutputFormat(DataFormat.Float32, DataFormat.Float32),
+        DestAccumulation.Yes,
+        mathop,
+        ApproximationMode.No,
+        input_dimensions,
+        DestSync.Half,
+        rsqrt_edges=True,
     )
 
 
