@@ -307,7 +307,7 @@ if os.environ.get("TT_TRIAGE_OUTPUT_DIR") and not os.environ.get("TRIAGE_OUTPUT_
     os.environ["TRIAGE_OUTPUT_DIR"] = os.environ["TT_TRIAGE_OUTPUT_DIR"]
 # Env-overridable so re-bisecting does not need a rebuild. #54834's fix removed the AttnRes floor
 # that used to make this a narrow band; what is left is MLA's chunked-attention ceiling.
-_L1_SMALL_SIZE = int(os.environ.get("PREFILL_L1_SMALL_SIZE", ADAPTER.l1_small_size))
+_L1_SMALL_SIZE = int(os.environ.get("PREFILL_L1_SMALL_SIZE", ADAPTER.l1_small_size)) + 1024
 # A model on the MoE block (tt/moe_impl.py) needs a fabric payload of one combine row; its L1_SMALL_SIZE already holds
 # the block's persistent words.
 _FABRIC_PAYLOAD_SIZE = moe_block_fabric_payload_size(ADAPTER.model_config, ADAPTER.fabric_payload_size())
@@ -1666,6 +1666,7 @@ def _serve_then_release(runtime, kv_caches, mesh_device, hf_config, layout, rank
 
 
 def main() -> None:
+
     signal.signal(signal.SIGTERM, _handle_sigterm)
     signal.signal(signal.SIGINT, _handle_sigterm)
     # Stacks on SIGUSR1 and an uncaught-exception marker for run_multirank_pcc.sh's watchdogs.
@@ -2130,6 +2131,8 @@ def _serve_request(
         + ("runtime traced input (persistent, no per-chunk copy)" if sockets.tokens is not None else "per-chunk alloc")
     )
 
+    from models.demos.common.prefill.runners.clock_sampler import Monitor,post
+    monitor=Monitor(mesh_device)
     def _capture_trace() -> None:
         # Runs after the first record was drained into the persistent buffers, which is safe: capture_trace()
         # only reads _trace_input (via _forward_traced) and _forward_send_warmup works on its own
@@ -2168,6 +2171,7 @@ def _serve_request(
             if n_warm:
                 logger.info(f"[migration] drained {n_warm} D2H warm-up ack records from the trace capture")
             layer_ack_service.start()
+        monitor.start(105,chips=16//layout.hosts_per_stage[stage],parallel=1,period_ns=200000)
 
     if rank == master_rank and os.environ.get(model_descriptor.PATH_ENV):
         _write_model_descriptor(service_id, ack_shm_name)
@@ -2227,6 +2231,8 @@ def _serve_request(
             hang_detector.stop()
         import gc
 
+        if hasattr(monitor,'threads'):
+            post(monitor,rank)
         sockets.release_traces()
         if layer_ack_service is not None:
             layer_ack_service.stop()

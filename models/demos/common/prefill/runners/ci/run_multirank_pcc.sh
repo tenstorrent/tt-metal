@@ -583,8 +583,9 @@ cleanup() {
     grep -h -E "drafter KV PCC|min over all|kv_cache_pcc_complete" "${PRODUCER_LOG}" 2>/dev/null | tail -20 \
       || echo "no drafter PCC lines -- were the dflash_* configs in the table?"
   fi
-  mkdir -p "${EVIDENCE_DIR}"
-  for path in "${PCC_DIR}" "${RANKLOGS}" "${PRODUCER_LOG}" "${BINDING:-}" "${CRASH_FLAG}" "${STALL_FLAG}"; do
+  mkdir -p "${EVIDENCE_DIR}/clocks"
+  cp "${PRODUCER_LOG}" "${EVIDENCE_DIR}/clocks/${SC4_LEG}.log" || true
+  for path in "${MR_DIR}/clocks" "${PCC_DIR}" "${RANKLOGS}" "${PRODUCER_LOG}" "${BINDING:-}" "${CRASH_FLAG}" "${STALL_FLAG}"; do
     [ -n "${path}" ] && [ -e "${path}" ] && cp -r "${path}" "${EVIDENCE_DIR}/" || true
   done
   # A failed request leaves the Inspector's dump (written on a dispatch timeout) on each host's
@@ -602,6 +603,7 @@ cleanup() {
     echo "==================== ranklog tails ===================="
     find "${RANKLOGS}" -type f | sort | while read -r f; do
       echo "---- ${f#"${RANKLOGS}"/} ----"
+      grep -aE "FINEINFO|FREQ1" "$f" || true
       tail -n 40 "$f" 2>/dev/null || true
     done
     emit_summary
@@ -715,6 +717,9 @@ fi
 LAUNCH_MARK="${MR_DIR}/runner_launched"
 touch "${LAUNCH_MARK}"
 cd "${TTRUN_CWD}"
+DR_ENABLE=0
+if [[ "${SC4_LEG}" == drisc ]];then DR_ENABLE=1;fi
+SC4_LEG_ENV="export MOE_FLAT_DRISC_GU=$DR_ENABLE FLAT_SVC_NO_MPFE=1 FLAT_SVC_GU_DMA_CAP=2 FLAT_SVC_GU_FAN=0 TT_METAL_ENABLE_BLACKHOLE_DRAM_PROGRAMMABLE_CORES=0;"
 setsid python3 "${TTRUN_PY}" \
   --skip-executable-check \
   --tcp-interface "${TCP_INTERFACE}" \
@@ -723,7 +728,7 @@ setsid python3 "${TTRUN_PY}" \
   bash -lc "cd '${TT_METAL_HOME}'; \
     export PYTHONPATH=${CHILD_PYTHONPATH}; \
     export TT_METAL_PINNED_MEMORY_CACHE_LIMIT_BYTES=0; \
-    export PYTHONUNBUFFERED=1; \
+    ${SC4_LEG_ENV} export PYTHONUNBUFFERED=1; export FINE_DIR='${MR_DIR}/clocks'; \
     export PREFILL_MANIFEST='${MANIFEST}'; \
     export PREFILL_CHUNK_SIZE=${CHUNK_SIZE}; \
     export PREFILL_ENABLE_MIGRATION=0; \
