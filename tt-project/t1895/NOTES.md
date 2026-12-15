@@ -420,3 +420,13 @@ Next wake, in this order:
    No verdict of ours.
 5. A date moves: a new `ROWS arm A protocol, times:` note under 900 characters (`wc -m`) and the same to
    ltx-rt-mac (`--reply ea34e6db1dfd6bb1`); `ttp obligation progress o937` at least every 2 h.
+
+## State at 16:20 PST 12-14 (run 7551 hand-off; adds to the 16:15 PST section, which still holds)
+
+- Run 7548's hand-off was refused: its `waiting_for` named other projects' notes (the serving project's answer,
+  Quad's free note), which reads as a wait on a reply. The wait is on our own six detached renders only: keep
+  `waiting_for` to them, `wait_kind` self, `retry_when` `bash tt-project/t1895/probe1895.sh 1797337800`
+  (cap 04:30 PST 12-15). Notes of other projects reach this task through the coordinator's updates, never as a wait.
+- 16:18 PST: `probe1895.sh` rc 1, all six author fp32 renders alive. Nothing started, stopped or moved in run 7551.
+- Dates unchanged from 16:09 PST (note `ROWS arm A protocol, times:`; ltx-rt-mac reply f5cd5112a5cf7510).
+- Next wake: the list "Next wake, in this order" of the 16:15 PST section.
