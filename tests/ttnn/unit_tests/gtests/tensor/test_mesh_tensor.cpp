@@ -31,12 +31,12 @@
 #include <ttnn/distributed/types.hpp>
 #include <ttnn/distributed/distributed_tensor.hpp>
 
-#include <tt-metalium/buffer.hpp>
+#include <tt-metalium/memory/buffer/buffer.hpp>
 #include <tt-metalium/experimental/core_subset_write/tensor.hpp>
 #include <tt-metalium/experimental/pinned_memory.hpp>
-#include <tt-metalium/tensor/tensor_apis.hpp>
-#include <tt-metalium/host_buffer.hpp>
-#include <tt-metalium/memory_pin.hpp>
+#include <tt-metalium/memory/tensor/tensor_apis.hpp>
+#include <tt-metalium/memory/buffer/host_buffer.hpp>
+#include <tt-metalium/memory/utils/memory_pin.hpp>
 #include <tt_stl/aligned_allocator.hpp>
 
 #include "tt_metal/distributed/pinned_memory_cache.hpp"
@@ -687,7 +687,7 @@ TEST_F(MeshTensorTest2x4, CopyToDeviceFiltered_EmptyFilter_NoChange) {
     copy_to_device(host_sent, device_tensor);
     CoreRangeSet empty_filter;
     ttnn::experimental::core_subset_write::copy_to_device_filtered(host_new, device_tensor, empty_filter);
-    mesh_device_->mesh_command_queue().finish();
+    mesh_device_->mesh_command_queue(0).finish();
     Tensor out = cpu(device_tensor);
     auto out_shards = get_device_tensors(out);
     ASSERT_FALSE(out_shards.empty());

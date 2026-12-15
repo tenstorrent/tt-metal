@@ -114,6 +114,28 @@ pytest models/experimental/ops/quasar/tests/oft_ops/ -m emulator -v
 - `conftest.py` classifies everything else from a `shape` / `in_shape` / `a_shape` tuple or an
   `hw` int, using the thresholds in `op_utils.py`. Most model-sized cases have an
   emulator-sized `proxy-*` sibling with the same op config.
+- bfloat8_b on Quasar: Quasar has no bfloat8_b format. `test_conv2d.py`, the stem cases in
+  `test_max_pool2d.py` and the residual adds in `test_binary.py` run their bfloat8_b inputs, weights
+  and outputs as a stand-in picked by one of the switches the gpt_oss / panoptic_deeplab suites use
+  (set at most one):
+  - `TTNN_GRAPH_OPS_BF8_AS_BF16=1`: bfloat16. The layer4 conv (`W`) is an expected failure here:
+    its bfloat16 weights do not fit in one core's L1.
+  - `TTNN_GRAPH_OPS_BF8_AS_MXFP8R=1` / `TTNN_GRAPH_OPS_BF8_AS_MXFP8P=1`: MXFP8R (`ttnn.mxfp8_e5m2`)
+    or MXFP8P (`ttnn.mxfp8_e4m3`), weights included. The max_pool2d stem cases are expected
+    failures here on WH/BH in addition to Quasar: Quasar pool2d rejects MX input and its
+    DRAM-slice path can't write MX output, and WH/BH have no MX formats at all.
+    The bf16 + bfloat8_b residual add is an expected failure on Quasar here: Quasar binary_ng
+    refuses a bf16 and an MX operand with a fused ReLU (#69692).
+
+  With no switch set, those cases are expected failures on Quasar. The switches also apply on
+  Wormhole / Blackhole.
+- uint32 on Quasar: Quasar has no uint32 format either. With `TTNN_GRAPH_OPS_UINT32_AS_INT32=1`,
+  `test_typecast.py` and `test_cumsum.py` run their uint32 tensors as int32. The tests keep every
+  value below 2^31, so the answers are the same. With the switch unset, those cases are expected
+  failures on Quasar. Like the bfloat8_b switches, it also applies on Wormhole / Blackhole. The
+  typecast cases (and the integral-image chain) call `ttnn.typecast` and stay expected failures on
+  Quasar even with the switch set: there bf16 -> int32 is wrong past a core's first tile, and
+  int32 -> bf16 unpacks Int32 in a way ttsim rejects.
 
 ## Conventions
 

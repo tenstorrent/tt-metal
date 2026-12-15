@@ -41,7 +41,7 @@ import torch
 
 import ttnn
 from models.common.utility_functions import is_wormhole_b0
-from tests.ttnn.utils_for_testing import assert_with_pcc
+from tt_py_test_utils_common.utils_for_testing import assert_with_pcc
 
 PCC = 0.97
 
@@ -215,7 +215,7 @@ def test_conv2d_correctness_bisect(mesh_device, label, with_bias, activation, pa
         pytest.xfail(
             "WH fused conv_bmm_tilize fast_tilize->matmul cadence race (kRaceGuardSpin family; MATH in "
             "matmul_block, PACK in program_packer_destination). BOTH variants hang incl. the `none` control -> "
-            "it's the fuse_bias+packer_l1_acc cadence, not relu/SFPU-specific. Not the WH model path."
+            "it's the fuse_bias+packer_l1_acc cadence, not relu/SFPU-specific. Not the WH model path. (#69464)"
         )
     # 3x3 conv with the parameterized activation/bias/l1acc variants.
     _run(
