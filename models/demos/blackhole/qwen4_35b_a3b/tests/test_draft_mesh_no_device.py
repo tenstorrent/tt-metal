@@ -341,3 +341,37 @@ def test_ccl_reduce(monkeypatch):
     )
     M.ccl_reduce(4, num_links=2)(["q"])
     assert calls[1][1]["num_links"] == 2
+
+
+def test_load_ring_rewrites_the_existing_ring_in_place():
+    """G-E4 traced 17:31Z: a second ``load_ring`` (the next lane group) rebound ``ringK`` / ``ringV`` to new tensors while the captured traces kept the old addresses (group 1 proposals_equal 0.00): it must write in place."""
+    from models.demos.blackhole.qwen4_35b_a3b.ttnn.draft.dflash2 import DraftTT
+
+    class Dev:  # a stand-in device tensor: the shape it was allocated with
+        shape = (4, 1, 8, 16)
+
+    class Place:
+        def __init__(self):
+            self.refilled, self.put_ = [], []
+
+        def refill(self, t, x, dtype, layout):
+            self.refilled.append((t, tuple(x.shape)))
+
+        def put(self, x, dtype, layout):
+            self.put_.append(1)
+            return Dev()
+
+    d = DraftTT.__new__(DraftTT)
+    d.place, d.cfg = Place(), SimpleNamespace(layers=2)
+    d.ringK, d.ringV = [Dev(), Dev()], [Dev(), Dev()]
+    old = list(d.ringK) + list(d.ringV)
+    ring = SimpleNamespace(K=torch.zeros(2, 4, 8, 1, 16), V=torch.zeros(2, 4, 8, 1, 16))
+    d.load_ring(ring)
+    assert (
+        d.ringK + d.ringV == old and len(d.place.refilled) == 4 and not d.place.put_
+    )  # same objects, written in place
+    d.load_ring([ring, ring])  # the SPMD rank: a list of per-device host rings -> PerRank parts
+    assert d.ringK + d.ringV == old and len(d.place.refilled) == 8
+    big = SimpleNamespace(K=torch.zeros(2, 4, 16, 1, 16), V=torch.zeros(2, 4, 16, 1, 16))
+    d.load_ring(big)  # another shape: a new tensor (nothing can have captured a ring that does not fit)
+    assert len(d.place.put_) == 4 and d.ringK[0] is not old[0]
