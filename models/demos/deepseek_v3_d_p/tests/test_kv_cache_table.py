@@ -6,6 +6,8 @@ Test for instantiating both reference CPU and TT device MLA modules with the sam
 This test verifies that both modules can be created and weights are loaded correctly.
 """
 
+from unittest.mock import patch
+
 import pytest
 import torch
 from loguru import logger
@@ -1169,8 +1171,7 @@ def test_glm53_kv_cache_table(
     kvpe_head_dim = config.kv_lora_rank + config.qk_rope_head_dim  # 576
 
     # Exercise the runner's real merged table, including serialization and device-map export.
-    runtime = TtPrefillRuntime.__new__(TtPrefillRuntime)
-    runtime.config = TtPrefillRuntimeConfig(
+    runtime_config = TtPrefillRuntimeConfig(
         num_layers=1,
         num_users=1,
         mesh_shape=tuple(mesh_shape),
@@ -1178,8 +1179,11 @@ def test_glm53_kv_cache_table(
         tp_axis=tp_axis,
         max_seq_len=seq_len,
         chunk_size=chunk_size_global,
+        model_cfg=variant.model_config,
     )
-    runtime.hf_config, runtime.mesh_device = config, mesh_device
+    # The MLA forward above already populated the caches, so skip building a second model.
+    with patch.object(TtPrefillRuntime, "_build_model"):
+        runtime = TtPrefillRuntime(mesh_device=mesh_device, hf_config=config, state_dict={}, config=runtime_config)
     table_path, map_path = tmp_path / "table.pb", tmp_path / "devices.txt"
     monkeypatch.setenv("PREFILL_MIGRATION_EXPORT_TO_FILE", "1")
     monkeypatch.setenv("PREFILL_MIGRATION_TABLE_PATH", str(table_path))
