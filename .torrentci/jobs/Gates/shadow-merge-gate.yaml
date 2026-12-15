@@ -87,6 +87,10 @@ dashboards:
       - job: ttsim-quasar-cpp-unit-tests
         when:
           changed: [cmake, tt-metalium, llk-quasar, tt-metalium-tests, tt-nn-tests, ttsim-ci, image]
+      # scaleout-unit-tests, the n300 leg.
+      - job: scaleout-unit-n300
+        when:
+          changed: [cmake, tt-metalium, tt-nn, tt-metalium-tests, tt-nn-tests, image]
       - job: check-doc
       # ttnn-merge-gate-tests, the n300 hardware legs.
       - job: ttnn-merge-gate-example-tests-n300
