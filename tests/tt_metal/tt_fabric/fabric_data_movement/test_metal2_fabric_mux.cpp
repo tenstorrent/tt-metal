@@ -106,6 +106,80 @@ void kernel_main() {
 }
 )";
 
+// Like kV1ClientSource, but returns without disconnecting or ending its use of the mux.
+constexpr const char* kV1ClientThatDoesNotEndSource = R"(
+#include <cstdint>
+#include "api/dataflow/dataflow_api.h"
+#include "api/dataflow/global_semaphore.h"
+#include "experimental/kernel_args.h"
+#include "tt_metal/fabric/hw/inc/tt_fabric_mux_interface.hpp"
+#include "tt_metal/fabric/hw/inc/packet_header_pool.h"
+
+void kernel_main() {
+    constexpr auto token = fabric_mux::v1::to_receiver;
+    auto mux = tt::tt_fabric::build_connection_to_program_local_fabric_mux<token.num_buffers_per_client()>(token);
+    tt::tt_fabric::fabric_client_connect(mux);
+    auto* hdr = reinterpret_cast<volatile tt_l1_ptr PACKET_HEADER_TYPE*>(PacketHeaderPool::allocate_header());
+    const GlobalSemaphore::ToChip chip{.num_hops = 1};
+    GlobalSemaphore sem(get_arg(args::sem_addr));
+    Noc noc;
+    for (uint32_t i = 0; i < get_arg(args::increments); i++) {
+        sem.up(mux, hdr, chip, noc, get_arg(args::dst_noc_x), get_arg(args::dst_noc_y), 1);
+    }
+}
+)";
+
+// Like kV2ClientSource, but returns without closing its sender.
+constexpr const char* kV2ClientThatDoesNotCloseSource = R"(
+#include <cstdint>
+#include "api/dataflow/dataflow_api.h"
+#include "api/dataflow/global_semaphore.h"
+#include "experimental/kernel_args.h"
+#include "tt_metal/fabric/hw/inc/tt_fabric_mux_v2_sender.hpp"
+#include "tt_metal/fabric/hw/inc/packet_header_pool.h"
+
+void kernel_main() {
+    constexpr auto token = fabric_mux::v2::to_receiver;
+    auto mux = tt::tt_fabric::FabricMuxV2Sender<false, token.num_buffers_per_client()>::build_from_binding(token);
+    mux.open();
+    auto* hdr = reinterpret_cast<volatile tt_l1_ptr PACKET_HEADER_TYPE*>(PacketHeaderPool::allocate_header());
+    const GlobalSemaphore::ToChip chip{.num_hops = 1};
+    GlobalSemaphore sem(get_arg(args::sem_addr));
+    Noc noc;
+    for (uint32_t i = 0; i < get_arg(args::increments); i++) {
+        sem.up(mux, hdr, chip, noc, get_arg(args::dst_noc_x), get_arg(args::dst_noc_y), 1);
+    }
+}
+)";
+
+// Like kV2ClientThatDoesNotCloseSource, but its sender stages packets until the mux is ready (EAGER_STAGING).
+constexpr const char* kV2StagingClientThatDoesNotCloseSource = R"(
+#include <cstdint>
+#include "api/dataflow/dataflow_api.h"
+#include "api/dataflow/global_semaphore.h"
+#include "experimental/kernel_args.h"
+#include "tt_metal/fabric/hw/inc/tt_fabric_mux_v2_sender.hpp"
+#include "tt_metal/fabric/hw/inc/packet_header_pool.h"
+
+void kernel_main() {
+    constexpr auto token = fabric_mux::v2::to_receiver;
+    auto mux = tt::tt_fabric::FabricMuxV2Sender<true, token.num_buffers_per_client()>::build_from_binding(token);
+    mux.open();
+    auto* hdr = reinterpret_cast<volatile tt_l1_ptr PACKET_HEADER_TYPE*>(PacketHeaderPool::allocate_header());
+    const GlobalSemaphore::ToChip chip{.num_hops = 1};
+    GlobalSemaphore sem(get_arg(args::sem_addr));
+    Noc noc;
+    for (uint32_t i = 0; i < get_arg(args::increments); i++) {
+        sem.up(mux, hdr, chip, noc, get_arg(args::dst_noc_x), get_arg(args::dst_noc_y), 1);
+    }
+}
+)";
+
+// A client that never uses its mux binding.
+constexpr const char* kClientThatDoesNotUseTheMuxSource = R"(
+void kernel_main() {}
+)";
+
 // Down()s `expected` increments, then writes {expected, remaining value} to report_addr.
 constexpr const char* kReceiverSource = R"(
 #include "api/dataflow/dataflow_api.h"
@@ -172,9 +246,10 @@ ProgramSpec MakeClientsSpecForTest(const char* source, FabricMuxSpec mux) {
     return spec;
 }
 
-// The clients' run args: each client up()s `sem` kIncrements times on kReceiverNode of the receiver's chip. The
+// The clients' run args: each client up()s `sem` `increments` times on kReceiverNode of the receiver's chip. The
 // client_index of each client is its position in kClientNodes.
-tt::tt_metal::ProgramRunArgs MakeClientsRunArgsForTest(const NeighbourPairForTest& pair, const GlobalSemaphore& sem) {
+tt::tt_metal::ProgramRunArgs MakeClientsRunArgsForTest(
+    const NeighbourPairForTest& pair, const GlobalSemaphore& sem, uint32_t increments = kIncrements) {
     using namespace tt::tt_metal;
     const CoreCoord dst_virtual = pair.dst_device->worker_core_from_logical_core(kReceiverNode);
     ProgramRunArgs::KernelRunArgs::RuntimeArgValues per_node_args;
@@ -190,7 +265,7 @@ tt::tt_metal::ProgramRunArgs MakeClientsRunArgsForTest(const NeighbourPairForTes
             {{"sem_addr", static_cast<uint32_t>(sem.address())},
              {"dst_noc_x", static_cast<uint32_t>(dst_virtual.x)},
              {"dst_noc_y", static_cast<uint32_t>(dst_virtual.y)},
-             {"increments", kIncrements}},
+             {"increments", increments}},
     });
     return args;
 }
@@ -325,6 +400,118 @@ TEST_F(Fabric1DFixture, Metal2V2MuxCarriesEveryClientToNeighbour) {
     MeshWorkload receiver = MakeReceiverWorkloadForTest(*pair->dst_device, sem, kNumClients * kIncrements);
     RunReceiverThenClientsForTest(*pair, receiver, clients);
     EXPECT_EQ(ReadReceiverReportForTest(*pair->dst_device), (std::vector<uint32_t>{kNumClients * kIncrements, 0u}));
+}
+
+TEST_F(Fabric1DFixture, Metal2V1MuxEndsAndDeliversClientsThatTheKernelDoesNotEnd) {
+    // The program ends and the V1 mux delivers every increment when the client kernels return without ending.
+    const std::optional<NeighbourPairForTest> pair = FindNeighbourPairForTest(this);
+    if (!pair.has_value()) {
+        GTEST_SKIP() << "No pair of neighbouring chips found";
+    }
+    GlobalSemaphore sem = tt::tt_metal::CreateGlobalSemaphore(*pair->dst_device, CoreRangeSet(kReceiverNode), 0);
+    FabricMuxSpec mux{
+        .unique_id = FabricMuxSpecName{"mux"},
+        .node = kMuxNode,
+        .target = pair->direction,
+        .link = 0,
+        .num_buffers_per_client = kBuffersPerClient,
+        .version_specific_config = FabricMuxSpecV1Config{
+            .termination_master = {
+                .kernel = tt::tt_metal::KernelSpecName{"client"}, .node = kClientNodes.start_coord}}};
+    MeshWorkload clients(*pair->src_device, MakeClientsSpecForTest(kV1ClientThatDoesNotEndSource, mux));
+    clients.get_programs().begin()->second.set_program_run_args(MakeClientsRunArgsForTest(*pair, sem));
+    MeshWorkload receiver = MakeReceiverWorkloadForTest(*pair->dst_device, sem, kNumClients * kIncrements);
+    RunReceiverThenClientsForTest(*pair, receiver, clients);
+    EXPECT_EQ(ReadReceiverReportForTest(*pair->dst_device), (std::vector<uint32_t>{kNumClients * kIncrements, 0u}));
+}
+
+TEST_F(Fabric1DFixture, Metal2V2MuxEndsAndDeliversClientsThatTheKernelDoesNotClose) {
+    // The program ends and the V2 mux delivers every increment when the client kernels return without closing.
+    const std::optional<NeighbourPairForTest> pair = FindNeighbourPairForTest(this);
+    if (!pair.has_value()) {
+        GTEST_SKIP() << "No pair of neighbouring chips found";
+    }
+    GlobalSemaphore sem = tt::tt_metal::CreateGlobalSemaphore(*pair->dst_device, CoreRangeSet(kReceiverNode), 0);
+    FabricMuxSpec mux{
+        .unique_id = FabricMuxSpecName{"mux"},
+        .node = kMuxNode,
+        .target = pair->direction,
+        .link = 0,
+        .num_buffers_per_client = kBuffersPerClient,
+        .version_specific_config = FabricMuxSpecV2Config{}};
+    MeshWorkload clients(*pair->src_device, MakeClientsSpecForTest(kV2ClientThatDoesNotCloseSource, mux));
+    clients.get_programs().begin()->second.set_program_run_args(MakeClientsRunArgsForTest(*pair, sem));
+    MeshWorkload receiver = MakeReceiverWorkloadForTest(*pair->dst_device, sem, kNumClients * kIncrements);
+    RunReceiverThenClientsForTest(*pair, receiver, clients);
+    EXPECT_EQ(ReadReceiverReportForTest(*pair->dst_device), (std::vector<uint32_t>{kNumClients * kIncrements, 0u}));
+}
+
+TEST_F(Fabric1DFixture, Metal2V2MuxDeliversStagedPacketsOfClientsThatTheKernelDoesNotClose) {
+    // The program ends and the V2 mux delivers every increment when the client kernels return while their senders
+    // still stage the increments. Each client sends as many increments as it has buffers, so it never connects itself.
+    const std::optional<NeighbourPairForTest> pair = FindNeighbourPairForTest(this);
+    if (!pair.has_value()) {
+        GTEST_SKIP() << "No pair of neighbouring chips found";
+    }
+    GlobalSemaphore sem = tt::tt_metal::CreateGlobalSemaphore(*pair->dst_device, CoreRangeSet(kReceiverNode), 0);
+    FabricMuxSpec mux{
+        .unique_id = FabricMuxSpecName{"mux"},
+        .node = kMuxNode,
+        .target = pair->direction,
+        .link = 0,
+        .num_buffers_per_client = kBuffersPerClient,
+        .version_specific_config = FabricMuxSpecV2Config{}};
+    MeshWorkload clients(*pair->src_device, MakeClientsSpecForTest(kV2StagingClientThatDoesNotCloseSource, mux));
+    clients.get_programs().begin()->second.set_program_run_args(
+        MakeClientsRunArgsForTest(*pair, sem, kBuffersPerClient));
+    MeshWorkload receiver = MakeReceiverWorkloadForTest(*pair->dst_device, sem, kNumClients * kBuffersPerClient);
+    RunReceiverThenClientsForTest(*pair, receiver, clients);
+    EXPECT_EQ(
+        ReadReceiverReportForTest(*pair->dst_device), (std::vector<uint32_t>{kNumClients * kBuffersPerClient, 0u}));
+}
+
+TEST_F(Fabric1DFixture, Metal2V1MuxEndsWhenNoClientUsesItsBinding) {
+    // The program ends when no client kernel uses its binding to a V1 mux.
+    const std::optional<NeighbourPairForTest> pair = FindNeighbourPairForTest(this);
+    if (!pair.has_value()) {
+        GTEST_SKIP() << "No pair of neighbouring chips found";
+    }
+    GlobalSemaphore sem = tt::tt_metal::CreateGlobalSemaphore(*pair->dst_device, CoreRangeSet(kReceiverNode), 0);
+    FabricMuxSpec mux{
+        .unique_id = FabricMuxSpecName{"mux"},
+        .node = kMuxNode,
+        .target = pair->direction,
+        .link = 0,
+        .num_buffers_per_client = kBuffersPerClient,
+        .version_specific_config = FabricMuxSpecV1Config{
+            .termination_master = {
+                .kernel = tt::tt_metal::KernelSpecName{"client"}, .node = kClientNodes.start_coord}}};
+    MeshWorkload clients(*pair->src_device, MakeClientsSpecForTest(kClientThatDoesNotUseTheMuxSource, mux));
+    clients.get_programs().begin()->second.set_program_run_args(MakeClientsRunArgsForTest(*pair, sem));
+    MeshWorkload receiver = MakeReceiverWorkloadForTest(*pair->dst_device, sem, 0);
+    RunReceiverThenClientsForTest(*pair, receiver, clients);
+    EXPECT_EQ(ReadReceiverReportForTest(*pair->dst_device), (std::vector<uint32_t>{0u, 0u}));
+}
+
+TEST_F(Fabric1DFixture, Metal2V2MuxEndsWhenNoClientUsesItsBinding) {
+    // The program ends when no client kernel uses its binding to a V2 mux.
+    const std::optional<NeighbourPairForTest> pair = FindNeighbourPairForTest(this);
+    if (!pair.has_value()) {
+        GTEST_SKIP() << "No pair of neighbouring chips found";
+    }
+    GlobalSemaphore sem = tt::tt_metal::CreateGlobalSemaphore(*pair->dst_device, CoreRangeSet(kReceiverNode), 0);
+    FabricMuxSpec mux{
+        .unique_id = FabricMuxSpecName{"mux"},
+        .node = kMuxNode,
+        .target = pair->direction,
+        .link = 0,
+        .num_buffers_per_client = kBuffersPerClient,
+        .version_specific_config = FabricMuxSpecV2Config{}};
+    MeshWorkload clients(*pair->src_device, MakeClientsSpecForTest(kClientThatDoesNotUseTheMuxSource, mux));
+    clients.get_programs().begin()->second.set_program_run_args(MakeClientsRunArgsForTest(*pair, sem));
+    MeshWorkload receiver = MakeReceiverWorkloadForTest(*pair->dst_device, sem, 0);
+    RunReceiverThenClientsForTest(*pair, receiver, clients);
+    EXPECT_EQ(ReadReceiverReportForTest(*pair->dst_device), (std::vector<uint32_t>{0u, 0u}));
 }
 
 }  // namespace

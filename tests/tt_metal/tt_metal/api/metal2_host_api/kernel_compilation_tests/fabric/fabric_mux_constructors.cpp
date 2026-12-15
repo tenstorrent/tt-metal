@@ -112,5 +112,24 @@ TEST_F(ProgramSpecFabric1DTest, CPU_V2MuxClientConnectsFromTokenIfPresentJITSmok
     EXPECT_NO_THROW(distributed::MeshWorkload(fixture_device(), spec));
 }
 
+constexpr const char* kKernelThatDoesNotUseTheMux = R"(
+void kernel_main() {}
+)";
+
+TEST_F(ProgramSpecFabric1DTest, CPU_KernelThatDoesNotUseItsV1MuxBindingJITSmoke) {
+    // A kernel that binds a V1 mux compiles without any mux code of its own.
+    ProgramSpec spec = MakeSpecWithFabricMuxForTest(MakeFabricMuxForTest(fixture_neighbour_direction()));
+    spec.kernels[0].source = KernelSpec::SourceCode{kKernelThatDoesNotUseTheMux};
+    EXPECT_NO_THROW(distributed::MeshWorkload(fixture_device(), spec));
+}
+
+TEST_F(ProgramSpecFabric1DTest, CPU_KernelThatDoesNotUseItsV2MuxBindingJITSmoke) {
+    // A kernel that binds a V2 mux compiles without any mux code of its own.
+    ProgramSpec spec = MakeSpecWithFabricMuxForTest(
+        MakeFabricMuxForTest(fixture_neighbour_direction(), experimental::FabricMuxSpecV2Config{}));
+    spec.kernels[0].source = KernelSpec::SourceCode{kKernelThatDoesNotUseTheMux};
+    EXPECT_NO_THROW(distributed::MeshWorkload(fixture_device(), spec));
+}
+
 }  // namespace
 }  // namespace tt::tt_metal
