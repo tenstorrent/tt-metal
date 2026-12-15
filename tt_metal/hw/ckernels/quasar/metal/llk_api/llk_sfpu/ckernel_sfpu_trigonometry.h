@@ -676,85 +676,57 @@ inline void calculate_cosh() {
     }
 }
 
-// computes expm1(abs(x))/4 without overflow
-template <bool is_fp32_dest_acc_en>
-sfpi_inline sfpi::vFloat _sfpu_quarter_expm1_abs_(sfpi::vFloat x) {
-    sfpi::vFloat j = x * sfpi::vConstFloatPrgm0;  // j = x * log2(e)
-    sfpi::vFloat a = sfpi::setsgn(x, 0);
-    // Rounds the absolute value of j, clamped to [0, 255].
-    sfpi::vMag m = sfpi::convert<sfpi::vUInt8>(j, sfpi::RoundMode::Nearest);
-    j = sfpi::convert<sfpi::vFloat>(m, sfpi::RoundMode::Nearest);
-    sfpi::vInt i = m;
-
-    sfpi::vFloat r, s, f, w, y, scale, bias, c0;
-
-    if constexpr (!is_fp32_dest_acc_en) {
-        f = j * sfpi::vConstFloatPrgm1 + a;  // f = a - j * ln(2)
-
-        r = 8.361816406e-03f;
-        r = r * f + 4.177856445e-02f;
-        s = f * f;  // hide SFPMAD latency
-        r = r * f + sfpi::vConstFloatPrgm2;
-        c0 = 0.5f;
-        r = __builtin_rvtt_sfpmad(r.get(), f.get(), c0.get(), sfpi::SFPMAD_MOD1_OFFSET_NONE);
-
-    } else {
-        f = j * sfpi::vConstFloatPrgm1 + a;  // f = a - j * ln(2)_hi
-        f = j * -1.42860677e-6f + f;         // f = f - j * ln(2)_lo
-
-        r = 1.974105835e-04f;
-        r = r * f + 1.393107930e-3f;
-        r = r * f + 8.333439939e-3f;
-        r = r * f + 4.166680202e-2f;
-        s = f * f;  // hide SFPMAD latency
-        r = r * f + sfpi::vConstFloatPrgm2;
-        r = r * f + 4.999999702e-1f;
-    }
-
-    w = 0.25f;
-    r = r * s + f;
-
-    // Keep reconstruction quarter-scaled: scale is 0.25 * 2**i. Avoids
-    // materialising 2**i directly near overflow boundary.
-    scale = sfpi::as<sfpi::vFloat>((i << 23) + sfpi::as<sfpi::vInt>(w));
-    bias = scale - w;
-    // Handle a * log2(e) >= 130, while propagating NaN.
-    y = a * std::numeric_limits<float>::infinity();
-
-    v_if(i < 130) { y = r * scale + bias; }
-    v_endif;
-
-    return y;
-}
-
-// a = abs(x); t = expm1(a); sinh(a) = 0.5 * (t + t / (t + 1))
+// sinh(a), a = |x| = j * ln2 + f: sinh(a) = sinh(f) * (H + L) + cosh(f) * (H - L), H = 2^(j-1), L = 2^(-j-1).
+// m = j + 126 = round(a / ln2 + 125.5) comes from one vUInt8 conversion, so j is floor(a / ln2) up to rounding, f is
+// in [0, ln2) up to rounding and j >= 0: every term is non-negative, nothing cancels and no lane branches. The
+// conversion clamps m to 255: H = m << 23 is then +inf, and sinh overflows from j = 129 on. vConstFloatPrgm0 is log2(e)
+// two ulps low, which keeps a just below 129 * ln2 (sinh still finite) off j = 129, where f < 0 would make
+// sinh(f) * inf = -inf. L = (252 - m) << 23 (the conversion takes the absolute value: past j = 126, L is below
+// 2^-123 and H at least 2^126).
 template <bool is_fp32_dest_acc_en>
 sfpi_inline sfpi::vFloat _sfpu_sinh_(sfpi::vFloat x) {
-    sfpi::vFloat q = _sfpu_quarter_expm1_abs_<is_fp32_dest_acc_en>(x);
-    sfpi::vFloat e = 4.0f * q + 1.0f;
-
-    sfpi::vFloat r = _sfpu_reciprocal_gt0_<is_fp32_dest_acc_en>(e);
-
-    // t < 2^-25: t + 1 rounds to 1, so sinh(x) rounds to x. Since q = t / 4, this is q < 2^-27.
-    sfpi::vFloat y = x;
-    sfpi::vInt q_exp = sfpi::exexp(q);
-    v_if(q_exp >= -27) {
-        // t >= 2^25: t + 1 rounds to t, so sinh(abs(x)) = expm1(abs(x)) / 2 = 2q.
-        y = q + q;
-        v_if(q_exp < 23) {
-            // Middle range: sinh(abs(x)) = 0.5t + 0.5t/(t+1), with t = 4q.
-            y = y * r + y;
-        }
-        v_endif;
+    // Ordered to keep each result away from the instruction that reads it where the registers allow.
+    sfpi::vFloat a = sfpi::setsgn(x, 0);
+    sfpi::vMag m = sfpi::convert<sfpi::vUInt8>(a * sfpi::vConstFloatPrgm0 + 125.5f, sfpi::RoundMode::Nearest);
+    sfpi::vFloat mf = sfpi::convert<sfpi::vFloat>(m, sfpi::RoundMode::Nearest);
+    sfpi::vInt mi = m;
+    sfpi::vFloat hi = sfpi::as<sfpi::vFloat>(mi << 23);
+    sfpi::vFloat w = mf - 252.0f;
+    sfpi::vFloat j = mf - 126.0f;
+    sfpi::vFloat f = j * sfpi::vConstFloatPrgm1 + a;
+    sfpi::vMag u = sfpi::convert<sfpi::vUInt8>(w, sfpi::RoundMode::Nearest);
+    if constexpr (is_fp32_dest_acc_en) {
+        f = j * -1.42860677e-6f + f;
     }
-    v_endif;
-    return sfpi::copysgn(y, x);
+    sfpi::vFloat s = f * f;
+    sfpi::vInt ui = u;
+    sfpi::vFloat lo = sfpi::as<sfpi::vFloat>(ui << 23);
+    sfpi::vFloat fs = f * s;
+    sfpi::vFloat p, q;
+    if constexpr (is_fp32_dest_acc_en) {
+        p = s * 2.009749150602147e-4f + 8.332617580890656e-3f;
+        q = s * 1.4119802508503199e-3f + 4.1660208255052567e-2f;
+        p = p * s + sfpi::vConstFloatPrgm2;
+        q = q * s + 0.500000536441803f;
+    } else {
+        q = s * 1.407623291015625e-3f + 4.1656494140625e-2f;
+        p = s * 8.4686279296875e-3f + sfpi::vConstFloatPrgm2;
+        q = q * s + 0.5f;
+    }
+    sfpi::vFloat sinh_f = fs * p + f;
+    sfpi::vFloat ch = hi + lo;
+    sfpi::vFloat cosh_f = q * s + 1.0f;
+    sfpi::vFloat y = sinh_f * ch;
+    sfpi::vFloat sh = hi - lo;
+    return cosh_f * sh + y;
 }
 
 template <bool APPROXIMATION_MODE, bool is_fp32_dest_acc_en, int ITERATIONS>
 inline void calculate_sinh() {
     for (int d = 0; d < ITERATIONS; d++) {
         sfpi::vFloat y = _sfpu_sinh_<is_fp32_dest_acc_en>(sfpi::dst_reg[0]);
+        // Reloaded: x is not kept live across the body.
+        y = sfpi::copysgn(y, sfpi::vFloat(sfpi::dst_reg[0]));
 
         if constexpr (!is_fp32_dest_acc_en) {
             y = sfpi::convert<sfpi::vFloat16b>(y, sfpi::RoundMode::Nearest);
@@ -811,13 +783,13 @@ void cosh_init() {
 template <bool APPROXIMATION_MODE, bool is_fp32_dest_acc_en>
 void sinh_init() {
     math::_reset_counters_<p_setrwc::SET_ABD_F>();
-    sfpi::vConstFloatPrgm0 = 1.442695f;  // log2(e) == 1 / ln(2)
+    sfpi::vConstFloatPrgm0 = 0x1.715472p+0f;  // log2(e) two ulps low, see _sfpu_sinh_
     if constexpr (is_fp32_dest_acc_en) {
-        sfpi::vConstFloatPrgm1 = -0.693145752f;    // -ln(2)_hi
-        sfpi::vConstFloatPrgm2 = 1.666667163e-1f;  // c1
+        sfpi::vConstFloatPrgm1 = -0.693145752f;         // -ln(2)_hi
+        sfpi::vConstFloatPrgm2 = 0.16666671633720398f;  // sinh(f) / f - 1 = s * (Prgm2 + ...)
     } else {
         sfpi::vConstFloatPrgm1 = -0.6931471805599453f;  // -ln(2)
-        sfpi::vConstFloatPrgm2 = 1.666259766e-01f;      // c1
+        sfpi::vConstFloatPrgm2 = 0.16664627194404602f;
     }
 }
 
