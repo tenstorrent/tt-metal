@@ -93,6 +93,11 @@ def _hot(md, pc, chunk, seed):
     return [chunk] + _uniform(md, pc, chunk, seed)[1:]
 
 
+def _two_hot(md, pc, chunk, seed):
+    """Two long runs, partial final blocks and enough short loads to interleave both runs."""
+    return [2049, 1025] + [1 + (i * 31) % 96 for i in range(pc["epc"] - 2)]
+
+
 def _zipf(md, pc, chunk, seed):
     """The uniform total, spread by a Zipf(1.2) over a random order of the experts (hot and cold experts)."""
     total, E = sum(_uniform(md, pc, chunk, seed)), pc["epc"]
@@ -120,7 +125,15 @@ def _single(md, pc, chunk, seed):
     return [0] * (pc["epc"] - 1) + [1]
 
 
-ROUTINGS = {"uniform": _uniform, "hot": _hot, "zipf": _zipf, "edges": _edges, "sparse": _sparse, "single": _single}
+ROUTINGS = {
+    "uniform": _uniform,
+    "hot": _hot,
+    "zipf": _zipf,
+    "edges": _edges,
+    "sparse": _sparse,
+    "single": _single,
+    "two_hot": _two_hot,
+}
 
 
 # ---------------------------------------------------------------------------------------------------------------------
@@ -153,6 +166,7 @@ CASES = [
     # (the 4x4 stage at a 10240-token chunk: 16 experts a chip, 320 tokens an expert with uniform routing)
     FlatCase("glm53", "4x4", 10240, "uniform"),
     FlatCase("glm53", "4x4", 10240, "zipf"),
+    FlatCase("glm53", "4x4", 10240, "two_hot"),
     # Kimi K3
     *(FlatCase("k3", "8x4", 5120, r) for r in ("uniform", "hot", "zipf", "edges")),
     FlatCase("k3", "8x4", 10240, "uniform"),
