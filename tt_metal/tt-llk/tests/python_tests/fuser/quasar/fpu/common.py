@@ -96,7 +96,7 @@ def math_dest_section_done(config: "GlobalConfig", operation: "L1Operation") -> 
         if config.skip_sync:
             return ""
         return f"_llk_math_set_dvalid_<p_cleardvalid::FPU, {dest_sync}>();\n"
-    # SFPU_ISOLATE runs no Dest handoff between math and pack, as every skip_sync run type did on main.
+    # SFPU_ISOLATE runs no Dest handoff between math and pack: the TRISC3 SFPU works in Dest alone.
     if config.perf_run_type in (PerfRunType.PACK_ISOLATE, PerfRunType.SFPU_ISOLATE) or (
         config.perf_run_type == PerfRunType.UNPACK_ISOLATE
         and not config.uses_unpack_to_dest_sync

@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """A Quasar isolate run mocks one valid per tile the real unpack call unpacks, or the other thread waits forever.
 
-SFPU_ISOLATE runs no Dest handoff between math and pack, as every skip_sync run type did on main.
+SFPU_ISOLATE runs no Dest handoff between math and pack: the TRISC3 SFPU works in Dest alone.
 """
 
 from __future__ import annotations
