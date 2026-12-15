@@ -93,8 +93,9 @@ void ValidateGlobalSemaphoreBindings(const KernelSpec& kernel);
 void ValidateGlobalSemaphoreParametersUsed(const ValidationContext& ctx);
 
 // fabric_connection.cpp
-void ValidateFabricConnectionsSpec(const experimental::FabricConnectionsSpec& connection);
-void ValidateFabricConnectionBindings(const KernelSpec& kernel, tt::ARCH arch);
+void ValidateFabricConnectionsSpec(
+    const experimental::FabricConnectionsSpec& connection, tt::ARCH arch, bool uses_flat_addressing);
+void ValidateFabricConnectionBindings(const KernelSpec& kernel);
 void ValidateFabricConnectionsUsed(const ValidationContext& ctx);
 
 // tensor.cpp
