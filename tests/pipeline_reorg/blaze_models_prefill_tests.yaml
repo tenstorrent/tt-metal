@@ -1234,6 +1234,33 @@
   sp_config: sc1
 
 
+# MiniMax-M3 prefill runner with two stub images (576 tokens at 4864, across the chunk boundary, and at 6144) in each of
+# 2 prompts (models/demos/minimax_m3/scripts/ci/runner_config.sh), D2H layer acks on (minimax_m3_media.json). The golden
+# has no images, so KV PCC covers [0, 4864) only.
+- name: "(MiniMax-M3-428B) prefill runner with media refs KV accuracy 10k@5k, SC1"
+  cmd: |
+    set -euo pipefail
+    export TT_METAL_HOME="${TT_METAL_HOME:-/home/user/tt-metal}"
+    if [ ! -f "${TT_METAL_HOME}/ttnn/ttnn/distributed/ttrun.py" ]; then
+      cp -rn /ci/tt-metal/. "${TT_METAL_HOME}/"
+    fi
+    cd "${TT_METAL_HOME}"
+    exec bash models/demos/common/prefill/runners/ci/run_multirank_pcc.sh minimax_m3 sc1
+  test_type: minimax_prefill_runner_media
+  test_tags: [minimax_m3, runner, kv_cache]
+  test_group: disagg_prefill
+  skus:
+    bh_sc1:
+      # Measured 12 min with setup; runner bring-up 4-6 min.
+      timeout: 45
+      tier: 2
+      release_ready: false
+  owner_id: U0A5V5Q9SRF # Lukasz Galas
+  team: models
+  budget_type: demo
+  sp_config: sc1
+
+
 # ===== GPT-OSS-120B ==================================================================================
 
 # Disaggregated-prefill gate for the GPT-OSS chat: live KV-table tests, then the canonical SC1 launcher's
