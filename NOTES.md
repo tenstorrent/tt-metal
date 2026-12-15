@@ -1317,3 +1317,21 @@ Done in this run after 17:20 PST:
 - o932 receipt recorded.
 
 NEXT (the continuation): the preset commit's proof job and landing, see the follow-up in result.json of run 7555.
+
+## Run 7555, hand-off state at 17:52 PST 12-14
+
+- 17:44 PST update (coordinator, turn 7572.7): ltx-rt-mac's note 81eb5034863063a5 asks the halo owner (this task) for the
+  remaining saved evidence; no Flash enablement; no new render. Done from saved files only, no device job.
+- Addendum to the Flash packet: blx04 `/home/smarton/fasth3/data/t1891/flashpacket-20261214-add1/` (read-only, 18 files,
+  46,360 bytes; sha256 of its MANIFEST.sha256 314e6bb79a9c968281b6fbe313d3ab60c6eb67a98b1417953a4c7b547ee1a79b). `LIST.md`
+  maps the list item by item and names what was never saved. Mirror: `tt-project/t1891/flashpacket-add1/` (ba4768c5b598).
+  Base packet: `/home/smarton/fasth3/data/t1891/flashpacket-20261214/` (MANIFEST sha256 3a7a62af2341...).
+  LIST.md's header says 'Written 17:55 PST'; it was written at 17:48 PST (folder left as it is, read-only and manifested).
+- Reply to ltx-rt-mac on thread 81eb5034863063a5: note 6af895f9db196869, 17:48 PST (stored 909 characters, 9 over: my miss).
+  `ROWS halo packet:` note sent 17:49 PST, its time corrected by a `ROWS halo packet, times:` note at 17:50 PST.
+- Change ledger entry 10705 on blx04: both packet folders, ends 2026-12-28 (undo: chmod -R u+w, rm -rf of both).
+- result.json: the spec's cells are now `records, split-off-vs-on, tip, preset-landing, op-chip, hard-cut, real-fix`.
+- Step left (the `continue:` follow-up in result.json): the preset commit (tmp/land2, head 1768454c98be over bc8cee8b9d9e over
+  5b8e5dee0004; never on for Flash): tell ltx-rt-mac first, independent review, compile-only warm passes until one compiles
+  nothing, ONE proof job (both start orders, split off against on), then the landing. Open: ltx-rt-mac names where a copy of
+  the packet goes.
