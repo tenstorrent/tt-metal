@@ -49,7 +49,6 @@ set(TTNN_OP_NORMALIZATION_SRCS
 )
 
 set(TTNN_OP_NORMALIZATION_API_HEADERS
-    groupnorm/groupnorm.hpp
     layernorm/layernorm.hpp
     layernorm/device/layernorm_types.hpp
     layernorm_distributed/device/layernorm_distributed_types.hpp

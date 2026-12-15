@@ -68,10 +68,13 @@ struct PlanInputs {
     bool has_gamma = false, has_beta = false, gamma_one = false;
     bool in_place = false;
     bool out_l1 = false;
+    // The caller passed output_tensor: the output is already allocated and l1_budget is below it, so the solve does
+    // not take the output's bytes off the budget.
+    bool output_allocated = false;
     Formats fmt;
     uint32_t grid_x = 0, grid_y = 0;  // device->compute_with_storage_grid_size()
-    // l1_cb_budget(), measured by the caller before the output is allocated (a caller's L1 output tensor, when it is
-    // not the input, is excluded from the scan).
+    // l1_cb_budget(), measured by the caller over every live L1 buffer: before the prim allocates the output, or with
+    // the caller's output_tensor in place (output_allocated).
     uint64_t l1_budget = 0;
     uint32_t l1_num_banks = 0;  // out_l1: the L1 interleaved output's bank count
     uint32_t l1_alignment = 0;  // out_l1: allocator()->get_alignment(L1), the L1 page alignment
@@ -180,9 +183,9 @@ uint64_t l1_cb_budget(const tt::tt_metal::IDevice* device, const tt::tt_metal::B
 // each plan occupies. Outside capture stable_budget returns `live` unchanged. Inside capture it returns the budget of
 // the rank-th largest recorded sample whose plan fits `live` (rank 0: the largest), flagged `warmed`; the caller
 // must check that the program for that budget is still in the program cache, since the store outlives a cleared
-// cache, and ask for the next rank when it is not. A signature nothing was recorded for (the op never compiled for
-// it) gets `live`, not warmed. When samples exist but none of that rank fits or is left, `exhausted` is set, `budget`
-// is `live` and `refusal` holds the error text: the caller may still try the live budget (a program cached for it is a
+// cache, and ask for the next rank when it is not. When no sample of that rank fits or is left, or nothing was
+// recorded for the signature (the op never compiled for it, or it was evicted), `exhausted` is set, `budget` is
+// `live` and `refusal` holds the error text: the caller may still try the live budget (a program cached for it is a
 // hit, as without the store) and refuses with `refusal` only if that fails too.
 // The signature is `live` without the budget, the output placement (out_l1, in_place) and the shard geometry, so a
 // rerouted or fallen-back run finds the samples of its siblings: the program-cache check is what makes one valid.

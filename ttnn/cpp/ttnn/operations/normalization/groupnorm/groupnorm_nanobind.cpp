@@ -248,9 +248,9 @@ void bind_group_norm(nb::module_& mod) {
 
             Args:
                 input_tensor (ttnn.Tensor): the input tensor.
+                num_groups (int): Number of groups to split the tensor's channels into.
 
             Keyword args:
-                num_groups (int): Number of groups to split the tensor's channels into.
                 epsilon (float): Defaults to 1e-12.
                 input_mask (ttnn.Tensor, optional): Defaults to `None`. When processing the inputs, the mask is used to only look at the elements of the current group.
                 weight (ttnn.Tensor, optional): Gamma (scale) parameter for the affine transformation. When omitted, no scaling is applied. Defaults to `None`.
@@ -267,6 +267,8 @@ void bind_group_norm(nb::module_& mod) {
 
                 mean (ttnn.Tensor, optional): Preallocated output for the per-group mean, written in place. Interleaved TILE tensor of shape ``[1, 1, N, num_groups]`` with the :attr:`input_tensor` dtype; it may live in DRAM or L1. Defaults to `None`.
                 rstd (ttnn.Tensor, optional): Preallocated output for the per-group reciprocal standard deviation ``1 / sqrt(var + epsilon)``, with the same requirements as :attr:`mean`. Defaults to `None`.
+
+                output_tensor (ttnn.Tensor, optional): Preallocated output matching the spec the op would allocate. Taken only when ``TTNN_GROUP_NORM_IMPL=new``; the default implementation refuses it. Defaults to `None`.
 
                 return_mean_rstd (bool, optional): When `True`, returns ``[output, mean, rstd]``. :attr:`mean` and :attr:`rstd` are used if passed; otherwise they are created with shape ``[1, 1, N, num_groups]`` and the :attr:`input_tensor` dtype and memory config. Defaults to `False`.
 

@@ -22,6 +22,9 @@ struct GroupNormParams {
     tt::tt_metal::MemoryConfig output_memory_config;
     // Interleaved input with an L1 interleaved output (out_mem = L1_INTERLEAVED).
     bool out_l1 = false;
+    // The caller passed output_tensor, so it was live when l1_budget was measured (PlanInputs::output_allocated). The
+    // prim hands the program factory an output either way, so tensor_args cannot tell the two apart.
+    bool output_supplied = false;
     // planner::l1_cb_budget(), measured before the output is allocated. A plan input, never hashed: the key holds the
     // plan.
     uint64_t l1_budget = 0;
