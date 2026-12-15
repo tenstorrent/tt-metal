@@ -79,13 +79,14 @@ enum : uint32_t {
     NT,
     MT_BLOCK,
     HEADS_PER_CHIP,
-    RING_SIZE,
     OUT_TILE_BYTES,
     ROW_BLOCKS,
     SLOT_TILES,     // row blocks: cb_out tiles of one row block (heads_per_core * Mt / ROW_BLOCKS * Nt)
     CONSUMED_SEM0,  // row blocks: program semaphore ids, "row block pulled" per cb_out slot (even, odd blocks)
     CONSUMED_SEM1,
-    COUNT  // then TensorAccessorArgs(output)
+    HEAD_STRIDE,  // output tiles between a head's tile (row, col) and the next head's
+    ROW_STRIDE,   // output tiles between tile rows of one head
+    COUNT         // then TensorAccessorArgs(output)
 };
 }  // namespace writer_ct
 
@@ -160,8 +161,10 @@ enum : uint32_t {
     TX_BATCH,
     CB_TX_ADDRS,
     CB_TX_META,
-    MAX_DESTS,  // most destinations on one tx core in the plan (1 on a ring)
-    COUNT       // then TensorAccessorArgs(output)
+    MAX_DESTS,    // most destinations on one tx core in the plan (1 on a ring)
+    HEAD_STRIDE,  // as writer_ct
+    ROW_STRIDE,
+    COUNT  // then TensorAccessorArgs(output)
 };
 }  // namespace tx_writer_ct
 
