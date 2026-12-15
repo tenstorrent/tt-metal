@@ -93,6 +93,7 @@ def test_register_matmul_configs_refuses_an_unknown_grid_key_before_changing_a_t
 
     with expect_error(ValueError, "Unknown grid key 'bogus'"):
         matmul.register_matmul_configs({"8x8": row, "bogus": {}})
+    assert untabled_shape not in matmul.grid_88_configs
     assert _blocks(matmul.get_matmul_config(*untabled_shape, grid)) == before
 
     matmul.register_matmul_configs({"8x8": row})
