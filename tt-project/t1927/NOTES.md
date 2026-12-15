@@ -76,3 +76,26 @@ Run 7579, from 18:36 PST 12-14.
   <clips> <crops> <in/home.png>`; (3) `python table1927.py <clips>`; (4) `fasth3-cpu bash diff1927.sh <clips>
   <page>/t1927/diff` detached; (5) look at the three teeth sheets, write answer1927.html, `page1927.py <data> <page>`;
   (6) ROWS notes, the note to the serving project, box folder removed, ledger 10719 closed, result.json.
+
+## 19:12 PST 12-14: export done, fetch running (7th compaction of the run)
+
+- Export on the box's CPU at nice 19: 19:04:44-19:06:13 PST, 30 files. Its gap wait ran out (420 s) and it ran
+  beside broker job 444 of task 1925 (tag mem15): said in a note; say it in the hand-off.
+- Fetch chain detached: `t1927-fetch` (rc file `tt-project/state/runs/7579/t1927-fetch.rc`), seeds 42 and 43
+  measured at 19:12 PST, seed 44 and the detail rows left. Rows: `/home/smarton/fasth3/data/t1927/clips/measures.jsonl`.
+- Box-hours row of job 442: booked (report shows it).
+- Seed 42 rows (first generation; S wall, F, F23, S knit, S mouth):
+  a none 0.0900 0.0612 0.0311 1.0003 0.4016 | a unsharp 0.25 0.1327 0.0777 0.0319 1.1880 0.4483
+  a k25 0.0910 0.0617 0.0310 1.1805 0.4360 | a k15 0.0893 0.0611 0.0307 1.1082 0.4183 | a k10 0.0935 0.0609 0.0307 1.0679 0.4165
+  b none 0.0951 0.0676 0.0343 1.0751 0.4273 | b unsharp 0.25 0.1408 0.0841 0.0353 1.2810 0.4872
+  b k25 0.1002 0.0682 0.0339 1.2719 0.4633 | b k15 0.0962 0.0679 0.0344 1.1865 0.4487 | b k10 0.0998 0.0678 0.0347 1.1416 0.4437
+- My u00 and u25 exports of seed 42 have task 1923's byte sizes and S/F/F23: the chain reproduces its clips.
+- Background (task 1923's bg.jsonl, none export, against arm d of the same seed; frames are bit-identical to mine),
+  swim_mean 42/43/44: a 0.1049/0.1157/0.1321, b 0.1098/0.1228/0.1295, d 0.113/0.1178/0.1325;
+  swim_p95: a 0.5355/0.5902/0.6949, b 0.5814/0.648/0.6609; warp_err a 2.984/2.983/3.597, b 3.147/2.937/3.6.
+- Next, in order: (1) fetch ends (`fetch1927 done at`); (2) teeth1927.py under fasth3-cpu; (3) diff1927.sh detached
+  (`ttp detach t1927-diff --step none -- tt-project/harness/bin/fasth3-cpu bash tt-project/t1927/diff1927.sh
+  /home/smarton/fasth3/data/t1927/clips /home/smarton/fasth3/private/erosmax-fast-aliasing/t1927/diff`);
+  (4) table1927.py; (5) look at the three teeth sheets, write answer1927.html; (6) page1927.py once the diff videos
+  exist; (7) ROWS notes, the note to the serving project (`ttp note --reply 29b59f3e15810926`); (8) remove the box
+  folder, close ledger 10719, tp-commit --check, result.json.
