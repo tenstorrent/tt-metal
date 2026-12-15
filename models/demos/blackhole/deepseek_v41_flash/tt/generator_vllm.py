@@ -44,6 +44,7 @@ How the vLLM concepts map onto the model
     down and re-captures it (see ``vllm_state.s_pad_bucket``; a second, much longer ISL can run out of DRAM).
 """
 
+import json
 import os
 import sys
 import time
@@ -51,6 +52,7 @@ import time
 import torch
 from loguru import logger
 
+from models.demos.blackhole.deepseek_v41_flash.tt import admit_shadow as AS
 from models.demos.blackhole.deepseek_v41_flash.tt import hostopt
 from models.demos.blackhole.deepseek_v41_flash.tt import image_keys as IK
 from models.demos.blackhole.deepseek_v41_flash.tt import lazy_draft as LZ
@@ -901,6 +903,12 @@ class DeepseekV41ForCausalLM(SupportsMultiModal):
                     )
         self.inprog = VS.PrefillTracker()  # users prefilled in chunks and not decoding yet (interleave mode)
         self.pp = PD.build(self)  # pone (DSV41_PONE=1): the P-only prefill driver, else None
+        if AS.Q is not None:
+            AS.Q.log = logger.info
+            logger.info(
+                f"DSV4.1 admit shadow on: prehash={AS.prehash_on()} prebind={AS.shadow_prebind_on()} budget cap {AS.Q.cap} ms guard {AS.Q.guard} ms "
+                f"prebind in budget={AS.Q.must_in_budget}"
+            )
         # DSV41_PREFILL_ROW_AWARE=1 (default off; only effective with few prefill slots per mesh row, DSV41_PREFILL_UP < users per row): place a new prompt only into a mesh row without an
         # in-progress prompt, bind the continuations of a call before claiming users for its new prompts (the plugin shifts state slots when the first finisher starts decoding), and tell the
         # plugin how many prompts the rows can still hold (``prefill_row_capacity``). Off = the shipped placement, unchanged.
@@ -1150,6 +1158,10 @@ class DeepseekV41ForCausalLM(SupportsMultiModal):
         (DSV41_HOSTOPT_WARM: the pinned round thread and its idle spinner are released for the duration of a prefill call; the next round re-arms them)
         Returns the first generated tokens [N] (int32, greedy on device) when ``sampling_params`` is given, else fp32 logits [N, 1, vocab] for host sampling.
         """
+        if AS.TL:
+            AS.tl_mark("pf_enter")
+        if AS.ON:
+            AS.flush_must()  # (a pre-bind queued at the step before binds ahead of this step's pieces, as it would have before that step's forward)
         hostopt.PF.bump()
         self._resolve_tail()
         if hostopt.ACTIVE["WARM"]:
@@ -1949,9 +1961,13 @@ class DeepseekV41ForCausalLM(SupportsMultiModal):
         self._flush_keys(
             "decode"
         )  # the key hand-off of the prompts that finished (recorded by Model.prefill_interleaved, lazily) runs before the first step that reads the decode key slab
+        if AS.TL:
+            AS.tl_mark("dec_enter")
         if self.spec is not None and kwargs.get("spec_mode") is None and kwargs.get("num_valid_drafts") is None:
             out = self._fresh_rows_via_spec(tokens, start_pos, args, kwargs)
             if out is not None:
+                if AS.ON:
+                    AS.flush_must()
                 return out
         out = self._decode_forward_impl(tokens, start_pos, *args, **kwargs)
         if self.spec is not None and kwargs.get("spec_mode") is None and kwargs.get("num_valid_drafts") is None:
@@ -1962,6 +1978,14 @@ class DeepseekV41ForCausalLM(SupportsMultiModal):
                 p = self.slots.physical(i)
                 self.spec_has[p] = False
                 self.spec_last[p] = int(out[i, 0]) if out.dim() == 2 and out.dtype in (torch.int32, torch.int64) else -1
+        if AS.ON:
+            AS.flush_must()  # (a pre-bind this step's round did not run: before the rebuild pieces, as without the shadow)
+        if AS.TL and "pf_exit" in AS._TL:
+            AS.tl_mark("dec_exit")
+            m = AS.tl_take()
+            logger.info(
+                f"DSV4.1 ADMIT_TL model {json.dumps({k: round(v, 6) for k, v in m.items()}, separators=(',', ':'))}"
+            )
         # pone (store lever 4): a deferred rebuild's next pieces between D's replays (no-op without one)
         if getattr(self, "pp", None) is not None:
             self.pp.rebuild_tick()
@@ -2161,11 +2185,19 @@ class DeepseekV41ForCausalLM(SupportsMultiModal):
             self.m.reset_prefix_cache()
 
     def pone_prebind(self, rid, user, hit, total):
-        """pone (store lever 4 pre-bind; sched's plugin runner hand_prebinds, before the forward): tt/pone_driver.prebind_hook"""
+        """pone (store lever 4 pre-bind; sched's plugin runner hand_prebinds, before the forward): tt/pone_driver.prebind_hook.
+        DSV41_ADMIT_SHADOW=1: queued instead, and run in this step's decode round after its traces are enqueued (admit_shadow); a step
+        without a round runs it at the end of its forward, a prefill forward before anything else."""
+        if AS.Q is not None and AS.shadow_prebind_on():
+            AS.Q.add(("prebind", rid), "prebind", lambda: PD.prebind_hook(self, rid, user, hit, total), must=True)
+            return None
         return PD.prebind_hook(self, rid, user, hit, total)
 
     def pone_prebind_cancel(self, rid, why="cancel"):
-        """pone (pre-bind cancel from the plugin's runner, model thread): tt/pone_driver.prebind_cancel"""
+        """pone (pre-bind cancel from the plugin's runner, model thread): tt/pone_driver.prebind_cancel. A pre-bind still queued
+        (DSV41_ADMIT_SHADOW) never bound anything: it is dropped."""
+        if AS.Q is not None and AS.Q.drop(("prebind", rid)):
+            return False
         return PD.prebind_cancel(self, rid, why)
 
     def release_request(self, slot):
@@ -2485,10 +2517,14 @@ class DeepseekV41ForCausalLM(SupportsMultiModal):
         rows = [x[:4] for x in rows]
         ok_l, has_l = self.spec_ok.tolist(), self.spec_has.tolist()
         need_ = {p: int(tok0[i]) for i, p, pos, _ in rows if ok_l[p] and not has_l[p]}
+        if AS.TL:
+            AS.tl_mark("sv_enter", t_enter)
         if need_:
             self._spec_seed_active(
                 [(p, pos, int(tok0[i])) for i, p, pos, _ in rows], need_, draft=False
             )  # (safety net: propose_draft_tokens seeds before a request's first verify; the round below drafts, so from the taps only the ring rows are written)
+            if AS.TL:
+                AS.tl_mark("sv_seeded")
         cfg = None
         sp = sampling_params
         if sp is not None:

@@ -60,6 +60,8 @@ from collections import deque
 from dataclasses import dataclass, field
 from typing import NamedTuple
 
+from models.demos.blackhole.deepseek_v41_flash.tt import admit_shadow as AS
+
 # ---- switches -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
 
 
@@ -1353,6 +1355,9 @@ def prefill_forward(
     totals = [int(x) for x in prefill_total] if prefill_total is not None and len(prefill_total) == N else None
     t0 = time.perf_counter()
     phys, eff, hits = place(gen, toks, starts, ends, [int(s) for s in empty_slots], request_ids, totals)
+    if AS.TL:
+        AS.tl_mark("pf_t0", t0)
+        AS.tl_mark("pf_placed")
     items = [PItem(phys[i], toks[i], eff[i], ends[i]) for i in range(N)]
     total_map = {phys[i]: (totals[i] if totals is not None else ends[i]) for i in range(N)}
     vis_map, skipped, noc_users, restart = None, set(), None, set()
@@ -1416,7 +1421,11 @@ def prefill_forward(
             )
     run = [it for i, it in enumerate(items) if i not in skipped and i not in restart]
     if run:
+        if AS.TL:
+            AS.tl_mark("pf_run0")
         res = gen.pp.run(run, total_map, final_map, rid_map, vis_map, want_logits, nocommit=noc_users)
+        if AS.TL:
+            AS.tl_mark("pf_run1")
         # (A-10: rows whose request P handed back to the plugin for a restart from 0 computed nothing: like the vis-rejected rows)
         restart = set(restart) | {i for i in range(N) if phys[i] in getattr(gen.pp, "restarted", ())}
         # (pone wire hunk, rr: rows handed back to retry later (PBusy) computed nothing either: their token dropped, the request re-queued)
@@ -1446,6 +1455,8 @@ def prefill_forward(
                 gen.spec_ok[p] = False
     gen.timing["prefill"] = time.perf_counter() - t0
     gen._calls["prefill"] += 1
+    if AS.TL:
+        AS.tl_mark("pf_exit")
     # one line per prefill step (the bottleneck report parses it; ``prefill done in`` as the rel7 adapter's line)
     gen_log(
         f"DSV4.1 pone prefill done in {gen.timing['prefill']:.4f} s: users {phys} pieces {[(int(it.start), int(it.end)) for it in items]} "

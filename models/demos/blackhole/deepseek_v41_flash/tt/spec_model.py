@@ -26,6 +26,7 @@ import torch
 from ttnn.experimental.moe_compute_utils import auto_output_width_shard_dim
 
 import ttnn
+from models.demos.blackhole.deepseek_v41_flash.tt import admit_shadow as AS
 from models.demos.blackhole.deepseek_v41_flash.tt import hostopt
 from models.demos.blackhole.deepseek_v41_flash.tt.attention import HEAD_DIM, PAD_HEADS
 from models.demos.blackhole.deepseek_v41_flash.tt.indexer import pos_buckets  # noqa: F401 (re-exported)
@@ -554,7 +555,10 @@ class SpecRunner:
                 ttnn.execute_trace(self.md, self.tid_b2, cq_id=0, blocking=False)
                 hs2 = self._rb_issue(self.pack_b2)
                 ev2 = ttnn.record_event(self.md, 0)
+                tok = AS.round_shadow() if AS.ON else None
                 ttnn.event_synchronize(ev1)  # (GIL-free wait for B1 and its reads only; B2 keeps running)
+                if tok is not None:
+                    AS.round_waited(tok)
                 self.sample_stats["rows"] += 1
                 T_loc, U = self.U * self.n, self.U
                 v = torch.cat([h.to_torch().reshape(1, -1) for h in hs1]).long()
@@ -566,18 +570,30 @@ class SpecRunner:
             ttnn.execute_trace(self.md, self.tid_b, cq_id=0, blocking=False)
             if hostopt.on("READBACK"):
                 hs = self._rb_issue(self.pack_b)
+                tok = AS.round_shadow() if AS.ON else None
                 ttnn.synchronize_device(self.md)
+                if tok is not None:
+                    AS.round_waited(tok)
                 self.sample_stats["rows"] += 1
                 return self._rb_finish(hs)
+            tok = AS.round_shadow() if AS.ON else None
             ttnn.synchronize_device(self.md)
+            if tok is not None:
+                AS.round_waited(tok)
             self.sample_stats["rows"] += 1
             return self._readback(self.pack_b)
         ttnn.execute_trace(self.md, self.tid, cq_id=0, blocking=False)
         if hostopt.on("READBACK"):
             hs = self._rb_issue()
+            tok = AS.round_shadow() if AS.ON else None
             ttnn.synchronize_device(self.md)
+            if tok is not None:
+                AS.round_waited(tok)
             return self._rb_finish(hs)
+        tok = AS.round_shadow() if AS.ON else None
         ttnn.synchronize_device(self.md)
+        if tok is not None:
+            AS.round_waited(tok)
         return self._readback()
 
     def _set_sample_params(self):

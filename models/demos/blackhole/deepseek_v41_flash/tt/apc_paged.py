@@ -581,7 +581,17 @@ class BlockIndex:
         return ent.prefix(min(k, len(ent.digests)))
 
     @_locked
-    def peek_home(self, key_tokens, num_tokens, max_hit=None, salt=b"", finished_ids=(), touch=False):
+    def prehash(self, req_id, key_tokens, num_tokens, salt=b""):
+        """DSV41_ADMIT_PREHASH: hash the chain ``plan_hit`` / ``peek_home(req_id=)`` of this request will cut (``_chain_for``'s cache, the
+        same entry their own miss would build). No index state changes. -> the number of chunk digests cached (0: nothing to hash).
+        """
+        top = max(int(num_tokens) - self.margin, 0) // self.chunk * self.chunk
+        if req_id is None or top <= 0 or not self.rows:
+            return 0
+        return len(self._chain_for(req_id, key_tokens, num_tokens, salt, top).digests)
+
+    @_locked
+    def peek_home(self, key_tokens, num_tokens, max_hit=None, salt=b"", finished_ids=(), touch=False, req_id=None):
         """READ-ONLY look for the bounded home-row hold of the scheduler: -> (deepest resident hit of any row, that row (-1 = none), free users per row). Nothing is planned, pinned, reserved, dropped or
         counted (``plan_hit`` does all of that), so it can be asked on every scheduler step. ``finished_ids`` as in ``plan_hit``.
         ``touch``: refresh the LRU position of the block (and its halo slots) the hit resumes from, so that a request held for a busy home row does not lose its resume point to the halo / block
@@ -597,7 +607,10 @@ class BlockIndex:
         free = [len(self._free_users(ri, fin_users)) for ri in range(self.rows)]
         if top <= 0 or not self.rows:
             return 0, -1, free
-        digests = Chain(self.chunk, salt).extend(_as_i64(key_tokens), top).digests
+        if req_id is not None:  # (DSV41_ADMIT_PEEK_CACHE: the request's cached chain, the digests a fresh hash gives)
+            digests = self._chain_for(req_id, key_tokens, num_tokens, salt, top).digests
+        else:
+            digests = Chain(self.chunk, salt).extend(_as_i64(key_tokens), top).digests
         best, home, bpath = 0, -1, None
         for ri in range(self.rows):
             hit, path = self._lookup_row(ri, digests, num_tokens, max_hit)
@@ -1449,8 +1462,44 @@ class ApcPagedHook:
             cache.popitem(last=False)
         return kt
 
+    def prepare(self, request_id, tokens, num_tokens, mm=None, salt=b"", queue=None):
+        """DSV41_ADMIT_PREHASH (the plugin's prefix_hooks.prepare_model_hit, for a waiting request): the key tokens and hashed chain of
+        this request's coming ``plan_hit`` are computed in a decode round's device wait (tt/admit_shadow.py) instead of inside the
+        prefill admission. Only the two caches plan_hit already reads are filled; plan_hit's result does not change. -> True when queued.
+        """
+        if queue is None:
+            if os.environ.get("DSV41_ADMIT_PREHASH", "0") != "1":
+                return False
+            from models.demos.blackhole.deepseek_v41_flash.tt import admit_shadow as AS
+
+            queue = AS.Q
+        if queue is None or request_id is None or int(num_tokens) <= 0:
+            return False
+        key = ("prehash", request_id, int(num_tokens))
+
+        def work():
+            kt = self._key_tokens_cached(request_id, tokens, num_tokens, mm, salt)
+            if kt is not None:
+                self.index.prehash(request_id, kt, num_tokens, salt=_salt_of(salt))
+
+        return queue.add(key, "prehash", work)
+
     def peek_home(self, request_id, tokens, num_tokens, max_hit=None, mm=None, salt=b"", finished_ids=(), touch=False):
         """-> (resident hit tokens, home row, free users per row); read-only (the plugin's bounded home-row hold). Images never hold."""
+        if os.environ.get("DSV41_ADMIT_PEEK_CACHE", "0") == "1" and request_id is not None:
+            # (the key tokens and chain from the request's caches: the same values the uncached path below computes every call)
+            kt = self._key_tokens_cached(request_id, tokens, num_tokens, mm, salt)
+            if kt is None:
+                return 0, -1, []
+            return self.index.peek_home(
+                kt,
+                num_tokens,
+                max_hit=max_hit,
+                salt=_salt_of(salt),
+                finished_ids=finished_ids,
+                touch=touch,
+                req_id=request_id,
+            )
         if self.key_tokens_fn is not None:
             kt = self.key_tokens_fn(tokens, mm)
             if kt is None:
