@@ -64,7 +64,36 @@ public:
     // Builds the sender of a Metal 2.0 fabric mux binding to a V2 mux (KernelAdvancedOptions::FabricMuxBinding).
     static FabricMuxV2Sender build_from_binding(FabricMuxV2BindingToken token) {
         std::size_t arg_idx = token.rta_word();
-        return build_from_args(arg_idx);
+        FabricMuxV2Sender sender = build_from_args(arg_idx);
+        sender.binding_client_state = token.client_state();
+        return sender;
+    }
+
+    // Ends the client of a Metal 2.0 fabric mux binding to a V2 mux if the kernel did not end it: opens the client if
+    // the kernel did not open it, connects it and sends its staged packets if the kernel left it staging, then closes
+    // it.
+    // precondition: the kernel has returned from kernel_main().
+    static void end_binding_client_if_not_ended(FabricMuxV2BindingToken token) {
+        FabricMuxV2Sender sender = build_from_binding(token);
+        switch (sender.binding_client_state->state) {
+            case FabricMuxClientState::ENDED: return;
+            case FabricMuxClientState::NOT_STARTED: sender.open_blocking(); break;
+            case FabricMuxClientState::STAGING:
+                // A status read of the kernel can still write the scratch (the teardown semaphore).
+                noc_async_read_barrier(noc_index);
+                sender.resolve_l1_base();
+                sender.deferred_count = sender.binding_client_state->num_staged_packets;
+                sender.wait_until_ready_blocking();
+                sender.open_finish();
+                break;
+            case FabricMuxClientState::STARTED:
+                // The address poll uses the teardown semaphore as scratch, and close() waits for the mux to count it
+                // up from 0.
+                sender.resolve_l1_base();
+                *sender.teardown_ptr = 0;
+                break;
+        }
+        sender.close();
     }
 
     static FabricMuxV2Sender build_from_args(std::size_t& arg_idx) {
@@ -156,6 +185,7 @@ public:
         WAYPOINT("MV2D");
         noc_async_write_barrier(noc_index);
         *teardown_ptr = 0;
+        set_binding_client_state(FabricMuxClientState::ENDED);
     }
 
     // --- Non-stateful send lane (generic fabric helpers) ---
@@ -371,6 +401,21 @@ private:
         publish_worker_location_info();
         request_connection_open();
         state = FabricMuxV2SenderState::Connected;
+        set_binding_client_state(FabricMuxClientState::STARTED);
+    }
+
+    // Records the state of the binding's mux client, for a sender built from a binding.
+    void set_binding_client_state(FabricMuxClientState client_state) {
+        if (binding_client_state != nullptr) {
+            binding_client_state->state = client_state;
+        }
+    }
+
+    // Records the number of staged packets, for a sender built from a binding.
+    FORCE_INLINE void record_binding_staged_packets() {
+        if (binding_client_state != nullptr) {
+            binding_client_state->num_staged_packets = deferred_count;
+        }
     }
 
     void open_staging(uint8_t status_trid) {
@@ -382,6 +427,7 @@ private:
             issue_status_read();
         }
         state = FabricMuxV2SenderState::Staging;
+        set_binding_client_state(FabricMuxClientState::STAGING);
     }
 
     void init_local_state() {
@@ -409,6 +455,7 @@ private:
             }
         }
         state = FabricMuxV2SenderState::Connected;
+        set_binding_client_state(FabricMuxClientState::STARTED);
     }
 
     FORCE_INLINE void commit_or_stage_non_stateful() {
@@ -419,6 +466,7 @@ private:
             if (state == FabricMuxV2SenderState::Staging) {
                 advance_local_cursor();
                 deferred_count++;
+                record_binding_staged_packets();
                 ready_check_opportunistic();
                 return;
             }
@@ -434,6 +482,7 @@ private:
             if (state == FabricMuxV2SenderState::Staging) {
                 advance_local_cursor();
                 deferred_count++;
+                record_binding_staged_packets();
                 ready_check_opportunistic();
                 return;
             }
@@ -527,6 +576,9 @@ private:
     uint8_t status_read_trid = kInvalidStatusReadTrid;
     bool status_read_in_flight = false;
     bool stateful_setup_done = false;
+
+    // The state of the binding's mux client, for a sender built from a binding; nullptr otherwise.
+    FabricMuxV2ClientState* binding_client_state = nullptr;
 };
 
 }  // namespace tt::tt_fabric

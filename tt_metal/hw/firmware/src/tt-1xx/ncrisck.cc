@@ -74,6 +74,10 @@ uint32_t _start() {
     RiscvPmcBegin();
     kernel_main();
     RiscvPmcEnd();
+#ifdef END_FABRIC_MUX_CLIENTS_NOT_ENDED
+    // A Metal 2.0 kernel with fabric mux bindings: end each mux client that the kernel did not end.
+    END_FABRIC_MUX_CLIENTS_NOT_ENDED();
+#endif
     WAYPOINT("KD");
     // Unregister all the DFB L1 extents this RISC declared in the DFB ctor. Done here rather than in the dtor so
     // DFBs stays trivially copyable.

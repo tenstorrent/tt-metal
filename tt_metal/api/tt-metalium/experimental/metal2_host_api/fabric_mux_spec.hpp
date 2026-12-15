@@ -47,8 +47,6 @@ namespace tt::tt_metal::experimental {
 // FABRIC ROUTER: The mux server assumes it holds the exclusive right to talk to the given fabric router.
 //
 // LIFETIME: Starts when the program starts. Ends when all its mux clients have ended.
-//   Caution: all clients instanced must signal when its lifetime is ending, otherwise mux server may
-//   not be able to end its lifetime effectively leading to the program hanging.
 //
 // ////////////////////////////////////////////////////////////////////////////
 // ///                              Mux Client                              ///
@@ -66,9 +64,9 @@ namespace tt::tt_metal::experimental {
 //
 // PLACEMENT: Derived from the kernels that bind the mux.
 //
-// LIFETIME: Starts when the program starts. Users need to explicitly end the lifetime of the client to
-//   allow proper mux server lifetime management. Note this includes bindings that were not used by the
-//   kernel instance.
+// LIFETIME: Starts when the program starts. Ends when the kernel instance ends it explicitly, or when the
+//   kernel instance returns, whichever comes first. When a kernel instance returns, the runtime ends each
+//   of its mux clients that it did not end, including bindings that were not used by the kernel instance.
 //
 // KERNEL BINDING: A data-movement kernel binds the mux via KernelAdvancedOptions::fabric_mux_bindings,
 //   at most once per mux. More than one KernelSpec may bind the same FabricMuxSpec: each of their
@@ -119,9 +117,9 @@ struct FabricMuxSpec {
     //       ...
     //       tt::tt_fabric::fabric_client_disconnect(mux);
     //       tt::tt_fabric::fabric_endpoint_terminate(fabric_mux::v1::<accessor_name>);
-    //   - A V1 mux has two requirements for its lifetime to be properly managed:
-    //       - Each mux client must call fabric_endpoint_terminate, including a mux client that
-    //         did not send through its binding.
+    //   - A mux client ends with fabric_endpoint_terminate. If the kernel instance does not call it,
+    //     the mux client ends when the kernel instance returns.
+    //   - A V1 mux has one requirement for its lifetime to be properly managed:
     //       - The spec must name one mux client as the termination master (see termination_master).
     struct V1Config {
         // The NOC that the mux server uses.
@@ -149,10 +147,10 @@ struct FabricMuxSpec {
     //       mux.open();
     //       ...
     //       mux.close();
-    //   - A V2 mux has one requirement for its lifetime to be properly managed:
-    //       - Each mux client must call open and then close, including a mux client that
-    //         did not send through its binding.
-    //     Unlike V1, a V2 mux does not need a designated termination master.
+    //   - A mux client ends with close. If the kernel instance does not call it, the mux client ends
+    //     when the kernel instance returns. Packets that an eager-staging sender (EAGER_STAGING = true)
+    //     has not flushed by then are lost.
+    //   - Unlike V1, a V2 mux does not need a designated termination master.
     struct V2Config {
         // The NOC on which the mux server sends packets to the fabric router.
         tt::tt_metal::NOC forwarder_noc = tt::tt_metal::NOC::NOC_0;

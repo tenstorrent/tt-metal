@@ -180,6 +180,9 @@ enum Word : uint32_t {
 FORCE_INLINE uint32_t arg(FabricMuxV1BindingToken token, Word word) {
     return get_arg_val<uint32_t>(token.rta_word() + word);
 }
+
+// The state of the mux client of the binding of `token` in this kernel instance.
+FORCE_INLINE FabricMuxClientState& client_state(FabricMuxV1BindingToken token) { return *token.client_state(); }
 }  // namespace fabric_mux_v1_binding
 
 // Builds the connection of a Metal 2.0 fabric mux binding to its V1 mux server.
@@ -210,6 +213,7 @@ WorkerToFabricMuxSender<FABRIC_MUX_CHANNEL_NUM_BUFFERS> build_connection_to_prog
 // Ends the mux client of a Metal 2.0 fabric mux binding to a V1 mux.
 FORCE_INLINE void fabric_endpoint_terminate(FabricMuxV1BindingToken token) {
     using namespace fabric_mux_v1_binding;
+    client_state(token) = FabricMuxClientState::ENDED;
     const uint32_t termination_count_address = get_semaphore(arg(token, TERMINATION_COUNT_SEMAPHORE_ID));
     if (arg(token, IS_TERMINATION_MASTER) == 0) {
         noc_semaphore_inc(
@@ -230,6 +234,21 @@ FORCE_INLINE void fabric_endpoint_terminate(FabricMuxV1BindingToken token) {
         get_semaphore(arg(token, LOCAL_SCRATCH_SEMAPHORE_ID)),
         noc_index);
     fabric_endpoint_terminate(mux_x, mux_y, fabric_mux_l1_base + arg(token, TERMINATION_SIGNAL_OFFSET));
+}
+
+// Ends the client of a Metal 2.0 fabric mux binding to a V1 mux if the kernel did not end it, and only if the client
+// is the termination master exactly when `termination_master` is true.
+// precondition: the kernel has returned from kernel_main().
+// postcondition: when termination_master is false, the call does not wait for other clients.
+FORCE_INLINE void end_fabric_mux_client_if_not_ended(FabricMuxV1BindingToken token, bool termination_master) {
+    using namespace fabric_mux_v1_binding;
+    if (client_state(token) == FabricMuxClientState::ENDED) {
+        return;
+    }
+    if ((arg(token, IS_TERMINATION_MASTER) != 0) != termination_master) {
+        return;
+    }
+    fabric_endpoint_terminate(token);
 }
 
 // assumes packet header is correctly populated

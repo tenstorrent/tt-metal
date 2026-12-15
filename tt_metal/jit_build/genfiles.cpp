@@ -234,6 +234,46 @@ string generate_cached_semaphore_list(const JitBuildSettings& settings) {
 }
 
 // METAL 2.0 only:
+// The code that ends each fabric mux client that the kernel did not end, for a kernel with fabric mux bindings; "" for
+// a kernel without. The data-movement firmware runs END_FABRIC_MUX_CLIENTS_NOT_ENDED() after kernel_main() returns.
+// The termination masters of V1 muxes go last: a kernel ends all its other clients first, and only a termination master
+// waits for other clients, so no kernel waits for a client that another kernel ends after its own wait.
+string generate_fabric_mux_epilogue(const JitBuildSettings& settings) {
+    vector<string> v1_names;
+    vector<string> v2_names;
+    settings.process_fabric_mux_binding_handles(
+        [&v1_names, &v2_names](const string& name, uint32_t version, uint32_t, uint32_t) {
+            (version == 1 ? v1_names : v2_names).push_back(name);
+        });
+    if (v1_names.empty() && v2_names.empty()) {
+        return {};
+    }
+    ostringstream epilogue;
+    // The kernel source before the epilogue may not end with a newline.
+    epilogue << "\n";
+    if (!v1_names.empty()) {
+        epilogue << "#include \"tt_metal/fabric/hw/inc/tt_fabric_mux_interface.hpp\"\n";
+    }
+    if (!v2_names.empty()) {
+        epilogue << "#include \"tt_metal/fabric/hw/inc/tt_fabric_mux_v2_sender.hpp\"\n";
+    }
+    epilogue << "inline void end_fabric_mux_clients_not_ended() {\n";
+    for (const auto& name : v2_names) {
+        epilogue << "    tt::tt_fabric::FabricMuxV2Sender<>::end_binding_client_if_not_ended(fabric_mux::v2::" << name
+                 << ");\n";
+    }
+    for (const bool termination_master : {false, true}) {
+        for (const auto& name : v1_names) {
+            epilogue << "    tt::tt_fabric::end_fabric_mux_client_if_not_ended(fabric_mux::v1::" << name << ", "
+                     << (termination_master ? "true" : "false") << ");\n";
+        }
+    }
+    epilogue << "}\n";
+    epilogue << "#define END_FABRIC_MUX_CLIENTS_NOT_ENDED end_fabric_mux_clients_not_ended\n";
+    return epilogue.str();
+}
+
+// METAL 2.0 only:
 // This is only invoked for Metal 2.0 kernels created via the new ProgramSpec host APIs.
 // Legacy kernels (created via CreateKernel) do not get kernel_bindings_generated.h.
 void write_kernel_bindings_generated_header(const string& out_dir, const JitBuildSettings& settings, tt::ARCH arch) {
@@ -606,12 +646,22 @@ void write_kernel_bindings_generated_header(const string& out_dir, const JitBuil
     content << "}  // namespace fabric\n";
 
     content << "namespace fabric_mux {\n";
+    // The state of each binding's mux client, outside the v1 / v2 namespaces so that it never collides with a token.
+    content << "namespace client_state {\n";
+    for (const auto& entry : fabric_mux_v1_entries) {
+        content << "inline FabricMuxClientState v1_" << entry.name << "{};\n";
+    }
+    for (const auto& entry : fabric_mux_v2_entries) {
+        content << "inline FabricMuxV2ClientState v2_" << entry.name << "{};\n";
+    }
+    content << "}  // namespace client_state\n";
     const auto emit_fabric_mux_version =
         [&content](string_view version, const vector<FabricMuxEntry>& entries, string_view token_type) {
             content << "namespace " << version << " {\n";
             for (const auto& entry : entries) {
                 content << "constexpr " << token_type << " " << entry.name << "{" << entry.rta_word << "u, "
-                        << entry.num_buffers_per_client << "u};\n";
+                        << entry.num_buffers_per_client << "u, &::fabric_mux::client_state::" << version << "_"
+                        << entry.name << "};\n";
             }
             emit_programmatic_binding_token_getter(content, entries, token_type);
             content << "}  // namespace " << version << "\n";
@@ -950,6 +1000,10 @@ void jit_build_genfiles_kernel_include(
     // by name and calls the user entry. It must follow the user source (so the entry is declared)
     // and the args:: header (emitted above for Metal 2.0). Empty for legacy kernels.
     kernel_header_content += generate_tt_kernel_shim_if_present(settings, kernel_src, is_metal2);
+
+    if (is_metal2) {
+        kernel_header_content += generate_fabric_mux_epilogue(settings);
+    }
 
     string kernel_header = out_dir + "kernel_includes.hpp";
     write_file(kernel_header, kernel_header_content);
