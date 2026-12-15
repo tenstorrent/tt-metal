@@ -127,3 +127,58 @@ def test_bw_prod_zero_keeps_other_factors(dim, num_zeros, device):
     # assertion really pins is atol=0: the zero gradients, which the old formula got wrong,
     # have to come back exact.
     torch.testing.assert_close(result, in_data.grad.float(), rtol=2e-2, atol=0.0)
+
+
+# prod_bw slices grad/input by logical ends; on non-tile-multiple last two dims (logical != padded)
+# a padded end used to return an oversized gradient full of tile padding.
+@pytest.mark.parametrize("input_shapes", [torch.Size([1, 1, 50, 100]), torch.Size([3, 2, 50, 100])])
+@pytest.mark.parametrize("dim", [-1, -2, 0, 1])
+def test_bw_prod_logical_end_unaligned(input_shapes, dim, device):
+    torch.manual_seed(0)
+    index = torch.arange(input_shapes[dim]).view([-1 if k == dim % 4 else 1 for k in range(4)])
+    magnitude = torch.tensor(POW2_MAGNITUDES)[index % len(POW2_MAGNITUDES)].expand(input_shapes)
+    sign = torch.randint(0, 2, input_shapes).float() * 2 - 1
+    in_data = (sign * magnitude).bfloat16().detach().clone().requires_grad_(True)
+
+    input_tensor = ttnn.Tensor(in_data.detach().bfloat16(), ttnn.bfloat16).to(ttnn.TILE_LAYOUT).to(device)
+    grad_data, grad_tensor = data_gen_pt_tt_prod(input_shapes, device, False, dim)
+
+    pyt_y = torch.prod(in_data, dim=dim, keepdim=True)
+    tt_output = ttnn.prod_bw(grad_tensor, input_tensor, dim=dim)
+    in_data.retain_grad()
+    pyt_y.backward(gradient=grad_data)
+
+    result = tt_output[0].cpu().to(ttnn.ROW_MAJOR_LAYOUT).to_torch().float()
+    assert list(result.shape) == list(
+        input_shapes
+    ), f"gradient shape {list(result.shape)} != input {list(input_shapes)}"
+    torch.testing.assert_close(result, in_data.grad.float(), rtol=2e-2, atol=0.0)
+
+
+# A keepdim-shaped grad has logical shape equal to prod_result, so the block that reshapes grad is
+# skipped; updated_grad must default to grad (not prod_result) or the op returns prod^2. A ROW_MAJOR
+# grad whose padded shape also equals its logical shape is the case a padded_shape guard misses.
+@pytest.mark.parametrize("dim", [-1, -2])
+@pytest.mark.parametrize("grad_layout", [ttnn.TILE_LAYOUT, ttnn.ROW_MAJOR_LAYOUT], ids=["tile", "row_major"])
+def test_bw_prod_keepdim_grad(dim, grad_layout, device):
+    input_shapes = torch.Size([1, 1, 32, 32])
+    torch.manual_seed(0)
+    index = torch.arange(input_shapes[dim]).view([-1 if k == dim % 4 else 1 for k in range(4)])
+    magnitude = torch.tensor(POW2_MAGNITUDES)[index % len(POW2_MAGNITUDES)].expand(input_shapes)
+    sign = torch.randint(0, 2, input_shapes).float() * 2 - 1
+    in_data = (sign * magnitude).bfloat16().detach().clone().requires_grad_(True)
+    input_tensor = ttnn.Tensor(in_data.detach().bfloat16(), ttnn.bfloat16).to(ttnn.TILE_LAYOUT).to(device)
+
+    grad_shape = list(input_shapes)
+    grad_shape[dim] = 1
+    grad_data = torch.tensor(POW2_MAGNITUDES)[torch.arange(torch.tensor(grad_shape).prod()) % len(POW2_MAGNITUDES)]
+    grad_data = grad_data.reshape(grad_shape).bfloat16()
+    grad_tensor = ttnn.Tensor(grad_data, ttnn.bfloat16).to(grad_layout).to(device)
+
+    pyt_y = torch.prod(in_data, dim=dim, keepdim=True)
+    tt_output = ttnn.prod_bw(grad_tensor, input_tensor, dim=dim)
+    in_data.retain_grad()
+    pyt_y.backward(gradient=grad_data.float())
+
+    result = tt_output[0].cpu().to(ttnn.ROW_MAJOR_LAYOUT).to_torch().float()
+    torch.testing.assert_close(result, in_data.grad.float(), rtol=2e-2, atol=0.0)

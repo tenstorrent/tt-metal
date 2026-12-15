@@ -393,7 +393,13 @@ class MLP(AbstractModule):
 
     @staticmethod
     def _get_prefill_pc(
-        seq_len: int, dim: int, hidden_dim: int, num_devices: int, core_grid_size: ttnn.CoreCoord, is_w2: bool
+        seq_len: int,
+        dim: int,
+        hidden_dim: int,
+        num_devices: int,
+        core_grid_size: ttnn.CoreCoord,
+        is_w2: bool,
+        device: ttnn.MeshDevice,
     ) -> Any:
         """Get the program config for linear layers in prefill mode based on sequence length."""
         if is_w2:
@@ -408,7 +414,7 @@ class MLP(AbstractModule):
         # not to OOM on L1 for seq_len>=16k
         bf16_tile_bytes = 2 * ttnn.TILE_SIZE * ttnn.TILE_SIZE
         fp32_tile_bytes = 4 * ttnn.TILE_SIZE * ttnn.TILE_SIZE  # fp32_dest_acc_en=True
-        max_l1 = ttnn.get_max_worker_l1_unreserved_size()
+        max_l1 = ttnn.get_max_worker_l1_unreserved_size(device)
         out_cb_bytes = per_core_M_tiles * per_core_N_tiles * bf16_tile_bytes
         interm_cb_bytes = per_core_M_tiles * per_core_N_tiles * fp32_tile_bytes
         available_for_in_cbs = max_l1 - out_cb_bytes - interm_cb_bytes
@@ -553,7 +559,7 @@ class MLP(AbstractModule):
             x,
             cfg["w1"],
             cfg["w3"],
-            program_config=cls._get_prefill_pc(seq_len=seq_len, is_w2=False, **cfg["linear_pc_gen"]),
+            program_config=cls._get_prefill_pc(seq_len=seq_len, is_w2=False, device=x.device(), **cfg["linear_pc_gen"]),
         )
 
         # Apply activation and multiply
@@ -565,7 +571,9 @@ class MLP(AbstractModule):
         output = cls._fwd_ff2(
             activated,
             cfg["w2"],
-            program_config=cls._get_prefill_pc(seq_len=seq_len, is_w2=True, **cfg["linear_pc_gen"]),
+            program_config=cls._get_prefill_pc(
+                seq_len=seq_len, is_w2=True, device=activated.device(), **cfg["linear_pc_gen"]
+            ),
         )
         ttnn.deallocate(activated)
 

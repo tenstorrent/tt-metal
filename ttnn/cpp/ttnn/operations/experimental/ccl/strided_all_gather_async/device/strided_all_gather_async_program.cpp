@@ -2,14 +2,14 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 ///
-#include <tt-metalium/allocator.hpp>
+#include <tt-metalium/mesh/allocator.hpp>
 #include <algorithm>
 
-#include <tt-metalium/core_coord.hpp>
-#include <tt-metalium/buffer.hpp>
+#include <tt-metalium/vocabulary/core_coord.hpp>
+#include <tt-metalium/memory/buffer/buffer.hpp>
 #include <tt-metalium/experimental/fabric/fabric.hpp>
-#include <tt-metalium/hal.hpp>
-#include <tt-metalium/program_descriptors.hpp>
+#include <tt-metalium/discovery/hal.hpp>
+#include <tt-metalium/workload/legacy/program_descriptors.hpp>
 
 #include "ttnn/operations/experimental/ccl/strided_all_gather_async/device/strided_all_gather_async_op.hpp"
 #include "ttnn/operations/experimental/ccl/llama_common.hpp"
@@ -18,11 +18,11 @@
 #include "ttnn/operations/ccl/ccl_common.hpp"
 #include "ttnn/operations/ccl/sharding_addrgen_helper.hpp"
 #include "ttnn/operations/math.hpp"
-#include <tt-metalium/work_split.hpp>
-#include <tt-metalium/constants.hpp>
-#include <tt-metalium/host_api.hpp>
-#include <tt-metalium/tensor_accessor_args.hpp>
-#include <tt-metalium/math.hpp>
+#include <tt-metalium/utils/work_split.hpp>
+#include <tt-metalium/data_formats/tile_constants.hpp>
+#include <tt-metalium/workload/legacy/host_api.hpp>
+#include <tt-metalium/workload/legacy/tensor_accessor_args.hpp>
+#include <tt-metalium/utils/math.hpp>
 #include "ttnn/operations/ccl/common/types/ccl_types_args_emitters.hpp"
 #include "ttnn/operations/ccl/common/host/ccl_command_stream_builders.hpp"
 
@@ -359,7 +359,8 @@ void strided_all_gather_async_minimal_default_helper(
     std::optional<uint32_t> mm_block_ht,
     std::optional<uint32_t> mm_block_wt,
     const CoreCoord core_grid_offset,
-    const MMSignalAggregatorMode mm_signal_aggregator_mode) {
+    const MMSignalAggregatorMode mm_signal_aggregator_mode,
+    const bool transposed_input) {
     using namespace CMAKE_UNIQUE_NAMESPACE;
     namespace layout = strided_all_gather_async_layout;
     using tt::tt_metal::CBDescriptor;
@@ -569,8 +570,8 @@ void strided_all_gather_async_minimal_default_helper(
     TT_FATAL(!(output_tensor_shape[3] % TILE_WIDTH), "Output tensor width must be a multiple of TILE_WIDTH");
     uint32_t TILE_WIDTH = 32;
 
-    uint32_t input_tensor_Wt = input_tensor_shape[3] / TILE_WIDTH;
-    uint32_t input_tensor_Ht = input_tensor_shape[2] / TILE_WIDTH;
+    uint32_t input_tensor_Wt = input_tensor_shape[transposed_input ? 2 : 3] / TILE_WIDTH;
+    uint32_t input_tensor_Ht = input_tensor_shape[transposed_input ? 3 : 2] / TILE_WIDTH;
 
     uint32_t output_tensor_Wt = output_tensor_shape[3] / TILE_WIDTH;
     uint32_t output_tensor_Ht = output_tensor_shape[2] / TILE_WIDTH;
@@ -598,6 +599,9 @@ void strided_all_gather_async_minimal_default_helper(
 
     // The worker->fabric path goes through Mux V2 (dual-RISC forwarder+manager)
     writer_compute_defines["USE_MUX_V2"] = "1";
+    if (transposed_input) {
+        reader_compute_defines["TRANSPOSED_INPUT"] = "1";
+    }
 
     // KERNEL CREATION
     /* All gather fusion */
