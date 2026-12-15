@@ -22,6 +22,8 @@ stacked merge / shared fc2 / modality fc2 weights, summed over TP.
 
 from __future__ import annotations
 
+import os
+
 import torch
 
 import ttnn
@@ -206,6 +208,23 @@ class CoreMultiHeadMoE(Module):
         ttnn.deallocate(x_heads)
         routing_all = all_gather(ccl, ttnn.reshape(routing, [1, hl, r, routing.shape[-1]]), dim=2, mesh_axis=sa,
                                  use_hyperparams=True)  # fmt: skip
+        gate, up, down = self._experts
+        if os.environ.get("MOE_EXPERTS_AG") == "1":
+            # x[1:] gathered in the experts' program, under head 0's experts; the index alone
+            counts, offsets, x_row_index, combine_row_index = moe_ops.moe_routing_index(
+                routing_all, self._expert_table, hl * self.num_experts, ring_size=lay.sp,
+                experts_per_device=self.local_experts,
+            )  # fmt: skip
+            y, x_b_all = moe_ops.moe_experts_all_gather(
+                x_a_all, offsets, counts, self._expert_table, gate, up, down, r * lay.sp, x_row_index, x_b, 2, sa,
+                ccl.get_ag_ping_pong_semaphore(sa), hl, barrier_semaphore=ccl.get_barrier_semaphore(sa),
+                num_links=ccl.num_links, topology=ccl.topology, num_workers_per_link=2,
+                compute_kernel_config=self.expert_compute, activation=ttnn.RoutedExpertActivation.SwiGluOai,
+            )  # fmt: skip
+            ttnn.deallocate(x_b)
+            for t in (x_a_all, counts, offsets, x_row_index, x_b_all):
+                ttnn.deallocate(t)
+            return self._back(y, combine_row_index, routing_all, hl, r, d)
         counts, offsets, x_row_index, combine_row_index, x_b_all = moe_ops.moe_routing_index_all_gather(
             routing_all, self._expert_table, hl * self.num_experts, x_b, 2, sa,
             ccl.get_ag_ping_pong_semaphore(sa), barrier_semaphore=ccl.get_barrier_semaphore(sa),
@@ -213,7 +232,6 @@ class CoreMultiHeadMoE(Module):
             **ccl.get_ag_hyperparams(x_b.shape),
         )  # fmt: skip
         ttnn.deallocate(x_b)
-        gate, up, down = self._experts
         y = moe_ops.per_core_routed_expert_moe(
             x_a_all, offsets, counts, self._expert_table, gate, up, down, r * lay.sp,
             compute_kernel_config=self.expert_compute, activation=ttnn.RoutedExpertActivation.SwiGluOai,
@@ -221,6 +239,11 @@ class CoreMultiHeadMoE(Module):
         )  # fmt: skip
         for t in (x_a_all, counts, offsets, x_row_index, x_b_all):
             ttnn.deallocate(t)
+        return self._back(y, combine_row_index, routing_all, hl, r, d)
+
+    def _back(self, y, combine_row_index, routing_all, hl, r, d):
+        """The fused combine + reduce-scatter of the experts' rows -> [1, hl, r, d]."""
+        lay, ccl, sa = self.layout, self.layout.ccl_manager, self.layout.sp_axis
         # the fused combine + reduce-scatter needs semaphores no other op uses
         out = moe_ops.moe_routed_combine_reduce_scatter(
             [y], combine_row_index, routing_all, sa, *self._fused_semaphores(), num_links=ccl.num_links,
