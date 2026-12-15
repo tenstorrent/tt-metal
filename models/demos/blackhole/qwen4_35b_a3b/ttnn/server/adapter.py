@@ -1570,6 +1570,7 @@ class Qwen4MTPForCausalLM:
             "pos": np.asarray(pos, dtype=np.int64),
             "lane_of_row": list(self.lanes.lane),
             "width": width,
+            "live_lane": np.asarray(live_lane, dtype=bool),
         }
         self.stats.rounds += 1
         self._wide.width_hist[width] += 1
@@ -1583,10 +1584,15 @@ class Qwen4MTPForCausalLM:
         host = self.model.parts.ple_host if self.model.uses_ple else None
         if host is not None and p["ctx_after"] is not None:
             host.contexts[:B] = wide.select_ctx(p["ctx_after"], adv)
+        c = (p["pos"], np.asarray(adv, dtype=np.int64))
+        if (
+            self._wide.commit_live
+        ):  # the real chunked GDN round: a lane that was not live replays no pending record (its table word is 0)
+            c += (p["live_lane"],)
         if self._wide.folds:
-            self._carry = (p["pos"], np.asarray(adv, dtype=np.int64))
+            self._carry = c
         else:
-            self.model.commit_wide(p["pos"], adv)
+            self.model.commit_wide(*c)
         self._pending = None
 
     def _flush_wide(self, carry):

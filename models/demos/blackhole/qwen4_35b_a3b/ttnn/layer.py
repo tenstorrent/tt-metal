@@ -593,12 +593,14 @@ class GdnShard:
         self.ring_stack = z(CP.ring_stack_shape(vk.W), ttnn.bfloat16, ttnn.TILE_LAYOUT)
         self.rec = z(CP.rec_shape(self.rows), ttnn.float32, ttnn.ROW_MAJOR_LAYOUT)
         self.snaps = None
+        self.committer = None  # ... and the committer itself (``clear_lane``: the prefill hand-off zeroes the admitted lane's replay count)
+        self.table = None  # the commit table of ``GdnCommitWide`` (the real round's replay counts): ``MtpWideModel`` sets it right after it builds the committer
 
     def mixer_chunk(self, block, w):
-        """``w`` rows per user in ONE launch: in-projection -> the chunked ``gdn_step`` (``gs.chunk_round(w)``: R = w rows per lane at tile row ``lane w + j``, the stub's layout) -> out-projection.  The projection of the trunk's
-        carrier rows ``j B + u`` is read as that layout WITHOUT a permutation (timing path: the row map of the real kernel is ``chunk_plan.row_perm``, folded into its conv selection matrices).
+        """``w`` rows per user in ONE launch: in-projection -> the chunked ``gdn_step`` (``gs.chunk_round(w)``) -> out-projection.  ``gs.KERNEL_REAL`` (G-A1): the REAL round, the trunk's carrier rows ``j B + u`` are the
+        kernel's rows (no permutation), the conv history is the stacked ring (``ring_stack``: roles A B C read, the round's inputs W1 .. Ww written) and the previous round's pending records are replayed by the commit table.
+        False: the census stub (R = w rows per lane at tile row ``lane w + j``, the old tap path; timing only).
         """
-        a, b, c, w1 = self.ring
         proj = self.project(block)
         view = ttnn.reshape(
             proj, ttnn.Shape([1, 1, self.rows * w, proj.shape[-1]]), ttnn.Shape([1, 1, ROWS, proj.shape[-1]])
@@ -609,7 +611,20 @@ class GdnShard:
         ):  # E1 (QWEN4_GDN_TAPS_PACKED): the chunked round needs it (chunk_plan.check_build)
             kw["packed_taps"] = self.packed_taps
         with gs.chunk_round(w):
-            gs.run(view, [a, b, c], w1, self.taps, self.constants, self.norm, self.state, self.out, **kw)
+            if (
+                gs.KERNEL_REAL
+            ):  # G-A1: conv history + the round's conv inputs in the stacked ring, the replay count of every lane from the commit table
+                if self.table is None:
+                    raise RuntimeError(
+                        "the real chunked round needs the commit table of GdnCommitWide (QWEN4_GDN_COMMIT_WIDE=1)"
+                    )
+                gs.run(
+                    view, None, None, self.taps, self.constants, self.norm, self.state, self.out,
+                    ring_stack=self.ring_stack, table=self.table, **kw,
+                )  # fmt: skip
+            else:
+                a, b, c, w1 = self.ring
+                gs.run(view, [a, b, c], w1, self.taps, self.constants, self.norm, self.state, self.out, **kw)
         ttnn.deallocate(proj)
         return self.out_project()
 

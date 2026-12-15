@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 Tenstorrent AI ULC
 # SPDX-License-Identifier: Apache-2.0
 """G-A0b variant of rows_stub_mock_compile.py: ``--variants rows:R:full:replay[:chunked],...`` (rows = lanes B; R rows per lane; ``QWEN4_GDN_ROWS_FULL`` bits; replay passes; the optional
-``QWEN4_GDN_ROWS_CHUNKED_STUB`` value of G-A0c, which implies full 3 / replay 1), e.g. ``4:8:1:0,4:8:3:0,4:8:5:0,4:8:3:3,4:8:0:0:1,4:4:0:0:2``.
+``QWEN4_GDN_ROWS_CHUNKED_STUB`` value of G-A0c, which implies full 3 / replay 1; then the optional G-A1 ``real`` flag = ``QWEN4_GDN_CHUNK_REAL``, e.g. ``4:8:0:0:1:1``), e.g. ``4:8:1:0,4:8:3:0,4:8:5:0,4:8:3:3,4:8:0:0:1,4:4:0:0:2``.
 ``gdn_step`` with ``QWEN4_GDN_ROWS_STUB`` on the MOCK device: JIT-compiles the three kernels of every (rows, R) variant (no hardware, no /dev/tenstorrent open).
 
 ``python rows_stub_mock_compile.py [--rows 4,8] [--reps 1,2,4,8] [--cache DIR]``: the mock cluster descriptor is put in the environment BEFORE ``import ttnn`` and ``TT_VISIBLE_DEVICES`` is
@@ -82,7 +82,13 @@ def main():
     cache = Path(os.environ["TT_METAL_CACHE"])
     seen, report = set(), {}
     for variant in args.variants.split(","):
-        rows, R, full, replay, chunked = (int(x) for x in (variant.split(":") + ["0"])[:5])
+        rows, R, full, replay, chunked, real = (int(x) for x in (variant.split(":") + ["0", "0"])[:6])
+        if real:  # G-A1: the real chunked round (needs the chunk variant with the writer-built inputs)
+            os.environ["QWEN4_GDN_CHUNK_REAL"] = "1"
+            os.environ.setdefault("QWEN4_GDN_CHUNK_OPT", "127")
+            os.environ.setdefault("QWEN4_GDN_OUTLINE", "1")
+        else:
+            os.environ.pop("QWEN4_GDN_CHUNK_REAL", None)
         if chunked:
             full, replay = 3, 1
             os.environ["QWEN4_GDN_ROWS_CHUNKED_STUB"] = str(chunked)
@@ -110,6 +116,19 @@ def main():
         else:
             os.environ["QWEN4_GDN_DEPTH_OUT"] = "1"
             gs.DEPTH_OUT = 1
+        extra = {}
+        if real:
+            extra = dict(
+                ring_stack=ttnn.from_torch(
+                    torch.zeros(1, 1, 32 * (R + 3), D.QKV_WIDTH), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT,
+                    device=mesh, memory_config=DRAM, mesh_mapper=rep,
+                ),
+                table=ttnn.from_torch(
+                    torch.zeros(1, 1, 1, 152, dtype=torch.int32), dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT,
+                    device=mesh, memory_config=DRAM, mesh_mapper=rep,
+                ),
+            )  # fmt: skip
+            ring = newest = None
         gs.run(
             proj,
             ring,
@@ -121,8 +140,9 @@ def main():
             out,
             rec=rec if (full & 2 or replay) else None,
             snaps=snaps,
+            **extra,
         )
-        print(f"COMPILED rows={rows} R={R} full={full} replay={replay} chunked={chunked}", flush=True)
+        print(f"COMPILED rows={rows} R={R} full={full} replay={replay} chunked={chunked} real={real}", flush=True)
         if args.elfs:
             now = elf_hashes(cache)
             report[f"rows{rows}_R{R}_f{full}_p{replay}_c{chunked}"] = {k: v for k, v in now.items() if k not in seen}

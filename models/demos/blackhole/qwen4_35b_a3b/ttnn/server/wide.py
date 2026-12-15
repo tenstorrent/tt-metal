@@ -135,6 +135,8 @@ class WideState:
             bool(getattr(model, n, False)) for n in ("commit_folds", "split_round", "takes_feed")
         )
         self.prefetch = self.feeds and callable(getattr(model, "prefetch_candidates", None))
+        # ``commit_live`` (K-A G-A1, the real chunked round): the commit carries the round's live-lane mask, ``commit_wide(pos, adv, live)`` / ``commit=(pos, adv, live)``: an idle / padding lane replays no record
+        self.commit_live = bool(getattr(model, "commit_live", False))
         if self.split and not all(callable(getattr(model, n, None)) for n in ("launch_wide", "read_wide")):
             raise ValueError(f"{ENV}={K}: model.split_round without launch_wide / read_wide")
         self.timer = None  # ``RoundTimer`` under QWEN4_STEP_TIMING=1 (the adapter sets it)

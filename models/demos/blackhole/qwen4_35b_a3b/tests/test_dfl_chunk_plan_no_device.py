@@ -171,8 +171,11 @@ def production_env(monkeypatch):
 
 def test_static_cb_bytes_fit_only_with_the_packed_taps(monkeypatch):
     production_env(monkeypatch)
-    plain, packed = gs.chunk_l1_bytes(1, False), gs.chunk_l1_bytes(1, True)
+    plain, packed = gs.chunk_l1_bytes(1, False, real=False), gs.chunk_l1_bytes(1, True, real=False)
     assert plain == 786432 and packed == 693312  # KA_DESIGN.md section 5: the stub as built / with the E1 taps
+    assert (
+        gs.chunk_l1_bytes(1, False, real=True) == 795648 > CP.L1_BUDGET
+    )  # the real round needs the packed taps as well
     assert plain > CP.L1_BUDGET > packed and CP.L1_BUDGET - packed == 76800
     assert gs.CB_REGION_START + packed == 805888  # the CB region ends below the model's 882,688 B limit
 
@@ -204,7 +207,7 @@ def test_check_build_on_the_real_module(monkeypatch):
     monkeypatch.setenv("QWEN4_GDN_TAPS_PACKED", "1")
     monkeypatch.setenv("QWEN4_GDN_TAPS_ROW", "1")
     monkeypatch.setenv("QWEN4_GDN_CONV_AHEAD", "3")
-    assert CP.check_build(gs, 4, 8)["cb_bytes"] == 693312
+    assert CP.check_build(gs, 4, 8)["cb_bytes"] == (702528 if gs.KERNEL_REAL else 693312)
 
 
 # ---- gdn_step: chunk_round / the record stride -----------------------------------------------------------------------------------------------------------------
@@ -276,5 +279,152 @@ def test_host_passes_the_stride_define_only_with_records():
     assert 'head_defines.append(("GDN_REC_STRIDE", str(rec_stride())))' in host[i : i + 200]
 
 
-def test_the_kernel_real_flag_is_false_until_g_a1():
-    assert gs.KERNEL_REAL is False  # flip together with the gaps of KA_DESIGN.md section 13
+def test_the_kernel_is_real_unless_the_stub_is_asked_for():
+    assert gs.KERNEL_REAL is (
+        os.environ.get("QWEN4_GDN_CHUNK_STUB", "0") != "1"
+    )  # G-A1: the real round is the chunk round; the census stub is an env away (timing comparisons)
+    assert gs.CHUNK_STUB_ENV == "QWEN4_GDN_CHUNK_STUB"
+
+
+# ---- G-A1: the REAL kernel's index arithmetic (kernels/reader.cpp read_conv_history + ring writes, kernels/writer.cpp replay prep) -------------------------------------------------
+def apply_runs(runs, x, hist, B, k):
+    """Build the conv-input tile X(-k) with the reader's row copies: ``x`` the projection page [32, c], ``hist`` the history roles A, B, C ([32, c] each, users in rows 0 .. B - 1)."""
+    tile, covered = np.full_like(x, np.nan), np.zeros(32, int)
+    for src, d, s, n in runs:
+        assert d % 16 + n <= 16 and s % 16 + n <= 16  # one face row at both ends: one NoC read per half row
+        if src == "x":
+            tile[d : d + n] = x[s : s + n]
+        else:
+            j = d // B
+            tile[d : d + n] = hist[CP.conv_history_role(k, j)][s : s + n]
+        covered[d : d + n] += 1
+    return tile, covered
+
+
+@pytest.mark.parametrize("B", [1, 2, 4, 8, 16])
+@pytest.mark.parametrize("k", [1, 2, 3])
+def test_conv_gather_runs_build_the_carrier_shift(B, k):
+    rng = np.random.default_rng(B * 10 + k)
+    x = rng.standard_normal((32, 6)).astype(np.float32)
+    hist = [np.zeros((32, 6), np.float32) for _ in range(3)]
+    for h in hist:
+        h[:B] = rng.standard_normal((B, 6))
+    tile, covered = apply_runs(CP.conv_gather_runs(B, k), x, hist, B, k)
+    assert (covered[:32] == 1).all()  # every row of the tile once: no zero fill, no ordering between the reads
+    for j in range(32 // B):  # round row j of user u at carrier row j B + u: x(j - k), history below k
+        for u in range(B):
+            want = x[(j - k) * B + u] if j >= k else hist[3 - k + j][u]
+            assert np.array_equal(tile[j * B + u], want), (B, k, j, u)
+
+
+def test_conv_gather_runs_refuse_other_shapes(expect_error):
+    for B, k in ((3, 1), (32, 1), (4, 0), (4, 4)):
+        with expect_error(ValueError, match="conv_gather_runs"):
+            CP.conv_gather_runs(B, k)
+    assert (
+        len(CP.conv_gather_runs(4, 1)) == 3 + 1 and len(CP.conv_gather_runs(4, 3)) == 3 + 3
+    )  # B = 4: 3 shifted runs + k history runs, 2 halves each (reads)
+
+
+@pytest.mark.parametrize("n", range(0, 9))
+def test_replay_scales_are_the_state_recursion(n):
+    rng = np.random.default_rng(n)
+    g = (0.6 + 0.4 * rng.random(8)).astype(np.float32)
+    k, u = rng.standard_normal((8, 5)), rng.standard_normal((8, 3))
+    S0 = rng.standard_normal((5, 3))
+    S = S0.copy()
+    for j in range(n):  # S_j = g_j S_(j-1) + k_j u_j^T
+        S = float(g[j]) * S + np.outer(k[j], u[j])
+    G, gamma = CP.replay_scales(g, n)
+    got = float(G) * S0 + sum(float(gamma[j]) * np.outer(k[j], u[j]) for j in range(n))
+    assert np.allclose(got, S, rtol=1e-6, atol=1e-6)
+    assert len(gamma) == n and (n == 0 or gamma[n - 1] == 1.0) and (n > 0 or G == 1.0)
+    assert isinstance(G, np.float32)
+
+
+@pytest.mark.parametrize("W", range(2, 9))
+@pytest.mark.parametrize("cores", range(1, 9))
+def test_ring_write_roles_cover_every_round_row_once(W, cores):
+    masks = [CP.ring_write_roles(cores, r, W) for r in range(cores)]
+    assert sum(masks) == (1 << W) - 1 and all(a & b == 0 for i, a in enumerate(masks) for b in masks[i + 1 :])
+    assert (
+        max(masks) < 1 << 8
+    )  # the flags keep the tile kinds in bits 0 / 1 and the roles in bits 8 ..: W <= 8 fits one byte
+
+
+def test_chunk_round_real_flag_and_the_real_cb_budget(monkeypatch, expect_error):
+    monkeypatch.delenv("QWEN4_GDN_CHUNK_REAL", raising=False)
+    assert gs.chunk_real() is False
+    for flag in (False, True):  # default: the module's KERNEL_REAL
+        monkeypatch.setattr(gs, "KERNEL_REAL", flag)
+        with gs.chunk_round(8):
+            assert os.environ["QWEN4_GDN_CHUNK_REAL"] == ("1" if flag else "0") and gs.chunk_real() is flag
+    with gs.chunk_round(8, real=True):
+        assert os.environ["QWEN4_GDN_CHUNK_REAL"] == "1" and gs.chunk_real() is True
+    assert "QWEN4_GDN_CHUNK_REAL" not in os.environ
+    production_env(monkeypatch)
+    # the real round drops the 3 conv-shift tiles, adds the decay tile + 4 scaled u tiles + the 1 KiB table scratch: 693,312 - 12,288 + 20,480 + 1,024
+    assert gs.chunk_l1_bytes(1, True, real=True) == 693312 + 21504 - 12288 == 702528 < CP.L1_BUDGET
+    assert gs.chunk_l1_bytes(1, True, real=False) == 693312
+    monkeypatch.setattr(gs, "KERNEL_REAL", True)
+    assert gs.chunk_l1_bytes(1, True) == 702528
+    monkeypatch.setattr(gs, "KERNEL_REAL", False)
+    assert gs.chunk_l1_bytes(1, True) == 693312
+    assert "QWEN4_GDN_CHUNK_REAL" in CP.OWNED
+    with expect_error(ValueError, match="process-wide|set per launch"):
+        CP.check_flags({**GOOD, "QWEN4_GDN_CHUNK_REAL": "1"}, kernel_real=True)
+
+
+def fake_tensor(shape, dtype, layout):
+    return SimpleNamespace(shape=shape, dtype=dtype, layout=layout)
+
+
+def test_check_chunk_real_refusals(monkeypatch, expect_error):
+    import ttnn
+
+    monkeypatch.setenv("QWEN4_GDN_ROWS_CHUNKED_STUB", "1")
+    monkeypatch.setenv("QWEN4_GDN_CHUNK_OPT", "127")
+    ring = fake_tensor((1, 1, 32 * 11, 2048), ttnn.bfloat16, ttnn.TILE_LAYOUT)
+    table = fake_tensor((1, 1, 1, 152), ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT)
+    rec = object()
+    gs.check_chunk_real(8, 4, ring, table, rec)  # accepted
+    gs.check_chunk_real(4, 8, fake_tensor((1, 1, 32 * 7, 2048), ttnn.bfloat16, ttnn.TILE_LAYOUT), table, rec)
+    gs.check_chunk_real(
+        4, 8, ring, table, rec
+    )  # a narrower round on the stack of the widest (W_max = 8): K-F's adaptive widths
+    with expect_error(ValueError, match="bf16 tile .1, 1, 32 .W_max . 3., 2048. with 8 <= W_max"):
+        gs.check_chunk_real(8, 4, fake_tensor((1, 1, 32 * 10, 2048), ttnn.bfloat16, ttnn.TILE_LAYOUT), table, rec)
+    with expect_error(ValueError, match="needs ring_stack, table and rec"):
+        gs.check_chunk_real(8, 4, ring, None, rec)
+    with expect_error(ValueError, match="uint32 row-major commit table"):
+        gs.check_chunk_real(8, 4, ring, fake_tensor((1, 1, 1, 152), ttnn.int32, ttnn.ROW_MAJOR_LAYOUT), rec)
+    for lanes, width in ((3, 4), (4, 9), (8, 5), (4, 1)):
+        with expect_error(ValueError, match="must fit one tile"):
+            gs.check_chunk_real(width, lanes, ring, table, rec)
+    monkeypatch.setenv("QWEN4_GDN_CHUNK_OPT", "125")
+    with expect_error(ValueError, match="CHUNK_OPT & 3 == 3"):
+        gs.check_chunk_real(8, 4, ring, table, rec)
+    monkeypatch.delenv("QWEN4_GDN_ROWS_CHUNKED_STUB")
+    with expect_error(ValueError, match="needs QWEN4_GDN_ROWS_CHUNKED_STUB"):
+        gs.check_chunk_real(8, 4, ring, table, rec)
+
+
+@pytest.mark.parametrize("name", ["reader", "writer", "compute"])
+def test_the_real_round_is_compiled_out_by_default_in_the_kernels(name):
+    src = " ".join((KDIR / f"{name}.cpp").read_text().split())
+    assert "#ifndef GDN_CHUNK_REAL #define GDN_CHUNK_REAL 0 #endif" in src
+    host = (KDIR.parent / "__init__.py").read_text()
+    assert 'head_defines.append(("GDN_CHUNK_REAL", "1"))' in host
+
+
+@pytest.mark.parametrize(
+    "opt,ok", [("127", True), ("3", True), ("1", False), ("2", False), ("0", False), ("124", False)]
+)
+def test_check_flags_real_round_needs_the_writer_built_chunk_inputs(expect_error, opt, ok):
+    env = {k: v for k, v in GOOD.items() if k != "QWEN4_WIDE_TIMING_ONLY"} | {"QWEN4_GDN_CHUNK_OPT": opt}
+    if ok:
+        CP.check_flags(env, kernel_real=True)
+    else:
+        with expect_error(ValueError, match="needs QWEN4_GDN_CHUNK_OPT & 3 == 3"):
+            CP.check_flags(env, kernel_real=True)
+        CP.check_flags({**env, "QWEN4_WIDE_TIMING_ONLY": "1"})  # the stub does not care

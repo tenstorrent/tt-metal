@@ -92,7 +92,10 @@ def test_kernels_off_path_is_the_old_code():
     )  # Blackhole-only header: only the SFPU variant
     # the G-A0b helpers keep their old behaviour by default arguments
     assert "record_pack(uint32_t cb_ksrc = cb_krow, uint32_t cb_usrc = cb_deltab, uint32_t cb_gsrc = cb_decay)" in c
-    assert "ALWI void replay_pass(bool keep = false)" in c and "if (!keep) { snew_wait(); snew_drop(); }" in c
+    assert (
+        "ALWI void replay_pass(bool keep = false, uint32_t cb_uu = cb_ru)" in c
+        and "if (!keep) { snew_wait(); snew_drop(); }" in c
+    )
     assert SRC["reader"].count("#if GDN_ROWS_CHUNKED") == 1 and SRC["reader"].count("#else // the item's R rows") == 1
     assert "constexpr bool chunked = GDN_ROWS_CHUNKED != 0;" in SRC["writer"]
     # the writer waits for / pops the o and record sets once per item, not once per row, only when chunked
@@ -217,7 +220,10 @@ def test_ablation_and_opt_switches_are_compiled_out_by_default():
     assert host.count("QWEN4_GDN_CHUNK_ABL") == 1 and host.count("QWEN4_GDN_CHUNK_OPT") == 1
 
 
-@pytest.mark.parametrize("name", ["rows_full_ga0c_abl_window.sh", "rows_full_ga0bc_window_v2.sh"])
+@pytest.mark.parametrize(
+    "name",
+    ["rows_full_ga0c_abl_window.sh", "rows_full_ga0bc_window_v2.sh", "real_chunk_window.sh", "real_chunk_sim.sh"],
+)
 def test_window_scripts_parse(name):
     import subprocess
 

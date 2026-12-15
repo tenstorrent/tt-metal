@@ -137,6 +137,13 @@ constexpr uint32_t cb_rk = 35, cb_ru = 36, cb_rec = 37,
 #ifndef GDN_CHUNK_OPT
 #define GDN_CHUNK_OPT 0
 #endif
+// G-A1 (QWEN4_GDN_CHUNK_REAL=1, see reader.cpp): the chunked round is REAL.  No conv shift matmuls (the reader gathers
+// the shifted conv inputs, history included) and the replay of n records: the u rows scaled by the suffix decays
+// gamma_j (cb_gam, writer-built) on the SFPU before the one matmul pass.  (ln g stays log(g + 1e-30) of the gate
+// chain's decay: abs error ~1e-7 in the cumulative gates, a g < 1e-20 saturates at -69.)
+#ifndef GDN_CHUNK_REAL
+#define GDN_CHUNK_REAL 0
+#endif
 #ifndef GDN_OUTLINE
 #define GDN_OUTLINE 0
 #endif
@@ -661,9 +668,9 @@ ALWI void record_pack(uint32_t cb_ksrc = cb_krow, uint32_t cb_usrc = cb_deltab, 
 // G-A0b V2 read side: one pending record (k row tiles cb_rk and u row tiles cb_ru, row 0 only, built by the reader; g
 // as a full tile in cb_decay) replayed onto the L1-resident state: k^T, then the state update pass of the recurrence
 // (copy S, S * g, += k^T u on the matmul unit, pack), the result dropped (timing: every pass reads S_0).
-ALWI void replay_pass(bool keep = false) {
+ALWI void replay_pass(bool keep = false, uint32_t cb_uu = cb_ru) {
     cb_wait(cb_rk, head_tiles);
-    cb_wait(cb_ru, head_tiles);
+    cb_wait(cb_uu, head_tiles);
     cb_wait(cb_decay, 1);
     reconfig_data_format_srca(cb_rk);
     transpose_init(cb_rk);
@@ -698,9 +705,9 @@ ALWI void replay_pass(bool keep = false) {
         for (uint32_t s = 0; s < n; ++s) {
             mulb(s, 3, s);
         }
-        cfg_mm(cb_kcol, cb_ru);
+        cfg_mm(cb_kcol, cb_uu);
         for (uint32_t s = 0; s < n; ++s) {
-            matmul_tiles(cb_kcol, cb_ru, (t0 + s) / head_tiles, (t0 + s) % head_tiles, s);
+            matmul_tiles(cb_kcol, cb_uu, (t0 + s) / head_tiles, (t0 + s) % head_tiles, s);
         }
         tile_regs_commit();
         tile_regs_wait();
@@ -711,13 +718,46 @@ ALWI void replay_pass(bool keep = false) {
     }
     snew_push();
     cb_pop(cb_kcol, head_tiles);
-    cb_pop(cb_ru, head_tiles);
+    cb_pop(cb_uu, head_tiles);
     cb_pop(cb_decay, 1);
     if (!keep) {
         snew_wait();
         snew_drop();
     }
 }
+
+#if GDN_CHUNK_REAL
+constexpr uint32_t cb_gam = 60, cb_ru2 = 62;
+// G-A1 replay of the n pending records of the previous round (n from the commit table, 0 = none: the writer left k, u
+// rows and gamma zero and the decay tile 1): S_n = G S_stored + K^T (gamma u), G = g_0 .. g_(n-1), gamma_j = g_(j+1) ..
+// g_(n-1).  The gamma scaling of the u rows is exact (SFPU, cb_ru / cb_gam are copy-only), the rest is replay_pass.
+ALWI void replay_real() {
+    cb_wait(cb_ru, head_tiles);
+    cb_wait(cb_gam, 1);
+    cb_reserve(cb_ru2, head_tiles);
+    for (uint32_t t0 = 0; t0 < head_tiles; t0 += 2) {
+        tile_regs_acquire();
+        cfg_copy(cb_ru);
+        copy_tile(cb_ru, t0, 0);
+        copy_tile(cb_ru, t0 + 1, 1);
+        cfg_copy(cb_gam);
+        copy_tile(cb_gam, 0, 2);
+        mulb_init();
+        mulb(0, 2, 0);
+        mulb(1, 2, 1);
+        tile_regs_commit();
+        tile_regs_wait();
+        pk_cfg(cb_ru2);
+        pack_tile(0, cb_ru2);
+        pack_tile(1, cb_ru2);
+        tile_regs_release();
+    }
+    cb_push(cb_ru2, head_tiles);
+    cb_pop(cb_ru, head_tiles);
+    cb_pop(cb_gam, 1);
+    replay_pass(true, cb_ru2);
+}
+#endif
 
 #if GDN_ROWS_CHUNKED
 // G-A0c CENSUS of the chunked / WY form (KA_DESIGN.md sections 2 and 3): the R rows of a lane (tile rows lane * R + j,
@@ -781,10 +821,11 @@ ALWI void chunked_round(bool last) {
     cb_wait(cb_qrow, head_tiles);
     cb_wait(cb_qkv, head_tiles);  // v
     if constexpr (GDN_CHUNK_OPT & 8) {
-        pack_reconfig_data_format(cb_sh);  // fp32 from here to the o stage, see pk_cfg
+        pack_reconfig_data_format(cb_snew);  // fp32 from here to the o stage, see pk_cfg (any fp32 tile CB)
     }
-    // conv: the 36 selection matmuls (dummy operands, results dropped)
-    if constexpr (!(GDN_CHUNK_ABL & 1)) {
+    // conv: the 36 selection matmuls (dummy operands, results dropped); G-A1: none, the reader gathers the shifted
+    // inputs
+    if constexpr (!(GDN_CHUNK_ABL & 1) && !GDN_CHUNK_REAL) {
         if constexpr (GDN_CHUNK_OPT & 8) {
             cfg_mm(cb_cm, cb_cm);  // one init for the 12 stages
         }
@@ -812,7 +853,11 @@ ALWI void chunked_round(bool last) {
         outs_reserve();
         snew_push();
     } else {
+#if GDN_CHUNK_REAL
+        replay_real();
+#else
         replay_pass(true);
+#endif
     }
     state_pop();
     // K S_0 and Q S_0 straight from snew, which then goes out (the one state write of the round)
