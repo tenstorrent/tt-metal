@@ -158,8 +158,7 @@ jobs:
         if: ${{ !cancelled() }}
         with:
           prefix: "test_reports_"
-      # Fabric BW / latency summary CSVs (golden format). Uploaded on every
-      # ref so branch runs can be used to (re)generate goldens.
+      # Summary CSVs on every ref, for regenerating goldens.
       - name: Upload fabric perf summary csvs
         uses: tenstorrent/tt-metal/.github/actions/upload-artifact-with-job-uuid@main
         timeout-minutes: 10

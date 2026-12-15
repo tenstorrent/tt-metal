@@ -272,11 +272,7 @@
 # ============================================================================
 # SC1 (single BH Galaxy) fabric perf
 # ============================================================================
-# Same ubench as the LB / QB2 entries in fabric_perf_tests.yaml. Gates on
-# golden_*_summary_blackhole_blackhole_galaxy.csv (<arch>_<cluster type>). The
-# summary CSVs are copied into $PIPELINE_DIR so the "Upload logs" artifact
-# carries them for (re)generating goldens. No TT_METAL_DEVICE_PROFILER: the
-# exabox build is not Tracy-enabled and any value of it is fatal there.
+# No TT_METAL_DEVICE_PROFILER: the exabox build is not Tracy-enabled.
 - name: "Fabric ubench BW && Latency (SC1)"
   cmd: |
     mpirun --bind-to none --pernode --tag-output bash -lc '
@@ -290,7 +286,7 @@
     '
   skus:
     bh_sc1:
-      timeout: 10  # floor 10; test step ~4m45s on 4 runs (setup is outside this step)
+      timeout: 10
   owner_id: U08FXFFH7L0 # Abhishek Agarwal
   team: scaleout
   budget_type: e2e
