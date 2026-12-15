@@ -67,7 +67,7 @@ in bf8, default on), `PI07_FUSED_SPDOWN` (sequence-parallel prefix: down matmul 
 `tt/fused_sp_down.py`, default on), `PI07_FUSED_NORM_IN` (expert: a stage's sharded copy of its input + first pre norm
 in one kernel, default on). The SigLIP tower's knobs (`PI0_SIGLIP_*`) are set by the model.
 
-## Results (traced, BH Galaxy, 2026-12-11; 1 chip / 1×8 columns from 2026-12-09)
+## Results (traced, BH Galaxy, 2026-12-13; 1 chip / 1×8 columns from 2026-12-09)
 
 4 cameras at 448 px + 63 text tokens + state = 1,088 prefix tokens; 50×32 actions, 5 denoise steps.
 PCC is against `reference/torch_pi07.py` with the same weights (real Gemma3-4B, seeded random expert and heads).
@@ -91,7 +91,7 @@ Full variant on 16 chips (`test_pcc_pi07_pipeline16.py`, traced):
 | + 6 history state tokens + RTC (d = 5) | `full_variant/test_pcc_pi07_full16.py`, `PI07_CFG=0` | 1,856 | 101.9 ms | 82.0 | 19.9 | 83.9 | 0.99956 (0.99961) |
 | **+ CFG on the metadata (β = 1.7): the paper's full policy** | `full_variant/test_pcc_pi07_full16.py` | 1,856 | **61.2 ms** | 37.7 | 23.5 | 42.2 | **0.99931 (0.99933)** |
 
-The first and last rows are from 2026-12-11 (after the row-0 work in post_mortem.md: 256-row MLP kernels, batched
+The first and last rows are from 2026-12-13 (after the row-0 work in post_mortem.md: 256-row MLP kernels, batched
 socket reads, SDPA chunks, ring CCLs, sigmoid-form fused GELU, then the MEM frames over 4 chips per camera; the full
 policy was 106.2 ms before that work, 88.0 ms / 65.5 ms throughput before the 4-chip MEM split; post_mortem.md has the steps since); the middle rows are
 from 2026-12-10, before both (the history rows now also use the 4-chip MEM split). The last two rows compare against `full_variant/torch_pi07_full.py` (`sample_actions_full`: per-token RTC time, CFG
