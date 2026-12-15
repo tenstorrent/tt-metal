@@ -10,16 +10,22 @@ Alternatively, run the `clangd` CMake workflow to configure, generate build-time
 cmake --workflow --preset clangd
 ```
 
+To verify that `compile_commands.json` covers all target families, has valid include paths, and parses representative host/kernel/`tt-llk`/`hw/ckernels` files with Clang:
+
+```bash
+cmake --build .build/clangd --target clangd_verify
+```
+
 Kernels are compiled and linked in runtime with `riscv-tt-elf-g++` (SFPI), and they naturally aren't part of the CMake host build, so code indexing doesn't work there without one of the approaches below.
 
 > For **static analysis (clang-tidy)** on kernel code rather than IDE indexing, see [kernel-clang-tidy.md](./kernel-clang-tidy.md). It captures compiles much as approach 2 below does, but keeps the real wrapper TUs so TRISC roles stay distinct, and translates the flags so clang can parse the code.
 
-## 1. Create fake CMake index targets for kernels and `tt-llk`
-Add `--enable-fake-kernels-target` to `build_metal.sh` (or use `cmake --preset clangd`).
+## 1. Unified clangd database for kernels, `hw/ckernels`, and `tt-llk`
+Run `cmake --workflow --preset clangd` (or build `--target clangd_setup` in any CMake build directory configured with `-DCMAKE_EXPORT_COMPILE_COMMANDS=ON`).
 
-- This exports clang-compatible `riscv32-unknown-elf` compile commands (using the active SFPI sysroot and headers) for compute kernels, dataflow kernels, and all three `tt-llk` architectures (`tt_llk_wormhole_b0`, `tt_llk_blackhole`, `tt_llk_quasar`).
-- Device-kernel classification is a path heuristic for IDE indexing, not the processor role used at JIT time:
-  - A source is dataflow when its path contains `dataflow/`, `dm/`, `dispatch/kernels/`, or `fabric/impl/kernels/`, or when it sits outside `compute/` and its filename contains `reader`, `writer`, or `datamovement`. Anything else (for example a dataflow kernel named `copy_tiles.cpp`) is indexed as compute.
+- `clangd_setup` invokes `scripts/generate_clangd_compile_commands.py` to merge CMake's host `compile_commands.json` with clean clang-compatible `riscv32-unknown-elf` entries (using the validated SFPI toolchain from `tt_metal/hw` and the shared flag mapping in `tt_metal/jit_build/sfpi_clang_config.json`) for compute kernels, dataflow kernels, `hw/ckernels`, and all three `tt-llk` architectures (`tt_llk_wormhole_b0`, `tt_llk_blackhole`, `tt_llk_quasar`), without leaking host flags or creating fake Ninja targets.
+- Device-kernel classification is for IDE indexing, not the processor role used at JIT time:
+  - Sources are classified first by their `#include` directives (`dataflow_api.h` -> dataflow; `api/compute/` or `compute_kernel_api` -> compute), falling back to path conventions (`dataflow/`, `dm/`, `dispatch/kernels/`, `fabric/impl/kernels/`, or `reader`/`writer`/`datamovement` filenames outside `compute/`) only when neither is included directly.
   - Dataflow kernels are indexed as `COMPILE_FOR_BRISC`, so NCRISC-only paths stay inactive.
   - Compute kernels are indexed as `TRISC_MATH`, so unpack and pack paths stay inactive. JIT builds split one kernel into unpacker, math, and packer roles; only the math view is indexed.
   - Many kernels depend on per-op runtime defines and compile-time arguments, and JIT builds generate per-kernel descriptor headers at runtime. Those are absent from this database.
