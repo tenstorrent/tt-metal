@@ -43,7 +43,8 @@ struct XGatherWatcherArgs {
     volatile tt_l1_ptr uint32_t* counters;      // in place: num_counters x (counter address, its count a call)
     volatile tt_l1_ptr uint32_t* row_y;         // engine_rows NoC y coordinates
     // in place, per peer group: its streams n, then n x (the stream's counter address, its count's index in a
-    // chunk, its counts a chunk), the number of relays and their (x, y) pairs, then the first owner column's NoC x
+    // chunk, its counts a chunk), the number of relays and their (x, y) pairs, then the owner NoC x (both owners for a
+    // paired release)
     volatile tt_l1_ptr uint32_t* rank_streams;
     // (skip_padding_chunks only; common args: ChipProgram::live_args) padded_rows.hpp's LiveChunkArgs; [10] rounded up
     // to 64 B: the metadata is read into it
