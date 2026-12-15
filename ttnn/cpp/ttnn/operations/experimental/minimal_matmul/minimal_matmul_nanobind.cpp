@@ -20,7 +20,7 @@
 namespace ttnn::operations::experimental::minimal_matmul::detail {
 
 void bind_minimal_matmul(nb::module_& mod) {
-    // Registered before the function bindings, which use it as a default kwarg value.
+    // before the bindings that use it as a default
     nb::enum_<SwigluMode>(mod, "SwigluMode")
         .value("Off", SwigluMode::Off)
         .value("Silu", SwigluMode::Silu)

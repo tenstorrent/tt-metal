@@ -3541,7 +3541,6 @@ SPECIAL_RUNNERS = {"ttnn.dram_prefetcher": _run_dram_prefetcher}
 # Destination kwargs: when the record's spec equals argument 0 the model passed the same tensor (in place).
 _DESTINATION_KWARGS = {"output_tensor"}
 
-# Ops whose fused SwiGLU is selected by swiglu_mode (ttnn.experimental.SwigluMode), not a fuse_swiglu bool.
 _SWIGLU_MODE_OPS = {"ttnn.experimental.minimal_matmul", "ttnn.experimental.minimal_matmul_split"}
 
 
@@ -3571,7 +3570,7 @@ def _build_call(op_name, case, ctx, routed):
         if value is not _DROP:
             kwargs[name] = value
     if op_name in _SWIGLU_MODE_OPS and "fuse_swiglu" in kwargs:
-        # Records from before minimal_matmul's swiglu_mode option carry the old fuse_swiglu bool.
+        # older records carry fuse_swiglu
         mode = ttnn.experimental.SwigluMode
         kwargs["swiglu_mode"] = mode.Silu if kwargs.pop("fuse_swiglu") else mode.Off
     _inject_required(op_name, ctx.args, kwargs, ctx)

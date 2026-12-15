@@ -22,9 +22,7 @@ struct MinimalMatmulConfig {
     tt::tt_metal::CoreCoord compute_with_storage_grid_size = {0, 0};
 };
 
-// Fused SwiGLU: the weight is a tile-pair-interleaved [gate|up] matrix of width 2N and the op emits
-// width N. Silu: silu(gate) * up. Oai (gpt-oss clamped SwiGLU): g = min(gate, 7), u = clamp(up, -7, 7),
-// out = g * sigmoid(1.702 * g) * (u + 1).
+// Fused SwiGLU on a tile-pair-interleaved [gate|up] weight of width 2N; the output has width N.
 enum class SwigluMode { Off, Silu, Oai };
 
 struct MinimalMatmulParams {
