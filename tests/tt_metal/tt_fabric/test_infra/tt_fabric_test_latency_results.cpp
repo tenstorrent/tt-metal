@@ -651,13 +651,29 @@ void LatencyResultsManager::load_golden_csv() {
         }
     }
     const std::vector<std::string> required_columns = {
-        "test_name", "ftype", "ntype", "topology", "num_devices", "num_links", "num_samples", "payload_size",
-        "net_min_ns", "net_max_ns", "net_avg_ns", "net_p99_ns", "responder_min_ns", "responder_max_ns",
-        "responder_avg_ns", "responder_p99_ns", "raw_min_ns", "raw_max_ns", "raw_avg_ns", "raw_p99_ns"};
+        "test_name",
+        "ftype",
+        "ntype",
+        "topology",
+        "num_devices",
+        "num_links",
+        "num_samples",
+        "payload_size",
+        "net_min_ns",
+        "net_max_ns",
+        "net_avg_ns",
+        "net_p99_ns",
+        "responder_min_ns",
+        "responder_max_ns",
+        "responder_avg_ns",
+        "responder_p99_ns",
+        "raw_min_ns",
+        "raw_max_ns",
+        "raw_avg_ns",
+        "raw_p99_ns"};
     for (const auto& column : required_columns) {
         if (!column_index.contains(column)) {
-            log_error(
-                tt::LogTest, "Golden latency CSV {} is missing column '{}'", golden_path.string(), column);
+            log_error(tt::LogTest, "Golden latency CSV {} is missing column '{}'", golden_path.string(), column);
             return;
         }
     }
