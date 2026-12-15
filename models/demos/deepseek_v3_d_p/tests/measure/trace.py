@@ -78,9 +78,14 @@ class TracedStep:
 def time_traced(traced):
     """Host ms of one replay through a sync (no warm-up replay), as a one-sample list."""
     ttnn.synchronize_device(traced.mesh_device)
+    from models.demos.deepseek_v3_d_p.tests.moe_block.clock_probe import read_clocks, save
+    before = read_clocks()
     t0 = time.perf_counter()
     traced.replay()
-    return [(time.perf_counter() - t0) * 1e3]
+    ms = (time.perf_counter() - t0) * 1e3
+    after = read_clocks()
+    save("host", host_us=ms * 1000, before=before, after=after)
+    return [ms]
 
 
 def measure_host(mesh_device, step, *, attach=None, detach=None):
