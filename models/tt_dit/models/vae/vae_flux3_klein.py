@@ -20,7 +20,7 @@ from ...layers.conv2d import configure_conv2d
 from ...parallel.config import Flux2VaeParallelConfig
 from ...parallel.manager import CCLManager
 from ...utils import cache, tensor
-from .vae import ImagePadding, _norm_forward, flat_to_row_major, warm_zero_padding, zero_padding
+from .vae import ImagePadding, flat_to_row_major, warm_zero_padding
 from .vae_flux2 import Flux2VaeDecoder, Flux2VaeEncoder
 
 SUBFOLDER = "vae"
@@ -123,24 +123,6 @@ class Flux3KleinVaeEncoder(Flux2VaeEncoder):
         """(`height`, `width`) rounded up to whole latent rows and columns on every device."""
         h, w = SCALE * self._ctx.h_factor, SCALE * self._ctx.w_factor
         return -(-height // h) * h, -(-width // w) * w
-
-    def forward_padded(self, x: ttnn.Tensor, padding: list[ImagePadding] | None) -> ttnn.Tensor:
-        """Flux2VaeEncoder.forward with `padding` per level, from the image's resolution to the latent's, on `x`, whose
-        padding is zero."""
-        _, h, w, _ = x.shape
-        hw = (h, w)
-        x = self.conv_in.forward(x, hw)
-        for level, block in enumerate(self.down_blocks):
-            pad = padding[level] if padding is not None else None
-            for resnet in block.resnets:
-                x = resnet.forward(x, hw, pad)
-            if block.downsampler is not None:
-                x = block.downsampler.forward(zero_padding(x, pad), hw)
-            hw = block.output_hw(hw)
-        pad = padding[-1] if padding is not None else None
-        x = self.mid_block.forward(x, hw, pad)
-        x = _norm_forward(self.conv_norm_out, zero_padding(x, pad), pad)
-        return self.conv_out.forward(zero_padding(x, pad), hw)
 
 
 class Flux3KleinVae:
@@ -288,7 +270,7 @@ class Flux3KleinVae:
         masks = self._decoder.padding_masks(height=height // SCALE, width=width // SCALE)
         ratio = self._decoder.padded_to_real_ratio(height=height // SCALE, width=width // SCALE)
         padding = None if masks is None else [ImagePadding(mask, ratio) for mask in reversed(masks)]
-        out = encoder.forward_padded(x, padding)
+        out = encoder.forward(x, padding)
         local_hw = encoder.output_hw((x.shape[1], x.shape[2]))
         ttnn.deallocate(x)
         for level in padding or ():

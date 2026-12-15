@@ -981,13 +981,15 @@ class VaeDownBlock(Module):
         size `hw`."""
         return self.downsampler.conv.output_hw(hw) if self.downsampler is not None else hw
 
-    def forward(self, x: ttnn.Tensor, hw: tuple[int, int] | None = None) -> ttnn.Tensor:
-        """`hw` is as in VaeResnetBlock.forward."""
+    def forward(
+        self, x: ttnn.Tensor, hw: tuple[int, int] | None = None, padding: ImagePadding | None = None
+    ) -> ttnn.Tensor:
+        """`hw` and `padding` are as in VaeResnetBlock.forward."""
         for block in self.resnets:
-            x = block.forward(x, hw)
+            x = block.forward(x, hw, padding)
 
         if self.downsampler is not None:
-            x = self.downsampler.forward(x, hw)
+            x = self.downsampler.forward(zero_padding(x, padding), hw)
 
         return x
 

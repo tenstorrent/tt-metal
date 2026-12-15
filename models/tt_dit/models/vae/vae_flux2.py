@@ -468,12 +468,15 @@ class Flux2VaeEncoder(Module):
             state, conv_out_prefix="conv_out.", quant_conv_prefix="quant_conv.", latent_channels=self._z_channels
         )
 
-    def forward(self, x: ttnn.Tensor) -> ttnn.Tensor:
+    def forward(self, x: ttnn.Tensor, padding: list[ImagePadding] | None = None) -> ttnn.Tensor:
         """Encode an image into the mean of its latent distribution.
 
         Args:
             x: Image of shape (B, H, W, C) with values in [-1, 1], spatially sharded, in row-major
                 layout.
+            padding: None (default): `x` is the whole image. Else one `ImagePadding` per level, from
+                the image's resolution to the latent's, for an `x` extended with zeros to split
+                evenly: the convs and group norms leave the extension out (as Flux2VaeDecoder does).
 
         Returns:
             The latent mean, flat and tiled as (B, 1, H / 8 * W / 8, z_channels),
@@ -485,13 +488,14 @@ class Flux2VaeEncoder(Module):
         hw = (h, w)
         x = self.conv_in.forward(x, hw)
 
-        for block in self.down_blocks:
-            x = block.forward(x, hw)
+        for level, block in enumerate(self.down_blocks):
+            x = block.forward(x, hw, None if padding is None else padding[level])
             hw = block.output_hw(hw)
 
-        x = self.mid_block.forward(x, hw)
+        last = None if padding is None else padding[-1]
+        x = self.mid_block.forward(x, hw, last)
 
-        x = self.conv_norm_out.forward(x)
+        x = _norm_forward(self.conv_norm_out, zero_padding(x, last), last)
 
         if self._ctx.ccl_manager is not None and self._ctx.tp_axis is not None:
             x = self._ctx.ccl_manager.all_gather(x, dim=-1, mesh_axis=self._ctx.tp_axis, use_hyperparams=True)
@@ -499,7 +503,7 @@ class Flux2VaeEncoder(Module):
         # The latents stay split over the H and W axes for the host to assemble
         # (see output_concat_dims), which on a single host saves gathering them
         # on the device, at a program per image size.
-        return self.conv_out.forward(x, hw)
+        return self.conv_out.forward(zero_padding(x, last), hw)
 
     @property
     def runtime_shapes(self) -> bool:
