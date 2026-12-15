@@ -4142,6 +4142,39 @@
    "WD.5#test_determinism": "PASS"
   }
  },
+ "WD.6": {
+  "attempts": 0,
+  "duration_s": 181.1,
+  "history": [
+   {
+    "reused": [
+     "WD.6#test_determinism"
+    ],
+    "s": 181.1,
+    "status": "PASS",
+    "t": "2026-12-15T20:38:58"
+   }
+  ],
+  "last_run": "2026-12-15T20:38:56",
+  "log": "/scratch/dnijemcevic/bringup/deepseek_v41_flash_d_p/runs/galaxy_8x4-full/run1/logs/WD.6.log",
+  "rc": 0,
+  "reason": [],
+  "stamp": {
+   "reused": [
+    "WD.6#test_determinism"
+   ],
+   "units": {
+    "WD.6": "f026c07dc1176130",
+    "WD.6#test_determinism": "64d468a5e14d22ed"
+   }
+  },
+  "started": "2026-12-15T20:35:55",
+  "status": "PASS",
+  "units": {
+   "WD.6": "PASS",
+   "WD.6#test_determinism": "PASS"
+  }
+ },
  "WR.1": {
   "ab_pending": null,
   "agent": {

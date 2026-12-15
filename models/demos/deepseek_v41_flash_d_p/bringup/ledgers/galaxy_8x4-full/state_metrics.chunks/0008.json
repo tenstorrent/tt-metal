@@ -4449,5 +4449,8 @@
  },
  "WD.5": {
   "determinism_max_abs_diff": 0.0
+ },
+ "WD.6": {
+  "determinism_max_abs_diff": 0.0
  }
 }
