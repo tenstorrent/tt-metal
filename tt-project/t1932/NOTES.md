@@ -26,6 +26,19 @@ Measure task, `no_push`. Rows are due in chat about 06:15 PST, latest 07:30 PST 
 - Noise of task 1808 a2 seed 42 (sha20): video 86f4a49fd5b0211e64e8, audio 0373310fab9b8f55dd36, sheet
   38047242dbec3c7ca41e, cond_anchor d53b5df415da332cd106, cond_rows 1008.
 
-## State (04:56 PST 12-15)
-- Read phase done; nothing sent yet. Next: check the paths on the box, write drive1932.py / job1932.sh / job.env,
-  ledger entry, stage, device-lint, send.
+## State (05:02 PST 12-15)
+- Written: drive1932.py (wraps drive1808.py of task 1808; per seed checks the start noise against task 1808's a2
+  record and saves the final audio rows to dump/s<seed>/final-audio.npy + meta.json), job1932.sh (the job on the
+  box), job.env. stage/ is the copy sent to the box (bin/{drive1932.py,drive1808.py,job1932.sh,SHA256}, job.env).
+- Noise record of task 1808 a2 for seeds 42-44 is in drive1932.py (T1808_NOISE).
+- Box: yyz2-d30u08, folder /mnt/raid/smarton/fasth3-d30u08/t1932 (ledger entry 10789, ends 2026-12-22), staged and
+  sha256 checked at 05:01 PST. Broker: job 508 of another project running (25 min, 21 min in), nothing queued.
+- Job command (tag a2, budget 570):
+  bash /mnt/raid/smarton/fasth3-d30u08/t1932/bin/job1932.sh /mnt/raid/smarton/fasth3-d30u08/t1925/tree-c43101b15110
+  c43101b15110 /mnt/raid/smarton/fasth3-d30u08/build-91b739f8f40b /mnt/raid/smarton/fasth3-d30u08/build-a29b7b89691c
+- Outputs on the box: t1932/out/a2/a2/s<seed>/{frames.yuv,audio.npy,audio.wav,done}, t1932/out/a2/a2/results.jsonl,
+  t1932/out/a2/dump/s<seed>/{final-audio.npy,meta.json}, t1932/out/a2/job.log, t1932/rc/a2.
+- Next: device-lint, send with the kit (ttp detach + send.sh run yyz2-d30u08 1932 a2 570 ...), then decode without a
+  codec (copy of t1841/early1841.py, on the box's CPUs at nice 19) and measure on yyz2-c21u08 (measure1735.py clips
+  + span1841.py), tip tracks and task 1808's pre-repair tracks of seeds 42-44. Code 7 from the kit: send again with
+  the same tag (kept seeds are skipped).
