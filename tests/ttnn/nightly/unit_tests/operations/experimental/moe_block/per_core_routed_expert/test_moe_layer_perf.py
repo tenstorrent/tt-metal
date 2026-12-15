@@ -44,6 +44,70 @@ def with_env(env, fn):
 FUSED_TOPK = {"MOE_ROUTER_FUSED_TOPK": "1"}
 
 
+class Telemetry:
+    """Study only: with MOE_TELEMETRY_DIR set, moe_telemetry.py samples every chip's firmware telemetry (read-only)
+    into <dir>/telemetry_<tag>.csv from start() to stop(); window(name) logs "MOE TELEM <name> <t0> <t1>" (unix time)
+    for matching samples to a measurement."""
+
+    def __init__(self, tag):
+        import subprocess
+        import sys
+
+        self.proc = None
+        d = os.environ.get("MOE_TELEMETRY_DIR") or (
+            os.environ.get("MOE_LAYER_DUMP_DIR") if os.environ.get("MOE_TELEMETRY") == "1" else None
+        )
+        if not d:
+            return
+        script = os.path.join(os.path.dirname(os.path.abspath(__file__)), "moe_telemetry.py")
+        cands = [os.environ.get("MOE_TELEMETRY_PY"), sys.executable, "/usr/bin/python3"]
+        try:
+            import shutil
+
+            smi = shutil.which("tt-smi")
+            if smi:
+                first = open(os.path.realpath(smi), "rb").readline().decode(errors="ignore")
+                if first.startswith("#!"):
+                    cands.insert(1, first[2:].strip().split()[0])
+        except OSError:
+            pass
+        py = None
+        for c in [c for c in cands if c]:
+            r = subprocess.run(
+                [c, "-c", "import importlib.util as u; import sys; "
+                 "sys.exit(0 if any(u.find_spec(m) for m in ('tt_umd', 'pyluwen', 'ttexalens')) else 1)"],
+                capture_output=True,
+            )
+            if r.returncode == 0:
+                py = c
+                break
+        logger.info(f"MOE TELEM python {py} (candidates {cands})")
+        if py is None:
+            return
+        self.log = open(os.path.join(d, f"telemetry_{tag}.log"), "w")
+        self.proc = subprocess.Popen(
+            [py, script, os.path.join(d, f"telemetry_{tag}.csv"), os.environ.get("MOE_TELEMETRY_PERIOD", "0.05")],
+            stdout=self.log,
+            stderr=subprocess.STDOUT,
+            env={k: v for k, v in os.environ.items() if k not in ("PYTHONPATH",)} if py != sys.executable else None,
+        )
+        time.sleep(float(os.environ.get("MOE_TELEMETRY_WARMUP", "5")))  # backend init before the measurements
+
+    def window(self, name, t0, t1):
+        if self.proc is not None:
+            logger.info(f"MOE TELEM {name} {t0:.3f} {t1:.3f}")
+
+    def stop(self):
+        if self.proc is not None:
+            self.proc.terminate()
+            try:
+                self.proc.wait(timeout=30)
+            except Exception:  # noqa: BLE001
+                self.proc.kill()
+            self.log.close()
+            self.proc = None
+
+
 def traced_ms(mesh_device, fn, reps=3, runs=5):
     """Mean time of fn per call: reps calls captured in a trace, replayed runs times."""
     fn()
@@ -577,6 +641,7 @@ def test_moe_layer_perf(mesh_device, device_params, rows, variants):
     names = variants.split(",")
     ref = None
     outs = {}
+    tel = None
     for name in names:
         fn = VARIANTS[name]
         try:
@@ -596,7 +661,11 @@ def test_moe_layer_perf(mesh_device, device_params, rows, variants):
             if name == "fuse_back" and "all" in outs:  # same stages, the back two fused: must be lossless
                 msg += f"; vs all: bit-identical {torch.equal(out, outs['all'])}"
         outs[name] = out
-        ms = traced_ms(mesh_device, lambda: fn(layer, layer.x))
+        if tel is None:
+            tel = Telemetry(f"layer_{rows}_{os.environ.get('MOE_LAYER_LP', '0')}")
+        t0 = time.time()
+        ms = traced_ms(mesh_device, lambda: fn(layer, layer.x), runs=int(os.environ.get("MOE_LAYER_RUNS", "5")))
+        tel.window(f"layer {name}", t0, time.time())
         logger.info(f"MOE LAYER {name}: {ms:.3f} ms per layer ({msg})")
     if variants == "base":
         stages = layer.stage_times()
@@ -612,6 +681,8 @@ def test_moe_layer_perf(mesh_device, device_params, rows, variants):
     if stages:
         for k, v in stages.items():
             logger.info(f"MOE STAGE {k}: {v if isinstance(v, str) else f'{v:.3f} ms'}")
+    if tel is not None:
+        tel.stop()
 
 
 def set_expert_opts(value):
@@ -673,6 +744,7 @@ def test_moe_experts_opts(mesh_device, device_params, rows, precision):
         if os.environ.get("MOE_EXPERTS_SUSTAIN"):
             # sustained load: 20 calls per trace, the trace replayed back to back for ~MOE_EXPERTS_SUSTAIN seconds;
             # per-replay times show whether the chip slows down (AICLK / throttling) over a sustained run
+            tel = Telemetry(f"sustain_{precision}")
             for v in values:
                 set_expert_opts(v)
                 run()
@@ -682,11 +754,13 @@ def test_moe_experts_opts(mesh_device, device_params, rows, precision):
                 ttnn.end_trace_capture(mesh_device, tid, cq_id=0)
                 ttnn.execute_trace(mesh_device, tid, cq_id=0, blocking=True)
                 per = []
-                t_end = time.time() + float(os.environ["MOE_EXPERTS_SUSTAIN"])
+                t_start = time.time()
+                t_end = t_start + float(os.environ["MOE_EXPERTS_SUSTAIN"])
                 while time.time() < t_end:
                     t0 = time.time()
                     ttnn.execute_trace(mesh_device, tid, cq_id=0, blocking=True)
                     per.append((time.time() - t0) * 1000 / 20)
+                tel.window(f"sustain {precision} opts {v}", t_start, time.time())
                 ttnn.release_trace(mesh_device, tid)
                 del outs
                 n = len(per)
@@ -696,6 +770,7 @@ def test_moe_experts_opts(mesh_device, device_params, rows, precision):
                     f"first {per[0]:.3f}, first 10 % {sum(per[:q]) / q:.3f}, last 10 % {sum(per[-q:]) / q:.3f}, "
                     f"min {min(per):.3f}, max {max(per):.3f}"
                 )
+            tel.stop()
             return
         ref = None
         for v in values:

@@ -45,6 +45,10 @@ constexpr bool SWIGLU_OAI = get_named_compile_time_arg_val("swiglu_oai") != 0;
 constexpr bool PROF = get_named_compile_time_arg_val("prof") != 0;
 constexpr bool FINE = PROF && get_named_compile_time_arg_val("prof_fine") != 0;
 constexpr bool GLU_PAIRS = get_named_compile_time_arg_val("glu_pairs") != 0;  // routed_expert_glu_pairs
+// Timing study only (wrong output): NO_ACT packs the gate tiles without the activation; NO_MATH keeps only the circular
+// buffer protocol (no tilize, matmul, activation, pack or untilize), i.e. the op's data-movement time.
+constexpr bool NO_ACT = get_named_compile_time_arg_val("study_no_act") != 0;
+constexpr bool NO_MATH = get_named_compile_time_arg_val("study_no_math") != 0;
 
 constexpr uint32_t NUM_BLOCKS = get_named_compile_time_arg_val("num_blocks");
 constexpr uint32_t GU_WIDTH = 2 * NB;
@@ -149,16 +153,22 @@ void kernel_main() {
         reconfig_data_format_srca(cb_x_rm);
         pack_reconfig_data_format(cb_x);
         PACK((llk_pack_reconfig_l1_acc(0)));
-        tilize_init(cb_x_rm, DT, cb_x);
+        if constexpr (!NO_MATH) {
+            tilize_init(cb_x_rm, DT, cb_x);
+        }
         cbx.reserve_back(X_MAX);
         for (uint32_t m = 0; m < mt; ++m) {
             pc.mark();
             cbxrm.wait_front(DT);
             pc.add(4);
-            tilize_block(cb_x_rm, DT, cb_x, 0, m * DT);
+            if constexpr (!NO_MATH) {
+                tilize_block(cb_x_rm, DT, cb_x, 0, m * DT);
+            }
             cbxrm.pop_front(DT);
         }
-        tilize_uninit(cb_x_rm, cb_x);
+        if constexpr (!NO_MATH) {
+            tilize_uninit(cb_x_rm, cb_x);
+        }
         cbx.push_back(X_MAX);
         cbx.wait_front(X_MAX);
         sync_for_prof();
@@ -183,22 +193,29 @@ void kernel_main() {
                     tile_regs_acquire();
                     fine_mark();
                     MATH(count_throttled());
-                    matmul_block_k(cb_x, cb_gate_up, m * DT, 4 * s, 0, 0, 4, 1, DT, DT, GU_WIDTH);
+                    if constexpr (!NO_MATH) {
+                        matmul_block_k(cb_x, cb_gate_up, m * DT, 4 * s, 0, 0, 4, 1, DT, DT, GU_WIDTH);
+                    }
                     MATH(fine_add(9));
                     tile_regs_commit();
                     tile_regs_wait();
                     fine_mark();
-                    PACK(TT_SETC16(DEST_TARGET_REG_CFG_MATH_Offset_ADDR32, ckernel::packer::get_packer_dest_offset()));
-                    if constexpr (GLU_PAIRS && SWIGLU_OAI) {
-                        PACK((ckernel::routed_expert_glu_pairs(2)));
-                    } else {
-                        PACK((glu(0, 1, 0)));
-                        PACK((glu(2, 3, 2)));
+                    if constexpr (!NO_MATH && !NO_ACT) {
+                        PACK(TT_SETC16(
+                            DEST_TARGET_REG_CFG_MATH_Offset_ADDR32, ckernel::packer::get_packer_dest_offset()));
+                        if constexpr (GLU_PAIRS && SWIGLU_OAI) {
+                            PACK((ckernel::routed_expert_glu_pairs(2)));
+                        } else {
+                            PACK((glu(0, 1, 0)));
+                            PACK((glu(2, 3, 2)));
+                        }
                     }
                     PACK(fine_add(9));
                     PACK(TTI_STALLWAIT(p_stall::STALL_PACK, p_stall::WAIT_SFPU));
-                    pack_tile<true>(0, cb_hidden, m * NB + 2 * s);
-                    pack_tile<true>(2, cb_hidden, m * NB + 2 * s + 1);
+                    if constexpr (!NO_MATH) {
+                        pack_tile<true>(0, cb_hidden, m * NB + 2 * s);
+                        pack_tile<true>(2, cb_hidden, m * NB + 2 * s + 1);
+                    }
                     PACK(fine_add(11));
                     tile_regs_release();
                 }
@@ -222,13 +239,17 @@ void kernel_main() {
                     tile_regs_acquire();
                     fine_mark();
                     MATH(count_throttled());
-                    matmul_block_k(cb_hidden, cb_down, m * NB, c, 0, 0, DN_CT, 1, NB, NB, DT);
+                    if constexpr (!NO_MATH) {
+                        matmul_block_k(cb_hidden, cb_down, m * NB, c, 0, 0, DN_CT, 1, NB, NB, DT);
+                    }
                     MATH(fine_add(10));
                     tile_regs_commit();
                     tile_regs_wait();
                     fine_mark();
-                    for (uint32_t i = 0; i < DN_CT; ++i) {
-                        pack_tile<true>(i, cb_partial, m * DT + c + i);
+                    if constexpr (!NO_MATH) {
+                        for (uint32_t i = 0; i < DN_CT; ++i) {
+                            pack_tile<true>(i, cb_partial, m * DT + c + i);
+                        }
                     }
                     PACK(fine_add(10));
                     tile_regs_release();
@@ -258,12 +279,16 @@ void kernel_main() {
             pc.add(15);
             for (uint32_t c = 0; c < DT; c += DN_CT) {
                 tile_regs_acquire();
-                for (uint32_t i = 0; i < DN_CT; ++i) {
-                    copy_tile(cb_partial, m * DT + c + i, i);
+                if constexpr (!NO_MATH) {
+                    for (uint32_t i = 0; i < DN_CT; ++i) {
+                        copy_tile(cb_partial, m * DT + c + i, i);
+                    }
                 }
                 tile_regs_commit();
                 tile_regs_wait();
-                pack_untilize_dest<DN_CT, DT>(cb_out, 1, c / DN_CT);
+                if constexpr (!NO_MATH) {
+                    pack_untilize_dest<DN_CT, DT>(cb_out, 1, c / DN_CT);
+                }
                 tile_regs_release();
             }
             cbout.push_back(DT);

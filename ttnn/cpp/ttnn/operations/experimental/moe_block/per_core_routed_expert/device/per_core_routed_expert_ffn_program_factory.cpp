@@ -70,6 +70,9 @@ constexpr uint32_t OPT_PROF_FINE = 4;  // with OPT_PROF: per dest acquire matmul
 constexpr uint32_t OPT_GLU_PAIRS = 8;  // SwiGLU constants loaded and slice recorded once per dest acquire
 constexpr uint32_t OPT_UNIT_CAP_SHIFT = 8;  // bits 8-15: row tiles per unit at most (0: as many as L1 holds)
 constexpr uint32_t OPT_RESERVE_ROWS_SHIFT = 16;  // bits 16-19: grid rows left out (from the last), for other work
+// bits 20-21, timing study only (wrong output): 20 no activation, 21 no math at all (data movement only)
+constexpr uint32_t OPT_STUDY_NO_ACT = 1u << 20;
+constexpr uint32_t OPT_STUDY_NO_MATH = 1u << 21;
 constexpr uint32_t OPT_BATCHES_SHIFT = 24;  // bits 24-27: units dealt in batches of global experts (work_queue.hpp)
 constexpr uint32_t OPT_GROUP_RING_SHIFT = 28;  // bits 28-31: with batches, group order for this ring size (no consumers)
 
@@ -262,6 +265,8 @@ tt::tt_metal::ProgramDescriptor PerCoreRoutedExpertFfnProgramFactory::create_des
         {"prefetch", (options & OPT_NO_PREFETCH) == 0 ? 1u : 0u},
         {"prof_fine", (options & OPT_PROF_FINE) != 0 ? 1u : 0u},
         {"glu_pairs", (options & OPT_GLU_PAIRS) != 0 ? 1u : 0u},
+        {"study_no_act", (options & OPT_STUDY_NO_ACT) != 0 ? 1u : 0u},
+        {"study_no_math", (options & OPT_STUDY_NO_MATH) != 0 ? 1u : 0u},
         {"batches", batches},
         {"group_ring", group_ring},
         {"ring_index", ring_index},
