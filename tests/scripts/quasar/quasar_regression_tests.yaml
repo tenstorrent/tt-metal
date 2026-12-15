@@ -979,7 +979,7 @@ unit_tests_dispatch:
 unit_tests_llk:
   # LLKQuasarMeshDeviceSingleCardFixture:
   # mailboxes, BFD datacopy, MX fp4/fp6/fp8/int typecast, DFB broadcast,
-  # transpose-dest, pack/unpack tilize, reconfig, matmul no-MOP and MxFp4x2,
+  # transpose-dest, pack/unpack tilize, reconfig, matmul MxFp4x2,
   # column reduce MxFp4x2, SFPU reduce, Quasar SFPU relu / unpack-to-dest.
   - filter: "LLKQuasarMeshDeviceSingleCardFixture*:-*ReconfigSrcA"
     config: 1x3
@@ -1065,10 +1065,10 @@ unit_tests_llk:
     env:
       TT_METAL_SLOW_DISPATCH_MODE: 1
 
-  # Matmul cases on LLKMeshDeviceFixture that do not skip on Quasar, plus the Quasar int8 matmul suite.
-  # No-MOP and MxFp4x2 are on LLKQuasarMeshDeviceSingleCardFixture. Single-tile and single-block
-  # single-tile matmul skip on Quasar.
-  - filter: "LLKMeshDeviceFixture.TensixTestSingleCoreMultiBlockSpillReloadComputeMatmul:LLKMeshDeviceFixture.TensixTestSingleCoreMultiBlockL1AccComputeMatmul:QuasarMatmulInt8/LLKQuasarMatmulInt8Fixture.*"
+  # Matmul cases on LLKMeshDeviceFixture that do not skip on Quasar, plus the Quasar int8 matmul suite
+  # and the tiny-tile matmul suite (every shape through the MOP and no-MOP kernels). MxFp4x2 is on
+  # LLKQuasarMeshDeviceSingleCardFixture. Single-tile and single-block single-tile matmul skip on Quasar.
+  - filter: "LLKMeshDeviceFixture.TensixTestSingleCoreMultiBlockSpillReloadComputeMatmul:LLKMeshDeviceFixture.TensixTestSingleCoreMultiBlockL1AccComputeMatmul:QuasarMatmulInt8/LLKQuasarMatmulInt8Fixture.*:Quasar/MatmulTinyTilesFixture.*"
     config: 1x3
     back2back: true
     env:
