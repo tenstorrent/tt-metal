@@ -123,18 +123,28 @@ def _harness(mesh_device, tmp_path, max_chunks=4):
         )
         return hashes
 
-    def run(ids, check):
+    def run(ids, check, coalesced=False):
+        """``coalesced`` (DNIJ_ACK_COALESCE): a held chunk has no acks and no sync yet, so it gets no digest (None); the
+        acks of the whole turn are checked at its end, in push order."""
         out = []
+        acks.clear()
+        n = 0
         for rid, (word, start, end) in enumerate(burst(len(ids), CHUNK)):
+            n += 1
             inp = rt.make_chunk_input(ids[start:end], start)
-            acks.clear()
-            was = rt.chunks["restored"]
+            if not coalesced:
+                acks.clear()
+            was = rt.chunks["restored"] + len(getattr(rt, "_owed", ()))
             try:
                 rt.prefill_chunk(inp, kv, slot_id=word, actual_start=start, actual_end=end, request_id=rid)
             finally:
                 ttnn.deallocate(inp)
-            assert acks == [(i, rid) for i in range(40)]
-            restored = rt.chunks["restored"] != was
+            if not coalesced:
+                assert acks == [(i, rid) for i in range(40)]
+            elif getattr(rt, "_owed", None):
+                out.append(None)  # (held: nothing synced or acked yet)
+                continue
+            restored = rt.chunks["restored"] + len(getattr(rt, "_owed", ())) != was
             if check:
                 state = rt.inner.state(kv.their, 0)
                 if state.engram_where == "device":
@@ -146,6 +156,8 @@ def _harness(mesh_device, tmp_path, max_chunks=4):
                         assert tail.tolist() == engram.hasher.token_map[history[end - tail.numel() : end]].tolist()
                 assert history[:end].tolist() == ids[:end]
                 out.append((digest(end, by_chip_all), digest(end, by_chip_nowin), restored))
+        if coalesced:
+            assert acks == [(i, rid) for rid in range(n) for i in range(40)], "acks not in push order"
         assert rt.cone_checks[-1][-1]
         return out
 
@@ -286,3 +298,56 @@ def test_cone_chunk_capture(mesh_device, tmp_path):
     assert [n for _, n in reports][:3] == [CHUNK, 2 * CHUNK, 3 * CHUNK], reports
     assert [r for _, _, r in warm] == [True, True, True, False, False]
     _same(cold, warm, os.environ.get("DNIJ_RESTORE_DEFER", "1") == "1", "cone")
+
+
+@mesh_parametrize
+def test_cold_vs_restored_ackco(mesh_device, tmp_path, monkeypatch):
+    """DS41F-0178 (12-15) DNIJ_RING_IDS + DNIJ_ACK_COALESCE: the warm turn's chunks take their ids from a host-ids ring
+    (written as tt-d-gen writes it: the H2D payload in server order, before each push; DNIJ_RING_IDS_CHECK=1 compares every
+    chunk with the device read) and its two restored chunks hold their sync + acks until the computed chunk settles them.
+    Every exported byte at each settled boundary, every slot page after the turn, and the push-ordered acks equal the
+    cold prefill's / test_cold_vs_restored's."""
+    import torch
+
+    from models.demos.common.prefill.runners.host_ids import HostIdsReader, HostIdsWriter
+    from models.demos.deepseek_v41_flash_d_p.tt.runners.adapter import PAD_ID
+
+    monkeypatch.setenv("DNIJ_RING_IDS_CHECK", "1")
+    rt, kv, run, reports = _harness(mesh_device, tmp_path)
+    a, b = two_turn()
+    cache, rt.host_prefix = rt.host_prefix, None
+    cold = run(b, True)
+    rt.host_prefix = cache
+    pages = os.environ.get("DNIJ_RESTORE_PAGES") == "1"
+    cold_pages = _slot_pages(rt, kv, len(b)) if pages else None
+    run(a, False)
+    run([v ^ 1 for v in a], False)
+    path = str(tmp_path / "tt_prefill_ids_ackco")
+    writer = HostIdsWriter(path, CHUNK, n_entries=16)
+    g = rt.inner.geo
+    for word, start, end in burst(len(b), CHUNK):  # (the engine has pushed the whole turn: every next chunk is visible)
+        nat = torch.full((CHUNK,), PAD_ID, dtype=torch.int64)
+        nat[: end - start] = torch.as_tensor(b[start:end], dtype=torch.int64)
+        writer.write(word, start, end, nat[g.server_rows(start).reshape(-1)].numpy().astype("<u4"))
+    rt._ring, rt._coalesce = HostIdsReader(path), 6
+    reports.clear()
+    before = rt.chunks.copy()
+    warm = run(b, True, coalesced=True)
+    assert rt.ackco["ring_hit"] == len(warm) and rt.ackco["ring_miss"] == 0, rt.ackco
+    assert rt.ackco["held"] == 2 and rt.ackco["max_owed"] == 2 and not rt._owed, rt.ackco
+    assert [w is None for w in warm] == [True, True, False, False]
+    assert rt.chunks["restored"] - before["restored"] == 2 and rt.chunks["computed"] - before["computed"] == 2
+    assert reports[-1] == (0, 2 * CHUNK)
+    for boundary, (want, got) in enumerate(zip(cold, warm), 1):
+        if got is None:
+            continue
+        want_all, got_all = want[0], got[0]  # (settled boundaries: computed chunks, every window row compared)
+        assert got_all.keys() == want_all.keys()
+        for key in want_all:
+            assert got_all[key] == want_all[key], ("ackco", boundary, key)
+    if pages:
+        hp = rt.host_prefix
+        assert hp.pages["fallback"] == 0, hp.pages
+        _same_pages(cold_pages, _slot_pages(rt, kv, len(b)), "ackco")
+    print(f"ackco: {rt.ackco}; settled boundaries identical to cold; acks in push order", flush=True)
+    writer.close()

@@ -77,6 +77,30 @@ from . import ack_bridge
 from .host_prefix import HostPrefix
 from .rm_writer import RmWriter
 
+# ---- DS41F-0178 (12-15) "ackco": fewer per-chunk host round trips on runs of restored chunks ------------------------------
+# A restored chunk is host-bound (~5.0 ms from one to the next for ~1-1.7 ms of device page copies; MEASURED 12-15 on the
+# serving runner). Two opt-in parts:
+#   DNIJ_RING_IDS=1: the chunk's ids from tt-d-gen's host-ids ring (/dev/shm/tt_prefill_ids_<PREFILL_H2D_SERVICE_ID>, written
+#     by the engine just before each H2D push under TT_DGEN_PREFILL_HOST_IDS=1; layout: common/prefill/runners/host_ids.py)
+#     instead of a device read + mesh sync (adapter._host_ids). The ring holds the payload exactly as pushed, i.e. the
+#     server-order rows the device read returns; a chunk not found in the ring (no file, overwritten, a foreign session)
+#     falls back to the device read. DNIJ_RING_IDS_CHECK=1 (tests) also reads the device every chunk and raises on any
+#     difference.
+#   DNIJ_ACK_COALESCE=N (N >= 2, needs DNIJ_RING_IDS=1): a restored chunk's sync, reuse publish and 40 layer acks are held
+#     while the ring already shows the NEXT pushed chunk (the engine pushes without waiting for acks, so the runner's next
+#     read cannot depend on the held acks), for at most N chunks in a row. Then ONE mesh sync and every owed chunk's acks
+#     in arrival order (the ack counter carries no identity: the n-th ack is the n-th (chunk, layer) pushed). Any computed
+#     or empty chunk settles what is owed BEFORE its own work, so restored KV never waits behind a compute. An ack still
+#     goes out only after a mesh sync that covers its chunk's device work (tt-d-gen ships that layer's KV on it).
+ENV_RING_IDS = "DNIJ_RING_IDS"
+ENV_RING_IDS_CHECK = "DNIJ_RING_IDS_CHECK"
+ENV_ACK_COALESCE = "DNIJ_ACK_COALESCE"
+
+
+def _env_on(name: str) -> bool:
+    return os.environ.get(name, "0") == "1"
+
+
 SNAP = 128  # their snapshot rows a layer (tt/attention.SNAP = the window) == the export's carry block
 ALIGN = 128  # a hand-over chunk boundary (kv_export._carry_ring_block)
 SKIP_MODES = ("exact", "off", "decode")
@@ -293,6 +317,21 @@ class DnijPortRuntime:
         self.host_prefix = HostPrefix.configured(self)
         if self.host_prefix is not None:
             self.chunks["restored"] = 0
+        self._owed: list = []  # chunks done but not yet synced / acked (DNIJ_ACK_COALESCE), in arrival order
+        self._coalesce = int(os.environ.get(ENV_ACK_COALESCE, "0") or 0)
+        self._ring = None
+        if _env_on(ENV_RING_IDS):
+            from models.demos.common.prefill.runners.host_ids import HostIdsReader, host_ids_path
+
+            self._ring = HostIdsReader(host_ids_path(os.environ.get("PREFILL_H2D_SERVICE_ID", "ds_prefill")))
+        elif self._coalesce >= 2:
+            raise ValueError(f"{ENV_ACK_COALESCE}={self._coalesce} needs {ENV_RING_IDS}=1 (it holds acks only while the ring shows the next chunk)")
+        self.ackco = {"ring_hit": 0, "ring_miss": 0, "held": 0, "settles": 0, "max_owed": 0}
+        if self._ring is not None or self._coalesce:
+            logger.info(
+                f"[dnij port] ackco: ring ids {'on' if self._ring is not None else 'off'} "
+                f"(check {'on' if _env_on(ENV_RING_IDS_CHECK) else 'off'}), ack coalesce {self._coalesce}"
+            )
         if self.export == "off":
             logger.warning(
                 "[dnij port] DNIJ_EXPORT=off: OUR V41KvExport is NOT written (benchmark baseline; never serve)"
@@ -364,7 +403,81 @@ class DnijPortRuntime:
             self._reuse_table.set(int(slot), self.host_prefix.reused.get(slot, 0) if self.host_prefix else 0)
 
     def flush_acks(self) -> None:
-        return None
+        self._settle()
+
+    def _ring_ids(self, input_tensor, slot_word, start: int, end: int):
+        """DNIJ_RING_IDS: this chunk's number in the engine's push order, with the adapter's ids memo set from the ring
+        (adapter._host_ids then reads no device); None (memo untouched: the device read) if the ring lacks it."""
+        if self._ring is None:
+            return None
+        n = self._ring.match(int(slot_word), int(start), int(end))
+        e = None if n is None else self._ring.entry(n)
+        g = getattr(self.inner, "geo", None)
+        if e is None or (g is not None and int(e[3].size) != int(g.sp) * int(g.w)):
+            self.ackco["ring_miss"] += 1
+            return None
+        self.ackco["ring_hit"] += 1
+        if g is None:  # (CPU stubs: no geometry, no memo; the ring still paces the acks)
+            return n
+        import torch
+
+        srv = torch.from_numpy(e[3].astype("int64")).reshape(int(g.sp), int(g.w))
+        if _env_on(ENV_RING_IDS_CHECK):
+            self.inner._ids_memo = None
+            dev = self.inner._host_ids(input_tensor, start, end)  # the device read
+            self.inner._ids_memo = (input_tensor, start, srv)
+            got = self.inner._host_ids(input_tensor, start, end)
+            if not torch.equal(dev, got):
+                bad = int((dev != got).sum())
+                raise RuntimeError(f"{ENV_RING_IDS_CHECK}: ring ids differ from the device at chunk [{start}, {end}) ({bad} ids)")
+        self.inner._ids_memo = (input_tensor, start, srv)
+        return n
+
+    def _hold(self, n) -> bool:
+        """DNIJ_ACK_COALESCE: keep this restored chunk's sync + acks owed (the engine has already written the next chunk)."""
+        return (
+            n is not None
+            and self._coalesce >= 2
+            and len(self._owed) < self._coalesce
+            and self._ring is not None
+            and self._ring.written(n + 1)
+        )
+
+    def _settle(self) -> None:
+        """Every owed chunk: ONE mesh sync, each slot's reuse publish, then each chunk's layer acks in arrival order and its
+        log line (the per-chunk format the hour tools parse; sync and ack time split evenly over the batch)."""
+        owed = self._owed
+        if not owed:
+            return
+        self._owed = []
+        t1 = time.time()
+        try:
+            ttnn.synchronize_device(self.mesh_device)
+        except BaseException:
+            if self.host_prefix is not None:
+                for slot in dict.fromkeys(o[0] for o in owed):
+                    self.host_prefix.abort(slot)  # (no ack for device work that may not have landed)
+            raise
+        t2 = time.time()
+        for slot in dict.fromkeys(o[0] for o in owed):
+            self._publish_reuse(slot)  # before the acks: tt-d-gen reads it once the last chunk's acks are in
+        ns = [self.acks.chunk_done(self._ack_layers(), slot, start, end, rid) for slot, start, end, rid, *_ in owed]
+        self._flush_ack_bridge()
+        t3 = time.time()
+        k = len(owed)
+        self.ackco["settles"] += 1
+        self.ackco["max_owed"] = max(self.ackco["max_owed"], k)
+        if self.ackco["settles"] % 1000 == 0 and (self._ring is not None or self._coalesce):
+            logger.info(f"[dnij port] ackco stats {self.ackco}")  # (gates: ring_hit > 0, held > 0, ring_miss small)
+        for i, ((slot, start, end, rid, restored, last, burst_last, t0, ti), n) in enumerate(zip(owed, ns)):
+            self.chunks["restored" if restored else "computed"] += 1
+            sync, ack = (t2 - t1) / k, (t3 - t2) / k
+            logger.info(
+                f"[dnij port] chunk [{start}, {end}) slot {slot} last={last} burst_last={burst_last} "
+                f"restored={restored} in "
+                f"{(ti - t0) + sync + ack:.3f} s (issue {ti - t0:.3f} + sync {sync:.3f} + {n} acks {ack:.3f})"
+                + (f" [ackco {i + 1}/{k}]" if k > 1 else "")
+            )
 
     def on_services_ready(self, kv) -> None:
         return None  # (their model has no trace islands)
@@ -444,6 +557,7 @@ class DnijPortRuntime:
             if not 0 <= slot < self.num_users:
                 raise ValueError(f"slot word {int(slot_id):#x} -> slot {slot}, not in [0, {self.num_users})")
             if end <= start:
+                self._settle()  # (owed acks first: arrival order)
                 if self.host_prefix is not None:
                     self.host_prefix.flush(slot)  # (a deferred restored chunk's window work, before the slot moves on)
                     self.host_prefix.chain.pop(slot, None)
@@ -452,6 +566,7 @@ class DnijPortRuntime:
                         self.host_prefix.reused.pop(slot, None)
                     self._publish_reuse(slot)
                 return self._empty_chunk(input_tensor, slot, start, int(request_id))
+            ring_n = self._ring_ids(input_tensor, slot_id, start, end)
             t0 = time.time()
             restored = False
             if self.host_prefix is None:
@@ -459,19 +574,19 @@ class DnijPortRuntime:
             else:
                 restored = self.host_prefix.run(input_tensor, kv, slot, start, end, last, burst_last)
             t1 = time.time()
-            ttnn.synchronize_device(self.mesh_device)
-            t2 = time.time()
-            self._publish_reuse(slot)  # before the acks: tt-d-gen reads it once the last chunk's acks are in
-            n = self.acks.chunk_done(self._ack_layers(), slot, start, end, int(request_id))
-            self._flush_ack_bridge()
-            self.chunks["restored" if restored else "computed"] += 1
-            logger.info(
-                f"[dnij port] chunk [{start}, {end}) slot {slot} last={last} burst_last={burst_last} "
-                f"restored={restored} in "
-                f"{time.time() - t0:.3f} s (issue {t1 - t0:.3f} + sync {t2 - t1:.3f} + {n} acks {time.time() - t2:.3f})"
-            )
+            self._owed.append((slot, start, end, int(request_id), restored, last, burst_last, t0, t1))
+            if restored and self._hold(ring_n):
+                self.ackco["held"] += 1
+                return None  # (no sync, no acks yet: the next chunk is already pushed; _settle acks in order)
+            self._settle()
             return None
         except Exception:
+            if self._owed:  # (only chunks BEFORE this one can be owed here: this one is appended after its work, and
+                # _settle empties the list before its sync) -- acked if a sync proves them, as before; else _settle aborts
+                try:
+                    self._settle()
+                except Exception:
+                    pass  # (_settle aborted their slots; the original error is the one to raise)
             if self.host_prefix is not None and "slot" in locals():
                 self.host_prefix.abort(slot)
             raise
@@ -497,6 +612,7 @@ class DnijPortRuntime:
 
     def _compute(self, inp, kv, slot: int, start: int, end: int, last, burst_last, warm: bool = False) -> None:
         """Their chunk with the taps on, then the window export; no sync, no acks."""
+        self._settle()  # (DNIJ_ACK_COALESCE: restored chunks owed before this one are synced and acked first)
         exp = kv.export
         if end % ALIGN:
             raise ValueError(
