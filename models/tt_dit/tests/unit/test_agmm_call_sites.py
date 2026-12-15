@@ -58,7 +58,7 @@ def _input(k: int):
 
 def _to_out_site(cls):
     """`cls` with the attributes its `_to_out_fused_addcmul` reads, and a call into it."""
-    site = cls.__new__(cls)  # no device: the op is mocked
+    site = cls.__new__(cls)
     site.mesh_device = SimpleNamespace(compute_with_storage_grid_size=lambda: FULL_GRID)
     site.ccl_manager = _ccl_manager()
     site.parallel_config = PARALLEL
@@ -100,7 +100,7 @@ def test_to_out_fused_addcmul_skips_the_matmul_rows(monkeypatch, exact_rows, cls
 
 def _col_parallel_linear():
     """A ColParallelLinear with the attributes its forward reads."""
-    linear = ColParallelLinear.__new__(ColParallelLinear)  # no device: the op is mocked
+    linear = ColParallelLinear.__new__(ColParallelLinear)
     linear.activation_dtype, linear.pin_output_bf16, linear.fsdp_mesh_axis = None, False, None
     linear.weight, linear.bias = _weight(), None
     linear.mesh_device = SimpleNamespace(compute_with_storage_grid_size=lambda: FULL_GRID)

@@ -88,7 +88,7 @@ def test_context_rank4_and_fused_rope_refuse_dynamic_length(expect_error, option
 
 
 def test_fused_rope_tables_take_batch_1(expect_error) -> None:
-    encoder = Qwen3VlTextEncoder.__new__(Qwen3VlTextEncoder)  # no device: the check runs before any table is built
+    encoder = Qwen3VlTextEncoder.__new__(Qwen3VlTextEncoder)
     encoder._fused_rope, encoder._head_dim = True, HEAD_DIM
     with expect_error(ValueError, "fused_rope takes batch 1"):
         encoder.create_rope_tensors(2, 128, None)

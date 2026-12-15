@@ -59,8 +59,8 @@ class Qwen3VlContext:
     # One program set for every sequence length up to `kv_gather_capacity`, bar the 1D matmul and the attention
     # chunk up to their row limits; inputs arrive split per chip.
     dynamic_length: bool = False
-    # True: hidden states (and the deepstack rows) are [batch, 1, seq, hidden] through the decoder layers, squeezed
-    # back at the output. False: they stay [batch, seq, hidden].
+    # True: the hidden states and deepstack rows are [batch, 1, seq, hidden] through the decoder layers.
+    # False: [batch, seq, hidden]. The output is [batch, seq, hidden] either way.
     rank4_hidden_states: bool = False
     # True: the q/k projection and q/k norm weights and the cos/sin tables use the adjacent-pair layout and RoPE
     # runs as the fused rotary_embedding_llama (batch 1 only). False: half-split layout and the unfused RoPE of

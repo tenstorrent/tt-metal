@@ -94,7 +94,8 @@ def _check_text_encoder(mesh_device, submesh_shape, tp_axis, weights: str, maske
 
     lm = _reference_lm(weights)
     cfg = lm.config
-    if weights == "random":  # init leaves the q / k norm weights at 1, which any head_dim permutation keeps
+    # Init leaves the q and k norm weights at 1, so a wrong head_dim permutation would still pass.
+    if weights == "random":
         with torch.no_grad():
             for name, param in lm.named_parameters():
                 if name.endswith(("q_norm.weight", "k_norm.weight")):

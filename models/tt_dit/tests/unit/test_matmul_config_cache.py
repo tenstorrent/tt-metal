@@ -139,7 +139,7 @@ def test_exact_shape_rows_override_every_other_resolution(exact_shape) -> None:
     matmul.get_matmul_config(M, K, N, ttnn.CoreCoord(8, 8), default_block_size=(4, 4, 4))
     _agmm(M, K, N)
 
-    # an (8, 5) grid tells the transposed workers (grid x / links = 4) from the others (grid y / links = 3)
+    # The (8, 5) grid gives a different worker count transposed (4) than not (3), so the count shows the orientation.
     matmul.register_shape_configs(
         agmm={(M, K, N, 4): ((8, 5), (2, 3, 4, (1, 2)), 7)}, matmul={(M, K, N, 8, 8): (1, 3, 5, (1, 1))}
     )
@@ -148,7 +148,7 @@ def test_exact_shape_rows_override_every_other_resolution(exact_shape) -> None:
     assert _blocks(config) == (1, 3, 5, 1, 1)
     assert _agmm(M, K, N) == ((8, 5), (2, 3, 4, 1, 2), 4)
     assert matmul.agmm_shape_buffers(M, K, N, 4, ttnn.CoreCoord(8, 5)) == 7
-    assert matmul.agmm_shape_buffers(M, K, N, 4, ttnn.CoreCoord(12, 9)) is None  # the call ran on another grid
+    assert matmul.agmm_shape_buffers(M, K, N, 4, ttnn.CoreCoord(12, 9)) is None
 
 
 @pytest.mark.parametrize(("num_links", "row_used"), [(2, True), (4, False)])
