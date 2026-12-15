@@ -276,3 +276,32 @@ def test_slice_write_last_dim_strided_wide_output(out_width, step, device):
 
     torch_out[slices] = torch_src
     assert_equal(torch_out, ttnn.to_torch(tt_out))
+
+
+@pytest.mark.parametrize("layout", [ttnn.ROW_MAJOR_LAYOUT, ttnn.TILE_LAYOUT])
+def test_slice_write_last_dim_strided_keeps_gaps(layout, device):
+    """The elements between strided last-dim elements must keep their previous values.
+
+    The writer reads each 16-byte output row back into L1 before filling it. With rows packed 16 bytes apart, every
+    second row was read to an L1 address that did not match the 32-byte alignment of its DRAM page, and garbage was
+    written into the gaps (issue #69346).
+    """
+    torch.manual_seed(0)
+    out_shape = [256, 16, 8, 16, 8]
+    begins = [84, 7, 4, 0, 0]
+    ends = [226, 16, 6, 6, 7]
+    strides = [40, 3, 2, 1, 6]
+    slices = tuple(slice(b, e, s) for b, e, s in zip(begins, ends, strides))
+    torch_out = torch.randn(out_shape, dtype=torch.bfloat16)
+    torch_src = torch.randn(torch_out[slices].shape, dtype=torch.bfloat16)
+    torch_ref = torch_out.clone()
+    torch_ref[slices] = torch_src
+
+    # The second call hits the cached program with new buffers.
+    retained = []
+    for _ in range(2):
+        tt_out = ttnn.from_torch(torch_out, device=device, layout=layout, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+        tt_in = ttnn.from_torch(torch_src, device=device, layout=layout, memory_config=ttnn.L1_MEMORY_CONFIG)
+        retained.append((tt_in, tt_out))
+        ttnn.experimental.slice_write(tt_in, tt_out, begins, ends, strides)
+        assert_equal(torch_ref, ttnn.to_torch(tt_out))
