@@ -126,6 +126,17 @@ constexpr uint32_t cb_rk = 35, cb_ru = 36, cb_rec = 37,
 #ifndef GDN_ROWS_CHUNKED
 #define GDN_ROWS_CHUNKED 0
 #endif
+// Perf ablation of the chunked stub only (QWEN4_GDN_CHUNK_ABL bitmask, garbage results, the CB protocol is kept: a
+// skipped stage is a fake reserve + push): 1 conv shifts, 2 commit pass, 4 KS / QS, 8 K^T + grams, 16 gate chain, 32 E,
+// 64 L / QKE, 128 R, 256 solve, 512 U, 1024 record pack, 2048 o (the writer / reader bits 4096 .. 32768 are in
+// writer.cpp / reader.cpp)
+#ifndef GDN_CHUNK_ABL
+#define GDN_CHUNK_ABL 0
+#endif
+// Real variants of the chunked stub (QWEN4_GDN_CHUNK_OPT bitmask, results unchanged), see chunked_round / writer.cpp
+#ifndef GDN_CHUNK_OPT
+#define GDN_CHUNK_OPT 0
+#endif
 #ifndef GDN_OUTLINE
 #define GDN_OUTLINE 0
 #endif
@@ -717,6 +728,15 @@ ALWI void cr_stage(uint32_t out, uint32_t n, F body) {
     tile_regs_release();
     cb_push(out, n);
 }
+// cr_stage unless the ablation bit is set (then a fake reserve + push of the same tiles)
+template <uint32_t bit, typename F>
+ALWI void cr_stage_a(uint32_t out, uint32_t n, F body) {
+    if constexpr (GDN_CHUNK_ABL & bit) {
+        fake_push(out, n);
+    } else {
+        cr_stage(out, n, body);
+    }
+}
 // the 4 x 4 matmuls of a row tile set `a` (k or q) against the state tiles of cb_snew
 GDN_OL void mm_snew(uint32_t a) {
     for (uint32_t j = 0; j < head_tiles; ++j) {
@@ -733,46 +753,63 @@ ALWI void chunked_round(bool last) {
     cb_wait(cb_qrow, head_tiles);
     cb_wait(cb_qkv, head_tiles);  // v
     // conv: the 36 selection matmuls (dummy operands, results dropped)
-    for (uint32_t t = 0; t < qkv_tiles; ++t) {
-        cr_stage(cb_sh, 3, [&] {
-            cfg_mm(cb_cm, cb_cm);
-            for (uint32_t s = 0; s < 3; ++s) {
-                matmul_tiles(cb_cm, cb_cm, m_eye, m_ones, s);
-            }
-        });
-        cb_wait(cb_sh, 3);
-        cb_pop(cb_sh, 3);
+    if constexpr (!(GDN_CHUNK_ABL & 1)) {
+        for (uint32_t t = 0; t < qkv_tiles; ++t) {
+            cr_stage(cb_sh, 3, [&] {
+                cfg_mm(cb_cm, cb_cm);
+                for (uint32_t s = 0; s < 3; ++s) {
+                    matmul_tiles(cb_cm, cb_cm, m_eye, m_ones, s);
+                }
+            });
+            cb_wait(cb_sh, 3);
+            cb_pop(cb_sh, 3);
+        }
     }
     // commit: the pending record replayed on S_stored -> S_0 in snew
-    replay_pass(true);
+    if constexpr (GDN_CHUNK_ABL & 2) {
+        cb_wait(cb_rk, head_tiles);
+        cb_pop(cb_rk, head_tiles);
+        cb_wait(cb_ru, head_tiles);
+        cb_pop(cb_ru, head_tiles);
+        cb_wait(cb_decay, 1);
+        cb_pop(cb_decay, 1);
+        outs_reserve();
+        snew_push();
+    } else {
+        replay_pass(true);
+    }
     state_pop();
     // K S_0 and Q S_0 straight from snew, which then goes out (the one state write of the round)
     snew_wait();
-    cr_stage(cb_deltab, head_tiles, [&] {
+    cr_stage_a<4>(cb_deltab, head_tiles, [&] {
         cfg_mm(cb_krow, cb_snew);
         mm_snew(cb_krow);
     });
-    cr_stage(cb_qs, head_tiles, [&] {
+    cr_stage_a<4>(cb_qs, head_tiles, [&] {
         cfg_mm(cb_qrow, cb_snew);
         mm_snew(cb_qrow);
     });
     snew_to_outs();
     // K^T, the grams G = K K^T and QK = Q K^T
-    reconfig_data_format_srca(cb_krow);
-    transpose_init(cb_krow);
-    pack_reconfig_data_format(cb_kcol);
-    cb_reserve(cb_kcol, head_tiles);
-    for (uint32_t i = 0; i < head_tiles; ++i) {
-        tile_regs_acquire();
-        transpose_tile(cb_krow, i, 0);
-        tile_regs_commit();
-        tile_regs_wait();
-        pack_tile(0, cb_kcol);
-        tile_regs_release();
+    if constexpr (GDN_CHUNK_ABL & 8) {
+        fake_push(cb_kcol, head_tiles);
+    } else {
+        reconfig_data_format_srca(cb_krow);
+        transpose_init(cb_krow);
+        pack_reconfig_data_format(cb_kcol);
+        cb_reserve(cb_kcol, head_tiles);
+        for (uint32_t i = 0; i < head_tiles; ++i) {
+            tile_regs_acquire();
+            transpose_tile(cb_krow, i, 0);
+            tile_regs_commit();
+            tile_regs_wait();
+            pack_tile(0, cb_kcol);
+            tile_regs_release();
+        }
+        cb_push(cb_kcol, head_tiles);
     }
-    cb_push(cb_kcol, head_tiles);
     cb_wait(cb_kcol, head_tiles);
-    cr_stage(cb_gq, 2, [&] {
+    cr_stage_a<8>(cb_gq, 2, [&] {
         cfg_mm(cb_krow, cb_kcol);
         for (uint32_t i = 0; i < head_tiles; ++i) {
             matmul_tiles(cb_krow, cb_kcol, i, i, 0);
@@ -786,7 +823,7 @@ ALWI void chunked_round(bool last) {
     // the lane's gate columns: ln g of every row, the head's ln g / beta column (x the one-hot), cum, cum^T, e^cum,
     // beta e^cum
     cb_wait(cb_gall, 2);
-    cr_stage(cb_ln, 1, [&] {
+    cr_stage_a<16>(cb_ln, 1, [&] {
         cfg_copy(cb_gall);
         copy_tile(cb_gall, 0, 0);
         binop_with_scalar_tile_init();  // g + 1e-30: the log of a padding entry (g = 0) stays finite (the real kernel
@@ -796,7 +833,7 @@ ALWI void chunked_round(bool last) {
         log_tile(0);
     });
     cb_wait(cb_ln, 1);
-    cr_stage(cb_vc, 2, [&] {
+    cr_stage_a<16>(cb_vc, 2, [&] {
         cfg_mm(cb_ln, cb_cm);
         matmul_tiles(cb_ln, cb_cm, 0, m_sel, 0);
         cfg_mm(cb_gall, cb_cm);
@@ -804,24 +841,24 @@ ALWI void chunked_round(bool last) {
     });
     cb_pop(cb_ln, 1);
     cb_wait(cb_vc, 2);
-    cr_stage(cb_cu, 1, [&] {
+    cr_stage_a<16>(cb_cu, 1, [&] {
         cfg_mm(cb_cm, cb_vc);
         matmul_tiles(cb_cm, cb_vc, m_incl, 0, 0);
     });
     cb_wait(cb_cu, 1);
-    cr_stage(cb_cut, 1, [&] {
+    cr_stage_a<16>(cb_cut, 1, [&] {
         reconfig_data_format_srca(cb_cu);
         transpose_init(cb_cu);
         transpose_tile(cb_cu, 0, 0);
     });
-    cr_stage(cb_ec, 1, [&] {
+    cr_stage_a<16>(cb_ec, 1, [&] {
         cfg_copy(cb_cu);
         copy_tile(cb_cu, 0, 0);
         exp_tile_init<false>();
         exp_tile<false>(0);
     });
     cb_wait(cb_ec, 1);
-    cr_stage(cb_bec, 1, [&] {
+    cr_stage_a<16>(cb_bec, 1, [&] {
         cfg_copy(cb_vc);
         copy_tile(cb_vc, 1, 0);
         cfg_copy(cb_ec);
@@ -834,37 +871,39 @@ ALWI void chunked_round(bool last) {
     cb_wait(cb_cut, 1);
     cb_reserve(cb_es, 1);
     cb_reserve(cb_ei, 1);
-    tile_regs_acquire();
-    cfg_mulc(cb_cm, cb_cu);
-    mul_tiles_bcast_cols(cb_cm, cb_cu, m_ones, 0, 0);
-    cfg_mulr(cb_cm, cb_cut);
-    mul_tiles_bcast_rows(cb_cm, cb_cut, m_ones, 0, 1);
-    sub_binary_tile_init();
-    sub_binary_tile(0, 1, 0);
-    cfg_copy(cb_cm);
-    copy_tile(cb_cm, m_incl, 2);
-    copy_tile(cb_cm, m_strict, 3);
-    mulb_init();
-    mulb(0, 2, 0);
-    exp_tile_init<false>();
-    exp_tile<false>(0);
-    mulb_init();
-    mulb(0, 3, 3);
-    mulb(0, 2, 2);
-    tile_regs_commit();
-    tile_regs_wait();
-    pack_reconfig_data_format(cb_es);
-    pack_tile(3, cb_es);
-    pack_reconfig_data_format(cb_ei);
-    pack_tile(2, cb_ei);
-    tile_regs_release();
+    if constexpr (!(GDN_CHUNK_ABL & 32)) {
+        tile_regs_acquire();
+        cfg_mulc(cb_cm, cb_cu);
+        mul_tiles_bcast_cols(cb_cm, cb_cu, m_ones, 0, 0);
+        cfg_mulr(cb_cm, cb_cut);
+        mul_tiles_bcast_rows(cb_cm, cb_cut, m_ones, 0, 1);
+        sub_binary_tile_init();
+        sub_binary_tile(0, 1, 0);
+        cfg_copy(cb_cm);
+        copy_tile(cb_cm, m_incl, 2);
+        copy_tile(cb_cm, m_strict, 3);
+        mulb_init();
+        mulb(0, 2, 0);
+        exp_tile_init<false>();
+        exp_tile<false>(0);
+        mulb_init();
+        mulb(0, 3, 3);
+        mulb(0, 2, 2);
+        tile_regs_commit();
+        tile_regs_wait();
+        pack_reconfig_data_format(cb_es);
+        pack_tile(3, cb_es);
+        pack_reconfig_data_format(cb_ei);
+        pack_tile(2, cb_ei);
+        tile_regs_release();
+    }
     cb_push(cb_es, 1);
     cb_push(cb_ei, 1);
     cb_pop(cb_cut, 1);
     // L = beta_j E_ji G_ji (strictly lower), QKE = QK x E (inclusive)
     cb_wait(cb_gq, 2);
     cb_wait(cb_es, 1);
-    cr_stage(cb_ml, 1, [&] {
+    cr_stage_a<64>(cb_ml, 1, [&] {
         cfg_mulc(cb_gq, cb_vc);
         mul_tiles_bcast_cols(cb_gq, cb_vc, 0, 1, 0);
         cfg_copy(cb_es);
@@ -873,7 +912,7 @@ ALWI void chunked_round(bool last) {
         mulb(0, 1, 0);
     });
     cb_wait(cb_ei, 1);
-    cr_stage(cb_qke, 1, [&] {
+    cr_stage_a<64>(cb_qke, 1, [&] {
         cfg_copy(cb_gq);
         copy_tile(cb_gq, 1, 0);
         cfg_copy(cb_ei);
@@ -888,7 +927,7 @@ ALWI void chunked_round(bool last) {
     cb_wait(cb_bec, 1);
     cb_wait(cb_deltab, head_tiles);
     cb_reserve(cb_r, head_tiles);
-    for (uint32_t j = 0; j < head_tiles; ++j) {
+    for (uint32_t j = 0; j < (GDN_CHUNK_ABL & 128 ? 0 : head_tiles); ++j) {
         tile_regs_acquire();
         cfg_mulc(cb_qkv, cb_vc);
         mul_tiles_bcast_cols(cb_qkv, cb_vc, j, 1, 0);
@@ -927,64 +966,67 @@ ALWI void chunked_round(bool last) {
     }
 #else
     {
-        cr_stage(cb_n1, 1, [&] {  // I - L
-            cfg_copy(cb_cm);
-            copy_tile(cb_cm, m_eye, 0);
-            cfg_copy(cb_ml);
-            copy_tile(cb_ml, 0, 1);
-            sub_binary_tile_init();
-            sub_binary_tile(0, 1, 0);
-        });
-        cb_reserve(cb_n2, 1);
-        cb_reserve(cb_n3, 1);
-        tile_regs_acquire();  // L^2 and I + L^2
-        cfg_mm(cb_ml, cb_ml);
-        matmul_tiles(cb_ml, cb_ml, 0, 0, 0);
-        cfg_copy(cb_cm);
-        copy_tile(cb_cm, m_eye, 1);
-        add_binary_tile_init();
-        add_binary_tile(0, 1, 2);
-        tile_regs_commit();
-        tile_regs_wait();
-        pack_reconfig_data_format(cb_n2);
-        pack_tile(0, cb_n2);
-        pack_reconfig_data_format(cb_n3);
-        pack_tile(2, cb_n3);
-        tile_regs_release();
-        cb_push(cb_n2, 1);
-        cb_push(cb_n3, 1);
-        cb_wait(cb_n1, 1);
-        cb_wait(cb_n3, 1);
-        cr_stage(cb_n4, 1, [&] {  // (I - L)(I + L^2)
-            cfg_mm(cb_n1, cb_n3);
-            matmul_tiles(cb_n1, cb_n3, 0, 0, 0);
-        });
-        cb_pop(cb_n1, 1);
-        cb_pop(cb_n3, 1);
-        cb_wait(cb_n2, 1);
-        uint32_t inv = cb_n4;
-        if constexpr (long_neumann) {
-            cr_stage(cb_n5, 1, [&] {  // I + L^4
-                cfg_mm(cb_n2, cb_n2);
-                matmul_tiles(cb_n2, cb_n2, 0, 0, 0);
+        uint32_t inv = long_neumann ? cb_iv : cb_n4;
+        if constexpr (GDN_CHUNK_ABL & 256) {
+            fake_push(inv, 1);
+        } else {
+            cr_stage(cb_n1, 1, [&] {  // I - L
                 cfg_copy(cb_cm);
-                copy_tile(cb_cm, m_eye, 1);
-                add_binary_tile_init();
-                add_binary_tile(0, 1, 0);
+                copy_tile(cb_cm, m_eye, 0);
+                cfg_copy(cb_ml);
+                copy_tile(cb_ml, 0, 1);
+                sub_binary_tile_init();
+                sub_binary_tile(0, 1, 0);
             });
-            cb_wait(cb_n5, 1);
-            cb_wait(cb_n4, 1);
-            cr_stage(cb_iv, 1, [&] {  // (I - L)(I + L^2)(I + L^4)
-                cfg_mm(cb_n4, cb_n5);
-                matmul_tiles(cb_n4, cb_n5, 0, 0, 0);
+            cb_reserve(cb_n2, 1);
+            cb_reserve(cb_n3, 1);
+            tile_regs_acquire();  // L^2 and I + L^2
+            cfg_mm(cb_ml, cb_ml);
+            matmul_tiles(cb_ml, cb_ml, 0, 0, 0);
+            cfg_copy(cb_cm);
+            copy_tile(cb_cm, m_eye, 1);
+            add_binary_tile_init();
+            add_binary_tile(0, 1, 2);
+            tile_regs_commit();
+            tile_regs_wait();
+            pack_reconfig_data_format(cb_n2);
+            pack_tile(0, cb_n2);
+            pack_reconfig_data_format(cb_n3);
+            pack_tile(2, cb_n3);
+            tile_regs_release();
+            cb_push(cb_n2, 1);
+            cb_push(cb_n3, 1);
+            cb_wait(cb_n1, 1);
+            cb_wait(cb_n3, 1);
+            cr_stage(cb_n4, 1, [&] {  // (I - L)(I + L^2)
+                cfg_mm(cb_n1, cb_n3);
+                matmul_tiles(cb_n1, cb_n3, 0, 0, 0);
             });
-            cb_pop(cb_n4, 1);
-            cb_pop(cb_n5, 1);
-            inv = cb_iv;
+            cb_pop(cb_n1, 1);
+            cb_pop(cb_n3, 1);
+            cb_wait(cb_n2, 1);
+            if constexpr (long_neumann) {
+                cr_stage(cb_n5, 1, [&] {  // I + L^4
+                    cfg_mm(cb_n2, cb_n2);
+                    matmul_tiles(cb_n2, cb_n2, 0, 0, 0);
+                    cfg_copy(cb_cm);
+                    copy_tile(cb_cm, m_eye, 1);
+                    add_binary_tile_init();
+                    add_binary_tile(0, 1, 0);
+                });
+                cb_wait(cb_n5, 1);
+                cb_wait(cb_n4, 1);
+                cr_stage(cb_iv, 1, [&] {  // (I - L)(I + L^2)(I + L^4)
+                    cfg_mm(cb_n4, cb_n5);
+                    matmul_tiles(cb_n4, cb_n5, 0, 0, 0);
+                });
+                cb_pop(cb_n4, 1);
+                cb_pop(cb_n5, 1);
+            }
+            cb_pop(cb_n2, 1);
         }
-        cb_pop(cb_n2, 1);
         cb_wait(inv, 1);
-        cr_stage(cb_u, head_tiles, [&] {
+        cr_stage_a<512>(cb_u, head_tiles, [&] {
             cfg_mm(inv, cb_r);
             for (uint32_t j = 0; j < head_tiles; ++j) {
                 matmul_tiles(inv, cb_r, 0, j, j);
@@ -997,13 +1039,17 @@ ALWI void chunked_round(bool last) {
     cb_pop(cb_ml, 1);
     // the pending records of this round: k, U, g
     cb_wait(cb_u, head_tiles);
-    record_pack(cb_krow, cb_u, cb_gall);
+    if constexpr (GDN_CHUNK_ABL & 1024) {
+        fake_push(cb_rec, rec_tiles);
+    } else {
+        record_pack(cb_krow, cb_u, cb_gall);
+    }
     // o = e^cum QS + QKE U, x 128^-0.5
     cb_wait(cb_qke, 1);
     cb_wait(cb_qs, head_tiles);
     cb_wait(cb_ec, 1);
     cb_reserve(cb_osend, head_tiles);
-    for (uint32_t j = 0; j < head_tiles; ++j) {
+    for (uint32_t j = 0; j < (GDN_CHUNK_ABL & 2048 ? 0 : head_tiles); ++j) {
         tile_regs_acquire();
         cfg_mm(cb_qke, cb_u);
         matmul_tiles(cb_qke, cb_u, 0, j, 0);

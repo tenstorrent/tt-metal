@@ -127,7 +127,12 @@ constexpr uint32_t cb_outs = 25, cb_outsb = 33;
 #ifndef GDN_OUT_SPLIT_TILES
 #define GDN_OUT_SPLIT_TILES 0
 #endif
-constexpr bool skip_state_write = GDN_ABLATE & 16;
+// perf ablation of the chunked stub only (garbage results; compute.cpp lists the bits): 8192 no state write, 32768 no
+// mask build
+#ifndef GDN_CHUNK_ABL
+#define GDN_CHUNK_ABL 0
+#endif
+constexpr bool skip_state_write = (GDN_ABLATE & 16) || (GDN_CHUNK_ABL & 8192);
 // the state item's index in the state tensor (see writer.cpp)
 constexpr uint32_t item_page(uint32_t lane, uint32_t head, uint32_t rows) {
     return state_head_major ? head * rows + lane : lane * value_heads + head;
@@ -749,10 +754,12 @@ void kernel_main() {
                 CircularBuffer cm(cb_cm);
                 cm.reserve_back(5);
                 const uint32_t cm_l1 = cm.get_write_ptr();
-                fill_words(cm_l1, 4 * tile_words, 0);
-                fill_words(cm_l1 + 4 * fp32_tile_bytes, tile_words, one);
+                if constexpr (!(GDN_CHUNK_ABL & 32768)) {
+                    fill_words(cm_l1, 4 * tile_words, 0);
+                    fill_words(cm_l1 + 4 * fp32_tile_bytes, tile_words, one);
+                }
                 CoreLocalMem<volatile uint32_t> words(cm_l1);
-                for (uint32_t a = 0; a < pr_rows; ++a) {
+                for (uint32_t a = 0; a < (GDN_CHUNK_ABL & 32768 ? 0 : pr_rows); ++a) {
                     const uint32_t r = lane * pr_rows + a;
                     for (uint32_t b = 0; b <= a; ++b) {
                         const uint32_t e = face_element(r, lane * pr_rows + b);
@@ -763,7 +770,7 @@ void kernel_main() {
                     }
                 }
                 words[2 * tile_words + face_element(head, 0)] = one;
-                for (uint32_t i = 0; i < 32; ++i) {
+                for (uint32_t i = 0; i < (GDN_CHUNK_ABL & 32768 ? 0 : 32); ++i) {
                     words[3 * tile_words + face_element(i, i)] = one;
                 }
                 cm.push_back(5);

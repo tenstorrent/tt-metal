@@ -738,6 +738,11 @@ def run(
         head_defines.append(("GDN_ROWS_STUB", str(stub)))
     if rows_chunked():
         head_defines.append(("GDN_ROWS_CHUNKED", str(rows_chunked())))
+        for env, define in (("QWEN4_GDN_CHUNK_ABL", "GDN_CHUNK_ABL"), ("QWEN4_GDN_CHUNK_OPT", "GDN_CHUNK_OPT")):
+            if int(
+                os.environ.get(env, "0")
+            ):  # ABL: perf ablation only (garbage results); OPT: real variants, see compute.cpp
+                head_defines.append((define, os.environ[env]))
     if full:
         head_defines.append(("GDN_ROWS_FULL", str(full)))
     if replay:

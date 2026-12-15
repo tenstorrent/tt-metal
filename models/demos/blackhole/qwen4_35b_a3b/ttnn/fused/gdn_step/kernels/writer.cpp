@@ -70,6 +70,16 @@ constexpr uint32_t pr_rows = pr ? GDN_ROWS_STUB : 1, cb_rec = 37, rec_tiles = 9;
 #define GDN_ROWS_CHUNKED 0
 #endif
 constexpr bool chunked = GDN_ROWS_CHUNKED != 0;
+// perf ablation of the chunked stub (garbage results), writer bits: 4096 skip the record NoC writes, 8192 the state
+// write, 16384 the o merge; GDN_CHUNK_OPT & 1: the chunked writer issues the state write and the record writes BEFORE
+// it waits for o and closes them with ONE barrier (compute.cpp lists the compute bits)
+#ifndef GDN_CHUNK_ABL
+#define GDN_CHUNK_ABL 0
+#endif
+#ifndef GDN_CHUNK_OPT
+#define GDN_CHUNK_OPT 0
+#endif
+constexpr bool chunk_fast = chunked && (GDN_CHUNK_OPT & 1);
 constexpr uint32_t cb_state = 7, cb_outs = 25, cb_outg = 26, cb_osend = 30, cb_om = 31;
 constexpr bool state_in_writer = GDN_STATE_IN_WRITER;
 constexpr uint32_t state_chunk = GDN_STATE_CHUNK;
@@ -84,7 +94,7 @@ constexpr uint32_t state_write_tiles = head_state_tiles - GDN_OUT_SPLIT_TILES;
 #define GDN_ABLATE 0
 #endif
 constexpr bool skip_state_read = GDN_ABLATE & 4,
-               skip_state_write = GDN_ABLATE & 16;  // perf ablation only, see reader.cpp
+               skip_state_write = (GDN_ABLATE & 16) || (GDN_CHUNK_ABL & 8192);  // perf ablation only, see reader.cpp
 constexpr uint32_t bf16_tile_bytes = 2048, fp32_tile_bytes = 4096, face_bytes = 512, half_row_bytes = 32;
 
 // the state item's index in the state tensor
@@ -173,7 +183,7 @@ void kernel_main() {
         om.reserve_back(head_tiles);
         const uint32_t om_l1 = om.get_write_ptr();
         const uint32_t items_arg0 = arg;
-        const auto write_state = [&](const auto& dst, uint32_t lane, uint32_t head) {
+        const auto issue_state = [&](const auto& dst, uint32_t lane, uint32_t head) {
             CircularBuffer(cb_outs).wait_front(state_write_tiles);
             if constexpr (state_chunk) {
                 for (uint32_t c = 0; c < (skip_state_write ? 0 : state_write_tiles * fp32_tile_bytes / state_chunk);
@@ -196,13 +206,79 @@ void kernel_main() {
                         {.page_id = item_page(lane, head, rows) * head_state_tiles + t});
                 }
             }
+        };
+        const auto write_state = [&](const auto& dst, uint32_t lane, uint32_t head) {
+            issue_state(dst, lane, head);
             noc.async_write_barrier();
             CircularBuffer(cb_outs).pop_front(state_write_tiles);
         };
         for (uint32_t item = 0; item < items; ++item) {
             const uint32_t lane = get_arg_val<uint32_t>(arg++);
             const uint32_t head = get_arg_val<uint32_t>(arg++);
-            for (uint32_t j = 0; j < pr_rows; ++j) {
+            if constexpr (chunk_fast) {
+                // the state (compute pushes it early) and the records (pushed before o is computed) go out first, o is
+                // merged while they are in flight, ONE barrier closes all of it.  The g words of the R records are
+                // gathered before any is overwritten: record j's g segment is the 64 B at word 16 j of the g tile (word
+                // 0 = g_j)
+                issue_state(state_w, lane, head);
+                CircularBuffer rc(cb_rec);
+                rc.wait_front(rec_tiles);
+                CoreLocalMem<volatile uint32_t> g(rc.get_read_ptr() + 8 * fp32_tile_bytes);
+                uint32_t g_row[pr_rows];
+                for (uint32_t j = 0; j < pr_rows; ++j) {
+                    const uint32_t row = lane * pr_rows + j;
+                    g_row[j] = g[((row >> 4) * 2 + (head >> 4)) * 256 + (row & 15) * 16 + (head & 15)];
+                }
+                for (uint32_t j = 0; j < pr_rows; ++j) {
+                    g[16 * j] = g_row[j];
+                }
+                for (uint32_t j = 0; j < (GDN_CHUNK_ABL & 4096 ? 0 : pr_rows); ++j) {
+                    const uint32_t row = lane * pr_rows + j;
+                    const uint32_t page = item_page(lane, head, rows) * pr_rows + j;
+                    const uint32_t src_row = ((row >> 4) * 2) * 1024 + (row & 15) * 64;
+                    for (uint32_t t = 0; t < 8; ++t) {
+                        for (uint32_t half = 0; half < 2; ++half) {
+                            noc.async_write(
+                                rc,
+                                rec,
+                                64,
+                                {.offset_bytes = t * fp32_tile_bytes + src_row + half * 1024},
+                                {.page_id = page, .offset_bytes = (t * 2 + half) * 64});
+                        }
+                    }
+                    noc.async_write(
+                        rc,
+                        rec,
+                        64,
+                        {.offset_bytes = 8 * fp32_tile_bytes + 64 * j},
+                        {.page_id = page, .offset_bytes = 1024});
+                }
+                CircularBuffer(cb_osend).wait_front(head_tiles);
+                {
+                    const uint32_t send_l1 = CircularBuffer(cb_osend).get_read_ptr();
+                    for (uint32_t j = 0; j < (GDN_CHUNK_ABL & 16384 ? 0 : pr_rows); ++j) {
+                        const uint32_t row = lane * pr_rows + j;
+                        const uint32_t row_offset = ((row >> 4) * 2) * face_bytes + (row & 15) * half_row_bytes;
+                        for (uint32_t c = 0; c < head_tiles; ++c) {
+                            for (uint32_t half = 0; half < 2; ++half) {
+                                const uint32_t offset = c * bf16_tile_bytes + row_offset + half * face_bytes;
+                                CoreLocalMem<volatile uint32_t> src(send_l1 + offset), dst(om_l1 + offset);
+                                for (uint32_t w = 0; w < half_row_bytes / 4; ++w) {
+                                    dst[w] = src[w];
+                                }
+                            }
+                        }
+                    }
+                }
+                CircularBuffer(cb_osend).pop_front(head_tiles);
+                if (item + 1 == items) {
+                    om.push_back(head_tiles);
+                }
+                noc.async_write_barrier();
+                rc.pop_front(rec_tiles);
+                CircularBuffer(cb_outs).pop_front(state_write_tiles);
+            }
+            for (uint32_t j = 0; j < (chunk_fast ? 0 : pr_rows); ++j) {
                 const uint32_t row = lane * pr_rows + j;
                 if (!chunked || j == 0) {
                     CircularBuffer(cb_osend).wait_front(head_tiles);
@@ -210,7 +286,7 @@ void kernel_main() {
                 {
                     const uint32_t send_l1 = CircularBuffer(cb_osend).get_read_ptr();
                     const uint32_t row_offset = ((row >> 4) * 2) * face_bytes + (row & 15) * half_row_bytes;
-                    for (uint32_t c = 0; c < head_tiles; ++c) {
+                    for (uint32_t c = 0; c < (GDN_CHUNK_ABL & 16384 ? 0 : head_tiles); ++c) {
                         for (uint32_t half = 0; half < 2; ++half) {
                             const uint32_t offset = c * bf16_tile_bytes + row_offset + half * face_bytes;
                             CoreLocalMem<volatile uint32_t> src(send_l1 + offset), dst(om_l1 + offset);
@@ -242,7 +318,7 @@ void kernel_main() {
                     }
                     const uint32_t page = item_page(lane, head, rows) * pr_rows + j;
                     const uint32_t src_row = ((row >> 4) * 2) * 1024 + (row & 15) * 64;
-                    for (uint32_t t = 0; t < 8; ++t) {
+                    for (uint32_t t = 0; t < (GDN_CHUNK_ABL & 4096 ? 0 : 8); ++t) {
                         for (uint32_t half = 0; half < 2; ++half) {
                             noc.async_write(
                                 rc,
@@ -252,8 +328,14 @@ void kernel_main() {
                                 {.page_id = page, .offset_bytes = (t * 2 + half) * 64});
                         }
                     }
-                    noc.async_write(
-                        rc, rec, 64, {.offset_bytes = 8 * fp32_tile_bytes}, {.page_id = page, .offset_bytes = 1024});
+                    if constexpr (!(GDN_CHUNK_ABL & 4096)) {
+                        noc.async_write(
+                            rc,
+                            rec,
+                            64,
+                            {.offset_bytes = 8 * fp32_tile_bytes},
+                            {.page_id = page, .offset_bytes = 1024});
+                    }
                     noc.async_write_barrier();
                     if (!chunked || j + 1 == pr_rows) {
                         rc.pop_front(rec_tiles);
