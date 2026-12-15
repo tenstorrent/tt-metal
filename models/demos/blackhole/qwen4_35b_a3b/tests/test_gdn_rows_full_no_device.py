@@ -225,9 +225,9 @@ def wy_round(s0, q, k, v, beta, log_g, n_commit=None, neumann=True):
     after ``n_commit`` rows (default W) rebuilt in ONE matmul from the records, and the (I + L)^-1 used."""
     w = k.shape[0]
     cum = log_g.cumsum(0)  # [W, 8]
-    gam = (
-        cum[:, None, :] - cum[None, :, :]
-    ).exp()  # [j, i, h] = decay j..i+1 (<= 1 below the diagonal; the upper part is masked, never used)
+    # [j, i, h] = decay j..i+1 (<= 1 below the diagonal).  The upper part is masked, never used, but exp of its positive exponent overflows to inf for strong decays and inf * 0 = NaN: the exponent
+    # is CLAMPED to <= 0 before exp (the kernel does the same with an SFPU min), see test_chunked_form_is_finite_and_exact_for_strong_decays
+    gam = (cum[:, None, :] - cum[None, :, :]).clamp(max=0).exp()
     low = torch.tril(torch.ones(w, w), diagonal=-1)[:, :, None]  # strictly lower
     incl = torch.tril(torch.ones(w, w))[:, :, None]
     kk = torch.einsum("jhd,ihd->jih", k, k)
@@ -338,12 +338,12 @@ def _tf32_chain(s0, q, k, v, beta, log_g, tf, dtype):
     return torch.stack(outs), s
 
 
-def _wy_tf32(s0, q, k, v, beta, log_g):
+def _wy_tf32(s0, q, k, v, beta, log_g, n_commit=None):
     """``wy_round`` with every matmul operand truncated to tf32 (the real kernel's operand precision)."""
     orig = torch.einsum
     torch.einsum = lambda eq, *ops: orig(eq, *[_tf32(o) for o in ops])
     try:
-        return wy_round(s0, q, k, v, beta, log_g)
+        return wy_round(s0, q, k, v, beta, log_g, n_commit=n_commit)
     finally:
         torch.einsum = orig
 
@@ -363,3 +363,34 @@ def test_chunked_form_error_bound_with_tf32_operands(w):
         assert rel(o_s, o64) < 1.5e-3 and rel(s_s, s64) < 1.5e-3, (seed, "serial")
         assert rel(o_c, o64) < 1.5e-3 and rel(s_c, s64) < 3e-3, (seed, "chunked")
         assert rel(o_c, o_s) < 1.8e-3 and rel(s_c, s_s) < 3e-3, (seed, "chunked vs serial")
+
+
+def test_chunked_form_error_does_not_accumulate_over_rounds():
+    """The state is re-fed every round (V2 rebuilds it from the records each round): 32 rounds of W = 8 at a random accepted prefix n in 1..8, chunked + tf32 operands vs the fp64 serial chain over
+    the accepted rows only.  Measured (128 rounds, W = 4 and 8, 2 seeds): S rel stays in 3e-4 .. 1.1e-3 with no trend (the delta rule is contractive), the serial tf32 chain in 2e-4 .. 5e-4.
+    """
+    gen = torch.Generator().manual_seed(0)
+    s_c = make_inputs(1)["state"][0].clone()
+    s_64 = s_c.double()
+    worst = 0.0
+    for r in range(1, 33):
+        q, k, v, z, beta, log_g = row_inputs(make_inputs(1000 + r), 8)
+        n = int(torch.randint(1, 9, (1,), generator=gen))
+        _, _, s_c, _ = _wy_tf32(s_c, q, k, v, beta, log_g, n_commit=n)
+        _, s_64 = _tf32_chain(s_64, q[:n], k[:n], v[:n], beta[:n], log_g[:n], False, torch.float64)
+        worst = max(worst, float((s_c.double() - s_64).abs().max() / s_64.abs().max()))
+    assert worst < 3e-3, worst
+
+
+@pytest.mark.parametrize("log_g", [-5.0, -20.0, math.log(1e-12), -60.0])
+def test_chunked_form_is_finite_and_exact_for_strong_decays(log_g):
+    """Strong per-row decays (cum over 8 rows down to -480, exp(+480) = inf in fp32): the masked upper triangle of exp(cum_j - cum_i) must not poison the round with inf * 0 = NaN (the unclamped form did)."""
+    inp = make_inputs(1)
+    q, k, v, z, beta, _ = row_inputs(inp, 8)
+    log_gs = torch.full((8, 8), log_g)
+    s0 = inp["state"][0]
+    o, u, s_n, _ = wy_round(s0, q, k, v, beta, log_gs)
+    assert all(bool(torch.isfinite(t).all()) for t in (o, u, s_n))
+    o64, s64 = _tf32_chain(s0, q, k, v, beta, log_gs, False, torch.float64)
+    rel = lambda a, b: float((a.double() - b.double()).abs().max() / b.double().abs().max())  # noqa: E731
+    assert rel(o, o64) < 1e-5 and rel(s_n, s64) < 1e-5, (rel(o, o64), rel(s_n, s64))
