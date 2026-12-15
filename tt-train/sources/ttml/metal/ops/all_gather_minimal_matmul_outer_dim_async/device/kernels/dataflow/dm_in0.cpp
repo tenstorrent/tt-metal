@@ -43,7 +43,8 @@ void kernel_main() {
     constexpr uint32_t in1_sender_semaphore_id = get_compile_time_arg_val(23);
     constexpr uint32_t in1_receiver_semaphore_id = get_compile_time_arg_val(24);
     constexpr uint32_t batch = get_compile_time_arg_val(25);
-    constexpr bool gathered = gather_in0;  // in0 is the gathered operand
+    constexpr bool copy_local_stripe = get_compile_time_arg_val(26) == 1;  // this core copies our own stripe's rows
+    constexpr bool gathered = gather_in0;                                  // in0 is the gathered operand
 
     uint32_t argidx = 0;
     const uint32_t in0_addr = get_arg_val<uint32_t>(argidx++);
@@ -66,13 +67,13 @@ void kernel_main() {
     }
     const uint32_t local_stripe = stripe_order[0];
 
-    constexpr auto in0_args = TensorAccessorArgs<26>();
+    constexpr auto in0_args = TensorAccessorArgs<27>();
     const auto in0_reader = TensorAccessor(in0_args, in0_addr);
     constexpr auto out_args = TensorAccessorArgs<in0_args.next_compile_time_args_offset()>();
     const auto out_writer = TensorAccessor(out_args, out_addr, out_tile_size);
     // Only the gathered operand has a persistent buffer and stripe semaphores. A local in0 is one stripe that holds it
     // all, so its buffer accessor is never read and stands in as the input's.
-    constexpr auto pgb_args = TensorAccessorArgs<gathered ? out_args.next_compile_time_args_offset() : 26>();
+    constexpr auto pgb_args = TensorAccessorArgs<gathered ? out_args.next_compile_time_args_offset() : 27>();
     const uint32_t pgb_addr = gathered ? get_arg_val<uint32_t>(argidx++) : in0_addr;
     const auto pgb_reader = TensorAccessor(pgb_args, pgb_addr);
     uint32_t stripe_sem_addrs[ring_size] = {};
@@ -151,8 +152,7 @@ void kernel_main() {
                             in0_tile_size,
                             K_tiles,
                             k_block * K_block_tiles,
-                            block.rows,
-                            block.height);
+                            block);
                     }
                 } else {  // tell upstream we have room, then wait for the block
                     in0_receiver_semaphore.set(INVALID);
@@ -161,6 +161,14 @@ void kernel_main() {
                 }
 
                 cb_in0.push_back(in0_block_num_tiles);
+                if constexpr (copy_local_stripe) {
+                    constexpr uint32_t own_stripe_blocks =
+                        StripeBlocks<M_block_tiles, piece_tiles, ring_size, hops_before>::region_blocks(0);
+                    if (inner == 0 && outer < own_stripe_blocks && block.rows_real) {
+                        write_in0_block_rows<K_block_tiles>(
+                            pgb_reader, in0_start_address, in0_tile_size, K_tiles, k_block * K_block_tiles, block);
+                    }
+                }
                 if constexpr (sink_in1) {
                     in1_receiver_semaphore.wait(VALID);
                     cb_in1.push_back(in1_block_num_tiles);
