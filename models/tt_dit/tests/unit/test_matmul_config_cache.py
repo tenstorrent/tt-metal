@@ -62,6 +62,19 @@ def test_register_fused_mmrs_configs_clears_the_cache(untabled_shape) -> None:
         matmul.fused_mmrs_configs[grid].pop(untabled_shape, None)
 
 
+def test_registering_an_unchanged_row_keeps_the_cache(untabled_shape) -> None:
+    grid = ttnn.CoreCoord(8, 9)
+    row = matmul.FusedMMRSConfig(ttnn.CoreCoord(8, 7), 8, 8, 8, 2, 2, None, 1)
+    try:
+        matmul.register_fused_mmrs_configs({grid: {untabled_shape: row}})
+        matmul._resolve_fused_mmrs_config(*untabled_shape, grid, log=False)
+        cached = matmul._resolve_fused_mmrs_config.cache_info().currsize
+        matmul.register_fused_mmrs_configs({grid: {untabled_shape: row}})  # as MiniMax-H3 does before each fused call
+        assert matmul._resolve_fused_mmrs_config.cache_info().currsize == cached
+    finally:
+        matmul.fused_mmrs_configs[grid].pop(untabled_shape, None)
+
+
 def test_register_matmul_configs_clears_the_cache(untabled_shape) -> None:
     grid = ttnn.CoreCoord(8, 8)
     matmul.get_matmul_config(*untabled_shape, grid)
@@ -109,7 +122,7 @@ def test_shape_tables_change_only_their_exact_shape(exact_shape) -> None:
 
     assert [_blocks(matmul.get_matmul_config(*shape, grid)) for shape in shapes] == matmul_before
     assert [_agmm(*shape) for shape in shapes] == agmm_before
-    assert matmul.agmm_shape_buffers(M, K, N, 4) is None
+    assert matmul.agmm_shape_buffers(M, K, N, 4, ttnn.CoreCoord(6, 5)) is None
 
 
 def test_use_shape_table_false_skips_the_matmul_rows(exact_shape) -> None:
@@ -136,7 +149,8 @@ def test_exact_shape_rows_override_every_other_resolution(exact_shape) -> None:
     config = matmul.get_matmul_config(M, K, N, ttnn.CoreCoord(8, 8), default_block_size=(4, 4, 4))
     assert _blocks(config) == (1, 3, 5, 1, 1)
     assert _agmm(M, K, N) == ((8, 5), (2, 3, 4, 1, 2), 4)
-    assert matmul.agmm_shape_buffers(M, K, N, 4) == 7
+    assert matmul.agmm_shape_buffers(M, K, N, 4, ttnn.CoreCoord(8, 5)) == 7
+    assert matmul.agmm_shape_buffers(M, K, N, 4, ttnn.CoreCoord(12, 9)) is None  # the call ran on another grid
 
 
 def test_exact_agmm_row_of_a_tall_output_keeps_the_grid_untransposed(exact_shape) -> None:
@@ -164,3 +178,23 @@ def test_exact_agmm_row_applies_only_at_link_counts_its_senders_split_into(exact
         del matmul.agmm_shape_configs[(N, K, M, 4)]
     assert ((grid.x, grid.y) == (7, 9)) == row_used
     assert math.ceil(grid.y / workers) == num_links
+
+
+@pytest.mark.parametrize(
+    ("full_grid", "transposed"),
+    [
+        pytest.param((8, 9), True, id="blackhole_row_on_wormhole"),
+        pytest.param((12, 10), False, id="over_the_mux_column"),
+    ],
+)
+def test_exact_agmm_row_outside_the_worker_grid_is_not_used(exact_shape, full_grid, transposed: bool) -> None:
+    M, K, N = exact_shape if transposed else (exact_shape[2], exact_shape[1], exact_shape[0])
+    try:
+        matmul.register_shape_configs(agmm={(M, K, N, 4): ((12, 9), (2, 3, 4, (1, 2)), 7)})
+        grid, _, workers = matmul.get_agmm_config(
+            M, K, N, full_grid=ttnn.CoreCoord(*full_grid), cluster_size=4, num_links=1, force_transpose=False
+        )
+    finally:
+        del matmul.agmm_shape_configs[(M, K, N, 4)]
+    limit = matmul.agmm_worker_grid(ttnn.CoreCoord(*full_grid), transposed)
+    assert (grid.x, grid.y) != (12, 9) and grid.x <= limit.x and grid.y <= limit.y

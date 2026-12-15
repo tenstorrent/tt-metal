@@ -498,7 +498,7 @@ class ColParallelLinear(Module):
                 force_transpose=force_transpose,
                 transpose_core_grid=transpose_core_grid,
                 num_workers_per_link=num_workers_per_link,
-                num_buffers_per_channel=agmm_shape_buffers(M, K, N, parallel_config.tensor_parallel.factor)
+                num_buffers_per_channel=agmm_shape_buffers(M, K, N, parallel_config.tensor_parallel.factor, core_grid)
                 or agmm_num_buffers_per_channel(),
                 chunks=self.chunks if self.chunks is not None else 1,
                 # Op's N is per-device, so pass per-device widths (each global width is % TP == 0).
