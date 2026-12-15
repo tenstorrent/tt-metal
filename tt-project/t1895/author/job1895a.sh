@@ -89,4 +89,4 @@ exec nice -n 19 taskset -c $CPUS env -i PATH=/usr/bin:/bin HOME=$T/home LANG=C.U
   --prompt-file $T/in/$S-prompt.txt --image $T/in/$S-first.png --last-image $T/in/$S-last.png \
   --seed $K --height 768 --width 1344 --num-frames 243 --lift-min-duration \
   --hyperflow-src $SRC --model $T/model --weights $T/weights \
-  --threads $THREADS --noise-dir $T/noise-s$K --transformer-dtype float32 --block-progress 4 --yield-cmd "cat $T/stop"
+  --threads $THREADS --noise-dir $T/noise-s$K --transformer-dtype float32 --block-progress 4 --block-state ${BLOCK_STATE:-1} --yield-cmd "cat $T/stop"
