@@ -9,10 +9,11 @@
 // LLKMemDescriptor (L1 format + tile shape) as an NTTP and, where the op reads/writes L1, a buffer-descriptor base
 // (16B units) at init and L1 tile indices relative to it at execute. No DFB id, no host format tables.
 //
-// Init functions are noinline (one copy per descriptor set) and program ALL state their op reads: buffer descriptor
-// (fixed id per TDMA engine, ckernel_buf_desc.h), register formats, MOP. So no reconfig and no uninit:
-// on Quasar every op is re-initialised before it runs anyway. Execute functions and the once-per-kernel hw_configure
-// setups (24-52 B) are plain inline.
+// Unpack and pack init functions are noinline (one copy per descriptor set; pack firmware is tight). Math inits are
+// plain inline: on the math thread a noinline call blocks constant folding and costs more than it saves.
+// Init functions program ALL state their op reads: buffer descriptor (fixed id per TDMA engine, ckernel_buf_desc.h),
+// register formats, MOP. So no reconfig and no uninit: on Quasar every op is re-initialised before it runs anyway.
+// Execute functions and the once-per-kernel hw_configure setups (24-52 B) are plain inline.
 //
 // Register formats are the L1 format (no Quasar format-derivation table exists on device yet), so the compute layer
 // restricts 2.0 operands to 16-bit float formats, plus Float32 where it never enters SrcA/SrcB: unpack-to-dest copy and
@@ -163,7 +164,7 @@ inline void math_alu_formats(const DataFormat srca, const DataFormat srcb) {
 
 /** @brief Init for SrcA -> Dest datacopy of one tile of shape D.shape (ALU formats + MOP). */
 template <LLKMemDescriptor D, bool EN_32BIT_DEST>
-LLK_2_0_NOINLINE void math_datacopy_init() {
+inline void math_datacopy_init() {
     math_alu_formats<EN_32BIT_DEST>(D.format, D.format);
     _llk_math_eltwise_unary_datacopy_init_<DataCopyType::A2D, EN_32BIT_DEST>(
         D.shape.total_num_faces() * D.shape.face_r_dim /*num_rows_per_matrix*/, 1 /*num_matrices*/);
