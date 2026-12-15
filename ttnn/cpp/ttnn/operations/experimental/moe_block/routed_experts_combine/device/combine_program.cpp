@@ -1,3 +1,4 @@
+#include <cstdlib>
 // SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 //
 // SPDX-License-Identifier: Apache-2.0
@@ -167,7 +168,7 @@ tt::tt_metal::KernelHandle dm_kernel(
     const NamedArgs& options) {
     // dedicated NoCs, fixed per RISC: RISCV_0 on NoC1, RISCV_1 on NoC0
     tt::tt_metal::KernelDescriptor kernel_descriptor;
-    kernel_descriptor.kernel_source = std::string(kKernelDir) + file;
+    kernel_descriptor.kernel_source = std::string(std::getenv("GLM_PR2") ? "ttnn/cpp/ttnn/operations/experimental/moe_block/routed_experts_combine/device/kernels_pr2/" : kKernelDir) + file;
     kernel_descriptor.source_type = tt::tt_metal::KernelDescriptor::SourceType::FILE_PATH;
     kernel_descriptor.core_ranges = cores;
     // (the positional compile-time args are the accessor args only; the kernel's named args, then the combine's
@@ -975,7 +976,7 @@ CombineHandles add_combine_program(
         // by chip: its reader sends them as the first meta page, accumulator_reader.cpp /
         // combine_port_or_accumulator_reader.cpp)
         tt::tt_metal::KernelDescriptor compute_kernel;
-        compute_kernel.kernel_source = std::string(kKernelDir) + "compute/accumulator_compute.cpp";
+        compute_kernel.kernel_source = std::string(std::getenv("GLM_PR2") ? "ttnn/cpp/ttnn/operations/experimental/moe_block/routed_experts_combine/device/kernels_pr2/" : kKernelDir) + "compute/accumulator_compute.cpp";
         compute_kernel.source_type = tt::tt_metal::KernelDescriptor::SourceType::FILE_PATH;
         compute_kernel.core_ranges = aset;
         compute_kernel.named_compile_time_args = {

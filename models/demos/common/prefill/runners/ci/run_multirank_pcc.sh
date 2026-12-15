@@ -602,6 +602,7 @@ cleanup() {
     echo "==================== ranklog tails ===================="
     find "${RANKLOGS}" -type f | sort | while read -r f; do
       echo "---- ${f#"${RANKLOGS}"/} ----"
+      grep -aE "SC4CLK|CLOCKMODE" "$f" || true
       tail -n 40 "$f" 2>/dev/null || true
     done
     emit_summary
@@ -715,6 +716,8 @@ fi
 LAUNCH_MARK="${MR_DIR}/runner_launched"
 touch "${LAUNCH_MARK}"
 cd "${TTRUN_CWD}"
+SC4_LEG_ENV="unset GLM_PR2;"
+if [[ "${SC4_LEG}" == pr2 ]];then SC4_LEG_ENV="export GLM_PR2=1;";fi
 setsid python3 "${TTRUN_PY}" \
   --skip-executable-check \
   --tcp-interface "${TCP_INTERFACE}" \
@@ -723,7 +726,7 @@ setsid python3 "${TTRUN_PY}" \
   bash -lc "cd '${TT_METAL_HOME}'; \
     export PYTHONPATH=${CHILD_PYTHONPATH}; \
     export TT_METAL_PINNED_MEMORY_CACHE_LIMIT_BYTES=0; \
-    export PYTHONUNBUFFERED=1; \
+    ${SC4_LEG_ENV} export PYTHONUNBUFFERED=1; \
     export PREFILL_MANIFEST='${MANIFEST}'; \
     export PREFILL_CHUNK_SIZE=${CHUNK_SIZE}; \
     export PREFILL_ENABLE_MIGRATION=0; \

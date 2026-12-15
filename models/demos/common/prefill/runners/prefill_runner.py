@@ -1666,6 +1666,8 @@ def _serve_then_release(runtime, kv_caches, mesh_device, hf_config, layout, rank
 
 
 def main() -> None:
+    from models.demos.common.prefill.runners.sc4_clocks import start
+    start()
     signal.signal(signal.SIGTERM, _handle_sigterm)
     signal.signal(signal.SIGINT, _handle_sigterm)
     # Stacks on SIGUSR1 and an uncaught-exception marker for run_multirank_pcc.sh's watchdogs.
