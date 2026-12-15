@@ -278,6 +278,22 @@ jobs:
           git -C vllm-source fetch --depth 1 origin "refs/tags/v${VLLM_VERSION}"
           git -C vllm-source checkout --detach FETCH_HEAD
 
+      - name: Verify TTNN and model trace replay on the selected mesh
+        if: ${{ matrix.test-group.sampling-probe }}
+        timeout-minutes: 12
+        run: |
+          set -o pipefail
+          export OMP_NUM_THREADS=2
+          python3 -m pytest -vv -s -k "tp8 or test_full_vocab_layout" tests/ttnn/unit_tests/operations/reduce/test_full_vocab_sampling.py models/common/tests/test_full_vocab_sampler_device.py | tee output/ttnn-check.log
+          grep -q '16 passed' output/ttnn-check.log
+          python3 -m pytest -q models/common/tests/test_full_vocab_sampler.py models/ttt_compat/tests/test_full_vocab_decode.py
+
+      - name: Record sampling decisions in the CI server log
+        if: ${{ matrix.test-group.sampling-probe }}
+        run: |
+          echo "Metal $(git rev-parse HEAD), plugin $(git -C "$PLUGIN_DIR" rev-parse HEAD)"
+          python3 tests/pipeline_reorg/sampling_ci.py observe
+
       - name: 🚀 Run server
         timeout-minutes: 1
         run: |
@@ -507,6 +523,16 @@ jobs:
           echo "❌ Server did not become ready in time (${timeout_seconds}s)."
           echo "Check out the server log in a step below."
           exit 1
+
+      - name: Verify sampling routes and measure matched requests
+        if: ${{ matrix.test-group.sampling-probe }}
+        timeout-minutes: 10
+        run: |
+          set -o pipefail
+          python3 tests/pipeline_reorg/sampling_ci.py \
+            "${{ matrix.test-group.model }}" \
+            "${{ matrix.test-group.server-default-top-k }}" \
+            "${{ matrix.test-group.sampling-probe }}" | tee output/sampling-probe.log
 
       - name: 📐 Run benchmark
         timeout-minutes: ${{ matrix.test-group.benchmark-timeout }}
