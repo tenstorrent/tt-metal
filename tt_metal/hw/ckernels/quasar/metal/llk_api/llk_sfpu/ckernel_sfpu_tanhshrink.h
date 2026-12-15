@@ -146,9 +146,6 @@ inline void calculate_tanhshrink() {
             tanhshrink_fp32_two_rows();
             sfpi::dst_reg += 2;
         }
-        if constexpr (ITERATIONS % 2 == 0) {
-            return;
-        }
     }
     const sfpi::vFloat bq2 = 4.78515625e-02f, bq3 = -1.055908203125e-02f, bp0 = 6.2255859375e-02f;
     constexpr int kRows = (is_fp32_dest_acc_en && ITERATIONS > 1) ? ITERATIONS % 2 : ITERATIONS;

@@ -169,11 +169,11 @@ template <int ITERATIONS>
 inline void calculate_mish_fp32() {
 #pragma GCC unroll 4
     for (int d = 0; d < ITERATIONS / 2; d++) {
-        mish_fp32_rows<1>();
+        mish_fp32_rows<1 /*ROW1*/>();
         sfpi::dst_reg += 2;
     }
     if constexpr (ITERATIONS % 2) {
-        mish_fp32_rows<0>();
+        mish_fp32_rows<0 /*ROW1*/>();
         sfpi::dst_reg++;
     }
 }
