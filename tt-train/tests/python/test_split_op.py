@@ -143,4 +143,10 @@ def test_split_matches_slices(shape, sizes, dim):
     slice_chunks, slice_grad = run(via_slices)
     for sc, lc in zip(split_chunks, slice_chunks):
         np.testing.assert_array_equal(sc, lc)  # pure copy -> bit-exact
-    np.testing.assert_allclose(split_grad, slice_grad, rtol=1e-3, atol=1e-3)
+    # Both backwards move the same chunk gradients (slice adds zeros, x + 0), so they must match bit for bit.
+    np.testing.assert_array_equal(split_grad, slice_grad)
+    # Chunk i's gradient is (i + 1) / numel(chunk i): catches a bug both paths would share, such as a zero gradient.
+    want = np.concatenate(
+        [np.full(c.shape, (i + 1) / c.size, dtype=np.float32) for i, c in enumerate(split_chunks)], axis=dim
+    )
+    np.testing.assert_allclose(split_grad, want, rtol=1e-2, atol=0)
