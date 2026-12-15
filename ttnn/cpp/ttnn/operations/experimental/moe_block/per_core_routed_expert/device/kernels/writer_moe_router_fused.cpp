@@ -55,6 +55,11 @@ constexpr uint32_t CORES_AT = 2;  // common args: [routing, counts, the cores' N
 constexpr bool split_select = get_named_compile_time_arg_val("split_select") != 0;
 constexpr uint32_t sem_reserved = get_named_compile_time_arg_val("sem_reserved");
 constexpr uint32_t sem_selected = get_named_compile_time_arg_val("sem_selected");
+// group_max: the compute kernel's group maxima (cb_gmax, a tile per unit) narrow the scan (select_row_gm);
+// select_cache: the L0 data cache on during the scan
+constexpr bool group_max = get_named_compile_time_arg_val("group_max") != 0;
+constexpr bool select_cache = get_named_compile_time_arg_val("select_cache") != 0;
+constexpr uint32_t cb_gmax = get_named_compile_time_arg_val("cb_gmax");
 
 constexpr uint32_t TILE_WORDS = 1024;  // fp32 tile
 constexpr uint32_t ROUTING_TILE_BYTES = 2048;  // UINT16 tile
@@ -159,6 +164,9 @@ void kernel_main() {
             DeviceZoneScopedN("RT-WAIT-SCORES");
             cbo.wait_front(ET);
             cbo2.wait_front(ET);
+            if constexpr (group_max) {
+                CircularBuffer(cb_gmax).wait_front(1);
+            }
         }
         {
             DeviceZoneScopedN("RT-WAIT-SEL");
@@ -169,21 +177,40 @@ void kernel_main() {
         // plain loads after the fence (the pages are not written while this unit holds them)
         const uint32_t* scores = reinterpret_cast<const uint32_t*>(cbo.get_read_ptr());
         const uint32_t* biased = reinterpret_cast<const uint32_t*>(cbo2.get_read_ptr());
+        const uint32_t* gmax =
+            group_max ? reinterpret_cast<const uint32_t*>(CircularBuffer(cb_gmax).get_read_ptr()) : nullptr;
         volatile tt_l1_ptr uint32_t* selected = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(cbsel.get_write_ptr());
         volatile tt_l1_ptr uint32_t* ids = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(ids_l1 + (n % 2) * IDS_BYTES);
         if constexpr (split_select) {
             // the reader selects rows 0-15 (into the same selected tiles and ids): it may start now
             noc_semaphore_set(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(sem_reserved)), n + 1);
             asm volatile("fence" ::: "memory");
-            moe_fused_select::select_rows<ET, top_k>(scores, biased, 16, 32, valid, head * num_experts, selected, ids);
+            if constexpr (select_cache) {
+                moe_fused_select::l0_cache_on();
+            }
+            moe_fused_select::select_rows<ET, top_k>(
+                scores, biased, 16, 32, valid, head * num_experts, selected, ids, gmax);
+            if constexpr (select_cache) {
+                moe_fused_select::l0_cache_off();
+            }
             noc_semaphore_wait_min(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(sem_selected)), n + 1);
         } else {
-            moe_fused_select::select_rows<ET, top_k>(scores, biased, 0, 32, valid, head * num_experts, selected, ids);
+            if constexpr (select_cache) {
+                moe_fused_select::l0_cache_on();
+            }
+            moe_fused_select::select_rows<ET, top_k>(
+                scores, biased, 0, 32, valid, head * num_experts, selected, ids, gmax);
+            if constexpr (select_cache) {
+                moe_fused_select::l0_cache_off();
+            }
         }
         asm volatile("fence" ::: "memory");  // the stores reach L1 before the pages are handed on
         cbsel.push_back(top_k);
         cbo.pop_front(ET);
         cbo2.pop_front(ET);
+        if constexpr (group_max) {
+            CircularBuffer(cb_gmax).pop_front(1);
+        }
         if (n > 0) {
             write_unit(u - 1, (n - 1) % 2, n - 1);
         }

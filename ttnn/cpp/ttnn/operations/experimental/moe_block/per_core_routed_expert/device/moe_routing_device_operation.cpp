@@ -229,6 +229,11 @@ bool router_split_select_requested() {
     return v == nullptr || std::string_view(v) != "0";
 }
 
+uint32_t router_select_opts_requested() {
+    const char* v = std::getenv("MOE_ROUTER_SELECT_OPTS");
+    return v == nullptr ? 0u : static_cast<uint32_t>(std::strtoul(v, nullptr, 0)) & 3u;
+}
+
 bool router_topk_fused_supported(
     const Tensor& x, const Tensor& gate, uint32_t top_k, bool apply_sigmoid, CoreCoord grid_size) {
     const auto& xs = x.padded_shape();
@@ -271,9 +276,11 @@ ProgramDescriptor router_fused_descriptor(
     const uint32_t sub_tiles = std::min(FUSED_SUB_TILES, expert_tiles);
     const uint32_t top_k = op.top_k;
     constexpr uint32_t NG = moe_router::kGatePieces, NX = moe_router::kXPieces;
+    // the selection narrowed by group maxima (a tile per unit buffer; the biased tiles fill the 8 fp32 dest tiles)
+    const bool group_max = (op.select_opts & 2u) != 0 && expert_tiles <= 8 && top_k <= TILE_DIM;
     // (the packing staging; with ranks every unit's routing tiles and the column phase's words stay in L1)
     const uint64_t pack_bytes =
-        (pack_rest.has_value() ? uint64_t{d_tiles} * BF16_TILE : 0) +
+        (group_max ? 2ull * FP32_TILE : 0) + (pack_rest.has_value() ? uint64_t{d_tiles} * BF16_TILE : 0) +
         (op.index_ranks ? (tt::div_up(heads * row_tiles, grid.num_cores) - 1) * tt::div_up(3 * op.top_k, TILE_DIM) *
                                   (TILE_DIM * TILE_DIM * 2) +
                               2 * tt::round_up(heads * experts, 16u) * 4 + (grid.num_cores + 1) * 64
@@ -297,10 +304,14 @@ ProgramDescriptor router_fused_descriptor(
         CB_SCALE,
         CB_STAGING,
         CB_PACK,
+        CB_GMAX,
         CB_SCORES = 16,
         CB_BIASED,
         CB_WEIGHTS
     };
+    if (group_max) {
+        add_cb(desc, grid.cores, CB_GMAX, buffers, tt::DataFormat::Float32, FP32_TILE);
+    }
     add_cb(desc, grid.cores, CB_X, 2 * d_tiles, tt::DataFormat::Float16_b, BF16_TILE);
     add_cb(desc, grid.cores, CB_K0, 2, tt::DataFormat::Float32, FP32_TILE);
     add_cb(desc, grid.cores, CB_GATE, NG * d_tiles * expert_tiles, tt::DataFormat::Float16_b, BF16_TILE);
@@ -383,6 +394,9 @@ ProgramDescriptor router_fused_descriptor(
         {"sem_selected", sem_selected},
         {"ids_offset", (ranks ? max_units : 1) * routing_tiles * (TILE_DIM * TILE_DIM * 2)},
         {"score_buffers", buffers},
+        {"group_max", group_max ? 1u : 0u},
+        {"select_cache", (op.select_opts & 1u) != 0 ? 1u : 0u},
+        {"cb_gmax", CB_GMAX},
     };
     if (pack_rest.has_value()) {
         TT_FATAL(pack_rest_units > 0, "moe_router: pack_rest_units must be > 0");
@@ -417,7 +431,8 @@ ProgramDescriptor router_fused_descriptor(
         "compute_moe_router_fused.cpp",
         grid,
         named,
-        compute_config(MathFidelity::LoFi, true, {CB_K0, CB_BIAS, CB_SELECTED, CB_SCALE}));
+        group_max ? compute_config(MathFidelity::LoFi, true, {CB_K0, CB_BIAS, CB_SELECTED, CB_SCALE, CB_BIASED})
+                  : compute_config(MathFidelity::LoFi, true, {CB_K0, CB_BIAS, CB_SELECTED, CB_SCALE}));
 
     desc.kernels.push_back(std::move(reader));
     desc.kernels.push_back(std::move(writer));
@@ -501,6 +516,9 @@ ProgramDescriptor router_scores_descriptor(
         {"cb_staging", CB_SCORES},
         {"ids_offset", 0u},
         {"score_buffers", 1u},
+        {"group_max", 0u},
+        {"select_cache", 0u},
+        {"cb_gmax", 0u},
         {"top_k", 1u},
         {"num_experts", 1u},
         {"rows_per_head", 1u},
@@ -1400,7 +1418,8 @@ std::tuple<ttnn::Tensor, ttnn::Tensor> moe_router_scores(
             .apply_sigmoid = apply_sigmoid,
             .top_k = top_k,
             .route_scale = route_scale,
-            .split_select = top_k > 0 && pc::router_split_select_requested()},
+            .split_select = top_k > 0 && pc::router_split_select_requested(),
+            .select_opts = top_k > 0 ? pc::router_select_opts_requested() : 0u},
         Op::tensor_args_t{.x = x, .gate = gate, .bias = bias});
 }
 

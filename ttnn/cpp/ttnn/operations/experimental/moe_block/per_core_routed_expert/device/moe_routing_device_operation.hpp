@@ -34,11 +34,14 @@ struct MoeRouterScoresDeviceOperation {
         bool index_ranks = false;
         // with top_k > 0: both data-movement RISCs select (rows 0-15 / 16-31 of each unit); MOE_ROUTER_SPLIT_SELECT=1
         bool split_select = false;
+        // with top_k > 0, MOE_ROUTER_SELECT_OPTS bits: 1 the selection's scan with the L0 data cache on, 2 the scan
+        // narrowed by the SFPU's group maxima (router_select_opts_requested)
+        uint32_t select_opts = 0;
 
-        static constexpr auto attribute_names =
-            std::forward_as_tuple("apply_sigmoid", "top_k", "route_scale", "index_ranks", "split_select");
+        static constexpr auto attribute_names = std::forward_as_tuple(
+            "apply_sigmoid", "top_k", "route_scale", "index_ranks", "split_select", "select_opts");
         auto attribute_values() const {
-            return std::forward_as_tuple(apply_sigmoid, top_k, route_scale, index_ranks, split_select);
+            return std::forward_as_tuple(apply_sigmoid, top_k, route_scale, index_ranks, split_select, select_opts);
         }
     };
     struct tensor_args_t {
@@ -68,6 +71,11 @@ tt::tt_metal::ProgramDescriptor router_scores_descriptor(
 // MOE_ROUTER_SPLIT_SELECT=1 (read per call; an op attribute, in the hash): the fused router's selection on both
 // data-movement RISCs.
 bool router_split_select_requested();
+
+// MOE_ROUTER_SELECT_OPTS (read per call; an op attribute, in the hash; default 0): bit 0 the fused router's selection
+// scans with the data-movement RISC's L0 data cache on, bit 1 it scans only the groups at or above the SFPU's group
+// maxima threshold (bit-identical selection).
+uint32_t router_select_opts_requested();
 
 // Whether the fused router (scores + top-k + weights in one program) runs this shape on grid_size's cores: sigmoid
 // scores, top_k <= 16, its CBs (the whole head's gate pieces resident) within L1.

@@ -56,5 +56,20 @@ inline void moe_router_split() {
     }
 }
 
+// slot 0 = the lanewise max over slots 0 .. N - 1 (fp32 bits in the sign-magnitude total order of SFPSWAP: -NaN <
+// -Inf < ... < -0 < +0 < ... < +NaN, the order of moe_fused_select::order_key); values move unchanged
+template <uint32_t N>
+inline void moe_router_group_max() {
+#pragma GCC unroll 2
+    for (int p = 0; p < 32; ++p) {
+        sfpi::vFloat a = sfpi::dst_reg[p];
+#pragma GCC unroll 8
+        for (uint32_t t = 1; t < N; ++t) {
+            a = sfpi::max(a, sfpi::vFloat(sfpi::dst_reg[t * 32 + p]));
+        }
+        sfpi::dst_reg[p] = a;
+    }
+}
+
 }  // namespace ckernel::sfpu
 #endif

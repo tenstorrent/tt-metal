@@ -50,6 +50,12 @@ constexpr uint32_t num_cores = get_named_compile_time_arg_val("num_cores");
 constexpr uint32_t grid_y = get_named_compile_time_arg_val("grid_y");
 constexpr uint32_t top_k = get_named_compile_time_arg_val("top_k");
 constexpr uint32_t route_scale_bits = get_named_compile_time_arg_val("route_scale_bits");
+// group_max: per unit one fp32 tile of group maxima to cb_gmax ((row, c) = max of the biased scores of experts c,
+// c + 32, ...: the unit's ET biased tiles unpacked back to dest as fp32, lanewise SFPU max) for the selection's
+// threshold (moe_router_fused_select.hpp select_row_gm)
+constexpr bool group_max = get_named_compile_time_arg_val("group_max") != 0;
+constexpr uint32_t cb_gmax = get_named_compile_time_arg_val("cb_gmax");
+constexpr uint32_t score_buffers = get_named_compile_time_arg_val("score_buffers");
 
 constexpr uint32_t NX = moe_router::kXPieces;
 constexpr uint32_t GATE_TILES = moe_router::kGatePieces * DT * ET;
@@ -119,6 +125,28 @@ FORCE_INLINE void weights() {
     cbw.push_back(top_k);
     cbscale.pop_front(1);
     cbsel.pop_front(top_k);
+}
+
+// The core's n-th unit's group maxima. The biased tiles were pushed to the writer (it pops them after its selection,
+// which waits for this tile): the unpacker reads them where the packer put them (slot n % score_buffers of cb_biased,
+// whose read pointer the unpacker never moves) once its own count of them says they are in.
+FORCE_INLINE void group_maxima(uint32_t n) {
+    static_assert(!group_max || ET <= 8,"the group maxima need the unit's biased tiles in the 8 fp32 dest tiles");
+    CircularBuffer cbgm(cb_gmax);
+    DeviceZoneScopedN("RC-GMAX");
+    cb_wait_front(cb_biased, ET);  // (unpacker: received - its own acked count)
+    cbgm.reserve_back(1);
+    reconfig_data_format_srca(cb_biased);
+    pack_reconfig_data_format(cb_gmax);
+    tile_regs_acquire();
+    copy_init(cb_biased);
+    for (uint32_t t = 0; t < ET; ++t) {
+        copy_tile(cb_biased, (n % score_buffers) * ET + t, t);
+    }
+    MATH((MOE_ROUTER_SFPU(moe_router_group_max<ET>)));
+    pack_to(0, cb_gmax);
+    cbgm.push_back(1);
+    UNPACK((get_local_cb_interface(cb_biased).tiles_acked += ET));  // this thread's count only: the writer pops
 }
 
 }  // namespace
@@ -260,6 +288,9 @@ void kernel_main() {
         cbo.push_back(ET);
         cbo2.push_back(ET);
         cbp.pop_front(NX * DT);
+        if constexpr (group_max) {
+            group_maxima(u - start);
+        }
 
         // the previous unit's weights (the writer selects this unit's top-k meanwhile)
         if (u > start) {

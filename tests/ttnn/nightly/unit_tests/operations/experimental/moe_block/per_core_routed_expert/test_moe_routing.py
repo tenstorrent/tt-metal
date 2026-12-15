@@ -592,6 +592,55 @@ def test_moe_router_fused_topk(mesh_device, device_params, case):
             assert bool((ids[..., 0] % 2 == 0).all()) and bool((ids[..., 1] == ids[..., 0] + 1).all())
 
 
+@pytest.mark.parametrize("seed", [0, 1, 2, 3])
+@pytest.mark.parametrize("case", ci_subset(list(FUSED_CASES), {"magi2"}))
+@pytest.mark.parametrize("mesh_device, device_params", SINGLE_CHIP, indirect=["mesh_device", "device_params"])
+def test_moe_router_select_opts(mesh_device, device_params, case, seed):
+    """MOE_ROUTER_SELECT_OPTS (bit 0: the selection's scan with the L0 data cache on, bit 1: narrowed by the SFPU's
+    group maxima) gives the fused router's packed routing bit for bit, with one or both data-movement RISCs selecting,
+    on first runs and on program-cache hits."""
+    heads, tokens, d, experts, top_k, ties = FUSED_CASES[case]
+    gen = torch.Generator().manual_seed(100 + seed)
+    x = (torch.randn(heads, tokens, d, generator=gen) * 2).bfloat16()
+    if ties:
+        gate = (torch.randn(heads, d, experts // 2, generator=gen) * d**-0.5).repeat_interleave(2, dim=-1)
+        bias = (torch.randn(heads, experts // 2, generator=gen) * 0.05).repeat_interleave(2, dim=-1)
+    else:
+        gate = torch.randn(heads, d, experts, generator=gen) * d**-0.5
+        bias = torch.randn(heads, experts, generator=gen) * 0.05
+    gate_tt = ttnn.to_device(
+        ttnn.experimental.moe_block.prepare_moe_router_gate(ttnn.from_torch(gate, dtype=ttnn.float32)), mesh_device
+    )
+    x_tt = dev(mesh_device, x, ttnn.bfloat16, ttnn.TILE_LAYOUT)
+    bias_tt = dev(mesh_device, bias.unsqueeze(1), ttnn.float32, ttnn.TILE_LAYOUT)
+    names = ("MOE_ROUTER_FUSED_TOPK", "MOE_ROUTER_SPLIT_SELECT", "MOE_ROUTER_SELECT_OPTS")
+    old = {k: os.environ.get(k) for k in names}
+    got = {}
+    try:
+        for _ in range(2):  # the second round: program-cache hits
+            for split in ("0", "1"):
+                for opts in ("0", "1", "2", "3"):
+                    os.environ["MOE_ROUTER_FUSED_TOPK"] = "1"
+                    os.environ["MOE_ROUTER_SPLIT_SELECT"] = split
+                    os.environ["MOE_ROUTER_SELECT_OPTS"] = opts
+                    routing = ttnn.experimental.moe_block.moe_router_packed(
+                        x_tt, gate_tt, bias_tt, top_k, route_scale=4.9
+                    )
+                    got.setdefault((split, opts), []).append(ttnn.to_torch(routing).to(torch.int64) & 0xFFFF)
+    finally:
+        for k, v in old.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+    base = got[("0", "0")][0]
+    for key, runs in got.items():
+        for i, r in enumerate(runs):
+            diff = (r != base).any(-1)
+            assert torch.equal(r, base), f"split {key[0]} opts {key[1]} run {i}: {int(diff.sum())} rows differ"
+    logger.info(f"{case} seed {seed}: {len(got)} variants x 2 runs bit-identical")
+
+
 def test_deepseek_prefill_names():
     for name in (
         "per_core_routed_expert_moe",

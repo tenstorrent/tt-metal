@@ -440,6 +440,27 @@ class Layer:
         times["packed x all-gather (all of x)"] = t(lambda: self.gather_rows(x_packed))
         return times
 
+    def select_stage_times(self):
+        """The router's stages under each MOE_ROUTER_SELECT_OPTS value (same job), and the index's."""
+        x = self.x
+        x3 = ttnn.reshape(x, [HEADS_PER_DEVICE, self.rows, D])
+        x_first, x_rest = ops.moe_pack_rows_split(x, 1)
+        routing, _ = self.router_gather_rows(x, x_first, 2)
+        routing_all = self.gather_rows(ttnn.reshape(routing, [1, HEADS_PER_DEVICE, self.rows, 3 * TOP_K]))
+        t = lambda fn: traced_ms(self.mesh, fn)  # noqa: E731
+        router = lambda: ops.moe_router_packed(x3, self.gate, self.bias, TOP_K, route_scale=ROUTE_SCALE)  # noqa: E731
+        router_ag = lambda: self.router_gather_rows(x, x_first, 2)  # noqa: E731
+        times = {}
+        for r in range(2):
+            for opts in ("0", "1", "2", "3"):
+                env = {"MOE_ROUTER_SELECT_OPTS": opts}
+                times[f"packed router, select opts {opts} (round {r})"] = t(with_env(env, router))
+                times[f"packed router + x[:1] all-gather, select opts {opts} (round {r})"] = t(with_env(env, router_ag))
+        times["index + x[1:] all-gather"] = t(lambda: self.index_gather_rows(routing_all, x_rest))
+        times["index alone"] = t(lambda: self.index(routing_all))
+        times["x[1:] all-gather alone"] = t(lambda: self.gather_rows(x_rest))
+        return times
+
     def to_host(self, out):
         dims = [None, None]
         dims[HEAD_AXIS], dims[RING_AXIS] = 1, 2
@@ -520,6 +541,12 @@ VARIANTS = {
         ),
     ),
 }
+# the router selection's options (MOE_ROUTER_SELECT_OPTS: 1 the L0 data cache, 2 group maxima, 3 both)
+for _name, _opts in (("split_fuse_sc", "1"), ("split_fuse_gm", "2"), ("split_fuse_gc", "3")):
+    VARIANTS[_name] = with_env(
+        {"MOE_ROUTER_SELECT_OPTS": _opts},
+        lambda layer, x: layer.layer_split_front(x, split=1, num_workers_per_link=2, fuse_back=True),
+    )
 # the split stages timed with each split variant: (split, num_workers_per_link)
 SPLIT_STAGES = {
     "split_front": (1, 2),
@@ -550,6 +577,8 @@ def pcc_rmse(got, want):
         "split_fuse,split_fuse_ft,split_fuse_pr,split_fuse_ix,split_fuse_w6,split_fuse_pn,split_fuse_best",
         "split_fuse,split_fuse_pn,split_fuse_ft,split_fuse_ss,split_fuse_ss_pr,split_fuse_best",
         "split_fuse,split_fuse_pn,split_fuse_ss,split_fuse_sspn",
+        "split_fuse,split_fuse_sc,split_fuse_gm,split_fuse_gc",
+        "split_fuse,split_fuse_sc,split_fuse_gm,split_fuse_gc,stages",
     ],
     ids=[
         "baseline_stages",
@@ -562,6 +591,8 @@ def pcc_rmse(got, want):
         "frontab",
         "frontss",
         "frontkeep",
+        "selab",
+        "selstages",
     ],
 )
 # (7264 rows a device: one CFG sequence; 14528: MAGI-2's preview pass, both CFG sequences in one set of rows)
@@ -575,6 +606,8 @@ def pcc_rmse(got, want):
 def test_moe_layer_perf(mesh_device, device_params, rows, variants):
     layer = Layer(mesh_device, rows)
     names = variants.split(",")
+    want_select_stages = "stages" in names
+    names = [n for n in names if n != "stages"]
     ref = None
     outs = {}
     for name in names:
@@ -598,9 +631,11 @@ def test_moe_layer_perf(mesh_device, device_params, rows, variants):
         outs[name] = out
         ms = traced_ms(mesh_device, lambda: fn(layer, layer.x))
         logger.info(f"MOE LAYER {name}: {ms:.3f} ms per layer ({msg})")
-    if variants == "base":
+    if want_select_stages:
+        stages = layer.select_stage_times()
+    elif variants == "base":
         stages = layer.stage_times()
-    elif "split_fuse_best" in names or "split_fuse_sspn" in names:  # layer times only (rounds interleaved by the job)
+    elif "split_fuse_best" in names or "split_fuse_sspn" in names or "split_fuse_gc" in names:  # layer times only
         stages = {}
     elif "split_fuse_ft" in names:
         stages = layer.front_stage_times("split_fuse_rg" in names or "split_fuse_pr" in names)

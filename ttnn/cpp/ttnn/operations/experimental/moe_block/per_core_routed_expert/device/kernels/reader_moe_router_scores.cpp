@@ -50,6 +50,10 @@ void kernel_main() {
     constexpr uint32_t sel_top_k = get_named_compile_time_arg_val("top_k");
     constexpr uint32_t sel_experts = get_named_compile_time_arg_val("num_experts");
     constexpr uint32_t rows_per_head = get_named_compile_time_arg_val("rows_per_head");
+    // (writer_moe_router_fused.cpp: the group maxima narrow the scan; the L0 data cache on during it)
+    constexpr bool group_max = get_named_compile_time_arg_val("group_max") != 0;
+    constexpr bool select_cache = get_named_compile_time_arg_val("select_cache") != 0;
+    constexpr uint32_t cb_gmax = get_named_compile_time_arg_val("cb_gmax");
 
     constexpr uint32_t NG = moe_router::kGatePieces;
     constexpr uint32_t GATE_TILES = NG * d_tiles * group_tiles;
@@ -98,8 +102,19 @@ void kernel_main() {
             CircularBuffer(cb_staging).get_write_ptr() + ids_offset + (m % 2) * 32 * 16 * 4);
         const uint32_t t0 = (u % row_tiles) * 32;
         const uint32_t valid = rows_per_head <= t0 ? 0u : (rows_per_head - t0 < 32 ? rows_per_head - t0 : 32u);
+        // the group maxima: a tile per unit, slot m % score_buffers (the writer waited for it before signalling)
+        const uint32_t* gmax =
+            group_max ? reinterpret_cast<const uint32_t*>(
+                            CircularBuffer(cb_gmax).get_read_ptr() + (m % score_buffers) * 4096)
+                      : nullptr;
+        if constexpr (select_cache) {
+            moe_fused_select::l0_cache_on();
+        }
         moe_fused_select::select_rows<expert_tiles, sel_top_k>(
-            scores, biased, 0, 16, valid, (u / row_tiles) * sel_experts, selected, ids);
+            scores, biased, 0, 16, valid, (u / row_tiles) * sel_experts, selected, ids, gmax);
+        if constexpr (select_cache) {
+            moe_fused_select::l0_cache_off();
+        }
         asm volatile("fence" ::: "memory");
         noc_semaphore_set(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(sem_selected)), m + 1);
         asm volatile("fence" ::: "memory");
