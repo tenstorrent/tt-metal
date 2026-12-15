@@ -288,7 +288,7 @@ void DeviceManager::open_devices(const std::vector<ChipId>& device_ids) {
         } else {
             // configure_fabric normalizes an unset plane count to every available plane, so a configured fabric
             // already has at least one. Re-applying the config here with num_routing_planes=1 would, when the user
-            // asked for exactly one plane, reset the tensix/UDM/router settings and invalidate the system mesh.
+            // asked for exactly one plane, reset the tensix/router settings and invalidate the system mesh.
             TT_FATAL(
                 env_impl_.get_num_fabric_active_routing_planes() > 0,
                 "Fabric is enabled for dispatch but no routing planes are active");

@@ -30,7 +30,6 @@ uint32_t get_num_used_sender_channel_count(const Topology topology) {
 }
 
 uint32_t get_num_tensix_sender_channels(Topology topology, tt::tt_fabric::FabricTensixConfig fabric_tensix_config) {
-    // TODO: once we support inserting tensix as downstream in UDM mode, add back the channel count for UDM mode
     TT_FATAL(
         fabric_tensix_config == tt::tt_fabric::FabricTensixConfig::MUX,
         "get_num_tensix_sender_channels only supports MUX mode, got {}",

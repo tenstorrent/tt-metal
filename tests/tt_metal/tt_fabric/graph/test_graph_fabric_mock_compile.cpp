@@ -74,16 +74,12 @@ TEST_P(GraphFabricMockCompile, BuildsRoutersOnEveryChip) {
     mesh->close();
 }
 
-// Tensix mux and UDM fabrics aren't in the graph yet: the session falls back to the stock builder.
+// Tensix mux fabrics aren't in the graph yet: the session falls back to the stock builder.
 TEST_F(GraphFabricMockTest, TensixFabricsUseStockBuilder) {
     using namespace tt::tt_metal::distributed;
-    const std::vector<std::pair<FabricTensixConfig, FabricUDMMode>> modes = {
-        {FabricTensixConfig::DISABLED, FabricUDMMode::DISABLED},
-        {FabricTensixConfig::MUX, FabricUDMMode::DISABLED},
-        {FabricTensixConfig::UDM, FabricUDMMode::ENABLED}};
-    for (const auto& [tensix, udm] : modes) {
-        SetFabricConfig(
-            FabricConfig::FABRIC_2D, FabricReliabilityMode::STRICT_SYSTEM_HEALTH_SETUP_MODE, std::nullopt, tensix, udm);
+    for (const auto tensix : {FabricTensixConfig::DISABLED, FabricTensixConfig::MUX}) {
+        tt::tt_metal::MetalContext::instance().set_fabric_config(
+            FabricConfig::FABRIC_2D, FabricReliabilityMode::STRICT_SYSTEM_HEALTH_SETUP_MODE, std::nullopt, tensix);
         auto mesh = MeshDevice::create(MeshDeviceConfig(SystemMesh::instance().shape()));
         auto& fabric_context = tt::tt_metal::MetalContext::instance().get_control_plane().get_fabric_context();
         const bool graph = tensix == FabricTensixConfig::DISABLED && std::getenv("TT_FABRIC_GRAPH_STOCK") == nullptr;

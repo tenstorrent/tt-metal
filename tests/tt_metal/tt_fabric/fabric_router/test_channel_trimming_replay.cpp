@@ -516,7 +516,7 @@ TEST_P(ChannelTrimmingScenarioRulesTest, ResolvesExpectedLinkSettings) {
     constexpr std::size_t kVc0SenderChannels = 4;
     // Both ends of the link run on the same axis; only a torus ring axis starts with DA / ack on.
     const bool base_deadlock_avoidance = scenario.last_hop_on_ring_axis;
-    // An intra-mesh 2D link that is neither UDM nor a dispatch link.
+    // An intra-mesh 2D link that is not a dispatch link.
     constexpr bool allow_terminal_speedy_rx = true;
 
     const auto rows = expected_link_rows(scenario.capture);

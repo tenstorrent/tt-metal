@@ -62,9 +62,8 @@ constexpr bool has_vc1 = router_shape.has_vc1;  // ACTUAL_VC1_SENDER_CHANNELS > 
 constexpr bool has_vc2 = ACTUAL_VC2_SENDER_CHANNELS > 0;
 
 // Tensix mux mode (FabricTensixConfig::MUX): the fabric's mux of each direction feeds that router's worker channel with
-// everything for its link and takes the forwards of the other directions' routers. The host's flag is also set under
-// UDM, which is its own mode.
-constexpr bool tensix_mux_mode = fabric_tensix_extension_mux_mode && !udm_mode;
+// everything for its link and takes the forwards of the other directions' routers.
+constexpr bool tensix_mux_mode = fabric_tensix_extension_mux_mode;
 
 // Every count the router reads under stream_count_mask (fabric_common.h) must fit in the hardware's count.
 static_assert(stream_count_mask <= ((1u << REMOTE_DEST_WORDS_FREE_WIDTH) - 1));
@@ -254,8 +253,7 @@ struct CommandBuffers {
     //     in Tensix mux mode, whose downstreams are the muxes (the preset forms take a downstream router's credit
     //     register);
     //   - none with DPRINT or the watcher (their traffic shares them).
-    // Forwards also not where every path uses one NoC, or in UDM mode (the relay's stateless forwards share the data
-    // buffer).
+    // Forwards also not where every path uses one NoC.
 #if !defined(DEBUG_PRINT_ENABLED) && !defined(WATCHER_ENABLED)
     static constexpr bool presets = NUM_ACTIVE_ERISCS > 1;
     static constexpr bool one_erisc_forward_presets = is_wormhole_arch && NUM_ACTIVE_ERISCS == 1 && !tensix_mux_mode;
@@ -263,8 +261,7 @@ struct CommandBuffers {
     static constexpr bool presets = false;
     static constexpr bool one_erisc_forward_presets = false;
 #endif
-    static constexpr bool forward_presets =
-        (presets || one_erisc_forward_presets) && !FORCE_ALL_PATHS_TO_USE_SAME_NOC && !udm_mode;
+    static constexpr bool forward_presets = (presets || one_erisc_forward_presets) && !FORCE_ALL_PATHS_TO_USE_SAME_NOC;
 
     // The kinds of command, one bit each; each worker channel's credits are a kind of their own (WORKER_CREDITS << CH).
     enum Kind : uint32_t {
@@ -342,7 +339,6 @@ static_assert(
 //   - VC2 on 2D routers, with or without VC1: neighbour exchange (a worker channel into a receiver channel that only
 //     delivers);
 //   - Tensix mux mode on one ERISC, VC0 (the fabric's muxes feed the worker channel and take the forwards);
-//   - UDM on 2D meshes, one ERISC (packets for this chip go to the fabric's relay);
 //   - the speedy path (VC0 worker-only routers whose receiver channel only delivers: no decode, no admit);
 //   - the host's telemetry options: the perf recorder at low resolution and the dynamic stats;
 //   - channel trimming: the capture, and a replay's routers with channels compiled out (an ERISC left with nothing to

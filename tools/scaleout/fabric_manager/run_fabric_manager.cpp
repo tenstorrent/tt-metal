@@ -30,7 +30,6 @@ struct InputArgs {
     std::optional<std::string> reliability_mode = std::nullopt;
     std::optional<uint8_t> num_routing_planes = std::nullopt;
     std::optional<std::string> fabric_tensix_config = std::nullopt;
-    std::optional<std::string> fabric_udm_mode = std::nullopt;
     std::optional<std::string> mesh_shape = std::nullopt;
 };
 
@@ -61,9 +60,6 @@ InputArgs parse_input_args(const std::vector<std::string>& args_vec) {
     if (test_args::has_command_option(args_vec, "--fabric-tensix-config")) {
         input_args.fabric_tensix_config = test_args::get_command_option(args_vec, "--fabric-tensix-config");
     }
-    if (test_args::has_command_option(args_vec, "--fabric-udm-mode")) {
-        input_args.fabric_udm_mode = test_args::get_command_option(args_vec, "--fabric-udm-mode");
-    }
     if (test_args::has_command_option(args_vec, "--mesh-shape")) {
         input_args.mesh_shape = test_args::get_command_option(args_vec, "--mesh-shape");
     }
@@ -90,7 +86,6 @@ void print_usage_info() {
     std::cout << "  --reliability-mode: Fabric reliability mode (STRICT_SYSTEM_HEALTH_SETUP_MODE, etc.)" << std::endl;
     std::cout << "  --num-routing-planes: Number of routing planes" << std::endl;
     std::cout << "  --fabric-tensix-config: Fabric tensix configuration (DISABLED, MUX)" << std::endl;
-    std::cout << "  --fabric-udm-mode: Fabric UDM mode (DISABLED, ENABLED)" << std::endl;
     std::cout << "  --initialize-fabric: Initialize fabric configuration" << std::endl;
     std::cout << "  --mesh-shape: Mesh shape in ROWxCOL or ROW,COL format (e.g., 8x4 or 8,4)" << std::endl;
     std::cout << "  --terminate-fabric: Terminate fabric configuration" << std::endl;
@@ -147,11 +142,6 @@ int main(int argc, char* argv[]) {
                 enchantum::cast<tt::tt_fabric::FabricTensixConfig>(input_args.fabric_tensix_config.value());
         }
 
-        std::optional<tt::tt_fabric::FabricUDMMode> fabric_udm_mode_enum = std::nullopt;
-        if (input_args.fabric_udm_mode.has_value()) {
-            fabric_udm_mode_enum = enchantum::cast<tt::tt_fabric::FabricUDMMode>(input_args.fabric_udm_mode.value());
-        }
-
         // Parse mesh shape
         std::string mesh_shape_str = input_args.mesh_shape.value();
         size_t delimiter_pos = mesh_shape_str.find('x');
@@ -179,7 +169,6 @@ int main(int argc, char* argv[]) {
                 reliability_mode_enum,
                 input_args.num_routing_planes,
                 fabric_tensix_config_enum,
-                fabric_udm_mode_enum,
                 tt::tt_fabric::FabricManagerMode::INIT_FABRIC,
                 mesh_shape,
                 input_args.output_path);
@@ -191,7 +180,6 @@ int main(int argc, char* argv[]) {
                 reliability_mode_enum,
                 input_args.num_routing_planes,
                 fabric_tensix_config_enum,
-                fabric_udm_mode_enum,
                 tt::tt_fabric::FabricManagerMode::TERMINATE_FABRIC,
                 mesh_shape,
                 input_args.output_path);

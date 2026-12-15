@@ -9,7 +9,6 @@ from typing import Optional, List
 import ttnn
 from loguru import logger
 
-
 # TODO: Device = ttnn._ttnn.Device
 Device = ttnn._ttnn.multi_device.MeshDevice
 DispatchCoreType = ttnn._ttnn.device.DispatchCoreType
@@ -29,16 +28,36 @@ disable_asynchronous_slow_dispatch = ttnn._ttnn.device.disable_asynchronous_slow
 is_asynchronous_slow_dispatch_enabled = ttnn._ttnn.device.is_asynchronous_slow_dispatch_enabled
 
 
+_UNSET = object()
+
+
 class DispatchCoreConfig(_DispatchCoreConfig):
+    """A cluster/arch-aware dispatch-core configuration.
+
+    Args:
+        type: The dispatch core type. Resolved from the cluster when ``None``.
+        axis: The dispatch core axis. Resolved from the architecture when ``None``.
+        fabric_tensix_config: Deprecated. With ``FabricTensixConfig.MUX`` the dispatch axis on Blackhole is ROW.
+
+            .. deprecated:: 0.85
+               Drop the argument; the fabric's Tensix extension is going away.
+    """
+
     def __init__(
         self,
         type: Optional[DispatchCoreType] = None,
         axis: Optional[DispatchCoreAxis] = None,
-        fabric_tensix_config=None,
+        fabric_tensix_config=_UNSET,
     ):
-        resolved_config = ttnn._ttnn.device.create_dispatch_core_config(
-            type=type, axis=axis, fabric_tensix_config=fabric_tensix_config
-        )
+        if fabric_tensix_config is _UNSET:
+            resolved_config = ttnn._ttnn.device.create_dispatch_core_config(type=type, axis=axis)
+        else:
+            from ttnn._deprecation import warn_deprecated
+
+            warn_deprecated("the fabric_tensix_config argument of ttnn.DispatchCoreConfig", "a call without it")
+            resolved_config = ttnn._ttnn.device._create_dispatch_core_config_with_fabric_tensix_config(
+                type=type, axis=axis, fabric_tensix_config=fabric_tensix_config
+            )
         super().__init__(resolved_config.type, resolved_config.axis)
 
 

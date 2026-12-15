@@ -215,14 +215,6 @@ private:
         BuilderType builder_type,
         size_t variant_num_sender_channels);
 
-    /**
-     * Connect the local tensix builder to the erisc builder in UDM mode
-     * This sets up the receiver-to-relay connection for the local tensix relay interface
-     *
-     * @param tensix_builder The tensix builder to connect
-     */
-    void connect_to_local_tensix_builder(FabricTensixDatamoverBuilder& tensix_builder);
-
     // Compute-mesh specific state
     std::unique_ptr<FabricEriscDatamoverBuilder> erisc_builder_;
     std::optional<FabricTensixDatamoverBuilder> tensix_builder_;

@@ -222,14 +222,6 @@ std::string format_runtime_arg_label(RouterRuntimeArg arg, uint32_t vc, uint32_t
             return fmt::format("VC{}_DOWNSTREAM_EDGE_{}_LOCATION_INFO_ADDR", vc, index);
         case RouterRuntimeArg::TEARDOWN_SEMAPHORE:
             return fmt::format("VC{}_DOWNSTREAM_EDGE_{}_TEARDOWN_SEMAPHORE_ID", vc, index);
-        case RouterRuntimeArg::RELAY_PRESENT: return "RELAY_PRESENT";
-        case RouterRuntimeArg::RELAY_BUFFER_BASE: return "RELAY_BUFFER_BASE";
-        case RouterRuntimeArg::RELAY_NOC_X: return "RELAY_NOC_X";
-        case RouterRuntimeArg::RELAY_NOC_Y: return "RELAY_NOC_Y";
-        case RouterRuntimeArg::RELAY_REGISTRATION_ADDR: return "RELAY_REGISTRATION_ADDR";
-        case RouterRuntimeArg::RELAY_LOCATION_INFO_ADDR: return "RELAY_LOCATION_INFO_ADDR";
-        case RouterRuntimeArg::RELAY_FREE_SLOTS_STREAM_ID: return "RELAY_FREE_SLOTS_STREAM_ID";
-        case RouterRuntimeArg::RELAY_TEARDOWN_WORD: return "RELAY_TEARDOWN_WORD";
         case RouterRuntimeArg::INTER_DOMAIN_RELAY_BUFFER_BASE: return "INTER_DOMAIN_RELAY_BUFFER_BASE";
         case RouterRuntimeArg::INTER_DOMAIN_RELAY_NOC_X: return "INTER_DOMAIN_RELAY_NOC_X";
         case RouterRuntimeArg::INTER_DOMAIN_RELAY_NOC_Y: return "INTER_DOMAIN_RELAY_NOC_Y";

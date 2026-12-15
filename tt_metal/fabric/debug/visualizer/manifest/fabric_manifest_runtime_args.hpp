@@ -31,8 +31,8 @@ struct LabelledRuntimeArgs {
 };
 
 // The label of `arg`'s value for the part at `index`: a sender channel's for the sender arrays, a downstream edge's
-// (numbered from 1) on VC `vc` for the downstream block and the teardown semaphores, and unused for the relay's words.
-// For example DOWNSTREAM_BUFFER_BASE on VC 1 for edge 2 is "VC1_DOWNSTREAM_EDGE_2_BUFFER_BASE".
+// (numbered from 1) on VC `vc` for the downstream block and the teardown semaphores, and unused for the inter-domain
+// relay's words. For example DOWNSTREAM_BUFFER_BASE on VC 1 for edge 2 is "VC1_DOWNSTREAM_EDGE_2_BUFFER_BASE".
 std::string format_runtime_arg_label(RouterRuntimeArg arg, uint32_t vc, uint32_t index);
 
 // ERISC `erisc`'s router shape, which the kernel walks its runtime arguments by, read from its compile-time args

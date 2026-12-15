@@ -203,13 +203,12 @@ RealtimeProfilerEligibility evaluate_realtime_profiler_eligibility(IDevice* devi
         log_debug(
             tt::LogMetal,
             "Real-time profiler disabled on device {}: fabric tensix datamover is enabled "
-            "(FabricTensixConfig={}, FabricUDMMode={}), and fabric_mux_core() will drain the "
+            "(FabricTensixConfig={}), and fabric_mux_core() will drain the "
             "remaining dispatch-pool cores at fabric-init time. Reserving a tensix for the RT "
             "profiler on top of that tips the pool into exhaustion on small-pool chips. "
             "Disable the fabric tensix datamover to re-enable RT profiler.",
             device_id,
-            enchantum::to_string(fabric_tensix_config),
-            enchantum::to_string(metal.get_fabric_udm_mode()));
+            enchantum::to_string(fabric_tensix_config));
         return {};
     }
 

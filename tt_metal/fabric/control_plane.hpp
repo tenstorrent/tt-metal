@@ -407,7 +407,6 @@ public:
     FabricConfig get_fabric_config() const { return config_.fabric_config; }
     FabricReliabilityMode get_fabric_reliability_mode() const { return config_.reliability_mode; }
     FabricTensixConfig get_fabric_tensix_config() const { return config_.fabric_tensix_config; }
-    FabricUDMMode get_fabric_udm_mode() const { return config_.fabric_udm_mode; }
     FabricRouterConfig get_fabric_router_config() const { return config_.router_config; }
     FabricManagerMode get_fabric_manager_mode() const { return config_.fabric_manager; }
 
@@ -644,12 +643,6 @@ private:
         tt::tt_fabric::fabric_connection_info_t& tensix_connection_info,
         ChipId physical_chip_id,
         chan_id_t eth_channel_id) const;
-
-    // UDM-specific helper to write per-worker connection info to each worker core's L1
-    void write_udm_fabric_connections_to_tensix_cores(
-        ChipId physical_chip_id,
-        const tt::tt_fabric::tensix_fabric_connections_l1_info_t& fabric_mux_connections,
-        const tt::tt_fabric::tensix_fabric_connections_l1_info_t& fabric_dispatcher_connections) const;
 
     void assign_direction_to_fabric_eth_chan(
         const FabricNodeId& fabric_node_id, chan_id_t chan_id, RoutingDirection direction);

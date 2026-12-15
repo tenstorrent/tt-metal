@@ -67,12 +67,75 @@ def test_dispatch_core_config_constructor_rules(expect_error):
         with expect_error(
             Exception, "ROW dispatch core axis is not supported for blackhole arch unless fabric tensix MUX"
         ):
-            ttnn.DispatchCoreConfig(
-                axis=ttnn.DispatchCoreAxis.ROW, fabric_tensix_config=ttnn.FabricTensixConfig.DISABLED
-            )
-        assert (
-            ttnn.DispatchCoreConfig(fabric_tensix_config=ttnn.FabricTensixConfig.MUX).axis == ttnn.DispatchCoreAxis.ROW
+            ttnn.DispatchCoreConfig(axis=ttnn.DispatchCoreAxis.ROW)
+
+
+def test_deprecated_dispatch_core_config_fabric_tensix_config_argument(expect_error):
+    # Compatibility test: the fabric_tensix_config argument of ttnn.DispatchCoreConfig is deprecated but keeps working.
+    tensix_config = ttnn._ttnn.fabric.FabricTensixConfig
+    default_config = ttnn.DispatchCoreConfig()
+    with pytest.warns(FutureWarning, match="the fabric_tensix_config argument of ttnn.DispatchCoreConfig"):
+        config = ttnn.DispatchCoreConfig(fabric_tensix_config=tensix_config.DISABLED)
+    assert config.type == default_config.type
+    assert config.axis == default_config.axis
+
+    is_blackhole = "blackhole" in ttnn._ttnn.device.get_arch_name()
+    if is_blackhole:
+        with pytest.warns(FutureWarning, match="the fabric_tensix_config argument of ttnn.DispatchCoreConfig"):
+            with expect_error(
+                Exception, "ROW dispatch core axis is not supported for blackhole arch unless fabric tensix MUX"
+            ):
+                ttnn.DispatchCoreConfig(axis=ttnn.DispatchCoreAxis.ROW, fabric_tensix_config=tensix_config.DISABLED)
+        with pytest.warns(FutureWarning, match="the fabric_tensix_config argument of ttnn.DispatchCoreConfig"):
+            assert ttnn.DispatchCoreConfig(fabric_tensix_config=tensix_config.MUX).axis == ttnn.DispatchCoreAxis.ROW
+
+
+def test_deprecated_create_dispatch_core_config_fabric_tensix_config_argument():
+    # Compatibility test: the fabric_tensix_config argument of create_dispatch_core_config is deprecated but keeps working.
+    tensix_config = ttnn._ttnn.fabric.FabricTensixConfig
+    default_config = ttnn._ttnn.device.create_dispatch_core_config()
+    for value in (None, tensix_config.DISABLED):
+        with pytest.warns(
+            FutureWarning, match="the fabric_tensix_config argument of ttnn._ttnn.device.create_dispatch_core_config"
+        ):
+            config = ttnn._ttnn.device.create_dispatch_core_config(fabric_tensix_config=value)
+        assert config.type == default_config.type
+        assert config.axis == default_config.axis
+
+    if "blackhole" in ttnn._ttnn.device.get_arch_name():
+        with pytest.warns(
+            FutureWarning, match="the fabric_tensix_config argument of ttnn._ttnn.device.create_dispatch_core_config"
+        ):
+            config = ttnn._ttnn.device.create_dispatch_core_config(fabric_tensix_config=tensix_config.MUX)
+        assert config.axis == ttnn.DispatchCoreAxis.ROW
+
+
+def test_deprecated_fabric_tensix_and_udm_enums_warn_on_access():
+    # Compatibility test: ttnn.FabricTensixConfig and ttnn.FabricUDMMode are deprecated.
+    with pytest.warns(FutureWarning, match="ttnn.FabricTensixConfig is deprecated"):
+        tensix_config = ttnn.FabricTensixConfig
+    assert tensix_config.MUX is not None
+    with pytest.warns(FutureWarning, match="ttnn.FabricUDMMode is deprecated"):
+        udm_mode = ttnn.FabricUDMMode
+    assert udm_mode.DISABLED is not None
+
+
+def test_deprecated_set_fabric_config_tensix_and_udm_arguments(expect_error):
+    # Compatibility test: the old ttnn.set_fabric_config signature is deprecated but keeps working; UDM is removed.
+    tensix_config = ttnn._ttnn.fabric.FabricTensixConfig
+    udm_mode = ttnn._ttnn.fabric.FabricUDMMode
+    expected_warning = "the fabric_tensix_config and fabric_udm_mode arguments of ttnn.set_fabric_config"
+    with pytest.warns(FutureWarning, match=expected_warning):
+        ttnn.set_fabric_config(
+            ttnn.FabricConfig.DISABLED,
+            ttnn.FabricReliabilityMode.STRICT_INIT,
+            None,
+            tensix_config.DISABLED,
+            udm_mode.DISABLED,
         )
+    with pytest.warns(FutureWarning, match=expected_warning):
+        with expect_error(Exception, "Unified Datamovement mode has been removed"):
+            ttnn.set_fabric_config(ttnn.FabricConfig.FABRIC_1D, fabric_udm_mode=udm_mode.ENABLED)
 
 
 def test_manage_device():

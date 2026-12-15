@@ -724,7 +724,7 @@ struct FabricInfo {
     Routing routing = Routing1D{};
     // The registered name of the packet header type the run's routers use (packet_header_types.hpp).
     std::string packet_header;
-    // The bytes a packet's header takes: the type's size, plus the UDMControlFields that follow it in UDM mode.
+    // The bytes a packet's header takes: the size of the packet header type.
     size_t packet_header_size_bytes = 0;
     size_t max_payload_size_bytes = 0;
     size_t channel_buffer_size_bytes = 0;

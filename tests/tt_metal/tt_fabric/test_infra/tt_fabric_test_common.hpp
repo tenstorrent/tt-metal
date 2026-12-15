@@ -2198,12 +2198,11 @@ private:
         }
 
         // When no topology is specified, fabric_config is MGD_DEFAULT and the control plane resolves it per rank.
-        tt::tt_fabric::SetFabricConfig(
+        tt::tt_metal::MetalContext::instance().set_fabric_config(
             fabric_config,
             reliability_mode,
             std::nullopt,
             fabric_tensix_config,
-            tt::tt_fabric::FabricUDMMode::DISABLED,
             tt::tt_fabric::FabricManagerMode::DEFAULT,
             router_config);
 

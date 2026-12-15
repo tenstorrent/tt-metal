@@ -29,18 +29,18 @@ enum class FabricConfig : uint32_t {
     MGD_DEFAULT = 9  // The local mesh's default from its mesh graph descriptor dim_types; resolved when set
 };
 
-// tensix extension for fabric routers, used to build connections between worker - fabric router, upstream fabric router
-// - downstream fabric router.
+// DEPRECATED, will be removed: the fabric routers' Tensix extension. Pass it only through the deprecated
+// SetFabricConfig overload or FabricSettings::fabric_tensix_config. MUX still builds the fabric's mux kernels for the
+// deprecation window.
 enum class FabricTensixConfig : uint32_t {
     DISABLED = 0,  // not using tensix extension
     MUX = 1,       // using mux kernel as tensix extension
-    UDM = 2,       // in udm (unified datamovement) mode, we build both mux and relay kernels as tensix extension
 };
 
-// Unified Datamovement knob for configuring fabric with different parameters
+// DEPRECATED, will be removed: Unified Datamovement mode has been removed. Only DISABLED is accepted; ENABLED fails.
 enum class FabricUDMMode : uint32_t {
     DISABLED = 0,
-    ENABLED = 1,
+    ENABLED = 1,  // removed: rejected
 };
 
 // Fabric manager mode configuration
@@ -242,6 +242,9 @@ struct FabricSettings {
     tt_fabric::FabricReliabilityMode reliability_mode =
         tt_fabric::FabricReliabilityMode::STRICT_SYSTEM_HEALTH_SETUP_MODE;
     std::optional<uint8_t> num_routing_planes = std::nullopt;
+    // Deprecated, will be removed; leave both unset. Setting them warns or fails at runtime, by value:
+    // fabric_tensix_config = MUX still works, with a deprecation warning; fabric_udm_mode = ENABLED fails (UDM mode has
+    // been removed). Their DISABLED defaults are silent.
     tt_fabric::FabricTensixConfig fabric_tensix_config = tt_fabric::FabricTensixConfig::DISABLED;
     tt_fabric::FabricUDMMode fabric_udm_mode = tt_fabric::FabricUDMMode::DISABLED;
     tt_fabric::FabricManagerMode fabric_manager = tt_fabric::FabricManagerMode::DEFAULT;

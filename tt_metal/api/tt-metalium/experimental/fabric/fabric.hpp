@@ -181,8 +181,6 @@ tt::tt_metal::KernelHandle generate_erisc_datamover_kernel(const FabricEriscData
  * | fabric_config       | Fabric config to set             | FabricConfig           | Yes      |
  * | reliability_mode    | Reliability mode for fabric      | FabricReliabilityMode  | No       |
  * | num_routing_planes  | Number of routing planes         | optional<uint8_t>      | No       |
- * | fabric_tensix_config| Tensix fabric configuration      | FabricTensixConfig     | No       |
- * | fabric_udm_mode     | Unified DataMovement mode        | FabricUDMMode          | No       |
  * | fabric_manager      | Fabric manager mode              | FabricManagerMode      | No       |
  * | router_config       | Router-level configuration       | FabricRouterConfig     | No       |
  */
@@ -190,7 +188,20 @@ void SetFabricConfig(
     FabricConfig fabric_config,
     FabricReliabilityMode reliability_mode = FabricReliabilityMode::STRICT_SYSTEM_HEALTH_SETUP_MODE,
     std::optional<uint8_t> num_routing_planes = std::nullopt,
-    FabricTensixConfig fabric_tensix_config = FabricTensixConfig::DISABLED,
+    FabricManagerMode fabric_manager = FabricManagerMode::DEFAULT,
+    FabricRouterConfig router_config = FabricRouterConfig{});
+
+// Deprecated overload with the fabric's Tensix-extension and UDM knobs. FabricTensixConfig::MUX still builds the
+// fabric's mux kernels for the deprecation window; FabricUDMMode::ENABLED fails (UDM mode has been removed).
+[[deprecated(
+    "SetFabricConfig with FabricTensixConfig / FabricUDMMode is deprecated and will be removed: the fabric's Tensix "
+    "extension is going away and UDM mode has been removed. Replace with SetFabricConfig(fabric_config, "
+    "reliability_mode, num_routing_planes, fabric_manager, router_config), dropping the two arguments.")]]
+void SetFabricConfig(
+    FabricConfig fabric_config,
+    FabricReliabilityMode reliability_mode,
+    std::optional<uint8_t> num_routing_planes,
+    FabricTensixConfig fabric_tensix_config,
     FabricUDMMode fabric_udm_mode = FabricUDMMode::DISABLED,
     FabricManagerMode fabric_manager = FabricManagerMode::DEFAULT,
     FabricRouterConfig router_config = FabricRouterConfig{});

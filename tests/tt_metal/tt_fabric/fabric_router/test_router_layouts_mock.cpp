@@ -189,8 +189,6 @@ TEST_F(RouterLayoutMockTest, ManagedClientHasRouterLayouts) {
         FabricConfig::FABRIC_2D,
         FabricReliabilityMode::STRICT_SYSTEM_HEALTH_SETUP_MODE,
         std::nullopt,
-        FabricTensixConfig::DISABLED,
-        FabricUDMMode::DISABLED,
         FabricManagerMode::ENABLED);
     auto mesh = MeshDevice::create(MeshDeviceConfig(SystemMesh::instance().shape()));
     const auto& control_plane = MetalContext::instance().get_control_plane();

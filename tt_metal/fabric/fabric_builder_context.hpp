@@ -58,7 +58,7 @@ struct IntermeshVCConfig {
     bool requires_vc1 = false;                    // True if VC1 needed for intermesh
     bool requires_vc1_full_mesh = false;          // True if VC1 needed throughout mesh (not just edges)
     bool requires_vc1_mesh_pass_through = false;  // True if VC1 must support inter-mesh pass-through
-    bool requires_vc2 = false;                    // True if VC2 needed (Blackhole + 2D + no UDM/mux)
+    bool requires_vc2 = false;                    // True if VC2 needed (Blackhole + 2D + no mux)
     bool requires_host_rdma = false;              // TT_METAL_ENABLE_FABRIC_HOST_RDMA=1 to enable
     bool vc2_forwards = false;
     // TT_METAL_FABRIC_DISABLE_INTERMESH_VC=1: inter-mesh traffic lands on VC0 and goes only N or S from the

@@ -323,13 +323,20 @@ TEST(MetalEnv, QueryThenConfigureFabric) {
 
 TEST(MetalEnv, AccessorFabricConfigMatchesRequest) {
     MetalEnv env(wormhole_mock_descriptor());
-    env.configure_fabric(
-        {.fabric_config = tt_fabric::FabricConfig::FABRIC_1D_RING,
-         .fabric_udm_mode = tt_fabric::FabricUDMMode::ENABLED});
+    env.configure_fabric({.fabric_config = tt_fabric::FabricConfig::FABRIC_1D_RING});
 
     MetalEnvImpl& accessor = MetalEnvAccessor(env).impl();
     EXPECT_EQ(accessor.get_fabric_config(), tt_fabric::FabricConfig::FABRIC_1D_RING);
-    EXPECT_EQ(accessor.get_fabric_udm_mode(), tt_fabric::FabricUDMMode::ENABLED);
+}
+
+// Compatibility test: FabricSettings::fabric_udm_mode is deprecated, and Unified Datamovement mode has been removed.
+TEST(MetalEnv, ConfigureFabricRejectsUdmMode) {
+    MetalEnv env(wormhole_mock_descriptor());
+    EXPECT_THROW(
+        env.configure_fabric(
+            {.fabric_config = tt_fabric::FabricConfig::FABRIC_1D_RING,
+             .fabric_udm_mode = tt_fabric::FabricUDMMode::ENABLED}),
+        std::runtime_error);
 }
 
 // MGD_DEFAULT is resolved by the control plane from the mesh's dim_types and stored back as soon as the control plane

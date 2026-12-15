@@ -226,4 +226,3 @@ target_sources(unit_tests_ttnn_mock_allocator PRIVATE ${UNIT_TESTS_TTNN_MOCK_ALL
 setup_ttnn_test_target(unit_tests_ttnn_mock_allocator)
 
 add_subdirectory(multiprocess)
-add_subdirectory(udm)

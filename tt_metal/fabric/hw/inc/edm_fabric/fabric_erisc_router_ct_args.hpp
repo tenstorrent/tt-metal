@@ -42,7 +42,6 @@ constexpr tt::tt_fabric::RouterShape router_shape = tt::tt_fabric::read_router_s
 // Stream IDs (from named compile-time arguments; the per-channel and per-downstream tables are below)
 // ============================================================================
 constexpr uint32_t vc2_receiver_free_slots_stream_id = NAMED_CT_ARG("VC2_RECEIVER_FREE_SLOTS_STREAM_ID");
-constexpr uint32_t tensix_relay_local_free_slots_stream_id = NAMED_CT_ARG("TENSIX_RELAY_LOCAL_FREE_SLOTS_STREAM_ID");
 constexpr uint32_t MULTI_RISC_TEARDOWN_SYNC_STREAM_ID = NAMED_CT_ARG("MULTI_RISC_TEARDOWN_SYNC_STREAM_ID");
 constexpr uint32_t ETH_RETRAIN_LINK_SYNC_STREAM_ID = NAMED_CT_ARG("ETH_RETRAIN_LINK_SYNC_STREAM_ID");
 
@@ -259,10 +258,6 @@ constexpr std::array<std::array<uint32_t, NUM_DOWNSTREAM_ENTRIES_PER_VC>, MAX_NU
     }};
 // Remote channel info (always available; 0 when inactive)
 constexpr size_t remote_worker_sender_channel = NAMED_CT_ARG("REMOTE_WORKER_SENDER_CHANNEL");
-
-// UDM mode (always available; 0 when inactive)
-constexpr bool udm_mode = router_shape.udm_mode;
-constexpr uint32_t LOCAL_RELAY_NUM_BUFFERS = NAMED_CT_ARG("LOCAL_RELAY_NUM_BUFFERS");
 
 // ============================================================================
 // Channel allocations

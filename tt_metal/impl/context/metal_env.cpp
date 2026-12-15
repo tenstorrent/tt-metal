@@ -344,8 +344,6 @@ const tt_fabric::FabricRouterConfig& MetalEnvImpl::get_fabric_router_config() co
 
 tt_fabric::FabricTensixConfig MetalEnvImpl::get_fabric_tensix_config() const { return fabric_tensix_config_; }
 
-tt_fabric::FabricUDMMode MetalEnvImpl::get_fabric_udm_mode() const { return fabric_udm_mode_; }
-
 tt_fabric::FabricManagerMode MetalEnvImpl::get_fabric_manager() const { return fabric_manager_; }
 
 uint8_t MetalEnvImpl::get_num_fabric_active_routing_planes() const { return num_fabric_active_routing_planes_; }
@@ -358,6 +356,18 @@ void MetalEnvImpl::configure_fabric(const FabricSettings& fabric) {
         !control_plane_,
         "configure_fabric() is not allowed after the fabric topology has been materialized by get_system_mesh() or a "
         "create_* call. Configure fabric before those calls.");
+    TT_FATAL(
+        fabric.fabric_udm_mode == tt_fabric::FabricUDMMode::DISABLED,
+        "FabricSettings::fabric_udm_mode {} is not supported: Unified Datamovement mode has been removed",
+        static_cast<uint32_t>(fabric.fabric_udm_mode));
+    if (fabric.fabric_tensix_config != tt_fabric::FabricTensixConfig::DISABLED) {
+        log_warning(
+            tt::LogMetal,
+            "FabricSettings::fabric_tensix_config = {} is deprecated and will be removed: the fabric's Tensix "
+            "extension "
+            "is going away. Leave it unset.",
+            enchantum::to_string(fabric.fabric_tensix_config));
+    }
 
     if (fabric.fabric_config == tt_fabric::FabricConfig::DISABLED) {
         if (fabric.num_routing_planes.has_value()) {
@@ -382,7 +392,6 @@ void MetalEnvImpl::configure_fabric(const FabricSettings& fabric) {
     fabric_config_ = fabric.fabric_config;
     fabric_reliability_mode_ = fabric.reliability_mode;
     fabric_tensix_config_ = fabric.fabric_tensix_config;
-    fabric_udm_mode_ = fabric.fabric_udm_mode;
     fabric_manager_ = fabric.fabric_manager;
     fabric_router_config_ = fabric.router_config;
     fabric_mesh_id_ = fabric.mesh_id;
@@ -444,7 +453,6 @@ bool MetalEnvImpl::set_fabric_config(
     tt_fabric::FabricReliabilityMode reliability_mode,
     std::optional<uint8_t> num_routing_planes,
     tt_fabric::FabricTensixConfig fabric_tensix_config,
-    tt_fabric::FabricUDMMode fabric_udm_mode,
     tt_fabric::FabricManagerMode fabric_manager,
     tt_fabric::FabricRouterConfig router_config) {
     // Reject transitions that would reinitialize the control plane while devices are still open.
@@ -465,14 +473,12 @@ bool MetalEnvImpl::set_fabric_config(
                                         prev_fabric_config = fabric_config_,
                                         prev_reliability_mode = fabric_reliability_mode_,
                                         prev_tensix_config = fabric_tensix_config_,
-                                        prev_udm_mode = fabric_udm_mode_,
                                         prev_manager = fabric_manager_,
                                         prev_router_config = fabric_router_config_,
                                         prev_routing_planes = num_fabric_active_routing_planes_]() {
         fabric_config_ = prev_fabric_config;
         fabric_reliability_mode_ = prev_reliability_mode;
         fabric_tensix_config_ = prev_tensix_config;
-        fabric_udm_mode_ = prev_udm_mode;
         fabric_manager_ = prev_manager;
         fabric_router_config_ = prev_router_config;
         num_fabric_active_routing_planes_ = prev_routing_planes;
@@ -539,14 +545,13 @@ bool MetalEnvImpl::set_fabric_config(
     this->num_fabric_active_routing_planes_ = new_val;
 
     this->fabric_tensix_config_ = fabric_tensix_config;
-    this->fabric_udm_mode_ = fabric_udm_mode;
     this->fabric_manager_ = fabric_manager;
     this->fabric_router_config_ = router_config;
 
     if (control_plane_ != nullptr) {
         const auto prev_fabric_config = this->get_control_plane().get_fabric_config();
         // Reinitialization is still required unconditionally here (other fields such as
-        // fabric_tensix_config_/fabric_udm_mode_/fabric_router_config_ may have changed even when
+        // fabric_tensix_config_/fabric_router_config_ may have changed even when
         // fabric_config_ itself has not), but the log message should only claim a "change"
         // occurred when the fabric config value actually differs; otherwise this fires on every
         // call (e.g. repeated no-op calls from callers that always pass the same config) and
@@ -742,7 +747,6 @@ FabricSettings MetalEnvImpl::control_plane_config() const {
         .reliability_mode = fabric_reliability_mode_,
         .num_routing_planes = num_fabric_active_routing_planes_,
         .fabric_tensix_config = fabric_tensix_config_,
-        .fabric_udm_mode = fabric_udm_mode_,
         .fabric_manager = fabric_manager_,
         .router_config = fabric_router_config_,
         .mesh_id = fabric_mesh_id_,

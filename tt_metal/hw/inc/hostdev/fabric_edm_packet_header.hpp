@@ -28,10 +28,6 @@
 // NOLINTBEGIN(misc-unused-parameters)
 namespace tt::tt_fabric {
 
-// Helper for dependent static_assert that always evaluates to false
-template <class>
-inline constexpr bool always_false_v = false;
-
 enum TerminationSignal : uint32_t {
     KEEP_RUNNING = 0,
 
@@ -100,7 +96,7 @@ enum NocSendType : uint8_t {
     NOC_UNICAST_SCATTER_WRITE = 4,
     NOC_MULTICAST_WRITE = 5,       // mcast has bug
     NOC_MULTICAST_ATOMIC_INC = 6,  // mcast has bug
-    NOC_UNICAST_READ = 7,
+    NOC_UNICAST_READ = 7,          // reserved: no fabric mode builds unicast reads
     // Chip-multicast a single payload to non-contiguous colinear chips, writing a distinct
     // per-chip destination address (1D only). Unlike scatter (multiple addresses on one chip),
     // each address here belongs to a different chip along the sparse-multicast line.
@@ -358,7 +354,6 @@ static_assert(
 // NOLINTBEGIN(cppcoreguidelines-pro-type-member-init,hicpp-member-init)
 union NocCommandFields {
     NocUnicastCommandHeader unicast_write;
-    NocUnicastCommandHeader unicast_read;
     NocUnicastInlineWriteCommandHeader unicast_inline_write;
     NocMulticastCommandHeader mcast_write;
     NocUnicastAtomicIncCommandHeader unicast_seminc;
@@ -369,39 +364,6 @@ union NocCommandFields {
 };
 // NOLINTEND(cppcoreguidelines-pro-type-member-init,hicpp-member-init)
 static_assert(sizeof(NocCommandFields) == 40, "CommandFields size is not 40 bytes");
-
-struct UDMWriteControlHeader {
-    uint8_t src_chip_id;
-    uint16_t src_mesh_id;
-    uint8_t src_noc_x;
-    uint8_t src_noc_y;
-    uint8_t risc_id;
-    uint8_t transaction_id;
-    uint8_t posted;
-    uint8_t initial_direction;
-} __attribute__((packed));
-
-struct UDMReadControlHeader {
-    uint8_t src_chip_id;
-    uint16_t src_mesh_id;
-    uint8_t src_noc_x;
-    uint8_t src_noc_y;
-    uint32_t src_l1_address;
-    uint32_t size_bytes;
-    uint8_t risc_id;
-    uint8_t transaction_id;
-    uint8_t initial_direction;
-} __attribute__((packed));
-
-static_assert(sizeof(UDMWriteControlHeader) == 9, "UDMWriteControlHeader size is not 9 bytes");
-static_assert(sizeof(UDMReadControlHeader) == 16, "UDMReadControlHeader size is not 16 bytes");
-
-union UDMControlFields {
-    UDMWriteControlHeader write;
-    UDMReadControlHeader read;
-} __attribute__((packed));
-
-static_assert(sizeof(UDMControlFields) == 16, "UDMControlFields size is not 16 bytes");
 
 // TODO: wrap this in a debug version that holds type info so we can assert for field/command/
 // NOLINTBEGIN(cppcoreguidelines-pro-type-member-init,hicpp-member-init)
@@ -520,29 +482,6 @@ public:
         return *static_cast<Derived*>(this);
     }
 
-    Derived& to_noc_unicast_read(const NocUnicastCommandHeader& noc_unicast_command_header, size_t payload_size_bytes) {
-#if defined(KERNEL_BUILD) || defined(FW_BUILD)
-#ifndef UDM_MODE
-        static_assert(always_false_v<Derived>, "to_noc_unicast_read requires UDM mode / relay extension to be enabled");
-#endif
-        this->noc_send_type = NOC_UNICAST_READ;
-        auto noc_address_components = get_noc_address_components(noc_unicast_command_header.noc_address);
-        auto noc_addr = safe_get_noc_addr(
-            noc_address_components.first.x,
-            noc_address_components.first.y,
-            noc_address_components.second,
-            edm_to_local_chip_noc);
-        NocUnicastCommandHeader modified_command_header = noc_unicast_command_header;
-        modified_command_header.noc_address = noc_addr;
-
-        this->command_fields.unicast_read = modified_command_header;
-        this->payload_size_bytes = payload_size_bytes;
-#else
-        TT_THROW("Calling to_noc_unicast_read from host is unsupported");
-#endif
-        return *static_cast<Derived*>(this);
-    }
-
     Derived& to_noc_unicast_inline_write(const NocUnicastInlineWriteCommandHeader& noc_unicast_command_header) {
 #if defined(KERNEL_BUILD) || defined(FW_BUILD)
         this->noc_send_type = NOC_UNICAST_INLINE_WRITE;
@@ -634,28 +573,6 @@ public:
         this->payload_size_bytes = payload_size_bytes;
 #else
         TT_THROW("Calling to_noc_unicast_write from host is unsupported");
-#endif
-        return static_cast<volatile Derived*>(this);
-    }
-
-    volatile Derived* to_noc_unicast_read(
-        const NocUnicastCommandHeader& noc_unicast_command_header, size_t payload_size_bytes) volatile {
-#if defined(KERNEL_BUILD) || defined(FW_BUILD)
-#ifndef UDM_MODE
-        static_assert(always_false_v<Derived>, "to_noc_unicast_read requires UDM mode / relay extension to be enabled");
-#endif
-        this->noc_send_type = NOC_UNICAST_READ;
-        auto noc_address_components = get_noc_address_components(noc_unicast_command_header.noc_address);
-        auto noc_addr = safe_get_noc_addr(
-            noc_address_components.first.x,
-            noc_address_components.first.y,
-            noc_address_components.second,
-            edm_to_local_chip_noc);
-
-        this->command_fields.unicast_read.noc_address = noc_addr;
-        this->payload_size_bytes = payload_size_bytes;
-#else
-        TT_THROW("Calling to_noc_unicast_read from host is unsupported");
 #endif
         return static_cast<volatile Derived*>(this);
     }
@@ -1327,27 +1244,10 @@ struct get_max_num_hops<HybridMeshPacketHeaderT<RouteBufferSize>> {
 using HybridMeshPacketHeader = HybridMeshPacketHeaderT<>;
 static_assert(sizeof(HybridMeshPacketHeader) <= 128, "Configured 2D packet header exceeds the 128B allocation");
 
-struct UDMHybridMeshPacketHeader : public HybridMeshPacketHeader {
-    UDMControlFields udm_control;
-
-    // Override to return correct size for UDMHybridMeshPacketHeader
-    size_t get_payload_size_including_header() volatile const {
-        return get_payload_size_excluding_header() + sizeof(UDMHybridMeshPacketHeader);
-    }
-} __attribute__((packed, aligned(16)));
-static_assert(
-    sizeof(UDMHybridMeshPacketHeader) == sizeof(HybridMeshPacketHeader) + sizeof(UDMControlFields),
-    "UDMHybridMeshPacketHeader size must equal base + UDMControlFields");
 // NOLINTEND(cppcoreguidelines-pro-type-member-init,hicpp-member-init)
 
 // TODO: When we remove the 32B padding requirement, reduce to 16B size check
 static_assert(sizeof(PacketHeader) == 64, "sizeof(PacketHeader) is not equal to 64B");
-
-// Used to get the maximum number of hops that this packet header can support
-template <>
-struct get_max_num_hops<UDMHybridMeshPacketHeader> {
-    static constexpr uint32_t value = get_max_num_hops<HybridMeshPacketHeader>::value;
-};
 
 #define STRINGIFY(x) #x
 #define TOSTRING(x) STRINGIFY(x)
@@ -1356,47 +1256,6 @@ struct get_max_num_hops<UDMHybridMeshPacketHeader> {
 #define PACKET_HEADER_TYPE tt::tt_fabric::LowLatencyPacketHeader
 #define ROUTING_FIELDS_TYPE tt::tt_fabric::LowLatencyRoutingFields
 #else
-
-// Check if UDM_MODE is defined
-#ifdef UDM_MODE
-
-#if (                                                                \
-    ((ROUTING_MODE & (ROUTING_MODE_1D | ROUTING_MODE_LINE)) != 0) || \
-    ((ROUTING_MODE & (ROUTING_MODE_1D | ROUTING_MODE_RING)) != 0) || \
-    ((ROUTING_MODE & (ROUTING_MODE_1D | ROUTING_MODE_NEIGHBOR_EXCHANGE)) != 0))
-// 1D routing with UDM is not supported
-static_assert(false, "UDM mode does not support 1D routing - use 2D routing instead");
-
-#elif (                                                              \
-    ((ROUTING_MODE & (ROUTING_MODE_2D | ROUTING_MODE_MESH)) != 0) || \
-    ((ROUTING_MODE & (ROUTING_MODE_2D | ROUTING_MODE_TORUS)) != 0))
-// 2D routing with UDM
-#if defined(FABRIC_EXPRESS_ENABLED)
-// Express routing (on either axis) with UDM is not supported.
-//
-// UDM records the source's first-hop direction in the packet (udm_control.initial_direction) and uses
-// it to pick a downstream mux. The mux fabric is cardinal-only by construction --
-// NUM_DOWNSTREAM_MUX_CONNECTIONS is 3 ("all directions except self"), and the tensix builder skips Z
-// outright ("Skip Z direction - it's for 3D routing") -- so there is no Z mux to hand a packet to.
-// On an express mesh a first hop is often a chord, which would land in the zero-filled Z column of
-// direction_to_mux_index_map and be forwarded to mux 0: the wrong mux, silently.
-//
-// Supporting it means allocating a Z mux and widening NUM_DOWNSTREAM_MUX_CONNECTIONS to 4, which is a
-// tensix/mux builder change. Until then the combination is refused here rather than misrouting.
-static_assert(false, "UDM mode does not support express routing - the mux fabric is cardinal-only");
-#endif
-#if (ROUTING_MODE & ROUTING_MODE_LOW_LATENCY) != 0
-#define PACKET_HEADER_TYPE tt::tt_fabric::UDMHybridMeshPacketHeader
-#define ROUTING_FIELDS_TYPE tt::tt_fabric::LowLatencyMeshRoutingFields
-#else
-static_assert(false, "UDM mode requires LOW_LATENCY routing for 2D fabric");
-#endif
-
-#else
-static_assert(false, "non supported ROUTING_MODE with UDM: " TOSTRING(ROUTING_MODE));
-#endif
-
-#else  // UDM_MODE not defined - use default non-UDM headers
 
 #if (                                                                \
     ((ROUTING_MODE & (ROUTING_MODE_1D | ROUTING_MODE_LINE)) != 0) || \
@@ -1422,8 +1281,6 @@ static_assert(false, "non supported ROUTING_MODE with UDM: " TOSTRING(ROUTING_MO
 #else
 static_assert(false, "non supported ROUTING_MODE: " TOSTRING(ROUTING_MODE));
 #endif
-
-#endif  // UDM_MODE
 
 #endif  // ROUTING_MODE
 
