@@ -787,3 +787,42 @@ Next steps, in order:
    of order 6316; equal bytes)` and every later resume from `ref-<case>/RESUMED.txt`.
 4. As before: calibration per case (the watch), `finalwait` freezes RULE-v2-author at six `eps.json`, rows notes to
    ltx-rt-mac under 900 characters via `--reply`, o937 receipt, release the d26u08 hold entry when the pair has ended.
+
+## State at 12:45 PST 12-15 (run 7684, later part; this section wins over the next steps of the 12:35 section)
+
+- ex5 s46 ended 12:33 PST on yyz2-c31u02 (chain rc 0, DONE 12:32:58, 243 frames, authors-export.mp4). The watch
+  (calwatch2) logged its end at 12:35:58 and copies R to the rows rig on yyz2-c21u08, then starts its calibration
+  box run there. My own copy of its outputs to the project host: job `pull-ex5-s46` of run 7684
+  (`/home/smarton/fasth3/data/t1895-author/state/ex5-s46/out/`, then `LOCAL.sha256`).
+- yyz2-c31u02 handed back at 12:41 PST: release line to Quad filed as 073187d6b002fa30 (reply to 3a25638a2b0188fc;
+  it says the two result copies end by about 12:50 PST), `box-claim yyz2-c31u02 FastH3 --release` done (the list shows
+  the box free). NOTHING of ours starts or connects there until the coordinator passes on Quad's end note (Quad:
+  by 15:10 PST at the latest). For that: the wake probe has no ex5 line any more (7dc23bed1299), and the two ex5 lines
+  of `author/copy1895a.list` are commented out (1b62a56b0fc6; the per-forward copy job reads the list each round).
+  The patched ref1517.py and job1895a.sh are already on that box's rig (12:35 PST, manifest check passes).
+- Manifest: `tt-project/t1895/author/MANIFEST-ADDITIONS.json` (3f32173c3ec4) holds what the next bound manifest takes
+  over: the render tool's hashes before and from order 6316 and which render ran with which, the one resume so far
+  (ex2-s45, forward 1, after block 1, 12:24:55 PST, the proof) and the proof's hashes. Every later resume goes into
+  its `resumes` list from `ref-<case>/RESUMED.txt` before the manifest is bound.
+- Order 6316 (o949): receipt recorded 12:42 PST with the proof hashes and the commits.
+- Block copy to the project host: one state (1.67 GB) takes about 23 min, one at a time over both renders, so the
+  host copy of a render is 45-70 min behind; the on-box state is the first source for a resume.
+- o937 progress lines: the watch records one about every 2 h by itself (calib1895c.sh watch, every 6600 s) while it
+  has open cases (until 18:03 PST 12-16 at the latest); the next is due about 13:53 PST.
+
+Next steps, in order:
+1. After the coordinator has passed on Quad's end note (never before): on yyz2-c31u02
+   `box-claim yyz2-c31u02 FastH3 --what other --until <+4 h> --note "<decode of one author clip, cores 6-19>"` (from
+   /home/smarton/tt-buddy-work), then
+   `ttp detach --remote yyz2-c31u02 --dir /mnt/raid/smarton/fasth3-t1895/detach ref-ex5-s45d -- env CPUS=6-19 THREADS=14 bash /mnt/raid/smarton/fasth3-t1895/bin/chain1895a.sh ex5 45`
+   (14 threads is what binds: its six forwards were computed with 14; the core list may be any 14 of 6-31). Within
+   2 minutes of the loop's start `ref-ex5-s45/run.log` must say `read back` for each forward and never `computed
+   again` (if it does: stop it by its own process group and find out why). Then a one-case watch
+   `ttp detach calwatch-ex5s45 --idle-ok "waits on a CPU render" -- bash tt-project/t1895/author/calib1895c.sh watch "ex5-s45:yyz2-c31u02"`,
+   the line `yyz2-c31u02 <run> ref-ex5-s45d ex5-s45` in the probe's list, the ex5-s45 line of copy1895a.list back,
+   and at its end the hold entry released. Decode + export took 78 min on ex5 s46.
+2. A GONE wake: restart that render with the same CPUS and THREADS under a new job name; add the resume to
+   MANIFEST-ADDITIONS.json from RESUMED.txt.
+3. As before: calibration per case (the watch), `finalwait` (run 7675) freezes RULE-v2-author at six `eps.json`, rows
+   notes to ltx-rt-mac under 900 characters via `--reply`, o937 receipt, release the d26u08 hold entry when the pair
+   has ended (entry runs to 17:54 PST 12-16).
