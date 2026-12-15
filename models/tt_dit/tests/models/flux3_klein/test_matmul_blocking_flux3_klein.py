@@ -6,7 +6,7 @@ import pytest
 
 import ttnn
 from models.tt_dit.blocks.attention_opt import Attention
-from models.tt_dit.models.transformers.flux3_klein import matmul_configs_flux3_klein  # registers the grid entries
+from models.tt_dit.models.transformers.flux3_klein import matmul_configs_flux3_klein
 from models.tt_dit.utils import matmul
 from models.tt_dit.utils.matmul import get_agmm_config, get_matmul_config
 
@@ -21,12 +21,13 @@ def blocking(m, n):
 @pytest.mark.parametrize(
     ("m", "n", "expected"),
     [
-        (5120, 2304, (11, 8, 8)),  # 10 references, early stage (14x8x8 clashed)
-        (5120, 4608, (4, 8, 16)),  # 10 references, early stage (14x8x16 past L1)
-        (3200, 4608, (4, 8, 16)),  # 2048 + 2 references (9x8x16 past L1)
-        (9344, 4608, (4, 8, 16)),  # 4096 + 2 references (16x8x16)
+        (5120, 2304, (11, 8, 8)),
+        (5120, 4608, (4, 8, 16)),
+        (3200, 4608, (4, 8, 16)),
+        (9344, 4608, (4, 8, 16)),
         (9344, 2304, (11, 8, 8)),
     ],
+    ids=["10refs-early-qkv", "10refs-early-mlp", "2048-2refs-mlp", "4096-2refs-mlp", "4096-2refs-qkv"],
 )
 def test_overflowing_shapes_are_cut(m, n, expected):
     assert blocking(m, n) == expected
@@ -52,7 +53,8 @@ def test_every_m_fits(n):
         assert mb * kb + kb * nb + mb * nb <= 272, (m, n, mb, kb, nb)
 
 
-def agmm(m, n, tp):  # as the model calls it: QKV (N 9216 / TP) and MLP-in (N 18432 / TP, fused SwiGLU)
+# Calls get_agmm_config as the model does, for QKV (N 9216 / TP) and MLP-in (N 18432 / TP, fused SwiGLU).
+def agmm(m, n, tp):
     grid, c, workers = get_agmm_config(
         m,
         3072,
@@ -68,7 +70,8 @@ def agmm(m, n, tp):  # as the model calls it: QKV (N 9216 / TP) and MLP-in (N 18
 
 
 @pytest.fixture
-def shape_tables(monkeypatch):  # empty, as an import leaves them; a transformer registers its layout's entries
+def shape_tables(monkeypatch):
+    # Empty, as an import leaves them. A transformer registers its layout's entries.
     grid = dict(matmul.grid_12_9_configs)
     monkeypatch.setattr(matmul, "agmm_shape_configs", {})
     monkeypatch.setattr(matmul, "matmul_shape_configs", {})
@@ -95,7 +98,7 @@ def mm(m, k, n, grid):
     return c.M_block_size, c.K_block_size, c.N_block_size, (c.subblock_h, c.subblock_w)
 
 
-@pytest.mark.parametrize("sp, tp", [(8, 4), (4, 2), (2, 2)])  # SP8, DP4, DP8
+@pytest.mark.parametrize("sp, tp", [(8, 4), (4, 2), (2, 2)], ids=["sp8", "dp4", "dp8"])
 def test_each_layout_registers_only_its_entries(shape_tables, sp, tp):
     register(sp, tp)
     assert shape_tables == LAYOUT_TABLES.get((sp, tp), ({}, {}))

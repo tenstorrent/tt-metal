@@ -527,7 +527,8 @@ class ColParallelLinear(Module):
             else:
                 output = outputs[0]
         else:
-            M, K, N = x.padded_shape[-2], weight.padded_shape[-2], weight.padded_shape[-1]  # x may be gathered below
+            # Taken before x is gathered below.
+            M, K, N = x.padded_shape[-2], weight.padded_shape[-2], weight.padded_shape[-1]
             core_grid = get_matmul_core_grid(self.mesh_device)
 
             # Gather if needed here. Helps cleanup upstream code

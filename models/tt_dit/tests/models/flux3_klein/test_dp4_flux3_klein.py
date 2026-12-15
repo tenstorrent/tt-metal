@@ -210,11 +210,14 @@ def test_claim_pairs_frees_only_pairs_other_largest_size_layouts_used(monkeypatc
         ccl.used.update(keys)
 
     render(small, "small ring")
-    render(r0, "vae", "r0 ring")  # the smaller size's pair stays
-    assert freed == []
-    render(r1, "vae", "r1 ring")  # r1 has used nothing yet: every 4096 pair goes, this once
+    # The smaller size's pair stays.
     render(r0, "vae", "r0 ring")
-    render(r1, "vae", "r1 ring")  # from here on only the layout's own pairs churn; the shared pair stays
+    assert freed == []
+    # r1 has used nothing yet, so every 4096 pair goes this once.
+    render(r1, "vae", "r1 ring")
+    render(r0, "vae", "r0 ring")
+    # From here on only the layout's own pairs churn, and the shared pair stays.
+    render(r1, "vae", "r1 ring")
     assert sorted(freed) == sorted(["vae", "r0 ring", "r1 ring", "r0 ring"])
     assert ccl.live == {"small ring", "vae", "r1 ring"}
 
@@ -246,9 +249,11 @@ def test_a_size_switch_frees_only_pairs_other_sizes_used(monkeypatch) -> None:
         ccl.used.update(keys)
 
     render(k1, "shared", "1k ring")
-    render(k1t, "shared", "1k text")  # same size: nothing goes
+    # The size is the same, so nothing goes.
+    render(k1t, "shared", "1k text")
     assert freed == []
-    render(k2, "shared", "2k ring")  # every pair only 1024 used goes, re-created if 2048 needs it
+    # Every pair that only 1024 used goes, and is re-created if 2048 needs it.
+    render(k2, "shared", "2k ring")
     assert sorted(freed) == ["1k ring", "1k text", "shared"]
     render(k4, "4k ring")
     render(k1, "1k ring")

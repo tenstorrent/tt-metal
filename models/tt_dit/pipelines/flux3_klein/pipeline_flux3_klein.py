@@ -78,22 +78,20 @@ MULTI_REFERENCE_TOKEN_BUCKETS = tuple(
     n * MULTI_REFERENCE_MAX_PIXELS // DOWNSAMPLING_RATIO**2 for n in (1, 2, 4, MAX_REFERENCES)
 )
 WARMUP_PROMPT = "warmup"
-# Device memory across requests. Per-layout state outlives a request and is freed by these rules:
-# - transformer states (RoPE tables, modulation / row-gather indices; large, and host-built at 4096): an LRU of
-#   TRANSFORMER_STATE_CACHE_SIZE; at the largest size every other layout's state is freed first, since the reference
-#   encoder and the denoise need that DRAM;
-# - step traces (`trace`): one per transformer state, an LRU of TRACE_CACHE_SIZE, all released before anything
-#   long-lived is allocated, since a replay writes where its capture found free memory;
-# - CCL ping-pong pairs: kept per shape; the meshes in _FREE_CCL_BUFFERS_FROM_SIDE_BY_MESH_SHAPE free the pairs only
-#   other layouts of the size used, and `free_other_sizes` also frees other sizes' pairs and states.
+# Per-layout device state outlives a request. These rules free it:
+# - Transformer states hold the RoPE tables and the modulation and row-gather indices. They are large, and at 4096
+#   they are slow to build on the host. They are kept in an LRU of TRANSFORMER_STATE_CACHE_SIZE. At the largest size,
+#   every other layout's state is freed first, because the reference encoder and the denoise need that DRAM.
+# - Step traces (`trace`) are kept one per transformer state, in an LRU of TRACE_CACHE_SIZE. All of them are released
+#   before anything long-lived is allocated, because a replay writes where its capture found free memory.
+# - CCL ping-pong pairs are kept per shape. On the meshes in _FREE_CCL_BUFFERS_FROM_SIDE_BY_MESH_SHAPE, the pairs that
+#   only other layouts of the size used are freed. `free_other_sizes` also frees the pairs and states of other sizes.
 TRANSFORMER_STATE_CACHE_SIZE = 8
-# Traced requests (`trace`): denoise-step traces kept per pipeline (one per transformer state), and the trace region a
-# group mesh opens with for them
+# The number of denoise-step traces a pipeline keeps for traced requests, and the trace region a mesh opens with.
 TRACE_CACHE_SIZE = 8
 TRACE_REGION_BYTES = 1 << 30
-# Meshes whose pipelines free other layouts' CCL pairs (_free_unused_ccl_buffers), from this size on, where every
-# layout's pairs do not fit in DRAM together: (4, 2) groups (SP4 x TP2) from 4096, (2, 2) groups (SP2 x TP2) from 2048.
-# Smaller sizes and other meshes keep them.
+# The size from which a mesh's pipeline frees the CCL pairs of other layouts, because the pairs of every layout no
+# longer fit in DRAM together. Smaller sizes and other meshes keep all pairs.
 _FREE_CCL_BUFFERS_FROM_SIDE_BY_MESH_SHAPE = {(4, 2): 4096, (2, 2): 2048}
 
 
@@ -172,8 +170,11 @@ def prepare_reference(image: Image.Image) -> Image.Image:
 
 
 def prepare_multi_reference(image: Image.Image) -> Image.Image:
-    """BFL's reference of a multi-reference edit (pipeline.prepare_multi_reference): RGB, fitted under 1 MP (sides
-    floored), centre-cropped to the 16 px grid."""
+    """Prepares a reference as BFL's pipeline.prepare_multi_reference does.
+
+    The image is converted to RGB, scaled to fit under 1 MP with its sides floored, and centre-cropped to the 16 px
+    grid.
+    """
     image = ImageOps.exif_transpose(image).convert("RGB")
     width, height = image.size
     if width * height > MULTI_REFERENCE_MAX_PIXELS:
@@ -243,13 +244,19 @@ class Flux3KleinPipeline:
         free_other_sizes: bool = False,
         trace: bool = False,
     ) -> None:
-        """With ``upsample`` (default off: prompts encoded as given), the prompt
-        upsampler shares the first chip of ``mesh_device``, which must be opened with
-        upsampler_flux3_klein.SHARED_MESH_PARAMS, and every prompt is rewritten before it is encoded. With
-        ``free_other_sizes``, a request of another size than the last one frees the CCL pairs and transformer states
-        only other sizes used (rebuilt on their next request), so a (4, 2) group holds one size's working set, not every
-        size's. ``trace`` (default off: all eager) replays a traced denoise step for a text-only distilled request,
-        others run eager."""
+        """Builds the pipeline on ``mesh_device``.
+
+        ``upsample`` rewrites every prompt with the prompt upsampler before it is encoded. The upsampler shares the
+        first chip of ``mesh_device``, which must be opened with upsampler_flux3_klein.SHARED_MESH_PARAMS. It is off
+        by default, and prompts are then encoded as given.
+
+        ``free_other_sizes`` frees the CCL pairs and transformer states that only other sizes used whenever a request
+        changes size. They are rebuilt on their next request. This lets a (4, 2) group hold one size's working set
+        instead of every size's.
+
+        ``trace`` replays a traced denoise step for text-only distilled requests. It is off by default, and every
+        request then runs eager.
+        """
         self._upsampler_ranges = reserve_upsampler_ranges(mesh_device) if upsample else None
         self._device = mesh_device
         self._sp_axis = sp_axis
@@ -320,9 +327,9 @@ class Flux3KleinPipeline:
         self._free_other_sizes = free_other_sizes
         self._mask_cache: dict[tuple[int, int], ttnn.Tensor] = {}
         self._upsampler = Flux3KleinSharedUpsampler(mesh_device) if upsample else None
-        # `trace` (off: every request eager): a text-only distilled request (no reference, no cache) replays one traced
-        # denoise step (DiT pass + Euler update) per step, a trace per transformer state; the prompt encoder and the VAE
-        # run eager. The mesh must have a trace region (TRACE_REGION_BYTES). Other requests run eager.
+        # With `trace`, a distilled request with no references and no cache replays one traced denoise step per step:
+        # the DiT pass and the Euler update. There is one trace per transformer state. The prompt encoder and the VAE
+        # still run eager, and the mesh must have a trace region of TRACE_REGION_BYTES.
         self._trace = trace
         self._tracers: OrderedDict[int, Tracer] = OrderedDict()
         # builds each request's noise and latent host tensor while this thread dispatches the text encoder
@@ -337,7 +344,7 @@ class Flux3KleinPipeline:
         snapshots: dict[str, Path] | None = None,
         **kwargs,
     ):
-        """`snapshots` (model -> weights dir), when given, replace `models`: a caller that already resolved them."""
+        """`snapshots` maps each model to its weights dir. When given, it replaces `models`."""
         if snapshots is None:
             snapshots = {model: resolve_weights_dir(model) for model in models}
         return cls(mesh_device, snapshots=snapshots, **kwargs)
@@ -474,14 +481,16 @@ class Flux3KleinPipeline:
         if not traced:
             self._free_for_eager_request(request.model, size, ref_bucket, prepared.text_rows)
         elif not self._prompt_encoder.rope_cached(prepared.tokens[1]):
-            self._release_traces()  # the encoder keeps this prompt's RoPE on device, where a replay may write
+            # The encoder keeps this prompt's RoPE on device, where a replay may write.
+            self._release_traces()
         text = self._prompt_encoder.encode(prepared.prompt, prepared.text_rows, tokens=prepared.tokens)
         timings["encode"] += time.time() - t0
 
         try:
             t0 = time.time()
             image_cond = None
-            if size == max(SIZES):  # the reference encoder and the denoise need other layouts' state DRAM
+            # The reference encoder and the denoise need the DRAM of other layouts' states.
+            if size == max(SIZES):
                 self._free_other_transformer_states(math.prod(latent_shape(size, size)), ref_bucket)
             if references:
                 tokens, ids = [], []
@@ -635,8 +644,11 @@ class Flux3KleinPipeline:
     def _transformer_state(
         self, key: tuple, transformer: Flux3KleinTransformer, layout, position_ids: dict, sample: int
     ):
-        """The cached transformer state under `key`, else a new one (the image traces are released first: a replay would
-        overwrite it); the transformer state cache keeps the TRANSFORMER_STATE_CACHE_SIZE most recent."""
+        """Returns the cached transformer state under `key`, or builds a new one.
+
+        The traces are released before a new state is built, because a replay would overwrite it. The cache keeps the
+        TRANSFORMER_STATE_CACHE_SIZE most recent states.
+        """
         state = self._transformer_states.get(key)
         if state is None:
             self._release_traces()
@@ -724,7 +736,8 @@ class Flux3KleinPipeline:
         if guidance is not None:
             branches.append(prepare_branch(1, *self._empty_prompt_text))
         mask = self._image_mask(noise.shape[0], sp)
-        if traced:  # distilled: one branch, no CFG
+        # A traced request is distilled, so it has one branch and no CFG.
+        if traced:
             return self._denoise_traced(transformer, *branches[0], mask, steps, x_host), 0
         x = ttnn.to_device(x_host, self._device, memory_config=ttnn.DRAM_MEMORY_CONFIG)
         guidance_tt = self._scalar(torch.tensor([[guidance]])) if guidance is not None else None

@@ -69,8 +69,11 @@ STATE_PREFIXES = (
 
 
 class Flux3KleinTransformer(Module):
-    """forward = prologue (embed, timestep modulation, the per-mode blocks, join the modes) -> run_blocks (the single
-    blocks) -> epilogue (output norm and projection); DBCache runs the three pieces separately."""
+    """forward runs three pieces, which DBCache calls separately.
+
+    prologue embeds the inputs, makes the timestep modulation, runs the per-mode blocks and joins the modes. run_blocks
+    runs the single blocks. epilogue applies the output norm and projection.
+    """
 
     def __init__(
         self,
@@ -102,7 +105,7 @@ class Flux3KleinTransformer(Module):
             setattr(self, name, linear)
 
         # The timestep modulation: one ColParallelLinear makes every stage's (shift, scale, gate) chunks at once.
-        # `modulation` and `early` only group submodules (their weights load as modulation.* and early.<mode>.*).
+        # `modulation` and `early` only group submodules, so their weights load as modulation.* and early.<mode>.*.
         self.time_proj = Timesteps(
             num_channels=TIME_CHANNELS, cos_first=True, max_period=10000, dtype=ttnn.float32, mesh_device=device
         )
@@ -272,7 +275,7 @@ class Flux3KleinTransformer(Module):
     def prepare_state(
         self, layout: Flux3KleinSequenceLayout, ids: dict[str, torch.Tensor], *, sample: int = 0
     ) -> Flux3KleinTransformerState:
-        """``sample`` picks the logical_n buffers: samples of one request that run interleaved need different ones."""
+        """``sample`` picks the logical_n buffers. Samples of one request that run interleaved need different ones."""
 
         def rope(mode_ids: torch.Tensor, padded: int) -> tuple[ttnn.Tensor, ttnn.Tensor]:
             return tuple(
@@ -472,8 +475,10 @@ class Flux3KleinSequenceLayout:
 
 
 def rope_cos_sin(ids: torch.Tensor, padded: int) -> tuple[torch.Tensor, torch.Tensor]:
-    """Reference rope_embed (float64 angles, fp32 entries) as interleaved cos / sin [1, 1, padded, 128];
-    pad rows get the identity rotation."""
+    """The reference rope_embed as interleaved cos and sin tables of shape [1, 1, padded, 128].
+
+    Angles are computed in float64 and stored in fp32. Pad rows get the identity rotation.
+    """
     pos = ids.to(torch.float64)
     cos_parts, sin_parts = [], []
     for axis, dim in enumerate(ROPE_AXES_DIM):

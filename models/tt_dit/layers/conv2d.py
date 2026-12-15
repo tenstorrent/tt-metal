@@ -364,8 +364,8 @@ class Conv2d(Module):
         (288, 512, 256, 12): 8,
     }
 
-    # Mesh shape -> (input height, input width, in channels, out channels) -> ttnn.Conv2dConfig fields for that
-    # conv (e.g. act_block_h_override), on top of the defaults in forward. A missing shape keeps the defaults.
+    # ttnn.Conv2dConfig fields, such as act_block_h_override, per mesh shape and per conv input shape (height, width,
+    # in channels, out channels). They override the defaults in forward; a missing shape keeps the defaults.
     # Models set entries for their own convs with configure_conv2d.
     conv_config_params: dict[tuple[int, ...], dict[tuple[int, int, int, int], dict]] = {}
 
@@ -460,7 +460,7 @@ class Conv2d(Module):
         self.ccl_manager = ccl_manager
         self.use_barrier = use_barrier
 
-        # (batch, height, width, num_slices[, part, parts]) -> device (weight, bias) prepared for that input.
+        # Device weight and bias prepared per input, keyed by batch, height, width, slice count and optional part.
         self._prepared: dict[tuple, tuple[ttnn.Tensor, ttnn.Tensor | None]] = {}
         # Number of output-channel slices -> host (weight, bias) of each slice.
         self._weight_parts: dict[int, list[tuple[ttnn.Tensor, ttnn.Tensor | None]]] = {}

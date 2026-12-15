@@ -97,7 +97,8 @@ def test_gather_once_blocks_fit_l1():
 
 
 @pytest.fixture
-def register(monkeypatch):  # a layout's registrations, undone after the test
+def register(monkeypatch):
+    # Registers a layout's entries and undoes them after the test.
     grid = dict(matmul.grid_12_9_configs)
     monkeypatch.setattr(matmul, "agmm_shape_configs", {})
     monkeypatch.setattr(matmul, "matmul_shape_configs", {})

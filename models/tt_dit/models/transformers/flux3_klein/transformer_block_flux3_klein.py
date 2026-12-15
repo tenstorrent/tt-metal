@@ -22,10 +22,10 @@ HIDDEN = 3072
 HEADS = 24
 HEAD_DIM = 128
 MLP_RATIO = 3
-# Ring SDPA (q, k) chunks by the rows each device holds (image + text), where the shared table keyed by the logical
-# length picks badly; other row counts keep the Attention defaults.
-# At the 4096 rows on 116 cores (12 x 9 + the CCL row's 8 free cores): 2 rounds of q 224, and 3 rounds of q 160 at
-# 4096 + 1 reference (2048-row text bucket), where k 640 divides the shard (14 chunks; larger k do not fit L1).
+# Ring SDPA (q, k) chunk sizes by the rows each device holds (image + text). They override the shared table, which is
+# keyed by the logical length and picks badly here. Other row counts keep the Attention defaults.
+# At 4096 the 116 cores (the 12 x 9 grid and 8 free cores of the CCL row) run 2 rounds of q 224. With 1 reference they
+# run 3 rounds of q 160, where k 640 divides the shard into 14 chunks and a larger k does not fit L1.
 RING_SDPA_CHUNKS_BY_LOCAL_ROWS: dict[int, tuple[int, int]] = {
     2560: (160, 512),
     2688: (160, 512),
@@ -35,14 +35,13 @@ RING_SDPA_CHUNKS_BY_LOCAL_ROWS: dict[int, tuple[int, int]] = {
     8320: (224, 512),
     8960: (160, 640),
 }
-# SP4 x TP2 (DP4 groups) has no key in the shared table, whose default there is a 256 k chunk: twice SP8 x TP4's softmax
-# merges, which costs image quality at 4096. A length neither table has takes SP8 x TP4's default k 512 (q 128, Klein's
-# cap), and the 4096 image / single-stage rows (each reference and text bucket) take (224, 512).
+# The shared table has no SP4 x TP2 (DP4) entry, and its default k 256 doubles the softmax merges, which costs image
+# quality at 4096. So a length neither table has takes (128, 512), and the 4096 single-stage rows take (224, 512).
 UNTABLED_SPLIT_RING_SDPA_CHUNKS = (128, 512)
 SP4_TP2_RING_SDPA_CHUNKS_BY_LOCAL_ROWS: dict[int, tuple[int, int]] = {
     rows: (224, 512) for rows in (16384, 16640, 16896, 17408, 17920, 18432, 20736, 20992, 21504)
 }
-# SP4 x TP2 (DP4 groups): the fastest q per local row count at k 512 (same k; only the reduction order changes)
+# SP4 x TP2 (DP4): the fastest q chunk per local row count, all at k 512.
 SP4_TP2_QFAST_RING_SDPA_CHUNKS_BY_LOCAL_ROWS: dict[int, tuple[int, int]] = {
     1280: (160, 512),
     2048: (256, 512),
@@ -57,12 +56,10 @@ SP4_TP2_QFAST_RING_SDPA_CHUNKS_BY_LOCAL_ROWS: dict[int, tuple[int, int]] = {
     14592: (224, 512),
     18688: (224, 512),
 }
-# SP4 x TP2: k 256 where a 512 K chunk would be half padding (bit-identical to (128, 512))
+# SP4 x TP2: k 256 where a 512 k chunk would be half padding. The output is bit-identical to (128, 512).
 SP4_TP2_K256_RING_SDPA_CHUNKS_BY_LOCAL_ROWS: dict[int, tuple[int, int]] = {256: (128, 256)}
-# SP2 x TP2 (DP8 groups): k 256 and a q chunk per local row count so each ring step's work units fit one round of the
-# 116 cores (12 x 9 grid + the CCL row's from x 4; 2560 rows: 8 q chunks x 12 heads = 96 units) instead of two. Rows
-# past one round (1024 with references, 2048 with 10) keep k 512 with the fastest q (the q changes the reduction order);
-# 8192 keeps the shared table's (224, 512)
+# SP2 x TP2 (DP8): k 256 and a q chunk per row count, so each ring step fits one round of the 116 cores instead of two.
+# Row counts too large for one round keep k 512 with the fastest q, and 8192 keeps the shared table's (224, 512).
 SP2_TP2_RING_SDPA_CHUNKS_BY_LOCAL_ROWS: dict[int, tuple[int, int]] = {
     2560: (320, 256),
     2048: (256, 256),
@@ -297,19 +294,20 @@ class Flux3KleinTransformerBlock(Module):
         rows = int(x_norm.padded_shape[-2])
         grid = ttnn.CoreCoord(self._mesh_device.compute_with_storage_grid_size().x, FUSED_QKV_MLP_IN_GRID_Y)
         buffers = agmm_shape_buffers(rows, HIDDEN, n_qkv + n_mlp, tp.factor)
-        if buffers is not None:  # this exact shape's registered grid, blocking (same K block) and buffers per channel
+        if buffers is not None:
+            # This exact shape has a registered grid, blocking and buffer count.
             _, cfg, workers = self._agmm_config(rows, n_qkv + n_mlp, grid)
         else:
             _, cfg, workers = self._agmm_config(rows, n_qkv, grid)
-            # swiglu_last_chunk: an even N block that divides both groups' per-core widths (8 QKV / 16 MLP tiles),
-            # and subblock_w dividing it
+            # swiglu_last_chunk needs an even N block that divides the per-core widths of both groups.
             cfg = _copy_matmul_config(
                 cfg,
                 K_block_size=k_block,
                 N_block_size=cfg.N_block_size if cfg.N_block_size in (4, 8) else 8,
                 subblock_w=min(cfg.subblock_w, 4),
             )
-            buffers = 48 if not is_blackhole() else 24  # ColParallelLinear's all-gather default
+            # ColParallelLinear's all-gather default.
+            buffers = 48 if not is_blackhole() else 24
         third = n_qkv // 3
         return list(
             ttnn.experimental.all_gather_minimal_matmul_async(
@@ -336,7 +334,8 @@ class Flux3KleinTransformerBlock(Module):
         )
 
     def _shared_gather_blocks(self, rows: int) -> tuple[tuple[int, ...], tuple[int, ...]] | None:
-        if self._is_fsdp:  # the gathered matmuls take the full weights, which FSDP shards
+        # The gathered matmuls take the full weights, which FSDP shards.
+        if self._is_fsdp:
             return None
         parallel = self._parallel_config
         split = (parallel.sequence_parallel.factor, parallel.tensor_parallel.factor)
@@ -400,8 +399,10 @@ class Flux3KleinTransformerBlock(Module):
         )
 
     def _precomputed_qkv_mlp(self, x_norm: ttnn.Tensor) -> tuple[ttnn.Tensor, ...] | None:
-        """(q, k, v, mlp) from fuse_qkv_mlp_in or the gather-once matmuls where this row count takes one, else None: the
-        attention projects QKV itself and MLP-in runs as its own op."""
+        """Returns (q, k, v, mlp) when this row count uses fuse_qkv_mlp_in or the gather-once matmuls.
+
+        Returns None otherwise; the attention then projects QKV itself and MLP-in runs as its own op.
+        """
         rows = int(x_norm.padded_shape[-2])
         k_block = (
             self._fused_qkv_mlp_in_k_block(rows)

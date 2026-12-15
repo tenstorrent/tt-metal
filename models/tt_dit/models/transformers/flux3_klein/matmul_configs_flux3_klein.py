@@ -20,8 +20,8 @@ from ....utils.matmul import (
     register_shape_configs,
 )
 
-# proj_out at 4096x4096 (rows per device: no text / 1024 / 2048 text bucket): N block 8 = the core's whole 8 N tiles,
-# a 1x4 subblock and a 3-block L1 window (the K order is unchanged: bit-identical to 2x2 with the default window)
+# proj_out at 4096x4096, for each text bucket. N block 8 covers all 8 N tiles of a core, with a 1x4 subblock and a
+# 3-block L1 window. The K order does not change, so the output is bit-identical to the 2x2 default.
 BLOCK_PROJ_OUT_MMRS_CONFIG_4096PX = FusedMMRSConfig(
     compute_with_storage_grid_size=ttnn.CoreCoord(12, 8),
     M_block_size=6,
@@ -92,10 +92,9 @@ SP8_TP4_QKV_MLP_IN_BLOCKINGS = {
     (10752, 3072, 4608): (6, 8, 16, (1, 4)),
 }
 register_matmul_configs({"12x9": SP8_TP4_QKV_MLP_IN_BLOCKINGS})
-# SP4 x TP2 (DP4 groups, (4, 2) submeshes): M_block 6 at the single-stage row counts of the served sizes, reference and
-# text buckets, and at the 4096 / 16384 image rows, where SP8 x TP4 has no entry of the same shape; N 4608 leaves the
-# rows 2048 / 2304 on the heuristic. Registered for SP4 x TP2 only (register_split_matmul_configs): DP4's QKV shares
-# N 4608 with SP8 x TP4's MLP-in.
+# SP4 x TP2 (DP4) uses M_block 6 at the single-stage row counts of the served sizes and buckets, and at 4096 and 16384
+# image rows, where SP8 x TP4 has no entry of the same shape. At N 4608, rows 2048 and 2304 keep the heuristic.
+# These are registered for SP4 x TP2 only, because DP4's QKV shares N 4608 with SP8 x TP4's MLP-in.
 SP4_TP2_QKV_MLP_IN_BLOCKINGS = {
     (m, 3072, n): (6, 8, 16, (1, 4))
     for m in SP4_TP2_LOCAL_ROWS
@@ -104,10 +103,11 @@ SP4_TP2_QKV_MLP_IN_BLOCKINGS = {
 }
 
 
-# Untabled (M, 3072, N) shapes whose heuristic blocking overflows L1 on the 12x9 grid: the 10-reference early stage
-# (image_cond alone, 40960 / 8 = 5120 rows at every output size) got 14x8x8, 2048 / 4096 + 2 references 9x8x16 /
-# 16x8x16. Block tiles M*K + K*N + M*N: 6x8x16 (272) runs, 14x8x8 (288) clashes. Past 272 the heuristic's
-# M_block is cut to the table's 240 (11x8x8, 4x8x16); every shape with an entry or within 272 keeps its blocking.
+# Some (M, 3072, N) shapes have no entry, and their heuristic blocking overflows L1 on the 12x9 grid. The 10-reference
+# early stage has 5120 rows at every output size and got 14x8x8; 2048 and 4096 with 2 references got 9x8x16 and
+# 16x8x16. A blocking fits while its block tiles (M*K + K*N + M*N) stay at 272 or fewer: 6x8x16 (272) runs and 14x8x8
+# (288) does not. Above 272, the heuristic's M_block is cut to fit 240 tiles, which gives 11x8x8 and 4x8x16. Shapes
+# with an entry, or at 272 tiles or fewer, keep their blocking.
 L1_MAX_MATMUL_BLOCK_TILES = 272
 L1_CAPPED_MATMUL_BLOCK_TILES = 240
 
@@ -131,10 +131,10 @@ register_matmul_configs(
         }
     }
 )
-# SP8 x TP4 only (keyed by TP, so the transformer registers them for that layout): all-gather matmul configs for the
-# exact per-device shape, same output as today's config (same K block). QKV (N 2304) and MLP-in (N 4608) at the text,
-# reference and image rows of 1024 / 2048 / 4096, mostly 10 of the 12 M cores with N block 8 on QKV, and fuse_qkv_mlp_in
-# (N 6912) at 13440 rows.
+# SP8 x TP4 all-gather matmul configs for exact per-device shapes. They are keyed by TP, so the transformer registers
+# them for that layout only. The K block matches the default config, so the output does not change. They cover QKV
+# (N 2304) and MLP-in (N 4608) at the text, reference and image rows of 1024, 2048 and 4096, and fuse_qkv_mlp_in
+# (N 6912) at 13440 rows. Most use 10 of the 12 M cores, and QKV uses N block 8.
 SP8_TP4_AGMM_SHAPE_CONFIGS = {
     (128, 3072, 2304, 4): ((12, 9), (1, 8, 8, (1, 2)), 16),
     (512, 3072, 2304, 4): ((10, 9), (2, 8, 8, (2, 1)), 24),
@@ -154,10 +154,10 @@ SP8_TP4_AGMM_SHAPE_CONFIGS = {
 }
 
 
-# SP4 x TP2 only (the keys hold the TP size or the grid, not the layout, so the transformer registers them for DP4
-# groups): configs for the exact shape, same output as today's config (same K block). QKV (N 4608) and MLP-in
-# (N 9216) at the text, reference and single-stage rows of 1024 / 2048 with 0-10 references and 4096 with 1-4, and
-# proj_out's matmul (K 6144).
+# SP4 x TP2 configs for exact shapes. Their keys hold the TP size or the grid rather than the layout, so the
+# transformer registers them for DP4 groups only. The K block matches the default config, so the output does not
+# change. They cover QKV (N 4608), MLP-in (N 9216) and proj_out's matmul (K 6144) at the text, reference and
+# single-stage rows of 1024 and 2048 with 0-10 references and of 4096 with 1-4 references.
 SP4_TP2_AGMM_SHAPE_CONFIGS = {
     (256, 3072, 4608, 2): ((10, 9), (1, 8, 8, (1, 4)), 24),
     (256, 3072, 9216, 2): ((10, 9), (1, 8, 8, (1, 4)), 8),

@@ -61,8 +61,11 @@ class Flux3KleinPromptEncoder:
     def encode(
         self, prompt: str, length: int | None = None, tokens: tuple[torch.Tensor, torch.Tensor, int] | None = None
     ) -> tuple[ttnn.Tensor, torch.Tensor, int]:
-        """`[1, L, 20480]` bf16 text tokens on device (replicated), their RoPE ids and the attended length (see
-        `tokenize`; `tokens`: its result when already tokenized, None tokenizes `prompt` here)."""
+        """Returns the `[1, L, 20480]` bf16 text tokens, replicated on device, with their RoPE ids and attended length.
+
+        `tokens` is the result of `tokenize` when the prompt is already tokenized. When it is None, `prompt` is
+        tokenized here.
+        """
         input_ids, attention_mask, valid = tokens or self.tokenize(prompt, length)
 
         tt_ids = ttnn.from_torch(input_ids, dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, device=self._device)

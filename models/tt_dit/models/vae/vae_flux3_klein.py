@@ -37,7 +37,8 @@ WARMUP_REFERENCE_SIZES = ((2048, 2048), (1024, 1008), (64, 64))
 
 # Larger encoder GroupNorm blocks (e.g. 95 rows for a 1600x912 reference) collide with the pipeline's resident L1.
 GROUP_NORM_MAX_BLOCK_ROWS = 64
-# Decoder conv DRAM slices by mesh shape and per-device input (h, w, in, out); conv2d picks the others' slicing
+# DRAM slice counts of decoder convs, by mesh shape and per-device input (h, w, in, out). Conv2d picks the slicing of
+# the other convs.
 _DECODER_SLICE_PARAMS = {mesh_shape: {(130, 258, 512, 512): 2} for mesh_shape in ((4, 8), (4, 2))}
 # (in, out) channels of the decoder's 3 x 3 convs per level, from the image's resolution to the latent's
 _DECODER_CONV_CHANNELS_PER_LEVEL = (
@@ -46,7 +47,7 @@ _DECODER_CONV_CHANNELS_PER_LEVEL = (
     ((512, 512),),
     ((32, 512), (512, 512)),
 )
-# Decoder convs with their own activation rows per core, by per-device input (h, w, in, out); the others take 64
+# Activation rows per core of decoder convs, by per-device input (h, w, in, out). The other convs take 64.
 _DECODER_CONV_ACT_BLOCK_H = {(130, 258, 512, 512): 128}
 # Decoder convs whose double-buffered program clashes with the resident DiT's L1
 _DECODER_SINGLE_BUFFER_CONVS = frozenset({(130, 258, 256, 128)})
@@ -249,8 +250,11 @@ class Flux3KleinVae:
         return image
 
     def encode(self, image) -> torch.Tensor:
-        """`[h * w, 128]` bf16 latent tokens of a PIL image (sides multiples of 16): the encoder gives the latent mean,
-        then the 2x2 patchify and the BatchNorm on the host, as pipeline_flux2.py does."""
+        """Encodes a PIL image, whose sides are multiples of 16, into `[h * w, 128]` bf16 latent tokens.
+
+        The encoder gives the latent mean. The 2x2 patchify and the BatchNorm then run on the host, as in
+        pipeline_flux2.py.
+        """
         width, height = image.size
         if height % (SCALE * PATCH) or width % (SCALE * PATCH):
             raise ValueError(f"reference sides must be multiples of {SCALE * PATCH}, got {width}x{height}")

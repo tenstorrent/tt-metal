@@ -8,7 +8,8 @@ from ...parallel.manager import CCLManager
 
 
 def _manager() -> CCLManager:
-    manager = CCLManager.__new__(CCLManager)  # no device: the ping-pong bookkeeping only
+    # No device: the test covers only the ping-pong bookkeeping.
+    manager = CCLManager.__new__(CCLManager)
     manager._ping_pong_buffer_cache = {"rs": [["i0", None], ["i1", "o1"]], "ag": ["p", "q"]}
     manager._ping_pong_buffer_indices = {"rs": 1, "ag": 0}
     manager._used_ping_pong_keys = set()
@@ -19,7 +20,8 @@ def test_free_ping_pong_buffers_frees_only_those_keys(monkeypatch) -> None:
     freed = []
     monkeypatch.setattr(ttnn, "deallocate", freed.append)
     manager = _manager()
-    manager.free_ping_pong_buffers(["rs", "rs"])  # the second is already freed: skipped
+    # The second "rs" is already freed, so it is skipped.
+    manager.free_ping_pong_buffers(["rs", "rs"])
     assert freed == ["i0", "i1", "o1"]
     assert manager.ping_pong_keys() == {"ag"}
     assert manager._ping_pong_buffer_indices == {"ag": 0}
