@@ -534,6 +534,7 @@ class QsaChipStock:
         pidx=None,
         kv_fmt="bf16",
         nan_flag=None,
+        ring_pos=False,
     ):
         self.dev, self.s, self.row0, self.chunk, self.idx_gather = dev, s, row0, sdpa_chunk, idx_gather
         # lane = (user, row): rows_per_user = 2 (MTP k=1) puts a user's rows n, n+1 on the adjacent lanes row0 + 2u, row0 + 2u + 1; ``s.users`` stays the number
@@ -579,6 +580,11 @@ class QsaChipStock:
         # K1 (default OFF, QWEN4_QSA_ONE_INDEX=1): the MTP index pass is ONE index_tail4 program for all rows of a user (rows_per_user lanes per pair, qsa_q4 K1) instead of
         # one program per row; rows_per_user 1 is unchanged
         self.one_index = bool(one_index) and fused and idx_tail and rows_per_user > 1
+        # K2 (default OFF, QWEN4_QSA_INDEX_K2=1; K-D D-713): ONE lane-parallel index program for every lane of the pair, the ring keeps 16 position-keyed snapshot groups per user (``ring_index``), a
+        # round's rejected rows need no rollback and the index time is flat in rows_per_user (qsa_wide docstring); rows_per_user 1 is unchanged
+        self.ring_pos = bool(ring_pos) and fused and idx_tail and rows_per_user > 1
+        if self.ring_pos:
+            self.one_index = False
         self.index_programs = 0  # index_tail4 launches issued by the chain (tests / harness read it)
         # F-QSA (a) K-split (default OFF, QWEN4_QSA_KSPLIT=1): every lane = k virtual query tokens on 1/k of its selection (ksplit.py); the pool row is 544 wide
         # [V | ones | K], the sparse query [1, 32, lanes * k, 544], sparse_sdpa runs with the sink and v_dim 288, post_attention merges. k = 1 (e.g. 16 users
@@ -760,7 +766,10 @@ class QsaChipStock:
         else:
             self.idx = ttnn.from_torch(torch.zeros(s.users, 1, s.block_rows, s.idx_dim).bfloat16(), **tile_bf)
             self.idx_flat = ttnn.experimental.view(self.idx, (1, 1, s.users * s.block_rows, s.idx_dim))
-        self.ring = ttnn.from_torch(torch.zeros(1, s.users, TILE, s.idx_dim).bfloat16(), **tile_bf)
+        self.ring = ttnn.from_torch(
+            torch.zeros(1, s.users * (qsa_q4.RING_GROUPS if self.ring_pos else 1), TILE, s.idx_dim).bfloat16(),
+            **tile_bf,
+        )  # ring_pos: group g of user u = index g * users + u (group 0 = the legacy layout)
         self.staging = ttnn.from_torch(
             torch.zeros(1, TILE if fused else s.users, TILE, 2 * s.head_dim).bfloat16(), **tile_bf
         )  # fused: one staging tile set per tile row (lane)
@@ -809,6 +818,10 @@ class QsaChipStock:
         return (r - self.row0) // self.rpu if self.row0 <= r < self.row0 + self.nl else 0
 
     # ------------------------------------------------------------------ host <-> device
+    def ring_index(self, user: int, pos: int) -> int:
+        """Index along dim 1 of ``ring`` of the ring tile set of ``user`` AFTER position ``pos`` (K2 ``ring_pos``: snapshot group ``pos & 15``, index group * users + user; otherwise the user's one ring)."""
+        return (int(pos) & (qsa_q4.RING_GROUPS - 1)) * self.s.users + int(user) if self.ring_pos else int(user)
+
     def set_inputs(self, host: dict):
         for name, (t, dt, lay) in self.ksplit_host(host).items():
             h = ttnn.from_torch(t, dtype=dt, layout=lay)
@@ -1297,21 +1310,26 @@ class QsaChipStock:
                     kw["tile_ids"] = I["it_tile"]
                 fuse = self.tail_fuse
 
-                def launch(lanes, *, user_of=None, query=True, heads=ih, rpu=1):
+                def launch(lanes, *, user_of=None, query=True, heads=ih, rpu=1, ring_pos=False):
                     nonlocal fuse
+                    rp_kw = (
+                        dict(ring_pos=True) if ring_pos else {}
+                    )  # only the K2 launch names the keyword: the other launches are unchanged
                     self.index_programs += 1
                     if fuse and qsa_q4.tails_fit(self.dev, self.nl, qsa_q4.index_pairs(len(lanes), heads, query)):
                         fuse = False  # main_tail joins the first index program only
                         out, _ = qsa_q4.tails_fused(
                             args,
-                            dict(lanes=lanes, user_of=user_of, heads=heads, query=query, rows_per_user=rpu, **kw),
+                            dict(
+                                lanes=lanes, user_of=user_of, heads=heads, query=query, rows_per_user=rpu, **rp_kw, **kw
+                            ),
                             *main_live_call(),
                         )
                         T["sq"] = self.sq_buf
                         self.tail_fused_runs += 1
                         return out
                     return qsa_q4.index_tail4(
-                        *args, lanes=lanes, user_of=user_of, heads=heads, query=query, rows_per_user=rpu, **kw
+                        *args, lanes=lanes, user_of=user_of, heads=heads, query=query, rows_per_user=rpu, **rp_kw, **kw
                     )
 
                 if (
@@ -1321,6 +1339,16 @@ class QsaChipStock:
                     return
                 if self.rpu == 1:
                     T["iqr"] = launch(range(self.row0, self.row0 + s.users))
+                    return
+                if (
+                    self.ring_pos
+                ):  # K2: every lane of every user in ONE program, one core pair per lane (the plain 16-lane program shape)
+                    T["iqr"] = launch(
+                        [self.row0 + k for k in range(self.nl)],
+                        user_of=[k // self.rpu for k in range(self.nl)],
+                        query=True,
+                        ring_pos=True,
+                    )
                     return
                 # MTP: a user's rows share its ring / compressed cache, so they run in rpu programs (row 0 lanes with the index query, then row 1, 2, 3
                 # lanes): row r completes its block before row r + 1's key enters the ring, row r + 1 pools a ring that holds row r's key (block edge: up to

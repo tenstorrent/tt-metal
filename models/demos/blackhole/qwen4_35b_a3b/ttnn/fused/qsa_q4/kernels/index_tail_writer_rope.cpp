@@ -83,6 +83,9 @@ void kernel_main() {
 #else
         const uint32_t tile_row = ring_user * lane_tile_rows + (row >> 5);
 #endif
+#ifdef RING_POS
+        if ((positions[lane] & 3) == 3)  // block completion only
+#endif
         for (uint32_t t = 0; t < rope_tiles; ++t) {
             for (uint32_t half = 0; half < 2; ++half) {
                 noc.async_write(

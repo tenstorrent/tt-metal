@@ -9,6 +9,18 @@
 // re-read the ring from DRAM (the writer of lane i - 1 may not have drained it yet): the ring tiles of lane i - 1 are
 // still in this CB (cb_ring holds exactly one lane, the compute only reads it and the write pointer wraps back to the
 // same address), so lane i just patches its own raw-key row into them.
+// RING_POS (K-D, D-713, QWEN4_QSA_INDEX_K2; default undefined = byte-identical to the K1 / K0 kernel): ONE lane per
+// core (lane_count 1), the lanes of a user run on different cores in parallel.  The ring tensor holds 16 snapshot
+// groups per user (page = (group * ring_pool + ring_user) * head_tiles + c, group = position & 15); the lane reads the
+// COMMITTED ring from group (P[user_first] - 1) & 15 (the state after the last accepted position), patches the raw keys
+// of the earlier lanes of its user in order (lanes user_first .. lane - 1: slot P & 3) and then its own, exactly the
+// ring state a sequential in-place chain would hold after this lane.  Runtime args 14 user_first (first tile row of the
+// user's lanes), 15 ring_pool (users of the ring tensor).  The WRITERS (index_tail_writer_norm.cpp /
+// index_tail_writer_rope.cpp, whose bodies are sha-pinned by tests/test_idx_pool_no_device.py: no comment of theirs may
+// change) under RING_POS: the norm writer sends the lane's ring tiles to snapshot group (P & 15) of the user (page =
+// (group * ring_pool + ring_user) * head_tiles + c, runtime arg 14 ring_pool); both writers write the compressed cache
+// row only on a block completion (P & 3 == 3): the lanes of one user run in parallel and the partial rows of the open
+// block are never read.
 // models/demos/blackhole/qwen38_flash_next/ttnn/fused/qsa_block/kernels/index_tail_reader_norm.cpp at main 4ce3c493b43
 //
 // index_tail, norm core reader: the constant tiles (1.0 and 0.25 reduce scalers, eps, ones), the gamma rows, the index
@@ -48,6 +60,11 @@ void kernel_main() {
     const uint32_t do_query = get_arg_val<uint32_t>(12);
     const uint32_t ring_user = get_arg_val<uint32_t>(
         13);  // Qwen4: the user of this core's lanes (ring page / cache row set), same for all lanes
+#ifdef RING_POS
+    const uint32_t user_first = get_arg_val<uint32_t>(14);
+    const uint32_t ring_pool = get_arg_val<uint32_t>(15);
+    constexpr uint32_t ring_groups = 16;  // mirrored in qsa_wide.RING_GROUPS / qsa_q4.RING_GROUPS
+#endif
     constexpr uint32_t eps_bits = get_compile_time_arg_val(0);
     constexpr auto index_query_args = TensorAccessorArgs<1>();
     constexpr auto raw_key_args = TensorAccessorArgs<index_query_args.next_compile_time_args_offset()>();
@@ -130,17 +147,31 @@ void kernel_main() {
         }
         ASSERT(ring_l1 == first_ring_l1);  // watcher only (audit F1): lane i > 0 patches the tiles lane i - 1 left here
         if (i == 0) {  // lane i > 0: the ring tiles of lane i - 1 (patched, same user) are still in ring_l1
+#ifdef RING_POS
+            const uint32_t ring_page0 =
+                (((positions[user_first] - 1) & (ring_groups - 1)) * ring_pool + ring_user) * head_tiles;
+#else
+            const uint32_t ring_page0 = ring_user * head_tiles;
+#endif
             for (uint32_t c = 0; c < head_tiles; ++c) {
                 noc.async_read(
                     ring,
                     CircularBuffer(cb_ring),
                     ring.get_aligned_page_size(),
-                    {.page_id = ring_user * head_tiles + c},
+                    {.page_id = ring_page0 + c},
                     {.offset_bytes = c * tile_bytes});
             }
             noc.async_read_barrier();
             invalidate_l1_cache();
         }
+#ifdef RING_POS
+        for (uint32_t e = user_first; e < lane; ++e) {  // the earlier lanes of this user, in position order
+            const uint32_t earlier_slot = positions[e] & 3;
+            for (uint32_t c = 0; c < head_tiles; ++c) {
+                copy_tile_row(raw_key_l1 + c * tile_bytes, e, ring_l1 + c * tile_bytes, earlier_slot, true);
+            }
+        }
+#endif
         for (uint32_t c = 0; c < head_tiles; ++c) {
             copy_tile_row(raw_key_l1 + c * tile_bytes, lane, ring_l1 + c * tile_bytes, slot, true);
         }

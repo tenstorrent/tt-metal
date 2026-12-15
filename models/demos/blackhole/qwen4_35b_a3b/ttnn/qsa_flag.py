@@ -13,6 +13,10 @@ the live lanes' non-zero bytes into a persistent zero-initialised sparse query).
 ``QWEN4_QSA_TAILFUSE=1`` (default OFF; D-116 item c): ``index_tail4`` and ``main_tail_live`` (+ kv_row_stage) in ONE program (qsa_q4.tails_fused: disjoint core rows) where both fit the
 compute grid (<= 16 lanes per chip); off, or 32 lanes = the two programs.
 ``QWEN4_KV_FMT=e4m3`` (default ``bf16``; P2 F1): the KV pool of the QSA chains is raw fp8_e4m3 (``kv_layout.KvLayout``; plain 512 B / K-split 576 B rows); off = the bf16 pool bit for bit.
+``QWEN4_QSA_ROWS8=1`` / ``QWEN4_WIDE=<W>`` (default OFF; K-D, D-713): ``rows_per_user`` up to 8 (Dflash2 wide round, ``qsa_wide``); rpu > 4 needs ``QWEN4_QSA_INDEX_K2``.
+``QWEN4_QSA_INDEX_K2=1`` (default OFF; implied by ``QWEN4_QSA_ROWS8`` / ``QWEN4_WIDE`` unless set to 0; K-D, D-713): the lane-parallel, position-keyed index program (``index_tail4(ring_pos=True)``,
+kernel define ``RING_POS``): 16 ring snapshot groups per user (group = position & 15), one core pair per lane, compressed rows written by block completions only; fixes the 4-slot ring
+hazard of a round whose rejected rows overwrite the open block's keys (``qsa_wide`` docstring).  Off = every kernel and table unchanged.
 ``QWEN4_QSA_ONE_INDEX=1`` (default OFF; Stage C / K1): the MTP index pass is ONE ``index_tail4`` program for all rows of a user (``rows_per_user`` lanes per pair, qsa_q4 K1)
 instead of one program per row; off, or ``rows_per_user`` 1 = unchanged.
 """
@@ -25,6 +29,8 @@ ENV_ROWS34 = "QWEN4_QSA_ROWS34"
 ENV_DRAFT = "QWEN4_QSA_DRAFT_SCRATCH"
 ENV_TAILFUSE = "QWEN4_QSA_TAILFUSE"
 ENV_ONE_INDEX = "QWEN4_QSA_ONE_INDEX"
+ENV_ROWS8 = "QWEN4_QSA_ROWS8"
+ENV_K2 = "QWEN4_QSA_INDEX_K2"
 ENV_KV_FMT = "QWEN4_KV_FMT"
 
 
@@ -50,8 +56,18 @@ def live_lanes_on() -> bool:
 
 
 def max_rows_per_user() -> int:
-    """``QWEN4_QSA_ROWS34=1`` (default OFF; D-69): ``rows_per_user`` 3 / 4 (MTP k = 2 / 3: k + 1 rows per user, one index_tail4 program per row) are accepted; off = 1 | 2 only."""
-    return 4 if os.environ.get(ENV_ROWS34, "0") == "1" else 2
+    """``QWEN4_QSA_ROWS34=1`` (default OFF; D-69): ``rows_per_user`` 3 / 4 (MTP k = 2 / 3: k + 1 rows per user, one index_tail4 program per row) are accepted; ``QWEN4_QSA_ROWS8=1`` or
+    ``QWEN4_WIDE`` (K-D): up to 8; off = 1 | 2 only."""
+    from models.demos.blackhole.qwen4_35b_a3b.ttnn import qsa_wide
+
+    return qsa_wide.rows_cap()
+
+
+def index_k2_on() -> bool:
+    """``QWEN4_QSA_INDEX_K2`` (see the module docstring): explicit 1, or implied by ROWS8 / WIDE unless ``=0``."""
+    from models.demos.blackhole.qwen4_35b_a3b.ttnn import qsa_wide
+
+    return qsa_wide.k2_on()
 
 
 def draft_scratch_on() -> bool:
@@ -70,10 +86,14 @@ def one_index_on() -> bool:
 
 
 def check_rows_per_user(rpu: int, users: int, lane_cap: int) -> None:
-    if rpu not in range(1, max_rows_per_user() + 1) or users * rpu > lane_cap:
-        raise ValueError(
-            f"rows_per_user 1|2{'|3|4' if max_rows_per_user() > 2 else ''} with at most {lane_cap} lanes, got {rpu} x {users}"
-        )
+    cap = max_rows_per_user()
+    if rpu not in range(1, cap + 1) or users * rpu > lane_cap:
+        names = "1|2" + ("|3|4" if cap > 2 else "") + ("|5|6|7|8" if cap > 4 else "")
+        raise ValueError(f"rows_per_user {names} with at most {lane_cap} lanes, got {rpu} x {users}")
+    if (
+        rpu > 4 and not index_k2_on()
+    ):  # rpu 5..8: a round's own rows alias the 4 ring slots (qsa_wide, 'ring_pos_required')
+        raise ValueError(f"rows_per_user {rpu} > 4 needs the K2 index program ({ENV_K2}=1)")
 
 
 def chain_options() -> dict:
@@ -90,6 +110,8 @@ def chain_options() -> dict:
         opts["tail_fuse"] = True
     if one_index_on():
         opts["one_index"] = True
+    if index_k2_on():
+        opts["ring_pos"] = True
     if os.environ.get(ENV_FID):
         opts["fid_sdpa"] = os.environ[ENV_FID]
     return opts

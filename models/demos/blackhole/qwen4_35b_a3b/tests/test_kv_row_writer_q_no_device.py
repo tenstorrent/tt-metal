@@ -286,7 +286,9 @@ def test_every_sim_rung_mutant_anchor_is_in_the_kernel():
 def test_the_chain_passes_the_pool_format_and_the_flag_at_both_call_sites():
     stock = (TTNN / "qsa_stock.py").read_text()
     assert stock.count("fmt=self.layout.fmt,") == 2 and stock.count("nan_flag=self.nan_flag,") == 2
-    assert "nan_flag=None,\n    ):" in stock and "self.nan_flag = nan_flag" in stock
+    assert (
+        "nan_flag=None,\n" in stock and "self.nan_flag = nan_flag" in stock
+    )  # (K-D: ring_pos=False follows it in the signature)
     assert "the bf16 writers never emit 0x7F" in stock  # nan_flag on a bf16 chain is refused
 
 

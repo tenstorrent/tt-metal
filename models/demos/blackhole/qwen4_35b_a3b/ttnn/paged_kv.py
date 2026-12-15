@@ -103,11 +103,15 @@ class PagedKV:
         pairs: int = 2,
         shuffle_seeds=None,
         pool_cls=PairPool,
+        extra: int = EXTRA,
     ):
         """``h`` = live users per pair (adapter lane l = pair l // h, user l % h); ``pool_users`` = users of a pair's pool (QsaShape.users); ``ctx`` = QsaShape.ctx.  Default pool = the static slab's capacity
         (every user can hold ``ctx`` rows) + the reserved pages; ``shuffle_seeds`` (tests / gates): a different free-list order per pair, so the tables of the pairs differ.
         """
         self.h, self.pool_users, self.ctx, self.pairs = int(h), int(pool_users), int(ctx), int(pairs)
+        self.extra = int(
+            extra
+        )  # rows kept past a request's last token: ``qsa_wide.extra_rows(W)`` for a W-row round (K-D)
         n_pages = pages_per_pair or reserved_pages(pool_users) + pool_users * (ctx // PAGE)
         self.pools = [
             pool_cls(n_pages, pool_users, ctx // PAGE, reserved_pages(pool_users)) for _ in range(pairs)
@@ -147,7 +151,7 @@ class PagedKV:
         pair, user = self.where(lane)
         with self._lock:
             before = int(self.pools[pair].mapped[user])
-            new = self.pools[pair].reserve(user, min(int(n_tokens) + EXTRA, self.ctx))
+            new = self.pools[pair].reserve(user, min(int(n_tokens) + self.extra, self.ctx))
             self._note_fresh(lane, before, before + len(new))
             if not self.manual and not self.live[pair, user]:
                 self.live[pair, user] = True
@@ -162,7 +166,7 @@ class PagedKV:
         """``reserve`` for a request that resumes from the prefix cache: the first ``len(pages)`` logical pages of the (unmapped) lane are the cached page ids ``pages`` of this lane's pair (``SharedPairPool.reserve_shared``)."""
         pair, user = self.where(lane)
         with self._lock:
-            new = self.pools[pair].reserve_shared(user, pages, min(int(n_tokens) + EXTRA, self.ctx))
+            new = self.pools[pair].reserve_shared(user, pages, min(int(n_tokens) + self.extra, self.ctx))
             self._note_fresh(
                 lane, len(pages), len(pages) + len(new)
             )  # the shared pages are logical pages [0, len(pages)): never fresh
