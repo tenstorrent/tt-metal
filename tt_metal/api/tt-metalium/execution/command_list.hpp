@@ -191,8 +191,9 @@ private:
      * The recorded sub-device manager must be active.
      *
      * @param blocking              If true, waits for completion.
-     * @param check_dram_overlap    If true, checks recorded tensor ranges against live DRAM allocations before
-     *                              enqueueing. See EnqueueCommandList().
+     * @param check_dram_overlap    If true, checks recorded memory footprints against live allocations, arenas,
+     *                              service-core claims, and PrefetcherPipe liveness before enqueueing.
+     *                              See EnqueueCommandList().
      */
     void replay(bool blocking, bool check_dram_overlap) const;
 
@@ -205,27 +206,26 @@ private:
  * @brief Replays @p command_list on @p cq.
  * @p cq must match the device and queue used to build the list.
  *
- * A tensor range is the DRAM footprint of a tensor bound to a recorded program, recorded when
- * Program::set_program_run_args() or Program::update_program_run_args() binds it, or when CommandList::update_args()
- * patches it.
+ * A tensor range is the device footprint (DRAM, L1, or L1_SMALL) of a tensor bound to a recorded program, recorded
+ * when Program::set_program_run_args() or Program::update_program_run_args() binds it, or when
+ * CommandList::update_args() patches it.
  *
  * @param cq                    Command queue to replay on.
  * @param command_list          Command list to replay.
  * @param blocking              If true, waits for completion.
- * @param check_dram_overlap    If true, checks every tensor range against live DRAM allocations before enqueueing:
- *                              - A free range passes.
- *                              - A range exactly filled by one allocation, with the same address and size, passes,
- *                                and replay reads or overwrites that allocation. A warning is logged unless it is the
- *                                bound tensor's own allocation, so a tensor that does not own its allocation, such as
- *                                a view, always warns.
- *                              - Any other overlap fails and nothing is enqueued. This includes a view of part of an
- *                                allocation.
+ * @param check_dram_overlap    If true, checks all recorded memory hazards before enqueueing:
+ *                              - Bound tensor ranges (DRAM, L1, L1_SMALL, including per-core HYBRID and sub-device
+ *                                local allocations), TensorPrefetcherInput tensors, and CrossNodeDFB config/data
+ *                                buffers: a free range passes; a range exactly filled by one live allocation passes
+ *                                (warning unless it is the bound buffer's own allocation); any other overlap fails.
+ *                              - Static CB, DFB, and scratchpad L1 regions: any overlap with a live L1 buffer or
+ *                                PersistentL1Arena allocation fails.
+ *                              - Service cores: fails if any recorded core was claimed as a service core after build.
+ *                              - PrefetcherPipe state: fails if any bound pipe or its backing PersistentL1Arena,
+ *                                Allocator L1, or DriscL1Arena allocation is no longer live at its recorded address.
  *
- *                              Use the check while developing and leave it off in production, where it would scan
- *                              every live DRAM allocation on each replay. DRAM placement is deterministic, so once the
- *                              check passes, turning it off adds no overlaps, as long as allocations and frees happen
- *                              in the same order under the same build, device configuration, and debug features
- *                              (watcher and DPRINT change kernel binary sizes).
+ *                              Use the check while developing and leave it off in production, where it scans live
+ *                              allocations on each replay.
  */
 void EnqueueCommandList(
     distributed::MeshCommandQueue& cq, CommandList& command_list, bool blocking, bool check_dram_overlap = false);

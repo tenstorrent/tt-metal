@@ -142,7 +142,9 @@ public:
     CommandList& operator=(CommandList&&) noexcept = default;
     ~CommandList();
 
-    // Replays on the bound command queue.
+    // Replays on the bound command queue. When check_dram_overlap is true, validates all recorded memory hazards
+    // (DRAM/L1/L1_SMALL tensors, CrossNodeDFB buffers, static CB/DFB/scratchpad regions, service cores, and
+    // PrefetcherPipe liveness) before enqueueing.
     void enqueue(bool blocking = true, bool check_dram_overlap = false);
 
     // Sets the values later replays use for the named TTNN command-list parameters. Unknown names, kind mismatches, and

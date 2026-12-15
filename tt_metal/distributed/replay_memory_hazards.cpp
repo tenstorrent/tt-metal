@@ -1,0 +1,524 @@
+// SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+//
+// SPDX-License-Identifier: Apache-2.0
+
+#include "tt_metal/distributed/replay_memory_hazards.hpp"
+
+#include <algorithm>
+#include <optional>
+#include <unordered_map>
+#include <utility>
+
+#include <tt-logger/tt-logger.hpp>
+#include <tt-metalium/mesh/mesh_device.hpp>
+#include <tt_stl/assert.hpp>
+#include <tt_stl/fmt.hpp>
+
+#include "tt_metal/distributed/mesh_device_impl.hpp"
+#include "tt_metal/impl/allocator/allocator.hpp"
+#include "tt_metal/impl/buffers/drisc_l1_arena.hpp"
+#include "tt_metal/impl/context/metal_context.hpp"
+#include "tt_metal/impl/internal/service/service_core_manager_impl.hpp"
+#include <internal/service/service_core_manager.hpp>
+
+namespace tt::tt_metal::detail {
+
+namespace {
+
+using RangeList = std::vector<std::pair<DeviceAddr, DeviceAddr>>;
+
+std::optional<std::pair<DeviceAddr, DeviceAddr>> find_first_overlap(
+    const RangeList& sorted_ranges, DeviceAddr begin, DeviceAddr end) {
+    const auto it = std::partition_point(
+        sorted_ranges.begin(), sorted_ranges.end(), [&](const auto& range) { return range.second <= begin; });
+    if (it == sorted_ranges.end() || it->first >= end) {
+        return std::nullopt;
+    }
+    return *it;
+}
+
+std::string_view buffer_type_name(BufferType buffer_type) {
+    switch (buffer_type) {
+        case BufferType::DRAM: return "DRAM";
+        case BufferType::L1: return "L1";
+        case BufferType::L1_SMALL: return "L1_SMALL";
+        default: return "device";
+    }
+}
+
+void check_overwrite_range(
+    const RangeList& sorted_allocations,
+    DeviceAddr begin,
+    DeviceAddr size,
+    const std::optional<size_t>& buffer_id,
+    const AllocatorImpl* owner_allocator,
+    const std::optional<CoreCoord>& per_core,
+    std::string_view space_name,
+    std::string_view label) {
+    const DeviceAddr end = begin + size;
+    const auto overlap = find_first_overlap(sorted_allocations, begin, end);
+    if (!overlap.has_value()) {
+        return;
+    }
+    const auto [alloc_begin, alloc_end] = *overlap;
+    TT_FATAL(
+        alloc_begin == begin && alloc_end == end,
+        "{} {} range [{:#x}, {:#x}) overlaps a live allocation at [{:#x}, {:#x}) that does not exactly match it",
+        label,
+        space_name,
+        begin,
+        end,
+        alloc_begin,
+        alloc_end);
+    if (owner_allocator != nullptr && buffer_id.has_value()) {
+        const bool same_owner = per_core.has_value()
+                                    ? owner_allocator->is_buffer_allocated_at(*buffer_id, *per_core, begin)
+                                    : owner_allocator->is_buffer_allocated_at(*buffer_id, begin);
+        if (same_owner) {
+            return;
+        }
+    }
+    log_warning(
+        tt::LogMetal,
+        "{} {} range [{:#x}, {:#x}) is exactly occupied by a live allocation other than the buffer bound to it. "
+        "Replay will read or overwrite that allocation. This is expected for a same-size replacement buffer, but not "
+        "for an unrelated allocation.",
+        label,
+        space_name,
+        begin,
+        end);
+}
+
+void check_no_persistent_l1_overlap(
+    const PersistentL1Arena& persistent_l1,
+    const std::optional<CoreRangeSet>& cores,
+    DeviceAddr begin,
+    DeviceAddr end,
+    std::string_view label) {
+    if (cores.has_value()) {
+        for (const CoreCoord& core : corerange_to_cores(*cores)) {
+            const auto occupied = persistent_l1.occupied_ranges(core);
+            if (const auto overlap = find_first_overlap(occupied, begin, end)) {
+                TT_FATAL(
+                    false,
+                    "{} L1 range [{:#x}, {:#x}) on core {} overlaps a live PersistentL1Arena allocation at "
+                    "[{:#x}, {:#x})",
+                    label,
+                    begin,
+                    end,
+                    core.str(),
+                    overlap->first,
+                    overlap->second);
+            }
+        }
+        return;
+    }
+    const auto occupied = persistent_l1.occupied_ranges();
+    if (const auto overlap = find_first_overlap(occupied, begin, end)) {
+        TT_FATAL(
+            false,
+            "{} L1 range [{:#x}, {:#x}) overlaps a live PersistentL1Arena allocation at [{:#x}, {:#x})",
+            label,
+            begin,
+            end,
+            overlap->first,
+            overlap->second);
+    }
+}
+
+void append_metadata_regions(
+    EphemeralL1Footprints& dst, const EphemeralAllocationMetadata& metadata, SubDeviceId sub_device_id) {
+    for (const auto& lockstep_region : metadata.regions) {
+        for (const auto& [begin, end] : lockstep_region.l1_regions) {
+            if (end <= begin) {
+                continue;
+            }
+            dst.regions.push_back(
+                {.sub_device_id = sub_device_id, .core_range = lockstep_region.core_range, .begin = begin, .end = end});
+            dst.max_end = std::max(dst.max_end, end);
+        }
+    }
+}
+
+}  // namespace
+
+void EphemeralL1Footprints::clear() {
+    regions.clear();
+    sub_device_ids.clear();
+    max_end = 0;
+}
+
+void EphemeralL1Footprints::append(const ProgramImpl& program, SubDeviceId sub_device_id) {
+    const size_t before = regions.size();
+    append_metadata_regions(*this, program.cb_allocation_metadata(), sub_device_id);
+    append_metadata_regions(*this, program.dfb_allocation_metadata(), sub_device_id);
+    if (regions.size() > before &&
+        std::find(sub_device_ids.begin(), sub_device_ids.end(), sub_device_id) == sub_device_ids.end()) {
+        sub_device_ids.push_back(sub_device_id);
+    }
+}
+
+RecordedCoreUsage make_recorded_core_usage(
+    const distributed::MeshCoordinateRange& device_range, const ProgramImpl& program) {
+    RecordedCoreUsage usage{.device_range = device_range, .logical_cores = {}};
+    for (const auto& per_type : program.logical_cores()) {
+        usage.logical_cores.insert(usage.logical_cores.end(), per_type.begin(), per_type.end());
+    }
+    return usage;
+}
+
+void verify_ephemeral_l1_footprints(
+    const distributed::MeshDevice& mesh_device, const EphemeralL1Footprints& footprints, std::string_view caller) {
+    if (footprints.empty()) {
+        return;
+    }
+
+    const auto& mesh_allocator = mesh_device.allocator_impl();
+    const bool is_hybrid = mesh_allocator->get_config().allocator_mode == AllocatorMode::HYBRID;
+    const auto& persistent_l1 = mesh_allocator->persistent_l1();
+    const auto persistent_all = persistent_l1.occupied_ranges();
+
+    // Fast path for lockstep mode with no persistent L1 allocations: an O(1) frontier check.
+    if (!is_hybrid && persistent_all.empty()) {
+        const auto lowest = mesh_device.lowest_occupied_compute_l1_address(footprints.sub_device_ids);
+        if (!lowest.has_value() || footprints.max_end <= *lowest) {
+            return;
+        }
+    }
+
+    const auto mesh_l1_ranges = mesh_allocator->get_allocated_ranges(BufferType::L1);
+    std::unordered_map<SubDeviceId, RangeList> sub_device_l1_ranges;
+
+    std::vector<AllocatorImpl*> physical_allocators;
+    if (is_hybrid) {
+        const auto devices = mesh_device.impl().get_devices();
+        physical_allocators.reserve(devices.size());
+        for (IDevice* dev : devices) {
+            physical_allocators.push_back(dev->allocator_impl().get());
+        }
+    }
+
+    for (const auto& region : footprints.regions) {
+        if (const auto overlap = find_first_overlap(mesh_l1_ranges, region.begin, region.end)) {
+            TT_FATAL(
+                false,
+                "{} static CB/DFB/scratchpad region [{:#x}, {:#x}) on core range {} overlaps a live L1 allocation at "
+                "[{:#x}, {:#x})",
+                caller,
+                region.begin,
+                region.end,
+                region.core_range.str(),
+                overlap->first,
+                overlap->second);
+        }
+
+        const auto& sub_dev_allocator = mesh_device.allocator_impl(region.sub_device_id);
+        if (sub_dev_allocator.get() != mesh_allocator.get()) {
+            auto [it, inserted] = sub_device_l1_ranges.try_emplace(region.sub_device_id);
+            if (inserted) {
+                it->second = sub_dev_allocator->get_allocated_ranges(BufferType::L1);
+            }
+            if (const auto overlap = find_first_overlap(it->second, region.begin, region.end)) {
+                TT_FATAL(
+                    false,
+                    "{} static CB/DFB/scratchpad region [{:#x}, {:#x}) on core range {} overlaps a live sub-device {} "
+                    "L1 allocation at [{:#x}, {:#x})",
+                    caller,
+                    region.begin,
+                    region.end,
+                    region.core_range.str(),
+                    *region.sub_device_id,
+                    overlap->first,
+                    overlap->second);
+            }
+        }
+
+        if (is_hybrid) {
+            for (const CoreCoord& core : region.core_range) {
+                for (const AllocatorImpl* phys_alloc : physical_allocators) {
+                    const auto* bank_ids = phys_alloc->find_bank_ids(BufferType::L1, core);
+                    if (bank_ids == nullptr || bank_ids->empty()) {
+                        continue;
+                    }
+                    const auto per_core_ranges = phys_alloc->get_l1_per_core_allocations(bank_ids->front());
+                    if (const auto overlap = find_first_overlap(per_core_ranges, region.begin, region.end)) {
+                        TT_FATAL(
+                            false,
+                            "{} static CB/DFB/scratchpad region [{:#x}, {:#x}) on core {} overlaps a live per-core L1 "
+                            "allocation at [{:#x}, {:#x})",
+                            caller,
+                            region.begin,
+                            region.end,
+                            core.str(),
+                            overlap->first,
+                            overlap->second);
+                    }
+                }
+            }
+        }
+
+        if (!persistent_all.empty()) {
+            for (const CoreCoord& core : region.core_range) {
+                const auto occupied = persistent_l1.occupied_ranges(core);
+                if (const auto overlap = find_first_overlap(occupied, region.begin, region.end)) {
+                    TT_FATAL(
+                        false,
+                        "{} static CB/DFB/scratchpad region [{:#x}, {:#x}) on core {} overlaps a live "
+                        "PersistentL1Arena allocation at [{:#x}, {:#x})",
+                        caller,
+                        region.begin,
+                        region.end,
+                        core.str(),
+                        overlap->first,
+                        overlap->second);
+                }
+            }
+        }
+    }
+}
+
+void verify_no_service_cores_claimed(
+    const distributed::MeshDevice& mesh_device,
+    const std::vector<RecordedCoreUsage>& recorded_cores,
+    std::string_view caller) {
+    const auto& service_core_manager = mesh_device.impl().metal_context().get_service_core_manager().impl();
+    if (!service_core_manager.has_any_claims()) {
+        return;
+    }
+    for (const auto& usage : recorded_cores) {
+        for (const auto& coord : usage.device_range) {
+            auto* device = mesh_device.impl().get_device(coord);
+            if (device == nullptr) {
+                continue;
+            }
+            for (const CoreCoord& core : usage.logical_cores) {
+                TT_FATAL(
+                    !service_core_manager.is_service_core(device->id(), core),
+                    "{} targets core {} on device {}, which is now claimed as a service core",
+                    caller,
+                    core.str(),
+                    device->id());
+            }
+        }
+    }
+}
+
+void verify_bound_tensor_footprints(
+    const distributed::MeshDevice& mesh_device,
+    const std::vector<BoundTensorFootprint>& footprints,
+    std::string_view label) {
+    if (footprints.empty()) {
+        return;
+    }
+
+    const auto& mesh_allocator = mesh_device.allocator_impl();
+    const bool is_hybrid = mesh_allocator->get_config().allocator_mode == AllocatorMode::HYBRID;
+    const auto& persistent_l1 = mesh_allocator->persistent_l1();
+
+    std::optional<RangeList> dram_ranges;
+    std::optional<RangeList> l1_ranges;
+    std::optional<RangeList> l1_small_ranges;
+    std::unordered_map<uint32_t, RangeList> sub_device_ranges;
+
+    auto get_lockstep_ranges = [&](const AllocatorImpl& allocator,
+                                   BufferType buffer_type,
+                                   std::optional<SubDeviceId> sub_device_id) -> const RangeList& {
+        if (sub_device_id.has_value() && &allocator != mesh_allocator.get()) {
+            const uint32_t key = (static_cast<uint32_t>(**sub_device_id) << 8) | static_cast<uint32_t>(buffer_type);
+            auto [it, inserted] = sub_device_ranges.try_emplace(key);
+            if (inserted) {
+                it->second = allocator.get_allocated_ranges(buffer_type);
+            }
+            return it->second;
+        }
+        switch (buffer_type) {
+            case BufferType::DRAM:
+                if (!dram_ranges.has_value()) {
+                    dram_ranges = allocator.get_allocated_ranges(BufferType::DRAM);
+                }
+                return *dram_ranges;
+            case BufferType::L1:
+                if (!l1_ranges.has_value()) {
+                    l1_ranges = allocator.get_allocated_ranges(BufferType::L1);
+                }
+                return *l1_ranges;
+            case BufferType::L1_SMALL:
+                if (!l1_small_ranges.has_value()) {
+                    l1_small_ranges = allocator.get_allocated_ranges(BufferType::L1_SMALL);
+                }
+                return *l1_small_ranges;
+            default: TT_THROW("Unsupported BufferType in verify_bound_tensor_footprints");
+        }
+    };
+
+    for (const auto& region : footprints) {
+        if (region.size_per_bank == 0) {
+            continue;
+        }
+        if (region.buffer_type != BufferType::DRAM && region.buffer_type != BufferType::L1 &&
+            region.buffer_type != BufferType::L1_SMALL) {
+            continue;
+        }
+
+        const auto space_name = buffer_type_name(region.buffer_type);
+
+        // Per-core HYBRID L1 allocation: each (device, core) holds its own address on that device's allocator.
+        if (region.buffer_type == BufferType::L1 && !region.per_core_ranges.empty()) {
+            const auto& lockstep_l1 = get_lockstep_ranges(*mesh_allocator, BufferType::L1, std::nullopt);
+            for (const auto& entry : region.per_core_ranges) {
+                auto* dev = mesh_device.impl().get_device(entry.device_coord);
+                if (dev == nullptr) {
+                    continue;
+                }
+                const auto& phys_alloc = dev->allocator_impl();
+                const auto* bank_ids = phys_alloc->find_bank_ids(BufferType::L1, entry.core);
+                if (bank_ids == nullptr || bank_ids->empty()) {
+                    continue;
+                }
+                const auto per_core_allocs = phys_alloc->get_l1_per_core_allocations(bank_ids->front());
+                check_overwrite_range(
+                    per_core_allocs,
+                    entry.address,
+                    region.size_per_bank,
+                    region.buffer_id,
+                    phys_alloc.get(),
+                    entry.core,
+                    "per-core L1",
+                    label);
+                check_overwrite_range(
+                    lockstep_l1, entry.address, region.size_per_bank, std::nullopt, nullptr, std::nullopt, "L1", label);
+                check_no_persistent_l1_overlap(
+                    persistent_l1,
+                    CoreRangeSet(CoreRange(entry.core)),
+                    entry.address,
+                    entry.address + region.size_per_bank,
+                    label);
+            }
+            continue;
+        }
+
+        const auto& target_allocator =
+            region.sub_device_id.has_value() ? mesh_device.allocator_impl(*region.sub_device_id) : mesh_allocator;
+        const auto& allocations = get_lockstep_ranges(*target_allocator, region.buffer_type, region.sub_device_id);
+        check_overwrite_range(
+            allocations,
+            region.address,
+            region.size_per_bank,
+            region.buffer_id,
+            target_allocator.get(),
+            std::nullopt,
+            space_name,
+            label);
+
+        if (region.buffer_type == BufferType::L1 && target_allocator.get() == mesh_allocator.get()) {
+            if (is_hybrid) {
+                for (IDevice* dev : mesh_device.impl().get_devices()) {
+                    const auto& phys_alloc = dev->allocator_impl();
+                    if (region.cores.has_value()) {
+                        for (const CoreCoord& core : corerange_to_cores(*region.cores)) {
+                            const auto* bank_ids = phys_alloc->find_bank_ids(BufferType::L1, core);
+                            if (bank_ids == nullptr || bank_ids->empty()) {
+                                continue;
+                            }
+                            const auto per_core_allocs = phys_alloc->get_l1_per_core_allocations(bank_ids->front());
+                            check_overwrite_range(
+                                per_core_allocs,
+                                region.address,
+                                region.size_per_bank,
+                                std::nullopt,
+                                nullptr,
+                                std::nullopt,
+                                "per-core L1",
+                                label);
+                        }
+                    } else {
+                        const uint32_t num_banks = phys_alloc->get_num_banks(BufferType::L1);
+                        for (uint32_t bank_id = 0; bank_id < num_banks; ++bank_id) {
+                            const auto per_core_allocs = phys_alloc->get_l1_per_core_allocations(bank_id);
+                            check_overwrite_range(
+                                per_core_allocs,
+                                region.address,
+                                region.size_per_bank,
+                                std::nullopt,
+                                nullptr,
+                                std::nullopt,
+                                "per-core L1",
+                                label);
+                        }
+                    }
+                }
+            }
+            check_no_persistent_l1_overlap(
+                persistent_l1, region.cores, region.address, region.address + region.size_per_bank, label);
+        }
+    }
+}
+
+void verify_prefetcher_pipe_liveness(
+    const distributed::MeshDevice& mesh_device,
+    const std::vector<experimental::PrefetcherPipeLivenessRecord>& records,
+    std::string_view caller) {
+    if (records.empty()) {
+        return;
+    }
+
+    const auto& mesh_allocator = mesh_device.allocator_impl();
+    const auto& persistent_l1 = mesh_allocator->persistent_l1();
+
+    for (const auto& record : records) {
+        TT_FATAL(
+            !record.pipe_liveness.expired(),
+            "{} relies on PrefetcherPipe (id {}) which has been destroyed or detached from its space since build",
+            caller,
+            *record.identity);
+
+        if (record.l1_source == experimental::PrefetcherPipeL1Source::PersistentArena) {
+            TT_FATAL(
+                persistent_l1.is_allocation_live(record.data_allocation_id, record.data_address, record.data_size),
+                "{} relies on PrefetcherPipe (id {}) ring allocation {} at {:#x} ({} B) in PersistentL1Arena, which "
+                "is no longer live",
+                caller,
+                *record.identity,
+                record.data_allocation_id,
+                record.data_address,
+                record.data_size);
+            TT_FATAL(
+                persistent_l1.is_allocation_live(
+                    record.config_allocation_id, record.config_address, record.config_size),
+                "{} relies on PrefetcherPipe (id {}) config allocation {} at {:#x} ({} B) in PersistentL1Arena, which "
+                "is no longer live",
+                caller,
+                *record.identity,
+                record.config_allocation_id,
+                record.config_address,
+                record.config_size);
+        } else {
+            TT_FATAL(
+                record.data_buffer_id.has_value() &&
+                    mesh_allocator->is_buffer_allocated_at(*record.data_buffer_id, record.data_buffer_address),
+                "{} relies on PrefetcherPipe (id {}) allocator ring buffer at {:#x}, which is no longer live",
+                caller,
+                *record.identity,
+                record.data_buffer_address);
+            TT_FATAL(
+                record.config_buffer_id.has_value() &&
+                    mesh_allocator->is_buffer_allocated_at(*record.config_buffer_id, record.config_buffer_address),
+                "{} relies on PrefetcherPipe (id {}) allocator config buffer at {:#x}, which is no longer live",
+                caller,
+                *record.identity,
+                record.config_buffer_address);
+        }
+
+        if (record.has_drisc_allocation) {
+            TT_FATAL(
+                !record.drisc_allocation.expired(),
+                "{} relies on DRAM-sender PrefetcherPipe (id {}) DRISC L1 sender state at {:#x}, which is no longer "
+                "live",
+                caller,
+                *record.identity,
+                record.drisc_address);
+        }
+    }
+}
+
+}  // namespace tt::tt_metal::detail

@@ -6,6 +6,7 @@
 
 #include <tt-metalium/memory/buffer/mesh_buffer.hpp>
 #include <tt-metalium/vocabulary/mesh_trace_id.hpp>
+#include "tt_metal/distributed/replay_memory_hazards.hpp"
 #include "trace/trace_buffer.hpp"
 
 namespace tt::tt_metal::distributed {
@@ -43,6 +44,10 @@ public:
     // Trace data per logical Device in a Mesh.
     std::vector<MeshTraceData> ordered_trace_data;
     uint32_t total_trace_size = 0;
+    // Static CB, DFB, and scratchpad L1 regions captured from traced programs, re-validated on execute_trace.
+    ::tt::tt_metal::detail::EphemeralL1Footprints ephemeral_l1_footprints;
+    // Recorded (device_range, logical_cores) for replay-time service-core checks.
+    std::vector<::tt::tt_metal::detail::RecordedCoreUsage> recorded_cores;
 };
 
 // Ties a MeshTraceDescriptor (host side state) to a MeshBuffer (device side state)

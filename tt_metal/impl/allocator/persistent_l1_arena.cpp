@@ -178,6 +178,15 @@ std::vector<std::pair<DeviceAddr, DeviceAddr>> PersistentL1Arena::occupied_range
     return ranges;
 }
 
+bool PersistentL1Arena::is_allocation_live(uint64_t allocation_id, DeviceAddr address, DeviceAddr size) const {
+    if (allocation_id == 0) {
+        return false;
+    }
+    std::lock_guard lock(mutex_);
+    const auto it = allocations_.find(allocation_id);
+    return it != allocations_.end() && it->second.address == address && it->second.size == size;
+}
+
 PersistentL1Arena::Seal PersistentL1Arena::seal(const CoreRangeSet& cores) {
     increment_seals(cores);
     return Seal(liveness_, cores);

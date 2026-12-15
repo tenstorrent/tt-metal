@@ -80,10 +80,19 @@ public:
 
     std::unordered_set<Buffer*> get_allocated_buffers() const;
     size_t get_num_allocated_buffers() const;
+    // Live lockstep allocations for buffer_type (DRAM, L1, or L1_SMALL) as disjoint per-bank [begin, end) ranges
+    // in address order. Scans every allocation.
+    std::vector<std::pair<DeviceAddr, DeviceAddr>> get_allocated_ranges(BufferType buffer_type) const;
     // Live DRAM allocations as disjoint per-bank [begin, end) ranges in address order. Scans every allocation.
     std::vector<std::pair<DeviceAddr, DeviceAddr>> get_dram_allocations() const;
+    // Live per-core L1 allocations on bank_id (HYBRID mode) as uncoalesced disjoint [begin, end) ranges in address
+    // order. Scans every allocation on that bank.
+    std::vector<std::pair<DeviceAddr, DeviceAddr>> get_l1_per_core_allocations(uint32_t bank_id) const;
     // Whether the buffer with this Buffer::unique_id() is allocated at address. Scans every allocated buffer.
     bool is_buffer_allocated_at(size_t unique_id, DeviceAddr address) const;
+    // Per-core variant: whether the buffer with unique_id is allocated at address on core (checks per_core_addresses_
+    // for per-core buffers, or address() for lockstep buffers).
+    bool is_buffer_allocated_at(size_t unique_id, CoreCoord core, DeviceAddr address) const;
 
     std::uint32_t get_num_banks(const BufferType& buffer_type) const;
     DeviceAddr get_bank_size(const BufferType& buffer_type) const;

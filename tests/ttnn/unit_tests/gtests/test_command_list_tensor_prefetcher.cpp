@@ -224,5 +224,33 @@ TEST_F(CommandListTensorPrefetcherFixture, ReplayUnderAnotherSubDeviceManagerSen
     device_->remove_sub_device_manager(other_manager);
 }
 
+TEST_F(CommandListTensorPrefetcherFixture, CheckedReplayRejectsDestroyedPrefetcherPipe) {
+    auto prefetch = std::make_optional<PrefetchCase>(device_);
+    metal_exp::StartTensorPrefetcher(*device_, {});
+    {
+        CommandListBuilder builder(*device_);
+        metal_exp::AddTensorPrefetcherRequest(builder, prefetch->pipe_refs(), std::nullopt, prefetch->inputs());
+        auto validator = ttnn::operations::experimental::test::make_tensor_prefetcher_pipe_validator_workload(
+            device_,
+            prefetch->weight,
+            /*num_layers=*/1,
+            /*print_stride=*/0,
+            prefetch->pipes,
+            prefetch->bank_to_receivers);
+        builder.add(device_->mesh_command_queue(0), validator);
+        auto command_list = builder.build(device_->mesh_command_queue(0));
+
+        // While pipes and weight are live, checked replay succeeds.
+        EnqueueCommandList(
+            device_->mesh_command_queue(0), command_list, /*blocking=*/true, /*check_dram_overlap=*/true);
+
+        // Destroying the pipes (even while the space or prefetcher stays active) must fail checked replay.
+        prefetch->pipes.clear();
+        EXPECT_ANY_THROW(EnqueueCommandList(
+            device_->mesh_command_queue(0), command_list, /*blocking=*/true, /*check_dram_overlap=*/true));
+    }
+    metal_exp::StopTensorPrefetcher(*device_);
+}
+
 }  // namespace
 }  // namespace ttnn::test::command_list_tensor_prefetcher

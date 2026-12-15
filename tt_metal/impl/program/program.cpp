@@ -1016,13 +1016,40 @@ std::vector<std::string> ProgramImpl::get_registered_global_semaphore_parameter_
     return names;
 }
 
-detail::BoundTensorFootprint detail::make_bound_tensor_footprint(const MeshTensor& tensor) {
-    const auto& mesh_buffer = tensor.mesh_buffer();
-    return BoundTensorFootprint{
-        .buffer_type = mesh_buffer.device_local_config().buffer_type,
+detail::BoundTensorFootprint detail::make_bound_buffer_footprint(const distributed::MeshBuffer& mesh_buffer) {
+    const auto& local_cfg = mesh_buffer.device_local_config();
+    const Buffer* ref_buffer = mesh_buffer.get_reference_buffer();
+    BoundTensorFootprint footprint{
+        .buffer_type = local_cfg.buffer_type,
         .address = mesh_buffer.address(),
-        .size_per_bank = mesh_buffer.get_reference_buffer()->aligned_size_per_bank(),
-        .buffer_id = mesh_buffer.unique_id()};
+        .size_per_bank = ref_buffer->aligned_size_per_bank(),
+        .buffer_id = mesh_buffer.unique_id(),
+        .sub_device_id = local_cfg.sub_device_id};
+    if (ref_buffer->buffer_type() == BufferType::L1 || ref_buffer->buffer_type() == BufferType::L1_SMALL) {
+        if (ref_buffer->buffer_distribution_spec().has_value()) {
+            const auto& dist_cores = ref_buffer->buffer_distribution_spec()->cores();
+            footprint.cores = CoreRangeSet(ttsl::Span<const CoreCoord>(dist_cores));
+        } else if (ref_buffer->has_shard_spec()) {
+            footprint.cores = ref_buffer->shard_spec().grid();
+        }
+        if (ref_buffer->impl().per_core_allocation_) {
+            const auto* mesh_device = mesh_buffer.device();
+            for (const auto& coord : mesh_device->get_view().get_local_mesh_coord_range()) {
+                const Buffer* dev_buf = mesh_buffer.get_device_buffer(coord);
+                if (dev_buf == nullptr) {
+                    continue;
+                }
+                for (const auto& [core, addr] : dev_buf->impl().per_core_addresses_) {
+                    footprint.per_core_ranges.push_back({.device_coord = coord, .core = core, .address = addr});
+                }
+            }
+        }
+    }
+    return footprint;
+}
+
+detail::BoundTensorFootprint detail::make_bound_tensor_footprint(const MeshTensor& tensor) {
+    return make_bound_buffer_footprint(tensor.mesh_buffer());
 }
 
 void ProgramImpl::set_bound_tensor_footprint(const std::string& name, const detail::BoundTensorFootprint& footprint) {
@@ -1881,6 +1908,7 @@ void detail::ProgramImpl::commit_prefetcher_pipe_slot_bind(
         participant->pipe_identity = prefetcher_pipe.identity();
         participant->config_page_addr = prefetcher_pipe.config_address();
         participant->num_credit_lanes = prefetcher_pipe.num_credit_lanes();
+        participant->liveness_record = experimental::make_prefetcher_pipe_liveness_record(prefetcher_pipe);
     }
 }
 

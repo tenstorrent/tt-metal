@@ -28,7 +28,7 @@
 #include "tt-metalium/experimental/sram_arena/sram_arena_properties.hpp"
 #include "tt-metalium/experimental/metal2_host_api/sram_arena_parameter.hpp"
 #include "tt-metalium/workload/specification/tensor_parameter.hpp"
-#include "tt-metalium/experimental/prefetcher_pipe.hpp"                          // PrefetcherPipeIdentity
+#include "impl/dataflow_buffer/prefetcher_pipe.hpp"
 #include "tt_metal/impl/dataflow_buffer/dataflow_buffer_impl.hpp"
 #include <impl/context/context_types.hpp>
 
@@ -219,7 +219,14 @@ public:
     bool contains(IDevice* device);
 };
 
-// The device memory a bound TensorParameter occupies, whether or not an allocation backs it.
+// One (device, core, address) entry of a per-core HYBRID L1 allocation.
+struct PerCoreTensorRange {
+    distributed::MeshCoordinate device_coord;
+    CoreCoord core;
+    DeviceAddr address = 0;
+};
+
+// The device memory a bound TensorParameter or program buffer occupies, whether or not an allocation backs it.
 struct BoundTensorFootprint {
     BufferType buffer_type = BufferType::DRAM;
     DeviceAddr address = 0;
@@ -227,8 +234,15 @@ struct BoundTensorFootprint {
     // MeshBuffer::unique_id() of the tensor's allocation when it was bound. Empty when the tensor does not own its
     // allocation.
     std::optional<size_t> buffer_id;
+    // Sub-device whose local allocator owns this buffer, when allocated on a sub-device local allocator.
+    std::optional<SubDeviceId> sub_device_id;
+    // Sharded L1/L1_SMALL cores, if the buffer is sharded (nullopt for interleaved).
+    std::optional<CoreRangeSet> cores;
+    // Non-empty for per-core HYBRID L1 allocations, where each (device, core) has its own address.
+    std::vector<PerCoreTensorRange> per_core_ranges;
 };
 
+BoundTensorFootprint make_bound_buffer_footprint(const distributed::MeshBuffer& mesh_buffer);
 BoundTensorFootprint make_bound_tensor_footprint(const MeshTensor& tensor);
 
 // The internal implementation of the Program class. Program is a view of this class that's usable by API clients.
@@ -462,6 +476,8 @@ public:
         experimental::PrefetcherPipeIdentity pipe_identity{0};
         // The bound pipe's num_credit_lanes(). On a sender-only slot it can differ from the slot's.
         uint32_t num_credit_lanes = 1;
+        // Non-owning liveness record captured when the pipe binds, used by checked command-list replay.
+        std::optional<experimental::PrefetcherPipeLivenessRecord> liveness_record;
         bool is_bound() const { return pipe_identity != experimental::PrefetcherPipeIdentity{0}; }
     };
 
@@ -489,6 +505,10 @@ public:
     const std::unordered_map<CoreCoord, std::vector<CrossNodeDFBParticipant>>& get_per_core_cross_node_dfbs() const {
         return per_core_cross_node_dfbs_;
     }
+
+    const std::unordered_map<uint8_t, experimental::CrossNodeDFB>& cross_node_dfbs() const { return cross_node_dfbs_; }
+    const EphemeralAllocationMetadata& cb_allocation_metadata() const { return cb_allocation_metadata_; }
+    const EphemeralAllocationMetadata& dfb_allocation_metadata() const { return dfb_allocation_metadata_; }
 
     // Program-wide slot count (dense [0, num) remote_dfb_id space).
     uint8_t num_cross_node_dfb_slots() const { return next_cross_node_dfb_slot_; }

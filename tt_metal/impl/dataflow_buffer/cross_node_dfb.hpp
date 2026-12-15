@@ -56,6 +56,8 @@ public:
 
     uint32_t buffer_address() const;
     const Buffer& config_buffer() const;
+    const std::shared_ptr<distributed::MeshBuffer>& config_mesh_buffer() const { return config_buffer_; }
+    const std::shared_ptr<distributed::MeshBuffer>& owned_data_mesh_buffer() const { return owned_dfb_buffer_; }
     uint32_t config_address() const;
     uint32_t entry_size() const;
     uint32_t num_entries() const;

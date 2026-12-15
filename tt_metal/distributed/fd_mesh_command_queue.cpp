@@ -1631,8 +1631,12 @@ void FDMeshCommandQueue::write_go_signal_sequences_to_unused_sub_grids(
 void FDMeshCommandQueue::enqueue_trace(const MeshTraceId& trace_id, bool blocking) {
     auto lock = lock_api_function_();
     TT_FATAL(!trace_id_.has_value(), "Trace replay is not supported during trace capture.");
-    in_use_ = true;
     auto trace_inst = mesh_device_->get_mesh_trace(trace_id);
+    ::tt::tt_metal::detail::verify_no_service_cores_claimed(
+        *mesh_device_, trace_inst->desc->recorded_cores, "Trace replay");
+    ::tt::tt_metal::detail::verify_ephemeral_l1_footprints(
+        *mesh_device_, trace_inst->desc->ephemeral_l1_footprints, "Trace replay");
+    in_use_ = true;
     submit_replay_buffer(trace_inst->desc->descriptors, trace_inst->desc->sub_device_ids, *trace_inst->mesh_buffer);
     if (blocking) {
         this->finish_nolock();
@@ -2123,6 +2127,16 @@ void FDMeshCommandQueue::record_end() {
 
     for (auto& [sub_device_id, trace_worker_descriptor] : trace_ctx_->descriptors) {
         trace_ctx_->sub_device_ids.push_back(sub_device_id);
+    }
+
+    for (const auto& mesh_node : trace_nodes_) {
+        for (const auto& [device_range, node] : mesh_node.trace_nodes) {
+            if (node.program != nullptr) {
+                trace_ctx_->ephemeral_l1_footprints.append(*node.program, node.sub_device_id);
+                trace_ctx_->recorded_cores.push_back(
+                    ::tt::tt_metal::detail::make_recorded_core_usage(device_range, *node.program));
+            }
+        }
     }
 
     trace_nodes_.clear();

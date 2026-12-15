@@ -12,6 +12,7 @@
 #include <map>
 #include <optional>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 
 #include <tt-metalium/execution/mesh_command_queue.hpp>
@@ -27,10 +28,12 @@
 #include "tt_metal/distributed/mesh_device_impl.hpp"
 #include "tt_metal/distributed/mesh_workload_impl.hpp"
 #include "tt_metal/distributed/mesh_workload_utils.hpp"
+#include "tt_metal/distributed/replay_memory_hazards.hpp"
 #include "tt_metal/impl/allocator/allocator.hpp"
 #include "tt_metal/impl/buffers/tensor_prefetcher_manager.hpp"
 #include "tt_metal/impl/context/metal_context.hpp"
 #include "tt_metal/impl/context/metal_env_impl.hpp"
+#include "tt_metal/impl/dataflow_buffer/cross_node_dfb.hpp"
 #include "tt_metal/impl/dispatch/device_command.hpp"
 #include "tt_metal/impl/dispatch/dispatch_mem_map.hpp"
 #include "tt_metal/impl/dispatch/dispatch_settings.hpp"
@@ -174,10 +177,18 @@ struct CommandListParameterRegistry {
     // start in the stream, a multiple of window_size. Each value is window_size / sizeof(uint32_t) words.
     std::vector<std::unordered_map<uint32_t, std::vector<uint32_t>>> windows;
     uint32_t window_size = 0;
-    // Footprint of every recorded (program, TensorParameter) binding. Only DRAM footprints are checked.
+    // Footprint of every recorded (program, TensorParameter) binding (DRAM, L1, L1_SMALL).
     std::vector<BoundTensorFootprint> tensor_regions;
     // Indices into tensor_regions that each command-list tensor parameter patches.
     std::unordered_map<CmdListTensorArgName, std::vector<size_t>> tensor_region_slots;
+    // Footprints of CrossNodeDFB config/data buffers and TensorPrefetcherInput tensors.
+    std::vector<BoundTensorFootprint> auxiliary_buffer_regions;
+    // Static CB, DFB, and scratchpad L1 regions overwritten on replay.
+    EphemeralL1Footprints ephemeral_l1_footprints;
+    // Recorded (device_range, logical_cores) for replay-time service-core checks.
+    std::vector<RecordedCoreUsage> recorded_cores;
+    // Non-owning liveness records for every PrefetcherPipe whose state replay reads.
+    std::vector<experimental::PrefetcherPipeLivenessRecord> prefetcher_pipe_records;
 };
 
 struct CommandListAssembly {
@@ -407,9 +418,13 @@ private:
     // program or a dummy GO signal, so these are the same for the whole mesh.
     DispatchArray<std::optional<TraceWorkerDescriptor>> worker_descriptors;
     std::vector<std::shared_ptr<MeshBuffer>> retained_binary_buffers;
-    // Become CommandListParameterRegistry::tensor_regions and tensor_region_slots at build().
+    // Become CommandListParameterRegistry::tensor_regions and related hazard footprints at build().
     std::vector<BoundTensorFootprint> tensor_regions;
     std::unordered_map<CmdListTensorArgName, std::vector<size_t>> tensor_region_slots;
+    std::vector<BoundTensorFootprint> auxiliary_buffer_regions;
+    EphemeralL1Footprints ephemeral_l1_footprints;
+    std::vector<RecordedCoreUsage> recorded_cores;
+    std::vector<experimental::PrefetcherPipeLivenessRecord> prefetcher_pipe_records;
     distributed::TensorPrefetcherManager::CapturedRequests tensor_prefetcher_requests;
 };
 
@@ -436,8 +451,9 @@ public:
 
 private:
     void validate() const;
-    // Fails if a live DRAM allocation overlaps a tensor region without exactly matching its address and size.
-    void verify_no_dram_overlap() const;
+    // Fails on any memory hazard: buffer overlap (DRAM/L1/L1_SMALL/CrossNodeDFB), static CB/DFB/scratchpad collision,
+    // newly claimed service cores, or dead PrefetcherPipe state.
+    void verify_memory_hazards() const;
     void release_resources() noexcept;
 
     MeshDevice* mesh_device = nullptr;
@@ -508,47 +524,18 @@ void CommandList::Impl::deallocate() {
     release_resources();
 }
 
-void CommandList::Impl::verify_no_dram_overlap() const {
-    const auto& allocator = mesh_device->allocator_impl();
-    const auto allocations = allocator->get_dram_allocations();
-    for (const auto& region : registry.tensor_regions) {
-        if (region.buffer_type != BufferType::DRAM || region.size_per_bank == 0) {
-            continue;
-        }
-        const DeviceAddr end = region.address + region.size_per_bank;
-        // Allocations are disjoint and sorted, so their ends are sorted too. An exact match is the only allocation
-        // overlapping the range.
-        const auto first_overlap = std::partition_point(
-            allocations.begin(), allocations.end(), [&](const auto& a) { return a.second <= region.address; });
-        if (first_overlap == allocations.end() || first_overlap->first >= end) {
-            continue;
-        }
-        const auto& [alloc_begin, alloc_end] = *first_overlap;
-        TT_FATAL(
-            alloc_begin == region.address && alloc_end == end,
-            "Command-list DRAM range [{:#x}, {:#x}) overlaps a live allocation at [{:#x}, {:#x}) that does not "
-            "exactly match it",
-            region.address,
-            end,
-            alloc_begin,
-            alloc_end);
-        if (region.buffer_id.has_value() && allocator->is_buffer_allocated_at(*region.buffer_id, region.address)) {
-            continue;
-        }
-        log_warning(
-            tt::LogMetal,
-            "Command-list DRAM range [{:#x}, {:#x}) is exactly occupied by a live allocation other than the tensor "
-            "bound to it. Replay will read or overwrite that allocation. This is expected for a same-size replacement "
-            "tensor, but not for any other buffer, such as a command-list command buffer.",
-            region.address,
-            end);
-    }
+void CommandList::Impl::verify_memory_hazards() const {
+    detail::verify_no_service_cores_claimed(*mesh_device, registry.recorded_cores, "Command-list replay");
+    detail::verify_ephemeral_l1_footprints(*mesh_device, registry.ephemeral_l1_footprints, "Command-list");
+    detail::verify_bound_tensor_footprints(*mesh_device, registry.tensor_regions, "Command-list");
+    detail::verify_bound_tensor_footprints(*mesh_device, registry.auxiliary_buffer_regions, "Command-list");
+    detail::verify_prefetcher_pipe_liveness(*mesh_device, registry.prefetcher_pipe_records, "Command-list replay");
 }
 
 void CommandList::Impl::replay(bool blocking, bool check_dram_overlap) const {
     validate();
     if (check_dram_overlap) {
-        verify_no_dram_overlap();
+        verify_memory_hazards();
     }
     // Queued ahead of the commands, as trace replay does, so the prefetcher can start filling the pipes while the
     // consumers are dispatched. Queued under the same API lock as the commands, after the list is accepted, so a
@@ -1141,6 +1128,13 @@ void CommandListBuilderImpl::add(
     resolve_parameters(staged_node, parameters);
 
     std::vector<BoundTensorFootprint> new_regions;
+    std::vector<BoundTensorFootprint> new_auxiliary_regions;
+    std::vector<RecordedCoreUsage> new_recorded_cores;
+    std::vector<experimental::PrefetcherPipeLivenessRecord> new_pipe_records;
+    std::unordered_set<uint64_t> seen_pipe_ids;
+    for (const auto& existing : prefetcher_pipe_records) {
+        seen_pipe_ids.insert(*existing.identity);
+    }
     std::map<std::pair<const ::tt::tt_metal::detail::ProgramImpl*, std::string>, size_t> region_slot_of;
     for (auto& [device_range, program] : workload.get_programs()) {
         const auto& program_impl = program.impl();
@@ -1153,6 +1147,33 @@ void CommandListBuilderImpl::add(
                 param_name);
             region_slot_of.emplace(std::pair{&program_impl, param_name}, tensor_regions.size() + new_regions.size());
             new_regions.push_back(*footprint);
+        }
+        new_recorded_cores.push_back(make_recorded_core_usage(device_range, program_impl));
+        for (const auto& [slot_id, gdfb] : program_impl.cross_node_dfbs()) {
+            (void)slot_id;
+            if (const auto& cfg_buf = gdfb.config_mesh_buffer(); cfg_buf != nullptr) {
+                new_auxiliary_regions.push_back(make_bound_buffer_footprint(*cfg_buf));
+            }
+            if (const auto& data_buf = gdfb.owned_data_mesh_buffer(); data_buf != nullptr) {
+                new_auxiliary_regions.push_back(make_bound_buffer_footprint(*data_buf));
+            } else {
+                new_auxiliary_regions.push_back(BoundTensorFootprint{
+                    .buffer_type = gdfb.config_buffer().buffer_type(),
+                    .address = gdfb.buffer_address(),
+                    .size_per_bank = gdfb.ring_size(),
+                    .buffer_id = std::nullopt,
+                    .sub_device_id = std::nullopt,
+                    .cores = gdfb.all_cores()});
+            }
+        }
+        for (const auto& [core, participants] : program_impl.get_per_core_prefetcher_pipes()) {
+            (void)core;
+            for (const auto& participant : participants) {
+                if (participant.liveness_record.has_value() &&
+                    seen_pipe_ids.insert(*participant.pipe_identity).second) {
+                    new_pipe_records.push_back(*participant.liveness_record);
+                }
+            }
         }
     }
     std::unordered_map<CmdListTensorArgName, std::vector<size_t>> new_region_slots;
@@ -1170,11 +1191,19 @@ void CommandListBuilderImpl::add(
     if (staged_node.multicast_go_signals) {
         ++worker->num_traced_programs_needing_go_signal_multicast;
     }
+    for (auto& [device_range, program] : workload.get_programs()) {
+        (void)device_range;
+        ephemeral_l1_footprints.append(program.impl(), staged_node.sub_device_id);
+    }
     staged_nodes.push_back(std::move(staged_node));
     if (binary_buffer) {
         retained_binary_buffers.push_back(std::move(binary_buffer));
     }
     tensor_regions.insert(tensor_regions.end(), new_regions.begin(), new_regions.end());
+    auxiliary_buffer_regions.insert(
+        auxiliary_buffer_regions.end(), new_auxiliary_regions.begin(), new_auxiliary_regions.end());
+    recorded_cores.insert(recorded_cores.end(), new_recorded_cores.begin(), new_recorded_cores.end());
+    prefetcher_pipe_records.insert(prefetcher_pipe_records.end(), new_pipe_records.begin(), new_pipe_records.end());
     for (auto& [name, slots] : new_region_slots) {
         auto& all_slots = tensor_region_slots[name];
         all_slots.insert(all_slots.end(), slots.begin(), slots.end());
@@ -1188,6 +1217,22 @@ void CommandListBuilderImpl::add_tensor_prefetcher_request(
     mesh_device.impl()
         .tensor_prefetcher(&mesh_device)
         .capture(tensor_prefetcher_requests, prefetcher_pipes, device_subset, input_tensors);
+    std::unordered_set<uint64_t> seen_pipe_ids;
+    for (const auto& existing : prefetcher_pipe_records) {
+        seen_pipe_ids.insert(*existing.identity);
+    }
+    for (const auto& pipe_ref : prefetcher_pipes) {
+        const auto& pipe_impl = pipe_ref.get().impl();
+        if (seen_pipe_ids.insert(*pipe_impl.identity()).second) {
+            prefetcher_pipe_records.push_back(experimental::make_prefetcher_pipe_liveness_record(pipe_impl));
+        }
+    }
+    for (const auto& input : input_tensors) {
+        auxiliary_buffer_regions.push_back(make_bound_tensor_footprint(input.tensor.get()));
+        if (input.group_selector.has_value()) {
+            auxiliary_buffer_regions.push_back(make_bound_tensor_footprint(input.group_selector->mask.get()));
+        }
+    }
 }
 
 CommandList CommandListBuilderImpl::build(MeshCommandQueue& cq) const {
@@ -1201,6 +1246,10 @@ CommandList CommandListBuilderImpl::build(MeshCommandQueue& cq) const {
     auto assembly = assemble(cq, staged_nodes, worker_descriptors);
     assembly.registry.tensor_regions = tensor_regions;
     assembly.registry.tensor_region_slots = tensor_region_slots;
+    assembly.registry.auxiliary_buffer_regions = auxiliary_buffer_regions;
+    assembly.registry.ephemeral_l1_footprints = ephemeral_l1_footprints;
+    assembly.registry.recorded_cores = recorded_cores;
+    assembly.registry.prefetcher_pipe_records = prefetcher_pipe_records;
     auto command_buffer = allocate_and_commit(cq, assembly.descriptor, assembly.serialized_ranges);
     return CommandList(std::make_unique<CommandList::Impl>(
         mesh_device,
@@ -1221,6 +1270,10 @@ void CommandListBuilderImpl::clear() {
     retained_binary_buffers.clear();
     tensor_regions.clear();
     tensor_region_slots.clear();
+    auxiliary_buffer_regions.clear();
+    ephemeral_l1_footprints.clear();
+    recorded_cores.clear();
+    prefetcher_pipe_records.clear();
     tensor_prefetcher_requests = {};
 }
 

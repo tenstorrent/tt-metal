@@ -405,15 +405,47 @@ size_t AllocatorImpl::get_num_allocated_buffers() const {
     return allocated_buffers_.size();
 }
 
-std::vector<std::pair<DeviceAddr, DeviceAddr>> AllocatorImpl::get_dram_allocations() const {
+std::vector<std::pair<DeviceAddr, DeviceAddr>> AllocatorImpl::get_allocated_ranges(BufferType buffer_type) const {
     std::lock_guard<std::mutex> lock(mutex_);
-    return dram_manager_->get_allocated_ranges();
+    switch (buffer_type) {
+        case BufferType::DRAM: return dram_manager_->get_allocated_ranges();
+        case BufferType::L1: return l1_manager_->get_allocated_ranges();
+        case BufferType::L1_SMALL: return l1_small_manager_->get_allocated_ranges();
+        default: TT_THROW("get_allocated_ranges only supports DRAM, L1, and L1_SMALL buffer types");
+    }
+}
+
+std::vector<std::pair<DeviceAddr, DeviceAddr>> AllocatorImpl::get_dram_allocations() const {
+    return get_allocated_ranges(BufferType::DRAM);
+}
+
+std::vector<std::pair<DeviceAddr, DeviceAddr>> AllocatorImpl::get_l1_per_core_allocations(uint32_t bank_id) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (config_->allocator_mode != AllocatorMode::HYBRID) {
+        return {};
+    }
+    using AllocatorID = BankManager::AllocatorDependencies::AllocatorID;
+    return l1_manager_->get_allocated_ranges(AllocatorID{bank_id + 1});
 }
 
 bool AllocatorImpl::is_buffer_allocated_at(size_t unique_id, DeviceAddr address) const {
     std::lock_guard<std::mutex> lock(mutex_);
     return std::any_of(allocated_buffers_.begin(), allocated_buffers_.end(), [&](const Buffer* buffer) {
         return buffer->unique_id() == unique_id && buffer->address() == address;
+    });
+}
+
+bool AllocatorImpl::is_buffer_allocated_at(size_t unique_id, CoreCoord core, DeviceAddr address) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return std::any_of(allocated_buffers_.begin(), allocated_buffers_.end(), [&](const Buffer* buffer) {
+        if (buffer->unique_id() != unique_id) {
+            return false;
+        }
+        if (buffer->impl().per_core_allocation_) {
+            const auto it = buffer->impl().per_core_addresses_.find(core);
+            return it != buffer->impl().per_core_addresses_.end() && it->second == address;
+        }
+        return buffer->address() == address;
     });
 }
 

@@ -41,6 +41,9 @@
 #include "tt_metal/distributed/mesh_workload_impl.hpp"
 #include "tt_metal/impl/dispatch/slow_dispatch.hpp"
 #include "tt_metal/impl/allocator/allocator.hpp"
+#include "tt_metal/impl/context/metal_context.hpp"
+#include "tt_metal/impl/dataflow_buffer/cross_node_dfb.hpp"
+#include <internal/service/service_core_manager.hpp>
 
 namespace tt::tt_metal::experimental::test {
 namespace {
@@ -2060,6 +2063,193 @@ TEST_F(CommandListTest, TracesOnInactiveSubDeviceManagersBlockBuilders) {
     mesh_device_->clear_loaded_sub_device_manager();
     mesh_device_->remove_sub_device_manager(trace_manager);
     EXPECT_NO_THROW({ CommandListBuilder builder(*mesh_device_); });
+}
+
+TEST_F(CommandListTest, CheckedReplayChecksL1AndL1SmallTensorOverlaps) {
+    auto& cq = mesh_device_->mesh_command_queue(0);
+    const auto l1_spec = TensorSpec(
+        Shape{2, kPageSize / 2},
+        TensorLayout(
+            DataType::BFLOAT16,
+            PageConfig(Layout::ROW_MAJOR),
+            MemoryConfig{TensorMemoryLayout::INTERLEAVED, BufferType::L1}));
+
+    std::optional<MeshTensor> input = MeshTensor::allocate_on_device(*mesh_device_, l1_spec);
+    MeshTensor output = MeshTensor::allocate_on_device(*mesh_device_, l1_spec);
+
+    MeshWorkload workload(*mesh_device_, make_loopback_spec("l1_overlap_check", l1_spec));
+    auto& program = workload.get_programs().begin()->second;
+    program.set_program_run_args(loopback_run_args(*input, output));
+
+    CmdListParameters params;
+    params.tensor_parameters[CmdListTensorArgName{"in"}] = {
+        {.program = std::cref(program), .param_name = TensorParamName{"input_tensor"}}};
+
+    CommandListBuilder builder(*mesh_device_);
+    builder.add(cq, workload, params);
+    auto command_list = builder.build(cq);
+
+    // Original L1 allocations are exact matches: checked replay passes.
+    EXPECT_NO_THROW(EnqueueCommandList(cq, command_list, /*blocking=*/true, /*check_dram_overlap=*/true));
+
+    // Free input, then allocate a smaller L1 buffer that lands inside the freed range -> partial overlap fails.
+    input.reset();
+    const auto half_l1_spec = TensorSpec(
+        Shape{1, kPageSize / 2},
+        TensorLayout(
+            DataType::BFLOAT16,
+            PageConfig(Layout::ROW_MAJOR),
+            MemoryConfig{TensorMemoryLayout::INTERLEAVED, BufferType::L1}));
+    std::optional<MeshTensor> partial = MeshTensor::allocate_on_device(*mesh_device_, half_l1_spec);
+    EXPECT_THAT(
+        [&] { EnqueueCommandList(cq, command_list, /*blocking=*/true, /*check_dram_overlap=*/true); },
+        ThrowsMessage<std::runtime_error>(HasSubstr("L1 range")));
+
+    // Patching the parameter to a fresh live L1 tensor updates the tracked footprint and passes again.
+    MeshTensor replacement = MeshTensor::allocate_on_device(*mesh_device_, l1_spec);
+    CmdListArgPatch patch;
+    patch.tensor_args.emplace(CmdListTensorArgName{"in"}, std::cref(replacement));
+    command_list.update_args(patch, /*blocking=*/true);
+    EXPECT_NO_THROW(EnqueueCommandList(cq, command_list, /*blocking=*/true, /*check_dram_overlap=*/true));
+
+    // Also verify L1_SMALL overlap detection.
+    const auto l1_small_spec = TensorSpec(
+        Shape{2, kPageSize / 2},
+        TensorLayout(
+            DataType::BFLOAT16,
+            PageConfig(Layout::ROW_MAJOR),
+            MemoryConfig{TensorMemoryLayout::INTERLEAVED, BufferType::L1_SMALL}));
+    std::optional<MeshTensor> small_in = MeshTensor::allocate_on_device(*mesh_device_, l1_small_spec);
+    MeshTensor small_out = MeshTensor::allocate_on_device(*mesh_device_, l1_small_spec);
+    MeshWorkload small_workload(*mesh_device_, make_loopback_spec("l1_small_overlap_check", l1_small_spec));
+    auto& small_program = small_workload.get_programs().begin()->second;
+    small_program.set_program_run_args(loopback_run_args(*small_in, small_out));
+
+    builder.clear();
+    builder.add(cq, small_workload);
+    auto small_list = builder.build(cq);
+    EXPECT_NO_THROW(EnqueueCommandList(cq, small_list, /*blocking=*/true, /*check_dram_overlap=*/true));
+
+    small_in.reset();
+    const auto half_small_spec = TensorSpec(
+        Shape{1, kPageSize / 2},
+        TensorLayout(
+            DataType::BFLOAT16,
+            PageConfig(Layout::ROW_MAJOR),
+            MemoryConfig{TensorMemoryLayout::INTERLEAVED, BufferType::L1_SMALL}));
+    std::optional<MeshTensor> small_partial = MeshTensor::allocate_on_device(*mesh_device_, half_small_spec);
+    EXPECT_THAT(
+        [&] { EnqueueCommandList(cq, small_list, /*blocking=*/true, /*check_dram_overlap=*/true); },
+        ThrowsMessage<std::runtime_error>(HasSubstr("L1_SMALL range")));
+}
+
+TEST_F(CommandListTest, CheckedReplayRejectsEphemeralL1CollisionWithPersistentArena) {
+    auto& cq = mesh_device_->mesh_command_queue(0);
+    const auto tensor_spec = dram_tensor_spec(2);
+    MeshTensor input = MeshTensor::allocate_on_device(*mesh_device_, tensor_spec);
+    MeshTensor output = MeshTensor::allocate_on_device(*mesh_device_, tensor_spec);
+
+    // Build inside an inner scope so ~ProgramImpl releases its PersistentL1Arena seals.
+    auto command_list = [&] {
+        MeshWorkload workload(*mesh_device_, make_loopback_spec("ephemeral_l1_collision", tensor_spec));
+        auto& program = workload.get_programs().begin()->second;
+        program.set_program_run_args(loopback_run_args(input, output));
+        CommandListBuilder builder(*mesh_device_);
+        builder.add(cq, workload);
+        return builder.build(cq);
+    }();
+
+    EXPECT_NO_THROW(EnqueueCommandList(cq, command_list, /*blocking=*/true, /*check_dram_overlap=*/true));
+
+    // Allocate persistent L1 on kNode after ~ProgramImpl unsealed it: it lands inside the recorded DFB region.
+    auto& persistent_l1 = mesh_device_->allocator_impl()->persistent_l1();
+    const uint32_t alignment = mesh_device_->allocator()->get_alignment(BufferType::L1);
+    const auto persistent_alloc = persistent_l1.allocate(CoreRangeSet(CoreRange(kNode)), alignment, alignment);
+    try {
+        EXPECT_THAT(
+            [&] { EnqueueCommandList(cq, command_list, /*blocking=*/true, /*check_dram_overlap=*/true); },
+            ThrowsMessage<std::runtime_error>(HasSubstr("PersistentL1Arena")));
+    } catch (...) {
+        persistent_l1.deallocate(persistent_alloc.id);
+        throw;
+    }
+    persistent_l1.deallocate(persistent_alloc.id);
+    EXPECT_NO_THROW(EnqueueCommandList(cq, command_list, /*blocking=*/true, /*check_dram_overlap=*/true));
+}
+
+TEST_F(CommandListTest, CheckedReplayRejectsCrossNodeDfbBufferOverlapAfterProgramDestruction) {
+    auto& cq = mesh_device_->mesh_command_queue(0);
+    const CoreCoord sender{0, 0};
+    const CoreRangeSet receivers(CoreRange({1, 0}, {1, 0}));
+    const uint32_t alignment = mesh_device_->allocator()->get_alignment(BufferType::L1);
+    const uint32_t entry_size = std::max<uint32_t>(kPageSize, alignment);
+
+    DeviceAddr owned_data_addr = 0;
+    auto command_list = [&] {
+        auto workload = make_l1_write_workload(*mesh_device_, kAddressA, kValueA, "cross_node_dfb_overlap");
+        auto& program = workload.get_programs().begin()->second;
+        const uint8_t slot = CreateCrossNodeDFB(
+            program, *mesh_device_, sender, receivers, entry_size, /*num_entries=*/2, BufferType::L1);
+        owned_data_addr = program.impl().get_cross_node_dfb(slot).buffer_address();
+        CommandListBuilder builder(*mesh_device_);
+        builder.add(cq, workload);
+        return builder.build(cq);
+    }();
+
+    // After workload destruction, CrossNodeDFB's L1 buffers are freed; a free range passes checked replay.
+    EXPECT_NO_THROW(EnqueueCommandList(cq, command_list, /*blocking=*/true, /*check_dram_overlap=*/true));
+
+    // Allocate a smaller L1 buffer that lands inside the freed CrossNodeDFB region.
+    const uint32_t half_size = entry_size;
+    auto intruder = MeshBuffer::create(
+        ReplicatedBufferConfig{.size = half_size * 2},
+        DeviceLocalBufferConfig{
+            .page_size = half_size,
+            .buffer_type = BufferType::L1,
+            .sharding_args = BufferShardingArgs(
+                ShardSpecBuffer(
+                    CoreRangeSet(CoreRange({0, 0}, {1, 0})), {1, 1}, ShardOrientation::ROW_MAJOR, {1, 1}, {2, 1}),
+                TensorMemoryLayout::HEIGHT_SHARDED)},
+        mesh_device_.get());
+    (void)owned_data_addr;
+    EXPECT_THAT(
+        [&] { EnqueueCommandList(cq, command_list, /*blocking=*/true, /*check_dram_overlap=*/true); },
+        ThrowsMessage<std::runtime_error>(HasSubstr("L1 range")));
+    intruder.reset();
+    EXPECT_NO_THROW(EnqueueCommandList(cq, command_list, /*blocking=*/true, /*check_dram_overlap=*/true));
+}
+
+TEST_F(CommandListTest, CheckedReplayRejectsServiceCoreClaimedAfterBuild) {
+    auto& cq = mesh_device_->mesh_command_queue(0);
+    auto& svc = mesh_device_->impl().metal_context().get_service_core_manager();
+    const auto grid = mesh_device_->compute_with_storage_grid_size();
+    std::optional<CoreCoord> target_core;
+    for (const CoreCoord& core : svc.get_claimable_cores(device(mesh_device_))) {
+        if (core.x < grid.x && core.y < grid.y) {
+            target_core = core;
+            break;
+        }
+    }
+    if (!target_core.has_value()) {
+        GTEST_SKIP() << "No claimable service core inside worker grid";
+    }
+
+    auto workload = make_l1_write_workload(*mesh_device_, kAddressA, kValueA, "service_core_after_build", *target_core);
+    CommandListBuilder builder(*mesh_device_);
+    builder.add(cq, workload);
+    auto command_list = builder.build(cq);
+
+    svc.claim(device(mesh_device_), {*target_core});
+    try {
+        EXPECT_THAT(
+            [&] { EnqueueCommandList(cq, command_list, /*blocking=*/true, /*check_dram_overlap=*/true); },
+            ThrowsMessage<std::runtime_error>(HasSubstr("claimed as a service core")));
+    } catch (...) {
+        svc.release(device(mesh_device_), {*target_core});
+        throw;
+    }
+    svc.release(device(mesh_device_), {*target_core});
+    EXPECT_NO_THROW(EnqueueCommandList(cq, command_list, /*blocking=*/true, /*check_dram_overlap=*/true));
 }
 
 }  // namespace
