@@ -1,7 +1,9 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 # SPDX-License-Identifier: Apache-2.0
 
-"""DINO ViT-B/16 (subject_consistency) and CLIP ViT-B/32 image / text towers on a mesh.
+"""DINO ViT-B/16 (subject_consistency), CLIP image / text towers (ViT-B/32 for background_consistency
+and the CLIP score, ViT-L/14 for aesthetic_quality) and ViCLIP's video tower (overall_consistency) on a
+mesh.
 
 The patch embedding is a stride-equals-kernel convolution, so the host cuts each frame into flattened
 patches and the device applies it as one matmul. Row 0 of the token matrix is left zero for the class
@@ -168,6 +170,59 @@ class TTClipText:
             hidden = F.layer_norm(hidden, ln.normalized_shape, ln.weight.float(), ln.bias.float(), ln.eps)
             pooled = hidden[torch.arange(hidden.shape[0]), tokens.argmax(dim=-1)]
             return pooled @ m.text_projection.float()
+
+
+class TTViClipVision:
+    """ViCLIP's video tower (VBench overall_consistency): encode_vision(video, test=True) -> (B, embed).
+
+    One ViT-L/14 over every frame's patches at once (joint space-time attention, 1 + T x 256 tokens).
+    The token build up to and including ln_pre (patch embedding, class, spatial and temporal position
+    embeddings) is ~1 GFLOP per clip, so it runs on the host in fp32, exactly as the torch model; the
+    24-layer encoder runs on the device; ln_post and the projection of the class token run on the host.
+    A clip is one sequence, so a 1-clip batch runs on one chip (the others get padding).
+    """
+
+    def __init__(self, mesh, vision):
+        blocks = vision.transformer.resblocks
+        self.mesh = mesh
+        self.vision = vision
+        self.encoder = TTEncoder(
+            mesh, [LayerWeights.from_clip(b) for b in blocks], num_heads=blocks[0].attn.num_heads,
+            eps=blocks[0].ln_1.eps, activation=_clip_activation(blocks[0]),
+        )  # fmt: skip
+
+    def tokens(self, video):
+        """(B, T, 3, H, W) -> (B, 1 + N*T, D) tokens after ln_pre, as VisionTransformer.forward builds them."""
+        from einops import rearrange
+
+        v = self.vision
+        x = v.conv1(video.permute(0, 2, 1, 3, 4).float())  # (B, D, T, gh, gw); temporal kernel 1
+        b, d, t, gh, gw = x.shape
+        x = x.permute(0, 2, 3, 4, 1).reshape(b * t, gh * gw, d)
+        cls = v.class_embedding.float() + torch.zeros(x.shape[0], 1, d)
+        x = torch.cat([cls, x], dim=1) + v.positional_embedding.float()
+        cls_tokens = x[:b, :1, :]
+        x = rearrange(x[:, 1:], "(b t) n m -> (b n) t m", b=b, t=t)
+        x = x + (v.temporal_positional_embedding.mean(1) if t == 1 else v.temporal_positional_embedding)
+        x = rearrange(x, "(b n) t m -> b (n t) m", b=b, t=t)
+        x = torch.cat((cls_tokens, x), dim=1)
+        return F.layer_norm(x, v.ln_pre.normalized_shape, v.ln_pre.weight.float(), v.ln_pre.bias.float(), v.ln_pre.eps)
+
+    def __call__(self, video):
+        with torch.no_grad():
+            v = self.vision
+            chips = num_chips(self.mesh)
+            x = self.tokens(video)
+            seq = x.shape[1]
+            padded = round_up(seq)
+            x, n = pad_batch(F.pad(x, (0, 0, 0, padded - seq)), chips)
+            out = self.encoder(shard_batch(self.mesh, x), self.encoder.mask(seq, padded))
+            cls = ttnn.slice(out, [0, 0, 0], [out.shape[0], 1, out.shape[2]])
+            hidden = gather_batch(self.mesh, cls, n)[:, 0]
+            ttnn.deallocate(out)
+            ln = v.ln_post
+            hidden = F.layer_norm(hidden, ln.normalized_shape, ln.weight.float(), ln.bias.float(), ln.eps)
+            return hidden @ v.proj.float()
 
 
 def _clip_activation(block):

@@ -15,7 +15,7 @@ import time
 
 from models.tt_dit.vbench_tt.scorer import TorchModels
 
-PORTED = ("dino", "clip_vbench", "open_clip", "raft", "amt", "musiq")
+PORTED = ("dino", "clip_vbench", "open_clip", "raft", "amt", "musiq", "aesthetic", "viclip")
 
 
 class TTModels(TorchModels):
@@ -77,6 +77,16 @@ class TTModels(TorchModels):
 
         return {"image": TTClipImage(self.mesh, encoder.model.visual), "text": TTClipText(self.mesh, encoder.model)}
 
+    def _port_aesthetic(self, models):
+        from .vit_models import TTClipImage
+
+        return TTClipImage(self.mesh, models["clip"].visual.float())  # the LAION head stays on the host
+
+    def _port_viclip(self, model):
+        from .vit_models import TTViClipVision
+
+        return TTViClipVision(self.mesh, model.vision_encoder)  # the text tower stays on the host
+
     def _port_raft(self, model):
         from .raft import TTRaft
 
@@ -108,6 +118,14 @@ class TTModels(TorchModels):
 
     def open_clip_text(self, tokens):
         return self.tt("open_clip")["text"](tokens) if "open_clip" in self.on_device else super().open_clip_text(tokens)
+
+    def aesthetic_clip(self, images):
+        if "aesthetic" not in self.on_device:
+            return super().aesthetic_clip(images)
+        return self.tt("aesthetic")(images.float()).float()
+
+    def viclip_vision(self, video):
+        return self.tt("viclip")(video.float()) if "viclip" in self.on_device else super().viclip_vision(video)
 
     def raft(self, image1, image2):
         return self.tt("raft")(image1, image2) if "raft" in self.on_device else super().raft(image1, image2)

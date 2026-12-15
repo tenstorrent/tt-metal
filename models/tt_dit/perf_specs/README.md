@@ -67,6 +67,29 @@ which needs L1_SMALL, so it cannot share the model's mesh:
   code. In CI the step follows the `tt-run` command, as `vbench_bundle evaluate` does for the Wan2.2
   tests.
 
+## Trade-offs
+
+`models/tt_dit/tools/perf_tradeoff.py` compares the configurations of a model: one row per config
+(model, component, accuracy mode and its settings, machine, input and output), the reference-free
+metrics as one column group and each reference's comparison metrics as another, headed by what they
+are compared against. Values are the specs' `baseline` fields; pass a run's `result.json` (or its
+output directory) to use measured values instead.
+
+```bash
+python -m models.tt_dit.tools.perf_tradeoff table --machine bh-qb-2x2                # markdown to stdout
+python -m models.tt_dit.tools.perf_tradeoff plot --machine bh-qb-2x2 --out tradeoff.png
+python -m models.tt_dit.tools.perf_tradeoff report models/tt_dit/perf_specs runs/<id>/<timestamp> --out report.html
+```
+
+Plots put speed (`time.total_s`, else `time.speedup`) against each quality metric, one per (model,
+component, machine, case), with time increasing to the right. Frontier points are drawn filled:
+the configurations that no other is both faster than and better than. `--speed` and `--quality`
+pick the axes. A reference plots at its identity values (pcc 1, speedup 1).
+
+Tables and plots show the `nocache` accuracy mode (the model's defaults, i.e. main) as "baseline
+main"; `--label MODE=TEXT` renames any mode for display. Spec ids and the reference cache keep the
+spec's own `name`.
+
 ## Config fields
 
 | Field | Meaning |
@@ -75,7 +98,7 @@ which needs L1_SMALL, so it cannot share the model's mesh:
 | `model_component` | `{"name": "pipeline"}`, `{"name": "transformer_block"}`, ...; `overrides` are rejected until a model exposes them. |
 | `accuracy_mode` | A dict of the model's precision and speed settings, spelled out; `{}` is the model's defaults. An optional `name` labels it in ids. Each runner lists the keys it accepts. |
 | `machine_spec` | A name from `machines.json` (or an inline object). A Tenstorrent arch runs the tt model, any other arch the torch model. |
-| `input_spec` | The model's inputs plus `case`. `{"file": path}` values are read from a file. |
+| `input_spec` | The model's inputs plus `case`. `{"file": path}` values are read from a file. Wan2.2 takes `prompt`, or `prompts` (a list of `{"text", "id", "vbench"}`, inline or a JSON file such as `wan2_2/prompts/*.json`) for one clip per prompt and seed. |
 | `output_spec` | `kind`, `metrics` (patterns such as `sanity.*`, `quality.vbench.*`), `timing` (`warmup_runs`, `timed_runs`), `save`. |
 | `perf_spec` | Metric name -> `{"low", "high", "baseline", "gate": "hard" or "report", "unit", "note"}`. |
 
@@ -84,13 +107,45 @@ which needs L1_SMALL, so it cannot share the model's mesh:
 ## Metrics
 
 - `time.<section>_s` for every pipeline section, `time.total_s` for the whole call; always collected.
-- `sanity.shape_ok`, `sanity.std`, `sanity.mean_frame_delta`, `sanity.first_frame_pcc` (i2v).
-- `quality.clip`, `quality.vbench.<dimension>`, `quality.colorfulness`, `quality.lab_b`.
-  `quality.vbench.*` means the dimensions bounded in `perf_spec`, else all five; `quality.*` does not
-  include VBench.
-- Comparison (reference-based only): `acc.pcc`, `acc.ccc`, `acc.rmse_rel` for tensors;
-  `quality.psnr`, `quality.pcc`, `quality.lab_b_delta`, `quality.colorfulness_delta` for video;
+- `sanity.shape_ok`, `sanity.std`, `sanity.mean_frame_delta`, `sanity.first_frame_pcc` (i2v),
+  `sanity.frozen_fraction`, `sanity.blank_fraction`, `sanity.seed_similarity` (near 1: every seed gave
+  the same video).
+- `quality.clip`, `quality.vbench.<dimension>`, `quality.colorfulness`, `quality.lab_b`. The VBench
+  dimensions are subject_consistency, background_consistency, motion_smoothness, dynamic_degree,
+  imaging_quality, temporal_flickering, aesthetic_quality (LAION aesthetic predictor) and
+  overall_consistency (ViCLIP video-text alignment with the prompt), plus VBench's prompt-adherence
+  dimensions object_class, multiple_objects, color, spatial_relationship and human_action, which score
+  only clips whose `prompts` entry carries the VBench prompt (each is the mean over its own prompts'
+  clips). `quality.vbench.*` means the dimensions bounded in `perf_spec`, else all of them;
+  `quality.*` does not include VBench. Each clip's scores are in `result.json`'s
+  `info.per_clip_scores`.
+- `artifact.flicker`, `artifact.sharpness`, `artifact.spatial_seam`, `artifact.temporal_seam`: cheap
+  detectors for the ways lossy optimizations fail (see `perf/video_metrics.py`). Their levels depend
+  on the content; read them against a reference through the `_ratio` metrics below.
+- Comparison (reference-based only): `acc.pcc`, `acc.ccc`, `acc.rmse_rel` for tensors; for video
+  `quality.psnr`, `quality.pcc`, `quality.lab_b_delta`, `quality.colorfulness_delta`, the drift metrics
+  `quality.ssim`, `quality.temporal_drift` and `quality.lpips` (only when the reference perf_spec names
+  it; `quality.dists` likewise, at ~15x LPIPS's cost), `_worst` (worst frame of any clip) for PSNR,
+  SSIM and LPIPS, `artifact.<detector>_ratio` (test / reference, 1 is as the reference), and the
+  paired embedding similarities `quality.viclip_cos` (ViCLIP clip embedding) and `quality.clip_cos`
+  (CLIP ViT-L/14, frame by frame), with `_worst`, cosine with the reference clip, 1 identical (only when
+  the reference perf_spec names them; the scorer computes them, so they use its device);
   `time.speedup` and `time.speedup_<section>` when both sides ran on the same machine.
+
+Every evaluation step is timed: `result.json` has `eval_timings_s` (seconds per metric, plus `total`).
+On Wan2.2 480p (4 clips of 81 frames) the host metrics take ~18 s, 10 s of it LPIPS; on the QuietBox
+2x2 the device scorer adds ~11 s for temporal_flickering, aesthetic_quality and overall_consistency,
+most of it the first call's kernel compile.
+
+To add newly defined metrics to runs already made, from their saved clips (only VBench and CLIP
+metrics need the scorer's device):
+
+```bash
+python -m models.tt_dit.tools.model_perf --rescore_run <output_dir>   # [--overwrite]
+```
+
+It adds only metrics the run lacks unless `--overwrite`: the run measured on raw frames, the saved
+clips are MP4, so recomputed values move slightly.
 
 ## Adding a model
 

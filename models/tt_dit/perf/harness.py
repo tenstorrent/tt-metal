@@ -179,7 +179,8 @@ def _run(
     reference_runner = runner_for(reference) if reference is not None else None
     metrics.check_requested(test)
     scored = metrics.scored_dimensions(test)
-    backend = metrics.scorer_backend(test.machine_spec) if scored else None
+    embedded = _embedding_wanted(reference_perf_spec)
+    backend = metrics.scorer_backend(test.machine_spec) if scored or embedded else None
 
     # 2. Check the machine.
     if not is_tt_machine(test.machine_spec):
@@ -191,6 +192,8 @@ def _run(
     result.info["machine_spec"] = test.machine_spec
 
     # 3. The reference output.
+    timer = metrics.EvalTimer()  # evaluation seconds, reported as eval_timings_s
+    result.info["eval_timings_s"] = timer.seconds  # filled in as steps run; rounded at the end
     reference_output = None
     if reference is not None:
         if rerun_reference:
@@ -212,7 +215,8 @@ def _run(
                 result.info["reference_source"] = {"from": "run", "path": str(stored), **_brief(meta)}
                 reference_output, _ = cache.load(reference)  # compare against what later runs will read
         else:
-            reference_output, meta = cache.load(reference)
+            with timer("reference_load"):
+                reference_output, meta = cache.load(reference)
             result.info["reference_source"] = {"from": "cache", "path": str(cache.entry_dir(reference)), **_brief(meta)}
 
     # 4. Run the test.
@@ -228,21 +232,30 @@ def _run(
     artifacts = _save_artifacts(test_output, output_dir) if test.output_spec.get("save", True) else {}
     if artifacts:
         result.info["artifacts"] = artifacts
-    test_values = metrics.reference_free(test, test_output)
+    test_values = metrics.reference_free(test, test_output, timer)
     perf_spec = test.perf_spec
     pending = None
-    if scored:
+    embedding_values: dict[str, float] = {}
+    if scored or embedded:
         result.info["scorer"] = backend
-        clips = metrics.export_clips(test_output, output_dir / "metrics")
+        with timer("scored_export"):
+            clips = metrics.export_clips(test_output, output_dir / "metrics")
+        reference_clips = cache.clip_paths(reference) if embedded else None
         if backend == "tt" and (mesh_device is not None or machine.is_multihost()):
             names = [metrics.scored_metric_name(dim) for dim in scored]
             pending = {
                 "backend": backend,
                 "prompt": test_output.prompt,
+                "prompts": test_output.clip_prompts(),
+                "vbench_info": test_output.clip_vbench_info(),
                 "dimensions": scored,
                 "clips": [str(path.relative_to(output_dir)) for path in clips],
+                "reference_clips": [str(path) for path in reference_clips] if reference_clips else None,
                 "perf_spec": {k: v for k, v in perf_spec.items() if k in names},
                 "base_perf_spec": {k: v for k, v in perf_spec.items() if k not in names},
+                "comparison_perf_spec": {
+                    k: v for k, v in (reference_perf_spec or {}).items() if k in metrics.EMBEDDING_METRICS
+                },
             }
             perf_spec = pending["base_perf_spec"]
             (output_dir / PENDING_SCORES).write_text(json.dumps(pending, indent=2) + "\n")
@@ -250,21 +263,40 @@ def _run(
             why = "the caller holds the mesh" if mesh_device is not None else "multi-host run"
             logger.info(f"scored metrics pending ({why}): {names}")
         else:
-            logger.info(f"scoring {scored} with the {backend} scorer")
-            test_values.update(metrics.score(clips, test_output.prompt, scored, backend))
+            logger.info(f"scoring {scored} {'and embeddings ' if embedded else ''}with the {backend} scorer")
+            per_clip: list[dict[str, float]] = []
+            with timer(f"scored ({backend}): {', '.join(scored + (['embeddings'] if embedded else []))}"):
+                values = metrics.score(
+                    clips,
+                    test_output.clip_prompts(),
+                    scored,
+                    backend,
+                    test_output.clip_vbench_info(),
+                    per_clip,
+                    reference_clips,
+                )
+            embedding_values = {k: v for k, v in values.items() if k in metrics.EMBEDDING_METRICS}
+            test_values.update({k: v for k, v in values.items() if k not in metrics.EMBEDDING_METRICS})
+            result.info["per_clip_scores"] = _per_clip_info(test_output, per_clip)
     checked = bounds.check(test_values, perf_spec, side="test")
     comparison_values: dict[str, float] = {}
     if reference is not None:
         compared_test = test_output
         if test_output.kind != "tensor":
-            compared_test = dataclasses.replace(test_output, clips=cache.roundtrip(test_output.clips, test_output.fps))
-        comparison_values = metrics.comparison(reference_output, compared_test)
+            with timer("roundtrip"):
+                compared_test = dataclasses.replace(
+                    test_output, clips=cache.roundtrip(test_output.clips, test_output.fps)
+                )
+        comparison_values = metrics.comparison(reference_output, compared_test, reference_perf_spec, timer)
+        comparison_values.update(embedding_values)
         if reference.machine_spec["name"] != test.machine_spec["name"]:
             # Times from different machines say nothing about the change under test.
             comparison_values = {k: v for k, v in comparison_values.items() if not k.startswith("time.speedup")}
         checked += bounds.check(comparison_values, reference_perf_spec, side="comparison")
 
     # 6. Check and report.
+    result.info["eval_timings_s"] = timer.rounded()
+    logger.info(f"evaluation seconds: {result.info['eval_timings_s']}")
     result.metrics = checked
     result.verdict = bounds.verdict(checked)
     if pending is not None and result.verdict == "pass":
@@ -299,9 +331,33 @@ def finish_scoring(output_dir: Path) -> RunResult:
     try:
         pending = json.loads((output_dir / PENDING_SCORES).read_text())
         clips = [output_dir / clip for clip in pending["clips"]]
-        values = metrics.score(clips, pending["prompt"], pending["dimensions"], pending["backend"])
+        timer = metrics.EvalTimer()
+        reference_clips = [Path(p) for p in pending["reference_clips"]] if pending.get("reference_clips") else None
+        per_clip: list[dict[str, float]] = []
+        with timer(f"scored ({pending['backend']}): {', '.join(pending['dimensions'])}"):
+            values = metrics.score(
+                clips,
+                pending.get("prompts") or pending["prompt"],
+                pending["dimensions"],
+                pending["backend"],
+                pending.get("vbench_info"),
+                per_clip,
+                reference_clips,
+            )
+        embedding_values = {k: values.pop(k) for k in list(values) if k in metrics.EMBEDDING_METRICS}
+        result.info["per_clip_scores"] = [
+            {**clip, **scores}
+            for clip, scores in zip(_clips_info(pending.get("prompts"), pending.get("vbench_info")), per_clip)
+        ]
+        timings = {k: v for k, v in result.info.get("eval_timings_s", {}).items() if k != "total"}
+        timings.update(timer.seconds)
+        merged = metrics.EvalTimer()
+        merged.seconds = timings
+        result.info["eval_timings_s"] = merged.rounded()
         checked = bounds.check(values, pending["perf_spec"], side="test")
-        result.metrics = [m for m in result.metrics if m.name not in values] + checked
+        checked += bounds.check(embedding_values, pending.get("comparison_perf_spec", {}), side="comparison")
+        replaced = {(m.name, m.side) for m in checked}
+        result.metrics = [m for m in result.metrics if (m.name, m.side) not in replaced] + checked
         if result.verdict != "error":
             result.verdict = bounds.verdict(result.metrics)
         if result.info.get("generate_baseline"):
@@ -321,6 +377,179 @@ def finish_scoring(output_dir: Path) -> RunResult:
         result.errors.append(f"{type(e).__name__}: {e}\n{traceback.format_exc()}")
         logger.error(f"{result.test_id}: scoring failed: {type(e).__name__}: {e}")
     result.info["scoring_duration_s"] = round(time.monotonic() - started, 3)
+    result.write(result_path)
+    logger.info(f"wrote {result_path}\n{result.summary()}")
+    return result
+
+
+def _embedding_wanted(reference_perf_spec: dict[str, Bounds] | None) -> bool:
+    """Whether the reference perf_spec bounds a paired embedding metric, which the scorer computes."""
+    return any(name in metrics.EMBEDDING_METRICS for name in reference_perf_spec or {})
+
+
+def _spec_clips(test: ReferenceFreeModelPerfSpec, count: int) -> tuple[list[str | None], list[dict | None]]:
+    """Each clip's prompt and VBench prompt entry from the test config, as the runner orders them:
+    prompt-major, each prompt with every seed."""
+    from .spec import resolve_json, resolve_text
+
+    inputs = test.input_spec
+    if "prompts" not in inputs:
+        return [resolve_text(inputs.get("prompt"))] * count, [None] * count
+    per_prompt = max(1, count // len(resolve_json(inputs["prompts"])))
+    entries = [e for e in resolve_json(inputs["prompts"]) for _ in range(per_prompt)]
+    if len(entries) != count:
+        raise SpecError(f"{len(entries)} prompt-seed pairs in the config for {count} saved clips")
+    return [e["text"] for e in entries], [e.get("vbench") for e in entries]
+
+
+def _clips_info(prompts: list[str | None] | None, vbench_info: list[dict | None] | None) -> list[dict[str, Any]]:
+    """Per clip, what identifies it in per_clip_scores: its VBench prompt and dimensions, else its prompt."""
+    out = []
+    for index, prompt in enumerate(prompts or []):
+        info = (vbench_info or [None] * len(prompts))[index]
+        if info is not None:
+            out.append({"clip": index, "vbench_prompt": info["prompt_en"], "dimension": info.get("dimension", [])})
+        else:
+            out.append({"clip": index, "prompt": prompt})
+    return out
+
+
+def _per_clip_info(output: Output, per_clip: list[dict[str, float]]) -> list[dict[str, Any]]:
+    return [
+        {**clip, **scores}
+        for clip, scores in zip(_clips_info(output.clip_prompts(), output.clip_vbench_info()), per_clip)
+    ]
+
+
+def _host_metric(name: str) -> bool:
+    """Not a time and not a scored (VBench, CLIP) metric."""
+    return not name.startswith("time.") and name != metrics.CLIP and not name.startswith(metrics.VBENCH_PREFIX)
+
+
+def rescore(
+    output_dir: Path,
+    test: ReferenceFreeModelPerfSpec,
+    reference: ReferenceFreeModelPerfSpec | None = None,
+    reference_perf_spec: dict[str, Bounds] | None = None,
+    overwrite: bool = False,
+) -> RunResult:
+    """Add the metrics a finished run lacks, computed from its saved clips with the specs as they are
+    now, and rewrite its result.json. For adding a metric to runs already made, without rerunning the
+    model.
+
+    Every metric but the times can be added. Host metrics need no device; scored (VBench, CLIP) metrics
+    use the scorer the harness would (`metrics.scorer_backend`), on the clips the run scored
+    (`metrics/scored_<i>.mp4`) when it kept them. Metrics the run already has keep their values unless
+    `overwrite`: the run measured reference-free metrics on its raw frames, and the saved
+    `output_<i>.mp4` are those frames after the reference cache's MP4 encode, so a recomputed value
+    moves slightly (sanity.std by ~0.4% on Wan2.2 480p). Like `run`, it never raises; a failure is
+    verdict "error".
+    """
+    output_dir = Path(output_dir)
+    result_path = output_dir / "result.json"
+    try:
+        result = RunResult.from_dict(json.loads(result_path.read_text()), output_dir)
+    except (OSError, ValueError, KeyError) as e:
+        result = RunResult(verdict="error", test_id=str(output_dir), errors=[f"cannot read {result_path}: {e}"])
+        result.output_dir = output_dir
+        return result
+    timer = metrics.EvalTimer()
+    try:
+        if (reference is None) != (reference_perf_spec is None):
+            raise SpecError("a reference config and a reference perf_spec go together")
+        paths = result.info.get("artifacts", {}).get("outputs", [])
+        if not paths:
+            raise SpecError(f"{output_dir} saved no clips (output_spec.save was off), so it cannot be rescored")
+        with timer("test_load"):
+            clips = [cache.read_video(Path(path)) for path in paths]
+        test_output = Output(kind=test.output_spec.get("kind", "video"), clips=clips)
+        have = {(m.name, m.side) for m in result.metrics if m.value is not None}
+
+        def new(name: str, side: str) -> bool:
+            return not name.startswith("time.") and (overwrite or (name, side) not in have)
+
+        skip = set() if overwrite else {name for name, side in have if side == "test"}
+        values = {
+            k: v
+            for k, v in metrics.reference_free(test, test_output, timer, skip=skip).items()
+            if _host_metric(k) and new(k, "test")
+        }
+        scored = [dim for dim in metrics.scored_dimensions(test) if new(metrics.scored_metric_name(dim), "test")]
+        embedded = reference is not None and any(
+            new(k, "comparison") for k in reference_perf_spec or {} if k in metrics.EMBEDDING_METRICS
+        )
+        embedding_values: dict[str, float] = {}
+        if scored or embedded:
+            backend = metrics.scorer_backend(test.machine_spec)
+            kept = sorted((output_dir / "metrics").glob("scored_*.mp4"), key=lambda p: int(p.stem.split("_")[-1]))
+            if len(kept) != len(clips):
+                with timer("scored_export"):
+                    kept = metrics.export_clips(test_output, output_dir / "metrics")
+            prompts, vbench_info = _spec_clips(test, len(clips))
+            per_clip: list[dict[str, float]] = []
+            with timer(f"scored ({backend}): {', '.join(scored + (['embeddings'] if embedded else []))}"):
+                scores = metrics.score(
+                    kept,
+                    prompts,
+                    scored,
+                    backend,
+                    vbench_info,
+                    per_clip,
+                    cache.clip_paths(reference) if embedded else None,
+                )
+            embedding_values = {k: scores.pop(k) for k in list(scores) if k in metrics.EMBEDDING_METRICS}
+            values.update(scores)
+            # Merged into what the run already recorded per clip: a rescore adds scores, it does not drop them.
+            old = result.info.get("per_clip_scores") or []
+            result.info["per_clip_scores"] = [
+                {**(old[i] if i < len(old) else {}), **c, **s}
+                for i, (c, s) in enumerate(zip(_clips_info(prompts, vbench_info), per_clip))
+            ]
+        checked = bounds.check(values, {k: b for k, b in test.perf_spec.items() if new(k, "test")}, side="test")
+        comparison_values: dict[str, float] = {}
+        wanted = [k for k in (reference_perf_spec or {}) if k != "note" and not k.startswith("time.")]
+        if reference is not None and (overwrite or any(new(k, "comparison") for k in wanted)):
+            # Only when the reference perf_spec names a metric the run lacks: the paired metrics are
+            # computed together, and LPIPS alone costs seconds per clip.
+            with timer("reference_load"):
+                reference_output, _ = cache.load(reference)
+            requested = wanted if overwrite else [k for k in wanted if new(k, "comparison")]
+            comparison_values = metrics.comparison(reference_output, test_output, requested, timer)
+            comparison_values = {
+                k: v for k, v in comparison_values.items() if not k.startswith("time.") and new(k, "comparison")
+            }
+        comparison_values.update({k: v for k, v in embedding_values.items() if new(k, "comparison")})
+        if comparison_values:
+            comparison_spec = {k: b for k, b in reference_perf_spec.items() if new(k, "comparison")}
+            checked += bounds.check(comparison_values, comparison_spec, side="comparison")
+        replaced = {(m.name, m.side) for m in checked}
+        result.metrics = [m for m in result.metrics if (m.name, m.side) not in replaced] + checked
+        if result.verdict != "error":
+            result.verdict = bounds.verdict(result.metrics)
+            if result.verdict == "pass" and (output_dir / PENDING_SCORES).is_file():
+                result.verdict = "pending"
+        if result.info.get("generate_baseline"):
+            for name, new_values in (
+                ("proposed_perf_spec.json", values),
+                ("proposed_reference_perf_spec.json", comparison_values),
+            ):
+                proposal_path = output_dir / name
+                if proposal_path.is_file() and new_values:
+                    proposal = json.loads(proposal_path.read_text())
+                    proposal_path.write_text(json.dumps(bounds.propose(proposal, new_values), indent=2) + "\n")
+            if result.verdict == "fail":
+                result.verdict = "pass"  # a baseline run records; it does not gate
+        result.info["rescored"] = {
+            "started": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+            "commit": source_commit(),
+            "metrics": sorted({*values, *comparison_values}),
+        }
+    except Exception as e:  # noqa: BLE001 -- as in run(): an "error" result, never a traceback exit
+        result.verdict = "error"
+        result.errors.append(f"{type(e).__name__}: {e}\n{traceback.format_exc()}")
+        logger.error(f"{result.test_id}: rescoring failed: {type(e).__name__}: {e}")
+    result.info["rescore_eval_timings_s"] = timer.rounded()
+    logger.info(f"rescore evaluation seconds: {result.info['rescore_eval_timings_s']}")
     result.write(result_path)
     logger.info(f"wrote {result_path}\n{result.summary()}")
     return result
