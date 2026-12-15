@@ -754,3 +754,33 @@ a run; the task was requeued. Order: no clock check-in before the save, at most 
   and pace, a new `wake-by`, the same wait again. Start nothing.
 - At exit 4 / 5: the box does not answer or the job is gone: the restart rule (from the last saved forward with
   `upd26-1841.sh` on the box, only after Quad's window; never beside a live render).
+
+## Added 02:55 PST 12-15 (run 7641): the route to the lab boxes is down; the wait no longer wakes a run for it
+
+- This wake: the probe passed on its 02:45 PST clock and `pass1841.sh` exited 4 (no answer from yyz2-d26u08). Cause:
+  from the project host every ssh to the yyz2 boxes fails at the first hop (`route (bridge or tunnel) down: the
+  loopback forward refused the connection`; yyz2-d26u08, -d30u08, -c21u08, -d35u02 tested 02:48 and 02:50 PST). Down
+  since about 01:00 PST (`free1841.log`'s last line; the serving project recorded the bridge down from 01:04 PST;
+  recovery is not ours). Not a box fault as far as can be read: no restart of arm A is indicated.
+- Last read of arm A: 00:39 PST, forward 6 at block 36 of 50 (240-256 s a block: the save about 01:40 PST on the box,
+  unread). forward05.pt (forward 6), the decode (yyz2-d30u08) and the likeness measure (yyz2-c21u08) all need the
+  route: no final row before it answers. From the route's return: the pass (copy 61 MB, early read, span: about
+  8 min, exit 10 wakes the task), then finish1841.sh (5-8 min), look and listen, the final note: 35-45 min.
+- Sent 02:52 PST: the note `ROWS flash voice authors, times:` (the above; 05:00 PST holds only if the route answers
+  by about 04:10 PST) and progress lines on o893 and o900.
+- `pass1841.sh` changed: no answer from the box before the epoch in `snd-early/wake-by` records a progress line
+  (with the ssh message) and exits 0, so the daemon moves to the next wait and no run wakes; from 04:10 PST
+  (LATE=1797336600) it also sends, once, the times note that 05:00 PST is missed (marker `snd-early/late.noted`).
+  Past `wake-by` it exits 4 (the wake). Dry-run with the route down: rc 0, both texts as written.
+- `snd-early/wake-by` is now 1797363000 (11:30 PST 12-15).
+- Wait of this hand-off: `bash .../beat1841.sh next 1797336900` (the box answers and has forward 6, or 04:15 PST),
+  then four times `bash .../beat1841.sh next due` (the same, or 115 min after the last progress line: about 06:10,
+  08:05, 10:00, 11:55 PST), each with `on_pass_cmd` `bash .../pass1841.sh`. The last one is past `wake-by`: exit 4.
+- `free1841` (pid 3432484 of run 7614) is alive and looks every 3 min until 06:00 PST. If the route answers after
+  that and there is no `flash-voice-authors/free.sent` or `free.held`: `bash tt-project/t1841/free1841.sh` by hand
+  after the DONE row (Quad's power cycle of yyz2-d26u08 starts by itself once no fasth3-t1841 process runs there; a
+  copy it cuts is copied again when the box answers, said in the times note).
+- At the wake (exit 10, forward 6 noted): as written under "Added 00:42 PST 12-15 (run 7625)" and "Next steps (run
+  after 7320)": judge the forward-6 row, `probe1841.sh c 7`, `finish1841.sh` detached, frames and transcript, the
+  final `ROWS flash voice authors:` note (plain picture + voice route, one seed, the codec control), the reply to
+  the serving thread af2bdeceeab2b38a if it needs the final row, ROWS.md, receipts on o893 and o900, clean-up.

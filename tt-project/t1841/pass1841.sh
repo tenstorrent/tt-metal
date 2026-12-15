@@ -13,15 +13,32 @@ set -uo pipefail
 P=/home/smarton/fasth3/tt-metal/tt-project; ttp=$P/harness/bin/ttp
 W=/home/smarton/fasth3/data/flash-voice-authors/snd-early
 A=yyz2-d26u08; RA=/home/smarton/fasth3-t1841; AJ=upd1841
-o=$(timeout 40 ssh -o BatchMode=yes -o ConnectTimeout=12 $A "echo a=\$(grep -c -e '^forward' $RA/rows-voice.txt 2> /dev/null); echo uprc=\$(cat $RA/detach/$AJ.rc 2> /dev/null); kill -0 \$(cat $RA/detach/$AJ.pid 2> /dev/null) 2> /dev/null && echo up=1 || echo up=0; echo last=\$(tail -n 1 $RA/ref-voice-s42/progress.jsonl 2> /dev/null | tr -d '\"{}' | cut -c1-110); echo load=\$(cut -d' ' -f1 /proc/loadavg)" 2> /dev/null) || o=
-v() { echo "$o" | sed -n "s/^$1=//p" | head -n 1; }
-[ -n "$o" ] || { echo "t1841 pass: no answer from $A. If the host is down or was restarted: restart arm A from its last saved forward (NOTES.md, the restart rule)"; exit 4; }
-rows=$(v a); rc=$(v uprc)
-[ -n "$rc" ] && [ "$rc" != 0 ] && { echo "t1841 pass: the arm A job ended rc=$rc with $rows forwards saved: read its log, restart from the last saved forward"; exit 5; }
-[ -z "$rc" ] && [ "$(v up)" = 0 ] && { echo "t1841 pass: the arm A job is gone with no result (a reboot?), $rows forwards saved: restart it with upd26-1841.sh from the last saved forward"; exit 5; }
 now=$(TZ=America/Los_Angeles date +"%H:%M PST %m-%d")
 prog() { [ -n "${DRY:-}" ] && { echo "DRY progress: $1"; return; }
   for ob in o893 o900; do $ttp obligation --task 1841 progress $ob "$1" > /dev/null 2>&1 || echo "t1841 pass: no progress line on $ob"; done; touch $W/progress.stamp; }
+o=$(timeout 40 ssh -o BatchMode=yes -o ConnectTimeout=12 $A "echo a=\$(grep -c -e '^forward' $RA/rows-voice.txt 2> /dev/null); echo uprc=\$(cat $RA/detach/$AJ.rc 2> /dev/null); kill -0 \$(cat $RA/detach/$AJ.pid 2> /dev/null) 2> /dev/null && echo up=1 || echo up=0; echo last=\$(tail -n 1 $RA/ref-voice-s42/progress.jsonl 2> /dev/null | tr -d '\"{}' | cut -c1-110); echo load=\$(cut -d' ' -f1 /proc/loadavg)" 2> /dev/null) || o=
+v() { echo "$o" | sed -n "s/^$1=//p" | head -n 1; }
+# No answer (run 7641): the route from the project host to the lab boxes (a loopback forward) or the box itself. A run
+# can do nothing then, so before the epoch in snd-early/wake-by this only records progress and exits 0 (the daemon
+# moves to the next wait; the probe passes by itself once the box answers and has the row). From LATE on (04:10 PST
+# 12-15: the last time the final row could still make o900's 05:00 PST) it also sends the times note, once.
+LATE=1797336600
+if [ -z "$o" ]; then
+  err=$(timeout 20 ssh -o BatchMode=yes -o ConnectTimeout=12 $A true 2>&1 | tail -n 1 | tr -d '"' | cut -c1-140)
+  hard=$(cat $W/wake-by 2> /dev/null); t=$(date +%s)
+  if [ "$t" -lt "${hard:-0}" ] 2> /dev/null; then
+    prog "$now: no answer from $A (${err:-no ssh message}). Arm A's forward 6 was at block 36 of 50 at 00:39 PST 12-15, unread since; the final row follows 35-45 min after the box answers"
+    if [ "$t" -ge $LATE ] && [ ! -e $W/late.noted ]; then
+      note="ROWS flash voice authors, times: at $now the project host still cannot reach the lab boxes (the route is down since about 01:00 PST 12-15), so the final row of task #1841 misses 05:00 PST. By its pace the authors' run ended forward 6 on $A about 01:40 PST; that is unread. The forward-6 row, the finished clip's row and the final row follow 35-45 min after the route answers: the wait wakes the task by itself then. Early reads stand as sent: forward 5 authors 0.559 against ours 0.523 at the same forward, line 0.68, one seed."
+      if [ -n "${DRY:-}" ]; then echo "DRY note: $note"; else $ttp note "$note" > /dev/null 2>&1 && touch $W/late.noted || echo "t1841 pass: the times note was not sent"; fi
+    fi
+    echo "t1841 pass: no answer from $A before the wake time: progress recorded"; exit 0
+  fi
+  echo "t1841 pass: no answer from $A (${err:-no ssh message}) and the wake time in $W/wake-by has come: say what holds and the new time; if the box was restarted, restart arm A from its last saved forward (NOTES.md, the restart rule)"; exit 4
+fi
+rows=$(v a); rc=$(v uprc)
+[ -n "$rc" ] && [ "$rc" != 0 ] && { echo "t1841 pass: the arm A job ended rc=$rc with $rows forwards saved: read its log, restart from the last saved forward"; exit 5; }
+[ -z "$rc" ] && [ "$(v up)" = 0 ] && { echo "t1841 pass: the arm A job is gone with no result (a reboot?), $rows forwards saved: restart it with upd26-1841.sh from the last saved forward"; exit 5; }
 # forward 6 is the final sound: its row is out, the rest needs the task (exit 10 wakes it)
 last6() { [ "${rows:-0}" -ge 6 ] 2> /dev/null && [ -z "${DRY:-}" ] && { echo "t1841 pass: forward 6 is saved and its row is out: the final steps need the task (NOTES.md: judge the row, the final ROWS note, the reply to the serving project, finish1841.sh once the DONE row is there)"; exit 10; }
   [ -s $W/wake-by ] && [ -z "${DRY:-}" ] && [ "$(date +%s)" -ge "$(cat $W/wake-by)" ] 2> /dev/null && { echo "t1841 pass: the wake time in $W/wake-by has come ($rows forwards saved): o900 is due 05:00 PST 12-15, say what is delivered and the new time"; exit 11; }
