@@ -32,7 +32,7 @@ MESH_DEVICE=<device_name> HF_MODEL=<model_name> pytest models/demos/qwen3_vl/dem
 
 ## vLLM sampling
 
-Qwen3-VL uses CPU sampling by default. For Qwen3-VL-32B on T3K with 32 slots, set `tt.sample_on_device_mode` to `"decode_only"` in vLLM's additional configuration to sample decode tokens on the device. Prefill returns logits. The plugin also selects CPU sampling for structured output and positive `min_p`. The loader rejects `"all"` and device requests that would need the legacy bounded sampler. Qwen3-VL keeps synchronous scheduling and reloads the next token from the host on every step.
+Qwen3-VL uses CPU sampling by default. For Qwen3-VL-32B on T3K with 32 slots, set `tt.sample_on_device_mode` to `"decode_only"` in vLLM's additional configuration to sample decode tokens on the device. Prefill returns logits. The paired plugin sends per-row `min_p` to the device on ordinary decode. Structured output keeps the batch on the CPU. The loader rejects `"all"` and device requests that would need the legacy bounded sampler. Qwen3-VL keeps synchronous scheduling and reloads the next token from the host on every step.
 
 ## Details
 - On the first execution of each model, TTNN will create weight cache files for that model, to speed up future runs.
