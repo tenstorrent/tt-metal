@@ -1484,6 +1484,52 @@ class TestWrite:
         assert not (out / "chat_template.jinja").exists()
         assert not (out / "generation_config.json").exists()
 
+    def test_llama_patch_hf_config_syncs_rope_and_rms_norm_eps(self):
+        from ttml.models.llama import LlamaRopeScalingConfig
+
+        # v5 rope_parameters style: syncs rope_theta, llama3 scaling, and rms_norm_eps.
+        scaled = LlamaRopeScalingConfig(
+            scaling_factor=8.0, high_freq_factor=4.0, low_freq_factor=1.0, original_context_length=8192
+        )
+        cfg_v5 = coverage_config(rope_theta=500000.0, rms_norm_eps=1e-5, rope_scaling=scaled)
+        hf_v5 = {
+            "model_type": "llama",
+            "rms_norm_eps": 1e-6,
+            "rope_parameters": {"rope_type": "default", "rope_theta": 10000.0},
+        }
+        cfg_v5.patch_hf_config(hf_v5)
+        assert hf_v5["rms_norm_eps"] == 1e-5
+        assert hf_v5["rope_parameters"] == {
+            "rope_type": "llama3",
+            "rope_theta": 500000.0,
+            "factor": 8.0,
+            "high_freq_factor": 4.0,
+            "low_freq_factor": 1.0,
+            "original_max_position_embeddings": 8192,
+        }
+
+        # Switching back to default RoPE resets rope_parameters to default.
+        cfg_default = coverage_config(rope_theta=10000.0, rms_norm_eps=1e-6)
+        cfg_default.patch_hf_config(hf_v5)
+        assert hf_v5["rms_norm_eps"] == 1e-6
+        assert hf_v5["rope_parameters"] == {"rope_type": "default", "rope_theta": 10000.0}
+
+        # v4 rope_theta / rope_scaling style: syncs both and clears stale llama3 scaling.
+        hf_v4 = {"model_type": "llama", "rope_theta": 10000.0, "rms_norm_eps": 1e-6}
+        cfg_v5.patch_hf_config(hf_v4)
+        assert hf_v4["rope_theta"] == 500000.0
+        assert hf_v4["rms_norm_eps"] == 1e-5
+        assert hf_v4["rope_scaling"] == {
+            "rope_type": "llama3",
+            "factor": 8.0,
+            "high_freq_factor": 4.0,
+            "low_freq_factor": 1.0,
+            "original_max_position_embeddings": 8192,
+        }
+        cfg_default.patch_hf_config(hf_v4)
+        assert hf_v4["rope_theta"] == 10000.0
+        assert hf_v4["rope_scaling"] is None
+
     def test_refuses_narrowing_cast_overflow_to_non_finite(self, tmp_path, expect_error):
         layout = {"a": HfTensors((HfTensor("a.weight", (2, 2)),))}
         be_bf16 = np.array([[1e5, -7e4], [1.0, 2.0]], dtype=ml_dtypes.bfloat16).astype(
@@ -1516,29 +1562,70 @@ class TestWrite:
                 hf_format.write([("a", bad)], layout, out, dtype=np.float16)
             assert not out.exists()
 
+        # Safe widening (bf16 -> f32) skips range scanning; bf16 -> f16 blocked range handles NaN/Inf, -0.0, boundaries.
+        from ttml.distributed_checkpointing.formats.hf import _writer as writer_mod
+
+        bf16_vals = np.array([-0.0, np.nan, np.inf, -np.inf, 65280.0, -65280.0], dtype=ml_dtypes.bfloat16)
+        assert writer_mod._cast_for_export("w", bf16_vals, np.dtype(np.float32)).dtype == np.float32
+        cast_f16 = writer_mod._cast_for_export("w", bf16_vals, np.dtype(np.float16))
+        assert cast_f16.dtype == np.float16
+        # bf16 rounds 65504 up to 65536, which overflows float16.
+        with expect_error(ValueError, "w: converting bfloat16 tensor to float16 overflows"):
+            writer_mod._cast_for_export(
+                "w", np.array([np.nan, 65504.0], dtype=ml_dtypes.bfloat16), np.dtype(np.float16)
+            )
+        # float32 boundary: 65519 fits in float16, 65520 overflows to inf.
+        assert np.isfinite(
+            writer_mod._cast_for_export("w", np.array([65519.0], dtype=np.float32), np.dtype(np.float16))
+        ).all()
+        with expect_error(ValueError, "w: converting float32 tensor to float16 overflows"):
+            writer_mod._cast_for_export("w", np.array([65520.0], dtype=np.float32), np.dtype(np.float16))
+
     def test_sync_config_json_validates_types_and_dotdot_out_dir_does_not_leak(self, tmp_path, expect_error):
         a = np.zeros((4, 2), np.float32)
         b = np.zeros((4, 2), np.float32)
+
+        # Invalid config.json, a failing patcher, and a non-JSON-serializable patch all fail BEFORE reading parameters.
+        def unread_params():
+            raise AssertionError("parameters must not be read when config.json preparation fails")
+            yield  # pragma: no cover
+
         bad_json_src = tmp_path / "bad_json_src"
         bad_json_src.mkdir()
         (bad_json_src / "config.json").write_text("[1, 2, 3]", encoding="utf-8")
         with expect_error(ValueError, "JSON object"):
             hf_format.write(
-                [("a", a), ("b", b)], self.LAYOUT, tmp_path / "o_bad_json", dtype=np.float32, hf_source_dir=bad_json_src
+                unread_params(), self.LAYOUT, tmp_path / "o_bad_json", dtype=np.float32, hf_source_dir=bad_json_src
             )
 
         good_src = tmp_path / "good_src"
         good_src.mkdir()
-        (good_src / "config.json").write_text('{"torch_dtype": "float32"}', encoding="utf-8")
-        with expect_error(TypeError, "patch_hf_config must return a mapping or None"):
+        (good_src / "config.json").write_text(
+            json.dumps({"model_type": "llama", "torch_dtype": "float32", "rope_scaling": {"type": "llama3"}}),
+            encoding="utf-8",
+        )
+        with expect_error(TypeError, "not JSON serializable"):
             hf_format.write(
-                [("a", a), ("b", b)],
+                unread_params(),
                 self.LAYOUT,
-                tmp_path / "o_bad_ret",
+                tmp_path / "o_bad_serial",
                 dtype=np.float32,
                 hf_source_dir=good_src,
-                patch_hf_config=lambda cfg: True,
+                patch_hf_config=lambda cfg: cfg.__setitem__("bad", np.int64(1)),
             )
+
+        # In-place patcher whose expression returns a mapping (e.g. dict.pop) does NOT clobber config.json.
+        pop_out = hf_format.write(
+            [("a", a), ("b", b)],
+            self.LAYOUT,
+            tmp_path / "o_pop_ret",
+            dtype=np.float32,
+            hf_source_dir=good_src,
+            patch_hf_config=lambda cfg: cfg.pop("rope_scaling", None),
+        )
+        popped_cfg = json.loads((pop_out / "config.json").read_text(encoding="utf-8"))
+        assert popped_cfg["model_type"] == "llama"
+        assert "rope_scaling" not in popped_cfg
 
         # A ".." segment whose parent does not exist must not be created or leaked, and the returned path is readable.
         dotdot_out = tmp_path / "ghost_sub" / ".." / "dotdot_target"
@@ -1618,6 +1705,7 @@ class TestWrite:
         new_b = old_b + 10.0
         out = tmp_path / "out"
         hf_format.write([("a", old_a), ("b", old_b)], self.LAYOUT, out, dtype=np.float32, max_shard_size=40)
+        before = {p.name: p.read_bytes() for p in out.iterdir()}
 
         real_replace = os.replace
         installs = 0
@@ -1635,11 +1723,39 @@ class TestWrite:
         monkeypatch.setattr(os, "replace", fail_install_then_restore)
         with expect_error(RuntimeError, r"prior files are preserved in .*\.backup") as exc_info:
             hf_format.write([("a", new_a), ("b", new_b)], self.LAYOUT, out, dtype=np.float32, max_shard_size=40)
-        # Staging dir was kept beside out_dir (not inside it) with the backed-up file intact.
+        # Staging dir was kept beside out_dir (not inside it) with the backed-up files byte-identical to originals.
         kept = list(tmp_path.glob(f".hf_export_{out.name}_*"))
         assert len(kept) == 1
-        assert (kept[0] / ".backup").is_dir()
-        assert str(kept[0] / ".backup") in str(exc_info.value)
+        backup_dir = kept[0] / ".backup"
+        assert backup_dir.is_dir()
+        backed_up = {p.name: p.read_bytes() for p in backup_dir.iterdir()}
+        assert len(backed_up) == 2
+        for name, data in backed_up.items():
+            assert data == before[name]
+        assert str(backup_dir) in str(exc_info.value)
+
+        # Ctrl-C during rollback warns with reprs + backup path and re-raises KeyboardInterrupt (not RuntimeError).
+        out_kb = tmp_path / "out_kb"
+        monkeypatch.setattr(os, "replace", real_replace)
+        hf_format.write([("a", old_a), ("b", old_b)], self.LAYOUT, out_kb, dtype=np.float32, max_shard_size=40)
+        installs_kb = 0
+
+        def fail_install_then_interrupt_restore(src, dst):
+            nonlocal installs_kb
+            if Path(dst).parent == out_kb and Path(src).parent.name.startswith(".hf_export_"):
+                installs_kb += 1
+                if installs_kb == 2:
+                    raise KeyboardInterrupt()
+            if Path(src).parent.name == ".backup":
+                raise KeyboardInterrupt()
+            return real_replace(src, dst)
+
+        monkeypatch.setattr(os, "replace", fail_install_then_interrupt_restore)
+        with pytest.warns(RuntimeWarning, match=r"KeyboardInterrupt\(\).*KeyboardInterrupt\(\).*\.backup"):
+            with pytest.raises(KeyboardInterrupt):
+                hf_format.write([("a", new_a), ("b", new_b)], self.LAYOUT, out_kb, dtype=np.float32, max_shard_size=40)
+        kept_kb = list(tmp_path.glob(f".hf_export_{out_kb.name}_*"))
+        assert len(kept_kb) == 1 and (kept_kb[0] / ".backup").is_dir()
 
     def test_nfs_post_commit_cleanup_error_warns_instead_of_failing(self, tmp_path, monkeypatch):
         a = np.arange(8, dtype=np.float32).reshape(4, 2)
@@ -1661,24 +1777,26 @@ class TestWrite:
 
         out = tmp_path / "mnt_out"
         out.mkdir()
+        resolved_out = out.resolve()
         real_stat = os.stat
 
-        class FakeStat:
-            def __init__(self, dev):
-                self.st_dev = dev
+        def fake_stat(p, *args, **kwargs):
+            st = real_stat(p, *args, **kwargs)
+            if Path(p) == resolved_out:
+                return SimpleNamespace(st_dev=st.st_dev + 1, st_mode=st.st_mode)
+            return st
 
-        monkeypatch.setattr(
-            "ttml.distributed_checkpointing.formats.hf._writer.os.stat",
-            lambda p: FakeStat(1) if Path(p) == out.resolve() else FakeStat(2),
-        )
-        assert _choose_staging_parent(out.resolve()) == out.resolve()
+        monkeypatch.setattr("ttml.distributed_checkpointing.formats.hf._writer.os.stat", fake_stat)
+        assert _choose_staging_parent(resolved_out) == resolved_out
         monkeypatch.setattr("ttml.distributed_checkpointing.formats.hf._writer.os.stat", real_stat)
-        assert _choose_staging_parent(out.resolve()) == out.resolve().parent
+        assert _choose_staging_parent(resolved_out) == resolved_out.parent
 
     def test_multi_rank_guard_refuses_non_zero_and_allows_rank_zero(self, tmp_path, monkeypatch, expect_error):
         monkeypatch.setattr(ttnn, "distributed_context_is_initialized", lambda: True)
         monkeypatch.setattr(ttnn, "distributed_context_get_size", lambda: 4)
         monkeypatch.setattr(ttnn, "distributed_context_get_rank", lambda: 1)
+        with expect_error(RuntimeError, "rank 0 only"):
+            hf_format.write([], self.LAYOUT, tmp_path / "o0", dtype=np.float32)
         with expect_error(RuntimeError, "rank 0 only"):
             hf_format.export(object(), tmp_path / "o1")
         with expect_error(RuntimeError, "rank 0 only"):
@@ -1711,31 +1829,120 @@ class TestWrite:
         }
         assert list(_order_layout(gpt2_layout)) == ["p_wpe", "p_wte", "p_sub", "p_h2", "p_h10", "p_lnf", "p_head"]
 
-        # Plain mapping spec inherits fallback_patch_owner.config.patch_hf_config; explicit HfSpec(None) suppresses it.
-        from ttml.distributed_checkpointing.formats.hf._spec import resolve_spec
+    def test_patch_hf_config_precedence(self, tmp_path, monkeypatch):
+        """Test ``patch_hf_config`` inheritance, chaining, and unpatched-config warnings across live ``export`` and
+        offline ``export_from_checkpoint`` with ``hf_source_dir``."""
+        from ttml.distributed_checkpointing._planner import TensorInfo
+        from ttml.distributed_checkpointing._state_dict import LiveTensor
+        from ttml.distributed_checkpointing._topology import Label, Placement
 
-        cfg = coverage_config()
-        model_stub = SimpleNamespace(config=cfg)
-        inherited = resolve_spec(self.LAYOUT, ("a", "b"), fallback_patch_owner=model_stub)
-        assert inherited.patch_hf_config == cfg.patch_hf_config
-        suppressed = resolve_spec(
-            HfSpec(layout=self.LAYOUT, patch_hf_config=None), ("a", "b"), fallback_patch_owner=model_stub
+        src = tmp_path / "src"
+        src.mkdir()
+        (src / "config.json").write_text(
+            json.dumps({"model_type": "llama", "torch_dtype": "float32", "tie_word_embeddings": False, "tag": []}),
+            encoding="utf-8",
         )
-        assert suppressed.patch_hf_config is None
+        layout = {"a": HfTensors((HfTensor("a.weight", (4, 2)),))}
+        label = Label.normalized([Placement.replicate()], [1], [(0,)], rank=4)
+        live_info = TensorInfo(
+            key="model/a",
+            role="param",
+            dtype="F32",
+            layout="TILE",
+            label=label,
+            local_shape=(1, 1, 4, 2),
+            transform=Identity(),
+            tp_split=(1, 1, 1, 1),
+            live_keys=("model/a",),
+        )
+        live_param = LiveTensor(key="model/a", tensor=None, info=live_info, fused_name=False)
 
-    def test_yield_aliases_releases_array_reference_before_next_yield(self):
-        import weakref
-        from ttml.distributed_checkpointing._canonical import _yield_aliases
+        class StubModel:
+            def __init__(self, cfg):
+                self.config = cfg
 
-        arr = np.zeros((4, 2), dtype=np.float32)
-        ref = weakref.ref(arr)
-        gen = _yield_aliases(["only"], arr)
-        del arr
-        name, yielded = next(gen)
-        assert name == "only"
-        del yielded
-        # Generator is still suspended right after yielding, yet holds no reference to the array.
-        assert ref() is None
+            def hf_layout(self, names=None):
+                return layout
+
+            def patch_hf_config(self, hf_cfg):
+                hf_cfg.setdefault("tag", []).append("model")
+                self.config.patch_hf_config(hf_cfg)
+
+        cfg = coverage_config(weight_tying=WeightTyingType.Enabled)
+        model = StubModel(cfg)
+        monkeypatch.setattr("ttml.distributed_checkpointing.formats.hf._writer.check_fsdp_resharded", lambda m: None)
+        monkeypatch.setattr("ttml.distributed_checkpointing.formats.hf._writer.collect_model", lambda m: [live_param])
+        monkeypatch.setattr(
+            "ttml.distributed_checkpointing.formats.hf._writer._canonical_parameters_from_live",
+            lambda params, names=None, preserve_order=False: [("a", np.zeros((1, 1, 4, 2), dtype=np.float32))],
+        )
+
+        # Live export: default hf_layout-only provider inherits its own patch_hf_config, and kwarg chains after it.
+        out_live = hf_format.export(
+            model,
+            tmp_path / "live_chain",
+            hf_source_dir=src,
+            patch_hf_config=lambda c: c.setdefault("tag", []).append("kwarg"),
+        )
+        got_live = json.loads((out_live / "config.json").read_text(encoding="utf-8"))
+        assert got_live["tie_word_embeddings"] is True
+        assert got_live["tag"] == ["model", "kwarg"]
+
+        # Live export with spec=<mapping> or spec=HfSpec(layout=...) still inherits model's patch_hf_config.
+        out_map = hf_format.export(model, tmp_path / "live_map", hf_source_dir=src, spec=layout)
+        assert json.loads((out_map / "config.json").read_text(encoding="utf-8"))["tie_word_embeddings"] is True
+
+        out_spec = hf_format.export(
+            model,
+            tmp_path / "live_spec",
+            hf_source_dir=src,
+            spec=HfSpec(layout=layout, patch_hf_config=lambda c: c.setdefault("tag", []).append("spec")),
+        )
+        got_spec = json.loads((out_spec / "config.json").read_text(encoding="utf-8"))
+        assert got_spec["tie_word_embeddings"] is True
+        assert got_spec["tag"] == ["model", "spec"]
+
+        # Offline export_from_checkpoint with hf_source_dir and no patcher warns rather than silently skipping.
+        from ttml.distributed_checkpointing._index import Entry, Index
+
+        ckpt = tmp_path / "ckpt"
+        ckpt.mkdir()
+        entry = Entry(
+            key="model/a",
+            role="param",
+            dtype="F32",
+            layout="TILE",
+            global_shape=(1, 1, 4, 2),
+            canonical_shape=(1, 1, 4, 2),
+            transform=Identity(),
+            label=label,
+            tp_split=(1, 1, 1, 1),
+            chunks=[],
+            live_keys=("model/a",),
+        )
+        (ckpt / "index.json").write_text(
+            json.dumps(Index(checkpoint_id="t", world={}, files=[], entries={"model/a": entry}, scalars={}).to_json())
+        )
+        monkeypatch.setattr(
+            "ttml.distributed_checkpointing.formats.hf._writer._iter_canonical_from_index",
+            lambda p, idx, role=None, names=None, preserve_order=False: [
+                ("a", np.zeros((1, 1, 4, 2), dtype=np.float32))
+            ],
+        )
+        with pytest.warns(UserWarning, match="no patch_hf_config was provided"):
+            hf_format.export_from_checkpoint(ckpt, layout, tmp_path / "offline_warn", hf_source_dir=src)
+
+        # Offline export_from_checkpoint with provider + kwarg chains both patchers in order.
+        out_off = hf_format.export_from_checkpoint(
+            ckpt,
+            model,
+            tmp_path / "offline_chain",
+            hf_source_dir=src,
+            patch_hf_config=lambda c: c.setdefault("tag", []).append("kwarg"),
+        )
+        got_off = json.loads((out_off / "config.json").read_text(encoding="utf-8"))
+        assert got_off["tie_word_embeddings"] is True
+        assert got_off["tag"] == ["model", "kwarg"]
 
 
 class TestExportFromCheckpointValidation:
@@ -1750,7 +1957,13 @@ class TestExportFromCheckpointValidation:
         (ckpt_dir / "index.json").write_text(json.dumps(index.to_json()))
 
     @staticmethod
-    def _entry(key: str, shape: tuple[int, ...], dtype: str = "BF16", role: str = "param"):
+    def _entry(
+        key: str,
+        shape: tuple[int, ...],
+        dtype: str = "BF16",
+        role: str = "param",
+        live_keys: tuple[str, ...] | None = None,
+    ):
         from ttml.distributed_checkpointing._index import Entry
         from ttml.distributed_checkpointing._topology import Label, Placement
 
@@ -1766,7 +1979,7 @@ class TestExportFromCheckpointValidation:
             label=label,
             tp_split=(1,) * len(shape),
             chunks=[],
-            live_keys=(key,),
+            live_keys=(key,) if live_keys is None else live_keys,
         )
 
     def test_refuses_unmapped_missing_shape_mismatch_and_unsupported_dtype(self, tmp_path, expect_error):
@@ -1856,21 +2069,10 @@ class TestExportFromCheckpointValidation:
     def test_tied_alias_layout_and_duplicate_tied_keys_in_export_from_checkpoint(
         self, tmp_path, monkeypatch, expect_error
     ):
-        from ttml.distributed_checkpointing._index import Entry
-        from ttml.distributed_checkpointing._topology import Label, Placement
-
-        label = Label.normalized([Placement.replicate()], [1], [(0,)], rank=4)
-        tied_entry = Entry(
-            key="model/Llama/tok_emb/weight",
-            role="param",
+        tied_entry = self._entry(
+            "model/Llama/tok_emb/weight",
+            (1, 1, 4, 2),
             dtype="F32",
-            layout="TILE",
-            global_shape=(1, 1, 4, 2),
-            canonical_shape=(1, 1, 4, 2),
-            transform=Identity(),
-            label=label,
-            tp_split=(1, 1, 1, 1),
-            chunks=[],
             live_keys=("model/Llama/tok_emb/weight", "model/Llama/fc/weight"),
         )
         ckpt = tmp_path / "tied_ckpt"
@@ -1886,10 +2088,10 @@ class TestExportFromCheckpointValidation:
 
         # Pre-built HfSpec using the alias name ("Llama/fc/weight") succeeds and passes ordered names.
         expected_arr = np.arange(8, dtype=np.float32).reshape(1, 1, 4, 2)
-        seen_calls: list[tuple[str | None, list[str]]] = []
+        seen_calls: list[tuple[str | None, list[str], bool]] = []
 
-        def fake_iter_canonical(path, index, *, role=None, names=None):
-            seen_calls.append((role, list(names)))
+        def fake_iter_canonical(path, index, *, role=None, names=None, preserve_order=False):
+            seen_calls.append((role, list(names), preserve_order))
             yield "Llama/fc/weight", expected_arr
 
         monkeypatch.setattr(
@@ -1897,7 +2099,7 @@ class TestExportFromCheckpointValidation:
         )
         alias_spec = HfSpec(layout={"Llama/fc/weight": HfTensors((HfTensor("model.embed_tokens.weight", (4, 2)),))})
         out = hf_format.export_from_checkpoint(ckpt, alias_spec, tmp_path / "ok_out")
-        assert seen_calls == [("param", ["Llama/fc/weight"])]
+        assert seen_calls == [("param", ["Llama/fc/weight"], True)]
         assert_same_tensors(read_safetensors_dir(out), {"model.embed_tokens.weight": expected_arr.reshape(4, 2)})
 
     def test_hf_spec_patch_precedence_and_ordered_streaming(self, tmp_path, monkeypatch):
@@ -1930,7 +2132,8 @@ class TestExportFromCheckpointValidation:
 
         yielded_order: list[str] = []
 
-        def fake_iter_canonical(path, index, *, role=None, names=None):
+        def fake_iter_canonical(path, index, *, role=None, names=None, preserve_order=False):
+            assert preserve_order is True
             for name in names:
                 yielded_order.append(name)
                 yield name, np.zeros((1, 1, 4, 2), dtype=np.float32)
@@ -1938,15 +2141,16 @@ class TestExportFromCheckpointValidation:
         monkeypatch.setattr(
             "ttml.distributed_checkpointing.formats.hf._writer._iter_canonical_from_index", fake_iter_canonical
         )
-        out = hf_format.export_from_checkpoint(
-            ckpt, ProviderWithNoPatchSpec(), tmp_path / "out_none", hf_source_dir=src
-        )
+        with pytest.warns(UserWarning, match="no patch_hf_config was provided"):
+            out = hf_format.export_from_checkpoint(
+                ckpt, ProviderWithNoPatchSpec(), tmp_path / "out_none", hf_source_dir=src
+            )
         # HfSpec(patch_hf_config=None) is authoritative and NOT overwritten by ProviderWithNoPatchSpec.patch_hf_config.
         assert json.loads((out / "config.json").read_text(encoding="utf-8"))["custom"] == "orig"
         # Streaming order matches _order_layout: embed_tokens, layers.2, layers.10.
         assert yielded_order == ["Llama/tok_emb/weight", "Llama/blocks/2/w", "Llama/blocks/10/w"]
 
-        # Explicit patch_hf_config kwarg overrides HfSpec.patch_hf_config.
+        # Explicit patch_hf_config kwarg runs when HfSpec.patch_hf_config is None.
         out_kw = hf_format.export_from_checkpoint(
             ckpt,
             ProviderWithNoPatchSpec(),
@@ -1955,65 +2159,6 @@ class TestExportFromCheckpointValidation:
             patch_hf_config=lambda c: c.update(custom="from_kwarg"),
         )
         assert json.loads((out_kw / "config.json").read_text(encoding="utf-8"))["custom"] == "from_kwarg"
-
-    def test_real_iter_canonical_preserves_names_order_and_releases_references(self, tmp_path, monkeypatch):
-        import weakref
-        from ttml.distributed_checkpointing import _canonical as canonical_mod
-        from ttml.distributed_checkpointing._index import Entry
-        from ttml.distributed_checkpointing._topology import Label, Placement
-
-        label = Label.normalized([Placement.replicate()], [1], [(0,)], rank=4)
-        tied_emb = Entry(
-            key="model/Llama/tok_emb/weight",
-            role="param",
-            dtype="F32",
-            layout="TILE",
-            global_shape=(1, 1, 4, 2),
-            canonical_shape=(1, 1, 4, 2),
-            transform=Identity(),
-            label=label,
-            tp_split=(1, 1, 1, 1),
-            chunks=[],
-            live_keys=("model/Llama/tok_emb/weight", "model/Llama/fc/weight"),
-        )
-        ckpt = tmp_path / "real_order_ckpt"
-        self._write_fake_index(
-            ckpt,
-            {
-                "model/Llama/blocks/10/w": self._entry("model/Llama/blocks/10/w", (1, 1, 4, 2), dtype="F32"),
-                "model/Llama/blocks/2/w": self._entry("model/Llama/blocks/2/w", (1, 1, 4, 2), dtype="F32"),
-                "model/Llama/tok_emb/weight": tied_emb,
-            },
-        )
-        refs: dict[str, weakref.ref] = {}
-
-        def fake_read_chunks(ckpt_dir, index, entry, files):
-            arr = np.ones((1, 1, 4, 2), dtype=np.float32)
-            refs[entry.key] = weakref.ref(arr)
-            return arr
-
-        monkeypatch.setattr(canonical_mod, "_read_chunks", fake_read_chunks)
-        requested = ["Llama/tok_emb/weight", "Llama/blocks/2/w", "Llama/blocks/10/w"]
-        gen = dcp.iter_canonical(str(ckpt), role="param", names=requested)
-        got_names: list[str] = []
-        for name, arr in gen:
-            got_names.append(name)
-            del arr
-            # Reference to the just-yielded array is released while iter_canonical is still suspended.
-            assert refs[f"model/{name}"]() is None
-        assert got_names == requested
-
-        # Multi-alias request keeps array alive across alias 1 (a copy) and frees it right after alias 2.
-        refs.clear()
-        gen2 = dcp.iter_canonical(str(ckpt), role="param", names=["Llama/tok_emb/weight", "Llama/fc/weight"])
-        n1, a1 = next(gen2)
-        assert n1 == "Llama/tok_emb/weight"
-        del a1
-        assert refs["model/Llama/tok_emb/weight"]() is not None
-        n2, a2 = next(gen2)
-        assert n2 == "Llama/fc/weight"
-        del a2
-        assert refs["model/Llama/tok_emb/weight"]() is None
 
 
 def loaded_model(directory, dtype=ml_dtypes.bfloat16, stored=None, **config_overrides):

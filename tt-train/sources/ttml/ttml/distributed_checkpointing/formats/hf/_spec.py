@@ -20,8 +20,8 @@ import numpy as np
 
 # (blocks, one per source) -> blocks of the same shapes.
 BlockTransform = Callable[..., list[np.ndarray]]
-# Mutate a copied HF config.json dict in place (returning None) or return an updated dict.
-ConfigPatcher = Callable[[dict[str, Any]], dict[str, Any] | None]
+# Mutate a copied HF config.json dict in place (return value is ignored).
+ConfigPatcher = Callable[[dict[str, Any]], Any]
 
 
 @dataclass(frozen=True)
@@ -151,17 +151,42 @@ def _resolve_config_patch(obj: Any) -> ConfigPatcher | None:
     return patch if callable(patch) else None
 
 
+def chain_config_patchers(*patchers: ConfigPatcher | None) -> ConfigPatcher | None:
+    """Compose non-None ``ConfigPatcher`` callables in order (each mutating the config dict in place)."""
+    active: list[ConfigPatcher] = []
+    for patcher in patchers:
+        if patcher is None:
+            continue
+        if not callable(patcher):
+            raise TypeError(f"patch_hf_config must be callable or None, got {type(patcher).__name__}")
+        if patcher not in active:
+            active.append(patcher)
+    if not active:
+        return None
+    if len(active) == 1:
+        return active[0]
+
+    def _chained(hf_config: dict[str, Any]) -> None:
+        for patcher in active:
+            patcher(hf_config)
+
+    return _chained
+
+
 def _coerce_spec(value: Any, *, source: str = "spec", fallback_patch_owner: Any = None) -> HfSpec:
     """Coerce an ``HfSpec`` or plain layout mapping into an ``HfSpec``.
 
-    An explicit ``HfSpec`` is authoritative for ``patch_hf_config`` (even when ``None``); a plain layout mapping
-    inherits ``patch_hf_config`` from *fallback_patch_owner* if one exists.
+    When *fallback_patch_owner* supplies a ``patch_hf_config`` (for example, the live model in ``hf.export``), it runs
+    first so passing a plain mapping or an ``HfSpec`` with an extra patcher adds to the model's architecture sync
+    rather than silently dropping it.
     """
+    fallback = _resolve_config_patch(fallback_patch_owner) if fallback_patch_owner is not None else None
     if isinstance(value, HfSpec):
-        return value
+        if fallback is None:
+            return value
+        return HfSpec(layout=value.layout, patch_hf_config=chain_config_patchers(fallback, value.patch_hf_config))
     if isinstance(value, Mapping):
-        patch = _resolve_config_patch(fallback_patch_owner) if fallback_patch_owner is not None else None
-        return HfSpec(layout=value, patch_hf_config=patch)
+        return HfSpec(layout=value, patch_hf_config=fallback)
     raise TypeError(
         f"{source} must resolve to an HfSpec or a mapping of parameter names to HfTensors, got {type(value).__name__}"
     )
@@ -194,7 +219,7 @@ def resolve_spec(
     """Resolve an ``HfSpec``, provider (``hf_spec``/``hf_layout``), plain layout mapping, or callable into an
     :class:`HfSpec`."""
     if isinstance(spec, HfSpec):
-        return spec
+        return _coerce_spec(spec, source="spec", fallback_patch_owner=fallback_patch_owner)
     if callable(spec_fn := getattr(spec, "hf_spec", None)):
         result = spec_fn(parameter_names)
         if not isinstance(result, HfSpec):
