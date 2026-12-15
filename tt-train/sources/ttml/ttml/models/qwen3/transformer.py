@@ -62,12 +62,18 @@ class Qwen3MLP(AbstractModuleBase):
         )
 
     def forward(self, x):
-        return ttml.ops.swiglu.swiglu(
-            x,
-            self.gate_proj.weight.tensor,
-            self.down_proj.weight.tensor,
-            self.up_proj.weight.tensor,
-        )
+        projections = (self.gate_proj, self.up_proj, self.down_proj)
+        if all(type(p) is LinearLayer for p in projections):
+            # The fused op reads the weights directly, so it is used only while no projection is wrapped.
+            return ttml.ops.swiglu.swiglu(
+                x,
+                self.gate_proj.weight.tensor,
+                self.down_proj.weight.tensor,
+                self.up_proj.weight.tensor,
+            )
+        # A projection is wrapped (a LoRA layer, say): run each one's own forward, or the wrapper would be skipped.
+        gate = ttml.ops.unary.silu(self.gate_proj(x))
+        return self.down_proj(ttml.ops.binary.mul(gate, self.up_proj(x)))
 
 
 class Qwen3Block(AbstractModuleBase):
