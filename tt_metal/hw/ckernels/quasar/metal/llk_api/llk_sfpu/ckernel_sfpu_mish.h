@@ -86,86 +86,95 @@ inline void calculate_mish_bf16() {
 // (bits(tmp) + 127) << 23 is the float 2^j (the 0x4B4 high bits shift out) and u = r * 2^j. That equals
 // setexp(r, exexp(r) + j) wherever it is normal and flushes to 0 where its e < 1 check gives 0
 // (j >= -127 for a >= -88).
+// ROW1 = 0 computes row 0 twice, for an odd ITERATIONS tail.
+template <int ROW1>
+sfpi_inline void mish_fp32_rows() {
+    sfpi::vFloat a0 = sfpi::max(sfpi::dst_reg[0], -88.0f);
+    sfpi::vFloat a1 = sfpi::max(sfpi::dst_reg[ROW1], -88.0f);
+    // Each constant is loaded once per row pair (SFPLOADI) and used by both rows.
+    const sfpi::vFloat log2e = 1.442695f;
+    const sfpi::vFloat rnd = 12582912.0f;
+    sfpi::vFloat t0 = a0 * log2e + rnd;
+    sfpi::vFloat t1 = a1 * log2e + rnd;
+    sfpi::vFloat s0 = sfpi::as<sfpi::vFloat>((sfpi::as<sfpi::vInt>(t0) + 127) << 23);
+    sfpi::vFloat s1 = sfpi::as<sfpi::vFloat>((sfpi::as<sfpi::vInt>(t1) + 127) << 23);
+    t0 = t0 - 12582912.0f;
+    t1 = t1 - 12582912.0f;
+    const sfpi::vFloat neg_ln2_hi = -6.93145752e-1f;
+    sfpi::vFloat f0 = t0 * neg_ln2_hi + a0;
+    sfpi::vFloat f1 = t1 * neg_ln2_hi + a1;
+    const sfpi::vFloat neg_ln2_lo = -1.42860677e-6f;
+    f0 = t0 * neg_ln2_lo + f0;
+    f1 = t1 * neg_ln2_lo + f1;
+    const sfpi::vFloat c6 = 1.37805939e-3f;
+    const sfpi::vFloat c5 = 8.37312452e-3f;
+    sfpi::vFloat r0 = c6 * f0 + c5;
+    sfpi::vFloat r1 = c6 * f1 + c5;
+    r0 = r0 * f0 + sfpi::vConstFloatPrgm1;
+    r1 = r1 * f1 + sfpi::vConstFloatPrgm1;
+    r0 = r0 * f0 + sfpi::vConstFloatPrgm2;
+    r1 = r1 * f1 + sfpi::vConstFloatPrgm2;
+    r0 = r0 * f0 + sfpi::vConstFloatPrgm3;
+    r1 = r1 * f1 + sfpi::vConstFloatPrgm3;
+    r0 = r0 * f0 + 1.0f;
+    r1 = r1 * f1 + 1.0f;
+    r0 = r0 * f0 + 1.0f;
+    r1 = r1 * f1 + 1.0f;
+    sfpi::vFloat u0 = r0 * s0;
+    sfpi::vFloat u1 = r1 * s1;
+    // d = (u + 1)^2 + 1, n = u (u + 2)
+    sfpi::vFloat d0 = u0 + 1.0f;
+    sfpi::vFloat d1 = u1 + 1.0f;
+    d0 = d0 * d0 + 1.0f;
+    d1 = d1 * d1 + 1.0f;
+    sfpi::vFloat n0 = u0 + sfpi::vConstFloatPrgm0;
+    sfpi::vFloat n1 = u1 + sfpi::vConstFloatPrgm0;
+    n0 = u0 * n0;
+    n1 = u1 * n1;
+    sfpi::vFloat i0 = sfpi::approx_recip(d0);
+    sfpi::vFloat i1 = sfpi::approx_recip(d1);
+    sfpi::vFloat e0 = sfpi::vConstFloatPrgm0 - d0 * i0;
+    sfpi::vFloat e1 = sfpi::vConstFloatPrgm0 - d1 * i1;
+    i0 = i0 * e0;
+    i1 = i1 * e1;
+    e0 = sfpi::vConstFloatPrgm0 - d0 * i0;
+    e1 = sfpi::vConstFloatPrgm0 - d1 * i1;
+    i0 = i0 * e0;
+    i1 = i1 * e1;
+    n0 = n0 * i0;
+    n1 = n1 * i1;
+    // t = n / d below 0, 1 - 2 / d from 0, 1 from 8 (x * 1 = x exactly).
+    const sfpi::vFloat sat_hi = 8.0f;
+    sfpi::vFloat x0 = sfpi::dst_reg[0];
+    v_if(x0 >= 0.0f) {
+        n0 = 1.0f - sfpi::vConstFloatPrgm0 * i0;
+        v_and(x0 >= sat_hi);
+        n0 = 1.0f;
+    }
+    v_endif;
+    sfpi::vFloat x1 = sfpi::dst_reg[ROW1];
+    v_if(x1 >= 0.0f) {
+        n1 = 1.0f - sfpi::vConstFloatPrgm0 * i1;
+        v_and(x1 >= sat_hi);
+        n1 = 1.0f;
+    }
+    v_endif;
+    n0 = x0 * n0;
+    n1 = x1 * n1;
+    sfpi::dst_reg[0] = n0;
+    sfpi::dst_reg[ROW1] = n1;
+}
+
 template <int ITERATIONS>
 inline void calculate_mish_fp32() {
-    static_assert(ITERATIONS % 2 == 0);
 #pragma GCC unroll 4
-    for (int d = 0; d < ITERATIONS; d += 2) {
-        sfpi::vFloat a0 = sfpi::max(sfpi::dst_reg[0], -88.0f);
-        sfpi::vFloat a1 = sfpi::max(sfpi::dst_reg[1], -88.0f);
-        // Each constant is loaded once per row pair (SFPLOADI) and used by both rows.
-        const sfpi::vFloat log2e = 1.442695f;
-        const sfpi::vFloat rnd = 12582912.0f;
-        sfpi::vFloat t0 = a0 * log2e + rnd;
-        sfpi::vFloat t1 = a1 * log2e + rnd;
-        sfpi::vFloat s0 = sfpi::as<sfpi::vFloat>((sfpi::as<sfpi::vInt>(t0) + 127) << 23);
-        sfpi::vFloat s1 = sfpi::as<sfpi::vFloat>((sfpi::as<sfpi::vInt>(t1) + 127) << 23);
-        t0 = t0 - 12582912.0f;
-        t1 = t1 - 12582912.0f;
-        const sfpi::vFloat neg_ln2_hi = -6.93145752e-1f;
-        sfpi::vFloat f0 = t0 * neg_ln2_hi + a0;
-        sfpi::vFloat f1 = t1 * neg_ln2_hi + a1;
-        const sfpi::vFloat neg_ln2_lo = -1.42860677e-6f;
-        f0 = t0 * neg_ln2_lo + f0;
-        f1 = t1 * neg_ln2_lo + f1;
-        const sfpi::vFloat c6 = 1.37805939e-3f;
-        const sfpi::vFloat c5 = 8.37312452e-3f;
-        sfpi::vFloat r0 = c6 * f0 + c5;
-        sfpi::vFloat r1 = c6 * f1 + c5;
-        r0 = r0 * f0 + sfpi::vConstFloatPrgm1;
-        r1 = r1 * f1 + sfpi::vConstFloatPrgm1;
-        r0 = r0 * f0 + sfpi::vConstFloatPrgm2;
-        r1 = r1 * f1 + sfpi::vConstFloatPrgm2;
-        r0 = r0 * f0 + sfpi::vConstFloatPrgm3;
-        r1 = r1 * f1 + sfpi::vConstFloatPrgm3;
-        r0 = r0 * f0 + 1.0f;
-        r1 = r1 * f1 + 1.0f;
-        r0 = r0 * f0 + 1.0f;
-        r1 = r1 * f1 + 1.0f;
-        sfpi::vFloat u0 = r0 * s0;
-        sfpi::vFloat u1 = r1 * s1;
-        // d = (u + 1)^2 + 1, n = u (u + 2)
-        sfpi::vFloat d0 = u0 + 1.0f;
-        sfpi::vFloat d1 = u1 + 1.0f;
-        d0 = d0 * d0 + 1.0f;
-        d1 = d1 * d1 + 1.0f;
-        sfpi::vFloat n0 = u0 + sfpi::vConstFloatPrgm0;
-        sfpi::vFloat n1 = u1 + sfpi::vConstFloatPrgm0;
-        n0 = u0 * n0;
-        n1 = u1 * n1;
-        sfpi::vFloat i0 = sfpi::approx_recip(d0);
-        sfpi::vFloat i1 = sfpi::approx_recip(d1);
-        sfpi::vFloat e0 = sfpi::vConstFloatPrgm0 - d0 * i0;
-        sfpi::vFloat e1 = sfpi::vConstFloatPrgm0 - d1 * i1;
-        i0 = i0 * e0;
-        i1 = i1 * e1;
-        e0 = sfpi::vConstFloatPrgm0 - d0 * i0;
-        e1 = sfpi::vConstFloatPrgm0 - d1 * i1;
-        i0 = i0 * e0;
-        i1 = i1 * e1;
-        n0 = n0 * i0;
-        n1 = n1 * i1;
-        // t = n / d below 0, 1 - 2 / d from 0, 1 from 8 (x * 1 = x exactly).
-        const sfpi::vFloat sat_hi = 8.0f;
-        sfpi::vFloat x0 = sfpi::dst_reg[0];
-        v_if(x0 >= 0.0f) {
-            n0 = 1.0f - sfpi::vConstFloatPrgm0 * i0;
-            v_and(x0 >= sat_hi);
-            n0 = 1.0f;
-        }
-        v_endif;
-        sfpi::vFloat x1 = sfpi::dst_reg[1];
-        v_if(x1 >= 0.0f) {
-            n1 = 1.0f - sfpi::vConstFloatPrgm0 * i1;
-            v_and(x1 >= sat_hi);
-            n1 = 1.0f;
-        }
-        v_endif;
-        n0 = x0 * n0;
-        n1 = x1 * n1;
-        sfpi::dst_reg[0] = n0;
-        sfpi::dst_reg[1] = n1;
+    for (int d = 0; d < ITERATIONS / 2; d++) {
+        mish_fp32_rows<1>();
         sfpi::dst_reg += 2;
+    }
+    if constexpr (ITERATIONS % 2) {
+        mish_fp32_rows<0>();
+        sfpi::dst_reg++;
     }
 }
 
@@ -186,31 +195,28 @@ inline void calculate_mish() {
     constexpr float SAT_HI = 8.0f;
     if constexpr (!is_fp32_dest_acc_en) {
         calculate_mish_bf16<ITERATIONS>();
-        return;
-    }
-    if constexpr (!APPROXIMATION_MODE) {
+    } else if constexpr (!APPROXIMATION_MODE) {
         calculate_mish_fp32<ITERATIONS>();
-        return;
-    }
-
+    } else {
 #pragma GCC unroll 8
-    for (int d = 0; d < ITERATIONS; d++) {
-        sfpi::vFloat x = sfpi::dst_reg[0];
+        for (int d = 0; d < ITERATIONS; d++) {
+            sfpi::vFloat x = sfpi::dst_reg[0];
 
-        sfpi::vFloat u = _mish_exp_21f_(x);
-        sfpi::vFloat denom = u + 1.0f;
-        denom = denom * denom + 1.0f;
-        // n goes before approx_recip so it fills the wait after the last SFPMAD.
-        sfpi::vFloat n = u * (u + sfpi::vConstFloatPrgm0);
-        sfpi::vFloat inv_denom = sfpi::approx_recip(denom);
-        sfpi::vFloat t = n * inv_denom;
-        v_if(x >= 0.0f) { t = 1.0f - sfpi::vConstFloatPrgm0 * inv_denom; }
-        v_endif;
-        sfpi::vFloat result = x * t;
-        v_if(x >= SAT_HI) { result = x; }
-        v_endif;
-        sfpi::dst_reg[0] = result;
-        sfpi::dst_reg++;
+            sfpi::vFloat u = _mish_exp_21f_(x);
+            sfpi::vFloat denom = u + 1.0f;
+            denom = denom * denom + 1.0f;
+            // n goes before approx_recip so it fills the wait after the last SFPMAD.
+            sfpi::vFloat n = u * (u + sfpi::vConstFloatPrgm0);
+            sfpi::vFloat inv_denom = sfpi::approx_recip(denom);
+            sfpi::vFloat t = n * inv_denom;
+            v_if(x >= 0.0f) { t = 1.0f - sfpi::vConstFloatPrgm0 * inv_denom; }
+            v_endif;
+            sfpi::vFloat result = x * t;
+            v_if(x >= SAT_HI) { result = x; }
+            v_endif;
+            sfpi::dst_reg[0] = result;
+            sfpi::dst_reg++;
+        }
     }
 }
 
