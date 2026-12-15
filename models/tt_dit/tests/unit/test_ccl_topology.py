@@ -43,6 +43,23 @@ def test_set_topology_refuses_a_topology_the_axis_cannot_run(expect_error) -> No
     assert manager.get_topology(1, CCLOp.REDUCE_SCATTER) == Linear
 
 
+@pytest.mark.parametrize("fused_first", [True, False], ids=["fused_first", "plain_first"])
+def test_reduce_scatter_buffers_keep_output_only_pairs_apart(monkeypatch, fused_first) -> None:
+    """The fused matmul + reduce-scatter's output-only pair and a plain reduce-scatter's full pair of the same shape and
+    axis are separate entries in either order: the plain one has intermediates, and no output buffer is shared."""
+    monkeypatch.setattr(ttnn, "synchronize_device", lambda mesh_device: None)
+    monkeypatch.setattr(ttnn, "allocate_tensor_on_device", lambda shape, *args: object())
+    manager = _manager([Ring, Linear])
+    manager._ping_pong_buffer_cache, manager._ping_pong_buffer_indices = {}, {}
+    shape = (1, 1, 64, 256)
+    calls = [{"return_intermediate": False}, {}]
+    pairs = [manager.get_rs_ping_pong_buffer(shape, 3, 0, **kw) for kw in (calls if fused_first else calls[::-1])]
+    fused, plain = pairs if fused_first else pairs[::-1]
+    assert fused[0] is None and plain[0] is not None
+    assert fused[1] is not plain[1]
+    assert len(manager._ping_pong_buffer_cache) == 2
+
+
 @pytest.mark.parametrize("topology", ["ring", ttnn.FabricType.TORUS_X], ids=["str", "fabric_type"])
 def test_manager_refuses_an_unknown_topology(expect_error, topology) -> None:
     with expect_error(ValueError, "can't take topology"):
