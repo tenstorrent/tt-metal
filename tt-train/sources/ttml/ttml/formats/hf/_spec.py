@@ -6,16 +6,29 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterable, Mapping, Sequence
-from dataclasses import dataclass
+from collections.abc import Callable, Collection, Iterable, Mapping, Sequence, Set as AbstractSet
+from dataclasses import dataclass, field, replace
 from types import MappingProxyType
-from typing import Any, Protocol
+from typing import TYPE_CHECKING, Any, Protocol, TypeVar
 
 import ml_dtypes
 import numpy as np
 
 import ttml.distributed_checkpointing as dcp
-from ttml.formats import AddOffset, FormatSpec, Transpose, WeightRule, validate_positive_int
+from ttml.formats import (
+    AddOffset,
+    FormatSpec,
+    GroupLayout,
+    TensorRef,
+    Transpose,
+    WeightRule,
+    validate_positive_int,
+    validate_rules,
+    validate_str_iterable,
+)
+
+if TYPE_CHECKING:
+    from ._reader import HfCheckpoint
 
 _BF16 = np.dtype(ml_dtypes.bfloat16)
 
@@ -39,6 +52,66 @@ HF_DTYPE_NAMES: Mapping[np.dtype, str] = MappingProxyType(
 ConfigPatcher = Callable[[dict[str, Any]], Any]
 
 
+def validate_aliases(aliases: Any, *, source: str) -> dict[str, str]:
+    """Validate that *aliases* maps non-empty ``str`` tensor names to non-empty ``str`` tensor names."""
+    if not isinstance(aliases, Mapping):
+        raise TypeError(f"{source} must be a mapping of str to str, got {type(aliases).__name__}")
+    validated: dict[str, str] = {}
+    for key, value in aliases.items():
+        if not isinstance(key, str) or not isinstance(value, str):
+            raise TypeError(f"{source} must map str to str, got ({type(key).__name__}, {type(value).__name__})")
+        if not key or not value:
+            raise ValueError(f"{source} keys and values must be non-empty strings")
+        validated[key] = value
+    return validated
+
+
+def validate_allow_row_padding(names: Any, *, source: str) -> tuple[str, ...]:
+    """Validate *names* as an iterable of non-empty ``str`` parameter names (rejecting bare ``str``/``bytes``)."""
+    return validate_str_iterable(names, source=source, item_desc="parameter names")
+
+
+def validate_slice_rows(slice_rows: Any, *, source: str) -> dict[str, int]:
+    """Validate *slice_rows* as a mapping of non-empty ``str -> positive int`` (rejecting ``bool`` and ``float``)."""
+    if not isinstance(slice_rows, Mapping):
+        raise TypeError(f"{source} must be a mapping of parameter names to int, got {type(slice_rows).__name__}")
+    validated: dict[str, int] = {}
+    for key, value in slice_rows.items():
+        if not isinstance(key, str):
+            raise TypeError(f"{source} keys must be str, got {type(key).__name__}")
+        if not key:
+            raise ValueError(f"{source} keys must be non-empty strings")
+        validated[key] = validate_positive_int(value, what=f"{source}[{key!r}]")
+    return validated
+
+
+@dataclass(frozen=True)
+class HfLoadPlan:
+    """Optional per-checkpoint adjustments returned by :attr:`HfSpec.prepare_load`."""
+
+    rules: tuple[WeightRule, ...] | None = None
+    aliases: Mapping[str, str] = field(default_factory=dict)
+    allow_row_padding: Collection[str] = ()
+    slice_rows: Mapping[str, int] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        if self.rules is not None:
+            object.__setattr__(self, "rules", validate_rules(self.rules, source="HfLoadPlan.rules"))
+        object.__setattr__(
+            self, "aliases", MappingProxyType(validate_aliases(self.aliases, source="HfLoadPlan.aliases"))
+        )
+        object.__setattr__(
+            self,
+            "allow_row_padding",
+            validate_allow_row_padding(self.allow_row_padding, source="HfLoadPlan.allow_row_padding"),
+        )
+        object.__setattr__(
+            self,
+            "slice_rows",
+            MappingProxyType(validate_slice_rows(self.slice_rows, source="HfLoadPlan.slice_rows")),
+        )
+
+
 @dataclass(frozen=True)
 class HfSpec(FormatSpec):
     """Model-specific conversion contract between canonical TTML parameters and a HuggingFace checkpoint.
@@ -49,6 +122,16 @@ class HfSpec(FormatSpec):
     """
 
     patch_hf_config: ConfigPatcher | None = None
+    canonical_name: Callable[[str], str] | None = None
+    aliases: Mapping[str, str] = field(default_factory=dict)
+    ignored_key_suffixes: tuple[str, ...] = ()
+    # (embed_key, head_key) for architectures that support weight tying:
+    # - when head_key is unmapped (weight-tied model), load() refuses a checkpoint shipping a distinct head_key;
+    # - when head_key is mapped (untied model) and only head_key is missing while embed_key is present, load() hints
+    #   to enable weight tying or pass aliases={head_key: embed_key}.
+    tied_embeddings: tuple[str, str] | None = None
+    # Called before FSDP reshard with (checkpoint, param_names, spec); ``param_names`` holds ``role == "param"`` names.
+    prepare_load: Callable[[HfCheckpoint, AbstractSet[str], HfSpec], HfLoadPlan | None] | None = None
 
     def __post_init__(self) -> None:
         super().__post_init__()
@@ -56,6 +139,37 @@ class HfSpec(FormatSpec):
             raise TypeError(
                 f"HfSpec.patch_hf_config must be callable or None, got {type(self.patch_hf_config).__name__}"
             )
+        if self.canonical_name is not None and not callable(self.canonical_name):
+            raise TypeError(f"HfSpec.canonical_name must be callable or None, got {type(self.canonical_name).__name__}")
+        object.__setattr__(self, "aliases", MappingProxyType(validate_aliases(self.aliases, source="HfSpec.aliases")))
+        object.__setattr__(
+            self,
+            "ignored_key_suffixes",
+            validate_str_iterable(
+                self.ignored_key_suffixes, source="HfSpec.ignored_key_suffixes", item_desc="suffix strings"
+            ),
+        )
+        if self.tied_embeddings is not None:
+            if isinstance(self.tied_embeddings, (str, bytes, bytearray)) or not isinstance(
+                self.tied_embeddings, Sequence
+            ):
+                raise TypeError(
+                    "HfSpec.tied_embeddings must be a (embed_key, head_key) 2-tuple of str or None, "
+                    f"got {type(self.tied_embeddings).__name__}"
+                )
+            if len(self.tied_embeddings) != 2:
+                raise ValueError(f"HfSpec.tied_embeddings must have length 2, got {len(self.tied_embeddings)}")
+            embed_key, head_key = self.tied_embeddings
+            if not isinstance(embed_key, str) or not isinstance(head_key, str):
+                raise TypeError(
+                    "HfSpec.tied_embeddings elements must be str, "
+                    f"got ({type(embed_key).__name__}, {type(head_key).__name__})"
+                )
+            if not embed_key or not head_key:
+                raise ValueError("HfSpec.tied_embeddings elements must be non-empty strings")
+            object.__setattr__(self, "tied_embeddings", (embed_key, head_key))
+        if self.prepare_load is not None and not callable(self.prepare_load):
+            raise TypeError(f"HfSpec.prepare_load must be callable or None, got {type(self.prepare_load).__name__}")
 
 
 class HfSpecProvider(Protocol):
@@ -264,6 +378,57 @@ def resolve_rule_primaries(
             )
         seen_primary[primary] = name
     return seen_primary
+
+
+def normalize_rules_to_primaries(
+    rules: Sequence[WeightRule],
+    name_to_primary: Mapping[str, str],
+    *,
+    require_known: bool = True,
+    missing_msg: str = "the spec maps parameters the model does not have:",
+) -> tuple[WeightRule, ...]:
+    """Rewrite known TTML tied-parameter aliases in *rules* to their primary names, refusing duplicate aliases pointing
+    to the same tied parameter (and optionally unknown names when *require_known* is True)."""
+    if require_known:
+        resolve_rule_primaries(rules, name_to_primary, missing_msg=missing_msg)
+    else:
+        seen_primary: dict[str, str] = {}
+        for rule in rules:
+            for ref in rule.ttml.tensors:
+                primary = name_to_primary.get(ref.name, ref.name)
+                if primary in seen_primary:
+                    raise ValueError(
+                        f"{ref.name} and {seen_primary[primary]} map the same tied parameter ({primary}); "
+                        "include only one"
+                    )
+                seen_primary[primary] = ref.name
+    normalized: list[WeightRule] = []
+    for rule in rules:
+        ttml_refs = tuple(replace(ref, name=name_to_primary.get(ref.name, ref.name)) for ref in rule.ttml.tensors)
+        normalized.append(WeightRule(ttml=GroupLayout(ttml_refs, rule.ttml.combine), target=rule.target))
+    return tuple(normalized)
+
+
+_V = TypeVar("_V")
+
+
+def normalize_alias_mapping(
+    mapping: Mapping[str, _V],
+    name_to_primary: Mapping[str, str],
+    *,
+    conflict: str,
+) -> dict[str, _V]:
+    """Map known tied-parameter aliases in *mapping* to their primary names (preserving unknown keys), refusing
+    duplicate aliases that point to the same tied parameter."""
+    normalized: dict[str, _V] = {}
+    seen_primary: dict[str, str] = {}
+    for name, value in mapping.items():
+        primary = name_to_primary.get(name, name)
+        if primary in seen_primary:
+            raise ValueError(f"{name} and {seen_primary[primary]} {conflict.format(primary=primary)}")
+        seen_primary[primary] = name
+        normalized[primary] = value
+    return normalized
 
 
 def check_fused_layout(rule: WeightRule, transform: Any, tp_split: Sequence[int]) -> None:

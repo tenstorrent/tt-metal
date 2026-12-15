@@ -1033,3 +1033,91 @@ def test_iter_canonical_default_order_is_sorted_and_preserve_order_is_opt_in(tmp
     ]
     assert grouped == ["head", "tok_emb", "blocks/2/w"]
     assert read_keys == ["model/tok_emb", "model/blocks/2/w"]
+
+
+def test_extract_local_shards_copies_and_detaches_sharded_slices():
+    arr = np.arange(8 * 4, dtype=np.float32).reshape(1, 1, 8, 4)
+    lt = LiveTensor(
+        key="model/w",
+        tensor=None,
+        info=info("model/w", TP2_ROWS, arr.shape, Identity(), dtype="F32"),
+        fused_name=False,
+    )
+
+    shards = canonical_module._extract_local_shards(lt, arr, {(0, 0), (0, 1)})
+    assert set(shards) == {(0,), (1,)}
+    assert np.array_equal(shards[(0,)], arr[:, :, :4, :])
+    assert np.array_equal(shards[(1,)], arr[:, :, 4:, :])
+    for shard in shards.values():
+        assert shard.flags["C_CONTIGUOUS"]
+        assert shard.flags["ALIGNED"]
+        assert not np.shares_memory(shard, arr)
+
+    partial = canonical_module._extract_local_shards(lt, arr, {(0, 1)})
+    assert set(partial) == {(1,)}
+    assert np.array_equal(partial[(1,)], arr[:, :, 4:, :])
+    assert not np.shares_memory(partial[(1,)], arr)
+
+
+def test_assign_canonical_stream_padding_dtype_and_partial_failure(monkeypatch, expect_error):
+    w_info = info("model/w", TP2_ROWS, (1, 1, 8, 4), Identity(), dtype="BF16")
+    v_info = info("model/v", TP2_ROWS, (1, 1, 8, 4), Identity(), dtype="F32")
+    live = [
+        LiveTensor(key="model/w", tensor=None, info=w_info, fused_name=False),
+        LiveTensor(key="model/v", tensor=None, info=v_info, fused_name=False),
+    ]
+    placed_shards: dict[str, dict] = {}
+    reshard_calls = 0
+
+    def fake_reshard(_model):
+        nonlocal reshard_calls
+        reshard_calls += 1
+        return []
+
+    monkeypatch.setattr(canonical_module, "reshard_fsdp_modules", fake_reshard)
+    monkeypatch.setattr(canonical_module, "collect_model", lambda _m: live)
+    monkeypatch.setattr(canonical_module, "mesh_device", lambda: SimpleNamespace(shape=(1, 2)))
+    monkeypatch.setattr(canonical_module, "local_coords", lambda: [(0, 0), (0, 1)])
+    monkeypatch.setattr(
+        canonical_module, "_place", lambda lt, shards, dev, loc: placed_shards.__setitem__(lt.key, shards)
+    )
+    monkeypatch.setattr(canonical_module, "check_label_unchanged", lambda lt, when: None)
+
+    # Row padding zero-fills rows past the provided 6 rows up to 8.
+    short_w = np.ones((6, 4), dtype=np.float32)
+    full_v = np.arange(32, dtype=np.float32).reshape(8, 4)
+
+    def ok_prepare(_stack):
+        return dcp.CanonicalAssignPlan(
+            target_names=("w", "v"),
+            allow_row_padding=("w",),
+            stream=lambda _infos: iter([("w", short_w), ("v", full_v)]),
+        )
+
+    got = dcp.assign_canonical_stream(object(), ok_prepare, op_name="test_stream")
+    assert got == ("w", "v") and reshard_calls == 1
+    w_top = placed_shards["model/w"][(0,)].view(ml_dtypes.bfloat16).astype(np.float32)
+    w_bot = placed_shards["model/w"][(1,)].view(ml_dtypes.bfloat16).astype(np.float32)
+    assert np.all(w_top == 1.0)
+    assert np.all(w_bot[:, :, :2, :] == 1.0) and np.all(w_bot[:, :, 2:, :] == 0.0)
+
+    # Prepare failure runs BEFORE FSDP reshard.
+    reshard_calls = 0
+
+    def bad_prepare(_stack):
+        raise FileNotFoundError("no file")
+
+    with expect_error(FileNotFoundError, "no file"):
+        dcp.assign_canonical_stream(object(), bad_prepare)
+    assert reshard_calls == 0
+
+    # Mid-stream failure after parameter 1 reports partial update naming the failing parameter.
+    def mid_fail_prepare(_stack):
+        def failing_stream(_infos):
+            yield "v", full_v
+            yield "w", np.full((8, 4), np.nan, dtype=np.float32)
+
+        return dcp.CanonicalAssignPlan(target_names=("v", "w"), stream=failing_stream)
+
+        with expect_error(CheckpointError, "failed at w after 1 of 2 parameters were updated"):
+            dcp.assign_canonical_stream(object(), mid_fail_prepare)

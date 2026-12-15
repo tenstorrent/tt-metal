@@ -46,7 +46,15 @@ trains, and their optimizer state, with ``trainable_only``:
 """
 
 from ._boxes import Box
-from ._canonical import assign_canonical, canonical_parameters, inspect_model, iter_canonical
+from ._canonical import (
+    CanonicalAssignPlan,
+    assign_canonical,
+    assign_canonical_stream,
+    canonical_parameters,
+    inspect_model,
+    iter_canonical,
+    model_parameter_aliases,
+)
 from ._errors import (
     CheckpointError,
     CheckpointFatalError,
@@ -73,6 +81,7 @@ from ._train_state import capture_rng, read_train_state, restore_rng
 
 __all__ = [
     "Box",
+    "CanonicalAssignPlan",
     "CheckpointError",
     "CheckpointFatalError",
     "CoverageError",
@@ -99,6 +108,7 @@ __all__ = [
     "VersionError",
     "alias_map",
     "assign_canonical",
+    "assign_canonical_stream",
     "canonical_parameters",
     "capture_rng",
     "find_latest",
@@ -107,6 +117,7 @@ __all__ = [
     "is_complete",
     "iter_canonical",
     "load",
+    "model_parameter_aliases",
     "read_header",
     "read_index",
     "read_train_state",

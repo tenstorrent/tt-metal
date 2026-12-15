@@ -56,10 +56,11 @@ def hf_tensors(
     hidden: int = MODEL_HIDDEN,
     heads: int = N_HEADS,
     kv_heads: int = N_KV_HEADS,
+    seed: int = 99,
 ) -> dict[str, np.ndarray]:
     """A synthetic HF Llama checkpoint; real ones are bf16, so *dtype* covers that read path. *hidden*, *heads* and
     *kv_heads* size the attention (the defaults are the coverage config's)."""
-    rng = np.random.default_rng(99)
+    rng = np.random.default_rng(seed)
     head_dim = hidden // heads
 
     def w(rows, cols):
