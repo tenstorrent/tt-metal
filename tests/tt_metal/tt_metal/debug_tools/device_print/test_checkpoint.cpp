@@ -10,17 +10,17 @@
 #include <string>
 #include <vector>
 
-#include <tt-metalium/bfloat16.hpp>
-#include <tt-metalium/host_api.hpp>
-#include <tt-metalium/tt_metal.hpp>
-#include <tt-metalium/distributed.hpp>
-#include <tt-metalium/buffer_types.hpp>
-#include <tt-metalium/circular_buffer_config.hpp>
-#include <tt-metalium/core_coord.hpp>
-#include <tt-metalium/kernel_types.hpp>
-#include <tt-metalium/program.hpp>
+#include <tt-metalium/data_formats/bfloat16.hpp>
+#include <tt-metalium/workload/legacy/host_api.hpp>
+#include <tt-metalium/execution/slow_dispatch.hpp>
+#include <tt-metalium/execution/distributed.hpp>
+#include <tt-metalium/memory/buffer/buffer_types.hpp>
+#include <tt-metalium/workload/legacy/circular_buffer_config.hpp>
+#include <tt-metalium/vocabulary/core_coord.hpp>
+#include <tt-metalium/workload/legacy/kernel_types.hpp>
+#include <tt-metalium/workload/program.hpp>
 #include <tt_stl/span.hpp>
-#include <tt-metalium/tt_backend_api_types.hpp>
+#include <tt-metalium/data_formats/data_format.hpp>
 
 #include "debug_tools_fixture.hpp"
 #include "debug_tools_test_utils.hpp"
@@ -41,6 +41,13 @@ constexpr uint32_t NUM_CORES = 2;
 // Fixture: DevicePrintFixture with checkpoint enabled
 class DevicePrintCheckpointTest : public DevicePrintFixture {
 protected:
+    void SetUp() override {
+        DevicePrintFixture::SetUp();
+        if (this->arch_ == tt::ARCH::QUASAR) {
+            GTEST_SKIP() << "Quasar: this test builds its kernels with CreateKernel(), which Quasar rejects; it needs "
+                            "porting to ProgramSpec";
+        }
+    }
     void ExtraSetUp() override {
         auto& rtoptions = tt::tt_metal::MetalContext::instance().rtoptions();
         checkpoint_previous_ = rtoptions.get_checkpoint_enabled();
@@ -92,7 +99,7 @@ static void run_basic_checkpoint(
     DevicePrintFixture* fixture, const std::shared_ptr<distributed::MeshDevice>& mesh_device) {
     using namespace dp_ckpt;
     SingleCoreSetup s(mesh_device);
-    auto& cq = mesh_device->mesh_command_queue();
+    auto& cq = mesh_device->mesh_command_queue(0);
 
     auto reader = CreateKernel(
         *s.program,
@@ -146,7 +153,7 @@ static void run_checkpoint_loop(
     DevicePrintFixture* fixture, const std::shared_ptr<distributed::MeshDevice>& mesh_device) {
     using namespace dp_ckpt;
     SingleCoreSetup s(mesh_device);
-    auto& cq = mesh_device->mesh_command_queue();
+    auto& cq = mesh_device->mesh_command_queue(0);
 
     auto reader = CreateKernel(
         *s.program,
@@ -213,7 +220,7 @@ static void run_global_checkpoint(
     Program prog = CreateProgram(*mesh_device);
     workload.add_program(dr, std::move(prog));
     auto& program = workload.get_programs().at(dr);
-    auto& cq = mesh_device->mesh_command_queue();
+    auto& cq = mesh_device->mesh_command_queue(0);
 
     uint32_t sem_id = CreateSemaphore(program, cores, 0);
 
@@ -305,7 +312,7 @@ TEST_F(DevicePrintCheckpointTest, GlobalCheckpoint) {
 static void run_dump_cb(DevicePrintFixture* fixture, const std::shared_ptr<distributed::MeshDevice>& mesh_device) {
     using namespace dp_ckpt;
     SingleCoreSetup s(mesh_device);
-    auto& cq = mesh_device->mesh_command_queue();
+    auto& cq = mesh_device->mesh_command_queue(0);
 
     auto reader = CreateKernel(
         *s.program,
@@ -362,7 +369,7 @@ TEST_F(DevicePrintCheckpointTest, DumpCB) {
 static void run_dump_l1(DevicePrintFixture* fixture, const std::shared_ptr<distributed::MeshDevice>& mesh_device) {
     using namespace dp_ckpt;
     SingleCoreSetup s(mesh_device);
-    auto& cq = mesh_device->mesh_command_queue();
+    auto& cq = mesh_device->mesh_command_queue(0);
 
     auto reader = CreateKernel(
         *s.program,
@@ -418,7 +425,7 @@ TEST_F(DevicePrintCheckpointTest, DumpL1) {
 static void run_dump_typed(DevicePrintFixture* fixture, const std::shared_ptr<distributed::MeshDevice>& mesh_device) {
     using namespace dp_ckpt;
     SingleCoreSetup s(mesh_device);
-    auto& cq = mesh_device->mesh_command_queue();
+    auto& cq = mesh_device->mesh_command_queue(0);
 
     auto reader = CreateKernel(
         *s.program,

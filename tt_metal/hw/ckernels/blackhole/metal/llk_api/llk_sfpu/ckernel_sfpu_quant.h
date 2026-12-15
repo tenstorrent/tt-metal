@@ -11,7 +11,6 @@
 #include "ckernel_ops.h"
 #include "sfpu/ckernel_sfpu_load_config.h"
 #include "llk_defs.h"
-#include "lltt.h"
 #include "sfpi.h"
 
 namespace ckernel::sfpu {
@@ -36,6 +35,8 @@ namespace ckernel::sfpu {
 // The int32 2's complement -> sign-magnitude fixup (apply_sign_magnitude_conversion,
 // SFPCAST + SFPSETSGN) runs inline ahead of the replay so the three bodies fit the
 // 32-entry replay buffer (10 + 14 + 6 = 30).
+// The recordings occupy slots [0, 30); slots from 16 up overlap the range matmul / transpose_dest record
+// into, so a kernel that records those after a requant/dequant init must re-run that init.
 //
 // Body content (see the inits for the exact emission order; r0/r1 = row 0/1).
 // <clamp + convert> is SFPSWAP (max lo) r0/r1, SFPSWAP (min hi) r0/r1, SFPIADD r0/r1 (see RNE_MAGIC_FP32).
@@ -79,21 +80,6 @@ constexpr std::uint32_t REQUANT_T_LREG = p_sfpu::LREG14;
 // sibling value INT32_2S_COMP_TO_INT_SIGN_MAGN has a known HW bug
 // (sign-mag -0 -> mostneg int32) and is not used in any tt-llk kernel.
 constexpr auto INT_REPR_SWAP_CAST = InstrModCast::INT_SIGN_MAGN_TO_INT32_2S_COMP;
-
-// Configure ADDR_MOD_6 with dest auto-increment of one SFPU dst row
-// (sfpi::SFP_DESTREG_STRIDE == 2 dst-address units) so the per-iteration
-// SFPSTORE walks dst_reg through the face's 4-row x 8-col blocks. Replaces
-// sfpi::dst_reg++ in the kernel bodies and lets each loop be purely TTI-issued.
-// Called once by each {quant,requant,dequant}_init since quant_int32
-// isn't in the LLK init's "configure ADDR_MOD_6 with dest+=2" allow-list.
-inline void _quant_kernels_configure_dest_incr_addrmod_() {
-    addr_mod_t{
-        .srca = {.incr = 0},
-        .srcb = {.incr = 0},
-        .dest = {.incr = sfpi::SFP_DESTREG_STRIDE},
-    }
-        .set(ADDR_MOD_6);
-}
 
 // Int8 L1 pack path:
 // Int8 output is packed through the UInt8 packer, which saturates the dest word to [0, 255].
@@ -235,7 +221,7 @@ template <
     bool APPROXIMATION_MODE /*unused*/,
     bool SIGN_MAGNITUDE_FORMAT = false,
     DataFormat OUTPUT_FORMAT = DataFormat::Int32>
-void quant_init(const uint zero_point) {
+void quant_init(const std::uint32_t zero_point) {
     static_assert(
         OUTPUT_FORMAT == DataFormat::Int32 || OUTPUT_FORMAT == DataFormat::UInt8 || OUTPUT_FORMAT == DataFormat::Int8,
         "quant_init OUTPUT_FORMAT must be Int32, UInt8 or Int8");
@@ -244,20 +230,19 @@ void quant_init(const uint zero_point) {
         "quant_init SIGN_MAGNITUDE_FORMAT is not supported with Int32 or UInt8 output");
     // One-time setup for calculate_quant_int32:
     //   1. load the fp32 zero-point constant into LREG2 and the RNE constants;
-    //   2. program ADDR_MOD_6 with dest+=2 for the per-iteration SFPSTORE;
-    //   3. record the register-only compute body into the SFPU replay buffer
+    //   2. record the register-only compute body into the SFPU replay buffer
     //      under QUANT_REPLAY_SLOT (NoExec - we don't want to issue the body
     //      against undefined LREG0/LREG1 contents at record time).
     // Subsequent calculate_quant_int32 calls replay the recorded body, shrinking the
     // unrolled binary from ~ITERATIONS*REPLAY_LEN body instructions down to
     // one replay invocation per iteration.
     _sfpu_load_imm32_(p_sfpu::LREG2, zero_point);
-    _quant_kernels_configure_dest_incr_addrmod_();
     _rne_clamp_init_<OUTPUT_FORMAT, p_sfpu::LREG2>();
     if constexpr (OUTPUT_FORMAT == DataFormat::Int8) {
         _sfpu_load_imm32_(p_sfpu::LREG3, INT8_SIGN_MASK);
     }
-    constexpr std::uint32_t REPLAY_LEN = OUTPUT_FORMAT == DataFormat::Int8 ? QUANT_REPLAY_LEN_INT8_OUT : QUANT_REPLAY_LEN;
+    constexpr std::uint32_t REPLAY_LEN =
+        OUTPUT_FORMAT == DataFormat::Int8 ? QUANT_REPLAY_LEN_INT8_OUT : QUANT_REPLAY_LEN;
     load_replay_buf(QUANT_REPLAY_SLOT, REPLAY_LEN, [] {
         // m = RNE(A * B + zp_hi) + RNE_MAGIC, both rows (the second MAD fills the first one's SFPNOP slot)
         TTI_SFPMAD(QUANT_ROW0_A, QUANT_ROW0_B, p_sfpu::LREG5, QUANT_ROW0_A, 0 /*mod1*/);
@@ -274,7 +259,7 @@ template <
     bool SIGN_MAGNITUDE_FORMAT = false,
     DataFormat OUTPUT_FORMAT = DataFormat::Int32,
     bool INT8_INPUT = false>
-void requant_init(const uint zero_point, const uint out_zero_point = 0) {
+void requant_init(const std::uint32_t zero_point, const std::uint32_t out_zero_point = 0) {
     static_assert(
         OUTPUT_FORMAT == DataFormat::Int32 || OUTPUT_FORMAT == DataFormat::UInt8 || OUTPUT_FORMAT == DataFormat::Int8,
         "requant_init OUTPUT_FORMAT must be Int32, UInt8 or Int8");
@@ -283,8 +268,7 @@ void requant_init(const uint zero_point, const uint out_zero_point = 0) {
         "requant_init SIGN_MAGNITUDE_FORMAT is supported only with Int32 input and Int8 output");
     // One-time setup for requant_int32; see quant_init for the
     // record/replay rationale. Loads the zero point into LREG2 and the RNE
-    // constants, programs ADDR_MOD_6 with dest+=2, then records
-    // the register-only compute into REQUANT_REPLAY_SLOT (NoExec).
+    // constants, then records the register-only compute into REQUANT_REPLAY_SLOT (NoExec).
     //
     // The body rounds v = q * (s_in / s_out) + zp to nearest even and then adds out_zp.
     // zp is the host-folded -z_in * (s_in / s_out).
@@ -295,7 +279,6 @@ void requant_init(const uint zero_point, const uint out_zero_point = 0) {
     if constexpr (INT8_INPUT || OUTPUT_FORMAT == DataFormat::Int8) {
         _sfpu_load_imm32_(p_sfpu::LREG3, INT8_SIGN_MASK);
     }
-    _quant_kernels_configure_dest_incr_addrmod_();
     // Derive the rounding/offset constant in LREG6, then park it in REQUANT_T_LREG (LREG14, written through
     // SFPCONFIG from LREG0 like the clamp bounds) so LREG6 is free for the second row's A.
     _sfpu_load_imm32_(p_sfpu::LREG6, out_zero_point);
@@ -304,7 +287,8 @@ void requant_init(const uint zero_point, const uint out_zero_point = 0) {
     TTI_SFPCONFIG(0, REQUANT_T_LREG, 0);
     // Int8 input is unbiased (byte ^ 0x80) and int32 input converted to sign-magnitude inline by the
     // kernel before the replay, so one body serves both inputs.
-    constexpr std::uint32_t REPLAY_LEN = OUTPUT_FORMAT == DataFormat::Int8 ? REQUANT_REPLAY_LEN_INT8_OUT : REQUANT_REPLAY_LEN;
+    constexpr std::uint32_t REPLAY_LEN =
+        OUTPUT_FORMAT == DataFormat::Int8 ? REQUANT_REPLAY_LEN_INT8_OUT : REQUANT_REPLAY_LEN;
     load_replay_buf(REQUANT_REPLAY_SLOT, REPLAY_LEN, [] {
         // int -> fp32, both rows
         TTI_SFPCAST(QUANT_ROW0_A, QUANT_ROW0_A, sfpi::SFPCAST_MOD1_INT32_TO_FP32_RNE);
@@ -323,7 +307,7 @@ void requant_init(const uint zero_point, const uint out_zero_point = 0) {
 }
 
 template <bool APPROXIMATION_MODE /*unused*/, bool SIGN_MAGNITUDE_FORMAT = false, bool INT8_INPUT = false>
-void dequant_init(const uint zero_point) {
+void dequant_init(const std::uint32_t zero_point) {
     // One-time setup for calculate_dequant_int32; see quant_init for the
     // record/replay rationale. The caller passes -zero_point (so the
     // recorded body computes (A + LREG2) * B = (A - zero_point) * B).
@@ -331,7 +315,6 @@ void dequant_init(const uint zero_point) {
     if constexpr (INT8_INPUT) {
         _sfpu_load_imm32_(p_sfpu::LREG3, INT8_SIGN_MASK);
     }
-    _quant_kernels_configure_dest_incr_addrmod_();
 
     // The 2's-complement -> sign-magnitude fixup of int32 input runs inline in the kernel ahead of the
     // replay, so one body serves every input representation.
@@ -352,7 +335,8 @@ void dequant_init(const uint zero_point) {
 }
 
 template <bool APPROXIMATION_MODE, int ITERATIONS = 8, bool SIGN_MAGNITUDE_FORMAT = false>
-inline void calculate_quant_int32(const uint dst_index_in0, const uint dst_index_in1, const uint dst_index_out) {
+inline void calculate_quant_int32(
+    const std::uint32_t dst_index_in0, const std::uint32_t dst_index_in1, const std::uint32_t dst_index_out) {
     // Operand A is input (fp32).
     // Operand B is scaling factor (fp32).
     // LREG2 holds -bits(t) loaded by quant_init.
@@ -363,8 +347,8 @@ inline void calculate_quant_int32(const uint dst_index_in0, const uint dst_index
     // so advancing dst_reg by +2 between iterations walks one face's eight
     // 4-row x 8-col blocks (= one full call site, ITERATIONS == 8).
     //
-    // The replay-buffer body at QUANT_REPLAY_SLOT and ADDR_MOD_6's dest+=2
-    // slot are programmed by quant_init<APPROXIMATION_MODE,
+    // The replay-buffer body at QUANT_REPLAY_SLOT is programmed by
+    // quant_init<APPROXIMATION_MODE,
     // SIGN_MAGNITUDE_FORMAT, OUTPUT_FORMAT>, which must run before the first call here.
     static_assert(ITERATIONS % 2 == 0, "quant kernels process dst rows in pairs");
     constexpr std::uint32_t dst_tile_size = 64;
@@ -378,19 +362,20 @@ inline void calculate_quant_int32(const uint dst_index_in0, const uint dst_index
 #pragma GCC unroll 4
     for (int d = 0; d < ITERATIONS / 2; d++) {
         _quant_load_row_pair_<InstrModLoadStore::FP32>(in0_off, in1_off);  // A (fp32), B (fp32 scaler)
-        lltt::replay(QUANT_REPLAY_SLOT, QUANT_REPLAY_LEN);                 // RNE MAD + clamp + convert, r0/r1
+        TTI_REPLAY(QUANT_REPLAY_SLOT, QUANT_REPLAY_LEN, 0, 0);             // RNE MAD + clamp + convert, r0/r1
         _quant_store_row_pair_<InstrModLoadStore::INT32_2S_COMP>(out_off);
     }
 }
 
 template <bool APPROXIMATION_MODE, int ITERATIONS = 8, bool SIGN_MAGNITUDE_FORMAT = false, bool INT8_INPUT = false>
-inline void calculate_requant_int32(const uint dst_index_in0, const uint dst_index_in1, const uint dst_index_out) {
+inline void calculate_requant_int32(
+    const std::uint32_t dst_index_in0, const std::uint32_t dst_index_in1, const std::uint32_t dst_index_out) {
     // Operand A is input to requant (int32 2's complement bits or UInt8-unpacked int8 byte in [0, 255]).
     // Operand B is scaling factor (fp32). LREG2 holds the zero-point constant (fp32) loaded by
     // requant_init. Output is int32 scaled to int8 range or uint8 (2's complement).
     //
-    // The replay-buffer body at REQUANT_REPLAY_SLOT and ADDR_MOD_6's dest+=2
-    // slot are programmed by requant_init<APPROXIMATION_MODE,
+    // The replay-buffer body at REQUANT_REPLAY_SLOT is programmed by
+    // requant_init<APPROXIMATION_MODE,
     // SIGN_MAGNITUDE_FORMAT, OUTPUT_FORMAT, INT8_INPUT>, which must run before
     // the first call here.
     static_assert(ITERATIONS % 2 == 0, "quant kernels process dst rows in pairs");
@@ -410,14 +395,14 @@ inline void calculate_requant_int32(const uint dst_index_in0, const uint dst_ind
         } else {
             _quant_int_repr_fixup_row_pair_();
         }
-        lltt::replay(REQUANT_REPLAY_SLOT, REQUANT_REPLAY_LEN);  // CAST + MAD + ADD + clamp + convert, r0/r1
+        TTI_REPLAY(REQUANT_REPLAY_SLOT, REQUANT_REPLAY_LEN, 0, 0);  // CAST + MAD + ADD + clamp + convert, r0/r1
         _quant_store_row_pair_<InstrModLoadStore::INT32_2S_COMP>(out_off);
     }
 }
 
 template <bool APPROXIMATION_MODE, int ITERATIONS = 8>
 inline void calculate_quant_int32_int8_pack(
-    const uint dst_index_in0, const uint dst_index_in1, const uint dst_index_out) {
+    const std::uint32_t dst_index_in0, const std::uint32_t dst_index_in1, const std::uint32_t dst_index_out) {
     // Int8 output: RNE MAD + clamp + convert + XOR body is recorded once into QUANT_REPLAY_SLOT and replayed.
     static_assert(ITERATIONS % 2 == 0, "quant kernels process dst rows in pairs");
     constexpr std::uint32_t dst_tile_size = 64;
@@ -427,14 +412,14 @@ inline void calculate_quant_int32_int8_pack(
 #pragma GCC unroll 4
     for (int d = 0; d < ITERATIONS / 2; d++) {
         _quant_load_row_pair_<InstrModLoadStore::FP32>(in0_off, in1_off);  // A (fp32), B (fp32 scaler)
-        lltt::replay(QUANT_REPLAY_SLOT, QUANT_REPLAY_LEN_INT8_OUT);        // RNE MAD + clamp + convert + XOR, r0/r1
+        TTI_REPLAY(QUANT_REPLAY_SLOT, QUANT_REPLAY_LEN_INT8_OUT, 0, 0);    // RNE MAD + clamp + convert + XOR, r0/r1
         _quant_store_row_pair_<InstrModLoadStore::INT32_2S_COMP>(out_off);
     }
 }
 
 template <bool APPROXIMATION_MODE, int ITERATIONS = 8, bool INT8_INPUT = false>
 inline void calculate_requant_int32_int8_pack(
-    const uint dst_index_in0, const uint dst_index_in1, const uint dst_index_out) {
+    const std::uint32_t dst_index_in0, const std::uint32_t dst_index_in1, const std::uint32_t dst_index_out) {
     // Int8 output: CAST + RNE MAD + clamp + convert + XOR body is recorded once into REQUANT_REPLAY_SLOT and
     // replayed.
     static_assert(ITERATIONS % 2 == 0, "quant kernels process dst rows in pairs");
@@ -451,13 +436,15 @@ inline void calculate_requant_int32_int8_pack(
         } else {
             _quant_int_repr_fixup_row_pair_();  // 2's-comp -> sign-mag, both rows
         }
-        lltt::replay(REQUANT_REPLAY_SLOT, REQUANT_REPLAY_LEN_INT8_OUT);  // CAST + MAD + ADD + clamp + convert + XOR, r0/r1
+        TTI_REPLAY(
+            REQUANT_REPLAY_SLOT, REQUANT_REPLAY_LEN_INT8_OUT, 0, 0);  // CAST + MAD + ADD + clamp + convert + XOR, r0/r1
         _quant_store_row_pair_<InstrModLoadStore::INT32_2S_COMP>(out_off);
     }
 }
 
 template <bool APPROXIMATION_MODE, int ITERATIONS = 8, bool SIGN_MAGNITUDE_FORMAT = false, bool INT8_INPUT = false>
-inline void calculate_dequant_int32(const uint dst_index_in0, const uint dst_index_in1, const uint dst_index_out) {
+inline void calculate_dequant_int32(
+    const std::uint32_t dst_index_in0, const std::uint32_t dst_index_in1, const std::uint32_t dst_index_out) {
     // Operand A[LREG0] is input to dequant (int32, sign-magnitude or 2's complement bits;
     // or, when INT8_INPUT, a UInt8-unpacked int8 byte in [0, 255]).
     // Operand B[LREG1] is scaling factor (fp32).
@@ -465,8 +452,8 @@ inline void calculate_dequant_int32(const uint dst_index_in0, const uint dst_ind
     // i.e. the formula computed is (A + LREG2) * B, which is (A - zero_point) * B
     // when the caller passes -zero_point through the init.
     //
-    // The replay-buffer body at DEQUANT_REPLAY_SLOT and ADDR_MOD_6's dest+=2
-    // slot are programmed by dequant_init<APPROXIMATION_MODE,
+    // The replay-buffer body at DEQUANT_REPLAY_SLOT is programmed by
+    // dequant_init<APPROXIMATION_MODE,
     // SIGN_MAGNITUDE_FORMAT, INT8_INPUT>, which must run before the first call here.
     static_assert(ITERATIONS % 2 == 0, "quant kernels process dst rows in pairs");
     constexpr std::uint32_t dst_tile_size = 64;
@@ -486,8 +473,8 @@ inline void calculate_dequant_int32(const uint dst_index_in0, const uint dst_ind
         } else if constexpr (!SIGN_MAGNITUDE_FORMAT) {
             _quant_int_repr_fixup_row_pair_();
         }
-        lltt::replay(DEQUANT_REPLAY_SLOT, DEQUANT_REPLAY_LEN);     // CAST + ADD + MUL, r0/r1
-        _quant_store_row_pair_<InstrModLoadStore::FP32>(out_off);  // store fp32
+        TTI_REPLAY(DEQUANT_REPLAY_SLOT, DEQUANT_REPLAY_LEN, 0, 0);  // CAST + ADD + MUL, r0/r1
+        _quant_store_row_pair_<InstrModLoadStore::FP32>(out_off);   // store fp32
     }
 }
 

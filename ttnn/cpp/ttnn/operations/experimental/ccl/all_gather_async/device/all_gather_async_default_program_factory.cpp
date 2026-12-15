@@ -9,9 +9,9 @@
 #include "ttnn/operations/ccl/sharding_addrgen_helper.hpp"
 #include "ttnn/operations/experimental/ccl/composite_common.hpp"
 #include <tt-metalium/experimental/fabric/fabric.hpp>
-#include <tt-metalium/host_api.hpp>
-#include <tt-metalium/program_descriptors.hpp>
-#include <tt-metalium/tensor_accessor_args.hpp>
+#include <tt-metalium/workload/legacy/host_api.hpp>
+#include <tt-metalium/workload/legacy/program_descriptors.hpp>
+#include <tt-metalium/workload/legacy/tensor_accessor_args.hpp>
 
 namespace ttnn {
 
@@ -195,7 +195,8 @@ AllGatherDescriptorArtifacts build_all_gather_async_minimal_default_program_desc
     auto [unicast_forward_args, unicast_backward_args] = ccl::get_forward_backward_line_unicast_configuration(
         sender_device_coord, forward_coord, backward_coord, mesh_device);
     const bool use_fabric_2d_neighbor_barrier =
-        topology == ccl::Topology::Linear && tt::tt_fabric::is_2d_fabric_config(tt::tt_fabric::GetFabricConfig());
+        topology == ccl::Topology::Linear &&
+        tt::tt_fabric::is_2d_fabric_config(tt::tt_fabric::GetFabricConfig(*mesh_device));
     // A logical line can turn when it is embedded in a 2D physical mesh (for example QB 1x4 on its
     // four-chip cycle). A single Fabric multicast range cannot describe that turn: its hop range
     // continues in the physical direction selected by the first neighbor. The all-gather data path
@@ -455,12 +456,12 @@ AllGatherDescriptorArtifacts build_all_gather_async_minimal_default_program_desc
     if (input_is_sharded) {
         shard_builder::extend_sharding_compile_time_args(input_tensor, sender_reader_compile_args);
     } else {
-        tt::tt_metal::TensorAccessorArgs(input_tensor.buffer()).append_to(sender_reader_compile_args);
+        tt::tt_metal::TensorAccessorArgs(input_tensor.mesh_tensor()).append_to(sender_reader_compile_args);
     }
     if (output_is_sharded) {
         shard_builder::extend_sharding_compile_time_args(output_tensor, sender_reader_compile_args);
     } else {
-        tt::tt_metal::TensorAccessorArgs(output_tensor.buffer()).append_to(sender_reader_compile_args);
+        tt::tt_metal::TensorAccessorArgs(output_tensor.mesh_tensor()).append_to(sender_reader_compile_args);
     }
 
     tt::tt_metal::KernelDescriptor reader_kernel_desc;
@@ -516,7 +517,7 @@ AllGatherDescriptorArtifacts build_all_gather_async_minimal_default_program_desc
     if (output_is_sharded) {
         shard_builder::extend_sharding_compile_time_args(output_tensor, sender_writer_compile_args);
     } else {
-        tt::tt_metal::TensorAccessorArgs(output_tensor.buffer()).append_to(sender_writer_compile_args);
+        tt::tt_metal::TensorAccessorArgs(output_tensor.mesh_tensor()).append_to(sender_writer_compile_args);
     }
 
     tt::tt_metal::KernelDescriptor writer_kernel_desc;
@@ -700,8 +701,8 @@ AllGatherDescriptorArtifacts build_all_gather_async_minimal_default_program_desc
     for (const size_t kernel_index : {reader_kernel_index, writer_kernel_index}) {
         tt::tt_metal::KernelDescriptor::RTArgList common_args;
         common_args.reserve(ttnn::ccl::AllGatherCommonArgs::count);
-        common_args.push_back(input_tensor.buffer());
-        common_args.push_back(output_tensor.buffer());
+        common_args.push_back(input_tensor.mesh_tensor());
+        common_args.push_back(output_tensor.mesh_tensor());
         for (const uint32_t semaphore_arg : semaphore_args) {
             common_args.push_back(semaphore_arg);  // smuggled-rta-ok: re-applied via
                                                    // apply_all_gather_async_minimal_default_semaphore_args()

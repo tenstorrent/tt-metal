@@ -16,17 +16,19 @@
 #include <functional>
 #include <string>
 
-#include <tt-metalium/buffer_types.hpp>
-#include <tt-metalium/core_coord.hpp>
-#include <tt-metalium/shape.hpp>
-#include <tt-metalium/tile.hpp>
-#include <tt-metalium/work_split.hpp>
+#include <tt-metalium/memory/buffer/buffer_types.hpp>
+#include <tt-metalium/vocabulary/core_coord.hpp>
+#include <tt-metalium/vocabulary/shape.hpp>
+#include <tt-metalium/data_formats/tile.hpp>
+#include <tt-metalium/utils/work_split.hpp>
 
-#include <tt-metalium/tensor/tensor_types.hpp>
-#include <tt-metalium/tensor/spec/memory_config/memory_config.hpp>
-#include <tt-metalium/tensor/spec/tensor_spec.hpp>
-#include <tt-metalium/tensor/spec/layout/page_config.hpp>
-#include <tt-metalium/tensor/spec/layout/tensor_layout.hpp>
+#include <tt-metalium/memory/tensor/tensor_types.hpp>
+#include <tt-metalium/memory/tensor/spec/memory_config/memory_config.hpp>
+#include <tt-metalium/memory/tensor/spec/tensor_spec.hpp>
+#include <tt-metalium/memory/tensor/spec/layout/page_config.hpp>
+#include <tt-metalium/memory/tensor/spec/layout/tensor_layout.hpp>
+#include <tt-metalium/experimental/per_core_allocation/memory_config.hpp>
+#include <tt-metalium/experimental/range_lockstep_allocation/memory_config.hpp>
 #include <tt-metalium/experimental/tensor_serialization_support.hpp>
 
 using namespace tt::tt_metal;
@@ -285,6 +287,16 @@ TEST_F(MemoryConfigEqualityTest, NdShardCreatedIgnoresLegacyField) {
     EXPECT_EQ(user_config, tensor_config);
 }
 
+TEST_F(MemoryConfigEqualityTest, NdShardCreatedIgnoresDerivedLayout) {
+    MemoryConfig user_config(BufferType::L1, nd_shard_spec_a_);
+    TensorSpec spec(Shape{128, 32}, TensorLayout(DataType::BFLOAT16, PageConfig(Layout::TILE), user_config));
+    const MemoryConfig& tensor_config = spec.memory_config();
+    ASSERT_EQ(user_config.memory_layout(), TensorMemoryLayout::ND_SHARDED);
+    // A tensor created from an nd_shard_spec derives a 2D layout for it when the spec fits a 2D shard.
+    ASSERT_EQ(tensor_config.memory_layout(), TensorMemoryLayout::HEIGHT_SHARDED);
+    EXPECT_EQ(user_config, tensor_config);
+}
+
 TEST_F(MemoryConfigEqualityTest, LegacyShardCreatedIgnoresNdField) {
     // Two configs both created with legacy shard_spec should compare equal on shard_spec alone,
     // even if one has an nd_shard_spec prepopulated and the other does not.
@@ -383,4 +395,52 @@ TEST_F(MemoryConfigEqualityTest, NotEqualOperator_NdShardSpec) {
     MemoryConfig b(BufferType::L1, nd_shard_spec_b_);
     EXPECT_TRUE(a != b);
     EXPECT_FALSE(a != a);
+}
+
+TEST_F(MemoryConfigEqualityTest, WithNdShardSpecKeepsBufferTypeAndRangeLockstep) {
+    MemoryConfig source(TensorMemoryLayout::HEIGHT_SHARDED, BufferType::L1, shard_spec_a_);
+    experimental::range_lockstep_allocation::set_range_lockstep_allocation(source, true);
+    const MemoryConfig rebuilt = source.with_nd_shard_spec(nd_shard_spec_b_);
+    EXPECT_EQ(rebuilt.buffer_type(), BufferType::L1);
+    EXPECT_EQ(rebuilt.nd_shard_spec(), nd_shard_spec_b_);
+    EXPECT_TRUE(rebuilt.created_with_nd_shard_spec());
+    EXPECT_TRUE(experimental::range_lockstep_allocation::is_range_lockstep_allocation(rebuilt));
+}
+
+TEST_F(MemoryConfigEqualityTest, WithNdShardSpecRejectsPerCoreAllocation) {
+    MemoryConfig source(TensorMemoryLayout::HEIGHT_SHARDED, BufferType::L1, shard_spec_a_);
+    experimental::per_core_allocation::set_per_core_allocation(source, true);
+    EXPECT_ANY_THROW((void)source.with_nd_shard_spec(nd_shard_spec_a_));
+}
+
+TEST_F(MemoryConfigEqualityTest, WithShardSpecKeepsLayoutBufferTypeAndFlags) {
+    MemoryConfig per_core(TensorMemoryLayout::BLOCK_SHARDED, BufferType::L1, shard_spec_a_);
+    experimental::per_core_allocation::set_per_core_allocation(per_core, true);
+    const MemoryConfig rebuilt = per_core.with_shard_spec(shard_spec_b_);
+    EXPECT_EQ(rebuilt.memory_layout(), TensorMemoryLayout::BLOCK_SHARDED);
+    EXPECT_EQ(rebuilt.buffer_type(), BufferType::L1);
+    EXPECT_EQ(rebuilt.shard_spec(), shard_spec_b_);
+    EXPECT_TRUE(experimental::per_core_allocation::is_per_core_allocation(rebuilt));
+
+    MemoryConfig range_lockstep(TensorMemoryLayout::HEIGHT_SHARDED, BufferType::L1, shard_spec_a_);
+    experimental::range_lockstep_allocation::set_range_lockstep_allocation(range_lockstep, true);
+    EXPECT_TRUE(experimental::range_lockstep_allocation::is_range_lockstep_allocation(
+        range_lockstep.with_shard_spec(shard_spec_b_)));
+}
+
+TEST_F(MemoryConfigEqualityTest, WithShardSpecRejectsNon2DShardedLayout) {
+    // A shard spec needs a height, width or block sharded layout to go with it.
+    EXPECT_ANY_THROW(
+        (void)MemoryConfig(TensorMemoryLayout::INTERLEAVED, BufferType::L1).with_shard_spec(shard_spec_a_));
+    EXPECT_ANY_THROW((void)MemoryConfig(BufferType::L1, nd_shard_spec_a_).with_shard_spec(shard_spec_a_));
+}
+
+TEST_F(MemoryConfigEqualityTest, ShardedTensorSpecKeepsRangeLockstep) {
+    MemoryConfig config(BufferType::L1, nd_shard_spec_a_);
+    experimental::range_lockstep_allocation::set_range_lockstep_allocation(config, true);
+    const TensorSpec spec(Shape{128, 32}, TensorLayout(DataType::BFLOAT16, PageConfig(Layout::TILE), config));
+    // TensorSpec::sharded rebuilds the config with a new nd_shard_spec, which must keep the allocation flags.
+    const TensorSpec resharded = spec.sharded(nd_shard_spec_b_, TensorSpec::ShardShapeAlignment::NONE);
+    EXPECT_EQ(resharded.memory_config().nd_shard_spec(), nd_shard_spec_b_);
+    EXPECT_TRUE(experimental::range_lockstep_allocation::is_range_lockstep_allocation(resharded.memory_config()));
 }
