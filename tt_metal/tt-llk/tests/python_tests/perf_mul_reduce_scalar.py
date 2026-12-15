@@ -23,7 +23,7 @@ from test_mul_reduce_scalar import test_mul_reduce_scalar as _test_mul_reduce_sc
     num_tiles=_num_tiles_for_format,
     tile_dimensions=TILE_DIMENSIONS,
     mathop=list(GOLDEN_OPS),
-    **PERF_MEASUREMENT_AXES,
+    **{**PERF_MEASUREMENT_AXES, "loop_factor": [64]},
 )
 def test_perf_mul_reduce_scalar(
     perf_report,

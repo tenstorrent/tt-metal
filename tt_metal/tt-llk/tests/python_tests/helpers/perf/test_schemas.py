@@ -2361,7 +2361,7 @@ PERF_TEST_SCHEMAS = {
         },
     },
     "perf_matmul_custom": {
-        "version": 1,
+        "version": 2,
         "columns": [
             "c_dimm",
             "dest_acc",
@@ -2384,9 +2384,11 @@ PERF_TEST_SCHEMAS = {
             "throttle_level",
             "tile_cnt",
             "unpack_to_dest",
+            "unpack_transpose_faces",
         ],
         "aliases": {},
         "test_name_aliases": {"perf_matmul_custom": "perf_matmul_custom"},
+        "column_defaults": {"unpack_transpose_faces": "Transpose.No"},
     },
     "perf_matmul_in1_column_stride": {
         "version": 1,
