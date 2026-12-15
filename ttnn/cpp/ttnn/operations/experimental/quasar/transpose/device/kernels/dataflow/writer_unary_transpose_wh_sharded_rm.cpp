@@ -10,9 +10,8 @@
 // The Ht>8 guard is preserved verbatim off Quasar (always true there, since the factory only builds this
 // kernel when ht>8). Quasar always stages, so it always copies.
 //
-// Quasar copies each row with the plain NoC write by default. USE_IDMA_COPY_ROWS (set by the factory when
-// TT_METAL_QSR_TRANSPOSE_IDMA is set) selects the iDMA row copy instead; ttsim does not model iDMA or the RoCC address
-// generator it uses.
+// Quasar copies the rows with iDMA. ttsim (TT_METAL_TTSIM) doesn't model iDMA or its address generator, so
+// ttsim builds copy them with the plain NoC write instead, at the same output row pitch.
 
 #include "api/dataflow/dataflow_api.h"
 #include "api/dataflow/noc.h"
@@ -21,9 +20,7 @@
 #include "api/tensor/noc_traits.h"
 #include "api/tensor/tensor_accessor.h"
 #include "experimental/kernel_args.h"
-#if defined(ARCH_QUASAR) && defined(USE_IDMA_COPY_ROWS)
 #include "experimental/idma_copy_rows.h"
-#endif
 
 // get_arg lives in `namespace experimental` and is normally found via ADL on the args:: accessor
 // type. The CoreLocalMem/UnicastEndpoint NoC-with-state includes this kernel pulls in change the
@@ -53,7 +50,7 @@ void kernel_main() {
     constexpr uint32_t output_row_pitch_bytes = get_arg(args::output_row_pitch_bytes);
 #endif
 
-#if defined(ARCH_QUASAR) && defined(USE_IDMA_COPY_ROWS)
+#if defined(ARCH_QUASAR) && !defined(TT_METAL_TTSIM)
     // Copy the valid H datums of each padded row (l1_read_offset_bytes apart) into the output shard.
     for (uint32_t n = 0; n < num_hw_blocks_per_core; n++) {
         for (uint32_t w = 0; w < Wt; ++w) {

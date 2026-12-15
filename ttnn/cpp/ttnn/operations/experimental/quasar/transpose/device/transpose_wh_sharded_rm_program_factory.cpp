@@ -11,7 +11,6 @@
 #include <tt-metalium/workload/specification/program_spec.hpp>
 #include <tt-metalium/workload/run_args/program_run_args.hpp>
 
-#include <cstdlib>
 #include <vector>
 #include "ttnn/operations/core/data_movement_kernel/datamovement_kernel_config.hpp"
 #include "ttnn/operations/core/compute_kernel/compute_kernel_config.hpp"
@@ -255,11 +254,6 @@ ttnn::device_operation::ProgramArtifacts TransposeWHShardedRMProgramFactory::cre
                  {"l1_read_offset_bytes", ht * output_tensor.element_size() * TILE_HEIGHT}},
             .hw_config = ttnn::create_writer_datamovement_config(),
         };
-        // Rows are copied with the plain NoC by default. TT_METAL_QSR_TRANSPOSE_IDMA selects the Quasar iDMA row copy,
-        // which ttsim does not model. Read when the program is built, so a cached program keeps its choice.
-        if (std::getenv("TT_METAL_QSR_TRANSPOSE_IDMA") != nullptr) {
-            writer_spec.compiler_options.defines = {{"USE_IDMA_COPY_ROWS", "1"}};
-        }
         kernels.push_back(std::move(writer_spec));
         wu_kernels.push_back(WRITER_KERNEL);
     }
