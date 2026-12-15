@@ -749,9 +749,10 @@ SWITCH_STAGES = {"glm53": ("8x4", "4x4"), "kimi_k3": ("8x4", "4x4-y", "4x4")}
 @pytest.mark.timeout(3600)
 def test_moe_block_chunk_switch(model, mesh, mesh_device, device_params):
     """The chunks the model runs at on this stage (LANDING_CHUNKS) are planned - plans only, a SWITCH line each with
-    its head layout - and the first two whose head layouts (GX, GY, MT, KB) differ, else whose routed experts' layouts
+    its head layout - and the first two whose packed head layouts differ, else whose routed experts' layouts
     differ, run on one adapter (A, B, A) and each on a fresh adapter: every output must equal the fresh adapter's at its
-    chunk. Skips when no two chunks pack the layer's weights differently on this stage."""
+    chunk. K3 4x4 also checks switching from multiple to single row chunks when both layouts have the same
+    matmul grid, MT and KB. Skips when no two chunks require a comparison on this stage."""
     import gc
 
     from models.demos.deepseek_v3_d_p.tt.moe_block import moe_block_ffn as mbf
@@ -767,11 +768,14 @@ def test_moe_block_chunk_switch(model, mesh, mesh_device, device_params):
             opts = mbf.MoEBlockFfnOptions(combine_snap=COMBINE_SNAP)
             probe = mbf.TtMoEBlockFfn(mesh_device, m.cfg, layer_idx=m.layer, state_dict=sd, options=opts)
             keys[chunk] = probe._packing(probe._block(chunk))
-            logger.info(f"SWITCH {model} {mesh} {chunk}: head (GX, GY, MT, KB, dtype) {keys[chunk][0]}")
+            logger.info(f"SWITCH {model} {mesh} {chunk}: head (GX, GY, MT, KB, mixed eligible, dtype) {keys[chunk][0]}")
             _release_blocks(mesh_device)
         pairs = [(a, b) for i, a in enumerate(chunks) for b in chunks[i + 1 :]]
         pick = next((p for p in pairs if keys[p[0]][0] != keys[p[1]][0]), None)
         pick = pick or next((p for p in pairs if keys[p[0]][1] != keys[p[1]][1]), None)
+        # A missing field in the packing key must not turn this regression into a skip.
+        if model == "kimi_k3" and mesh == "4x4" and 5120 in keys and 2560 in keys:
+            pick = (5120, 2560)
         if pick is None:
             pytest.skip(f"{model} {mesh}: chunks {chunks} all pack the layer's weights alike")
         a, b = pick
