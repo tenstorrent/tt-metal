@@ -95,7 +95,8 @@ def test_quasar_layer_norm_multiple_rounds(device, affine, fp32_dest_acc_en):
 # zero-mean sweep cannot tell from a plain sum of squares. The offset is moderate on purpose: the FPU reads
 # the fp32 mean as TF32 (10-bit mantissa) in the x - mean broadcast subtraction, so the absolute error grows
 # as |mean| * 2^-11 * rstd (measured on craq-sim: offset 50 / std 0.5 -> 0.07, matching the prediction).
-@pytest.mark.parametrize("shape", [(1, 1, 32, 100), (1, 1, 40, 64)])
+# (1, 1, 32, 128) is four tiles wide and takes the split-row kernel; the other two take whole rows.
+@pytest.mark.parametrize("shape", [(1, 1, 32, 100), (1, 1, 40, 64), (1, 1, 32, 128)])
 @pytest.mark.parametrize("affine", ["none", "gamma_beta"])
 def test_quasar_layer_norm_offset_input(device, shape, affine):
     if device.arch() != ttnn.device.Arch.QUASAR:
@@ -103,6 +104,32 @@ def test_quasar_layer_norm_offset_input(device, shape, affine):
     torch.manual_seed(0)
     x = (torch.randn(shape) * 0.5 + 5).to(torch.bfloat16)
     _check(*_run_layer_norm(device, x, affine))
+
+
+# A mean far above the spread. The first Welford sample leaves M2 = (1 - 1/N) * x^2 with N = 1, so any error
+# in that first reciprocal lands in the variance scaled by mean^2: the kernel loads 1/1 as an exact constant
+# for this reason. With an inexact one the output rows come out with a standard deviation well under 1
+# (about 0.88 at this offset), which PCC does not see, so the rows' standard deviation is checked directly.
+# The absolute band is wider than BF16_ATOL for the TF32 read of the mean described above (50 * 2^-11).
+@pytest.mark.parametrize("shape", [(1, 1, 32, 128), (1, 1, 32, 160)])  # split-row, whole rows
+def test_quasar_layer_norm_large_mean(device, shape):
+    if device.arch() != ttnn.device.Arch.QUASAR:
+        pytest.skip(QUASAR_ONLY)
+    torch.manual_seed(0)
+    x = (torch.randn(shape) + 50).to(torch.bfloat16)
+    ref, out = _run_layer_norm(device, x, "none")
+    _check(ref, out, atol=0.1)
+    torch.testing.assert_close(out.std(-1), ref.std(-1), rtol=0.02, atol=0)
+
+
+# A row too wide for the split-row kernel's row-sized rings (576 tiles with gamma and beta): the factory must
+# fall back to whole rows per compute unit instead of failing. Two tile rows, so more than one node is used.
+def test_quasar_layer_norm_row_too_wide_to_split(device):
+    if device.arch() != ttnn.device.Arch.QUASAR:
+        pytest.skip(QUASAR_ONLY)
+    torch.manual_seed(0)
+    x = torch.randn((1, 1, 64, 18432)).to(torch.bfloat16)
+    _check(*_run_layer_norm(device, x, "gamma_beta"))
 
 
 # fp32_dest_acc_en=False: bf16 stat rings, 16-bit DST (block of up to 4 tiles), 16-bit transpose_dest.

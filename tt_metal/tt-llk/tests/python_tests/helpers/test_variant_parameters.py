@@ -2840,6 +2840,8 @@ class WELFORDS(TemplateParameter):
     state_dst: int = 0
     save_after_tiles: int = 0
     tiles_per_block: int = 0
+    # Sample index of the stream's first row: the stream starts as if base_idx samples came before it.
+    base_idx: int = 0
 
     def convert_to_cpp(self) -> str:
         def b(value: bool) -> str:
@@ -2847,6 +2849,7 @@ class WELFORDS(TemplateParameter):
 
         lines: list[str] = [
             f"constexpr std::size_t WELFORDS_RECIP_SIZE = {self.reciprocal_size};",
+            f"constexpr std::uint32_t WELFORDS_BASE_IDX = {self.base_idx};",
             f"constexpr bool WELFORDS_PARTIAL_LAST_TILE = {b(self.partial_last_tile)};",
             f"constexpr std::uint32_t WELFORDS_START_ROW = {self.welfords_start_row};",
             f"constexpr std::uint32_t WELFORDS_NUM_ROWS = {self.welfords_num_rows};",

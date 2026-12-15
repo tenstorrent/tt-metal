@@ -331,7 +331,11 @@ __attribute__((flatten)) void kernel_main() {
         // hart: pop t is unit t's tile.
         for (uint32_t t = 0; t < C; ++t) {
             pall.wait_front(1);
+            // dfb::pall is unpacked straight to DEST, which the math thread owns here: it lends the section to
+            // the unpacker for the copy.
+            tile_regs_borrow<DstClient::MATH, DstClient::UNPACK>();
             copy_tile(dfb_pall, 0 /*itile*/, t /*idst*/);
+            tile_regs_return<DstClient::MATH, DstClient::UNPACK>();
             pall.pop_front(1);
         }
         MATH((_llk_math_eltwise_unary_sfpu_params_(

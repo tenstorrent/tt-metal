@@ -248,13 +248,18 @@ ALWI void two_pass_stats_finalize_and_combine_to_face(
  * @ref tile_regs_acquire call. This call is blocking and is only available on the compute engine.
  *
  * @tparam reciprocal_size The size of the reciprocal lookup table. If 0, the reciprocal will
- *                         be computed using float division instead.
+ *                         be computed without a table (see the note on the table-free reciprocal).
  * @param input_dst_idx    The index of the tile in DST register buffer containing the new input.
  *                         Must be less than the size of the DST register. *
  * @param start_idx        The index of the first element in the tile; used to index the reciprocal
  *                         lookup table.
  * @param reciprocal_lut   The reference to the reciprocal lookup table. If an empty array is passed
- *                         the reciprocal will be computed using float division.
+ *                         the reciprocal will be computed without a table.
+ *
+ * @note Table-free reciprocal (reciprocal_size == 0): Wormhole and Blackhole divide in float on the RISC-V,
+ * which is exact to fp32. Quasar takes 1/N from the vector unit's reciprocal instruction, which is approximate
+ * (about 7 mantissa bits) and is not refined; only 1/1, the first sample, is exact. Results of the table-free
+ * path therefore differ between architectures by up to about 1e-2 relative. Pass a table for full precision.
  *
  * @note All 32x32 elements (TILE_WIDTH * TILE_HEIGHT = 1024) of the input tile are processed by
  * this function.
@@ -336,7 +341,7 @@ ALWI void welford_restore_state(std::uint32_t mean_dst_idx) {
  * via @ref tile_regs_acquire.
  * This call is blocking and is only available on the compute engine.
  * @tparam reciprocal_size   The size of the reciprocal lookup table. If 0, the reciprocal will
- *                           be computed using float division.
+ *                           be computed without a table.
  *
  * @param mean_dst_idx     The index of the tile in DST register buffer where the mean values will
  *                         be stored. The variance values are stored in the consecutive tile after
@@ -344,8 +349,8 @@ ALWI void welford_restore_state(std::uint32_t mean_dst_idx) {
  * @param scale_idx        The index of the scale value to use for the variance calculation. This
  *                         value is used to convert the M2 to variance.
  * @param reciprocal_lut   The reference to the reciprocal lookup table. If an empty array is
- *                         passed (reciprocal_size is 0), the reciprocal will be computed using
- *                         float division.
+ *                         passed (reciprocal_size is 0), the reciprocal will be computed
+ *                         without a table.
  * @return                 None. The mean and variance tiles are updated in place. The first
  *                         row of each tile will hold the respective values.
  */
@@ -371,7 +376,7 @@ ALWI void welford_finalize_to_row(
  * of the tile, with a stride of 2. Use `welford_finalize_to_row` if you need to store the
  * values in the first row of the tile.
  * @tparam reciprocal_size The size of the reciprocal lookup table. If 0, the reciprocal will
- *                         be computed using float division.
+ *                         be computed without a table.
  * @param mean_dst_idx The index of the tile in the dst reg to store the mean values.
  *                     The variance values are stored in the consecutive tile after the mean.
  *                     Must be less than the size of the DST register.

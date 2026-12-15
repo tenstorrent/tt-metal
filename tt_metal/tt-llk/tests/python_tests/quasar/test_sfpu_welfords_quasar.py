@@ -43,10 +43,12 @@ WELFORDS_RTOL = {
     DataFormat.Float32: 1e-4,
 }
 
-# With no reciprocal table the kernel takes 1/N from the vector unit's reciprocal instruction,
-# which is approximate, while the golden divides exactly. The error of each 1/N carries into the
-# running mean and variance: measured up to 1.9e-2 on the variance over these scenarios.
-WELFORDS_TABLE_FREE_RTOL = 2.0**-5
+# With no reciprocal table the kernel takes 1/N from the vector unit's reciprocal instruction, which
+# is approximate (about 7 mantissa bits, no refinement step), while the golden divides exactly. Only
+# 1/1 is exact: the kernel loads it as a constant. Measured on the Float32 table-free scenarios
+# below: up to 4.3e-3 relative on a mean and 4.0e-3 on a variance or M2. This floor applies to every
+# check of a table-free scenario; Float16_b keeps its own, looser tolerance.
+WELFORDS_TABLE_FREE_RTOL = 2.0**-7
 
 # After the row-quad transpose, state lane (r, c) tracks tile column QUAD_COLUMN[r](c).
 GROUP_UNITS = 4
@@ -77,6 +79,8 @@ class Scenario:
     save_after_tiles: int = 0
     # Tiles per Dest section (0 = one section); several sections make the state cross handoffs.
     tiles_per_block: int = 0
+    # Sample index of the first row: the stream starts as if base_idx samples came before it.
+    base_idx: int = 0
 
     @property
     def block(self):
@@ -119,6 +123,19 @@ SCENARIOS = {
         tile_count=2, partial_last_tile=True, start_row=18, num_rows=11
     ),
     "face_2tiles_lut": Scenario(tile_count=2, face_layout=True),
+    "face_2tiles_nolut": Scenario(tile_count=2, use_lut=False, face_layout=True),
+    # Table-free sample counts around the 16-bit immediate. Tile 0 counts 65473..65504 (one immediate each),
+    # tile 1 counts 65505..65536 (crosses 65535, the looped tile body), tile 2 is past it throughout.
+    "wide_count_3tiles_nolut": Scenario(tile_count=3, use_lut=False, base_idx=65472),
+    # The partial last tile counts 65533..65541, crossing 65535 row by row.
+    "wide_count_partial_s0_n9_nolut": Scenario(
+        tile_count=2,
+        use_lut=False,
+        partial_last_tile=True,
+        start_row=0,
+        num_rows=9,
+        base_idx=65500,
+    ),
     "roundtrip_ungrouped_face": Scenario(
         tile_count=4,
         face_layout=True,
@@ -245,6 +262,7 @@ def test_sfpu_welfords_quasar(formats, scenario_name):
             scenario.save_after_tiles if scenario.save_restore else None
         ),
         state_format=formats.input_format,
+        start_count=scenario.base_idx,
     )
 
     src_A = tilize_block(
@@ -274,6 +292,7 @@ def test_sfpu_welfords_quasar(formats, scenario_name):
                 state_dst=scenario.state_dst,
                 save_after_tiles=scenario.save_after_tiles,
                 tiles_per_block=scenario.tiles_per_block,
+                base_idx=scenario.base_idx,
             ),
         ],
         runtimes=[

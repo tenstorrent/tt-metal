@@ -120,9 +120,67 @@ ttnn::device_operation::ProgramArtifacts LayerNormWelfordProgramFactory::create_
     // of a node's NEOs, reader harts and writer harts work on the same row. Each NEO then has Wt / C tiles of a
     // row, and "Wt" / "W" below and in the kernels mean that share. It needs equal shares (Wt a multiple of C,
     // no ragged last tile), one reader hart per NEO for the statistics relay, and 32-bit DST (the NEOs'
-    // statistics are combined there). Otherwise a NEO takes whole rows (see the work split).
+    // statistics are combined there), and its row-sized rings must fit L1. Otherwise a NEO takes whole rows
+    // (see the work split).
+    // ---- Formats ----
+    const tt::DataFormat in_df = datatype_to_dataformat_converter(input.dtype());
+    const tt::DataFormat out_df = datatype_to_dataformat_converter(output.dtype());
+    const tt::DataFormat stats_df = fp32_dest_acc_en ? tt::DataFormat::Float32 : in_df;
+    const tt::DataFormat eps_df = tt::DataFormat::Float16_b;  // generate_bcast_col_scalar writes bf16
+    const auto& tile = input.tensor_spec().tile();
+    auto tile_bytes = [&](tt::DataFormat df) { return tile.get_tile_size(df); };
+
+    constexpr uint64_t l1_margin_bytes = 64 * 1024;
+    const uint64_t l1_ceiling = device->lowest_occupied_compute_l1_address().value_or(device->l1_size_per_core());
+    const uint64_t l1_base = device->allocator()->get_base_allocator_addr(HalMemType::L1);
+    const uint64_t l1_budget = l1_ceiling > l1_base + l1_margin_bytes ? l1_ceiling - l1_base - l1_margin_bytes : 0;
+
+    auto largest_divisor_up_to = [](uint32_t n, uint32_t cap) {
+        for (uint32_t d = cap; d > 1; --d) {
+            if (n % d == 0) {
+                return d;
+            }
+        }
+        return 1u;
+    };
+
+    // The fused kernels (layernorm_welford_fused.cpp, and layernorm_welford_split.cpp in split-row mode) need
+    // dfb::xmm to hold a compute unit's share of a row when there is a gamma, and a ring of whole-tile beta of
+    // the same size when there is a beta. `wt` is that share in tiles, on a node of C compute units.
+    const tt::DataFormat betat_df = gamma.has_value() ? datatype_to_dataformat_converter(gamma->dtype()) : stats_df;
+    auto ring_bytes_for = [&](uint32_t C, tt::DataFormat df, uint32_t capacity_per_thread) {
+        return static_cast<uint64_t>(tile_bytes(df)) * capacity_per_thread * C;
+    };
+    // gamma / beta rings, streamed once per row
+    auto affine_bytes_for = [&](uint32_t C, uint32_t window) {
+        uint64_t bytes = 0;
+        for (const auto& t : {gamma, beta}) {
+            if (t.has_value()) {
+                bytes += ring_bytes_for(C, datatype_to_dataformat_converter(t->dtype()), window);
+            }
+        }
+        return bytes;
+    };
+    // Four one-tile statistics rings either way: ex, ex2pe, tmp and shift in the fused kernel; ex2pe, shift,
+    // pstat and pall in the split-row kernel, which computes mean * rstd in DEST and exchanges one
+    // statistics tile per compute unit.
+    auto fused_fixed_bytes_for = [&](uint32_t C, uint32_t wt, uint32_t window) {
+        return 4 * ring_bytes_for(C, stats_df, 1) + ring_bytes_for(C, out_df, window) +
+               (gamma.has_value() ? ring_bytes_for(C, stats_df, wt) : 0) +
+               (beta.has_value() ? ring_bytes_for(C, betat_df, wt) : 0);
+    };
+    auto fused_fits = [&](uint32_t C, uint32_t wt) {
+        const uint32_t wt_batch = largest_divisor_up_to(wt, 4);
+        return fused_fixed_bytes_for(C, wt, 2 * wt_batch) + affine_bytes_for(C, 2 * wt_batch) +
+                   ring_bytes_for(C, in_df, 2 * wt_batch) <=
+               l1_budget;
+    };
+
+    // The split-row kernel only exists in the fused form, so a row whose shares do not fit L1 is not split:
+    // a compute unit then takes whole rows and the per-stage kernel's two-block window is available.
     const bool split = threads.compute >= 2 && threads.reader == threads.compute && Wt_row % threads.compute == 0 &&
-                       W_row % TILE_WIDTH == 0 && fp32_dest_acc_en;
+                       W_row % TILE_WIDTH == 0 && fp32_dest_acc_en &&
+                       fused_fits(threads.compute, Wt_row / threads.compute);
     const uint32_t Wt = split ? Wt_row / threads.compute : Wt_row;
     const uint32_t W = split ? W_row / threads.compute : W_row;
 
@@ -132,14 +190,6 @@ ttnn::device_operation::ProgramArtifacts LayerNormWelfordProgramFactory::create_
     // because the destructors drain the rings one at a time in reverse declaration order, and a partial tail on
     // one ring whose top-up is still pending can deadlock the drain of another ring the compute consumes
     // interleaved.
-    auto largest_divisor_up_to = [](uint32_t n, uint32_t cap) {
-        for (uint32_t d = cap; d > 1; --d) {
-            if (n % d == 0) {
-                return d;
-            }
-        }
-        return 1u;
-    };
     const uint32_t batch = largest_divisor_up_to(Wt, 4);
     const uint32_t stream_window = 2 * batch;
     // Pass-2 block: DST tiles per acquire. The pass-2 stages keep only the block in DST (mean / rstd are
@@ -147,14 +197,6 @@ ttnn::device_operation::ProgramArtifacts LayerNormWelfordProgramFactory::create_
     // both modes. A divisor of Wt, so every block is full, and a divisor of every window, so a pack batch
     // never straddles the end of its ring: the packer writes a batch linearly.
     const uint32_t block_size = batch;
-
-    // ---- Formats ----
-    const tt::DataFormat in_df = datatype_to_dataformat_converter(input.dtype());
-    const tt::DataFormat out_df = datatype_to_dataformat_converter(output.dtype());
-    const tt::DataFormat stats_df = fp32_dest_acc_en ? tt::DataFormat::Float32 : in_df;
-    const tt::DataFormat eps_df = tt::DataFormat::Float16_b;  // generate_bcast_col_scalar writes bf16
-    const auto& tile = input.tensor_spec().tile();
-    auto tile_bytes = [&](tt::DataFormat df) { return tile.get_tile_size(df); };
 
     // ---- Work split over the compute grid ----
     // Every NEO normalises whole tile rows, and the NEOs of a node work in lock-step: the STRIDED rings hand
@@ -168,6 +210,11 @@ ttnn::device_operation::ProgramArtifacts LayerNormWelfordProgramFactory::create_
     const std::vector<CoreCoord> grid_cores =
         corerange_to_cores(CoreRangeSet(CoreRange({0, 0}, {grid.x - 1, grid.y - 1})), std::nullopt, true);
     ThreadPlan main_plan = threads;
+    if (!split && !fused_fits(main_plan.compute, Wt_row) && fused_fits(1, Wt_row)) {
+        // A whole row per compute unit does not fit the fused kernel's rings on a node of this plan, but it
+        // does with one compute unit per node: prefer that to the per-stage kernel's two-block window.
+        main_plan = ThreadPlan{.reader = 1, .compute = 1, .writer = 1};
+    }
     // Split-row mode: every NEO works on every row of its node, so a node takes any number of rows.
     const uint32_t rows_per_group = split ? 1 : main_plan.compute;
     uint32_t num_groups = num_tile_rows / rows_per_group;
@@ -214,11 +261,6 @@ ttnn::device_operation::ProgramArtifacts LayerNormWelfordProgramFactory::create_
         spec.tensor_parameters.push_back(TensorParameter{.unique_id = BETA, .spec = beta->tensor_spec()});
     }
 
-    constexpr uint64_t l1_margin_bytes = 64 * 1024;
-    const uint64_t l1_ceiling = device->lowest_occupied_compute_l1_address().value_or(device->l1_size_per_core());
-    const uint64_t l1_base = device->allocator()->get_base_allocator_addr(HalMemType::L1);
-    const uint64_t l1_budget = l1_ceiling > l1_base + l1_margin_bytes ? l1_ceiling - l1_base - l1_margin_bytes : 0;
-
     // One work unit: its kernels, rings and per-node runtime args.
     auto add_work_unit = [&](const std::string& suffix, const ThreadPlan& plan, const std::vector<NodeRows>& nodes) {
         const UnitNames names(suffix);
@@ -228,14 +270,9 @@ ttnn::device_operation::ProgramArtifacts LayerNormWelfordProgramFactory::create_
 
         // ---- L1 plan ----
         auto ring_bytes = [&](tt::DataFormat df, uint32_t capacity_per_thread) {
-            return static_cast<uint64_t>(tile_bytes(df)) * capacity_per_thread * C;
+            return ring_bytes_for(C, df, capacity_per_thread);
         };
-        uint64_t affine_bytes = 0;  // gamma / beta rings, streamed once per row
-        for (const auto& t : {gamma, beta}) {
-            if (t.has_value()) {
-                affine_bytes += ring_bytes(datatype_to_dataformat_converter(t->dtype()), stream_window);
-            }
-        }
+        const uint64_t affine_bytes = affine_bytes_for(C, stream_window);
         const uint64_t base_bytes =
             ring_bytes(eps_df, 1) + 3 * ring_bytes(stats_df, 1) + ring_bytes(out_df, stream_window);
 
@@ -246,17 +283,10 @@ ttnn::device_operation::ProgramArtifacts LayerNormWelfordProgramFactory::create_
             base_bytes + ring_bytes(stats_df, Wt) + affine_bytes + ring_bytes(in_df, 2 * batch) <= l1_budget;
         const uint32_t xmm_window = xmm_row ? Wt : 2 * block_size;
 
-        // Fused kernels (layernorm_welford_fused.cpp, and layernorm_welford_split.cpp in split-row mode): need
-        // dfb::xmm to hold a row when there is a gamma, and a row-sized ring of whole-tile beta when there is a
-        // beta. Used whenever those fit.
-        const tt::DataFormat betat_df = gamma.has_value() ? datatype_to_dataformat_converter(gamma->dtype()) : stats_df;
-        // Four one-tile statistics rings either way: ex, ex2pe, tmp and shift in the fused kernel; ex2pe, shift,
-        // pstat and pall in the split-row kernel, which computes mean * rstd in DEST and exchanges one
-        // statistics tile per compute unit.
-        const uint64_t fused_fixed_bytes = 4 * ring_bytes(stats_df, 1) + ring_bytes(out_df, stream_window) +
-                                           (gamma.has_value() ? ring_bytes(stats_df, Wt) : 0) +
-                                           (beta.has_value() ? ring_bytes(betat_df, Wt) : 0);
-        const bool fused = fused_fixed_bytes + affine_bytes + ring_bytes(in_df, 2 * batch) <= l1_budget;
+        // Fused kernels: used whenever their row-sized rings fit (see fused_fits).
+        const uint64_t fused_fixed_bytes = fused_fixed_bytes_for(C, Wt, stream_window);
+        const bool fused = fused_fits(C, Wt);
+        // Split-row mode was only chosen when the main plan's rings fit, and its work units all use that plan.
         TT_FATAL(
             fused || !split, "layer_norm: the split-row kernel's row-sized rings do not fit L1 (Wt per NEO = {})", Wt);
         const uint64_t fixed_bytes = fused ? fused_fixed_bytes : base_bytes + ring_bytes(stats_df, xmm_window);
@@ -460,11 +490,14 @@ ttnn::device_operation::ProgramArtifacts LayerNormWelfordProgramFactory::create_
                 fp32_rings.push_back(names.ex2);
                 fp32_rings.push_back(names.xmm);
             }
-            if (split) {
-                fp32_rings.push_back(names.pall);
-            }
             for (const auto& name : fp32_rings) {
                 compute_hw.unpack_modes.emplace(name, UnpackMode::UnpackToSrc);
+            }
+            if (split) {
+                // The units' statistics are only ever copied into DEST for the combine, never a bcast operand:
+                // unpacked straight to DEST they keep all 32 bits (through SRC an fp32 tile travels as Tf32 and
+                // loses mantissa bits before the combine).
+                compute_hw.unpack_modes.emplace(names.pall, UnpackMode::UnpackToDest);
             }
         }
         KernelSpec compute{

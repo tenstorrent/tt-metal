@@ -144,7 +144,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
                 }
             }
 
-            const std::uint32_t start_idx = tile * TILE_R_DIM;
+            const std::uint32_t start_idx = WELFORDS_BASE_IDX + tile * TILE_R_DIM;
             if constexpr (WELFORDS_PARTIAL_LAST_TILE)
             {
                 if (tile == last_tile)
@@ -180,7 +180,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
         {
             // variance = M2 / N, so the divisor index is N - 1.
             const std::uint32_t rows_processed = last_tile * TILE_R_DIM + (WELFORDS_PARTIAL_LAST_TILE ? WELFORDS_NUM_ROWS : TILE_R_DIM);
-            const std::uint32_t scale_idx      = rows_processed - 1;
+            const std::uint32_t scale_idx      = WELFORDS_BASE_IDX + rows_processed - 1;
             if constexpr (WELFORDS_FACE_LAYOUT)
             {
                 SFPU_UNARY_CALL(

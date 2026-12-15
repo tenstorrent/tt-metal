@@ -6269,13 +6269,17 @@ class WelfordsGolden:
     """Per-column Welford mean / population variance over ``row_blocks``, in float64.
 
     ``save_before_block`` also returns the state before that block, rounded to ``state_format`` (Dest).
+    ``start_count`` is the sample count the stream starts at, with a zero mean and M2, as the kernel
+    does when its first sample index is not 0.
     """
 
-    def __call__(self, row_blocks, save_before_block=None, state_format=None):
+    def __call__(
+        self, row_blocks, save_before_block=None, state_format=None, start_count=0
+    ):
         columns = row_blocks[0].shape[1]
         mean = torch.zeros(columns, dtype=torch.float64)
         m2 = torch.zeros(columns, dtype=torch.float64)
-        count = 0
+        count = start_count
         result = {}
         for block_index, block in enumerate(row_blocks):
             if block_index == save_before_block:
