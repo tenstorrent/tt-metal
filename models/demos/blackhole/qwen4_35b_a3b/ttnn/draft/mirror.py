@@ -114,11 +114,11 @@ class DraftMirror:
         self.rings = None
 
     # -- rings (one HostRing per rank)
-    def new_rings(self, lanes):
+    def new_rings(self, lanes, rows: int = LANE_ROWS):
         c, s0 = self.cfg, self.ranks[0].shard
         self.rings = [R.HostRing(c.layers, lanes, c.ring_slots, s0.kv_heads, c.hd, self.dt) for _ in range(self.tp)]
-        self.lanes = lanes
-        self.shift = shift_matrix(lanes, LANE_ROWS, self.dt)
+        self.lanes, self.R = lanes, rows  # rows = block rows per lane (D-759: 8 = B 4, 4 = B 8, 2 = B 16)
+        self.shift = shift_matrix(lanes, rows, self.dt)
         self.expand = expand_matrix(c, self.dt)
         return self.rings
 
@@ -148,7 +148,7 @@ class DraftMirror:
         """D5 for all lanes. taps [ntaps, lanes * 8, hidden] in VERIFY layout (row = j * lanes + u); p [lanes] anchor positions of the round;
         adv [lanes] in 1..8. Writes every row at slot (p_u + j) mod RS, then p_u += adv."""
         n, B = taps.shape[1], self.lanes
-        assert n == B * LANE_ROWS
+        assert n == B * self.R
         pos = np.array([p[r % B] + r // B for r in range(n)])
         kv = self.ctx_kv(self.ctx_hidden(taps), pos)
         for rank, per in enumerate(kv):
@@ -208,10 +208,10 @@ class DraftMirror:
             v = qkv[:, qd + kd :].reshape(-1, s.kv_heads, c.hd)
             q, k = rope_apply(q, cos, sin), rope_apply(k, cos, sin)
             ring = self.rings[rank]
-            o = torch.zeros(B * LANE_ROWS, s.q_heads, c.hd, dtype=dt)
+            o = torch.zeros(B * self.R, s.q_heads, c.hd, dtype=dt)
             for u in range(B):
-                rows = slice(u * LANE_ROWS, (u + 1) * LANE_ROWS)
-                ring.write(l, u, p[u] + np.arange(LANE_ROWS), k[rows], v[rows])  # in place, before the attention
+                rows = slice(u * self.R, (u + 1) * self.R)
+                ring.write(l, u, p[u] + np.arange(self.R), k[rows], v[rows])  # in place, before the attention
                 for h in range(s.q_heads):
                     kvh = (s.q_lo + h) // c.gqa - s.kv_lo
                     Kr, Vr = ring.K[l, u, :, kvh], ring.V[l, u, :, kvh]  # [rs, hd]
@@ -219,7 +219,7 @@ class DraftMirror:
                     sc = sc if self.o["score_fp32"] else sc.to(dt).float()  # stock: the score matmul stores dt
                     pr = (sc + mask[u].float()).softmax(-1).to(dt)
                     o[rows, h] = mm(pr, Vr)
-            parts.append(mm(o.reshape(B * LANE_ROWS, -1), L.w_o))
+            parts.append(mm(o.reshape(B * self.R, -1), L.w_o))
         return allreduce(parts, self.ar_mode)
 
     def mlp(self, l, xs):
@@ -237,12 +237,12 @@ class DraftMirror:
         All 8 rows are computed (the device runs a whole 8-row group per lane); a caller may use only 1 + K of them (exact truncation: everything is causal).
         """
         c, dt, B = self.cfg, self.dt, self.lanes
-        ids = torch.full((B, LANE_ROWS), c.mask_id, dtype=torch.long)
+        ids = torch.full((B, self.R), c.mask_id, dtype=torch.long)
         ids[:, 0] = torch.as_tensor(anchors)
-        pos = np.array([p[u] + j for u in range(B) for j in range(LANE_ROWS)])
+        pos = np.array([p[u] + j for u in range(B) for j in range(self.R)])
         cos, sin = R.rope_rows(pos, c.hd, c.theta, self.rope_dt)
         mask = R.additive_mask(
-            p, LANE_ROWS, c.ring_slots, c.window, heads=1, dtype=dt, lo=lo
+            p, self.R, c.ring_slots, c.window, heads=1, dtype=dt, lo=lo
         )  # [lanes, 8, rs] (rows = block rows; shared by the heads); lo = first valid position per lane (cold lanes)
         res = self.embed[ids.reshape(-1)]
         r0, h = self.ranks[0], None
@@ -257,7 +257,7 @@ class DraftMirror:
             res, a = add_norm(o, res, L.post_ln, c.eps, self.o["norm_exact"])
             a, d1 = self.conv(a, L.m_kp, L.m_base, 0)
             h = self.conv_finish(self.mlp(l, a), d1, L.m_base)
-        return add_norm(h, res, r0.norm, c.eps, self.o["norm_exact"])[1].view(B, LANE_ROWS, c.hidden)
+        return add_norm(h, res, r0.norm, c.eps, self.o["norm_exact"])[1].view(B, self.R, c.hidden)
 
     # -- selector ------------------------------------------------------------------------------------------------------------------------
     def gather_rows(self, table_name, ids):

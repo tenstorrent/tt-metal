@@ -152,11 +152,13 @@ class LockstepDrafter(Drafter):
     def __init__(self, ranks, *, W: int = iface.MAX_W):
         """``ranks``: the tp ``DraftFused`` ranks of ONE device (rank r = the shard of chip r; each its own weights, ring and codebook shard)."""
         r0 = ranks[0]
-        if r0.lanes * LANE_ROWS > 32 or not getattr(r0.o, "ring", False):
+        R = getattr(r0, "R", LANE_ROWS)  # block rows per lane (D-759: 8 = B 4, 4 = B 8, 2 = B 16)
+        if r0.lanes * R > 32 or not getattr(r0.o, "ring", False):
             raise ValueError(
-                f"LockstepDrafter: B = {r0.lanes} (<= 4: 8 B rows in the 32-row tile) on DraftFused(ring=True) ranks"
+                f"LockstepDrafter: B = {r0.lanes} x {R} block rows do not fit the 32-row tile (or ranks without DraftFused(ring=True))"
             )
-        self.ranks, self.cfg, self.B, self.dev, self.W = ranks, r0.cfg, r0.lanes, r0.dev, W
+        W = min(W, R)  # the verify width of one lane = its block rows
+        self.ranks, self.cfg, self.B, self.dev, self.W, self.R = ranks, r0.cfg, r0.lanes, r0.dev, W, R
         self.dlen = np.zeros(self.B, np.int64)
         self.lo = np.zeros(self.B, np.int64)  # first position each lane's ring holds keys for
         self.kv_ranks = (
@@ -234,8 +236,8 @@ class LockstepDrafter(Drafter):
 
     def step(self, taps, rnd: RoundIn, k: int) -> DraftOutput:
         B, cfg = self.B, self.cfg
-        if k not in iface.K_SET:
-            raise ValueError(f"k = {k}: one of {iface.K_SET} (W = 8 draft, truncated)")
+        if (k not in iface.K_SET) if self.R == LANE_ROWS else not 1 <= k <= self.R - 1:
+            raise ValueError(f"k = {k}: one of {iface.K_SET} (W = 8 draft, truncated; B > 4: 1..{self.R - 1})")
         rnd.check(B, self.W)
         live = np.asarray(rnd.live, bool)
         pos = np.asarray(rnd.pos, np.int64)
@@ -256,9 +258,10 @@ class LockstepDrafter(Drafter):
             self.ranks[0].s.q_heads,
             lo=self.lo,
             lean=bool(getattr(self.ranks[0].o, "host_lean", False)),
+            rows=self.R,
         )
         x = np.asarray(rnd.x_next, np.int64)
-        ids = torch.full((B, LANE_ROWS), cfg.mask_id, dtype=torch.long)
+        ids = torch.full((B, self.R), cfg.mask_id, dtype=torch.long)
         ids[:, 0] = torch.as_tensor(x)
         for r in self.ranks:
             (r.stage_round_packed if getattr(r.o, "stage_pack", False) else r.stage_round)(T, ids.reshape(-1))

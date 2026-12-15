@@ -36,6 +36,13 @@ from models.demos.blackhole.qwen4_35b_a3b.ttnn.draft.weights import load_raw, sh
 
 def main(argv=None):
     ap = argparse.ArgumentParser()
+    ap.add_argument(
+        "--lanes",
+        type=int,
+        default=4,
+        choices=[4, 8, 16],
+        help="D-759: B lanes of R = 32 / B block rows (B 4 keeps R 8)",
+    )
     ap.add_argument("--mode", default="views", choices=["views", "spmd1", "mesh4"])
     ap.add_argument("--rounds", type=int, default=6)
     ap.add_argument(
@@ -77,7 +84,8 @@ def main(argv=None):
         help="MOCK 1 x 4 cluster (TT_METAL_MOCK_CLUSTER_DESC_PATH = blackhole_4xP150.yaml, no chip): nothing executes and every read is zeros, so only the host API is exercised (reads, uploads, SPMD op construction, all-reduce, carry); numerics not compared",
     )
     a = ap.parse_args(argv)
-    B, n = 4, 400
+    B, n = a.lanes, 400
+    LR = LANE_ROWS if B <= 4 else 32 // B  # D-759: rows per lane (8 = B 4, 4 = B 8, 2 = B 16)
     tp = 1 if a.mode == "spmd1" else 4
     CFG_ = CFG_TP4 if tp == 4 else CFG  # (tp 1: the single-KV-head fixture)
     t0 = time.time()
@@ -102,6 +110,7 @@ def main(argv=None):
                 shard_weights(raw, CFG_, tp, r),
                 CFG_,
                 lanes=B,
+                lane_rows=LR,
                 embed=emb_t,
                 lm_head_shard=head[r * per : (r + 1) * per],
                 opts=ref_opts,
@@ -112,13 +121,24 @@ def main(argv=None):
     )
     print(f"reference up {time.time() - t0:.0f}s", flush=True)
     mesh = build_mesh_drafter(
-        dev, raw, CFG_, emb_t, head, tp=tp, B=B, opts=opts, spmd=a.mode != "views", trace=a.trace, merge=a.merge
+        dev,
+        raw,
+        CFG_,
+        emb_t,
+        head,
+        tp=tp,
+        B=B,
+        opts=opts,
+        spmd=a.mode != "views",
+        trace=a.trace,
+        merge=a.merge,
+        lane_rows=LR,
     )
     print(
         f"mesh drafter up ({a.mode}, tp {tp}, {len(mesh.ranks)} rank objects, spmd={mesh.spmd}) {time.time() - t0:.0f}s",
         flush=True,
     )
-    start = [0, 0, 0, 40]
+    start = ([0, 0, 0, 40] + [13 * u for u in range(4, B)])[:B]
     for dr in (ref, mesh):
         for u in range(B):
             dr.start_lane(u, start[u])
@@ -126,7 +146,7 @@ def main(argv=None):
     rng = np.random.default_rng(5)
     bad, res = [], []
     slots = None
-    ks = [a.k] if a.k else [7, 3, 5, 4, 7, 5]
+    ks = [a.k] if a.k else ([7, 3, 5, 4, 7, 5] if LR == 8 else [LR - 1, 1, LR - 1, 1, LR - 1, 1])
     for (
         r
     ) in (
@@ -142,10 +162,10 @@ def main(argv=None):
         if rnd == 0:
             tap_dev, adv = None, np.zeros(B, np.int64)
         else:
-            adv = np.where(live, rng.integers(1, 9, B), 0)
-            rows = torch.zeros(CFG_.ntaps, B * LANE_ROWS, CFG_.hidden, dtype=torch.bfloat16)
+            adv = np.where(live, rng.integers(1, LR + 1, B), 0)
+            rows = torch.zeros(CFG_.ntaps, B * LR, CFG_.hidden, dtype=torch.bfloat16)
             for u in range(B):
-                for j in range(LANE_ROWS):
+                for j in range(LR):
                     rows[:, j * B + u] = taps[u][:, p[u] + j] if live[u] else 0
             mk = lambda x, shape: ttnn.from_torch(
                 x.reshape(shape),
@@ -156,12 +176,12 @@ def main(argv=None):
             )
             if a.trace or a.persistent_taps:
                 if slots is None:
-                    slots = [mk(rows[j], (1, 1, B * LANE_ROWS, CFG_.hidden)) for j in range(CFG_.ntaps)]
+                    slots = [mk(rows[j], (1, 1, B * LR, CFG_.hidden)) for j in range(CFG_.ntaps)]
                 else:
                     for j, sl in enumerate(slots):
                         ttnn.copy_host_to_device_tensor(
                             ttnn.from_torch(
-                                rows[j].reshape(1, 1, B * LANE_ROWS, CFG_.hidden).contiguous(),
+                                rows[j].reshape(1, 1, B * LR, CFG_.hidden).contiguous(),
                                 dtype=ttnn.bfloat16,
                                 layout=ttnn.TILE_LAYOUT,
                             ),
@@ -169,9 +189,9 @@ def main(argv=None):
                         )
                 tap_dev = slots
             elif rnd % 2 == 0:
-                tap_dev = [mk(rows[j], (1, 1, B * LANE_ROWS, CFG_.hidden)) for j in range(CFG_.ntaps)]
+                tap_dev = [mk(rows[j], (1, 1, B * LR, CFG_.hidden)) for j in range(CFG_.ntaps)]
             else:
-                tap_dev = mk(rows, (CFG_.ntaps, 1, B * LANE_ROWS, CFG_.hidden))
+                tap_dev = mk(rows, (CFG_.ntaps, 1, B * LR, CFG_.hidden))
         pos = np.array(p)
         x_next = np.array([int(ids[u][p[u] + int(adv[u])]) for u in range(B)])
         rin = RoundIn(pos, np.maximum(adv, 1), x_next, live)

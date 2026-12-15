@@ -78,15 +78,15 @@ class FusedOpts:
         return (cls.v0 if base == "v0" else cls)(**kw)
 
 
-def pack_round_host(T: RoundTables, ids, lanes: int, qh: int, hd: int, qs: float = 1.0):
-    """The host side of ``DraftFused.stage_round_packed`` (pure torch): (a [4 n, hd] = ctx_cos | ctx_sin | blk_cos | blk_sin rows, q [lanes, 1, 2 rows, hd] = per lane the q rope cos rows | sin rows (the lane's LANE_ROWS block
+def pack_round_host(T: RoundTables, ids, lanes: int, qh: int, hd: int, qs: float = 1.0, rows: int = LANE_ROWS):
+    """The host side of ``DraftFused.stage_round_packed`` (pure torch): (a [4 n, hd] = ctx_cos | ctx_sin | blk_cos | blk_sin rows, q [lanes, 1, 2 rows, hd] = per lane the q rope cos rows | sin rows (the lane's rows block
     rows repeated for every head, x ``qs``), ints [1, 1, 8, POS_WORDS] int32 = p_ctx | p_blk | ids rows). ``unpack_round`` slices these back into the per-round tables of ``stage_round``.
     """
     dt = T.blk_cos.dtype
     rep = (
-        lambda x: (x.reshape(lanes, 1, LANE_ROWS, -1).repeat(1, qh, 1, 1).float() * qs)
+        lambda x: (x.reshape(lanes, 1, rows, -1).repeat(1, qh, 1, 1).float() * qs)
         .to(dt)
-        .reshape(lanes, 1, qh * LANE_ROWS, hd)
+        .reshape(lanes, 1, qh * rows, hd)
     )  # noqa: E731
     a = torch.cat([T.ctx_cos, T.ctx_sin, T.blk_cos, T.blk_sin], 0)
     q = torch.cat([rep(T.blk_cos), rep(T.blk_sin)], 2)
@@ -124,7 +124,7 @@ class DraftFused(DraftTT):
             self._pack_tables()
         if self.o.attn:
             qd = self.qd
-            self.shuf = HeadShuffle(self.dev, self.lanes, self.s.q_heads, cfg.hd, cores=self.o.shuf_cores)
+            self.shuf = HeadShuffle(self.dev, self.lanes, self.s.q_heads, cfg.hd, cores=self.o.shuf_cores, rows=self.R)
             rs = cfg.ring_slots
             kc = max(c for c in range(32, min(rs, 416) + 1, 32) if rs % c == 0)
             g = self.dev.compute_with_storage_grid_size()
@@ -170,8 +170,8 @@ class DraftFused(DraftTT):
                     ),  # q | v of ONE matmul (k has its own: norm + rope)
                     a_kp=self._t(ls.a_kp),
                     m_kp=self._t(ls.m_kp),
-                    a_conv=DynConv(self.dev, h, cfg.conv_gs, base(ls.a_base), cores=self.o.conv_cores),
-                    m_conv=DynConv(self.dev, h, cfg.conv_gs, base(ls.m_base), cores=self.o.conv_cores),
+                    a_conv=DynConv(self.dev, h, cfg.conv_gs, base(ls.a_base), cores=self.o.conv_cores, rows=self.R),
+                    m_conv=DynConv(self.dev, h, cfg.conv_gs, base(ls.m_base), cores=self.o.conv_cores, rows=self.R),
                 )
             )
 
@@ -182,7 +182,7 @@ class DraftFused(DraftTT):
         cfg, s, B = self.cfg, self.s, self.lanes
         hd, rs, n = cfg.hd, cfg.ring_slots, self.n
         z = lambda *shape: self._t(torch.zeros(*shape))
-        cq = (B, 1, s.q_heads * LANE_ROWS, hd) if self.o.attn else (1, 1, n, s.q_heads * hd)
+        cq = (B, 1, s.q_heads * self.R, hd) if self.o.attn else (1, 1, n, s.q_heads * hd)
         self.P = dict(
             ctx_cos=z(1, 1, n, hd),
             ctx_sin=z(1, 1, n, hd),
@@ -190,7 +190,7 @@ class DraftFused(DraftTT):
             sink=z(1, 1, n, hd),
             cosq=z(*cq),
             sinq=z(*cq),
-            mask=z(B, 1, s.q_heads * LANE_ROWS, rs),
+            mask=z(B, 1, s.q_heads * self.R, rs),
             ids=ttnn.from_torch(
                 torch.zeros(1, n, dtype=torch.int32), dtype=ttnn.uint32, layout=RM, device=self.dev, memory_config=DRAM
             ),
@@ -252,10 +252,10 @@ class DraftFused(DraftTT):
                 self.cfg.hd**-0.5 if self.o.attn_mm else 1.0
             )  # attn_mm: the softmax scale rides on the q rope tables (rope is linear)
             self._stage(
-                "cosq", (T.blk_cos.reshape(B, 1, LANE_ROWS, -1).repeat(1, qh, 1, 1).float() * qs).to(T.blk_cos.dtype)
+                "cosq", (T.blk_cos.reshape(B, 1, self.R, -1).repeat(1, qh, 1, 1).float() * qs).to(T.blk_cos.dtype)
             )
             self._stage(
-                "sinq", (T.blk_sin.reshape(B, 1, LANE_ROWS, -1).repeat(1, qh, 1, 1).float() * qs).to(T.blk_sin.dtype)
+                "sinq", (T.blk_sin.reshape(B, 1, self.R, -1).repeat(1, qh, 1, 1).float() * qs).to(T.blk_sin.dtype)
             )
         else:
             self._stage("cosq", T.blk_cos.repeat(1, qh))
@@ -269,7 +269,7 @@ class DraftFused(DraftTT):
     def _pack_tables(self):
         """The staging tensors of ``stage_round_packed`` (allocated once, before any capture): ``a`` = ctx_cos | ctx_sin | cosk | sink rows, ``q`` = per lane cosq rows | sinq rows, ``i`` = uint32 rows (pos_ctx, pos_blk, ids x 2, spare)."""
         B, n, hd = self.lanes, self.n, self.cfg.hd
-        rows = self.s.q_heads * LANE_ROWS
+        rows = self.s.q_heads * self.R
         self.PK = dict(
             a=self._t(torch.zeros(1, 1, 4 * n, hd)),
             q=self._t(torch.zeros(B, 1, 2 * rows, hd)),
@@ -283,7 +283,7 @@ class DraftFused(DraftTT):
         qs = (
             self.cfg.hd**-0.5 if self.o.attn_mm else 1.0
         )  # (as ``stage_round``: attn_mm folds the softmax scale into the q rope tables)
-        a, q, ints = pack_round_host(T, ids, self.lanes, self.s.q_heads, self.cfg.hd, qs)
+        a, q, ints = pack_round_host(T, ids, self.lanes, self.s.q_heads, self.cfg.hd, qs, self.R)
         self._refill(self.PK["a"], a)
         self._refill(self.PK["q"], q)
         self.place.refill(self.PK["i"], ints, ttnn.uint32, RM)
@@ -297,7 +297,7 @@ class DraftFused(DraftTT):
         if self.PK is None:
             return
         B, n, hd = self.lanes, self.n, self.cfg.hd
-        rows = self.s.q_heads * LANE_ROWS
+        rows = self.s.q_heads * self.R
         for j, name in enumerate(("ctx_cos", "ctx_sin", "cosk", "sink")):
             ttnn.slice(self.PK["a"], (0, 0, j * n, 0), (1, 1, (j + 1) * n, hd), output_tensor=self.P[name])
         ttnn.slice(self.PK["q"], (0, 0, 0, 0), (B, 1, rows, hd), output_tensor=self.P["cosq"])
@@ -348,6 +348,7 @@ class DraftFused(DraftTT):
             self.pos_ctx if ctx else self.pos_blk,
             row_layout=1 if ctx else 0,
             cores=self.o.ring_cores,
+            lane_rows=self.R,
         ).write(k, v)
 
     def append(self, taps_cat, T: RoundTables | None, dev_tables=None):
@@ -399,6 +400,7 @@ class DraftFused(DraftTT):
             row_layout=row_layout,
             lane=lane,
             cores=self.o.ring_cores,
+            lane_rows=self.R,
         ).write(k, v5)
         for t in (ctxh, k5, v5, kn, k):
             ttnn.deallocate(t)
@@ -571,6 +573,7 @@ class DraftFused(DraftTT):
             self.pos_blk,
             row_layout=0,
             cores=self.o.ring_cores,
+            lane_rows=self.R,
         ).write(k, qv, 0, self.qd // 32)
         if self.o.attn_decode:
             o4 = self.sdpa_decode(q4, self.ringK[l], self.ringV[l], T["mask"])

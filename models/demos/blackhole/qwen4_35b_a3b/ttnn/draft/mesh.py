@@ -446,7 +446,20 @@ class MeshDrafter(LockstepDrafter):
         return words
 
 
-def build_mesh_drafter(mesh, raw, cfg, embed, head, *, tp: int = 4, B: int = 4, opts=None, spmd: bool = True, **kw):
+def build_mesh_drafter(
+    mesh,
+    raw,
+    cfg,
+    embed,
+    head,
+    *,
+    tp: int = 4,
+    B: int = 4,
+    opts=None,
+    spmd: bool = True,
+    lane_rows: int | None = None,
+    **kw,
+):
     """The mesh drafter of the real draft: ``raw`` = ``weights.load_raw`` output, ``embed`` = the target's [vocab, hidden] table (a torch tensor, or a ttnn tensor already on the device: the model's own
     ``parts.emb.table``), ``head`` = the target's [vocab, hidden] lm_head rows (vocab shard r of tp = rows r per .. (r + 1) per). ``spmd=True``: ONE rank object on ``mesh`` (a 1 x tp ``MeshDevice``); False: tp
     ``ViewRank`` ranks on the one device ``mesh`` (ttsim; the lockstep stand-in of the same code)."""
@@ -458,13 +471,41 @@ def build_mesh_drafter(mesh, raw, cfg, embed, head, *, tp: int = 4, B: int = 4, 
     stack = stack_ranks([shard_weights(raw, cfg, tp, r) for r in range(tp)])
     heads = PerRank([head[r * per : (r + 1) * per] for r in range(tp)])
     opts = opts or FusedOpts()
+    if lane_rows is None:  # D-759: B 4 = 8 block rows per lane (today); B 8 = 4 (K <= 3), B 16 = 2 (K = 1): B * R = 32
+        lane_rows = 8 if B <= 4 else 32 // B
+    if B * lane_rows > 32:
+        raise ValueError(f"B = {B} x {lane_rows} block rows do not fit the 32-row tile")
+    if lane_rows < 8:
+        kw.setdefault("ks", tuple(range(1, lane_rows)))  # the proposals per lane: K <= R - 1
     if spmd:
-        ranks = [DraftFused(mesh, stack, cfg, lanes=B, embed=embed, lm_head_shard=heads, opts=opts, place=Mesh(mesh))]
+        ranks = [
+            DraftFused(
+                mesh,
+                stack,
+                cfg,
+                lanes=B,
+                embed=embed,
+                lm_head_shard=heads,
+                opts=opts,
+                place=Mesh(mesh),
+                lane_rows=lane_rows,
+            )
+        ]
     else:
         if not isinstance(embed, ttnn.Tensor):  # the view ranks of one device share one table
             embed = ViewRank(mesh, 0).put(embed.to(torch.bfloat16).clone(), ttnn.bfloat16, RM)
         ranks = [
-            DraftFused(mesh, stack, cfg, lanes=B, embed=embed, lm_head_shard=heads, opts=opts, place=ViewRank(mesh, r))
+            DraftFused(
+                mesh,
+                stack,
+                cfg,
+                lanes=B,
+                embed=embed,
+                lm_head_shard=heads,
+                opts=opts,
+                place=ViewRank(mesh, r),
+                lane_rows=lane_rows,
+            )
             for r in range(tp)
         ]
     return MeshDrafter(ranks, tp=tp, **kw)

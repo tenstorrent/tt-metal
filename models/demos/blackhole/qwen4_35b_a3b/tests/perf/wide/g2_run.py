@@ -494,6 +494,7 @@ def build_mesh(model, mesh, a, K, say):
         warm=2,
         ks=(K,),
         merge=a.draft_merge,
+        lane_rows=K + 1 if a.users > 4 else None,
     )
     dr.profile = True
     say(f"mesh drafter up: 1 SPMD rank on {mesh}, opts {dr.ranks[0].o}, embed={a.drafter_embed}, trace={a.trace_draft}")
@@ -736,6 +737,10 @@ def run(a) -> int:
     if W is None:
         raise SystemExit("QWEN4_WIDE=<W> must be set (8: K = 7)")
     K, B = W - 1, a.users
+    if (
+        B > 4 and B * W != 32
+    ):  # D-759: B = 8 -> W = 4 (K <= 3), B = 16 -> W = 2 (K = 1): B * W fills the 32-row verify tile
+        raise SystemExit(f"--users {B} needs QWEN4_WIDE={32 // B} (B * W = 32), got W={W}")
     if B != 4:
         raise SystemExit("G2 v1: B = 4 (the drafter packs 8 B rows into the 32-row tile)")
     if os.environ.get("QWEN4_DFL_TAPS") != "1":

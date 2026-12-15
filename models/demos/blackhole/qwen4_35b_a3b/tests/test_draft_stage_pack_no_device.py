@@ -16,6 +16,7 @@ os.environ.setdefault(
 )
 
 import numpy as np
+import pytest
 import torch
 
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.draft import ring as R
@@ -102,3 +103,24 @@ def test_pack_layout_matches_stage_round():
         assert w[0].tolist() == p_ctx + [0] * (POS_WORDS - 4) and w[1].tolist() == p_blk + [0] * (POS_WORDS - 4)
         assert torch.equal(w[2:4].reshape(-1), ids.reshape(-1).to(torch.int32))
         assert not w[4:].any()
+
+
+@pytest.mark.parametrize("B,R_", [(8, 4), (16, 2)])
+def test_pack_layout_b8_b16(B, R_):
+    """D-759: B * R = 32 rows at B 8 (R 4) / B 16 (R 2): tables, q rows and the POS_WORDS ints keep the stage_round layout."""
+    qh, hd = 4, CFG.hd
+    n, rows = B * R_, qh * R_
+    assert n == 2 * POS_WORDS
+    p_ctx = [16 + 301 * i for i in range(B)]
+    p_blk = [p + 4 for p in p_ctx]
+    T = build_tables(CFG, B, p_ctx, p_blk, qh, lean=True, rows=R_)
+    ids = torch.randint(0, 248320, (B, R_))
+    a, q, ints = pack_round_host(T, ids.reshape(-1), B, qh, hd, 1.0, rows=R_)
+    assert a.shape == (4 * n, hd) and q.shape == (B, 1, 2 * rows, hd) and ints.shape == (1, 1, 8, POS_WORDS)
+    for j, name in enumerate(("ctx_cos", "ctx_sin", "blk_cos", "blk_sin")):
+        assert torch.equal(bits(a[j * n : (j + 1) * n]), bits(getattr(T, name))), name
+    w = ints.reshape(8, POS_WORDS)
+    assert w[0].tolist() == p_ctx + [0] * (POS_WORDS - B) and w[1].tolist() == p_blk + [0] * (POS_WORDS - B)
+    assert torch.equal(w[2:4].reshape(-1), ids.reshape(-1).to(torch.int32))
+    m = R.additive_mask(p_blk, R_, CFG.ring_slots, CFG.window, heads=qh, dtype=torch.bfloat16)
+    assert tuple(m.shape) == (B, qh * R_, CFG.ring_slots)
