@@ -15,7 +15,7 @@
 #include "mesh_command_queue_base.hpp"
 #include "mesh_workload_impl.hpp"
 #include "tt-metalium/workload/program.hpp"
-#include "dispatch/system_memory_manager.hpp"
+#include "dispatch/host_cq.hpp"
 #include <internal/service/service_core_manager.hpp>
 #include "impl/internal/service/service_core_manager_impl.hpp"
 #include "impl/context/metal_context.hpp"
@@ -136,6 +136,9 @@ void EnqueueMeshWorkload(MeshCommandQueue& mesh_cq, MeshWorkload& mesh_workload,
     mesh_workload.impl().check_circular_buffers_bound();
     if (env.get_rtoptions().get_fast_dispatch() && !emulated) {
         mesh_workload.impl().compile(mesh_cq.device());
+        // Refuse before writing binaries: written ones stay in flight until dispatch, so a workload refused after
+        // writing them could never be enqueued again.
+        mesh_workload.impl().check_single_sub_device(mesh_cq.device());
         mesh_workload.impl().load_binaries(mesh_cq);
         mesh_workload.impl().generate_dispatch_commands(mesh_cq);
     } else if (env.get_cluster().get_target_device_type() == tt::TargetDevice::Mock) {
@@ -169,8 +172,7 @@ void EventSynchronize(const MeshEvent& event) {
     TT_FATAL(mesh_cq != nullptr, "MeshCommandQueue is not a MeshCommandQueueBase");
     for (const auto& coord : event.impl().device_range()) {
         auto* physical_device = event.device()->impl().get_device(coord);
-        while (physical_device->sysmem_manager().get_last_completed_event(event.impl().mesh_cq_id()) <
-               event.impl().id()) {
+        while (host_cq(*physical_device, event.impl().mesh_cq_id()).last_completed_event() < event.impl().id()) {
             mesh_cq->throw_if_reader_failed();
         }
     }
@@ -189,7 +191,7 @@ bool EventQuery(const MeshEvent& event) {
     for (const auto& coord : event.impl().device_range()) {
         auto* physical_device = event.device()->impl().get_device(coord);
         event_completed &=
-            physical_device->sysmem_manager().get_last_completed_event(event.impl().mesh_cq_id()) >= event.impl().id();
+            host_cq(*physical_device, event.impl().mesh_cq_id()).last_completed_event() >= event.impl().id();
     }
     return event_completed;
 }
@@ -216,7 +218,7 @@ void Synchronize(MeshDevice* device, std::optional<uint8_t> cq_id, ttsl::Span<co
         return;
     }
     if (cq_id.has_value()) {
-        Synchronize(*device, device->mesh_command_queue(cq_id), sub_device_ids);
+        Synchronize(*device, device->mesh_command_queue(*cq_id), sub_device_ids);
     } else {
         Synchronize(*device, std::nullopt, sub_device_ids);
     }

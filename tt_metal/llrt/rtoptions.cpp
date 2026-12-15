@@ -10,6 +10,7 @@
 #include <bit>
 #include <cctype>
 #include <cerrno>
+#include <charconv>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -19,13 +20,16 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <system_error>
+#include <thread>
 #include <unordered_set>
 #include <utility>
+#include <sched.h>
 #include <enchantum/enchantum.hpp>
 #include <tt_stl/assert.hpp>
 #include <tt-logger/tt-logger.hpp>
 #include <tt-umd/types/core_coordinates.hpp>
-#include <experimental/fabric/control_plane.hpp>
+#include "tt_metal/fabric/control_plane.hpp"
 #include <tt-metalium/workload/legacy/kernel_types.hpp>
 #include <tt-metalium/discovery/system_mesh.hpp>
 
@@ -86,6 +90,7 @@ enum class EnvVarID {
     // HOST MEMORY
     // ========================================
     TT_METAL_PINNED_MEMORY_CACHE_LIMIT_BYTES,  // Maximum cached pinned host memory
+    TT_METAL_EXECUTOR_THREADS,                 // Host executor thread pool size
 
     // ========================================
     // DEBUG & TESTING
@@ -117,6 +122,7 @@ enum class EnvVarID {
     TT_METAL_ENABLE_FABRIC_MESH_PASS_THROUGH,           // Enable experimental VC1 inter-mesh pass-through
     TT_METAL_FABRIC_GRAPH_BUILDER,                      // Build fabric routers from the fabric graph
     TT_METAL_FABRIC_INTER_DOMAIN,                       // Inter-domain routers on unused links leaving the domain
+    TT_METAL_FABRIC_INTER_DOMAIN_DOWN_PLANES,           // Test: treat these perimeter planes' links as down
     TT_METAL_FORCE_REINIT,                              // Force context reinitialization
     TT_METAL_DISABLE_FABRIC_TWO_ERISC,                  // Disable fabric 2-ERISC mode
     TT_METAL_LOG_KERNELS_COMPILE_COMMANDS,              // Log kernel compilation commands
@@ -534,6 +540,31 @@ const RunTimeOptions::TraceAllocationOptions& RunTimeOptions::get_trace_allocati
     return options;
 }
 
+size_t RunTimeOptions::get_executor_threads() {
+    // Like the trace allocation options, read before a MetalContext exists (the executor also serves host-only tensor
+    // conversion), so parsed once into a process-wide snapshot. A rejected value throws out of the initializer, which
+    // leaves `threads` (and GetExecutor's `exec`, built from it) uninitialized, so the next call parses it again.
+    static const size_t threads = [] {
+        const char* value = std::getenv("TT_METAL_EXECUTOR_THREADS");
+        if (value == nullptr) {
+            cpu_set_t mask;
+            if (sched_getaffinity(0, sizeof(mask), &mask) == 0) {
+                return static_cast<size_t>(CPU_COUNT(&mask));
+            }
+            return std::max<size_t>(1, std::thread::hardware_concurrency());
+        }
+        size_t n = 0;
+        const char* end = value + std::strlen(value);
+        const auto [ptr, ec] = std::from_chars(value, end, n);
+        TT_FATAL(
+            ec == std::errc() && ptr == end && n > 0,
+            "TT_METAL_EXECUTOR_THREADS must be a positive integer, got \"{}\"",
+            value);
+        return n;
+    }();
+    return threads;
+}
+
 bool RunTimeOptions::get_trace_allocation_tracking_enabled() { return get_trace_allocation_options().tracking_enabled; }
 
 bool RunTimeOptions::get_trace_allocation_diagnostics_enabled() {
@@ -757,6 +788,14 @@ void RunTimeOptions::HandleEnvVar(EnvVarID id, const char* value) {
         // HOST MEMORY
         // ========================================
 
+        // TT_METAL_EXECUTOR_THREADS
+        // Size of one process's host executor thread pool, e.g. for several device processes on one host.
+        // Default: the CPUs in the affinity mask (hardware_concurrency() if sched_getaffinity fails)
+        // Usage: export TT_METAL_EXECUTOR_THREADS=8
+        // Parsed by get_executor_threads() at the executor's first use, a process-wide snapshot; a value that is not
+        // a whole positive integer raises there.
+        case EnvVarID::TT_METAL_EXECUTOR_THREADS: break;
+
         // TT_METAL_PINNED_MEMORY_CACHE_LIMIT_BYTES
         // Maximum host memory bytes held by the pinned memory cache.
         // Default: 4GB
@@ -961,6 +1000,9 @@ void RunTimeOptions::HandleEnvVar(EnvVarID id, const char* value) {
         // boundary. Selects IntermeshVCConfig::full_mesh_with_pass_through() when intermesh VC is active.
         // WARNING: This reuses VC1 for both in-mesh delivery and cross-mesh pass-through and is NOT
         // guaranteed deadlock-free; a fully deadlock-free implementation requires a dedicated VC.
+        // Inter-domain fabrics whose meshes are more than one hop apart select this mode without the
+        // env var. That traffic uses VC1 only on the way to a cable that sinks into the peer's VC2.
+        // Opposing VC1 flows can still cycle; the warning above still applies.
         // Default: false
         // Usage: export TT_METAL_ENABLE_FABRIC_MESH_PASS_THROUGH=1
         case EnvVarID::TT_METAL_ENABLE_FABRIC_MESH_PASS_THROUGH: this->enable_fabric_mesh_pass_through = true; break;
@@ -978,6 +1020,31 @@ void RunTimeOptions::HandleEnvVar(EnvVarID id, const char* value) {
         // Default: false
         // Usage: export TT_METAL_FABRIC_INTER_DOMAIN=1
         case EnvVarID::TT_METAL_FABRIC_INTER_DOMAIN: this->fabric_inter_domain = is_env_enabled(value); break;
+
+        // TT_METAL_FABRIC_INTER_DOMAIN_DOWN_PLANES
+        // TEST ONLY: treat the inter-domain links on these perimeter planes as down, whatever their training state.
+        // Both domains of a link must set the same planes.
+        // Default: none
+        // Usage: export TT_METAL_FABRIC_INTER_DOMAIN_DOWN_PLANES=1,3
+        case EnvVarID::TT_METAL_FABRIC_INTER_DOMAIN_DOWN_PLANES: {
+            this->fabric_inter_domain_down_planes.clear();
+            std::stringstream planes{std::string(value)};
+            for (std::string plane; std::getline(planes, plane, ',');) {
+                if (plane.empty()) {
+                    continue;
+                }
+                // the whole token, as a plane index: a typo must not take down another plane
+                uint32_t index = 0;
+                const auto [end, error] = std::from_chars(plane.data(), plane.data() + plane.size(), index);
+                TT_FATAL(
+                    error == std::errc{} && end == plane.data() + plane.size(),
+                    "TT_METAL_FABRIC_INTER_DOMAIN_DOWN_PLANES: '{}' is not a plane index (in '{}')",
+                    plane,
+                    value);
+                this->fabric_inter_domain_down_planes.insert(index);
+            }
+            break;
+        }
 
         // RELIABILITY_MODE
         // Sets the fabric reliability mode (STRICT, RELAXED, or DYNAMIC).
@@ -3057,5 +3124,9 @@ void RunTimeOptions::resolve_mesh_coords_to_chip_ids(const tt::tt_metal::distrib
 }
 
 }  // namespace tt::llrt
+
+namespace tt::tt_metal::detail {
+size_t executor_threads() { return llrt::RunTimeOptions::get_executor_threads(); }
+}  // namespace tt::tt_metal::detail
 
 // NOLINTEND(bugprone-branch-clone)

@@ -519,10 +519,10 @@ void RunReceiverThenSenderForTest(const NeighbourPairForTest& pair, MeshWorkload
         receiver_chip->worker_core_from_logical_core(kCore),
         std::vector<uint32_t>{kReportNotWritten, kReportNotWritten},
         ReceiverReportAddressForTest(*pair.dst_device));
-    tt::tt_metal::distributed::EnqueueMeshWorkload(pair.dst_device->mesh_command_queue(), receiver, false);
-    tt::tt_metal::distributed::EnqueueMeshWorkload(pair.src_device->mesh_command_queue(), sender, false);
-    tt::tt_metal::distributed::Finish(pair.src_device->mesh_command_queue());
-    tt::tt_metal::distributed::Finish(pair.dst_device->mesh_command_queue());
+    tt::tt_metal::distributed::EnqueueMeshWorkload(pair.dst_device->mesh_command_queue(0), receiver, false);
+    tt::tt_metal::distributed::EnqueueMeshWorkload(pair.src_device->mesh_command_queue(0), sender, false);
+    tt::tt_metal::distributed::Finish(pair.src_device->mesh_command_queue(0));
+    tt::tt_metal::distributed::Finish(pair.dst_device->mesh_command_queue(0));
 }
 
 // Not a public API: the receiver's report: {increments it took, semaphore value left after it took them}.
@@ -544,8 +544,8 @@ void ClearSenderReportThenRunSenderForTest(MeshDevice& device, MeshWorkload& sen
         chip->worker_core_from_logical_core(kCore),
         std::vector<uint32_t>{kReportNotWritten, kReportNotWritten},
         SenderReportAddressForTest(device));
-    tt::tt_metal::distributed::EnqueueMeshWorkload(device.mesh_command_queue(), sender, false);
-    tt::tt_metal::distributed::Finish(device.mesh_command_queue());
+    tt::tt_metal::distributed::EnqueueMeshWorkload(device.mesh_command_queue(0), sender, false);
+    tt::tt_metal::distributed::Finish(device.mesh_command_queue(0));
 }
 
 // Not a public API: the two words that the sender writes to its report on `device`.
@@ -940,8 +940,8 @@ TEST_F(Metal2Fabric1DMeshFixture, Metal2ProgramPerDeviceRangeConnectsEachDeviceT
         program.set_program_run_args(MakeExchangeRunArgsForTest(fixture_mesh_device(), sem));
     }
     ClearExchangeReportsForTest(fixture_mesh_device());
-    tt::tt_metal::distributed::EnqueueMeshWorkload(fixture_mesh_device().mesh_command_queue(), exchange, false);
-    tt::tt_metal::distributed::Finish(fixture_mesh_device().mesh_command_queue());
+    tt::tt_metal::distributed::EnqueueMeshWorkload(fixture_mesh_device().mesh_command_queue(0), exchange, false);
+    tt::tt_metal::distributed::Finish(fixture_mesh_device().mesh_command_queue(0));
     EXPECT_EQ(ReadExchangeReportsForTest(fixture_mesh_device()), ExpectedExchangeReportsForTest(fixture_mesh_device()));
 }
 

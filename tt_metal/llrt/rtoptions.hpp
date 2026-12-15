@@ -423,6 +423,7 @@ class RunTimeOptions {
     bool fabric_graph_builder = false;
 
     bool fabric_inter_domain = false;
+    std::set<uint32_t> fabric_inter_domain_down_planes;
 
     // Enable fabric telemetry
     bool enable_fabric_telemetry = false;
@@ -614,6 +615,8 @@ public:
 
     bool get_socket_coowners_mirror() const { return socket_coowners_mirror; }
 
+    // TT_METAL_EXECUTOR_THREADS: the host executor pool size (unset: the CPUs in the affinity mask), process-wide.
+    static size_t get_executor_threads();
     static bool get_trace_allocation_tracking_enabled();
     static bool get_trace_allocation_diagnostics_enabled();
     static bool get_trace_allocation_skip_program_cache_enabled();
@@ -1087,6 +1090,10 @@ public:
 
     bool get_fabric_inter_domain() const { return fabric_inter_domain; }
     void set_fabric_inter_domain(bool enable) { fabric_inter_domain = enable; }
+    const std::set<uint32_t>& get_fabric_inter_domain_down_planes() const { return fabric_inter_domain_down_planes; }
+    void set_fabric_inter_domain_down_planes(std::set<uint32_t> planes) {
+        fabric_inter_domain_down_planes = std::move(planes);
+    }
 
     // Reliability mode override accessor
     std::optional<tt::tt_fabric::FabricReliabilityMode> get_reliability_mode() const { return reliability_mode; }
