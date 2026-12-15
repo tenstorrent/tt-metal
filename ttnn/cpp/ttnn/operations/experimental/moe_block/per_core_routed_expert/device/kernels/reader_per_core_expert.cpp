@@ -73,6 +73,10 @@ void kernel_main() {
     constexpr uint32_t SIGNAL_SEM = get_named_compile_time_arg_val("signal_semaphore");
     constexpr uint32_t X_RM_BYTES = get_named_compile_time_arg_val("x_rm_bytes");
     constexpr bool GROUPED = GROUP_RING > 0;
+    // tail gate (x_tail gathered in the same program): rows of x_tail are read only once program semaphore
+    // TAIL_GATE_SEM has reached TAIL_GATE_COUNT (the gathering's workers signal when done); 0: x_tail is complete
+    constexpr uint32_t TAIL_GATE_COUNT = get_named_compile_time_arg_val("tail_gate_count");
+    constexpr uint32_t TAIL_GATE_SEM = get_named_compile_time_arg_val("tail_gate_sem");
     // slots: 2 waits for a gate / up block's room, 3 queue takes, 4 weight reads, 5 row id reads, 6 waits for x room,
     // 7 x gathers, 8 units, 9 row tiles, 10 unit_tiles
     expert_prof::Counters<PROF> pc;
@@ -352,6 +356,34 @@ void kernel_main() {
         }
         pc.add(5);
     };
+    // the tail gate: open once the gathering's workers have all signalled (non-blocking check / blocking wait)
+    bool tail_open = TAIL_GATE_COUNT == 0;
+    const auto tail_ready = [&]() -> bool {
+        if constexpr (TAIL_GATE_COUNT > 0) {
+            if (!tail_open) {
+                invalidate_l1_cache();
+                tail_open = *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(TAIL_GATE_SEM)) >=
+                            TAIL_GATE_COUNT;
+            }
+        }
+        return tail_open;
+    };
+    const auto wait_tail = [&]() {
+        if constexpr (TAIL_GATE_COUNT > 0) {
+            if (!tail_open) {
+                noc_semaphore_wait_min(
+                    reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(TAIL_GATE_SEM)), TAIL_GATE_COUNT);
+                tail_open = true;
+            }
+        }
+    };
+    // whether a unit (its ids read) starts in x_tail (an expert's rows are of one head: all in x or all in x_tail)
+    [[maybe_unused]] const auto needs_tail = [&](const Unit& u) -> bool {
+        if constexpr (TAIL_GATE_COUNT > 0 && x_indexed) {
+            return u.rows > 0 && u.ids[0] >= x_head_rows && u.ids[0] < x_rows;
+        }
+        return false;
+    };
     // Row tile m of the unit's x rows, gathered into cb_x_rm.
     const auto gather_x = [&](const Unit& u, uint32_t m) {
         pc.mark();
@@ -364,6 +396,9 @@ void kernel_main() {
             const uint32_t id = x_indexed ? u.ids[m * 32 + r] : u.first + m * 32 + r;
             if (id >= x_rows) {  // out-of-range row id: not read (its output row is garbage)
                 continue;
+            }
+            if (TAIL_GATE_COUNT > 0 && x_head_rows < x_rows && id >= x_head_rows) {
+                wait_tail();
             }
             if (x_head_rows >= x_rows || id < x_head_rows) {
                 noc.async_read(
@@ -433,7 +468,8 @@ void kernel_main() {
                         read_ids(nx);
                     }
                 }
-                if (next) {
+                // (a unit in x_tail before the tail gate opens: gathered after this unit's blocks, not between them)
+                if (next && (!needs_tail(nx) || tail_ready())) {
                     for (uint32_t i = 0; i < per_block && gathered < nx.mt; ++i) {
                         gather_x(nx, gathered++);
                     }

@@ -564,4 +564,15 @@ void kernel_main() {
     }
 #endif
     noc_obj.async_write_barrier();
+    // done targets (moe_ag_phased_reader.cpp): this worker's local slice is in the gathered tensor
+    const uint32_t done_at = P1 + 1 + phases * PHASE_ARGS;
+    const uint32_t done_targets = get_common_arg_val<uint32_t>(done_at);
+    if (done_targets > 0) {
+        const uint32_t sem = get_semaphore(get_common_arg_val<uint32_t>(done_at + 1));
+        for (uint32_t c = 0; c < done_targets; ++c) {
+            const uint32_t xy = get_common_arg_val<uint32_t>(done_at + 2 + c);
+            noc_semaphore_inc(get_noc_addr(xy & 0xFFFF, xy >> 16, sem), 1);
+        }
+        noc_obj.async_atomic_barrier();
+    }
 }

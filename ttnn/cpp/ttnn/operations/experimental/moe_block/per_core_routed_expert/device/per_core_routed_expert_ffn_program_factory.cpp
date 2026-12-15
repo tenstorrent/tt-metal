@@ -101,7 +101,8 @@ tt::tt_metal::ProgramDescriptor PerCoreRoutedExpertFfnProgramFactory::create_des
     const PerCoreRoutedExpertFfnInputs& t,
     ttnn::Tensor& output,
     const std::optional<PerCoreRoutedExpertFfnGroupSignal>& group_signal,
-    const std::optional<ExpertConsumerSignal>& consumer) {
+    const std::optional<ExpertConsumerSignal>& consumer,
+    const std::optional<ExpertTailGate>& tail_gate) {
     TT_FATAL(
         !(group_signal.has_value() && consumer.has_value()),
         "per_core_routed_expert_moe: a group signal or an all-done consumer signal, not both");
@@ -141,7 +142,9 @@ tt::tt_metal::ProgramDescriptor PerCoreRoutedExpertFfnProgramFactory::create_des
     const uint32_t routing_bytes = 7 * routing_stride + 64;
 
     // batches / group order: from group_signal, else (study) from MOE_EXPERT_OPTS without consumers, ring position 0
-    const uint32_t batches = group_signal ? group_signal->batches : (options >> OPT_BATCHES_SHIFT) & 0xF;
+    const uint32_t batches = group_signal ? group_signal->batches
+                             : tail_gate  ? tail_gate->batches
+                                          : (options >> OPT_BATCHES_SHIFT) & 0xF;
     const uint32_t group_ring = group_signal ? group_signal->ring_size : (options >> OPT_GROUP_RING_SHIFT) & 0xF;
     const uint32_t ring_index = group_signal ? group_signal->ring_index : 0;
     TT_FATAL(
@@ -154,6 +157,7 @@ tt::tt_metal::ProgramDescriptor PerCoreRoutedExpertFfnProgramFactory::create_des
     TT_FATAL(reserve_rows < full_grid.y, "MOE_EXPERT_OPTS leaves out {} of {} grid rows", reserve_rows, full_grid.y);
     const CoreCoord grid = group_signal ? group_signal->grid
                            : consumer   ? consumer->grid
+                           : tail_gate  ? tail_gate->grid
                                         : CoreCoord(full_grid.x, full_grid.y - reserve_rows);
     TT_FATAL(
         grid.x >= 1 && grid.y >= 1 && grid.x <= full_grid.x && grid.y <= full_grid.y,
@@ -287,6 +291,8 @@ tt::tt_metal::ProgramDescriptor PerCoreRoutedExpertFfnProgramFactory::create_des
          group_signal ? static_cast<uint32_t>(group_signal->consumer_cores.size()) : 0u},
         {"signal_semaphore", group_signal ? group_signal->semaphore_id : 0u},
         {"x_rm_bytes", x_rm_bytes},
+        {"tail_gate_count", tail_gate ? tail_gate->count : 0u},
+        {"tail_gate_sem", tail_gate ? tail_gate->semaphore_id : 0u},
     };
 
     // Without x_row_index its accessor slot holds x's args and its address 0 (never read).

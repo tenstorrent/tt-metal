@@ -305,6 +305,92 @@ class Layer:
             index = [*index, pairs]
         return index, x_all
 
+    def experts_gather_rest(self, x_rows, index, x_rest, num_workers_per_link=2):
+        """The experts with x's rest all-gathered in their program (moe_experts_all_gather): units head by head,
+        head 0's (x_rows) while the rest travels. Returns (y, the gathered rest)."""
+        counts, offsets, x_row_index, _ = index[:4]
+        hyper = self.ccl.get_ag_hyperparams(x_rest.shape)
+        if num_workers_per_link is not None:
+            hyper["num_workers_per_link"] = num_workers_per_link
+        return ops.moe_experts_all_gather(
+            x_rows,
+            offsets,
+            counts,
+            self.table,
+            self.w_gate,
+            self.w_up,
+            self.w_down,
+            self.n,
+            x_row_index,
+            x_rest,
+            2,
+            RING_AXIS,
+            self.ccl.get_ag_ping_pong_semaphore(RING_AXIS),
+            HEADS_PER_DEVICE,
+            barrier_semaphore=self.ccl.get_barrier_semaphore(RING_AXIS),
+            num_links=self.ccl.num_links,
+            topology=self.ccl.topology,
+            compute_kernel_config=self.compute,
+            activation=ttnn.RoutedExpertActivation.SwiGluOai,
+            **hyper,
+        )
+
+    def layer_experts_gather(self, x, num_workers_per_link=2, ag_workers=2):
+        """split_fuse with x[1:]'s all-gather moved from the index's program to the experts' (heads 1-2 hidden under
+        head 0's experts); the index runs alone."""
+        x_first, x_rest = ops.moe_pack_rows_split(x, 1)
+        routing, x_first_all = self.router_gather_rows(x, x_first, num_workers_per_link)
+        routing_all = self.gather_rows(ttnn.reshape(routing, [1, HEADS_PER_DEVICE, self.rows, 3 * TOP_K]))
+        index = self.index(routing_all)
+        y, _ = self.experts_gather_rest(x_first_all, index, x_rest, ag_workers)
+        return self.combine_reduce_scatter(y, index, routing_all)
+
+    def experts_gather_stage_times(self, rounds=2):
+        """Same job: the experts alone (whole grid; and head batches, one row left out, as in the fused program), the
+        experts with x[1:]'s all-gather in their program, the index alone and with x[1:]'s all-gather."""
+        x = self.x
+        x_first, x_rest = ops.moe_pack_rows_split(x, 1)
+        routing, x_first_all = self.router_gather_rows(x, x_first, 2)
+        routing_all = self.gather_rows(ttnn.reshape(routing, [1, HEADS_PER_DEVICE, self.rows, 3 * TOP_K]))
+        index, x_rest_all = self.index_gather_rows(routing_all, x_rest)
+        t = lambda fn: traced_ms(self.mesh, fn)  # noqa: E731
+        y_ref = ttnn.to_torch(self.experts(x_first_all, index, x_tail=x_rest_all), mesh_composer=ttnn.ConcatMeshToTensor(self.mesh, dim=0))
+        y_ag, rest_ag = self.experts_gather_rest(x_first_all, index, x_rest)
+        y_ag = ttnn.to_torch(y_ag, mesh_composer=ttnn.ConcatMeshToTensor(self.mesh, dim=0))
+        # only the routed rows are written: compare those (the regions of the experts computed here)
+        counts = ttnn.to_torch(index[0], mesh_composer=ttnn.ConcatMeshToTensor(self.mesh, dim=0)).to(torch.int64)
+        offsets = ttnn.to_torch(index[1], mesh_composer=ttnn.ConcatMeshToTensor(self.mesh, dim=0)).to(torch.int64)
+        rows_per_dev = y_ref.shape[0] // counts.shape[0]
+        same = True
+        for dv in range(counts.shape[0]):
+            for c, o in zip(counts[dv].flatten().tolist(), offsets[dv].flatten().tolist()):
+                if c:
+                    a = y_ref[dv * rows_per_dev + o : dv * rows_per_dev + o + c]
+                    b = y_ag[dv * rows_per_dev + o : dv * rows_per_dev + o + c]
+                    same = same and torch.equal(a, b)
+        times = {"experts + x[1:] all-gather: routed rows bit-identical to the experts alone": str(same)}
+        heads_env = {"MOE_EXPERT_OPTS": str(HEADS_PER_DEVICE << 24)}
+        row_env = {"MOE_EXPERT_OPTS": str((HEADS_PER_DEVICE << 24) | (1 << 16))}
+        for r in range(rounds):
+            times[f"experts alone (round {r})"] = t(lambda: self.experts(x_first_all, index, x_tail=x_rest_all))
+            times[f"experts alone, head batches (round {r})"] = t(
+                with_env(heads_env, lambda: self.experts(x_first_all, index, x_tail=x_rest_all))
+            )
+            times[f"experts alone, head batches, one row left out (round {r})"] = t(
+                with_env(row_env, lambda: self.experts(x_first_all, index, x_tail=x_rest_all))
+            )
+            for w in (1, 2):
+                times[f"experts + x[1:] all-gather, {w} workers a link (round {r})"] = t(
+                    lambda: self.experts_gather_rest(x_first_all, index, x_rest, w)
+                )
+            times[f"index + x[1:] all-gather (round {r})"] = t(lambda: self.index_gather_rows(routing_all, x_rest))
+            for opts in ("0", "1"):
+                times[f"index alone, index opts {opts} (round {r})"] = t(
+                    with_env({"MOE_INDEX_OPTS": opts}, lambda: self.index(routing_all))
+                )
+        times["x[1:] all-gather alone"] = t(lambda: self.gather_rows(x_rest))
+        return times
+
     def layer(self, x, pack_x=False, pack_routing=False, overlap=False, fuse_back=False):
         """pack_x: x's rows packed into tile pages before the all-gather (the experts read them, no untilize);
         pack_routing: the routing as one tile tensor (tile all-gather); overlap: the routing index while x travels;
@@ -666,6 +752,13 @@ VARIANTS["split_fuse_ix1"] = with_env(
     {"MOE_INDEX_OPTS": "1"},
     lambda layer, x: layer.layer_split_front(x, split=1, num_workers_per_link=2, fuse_back=True),
 )
+# x[1:]'s all-gather in the experts' program (moe_experts_all_gather), the index alone (plain / MOE_INDEX_OPTS=1 /
+# with the router's group maxima + cache too)
+VARIANTS["split_fuse_eag"] = lambda layer, x: layer.layer_experts_gather(x)
+VARIANTS["split_fuse_eagix"] = with_env({"MOE_INDEX_OPTS": "1"}, lambda layer, x: layer.layer_experts_gather(x))
+VARIANTS["split_fuse_eagall"] = with_env(
+    {"MOE_INDEX_OPTS": "1", "MOE_ROUTER_SELECT_OPTS": "3"}, lambda layer, x: layer.layer_experts_gather(x)
+)
 VARIANTS["split_fuse_gcix"] = with_env(
     {"MOE_ROUTER_SELECT_OPTS": "3", "MOE_INDEX_OPTS": "1"},
     lambda layer, x: layer.layer_split_front(x, split=1, num_workers_per_link=2, fuse_back=True),
@@ -706,6 +799,8 @@ def pcc_rmse(got, want):
         "split_fuse,split_fuse_sc,split_fuse_gm,split_fuse_gc,stages",
         "split_fuse,split_fuse_sc,split_fuse_gm,split_fuse_gc,split_fuse_ix1,split_fuse_gcix",
         "split_fuse,split_fuse_gc,split_fuse_ix1,split_fuse_gcix,stages",
+        "split_fuse,split_fuse_gcix,split_fuse_eag,split_fuse_eagix,split_fuse_eagall",
+        "split_fuse,split_fuse_eag,eagstages",
         "base,all,split_front,fuse_back,split_fuse,split_experts_back",
         "split_fuse,split_fuse_cp,split_fuse_cpw",
     ],
@@ -724,6 +819,8 @@ def pcc_rmse(got, want):
         "selstages",
         "ixab",
         "ixstages",
+        "eagab",
+        "eagst",
         "back_opt",
         "backpairs",
     ],
@@ -740,7 +837,8 @@ def test_moe_layer_perf(mesh_device, device_params, rows, variants):
     layer = Layer(mesh_device, rows)
     names = variants.split(",")
     want_select_stages = "stages" in names
-    names = [n for n in names if n != "stages"]
+    want_eag_stages = "eagstages" in names
+    names = [n for n in names if n not in ("stages", "eagstages")]
     ref = None
     outs = {}
     for name in names:
@@ -764,13 +862,16 @@ def test_moe_layer_perf(mesh_device, device_params, rows, variants):
         outs[name] = out
         ms = traced_ms(mesh_device, lambda: fn(layer, layer.x))
         logger.info(f"MOE LAYER {name}: {ms:.3f} ms per layer ({msg})")
-    if want_select_stages:
+    if want_eag_stages:
+        stages = layer.experts_gather_stage_times()
+    elif want_select_stages:
         stages = layer.select_stage_times()
     elif variants == "base":
         stages = layer.stage_times()
     elif "split_fuse_cp" in names:
         stages = layer.back_stage_times()
-    elif "split_fuse_best" in names or "split_fuse_sspn" in names or "split_fuse_gc" in names:  # layer times only
+    elif any(n in names for n in ("split_fuse_best", "split_fuse_sspn", "split_fuse_gc", "split_fuse_eag")):
+        # layer times only
         stages = {}
     elif "split_fuse_ft" in names:
         stages = layer.front_stage_times("split_fuse_rg" in names or "split_fuse_pr" in names)

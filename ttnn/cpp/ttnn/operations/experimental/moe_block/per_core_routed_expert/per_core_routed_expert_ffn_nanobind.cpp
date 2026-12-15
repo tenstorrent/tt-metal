@@ -88,6 +88,56 @@ void bind_ops(::nanobind::module_& mod) {
         nb::arg("hidden_size") = 0,
         nb::arg("dispatched_buffer_tail") = nb::none());
 
+    ttnn::bind_function<"moe_experts_all_gather", NS>(
+        mod,
+        R"doc(
+        per_core_routed_expert_moe with its dispatched_buffer_tail all-gathered in the same program (Blackhole):
+        all_gather_async's minimal default (plain ring) on the last grid row(s), the experts on the rows above. The
+        units are dealt in batches (the global experts in equal ranges, e.g. heads, the batch whose rows are in
+        dispatched_buffer first), and a core reads gathered rows only once every all-gather worker has signalled, so
+        the first batch's experts run while the rest of x travels.
+
+        Args:
+            dispatched_buffer, expert_region_offsets, expert_token_counts, global_expert_idx_table, gate_proj, up_proj,
+                down_proj, max_dispatched_tokens_per_expert: as per_core_routed_expert_moe.
+            x_row_index (ttnn.Tensor): as per_core_routed_expert_moe (required).
+            dispatched_buffer_rest (ttnn.Tensor): this device's part of the rows past dispatched_buffer's.
+            dim, cluster_axis, multi_device_global_semaphore: as all_gather_async.
+            batches (int): the batches the units are dealt in.
+
+        Keyword Args:
+            barrier_semaphore, num_links, topology, chunks_per_sync, num_workers_per_link, num_buffers_per_channel:
+                as all_gather_async.
+            compute_kernel_config, activation: as per_core_routed_expert_moe.
+
+        Returns:
+            Tuple: the experts' output, the gathered rest (per_core_routed_expert_moe's dispatched_buffer_tail).
+        )doc",
+        &moe_experts_all_gather,
+        nb::arg("dispatched_buffer").noconvert(),
+        nb::arg("expert_region_offsets").noconvert(),
+        nb::arg("expert_token_counts").noconvert(),
+        nb::arg("global_expert_idx_table").noconvert(),
+        nb::arg("gate_proj").noconvert(),
+        nb::arg("up_proj").noconvert(),
+        nb::arg("down_proj").noconvert(),
+        nb::arg("max_dispatched_tokens_per_expert"),
+        nb::arg("x_row_index").noconvert(),
+        nb::arg("dispatched_buffer_rest").noconvert(),
+        nb::arg("dim"),
+        nb::arg("cluster_axis"),
+        nb::arg("multi_device_global_semaphore"),
+        nb::arg("batches"),
+        nb::kw_only(),
+        nb::arg("barrier_semaphore") = nb::none(),
+        nb::arg("num_links") = 1,
+        nb::arg("topology") = nb::cast(ttnn::ccl::Topology::Ring),
+        nb::arg("chunks_per_sync") = nb::none(),
+        nb::arg("num_workers_per_link") = nb::none(),
+        nb::arg("num_buffers_per_channel") = nb::none(),
+        nb::arg("compute_kernel_config") = nb::none(),
+        nb::arg("activation") = RoutedExpertActivation::Silu);
+
     ttnn::bind_function<"moe_pack_rows", NS>(
         mod,
         R"doc(

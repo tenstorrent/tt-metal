@@ -37,6 +37,17 @@ struct PerCoreRoutedExpertFfnGroupSignal {
     uint32_t batches = 0;  // e.g. heads: the global experts split into equal ranges
 };
 
+// x_tail gathered in the same program while the experts run (moe_experts_all_gather): the units are dealt in `batches`
+// (e.g. heads, x's own rows first), and a core reads x_tail rows only once program semaphore `semaphore_id` has
+// reached `count` (the gathering's workers each add 1 when done). grid: the expert grid when no group / consumer
+// signal sets it.
+struct ExpertTailGate {
+    tt::tt_metal::CoreCoord grid;
+    uint32_t semaphore_id = 0;
+    uint32_t count = 0;
+    uint32_t batches = 0;
+};
+
 struct PerCoreRoutedExpertFfnProgramFactory {
     // One program on the whole compute grid (or group_signal's grid); every buffer address is a common runtime arg
     // bound to its buffer, so a cache hit only patches addresses.
@@ -45,7 +56,8 @@ struct PerCoreRoutedExpertFfnProgramFactory {
         const PerCoreRoutedExpertFfnInputs& tensor_args,
         ttnn::Tensor& tensor_return_value,
         const std::optional<PerCoreRoutedExpertFfnGroupSignal>& group_signal = std::nullopt,
-        const std::optional<ExpertConsumerSignal>& consumer = std::nullopt);
+        const std::optional<ExpertConsumerSignal>& consumer = std::nullopt,
+        const std::optional<ExpertTailGate>& tail_gate = std::nullopt);
 
     // The same on part of the grid, signalling a consumer once all rows have landed (see ExpertConsumerSignal).
     static tt::tt_metal::ProgramDescriptor create_descriptor_beside(

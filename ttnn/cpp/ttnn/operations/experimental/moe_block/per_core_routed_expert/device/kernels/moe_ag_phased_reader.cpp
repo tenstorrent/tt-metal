@@ -350,4 +350,16 @@ void kernel_main() {
     noc_semaphore_inc(get_noc_addr(out_ready_sem), uint32_t{0} - sem_target);
     noc_obj.async_write_barrier();
     noc_obj.async_atomic_barrier();
+    // done targets (common args after the phases: count, semaphore id, then NoC x | y << 16 each): every slice this
+    // worker waits for has landed; one increment on each target (e.g. the cores that read the gathered tensor)
+    const uint32_t done_at = P1 + 1 + phases * PHASE_ARGS;
+    const uint32_t done_targets = get_common_arg_val<uint32_t>(done_at);
+    if (done_targets > 0) {
+        const uint32_t sem = get_semaphore(get_common_arg_val<uint32_t>(done_at + 1));
+        for (uint32_t c = 0; c < done_targets; ++c) {
+            const uint32_t xy = get_common_arg_val<uint32_t>(done_at + 2 + c);
+            noc_semaphore_inc(get_noc_addr(xy & 0xFFFF, xy >> 16, sem), 1);
+        }
+        noc_obj.async_atomic_barrier();
+    }
 }

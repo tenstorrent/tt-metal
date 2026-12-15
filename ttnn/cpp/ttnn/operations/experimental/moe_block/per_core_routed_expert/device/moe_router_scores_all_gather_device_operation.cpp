@@ -68,6 +68,7 @@ void add_routing_phase(
             args.push_back(0u);
             args.push_back(0u);
         }
+        args.push_back(0u);  // no done targets
         k->emplace_common_runtime_args(args);
     }
     // the router's writer: after its last routing tile, one increment on every all-gather reader's semaphore
