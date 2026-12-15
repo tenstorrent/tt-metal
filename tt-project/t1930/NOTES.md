@@ -134,3 +134,22 @@ on the box /dev/shm/.t1930-l and $T/tmp/job/.t1930-h were written and removed in
 - Next: read `$T/t1930/out/kroot-a29/job.log` (`=== arm`, `JIT cache stats`, `ends after`), count `compiled ` in
   `run-first-*.log`, check the box-hours row, send the two `ROWS capture-first kernels` notes, write result.json.
 - Wake check if the sender is not done: `tt-project/harness/bin/ttp detach --check tt-project/state/runs/7599/t1930-kroot.rc`.
+
+## Job 477, the result (22:02 PST 12-14): the prediction held
+
+- Broker job 477 on yyz2-d30u08: task 1926's tree c17e9ede81bb, arm `first`, split off, host libraries
+  build-91b739f8f40b, kernel root build-a29b7b89691c. rc 0, 267 s (box-hours row booked by send.sh).
+- 0 `compiled ` lines, `JIT cache stats first: 4976/4976 hits`. Arm 266 s. Picture sha cb3e5994dbb07653 and sound sha
+  6de36759eb4e705f: the same as job 450 (the same clip).
+- Side by side (seconds):
+  | job | kernel root | compiled | arm | load | warm-up (load end to traces) | clip | rest | host load start/end |
+  | 450 (task 1926 warm-p4) | 91b | 442 | 390 | 24.2 | 293.6 | 41.0 | 31.2 | 32.0 / 29.2 |
+  | 477 (this task) | a29 | 0 | 266 | 23.9 | 154.9 | 53.6 | 33.6 | 29.8 / 31.4 |
+- The recompile costs 139 s of warm-up (compile ms summed 344 s over parallel compilers). Residue: the clip part is
+  12.6 s longer in job 477; over the voice capture-first arms on record it moves between 41 and 55 s with and without
+  compiles (task 1926 warm-p5 55.1 with 442 compiled; task 1925's 0-compiled arms 49.2, 53.1, 55.2). Not explained here.
+- Task 1925 paid the same from the other side: its mem15 passes p3 to p6 each compiled 442, warm-up end at 310-317 s;
+  its 0-compiled voice arms end the warm-up at 148-187 s.
+- After job 477 the folders hold the a29 state again (ncrisc 15528304103617559540): the next job with root 91b on this
+  cache will compile the 442 again.
+- Sent: the notes `ROWS capture-first kernels:` and `ROWS capture-first kernels, times:`. Left: result.json.
