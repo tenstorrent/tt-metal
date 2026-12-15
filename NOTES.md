@@ -1134,4 +1134,10 @@ the Flash packet and the second commit (`tmp/land2`, 7a44eab446a7; its own tell-
   (`--reply e507442db34a726d`) and the commit to the serving project, or a `continue:` follow-up.
 - 16:20 PST: the Flash packet went to ltx-rt-mac as note 1aaaea91f48ac6d4 (reply aeee52ee9f426306, 2049 characters; text in tmp/flashpacket/note.txt). post1891.sh's two notes now say the Flash row is read.
 - 16:22 PST: corrected landing time sent to the serving project as note 02dc4d687890a171 (reply 7879e336769ab439): job 377 cut at 15 of 18 (no hang), job 382 runs it again, on ltx-rt about 17:15 PST, latest 18:00 PST.
-- Hand-off of run 7542: `waiting`, retry_when `ttp detach --check .../runs/7542/t1891-land3.rc`, on_pass_cmd post1891.sh, wake_tier standard.
+- Hand-off of run 7542 (`waiting`, on_pass_cmd post1891.sh) was REFUSED: an on_pass_cmd must itself write a done hand-off to $TTP_RESULT, and post1891.sh writes none (the wake needs a model run).
+
+## Run 7552 (16:26 PST): the wait without on_pass_cmd — READ WITH the 16:20 PST section above
+- New driver `tt-project/t1891/postwait.sh` (commit 74908967a9fc): waits for `runs/7542/t1891-land3.rc`, then runs `post1891.sh` (the two after-landing notes, p1r2's box hours). Started ONCE detached as `t1891-postwait` (pid 3510912; log and rc in `tt-project/state/runs/7552/`). Do not start it, the chain `t1891-p1r2b` or the land driver `t1891-land3` again.
+- Hand-off of run 7552: `waiting`, NO on_pass_cmd, wake_tier standard, retry_when = probe in `tmp/probe2.txt` (exit 0 once `runs/7552/t1891-postwait.rc` exists or epoch 1797300600 = 18:10 PST passed).
+- 16:26 PST: job 382 (p1r2) runs on yyz2-d30u08 since 16:23 PST (3m20s of at most 10 min); the land driver log is still empty.
+- The wake reads: `runs/7542/t1891-land3.{log,rc}` (0 landed, 3 a gate failed, 5 push, 6 a wait ran out), `runs/7552/t1891-postwait.{log,rc}` (0 told, 3 not landed, 5 a note not sent, 6 no end), `tmp/land1891/` (landed marker, sent.* markers). Then: serve file line 1 by rename, `ttp obligation receipt o932`, the second commit `tmp/land2` (7a44eab446a7) with its tell-first note, as listed above. If p1r2 hung: stop, send nothing, write what the broker shows, never reset the box.
