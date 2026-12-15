@@ -97,8 +97,8 @@ def test_to_out_fused_addcmul_skips_the_matmul_rows(monkeypatch, exact_rows, cls
     assert _blocks(calls[1]["config"]) == _blocks(calls[0]["config"])
 
 
-def _linear_site():
-    """A ColParallelLinear with the attributes its forward reads, and a call into it."""
+def _col_parallel_linear():
+    """A ColParallelLinear with the attributes its forward reads."""
     linear = ColParallelLinear.__new__(ColParallelLinear)  # no device: the op is mocked
     linear.activation_dtype, linear.pin_output_bf16, linear.fsdp_mesh_axis = None, False, None
     linear.weight, linear.bias = _weight(), None
@@ -106,6 +106,11 @@ def _linear_site():
     linear.ccl_manager = _ccl_manager()
     linear.chunks = linear.chunk_sizes = linear.fused_activation_fn = linear.activation_fn = None
     linear.compute_config, linear.fuse_swiglu = None, False
+    return linear
+
+
+def _linear_site():
+    linear = _col_parallel_linear()
     return lambda: linear.forward(_input(K // TP), parallel_config=PARALLEL)
 
 
@@ -130,3 +135,24 @@ def test_call_sites_take_the_chips_default_buffer_count(monkeypatch, cls, blackh
     call()
 
     assert calls[0]["num_buffers_per_channel"] == buffers
+
+
+@pytest.mark.parametrize(("config_grid", "buffers"), [((12, 9), 7), ((11, 9), None)], ids=["rows_grid", "other_grid"])
+def test_col_parallel_linear_with_its_own_config_takes_the_rows_buffers_on_its_grid(
+    monkeypatch, exact_rows, config_grid, buffers
+) -> None:
+    linear = _col_parallel_linear()
+    calls = _record(monkeypatch)
+    matmul.register_shape_configs(agmm={(M, K, N, TP): ((12, 9), (2, 1, 1, (1, 1)), 7)})
+    config = ttnn.MinimalMatmulConfig(
+        M_block_size=2,
+        K_block_size=1,
+        N_block_size=1,
+        subblock_h=1,
+        subblock_w=1,
+        compute_with_storage_grid_size=ttnn.CoreCoord(*config_grid),
+    )
+
+    linear.forward(_input(K // TP), parallel_config=PARALLEL, matmul_config=config, num_workers_per_link=9)
+
+    assert calls[0]["num_buffers_per_channel"] == (buffers or device_constants.agmm_num_buffers_per_channel())
