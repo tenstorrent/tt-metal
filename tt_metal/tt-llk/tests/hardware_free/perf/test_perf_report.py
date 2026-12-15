@@ -23,7 +23,13 @@ from types import SimpleNamespace
 import pandas as pd
 import pytest
 from helpers.counters import LLK_COUNTERS_HEADER, _parse_perf_cfg
-from helpers.llk_params import ApproximationMode, DestAccumulation, PerfRunType
+from helpers.llk_params import (
+    ApproximationMode,
+    DestAccumulation,
+    PerfRunType,
+    StochasticRounding,
+)
+from helpers.perf.blaze import compile_only
 from helpers.perf.core import (
     PerfConfig,
     PerfReport,
@@ -51,7 +57,12 @@ from helpers.perf.test_schemas import (
 from helpers.perf.wide_schema import DB_SCHEMA, DROPPED_COLUMNS, OUTPUT_SCHEMA
 from helpers.profiler import Profiler, ProfilerData, _stats_l1_to_l1
 from helpers.test_config import BuildMode, TestConfig
-from helpers.test_variant_parameters import APPROX_MODE, LOOP_FACTOR, TILE_COUNT
+from helpers.test_variant_parameters import (
+    APPROX_MODE,
+    LOOP_FACTOR,
+    STOCHASTIC_ROUNDING,
+    TILE_COUNT,
+)
 
 _SCHEMA_NAMES = {c.name for c in OUTPUT_SCHEMA}
 
@@ -82,14 +93,27 @@ def _timing_result(run_type: PerfRunType) -> pd.DataFrame:
     )
 
 
+def test_perf_config_forwards_variant_include_dirs(tmp_path):
+    cfg = PerfConfig(
+        test_name="perf_include_dirs",
+        formats=None,
+        run_types=[PerfRunType.L1_TO_L1],
+        include_dirs=[tmp_path],
+    )
+
+    assert cfg.include_dirs == [tmp_path.resolve()]
+
+
 def _build(formats_config):
     results = [
         _timing_result(PerfRunType.L1_TO_L1),
         _timing_result(PerfRunType.MATH_ISOLATE),
     ]
     code_sizes = {PerfRunType.L1_TO_L1: 4096, PerfRunType.MATH_ISOLATE: 2048}
-    templates = [APPROX_MODE(ApproximationMode.No)]
-    runtimes = [TILE_COUNT(tile_cnt=4), LOOP_FACTOR(loop_factor=1)]
+    templates = [LOOP_FACTOR(loop_factor=1), APPROX_MODE(ApproximationMode.No)]
+    runtimes = [
+        TILE_COUNT(tile_cnt=4),
+    ]
     return PerfConfig.build_report_frame(
         results,
         code_sizes,
@@ -127,6 +151,13 @@ def test_report_columns_conform_to_output_schema():
         stat_column("MATH_ISOLATE", STD),
     ]:
         assert expected in combined.columns, f"missing expected column {expected!r}"
+
+
+def test_compile_only_template_is_omitted_from_report():
+    param = compile_only(STOCHASTIC_ROUNDING(StochasticRounding.No))
+
+    assert "STOCHASTIC_RND" in param.convert_to_cpp()
+    assert PerfConfig._dataclass_name_and_values(param) == []
 
 
 def test_report_without_formats_still_conforms():
@@ -306,8 +337,8 @@ def _run_hw_free(monkeypatch, run_types, run_count):
         test_name="perf_hwfree",
         formats=None,  # no format inference; formats path covered by _build tests
         run_types=run_types,
-        templates=[APPROX_MODE(ApproximationMode.No)],
-        runtimes=[TILE_COUNT(tile_cnt=4), LOOP_FACTOR(loop_factor=1)],
+        templates=[APPROX_MODE(ApproximationMode.No), LOOP_FACTOR(loop_factor=1)],
+        runtimes=[TILE_COUNT(tile_cnt=4)],
     )
     # Device seams on the instance: no-ops.
     for seam in (
@@ -1252,3 +1283,23 @@ def test_unpaired_zone_records_are_rejected(entries):
         ValueError, match="buffer corruption"
     ):
         Profiler._parse_thread("unpack", _zone_words(entries), _ZONE_META)
+
+
+def test_each_code_position_dumps_only_its_own_rows(tmp_path, monkeypatch):
+    from helpers import llk_pytest_plugin as plugin
+
+    monkeypatch.setattr(plugin, "_MODULE_REPORTS", {})
+    for position, tile_cnt in (("p0", 4), ("p4", 8)):
+        monkeypatch.setattr(
+            TestConfig, "PERF_DATA_DIR", tmp_path / position, raising=False
+        )
+        (tmp_path / position).mkdir()
+        frame = _build(_fake_formats())
+        frame["tile_cnt"] = tile_cnt
+        report = PerfReport()
+        report.append(frame)
+        plugin._dump_perf_report("perf_x", "gw0", report)
+
+    for position, tile_cnt in (("p0", 4), ("p4", 8)):
+        rows = pd.read_csv(tmp_path / position / "perf_x.gw0.csv")
+        assert rows["tile_cnt"].tolist() == [tile_cnt] * len(rows)

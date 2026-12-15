@@ -12,7 +12,10 @@
 #include "ttnn/operations/data_movement/permute/device/permute_device_operation.hpp"
 #include "ttnn/operations/data_movement/permute/permute.hpp"
 
-#include <tt-metalium/hal.hpp>
+#include <tt-metalium/discovery/hal.hpp>
+
+#include <tt-metalium/memory/tensor/tensor_types.hpp>
+#include <variant>
 
 namespace ttnn::operations::data_movement::transpose {
 
@@ -27,6 +30,50 @@ using tt::tt_metal::BufferType;
 inline bool needs_shard_spec_synthesis(const tt::tt_metal::MemoryConfig& mc) {
     return mc.is_sharded() && !mc.shard_spec().has_value() &&
            !(mc.created_with_nd_shard_spec() && mc.nd_shard_spec().has_value());
+}
+
+// True when the RM WH device op's per-core L1 need (its non-tensor-backed CBs plus an L1 output
+// buffer, which is allocated after lowest_occupied_compute_l1_address() is sampled) exceeds what
+// is free, so the caller should route to permute instead. CB counts mirror the selected factory.
+inline bool rm_wh_exceeds_l1_budget(
+    const Tensor& a, const MemoryConfig& output_mem_config, bool output_mem_config_is_explicit, float pad_value) {
+    const ttnn::prim::TransposeParams attributes{
+        .dim = ttnn::prim::TransposeOpDim::WH,
+        .output_mem_config = output_mem_config,
+        .pad_value = pad_value,
+        .output_mem_config_is_explicit = output_mem_config_is_explicit};
+    const ttnn::prim::TransposeInputs tensor_args{.input = a};
+
+    const uint64_t Wt = tt::div_up(a.logical_shape()[3], tt::constants::TILE_WIDTH);
+    const uint64_t Ht = tt::div_up(a.logical_shape()[2], tt::constants::TILE_HEIGHT);
+    const uint64_t tile_size = tt::tile_size(tt::tt_metal::datatype_to_dataformat_converter(a.dtype()));
+    const auto factory = ttnn::prim::TransposeDeviceOperation::select_program_factory(attributes, tensor_args);
+    uint64_t num_cb_tiles = 0;
+    if (std::holds_alternative<ttnn::prim::TransposeWHShardedRMProgramFactory>(factory)) {
+        // Input/output CBs alias the shard buffers; the ht > 8 path adds untilize + staging CBs.
+        num_cb_tiles = 2 * Wt + Ht * Wt + (Ht > 8 ? 3 * Ht : 0);
+    } else {
+        num_cb_tiles = 2 * Wt + 2 * Ht + Ht * Wt;
+    }
+    uint64_t required = num_cb_tiles * tile_size;
+
+    auto* device = a.device();
+    const auto& allocator = device->allocator();
+    if (output_mem_config.buffer_type() == BufferType::L1) {
+        const auto output_spec = ttnn::prim::TransposeDeviceOperation::compute_output_specs(attributes, tensor_args);
+        // The default (LOCKSTEP) allocator rounds each L1 page to the L1 alignment. Rounding to the DRAM
+        // alignment would overcount narrow RM pages (16 B -> 64 B on Blackhole) and send fitting transposes to
+        // permute. The opt-in HYBRID allocator rounds L1 pages to the DRAM alignment, which this does not model.
+        const uint64_t page_alignment = allocator->get_alignment(BufferType::L1);
+        required += output_spec.compute_consumed_memory_bytes_per_bank(
+            page_alignment, allocator->get_num_banks(BufferType::L1));
+    }
+
+    const auto lowest_address = device->lowest_occupied_compute_l1_address();
+    const uint64_t l1_top = lowest_address.has_value() ? lowest_address.value() : device->l1_size_per_core();
+    const uint64_t l1_base = allocator->get_base_allocator_addr(tt::tt_metal::HalMemType::L1);
+    const uint64_t max_l1_space = l1_top > l1_base ? l1_top - l1_base : 0;
+    return required > max_l1_space;
 }
 
 inline Tensor transpose_(
@@ -93,10 +140,13 @@ inline Tensor transpose_(
                     auto output_padded_shape = input_padded_shape;
                     std::swap(output_padded_shape[2], output_padded_shape[3]);
                     auto adjusted = adjust_shard_spec_to_shape(shard_spec, input_padded_shape, output_padded_shape);
-                    // Layout mismatch: synthesize a fresh spec instead of reusing the input's.
-                    const bool layouts_match = !user_requested_layout || output_mem_config.value().memory_layout() ==
-                                                                             a.memory_config().memory_layout();
-                    if (!adjusted.has_value() || !layouts_match ||
+                    // Layout or buffer-type mismatch: synthesize a fresh spec instead of reusing the
+                    // input's grid (an L1 grid reused for a DRAM output lands shards on bankless cores).
+                    const bool reuse_ok =
+                        !user_requested_layout ||
+                        (output_mem_config.value().memory_layout() == a.memory_config().memory_layout() &&
+                         output_mem_config.value().buffer_type() == a.memory_config().buffer_type());
+                    if (!adjusted.has_value() || !reuse_ok ||
                         (a.layout() == Layout::TILE && (adjusted->shape[0] % tt::constants::TILE_HEIGHT != 0 ||
                                                         adjusted->shape[1] % tt::constants::TILE_WIDTH != 0))) {
                         shard_derivation_fallback();
@@ -114,10 +164,12 @@ inline Tensor transpose_(
                 output_padded_shape[1] = a.logical_shape()[2];
                 output_padded_shape[2] = tt::round_up(a.logical_shape()[1], tt::constants::TILE_HEIGHT);
                 auto adjusted = adjust_shard_spec_to_shape(shard_spec, input_padded_shape, output_padded_shape);
-                // Layout mismatch: synthesize a fresh spec instead of reusing the input's.
-                const bool layouts_match = !user_requested_layout || output_mem_config.value().memory_layout() ==
-                                                                         a.memory_config().memory_layout();
-                if (!adjusted.has_value() || !layouts_match || adjusted->shape[0] % tt::constants::TILE_HEIGHT != 0 ||
+                // Layout or buffer-type mismatch: synthesize a fresh spec instead of reusing the
+                // input's grid (an L1 grid reused for a DRAM output lands shards on bankless cores).
+                const bool reuse_ok = !user_requested_layout ||
+                                      (output_mem_config.value().memory_layout() == a.memory_config().memory_layout() &&
+                                       output_mem_config.value().buffer_type() == a.memory_config().buffer_type());
+                if (!adjusted.has_value() || !reuse_ok || adjusted->shape[0] % tt::constants::TILE_HEIGHT != 0 ||
                     adjusted->shape[1] % tt::constants::TILE_WIDTH != 0) {
                     shard_derivation_fallback();
                 } else {
@@ -188,21 +240,9 @@ inline Tensor transpose_(
             if (interleaved_rm) {
                 return prim_permute(a, ttsl::SmallVector<uint32_t>({0, 1, 3, 2}));
             }
-            if (a.layout() == Layout::ROW_MAJOR) {
-                // Only compute the RM WH CB-vs-L1 budget when actually on the RM WH path:
-                // the allocator query and padded-shape arithmetic are wasted work otherwise.
-                const uint32_t W_padded = round_up(a.logical_shape()[3], tt::constants::TILE_WIDTH);
-                const uint32_t H_padded = round_up(a.logical_shape()[2], tt::constants::TILE_HEIGHT);
-                const uint32_t cb_size_for_rm = (2 * W_padded + 2 * H_padded + H_padded * W_padded) * a.element_size();
-                auto* device = a.device();
-                auto lowest_address = device->lowest_occupied_compute_l1_address();
-                uint32_t max_l1_space =
-                    lowest_address.has_value() ? lowest_address.value() : device->l1_size_per_core();
-                max_l1_space =
-                    max_l1_space - device->allocator()->get_base_allocator_addr(tt::tt_metal::HalMemType::L1);
-                if (cb_size_for_rm > max_l1_space) {
-                    return prim_permute(a, ttsl::SmallVector<uint32_t>({0, 1, 3, 2}));
-                }
+            if (a.layout() == Layout::ROW_MAJOR &&
+                rm_wh_exceeds_l1_budget(a, output_mem_constructed, output_mem_config_is_explicit, pad_value)) {
+                return prim_permute(a, ttsl::SmallVector<uint32_t>({0, 1, 3, 2}));
             }
             break;
         default: break;
@@ -275,6 +315,7 @@ ttnn::Tensor transpose_impl(
                 input_tensor,
                 output_padded_shape,
                 resolved_mc->memory_layout(),
+                resolved_mc->buffer_type(),
                 input_orientation_hint,
                 input_tensor.layout() == Layout::TILE ? OutputTiling::Tile : OutputTiling::RowMajor);
             auto new_mc =
@@ -290,6 +331,12 @@ ttnn::Tensor transpose_impl(
     const auto& input_shape = input_tensor.logical_shape();
     uint32_t normalized_dim1 = input_shape.get_normalized_index(dim1);
     uint32_t normalized_dim2 = input_shape.get_normalized_index(dim2);
+    // Only a transpose that moves data needs a 32x32 tile: swapping a dim with itself, or two size-1 dims, returns the
+    // input. Checked before any typecast or the rank > 4 route runs.
+    if (normalized_dim1 != normalized_dim2 &&
+        !(input_tensor.padded_shape()[normalized_dim1] == 1 && input_tensor.padded_shape()[normalized_dim2] == 1)) {
+        validate_default_tile(input_tensor, "ttnn.transpose");
+    }
 
     Tensor input_unsqueezed = input_tensor;
     const uint32_t initial_rank = input_shape.rank();
@@ -307,17 +354,45 @@ ttnn::Tensor transpose_impl(
     const bool wh = 5 == (normalized_dim1 + normalized_dim2);  // 2+3=5
     const bool cn = 1 == (normalized_dim1 + normalized_dim2);  // 0+1
     const bool bfloat8_supported = wh || cn;
-    const bool typecast = input_unsqueezed.dtype() == DataType::BFLOAT8_B and !bfloat8_supported;
-    Tensor input_typecasted = typecast ? ttnn::typecast(input_unsqueezed, DataType::BFLOAT16) : input_unsqueezed;
+    // Only the WH and CN kernels handle block-float tiles; the others move flat face lines, so bfloat8_b and
+    // bfloat4_b go through bfloat16 there.
+    const DataType input_dtype = input_unsqueezed.dtype();
+    // An MX tile (Quasar) is not a flat element array either. Only the CN kernel moves whole tiles with no compute, so
+    // every other MX transpose that moves data (and the padding it can need) runs in bfloat16 and is packed back to MX
+    // afterwards. No-op transposes (same dim, or both dims of extent 1) never take the detour.
+    const bool mx_noop = normalized_dim1 == normalized_dim2 || (input_unsqueezed.padded_shape()[normalized_dim1] == 1 &&
+                                                                input_unsqueezed.padded_shape()[normalized_dim2] == 1);
+    const bool mx_via_bf16 = tt::tt_metal::is_mx(input_dtype) and !cn and !mx_noop;
+    // The bfloat16 copy of an MX tensor is 2x its size (more with a padded dim), so for MX it and the transposed result
+    // are staged in DRAM instead of the L1 the caller asked for; only the final pack back to MX lands in that config.
+    // The detour is interleaved, so a sharded input or output would silently change placement: reject it.
+    if (mx_via_bf16) {
+        TT_FATAL(
+            !input_tensor.is_sharded() && !(memory_config_arg.has_value() && memory_config_arg->is_sharded()),
+            "transpose of an MX tensor ({}) over these dims supports interleaved input and output only; convert with "
+            "ttnn.to_memory_config first.",
+            input_dtype);
+    }
+    const bool typecast =
+        ((input_dtype == DataType::BFLOAT8_B || input_dtype == DataType::BFLOAT4_B) and !bfloat8_supported) ||
+        mx_via_bf16;
+    const std::optional<MemoryConfig> work_memory_config =
+        mx_via_bf16 ? std::optional<MemoryConfig>(ttnn::DRAM_MEMORY_CONFIG) : memory_config_arg;
+    Tensor input_typecasted = typecast
+                                  ? ttnn::typecast(
+                                        input_unsqueezed,
+                                        DataType::BFLOAT16,
+                                        mx_via_bf16 ? work_memory_config : std::optional<MemoryConfig>(std::nullopt))
+                                  : input_unsqueezed;
 
     Tensor output;
     if ((normalized_dim1 == normalized_dim2) || (input_typecasted.padded_shape()[normalized_dim1] == 1 &&
                                                  input_typecasted.padded_shape()[normalized_dim2] == 1)) {
-        if (memory_config_arg.has_value() && input_typecasted.memory_config() != memory_config_arg.value()) {
+        if (work_memory_config.has_value() && input_typecasted.memory_config() != work_memory_config.value()) {
             output = ttnn::clone(
                 input_typecasted,
                 std::nullopt,
-                memory_config_arg.value_or(input_typecasted.memory_config()),
+                work_memory_config.value_or(input_typecasted.memory_config()),
                 std::nullopt);
         } else {
             output = input_typecasted;
@@ -337,10 +412,14 @@ ttnn::Tensor transpose_impl(
         };
 
         output = detail::transpose_(
-            input_typecasted, transpose_dims[normalized_dim1][normalized_dim2], memory_config_arg, pad_value);
+            input_typecasted, transpose_dims[normalized_dim1][normalized_dim2], work_memory_config, pad_value);
     }
     output = initial_rank < 4u ? ttnn::squeeze_from_4D(output, initial_rank) : output;
-    return typecast ? ttnn::typecast(output, DataType::BFLOAT8_B) : output;
+    if (mx_via_bf16) {
+        // Both the input and the requested output are interleaved (checked above), so pack straight into the target.
+        return ttnn::typecast(output, input_dtype, memory_config_arg.value_or(input_tensor.memory_config()));
+    }
+    return typecast ? ttnn::typecast(output, input_dtype) : output;
 }
 
 }  // namespace ttnn::operations::data_movement::transpose

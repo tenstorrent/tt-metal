@@ -8,6 +8,8 @@
 #include "ttnn/operations/ccl/ccl_common.hpp"
 #include "ttnn/operations/data_movement/common/common.hpp"
 #include <tt-metalium/experimental/fabric/fabric.hpp>
+#include <tt-metalium/experimental/mesh_device_properties.hpp>
+#include <tt-metalium/memory/tensor/spec/layout/tensor_layout.hpp>
 #include "ttnn/global_semaphore.hpp"
 #include "ttnn/tensor/tensor_ops.hpp"
 
@@ -78,7 +80,8 @@ void ReduceToRootOp::validate(const operation_attributes_t& operation_attributes
         input_l.is_sharded() && input_s.is_sharded() && input_m.is_sharded(),
         "ReduceToRoot requires all three input tensors to be sharded");
 
-    const uint32_t l1_alignment = tt::tt_metal::hal::get_l1_alignment();
+    const uint32_t l1_alignment =
+        tt::tt_metal::experimental::get_device_properties(*mesh_device).node_local_mem_alignment();
     const uint32_t input_page_size_bytes = input_l.tensor_spec().compute_page_size_bytes();
 
     TT_FATAL(
@@ -122,8 +125,10 @@ ReduceToRootOp::spec_return_value_t ReduceToRootOp::compute_output_specs(
         l_shard_spec.grid, {shard_height, intermediate_shard_width}, l_shard_spec.orientation);
     tt::tt_metal::MemoryConfig intermediate_memory_config(
         l_memory_config.memory_layout(), l_memory_config.buffer_type(), intermediate_shard_spec);
+    const auto& l_layout = final_output_spec[0].tensor_layout();
     tt::tt_metal::TensorSpec intermediate_spec(
-        intermediate_shape, final_output_spec[0].tensor_layout().with_memory_config(intermediate_memory_config));
+        intermediate_shape,
+        tt::tt_metal::TensorLayout(l_layout.get_data_type(), l_layout.get_page_config(), intermediate_memory_config));
     intermediate_specs.push_back(intermediate_spec);
 
     return {intermediate_specs, final_output_spec};

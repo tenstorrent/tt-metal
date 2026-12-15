@@ -88,11 +88,11 @@ Note that support for this has not been propagated to the ttnn tensor level, pen
 
 ### 1.3 Programs
 
-The apis for creating and interacting with programs remain unchanged compared to not using sub-devices. Users still create a program and target a specific device with it. The infrastructure will automatically determine the used sub-devices for the program and set/track the appropriate state needed for dispatching the program.
+The apis for creating and interacting with programs remain unchanged compared to not using sub-devices. Users still create a program and target a specific device with it. The infrastructure will automatically determine the program's sub-device from the cores of its kernels, semaphores and circular/dataflow buffers and set/track the appropriate state needed for dispatching the program.
 
-Currently there are two outstanding support features that are planned to enable full generality:
-1. Programs can only span one sub-device
-2. Programs cannot be rerun on a different sub-device-manager configuration. This would need to be a new program that runs.
+Semaphores and buffers count because fast dispatch writes their configs to every core they are placed on, ordered only against the program's own sub-device: on another sub-device's cores they would overwrite the configs of the program running there. Kernels' own NoC writes do not count; to signal another sub-device, write to a global semaphore or circular buffer (sections 2 and 3).
+
+Currently a program can only span one sub-device. One that spans more is refused when it is enqueued or added to a command list.
 
 When enqueuing a program on a specific sub-device, the dispatch infrastructure will stall waiting for all programs to finish on that specific sub-device before launching the program, similar to the current dispatch of device level programs. This means that if we need the program to synchronize and stall on programs of other sub-devices, users must ensure to either insert events on the other sub-devices to wait on before launching the current program, or adding a host synchronize/stall depending on the use case.
 
@@ -104,13 +104,13 @@ The synchronize apis such as `Synchronize`, `EnqueueRecordEvent`, and the ttnn l
 
 The following are some examples of the different python level APIs that take in sub-devices for synchronizing.
 
-* `ttnn.set_sub_device_stall_group(sub_device_ids=[sub_device_id_0, sub_device_id_1])`
+* `device.set_sub_device_stall_group(sub_device_ids=[sub_device_id_0, sub_device_id_1])`
 
   Set the SubDevice IDs that will be stalled on by default for Fast Dispatch commands such as reading, writing, synchronizing.
   Stalling here refers to the Fast Dispatch cores waiting for programs to complete execution on the specified SubDevices before proceeding with the specified instruction.
   The default SubDevice IDs to stall on are set to all SubDevice IDs, and whenever a new SubDevice Manager is loaded.
 
-* `ttnn.reset_sub_device_stall_group()`
+* `device.reset_sub_device_stall_group()`
 
   Resets the sub_device_ids that will be stalled on by default for Fast Dispatch commands such as reading, writing, synchronizing back to all SubDevice IDs.
 
@@ -170,7 +170,7 @@ The following is an example of setting up a global circular buffer for use withi
         .set_page_size(single_tile_size)
         .set_data_format(tile_format);
     receiver_cb_config.index(local_cb_index).set_page_size(single_tile_size).set_data_format(tile_format);
-    auto receiver_cb = tt_metal::v1::experimental::CreateCircularBuffer(
+    auto receiver_cb = tt_metal::experimental::CreateCircularBuffer(
         program, l1_receiver_cores, receiver_cb_config, global_circular_buffer);
 ```
 
