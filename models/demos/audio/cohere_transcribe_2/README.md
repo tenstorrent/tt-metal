@@ -78,7 +78,7 @@ bash models/demos/audio/cohere_transcribe_2/server/serve_card.sh \
 
 At startup the server opens the device with two command queues and a 128 MiB trace region, loads the
 weights, compiles the device programs and captures the traces for the three encoder length buckets and the
-decoder, then prints `warmup done in ...s` and `server ready, listening on HOST:PORT`. The first start also
+decoder, then prints `warmup done in ...s` and `READY listening on HOST:PORT`. The first start also
 compiles all device kernels; later starts reuse the kernel cache. Until the model is ready, `GET /health`
 answers 503 (`{"status": "loading"}`) or the connection is refused; after, it answers 200 (`{"status": "ok"}`). SIGTERM or Ctrl-C stops
 the server and closes the device.
@@ -89,6 +89,11 @@ joining of chunk texts; four forked frontend worker processes load the audio, cu
 log-mel features. The log-mel computation is a C++ AVX-512 kernel that the first worker compiles at startup
 with `clang++` or `g++` (cached under the system temporary directory); without a compiler or AVX-512 the
 workers fall back to PyTorch. No process is pinned to a CPU.
+
+The published number was measured on one processor of a board that carries two, with the server limited to
+that processor's device node and to four CPU threads (two cores), and with
+`TT_MESH_GRAPH_DESC_PATH=$TT_METAL_HOME/tt_metal/fabric/mesh_graph_descriptors/p150_mesh_graph_descriptor.textproto`
+set so that tt-metal opens a single processor.
 
 ## Transcribe
 

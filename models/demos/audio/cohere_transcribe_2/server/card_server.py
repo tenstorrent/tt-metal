@@ -2035,7 +2035,7 @@ def main():
             fe_ready_ev.wait(timeout=0.1)
         if not stop_ev.is_set():
             ready_ev.set()
-            print(f"server ready, listening on {a.host}:{a.port}", flush=True)
+            print(f"READY listening on {a.host}:{a.port}", flush=True)
             run_device_loop(
                 model, mel_mm, n_mel_slots, Hin, mel_bins,
                 chunk_r_fd, done_w_fd, inflight_mm, stop_ev, dev_cpu=dev_cpu,
