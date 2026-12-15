@@ -834,3 +834,24 @@
   owner_id: U088413NP0Q # Ashai Reddy
   team: models
   budget_type: vllm
+
+- name: "Llama-3.1-8B-Instruct P300x2 wide sampling default 65"
+  model: meta-llama/Llama-3.1-8B-Instruct
+  server-timeout: 20
+  benchmark-timeout: 10
+  mesh-device: P300x2
+  arch: arch-blackhole
+  tt-llama-text-ver: llama31_8b_qb2
+  tt-config: '{"trace_region_size": 268435456, "l1_small_size": 16384, "sample_on_device_mode": "decode_only"}'
+  server-default-top-k: 65
+  sampling-probe: wide
+  additional-server-args: "--block_size 128 --max_num_seqs 4 --max_model_len 131072 --async-scheduling --no-enable-prefix-caching"
+  multimodal: false
+  skus:
+    bh_quietbox_2:
+      timeout: 45
+      tier: 3
+  owner_id: U08GELBB1AP
+  team: models
+  budget_type: vllm
+
