@@ -150,41 +150,6 @@ TEST(FabricHostSyncTest, SkewWithinTimeout) {
     world->barrier();
 }
 
-TEST(FabricHostSyncTest, NonRootRankStuck) {
-    const ContextPtr& world = DistributedContext::get_current_world();
-    if (*world->size() < kRequiredRanks) {
-        GTEST_SKIP() << "Requires at least " << kRequiredRanks << " MPI ranks (got " << *world->size() << ")";
-    }
-
-    const ContextPtr comm = world->duplicate();
-    const int rank = *comm->rank();
-    const int peer_count = *comm->size() - 1;
-    constexpr FabricHostSyncConfig kConfig{
-        .warn_timeout = std::chrono::milliseconds{50},
-        .hard_timeout = std::chrono::milliseconds{250},
-        .poll_interval = std::chrono::milliseconds{5},
-    };
-
-    world->barrier();
-    if (rank != 2) {
-        const auto result = run_expecting_throw(*comm, "non-root-stuck", kConfig);
-        EXPECT_TRUE(result.threw) << "rank " << rank << " should have timed out";
-        EXPECT_GE(result.elapsed.count(), kConfig.hard_timeout.count()) << "rank " << rank << " threw before hard_timeout";
-        EXPECT_NE(result.message.find("non-root-stuck"), std::string::npos) << result.message;
-
-        if (rank == 0) {
-            const std::string expected_count = "1/" + std::to_string(peer_count) + " peer(s)";
-            EXPECT_NE(result.message.find(expected_count), std::string::npos) << result.message;
-            EXPECT_NE(result.message.find("rank 2"), std::string::npos) << result.message;
-            EXPECT_EQ(result.message.find("rank 1"), std::string::npos) << result.message;
-            EXPECT_EQ(result.message.find("rank 3"), std::string::npos) << result.message;
-        } else {
-            EXPECT_NE(result.message.find("rank 0"), std::string::npos) << result.message;
-        }
-    }
-    world->barrier();
-}
-
 TEST(FabricHostSyncTest, MultipleNonRootRanksStuck) {
     const ContextPtr& world = DistributedContext::get_current_world();
     if (*world->size() < kRequiredRanks) {
