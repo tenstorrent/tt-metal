@@ -1,7 +1,7 @@
 # BEVFormer Quasar per-op tests on ttsim
 
 All 483 cases: 438 passed, 9 xfail, 36 failed, 0 skipped, 0 not run.
-Last run: 2026-12-15, commit 6a197d9cbcb + uncommitted changes in quasar/, ttsim 5d9074a6 (libttsim.so built 2026-12-14 09:16 UTC), grid end 3,2, all 483 cases, in 24 `-k` parts run side by side.
+Last run: 2026-12-15, commit fac4c684b51 + uncommitted changes in quasar/, ttsim 5d9074a6 (libttsim.so built 2026-12-14 09:16 UTC), grid end 3,2, all 483 cases, in 24 `-k` parts run side by side; `tt_common_645_5` with `OP_TESTS_CASE_TIMEOUT=3000`.
 
 - passed: the device output matches the host output.
 - xfail: the device op raised the error it raised in the recorded run, a known Quasar gap.

@@ -8,8 +8,9 @@ does not run keeps its result from an earlier run; delete STATUS_<platform>.json
 
 pytest runs in a child process: ttsim aborts the process on a feature it lacks. A case that kills the
 child fails with the last error line it printed, and a new child goes on with the cases after it.
-ttsim also waits forever for a hung kernel: a case that runs OP_TESTS_CASE_TIMEOUT seconds (default 600
-on ttsim, off elsewhere, where the operation timeout ends a hang) is killed the same way and fails as a hang.
+A hung kernel waits forever unless TT_METAL_OPERATION_TIMEOUT_SECONDS is set, which ttsim runs leave at 0
+(no timeout) as simulated ops are slow: a case that runs OP_TESTS_CASE_TIMEOUT seconds (default 600 on
+ttsim, off elsewhere) is killed the same way and fails as a hang.
 On ttsim each case gets a process of its own (OP_TESTS_ONE_PER_PROCESS, default 1 on ttsim, 0 elsewhere):
 there the first program after a device is closed and opened again in the same process hangs.
 
@@ -39,7 +40,7 @@ _START = "[op test] "
 FALLBACK_MODULE = "models.experimental.bevformer.quasar.tt.tt_host_fallback"
 # The port: its model sources hold the call sites the cases are named by.
 _PORT = os.path.dirname(os.path.dirname(HERE))
-# A simulator has no operation timeout: it waits for a hung kernel forever.
+# ttsim runs go without an operation timeout, so a hung kernel waits forever there.
 _CASE_TIMEOUT = float(os.environ.get("OP_TESTS_CASE_TIMEOUT", "600" if os.environ.get("TT_METAL_SIMULATOR") else "0"))
 # ttsim hangs on the first program after the device is closed and opened again in one process, which the
 # function-scoped device fixture does between cases.
@@ -311,7 +312,12 @@ def _report(results):
         f"# BEVFormer Quasar per-op tests on {results.platform}",
         "",
         f"All {len(cases)} cases: " + ", ".join(f"{counts[o]} {o}" for o in outcomes) + ".",
-        f"Last run: {', '.join(run)}, {len(results.ran)} cases; the others keep their result from an earlier run.",
+        f"Last run: {', '.join(run)}, "
+        + (
+            f"all {len(cases)} cases."
+            if len(results.ran) >= len(cases)
+            else f"{len(results.ran)} cases; the others keep their result from an earlier run."
+        ),
         "",
         "- passed: the device output matches the host output.",
         "- xfail: the device op raised the error it raised in the recorded run, a known Quasar gap.",

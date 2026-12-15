@@ -7,11 +7,13 @@
 writes call ``check_call``.
 """
 
+
 import pytest
 import torch
 
 import ttnn
 from models.experimental.bevformer.quasar.tt.tt_host_fallback import (
+    _FILL_MAGNITUDE,
     _TORCH_DTYPES,
     _reason,
     _tensors,
@@ -24,6 +26,8 @@ PCC = 0.99
 # Largest difference allowed, as a fraction of the largest host value: PCC alone misses a wrong scale or
 # offset, and a few wrong tiles in a large output.
 MAX_DIFF = 0.1
+# Ops that only move or select values: the device output equals the host's exactly.
+EXACT = {"concat", "embedding", "reshape", "slice", "to_memory_config", "unsqueeze"}
 
 # Stands for the test's device in a call's arguments.
 DEVICE = object()
@@ -157,6 +161,13 @@ def _mismatch(host, dev):
     host, dev = host.flatten().double(), dev.flatten().double()
     both_inf = torch.isinf(host) & (host == dev)
     host, dev = torch.where(both_inf, 0, host), torch.where(both_inf, 0, dev)
+    # Fills (finfo.max marking invalid entries) must stay fills; they would set the tolerance otherwise.
+    fill = host.abs() >= _FILL_MAGNITUDE
+    if fill.any():
+        kept = (dev[fill].sign() == host[fill].sign()) & (dev[fill].abs() >= _FILL_MAGNITUDE)
+        if not kept.all():
+            return f"{(~kept).sum()} fill values lost"
+        host, dev = host[~fill], dev[~fill]
     if torch.equal(host, dev):
         return None
     inf_nan = f"inf/nan host {host.isinf().sum()}/{host.isnan().sum()} device {dev.isinf().sum()}/{dev.isnan().sum()}"
@@ -181,6 +192,10 @@ def check_call(name, device, args, kwargs, device_error=None):
     assert len(actual) == len(expected), f"{len(actual)} device outputs, {len(expected)} host outputs"
     for i, (host, dev) in enumerate(zip(expected, actual)):
         host, dev = _valid(name, i, torch_args, torch_kwargs, host, dev)
-        assert host.numel() == dev.numel(), f"output {i}: host {tuple(host.shape)}, device {tuple(dev.shape)}"
+        assert host.shape == dev.shape, f"output {i}: host {tuple(host.shape)}, device {tuple(dev.shape)}"
+        if name in EXACT and host.is_floating_point():
+            nan = host.isnan() & dev.isnan()
+            same = torch.equal(host.where(~nan, 0), dev.where(~nan, 0))
+            assert same, f"output {i}: {(host != dev).sum()} values differ, exact op"
         mismatch = _mismatch(host, dev)
         assert mismatch is None, f"output {i}: {mismatch}"

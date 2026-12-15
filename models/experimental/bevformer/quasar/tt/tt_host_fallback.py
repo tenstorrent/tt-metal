@@ -28,6 +28,7 @@ op, its arguments, and for each input tensor its spec and the values it had befo
 import atexit
 import collections
 import contextlib
+import functools
 import json
 import math
 import os
@@ -40,9 +41,12 @@ from loguru import logger
 
 import ttnn
 
-HOST_OPS = frozenset(filter(None, os.environ.get("BEVFORMER_HOST_OPS", "").split(",")))
-FALLBACK = os.environ.get("BEVFORMER_HOST_FALLBACK", "0") == "1"
-RECORD_DIR = os.environ.get("BEVFORMER_RECORD_OPS")
+# The model's name: <prefix>_HOST_OPS, <prefix>_HOST_FALLBACK and <prefix>_RECORD_OPS.
+_ENV_PREFIX = "BEVFORMER"
+HOST_OPS_ENV = f"{_ENV_PREFIX}_HOST_OPS"
+HOST_OPS = frozenset(filter(None, os.environ.get(HOST_OPS_ENV, "").split(",")))
+FALLBACK = os.environ.get(f"{_ENV_PREFIX}_HOST_FALLBACK", "0") == "1"
+RECORD_DIR = os.environ.get(f"{_ENV_PREFIX}_RECORD_OPS")
 
 _TORCH_DTYPES = {
     ttnn.bfloat16: torch.bfloat16,
@@ -116,16 +120,33 @@ def _like(tensor, kwargs, dtype=None, layout=None):
     )
 
 
-def _with_shard_spec(memory_config, shape, layout, shard_like):
+def _height_shards(rows, cols, device, align):
+    """L1 height sharding of a (rows, cols) output over the device's grid, shards a multiple of ``align`` rows."""
+    grid = device.compute_with_storage_grid_size()
+    shard_height = math.ceil(math.ceil(rows / (grid.x * grid.y)) / align) * align
+    cores = ttnn.num_cores_to_corerangeset(math.ceil(rows / shard_height), grid, True)
+    return ttnn.MemoryConfig(
+        ttnn.TensorMemoryLayout.HEIGHT_SHARDED,
+        ttnn.BufferType.L1,
+        ttnn.ShardSpec(cores, [shard_height, cols], ttnn.ShardOrientation.ROW_MAJOR),
+    )
+
+
+def _with_shard_spec(memory_config, shape, layout, shard_like, device=None):
     """``memory_config`` with a shard spec for ``shape`` when it has none: a device op derives the shards
-    from its program config or its input, the host spreads the output evenly over the input's cores."""
-    if not memory_config.is_sharded() or memory_config.shard_spec is not None or shard_like is None:
+    from its program config or its input, the host spreads the output evenly over the input's cores, or
+    height-shards it over the device's grid when the input is not sharded."""
+    if not memory_config.is_sharded() or memory_config.shard_spec is not None:
         return memory_config
-    grid = shard_like.memory_config().shard_spec.grid
-    orientation = shard_like.memory_config().shard_spec.orientation
     align = ttnn.TILE_SIZE if layout == ttnn.TILE_LAYOUT else 1
     rows = math.prod(shape[:-2]) * math.ceil(shape[-2] / align) * align if len(shape) > 1 else 1
     cols = shape[-1]
+    if shard_like is None:
+        if device is None or memory_config.memory_layout != ttnn.TensorMemoryLayout.HEIGHT_SHARDED:
+            return memory_config
+        return _height_shards(rows, cols, device, align)
+    grid = shard_like.memory_config().shard_spec.grid
+    orientation = shard_like.memory_config().shard_spec.orientation
     if memory_config.memory_layout == ttnn.TensorMemoryLayout.HEIGHT_SHARDED:
         parts = (grid.num_cores(), 1)
     elif memory_config.memory_layout == ttnn.TensorMemoryLayout.WIDTH_SHARDED:
@@ -147,7 +168,7 @@ def _from_torch(result, spec):
         return ttnn.from_torch(result, dtype=spec.dtype, layout=spec.layout)
     memory_config = spec.memory_config
     if memory_config is not None:
-        memory_config = _with_shard_spec(memory_config, tuple(result.shape), spec.layout, spec.shard_like)
+        memory_config = _with_shard_spec(memory_config, tuple(result.shape), spec.layout, spec.shard_like, spec.device)
     try:
         return ttnn.from_torch(
             result, dtype=spec.dtype, layout=spec.layout, device=spec.device, memory_config=memory_config
@@ -218,13 +239,13 @@ class _Op:
             return self.device(*args, **kwargs), None, None
         if self.name in HOST_OPS:
             _matched.add(self.name)
-            return _HOST, "BEVFORMER_HOST_OPS", None
+            return _HOST, HOST_OPS_ENV, None
         if any("@" in host_op for host_op in HOST_OPS) and f"{self.name}@{_call_site()}" in HOST_OPS:
             _matched.add(f"{self.name}@{_call_site()}")
-            return _HOST, "BEVFORMER_HOST_OPS", None
+            return _HOST, HOST_OPS_ENV, None
         freed = _freed_input(kwargs)
         # The device op frees its input after the halo, before the compute step that can raise.
-        saved = None if freed is None else _to_torch(freed)
+        saved = None if freed is None or not FALLBACK else _to_torch(freed)
         try:
             return self.device(*args, **kwargs), None, saved
         except RuntimeError as error:
@@ -280,7 +301,7 @@ def _report():
     unmatched = sorted(HOST_OPS - _matched)
     if unmatched:
         # A misspelt op or a stale line number would otherwise leave the op on the device unnoticed.
-        logger.warning(f"[QSR] BEVFORMER_HOST_OPS entries no call matched: {', '.join(unmatched)}")
+        logger.warning(f"[QSR] {HOST_OPS_ENV} entries no call matched: {', '.join(unmatched)}")
     if not _host_runs:
         return
     by_op = collections.defaultdict(list)
@@ -317,6 +338,10 @@ def _source_float(value):
     return repr(value) if math.isfinite(value) else f"float({str(value)!r})"
 
 
+# Values this large are fills, not data: finfo.max marking invalid anchors, say.
+_FILL_MAGNITUDE = 1e30
+
+
 def _tensor_source(tensor, stats):
     """A ``T(...)`` (tests/ops/op_check.py) that makes a tensor of ``tensor``'s spec, with values like
     its own: its few distinct values, else integers in its range (unique if its are), else floats of its
@@ -334,8 +359,10 @@ def _tensor_source(tensor, stats):
         return source + ")"
     floating = values.is_floating_point()
     values = values.double() if floating else values.long()
-    finite = values[torch.isfinite(values)] if floating else values
-    special = values[~torch.isfinite(values)] if floating else values[:0]
+    # A fill such as finfo.max marking invalid entries is a special value, not part of the spread.
+    regular = (torch.isfinite(values) & (values.abs() < _FILL_MAGNITUDE)) if floating else None
+    finite = values[regular] if floating else values
+    special = values[~regular] if floating else values[:0]
     # torch.unique counts each nan apart; one nan stands for all.
     specials = torch.unique(special[~special.isnan()]).tolist() + ([math.nan] if special.isnan().any() else [])
     distinct = torch.unique(finite).tolist() + specials
@@ -354,7 +381,7 @@ def _tensor_source(tensor, stats):
         # rounding mode, which the model never meets.
         source += ", integral=True"
     if specials:
-        # Non-finite values (a -inf mask among many finite values) at the share the model had.
+        # Non-finite values and fills (a -inf mask among many finite values) at the share the model had.
         source += f", specials=[{', '.join(map(_source_float, specials))}], special_share={special.numel() / values.numel():.4g}"
     return source + ")"
 
@@ -472,7 +499,15 @@ def _device_op(name):
         op = getattr(module, name, None)
         if op is not None:
             return op
-    raise AttributeError(f"no device op {name}")
+    return _missing(name)
+
+
+def _missing(name):
+    def device(*args, **kwargs):
+        raise RuntimeError(f"ttnn has no op {name}")
+
+    device.missing = True
+    return device
 
 
 def _register(name, host, spec, aliases=(), into=None):
@@ -481,8 +516,21 @@ def _register(name, host, spec, aliases=(), into=None):
         setattr(qttnn, attribute, op)
 
 
+def _first_tensor(args, kwargs):
+    """The op's first tensor argument, given by position or as ``input_tensor=``."""
+    return next(_tensors((args, kwargs.get("input_tensor"), kwargs.get("input_tensor_a"))))
+
+
 def _first_like(*args, **kwargs):
-    return _like(next(_tensors(args)), kwargs)
+    return _like(_first_tensor(args, kwargs), kwargs)
+
+
+def _binary_spec(*args, **kwargs):
+    """A binary op computes in tiles: its output is tiled unless every tensor operand is row-major
+    (a scalar counts as one), which the op converts back to."""
+    operands = [*_tensors(args[:2]), *_tensors((kwargs.get("input_tensor_a"), kwargs.get("input_tensor_b")))]
+    row_major = all(t.layout == ttnn.ROW_MAJOR_LAYOUT for t in operands)
+    return _like(_first_tensor(args, kwargs), kwargs, layout=ttnn.ROW_MAJOR_LAYOUT if row_major else ttnn.TILE_LAYOUT)
 
 
 def _activation(result, activation):
@@ -530,7 +578,7 @@ for _name, _fn, _aliases in (
     ("eq", lambda a, b: a == b, ()),
     ("logical_and", lambda a, b: torch.logical_and(a != 0, b != 0), ()),
 ):
-    _register(_name, _binary(_fn), _first_like, aliases=_aliases)
+    _register(_name, _binary(_fn), _binary_spec, aliases=_aliases)
 
 _register("div", _binary(lambda a, b, rounding_mode=None: torch.div(a, b, rounding_mode=rounding_mode)), _first_like)
 
@@ -608,7 +656,7 @@ _register("sum", lambda x, dim=None, keepdim=False, **_: torch.sum(x.float(), di
 
 def _max(x, dim=None, keepdim=False, **_):
     if dim is None:
-        return x.float().amax().reshape((1,) * x.dim())
+        return x.float().amax()
     return torch.amax(x.float(), dim=dim, keepdim=keepdim)
 
 
@@ -628,11 +676,13 @@ def _topk_spec(x, k, dim=-1, **kwargs):
 
 
 _register("topk", _topk, _topk_spec)
+
+
 _register("softmax", lambda x, dim=-1, **_: torch.softmax(x.float(), dim=dim), _first_like)
 
 
-def _layer_norm(x, residual_input_tensor=None, weight=None, bias=None, epsilon=1e-12, **_):
-    x = x.float()
+def _layer_norm(input_tensor, residual_input_tensor=None, weight=None, bias=None, epsilon=1e-12, **_):
+    x = input_tensor.float()
     if residual_input_tensor is not None:
         x = x + residual_input_tensor.float()
     width = x.shape[-1]
@@ -704,8 +754,11 @@ _register("upsample", _upsample, _first_like)
 
 
 def _embedding(indices, weight, **_):
+    """(batch, sentence, hidden), batch the indices' first dim and sentence their last, as ttnn.embedding
+    reshapes its output; (sentence, hidden) for 1D indices."""
     rows = weight.reshape(-1, weight.shape[-1])
-    return rows[indices.long()]
+    picked = rows[indices.long()]
+    return picked if indices.dim() == 1 else picked.reshape(indices.shape[0], indices.shape[-1], -1)
 
 
 def _embedding_spec(indices, weight, layout=ttnn.ROW_MAJOR_LAYOUT, dtype=None, **kwargs):
@@ -793,7 +846,7 @@ def _split_qkv(x, kv_input_tensor=None, *, num_heads, transpose_key=True, **_):
 def _split_qkv_spec(x, *args, **kwargs):
     if x.is_sharded():
         # create_qkv_heads splits a sharded input head by head, [q k v] per KV head, which _split_qkv
-        # does not; the ViT port's host op does.
+        # does not.
         raise NotImplementedError("host split_query_key_value_and_split_heads takes an interleaved input only")
     return (_like(x, kwargs, layout=ttnn.TILE_LAYOUT),) * 3
 
@@ -947,8 +1000,24 @@ def _rows(x):
     return x.permute(0, 2, 3, 1).reshape(1, 1, batch * height * width, channels)
 
 
+def _pooled(pooled, sliced):
+    """A pool's output as the device gives it: (N, H, W, C) from the sliced DRAM path, else (1, 1, NHW, C)."""
+    return pooled.permute(0, 2, 3, 1) if sliced else _rows(pooled)
+
+
 def _max_pool2d(
-    input_tensor, batch_size, input_h, input_w, channels, kernel_size, stride, padding, dilation, ceil_mode=False, **_
+    input_tensor,
+    batch_size,
+    input_h,
+    input_w,
+    channels,
+    kernel_size,
+    stride,
+    padding,
+    dilation,
+    ceil_mode=False,
+    sliced=False,
+    **_,
 ):
     pooled = F.max_pool2d(
         _nchw(input_tensor, batch_size, input_h, input_w)[:, :channels],
@@ -958,33 +1027,93 @@ def _max_pool2d(
         tuple(dilation),
         ceil_mode=ceil_mode,
     )
-    return _rows(pooled)
+    return _pooled(pooled, sliced)
 
 
-def _max_pool2d_spec(input_tensor, *args, output_layout=None, memory_config=None, **kwargs):
-    return _like(input_tensor, {"memory_config": memory_config or ttnn.DRAM_MEMORY_CONFIG}, layout=output_layout)
-
-
-_register("max_pool2d", _max_pool2d, _max_pool2d_spec)
-
-
-def _conv_output_memory_config(shape, config, device):
-    """The L1 height sharding a device conv gives its output when the call names no memory config:
-    ops after it, max_pool2d among them, take another path for an interleaved input."""
-    if getattr(config, "shard_layout", None) != ttnn.TensorMemoryLayout.HEIGHT_SHARDED:
-        return ttnn.DRAM_MEMORY_CONFIG
-    grid = device.compute_with_storage_grid_size()
-    rows = shape[-2]
-    per_core = math.ceil(rows / (grid.x * grid.y))
-    shard_height = math.ceil(per_core / ttnn.TILE_SIZE) * ttnn.TILE_SIZE
-    cores = ttnn.num_cores_to_corerangeset(math.ceil(rows / shard_height), grid, True)
-    return ttnn.create_sharded_memory_config(
-        (shard_height, shape[-1]),
-        cores,
-        ttnn.ShardStrategy.HEIGHT,
-        ttnn.ShardOrientation.ROW_MAJOR,
-        use_height_and_width_as_shard_shape=True,
+def _max_pool2d_spec(input_tensor, *args, output_layout=None, memory_config=None, dtype=None, **kwargs):
+    """A pool the call gives no memory config shards its output in L1: like a sharded input, over its
+    cores, else height-sharded over the grid; the next op's placement counts on it. Row-major bfloat16
+    unless the call says otherwise."""
+    if memory_config is None:
+        sharded = _on_device(input_tensor) and input_tensor.is_sharded()
+        layout = input_tensor.memory_config().memory_layout if sharded else ttnn.TensorMemoryLayout.HEIGHT_SHARDED
+        memory_config = ttnn.MemoryConfig(layout, ttnn.BufferType.L1)
+    return _like(
+        input_tensor,
+        {"memory_config": memory_config},
+        dtype=dtype or ttnn.bfloat16,
+        layout=output_layout or ttnn.ROW_MAJOR_LAYOUT,
     )
+
+
+class _Pool2d(_Op):
+    """A pool whose host op learns which device path it mirrors. A DRAM input runs the sliced path when it
+    does not fit in one L1 slice, and that path keeps the (N, H, W, C) shape; the host cannot size the
+    slices, so it takes a DRAM input with a DRAM output asked for as sliced, as the model asks exactly then."""
+
+    def __call__(self, *args, **kwargs):
+        x = kwargs["input_tensor"] if "input_tensor" in kwargs else args[0]
+        output = kwargs.get("memory_config")
+        dram = ttnn.BufferType.DRAM
+        sliced = (
+            _on_device(x)
+            and x.memory_config().buffer_type == dram
+            and output is not None
+            and output.buffer_type == dram
+        )
+        host = self.host
+        self.host = functools.partial(host, sliced=sliced)
+        try:
+            return super().__call__(*args, **kwargs)
+        finally:
+            self.host = host
+
+
+qttnn.max_pool2d = _Pool2d("max_pool2d", _device_op("max_pool2d"), _max_pool2d, _max_pool2d_spec)
+
+
+def _block_cores(tiles, cores):
+    """The cores a block-sharded conv spreads ``tiles`` channel tiles over: the most, up to ``cores``,
+    that pad the tiles by less than one core's share (conv2d_utils.cpp
+    find_closest_largest_divisor_with_num_padding)."""
+    padded = math.ceil(tiles / cores) * cores
+    while padded - tiles >= padded // cores:
+        cores -= 1
+        padded = math.ceil(tiles / cores) * cores
+    return cores
+
+
+def _conv_output_memory_config(shape, config, device, input_memory_config, is_mm_conv):
+    """Where a device conv puts its output when the call names no memory config. A DRAM input takes the
+    sliced path, which writes DRAM interleaved; a 1x1 matmul conv that picks its own sharding of an
+    interleaved input runs the matmul from it and writes DRAM interleaved too. Otherwise the output is
+    sharded in L1 by the config's shard layout. Ops after it, max_pool2d among them, take another path
+    for an interleaved input."""
+    shard_layout = getattr(config, "shard_layout", None)
+    if input_memory_config.buffer_type == ttnn.BufferType.DRAM and not is_mm_conv:
+        return ttnn.DRAM_MEMORY_CONFIG
+    if is_mm_conv and shard_layout is None and not input_memory_config.is_sharded():
+        return ttnn.DRAM_MEMORY_CONFIG
+    rows, channels = shape[-2], shape[-1]
+    if shard_layout == ttnn.TensorMemoryLayout.BLOCK_SHARDED:
+        grid = device.compute_with_storage_grid_size()
+        channel_tiles = math.ceil(channels / ttnn.TILE_SIZE)
+        cores_x = _block_cores(channel_tiles, grid.x)
+        shard_height = math.ceil(math.ceil(rows / grid.y) / ttnn.TILE_SIZE) * ttnn.TILE_SIZE
+        cores_y = math.ceil(rows / shard_height)
+        cores = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(cores_x - 1, cores_y - 1))})
+        return ttnn.MemoryConfig(
+            ttnn.TensorMemoryLayout.BLOCK_SHARDED,
+            ttnn.BufferType.L1,
+            ttnn.ShardSpec(
+                cores,
+                [shard_height, math.ceil(channel_tiles / cores_x) * ttnn.TILE_SIZE],
+                ttnn.ShardOrientation.ROW_MAJOR,
+            ),
+        )
+    if shard_layout not in (None, ttnn.TensorMemoryLayout.HEIGHT_SHARDED):
+        raise NotImplementedError(f"host conv2d does not place a {shard_layout} output")
+    return _height_shards(rows, channels, device, ttnn.TILE_SIZE)
 
 
 class _Conv2d(_Op):
@@ -998,13 +1127,14 @@ class _Conv2d(_Op):
             return result
         weight, bias = kwargs["weight_tensor"], kwargs.get("bias_tensor")
         assert not _on_device(weight), (
-            f"conv2d at {_call_site()} holds weights the device prepared; put conv2d in BEVFORMER_HOST_OPS "
+            f"conv2d at {_call_site()} holds weights the device prepared; put conv2d in {HOST_OPS_ENV} "
             "to run it on the host from its first call"
         )
         self._record(reason)
         batch, height, width = kwargs["batch_size"], kwargs["input_height"], kwargs["input_width"]
         in_channels = kwargs["in_channels"]
         x = kwargs["input_tensor"]
+        input_memory_config, input_dtype = x.memory_config(), x.dtype
         x = _nchw(ttnn.to_torch(x) if saved is None else saved, batch, height, width)[:, :in_channels]
         _release_input(kwargs)
         # A host-made input lacks the channel padding a device op adds and the conv counts in in_channels.
@@ -1030,12 +1160,25 @@ class _Conv2d(_Op):
         result = _activation(result, getattr(config, "activation", None))
         out_h, out_w = result.shape[2], result.shape[3]
         rows = _rows(result)
-        memory_config = kwargs.get("memory_config") or _conv_output_memory_config(rows.shape, config, kwargs["device"])
+        kernel = tuple(kwargs["kernel_size"])
+        is_mm_conv = (
+            kernel == (1, 1)
+            and tuple(kwargs["stride"]) == (1, 1)
+            and tuple(kwargs["padding"]) in ((0, 0), (0, 0, 0, 0))
+            and tuple(kwargs.get("dilation") or (1, 1)) == (1, 1)
+            and (kwargs.get("groups") or 1) == 1
+            and getattr(config, "shard_layout", None) != ttnn.TensorMemoryLayout.WIDTH_SHARDED
+        )
+        memory_config = kwargs.get("memory_config") or _conv_output_memory_config(
+            rows.shape, config, kwargs["device"], input_memory_config, is_mm_conv
+        )
+        # A 1x1 conv runs as a matmul, whose output is tiled whatever the config asks.
+        layout = ttnn.TILE_LAYOUT if is_mm_conv else getattr(config, "output_layout", None) or ttnn.TILE_LAYOUT
         output = _from_torch(
             rows,
             Spec(
-                kwargs.get("dtype") or ttnn.bfloat16,
-                getattr(config, "output_layout", ttnn.TILE_LAYOUT),
+                kwargs.get("dtype") or input_dtype,
+                layout,
                 memory_config,
                 kwargs["device"],
             ),

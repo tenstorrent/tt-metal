@@ -1,7 +1,7 @@
 # BEVFormer Quasar per-op tests on blackhole
 
 All 483 cases: 449 passed, 25 xfail, 0 failed, 9 skipped, 0 not run.
-Last run: 2026-12-14, commit cfabd162043 + uncommitted changes in quasar/, grid end 1,0, all 483 cases, in 2 `-k` parts.
+Last run: 2026-12-15, commit fac4c684b51 + uncommitted changes in quasar/, grid end 1,0, all 483 cases.
 
 - passed: the device output matches the host output.
 - xfail: the device op raised the error it raised in the recorded run, a known Quasar gap.
