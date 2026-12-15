@@ -37,10 +37,13 @@ void wait_for_release(volatile tt_l1_ptr uint32_t* hold, uint32_t n) {
 }
 
 // To each destination in turn over one connection, its own data, by the route to the exit its exit table holds for
-// `dst_domain`; at the first destination the table rejects, it sends nothing more. The route by mode:
+// `dst_domain`, or in mode 3 to the destination itself; at the first destination the table rejects, it sends nothing
+// more. The route by mode:
 //   0: the cable's own connection, on the exit chip
 //   1: a router's on the exit chip's mesh, to the exit chip and out the cable (the exit's action)
 //   2: a router's toward the exit chip's mesh, which routes the rest by the packet's domain exit
+//   3: a unicast inside one domain, with the final destination as the target and no cable override; no exit table
+//      lookup
 // Then, where the marker group's count address is nonzero, one drain marker (get_inter_domain_drain_marker) on the
 // same connection: 16 bytes into the inter-domain router's marker payload and +1 on its marker count, delivered on
 // the marker's chip. Not in mode 0: there the connection is the cable's own and the marker would leave by it.
@@ -79,26 +82,30 @@ void kernel_main() {
         if (d != 0) {
             wait_for_release(hold, ++holds);
         }
-        const uint32_t exit = request_exit(table, dst_domain);
-        if (exit == 0) {
-            break;
-        }
-        const uint32_t exit_mesh = exit & 0xFFFF;
-        const uint32_t exit_chip = (exit >> 16) & 0xFF;
-        const uint32_t out_cable = exit >> 24;  // the cable's direction bit on the exit chip
-        if (route != 0) {
-            fabric_set_unicast_route(header, exit_chip, exit_mesh);
-        }
-        if (route == 1) {
-            for (uint32_t b = 0; b < sizeof(header->route_buffer); b++) {
-                if (header->route_buffer[b] & Routing2DCodec::ACTION_LOCAL_DELIVER) {
-                    header->route_buffer[b] = out_cable;
-                }
-            }
-        } else if (route == 2) {
-            header->routing_fields.value = exit;
-        }
         const size_t a = dsts + d * 5;
+        if (route == 3) {
+            fabric_set_unicast_route(header, get_arg_val<uint32_t>(a + 4), get_arg_val<uint32_t>(a + 3));
+        } else {
+            const uint32_t exit = request_exit(table, dst_domain);
+            if (exit == 0) {
+                break;
+            }
+            const uint32_t exit_mesh = exit & 0xFFFF;
+            const uint32_t exit_chip = (exit >> 16) & 0xFF;
+            const uint32_t out_cable = exit >> 24;  // the cable's direction bit on the exit chip
+            if (route != 0) {
+                fabric_set_unicast_route(header, exit_chip, exit_mesh);
+            }
+            if (route == 1) {
+                for (uint32_t b = 0; b < sizeof(header->route_buffer); b++) {
+                    if (header->route_buffer[b] & Routing2DCodec::ACTION_LOCAL_DELIVER) {
+                        header->route_buffer[b] = out_cable;
+                    }
+                }
+            } else if (route == 2) {
+                header->routing_fields.value = exit;
+            }
+        }
         const uint32_t dst_x = get_arg_val<uint32_t>(a);
         const uint32_t dst_y = get_arg_val<uint32_t>(a + 1);
         const uint32_t dst_addr = get_arg_val<uint32_t>(a + 2);

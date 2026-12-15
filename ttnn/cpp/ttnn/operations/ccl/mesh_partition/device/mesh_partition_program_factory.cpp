@@ -116,51 +116,52 @@ auto compute_slice_parameters(
 
 }  // anonymous namespace
 
-ttnn::device_operation::CachedProgram<MeshPartitionDeviceOperation::MeshPartition::shared_variables_t>
-MeshPartitionDeviceOperation::MeshPartition::create_at(
+ttnn::device_operation::MeshWorkloadArtifacts MeshPartitionDeviceOperation::MeshPartition::create_mesh_workload_artifacts(
     const operation_attributes_t& operation_attributes,
-    const ttnn::MeshCoordinate& mesh_coordinate,
     const tensor_args_t& tensor_args,
-    tensor_return_value_t& tensor_return_value) {
-    auto [slice_attrs, slice_tensor_args] =
-        compute_slice_parameters(operation_attributes, tensor_args, mesh_coordinate);
+    tensor_return_value_t& tensor_return_value,
+    const ttnn::MeshCoordinateRangeSet& tensor_coords) {
+    ttnn::device_operation::MeshWorkloadArtifacts workload_artifacts;
+    for (const auto& mesh_coordinate : tensor_coords.coords()) {
+        auto [slice_attrs, slice_tensor_args] =
+            compute_slice_parameters(operation_attributes, tensor_args, mesh_coordinate);
 
-    SliceOp::validate_on_program_cache_miss(slice_attrs, slice_tensor_args);
-    auto program_factory = SliceOp::select_program_factory(slice_attrs, slice_tensor_args);
+        SliceOp::validate_on_program_cache_miss(slice_attrs, slice_tensor_args);
+        auto program_factory = SliceOp::select_program_factory(slice_attrs, slice_tensor_args);
 
-    // Slice's factories are on Metal 2.0, so they hand back a ProgramSpec plus its run args rather
-    // than a Program. MeshPartition builds one Program per mesh coordinate itself, so it performs
-    // here the two steps TTNN's Metal 2.0 adapter would otherwise perform for a single-program op.
-    Program program = std::visit(
-        [&](auto&& factory) -> Program {
-            using Factory = std::decay_t<decltype(factory)>;
-            auto artifacts = Factory::create_program_artifacts(slice_attrs, slice_tensor_args, tensor_return_value);
-            Program p(*tensor_args.input_tensor.device(), artifacts.spec);
-            p.set_program_run_args(artifacts.run_params);
-            return p;
-        },
-        program_factory);
+        // Slice's factories are on Metal 2.0, so each hands back this coordinate's ProgramSpec plus its
+        // run args; the framework builds one Program per coordinate from them.
+        auto artifacts = std::visit(
+            [&](auto&& factory) -> ttnn::device_operation::ProgramArtifacts {
+                using Factory = std::decay_t<decltype(factory)>;
+                return Factory::create_program_artifacts(slice_attrs, slice_tensor_args, tensor_return_value);
+            },
+            program_factory);
 
-    return {std::move(program), shared_variables_t{}};
+        workload_artifacts.programs.push_back({
+            .range = ttnn::MeshCoordinateRange(mesh_coordinate),
+            .spec = std::move(artifacts.spec),
+            .run_params = std::move(artifacts.run_params),
+        });
+    }
+    return workload_artifacts;
 }
 
-void MeshPartitionDeviceOperation::MeshPartition::override_runtime_arguments(
-    cached_mesh_workload_t& cached_workload,
+tt::tt_metal::ProgramRunArgs MeshPartitionDeviceOperation::MeshPartition::override_runtime_arguments(
     const operation_attributes_t& /*operation_attributes*/,
     const tensor_args_t& tensor_args,
-    tensor_return_value_t& tensor_return_value) {
+    tensor_return_value_t& tensor_return_value,
+    const ttnn::MeshCoordinateRange& /*range*/) {
     using namespace ttnn::prim::slice_metal2;
     // Partition attributes, tensor specs and coordinates are in the cache key. Each coordinate
     // owns its program, so its slice geometry and work split stay fixed across calls. Metal 2.0
-    // updates both tensor accessor bindings and any borrowed sharded DFBs through this API.
-    const tt::tt_metal::Table<tt::tt_metal::TensorParamName, tt::tt_metal::TensorArgument> bindings{
-        {INPUT, tensor_args.input_tensor.mesh_tensor()}, {OUTPUT, tensor_return_value.mesh_tensor()}};
-    // All coordinate programs declare the same tensor specs. Validate fresh buffers once per call.
-    tt::tt_metal::ValidationMode validation = tt::tt_metal::ValidationMode::FULL;
-    for (auto& [range, program] : cached_workload.workload.get_programs()) {
-        program.update_tensor_args(bindings, validation);
-        validation = tt::tt_metal::ValidationMode::SKIP;
-    }
+    // updates both tensor accessor bindings and any borrowed sharded DFBs through the tensor args.
+    tt::tt_metal::ProgramRunArgs run_args;
+    run_args.tensor_args = {
+        {INPUT, tensor_args.input_tensor.mesh_tensor()},
+        {OUTPUT, tensor_return_value.mesh_tensor()},
+    };
+    return run_args;
 }
 
 }  // namespace ttnn::operations::ccl

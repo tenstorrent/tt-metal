@@ -80,6 +80,7 @@
 #include "ttnn/operations/experimental/deepseek/moe/deepseek_moe_gate/deepseek_moe_gate_nanobind.hpp"
 #include "ttnn/operations/experimental/deepseek/moe/generalized_moe_gate/generalized_moe_gate_nanobind.hpp"
 #include "ttnn/operations/experimental/indexer_score/indexer_score_nanobind.hpp"
+#include "ttnn/operations/experimental/indexer_fused/indexer_fused_nanobind.hpp"
 #include "ttnn/operations/experimental/gemma4/sliding_ring_sdpa/sliding_ring_sdpa_nanobind.hpp"
 #include "ttnn/operations/experimental/kda/kda_nanobind.hpp"
 #include "ttnn/operations/experimental/gdn/gdn_nanobind.hpp"
@@ -247,6 +248,7 @@ void py_module(nb::module_& mod) {
     topk_router_gpt::detail::bind_topk_router_gpt(mod);
     deepseek::mla::detail::bind_matmul_wo(mod);
     indexer_score::detail::bind_indexer_score(mod);
+    indexer_fused::bind_indexer_fused_operation(mod);
     ttnn::experimental::gemma4::bind_sliding_ring_sdpa(mod);
     kda::detail::bind_kda(mod);
     gdn::detail::bind_gdn(mod);

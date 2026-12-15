@@ -115,15 +115,15 @@ void set_runtime_args(
 using namespace factory_detail;
 
 std::vector<std::pair<std::string, uint32_t>> flat_schedule_options(
-    const FlatRoutedExpertConfig& cfg, const FlatRoutedExpertPlan& p) {
+    const FlatRoutedExpertConfig& /*cfg*/, const FlatRoutedExpertPlan& p) {
     // pinning (expert_schedule.hpp): only a dominant expert, at least this many times the others' mean sub-blocks
     constexpr uint32_t kPinMinRatio = 8;
     return {
         {"max_experts", flat_max_experts(p)},
         {"rows_per_sub_block", p.row_tiles_per_sub_block * TILE_HEIGHT},
         {"gate_up_ring_regions", p.gate_up_weight_ring_blocks / p.gate_up_k_blocks},
-        {"pin_chunk_sub_blocks", cfg.pin},
-        {"pin_min_ratio", cfg.pin ? kPinMinRatio : 0u}};
+        {"pin_chunk_sub_blocks", p.pin},
+        {"pin_min_ratio", p.pin ? kPinMinRatio : 0u}};
 }
 
 FlatProgramHandles add_flat_routed_expert_program(
@@ -171,7 +171,7 @@ FlatProgramHandles add_flat_routed_expert_program(
         XR * TILE_HEIGHT);
     const uint32_t x_blk = MT * kKBlk, x_ring_bytes = p.x_ring_blocks * x_blk * x_tile;
     const uint32_t x_bytes = XR * kKBlk * x_tile;  // an x block
-    const uint32_t PIN = cfg.pin;
+    const uint32_t PIN = p.pin;
     TT_FATAL(NR == 2, "flat_routed_expert: two gate/up rectangles");
 
     // ---- per-core pieces ----
@@ -322,6 +322,7 @@ FlatProgramHandles add_flat_routed_expert_program(
         E >= kOneReadMinExperts && !p.half_width_gate_up ? 1 : FlatRoutedExpertPlan::gate_up_reads_in_flight;
     options["gate_up_reads_in_flight"] = gu_rif;
     options["gate_up_read_pieces"] = p.gate_up_block_pieces;
+    options["gate_up_col_pass_units"] = p.gate_up_col_pass_units;
     options["gate_up_mailbox_sem"] = 0;
     options["gate_up_grant_sem"] = GRANT;
     options["gate_up_data_sem"] = DATA;
@@ -411,7 +412,7 @@ FlatProgramHandles add_flat_routed_expert_program(
     // table gets a placeholder, built from no buffer, in its place.
     std::vector<uint32_t> acc_ct;
     for (const Tensor* tensor : {&t.x, &t.output, &t.counts, &t.regions, &t.global_expert_ids}) {
-        TensorAccessorArgs(*tensor->buffer()).append_to(acc_ct);
+        TensorAccessorArgs(tensor->mesh_tensor()).append_to(acc_ct);
     }
     TensorAccessorArgs(ttnn::as_optional_mesh_tensor(t.token_index)).append_to(acc_ct);
     TT_FATAL(!cfg.y_l1 || y_table.has_value(), "flat_routed_expert: y_l1 needs the combine's row table");
@@ -606,7 +607,9 @@ FlatProgramHandles add_flat_routed_expert_program(
         TT_FATAL(
             !p.half_width_gate_up || cfg.activation <= 3,
             "flat_routed_expert: half-width gate / up tiles take SiLU / SwiGLU-OAI / SiTU / clamped SiLU GLU only");
-        const auto kc = cp("gate_up_compute.cpp", p.gate_up_cores, options, true, p.gate_up_full_sync);
+        // (column passes run in a half-sync DST)
+        const auto kc =
+            cp("gate_up_compute.cpp", p.gate_up_cores, options, true, p.gate_up_full_sync && !p.gate_up_col_pass_units);
         // (the activation: its kind and its constants - the defaults the code stands for, routed_activation_code - as
         // named compile-time args, common/kernels/expert_activation.hpp)
         auto& activation_args = program.kernels[kc].named_compile_time_args;

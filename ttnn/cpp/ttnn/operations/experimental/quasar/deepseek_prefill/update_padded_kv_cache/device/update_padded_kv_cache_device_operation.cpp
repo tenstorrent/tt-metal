@@ -784,15 +784,15 @@ tt::tt_metal::ProgramDescriptor UpdatePaddedKvCacheDeviceOperation::ProgramFacto
         (has_rope || tiled_rope) ? tensor_args.rope->padded_shape()[-1] / TILE_WIDTH : 0u,
         static_cast<uint32_t>(has_scaled),
         tiled_rope ? kRopeCbIndex : 0u};
-    TensorAccessorArgs(input.buffer()).append_to(reader_compile_args);
+    TensorAccessorArgs(input.mesh_tensor()).append_to(reader_compile_args);
     if (tensor_args.rope.has_value()) {
-        TensorAccessorArgs(tensor_args.rope->buffer()).append_to(reader_compile_args);
+        TensorAccessorArgs(tensor_args.rope->mesh_tensor()).append_to(reader_compile_args);
     }
     if (has_scaled) {
-        TensorAccessorArgs(tensor_args.scales->buffer()).append_to(reader_compile_args);
+        TensorAccessorArgs(tensor_args.scales->mesh_tensor()).append_to(reader_compile_args);
     }
     if (has_metadata) {
-        TensorAccessorArgs(tensor_args.kv_actual_global->buffer()).append_to(reader_compile_args);
+        TensorAccessorArgs(tensor_args.kv_actual_global->mesh_tensor()).append_to(reader_compile_args);
     }
 
     KernelDescriptor reader_kernel;
@@ -820,12 +820,12 @@ tt::tt_metal::ProgramDescriptor UpdatePaddedKvCacheDeviceOperation::ProgramFacto
         block_tiles,
         static_cast<uint32_t>(has_scaled),
         tiled_rope ? kUntilizedCbIndex : 0u};
-    TensorAccessorArgs(cache.buffer()).append_to(writer_compile_args);
+    TensorAccessorArgs(cache.mesh_tensor()).append_to(writer_compile_args);
     if (has_metadata) {
-        TensorAccessorArgs(tensor_args.slot_idx->buffer()).append_to(writer_compile_args);
-        TensorAccessorArgs(tensor_args.kv_actual_global->buffer()).append_to(writer_compile_args);
+        TensorAccessorArgs(tensor_args.slot_idx->mesh_tensor()).append_to(writer_compile_args);
+        TensorAccessorArgs(tensor_args.kv_actual_global->mesh_tensor()).append_to(writer_compile_args);
         if (has_valid) {
-            TensorAccessorArgs(tensor_args.valid_global->buffer()).append_to(writer_compile_args);
+            TensorAccessorArgs(tensor_args.valid_global->mesh_tensor()).append_to(writer_compile_args);
         }
     }
 
@@ -857,12 +857,12 @@ tt::tt_metal::ProgramDescriptor UpdatePaddedKvCacheDeviceOperation::ProgramFacto
               cache_CHtWt}) {
             writer_common.push_back(structural);
         }
-        writer_common.push_back(tensor_args.slot_idx->buffer());
-        writer_common.push_back(tensor_args.kv_actual_global->buffer());
+        writer_common.push_back(tensor_args.slot_idx->mesh_tensor());
+        writer_common.push_back(tensor_args.kv_actual_global->mesh_tensor());
         // Arg 10: valid_global's binding when clamping, else an inert 0 (always present so the indices
         // never shift).
         if (has_valid) {
-            writer_common.push_back(tensor_args.valid_global->buffer());
+            writer_common.push_back(tensor_args.valid_global->mesh_tensor());
         } else {
             writer_common.push_back(0u);
         }
@@ -893,7 +893,7 @@ tt::tt_metal::ProgramDescriptor UpdatePaddedKvCacheDeviceOperation::ProgramFacto
         reader_common.push_back(structural);
     }
     if (has_metadata) {
-        reader_common.push_back(tensor_args.kv_actual_global->buffer());
+        reader_common.push_back(tensor_args.kv_actual_global->mesh_tensor());
     } else {
         reader_common.push_back(args.kv_actual_global);
     }
@@ -911,10 +911,10 @@ tt::tt_metal::ProgramDescriptor UpdatePaddedKvCacheDeviceOperation::ProgramFacto
         reader_kernel.emplace_common_runtime_args({input_row_offset_page_rows(args, cache)});
     }
     if (tensor_args.rope.has_value()) {
-        reader_kernel.emplace_common_runtime_args({tensor_args.rope->buffer()});
+        reader_kernel.emplace_common_runtime_args({tensor_args.rope->mesh_tensor()});
     }
     if (has_scaled) {
-        reader_kernel.emplace_common_runtime_args({tensor_args.scales->buffer()});
+        reader_kernel.emplace_common_runtime_args({tensor_args.scales->mesh_tensor()});
     }
     writer_kernel.emplace_common_runtime_args({dst_buffer});
     // The chip table (size 0 without one) follows the other compile-time args (cache_dataflow_helpers.hpp).

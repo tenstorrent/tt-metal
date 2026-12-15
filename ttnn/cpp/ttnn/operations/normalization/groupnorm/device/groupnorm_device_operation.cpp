@@ -4,6 +4,7 @@
 
 #include "groupnorm_device_operation.hpp"
 #include <tt-metalium/data_formats/tile_constants.hpp>
+#include <tt-metalium/utils/math.hpp>
 
 #include "ttnn/tensor/tensor_ops.hpp"
 #include "ttnn/device_operation.hpp"
@@ -219,6 +220,38 @@ void GroupNormDeviceOperation::validate_on_program_cache_miss(
             "group_norm: ROW_MAJOR interleaved input/output is not supported on the SFPU two-pass path yet. "
             "Use TILE layout for both input and output, or use the tile-reduction path "
             "(use_welford=false).");
+    }
+
+    for (const auto* stat : {&tensor_args.mean, &tensor_args.rstd}) {
+        if (!stat->has_value()) {
+            continue;
+        }
+        const auto& t = stat->value();
+        const bool tile_reduction_interleaved = !a.is_sharded() && !args.use_welford;
+        TT_FATAL(tile_reduction_interleaved, "group_norm mean/rstd need interleaved input with use_welford=False");
+        // The kernel writes the packed statistic as-is into 32x32 tiles, so dtype and tile must match, and it
+        // derives a row's tile count from num_groups, so the width must not carry extra padding.
+        const ttnn::Shape expected_shape({1, 1, a.logical_shape()[0], args.num_groups});
+        const bool valid_output = t.device() == a.device() && t.layout() == Layout::TILE && !t.is_sharded() &&
+                                  t.tensor_spec().tile() == tt::tt_metal::Tile() && t.dtype() == a.dtype() &&
+                                  t.logical_shape() == expected_shape &&
+                                  t.padded_shape()[-1] == tt::round_up(args.num_groups, tt::constants::TILE_WIDTH);
+        TT_FATAL(
+            valid_output,
+            "group_norm mean/rstd must be interleaved TILE tensors of shape {} in the input dtype ({}) on its device, "
+            "got shape={} (padded {}) dtype={} layout={} memory_layout={}",
+            expected_shape,
+            a.dtype(),
+            t.logical_shape(),
+            t.padded_shape(),
+            t.dtype(),
+            t.layout(),
+            t.memory_config().memory_layout());
+    }
+    if (tensor_args.mean.has_value() && tensor_args.rstd.has_value()) {
+        TT_FATAL(
+            tensor_args.mean->buffer() != tensor_args.rstd->buffer(),
+            "group_norm mean and rstd must be different tensors");
     }
 
     if (a.is_sharded()) {
@@ -526,7 +559,9 @@ Tensor group_norm(
     std::optional<Tensor> beta,
     std::optional<Tensor> input_mask,
     std::optional<Tensor> negative_mask,
-    bool synthesize_negative_mask) {
+    bool synthesize_negative_mask,
+    std::optional<Tensor> mean,
+    std::optional<Tensor> rstd) {
     if (negative_mask.has_value()) {
         TT_FATAL(
             negative_mask.value().storage_type() == StorageType::DEVICE,
@@ -554,7 +589,9 @@ Tensor group_norm(
         .gamma = std::move(gamma),
         .beta = std::move(beta),
         .input_mask = std::move(input_mask),
-        .negative_mask = std::move(negative_mask)};
+        .negative_mask = std::move(negative_mask),
+        .mean = std::move(mean),
+        .rstd = std::move(rstd)};
 
     return ttnn::device_operation::launch<OperationType>(operation_attributes, tensor_args);
 }

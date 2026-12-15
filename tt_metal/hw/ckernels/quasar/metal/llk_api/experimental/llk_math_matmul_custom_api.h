@@ -59,23 +59,22 @@ inline void llk_math_matmul_init_no_mop(
     const std::uint32_t operandA_id = get_operand_id(operandA);
     const std::uint32_t operandB_id = get_operand_id(operandB);
 
-    // The replayed MVMUL walk marches SrcA/SrcB across all four faces, so it is valid for full 32x32
-    // tiles only: the same restriction llk_unpack_AB_matmul_init enforces on the unpack side.
+    const ckernel::TensorShape src_b_shape = get_operand_tensor_shape(operandA_id);
+    const ckernel::TensorShape src_a_shape = get_operand_tensor_shape(operandB_id);
     LLK_ASSERT(
-        get_operand_tensor_shape(operandA_id).total_num_faces() == ckernel::MAX_NUM_FACES,
-        "no-mop matmul replays a four-face MVMUL walk, so it supports full 32x32 tiles only");
-    LLK_ASSERT(
-        get_operand_tensor_shape(operandB_id).total_num_faces() == ckernel::MAX_NUM_FACES,
-        "no-mop matmul replays a four-face MVMUL walk, so it supports full 32x32 tiles only");
+        ckernel::validate_matmul_tensor_shapes_(src_b_shape, src_a_shape),
+        "unsupported SrcB/input0 and SrcA/input1 TensorShape pair for matmul");
 
     const DataFormat srcB_format = static_cast<DataFormat>(get_operand_dst_format(operandA_id));
     const DataFormat srcA_format = static_cast<DataFormat>(get_operand_dst_format(operandB_id));
     _configure_alu_cfg_<AluCfgType::DEFAULT, DST_ACCUM_MODE>(srcA_format, srcB_format);
 
     if (operands_use_2x_format(operandA, operandB)) {
-        _llk_math_matmul_init_no_mop_<math_fidelity, true /*EN_X2*/>(srcA_format, srcB_format, ct_dim, rt_dim);
+        _llk_math_matmul_init_no_mop_<math_fidelity, true /*EN_X2*/>(
+            srcA_format, srcB_format, ct_dim, rt_dim, src_b_shape, src_a_shape);
     } else {
-        _llk_math_matmul_init_no_mop_<math_fidelity, false /*EN_X2*/>(srcA_format, srcB_format, ct_dim, rt_dim);
+        _llk_math_matmul_init_no_mop_<math_fidelity, false /*EN_X2*/>(
+            srcA_format, srcB_format, ct_dim, rt_dim, src_b_shape, src_a_shape);
     }
 }
 
@@ -113,12 +112,16 @@ inline void llk_math_matmul_no_mop(
 
     const DataFormat srcA_format = static_cast<DataFormat>(get_operand_dst_format(get_operand_id(operandB)));
     const DataFormat srcB_format = static_cast<DataFormat>(get_operand_dst_format(get_operand_id(operandA)));
+    const ckernel::TensorShape src_b_shape = get_operand_tensor_shape(get_operand_id(operandA));
+    const ckernel::TensorShape src_a_shape = get_operand_tensor_shape(get_operand_id(operandB));
 
     // Re-derive 2x-ness so the execute issues the same MVMUL count that init recorded.
     if (operands_use_2x_format(operandA, operandB)) {
-        _llk_math_matmul_block_no_mop_<math_fidelity, true /*EN_X2*/>(srcA_format, srcB_format, ct_dim, rt_dim);
+        _llk_math_matmul_block_no_mop_<math_fidelity, true /*EN_X2*/>(
+            srcA_format, srcB_format, ct_dim, rt_dim, src_b_shape, src_a_shape);
     } else {
-        _llk_math_matmul_block_no_mop_<math_fidelity, false /*EN_X2*/>(srcA_format, srcB_format, ct_dim, rt_dim);
+        _llk_math_matmul_block_no_mop_<math_fidelity, false /*EN_X2*/>(
+            srcA_format, srcB_format, ct_dim, rt_dim, src_b_shape, src_a_shape);
     }
 }
 
@@ -156,11 +159,15 @@ inline void llk_math_matmul_reinit_no_mop(
 
     const DataFormat srcA_format = static_cast<DataFormat>(get_operand_dst_format(get_operand_id(operandB)));
     const DataFormat srcB_format = static_cast<DataFormat>(get_operand_dst_format(get_operand_id(operandA)));
+    const ckernel::TensorShape src_b_shape = get_operand_tensor_shape(get_operand_id(operandA));
+    const ckernel::TensorShape src_a_shape = get_operand_tensor_shape(get_operand_id(operandB));
     _configure_alu_cfg_<AluCfgType::DEFAULT, DST_ACCUM_MODE>(srcA_format, srcB_format);
 
     if (operands_use_2x_format(operandA, operandB)) {
-        _llk_math_matmul_init_no_mop_<math_fidelity, true /*EN_X2*/>(srcA_format, srcB_format, ct_dim, rt_dim);
+        _llk_math_matmul_init_no_mop_<math_fidelity, true /*EN_X2*/>(
+            srcA_format, srcB_format, ct_dim, rt_dim, src_b_shape, src_a_shape);
     } else {
-        _llk_math_matmul_init_no_mop_<math_fidelity, false /*EN_X2*/>(srcA_format, srcB_format, ct_dim, rt_dim);
+        _llk_math_matmul_init_no_mop_<math_fidelity, false /*EN_X2*/>(
+            srcA_format, srcB_format, ct_dim, rt_dim, src_b_shape, src_a_shape);
     }
 }

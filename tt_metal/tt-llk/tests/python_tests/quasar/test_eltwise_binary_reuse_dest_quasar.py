@@ -263,6 +263,7 @@ def test_eltwise_binary_reuse_dest_quasar(
         "test_name": "sources/quasar/eltwise_binary_reuse_dest_quasar_test.cpp",
         "formats": formats,
         "templates": [
+            LOOP_FACTOR(loop_factor),
             MATH_FIDELITY(math_fidelity),
             MATH_OP(mathop=mathop),
             REUSE_DEST_TYPE(reuse_dest_type),
@@ -288,7 +289,6 @@ def test_eltwise_binary_reuse_dest_quasar(
             ),
             NUM_FACES(num_faces),
             TEST_FACE_DIMS(face_r_dim=face_r_dim, face_c_dim=FACE_C_DIM),
-            LOOP_FACTOR(loop_factor),
         ],
         "variant_stimuli": StimuliConfig(
             stimuli_A,

@@ -741,7 +741,7 @@ void expect_confirmed(const Domain& d, const std::vector<size_t>& cables) {
     }
 }
 
-TEST(InterDomain, CleanupAfterReceiverHang) {
+TEST(InterDomainCleanup, CleanupAfterReceiverHang) {
     START_OR_SKIP(d);
     const size_t healthy_chips = d.is_failed() ? d.peer_rx.size() : d.my_rx.size();
     if (healthy_chips < 2) {
@@ -848,7 +848,7 @@ TEST(InterDomain, CleanupAfterReceiverHang) {
     d.close();
 }
 
-TEST(InterDomain, ReconnectAfterStaleCredit) {
+TEST(InterDomainCleanup, ReconnectAfterStaleCredit) {
     constexpr uint32_t kStaleCount = 8;
     START_OR_SKIP(d);
     const size_t healthy_chips = d.is_failed() ? d.peer_rx.size() : d.my_rx.size();
@@ -991,15 +991,15 @@ void sender_ignores_credit_count(bool from_exit_chip, uint32_t count) {
 // Keep the injected count above the batch size and positive under either signed or unsigned comparison.
 constexpr uint32_t kHigherCount = 1u << 20;
 
-TEST(InterDomain, SenderIgnoresLowerCreditCount) { sender_ignores_credit_count(false, 0); }
+TEST(InterDomainCleanup, SenderIgnoresLowerCreditCount) { sender_ignores_credit_count(false, 0); }
 
-TEST(InterDomain, WorkerSenderIgnoresLowerCreditCount) { sender_ignores_credit_count(true, 0); }
+TEST(InterDomainCleanup, WorkerSenderIgnoresLowerCreditCount) { sender_ignores_credit_count(true, 0); }
 
-TEST(InterDomain, SenderIgnoresHigherCreditCount) { sender_ignores_credit_count(false, kHigherCount); }
+TEST(InterDomainCleanup, SenderIgnoresHigherCreditCount) { sender_ignores_credit_count(false, kHigherCount); }
 
-TEST(InterDomain, WorkerSenderIgnoresHigherCreditCount) { sender_ignores_credit_count(true, kHigherCount); }
+TEST(InterDomainCleanup, WorkerSenderIgnoresHigherCreditCount) { sender_ignores_credit_count(true, kHigherCount); }
 
-TEST(InterDomain, CleanupIdle) {
+TEST(InterDomainCleanup, CleanupIdle) {
     START_OR_SKIP(d);
     const auto cables = d.cables();
     ASSERT_FALSE(cables.empty()) << "no cable to domain " << d.peer;
@@ -1044,7 +1044,7 @@ TEST(InterDomain, CleanupIdle) {
     d.close();
 }
 
-TEST(InterDomain, CleanupUnknownPeer) {
+TEST(InterDomainCleanup, CleanupUnknownPeer) {
     START_OR_SKIP(d);
     const auto cables = d.cables();
     ASSERT_FALSE(cables.empty()) << "no cable to domain " << d.peer;
@@ -1075,7 +1075,7 @@ TEST(InterDomain, CleanupUnknownPeer) {
     d.close();
 }
 
-TEST(InterDomain, CleanupRefusesASubmesh) {
+TEST(InterDomainCleanup, CleanupRefusesASubmesh) {
     START_OR_SKIP(d);
     const auto cables = d.cables();
     ASSERT_FALSE(cables.empty()) << "no cable to domain " << d.peer;
@@ -1101,7 +1101,7 @@ TEST(InterDomain, CleanupRefusesASubmesh) {
     d.close();
 }
 
-TEST(InterDomain, CleanupAfterHealthyDisconnect) {
+TEST(InterDomainCleanup, CleanupAfterHealthyDisconnect) {
     START_OR_SKIP(d);
     const auto cables = d.cables();
     ASSERT_FALSE(cables.empty()) << "no cable to domain " << d.peer;
@@ -1127,7 +1127,7 @@ TEST(InterDomain, CleanupAfterHealthyDisconnect) {
     d.close();
 }
 
-TEST(InterDomain, CleanupAfterHealthyDisconnectTimesOut) {
+TEST(InterDomainCleanup, CleanupAfterHealthyDisconnectTimesOut) {
     START_OR_SKIP(d);
     const auto cables = d.cables();
     ASSERT_FALSE(cables.empty()) << "no cable to domain " << d.peer;
@@ -1166,7 +1166,7 @@ TEST(InterDomain, CleanupAfterHealthyDisconnectTimesOut) {
 
 // The router times the marker wait itself: the call returns once the router gives up, well before its own deadline of
 // 5 s past the timeout.
-TEST(InterDomain, DisconnectTimeoutNotifiesTheHost) {
+TEST(InterDomainCleanup, DisconnectTimeoutNotifiesTheHost) {
     constexpr auto kTimeout = std::chrono::seconds(2);
     START_OR_SKIP(d);
     const auto cables = d.cables();
@@ -1234,7 +1234,7 @@ TEST(InterDomain, DisconnectTimeoutNotifiesTheHost) {
 
 // The cleanup stops new requests toward the failed domain before it forces a router: a request after it is rejected
 // and sends nothing, so the confirmed drop counts stay and the next connect is accepted.
-TEST(InterDomain, CleanupStopsNewRequests) {
+TEST(InterDomainCleanup, CleanupStopsNewRequests) {
     START_OR_SKIP(d);
     const auto cables = d.cables();
     ASSERT_FALSE(cables.empty()) << "no cable to domain " << d.peer;
@@ -1281,7 +1281,7 @@ TEST(InterDomain, CleanupStopsNewRequests) {
     d.close();
 }
 
-TEST(InterDomain, CleanupStopsAtAStuckRouter) {
+TEST(InterDomainCleanup, CleanupStopsAtAStuckRouter) {
     START_OR_SKIP(d);
     const size_t healthy_chips = d.is_failed() ? d.peer_rx.size() : d.my_rx.size();
     const auto cables = d.cables();
@@ -1330,7 +1330,7 @@ TEST(InterDomain, CleanupStopsAtAStuckRouter) {
 
 // The chips other than a port's exit chip confirm its drain wave themselves: each posts the port's drain marker on the
 // connection its requests took, after them, and the cleanup waits for the counts those markers raise.
-TEST(InterDomain, CleanupConfirmsWithSenderMarkers) {
+TEST(InterDomainCleanup, CleanupConfirmsWithSenderMarkers) {
     START_OR_SKIP(d);
     const size_t healthy_chips = d.is_failed() ? d.peer_rx.size() : d.my_rx.size();
     if (healthy_chips < 2) {
@@ -1386,7 +1386,7 @@ TEST(InterDomain, CleanupConfirmsWithSenderMarkers) {
 }
 
 // A zero count distinguishes a resumed wave from a new wave seeded with the exit chip's count of one.
-TEST(InterDomain, CleanupWaveTimeout) {
+TEST(InterDomainCleanup, CleanupWaveTimeout) {
     START_OR_SKIP(d);
     const size_t healthy_chips = d.is_failed() ? d.peer_rx.size() : d.my_rx.size();
     if (healthy_chips < 2) {
@@ -1446,7 +1446,7 @@ TEST(InterDomain, CleanupWaveTimeout) {
     d.close();
 }
 
-TEST(InterDomain, CleanupConfirmsSomeWaves) {
+TEST(InterDomainCleanup, CleanupConfirmsSomeWaves) {
     constexpr uint32_t kDropped = 5;
     START_OR_SKIP(d);
     const size_t healthy_chips = d.is_failed() ? d.peer_rx.size() : d.my_rx.size();
@@ -1499,7 +1499,7 @@ TEST(InterDomain, CleanupConfirmsSomeWaves) {
     d.close();
 }
 
-TEST(InterDomain, CleanupCountsPacketsFromTheFailedDomain) {
+TEST(InterDomainCleanup, CleanupCountsPacketsFromTheFailedDomain) {
     START_OR_SKIP(d);
     const size_t failed_chips = d.is_failed() ? d.my_rx.size() : d.peer_rx.size();
     if (failed_chips < 2) {
@@ -1559,7 +1559,7 @@ TEST(InterDomain, CleanupCountsPacketsFromTheFailedDomain) {
     d.close();
 }
 
-TEST(InterDomain, DisconnectInDrainLeavesThePortConnectable) {
+TEST(InterDomainCleanup, DisconnectInDrainLeavesThePortConnectable) {
     START_OR_SKIP(d);
     const auto cables = d.cables();
     ASSERT_FALSE(cables.empty()) << "no cable to domain " << d.peer;
@@ -1617,7 +1617,7 @@ TEST(InterDomain, DisconnectInDrainLeavesThePortConnectable) {
     d.close();
 }
 
-TEST(InterDomain, WorkerSendsIntoDrain) {
+TEST(InterDomainCleanup, WorkerSendsIntoDrain) {
     START_OR_SKIP(d);
     const auto cables = d.cables();
     ASSERT_FALSE(cables.empty()) << "no cable to domain " << d.peer;
@@ -1689,7 +1689,7 @@ TEST(InterDomain, WorkerSendsIntoDrain) {
 
 // Packets from the exit chip cross the link with their landing still to build, so the peer's receiver checks the
 // destination: a mesh id past every mesh is dropped there, its slot still credited back.
-TEST(InterDomain, PeerDropsALandingOutsideTheDomain) {
+TEST(InterDomainCleanup, PeerDropsALandingOutsideTheDomain) {
     constexpr uint32_t kNoMesh = 0xFFFF;
     START_OR_SKIP(d);
     const auto cables = d.cables();
@@ -1733,7 +1733,7 @@ TEST(InterDomain, PeerDropsALandingOutsideTheDomain) {
 
 // Every request of the sender kernel is looked up in its exit table as it starts: while the exit is open each is
 // accepted and lands; once the exit is stopped the next is rejected and counted, sends nothing, and ends the run.
-TEST(InterDomain, SubmitsUntilRejected) {
+TEST(InterDomainCleanup, SubmitsUntilRejected) {
     constexpr uint32_t kAccepted = 3;
     START_OR_SKIP(d);
     const auto cables = d.cables();
@@ -1796,7 +1796,7 @@ TEST(InterDomain, SubmitsUntilRejected) {
 }
 
 // A request already past its lookup when the exit is stopped is sent whole; the run's next request is rejected.
-TEST(InterDomain, StopRejectsTheNextRequest) {
+TEST(InterDomainCleanup, StopRejectsTheNextRequest) {
     constexpr uint32_t kRequests = 2;
     START_OR_SKIP(d);
     const auto cables = d.cables();
@@ -1850,7 +1850,7 @@ TEST(InterDomain, StopRejectsTheNextRequest) {
     d.close();
 }
 
-TEST(InterDomain, CleanupRecoversARouterLeftConnecting) {
+TEST(InterDomainCleanup, CleanupRecoversARouterLeftConnecting) {
     START_OR_SKIP(d);
     const auto cables = d.cables();
     ASSERT_FALSE(cables.empty()) << "no cable to domain " << d.peer;
@@ -1886,7 +1886,7 @@ TEST(InterDomain, CleanupRecoversARouterLeftConnecting) {
     d.close();
 }
 
-TEST(InterDomain, ConnectTimeoutRestoresThePeer) {
+TEST(InterDomainCleanup, ConnectTimeoutRestoresThePeer) {
     START_OR_SKIP(d);
     const auto cables = d.cables();
     ASSERT_FALSE(cables.empty()) << "no cable to domain " << d.peer;
@@ -1925,7 +1925,7 @@ TEST(InterDomain, ConnectTimeoutRestoresThePeer) {
     d.close();
 }
 
-TEST(InterDomain, RequestsAreNumberedAndFinished) {
+TEST(InterDomainCleanup, RequestsAreNumberedAndFinished) {
     START_OR_SKIP(d);
     const auto cables = d.cables();
     ASSERT_FALSE(cables.empty()) << "no cable to domain " << d.peer;
@@ -1988,7 +1988,7 @@ TEST(InterDomain, RequestsAreNumberedAndFinished) {
     d.close();
 }
 
-TEST(InterDomain, DisconnectIgnoresAnOldSessionMarker) {
+TEST(InterDomainCleanup, DisconnectIgnoresAnOldSessionMarker) {
     START_OR_SKIP(d);
     const auto cables = d.cables();
     ASSERT_FALSE(cables.empty()) << "no cable to domain " << d.peer;
@@ -2063,7 +2063,7 @@ TEST(InterDomain, DisconnectIgnoresAnOldSessionMarker) {
     d.close();
 }
 
-TEST(InterDomain, ReconnectWhileThePeerStillSends) {
+TEST(InterDomainCleanup, ReconnectWhileThePeerStillSends) {
     START_OR_SKIP(d);
     if (d.my_rx.size() < 2 || d.peer_rx.size() < 2) {
         d.close();
@@ -2296,16 +2296,16 @@ void resumes_a_blocked_worker(uint32_t rounds, bool every_chip) {
     d.close();
 }
 
-TEST(InterDomain, CleanupResumesABlockedWorker) { resumes_a_blocked_worker(1, false); }
+TEST(InterDomainCleanup, CleanupResumesABlockedWorker) { resumes_a_blocked_worker(1, false); }
 
-TEST(InterDomain, CleanupResumesABlockedWorkerRepeatedly) { resumes_a_blocked_worker(3, false); }
+TEST(InterDomainCleanup, CleanupResumesABlockedWorkerRepeatedly) { resumes_a_blocked_worker(3, false); }
 
-TEST(InterDomain, CleanupResumesABlockedWorkerBesideForwardedTraffic) { resumes_a_blocked_worker(1, true); }
+TEST(InterDomainCleanup, CleanupResumesABlockedWorkerBesideForwardedTraffic) { resumes_a_blocked_worker(1, true); }
 
 // A worker connected while its router is forced sends into DRAIN, then stays connected through both ends' cleanup and
 // reconnect: the request it sent into DRAIN is dropped and counted whole, its next lands whole, and its close is
 // served.
-TEST(InterDomain, CleanupKeepsAnOpenWorkerConnection) {
+TEST(InterDomainCleanup, CleanupKeepsAnOpenWorkerConnection) {
     constexpr uint32_t kRequests = 3;
     START_OR_SKIP(d);
     const auto cables = d.cables();
@@ -2384,7 +2384,7 @@ TEST(InterDomain, CleanupKeepsAnOpenWorkerConnection) {
 }
 
 // NOTIFY_HOST serves no worker: a close requested there waits, and is served once the cleanup forces the router.
-TEST(InterDomain, CleanupServesACloseHeldInNotifyHost) {
+TEST(InterDomainCleanup, CleanupServesACloseHeldInNotifyHost) {
     START_OR_SKIP(d);
     const auto cables = d.cables();
     ASSERT_FALSE(cables.empty()) << "no cable to domain " << d.peer;
@@ -2428,7 +2428,7 @@ TEST(InterDomain, CleanupServesACloseHeldInNotifyHost) {
 
 // A worker that opens and sends while its router waits in NOTIFY_HOST fills its channel and stalls; once the cleanup
 // forces the router, its open is served and every packet it sends is dropped and counted.
-TEST(InterDomain, CleanupServesAnOpenHeldInNotifyHost) {
+TEST(InterDomainCleanup, CleanupServesAnOpenHeldInNotifyHost) {
     START_OR_SKIP(d);
     const auto cables = d.cables();
     ASSERT_FALSE(cables.empty()) << "no cable to domain " << d.peer;
@@ -2482,7 +2482,7 @@ TEST(InterDomain, CleanupServesAnOpenHeldInNotifyHost) {
 }
 
 // A worker connected across a healthy disconnect and reconnect at both ends keeps a working channel.
-TEST(InterDomain, WorkerKeepsItsConnectionAcrossADisconnect) {
+TEST(InterDomainCleanup, WorkerKeepsItsConnectionAcrossADisconnect) {
     constexpr uint32_t kRequests = 2;
     START_OR_SKIP(d);
     const auto cables = d.cables();

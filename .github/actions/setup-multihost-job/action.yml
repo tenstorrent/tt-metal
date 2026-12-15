@@ -186,6 +186,7 @@ runs:
         MAX_RECOVERY_ATTEMPTS: ${{ inputs.max-recovery-attempts }}
         CABLING_DESCRIPTOR_PATH: ${{ inputs.cabling-descriptor-path }}
         DEPLOYMENT_DESCRIPTOR_PATH: ${{ inputs.deployment-descriptor-path }}
+        JOB_CHECK_RUN_ID: ${{ job.check_run_id }}
         # Pinned to the tarball alone: the validation binary is a cmake build-tree
         # executable, so it must not pick up the wheel's separately-compiled copies that
         # the previous step puts ahead of it for the test itself.

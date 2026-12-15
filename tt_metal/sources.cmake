@@ -21,6 +21,8 @@ set(TT_METAL_PUBLIC_API
     api/tt-metalium/workload/legacy/circular_buffer_config.hpp
     api/tt-metalium/workload/legacy/circular_buffer_constants.h
     api/tt-metalium/discovery/cluster.hpp
+    api/tt-metalium/discovery/metal_device_properties.hpp
+    api/tt-metalium/discovery/metal_env.hpp
     api/tt-metalium/execution/command_list.hpp
     api/tt-metalium/data_formats/tile_constants.hpp
     api/tt-metalium/vocabulary/core_coord.hpp
@@ -39,13 +41,13 @@ set(TT_METAL_PUBLIC_API
     api/tt-metalium/experimental/mesh_device_properties.hpp
     api/tt-metalium/experimental/mesh_workload_runtime_args.hpp
     api/tt-metalium/experimental/trace_allocation_tracker.hpp
-    api/tt-metalium/experimental/context/metal_env.hpp
     api/tt-metalium/experimental/core_subset_write/buffer_write.hpp
     api/tt-metalium/experimental/core_subset_write/mesh_command_queue.hpp
     api/tt-metalium/experimental/core_subset_write/tensor.hpp
     api/tt-metalium/experimental/device.hpp
     api/tt-metalium/experimental/disaggregation/kv_chunk_address_table.hpp
     api/tt-metalium/experimental/dispatch_context.hpp
+    api/tt-metalium/experimental/distributed_context.hpp
     api/tt-metalium/experimental/fabric/fabric.hpp
     api/tt-metalium/experimental/fabric/fabric_edm_types.hpp
     api/tt-metalium/experimental/fabric/fabric_types.hpp
@@ -103,8 +105,10 @@ set(TT_METAL_PUBLIC_API
     api/tt-metalium/experimental/range_lockstep_allocation/memory_config.hpp
     api/tt-metalium/experimental/realtime_profiler.hpp
     api/tt-metalium/experimental/pinned_memory.hpp
+    api/tt-metalium/experimental/shard_data_transfer.hpp
     api/tt-metalium/experimental/prefetcher_pipe.hpp
     api/tt-metalium/experimental/sender_core_type.hpp
+    api/tt-metalium/experimental/kernel_cores.hpp
     api/tt-metalium/experimental/op_profiler_support.hpp
     api/tt-metalium/experimental/profiler.hpp
     api/tt-metalium/experimental/program_preparation.hpp

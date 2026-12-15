@@ -23,6 +23,7 @@
 #include "ttnn/operations/eltwise/unary/common/unary_op_utils.hpp"
 #include "ttnn/operations/sliding_window/sliding_window.hpp"
 #include "ttnn/tensor/types.hpp"
+#include "ttnn/tensor/tensor_utils.hpp"
 #include <tt-logger/tt-logger.hpp>
 #include <tt-metalium/utils/work_split.hpp>
 #include <tt-metalium/data_formats/tile_constants.hpp>
@@ -524,7 +525,7 @@ tt::tt_metal::ProgramDescriptor build_program_descriptor_sharded(
     const uint32_t in0_num_blocks_w = conv_act_c_blocks * num_blocks_act_w;
 
     // weight
-    tt::tt_metal::Buffer* weights_buffer = b.buffer();
+    const auto& weights_tensor = b.mesh_tensor();
 
     // bias
     tt::tt_metal::Buffer* bias_buffer = nullptr;
@@ -1052,8 +1053,8 @@ tt::tt_metal::ProgramDescriptor build_program_descriptor_sharded(
             split_reader_args.end(), activation_reuse_dummy_args.begin(), activation_reuse_dummy_args.end());
     }
     writer_compile_time_args.insert(writer_compile_time_args.end(), split_reader_args.begin(), split_reader_args.end());
-    tt::tt_metal::TensorAccessorArgs(b.buffer()).append_to(writer_compile_time_args);
-    tt::tt_metal::TensorAccessorArgs(bias ? bias->buffer() : nullptr).append_to(writer_compile_time_args);
+    tt::tt_metal::TensorAccessorArgs(b.mesh_tensor()).append_to(writer_compile_time_args);
+    tt::tt_metal::TensorAccessorArgs(ttnn::as_optional_mesh_tensor(bias)).append_to(writer_compile_time_args);
 
     const bool check_skip_compute = input_cores != output_cores;
 
@@ -1349,7 +1350,7 @@ tt::tt_metal::ProgramDescriptor build_program_descriptor_sharded(
                 bias_ntiles);
 
             KernelDescriptor::RTArgList sender_rt_args;
-            sender_rt_args.push_back(weights_buffer);  // 0: weight buffer address (Buffer* binding)
+            sender_rt_args.push_back(weights_tensor);  // 0: weight buffer address (Buffer* binding)
             if (bias_buffer != nullptr) {
                 sender_rt_args.push_back(bias_buffer);  // 1: bias buffer address (Buffer* binding)
             } else {
