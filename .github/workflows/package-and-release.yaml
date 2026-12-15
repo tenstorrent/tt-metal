@@ -663,6 +663,92 @@ jobs:
 
           echo "Successfully converted release $TAG_VERSION to prerelease"
 
+  # Scans the .deb files of this run for secrets (Cycode), then publishes them to
+  # Cloudsmith with the shared action package-publish (OIDC, no stored key).
+  # Runs only after the GitHub release of this run is published, and uses the
+  # same package artifacts (no rebuild). No other job needs this job, so it does
+  # not block or delay the release. One leg per Ubuntu build: each leg sends only
+  # the files of its build to its distribution.
+  publish-to-cloudsmith:
+    name: Publish to Cloudsmith (${{ matrix.distribution }})
+    needs: [create-tag, convert-draft-to-prerelease]
+    if: ${{ !cancelled() && !inputs.dry-run && needs.convert-draft-to-prerelease.result == 'success' }}
+    runs-on: ubuntu-24.04
+    # Scan limit 60 min + Cloudsmith wait 30 min + about 30 min for the
+    # download, the Cycode install, the unpack and the upload (about 240 MB).
+    timeout-minutes: 120
+    permissions:
+      id-token: write # Cloudsmith and Cycode sign-in with OIDC
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - ubuntu: "22.04"
+            distribution: ubuntu/jammy
+          - ubuntu: "24.04"
+            distribution: ubuntu/noble
+    steps:
+      - name: Choose the Cloudsmith repository
+        id: target
+        env:
+          VERSION: ${{ needs.create-tag.outputs.version }}
+        run: |
+          # X.Y.Z (final release) goes to main. main never replaces a package.
+          # X.Y.Z-suffix (rc and nightly dev) goes to testing. A second dev run on
+          # the same day gets the same version (the tag moves), and a re-run repeats
+          # the version, so testing replaces the package.
+          if [[ "${VERSION}" =~ ^v?[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            repository=main
+            republish=false
+          elif [[ "${VERSION}" =~ ^v?[0-9]+\.[0-9]+\.[0-9]+-[0-9A-Za-z.-]+$ ]]; then
+            repository=testing
+            republish=true
+          else
+            echo "::error::Version '${VERSION}' is not X.Y.Z or X.Y.Z-suffix."
+            exit 1
+          fi
+          echo "repository=${repository}" >> "${GITHUB_OUTPUT}"
+          echo "republish=${republish}" >> "${GITHUB_OUTPUT}"
+          echo "Cloudsmith repository: ${repository} (republish: ${republish})"
+
+      - name: Download the packages of the Ubuntu ${{ matrix.ubuntu }} build
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          pattern: packages-ubuntu-${{ matrix.ubuntu }}-amd64-*
+          path: packages
+          merge-multiple: true
+
+      - name: List the files that are not published
+        env:
+          UBUNTU: ${{ matrix.ubuntu }}
+        run: |
+          # Only tt-metalium* and tt-nn* go to Cloudsmith (the names in Cloudsmith main today).
+          shopt -s nullglob
+          for f in packages/*; do
+            name="${f##*/}"
+            case "${name}" in
+              tt-metalium*"~ubuntu${UBUNTU}_amd64.deb" | tt-nn*"~ubuntu${UBUNTU}_amd64.deb") ;;
+              *) echo "Not published to Cloudsmith: ${name}" ;;
+            esac
+          done
+
+      - name: Scan and publish to Cloudsmith
+        uses: tenstorrent/.github/actions/package-publish@package-publish-v1.0.0 # immutable release
+        with:
+          # The ~ubuntu<version> part of the package version keeps the two builds apart.
+          files: |
+            packages/tt-metalium*~ubuntu${{ matrix.ubuntu }}_amd64.deb
+            packages/tt-nn*~ubuntu${{ matrix.ubuntu }}_amd64.deb
+          repository: ${{ steps.target.outputs.repository }}
+          republish: ${{ steps.target.outputs.republish }}
+          deb-distributions: ${{ matrix.distribution }}
+          service-account: tt-github-action
+          # The largest file (tt-metalium-jit) is about 145 MB. The default 600 s
+          # can be short for Cloudsmith to process it; 1800 s keeps the publish
+          # well inside the 2-hour Cloudsmith token.
+          sync-timeout-seconds: "1800"
+          cycode-client-id: ${{ vars.CYCODE_CLIENT_ID }}
+
   check-stable-for-new-commits:
     runs-on: ubuntu-latest
     #Only run on schedule or main branch pushes
