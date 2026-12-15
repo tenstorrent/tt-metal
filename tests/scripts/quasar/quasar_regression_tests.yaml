@@ -1023,6 +1023,13 @@ unit_tests_llk:
     env:
       TT_METAL_SLOW_DISPATCH_MODE: 1
 
+  # Exact exp on the columns of a Float32 tile unpacked straight into a 32-bit dest.
+  - filter: "LLKMeshDeviceFixture.TensixSfpuExpExactColumnFp32"
+    config: 1x3
+    back2back: true
+    env:
+      TT_METAL_SLOW_DISPATCH_MODE: 1
+
   # Typecast pairs that do not hit the in-test skip (UInt8, Int16, or a
   # non-Float32 input packed to Int32).
   - filter: "*Float16_b_to_Float32*:*Float16_b_to_MxFp8P*:*Float16_b_to_MxFp8R*:*Float32_to_Float16_b*:*Float32_to_Int32*:*Float32_to_MxFp8P*:*Float32_to_MxFp8R*:*Int32_to_Float16_b*:*Int32_to_Float32*:*Int32_to_MxFp8P*:*Int32_to_MxFp8R*:*MxFp8P_to_Float16_b*:*MxFp8P_to_Float32*:*MxFp8R_to_Float16_b*:*MxFp8R_to_Float32*"
@@ -1040,26 +1047,28 @@ unit_tests_llk:
     env:
       TT_METAL_SLOW_DISPATCH_MODE: 1
 
-  # Transpose WH on LLKMeshDeviceFixture. TransposeWHDest skips on Quasar;
-  # the dest variants are QuasarTransposeWHDest* on LLKQuasarMeshDeviceSingleCardFixture.
-  - filter: "LLKMeshDeviceFixture.TensixComputeTransposeWH:LLKMeshDeviceFixture.TensixComputeTransposeWHShortInit"
+  # Transpose WH on LLKMeshDeviceFixture, including transpose in dest after a
+  # datacopy through SrcA. The unpack-to-dest variants are QuasarTransposeWHDest*
+  # on LLKQuasarMeshDeviceSingleCardFixture.
+  - filter: "LLKMeshDeviceFixture.TensixComputeTransposeWH:LLKMeshDeviceFixture.TensixComputeTransposeWHShortInit:LLKMeshDeviceFixture.TensixComputeTransposeWHDest"
     config: 1x3
     back2back: true
     env:
       TT_METAL_SLOW_DISPATCH_MODE: 1
 
-  # Reduce on LLKMeshDeviceSingleCardFixture. Runs on Blackhole and Quasar.
-  # ReduceWTinyTiles skips on Quasar. MxFp4 column reduce is on LLKQuasarMeshDeviceSingleCardFixture.
-  - filter: "LLKMeshDeviceSingleCardFixture.TensixComputeReduceH:LLKMeshDeviceSingleCardFixture.TensixComputeReduceW:LLKMeshDeviceSingleCardFixture.TensixComputeReduceHW:LLKMeshDeviceSingleCardFixture.TensixComputeReduceHMathOnly:LLKMeshDeviceSingleCardFixture.TensixComputeReduceWMathOnly:LLKMeshDeviceSingleCardFixture.TensixComputeReduceHWMathOnly"
+  # Reduce on LLKMeshDeviceSingleCardFixture. Runs on Blackhole and Quasar,
+  # including a row reduce of 16x32 tiles. MxFp4 column reduce is on
+  # LLKQuasarMeshDeviceSingleCardFixture.
+  - filter: "LLKMeshDeviceSingleCardFixture.TensixComputeReduceH:LLKMeshDeviceSingleCardFixture.TensixComputeReduceW:LLKMeshDeviceSingleCardFixture.TensixComputeReduceHW:LLKMeshDeviceSingleCardFixture.TensixComputeReduceHMathOnly:LLKMeshDeviceSingleCardFixture.TensixComputeReduceWMathOnly:LLKMeshDeviceSingleCardFixture.TensixComputeReduceHWMathOnly:LLKMeshDeviceSingleCardFixture.TensixComputeReduceWTinyTiles"
     config: 1x3
     back2back: true
     env:
       TT_METAL_SLOW_DISPATCH_MODE: 1
 
   # Eltwise binary on LLKMeshDeviceFixtureSlowDispatchOnly. Single-tile,
-  # multi-tile, dest-acc, and with-dest-reuse. Skipped on Quasar: dest-reuse
-  # directions, col broadcast, and tiny-tile row broadcast.
-  - filter: "*TensixBinaryComputeSingleCoreSingleTile*:*TensixBinaryComputeSingleCoreMultiTileAdd*:*TensixBinaryComputeSingleCoreMultiTileSub*:*TensixBinaryComputeSingleCoreMultiTileMul*"
+  # multi-tile, dest-acc, with-dest-reuse, and dest reuse through SrcA and
+  # SrcB. Skipped on Quasar: col broadcast and tiny-tile row broadcast.
+  - filter: "*TensixBinaryComputeSingleCoreSingleTile*:*TensixBinaryComputeSingleCoreMultiTileAdd*:*TensixBinaryComputeSingleCoreMultiTileSub*:*TensixBinaryComputeSingleCoreMultiTileMul*:*TensixBinaryComputeSingleCoreMultiTileDestReuseDirections"
     config: 1x3
     back2back: true
     env:
@@ -1074,8 +1083,7 @@ unit_tests_llk:
     env:
       TT_METAL_SLOW_DISPATCH_MODE: 1
 
-  # copy_block / pack_block on LLKMeshDeviceFixture. Quasar returns after the
-  # first sync mode; the test still runs.
+  # copy_block / pack_block on LLKMeshDeviceFixture, every dest mode.
   - filter: "LLKMeshDeviceFixture.TensixComputeCopyBlockMultiple:LLKMeshDeviceFixture.TensixComputeCopyBlockComputeBottleneck:LLKMeshDeviceFixture.TensixComputeCopyPackBlockMultiple:LLKMeshDeviceFixture.TensixComputeCopyPackBlockComputeBottleneck"
     config: 1x3
     back2back: true
