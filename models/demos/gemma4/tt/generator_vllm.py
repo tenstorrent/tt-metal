@@ -739,6 +739,7 @@ class Gemma4ForCausalLM(ChunkedPrefillPageTableGuardMixin, HybridAttentionForCau
         # cannot derive the resume offset alignment and must be told it. Same pin
         # align_num_cached_tokens_to_sdpa applies locally.
         "resumed_prefill_token_alignment": SDPA_CHUNK_ALIGN,
+        "max_device_top_k": 32,  # Benchmark only: do not silently clamp wide draws.
         "supports_sample_on_device": True,
         "supports_device_grammar": True,
         # prefill_forward_text routes a nonzero start_pos to the chunked SDPA and

@@ -1260,7 +1260,11 @@ class ChunkedPrefillPageTableGuardMixin:
         page_table = kwargs.get("page_table")
         if page_table is None and len(args) >= 2:
             page_table = args[1]
-        self._activate_sequential_per_layer_row(page_table)
+        # prefill_forward_single_user_text already selected the user's row before
+        # splitting the prompt. Every traced chunk must reuse that same row.
+        force_chunk_pt = bool(kwargs.pop("force_chunk_page_table", False))
+        if not force_chunk_pt:
+            self._activate_sequential_per_layer_row(page_table)
         # Refresh before capture *and* replay so the writer kernel sees the
         # current request's real length (trace binds the buffer address; this
         # updates its contents out-of-trace).
@@ -1280,7 +1284,6 @@ class ChunkedPrefillPageTableGuardMixin:
         # slicing — leave it alone there.
         # Traced multi-chunk always needs the full mapping so every chunk
         # (including sp0) builds a ``chunk_page_table`` for absolute fill.
-        force_chunk_pt = bool(kwargs.pop("force_chunk_page_table", False))
         if not force_chunk_pt:
             # GEMMA4_PREFILL_PAD_BUCKETS: the single-chunk call at Gemma 4's bucket (the chunk walk's chunks are
             # whole buckets and keep the chunk's key)
