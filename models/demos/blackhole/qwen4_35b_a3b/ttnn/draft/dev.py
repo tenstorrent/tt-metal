@@ -16,3 +16,14 @@ def open_dev(trace_mb: int = 0):
 
 def close_dev(dev):
     (ttnn.close_mesh_device if isinstance(dev, ttnn.MeshDevice) else ttnn.close_device)(dev)
+
+
+def open_ring(trace_mb: int = 0, l1_small: int = 4096, chips: int = 4):
+    """The real 1 x ``chips`` ring the verify model runs on (``demo/decode_demo.open_ring``): FABRIC_1D_RING, l1_small for the CCL semaphores. Close with ``close_ring``."""
+    ttnn.set_fabric_config(ttnn.FabricConfig.FABRIC_1D_RING)
+    return ttnn.open_mesh_device(ttnn.MeshShape(1, chips), trace_region_size=trace_mb << 20, l1_small_size=l1_small)
+
+
+def close_ring(mesh):
+    ttnn.close_mesh_device(mesh)
+    ttnn.set_fabric_config(ttnn.FabricConfig.DISABLED)

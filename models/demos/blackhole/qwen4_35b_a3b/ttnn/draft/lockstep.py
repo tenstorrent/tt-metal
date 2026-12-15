@@ -9,20 +9,28 @@ by (value desc, id asc) (the production tie rule; a fused two-stage top-k replac
 
 from __future__ import annotations
 
+import numpy as np
 import torch
 
 import ttnn
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.draft.dflash2 import DRAM, RM
 
 
-def run_lockstep(ranks, ids, T):
-    """HID [1,1,32,hidden] of the block, computed by all ranks in lockstep (rank 0's copy returned; every rank holds the same values)."""
+def sum_parts(parts):
+    """The lockstep all-reduce: sequential bf16 adds of the ranks' partials (the pessimistic ring-reduce model of ``mirror.allreduce``)."""
+    red = parts[0]
+    for p in parts[1:]:
+        red = ttnn.add(red, p, memory_config=DRAM)
+    return red
+
+
+def run_lockstep(ranks, ids, T, reduce=sum_parts):
+    """HID [1,1,32,hidden] of the block, computed by all ranks in lockstep (rank 0's copy returned; every rank holds the same values). ``reduce(parts)``: the all-reduce of the ranks' partials (a mesh drafter: one SPMD
+    rank, ``ttnn.all_reduce`` of its partial)."""
     gens = [r.block_steps(ids, T) for r in ranks]
     parts = [next(g) for g in gens]
     while True:
-        red = parts[0]
-        for p in parts[1:]:
-            red = ttnn.add(red, p, memory_config=DRAM)
+        red = reduce(parts)
         nxt, done = [], []
         for g in gens:
             try:
@@ -33,6 +41,28 @@ def run_lockstep(ranks, ids, T):
             assert len(done) == len(gens), "ranks yielded a different number of all-reduces"
             return done[0]
         parts = nxt
+
+
+def merge_candidates(vals, ids, topk):
+    """The host merge of the tp ranks' top-k: vals / ids [n, tp * topk] (float / int64, global ids) -> (cand [n, topk] int64, val [n, topk] float) ordered by (value desc, id asc), the production tie rule."""
+    v, i = torch.as_tensor(vals).float().numpy(), torch.as_tensor(ids).to(torch.int64).numpy()
+    order = np.lexsort((i, -v), axis=-1)[:, :topk]  # primary key last: value descending, then id ascending
+    return (
+        torch.from_numpy(np.take_along_axis(i, order, 1)),
+        torch.from_numpy(np.take_along_axis(v, order, 1)),
+    )
+
+
+def pred_ids(anchors, cand, B, k, topk):
+    """[B * k, topk] predecessor ids of the codebook lookups: slot 0 = the anchor, slot j = the candidates of slot j - 1."""
+    return torch.cat(
+        [torch.as_tensor(anchors).reshape(B, 1, 1).expand(B, 1, topk), cand.view(B, k, topk)[:, :-1]], 1
+    ).reshape(B * k, topk)
+
+
+def local_ids(ids, lo, per):
+    """The row each rank's codebook shard (rows lo .. lo + per, then a zero row at index ``per``) answers for ``ids``: the local row of an id it owns, the zero row otherwise."""
+    return torch.where((ids >= lo) & (ids < lo + per), ids - lo, torch.full_like(ids, per))
 
 
 def selector_lockstep(ranks, hid, anchors, k, read=True):
@@ -46,25 +76,16 @@ def selector_lockstep(ranks, hid, anchors, k, read=True):
         v, i = ttnn.topk(r.mm(rows, r.head), k=cfg.topk, dim=-1, largest=True, sorted=True)
         vals_all.append(ttnn.to_torch(v).reshape(n, cfg.topk).float())
         ids_all.append(ttnn.to_torch(i).reshape(n, cfg.topk).to(torch.int64) + r.s.vocab_lo)
-    vals, ids = torch.cat(vals_all, 1), torch.cat(ids_all, 1)  # [n, tp * 16]
-    cand = torch.zeros(n, cfg.topk, dtype=torch.int64)
-    val = torch.zeros(n, cfg.topk)
-    for row in range(n):
-        order = sorted(range(vals.shape[1]), key=lambda j: (-float(vals[row, j]), int(ids[row, j])))[: cfg.topk]
-        cand[row], val[row] = ids[row, order], vals[row, order]
+    cand, val = merge_candidates(torch.cat(vals_all, 1), torch.cat(ids_all, 1), cfg.topk)
     dev = r0.dev
     cand_t = ttnn.from_torch(cand.to(torch.int32), dtype=ttnn.uint32, layout=RM, device=dev, memory_config=DRAM)
     vals_t = r0.up(val.reshape(1, 1, n, cfg.topk).to(torch.bfloat16))
-    pred = torch.cat(
-        [torch.as_tensor(anchors).reshape(B, 1, 1).expand(B, 1, cfg.topk), cand.view(B, k, cfg.topk)[:, :-1]], 1
-    ).reshape(n, cfg.topk)
+    pred = pred_ids(anchors, cand, B, k, cfg.topk)
 
     def gathered(table_of, ids_):
         acc = None
         for r in ranks:  # each rank's shard answers the ids it owns, the others hit its zero row (index vocab_per)
-            lo, per = r.s.vocab_lo, r.s.vocab_per
-            local = torch.where((ids_ >= lo) & (ids_ < lo + per), ids_ - lo, torch.full_like(ids_, per))
-            g = r._gather(table_of(r), local)
+            g = r._gather(table_of(r), local_ids(ids_, r.s.vocab_lo, r.s.vocab_per))
             acc = g if acc is None else ttnn.add(acc, g, memory_config=DRAM)
         return acc
 

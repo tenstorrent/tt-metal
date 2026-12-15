@@ -20,11 +20,11 @@ Contract (``ttnn/dfl/iface.py`` I3 / I4 / I6, FROZEN; this file only USES it):
   below p0 (an empty ring is *invisible*, not zero keys: ``ring.vis_mask(lo)``).  ``reset_lane`` = lane release: DLEN = 0.
 * nothing is allocated per round: every per-round table is a persistent device tensor rewritten in place by ``stage_round`` (``copy_host_to_device_tensor``, the only H2D traffic), so the
   append + block of one round replay from a trace.  The selector merge of the tp ranks and the walk read are host-visible in ``LockstepDrafter`` (one chip, tp ranks in lockstep = the G-E1 arrangement);
-  the mesh drafter replaces them by the device top-k merge (K-E phase 2 status).
+  ``mesh.MeshDrafter`` (K-E phase 3) keeps the host merge of the per-chip top-16 lists (one small round trip per round; a device merge kernel is its next step) and traces the rest.
 * DEFAULT CONFIG (G-E2b, silicon, one rank per chip, traced): ``dflash2f.FusedOpts()`` = "v3": explicit 1D-mcast weight matmuls (``mm_tiles`` 32), the [32, 2048] rms_norm sharded over 16 cores, the selector's lm_head in
   bfloat8_b (the target's production head).  Round (append + block + selector) 3.159 ms traced, D = 3.315 ms with the host remainder (``stage_round`` H2D, the selector merge); ``FusedOpts.v0()`` = the pre-profile round
   (4.331 ms).  The bfp8 head moves the proposals (CPU measurement: proposals equal to the CPU trajectories 0.906 vs 0.913, AL 3.526 vs 3.531); the numerics gate on silicon is ``ke_ge3b_window.sh`` (per-layer PCC v3 vs v0).
-  ``LockstepDrafter`` runs the tp ranks one after the other on ONE chip: its wall is ~tp x the per-rank figure (the G-E2b D is per rank on its own chip: the mesh drafter, tp ranks on tp chips with a CCL all-reduce, is K-E phase 3).
+  ``LockstepDrafter`` runs the tp ranks one after the other on ONE chip: its wall is ~tp x the per-rank figure (the G-E2b D is per rank on its own chip: ``mesh.MeshDrafter`` = tp ranks on tp chips of the verify mesh with a CCL all-reduce is K-E phase 3: D estimate 3.6-3.9 ms [E] with the host merge, ~3.5 with a device merge).
 """
 
 from __future__ import annotations
@@ -91,21 +91,21 @@ class DraftOutput:
     """The proposals of one round, still on device: ``words`` uint32 [1, 1, 1, 32] (word ``j B + u`` = proposal ``j + 1`` of lane u, compact layout of the D2H buffer); ``read()`` syncs and returns
     ``(draft_token_ids [B, K] int32, num_valid [B] int32)`` after ``iface.check_draft_output``."""
 
-    def __init__(self, words, B: int, k: int, live):
-        self.words, self.B, self.k, self.live = words, B, k, np.asarray(live, bool)
+    def __init__(self, words, B: int, k: int, live, rd=None):
+        self.words, self.B, self.k, self.live, self.rd = words, B, k, np.asarray(live, bool), rd or ttnn.to_torch
         self.num_valid = np.where(self.live, k, 0).astype(
             np.int32
         )  # a live lane's K proposals are always valid (the walk always emits K ids); a dead lane's are dummies
 
     def read(self):
-        w = ttnn.to_torch(self.words).reshape(-1).to(torch.int64) & 0xFFFFFFFF
+        w = self.rd(self.words).reshape(-1).to(torch.int64) & 0xFFFFFFFF
         d = w[: self.k * self.B].reshape(self.k, self.B).t().contiguous().numpy().astype(np.int32)
         iface.check_draft_output(iface.Cfg(self.B, self.k), d, self.num_valid)
         return d, self.num_valid.copy()
 
 
 class Drafter:
-    """The interface (documented in the module docstring); implementations: ``LockstepDrafter`` (one chip, tp ranks in lockstep); the mesh drafter is K-E phase 2's next step."""
+    """The interface (documented in the module docstring); implementations: ``LockstepDrafter`` (one chip, tp ranks in lockstep) and ``mesh.MeshDrafter`` (K-E phase 3: one SPMD rank object on the verify model's 1 x tp mesh, ``ttnn.all_reduce`` on the ring, per-chip top-16 + a small host merge, two traces per round)"""
 
     B: int
     cfg: object
@@ -232,8 +232,12 @@ class LockstepDrafter(Drafter):
         ids[:, 0] = torch.as_tensor(x)
         for r in self.ranks:
             r.stage_round(T, ids.reshape(-1))
-        hid = self._block(taps)
-        words = selector_lockstep(self.ranks, hid, x, k, read=False)
-        self.last_hid = hid  # the block's hidden [1, 1, 32, hidden] (tests / the G-E1 style PCC checks read it)
+        words = self._round(taps, x, k)
         self.dlen += adv
-        return DraftOutput(words, B, k, live)
+        return DraftOutput(words, B, k, live, self.ranks[0].place.read)
+
+    def _round(self, taps, x, k):
+        """The device part of a round after ``stage_round``: block + selector -> the device words of the walk (the seam ``MeshDrafter`` replaces: all-reduce, merge, traces)."""
+        hid = self._block(taps)
+        self.last_hid = hid  # the block's hidden [1, 1, 32, hidden] (tests / the G-E1 style PCC checks read it)
+        return selector_lockstep(self.ranks, hid, x, k, read=False)

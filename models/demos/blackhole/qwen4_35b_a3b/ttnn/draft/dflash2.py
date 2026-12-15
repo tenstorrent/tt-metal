@@ -27,6 +27,7 @@ import torch
 import ttnn
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.draft import ring as R
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.draft.config import LANE_ROWS, DraftConfig
+from models.demos.blackhole.qwen4_35b_a3b.ttnn.draft.place import PerRank, Single, cat
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.draft.weights import RankShard
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.fused.draft_walk import DraftWalk
 
@@ -92,9 +93,14 @@ class DraftTT:
         lm_head_shard: torch.Tensor,
         allreduce=None,
         head_dtype=BF16,
+        place=None,
     ):
-        """rank: ``weights.shard_weights`` output (torch, bf16); embed [vocab, hidden] bf16 (the target's table); lm_head_shard [vocab_per, hidden]."""
-        s = rank.shard
+        """rank: ``weights.shard_weights`` output (torch, bf16); embed [vocab, hidden] bf16 (the target's table); lm_head_shard [vocab_per, hidden].
+        ``place`` (``draft/place.py``): where the tensors live (default one device); with a ``Mesh`` / ``ViewRank`` placement ``rank`` is ``place.stack_ranks(...)`` and ``lm_head_shard`` a ``PerRank``.
+        """
+        self.place = place or Single(dev)
+        shards = getattr(rank, "shards", None)
+        s = shards[self.place.view] if shards and self.place.view is not None else rank.shard
         if s.kv_heads != 1:
             raise ValueError("DraftTT is the per-rank program of the TP design: exactly one KV head per rank")
         self.dev, self.cfg, self.s, self.lanes, self.rank = dev, cfg, s, lanes, rank
@@ -121,20 +127,12 @@ class DraftTT:
         self.g_hidden_norm, self.g_norm = self._gamma(rank.hidden_norm), self._gamma(rank.norm)
         self.sel_proj = self._t(rank.sel_proj)
         self.embed = (
-            embed
-            if isinstance(embed, ttnn.Tensor)
-            else ttnn.from_torch(
-                embed.to(torch.bfloat16).clone(), dtype=BF16, layout=RM, device=dev, memory_config=DRAM
-            )
+            embed if isinstance(embed, ttnn.Tensor) else self.place.put(embed.to(torch.bfloat16).clone(), BF16, RM)
         )  # ranks of one chip share it
         self.head = self._t(lm_head_shard.t().contiguous(), head_dtype)  # [hidden, vocab_per]
         zero = torch.zeros(1, cfg.rank, dtype=torch.bfloat16)  # row vocab_per = zero row (ids of other ranks' shards)
-        self.pred_cb = ttnn.from_torch(
-            torch.cat([rank.pred_cb, zero]), dtype=BF16, layout=RM, device=dev, memory_config=DRAM
-        )
-        self.succ_cb = ttnn.from_torch(
-            torch.cat([rank.succ_cb, zero]), dtype=BF16, layout=RM, device=dev, memory_config=DRAM
-        )
+        self.pred_cb = self.place.put(cat([rank.pred_cb, zero]), BF16, RM)
+        self.succ_cb = self.place.put(cat([rank.succ_cb, zero]), BF16, RM)
         self._sel = {}
         self.L = []
         for ls in rank.layers:
@@ -170,12 +168,12 @@ class DraftTT:
 
     # ------------------------------------------------------------------------------------------------------------------------------- helpers
     def _t(self, x, dtype=BF16):
-        """torch -> TILE tensor on the device, leading dims padded to 4-D (a 3-D / 2-D tensor is the trailing dims of ``[1, 1, ., .]``)."""
+        """torch (or ``PerRank``) -> TILE tensor on the device, leading dims padded to 4-D (a 3-D / 2-D tensor is the trailing dims of ``[1, 1, ., .]``)."""
         if dtype == BF16 and x.dtype != torch.bfloat16:
             x = x.to(torch.bfloat16)
         while x.dim() < 4:
             x = x.unsqueeze(0)
-        return ttnn.from_torch(x.contiguous(), dtype=dtype, layout=TILE, device=self.dev, memory_config=DRAM)
+        return self.place.put(x.contiguous(), dtype, TILE)
 
     def _gamma(self, g):
         return ttnn.from_torch(
@@ -352,11 +350,19 @@ class DraftTT:
         ttnn.deallocate(ctxh)
 
     def load_ring(self, hr: "R.HostRing"):
-        """Bulk-load the context window from a host ring (``mirror.fill`` / a prefill hook computed it): K, V [layers, lanes, RS, 1, hd] -> the device rings. The chip-side bulk
+        """Bulk-load the context window from a host ring (``mirror.fill`` / a prefill hook computed it; a LIST of one per device for the SPMD rank): K, V [layers, lanes, RS, 1, hd] -> the device rings. The chip-side bulk
         write of the same thing (prefill tap hook, plan 2.4) is phase 2; D5 appends stay on the device path."""
+        hrs = (
+            list(hr) if isinstance(hr, (list, tuple)) else None
+        )  # the SPMD rank of a mesh: one host ring per device (PerRank upload)
+        mk = lambda name, l: (  # noqa: E731
+            PerRank([getattr(h, name)[l].permute(0, 2, 1, 3).contiguous() for h in hrs])
+            if hrs
+            else getattr(hr, name)[l].permute(0, 2, 1, 3).contiguous()
+        )
         for l in range(self.cfg.layers):
-            self.ringK[l] = self._t(hr.K[l].permute(0, 2, 1, 3).contiguous())
-            self.ringV[l] = self._t(hr.V[l].permute(0, 2, 1, 3).contiguous())
+            self.ringK[l] = self._t(mk("K", l))
+            self.ringV[l] = self._t(mk("V", l))
 
     def upload_ctx(self, T):
         return dict(cos=self.up(T.ctx_cos), sin=self.up(T.ctx_sin), hit=self.up(T.ctx_hit), keep=self.up(T.ctx_keep))
@@ -443,16 +449,21 @@ class DraftTT:
         trans = ttnn.to_torch(trans).reshape(B * k, cfg.topk, cfg.topk).float()
         return cand, val * cfg.mult, trans
 
-    def select_rows(self, hid, k):
-        """The K proposal rows (j = 1..k) of every lane out of HID [1,1,32,hidden] -> [1,1,B*k,hidden] (a 0/1 selection matmul: exact)."""
+    def prep_k(self, k):
+        """The persistent selection matrix of a compiled K (a traced round must not allocate: call before any capture)."""
         B = self.lanes
-        if k not in self._sel:  # one persistent selection matrix per compiled K (a traced round must not allocate)
+        if k not in self._sel:
             sel = torch.zeros(B * k, self.n)
             for u in range(B):
                 for j in range(k):
                     sel[u * k + j, u * LANE_ROWS + 1 + j] = 1.0
             self._sel[k] = self.up(sel)
-        return ttnn.matmul(self._sel[k], hid, dtype=BF16, memory_config=DRAM, compute_kernel_config=self.ckc)
+        return self._sel[k]
+
+    def select_rows(self, hid, k, out=None):
+        """The K proposal rows (j = 1..k) of every lane out of HID [1,1,32,hidden] -> [1,1,B*k,hidden] (a 0/1 selection matmul: exact); ``out``: a persistent tensor to write them into."""
+        kw = {} if out is None else dict(optional_output_tensor=out)
+        return ttnn.matmul(self.prep_k(k), hid, dtype=BF16, memory_config=DRAM, compute_kernel_config=self.ckc, **kw)
 
     def propose_device(self, hid, anchors, k, read=True):
         """The whole selector as ONE batched pass + ONE single-core walk op (no host step): hid [1,1,32,hidden] -> proposals torch [B, k].
@@ -492,13 +503,14 @@ class DraftTT:
         edge matmul, bf16 round, unary add, the walk op."""
         cfg, B = self.cfg, self.lanes
         rows_n = B * k
-        c3 = ttnn.reshape(cand, (B, k, cfg.topk))
-        anc = self._anchors(anchors)
-        pred = anc if k == 1 else ttnn.concat([anc, ttnn.slice(c3, (0, 0, 0), (B, k - 1, cfg.topk))], dim=1)
-        pred = ttnn.reshape(pred, (rows_n, cfg.topk))
-        pc, sc = (
-            pc_sc if pc_sc is not None else (self._gather(self.pred_cb, pred), self._gather(self.succ_cb, cand))
-        )  # [1,rows,16,rank] each
+        if pc_sc is None:  # (the tp callers gathered already: no pred ids to build)
+            c3 = ttnn.reshape(cand, (B, k, cfg.topk))
+            anc = self._anchors(anchors)
+            pred = anc if k == 1 else ttnn.concat([anc, ttnn.slice(c3, (0, 0, 0), (B, k - 1, cfg.topk))], dim=1)
+            pred = ttnn.reshape(pred, (rows_n, cfg.topk))
+            pc, sc = self._gather(self.pred_cb, pred), self._gather(self.succ_cb, cand)
+        else:
+            pc, sc = pc_sc  # [1,rows,16,rank] each
         hp = ttnn.to_layout(
             ttnn.reshape(ttnn.to_layout(self.mm(rows, self.sel_proj), RM), (1, rows_n, 1, cfg.rank)), TILE
         )
@@ -518,7 +530,7 @@ class DraftTT:
         ).run()  # rebuilt per call (the buffers are the call's); ``read=False`` returns the DEVICE words [1, 1, 1, 32] uint32 (word j B + u = proposal j + 1 of lane u)
         if not read:
             return out
-        words = ttnn.to_torch(out).reshape(-1).to(torch.int64) & 0xFFFFFFFF
+        words = self.place.read(out).reshape(-1).to(torch.int64) & 0xFFFFFFFF
         return words[: k * B].reshape(k, B).t().contiguous()
 
     def _gather(self, table, ids):

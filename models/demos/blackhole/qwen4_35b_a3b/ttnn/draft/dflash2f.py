@@ -17,6 +17,7 @@ import ttnn
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.draft import ring as R
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.draft.config import LANE_ROWS
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.draft.dflash2 import BF16, DRAM, FP32, RM, TILE, DraftTT, RoundTables
+from models.demos.blackhole.qwen4_35b_a3b.ttnn.draft.place import cat
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.fused.draft_ring import POS_WORDS, DraftRingWrite
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.fused.dyn_conv import DynConv
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.fused.head_shuffle import HeadShuffle
@@ -114,7 +115,7 @@ class DraftFused(DraftTT):
             self.F.append(
                 dict(
                     wqv=self._t(
-                        torch.cat([ls.w_qkv[:, :qd_], ls.w_qkv[:, qd_ + cfg.hd :]], 1)
+                        cat([ls.w_qkv[:, :qd_], ls.w_qkv[:, qd_ + cfg.hd :]], 1)
                     ),  # q | v of ONE matmul (k has its own: norm + rope)
                     a_kp=self._t(ls.a_kp),
                     m_kp=self._t(ls.m_kp),
