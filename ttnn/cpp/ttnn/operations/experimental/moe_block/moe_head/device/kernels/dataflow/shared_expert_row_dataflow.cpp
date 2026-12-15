@@ -441,8 +441,10 @@ void process_row_block(const RowDataflowArgs& args, uint32_t block) {
             }
             // segment-major: each segment (own first, then as each lands) through every pass before the next
             for (uint32_t shard = 0; shard < shards; ++shard) {
-                bool need_ready = false;
                 for (uint32_t pass = 0; pass < gate_up_passes; ++pass) {
+                    // Only the first pass consumes arrival credits. An owner absent from
+                    // its last group must not carry a pending wait into the next pass.
+                    bool need_ready = false;
                     if constexpr (latent_enabled && gate_up_holds_dest) {
                         if (shard + 1 == shards && latent_pending &&
                             cb_pages_available_at_front(latent_cb, (chunk + 1) * latent_pages)) {
