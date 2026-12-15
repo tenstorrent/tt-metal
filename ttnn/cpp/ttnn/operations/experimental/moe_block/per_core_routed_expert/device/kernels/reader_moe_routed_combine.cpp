@@ -241,12 +241,17 @@ void kernel_main() {
         // this W half is free again once the compute kernel popped the tile two before
         const uint32_t half_w = n % 2;
         uint32_t* pair_at = pair_at_all + half_w * 32 * K;
-        cbw.reserve_back(W_PAGES);
+        {
+            DeviceZoneScopedN("CR-WRES");
+            cbw.reserve_back(W_PAGES);
+        }
         volatile tt_l1_ptr uint32_t* w_tiles = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(cbw.get_write_ptr());
+        uint32_t npairs = 0;
+        {
+        DeviceZoneScopedN("CR-WBUILD");
         for (uint32_t p = 0; p < last_pairs[half_w]; ++p) {
             w_tiles[pair_at[p]] = 0;
         }
-        uint32_t npairs = 0;
         for (uint32_t i = 0; i < tokens; ++i) {
             const uint32_t* index = reinterpret_cast<const uint32_t*>(base + o_index + i * ROW_STRIDE);
             if constexpr (PIPE && W_TILED) {
@@ -292,10 +297,14 @@ void kernel_main() {
                 }
             }
         }
+        }
         last_pairs[half_w] = npairs;
         const uint32_t kq = npairs == 0 ? 1 : (npairs + 31) / 32;
 
-        cbmeta.reserve_back(1);
+        {
+            DeviceZoneScopedN("CR-MRES");
+            cbmeta.reserve_back(1);
+        }
         *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(cbmeta.get_write_ptr()) = kq;
         asm volatile("fence" ::: "memory");
         cbmeta.push_back(1);
