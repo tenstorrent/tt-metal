@@ -48,9 +48,11 @@ inline constexpr uint32_t kEveryCoreAlike = 1u << kEveryCoreAlikeShift;  // 0x80
 inline constexpr moe_head_words::Field kLogicalX{0, 8}, kLogicalY{kLogicalX.end(), 8};
 inline constexpr moe_head_words::Field kCoordinatorNocX{kLogicalY.end(), 8},
     kCoordinatorNocY{kCoordinatorNocX.end(), 8};
-// (a released core: NoC x | y << 16)
-inline constexpr moe_head_words::Field kReleaseNocX{0, 16}, kReleaseNocY{kReleaseNocX.end(), 16};
+// One multicast rectangle in virtual NoC coordinates, inclusive of both corners.
+inline constexpr moe_head_words::Field kReleaseStartX{0, 8}, kReleaseStartY{kReleaseStartX.end(), 8},
+    kReleaseEndX{kReleaseStartY.end(), 8}, kReleaseEndY{kReleaseEndX.end(), 8};
 
+static_assert(kReleaseEndY.end() == 32, "a release rectangle fits in one word");
 static_assert(kGoWord == 80 && kCountWord == 96 && kWordsBytes == 112, "the block words' layout");
 static_assert(kCoordinatorNocY.shift == 24 && kCoordinatorNocY.end() == 32, "the coordinator word: 4 bytes");
 static_assert(kTriscBits == 0x1C, "TRISC 0 .. 2 at bits 2 .. 4");
@@ -74,19 +76,15 @@ namespace moe_head_reduce_scatter_words {
 
 using moe_head_words::Field;
 
-// (a port's matmul cores at most: its stager's per-core tables - core_read, the hand-offs seen - and a core word's
+// (a port's matmul cores at most: its stager's per-core hand-off counts and a core word's
 // index field; head_plan.cpp checks the cores a link)
 inline constexpr uint32_t kMaxPortCores = 128;
 
-// (a unit word: entry | block << 8 | half mask << 16 | zone prefix masks << 20 (4 bits a half) | pieces << 28)
-inline constexpr Field kUnitEntry{0, 8}, kUnitBlock{kUnitEntry.end(), 8}, kUnitHalfMask{kUnitBlock.end(), 2};
-inline constexpr uint32_t kUnitZonePrefixMaskShift = 20, kUnitZonePrefixMaskBits = 4;
-constexpr Field unit_zone_prefix_mask(uint32_t half) {
-    return Field{kUnitZonePrefixMaskShift + kUnitZonePrefixMaskBits * half, kUnitZonePrefixMaskBits};
-}
-inline constexpr Field kUnitPieces{unit_zone_prefix_mask(2).shift, 1};
-// (a unit's slots word: the zone slot of half 0 | of half 1 << 16)
-inline constexpr Field kUnitSlot0{0, 16}, kUnitSlot1{kUnitSlot0.end(), 16};
+// One unit selects a block and the ring halves which send it. The second word bounds its producers.
+inline constexpr Field kUnitEntry{0, 8}, kUnitBlock{kUnitEntry.end(), 8}, kUnitMask{kUnitBlock.end(), 2},
+    kUnitPieces{kUnitMask.end(), 1};
+inline constexpr Field kRangeBegin{0, 8}, kRangeEnd{kRangeBegin.end(), 8};
+static_assert(kMaxPortCores < kRangeEnd.limit());
 
 // (a core word: NoC x | y << 8 | half << 16 | matmul core index << 20 | its pass columns << 27)
 inline constexpr Field kCoreNocX{0, 8}, kCoreNocY{kCoreNocX.end(), 8}, kCoreHalf{kCoreNocY.end(), 1};
@@ -112,11 +110,6 @@ inline constexpr Field kOperationKind{0, 7}, kOperationDeferred{kOperationKind.e
 // (a hand-offs word: hand-offs a chunk | how many of the last are deferred relays' << 16)
 inline constexpr Field kHandoffCount{0, 16}, kHandoffsDeferred{kHandoffCount.end(), 16};
 
-// (a matmul core's arrival slot word, per direction - head_engine_program.cpp reduce_scatter_column_dataflow_args,
-// shared_expert_column_dataflow.cpp: its threshold | its zone pages << 16)
-inline constexpr Field kArrivalThreshold{0, 16}, kArrivalZonePages{kArrivalThreshold.end(), 16};
-
-static_assert(kUnitHalfMask.end() <= kUnitZonePrefixMaskShift && kUnitPieces.shift == 28, "the unit word's layout");
 static_assert(kCoreHalf.end() <= kCoreIndex.shift && kCorePassColumns.end() == 32, "the core word's layout");
 static_assert(kCoreIndex.limit() == kMaxPortCores, "a core word's index: every port core");
 static_assert(kCountsBlocks == 4 && kPairCount1.end() == 32 && kCountsNoBlock == 0xFF, "the counts word's layout");
@@ -139,19 +132,17 @@ inline constexpr Field kNocXyX{0, 16}, kNocXyY{kNocXyX.end(), 16};
 // (a chip a port tells "started": its fabric chip id | its mesh id << 16)
 inline constexpr Field kFabricChipId{0, 16}, kFabricMeshId{kFabricChipId.end(), 16};
 // (a logits unit, an owner chip of my direction: its fabric chip id | my slot in its arrival zone << 16)
+inline constexpr Field kLogitsDestination{kNocY.end(), 16};
 inline constexpr Field kLogitsUnitChipId{0, 16}, kLogitsUnitSlot{kLogitsUnitChipId.end(), 16};
-// (a latent unit, a destination chip of my direction: its block | my slot in its LATZ << 8 | its fabric chip id << 16)
-inline constexpr Field kLatentUnitBlock{0, 8}, kLatentUnitZoneSlot{kLatentUnitBlock.end(), 8},
-    kLatentUnitChipId{kLatentUnitZoneSlot.end(), 16};
-// (a latent matmul core: NoC x | y << 8 | matmul core index << 16; its rows word, 4 bits a block: first row | rows
-// << 2)
-inline constexpr Field kLatentCoreIndex{kNocY.end(), 16};
-inline constexpr uint32_t kLatentRowsBits = 4;
-constexpr Field latent_first_row(uint32_t block) { return Field{kLatentRowsBits * block, 2}; }
-constexpr Field latent_num_rows(uint32_t block) { return Field{kLatentRowsBits * block + 2, 2}; }
+// Each latent destination has a fixed arrival slot and a route. Each transfer
+// describes one nonempty row range on one producer, in production order.
+inline constexpr Field kLatentUnitZoneSlot{0, 16}, kLatentUnitChipId{kLatentUnitZoneSlot.end(), 16};
+inline constexpr Field kLatentCoreIndex{kNocY.end(), 8}, kLatentDestination{kLatentCoreIndex.end(), 2},
+    kLatentFirstRow{kLatentDestination.end(), 2}, kLatentNumRows{kLatentFirstRow.end(), 2},
+    kLatentHandoffs{kLatentNumRows.end(), 2};
 
 static_assert(kNocXyY.end() == 32 && kFabricMeshId.end() == 32 && kLogitsUnitSlot.end() == 32, "16-bit halves");
-static_assert(kLatentUnitChipId.end() == 32 && kLatentCoreIndex.end() == 32, "the latent unit / core words");
+static_assert(kLatentUnitChipId.end() == 32 && kLatentHandoffs.end() == 32, "the latent unit / transfer words");
 
 }  // namespace moe_head_port_words
 
@@ -169,6 +160,14 @@ inline constexpr uint32_t kMaxTokens = kEntryToken.limit();           // 2048 to
 inline constexpr uint32_t kMaxExpertsPerChip = kEntryExpert.limit();  // 64
 // (the planner's local-memory counters: per global expert first)
 inline constexpr uint32_t kLocalCounterWords = 1024;
+// Each instance stages one consecutive slice. A receiver can reuse its row
+// cursors after each slice. Round the stride to pairs for aligned word clears.
+constexpr uint32_t max_slice_tokens(uint32_t tokens, uint32_t instances) {
+    return (tokens + instances - 1) / instances;
+}
+constexpr uint32_t cursor_stride(uint32_t tokens, uint32_t instances) {
+    return (max_slice_tokens(tokens, instances) + 1) & ~1u;
+}
 // the routing planner's staging area at least this (its step 6 hand-off block reuses it - routing_planner.hpp)
 inline constexpr uint32_t kStep6BlockBytes = 1024;
 
@@ -217,6 +216,17 @@ constexpr uint32_t first_column(uint32_t share) { return share * kColumns; }
 constexpr uint32_t end_column(uint32_t share) { return (share + 1) * kColumns; }
 }  // namespace router_shares
 
+// Peer partials land in a separate arrival zone. In HOLD the local logits occupy
+// the rank's slot and the exact scores use its successor while top-K runs.
+// With three or more ranks the next slot can hold a second set of local logits.
+constexpr uint32_t router_partial_block(uint32_t position, uint32_t tp_size, uint32_t bank) {
+    return bank == 0 ? position : (position + 2) % tp_size;
+}
+
+constexpr uint32_t router_score_block(uint32_t position, uint32_t tp_size, uint32_t iterations) {
+    return iterations > 1 ? (position + 1) % tp_size : position;
+}
+
 // The router kernels' done words: byte offsets from the done-words base (the arena's "words" region, head_sizing.cpp
 // router_layout: kCount words, 16 B apart), each a flag word one kernel sets and another waits on (and re-arms)
 namespace router_done_words {
@@ -230,10 +240,14 @@ constexpr uint32_t kNcriscTopKDone = 64;   // compute PACK -> NCRISC: the top-K 
 constexpr uint32_t kRowsWritten = 80;      // BRISC -> compute UNPACK: every share of the rows written (route words)
 constexpr uint32_t kRouteWordsReady = 96;  // compute UNPACK -> BRISC: the route words in L1
 constexpr uint32_t kPartialsIn = 112;      // NCRISC -> compute PACK: the engine's partial logits are in
-// BRISC -> NCRISC (a step 6 helper core): the routing planner's hand-off block address (routing_planner.hpp Step6Block)
-constexpr uint32_t kStep6Helper = 128;
-constexpr uint32_t kLiveRowTiles = 144;  // BRISC -> NCRISC (padded_chunk): the live row tiles (kLiveRowTilesValid)
-constexpr uint32_t kCount = 10;          // (the words: kLiveRowTiles the last)
+// BRISC -> NCRISC mailbox for the outgoing staging task, then the incoming placement task.
+constexpr uint32_t kPlannerHelper = 128;
+// Reuse the input slots as soon as UNPACK has consumed them. The output
+// slots remain live until the writer has drained the route words.
+constexpr uint32_t kInputsConsumed = 144;  // UNPACK -> BRISC
+constexpr uint32_t kOutputsWritten = 160;  // BRISC -> NCRISC
+constexpr uint32_t kLiveRowTiles = 176;    // BRISC -> NCRISC (padded_chunk): the live row tiles (kLiveRowTilesValid)
+constexpr uint32_t kCount = 12;            // (the words: kLiveRowTiles the last)
 static_assert(kLiveRowTiles == kStride * (kCount - 1), "the input feeder zeroes kCount words, kLiveRowTiles last");
 // (kLiveRowTiles' valid bit, 0x80000000: set with the live row tiles; the NCRISC waits for it)
 constexpr uint32_t kLiveRowTilesValidShift = 31;

@@ -61,14 +61,6 @@ struct MoEHeadOutputs {
     uint32_t row_blocks = 1;
 };
 
-// The shared expert's and the router's weights in the head's layouts (prepare_moe_head_weights).
-struct MoEHeadWeights {
-    Tensor w;             // the engine's per-core W regions, bank-sharded (DRAM)
-    Tensor w_router;      // W_r^T [E, H / TP] a chip, bf16 TILE
-    Tensor router_bias;   // [E, 32] fp32 TILE
-    Tensor router_index;  // [E, 32] uint16 TILE
-};
-
 // The weights in the head's layouts, from host tensors (float32 or bf16, row-major, any rank with these trailing
 // dims): gate / up [Is, H] (the shared expert's), down [H, Is], latent_down [Hr, H] (a latent model), router_weight
 // [E, H] (E the router's candidates), router_bias [E]. Every chip gets its TP slice (the plan's positions).
@@ -82,7 +74,8 @@ MoEHeadWeights prepare_moe_head_weights(
     MoEBlockResources& resources,
     const MoEDtypes& dtypes,
     uint32_t accumulators,
-    std::optional<int64_t> l1_free = std::nullopt);
+    std::optional<int64_t> l1_free = std::nullopt,
+    const std::optional<MoEHeadWeights>& shared = std::nullopt);
 
 // The head's planned layout, programs' host model and persistent words on the block's resources (made once; a call
 // only reads them). l1_free: the free L1 a core the head plans on (default: measured on the mesh now, as
@@ -90,8 +83,8 @@ MoEHeadWeights prepare_moe_head_weights(
 struct MoEHeadSetup {
     std::shared_ptr<const HeadModel> model;
     HeadProgramConfig config;
-    std::vector<uint32_t> words;  // the persistent words' addresses, head_words' order
-    MoEHeadInputs inputs;         // the persistent tensors (a call sets x and the weights)
+    std::vector<uint32_t> words;          // the persistent words' addresses, head_words' order
+    MoEHeadInputs inputs;                 // the persistent tensors (a call sets x and the weights)
     mutable std::optional<Tensor> arena;  // the default arena (made on first use)
 };
 const MoEHeadSetup& setup_moe_head(

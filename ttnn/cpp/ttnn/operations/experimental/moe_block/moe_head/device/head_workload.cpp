@@ -2,8 +2,8 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-// The head's kernel args into per-chip DRAM tables, the mesh workload (build_head_workload) with what a cache hit
-// writes, and the engine's mcast families.
+// The head's kernel args into per-chip DRAM tables, the mesh workload (build_head_workload) and the table
+// writes on a cache hit.
 #include "head_chip_program.hpp"
 
 namespace ttnn::operations::experimental::moe_block::moe_head {
@@ -31,16 +31,13 @@ bool on_riscv0(const KernelDescriptor& kernel_descriptor) {
 
 // Every kernel's args into per-chip DRAM tables (common/args_table.hpp runtime_args_to_dram), so the chips'
 // programs become alike - one program for the mesh, nothing per chip or per core written on a launch.
-//  * A data-movement kernel's block on a core: its runtime args (padded to the kernel's longest), then its common args
-//    (from the named arg moe_block_args_common_at: moe_block_args::common reads them there - they hold chip values
-//    too, chip_values), then on the RISCV_0 kernel of a core with a compute kernel the compute kernel's runtime +
-//    common args (from moe_block_args_peer_at): a compute kernel cannot read DRAM, so its data-movement kernel hands
-//    them over as one page of CB kArgsCb.
+//  * Each block holds the core's runtime and common args, padded to the longest list for that kernel.
+//    RISCV_0 puts the compute args first so all three compute threads can read the page directly.
+//    The loader patches addresses across the entire block before publishing it and skipping that prefix.
 //  * Every address arg (HeadAddressArgs) becomes a fixup: the table holds its offset, the device adds its source's
 //    address from the kernel's common args - which a cache hit rewrites (write_program_addresses).
 //  * The blocks land in the arena's args region (HeadModel.args_offset, kHeadArgsBytes a core, past every other arena
-//    region): the RISCV_0 kernels' blocks at its start, the RISCV_1 kernels' after the largest of those, the compute
-//    page after the largest RISCV_1 block. The region is checked against kHeadArgsBytes here.
+//    region). RISCV_0 blocks start at the base and RISCV_1 blocks follow the largest RISCV_0 block.
 // Returns the tables and the converted kernels (what a cache hit writes into their common args).
 ProgramAddresses head_args_to_dram(
     const HeadModel& model,
@@ -69,10 +66,10 @@ ProgramAddresses head_args_to_dram(
             common_words[i] = std::max(common_words[i], u32(program.kernels[i].common_runtime_args.size()));
         }
     }
-    // a compute kernel's args ride the RISCV_0 kernel over its cores (page_words: the longest compute list - the page)
+    // Each RISCV_0 block carries only the largest compute argument list it needs to serve.
     std::vector<int> host_kernel(num_kernels, -1);
-    uint32_t page_words = 0;
-    CoreRangeSet compute_cores;
+    std::vector<uint32_t> compute_words(num_kernels, 0);
+    CoreRangeSet sender_cores;
     for (size_t compute_index = 0; compute_index < num_kernels; ++compute_index) {
         if (!is_compute(first_kernels[compute_index])) {
             continue;
@@ -88,20 +85,11 @@ ProgramAddresses head_args_to_dram(
             "moe_head: compute kernel {} ({}): no RISCV_0 kernel on its cores",
             compute_index,
             first_kernels[compute_index].kernel_source);
-        page_words = std::max(page_words, runtime_words[compute_index] + common_words[compute_index]);
-        compute_cores = compute_cores.merge(first_kernels[compute_index].core_ranges);
+        const auto host = host_kernel[compute_index];
+        compute_words[host] = std::max(compute_words[host], runtime_words[compute_index] + common_words[compute_index]);
+        sender_cores = sender_cores.merge(first_kernels[host].core_ranges);
     }
-    std::vector<bool> is_host(num_kernels, false);
-    for (size_t compute_index = 0; compute_index < num_kernels; ++compute_index) {
-        if (host_kernel[compute_index] >= 0) {
-            is_host[host_kernel[compute_index]] = true;
-        }
-    }
-    // a data-movement kernel's block words: [runtime_words][common_words][the compute page's page_words, if it hosts
-    // one]
-    auto words = [&](size_t kernel_index) {
-        return runtime_words[kernel_index] + common_words[kernel_index] + (is_host[kernel_index] ? page_words : 0u);
-    };
+    auto words = [&](size_t k) { return compute_words[k] + runtime_words[k] + common_words[k]; };
 
     // each chip's new per-core lists (the args as built - addresses whole) and fixups
     std::vector<ArgsTableKernel> fixup_kernels;
@@ -138,8 +126,8 @@ ProgramAddresses head_args_to_dram(
             for (const auto& core : row_block_detail::cores_in(program.kernels[k].core_ranges)) {
                 auto& list = lists[chip_index][k][{core.x, core.y}];
                 list.assign(words(k), 0u);
-                put(list, 0, runtime_args_of(k, core));
-                put(list, runtime_words[k], program.kernels[k].common_runtime_args);
+                put(list, compute_words[k], runtime_args_of(k, core));
+                put(list, compute_words[k] + runtime_words[k], program.kernels[k].common_runtime_args);
             }
         }
         for (size_t compute_index = 0; compute_index < num_kernels; ++compute_index) {
@@ -149,22 +137,21 @@ ProgramAddresses head_args_to_dram(
             const size_t host_index = host_kernel[compute_index];
             for (const auto& core : row_block_detail::cores_in(program.kernels[compute_index].core_ranges)) {
                 auto& list = lists[chip_index][host_index].at({core.x, core.y});
-                put(list, runtime_words[host_index] + common_words[host_index], runtime_args_of(compute_index, core));
-                put(list,
-                    runtime_words[host_index] + common_words[host_index] + runtime_words[compute_index],
-                    program.kernels[compute_index].common_runtime_args);
+                put(list, 0, runtime_args_of(compute_index, core));
+                put(list, runtime_words[compute_index], program.kernels[compute_index].common_runtime_args);
             }
         }
         // the address args: a fixup each (a common arg's on every core of its kernel)
         for (const auto& patch_arg : address_args[chip_index].args) {
             if (patch_arg.fabric_connection) {  // (a data-movement kernel's own runtime args: kept, from index 0)
                 fixup_kernels[fixup_kernel_of[patch_arg.kernel]]
-                    .kept[chip_index][{patch_arg.core.x, patch_arg.core.y}] = {patch_arg.index, kFabricConnectionArgs};
+                    .kept[chip_index][{patch_arg.core.x, patch_arg.core.y}] = {
+                    compute_words[patch_arg.kernel] + patch_arg.index, kFabricConnectionArgs};
                 continue;
             }
             const bool compute = host_kernel[patch_arg.kernel] >= 0;
             const size_t block_kernel = compute ? size_t(host_kernel[patch_arg.kernel]) : patch_arg.kernel;
-            const uint32_t word_index = (compute ? runtime_words[block_kernel] + common_words[block_kernel] : 0u) +
+            const uint32_t word_index = compute_words[patch_arg.kernel] +
                                         (patch_arg.common ? runtime_words[patch_arg.kernel] : 0u) + patch_arg.index;
             const auto cores = patch_arg.common
                                    ? row_block_detail::cores_in(program.kernels[patch_arg.kernel].core_ranges)
@@ -175,7 +162,7 @@ ProgramAddresses head_args_to_dram(
             }
         }
     }
-    // the args region: RISCV_0 blocks, then RISCV_1 blocks, then the compute page
+    // Compute aliases the RISCV_0 page, so only the two data-movement blocks need space.
     std::vector<uint32_t> bytes(num_kernels, 0);
     uint32_t riscv0_bytes = 0, riscv1_bytes = 0;
     for (size_t k = 0; k < num_kernels; ++k) {
@@ -192,17 +179,17 @@ ProgramAddresses head_args_to_dram(
         (on_riscv0(first_kernels[k]) ? riscv0_bytes : riscv1_bytes) =
             std::max(on_riscv0(first_kernels[k]) ? riscv0_bytes : riscv1_bytes, bytes[k]);
     }
-    const uint32_t page = u32(align_to_64(4 * int64_t(page_words)));
     TT_FATAL(
-        int64_t(riscv0_bytes) + riscv1_bytes + page <= kHeadArgsBytes,
-        "moe_head: the kernels' args blocks need {} (RISCV_0) + {} (RISCV_1) + {} (compute page) B a core, the arena's "
-        "args region holds {} (kHeadArgsBytes)",
+        int64_t(riscv0_bytes) + riscv1_bytes <= kHeadArgsBytes,
+        "moe_head: args need {} (RISCV_0) + {} (RISCV_1) B per core, the arena holds {}",
         riscv0_bytes,
         riscv1_bytes,
-        page,
         kHeadArgsBytes);
     const uint32_t args_offset = u32(model.args_offset);
     for (auto& fixup_kernel : fixup_kernels) {
+        if (compute_words[fixup_kernel.kernel]) {
+            fixup_kernel.block_cb = kArgsCb;
+        }
         fixup_kernel.l1_offset = on_riscv0(first_kernels[fixup_kernel.kernel]) ? 0u : riscv0_bytes;
         fixup_kernel.bytes = on_riscv0(first_kernels[fixup_kernel.kernel]) ? riscv0_bytes : riscv1_bytes;
     }
@@ -216,7 +203,7 @@ ProgramAddresses head_args_to_dram(
             kernel_descriptor.common_runtime_args.clear();
             kernel_descriptor.runtime_args.clear();
             if (is_compute(kernel_descriptor)) {
-                if (host_kernel[k] >= 0) {
+                if (compute_words[host_kernel[k]]) {
                     set_args_table_compute_reads_page(kernel_descriptor, kArgsCb, runtime_words[k]);
                 }
                 fill_args_table_named_args(kernel_descriptor);
@@ -227,20 +214,19 @@ ProgramAddresses head_args_to_dram(
                     CoreCoord(core_key.first, core_key.second), std::move(list));
             }
             set_args_table_common_in_block(kernel_descriptor, runtime_words[k]);
-            if (is_host[k]) {
-                set_args_table_peer_page_sender(
-                    kernel_descriptor, kArgsCb, runtime_words[k] + common_words[k], page_words);
+            if (compute_words[k]) {
+                set_args_table_peer_page_sender(kernel_descriptor, compute_words[k]);
             }
         }
-        if (page_words > 0) {
+        if (!sender_cores.empty()) {
             program.cbs.push_back(arena_cb(
                 buffers[SOURCE_ARENA],
                 kArgsCb,
-                args_offset + riscv0_bytes + riscv1_bytes,
-                page,
+                args_offset,
+                riscv0_bytes,
                 tt::DataFormat::UInt32,
-                page,
-                compute_cores));
+                riscv0_bytes,
+                sender_cores));
         }
     }
     std::string why;
@@ -258,42 +244,6 @@ ProgramAddresses head_args_to_dram(
         .table_kernels = table_kernels(converted, fixup_kernels, 0, SOURCE_ARENA, args_offset),
         .args = {},
         .arena_cbs = {}};
-}
-
-// The engine BRISC's kernel_lib families: its x slots 0 / 1 and h (a receiver group a row). Attached to the finished
-// program (the args in DRAM, the chips merged): their runtime args stay runtime args - the same on every chip.
-void attach_engine_mcasts(const HeadModel& model, ProgramDescriptor& program_descriptor) {
-    namespace kernel_lib_host = ttnn::kernel_lib::host;
-    const SharedExpertSizing& sizing = *model.sizing;
-    auto* engine_kernel = std::find_if(
-        program_descriptor.kernels.begin(),
-        program_descriptor.kernels.end(),
-        [](const KernelDescriptor& kernel_descriptor) {
-            return kernel_descriptor.kernel_source.ends_with("dataflow/shared_expert_row_dataflow.cpp");
-        });
-    TT_FATAL(engine_kernel != program_descriptor.kernels.end(), "moe_head: no engine BRISC kernel");
-    const auto engine_rectangle = model.engine_cores();
-    auto owners = [&](const std::vector<uint32_t>& family) -> kernel_lib_host::McastSenderConfig {
-        if (family.size() > 1) {
-            return kernel_lib_host::McastRotatingSenderConfig{.sender_cores = model.column_cores(family)};
-        }
-        return kernel_lib_host::McastFixedSenderConfig{.sender_index = family[0]};
-    };
-    uint32_t next_id = kNumOwnSemaphores;
-    for (const auto& [name, sender_config] : std::vector<std::pair<std::string, kernel_lib_host::McastSenderConfig>>{
-             {"x0", owners(sizing.family0_columns)},
-             {"x1", owners(sizing.family1_columns)},
-             {"h", kernel_lib_host::McastRotatingSenderConfig{}}}) {
-        kernel_lib_host::Mcast mcast(
-            *model.mesh,
-            kernel_lib_host::McastConfig{.noc = NOC::NOC_0, .handshake = true},
-            engine_rectangle,
-            sizing.engine_columns,
-            sender_config);
-        const std::array kernels{std::ref(*engine_kernel)};
-        mcast.attach(program_descriptor, name, kernels, next_id);
-        next_id = mcast.next_semaphore_id();
-    }
 }
 
 HeadWorkload build_head_workload(
@@ -400,7 +350,6 @@ HeadWorkload build_head_workload(
     }
     HeadWorkload out;
     for (auto& program : workload.programs) {
-        attach_engine_mcasts(model, program.descriptor);
         // (every kernel's row-block count: its kernel_main's loop - row_block.hpp; the strides and the barrier's args
         // are 0 with one block: add_row_block_barrier sets them)
         for (auto& kernel_descriptor : program.descriptor.kernels) {

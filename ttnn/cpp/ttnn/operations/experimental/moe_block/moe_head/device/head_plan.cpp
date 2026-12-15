@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "head_plan.hpp"
+#include "kernels/owner_down.hpp"
 #include "ttnn/operations/experimental/moe_block/common/kernels/tile_bytes.hpp"
 #include "ttnn/operations/experimental/moe_block/common/kernels/combine_plan_words.hpp"
 #include "ttnn/operations/experimental/moe_block/moe_head/device/kernels/head_shared_words.hpp"
@@ -66,8 +67,6 @@ Cells router_cells(const HeadShape& shape, uint32_t engine_rows, uint32_t engine
     return Cells::None;
 }
 
-uint32_t latent_destinations(uint32_t tp_size, bool ring) { return ring && tp_size > 2 ? tp_size / 2 : tp_size - 1; }
-
 int64_t region_of(const Regions& regions, const std::string& name) {
     for (const auto& [region_name, bytes] : regions) {
         if (region_name == name) {
@@ -99,7 +98,7 @@ std::string cores_check(
         return "packet headers: none left for the port's packet group (" + to_text(kHeaders) + " a RISC)";
     }
     if (shape.latent) {
-        const uint32_t num_destinations = latent_destinations(tp_size, ring);
+        const uint32_t num_destinations = max_direction_destinations(tp_size, ring);
         constexpr uint32_t kMaxLatentDestinations = moe_head_port_headers::kMaxLatentDestinations;  // (3)
         if (num_destinations > kMaxLatentDestinations) {
             return "latent all-to-all: " + to_text(num_destinations) + " destination blocks a port > " +
@@ -142,8 +141,8 @@ std::string cores_check(
     if (router_bytes > arena) {
         return "router cores: " + kilobytes(router_bytes) + " KB > the arena's " + kilobytes(arena) + " KB";
     }
-    const int64_t router_cores_per_link = ceil_div(num_router_cores, links);
-    const int64_t logits_partials_bytes = int64_t(tp_size - 1) * router_cores_per_link * expert_tiles * kFp32TileBytes;
+    const RouterLogitsLayout logits{num_router_cores, links, max_direction_destinations(tp_size, ring)};
+    const int64_t logits_partials_bytes = int64_t(logits.slots(0, 1)) * expert_tiles * kFp32TileBytes;
     if (logits_partials_bytes > arena_cap) {
         return "the ports' logits sub-blocks: " + kilobytes(logits_partials_bytes) + " KB > the arena's " +
                kilobytes(arena_cap) + " KB";
@@ -171,36 +170,13 @@ std::string cores_check(
         region_of(router_offsets, "bias"),
         router_bytes,
         arena,
-        0,
         num_planner_only_cores);
     const uint32_t planner_instances = placement.planner_instances;
     if (!placement.ok) {
-        const int64_t regions_per_core = ceil_div(std::max<uint32_t>(planner_instances, 1), num_router_cores);
-        const std::string what = !placement.sizes.reason.empty()
-                                     ? placement.sizes.reason
-                                     : to_text(regions_per_core) + " region(s) of " + kilobytes(placement.step) +
-                                           " KB past " + kilobytes(placement.router_region_start) + " KB";
+        const std::string what = !placement.sizes.reason.empty() ? placement.sizes.reason
+                                                                 : kilobytes(placement.step) + " KB past " +
+                                                                       kilobytes(placement.router_region_start) + " KB";
         return "routing planner: " + what + " > the arena's " + kilobytes(arena) + " KB";
-    }
-    if (shape.row_blocks >
-        1) {  // (an earlier block's: the planner_instances instances planning no token, past the router's bytes)
-        const auto idle_placement = place_planner(
-            num_chips,
-            kPlannerIdleTokens,
-            top_k,
-            experts_per_chip,
-            accumulators,
-            num_router_cores,
-            region_of(router_offsets, "arr"),
-            router_bytes,
-            arena,
-            planner_instances,
-            num_planner_only_cores);
-        if (!idle_placement.ok) {
-            return "routing planner: an earlier row block's " + to_text(planner_instances) +
-                   " instances past the router's " + kilobytes(router_bytes) + " KB > the arena's " + kilobytes(arena) +
-                   " KB";
-        }
     }
     const auto paths = routing_paths(shape.sp_rows, tp_size, ring, links, shape.first_hops);
     if (std::holds_alternative<std::string>(paths)) {
@@ -223,11 +199,16 @@ std::string cores_check(
                " KB > the arena's " + kilobytes(arena_cap) + " KB";
     }
     arena = std::max({arena, align_to_64(port_bytes), align_to_64(2 * int64_t(max_y_packets) * slot_bytes)});
-    const int64_t planner_args_length =
-        26 + 5 * int64_t(planner_instances) + 3 * int64_t(num_chips) + 3 * int64_t(max_senders);
+    // Mirror ChipProgram::planner_args. The per-instance table holds only x, y and region base.
+    const int64_t planner_args_length = 10 + 8 + ceil_div(num_chips, 16) + 1 + 3 * int64_t(planner_instances) +
+                                        3 * int64_t(num_chips) + 3 * int64_t(max_senders) + 4;
+    const int64_t iteration_args =
+        layout.router_iterations > 1 ? 8 + 2 * links + layout.engine_columns + layout.engine_rows : 0;
+    const int64_t writer_args = 10 + iteration_args + 2 + 2 * (num_router_cores + num_planner_only_cores);
     const std::vector<std::pair<std::string, int64_t>> runtime_args_counts = {
-        {"BRISC", 1 + 10 + 3 + 2 * int64_t(num_router_cores) + planner_args_length},
-        {"NCRISC", 2 * int64_t(tp_size) + 10 + (num_router_cores < planner_instances ? 2 + planner_args_length : 2)},
+        {"BRISC", writer_args + (planner_instances > num_planner_only_cores ? planner_args_length : 0)},
+        {"planner BRISC", 2 + planner_args_length},
+        {"NCRISC", 9},
         {"compute", tp_size + 9},
     };
     std::string too_many;
@@ -406,7 +387,7 @@ using namespace head_plan_detail;
 
 uint32_t port_group(const HeadShape& shape) {
     const uint32_t others = moe_head_port_headers::headers_besides_group(
-        shape.latent ? latent_destinations(shape.tp_size, shape.ring && shape.tp_size > 2) : 0);
+        shape.latent ? max_direction_destinations(shape.tp_size, shape.ring && shape.tp_size > 2) : 0);
     return kHeaders > others ? std::min(kMaxPortGroup, kHeaders - others) : 0;
 }
 
@@ -441,6 +422,7 @@ HeadSized head_size(const HeadShape& shape, const HeadLayout& layout, int64_t ar
             shape.reduce_scatter_dim(),
             shape.links,
             kWidePassTiles / layout.row_tiles_per_core,
+            port_packet_tiles(layout.k_step_tiles, shape.payload),
             layout.compact_reduce_scatter_zones,
             !shape.gate_up_holds_dest);
         SharedExpertArgs sizing_args;
@@ -519,14 +501,7 @@ std::pair<double, Parts> head_cost(
         gate_up_width = std::max<int64_t>(
             gate_up_width, 2 * sizing.column_pairs[column] + (shape.latent ? sizing.latent_column_tiles[column] : 0));
     }
-    int64_t down_width = 0;
-    for (const auto& pass_widths : sizing.down_pass_widths) {
-        int64_t sum = 0;
-        for (uint32_t width : pass_widths) {
-            sum += width;
-        }
-        down_width = std::max(down_width, sum);
-    }
+    const int64_t down_width = sizing.max_down_column_tiles;
     const double gate_up_us =
         double(row_chunks * row_tiles_per_core * hidden_tiles * gate_up_width) * cost.tile_cycles / cost.clock_mhz +
         double(row_chunks * sizing.gate_up_passes * sizing.num_k_steps) * cost.round_us;
@@ -605,6 +580,29 @@ std::pair<double, Parts> head_cost(
     return {total_us, parts};
 }
 
+// Across lengths, pack the same gate/up and latent streams. Only down
+// changes ownership when a single row chunk can exchange H directly.
+static bool separate_down_weights(const HeadShape& shape, const HeadLayout& layout) {
+    namespace owner = moe_head_owner;
+    return shape.tp_size == owner::ranks && shape.sp_rows == 4 && shape.ring && shape.sp_ring && !shape.transposed &&
+           shape.links == 2 && shape.hidden_dim == 7168 && shape.shared_expert_dim == 1536 && shape.latent == 3584 &&
+           shape.router_candidates == 896 && shape.fold == 1 && shape.top_k == 16 && shape.gate_up_holds_dest &&
+           shape.w_dtype == WeightDtype::Bf8 && shape.accumulators == 24 && shape.grid == kHeadGrid &&
+           port_packet_tiles(layout.k_step_tiles, shape.payload) >= 3 && layout.engine_columns == owner::columns &&
+           layout.engine_rows == owner::rows && layout.row_tiles_per_core == owner::tile_rows &&
+           layout.k_step_tiles == 14;
+}
+
+static bool supports_owner_down(const HeadShape& shape, const HeadLayout& layout, const SharedExpertSizing& sizing) {
+    namespace owner = moe_head_owner;
+    const auto panel_bytes = owner::slot_tiles * sizing.w_tile_bytes;
+    return layout.separate_down && shape.rows == 640 && shape.row_blocks == 1 && shape.splits == 1 &&
+           shape.forward_chunks == 1 && (!shape.row_tokens || shape.row_tokens == shape.rows) &&
+           layout.row_chunks == 1 && layout.router_iterations == 1 && !layout.whole_k_families &&
+           !layout.compact_reduce_scatter_zones && sizing.at("wown") + 2 * panel_bytes <= sizing.at("win") &&
+           sizing.at("wown") + owner::slots * panel_bytes <= sizing.at("hown");
+}
+
 std::vector<HeadPlanned> head_plan_layouts(
     const HeadShape& shape, int64_t arena_max, bool keep_unfit, uint32_t min_router_iterations = 1) {
     const uint32_t engine_columns = engine_width(shape);
@@ -639,6 +637,8 @@ std::vector<HeadPlanned> head_plan_layouts(
                             .whole_k_families = whole_k_families};
                         sized = head_size(shape, layout, arena_max);
                         if (sized.sizing) {
+                            layout.separate_down = separate_down_weights(shape, layout);
+                            layout.owner_down = supports_owner_down(shape, layout, *sized.sizing);
                             break;
                         }
                     }

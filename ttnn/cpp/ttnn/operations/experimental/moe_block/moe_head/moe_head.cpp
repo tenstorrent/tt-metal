@@ -306,6 +306,7 @@ MoEHeadInputs call_inputs(const MoEHeadSetup& setup, const Tensor& x, const MoEH
     MoEHeadInputs inputs = setup.inputs;
     inputs.x = x;
     inputs.w = weights.w;
+    inputs.down = weights.down;
     inputs.w_router = weights.w_router;
     inputs.router_bias = weights.router_bias;
     inputs.router_index = weights.router_index;
@@ -382,22 +383,19 @@ MoEHeadWeights prepare_moe_head_weights(
     MoEBlockResources& resources,
     const MoEDtypes& dtypes,
     uint32_t accumulators,
-    std::optional<int64_t> l1_free) {
+    std::optional<int64_t> l1_free,
+    const std::optional<MoEHeadWeights>& shared) {
     using namespace moe_head_entry_detail;
     const auto& setup = setup_moe_head(resources, dtypes, accumulators, l1_free);
-    auto device_weights = prepare_head_weights(
+    return prepare_head_weights(
         *setup.model,
         to_floats(gate, "moe_head"),
         to_floats(up, "moe_head"),
         to_floats(down, "moe_head"),
         latent_down ? to_floats(*latent_down, "moe_head") : std::vector<float>{},
         to_floats(router_weight, "moe_head"),
-        to_floats(router_bias, "moe_head"));
-    return MoEHeadWeights{
-        .w = device_weights.w,
-        .w_router = device_weights.router_w,
-        .router_bias = device_weights.router_bias,
-        .router_index = device_weights.router_index};
+        to_floats(router_bias, "moe_head"),
+        shared);
 }
 
 MoEHeadOutputs moe_head(

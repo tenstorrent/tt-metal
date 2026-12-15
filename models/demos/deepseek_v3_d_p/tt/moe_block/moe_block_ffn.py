@@ -32,7 +32,7 @@ import time
 import weakref
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Optional
+from typing import NamedTuple, Optional
 
 import torch
 from loguru import logger
@@ -218,6 +218,16 @@ def device_sources(mesh, layer_idx: int, epc: int, cache, experts=None):
     return srcs
 
 
+class _HeadPacking(NamedTuple):
+    columns: int
+    rows: int
+    row_tiles: int
+    k_step: int
+    dtype: str
+    separate_down: bool
+    owner_down: bool
+
+
 class TtMoEBlockFfn:
     """One MoE layer on the shared MoE block: __call__(ffn_norm's x [1, 1, S/SP, H/TP]) -> [1, 1, S/SP, H/TP]."""
 
@@ -339,19 +349,21 @@ class TtMoEBlockFfn:
         the block's plans, so two blocks may need differently packed weights:
         * the head's (prepare_moe_head_weights): its planned layout's GX x GY matmul cores (the regions, GY K blocks
           dealt round-robin over a column's cores), MT (the gate / up and down pass widths) and K step KB (the blocks'
-          K rows), and the shared expert's weight dtype - not NCH or NIT (row chunks / router iterations);
+          K rows), the shared expert weight dtype and which TP rank owns the down weights. Row chunks can change ownership.
         * the routed experts' (flat_gather): the flat plan's _ROUTED_PACKING fields.
         The tail's W' (prepare_moe_tail_weights) is laid out by the engine's columns and K ranges, from the grid and
         the model's dims - the same at every chunk."""
         fit = moe_block_utils.plan_moe_head(block.resources, block.dtypes, block.accumulators)
         assert fit.ok and len(fit.planned), f"MoE block layer {self.layer_idx}: the head does not plan: {fit.reason}"
         lay = fit.planned[0].layout
-        head = (
+        head = _HeadPacking(
             lay.engine_columns,
             lay.engine_rows,
             lay.row_tiles_per_core,
             lay.k_step_tiles,
             str(block.dtypes.shared_weights),
+            lay.separate_down,
+            lay.owner_down,
         )
         return head, self._routed_key(self._routed_layout(block))
 
@@ -527,6 +539,10 @@ class TtMoEBlockFfn:
                 pool.shutdown()
             host = lambda k: ttnn.from_torch(w[k], dtype=ttnn.float32)  # noqa: E731
             if head is None:
+                # A short and a long call can reuse everything except the down projection.
+                shared = None
+                if head_key.separate_down:
+                    shared = self._heads.get(head_key._replace(owner_down=not head_key.owner_down))
                 head = ttnn.experimental.moe_block.prepare_moe_head_weights(
                     host("gate"),
                     host("up"),
@@ -537,6 +553,7 @@ class TtMoEBlockFfn:
                     resources=res,
                     dtypes=block.dtypes,
                     accumulators=block.accumulators,
+                    shared=shared,
                 )
             if w_up is None and "latent_up" in w:
                 w_up = ttnn.experimental.moe_block.prepare_moe_tail_weights(
