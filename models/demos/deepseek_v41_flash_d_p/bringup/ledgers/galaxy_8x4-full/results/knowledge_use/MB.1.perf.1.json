@@ -1,0 +1,82 @@
+{
+ "used": [
+  {
+   "id": "DS41-583",
+   "how": "MI.1's split (flat routed expert alone per chip after the layer + the fused op re-called) reused as the one profiled layer a chunk; its fit (77 + 29.8 a + 4.16 t) checked by the refit (64.8 + 30.7 a + 4.22 t, R^2 0.902) and used as the fallback cost model",
+   "traced": true,
+   "cited": false
+  },
+  {
+   "id": "DS41-248",
+   "how": "every timed window (rec re-call, flat alone) runs behind ~3-4 ms of eltwise filler with the first call dropped",
+   "traced": true,
+   "cited": true
+  },
+  {
+   "id": "DS41-302",
+   "how": "added a cross-session split (tables learned on regions 0-3, scored on 4-7) and a hot-8 overlap between sessions (0.375) because hot experts follow the text",
+   "traced": false,
+   "cited": true
+  },
+  {
+   "id": "DS41-305",
+   "how": "replica options carry the measured head remap cost (+50 us a layer = +1.0 ms a chunk) as their net",
+   "traced": true,
+   "cited": true
+  },
+  {
+   "id": "DS41-301",
+   "how": "explains the in-chunk dispatch spread (0.7 ms slowest vs mean) as head skew; the probe confirmed a chip's dispatch time does not follow its rows (corr -0.3)",
+   "traced": null,
+   "cited": true
+  },
+  {
+   "id": "DS41-303",
+   "how": "ranked static replicas below placement: replicas cut the tail, and the 13th expert's stream costs ~31 us on its chip (the fit's active-expert term)",
+   "traced": true,
+   "cited": false
+  },
+  {
+   "id": "K-2",
+   "how": "counts indexed by global expert id: each expert's rows read from its owner chip's counts row (the rows differ between chips: counts_replicated False), sum asserted = 8192 x 6",
+   "traced": false,
+   "cited": false
+  }
+ ],
+ "contradicted": [],
+ "missing": [
+  "that head.counts is not the same global vector on every chip: only the owner chip's entries of its own experts are the expert's total (MB.1 read them that way; sum checked)",
+  "that the MoE head maps expert e to chip e / experts_per_chip (routing_planner.hpp), so a static placement is a load-time router permutation with no kernel change (DS41-584, MB.1 report option 1)"
+ ],
+ "overseer": [
+  {
+   "id": "OV-3",
+   "answer": "n/a",
+   "evidence": "investigation only: no kernel, fork or weight change, nothing padded or duplicated"
+  }
+ ],
+ "notes": "NON-MODEL CHANGES: none. F348 refused the first gate --check although the probe test was new; re-run with --rerun-passed and the reason.",
+ "cited_only": [
+  "DS41-584"
+ ],
+ "meta": {
+  "model": "deepseek_v41_flash_d_p",
+  "run": "run1",
+  "task": "MB.1",
+  "role": "perf",
+  "attempt": 1,
+  "agent": "bringup-engineer",
+  "t": "2026-12-15T23:17:02",
+  "head": "447f9a44a25",
+  "touched": [
+   "models/demos/deepseek_v41_flash_d_p/bringup/BREADCRUMBS.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/known_issues.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/MB.1.json",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/MB.1_probe.json",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/MB.1_report.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/knowledge_use/MB.1.perf.1.json",
+   "models/demos/deepseek_v41_flash_d_p/bringup/repo_map.md",
+   "models/demos/deepseek_v41_flash_d_p/tests/perf/test_moe_balance_probe.py"
+  ]
+ }
+}

@@ -934,3 +934,33 @@ Started by the same unscoped orchestrator resume that OV-143 aborted as attempt 
   It was written after the gate --check.
 - Per-chunk values (rule 20): none (test only). NON-MODEL CHANGES: none. Re-run: `PYTHONPATH=$PWD python -m
   models.demos.common.bringup gate MI.1 --spec $BRINGUP_SPEC --check` (one load, ~4 min + 2 min).
+
+## MB.1 (perf role, investigation only): MoE load balance over experts and chips on real traffic
+- Expected (written before the run): no model / settings / fork change, so no saving of its own. Prior numbers: MI.1 puts
+  the slowest chip's extra work at ~5.9 ms of a 4x2k 131072 chunk (ideal balance to the median chip); DS41-303 / DS41-305
+  say static replicas saved ~0.2-0.6 ms of combine and the head's remap cost +0.65-1.1 ms; DS41-302 says hot experts
+  follow the text. Expect: max / mean chip tiles ~1.6-2.5x, packing (4x2k / 8x1k) somewhat flatter than 1x8k, an ideal
+  saving of 4-6 ms device a chunk and realistic options at -1..-3 ms device, host ~0.
+- Load: needs the executed layers 0-20 under DECODER_SKIP=decode (one load, resident runner) because every MoE layer's
+  routing comes from the real hidden states of the agentic_cc text; no smaller piece routes like the real model.
+- What was done (test only): tests/perf/test_moe_balance_probe.py. 8 agentic_cc regions of 16384 tokens (one request,
+  one slot each), read identically by 1x8k / 4x2k / 8x1k (16 chunks a cell, histories 131072 / 1024000, requests advance
+  chunk by chunk). Per MoE layer the head's counts read back (owner chip's view of its experts: counts are NOT the same
+  on every chip, `counts_replicated` False; rows sum to 8192 x 6 asserted). One profiled MoE layer a chunk (rotating)
+  with MI.1's flat-alone / rec re-call (DS41-248 filler, first call dropped); 2 chunks a cell re-run with no reads under
+  the real-time profiler (MoE programs only). Cost model refit on 3072 chip-layers: us = 64.8 + 30.7 active + 4.22
+  tiles (R^2 0.902), tail 86 us (MI.1: 77 / 29.8 / 4.16, 80); two runs on the same code: routing bit-identical, device times within 5 %.
+- Result (results/MB.1_report.md, MB.1_probe.json; raw 1.17 MB gz in /scratch/dnijemcevic/mb1/mb1_raw.json.gz; DS41-584):
+  chip tiles max/mean 2.12 / 1.99 / 1.94 (1x8k / 4x2k / 8x1k at 131072), column 1.15; hottest expert 10-14x the mean
+  expert; flat slowest - median chip 260-310 us a layer; ideal saving 4.6 ms (4x2k 131072), 4.5-5.4 over cells; packing
+  evens by 0.6-0.7 ms; dispatch does not follow rows. Options (held-out tokens, modelled): static placement -2.4 (other
+  sessions -1.9, at 1M -1.6), capacity 1.25x upper -3.1 (accuracy change), 32 static replicas net -0.6 (head remap,
+  DS41-305), placement + replicas net -1.0 (worse than placement alone), previous-chunk replicas gross -1.6 before fill.
+- Decisions: placement / replica tables learned on the first half of each region's tokens (131072 cells pooled), scored
+  on the second half; a cross-session split (regions 0-3 -> 4-7) for DS41-302's text dependence. Replica cost = DS41-305's
+  50 us a layer head remap. The replication branch (5,621 commits behind, pre-CL.1 MoE) does not apply: read only.
+- Gotcha: the gate refused the first --check with F348 ("every unit already PASSED on earlier code") although the test
+  file was new; ran `--rerun-passed "<why>"`. The report is written into results/ after the gate (F292 output glob).
+- Per-chunk values (rule 20): none (test only). NON-MODEL CHANGES: none. Re-run: `PYTHONPATH=$PWD python -m
+  models.demos.common.bringup gate MB.1 --spec $BRINGUP_SPEC --check` (one load ~3 min + ~100 s; determinism unit a
+  fresh 40-layer load).

@@ -1,0 +1,193 @@
+{
+ "metrics": {
+  "determinism_chunk_max_abs_diff_code": {
+   "t": "2026-12-15T23:14:25",
+   "value": [
+    0.0,
+    0.0,
+    0.0,
+    0.0
+   ]
+  },
+  "determinism_chunk_max_abs_diff_novel": {
+   "t": "2026-12-15T23:14:23",
+   "value": [
+    0.0,
+    0.0,
+    0.0,
+    0.0
+   ]
+  },
+  "determinism_chunks": {
+   "t": "2026-12-15T23:14:25",
+   "value": 4
+  },
+  "determinism_elements_differ": {
+   "t": "2026-12-15T23:14:25",
+   "value": 0
+  },
+  "determinism_max_abs_diff": {
+   "t": "2026-12-15T23:14:25",
+   "value": 0.0
+  },
+  "determinism_max_abs_diff_code": {
+   "t": "2026-12-15T23:14:25",
+   "value": 0.0
+  },
+  "determinism_max_abs_diff_novel": {
+   "t": "2026-12-15T23:14:23",
+   "value": 0.0
+  },
+  "determinism_rows_code": {
+   "t": "2026-12-15T23:14:25",
+   "value": [
+    0,
+    0,
+    0,
+    0
+   ]
+  },
+  "determinism_rows_novel": {
+   "t": "2026-12-15T23:14:23",
+   "value": [
+    0,
+    0,
+    0,
+    0
+   ]
+  },
+  "determinism_runs": {
+   "t": "2026-12-15T23:14:25",
+   "value": 3
+  },
+  "determinism_s": {
+   "t": "2026-12-15T23:14:25",
+   "value": 216.6
+  },
+  "determinism_state_max_abs_diff": {
+   "t": "2026-12-15T23:14:25",
+   "value": 0.0
+  },
+  "gate_model_loads": {
+   "t": "2026-12-15T23:06:44",
+   "value": 1
+  },
+  "mb1_1x8k_h1024000_chip_tiles_max_over_mean_tagentic_cc": {
+   "t": "2026-12-15T23:06:42",
+   "value": 2.117
+  },
+  "mb1_1x8k_h1024000_ideal_saving_ms_tagentic_cc": {
+   "t": "2026-12-15T23:06:42",
+   "value": 5.444
+  },
+  "mb1_1x8k_h131072_chip_tiles_max_over_mean_tagentic_cc": {
+   "t": "2026-12-15T23:06:42",
+   "value": 2.121
+  },
+  "mb1_1x8k_h131072_ideal_saving_ms_tagentic_cc": {
+   "t": "2026-12-15T23:06:42",
+   "value": 5.284
+  },
+  "mb1_4x2k_h1024000_chip_tiles_max_over_mean_tagentic_cc": {
+   "t": "2026-12-15T23:06:42",
+   "value": 2.008
+  },
+  "mb1_4x2k_h1024000_ideal_saving_ms_tagentic_cc": {
+   "t": "2026-12-15T23:06:42",
+   "value": 4.944
+  },
+  "mb1_4x2k_h131072_chip_tiles_max_over_mean_tagentic_cc": {
+   "t": "2026-12-15T23:06:42",
+   "value": 1.991
+  },
+  "mb1_4x2k_h131072_ideal_saving_ms_tagentic_cc": {
+   "t": "2026-12-15T23:06:42",
+   "value": 4.646
+  },
+  "mb1_8x1k_h1024000_chip_tiles_max_over_mean_tagentic_cc": {
+   "t": "2026-12-15T23:06:42",
+   "value": 1.948
+  },
+  "mb1_8x1k_h1024000_ideal_saving_ms_tagentic_cc": {
+   "t": "2026-12-15T23:06:42",
+   "value": 4.73
+  },
+  "mb1_8x1k_h131072_chip_tiles_max_over_mean_tagentic_cc": {
+   "t": "2026-12-15T23:06:42",
+   "value": 1.935
+  },
+  "mb1_8x1k_h131072_ideal_saving_ms_tagentic_cc": {
+   "t": "2026-12-15T23:06:42",
+   "value": 4.52
+  },
+  "mb1_errors_tagentic_cc": {
+   "t": "2026-12-15T23:06:42",
+   "value": 0
+  },
+  "model_loads": {
+   "by": "run0",
+   "ns": 1797376244934062354,
+   "pid": 1306671,
+   "t": "2026-12-15T23:10:45",
+   "total": 1,
+   "value": 1
+  },
+  "model_loads_tagentic_cc": {
+   "by": "MB.1.0",
+   "ns": 1797375858299088539,
+   "pid": 1282439,
+   "t": "2026-12-15T23:04:18",
+   "total": 1,
+   "value": 1
+  },
+  "model_shared": {
+   "t": "2026-12-15T23:10:45",
+   "value": 0
+  },
+  "model_shared_tagentic_cc": {
+   "t": "2026-12-15T23:04:18",
+   "value": 0
+  },
+  "pos_text_tagentic_cc": {
+   "n": 1076193,
+   "repeats": 1,
+   "sha256": "bffdee742ae2d1dffe91f6fde8388d87fc2d47c0cbbbff48a9e4d82d90340eaa",
+   "source": "38 sessions of claudecode_sample.parquet (nvidia/Open-SWE-Traces, CC-BY-4.0), slice 0, chat template",
+   "t": "2026-12-15T23:04:18",
+   "value": "agentic_cc"
+  },
+  "resident_first_chunk_s": {
+   "t": "2026-12-15T23:14:27",
+   "value": 199.29
+  },
+  "resident_first_chunk_s_tagentic_cc": {
+   "t": "2026-12-15T23:06:43",
+   "value": 160.74
+  },
+  "resident_model_loaded": {
+   "t": "2026-12-15T23:14:27",
+   "value": 1
+  },
+  "resident_model_loaded_tagentic_cc": {
+   "t": "2026-12-15T23:06:43",
+   "value": 1
+  },
+  "resident_model_s": {
+   "t": "2026-12-15T23:14:27",
+   "value": 197.63
+  },
+  "resident_model_s_tagentic_cc": {
+   "t": "2026-12-15T23:06:43",
+   "value": 159.05
+  },
+  "resident_request_first_chunk_s": {
+   "t": "2026-12-15T23:14:27",
+   "value": 199.49
+  },
+  "resident_request_first_chunk_s_tagentic_cc": {
+   "t": "2026-12-15T23:06:43",
+   "value": 160.94
+  }
+ },
+ "task": "MB.1"
+}
