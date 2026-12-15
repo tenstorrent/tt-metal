@@ -85,3 +85,17 @@ bin/fasth3-gap-row, result.json. If ltx-rt moves off 5b8e5dee0004: rebase, resta
 - Left: `git fetch origin ltx-rt` (must be 5b8e5dee0004), switch to the land branch, `ttp push --detach`, the
   `landed:` note, the serving note (`--reply 2b6c5549fcdfea25`), the serve line + `ROWS serve line:` note,
   box-hours, result.json.
+
+## State at 20:45 PST 12-14 (run 7586): ltx-rt moved, landing head is c43101b15110
+
+- Final cell passed on 704f0b9454e0 (jobs 460, 466: both start orders cb3e5994dbb07653 / 6de36759eb4e705f, pass 2
+  compiled no kernel). Before the push ltx-rt moved to c17e9ede81bb (task 1926: 6e3ab229be9b, c17e9ede81bb; the 4x8
+  preset time-shards the reference voice encoder again). Rebased with no conflict:
+  landing head c43101b1511086aa22a2f9ec03ef47406726a265 (land branch); CPU 21 passed (adaln precompute + residency).
+- tree-c43101b15110 staged on yyz2-d30u08; final cell rerunning as detached `t1925-final3` (20:42 PST, job 467).
+  Want `CELL final-c43101b15110 PASS` in proof.log.
+- ltx-rt-mac has the new sha (note d8c8292ada39510c, 20:42 PST; 4ad2601bd8bfdccf named 704f0b9454e0 at 20:30 PST).
+- Coordinator update 20:34 PST: the serving note after the push carries the commit and the rows without FSDP only.
+- Left: fetch (must be c17e9ede81bb), switch to the land branch, `ttp push --detach`, `landed:` note, serving note
+  (tmp/n-serve.txt with the new sha), serve line (tmp/serve_line.py <full sha> <HH:MM> "jobs N, M") and its
+  `ROWS serve line:` note, result.json.
