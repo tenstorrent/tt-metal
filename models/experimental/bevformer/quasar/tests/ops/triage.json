@@ -30,16 +30,6 @@
   },
   {
     "platform": "ttsim",
-    "op": "softmax",
-    "error": "^hang",
-    "area": "tt-metal runtime",
-    "verified": true,
-    "cause": "From ttsim f9259339 (after v1.17.1) the NOC transaction id is 4 bits, as on Quasar (NOC_MAX_TRANSACTION_ID 0xF); the DFB implicit-sync reads and writes the softmax uses take ids 16-31 (HW_TXN_ID_MAX = 31 in tt_metal/hw/inc/internal/tt-2xx/dataflow_buffer/dataflow_buffer_config.h), whose completions count under id - 16, so the wait never ends. On ttsim v1.17.1, which still takes 5-bit ids, it passes; on Quasar hardware it would hang as on ttsim main (not run on silicon).",
-    "fix": "Allocate the DFB pool within ids 8-15 (HW_TXN_ID_MAX = 15) in tt-metal.",
-    "evidence": "tt_ms_deformable_attention_85 passes on ttsim v1.17.1 (50845de0) in 29 s and hangs on 5d9074a6; the ViT port bisected the same softmax hang to ttsim f9259339 (v1.17.1..3a93ccf9); this case was not bisected itself"
-  },
-  {
-    "platform": "ttsim",
     "op": "fused_msda_from_offsets",
     "error": "fused_msda is not supported on Quasar",
     "area": "ttnn op",
@@ -60,26 +50,6 @@
   },
   {
     "platform": "ttsim",
-    "op": "cumsum",
-    "error": "^hang",
-    "area": "ttsim",
-    "verified": false,
-    "cause": "Slow, not hung: cumsum over the last dim is exact on ttsim at widths 64, 320 and 1280 (4.7, 6.2 and 21.6 s), and its time grows faster than the width, so 40000 columns overrun the 600 s case watchdog. On Blackhole the case passes.",
-    "fix": "Rerun the case with a longer OP_TESTS_CASE_TIMEOUT to confirm; if the time keeps growing faster than linearly, read the cumsum program factory for per-tile work that repeats across the row.",
-    "evidence": "probe on ttsim 5d9074a6; no result in 420 s on v1.17.1 and 600 s on 5d9074a6"
-  },
-  {
-    "platform": "ttsim",
-    "op": "conv2d",
-    "error": "^hang",
-    "area": "ttnn op",
-    "verified": false,
-    "cause": "The Quasar conv2d fork hangs on Blackhole too, and on ttsim v1.17.1 as on ttsim main, so neither ttsim nor its 4-bit NOC transaction id causes it; where the kernels wait is not found yet.",
-    "fix": "Find the stuck kernel with tt-triage / the watcher on Blackhole, where it also hangs, and fix the fork's program factory or kernels.",
-    "evidence": "tt_common_645: no result in 420 s on ttsim v1.17.1 (50845de0) and 600 s on 5d9074a6; the model's conv2d on Blackhole hangs (BEVFORMER_HOST_OPS=conv2d in every Blackhole run)"
-  },
-  {
-    "platform": "ttsim",
     "op": "logit",
     "error": "inf/nan",
     "area": "LLK",
@@ -87,15 +57,6 @@
     "cause": "The logit kernel (unary/device/kernels/compute/logit_kernel.cpp) gives -inf for every input, log(0): x / (1 - x) comes out 0. clamp and log alone are right, so the fault is in the chain's middle: the second copy of the tmp0 tile into Dest 1, or the SFPU binary divide of Dest 1 by Dest 0.",
     "fix": "Run copy_tile to Dest 1 and the SFPU binary divide on Dest 1 / Dest 0 alone on Quasar to find which one zeroes the quotient, and fix that LLK.",
     "evidence": "probe on ttsim 5d9074a6: logit of 0.01..0.99 gives -inf in float32 and bfloat16, with and without eps; clamp and log of the same tensor are right"
-  },
-  {
-    "platform": "ttsim",
-    "error": "noc_cmd_ctrl: multicast",
-    "area": "ttsim",
-    "verified": true,
-    "cause": "The op's multicast program config (linear, matmul, conv2d) sends its operands by NOC multicast; ttsim's Quasar NOC does not model multicast (ttsim src/tile.cpp noc_cmd_ctrl, the multicast bit is UnimplementedFunctionality).",
-    "fix": "Model NOC multicast in ttsim.",
-    "evidence": "ttsim 5d9074a6 src/tile.cpp:2077"
   },
   {
     "platform": "ttsim",
@@ -192,5 +153,15 @@
     "cause": "An int32 (DataFormat 8) tilize unpacks into SrcA, which cannot hold int32 (ttsim src/tensix.cpp check_unpack_formats), although the tilize program factories ask for UnpackToDest on Quasar for an int32 input (tilize_multi_core_*_program_factory.cpp).",
     "fix": "Make the Quasar tilize unpack honour UnpackToDest for int32.",
     "evidence": "ttsim check; the factories' unpack modes read, the LLK tilize unpack not yet"
+  },
+  {
+    "platform": "ttsim",
+    "op": "linear",
+    "error": "max diff",
+    "area": "ttnn op",
+    "verified": true,
+    "cause": "With a 2D multicast program config (MatmulMultiCoreReuseMultiCastProgramConfig) the Quasar linear adds the bias after the matmul, through the Quasar binary add (matmul.cpp get_post_process_bias: only the 1D and DRAM-sharded configs fuse it), but leaves the config's fused activation in the matmul kernel; only a MatmulUnifiedProgramConfig's activation moves after the bias (matmul.cpp activations_after_op). So the output is relu(x @ w) + b, not relu(x @ w + b). Cases with large sums pass because the bias rarely flips a sign there.",
+    "fix": "Move a 2D multicast config's fused activation after the post-processed bias add, as the unified config's, in the Quasar matmul.cpp.",
+    "evidence": "probe on ttsim 5d9074a6, tt_common_222's config (M=1, K=18, N=128): bias + relu differs by 0.39 from relu(xw + b) and by 0.006 from relu(xw) + b; bias alone, relu alone and neither are exact"
   }
 ]

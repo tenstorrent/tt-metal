@@ -46,7 +46,7 @@ TT_METAL_CORE_GRID_OVERRIDE_TODEPRECATE=1,0 BEVFORMER_HOST_OPS=conv2d \
 
 # 4. Every case on Quasar ttsim -> STATUS_ttsim.{json,md}; conv2d runs on the device here. With the ttsim
 #    variables of ../../README.md, "Run on ttsim" (TT_METAL_DISABLE_SFPLOADMACRO and
-#    TT_METAL_QUASAR_NOC_API_VERSION=1 included: ttsim has neither SFPLOADMACRO nor NOC API v2)
+#    TT_METAL_QUASAR_NOC_API_VERSION=2 included: ttsim has no SFPLOADMACRO, and DFB implicit sync hangs under v1)
 python models/experimental/bevformer/quasar/tests/ops/run_op_tests.py
 ```
 
