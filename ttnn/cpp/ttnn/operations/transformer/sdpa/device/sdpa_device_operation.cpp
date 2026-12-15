@@ -152,8 +152,9 @@ void SDPAOperation::validate_on_program_cache_miss(const SDPAParams& attrs, cons
                 "When mask is provided to SDPA, it must be in BF16, BFP8, or BFP4 dataformat");
 
             TT_FATAL(
-                mask.buffer()->buffer_type() == tt::tt_metal::BufferType::DRAM,
-                "When mask is provided to SDPA, it must be in DRAM");
+                mask.buffer()->buffer_type() == tt::tt_metal::BufferType::DRAM ||
+                    mask.buffer()->buffer_type() == tt::tt_metal::BufferType::L1,
+                "When mask is provided to SDPA, it must be in DRAM or L1");
 
             const auto& mask_shape = mask.logical_shape();
             const auto q_shape = q.logical_shape();
@@ -166,7 +167,9 @@ void SDPAOperation::validate_on_program_cache_miss(const SDPAParams& attrs, cons
             TT_FATAL(
                 mask_shape[1] == 1 || mask_shape[1] == q_shape[1],
                 "Mask num_heads must either be 1 (to be broadcasted across all heads) or must match Q heads dimension");
-            TT_FATAL(mask_shape[2] == q_shape[2], "Mask sequence length must match Q sequence length");
+            TT_FATAL(
+                mask_shape[2] == q_shape[2] || mask_shape[2] == tt::constants::TILE_HEIGHT,
+                "Mask sequence length must match Q sequence length or be a single broadcast tile (32)");
             TT_FATAL(mask_shape[3] == k_shape[2], "Mask sequence length must match K sequence length");
         }
 
@@ -535,6 +538,15 @@ SDPAOperation::spec_return_value_t SDPAOperation::compute_output_specs(
     auto shape = tensors.q.logical_shape();
     if (attrs.use_mla) {
         shape[3] = attrs.head_dim_v.value_or(shape[3]);
+    }
+    const bool fuse_concat_heads =
+        tensors.attn_mask.has_value() &&
+        tensors.attn_mask->buffer()->buffer_type() == tt::tt_metal::BufferType::L1 &&
+        tensors.attn_mask->logical_shape()[1] == 1 &&
+        tensors.attn_mask->logical_shape()[2] == tt::constants::TILE_HEIGHT &&
+        shape[2] > tt::constants::TILE_HEIGHT;
+    if (fuse_concat_heads) {
+        shape = ttnn::Shape({1, 1, shape[0] * shape[2], shape[1] * shape[3]});
     }
     return tt::tt_metal::TensorSpec(
         shape, TensorLayout(tensors.q.dtype(), PageConfig(Layout::TILE), attrs.output_mem_config));

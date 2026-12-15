@@ -490,12 +490,30 @@ tt::tt_metal::TensorSpec SdpaDecodeDeviceOperation::compute_output_specs(
     }
     Layout output_layout = input.layout() == Layout::ROW_MAJOR ? Layout::ROW_MAJOR : Layout::TILE;
     ttnn::Shape output_shape = input.logical_shape();
-    output_shape[1] = B;
-    output_shape[2] = num_q_heads;
+    const uint32_t vDH_logical = use_mla ? operation_attributes.head_dim_v.value() : input.logical_shape()[3];
+    const uint32_t num_kv_heads_out =
+        (!use_mla && operation_attributes.paged_cache_geometry.active())
+            ? operation_attributes.paged_cache_geometry.num_kv_heads
+            : tensor_args.k.padded_shape()[1];
+    const bool fuse_concat_heads =
+        !operation_attributes.output_mem_config.is_sharded() &&
+        operation_attributes.output_mem_config.buffer_type() == BufferType::L1 &&
+        !use_mla &&
+        input.layout() == Layout::TILE &&
+        input.dtype() == DataType::BFLOAT16 &&
+        num_kv_heads_out > 1 &&
+        num_q_heads <= 16 &&
+        (num_q_heads * vDH_logical) % 32 == 0;
+    if (fuse_concat_heads) {
+        output_shape = ttnn::Shape({1, 1, B, num_q_heads * vDH_logical});
+    } else {
+        output_shape[1] = B;
+        output_shape[2] = num_q_heads;
 
-    // Preserve logical head_dim by default; only override in MLA mode.
-    if (use_mla) {
-        output_shape[3] = operation_attributes.head_dim_v.value();
+        // Preserve logical head_dim by default; only override in MLA mode.
+        if (use_mla) {
+            output_shape[3] = operation_attributes.head_dim_v.value();
+        }
     }
     return tt::tt_metal::TensorSpec(
         output_shape, TensorLayout(input.dtype(), PageConfig(output_layout), operation_attributes.output_mem_config));

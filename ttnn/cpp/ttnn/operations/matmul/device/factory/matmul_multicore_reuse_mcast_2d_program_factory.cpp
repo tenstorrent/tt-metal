@@ -93,6 +93,16 @@ static ProgramDescriptor create_program_mcast_in0_in1_descriptor(
 
     bool fuse_op = fused_op_signaler.has_value();
 
+    bool fuse_glu = false;
+    if (fused_activation.has_value()) {
+        const auto& act = fused_activation.value();
+        const auto params = act.get_params();
+        if ((act.op_type == UnaryOpType::SILU && !params.empty() && params[0] == 2.0f) ||
+            (act.op_type == UnaryOpType::SIGMOID && !params.empty() && params[0] == 4.0f)) {
+            fuse_glu = true;
+        }
+    }
+
     TensorMemoryLayout in0_memory_layout = in0_tensor.memory_config().memory_layout();
 
     uint32_t num_blocks = K / in0_block_w;
@@ -140,7 +150,13 @@ static ProgramDescriptor create_program_mcast_in0_in1_descriptor(
     // dram_sharded factory. No-op on Wormhole and for tiles already >= dram_alignment.
     uint32_t bias_aligned_tile_size = tt::align(bias_single_tile_size, dram_alignment);
 
-    bool do_not_inplace_interm0_out_CB = output_is_sharded && (per_core_M != out_block_h);
+    bool do_not_inplace_interm0_out_CB = (output_is_sharded && (per_core_M != out_block_h)) || fuse_glu;
+    if (fuse_glu) {
+        TT_FATAL(
+            bias_mesh.has_value() && bias_data_format == tt::DataFormat::Float16_b && !untilize_out &&
+                !output_is_sharded && per_core_N % 2 == 0 && (out_block_w / 2) % out_subblock_w == 0,
+            "FUSE_GLU requires Float16_b bias, !untilize_out, !output_is_sharded, even per_core_N, and (out_block_w/2) % out_subblock_w == 0");
+    }
 
     uint32_t in0_block_h = out_block_h;
     uint32_t in1_block_w = out_block_w;
@@ -167,6 +183,8 @@ static ProgramDescriptor create_program_mcast_in0_in1_descriptor(
     uint32_t out_CB_tiles = out_block_tiles;  // No double buffer
     if (output_is_sharded) {
         out_CB_tiles = out_shard_tiles;
+    } else if (fuse_glu) {
+        out_CB_tiles = 2 * out_subblock_h * out_subblock_w;
     }
     uint32_t out_CB_size = out_CB_tiles * output_single_tile_size;
     uint32_t interm0_CB_tiles = out_block_tiles;  // No double buffer
@@ -465,6 +483,10 @@ static ProgramDescriptor create_program_mcast_in0_in1_descriptor(
     tt::tt_metal::TensorAccessorArgs().append_to(in0_sender_compile_time_args);  // placeholder for sparsity
     in0_sender_compile_time_args.push_back((std::uint32_t)0);  // num_batch_compute (unused, sparsity disabled)
 
+    const uint32_t N_out = fuse_glu ? (out_tensor.padded_shape()[-1] / output_tile.get_width()) : N;
+    const uint32_t w_per_core_N = fuse_glu ? (per_core_N / 2) : per_core_N;
+    const uint32_t w_out_block_w = fuse_glu ? (out_block_w / 2) : out_block_w;
+
     std::vector<uint32_t> in1_sender_writer_compile_time_args = {
         // READER
         // in1 tensor args
@@ -495,18 +517,18 @@ static ProgramDescriptor create_program_mcast_in0_in1_descriptor(
 
         // WRITER
         // out tensor args
-        (std::uint32_t)1,                   // out_tensor_stride_w
-        (std::uint32_t)N,                   // out_tensor_stride_h
-        (std::uint32_t)out_subblock_w,      // out_tensor_next_subblock_stride_w
-        (std::uint32_t)out_subblock_h * N,  // out_tensor_next_subblock_stride_h
-        (std::uint32_t)out_block_w,         // out_tensor_next_w_dim_block_stride
-        (std::uint32_t)out_block_h * N,     // out_tensor_next_h_dim_block_stride
+        (std::uint32_t)1,                       // out_tensor_stride_w
+        (std::uint32_t)N_out,                   // out_tensor_stride_h
+        (std::uint32_t)out_subblock_w,          // out_tensor_next_subblock_stride_w
+        (std::uint32_t)out_subblock_h * N_out,  // out_tensor_next_subblock_stride_h
+        (std::uint32_t)w_out_block_w,           // out_tensor_next_w_dim_block_stride
+        (std::uint32_t)out_block_h * N_out,     // out_tensor_next_h_dim_block_stride
         // out subblock args
         (std::uint32_t)out_subblock_w,                     // out_subblock_w
         (std::uint32_t)out_subblock_h,                     // out_subblock_h
         (std::uint32_t)(out_subblock_w * out_subblock_h),  // out_subblocks_w * out_subblocks_h
         // batch args
-        (std::uint32_t)M * N  // MtNt
+        (std::uint32_t)M * N_out  // MtNt
     };
     if (bias_mesh.has_value()) {
         in1_sender_writer_compile_time_args.push_back((std::uint32_t)1);  // in3_tensor_stride_w
@@ -566,18 +588,18 @@ static ProgramDescriptor create_program_mcast_in0_in1_descriptor(
 
         // WRITER
         // out tensor args
-        (std::uint32_t)1,                   // out_tensor_stride_w
-        (std::uint32_t)N,                   // out_tensor_stride_h
-        (std::uint32_t)out_subblock_w,      // out_tensor_next_subblock_stride_w
-        (std::uint32_t)out_subblock_h * N,  // out_tensor_next_subblock_stride_h
-        (std::uint32_t)out_block_w,         // out_tensor_next_w_dim_block_stride
-        (std::uint32_t)out_block_h * N,     // out_tensor_next_h_dim_block_stride
+        (std::uint32_t)1,                       // out_tensor_stride_w
+        (std::uint32_t)N_out,                   // out_tensor_stride_h
+        (std::uint32_t)out_subblock_w,          // out_tensor_next_subblock_stride_w
+        (std::uint32_t)out_subblock_h * N_out,  // out_tensor_next_subblock_stride_h
+        (std::uint32_t)w_out_block_w,           // out_tensor_next_w_dim_block_stride
+        (std::uint32_t)out_block_h * N_out,     // out_tensor_next_h_dim_block_stride
         // out subblock args
         (std::uint32_t)out_subblock_w,                     // out_subblock_w
         (std::uint32_t)out_subblock_h,                     // out_subblock_h
         (std::uint32_t)(out_subblock_w * out_subblock_h),  // out_subblocks_w * out_subblocks_h
         // batch args
-        (std::uint32_t)M * N  // MtNt
+        (std::uint32_t)M * N_out  // MtNt
     };
     if (bias_mesh.has_value()) {
         in1_receiver_writer_compile_time_args.push_back((std::uint32_t)in1_block_w);
@@ -604,6 +626,12 @@ static ProgramDescriptor create_program_mcast_in0_in1_descriptor(
             mm_kernel_defines["PACK_RELU"] = "1";
         } else {
             mm_kernel_defines["SFPU_ACTIVATION"] = "1";
+        }
+    }
+    if (fuse_glu) {
+        mm_kernel_defines["FUSE_GLU"] = "1";
+        if (output_data_format != tt::DataFormat::Float16_b) {
+            mm_kernel_defines["GLU_PACK_RECONFIG"] = "1";
         }
     }
     if (packer_l1_acc_en) {
@@ -937,6 +965,9 @@ static ProgramDescriptor create_program_mcast_in0_in1_descriptor(
             named_compile_args.push_back({"activation_param1", params.param1});
             named_compile_args.push_back({"activation_param2", params.param2});
         }
+        if (fuse_glu) {
+            named_compile_args.push_back({"cb_glu_tmp", tt::CBIndex::c_8});
+        }
         compute_kernel_desc.named_compile_time_args = std::move(named_compile_args);
     }
     // When accumulating in fp32 with the K reduction split across blocks, the intermediate
@@ -1108,6 +1139,21 @@ static ProgramDescriptor create_program_mcast_in0_in1_descriptor(
         desc.cbs.push_back(std::move(cb_desc));
     }
 
+    // CB 8: temporary buffer for fused SwiGLU / GLU activated gate subblock
+    if (fuse_glu) {
+        const uint32_t glu_tmp_single_tile_size = output_tile.get_tile_size(tt::DataFormat::Float16_b);
+        const uint32_t glu_tmp_CB_tiles = out_subblock_num_tiles;
+        CBDescriptor cb_desc;
+        cb_desc.total_size = glu_tmp_CB_tiles * glu_tmp_single_tile_size;
+        cb_desc.core_ranges = CoreRangeSet(all_cores);
+        cb_desc.format_descriptors.push_back(CBFormatDescriptor{
+            .buffer_index = tt::CBIndex::c_8,
+            .data_format = tt::DataFormat::Float16_b,
+            .page_size = glu_tmp_single_tile_size,
+            .tile = output_tile_desc});
+        desc.cbs.push_back(std::move(cb_desc));
+    }
+
     // Intermediate CB read
 
     if (in0_transpose_tile) {
@@ -1143,19 +1189,23 @@ static ProgramDescriptor create_program_mcast_in0_in1_descriptor(
     uint32_t last_out_block_h = last_per_core_M % out_block_h == 0 ? out_block_h : last_per_core_M % out_block_h;
     uint32_t last_out_block_w = last_per_core_N % out_block_w == 0 ? out_block_w : last_per_core_N % out_block_w;
     uint32_t last_out_num_blocks_h = ((last_per_core_M - 1) / out_block_h) + 1;
-    uint32_t last_out_num_blocks_w = ((last_per_core_N - 1) / out_block_w) + 1;
     uint32_t last_block_num_nonzero_subblocks_h = ((last_out_block_h - 1) / out_subblock_h) + 1;
-    uint32_t last_block_num_nonzero_subblocks_w = ((last_out_block_w - 1) / out_subblock_w) + 1;
     uint32_t last_subblock_of_last_block_h =
         last_out_block_h % out_subblock_h == 0 ? out_subblock_h : last_out_block_h % out_subblock_h;
+
+    uint32_t w_last_per_core_N = N_out % w_per_core_N == 0 ? w_per_core_N : N_out % w_per_core_N;
+    uint32_t w_last_out_block_w =
+        w_last_per_core_N % w_out_block_w == 0 ? w_out_block_w : w_last_per_core_N % w_out_block_w;
+    uint32_t last_out_num_blocks_w = ((w_last_per_core_N - 1) / w_out_block_w) + 1;
+    uint32_t last_block_num_nonzero_subblocks_w = ((w_last_out_block_w - 1) / out_subblock_w) + 1;
     uint32_t last_subblock_of_last_block_w =
-        last_out_block_w % out_subblock_w == 0 ? out_subblock_w : last_out_block_w % out_subblock_w;
+        w_last_out_block_w % out_subblock_w == 0 ? out_subblock_w : w_last_out_block_w % out_subblock_w;
     uint32_t last_block_padded_subblock_tiles_addr_skip =
         output_single_tile_size * (out_subblock_w - last_subblock_of_last_block_w);
     uint32_t last_block_padded_block_tiles_w_skip =
-        (out_subblock_w * out_subblock_h) * (out_block_w / out_subblock_w - last_block_num_nonzero_subblocks_w);
+        (out_subblock_w * out_subblock_h) * (w_out_block_w / out_subblock_w - last_block_num_nonzero_subblocks_w);
     uint32_t last_block_padded_block_tiles_h_skip =
-        (out_block_h / out_subblock_h - last_block_num_nonzero_subblocks_h) * (out_block_w * out_subblock_h);
+        (out_block_h / out_subblock_h - last_block_num_nonzero_subblocks_h) * (w_out_block_w * out_subblock_h);
 
     if (in0_block_sharded) {
         if (in0_noc == tt::tt_metal::NOC::NOC_1) {
@@ -1311,7 +1361,7 @@ static ProgramDescriptor create_program_mcast_in0_in1_descriptor(
                     // WRITER
                     // out tensor args
                     (std::uint32_t)out_tensor.address(),
-                    ((std::uint32_t)in1_idx * per_core_N) + (in0_idx * per_core_M * N)  // out_tensor_start_tile_id
+                    ((std::uint32_t)in1_idx * w_per_core_N) + (in0_idx * per_core_M * N_out)  // out_tensor_start_tile_id
                 };
 
                 if (in1_idx == in1_end_idx) {  // right cores when no transpose_mcast
@@ -1322,7 +1372,7 @@ static ProgramDescriptor create_program_mcast_in0_in1_descriptor(
                     mm_in1_sender_writer_args.push_back(out_block_h / out_subblock_h);
                     mm_in1_sender_writer_args.push_back(out_subblock_h);
                     mm_in1_sender_writer_args.push_back(0);
-                    mm_in1_sender_writer_args.push_back(out_block_w / out_subblock_w);
+                    mm_in1_sender_writer_args.push_back(w_out_block_w / out_subblock_w);
                     mm_in1_sender_writer_args.push_back(last_block_num_nonzero_subblocks_w);
                     mm_in1_sender_writer_args.push_back(last_subblock_of_last_block_w);
                     mm_in1_sender_writer_args.push_back(last_block_padded_subblock_tiles_addr_skip);
@@ -1335,8 +1385,8 @@ static ProgramDescriptor create_program_mcast_in0_in1_descriptor(
                     mm_in1_sender_writer_args.push_back(out_block_h / out_subblock_h);
                     mm_in1_sender_writer_args.push_back(out_subblock_h);
                     mm_in1_sender_writer_args.push_back(0);
-                    mm_in1_sender_writer_args.push_back(out_block_w / out_subblock_w);
-                    mm_in1_sender_writer_args.push_back(out_block_w / out_subblock_w);
+                    mm_in1_sender_writer_args.push_back(w_out_block_w / out_subblock_w);
+                    mm_in1_sender_writer_args.push_back(w_out_block_w / out_subblock_w);
                     mm_in1_sender_writer_args.push_back(out_subblock_w);
                     mm_in1_sender_writer_args.push_back(0);
                     mm_in1_sender_writer_args.push_back(0);
@@ -1454,8 +1504,8 @@ static ProgramDescriptor create_program_mcast_in0_in1_descriptor(
 
                     // WRITER
                     // out tensor args
-                    (std::uint32_t)out_tensor.address(),                                // out_tensor_addr
-                    ((std::uint32_t)in1_idx * per_core_N) + (in0_idx * per_core_M * N)  // out_tensor_start_tile_id
+                    (std::uint32_t)out_tensor.address(),                                        // out_tensor_addr
+                    ((std::uint32_t)in1_idx * w_per_core_N) + (in0_idx * per_core_M * N_out)  // out_tensor_start_tile_id
                 };
 
                 if (in1_idx == in1_end_idx and in0_idx == in0_end_idx) {  // bottom-right core when no transpose_mcast
@@ -1464,7 +1514,7 @@ static ProgramDescriptor create_program_mcast_in0_in1_descriptor(
                     mm_in1_receiver_writer_args.push_back(last_block_num_nonzero_subblocks_h);
                     mm_in1_receiver_writer_args.push_back(last_subblock_of_last_block_h);
                     mm_in1_receiver_writer_args.push_back(last_block_padded_block_tiles_h_skip);
-                    mm_in1_receiver_writer_args.push_back(out_block_w / out_subblock_w);
+                    mm_in1_receiver_writer_args.push_back(w_out_block_w / out_subblock_w);
                     mm_in1_receiver_writer_args.push_back(last_block_num_nonzero_subblocks_w);
                     mm_in1_receiver_writer_args.push_back(last_subblock_of_last_block_w);
                     mm_in1_receiver_writer_args.push_back(last_block_padded_subblock_tiles_addr_skip);
@@ -1475,8 +1525,8 @@ static ProgramDescriptor create_program_mcast_in0_in1_descriptor(
                     mm_in1_receiver_writer_args.push_back(last_block_num_nonzero_subblocks_h);
                     mm_in1_receiver_writer_args.push_back(last_subblock_of_last_block_h);
                     mm_in1_receiver_writer_args.push_back(last_block_padded_block_tiles_h_skip);
-                    mm_in1_receiver_writer_args.push_back(out_block_w / out_subblock_w);
-                    mm_in1_receiver_writer_args.push_back(out_block_w / out_subblock_w);
+                    mm_in1_receiver_writer_args.push_back(w_out_block_w / out_subblock_w);
+                    mm_in1_receiver_writer_args.push_back(w_out_block_w / out_subblock_w);
                     mm_in1_receiver_writer_args.push_back(out_subblock_w);
                     mm_in1_receiver_writer_args.push_back(0);
                     mm_in1_receiver_writer_args.push_back(0);
@@ -1486,7 +1536,7 @@ static ProgramDescriptor create_program_mcast_in0_in1_descriptor(
                     mm_in1_receiver_writer_args.push_back(out_block_h / out_subblock_h);
                     mm_in1_receiver_writer_args.push_back(out_subblock_h);
                     mm_in1_receiver_writer_args.push_back(0);
-                    mm_in1_receiver_writer_args.push_back(out_block_w / out_subblock_w);
+                    mm_in1_receiver_writer_args.push_back(w_out_block_w / out_subblock_w);
                     mm_in1_receiver_writer_args.push_back(last_block_num_nonzero_subblocks_w);
                     mm_in1_receiver_writer_args.push_back(last_subblock_of_last_block_w);
                     mm_in1_receiver_writer_args.push_back(last_block_padded_subblock_tiles_addr_skip);
@@ -1497,8 +1547,8 @@ static ProgramDescriptor create_program_mcast_in0_in1_descriptor(
                     mm_in1_receiver_writer_args.push_back(out_block_h / out_subblock_h);
                     mm_in1_receiver_writer_args.push_back(out_subblock_h);
                     mm_in1_receiver_writer_args.push_back(0);
-                    mm_in1_receiver_writer_args.push_back(out_block_w / out_subblock_w);
-                    mm_in1_receiver_writer_args.push_back(out_block_w / out_subblock_w);
+                    mm_in1_receiver_writer_args.push_back(w_out_block_w / out_subblock_w);
+                    mm_in1_receiver_writer_args.push_back(w_out_block_w / out_subblock_w);
                     mm_in1_receiver_writer_args.push_back(out_subblock_w);
                     mm_in1_receiver_writer_args.push_back(0);
                     mm_in1_receiver_writer_args.push_back(0);
@@ -1626,6 +1676,16 @@ create_program_mcast_in0_in1(
 
     bool fuse_op = fused_op_signaler.has_value();
 
+    bool fuse_glu = false;
+    if (fused_activation.has_value()) {
+        const auto& act = fused_activation.value();
+        const auto params = act.get_params();
+        if ((act.op_type == UnaryOpType::SILU && !params.empty() && params[0] == 2.0f) ||
+            (act.op_type == UnaryOpType::SIGMOID && !params.empty() && params[0] == 4.0f)) {
+            fuse_glu = true;
+        }
+    }
+
     TensorMemoryLayout in0_memory_layout = in0_tensor.memory_config().memory_layout();
 
     uint32_t num_blocks = K / in0_block_w;
@@ -1663,7 +1723,13 @@ create_program_mcast_in0_in1(
         B,
         per_core_M * per_core_N,
         B * per_core_M * per_core_N);
-    bool do_not_inplace_interm0_out_CB = output_is_sharded && (per_core_M != out_block_h);
+    bool do_not_inplace_interm0_out_CB = (output_is_sharded && (per_core_M != out_block_h)) || fuse_glu;
+    if (fuse_glu) {
+        TT_FATAL(
+            bias_mesh.has_value() && bias_data_format == tt::DataFormat::Float16_b && !untilize_out &&
+                !output_is_sharded && per_core_N % 2 == 0 && (out_block_w / 2) % out_subblock_w == 0,
+            "FUSE_GLU requires Float16_b bias, !untilize_out, !output_is_sharded, even per_core_N, and (out_block_w/2) % out_subblock_w == 0");
+    }
 
     uint32_t in0_block_h = out_block_h;
     uint32_t in1_block_w = out_block_w;
@@ -1706,6 +1772,8 @@ create_program_mcast_in0_in1(
     uint32_t out_CB_tiles = out_block_tiles;  // No double buffer
     if (output_is_sharded) {
         out_CB_tiles = out_shard_tiles;
+    } else if (fuse_glu) {
+        out_CB_tiles = 2 * out_subblock_h * out_subblock_w;
     }
     uint32_t out_CB_size = out_CB_tiles * output_single_tile_size;
     uint32_t interm0_CB_tiles = out_block_tiles;  // No double buffer
@@ -2004,6 +2072,10 @@ create_program_mcast_in0_in1(
     tt::tt_metal::TensorAccessorArgs().append_to(in0_sender_compile_time_args);  // placeholder for sparsity
     in0_sender_compile_time_args.push_back((std::uint32_t)0);  // num_batch_compute (unused, sparsity disabled)
 
+    const uint32_t N_out = fuse_glu ? (out_tensor.padded_shape()[-1] / output_tile.get_width()) : N;
+    const uint32_t w_per_core_N = fuse_glu ? (per_core_N / 2) : per_core_N;
+    const uint32_t w_out_block_w = fuse_glu ? (out_block_w / 2) : out_block_w;
+
     std::vector<uint32_t> in1_sender_writer_compile_time_args = {
         // READER
         // in1 tensor args
@@ -2034,18 +2106,18 @@ create_program_mcast_in0_in1(
 
         // WRITER
         // out tensor args
-        (std::uint32_t)1,                   // out_tensor_stride_w
-        (std::uint32_t)N,                   // out_tensor_stride_h
-        (std::uint32_t)out_subblock_w,      // out_tensor_next_subblock_stride_w
-        (std::uint32_t)out_subblock_h * N,  // out_tensor_next_subblock_stride_h
-        (std::uint32_t)out_block_w,         // out_tensor_next_w_dim_block_stride
-        (std::uint32_t)out_block_h * N,     // out_tensor_next_h_dim_block_stride
+        (std::uint32_t)1,                       // out_tensor_stride_w
+        (std::uint32_t)N_out,                   // out_tensor_stride_h
+        (std::uint32_t)out_subblock_w,          // out_tensor_next_subblock_stride_w
+        (std::uint32_t)out_subblock_h * N_out,  // out_tensor_next_subblock_stride_h
+        (std::uint32_t)w_out_block_w,           // out_tensor_next_w_dim_block_stride
+        (std::uint32_t)out_block_h * N_out,     // out_tensor_next_h_dim_block_stride
         // out subblock args
         (std::uint32_t)out_subblock_w,                     // out_subblock_w
         (std::uint32_t)out_subblock_h,                     // out_subblock_h
         (std::uint32_t)(out_subblock_w * out_subblock_h),  // out_subblocks_w * out_subblocks_h
         // batch args
-        (std::uint32_t)M * N  // MtNt
+        (std::uint32_t)M * N_out  // MtNt
     };
     if (bias_mesh.has_value()) {
         in1_sender_writer_compile_time_args.push_back((std::uint32_t)1);  // in3_tensor_stride_w
@@ -2105,18 +2177,18 @@ create_program_mcast_in0_in1(
 
         // WRITER
         // out tensor args
-        (std::uint32_t)1,                   // out_tensor_stride_w
-        (std::uint32_t)N,                   // out_tensor_stride_h
-        (std::uint32_t)out_subblock_w,      // out_tensor_next_subblock_stride_w
-        (std::uint32_t)out_subblock_h * N,  // out_tensor_next_subblock_stride_h
-        (std::uint32_t)out_block_w,         // out_tensor_next_w_dim_block_stride
-        (std::uint32_t)out_block_h * N,     // out_tensor_next_h_dim_block_stride
+        (std::uint32_t)1,                       // out_tensor_stride_w
+        (std::uint32_t)N_out,                   // out_tensor_stride_h
+        (std::uint32_t)out_subblock_w,          // out_tensor_next_subblock_stride_w
+        (std::uint32_t)out_subblock_h * N_out,  // out_tensor_next_subblock_stride_h
+        (std::uint32_t)w_out_block_w,           // out_tensor_next_w_dim_block_stride
+        (std::uint32_t)out_block_h * N_out,     // out_tensor_next_h_dim_block_stride
         // out subblock args
         (std::uint32_t)out_subblock_w,                     // out_subblock_w
         (std::uint32_t)out_subblock_h,                     // out_subblock_h
         (std::uint32_t)(out_subblock_w * out_subblock_h),  // out_subblocks_w * out_subblocks_h
         // batch args
-        (std::uint32_t)M * N  // MtNt
+        (std::uint32_t)M * N_out  // MtNt
     };
     if (bias_mesh.has_value()) {
         in1_receiver_writer_compile_time_args.push_back((std::uint32_t)in1_block_w);
@@ -2143,6 +2215,12 @@ create_program_mcast_in0_in1(
             mm_kernel_defines["PACK_RELU"] = "1";
         } else {
             mm_kernel_defines["SFPU_ACTIVATION"] = "1";
+        }
+    }
+    if (fuse_glu) {
+        mm_kernel_defines["FUSE_GLU"] = "1";
+        if (output_data_format != tt::DataFormat::Float16_b) {
+            mm_kernel_defines["GLU_PACK_RECONFIG"] = "1";
         }
     }
     if (packer_l1_acc_en) {
@@ -2638,19 +2716,23 @@ create_program_mcast_in0_in1(
     uint32_t last_out_block_h = last_per_core_M % out_block_h == 0 ? out_block_h : last_per_core_M % out_block_h;
     uint32_t last_out_block_w = last_per_core_N % out_block_w == 0 ? out_block_w : last_per_core_N % out_block_w;
     uint32_t last_out_num_blocks_h = ((last_per_core_M - 1) / out_block_h) + 1;
-    uint32_t last_out_num_blocks_w = ((last_per_core_N - 1) / out_block_w) + 1;
     uint32_t last_block_num_nonzero_subblocks_h = ((last_out_block_h - 1) / out_subblock_h) + 1;
-    uint32_t last_block_num_nonzero_subblocks_w = ((last_out_block_w - 1) / out_subblock_w) + 1;
     uint32_t last_subblock_of_last_block_h =
         last_out_block_h % out_subblock_h == 0 ? out_subblock_h : last_out_block_h % out_subblock_h;
+
+    uint32_t w_last_per_core_N = N_out % w_per_core_N == 0 ? w_per_core_N : N_out % w_per_core_N;
+    uint32_t w_last_out_block_w =
+        w_last_per_core_N % w_out_block_w == 0 ? w_out_block_w : w_last_per_core_N % w_out_block_w;
+    uint32_t last_out_num_blocks_w = ((w_last_per_core_N - 1) / w_out_block_w) + 1;
+    uint32_t last_block_num_nonzero_subblocks_w = ((w_last_out_block_w - 1) / out_subblock_w) + 1;
     uint32_t last_subblock_of_last_block_w =
-        last_out_block_w % out_subblock_w == 0 ? out_subblock_w : last_out_block_w % out_subblock_w;
+        w_last_out_block_w % out_subblock_w == 0 ? out_subblock_w : w_last_out_block_w % out_subblock_w;
     uint32_t last_block_padded_subblock_tiles_addr_skip =
         output_single_tile_size * (out_subblock_w - last_subblock_of_last_block_w);
     uint32_t last_block_padded_block_tiles_w_skip =
-        (out_subblock_w * out_subblock_h) * (out_block_w / out_subblock_w - last_block_num_nonzero_subblocks_w);
+        (out_subblock_w * out_subblock_h) * (w_out_block_w / out_subblock_w - last_block_num_nonzero_subblocks_w);
     uint32_t last_block_padded_block_tiles_h_skip =
-        (out_block_h / out_subblock_h - last_block_num_nonzero_subblocks_h) * (out_block_w * out_subblock_h);
+        (out_block_h / out_subblock_h - last_block_num_nonzero_subblocks_h) * (w_out_block_w * out_subblock_h);
 
     if (in0_block_sharded) {
         if (in0_noc == tt::tt_metal::NOC::NOC_1) {
@@ -2818,7 +2900,7 @@ create_program_mcast_in0_in1(
                     // WRITER
                     // out tensor args
                     (std::uint32_t)out_tensor.address(),
-                    ((std::uint32_t)in1_idx * per_core_N) + (in0_idx * per_core_M * N)  // out_tensor_start_tile_id
+                    ((std::uint32_t)in1_idx * w_per_core_N) + (in0_idx * per_core_M * N_out)  // out_tensor_start_tile_id
                 };
 
                 if (in1_idx == in1_end_idx) {  // right cores when no transpose_mcast
@@ -2829,7 +2911,7 @@ create_program_mcast_in0_in1(
                     mm_in1_sender_writer_args.push_back(out_block_h / out_subblock_h);
                     mm_in1_sender_writer_args.push_back(out_subblock_h);
                     mm_in1_sender_writer_args.push_back(0);
-                    mm_in1_sender_writer_args.push_back(out_block_w / out_subblock_w);
+                    mm_in1_sender_writer_args.push_back(w_out_block_w / out_subblock_w);
                     mm_in1_sender_writer_args.push_back(last_block_num_nonzero_subblocks_w);
                     mm_in1_sender_writer_args.push_back(last_subblock_of_last_block_w);
                     mm_in1_sender_writer_args.push_back(last_block_padded_subblock_tiles_addr_skip);
@@ -2842,8 +2924,8 @@ create_program_mcast_in0_in1(
                     mm_in1_sender_writer_args.push_back(out_block_h / out_subblock_h);
                     mm_in1_sender_writer_args.push_back(out_subblock_h);
                     mm_in1_sender_writer_args.push_back(0);
-                    mm_in1_sender_writer_args.push_back(out_block_w / out_subblock_w);
-                    mm_in1_sender_writer_args.push_back(out_block_w / out_subblock_w);
+                    mm_in1_sender_writer_args.push_back(w_out_block_w / out_subblock_w);
+                    mm_in1_sender_writer_args.push_back(w_out_block_w / out_subblock_w);
                     mm_in1_sender_writer_args.push_back(out_subblock_w);
                     mm_in1_sender_writer_args.push_back(0);
                     mm_in1_sender_writer_args.push_back(0);
@@ -2949,8 +3031,8 @@ create_program_mcast_in0_in1(
 
                     // WRITER
                     // out tensor args
-                    (std::uint32_t)out_tensor.address(),                                // out_tensor_addr
-                    ((std::uint32_t)in1_idx * per_core_N) + (in0_idx * per_core_M * N)  // out_tensor_start_tile_id
+                    (std::uint32_t)out_tensor.address(),                                        // out_tensor_addr
+                    ((std::uint32_t)in1_idx * w_per_core_N) + (in0_idx * per_core_M * N_out)  // out_tensor_start_tile_id
                 };
 
                 if (in1_idx == in1_end_idx and in0_idx == in0_end_idx) {  // bottom-right core when no transpose_mcast
@@ -2959,7 +3041,7 @@ create_program_mcast_in0_in1(
                     mm_in1_receiver_writer_args.push_back(last_block_num_nonzero_subblocks_h);
                     mm_in1_receiver_writer_args.push_back(last_subblock_of_last_block_h);
                     mm_in1_receiver_writer_args.push_back(last_block_padded_block_tiles_h_skip);
-                    mm_in1_receiver_writer_args.push_back(out_block_w / out_subblock_w);
+                    mm_in1_receiver_writer_args.push_back(w_out_block_w / out_subblock_w);
                     mm_in1_receiver_writer_args.push_back(last_block_num_nonzero_subblocks_w);
                     mm_in1_receiver_writer_args.push_back(last_subblock_of_last_block_w);
                     mm_in1_receiver_writer_args.push_back(last_block_padded_subblock_tiles_addr_skip);
@@ -2970,8 +3052,8 @@ create_program_mcast_in0_in1(
                     mm_in1_receiver_writer_args.push_back(last_block_num_nonzero_subblocks_h);
                     mm_in1_receiver_writer_args.push_back(last_subblock_of_last_block_h);
                     mm_in1_receiver_writer_args.push_back(last_block_padded_block_tiles_h_skip);
-                    mm_in1_receiver_writer_args.push_back(out_block_w / out_subblock_w);
-                    mm_in1_receiver_writer_args.push_back(out_block_w / out_subblock_w);
+                    mm_in1_receiver_writer_args.push_back(w_out_block_w / out_subblock_w);
+                    mm_in1_receiver_writer_args.push_back(w_out_block_w / out_subblock_w);
                     mm_in1_receiver_writer_args.push_back(out_subblock_w);
                     mm_in1_receiver_writer_args.push_back(0);
                     mm_in1_receiver_writer_args.push_back(0);
@@ -2981,7 +3063,7 @@ create_program_mcast_in0_in1(
                     mm_in1_receiver_writer_args.push_back(out_block_h / out_subblock_h);
                     mm_in1_receiver_writer_args.push_back(out_subblock_h);
                     mm_in1_receiver_writer_args.push_back(0);
-                    mm_in1_receiver_writer_args.push_back(out_block_w / out_subblock_w);
+                    mm_in1_receiver_writer_args.push_back(w_out_block_w / out_subblock_w);
                     mm_in1_receiver_writer_args.push_back(last_block_num_nonzero_subblocks_w);
                     mm_in1_receiver_writer_args.push_back(last_subblock_of_last_block_w);
                     mm_in1_receiver_writer_args.push_back(last_block_padded_subblock_tiles_addr_skip);
@@ -2992,8 +3074,8 @@ create_program_mcast_in0_in1(
                     mm_in1_receiver_writer_args.push_back(out_block_h / out_subblock_h);
                     mm_in1_receiver_writer_args.push_back(out_subblock_h);
                     mm_in1_receiver_writer_args.push_back(0);
-                    mm_in1_receiver_writer_args.push_back(out_block_w / out_subblock_w);
-                    mm_in1_receiver_writer_args.push_back(out_block_w / out_subblock_w);
+                    mm_in1_receiver_writer_args.push_back(w_out_block_w / out_subblock_w);
+                    mm_in1_receiver_writer_args.push_back(w_out_block_w / out_subblock_w);
                     mm_in1_receiver_writer_args.push_back(out_subblock_w);
                     mm_in1_receiver_writer_args.push_back(0);
                     mm_in1_receiver_writer_args.push_back(0);

@@ -61,6 +61,11 @@ uint32_t virtual_seq_tile_id_to_physical_tile_id(
     if constexpr (capacity_t > 0) {
         seq_tile_idx %= capacity_t;
     }
+    if constexpr (capacity_t == 0) {
+        if (seq_tile_idx < block_size_t) {
+            return static_cast<uint32_t>(page_table_ptr[0]) * block_stride + head_offset + seq_tile_idx * Wt;
+        }
+    }
     const uint32_t virtual_block = seq_tile_idx / block_size_t;
     const uint32_t physical_block = static_cast<uint32_t>(page_table_ptr[virtual_block]);
     const uint32_t block_row_offset = seq_tile_idx % block_size_t;
@@ -1571,9 +1576,11 @@ void write_block(
     const uint32_t cols,
     const uint32_t out_tile_id,
     const uint32_t tile_bytes,
-    const uint32_t barrier_threshold) {
+    const uint32_t barrier_threshold,
+    const uint32_t row_stride = 0) {
     uint32_t barrier_count = 0;
     uint32_t tile_id = out_tile_id;
+    const uint32_t stride_pad = (row_stride > cols) ? (row_stride - cols) : 0;
 
     CircularBuffer cb(cb_out);
     cb.wait_front(out_chunk_tiles);
@@ -1590,6 +1597,7 @@ void write_block(
                 barrier_count = 0;
             }
         }
+        tile_id += stride_pad;
     }
     noc.async_write_barrier();
     cb.pop_front(out_chunk_tiles);
@@ -1612,9 +1620,11 @@ void write_block_row_grouped(
     const uint32_t out_tile_id,
     const uint32_t tile_bytes,
     const uint32_t sbh,
-    const uint32_t barrier_threshold) {
+    const uint32_t barrier_threshold,
+    const uint32_t row_stride = 0) {
     constexpr uint32_t default_trid = 0;
     uint32_t tile_id = out_tile_id;
+    const uint32_t stride_pad = (row_stride > cols) ? (row_stride - cols) : 0;
     uint32_t barrier_count = 0;
 
     const uint32_t num_full_groups = total_rows / sbh;
@@ -1638,6 +1648,7 @@ void write_block_row_grouped(
                         barrier_count = 0;
                     }
                 }
+                tile_id += stride_pad;
             }
         }
         // Flush THIS drain's writes (default trid) before pop so compute can safely reuse the L1 slot.

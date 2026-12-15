@@ -78,7 +78,9 @@ void kernel_main() {
     constexpr uint32_t is_causal = get_compile_time_arg_val(15) == 1;
     constexpr uint32_t use_provided_mask = get_compile_time_arg_val(16) == 1;
     constexpr uint32_t broadcast_provided_mask_batch = get_compile_time_arg_val(17) == 1;
-    constexpr uint32_t broadcast_provided_mask_heads = get_compile_time_arg_val(18) == 1;
+    constexpr uint32_t mask_bcast_flags = get_compile_time_arg_val(18);
+    constexpr bool broadcast_provided_mask_heads = (mask_bcast_flags & 1u) != 0;
+    constexpr bool broadcast_provided_mask_q = (mask_bcast_flags & 2u) != 0;
     constexpr uint32_t use_padded_mask = get_compile_time_arg_val(19) == 1;
     constexpr uint32_t is_chunked = get_compile_time_arg_val(20) == 1;
     constexpr uint32_t block_size_t = get_compile_time_arg_val(21);
@@ -342,10 +344,11 @@ void kernel_main() {
                 decompose_global_q_index(global_q_start + global_q_iter, q_num_chunks, NQH, use_zigzag_balancing);
             if (decoded.nb != prev_nb) {
                 if constexpr (!broadcast_provided_mask_batch) {
+                    constexpr uint32_t mask_Sqt = broadcast_provided_mask_q ? 1u : valid_Sqt;
                     if constexpr (broadcast_provided_mask_heads) {
-                        mask_batch_offset = decoded.nb * valid_Sqt * valid_Skt;
+                        mask_batch_offset = decoded.nb * mask_Sqt * valid_Skt;
                     } else {
-                        mask_batch_offset = decoded.nb * valid_Sqt * valid_Skt * NQH;
+                        mask_batch_offset = decoded.nb * mask_Sqt * valid_Skt * NQH;
                     }
                 }
                 if constexpr (is_chunked) {
@@ -600,41 +603,130 @@ void kernel_main() {
                 // without waiting for the whole Sq_chunk_t x Sk_chunk_t block (matches the per-subblock
                 // wait/pop in compute_streaming.hpp).
                 if constexpr (use_provided_mask) {
-                    uint32_t mask_row_start = mask_batch_offset + q_chunk * Sq_chunk_t * valid_Skt;
-                    if constexpr (!broadcast_provided_mask_heads) {
-                        mask_row_start += nq * valid_Sqt * valid_Skt;
-                    }
-
-                    for (uint32_t row = 0; row < Sq_chunk_t; ++row) {
-                        const uint32_t global_q_tile = q_chunk * Sq_chunk_t + row;
-                        const bool q_valid = !use_padded_mask || (global_q_tile < valid_Sqt);
-                        cb_mask.reserve_back(Sk_chunk_t);
-                        uint32_t mask_write_ptr = cb_mask.get_write_ptr();
-                        uint32_t barrier_count = 0;
-                        for (uint32_t col = 0; col < Sk_chunk_t; ++col) {
-                            const uint32_t global_k_tile = k_chunk * Sk_chunk_t + col;
-                            const bool k_valid = !use_padded_mask || (global_k_tile < valid_Skt);
-                            if (q_valid && k_valid) {
-                                noc.async_read(
-                                    mask_reader,
-                                    CoreLocalMem<uint32_t>(mask_write_ptr),
-                                    mask_tile_bytes,
-                                    {.page_id = mask_row_start + global_k_tile},
-                                    {});
-                            } else {
-                                // reserve_back reset the write ptr to this row, so index by col.
-                                fill_neginf_tile<mask_tile_bytes>(cb_mask_in, col);
+                    if constexpr (broadcast_provided_mask_q) {
+                        uint32_t mask_row_start = mask_batch_offset;
+                        if constexpr (!broadcast_provided_mask_heads) {
+                            mask_row_start += nq * valid_Skt;
+                        }
+                        if constexpr (use_streaming_compute) {
+                            // Streaming compute reads row 0 directly (zero row-1..Sq-1 local copies!)
+                            // and checks the control word in tile Sk_chunk_t to skip all-zero K-chunks.
+                            cb_mask.reserve_back(Sk_chunk_t + 1);
+                            const uint32_t row0_ptr = cb_mask.get_write_ptr();
+                            uint32_t mask_write_ptr = row0_ptr;
+                            for (uint32_t col = 0; col < Sk_chunk_t; ++col) {
+                                const uint32_t global_k_tile = k_chunk * Sk_chunk_t + col;
+                                const bool k_valid = !use_padded_mask || (global_k_tile < valid_Skt);
+                                if (k_valid) {
+                                    noc.async_read(
+                                        mask_reader,
+                                        CoreLocalMem<uint32_t>(mask_write_ptr),
+                                        mask_tile_bytes,
+                                        {.page_id = mask_row_start + global_k_tile},
+                                        {});
+                                } else {
+                                    fill_neginf_tile<mask_tile_bytes>(cb_mask_in, col);
+                                }
+                                mask_write_ptr += mask_tile_bytes;
                             }
-                            mask_write_ptr += mask_tile_bytes;
-                            if (++barrier_count == barrier_threshold) {
+                            noc.async_read_barrier();
+                            invalidate_l1_cache();
+                            uint32_t first_nz_col = Sk_chunk_t;
+                            for (uint32_t col = 0; col < Sk_chunk_t; ++col) {
+                                volatile tt_l1_ptr uint32_t* tp =
+                                    reinterpret_cast<volatile tt_l1_ptr uint32_t*>(row0_ptr + col * mask_tile_bytes);
+                                constexpr uint32_t check_words =
+                                    (mask_tile_bytes == 576) ? 16u : (mask_tile_bytes / 4u);
+                                uint32_t col_nz = 0;
+                                for (uint32_t w = 0; w < check_words; ++w) {
+                                    col_nz |= tp[w];
+                                }
+                                if (col_nz != 0u) {
+                                    first_nz_col = col;
+                                    break;
+                                }
+                            }
+                            volatile tt_l1_ptr uint32_t* flag_ptr =
+                                reinterpret_cast<volatile tt_l1_ptr uint32_t*>(row0_ptr + Sk_chunk_t * mask_tile_bytes);
+                            flag_ptr[0] = first_nz_col;
+                            cb_mask.push_back(Sk_chunk_t + 1);
+                        } else {
+                            cb_mask.reserve_back(Sk_chunk_t);
+                            const uint32_t row0_ptr = cb_mask.get_write_ptr();
+                            uint32_t mask_write_ptr = row0_ptr;
+                            for (uint32_t col = 0; col < Sk_chunk_t; ++col) {
+                                const uint32_t global_k_tile = k_chunk * Sk_chunk_t + col;
+                                const bool k_valid = !use_padded_mask || (global_k_tile < valid_Skt);
+                                if (k_valid) {
+                                    noc.async_read(
+                                        mask_reader,
+                                        CoreLocalMem<uint32_t>(mask_write_ptr),
+                                        mask_tile_bytes,
+                                        {.page_id = mask_row_start + global_k_tile},
+                                        {});
+                                } else {
+                                    fill_neginf_tile<mask_tile_bytes>(cb_mask_in, col);
+                                }
+                                mask_write_ptr += mask_tile_bytes;
+                            }
+                            noc.async_read_barrier();
+                            cb_mask.push_back(Sk_chunk_t);
+
+                            const uint8_t noc_id = noc.get_noc_id();
+                            const uint32_t my_nx = my_x[noc_id];
+                            const uint32_t my_ny = my_y[noc_id];
+                            const uint32_t row_bytes = Sk_chunk_t * mask_tile_bytes;
+                            UnicastEndpoint local_ep;
+                            for (uint32_t row = 1; row < Sq_chunk_t; ++row) {
+                                cb_mask.reserve_back(Sk_chunk_t);
+                                const uint32_t dst_ptr = cb_mask.get_write_ptr();
+                                noc.async_read(
+                                    local_ep,
+                                    CoreLocalMem<uint32_t>(dst_ptr),
+                                    row_bytes,
+                                    {.noc_x = my_nx, .noc_y = my_ny, .addr = row0_ptr},
+                                    {});
                                 noc.async_read_barrier();
-                                barrier_count = 0;
+                                cb_mask.push_back(Sk_chunk_t);
                             }
                         }
-                        noc.async_read_barrier();
-                        cb_mask.push_back(Sk_chunk_t);
-                        if (q_valid) {
-                            mask_row_start += valid_Skt;
+                    } else {
+                        uint32_t mask_row_start = mask_batch_offset + q_chunk * Sq_chunk_t * valid_Skt;
+                        if constexpr (!broadcast_provided_mask_heads) {
+                            mask_row_start += nq * valid_Sqt * valid_Skt;
+                        }
+
+                        for (uint32_t row = 0; row < Sq_chunk_t; ++row) {
+                            const uint32_t global_q_tile = q_chunk * Sq_chunk_t + row;
+                            const bool q_valid = !use_padded_mask || (global_q_tile < valid_Sqt);
+                            cb_mask.reserve_back(Sk_chunk_t);
+                            uint32_t mask_write_ptr = cb_mask.get_write_ptr();
+                            uint32_t barrier_count = 0;
+                            for (uint32_t col = 0; col < Sk_chunk_t; ++col) {
+                                const uint32_t global_k_tile = k_chunk * Sk_chunk_t + col;
+                                const bool k_valid = !use_padded_mask || (global_k_tile < valid_Skt);
+                                if (q_valid && k_valid) {
+                                    noc.async_read(
+                                        mask_reader,
+                                        CoreLocalMem<uint32_t>(mask_write_ptr),
+                                        mask_tile_bytes,
+                                        {.page_id = mask_row_start + global_k_tile},
+                                        {});
+                                } else {
+                                    // reserve_back reset the write ptr to this row, so index by col.
+                                    fill_neginf_tile<mask_tile_bytes>(cb_mask_in, col);
+                                }
+                                mask_write_ptr += mask_tile_bytes;
+                                if (++barrier_count == barrier_threshold) {
+                                    noc.async_read_barrier();
+                                    barrier_count = 0;
+                                }
+                            }
+                            noc.async_read_barrier();
+                            cb_mask.push_back(Sk_chunk_t);
+                            if (q_valid) {
+                                mask_row_start += valid_Skt;
+                            }
                         }
                     }
                 }

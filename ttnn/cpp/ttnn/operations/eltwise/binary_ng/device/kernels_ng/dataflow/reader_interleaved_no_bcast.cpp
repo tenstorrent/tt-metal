@@ -92,6 +92,94 @@ void kernel_main() {
     uint32_t next_d_shift_b = d_stride_b - n_stride_b * N;
     uint32_t next_nd_shift_b = nD_stride_b - d_stride_b * D;
 
+#if defined(BLOCK_TILES) && (BLOCK_TILES > 1) && !SRC_SHARDED && !SRC_SHARDED_B
+    const bool flat_ab = !has_sharding && (tile_offset + start_tw == start_tile_id) &&
+                         (tile_offset_b + start_tw == start_tile_id) && (C == 1 || next_c_shift == 0) &&
+                         (N == 1 || next_n_shift == 0) && (D == 1 || next_d_shift == 0) &&
+                         (cND == 1 || next_nd_shift == 0) && (C == 1 || next_c_shift_b == 0) &&
+                         (N == 1 || next_n_shift_b == 0) && (D == 1 || next_d_shift_b == 0) &&
+                         (cND == 1 || next_nd_shift_b == 0);
+    if (flat_ab) {
+        uint32_t tid = start_tile_id;
+        uint32_t rem = dst_num_tiles;
+        while (rem > 0) {
+            uint32_t blk = rem < BLOCK_TILES ? rem : BLOCK_TILES;
+            dfb_src.reserve_back(blk);
+            dfb_src_b.reserve_back(blk);
+            uint32_t off_a = 0;
+            uint32_t off_b = 0;
+            for (uint32_t i = 0; i < blk; ++i) {
+                noc.async_read(src, dfb_src, src_tile_bytes, {.page_id = tid + i}, {.offset_bytes = off_a});
+                noc.async_read(src_b, dfb_src_b, src_tile_bytes_b, {.page_id = tid + i}, {.offset_bytes = off_b});
+                off_a += src_tile_bytes;
+                off_b += src_tile_bytes_b;
+            }
+            noc.async_read_barrier();
+            dfb_src.push_back(blk);
+            dfb_src_b.push_back(blk);
+            tid += blk;
+            rem -= blk;
+        }
+        return;
+    }
+
+    uint32_t pids_a[BLOCK_TILES];
+    uint32_t pids_b[BLOCK_TILES];
+    uint32_t blk_cnt = 0;
+    auto flush_blk = [&]() {
+        if (blk_cnt == 0) {
+            return;
+        }
+        dfb_src.reserve_back(blk_cnt);
+        dfb_src_b.reserve_back(blk_cnt);
+        uint32_t off_a = 0;
+        uint32_t off_b = 0;
+        for (uint32_t i = 0; i < blk_cnt; ++i) {
+            noc.async_read(src, dfb_src, src_tile_bytes, {.page_id = pids_a[i]}, {.offset_bytes = off_a});
+            noc.async_read(src_b, dfb_src_b, src_tile_bytes_b, {.page_id = pids_b[i]}, {.offset_bytes = off_b});
+            off_a += src_tile_bytes;
+            off_b += src_tile_bytes_b;
+        }
+        noc.async_read_barrier();
+        dfb_src.push_back(blk_cnt);
+        dfb_src_b.push_back(blk_cnt);
+        blk_cnt = 0;
+    };
+
+    uint32_t num_tiles_read = 0;
+    for (uint32_t nd = start_nd; nd < cND && num_tiles_read < dst_num_tiles; ++nd, start_d = 0) {
+        for (uint32_t d = start_d; d < D && num_tiles_read < dst_num_tiles; ++d, start_n = 0) {
+            for (uint32_t n = start_n; n < N && num_tiles_read < dst_num_tiles; ++n, start_c = 0) {
+                for (uint32_t c = start_c; c < C && num_tiles_read < dst_num_tiles; ++c, start_th = 0) {
+                    for (uint32_t th = start_th; th < Ht && num_tiles_read < dst_num_tiles; ++th) {
+                        for (uint32_t tw = start_tw; tw < end_tw && num_tiles_read < dst_num_tiles;
+                             ++tw, ++num_tiles_read) {
+                            pids_a[blk_cnt] = tile_offset + tw;
+                            pids_b[blk_cnt] = tile_offset_b + tw;
+                            if (++blk_cnt == BLOCK_TILES) {
+                                flush_blk();
+                            }
+                        }
+                        if constexpr (!has_sharding) {
+                            start_tw = 0;
+                        }
+                        tile_offset += Wt;
+                        tile_offset_b += Wt;
+                    }
+                    tile_offset += next_c_shift;
+                    tile_offset_b += next_c_shift_b;
+                }
+                tile_offset += next_n_shift;
+                tile_offset_b += next_n_shift_b;
+            }
+            tile_offset += next_d_shift;
+            tile_offset_b += next_d_shift_b;
+        }
+        tile_offset += next_nd_shift;
+        tile_offset_b += next_nd_shift_b;
+    }
+    flush_blk();
+#else
     uint32_t num_tiles_read = 0;
     for (uint32_t nd = start_nd; nd < cND && num_tiles_read < dst_num_tiles; ++nd, start_d = 0) {
         for (uint32_t d = start_d; d < D && num_tiles_read < dst_num_tiles; ++d, start_n = 0) {
@@ -144,5 +232,6 @@ void kernel_main() {
         tile_offset += next_nd_shift;
         tile_offset_b += next_nd_shift_b;
     }
+#endif
 #endif
 }

@@ -40,7 +40,9 @@ void kernel_main() {
     constexpr uint32_t num_cores = get_compile_time_arg_val(22);
 
     constexpr bool is_causal = get_compile_time_arg_val(23) == 1;
-    constexpr bool use_provided_mask = get_compile_time_arg_val(24) == 1;
+    constexpr uint32_t provided_mask_flags = get_compile_time_arg_val(24);
+    constexpr bool use_provided_mask = (provided_mask_flags & 1u) != 0;
+    constexpr bool broadcast_provided_mask_q = (provided_mask_flags & 2u) != 0;
     constexpr bool use_padded_mask = get_compile_time_arg_val(25) == 1;
     constexpr bool is_chunked = get_compile_time_arg_val(26) == 1;
     constexpr uint32_t scale_fp32 = get_compile_time_arg_val(27);
@@ -184,7 +186,8 @@ void kernel_main() {
             cb_attention_sink,
             use_provided_mask,
             use_windowed_narrowing,
-            cb_windowed_k_range>(
+            cb_windowed_k_range,
+            broadcast_provided_mask_q>(
             global_q_count,
             k_num_chunks,
             cb_out_im_A,

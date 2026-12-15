@@ -14,29 +14,40 @@ namespace sfpu {
 
 template <int ITERATIONS = 8>
 inline void calculate_sigmoid_appx() {
-    sfpi::vLut8si si0 = sfpi::l_reg[sfpi::LRegs::LReg0];
-    sfpi::vLut8si si1 = sfpi::l_reg[sfpi::LRegs::LReg1];
-    sfpi::vLut8si si2 = sfpi::l_reg[sfpi::LRegs::LReg2];
+    sfpi::vLut16ss s01 = sfpi::l_reg[sfpi::LRegs::LReg0];
+    sfpi::vLut16ss s23 = sfpi::l_reg[sfpi::LRegs::LReg1];
+    sfpi::vLut16ss s45 = sfpi::l_reg[sfpi::LRegs::LReg2];
+    sfpi::vLut16ii i01 = sfpi::l_reg[sfpi::LRegs::LReg4];
+    sfpi::vLut16ii i23 = sfpi::l_reg[sfpi::LRegs::LReg5];
+    sfpi::vLut16ii i45 = sfpi::l_reg[sfpi::LRegs::LReg6];
 
 #pragma GCC unroll 8
     for (int d = 0; d < ITERATIONS; d++) {
         sfpi::vFloat val = sfpi::dst_reg[0];
-
-        sfpi::dst_reg[0] = sfpi::lut(val, si0, si1, si2) + 0.5f;
+        sfpi::vFloat half = sfpi::vConstFloatPrgm0;
+        sfpi::vFloat u = val * half;
+        sfpi::dst_reg[0] = sfpi::lut(u, s01, i01, s23, i23, s45, i45, sfpi::LutSign::Retain) + half;
 
         sfpi::dst_reg++;
     }
 
-    sfpi::l_reg[sfpi::LRegs::LReg0] = si0;
-    sfpi::l_reg[sfpi::LRegs::LReg1] = si1;
-    sfpi::l_reg[sfpi::LRegs::LReg2] = si2;
+    sfpi::l_reg[sfpi::LRegs::LReg0] = s01;
+    sfpi::l_reg[sfpi::LRegs::LReg1] = s23;
+    sfpi::l_reg[sfpi::LRegs::LReg2] = s45;
+    sfpi::l_reg[sfpi::LRegs::LReg4] = i01;
+    sfpi::l_reg[sfpi::LRegs::LReg5] = i23;
+    sfpi::l_reg[sfpi::LRegs::LReg6] = i45;
 }
 
 inline void sigmoid_appx_init() {
-    // Load the 3 fp16b LUT coefficients into LReg0-2
-    sfpi::l_reg[sfpi::LRegs::LReg0] = sfpi::vLut8si(0.22656f, 0.0f);
-    sfpi::l_reg[sfpi::LRegs::LReg1] = sfpi::vLut8si(0.26562f, -0.04687f);
-    sfpi::l_reg[sfpi::LRegs::LReg2] = sfpi::vLut8si(0.0f, 0.5f);
+    sfpi::vConstFloatPrgm0 = 0.5f;
+    // 6-segment SFPLUTFP32 TABLE1 fit to 0.5 * tanh(0.5 * x) (pcc=0.999991, max_err=0.0059)
+    sfpi::l_reg[sfpi::LRegs::LReg0] = sfpi::vLut16ss(0.462158f, 0.299561f);
+    sfpi::l_reg[sfpi::LRegs::LReg4] = sfpi::vLut16ii(0.003531f, 0.087158f);
+    sfpi::l_reg[sfpi::LRegs::LReg1] = sfpi::vLut16ss(0.143555f, 0.058868f);
+    sfpi::l_reg[sfpi::LRegs::LReg5] = sfpi::vLut16ii(0.240967f, 0.365967f);
+    sfpi::l_reg[sfpi::LRegs::LReg2] = sfpi::vLut16ss(0.015511f, 0.0f);
+    sfpi::l_reg[sfpi::LRegs::LReg6] = sfpi::vLut16ii(0.452881f, 0.5f);
 }
 
 }  // namespace sfpu

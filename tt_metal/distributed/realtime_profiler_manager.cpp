@@ -118,6 +118,9 @@ struct RealtimeProfilerEligibility {
 // Checks: not mock/emulated, MMIO-capable, IOMMU if 64-bit PCIe, fabric tensix datamover off, a tensix reserved and
 // in-grid, kernels not nullified, L1 bank fits the layout.
 RealtimeProfilerEligibility evaluate_realtime_profiler_eligibility(IDevice* device, ContextId context_id) {
+    if (const char* dis = std::getenv("CT2_DISABLE_RT_PROFILER"); dis && dis[0] != '\0' && dis[0] != '0') {
+        return {};
+    }
     auto device_id = device->id();
     auto& metal = MetalContext::instance(context_id);
     const auto& hal = metal.hal();

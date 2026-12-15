@@ -348,7 +348,7 @@ static ttnn::Tensor bound_matmul(
 
         output_tensor = ttnn::reshape(output_tensor, desired_shape);
 
-    } else if (bias.has_value()) {
+    } else if (bias.has_value() && output_tensor.logical_shape().volume() == result_shape.volume()) {
         output_tensor = ttnn::reshape(output_tensor, result_shape);
     }
 

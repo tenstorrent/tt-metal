@@ -32,7 +32,8 @@ void kernel_main() {
     constexpr uint32_t scale_val = get_compile_time_arg_val(13);
     constexpr uint32_t num_cores = get_compile_time_arg_val(14);
     constexpr uint32_t is_causal = get_compile_time_arg_val(15) == 1;
-    constexpr uint32_t use_provided_mask = get_compile_time_arg_val(16) == 1;
+    constexpr uint32_t use_provided_mask = (get_compile_time_arg_val(16) & 1) == 1;
+    constexpr bool fuse_concat_heads = ((get_compile_time_arg_val(16) >> 1) & 1) == 1;
     constexpr uint32_t use_padded_mask = get_compile_time_arg_val(17) == 1;
     constexpr uint32_t is_chunked = get_compile_time_arg_val(18) == 1;
     constexpr uint32_t sliding_window_size = get_compile_time_arg_val(19);
@@ -231,7 +232,10 @@ void kernel_main() {
             const uint32_t out_row_start_tile = std::min(q_chunk * Sq_chunk_t, valid_Sqt);
             const uint32_t out_row_end_tile = std::min(out_row_start_tile + Sq_chunk_t, valid_Sqt);
             const uint32_t out_row_tile_count = out_row_end_tile - out_row_start_tile;
-            uint32_t out_tile_id = out_tile_shape.id_of(nb, nq, write_offset + out_row_start_tile, 0);
+            uint32_t out_tile_id = fuse_concat_heads
+                                       ? ((nb * valid_Sqt + write_offset + out_row_start_tile) * (NQH * vDHt) + nq * vDHt)
+                                       : out_tile_shape.id_of(nb, nq, write_offset + out_row_start_tile, 0);
+            constexpr uint32_t out_row_stride = fuse_concat_heads ? (NQH * vDHt) : vDHt;
             if constexpr (use_streaming_compute) {
                 // Streaming: drain per row-group (cb_out is a 2-slot ping-pong).
                 // Compute always pushes Sq_chunk_t rows; rows past out_row_tile_count
@@ -246,7 +250,8 @@ void kernel_main() {
                     out_tile_id,
                     tile_bytes,
                     out_subblock_h,
-                    barrier_threshold);
+                    barrier_threshold,
+                    out_row_stride);
             } else {
                 write_block(
                     noc,
@@ -257,7 +262,8 @@ void kernel_main() {
                     vDHt,
                     out_tile_id,
                     tile_bytes,
-                    barrier_threshold);
+                    barrier_threshold,
+                    out_row_stride);
             }
         }
     }  // close phase

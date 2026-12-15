@@ -1047,7 +1047,12 @@ tt::tt_metal::ProgramDescriptor BinaryNgDeviceOperation::ProgramFactory::create_
         operation_attributes.is_quant_op;
 
     // Determine max tiles per cycle based on sharding and output data type
-    // Multi-tile processing only enabled when all tensors are sharded
+    bool op_has_exp =
+        op_type == BinaryOpType::LOGADDEXP || op_type == BinaryOpType::LDEXP || op_type == BinaryOpType::LOGADDEXP2;
+    const bool inputs_row_major =
+        CMAKE_UNIQUE_NAMESPACE::should_use_row_major_path(operation_attributes, b, has_sharding);
+
+    // Multi-tile processing enabled for sharded tensors and fast interleaved no-bcast FPU ops
     uint32_t num_tiles_per_cycle = 1;  // Conservative default
     bool enable_multi_tile = false;
 
@@ -1061,7 +1066,16 @@ tt::tt_metal::ProgramDescriptor BinaryNgDeviceOperation::ProgramFactory::create_
         enable_multi_tile = true;
     }
 
-    if (enable_multi_tile && !is_where_op) {
+    const bool fast_interleaved_block =
+        b.has_value() && !has_sharding && !inputs_row_major &&
+        operation_attributes.subtile_broadcast_type == SubtileBroadcastType::NONE &&
+        !is_sfpu_op && !is_where_op && !fp32_dest_acc_en &&
+        compute_kernel_defines["PROCESS_LHS_ACTIVATIONS(i)"].empty() &&
+        compute_kernel_defines["PROCESS_RHS_ACTIVATIONS(i)"].empty();
+
+    if (fast_interleaved_block) {
+        num_tiles_per_cycle = (a_single_tile_size <= 1088 && b_single_tile_size <= 1088) ? 4 : 2;
+    } else if (enable_multi_tile && !is_where_op) {
         if (!is_sfpu_op) {
             // FPU kernels: in half-sync mode DST holds 8 tiles of 16-bit data but only 4 under fp32
             // dest accumulation (same bound as layernorm/softmax/sdpa). An 8-tile batch with fp32
@@ -1075,14 +1089,11 @@ tt::tt_metal::ProgramDescriptor BinaryNgDeviceOperation::ProgramFactory::create_
         }
     }
 
-    bool op_has_exp =
-        op_type == BinaryOpType::LOGADDEXP || op_type == BinaryOpType::LDEXP || op_type == BinaryOpType::LOGADDEXP2;
-    const bool inputs_row_major =
-        CMAKE_UNIQUE_NAMESPACE::should_use_row_major_path(operation_attributes, b, has_sharding);
+    const uint32_t interleaved_cb_pages = fast_interleaved_block ? (2 * num_tiles_per_cycle) : 2;
 
     // CB: a (c_0)
     {
-        uint32_t a_num_pages = a_num_tiles_per_shard.value_or(2);
+        uint32_t a_num_pages = a_num_tiles_per_shard.value_or(interleaved_cb_pages);
         desc.cbs.push_back(CBDescriptor{
             .total_size = a_single_tile_size * a_num_pages,
             .core_ranges = all_device_cores,
@@ -1113,7 +1124,7 @@ tt::tt_metal::ProgramDescriptor BinaryNgDeviceOperation::ProgramFactory::create_
 
     // CB: b (c_1)
     {
-        uint32_t b_num_pages = b_buffer == nullptr ? 1 : b_num_tiles_per_shard.value_or(2);
+        uint32_t b_num_pages = b_buffer == nullptr ? 1 : b_num_tiles_per_shard.value_or(interleaved_cb_pages);
         desc.cbs.push_back(CBDescriptor{
             .total_size = b_single_tile_size * b_num_pages,
             .core_ranges = all_device_cores,
@@ -1173,7 +1184,7 @@ tt::tt_metal::ProgramDescriptor BinaryNgDeviceOperation::ProgramFactory::create_
 
     // CB: c (c_2)
     {
-        uint32_t c_num_pages = c_num_tiles_per_shard.value_or(2);
+        uint32_t c_num_pages = c_num_tiles_per_shard.value_or(interleaved_cb_pages);
         desc.cbs.push_back(CBDescriptor{
             .total_size = c_single_tile_size * c_num_pages,
             .core_ranges = all_device_cores,
@@ -1204,10 +1215,12 @@ tt::tt_metal::ProgramDescriptor BinaryNgDeviceOperation::ProgramFactory::create_
     auto writer_defines = make_dataflow_defines(b_dtype);
     writer_defines["SRC_SHARDED"] = b_sharded ? "1" : "0";
     writer_defines["DST_SHARDED"] = c_sharded ? "1" : "0";
+    writer_defines["BLOCK_TILES"] = fast_interleaved_block ? std::to_string(num_tiles_per_cycle) : "1";
 
     auto reader_defines = make_dataflow_defines(a_dtype, b_dtype);
     reader_defines["SRC_SHARDED"] = a_sharded ? "1" : "0";
     reader_defines["SRC_SHARDED_B"] = b_sharded ? "1" : "0";
+    reader_defines["BLOCK_TILES"] = fast_interleaved_block ? std::to_string(num_tiles_per_cycle) : "1";
     if (inputs_row_major) {
         kernel_config.reader_kernel = CMAKE_UNIQUE_NAMESPACE::get_reader_rm_kernel_name_and_defines(
             operation_attributes.subtile_broadcast_type, b.has_value(), reader_defines);

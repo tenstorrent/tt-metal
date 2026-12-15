@@ -31,6 +31,54 @@ constexpr uint32_t MAX_PACK_UNTILIZE_WIDTH = 8;
 #include "ttnn/kernel_lib/tilize_helpers.hpp"
 #include "ttnn/kernel_lib/untilize_helpers.hpp"
 
+template <uint32_t in0_cb, uint32_t scale_fp32, VectorMode vector_mode>
+ALWI void sub_exp_eff_inplace(uint32_t in1_cb, uint32_t eff_cols, uint32_t total_cols) {
+    CircularBuffer cb_in0(in0_cb);
+    CircularBuffer cb_in1(in1_cb);
+    reconfig_data_format(in0_cb, in1_cb);
+    sub_bcast_cols_init(in0_cb, in1_cb);
+    exp_tile_init<true /* approx */, scale_fp32, InputClamping::None>();
+    PACK((llk_pack_relu_config(ReluConfig::zero())));
+
+    cb_in0.wait_front(total_cols);
+    cb_in1.wait_front(1);
+
+#ifdef SUB_EXP_GRANULARITY
+    constexpr uint32_t max_dst = SUB_EXP_GRANULARITY;
+#else
+    constexpr uint32_t max_dst = 4;
+#endif
+    uint32_t done = 0;
+    while (done < eff_cols) {
+        const uint32_t w = (eff_cols - done < max_dst) ? (eff_cols - done) : max_dst;
+        tile_regs_acquire();
+        for (uint32_t j = 0; j < w; ++j) {
+            sub_tiles_bcast_cols(in0_cb, in1_cb, j, 0, j);
+            constexpr int iterations = (vector_mode == VectorMode::RC) ? 32 : 8;
+            constexpr VectorMode vector_mode_exp = (vector_mode == VectorMode::RC) ? VectorMode::None : vector_mode;
+            exp_tile<true /* approx */, false /* scale_en */, InputClamping::None, iterations>(j, vector_mode_exp);
+        }
+        tile_regs_commit();
+        cb_in0.pop_front(w);
+        cb_in0.reserve_back(w);
+        tile_regs_wait();
+        pack_reconfig_data_format(in0_cb);
+        for (uint32_t j = 0; j < w; ++j) {
+            pack_tile(j, in0_cb);
+        }
+        cb_in0.push_back(w);
+        tile_regs_release();
+        done += w;
+    }
+    const uint32_t rem = total_cols - eff_cols;
+    if (rem > 0) {
+        cb_in0.pop_front(rem);
+        cb_in0.reserve_back(rem);
+        cb_in0.push_back(rem);
+    }
+    PACK((llk_pack_relu_config(ReluConfig::none())));
+}
+
 void kernel_main() {
     // Compile time arguments
 
@@ -70,6 +118,8 @@ void kernel_main() {
     constexpr uint32_t num_tree_reduction_rounds = get_compile_time_arg_val(30);
     constexpr uint32_t original_block_size = get_compile_time_arg_val(31);
     constexpr bool has_block_padding = original_block_size > 0 && original_block_size < 32;
+    constexpr uint32_t batches_per_core = get_compile_time_arg_val(32);
+    constexpr uint32_t num_active_cores = get_compile_time_arg_val(33);
 
     constexpr uint32_t q_chunk_tiles = Sq_chunk_t * DHt;
     constexpr uint32_t out_chunk_tiles = Sq_chunk_t * vDHt;
@@ -115,7 +165,7 @@ void kernel_main() {
     const bool apply_mask_at_last_chunk = do_reduce && is_causal;
     const bool do_output = get_arg_val<uint32_t>(arg_idx++) == 1;
     const uint32_t cur_head = get_arg_val<uint32_t>(arg_idx++);
-    const uint32_t cur_batch = get_arg_val<uint32_t>(arg_idx++);
+    const uint32_t base_batch = get_arg_val<uint32_t>(arg_idx++);
     const uint32_t core_num_in_reduce = get_arg_val<uint32_t>(arg_idx++);
     const uint32_t core_num_in_output = get_arg_val<uint32_t>(arg_idx++);
     const uint32_t cur_pos_arg = get_arg_val<uint32_t>(arg_idx++);
@@ -141,113 +191,97 @@ void kernel_main() {
         return;
     }
 
-    // Get cur_pos
+    // Get cur_pos (once for all batches on this core)
     constexpr uint32_t cur_pos_base = St * 32 - 1;
-    uint32_t cur_pos = cur_pos_base;  // default to non-causal, which we do attention on the entire kv cache. In this
-                                      // case we set cur_pos to the last position
+    uint32_t cur_pos_arr[batches_per_core];
+    for (uint32_t bi = 0; bi < batches_per_core; ++bi) {
+        cur_pos_arr[bi] = cur_pos_base;
+    }
     if constexpr (is_causal) {
-        // using UINT32_MAX as a flag to indicate that cur_pos is not provided as a list
         if (cur_pos_arg != UINT32_MAX) {
-            cur_pos = cur_pos_arg;
+            cur_pos_arr[0] = cur_pos_arg;
         } else {
             // Read cur_pos from CB using mailbox-based synchronization (issue #27979).
             CircularBuffer(cb_cur_pos).wait_front(1);
-            cur_pos = read_tile_value(cb_cur_pos, 0, cur_batch / q_heads_parallel_factor);
+            for (uint32_t bi = 0; bi < batches_per_core; ++bi) {
+                const uint32_t b_i = base_batch + bi * num_active_cores;
+                cur_pos_arr[bi] = read_tile_value(cb_cur_pos, 0, b_i / q_heads_parallel_factor);
+            }
             CircularBuffer(cb_cur_pos).pop_front(1);
         }
-        if (cur_pos == UINT32_MAX) {
-            // cur_pos of -1 indicates that the user should be skipped
-            return;
-        }
     }
 
-    // When block_size < TILE_HEIGHT, convert cur_pos to padded tile space.
-    // Only for causal mode; non-causal cur_pos is already in padded space.
-    if constexpr (has_block_padding && is_causal) {
-        cur_pos = (cur_pos / original_block_size) * 32 + (cur_pos % original_block_size);
-    }
-
-    // Get dynamic chunk size for K in tiles
-    auto Sk_chunk_t_dynamic = get_dynamic_Sk_chunk_t<Sk_chunk_t, max_dynamic_chunk_size>(cur_pos);
-    auto k_chunk_size_dynamic = Sk_chunk_t_dynamic * tt::constants::TILE_HEIGHT;
-
-    // Get the sequence length assignment
-    auto [PSt, k_num_chunks, k_chunk_start, k_chunk_end, window_start_unaligned, window_start_chunk] =
-        get_workload_for_core(
-            cur_pos,
-            cur_batch,
-            core_num_in_reduce,
-            num_cores_per_head,
-            k_chunk_size_dynamic,
-            sliding_window_size > 0 ? std::optional<uint32_t>(sliding_window_size) : std::nullopt);
-
-    // Check if this core has local data to process
-    const bool has_local_data = (k_chunk_start != k_chunk_end);
-
-    // Cores without data don't participate in tree reduction at all
-    // They just exit early - no sending, no receiving
-    if (!has_local_data) {
-        return;
-    }
-
-    // Determine which children actually participate in reduction (based on chunk allocation)
-    // A child at core_num is active or has data if core_num < k_num_chunks
-    // E.g. k_num_chunks = 2, num_cores_per_head = 4
-    // | core 0 | core 1 | core 2 | core 3 |
-    //   chunk 0  chunk 1   NA       NA
-    // core 0 would have core 1 and core 2 as children, but only core 1 is active to perform reduction with
-    uint32_t num_active_children = 0;
-    uint32_t active_children_per_round[MAX_TREE_REDUCTION_ROUNDS];
-    uint32_t num_active_rounds = 0;
-
-    for (uint32_t r = 0; r < MAX_TREE_REDUCTION_ROUNDS; ++r) {
-        uint32_t child_id = children_per_round[r];
-        if (child_id != UINT32_MAX && child_id < k_num_chunks) {
-            // This child has data
-            active_children_per_round[r] = child_id;
-            num_active_children++;
-            num_active_rounds = r + 1;
-        } else {
-            active_children_per_round[r] = UINT32_MAX;
-        }
-    }
-
-    // We tilize input Q if it is in ROW MAJOR layout
-    if constexpr (tilize_q) {
-        compute_kernel_hw_startup(cb_q_rm, cb_q_in);
-        // Keep InitAndUninit: the helper picks fast- vs regular-tilize at compile time and its
-        // teardown must match (fast_tilize_uninit vs tilize_uninit). tilize_q with a FULL-tile Q
-        // (use_half_tile==false, e.g. >16 heads) can take the fast-tilize path, so we must not
-        // hand-roll the uninit here.
-        compute_kernel_lib::tilize<
-            q_chunk_tiles,
-            cb_q_rm,
-            cb_q_in,
-            compute_kernel_lib::tilize_config::InitUninitMode::InitAndUninit,
-            compute_kernel_lib::tilize_config::WaitMode::WaitBlock,
-            compute_kernel_lib::tilize_config::ReconfigureRegisterDatatypeMode::NoReconfigure>(1);
-        matmul_init(cb_q_in, cb_k_in);
-        // #49266: The Q tilize runs on SrcA; on galaxy Q is a half-tile (num_faces=2), and
-        // tilize_uninit correctly restores SrcA to Q's geometry. But the QK matmul reads operands
-        // REVERSED (SrcA <- in1 = cb_k_in, num_faces=4), and the per-k_chunk reconfig below is
-        // IGNORE (format-only). Reprogram SrcA/SrcB tile geometry ONCE here for the matmul
-        // operands (is_tile_dim_reconfig_en=true) so K is unpacked with the correct num_faces.
-        // One-time, not per-chunk: nothing after this re-establishes Q's geometry on SrcA (K and V
-        // are both full tiles), so the per-chunk reconfig can stay IGNORE. Without this, SrcA stays
-        // at num_faces=2 and the matmul reads K wrong -> Top-1 0%. (Full-tile Q: this is a no-op
-        // re-assert of num_faces=4.)
-        reconfig_full_operand(cb_k_in, cb_q_in);
-    } else {
+    if constexpr (!tilize_q) {
         compute_kernel_hw_startup<SrcOrder::Reverse>(cb_q_in, cb_k_in, cb_qk_im);
         matmul_init(cb_q_in, cb_k_in);
     }
-    CircularBuffer(cb_q_in).wait_front(q_chunk_tiles);
 
-    // Wait for block padding mask (generated once by writer, reused every chunk without popping)
-    if constexpr (has_block_padding) {
-        uint32_t block_pad_mask_tiles = Sq_chunk_t * Sk_chunk_t_dynamic;
-        CircularBuffer(cb_block_pad_mask).wait_front(block_pad_mask_tiles);
-    }
+    for (uint32_t bi = 0; bi < batches_per_core; ++bi) {
+        const uint32_t cur_batch = base_batch + bi * num_active_cores;
+        uint32_t cur_pos = cur_pos_arr[bi];
+        if constexpr (is_causal) {
+            if (cur_pos == UINT32_MAX) {
+                continue;
+            }
+        }
+
+        // When block_size < TILE_HEIGHT, convert cur_pos to padded tile space.
+        if constexpr (has_block_padding && is_causal) {
+            cur_pos = (cur_pos / original_block_size) * 32 + (cur_pos % original_block_size);
+        }
+
+        auto Sk_chunk_t_dynamic = get_dynamic_Sk_chunk_t<Sk_chunk_t, max_dynamic_chunk_size>(cur_pos);
+        auto k_chunk_size_dynamic = Sk_chunk_t_dynamic * tt::constants::TILE_HEIGHT;
+
+        auto [PSt, k_num_chunks, k_chunk_start, k_chunk_end, window_start_unaligned, window_start_chunk] =
+            get_workload_for_core(
+                cur_pos,
+                cur_batch,
+                core_num_in_reduce,
+                num_cores_per_head,
+                k_chunk_size_dynamic,
+                sliding_window_size > 0 ? std::optional<uint32_t>(sliding_window_size) : std::nullopt);
+
+        const bool has_local_data = (k_chunk_start != k_chunk_end);
+        if (!has_local_data) {
+            continue;
+        }
+
+        uint32_t num_active_children = 0;
+        uint32_t active_children_per_round[MAX_TREE_REDUCTION_ROUNDS];
+        uint32_t num_active_rounds = 0;
+
+        for (uint32_t r = 0; r < MAX_TREE_REDUCTION_ROUNDS; ++r) {
+            uint32_t child_id = children_per_round[r];
+            if (child_id != UINT32_MAX && child_id < k_num_chunks) {
+                active_children_per_round[r] = child_id;
+                num_active_children++;
+                num_active_rounds = r + 1;
+            } else {
+                active_children_per_round[r] = UINT32_MAX;
+            }
+        }
+
+        if constexpr (tilize_q) {
+            compute_kernel_hw_startup(cb_q_rm, cb_q_in);
+            compute_kernel_lib::tilize<
+                q_chunk_tiles,
+                cb_q_rm,
+                cb_q_in,
+                compute_kernel_lib::tilize_config::InitUninitMode::InitAndUninit,
+                compute_kernel_lib::tilize_config::WaitMode::WaitBlock,
+                compute_kernel_lib::tilize_config::ReconfigureRegisterDatatypeMode::NoReconfigure>(1);
+            matmul_init(cb_q_in, cb_k_in);
+            reconfig_full_operand(cb_k_in, cb_q_in);
+        }
+        CircularBuffer(cb_q_in).wait_front(q_chunk_tiles);
+
+        if constexpr (has_block_padding) {
+            if (bi == 0) {
+                uint32_t block_pad_mask_tiles = Sq_chunk_t * Sk_chunk_t_dynamic;
+                CircularBuffer(cb_block_pad_mask).wait_front(block_pad_mask_tiles);
+            }
+        }
 
     // Define dynamic matmul configs
 #ifdef DYNAMIC_CHUNK_SIZE
@@ -338,6 +372,96 @@ void kernel_main() {
          * @param out_chunk_tiles - Number of output chunk tiles
          */
         /* START OF FLASH ATTENTION LOOP */
+        const bool single_chunk_causal_fast =
+            is_causal && (Sk_chunk_t > 0) && (Sq_chunk_t == 1) && (num_cores_per_head == 1) &&
+            (sliding_window_size == 0) && !has_block_padding &&
+            (k_num_chunks == 1) && (k_chunk_start == 0) && (k_chunk_end == 1);
+
+        if (single_chunk_causal_fast) {
+            const uint32_t eff_Sk_t = (cur_pos >> 5) + 1u;
+            const bool need_last_tile_mask = ((cur_pos & 31u) != 31u);
+
+            // 1. QK^T over only eff_Sk_t valid tiles + fused 1-tile causal mask directly in DST
+            reconfig_data_format(cb_k_in, cb_q_in);
+            pack_reconfig_data_format(cb_qk_im);
+            CircularBuffer(cb_k_in).wait_front(Sk_chunk_t * DHt);
+            CircularBuffer(cb_qk_im).reserve_back(Sk_chunk_t);
+            uint32_t cur_w = 0;
+            for (uint32_t col = 0; col < eff_Sk_t; col += qk_subblock_w_dynamic) {
+                const uint32_t w = (eff_Sk_t - col < qk_subblock_w_dynamic) ? (eff_Sk_t - col) : qk_subblock_w_dynamic;
+                const bool is_last_sb = (col + w == eff_Sk_t);
+                if (w != cur_w) {
+                    matmul_block_init(cb_q_in, cb_k_in, true, w, 1, DHt);
+                    cur_w = w;
+                }
+                tile_regs_acquire();
+                for (uint32_t d = 0; d < DHt; ++d) {
+                    matmul_block(cb_q_in, cb_k_in, d, col + d * Sk_chunk_t, 0, true, w, 1, DHt);
+                }
+                if (is_last_sb && need_last_tile_mask) {
+                    CircularBuffer(cb_mask_in).wait_front(Sk_chunk_t);
+                    CircularBuffer(cb_zero_in).wait_front(1);
+                    reconfig_data_format(cb_zero_in, cb_mask_in);
+                    add_init(cb_zero_in, cb_mask_in, true);
+                    add_tiles(cb_zero_in, cb_mask_in, 0, 0, w - 1);
+                }
+                tile_regs_commit();
+                tile_regs_wait();
+                for (uint32_t c = 0; c < w; ++c) {
+                    pack_tile<true>(c, cb_qk_im, col + c);
+                }
+                tile_regs_release();
+            }
+            CircularBuffer(cb_qk_im).push_back(Sk_chunk_t);
+            CircularBuffer(cb_k_in).pop_front(Sk_chunk_t * DHt);
+
+            // 2. MAX over eff_Sk_t tiles
+            reconfig_data_format(cb_qk_im, cb_identity_scale_in);
+            pack_reconfig_data_format(cb_cur_max);
+            reduce_c<PoolType::MAX, ReduceDim::REDUCE_ROW, cb_qk_im, cb_identity_scale_in, Sq_chunk_t, vector_mode>(
+                cb_cur_max, cb_prev_max, eff_Sk_t, false);
+
+            // 3. exp((QK - max) * scale) over eff_Sk_t tiles (keeps cb_qk_im aligned at 0!)
+            sub_exp_eff_inplace<cb_qk_im, scale_fp32, vector_mode>(cb_cur_max, eff_Sk_t, Sk_chunk_t);
+
+            // 4. SUM over eff_Sk_t tiles
+            reconfig_data_format(cb_qk_im, cb_identity_scale_in);
+            pack_reconfig_data_format(cb_cur_sum);
+            reduce_c<PoolType::SUM, ReduceDim::REDUCE_ROW, cb_qk_im, cb_identity_scale_in, Sq_chunk_t, vector_mode>(
+                cb_cur_sum, cb_cur_sum, eff_Sk_t, false);
+
+            // 5. P @ V over eff_Sk_t K-dim tiles
+            reconfig_data_format(cb_v_in, cb_qk_im);
+            pack_reconfig_data_format(cb_out_accumulate_im);
+            matmul_block_init(cb_qk_im, cb_v_in, false, out_subblock_w, 1, eff_Sk_t);
+            CircularBuffer(cb_v_in).wait_front(Sk_chunk_t * vDHt);
+            CircularBuffer(cb_out_accumulate_im).reserve_back(out_chunk_tiles);
+            for (uint32_t sb = 0; sb < out_in1_num_subblocks; ++sb) {
+                tile_regs_acquire();
+                uint32_t in1_idx = sb * out_subblock_w;
+                for (uint32_t k = 0; k < eff_Sk_t; ++k) {
+                    matmul_block(cb_qk_im, cb_v_in, k, in1_idx, 0, false, out_subblock_w, 1, eff_Sk_t);
+                    in1_idx += vDHt;
+                }
+                tile_regs_commit();
+                tile_regs_wait();
+                const uint32_t col_off = sb * out_subblock_w;
+                for (uint32_t c = 0; c < out_subblock_w; ++c) {
+                    pack_tile<true>(c, cb_out_accumulate_im, col_off + c);
+                }
+                tile_regs_release();
+            }
+            CircularBuffer(cb_out_accumulate_im).push_back(out_chunk_tiles);
+            CircularBuffer(cb_v_in).pop_front(Sk_chunk_t * vDHt);
+            CircularBuffer(cb_qk_im).pop_front(Sk_chunk_t);
+
+            if (use_attention_sink || untilize_output) {
+                reconfig_data_format(cb_cur_max, cb_cur_max);
+                pack_reconfig_data_format(cb_prev_max);
+                move_block<true>(cb_cur_max, cb_prev_max, Sq_chunk_t);
+                move_block<true>(cb_cur_sum, cb_prev_sum, Sq_chunk_t);
+            }
+        } else {
         uint32_t cb_out_mm = cb_out_accumulate_im;
 
         // Loop through all K chunks
@@ -509,16 +633,20 @@ void kernel_main() {
                     add_block_inplace<true>(cb_out_accumulate_im, cb_out_im, out_chunk_tiles);
                 }
 
-                // More local chunks to process - move intermediate sum and max values to ping-pong buffers
-                reconfig_data_format(cb_cur_max, cb_cur_max);
-                pack_reconfig_data_format(cb_prev_max);
+                if (!(k_chunk_end - k_chunk_start == 1 && num_active_children == 0 && is_tree_root && !use_attention_sink &&
+                      !untilize_output)) {
+                    // More local chunks to process - move intermediate sum and max values to ping-pong buffers
+                    reconfig_data_format(cb_cur_max, cb_cur_max);
+                    pack_reconfig_data_format(cb_prev_max);
 
-                // PREV_MAX <- CUR_MAX
-                move_block<true>(cb_cur_max, cb_prev_max, Sq_chunk_t);
+                    // PREV_MAX <- CUR_MAX
+                    move_block<true>(cb_cur_max, cb_prev_max, Sq_chunk_t);
 
-                // PREV_SUM <- CUR_SUM
-                move_block<true>(cb_cur_sum, cb_prev_sum, Sq_chunk_t);
+                    // PREV_SUM <- CUR_SUM
+                    move_block<true>(cb_cur_sum, cb_prev_sum, Sq_chunk_t);
+                }
         }
+        }  // end single_chunk_causal_fast else
 
         /* END OF FLASH ATTENTION LOOP */
 
@@ -596,6 +724,12 @@ void kernel_main() {
 
         // Finalize output based on tree role
         if (is_tree_root) {
+            if (k_chunk_end - k_chunk_start == 1 && num_active_children == 0 && !use_attention_sink && !untilize_output) {
+                // Fast single-chunk root path: skip redundant cur->prev moves and write O * (1/sum) directly to cb_out_final
+                CircularBuffer(cb_cur_max).pop_front(Sq_chunk_t);
+                recip_block_inplace(cb_cur_sum, Sq_chunk_t);
+                mul_block_bcast_cols<Sq_chunk_t, vDHt, false, false>(cb_out_accumulate_im, cb_cur_sum, cb_out_final);
+            } else {
             // Root node: perform final normalization and output
             // Determine which sum/max buffer to use based on whether we did tree reduction
             // If we had children with data, results are in cb_prev_sum/cb_prev_max after tree reduction
@@ -659,6 +793,7 @@ void kernel_main() {
                 // Move output to buffer for the writer
                 move_block<true>(cb_out_accumulate_im, cb_out_final, out_chunk_tiles);
             }
+            }  // end fast single-chunk else
 
         } else if (has_parent) {
             // Non-root node with parent: send intermediate results
@@ -678,4 +813,9 @@ void kernel_main() {
 
     // Free up cb_q_in after Q chunks
     CircularBuffer(cb_q_in).pop_front(q_chunk_tiles);
+    if constexpr (batches_per_core > 1 && is_causal) {
+        CircularBuffer(cb_mask_in).wait_front(qk_chunk_tiles_dynamic);
+        CircularBuffer(cb_mask_in).pop_front(qk_chunk_tiles_dynamic);
+    }
+    }  // end bi loop
 }

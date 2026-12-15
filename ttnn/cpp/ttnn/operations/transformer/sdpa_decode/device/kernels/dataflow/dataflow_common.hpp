@@ -621,7 +621,10 @@ uint32_t read_k(
     volatile tt_l1_ptr uint16_t* page_table_ptr_u16,
     volatile tt_l1_ptr uint32_t* page_table_ptr_u32,
     uint32_t& barrier_count,
-    const KMcastParams& mcast_params = {}) {
+    const KMcastParams& mcast_params = {},
+    uint32_t valid_rows_t = UINT32_MAX,
+    uint32_t bank_rot = 0,
+    bool skip_zeros = false) {
     Noc noc;
     CircularBuffer cb_k(cb_k_in);
     cb_k.reserve_back(k_chunk_tiles);
@@ -700,33 +703,54 @@ uint32_t read_k(
             cb_k.push_back(k_chunk_tiles);
         }
     } else {
-        // Non-multicast path: original transposed read
-        for (uint32_t row = 0; row < Sk_chunk_t_dynamic; ++row) {
-            uint32_t k_write_ptr_col = k_write_ptr + row * k_tile_bytes;
-            uint32_t virtual_k_tile_row_num = k_chunk_start_row_num + row;
-            uint32_t physical_k_tile_id =
+        // Non-multicast path: transposed read with per-core 8-channel DRAM bank rotation
+        const uint32_t valid_in_chunk =
+            (k_chunk_start_row_num >= valid_rows_t)
+                ? 0u
+                : ((valid_rows_t - k_chunk_start_row_num < Sk_chunk_t_dynamic)
+                       ? (valid_rows_t - k_chunk_start_row_num)
+                       : Sk_chunk_t_dynamic);
+        const uint32_t row_off = (valid_in_chunk > 1u) ? ((bank_rot >> 2) % valid_in_chunk) : 0u;
+        const uint32_t col_off = bank_rot & (DHt - 1u);
+        for (uint32_t ri = 0; ri < valid_in_chunk; ++ri) {
+            const uint32_t row = (ri + row_off < valid_in_chunk) ? (ri + row_off) : (ri + row_off - valid_in_chunk);
+            const uint32_t virtual_k_tile_row_num = k_chunk_start_row_num + row;
+            const uint32_t physical_k_row_base =
                 (is_page_table_sharded)
                     ? virtual_seq_tile_id_to_physical_tile_id<uint16_t, num_kv_heads, block_size_t, DHt, capacity_t>(
                           virtual_k_tile_row_num, cur_head, page_table_ptr_u16)
                     : virtual_seq_tile_id_to_physical_tile_id<uint32_t, num_kv_heads, block_size_t, DHt, capacity_t>(
                           virtual_k_tile_row_num, cur_head, page_table_ptr_u32);
-            for (uint32_t col = 0; col < DHt; ++col) {
+            const uint32_t row_wr_base = k_write_ptr + row * k_tile_bytes;
+            for (uint32_t ci = 0; ci < DHt; ++ci) {
+                const uint32_t col = (ci + col_off) & (DHt - 1u);
                 noc.async_read(
                     k_reader,
-                    CoreLocalMem<uint32_t>(k_write_ptr_col),
+                    CoreLocalMem<uint32_t>(row_wr_base + col * Sk_chunk_t_dynamic * k_tile_bytes),
                     k_tile_bytes,
-                    {.page_id = physical_k_tile_id},
+                    {.page_id = physical_k_row_base + col},
                     {});
-                physical_k_tile_id += 1;                               // Go to next tile in row
-                k_write_ptr_col += Sk_chunk_t_dynamic * k_tile_bytes;  // Go to next column in CB
-
                 if (++barrier_count == barrier_threshold) {
                     noc.async_read_barrier();
                     barrier_count = 0;
                 }
             }
         }
+        bool wrote_zeros = false;
+        if (!skip_zeros) {
+            for (uint32_t row = valid_in_chunk; row < Sk_chunk_t_dynamic; ++row) {
+                wrote_zeros = true;
+                uint32_t k_write_ptr_col = k_write_ptr + row * k_tile_bytes;
+                for (uint32_t col = 0; col < DHt; ++col) {
+                    noc.async_write_zeros(CoreLocalMem<uint32_t>(k_write_ptr_col), k_tile_bytes);
+                    k_write_ptr_col += Sk_chunk_t_dynamic * k_tile_bytes;
+                }
+            }
+        }
         noc.async_read_barrier();
+        if (wrote_zeros) {
+            noc.write_zeros_l1_barrier();
+        }
         cb_k.push_back(k_chunk_tiles);
     }
     return k_base_read_ptr;
@@ -753,7 +777,10 @@ void read_v(
     volatile tt_l1_ptr uint32_t* page_table_ptr_u32,
     uint32_t& barrier_count,
     uint32_t k_base_read_ptr = 0,
-    uint32_t k_tile_bytes = 0) {
+    uint32_t k_tile_bytes = 0,
+    uint32_t valid_rows_t = UINT32_MAX,
+    uint32_t bank_rot = 0,
+    bool skip_zeros = false) {
     Noc noc;
     CircularBuffer cb_v(cb_v_in);
     cb_v.reserve_back(v_chunk_tiles);
@@ -780,32 +807,52 @@ void read_v(
         }
         noc.async_read_barrier();
     } else {
-        // Read V chunk in row major order, write in row-major order
-        // V is an independent tensor with its own layout (width = vDHt, not DHt)
+        // Read V chunk in row major order with per-core 8-channel DRAM bank rotation
         barrier_count = 0;
-        for (uint32_t row = 0; row < Sk_chunk_t_dynamic; ++row) {
-            uint32_t virtual_v_tile_row_num = k_chunk_start_row_num + row;
-            // Use vDHt for V tensor's width since V is independent
-            uint32_t physical_v_tile_id =
+        const uint32_t valid_in_chunk =
+            (k_chunk_start_row_num >= valid_rows_t)
+                ? 0u
+                : ((valid_rows_t - k_chunk_start_row_num < Sk_chunk_t_dynamic)
+                       ? (valid_rows_t - k_chunk_start_row_num)
+                       : Sk_chunk_t_dynamic);
+        const uint32_t row_off = (valid_in_chunk > 1u) ? ((bank_rot >> 2) % valid_in_chunk) : 0u;
+        const uint32_t col_off = bank_rot & (vDHt - 1u);
+        for (uint32_t ri = 0; ri < valid_in_chunk; ++ri) {
+            const uint32_t row = (ri + row_off < valid_in_chunk) ? (ri + row_off) : (ri + row_off - valid_in_chunk);
+            const uint32_t virtual_v_tile_row_num = k_chunk_start_row_num + row;
+            const uint32_t physical_v_row_base =
                 (is_page_table_sharded)
                     ? virtual_seq_tile_id_to_physical_tile_id<uint16_t, num_kv_heads, block_size_t, vDHt, capacity_t>(
                           virtual_v_tile_row_num, cur_head, page_table_ptr_u16)
                     : virtual_seq_tile_id_to_physical_tile_id<uint32_t, num_kv_heads, block_size_t, vDHt, capacity_t>(
                           virtual_v_tile_row_num, cur_head, page_table_ptr_u32);
-            for (uint32_t col = 0; col < vDHt; ++col) {
+            const uint32_t row_wr_base = v_write_ptr + row * vDHt * v_tile_bytes;
+            for (uint32_t ci = 0; ci < vDHt; ++ci) {
+                const uint32_t col = (ci + col_off) & (vDHt - 1u);
                 noc.async_read(
-                    v_reader, CoreLocalMem<uint32_t>(v_write_ptr), v_tile_bytes, {.page_id = physical_v_tile_id}, {});
-                physical_v_tile_id += 1;
-                v_write_ptr += v_tile_bytes;
-
+                    v_reader,
+                    CoreLocalMem<uint32_t>(row_wr_base + col * v_tile_bytes),
+                    v_tile_bytes,
+                    {.page_id = physical_v_row_base + col},
+                    {});
                 if (++barrier_count == barrier_threshold) {
                     noc.async_read_barrier();
                     barrier_count = 0;
                 }
             }
-            // No padding to skip - V is an independent tensor with contiguous layout
+        }
+        bool wrote_zeros = false;
+        if (!skip_zeros) {
+            for (uint32_t row = valid_in_chunk; row < Sk_chunk_t_dynamic; ++row) {
+                wrote_zeros = true;
+                noc.async_write_zeros(
+                    CoreLocalMem<uint32_t>(v_write_ptr + row * vDHt * v_tile_bytes), vDHt * v_tile_bytes);
+            }
         }
         noc.async_read_barrier();
+        if (wrote_zeros) {
+            noc.write_zeros_l1_barrier();
+        }
     }
     cb_v.push_back(v_chunk_tiles);
 }

@@ -579,12 +579,17 @@ void add_block_inplace(uint32_t in0_cb, uint32_t in1_cb, uint32_t num_tiles) {
     add_init(in0_cb, in1_cb);
     cb_in0.wait_front(num_tiles);
     cb_in1.wait_front(num_tiles);
-    for (uint32_t i = 0; i < num_tiles; i++) {
+    for (uint32_t i = 0; i < num_tiles; i += 4) {
+        const uint32_t blk = (num_tiles - i < 4) ? (num_tiles - i) : 4;
         tile_regs_acquire();
-        add_tiles(in0_cb, in1_cb, i, i, 0);
+        for (uint32_t j = 0; j < blk; ++j) {
+            add_tiles(in0_cb, in1_cb, i + j, i + j, j);
+        }
         tile_regs_commit();
         tile_regs_wait();
-        pack_tile(0, in0_cb);
+        for (uint32_t j = 0; j < blk; ++j) {
+            pack_tile(j, in0_cb);
+        }
         tile_regs_release();
     }
 

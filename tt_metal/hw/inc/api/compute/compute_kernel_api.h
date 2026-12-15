@@ -166,6 +166,15 @@ ALWI void silu_tile(uint32_t idst) {
     MATH(SFPU_UNARY_CALL(
         DST_SYNC_MODE, is_fp32_dest_acc_en, calculate_silu, (8 /*ITERATIONS*/), idst, ::ckernel::VectorMode::RC));
 #else
+#ifdef ARCH_BLACKHOLE
+    MATH(SFPU_UNARY_CALL(
+        DST_SYNC_MODE,
+        is_fp32_dest_acc_en,
+        calculate_silu,
+        (is_fp32_dest_acc_en, 8 /* ITERATIONS */, APPROX),
+        idst,
+        VectorMode::RC));
+#else
     MATH(SFPU_UNARY_CALL(
         DST_SYNC_MODE,
         is_fp32_dest_acc_en,
@@ -173,6 +182,7 @@ ALWI void silu_tile(uint32_t idst) {
         (is_fp32_dest_acc_en, 8 /* ITERATIONS */),
         idst,
         VectorMode::RC));
+#endif
 #endif
 }
 
@@ -681,6 +691,15 @@ ALWI void expm1_tile_init() {
 
 template <bool is_fp32_dest_acc_en = DST_ACCUM_MODE>
 ALWI void silu_tile_pack(uint32_t idst) {
+#ifdef ARCH_BLACKHOLE
+    PACK(SFPU_UNARY_CALL(
+        DST_SYNC_MODE,
+        is_fp32_dest_acc_en,
+        calculate_silu,
+        (is_fp32_dest_acc_en, 8 /* ITERATIONS */, APPROX),
+        idst,
+        VectorMode::RC));
+#else
     PACK(SFPU_UNARY_CALL(
         DST_SYNC_MODE,
         is_fp32_dest_acc_en,
@@ -688,6 +707,7 @@ ALWI void silu_tile_pack(uint32_t idst) {
         (is_fp32_dest_acc_en, 8 /* ITERATIONS */),
         idst,
         VectorMode::RC));
+#endif
 }
 ALWI void silu_tile_init_pack() { PACK(SFPU_UNARY_INIT_FN(silu, sfpu::silu_init, (APPROX))); }
 

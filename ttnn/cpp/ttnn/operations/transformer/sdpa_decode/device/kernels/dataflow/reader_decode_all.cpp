@@ -61,8 +61,10 @@ void kernel_main() {
     // before page_table lookup. Value is in TILE rows (= cache_position_modulo /
     // TILE_HEIGHT). Validated to be a multiple of block_size_t at op level.
     constexpr uint32_t capacity_t = get_compile_time_arg_val(36);
+    constexpr bool use_dual_noc_v = get_compile_time_arg_val(37) == 1;
+    constexpr uint32_t batches_per_core = get_compile_time_arg_val(38);
 
-    constexpr auto q_args = TensorAccessorArgs<37>();
+    constexpr auto q_args = TensorAccessorArgs<39>();
     constexpr auto k_args = TensorAccessorArgs<q_args.next_compile_time_args_offset()>();
     constexpr auto v_args = TensorAccessorArgs<k_args.next_compile_time_args_offset()>();
     constexpr auto mask_args = TensorAccessorArgs<v_args.next_compile_time_args_offset()>();
@@ -95,7 +97,7 @@ void kernel_main() {
     const bool is_worker = get_arg_val<uint32_t>(arg_idx++) == 0;
     const bool is_output_core = get_arg_val<uint32_t>(arg_idx++) == 1;
     const uint32_t cur_head_group = get_arg_val<uint32_t>(arg_idx++);
-    const uint32_t cur_batch = get_arg_val<uint32_t>(arg_idx++);
+    const uint32_t base_batch = get_arg_val<uint32_t>(arg_idx++);
     const uint32_t core_num_in_reduce = get_arg_val<uint32_t>(arg_idx++);
     const uint32_t core_num_in_output = get_arg_val<uint32_t>(arg_idx++);
     const uint32_t cur_pos_arg = get_arg_val<uint32_t>(arg_idx++);
@@ -110,14 +112,16 @@ void kernel_main() {
         return;
     }
 
-    // Get cur_pos
+    // Get cur_pos (once for all batches on this core)
     constexpr uint32_t cur_pos_base = St * 32 - 1;
-    uint32_t cur_pos = cur_pos_base;  // default to non-causal, which we do attention on the entire kv cache. In this
-                                      // case we set cur_pos to the last position
+    uint32_t cur_pos_arr[batches_per_core];
+    for (uint32_t bi = 0; bi < batches_per_core; ++bi) {
+        cur_pos_arr[bi] = cur_pos_base;
+    }
     if constexpr (is_causal) {
         // using UINT32_MAX as a flag to indicate that cur_pos is not provided as a list
         if (cur_pos_arg != UINT32_MAX) {
-            cur_pos = cur_pos_arg;
+            cur_pos_arr[0] = cur_pos_arg;
         } else {
             // Reader fills cb_writer_cur_pos (c_8) first (from DRAM, or via the
             // aliased sharded buffer) then copies the same stick into
@@ -145,54 +149,24 @@ void kernel_main() {
                 {.noc_x = my_noc_x, .noc_y = my_noc_y, .addr = index_cb_wr_ptr},
                 {});
             noc.async_read_barrier();
+            volatile tt_l1_ptr uint32_t* index_ptr = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(index_cb_wr_ptr);
+            for (uint32_t bi = 0; bi < batches_per_core; ++bi) {
+                const uint32_t b_i = base_batch + bi * num_cores;
+                cur_pos_arr[bi] = index_ptr[b_i / q_heads_parallel_factor];
+            }
             cb_writer.push_back(1);
             cb_compute.push_back(1);
-            volatile tt_l1_ptr uint32_t* index_ptr = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(index_cb_wr_ptr);
-            cur_pos = index_ptr[cur_batch / q_heads_parallel_factor];
         }
-        if (cur_pos == UINT32_MAX) {
-            // cur_pos of -1 indicates that the user should be skipped
-            return;
-        }
-    }
-
-    // When block_size < TILE_HEIGHT, each tile has zero-padded rows. Convert cur_pos from
-    // the original sequence space to the padded tile space so get_runtime_args computes the
-    // correct number of tiles to process. Only needed for causal mode where cur_pos comes
-    // from user input; non-causal uses cur_pos_base which is already in the padded space.
-    if constexpr (has_block_padding && is_causal) {
-        cur_pos = (cur_pos / original_block_size) * 32 + (cur_pos % original_block_size);
-    }
-
-    auto Sk_chunk_t_dynamic = get_dynamic_Sk_chunk_t<Sk_chunk_t, max_dynamic_chunk_size>(cur_pos);
-    auto k_chunk_size_dynamic = Sk_chunk_t_dynamic * tt::constants::TILE_HEIGHT;
-
-    // Sequence length assignment
-    auto [PSt, k_num_chunks, k_chunk_start, k_chunk_end, window_start_unaligned, window_start_chunk] =
-        get_workload_for_core(
-            cur_pos,
-            cur_batch,
-            core_num_in_reduce,
-            num_cores_per_head,
-            k_chunk_size_dynamic,
-            sliding_window_size > 0 ? std::optional<uint32_t>(sliding_window_size) : std::nullopt);
-
-    if (k_chunk_start == k_chunk_end) {
-        return;  // early exit because no computes needs to be done
     }
 
     tt_l1_ptr uint32_t* all_output_noc_x = (tt_l1_ptr uint32_t*)(get_arg_addr(arg_idx));
     arg_idx += num_output_cores;
     tt_l1_ptr uint32_t* all_output_noc_y = (tt_l1_ptr uint32_t*)(get_arg_addr(arg_idx++));
 
-    uint32_t output_core_noc_x = all_output_noc_x[cur_batch];
-    uint32_t output_core_noc_y = all_output_noc_y[cur_batch];
+    const uint32_t output_core_noc_x = all_output_noc_x[base_batch];
+    const uint32_t output_core_noc_y = all_output_noc_y[base_batch];
 
     constexpr uint32_t q_chunk_tiles = PNHt * DHt;
-    uint32_t k_chunk_tiles = Sk_chunk_t_dynamic * DHt;
-    uint32_t v_chunk_tiles = Sk_chunk_t_dynamic * vDHt;
-    uint32_t mask_chunk_tiles = PNHt * Sk_chunk_t_dynamic;
-
     constexpr uint32_t onetile = 1;
     constexpr uint32_t q_tile_bytes = get_tile_size(cb_q_in);
     constexpr uint32_t k_tile_bytes = get_tile_size(cb_k_in);
@@ -200,30 +174,72 @@ void kernel_main() {
     constexpr uint32_t mask_tile_bytes = get_tile_size(cb_mask_in);
     constexpr uint32_t attention_sink_tile_bytes = get_tile_size(cb_attention_sink);
     constexpr uint32_t barrier_threshold = get_barrier_read_threshold<q_tile_bytes, num_cores>();
-    uint32_t barrier_count = 0;
-
-    // Read Q entirely - always read into cb_q_in
-    // When tilize_q is true, compute will tilize back to cb_q_in
-    // When tilize_q is false, Q is already tilized
-    const uint32_t q_batch_offset = cur_batch * q_chunk_tiles;
-
-    // Read Q
-    read_q<cb_q_in, cb_q_rm, q_tile_bytes, q_chunk_tiles, is_q_sharded, tilize_q, use_half_tile, barrier_threshold>(
-        q_locally_available,
-        is_output_core,
-        q_addr,
-        output_core_noc_x,
-        output_core_noc_y,
-        q_chunk_size_bytes,
-        q_args,
-        q_page_size_bytes,
-        q_batch_offset);
+    constexpr uint32_t k_barrier_threshold = get_barrier_read_threshold<k_tile_bytes, num_cores>();
+    constexpr uint32_t v_barrier_threshold = get_barrier_read_threshold<v_tile_bytes, num_cores>();
 
     const auto k_reader = TensorAccessor(k_args, k_addr);
-
     const auto v_reader = TensorAccessor(v_args, v_addr);
-
     const auto mask_reader = TensorAccessor(mask_args, mask_addr);
+
+    for (uint32_t bi = 0; bi < batches_per_core; ++bi) {
+        const uint32_t cur_batch = base_batch + bi * num_cores;
+        uint32_t cur_pos = cur_pos_arr[bi];
+        if constexpr (is_causal) {
+            if (cur_pos == UINT32_MAX) {
+                continue;
+            }
+        }
+
+        // When block_size < TILE_HEIGHT, each tile has zero-padded rows. Convert cur_pos from
+        // the original sequence space to the padded tile space so get_runtime_args computes the
+        // correct number of tiles to process. Only needed for causal mode where cur_pos comes
+        // from user input; non-causal uses cur_pos_base which is already in the padded space.
+        if constexpr (has_block_padding && is_causal) {
+            cur_pos = (cur_pos / original_block_size) * 32 + (cur_pos % original_block_size);
+        }
+
+        auto Sk_chunk_t_dynamic = get_dynamic_Sk_chunk_t<Sk_chunk_t, max_dynamic_chunk_size>(cur_pos);
+        auto k_chunk_size_dynamic = Sk_chunk_t_dynamic * tt::constants::TILE_HEIGHT;
+
+        // Sequence length assignment
+        auto [PSt, k_num_chunks, k_chunk_start, k_chunk_end, window_start_unaligned, window_start_chunk] =
+            get_workload_for_core(
+                cur_pos,
+                cur_batch,
+                core_num_in_reduce,
+                num_cores_per_head,
+                k_chunk_size_dynamic,
+                sliding_window_size > 0 ? std::optional<uint32_t>(sliding_window_size) : std::nullopt);
+
+        if (k_chunk_start == k_chunk_end) {
+            continue;  // early exit because no computes needs to be done
+        }
+
+        uint32_t k_chunk_tiles = Sk_chunk_t_dynamic * DHt;
+        uint32_t v_chunk_tiles = Sk_chunk_t_dynamic * vDHt;
+        uint32_t mask_chunk_tiles = PNHt * Sk_chunk_t_dynamic;
+        uint32_t barrier_count = 0;
+        const uint32_t valid_kv_rows_t = is_causal ? (cur_pos / tt::constants::TILE_HEIGHT + 1) : UINT32_MAX;
+        const bool single_chunk_causal_fast =
+            is_causal && (Sk_chunk_t > 0) && (PNHt == 1) && (num_cores_per_head == 1) &&
+            (sliding_window_size == 0) && !has_block_padding &&
+            (k_num_chunks == 1) && (k_chunk_start == 0) && (k_chunk_end == 1);
+
+        // Read Q entirely - always read into cb_q_in
+        const uint32_t q_batch_offset = cur_batch * q_chunk_tiles;
+        const uint32_t q_addr_bi = q_addr + bi * q_chunk_tiles * q_page_size_bytes;
+
+        // Read Q
+        read_q<cb_q_in, cb_q_rm, q_tile_bytes, q_chunk_tiles, is_q_sharded, tilize_q, use_half_tile, barrier_threshold>(
+            q_locally_available,
+            is_output_core,
+            q_addr_bi,
+            output_core_noc_x,
+            output_core_noc_y,
+            q_chunk_size_bytes,
+            q_args,
+            q_page_size_bytes,
+            q_batch_offset);
 
     // Read attention sink
     if constexpr (use_attention_sink) {
@@ -276,9 +292,12 @@ void kernel_main() {
         cb_page_table.push_back(num_pages_to_read);
     }
 
-    for (uint32_t cur_head = cur_head_group * num_heads_per_core;
-         cur_head < cur_head_group * num_heads_per_core + num_heads_per_core;
-         ++cur_head) {
+    constexpr bool do_head_rot = use_dual_noc_v && (num_cores_per_head == 1) &&
+                                 (num_heads_per_core > 1) && ((num_heads_per_core & (num_heads_per_core - 1u)) == 0u);
+    const uint32_t head_start = cur_head_group * num_heads_per_core;
+    const uint32_t head_rot = do_head_rot ? (cur_batch & (num_heads_per_core - 1u)) : 0u;
+    for (uint32_t hi = 0; hi < num_heads_per_core; ++hi) {
+        const uint32_t cur_head = head_start + (do_head_rot ? ((hi + head_rot) & (num_heads_per_core - 1u)) : hi);
         const uint32_t mask_batch_offset = ((cur_batch / q_heads_parallel_factor) % Bmask) * PNHt * St;
         const uint32_t mask_chunk_offset = k_chunk_start * Sk_chunk_t_dynamic;
         uint32_t mask_start_tile_id = mask_batch_offset + mask_chunk_offset;
@@ -303,7 +322,7 @@ void kernel_main() {
                     num_kv_heads,
                     block_size_t,
                     k_tile_bytes,
-                    barrier_threshold,
+                    k_barrier_threshold,
                     is_page_table_sharded,
                     use_k_mcast,
                     capacity_t>(
@@ -315,33 +334,40 @@ void kernel_main() {
                     page_table_ptr_u16,
                     page_table_ptr_u32,
                     barrier_count,
-                    k_mcast_params);
+                    k_mcast_params,
+                    valid_kv_rows_t,
+                    cur_batch,
+                    single_chunk_causal_fast);
 
                 if constexpr (use_attention_mask) {
                     mask_start_tile_id = read_mask_chunk<cb_mask_in, mask_tile_bytes, barrier_threshold, PNHt>(
                         PSt, Sk_chunk_t_dynamic, mask_chunk_tiles, mask_start_tile_id, mask_reader);
                 }
                 // Read V chunk - either from DRAM or from K's L1 buffer (transpose) when reuse_k is true
-                read_v<
-                    cb_v_in,
-                    vDHt,
-                    num_kv_heads,
-                    block_size_t,
-                    v_tile_bytes,
-                    barrier_threshold,
-                    is_page_table_sharded,
-                    reuse_k,
-                    capacity_t>(
-                    v_chunk_tiles,
-                    cur_head,
-                    Sk_chunk_t_dynamic,
-                    k_chunk_start_row_num,
-                    v_reader,
-                    page_table_ptr_u16,
-                    page_table_ptr_u32,
-                    barrier_count,
-                    k_base_read_ptr,
-                    k_tile_bytes);
+                // When use_dual_noc_v is enabled, BRISC (writer_decode_all.cpp) streams V on NOC1 in parallel.
+                if constexpr (!use_dual_noc_v) {
+                    read_v<
+                        cb_v_in,
+                        vDHt,
+                        num_kv_heads,
+                        block_size_t,
+                        v_tile_bytes,
+                        v_barrier_threshold,
+                        is_page_table_sharded,
+                        reuse_k,
+                        capacity_t>(
+                        v_chunk_tiles,
+                        cur_head,
+                        Sk_chunk_t_dynamic,
+                        k_chunk_start_row_num,
+                        v_reader,
+                        page_table_ptr_u16,
+                        page_table_ptr_u32,
+                        barrier_count,
+                        k_base_read_ptr,
+                        k_tile_bytes,
+                        valid_kv_rows_t);
+                }
             }
         } else {
             // Offset for current batch
@@ -358,32 +384,93 @@ void kernel_main() {
             const uint32_t v_chunk_offset = k_chunk_start * Sk_chunk_t_dynamic * vDHt;
             uint32_t v_start_tile_id = v_batch_offset + v_head_offset + v_chunk_offset;
 
-            read_kv_mask_chunks<
-                DHt,
-                vDHt,
-                barrier_threshold,
-                mask_tile_bytes,
-                PNHt,
-                use_attention_mask,
-                cb_k_in,
-                cb_v_in,
-                cb_mask_in,
-                reuse_k>(
-                k_chunk_start,
-                k_chunk_end,
-                k_start_tile_id,
-                v_start_tile_id,
-                mask_start_tile_id,
-                Sk_chunk_t_dynamic,
-                k_chunk_tiles,
-                v_chunk_tiles,
-                mask_chunk_tiles,
-                k_reader,
-                v_reader,
-                mask_reader,
-                k_tile_bytes,
-                v_tile_bytes,
-                PSt);
+            if constexpr (use_dual_noc_v) {
+                // Dual-NOC unpaged: NCRISC streams K transposed [DHt, Sk_chunk_t] on NOC0
+                // (skipping causal-masked padding rows >= valid_kv_rows_t) while BRISC streams V on NOC1.
+                CircularBuffer cb_k(cb_k_in);
+                for (uint32_t k_chunk = k_chunk_start; k_chunk < k_chunk_end; ++k_chunk) {
+                    const uint32_t k_row_start = k_chunk * Sk_chunk_t_dynamic;
+                    const uint32_t valid_in_chunk =
+                        (k_row_start >= valid_kv_rows_t)
+                            ? 0u
+                            : ((valid_kv_rows_t - k_row_start < Sk_chunk_t_dynamic)
+                                   ? (valid_kv_rows_t - k_row_start)
+                                   : Sk_chunk_t_dynamic);
+                    cb_k.reserve_back(k_chunk_tiles);
+                    uint32_t k_wr = cb_k.get_write_ptr();
+                    uint32_t k_bc = 0;
+                    bool did_zero = false;
+                    const uint32_t row_off = (valid_in_chunk > 1u) ? ((cur_batch >> 2) % valid_in_chunk) : 0u;
+                    const uint32_t col_off = cur_batch & (DHt - 1u);
+                    for (uint32_t ri = 0; ri < valid_in_chunk; ++ri) {
+                        const uint32_t r = (ri + row_off < valid_in_chunk) ? (ri + row_off) : (ri + row_off - valid_in_chunk);
+                        const uint32_t row_tid = k_start_tile_id + r * DHt;
+                        const uint32_t row_wr = k_wr + r * k_tile_bytes;
+                        for (uint32_t ci = 0; ci < DHt; ++ci) {
+                            const uint32_t col = (ci + col_off) & (DHt - 1u);
+                            noc.async_read(
+                                k_reader,
+                                CoreLocalMem<uint32_t>(row_wr + col * Sk_chunk_t_dynamic * k_tile_bytes),
+                                k_tile_bytes,
+                                {.page_id = row_tid + col},
+                                {});
+                            if (++k_bc == k_barrier_threshold) {
+                                noc.async_read_barrier();
+                                k_bc = 0;
+                            }
+                        }
+                    }
+                    if (!single_chunk_causal_fast) {
+                        for (uint32_t r = valid_in_chunk; r < Sk_chunk_t_dynamic; ++r) {
+                            uint32_t k_wr_col = k_wr + r * k_tile_bytes;
+                            for (uint32_t col = 0; col < DHt; ++col) {
+                                noc.async_write_zeros(CoreLocalMem<uint32_t>(k_wr_col), k_tile_bytes);
+                                k_wr_col += Sk_chunk_t_dynamic * k_tile_bytes;
+                            }
+                            did_zero = true;
+                        }
+                    }
+                    noc.async_read_barrier();
+                    if (did_zero) {
+                        noc.write_zeros_l1_barrier();
+                    }
+                    cb_k.push_back(k_chunk_tiles);
+                    k_start_tile_id += k_chunk_tiles;
+                }
+            } else {
+                read_kv_mask_chunks<
+                    DHt,
+                    vDHt,
+                    barrier_threshold,
+                    mask_tile_bytes,
+                    PNHt,
+                    use_attention_mask,
+                    cb_k_in,
+                    cb_v_in,
+                    cb_mask_in,
+                    reuse_k>(
+                    k_chunk_start,
+                    k_chunk_end,
+                    k_start_tile_id,
+                    v_start_tile_id,
+                    mask_start_tile_id,
+                    Sk_chunk_t_dynamic,
+                    k_chunk_tiles,
+                    v_chunk_tiles,
+                    mask_chunk_tiles,
+                    k_reader,
+                    v_reader,
+                    mask_reader,
+                    k_tile_bytes,
+                    v_tile_bytes,
+                    PSt);
+            }
         }
     }
+    if constexpr (batches_per_core > 1 && is_paged_attention && !use_dual_noc_v) {
+        CircularBuffer cb_page_table(cb_id_page_table);
+        cb_page_table.wait_front(1);
+        cb_page_table.pop_front(1);
+    }
+    }  // end bi loop
 }

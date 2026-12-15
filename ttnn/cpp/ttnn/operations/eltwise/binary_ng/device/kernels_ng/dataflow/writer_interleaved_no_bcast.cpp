@@ -37,6 +37,27 @@ void kernel_main() {
 
 #if !DST_SHARDED
     constexpr bool has_sharding = get_compile_time_arg_val(dst_args.next_compile_time_args_offset()) == 1;
+#if defined(BLOCK_TILES) && (BLOCK_TILES > 1)
+    if constexpr (!has_sharding) {
+        uint32_t tid = start_tile_id;
+        uint32_t rem = dst_num_tiles;
+        while (rem > 0) {
+            uint32_t blk = rem < BLOCK_TILES ? rem : BLOCK_TILES;
+            dfb_dst.wait_front(blk);
+            uint32_t off = 0;
+            for (uint32_t i = 0; i < blk; ++i) {
+                noc.async_write(dfb_dst, dst, dst_tile_bytes, {.offset_bytes = off}, {.page_id = tid + i});
+                off += dst_tile_bytes;
+            }
+            noc.async_writes_flushed();
+            dfb_dst.pop_front(blk);
+            tid += blk;
+            rem -= blk;
+        }
+        noc.async_write_barrier();
+        return;
+    }
+#endif
     const uint32_t HtWt = Ht * Wt;
 
     const uint32_t tiles_per_n = C * HtWt;

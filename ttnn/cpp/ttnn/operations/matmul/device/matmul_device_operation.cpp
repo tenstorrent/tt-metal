@@ -2424,7 +2424,7 @@ MatmulDeviceOperation::spec_return_value_t MatmulDeviceOperation::compute_output
     const auto& input_tensor_b = input_tensors.at(1);
 
     // Use the compute_matmul_output_shape function to get the output shape
-    const auto output_shape = operations::matmul::utilities::compute_matmul_output_shape(
+    auto output_shape = operations::matmul::utilities::compute_matmul_output_shape(
         input_tensor_a, input_tensor_b, attributes.transpose_a, attributes.transpose_b);
 
     const auto& a_shape_padded =
@@ -2708,6 +2708,33 @@ MatmulDeviceOperation::spec_return_value_t MatmulDeviceOperation::compute_output
                 }
             },
             chosen_program_config);
+    }
+
+    // Fused SwiGLU / GLU output-width halving (signaled via fused_activation params on 2D mcast):
+    //   SILU    with params[0] == 2.0f -> N_out_tiles = (params.size() >= 2 && params[1] > 0) ? params[1] : N/2
+    //   SIGMOID with params[0] == 4.0f -> N_out_tiles = (params.size() >= 2 && params[1] >= 2) ? params[1] : N/2
+    if (attributes.program_config.has_value() &&
+        std::holds_alternative<operations::matmul::MatmulMultiCoreReuseMultiCastProgramConfig>(
+            attributes.program_config.value())) {
+        const auto& pc = std::get<operations::matmul::MatmulMultiCoreReuseMultiCastProgramConfig>(
+            attributes.program_config.value());
+        if (pc.fused_activation.has_value()) {
+            const auto& act = pc.fused_activation.value();
+            const auto params = act.get_params();
+            uint32_t glu_out_nt = 0;
+            if (act.op_type == operations::unary::UnaryOpType::SILU && !params.empty() && params[0] == 2.0f) {
+                glu_out_nt = (params.size() >= 2 && params[1] > 0.0f)
+                                 ? static_cast<uint32_t>(params[1])
+                                 : (b_shape_padded[-1] / in1_tile.get_width() / 2);
+            } else if (act.op_type == operations::unary::UnaryOpType::SIGMOID && !params.empty() && params[0] == 4.0f) {
+                glu_out_nt = (params.size() >= 2 && params[1] >= 2.0f)
+                                 ? static_cast<uint32_t>(params[1])
+                                 : (b_shape_padded[-1] / in1_tile.get_width() / 2);
+            }
+            if (glu_out_nt > 0) {
+                output_shape[-1] = glu_out_nt * output_tile.get_width();
+            }
+        }
     }
 
     return {tt::tt_metal::TensorSpec(

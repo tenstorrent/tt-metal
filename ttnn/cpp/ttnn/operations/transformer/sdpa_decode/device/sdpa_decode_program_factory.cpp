@@ -188,14 +188,30 @@ ProgramDescriptor SdpaDecodeDeviceOperation::create_descriptor(
         "Cores available ({}) exceeds grid size ({})",
         num_cores_available,
         num_cores_in_grid);
-    TT_FATAL(num_cores_available >= B, "Cores available ({}) must be >= batch size ({})", num_cores_available, B);
+    const uint32_t batches_per_core = (B > num_cores_available) ? (B / num_cores_available) : 1;
+    const uint32_t B_eff = B / batches_per_core;
+    if (batches_per_core > 1) {
+        TT_FATAL(
+            B % num_cores_available == 0,
+            "Multi-batch sdpa_decode requires B ({}) divisible by num_cores_available ({})",
+            B,
+            num_cores_available);
+        TT_FATAL(
+            is_q_sharded && !is_output_sharded && !use_attention_mask && !use_attention_sink &&
+                q_heads_parallel_factor == 1 && !tilize_q && use_cur_pos_tensor &&
+                !cur_pos_tensor.value().is_sharded() &&
+                (!is_paged_attention || !page_table_tensor.value().is_sharded()) && is_causal,
+            "Multi-batch sdpa_decode requires sharded tile Q, interleaved output, causal cur_pos_tensor, no mask/sink");
+    } else {
+        TT_FATAL(num_cores_available >= B, "Cores available ({}) must be >= batch size ({})", num_cores_available, B);
+    }
 
     // ========== Core Allocation ==========
     const uint32_t max_cores_per_head =
         program_config.has_value() ? program_config->max_cores_per_head_batch : num_cores_available;
     TT_FATAL(max_cores_per_head > 0, "max_cores_per_head_batch must be > 0");
-    const uint32_t max_num_cores_for_compute = max_cores_per_head * B * num_kv_heads;
-    const uint32_t num_cores_per_batch_uncapped = std::min(num_cores_available, max_num_cores_for_compute) / B;
+    const uint32_t max_num_cores_for_compute = max_cores_per_head * B_eff * num_kv_heads;
+    const uint32_t num_cores_per_batch_uncapped = std::min(num_cores_available, max_num_cores_for_compute) / B_eff;
     const uint32_t num_cores_per_head = std::max(1u, num_cores_per_batch_uncapped / num_kv_heads);
     uint32_t num_heads_per_core =
         std::max(1u, static_cast<uint32_t>(std::ceil(static_cast<float>(num_kv_heads) / num_cores_per_batch_uncapped)));
@@ -203,9 +219,9 @@ ProgramDescriptor SdpaDecodeDeviceOperation::create_descriptor(
         num_heads_per_core++;
     }
     const uint32_t num_cores_per_batch = num_cores_per_head * num_kv_heads / num_heads_per_core;
-    const uint32_t num_reducer_cores = num_kv_heads * B / num_heads_per_core;
-    const uint32_t num_output_cores = B;
-    const uint32_t num_active_cores = num_cores_per_head * num_kv_heads * B / num_heads_per_core;
+    const uint32_t num_reducer_cores = num_kv_heads * B_eff / num_heads_per_core;
+    const uint32_t num_output_cores = B_eff;
+    const uint32_t num_active_cores = num_cores_per_head * num_kv_heads * B_eff / num_heads_per_core;
 
     // ========== Compute Kernel Config ==========
     auto [math_fidelity, math_approx_mode, fp32_dest_acc_en, packer_l1_acc, dst_full_sync_en] =
@@ -642,6 +658,17 @@ ProgramDescriptor SdpaDecodeDeviceOperation::create_descriptor(
     const uint32_t q_chunk_size_bytes =
         q_tiles * (tilize_q ? num_q_heads * TILE_WIDTH * input_tensor_q.element_size() : q_tile_size);
     const uint32_t reuse_k = (tensor_args.v.has_value() ? 0 : 1);
+    const bool use_dual_noc_v = (reuse_k == 0) && (num_cores_per_head == 1) &&
+                                !use_col_major_group_indexing && !is_page_table_sharded && !use_attention_mask;
+    const bool fuse_concat_heads =
+        !is_output_sharded &&
+        operation_attributes.output_mem_config.buffer_type() == BufferType::L1 &&
+        !use_mla &&
+        input_tensor_q.layout() == Layout::TILE &&
+        input_tensor_q.dtype() == DataType::BFLOAT16 &&
+        num_kv_heads > 1 &&
+        num_q_heads <= 16 &&
+        (num_q_heads * vDH) % 32 == 0;
 
     // ========== Compile Time Arguments ==========
     std::vector<uint32_t> reader_compile_time_args_common = {
@@ -682,6 +709,8 @@ ProgramDescriptor SdpaDecodeDeviceOperation::create_descriptor(
         static_cast<uint32_t>(use_col_major_group_indexing),  // use_k_mcast
         Bmask,
         capacity_t,
+        static_cast<uint32_t>(use_dual_noc_v),
+        batches_per_core,
     };
     tt_metal::TensorAccessorArgs(input_tensor_q.buffer()).append_to(reader_compile_time_args_common);
     tt_metal::TensorAccessorArgs(input_tensor_k.buffer()).append_to(reader_compile_time_args_common);
@@ -726,8 +755,15 @@ ProgramDescriptor SdpaDecodeDeviceOperation::create_descriptor(
         sliding_window_size,
         num_tree_reduction_rounds,
         original_block_size,
+        static_cast<uint32_t>(use_dual_noc_v) | (static_cast<uint32_t>(is_paged_attention) << 1) |
+            (static_cast<uint32_t>(fuse_concat_heads) << 2),
+        page_block_size_t,
+        capacity_t,
+        Bkv,
+        batches_per_core,
     };
     tt_metal::TensorAccessorArgs(output_tensor.buffer()).append_to(writer_compile_time_args_common);
+    tt_metal::TensorAccessorArgs(input_tensor_v.buffer()).append_to(writer_compile_time_args_common);
 
     std::vector<uint32_t> compute_compile_time_args_common = {
         St,
@@ -762,6 +798,8 @@ ProgramDescriptor SdpaDecodeDeviceOperation::create_descriptor(
         sliding_window_size,
         num_tree_reduction_rounds,
         original_block_size,
+        batches_per_core,
+        num_active_cores,
     };
 
     // ========== Compute Defines ==========
@@ -945,6 +983,7 @@ ProgramDescriptor SdpaDecodeDeviceOperation::create_descriptor(
         // reader note above), so they never go stale on a hit.
         KernelDescriptor::RTArgList writer_rt_args;
         writer_rt_args.push_back(out_buffer);
+        writer_rt_args.push_back(v_buffer);
         writer_rt_args.push_back(worker_id_for_reduce);
         writer_rt_args.push_back(worker_id_for_output);
         writer_rt_args.push_back(static_cast<uint32_t>(do_reduce));
@@ -1015,7 +1054,7 @@ ProgramDescriptor SdpaDecodeDeviceOperation::create_descriptor(
             // (2*num_cores_per_head)
             // + reducer coords + output coords
             KernelDescriptor::CoreRuntimeArgs writer_rt_args(
-                10 + 6 + MAX_TREE_REDUCTION_ROUNDS + (2 * num_cores_per_head), 0);
+                11 + 6 + MAX_TREE_REDUCTION_ROUNDS + (2 * num_cores_per_head), 0);
 
             // Compute runtime args - 65 indicates idle core
             // Base args (7) + tree params (5) + children_per_round (MAX_TREE_REDUCTION_ROUNDS)

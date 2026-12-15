@@ -26,6 +26,63 @@
 #include "bmm_fused_activation.hpp"
 #endif
 
+#if defined(FUSE_GLU) && defined(TRISC_MATH)
+#include "llk_math_eltwise_unary_sfpu_macros.h"
+#include "sfpi.h"
+namespace ckernel::sfpu {
+template <bool IS_SILU, uint32_t N_TILES>
+FORCE_INLINE void fast_glu_act_mul_math_block() {
+    math::set_dst_write_addr<DstTileShape::Tile32x32, UnpackDestination::SrcRegs>(0);
+    TTI_STALLWAIT(p_stall::STALL_SFPU, p_stall::MATH);
+
+    sfpi::vLut16ss s01 = sfpi::l_reg[sfpi::LRegs::LReg0];
+    sfpi::vLut16ss s23 = sfpi::l_reg[sfpi::LRegs::LReg1];
+    sfpi::vLut16ss s45 = sfpi::l_reg[sfpi::LRegs::LReg2];
+    sfpi::vLut16ii i01 = sfpi::l_reg[sfpi::LRegs::LReg4];
+    sfpi::vLut16ii i23 = sfpi::l_reg[sfpi::LRegs::LReg5];
+    sfpi::vLut16ii i45 = sfpi::l_reg[sfpi::LRegs::LReg6];
+
+    constexpr uint32_t UP_OFF = N_TILES * 32u;
+    for (uint32_t f = 0; f < N_TILES * 4u; ++f) {
+#pragma GCC unroll 8
+        for (int d = 0; d < 8; ++d) {
+            sfpi::vFloat x = sfpi::dst_reg[0];
+            sfpi::vFloat half = sfpi::vConstFloatPrgm0;
+            sfpi::vFloat s = sfpi::lut(x * half, s01, i01, s23, i23, s45, i45, sfpi::LutSign::Retain) + half;
+            if constexpr (IS_SILU) {
+                s = x * s;
+            }
+            sfpi::vFloat u = sfpi::dst_reg[UP_OFF];
+            sfpi::dst_reg[0] = sfpi::convert<sfpi::vFloat16b>(s * u, sfpi::RoundMode::Nearest);
+            sfpi::dst_reg++;
+        }
+        _llk_math_eltwise_sfpu_inc_dst_face_addr_();
+    }
+
+    sfpi::l_reg[sfpi::LRegs::LReg0] = s01;
+    sfpi::l_reg[sfpi::LRegs::LReg1] = s23;
+    sfpi::l_reg[sfpi::LRegs::LReg2] = s45;
+    sfpi::l_reg[sfpi::LRegs::LReg4] = i01;
+    sfpi::l_reg[sfpi::LRegs::LReg5] = i23;
+    sfpi::l_reg[sfpi::LRegs::LReg6] = i45;
+
+    math::clear_dst_reg_addr();
+}
+
+inline void fast_glu_act_math_init() {
+    math::reset_counters(p_setrwc::SET_ABD_F);
+    sfpi::vConstFloatPrgm0 = 0.5f;
+    // 6-segment SFPLUTFP32 TABLE1 fit to 0.5 * tanh(0.5 * x) (pcc=0.9999987)
+    sfpi::l_reg[sfpi::LRegs::LReg0] = sfpi::vLut16ss(0.462158f, 0.299561f);
+    sfpi::l_reg[sfpi::LRegs::LReg4] = sfpi::vLut16ii(0.003531f, 0.087158f);
+    sfpi::l_reg[sfpi::LRegs::LReg1] = sfpi::vLut16ss(0.143555f, 0.058868f);
+    sfpi::l_reg[sfpi::LRegs::LReg5] = sfpi::vLut16ii(0.240967f, 0.365967f);
+    sfpi::l_reg[sfpi::LRegs::LReg2] = sfpi::vLut16ss(0.015511f, 0.0f);
+    sfpi::l_reg[sfpi::LRegs::LReg6] = sfpi::vLut16ii(0.452881f, 0.5f);
+}
+}  // namespace ckernel::sfpu
+#endif
+
 // Please update
 // tests/tt_metal/tt_metal/perf_microbenchmark/1_compute_mm/kernels/bmm_large_block_zm_fused_bias_activation_copy.cpp
 // when making any changes to this file.
@@ -260,7 +317,9 @@ void kernel_main() {
     constexpr uint32_t activation_param1 = get_named_compile_time_arg_val("activation_param1");
     constexpr uint32_t activation_param2 = get_named_compile_time_arg_val("activation_param2");
 
+#ifndef FUSE_GLU
     ActivationInitHelper<activation_type, activation_param0, activation_param1>::init();
+#endif
 #endif
 
 #ifdef IN1_TRANSPOSE_TILE
@@ -510,6 +569,88 @@ void kernel_main() {
                 if ((b == 0 && bh == 0) || num_blocks_w_dim > 1) {
                     bias_dfb.wait_front(bias_ntiles);
                 }
+#ifdef FUSE_GLU
+                constexpr bool glu_is_silu = (activation_type == KernelActivation::SILU);
+                MATH((::ckernel::llk_math_eltwise_unary_sfpu_init<::SfpuType::unused>(
+                    ckernel::sfpu::fast_glu_act_math_init)));
+
+                // Zero-spill in-DST FUSE_GLU: zero glu_tmp_dfb L1 traffic, zero loop reconfigs/inits!
+                // Supports arbitrary half_n_subblocks = in1_num_subblocks / 2 (e.g. 1 for encoder, 3 for decoder).
+                // Processes gate[0..n-1] in DST[0..n-1] and up[0..n-1] in DST[n..2n-1] simultaneously (n<=4),
+                // computing act(gate+b0) * (up+b1) in one fused SFPU pass and packing straight to out_dfb!
+                constexpr uint32_t half_n_subblocks = in1_num_subblocks / 2u;
+                constexpr uint32_t half_row_tiles   = half_n_subblocks * out_subblock_num_tiles;
+                constexpr uint32_t half_bias_w      = half_n_subblocks * out_subblock_w;
+                constexpr uint32_t N_FULL           = out_subblock_num_tiles / 4u;
+                constexpr uint32_t N_REM            = out_subblock_num_tiles % 4u;
+
+                for (uint32_t in0_subblock = 0; in0_subblock < in0_num_subblocks; in0_subblock++) {
+                    mm_partials_dfb.wait_front(2u * half_row_tiles);
+
+                    for (uint32_t sb = 0; sb < half_n_subblocks; ++sb) {
+                        untilize_mode_out_dfb.reserve_back(out_subblock_num_tiles);
+                        const uint32_t g_base  = sb * out_subblock_num_tiles;
+                        const uint32_t u_base  = half_row_tiles + g_base;
+                        const uint32_t bg_base = sb * out_subblock_w;
+                        const uint32_t bu_base = half_bias_w + bg_base;
+                        uint32_t col = 0u;
+
+                        for (uint32_t c = 0; c < N_FULL; ++c) {
+                            const uint32_t off = c * 4u;
+                            tile_regs_acquire();
+                            for (uint32_t m = 0; m < 4u; ++m) {
+                                const uint32_t idx = off + m;
+                                if constexpr (row_broadcast_bias) {
+                                    add_tiles_bcast_rows(mm_partials_dfb_id, bias_dfb_id, g_base + idx, bg_base + col, m);
+                                    add_tiles_bcast_rows(mm_partials_dfb_id, bias_dfb_id, u_base + idx, bu_base + col, 4u + m);
+                                } else {
+                                    add_tiles(mm_partials_dfb_id, bias_dfb_id, g_base + idx, bg_base + col, m);
+                                    add_tiles(mm_partials_dfb_id, bias_dfb_id, u_base + idx, bu_base + col, 4u + m);
+                                }
+                                if (++col == out_subblock_w) {
+                                    col = 0u;
+                                }
+                            }
+                            MATH((ckernel::sfpu::fast_glu_act_mul_math_block<glu_is_silu, 4u>()));
+                            tile_regs_commit();
+                            tile_regs_wait();
+                            for (uint32_t m = 0; m < 4u; ++m) {
+                                pack_tile(m, untilize_mode_out_dfb_id);
+                            }
+                            tile_regs_release();
+                        }
+
+                        if constexpr (N_REM > 0u) {
+                            constexpr uint32_t off = N_FULL * 4u;
+                            tile_regs_acquire();
+                            for (uint32_t m = 0; m < N_REM; ++m) {
+                                const uint32_t idx = off + m;
+                                if constexpr (row_broadcast_bias) {
+                                    add_tiles_bcast_rows(mm_partials_dfb_id, bias_dfb_id, g_base + idx, bg_base + col, m);
+                                    add_tiles_bcast_rows(mm_partials_dfb_id, bias_dfb_id, u_base + idx, bu_base + col, N_REM + m);
+                                } else {
+                                    add_tiles(mm_partials_dfb_id, bias_dfb_id, g_base + idx, bg_base + col, m);
+                                    add_tiles(mm_partials_dfb_id, bias_dfb_id, u_base + idx, bu_base + col, N_REM + m);
+                                }
+                                if (++col == out_subblock_w) {
+                                    col = 0u;
+                                }
+                            }
+                            MATH((ckernel::sfpu::fast_glu_act_mul_math_block<glu_is_silu, N_REM>()));
+                            tile_regs_commit();
+                            tile_regs_wait();
+                            for (uint32_t m = 0; m < N_REM; ++m) {
+                                pack_tile(m, untilize_mode_out_dfb_id);
+                            }
+                            tile_regs_release();
+                        }
+
+                        untilize_mode_out_dfb.push_back(out_subblock_num_tiles);
+                    }
+
+                    mm_partials_dfb.pop_front(2u * half_row_tiles);
+                }
+#else
                 for (uint32_t in0_subblock = 0; in0_subblock < in0_num_subblocks; in0_subblock++) {
                     uint32_t in1_index_subblock_offset = 0;
                     for (uint32_t in1_subblock = 0; in1_subblock < in1_num_subblocks; in1_subblock++) {
@@ -573,6 +714,7 @@ void kernel_main() {
                         in1_index_subblock_offset += out_subblock_w;
                     }
                 }
+#endif  // FUSE_GLU
                 if constexpr (num_blocks_w_dim > 1) {
                     bias_dfb.pop_front(bias_ntiles);
                 }
