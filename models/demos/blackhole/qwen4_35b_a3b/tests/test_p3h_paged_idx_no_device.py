@@ -14,6 +14,7 @@ import numpy as np
 import pytest
 import torch
 
+import ttnn
 from models.demos.blackhole.qwen4_35b_a3b.ttnn import idx_pool as ip
 from models.demos.blackhole.qwen4_35b_a3b.ttnn import model_build as mb
 from models.demos.blackhole.qwen4_35b_a3b.ttnn import paged_idx as pi
@@ -174,6 +175,9 @@ def test_a_freed_kv_page_is_a_freed_index_page_and_the_new_owner_reads_through_i
 class FakeTensor:
     def __init__(self, shape, layout="TILE"):
         self.shape, self.layout = tuple(shape), layout
+        self.dtype = (
+            ttnn.DataType.BFLOAT16
+        )  # ``ConverterLayer.reset`` reads the dtype (M3: the fp8 pool is zeroed by ``kv_pool.zero_``)
 
 
 def test_reset_zeroes_the_whole_pools_whatever_their_shape_so_pages_0_to_n_read_zero(monkeypatch):
