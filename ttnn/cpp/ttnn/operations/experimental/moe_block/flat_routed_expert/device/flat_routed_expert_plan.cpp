@@ -766,19 +766,19 @@ FlatRoutedExpertPlan make_plan(
     const auto stream_mb = ds::stream_mailbox_addrs();
     const char* drisc_env = std::getenv("MOE_FLAT_DRISC_GU");
     const int drisc_force = (drisc_env && *drisc_env) ? std::atoi(drisc_env) : -1;
+    // The arena, weight loader and combine share the placement. y_l1 is a program-only field.
     p.gate_up_drisc_stream =
-        cfg.y_l1 && drisc_force > 0 && mesh_device.arch() == tt::ARCH::BLACKHOLE && p.gate_up_cores_per_weight_slot >= 1 &&
+        drisc_force > 0 && mesh_device.arch() == tt::ARCH::BLACKHOLE && p.gate_up_cores_per_weight_slot >= 1 &&
         p.gate_up_cores_per_weight_slot <= 2 * ds::stream_max_receivers && gu_blk_bytes > 0 &&
-        gu_blk_bytes * 2 <= stream_mb.bounce_bytes && (drisc_force > 0 || ds::stream_service_available());
+        gu_blk_bytes * 2 <= stream_mb.bounce_bytes;
     log_info(
         tt::LogOp,
-        "flat_routed_expert plan: gate_up_drisc_stream={} (MOE_FLAT_DRISC_GU={}, cores/slot {}, gu_blk {} B, bounce {} B, service {})",
+        "flat_routed_expert plan: gate_up_drisc_stream={} (MOE_FLAT_DRISC_GU={}, cores/slot {}, gu_blk {} B, bounce {} B)",
         p.gate_up_drisc_stream,
         drisc_force,
         p.gate_up_cores_per_weight_slot,
         gu_blk_bytes,
-        stream_mb.bounce_bytes,
-        ds::stream_service_available());
+        stream_mb.bounce_bytes);
     std::vector<std::vector<uint32_t>> per_slot(n_slots);
     std::vector<bool> placed(gu_all.size(), false);
     if (p.gate_up_drisc_stream) {

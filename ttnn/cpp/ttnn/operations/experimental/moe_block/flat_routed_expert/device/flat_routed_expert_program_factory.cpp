@@ -458,7 +458,12 @@ FlatProgramHandles add_flat_routed_expert_program(
     const FlatRoutedExpertPlan& p,
     const FlatRoutedExpertInputs& t,
     ttsl::optional_reference<const tt::tt_metal::MeshTensor> y_table, uint32_t mesh_index) {
-    const bool svc_port = p.gate_up_drisc_stream;
+    // The cached plan is commonly created by the arena before the combine is built.
+    // Only the program knows whether it has a streaming Y handoff.
+    const bool svc_port = cfg.y_l1 && p.gate_up_drisc_stream;
+    TT_FATAL(
+        !cfg.y_l1 || svc_port == (bench_env_u32("MOE_FLAT_DRISC_GU", 0u) != 0u),
+        "CMD_STREAM request and fused program disagree, check the gate/up plan and process environment");
     using namespace tt::tt_metal;
     auto* device = &mesh_device;
     FlatProgramHandles sv;
