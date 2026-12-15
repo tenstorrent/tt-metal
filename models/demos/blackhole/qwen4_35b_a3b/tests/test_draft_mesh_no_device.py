@@ -355,25 +355,21 @@ def test_mesh_read_ranks_each_by_default_and_one_composer_read_opt_in(monkeypatc
 
 
 # ------------------------------------------------------------------------------------------------------------------------------ devmerge (D-738 2b): the key math in torch
-def _key_merge(vals, gids, topk=16):
-    """The device merge's math in numpy: bf16 value bits | 16-bit id field (65535 - gid for value >= 0, gid for value < 0) as an fp32 key, top-k by key, decode."""
-    v = np.asarray(vals, np.float32)
-    g = np.asarray(gids, np.int64)
-    vb = v.view(np.uint32).astype(np.int64)
-    low = np.where(v < 0, g, 65535 - g)
-    key = (vb | low).astype(np.uint32).view(np.float32)
-    order = np.argsort(-key, axis=-1, kind="stable")[:, :topk]  # keys are distinct
-    kb = np.take_along_axis(key, order, 1).view(np.uint32).astype(np.int64)
-    low2 = kb & 0xFFFF
-    vf = (kb ^ low2).astype(np.uint32).view(np.float32)
-    return np.where(vf < 0, low2, 65535 - low2), vf
+def _two_step_merge(vals, gids, topk=16):
+    """The device merge's math in numpy: (1) the candidates in ascending GLOBAL id order, (2) a STABLE top-k by value (equal values keep their positions): the host rule (value desc, id asc)."""
+    by_id = np.argsort(gids, axis=-1, kind="stable")
+    v, g = np.take_along_axis(vals, by_id, 1), np.take_along_axis(gids, by_id, 1)
+    pos = np.argsort(-v, axis=-1, kind="stable")[:, :topk]
+    return np.take_along_axis(g, pos, 1), np.take_along_axis(v, pos, 1)
 
 
-def test_device_merge_key_is_the_host_merge_rule():
+def test_device_merge_two_steps_are_the_host_merge_rule_with_real_vocab_ids():
     rng = np.random.default_rng(3)
+    per, tp, n = 62080, 4, 28  # the real shard: global ids up to 248319 (18 bits)
+    big = 0
     for kind in ("normal", "ties", "neg", "mixed", "alltie"):
-        n = 28
-        gid = np.stack([rng.choice(62080, size=64, replace=False) for _ in range(n)])
+        local = np.stack([rng.choice(per, size=16, replace=False) for _ in range(n * tp)]).reshape(n, tp, 16)
+        gid = (local + (np.arange(tp) * per)[None, :, None]).reshape(n, 64)
         if kind == "normal":
             v = rng.standard_normal((n, 64)) * 3
         elif kind == "ties":
@@ -389,10 +385,16 @@ def test_device_merge_key_is_the_host_merge_rule():
         else:
             v = np.where(np.arange(n)[:, None] % 2 == 0, 3.0, -3.0) + 0 * gid
         v = torch.tensor(v, dtype=torch.float32).to(torch.bfloat16).float().numpy()
+        perm = rng.permuted(np.tile(np.arange(16), (n * tp, 1)), axis=1).reshape(
+            n, tp, 16
+        )  # each chip's own order of its entries: arbitrary
+        v = np.take_along_axis(v.reshape(n, tp, 16), perm, 2).reshape(n, 64)
+        gid = np.take_along_axis(gid.reshape(n, tp, 16), perm, 2).reshape(n, 64)
         want_c, want_v = LS.merge_candidates(torch.from_numpy(v), torch.from_numpy(gid), 16)
-        got_c, got_v = _key_merge(v, gid)
-        assert (got_c == want_c.numpy()).all(), kind
-        assert (got_v == want_v.numpy()).all(), kind
+        got_c, got_v = _two_step_merge(v, gid)
+        assert (got_c == want_c.numpy()).all() and (got_v == want_v.numpy()).all(), kind
+        big += int((got_c > 65535).sum())
+    assert big > 0  # ids above the uint16 range are part of the test (the first device version saturated there)
 
 
 def test_mesh_drafter_merge_arg_is_checked():

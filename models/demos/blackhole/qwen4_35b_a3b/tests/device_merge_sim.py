@@ -23,7 +23,11 @@ from models.demos.blackhole.qwen4_35b_a3b.ttnn.draft.devmerge import DeviceMerge
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.draft.lockstep import local_ids, merge_candidates, pred_ids
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.draft.place import ViewRank
 
-TP, PER, TK = 4, 15520, 16  # the real vocab shard (62080 = 4 x 15520)
+TP, PER, TK = (
+    4,
+    62080,
+    16,
+)  # the REAL vocab shard: vocab 248320 = 4 x 62080 (global ids need 18 bits; local ids < 62080 fit uint16)
 
 
 def chip_lists(rng, n, kind):
@@ -99,12 +103,14 @@ def main():
     ap.add_argument(
         "--mutant",
         default="",
-        help="negative control: 'noflip' = the id field is the id itself for every sign (ties resolve to the LARGER id for values >= 0): the gate must FAIL",
+        help="negative controls, the gate must FAIL: 'u16' = the merged ids pass through a uint16 dtype (the silicon failure of the first version: ids > 65535 saturate); 'nosort' = step 1 (sort by global id) skipped: ties follow each chip's own unstable order",
     )
     a = ap.parse_args()
     t0 = time.time()
-    if a.mutant == "noflip":
-        DeviceMerge._gid_from_low = staticmethod(lambda low_f, vf: low_f)
+    if a.mutant == "u16":
+        DeviceMerge._u32 = staticmethod(lambda f: ttnn.typecast(ttnn.typecast(f, ttnn.uint16), ttnn.uint32))
+    elif a.mutant == "nosort":
+        DeviceMerge.sort_by_id = False
     counts = {}
     if a.count:
         for name in (
@@ -137,7 +143,7 @@ def main():
     dev = open_dev()
     rng = np.random.default_rng(a.seed)
     B = a.B
-    bad, n_cases, mut_differs, tie_cases = [], 0, 0, 0
+    bad, n_cases, mut_differs, tie_cases, big_ids, all_ids = [], 0, 0, 0, 0, 0
     chips = range(TP) if a.chips == "all" else [int(c) for c in a.chips.split(",")]
     for k in [int(x) for x in a.ks.split(",")]:
         n = B * k
@@ -158,6 +164,10 @@ def main():
             x[0] = 5  # anchors on the chips' boundaries too
             x[1] = PER  # (chip 1's first row)
             want_cand, want_val, want_pp, want_ss = oracle(vals, ids, x, B, k)
+            big_ids += int(
+                (want_cand > 65535).sum()
+            )  # the class the first version failed on silicon: merged ids above the uint16 range
+            all_ids += want_cand.numel()
             keys = []
             for c in range(TP):
                 v = ttnn.from_torch(
@@ -210,9 +220,9 @@ def main():
                 flush=True,
             )
     close_dev(dev)
-    vacuous = tie_cases and not mut_differs
+    vacuous = bool(tie_cases and not mut_differs) or big_ids == 0
     print(
-        f"SUMMARY sim=1 checks={n_cases} bad={len(bad)} tie_cases={tie_cases} mutant_differs={mut_differs} vacuous={bool(vacuous)} {'PASS' if not bad and not vacuous else 'FAIL'} {time.time() - t0:.0f}s",
+        f"SUMMARY sim=1 checks={n_cases} bad={len(bad)} tie_cases={tie_cases} mutant_differs={mut_differs} merged_ids_over_65535={big_ids}/{all_ids} vacuous={vacuous} {'PASS' if not bad and not vacuous else 'FAIL'} {time.time() - t0:.0f}s",
         flush=True,
     )
     return 0 if not bad and not vacuous else 1

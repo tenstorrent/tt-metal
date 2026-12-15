@@ -119,7 +119,7 @@ class MeshDrafter(LockstepDrafter):
         """``ranks``: ONE ``DraftFused`` on a ``Mesh`` placement (SPMD; ``tp`` = the mesh's devices), or ``tp`` ``DraftFused`` on ``ViewRank`` placements of one device. ``reduce(parts)``: the all-reduce of the ranks'
         partials (default: ``ccl_reduce`` for the SPMD rank, the lockstep sum for the views). ``ks``: the K values served (their persistent tensors are allocated here, before any capture).
         ``keep_hidden``: expose the block's hidden as ``last_hid`` (default: when not tracing; a traced A would have to return a capture-time tensor, see ``TraceStage``: the traced drafter's hidden is ``rows[k]``).
-        ``merge`` (D-738 2b, ``devmerge``): ``host`` = the host merge (measured, default); ``dev`` = all_gather + one top-k on the device, trace A ends with trace B's inputs (no host round trip between A and B);
+        ``merge`` (D-738 2b, ``devmerge``): ``host`` = the host merge (measured, default); ``dev`` = one all_gather + two top-ks + gathers (sort by global id; top-16 by value with the position as tie field) on the device, trace A ends with trace B's inputs (no host round trip between A and B);
         ``check`` = both: the host merge stays the one B reads, the device merge's results are compared with it every round (``merge_mismatch`` / ``merge_diff``).
         """
         if merge not in ("host", "dev", "check"):
@@ -284,7 +284,7 @@ class MeshDrafter(LockstepDrafter):
         return (hid if self.keep_hidden else None), outs
 
     def _gather(self, keys):
-        """The one collective of the device merge: every chip's key tensor [1, 1, n, 16] fp32 RM -> [1, 1, n, tp * 16] on every chip (the model's own ``candidate_gather`` call); the view stand-in concatenates on the one device."""
+        """The one collective of the device merge: every chip's pack tensor [1, 1, n, 32] fp32 RM (values | global ids) -> [1, 1, n, tp * 32] on every chip (the model's own ``candidate_gather`` call); the view stand-in concatenates on the one device."""
         if self.spmd:
             return (
                 ttnn.all_gather(keys[0], dim=3, cluster_axis=1, topology=ttnn.Topology.Ring) if self.tp > 1 else keys[0]
