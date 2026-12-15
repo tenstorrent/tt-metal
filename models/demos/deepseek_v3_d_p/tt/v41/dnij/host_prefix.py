@@ -689,14 +689,11 @@ class HostPrefix:
         recs = self._pages_get(key, st) if (self._pages and defer and key is not None) else None
         if recs is not None and self._restore_paged(st, kv, slot, start, end, ids, parts, nkv, recs, key, prof):
             prof.log(f"restore [{start}, {end}) paged")
+            self._log_devcache()
             return
         rec = None if self._pages else key  # (paged: no old-style device records; this chunk's pages are kept below)
         dev = self._bulk(st, kparts, nkv, wins, end, prof=prof, rec=rec) if _flag(ENV_BULK, "1") else None
-        if self.devcache is not None and self.devcache.hits + self.devcache.misses >= self._devcache_logged + 256:
-            from loguru import logger
-
-            self._devcache_logged = self.devcache.hits + self.devcache.misses
-            logger.info(f"[dnij host-prefix] device record cache: {self.devcache.stats()}; pages {self.pages}")
+        self._log_devcache()
         xw = {key: dev.pop(key) for key in [key for key in (dev or {}) if isinstance(key, tuple)]}
         xe = {}
         for key in [key for key in xw if key[0] == "xe"]:
@@ -720,6 +717,14 @@ class HostPrefix:
                 if t is not None and t.is_allocated():
                     ttnn.deallocate(t)
         prof.log(f"restore [{start}, {end}) defer={int(defer)}")
+
+    def _log_devcache(self) -> None:
+        """The device record cache's stats line (and the page counters) every 256 lookups, on either restore path."""
+        if self.devcache is not None and self.devcache.hits + self.devcache.misses >= self._devcache_logged + 256:
+            from loguru import logger
+
+            self._devcache_logged = self.devcache.hits + self.devcache.misses
+            logger.info(f"[dnij host-prefix] device record cache: {self.devcache.stats()}; pages {self.pages}")
 
     def _pages_put(self, kv, slot, start, end, h) -> None:
         """DNIJ_RESTORE_PAGES: the chunk's slot-cache pages (just written by a computed chunk or an old-path restore)
