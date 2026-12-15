@@ -19,6 +19,7 @@ import time
 from pathlib import Path
 from typing import Sequence
 
+from . import telemetry_record
 from .common import emit_result, emit_running, log
 from .model import FAIL, PASS, SKIP, Check, Phase
 
@@ -220,6 +221,7 @@ def run_pytest_test(
         return
 
     emit_running(name)
+    telemetry_record.mark("test", name, edge="start")
 
     result_path.unlink(missing_ok=True)
     t0 = time.time()
@@ -253,6 +255,7 @@ def run_pytest_test(
     # pytest rc=5) or an unparsed summary can't be recorded as a silent PASS —
     # same trap as the zero-match gtest filters documented above TESTS.
     status = PASS if rc == 0 and failed == 0 and passed > 0 else FAIL
+    telemetry_record.mark("test", name, edge="end", status=status, rc=rc)
     suffix = f"({dt:.1f}s)"
     if failed:
         suffix += f"  passed={passed} failed={failed}"
@@ -343,6 +346,7 @@ def run_didt_runner(
         return
 
     emit_running(name)
+    telemetry_record.mark("test", name, edge="start")
     t0 = time.time()
     timed_out = False
     with log_path.open("w") as logf:
@@ -378,6 +382,7 @@ def run_didt_runner(
     if timed_out:
         note += f" timeout after {spec['timeout_s']} s"
     status = PASS if rc == 0 and not note and failed == 0 and passed > 0 else FAIL
+    telemetry_record.mark("test", name, edge="end", status=status, rc=rc)
     suffix = f"({dt:.1f}s)"
     if status == FAIL:
         suffix += f"  passed={passed} failed={failed}{note}"
@@ -494,6 +499,7 @@ def run_tests(
             continue
 
         emit_running(name)
+        telemetry_record.mark("test", name, edge="start", filter=filt)
 
         t0 = time.time()
         passed = 0
@@ -538,6 +544,7 @@ def run_tests(
         # Require passed > 0, as for pytest: a filter that matches nothing and a
         # run whose tests all skip both exit 0 without having tested anything.
         status = PASS if rc == 0 and failed == 0 and passed > 0 else FAIL
+        telemetry_record.mark("test", name, edge="end", status=status, rc=rc)
         suffix = f"({dt:.1f}s)"
         if status == FAIL:
             suffix += f"  passed={passed} failed={failed} skipped={skipped}"

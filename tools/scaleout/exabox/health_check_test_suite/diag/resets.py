@@ -12,6 +12,7 @@ from dataclasses import asdict
 from pathlib import Path
 from typing import Sequence
 
+from . import reset_notify, telemetry_record
 from .common import emit_result, emit_running, log, print_phase_summary, run, write_command_log
 from .galaxy import EXPECTED_CHIP_COUNT
 from .model import FAIL, PASS, SKIP, WARN, Check, Phase
@@ -59,6 +60,7 @@ def reset_loop(
         if dry_run or snapshot_out is None or post_reset_phases is None:
             return
         sp = Phase(name=f"snapshot_after_{label}")
+        telemetry_record.mark("snapshot", sp.name, edge="start")
         t0 = time.time()
         try:
             snap = take_snapshot(tt_smi, snapshot_out)
@@ -68,15 +70,20 @@ def reset_loop(
             sp.add(Check(name="snapshot_capture", status=FAIL, details=repr(e), ip="other"))
         sp.duration_s = time.time() - t0
         sp.rollup()
+        telemetry_record.mark("snapshot", sp.name, edge="end", status=sp.status)
         post_reset_phases.append((sp.name, sp))
         print_phase_summary(sp.name, asdict(sp))
 
     for i, flag in enumerate(plan):
         check_name = f"reset_{i+1}_{flag.lstrip('-')}"
         emit_running(check_name)
+        telemetry_record.mark("reset", check_name, edge="start", flag=flag)
         t0 = time.time()
-        cp = run([tt_smi, flag], dry_run=dry_run, capture_output=True, text=True)
+        # Only while recording, so that --no-telemetry-record leaves resets as they were.
+        with reset_notify.announced(flag, enabled=telemetry_record.active() is not None and not dry_run) as told:
+            cp = run([tt_smi, flag], dry_run=dry_run, capture_output=True, text=True)
         dt = time.time() - t0
+        telemetry_record.mark("reset", check_name, edge="end", flag=flag, rc=cp.returncode, announced_to=told)
 
         if logs_dir is not None and not dry_run:
             log_path = logs_dir / f"{check_name}.log"
@@ -103,6 +110,7 @@ def reset_loop(
                 data={
                     "flag": flag,
                     "rc": cp.returncode,
+                    "announced_to": told,
                     "duration_s": dt,
                     "post_pcie_count": post_count,
                     "stdout_tail": cp.stdout[-2000:] if cp.stdout else "",
@@ -117,9 +125,14 @@ def reset_loop(
         # run. Recover so we don't strand the system.
         if cpld_banner and status == FAIL:
             emit_running("cpld_auto_recover")
+            telemetry_record.mark("reset", "cpld_auto_recover", edge="start", flag="-glx_reset")
             t0 = time.time()
-            rcp = run([tt_smi, "-glx_reset"], dry_run=False, capture_output=True, text=True)
+            with reset_notify.announced("-glx_reset", enabled=telemetry_record.active() is not None) as rtold:
+                rcp = run([tt_smi, "-glx_reset"], dry_run=False, capture_output=True, text=True)
             rdt = time.time() - t0
+            telemetry_record.mark(
+                "reset", "cpld_auto_recover", edge="end", flag="-glx_reset", rc=rcp.returncode, announced_to=rtold
+            )
             rpost = count_pcie_chips()
             recovered = rcp.returncode == 0 and rpost == EXPECTED_CHIP_COUNT
             rstatus = PASS if recovered else FAIL

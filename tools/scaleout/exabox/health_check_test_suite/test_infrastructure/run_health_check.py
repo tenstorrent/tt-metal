@@ -313,10 +313,14 @@ def collect_run_artifacts(artifacts_dir: Path | None, *, node: str, slurm_job_id
     Callers pass ``results_dir`` rather than the directory ``run_diag_subprocess``
     hands back, which is *None* when the suite never started. Telemetry is
     collected before that point, so the dump is on disk and worth attaching even
-    on the run where nothing else is."""
+    on the run where nothing else is.
+
+    The suite's telemetry recording (``telemetry/``, tens of MB an hour) stays
+    off the ticket."""
     result_files: list[Path] = []
     if artifacts_dir and artifacts_dir.is_dir():
-        result_files = sorted(p for p in artifacts_dir.rglob("*") if p.is_file())
+        recording = artifacts_dir / "telemetry"
+        result_files = sorted(p for p in artifacts_dir.rglob("*") if p.is_file() and recording not in p.parents)
     attachment_names = [f"{node}-{slurm_job_id}.log"] + [artifact_upload_name(p, slurm_job_id) for p in result_files]
     return result_files, attachment_names
 
@@ -385,8 +389,9 @@ def main() -> int:
     # Collect Prometheus metrics from local telemetry endpoint. The port defaults
     # per deployment and --telemetry-port overrides it (see
     # telemetry_port_for_launch_mode).
+    telemetry_port = telemetry_port_for_launch_mode(launch_mode, args.telemetry_port)
     prom_metrics = collect_prometheus_metrics(
-        port=telemetry_port_for_launch_mode(launch_mode, args.telemetry_port),
+        port=telemetry_port,
         dump_path=results_dir / "logs" / f"telemetry_{node}.prom",
     )
     prom_output = ""
@@ -401,7 +406,8 @@ def main() -> int:
     telemetry_summary = aggregate_telemetry_for_csv(prom_metrics)
 
     # Run the diag suite as a subprocess. It writes its JSON report + per-test
-    # logs straight into results_dir on the host filesystem.
+    # logs straight into results_dir on the host filesystem, and records the
+    # same collector for the length of the run.
     exit_code, test_output, artifacts_dir = run_diag_subprocess(
         tier=args.tier,
         timeout_seconds=timeout_seconds,
@@ -409,6 +415,7 @@ def main() -> int:
         launch_mode=launch_mode,
         diag_runner=Path(args.diag_runner) if args.diag_runner else None,
         tt_metal_path=Path(args.tt_metal_path) if args.tt_metal_path else None,
+        extra_args=["--telemetry-source", f"deployed=localhost:{telemetry_port}"],
     )
 
     full_output = version_header + prom_output + "\n" + test_output

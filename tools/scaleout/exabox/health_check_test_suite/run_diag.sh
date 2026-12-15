@@ -89,6 +89,12 @@ status read. It decodes through eth_init-vX.Y.Z.elf for the ETH FW each chip run
 --erisc-elf-dir; a chip whose ELF is not there is not inspected, and the phase names the
 ELF it needs. It never gates the run.
 
+Every run also records tt-telemetry for its whole length into <output dir>/telemetry/: the
+deployed collector's /metrics, polled once per collection cycle under a 100 ms collection-rate
+lease (tt-telemetry 0.9.0 and later), with phase, reset and test markers. It never gates the
+run, and a host without a collector reports SKIP. From this directory,
+\`python3 -m diag.telemetry_files <output dir>/telemetry\` builds the CSV files to read.
+
 Forwarded options (see diag_runner.py --help for details):
   --dry-run              Print intended subprocess calls without executing destructive steps
   --input-snapshot PATH  Use pre-captured tt-smi snapshot JSON (skip live tt-smi call)
@@ -121,6 +127,11 @@ Forwarded options (see diag_runner.py --help for details):
   --skip-erisc-debug     Skip the ERISC debug dump
   --erisc-elf-dir PATH   ETH FW release ELFs for the ERISC debug dump
                          (default: /usr/local/share/exabox/eth-fw-elf)
+  --no-telemetry-record  Do not record tt-telemetry
+  --telemetry-source NAME=HOST:PORT
+                         A collector to record, in place of deployed=localhost:18080; repeatable
+  --telemetry-lease MS   Collection interval leased for the run (default: 100; 0 records at
+                         the collector's own interval)
 EOF
 }
 
