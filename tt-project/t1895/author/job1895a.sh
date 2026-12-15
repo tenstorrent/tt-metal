@@ -7,11 +7,13 @@
 # an empty file named stop in this folder: the render leaves between two forwards (exit 75).
 # `job1895a.sh setup` runs the set-up only (hash checks, links; with BUILD=1 in box.env also the venv build with uv).
 # Run 7447: THREADS up to 40 (a box with one render and low load), the set-up under a lock (two jobs may start together).
+# Run 7711 (order 6367): LOOP_THREADS (0 to 40, default 0 = THREADS): the thread count from the first transformer
+# forward on; THREADS stays the one the saved states were made with, so a render can take more cores between blocks.
 # Env: CPUS (cpu list, required), THREADS (1 to 40, default 24), WAIT_MIN (minutes to wait for CPUS to be free of
 # our other renders, default 0: stop at once). The box's paths are read from box.env (venv, source, parts, weights).
 set -uo pipefail
 S=${1:?scene: ex4, ex2 or ex5 (or setup)}; K=${2:-45}
-T=$(cd "$(dirname "$0")/.." && pwd); THREADS=${THREADS:-24}; WAIT_MIN=${WAIT_MIN:-0}
+T=$(cd "$(dirname "$0")/.." && pwd); THREADS=${THREADS:-24}; LOOP_THREADS=${LOOP_THREADS:-0}; WAIT_MIN=${WAIT_MIN:-0}
 export PATH=/usr/local/bin:/usr/bin:/bin
 say() { echo "[job1895a $S s$K $(date -u +%FT%TZ)] $*"; }
 case $T in /mnt/raid/smarton/fasth3-t1895) ;; *) say "STOP: this is $T, not the task's folder"; exit 3 ;; esac
@@ -19,6 +21,7 @@ case $S in ex4|ex2|ex5|setup) ;; *) say "STOP: scene $S is not ex4, ex2 or ex5";
 case $K in 45|46) ;; *) say "STOP: seed $K is not 45 or 46"; exit 2 ;; esac
 [ $S = setup ] || [ -n "${CPUS:-}" ] || { say "STOP: CPUS is not set"; exit 2; }
 [ "$THREADS" -ge 1 ] && [ "$THREADS" -le 40 ] || { say "STOP: THREADS $THREADS is not 1 to 40"; exit 2; }
+[ "$LOOP_THREADS" -ge 0 ] && [ "$LOOP_THREADS" -le 40 ] || { say "STOP: LOOP_THREADS $LOOP_THREADS is not 0 to 40"; exit 2; }
 . $T/box.env   # VENV SRC SRCC M W MAXLOAD ONE, and BUILD PARTLINK where the box has no venv of ours
 OUT=$T/ref-$S-s$K
 PARTS="audio_scheduler audio_vae processor scheduler tokenizer vae"
@@ -81,12 +84,12 @@ avail=$(awk '/MemAvailable/ {print int($2 / 1048576)}' /proc/meminfo)
 echo $$ > $OUT/pid; hostname -s > $OUT/node
 [ -e $T/stop ] && [ ! -s $T/stop ] && { say "an empty stop file is here (an owner's pause): not starting"; exit 75; }
 rm -f $T/stop
-echo "task 1895 (FastH3): CPU-only render ($S seed $K), CPUs $CPUS, $THREADS threads, nice 19, pid $$, since $(date -u +%FT%TZ). To pause it: touch $T/stop" > $T/CLAIM-$S-s$K.txt
-say "render: float32, 6 forwards, 243 frames, CPUs $CPUS, $THREADS threads, nice 19, load $load, ${avail} GB available; saved forwards: $(ls $OUT/forward??.pt 2>/dev/null | wc -l)"
+echo "task 1895 (FastH3): CPU-only render ($S seed $K), CPUs $CPUS, $THREADS threads (loop $LOOP_THREADS, 0 = the same), nice 19, pid $$, since $(date -u +%FT%TZ). To pause it: touch $T/stop" > $T/CLAIM-$S-s$K.txt
+say "render: float32, 6 forwards, 243 frames, CPUs $CPUS, $THREADS threads (loop $LOOP_THREADS, 0 = the same), nice 19, load $load, ${avail} GB available; saved forwards: $(ls $OUT/forward??.pt 2>/dev/null | wc -l)"
 exec nice -n 19 taskset -c $CPUS env -i PATH=/usr/bin:/bin HOME=$T/home LANG=C.UTF-8 OMP_NUM_THREADS=$THREADS MKL_NUM_THREADS=$THREADS \
   HF_HUB_OFFLINE=1 HF_HUB_DISABLE_TELEMETRY=1 \
   $VENV/bin/python -I -B $T/bin/ref1517.py flash --steps 6 --out $OUT \
   --prompt-file $T/in/$S-prompt.txt --image $T/in/$S-first.png --last-image $T/in/$S-last.png \
   --seed $K --height 768 --width 1344 --num-frames 243 --lift-min-duration \
   --hyperflow-src $SRC --model $T/model --weights $T/weights \
-  --threads $THREADS --noise-dir $T/noise-s$K --transformer-dtype float32 --block-progress 4 --block-state ${BLOCK_STATE:-1} --yield-cmd "cat $T/stop"
+  --threads $THREADS --loop-threads $LOOP_THREADS --noise-dir $T/noise-s$K --transformer-dtype float32 --block-progress 4 --block-state ${BLOCK_STATE:-1} --yield-cmd "cat $T/stop"

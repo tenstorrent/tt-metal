@@ -93,6 +93,11 @@ ap.add_argument("--last-image", default=None,
 ap.add_argument("--text-only", action="store_true",
                 help="task 1446: run the conditioner (text encoder over prompt and keyframes), keep text-state.pt, stop")
 ap.add_argument("--threads", type=int, default=4)
+ap.add_argument("--loop-threads", type=int, default=0,
+                help="order 6367: the thread count from the first transformer forward on (the denoise loop and the "
+                     "decode). The part before the loop keeps --threads, so the loop's first input, which the saved "
+                     "forwards and block states are checked against, has the bits of a run with --threads; a render "
+                     "can then take more cores between two blocks. 0: --threads throughout")
 ap.add_argument("--lx-shift", type=float, default=6.0)
 ap.add_argument("--lift-min-duration", action="store_true",
                 help="task 1185: lift the official pipeline's 5 s lower limit on the clip length (min_duration -> 0)")
@@ -556,6 +561,11 @@ _forward = transformer.forward
 
 @functools.wraps(_forward)  # the official loop reads the layout arguments off forward's signature
 def forward_or_replay(*args, **kwargs):
+    if a.loop_threads and not forward.get("loop_threads"):  # order 6367: the loop's first input is made by now
+        torch.set_num_threads(a.loop_threads)
+        forward["loop_threads"] = torch.get_num_threads()
+        say(f"threads: {a.threads} up to the loop's first input, {forward['loop_threads']} from here on")
+        progress(stage="threads", before_loop=a.threads, loop=forward["loop_threads"])
     saved = out / f"forward{forward['n']:02d}.pt"
     if saved.exists():
         kept = torch.load(saved)
