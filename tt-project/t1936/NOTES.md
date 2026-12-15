@@ -279,3 +279,33 @@ Exact next step:
 - Next: (1) note to the serving project on thread c2bc2c99e45f7164: what happened at 12:55 PST, and how a guest job
   must enter so their idle check stays idle at its start; (2) ROWS note to the coordinator with the new time;
   (3) `ttp obligation progress o948` before 14:30 PST; (4) hand off `waiting` by 13:50 PST.
+
+## Run 7688, state at 13:18 PST (after compaction 7)
+
+- No arm clip exists yet. blx04: a user's stream holds it; chain1936 (run 7679, pid 3733276) waits and starts by itself.
+  om-f3-gbh02: my chain t1936-f302 is stopped (12:58 PST); its first job t1936fw1 (broker job 844) gave way at its
+  start check (`hold.out`: `busy: the worker is starting`). Nothing is resent until the serving project answers
+  note d4e314a83552b2a9 (reply on its note eecb16f47a714a7c: what a guest job should read to give way, the
+  customer-pod check, the 10-minute rule, the users' model reload).
+- The on-box `/home/sulphur/ltx-server/deploy/host/ltx-idle-check` (sha256 49c1bc42c5fd..., dated 12-14 03:48 box
+  time, after the lane's last use on 12-12) differs from the local copy under /home/smarton/sulphur (936e081d3021...).
+  At 13:05 PST it said idle; /health: jobs_running 0, queue_depth 0, tenant_active false. A read of the local tree
+  (not the deployed one): "the worker is starting" is the worker's own phase while its broker job (re)starts, so the
+  lane's start check and its mid-run check (job1599.sh lines 56-72 and 122) can read busy from the worker's state
+  with no user job. Fix plan for tt-project/t1599/job1599.sh (a FastH3 lane script): both checks read what the
+  serving project names as the user signal (e.g. /health jobs_running and queue_depth, or only the broker's SIGTERM),
+  then `stage1599.sh` restages it. Not done: it waits on the answer.
+- chain302.sh now ends (rc 9) on a RESULT with "before the start" instead of sending the next tag.
+- The shim.py scale is checked on both quoted reference rows: served em2 clips (sweater end 0.962 / 0.712 / 0.681,
+  mouth end 0.374 / 0.249 / 0.261) and `momo_console_s42.mp4` (sweater 0.418, mouth 0.436) = the owner's agent's
+  figures. Our LightX2V clips: sweater 0.420 / 0.321 / 0.312, mouth 0.251 / 0.278 / 0.160. Files: data/t1936/shim/.
+  Fact for the table: at seed 43 the served mouth figure (0.249) is below our LightX2V's (0.278), so the rule's
+  baseline condition would not hold there if base reads like the served clip.
+- Notes sent: ROWS about 13:10 PST (no rows by 15:00 PST, not all by 18:30 PST, no real time yet: owed before
+  17:00 PST once a box opens); o948 progress 13:10 PST (next before 15:10 PST).
+- c21u08: /mnt/raid has 33 G free (the ErosMax weights need 40 G): no arm job there. f201, f202: user jobs.
+- probe1936.sh: wakes on the blx04 chain moving or ending, first table rows, or 14:55 PST.
+- NEXT: (1) measure1936.sh has no shim.py step and table1936.py reads the rule's items with my windows: put the
+  shim.py end-pose figures (k25 and rawwin) in before the first arm clip is measured (see the entry below if done);
+  (2) on wake: `ttp steer`, the serving project's answer, the boxes; arm jobs base first, then the two sampler and
+  two noise arms; ROWS note after each job; sheet index.html saying whose windows are whose.

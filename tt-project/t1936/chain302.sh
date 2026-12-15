@@ -86,6 +86,7 @@ while IFS='|' read -r step plan more label sends <&3; do   # fd 3: ssh and rsync
     collect $label $tag & CPID=$!
     case $R in
       DONE*) rc=0; break ;;
+      *"before the start"*) wait "$CPID" 2> /dev/null; CPID=; fin 9 "$tag stopped at its start check (${R:0:160}): nothing more is sent to $BOX until the lane's start check is settled with the serving project" ;;
       STOPPED*|'') ;;   # cut by its budget, or given back to a user job before it wrote a result: the next tag goes on
       *) wait "$CPID" 2> /dev/null; CPID=; fin 6 "$tag FAILED (${R:0:200}): nothing more is sent to $BOX" ;;
     esac
