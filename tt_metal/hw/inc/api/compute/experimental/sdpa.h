@@ -324,7 +324,10 @@ template <
     std::uint32_t qk_contract_tiles = 0,
     // Fidelity of the running-max correction O <- O * (corr - 1) + O; the default follows MATH_FIDELITY.
     // At LoFi, cancellation when corr is small can leave earlier chunks over-weighted.
-    std::uint32_t corr_fidelity_sel = SDPA_FIDELITY_PROGRAM_DEFAULT>
+    std::uint32_t corr_fidelity_sel = SDPA_FIDELITY_PROGRAM_DEFAULT,
+    // Two-CB layout whose cb_v holds another data format than cb_k: srcA switches to cb_v's format for the OV
+    // matmul and back to cb_k's for QK.
+    bool reconfig_v_srca = false>
 void compute_sdpa_chunk(
     std::uint32_t cb_q,
     std::uint32_t cb_k,
@@ -376,7 +379,11 @@ void compute_sdpa_chunk(
     static_assert(
         num_tiles_v / output_granularity + 1 <= 15,
         "compute_sdpa_chunk: output posts (num_tiles_v/output_granularity)+1 must fit the 4-bit semaphore");
+    static_assert(!reconfig_v_srca || separate_v, "compute_sdpa_chunk: reconfig_v_srca needs the two-CB layout");
     PACK((ckernel::sfpu::_init_sdpa_reduce_max_row_8x32_replay_buffers_()));
+    if constexpr (reconfig_v_srca) {
+        reconfig_data_format_srca(cb_k);
+    }
     sdpa_custom_mm_block_init_short<transpose_k, mm_pack_init>(cb_q, cb_k, cb_out, chunk_size);
     cb_wait_front(cb_k, num_tiles_k * chunk_size);
     // Q @ K (FPU)
@@ -469,6 +476,9 @@ void compute_sdpa_chunk(
     MATH(LLK_ASSERT(
         ov_kt_dim == chunk_size || exp_signal_granularity == chunk_size,
         "OV-trim (ov_kt_dim != chunk_size) requires exp_signal_granularity == chunk_size"));
+    if constexpr (reconfig_v_srca) {
+        reconfig_data_format_srca(cb_v);
+    }
     sdpa_custom_mm_reuse_dest_srcb_block_init_short(cb_q, ov_cb, cb_out, transpose_v, chunk_size, num_tiles_v);
     sdpa_custom_mm_reuse_dest_srcb_block<output_granularity, exp_signal_granularity>(
         cb_q,

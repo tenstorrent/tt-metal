@@ -10,7 +10,8 @@
 void kernel_main() {
     constexpr std::uint32_t rounds = get_compile_time_arg_val(0);
     constexpr std::uint32_t chunks = get_compile_time_arg_val(1);
-    constexpr bool separate_v = get_compile_time_arg_val(2) == 1;
+    constexpr std::uint32_t layout = get_compile_time_arg_val(2);
+    constexpr bool separate_v = layout == 1 || layout == 3;
     constexpr std::uint32_t row_tiles = get_compile_time_arg_val(3);
     constexpr std::uint32_t chunk_tiles = get_compile_time_arg_val(6);
     constexpr std::uint32_t v_tiles = 2;
