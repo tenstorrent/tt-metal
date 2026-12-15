@@ -7,6 +7,7 @@
 #include <vector>
 
 #include <tt-metalium/data_formats/tile_constants.hpp>
+#include <tt-metalium/mesh/allocator.hpp>
 
 #include "ttnn/device_operation.hpp"
 #include "ttnn/operations/experimental/kda/factory/kda_factory_utils.hpp"
@@ -17,6 +18,21 @@ namespace ttnn::experimental::prim {
 AffineExclusiveScanOperation::program_factory_t AffineExclusiveScanOperation::select_program_factory(
     const operation_attributes_t&, const tensor_args_t&) {
     return AffineExclusiveScanProgramFactory{};
+}
+
+void AffineExclusiveScanOperation::validate_on_program_cache_hit(
+    const operation_attributes_t&, const tensor_args_t& in) {
+    constexpr std::string_view operation_name = "affine_exclusive_scan";
+    const auto refs = {
+        std::pair<const Tensor*, std::string_view>{&in.summaries, "summaries"},
+        std::pair<const Tensor*, std::string_view>{&in.initial_state, "initial_state"},
+        std::pair<const Tensor*, std::string_view>{
+            in.tail_entry_states ? &*in.tail_entry_states : nullptr, "tail_entry_states"},
+        std::pair<const Tensor*, std::string_view>{&in.actual_start, "actual_start"},
+        std::pair<const Tensor*, std::string_view>{in.actual_end ? &*in.actual_end : nullptr, "actual_end"},
+    };
+    kda_factory_detail::check_allocated_on_device(in.summaries, refs, operation_name);
+    kda_factory_detail::check_distinct_buffers(refs, operation_name);
 }
 
 void AffineExclusiveScanOperation::validate_on_program_cache_miss(
@@ -40,6 +56,7 @@ void AffineExclusiveScanOperation::validate_on_program_cache_miss(
         in.summaries.device()->arch());
     kda_factory_detail::check_allocated_device_tensor(in.initial_state, operation_name, "initial_state");
     kda_factory_detail::check_layout(in.initial_state, tt::tt_metal::Layout::TILE, operation_name, "initial_state");
+    kda_factory_detail::check_standard_32x32_tile(in.initial_state, operation_name, "initial_state");
     kda_factory_detail::check_dtype(in.initial_state, tt::tt_metal::DataType::FLOAT32, operation_name, "initial_state");
     kda_factory_detail::check_same_device(in.summaries, in.initial_state, operation_name, "initial_state");
     kda_factory_detail::check_output_interleaved(attrs.output_mem_config, operation_name);
@@ -56,6 +73,7 @@ void AffineExclusiveScanOperation::validate_on_program_cache_miss(
         state_shape.rank() == 3 && state_shape[0] == attrs.batch_heads && state_shape[1] == attrs.key_dim &&
             state_shape[2] == attrs.value_dim,
         "affine_exclusive_scan: initial_state shape must be [batch_heads, K, V]");
+    kda_factory_detail::check_unpadded_shape(in.initial_state, operation_name, "initial_state");
 
     // A split can appear at runtime on any sequence-parallel mesh, so its tail transforms and seed must be present.
     const auto& mesh_shape = in.summaries.device()->shape();
@@ -81,13 +99,26 @@ void AffineExclusiveScanOperation::validate_on_program_cache_miss(
         kda_factory_detail::check_dtype(
             tail_entry_states, tt::tt_metal::DataType::FLOAT32, operation_name, "tail_entry_states");
         kda_factory_detail::check_same_device(in.summaries, tail_entry_states, operation_name, "tail_entry_states");
+        kda_factory_detail::check_standard_32x32_tile(tail_entry_states, operation_name, "tail_entry_states");
         TT_FATAL(
             tail_entry_states.logical_shape() == state_shape,
             "affine_exclusive_scan: tail_entry_states shape must match initial_state");
+        kda_factory_detail::check_unpadded_shape(tail_entry_states, operation_name, "tail_entry_states");
     }
 
+    kda_factory_detail::check_distinct_buffers(
+        {
+            {&in.summaries, "summaries"},
+            {&in.initial_state, "initial_state"},
+            {in.tail_entry_states ? &*in.tail_entry_states : nullptr, "tail_entry_states"},
+            {&in.actual_start, "actual_start"},
+            {in.actual_end ? &*in.actual_end : nullptr, "actual_end"},
+        },
+        operation_name);
+
     constexpr uint32_t max_coordinate_table_workers = 128;
-    const auto grid = in.summaries.device()->compute_with_storage_grid_size();
+    const auto* mesh = in.summaries.device();
+    const auto grid = mesh->compute_with_storage_grid_size();
     const uint32_t worker_limit = std::min<uint32_t>(grid.x * grid.y, max_coordinate_table_workers);
     const uint32_t group_workers = attrs.batch_heads * attrs.groups_per_head;
     TT_FATAL(
@@ -95,6 +126,20 @@ void AffineExclusiveScanOperation::validate_on_program_cache_miss(
         "affine_exclusive_scan: supports at most {} group workers on this device, got {}",
         worker_limit,
         group_workers);
+
+    const auto summary_format = tt::tt_metal::datatype_to_dataformat_converter(in.summaries.dtype());
+    const uint64_t dfb_bytes = affine_exclusive_scan_l1_bytes(
+        attrs.key_dim / tt::constants::TILE_WIDTH, attrs.value_dim / tt::constants::TILE_WIDTH, summary_format);
+    const uint64_t l1_bytes =
+        mesh->l1_size_per_core() - mesh->allocator()->get_base_allocator_addr(tt::tt_metal::HalMemType::L1);
+    TT_FATAL(
+        dfb_bytes <= l1_bytes,
+        "{}: K = {} and V = {} need {} bytes of L1 per core, only {} are available",
+        operation_name,
+        attrs.key_dim,
+        attrs.value_dim,
+        dfb_bytes,
+        l1_bytes);
 }
 
 AffineExclusiveScanOperation::spec_return_value_t AffineExclusiveScanOperation::compute_output_specs(
