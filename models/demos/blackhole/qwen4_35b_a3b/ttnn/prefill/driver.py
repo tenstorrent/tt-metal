@@ -297,7 +297,7 @@ HANDOFF_ITEMS = (
         "qsa_index_ring",
         "C2",
         "qsa",
-        "raw-key ring [1, qusers, 32, 128]: the tokens of the incomplete block",
+        "raw-key ring [1, qusers, 32, 128] (K2: [1, 16 * qusers, 32, 128], group g of user u at g * qusers + u): the tokens of the incomplete block; under K2 ONLY group (n - 1) & 15 is seeded (the ring after position n - 1), so the decode anchor must be exactly position n",
         "n % 4 pending rows",
     ),
     Item(

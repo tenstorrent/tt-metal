@@ -84,7 +84,15 @@ def from_options(o) -> "PagedKV":
         pages_per_pair=int(pages) if pages else None,
         shuffle_seeds=seeds,
         pool_cls=SharedPairPool if prefix_enabled() else PairPool,
+        extra=wide_extra(o.mtp_k),
     )
+
+
+def wide_extra(k: int) -> int:
+    """Rows kept past a request's last token for a round of W = k + 1 rows (``qsa_wide.extra_rows``; = EXTRA for k = 1, ``paged_kv.EXTRA`` >= 1 + k is what a K-row draft needs)."""
+    from models.demos.blackhole.qwen4_35b_a3b.ttnn import qsa_wide
+
+    return max(EXTRA, qsa_wide.extra_rows(int(k) + 1))
 
 
 def chain_pool_users(users: int, h: int) -> int:

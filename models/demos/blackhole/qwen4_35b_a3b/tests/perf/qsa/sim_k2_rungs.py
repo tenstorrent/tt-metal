@@ -41,7 +41,20 @@ SHAPES = {
     "u2r6": (2, 6),
     "u2r7": (2, 7),
 }
-CASES = {f"{k}_p{p}": (u, r, p) for k, (u, r) in SHAPES.items() for p in range(4)}
+# case = (users, rows, phase, base position): ``_p<phase>`` base 100 (p0 mod 8 in 4 .. 7: the first block completion of a W = 8 round is at an ODD block b, the pair of completions rows
+# (b, b + 1) = (odd, even) lie in different 64 B DRAM lines of the compressed-cache tile); ``_e<phase>`` base 96 (p0 mod 8 in 0 .. 3: b EVEN, rows (b, b + 1) are two adjacent 32 B chunks of the
+# SAME 64 B line, written concurrently by two cores: the K-D F2 case; ttsim cannot show a DRAM write race, silicon can: run with ``--repeat 200``)
+CASES = {f"{k}_p{p}": (u, r, p, 100) for k, (u, r) in SHAPES.items() for p in range(4)}
+CASES.update({f"{k}_e{p}": (u, r, p, 96) for k, (u, r) in SHAPES.items() for p in range(4)})
+
+
+def lane_positions(users, rpu, phase, base):
+    """Position of every tile row: user u row r = tile row rpu * u + r at base + 8 u + (phase + u) % 4 + r; the other rows 7."""
+    pos = torch.full((32,), 7, dtype=torch.int64)
+    for u in range(users):
+        for r in range(rpu):
+            pos[rpu * u + r] = base + 8 * u + (phase + u) % 4 + r
+    return pos
 
 
 def build(mesh, h, ring, cache, nl):
@@ -87,11 +100,11 @@ def reference(mesh, h, users, rpu):
     return ttnn.to_torch(iq).float(), snaps, cache_f
 
 
-def run_case(mesh, name, mutant=None, seed=7):
-    users, rpu, phase = CASES[name]
+def run_case(mesh, name, mutant=None, seed=7, repeat=1):
+    users, rpu, phase, base = CASES[name]
     nl = users * rpu
     h = r1.host_inputs(users, rpu, phase, seed)
-    P = h["pos"]
+    h["pos"] = P = lane_positions(users, rpu, phase, base)
     g = torch.Generator().manual_seed(seed + 1)
     garbage = torch.randn(1, users * G, 32, 128, generator=g).bfloat16()
     ring2 = garbage.clone()
@@ -100,41 +113,42 @@ def run_case(mesh, name, mutant=None, seed=7):
         if mutant == "nocommit":
             ring2[0, (((int(P[rpu * u]) - 1) % G) * users) + u] = 0
     iq_ref, snaps, cache_ref = reference(mesh, h, users, rpu)
-    args, ring, cache = build(mesh, h, ring2, h["cache"], nl)
-    iq = qsa_q4.index_tail4(
-        *args,
-        lanes=list(range(nl)),
-        user_of=[k // rpu for k in range(nl)],
-        query=True,
-        ring_pos=True,
-        heads=4,
-        index_q_first=0,
-        index_k_first=16,
-    )
-    iq_k2, ring_k2, cache_k2 = (ttnn.to_torch(x).float() for x in (iq, ring, cache))
-    bad = dict(
-        iq=int((r1.bits(iq_k2) != r1.bits(iq_ref)).sum()), snapshot=0, untouched=0, cache_done=0, cache_untouched=0
-    )
     committed = {(((int(P[rpu * u]) - 1) % G) * users) + u for u in range(users)} if mutant != "nocommit" else set()
     written = {(int(P[rpu * u + r]) % G) * users + u: (u, r) for u in range(users) for r in range(rpu)}
-    for idx in range(users * G):
-        if idx in written:
-            u, r = written[idx]
-            bad["snapshot"] += int((r1.bits(ring_k2[0, idx]) != r1.bits(snaps[r][0, u])).sum())
-        else:  # untouched: the garbage, except the committed group of every user (the seeded ring, itself never written by K2)
-            exp = h["ring"][0, idx % users].float() if idx in committed else garbage[0, idx].float()
-            bad["untouched"] += int((r1.bits(ring_k2[0, idx]) != r1.bits(exp)).sum())
     done = {(u, int(P[rpu * u + r]) // 4) for u in range(users) for r in range(rpu) if int(P[rpu * u + r]) % 4 == 3}
-    for u in range(users):
-        for row in range(64):
-            ref = cache_ref[u, 0, row] if (u, row) in done else h["cache"][u, 0, row].float()
-            bad["cache_done" if (u, row) in done else "cache_untouched"] += int(
-                (r1.bits(cache_k2[u, 0, row]) != r1.bits(ref)).sum()
-            )
+    bad = dict(iq=0, snapshot=0, untouched=0, cache_done=0, cache_untouched=0)
+    for _ in range(repeat):  # every launch on FRESH buffers, each compared with the one sequential reference (a DRAM write race needs hundreds of launches on silicon)
+        args, ring, cache = build(mesh, h, ring2, h["cache"], nl)
+        iq = qsa_q4.index_tail4(
+            *args,
+            lanes=list(range(nl)),
+            user_of=[k // rpu for k in range(nl)],
+            query=True,
+            ring_pos=True,
+            heads=4,
+            index_q_first=0,
+            index_k_first=16,
+        )
+        iq_k2, ring_k2, cache_k2 = (ttnn.to_torch(x).float() for x in (iq, ring, cache))
+        bad["iq"] += int((r1.bits(iq_k2) != r1.bits(iq_ref)).sum())
+        for idx in range(users * G):
+            if idx in written:
+                u, r = written[idx]
+                bad["snapshot"] += int((r1.bits(ring_k2[0, idx]) != r1.bits(snaps[r][0, u])).sum())
+            else:  # untouched: the garbage, except the committed group of every user (the seeded ring, itself never written by K2)
+                exp = h["ring"][0, idx % users].float() if idx in committed else garbage[0, idx].float()
+                bad["untouched"] += int((r1.bits(ring_k2[0, idx]) != r1.bits(exp)).sum())
+        for u in range(users):
+            for row in range(64):
+                ref = cache_ref[u, 0, row] if (u, row) in done else h["cache"][u, 0, row].float()
+                bad["cache_done" if (u, row) in done else "cache_untouched"] += int(
+                    (r1.bits(cache_k2[u, 0, row]) != r1.bits(ref)).sum()
+                )
     equal = not any(bad.values())
     if mutant:
         return r1.summary(f"{name}_{mutant}", not equal, detected=int(not equal), mismatching=bad)
-    return r1.summary(f"{name}_k2", equal, bit_equal=int(equal), completions=len(done), mismatching=bad)
+    edge = sorted({b for _, b in done})
+    return r1.summary(f"{name}_k2", equal, bit_equal=int(equal), repeat=repeat, completion_blocks=edge, even_pair=int(any(b % 2 == 0 and (u, b + 1) in done for u, b in done)), mismatching=bad)
 
 
 def main():
@@ -142,12 +156,13 @@ def main():
     ap.add_argument("--cases", default=",".join(CASES))
     ap.add_argument("--mutant", default=None, choices=("nocommit",))
     ap.add_argument("--seed", type=int, default=7)
+    ap.add_argument("--repeat", type=int, default=1, help="K2 launches per case on fresh buffers (silicon: >= 200 for the even-block write race)")
     a = ap.parse_args()
     mesh = ttnn.open_mesh_device(ttnn.MeshShape(1, 1))
     ok = True
     try:
         for name in a.cases.split(","):
-            ok &= run_case(mesh, name, a.mutant, a.seed)
+            ok &= run_case(mesh, name, a.mutant, a.seed, a.repeat)
     finally:
         ttnn.close_mesh_device(mesh)
     print("RESULT", "PASS" if ok else "FAIL", flush=True)
