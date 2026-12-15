@@ -14,6 +14,7 @@ import pytest
 import ttnn
 
 from models.demos.gemma4.tt.generator_vllm import Gemma4ForCausalLM
+from models.ttt_compat.tt.generator import Generator
 
 
 class _FakeDevice:
@@ -42,6 +43,7 @@ def _make_adapter(
     kv_shared_map: dict[int, int] | None = None,
 ) -> Gemma4ForCausalLM:
     adapter = object.__new__(Gemma4ForCausalLM)
+    adapter.data_parallel = 1
     adapter._bounded_sliding_kv_cache = bounded_sliding
     adapter._lanes_enabled = lambda: lanes
     adapter.model = [SimpleNamespace(kv_shared_layer_map=kv_shared_map or {})]
@@ -153,7 +155,7 @@ def test_align_resume_offsets_uses_lcm_of_all_layer_block_sizes(monkeypatch):
 
     # Simulate base Generator._align_resume_offsets returning offsets floored only to min(sizes)=128.
     monkeypatch.setattr(
-        Gemma4ForCausalLM.__mro__[1],
+        Generator,
         "_align_resume_offsets",
         lambda self, num_cached, prompt_lens, kv_cache: [0, 128, 256, 384, 512],
     )
