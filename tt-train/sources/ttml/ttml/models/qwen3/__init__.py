@@ -14,8 +14,12 @@ Implements the Qwen3 architecture:
 
 from __future__ import annotations
 
+from collections.abc import Iterable
 from dataclasses import dataclass, field
-from typing import Optional
+from typing import TYPE_CHECKING, Optional
+
+if TYPE_CHECKING:
+    from ttml.formats.hf import HfSpec
 
 import ttnn
 import ttml
@@ -24,7 +28,7 @@ from ttml.modules import AbstractModuleBase, Embedding, ModuleList, LinearLayer
 
 from .. import RunnerType, WeightTyingType, memory_efficient_runner
 from .transformer import Qwen3Block, Qwen3RMSNorm
-from .safetensors_loader import load_from_safetensors
+from .hf_format import _build_hf_spec, load_from_safetensors, patch_hf_config
 
 
 @dataclass(frozen=True)
@@ -60,16 +64,26 @@ def create_qwen3_config_from_hf(
     runner_type: RunnerType = RunnerType.Default,
 ) -> Qwen3Config:
     """Create a Qwen3Config from a HuggingFace config object."""
-    rope_scaling_factor = 0.0
-    rope_original_context_length = 0
-    rope_high_freq_factor = 4.0
-    rope_low_freq_factor = 1.0
-    if hasattr(hf_config, "rope_scaling") and hf_config.rope_scaling:
-        rs = hf_config.rope_scaling
-        rope_scaling_factor = rs.get("factor", 0.0)
-        rope_original_context_length = rs.get("original_max_position_embeddings", 0)
-        rope_high_freq_factor = rs.get("high_freq_factor", 4.0)
-        rope_low_freq_factor = rs.get("low_freq_factor", 1.0)
+    rope_params = getattr(hf_config, "rope_parameters", None) or getattr(hf_config, "rope_scaling", None) or {}
+    rope_type = (
+        rope_params.get("rope_type", rope_params.get("type", "default")) if isinstance(rope_params, dict) else "default"
+    )
+    if rope_type == "llama3":
+        rope_scaling = Qwen3RopeScalingConfig(
+            scaling_factor=rope_params.get("factor", 0.0),
+            original_context_length=rope_params.get("original_max_position_embeddings", 0),
+            high_freq_factor=rope_params.get("high_freq_factor", 4.0),
+            low_freq_factor=rope_params.get("low_freq_factor", 1.0),
+        )
+    elif rope_type == "default":
+        rope_scaling = Qwen3RopeScalingConfig()
+    else:
+        raise ValueError(f"rope type {rope_type!r} is not supported, only 'llama3' and 'default'")
+    rope_theta = (
+        rope_params.get("rope_theta", getattr(hf_config, "rope_theta", 1000000.0))
+        if isinstance(rope_params, dict)
+        else getattr(hf_config, "rope_theta", 1000000.0)
+    )
 
     return Qwen3Config(
         vocab_size=hf_config.vocab_size,
@@ -86,17 +100,12 @@ def create_qwen3_config_from_hf(
         max_position_embeddings=max_sequence_length,
         rms_norm_eps=hf_config.rms_norm_eps,
         attention_bias=getattr(hf_config, "attention_bias", True),
-        rope_theta=getattr(hf_config, "rope_theta", 1000000.0),
+        rope_theta=rope_theta,
         runner_type=runner_type,
         weight_tying=(
             WeightTyingType.Enabled if getattr(hf_config, "tie_word_embeddings", False) else WeightTyingType.Disabled
         ),
-        rope_scaling=Qwen3RopeScalingConfig(
-            scaling_factor=rope_scaling_factor,
-            original_context_length=rope_original_context_length,
-            high_freq_factor=rope_high_freq_factor,
-            low_freq_factor=rope_low_freq_factor,
-        ),
+        rope_scaling=rope_scaling,
     )
 
 
@@ -135,6 +144,9 @@ class Qwen3(AbstractModuleBase):
 
         if config.weight_tying == ttml.models.WeightTyingType.Enabled:
             self.tok_emb.weight = self.fc.weight
+        else:
+            # Rows past the vocab round it up to a tile; checkpoints and exports leave them out.
+            self.tok_emb.weight.checkpoint_layout = {"logical_extent": (2, config.vocab_size)}
 
         rope_params = build_rope_params_from_config(config, config.head_dim)
 
@@ -211,6 +223,16 @@ class Qwen3(AbstractModuleBase):
         logits = self._snapshot(logits, "AFTER_LM_HEAD_FWD", "AFTER_LM_HEAD_BWD")
         return logits
 
+    @classmethod
+    def hf_spec(
+        cls,
+        config: Qwen3Config,
+        parameter_names: Optional[Iterable[str]] = None,
+        root: Optional[str] = None,
+    ) -> HfSpec:
+        """The HuggingFace conversion spec for a Qwen3 built from *config*."""
+        return _build_hf_spec(config, parameter_names, root=root)
+
 
 from .flops import calculate_flops_per_token
 
@@ -223,4 +245,5 @@ __all__ = [
     "calculate_flops_per_token",
     "create_qwen3_config_from_hf",
     "load_from_safetensors",
+    "patch_hf_config",
 ]

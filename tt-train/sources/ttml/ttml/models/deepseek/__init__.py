@@ -13,8 +13,12 @@ Implements the DeepSeek-V3 architecture:
 
 from __future__ import annotations
 
+from collections.abc import Iterable
 from dataclasses import dataclass
-from typing import Literal, Optional
+from typing import TYPE_CHECKING, Literal, Optional
+
+if TYPE_CHECKING:
+    from ttml.formats.hf import HfSpec
 
 import numpy as np
 import ttml
@@ -23,6 +27,7 @@ from ttml.common.utils import round_up_to_tile
 from ttml.modules import AbstractModuleBase, ColumnParallelLinear, Embedding, LinearLayer, ModuleList
 
 from .. import RunnerType, memory_efficient_runner
+from .hf_format import _build_hf_spec, load_from_safetensors, patch_hf_config
 from .transformer import RMSNormLayer, DeepSeekBlock
 
 
@@ -61,9 +66,10 @@ class DeepSeekConfig:
     qk_nope_head_dim: int = 64
     qk_rope_head_dim: int = 32
     v_head_dim: int = 64
-    # RoPE
+    # RoPE & norms
     max_seq_len: int = 512
     rope_theta: float = 10000.0
+    rms_norm_eps: float = 1e-5
     # Execution
     runner_type: RunnerType = RunnerType.Default
     # MoE axis. If set and the active mesh has an axis with this name
@@ -106,12 +112,15 @@ class DeepSeek(AbstractModuleBase):
             self.head = LinearLayer(config.dim, self.padded_vocab_size, has_bias=False)
 
         self.tok_emb = Embedding(self.padded_vocab_size, config.dim)
+        # Canonical arrays and HF exports omit tile-padding rows beyond vocab_size.
+        self.head.weight.checkpoint_layout = {"logical_extent": (2, config.vocab_size)}
+        self.tok_emb.weight.checkpoint_layout = {"logical_extent": (2, config.vocab_size)}
 
         rope_params = ttml.ops.rope.build_rope_params(config.max_seq_len, config.qk_rope_head_dim, config.rope_theta)
 
         self.blocks = ModuleList([DeepSeekBlock(layer_id, config, rope_params) for layer_id in range(config.n_layers)])
 
-        self.norm = RMSNormLayer(config.dim)
+        self.norm = RMSNormLayer(config.dim, epsilon=config.rms_norm_eps)
         self._tp_vocab_pad_bias: Optional[ttnn.Tensor] = None
 
     @staticmethod
@@ -196,6 +205,16 @@ class DeepSeek(AbstractModuleBase):
 
         return [b.ffn for b in self.blocks if isinstance(b.ffn, MoE)]
 
+    @classmethod
+    def hf_spec(
+        cls,
+        config: DeepSeekConfig,
+        parameter_names: Optional[Iterable[str]] = None,
+        root: Optional[str] = None,
+    ) -> HfSpec:
+        """The HuggingFace conversion spec for a DeepSeek built from *config*."""
+        return _build_hf_spec(config, parameter_names, root=root)
+
 
 from .flops import calculate_flops_per_token
 
@@ -203,4 +222,6 @@ __all__ = [
     "DeepSeek",
     "DeepSeekConfig",
     "calculate_flops_per_token",
+    "load_from_safetensors",
+    "patch_hf_config",
 ]

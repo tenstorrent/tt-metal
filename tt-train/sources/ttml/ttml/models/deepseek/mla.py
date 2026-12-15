@@ -82,7 +82,7 @@ class MultiHeadLatentAttention(AbstractModuleBase):
         else:
             self.wq = None
             self.wq_a = LinearLayer(config.dim, config.q_lora_rank, has_bias=False)
-            self.q_norm = RMSNormLayer(config.q_lora_rank)
+            self.q_norm = RMSNormLayer(config.q_lora_rank, epsilon=config.rms_norm_eps)
             if use_tp:
                 self.wq_b = ColumnParallelLinear(
                     config.q_lora_rank,
@@ -96,7 +96,7 @@ class MultiHeadLatentAttention(AbstractModuleBase):
 
         # KV path: joint down-project (kv_latent + k_pe)
         self.wkv_a = LinearLayer(config.dim, config.kv_lora_rank + config.qk_rope_head_dim, has_bias=False)
-        self.kv_norm = RMSNormLayer(config.kv_lora_rank)
+        self.kv_norm = RMSNormLayer(config.kv_lora_rank, epsilon=config.rms_norm_eps)
         if use_tp:
             self.wkv_b = ColumnParallelLinear(
                 config.kv_lora_rank,

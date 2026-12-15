@@ -465,7 +465,7 @@ def load(
         )
         caller_slice_rows = validate_str_collection(slice_rows, source="slice_rows") if slice_rows is not None else None
 
-        param_names, pre_by_name = dcp.model_parameter_aliases(model)
+        param_names, pre_by_name = dcp.model_parameter_aliases(model, include_buffers=True)
         resolved = resolve_spec(spec, param_names, model=model)
         resolved_canon = canonical_name if canonical_name is not None else resolved.canonical_name
 
@@ -628,7 +628,7 @@ def load(
     loaded = dcp.assign_canonical_stream(
         model,
         prepare,
-        roles=("param",),
+        roles=("param", "buffer"),
         wording=_LOAD_WORDING,
         ranks=ranks,
     )
