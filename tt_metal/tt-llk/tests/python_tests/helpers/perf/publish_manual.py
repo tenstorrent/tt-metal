@@ -22,11 +22,12 @@ time of publishing, so publishing one run twice replaces it in the warehouse
 
 Every file also says what executed the run: ``platform`` (emulator,
 simulator or silicon) and its environment, the settings that change the
-numbers (``--env l1_hash=on --env build=<image>``). Only runs with the same
-platform and environment share a trend. ``ENV_KEYS`` lists the keys each
-platform takes and ``REQUIRED_ENV`` the ones it must have; the tool writes the
-environment to ``platform_version`` in one form, ``build=<image>;l1_hash=on``,
-so two runs on one environment always match.
+numbers (``--env l1_hash=on --env asserts=off --env build=<image>``). Only
+runs with the same platform and environment share a trend. ``ENV_KEYS`` lists
+the keys each platform takes and ``REQUIRED_ENV`` the ones it must have; the
+tool writes the environment to ``platform_version`` in one form,
+``asserts=off;build=<image>;l1_hash=on``, so two runs on one environment
+always match.
 
 Before a file leaves the machine, ``check_file`` applies the rules of the
 warehouse loader (data_airflow ``dags/pipelines/llk_perf_run``): the run
@@ -65,13 +66,18 @@ PLATFORMS = ("emulator", "simulator", "silicon")
 # for a free value such as a build. A new setting that changes the numbers is
 # a new key here.
 ENV_KEYS = {
-    "emulator": {"l1_hash": ("on", "off"), "build": None},
-    "simulator": {"l1_hash": ("on", "off"), "model": None, "build": None},
-    "silicon": {"l1_hash": ("on", "off"), "fw": None},
+    "emulator": {"l1_hash": ("on", "off"), "asserts": ("on", "off"), "build": None},
+    "simulator": {
+        "l1_hash": ("on", "off"),
+        "asserts": ("on", "off"),
+        "model": None,
+        "build": None,
+    },
+    "silicon": {"l1_hash": ("on", "off"), "asserts": ("on", "off"), "fw": None},
 }
 REQUIRED_ENV = {
-    "emulator": ("l1_hash",),
-    "simulator": ("l1_hash", "model"),
+    "emulator": ("l1_hash", "asserts"),
+    "simulator": ("l1_hash", "asserts", "model"),
     "silicon": (),
 }
 _ENV_VALUE_RE = re.compile(r"^[A-Za-z0-9._+-]+$")

@@ -16,7 +16,7 @@ import pyarrow.parquet as pq
 import pytest
 from helpers.perf import publish_manual as pm
 
-ENV = {"l1_hash": "on"}
+ENV = {"l1_hash": "on", "asserts": "off"}
 
 
 def _csv(dir_, name, df):
@@ -80,7 +80,7 @@ def test_publish_writes_a_manual_quasar_file(tmp_path):
         "quasar",
         commit_sha="abc123",
         platform="emulator",
-        env={"l1_hash": "on", "build": "zebu-2026.09"},
+        env={"l1_hash": "on", "asserts": "on", "build": "zebu-2026.09"},
     )
 
     assert n == 1
@@ -92,7 +92,7 @@ def test_publish_writes_a_manual_quasar_file(tmp_path):
     assert set(df["commit_sha"]) == {"abc123"}
     assert df["pr_number"].isna().all()
     assert set(df["platform"]) == {"emulator"}
-    assert set(df["platform_version"]) == {"build=zebu-2026.09;l1_hash=on"}
+    assert set(df["platform_version"]) == {"asserts=on;build=zebu-2026.09;l1_hash=on"}
     # The Quasar-only metrics survive into the file the warehouse reads.
     assert "mean(SFPU_ISOLATE)" in df.columns
     assert "mean(L1_TO_L1[FPU])" in df.columns
@@ -141,7 +141,9 @@ def test_publish_needs_a_known_platform(tmp_path):
 @pytest.mark.parametrize(
     "env, expected",
     [
-        ({}, "needs --env for ['l1_hash']"),
+        ({}, "needs --env for ['l1_hash', 'asserts']"),
+        ({"l1_hash": "on"}, "needs --env for ['asserts']"),
+        ({"l1_hash": "on", "asserts": "maybe"}, "asserts='maybe' is not allowed"),
         ({"l1_hash": "maybe"}, "l1_hash='maybe' is not allowed"),
         ({"l1_hash": "on", "colour": "red"}, "no environment key 'colour'"),
         ({"l1_hash": "on", "build": "a;b"}, "build='a;b' is not allowed"),
@@ -217,13 +219,13 @@ def test_plan_backfill_prefers_the_sidecar_platform(tmp_path):
     meta = {
         "timestamp": "2026-08-14T09:00:00Z",
         "platform": "simulator",
-        "platform_version": "model=stock;l1_hash=off",
+        "platform_version": "model=stock;l1_hash=off;asserts=on",
     }
     _archive_run(tmp_path, "batch_a", meta)
     (run,) = pm.plan_backfill(tmp_path, "quasar", "emulator", ENV)
     assert (run.platform, run.platform_version) == (
         "simulator",
-        "l1_hash=off;model=stock",
+        "asserts=on;l1_hash=off;model=stock",
     )
 
 
@@ -291,7 +293,7 @@ def test_backfill_cli_writes_one_file_per_run(tmp_path):
     out_dir = tmp_path / "out"
     rc = pm.main(
         ["backfill", "--archive", str(archive), "--out-dir", str(out_dir)]
-        + ["--platform", "emulator", "--env", "l1_hash=on"]
+        + ["--platform", "emulator", "--env", "l1_hash=on", "--env", "asserts=off"]
     )
 
     assert rc == 0
@@ -302,7 +304,7 @@ def test_backfill_cli_writes_one_file_per_run(tmp_path):
     ]
     df = pq.read_table(out_dir / names[0]).to_pandas()
     assert set(df["platform"]) == {"emulator"}
-    assert set(df["platform_version"]) == {"l1_hash=on"}
+    assert set(df["platform_version"]) == {"asserts=off;l1_hash=on"}
 
 
 def _git(cwd, *args):
@@ -415,8 +417,11 @@ def test_check_passes_a_published_file(tmp_path):
         ({"pipeline": "  "}, "'pipeline' is blank"),
         ({"run_id": "manual-20261005-20261005T143012Z-wormhole"}, "does not agree"),
         ({"platform": None}, "platform None"),
-        ({"platform_version": None}, "needs --env for ['l1_hash']"),
-        ({"platform_version": "l1_hash=on;build=z1"}, "not in the canonical form"),
+        ({"platform_version": None}, "needs --env for ['l1_hash', 'asserts']"),
+        (
+            {"platform_version": "l1_hash=on;build=z1;asserts=off"},
+            "not in the canonical form",
+        ),
         ({"timestamp": "1970-01-01T00:00:00Z"}, "outside 2020..2100"),
     ],
 )

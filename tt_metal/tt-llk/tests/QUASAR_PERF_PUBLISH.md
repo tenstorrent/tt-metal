@@ -15,15 +15,20 @@ numbers. Give each setting with `--env KEY=VALUE`:
 
 | Platform | Mandatory | Optional |
 | --- | --- | --- |
-| `emulator` | `l1_hash` (`on` or `off`) | `build` |
-| `simulator` | `l1_hash` (`on` or `off`), `model` (for example `stock`) | `build` |
-| `silicon` | | `l1_hash`, `fw` |
+| `emulator` | `l1_hash` (`on` or `off`), `asserts` (`on` or `off`) | `build` |
+| `simulator` | `l1_hash` (`on` or `off`), `asserts` (`on` or `off`), `model` (for example `stock`) | `build` |
+| `silicon` | | `l1_hash`, `asserts`, `fw` |
+
+`asserts` is `off` when the run had `TT_LLK_DISABLE_ASSERTS=1`, and `on` when it
+did not (the harness default compiles with `-DENABLE_LLK_ASSERT`). The tool
+cannot see how the ELFs were built, so you must say it. Make a reference run
+with `TT_LLK_DISABLE_ASSERTS=1`, as the Wormhole and Blackhole CI perf jobs do.
 
 The dashboard compares only runs with the same platform and the same
 environment. A change of environment starts a new trend line. The tool writes
 the environment to `platform_version` in one form, for example
-`build=<image>;l1_hash=on`. To add a setting, add its key to `ENV_KEYS` in
-`publish_manual.py`.
+`asserts=off;build=<image>;l1_hash=on`. To add a setting, add its key to
+`ENV_KEYS` in `publish_manual.py`.
 
 ## Who can upload
 
@@ -39,7 +44,7 @@ writes the Parquet file and does not send it. Ask a listed person to send it.
 
    ```bash
    python -m helpers.perf.publish_manual publish \
-       --platform emulator --env l1_hash=on --env build=<image>
+       --platform emulator --env l1_hash=on --env asserts=off --env build=<image>
    ```
 
    The default input is `perf_data/latest`, which is the last run. Use
@@ -48,7 +53,7 @@ writes the Parquet file and does not send it. Ask a listed person to send it.
 
    ```bash
    python -m helpers.perf.publish_manual publish \
-       --platform emulator --env l1_hash=on --env build=<image> \
+       --platform emulator --env l1_hash=on --env asserts=off --env build=<image> \
        --upload --key ~/.ssh/<key>
    ```
 
@@ -72,7 +77,7 @@ column to that schema.
      "timestamp": "2026-08-14T09:00:00Z",
      "commit_sha": "<sha of the run>",
      "platform": "emulator",
-     "platform_version": "build=<image>;l1_hash=on"
+     "platform_version": "asserts=off;build=<image>;l1_hash=on"
    }
    ```
 
