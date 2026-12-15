@@ -422,16 +422,12 @@ class Flux2Transformer(Module):
             spatial_sequence_length: int.
             prompt_sequence_length: int.
             compute_prompt_output: bool. Whether to compute the prompt output. Final prompt output is typically unused.
-            total_sequence_length: spatial_sequence_length +
-                prompt_sequence_length as a `total_sequence_length_tensor`, for
-                the attention with `row_capacity`. Without it, the transformer
-                builds one for this call, which allocates and writes during
-                trace capture, so a traced caller must pass it as a trace input.
+            total_sequence_length: the attended token count as a `total_sequence_length_tensor`, for `row_capacity`.
+                Built per call when None, so a traced caller passes it as a trace input.
         """
-        if total_sequence_length is None and self._row_capacity is not None:
-            total_sequence_length = total_sequence_length_tensor(
-                spatial_sequence_length + prompt_sequence_length, self._mesh_device
-            )
+        total_sequence_length = self._total_sequence_length(
+            total_sequence_length, spatial_sequence_length + prompt_sequence_length
+        )
         time_embed = self.time_guidance_embed(timestep=timestep, guidance=guidance)
         ttnn.silu(time_embed, output_tensor=time_embed)
         time_embed = time_embed.reshape([time_embed.shape[-2], 1, time_embed.shape[-1]])
@@ -504,3 +500,8 @@ class Flux2Transformer(Module):
             spatial, dim=-1, mesh_axis=self._tp_axis, use_hyperparams=True, hyperparam_rows=self._row_capacity
         )
         return self.proj_out(spatial)
+
+    def _total_sequence_length(self, given: ttnn.Tensor | None, count: int) -> ttnn.Tensor | None:
+        if given is not None or self._row_capacity is None:
+            return given
+        return total_sequence_length_tensor(count, self._mesh_device)
