@@ -155,7 +155,11 @@ _CELLS = [
 
 
 @pytest.mark.parametrize("mesh_device", [_GALAXY], indirect=True)
-@pytest.mark.parametrize("device_params", [{"fabric_config": ttnn.FabricConfig.FABRIC_1D_RING}], indirect=True)
+@pytest.mark.parametrize(
+    "device_params",
+    [{"fabric_config": ttnn.FabricConfig.FABRIC_1D_RING, "require_exact_physical_num_devices": True}],
+    indirect=True,
+)
 @pytest.mark.parametrize(("submesh_shape", "axis", "topology"), _CELLS)
 def test_get_topology_matches_the_ops(
     mesh_device: ttnn.MeshDevice, submesh_shape, axis, topology, expect_error
@@ -215,7 +219,7 @@ _REQUESTS = {"default": None, "linear": Linear, "ring": Ring, "mesh": ttnn.Topol
 @pytest.mark.parametrize("mesh_device", [(4, 8), (8, 4)], ids=["4x8", "8x4"], indirect=True)
 @pytest.mark.parametrize(
     "device_params",
-    [{"fabric_config": fabric} for fabric in _WRAPS],
+    [{"fabric_config": fabric, "require_exact_physical_num_devices": True} for fabric in _WRAPS],
     ids=["fabric_1d", "fabric_1d_ring", "fabric_2d", "torus_x", "torus_y", "torus_xy"],
     indirect=True,
 )
