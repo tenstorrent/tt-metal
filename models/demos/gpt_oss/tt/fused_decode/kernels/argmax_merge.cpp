@@ -22,7 +22,42 @@
 
 #include "api/dataflow/dataflow_api.h"
 
-#ifdef CUT_T
+#ifdef SAMPLE
+// SAMPLE (dflash/argmax.py sample=True, DFLASH_SAMPLE): temperature / top-k / top-p sampling instead of the argmax.
+// The drafts are deterministic (one-hot proposals), so exact speculative sampling is: draw y_r from the target's
+// distribution at every verify row and accept while y_r equals the next draft; y at the first mismatch is the
+// committed token. Each device sends all n_lists candidates [key, global id] of every row (not just its best); after
+// the exchange each row's ARGMAX_RING * n_lists candidates give its top min(top_k, 32) by key (ties to the lower id,
+// as the argmax merge), their weights 2^((v_j - v_0) / T * log2 e) in Q24 (v = key_q8, the BF16 logit in Q8; 2^-x by
+// a 257-entry table), the smallest prefix holding top_p of the mass, and the token whose cumulative weight passes
+// u * total, u = hash(row seed, row position) (each position commits once and draws after the first rejection are
+// unused, so a per-position counter-based draw is exact). top_k 1 is the argmax. The draw overwrites best_id[]: the
+// result and the device acceptance below are unchanged.
+// Parameters: runtime arg SAMPLE_ARG = the L1 address (this core) of [seed, inv_temp Q16, top_k, top_p Q16] per user
+// (two users with ACCEPT_USERS 2: user u's at word 4 u).
+#ifndef CUT_T
+#define SAMPLE_KEY_Q8 1
+#endif
+#endif
+
+// LEV (DFLASH_SAMPLE_LEV, dflash/argmax.py lev): Leviathan speculative sampling with drafter-sampled drafts.
+// LEV_DRAFT (kind 0, the drafter merge): each device sends its top LEV_N [key, global id] per row; after the exchange
+// each draft row r (1 .. ARGMAX_OUT_ROWS - 1) draws its draft from q = the row's weights over the gathered candidates
+// (the user's temperature / top-k / top-p, seed ^ LEV_DRAFT_SALT, keyed by the drafter row's position) and writes q
+// (keep, total, draft, the kept ids and weights) with a tag (the drafter row 0's position) into the user's stash
+// record in DRAM (user = out_off / ARGMAX_OUT_ROWS).
+// LEV_VERIFY (kind 1 with SAMPLE): a user's stash is used when its tag equals the verify block's first position and
+// every stashed draft equals the block's draft; then verify row i (< R - 1) accepts draft i + 1 with probability
+// min(1, p / q), else draws from the residual max(0, p - q) (sample_row.hpp lev_row); otherwise (a lookup round, a
+// host-written block) the one-hot rule. The verify invalidates the stash tags it read.
+#ifdef LEV_DRAFT
+#define SAMPLE_KEY_Q8 1
+#endif
+#define LEV_HDR 16u          // stash user record: [tag, count, 0, 0], then count draft records
+#define LEV_REC 272u         // draft record: [keep, total, draft, 0, ids x 32, weights x 32]
+#define LEV_USER_BYTES 2048u
+
+#if defined(CUT_T) || defined(SAMPLE_KEY_Q8)
 // signed order key (16-bit BF16 order key) -> the value in Q8 fixed point (integer only)
 inline int32_t key_q8(int32_t key) {
     const uint32_t b = static_cast<uint32_t>(key < 0 ? (key ^ 0x7FFF) : key) & 0xFFFF;
@@ -35,6 +70,18 @@ inline int32_t key_q8(int32_t key) {
     const int32_t v = sh >= 0 ? (m << (sh > 22 ? 22 : sh)) : (sh < -8 ? 0 : (m >> -sh));
     return (b & 0x8000) ? -v : v;
 }
+#endif
+
+#if defined(SAMPLE) || defined(LEV_DRAFT)
+#include "sample_row.hpp"
+// SAMPLE_RUNS (dflash/argmax.py, DFLASH_SAMPLE_RUNS, default on): each device sends its candidates per row sorted by
+// (key desc, id asc), so the merge takes a row's top K by a G-way merge of the ARGMAX_RING runs (sample_row.hpp
+// row_weights_runs) instead of an insertion over all of them; the same top K, so the same draws
+#ifdef SAMPLE_RUNS
+#define RW_(cand_, nc_, l_, ...) row_weights_runs<ARGMAX_RING>(cand_, l_, __VA_ARGS__)
+#else
+#define RW_(cand_, nc_, l_, ...) row_weights(cand_, nc_, __VA_ARGS__)
+#endif
 #endif
 
 void kernel_main() {
@@ -53,6 +100,10 @@ void kernel_main() {
     static_assert(rows == 16, "ARGMAX_ROWS16: 16 rows");
 #else
     static_assert(2 * rows <= 16, "a 64-byte slot holds [key, id] for 8 rows");
+#endif
+#ifdef SAMPLE
+    static_assert(kind == 1, "SAMPLE: the verify merge");
+    static_assert(n_lists * ARGMAX_RING <= 64, "SAMPLE: at most 64 candidates per row");
 #endif
 
     const auto s_in = TensorAccessor(in_args, get_arg_val<uint32_t>(0), in_page);
@@ -104,6 +155,53 @@ void kernel_main() {
         pl[4 * r + 2] = static_cast<uint32_t>(sec);
         pl[4 * r + 3] = 0;
     }
+#elif defined(SAMPLE)
+    constexpr uint32_t slot_bytes = rows * n_lists * 8;  // [key, global id] x n_lists per row
+    volatile tt_l1_ptr uint32_t* pl = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(payload);
+    for (uint32_t r = 0; r < rows; ++r) {
+        for (uint32_t c = 0; c < n_lists; ++c) {
+            pl[(r * n_lists + c) * 2] = l[(c * rows + r) * 2];
+            pl[(r * n_lists + c) * 2 + 1] = voff + l[(c * rows + r) * 2 + 1];
+        }
+#ifdef SAMPLE_RUNS
+        static_assert(n_lists <= 16, "SAMPLE_RUNS: at most 16 lists");
+        sort_run(pl + r * n_lists * 2, n_lists);
+#endif
+    }
+#elif defined(LEV_DRAFT)
+    static_assert(kind == 0 && LEV_N * ARGMAX_RING <= 64, "LEV_DRAFT: the drafter merge, <= 64 candidates per row");
+    constexpr uint32_t slot_bytes = rows * LEV_N * 8;  // this device's top LEV_N [key, global id] per row
+    volatile tt_l1_ptr uint32_t* pl = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(payload);
+    for (uint32_t r = 0; r < rows; ++r) {
+        volatile tt_l1_ptr uint32_t* q = pl + r * LEV_N * 2;
+        uint32_t m = 0;
+        for (uint32_t c = 0; c < n_lists; ++c) {
+            const int32_t key = static_cast<int32_t>(l[(c * rows + r) * 2]);
+            const uint32_t id = voff + l[(c * rows + r) * 2 + 1];
+            if (m == LEV_N) {
+                const int32_t lk = static_cast<int32_t>(q[2 * (LEV_N - 1)]);
+                if (!(key > lk || (key == lk && id < q[2 * (LEV_N - 1) + 1]))) {
+                    continue;
+                }
+            }
+            uint32_t j = m < LEV_N ? m++ : LEV_N - 1;
+            while (j > 0) {
+                const int32_t pk = static_cast<int32_t>(q[2 * (j - 1)]);
+                if (!(key > pk || (key == pk && id < q[2 * (j - 1) + 1]))) {
+                    break;
+                }
+                q[2 * j] = q[2 * (j - 1)];
+                q[2 * j + 1] = q[2 * (j - 1) + 1];
+                --j;
+            }
+            q[2 * j] = static_cast<uint32_t>(key);
+            q[2 * j + 1] = id;
+        }
+        for (; m < LEV_N; ++m) {
+            q[2 * m] = 0x80000000u;
+            q[2 * m + 1] = 0xFFFFFFFFu;  // (row_weights skips it)
+        }
+    }
 #else
 #ifdef ARGMAX_ROWS16
     constexpr uint32_t slot_bytes = 128;
@@ -152,6 +250,180 @@ void kernel_main() {
     cut = CUT_FIX;  // (DFLASH_CUT_FIX: a fixed cut: rows >= CUT_FIX leave the MoE union, acceptance stops at CUT_FIX - 1 drafts)
 #endif
     reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_arg_val<uint32_t>(CUT_ARG))[0] = cut;
+#elif defined(SAMPLE)
+    {
+        // gather each row's ARGMAX_RING * n_lists candidates, read its position, draw
+        constexpr uint32_t NC = ARGMAX_RING * n_lists;
+        // (64-byte aligned: a DRAM read into an L1 address that is 32 mod 64 does not land there; the verify positions
+        // read back as zeros and every row drew at position 0)
+        const uint32_t sb = (scr + SAMPLE_SCR + 63) & ~63u;
+        volatile tt_l1_ptr uint32_t* cand = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(sb);
+        volatile tt_l1_ptr int32_t* tkey = reinterpret_cast<volatile tt_l1_ptr int32_t*>(sb + NC * 8);
+        volatile tt_l1_ptr uint32_t* tid = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(sb + NC * 8 + 128);
+        volatile tt_l1_ptr uint32_t* tw = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(sb + NC * 8 + 256);
+        const uint32_t vpb = sb + NC * 8 + 384;
+#ifdef LEV_VERIFY
+        tt_l1_ptr uint64_t* pk = reinterpret_cast<tt_l1_ptr uint64_t*>(vpb + 128 + 2 * LEV_USER_BYTES);
+        tt_l1_ptr uint32_t* qh = reinterpret_cast<tt_l1_ptr uint32_t*>(vpb + 128 + 2 * LEV_USER_BYTES + 256);  // (lev_row QH)
+#else
+        tt_l1_ptr uint64_t* pk = reinterpret_cast<tt_l1_ptr uint64_t*>(vpb + 128);  // (sample_row.hpp row_weights P)
+#endif
+        constexpr auto vp0_args = TensorAccessorArgs<src_args.next_compile_time_args_offset()>();
+        noc_async_read(TensorAccessor(vp0_args, get_arg_val<uint32_t>(7), rows * 4).get_noc_addr(0), vpb, rows * 4);
+        noc_async_read_barrier();
+        invalidate_l1_cache();
+        volatile tt_l1_ptr int32_t* vpos = reinterpret_cast<volatile tt_l1_ptr int32_t*>(vpb);
+        volatile tt_l1_ptr uint32_t* prm = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_arg_val<uint32_t>(SAMPLE_ARG));
+#if defined(ACCEPT_USERS) && ACCEPT_USERS == 2
+        constexpr uint32_t NU = 2;
+#else
+        constexpr uint32_t NU = 1;
+#endif
+        constexpr uint32_t RU = rows / NU;  // each user's verify rows
+#ifdef LEV_VERIFY
+        // each user's stash record (valid: its tag is this block's first position and its drafts are this block's)
+        // (after the 7 ACCEPT tensors' accessors: verify pos, t_toks, t_pos, t_rot, t_bound, t_cpos, t_crot)
+        constexpr auto a1_ = TensorAccessorArgs<vp0_args.next_compile_time_args_offset()>();
+        constexpr auto a2_ = TensorAccessorArgs<a1_.next_compile_time_args_offset()>();
+        constexpr auto a3_ = TensorAccessorArgs<a2_.next_compile_time_args_offset()>();
+        constexpr auto a4_ = TensorAccessorArgs<a3_.next_compile_time_args_offset()>();
+        constexpr auto a5_ = TensorAccessorArgs<a4_.next_compile_time_args_offset()>();
+        constexpr auto a6_ = TensorAccessorArgs<a5_.next_compile_time_args_offset()>();
+        constexpr auto st_args = TensorAccessorArgs<a6_.next_compile_time_args_offset()>();
+        const auto s_st = TensorAccessor(st_args, get_arg_val<uint32_t>(SAMPLE_ARG + 1), 2 * LEV_USER_BYTES);
+        const uint32_t stb = vpb + 128;
+        constexpr uint32_t ST_BYTES = LEV_HDR + (RU - 1) * LEV_REC;
+        for (uint32_t u = 0; u < NU; ++u) {
+            noc_async_read(s_st.get_noc_addr(0) + u * LEV_USER_BYTES, stb + u * LEV_USER_BYTES, ST_BYTES);
+        }
+        noc_async_read_barrier();
+        invalidate_l1_cache();
+        volatile tt_l1_ptr uint32_t* blk_ = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(tok);
+        bool lev_ok[NU];
+        for (uint32_t u = 0; u < NU; ++u) {
+            volatile tt_l1_ptr uint32_t* h = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(stb + u * LEV_USER_BYTES);
+            bool ok = static_cast<int32_t>(h[0]) == vpos[u * RU] && h[1] >= RU - 1;
+            for (uint32_t i = 0; ok && i + 1 < RU; ++i) {
+                ok = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(stb + u * LEV_USER_BYTES + LEV_HDR + i * LEV_REC)[2] ==
+                     blk_[u * RU + 1 + i];
+            }
+            lev_ok[u] = ok;
+            h[0] = 0xFFFFFFFFu;  // (invalidate: written back below)
+        }
+        for (uint32_t u = 0; u < NU; ++u) {
+            noc_async_write(stb + u * LEV_USER_BYTES, s_st.get_noc_addr(0) + u * LEV_USER_BYTES, 16);
+        }
+#endif
+        for (uint32_t r = 0; r < rows; ++r) {
+            for (uint32_t g = 0; g < ARGMAX_RING; ++g) {
+                volatile tt_l1_ptr uint32_t* t = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(slots + g * slot_bytes);
+                for (uint32_t c = 0; c < n_lists; ++c) {
+                    cand[(g * n_lists + c) * 2] = t[(r * n_lists + c) * 2];
+                    cand[(g * n_lists + c) * 2 + 1] = t[(r * n_lists + c) * 2 + 1];
+                }
+            }
+#if defined(ACCEPT_USERS) && ACCEPT_USERS == 2
+            const uint32_t pu = 4 * (r / (rows / 2));
+#else
+            constexpr uint32_t pu = 0;
+#endif
+#ifdef LEV_VERIFY
+            const uint32_t uu_ = r / RU, i_ = r % RU;
+            if (lev_ok[uu_] && i_ + 1 < RU) {
+                uint32_t total = 0;
+                const uint32_t keep = RW_(cand, NC, n_lists, prm[pu + 1], prm[pu + 2], prm[pu + 3], tkey, tid, tw, total, pk);
+                volatile tt_l1_ptr uint32_t* q =
+                    reinterpret_cast<volatile tt_l1_ptr uint32_t*>(stb + uu_ * LEV_USER_BYTES + LEV_HDR + i_ * LEV_REC);
+                if (keep <= 1) {
+                    best_id[r] = keep == 1 ? tid[0] : 0xFFFFFFFFu;
+                } else {
+                    best_id[r] = lev_row(tid, tw, keep, total, q + 4, q + 36, q[0], q[1], q[2], prm[pu], vpos[r], qh);
+                }
+                continue;
+            }
+#endif
+#ifdef SAMPLE_RUNS
+            {
+                uint32_t total = 0;
+                const uint32_t keep = RW_(cand, NC, n_lists, prm[pu + 1], prm[pu + 2], prm[pu + 3], tkey, tid, tw, total, pk);
+                best_id[r] = keep <= 1 ? (keep == 1 ? tid[0] : 0xFFFFFFFFu)
+                                       : pick(tid, tw, keep, total, draw_u(prm[pu], vpos[r]));
+            }
+#else
+            best_id[r] = sample_row(cand, NC, prm[pu], prm[pu + 1], prm[pu + 2], prm[pu + 3], vpos[r], tkey, tid, tw, pk);
+#endif
+        }
+    }
+#elif defined(LEV_DRAFT)
+    {
+#if defined(ARGMAX_JOINT2)
+        // (DFLASH_B2_JOINT) one 8-row drafter pass for two users: user u's block is rows 4 u .. 4 u + 3 ([last,
+        // 3 drafts]); each user's drafts, q records and stash record exactly as its own 4-row pass (OUT_ROWS 4)
+        static_assert(rows == 8, "joint LEV draft: two users of 4 rows");
+        constexpr uint32_t OR_ = 4, NU_ = 2;
+#elif defined(ARGMAX_OUT_ROWS)
+        constexpr uint32_t OR_ = ARGMAX_OUT_ROWS, NU_ = 1;
+        const uint32_t user0_ = get_arg_val<uint32_t>(7) / OR_;
+#else
+        constexpr uint32_t OR_ = rows, NU_ = 1;
+        constexpr uint32_t user0_ = 0;
+#endif
+        constexpr uint32_t NC = ARGMAX_RING * LEV_N;
+        const uint32_t sb = (scr + SAMPLE_SCR + 63) & ~63u;  // (64-byte aligned DRAM reads / writes)
+        volatile tt_l1_ptr uint32_t* cand = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(sb);
+        volatile tt_l1_ptr int32_t* tkey = reinterpret_cast<volatile tt_l1_ptr int32_t*>(sb + NC * 8);
+        const uint32_t posb = sb + NC * 8 + 128;  // the drafter positions (32 words)
+        const uint32_t rec = posb + 128;          // the stash user record (LEV_USER_BYTES)
+        tt_l1_ptr uint64_t* pk = reinterpret_cast<tt_l1_ptr uint64_t*>(rec + LEV_USER_BYTES);  // (row_weights P)
+        constexpr auto tp_args = TensorAccessorArgs<src_args.next_compile_time_args_offset()>();
+        constexpr auto st_args = TensorAccessorArgs<tp_args.next_compile_time_args_offset()>();
+        const auto s_tp = TensorAccessor(tp_args, get_arg_val<uint32_t>(LEV_ARG), 128);
+        const auto s_st = TensorAccessor(st_args, get_arg_val<uint32_t>(LEV_ARG + 1), 2 * LEV_USER_BYTES);
+        noc_async_read(s_tp.get_noc_addr(0), posb, 128);
+        noc_async_read_barrier();
+        invalidate_l1_cache();
+        volatile tt_l1_ptr uint32_t* hdr = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(rec);
+        for (uint32_t uu = 0; uu < NU_; ++uu) {
+#if defined(ARGMAX_JOINT2)
+        const uint32_t user = uu, r0 = 4 * uu;  // (this user's drafter rows r0 .. r0 + 3)
+        if (uu > 0) {
+            noc_async_write_barrier();  // (the previous user's record left the staging buffer)
+        }
+#else
+        const uint32_t user = user0_, r0 = 0;
+#endif
+        volatile tt_l1_ptr uint32_t* prm =
+            reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_arg_val<uint32_t>(LEV_ARG + 2)) + 4 * user;
+        volatile tt_l1_ptr int32_t* dpos = reinterpret_cast<volatile tt_l1_ptr int32_t*>(posb) + r0;
+        const uint32_t seed = prm[0] ^ LEV_DRAFT_SALT;
+        for (uint32_t r = 1; r < OR_; ++r) {
+            for (uint32_t g = 0; g < ARGMAX_RING; ++g) {
+                volatile tt_l1_ptr uint32_t* t = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(slots + g * slot_bytes);
+                for (uint32_t c = 0; c < LEV_N; ++c) {
+                    cand[(g * LEV_N + c) * 2] = t[((r0 + r) * LEV_N + c) * 2];
+                    cand[(g * LEV_N + c) * 2 + 1] = t[((r0 + r) * LEV_N + c) * 2 + 1];
+                }
+            }
+            volatile tt_l1_ptr uint32_t* rr = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(rec + LEV_HDR + (r - 1) * LEV_REC);
+            uint32_t total = 0;
+            const uint32_t keep = RW_(cand, NC, LEV_N, LEVQ_INV(prm[1]), prm[2], prm[3], tkey, rr + 4, rr + 36, total, pk);
+            uint32_t d = keep == 0 ? 0u : rr[4];
+            if (keep > 1) {
+                d = pick(rr + 4, rr + 36, keep, total, draw_u(seed, dpos[r]));
+            }
+            rr[0] = keep;
+            rr[1] = total;
+            rr[2] = d;
+            rr[3] = 0;
+            best_id[r0 + r] = d;
+        }
+        hdr[0] = static_cast<uint32_t>(dpos[0]);
+        hdr[1] = OR_ - 1;
+        hdr[2] = 0;
+        hdr[3] = 0;
+        noc_async_write(rec, s_st.get_noc_addr(0) + user * LEV_USER_BYTES, LEV_HDR + (OR_ - 1) * LEV_REC);
+        }
+    }
 #else
     for (uint32_t g = 0; g < ARGMAX_RING; ++g) {
         volatile tt_l1_ptr uint32_t* t = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(slots + g * slot_bytes);
@@ -193,6 +465,10 @@ void kernel_main() {
         for (uint32_t r = 1; r < ARGMAX_OUT_ROWS; ++r) {
             o[r] = best_id[r];
         }
+#ifdef ARGMAX_JOINT2
+        static_assert(rows == 8, "joint draft: two users of 4 rows");
+        o[4] = src_tok[4];  // (DFLASH_B2_JOINT: rows 4 .. 7 are user 1's block [last, 3 drafts])
+#endif
 #ifdef DRAFT_KEEP
         for (uint32_t r = DRAFT_KEEP + 1; r < rows; ++r) {
             o[r] = o[DRAFT_KEEP];  // (repeat the last kept draft: fewer distinct tokens, fewer experts in the verify)
@@ -257,12 +533,16 @@ void kernel_main() {
         start[0] = reinterpret_cast<volatile tt_l1_ptr int32_t*>(a)[0];
         start[1] = reinterpret_cast<volatile tt_l1_ptr int32_t*>(a)[R];
         volatile tt_l1_ptr int32_t* vp = reinterpret_cast<volatile tt_l1_ptr int32_t*>(a);
+        int32_t s2u[2];
+        uint32_t tok0[2];
         for (uint32_t u = 0; u < 2; ++u) {
             uint32_t k = 0;
             while (k + 1 < R && o[u * R + 1 + k] == best_id[u * R + k]) {
                 ++k;
             }
             const int32_t s2 = start[u] + static_cast<int32_t>(k) + 1;
+            s2u[u] = s2;
+            tok0[u] = best_id[u * R + k];
             const uint32_t b = a + 128 + u * 768;  // 6 x 128 B per user
             volatile tt_l1_ptr int32_t* tk = reinterpret_cast<volatile tt_l1_ptr int32_t*>(b);
             volatile tt_l1_ptr int32_t* tp = reinterpret_cast<volatile tt_l1_ptr int32_t*>(b + 128);
@@ -291,6 +571,31 @@ void kernel_main() {
             noc_async_write(b + 512, TensorAccessor(cp_args, get_arg_val<uint32_t>(ua + 4), ROWS_D * 4).get_noc_addr(0), ROWS_D * 4);
             noc_async_write(b + 640, TensorAccessor(cr_args, get_arg_val<uint32_t>(ua + 5), ROWS_D * 4).get_noc_addr(0), ROWS_D * 4);
         }
+#ifdef ACCEPT_JOINT
+        // (DFLASH_B2_JOINT) the joint draft pass's inputs (runtime args ab + 13 ..: t_toks, t_pos, t_rot, t_bound):
+        // rows 4 u .. 4 u + 3 = user u's 4-row block (attention bound at its 4th position), rows 8 .. unused;
+        // staged where user 0's rows were (after their writes land)
+        noc_async_write_barrier();
+        {
+            const uint32_t jb = a + 128;
+            volatile tt_l1_ptr int32_t* jk = reinterpret_cast<volatile tt_l1_ptr int32_t*>(jb);
+            volatile tt_l1_ptr int32_t* jp = reinterpret_cast<volatile tt_l1_ptr int32_t*>(jb + 128);
+            volatile tt_l1_ptr int32_t* jr = reinterpret_cast<volatile tt_l1_ptr int32_t*>(jb + 256);
+            volatile tt_l1_ptr int32_t* jt = reinterpret_cast<volatile tt_l1_ptr int32_t*>(jb + 384);
+            for (uint32_t i = 0; i < ROWS_D; ++i) {
+                const bool in = i < 8;
+                const uint32_t u = in ? i / 4 : 0, j = i % 4;
+                jk[i] = in && j == 0 ? static_cast<int32_t>(tok0[u]) : static_cast<int32_t>(ACCEPT_MASK_ID);
+                jp[i] = in ? s2u[u] + static_cast<int32_t>(j) : -1;
+                jr[i] = in ? s2u[u] + static_cast<int32_t>(j) : 0;
+                jt[i] = in ? s2u[u] + 3 : -1;
+            }
+            noc_async_write(jb, TensorAccessor(tk_args, get_arg_val<uint32_t>(ab + 13), ROWS_D * 4).get_noc_addr(0), ROWS_D * 4);
+            noc_async_write(jb + 128, TensorAccessor(tp_args, get_arg_val<uint32_t>(ab + 14), ROWS_D * 4).get_noc_addr(0), ROWS_D * 4);
+            noc_async_write(jb + 256, TensorAccessor(tr_args, get_arg_val<uint32_t>(ab + 15), ROWS_D * 4).get_noc_addr(0), ROWS_D * 4);
+            noc_async_write(jb + 384, TensorAccessor(tb_args, get_arg_val<uint32_t>(ab + 16), ROWS_D * 4).get_noc_addr(0), ROWS_D * 4);
+        }
+#endif
         noc_async_write(a, s_vp.get_noc_addr(0), rows * 4);
 #else
 #ifdef ACCEPT_DRAFT_ROWS

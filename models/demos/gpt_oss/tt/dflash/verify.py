@@ -64,7 +64,16 @@ BA_SLICES = int(
 # (block attention 228 -> 340-385 us there; 233 us flat without them, 23 slices instead of 24)
 BA_EXCLUDE = [(1, 1), (2, 1), (3, 1)]
 LM_READERS = 2  # the BF8 head's padded layout (the rescore reads it)
-LM_PRESCREEN = 8  # each row's best candidates per stage-1 core
+# DFLASH_SAMPLE: temperature / top-k / top-p DFlash (dflash/argmax.py sample, kernels/argmax_merge.cpp SAMPLE): the
+# merge draws every verify row's token from the devices' rescored candidates, 12 per device and row (the rescore's
+# grid-width limit; the draw keeps the top min(top_k, 32) of the 48)
+SAMPLE = __import__("os").environ.get("DFLASH_SAMPLE", "0") == "1"
+# DFLASH_SAMPLE_LEV (with DFLASH_SAMPLE): the drafter merge draws its drafts from the drafter's candidates and the
+# verify merge accepts them with min(1, p / q) (Leviathan; dflash/argmax.py lev). DFLASH_SAMPLE_LEV_N: each device's
+# drafter candidates per row (default 8)
+SAMPLE_LEV = SAMPLE and __import__("os").environ.get("DFLASH_SAMPLE_LEV", "0") == "1"
+SAMPLE_LEV_N = int(__import__("os").environ.get("DFLASH_SAMPLE_LEV_N", "8"))
+LM_PRESCREEN = 12 if SAMPLE else 8  # each row's best candidates per stage-1 core
 LM_PRESCREEN_READERS = 3  # the BFP4 stage-1 head's readers per bank
 LOOK16_HELPERS = [(0, 2), (1, 2), (2, 2), (4, 2), (5, 2), (6, 2), (7, 2), (8, 2)]  # (DFLASH_B1_LOOK16, see FusedVerify)
 QKV_WAIT_SEM = 3  # the QKV writers -> the attention cores (Q and the block's K / V rows written)
@@ -530,7 +539,14 @@ class FusedVerify:
             self.moe_fused.cut_buf = self.cut_buf
         _l1log(mesh, M, "rot")  # (DFLASH_L1LOG)
         self.argmax_gather = ArgmaxGather(
-            mesh, M, LM_PRESCREEN, self.vd, kind=1, cut=None if self.cut_buf is None else (self.cut_buf, None)
+            mesh,
+            M,
+            LM_PRESCREEN,
+            self.vd,
+            kind=1,
+            cut=None if self.cut_buf is None else (self.cut_buf, None),
+            sample=SAMPLE and M <= 8,
+            lev=SAMPLE_LEV and M <= 8,
         )
         self.result = ttnn.from_torch(
             torch.zeros(1, 2 * M, dtype=torch.int32),
@@ -594,7 +610,8 @@ class FusedVerify:
         """The verify pass on the current inputs: the argmax merge writes [block, target argmaxes] into self.result and
         the next round's inputs; the captured layer outputs go to the drafter's context buffer."""
         assert (
-            self.U > 1
+            getattr(self, "standalone", False)
+            or self.U > 1
             or self.M == 16
             or (self.M == 4 and self.ctx_buffer is not None)
             or (self.ctx_buffer is not None and self.accept is not None)

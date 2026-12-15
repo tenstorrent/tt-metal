@@ -94,6 +94,24 @@ class DFlashRunner:
                 [self.verify.pos, draft.t_toks, draft.t_pos, draft.t_rot, draft.t_bound, draft.t_cpos, draft.t_crot],
                 draft.block,
             )
+        self.verify2 = None  # (DFLASH_B1_V2) the 2-row verify of drafter rounds: [last, d1]
+        self.round2_trace = None
+        if __import__("os").environ.get("DFLASH_B1_V2", "0") == "1":
+            self.verify2 = FusedVerify(
+                model,
+                page_table,
+                kv,
+                rows=2,
+                capture_layers=draft.target_layer_ids,
+                share=self.verify,
+                alias=self.verify,
+            )
+            self.verify2.set_context_buffer(self.fused.ctx_buf, self.fused.ctx_split)
+            self.verify2.set_accept(
+                draft.mask_token_id,
+                [self.verify.pos, draft.t_toks, draft.t_pos, draft.t_rot, draft.t_bound, draft.t_cpos, draft.t_crot],
+                draft.block,
+            )
         if "1" in (
             __import__("os").environ.get("DFLASH_B1_LOOK16", "0"),
             __import__("os").environ.get("DFLASH_B1_K15", "0"),
@@ -201,15 +219,15 @@ class DFlashRunner:
                 )
             ttnn.copy_host_to_device_tensor(self._pz, self.verify.partial)
 
-    def _zero_pad4(self):
-        """(DFLASH_B1_V4) before a 4-row pass: zero the 4-row layout's pad bytes of the shared partial (an 8-row pass
-        leaves its data there; the 4-row boundary sends whole pages, whose pad must be zero for the RMSNorm sums)."""
+    def _zero_pad4(self, rows=4):
+        """(DFLASH_B1_V4 / V2) before a 4- (2-) row pass: zero that layout's pad bytes of the shared partial (an 8-row
+        pass leaves its data there; the boundary sends whole pages, whose pad must be zero for the RMSNorm sums)."""
         from ..fused_decode.boundary import BOUNDARY_CORE, KERNEL_DIR, rowtile_pages
 
         v = self.verify
         H = self.model.hf_config.hidden_size
-        data = -(-H // 32) * 4 * 2 * 32  # the 4-row row-tile bytes
-        end = rowtile_pages(H, 4) * 2048
+        data = -(-H // 32) * rows * 2 * 32  # the rows' row-tile bytes
+        end = rowtile_pages(H, rows) * 2048
         if end <= data:
             return
         c = ttnn.CoreCoord(*BOUNDARY_CORE)
@@ -235,6 +253,12 @@ class DFlashRunner:
         """(DFLASH_B1_V4) the 4-row verify + the drafter context pass."""
         self._zero_pad4()
         self.verify4.forward()
+        self.fused.context()
+
+    def look2_pass(self):
+        """(DFLASH_B1_V2) the 2-row verify + the drafter context pass."""
+        self._zero_pad4(2)
+        self.verify2.forward()
         self.fused.context()
 
     def lookup16_pass(self):
@@ -299,6 +323,8 @@ class DFlashRunner:
         self.fused.context()
         if self.verify4 is not None:
             self.look4_pass()
+        if self.verify2 is not None:
+            self.look2_pass()
         if self.verify16 is not None:
             self.lookup16_pass()
             self._zero_partial()
@@ -390,6 +416,12 @@ class DFlashRunner:
             self.look4_pass()
             ttnn.end_trace_capture(mesh, tid5, cq_id=0)
             self.round4_trace = tid5
+        if self.verify2 is not None:
+            tid6 = ttnn.begin_trace_capture(mesh, cq_id=0)  # the 2-row drafter round: draft + 2-row verify + context
+            self.fused.forward()
+            self.look2_pass()
+            ttnn.end_trace_capture(mesh, tid6, cq_id=0)
+            self.round2_trace = tid6
         if self.verify16 is not None:
             tid3 = ttnn.begin_trace_capture(mesh, cq_id=0)
             self.lookup16_pass()
@@ -419,7 +451,7 @@ class DFlashRunner:
         if getattr(self, "lookup16_trace", None) is not None:
             ttnn.release_trace(self.model.mesh_device, self.lookup16_trace)
         self.lookup16_trace = None
-        for k in ("look4_trace", "round4_trace"):
+        for k in ("look4_trace", "round4_trace", "round2_trace"):
             if getattr(self, k, None) is not None:
                 ttnn.release_trace(self.model.mesh_device, getattr(self, k))
             setattr(self, k, None)
@@ -542,6 +574,12 @@ class DFlashRunner:
         mesh = self.model.mesh_device
         ttnn.execute_trace(mesh, self.round4_trace, cq_id=0, blocking=False)
         return self.verify4.result.cpu(blocking=False), ttnn.record_event(mesh, 0)
+
+    def _enqueue_round2(self):
+        """(DFLASH_B1_V2) queue one 2-row drafter round and a non-blocking read of [2 block tokens, 2 target argmaxes]."""
+        mesh = self.model.mesh_device
+        ttnn.execute_trace(mesh, self.round2_trace, cq_id=0, blocking=False)
+        return self.verify2.result.cpu(blocking=False), ttnn.record_event(mesh, 0)
 
     def _read_result(self):
         if __import__("os").environ.get("DFLASH_READ1", "0") == "1" and not getattr(self, "_read1_off", False):

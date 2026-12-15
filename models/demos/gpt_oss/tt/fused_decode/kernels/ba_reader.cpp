@@ -191,10 +191,14 @@ void kernel_main() {
     // every row attends [lo, hi = pos[M - 1]] (the drafter; lo = 0, or hi + 1 - BA_WINDOW with a window): the last
     // chunk masked past hi (mask e = 0), with a window the first chunk before lo (mask e = 1, slice 0's chunk 0), no
     // sinks
-    const uint32_t hi = static_cast<uint32_t>(pos[M - 1]);
+#if defined(BA_TT_USERS) && defined(BA_TT_USER_ROWS)
+#error "BA_UNIFORM with BA_TT_USERS: 4-row users only"
+#endif
+    // (BA_TT_USERS, DFLASH_B2_JOINT: this core's user's Mp = 4 rows, pos at them; Mp = M otherwise)
+    const uint32_t hi = static_cast<uint32_t>(pos[Mp - 1]);
     // pos holds hi for every row, but the block's rows (written this round) are hi + 1 - M .. hi: a group ending
     // before hi may still hold some of them (the block crossing a chunk boundary), so it is not old before they land
-    p0 = hi + 1 >= M ? hi + 1 - M : 0;
+    p0 = hi + 1 >= Mp ? hi + 1 - Mp : 0;
 #ifdef BA_WINDOW
     const uint32_t lo = hi + 1 >= BA_WINDOW ? hi + 1 - BA_WINDOW : 0;
 #else
@@ -293,7 +297,7 @@ void kernel_main() {
             const int32_t c0 = static_cast<int32_t>(c * 32);
             for (uint32_t i = 0; i < 4; ++i) {
 #ifdef BA_UNIFORM
-                const int32_t k = pos[M - 1] - c0 + 1;
+                const int32_t k = pos[Mp - 1] - c0 + 1;
 #else
                 const int32_t k = rowp(i, tq) - c0 + 1;
 #endif
@@ -395,7 +399,7 @@ void kernel_main() {
 #endif
     };
 #ifdef BA_PATCH
-    const uint32_t kv_c0 = (hi + 1 - M) / 32;  // the block's first chunk
+    const uint32_t kv_c0 = (hi + 1 - Mp) / 32;  // the block's first chunk
     auto block_chunks = [&](uint32_t gi) {     // group gi holds a block chunk
         const uint32_t c0 = sl.c_lo + gi * G, c1 = sl.c_lo + ((gi + 1) * G < nc ? (gi + 1) * G : nc);
         return c1 > kv_c0 && c0 <= hi / 32;
@@ -495,13 +499,18 @@ void kernel_main() {
                        v_src = get_common_arg_val<uint32_t>(BA_PATCH + 1);
         const uint32_t src_off = (g < 16 ? 0 : 1024) + (g % 16) * 32;
         const uint32_t c0 = sl.c_lo + gi * G;
-        for (uint32_t r = 0; r < M; ++r) {
-            const uint32_t p = hi + 1 - M + r, c = p / 32;
+#if defined(BA_TT_USERS)
+        const uint32_t r0 = 4 * t;  // (DFLASH_B2_JOINT: this core's user's block rows 4 t ..)
+#else
+        const uint32_t r0 = 0;
+#endif
+        for (uint32_t r = 0; r < Mp; ++r) {
+            const uint32_t p = hi + 1 - Mp + r, c = p / 32;
             if (c < c0 || c >= c0 + G || c >= sl.c_hi) {
                 continue;
             }
             const uint32_t j = c - c0;
-            const uint32_t nw = get_common_arg_val<uint32_t>(BA_PATCH + 2 + r / 2) >> (16 * (r % 2));
+            const uint32_t nw = get_common_arg_val<uint32_t>(BA_PATCH + 2 + (r0 + r) / 2) >> (16 * ((r0 + r) % 2));
             const uint32_t x = (nw >> 8) & 0xFF, y = nw & 0xFF;
             const uint32_t rr = p % 32;
             const uint32_t dst_off = (rr < 16 ? 0 : 1024) + (rr % 16) * 32;

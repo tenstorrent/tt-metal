@@ -39,6 +39,8 @@ RING = int(
     )
 )  # drafter cache blocks per user (window / 64 + 8: 24 at the 1024 window; matches vllm_batched.RING)
 NAMES = ("t_toks", "t_pos", "t_rot", "t_bound", "t_cpos", "t_crot")
+# (DFLASH_B2_JOINT) one drafter pass for both users: rows 4 u .. 4 u + 3 = user u's 4-row block (dflash/fused_draft.py)
+JOINT = os.environ.get("DFLASH_B2_JOINT", "0") == "1"
 R = 4  # verify rows per user
 R8_ROWS = 8  # (DFLASH_B2_R8) verify rows per user of the 16-row round
 
@@ -71,7 +73,22 @@ class TwoUserRunner:
                                               dtype=ttnn.int32, device=d.mesh_device, mesh_mapper=rep)  # fmt: skip
             t["user_table"] = row[None]  # (host: the drafter's prompt context writes through it)
             self.inp.append(t)
-        self.v2.accept = (d.mask_token_id, [self.v2.pos] + [self.inp[u][k] for u in range(2) for k in NAMES], d.block)
+        self.jinp = None
+        if JOINT:  # (DRAM, like the drafter's own inputs: no resident L1)
+            t = {}
+            for k in NAMES:
+                src = self.base[k]
+                t[k] = ttnn.from_torch(torch.zeros(tuple(src.shape), dtype=torch.int32), dtype=src.dtype,
+                                       layout=ttnn.ROW_MAJOR_LAYOUT, device=d.mesh_device,
+                                       memory_config=src.memory_config(), mesh_mapper=rep)  # fmt: skip
+            n_ = int(self.base["page_table"].shape[0])
+            t["page_table"] = ttnn.from_torch(self._joint_rows([self.inp[u]["user_table"][0] for u in range(2)], n_),
+                                              dtype=ttnn.int32, device=d.mesh_device, mesh_mapper=rep)  # fmt: skip
+            t["user_table"] = self.inp[0]["user_table"]
+            self.jinp = t
+            r.fused.enable_joint()
+        self.v2.accept = (d.mask_token_id, [self.v2.pos] + [self.inp[u][k] for u in range(2) for k in NAMES]
+                          + ([self.jinp[k] for k in NAMES[:4]] if self.jinp is not None else []), d.block)  # fmt: skip
         self.trace = None
         self.tlook8 = {}  # (DFLASH_B2_R8_LOOK) mask -> trace of round_pass_r8_look
         self.tlook = {}  # (DFLASH_B2_LOOK) (user 0 lookup, user 1 lookup) -> trace of round_pass_look
@@ -177,6 +194,17 @@ class TwoUserRunner:
         assert v.M == 2 * R8_ROWS and v.U == 2 and v.accept is None
         self.v8 = v
 
+    @staticmethod
+    def _joint_rows(rows2, n):
+        """(DFLASH_B2_JOINT) the joint page table: rows 0 .. 3 user 0's, 4 .. n - 1 user 1's."""
+        return torch.stack([rows2[0] if r < 4 else rows2[1] for r in range(n)]).int()
+
+    def use_joint(self):
+        """(DFLASH_B2_JOINT) point the drafter at the joint inputs (both users' 4-row blocks)."""
+        d = self.r.draft
+        for k, t in self.jinp.items():
+            setattr(d, k, t)
+
     def use(self, u):
         """Point the drafter at user u's cache ring and inputs (None: the runner's own)."""
         d = self.r.draft
@@ -203,6 +231,10 @@ class TwoUserRunner:
             dst = self.inp[u]["page_table"]
             host = ttnn.from_torch(row[None].repeat(int(dst.shape[0]), 1), dtype=ttnn.int32, mesh_mapper=rep)
             ttnn.copy_host_to_device_tensor(host, dst)
+        if self.jinp is not None:
+            dst = self.jinp["page_table"]
+            rows_ = self._joint_rows([self.inp[u]["user_table"][0] for u in range(2)], int(dst.shape[0]))
+            ttnn.copy_host_to_device_tensor(ttnn.from_torch(rows_, dtype=ttnn.int32, mesh_mapper=rep), dst)
 
     def set_target_tables(self, page_tables):
         """The verify pass's page-table rows: user u's target row page_tables[u] at block rows 4 u .. 4 u + 3."""
@@ -225,6 +257,19 @@ class TwoUserRunner:
             }
             for k, vals_k in vals.items():
                 dst = self.inp[u][k]
+                ttnn.copy_host_to_device_tensor(d._host_rows(vals_k, dst.dtype, tuple(dst.shape)), dst)
+        if self.jinp is not None:  # (DFLASH_B2_JOINT) rows 4 u .. 4 u + 3: user u's 4-row block, bound at its 4th row
+            jv = {
+                "t_toks": [
+                    (lasts[r // 4] if r % 4 == 0 else d.mask_token_id) if r < 8 else d.mask_token_id
+                    for r in range(ROWS)
+                ],
+                "t_pos": [starts[r // 4] + r % 4 if r < 8 else -1 for r in range(ROWS)],
+                "t_rot": [starts[r // 4] + r % 4 if r < 8 else 0 for r in range(ROWS)],
+                "t_bound": [starts[r // 4] + 3 if r < 8 else -1 for r in range(ROWS)],
+            }
+            for k, vals_k in jv.items():
+                dst = self.jinp[k]
                 ttnn.copy_host_to_device_tensor(d._host_rows(vals_k, dst.dtype, tuple(dst.shape)), dst)
         pos = torch.tensor([starts[r // R] + r % R for r in range(v.M)], dtype=torch.int32)
         ttnn.copy_host_to_device_tensor(ttnn.from_torch(pos, dtype=ttnn.int32, mesh_mapper=ttnn.ReplicateTensorToMesh(v.mesh)),
@@ -321,11 +366,20 @@ class TwoUserRunner:
         )
         ttnn.copy_host_to_device_tensor(t, self.v8.tokens)
 
+    def _lev_params(self):
+        """(DFLASH_SAMPLE_LEV) the two-user verify's sampling parameters (user u's at words 4 u ..)."""
+        ag = getattr(self.v2, "argmax_gather", None)
+        return getattr(ag, "params", None) if getattr(ag, "lev", False) else None
+
     def round_pass(self):
         f = self.r.fused
-        for u in range(2):
-            self.use(u)
-            f.forward(tokens_out=self.v2.tokens, out_rows=R, out_off=R * u)
+        if self.jinp is not None:  # (DFLASH_B2_JOINT) one draft pass for both users
+            self.use_joint()
+            f.forward(tokens_out=self.v2.tokens, joint=True, lev_params=self._lev_params())
+        else:
+            for u in range(2):
+                self.use(u)
+                f.forward(tokens_out=self.v2.tokens, out_rows=R, out_off=R * u, lev_params=self._lev_params())
         self.v2.forward()
         for u in range(2):
             self.use(u)
@@ -339,7 +393,7 @@ class TwoUserRunner:
         for u in range(2):
             if not mask[u]:
                 self.use(u)
-                f.forward(tokens_out=self.v2.tokens, out_rows=R, out_off=R * u)
+                f.forward(tokens_out=self.v2.tokens, out_rows=R, out_off=R * u, lev_params=self._lev_params())
         self.v2.forward()
         for u in range(2):
             self.use(u)

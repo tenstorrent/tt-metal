@@ -191,6 +191,10 @@ class FusedDraft:
             memory_config=ttnn.L1_MEMORY_CONFIG,
             mesh_mapper=rep,
         )
+        from .verify import SAMPLE_LEV, SAMPLE_LEV_N
+
+        _cut = None if getattr(verify, "cut_buf", None) is None else (verify.cut_buf, verify.cut_thr)
+        self.lev = SAMPLE_LEV and self.vmap is None and _cut is None and M <= 8
         self.gather = ArgmaxGather(
             mesh,
             M,
@@ -198,7 +202,9 @@ class FusedDraft:
             _vd,
             kind=0,
             remap=self.vmap,
-            cut=None if getattr(verify, "cut_buf", None) is None else (verify.cut_buf, verify.cut_thr),
+            cut=_cut,
+            lev=self.lev,
+            lev_n=SAMPLE_LEV_N,
         )
 
         def dram(t, dt=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, mc=ttnn.DRAM_MEMORY_CONFIG):
@@ -277,21 +283,67 @@ class FusedDraft:
     def set_window(self, w):
         """The drafter's attention window (0: none); call with no traces captured."""
         self.ba = self._block_attention(w or 0)
+        if getattr(self, "ba2", None) is not None:
+            self.ba2 = self._block_attention2(w or 0)
 
-    def _attention_oproj(self, i):
+    def _block_attention2(self, window):
+        """(DFLASH_B2_JOINT) the joint pass's block attention: the drafter's cores, slices, mask library and packed
+        Q / output buffers (no L1 of its own), tile group t = user t (rows 4 t .. 4 t + 3, page-table row 4 t), each
+        user's rows bounded by its own 4th position."""
+        d = self.d
+        key = id(self.mesh)
+        had = key in BlockAttention._shared_mask_libs
+        if not had:
+            BlockAttention._shared_mask_libs[key] = self.ba.mask_lib
+        try:
+            return BlockAttention(
+                self.mesh, self.M, d.nq, d.nkv, d.hd, d.block_size, self.ba.core_list, self.ba.S, uniform=True,
+                window=window, q_rows=True, min_chunks=BA_MIN_CHUNKS, shared_mask_lib=True, io_buffers=False,
+                tt_users=True,
+            )  # fmt: skip
+        finally:
+            if not had:
+                del BlockAttention._shared_mask_libs[key]
+
+    def enable_joint(self):
+        """(DFLASH_B2_JOINT) one draft pass for two users' 4-row blocks (forward(joint=True)): the per-user block
+        attention, the K / V cache write skipped (notify only: the attention patches the block's rows in from the
+        head shards; the context pass writes the accepted rows)."""
+        from .kv_write import DraftKVWrite
+
+        assert self.M == 8
+        self.ba2 = self._block_attention2(self.ba.window or 0)
+        self.prep_kv_write2 = DraftKVWrite(
+            self.mesh, self.M, self.d.nkv, self.d.hd, self.d.block_size, core_offset=(1, 0)
+        )
+        self.prep_kv_write2.notify_only = True
+        # host-only dry build of the joint attention program (descriptors, nothing enqueued): a Python assert mid-pass
+        # after device ops are queued hangs the device (cross-program semaphores), so every check fires here first
+        assert self.gather.kind == 0 and not os.environ.get("DFLASH_DRAFT_KEEP"), "joint draft: kind 0, no DRAFT_KEEP"
+        d = self.d
+        kc, vc = d.caches[0]
+        o_noc = [self.mesh.worker_core_from_logical_core(c) for c, *_ in self.o.assignments]
+        coords = self.prep_kv_write2.coords
+        self.ba2.parts(self.ba.out, kc, vc, d.t_bound, d.page_table, None, d.hd**-0.5, wait=(BA_PREP_SEM, 2),
+                       patch=(self.ba.out, self.ba.out, list(zip(coords[0::2], coords[1::2]))),
+                       out_notify=(o_noc, OPROJ_X_SEM), out=self.ba.out)  # fmt: skip
+
+    def _attention_oproj(self, i, joint=False):
         """Layer i's q / k prep + K / V cache write + block attention + o_proj + the attn-site boundary send as one
         program per device: o_proj's readers buffer their weight columns once the KV write signals (after the prep's
         reads); its writers wait for block attention's roots (OPROJ_X_SEM), then notify the boundary sender."""
         d, b = self.d, self.b
         kc, vc = d.caches[i]
         o_noc = [self.mesh.worker_core_from_logical_core(c) for c, *_ in self.o.assignments]
+        ba = self.ba2 if joint else self.ba
+        kvw = self.prep_kv_write2 if joint else self.prep_kv_write
 
         def fuse_fn(qo, kv_src):
             # block attention reads the block's chunks with the older ones and patches the block's rows in from the
             # head-sharded K / V (signalled once those are written) instead of waiting for the cache write
-            coords = self.prep_kv_write.coords
+            coords = kvw.coords
             patch = (kv_src[0], kv_src[1], list(zip(coords[0::2], coords[1::2])))
-            kern, cbs, io = self.ba.parts(
+            kern, cbs, io = ba.parts(
                 qo,
                 kc,
                 vc,
@@ -302,10 +354,11 @@ class FusedDraft:
                 wait=(BA_PREP_SEM, 2),
                 patch=patch,
                 out_notify=(o_noc, OPROJ_X_SEM),
+                out=self.ba.out,
             )
-            return kern, cbs, io, self.ba.notify_order() + o_noc, BA_PREP_SEM, self.ba.semaphores()
+            return kern, cbs, io, ba.notify_order() + o_noc, BA_PREP_SEM, ba.semaphores()
 
-        kv = (self.prep_kv_write, kc, vc, d.t_pos, d.page_table)
+        kv = (kvw, kc, vc, d.t_pos, d.page_table)
         pk, pc, ps, pio, (qr, kr, vs) = self.prep.parts(
             self.q, self.k, self.vv, self.prep_gamma[i], d.t_rot, kv=kv, fuse_fn=fuse_fn, sem_base=PREP_SEM_BASE
         )
@@ -538,7 +591,7 @@ class FusedDraft:
             self.w_down.append(put("down", self.down.weight_rows(S)))
         mark_cache_built(marker)
 
-    def forward(self, tokens_out=None, out_rows=None, out_off=0):
+    def forward(self, tokens_out=None, out_rows=None, out_off=0, lev_params=None, joint=False):
         """The draft pass on the current inputs (d.t_toks / t_pos / t_rot / t_bound): [last token, 7 drafts] into the
         verify pass's token input (tokens_out / out_rows / out_off: [last, out_rows - 1 drafts] at entries out_off ..
         of tokens_out, one user's rows of a two-user verify block, dflash/two_user.py)."""
@@ -555,7 +608,7 @@ class FusedDraft:
             res = pending.residual_out
             pending.x.deallocate(True)
             pending.residual.deallocate(True)
-            qr, kr, vs = self._attention_oproj(i)
+            qr, kr, vs = self._attention_oproj(i, joint=joint)
             kr.deallocate(True)
             vs.deallocate(True)
             qr.deallocate(True)
@@ -574,6 +627,15 @@ class FusedDraft:
         pending.x.deallocate(True)
         pending.residual.deallocate(True)
         pending.residual_out.deallocate(True)
+        lev = None
+        if self.lev:  # (DFLASH_SAMPLE_LEV: the checking verify's sampling parameters, the drafter row positions)
+            lev = (lev_params if lev_params is not None else v.argmax_gather.params, d.t_pos)
         self.gather(
-            self.lists, d.t_toks, v.tokens if tokens_out is None else tokens_out, out_rows=out_rows, out_off=out_off
+            self.lists,
+            d.t_toks,
+            v.tokens if tokens_out is None else tokens_out,
+            out_rows=out_rows,
+            out_off=out_off,
+            lev=lev,
+            joint=joint,
         )

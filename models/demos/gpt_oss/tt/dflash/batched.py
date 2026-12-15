@@ -37,10 +37,65 @@ LANE_KCAP = os.environ.get("DFLASH_LANE_KCAP", os.environ.get("DFLASH_LANE_EARLY
 # the lane round's tail (input unpack, both argmax combines, draft -> verify glue, acceptance) as one-core programs
 # (fused_decode/kernels/tail_fuse.cpp, _tail_* below); off: the op chains
 TAIL_FUSE = os.environ.get("DFLASH_TAIL_FUSE", "0") == "1"
+# DFLASH_SAMPLE: temperature / top-k / top-p verify draws on the lanes (_LaneSample; the tail fusion stays off)
+SAMPLE = os.environ.get("DFLASH_SAMPLE", "0") == "1"
+# DFLASH_SAMPLE_LEV (with DFLASH_SAMPLE): lane drafts sampled from the drafter's distribution and verified by Leviathan
+# speculative sampling (accept min(1, p / q), else the residual): more accepted drafts than the one-hot rule at T > 0
+# (DFLASH_SAMPLE_LEV_LANE: the lanes' Leviathan drafts on their own; default DFLASH_SAMPLE_LEV. The batch-1 / two-user
+# merges follow DFLASH_SAMPLE_LEV, dflash/verify.py)
+SAMPLE_LEV = SAMPLE and os.environ.get("DFLASH_SAMPLE_LEV_LANE", os.environ.get("DFLASH_SAMPLE_LEV", "0")) == "1"
+# DFLASH_SAMPLE_RESTACK: the lane topk input built by one program (kernels/lane_restack_*) instead of typecast + slices
+RESTACK = os.environ.get("DFLASH_SAMPLE_RESTACK", "0") == "1"
+# DFLASH_SAMPLE_FOLD=F (2 / 4): the lane topk over the vocabulary folded F times by an elementwise maximum
+# (kernels/lane_fold_*: y[j] = max_k x[j + k 65536 / F], topk(y) -> the top-32 positions, their F candidates fetched
+# and the row's exact top 32 kept): F times less topk work, the same per-device lists
+FOLD = int(os.environ.get("DFLASH_SAMPLE_FOLD", "0") or 0)
+# DFLASH_SAMPLE_MERGE: the fold fetch writes values and columns into one [R, 2 K] tensor (one all-gather per list, not two)
+MERGE = os.environ.get("DFLASH_SAMPLE_MERGE", "0") == "1"
+# DFLASH_SAMPLE_ENCIN: the LEV verify reads d_tok / look itself (lane_sample.cpp ENC_IN) in place of a 7-op enc build
+ENCIN = os.environ.get("DFLASH_SAMPLE_ENCIN", "0") == "1"
+# DFLASH_SAMPLE_NOX16: the fold writes no BF16 copy of the logits; the fetch reads (BFP8: decodes) the logits as stored
+NOX16 = os.environ.get("DFLASH_SAMPLE_NOX16", "0") == "1"
+# DFLASH_SAMPLE_2RISC: the row-bound sampler kernels (lane_fold_fetch, lane_sample) on both data-movement RISCs of
+# each core (unit u: core u // 2, RISCV_(u % 2), each with its own CB): twice the row parallelism
+TWO_RISC = os.environ.get("DFLASH_SAMPLE_2RISC", "0") == "1"
+# DFLASH_SAMPLE_SEG=S: the fold's y written segment-major [S R, H / S] (ttnn.topk is cheaper on taller, narrower
+# rows); the fetch merges each row's S x 32 segment winners (lane_fold_fetch.cpp SEG)
+SEG = int(os.environ.get("DFLASH_SAMPLE_SEG", "0") or 0)
+
+
+def _risc_split(units, allc, mk_kernel, mk_cb):
+    """Per-row units -> (kernels, cbs): one unit per core on RISCV_0 or, with DFLASH_SAMPLE_2RISC, unit u on core
+    u // 2's RISCV_(u % 2) (NOC_(u % 2)). mk_kernel(cores, runtime_args, processor, noc, cb_index) -> KernelDescriptor;
+    mk_cb(cores, cb_index) -> CBDescriptor."""
+    if not TWO_RISC:
+        core_list = allc[: len(units)]
+        cores = ttnn.CoreRangeSet([ttnn.CoreRange(c, c) for c in core_list])
+        ra = ttnn.RuntimeArgs()
+        for c, un in zip(core_list, units):
+            ra[c.x][c.y] = list(un)
+        return [mk_kernel(cores, ra, ttnn.DataMovementProcessor.RISCV_0, ttnn.NOC.NOC_0, 0)], [mk_cb(cores, 0)]
+    kernels, cbs = [], []
+    for k, (proc, noc) in enumerate(((ttnn.DataMovementProcessor.RISCV_0, ttnn.NOC.NOC_0),
+                                     (ttnn.DataMovementProcessor.RISCV_1, ttnn.NOC.NOC_1))):  # fmt: skip
+        mine = units[k::2]
+        if not mine:
+            continue
+        core_list = allc[: len(mine)]
+        cores = ttnn.CoreRangeSet([ttnn.CoreRange(c, c) for c in core_list])
+        ra = ttnn.RuntimeArgs()
+        for c, un in zip(core_list, mine):
+            ra[c.x][c.y] = list(un)
+        kernels.append(mk_kernel(cores, ra, proc, noc, k))
+        cbs.append(mk_cb(cores, k))
+    return kernels, cbs
+
+
 from models.demos.gpt_oss.tt.topo import ring_topology as _ring_topology
 from models.tt_transformers.tt.load_checkpoints import reverse_permute, reverse_permute_1d
 
 from ..weight_source import dense_rounded_tag
+from . import devlook as _devlook
 from .draft import draft_snapshot, load_draft_config
 
 TILE = ttnn.TILE_SIZE
@@ -1129,6 +1184,363 @@ class _Argmax:
         return gi[best, torch.arange(v.shape[1])].tolist()
 
 
+class _LaneSample:
+    """DFLASH_SAMPLE on the lanes: temperature / top-k / top-p verify draws instead of the argmax. device(): each
+    device's top K = 32 logits per row (ttnn.topk over its vocabulary columns); sample(): the devices' lists
+    all-gathered and one core per 32-row tile draws each row's token (fused_decode/kernels/lane_sample.cpp, the integer
+    sampler of argmax_merge.cpp SAMPLE) -> [1, 1, rows, 1] FLOAT32 global ids, the combine's format and placement (the
+    same on every device). The global top-32 is within the devices' top-32 lists. Row r = (step r / U, user r % U)
+    draws with user r % U's [seed, inv_temp Q16, top_k, top_p Q16] (params: [1, 4 U] UINT32, host-written) at the
+    position pos_rows[r] (its input token's position: each position commits once, so the draw is exact)."""
+
+    K = 32
+    FOLD_STOP = 0  # (bench only: _fold returns after stage 1 (fold) or 2 (+ topk))
+
+    def __init__(self, per_dev, vocab):
+        self.per_dev, self.vocab = per_dev, vocab
+
+    def device(self, logits):
+        """Each device's top 2 K candidates per row: ttnn.topk takes its multi-core path only at power-of-two widths
+        (50272 columns: 6.6 ms single-core vs 0.30 ms at 32768), so the columns go in as two rows of H = 32768 (the
+        tail padded with -inf) in one BF16 topk (BF16: its BFP8 output loses bits) -> ([rows, 2 K] FP32 values,
+        [rows, 2 K] FP32 device-local column indices)."""
+        mesh = logits.device()
+        R, W = logits.shape[-2], logits.shape[-1]
+        if FOLD and W > 32768:
+            return self._fold(logits, R, W, FOLD)
+        x = None if RESTACK and (1 << (W - 1).bit_length()) != W else ttnn.typecast(logits, ttnn.bfloat16)
+        H = 1 << (W - 1).bit_length()
+        if H == W:  # (a power of two: one row each)
+            v, i = ttnn.topk(x, self.K, dim=-1, largest=True, sorted=True)
+            x.deallocate(True)
+            return tuple(ttnn.typecast(t, ttnn.float32) for t in (v, i))
+        H //= 2
+        assert H < W <= 2 * H and H <= 32768, W
+        if not hasattr(self, "_c"):
+            self._c = {}
+        if R not in self._c:  # (persistent: allocated by the first, eager, pass)
+            rep = ttnn.ReplicateTensorToMesh(mesh)
+            neg = ttnn.from_torch(torch.full((1, 1, R, 2 * H - W), -1.0e30), dtype=ttnn.bfloat16,
+                                  layout=ttnn.TILE_LAYOUT, device=mesh, mesh_mapper=rep)  # fmt: skip
+            off = ttnn.from_torch(torch.cat([torch.zeros(1, 1, R, self.K), torch.full((1, 1, R, self.K), float(H))], -1),
+                                  dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=mesh, mesh_mapper=rep)  # fmt: skip
+            self._c[R] = (neg, off)
+        neg, off = self._c[R]
+        if RESTACK:
+            st = self._restack(logits, R, W, H)
+            v, i = ttnn.topk(st, self.K, dim=-1, largest=True, sorted=True)
+            return self._post(v, i, R, off)
+        a = ttnn.slice(x, [0, 0, 0, 0], [1, 1, R, H])
+        b = ttnn.slice(x, [0, 0, 0, H], [1, 1, R, W])
+        x.deallocate(True)
+        b2 = ttnn.concat([b, neg], dim=-1)
+        b.deallocate(True)
+        st = ttnn.concat([a, b2], dim=-2)  # [2 R, H]: rows 0 .. R - 1 the head, R .. 2 R - 1 the tail
+        a.deallocate(True)
+        b2.deallocate(True)
+        v, i = ttnn.topk(st, self.K, dim=-1, largest=True, sorted=True)
+        st.deallocate(True)
+        return self._post(v, i, R, off)
+
+    def _post(self, v, i, R, off):
+        """topk's [2 R, K] head / tail lists -> ([R, 2 K] FP32 values, [R, 2 K] FP32 device-local column indices)."""
+        out = []
+        for t, o in ((v, None), (i, off)):
+            f = ttnn.typecast(t, ttnn.float32)
+            t.deallocate(True)
+            h = [ttnn.slice(f, [0, 0, 0, 0], [1, 1, R, self.K]), ttnn.slice(f, [0, 0, R, 0], [1, 1, 2 * R, self.K])]
+            f.deallocate(True)
+            c = ttnn.concat(h, dim=-1)  # [R, 2 K]
+            for y in h:
+                y.deallocate(True)
+            if o is not None:
+                c = ttnn.add(c, o, output_tensor=c)  # (the tail's columns from H)
+            out.append(c)
+        return tuple(out)
+
+    def _fold(self, logits, R, W, F):
+        """DFLASH_SAMPLE_FOLD: (values, columns) [R, K] FP32, each row's exact top K = 32 over this device's columns
+        (ties at equal values: which tied columns are kept is topk's choice, as with the stacked path)."""
+        from ..fused_decode.boundary import KERNEL_DIR
+
+        mesh = logits.device()
+        H = (1 << (W - 1).bit_length()) // F
+        F = -(-W // H)  # (the groups that exist: e.g. W 50272, F 8 -> H 8192, 7 groups; the kernels take this count)
+        assert 2 <= F <= 8 and H * (F - 1) < W <= H * F and W % TILE == 0 and H >= TILE, (W, F)
+        RT, NT, HT = R // TILE, W // TILE, H // TILE
+        if not hasattr(self, "_fb"):
+            self._fb = {}
+        if R not in self._fb:  # (persistent: the BF16 logits and the folded input)
+            rep = ttnn.ReplicateTensorToMesh(mesh)
+            mk = lambda w: ttnn.from_torch(torch.zeros(1, 1, R, w), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT,
+                                           device=mesh, mesh_mapper=rep)  # fmt: skip
+            self._fb[R] = (
+                None if NOX16 else mk(W),
+                ttnn.from_torch(
+                    torch.zeros(1, 1, SEG * R, H // SEG),
+                    dtype=ttnn.bfloat16,
+                    layout=ttnn.TILE_LAYOUT,
+                    device=mesh,
+                    mesh_mapper=rep,
+                )
+                if SEG
+                else mk(H),
+            )
+        x16, y = self._fb[R]
+        xsrc = logits if NOX16 else x16  # (the fetch's candidate source)
+        xw = y if NOX16 else x16  # (NOX16: the writer's x16 accessor unused)
+        fdef = [("NOX16", "1")] if NOX16 else []
+        if SEG:
+            assert 2 <= SEG <= 8 and HT % SEG == 0 and (H // SEG) % TILE == 0, (SEG, H)
+        wdef = fdef + ([("SEG", str(SEG)), ("SEG_RT", str(RT))] if SEG else [])
+        pb = {ttnn.bfloat8_b: 1088, ttnn.bfloat16: 2048}[logits.dtype]
+        grid = mesh.compute_with_storage_grid_size()
+        ncore = grid.x * grid.y
+        allc = [ttnn.CoreCoord(xx, yy) for yy in range(grid.y) for xx in range(grid.x)]
+        # 1. fold: one program over the positions (rt, ct < HT)
+        P = RT * HT
+        n = min(ncore, P)
+        core_list = allc[:n]
+        cores = ttnn.CoreRangeSet([ttnn.CoreRange(c, c) for c in core_list])
+        ra = ttnn.RuntimeArgs()
+        for k, c in enumerate(core_list):
+            ra[c.x][c.y] = [P * k // n, P * (k + 1) // n]
+        cb_in, cb_x, cb_y = 0, 1, 2
+        dm = ttnn.DataMovementConfigDescriptor
+        kernels = [
+            ttnn.KernelDescriptor(
+                kernel_source=str(KERNEL_DIR / "lane_fold_reader.cpp"), core_ranges=cores,
+                compile_time_args=[cb_in, pb, NT, HT, F] + ttnn.TensorAccessorArgs(logits).get_compile_time_args(),
+                runtime_args=ra, common_runtime_args=[logits.buffer_address()],
+                config=dm(processor=ttnn.DataMovementProcessor.RISCV_1, noc=ttnn.NOC.NOC_0),
+            ),
+            ttnn.KernelDescriptor(
+                kernel_source=str(KERNEL_DIR / "lane_fold_writer.cpp"), core_ranges=cores,
+                compile_time_args=[cb_x, cb_y, NT, HT, F] + ttnn.TensorAccessorArgs(xw).get_compile_time_args()
+                + ttnn.TensorAccessorArgs(y).get_compile_time_args(),
+                runtime_args=ra, common_runtime_args=[xw.buffer_address(), y.buffer_address()],
+                config=dm(processor=ttnn.DataMovementProcessor.RISCV_0, noc=ttnn.NOC.NOC_1), defines=wdef,
+            ),
+            ttnn.KernelDescriptor(
+                kernel_source=str(KERNEL_DIR / "lane_fold_compute.cpp"), core_ranges=cores,
+                compile_time_args=[cb_in, cb_x, cb_y, NT, HT, F], runtime_args=ra,
+                config=ttnn.ComputeConfigDescriptor(math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=False,
+                                                    math_approx_mode=False), defines=fdef,
+            ),
+        ]  # fmt: skip
+        fmt = lambda i, dt, ps, k: ttnn.CBDescriptor(total_size=k * ps, core_ranges=cores, format_descriptors=[
+            ttnn.CBFormatDescriptor(buffer_index=i, data_format=dt, page_size=ps)])  # fmt: skip
+        cbs = [
+            fmt(cb_in, logits.dtype, pb, 2 * F),
+            fmt(cb_x, ttnn.bfloat16, 2048, F),
+            fmt(cb_y, ttnn.bfloat16, 2048, 2),
+        ]
+        ttnn.generic_op(
+            [logits, y] if NOX16 else [logits, x16, y], ttnn.ProgramDescriptor(kernels=kernels, semaphores=[], cbs=cbs)
+        )
+        if self.FOLD_STOP == 1:
+            return (y,)
+        # 2. topk over the folded row: the top-32 positions
+        v, i = ttnn.topk(y, self.K, dim=-1, largest=True, sorted=True)
+        if not SEG:  # (SEG: the fetch merges the segments by value)
+            v.deallocate(True)
+        if i.dtype != ttnn.uint16:
+            i2 = ttnn.typecast(i, ttnn.uint16)
+            i.deallocate(True)
+            i = i2
+        if self.FOLD_STOP == 2:
+            return (i,)
+        # 3. fetch: each row's 32 F candidates -> its exact top 32 (rows over cores, as the sampler)
+        if MERGE:  # ([R, 2 K]: row tile rt's values in tile 2 rt, its columns in tile 2 rt + 1)
+            assert self.K == TILE
+            vals = ttnn.empty([1, 1, R, 2 * self.K], dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=mesh,
+                              memory_config=ttnn.DRAM_MEMORY_CONFIG)  # fmt: skip
+            cols = vals
+        else:
+            vals = ttnn.empty([1, 1, R, self.K], dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=mesh,
+                              memory_config=ttnn.DRAM_MEMORY_CONFIG)  # fmt: skip
+            cols = ttnn.empty([1, 1, R, self.K], dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=mesh,
+                              memory_config=ttnn.DRAM_MEMORY_CONFIG)  # fmt: skip
+        cap = ncore * (2 if TWO_RISC else 1)
+        rpc = next(r for r in (1, 2, 4, 8, 16, 32) if RT * (TILE // r) <= cap)
+        units = [(t, r0, r0 + rpc) for t in range(RT) for r0 in range(0, TILE, rpc)]
+        io = [i, xsrc, vals, cols] + ([v] if SEG else [])
+        ct = [0, NT, H, W, F]
+        for t in io:
+            ct += ttnn.TensorAccessorArgs(t).get_compile_time_args()
+        fdefs = ([("MERGE", "1")] if MERGE else []) + ([("SRC_BFP8", "1")] if xsrc.dtype == ttnn.bfloat8_b else [])
+        if SEG:
+            fdefs += [("SEG", str(SEG)), ("SEG_RT", str(RT)), ("SEG_HS", str(H // SEG))]
+        size = 64 + 2048 + 32 * F * 128 + 2 * 4096 + 32 * 8 + 32 * F * 4 + 128
+        mk_k = lambda cores, ra, proc, noc, cbi: ttnn.KernelDescriptor(
+            kernel_source=str(KERNEL_DIR / "lane_fold_fetch.cpp"), core_ranges=cores, compile_time_args=[cbi] + ct[1:],
+            runtime_args=ra, common_runtime_args=[t.buffer_address() for t in io],
+            config=dm(processor=proc, noc=noc), defines=fdefs,
+        )  # fmt: skip
+        mk_c = lambda cores, cbi: ttnn.CBDescriptor(total_size=size, core_ranges=cores, format_descriptors=[
+            ttnn.CBFormatDescriptor(buffer_index=cbi, data_format=ttnn.float32, page_size=size)])  # fmt: skip
+        kernels, cbs = _risc_split(units, allc, mk_k, mk_c)
+        ttnn.generic_op(
+            [t for k, t in enumerate(io) if not (MERGE and k == 3)],
+            ttnn.ProgramDescriptor(kernels=kernels, semaphores=[], cbs=cbs),
+        )
+        i.deallocate(True)
+        if SEG:
+            v.deallocate(True)
+        return (vals,) if MERGE else (vals, cols)
+
+    def _restack(self, logits, R, W, H):
+        """DFLASH_SAMPLE_RESTACK: the logits (BFP8 / BF16) -> a persistent [2 R, H] BF16 topk input in one program
+        (kernels/lane_restack_*: unpack, pack BF16, tile (rt, ct >= H / 32) written to row tile RT + rt), in place of
+        typecast + 2 slices + 2 concats; the tail's padding columns are -inf from the allocation."""
+        from ..fused_decode.boundary import KERNEL_DIR
+
+        mesh = logits.device()
+        if not hasattr(self, "_st"):
+            self._st = {}
+        if R not in self._st:  # (persistent: allocated and padded by the first, eager, pass)
+            self._st[R] = ttnn.from_torch(torch.full((1, 1, 2 * R, H), -1.0e30), dtype=ttnn.bfloat16,
+                                          layout=ttnn.TILE_LAYOUT, device=mesh,
+                                          mesh_mapper=ttnn.ReplicateTensorToMesh(mesh))  # fmt: skip
+        st = self._st[R]
+        RT, NT, HT = R // TILE, W // TILE, H // TILE
+        assert W % TILE == 0
+        pb = {ttnn.bfloat8_b: 1088, ttnn.bfloat16: 2048}[logits.dtype]
+        grid = mesh.compute_with_storage_grid_size()
+        P = RT * NT
+        n = min(grid.x * grid.y, P)
+        core_list = [ttnn.CoreCoord(x, y) for y in range(grid.y) for x in range(grid.x)][:n]
+        cores = ttnn.CoreRangeSet([ttnn.CoreRange(c, c) for c in core_list])
+        rd, cp = ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
+        for k, c in enumerate(core_list):
+            p0, p1 = P * k // n, P * (k + 1) // n
+            rd[c.x][c.y] = [p0, p1]
+            cp[c.x][c.y] = [p1 - p0]
+        cb_in, cb_out = 0, 1
+        dm = ttnn.DataMovementConfigDescriptor
+        kernels = [
+            ttnn.KernelDescriptor(
+                kernel_source=str(KERNEL_DIR / "lane_restack_reader.cpp"), core_ranges=cores,
+                compile_time_args=[cb_in, pb] + ttnn.TensorAccessorArgs(logits).get_compile_time_args(),
+                runtime_args=rd, common_runtime_args=[logits.buffer_address()],
+                config=dm(processor=ttnn.DataMovementProcessor.RISCV_1, noc=ttnn.NOC.NOC_0),
+            ),
+            ttnn.KernelDescriptor(
+                kernel_source=str(KERNEL_DIR / "lane_restack_writer.cpp"), core_ranges=cores,
+                compile_time_args=[cb_out, NT, HT, RT] + ttnn.TensorAccessorArgs(st).get_compile_time_args(),
+                runtime_args=rd, common_runtime_args=[st.buffer_address()],
+                config=dm(processor=ttnn.DataMovementProcessor.RISCV_0, noc=ttnn.NOC.NOC_1),
+            ),
+            ttnn.KernelDescriptor(
+                kernel_source=str(KERNEL_DIR / "lane_restack_compute.cpp"), core_ranges=cores,
+                compile_time_args=[cb_in, cb_out], runtime_args=cp,
+                config=ttnn.ComputeConfigDescriptor(math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=False,
+                                                    math_approx_mode=False),
+            ),
+        ]  # fmt: skip
+        cbs = [
+            ttnn.CBDescriptor(total_size=2 * pb, core_ranges=cores,
+                              format_descriptors=[ttnn.CBFormatDescriptor(buffer_index=cb_in, data_format=logits.dtype,
+                                                                          page_size=pb)]),
+            ttnn.CBDescriptor(total_size=2 * 2048, core_ranges=cores,
+                              format_descriptors=[ttnn.CBFormatDescriptor(buffer_index=cb_out, data_format=ttnn.bfloat16,
+                                                                          page_size=2048)]),
+        ]  # fmt: skip
+        ttnn.generic_op([logits, st], ttnn.ProgramDescriptor(kernels=kernels, semaphores=[], cbs=cbs))
+        return st
+
+    @staticmethod
+    def param_words(samp):
+        """samp: per user (seed, temperature, top_k, top_p) -> 4 UINT32 words each (greedy: top_k 1)."""
+        w = []
+        for seed, t, k, p in samp:
+            greedy = t is None or t <= 0.0 or k == 1
+            k = 1 if greedy else (32 if k is None or k <= 0 or k > 32 else int(k))
+            inv = 65536 if greedy else max(1, min(round(65536.0 / t), 0x7FFFFFFF))
+            pq = 65536 if p is None or p >= 1.0 else max(1, round(p * 65536.0))
+            w += [int(seed) & 0x7FFFFFFF, inv, k, pq]
+        return w
+
+    @staticmethod
+    def gather(out):
+        """The devices' candidate lists ([R, K] each) all-gathered: ([R, D K] FP32 values, [R, D K] FP32 indices)."""
+        return tuple(ttnn.all_gather(t, dim=3, cluster_axis=1, num_links=1, topology=ttnn.Topology.Linear,
+                                     memory_config=ttnn.DRAM_MEMORY_CONFIG) for t in out)  # fmt: skip
+
+    DRAFT_SALT = 0x2545F491  # (the drafter's draws: a stream of their own)
+
+    def sample(self, g, mesh, pos_rows, params, users, rows=None, row0=0, salt=0, lev=None):
+        """g: gather()'s lists for output rows row0 .. row0 + R - 1 -> [1, 1, rows, 1] FLOAT32 draws (rows below row0:
+        0). lev (DFLASH_SAMPLE_LEV): (the drafter's gathered lists for output rows drow0 .., drow0, enc [1, rows]
+        UINT32: each row's proposed draft | 1 << 20 for a lookup draft): rows verifying drafter-sampled drafts take
+        Leviathan's accept / residual (kernels/lane_sample.cpp LEV)."""
+        from ..fused_decode.boundary import KERNEL_DIR
+
+        lrows, width = g[0].shape[-2], g[0].shape[-1]
+        rows = rows or row0 + lrows
+        assert rows % TILE == 0 and width % TILE == 0 and row0 % TILE == 0 and rows % users == 0, (rows, width, row0)
+        merged = len(g) == 1  # (DFLASH_SAMPLE_MERGE: [values | columns] tile pairs per device, one tensor)
+        nrt, nct = rows // TILE, width // (2 * TILE if merged else TILE)
+        K = width // mesh.get_num_devices() // (2 if merged else 1)  # (candidates per device)
+        if merged:
+            assert K == TILE, width
+            g = (g[0], g[0])
+        tok = ttnn.empty([1, 1, rows, 1], dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=mesh,
+                         memory_config=ttnn.DRAM_MEMORY_CONFIG)  # fmt: skip
+        grid = mesh.compute_with_storage_grid_size()
+        # rows per core: the RISC-bound per-row work (list merge, weights, draw: ~38 us a row) over as many cores as
+        # the grid has (DFLASH_SAMPLE_RPC caps it; 32: one core per row tile)
+        ncore = grid.x * grid.y
+        cap = ncore * (2 if TWO_RISC else 1)
+        rpc = int(os.environ.get("DFLASH_SAMPLE_RPC", "0")) or next(r for r in (1, 2, 4, 8, 16, 32)
+                                                                      if nrt * (TILE // r) <= cap)  # fmt: skip
+        units = [(t, r0, r0 + rpc) for t in range(nrt) for r0 in range(0, TILE, rpc)]
+        allc = [ttnn.CoreCoord(x, y) for y in range(grid.y) for x in range(grid.x)]
+        drow0, dlrows = (lev[1], lev[0][0].shape[-2]) if lev is not None else (0, 0)
+        ct = [nct, users, self.per_dev, self.vocab, rows, K, 0, rows // users, row0, drow0, lrows, dlrows]
+        io = [g[0], g[1], pos_rows, params, tok]
+        encin = lev is not None and len(lev) == 4  # ((dg, drow0, d_tok, look): ENC_IN, the kernel builds enc)
+        if lev is not None:
+            dg = lev[0]
+            assert (len(dg) == 1) == merged and dg[0].shape[-1] == width
+            io += [dg[0], dg[-1]] + list(lev[2:])
+        for t in io:
+            ct += ttnn.TensorAccessorArgs(t).get_compile_time_args()
+        al = lambda n: (n + 63) // 64 * 64
+        size = 64 + 2 * 4096 + al(rows * 4) + al(users * 16) + 4096 + 32 * 32 * 8 + 384 + 256  # (+ packed words)
+        if lev is not None:
+            size += al(rows * 4) + 32 * 32 * 8 + 384 + 512  # (+ lev_row's q table)
+        defines = [("SEED_SALT", f"{salt}u")] if salt else []
+        if lev is not None:
+            defines.append(("LEV", "1"))
+        if encin:
+            defines.append(("ENC_IN", "1"))
+        if merged:
+            defines.append(("MERGE", "1"))
+        from .argmax import LEV_QSCALE  # (DFLASH_LEV_QTEMP: the drafter's draws and the verify's q, same scale)
+
+        if LEV_QSCALE and salt == self.DRAFT_SALT:
+            defines.append(("QSCALE_MAIN", f"{LEV_QSCALE}u"))
+        if LEV_QSCALE and lev is not None:
+            defines.append(("LEV_QSCALE", f"{LEV_QSCALE}u"))
+        cargs = [t.buffer_address() for t in io[:4]] + [tok.buffer_address()] + [t.buffer_address() for t in io[5:]]
+        mk_k = lambda cores, ra, proc, noc, cbi: ttnn.KernelDescriptor(
+            kernel_source=str(KERNEL_DIR / "lane_sample.cpp"), core_ranges=cores,
+            compile_time_args=ct[:6] + [cbi] + ct[7:], runtime_args=ra, common_runtime_args=cargs,
+            config=ttnn.DataMovementConfigDescriptor(processor=proc, noc=noc), defines=defines,
+        )  # fmt: skip
+        mk_c = lambda cores, cbi: ttnn.CBDescriptor(total_size=size, core_ranges=cores, format_descriptors=[
+            ttnn.CBFormatDescriptor(buffer_index=cbi, data_format=ttnn.float32, page_size=size)])  # fmt: skip
+        kernels, cbs = _risc_split(units, allc, mk_k, mk_c)
+        io_ = []  # (the output last; each tensor once: MERGE passes one tensor as values and indices)
+        for t in io[:4] + io[5:]:
+            if not any(t is x for x in io_):
+                io_.append(t)
+        io_.append(tok)
+        ttnn.generic_op(io_, ttnn.ProgramDescriptor(kernels=kernels, semaphores=[], cbs=cbs))
+        return tok
+
+
 class BatchedKVWrite:
     """Every user's block rows (rotated K / V heads in the prefill layout [1, kv_heads, rows, 64], L1 interleaved) ->
     the users' paged BF16 (drafter) or BFP8_b (target) caches, one core per user (fused_decode/kernels/b32_kv_write.cpp: K on BRISC, V on NCRISC),
@@ -1383,6 +1795,9 @@ def _qkv_rope(mesh, trans, qkv, cos, sin, na, nb, rope_heads, headnorm=None):
     return a, b, c
 
 
+_DLM_BF8_MIN = int(os.environ.get("DFLASH_DLM_BF8", "0") or 0) or 1 << 30
+
+
 class BatchedDraft:
     """The z-lab drafter (8 layers, TP like a dense target layer) for `users` sequences, each with its own paged BF16
     K/V cache; draft and context passes over all users' rows at once."""
@@ -1416,8 +1831,9 @@ class BatchedDraft:
         if share is not None:
             for k in ("fc_full", "hidden_norm", "norm", "L", "kv_joint", "kv_joint_b", "knorm_joint", "block_size",
                       "num_blocks", "ring", "user_tables", "caches", "rope", "ck", "fc_ck", "act_mc", "mm_ck", "lm_head",
-                      "logits_dt", "argmax"):  # fmt: skip
+                      "lm_head4", "lm_head8", "logits_dt", "argmax", "sampler"):  # fmt: skip
                 setattr(self, k, getattr(share, k))
+            self.lm_head = self.lm_head8 if users >= _DLM_BF8_MIN else self.lm_head4
             self.page_table = _replicate(mesh_device, self.user_tables[:users].contiguous(), ttnn.int32)
             self._setup_passes(mesh_device, users, window)
             return
@@ -1581,11 +1997,16 @@ class BatchedDraft:
         # the drafter's LM head on a BFP4 copy of the target's (unpadded, _even_lm_head) with BF8 rows: 0.89 -> 0.52 ms
         # per pass, live-like acceptance on a fixed text 3.07 (BF16 rows x BF8 weight: 3.05 / 3.10 in two runs)
         lm8 = _even_lm_head(target)
-        self.lm_head = ttnn.typecast(lm8, ttnn.bfloat4_b)
+        # (DFLASH_DLM_BF8=N: passes of N or more users use the target's BF8 head itself instead of the BFP4 copy;
+        # +0.13 ms per lane round, natural b8 +5.6% greedy)
+        self.lm_head4 = ttnn.typecast(lm8, ttnn.bfloat4_b)
+        self.lm_head8 = lm8
+        self.lm_head = self.lm_head8 if users >= _DLM_BF8_MIN else self.lm_head4
         # BFP8 logits (the argmax reads them as stored; half the 26 MB BF16 write and read): round 23.3 -> 23.2 ms at
         # ISL 256, acceptance in its spread
         self.logits_dt = ttnn.bfloat8_b
         self.argmax = _Argmax(lm8.shape[-1], target.vocab_size)
+        self.sampler = _LaneSample(lm8.shape[-1], target.vocab_size) if SAMPLE_LEV else None
         self._setup_passes(mesh, users, window)
 
     def _setup_passes(self, mesh, users, window):
@@ -1931,7 +2352,10 @@ class BatchedDraft:
             x8r, self.lm_head, dtype=self.logits_dt, program_config=_matmul_config(x8r, self.lm_head, True)
         )
         x8r.deallocate(True)
-        out = self.argmax.device(logits, self.rows, packed=getattr(self, "argmax_pack", False))
+        if self.sampler is not None:  # (DFLASH_SAMPLE_LEV: each device's top-32 drafter logits per row)
+            out = self.sampler.device(logits)
+        else:
+            out = self.argmax.device(logits, self.rows, packed=getattr(self, "argmax_pack", False))
         logits.deallocate(True)
         return out
 
@@ -2049,6 +2473,7 @@ class BatchedVerify:
             )
         self.lm_head = _even_lm_head(model)
         self.argmax = _Argmax(self.lm_head.shape[-1], model.vocab_size)
+        self.sampler = _LaneSample(self.lm_head.shape[-1], model.vocab_size) if SAMPLE else None
         # the grouped MoE (dflash/grouped_moe.py: only the routed (row, expert) pairs), set by the runner
         self.grouped = None
         from ..fused_decode.config import width_sharded_memory_config
@@ -2283,7 +2708,10 @@ class BatchedVerify:
         )
         normed8.deallocate(True)
         _lp("v_lm_head", self.mesh)
-        out = self.argmax.device(logits8, packed=getattr(self, "argmax_pack", False))  # (the BFP8 logits as stored)
+        if self.sampler is not None:  # (DFLASH_SAMPLE: each device's top 32 per row)
+            out = self.sampler.device(logits8)
+        else:
+            out = self.argmax.device(logits8, packed=getattr(self, "argmax_pack", False))  # (the BFP8 logits as stored)
         logits8.deallocate(True)
         _lp("v_argmax", self.mesh)
         return out, features
@@ -2399,9 +2827,11 @@ def _tail_draft(r, pk):
                        memory_config=ttnn.DRAM_MEMORY_CONFIG)  # fmt: skip
     v_tokens = ttnn.empty([1, rows], dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, device=mesh,
                           memory_config=ttnn.DRAM_MEMORY_CONFIG)  # fmt: skip
-    rt = [g[0].buffer_address(), r.look.buffer_address(), r.d_tokens.buffer_address(), d_tok.buffer_address(),
+    # (DFLASH_DEV_LOOK: the lookup drafts from the round's device lookup result rows, not the host-written look)
+    look, dfs = (r.lane.dl_res, [("TAIL_DEVLOOK", "1")]) if getattr(r.lane, "dl", None) is not None else (r.look, [])
+    rt = [g[0].buffer_address(), look.buffer_address(), r.d_tokens.buffer_address(), d_tok.buffer_address(),
           v_tokens.buffer_address(), g[1].buffer_address()] + thr  # fmt: skip
-    _tail_op(1, r, am, [*g, r.look, r.d_tokens, d_tok, v_tokens], g[0], rt, 2 * 2048 + 4096 + 2048 + rows * 8 + 128)
+    _tail_op(1, r, am, [*g, look, r.d_tokens, d_tok, v_tokens], g[0], rt, 2 * 2048 + 4096 + 2048 + rows * 8 + 128, dfs)
     for t in g:
         t.deallocate(True)
     return d_tok, v_tokens
@@ -2554,6 +2984,11 @@ class BatchedDFlashRunner:
             # lookup drafts written by the host: row i * U + u >= 0 replaces the drafter's token there (-1: keep)
             lane.look = put(torch.full((1, 1, self.rows, 1), -1.0))
             lane.look_on = False
+            # DFLASH_SAMPLE: each lane user's [seed, inv_temp Q16, top_k, top_p Q16] (host-written; greedy by default)
+            lane.samp = _replicate(
+                mesh, torch.tensor([0, 65536, 1, 65536] * U, dtype=torch.int32).reshape(1, 4 * U), ttnn.uint32
+            )
+            lane.samp_w = None
             lane.round_out = None
             self.lanes.append(lane)
         # the next round's inputs are computed on device at the end of a round (acceptance on device): every traced
@@ -2569,7 +3004,7 @@ class BatchedDFlashRunner:
         )
         for lane in self.lanes:  # (DFLASH_TAIL_FUSE where its shapes fit)
             self._use(lane)
-            lane.tail_ok = TAIL_FUSE and _tail_supported(self)
+            lane.tail_ok = TAIL_FUSE and not SAMPLE and _tail_supported(self)
         self._use(self.lanes[0])
         self.traces = None
         hold_prefill_l1(model)
@@ -2588,6 +3023,7 @@ class BatchedDFlashRunner:
             "in_u",
             "limit",
             "look",
+            "samp",
         ):
             setattr(self, k, getattr(lane, k))
         self.kcap = getattr(lane, "kcap", None)
@@ -2662,6 +3098,9 @@ class BatchedDFlashRunner:
             return self._round_pass_fused()
         _lp(None, self.mesh)
         self._unpack()
+        dl = getattr(self.lane, "dl", None) is not None
+        if dl:  # (DFLASH_DEV_LOOK on the unfused / DFLASH_SAMPLE path: the device lookup writes the look tile itself)
+            _devlook.start(self)
         rot = self._rot_mats()  # (the draft block's positions are the verify block's: one cos / sin for the round)
         _lp("unpack_rot", self.mesh)
         d_out = self.draft.draft(self.d_tokens, self.pos, rot, self.bound)
@@ -2675,11 +3114,37 @@ class BatchedDFlashRunner:
         for t in rot:
             t.deallocate(True)
         _lp("draft_context", self.mesh)
-        v_tok = self.verify.argmax.combine(out, self.mesh)
+        if self.verify.sampler is not None:
+            g = self.verify.sampler.gather(out)
+            lev = None
+            encr = None
+            if getattr(self, "_dg", None) is not None and ENCIN:  # (the kernel reads d_tok / look itself)
+                lev = (self._dg, self._dg_row0, d_tok, self.look)
+            elif getattr(self, "_dg", None) is not None:  # (DFLASH_SAMPLE_LEV) each row's proposed draft, lookup flag
+                flag = ttnn.ge(self.look, 0.0)
+                enc = ttnn.add(d_tok, ttnn.multiply(flag, 1048576.0))
+                flag.deallocate(True)
+                encr = ttnn.reshape(ttnn.to_layout(ttnn.typecast(ttnn.transpose(enc, -2, -1), ttnn.uint32),
+                                                   ttnn.ROW_MAJOR_LAYOUT), [1, self.rows])  # fmt: skip
+                enc.deallocate(True)
+                lev = (self._dg, self._dg_row0, encr)
+            v_tok = self.verify.sampler.sample(g, self.mesh, self.pos_rows, self.samp, self.users, lev=lev)
+            for t in g:
+                t.deallocate(True)
+            if lev is not None:
+                for t in self._dg:
+                    t.deallocate(True)
+                if encr is not None:
+                    encr.deallocate(True)
+                self._dg = None
+        else:
+            v_tok = self.verify.argmax.combine(out, self.mesh)
         for t in out:
             t.deallocate(True)
         _lp("verify_argmax_combine", self.mesh)
         self._next_inputs(d_tok, v_tok)
+        if dl:  # (DFLASH_DEV_LOOK: the emitted tokens (sampled or argmax) into the history, the gate EMAs)
+            _devlook.end(self, d_tok, v_tok, self.kcap if LANE_KCAP else None)
         _lp("next_inputs", self.mesh)
         return d_tok, v_tok
 
@@ -2687,7 +3152,14 @@ class BatchedDFlashRunner:
         """The drafter's per-device argmax (d_out; freed after the combine with free) -> d_tok [1, 1, rows, 1] FLOAT32
         (the drafts; host lookup drafts where written) and the verify token input [1, rows] UINT32 [last tokens,
         drafts]."""
-        d_dr = self.draft.argmax.combine(d_out, self.mesh)
+        if self.draft.sampler is not None:  # (DFLASH_SAMPLE_LEV) the drafts drawn from the drafter's top-32
+            dg = self.draft.sampler.gather(d_out)
+            row0 = (self.users // TILE) * TILE  # (the drafter's LM head skips the first row tile)
+            d_dr = self.draft.sampler.sample(dg, self.mesh, self.pos_rows, self.samp, self.users, rows=self.rows,
+                                             row0=row0, salt=_LaneSample.DRAFT_SALT)  # fmt: skip
+            self._dg, self._dg_row0 = dg, row0
+        else:
+            d_dr = self.draft.argmax.combine(d_out, self.mesh)
         if free:
             for t in d_out:
                 t.deallocate(True)
@@ -2709,6 +3181,9 @@ class BatchedDFlashRunner:
         program each (one all-gather of the packed (value, index) per combine); the same outputs bit for bit."""
         _lp(None, self.mesh)
         _tail_unpack(self)
+        dl = getattr(self.lane, "dl", None) is not None
+        if dl:  # (DFLASH_DEV_LOOK: this round's lookup from the device history, before the draft tail reads it)
+            _devlook.start(self)
         rot = self._rot_mats()
         _lp("unpack_rot", self.mesh)
         pk = self.draft.draft(self.d_tokens, self.pos, rot, self.bound)
@@ -2727,6 +3202,8 @@ class BatchedDFlashRunner:
         v_tok = _tail_accept(self, pk, d_tok)
         for t in pk:
             t.deallocate(True)
+        if dl:  # (DFLASH_DEV_LOOK: the accepted tokens into the history, the gate EMAs)
+            _devlook.end(self, d_tok, v_tok, self.kcap if LANE_KCAP else None)
         _lp("verify_tail", self.mesh)
         return d_tok, v_tok
 

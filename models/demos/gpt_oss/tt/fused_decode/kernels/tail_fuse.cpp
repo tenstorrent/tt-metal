@@ -9,6 +9,9 @@
 //   TAIL_KIND 1 (draft argmax combine + glue): the all-gathered per-device (value, index) tiles (column 0 / 1 of
 //       device d's tile column) -> d_tok (= the lookup draft where >= 0, else the combine's token) [rows, 1] FP32 and
 //       the verify token input [1, rows] UINT32 (rows < U: the last tokens d_tokens);
+//       (TAIL_DEVLOOK, dflash/devlook.py: the lookup drafts come from the device lookup's result rows res [U, 16]
+//       INT32 instead of look: row i U + u (i >= 1) takes res[u][i] where >= 0; rows u < U take the row's lookup
+//       flag res[u][0] (>= 2^23, so it is no token id: d_tok's rows u < U are read by nothing else) for the host)
 //   TAIL_KIND 2 (verify combine + _next_inputs): -> v_tok [rows, 1] FP32, and from d_tok / v_tok / in_i (the bound
 //       start + B - 1) / limit / kcap the acceptance and the next round's in_i / in_u.
 // The combine (_Argmax.combine): per row the largest value over the devices (keys in FP32 order, -0 == +0), indexes
@@ -161,18 +164,34 @@ void kernel_main() {
     };
     zero(obuf, FTILE);
 #if TAIL_KIND == 1
-    const auto s_look = tl(get_arg_val<uint32_t>(1));
+    [[maybe_unused]] const auto s_look = tl(get_arg_val<uint32_t>(1));
     const auto s_out = tl(get_arg_val<uint32_t>(3));
     const uint32_t lbuf = obuf + FTILE, dt = lbuf + 2048, vt = al(dt + ROWS * 4);
     noc_async_read(rm(get_arg_val<uint32_t>(2), ROWS * 4).get_noc_addr(0), dt, ROWS * 4);
+#ifdef TAIL_DEVLOOK
+    static_assert(U * 64 <= 2048, "devlook res rows fit lbuf");
+    noc_async_read(rm(get_arg_val<uint32_t>(1), U * 64).get_noc_addr(0), lbuf, U * 64);
+    // (res row u word i: int32 lookup token >= 0, else -1 -> FP32 -1.0; word 0: the flag, an exact FP32 integer)
+    auto look_at = [&](uint32_t row) -> uint32_t {
+        const uint32_t i = row / U, u = row % U;
+        const int32_t v = reinterpret_cast<volatile tt_l1_ptr int32_t*>(lbuf)[u * 16 + i];
+        return v >= 0 ? i2f(v) : 0xBF800000u;
+    };
+#endif
     for (uint32_t rt = 0; rt < RT; ++rt) {
         read_g(rt);
+#ifndef TAIL_DEVLOOK
         read_faces02(s_look, rt, lbuf);
+#endif
         noc_async_read_barrier();
         noc_async_write_barrier();  // (obuf's previous tile is out)
         invalidate_l1_cache();
         for (uint32_t r = 0; r < 32; ++r) {
+#ifdef TAIL_DEVLOOK
+            const uint32_t row = rt * 32 + r, lb = look_at(row);
+#else
             const uint32_t row = rt * 32 + r, lb = W(lbuf)[fidx(r, 0)];
+#endif
             // where(look >= 0, look, combine): >= 0 is a non-NaN with the sign clear, or -0
             const bool ge0 = (lb & 0x7FFFFFFFu) <= 0x7F800000u && (!(lb >> 31) || (lb & 0x7FFFFFFFu) == 0);
             const uint32_t d = ge0 ? lb : combine(r);

@@ -16,10 +16,43 @@ from models.demos.gpt_oss.tt.topo import hops as _hops
 from ..fused_decode.boundary import KERNEL_DIR
 
 CORE = ttnn.CoreCoord(0, 0)
+LEV_USER_BYTES = 2048  # (kernels/argmax_merge.cpp LEV_USER_BYTES: one user's stash record)
+LEV_DRAFT_SALT = 0x2545F491
+# DFLASH_LEV_QTEMP=tau: the drafter's proposal q at tau x the user's temperature (kernels/sample_row.hpp q_inv); exact
+# for any tau, 1 = the drafter's own distribution, -> 0 = its argmax
+_QT = float(__import__("os").environ.get("DFLASH_LEV_QTEMP", "1") or 1)
+LEV_QSCALE = 0 if _QT == 1.0 else max(1, int(round(65536.0 / _QT)))
+
+
+def lev_qinv(inv_t):
+    """(host mirror of q_inv) q's inverse temperature word for the user's inv_t word"""
+    return (
+        inv_t if not LEV_QSCALE else min(0xFFFFFFFF, (inv_t * LEV_QSCALE) >> 16)
+    )  # (as dflash/batched.py _LaneSample.DRAFT_SALT)
+
+
+_LEV_STASH = {}
+# DFLASH_SAMPLE_RUNS=0: the merge's top K by insertion over all candidates (the pre-12-14 path) instead of sorted runs
+_RUNS = __import__("os").environ.get("DFLASH_SAMPLE_RUNS", "1") == "1"
+
+
+def lev_stash(mesh_device):
+    """(DFLASH_SAMPLE_LEV) the drafter merge -> verify merge stash of q per draft row, two users (DRAM, one per mesh;
+    tags start invalid)."""
+    k = id(mesh_device)
+    if k not in _LEV_STASH:
+        _LEV_STASH[k] = ttnn.from_torch(
+            torch.full((1, 2 * LEV_USER_BYTES // 4), -1, dtype=torch.int32), dtype=ttnn.uint32,
+            layout=ttnn.ROW_MAJOR_LAYOUT, device=mesh_device, memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            mesh_mapper=ttnn.ReplicateTensorToMesh(mesh_device),
+        )  # fmt: skip
+    return _LEV_STASH[k]
 
 
 class ArgmaxGather:
-    def __init__(self, mesh_device, rows, n_lists, vocab_per_device, kind, remap=None, cut=None):
+    def __init__(
+        self, mesh_device, rows, n_lists, vocab_per_device, kind, remap=None, cut=None, sample=False, lev=False, lev_n=8
+    ):
         self.mesh_device = mesh_device
         self.remap = remap  # kind 0, pruned drafter head: [*, 16] UINT32 virtual id -> token id (DRAM)
         self.rows, self.n_lists, self.vd, self.kind = rows, n_lists, vocab_per_device, kind
@@ -32,6 +65,23 @@ class ArgmaxGather:
         if rows == 16:  # DFLASH_B1_LOOK16: [key, id] x 16 rows (kernels/argmax_merge.cpp ARGMAX_ROWS16)
             assert cut is None and remap is None, "16 rows: no cut, no remap"
             self.slot = 128
+        # sample (DFLASH_SAMPLE, kernels/argmax_merge.cpp SAMPLE): every device sends all n_lists candidates per row and
+        # the merge draws each row's token (temperature / top-k / top-p) from the gathered candidates; self.params:
+        # [seed, inv_temp Q16, top_k, top_p Q16] per user (two users: 8 words), set by the host (set_params)
+        self.sample = sample
+        if sample:
+            assert kind == 1 and cut is None and remap is None and rows <= 8, "sample: the verify merge, <= 8 rows"
+            self.slot = rows * n_lists * 8
+        # lev (DFLASH_SAMPLE_LEV, kernels/argmax_merge.cpp LEV_DRAFT / LEV_VERIFY): kind 0 sends each device's top lev_n
+        # candidates per row, draws the drafts from them and stashes q; kind 1 (with sample) verifies them against q
+        self.lev = lev
+        self.lev_n = min(lev_n, n_lists, 64 // self.ring) if lev else 0
+        self.stash = lev_stash(mesh_device) if lev else None
+        if lev and kind == 0:
+            assert cut is None and remap is None and rows <= 8, "lev drafter merge: no cut / remap, <= 8 rows"
+            self.slot = rows * self.lev_n * 8
+        if lev and kind == 1:
+            assert sample, "lev verify merge: with sample"
 
         def on_core(words):
             mem = ttnn.MemoryConfig(
@@ -48,11 +98,25 @@ class ArgmaxGather:
                 mesh_mapper=rep,
             )
 
+        self.params = on_core(8) if sample else None
         self.payload_buf = on_core(self.slot // 4)
         self.slots = on_core(self.ring * self.slot // 4)
         self.recv_sem = ttnn.create_global_semaphore(mesh_device, self.cores, 0)
         phys = mesh_device.worker_core_from_logical_core(CORE)
         self.noc_xy = (phys.x, phys.y)
+
+    @staticmethod
+    def param_words(users):
+        """users: [(seed, temperature, top_k, top_p)] (1 or 2) -> the params words. temperature <= 0 or top_k == 1:
+        greedy (top_k 1); top_k <= 0 or > 32: 32 (the candidates the merge keeps)."""
+        words = []
+        for seed, temp, top_k, top_p in users:
+            greedy = temp is None or float(temp) <= 0.0 or int(top_k or 0) == 1
+            k = 1 if greedy else (32 if int(top_k or 0) <= 0 or int(top_k) > 32 else int(top_k))
+            inv = 65536 if greedy else max(1, min(0xFFFFFFFF, int(round(65536.0 / float(temp)))))
+            p = 65536 if top_p is None or float(top_p) >= 1.0 else max(1, int(round(float(top_p) * 65536)))
+            words += [int(seed) & 0xFFFFFFFF, inv, k, p]
+        return (words + [0] * 8)[:8]
 
     def _kernel(self, ct, rt_args, scratch, defines=None):
         rt = ttnn.RuntimeArgs()
@@ -74,7 +138,7 @@ class ArgmaxGather:
 
     SEND_SEM = 1  # merge -> sender (same core)
 
-    def __call__(self, lists, tokens_src, out, accept=None, out_rows=None, out_off=0):
+    def __call__(self, lists, tokens_src, out, accept=None, out_rows=None, out_off=0, lev=None, joint=False):
         """lists: the LM head's [1, n_lists * rows * 2] UINT32 lists; tokens_src: kind 0 the drafter's token input
         (element 0 = the block's first token), kind 1 the verify block tokens; out: kind 0 the verify token input
         [1, rows] UINT32, kind 1 a [1, 2 * rows] UINT32 result buffer; accept = (mask id, [verify pos, t_toks, t_pos,
@@ -118,19 +182,55 @@ class ArgmaxGather:
             acc_addrs = [t.buffer_address() for t in ts]
             io += list(ts)
             defines += [("ACCEPT", "1"), ("ACCEPT_MASK_ID", str(mask_id))]
-            if len(ts) == 13:
+            if len(ts) in (13, 17):
                 assert rows == 8 and len(accept) == 3
                 defines += [("ACCEPT_USERS", "2"), ("ACCEPT_DRAFT_ROWS", str(accept[2]))]
+                if len(ts) == 17:  # (DFLASH_B2_JOINT: + the joint draft pass's t_toks, t_pos, t_rot, t_bound)
+                    defines.append(("ACCEPT_JOINT", "1"))
             elif len(accept) == 3 and accept[2] != rows:  # (img_b1k DFLASH_B1_V4: 4 verify rows, 8 drafter rows)
                 assert accept[2] > rows and accept[2] <= 32
                 defines += [("ACCEPT_DRAFT_ROWS", str(accept[2]))]
         if self.cut is not None and self.kind == 1:
             defines += [("CUT_K1", "1"), ("CUT_ARG", str(7 + len(acc_addrs)))]
+        if joint:  # (DFLASH_B2_JOINT: two users' 4-row blocks, row 4 = user 1's last token)
+            assert self.kind == 0 and rows == 8 and out_rows is None and accept is None
+            assert not _os.environ.get("DFLASH_DRAFT_KEEP"), "joint draft: no DRAFT_KEEP"
+            defines.append(("ARGMAX_JOINT2", "1"))
         if out_rows is not None:
             assert self.kind == 0 and (out_off * 4) % 16 == 0
             defines += [("ARGMAX_OUT_ROWS", str(out_rows))]
             acc_addrs = [out_off]  # (runtime arg 7; kind 0 has no accept tensors)
         scratch = max(lists_page, 64) + src_page + 2048
+        sample_rt = []
+        if self.lev and self.kind == 0:
+            # lev = (the verify merge's params tensor (this core's L1), the drafter positions t_pos)
+            assert lev is not None, "lev drafter merge: (params, t_pos)"
+            params, t_pos = lev
+            for t in (t_pos, self.stash):
+                ct += ttnn.TensorAccessorArgs(t).get_compile_time_args()
+            nc = self.ring * self.lev_n
+            defines += [("LEV_QSCALE", f"{LEV_QSCALE}u")] if LEV_QSCALE else []
+            defines += [("SAMPLE_RUNS", "1")] if _RUNS else []
+            defines += [("LEV_DRAFT", "1"), ("LEV_N", str(self.lev_n)), ("LEV_DRAFT_SALT", f"{LEV_DRAFT_SALT}u"),
+                        ("SAMPLE_SCR", str(scratch)), ("LEV_ARG", str(7 + len(acc_addrs) + len(cut_rt)))]  # fmt: skip
+            sample_rt = [t_pos.buffer_address(), self.stash.buffer_address(), params.buffer_address()]
+            io += [t_pos, self.stash, params]
+            scratch += 64 + nc * 8 + 128 + 128 + 128 + LEV_USER_BYTES + 256  # (+ row_weights' packed words)
+        if self.sample:
+            assert accept is not None, "sample: device acceptance (the verify positions)"
+            nc = self.ring * self.n_lists
+            defines += [("SAMPLE_RUNS", "1")] if _RUNS and self.n_lists <= 16 else []
+            defines += [("SAMPLE", "1"), ("SAMPLE_SCR", str(scratch)),
+                        ("SAMPLE_ARG", str(7 + len(acc_addrs) + len(cut_rt)))]  # fmt: skip
+            sample_rt = [self.params.buffer_address()]
+            io.append(self.params)
+            scratch += 64 + nc * 8 + 384 + 64 + 320  # (+ row_weights' packed words at vpb + 128 (+ stash))
+            if self.lev:
+                ct += ttnn.TensorAccessorArgs(self.stash).get_compile_time_args()
+                defines.append(("LEV_VERIFY", "1"))
+                sample_rt.append(self.stash.buffer_address())
+                io.append(self.stash)
+                scratch += 128 + 2 * LEV_USER_BYTES + 512  # (+ lev_row's q table after the packed words)
         fwd_hops = self.ring // 2
         bwd_hops = self.ring - 1 - fwd_hops
         sem_addr = ttnn.get_global_semaphore_address(self.recv_sem)
@@ -142,7 +242,8 @@ class ArgmaxGather:
                 + [self.payload_buf.buffer_address(), self.slots.buffer_address(), sem_addr]
                 + acc_addrs
                 + ([self.remap.buffer_address()] if self.remap is not None else [])
-                + cut_rt,
+                + cut_rt
+                + sample_rt,
                 scratch,
                 defines,
             )
