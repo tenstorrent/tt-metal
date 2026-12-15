@@ -5,21 +5,23 @@
 #include <tt_stl/fmt.hpp>
 #include "mesh_command_queue_base.hpp"
 
-#include <mesh_event.hpp>
+#include <tt-metalium/execution/mesh_event.hpp>
 #include <api/tt-metalium/experimental/pinned_memory.hpp>
+#include <api/tt-metalium/experimental/shard_data_transfer.hpp>
 #include <algorithm>
 #include <optional>
 #include <tt-logger/tt-logger.hpp>
 #include <utility>
 
-#include "buffer.hpp"
-#include "mesh_coord.hpp"
+#include "tt-metalium/memory/buffer/buffer.hpp"
+#include "tt-metalium/vocabulary/mesh_coord.hpp"
 #include "tt_metal/distributed/mesh_workload_utils.hpp"
 #include "tt_metal/impl/buffers/dispatch.hpp"
 #include "tt_metal/impl/program/dispatch.hpp"
 #include "tt_metal/impl/trace/dispatch.hpp"
+#include "tt_metal/impl/tensor/pinned_upload.hpp"
 #include "tt_metal/impl/threading/thread_pool.hpp"
-#include <tt-metalium/graph_tracking.hpp>
+#include <tt-metalium/observability/capture_hooks.hpp>
 #include "tt_cluster.hpp"
 #include "dispatch/dispatch_settings.hpp"
 #include "tt_metal/distributed/mesh_device_impl.hpp"
@@ -117,6 +119,11 @@ uint64_t MeshCommandQueueBase::host_bytes_written(
         }
     }
     return pages * shard_view.page_size();
+}
+
+bool MeshCommandQueueBase::should_pin_write(
+    const MeshBuffer& /*buffer*/, size_t local_bytes, size_t /*max_shard_bytes*/) const {
+    return local_bytes > pinned_upload::k_pin_write_threshold_bytes;
 }
 
 tt::TargetDevice MeshCommandQueueBase::get_target_device_type() const {
@@ -229,6 +236,7 @@ void MeshCommandQueueBase::read_sharded_buffer(MeshBuffer& buffer, void* dst) {
     uint32_t device_y = 0;
 
     std::vector<uint32_t> shard_data = std::vector<uint32_t>(total_write_size_per_shard / sizeof(uint32_t), 0);
+    this->prepare_shard_reads();
     for (std::size_t shard_y = 0; shard_y < num_shards_y; shard_y++) {
         for (std::size_t shard_x = 0; shard_x < num_shards_x; shard_x++) {
             std::unordered_map<IDevice*, uint32_t> num_txns_per_device = {};
@@ -362,7 +370,8 @@ void MeshCommandQueueBase::enqueue_write_shards_nolock(
                 shard_data_transfer.region(),
                 {},
                 experimental::ShardDataTransferGetPinnedMemory(shard_data_transfer),
-                logical_core_filter);
+                logical_core_filter,
+                experimental::ShardDataTransferGetHostPageStride(shard_data_transfer));
             if (pinned_used) {
                 any_pinned_used.store(true, std::memory_order_relaxed);
             }
@@ -445,21 +454,66 @@ void MeshCommandQueueBase::enqueue_read_shards_nolock(
     std::vector<MemoryPin> memory_pins) {
     // TODO: #17215 - this API is used by TTNN, as it currently implements rich ND sharding API for multi-devices.
     // In the long run, the multi-device sharding API in Metal will change, and this will most likely be replaced.
+
+    // Same as enqueue_write_shard_to_sub_grid: the graph-capture hook is per-thread, and sharded
+    // reads below run on dispatch_thread_pool_ workers, so check it on the calling thread.
+    if (tt::tt_metal::GraphTracker::instance().hook_read_from_device(buffer.get())) {
+        return;
+    }
     ScopedTransferStats transfer_stats(
         *this, HostTransferCategory::BufferReadFastDispatch, shard_device_range(shard_data_transfers));
-    std::unordered_map<IDevice*, uint32_t> num_txns_per_device = {};
+
+    // A sharded read issues a command sequence per core; an interleaved one issues one per device, too few to pay for
+    // the workers on small meshes.
+    const bool fan_out = is_sharded(buffer->device_local_config().sharding_args.buffer_layout());
     bool has_pinned_memory = false;
-    for (const auto& shard_data_transfer : shard_data_transfers) {
+    std::vector<uint32_t> local_shards;
+    local_shards.reserve(shard_data_transfers.size());
+    std::vector<uint32_t> device_ids;
+    for (std::size_t shard_idx = 0; shard_idx < shard_data_transfers.size(); shard_idx++) {
+        const auto& shard_data_transfer = shard_data_transfers[shard_idx];
+        TT_FATAL(
+            experimental::ShardDataTransferGetHostPageStride(shard_data_transfer) == 0,
+            "A host page stride is supported for writes only");
         if (mesh_device_->impl().is_local(shard_data_transfer.shard_coord())) {
-            auto pinned_memory = experimental::ShardDataTransferGetPinnedMemory(shard_data_transfer);
-            has_pinned_memory = has_pinned_memory || pinned_memory != nullptr;
-            this->read_shard_from_device(
-                *buffer,
-                shard_data_transfer.shard_coord(),
-                shard_data_transfer.host_data(),
-                pinned_memory,
-                shard_data_transfer.region(),
-                num_txns_per_device);
+            has_pinned_memory =
+                has_pinned_memory || experimental::ShardDataTransferGetPinnedMemory(shard_data_transfer) != nullptr;
+            local_shards.push_back(static_cast<uint32_t>(shard_idx));
+            if (fan_out) {
+                device_ids.push_back(mesh_device_->impl().get_device(shard_data_transfer.shard_coord())->id());
+            }
+        }
+    }
+    if (!local_shards.empty()) {
+        this->prepare_shard_reads();
+    }
+
+    const auto read_shard = [this, &shard_data_transfers, &buffer](
+                                uint32_t shard_idx, std::unordered_map<IDevice*, uint32_t>& num_txns) {
+        const auto& shard_data_transfer = shard_data_transfers[shard_idx];
+        this->read_shard_from_device(
+            *buffer,
+            shard_data_transfer.shard_coord(),
+            shard_data_transfer.host_data(),
+            experimental::ShardDataTransferGetPinnedMemory(shard_data_transfer),
+            shard_data_transfer.region(),
+            num_txns);
+    };
+    std::unordered_map<IDevice*, uint32_t> num_txns_per_device = {};
+    if (fan_out) {
+        // One count per call, so that the workers don't share a map.
+        std::vector<std::unordered_map<IDevice*, uint32_t>> num_txns_per_call(local_shards.size());
+        dispatch_thread_pool_->parallel_for(device_ids, [&read_shard, &local_shards, &num_txns_per_call](size_t i) {
+            read_shard(local_shards[i], num_txns_per_call[i]);
+        });
+        for (const auto& num_txns : num_txns_per_call) {
+            for (const auto& [device, count] : num_txns) {
+                num_txns_per_device[device] += count;
+            }
+        }
+    } else {
+        for (uint32_t shard_idx : local_shards) {
+            read_shard(shard_idx, num_txns_per_device);
         }
     }
     // With stats on, the end event has to be issued before the wait.

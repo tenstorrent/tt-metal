@@ -92,7 +92,6 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const FormatConfig& formats = params.formats;
 #endif
 #ifndef SPEED_OF_LIGHT
-    const std::uint32_t LOOP_FACTOR        = params.LOOP_FACTOR;
     const std::uint32_t TILE_SIZE_UNPACK_A = params.TILE_SIZE_UNPACK_A;
     const std::uint32_t TILE_SIZE_UNPACK_B = params.TILE_SIZE_UNPACK_B;
     const std::uint32_t num_faces_A        = params.num_faces_A;
@@ -129,6 +128,8 @@ void run_kernel(RUNTIME_PARAMETERS params)
         {
             for (std::uint32_t loop = 0; loop < LOOP_FACTOR; ++loop)
             {
+                // The SrcB bank the producer's unpack init hands to math (clear_src).
+                _perf_unpack_stream_set_valid<false /* set_a */, true /* set_b */, PERF_RUN_TYPE>(1 /* iterations */);
                 for (std::uint32_t k = 0; k < PRODUCER_KT; ++k)
                 {
                     _perf_unpack_stream_set_valid<true /* set_a */, true /* set_b */, PERF_RUN_TYPE>(1 /* iterations */);
@@ -195,7 +196,6 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const FormatConfig& formats = params.formats;
 #endif
 #ifndef SPEED_OF_LIGHT
-    const std::uint32_t LOOP_FACTOR = params.LOOP_FACTOR;
 #endif
 
     {
@@ -213,6 +213,8 @@ void run_kernel(RUNTIME_PARAMETERS params)
         {
             for (std::uint32_t loop = 0; loop < LOOP_FACTOR; ++loop)
             {
+                // Give back the SrcB bank the producer's unpack init hands over, as its math init does (clear_src).
+                _perf_math_stream_clear_valid<false /* clear_a */, true /* clear_b */, PERF_RUN_TYPE>(1 /* iterations */);
                 for (std::uint32_t k = 0; k < PRODUCER_KT; ++k)
                 {
                     if constexpr (REUSE_KT > 1)
@@ -236,7 +238,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
 
                 // Reuse overwrites ADDR_MOD_0..3, which custom_mm's MOP/replay
                 // use, so restore custom_mm before every producer execute.
-                _llk_math_custom_mm_init_<false /* transpose */, CustomMmDestLayout::DenseSplitAcc>(IN0_TILE_R_DIM, REUSE_KT /* producer ct_dim */);
+                _llk_math_custom_mm_init_<false /* transpose */, CustomMmDestLayout::DenseSplitAcc, true /* clear_src */>(IN0_TILE_R_DIM, REUSE_KT /* producer ct_dim */);
 
                 // Producer output starts at DEST row ISRC (dst_index is a tile slot; ISRC=0).
                 _llk_math_custom_mm_<CustomMmDestLayout::DenseSplitAcc, true /* finalize */>(
@@ -279,7 +281,6 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const FormatConfig& formats = params.formats;
 #endif
 #ifndef SPEED_OF_LIGHT
-    const std::uint32_t LOOP_FACTOR    = params.LOOP_FACTOR;
     const std::uint32_t TILE_SIZE_PACK = params.TILE_SIZE_PACK;
     const auto& buffer_Res             = params.buffer_Res;
 #endif
