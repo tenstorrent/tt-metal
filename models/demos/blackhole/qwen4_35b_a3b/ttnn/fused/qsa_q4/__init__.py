@@ -888,6 +888,10 @@ def tails_fit(mesh, lanes: int, npairs: int) -> bool:
     return grid.x >= LOCAL_HEADS + 2 and grid.y >= rows
 
 
+RING_GROUPS = 16  # K2 (RING_POS): ring snapshot groups per user, group = position & 15 (mirrored in the kernels and in qsa_wide.RING_GROUPS)
+RING_DEFINES = [
+    ("RING_POS", "1")
+]  # K-D (D-713): lane-parallel, position-keyed index program (index_tail_reader_norm / writer_norm / writer_rope)
 IDX_DEFINES = [
     ("IDX_PAGED", "1")
 ]  # IDX: the two writers take the cache tile row of every lane from a host-staged u32 vector (``tile_ids``) instead of ring_user * lane_tile_rows + (row >> 5)
@@ -937,8 +941,15 @@ def index_tail4(
     rows_per_user: int = 1,
     build_only: bool = False,
     tile_ids=None,
+    ring_pos: bool = False,
 ):
-    """``tile_ids`` (IDX, default None = the per-user slab above): uint32 ROW_MAJOR [1,1,1,32], the cache tile row (= physical page id) each lane's compressed row is written to;
+    """``ring_pos`` (K2, K-D D-713, default False = every kernel and argument unchanged): ONE lane per core and ALL lanes of all users in this one program (``rows_per_user`` must be 1, ``user_of`` gives
+    the ring / cache user of every lane and repeats for the lanes of one user): the ring tensor is ``[1, users * RING_GROUPS, 32, 128]`` (page group g of user u at index g * users + u, group = position & 15);
+    a lane reads the committed ring from group (P[first lane of its user] - 1) & 15, patches the raw keys of the earlier lanes of its user and its own, writes the result to group P & 15 and writes its
+    compressed cache row only when P & 3 == 3.  A round's lanes may then be rejected after the fact without any rollback (the groups of rejected lanes are never read) and the program time is flat in the
+    rows per user (the lanes run on separate core pairs).  ``qsa_wide`` is the host model.
+
+    ``tile_ids`` (IDX, default None = the per-user slab above): uint32 ROW_MAJOR [1,1,1,32], the cache tile row (= physical page id) each lane's compressed row is written to;
     ``compressed_cache`` is then the PAGED index pool [pages, 1, 32, 128] (any number of pages: a lane writes tile ``tile_ids[lane]``, row ``(P // 4) & 31``; an idle lane's entry is the scratch
     page 0) and the writers are built with ``IDX_PAGED``. The ring is still indexed by the user. ``qsa_block.index_tail`` for this chip: ``heads`` index query heads (pair j < heads takes head j of the query window) and the raw-key ring / pooled
     key / compressed-cache update of the users in ``lanes`` (tile rows of ``projection``; user i = ``lanes[i]``), ONE program that replaces the
@@ -979,20 +990,37 @@ def index_tail4(
     rpu = int(rows_per_user)
     if not 1 <= rpu <= 4:
         raise ValueError(f"rows_per_user must be 1 .. 4 (one ring slot per row), got {rows_per_user}")
+    ring_pos = bool(ring_pos)
+    if ring_pos and (rpu != 1 or user_of is None or not users):
+        raise ValueError("ring_pos: rows_per_user 1 (one lane per core), explicit user_of and at least one lane")
     if user_of is None:
         if users and lanes != list(range(lanes[0], lanes[0] + rpu * users, rpu)):
             raise ValueError("lanes must be consecutive tile rows (rows_per_user apart)")
         user_of = list(range(users))
     user_of = list(user_of)
-    if len(user_of) != users or len(set(user_of)) != users or (users and min(user_of) < 0):
+    if len(user_of) != users or (users and min(user_of) < 0) or (not ring_pos and len(set(user_of)) != users):
         raise ValueError(f"user_of must give one distinct ring / cache user per lane, got {user_of} for lanes {lanes}")
+    if ring_pos:
+        by_user: dict = {}
+        for lane, u in zip(lanes, user_of):
+            by_user.setdefault(u, []).append(lane)
+        if len(set(lanes)) != users or any(
+            ls != list(range(min(ls), min(ls) + len(ls))) for ls in by_user.values()
+        ):  # the kernel patches the lanes user_first .. lane - 1 of a user: they must be its consecutive tile rows, in position order
+            raise ValueError(
+                f"ring_pos: the lanes of a user must be consecutive tile rows, got lanes {lanes} user_of {user_of}"
+            )
+        user_first = {u: min(ls) for u, ls in by_user.items()}
     if users and max(lanes) + rpu > fp.rows_of(projection):
         raise ValueError(f"lanes {lanes} x rows_per_user {rpu} run past the {fp.rows_of(projection)} tile rows")
     if rpu > 1 and any(b - a < rpu for a, b in zip(sorted(lanes), sorted(lanes)[1:])):
         raise ValueError(f"the {rpu} lanes of two users overlap: lanes {lanes}")
-    pool = (
-        max(users, max(user_of) + 1) if users else int(ring.shape[1])
-    )  # no lanes: ring / cache are only passed along (never read or written)
+    if ring_pos:
+        pool = max(user_of) + 1  # ring users (the ring tensor holds RING_GROUPS snapshot groups of them)
+    else:
+        pool = (
+            max(users, max(user_of) + 1) if users else int(ring.shape[1])
+        )  # no lanes: ring / cache are only passed along (never read or written)
     if not query:
         heads = 1
     rows = fp.rows_of(projection)
@@ -1008,13 +1036,20 @@ def index_tail4(
         qb._expect(weight, (1, 1, 1, qb.INDEX_HEAD_DIM), qb.BF16, ttnn.TILE_LAYOUT, label)
     for label, table in (("cos", cos), ("sin", sin), ("block_cos", block_cos), ("block_sin", block_sin)):
         qb._expect(table, (1, 1, rows, qb.ROPE_DIM), qb.BF16, ttnn.TILE_LAYOUT, label)
-    qb._expect(ring, (1, pool, fp.TILE, qb.INDEX_HEAD_DIM), qb.BF16, ttnn.TILE_LAYOUT, "raw-key ring")
+    qb._expect(
+        ring,
+        (1, pool * (RING_GROUPS if ring_pos else 1), fp.TILE, qb.INDEX_HEAD_DIM),
+        qb.BF16,
+        ttnn.TILE_LAYOUT,
+        "raw-key ring",
+    )
     cache_shape = tuple(compressed_cache.shape)
     paged = tile_ids is not None
     if paged:
         _check_tile_ids(ttnn, tile_ids, rows)
     wr_hit = tile_ids if paged else row_hit  # the kv_row_hit slot of the writers carries the tile vector
-    wr_defines = IDX_DEFINES if paged else ()
+    ring_defines = RING_DEFINES if ring_pos else []
+    wr_defines = [*(IDX_DEFINES if paged else ()), *ring_defines]
     if (
         len(cache_shape) != 4
         or (cache_shape[0] != pool and not paged)
@@ -1066,6 +1101,9 @@ def index_tail4(
     )  # key-less pairs: placeholder, never read (lane_count 0)
     count = lambda j: rpu if j < users else 0  # pair j runs lanes lane_of(j) .. + count(j) - 1, all of user user_of[j]
     base_of = lambda j: user_of[j] if j < users else (user_of[0] if users else 0)  # ring / cache user of pair j
+    ring_args = lambda j: (
+        [user_first[user_of[j]] if j < users else 0, pool] if ring_pos else []
+    )  # RING_POS: reader args 14 / 15 = first tile row of this lane's user, users of the ring tensor
     kernels = [
         fp.reader_kernel(
             INDEX_TAIL["reader_norm"],
@@ -1098,10 +1136,12 @@ def index_tail4(
                         count(j),
                         q(j),
                         base_of(j),
+                        *ring_args(j),
                     ],
                 )
                 for j in pairs
             ],
+            defines=ring_defines,
         ),
         fp.compute_kernel(
             qb.INDEX_TAIL["compute_norm"],
@@ -1131,6 +1171,7 @@ def index_tail4(
                         q(j),
                         base_of(j),
                         qb.INDEX_TILES * j,
+                        *([pool] if ring_pos else []),
                     ],
                 )
                 for j in pairs

@@ -438,7 +438,9 @@ class QsaPrefill:
             mask_chunks  # (q, k) chunk of the masked (chunk > 0) SDPA: the mask CBs do not fit L1 at 256 / 256
         )
         self.grid = dev.compute_with_storage_grid_size()
-        self.ring_flat = ttnn.experimental.view(chain.ring, (1, 1, s.users * TILE, s.idx_dim))
+        self.ring_flat = ttnn.experimental.view(
+            chain.ring, (1, 1, int(chain.ring.shape[1]) * TILE, s.idx_dim)
+        )  # K2 (ring_pos): 16 snapshot groups of ``users`` tile sets; otherwise users
         self._prep: dict = self._store.prep
         self.t: dict = {}
 
@@ -1059,10 +1061,20 @@ class QsaPrefill:
             def row_slice(x, a, b):
                 return keep(ttnn.slice(x, (0, 0, a, 0), (1, 1, b, idm), memory_config=DRAM))
 
+            def ring_index(
+                pos,
+            ):  # K2 (ring_pos): the ring after position ``pos`` lives in snapshot group pos & 15; otherwise the user's one ring
+                return ch.ring_index(user, pos) if getattr(ch, "ring_pos", False) else user
+
             def ring_of_user():
                 return keep(
                     ttnn.to_layout(
-                        ttnn.slice(ch.ring, (0, user, 0, 0), (1, user + 1, TILE, idm), memory_config=DRAM),
+                        ttnn.slice(
+                            ch.ring,
+                            (0, ring_index(p0 - 1), 0, 0),
+                            (1, ring_index(p0 - 1) + 1, TILE, idm),
+                            memory_config=DRAM,
+                        ),
                         rm,
                         memory_config=DRAM,
                     )
@@ -1119,7 +1131,9 @@ class QsaPrefill:
             tile4 = keep(ttnn.concat(rows, dim=2, memory_config=DRAM))
             tile32 = keep(ttnn.pad(tile4, [(0, 0), (0, 0), (0, TILE - s.ratio), (0, 0)], 0.0, memory_config=DRAM))
             tile32 = keep(ttnn.to_layout(tile32, tile, memory_config=DRAM))
-            update_rows(self.ring_flat, tile32, user * TILE, self._mask(idm))
+            update_rows(
+                self.ring_flat, tile32, ring_index(p0 + t - 1) * TILE, self._mask(idm)
+            )  # the ring after this chunk's last position
             for x in tmp:
                 ttnn.deallocate(x)
             self._free("rk")

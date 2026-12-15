@@ -171,7 +171,14 @@ def snapshot(
                 else:  # QWEN4_PAGED_IDX: ``ch.idx`` is the pool [pages, 1, 32, 128] addressed by the KV page id; the lane's keys are read through the owner pair's page row (strict: an unmapped block raises)
                     snap[f"qsa_index_keys[{li}]@{d}"] = pidx.read_keys(idx, d // 2, qslot, n // INDEX_RATIO)
                 ring = read(ch.ring, d)  # [1, pool users, 32, 128]
-                snap[f"qsa_index_ring[{li}]@{d}"] = ring.reshape(pu, -1, ring.shape[-1])[qslot].float()
+                if getattr(
+                    ch, "ring_pos", False
+                ):  # K2: [1, 16 snapshot groups x pool users, 32, 128], group g of user u at g * pool + u: the ring AFTER position n - 1
+                    snap[f"qsa_index_ring[{li}]@{d}"] = ring.reshape(-1, pu, ring.shape[-2], ring.shape[-1])[
+                        (n - 1) % 16
+                    ][qslot].float()
+                else:
+                    snap[f"qsa_index_ring[{li}]@{d}"] = ring.reshape(pu, -1, ring.shape[-1])[qslot].float()
     ple = getattr(model.parts, "ple", None)
     lane_ring = getattr(model, "ple_lane", None) if v2 else None
     for d in range(devices):
@@ -221,7 +228,10 @@ def nonowner_max_abs(
             if owners(d):
                 continue
             for name, t in (("kv", ch.kv), ("idx", ch.idx), ("ring", ch.ring)):
-                x = ksp.strip_ones(read(t, d)).float().reshape(pu, -1)[qslot]
+                if name == "ring" and getattr(ch, "ring_pos", False):  # K2: every snapshot group of the lane's slot
+                    x = read(t, d).float().reshape(-1, pu, t.shape[-2] * t.shape[-1])[:, qslot]
+                else:
+                    x = ksp.strip_ones(read(t, d)).float().reshape(pu, -1)[qslot]
                 out[f"{name}[{li}]@{d}"] = float(x.abs().max())
     return out
 

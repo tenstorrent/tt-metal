@@ -71,6 +71,9 @@ void kernel_main() {
         get_arg_val<uint32_t>(12);  // Qwen4: the user of this core's lanes (ring page / cache row set)
     const uint32_t out_first =
         get_arg_val<uint32_t>(13);  // Qwen4: first page of this core's query head in the index query output
+#ifdef RING_POS
+    const uint32_t ring_pool = get_arg_val<uint32_t>(14);
+#endif
     constexpr auto out_args = TensorAccessorArgs<0>();
     constexpr auto ring_args = TensorAccessorArgs<out_args.next_compile_time_args_offset()>();
     constexpr auto cache_args = TensorAccessorArgs<ring_args.next_compile_time_args_offset()>();
@@ -124,6 +127,16 @@ void kernel_main() {
         const uint32_t lane = lane_first + i;
         CircularBuffer(cb_ringw).wait_front(head_tiles);
         {
+#ifdef RING_POS
+            for (uint32_t c = 0; c < head_tiles; ++c) {
+                noc.async_write(
+                    CircularBuffer(cb_ringw),
+                    ring,
+                    ring.get_aligned_page_size(),
+                    {.offset_bytes = c * tile_bytes},
+                    {.page_id = (((positions[lane] & 15) * ring_pool) + ring_user) * head_tiles + c});
+            }
+#else
             for (uint32_t c = 0; c < head_tiles; ++c) {
                 noc.async_write(
                     CircularBuffer(cb_ringw),
@@ -132,6 +145,7 @@ void kernel_main() {
                     {.offset_bytes = c * tile_bytes},
                     {.page_id = ring_user * head_tiles + c});
             }
+#endif
             noc.async_write_barrier();
         }
         CircularBuffer(cb_ringw).pop_front(head_tiles);
@@ -147,6 +161,9 @@ void kernel_main() {
             const uint32_t tile_row = tiles[lane];
 #else
             const uint32_t tile_row = ring_user * lane_tile_rows + (row >> 5);
+#endif
+#ifdef RING_POS
+            if ((positions[lane] & 3) == 3)  // block completion only
 #endif
             for (uint32_t c = rope_tiles; c < head_tiles; ++c) {
                 for (uint32_t half = 0; half < 2; ++half) {

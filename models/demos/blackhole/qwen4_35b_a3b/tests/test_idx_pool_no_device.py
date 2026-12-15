@@ -277,11 +277,11 @@ BASE_SHA = {  # sha256 of the two writers at the P1 tip ba7f5773354
 
 
 def without_idx_paged(text):
-    """The preprocessed kernel with IDX_PAGED undefined: drop ``#ifdef IDX_PAGED`` bodies, keep ``#else`` bodies."""
+    """The preprocessed kernel with IDX_PAGED and RING_POS (K-D K2) undefined: drop ``#ifdef IDX_PAGED`` / ``#ifdef RING_POS`` bodies, keep ``#else`` bodies."""
     out, mode = [], None
     for line in text.splitlines(keepends=True):
         s = line.strip()
-        if s == "#ifdef IDX_PAGED":
+        if s in ("#ifdef IDX_PAGED", "#ifdef RING_POS"):
             mode = "on"
         elif mode and s == "#else":
             mode = "off"
