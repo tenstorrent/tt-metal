@@ -691,7 +691,7 @@ then needs only E_D, E_R and `1 - E_R / E_D`, not these again. Hand-off of run 7
 - Hand-off wording: the daemon marks a claim like "nothing outside X was touched" as false when the run wrote elsewhere
   (run 7556). List the paths written outside the task folder instead, in each hand-off.
 
-## 21:45 PST 12-14 (run 7601): the matched forward ended; rows read, sent, packet file added, box cleaned
+## 21:37 PST 12-14 (run 7601): the matched forward ended; rows read, sent, packet file added, box cleaned
 
 The task is finished: nothing of it runs anywhere. Hand-off of run 7601: `done`.
 
@@ -715,13 +715,15 @@ The task is finished: nothing of it runs anywhere. Hand-off of run 7601: `done`.
   (16:33:24 PST), quiet row `aiclk=800-800MHz/x32 aiclk_end=800-800MHz/x32`, broker record `pre-job: none`; wrapper
   `arm1870p.sh` under the kit's `job.sh` and `quiet.sh`, env file `job.env`; both scripts only `cat`
   `/sys/class/tenstorrent/*/tt_aiclk`. Broker log sha256 917d0608e8be9b3b... Progress note `ROWS voice matched ref`
-  posted. Obligation o926 already reads `received`; one progress line filed (21:40 PST).
+  posted. Obligation o926 already reads `received`; one progress line filed (about 21:36 PST; its text says 21:40).
 - Packet: `cpu-ref/MATCHED-REF.md` (rows, what was fed, reading) and `cpu-ref/matched-R/{matched.json,
   matched-start.json, rows-local.json, rows-local.txt}`; `gen1870.py` appends MATCHED-REF.md to the README (381 lines);
   `gen1870.py --all` at 21:35 PST, SHA256SUMS 382 files, `sha256sum -c` all OK. The packet is not resent.
-- yyz2-d26u08: `/home/smarton/fasth3-t1870/dump-p1` and `ref-match-R-s42` removed at 21:38 PST after the forward's hash
+- yyz2-d26u08: `/home/smarton/fasth3-t1870/dump-p1` and `ref-match-R-s42` removed at about 21:36 PST after the forward's hash
   read equal on both ends (no process of ours there: 0 `ref1870.py`); ledger 10697 closed. The folder
   `/home/smarton/fasth3-t1870` itself stays under ledger 10312 (ends 2026-12-21).
 - Paths written outside the task folder in this run: `/home/smarton/fasth3/data/flash-fl-voice-cpu-ref/match-R/`
   (the pulled forward and its records), `/home/smarton/fasth3/data/flash-fl-voice-packet/` (cpu-ref/MATCHED-REF.md,
   cpu-ref/matched-R/ 4 files, README.md, index/, SHA256SUMS rewritten). Nothing in /tmp.
+- Box seconds: job 383 was booked twice on 12-14 (16:33:36 PST by the send kit, 16:42:48 PST by hand in an earlier
+  run); a line of -102 s (21:37 PST) takes the second booking back.
