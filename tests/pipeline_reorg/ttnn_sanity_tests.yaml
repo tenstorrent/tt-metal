@@ -400,9 +400,9 @@
   owner_id: U0976495SLU # Nikola Ostojic
 
 # ---------------------------------------------------------------------------------------------
-# Quasar simulator coverage. Every entry runs on the two-compute-node grid,
-# TT_METAL_CORE_GRID_OVERRIDE_TODEPRECATE="3,2"; the generated suites are executed with the `-m emulator`
-# switch.
+# Quasar simulator coverage. Every entry except the tier-1 one runs on the two-compute-node grid,
+# TT_METAL_CORE_GRID_OVERRIDE_TODEPRECATE="3,2", and the generated suites other than tier-1 are executed with the
+# `-m emulator` switch.
 #
 # See tests/pipeline_reorg/ttsim-skip-list.yaml for the tests currently excluded from these runs.
 #
@@ -467,6 +467,38 @@
   skus:
     sim_quasar:
       timeout: 15
+  team: ttnn
+  budget_type: sanity
+  owner_id: U084B1CES7M # Borys Bradel
+
+- name: "ttnn quasar vad variant ops"
+  cmd: >-
+    TTNN_GRAPH_OPS_UINT32_AS_INT32=1 TTNN_GRAPH_OPS_BF8_AS_BF16=1 TT_METAL_CORE_GRID_OVERRIDE_TODEPRECATE="3,2" pytest --timeout 600 -v -n 0 -m emulator models/experimental/ops/quasar/tests/vad_variant_ops/
+  skus:
+    sim_quasar:
+      timeout: 15
+  team: ttnn
+  budget_type: sanity
+  owner_id: U084B1CES7M # Borys Bradel
+
+- name: "ttnn quasar oft ops"
+  cmd: >-
+    TTNN_GRAPH_OPS_UINT32_AS_INT32=1 TTNN_GRAPH_OPS_BF8_AS_BF16=1 TT_METAL_CORE_GRID_OVERRIDE_TODEPRECATE="3,2" pytest --timeout 600 -v -n 0 -m emulator models/experimental/ops/quasar/tests/oft_ops/
+  skus:
+    sim_quasar:
+      timeout: 25
+  team: ttnn
+  budget_type: sanity
+  owner_id: U084B1CES7M # Borys Bradel
+
+# The tier-1 single-device cases are sized for the full Quasar grid, so this entry runs all of them on it, without
+# the two-node grid override or -m emulator.
+- name: "ttnn quasar tier1 single-device ops"
+  cmd: >-
+    pytest --timeout 600 -v -n 0 models/experimental/ops/quasar/tests/tier1_ops/single_device/
+  skus:
+    sim_quasar:
+      timeout: 45
   team: ttnn
   budget_type: sanity
   owner_id: U084B1CES7M # Borys Bradel
