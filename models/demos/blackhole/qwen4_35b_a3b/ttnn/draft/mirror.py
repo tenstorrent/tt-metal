@@ -270,8 +270,8 @@ class DraftMirror:
             outs.append(o)
         return allreduce(outs, "fp32")
 
-    def propose(self, hid, anchors, k):
-        """hid [lanes, 8, hidden]; returns [lanes, k] proposed ids (row j = 1..k of the block)."""
+    def selector_tables(self, hid, anchors, k):
+        """hid [lanes, 8, hidden] -> (cand [B*k, topk] ids, unary [B*k, topk], trans [B*k, pred, cand]): the device-comparable intermediates."""
         c, dt, B = self.cfg, self.dt, self.lanes
         rows = hid[:, 1 : 1 + k].reshape(B * k, c.hidden)
         cand = torch.zeros(B * k, c.topk, dtype=torch.long)
@@ -297,7 +297,13 @@ class DraftMirror:
         sc = self.gather_rows("succ_cb", cand.reshape(-1)).view(B * k, c.topk, -1)
         ctx = (pc.float() * hp[:, None, :].float()).to(dt)
         trans = torch.einsum("lpr,lcr->lpc", ctx.float(), sc.float()).to(dt)
-        scores = unary[:, None, :] + trans.float()  # [B*k, pred, cand]
+        return cand, unary, trans.float()
+
+    def propose(self, hid, anchors, k):
+        """hid [lanes, 8, hidden]; returns [lanes, k] proposed ids (row j = 1..k of the block)."""
+        B = self.lanes
+        cand, unary, trans = self.selector_tables(hid, anchors, k)
+        scores = unary[:, None, :] + trans  # [B*k, pred, cand]
         out = torch.zeros(B, k, dtype=torch.long)
         for u in range(B):
             i = int(scores[u * k, 0].argmax())
