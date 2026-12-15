@@ -1446,7 +1446,7 @@ static_assert(false, "non supported ROUTING_MODE with UDM: " TOSTRING(ROUTING_MO
 
 #else  // UDM_MODE not defined - use default non-UDM headers
 
-#if ((ROUTING_MODE & (ROUTING_MODE_1D | ROUTING_MODE_ALL_TO_ALL)) != 0)
+#if ((ROUTING_MODE & ROUTING_MODE_ALL_TO_ALL) != 0)
 // All-to-all: every device is 1 hop away; no routing buffers needed.
 // Use AllToAllPacketHeader which carries state for both stateful linear and mesh APIs.
 #define PACKET_HEADER_TYPE tt::tt_fabric::AllToAllPacketHeader
