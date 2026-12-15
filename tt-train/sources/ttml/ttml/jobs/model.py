@@ -72,8 +72,12 @@ class ModelProvider(Protocol):
 
     Attributes:
         tokenizer: What the data is tokenized with; None when the model ships none.
-        base_model: Optional base model identifier recorded by downstream checkpoint/export integrations.
-        exports_hf: Whether ``build()`` provides an ``hf_spec`` for HF/PEFT export.
+        base_model: The base model's name in checkpoints (``adapter_config.json``, ``trainer_state.json``); may be
+            None for non-HF providers using ``tt`` checkpoints.
+        exports_hf: Whether ``build()`` gives an ``hf_spec``, which the ``peft`` and ``hf`` formats need. Such a
+            provider also gives, with no device, ``hf_source_dir`` (the HF directory whose config and tokenizer files
+            an ``hf`` checkpoint copies) and ``hf_spec(parameter_names)``, which ``ttml.jobs.export`` writes a
+            ``tt`` checkpoint by.
     """
 
     tokenizer: Any
@@ -218,10 +222,18 @@ class HfModelProvider:
         self.base_model = settings.name.strip()
         self.vocab_size: Optional[int] = getattr(self.spec.config, "vocab_size", None)
 
+    @property
+    def hf_source_dir(self) -> str:
+        return self.directory
+
+    def hf_spec(self, parameter_names: Any) -> Any:
+        """The declarative HF spec for this model's parameters, from its config, with no device."""
+        return self.spec.model_cls.hf_spec(self.spec.config, parameter_names)
+
     def build(self) -> BuiltModel:
         from ttml.models import from_hf
 
-        built = from_hf(self.spec)
+        built = from_hf(self.spec, fsdp=self.mesh.fsdp_replicate if self.mesh.fsdp else None)
         return BuiltModel(built.model, built.base, built.hf_spec, hf_source_dir=self.directory)
 
 

@@ -23,7 +23,7 @@
       runner_type: default        # memory_efficient: gradient checkpointing
       embedding_placement: vocab_parallel  # optional TP embedding layout (defaults to vocab_parallel for tied Llama)
       max_sequence_length: 64
-    device_config: {mesh_shape: [1, 1], enable_ddp: false, enable_tp: false}
+    device_config: {mesh_shape: [1, 1], enable_ddp: false, enable_fsdp: false, enable_tp: false}
 
 ``training_config``, ``transformer_config``, and ``device_config`` are validated with strict Pydantic ``Block``
 schemas (unknown keys refused; ``training_config.model_config`` YAML files may retain legacy from-scratch architecture
@@ -484,15 +484,17 @@ def _multi_rank_active() -> bool:
 
 def read_device(yaml_config: Mapping[str, Any]) -> Any:
     """``device_config``, validated with :class:`DeviceConfigBlock` and converted to ``ttml.common.config.DeviceConfig``:
-    data parallel (``enable_ddp``), with tensor parallel (``enable_tp``) or not. Unsupported parallelisms are refused
-    here before constructing C++ ``DeviceConfig`` or opening a device."""
+    data parallel (``enable_ddp``), with tensor parallel (``enable_tp``) or not, or FSDP (``enable_fsdp``, with
+    ``fsdp_replicate_params``). Unsupported parallelisms are refused here before constructing C++ ``DeviceConfig`` or
+    opening a device."""
     from ttml.common.config import DeviceConfig
     from ttml.common.utils import build_mesh
 
     raw_dc = yaml_config.get("device_config")
     parsed = read_block(DeviceConfigBlock, {} if raw_dc is None else raw_dc, "device_config")
     refused = {
-        "device_config.enable_fsdp": parsed.enable_fsdp,
+        "device_config.enable_ddp with enable_fsdp (HSDP)": parsed.enable_ddp and parsed.enable_fsdp,
+        "device_config.enable_tp with enable_fsdp": parsed.enable_tp and parsed.enable_fsdp,
         "device_config.enable_cp": parsed.enable_cp or parsed.cp_sharding is not None or parsed.cp_reuse_forward_kv,
         "device_config.enable_sp": parsed.enable_sp,
         "device_config.moe_axis": parsed.moe_axis >= 0,
@@ -502,10 +504,10 @@ def read_device(yaml_config: Mapping[str, Any]) -> Any:
         raise ValueError(f"ttml.jobs doesn't run {', '.join(on)} yet")
 
     total = parsed.mesh_shape[0] * parsed.mesh_shape[1]
-    if total > 1 and not (parsed.enable_ddp or parsed.enable_tp):
+    if total > 1 and not (parsed.enable_ddp or parsed.enable_tp or parsed.enable_fsdp):
         raise ValueError(
             f"device_config.mesh_shape {list(parsed.mesh_shape)} opens {total} devices with no parallelism enabled: "
-            "set enable_ddp or enable_tp"
+            "set enable_ddp, enable_fsdp or enable_tp"
         )
 
     dc_dict: dict[str, Any] = {

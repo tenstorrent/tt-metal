@@ -380,7 +380,7 @@ def test_unsupported_parallelisms_and_cp_keys_refused_before_cpp_device_config(t
         is False
     )
     for dc, pat in [
-        ({"mesh_shape": [1, 2], "enable_fsdp": True}, "doesn't run device_config.enable_fsdp yet"),
+        ({"mesh_shape": [1, 2], "enable_fsdp": True}, "LoRA under FSDP isn't supported yet"),
         ({"mesh_shape": [1, 2], "enable_cp": True}, "doesn't run device_config.enable_cp yet"),
         ({"enable_cp": False, "cp_reuse_forward_kv": True}, "doesn't run device_config.enable_cp yet"),
         ({"enable_cp": True, "cp_sharding": "bogus"}, "doesn't run device_config.enable_cp yet"),
