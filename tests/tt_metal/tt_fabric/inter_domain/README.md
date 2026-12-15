@@ -1,0 +1,142 @@
+# Inter-domain fabric tests
+
+`test_inter_domain.cpp` runs two fabric domains in one `tt-run` MPI job, one MPI sub-context per domain, and sends
+traffic between them over the cables that link the domains. `run_inter_domain_sanity.sh` is the only supported
+launcher: it writes the rank bindings, starts the job, splits the output per rank and domain, and runs `tt-triage` on a
+hang.
+
+## Build
+
+```bash
+cmake --build build --target fabric_unit_tests
+```
+
+The launcher runs `$TT_METAL_HOME/build/test/tt_metal/tt_fabric/fabric_unit_tests`, so `TT_METAL_HOME` must be set and
+`build` must point at the tree you built. `tt-run` must be on `PATH` (the tt-metal Python environment).
+
+Running the binary directly (without `tt-run`) skips every `InterDomain.*` case with "needs two MPI sub-contexts".
+gtest counts a skip as a pass, so a direct run proves nothing.
+
+## Launch
+
+```bash
+./tests/tt_metal/tt_fabric/inter_domain/run_inter_domain_sanity.sh [--hosts <host,...>] <devices A> <devices B> [MGD A] [MGD B]
+```
+
+`<devices>` lists one domain's device ids. `,` separates devices of one rank, `:` meshes of one domain, `/` host ranks of
+one mesh. The MGD for each domain must describe that shape. `MGD A` defaults to the P150 descriptor and `MGD B` to
+`MGD A`. Relative MGD paths resolve against `TT_METAL_HOME`.
+
+| Topology | Command |
+| --- | --- |
+| 2 chips, 1-chip domains | `run_inter_domain_sanity.sh 0 1` |
+| 4 chips, two 1x2 domains | `run_inter_domain_sanity.sh 0,1 2,3 tt_metal/fabric/mesh_graph_descriptors/p300_mesh_graph_descriptor.textproto` |
+| 4 chips, two meshes per domain | `run_inter_domain_sanity.sh 0:1 2:3 tests/tt_metal/tt_fabric/inter_domain/mesh_graph_descriptors/dual_1x1_domain.textproto` |
+| 4 chips, one mesh over 2 host ranks | `run_inter_domain_sanity.sh 0/1 2:3 tests/tt_metal/tt_fabric/inter_domain/mesh_graph_descriptors/one_2x1_two_hosts_domain.textproto tests/tt_metal/tt_fabric/inter_domain/mesh_graph_descriptors/dual_1x1_domain.textproto` |
+| 2 machines | `run_inter_domain_sanity.sh --hosts hostA,hostB 0 0` |
+
+`--hosts` names one host per world rank: domain A's ranks, then domain B's, each in mesh then host-rank order. Device
+ids are local to each rank's host, and `TT_METAL_HOME` and the MGDs must be at the same path on every host. The CI
+invocations are in `tests/pipeline_reorg/fabric_tests.yaml` (`BH fabric inter-domain sanity`).
+
+Before launching, check that the device ids exist and are linked as the MGD says (`tt-smi -ls`), and that no other job
+holds them.
+
+### Test cases
+
+Select with `TEST` (a gtest pattern under `InterDomain.`, default `Sanity`). `RelayingPlanes` skips unless one of its
+knobs below is set.
+
+| Case | What it checks |
+| --- | --- |
+| `Sanity` | Every chip sends to every peer-domain chip, one program at a time; every payload arrives intact. |
+| `AllPairs` | The same sends, launched together in waves. |
+| `AllAtOnce` | Every cable's exit chip sends to every peer chip at once; also reads router telemetry and checks that each intra-domain link forwarded exactly the packets VC2's Y-then-X routing predicts. |
+| `RelayingPlanes` | Routing plane mismatch: every routed port, live or relaying into a live one, carries streams into the peer domain intact; with bandwidth telemetry, a last round of single probes checks which plane each lands on. |
+
+### Environment
+
+| Variable | Default | Effect |
+| --- | --- | --- |
+| `TEST` | `Sanity` | gtest filter suffix. |
+| `OUT` | `mktemp -d` | Log directory. |
+| `TIMEOUT` | `600` | `tt-run --job-timeout`, seconds. `tt-triage` runs 30 s before it. |
+| `TT_INTER_DOMAIN_FABRIC` | `FABRIC_2D` | `FabricConfig` name, e.g. a torus config. |
+| `TT_INTER_DOMAIN_ROUNDS` | `2` | Connect / send / verify / disconnect rounds per case. |
+| `TT_INTER_DOMAIN_DEADLINE_S` | `30` | Per-round wait for received data and idle routers. |
+| `INTER_DOMAIN` | `1` | Value of `TT_METAL_FABRIC_INTER_DOMAIN`. |
+| `TCP_INTERFACE` | `lo` without `--hosts`, else unset | Passed to `tt-run --tcp-interface`. |
+| `TT_METAL_CACHE` | `~/.cache/tt-metal-cache` | JIT cache root; each world rank builds in `<root>/r<rank>`, reused across runs. Two runs at once on one host need different roots, and with `--hosts` the root must be at the same path on every host. |
+| `TT_METAL_FABRIC_INTER_DOMAIN_DOWN_PLANES` | unset | `RelayingPlanes`: planes whose inter-domain links are taken down, e.g. `2,3` with 4 links per chip pair. Each end numbers its planes in its own channel order, so the value names the same cable at both ends only where the wiring keeps that order (a Galaxy); a cross-wired P300 QuietBox reverses it. |
+| `TT_INTER_DOMAIN_ROUTING_PLANES_<domain>` | unset | Every case: domain 0 or 1 routes on this many planes (1 to 255); `RelayingPlanes` runs scenarios 3 and 4 with it. |
+| `TT_INTER_DOMAIN_AS_FOUND` | unset | `RelayingPlanes` with `1`: the topology's own mismatches, no knob. |
+| `TT_INTER_DOMAIN_EXPECT_Z_AUX` | unset | `RelayingPlanes` with `1`: a Z aux link must relay a stream. |
+| `TT_METAL_ENABLE_FABRIC_MESH_PASS_THROUGH` | unset | Set (any value): VC1 pass-through on any graph. |
+| `TT_METAL_FABRIC_TELEMETRY` | `chips=all;eth=all;erisc=all;stats=BANDWIDTH` when `TEST` can select `AllAtOnce`, else unset | `AllAtOnce` and the `RelayingPlanes` probes read router bandwidth telemetry; the full set overflows the router binary. |
+
+Without `TT_METAL_ENABLE_FABRIC_MESH_PASS_THROUGH`, the fabric builder selects VC1 pass-through only when an MGD's
+meshes are more than one inter-mesh hop apart (the quad descriptors). With pass-through, `Sanity` and `AllPairs` send
+from each mesh over every cable of its inter-mesh component, not only its own mesh's and its neighbours'.
+
+CI also sets `TIMEOUT=150 TT_METAL_OPERATION_TIMEOUT_SECONDS=60` so a hang ends inside the CI job timeout with logs.
+
+### On a Slurm cluster
+
+The launcher has no Slurm logic: run it inside a batch job on hosts the job holds. Batch-only partitions (on Exabox,
+`bh_110a_sc16`) refuse `salloc` and a standalone `srun`, and accept only `sbatch` with a topology request and a `--time`
+within the partition's `MaxTime` (6 h). Commands inside the batch script, `srun` steps included, run normally.
+
+Write a job script; the batch script runs on the job's first host:
+
+```bash
+#!/bin/bash
+#SBATCH --output=inter_domain_%j.out
+set -u
+source "$TT_METAL_HOME/python_env/bin/activate"
+cd "$TT_METAL_HOME"
+export OUT=/data/$USER/inter_domain/$SLURM_JOB_ID TIMEOUT=1200
+./tests/tt_metal/tt_fabric/inter_domain/run_inter_domain_sanity.sh <devices A> <devices B> [MGD A] [MGD B]
+```
+
+Submit it from the login node with `TT_METAL_HOME` exported (sbatch passes the submitting environment):
+
+```bash
+sbatch -p bh_110a_sc16 --tt-topo-type=<topology> --time=00:30:00 inter_domain.sbatch
+```
+
+- `<topology>` must be one Fabric Manager knows for the partition; it picks the hosts.
+- Set `OUT` on shared storage. The default `mktemp -d` lands in `/tmp`, which the cluster cleans when the job ends.
+- Keep `TIMEOUT` at least a few minutes under `--time`. At the time limit Slurm sends SIGTERM and SIGKILL 30 s later,
+  so a run that reaches it loses `triage.log` and the per-rank logs.
+- For ranks on more than one host, pass one host per world rank and the inter-host NIC. With one rank per host, that is
+  the job's host list:
+  `export TCP_INTERFACE=<nic>` and `--hosts "$(scontrol show hostnames "$SLURM_JOB_NODELIST" | paste -sd,)"`.
+  Ranks can only reach hosts the job holds. `tt-triage` runs on the first host's devices only.
+- Do not reset one Galaxy with `tt-smi -r`; recover with `tools/scaleout/exabox/recover.sh`.
+- `tt-sbatch test --mode single` runs a cmd file that calls the launcher the same way; pass
+  `-p bh_110a_sc16 --topo-type <topology>` and set `OUT="$TEST_OUT_DIR"`.
+
+Check the result with `sacct -j <jobid>`, `inter_domain_<jobid>.out`, and the files in `OUT` (see Verify).
+
+## Verify
+
+A run passes only if all of these hold:
+
+1. The script exits 0 and prints `domain 0 (...), domain 1 (...) rc=0, logs in <OUT>`.
+2. Every `<OUT>/r<rank>.log` has `[  PASSED  ]` for each selected case and no `[  FAILED  ]` or `[  SKIPPED ]`.
+3. Each round logs `domain <d> mesh <m> round <r>: checked <n> sends` with `n > 0` on every rank.
+4. For `AllAtOnce` on a domain of more than one chip, each round logs `... <n> links match VC2's routes ...` with
+   `n > 0`.
+
+On failure the script prints the failing ranks (`failed rank <r>: domain .. mesh .. (host rank .., devices ..)`),
+untagged `tt-run` output, and both domain logs. Files in `<OUT>`:
+
+| File | Contents |
+| --- | --- |
+| `ttrun.log` | Raw `tt-run` output. |
+| `r<rank>.log`, `d0.log`, `d1.log` | Output per world rank and per domain. |
+| `triage.log` | `tt-triage` of this host's devices, written only if the job was still running 30 s before `TIMEOUT`. |
+| `d0.yaml`, `d1.yaml`, `mapping.yaml`, `rankfile` | Generated rank bindings and MPI placement. |
+
+Corrupt payloads log `chip <node> from asic <asic>: packet <i>: <kind>`. Report the command, the topology, `rc`, the
+failing ranks, and the first error in each failing rank's log; attach `triage.log` for a hang.
