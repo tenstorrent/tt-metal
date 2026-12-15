@@ -17,6 +17,10 @@
 // output tiles, the second time with L1 accumulation on (out = 2 x in).
 // LTA (host define): in0 / out0 are resident L1 tensors read through LocalTensorAccessor, with no DFBs and no DM
 // kernels; one run of num_tiles / tiles_per_section full sections (mode is ignored).
+// 30 (host define MID) = compute -> compute: per section, in0 -> copy -> pack -> the self-loop DFB mid, then
+// mid -> copy -> pack -> out0, re-initing copy and pack for each DFB.
+// SCRATCH (host define): the source is a compute Scratchpad that the unpack thread fills with pad_value(i) (no in0,
+// no reader); one run of num_tiles / tiles_per_section sections to out0 (mode is ignored).
 
 #include <cstdint>
 
@@ -27,6 +31,7 @@
 #include "api/compute/experimental/2_0/tile_move_copy.h"
 #include "api/dataflow/dataflow_buffer.h"
 #include "api/llk_operand_from_tokens.h"
+#include "api/scratchpad.h"
 #include "api/tensor/local_tensor_accessor.h"
 #include "experimental/kernel_args.h"
 
@@ -111,7 +116,39 @@ void copy_sections(DfbIn& in, DfbOut& out) {
     }
 }
 
-#ifdef LTA
+#if defined(SCRATCH)
+// Element i of the scratchpad (bf16 bits): a normal value in +-[1, 2), so the FPU copy is exact. Host: datacopy gtest.
+constexpr std::uint16_t pad_value(std::uint32_t i) { return ((i >> 7) & 1) << 15 | 0x3F80 | (i & 0x7F); }
+
+void kernel_main() {
+    using Pad = LLKOperandFrom<scratch::pad>;
+    using Out0 = LLKOperandFrom<dfb::out0>;
+    constexpr std::uint32_t num_tiles = get_arg(args::num_tiles);
+    static_assert(num_tiles % TPS == 0);
+    Scratchpad<std::uint16_t> pad(scratch::pad);
+    DataflowBuffer out0(dfb::out0);
+#ifdef UCK_CHLKC_UNPACK
+    for (std::uint32_t i = 0; i < num_tiles * 1024; ++i) {
+        pad[i] = pad_value(i);
+    }
+    asm volatile("fence" ::: "memory");  // the stores land before the unpacker reads them
+#endif
+    const Pad in = pad.operand<Pad>();
+    ckernel::compute_kernel_hw_startup(in, out0.template back<Out0>());
+    copy_init(in);
+    ex::pack_init(out0.template back<Out0>());
+    for (std::uint32_t i = 0; i < num_tiles; i += TPS) {
+        out0.reserve_back(TPS);
+        ckernel::tile_regs_acquire();
+        copy_block<TPS>(in, i);
+        ckernel::tile_regs_commit();
+        ckernel::tile_regs_wait();
+        ex::pack_block<TPS, 1>(out0.template back<Out0>(), 0);
+        ckernel::tile_regs_release();
+        out0.push_back(TPS);
+    }
+}
+#elif defined(LTA)
 void kernel_main() {
     using In0 = LLKOperandFrom<tensor::in0>;
     using Out0 = LLKOperandFrom<tensor::out0>;
@@ -172,6 +209,22 @@ void kernel_main() {
         DataflowBuffer out1(dfb::out1);
         copy_sections<num_tiles / 2, In0, Out0>(in0, out0);
         copy_sections<num_tiles / 2, In1, Out1>(in1, out1);
+#endif
+    } else if constexpr (mode == 30) {
+#ifdef MID
+        using MidOut = LLKOperandFrom<dfb::mid_out>;
+        using MidIn = LLKOperandFrom<dfb::mid_in>;
+        DataflowBuffer mid_out(dfb::mid_out);
+        DataflowBuffer mid_in(dfb::mid_in);
+        static_assert(num_tiles % TPS == 0);
+        for (std::uint32_t i = 0; i < num_tiles / TPS; ++i) {
+            copy_init(in0.template front<In0>());
+            ex::pack_init(mid_out.template back<MidOut>());
+            copy_section<TPS, In0, MidOut>(in0, mid_out);
+            copy_init(mid_in.template front<MidIn>());
+            ex::pack_init(out0.template back<Out0>());
+            copy_section<TPS, MidIn, Out0>(mid_in, out0);
+        }
 #endif
     } else if constexpr (mode == 20) {
         copy_sections<num_tiles, In0, Out0, /*RELU=*/true>(in0, out0);

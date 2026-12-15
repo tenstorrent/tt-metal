@@ -16,6 +16,9 @@
 // Quasar-only for now (not yet run on Blackhole).
 // _relu / _l1acc: S2 with the pack features: ReLU (negatives -> 0) and L1 accumulation (each section packed twice,
 // out = 2 x in).
+// _loop: S2 through a compute self-loop DFB (compute -> compute: in -> compute -> mid -> compute -> out), mid one
+// section deep so it wraps every section. _scratch: S2 (two sections) copied out of a compute Scratchpad the unpack
+// thread fills (Scratchpad::operand as the unpack source). Both Quasar-only.
 
 #include "quasar_2_0_test_common.hpp"
 
@@ -31,6 +34,8 @@ struct CopyCase {
     bool fp32_in = false;    // Float32 L1 in and out (fp32 Dest only)
     bool lta = false;        // operands via LocalTensorAccessor instead of DFBs
     std::uint32_t pack = 0;  // kernel mode for a pack feature: 20 = ReLU, 21 = L1 accumulation
+    bool loop = false;       // through a compute self-loop DFB (kernel mode 30)
+    bool scratch = false;    // source: a compute Scratchpad (no in DFB)
     int family = -1;         // >= 0: a topology case FAMILIES[family] with threads r / c / w (S is unused)
     std::uint8_t r = 1, c = 1, w = 1;
 };
@@ -66,6 +71,8 @@ std::string copy_case_name(const ::testing::TestParamInfo<CopyCase>& info) {
            (c.lta          ? "_lta"
             : c.pack == 20 ? "_relu"
             : c.pack == 21 ? "_l1acc"
+            : c.loop       ? "_loop"
+            : c.scratch    ? "_scratch"
                            : "");
 }
 
@@ -97,6 +104,8 @@ std::vector<CopyCase> copy_cases() {
     for (std::uint32_t pack : {20u, 21u}) {
         cases.push_back({.s = 2, .full_sync = false, .fp32 = false, .pack = pack});
     }
+    cases.push_back({.s = 2, .full_sync = false, .fp32 = false, .loop = true});
+    cases.push_back({.s = 2, .full_sync = false, .fp32 = false, .scratch = true});
     return cases;
 }
 
@@ -104,7 +113,7 @@ std::vector<CopyCase> copy_cases() {
 std::vector<CopyCase> bh_copy_cases() {
     std::vector<CopyCase> cases;
     for (const CopyCase& c : copy_cases()) {
-        if (c.family < 0 && c.s != 7 && c.pack == 0) {
+        if (c.family < 0 && c.s != 7 && c.pack == 0 && !c.loop && !c.scratch) {
             cases.push_back(c);
         }
     }
@@ -154,6 +163,12 @@ void run_copy_case(distributed::MeshDevice& device, const CopyCase& c) {
     if (c.pack != 0) {
         mode = c.pack;
     }
+    if (c.loop) {
+        mode = 30;
+    }
+    if (c.scratch) {
+        n = 2 * tps;
+    }
     const Family* fam = c.family >= 0 ? &FAMILIES[c.family] : nullptr;
     if (fam) {
         // A compute op covers its whole share of a block: the block on a BLOCKED side and on ALL facing a BLOCKED
@@ -182,6 +197,8 @@ void run_copy_case(distributed::MeshDevice& device, const CopyCase& c) {
         io.full_sync = c.full_sync;
         io.fp32_l1 = c.fp32_in;
         io.lta = c.lta;
+        io.mid_depth = c.loop ? tps : 0;
+        io.scratch_tiles = c.scratch ? n : 0;
         const std::uint32_t halves = c.fp32_in ? 2 : 1;  // uint16 halves per element
         if (fam) {
             io.threads = c.c;
@@ -200,13 +217,24 @@ void run_copy_case(distributed::MeshDevice& device, const CopyCase& c) {
         for (std::uint32_t p = 0; p < pairs; ++p) {
             // Early returns move only what the kernel consumes and packs: a DFB left with entries hangs the DM kernels.
             const std::uint32_t in_tiles = skip == 0 ? n / pairs : skip == 3 ? 2 * tps : 0;
-            io.inputs.push_back(random_tiles(halves * in_tiles, 100 * c.s + 10 * run + p));
             io.out_tiles.push_back(skip == 0 ? (all ? n * threads : n / pairs) : skip == 3 ? tps : 0);
-            io.in_depth.push_back(fam ? 32 : 2 * tps);
             io.out_depth.push_back(fam ? 32 : 2 * tps);
+            if (c.scratch) {
+                continue;  // no in DFB: the kernel fills the scratchpad
+            }
+            io.inputs.push_back(random_tiles(halves * in_tiles, 100 * c.s + 10 * run + p));
+            io.in_depth.push_back(fam ? 32 : 2 * tps);
         }
         const std::vector<Tiles> outs = run_program(device, io);
         if (skip != 0) {
+            continue;
+        }
+        if (c.scratch) {
+            Tiles want(n * TILE_ELEMS);
+            for (std::uint32_t i = 0; i < want.size(); ++i) {
+                want[i] = ((i >> 7) & 1) << 15 | 0x3F80 | (i & 0x7F);  // pad_value in datacopy_2_0_quasar.cpp
+            }
+            EXPECT_TRUE(tiles_equal(outs[0], want));
             continue;
         }
         for (std::uint32_t p = 0; p < pairs; ++p) {

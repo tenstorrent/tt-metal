@@ -10,6 +10,8 @@
 // (test_quasar_2_0_datacopy.cpp).
 // ProgramIo::lta: no DM kernels and no DFBs; every input and output is a resident L1 tensor (one shard on the node)
 // bound to the compute kernel as tensor::in<i> / tensor::out<i>, read through LocalTensorAccessor::operand<>().
+// ProgramIo::mid_depth: a compute self-loop DFB `mid` (pack -> unpack inside the compute kernel), bound as producer
+// dfb::mid_out and consumer dfb::mid_in. ProgramIo::scratch_tiles: a compute-only Scratchpad `pad` (scratch::pad).
 
 #pragma once
 
@@ -96,7 +98,9 @@ struct ProgramIo {
     DFBAccessPattern out_pattern = DFBAccessPattern::STRIDED;
     DFBAccessPattern reader_pattern = DFBAccessPattern::STRIDED;
     DFBAccessPattern writer_pattern = DFBAccessPattern::STRIDED;
-    std::uint32_t entry_tiles = 1;  // tiles per entry of every DFB (a DM call moves whole entries)
+    std::uint32_t entry_tiles = 1;    // tiles per entry of every DFB (a DM call moves whole entries)
+    std::uint32_t mid_depth = 0;      // > 0: entries of the compute self-loop DFB `mid`
+    std::uint32_t scratch_tiles = 0;  // > 0: tiles of the compute Scratchpad `pad`
 };
 
 // Builds and runs one program, returns one tile stream per output DFB.
@@ -169,6 +173,16 @@ inline std::vector<Tiles> run_program(distributed::MeshDevice& mesh_device, cons
     compute.compiler_options.defines["NUM_OUT"] = std::to_string(io.out_tiles.size());
     if (io.lta) {
         compute.compiler_options.defines["LTA"] = "1";
+    }
+    std::vector<ScratchpadSpec> scratchpads;
+    if (io.scratch_tiles != 0) {
+        compute.compiler_options.defines["SCRATCH"] = "1";
+        scratchpads.push_back(
+            {.unique_id = ScratchpadSpecName{"pad"},
+             .size_per_node = io.scratch_tiles * TILE_BYTES,
+             .data_format_metadata = tt::DataFormat::Float16_b});
+        compute.scratchpad_bindings.push_back(
+            {.scratchpad_spec_name = ScratchpadSpecName{"pad"}, .accessor_name = "pad"});
     }
     using P = DFBAccessPattern;
     auto bind = [&](P p, bool producer, const std::string& dfb, const std::string& accessor) {
@@ -268,6 +282,13 @@ inline std::vector<Tiles> run_program(distributed::MeshDevice& mesh_device, cons
                   {"num_tiles", io.out_tiles[i] / io.entry_tiles / (all_writers ? 1u : io.writers)},
                   {"dram_page_stride", io.entry_tiles * 2 * tile_halves(out_format)}})});
     }
+    if (io.mid_depth != 0) {
+        // The self-loop's two ends need distinct accessor names (dfb_test_common.hpp, intra-Tensix DFB).
+        compute.compiler_options.defines["MID"] = "1";
+        dfbs.push_back(dfb_spec("mid", io.mid_depth, out_format));
+        compute.dfb_bindings.push_back(ProducerOf(DFBSpecName{"mid"}, "mid_out"));
+        compute.dfb_bindings.push_back(ConsumerOf(DFBSpecName{"mid"}, "mid_in"));
+    }
     kernels.push_back(compute);
     names.push_back(compute.unique_id);
     if (!io.rt_args.empty()) {
@@ -282,6 +303,7 @@ inline std::vector<Tiles> run_program(distributed::MeshDevice& mesh_device, cons
         .name = "quasar_2_0_op",
         .kernels = kernels,
         .dataflow_buffers = dfbs,
+        .scratchpads = scratchpads,
         .tensor_parameters = tensor_params,
         .work_units = {WorkUnitSpec{.name = "main", .kernels = names, .target_nodes = node}},
     };
