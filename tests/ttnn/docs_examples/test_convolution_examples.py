@@ -34,7 +34,7 @@ def test_conv2d(device):
     logger.debug(f"Output shape: {output.shape}, output height and width: {output_height}, {output_width}")
 
 
-@pytest.mark.parametrize("device_params", [{"l1_small_size": 16384}], indirect=True)
+@pytest.mark.parametrize("device_params", [dict(l1_small_size=16384)], indirect=True)
 def test_prepare_conv_weights(device):
     # Prepare the weights once for this input and these arguments, then pass them to each ttnn.conv2d call with them
     input_tensor = ttnn.from_torch(
