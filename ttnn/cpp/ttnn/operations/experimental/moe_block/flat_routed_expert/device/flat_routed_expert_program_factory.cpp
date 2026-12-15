@@ -84,13 +84,14 @@ struct SvcSeats {
 struct SvcSeatsKey {
     const void* mesh = nullptr;
     bool y_row_major = false;
+    bool fused = false;
     uint32_t banks = 0;
     uint32_t rg = 0;
     std::vector<std::pair<uint32_t, uint32_t>> gate_up_cores;
 
     bool operator<(const SvcSeatsKey& o) const {
-        return std::tie(mesh, y_row_major, banks, rg, gate_up_cores) <
-               std::tie(o.mesh, o.y_row_major, o.banks, o.rg, o.gate_up_cores);
+        return std::tie(mesh, fused, y_row_major, banks, rg, gate_up_cores) <
+               std::tie(o.mesh, o.fused, o.y_row_major, o.banks, o.rg, o.gate_up_cores);
     }
 };
 
@@ -105,6 +106,32 @@ SvcSeatsCache& svc_held() {
     return cache;
 }
 
+// A fused program is built while the large, temporary expert arena is live.
+// Regular L1 allocated then can sit below other programs' static CBs even
+// with a top-down allocator. Keep cross-call state in a shard per worker.
+std::shared_ptr<tt::tt_metal::distributed::MeshBuffer> svc_buffer(
+    tt::tt_metal::distributed::MeshDevice& mesh_device, uint32_t bytes, bool fused) {
+    using namespace tt::tt_metal;
+    const auto grid = mesh_device.compute_with_storage_grid_size();
+    const CoreRangeSet cores(CoreRange({0, 0}, {grid.x - 1, grid.y - 1}));
+    const uint32_t count = fused ? cores.num_cores() : mesh_device.allocator()->get_num_banks(BufferType::L1);
+    tt::tt_metal::distributed::DeviceLocalBufferConfig config{
+        .page_size = bytes, .buffer_type = fused ? BufferType::L1_SMALL : BufferType::L1};
+    if (fused) {
+        auto shard = ShardSpecBuffer(cores, {1, 1}, ShardOrientation::ROW_MAJOR, {1, 1}, {count, 1});
+        config.sharding_args = BufferShardingArgs(std::move(shard), TensorMemoryLayout::HEIGHT_SHARDED);
+    } else {
+        config.bottom_up = true;
+    }
+    const uint64_t size = uint64_t{bytes} * count;
+    auto buffer = tt::tt_metal::distributed::MeshBuffer::create(tt::tt_metal::distributed::ReplicatedBufferConfig{.size = size}, config, &mesh_device);
+    std::vector<uint32_t> zeros(size / sizeof(uint32_t), 0);
+    for (const auto& coord : tt::tt_metal::distributed::MeshCoordinateRange(mesh_device.shape())) {
+        tt::tt_metal::distributed::WriteShard(mesh_device.mesh_command_queue(), buffer, zeros, coord, true);
+    }
+    return buffer;
+}
+
 std::shared_ptr<SvcSeats> svc_seats_for(
     tt::tt_metal::distributed::MeshDevice& mesh_device,
     const std::vector<CoreCoord>& gate_up_cores,
@@ -112,8 +139,10 @@ std::shared_ptr<SvcSeats> svc_seats_for(
     const std::vector<uint32_t>& lead_bank,
     uint32_t banks,
     uint32_t rg,
-    bool y_row_major) {
+    bool y_row_major,
+    bool fused) {
     SvcSeatsKey key;
+    key.fused = fused;
     key.mesh = &mesh_device;
     key.y_row_major = y_row_major;
     key.banks = banks;
@@ -151,22 +180,10 @@ std::shared_ptr<SvcSeats> svc_seats_for(
     }
     const uint32_t C = (max_b + 1) / 2;
     auto h = std::make_shared<SvcSeats>();
-    // Allocate from the top of L1. Other programs in the fused trace use static CBs at its base.
-    const uint32_t nb = mesh_device.allocator()->get_num_banks(tt::tt_metal::BufferType::L1);
-    // [0 .. C-1]: DRISC DeviceControlPages (64 B each); [C]: dedicated Tensix-only persist line [call_base, seq].
-    h->pages = tt::tt_metal::distributed::MeshBuffer::create(
-        tt::tt_metal::distributed::ReplicatedBufferConfig{.size = 64ull * nb * (C + 1)},
-        tt::tt_metal::distributed::DeviceLocalBufferConfig{
-            .page_size = 64, .buffer_type = tt::tt_metal::BufferType::L1, .bottom_up = false},
-        &mesh_device);
+    // One control page per client, followed by the persistent sequence line.
+    h->pages = svc_buffer(mesh_device, 64u * (C + 1u), fused);
     const uint32_t base = static_cast<uint32_t>(h->pages->address());
     h->persist_addr = base + 64u * C;
-    {
-        std::vector<uint32_t> zeros(16ull * nb * (C + 1), 0);
-        for (const auto& coord : tt::tt_metal::distributed::MeshCoordinateRange(mesh_device.shape())) {
-            tt::tt_metal::distributed::WriteShard(mesh_device.mesh_command_queue(), h->pages, zeros, coord, true);
-        }
-    }
     std::set<std::pair<uint32_t, uint32_t>> used;
     for (const auto& c : gate_up_cores) {
         used.insert({c.x, c.y});
@@ -301,41 +318,32 @@ std::shared_ptr<SvcSeats> svc_seats_for(
     ds::at_mesh_close(mesh_device, [mesh = &mesh_device] { held.erase(mesh); });
 }
 
-uint32_t svc_staging_for(tt::tt_metal::distributed::MeshDevice& mesh_device) {
+uint32_t svc_staging_for(tt::tt_metal::distributed::MeshDevice& mesh_device, bool fused) {
+    const auto key = std::make_pair(&mesh_device, fused);
     static std::mutex mu;
-    static std::map<const void*, std::shared_ptr<tt::tt_metal::distributed::MeshBuffer>> held;
+    static std::map<std::pair<tt::tt_metal::distributed::MeshDevice*, bool>, std::shared_ptr<tt::tt_metal::distributed::MeshBuffer>> held;
     {
         std::lock_guard<std::mutex> lock(mu);
-        if (auto it = held.find(&mesh_device); it != held.end() && it->second) {
+        if (auto it = held.find(key); it != held.end() && it->second) {
             return static_cast<uint32_t>(it->second->address());
         }
     }
-    // Allocate from the top of L1. Other programs in the fused trace use static CBs at its base.
-    const uint32_t nb = mesh_device.allocator()->get_num_banks(tt::tt_metal::BufferType::L1);
-    auto b = tt::tt_metal::distributed::MeshBuffer::create(
-        tt::tt_metal::distributed::ReplicatedBufferConfig{.size = 512ull * nb},
-        tt::tt_metal::distributed::DeviceLocalBufferConfig{
-            .page_size = 512, .buffer_type = tt::tt_metal::BufferType::L1, .bottom_up = false},
-        &mesh_device);
-    std::vector<uint32_t> zeros(128ull * nb, 0);
-    for (const auto& coord : tt::tt_metal::distributed::MeshCoordinateRange(mesh_device.shape())) {
-        tt::tt_metal::distributed::WriteShard(mesh_device.mesh_command_queue(), b, zeros, coord, true);
-    }
+    auto b = svc_buffer(mesh_device, 512u, fused);
     bool register_hook = false;
     {
         std::lock_guard<std::mutex> lock(mu);
-        auto [it, inserted] = held.emplace(&mesh_device, b);
+        auto [it, inserted] = held.emplace(key, b);
         if (!inserted) {
             return static_cast<uint32_t>(it->second->address());
         }
         register_hook = true;
     }
     if (register_hook) {
-        ds::at_mesh_close(mesh_device, [mesh = &mesh_device] {
+        ds::at_mesh_close(mesh_device, [key] {
             std::shared_ptr<tt::tt_metal::distributed::MeshBuffer> drop;
             {
                 std::lock_guard<std::mutex> lock(mu);
-                if (auto it = held.find(mesh); it != held.end()) {
+                if (auto it = held.find(key); it != held.end()) {
                     drop = std::move(it->second);
                     held.erase(it);
                 }
@@ -1181,12 +1189,12 @@ FlatProgramHandles add_flat_routed_expert_program(
                     lead_ci.push_back(ci);
                 }
             }
-            auto svc = svc_seats_for(mesh_device, p.gate_up_cores, lead_cores, lead_bank, n_slots, RG, cfg.y_row_major);
+            auto svc = svc_seats_for(mesh_device, p.gate_up_cores, lead_cores, lead_bank, n_slots, RG, cfg.y_row_major, cfg.y_l1);
             TT_FATAL(cfg.y_l1 || mesh_device.num_devices() == 1,
                      "svc_gu on a mesh requires per-chip combine descriptors");
             const auto& seats = svc->seats.at(mesh_index);
             const auto* svc_dev = mesh_device.get_devices().at(mesh_index);
-            const uint32_t staging = svc_staging_for(mesh_device);
+            const uint32_t staging = svc_staging_for(mesh_device, cfg.y_l1);
             const uint32_t fan = bench_env_u32("FLAT_SVC_GU_FAN", 0u);
             const uint32_t dma_cap = bench_env_u32("FLAT_SVC_GU_DMA_CAP", 2u);
             log_info(
