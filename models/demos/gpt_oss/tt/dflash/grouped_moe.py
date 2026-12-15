@@ -63,8 +63,11 @@ GROUP = 4  # gate|up in0 block (slots; gmoe::GROUP, static_asserted in gmoe_gu_r
 # Timed with the routing tables of all 24 layers of a real run injected: fewer outstanding DRAM reads are faster
 # (congestion): gate|up 1 unit in flight (vs 3: 240 -> 224 us per layer at 3 pages), down 2 (vs 6: 92 -> 86 us);
 # gate|up buffers 2 units (its compute overlaps the next unit's reads, still 1 in flight: 243 -> 237 us at 512 rows; 3
-# units do not fit in L1)
+# units do not fit in L1) on passes of more than 256 rows. Up to 256 rows (the 4..32-user lanes) it buffers 1 unit: with
+# the batch-1 runner's buffers resident in L1 (AgentX serving), the second unit's 104 KB puts the gate|up circular
+# buffers over the resident L1 (a CB clash at the first lane round's trace capture).
 GU_DEPTH, DN_DEPTH = 2, 2
+GU_DEPTH_MAX_ROWS_1 = 256  # passes of at most this many rows buffer 1 gate|up unit
 GU_INFLIGHT, DN_INFLIGHT = 1, 2
 # gate|up unit pages (consecutive pages in consecutive DRAM banks): weights-only reads with odd splits 3 / 5 / 9 / 15
 # took 158-169 us, even 2 / 4 / 6 / 10 / 12 / 20 192-198 us; the full op 217 (3 pages) vs 268 us (10)
@@ -100,6 +103,7 @@ class GroupedMoE:
         self.mesh, self.hidden, self.rows = mesh, hidden, rows
         self.S = max_slots(rows)
         self.xr = xg_rows(self.S)
+        self.gu_depth = 1 if rows <= GU_DEPTH_MAX_ROWS_1 else GU_DEPTH
         self.gu_split = GU_SPLIT
         grid = mesh.compute_with_storage_grid_size()
         self.gx = grid.x
@@ -330,8 +334,9 @@ class GroupedMoE:
             ttnn.KernelDescriptor(
                 kernel_source=str(KERNEL_DIR / "gmoe_gu_reader.cpp"), core_ranges=cores, compile_time_args=rct,
                 runtime_args=[], common_runtime_args=rca,
-                defines=[("GMOE_DEPTH", str(GU_DEPTH)), ("GMOE_INFLIGHT", str(GU_INFLIGHT)), ("GMOE_GROUP", str(GROUP)),
-                         ("GMOE_SPLIT", str(GU_SPLIT)), ("GMOE_XG_ARG", str(xg_arg)), ("GMOE_XG_SX", "10"),
+                defines=[("GMOE_DEPTH", str(self.gu_depth)), ("GMOE_INFLIGHT", str(GU_INFLIGHT)),
+                         ("GMOE_GROUP", str(GROUP)), ("GMOE_SPLIT", str(GU_SPLIT)), ("GMOE_XG_ARG", str(xg_arg)),
+                         ("GMOE_XG_SX", "10"),
                          ("GMOE_XG_RS", str(self.S // self.xr)), ("GMOE_XG_R", str(self.xr))]
                 + gmajor + mcast,
                 config=dm(processor=ttnn.DataMovementProcessor.RISCV_0, noc=ttnn.NOC.NOC_0, noc_mode=ttnn.NOC_MODE.DM_DYNAMIC_NOC),
@@ -353,8 +358,8 @@ class GroupedMoE:
             self._cb(cb_scr, ttnn.uint32, 8 * E, 1, cores),
             *self._meta_cbs(cores, cb_mc),
             self._cb(cb_x, ttnn.bfloat8_b, 1088, GROUP * self.kt, cores),
-            self._cb(cb_w, ttnn.bfloat4_b, 576, GU_DEPTH * 2 * self.kt, cores),
-            self._cb(cb_b, ttnn.bfloat16, 2048, GU_DEPTH * 2, cores),
+            self._cb(cb_w, ttnn.bfloat4_b, 576, self.gu_depth * 2 * self.kt, cores),
+            self._cb(cb_b, ttnn.bfloat16, 2048, self.gu_depth * 2, cores),
             self._cb(cb_out, ttnn.bfloat8_b, 1088, 4, cores),
         ]
         sems = [ttnn.SemaphoreDescriptor(0, ttnn.CoreType.WORKER, cores, 0)]  # (the multicast's, gmoe_mcast.hpp)
