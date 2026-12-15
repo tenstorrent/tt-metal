@@ -1,0 +1,4 @@
+{"text": "- Notify the user only for decisions, reviews, merges, funds and outages.", "severity": "warn", "key": "charter:13:5e8c3d03"}
+{"text": "(2026-10-20) The blx03 data location (/var/tmp/fasth3 on g14blx03) is gone with that machine. On blx04, large data goes only where the Restrictions allow.", "severity": "warn", "key": "charter:22:fc09f6d8"}
+{"text": "(2026-09-30) LTX code: the tt-metal ltx-rt branch (task branches base on it). Live service: ~/tt-metal-ltx-rt* (read-only for us; hands off).", "severity": "warn", "key": "charter:38:5afe3097"}
+rc=1

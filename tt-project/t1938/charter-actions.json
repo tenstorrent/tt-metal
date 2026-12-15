@@ -1,0 +1,619 @@
+{
+ "task": 1938,
+ "made": "2026-12-15 15:10 PST",
+ "for": "FastH3's coordinator: only its charter_update actions change the charter; a worker cannot send these",
+ "read_first": "tt-project/t1938/risk-list.md",
+ "how_to_use": "Send the batches in order. Fields that start with _ are notes for the reader: leave them out of the action. Each `source` is already a JSON string.",
+ "batches": [
+  {
+   "id": "A",
+   "title": "Retire the 23 dated Restrictions sections of 2026-12-12 and 2026-12-13 whose ends records prove",
+   "evidence": "tt-project/t1938/section-ends.md (the end 1-11 of each action is in `_end`)",
+   "send": "Newest first, as listed. In a turn that carries no message of the owner or of the owner's agent, so each goes by `over` alone. A few per turn; read each result before the next.",
+   "form_checked": "runtime/ttp/coordinator.py: `replaces` takes the full heading; an action with `replaces` needs no `text`; outside a turn of the owner a Restrictions section is retired when `over` has 20 characters or more. One `replaces` retires one section, so this is the fewest actions the tool takes.",
+   "actions": [
+    {
+     "type": "charter_update",
+     "section": "Restrictions",
+     "replaces": "Restrictions (added 2026-12-13, turn 7083.10)",
+     "over": "Its Until is met: the rows of the Flash reference job were delivered on 12-13 17:37 PST (task 1793, message ids 5538 and 5546, note f21bb6eb2fb9eee3).",
+     "_end": 11
+    },
+    {
+     "type": "charter_update",
+     "section": "Restrictions",
+     "replaces": "Restrictions (added 2026-12-13, turn 7074.12)",
+     "over": "Its Until is met: the colour-space answer was delivered on 12-13 16:08 PST (task 1795, message ids 5505 and 5517): not a colour-space issue, so no fix followed.",
+     "_end": 10
+    },
+    {
+     "type": "charter_update",
+     "section": "Restrictions",
+     "replaces": "Restrictions (added 2026-12-13, turn 7074.11)",
+     "over": "Its Until is met: the rows of the LightX2V start-picture-only job were delivered on 12-13 15:40 PST (inside task 1789, message id 5507).",
+     "_end": 9
+    },
+    {
+     "type": "charter_update",
+     "section": "Restrictions",
+     "replaces": "Restrictions (added 2026-12-13, turn 7072.5)",
+     "over": "Its Until is met: the rows of the sheet jobs were delivered on 12-13 15:40 PST (task 1789, message ids 5506 and 5515).",
+     "_end": 8
+    },
+    {
+     "type": "charter_update",
+     "section": "Restrictions",
+     "replaces": "Restrictions (added 2026-12-13, turn 7072.4)",
+     "over": "Its Until is met: the rows of the sheet jobs were delivered on 12-13 15:40 PST (task 1789, message ids 5506 and 5515).",
+     "_end": 8
+    },
+    {
+     "type": "charter_update",
+     "section": "Restrictions",
+     "replaces": "Restrictions (added 2026-12-13, turn 7072.3)",
+     "over": "Its Until is met: the rows of the sheet jobs were delivered on 12-13 15:40 PST (task 1789, message ids 5506 and 5515).",
+     "_end": 8
+    },
+    {
+     "type": "charter_update",
+     "section": "Restrictions",
+     "replaces": "Restrictions (added 2026-12-13, turn 7064.2)",
+     "over": "Its Until is met: the hardening change landed on ltx-rt as 608e213b7de3 on 12-13 14:59 PST (task 1788, review 1790) and the serving project got the commit in note d4f2cc305e28703e (message id 5489).",
+     "_end": 7
+    },
+    {
+     "type": "charter_update",
+     "section": "Restrictions",
+     "replaces": "Restrictions (added 2026-12-13, turn 7054.8)",
+     "over": "Its Until is met: the rows of the four reference cells were delivered on 12-13 14:16 PST (tasks 1785 and 1786, message ids 5466 and 5467).",
+     "_end": 6
+    },
+    {
+     "type": "charter_update",
+     "section": "Restrictions",
+     "replaces": "Restrictions (added 2026-12-13, turn 7054.7)",
+     "over": "Its Until is met: the rows of the four reference cells were delivered on 12-13 14:16 PST (tasks 1785 and 1786, message ids 5466 and 5467).",
+     "_end": 6
+    },
+    {
+     "type": "charter_update",
+     "section": "Restrictions",
+     "replaces": "Restrictions (added 2026-12-13, turn 7054.6)",
+     "over": "Its Until is met: the rows of the four reference cells were delivered on 12-13 14:16 PST (tasks 1785 and 1786, message ids 5466 and 5467).",
+     "_end": 6
+    },
+    {
+     "type": "charter_update",
+     "section": "Restrictions",
+     "replaces": "Restrictions (added 2026-12-13, turn 7054.5)",
+     "over": "Its Until is met: the rows of the four reference cells were delivered on 12-13 14:16 PST (tasks 1785 and 1786, message ids 5466 and 5467).",
+     "_end": 6
+    },
+    {
+     "type": "charter_update",
+     "section": "Restrictions",
+     "replaces": "Restrictions (added 2026-12-13, turn 7032.4)",
+     "over": "Its work was withdrawn: the owner's agent dropped the brightness constant on 12-13 (message id 5405: 'Decision on task 1778: drop it.'; task 1778 cancelled 11:41 PST). Nothing was built, so this permission is no longer needed.",
+     "_end": 5
+    },
+    {
+     "type": "charter_update",
+     "section": "Restrictions",
+     "replaces": "Restrictions (added 2026-12-13, turn 7032.3)",
+     "over": "Its work was withdrawn: the owner's agent dropped the brightness constant on 12-13 (message id 5405: 'Decision on task 1778: drop it.'; task 1778 cancelled 11:41 PST). Nothing was built, so this permission is no longer needed.",
+     "_end": 5
+    },
+    {
+     "type": "charter_update",
+     "section": "Restrictions",
+     "replaces": "Restrictions (added 2026-12-13, turn 7032.2)",
+     "over": "Its work was withdrawn: the owner's agent dropped the brightness constant on 12-13 (message id 5405: 'Decision on task 1778: drop it.'; task 1778 cancelled 11:41 PST). Nothing was built, so this permission is no longer needed.",
+     "_end": 5
+    },
+    {
+     "type": "charter_update",
+     "section": "Restrictions",
+     "replaces": "Restrictions (added 2026-12-13, turn 7026.9)",
+     "over": "Its Until is met: the trace-keeping change landed on ltx-rt as b5fe2096ada7 on 12-13 13:47 PST (task 1776, review 1787) and the serving project got the commit in note 43faa053e7e851ff.",
+     "_end": 4
+    },
+    {
+     "type": "charter_update",
+     "section": "Restrictions",
+     "replaces": "Restrictions (added 2026-12-13, turn 7026.8)",
+     "over": "Its Until is met: the trace-keeping change landed on ltx-rt as b5fe2096ada7 on 12-13 13:47 PST (task 1776, review 1787) and the serving project got the commit in note 43faa053e7e851ff.",
+     "_end": 4
+    },
+    {
+     "type": "charter_update",
+     "section": "Restrictions",
+     "replaces": "Restrictions (added 2026-12-13, turn 7026.7)",
+     "over": "Its Until is met: the trace-keeping change landed on ltx-rt as b5fe2096ada7 on 12-13 13:47 PST (task 1776, review 1787) and the serving project got the commit in note 43faa053e7e851ff.",
+     "_end": 4
+    },
+    {
+     "type": "charter_update",
+     "section": "Restrictions",
+     "replaces": "Restrictions (added 2026-12-13, turn 7013.5)",
+     "over": "Its Until is met: the device route is in the scoring script and its first job was read on 12-13 10:38 PST (task 1774, harness commit b4fbcf48, message id 5383).",
+     "_end": 3
+    },
+    {
+     "type": "charter_update",
+     "section": "Restrictions",
+     "replaces": "Restrictions (added 2026-12-13, turn 7013.4)",
+     "over": "Its Until is met: the device route is in the scoring script and its first job was read on 12-13 10:38 PST (task 1774, harness commit b4fbcf48, message id 5383).",
+     "_end": 3
+    },
+    {
+     "type": "charter_update",
+     "section": "Restrictions",
+     "replaces": "Restrictions (added 2026-12-13, turn 6938.7)",
+     "over": "Its Until is met: the wider scorer trial's table was delivered on 12-13 10:02 PST (task 1758, message id 5364).",
+     "_end": 2
+    },
+    {
+     "type": "charter_update",
+     "section": "Restrictions",
+     "replaces": "Restrictions (added 2026-12-13, turn 6938.6)",
+     "over": "Its Until is met: the wider scorer trial's table was delivered on 12-13 10:02 PST (task 1758, message id 5364).",
+     "_end": 2
+    },
+    {
+     "type": "charter_update",
+     "section": "Restrictions",
+     "replaces": "Restrictions (added 2026-12-13, turn 6938.5)",
+     "over": "Its Until is met: the wider scorer trial's table was delivered on 12-13 10:02 PST (task 1758, message id 5364).",
+     "_end": 2
+    },
+    {
+     "type": "charter_update",
+     "section": "Restrictions",
+     "replaces": "Restrictions (added 2026-12-12, turn 6692.2)",
+     "over": "Its Until is met: the three audio-ref cuts were measured on 12-12 about 20:30 PST (tasks 1709, 1716 and 1717; coordinator run 6780: 'Three cuts measured, so counted workers back to 4.'). The worker count is back at 4.",
+     "_end": 1
+    }
+   ]
+  },
+  {
+   "id": "B",
+   "title": "Paperwork: the Prodia boxes in Resources, and the cites bin/fasth3-limit-cites misses",
+   "actions": [
+    {
+     "type": "charter_update",
+     "section": "Resources",
+     "text": "(2026-12-15) yyz2-d30u08 and yyz2-d35u02 were handed to Prodia on 12-15 and are no longer FastH3's: no job, check, copy or login there (the owner's order, message id 6293; the rule of message id 6290). This loosens no Restriction."
+    },
+    {
+     "type": "charter_update",
+     "section": "Resources",
+     "quote": "(2026-10-20) The blx03 data location (/var/tmp/fasth3 on g14blx03) is gone with that machine. On blx04, large data goes only where the Restrictions allow.",
+     "text": "(2026-10-20) The blx03 data location (/var/tmp/fasth3 on g14blx03) is gone with that machine. On blx04, large data goes only where the Restrictions allow. (user #363)",
+     "_why": "bin/fasth3-limit-cites key charter:22:fc09f6d8. CHARTER.history.md: 'Added to Resources (2026-10-20, user message #363, turn 2060.4)'."
+    },
+    {
+     "type": "charter_update",
+     "section": "Resources (added 2026-09-30)",
+     "quote": "(2026-09-30) LTX code: the tt-metal ltx-rt branch (task branches base on it). Live service: ~/tt-metal-ltx-rt* (read-only for us; hands off).",
+     "text": "(2026-09-30) LTX code: the tt-metal ltx-rt branch (task branches base on it). Live service: ~/tt-metal-ltx-rt* (read-only for us; hands off). (user msg #11)",
+     "_why": "key charter:38:5afe3097. The owner's message 11 of 2026-09-30 02:49 PDT says the box serves live LTX traffic from those checkouts and 'Never touch those'. The checker's cite form needs 3 digits, so its warning stays until the checker takes short ids (follow-up of task 1938)."
+    }
+   ]
+  },
+  {
+   "id": "C",
+   "title": "Scoped exceptions for the orders of the owner's agent whose work is still open (one action per ban, same text)",
+   "send": "Only for an order whose task is still open at sending time (14:25 PST 12-15: task 1895 queued, task 1936 queued, task 1937 running, task 1939 queued). Check each quote against its message first. Message id 6339 (broker jobs on yyz2-c21u08) is inside the text of 6302.",
+   "form_checked": "`excepts` goes with new Restrictions `text` only and names a clause of one standing item; an `until` gives the text a dated section of its own. Not checked: the scope test the harness runs on the quoted words; on a refusal follow its message.",
+   "actions": [
+    {
+     "type": "charter_update",
+     "section": "Restrictions",
+     "text": "Exception: one task, its follow-ups, fix rounds, device jobs and CPU renders may start or continue for the acceptance of Flash arm A by the list ltx-rt-mac gives: the cohort renders, their flicker rows, the seconds of each arm beside dense from that work's own jobs, and the authors' fp32 renders they are read against. No other speed measurement, profiling, tuning or A/B starts under it. The owner's agent's words (verbatim): 'Ask ltx-rt-mac for the list that would accept it and pass it here in its words' Device jobs take the route the charter gives for the box they run on and never run on a box serving users. It ends when the acceptance rows of Flash arm A are delivered. It loosens nothing else: the LTX stop and the ban on 1200 still hold.",
+     "excepts": "Nothing else starts: no new tasks, follow-ups, continuations or fix rounds, and no device jobs, except as the exception below allows.",
+     "until": "the acceptance rows of Flash arm A are delivered",
+     "source": "{\"msg\": 5889, \"quote\": \"Ask ltx-rt-mac for the list that would accept it and pass it here in its words\"}",
+     "_ban": "B1"
+    },
+    {
+     "type": "charter_update",
+     "section": "Restrictions",
+     "text": "Exception: one task, its follow-ups, fix rounds, device jobs and CPU renders may start or continue for the acceptance of Flash arm A by the list ltx-rt-mac gives: the cohort renders, their flicker rows, the seconds of each arm beside dense from that work's own jobs, and the authors' fp32 renders they are read against. No other speed measurement, profiling, tuning or A/B starts under it. The owner's agent's words (verbatim): 'Ask ltx-rt-mac for the list that would accept it and pass it here in its words' Device jobs take the route the charter gives for the box they run on and never run on a box serving users. It ends when the acceptance rows of Flash arm A are delivered. It loosens nothing else: the LTX stop and the ban on 1200 still hold.",
+     "excepts": "Pause all optimization work until the user says to resume it, except as the exception allows: porting speed gains this project already measured to tt-metal main, with no speed measurement, profiling, tuning or A/B.",
+     "until": "the acceptance rows of Flash arm A are delivered",
+     "source": "{\"msg\": 5889, \"quote\": \"Ask ltx-rt-mac for the list that would accept it and pass it here in its words\"}",
+     "_ban": "B2"
+    },
+    {
+     "type": "charter_update",
+     "section": "Restrictions",
+     "text": "Exception: one task, its follow-ups, fix rounds, device jobs and CPU renders may start or continue for the acceptance of Flash arm A by the list ltx-rt-mac gives: the cohort renders, their flicker rows, the seconds of each arm beside dense from that work's own jobs, and the authors' fp32 renders they are read against. No other speed measurement, profiling, tuning or A/B starts under it. The owner's agent's words (verbatim): 'Ask ltx-rt-mac for the list that would accept it and pass it here in its words' Device jobs take the route the charter gives for the box they run on and never run on a box serving users. It ends when the acceptance rows of Flash arm A are delivered. It loosens nothing else: the LTX stop and the ban on 1200 still hold.",
+     "excepts": "No task starts or continues the Sol-H3-VAE port, the missing-time search, further profiling tables or any other study that no landing in serving within a day needs.",
+     "until": "the acceptance rows of Flash arm A are delivered",
+     "source": "{\"msg\": 5889, \"quote\": \"Ask ltx-rt-mac for the list that would accept it and pass it here in its words\"}",
+     "_ban": "B3"
+    },
+    {
+     "type": "charter_update",
+     "section": "Restrictions",
+     "text": "Exception: one task, its follow-ups, fix rounds and device jobs may start or continue for the next arms of ErosMax fast for teeth, lips and knit at no or little cost in seconds: the ErosMax clips and same-noise pairs of each arm (they may be rendered, read and measured), their measures and the seconds of each arm from that work's own jobs, as broker jobs on yyz2-c21u08. No other speed measurement, profiling, tuning or A/B starts under it. The owner's agent's words (verbatim): 'what you try next for teeth/lips and the knit on ErosMax fast at no or little cost in seconds' Device jobs take the route the charter gives for the box they run on and never run on a box serving users. It ends when the rows of those arms are delivered. It loosens nothing else: the LTX stop and the ban on 1200 still hold.",
+     "excepts": "Nothing else starts: no new tasks, follow-ups, continuations or fix rounds, and no device jobs, except as the exception below allows.",
+     "until": "the rows of the ErosMax fast arms for teeth, lips and knit are delivered",
+     "source": "{\"msg\": 6302, \"quote\": \"what you try next for teeth/lips and the knit on ErosMax fast at no or little cost in seconds\"}",
+     "_ban": "B1"
+    },
+    {
+     "type": "charter_update",
+     "section": "Restrictions",
+     "text": "Exception: one task, its follow-ups, fix rounds and device jobs may start or continue for the next arms of ErosMax fast for teeth, lips and knit at no or little cost in seconds: the ErosMax clips and same-noise pairs of each arm (they may be rendered, read and measured), their measures and the seconds of each arm from that work's own jobs, as broker jobs on yyz2-c21u08. No other speed measurement, profiling, tuning or A/B starts under it. The owner's agent's words (verbatim): 'what you try next for teeth/lips and the knit on ErosMax fast at no or little cost in seconds' Device jobs take the route the charter gives for the box they run on and never run on a box serving users. It ends when the rows of those arms are delivered. It loosens nothing else: the LTX stop and the ban on 1200 still hold.",
+     "excepts": "Pause all optimization work until the user says to resume it, except as the exception allows: porting speed gains this project already measured to tt-metal main, with no speed measurement, profiling, tuning or A/B.",
+     "until": "the rows of the ErosMax fast arms for teeth, lips and knit are delivered",
+     "source": "{\"msg\": 6302, \"quote\": \"what you try next for teeth/lips and the knit on ErosMax fast at no or little cost in seconds\"}",
+     "_ban": "B2"
+    },
+    {
+     "type": "charter_update",
+     "section": "Restrictions",
+     "text": "Exception: one task, its follow-ups, fix rounds and device jobs may start or continue for the next arms of ErosMax fast for teeth, lips and knit at no or little cost in seconds: the ErosMax clips and same-noise pairs of each arm (they may be rendered, read and measured), their measures and the seconds of each arm from that work's own jobs, as broker jobs on yyz2-c21u08. No other speed measurement, profiling, tuning or A/B starts under it. The owner's agent's words (verbatim): 'what you try next for teeth/lips and the knit on ErosMax fast at no or little cost in seconds' Device jobs take the route the charter gives for the box they run on and never run on a box serving users. It ends when the rows of those arms are delivered. It loosens nothing else: the LTX stop and the ban on 1200 still hold.",
+     "excepts": "No task starts or continues the Sol-H3-VAE port, the missing-time search, further profiling tables or any other study that no landing in serving within a day needs.",
+     "until": "the rows of the ErosMax fast arms for teeth, lips and knit are delivered",
+     "source": "{\"msg\": 6302, \"quote\": \"what you try next for teeth/lips and the knit on ErosMax fast at no or little cost in seconds\"}",
+     "_ban": "B3"
+    },
+    {
+     "type": "charter_update",
+     "section": "Restrictions",
+     "text": "Exception: one task, its follow-ups, fix rounds and device jobs may start or continue for the next arms of ErosMax fast for teeth, lips and knit at no or little cost in seconds: the ErosMax clips and same-noise pairs of each arm (they may be rendered, read and measured), their measures and the seconds of each arm from that work's own jobs, as broker jobs on yyz2-c21u08. No other speed measurement, profiling, tuning or A/B starts under it. The owner's agent's words (verbatim): 'what you try next for teeth/lips and the knit on ErosMax fast at no or little cost in seconds' Device jobs take the route the charter gives for the box they run on and never run on a box serving users. It ends when the rows of those arms are delivered. It loosens nothing else: the LTX stop and the ban on 1200 still hold.",
+     "excepts": "No 10Eros-Max, Turbo, Mystic or other sulphur-variant clip is rendered, read or measured, and no task starts or continues on making those variants work, until LightX2V (4 forwards) and HyperFlow (8 forwards) on base H3 render correctly, checked against tt-metal main and against a CPU reference made with the authors' code, and the user says to go back to the variants.",
+     "until": "the rows of the ErosMax fast arms for teeth, lips and knit are delivered",
+     "source": "{\"msg\": 6302, \"quote\": \"what you try next for teeth/lips and the knit on ErosMax fast at no or little cost in seconds\"}",
+     "_ban": "B5"
+    },
+    {
+     "type": "charter_update",
+     "section": "Restrictions",
+     "text": "Exception: two tasks and their follow-ups may start or continue to clear FastH3's own stale data on the data disk of yyz2-c21u08. They start no device job. The owner's agent's words (verbatim): 'get /mnt/raid to at least 200G free' It ends when that disk has the free room the order names. It loosens nothing else: the LTX stop and the optimization pause still hold.",
+     "excepts": "Nothing else starts: no new tasks, follow-ups, continuations or fix rounds, and no device jobs, except as the exception below allows.",
+     "until": "the data disk of yyz2-c21u08 has the free room the order names",
+     "source": "{\"msg\": 6345, \"quote\": \"get /mnt/raid to at least 200G free\"}",
+     "_ban": "B1"
+    }
+   ]
+  }
+ ],
+ "not_actions": {
+  "undated_restrictions": "No action rewrites an item of the undated Restrictions section or of the permanent dated ones (2026-10-14, 11-02, 11-11, 11-27, 11-28, 12-02). The draft's content equals them (draft-check.md), but its form (bans numbered B1-B20 and one 'Exception to Bx, By' line per exception) cannot be stored: the charter keeps one line per exception and ban, and the harness prints the quoted bans under each. Rewording an item would need `over` or the owner's word per item and would not shorten what is printed. The saving there (about 104 KB of quoted-ban lines) needs a change of the renderer.",
+  "limit_cites": [
+   {
+    "key": "charter:13:5e8c3d03",
+    "line": "- Notify the user only for decisions, reviews, merges, funds and outages.",
+    "finding": "A Policies line from the project's set-up; no message of the owner carries it (`ttp said notify`: 0 messages). It bounds notifications, not work.",
+    "proposal": "Keep the line; no charter action. bin/fasth3-limit-cites skips this key instead (a change of our own script, in the follow-ups of task 1938). Dropping the line is the other way out; not my pick, since no other charter line bounds notifications."
+   },
+   {
+    "key": "charter:22:fc09f6d8",
+    "proposal": "Fix the cite: batch B, second action (user #363)."
+   },
+   {
+    "key": "charter:38:5afe3097",
+    "proposal": "Fix the cite: batch B, third action (user msg #11); the warning stays until the checker takes cites of 1-2 digits and stops reading 'read-only' as a limit (same follow-up)."
+   }
+  ],
+  "agent_orders_without_exception": {
+   "source": "tt-project/t1938/agent-orders.md: orders of the owner's agent since message id 5737 that started work; the charter cites none of them",
+   "note": "Work that has ended needs no exception now: it would permit nothing. Each row names the bans it touched and the text it would have needed. The open ones are batch C.",
+   "rows": [
+    {
+     "msg": "5737",
+     "time_pst": "00:45 12-14",
+     "line": "Timing jobs pause our own CPU renders; clean re-times of the decision rows (Flash, ErosMax split voice, LightX2V reference)",
+     "tasks": "#1868 (done), #1869 (done), #1884 (done)",
+     "bans": [
+      "B1",
+      "B2",
+      "B3",
+      "B5"
+     ],
+     "state": "work ended: record only",
+     "exception_text_needed": "Exception: the work this message ordered may start (Timing jobs pause our own CPU renders; clean re-times of the decision rows (Flash, ErosMax split voice, LightX2V reference)). The owner's agent's words (verbatim): 'Re-time on a clean host only the rows that matter for decisions' It ends when its rows or its answer are delivered. It loosens nothing else. One stored line per ban: B1, B2, B3, B5."
+    },
+    {
+     "msg": "5751",
+     "time_pst": "01:23 12-14",
+     "line": "Block 0 read step by step, ours on the device against the authors' fp32 and bf16",
+     "tasks": "no new task; existing: #1843 (done)",
+     "bans": [
+      "B1",
+      "B3"
+     ],
+     "state": "work ended: record only",
+     "exception_text_needed": "Exception: the work this message ordered may start (Block 0 read step by step, ours on the device against the authors' fp32 and bf16). The owner's agent's words (verbatim): 'read block 0 step by step with the same fed inputs' It ends when its rows or its answer are delivered. It loosens nothing else. One stored line per ban: B1, B3."
+    },
+    {
+     "msg": "5771",
+     "time_pst": "02:16 12-14",
+     "line": "One LightX2V device job: forward 1 read per block against the authors'",
+     "tasks": "#1876 (done)",
+     "bans": [
+      "B1",
+      "B3"
+     ],
+     "state": "work ended: record only",
+     "exception_text_needed": "Exception: the work this message ordered may start (One LightX2V device job: forward 1 read per block against the authors'). The owner's agent's words (verbatim): 'Run the one device job now (forward 1 on a device against the kept CPU forward with our fold, 130-340 s).' It ends when its rows or its answer are delivered. It loosens nothing else. One stored line per ban: B1, B3."
+    },
+    {
+     "msg": "5779",
+     "time_pst": "02:33 12-14",
+     "line": "Records answer: Flash sparse arms against NVIDIA's Sol-Engine recipe (no device time)",
+     "tasks": "#1878 (done), #1880 (done)",
+     "bans": [
+      "B1",
+      "B3"
+     ],
+     "state": "work ended: record only",
+     "exception_text_needed": "Exception: the work this message ordered may start (Records answer: Flash sparse arms against NVIDIA's Sol-Engine recipe (no device time)). The owner's agent's words (verbatim): 'Answer from records, no device time:' It ends when its rows or its answer are delivered. It loosens nothing else. One stored line per ban: B1, B3."
+    },
+    {
+     "msg": "5809",
+     "time_pst": "03:27 12-14",
+     "line": "Flash with NVIDIA's sparse schedule: arms A, B, C beside dense, seconds and flicker, seeds 42-44",
+     "tasks": "#1882 (done)",
+     "bans": [
+      "B1",
+      "B2",
+      "B3"
+     ],
+     "state": "work ended: record only",
+     "exception_text_needed": "Exception: the work this message ordered may start (Flash with NVIDIA's sparse schedule: arms A, B, C beside dense, seconds and flicker, seeds 42-44). The owner's agent's words (verbatim): 'Please run this measurement now, with the task 1581 driver patch on today's ltx-rt tip' It ends when its rows or its answer are delivered. It loosens nothing else. One stored line per ban: B1, B2, B3."
+    },
+    {
+     "msg": "5815",
+     "time_pst": "03:33 12-14",
+     "line": "Flicker of the decoded-clip compare recomputed on a fair block set",
+     "tasks": "#1883 (done)",
+     "bans": [
+      "B1",
+      "B3"
+     ],
+     "state": "work ended: record only",
+     "exception_text_needed": "Exception: the work this message ordered may start (Flicker of the decoded-clip compare recomputed on a fair block set). The owner's agent's words (verbatim): 'Send the device clip's figure on blocks still in both, and each clip's own stillest blocks, with the encode of each clip named.' It ends when its rows or its answer are delivered. It loosens nothing else. One stored line per ban: B1, B3."
+    },
+    {
+     "msg": "5857",
+     "time_pst": "04:54 12-14",
+     "line": "Reproduce the serving hang (LightX2V reference + voice) on our box, name op and chip, then fix",
+     "tasks": "#1891 (done)",
+     "bans": [
+      "B1"
+     ],
+     "state": "work ended: record only",
+     "exception_text_needed": "Exception: the work this message ordered may start (Reproduce the serving hang (LightX2V reference + voice) on our box, name op and chip, then fix). The owner's agent's words (verbatim): 'reproduce it outside serving on a box of ours through the broker (one job, the same request; d30u08 or c21u08)' It ends when its rows or its answer are delivered. It loosens nothing else. One stored line per ban: B1."
+    },
+    {
+     "msg": "5886",
+     "time_pst": "06:18 12-14",
+     "line": "Fresh-input seconds per stage beside the warm rows; the timing kit prints both",
+     "tasks": "#1893 (done)",
+     "bans": [
+      "B1",
+      "B2",
+      "B3",
+      "B5"
+     ],
+     "state": "work ended: record only",
+     "exception_text_needed": "Exception: the work this message ordered may start (Fresh-input seconds per stage beside the warm rows; the timing kit prints both). The owner's agent's words (verbatim): 'time one fresh job of each kind on d30u08 through the broker' It ends when its rows or its answer are delivered. It loosens nothing else. One stored line per ban: B1, B2, B3, B5."
+    },
+    {
+     "msg": "5889",
+     "time_pst": "06:23 12-14",
+     "line": "Acceptance list for Flash arm A from ltx-rt-mac; it became the arm A acceptance task (cohort renders, flicker, authors' fp32 renders)",
+     "tasks": "#1895 (queued); existing: #1890 (done)",
+     "bans": [
+      "B1",
+      "B2",
+      "B3"
+     ],
+     "state": "open: batch C",
+     "exception_text_needed": "see batch C"
+    },
+    {
+     "msg": "5947",
+     "time_pst": "08:30 12-14",
+     "line": "Flash Fast job kinds alternated in one process (does the 3.70 s come back); author renders spread over other boxes",
+     "tasks": "#1901 (done); existing: #1895 (queued)",
+     "bans": [
+      "B1",
+      "B2",
+      "B3"
+     ],
+     "state": "work ended: record only",
+     "exception_text_needed": "Exception: the work this message ordered may start (Flash Fast job kinds alternated in one process (does the 3.70 s come back); author renders spread over other boxes). The owner's agent's words (verbatim): 'in one process run first + last, text, first + last, text, first + last and say whether the 3.70 s comes back' It ends when its rows or its answer are delivered. It loosens nothing else. One stored line per ban: B1, B2, B3."
+    },
+    {
+     "msg": "5987",
+     "time_pst": "09:51 12-14",
+     "line": "One device parameter set for serving and our proofs: defaults, L1 cost, seconds before and after (Flash, ErosMax stream)",
+     "tasks": "#1906 (done)",
+     "bans": [
+      "B1",
+      "B2",
+      "B5"
+     ],
+     "state": "work ended: record only",
+     "exception_text_needed": "Exception: the work this message ordered may start (One device parameter set for serving and our proofs: defaults, L1 cost, seconds before and after (Flash, ErosMax stream)). The owner's agent's words (verbatim): 'FastH3: say what the tree's own H3 defaults are and whether 8192 B costs L1 or seconds.' It ends when its rows or its answer are delivered. It loosens nothing else. One stored line per ban: B1, B2, B5."
+    },
+    {
+     "msg": "6005 +6045",
+     "time_pst": "10:43 12-14",
+     "line": "Clip set-up dependence: name the wrong set-up, scope jobs, cause and fix (6045 added: nearer path, one path for every worker)",
+     "tasks": "#1916 (done), #1920 (done), #1924 (done); existing: #1908 (done)",
+     "bans": [
+      "B1",
+      "B5"
+     ],
+     "state": "work ended: record only",
+     "exception_text_needed": "Exception: the work this message ordered may start (Clip set-up dependence: name the wrong set-up, scope jobs, cause and fix (6045 added: nearer path, one path for every worker)). The owner's agent's words (verbatim): 'Compute that one norm on CPU from the dumped input and compare it with both set-ups' outputs, chip by chip' It ends when its rows or its answer are delivered. It loosens nothing else. One stored line per ban: B1, B5."
+    },
+    {
+     "msg": "6021",
+     "time_pst": "11:15 12-14",
+     "line": "Records answer: Flash's factored layers (ranks, share of a forward, ever timed) and which weights the authors' clips used",
+     "tasks": "#1911 (done)",
+     "bans": [
+      "B1",
+      "B3"
+     ],
+     "state": "work ended: record only",
+     "exception_text_needed": "Exception: the work this message ordered may start (Records answer: Flash's factored layers (ranks, share of a forward, ever timed) and which weights the authors' clips used). The owner's agent's words (verbatim): 'Give the ranks from the config and the share of a forward spent in those layers.' It ends when its rows or its answer are delivered. It loosens nothing else. One stored line per ban: B1, B3."
+    },
+    {
+     "msg": "6036",
+     "time_pst": "11:41 12-14",
+     "line": "Momo request on Flash at four settings (6 dense, arm A, 4 dense, arm B) for the owner's page; carries the owner's words",
+     "tasks": "#1912 (done)",
+     "bans": [
+      "B1",
+      "B2",
+      "B3"
+     ],
+     "state": "work ended: record only",
+     "exception_text_needed": "Exception: the work this message ordered may start (Momo request on Flash at four settings (6 dense, arm A, 4 dense, arm B) for the owner's page; carries the owner's words). The owner's agent's words (verbatim): 'Run it now on any of our full 32-chip boxes whose chips are idle' It ends when its rows or its answer are delivered. It loosens nothing else. One stored line per ban: B1, B2, B3."
+    },
+    {
+     "msg": "6073",
+     "time_pst": "13:23 12-14",
+     "line": "LightX2V reference job far from the authors' fp32: PCC per forward, half-precision bar, plain first + last, ErosMax stream; tree fix: go",
+     "tasks": "#1917 (done); existing: #1916 (done)",
+     "bans": [
+      "B1",
+      "B3",
+      "B5"
+     ],
+     "state": "work ended: record only",
+     "exception_text_needed": "Exception: the work this message ordered may start (LightX2V reference job far from the authors' fp32: PCC per forward, half-precision bar, plain first + last, ErosMax stream; tree fix: go). The owner's agent's words (verbatim): 'the same PCC after each of the 4 forwards, free-running, and with the CPU's input fed in at each forward' It ends when its rows or its answer are delivered. It loosens nothing else. One stored line per ban: B1, B3, B5."
+    },
+    {
+     "msg": "6105 +6106 +6111",
+     "time_pst": "15:34 12-14",
+     "line": "Second copy of task 1917's half-precision CPU run on another box (6106 corrects the box name, 6111 picks the box)",
+     "tasks": "no new task; existing: #1917 (done)",
+     "bans": [
+      "B3"
+     ],
+     "state": "work ended: record only",
+     "exception_text_needed": "Exception: the work this message ordered may start (Second copy of task 1917's half-precision CPU run on another box (6106 corrects the box name, 6111 picks the box)). The owner's agent's words (verbatim): 'start a second copy on another box with idle cores now' It ends when its rows or its answer are delivered. It loosens nothing else. One stored line per ban: B3."
+    },
+    {
+     "msg": "6127",
+     "time_pst": "16:28 12-14",
+     "line": "ErosMax fast aliasing: which recipe part makes still areas rough; a recipe with the split's look at the fast time",
+     "tasks": "#1923 (done)",
+     "bans": [
+      "B1",
+      "B2",
+      "B3",
+      "B5"
+     ],
+     "state": "work ended: record only",
+     "exception_text_needed": "Exception: the work this message ordered may start (ErosMax fast aliasing: which recipe part makes still areas rough; a recipe with the split's look at the fast time). The owner's agent's words (verbatim): 'One 3+1 job with the split's refine sampler on the Momo request would tell' It ends when its rows or its answer are delivered. It loosens nothing else. One stored line per ban: B1, B2, B3, B5."
+    },
+    {
+     "msg": "6143",
+     "time_pst": "17:03 12-14",
+     "line": "Second arm of the set-up fix (resident tables before the trace captures; gets back 0.11-0.15 s a clip), landed on ltx-rt",
+     "tasks": "no new task; existing: #1925 (done)",
+     "bans": [
+      "B1",
+      "B2"
+     ],
+     "state": "work ended: record only",
+     "exception_text_needed": "Exception: the work this message ordered may start (Second arm of the set-up fix (resident tables before the trace captures; gets back 0.11-0.15 s a clip), landed on ltx-rt). The owner's agent's words (verbatim): 'Go on with the second arm (resident tables allocated before the trace captures) as its own small change' It ends when its rows or its answer are delivered. It loosens nothing else. One stored line per ban: B1, B2."
+    },
+    {
+     "msg": "6290",
+     "time_pst": "09:52 12-15",
+     "line": "Two boxes handed to Prodia: lost renders and device jobs run again on other boxes, new times",
+     "tasks": "no new task; existing: #1895 (queued), #1917 (done)",
+     "bans": [
+      "B1",
+      "B3"
+     ],
+     "state": "work ended: record only",
+     "exception_text_needed": "Exception: the work this message ordered may start (Two boxes handed to Prodia: lost renders and device jobs run again on other boxes, new times). The owner's agent's words (verbatim): 'Move the work to c21u08, d26u08, c31u02 (their tray limits still apply), exabox or the dev boxes, and send new times.' It ends when its rows or its answer are delivered. It loosens nothing else. One stored line per ban: B1, B3."
+    },
+    {
+     "msg": "6302",
+     "time_pst": "10:52 12-15",
+     "line": "ErosMax fast: next arms for teeth, lips and knit at little cost in seconds, with a measure and a time",
+     "tasks": "#1936 (queued)",
+     "bans": [
+      "B1",
+      "B2",
+      "B3",
+      "B5"
+     ],
+     "state": "open: batch C",
+     "exception_text_needed": "see batch C"
+    },
+    {
+     "msg": "6339",
+     "time_pst": "13:18 12-15",
+     "line": "ErosMax fast arms as broker jobs on yyz2-c21u08, ErosMax weights staged there",
+     "tasks": "no new task; existing: #1936 (queued)",
+     "bans": [
+      "B1",
+      "B5"
+     ],
+     "state": "open: batch C",
+     "exception_text_needed": "inside the batch C text of message id 6302 (broker jobs on yyz2-c21u08)"
+    },
+    {
+     "msg": "6345",
+     "time_pst": "13:31 12-15",
+     "line": "Clear FastH3's stale data on yyz2-c21u08's data disk",
+     "tasks": "#1937 (running), #1939 (queued)",
+     "bans": [
+      "B1"
+     ],
+     "state": "open: batch C",
+     "exception_text_needed": "see batch C"
+    }
+   ]
+  },
+  "user_labelled_messages_without_cite": {
+   "note": "Messages labelled 'user' since message id 5737 that the charter does not cite. 6293: its work is done (task 1935) and its paperwork is the first action of batch B. 5928 came through the command line and reads as passed on by another agent; its work is done (task 1899): record only.",
+   "rows": [
+    {
+     "msg": "6293",
+     "time_pst": "09:58 12-15",
+     "line": "label user, chat c3897f6, the owner's own words: drop the two boxes from every list and page",
+     "quote": "drop d30u08 and d35u02 from your box list and queue ui.",
+     "tasks": "#1935 (done)",
+     "bans": [
+      "B1"
+     ]
+    },
+    {
+     "msg": "5928",
+     "time_pst": "08:0x 12-14",
+     "line": "label user, sent through the command line (chat say-de8f5c40); the text reads as passed on by another agent ('From Steve's chat (the user asks: ...)'): Console's LightX2V path timed per stage beside ours, each optimization with its seconds",
+     "quote": "run Console's code path (tt-metal main LightX2V pipeline, v1.2 adapter, same case and seeds) on a free box",
+     "tasks": "#1899 (done)",
+     "bans": [
+      "B1",
+      "B2",
+      "B3"
+     ]
+    }
+   ]
+  }
+ },
+ "counts": {
+  "retire": 23,
+  "paperwork": 3,
+  "exceptions": 8,
+  "orders_listed": 22,
+  "user_labelled": 2,
+  "quotes_missing": []
+ }
+}

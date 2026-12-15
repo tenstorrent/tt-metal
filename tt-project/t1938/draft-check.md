@@ -58,5 +58,5 @@ differences below are all rewordings; three of them touch bans.
   (`runtime/prompts.py`); a B-number list does not exist there. 329 stored exception lines hold 78 distinct
   texts; the quoted-ban sub-bullets are about 104 KB of the 176.8 KB block. That saving needs a change of
   the renderer (ttproject's code), not charter actions.
-- What charter actions can do now: retire the 22 dated sections whose ends are proven
+- What charter actions can do now: retire the 23 dated sections whose ends are proven
   (`section-ends.md`): the draft's E38-E48. See `charter-actions.json`.
