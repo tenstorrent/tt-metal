@@ -1,6 +1,11 @@
 // SPDX-FileCopyrightText: 2026 Tenstorrent USA, Inc.
 // SPDX-License-Identifier: Apache-2.0
 #include "math.hpp"
+#include "api/core_local_mem.h"
+#include "api/dataflow/circular_buffer.h"
+#include "api/dataflow/noc.h"
+#include "api/tensor/noc_traits.h"
+
 using namespace radix;
 
 // Stable order is chip, then worker within each row. Each worker owns a
@@ -77,9 +82,11 @@ void kernel_main() {
     const u32 end = width / 32 * (lane + 1) / workers;
     const u32 base = rank * width + 32 * first;
     const u32 size = base >= vocab ? 0 : (vocab - base < 32 * (end - first) ? vocab - base : 32 * (end - first));
-    constexpr u32 cb = get_compile_time_arg_val(7);
-    cb_reserve_back(cb, 1);
-    const u32 addr = (get_write_ptr(cb) + 63) & ~63u;
+    const Noc noc;
+    // One reserved page backs all local workspaces for the lifetime of this stage.
+    CircularBuffer cb(get_compile_time_arg_val(7));
+    cb.reserve_back(1);
+    const u32 addr = (cb.get_write_ptr() + 63) & ~63u;
     const u32 dst_addr = addr + 2112;
     const u32 src_addr = dst_addr + 4 * out_words;
     const u32 scratch = src_addr + (stage == 0 ? 1024 : 4 * parts * in_words);
@@ -92,21 +99,29 @@ void kernel_main() {
     const u32 link_page = (short_mode ? 0 : workers * 32 * 256) + unit * link_pages;
     auto* links = reinterpret_cast<LOCAL u16*>(link_addr);
     auto* row = reinterpret_cast<LOCAL u16*>(start);
-    noc_async_read(cfg_t.get_noc_addr(r), addr, 64);
+
+    const CoreLocalMem<u32> cfg_mem(addr), dst_mem(dst_addr), src_mem(src_addr), fine_mem(scratch);
+    const CoreLocalMem<u16> row_mem(start), link_mem(link_addr);
+    noc.async_read(cfg_t, cfg_mem, 64, {.page_id = r}, {});
     if constexpr (stage == 2 || stage == 4 || stage == 5) {
         for (u32 j = 0; j < 32; ++j) {
-            noc_async_read(cfg_t.get_noc_addr(32 + j), addr + 64 + 64 * j, 64);
+            noc.async_read(cfg_t, cfg_mem, 64, {.page_id = 32 + j}, {.offset_bytes = 64 + 64 * j});
         }
     }
     if constexpr (stage != 0) {
         for (u32 j = 0; j < chips; ++j) {
             for (u32 w = 0; w < workers; ++w) {
                 const u32 page = (j * 32 + r) * workers + w;
-                noc_async_read(src_t.get_noc_addr(page), src_addr + (j * workers + w) * 4 * in_words, 4 * in_words);
+                noc.async_read(
+                    src_t,
+                    src_mem,
+                    4 * in_words,
+                    {.page_id = page},
+                    {.offset_bytes = (j * workers + w) * 4 * in_words});
             }
         }
     }
-    noc_async_read_barrier();
+    noc.async_read_barrier();
     const bool greedy = cfg[2] == 0 || cfg[0] == 1;
     const u32 k = !short_mode && cfg[0] >= vocab ? 0 : cfg[0];
     const u32 p_bits = cfg[1];
@@ -122,22 +137,22 @@ void kernel_main() {
         if (!bad) {
             if (!greedy) {
                 // Zero local counters by DMA, without scalar stores per bin.
-                constexpr u32 chunk = MEM_ZEROS_SIZE < 1024 ? MEM_ZEROS_SIZE : 1024;
-                static_assert(262144 % chunk == 0);
-                for (u32 j = 0; j < 262144; j += chunk) {
-                    noc_async_read(get_noc_addr(MEM_ZEROS_BASE), scratch + j, chunk);
-                }
+                noc.async_write_zeros(fine_mem, 262144);
             }
             const u32 offset = (r / 16) * 1024 + (r % 16) * 32;
             for (u32 t = first; t < end; ++t) {
-                const auto p = x.get_noc_addr(t) + offset;
-                noc_async_read(p, start + (t - first) * 128, 32);
-                noc_async_read(p + 512, start + (t - first) * 128 + 64, 32);
+                const u32 row_offset = (t - first) * 128;
+                noc.async_read(x, row_mem, 32, {.page_id = t, .offset_bytes = offset}, {.offset_bytes = row_offset});
+                noc.async_read(
+                    x, row_mem, 32, {.page_id = t, .offset_bytes = offset + 512}, {.offset_bytes = row_offset + 64});
                 if ((t & 127) == 127) {
-                    noc_async_read_barrier();
+                    noc.async_read_barrier();
                 }
             }
-            noc_async_read_barrier();
+            noc.async_read_barrier();
+            if (!greedy) {
+                noc.write_zeros_l1_barrier();
+            }
             if (greedy) {
                 for (u32 offset = 0; offset < size; offset += 16) {
                     if (below_cut(row, offset, size, best)) {
@@ -198,7 +213,7 @@ void kernel_main() {
                         continue;
                     }
                     dst[h] = raw_counts[raw_h];
-                    noc_async_write(scratch + raw_h * 1024, hist.get_noc_addr(unit * 256 + h), 1024);
+                    noc.async_write(fine_mem, hist, 1024, {.offset_bytes = raw_h * 1024}, {.page_id = unit * 256 + h});
                     best = h * 256;
                 }
                 const u32 h = best >> 8;
@@ -214,7 +229,7 @@ void kernel_main() {
             }
             if (!greedy && !bad) {
                 for (u32 j = 0; j < (size + 511) / 512; ++j) {
-                    noc_async_write(link_addr + j * 1024, hist.get_noc_addr(link_page + j), 1024);
+                    noc.async_write(link_mem, hist, 1024, {.offset_bytes = j * 1024}, {.page_id = link_page + j});
                 }
             }
         }
@@ -263,8 +278,8 @@ void kernel_main() {
                     dst[meta + 3] = h;
                     dst[meta + 4] = left;
                     if (src[part * in_words + h]) {
-                        noc_async_read(hist.get_noc_addr(unit * 256 + h), dst_addr, 1024);
-                        noc_async_read_barrier();
+                        noc.async_read(hist, dst_mem, 1024, {.page_id = unit * 256 + h}, {});
+                        noc.async_read_barrier();
                     }
                     break;
                 }
@@ -295,10 +310,10 @@ void kernel_main() {
             Words bits = src + part * in_words + meta + 8;
             for (u32 h = lo >> 8; h <= (best >> 8); ++h) {
                 if (bits[h / 32] & (1u << (h % 32))) {
-                    noc_async_read(hist.get_noc_addr(unit * 256 + h), scratch + h * 1024, 1024);
+                    noc.async_read(hist, fine_mem, 1024, {.page_id = unit * 256 + h}, {.offset_bytes = h * 1024});
                 }
             }
-            noc_async_read_barrier();
+            noc.async_read_barrier();
             for (u32 h = lo >> 8; h <= (best >> 8); ++h) {
                 if (!(bits[h / 32] & (1u << (h % 32)))) {
                     continue;
@@ -336,7 +351,7 @@ void kernel_main() {
                     fine[512 + h / 32] = fine[512 + h / 32] | (1u << (h % 32));
                 }
             }
-            noc_async_write(scratch, totals.get_noc_addr(unit), 2112);
+            noc.async_write(fine_mem, totals, 2112, {}, {.page_id = unit});
             store64(dst + meta + 4, total);
             if (p_bits && total) {
                 u64 target = nucleus_index(total, p_bits);
@@ -349,8 +364,8 @@ void kernel_main() {
                     dst[meta + 6] = h;
                     store64(dst + meta + 8, target);
                     if (load64(src + part * in_words + 2 * h)) {
-                        noc_async_read(hist.get_noc_addr(unit * 256 + h), dst_addr, 1024);
-                        noc_async_read_barrier();
+                        noc.async_read(hist, dst_mem, 1024, {.page_id = unit * 256 + h}, {});
+                        noc.async_read_barrier();
                     }
                     break;
                 }
@@ -366,7 +381,7 @@ void kernel_main() {
             dst[meta + i] = src[meta + i];
         }
         if (!greedy && !src[meta + 2]) {
-            noc_async_read(totals.get_noc_addr(unit), scratch, 2112);
+            noc.async_read(totals, fine_mem, 2112, {.page_id = unit}, {});
             u64 total = load64(src + meta + 4), keep = total;
             if (p_bits && total) {
                 const u32 h = src[meta + 6];
@@ -389,7 +404,7 @@ void kernel_main() {
                     break;
                 }
             }
-            noc_async_read_barrier();
+            noc.async_read_barrier();
             u64 draw = fraction(keep, u);
             if (!keep) {
                 dst[meta + 2] = 1;
@@ -403,8 +418,8 @@ void kernel_main() {
                 dst[meta + 6] = h;
                 store64(dst + meta + 8, draw);
                 if (fine[512 + h / 32] & (1u << (h % 32))) {
-                    noc_async_read(hist.get_noc_addr(unit * 256 + h), dst_addr, 1024);
-                    noc_async_read_barrier();
+                    noc.async_read(hist, dst_mem, 1024, {.page_id = unit * 256 + h}, {});
+                    noc.async_read_barrier();
                 }
                 break;
             }
@@ -473,9 +488,9 @@ void kernel_main() {
                 idx = ordinal;
             } else if (ordinal + 1 < local_n) {
                 for (u32 j = 0; j < (size + 511) / 512; ++j) {
-                    noc_async_read(hist.get_noc_addr(link_page + j), scratch + j * 1024, 1024);
+                    noc.async_read(hist, fine_mem, 1024, {.page_id = link_page + j}, {.offset_bytes = j * 1024});
                 }
-                noc_async_read_barrier();
+                noc.async_read_barrier();
                 auto* prev = reinterpret_cast<LOCAL u16*>(scratch);
                 for (u32 j = local_n - 1; j > ordinal; --j) {
                     idx = prev[idx];
@@ -499,11 +514,11 @@ void kernel_main() {
         if (!greedy && valid) {
             cfg[5] = cfg[5] + 1;
         }
-        noc_async_write(addr, cfg_t.get_noc_addr(r), 64);
+        noc.async_write(cfg_mem, cfg_t, 64, {}, {.page_id = r});
         dst[r] = valid ? id : 0;
-        noc_async_write(dst_addr + 4 * r, dst_t.get_noc_addr(0) + 4 * r, 4);
+        noc.async_write(dst_mem, dst_t, 4, {.offset_bytes = 4 * r}, {.page_id = 0, .offset_bytes = 4 * r});
     } else {
-        noc_async_write(dst_addr, dst_t.get_noc_addr(unit), 4 * out_words);
+        noc.async_write(dst_mem, dst_t, 4 * out_words, {}, {.page_id = unit});
     }
-    noc_async_write_barrier();
+    noc.async_write_barrier();
 }
