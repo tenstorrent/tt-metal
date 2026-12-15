@@ -260,6 +260,25 @@ def test_slice_write_rm_sharded_input_rejects_width_padded_output(device, expect
         ttnn.experimental.slice_write(tt_in, tt_out, [0, 0, 0, 0], list(in_shape), [1, 1, 1, 1])
 
 
+def test_slice_write_runtime_shapes_rejects_sharded_output(device, expect_error):
+    """With runtime_shapes, a tiled sharded input runs the factory that compiles the output's accessor args, which a
+    sharded output would tie to its shape, so a sharded output is rejected."""
+    shape, num_cores = (1, 1, 64, 32), 2
+    mem_config = _height_sharded_memory_config(device, shape[2] // num_cores, shape[3], num_cores)
+    tt_in = ttnn.from_torch(
+        _bf16_pattern(shape, 0), device=device, layout=ttnn.TILE_LAYOUT, dtype=ttnn.bfloat16, memory_config=mem_config
+    )
+    tt_out = ttnn.from_torch(
+        torch.zeros(shape, dtype=torch.bfloat16),
+        device=device,
+        layout=ttnn.TILE_LAYOUT,
+        dtype=ttnn.bfloat16,
+        memory_config=mem_config,
+    )
+    with expect_error(RuntimeError, "slice_write with runtime_shapes needs an interleaved output tensor"):
+        ttnn.experimental.slice_write(tt_in, tt_out, [0, 0, 0, 0], list(shape), [1, 1, 1, 1], runtime_shapes=True)
+
+
 @pytest.mark.parametrize("out_width, step", [(256, 8), (1024, 32)])
 def test_slice_write_last_dim_strided_wide_output(out_width, step, device):
     torch.manual_seed(0)
