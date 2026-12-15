@@ -87,6 +87,7 @@ class Flux3KleinTransformer(Module):
         self.embeds_next_timestep = embeds_next_timestep
         self.sp_factor = parallel_config.sequence_parallel.factor
         self.num_blocks = SINGLE_DEPTH
+        # this layout's rows in utils/matmul's process-wide tables; registering the same rows again changes nothing
         register_split_matmul_configs(self.sp_factor, parallel_config.tensor_parallel.factor)
         self._device = device
         self._ccl_manager = ccl_manager

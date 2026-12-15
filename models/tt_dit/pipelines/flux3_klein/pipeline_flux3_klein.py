@@ -77,16 +77,22 @@ MULTI_REFERENCE_TOKEN_BUCKETS = tuple(
     n * MULTI_REFERENCE_MAX_PIXELS // DOWNSAMPLING_RATIO**2 for n in (1, 2, 4, MAX_REFERENCES)
 )
 WARMUP_PROMPT = "warmup"
-# Transformer states (RoPE tables, modulation / row-gather indices) kept on device: each is large and host-built at
-# 4096.
+# Device memory across requests. Per-layout state outlives a request and is freed by these rules:
+# - transformer states (RoPE tables, modulation / row-gather indices; large, and host-built at 4096): an LRU of
+#   TRANSFORMER_STATE_CACHE_SIZE; at the largest size every other layout's state is freed first, since the reference
+#   encoder and the denoise need that DRAM;
+# - step traces (`trace`): one per transformer state, an LRU of TRACE_CACHE_SIZE, all released before anything
+#   long-lived is allocated, since a replay writes where its capture found free memory;
+# - CCL ping-pong pairs: kept per shape; the meshes in _FREE_CCL_BUFFERS_FROM_SIDE_BY_MESH_SHAPE free the pairs only
+#   other layouts of the size used, and `free_other_sizes` also frees other sizes' pairs and states.
 TRANSFORMER_STATE_CACHE_SIZE = 8
 # Traced requests (`trace`): denoise-step traces kept per pipeline (one per transformer state), and the trace region a
 # group mesh opens with for them
 TRACE_CACHE_SIZE = 8
 TRACE_REGION_BYTES = 1 << 30
-# Meshes whose pipelines free other layouts' CCL pairs (_free_unused_ccl_buffers), from this size on: DP4's (4, 2)
-# groups at 4096, DP8's (2, 2) groups from 2048 (its 2048 warm-up ran out of DRAM on them); smaller sizes and other
-# meshes keep them.
+# Meshes whose pipelines free other layouts' CCL pairs (_free_unused_ccl_buffers), from this size on, where every
+# layout's pairs do not fit in DRAM together: (4, 2) groups (SP4 x TP2) from 4096, (2, 2) groups (SP2 x TP2) from 2048.
+# Smaller sizes and other meshes keep them.
 _FREE_CCL_BUFFERS_FROM_SIDE_BY_MESH_SHAPE = {(4, 2): 4096, (2, 2): 2048}
 
 
@@ -240,9 +246,9 @@ class Flux3KleinPipeline:
         upsampler shares the first chip of ``mesh_device``, which must be opened with
         upsampler_flux3_klein.SHARED_MESH_PARAMS, and every prompt is rewritten before it is encoded. With
         ``free_other_sizes``, a request of another size than the last one frees the CCL pairs and transformer states
-        only other sizes used (rebuilt on their next request), so a DP4 group holds one size's working set, not every
-        size's. ``trace`` (default off: all eager) runs a text-only distilled request as one replayed trace, others
-        eager."""
+        only other sizes used (rebuilt on their next request), so a (4, 2) group holds one size's working set, not every
+        size's. ``trace`` (default off: all eager) replays a traced denoise step for a text-only distilled request,
+        others run eager."""
         self._upsampler_ranges = reserve_upsampler_ranges(mesh_device) if upsample else None
         self._device = mesh_device
         self._sp_axis = sp_axis
@@ -481,7 +487,7 @@ class Flux3KleinPipeline:
         try:
             t0 = time.time()
             image_cond = None
-            if size == max(SIZES):
+            if size == max(SIZES):  # the reference encoder and the denoise need other layouts' state DRAM
                 self._free_other_transformer_states(math.prod(latent_shape(size, size)), ref_bucket)
             if references:
                 tokens, ids = [], []
@@ -544,8 +550,8 @@ class Flux3KleinPipeline:
     def _free_unused_ccl_buffers(self, layout: tuple, free_others: bool, free_other_sizes: bool = False) -> None:
         """Credits the CCL ping-pong pairs (keyed by shape, never evicted) the previous request used to its layout and,
         with `free_others`, frees the allocated pairs only other layouts of its size have used, as
-        _free_other_transformer_states does for transformer states: a DP4 group warmed on every 4096 layout otherwise
-        runs out of DRAM on them. Pairs of a shape the layouts share stay once each has used them; pairs another size
+        _free_other_transformer_states does for transformer states: a (4, 2) group cannot hold every 4096 layout's
+        pairs. Pairs of a shape the layouts share stay once each has used them; pairs another size
         used stay too (freed, they would be re-created mid-render on its next request), unless `free_other_sizes` frees
         every pair no layout of this size used."""
         for index, ccl in enumerate(self._ccl_managers):
