@@ -109,8 +109,6 @@ void run_kernel(RUNTIME_PARAMETERS params)
 #if defined(RUNTIME_FORMATS) && !defined(SPEED_OF_LIGHT)
     const FormatConfig& formats = params.formats;
 #endif
-#ifndef SPEED_OF_LIGHT
-#endif
     const DataFormat math_format = static_cast<DataFormat>(formats.math);
 
     {
@@ -128,7 +126,8 @@ void run_kernel(RUNTIME_PARAMETERS params)
         for (std::uint32_t loop = 0; loop < LOOP_FACTOR; ++loop)
         {
             // Each Quasar sfpu_*_bcast_* entry point records its own replay bodies and lane mask,
-            // so the Compute API's shared init has nothing to do here.
+            // so there is no per-kernel init to call; the shared _llk_math_eltwise_sfpu_init_()
+            // above is all they need.
             if constexpr (SFPU_BCAST_KERNEL == BCAST_KERNEL_COL_FULL)
             {
                 SFPU_BINARY_CALL(

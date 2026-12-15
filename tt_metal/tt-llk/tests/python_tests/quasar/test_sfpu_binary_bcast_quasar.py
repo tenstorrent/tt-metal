@@ -5,8 +5,7 @@
 # (the reference path), the two partial-tile forms the Compute API exposes as
 # sfpu_*_bcast_col(VectorMode::R) and sfpu_*_bcast_col_band, and the four fused normalisations
 # (sfpu_normalize_bcast_col, ..._two_tiles, sfpu_residual_normalize_bcast_col and
-# sfpu_normalize_bcast_scalar). All of them were Quasar stubs that failed the build until the
-# port, so these are their first functional coverage on this architecture.
+# sfpu_normalize_bcast_scalar).
 #
 # Every variant stages four 32x32 tiles into Dest and packs back the one tile named by
 # DST_TILE_IDX. The column-vector tiles carry unrelated values outside the column (or element)
