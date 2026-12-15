@@ -1438,7 +1438,7 @@
     export PREFILL_PERF_MISSES=$(mktemp)  # perf-gate misses; later launches still run, checked at the end
     failed=0
     for variant in mtp_kv_share_packed mtp_kv_share;do
-      for leg in drisc ordinary;do
+      for leg in ordinary drisc;do
         echo "BEGIN_GLMPAIR $leg $variant"
         SC4_LEG=$leg bash models/demos/common/prefill/runners/ci/run_multirank_pcc.sh glm53 sc4_rr --variant "$variant" || failed=1
         echo "END_GLMPAIR $leg $variant"
@@ -1529,7 +1529,7 @@
     export PREFILL_PERF_MISSES=$(mktemp)  # perf-gate misses; later launches still run, checked at the end
     failed=0
     for variant in mtp_kv_share_packed mtp_kv_share;do
-      for leg in drisc ordinary;do
+      for leg in ordinary drisc;do
         echo "BEGIN_GLMPAIR $leg $variant"
         SC4_LEG=$leg bash models/demos/common/prefill/runners/ci/run_multirank_pcc.sh glm53 sc1_4x4 --variant "$variant" || failed=1
         echo "END_GLMPAIR $leg $variant"
