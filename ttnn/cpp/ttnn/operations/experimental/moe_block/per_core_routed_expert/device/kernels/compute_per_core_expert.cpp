@@ -112,6 +112,13 @@ void kernel_main() {
             pc.mark();
         }
     };
+    // PROF, math thread slot 11: matmul calls that found the firmware's throttle flag set (they run the throttled MOP,
+    // at most 33 % of the matmul rate; matmul.h's dynamic throttling)
+    const auto count_throttled = [&]() {
+        if constexpr (PROF) {
+            pc.count(11, *ckernel::throttle_ptr & 1);
+        }
+    };
     const auto fine_add = [&](uint32_t k) {
         if constexpr (FINE) {
             ckernel::tensix_sync();
@@ -174,6 +181,7 @@ void kernel_main() {
                 for (uint32_t s = 0; s < NB / 2; ++s) {
                     tile_regs_acquire();
                     fine_mark();
+                    MATH(count_throttled());
                     matmul_block_k(cb_x, cb_gate_up, m * DT, 4 * s, 0, 0, 4, 1, DT, DT, GU_WIDTH);
                     MATH(fine_add(9));
                     tile_regs_commit();
@@ -208,6 +216,7 @@ void kernel_main() {
                 for (uint32_t c = 0; c < DT; c += DN_CT) {
                     tile_regs_acquire();
                     fine_mark();
+                    MATH(count_throttled());
                     matmul_block_k(cb_hidden, cb_down, m * NB, c, 0, 0, DN_CT, 1, NB, NB, DT);
                     MATH(fine_add(10));
                     tile_regs_commit();
