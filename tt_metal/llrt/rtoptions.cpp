@@ -856,6 +856,7 @@ void RunTimeOptions::HandleEnvVar(EnvVarID id, const char* value) {
         // are rejected by the Quasar HAL when the JIT defines are generated. On a simulator,
         // quasar_aether_2x3 is switched to quasar_aether_2x3_uncapped when
         // TT_METAL_SIMULATOR_DRAM_UNCAPPED=1, and naming quasar_aether_2x3_uncapped sets that option.
+        // MetalEnvImpl also switches it on an emulator model that backs the full 2 GiB DRAM tile.
         // Default: unset
         // Usage: export TT_METAL_NOC_ATT=grendel_qsr1
         case EnvVarID::TT_METAL_NOC_ATT: {
@@ -2473,7 +2474,7 @@ void RunTimeOptions::InitializeFromEnvVars() {
 
     // On a simulator TT_METAL_SIMULATOR_DRAM_UNCAPPED and the quasar_aether_2x3_uncapped map imply each
     // other: the option moves an ATT run of quasar_aether_2x3 to the map whose DRAM window covers the
-    // descriptor's 1 GiB, and naming that map lifts the DRAM clamp.
+    // descriptor's DRAM, and naming that map lifts the DRAM clamp.
     if (this->get_simulator_enabled()) {
         if (this->simulator_dram_uncapped && this->noc_att_map_ == "quasar_aether_2x3") {
             this->noc_att_map_ = "quasar_aether_2x3_uncapped";

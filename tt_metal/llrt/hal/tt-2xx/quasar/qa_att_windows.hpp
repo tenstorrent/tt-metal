@@ -59,10 +59,10 @@ constexpr const MapInfo* find_map(std::string_view name) {
 /// window's local-address field. The allocator takes the smaller of this and the
 /// descriptor's DRAM size.
 ///
-/// - quasar_aether_2x3: 64 MiB, the DRAM a 2x3 emulator channel backs
-///   (qa_emulator_models.hpp), which the descriptor is already clamped to.
-/// - quasar_aether_2x3_uncapped: 1 GiB, the DRAM the soc descriptor declares
-///   (TT_METAL_SIMULATOR_DRAM_UNCAPPED=1).
+/// - quasar_aether_2x3: 64 MiB, the DRAM a prev 2x3 emulator model backs per
+///   channel (qa_emulator_models.hpp), which the descriptor is already clamped to.
+/// - quasar_aether_2x3_uncapped: 2 GiB, the full DRAM tile of newer emulator
+///   models (TT_METAL_SIMULATOR_DRAM_UNCAPPED=1, or a model that backs all of it).
 /// - horizon_2x3: 64 MiB.
 /// - grendel_qsr1: 8 GiB, larger than the descriptor's DRAM view.
 constexpr std::uint64_t dram_window_local_address_limit(const MapInfo& info) {
@@ -154,10 +154,10 @@ static_assert(
 
 static_assert(
     dram_window_local_address_limit(*find_map("quasar_aether_2x3")) == (std::uint64_t{64} << 20),
-    "quasar_aether_2x3 DRAM window must carry 64 MiB of local address, the size of the emulator's DRAM tile");
+    "quasar_aether_2x3 DRAM window must carry 64 MiB of local address, the DRAM older models back per channel");
 static_assert(
-    dram_window_local_address_limit(*find_map("quasar_aether_2x3_uncapped")) == (std::uint64_t{1} << 30),
-    "quasar_aether_2x3_uncapped DRAM window must carry the 1 GiB of local address the soc descriptor declares");
+    dram_window_local_address_limit(*find_map("quasar_aether_2x3_uncapped")) == (std::uint64_t{2} << 30),
+    "quasar_aether_2x3_uncapped DRAM window must carry 2 GiB of local address, the full DRAM tile of newer models");
 static_assert(
     dram_window_local_address_limit(*find_map("horizon_2x3")) == (std::uint64_t{64} << 20),
     "horizon_2x3 DRAM window must carry 64 MiB of local address, the size of the emulator's DRAM tile");
