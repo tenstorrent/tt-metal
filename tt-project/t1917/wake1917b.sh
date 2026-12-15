@@ -12,14 +12,24 @@ ev() { [ ! -e $ST/seen-$1 ]; }  # ev NAME: true while the event is not switched 
 for s in r3 r4 twin; do
   rc=$R/7574/t1917-fw2-$s.rc; st=$R/7574/t1917-fw2-$s.started
   if [ -e $rc ]; then
-    ev rc-$s && { echo "task 1917: row watcher $s ended with $(tr -dc 0-9 < $rc) (r4 ended with 0: the fed-in device job of R4 is due)"; exit 0; }
+    c=$(tr -dc 0-9 < $rc)  # run 7581: a watcher that ended with 0 has posted its rows itself; only an error wakes
+    [ "$c" != 0 ] && ev rc-$s && { echo "task 1917: row watcher $s ended with $c (an error: its log in $R/7574)"; exit 0; }
   elif [ -s $st ] && [ ! -d /proc/$(tr -dc 0-9 < $st) ]; then
     ev dead-$s && { echo "task 1917: row watcher $s is gone with no exit code"; exit 0; }
   fi
 done
+r4b=$R/7581/t1917-r4b  # the detached sender of R4's fed-in device job (sendr4b.sh): waits for watcher r4, sends job r4b, posts the row
+if [ -e $r4b.rc ]; then
+  c=$(tr -dc 0-9 < $r4b.rc)
+  [ "$c" != 0 ] && ev rc-r4b && { echo "task 1917: the sender of R4's fed-in device job ended with $c (4 no forward files, 5 watcher r4 failed, 6 the device job failed, 7 no row from the compare, 75 the wait ran out): its log $r4b.log"; exit 0; }
+elif [ -s $r4b.started ] && [ ! -d /proc/$(tr -dc 0-9 < $r4b.started) ]; then
+  ev dead-r4b && { echo "task 1917: the sender of R4's fed-in device job is gone with no exit code"; exit 0; }
+fi
+# the table wake: R3's four forwards are posted (watcher r3 ended) and R4's fed-in sender has ended
+[ -e $R/7574/t1917-fw2-r3.rc ] && [ -e $r4b.rc ] && ev table && { echo "task 1917: R3's watcher and R4's fed-in sender have ended (r3 $(tr -dc 0-9 < $R/7574/t1917-fw2-r3.rc), r4b $(tr -dc 0-9 < $r4b.rc)): the rows table is due"; exit 0; }
 r5=$R/7581/t1917-r5-start  # the detached start-and-watch job of R5 + fl243 on yyz2-d35u02 (r5start1917.sh; the run starts 23:30 PST 12-14)
 if [ -e $r5.rc ]; then
-  ev rc-r5 && { echo "task 1917: the R5 job on yyz2-d35u02 ended with $(tr -dc 0-9 < $r5.rc) (0: R5's half-precision row is posted and fl243's forward-1 file is here, the device jobs are due; 20 to 24: no start there, R5 follows R3's cores; other: its log)"; exit 0; }
+  [ "$(tr -dc 0-9 < $r5.rc)" != 0 ] && ev rc-r5 && { echo "task 1917: the R5 job on yyz2-d35u02 ended with $(tr -dc 0-9 < $r5.rc) (0: R5's half-precision row is posted and fl243's forward-1 file is here, the device jobs are due; 20 to 24: no start there, R5 follows R3's cores; other: its log)"; exit 0; }
 elif [ -s $r5.started ] && [ ! -d /proc/$(tr -dc 0-9 < $r5.started) ]; then
   ev dead-r5 && { echo "task 1917: the watcher of the R5 job is gone with no exit code"; exit 0; }
 fi
@@ -53,5 +63,5 @@ for t in r3 r4 twin; do
     *) echo 0 > $ST/$t.down ;;
   esac
 done
-echo "task 1917: waiting on its three row watchers and CPU runs (R4 fp32 forwards 2 to 4, the R4 half-precision bar's forward 1, R3 forwards 2 to 4)"
+echo "task 1917: waiting on its row watchers, R4's fed-in sender and the CPU runs (R3 forward 4 about 02:55 PST 12-15)"
 exit 1

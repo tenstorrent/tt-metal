@@ -610,3 +610,31 @@ Exact next steps (next wake, by `bash tt-project/t1917/wake1917b.sh <cap>`):
    r5chain1917.sh by hand with that box's T, LANE and VENV.
 3. When R3 has four forwards: the final latent three ways. Then ROWS.md + the side-by-side sheet under /home/smarton/fasth3/private/t1917/,
    `ttp obligation receipt o942`, hand off done. Budget left for the task at 20:00 PST: about $34.
+
+## 20:15 PST 12-14: run 7581 hand-off (read this first; it follows the 20:00 PST section)
+
+Three detached jobs post rows by themselves; the task wakes only on an error or for the table.
+- `t1917-r4b` (run 7581, `sendr4b.sh`): waits for watcher r4 (`runs/7574/t1917-fw2-r4.rc` = 0, about 23:46 PST), links
+  `$Q/in/cpu-fl107 -> r4cmp` on yyz2-d30u08, sends device job r4b (`job1917.sh fl2v=fed fl 107 6.0`, kit, behind task
+  1916's jobs), compares the four forwards (cmpfw1917.py `--dev out/r4b/fed-fl2v.pt`) and posts
+  `ROWS per-forward read R4 fed-in` to the coordinator and ltx-rt-mac. Files `private/t1917/r4b-forward{1..4}.txt`,
+  `note-r4b.txt/.id`. Codes: 4 no forward files, 5 watcher r4 failed, 6 device job failed, 7 no row, 75 wait ran out.
+  Untested path: `fed` on req fl. If code 6: read `$Q/out/r4b/job.log` on yyz2-d30u08, fix, `rm tt-project/t1917/broker/r4b.rec`, start it again.
+- `t1917-r5-start` (run 7581): R5 fp32, R5 bf16, fl243 forward 1 on yyz2-d35u02 from 23:30 PST (20:00 PST section).
+- Watchers r3, r4, twin (run 7574) as before.
+- Wake probe `wake1917b.sh <cap>` now wakes on: a watcher or sender ending with a code other than 0 or gone with no
+  code; a stale CPU run or a box down; the table moment (watcher r3 and sender r4b both ended, about 02:55 PST 12-15); the cap.
+  A watcher that ends with 0 no longer wakes (its rows are posted).
+- Ledger #10733 (yyz2-d30u08: the link and out/r4b, expires 2026-12-17).
+
+Next run (the table wake, about 03:00 PST 12-15):
+1. `tp-commit --check`; read `runs/7581/t1917-r4b.log`, `t1917-r5-start.log`, `runs/7574/t1917-fw2-{r3,r4,twin}.log` (tails only).
+2. Write `/home/smarton/fasth3/private/t1917/ROWS.md`: one table of all rows (R1 free, R2 fed in, R3 half bar with the final
+   latent three ways, R4 free / fed in / half bar, text encoder three ways on both prompts, R5 half bar if posted) from the
+   `note-*.txt` and `fw-*-forward*.txt` files in `private/t1917`, and the side-by-side sheet; the reading (which of the
+   three readings each row fits), no verdict. Post it; `ttp obligation receipt o942`.
+3. Hand off `done` with `continue:` follow-ups for what the budget does not cover: R5's device side (drive1917e.py and
+   job1917e.sh are not written; arm `fede`, CPU files `$Q/in/cpu-eros243`), fl243's device job and row
+   (`$Q/in/cpu-fl243/forward00.pt`, `job1917.sh fl2v=first,fed fl 243 6.0`), and closing the ledger entries.
+Stop R5 at once on the serving project's word: `bash tt-project/t1917/r5stop1917.sh`. Earlier start on the coordinator's
+word: `touch /home/smarton/fasth3/private/t1917/r5-go`.
