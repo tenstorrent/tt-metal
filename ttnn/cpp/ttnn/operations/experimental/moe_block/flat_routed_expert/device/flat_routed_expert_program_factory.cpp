@@ -291,6 +291,17 @@ FlatProgramHandles add_flat_routed_expert_program(
         options[name] = value;
     }
     options["down_weights_per_load"] = dn_reg ? 1 : 0;
+    // Capacity is an upper bound on the live rows in a replay. Restrict these choices
+    // to the packed BF4 layouts measured with streaming combine.
+    const bool fused_bfp4 = cfg.y_l1 && !cfg.weights_bf8;
+    const bool glm = fused_bfp4 && cfg.hidden == 6144 && cfg.intermediate == 2048 && cfg.num_global_experts == 256;
+    const bool interleave = glm && E == 16 && cfg.max_tokens == 10240;
+    // On the 8x4 stage, a second full block in flight stalls streaming combine at 5K.
+    const bool short_window = glm && E == 8 && cfg.max_tokens == 5120;
+    const bool limit_start = fused_bfp4 && cfg.hidden == 5120 && cfg.intermediate == 2304 && E == 12 &&
+                             cfg.num_global_experts == 384 && cfg.max_tokens == 8192;
+    options["alternate_unpinned_loads"] = interleave;
+    options["stride_owned_trailers"] = interleave;
     options["schedule_scratch_bytes"] = dyn_half;
     options["sched_leader_is_me"] = 0;
     options["sched_leader_xy"] = pk(p.relay_cores[0]);
@@ -336,10 +347,14 @@ FlatProgramHandles add_flat_routed_expert_program(
     // an expert -3 to -5%) - else 2 (fewer experts a chip and the half-width units need the second read in flight: 1
     // slowed them up to +7%).
     constexpr uint32_t kOneReadMinExperts = 16;
-    const uint32_t gu_rif =
-        E >= kOneReadMinExperts && !p.half_width_gate_up ? 1 : FlatRoutedExpertPlan::gate_up_reads_in_flight;
-    options["gate_up_reads_in_flight"] = gu_rif;
-    options["gate_up_read_pieces"] = p.gate_up_block_pieces;
+    const uint32_t gu_rif = (E >= kOneReadMinExperts || short_window) && !p.half_width_gate_up
+                                ? 1u
+                                : FlatRoutedExpertPlan::gate_up_reads_in_flight;
+    // Two half-block requests pipeline the same number of bytes as one
+    // whole block on the long, whole-tile GLM schedule.
+    const bool half_reads = interleave && !p.half_width_gate_up;
+    options["gate_up_reads_in_flight"] = half_reads ? 2u : gu_rif;
+    options["gate_up_read_pieces"] = half_reads ? 2u : p.gate_up_block_pieces;
     options["gate_up_col_pass_units"] = p.gate_up_col_pass_units;
     options["gate_up_mailbox_sem"] = 0;
     options["gate_up_grant_sem"] = GRANT;
@@ -351,7 +366,8 @@ FlatProgramHandles add_flat_routed_expert_program(
     // reader lifts it early when its x ring holds fewer than K blocks: gate_up_core_reader.cpp.) On a P150, against no
     // cap: GLM-5.3 4x4 10240 -1.4%, 8x4 10240 -1.6%, K2.7 -1.2%; GLM-5.3-Flash's 16-block loads +1.8% at 8.
     constexpr uint32_t kStartCapMinBlocks = 24, kStartCapSlots = 8;
-    options["gate_up_w_start"] = p.gate_up_k_blocks >= kStartCapMinBlocks ? kStartCapSlots : 0u;
+    const uint32_t start_slots = p.gate_up_k_blocks >= kStartCapMinBlocks ? kStartCapSlots : 0u;
+    options["gate_up_w_start"] = limit_start ? 4u : start_slots;
     // the h exchange: the gate/up cores' slices into the down chain heads' buffers (one gather semaphore a buffer), go
     options["gate_up_core_count"] = ngu;
     options["gate_up_tile_pairs"] = NP;
