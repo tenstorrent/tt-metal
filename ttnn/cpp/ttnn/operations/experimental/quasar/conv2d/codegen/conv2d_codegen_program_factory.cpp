@@ -4,6 +4,7 @@
 
 #include "ttnn/operations/experimental/quasar/conv2d/codegen/conv2d_codegen_program_factory.hpp"
 
+#include <algorithm>
 #include <cstdint>
 #include <limits>
 #include <map>
@@ -182,9 +183,53 @@ ttnn::device_operation::ProgramArtifacts Conv2dCodegenProgramFactory::create_pro
     const i64 out_block = (out_direct || out_shadow) ? plan.m_b * geo.n_t() : plan.n_sub();
     const bool sub_blocked = out_blocked && !out_shadow;
 
+    // The window's way into the NEOs: gathered entry by entry into cb_window_rows by the gather reader, or in place
+    // (Plan::window_in_place): cb_window_rows is then the cluster's own shard of the input, an entry a tile-row, which
+    // the writer hart pushes whole and every NEO sees whole; the program has no gather reader.
+    const bool window_in_place = plan.window_in_place();
+    const TensorParamName kInput{"input"};
+    if (window_in_place) {
+        const auto& memory = input.memory_config();
+        TT_FATAL(
+            memory.buffer_type() == tt::tt_metal::BufferType::L1 &&
+                memory.memory_layout() == tt::tt_metal::TensorMemoryLayout::HEIGHT_SHARDED &&
+                memory.shard_spec().has_value(),
+            "conv2d codegen: a window in place needs the input height-sharded in L1");
+        const auto& shard = *memory.shard_spec();
+        TT_FATAL(
+            static_cast<i64>(shard.shape[0]) == geo.in_shard_rows,
+            "conv2d codegen: the input's shards hold {} sticks, the plan's window in place {}",
+            shard.shape[0],
+            geo.in_shard_rows);
+        TT_FATAL(
+            static_cast<i64>(input.mesh_buffer().aligned_page_size()) == geo.stick_bytes(),
+            "conv2d codegen: the input's sticks are {} B apart in a shard, a window in place needs them back to back "
+            "({} B)",
+            input.mesh_buffer().aligned_page_size(),
+            geo.stick_bytes());
+        const auto shard_cores = tt::tt_metal::corerange_to_cores(
+            shard.grid, std::nullopt, shard.orientation == tt::tt_metal::ShardOrientation::ROW_MAJOR);
+        TT_FATAL(
+            static_cast<i64>(shard_cores.size()) >= plan.g_m,
+            "conv2d codegen: the input has {} shards, the plan's window in place {} clusters",
+            shard_cores.size(),
+            plan.g_m);
+        for (i64 m = 0; m < plan.g_m; ++m) {
+            TT_FATAL(
+                shard_cores[m] == cores[m],
+                "conv2d codegen: the input's shard {} is not on the cluster that reads its window in place",
+                m);
+        }
+    }
+
     const TensorParamName kOutput{"output"};
     tt::tt_metal::Group<DataflowBufferSpec> dfbs;
-    dfbs.push_back(ring("cb_window_rows", plan.window_rows_entries(), input.dtype(), geo.entry_tiles()));
+    dfbs.push_back(ring(
+        "cb_window_rows",
+        plan.window_rows_entries(),
+        input.dtype(),
+        geo.entry_tiles(),
+        window_in_place ? std::optional<TensorParamName>(kInput) : std::nullopt));
     if (!plan.mb2()) {
         dfbs.push_back(ring("cb_window_tiles", plan.window_tiles_entries(), input.dtype()));
     }
@@ -245,7 +290,7 @@ ttnn::device_operation::ProgramArtifacts Conv2dCodegenProgramFactory::create_pro
     }
 
     tt::tt_metal::Group<tt::tt_metal::TensorParameter> tensor_parameters;
-    tensor_parameters.push_back({.unique_id = TensorParamName{"input"}, .spec = input.tensor_spec()});
+    tensor_parameters.push_back({.unique_id = kInput, .spec = input.tensor_spec()});
     tensor_parameters.push_back({.unique_id = TensorParamName{"weight"}, .spec = weight.tensor_spec()});
     if (has_bias) {
         tensor_parameters.push_back({.unique_id = TensorParamName{"bias"}, .spec = inputs.bias->tensor_spec()});
@@ -267,7 +312,8 @@ ttnn::device_operation::ProgramArtifacts Conv2dCodegenProgramFactory::create_pro
     const std::vector<std::pair<std::string, i64>> split_ct = {
         {"k_lo_tiles", plan.k_lo()}, {"kw_lo_tiles", plan.kw_lo()}};
 
-    // Gather reader: explicit sync on cb_window_rows (an entry is assembled from several transfers).
+    // Gather reader (not part of the program with the window in place): explicit sync on cb_window_rows (an entry is
+    // assembled from several transfers).
     std::vector<std::string> reader_explicit = {"cb_window_rows"};
     if (unband) {
         append(reader_explicit, {"cb_band_tiles", "cb_band_rows"});
@@ -309,7 +355,7 @@ ttnn::device_operation::ProgramArtifacts Conv2dCodegenProgramFactory::create_pro
         reader.scratchpad_bindings.push_back(
             {.scratchpad_spec_name = tt::tt_metal::ScratchpadSpecName{kBand}, .accessor_name = kBand});
     }
-    reader.tensor_bindings.push_back({.tensor_parameter_name = TensorParamName{"input"}, .accessor_name = "input"});
+    reader.tensor_bindings.push_back({.tensor_parameter_name = kInput, .accessor_name = "input"});
     set_args(reader.compile_time_args, threads_ct);
     set_args(reader.compile_time_args, unit_ct);
     set_args(reader.compile_time_args, window_ct);
@@ -486,10 +532,13 @@ ttnn::device_operation::ProgramArtifacts Conv2dCodegenProgramFactory::create_pro
              {"CONV2D_MB2", plan.mb2()},
              {"CONV2D_MB2_ONE", plan.mb2() && geo.row_entries() == 1},
              {"CONV2D_TAPS", geo.taps_regime},
+             {"CONV2D_WINDOW_IN_PLACE", window_in_place},
              {"CONV2D_WMC_PADS", !pads.empty()}});
         compute.compiler_options.defines = defines_of(flags);
     }
-    compute.dfb_bindings.push_back(tt::tt_metal::ConsumerOf(DFBSpecName{"cb_window_rows"}, "cb_window_rows"));
+    compute.dfb_bindings.push_back(
+        window_in_place ? tt::tt_metal::AllConsumerOf(DFBSpecName{"cb_window_rows"}, "cb_window_rows")
+                        : tt::tt_metal::ConsumerOf(DFBSpecName{"cb_window_rows"}, "cb_window_rows"));
     if (!plan.mb2()) {
         compute.dfb_bindings.push_back(tt::tt_metal::ProducerOf(DFBSpecName{"cb_window_tiles"}, "cb_window_tiles"));
         compute.dfb_bindings.push_back(tt::tt_metal::ConsumerOf(DFBSpecName{"cb_window_tiles"}, "cb_window_tiles"));
@@ -525,7 +574,14 @@ ttnn::device_operation::ProgramArtifacts Conv2dCodegenProgramFactory::create_pro
     if (geo.taps_regime) {
         set_args(compute.compile_time_args, {{"window_row_faces", geo.stick_faces()}});
     }
+    const std::vector<std::pair<std::string, i64>> window_ring_ct = {{"window_ring_rows", plan.window_rows_entries()}};
+    if (window_in_place) {
+        set_args(compute.compile_time_args, window_ring_ct);
+    }
     compute.runtime_arg_schema.runtime_arg_names = {"num_rounds", "band_rows"};
+    if (window_in_place) {
+        compute.runtime_arg_schema.runtime_arg_names.push_back("window_rows");
+    }
     if (shares_arg) {
         compute.runtime_arg_schema.runtime_arg_names.push_back("wmc_shares");
     }
@@ -539,9 +595,18 @@ ttnn::device_operation::ProgramArtifacts Conv2dCodegenProgramFactory::create_pro
         .source = std::string(kKernelDir) + "conv2d_writer.cpp",
         .num_threads = u32(W),
     };
-    writer.hw_config = out_blocked ? with_explicit_sync(ttnn::create_writer_datamovement_config(), {"cb_out_tiles"})
-                                   : ttnn::create_writer_datamovement_config();
+    std::vector<std::string> writer_explicit;
+    if (out_blocked) {
+        writer_explicit.push_back("cb_out_tiles");
+    }
+    if (window_in_place) {
+        writer_explicit.push_back("cb_window_rows");
+    }
+    writer.hw_config = writer_explicit.empty()
+                           ? ttnn::create_writer_datamovement_config()
+                           : with_explicit_sync(ttnn::create_writer_datamovement_config(), writer_explicit);
     writer.compiler_options.defines = defines_of({
+        {"CONV2D_WINDOW_IN_PLACE", window_in_place},
         {"CONV2D_ROT", rotated},
         {"CONV2D_OUT_BLOCKED", sub_blocked},
         {"CONV2D_OUT_DIRECT", out_direct},
@@ -551,6 +616,10 @@ ttnn::device_operation::ProgramArtifacts Conv2dCodegenProgramFactory::create_pro
     writer.dfb_bindings.push_back(
         out_blocked ? tt::tt_metal::BlockedConsumerOf(DFBSpecName{"cb_out_tiles"}, "cb_out_tiles", u32(out_block))
                     : tt::tt_metal::ConsumerOf(DFBSpecName{"cb_out_tiles"}, "cb_out_tiles"));
+    if (window_in_place) {
+        writer.dfb_bindings.push_back(tt::tt_metal::ProducerOf(DFBSpecName{"cb_window_rows"}, "cb_window_rows"));
+        set_args(writer.compile_time_args, window_ring_ct);
+    }
     writer.tensor_bindings.push_back({.tensor_parameter_name = kOutput, .accessor_name = "output"});
     set_args(writer.compile_time_args, threads_ct);
     set_args(writer.compile_time_args, unit_ct);
@@ -560,24 +629,34 @@ ttnn::device_operation::ProgramArtifacts Conv2dCodegenProgramFactory::create_pro
         writer.runtime_arg_schema.runtime_arg_names.push_back("round_rot");
     }
 
+    tt::tt_metal::Group<KernelSpec> kernels;
+    if (!window_in_place) {
+        kernels.push_back(reader);
+    }
+    kernels.insert(kernels.end(), {weight_reader, compute, writer});
+    tt::tt_metal::Group<tt::tt_metal::KernelSpecName> kernel_names;
+    kernel_names.reserve(kernels.size());
+    for (const auto& kernel : kernels) {
+        kernel_names.push_back(kernel.unique_id);
+    }
     ProgramSpec spec{
         .name = "conv2d",
-        .kernels = {reader, weight_reader, compute, writer},
+        .kernels = std::move(kernels),
         .dataflow_buffers = std::move(dfbs),
         .semaphores = std::move(semaphores),
         .scratchpads = std::move(scratchpads),
         .tensor_parameters = std::move(tensor_parameters),
         .work_units = {tt::tt_metal::WorkUnitSpec{
-            .name = "main",
-            .kernels = {reader.unique_id, weight_reader.unique_id, compute.unique_id, writer.unique_id},
-            .target_nodes = core_set}},
+            .name = "main", .kernels = std::move(kernel_names), .target_nodes = core_set}},
     };
 
     // Cluster (m, n) = cores[n * g_m + m]: the rounds of M group m, the channel tiles of N group n. A pad has no
-    // rounds and no band; its bias is its group's.
+    // rounds, no band and no tile-row of the output; its bias is its group's.
     struct CoreArgs {
         i64 num_rounds = 0, round_start = 0, col_start = 0, band_first = 0, band_sticks = 0, band_rows = 0;
         i64 round_rot = 0;
+        // The output tile-rows of the cluster's rounds that the output has (the last round may be short of them).
+        i64 window_rows = 0;
     };
     std::vector<std::pair<CoreCoord, CoreArgs>> per_core;
     for (i64 n = 0; n < plan.g_n; ++n) {
@@ -588,6 +667,14 @@ ttnn::device_operation::ProgramArtifacts Conv2dCodegenProgramFactory::create_pro
             std::tie(a.band_first, a.band_sticks) = plan.band_of(m);
             a.band_rows = plan.band_rows_of(m);
             a.round_rot = plan.round_rot(n, a.num_rounds);
+            const i64 round_rows = C * plan.m_b;
+            a.window_rows = std::min(a.num_rounds * round_rows, geo.m_t() - a.round_start * round_rows);
+            TT_FATAL(
+                a.num_rounds == 0 || a.window_rows > (a.num_rounds - 1) * round_rows,
+                "conv2d codegen: M group {} has {} rounds for {} tile-rows",
+                m,
+                a.num_rounds,
+                a.window_rows);
             per_core.emplace_back(cores[n * plan.g_m + m], a);
         }
     }
@@ -605,19 +692,24 @@ ttnn::device_operation::ProgramArtifacts Conv2dCodegenProgramFactory::create_pro
     KernelRunArgs compute_args{.kernel = compute.unique_id};
     KernelRunArgs writer_args{.kernel = writer.unique_id};
     for (const auto& [core, a] : per_core) {
-        auto& r = reader_args.runtime_arg_values;
-        r["num_rounds"][core] = u32(a.num_rounds);
-        r["round_start"][core] = u32(a.round_start);
-        r["band_first"][core] = u32(a.band_first);
-        r["band_sticks"][core] = u32(a.band_sticks);
-        r["band_rows"][core] = u32(a.band_rows);
-        if (rotated) {
-            r["round_rot"][core] = u32(a.round_rot);
+        if (!window_in_place) {
+            auto& r = reader_args.runtime_arg_values;
+            r["num_rounds"][core] = u32(a.num_rounds);
+            r["round_start"][core] = u32(a.round_start);
+            r["band_first"][core] = u32(a.band_first);
+            r["band_sticks"][core] = u32(a.band_sticks);
+            r["band_rows"][core] = u32(a.band_rows);
+            if (rotated) {
+                r["round_rot"][core] = u32(a.round_rot);
+            }
         }
         weight_args_values.runtime_arg_values["col_start"][core] = u32(a.col_start);
         auto& c = compute_args.runtime_arg_values;
         c["num_rounds"][core] = u32(a.num_rounds);
         c["band_rows"][core] = u32(a.band_rows);
+        if (window_in_place) {
+            c["window_rows"][core] = u32(a.window_rows);
+        }
         if (out_shadow) {
             c["col_start"][core] = u32(a.col_start);
         }
@@ -642,9 +734,13 @@ ttnn::device_operation::ProgramArtifacts Conv2dCodegenProgramFactory::create_pro
     }
 
     ProgramRunArgs run_args;
-    run_args.kernel_run_args = {
-        std::move(reader_args), std::move(weight_args_values), std::move(compute_args), std::move(writer_args)};
-    run_args.tensor_args.insert({TensorParamName{"input"}, input.mesh_tensor()});
+    if (!window_in_place) {
+        run_args.kernel_run_args.push_back(std::move(reader_args));
+    }
+    run_args.kernel_run_args.push_back(std::move(weight_args_values));
+    run_args.kernel_run_args.push_back(std::move(compute_args));
+    run_args.kernel_run_args.push_back(std::move(writer_args));
+    run_args.tensor_args.insert({kInput, input.mesh_tensor()});
     run_args.tensor_args.insert({TensorParamName{"weight"}, weight.mesh_tensor()});
     if (has_bias) {
         run_args.tensor_args.insert({TensorParamName{"bias"}, inputs.bias->mesh_tensor()});

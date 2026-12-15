@@ -25,6 +25,10 @@
 //     its own BLOCKED by subblock, one NoC write a block (one NEO's subblock of N_sub tiles, block k from NEO k mod C):
 //     its tiles are consecutive pages of one tile-row, so contiguous in the shard that holds the row, and all of the
 //     cluster's rows lie in M group m's shard, whose NoC address is taken once. Every transfer with the user id 0.
+//
+// The window in place (CONV2D_WINDOW_IN_PLACE, the host's Plan::window_in_place): the program has no gather reader,
+// and cb_window_rows is the cluster's own shard of the input (borrowed, window_ring_rows entries, one a tile-row). This
+// hart reserves and pushes it whole before anything else, no byte moved; the NEOs unpack every window tile from it.
 
 #include <cstdint>
 
@@ -65,6 +69,16 @@ void kernel_main() {
     DataflowBuffer out(dfb::cb_out_tiles);
     Noc noc;
     const auto acc_out = TensorAccessor(tensor::output);
+
+#ifdef CONV2D_WINDOW_IN_PLACE
+    static_assert(W == 1, "one writer hart pushes the input's shard");
+    {
+        constexpr uint32_t window_ring_rows = get_arg(args::window_ring_rows);
+        DataflowBuffer window(dfb::cb_window_rows);
+        window.reserve_back(window_ring_rows);
+        window.push_back(window_ring_rows);
+    }
+#endif
 
 #if defined(CONV2D_OUT_DIRECT)
     static_assert(W == 1, "one writer hart takes the BLOCKED ring's blocks in order");

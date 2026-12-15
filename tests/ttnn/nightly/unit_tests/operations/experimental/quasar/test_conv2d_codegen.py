@@ -706,6 +706,7 @@ def test_routed_call_gives_the_convolution(device, name):
 # One of the smaller calls of each design, and of NEO_CHANNELS dealing single tile-rows.
 CACHE_CASES = [
     "resnet50_layer3_conv2_full",
+    "yolov8l_1x1_768_128_80",  # the base design with its window in place: the ring is the new input's shard
     "resnet50_layer2_conv2_full",
     "resnet50_layer3_conv1_b16",
     "neo_channels_3_rows_512",
@@ -851,6 +852,7 @@ EXPECTED_PLANS = {
         "taps_regime": False,
         "host_upload": "",
         "in_shard_rows": 7,
+        "window_in_place": False,
     },
     "resnet50_layer3_conv3_full": {
         "design": "Plan",
@@ -863,6 +865,7 @@ EXPECTED_PLANS = {
         "taps_regime": False,
         "host_upload": "",
         "in_shard_rows": 7,
+        "window_in_place": False,
     },
     "resnet50_layer3_conv1_full": {
         "design": "Plan",
@@ -875,6 +878,7 @@ EXPECTED_PLANS = {
         "taps_regime": False,
         "host_upload": "",
         "in_shard_rows": 7,
+        "window_in_place": False,
     },
     "resnet50_layer4_conv2_b16": {
         "design": "Plan",
@@ -887,6 +891,7 @@ EXPECTED_PLANS = {
         "taps_regime": False,
         "host_upload": "",
         "in_shard_rows": 28,
+        "window_in_place": False,
     },
     "resnet50_stem_folded_b16": {
         "design": "Plan",
@@ -899,6 +904,7 @@ EXPECTED_PLANS = {
         "taps_regime": True,
         "host_upload": "",
         "in_shard_rows": 8464,
+        "window_in_place": False,
     },
     "resnet50_layer2_downsample_b16": {
         "design": "Plan",
@@ -911,6 +917,7 @@ EXPECTED_PLANS = {
         "taps_regime": False,
         "host_upload": "",
         "in_shard_rows": 1568,
+        "window_in_place": False,
     },
     "yolov8l_1x1_320_128_160": {
         "design": "Plan",
@@ -923,6 +930,7 @@ EXPECTED_PLANS = {
         "taps_regime": False,
         "host_upload": "l1_shards",
         "in_shard_rows": 1024,
+        "window_in_place": True,
     },
     "yolov8l_1x1_768_128_80": {
         "design": "Plan",
@@ -935,6 +943,7 @@ EXPECTED_PLANS = {
         "taps_regime": False,
         "host_upload": "l1_shards",
         "in_shard_rows": 256,
+        "window_in_place": True,
     },
     "yolov8l_1x1_128_64_160": {
         "design": "Plan",
@@ -947,6 +956,7 @@ EXPECTED_PLANS = {
         "taps_regime": False,
         "host_upload": "l1_shards",
         "in_shard_rows": 1024,
+        "window_in_place": True,
     },
     "yolov8l_3x3s2_512_512_40": {
         "design": "Plan",
@@ -959,6 +969,7 @@ EXPECTED_PLANS = {
         "taps_regime": False,
         "host_upload": "l1_shards",
         "in_shard_rows": 256,
+        "window_in_place": False,
     },
     "yolov8l_1x1_1280_512_20": {
         "design": "Plan",
@@ -971,6 +982,7 @@ EXPECTED_PLANS = {
         "taps_regime": False,
         "host_upload": "l1_shards",
         "in_shard_rows": 32,
+        "window_in_place": False,
     },
     "resnet50_layer3_conv2_b16": {
         "design": "PadPlan",
@@ -1690,6 +1702,7 @@ EXPECTED_PLANS = {
         "taps_regime": False,
         "host_upload": "",
         "in_shard_rows": 392,
+        "window_in_place": False,
     },
     "yolov8s_1x1_128_80_40": {
         "design": "Plan",
@@ -1702,6 +1715,7 @@ EXPECTED_PLANS = {
         "taps_regime": False,
         "host_upload": "l1_shards",
         "in_shard_rows": 1024,
+        "window_in_place": True,
     },
     "yolov8l_1x1_256_80_20": {
         "design": "Plan",
@@ -1714,6 +1728,7 @@ EXPECTED_PLANS = {
         "taps_regime": False,
         "host_upload": "l1_shards",
         "in_shard_rows": 256,
+        "window_in_place": False,
     },
     "neo_channels_3_rows_512": {
         "design": "NeoChannelsPlan",

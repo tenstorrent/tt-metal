@@ -556,6 +556,27 @@ i64 Plan::window_depth_blocks() const {
     return mb2() && geo.row_entries() > 1 ? depth - depth % m_b : depth;
 }
 
+bool Plan::window_in_place() const {
+    const Geometry& g = geo;
+    if (kind != PlanKind::Base || g.host_upload != HostUpload::L1Shards || !g.in_shards_by_plan || g_n != 1) {
+        return false;
+    }
+    // The input sticks are the output positions, in order: tile-row r of the output is sticks [32 r, 32 r + 32).
+    if (g.taps() != 1 || g.sh != 1 || g.sw != 1 || g.pt || g.pb || g.pl || g.pr || g.m() % kTile) {
+        return false;
+    }
+    // A stick is a row of whole tiles, the sticks of a shard lie back to back, and the unit reads row-major entries.
+    if (g.tiled || g.c_in % kTile || g.in_pitch != g.stick_bytes() || !mb2()) {
+        return false;
+    }
+    // Every cluster's shard holds exactly its own tile-rows, and one ring spans it.
+    return g.in_shard_rows == std::min(out_shard_rows(), g.m()) && g.in_shard_bytes <= kRingCap;
+}
+
+i64 Plan::window_rows_entries() const {
+    return window_in_place() ? geo.in_shard_rows / kTile : window_depth_blocks() * C();
+}
+
 i64 Plan::gather_inflight() const {
     const i64 ids = window_depth_blocks() >= 3 ? 2 : 1;
     const i64 share = kGatherInflight / (kReaders * clusters() * ids);
@@ -711,7 +732,8 @@ i64 Plan::ring_bytes() const {
     const i64 bias = geo.has_bias ? bias_entries() : 0;
     switch (kind) {
         case PlanKind::Base:
-            return window_rows_entries() * geo.entry_tiles() * geo.tile_bytes +
+            // With the window in place cb_window_rows is the input's shard, which footprint_bytes counts itself.
+            return (window_in_place() ? 0 : window_rows_entries() * geo.entry_tiles() * geo.tile_bytes) +
                    geo.tile_bytes *
                        (window_tiles_entries() + window_tiles_hi_entries() + weight_entries() + weight_hi_entries() +
                         bias + out_entries() + band_rows_entries() + band_tiles_entries());
@@ -795,6 +817,8 @@ LimitTerms Plan::limit_terms() const {
                 const bool remote = g.row_entries() == 1 && !gather_own_shard();
                 w_copy = remote ? kWCopyRemote : kWCopyFused;
             }
+            // The gather's term is the gathered window's for every base plan, one whose window is in place
+            // (window_in_place) included: the clusters and the wave a call gets do not depend on it.
             const i64 lanes = rounds_per_group * C() * m_b;
             if (g.taps_regime) {
                 terms.gather = static_cast<double>(lanes) * g.window_tiles() * w_copy;
