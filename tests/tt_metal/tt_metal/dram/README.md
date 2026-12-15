@@ -310,6 +310,8 @@ CI: `mimir_tests` is built only with `TT_UMD_BUILD_GRENDEL_JTAG=ON`, which is of
 
 These four cases test a contract upstream assumes; if one fails on a correct emulator, record it as a finding, not a test bug: `MimirDmCache.Op/HartToHartCoherent` (a consumer's cached copy sees the producer's flushed stores without an invalidate), `MimirDmCachePerf.WritePath/CachedFastFlush` (no fence before the FLUSH64 writes), `MimirDmScopedLockClm.CacheOps/FlushOnRelease` (the release flush is in TL1 at the first read) and `MimirDmIdma.Copy/RemoteTl1KernelVerified` (the kernel loads a remote TL1 destination). All four passed on `mimir_2x_package` on 2026-10-22.
 
+Also record failures of `MimirAtomicLocal.LockedAdd`'s `kOpLockAdd*` legs and acquire-round leg 0 as findings. Upstream assumes a cached load sees another hart's AMO write and an `amoswap` sees a plain-store release. Leg 0 requires visibility by the next barrier; upstream only needs eventual visibility.
+
 New rule: after any row that ends on a host deadline, start a fresh emulator session and run bring-up before the next row (MIM-601).
 
 | # | Filter | Covers | Descriptors |
@@ -352,7 +354,7 @@ Rows 81 onward continue from row 80. They use the same environment and timeout p
 | 81 | `CceKernelCompile/MimirCceTestKernelCompile.*` | Compile only: every kernel the cache, atomics and transaction-ID tests add or extend builds for all eight harts of CCE 0; nothing launches | — | all |
 | 82 | `CceCache/MimirCacheProbe.EightHartLaunch/*` | Probe: all eight harts of a CCE run a kernel | yes | all |
 | 83 | `CceCache/MimirCacheProbe.SnoopConfig/*` | Snoop-master config read by the hart equals the host read and the default 0x6; L2 CONFIGURATION gives 64 B lines and 128 KiB in all | yes | all |
-| 84 | `CceAtomics/MimirAtomicProbe.TwoHartAmo/*` | Probe: two-hart amoadd.w and LR/SC totals | yes | all |
+| 84 | `CceAtomics/MimirAtomicProbe.TwoHartAmo/*` | Probe: two-hart amoadd.w and locked-add totals, return sums and lock breaches | yes | all |
 | 85 | — | Removed on 2026-10-30: record only; its results are kept as the L2 constants | — | — |
 | 86 | — | Removed on 2026-10-30: record only, and MIM-539 (16 trids) is Future Fix, so there is no change to catch | — | — |
 | 87 | — | Removed on 2026-10-29: DuplicateId asserts a pending high water above 1 | — | — |
@@ -385,7 +387,7 @@ Stop after row 89: the gated cases below take their constants from these results
 | 107 | `CceCache/MimirCacheStress.ReuseThrash/*` | Sequential, 16 KiB conflict-stride and seeded random patterns, 2 KiB to 192 KiB; cycles recorded | — | all |
 | 108 | `CceCache/MimirCacheStress.PerfSweep/*` | The four `MimirDmCachePerf` write paths at 64, 128 and 192 KiB; cycles recorded, no timing asserts | — | all |
 | 109 | `CceCache/MimirCacheStress.PreloadChurn/*` | Sibling iDMA preload with and without the snoop tag, then the hot-set re-read; both legs gate (the snoop leg per GRENSV-3774). The 8 KiB snoop leg is a known failure, GREN-1691 (see Root cause of the `PreloadChurn` snoop-leg failure, 2026-11-25). Records how many stale words the hart's cache still held from earlier launches before each leg drops them | yes | all |
-| 110 | `CceAtomics/MimirAtomicLocal.OpMatrix/*:CceAtomics/MimirAtomicLocal.Hotspot/*:CceAtomics/MimirAtomicLocal.Distributed/*:CceAtomics/MimirAtomicLocal.LrScCas/*:CceAtomics/MimirAtomicLocal.Wrap/*:CceAtomics/MimirAtomicLocal.Ordering/*:CceAtomics/MimirAtomicLocal.CleanDirtyLine/*:CceAtomics/MimirAtomicLocal.Storm/*:CceAtomics/MimirAtomicLocal.NeighbourWriteRace/*:CceAtomics/MimirAtomicLocal.Soak/*` | Hart AMOs: every amo*.w/.d and LR/SC CAS; one, two and eight senders (atomic_semaphore_bandwidth sweep); distributed words; wrap; ordering; clean and dirty lines; mixed-op storm; hart stores beside AMOs; seeded soak. Contention is recorded per leg | — | all |
+| 110 | `CceAtomics/MimirAtomicLocal.OpMatrix/*:CceAtomics/MimirAtomicLocal.Hotspot/*:CceAtomics/MimirAtomicLocal.Distributed/*:CceAtomics/MimirAtomicLocal.LockedAdd/*:CceAtomics/MimirAtomicLocal.Wrap/*:CceAtomics/MimirAtomicLocal.Ordering/*:CceAtomics/MimirAtomicLocal.CleanDirtyLine/*:CceAtomics/MimirAtomicLocal.Storm/*:CceAtomics/MimirAtomicLocal.NeighbourWriteRace/*:CceAtomics/MimirAtomicLocal.Soak/*` | Hart AMOs: every amo*.w/.d, locked adds at both widths and single-winner acquire rounds with store and swap releases; one, two and eight senders (atomic_semaphore_bandwidth sweep); distributed words; wrap; ordering; clean and dirty lines; mixed-op storm; hart stores beside AMOs; seeded soak. Contention is recorded per leg | — | all |
 | 111 | `CceAtomics/MimirAtomicItnControl.*` | Sibling CCE writes a word and a flag over SPA; this CCE waits with uncached loads, invalidates, then AMOs | — | all |
 | 112 | `CceAtomics/MimirAtomicLocal.CleanDirtyLineSnoopedWrite/*` | AMO after a sibling iDMA with the snoop tag, no invalidate; asserts the AMO sees the iDMA value (GRENSV-3774) | yes | all |
 | 113 | `DmSuitePort/MimirDmIdma.*` | Row 74 again: the single-trid baseline before the transaction-ID rows | as row 74 | as row 74 |
