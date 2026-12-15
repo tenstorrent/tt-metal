@@ -28,8 +28,15 @@ up = lambda x: ttnn.from_torch(
     memory_config=ttnn.DRAM_MEMORY_CONFIG,
 )
 bad, n = [], 0
-for B, nh, hd, off_tiles, W in ((4, 4, 128, 0, 768), (4, 4, 128, 4, 1024), (4, 16, 128, 0, 2304), (2, 4, 128, 0, 768)):
-    op = HeadShuffle(dev, B, nh, hd)
+for B, nh, hd, off_tiles, W, cores in (
+    (4, 4, 128, 0, 768, None),
+    (4, 4, 128, 4, 1024, None),
+    (4, 16, 128, 0, 2304, None),
+    (2, 4, 128, 0, 768, None),
+    (4, 4, 128, 4, 1024, 3),
+    (4, 16, 128, 0, 2304, 5),
+):
+    op = HeadShuffle(dev, B, nh, hd, cores=cores)
     x = torch.from_numpy(rng.standard_normal((32, W)).astype(np.float32)).to(torch.bfloat16).float().numpy()
     if B < 4:
         x[B * 8 :] = 0

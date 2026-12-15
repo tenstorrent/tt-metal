@@ -19,7 +19,7 @@ def stub(B=4):
         o=SimpleNamespace(ring=True),
         cfg=SimpleNamespace(ntaps=5, hidden=128),
         dev=None,
-        s=SimpleNamespace(q_heads=4),
+        s=SimpleNamespace(q_heads=4, kv_lo=0),
     )
     return LockstepDrafter([r])
 
@@ -64,7 +64,6 @@ def test_lane_start_reset_and_cold_lo():
     assert (d.dlen[1], d.lo[1]) == (12345, 12345)
     d.reset_lane(1)
     assert (d.dlen[1], d.lo[1]) == (0, 0)
-    raises(lambda: d.snapshot_lane(0), NotImplementedError)
 
 
 def test_taps_tile_order_is_the_feature_concat():

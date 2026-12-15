@@ -10,9 +10,11 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
+import numpy as np
 import torch
 
 import ttnn
+from models.demos.blackhole.qwen4_35b_a3b.ttnn.draft import ring as R
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.draft.config import LANE_ROWS
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.draft.dflash2 import BF16, DRAM, FP32, RM, TILE, DraftTT, RoundTables
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.fused.draft_ring import POS_WORDS, DraftRingWrite
@@ -26,7 +28,7 @@ class FusedOpts:
     ring: bool = True  # fused/draft_ring write (device slot arithmetic, no hit / keep tables)
     d5: bool = True  # D5 context append of all layers at once: batched kv matmuls, ONE norm / rope chain, ONE ring program (needs ring)
     attn: bool = True  # D6 attention on the attention layout: head_shuffle split / merge, norm + rope on [B, 1, nh * 8, hd], stock SDPA over the ring (needs ring)
-    mlp: bool = False  # silu fused into the gate * up multiply
+    mlp: bool = True  # silu fused into the gate * up multiply (validated on ttsim: draft_sim_check --fused all)
 
 
 class DraftFused(DraftTT):
@@ -199,11 +201,32 @@ class DraftFused(DraftTT):
             row_layout=1 if ctx else 0,
         ).write(k, v)
 
-    def append(self, taps_cat, T: RoundTables, dev_tables=None):
-        """D5 for ALL layers in 10 programs: fc, hidden_norm, K and V matmuls batched over the layers (in0 broadcast), one norm + gamma, rope (rot matmul, x * cos, addcmul), ONE ring write."""
+    def append(self, taps_cat, T: RoundTables | None, dev_tables=None):
+        """D5 for ALL layers in 10 programs: fc, hidden_norm, K and V matmuls batched over the layers (in0 broadcast), one norm + gamma, rope (rot matmul, x * cos, addcmul), ONE ring write.
+        ``T`` None: the tables were staged already (``stage_round``)."""
         if not self.o.d5:
             return super().append(taps_cat, T, dev_tables)
         d = dev_tables or self.upload_ctx(T)
+        self._append_rows(taps_cat, d, row_layout=1)
+
+    def prefill(self, taps_cat, lane: int, p0: int):
+        """A prefill chunk: 32 CONSECUTIVE rows of ONE lane at positions p0 .. p0 + 31 (``taps_cat`` [1, 1, 32, 5 hidden], row r = position p0 + r) into the lane's ring: the D5 chain with ``draft_ring`` row layout 2.
+        Rows past the chunk's real tokens are garbage at positions >= the lane's DLEN (invisible: the ring has 32 slots of margin over the window). Needs ``d5``.
+        """
+        if not (self.o.d5 and self.o.ring):
+            raise ValueError("DraftFused.prefill needs the d5 + ring ops")
+        if self.n != 32:
+            raise ValueError(f"prefill chunks are 32 rows: lanes {self.lanes} x 8 rows = {self.n}")
+        cfg = self.cfg
+        cos, sin = R.rope_rows(np.arange(p0, p0 + 32), cfg.hd, cfg.theta, torch.bfloat16)
+        self._stage("ctx_cos", cos)
+        self._stage("ctx_sin", sin)
+        pl = [0] * self.lanes
+        pl[lane] = p0
+        self.set_pos(self.pos_ctx, pl)
+        self._append_rows(taps_cat, dict(cos=self.P["ctx_cos"], sin=self.P["ctx_sin"]), row_layout=2, lane=lane)
+
+    def _append_rows(self, taps_cat, d, row_layout: int, lane: int = 0):
         cfg = self.cfg
         ctxh = self.ctx_kv_rows(taps_cat)
         k5, v5 = self.mm(ctxh, self.D5["wk"]), self.mm(ctxh, self.D5["wv"])  # [L, 1, 32, hd]
@@ -217,7 +240,15 @@ class DraftFused(DraftTT):
             memory_config=DRAM,
         )  # x cos + (x rot) sin
         DraftRingWrite(
-            self.dev, self.lanes, cfg.ring_slots, cfg.hd, self.ringK, self.ringV, self.pos_ctx, row_layout=1
+            self.dev,
+            self.lanes,
+            cfg.ring_slots,
+            cfg.hd,
+            self.ringK,
+            self.ringV,
+            self.pos_ctx,
+            row_layout=row_layout,
+            lane=lane,
         ).write(k, v5)
         for t in (ctxh, k5, v5, kn, k):
             ttnn.deallocate(t)

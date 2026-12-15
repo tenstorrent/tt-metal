@@ -37,7 +37,7 @@ void kernel_main() {
 
     const auto src = TensorAccessor(src_args, get_arg_val<uint32_t>(0));
     const auto dst = TensorAccessor(dst_args, get_arg_val<uint32_t>(1));
-    const uint32_t unit = get_arg_val<uint32_t>(2);
+    const uint32_t unit0 = get_arg_val<uint32_t>(2), count = get_arg_val<uint32_t>(3);
     const Noc noc;
 
     // scratch: [dst tile][4 source tiles]
@@ -46,48 +46,54 @@ void kernel_main() {
     const uint32_t base = (cb.get_write_ptr() + l1_align - 1) & ~(l1_align - 1);
     const CoreLocalMem<volatile uint32_t> d(base);
     const uint32_t nsrc = MODE == 0 ? 4 : B;
+    for (uint32_t unit = unit0; unit < unit0 + count; ++unit) {
+        uint32_t dst_page, a, b;  // MODE 0: a = u, b = rt; MODE 1: a = h
+        if (MODE == 0) {
+            a = unit / (NRT * HT);
+            b = (unit / HT) % NRT;
+        } else {
+            a = unit / HT;
+            b = 0;
+        }
+        const uint32_t c = unit % HT;
+        for (uint32_t i = 0; i < nsrc; ++i) {
+            const uint32_t page = MODE == 0 ? SRC_OFF + (b * 4 + i) * HT + c : (i * NRT + a / 4) * HT + c;
+            noc.async_read(
+                src,
+                CoreLocalMem<uint32_t>(base + (1 + i) * tile_bytes),
+                tile_bytes,
+                {.page_id = page, .offset_bytes = 0},
+                {.offset_bytes = 0});
+        }
+        for (uint32_t w = 0; w < tile_bytes / 4; ++w) {
+            d[w] = 0;
+        }
+        noc.async_read_barrier();
+        invalidate_l1_cache();
 
-    uint32_t dst_page, a, b;  // MODE 0: a = u, b = rt; MODE 1: a = h
-    if (MODE == 0) {
-        a = unit / (NRT * HT);
-        b = (unit / HT) % NRT;
-    } else {
-        a = unit / HT;
-        b = 0;
-    }
-    const uint32_t c = unit % HT;
-    for (uint32_t i = 0; i < nsrc; ++i) {
-        const uint32_t page = MODE == 0 ? SRC_OFF + (b * 4 + i) * HT + c : (i * NRT + a / 4) * HT + c;
-        noc.async_read(
-            src,
-            CoreLocalMem<uint32_t>(base + (1 + i) * tile_bytes),
-            tile_bytes,
-            {.page_id = page, .offset_bytes = 0},
-            {.offset_bytes = 0});
-    }
-    for (uint32_t w = 0; w < tile_bytes / 4; ++w) {
-        d[w] = 0;
-    }
-    noc.async_read_barrier();
-    invalidate_l1_cache();
-
-    // bf16 tile element (r, col) = 16-bit word (r >> 4) * 512 + (col >> 4) * 256 + (r & 15) * 16 + (col & 15); a row
-    // piece (one face column) = 8 32-bit words
-    for (uint32_t i = 0; i < nsrc; ++i) {
-        const CoreLocalMem<volatile uint32_t> s(base + (1 + i) * tile_bytes);
-        for (uint32_t j = 0; j < rows; ++j) {
-            const uint32_t rs = MODE == 0 ? a * rows + j : (a % 4) * rows + j;  // source row
-            const uint32_t rd = MODE == 0 ? i * rows + j : i * rows + j;        // destination row
-            const uint32_t so = ((rs >> 4) * 512 + (rs & 15) * 16) / 2, dof = ((rd >> 4) * 512 + (rd & 15) * 16) / 2;
-            for (uint32_t f = 0; f < 2; ++f) {
-                for (uint32_t k = 0; k < 8; ++k) {
-                    d[dof + f * 128 + k] = s[so + f * 128 + k];
+        // bf16 tile element (r, col) = 16-bit word (r >> 4) * 512 + (col >> 4) * 256 + (r & 15) * 16 + (col & 15); a
+        // row piece (one face column) = 8 32-bit words
+        for (uint32_t i = 0; i < nsrc; ++i) {
+            const CoreLocalMem<volatile uint32_t> s(base + (1 + i) * tile_bytes);
+            for (uint32_t j = 0; j < rows; ++j) {
+                const uint32_t rs = MODE == 0 ? a * rows + j : (a % 4) * rows + j;  // source row
+                const uint32_t rd = MODE == 0 ? i * rows + j : i * rows + j;        // destination row
+                const uint32_t so = ((rs >> 4) * 512 + (rs & 15) * 16) / 2,
+                               dof = ((rd >> 4) * 512 + (rd & 15) * 16) / 2;
+                for (uint32_t f = 0; f < 2; ++f) {
+                    for (uint32_t k = 0; k < 8; ++k) {
+                        d[dof + f * 128 + k] = s[so + f * 128 + k];
+                    }
                 }
             }
         }
+        dst_page = MODE == 0 ? (a * NRT + b) * HT + c : a * HT + c;
+        noc.async_write(
+            CoreLocalMem<uint32_t>(base),
+            dst,
+            tile_bytes,
+            {.offset_bytes = 0},
+            {.page_id = dst_page, .offset_bytes = 0});
+        noc.async_write_barrier();
     }
-    dst_page = MODE == 0 ? (a * NRT + b) * HT + c : a * HT + c;
-    noc.async_write(
-        CoreLocalMem<uint32_t>(base), dst, tile_bytes, {.offset_bytes = 0}, {.page_id = dst_page, .offset_bytes = 0});
-    noc.async_write_barrier();
 }

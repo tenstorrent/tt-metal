@@ -35,6 +35,7 @@ from models.demos.blackhole.qwen4_35b_a3b.ttnn.dfl import iface
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.draft.config import LANE_ROWS
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.draft.dflash2 import build_tables
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.draft.lockstep import run_lockstep, selector_lockstep
+from models.demos.blackhole.qwen4_35b_a3b.ttnn.fused.ring_lane import RingLaneCopy, alloc_record
 
 
 @dataclass(frozen=True)
@@ -51,6 +52,17 @@ class RoundIn:
         adv, live = np.asarray(self.adv), np.asarray(self.live, bool)
         if ((adv < 1) | (adv > W))[live].any():
             raise ValueError(f"adv {adv.tolist()} outside [1, {W}] on a live lane")
+
+
+@dataclass
+class LaneRecord:
+    """One lane's draft state as a prefix-cache tail record carries it: DLEN (== the record position P_r), the lane's first valid key position ``lo`` (0 for a ring filled from the start, P0 of a lane
+    that began cold) and the ring image: one record tensor [2 L, 1, RS, hd] bf16 per distinct kv head (K0 V0 K1 V1 ...; 5.3 MB each, 10.65 MB for the 2 kv heads of the draft).
+    """
+
+    dlen: int
+    lo: int
+    tensors: dict  # kv head -> ttnn tensor
 
 
 class DraftOutput:
@@ -88,6 +100,12 @@ class Drafter:
     def snapshot_lane(self, u: int, into=None):
         raise NotImplementedError
 
+    def restore_lane(self, u: int, record) -> None:
+        raise NotImplementedError
+
+    def prefill_rows(self, taps, u: int, p0: int, n_real: int) -> None:
+        raise NotImplementedError
+
 
 class LockstepDrafter(Drafter):
     def __init__(self, ranks, *, W: int = iface.MAX_W):
@@ -100,6 +118,11 @@ class LockstepDrafter(Drafter):
         self.ranks, self.cfg, self.B, self.dev, self.W = ranks, r0.cfg, r0.lanes, r0.dev, W
         self.dlen = np.zeros(self.B, np.int64)
         self.lo = np.zeros(self.B, np.int64)  # first position each lane's ring holds keys for
+        self.kv_ranks = (
+            {}
+        )  # kv head -> the ranks holding it (tp 4: ranks (0, 1) share head 0, (2, 3) head 1): a record holds one image per head, a restore refills every rank of the head
+        for i, r in enumerate(ranks):
+            self.kv_ranks.setdefault(r.s.kv_lo, []).append(i)
 
     # ------------------------------------------------------------------------------------------------------------------------------- lanes
     def start_lane(self, u: int, p0: int, record=None) -> None:
@@ -114,11 +137,49 @@ class LockstepDrafter(Drafter):
     def reset_lane(self, u: int) -> None:
         self.dlen[u] = self.lo[u] = 0
 
-    def snapshot_lane(self, u: int, into=None):
-        raise NotImplementedError("ring record carry: ttnn/draft/carry.py")
+    # ----------------------------------------------------------------------------------------------------------------------- record carry
+    def _rings(self, rank):
+        return [t for l in range(self.cfg.layers) for t in (rank.ringK[l], rank.ringV[l])]  # K0 V0 K1 V1 ...
 
-    def restore_lane(self, u: int, record) -> None:
-        raise NotImplementedError("ring record carry: ttnn/draft/carry.py")
+    def alloc_record(self) -> LaneRecord:
+        """An empty record (the arena slot: allocated ONCE, before any capture)."""
+        cfg = self.cfg
+        return LaneRecord(
+            0, 0, {h: alloc_record(self.dev, 2 * cfg.layers, cfg.ring_slots, cfg.hd) for h in self.kv_ranks}
+        )
+
+    def snapshot_lane(self, u: int, into: LaneRecord | None = None) -> LaneRecord:
+        """Copy lane ``u``'s ring image (every kv head, from the first rank holding it) + DLEN + lo into ``into`` (a new record when None). ONE DM program per kv head."""
+        rec = into or self.alloc_record()
+        for h, rs in self.kv_ranks.items():
+            RingLaneCopy(self.dev, self._rings(self.ranks[rs[0]]), u, 0).run(rec.tensors[h])
+        rec.dlen, rec.lo = int(self.dlen[u]), int(self.lo[u])
+        return rec
+
+    def restore_lane(self, u: int, record: LaneRecord) -> None:
+        """Refill lane ``u``'s rings (every rank of every kv head) from the record: DLEN = the record's, lo = the record's. A restored lane's draft equals the warm lane's (the ring image is bit-exact)."""
+        if set(record.tensors) != set(self.kv_ranks):
+            raise ValueError(f"record holds kv heads {sorted(record.tensors)}, the drafter has {sorted(self.kv_ranks)}")
+        for h, rs in self.kv_ranks.items():
+            for i in rs:
+                RingLaneCopy(self.dev, self._rings(self.ranks[i]), u, 1).run(record.tensors[h])
+        self.dlen[u], self.lo[u] = record.dlen, record.lo
+
+    def prefill_rows(self, taps, u: int, p0: int, n_real: int) -> None:
+        """Feed a prefill chunk of 32 consecutive rows of lane ``u`` (positions p0 .. p0 + 31, ``taps`` [5, 1, 32, h] like ``step``'s) into the lane's ring; ``n_real`` rows are real (the rest are garbage past the
+        lane's end). Chunks come in order: ``p0 == DLEN``."""
+        if int(p0) != int(self.dlen[u]):
+            raise ValueError(f"lane {u}: prefill rows at {p0} but DLEN = {self.dlen[u]}")
+        if not 1 <= n_real <= 32:
+            raise ValueError(f"n_real {n_real} outside [1, 32]")
+        cfg = self.cfg
+        want = (cfg.ntaps, 1, 32, cfg.hidden)
+        if tuple(taps.shape) != want or taps.dtype != ttnn.bfloat16 or taps.layout != ttnn.TILE_LAYOUT:
+            raise ValueError(f"taps: {taps.dtype} {taps.layout} {tuple(taps.shape)}, expected bf16 TILE {want}")
+        cat = ttnn.experimental.view(taps, (1, 1, 32, cfg.ntaps * cfg.hidden))
+        for r in self.ranks:
+            r.prefill(cat, u, int(p0))
+        self.dlen[u] = p0 + n_real
 
     # -------------------------------------------------------------------------------------------------------------------------------- round
     def step(self, taps, rnd: RoundIn, k: int) -> DraftOutput:

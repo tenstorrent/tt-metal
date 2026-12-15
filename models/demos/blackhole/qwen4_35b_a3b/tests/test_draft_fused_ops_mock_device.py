@@ -34,6 +34,7 @@ from models.demos.blackhole.qwen4_35b_a3b.ttnn.draft.weights import load_raw, sy
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.fused.draft_ring import DraftRingWrite, reference_ring_write
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.fused.dyn_conv import DynConv, reference_apply
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.fused.head_shuffle import HeadShuffle, reference_merge, reference_split
+from models.demos.blackhole.qwen4_35b_a3b.ttnn.fused.ring_lane import RingLaneCopy, alloc_record, reference_snapshot
 
 torch.set_num_threads(1)
 PROGRAM = Path(os.environ.get("PROGRAM", "/home/ttuser/ssinghal/qwen4_program"))
@@ -158,7 +159,7 @@ def test_draft_ring_rejects_bad_geometry(mesh, bad):
     elif bad == "pos":
         pos = up(mesh, torch.zeros(1, 1, 1, 16).bfloat16(), BF, RM)
     else:
-        kw = dict(row_layout=2)
+        kw = dict(row_layout=3)  # 0 / 1 / 2 are the layouts
     try:
         DraftRingWrite(mesh, B, RS, hd, ring, ring, pos, **kw)
     except ValueError:
@@ -257,3 +258,64 @@ def test_sdpa_compiles_at_the_real_ring_geometry(mesh):
         q, k, v, attn_mask=m, is_causal=False, scale=128**-0.5, program_config=pc, compute_kernel_config=ckc
     )
     assert tuple(o.shape) == (B, 1, 32, 128)
+
+
+# ---------------------------------------------------------------------------------------------------------------------------- phase 2: prefill chunk write (layout 2) and the record carry (ring_lane)
+@pytest.mark.parametrize("lane", [0, 2, 3])
+def test_ring_layout2_reference_is_a_consecutive_chunk_write(lane):
+    """layout 2: 32 CONSECUTIVE rows of ONE lane: row r at slot (p0 + r) mod RS of that lane, every other lane untouched."""
+    RS, hd, B = 96, 32, 4
+    g = torch.Generator().manual_seed(lane)
+    ring = torch.randn(B, RS, hd, generator=g).to(torch.bfloat16)
+    rows = torch.randn(32, hd, generator=g).to(torch.bfloat16)
+    p0 = RS - 7  # the chunk wraps
+    got = reference_ring_write(ring.float().numpy(), rows.float().numpy(), (lane, p0), 2)
+    want = ring.float().numpy().copy()
+    for r in range(32):
+        want[lane, (p0 + r) % RS] = rows[r].float().numpy()
+    assert np.array_equal(got, want)
+
+
+def test_ring_lane_reference_is_a_lane_copy():
+    rings = [np.random.RandomState(i).randn(4, 96, 32).astype(np.float32) for i in range(4)]
+    rec = reference_snapshot(rings, 2)
+    assert rec.shape == (4, 96, 32) and all(np.array_equal(rec[i], rings[i][2]) for i in range(4))
+
+
+def test_draft_ring_layout2_compiles_at_real_geometry(mesh):
+    B, RS, hd = 4, 2080, 128
+    ring_k, ring_v = (up(mesh, torch.zeros(B, 1, RS, hd).bfloat16(), BF, TILE) for _ in range(2))
+    pos = up(mesh, torch.zeros(1, 1, 1, 16, dtype=torch.int64).to(torch.uint32), U32, RM)
+    op = DraftRingWrite(mesh, B, RS, hd, ring_k, ring_v, pos, row_layout=2, lane=3)
+    assert op.units == 2 * (hd // 32)
+    op.write(*[up(mesh, torch.randn(1, 1, 32, hd).bfloat16(), BF, TILE) for _ in range(2)])
+
+
+@pytest.mark.parametrize("mode", [0, 1])
+@pytest.mark.parametrize("L", [1, 5])
+def test_ring_lane_compiles_at_real_geometry(mesh, L, mode):
+    B, RS, hd = 4, 2080, 128
+    rings = [up(mesh, torch.zeros(B, 1, RS, hd).bfloat16(), BF, TILE) for _ in range(2 * L)]
+    rec = alloc_record(mesh, 2 * L, RS, hd)
+    RingLaneCopy(mesh, rings, 1, mode).run(rec)
+
+
+@pytest.mark.parametrize("bad", ["lane", "dtype", "rec", "rs"])
+def test_ring_lane_rejects_bad_inputs(mesh, bad):
+    B, RS, hd = 4, 2080, 128
+    mk = lambda shape=(B, 1, RS, hd), dt=BF: up(
+        mesh, torch.zeros(*shape).bfloat16() if dt == BF else torch.zeros(*shape), dt, TILE
+    )  # noqa: E731
+    rings, rec, lane = [mk(), mk()], alloc_record(mesh, 2, RS, hd), 1
+    try:
+        if bad == "lane":
+            RingLaneCopy(mesh, rings, B, 0)
+        elif bad == "dtype":
+            RingLaneCopy(mesh, [mk(dt=FP), mk(dt=FP)], lane, 0)
+        elif bad == "rs":
+            RingLaneCopy(mesh, [mk((B, 1, 2081, hd))] * 2, lane, 0)
+        else:
+            RingLaneCopy(mesh, rings, lane, 0).run(alloc_record(mesh, 4, RS, hd))
+    except ValueError:
+        return
+    raise AssertionError("bad input must be rejected")

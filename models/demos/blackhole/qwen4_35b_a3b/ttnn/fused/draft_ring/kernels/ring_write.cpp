@@ -45,91 +45,96 @@ void kernel_main() {
     constexpr uint32_t L = get_compile_time_arg_val(4);
     constexpr uint32_t RK_STRIDE = get_compile_time_arg_val(5), RK_OFF = get_compile_time_arg_val(6);
     constexpr uint32_t RV_STRIDE = get_compile_time_arg_val(7), RV_OFF = get_compile_time_arg_val(8);
-    constexpr auto rk_args = TensorAccessorArgs<9>();
+    constexpr uint32_t LANE0 = get_compile_time_arg_val(9);
+    constexpr auto rk_args = TensorAccessorArgs<10>();
     constexpr auto rv_args = TensorAccessorArgs<rk_args.next_compile_time_args_offset()>();
     constexpr auto pos_args = TensorAccessorArgs<rv_args.next_compile_time_args_offset()>();
     constexpr auto gk_args = TensorAccessorArgs<pos_args.next_compile_time_args_offset()>();
     constexpr auto gv_args = TensorAccessorArgs<gk_args.next_compile_time_args_offset()>();
     static_assert(RS % 32 == 0 && RS >= 64, "the ring is whole tiles");
-    constexpr uint32_t rows = 8, tile_bytes = 2048, pos_bytes = 64, l1_align = 64;
+    constexpr uint32_t rows = ROW_LAYOUT == 2 ? 32 : 8, tile_bytes = 2048, pos_bytes = 64, l1_align = 64;
+    constexpr uint32_t BU = ROW_LAYOUT == 2 ? 1 : B;  // lanes a unit range runs over
 
     const auto rows_k = TensorAccessor(rk_args, get_arg_val<uint32_t>(0));
     const auto rows_v = TensorAccessor(rv_args, get_arg_val<uint32_t>(1));
     const auto pos = TensorAccessor(pos_args, get_arg_val<uint32_t>(2));
-    const uint32_t unit = get_arg_val<uint32_t>(3);
-    const uint32_t layer = unit / (2 * B * HT), which = (unit / (B * HT)) % 2, lane = (unit / HT) % B, c = unit % HT;
-    const auto ring_k = TensorAccessor(gk_args, get_arg_val<uint32_t>(4 + layer));
-    const auto ring_v = TensorAccessor(gv_args, get_arg_val<uint32_t>(4 + L + layer));
+    const uint32_t unit0 = get_arg_val<uint32_t>(3), count = get_arg_val<uint32_t>(4);
     const Noc noc;
-
-    // scratch: [pos 64 B][rows tile][ring tile 0][ring tile 1]
     CircularBuffer cb(0);
     cb.reserve_back(1);
     const uint32_t base = (cb.get_write_ptr() + l1_align - 1) & ~(l1_align - 1);
-    const uint32_t o_rows = pos_bytes, o_t0 = o_rows + tile_bytes, o_t1 = o_t0 + tile_bytes;
+    for (uint32_t unit = unit0; unit < unit0 + count; ++unit) {
+        const uint32_t layer = unit / (2 * BU * HT), which = (unit / (BU * HT)) % 2, c = unit % HT;
+        const uint32_t lane = ROW_LAYOUT == 2 ? LANE0 : (unit / HT) % BU;
+        const auto ring_k = TensorAccessor(gk_args, get_arg_val<uint32_t>(5 + layer));
+        const auto ring_v = TensorAccessor(gv_args, get_arg_val<uint32_t>(5 + L + layer));
 
-    noc.async_read(
-        pos, CoreLocalMem<uint32_t>(base), pos_bytes, {.page_id = 0, .offset_bytes = 0}, {.offset_bytes = 0});
-    noc.async_read_barrier();
-    invalidate_l1_cache();
-    const uint32_t p = CoreLocalMem<volatile uint32_t>(base)[lane];
-    const uint32_t s0 = p % RS;
-    const uint32_t tr0 = s0 / 32,
-                   tr1 = ((s0 + rows - 1) % RS) / 32;  // the tile rows of the first / last slot (consecutive modulo RS)
+        // scratch: [pos 64 B][rows tile][ring tile 0][ring tile 1]
+        const uint32_t o_rows = pos_bytes, o_t0 = o_rows + tile_bytes, o_t1 = o_t0 + tile_bytes;
 
-    const uint32_t lane_tiles = (RS / 32) * HT;
-    const uint32_t page0 = lane * lane_tiles + tr0 * HT + c, page1 = lane * lane_tiles + tr1 * HT + c;
-    if (which == 0) {
         noc.async_read(
-            rows_k,
-            CoreLocalMem<uint32_t>(base + o_rows),
-            tile_bytes,
-            {.page_id = layer * RK_STRIDE + RK_OFF + c, .offset_bytes = 0},
-            {.offset_bytes = 0});
-        noc.async_read(
-            ring_k,
-            CoreLocalMem<uint32_t>(base + o_t0),
-            tile_bytes,
-            {.page_id = page0, .offset_bytes = 0},
-            {.offset_bytes = 0});
-        if (tr1 != tr0) {
+            pos, CoreLocalMem<uint32_t>(base), pos_bytes, {.page_id = 0, .offset_bytes = 0}, {.offset_bytes = 0});
+        noc.async_read_barrier();
+        invalidate_l1_cache();
+        const uint32_t p = CoreLocalMem<volatile uint32_t>(base)[lane];
+        const uint32_t s0 = p % RS;
+        const uint32_t tr0 = s0 / 32,
+                       tr1 = ((s0 + rows - 1) % RS) /
+                             32;  // the tile rows of the first / last slot (consecutive modulo RS)
+
+        const uint32_t lane_tiles = (RS / 32) * HT;
+        const uint32_t page0 = lane * lane_tiles + tr0 * HT + c, page1 = lane * lane_tiles + tr1 * HT + c;
+        if (which == 0) {
+            noc.async_read(
+                rows_k,
+                CoreLocalMem<uint32_t>(base + o_rows),
+                tile_bytes,
+                {.page_id = layer * RK_STRIDE + RK_OFF + c, .offset_bytes = 0},
+                {.offset_bytes = 0});
             noc.async_read(
                 ring_k,
-                CoreLocalMem<uint32_t>(base + o_t1),
+                CoreLocalMem<uint32_t>(base + o_t0),
                 tile_bytes,
-                {.page_id = page1, .offset_bytes = 0},
+                {.page_id = page0, .offset_bytes = 0},
                 {.offset_bytes = 0});
-        }
-    } else {
-        noc.async_read(
-            rows_v,
-            CoreLocalMem<uint32_t>(base + o_rows),
-            tile_bytes,
-            {.page_id = layer * RV_STRIDE + RV_OFF + c, .offset_bytes = 0},
-            {.offset_bytes = 0});
-        noc.async_read(
-            ring_v,
-            CoreLocalMem<uint32_t>(base + o_t0),
-            tile_bytes,
-            {.page_id = page0, .offset_bytes = 0},
-            {.offset_bytes = 0});
-        if (tr1 != tr0) {
+            if (tr1 != tr0) {
+                noc.async_read(
+                    ring_k,
+                    CoreLocalMem<uint32_t>(base + o_t1),
+                    tile_bytes,
+                    {.page_id = page1, .offset_bytes = 0},
+                    {.offset_bytes = 0});
+            }
+        } else {
+            noc.async_read(
+                rows_v,
+                CoreLocalMem<uint32_t>(base + o_rows),
+                tile_bytes,
+                {.page_id = layer * RV_STRIDE + RV_OFF + c, .offset_bytes = 0},
+                {.offset_bytes = 0});
             noc.async_read(
                 ring_v,
-                CoreLocalMem<uint32_t>(base + o_t1),
+                CoreLocalMem<uint32_t>(base + o_t0),
                 tile_bytes,
-                {.page_id = page1, .offset_bytes = 0},
+                {.page_id = page0, .offset_bytes = 0},
                 {.offset_bytes = 0});
+            if (tr1 != tr0) {
+                noc.async_read(
+                    ring_v,
+                    CoreLocalMem<uint32_t>(base + o_t1),
+                    tile_bytes,
+                    {.page_id = page1, .offset_bytes = 0},
+                    {.offset_bytes = 0});
+            }
         }
-    }
-    noc.async_read_barrier();
-    invalidate_l1_cache();
+        noc.async_read_barrier();
+        invalidate_l1_cache();
 
-    // bf16 tile element (r, col) is 16-bit word (r >> 4) * 512 + (col >> 4) * 256 + (r & 15) * 16 + (col & 15): one
-    // row's 32 columns = two 16-word pieces (face columns 0 / 1)
-    const CoreLocalMem<volatile uint16_t> src(base + o_rows), t0(base + o_t0), t1(base + o_t1);
-    for (uint32_t j = 0; j < rows; ++j) {
-        const uint32_t r = ROW_LAYOUT == 0 ? lane * rows + j : j * B + lane;
+        // bf16 tile element (r, col) is 16-bit word (r >> 4) * 512 + (col >> 4) * 256 + (r & 15) * 16 + (col & 15): one
+        // row's 32 columns = two 16-word pieces (face columns 0 / 1)
+        const CoreLocalMem<volatile uint16_t> src(base + o_rows), t0(base + o_t0), t1(base + o_t1);
+        for (uint32_t j = 0; j < rows; ++j) {
+            const uint32_t r = ROW_LAYOUT == 0 ? lane * rows + j : (ROW_LAYOUT == 1 ? j * B + lane : j);
 #if DR_MUTANT == 1
         const uint32_t d = s0;
 #else
@@ -147,7 +152,7 @@ void kernel_main() {
                 }
             }
         }
-    }
+        }
     auto& ring = which == 0 ? ring_k : ring_v;
     noc.async_write(
         CoreLocalMem<uint32_t>(base + o_t0),
@@ -164,4 +169,5 @@ void kernel_main() {
             {.page_id = page1, .offset_bytes = 0});
     }
     noc.async_write_barrier();
+    }
 }

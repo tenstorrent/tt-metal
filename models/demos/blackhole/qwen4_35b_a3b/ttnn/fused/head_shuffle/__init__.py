@@ -40,16 +40,16 @@ def reference_merge(src: np.ndarray, B: int, nh: int, hd: int) -> np.ndarray:
 
 
 class HeadShuffle:
-    def __init__(self, dev, B: int, nh: int, hd: int = 128):
+    def __init__(self, dev, B: int, nh: int, hd: int = 128, cores: int | None = None):
         if not 1 <= B <= 4 or nh % 4 or hd % 32:
             raise ValueError(f"head_shuffle: B {B} (1..4), nh {nh} (a multiple of 4), hd {hd} (a multiple of 32)")
-        self.dev, self.B, self.nh, self.hd, self.HT = dev, B, nh, hd, hd // 32
+        self.dev, self.B, self.nh, self.hd, self.HT, self.cores = dev, B, nh, hd, hd // 32, cores
 
     def _build(self, mode, src, dst, units, src_off):
-        work = fp.split_work(units, self.dev)
+        work = fp.split_work(units, self.dev, cores=self.cores)
         cores = fp.core_set(work)
         cta = [mode, self.B, self.nh, self.HT, src_off] + fp.accessor_args(src) + fp.accessor_args(dst)
-        rta = [(w.core, [src.buffer_address(), dst.buffer_address(), w.start]) for w in work]
+        rta = [(w.core, [src.buffer_address(), dst.buffer_address(), w.start, w.count]) for w in work]
         kernel = fp.reader_kernel(fp.kernel_source(NAME, "shuffle.cpp"), cores, cta, rta)
         return fp.program_descriptor([kernel], [fp.cb_descriptor(0, ttnn.uint32, 5 * 2048 + 64, 1, cores)])
 
