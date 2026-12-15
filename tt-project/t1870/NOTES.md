@@ -666,3 +666,23 @@ new `ROWS voice matched ref, times:` note at once. What each box has (read 17:36
 - `cpujob1870.sh` refuses any `$T` but `/home/smarton/fasth3-t1870` and takes `E1841=<environment folder>`, `MATCH=R`,
   `CPUS`, `THREADS` (at most 24). A restart stages bin/, `dump-p1/` (from `job-dump/p1/dump` here, with
   `SHA256SUMS.staged`), seed/ and in/ as `stagematch1870.sh` does, plus a ledger entry with an end date.
+
+### 17:42 PST: the restart box, if one is needed, is yyz2-d30u08 (read 17:44 PST)
+
+- It holds everything but our small files: task 1841's whole environment `/mnt/raid/smarton/fasth3-t1841` (venv, model,
+  src-flash, seed, weights, `setup.ok`; no `lane/`, no `q/`, check for `weights.ok`), the weights the device job read
+  (`/mnt/raid/smarton/fasth3-t1793/flash/ref2va_bf16`, list `/mnt/raid/smarton/fasth3-d30u08/t1870/sums/ref2va_bf16.check`)
+  and the job's own dump under `/mnt/raid/smarton/fasth3-d30u08/t1870/p` (check it against `job-dump/p1/dump/SHA256SUMS`
+  here; then no dump copy is needed).
+- CPUs there at 17:44 PST: two task 1895 renders on 4-17 and 18-31 (about 6 CPUs' worth each); 1-2 carry weka. Free thread
+  ids: 0, 3, 32-63 (36-63 are the second threads of 4-31). A FastH3 CPU run there is paused by timing jobs.
+- `cpujob1870.sh` needs two changes for it: the model and weight folders as variables (it reads `$E/lane/models/minimax-h3`
+  and `$E/q/flash`, which d30u08 does not have) and the `weights.ok` test; `stagematch1870.sh` needs `BOX` as a variable
+  and the whole `$T` (MANIFEST.sha256, in/, seed/, bin/) as the first staging on yyz2-d26u08 had it. New folder
+  `/home/smarton/fasth3-t1870` there: a ledger entry with an end date.
+
+### 17:44 PST: rows note to ltx-rt-mac sent (id 1939035e6b6e0ed6, a reply to e507442db34a726d)
+
+Guard rows and the prompt-row figures as rows, no verdict, 897 characters. The end note (step 3 of the 17:15 PST section)
+then needs only E_D, E_R and `1 - E_R / E_D`, not these again. Hand-off of run 7568: `waiting`, `retry_when`
+`bash tt-project/t1870/probe1870.sh` (0: ended, gone or no answer for 20 min), `next_step` `bash tt-project/t1870/pullmatch1870.sh`.
