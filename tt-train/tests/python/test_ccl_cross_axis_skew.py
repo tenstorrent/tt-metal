@@ -48,10 +48,7 @@ import ttnn
 import ttml
 from gradient_sync_helpers import device, upload
 
-pytestmark = [
-    pytest.mark.requires_device,
-    pytest.mark.galaxy,
-]
+pytestmark = [pytest.mark.requires_device]
 
 PER_DEVICE_SHAPE = (1, 1, 64, 256)
 # all_gather / reduce_scatter split the last dim into whole tiles, so neither falls back to the
