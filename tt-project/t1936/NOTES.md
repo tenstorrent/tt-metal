@@ -355,3 +355,37 @@ Next steps, in order:
    (drive1936.py not tried on that tree). Never the same arm on two boxes: take it out of the other chain first.
 5. Sheet index.html, teeth 3x look, rows to the serving project on thread c2bc2c99e45f7164, hand-off; the lane files of
    ledger #10846 are removed at the end unless a passing arm's landing needs them.
+
+## run 7694, state at 14:05 PST 12-15 (3 compactions so far: read this first)
+Done in this run (commit 51091e0d3689 and this one):
+- om-f3-gbh02 lane: hold check is now health-only (`t1599/hold-health.sh`, ROUTE names it, old ROUTE kept as
+  ROUTE.before-t1936, ledger #10851); pre-send check `pre302.sh` (pod check rc 0, /health idle 600 s);
+  one box per arm through `claim1936.sh` + `/home/smarton/fasth3/data/t1936/claims.txt`.
+  Reply to the serving project sent (note 8b1888d1d0eb9778 on thread d47fb0cb72c3a90d).
+- chain302 (gen g) started 13:41 PST; t1936gw1 (build,warm) sent 13:49:03, STOPPED 13:51:54 by a user job
+  (hold-health: queue_depth=1). No clip. I stopped the chain by pid at 14:02 PST (nothing on the broker):
+  the cache jobs are no longer needed, see next.
+- Update 13:45 PST: the serving project allows reading its leaf in place (note 6b9bf5a9e6c42eee):
+  /mnt/sulphur/tt_dit_cache/minimax-h3-v1/minimax-h3/comfy_pruned_v1t_40222982712_resident_adaln/TP4_0_SP8_1_mesh4x8_bf16
+  (531 files, 41,462,625,169 B). Never /mnt/sulphur/srv/tt_dit_cache. No write there: our own leaf folder
+  under /mnt/sulphur/fasth3/cache with symlinks to its files; a new real file in our folder after a job
+  = mismatch: stop, ROWS note, build our own leaf. NEXT: make the symlink leaf (move gw1's partial leaf
+  aside), restart chain302 with `T1936_GEN=h` and steps without `w` (steps are read from fd 3), reply on
+  thread 6b9bf5a9e6c42eee in one line, ROWS note with the new first-row time.
+- yyz2-c21u08 (update 13:45 PST): I remove nothing there (a clean-up task does, to 200 G free).
+  /mnt/raid/smarton/fasth3-t1936/KEEP.txt written 14:03 PST (24 lines: tree-ba296b215de6,
+  build-f1d42f712847, venv, bin, in, cache/jit, upscaler, text_encoder/vae/audio leaves and model folders).
+  No copy from blx04 was started. 83 G free at 14:03 PST. NEXT: ledger entry for the folder; find which
+  ErosMax files are public (v1t = 10Eros_Max_8stepTurbo_v1.0_hybrid.safetensors 40,222,982,712 B; upscaler is
+  already there), anonymous check from the box, download with curl -C - only when free >= size + 100 G,
+  sha256 against our copy; then leaf build and arms through templates/broker-box/send.sh.
+- exabox: tree t1451 (9ef37adb150f) takes drive1936.py for base, noise-lo, noise-hi, upscale-plain
+  (subagent read; it has no MINIMAX_H3_REFINE_COLOR, so its base is not the served base). Job body
+  `exa1936.sh` written (cuts clips into parts/ for the fetch). The local worktree t1451 is gone: a clean
+  worktree folder named t1451 at 9ef37adb150f is needed for submit.sh. `submit.sh nodes` listed no node
+  that passes its check and the account holds 6 nodes against its limit of 4: a submit is refused now.
+  Submit line: `tt-project/exabox/submit.sh <wt>/t1451 tt-project/t1936/exa1936.sh --with
+  tt-project/t1936/box/drive1936.py --with tt-project/t1936/unset.inc --with
+  /home/smarton/fasth3/data/t1912/in/home.png --with /home/smarton/fasth3/data/t1912/in/prompt.txt
+  --time 30 --repeat 2 --name t1936-arms --purpose "..."`.
+- blx04 chain1936 (pid 3733276) still waits behind the stream; its job body filters arms by claims.
