@@ -4,6 +4,8 @@
 
 #include "impl/data_format/hw_data_format.hpp"
 
+#include <tt_stl/assert.hpp>
+
 namespace tt::tt_metal {
 
 namespace {
@@ -48,6 +50,17 @@ hw_format_t host_data_format_to_hw(DataFormat f) {
         case DataFormat::MxInt2: return kHwMxInt2;
         case DataFormat::UInt8: return kHwUInt8;
         case DataFormat::Fp8_e4m3: return kHwFp8P;
+        // Quasar has no Bfp formats. Their host values are Quasar MX codes, so passing them through would
+        // silently change the format.
+        case DataFormat::Bfp8:
+        case DataFormat::Bfp8_b:
+        case DataFormat::Bfp4:
+        case DataFormat::Bfp4_b:
+        case DataFormat::Bfp2:
+        case DataFormat::Bfp2_b:
+            TT_THROW(
+                "Quasar does not support Bfp data format {}. Use the MX equivalent (MxInt8, MxInt4 or MxInt2) instead.",
+                f);
         default: return static_cast<hw_format_t>(f);
     }
 }
