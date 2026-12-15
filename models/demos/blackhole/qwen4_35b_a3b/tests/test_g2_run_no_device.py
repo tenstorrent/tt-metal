@@ -273,3 +273,21 @@ def test_run_batches_without_arm_files_skips_the_token_gate(tmp_path):
         and all(g["ok"] is None for g in recs[0]["token_gate"])
         and "n/a" in recs[-1]["line"]
     )
+
+
+def test_mesh_drafter_flag_and_the_host_split_in_the_verdict(tmp_path, monkeypatch):
+    a = g2.parse(["--drafter", "mesh", "--drafter-embed", "own", "--trace-draft"])
+    assert (a.drafter, a.drafter_embed, a.trace_draft) == ("mesh", "own", True)
+    assert g2.parse([]).drafter == "lockstep" and g2.parse([]).drafter_embed == "model"
+    split = dict(a_ms=1.0, merge_ms=0.3, b_ms=0.2)
+    monkeypatch.setattr(FakeDrafter, "prof_summary", lambda self: split, raising=False)
+    rc, recs, _ = _run(tmp_path, args=dict(drafter="mesh"))
+    v = recs[-1]
+    assert rc == 0 and v["draft_split_ms"] == split and v["drafter"] == "mesh" and "mesh drafter: D" in v["line"]
+    monkeypatch.delattr(FakeDrafter, "prof_summary")
+    rc, recs, _ = _run(tmp_path)  # the lockstep drafter has no split
+    assert (
+        recs[-1]["draft_split_ms"] is None
+        and recs[-1]["drafter"] == "lockstep"
+        and "serial lockstep" in recs[-1]["line"]
+    )

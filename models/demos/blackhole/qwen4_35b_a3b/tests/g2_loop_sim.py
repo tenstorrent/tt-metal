@@ -5,7 +5,7 @@
 NOT a pytest (opens a device):
 
     cd /home/ttuser/ssinghal/wt/qwen4_wide_g2 && source /home/ttuser/ssinghal/qwen4_program/bin/ke_env.sh && ke_tree_env
-    /home/ttuser/ssinghal/qwen4_program/bin/sim.sh run g2_loop -t 3000 -- $PY models/demos/blackhole/qwen4_35b_a3b/tests/g2_loop_sim.py [--ring prefill|cold|both]
+    /home/ttuser/ssinghal/qwen4_program/bin/sim.sh run g2_loop -t 3000 -- $PY models/demos/blackhole/qwen4_35b_a3b/tests/g2_loop_sim.py [--ring prefill|cold|both] [--drafter lockstep|mesh]
 
 Gates: the tokens are the plain greedy ids whatever the (random-weight) drafter proposes; the drafter's DLEN checks of ``Drafter.step`` (positions == DLEN on every round, prefill rounds included) hold; prefill ring: every prompt
 position appended once, the lanes end at the model's final position; cold ring: the lanes start at the end of the prompt (``lo = P``) and the first draft has no taps. One SUMMARY line."""
@@ -33,6 +33,12 @@ spec.loader.exec_module(g2)
 
 ap = argparse.ArgumentParser()
 ap.add_argument("--ring", default="both", choices=("prefill", "cold", "both"))
+ap.add_argument(
+    "--drafter",
+    default="lockstep",
+    choices=("lockstep", "mesh"),
+    help="mesh: K-E phase 3 MeshDrafter, the tp-4 ViewRank stand-in of the SPMD rank (same stages / merge code; the sim has one chip, no CCL)",
+)
 ap.add_argument("--prompt", type=int, default=20)
 ap.add_argument("--new", type=int, default=16)
 a = ap.parse_args()
@@ -45,19 +51,28 @@ head = (torch.randn(CFG.vocab, CFG.hidden, generator=g) * 0.5).to(torch.bfloat16
 raw = load_raw(d)
 dev = open_dev()
 per = CFG.vocab // tp
-ranks = [
-    DraftFused(
-        dev,
-        shard_weights(raw, CFG, tp, r),
-        CFG,
-        lanes=B,
-        embed=embed,
-        lm_head_shard=head[r * per : (r + 1) * per],
-        opts=FusedOpts(),
-    )
-    for r in range(tp)
-]
-drafter = LockstepDrafter(ranks)
+ranks = (
+    []
+    if a.drafter == "mesh"
+    else [
+        DraftFused(
+            dev,
+            shard_weights(raw, CFG, tp, r),
+            CFG,
+            lanes=B,
+            embed=embed,
+            lm_head_shard=head[r * per : (r + 1) * per],
+            opts=FusedOpts(),
+        )
+        for r in range(tp)
+    ]
+)
+if a.drafter == "mesh":
+    from models.demos.blackhole.qwen4_35b_a3b.ttnn.draft.mesh import build_mesh_drafter
+
+    drafter = build_mesh_drafter(dev, raw, CFG, embed, head, tp=tp, B=B, spmd=False, ks=(W - 1,))
+else:
+    drafter = LockstepDrafter(ranks)
 slots = [
     ttnn.from_torch(
         (torch.randn(1, 1, 32, CFG.hidden, generator=g) * 0.7).to(torch.bfloat16),
@@ -91,5 +106,7 @@ for ring in ("prefill", "cold") if a.ring == "both" else (a.ring,):
     if not (ok_tok and ok_ring):
         bad.append(ring)
 close_dev(dev)
-print(f"SUMMARY sim=1 g2_loop rings={a.ring} bad={bad} {'PASS' if not bad else 'FAIL'} {time.time() - t0:.0f}s")
+print(
+    f"SUMMARY sim=1 g2_loop drafter={a.drafter} rings={a.ring} bad={bad} {'PASS' if not bad else 'FAIL'} {time.time() - t0:.0f}s"
+)
 sys.exit(1 if bad else 0)

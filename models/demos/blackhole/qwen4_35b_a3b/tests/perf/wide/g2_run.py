@@ -12,6 +12,11 @@ HOW THE DRAFT RANK RUNS (v1): the drafter is ``LockstepDrafter``: its tp = 4 ran
 copied chip 0 -> host -> the submesh (~0.6 ms [E]; ``SubmeshTapsFeed``). So the measured D is ~ tp x the per-rank figure of G-E2b (3.32 ms / rank on its own chip, PAR) and is reported as ``draft_ms`` (serial); the figures that
 matter here are AL, the tokens and the loop wiring. A mesh drafter (rank r on chip r, ttnn all-reduce on the ring) is K-E phase 3. ``--trace-draft`` captures the append + block of the 4 ranks in ONE trace (the selector merge reads the host: eager).
 
+--drafter mesh (K-E phase 3, ``ttnn/draft/mesh.py``): ONE SPMD ``DraftFused`` rank object on the model's OWN 1 x 4 ring mesh (draft rank r on chip r; no submesh): per-chip weight / lm_head shards (``PerDevice`` uploads), the tp = 4
+all-reduces of the block (10) and of the codebook rows (2) as ``ttnn.all_reduce`` on the ring, the five tap slots of K-G consumed on device (NO host hop: ``feed = model.taps.slots``), the model's own embedding table (``model.parts.emb.table``; ``--drafter-embed
+own`` uploads a private replicated copy, +1 GB / chip), per-chip top-16 + ONE small host merge per round, two traces (``--trace-draft``: A = append .. top-16, B = codebook rows .. walk). The measured ``draft_ms`` is then the per-round D of the production
+arrangement (G-E2b 3.32 ms per rank + the ring all-reduces + the merge round trip); verify and draft still SERIALIZE on the one mesh (one queue), and the proposals are still read to the host (``draft_hook``: the next verify's tokens are host arrays).
+
 RING / PREFIX:  --ring prefill (default)  the draft ring is built from position 0 by the prefill rounds themselves (each verify round of the prompt appends its taps rows: ``adv`` = the rows that are real; the prefill-side fill of
                                           K-E's design, no record needed);  --ring cold  nothing of the prompt reaches the ring: the lanes start at the end of the prompt (prefix-cache miss: ``start_lane(u, P, None)``, the first draft has no taps)
                                           and the draft sees only what it appended itself (K-I measured the cold loss: 11.5 % of AL).
@@ -362,6 +367,42 @@ def build_drafter(mesh, a, say):
     return dr, dev, cfg
 
 
+def build_mesh(model, mesh, a, K, say):
+    """The MESH drafter (see the module docstring): ``MeshDrafter`` of the real draft on the model's own ring mesh. ``a.drafter_embed`` = ``model`` shares ``model.parts.emb.table`` (replicated bf16 [vocab, hidden] on every chip),
+    ``own`` uploads a private replicated table. Returns (drafter, mesh, cfg); the taps are ``model.taps.slots`` as they are.
+    """
+    sys.path.insert(0, a.g0)
+    import eval_al as E
+
+    from models.demos.blackhole.qwen4_35b_a3b.ttnn.draft.config import DraftConfig
+    from models.demos.blackhole.qwen4_35b_a3b.ttnn.draft.dflash2f import FusedOpts
+    from models.demos.blackhole.qwen4_35b_a3b.ttnn.draft.mesh import build_mesh_drafter
+    from models.demos.blackhole.qwen4_35b_a3b.ttnn.draft.weights import load_raw
+
+    cfg, raw = DraftConfig.from_json(f"{a.g0}/draft"), load_raw(f"{a.g0}/draft")
+    emb, head = (
+        t.clone() for t in E.load_target_tables()
+    )  # anonymous memory (the mmap'd safetensors view hangs ttnn.from_torch)
+    embed = model.parts.emb.table if a.drafter_embed == "model" else emb
+    dr = build_mesh_drafter(
+        mesh,
+        raw,
+        cfg,
+        embed,
+        head,
+        tp=4,
+        B=a.users,
+        opts=FusedOpts.from_spec(a.fused),
+        spmd=True,
+        trace=a.trace_draft,
+        warm=2,
+        ks=(K,),
+    )
+    dr.profile = True
+    say(f"mesh drafter up: 1 SPMD rank on {mesh}, opts {dr.ranks[0].o}, embed={a.drafter_embed}, trace={a.trace_draft}")
+    return dr, mesh, cfg
+
+
 def run_batches(model, loop, batches, a, ti, rec, W) -> int:
     """The measured part of ``run`` (host tested with a fake model / drafter): every batch of ``batches`` (+ the cold-ring re-runs) through ``generate_wide`` with the drafter in the loop; per-batch / per-round records,
     the token gates against TI arm A / B (``ti`` = ``load_ti``: gated only when both arms exist), the pooled AL gate and the verdict line. Returns the exit code (0 / 1 / 4).
@@ -424,9 +465,12 @@ def run_batches(model, loop, batches, a, ti, rec, W) -> int:
         rec(ev="cold_loss", quartets=a.cold_quartets, al_main=summarize(main_same)["al"], al_cold=summarize(cold_pool)["al"],
             loss_pct=round(100 * (1 - summarize(cold_pool)["al"] / summarize(main_same)["al"]), 2))  # fmt: skip
     al_ok = tot.get("al", 0.0) >= a.al_gate
-    rec(ev="verdict", pooled=tot, al_gate=a.al_gate, al_ok=al_ok, tokens_ok=None if not ti_ok else not gate_bad, trace_error=getattr(drafter, "trace_error", None),
+    split = (
+        drafter.prof_summary() if hasattr(drafter, "prof_summary") else None
+    )  # the mesh drafter's host split of a round (enqueue A, read + merge + stage, enqueue B)
+    rec(ev="verdict", draft_split_ms=split, drafter=getattr(a, "drafter", "lockstep"), pooled=tot, al_gate=a.al_gate, al_ok=al_ok, tokens_ok=None if not ti_ok else not gate_bad, trace_error=getattr(drafter, "trace_error", None),
         line=f"G2 {'PASS' if al_ok and not gate_bad else 'FAIL'}: pooled AL {tot.get('al')} (gate >= {a.al_gate}) on {len(batches)} quartets ({','.join(kinds) or 'all'}), ring={a.ring}, "
-        f"round {tot.get('loop_ms')} ms = verify {tot.get('verify_ms')} + commit {tot.get('commit_ms')} + draft {tot.get('draft_ms')} (serial lockstep) + host {tot.get('host_ms')}, tok/s/user {tot.get('tok_s_user')}; "
+        f"round {tot.get('loop_ms')} ms = verify {tot.get('verify_ms')} + commit {tot.get('commit_ms')} + draft {tot.get('draft_ms')} ({'mesh drafter: D' if getattr(a, 'drafter', 'lockstep') == 'mesh' else 'serial lockstep'}) + host {tot.get('host_ms')}, tok/s/user {tot.get('tok_s_user')}; "
         f"tokens vs TI arm A/B: {'n/a (no arm files)' if not ti_ok else ('FAIL' if gate_bad else 'equal')}")  # fmt: skip
     return 4 if gate_bad else (0 if al_ok else 1)
 
@@ -460,6 +504,18 @@ def parse(argv=None):
         type=int,
         default=0,
         help="after the main pass, re-run the first N batches with the cold ring (the prompt never reaches the draft): the cold AL loss of K-I on silicon",
+    )
+    ap.add_argument(
+        "--drafter",
+        choices=("lockstep", "mesh"),
+        default="lockstep",
+        help="lockstep: the 4 tp ranks serial on a 1 x 1 submesh of chip 0 (taps bounced through the host); mesh: K-E phase 3, one SPMD rank on the model's own ring (see the docstring)",
+    )
+    ap.add_argument(
+        "--drafter-embed",
+        choices=("model", "own"),
+        default="model",
+        help="mesh drafter: share model.parts.emb.table or upload its own replicated copy",
     )
     ap.add_argument("--fused", default="v3", help="FusedOpts spec of the draft ranks (dflash2f.FusedOpts.from_spec)")
     ap.add_argument(
@@ -572,9 +628,13 @@ def run(a) -> int:
             ms.uninstall()
         model.phase_s = {}
         rec(ev="built", build_s=round(model.build_s, 1), B=B, W=W, K=K, context=context, quartets=len(batches), kinds=kinds, ring=a.ring, kernel_real=kernel_real,
-            gdn=os.environ.get("QWEN4_WIDE_GDN", "serial"), ti_refs=ti_ok, fused=a.fused, trace_draft=a.trace_draft)  # fmt: skip
-        drafter, ddev, dcfg = build_drafter(mesh, a, say)
-        feed = SubmeshTapsFeed(model.taps, ddev, dcfg.hidden)
+            gdn=os.environ.get("QWEN4_WIDE_GDN", "serial"), ti_refs=ti_ok, fused=a.fused, trace_draft=a.trace_draft, drafter=a.drafter)  # fmt: skip
+        if a.drafter == "mesh":
+            drafter, ddev, dcfg = build_mesh(model, mesh, a, K, say)
+            feed = None  # the slots of the verify model ARE the drafter's taps (same mesh, no host hop)
+        else:
+            drafter, ddev, dcfg = build_drafter(mesh, a, say)
+            feed = SubmeshTapsFeed(model.taps, ddev, dcfg.hidden)
         loop = DraftInLoop(model, drafter, K, B, ring=a.ring, taps_feed=feed).install()
         return run_batches(model, loop, batches, a, ti, rec, W)
     finally:
