@@ -20,7 +20,7 @@ from ...layers.conv2d import configure_conv2d
 from ...parallel.config import Flux2VaeParallelConfig
 from ...parallel.manager import CCLManager
 from ...utils import cache, tensor
-from .vae import ImagePadding, flat_to_row_major, warm_zero_padding
+from .vae import flat_to_row_major, warm_zero_padding
 from .vae_flux2 import Flux2VaeDecoder, Flux2VaeEncoder
 
 SUBFOLDER = "vae"
@@ -111,8 +111,8 @@ class Flux3KleinVaeDecoder(Flux2VaeDecoder):
 
 class Flux3KleinVaeEncoder(Flux2VaeEncoder):
     """Flux2VaeEncoder on an image extended below and to the right with zeros to split over the H and W axes:
-    `ImagePadding` per level keeps the extension zero for every conv and out of the group norms' statistics, as
-    Flux2VaeDecoder does."""
+    its `padding_masks` keep the extension zero for every conv and out of the group norms' statistics, as
+    Flux2VaeDecoder's do."""
 
     def __init__(self, **kwargs) -> None:
         super().__init__(**kwargs)
@@ -134,8 +134,8 @@ class Flux3KleinVae:
         dit_ccl_manager: CCLManager,
         dit_sp_axis: int,
         sizes: tuple[int, ...],
-        w_axis: int = 0,
         h_axis: int = 1,
+        w_axis: int = 0,
     ) -> None:
         self._snapshot = Path(snapshot)
         self._device = device
@@ -267,15 +267,12 @@ class Flux3KleinVae:
             on_host=True,
         )
         x = ttnn.to_device(host, self._device)
-        # The encoder shares the decoder's split, so its padding at each level is the decoder's at the mirrored one
-        masks = self._decoder.padding_masks(height=height // SCALE, width=width // SCALE)
-        ratio = self._decoder.padded_to_real_ratio(height=height // SCALE, width=width // SCALE)
-        padding = None if masks is None else [ImagePadding(mask, ratio) for mask in reversed(masks)]
-        out = encoder.forward(x, padding)
+        masks = encoder.padding_masks(height=height, width=width)
+        out = encoder.forward(x, masks, encoder.padded_to_real_ratio(height=height, width=width))
         local_hw = encoder.output_hw((x.shape[1], x.shape[2]))
         ttnn.deallocate(x)
-        for level in padding or ():
-            ttnn.deallocate(level.mask)
+        for mask in masks or ():
+            ttnn.deallocate(mask)
         local = flat_to_row_major(out, local_hw, runtime_shapes=encoder.runtime_shapes)
         ttnn.deallocate(out)
         mean = tensor.to_torch(local, mesh_axes=[None, self.h_axis, self.w_axis, None]).float()
