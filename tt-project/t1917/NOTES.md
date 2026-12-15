@@ -406,3 +406,14 @@ adapter fl2v v1.3 on both sides in the rows. Half-precision twin on a box with r
   R3 (yyz2-c21u08) block 36/50, 204 s: about 18:06 PST; twin (yyz2-c31u02) block 6/50, 327 s: about 21:24 PST.
   Watchers `t1917-r3row` (runs/7531), `t1917-r4row2`, mirrors `t1917-mir-r3b3`, `t1917-mir-r42`,
   `t1917-mir-twin` (runs/7547) alive.
+
+### 17:27 PST 12-14: hand-off of run 7565 (waiting)
+
+- Rows table draft: `/home/smarton/fasth3/private/t1917/ROWS.md` (R1 and R2 of lxr-fl, the embeddings rows; R3, fl107,
+  fl243 and erosmax-stream marked as not yet there). The next run adds the forward-1 rows of R4 fp32 and of R3.
+- result.json of run 7565: `waiting`, `retry_when` `bash tt-project/t1917/wake1917.sh 1797303000` (cap 18:50 PST).
+  At 17:27 PST the probe said not yet (no `t1917-r3row.rc`, no `t1917-r4row2.rc`, no `r4-forward1.txt`).
+- Exact next step: read `/home/smarton/fasth3/private/t1917/r4-forward1.txt` and the R3 forward-1 row
+  (`tt-project/state/runs/7531/t1917-r3row.log`), put both in ROWS.md, say which of the three readings they fit in a
+  ROWS note and a reply to ltx-rt-mac (thread e507442db34a726d, under 900 characters: check `wc -c` first), o942
+  progress by 19:20 PST.
