@@ -70,3 +70,18 @@ Left: ponytail review (opus subagent), tell-first note to ltx-rt-mac (--reply e5
 `ttp/t1925-resident-adaln-tables-allocated-before-t-land` at 1f1a3ed0714e, `ttp push --detach`; then landed: note, serving note
 (--reply 2b6c5549fcdfea25), serve line in /home/smarton/fasth3/private/serve/LTX-RT-SERVE.txt + `ROWS serve line:` note,
 bin/fasth3-gap-row, result.json. If ltx-rt moves off 5b8e5dee0004: rebase, restage, rerun only the lxvs cell on the new head.
+
+## State at 20:35 PST 12-14 (run 7586): landing head is 704f0b9454e0
+
+- Review (opus subagent, ponytail lane): pass. Its `suggest:` (test name over-claimed) and `nit:` (stale docstring in
+  adaln_schedule_minimax_h3.py) are fixed in the one commit: new landing head 704f0b9454e0d4c42f0c05b1c7005fc97550ebcf
+  on 5b8e5dee0004 (was 1f1a3ed0714e; the two differ only in that docstring and the test's name and docstring).
+  CPU: 12 passed. Land branch `ttp/t1925-resident-adaln-tables-allocated-before-t-land` points at it.
+- Final cell on the exact landing head: `T1925_SHA=704f0b9454e0 bash tt-project/t1925/chain.sh final`, detached as
+  `t1925-final2` (20:27 PST), first broker job 460 on yyz2-d30u08. Want `CELL final-704f0b9454e0 PASS` in proof.log,
+  both arms cb3e5994dbb07653 / 6de36759eb4e705f.
+- ltx-rt-mac has the corrected sha (note 4ad2601bd8bfdccf, 20:32 PST).
+- No row of the gap table (bin/fasth3-rows-owners.json) belongs to this cut: no fasth3-gap-row call.
+- Left: `git fetch origin ltx-rt` (must be 5b8e5dee0004), switch to the land branch, `ttp push --detach`, the
+  `landed:` note, the serving note (`--reply 2b6c5549fcdfea25`), the serve line + `ROWS serve line:` note,
+  box-hours, result.json.
