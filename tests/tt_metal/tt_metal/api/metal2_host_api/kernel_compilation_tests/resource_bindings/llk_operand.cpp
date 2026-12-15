@@ -511,5 +511,41 @@ void kernel_main() {
     EXPECT_NO_THROW(Program(*mesh_device_, spec));
 }
 
+TEST_F(LLKOperandInterop, ScratchpadOperandCompilesInLlkDebugMode) {
+    // A compute kernel in LLK debug mode compiles an LLK op on a Scratchpad operand, with the bounds check.
+    ProgramSpec spec = MakeMinimalGen1ValidProgramSpec();
+    ASSERT_TRUE(spec.kernels[1].is_compute_kernel());
+    spec.kernels[1].advanced_options.llk_debug_mode = LLKDebugMode::ENABLE;
+    spec.kernels[1].source = KernelSpec::SourceCode{R"(
+#include "api/compute/common.h"
+#include "api/compute/experimental/2_0/eltwise_binary.h"
+#include "api/compute/experimental/2_0/hw_startup.h"
+#include "api/compute/experimental/2_0/pack.h"
+#include "api/llk_operand_from_tokens.h"
+#include "api/scratchpad.h"
+void kernel_main() {
+    Scratchpad<uint32_t> pad(scratch::pad);
+    using Op = LLKOperandFrom<scratch::pad>;
+    compute_kernel_hw_startup(Op{0}, Op{0}, Op{0});
+    ckernel::experimental::add_init(Op{0}, /*acc_to_dest=*/false);
+    tile_regs_acquire();
+    ckernel::experimental::add_tiles(pad.operand<Op>(), pad.operand<Op>(), 0, 1, 0);
+    tile_regs_commit();
+    tile_regs_wait();
+    ckernel::experimental::pack_tile(pad.operand<Op>(), 0, 0);
+    tile_regs_release();
+}
+)"};
+    spec.scratchpads = {ScratchpadSpec{
+        .unique_id = ScratchpadSpecName{"pad"},
+        .size_per_node = 2 * 2048,
+        .data_format_metadata = tt::DataFormat::Float16_b,
+    }};
+    spec.kernels[1].scratchpad_bindings.push_back(
+        KernelSpec::ScratchpadBinding{.scratchpad_spec_name = ScratchpadSpecName{"pad"}, .accessor_name = "pad"});
+
+    EXPECT_NO_THROW(Program(*mesh_device_, spec));
+}
+
 }  // namespace
 }  // namespace tt::tt_metal::experimental
