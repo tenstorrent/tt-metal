@@ -589,26 +589,20 @@ mcast_range_to_dst_dev_ids(uint8_t anchor_dev_id, uint16_t anchor_mesh_id, const
     const uint8_t anchor_col = anchor_dev_id % ew;
     const uint8_t anchor_row = anchor_dev_id / ew;
     HorizonMcastDevList result = {};
-    for (uint8_t e = 1; e <= r.e; ++e) {
-        const uint8_t col = anchor_col + e;
-        if (col < ew) {
-            result.ids[result.n++] = anchor_row * ew + col;
+    for (int32_t dr = -(int32_t)r.n; dr <= (int32_t)r.s; ++dr) {
+        const int32_t row = (int32_t)anchor_row + dr;
+        if (row < 0 || row >= (int32_t)ns) {
+            continue;
         }
-    }
-    for (uint8_t w = 1; w <= r.w; ++w) {
-        if (anchor_col >= w) {
-            result.ids[result.n++] = anchor_row * ew + (anchor_col - w);
-        }
-    }
-    for (uint8_t s = 1; s <= r.s; ++s) {
-        const uint8_t row = anchor_row + s;
-        if (row < ns) {
-            result.ids[result.n++] = row * ew + anchor_col;
-        }
-    }
-    for (uint8_t n = 1; n <= r.n; ++n) {
-        if (anchor_row >= n) {
-            result.ids[result.n++] = (anchor_row - n) * ew + anchor_col;
+        for (int32_t dc = -(int32_t)r.w; dc <= (int32_t)r.e; ++dc) {
+            if (dr == 0 && dc == 0) {
+                continue;
+            }
+            const int32_t col = (int32_t)anchor_col + dc;
+            if (col < 0 || col >= (int32_t)ew) {
+                continue;
+            }
+            result.ids[result.n++] = static_cast<uint8_t>(row) * ew + static_cast<uint8_t>(col);
         }
     }
     ASSERT(result.n > 0);
