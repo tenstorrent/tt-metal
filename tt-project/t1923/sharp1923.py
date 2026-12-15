@@ -26,6 +26,7 @@ V = {
     # the same 0.25 unsharp as one 5x5 kernel (1280 at the centre minus the binomial blur, over 1024) through ffmpeg's
     # convolution filter, which rounds to nearest where unsharp floors
     "g2-c25": "convolution=0m='-1 -4 -6 -4 -1 -4 -16 -24 -16 -4 -6 -24 1244 -24 -6 -4 -16 -24 -16 -4 -1 -4 -6 -4 -1':0rdiv=0.0009765625",
+    "g2-c10": "convolution=0m='-1 -4 -6 -4 -1 -4 -16 -24 -16 -4 -6 -24 2780 -24 -6 -4 -16 -24 -16 -4 -1 -4 -6 -4 -1':0rdiv=0.000390625",
 }
 FF = ["ffmpeg", "-nostdin", "-loglevel", "error", "-y", "-threads", "4"]
 W, H = 1344, 768

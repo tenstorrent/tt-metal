@@ -1,0 +1,81 @@
+<h2>Answer</h2>
+<p class="cap">FastH3 task #1923, measured 12-14 17:30 to 18:30 PST. Six arms on seeds 42-44 from the same start noise,
+10 s 1344x768, the owner's agent's start picture and prompt, rendered raw in one job (box yyz2-d30u08 through its broker,
+job 410, tree ltx-rt 03e000630779), then one export chain for every clip (named under the main table). Arms:
+a = 3 small + 1 full, Euler, colour keep (as served); a0 = the same without colour keep; b = 3 + 1 with LCM in every stage;
+c = 3 + 2 Euler; d = 3 + 2 LCM; e = 2 + 2 LCM. The job was not clean (1-minute box load 11-18 during the timed clips):
+seconds are not clean. Luma lines are read on raw clips; the serving host corrects them for users.</p>
+
+<h3>Point 1: which part makes still areas rough</h3>
+<ul>
+<li><b>Flat still areas (the wall): the export sharpen, and in it the rounding, not the sharpening.</b> Taking the sharpen
+off the fast recipe drops the wall shimmer S by 29-33 % on every seed (0.140 to 0.096 on the mean), 82 % of the gap to
+3 + 2 without sharpen (0.086). It does the same to the split recipes (23-36 %). Sharpen 0.10 reads the same as 0.25
+(0.140 both). ffmpeg's 8-bit unsharp rounds down: on the flat wall about 15 % of the pixels lose one grey level, in a
+pattern that changes every frame, whatever the factor. The same 0.25 sharpen as one 5x5 kernel that rounds to nearest
+leaves 99 % of the wall pixels unchanged and reads as no sharpen (S 0.098 and 0.117 against 0.100 and 0.111, seeds 42 and 44).</li>
+<li><b>Sweater (knit box): the sharpen again, here in step with its factor.</b> Arm a: +9 % at 0.10, +20 % at 0.25; the
+rounding kernel gives the same lift (+17 to 19 % at 0.25, +6 to 7 % at 0.10), so here it is the sharpening itself.
+Without sharpen the fast recipe is within 7 % of the split recipes in the knit on every seed.</li>
+<li><b>The refine sampler: not a part in still areas.</b> Euler to LCM changes the wall by -14 to +8 %, the sign changes with the seed.
+The colour keep: no part either (-4 to +3 %).</li>
+<li><b>The second refine forward: the rest.</b> A fifth to a quarter of the wall gap (10 %, 10 %, 27 % with Euler; -2 %, 11 %, 16 %
+with LCM), under my rule's 10 % on at least one seed, so by the rule 'no difference'. It gives the split recipes their detail:
+0.92-1.01 of the start picture's at frame 0 against 0.80-0.85 for the fast recipe without sharpen.</li>
+<li><b>Teeth and lips, by look at 3x (one frame a seed, no number): the sampler.</b> Euler with one refine forward (a) is ragged
+on all three seeds, with and without the sharpen (the sharpen makes it a little harder); 3 + 2 Euler is a little ragged at
+seed 42 only; every LCM arm (b, d, e) is even on all three seeds, a little softer.</li>
+</ul>
+
+<h3>Point 2: a recipe with the split's look at the fast recipe's time</h3>
+<ul>
+<li><b>By my rule: not shown.</b> No arm within 0.3 s of the fast recipe passes the numbers on all three seeds and the crops.
+Fast without sharpen passes seeds 42 and 43 and misses seed 44 (S 1.28 x the higher of d and e; limit 1.10), and its teeth
+crop is ragged at seed 42. 3 + 1 LCM without sharpen (b, +0.2 s) has even teeth and misses seed 44 on S (1.19 x).</li>
+<li><b>My proposal for stream clips is the fast recipe changed, not a split recipe:</b> keep 3 + 1 and replace the
+export's unsharp by a sharpen that rounds to nearest (the kernel under 'Sharpen variants'), or switch the sharpen off.
+With the rounding sharpen at 0.25 the wall is as calm as with no sharpen and the detail is 1.01-1.04 of the picture, level with the
+split recipes; the knit keeps today's lift. At 0.10 the knit lift is 6-7 % and the detail 0.84-0.86. With no sharpen the wall and
+the knit are at the split recipes' level and the picture is softer (0.80-0.85). No time cost on the device.</li>
+<li><b>2 + 2 is the answer only for the sweater and the teeth together:</b> it has the detail without a sharpen (0.92-1.01),
+the lowest knit shimmer on the mean (0.77 against 0.87 for fast without sharpen) and even teeth, at +1.65 s in my job (not clean;
+1.1 to 1.4 s in the owner's agent's rows). On the wall it is not calmer than fast without sharpen in my set (S 0.097 against
+0.096, F23 0.044 against 0.036). If only the teeth matter, 3 + 1 with LCM is the candidate at +0.2 s, by look only.</li>
+<li>Which recipe and which sharpen serving runs is the serving project's and the owner's call.</li>
+</ul>
+
+<h3>Point 3: a voice reference in the small stage</h3>
+<p>Answered in run 7557 (code read, no change): the small stage takes no voice reference on the first + last path today;
+the note is in the chat. It is needed only if a split recipe goes on stream clips with a voice, and my proposal is not a split recipe.</p>
+
+<h3>Lines the order asks for</h3>
+<ul>
+<li><b>verdict:</b> the arms are different recipes, so there is no PSNR/PCC first pass between them; the verdicts come from RULE.txt
+(written 17:12 PST, before my clips) and from the side-by-side look at the 3x crops. Misses are reported above, none dropped.</li>
+<li><b>background:</b> swim in arm d's background mask, each arm over arm d of the same seed: 0.87-1.04. No arm's
+background moves more than the 3 + 2 split's, and the sharpen does not change it (a at 0.25: 0.91-0.98).</li>
+<li><b>gap:</b> target 8.0 s or less on the device for the 10 s clip. Pipeline call, not clean: a 6.23 s (1.77 s under),
+a0 6.21 s, b 6.45 s (1.55 s under), e 7.88 s (0.12 s under), c 8.34 s (0.34 s over), d 8.74 s (0.74 s over).
+The proposed change is in the export and adds no device seconds.</li>
+<li><b>reconcile:</b> arm a: small stage 2.42 s (3 forwards of 0.71 s + 0.29 s set-up) + upscaler 0.35 s + full stage 2.19 s
+(1 forward of about 2.1 s) + decode 1.27 s = 6.23 s, residue 0.00 s. For b, d and e the small and full stages plus arm a's upscaler and
+decode land within 0.03 s of the call. A full forward is about 2.1 s, a small one 0.71 s (Euler) or 0.77 s (LCM).</li>
+<li><b>sources and model card:</b> the card's workflow is two passes with LCM (8 small + 3 full as served, 14.4-14.7 s in the
+owner's agent's rows); the fast recipe runs 3 + 1 with Euler, and serving adds unsharp 0.25 on export for the fast recipe only.
+Arms b, d and e use the card's sampler; b uses it in every stage, because the tree has one sampler for all stages
+(pipeline_minimax_h3.py:5171) and no key for Euler small + LCM refine.</li>
+<li><b>against the owner's agent's rows:</b> my fast at 0.25 matches (S 0.133-0.145 against 0.145-0.158, F 0.078-0.087 against
+0.083-0.091); my 3 + 2 mostly; my 2 + 2 reads higher (F 0.062-0.077 against 0.064-0.065, F23 0.035-0.051 against 0.030-0.032).
+Conclusions are drawn inside my own set.</li>
+</ul>
+
+<h3>Not measured</h3>
+<ul>
+<li>Clean seconds (the job was not clean) and serving's own export seconds.</li>
+<li>The rounding sharpen on first-generation frames: every sharpen variant here was applied to the crf 17 no-sharpen export of arm a
+(seeds 42 and 44), and the kernel assumes unsharp's 5x5 blur is the binomial one.</li>
+<li>Euler small + LCM refine (no key), so the teeth finding cannot say which stage's sampler does it.</li>
+<li>Teeth as a number (look only, one frame a seed); the knit sheets of seeds 43 and 44 were not viewed.</li>
+<li>The head shift in frames 1-8 under LCM at 3 + 1 (the luma rows show no dip in any arm).</li>
+<li>VBench rows; the card two-pass arm and quality high (not rendered here); why my 2 + 2 reads higher than the owner's agent's.</li>
+</ul>
