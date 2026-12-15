@@ -43,10 +43,14 @@ PathStep make_hop(
     eth_chan_directions facing,
     const std::optional<manifest::RouterRef>& router_ref,
     std::optional<uint32_t> vc) {
+    const manifest::Router* router = router_ref.has_value() ? manifest::find_router(facts, *router_ref) : nullptr;
     return PathStep{
-        .node = Hop{.chip = chip, .router = router_ref, .vc = vc},
+        .node =
+            Hop{.chip = chip,
+                .router = router != nullptr ? router_ref : std::nullopt,
+                .vc = router != nullptr ? vc : std::nullopt},
         .facing = facing,
-        .router = router_ref.has_value() ? manifest::find_router(facts, *router_ref) : nullptr};
+        .router = router};
 }
 
 // The ERISC whose fields give a receiver channel's values: the first that runs it, since validate_manifest checks that

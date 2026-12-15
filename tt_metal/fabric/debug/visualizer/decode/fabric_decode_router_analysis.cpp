@@ -43,6 +43,40 @@ std::vector<eth_chan_directions> list_directions(uint8_t bits) {
     return directions;
 }
 
+// Which sides of telemetry::round_end<SENDER, RECEIVER> ERISC `erisc` runs (fabric_erisc_router.cpp run_loop):
+// one ERISC runs single_erisc::run (both sides, whatever trimming left); on two ERISCs each runs the role whose
+// channels it services, or run_idle (neither side) when trimming left it none.
+struct EriscTelemetryRoles {
+    bool sender = false;
+    bool receiver = false;
+};
+
+EriscTelemetryRoles find_erisc_telemetry_roles(const manifest::Router& router, uint32_t erisc) {
+    if (router.fields.size() == 1) {
+        return {.sender = true, .receiver = true};
+    }
+    const auto services = [erisc](const auto& channel) {
+        return std::ranges::find(channel.serviced_by_eriscs, erisc) != channel.serviced_by_eriscs.end();
+    };
+    EriscTelemetryRoles roles;
+    for (const manifest::RouterVc& vc : router.vcs) {
+        roles.sender = roles.sender || std::ranges::any_of(vc.senders, services);
+        roles.receiver = roles.receiver || std::ranges::any_of(vc.receivers, services);
+    }
+    return roles;
+}
+
+bool is_statistic_written_by_roles(DynamicStatistics statistic, EriscTelemetryRoles roles) {
+    switch (statistic) {
+        case DynamicStatistics::HEARTBEAT_TX: return roles.sender;
+        case DynamicStatistics::HEARTBEAT_RX: return roles.receiver;
+        case DynamicStatistics::ROUTER_STATE:
+        case DynamicStatistics::BANDWIDTH: return roles.sender || roles.receiver;
+        case DynamicStatistics::NONE: return false;
+    }
+    return false;
+}
+
 }  // namespace
 
 std::optional<std::vector<VcDirections>> find_router_directions(const manifest::Router& router) {
@@ -120,7 +154,8 @@ bool writes_telemetry_statistic(const manifest::Router& router, uint32_t erisc, 
     }
     const manifest::RouterFields& fields = router.fields[erisc];
     return is_telemetry_statistic_written(
-        fields.telemetry_enabled, static_cast<uint8_t>(fields.telemetry_stats_mask), statistic);
+               fields.telemetry_enabled, static_cast<uint8_t>(fields.telemetry_stats_mask), statistic) &&
+           is_statistic_written_by_roles(statistic, find_erisc_telemetry_roles(router, erisc));
 }
 
 TelemetryStatistics find_written_telemetry_statistics(const manifest::Router& router) {

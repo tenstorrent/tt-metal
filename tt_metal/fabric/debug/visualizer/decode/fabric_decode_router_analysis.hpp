@@ -88,7 +88,9 @@ struct EriscCodeProfilingTimers {
 std::vector<EriscCodeProfilingTimers> find_enabled_code_profiling_timers(const manifest::Router& router);
 
 // Whether ERISC `erisc` of `router` writes `statistic` in the router's FabricTelemetry: its telemetry_enabled and
-// telemetry_stats_mask fields. False for an ERISC the router doesn't have.
+// telemetry_stats_mask fields, gated by the role(s) it runs (both roles on a single-ERISC router; on a two-ERISC
+// router, sender and/or receiver according to serviced_by_eriscs, and nothing on an idle ERISC). False for an ERISC
+// the router doesn't have.
 bool writes_telemetry_statistic(const manifest::Router& router, uint32_t erisc, DynamicStatistics statistic);
 
 // The statistics one ERISC writes in its own entry of the FabricTelemetry's dynamic_info.

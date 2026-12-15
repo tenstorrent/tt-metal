@@ -61,6 +61,16 @@ def is_capture_id(capture_id):
     return capture_id not in ("", ".", "..") and "/" not in capture_id and os.sep not in capture_id
 
 
+def check_destination_outside_captures(dest_dir, capture_dirs):
+    """Rejects a destination whose parent sits inside any source capture, where copytree would traverse its own
+    temporary output recursively."""
+    dest_parent = dest_dir.parent.resolve()
+    for capture_dir in capture_dirs:
+        source = capture_dir.resolve()
+        if dest_parent.is_relative_to(source):
+            fail(f"--dest ({dest_parent}) is inside source capture {source}; copy somewhere else")
+
+
 def copy_run(capture_dir, run_dest):
     """Copies one run's manifests, and the capture's folder in it, to `run_dest`."""
     run_dir = capture_dir.parent.parent
@@ -117,6 +127,7 @@ def main(argv):
         fail(f"no run under {make_runs_directory(logs_dir)} has capture {options.capture_id}")
     if dest_dir.exists():
         fail(f"{dest_dir} already exists; copy somewhere else with --dest, or remove it first")
+    check_destination_outside_captures(dest_dir, capture_dirs)
     dest_dir.parent.mkdir(parents=True, exist_ok=True)
 
     try:

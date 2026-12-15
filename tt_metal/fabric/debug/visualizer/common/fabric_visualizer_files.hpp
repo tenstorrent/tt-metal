@@ -187,7 +187,7 @@ inline std::filesystem::path make_capture_directory(
 
 // The run's folder a capture record is in: <run>/captures/<capture_id>/<record>.
 inline std::filesystem::path get_run_directory_of_capture_record(const std::filesystem::path& record_path) {
-    return record_path.parent_path().parent_path().parent_path();
+    return std::filesystem::absolute(record_path).lexically_normal().parent_path().parent_path().parent_path();
 }
 
 // One rank's capture file name without its extension, by its rank in the whole job.

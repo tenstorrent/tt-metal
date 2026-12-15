@@ -362,5 +362,46 @@ TEST_F(CaptureFilesTest, FindsTheLatestCaptureRecordInTheNewestRunWithTheRanksMa
         visualizer::make_capture_directory(newer_run, "20261102T020000Z") / record_file_name);
 }
 
+// Changes the working directory until the end of the scope, then puts back what was there.
+class ScopedCurrentPath {
+public:
+    explicit ScopedCurrentPath(const std::filesystem::path& path) : previous_(std::filesystem::current_path()) {
+        std::filesystem::current_path(path);
+    }
+    ~ScopedCurrentPath() { std::filesystem::current_path(previous_); }
+    ScopedCurrentPath(const ScopedCurrentPath&) = delete;
+    ScopedCurrentPath& operator=(const ScopedCurrentPath&) = delete;
+
+private:
+    std::filesystem::path previous_;
+};
+
+TEST_F(CaptureFilesTest, FindsRunDirectoryOfRelativeCaptureRecordPath) {
+    const std::filesystem::path run = visualizer::make_run_directory(directory_, "20261102T000000Z-bbbbbbbb");
+    const std::filesystem::path cap1 = visualizer::make_capture_directory(run, "cap1");
+    const std::filesystem::path cap2 = visualizer::make_capture_directory(run, "cap2");
+    const std::string record_name = visualizer::make_capture_record_file_name(0, 1);
+    write_empty_file(cap1 / record_name);
+    std::filesystem::create_directories(cap2);
+
+    const std::filesystem::path expected_run = std::filesystem::canonical(run);
+    EXPECT_EQ(visualizer::get_run_directory_of_capture_record(expected_run / "captures" / "cap1" / record_name), expected_run);
+    {
+        const ScopedCurrentPath cwd(cap1);
+        EXPECT_EQ(visualizer::get_run_directory_of_capture_record(record_name), expected_run);
+        EXPECT_EQ(visualizer::get_run_directory_of_capture_record(std::filesystem::path(".") / record_name), expected_run);
+    }
+    {
+        const ScopedCurrentPath cwd(visualizer::make_captures_directory(run));
+        EXPECT_EQ(visualizer::get_run_directory_of_capture_record(std::filesystem::path("cap1") / record_name), expected_run);
+    }
+    {
+        const ScopedCurrentPath cwd(cap2);
+        EXPECT_EQ(
+            visualizer::get_run_directory_of_capture_record(std::filesystem::path("..") / "cap1" / record_name),
+            expected_run);
+    }
+}
+
 }  // namespace
 }  // namespace tt::tt_fabric::capture

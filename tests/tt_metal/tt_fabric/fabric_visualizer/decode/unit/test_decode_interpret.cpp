@@ -144,6 +144,58 @@ TEST_F(DecodeInterpretTest, TelemetryStatisticsWrittenByTheEriscsFields) {
     EXPECT_FALSE(statistics.erisc[1].tx_heartbeat);
 }
 
+TEST_F(DecodeInterpretTest, TelemetryStatisticsGatedByEachEriscsServicedRole) {
+    constexpr uint32_t k_all_stats = DynamicStatistics::ROUTER_STATE | DynamicStatistics::BANDWIDTH |
+                                     DynamicStatistics::HEARTBEAT_TX | DynamicStatistics::HEARTBEAT_RX;
+    manifest::Router& router = get_router();
+    // Single-ERISC router runs single_erisc::run (both sides), even when one side's channels are trimmed.
+    router.vcs.at(0).receivers.at(0).serviced_by_eriscs.clear();
+    router.fields.at(0).telemetry_enabled = true;
+    router.fields.at(0).telemetry_stats_mask = k_all_stats;
+
+    const TelemetryStatistics single_erisc = find_written_telemetry_statistics(router);
+    EXPECT_TRUE(single_erisc.bandwidth);
+    EXPECT_TRUE(single_erisc.erisc[0].router_state);
+    EXPECT_TRUE(single_erisc.erisc[0].tx_heartbeat);
+    EXPECT_TRUE(single_erisc.erisc[0].rx_heartbeat);
+    EXPECT_FALSE(single_erisc.erisc[1].router_state);
+
+    // Two-ERISC router: ERISC 0 services senders, ERISC 1 services receivers, both given the same full mask.
+    router.eriscs.push_back(
+        manifest::Erisc{.processor = tt::tt_metal::DataMovementProcessor::RISCV_1, .physical_erisc = 1});
+    router.fields.push_back(router.fields.at(0));
+    router.vcs.at(0).senders.at(0).serviced_by_eriscs = {0};
+    router.vcs.at(0).receivers.at(0).serviced_by_eriscs = {1};
+
+    const TelemetryStatistics two_erisc = find_written_telemetry_statistics(router);
+    EXPECT_TRUE(two_erisc.bandwidth);
+    EXPECT_TRUE(two_erisc.erisc[0].router_state);
+    EXPECT_TRUE(two_erisc.erisc[0].tx_heartbeat);
+    EXPECT_FALSE(two_erisc.erisc[0].rx_heartbeat);
+    EXPECT_TRUE(two_erisc.erisc[1].router_state);
+    EXPECT_FALSE(two_erisc.erisc[1].tx_heartbeat);
+    EXPECT_TRUE(two_erisc.erisc[1].rx_heartbeat);
+
+    // Two-ERISC router where trimming leaves ERISC 1 idle: ERISC 1 runs run_idle and writes no telemetry.
+    router.vcs.at(0).receivers.at(0).serviced_by_eriscs.clear();
+    const TelemetryStatistics one_idle = find_written_telemetry_statistics(router);
+    EXPECT_TRUE(one_idle.bandwidth);
+    EXPECT_TRUE(one_idle.erisc[0].router_state);
+    EXPECT_TRUE(one_idle.erisc[0].tx_heartbeat);
+    EXPECT_FALSE(one_idle.erisc[1].router_state);
+    EXPECT_FALSE(one_idle.erisc[1].tx_heartbeat);
+    EXPECT_FALSE(one_idle.erisc[1].rx_heartbeat);
+
+    // Both ERISCs idle: neither writes any telemetry, bandwidth included.
+    router.vcs.at(0).senders.at(0).serviced_by_eriscs.clear();
+    const TelemetryStatistics both_idle = find_written_telemetry_statistics(router);
+    EXPECT_FALSE(both_idle.bandwidth);
+    EXPECT_FALSE(both_idle.erisc[0].router_state);
+    EXPECT_FALSE(both_idle.erisc[0].tx_heartbeat);
+    EXPECT_FALSE(both_idle.erisc[1].router_state);
+    EXPECT_FALSE(both_idle.erisc[1].rx_heartbeat);
+}
+
 TEST_F(DecodeInterpretTest, TelemetryShowsEveryStatisticAsRead) {
     // No ERISC writes any statistic, and the interpreter still shows each one as read.
     for (manifest::RouterFields& fields : get_router().fields) {
