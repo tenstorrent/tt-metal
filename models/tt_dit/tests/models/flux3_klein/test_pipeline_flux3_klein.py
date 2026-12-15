@@ -34,9 +34,9 @@ def test_free_other_plans_keeps_the_request_layout():
     freed = []
     ids = {"image": torch.zeros(1, 4)}
 
-    def key(image_rows, cond_rows):
+    def key(image_rows, reference_length):
         return _transformer_state_key(
-            "distilled", 0, 4, {"image": image_rows, "image_cond": cond_rows, "text": 512}, 7, ids
+            "distilled", 0, 4, {"image": image_rows, "image_cond": reference_length, "text": 512}, 7, ids
         )
 
     def state(name):

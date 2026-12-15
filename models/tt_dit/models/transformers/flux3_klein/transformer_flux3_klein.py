@@ -80,15 +80,15 @@ class Flux3KleinSequenceLayout:
 
     sp_factor: int
     lengths: dict[str, int]
-    text_valid: int
-    cond_valid: int | None = None
+    attended_text_length: int
+    attended_reference_length: int | None = None
     padded: dict[str, int] = field(init=False)
     rows: dict[str, int] = field(init=False)
 
     def __post_init__(self) -> None:
-        if self.cond_valid is None:
+        if self.attended_reference_length is None:
             object.__setattr__(self, "cond_valid", self.lengths["image_cond"])
-        assert 0 <= self.cond_valid <= self.lengths["image_cond"]
+        assert 0 <= self.attended_reference_length <= self.lengths["image_cond"]
         padded = {m: ttnn.core.roundup(self.lengths[m], self.sp_factor * TILE) for m in TOKEN_MODES}
         object.__setattr__(self, "padded", padded)
         object.__setattr__(self, "rows", {m: padded[m] // self.sp_factor for m in TOKEN_MODES})
@@ -107,8 +107,8 @@ class Flux3KleinSequenceLayout:
 
     def attended(self, mode: str | None = None) -> int:
         masked = {
-            "text": self.lengths["text"] - self.text_valid,
-            "image_cond": self.lengths["image_cond"] - self.cond_valid,
+            "text": self.lengths["text"] - self.attended_text_length,
+            "image_cond": self.lengths["image_cond"] - self.attended_reference_length,
         }
         if mode is None:
             return self.total - sum(masked.values())
@@ -116,8 +116,12 @@ class Flux3KleinSequenceLayout:
 
     def single_rows(self) -> list[tuple[str, int]]:
         """(mode, row) of each real single-stage row in order: the attended rows first, then the masked ones."""
-        rows = [(m, i) for m in self.modes for i in range(self.cond_valid if m == "image_cond" else self.lengths[m])]
-        return rows + [("image_cond", i) for i in range(self.cond_valid, self.lengths["image_cond"])]
+        rows = [
+            (m, i)
+            for m in self.modes
+            for i in range(self.attended_reference_length if m == "image_cond" else self.lengths[m])
+        ]
+        return rows + [("image_cond", i) for i in range(self.attended_reference_length, self.lengths["image_cond"])]
 
     def _source_row(self, mode: str, i: int) -> int:
         device, local = divmod(i, self.rows[mode])
@@ -329,8 +333,8 @@ class Flux3KleinTransformerState:
     mode_logical_n: dict[str, int | ttnn.Tensor]
     single_logical_n: int | ttnn.Tensor
     # Per schedule (a key such as the step count): each step's modulation rows, computed once (Flux3KleinTransformer.
-    # modulation_rows) by a caller whose timestep inputs stay the same tensors for the transformer state's lifetime
-    step_modulation: dict[object, list[Flux3KleinModulationRows]] = field(default_factory=dict)
+    # step_modulation) by a caller whose timestep inputs stay the same tensors for the transformer state's lifetime
+    modulation_by_schedule: dict[object, list[Flux3KleinStepModulation]] = field(default_factory=dict)
 
     def deallocate(self) -> None:
         for t in (
@@ -342,15 +346,15 @@ class Flux3KleinTransformerState:
             self.image_out,
         ):
             ttnn.deallocate(t)
-        self.deallocate_step_modulation()
+        self.deallocate_modulation()
 
-    def deallocate_step_modulation(self) -> None:
-        for rows in (rows for steps in self.step_modulation.values() for rows in steps):
+    def deallocate_modulation(self) -> None:
+        for rows in (rows for steps in self.modulation_by_schedule.values() for rows in steps):
             rows.deallocate()
-        self.step_modulation.clear()
+        self.modulation_by_schedule.clear()
 
 
-class Flux3KleinModulationRows(NamedTuple):
+class Flux3KleinStepModulation(NamedTuple):
     """One step's modulation for a transformer state: each early mode's and the single stage's per-row (shift, scale +
     1, gate), and the output layer's shift and scale + 1. Depends only on the step's timestep inputs and the transformer
     state."""
@@ -544,13 +548,13 @@ class Flux3KleinTransformer(Module):
         t_embed: ttnn.Tensor,
         t_next_embed: ttnn.Tensor | None,
         state: Flux3KleinTransformerState,
-        modulation: Flux3KleinModulationRows | None = None,
+        modulation: Flux3KleinStepModulation | None = None,
     ) -> tuple[ttnn.Tensor, Flux3KleinCarry]:
-        """``modulation``: this step's rows from `modulation_rows` (t_embed / t_next_embed then go unused); None
+        """``modulation``: this step's rows from `step_modulation` (t_embed / t_next_embed then go unused); None
         computes them here."""
         layout = state.layout
         if modulation is None:
-            modulation = self.modulation_rows(t_embed, t_next_embed, state)
+            modulation = self.step_modulation(t_embed, t_next_embed, state)
 
         x = {"image": self.emb_in_image(image_tokens, parallel_config=self._parallel_config), "text": text_embedded}
         if image_cond_embedded is not None:
@@ -575,13 +579,13 @@ class Flux3KleinTransformer(Module):
             state.image_out,
         )
 
-    def modulation_rows(
+    def step_modulation(
         self, t_embed: ttnn.Tensor, t_next_embed: ttnn.Tensor | None, state: Flux3KleinTransformerState
-    ) -> Flux3KleinModulationRows:
+    ) -> Flux3KleinStepModulation:
         """A step's modulation table gathered into the transformer state's per-row (shift, scale + 1, gate) for every
         stage."""
         table, (final_shift, final_scale_plus_one) = self.modulation(t_embed, t_next_embed)
-        return Flux3KleinModulationRows(
+        return Flux3KleinStepModulation(
             early={
                 mode: tuple(gather_rows(table, idx) for idx in state.mode_modulation_indices[mode])
                 for mode in state.layout.modes
