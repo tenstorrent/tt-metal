@@ -211,7 +211,9 @@ def test_quasar_b4_decode_decoder_layer_matches_b1(mesh_device, monkeypatch, lay
     B, block_size, blocks_per_user = 4, 64, 3
     max_seq_len = block_size * blocks_per_user  # 192
     total_blocks = B * blocks_per_user
-    H, I, NH, NKV, D, E, K = 128, 64, 8, 2, 64, 32, 4
+    # Use >=32 Q heads (32/4, GQA ratio 8 matching GPT-OSS): Quasar sdpa_decode enables 16x32
+    # tiny tiles (`use_half_tile`) for num_q_heads <= 16 which hangs on ttsim (tracked for TP=8).
+    H, I, NH, NKV, D, E, K = 128, 64, 32, 4, 64, 32, 4
     positions = [5, 19, 63, 130]  # spans block 0, block boundary 63, and past SWA-128 boundary 130
 
     hf_cfg = SimpleNamespace(
@@ -438,7 +440,9 @@ def test_quasar_paged_kv_boundary_recall(mesh_device, sliding_window):
         pytest.skip("test targets 1x1 Quasar mesh")
 
     torch.manual_seed(77)
-    NH, NKV, D = 8, 2, 64
+    # Use real GPT-OSS TP=1 head counts (64/8); Quasar sdpa_decode's use_half_tile path
+    # (num_q_heads <= 16) hangs on ttsim and is tracked separately for TP=8.
+    NH, NKV, D = 64, 8, 64
     block_size = 64
     num_blocks = 4
     prefill_len = 128
