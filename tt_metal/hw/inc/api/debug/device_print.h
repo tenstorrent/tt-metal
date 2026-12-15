@@ -1702,10 +1702,11 @@ DEVICE_PRINT_ALWAYS_INLINE uint32_t wait_for_space(
             ::device_print_dispatcher_execute_hook();
 #endif
             // If we've closed or quiesced the device, don't hang waiting on the host reader.
-            if ((device_print_buffer->aux.wpos & disabled_magic_bit) != 0 || device_print_quiesce_requested()) {
-                if (device_print_quiesce_requested()) {
-                    device_print_buffer->aux.wpos = DEBUG_PRINT_SERVER_DISABLED_MAGIC;
-                }
+            if ((device_print_buffer->aux.wpos & disabled_magic_bit) != 0) {
+                return 0;
+            }
+            if (device_print_quiesce_requested()) {
+                device_print_buffer->aux.wpos = DEBUG_PRINT_SERVER_DISABLED_MAGIC;
                 return 0;
             }
             // Read new read position for next check
