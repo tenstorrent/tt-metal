@@ -471,3 +471,35 @@ read rc file's path into `probe.rcseen`, and set `T1936_WAKE` in the retry_when 
   those two arms stay om's; yyz2-c21u08 takes the arms no box has rendered or sent a job for, checked right before each send.
 - Next step after a wake: read the chain's log (state/runs/<run>/t1936-c21.log), `send.sh probe yyz2-c21u08 1936 <tag>`,
   then measures (shim1936.sh, lane1936.sh) on /home/smarton/fasth3/data/t1936/c21/out/<label>.
+
+## Run 7705, state at 15:20 PST 12-15 (5 compactions; read this entry first)
+Updates taken: 14:40, 14:45, 15:00, 15:10 PST (acked by `ttp note "update: ..."` at 15:12 PST).
+- **Where every arm is rendered (claims.txt; one box per arm):** om-f3-gbh02: base, samp-euler-lcm, samp-lcm-euler
+  (job t1936ia1, 14:57-15:01 PST, done) and base, noise-lo, noise-hi, upscale-plain (job t1936ic1, sent 15:11:47 PST).
+  blx04: base, samp-lcm, noise-held, refine3, full (jobs 910 and 914, done 15:02 PST) and speed-off (job 920, done
+  15:05:57 PST; clips named `speedoff-s<seed>`). Chain logs: `tt-project/state/runs/7694/t1936-f302i.log` (om),
+  `/home/smarton/fasth3/data/t1936/chain.log` and `chain-steps.log` (blx04).
+- **yyz2-c21u08:** chain `tt-project/t1936/chain1936c.sh`, detached as `t1936-c21b` (log and rc in
+  `tt-project/state/runs/7705/`; the first start `t1936-c21` was stopped by me at 15:13 PST for the restart). Leaf job
+  `c21w1` = broker job 203, queued 15:08:43 PST behind job 200 (Quad's, box booked for it until 16:04 PST). Steps: w
+  (plan build,warm, env c21b.env, up to 8 sends), then the arms named in `/home/smarton/fasth3/data/t1936/c21/arms.txt`
+  (one line, comma-joined; default noise-lo,noise-hi,upscale-plain, which om-f3-gbh02 has sent, so the step skips unless
+  arms.txt names arms no box has claimed; the driver staged on the box must know each name: re-stage with
+  stage1936c.sh after a driver edit). No new job is sent after 21:30 PST (the broker there is upgraded from 22:00 PST).
+  Each job reports `ttp progress report result --key c21-<tag>`.
+- **Raw file on yyz2-c21u08 (15:00 PST update):** the loader needs it at every load (pipeline_minimax_h3.py
+  `_transformer_file_from_env`: `is_file()`, a header read with safe_open for the layout; the leaf's name holds its stem
+  and size), and job1936c.sh checks it. So it stays until all arms on that box have their clips, then
+  `ssh yyz2-c21u08 rm /mnt/raid/smarton/fasth3-t1936/v1t.safetensors` and a ROWS note with the free space
+  (232 G free at 15:13 PST before the leaf; about 191 G with the leaf). KEEP.txt names the leaf and its staging folder.
+- **em4:** `/home/smarton/relayer-momo/em4` made 15:07 PST by `tt-project/t1936/em4_1936.py` (not "em4_1936.sh"); the
+  watcher `tt-project/t1936/em4watch1936.sh` (detached `t1936-em4`, every 120 s, at most 6 h) adds clips and rewrites
+  README.txt. ROWS note sent 15:10 PST. The chain's pull also runs the script.
+- **Ledger:** #10854 (folder fasth3-t1936) and #10859 (job folder and leaf), both end in 7 days.
+- **Notes sent this run:** ROWS em4 (15:10 PST), ROWS leaf (15:11 PST at 969 characters by mistake, replaced 15:12 PST
+  by one of 834), update ack, obligation progress o948 (15:12 PST; next at the latest 17:10 PST).
+- **Next:** read the watcher's rows (`/home/smarton/fasth3/data/t1936/f302/out/t1936/{table.txt,shim.txt}`,
+  `/home/smarton/fasth3/data/t1936/clips/{table.txt,shim.txt,measures.jsonl}`), judge each arm against the base of its
+  own box and seed by RULE.txt, ROWS note at first rows; write arms.txt for yyz2-c21u08 if a follow-up arm is worth a
+  job; sheet (sheet1936.sh) under /home/smarton/fasth3/private/; seconds row only for a passing arm (quiet timing job
+  on yyz2-c21u08); hand-off.
