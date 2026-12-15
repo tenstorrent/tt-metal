@@ -7,7 +7,7 @@ R=/home/smarton/fasth3/tt-metal; C=$R/tt-project/t1870; TTP=$R/tt-project/harnes
 P=/home/smarton/fasth3/data/flash-fl-voice-cpu-ref/match-R; D=/home/smarton/fasth3/data/flash-fl-voice-cpu-ref/job-dump/p1/dump
 BOX=yyz2-d26u08; O=/home/smarton/fasth3-t1870/ref-match-R-s42; RS="ssh -o BatchMode=yes -o ConnectTimeout=15"
 mkdir -p $P
-timeout 280 $TTP copy -- rsync -a --partial --timeout=120 -e "$RS" --include 'matched*.json' --include 'run.log' --include 'progress.json' \
+timeout 280 $TTP copy -- rsync -a --partial --timeout=120 -e "$RS" --include 'matched*.json' --include 'run.log' --include 'progress.jsonl' \
   --include 'node' --include 'matched-forward00.pt' --exclude '*' $BOX:$O/ $P/ || exit 75
 timeout 60 $RS $BOX "cd $O && sha256sum matched*.json matched-forward00.pt 2>/dev/null; tail -n 5 /home/smarton/fasth3-t1870/guard-match-R.log 2>/dev/null" > $P/box.sha256.tmp || exit 75
 mv $P/box.sha256.tmp $P/box.sha256

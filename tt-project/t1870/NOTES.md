@@ -585,3 +585,49 @@ and CPUs; obligation progress; commit; hand off `waiting` on the detach check. A
   note with box and CPUs; obligation progress; hand off `waiting` on the detach check. After the forward: pull
   `ref-match-R-s42/matched*.json` + `matched-forward00.pt`, re-verify the scores, ROWS note, rows to ltx-rt-mac
   (`ttp note --reply e507442db34a726d`), `ttp obligation receipt o926`.
+
+## 17:15 PST 12-14 (run 7556, after the 5th compaction): the matched forward runs on yyz2-d26u08; hand-off `waiting`
+
+Done since the last section:
+- Staged with `stagematch1870.sh` (rc 0, "STAGED ok: 21 files, 194 MB", hashes checked on the box): the 19 arrays of job 383's
+  dump + `meta.json` + `SHA256SUMS` in `yyz2-d26u08:/home/smarton/fasth3-t1870/dump-p1/`, the three scripts in `bin/`.
+  Change ledger entry #10697 (4 d; undo `ssh yyz2-d26u08 rm -rf /home/smarton/fasth3-t1870/dump-p1 /home/smarton/fasth3-t1870/ref-match-R-s42`).
+- Box choice: yyz2-d26u08 (message 5737: new CPU renders there). At the start: load 40-54 on 64 CPUs, 329 GB memory free,
+  365 GB disk free; task 1841's render on CPUs 8-31, task 1917's on 0,3-7,32,35-39; mine on 40-63 (SMT siblings of 8-31).
+- Started 17:07:45 PST 12-14: `ttp detach --remote yyz2-d26u08 --dir /home/smarton/fasth3-t1870/detach match1870 -- env MATCH=R
+  CPUS=40-63 THREADS=24 bash /home/smarton/fasth3-t1870/bin/cpujob1870.sh`; detach driver pid 2991722, render pid 2991730
+  (nice 19, 24 threads); log `detach/match1870.log`, rc `detach/match1870.rc`; output `ref-match-R-s42/`.
+- Guards passed 17:09:08 PST (`ref-match-R-s42/matched-start.json`): every dump file hashes as `meta.json` and `SHA256SUMS` say.
+  Fed rows (arm R's saved device state) against this rig's own CPU encodes: endpoint rows rel 0.01305 cos 0.999941; target
+  video rel 0.00166 cos 0.999999; voice rows rel 0.00166 cos 0.999999; target audio rel 0.00168 cos 0.999999; prompt rows rel
+  0.47319 cos 0.905872. Token tags and text indices equal the loop's. Fed prompt rows sha256 (float32) cb8de4f89e8e57c1...
+- 17:13 PST: render alive (346 s, RSS 72 GB), no block line yet. Expected 4-6 h (old forwards 18674 s and 22398 s on 16 threads).
+
+Prompt rows, device against this rig's CPU text state (`promptrows1870.py`, 2 threads nice 19 on CPUs 40-63, about 20 s;
+result `/home/smarton/fasth3/data/flash-fl-voice-cpu-ref/prompt-rows/prompt-rows-p1.json`, sha256 774d85d7eccd995b...;
+inputs `seed/text-state.pt` key `prompt_embeds` and the first 2293 rows of `prompt-embeds-v0.npy`, file sha256 c720e934acef...):
+- One row carries it: row 63 (tag 0) holds 97.6 % of the squared difference. The CPU row has norm 201, the difference has
+  norm 17,222 (rel 85.7, cos 0.736): the device row is about as large as the rig's own large rows (row 0: 16,757; rows 67, 69
+  and 87: 14,894-20,177, which agree with the device at cos 0.99998-0.999996 and rel 0.024-0.053).
+- Without row 63 the rel is about 0.073. By tag: tag 1 (273 rows) rel 0.0160 cos 0.99993; tag 0 (2020 rows, rows 11-2036)
+  rel 0.537 with row 63, per-row cos median 0.99835, 499 rows under 0.99, 136 rows under 0.9 (spread over rows 63-2022,
+  lowest 0.515 at row 1122). Rows 2048-2292: rel 0.029.
+- Cause not read (a large-norm row the device has and the rig has not; which token row 63 is, is not read). The matched forward
+  is fed the device's rows, so it is matched; the OLD unmatched reference ran on the rig's rows, so part of its old
+  difference (6.2 % video, 26.5 % audio at forward 1) can be this. Not a new campaign: named as a follow-up only.
+
+Exact next step (a later wake, once `retry_when` passes):
+1. `bash tt-project/t1870/pullmatch1870.sh` (pulls `matched*.json`, `run.log`, `progress.jsonl`, `node`, `matched-forward00.pt`
+   into `/home/smarton/fasth3/data/flash-fl-voice-cpu-ref/match-R/`, checks hashes against the box, recomputes the rows with
+   `vermatch1870.py` into `rows-local.txt` / `rows-local.json`; exit 3 = the job aborted at a guard, 75 = box or copy not ready).
+2. Read E_D and E_R (target audio and target video: rms, relative rms, cos) and `1 - E_R / E_D`. Judge by ltx-rt-mac's rule:
+   an encoder repair is selected only for a reduction of at least 50 % of the matched target-audio velocity error, above the
+   sham floor of the old record; the D-Q / Q-R gate stays as it is; old mismatches are reported, nothing is put into the old record.
+   Every row is labelled constructed reference, never authors' run.
+3. `ttp note "ROWS voice matched ref: ..."`; rows to ltx-rt-mac with `ttp note --reply e507442db34a726d` (at most 1000
+   characters; box yyz2-d30u08 job 383, tree 0ef5cfaa8ead, 32 devices, AICLK 800 MHz; CPU forward on yyz2-d26u08; the prompt-row
+   finding in one line; ends `[Authored by AI]`); `ttp obligation receipt o926 "<evidence>"`.
+4. Remove `dump-p1/` and `ref-match-R-s42/` on the box once the forward file is local and verified, then
+   `ttp machines change close 10697`.
+retry_when: `/home/smarton/fasth3/tt-metal/tt-project/harness/bin/ttp detach --check --host yyz2-d26u08 --mirror
+/home/smarton/fasth3/tt-metal/tt-project/state/runs/7556 /home/smarton/fasth3-t1870/detach/match1870`
