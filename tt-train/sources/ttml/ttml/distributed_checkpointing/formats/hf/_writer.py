@@ -239,7 +239,13 @@ def _validate_export(
     return _export_dtype(dtype, stored)
 
 
-def _prepare_config_json(source_config: Path, written: np.dtype, patch_hf_config: ConfigPatcher | None) -> str | None:
+def _prepare_config_json(
+    source_config: Path,
+    written: np.dtype,
+    patch_hf_config: ConfigPatcher | None,
+    *,
+    warn_stacklevel: int = 3,
+) -> str | None:
     """Read, sync, and serialize ``config.json`` up front so malformed JSON or patcher errors fail before any parameter
     is read. Returns the serialized JSON text when the config changed, or ``None`` when the source file can be copied
     verbatim."""
@@ -259,7 +265,7 @@ def _prepare_config_json(source_config: Path, written: np.dtype, patch_hf_config
             "hf_source_dir contains config.json but no patch_hf_config was provided; only dtype fields will be "
             "synced (architecture fields such as tie_word_embeddings or num_hidden_layers will be copied unchanged)",
             UserWarning,
-            stacklevel=3,
+            stacklevel=warn_stacklevel,
         )
     if patched != original:
         return json.dumps(patched, indent=2, sort_keys=True) + "\n"
@@ -303,7 +309,7 @@ def _choose_staging_parent(resolved_out: Path) -> Path:
     return parent
 
 
-def write(
+def _write(
     parameters: Iterable[tuple[str, np.ndarray]],
     layout: Mapping[str, HfTensors],
     out_dir: str | os.PathLike,
@@ -312,21 +318,8 @@ def write(
     hf_source_dir: str | os.PathLike | None = None,
     max_shard_size: int | str = "5GB",
     patch_hf_config: ConfigPatcher | None = None,
+    warn_stacklevel: int = 4,
 ) -> Path:
-    """Write the canonical *parameters*, ``(name, array)`` pairs, as a HuggingFace model directory.
-
-    Every parameter *layout* maps must come exactly once; each is split into the HF tensors its layout names
-    (``split_hf_tensors``) and written as *dtype*. The weights are laid out as ``save_pretrained`` lays them out: one
-    ``model.safetensors``, or shards of at most *max_shard_size* (``model-00001-of-00004.safetensors``, ...) with
-    ``model.safetensors.index.json``, the shards following *layout*'s order. A shard is written as soon as its tensors
-    are in, so the host holds about one shard when the parameters come in *layout*'s order. The config and tokenizer
-    files of *hf_source_dir* (the checkpoint the model was loaded from) are copied alongside, with ``config.json``
-    updated when the exported dtype or *patch_hf_config* differs from the source, so the directory loads with
-    ``AutoModelForCausalLM.from_pretrained``. Rank-0 / single-process only (raises ``RuntimeError`` on non-zero ranks in
-    a multi-rank distributed context). Output files are staged on the same filesystem and installed by per-file
-    replacement, rolled back on error.
-    """
-    _check_rank_zero("write")
     from huggingface_hub import split_state_dict_into_shards_factory
     from safetensors.numpy import save_file
 
@@ -377,7 +370,9 @@ def write(
     # Validate, patch, and serialize config.json up front before reading any parameter or writing any shard.
     prepared_config_text: str | None = None
     if source_dir is not None and "config.json" in source_config_files:
-        prepared_config_text = _prepare_config_json(source_dir / "config.json", written, spec.patch_hf_config)
+        prepared_config_text = _prepare_config_json(
+            source_dir / "config.json", written, spec.patch_hf_config, warn_stacklevel=warn_stacklevel
+        )
 
     staging_parent = _choose_staging_parent(resolved_out)
     created_parents: list[Path] = []
@@ -512,6 +507,41 @@ def write(
     return out_path if out_path.is_dir() else resolved_out
 
 
+def write(
+    parameters: Iterable[tuple[str, np.ndarray]],
+    layout: Mapping[str, HfTensors],
+    out_dir: str | os.PathLike,
+    *,
+    dtype: np.dtype | type,
+    hf_source_dir: str | os.PathLike | None = None,
+    max_shard_size: int | str = "5GB",
+    patch_hf_config: ConfigPatcher | None = None,
+) -> Path:
+    """Write the canonical *parameters*, ``(name, array)`` pairs, as a HuggingFace model directory.
+
+    Every parameter *layout* maps must come exactly once; each is split into the HF tensors its layout names
+    (``split_hf_tensors``) and written as *dtype*. The weights are laid out as ``save_pretrained`` lays them out: one
+    ``model.safetensors``, or shards of at most *max_shard_size* (``model-00001-of-00004.safetensors``, ...) with
+    ``model.safetensors.index.json``, the shards following *layout*'s order. A shard is written as soon as its tensors
+    are in, so the host holds about one shard when the parameters come in *layout*'s order. The config and tokenizer
+    files of *hf_source_dir* (the checkpoint the model was loaded from) are copied alongside, with ``config.json``
+    updated when the exported dtype or *patch_hf_config* differs from the source, so the directory loads with
+    ``AutoModelForCausalLM.from_pretrained``. Rank-0 / single-process only (raises ``RuntimeError`` on non-zero ranks in
+    a multi-rank distributed context). Output files are staged on the same filesystem and installed by per-file
+    replacement, rolled back on error.
+    """
+    _check_rank_zero("write")
+    return _write(
+        parameters,
+        layout,
+        out_dir,
+        dtype=dtype,
+        hf_source_dir=hf_source_dir,
+        max_shard_size=max_shard_size,
+        patch_hf_config=patch_hf_config,
+    )
+
+
 def export(
     model: Any,
     out_dir: str | os.PathLike,
@@ -567,7 +597,7 @@ def export(
     written = _validate_export(resolved.layout, infos, dtype, source="model", caller="export")
     ordered = _order_layout(resolved.layout)
     resolved_patch = chain_config_patchers(resolved.patch_hf_config, patch_hf_config)
-    return write(
+    return _write(
         _canonical_parameters_from_live(live_params, names=ordered, preserve_order=True),
         ordered,
         out_dir,
@@ -617,7 +647,7 @@ def export_from_checkpoint(
     written = _validate_export(resolved.layout, params, dtype, source="checkpoint", caller="export_from_checkpoint")
     ordered = _order_layout(resolved.layout)
     resolved_patch = chain_config_patchers(resolved.patch_hf_config, patch_hf_config)
-    return write(
+    return _write(
         _iter_canonical_from_index(str(ckpt_dir), index, role="param", names=ordered, preserve_order=True),
         ordered,
         out_dir,

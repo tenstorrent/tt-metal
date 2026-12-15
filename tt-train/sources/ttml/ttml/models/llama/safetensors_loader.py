@@ -490,10 +490,11 @@ def _sync_llama_rope_config(config: LlamaConfig, hf_config: dict[str, Any]) -> N
                 hf_config["rope_parameters"] = {"rope_type": "default", "rope_theta": config.rope_theta}
         if "rope_theta" in hf_config and hf_config["rope_theta"] != config.rope_theta:
             hf_config["rope_theta"] = config.rope_theta
-        return
-
-    if hf_config.get("rope_theta", 10000.0) != config.rope_theta:
+        if "rope_scaling" not in hf_config:
+            return
+    elif hf_config.get("rope_theta", 10000.0) != config.rope_theta:
         hf_config["rope_theta"] = config.rope_theta
+
     cur_scaling = hf_config.get("rope_scaling")
     if has_llama3:
         expected_scaling = {
@@ -551,5 +552,5 @@ def hf_spec(config: LlamaConfig, parameter_names: Iterable[str] | None = None) -
 
     return HfSpec(
         layout=hf_layout(config, parameter_names),
-        patch_hf_config=lambda hf_cfg: patch_hf_config(config, hf_cfg),
+        patch_hf_config=config.patch_hf_config,
     )
