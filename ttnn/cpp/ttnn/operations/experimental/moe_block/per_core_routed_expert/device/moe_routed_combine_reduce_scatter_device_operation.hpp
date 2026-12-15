@@ -13,6 +13,7 @@
 #include <tt-metalium/workload/legacy/workload_descriptor.hpp>
 
 #include "moe_routing_device_operation.hpp"
+#include "per_core_routed_expert_ffn_types.hpp"
 #include "ttnn/device_operation.hpp"
 #include "ttnn/distributed/types.hpp"
 #include "ttnn/mesh_device_operation_adapter.hpp"
@@ -29,12 +30,58 @@ struct MoeRoutedCombineReduceScatterParams {
     MoeRoutedCombineDeviceOperation::operation_attributes_t combine;
     ttnn::experimental::prim::ReduceScatterMinimalAsyncParams reduce_scatter;
     uint32_t num_batches = 1;
+    // With the experts in the same program (MoeRoutedCombineReduceScatterInputs::x given): the experts on grid rows
+    // [0, expert_rows), the combine on the rows below them, the reduce-scatter on the last rows. expert_wait: as
+    // CombineSignal's (1: the combine starts once every expert core is done; 2: per finished group).
+    std::optional<PerCoreRoutedExpertFfnParams> experts;
+    uint32_t expert_rows = 0;
+    uint32_t expert_wait = 1;
 
     static constexpr auto attribute_names = std::forward_as_tuple("output_dtype", "num_batches");
     auto attribute_values() const { return std::forward_as_tuple(combine.output_dtype, num_batches); }
 };
 
-using MoeRoutedCombineReduceScatterInputs = MoeRoutedCombineDeviceOperation::tensor_args_t;
+// The combine's inputs; with the experts in the same program also theirs (PerCoreRoutedExpertFfnInputs; its output
+// is expert_outputs[0]).
+struct MoeRoutedCombineReduceScatterInputs {
+    std::vector<Tensor> expert_outputs;
+    Tensor combine_row_index;
+    Tensor weights;
+    std::optional<Tensor> x;
+    std::optional<Tensor> gate_proj;
+    std::optional<Tensor> up_proj;
+    std::optional<Tensor> down_proj;
+    std::optional<Tensor> counts;
+    std::optional<Tensor> global_expert_idx_table;
+    std::optional<Tensor> expert_region_offsets;
+    std::optional<Tensor> x_row_index;
+    std::optional<Tensor> x_tail;
+
+    MoeRoutedCombineDeviceOperation::tensor_args_t combine_args() const {
+        return {.expert_outputs = expert_outputs, .combine_row_index = combine_row_index, .weights = weights};
+    }
+    PerCoreRoutedExpertFfnInputs expert_args() const {
+        return {
+            .x = *x,
+            .gate_proj = *gate_proj,
+            .up_proj = *up_proj,
+            .down_proj = *down_proj,
+            .counts = *counts,
+            .global_expert_idx_table = *global_expert_idx_table,
+            .expert_region_offsets = *expert_region_offsets,
+            .output = expert_outputs.front(),
+            .x_row_index = x_row_index,
+            .x_tail = x_tail};
+    }
+};
+
+// The experts in the same program as the combine + reduce-scatter (their output inputs.output is the combine's input).
+struct ExpertsBeside {
+    PerCoreRoutedExpertFfnParams params;
+    PerCoreRoutedExpertFfnInputs inputs;
+    uint32_t expert_rows = 0;
+    uint32_t expert_wait = 1;
+};
 
 // (combined [B, 1, T, d], the reduce-scatter's intermediate (same spec), the reduce-scatter's output
 // [B, 1, T / ring, d])
@@ -114,6 +161,8 @@ ttnn::Tensor moe_routed_combine_reduce_scatter(
     ttnn::ccl::Topology topology,
     std::optional<uint32_t> chunks_per_sync,
     std::optional<uint32_t> num_workers_per_link,
-    std::optional<uint32_t> num_buffers_per_channel);
+    std::optional<uint32_t> num_buffers_per_channel,
+    const std::optional<ttnn::operations::experimental::moe_block::per_core_routed_expert::ExpertsBeside>& experts =
+        std::nullopt);
 
 }  // namespace ttnn::prim

@@ -61,6 +61,17 @@ constexpr bool STEP_ORDER = get_named_compile_time_arg_val("step_order") != 0;
 constexpr uint32_t RING = get_named_compile_time_arg_val("ring_size");
 constexpr uint32_t RING_INDEX = get_named_compile_time_arg_val("ring_index");
 constexpr bool SKIP = get_named_compile_time_arg_val("skip_combine") != 0;  // diagnostic: no rows
+constexpr uint32_t WHOLE = get_named_compile_time_arg_val("whole_batches");  // combine_order.hpp
+// pipelined: the next token tile's routing is read while this one's rows are; two sets of the index / weight regions
+constexpr bool PIPE = get_named_compile_time_arg_val("pipelined") != 0;
+constexpr uint32_t INDEX_SET_BYTES = get_named_compile_time_arg_val("index_set_bytes");
+constexpr uint32_t WEIGHT_SET_BYTES = get_named_compile_time_arg_val("weight_set_bytes");
+// expert_wait (the expert outputs produced in the same program, semaphore expert_sem on this core): 1 = wait for
+// expert_target increments before the first rows (every producer core once, at its end); 2 = before a tile of group k,
+// for k + 1 (the producer increments once per finished group, in group order)
+constexpr uint32_t EXPERT_WAIT = get_named_compile_time_arg_val("expert_wait");
+constexpr uint32_t EXPERT_SEM = get_named_compile_time_arg_val("expert_sem");
+constexpr uint32_t EXPERT_TARGET = get_named_compile_time_arg_val("expert_target");
 
 }  // namespace
 
@@ -92,7 +103,9 @@ void kernel_main() {
     asm volatile("fence" ::: "memory");
     const uint64_t zero_noc = get_noc_addr(base + O_ZERO);
 
-    const uint32_t me = get_absolute_logical_x() * grid_y + get_absolute_logical_y();
+    // the combine's cores: logical rows [grid_y0, grid_y0 + grid_y)
+    const uint32_t me =
+        get_absolute_logical_x() * grid_y + get_absolute_logical_y() - get_named_compile_time_arg_val("grid_y0");
     // the token tiles of each batch (num_units / num_batches; one batch unless fused with a consumer) dealt over the
     // cores, batch after batch
     constexpr uint32_t UB = num_units / num_batches;
@@ -104,29 +117,44 @@ void kernel_main() {
     uint32_t* pair_at_all = pair_row + 32 * K;                         // [2][32 K]: per W half, its pairs' words
     uint32_t last_pairs[2] = {0, 0};
     // step_order: the token tiles in the groups of combine_order.hpp
-    using Order = moe_combine_order::StepOrder<RING, num_batches, UB, num_cores>;
+    using Order = moe_combine_order::StepOrder<RING, num_batches, UB, num_cores, WHOLE>;
     const uint32_t total = SKIP ? 0 : STEP_ORDER ? Order::total(me) : num_batches * count;
     uint32_t group = 0, g_start = 0, g_count = 0, g_j = 0;
     if constexpr (STEP_ORDER) {
         Order::share(me, 0, g_start, g_count);
         g_j = g_start;
     }
-    for (uint32_t n = 0; n < total; ++n) {
-        uint32_t u;
+    uint32_t issued = 0;  // token tiles whose routing reads were issued
+    const auto next_unit = [&]() -> uint32_t {
+        const uint32_t n = issued++;
         if constexpr (STEP_ORDER) {
             while (g_j == g_start + g_count) {
                 ++group;
                 Order::share(me, group, g_start, g_count);
                 g_j = g_start;
             }
-            u = Order::unit(RING_INDEX, group, g_j++);
+            return Order::unit(RING_INDEX, group, g_j++);
         } else {
-            u = (n / count) * UB + start + n % count;
+            return (n / count) * UB + start + n % count;
         }
-        const uint32_t t0 = u * 32;
-        const uint32_t tokens = N - t0 < 32 ? N - t0 : 32;
-        // routing tiles: every tile the token rows touch (heads of T rows each), whole column tiles each
+    };
+    // Per token tile: its routing, read into one of two sets of the index / weight regions (pipelined: the next
+    // tile's reads are in flight while this tile's rows are read).
+    struct Tile {
+        uint32_t t0;
+        uint32_t tokens;
+        uint32_t group;
         uint8_t w_slot[32];
+    };
+    Tile tiles[2];
+    const auto issue_routing = [&](uint32_t set) {
+        Tile& tl = tiles[set];
+        tl.t0 = next_unit() * 32;
+        tl.group = group;
+        const uint32_t t0 = tl.t0;
+        const uint32_t tokens = tl.tokens = N - t0 < 32 ? N - t0 : 32;
+        const uint32_t o_index = O_INDEX + set * INDEX_SET_BYTES, o_weight = O_WEIGHT + set * WEIGHT_SET_BYTES;
+        // routing tiles: every tile the token rows touch (heads of T rows each), whole column tiles each
         if constexpr (W_TILED) {
             uint32_t slots = 0, last = 0xFFFFFFFF;
             for (uint32_t i = 0; i < tokens; ++i) {
@@ -136,7 +164,7 @@ void kernel_main() {
                     for (uint32_t c = 0; c < W_COLUMN_TILES; ++c) {
                         noc.async_read(
                             weight_acc,
-                            CoreLocalMem<uint32_t>(base + O_WEIGHT + (slots * W_COLUMN_TILES + c) * 2048),
+                            CoreLocalMem<uint32_t>(base + o_weight + (slots * W_COLUMN_TILES + c) * 2048),
                             2048,
                             {.page_id = page + c},
                             {});
@@ -144,7 +172,7 @@ void kernel_main() {
                     last = page;
                     ++slots;
                 }
-                w_slot[i] = slots - 1;
+                tl.w_slot[i] = slots - 1;
             }
         }
         if constexpr (I_FACES) {
@@ -153,7 +181,7 @@ void kernel_main() {
             for (uint32_t h = 0; h < 2; ++h) {
                 noc.async_read(
                     index_acc,
-                    CoreLocalMem<uint32_t>(base + O_INDEX + h * 1024),
+                    CoreLocalMem<uint32_t>(base + o_index + h * 1024),
                     1024,
                     {.page_id = page, .offset_bytes = h * 2048},
                     {});
@@ -164,22 +192,48 @@ void kernel_main() {
                 const uint32_t row = t0 + i, t = row % I_T;
                 noc.async_read(
                     index_acc,
-                    CoreLocalMem<uint32_t>(base + O_INDEX + i * ROW_STRIDE),
+                    CoreLocalMem<uint32_t>(base + o_index + i * ROW_STRIDE),
                     K * 4,
                     {.page_id = (row / I_T) * I_T_TILES + t / 32,
                      .offset_bytes = ((t % 32) / 16) * 2048 + (t % 16) * 64},
                     {});
             } else if constexpr (!I_TILED) {
                 noc.async_read(
-                    index_acc, CoreLocalMem<uint32_t>(base + O_INDEX + i * ROW_STRIDE), K * 4, {.page_id = t0 + i}, {});
+                    index_acc, CoreLocalMem<uint32_t>(base + o_index + i * ROW_STRIDE), K * 4, {.page_id = t0 + i}, {});
             }
             if constexpr (!W_TILED) {
                 noc.async_read(
-                    weight_acc, CoreLocalMem<uint32_t>(base + O_WEIGHT + i * W_STRIDE), K * 4, {.page_id = t0 + i}, {});
+                    weight_acc, CoreLocalMem<uint32_t>(base + o_weight + i * W_STRIDE), K * 4, {.page_id = t0 + i}, {});
             }
         }
+    };
+    // pipelined: the routing tile's 16-bit word offsets of each choice's weight halves (columns K + j, 2 K + j)
+    uint32_t col_hi[K], col_lo[K];
+    for (uint32_t j = 0; j < K; ++j) {
+        const uint32_t ch = K + j, cl = 2 * K + j;
+        col_hi[j] = (ch / 32) * 1024 + ((ch % 32) >> 4) * 256 + (ch & 15);
+        col_lo[j] = (cl / 32) * 1024 + ((cl % 32) >> 4) * 256 + (cl & 15);
+    }
+    if (PIPE && total > 0) {
+        issue_routing(0);
         noc.async_read_barrier();
-        asm volatile("fence" ::: "memory");  // Blackhole: drop stale L1 cache lines; keep the loads below after it
+        asm volatile("fence" ::: "memory");
+    }
+
+    for (uint32_t n = 0; n < total; ++n) {
+        const uint32_t set = PIPE ? n % 2 : 0;
+        if constexpr (PIPE) {
+            if (n + 1 < total) {
+                issue_routing(set ^ 1);  // lands with this tile's row reads (their barriers)
+            }
+        } else {
+            issue_routing(0);
+            noc.async_read_barrier();
+            asm volatile("fence" ::: "memory");  // Blackhole: drop stale L1 cache lines; keep the loads below after it
+        }
+        const Tile& tl = tiles[set];
+        const uint32_t t0 = tl.t0, tokens = tl.tokens;
+        const uint32_t o_index = O_INDEX + set * INDEX_SET_BYTES, o_weight = O_WEIGHT + set * WEIGHT_SET_BYTES;
 
         // this W half is free again once the compute kernel popped the tile two before
         const uint32_t half_w = n % 2;
@@ -191,19 +245,37 @@ void kernel_main() {
         }
         uint32_t npairs = 0;
         for (uint32_t i = 0; i < tokens; ++i) {
-            const uint32_t* index = reinterpret_cast<const uint32_t*>(base + O_INDEX + i * ROW_STRIDE);
+            const uint32_t* index = reinterpret_cast<const uint32_t*>(base + o_index + i * ROW_STRIDE);
+            if constexpr (PIPE && W_TILED) {
+                const uint32_t r = (t0 + i) % W_T % 32;
+                const uint16_t* tile = reinterpret_cast<const uint16_t*>(base + o_weight) +
+                                       tl.w_slot[i] * W_COLUMN_TILES * 1024 + (r >> 4) * 512 + (r & 15) * 16;
+                const uint32_t row_at = (i >> 4) * 512 + (i & 15) * 16;
+                for (uint32_t j = 0; j < K; ++j) {
+                    const uint32_t y_row = index[j];
+                    if (y_row < Y_ROWS) {  // else not routed to an expert here
+                        const uint32_t c = npairs % 32;
+                        const uint32_t at = (npairs / 32) * 1024 + row_at + (c >> 4) * 256 + (c & 15);
+                        w_tiles[at] = (static_cast<uint32_t>(tile[col_hi[j]]) << 16) | tile[col_lo[j]];
+                        pair_row[npairs] = y_row;
+                        pair_at[npairs] = at;
+                        ++npairs;
+                    }
+                }
+                continue;
+            }
             const auto weight = [&](uint32_t j) -> uint32_t {
                 if constexpr (W_TILED) {
                     const uint32_t r = (t0 + i) % W_T % 32;
-                    const uint32_t slot = w_slot[i] * W_COLUMN_TILES;
+                    const uint32_t slot = tl.w_slot[i] * W_COLUMN_TILES;
                     const auto half = [&](uint32_t c) -> uint32_t {
                         const uint16_t* tile =
-                            reinterpret_cast<const uint16_t*>(base + O_WEIGHT + (slot + c / 32) * 2048);
+                            reinterpret_cast<const uint16_t*>(base + o_weight + (slot + c / 32) * 2048);
                         return tile[((r >> 4) * 2 + ((c % 32) >> 4)) * 256 + (r & 15) * 16 + (c & 15)];
                     };
                     return (half(K + j) << 16) | half(2 * K + j);
                 }
-                return reinterpret_cast<const uint32_t*>(base + O_WEIGHT + i * W_STRIDE)[j];
+                return reinterpret_cast<const uint32_t*>(base + o_weight + i * W_STRIDE)[j];
             };
             for (uint32_t j = 0; j < K; ++j) {
                 if (index[j] < Y_ROWS) {  // else not routed to an expert here
@@ -225,6 +297,20 @@ void kernel_main() {
         asm volatile("fence" ::: "memory");
         cbmeta.push_back(1);
         cbw.push_back(W_PAGES);
+
+        // beside a producer of the expert outputs (same program): its rows of this tile's group have landed
+        if constexpr (EXPERT_WAIT == 1) {
+            if (n == 0) {
+                noc_semaphore_wait_min(
+                    reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(EXPERT_SEM)), EXPERT_TARGET);
+            }
+        } else if constexpr (EXPERT_WAIT == 2) {
+            noc_semaphore_wait_min(
+                reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(EXPERT_SEM)), tl.group + 1);
+        }
+        if constexpr (EXPERT_WAIT != 0) {
+            invalidate_l1_cache();
+        }
 
         for (uint32_t b = 0; b < DT / DB; ++b) {
             for (uint32_t s = 0; s < S; ++s) {
@@ -249,6 +335,9 @@ void kernel_main() {
                     cbrows.push_back(DB);
                 }
             }
+        }
+        if constexpr (PIPE) {
+            asm volatile("fence" ::: "memory");  // the next tile's routing landed with the barriers above
         }
     }
 }

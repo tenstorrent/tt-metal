@@ -10,6 +10,7 @@
 #include <tuple>
 #include <vector>
 
+#include "device/per_core_routed_expert_ffn_types.hpp"
 #include "ttnn/global_semaphore.hpp"
 #include "ttnn/operations/ccl/ccl_host_types.hpp"
 #include "ttnn/tensor/tensor.hpp"
@@ -159,12 +160,44 @@ ttnn::Tensor moe_routed_combine_reduce_scatter(
     std::optional<uint32_t> num_workers_per_link = std::nullopt,
     std::optional<uint32_t> num_buffers_per_channel = std::nullopt);
 
+// per_core_routed_expert_moe and moe_routed_combine_reduce_scatter of its output in one program (Blackhole): the
+// experts on grid rows [0, expert_rows) (0: all but the last two), the combine on the rows below, the reduce-scatter
+// (num_workers_per_link workers, default 2) on the last rows. expert_wait 1: the combine starts when every expert
+// core has written its rows; 2: per group the experts finish (kernels/combine_order.hpp, first num_batches - 1 heads
+// whole). Bit-identical to the two ops.
+ttnn::Tensor moe_experts_combine_reduce_scatter(
+    const ttnn::Tensor& dispatched_buffer,
+    const ttnn::Tensor& expert_region_offsets,
+    const ttnn::Tensor& expert_token_counts,
+    const ttnn::Tensor& global_expert_idx_table,
+    const ttnn::Tensor& gate_proj,
+    const ttnn::Tensor& up_proj,
+    const ttnn::Tensor& down_proj,
+    uint32_t max_dispatched_tokens_per_expert,
+    const ttnn::Tensor& combine_row_index,
+    const ttnn::Tensor& weights,
+    uint32_t cluster_axis,
+    const std::vector<GlobalSemaphore>& multi_device_global_semaphore,
+    const GlobalSemaphore& barrier_semaphore,
+    const std::optional<const ttnn::DeviceComputeKernelConfig>& compute_kernel_config,
+    RoutedExpertActivation activation,
+    const std::optional<ttnn::Tensor>& x_row_index,
+    const std::optional<ttnn::Tensor>& dispatched_buffer_tail,
+    uint32_t num_links,
+    ttnn::ccl::Topology topology,
+    uint32_t num_batches,
+    const std::optional<tt::tt_metal::DataType>& dtype,
+    std::optional<uint32_t> num_workers_per_link,
+    uint32_t expert_rows,
+    uint32_t expert_wait);
+
 }  // namespace ttnn::operations::experimental::moe_block::per_core_routed_expert
 
 namespace ttnn {
 using operations::experimental::moe_block::per_core_routed_expert::moe_pack_rows;
 using operations::experimental::moe_block::per_core_routed_expert::moe_pack_rows_split;
 using operations::experimental::moe_block::per_core_routed_expert::moe_routed_combine;
+using operations::experimental::moe_block::per_core_routed_expert::moe_experts_combine_reduce_scatter;
 using operations::experimental::moe_block::per_core_routed_expert::moe_routed_combine_reduce_scatter;
 using operations::experimental::moe_block::per_core_routed_expert::moe_router;
 using operations::experimental::moe_block::per_core_routed_expert::moe_router_packed;

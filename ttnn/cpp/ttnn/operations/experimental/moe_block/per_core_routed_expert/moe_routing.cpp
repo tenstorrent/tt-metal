@@ -14,6 +14,7 @@
 #include "device/moe_router_scores_all_gather_device_operation.hpp"
 #include "device/moe_routing_index_all_gather_device_operation.hpp"
 #include "device/moe_routed_combine_reduce_scatter_device_operation.hpp"
+#include "ttnn/operations/creation/creation.hpp"
 #include "ttnn/operations/data_movement/reshape_view/reshape.hpp"
 #include "ttnn/operations/reduction/topk/topk.hpp"
 
@@ -304,6 +305,91 @@ ttnn::Tensor moe_routed_combine_reduce_scatter(
         chunks_per_sync,
         num_workers_per_link,
         num_buffers_per_channel);
+}
+
+ttnn::Tensor moe_experts_combine_reduce_scatter(
+    const ttnn::Tensor& dispatched_buffer,
+    const ttnn::Tensor& expert_region_offsets,
+    const ttnn::Tensor& expert_token_counts,
+    const ttnn::Tensor& global_expert_idx_table,
+    const ttnn::Tensor& gate_proj,
+    const ttnn::Tensor& up_proj,
+    const ttnn::Tensor& down_proj,
+    uint32_t max_dispatched_tokens_per_expert,
+    const ttnn::Tensor& combine_row_index,
+    const ttnn::Tensor& weights,
+    uint32_t cluster_axis,
+    const std::vector<GlobalSemaphore>& multi_device_global_semaphore,
+    const GlobalSemaphore& barrier_semaphore,
+    const std::optional<const ttnn::DeviceComputeKernelConfig>& compute_kernel_config,
+    RoutedExpertActivation activation,
+    const std::optional<ttnn::Tensor>& x_row_index,
+    const std::optional<ttnn::Tensor>& dispatched_buffer_tail,
+    uint32_t num_links,
+    ttnn::ccl::Topology topology,
+    uint32_t num_batches,
+    const std::optional<tt::tt_metal::DataType>& dtype,
+    std::optional<uint32_t> num_workers_per_link,
+    uint32_t expert_rows,
+    uint32_t expert_wait) {
+    tt::tt_metal::MathFidelity math_fidelity = tt::tt_metal::MathFidelity::HiFi2;
+    if (compute_kernel_config.has_value()) {
+        TT_FATAL(
+            compute_kernel_config->fp32_dest_acc_en,
+            "moe_experts_combine_reduce_scatter: the experts accumulate in an fp32 dest: fp32_dest_acc_en must be True");
+        math_fidelity = compute_kernel_config->math_fidelity;
+    }
+    const uint32_t d = down_proj.logical_shape()[-1];
+    const uint32_t out_rows =
+        x_row_index.has_value()
+            ? x_row_index->logical_shape()[-1]
+            : static_cast<uint32_t>(
+                  (dispatched_buffer.logical_shape().volume() +
+                   (dispatched_buffer_tail.has_value() ? dispatched_buffer_tail->logical_shape().volume() : 0)) /
+                  d);
+    const ttnn::Tensor y = ttnn::empty(
+        ttnn::Shape({out_rows, d}),
+        tt::tt_metal::DataType::BFLOAT16,
+        tt::tt_metal::Layout::ROW_MAJOR,
+        dispatched_buffer.device(),
+        tt::tt_metal::MemoryConfig{tt::tt_metal::TensorMemoryLayout::INTERLEAVED, tt::tt_metal::BufferType::DRAM});
+    const auto grid = dispatched_buffer.device()->compute_with_storage_grid_size();
+    ExpertsBeside experts{
+        .params =
+            {.max_rows_per_expert = max_dispatched_tokens_per_expert,
+             .activation = activation,
+             .x_indexed = x_row_index.has_value(),
+             .math_fidelity = math_fidelity,
+             .hidden_offset = 0,
+             .hidden_size = static_cast<uint32_t>(down_proj.logical_shape()[-2])},
+        .inputs =
+            {.x = dispatched_buffer,
+             .gate_proj = gate_proj,
+             .up_proj = up_proj,
+             .down_proj = down_proj,
+             .counts = expert_token_counts,
+             .global_expert_idx_table = global_expert_idx_table,
+             .expert_region_offsets = expert_region_offsets,
+             .output = y,
+             .x_row_index = x_row_index,
+             .x_tail = dispatched_buffer_tail},
+        .expert_rows = expert_rows != 0 ? expert_rows : static_cast<uint32_t>(grid.y) - 2,
+        .expert_wait = expert_wait};
+    return ttnn::prim::moe_routed_combine_reduce_scatter(
+        {y},
+        combine_row_index,
+        weights,
+        dtype.value_or(tt::tt_metal::DataType::BFLOAT16),
+        num_batches,
+        cluster_axis,
+        multi_device_global_semaphore,
+        barrier_semaphore,
+        num_links,
+        topology,
+        std::nullopt,
+        num_workers_per_link.value_or(2),
+        std::nullopt,
+        experts);
 }
 
 }  // namespace ttnn::operations::experimental::moe_block::per_core_routed_expert

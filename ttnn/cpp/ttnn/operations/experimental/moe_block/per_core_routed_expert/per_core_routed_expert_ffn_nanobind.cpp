@@ -389,6 +389,56 @@ void bind_ops(::nanobind::module_& mod) {
         nb::arg("chunks_per_sync") = nb::none(),
         nb::arg("num_workers_per_link") = nb::none(),
         nb::arg("num_buffers_per_channel") = nb::none());
+
+    ttnn::bind_function<"moe_experts_combine_reduce_scatter", NS>(
+        mod,
+        R"doc(
+        per_core_routed_expert_moe and moe_routed_combine_reduce_scatter of its output in one program (Blackhole):
+        the experts on grid rows [0, expert_rows), the combine on the rows below, the reduce-scatter on the last
+        rows, so the combine and the reduce-scatter run beside the experts. Bit-identical to the two ops.
+
+        Args:
+            dispatched_buffer ... max_dispatched_tokens_per_expert: as per_core_routed_expert_moe.
+            combine_row_index, weights, cluster_axis, multi_device_global_semaphore, barrier_semaphore: as
+                moe_routed_combine_reduce_scatter (the expert output is its only expert output).
+
+        Keyword Args:
+            compute_kernel_config, activation, x_row_index, dispatched_buffer_tail: as per_core_routed_expert_moe.
+            num_links, topology, num_batches, dtype: as moe_routed_combine_reduce_scatter.
+            num_workers_per_link (int, optional): reduce-scatter workers per direction and link (default 2).
+            expert_rows (int, optional): grid rows of the experts (default 0: all but the last two).
+            expert_wait (int, optional): 1 (default): the combine starts once every expert core is done; 2: per
+                group of rows the experts report finished.
+
+        Returns:
+            ttnn.Tensor: as moe_routed_combine_reduce_scatter.
+        )doc",
+        &moe_experts_combine_reduce_scatter,
+        nb::arg("dispatched_buffer").noconvert(),
+        nb::arg("expert_region_offsets").noconvert(),
+        nb::arg("expert_token_counts").noconvert(),
+        nb::arg("global_expert_idx_table").noconvert(),
+        nb::arg("gate_proj").noconvert(),
+        nb::arg("up_proj").noconvert(),
+        nb::arg("down_proj").noconvert(),
+        nb::arg("max_dispatched_tokens_per_expert"),
+        nb::arg("combine_row_index").noconvert(),
+        nb::arg("weights").noconvert(),
+        nb::arg("cluster_axis"),
+        nb::arg("multi_device_global_semaphore"),
+        nb::arg("barrier_semaphore"),
+        nb::kw_only(),
+        nb::arg("compute_kernel_config") = nb::none(),
+        nb::arg("activation") = RoutedExpertActivation::Silu,
+        nb::arg("x_row_index") = nb::none(),
+        nb::arg("dispatched_buffer_tail") = nb::none(),
+        nb::arg("num_links") = 1,
+        nb::arg("topology") = nb::cast(ttnn::ccl::Topology::Ring),
+        nb::arg("num_batches") = 1,
+        nb::arg("dtype") = nb::none(),
+        nb::arg("num_workers_per_link") = nb::none(),
+        nb::arg("expert_rows") = 0,
+        nb::arg("expert_wait") = 1);
 }
 
 }  // namespace

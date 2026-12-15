@@ -123,9 +123,12 @@ struct MoeRoutedCombineDeviceOperation {
     struct operation_attributes_t {
         tt::tt_metal::DataType output_dtype = tt::tt_metal::DataType::BFLOAT16;
         tt::tt_metal::MemoryConfig output_memory_config;
+        // the reader reads the next token tile's routing while this one's rows are read (MOE_COMBINE_PIPE=1)
+        bool pipelined = false;
 
-        static constexpr auto attribute_names = std::forward_as_tuple("output_dtype", "output_memory_config");
-        auto attribute_values() const { return std::forward_as_tuple(output_dtype, output_memory_config); }
+        static constexpr auto attribute_names =
+            std::forward_as_tuple("output_dtype", "output_memory_config", "pipelined");
+        auto attribute_values() const { return std::forward_as_tuple(output_dtype, output_memory_config, pipelined); }
     };
     struct tensor_args_t {
         std::vector<Tensor> expert_outputs;
@@ -167,6 +170,10 @@ struct MoePackRowsDeviceOperation {
 // A consumer of the combine's output in the same program (e.g. a reduce-scatter): after each batch of rows is written
 // (and its writes have landed), the semaphore `semaphore` (a program semaphore id) on each of `cores` (NoC
 // coordinates) is incremented once.
+// MOE_COMBINE_PIPE=1 (read when the op is launched; an attribute, so in the program hash): the combine's reader reads
+// the next token tile's routing while this tile's rows are read.
+bool combine_pipelined_enabled();
+
 // step_order: instead, the rows are written in the order a ring reduce-scatter of ring_size positions on ring position
 // ring_index consumes them (per ring step, per batch: kernels/combine_order.hpp), and the semaphore is incremented
 // once per (step, batch) group, as each lands.
@@ -177,6 +184,14 @@ struct CombineSignal {
     uint32_t ring_size = 0;
     uint32_t ring_index = 0;
     bool skip_combine = false;  // diagnostic (wrong output): step order with no rows combined
+    // step order: the first whole_batches batches are a group each (kernels/combine_order.hpp)
+    uint32_t whole_batches = 0;
+    // the combine's cores are logical rows [grid_y0, grid_y0 + grid_size.y)
+    uint32_t grid_y0 = 0;
+    // the expert outputs are produced in the same program: 1 = the combine waits for expert_target increments of its
+    // semaphore before its first rows; 2 = before group k's rows, for k + 1 (one per finished group, in order)
+    uint32_t expert_wait = 0;
+    uint32_t expert_target = 0;
 };
 
 // The combine's program on the cores [0, grid_size.x) x [0, grid_size.y), its rows in num_batches equal batches of
@@ -188,7 +203,8 @@ tt::tt_metal::ProgramDescriptor routed_combine_descriptor(
     Tensor& out,
     CoreCoord grid_size,
     uint32_t num_batches = 1,
-    const std::optional<CombineSignal>& signal = std::nullopt);
+    const std::optional<CombineSignal>& signal = std::nullopt,
+    uint32_t* expert_semaphore = nullptr);  // with signal->expert_wait: the semaphore id the producer increments
 
 }  // namespace ttnn::operations::experimental::moe_block::per_core_routed_expert
 

@@ -11,6 +11,8 @@
 #include <tt-metalium/utils/math.hpp>
 #include <tt-metalium/workload/legacy/program_descriptors.hpp>
 
+#include "per_core_routed_expert_ffn_device_operation.hpp"
+#include "per_core_routed_expert_ffn_program_factory.hpp"
 #include "ttnn/operation.hpp"
 #include "ttnn/operations/ccl/ccl_common.hpp"
 #include "ttnn/operations/ccl/ccl_op_fusion.hpp"
@@ -75,8 +77,13 @@ tt::tt_metal::ProgramDescriptor build_program_descriptor(
     std::optional<ttnn::experimental::ccl::ReduceScatterFusedOpSignaler> signaler =
         ttnn::experimental::ccl::ReduceScatterFusedOpSignaler();
     signaler->init_fused_op();
-    const bool step_order = step_order_enabled();
+    // with the experts beside: the step order always; the first B - 1 heads whole when the experts signal per group
+    const bool with_experts = op.experts.has_value();
+    const bool step_order = with_experts || step_order_enabled();
+    const uint32_t whole_batches = with_experts && op.expert_wait == 2 ? op.num_batches - 1 : 0;
+    const uint32_t y0 = with_experts ? op.expert_rows : 0;
     signaler->step_signals = step_order;
+    signaler->step_whole_batches = whole_batches;
     // The intermediate is input-shaped and tiled (as ttnn.reduce_scatter's), so the ring kernels take their tiled
     // staging path (no penult intermediate).
     const auto kernels = ttnn::experimental::prim::build_ring_reduce_scatter_minimal_async_program_descriptor(
@@ -110,11 +117,13 @@ tt::tt_metal::ProgramDescriptor build_program_descriptor(
         kernels.reader_kernel_index,
         kernels.writer_kernel_index);
 
+    const uint32_t expert_cores = static_cast<uint32_t>(grid.x) * y0;
+    uint32_t expert_sem = 0;
     const auto combine_desc = routed_combine_descriptor(
         op.combine,
-        t,
+        t.combine_args(),
         combined,
-        CoreCoord(grid.x, rows),
+        CoreCoord(grid.x, rows - y0),
         op.num_batches,
         CombineSignal{
             .cores = signaler->fused_op_receiver_cores_noc,
@@ -122,8 +131,28 @@ tt::tt_metal::ProgramDescriptor build_program_descriptor(
             .step_order = step_order,
             .ring_size = rs.ring_size,
             .ring_index = ring_index,
-            .skip_combine = step_order_mode() == 2});
-    return tt::tt_metal::merge_program_descriptors({rs_desc, combine_desc});
+            .skip_combine = step_order_mode() == 2,
+            .whole_batches = whole_batches,
+            .grid_y0 = y0,
+            .expert_wait = with_experts ? op.expert_wait : 0u,
+            .expert_target = op.expert_wait == 1 ? expert_cores : 0u},
+        &expert_sem);
+    if (!with_experts) {
+        return tt::tt_metal::merge_program_descriptors({rs_desc, combine_desc});
+    }
+    // the experts on rows [0, y0); every expert core signals the combine cores (expert_wait 1)
+    ExpertConsumerSignal consumer{.grid = CoreCoord(grid.x, y0), .semaphore = expert_sem};
+    auto* device = combined.device();
+    for (uint32_t x = 0; x < grid.x; ++x) {
+        for (uint32_t y = y0; y < rows; ++y) {
+            const auto c = device->worker_core_from_logical_core(CoreCoord(x, y));
+            consumer.cores.push_back(static_cast<uint32_t>(c.x | (c.y << 16)));
+        }
+    }
+    Tensor y_out = t.expert_outputs.front();
+    const auto expert_desc =
+        PerCoreRoutedExpertFfnProgramFactory::create_descriptor_beside(*op.experts, t.expert_args(), y_out, consumer);
+    return tt::tt_metal::merge_program_descriptors({rs_desc, combine_desc, expert_desc});
 }
 
 }  // namespace
@@ -165,7 +194,21 @@ void MoeRoutedCombineReduceScatterMeshWorkloadFactory::override_runtime_argument
 
 void MoeRoutedCombineReduceScatterDeviceOperation::validate_on_program_cache_miss(
     const operation_attributes_t& op, const tensor_args_t& t) {
-    MoeRoutedCombineDeviceOperation::validate_on_program_cache_miss(op.combine, t);
+    MoeRoutedCombineDeviceOperation::validate_on_program_cache_miss(op.combine, t.combine_args());
+    if (op.experts.has_value()) {
+        TT_FATAL(
+            t.x.has_value() && t.gate_proj.has_value() && t.up_proj.has_value() && t.down_proj.has_value() &&
+                t.counts.has_value() && t.global_expert_idx_table.has_value() &&
+                t.expert_region_offsets.has_value() && t.expert_outputs.size() == 1,
+            "moe_routed_combine_reduce_scatter with experts: needs the expert inputs and one expert output");
+        PerCoreRoutedExpertFfnDeviceOperation::validate_on_program_cache_miss(*op.experts, t.expert_args());
+        TT_FATAL(op.expert_wait == 1 || op.expert_wait == 2, "expert_wait must be 1 or 2");
+        const auto g = t.combine_row_index.device()->compute_with_storage_grid_size();
+        TT_FATAL(
+            op.expert_rows > 0 && op.expert_rows + reduce_scatter_rows(op, t.combine_row_index) < g.y,
+            "moe_routed_combine_reduce_scatter: {} expert rows leave no grid row for the combine",
+            op.expert_rows);
+    }
     const auto& rs = op.reduce_scatter;
     const uint32_t rows = combine_rows(t.combine_row_index);
     const uint32_t ring = rs.ring_size;
@@ -199,7 +242,7 @@ void MoeRoutedCombineReduceScatterDeviceOperation::validate_on_program_cache_hit
 MoeRoutedCombineReduceScatterDeviceOperation::spec_return_value_t
 MoeRoutedCombineReduceScatterDeviceOperation::compute_output_specs(
     const operation_attributes_t& op, const tensor_args_t& t) {
-    const auto flat = MoeRoutedCombineDeviceOperation::compute_output_specs(op.combine, t);
+    const auto flat = MoeRoutedCombineDeviceOperation::compute_output_specs(op.combine, t.combine_args());
     const uint32_t rows = flat.logical_shape()[0], d = flat.logical_shape()[1];
     const uint32_t per_batch = rows / op.num_batches;
     const auto spec = [&](uint32_t r) {
@@ -244,6 +287,10 @@ ttsl::hash::hash_t MoeRoutedCombineReduceScatterDeviceOperation::compute_program
         rs.num_workers_per_link,
         rs.num_buffers_per_channel,
         step_order_mode(),
+        op.experts,
+        op.expert_rows,
+        op.expert_wait,
+        op.experts.has_value() ? PerCoreRoutedExpertFfnProgramFactory::l1_free_bytes(t.expert_args()) : 0u,
         t);
 }
 
@@ -264,7 +311,8 @@ ttnn::Tensor moe_routed_combine_reduce_scatter(
     ttnn::ccl::Topology topology,
     std::optional<uint32_t> chunks_per_sync,
     std::optional<uint32_t> num_workers_per_link,
-    std::optional<uint32_t> num_buffers_per_channel) {
+    std::optional<uint32_t> num_buffers_per_channel,
+    const std::optional<ttnn::operations::experimental::moe_block::per_core_routed_expert::ExpertsBeside>& experts) {
     namespace pc = ttnn::operations::experimental::moe_block::per_core_routed_expert;
     using Op = pc::MoeRoutedCombineReduceScatterDeviceOperation;
     auto* device = combine_row_index.device();
@@ -274,7 +322,7 @@ ttnn::Tensor moe_routed_combine_reduce_scatter(
     const uint32_t ring_size = ::ttnn::ccl::get_topological_dimension(combine_row_index, cluster_axis);
     const auto sub_device_id = device->get_sub_device_ids().at(0);
     Op::operation_attributes_t op{
-        .combine = {.output_dtype = output_dtype, .output_memory_config = dram},
+        .combine = {.output_dtype = output_dtype, .output_memory_config = dram, .pipelined = pc::combine_pipelined_enabled()},
         .reduce_scatter =
             ttnn::experimental::prim::ReduceScatterMinimalAsyncParams{
                 /*dim=*/2,
@@ -296,10 +344,26 @@ ttnn::Tensor moe_routed_combine_reduce_scatter(
                 device->get_view().get_fabric_node_ids()},
         .num_batches = num_batches};
     Op::tensor_args_t t{.expert_outputs = expert_outputs, .combine_row_index = combine_row_index, .weights = weights};
+    if (experts.has_value()) {
+        const auto& e = experts->inputs;
+        op.experts = experts->params;
+        op.expert_rows = experts->expert_rows;
+        op.expert_wait = experts->expert_wait;
+        t.expert_outputs = {e.output};
+        t.x = e.x;
+        t.gate_proj = e.gate_proj;
+        t.up_proj = e.up_proj;
+        t.down_proj = e.down_proj;
+        t.counts = e.counts;
+        t.global_expert_idx_table = e.global_expert_idx_table;
+        t.expert_region_offsets = e.expert_region_offsets;
+        t.x_row_index = e.x_row_index;
+        t.x_tail = e.x_tail;
+    }
     if (!op.reduce_scatter.num_workers_per_link.has_value()) {
         // ttnn.reduce_scatter's default for the combined tensor's size (the ring kernels need it fixed up front: it
         // sets how many grid rows they take from the combine)
-        const auto spec = pc::MoeRoutedCombineDeviceOperation::compute_output_specs(op.combine, t);
+        const auto spec = pc::MoeRoutedCombineDeviceOperation::compute_output_specs(op.combine, t.combine_args());
         op.reduce_scatter.num_workers_per_link = ttnn::experimental::ccl::reduce_scatter_default_workers(
             *device,
             sub_device_id,

@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <bit>
 #include <cstdint>
+#include <cstdlib>
 #include <optional>
 #include <string>
 #include <utility>
@@ -730,15 +731,28 @@ ProgramDescriptor MoeRoutedCombineDeviceOperation::create_descriptor(
     return routed_combine_descriptor(op, t, out, t.combine_row_index.device()->compute_with_storage_grid_size());
 }
 
+bool combine_pipelined_enabled() {
+    const char* v = std::getenv("MOE_COMBINE_PIPE");
+    return v != nullptr && v[0] == '1';
+}
+
 ProgramDescriptor routed_combine_descriptor(
     const MoeRoutedCombineDeviceOperation::operation_attributes_t& op,
     const MoeRoutedCombineDeviceOperation::tensor_args_t& t,
     Tensor& out,
     CoreCoord grid_size,
     uint32_t num_batches,
-    const std::optional<CombineSignal>& signal) {
+    const std::optional<CombineSignal>& signal,
+    uint32_t* expert_semaphore) {
     ProgramDescriptor desc;
-    const Grid grid = compute_grid(t.combine_row_index, grid_size);
+    Grid grid = compute_grid(t.combine_row_index, grid_size);
+    const uint32_t grid_y0 = signal.has_value() ? signal->grid_y0 : 0;
+    if (grid_y0 != 0) {
+        grid.cores = CoreRangeSet(
+            CoreRange(CoreCoord(0, grid_y0), CoreCoord(grid_size.x - 1, grid_y0 + grid_size.y - 1)));
+    }
+    const bool pipelined = op.pipelined;
+    const uint32_t expert_wait = signal.has_value() ? signal->expert_wait : 0;
     const auto& y0 = t.expert_outputs.front();
     const uint32_t slices = t.expert_outputs.size();
     const uint32_t d = y0.logical_shape()[-1];
@@ -765,9 +779,13 @@ ProgramDescriptor routed_combine_descriptor(
     const uint32_t routing_tiles = routing_t % TILE_DIM == 0 ? 1
                                    : routing_t > TILE_DIM    ? 3
                                                           : std::min(TILE_DIM, tt::div_up(TILE_DIM - 1, routing_t) + 1);
-    const uint32_t o_index = region(TILE_DIM * ROW_STRIDE);
-    const uint32_t o_weight =
-        region(packed_weights ? routing_tiles * routing_column_tiles * BF16_TILE : TILE_DIM * 2 * ROW_STRIDE);
+    // pipelined: two sets of the index / weight regions (this token tile's and the next one's)
+    const uint32_t index_set_bytes = tt::round_up(TILE_DIM * ROW_STRIDE, 64);
+    const uint32_t weight_set_bytes =
+        tt::round_up(packed_weights ? routing_tiles * routing_column_tiles * BF16_TILE : TILE_DIM * 2 * ROW_STRIDE, 64);
+    const uint32_t sets = pipelined ? 2 : 1;
+    const uint32_t o_index = region(sets * index_set_bytes);
+    const uint32_t o_weight = region(sets * weight_set_bytes);
     const uint32_t o_pairs = region(3 * TILE_DIM * top_k * 4);
     const uint32_t o_zero = region(ZERO_BYTES);
     const uint32_t scratch_bytes = bytes;
@@ -819,6 +837,14 @@ ProgramDescriptor routed_combine_descriptor(
         signal.has_value() ? ttnn::experimental::ccl::add_semaphore_descriptor(desc, grid.cores) : 0;
     const uint32_t sem_release =
         signal.has_value() ? ttnn::experimental::ccl::add_semaphore_descriptor(desc, grid.cores) : 0;
+    const uint32_t sem_expert =
+        expert_wait != 0 ? ttnn::experimental::ccl::add_semaphore_descriptor(desc, grid.cores) : 0;
+    if (expert_semaphore != nullptr) {
+        *expert_semaphore = sem_expert;
+    }
+    TT_FATAL(
+        expert_wait != 2 || (signal.has_value() && signal->step_order),
+        "moe_routed_combine: per-group expert signals need the step order");
     const KernelDescriptor::NamedCompileTimeArgs named = {
         {"num_batches", num_batches},
         {"signal", signal.has_value() ? 1u : 0u},
@@ -831,6 +857,14 @@ ProgramDescriptor routed_combine_descriptor(
         {"ring_index", step_order ? signal->ring_index : 0u},
         {"cb_progress", CB_PROGRESS},
         {"skip_combine", step_order && signal->skip_combine ? 1u : 0u},
+        {"whole_batches", step_order ? signal->whole_batches : 0u},
+        {"grid_y0", grid_y0},
+        {"pipelined", pipelined ? 1u : 0u},
+        {"index_set_bytes", index_set_bytes},
+        {"weight_set_bytes", weight_set_bytes},
+        {"expert_wait", expert_wait},
+        {"expert_sem", sem_expert},
+        {"expert_target", signal.has_value() ? signal->expert_target : 0u},
         {"cb_rows", CB_ROWS},
         {"cb_weights", CB_WEIGHTS},
         {"cb_meta", CB_META},
@@ -879,7 +913,8 @@ ProgramDescriptor routed_combine_descriptor(
     writer_args.push_back(out.buffer());
     if (signal.has_value()) {
         const auto noc_xy = [](CoreCoord c) { return static_cast<uint32_t>(c.x | (c.y << 16)); };
-        writer_args.push_back(noc_xy(t.combine_row_index.device()->worker_core_from_logical_core(CoreCoord(0, 0))));
+        writer_args.push_back(
+            noc_xy(t.combine_row_index.device()->worker_core_from_logical_core(CoreCoord(0, grid_y0))));
         for (const auto& core : signal->cores) {
             writer_args.push_back(noc_xy(core));
         }
@@ -1055,7 +1090,10 @@ ttnn::Tensor moe_routed_combine(
     const tt::tt_metal::MemoryConfig& output_memory_config) {
     using Op = pc::MoeRoutedCombineDeviceOperation;
     return ttnn::device_operation::launch<Op>(
-        Op::operation_attributes_t{.output_dtype = output_dtype, .output_memory_config = output_memory_config},
+        Op::operation_attributes_t{
+            .output_dtype = output_dtype,
+            .output_memory_config = output_memory_config,
+            .pipelined = pc::combine_pipelined_enabled()},
         Op::tensor_args_t{
             .expert_outputs = expert_outputs, .combine_row_index = combine_row_index, .weights = weights});
 }

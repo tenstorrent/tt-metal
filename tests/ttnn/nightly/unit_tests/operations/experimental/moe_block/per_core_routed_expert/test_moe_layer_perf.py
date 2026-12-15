@@ -197,6 +197,35 @@ class Layer:
         )
         return ttnn.reshape(out, [1, HEADS_PER_DEVICE, self.n // self.ring, D])
 
+    def experts_back(self, x_rows, index, w_all, x_tail=None, **kwargs):
+        """The experts, the combine and the reduce-scatter in one program (moe_experts_combine_reduce_scatter)."""
+        counts, offsets, x_row_index, combine_row_index = index
+        out = ops.moe_experts_combine_reduce_scatter(
+            x_rows,
+            offsets,
+            counts,
+            self.table,
+            self.w_gate,
+            self.w_up,
+            self.w_down,
+            self.n,
+            combine_row_index,
+            w_all,
+            RING_AXIS,
+            self.fused_sems,
+            self.fused_barrier,
+            compute_kernel_config=self.compute,
+            activation=ttnn.RoutedExpertActivation.SwiGluOai,
+            x_row_index=x_row_index,
+            dispatched_buffer_tail=x_tail,
+            num_links=self.ccl.num_links,
+            topology=self.ccl.reduce_scatter_topology,
+            num_batches=HEADS_PER_DEVICE,
+            dtype=ttnn.bfloat16,
+            **kwargs,
+        )
+        return ttnn.reshape(out, [1, HEADS_PER_DEVICE, self.n // self.ring, D])
+
     def index_gather_rows(self, ids_all, x):
         *index, x_all = ops.moe_routing_index_all_gather(
             ids_all,
@@ -240,14 +269,17 @@ class Layer:
             return self.combine_reduce_scatter(y, index, w_all)
         return self.reduce_scatter(self.combine(y, index, w_all))
 
-    def layer_split_front(self, x, split=1, num_workers_per_link=2, fuse_back=False):
-        """x's all-gather split by heads: [0, split) with the router scores, the rest with the routing index."""
+    def layer_split_front(self, x, split=1, num_workers_per_link=2, fuse_back=False, experts_back=None):
+        """x's all-gather split by heads: [0, split) with the router scores, the rest with the routing index.
+        experts_back (dict of moe_experts_combine_reduce_scatter keywords): the experts and the back in one program."""
         if split in (0, HEADS_PER_DEVICE):
             return self.layer(x, pack_x=True, pack_routing=True, overlap=True, fuse_back=fuse_back)
         x_first, x_rest = ops.moe_pack_rows_split(x, split)
         routing, x_first_all = self.router_gather_rows(x, x_first, num_workers_per_link)
         routing_all = self.gather_rows(ttnn.reshape(routing, [1, HEADS_PER_DEVICE, self.rows, 3 * TOP_K]))
         index, x_rest_all = self.index_gather_rows(routing_all, x_rest)
+        if experts_back is not None:
+            return self.experts_back(x_first_all, index, routing_all, x_tail=x_rest_all, **experts_back)
         y = self.experts(x_first_all, index, x_tail=x_rest_all)
         if fuse_back:
             return self.combine_reduce_scatter(y, index, routing_all)
@@ -333,6 +365,17 @@ class Layer:
             f"x[{split}:] all-gather alone": t(lambda: self.gather_rows(x_rest)),
             f"index + x[{split}:] all-gather": t(lambda: self.index_gather_rows(routing_all, x_rest)),
             f"experts (two x parts)": t(lambda: self.experts(x_first_all, index, x_tail=x_rest_all)),
+            f"experts, then combine + reduce-scatter (fused, w2)": t(
+                lambda: self.combine_reduce_scatter(
+                    self.experts(x_first_all, index, x_tail=x_rest_all), index, routing_all, num_workers_per_link=2
+                )
+            ),
+            **{
+                f"experts + combine + reduce-scatter (one program, {r} expert rows)": t(
+                    lambda r=r: self.experts_back(x_first_all, index, routing_all, x_tail=x_rest_all, expert_rows=r)
+                )
+                for r in EXPERT_ROWS
+            },
         }
 
     def to_host(self, out):
@@ -357,7 +400,11 @@ VARIANTS = {
     "fuse_back": lambda layer, x: layer.layer(x, pack_x=True, pack_routing=True, overlap=True, fuse_back=True),
     # both: the split front and the fused back (what MAGI-2 runs)
     "split_fuse": lambda layer, x: layer.layer_split_front(x, split=1, num_workers_per_link=2, fuse_back=True),
+    # the split front, then the experts, the combine and the reduce-scatter in one program
+    "split_experts_back": lambda layer, x: layer.layer_split_front(x, split=1, num_workers_per_link=2, experts_back={}),
 }
+# expert grid rows timed for the one-program experts + back (MOE_EXPERT_ROWS, e.g. "8_7")
+EXPERT_ROWS = [int(r) for r in os.environ.get("MOE_EXPERT_ROWS", "8").split("_")]
 # the split stages timed with each split variant: (split, num_workers_per_link)
 SPLIT_STAGES = {
     "split_front": (1, 2),
@@ -382,8 +429,9 @@ def pcc_rmse(got, want):
         "base,pack_x,overlap,pack_routing,all",
         "base,all,split_front,fuse_back,split_fuse",
         "all,split_front,split_front_w3,split_front2,split_front2_w2",
+        "base,all,split_front,fuse_back,split_fuse,split_experts_back",
     ],
-    ids=["baseline_stages", "variants", "opt", "split_sweep"],
+    ids=["baseline_stages", "variants", "opt", "split_sweep", "back_opt"],
 )
 # (7264 rows a device: one CFG sequence; 14528: MAGI-2's preview pass, both CFG sequences in one set of rows)
 @pytest.mark.parametrize("rows", [7264, 14528], ids=["rows7264", "rows14528"])

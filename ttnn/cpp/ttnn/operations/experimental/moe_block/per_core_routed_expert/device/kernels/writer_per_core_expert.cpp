@@ -67,4 +67,14 @@ void kernel_main() {
             cbo.pop_front(d_tiles);
         }
     }
+    // a consumer in the same program (ExpertConsumerSignal): this core's output rows have landed (write barriers
+    // above); one increment of consumer_sem on each consumer core (common args 2 ..)
+    if constexpr (get_named_compile_time_arg_val("consumer_signal") != 0) {
+        constexpr uint32_t consumer_sem = get_named_compile_time_arg_val("consumer_sem");
+        for (uint32_t c = 0; c < get_named_compile_time_arg_val("num_consumer_cores"); ++c) {
+            const uint32_t xy = get_common_arg_val<uint32_t>(2 + c);
+            noc_semaphore_inc(get_noc_addr(xy & 0xFFFF, xy >> 16, get_semaphore(consumer_sem)), 1);
+        }
+        noc_async_atomic_barrier();
+    }
 }

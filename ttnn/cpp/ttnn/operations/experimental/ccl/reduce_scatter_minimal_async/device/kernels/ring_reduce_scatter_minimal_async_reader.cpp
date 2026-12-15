@@ -49,6 +49,7 @@ constexpr bool contiguous_interm = get_named_compile_time_arg_val("contiguous_in
 // Chunk-paged layout only: chunks per (slice, channel) in the staging buffers.
 constexpr uint32_t chunks_per_channel = get_named_compile_time_arg_val("chunks_per_channel");
 constexpr bool step_signals = get_named_compile_time_arg_val("step_signals") != 0;
+constexpr uint32_t step_whole_batches = get_named_compile_time_arg_val("step_whole_batches");
 
 // Tile id of the first tile of `slice_idx` in a tensor laid out like the input tensor.
 FORCE_INLINE uint32_t slice_base_tile_id(uint32_t slice_idx) {
@@ -415,7 +416,11 @@ void kernel_main() {
                     // The fused producer releases batches in order and every unit is first touched in step
                     // 0. The wait is a wait_min, so repeating it for each unit of a batch costs nothing.
                     if constexpr (step_signals) {
-                        matmul_receiver.wait_for_matmul_batch(i * input_tensor_B + b);
+                        // signal index of (step i, batch b): the first step_whole_batches batches are signalled
+                        // whole, the others per (step, batch), step major
+                        constexpr uint32_t W = step_whole_batches;
+                        matmul_receiver.wait_for_matmul_batch(
+                            b < W ? b : W + i * (input_tensor_B - W) + (b - W));
                     } else if (i == 0) {
                         matmul_receiver.wait_for_matmul_batch(b);
                     }

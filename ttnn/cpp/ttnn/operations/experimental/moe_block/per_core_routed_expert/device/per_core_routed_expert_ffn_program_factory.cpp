@@ -69,6 +69,14 @@ uint32_t PerCoreRoutedExpertFfnProgramFactory::l1_free_bytes(const PerCoreRouted
 
 tt::tt_metal::ProgramDescriptor PerCoreRoutedExpertFfnProgramFactory::create_descriptor(
     const PerCoreRoutedExpertFfnParams& op, const PerCoreRoutedExpertFfnInputs& t, ttnn::Tensor& output) {
+    return create_descriptor_beside(op, t, output, std::nullopt);
+}
+
+tt::tt_metal::ProgramDescriptor PerCoreRoutedExpertFfnProgramFactory::create_descriptor_beside(
+    const PerCoreRoutedExpertFfnParams& op,
+    const PerCoreRoutedExpertFfnInputs& t,
+    ttnn::Tensor& output,
+    const std::optional<ExpertConsumerSignal>& consumer) {
     tt::tt_metal::ProgramDescriptor desc;
     auto* device = t.x.device();
 
@@ -103,7 +111,7 @@ tt::tt_metal::ProgramDescriptor PerCoreRoutedExpertFfnProgramFactory::create_des
     const uint32_t routing_stride = tt::round_up(std::max(num_global_experts, num_experts) * 4, 64);
     const uint32_t routing_bytes = 6 * routing_stride + 64;
 
-    const auto grid = device->compute_with_storage_grid_size();
+    const auto grid = consumer.has_value() ? consumer->grid : device->compute_with_storage_grid_size();
     const uint32_t num_cores = grid.x * grid.y;
 
     // Row tiles per unit: the most (up to MAX_UNIT_TILES) whose circular buffers fit in L1.
@@ -194,6 +202,9 @@ tt::tt_metal::ProgramDescriptor PerCoreRoutedExpertFfnProgramFactory::create_des
         {"weight_tile_bytes", weight_tile_bytes},
         {"routing_stride", routing_stride},
         {"swiglu_oai", op.activation == RoutedExpertActivation::SwiGluOai ? 1u : 0u},
+        {"consumer_signal", consumer.has_value() ? 1u : 0u},
+        {"consumer_sem", consumer.has_value() ? consumer->semaphore : 0u},
+        {"num_consumer_cores", consumer.has_value() ? static_cast<uint32_t>(consumer->cores.size()) : 0u},
     };
 
     // Without x_row_index its accessor slot holds x's args and its address 0 (never read).
@@ -244,6 +255,11 @@ tt::tt_metal::ProgramDescriptor PerCoreRoutedExpertFfnProgramFactory::create_des
     KernelDescriptor::RTArgList writer_args;
     writer_args.push_back(t.down_proj.buffer());
     writer_args.push_back(output.buffer());
+    if (consumer.has_value()) {
+        for (const uint32_t xy : consumer->cores) {
+            writer_args.push_back(xy);
+        }
+    }
     writer.emplace_common_runtime_args(writer_args);
     writer.config = tt::tt_metal::WriterConfigDescriptor{};
 

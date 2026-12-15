@@ -38,16 +38,18 @@ constexpr uint32_t Y_PAGES = Q_MAX * DB;
 constexpr bool STEP_ORDER = get_named_compile_time_arg_val("step_order") != 0;
 constexpr uint32_t RING = get_named_compile_time_arg_val("ring_size");
 constexpr bool SKIP = get_named_compile_time_arg_val("skip_combine") != 0;  // diagnostic: no rows
+constexpr uint32_t WHOLE = get_named_compile_time_arg_val("whole_batches");
 constexpr uint32_t W_PAGES = K;  // per pair tile its W
 
 }  // namespace
 
 void kernel_main() {
     compute_kernel_hw_startup<SrcOrder::Reverse>(cb_weights, cb_y, cb_out);  // matmul: in0 (W) -> srcB, in1 -> srcA
-    const uint32_t me = get_absolute_logical_x() * grid_y + get_absolute_logical_y();
+    const uint32_t me =
+        get_absolute_logical_x() * grid_y + get_absolute_logical_y() - get_named_compile_time_arg_val("grid_y0");
     constexpr uint32_t UB = num_units / num_batches;  // token tiles per batch
     // step_order: the token tiles in the groups of combine_order.hpp (the same number, in another order)
-    using Order = moe_combine_order::StepOrder<RING, num_batches, UB, num_cores>;
+    using Order = moe_combine_order::StepOrder<RING, num_batches, UB, num_cores, WHOLE>;
     const uint32_t count = SKIP        ? 0
                            : STEP_ORDER ? Order::total(me)
                                         : num_batches * (UB / num_cores + (me < UB % num_cores ? 1 : 0));

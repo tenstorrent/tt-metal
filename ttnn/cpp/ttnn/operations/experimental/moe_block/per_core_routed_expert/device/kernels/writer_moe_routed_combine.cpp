@@ -43,6 +43,7 @@ void kernel_main() {
     constexpr uint32_t cb_progress = get_named_compile_time_arg_val("cb_progress");
     // diagnostic only (wrong output): no rows combined, every group signalled at once
     constexpr bool skip_combine = get_named_compile_time_arg_val("skip_combine") != 0;
+    constexpr uint32_t whole_batches = get_named_compile_time_arg_val("whole_batches");
     constexpr auto out_args = TensorAccessorArgs<0>();
 
     Noc noc;
@@ -50,7 +51,8 @@ void kernel_main() {
     const uint32_t page = cbo.get_tile_size();
     const auto out_acc = TensorAccessor(out_args, get_common_arg_val<uint32_t>(0), page);
 
-    const uint32_t me = get_absolute_logical_x() * grid_y + get_absolute_logical_y();
+    const uint32_t me =
+        get_absolute_logical_x() * grid_y + get_absolute_logical_y() - get_named_compile_time_arg_val("grid_y0");
     constexpr uint32_t UB = num_units / num_batches;  // token tiles per batch
 
     if constexpr (step_order) {
@@ -58,7 +60,7 @@ void kernel_main() {
         // its slot on the master core (core 0; slots of 16 bytes in cb_progress); the master forwards each group to
         // the reduce-scatter (one increment of rs_sem on each of its cores) once every slot has it, polling after each
         // of its own output blocks. The master zeroes the slots first and then releases the cores (sem_release).
-        using Order = moe_combine_order::StepOrder<ring_size, num_batches, UB, num_cores>;
+        using Order = moe_combine_order::StepOrder<ring_size, num_batches, UB, num_cores, whole_batches>;
         const uint32_t master = get_common_arg_val<uint32_t>(1);
         CircularBuffer cbp(cb_progress);
         const uint32_t slots = cbp.get_write_ptr();
