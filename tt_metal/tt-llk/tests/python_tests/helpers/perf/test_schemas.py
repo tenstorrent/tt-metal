@@ -2387,9 +2387,6 @@ PERF_TEST_SCHEMAS = {
             "unpack_transpose_faces",
         ],
         "aliases": {},
-        # tile_cnt became rt * ct * kt (it was rt * ct): a function of the key columns, so
-        # a baseline from before still matches.
-        "derived_columns": ["tile_cnt"],
         "test_name_aliases": {"perf_matmul_custom": "perf_matmul_custom"},
         "column_defaults": {"unpack_transpose_faces": "Transpose.No"},
     },

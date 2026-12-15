@@ -20,7 +20,6 @@ from helpers.matmul_sweep import (
     ODD_REUSE_RT_CT,
     generate_matmul_dimension_combinations,
     generate_tile_dims,
-    matmul_tile_count,
     matmul_tile_dims,
 )
 from helpers.param_config import input_output_formats, max_dest_tiles, parametrize
@@ -172,11 +171,7 @@ def _run_matmul_custom(
             ],
             runtimes=[
                 NUM_FACES(),
-                TILE_COUNT(
-                    matmul_tile_count(
-                        matmul_dims.rt_dim, matmul_dims.ct_dim, matmul_dims.kt_dim
-                    )
-                ),
+                TILE_COUNT(matmul_dims.output_tile_cnt),
                 CRK_TILE_DIMM(
                     matmul_dims.ct_dim, matmul_dims.rt_dim, matmul_dims.kt_dim
                 ),

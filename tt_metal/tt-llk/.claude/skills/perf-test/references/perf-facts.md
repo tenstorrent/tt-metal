@@ -140,8 +140,13 @@ missing `tile_cnt` with 1, so their `TILE_LOOP` rows are divided by
 Differences that matter when comparing architectures:
 
 - `matmul_tile_count(rt, ct, kt, num_blocks)` (`helpers/matmul_sweep.py`) is the
-  divisor of WH/BH `perf_matmul`, `perf_matmul_custom` and Quasar matmul;
-  `num_blocks` is 1 outside the dest hand-off rows. `custom_mm` (`ct * kt`),
+  divisor of WH/BH `perf_matmul` and Quasar matmul; `num_blocks` is 1 outside the
+  dest hand-off rows. `perf_matmul_custom` keeps the output tile count
+  (`rt * ct`): its pack loop runs `TILE_CNT` times into `buffer_Res`, so `rt * ct * kt`
+  packs `kt` times the result tiles and the L1_TO_L1 cycles grow with K. Before
+  changing a divisor, grep the kernel for `TILE_CNT` and run the changed module
+  against its baseline.
+  `custom_mm` (`ct * kt`),
   `compressed_custom_mm` (output tiles, so K cost stays visible) and the SDPA
   ones (`ct`) count their own: check before comparing.
 - Binary SFPU kernels count operand tiles, not result tiles, so per-tile

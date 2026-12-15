@@ -20,11 +20,12 @@ from helpers.stimuli_config import StimuliConfig
 
 
 def matmul_tile_count(rt_dim, ct_dim, kt_dim, num_blocks=1):
-    """The ``TILE_COUNT`` divisor of every matmul perf test: tile multiply-accumulates.
+    """The ``TILE_COUNT`` divisor of ``perf_matmul`` and Quasar matmul: tile multiply-accumulates.
 
     One per output tile per K step, times the independent repeated outputs
-    (``num_blocks``, 1 outside the Dest hand-off rows). The count of output tiles
-    alone is ``TileDimensions.output_tile_cnt``; do not pass it as ``TILE_COUNT``.
+    (``num_blocks``, 1 outside the Dest hand-off rows). ``matmul_custom_test.cpp``
+    also packs ``TILE_COUNT`` tiles, so ``test_matmul_custom`` passes
+    ``TileDimensions.output_tile_cnt`` instead.
     """
     return rt_dim * ct_dim * kt_dim * num_blocks
 
