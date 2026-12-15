@@ -294,6 +294,12 @@ class MtpWideModel(MtpVkModel):
     wide = True
     split_round = True  # K-F: ``launch_wide`` + ``read_wide`` (the adapter runs host work between them)
     commit_folds = True  # K-F: ``round_wide(commit=(pos, adv))`` issues the previous round's commit first
+
+    @property
+    def commit_live(self) -> bool:
+        """K-A G-A1: under ``QWEN4_WIDE_GDN=chunk`` the commit takes the live mask (``commit=(pos, adv, live)``): the idle lanes' table word is 0 (the real round replays nothing on them, the ring stays)."""
+        return bool(CP.active() and getattr(self, "committer", None) is not None)
+
     takes_feed = False  # K-F: no feed prefetch (``prefetch_candidates`` absent)
 
     def __init__(self, *a, draft_factory=None, **kw):
@@ -368,6 +374,12 @@ class MtpWideModel(MtpVkModel):
             else round(WP.rounds_snapshots_bytes(self.wcfg) / 2**20, 1),  # V2: no dense slab
         )
         self.committer = self._make_committer()
+        if (
+            CP.active() and self.committer is not None
+        ):  # G-A1: the real chunked round replays by the committer's lane words (one table, every GDN layer)
+            for layer in self.layers:
+                if layer.kind == "gdn":
+                    layer.mix.table, layer.mix.committer = self.committer.table, self.committer
         self.no_draft = True
         self.draft = NoDraft()
         self.paged = getattr(o, "paged", None)

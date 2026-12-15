@@ -317,6 +317,20 @@ class GdnCommitWide:
         self._host[:LANE_WORDS] = words.view(np.int32)
         self._upload()
 
+    def clear_lane(self, lane: int) -> bool:
+        """A lane was just handed a prefill (state + conv history written): its table word is 0, so the next round replays no pending record on it (K-A's real round replays by this word; the word of the lane's previous occupant
+        would add a stale record to the fresh state).  PENDING mode only; idempotent (no upload when the word is already 0).  Returns True when the table changed.
+        """
+        if self.mode != C.PENDING:
+            return False
+        if not 0 <= int(lane) < self.rows:
+            raise ValueError(f"gdn_commit wide: lane {lane} is not one of the {self.rows} lanes")
+        if not self._host[lane]:
+            return False
+        self._host[lane] = 0
+        self._upload()
+        return True
+
     def _upload(self):
         host = ttnn.from_torch(
             torch.from_numpy(self._host.copy()).reshape(1, 1, 1, -1), dtype=UINT32, layout=ttnn.ROW_MAJOR_LAYOUT

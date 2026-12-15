@@ -229,7 +229,62 @@ CHUNK_OPT_ENV = (
 MAX_W = (
     8  # rows per user of the wide round (iface.MAX_W): the page stride of one item's pending records in the wide model
 )
-KERNEL_REAL = False  # True once the chunked kernel is the REAL round (conv from the stacked ring, ADV-driven replay, round-row layout j B + u): until then ``QWEN4_WIDE_GDN=chunk`` is a TIMING path (KA_DESIGN.md section 13)
+CHUNK_REAL_ENV = (
+    "QWEN4_GDN_CHUNK_REAL"  # G-A1: the chunked round is the REAL one (kernels: GDN_CHUNK_REAL), see ``chunk_real``
+)
+CB_GAM, CB_TAB, CB_RU2 = (
+    60,
+    61,
+    62,
+)  # G-A1: the replay decay scale tile (writer -> compute), the writer's table / g scratch (one 1 KiB page), the scaled u rows (compute)
+TAB_SCRATCH_BYTES = 1024  # 32 lane words (128 B) + up to 8 g segments of 64 B
+CHUNK_STUB_ENV = "QWEN4_GDN_CHUNK_STUB"  # 1: the G-A0c census stub (timing only, tokens not the serial path's) instead of the real round: read at import
+KERNEL_REAL = (
+    os.environ.get(CHUNK_STUB_ENV, "0") != "1"
+)  # G-A1: the chunked kernel is the REAL round (conv from the stacked ring, ADV-driven replay, round-row layout j B + u); False = the census stub: ``QWEN4_WIDE_GDN=chunk`` is then a TIMING path (KA_DESIGN.md section 13)
+
+
+CB_SH = 59  # the census stub's conv-shift matmul results (not allocated by the real round)
+
+
+def check_chunk_real(width: int, lanes: int, ring_stack, table, rec) -> None:
+    """The G-A1 host contract of one real chunked launch: R = ``width`` rows per lane, ``lanes`` lanes (users, a divisor of 16: a user's history rows stay inside one tile face), B * W <= 32; the chunk variant with the
+    writer-built chunk inputs; the stacked ring of the same W; the commit table; the records."""
+    if not rows_chunked():
+        raise ValueError(f"{CHUNK_REAL_ENV}=1 needs {ROWS_CHUNKED_ENV} (the chunked round)")
+    if int(os.environ.get(CHUNK_OPT_ENV, "0")) & 3 != 3:
+        raise ValueError(f"{CHUNK_REAL_ENV}=1 needs {CHUNK_OPT_ENV} & 3 == 3 (the writer builds the replay inputs)")
+    if not (2 <= width <= MAX_W and 1 <= lanes <= 16 and 16 % lanes == 0 and lanes * width <= fp.TILE):
+        raise ValueError(
+            f"{CHUNK_REAL_ENV}=1: {lanes} lanes x {width} rows must fit one tile, 2 <= W <= {MAX_W}, lanes a divisor of 16"
+        )
+    if ring_stack is None or table is None or rec is None:
+        raise ValueError(f"{CHUNK_REAL_ENV}=1 needs ring_stack, table and rec")
+    shape = tuple(ring_stack.shape)
+    if (  # the model's stack is allocated for its widest round (W_max + 3 roles); a narrower round (K-F's adaptive widths) uses its first width + 3 roles
+        len(shape) != 4
+        or shape[:2] != (1, 1)
+        or shape[3] != QKV_WIDTH
+        or shape[2] % 32
+        or not width <= shape[2] // 32 - 3 <= MAX_W
+        or ring_stack.dtype != BF16
+        or ring_stack.layout != ttnn.TILE_LAYOUT
+    ):
+        raise ValueError(
+            f"ring_stack must be bf16 tile [1, 1, 32 (W_max + 3), {QKV_WIDTH}] with {width} <= W_max <= {MAX_W}, got {ring_stack.shape} {ring_stack.dtype}"
+        )
+    if table.dtype != ttnn.uint32 or table.layout != ttnn.ROW_MAJOR_LAYOUT or tuple(table.shape)[-1] < 32:
+        raise ValueError(
+            f"table must be the uint32 row-major commit table (>= 32 words), got {table.shape} {table.dtype}"
+        )
+
+
+def chunk_real() -> bool:
+    """G-A1 (default off, the kernels are compiled exactly as before): ``QWEN4_GDN_CHUNK_REAL=1`` makes the chunked round (``QWEN4_GDN_ROWS_CHUNKED_STUB``) REAL: the projection rows are the trunk's carrier rows ``j B + u``, the
+    conv reads its history from (and writes the round's conv inputs to) the stacked ring ``ring_stack`` (``run(ring_stack=...)``), and the replay of the previous round's records is driven by the commit table
+    (``run(table=GdnCommitWide.table)``: word ``lane`` = the rows the lane advanced, 0 = none).  Needs the chunk variant ``CHUNK_OPT_ENV`` & 3 == 3 and ``QWEN4_GDN_SILU_ROWS`` unset / 0.
+    """
+    return os.environ.get(CHUNK_REAL_ENV, "0") == "1"
 
 
 def rec_stride() -> int:
@@ -243,7 +298,7 @@ def rec_stride() -> int:
 
 
 @contextlib.contextmanager
-def chunk_round(width: int, opt: int | None = None, solve: int = 1):
+def chunk_round(width: int, opt: int | None = None, solve: int = 1, real: bool | None = None):
     """The environment of ONE ``width``-row chunked launch (``run`` reads it at call time, also inside a trace capture): R = ``width`` rows per lane, the Neumann (``solve`` 1) or SFPU (2) solve, the record page stride 8,
     ``opt`` = the ``CHUNK_OPT_ENV`` bitmask (None: the environment's value).  ``QWEN4_GDN_ROWS_FULL`` / ``_REPLAY`` are implied by the chunked flag and dropped for the call; everything is restored on exit.
     """
@@ -254,6 +309,9 @@ def chunk_round(width: int, opt: int | None = None, solve: int = 1):
     want = {ROWS_STUB_ENV: str(int(width)), ROWS_CHUNKED_ENV: str(solve), REC_STRIDE_ENV: str(MAX_W)}
     if opt is not None:
         want[CHUNK_OPT_ENV] = str(int(opt))
+    if real is None:
+        real = KERNEL_REAL
+    want[CHUNK_REAL_ENV] = "1" if real else "0"
     drop = (ROWS_FULL_ENV, ROWS_REPLAY_ENV)
     saved = {k: os.environ.get(k) for k in (*want, *drop)}
     try:
@@ -269,13 +327,19 @@ def chunk_round(width: int, opt: int | None = None, solve: int = 1):
                 os.environ[k] = v
 
 
-def chunk_l1_bytes(depth_in: int = 1, taps_packed: bool | None = None) -> int:
+def chunk_l1_bytes(depth_in: int = 1, taps_packed: bool | None = None, real: bool | None = None) -> int:
     """Static CB bytes of one core of the chunked round (G-A0c): the 1-row kernel's CBs (``l1_bytes``) + the replay row tiles (2 x 4 fp32) + the record out CB (9 fp32) + the 22 chunk CBs.  Compare with
     ``gdn_step2.MODEL_L1_BUDGET`` (770,112 B = the L1 the 40-layer model leaves the static CBs): 786,432 B with the plain taps does NOT fit, 693,312 B with the packed taps (``QWEN4_GDN_TAPS_PACKED=1``) does.
     """
     packed = taps_packed_enabled() if taps_packed is None else taps_packed
+    real = KERNEL_REAL if real is None else real
     tile = fp.TILE_BYTES[FP32]
-    return l1_bytes(depth_in, 0, packed) + 2 * 4 * tile + REC_TILES * tile + sum(p * tile for _, p in CHUNK_CBS)
+    total = l1_bytes(depth_in, 0, packed) + 2 * 4 * tile + REC_TILES * tile + sum(p * tile for _, p in CHUNK_CBS)
+    if (
+        real
+    ):  # G-A1: no conv-shift CB (3 tiles), + the decay scale tile, the scaled u rows (4) and the writer's 1 KiB table scratch
+        total += (1 + 4 - 3) * tile + TAB_SCRATCH_BYTES
+    return total
 
 
 def rows_full() -> tuple[int, int]:
@@ -640,6 +704,8 @@ def run(
     packed_taps=None,
     rec=None,
     snaps=None,
+    ring_stack=None,
+    table=None,
 ):
     """The program on explicit tensors (local shapes, one tile row): ``projected`` [1,1,rows,3136] bf16
     (q 512 | k 512 | v 1024 | z 1024 | a tile | b tile); ``older`` the three older ring slots and ``newest`` the slot
@@ -652,6 +718,8 @@ def run(
     ``packed_taps`` (E1, only with ``QWEN4_GDN_TAPS_PACKED=1``): ``pack_taps(taps)`` made once at load; default = built at the first call and cached (do not let that call be inside a trace capture).
     ``rec`` / ``snaps`` (G-A0b, ``QWEN4_GDN_ROWS_FULL`` / ``QWEN4_GDN_ROWS_REPLAY`` only): the V2 record buffer and the V1 snapshot tensors (see ``rows_full``); then ``projected`` / ``out`` / the ring
     tensors have B * R rows (R = ``QWEN4_GDN_ROWS_STUB``, tile row lane * R + j) and the state has B lanes.
+    ``ring_stack`` / ``table`` (G-A1, ``QWEN4_GDN_CHUNK_REAL=1`` only, see ``chunk_real``): the stacked ring ``[1, 1, 32 (W + 3), 2048]`` bf16 tile (roles A, B, C = history, read; W_1 .. W_W written) which replaces ``older`` /
+    ``newest`` (pass ``older=None, newest=None``), and the commit table of ``GdnCommitWide`` (uint32, DRAM, word ``lane`` = the rows the lane advanced in the previous round); the projection rows are then the carrier rows j B + u.
     """
 
     if rows is None:
@@ -660,6 +728,12 @@ def run(
     full, replay = rows_full()
     projection_rows, width = rows, (stub if full else 1)
     use_rec = bool(full & FULL_REC or replay)
+    real = chunk_real()
+    if real:  # G-A1: the stacked ring replaces the one-row ring slots
+        check_chunk_real(stub, rows // stub if stub else rows, ring_stack, table, rec)
+        older, newest = [ring_stack] * 3, ring_stack
+    elif ring_stack is not None or table is not None:
+        raise ValueError(f"ring_stack / table need {CHUNK_REAL_ENV}=1")
     if full:  # G-A0b: R rows per lane share one lane's state
         if rows % stub:
             raise ValueError(f"G-A0b: {rows} projection rows are not a multiple of R = {stub}")
@@ -728,6 +802,8 @@ def run(
     writer_cta = [rows, *fp.accessor_args(recurrent), *fp.accessor_args(out)]
     if use_rec:
         writer_cta.extend(fp.accessor_args(rec))
+    if real:
+        writer_cta.extend(fp.accessor_args(table))
     writer_addrs = [recurrent.buffer_address(), out.buffer_address()]
     out_defines, reader_state_out, writer_state_out = [], [], []
     if (
@@ -745,7 +821,7 @@ def run(
         [rec.buffer_address()] if use_rec else []
     )  # G-A0b: after the row base, in the reader and the writer; then the V1 snapshot addresses (both: the reader writes the OUT_SPLIT tail)
     snap_addrs = [s.buffer_address() for s in snaps] if full & FULL_SNAP else []
-    writer_rec = reader_rec + snap_addrs
+    writer_rec = reader_rec + ([table.buffer_address()] if real else []) + snap_addrs
     reader_rec = reader_rec + snap_addrs
     # head counts for the reader/writer (value heads, q/k heads); the compute body is per item and needs neither
     defines = [("INP_FLOAT32", "1")]
@@ -788,7 +864,9 @@ def run(
         head_defines.append(("GDN_STATE_WRITE_IN_READER", "1"))
     if int(os.environ.get("QWEN4_GDN_TAPS_ROW", "0")):  # reader: row 0 of each tap tile only (2 = NaN-fill check)
         head_defines.append(("GDN_TAPS_ROW", os.environ["QWEN4_GDN_TAPS_ROW"]))
-    if int(os.environ.get("QWEN4_GDN_SILU_ROWS", "0")):  # compute: SiLU only on the core's lane rows
+    if (
+        int(os.environ.get("QWEN4_GDN_SILU_ROWS", "0")) and not real
+    ):  # compute: SiLU only on the core's lane rows (G-A1: the lane's rows j B + u are spread over the tile, the whole tile is activated)
         defines.append(("GDN_SILU_ROWS", os.environ["QWEN4_GDN_SILU_ROWS"]))
     if int(
         os.environ.get("QWEN4_GDN_OUTLINE", "0")
@@ -813,6 +891,8 @@ def run(
                 os.environ.get(env, "0")
             ):  # ABL: perf ablation only (garbage results); OPT: real variants, see compute.cpp
                 head_defines.append((define, os.environ[env]))
+    if real:
+        head_defines.append(("GDN_CHUNK_REAL", "1"))
     if full:
         head_defines.append(("GDN_ROWS_FULL", str(full)))
     if replay:
@@ -837,7 +917,17 @@ def run(
     if full & FULL_REC:  # G-A0b V2 record out: k rows, u rows, g tile
         cbs.append(fp.cb_descriptor(CB_REC, FP32, fp.TILE_BYTES[FP32], REC_TILES, cores))
     if rows_chunked():  # G-A0c: the chunked round's tiles
-        cbs += [fp.cb_descriptor(index, FP32, fp.TILE_BYTES[FP32], pages, cores) for index, pages in CHUNK_CBS]
+        cbs += [
+            fp.cb_descriptor(index, FP32, fp.TILE_BYTES[FP32], pages, cores)
+            for index, pages in CHUNK_CBS
+            if not (real and index == CB_SH)  # G-A1: no conv shift matmuls
+        ]
+    if real:  # G-A1: the replay's decay scale tile, its scaled u rows, the writer's table / g scratch
+        cbs += [
+            fp.cb_descriptor(CB_GAM, FP32, fp.TILE_BYTES[FP32], 1, cores),
+            fp.cb_descriptor(CB_RU2, FP32, fp.TILE_BYTES[FP32], 4, cores),
+            fp.cb_descriptor(CB_TAB, ttnn.uint32, TAB_SCRATCH_BYTES, 1, cores),
+        ]
     early_sig = early_sig_tiles()
     if early_sig:  # L-C: kernels read GDN_EARLY_SIG (reader: z first; compute: sigmoid at start into CB_SIGE)
         head_defines.append(("GDN_EARLY_SIG", str(early_sig)))
@@ -856,8 +946,18 @@ def run(
             )
         )
 
+    head_cores = {}
+    for w in work:
+        head_cores.setdefault(items[w.start][1], []).append(w)
+
     def write_flags(w):
         lane, head = items[w.start]
+        if (
+            real
+        ):  # G-A1: every core of the head writes its share of the round's W_j rows (bits 8 ..), tile kinds as below
+            rank, n = head_cores[head].index(w), len(head_cores[head])
+            kinds = 1 | (2 if head % (HEADS // QK_HEADS) == 0 else 0)
+            return kinds | sum(1 << (8 + m) for m in range(stub) if m % n == rank)
         return 0 if lane else 1 | (2 if head % (HEADS // QK_HEADS) == 0 else 0)
 
     reader_defines = [*head_defines, *out_defines]
@@ -896,19 +996,20 @@ def run(
         defines=[*defines, *head_defines[2:]],
         fidelity=getattr(ttnn.MathFidelity, os.environ.get("QWEN4_GDN_FIDELITY", "HiFi4")),
         fp32_dest=True,
-        unpack_to_dest_fp32=FP32_COPY_CBS + ((CB_SIGE,) if early_sig else ()),
+        unpack_to_dest_fp32=FP32_COPY_CBS + ((CB_SIGE,) if early_sig else ()) + ((CB_RU, CB_GAM) if real else ()),
         opt_level=os.environ.get("QWEN4_GDN_OPT") or None,  # bench knob (b2-gdn WP1): default = the JIT default (O3)
     )
     io = [
         projected,
-        *older,
+        *(older[:1] if real else older),  # G-A1: the one stacked ring
         *taps,
         constants,
         norm,
         recurrent,
-        newest,
+        *([] if real else [newest]),
         *([recurrent_out] if recurrent_out is not None else []),
         *([rec] if use_rec else []),
+        *([table] if real else []),
         *(snaps if full & FULL_SNAP else []),
     ]
     fp.run_program([*io, out], fp.program_descriptor([reader, writer, compute], cbs))

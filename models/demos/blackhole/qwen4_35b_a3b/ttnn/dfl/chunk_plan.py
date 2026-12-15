@@ -54,6 +54,7 @@ OWNED = (
     "QWEN4_GDN_ROWS_FULL",
     "QWEN4_GDN_ROWS_REPLAY",
     "QWEN4_GDN_REC_STRIDE",
+    "QWEN4_GDN_CHUNK_REAL",
 )  # set per launch by ``gdn_step.chunk_round``: a process-wide value would turn every other gdn_step program into a stub
 
 
@@ -126,6 +127,12 @@ def check_flags(env=None, kernel_real: bool = False) -> None:
     opt = env.get("QWEN4_GDN_CHUNK_OPT", "0")
     if not opt.isdigit() or not 0 <= int(opt) <= 127:
         raise ValueError(f"QWEN4_GDN_CHUNK_OPT is the bitmask 0..127, got {opt!r}")
+    if (
+        kernel_real and int(opt) & 3 != 3
+    ):  # the real round's writer builds the replay inputs (bit 1) and the chunk masks (bit 2)
+        raise ValueError(
+            f"the real chunked round (gdn_step.KERNEL_REAL) needs QWEN4_GDN_CHUNK_OPT & 3 == 3 (127 is the model's), got {opt}"
+        )
     for name in OWNED:
         if name in env:
             raise ValueError(f"{name} is set per launch by gdn_step.chunk_round: unset it under {ENV_GDN}=chunk")
@@ -185,6 +192,47 @@ def perm_matrix(B: int, W: int) -> np.ndarray:
         if c >= 0:
             P[r, c] = 1.0
     return P
+
+
+# ---- the REAL kernel's index arithmetic, transcribed (G-A1: kernels/reader.cpp ``read_conv_history`` + the ring writes, kernels/writer.cpp replay prep; tests/test_dfl_chunk_plan_no_device.py runs them against the definitions) ----
+def conv_gather_runs(B: int, k: int) -> list[tuple[str, int, int, int]]:
+    """The reader's row copies (source, dest row, source row, rows) that build the conv-input tile X(-k) (k = 1 .. 3 rows back; cb_s page ``3 t + 3 - k``) of the carrier layout from ONE tile column: ``("x", d, s, n)`` = rows
+    s .. s + n - 1 of the projection page -> rows d .. d + n - 1 (the in-round shift, d >= k B: s = d - k B), ``("h", d, s, n)`` = the history role ``3 - k + j`` (A, B, C = 0, 1, 2) rows 0 .. B - 1 -> rows j B ..
+    (round row j < k).  Every run stays inside one face row of the tile (16 rows) at both ends: one NoC read per half row of 32 B x n.
+    """
+    if not (1 <= k <= 3 and 1 <= B <= 16 and 16 % B == 0):
+        raise ValueError(f"conv_gather_runs: 1 <= k <= 3 and B a divisor of 16, got k = {k}, B = {B}")
+    runs, d = [], k * B
+    while d < TILE_ROWS:
+        s = d - k * B
+        n = min(TILE_ROWS - d, 16 - (d & 15), 16 - (s & 15))
+        runs.append(("x", d, s, n))
+        d += n
+    runs += [
+        ("h", j * B, 0, B) for j in range(min(k, TILE_ROWS // B))
+    ]  # history rows past the 32-row tile do not exist
+    return runs
+
+
+def conv_history_role(k: int, j: int) -> int:
+    """The ring role (A, B, C = 0, 1, 2) that round row j < k of the tile X(-k) takes its history from."""
+    return 3 - k + j
+
+
+def replay_scales(g, n: int) -> tuple[np.float32, list]:
+    """The writer's decays of the replay of the first ``n`` pending records of an item (``g``: their g_j words): the state is ``G S_stored + K^T diag(gamma) U`` with G = g_0 ... g_(n-1) (the decay tile, fp32 products as the
+    RISC does) and gamma_j = g_(j+1) ... g_(n-1) (row j of the gamma tile; gamma_(n-1) = 1).  n = 0: G = 1 and no rows.
+    """
+    prod, gamma = np.float32(1.0), [np.float32(0.0)] * n
+    for j in range(n - 1, -1, -1):
+        gamma[j] = prod
+        prod = np.float32(prod * np.float32(g[j]))
+    return prod, gamma
+
+
+def ring_write_roles(n_cores: int, rank: int, W: int) -> int:
+    """``write_flags`` bits 8 ..: the round rows m (roles W_(m+1) = page 3 + m of the stacked ring) the core of rank ``rank`` among the ``n_cores`` cores of one head writes: m = rank (mod n_cores) -- every row once."""
+    return sum(1 << m for m in range(W) if m % n_cores == rank)
 
 
 # ---- the build check -------------------------------------------------------------------------------------------------------------------------------------------

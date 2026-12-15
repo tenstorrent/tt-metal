@@ -46,6 +46,10 @@ def spec(request, monkeypatch):
 MODES = {  # the model capabilities the adapter feature-detects
     "plain": {},
     "fold": dict(folds=True),
+    "live": dict(
+        commit_live=True
+    ),  # K-A G-A1 (the real chunked GDN round): the commit carries the live-lane mask, issued now ...
+    "fold_live": dict(folds=True, commit_live=True),  # ... or folded into the next round
     "split": dict(folds=True, split=True, feeds=True, prefetch=True, device_adv=True),
 }
 
@@ -552,7 +556,7 @@ def _drafter(kind, K):
     }[kind]
 
 
-@pytest.mark.parametrize("mode", ["fold", "split"])
+@pytest.mark.parametrize("mode", ["fold", "split", "live", "fold_live"])
 @pytest.mark.parametrize("B,K,layout", CASES)
 @pytest.mark.parametrize("kind", ["toy", "scripted"])
 def test_the_folded_and_split_models_serve_the_same_streams(monkeypatch, spec, B, K, layout, kind, mode):
@@ -566,6 +570,27 @@ def test_the_folded_and_split_models_serve_the_same_streams(monkeypatch, spec, B
     )  # a folding model's last round is still waiting for the next round's launch ...
     a._flush()  # ... or for the explicit commit the next prefill / the shutdown issues
     assert model.pending is None and a._carry is None
+
+
+@pytest.mark.parametrize("mode", ["live", "fold_live"])
+def test_a_commit_live_model_gets_the_rounds_live_mask_with_every_commit(monkeypatch, spec, mode):
+    """K-A G-A1: the real chunked GDN round replays the pending records by the commit's lane words; an idle / padding lane must get word 0, so the adapter hands the round's live-lane mask to ``commit_wide`` / the carried
+    commit.  Lane 2 is bound mid-flight and lane 0 released: every commit's mask is exactly the lanes that were live in its round (FakeWide checks shape / dtype / subset of the bound lanes).
+    """
+    a, model, drv = make(monkeypatch, 4, 3, mode=mode, drafter=fw.ToyDrafter(script=lambda lane, call: call % 8))
+    sim = fw.PluginSimK(a, spec, trim=False)
+    r = sim.prefill(prompt(3, 14), 500)
+    for _ in range(4):
+        sim.step()
+    r2 = sim.prefill(prompt(4, 9), 30)
+    for _ in range(4):
+        sim.step()
+    a._flush()
+    assert model.commits and all(c.live is not None and c.live.dtype == bool for c in model.commits)
+    assert any(c.live.sum() == 1 for c in model.commits) and any(
+        c.live.sum() == 2 for c in model.commits
+    )  # one lane, then two
+    assert all(c.live.sum() < model.B for c in model.commits)  # idle lanes are masked out
 
 
 def test_a_folding_model_gets_the_commit_with_the_next_round_and_never_as_a_launch(monkeypatch, spec):

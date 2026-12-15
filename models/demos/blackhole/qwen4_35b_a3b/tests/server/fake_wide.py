@@ -206,8 +206,10 @@ class FakeWide:
         feeds=False,
         prefetch=False,
         device_adv=False,
+        commit_live=False,
     ):
         self.B, self.K, self.context, self.inround = B, K, context, inround
+        self.commit_live = commit_live  # K-A G-A1: the commit carries the round's live-lane mask (``commit_wide(pos, adv, live)`` / ``commit=(pos, adv, live)``)
         self.wide_widths = tuple(widths or (1 + K,))
         self.commit_folds, self.split_round, self.takes_feed, self.dev_adv = folds, split, feeds, device_adv
         if prefetch:
@@ -238,7 +240,7 @@ class FakeWide:
     def _launch(self, x, d, pos, width, commit, feed):
         if commit is not None:
             assert self.commit_folds, "a commit was folded into a round of a model that does not fold"
-            self._commit(commit[0], commit[1], folded=True)
+            self._commit(commit[0], commit[1], folded=True, live=commit[2] if len(commit) > 2 else None)
         assert self.pending is None, "round before commit"
         assert width in self.wide_widths, (width, self.wide_widths)
         x, d, pos = x.numpy().astype(np.int64), d.numpy().astype(np.int64), np.asarray(pos)
@@ -306,20 +308,31 @@ class FakeWide:
         self.events.append(("read",))
         return ro
 
-    def commit_wide(self, pos, adv):
-        self._commit(pos, adv, folded=False)
+    def commit_wide(self, pos, adv, live=None):
+        self._commit(pos, adv, folded=False, live=live)
 
-    def _commit(self, pos, adv, folded):
+    def _commit(self, pos, adv, folded, live=None):
         assert self.pending is not None, "commit without a round"
+        assert (
+            live is not None
+        ) == self.commit_live, "the live mask rides the commit exactly when the model asks for it (commit_live)"
         adv, w = np.asarray(adv, dtype=np.int64), self.pending.width
         assert adv.shape == (self.B,) and ((adv >= 1) & (adv <= w)).all(), (adv.tolist(), w)
         bound = self.pending.bound
+        if live is not None:
+            live = np.asarray(live)
+            assert live.shape == (self.B,) and live.dtype == bool, (live.shape, live.dtype)
+            assert bound is None or set(np.flatnonzero(live).tolist()) <= set(bound), (live.tolist(), sorted(bound))
         if bound is not None:
             assert all(
                 adv[l] == 1 for l in range(self.B) if l not in bound
             ), f"an idle lane advanced {adv.tolist()} (bound {sorted(bound)})"
         self.s = self.pending.S[np.arange(self.B), adv - 1]
-        self.commits.append(SimpleNamespace(pos=np.asarray(pos).copy(), adv=adv.copy(), folded=folded))
+        self.commits.append(
+            SimpleNamespace(
+                pos=np.asarray(pos).copy(), adv=adv.copy(), folded=folded, live=None if live is None else live.copy()
+            )
+        )
         self.folded += folded
         self.commit_calls += not folded
         self.pending = None

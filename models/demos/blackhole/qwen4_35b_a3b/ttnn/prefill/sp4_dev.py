@@ -451,6 +451,13 @@ def gdn_hand_off(gp: GdnPrefill, carry, shard, lane: int, pos: int, mesh):
     = tokens pos-3 .. pos-1, ``GdnShard.enable_v2``)."""
     rows = shard.rows
     gp.write_lane(carry.state, shard.state, rows, lane)
+    if (
+        getattr(shard, "ring_stack", None) is not None
+    ):  # QWEN4_WIDE_GDN=chunk (K-A, G-A1): the history roles A B C are pages 0 .. 2 of the stacked ring; the lane replays no stale record
+        stack_hand_off(carry, shard, lane, mesh)
+        if shard.committer is not None:
+            shard.committer.clear_lane(lane)
+        return
     for j in range(GDN_HALO):
         slot = shard.ring[j if getattr(shard, "v2", None) is not None else (pos - GDN_HALO + j) % 4]
         h = int(slot.shape[2])
@@ -465,6 +472,32 @@ def gdn_hand_off(gp: GdnPrefill, carry, shard, lane: int, pos: int, mesh):
         new = ttnn.add(kept, put, memory_config=DRAM)
         ttnn.copy(new, slot)
         _free(onehot, keep, row, row_t, put, kept, new)
+
+
+def stack_hand_off(carry, shard, lane: int, mesh):
+    """The three raw rows (tokens pos-3 .. pos-1) of ``carry.history`` into the roles A, B, C (tile rows ``32 j + lane``) of the stacked ring ``shard.ring_stack`` [1, 1, 32 (W + 3), 2048]: ONE masked update of the whole stack
+    (every other row, the W roles and the other lanes' rows included, is kept bit for bit: x * 1 + 0 * row in bf16)."""
+    stack = shard.ring_stack
+    total = int(stack.shape[2])
+    sel = torch.zeros(3, 1, 1, total, 1)
+    for j in range(GDN_HALO):
+        sel[j, 0, 0, 32 * j + lane, 0] = 1.0
+    up = lambda t: ttnn.from_torch(
+        t, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=mesh, memory_config=DRAM
+    )  # noqa: E731
+    keep = up(1.0 - sel.sum(0))
+    new = ttnn.multiply(stack, keep, memory_config=DRAM)
+    _free(keep)
+    for j in range(GDN_HALO):
+        onehot = up(sel[j])
+        row = ttnn.slice(carry.history, (0, j, 0), (1, j + 1, GD.QKV_WIDTH), memory_config=DRAM)  # [1,1,2048] RM
+        row_t = ttnn.to_layout(ttnn.reshape(row, (1, 1, 1, GD.QKV_WIDTH)), ttnn.TILE_LAYOUT, memory_config=DRAM)
+        put = ttnn.multiply(onehot, row_t, memory_config=DRAM)
+        merged = ttnn.add(new, put, memory_config=DRAM)
+        _free(onehot, row, row_t, put, new)
+        new = merged
+    ttnn.copy(new, stack)
+    _free(new)
 
 
 class PleView:

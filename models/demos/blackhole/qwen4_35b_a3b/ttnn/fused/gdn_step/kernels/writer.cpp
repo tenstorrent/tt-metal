@@ -91,6 +91,19 @@ constexpr bool chunk_fast = chunked && (GDN_CHUNK_OPT & 1);
 // path without the F1 lever)
 constexpr bool chunk_prep = chunk_fast && (GDN_CHUNK_OPT & 2);
 constexpr uint32_t cb_rk = 35, cb_ru = 36, cb_decay = 19, cb_cm = 38;
+// G-A1 (reader.cpp): QWEN4_GDN_CHUNK_REAL=1, the carrier row j * B + u of round row j of user (lane) u; the replay
+// count n of the lane is its word of the commit table (the previous round's advance, 0 = nothing to replay) and the
+// replay is of n records with the decays of KA_DESIGN.md section 2.2 (cb_gam: the row scale gamma_j = prod_(i > j) g_i,
+// cb_decay: prod_(i < n) g_i)
+#ifndef GDN_CHUNK_REAL
+#define GDN_CHUNK_REAL 0
+#endif
+constexpr uint32_t cb_gam = 60, cb_tab = 61;
+static_assert(
+    !GDN_CHUNK_REAL || chunk_prep, "GDN_CHUNK_REAL needs GDN_CHUNK_OPT & 3 == 3 (the writer builds the replay inputs)");
+constexpr uint32_t carrier_row(uint32_t lane, uint32_t j) {
+    return GDN_CHUNK_REAL ? j * get_compile_time_arg_val(0) + lane : lane * pr_rows + j;
+}
 inline void fill_words(uint32_t l1_addr, uint32_t words, uint32_t value) {  // words: a multiple of 16
     volatile uint32_t* dst = reinterpret_cast<volatile uint32_t*>(l1_addr);
     for (uint32_t k = 0; k < words; k += 16) {
@@ -145,6 +158,9 @@ void kernel_main() {
 #if GDN_ROWS_REC
     constexpr auto rec_args = TensorAccessorArgs<out_args.next_compile_time_args_offset()>();
 #endif
+#if GDN_CHUNK_REAL
+    constexpr auto table_args = TensorAccessorArgs<rec_args.next_compile_time_args_offset()>();
+#endif
     uint32_t arg = 0;
     const uint32_t state_addr = get_arg_val<uint32_t>(arg++);
     const uint32_t out_addr = get_arg_val<uint32_t>(arg++);
@@ -156,6 +172,9 @@ void kernel_main() {
 #endif
 #if GDN_ROWS_REC
     const uint32_t rec_addr = get_arg_val<uint32_t>(arg++);
+#endif
+#if GDN_CHUNK_REAL
+    const uint32_t table_addr = get_arg_val<uint32_t>(arg++);
 #endif
     const uint32_t snap_arg0 = arg;  // G-A0b V1: the R - 1 snapshot tensors' addresses (same layout as the state)
     if constexpr (snap_on) {
@@ -171,6 +190,10 @@ void kernel_main() {
     const auto out = TensorAccessor(out_args, out_addr);
 #if GDN_ROWS_REC
     const auto rec = TensorAccessor(rec_args, rec_addr);
+#endif
+#if GDN_CHUNK_REAL
+    const auto table = TensorAccessor(
+        table_args, table_addr);  // the commit table (K-B1 GdnCommitWide): words 0 .. 31 = the advance of each lane
 #endif
     const Noc noc;
     GDN_STAMP(1);
@@ -268,6 +291,57 @@ void kernel_main() {
                     fill_words(rk_l1, head_tiles * fp32_tile_bytes / 4, 0);
                     fill_words(ru_l1, head_tiles * fp32_tile_bytes / 4, 0);
                     const uint32_t rec_page = item_page(lane, head, rows) * rec_stride;
+#if GDN_CHUNK_REAL
+                    // G-A1: n pending records (j < n) -> rows 0 .. n - 1 of the k / u row tiles (rows >= n stay zero:
+                    // no NaN reaches the replay matmul), their g words -> the scratch after the table copy
+                    CircularBuffer gam(cb_gam), tab(cb_tab);
+                    gam.reserve_back(1);
+                    tab.reserve_back(1);
+                    const uint32_t gam_l1 = gam.get_write_ptr(), tab_l1 = tab.get_write_ptr();
+                    fill_words(gam_l1, fp32_tile_bytes / 4, 0);
+                    noc.async_read(
+                        table,
+                        CoreLocalMem<uint32_t>(tab_l1),
+                        32 * 4,
+                        {.page_id = 0, .offset_bytes = 0},
+                        {.offset_bytes = 0});
+                    noc.async_read_barrier();
+                    invalidate_l1_cache();  // the table landed by NoC
+                    uint32_t n = CoreLocalMem<volatile uint32_t>(
+                        tab_l1)[lane];  // the lane's advance of the previous round (K-B1 word: 0 = idle / first round)
+                    n = n < rec_stride ? n : rec_stride;  // the PREVIOUS round's width may exceed this round's (K-F's
+                                                          // adaptive widths): up to the record page stride (MAX_W)
+                    for (uint32_t j = 0; j < n; ++j) {
+                        const uint32_t row_k =
+                            (j >> 4) * 2 * 1024 +
+                            (j & 15) *
+                                64;  // row j of an fp32 tile: face (j >> 4) * 2 (+ 1 for the right half), 64 B per row
+                        for (uint32_t t = 0; t < head_tiles; ++t) {
+                            for (uint32_t half = 0; half < 2; ++half) {
+                                const uint32_t dst = t * fp32_tile_bytes + row_k + half * 1024,
+                                               src = (2 * t + half) * 64;
+                                noc.async_read(
+                                    rec,
+                                    CoreLocalMem<uint32_t>(rk_l1),
+                                    64,
+                                    {.page_id = rec_page + j, .offset_bytes = src},
+                                    {.offset_bytes = dst});
+                                noc.async_read(
+                                    rec,
+                                    CoreLocalMem<uint32_t>(ru_l1),
+                                    64,
+                                    {.page_id = rec_page + j, .offset_bytes = 512 + src},
+                                    {.offset_bytes = dst});
+                            }
+                        }
+                        noc.async_read(
+                            rec,
+                            CoreLocalMem<uint32_t>(tab_l1),
+                            64,
+                            {.page_id = rec_page + j, .offset_bytes = 1024},
+                            {.offset_bytes = 128 + 64 * j});
+                    }
+#else
                     for (uint32_t t = 0; t < head_tiles; ++t) {
                         for (uint32_t half = 0; half < 2; ++half) {
                             const uint32_t dst = t * fp32_tile_bytes + half * 1024, src = (2 * t + half) * 64;
@@ -291,6 +365,7 @@ void kernel_main() {
                         64,
                         {.page_id = rec_page, .offset_bytes = 1024},
                         {.offset_bytes = 0});
+#endif
                     // (the masks are built while the reads are in flight)
                     constexpr uint32_t one = 0x3F800000u, tile_words = fp32_tile_bytes / 4;
                     cm.reserve_back(5);
@@ -299,9 +374,9 @@ void kernel_main() {
                     fill_words(cm_l1 + 4 * fp32_tile_bytes, tile_words, one);
                     CoreLocalMem<volatile uint32_t> words(cm_l1);
                     for (uint32_t a = 0; a < pr_rows; ++a) {
-                        const uint32_t r = lane * pr_rows + a;
+                        const uint32_t r = carrier_row(lane, a);
                         for (uint32_t b = 0; b <= a; ++b) {
-                            const uint32_t e = face_element(r, lane * pr_rows + b);
+                            const uint32_t e = face_element(r, carrier_row(lane, b));
                             words[tile_words + e] = one;
                             if (b < a) {
                                 words[e] = one;
@@ -315,8 +390,33 @@ void kernel_main() {
                     cm.push_back(5);
                     noc.async_read_barrier();
                     invalidate_l1_cache();  // g landed by NoC
+#if GDN_CHUNK_REAL
+                    {
+                        // S_n = (g_0 .. g_(n-1)) S_stored + sum_j (g_(j+1) .. g_(n-1)) k_j u_j^T: the suffix products
+                        // gamma_j (row j of cb_gam, every column) scale the u rows, the total is the state's decay
+                        // (fp32 on the RISC: the same rounding as the serial chain's n multiplies, up to the order)
+                        CoreLocalMem<volatile uint32_t> g_words(tab_l1 + 128), gam_words(gam_l1);
+                        uint32_t prod_bits = 0x3F800000u;
+                        for (uint32_t j = n; j-- > 0;) {
+                            for (uint32_t half = 0; half < 2; ++half) {
+                                for (uint32_t w = 0; w < 16; ++w) {
+                                    gam_words[((j >> 4) * 2 + half) * 256 + (j & 15) * 16 + w] = prod_bits;
+                                }
+                            }
+                            float a, b;
+                            const uint32_t g_bits = g_words[16 * j];
+                            __builtin_memcpy(&a, &prod_bits, 4);
+                            __builtin_memcpy(&b, &g_bits, 4);
+                            a *= b;
+                            __builtin_memcpy(&prod_bits, &a, 4);
+                        }
+                        fill_words(dec_l1, fp32_tile_bytes / 4, prod_bits);
+                    }
+                    gam.push_back(1);
+#else
                     const uint32_t g_bits = CoreLocalMem<volatile uint32_t>(dec_l1)[0];
                     fill_words(dec_l1, fp32_tile_bytes / 4, g_bits);
+#endif
                     dec.push_back(1);
                     rk.push_back(head_tiles);
                     ru.push_back(head_tiles);
@@ -327,14 +427,14 @@ void kernel_main() {
                 CoreLocalMem<volatile uint32_t> g(rc.get_read_ptr() + 8 * fp32_tile_bytes);
                 uint32_t g_row[pr_rows];
                 for (uint32_t j = 0; j < pr_rows; ++j) {
-                    const uint32_t row = lane * pr_rows + j;
+                    const uint32_t row = carrier_row(lane, j);
                     g_row[j] = g[((row >> 4) * 2 + (head >> 4)) * 256 + (row & 15) * 16 + (head & 15)];
                 }
                 for (uint32_t j = 0; j < pr_rows; ++j) {
                     g[16 * j] = g_row[j];
                 }
                 for (uint32_t j = 0; j < (GDN_CHUNK_ABL & 4096 ? 0 : pr_rows); ++j) {
-                    const uint32_t row = lane * pr_rows + j;
+                    const uint32_t row = carrier_row(lane, j);
                     const uint32_t page = item_page(lane, head, rows) * rec_stride + j;
                     const uint32_t src_row = ((row >> 4) * 2) * 1024 + (row & 15) * 64;
                     for (uint32_t t = 0; t < 8; ++t) {
@@ -361,7 +461,7 @@ void kernel_main() {
                     for (uint32_t c = 0; c < head_tiles; ++c) {
                         CircularBuffer(cb_osend).wait_front(c + 1);
                         for (uint32_t j = 0; j < (GDN_CHUNK_ABL & 16384 ? 0 : pr_rows); ++j) {
-                            const uint32_t row = lane * pr_rows + j;
+                            const uint32_t row = carrier_row(lane, j);
                             const uint32_t row_offset = ((row >> 4) * 2) * face_bytes + (row & 15) * half_row_bytes;
                             for (uint32_t half = 0; half < 2; ++half) {
                                 const uint32_t offset = c * bf16_tile_bytes + row_offset + half * face_bytes;
@@ -383,7 +483,7 @@ void kernel_main() {
             }
 #endif
             for (uint32_t j = 0; j < (chunk_fast ? 0 : pr_rows); ++j) {
-                const uint32_t row = lane * pr_rows + j;
+                const uint32_t row = carrier_row(lane, j);
                 if (!chunked || j == 0) {
                     CircularBuffer(cb_osend).wait_front(head_tiles);
                 }
@@ -460,7 +560,7 @@ void kernel_main() {
             const uint32_t lane = get_arg_val<uint32_t>(items_arg0 + 2 * item);
             const uint32_t head = get_arg_val<uint32_t>(items_arg0 + 2 * item + 1);
             for (uint32_t j = 0; j < pr_rows; ++j) {
-                const uint32_t row = lane * pr_rows + j;
+                const uint32_t row = carrier_row(lane, j);
                 const uint32_t row_offset = ((row >> 4) * 2) * face_bytes + (row & 15) * half_row_bytes;
                 for (uint32_t c = 0; c < head_tiles; ++c) {
                     const uint32_t page = head * head_tiles + c, tile_offset = c * bf16_tile_bytes;

@@ -86,7 +86,8 @@ def test_widemixers_gdn_is_serial_unless_the_flag_says_chunk(env):
     assert WideMixers.gdn(lay, "b", "lc", 5) == "chunk" and lay.log == [("mixer_chunk", "b", "lc", 5)]
 
 
-def test_widemixers_check(env, expect_error):
+def test_widemixers_check(env, monkeypatch, expect_error):
+    monkeypatch.setattr(gs, "KERNEL_REAL", False)  # the census stub: the timing acknowledgement is part of the contract
     WideMixers.check({})  # K-H's check, unchanged
     WideMixers.check({"QWEN4_WIDE_GDN": "serial", "QWEN4_GDN_DEPTH_OUT": "2"})
     with expect_error(NotImplementedError, match="K-A's chunked GDN kernel is wired behind QWEN4_WIDE_GDN=chunk"):
@@ -105,10 +106,13 @@ def test_widemixers_check(env, expect_error):
 
 def test_the_stub_is_timing_only_until_the_real_kernel_flag(env, monkeypatch, expect_error):
     good = {k: v for k, v in {**CHUNK_ENV, "QWEN4_GDN_CHUNK_OPT": "127"}.items() if k != "QWEN4_WIDE_TIMING_ONLY"}
+    monkeypatch.setattr(gs, "KERNEL_REAL", False)
     with expect_error(ValueError, match="QWEN4_WIDE_TIMING_ONLY=1"):
         WideMixers.check(good)
     monkeypatch.setattr(gs, "KERNEL_REAL", True)  # G-A1: the real kernel needs no acknowledgement
     WideMixers.check(good)
+    with expect_error(ValueError, match="OPT & 3 == 3"):
+        WideMixers.check({**good, "QWEN4_GDN_CHUNK_OPT": "1"})
 
 
 # ---- the layer: enable_chunk allocates, mixer_chunk launches ----------------------------------------------------------------------------------------------
@@ -126,6 +130,7 @@ def shard(rows=4, packed=True):
     sh.ring = tuple(f"ring{i}" for i in range(4))
     sh.taps, sh.constants, sh.norm, sh.state, sh.out = "taps", "const", "norm", "state", "out"
     sh.packed_taps = "packed" if packed else None
+    sh.ring_stack, sh.table = "stack", "table"
     return sh
 
 
@@ -182,7 +187,12 @@ def patch_mixer(monkeypatch, sh, log):
                 kw,
                 {
                     k: os.environ.get(k)
-                    for k in ("QWEN4_GDN_ROWS_STUB", "QWEN4_GDN_ROWS_CHUNKED_STUB", "QWEN4_GDN_REC_STRIDE")
+                    for k in (
+                        "QWEN4_GDN_ROWS_STUB",
+                        "QWEN4_GDN_ROWS_CHUNKED_STUB",
+                        "QWEN4_GDN_REC_STRIDE",
+                        "QWEN4_GDN_CHUNK_REAL",
+                    )
                 },
             )
         )
@@ -198,6 +208,7 @@ def patch_mixer(monkeypatch, sh, log):
 
 @pytest.mark.parametrize("w,packed", [(8, True), (6, True), (4, False)])
 def test_mixer_chunk_is_one_launch_in_the_chunk_round(env, monkeypatch, w, packed):
+    monkeypatch.setattr(gs, "KERNEL_REAL", False)  # the census stub's operands (the old ring slots)
     sh = shard(4, packed)
     sh.rec = "rec"
     log = []
@@ -211,12 +222,45 @@ def test_mixer_chunk_is_one_launch_in_the_chunk_round(env, monkeypatch, w, packe
     _, args, kw, seen = log[2]
     assert args == ("view", ["ring0", "ring1", "ring2"], "ring3", "taps", "const", "norm", "state", "out")
     assert kw == dict(rec="rec", **({"packed_taps": "packed"} if packed else {}))
-    assert seen == {"QWEN4_GDN_ROWS_STUB": str(w), "QWEN4_GDN_ROWS_CHUNKED_STUB": "1", "QWEN4_GDN_REC_STRIDE": "8"}
+    assert seen == {
+        "QWEN4_GDN_ROWS_STUB": str(w),
+        "QWEN4_GDN_ROWS_CHUNKED_STUB": "1",
+        "QWEN4_GDN_REC_STRIDE": "8",
+        "QWEN4_GDN_CHUNK_REAL": "0",
+    }
     assert log[3] == ("deallocate", proj)
     assert all(
         os.environ.get(k) is None
         for k in ("QWEN4_GDN_ROWS_STUB", "QWEN4_GDN_ROWS_CHUNKED_STUB", "QWEN4_GDN_REC_STRIDE")
     )
+
+
+@pytest.mark.parametrize("w", [8, 5, 4])
+def test_the_real_mixer_chunk_launches_on_the_stacked_ring_and_the_commit_table(env, monkeypatch, w):
+    """G-A1: no old ring slots (``older`` / ``newest`` are None), the stacked ring and the committer's table are the operands, the projection view is the same B w carrier rows, the launch is built as REAL."""
+    monkeypatch.setattr(gs, "KERNEL_REAL", True)
+    sh = shard(4)
+    sh.rec = "rec"
+    log = []
+    patch_mixer(monkeypatch, sh, log)
+    assert sh.mixer_chunk("block", w) == "res"
+    assert [e[0] for e in log] == ["project", "reshape", "run", "deallocate", "out_project"]
+    assert log[1][2][0] == (1, 1, 4 * w, 3136)
+    _, args, kw, seen = log[2]
+    assert args == ("view", None, None, "taps", "const", "norm", "state", "out")
+    assert kw == dict(rec="rec", packed_taps="packed", ring_stack="stack", table="table")
+    assert seen["QWEN4_GDN_CHUNK_REAL"] == "1" and seen["QWEN4_GDN_ROWS_STUB"] == str(w)
+    assert os.environ.get("QWEN4_GDN_CHUNK_REAL") is None
+
+
+def test_the_real_mixer_chunk_needs_the_commit_table(env, monkeypatch, expect_error):
+    monkeypatch.setattr(gs, "KERNEL_REAL", True)
+    sh = shard(4)
+    sh.rec, sh.table = "rec", None
+    patch_mixer(monkeypatch, sh, [])
+    with expect_error(RuntimeError, match="commit table of GdnCommitWide"):
+        sh.mixer_chunk("block", 8)
+    assert os.environ.get("QWEN4_GDN_CHUNK_REAL") is None
 
 
 def test_mixer_chunk_restores_the_environment_when_the_launch_raises(env, monkeypatch, expect_error):
@@ -432,6 +476,28 @@ def test_constructor_checks_then_allocates_then_builds_the_committer():
         "driver.capture" not in s and "begin_trace" not in s
     )  # no trace is opened in the constructor: every persistent buffer exists before the first capture
     assert s.count("self.chunk = CP.active()") == 1
+
+
+def test_the_committers_table_reaches_every_gdn_layer_and_the_live_mask_is_the_chunk_models():
+    s = src_ctor()
+    i = s.index("self.committer = self._make_committer()")
+    assert (
+        "layer.mix.table, layer.mix.committer = self.committer.table, self.committer" in s[i : i + 400]
+        and "CP.active() and self.committer is not None" in s[i : i + 200]
+    )
+    m = MtpWideModel.__new__(MtpWideModel)
+    m.committer = None
+    assert MtpWideModel.commit_live.fget(m) is False
+
+
+def test_commit_live_follows_the_flag_and_the_committer(env):
+    m = MtpWideModel.__new__(MtpWideModel)
+    m.committer = object()
+    assert m.commit_live is False  # serial: K-H's call, two arguments
+    env.setenv("QWEN4_WIDE_GDN", "chunk")
+    assert m.commit_live is True
+    m.committer = None
+    assert m.commit_live is False
 
 
 def test_no_allocation_in_the_round_paths():
