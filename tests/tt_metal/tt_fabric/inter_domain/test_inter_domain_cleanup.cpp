@@ -380,7 +380,9 @@ public:
     }
 
     // The exit chip uses the worker channel. Other chips exercise the forwarding channels that cleanup drains.
-    uint32_t start_senders(size_t cable, uint32_t batch, bool from_exit_chip = false) {
+    // `to_mesh` replaces the destination's mesh id in every packet header.
+    uint32_t start_senders(
+        size_t cable, uint32_t batch, bool from_exit_chip = false, std::optional<uint32_t> to_mesh = std::nullopt) {
         const auto& control_plane = MetalContext::instance().get_control_plane();
         const auto& port = ports[cable];
         const uint64_t exit_asic = mine[cable].asic;
@@ -422,7 +424,7 @@ public:
                 to.x,
                 to.y,
                 to.addr + slot * kSenderBytes,
-                to.mesh,
+                to_mesh.value_or(to.mesh),
                 to.chip};
             if (from_exit_chip) {
                 append_inter_domain_connection_rt_args(port, program, kTxCore, args);
@@ -1385,6 +1387,50 @@ TEST(InterDomain, WorkerSendsIntoDrain) {
     d.step("landed", std::to_string(landed));
     if (!d.is_failed()) {
         EXPECT_EQ(std::stoul(d.peer_text("landed")), resent);
+    }
+    for (size_t i : cables) {
+        disconnect_inter_domain(d.ports[i]);
+    }
+    d.step("done");
+    d.close();
+}
+
+// Packets from the exit chip cross the link with their landing still to build, so the peer's receiver checks the
+// destination: a mesh id past every mesh is dropped there, its slot still credited back.
+TEST(InterDomain, PeerDropsALandingOutsideTheDomain) {
+    constexpr uint32_t kNoMesh = 0xFFFF;
+    START_OR_SKIP(d);
+    const auto cables = d.cables();
+    ASSERT_FALSE(cables.empty()) << "no cable to domain " << d.peer;
+    const size_t cable = cables.front();
+    const auto peer_chips = d.peer_chips();
+    d.connect_all(cables);
+    d.clear_rx();
+    d.step("connected");
+    uint32_t sent = 0;
+    if (!d.is_failed()) {
+        sent = d.start_senders(cable, 0, true, kNoMesh);
+        EXPECT_TRUE(d.finished_within(kFinishDeadline)) << "the dropped packets' slots were never credited";
+    }
+    d.step("sent");
+    uint32_t landed = 0;
+    if (d.is_failed()) {
+        landed = d.landed_when_still(peer_chips, 0);
+    }
+    d.step("landed", std::to_string(landed));
+    if (!d.is_failed()) {
+        EXPECT_EQ(std::stoul(d.peer_text("landed")), 0u) << "a packet for no mesh landed";
+        EXPECT_EQ(get_inter_domain_control(d.ports[cable]).state, InterDomainState::SERVICE_TRAFFIC);
+        sent = d.start_senders(cable, 1, true);
+        EXPECT_TRUE(d.finished_within(kFinishDeadline)) << "traffic after the dropped batch never finished";
+    }
+    d.step("resent");
+    if (d.is_failed()) {
+        landed = d.landed_when_still(peer_chips, 1);
+    }
+    d.step("relanded", std::to_string(landed));
+    if (!d.is_failed()) {
+        EXPECT_EQ(std::stoul(d.peer_text("relanded")), sent);
     }
     for (size_t i : cables) {
         disconnect_inter_domain(d.ports[i]);
