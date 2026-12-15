@@ -606,7 +606,7 @@ class SolPrepass(Module):
             dim=2,
             multi_device_global_semaphore=sems,
             num_links=ccl.num_links,
-            topology=ccl.topology,
+            topology=ccl.get_topology(self.sp_axis),
             cluster_axis=self.sp_axis,
             barrier_semaphore=None,
             num_workers_per_link=1,
