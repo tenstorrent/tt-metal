@@ -77,6 +77,16 @@ std::unordered_map<MeshId, MeshShape> get_physical_mesh_shapes() {
     return mesh_shapes;
 }
 
+std::unordered_map<MeshId, MeshShape> get_physical_mesh_shapes(
+    const tt::tt_metal::distributed::MeshDevice& mesh_device) {
+    std::unordered_map<MeshId, MeshShape> mesh_shapes;
+    const auto& control_plane = mesh_device.impl().metal_env().get_control_plane();
+    for (auto mesh_id : control_plane.get_user_physical_mesh_ids()) {
+        mesh_shapes[mesh_id] = control_plane.get_physical_mesh_shape(mesh_id);
+    }
+    return mesh_shapes;
+}
+
 std::vector<FabricType> get_all_mgd_fabric_types() {
     const auto& mesh_graph = tt::tt_metal::MetalContext::instance().get_control_plane().get_mesh_graph();
     const auto& mgd = mesh_graph.get_mesh_graph_descriptor();

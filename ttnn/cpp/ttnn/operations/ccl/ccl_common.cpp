@@ -229,7 +229,8 @@ tt::tt_fabric::Topology get_axis_topology(
                 axis == 0 ? mesh_view.get_fabric_node_ids_on_column(0) : mesh_view.get_fabric_node_ids_on_row(0);
             std::optional<uint32_t> fabric_dim;
             if (nodes.size() >= 2 && nodes[0].mesh_id == nodes[1].mesh_id) {
-                const uint32_t fabric_cols = tt::tt_fabric::get_physical_mesh_shapes().at(nodes[0].mesh_id)[1];
+                const uint32_t fabric_cols =
+                    tt::tt_fabric::get_physical_mesh_shapes(mesh_device).at(nodes[0].mesh_id)[1];
                 const uint32_t step = nodes[1].chip_id > nodes[0].chip_id ? nodes[1].chip_id - nodes[0].chip_id
                                                                           : nodes[0].chip_id - nodes[1].chip_id;
                 if (step == fabric_cols) {
