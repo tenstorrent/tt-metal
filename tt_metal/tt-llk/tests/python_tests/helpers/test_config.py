@@ -2273,6 +2273,131 @@ class TestConfig:
             shutil.copyfile(command[-1], partial)
             os.replace(partial, built)
 
+    # Precompiled helpers/include/trisc_pch.h per TRISC flag set (key: flags + umbrella text), shared across variants.
+    _TRISC_PCH: ClassVar[dict] = {}
+
+    @staticmethod
+    def _trisc_pch(flags: list) -> tuple[str, frozenset] | None:
+        """Precompile helpers/include/trisc_pch.h with ``flags``: (header to -include, macros its headers tested while
+        undefined), or None when there is no PCH.
+
+        Blackhole only (the other arches have no HAL to precompile); LLK_TRISC_PCH=0 turns it off. Built once per flag
+        set under a file lock, so variants and xdist workers share it. GCC checks a PCH's flags when it loads it, not
+        the headers it was built from, so the PCH is reused only while every header it read is unchanged. A failed
+        build logs a warning and the TRISCs parse the headers as before.
+        """
+        if (
+            TestConfig.CHIP_ARCH != ChipArchitecture.BLACKHOLE
+            or os.environ.get("LLK_TRISC_PCH") == "0"
+        ):
+            return None
+        umbrella = TestConfig.HELPERS / "include" / "trisc_pch.h"
+        key = sha256(
+            (json.dumps([str(flag) for flag in flags]) + umbrella.read_text()).encode()
+        ).hexdigest()[:32]
+        if key in TestConfig._TRISC_PCH:
+            return TestConfig._TRISC_PCH[key]
+        pch_dir = TestConfig.ARTEFACTS_DIR / "trisc_pch" / key
+        pch_dir.mkdir(parents=True, exist_ok=True)
+        header = pch_dir / umbrella.name
+        gch = Path(f"{header}.gch")
+        hashes = Path(f"{gch}.hashes.json")
+        macros = Path(f"{gch}.macros")
+        result = None
+        with FileLock(f"{pch_dir}.lock"):
+            try:
+                if not TestConfig._trisc_pch_current(gch, hashes, macros):
+                    TestConfig._build_trisc_pch(
+                        flags, umbrella, header, gch, hashes, macros
+                    )
+                result = (str(header), frozenset(macros.read_text().split()))
+            except (OSError, RuntimeError) as error:
+                logger.warning(
+                    "TRISCs compile without the precompiled header: {}", error
+                )
+        TestConfig._TRISC_PCH[key] = result
+        return result
+
+    @staticmethod
+    def _trisc_pch_current(gch: Path, hashes: Path, macros: Path) -> bool:
+        if not (gch.exists() and hashes.exists() and macros.exists()):
+            return False
+        recorded = json.loads(hashes.read_text())
+        return bool(recorded) and all(
+            Path(path).is_file()
+            and sha256(Path(path).read_bytes()).hexdigest() == digest
+            for path, digest in recorded.items()
+        )
+
+    @staticmethod
+    def _build_trisc_pch(
+        flags: list, umbrella: Path, header: Path, gch: Path, hashes: Path, macros: Path
+    ):
+        cwd = TestConfig.TESTS_WORKING_DIR
+        shutil.copyfile(umbrella, header)
+        compile_header = [TestConfig.GXX, *flags, "-x", "c++-header", str(header)]
+        # A source that defines one of these macros after the PCH is loaded would not see the headers it expects.
+        preprocessed = Path(f"{gch}.{os.getpid()}.ii")
+        # -w: as the main file of a preprocess-only run, the header's #pragma once is a warning, which -Werror would fail.
+        run_shell_command(
+            [*compile_header, "-E", "-dU", "-w", "-o", str(preprocessed)], cwd
+        )
+        tested = sorted(
+            {
+                name
+                for name in re.findall(r"^#undef (\w+)", preprocessed.read_text(), re.M)
+                if not name.startswith("_")
+            }
+        )
+        preprocessed.unlink()
+        depfile = Path(f"{gch}.{os.getpid()}.d")
+        partial = Path(f"{gch}.{os.getpid()}.tmp")
+        run_shell_command(
+            [
+                *compile_header,
+                "-MD",
+                "-MF",
+                str(depfile),
+                "-MT",
+                "pch",
+                "-o",
+                str(partial),
+            ],
+            cwd,
+        )
+        read = depfile.read_text().replace("\\\n", " ").split(":", 1)[1].split()
+        depfile.unlink()
+        recorded = {
+            str((cwd / path).resolve()): sha256((cwd / path).read_bytes()).hexdigest()
+            for path in read
+        }
+        Path(f"{macros}.tmp").write_text("\n".join(tested) + "\n")
+        Path(f"{hashes}.tmp").write_text(json.dumps(recorded))
+        os.replace(f"{macros}.tmp", macros)
+        os.replace(partial, gch)
+        os.replace(f"{hashes}.tmp", hashes)
+
+    def _trisc_pch_args(self, flags: list, build_h: Path) -> list:
+        """``-include`` arguments for the TRISC PCH, or none if there is no PCH or this variant's source or build.h
+        defines a macro its headers test."""
+        pch = TestConfig._trisc_pch(flags)
+        if pch is None:
+            return []
+        header, tested = pch
+        source = Path(str(self.test_source_path or self.test_name))
+        if not source.is_absolute():
+            source = TestConfig.TESTS_WORKING_DIR / source
+        texts = [path.read_text() for path in (source, build_h) if path.is_file()]
+        defined = set(re.findall(r"^\s*#\s*define\s+(\w+)", "\n".join(texts), re.M))
+        if defined & tested:
+            logger.debug(
+                "{} compiles without the TRISC PCH: it defines {}",
+                source.name,
+                sorted(defined & tested),
+            )
+            return []
+        return ["-include", header]
+
     def build_elfs(self):
         # Return rather than skip: PerfConfig builds each run config in a loop and must hash them all.
         if TestConfig.HASH_ONLY:
@@ -2384,8 +2509,26 @@ class TestConfig:
                         f"-DDEVICE_PRINT_BUFFER_SIZE2={TestConfig.DEVICE_PRINT_BUFFER_SIZE2} "
                         f"-DPROCESSOR_INDEX={risc_id} "
                     )
+                # The PCH is built with the compile flags of this TRISC minus the variant's own directory, so that
+                # every variant with the same flags shares it.
+                pch_args = self._trisc_pch_args(
+                    TestConfig._argv(
+                        TestConfig.ARCH_COMPUTE,
+                        TestConfig.OPTIONS_ALL,
+                        [f"-I{TestConfig.TESTS_WORKING_DIR}"],
+                        src_include_prepend,
+                        [f"-I{TestConfig.RISCV_SOURCES}"],
+                        src_include_append,
+                        local_options_compile,
+                        optional_kernel_flags,
+                        f"-DLLK_TRISC_{trisc_define}",
+                        device_print_flags,
+                    ),
+                    VARIANT_DIR / "build.h",
+                )
                 compile_command = TestConfig._argv(
                     [TestConfig.GXX],
+                    pch_args,
                     TestConfig.ARCH_COMPUTE,
                     TestConfig.OPTIONS_ALL,
                     [f"-I{TestConfig.TESTS_WORKING_DIR}"],
@@ -2397,6 +2540,8 @@ class TestConfig:
                     optional_kernel_flags,
                     f"-DLLK_TRISC_{trisc_define}",
                     device_print_flags,
+                    # A rejected PCH is a warning, not an error: the header is then parsed as text.
+                    ["-Winvalid-pch", "-Wno-error=invalid-pch"] if pch_args else [],
                     TestConfig.OPTIONS_LINK,
                     coverage_args,
                     [
