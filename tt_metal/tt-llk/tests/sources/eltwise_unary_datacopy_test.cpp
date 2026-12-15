@@ -18,20 +18,6 @@ std::uint32_t unp_cfg_context          = 0;
 std::uint32_t pack_sync_tile_dst_ptr   = 0;
 std::uint32_t math_sync_tile_dst_index = 0;
 
-// Pack does no datacopy init, so its DATACOPY_INIT end would only stamp thread skew. In profiled L1_TO_L1 runs every
-// thread rendezvouses before its zone ends, so pack's end follows the slower of the unpack and math inits. Isolates
-// skip it to keep each thread's own init time, and functional builds have no zone.
-template <PerfRunType RUN_TYPE>
-inline void datacopy_init_zone_join_()
-{
-#if defined(LLK_PROFILER)
-    if constexpr (RUN_TYPE == PerfRunType::L1_TO_L1)
-    {
-        llk_barrier::rendezvous(llk_barrier::is_action_thread());
-    }
-#endif
-}
-
 #ifdef LLK_TRISC_UNPACK
 
 #include "llk_lib_unpack_wrappers.h"
@@ -54,12 +40,6 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const std::uint32_t num_tiles           = NUM_BLOCKS * NUM_TILES_IN_BLOCK;
     const std::uint32_t src_handshake_iters = LOOP_FACTOR * _perf_src_handshake_iters_(tilize_en, num_tiles, num_faces);
 
-    {
-        START_PERF_MEASURE("INIT")
-        _llk_unpack_hw_configure_<is_fp32_dest_acc_en>(
-            formats.unpack_A_src, formats.unpack_B_src, formats.unpack_A_dst, formats.unpack_B_dst, FACE_R_DIM, FACE_R_DIM, num_faces, num_faces);
-        PROFILER_SYNC();
-    }
     static_assert(!(REINIT_PER_TILE && tilize_en), "per-tile init reissue covers the unpack_A copy only");
     const auto unpack_A_init = [&]()
     {
@@ -71,8 +51,10 @@ void run_kernel(RUNTIME_PARAMETERS params)
             formats.unpack_A_dst);
     };
     {
-        // The op init production reissues on every copy_tile_init / tilize_init, apart from the one-off hw_configure.
-        START_PERF_MEASURE("DATACOPY_INIT")
+        START_PERF_MEASURE("INIT")
+        _llk_unpack_hw_configure_<is_fp32_dest_acc_en>(
+            formats.unpack_A_src, formats.unpack_B_src, formats.unpack_A_dst, formats.unpack_B_dst, FACE_R_DIM, FACE_R_DIM, num_faces, num_faces);
+        // The op init production reissues on every copy_tile_init / tilize_init, after the one-off hw_configure.
         if constexpr (!tilize_en)
         {
             unpack_A_init();
@@ -82,7 +64,6 @@ void run_kernel(RUNTIME_PARAMETERS params)
             _llk_unpack_tilize_init_wrapper_(formats.unpack_A_src, formats.unpack_A_dst, BLOCK_CT_DIM, FACE_R_DIM, false /* narrow_tile */, num_faces);
         }
         PROFILER_SYNC();
-        datacopy_init_zone_join_<PERF_RUN_TYPE>();
     }
     {
         START_PERF_MEASURE("TILE_LOOP")
@@ -178,19 +159,6 @@ void run_kernel(RUNTIME_PARAMETERS params)
 
     const ckernel::TensorShape tensor_shape = ckernel::make_tensor_shape_from_legacy(FACE_R_DIM, num_faces);
 
-    {
-        START_PERF_MEASURE("INIT")
-        _llk_math_pack_sync_init_<dest_sync, is_fp32_dest_acc_en>();
-        _llk_math_hw_configure_<is_fp32_dest_acc_en>(formats.math, formats.math);
-        static_assert(!(PRESERVE_ZERO_FLAG_FIRST && tilize_en), "only the copy init sets the zero flag; tilize_init does not");
-        if constexpr (PRESERVE_ZERO_FLAG_FIRST)
-        {
-            // Leave the Src zero flag at preserve, as transpose_dest or the reduce mov phase would, so the copy init
-            // must flush it: otherwise an fp8 zero reads back as 2^-15 in fp32 Dest.
-            math::_configure_preserve_zero_flag_state_();
-        }
-        PROFILER_SYNC();
-    }
     const auto datacopy_init = [&]()
     {
         _llk_math_eltwise_unary_datacopy_init_wrapper_<
@@ -206,10 +174,18 @@ void run_kernel(RUNTIME_PARAMETERS params)
         }
     };
     {
-        START_PERF_MEASURE("DATACOPY_INIT")
+        START_PERF_MEASURE("INIT")
+        _llk_math_pack_sync_init_<dest_sync, is_fp32_dest_acc_en>();
+        _llk_math_hw_configure_<is_fp32_dest_acc_en>(formats.math, formats.math);
+        static_assert(!(PRESERVE_ZERO_FLAG_FIRST && tilize_en), "only the copy init sets the zero flag; tilize_init does not");
+        if constexpr (PRESERVE_ZERO_FLAG_FIRST)
+        {
+            // Leave the Src zero flag at preserve, as transpose_dest or the reduce mov phase would, so the copy init
+            // must flush it: otherwise an fp8 zero reads back as 2^-15 in fp32 Dest.
+            math::_configure_preserve_zero_flag_state_();
+        }
         datacopy_init();
         PROFILER_SYNC();
-        datacopy_init_zone_join_<PERF_RUN_TYPE>();
     }
     {
         START_PERF_MEASURE("TILE_LOOP")
@@ -330,12 +306,6 @@ void run_kernel(RUNTIME_PARAMETERS params)
         _llk_pack_init_wrapper_<llk_test_pack_mode_v<false, tilize_en>, false /* zero_output */>(formats.pack_dst, FACE_R_DIM, TILE_C_DIM, num_faces);
         _llk_pack_dest_init_<dest_sync, is_fp32_dest_acc_en>();
         PROFILER_SYNC();
-    }
-    {
-        // Pack has no datacopy init; it opens the zone so L1_TO_L1 can pair unpack's start with pack's end.
-        START_PERF_MEASURE("DATACOPY_INIT")
-        PROFILER_SYNC();
-        datacopy_init_zone_join_<PERF_RUN_TYPE>();
     }
     {
         START_PERF_MEASURE("TILE_LOOP")

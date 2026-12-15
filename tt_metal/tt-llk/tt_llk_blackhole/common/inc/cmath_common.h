@@ -42,9 +42,8 @@ constexpr std::uint32_t replay_buf_offset = 16; // split replay buffer usage bet
 //   FP compute (matmul / eltwise-binary / reduce compute-phase) and format reconfigs -> the
 //     operand-driven value (keep for the int formats that require it, flush otherwise; see
 //     ckernel::requires_disabled_src_zero_flag). The cached operand formats feed this.
-//   Data-movement (datacopy / copy_init / transpose_dest / reduce mov-phase) -> keep (1), so 16b/32b int
-//     datums pass through faithfully. Keep does not save bf16 -0.0 or subnormals: the SrcA copy path flushes
-//     them to +0.0 whatever the flag says (silicon, tt-metal#69557).
+//   Data-movement (datacopy / copy_init / transpose_dest / reduce mov-phase) -> keep (1), so bf16 -0.0
+//     (which the SFPU sign ops read back out of DEST) and 16b/32b int datums pass through faithfully.
 //
 // Canonical (non-experimental) LLKs only touch the flag from math-thread code, so the tracked value
 // stays coherent. A raw cfg write that bypasses the setter must call _invalidate_src_zero_flag_state_().
@@ -107,18 +106,18 @@ inline LLK_ZEROFLAG_DEFAULT_ATTR void _configure_default_zero_flag_state_()
     _apply_src_zero_flag_(value);
 }
 
-// Data-movement ops keep the flag set so 16b/32b int datums pass through faithfully.
+// Data-movement ops keep the flag set so values pass through faithfully (bf16 -0.0, 16b/32b ints).
 inline void _configure_preserve_zero_flag_state_()
 {
     _configure_src_zero_flag_(true);
 }
 
-// Datacopy zero-flag, chosen by the source (SrcA) format. Default is preserve (keep) so 16-bit integer
-// datums survive the move. Exception: fp8 (e4m3 / e5m2) sources widen into a SrcA datum
+// Datacopy zero-flag, chosen by the source (SrcA) format. Default is preserve (keep) so bf16 -0.0 and
+// 16-bit integer datums survive the move. Exception: fp8 (e4m3 / e5m2) sources widen into a SrcA datum
 // whose zero carries a nonzero high residual, so preserve would read it back as ~2^-15; those must be
 // flushed (zero-substituted) to produce a clean 0. Src format carries extra high bits, so mask to 0x1F.
-// preserve = false zero-substitutes for callers that want it; UInt16 is kept regardless, since
-// zero-substitution would wipe every value with a zero low byte.
+// preserve = false flushes float -0.0 and subnormals to +0.0 for callers that want them gone; UInt16 is
+// kept regardless, since zero-substitution would wipe every value with a zero low byte.
 inline void _configure_copy_zero_flag_state_(const std::uint32_t src_dst_format, const bool preserve = true)
 {
     const std::uint32_t fmt = src_dst_format & 0x1F;
