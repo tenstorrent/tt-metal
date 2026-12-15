@@ -12,7 +12,7 @@
   test_tags: [moe, gate]
   test_group: module
   skus:
-    bh_sc1:
+    bh_sc1_high_power:
       timeout: 100
       tier: 2
       release_ready: false
