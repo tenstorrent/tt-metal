@@ -138,3 +138,6 @@ quasar:
   - tt_metal/tt-llk/tests/python_tests/quasar/test_eltwise_unary_sfpu_quasar.py::test_dropout_reseed_quasar
   - "tt_metal/tt-llk/tests/python_tests/quasar/test_eltwise_unary_sfpu_quasar.py::test_eltwise_unary_sfpu_quasar[mathop_formats_dest_acc_sync_input_dims:(<MathOperation.Dropout:"
   - tt_metal/tt-llk/tests/python_tests/quasar/test_fused_quasar.py::test_fuser[quasar/sfpu_dropout_
+  # ttsim: check_unpack_formats does not implement the Float32 to 16-bit Dest unpack on the unpack-to-Dest route (in_fmt=0 out_fmt=5 to_dest_like=1).
+  # The closing bracket keeps the __fpu_path twin (same case on the YAML's own SrcA route) running.
+  - tt_metal/tt-llk/tests/python_tests/quasar/test_fused_quasar.py::test_fuser[sfpu_unary__dest_acc_False__op1_math1_unpack_to_dest_False__operand1_format_Float32__operand2_format_Float16_b]
