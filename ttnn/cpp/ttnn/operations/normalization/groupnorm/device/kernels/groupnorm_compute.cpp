@@ -289,7 +289,7 @@ ALWI void skip_chunk(uint32_t cb) {
 // 32 rows of each accumulator are collapsed once (SFPU column sum, fp32) at the end of the block:
 //   D   = x + (-k)        ELWADD, srcB = the pilot row (-k) broadcast, into a DEST scratch tile (AddDst = 0)
 //   S  += x + (-k)        same operands, AddDst = 1                                  (exact: bf16 operands)
-//   Q  += x * d           ELWMUL (native DEST accumulate on WH/BH) at the user's fidelity. srcA = x, the same
+//   Q  += x * d           ELWMUL (native DEST accumulate on WH/BH) at HiFi3. srcA = x, the same
 //                         unpacked bank. srcB = d, moved DEST -> srcB as tf32 (moments_fmt_begin).
 // S ends at S1' = Sigma (x - k) and Q at T2 = Sigma x*(x - k); the last window's finish step turns Q into
 // Q2 = T2 + (-k)*S1' = Sigma (x - k)^2 (shift_correct_vector), the moment the finalize consumes.
@@ -1260,7 +1260,11 @@ inline uint32_t pack_free_pages(uint32_t cb) {
 }
 inline void pack_seq_word(uint32_t cb, uint32_t w) {
     cb_reserve_back(cb, 1);
-    *reinterpret_cast<volatile uint32_t*>(get_local_cb_interface(cb).fifo_wr_ptr << 4) = w;
+    volatile uint32_t* word = reinterpret_cast<volatile uint32_t*>(get_local_cb_interface(cb).fifo_wr_ptr << 4);
+    *word = w;
+    // The push is a register write that does not wait for the L1 store; a blocking load of the same address does,
+    // so the reader / writer never sees the page's previous word.
+    (void)ckernel::load_blocking(word);
     cb_push_back(cb, 1);
 }
 #endif
