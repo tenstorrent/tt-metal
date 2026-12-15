@@ -46,6 +46,11 @@ def main(argv=None):
     )
     ap.add_argument("--fused", default="v3")
     ap.add_argument(
+        "--pcc",
+        action="store_true",
+        help="D-749 R2: the hidden is judged by PCC >= 0.999 and the proposals by an equal fraction >= 0.75 instead of bit-equal (a numerically different but correct variant, e.g. --fused v3,attn_decode --ref-fused v3)",
+    )
+    ap.add_argument(
         "--ref-fused",
         default=None,
         help="D-749: the FusedOpts spec of the REFERENCE drafter (default: --fused). E.g. --fused v3,stage_pack,host_lean --ref-fused v3: the packed / lean staging against the stock staging, bit-equal",
@@ -197,6 +202,11 @@ def main(argv=None):
                 f" hidden_pcc={pcc_hid:.5f} rows_pcc={pcc_rows:.5f} selector_bit_equal_on_shared_rows={eq}"
                 f" ref_vs_mesh_proposals_equal_frac={prop_frac:.3f}"
             )
+        elif a.pcc:
+            pcc_hid = float(torch.corrcoef(torch.stack([h_r.float().flatten(), h_m.float().flatten()]))[0, 1])
+            frac = float((dr_[live] == dm_[live]).mean())
+            hid_eq, eq = pcc_hid >= 0.999, frac >= 0.75
+            extra = f" hidden_pcc={pcc_hid:.6f} proposals_equal_frac={frac:.3f}"
         else:
             eq = bool((dr_[live] == dm_[live]).all())
             hid_eq = h_m is None or bool(torch.equal(h_r, h_m))  # (None: --trace, the traced drafter exposes no hidden)
@@ -215,7 +225,7 @@ def main(argv=None):
     rec_m, rec_r = mesh.snapshot_lane(0), ref.snapshot_lane(0)
     carry_ok = rec_m.dlen == rec_r.dlen and rec_m.lo == rec_r.lo
     for h in (
-        rec_m.tensors if a.mode != "mesh4" else ()
+        rec_m.tensors if a.mode != "mesh4" and not a.pcc else ()
     ):  # (mesh4: the rings beyond DLEN hold the block's own K / V, which follow the reduction order)
         carry_ok = carry_ok and bool(
             torch.equal(mesh.ranks[0].place.read(rec_m.tensors[h]), ref.ranks[0].place.read(rec_r.tensors[h]))

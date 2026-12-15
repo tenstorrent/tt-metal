@@ -43,10 +43,10 @@ class FusedOpts:
     attn_fp32: bool = True
     # R2 (DRAFTER_LEVERS.md): flash-DECODE SDPA (``ttnn.transformer.scaled_dot_product_attention_decode``: ``is_causal=False`` + a per-row ``attn_mask``; the op parallelizes over the batch AND the key chunks, so the 5 x 150 us
     # stock calls (4 busy cores of 110, 2080 keys walked serially) become ~13 chunk cores per lane [E: ~35 us each]). The lane rings [B, 1, RS, hd], the packed q rows [B, 1, 32, hd] and the mask [B, 1, 32, RS] are already the op's
-    # shapes (q / mask / output are re-viewed as [1, B, 32, .]); NOT bit-equal to the stock kernel (PCC gate ``tests/attn_decode_sim.py``). dec_k_chunk = keys per chunk (a multiple of 32 dividing RS = 2080: 160 / 416 / 2080),
+    # shapes (q / mask / output are re-viewed as [1, B, 32, .]); NOT bit-equal to the stock kernel (PCC gate ``tests/attn_decode_sim.py``). dec_k_chunk = keys per chunk (the op: a power of two and a multiple of 32; the mask length RS = 2080 = 32 x 65 must be divisible by it: 32 only, 65 chunks),
     # dec_cores = ``max_cores_per_head_batch``. Default OFF.
     attn_decode: bool = False
-    dec_k_chunk: int = 160
+    dec_k_chunk: int = 32
     dec_cores: int = 16
     # D-749 R-T1 (host staging before trace A: G-E4 traced bench D 5.024 = 3.766 [a + merge + b] + words 0.252 + ~1.0 ms of host work in ``Drafter.step`` before the enqueue: ``build_tables`` + ~10 host -> device writes, each replicated
     # to the 4 chips, ~23 us per device write, device idle). stage_pack: the round's tables go up as 4 writes (bf16 cos / sin rows, bf16 per-lane q rope rows, the mask, uint32 positions / ids) and are unpacked INSIDE trace A by 11 small
@@ -136,8 +136,12 @@ class DraftFused(DraftTT):
             )  # HiFi4, fp32 dest accumulation: PCC 0.999996 against the fp32 softmax at the real shapes (ttsim)
             if self.o.attn_decode:
                 kd = self.o.dec_k_chunk
-                if kd % 32 or rs % kd:
-                    raise ValueError(f"dec_k_chunk {kd}: must be a multiple of 32 dividing the ring slots {rs}")
+                if (
+                    kd % 32 or kd & (kd - 1) or rs % kd
+                ):  # (the op: a power of two, a multiple of 32; the mask length divisible by it: RS = 2080 = 32 x 65 allows 32 only)
+                    raise ValueError(
+                        f"dec_k_chunk {kd}: must be a power of two, a multiple of 32, dividing the ring slots {rs}"
+                    )
                 self.sdpa_dpc = ttnn.SDPAProgramConfig(
                     compute_with_storage_grid_size=(g.x, g.y),
                     q_chunk_size=32,
@@ -537,7 +541,7 @@ class DraftFused(DraftTT):
             k,
             v,
             is_causal=False,
-            attn_mask=ttnn.reshape(mask, (1, B, rows, rs)),
+            attn_mask=mask,  # [B, 1, rows, RS]: the op's mask BATCH is dim 0 (Bmask = shape[0]: a [1, B, ..] mask would give every lane lane 0's mask)
             scale=hd**-0.5,
             program_config=self.sdpa_dpc,
             compute_kernel_config=self.ckc_sdpa,
