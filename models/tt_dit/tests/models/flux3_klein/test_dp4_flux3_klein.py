@@ -251,3 +251,45 @@ def test_a_size_switch_frees_only_pairs_other_sizes_used(monkeypatch) -> None:
 
 def test_pairs_are_freed_from_4096_on_dp4_and_from_2048_on_dp8() -> None:
     assert _FREE_CCL_BUFFERS_FROM_SIDE_BY_MESH_SHAPE == {(4, 2): max(SIZES), (2, 2): 2048}
+
+
+@pytest.mark.parametrize(
+    ("mesh_shape", "tp_axis", "topology", "fabric", "ring_axes", "request", "tp_rs"),
+    [
+        # DP8's (2, 2) group on FABRIC_1D: proj_out's reduce-scatter runs the fused 2-device Ring
+        ((2, 2), 1, "Linear", "FABRIC_1D", (), "Linear", "Ring"),
+        ((4, 8), 0, "Linear", "FABRIC_1D", (), "Linear", "Linear"),  # a 4-chip TP axis: a Linear request stays Linear
+        # DP4's (4, 2) group on FABRIC_1D_RING: the SP axis rings, so the default request reads Ring (what the fused
+        # all-gather matmul gate takes) and the pair rule rings the TP pair's reduce-scatter
+        ((4, 2), 1, None, "FABRIC_1D_RING", (0,), "Ring", "Ring"),
+    ],
+    ids=["dp8_pair", "linear_4x8", "dp4_default"],
+)
+def test_dit_ccl_manager_rings_the_reduce_scatter_on_a_linear_tp_pair(
+    monkeypatch, mesh_shape, tp_axis, topology, fabric, ring_axes, request, tp_rs
+):
+    """A real CCLManager without a device: no sub-device or semaphores, `fabric` wrapping only `ring_axes`, and 2
+    forwarding links per pair."""
+    import ttnn
+
+    from ....parallel.manager import CCLManager, CCLOp
+
+    monkeypatch.setattr(CCLManager, "_init_subdevice", lambda self: None)
+    monkeypatch.setattr(CCLManager, "_init_semaphores", lambda self: None)
+    monkeypatch.setattr(ttnn, "synchronize_device", lambda mesh_device: None)
+    monkeypatch.setattr(ttnn, "get_fabric_config", lambda mesh_device=None: getattr(ttnn.FabricConfig, fabric))
+    monkeypatch.setattr(
+        ttnn,
+        "get_axis_topology",
+        lambda mesh_device, fabric, axis: ttnn.Topology.Ring if axis in ring_axes else ttnn.Topology.Linear,
+    )
+    monkeypatch.setattr(ttnn, "get_num_links", lambda mesh_device, axis: 2)
+    mesh = SimpleNamespace(shape=ttnn.MeshShape(*mesh_shape))
+    ccl = dit_ccl_manager(
+        mesh, num_links=2, topology=None if topology is None else getattr(ttnn.Topology, topology), tp_axis=tp_axis
+    )
+    assert ccl.topology == getattr(ttnn.Topology, request)  # what ColParallelLinear's fused all-gather gate reads
+    assert ccl.get_topology(tp_axis, CCLOp.REDUCE_SCATTER) == getattr(ttnn.Topology, tp_rs)
+    assert ccl.get_topology(tp_axis) == ttnn.Topology.Linear  # every other op on the TP axis stays a line
+    if tp_rs == "Ring":
+        assert ccl.get_num_links(tp_axis, CCLOp.REDUCE_SCATTER) == 1  # half the pair's 2 links
