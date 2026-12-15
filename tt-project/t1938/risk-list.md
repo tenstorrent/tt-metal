@@ -34,8 +34,14 @@ Actions: `tt-project/t1938/charter-actions.json`. Evidence: `section-ends.md`, `
    section 7072.3; it stood there only as part of that exception. If the coordinator relies on it as a
    standing word of the owner's agent, keep it in memory with its message id 5468.
 9. **Batch C is a draft.** Each quote must be word for word in its message; each text must not go wider
-   than the message. `excepts` goes with new `text` only, one ban per action. I did not read the scope
-   test the harness runs on the quoted words: on a refusal, follow its message, do not widen the text.
+   than the message. `excepts` goes with new `text` only, one ban per action. Checked here: all 8 `excepts`
+   clauses are in the charter word for word and each text is one line. The harness's scope test
+   (`_scoped_exception`) also wants: a scope the clause does not name (a box, resource, action, time
+   window or end), no general word, and each scope name in the quoted words unless it is ordered work on
+   the project's own resources. If the text is wider than another standing ban, the harness stores the same
+   exception beside that ban itself, or refuses when that ban guards an owner-only class. So read each
+   result: if it says the exception also went in beside the order's other bans, skip that order's
+   remaining actions. On a refusal, follow its message, do not widen the text.
    Send an exception only while its task is open; for finished work it permits nothing.
 10. **Batch B, third action:** bin/fasth3-limit-cites keeps warning on charter line 38 until the checker
     takes message ids of 1-2 digits (follow-up of task 1938). Line 13 gets no action.

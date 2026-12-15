@@ -97,7 +97,7 @@ cites = [
 ]
 doc = {
  "task": 1938,
- "made": "2026-12-15 15:10 PST",
+ "made": "2026-12-15 15:04 PST",
  "for": "FastH3's coordinator: only its charter_update actions change the charter; a worker cannot send these",
  "read_first": "tt-project/t1938/risk-list.md",
  "how_to_use": "Send the batches in order. Fields that start with _ are notes for the reader: leave them out of the action. Each `source` is already a JSON string.",

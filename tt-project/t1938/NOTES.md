@@ -70,7 +70,7 @@ Checks: `ttp checks --purpose harness` did not run twice (no spill host until 15
 A script must not hold the served tree's path as a literal (the guard reads it as a write there): read
 charter lines 22 and 38 from CHARTER.md instead.
 
-## State 15:20 PST
+## State 15:05 PST
 
 Correction: the charter has 23 dated sections of 12-12 and 12-13, not 22 (an earlier count of mine was one
 short; `scratch/mkactions.py` checks its list against the charter's headings).
@@ -83,4 +83,11 @@ Checks: `ttp checks --purpose harness` could not run (two tries; no spill host, 
 moved by memory commits). Its one test file, runtime/tests/test_quietgate.py, run by hand: 5 passed.
 Left: the reply to ttproject (`ttp note --reply a230c7f94061c4ac`), `tp-commit --check`, result.json.
 
-Reply sent 15:25 PST: note c6065b0a761285af (text in `reply.txt`). Left: `tp-commit --check`, result.json.
+Reply sent 15:06 PST: note c6065b0a761285af (text in `reply.txt`). Left: `tp-commit --check`, result.json.
+
+## State 15:14 PST: hand-off written
+- result.json of run 7700 written by `scratch/mkresult.py <path>` (status done, 6 cells, no_push).
+- Clock times corrected: the reply went out 15:06 PST, charter-actions.json was made 15:04 PST.
+- risk-list.md point 9 now carries the read of the scope test (`_scoped_exception`); all 8 `excepts`
+  clauses are in the charter word for word, each text one line; the 23 headings are in the charter.
+- Nothing left for this task. The coordinator sends the actions; the three follow-ups are in result.json.
