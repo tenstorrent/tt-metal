@@ -39,6 +39,7 @@ import torch
 
 import ttnn
 from models.demos.blackhole.qwen4_35b_a3b.ttnn import hc_taps, moe_front_flag
+from models.demos.blackhole.qwen4_35b_a3b.ttnn import wide_feed as WF
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.bconfig import pair_users
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.dfl import iface as I
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.dfl import wide_plan as WP
@@ -305,6 +306,9 @@ class MtpWideModel(MtpVkModel):
         WP.check_k2(w)  # K-D audit F1: no wide round without the K2 index program
         WideMixers.check()
         self._ablate = ablations()
+        self.feed_mode = (
+            WF.feed_mode()
+        )  # QWEN4_WIDE_FEED (D-724): off | host | dev, validated before the multi-minute build
         Qwen4Model.__init__(self, *a, **kw)  # not MtpV2Model.__init__: its k = 1 structures are not built
         o = self.opts
         if not o.mtp_lanes:
@@ -365,6 +369,12 @@ class MtpWideModel(MtpVkModel):
         if self.uses_ple:
             self.ple_rows_k = [self.ple_rows] + [self.parts.alloc_ple_rows() for _ in range(w - 1)]
             self.ple_lane = PleLaneRingW(self.mesh, B, w)
+            if self.feed_mode != "off":  # D-724: the fewer-writes feed (lazy: wide_feed_dev imports this module)
+                from models.demos.blackhole.qwen4_35b_a3b.ttnn import wide_feed_dev as FD
+
+                self.ple_lane = (FD.PleLaneRingD if self.feed_mode == "dev" else FD.PleLaneRingH)(self.mesh, B, w)
+                if self.feed_mode == "dev":
+                    self.ple_pack = FD.PleRowsPacked(self.mesh, B, w, WF.HIDDEN)
             self.parts.ple.lane_hook = self.ple_lane
         self._absorb = bool(
             os.environ.get(ENV_ABSORB, "0") == "1"
@@ -402,12 +412,26 @@ class MtpWideModel(MtpVkModel):
     def wide_widths(self) -> tuple:
         return self.widths
 
+    feed_mode = "off"  # class default: the host tests build the model with ``__new__``
+    _rot_derived = False
+
     def _ple(self, R):
         n = 1 if "ple" in self._ablate else self.vk.w
-        return ple_vk(self.parts.ple, self.ple_lane, self.ple_rows_k[:n], R, self.vk.rs)
+        if self.feed_mode != "dev":
+            return ple_vk(self.parts.ple, self.ple_lane, self.ple_rows_k[:n], R, self.vk.rs)
+        if not self._rot_derived:  # once per stage trace: the rotated tap masks from the round's slot row
+            self.ple_lane.derive_taps()
+            self._rot_derived = True
+        rows = [self.ple_pack.rows(c) for c in range(n)]  # the call rows of the ONE compact upload
+        try:
+            return ple_vk(self.parts.ple, self.ple_lane, rows, R, self.vk.rs)
+        finally:
+            for r in rows:
+                ttnn.deallocate(r)
 
     # ---- the round body ----------------------------------------------------------------------------------------------------------------------------------
     def _stage_body(self, st, ctx):
+        self._rot_derived = False
         p, vk = self.parts, self.vk
         k = 0 if "gdn" in self._ablate else vk.w - 1
         R = p.residual(self.ids4) if st.embed else self.R_buf
@@ -458,11 +482,50 @@ class MtpWideModel(MtpVkModel):
         """``rows_tok`` [B, w]: uploads the w PLE row buffers (lane u of call c = row c of user u); returns the host contexts after 0 .. w tokens [B, w + 1, C]."""
         host, n = self.parts.ple_host, rows_tok.shape[0]
         rows, ctx_after = host.table.lookup_tokens_lanes(rows_tok.astype(np.int64), host.contexts[:n])
-        for c in range(w):
-            st = torch.zeros(self.opts.users, rows.shape[2], dtype=torch.int16)
-            st[:n] = torch.from_numpy(np.ascontiguousarray(rows[:, c]))
-            self.parts.upload_ple_rows(st.view(torch.bfloat16), self.ple_rows_k[c])
+        if self.feed_mode == "dev":  # ONE compact upload; the traces select the call rows
+            self.ple_pack.upload(rows)
+        elif self.feed_mode == "host":  # persistent staging, one assignment
+            if getattr(self, "_ple_stage", None) is None:
+                self._ple_stage = torch.zeros(self.W, self.opts.users, rows.shape[2], dtype=torch.int16)
+            WF.stage_rows(self._ple_stage, rows)
+            for c in range(w):
+                self.parts.upload_ple_rows(self._ple_stage[c].view(torch.bfloat16), self.ple_rows_k[c])
+        else:
+            for c in range(w):
+                st = torch.zeros(self.opts.users, rows.shape[2], dtype=torch.int16)
+                st[:n] = torch.from_numpy(np.ascontiguousarray(rows[:, c]))
+                self.parts.upload_ple_rows(st.view(torch.bfloat16), self.ple_rows_k[c])
         return ctx_after
+
+    def _feed_taps(self, pos, w):
+        """Launch side of the PLE ring feed: the tap masks of the round and the write mask of row 0."""
+        if self.feed_mode == "dev":
+            self.ple_lane.set_slots(pos)
+        elif self.feed_mode == "host":
+            self.ple_lane.set_feed(pos, w)
+        else:
+            self.ple_lane.set_taps(pos, w)
+            self.ple_lane.set_write0(pos)
+
+    def _feed_writes(self, pos, adv, w):
+        """Commit side: the advance (dev) / the write masks of rows 1 .. w - 1 (the row-0 mask was fed at the launch unless the commit's positions differ)."""
+        ring = self.ple_lane
+        stale = self._write0_pos is None or not np.array_equal(self._write0_pos, pos)
+        if self.feed_mode == "dev":
+            if (
+                stale
+            ):  # a commit at other positions than the launched round's (never in generate_wide): re-derive eagerly
+                ring.set_slots(pos)
+                ring.derive_taps()
+            ring.set_adv32(adv)
+            return
+        if stale:
+            ring.set_write0(pos)
+        if self.feed_mode == "host":
+            ring.set_write_rows(pos, adv, w)
+        else:
+            for c in range(1, w):
+                ring.set_write(c, pos, adv)
 
     # ---- one round -----------------------------------------------------------------------------------------------------------------------------------------
     def launch_wide(self, x, d, pos, width=None, commit=None, feed=None) -> WideLaunch:
@@ -502,8 +565,7 @@ class MtpWideModel(MtpVkModel):
         if self.uses_ple:
             ctx_after = self._feed_ple_round(torch.cat([x.reshape(B, 1), d], dim=1).numpy(), w)
             tp = self._ph("ple_rows", tp)
-            self.ple_lane.set_taps(pos, w)
-            self.ple_lane.set_write0(pos)
+            self._feed_taps(pos, w)
             self._write0_pos = pos.copy()
             tp = self._ph("ple_taps", tp)
         ctx = StepCtx(
@@ -586,10 +648,7 @@ class MtpWideModel(MtpVkModel):
         if self.committer is not None:
             self.committer.set_adv(adv)
         if self.ple_lane is not None:
-            if self._write0_pos is None or not np.array_equal(self._write0_pos, pos):
-                self.ple_lane.set_write0(pos)
-            for c in range(1, w):
-                self.ple_lane.set_write(c, pos, adv)
+            self._feed_writes(pos, adv, w)
             self._write0_pos = None
         tp = self._ph("accept_masks", tp)
         if self.opts.use_trace and self.driver is not None:
