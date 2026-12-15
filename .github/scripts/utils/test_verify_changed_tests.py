@@ -314,6 +314,33 @@ def test_per_sku_tier_change_runs(repo: Repo):
     assert payload["status"] == "run"
 
 
+def test_deprecating_a_leg_runs_nothing(repo: Repo):
+    """A deprecated leg never runs in CI, so the gate has nothing to prove for it."""
+    repo.write(
+        "tests/pipeline_reorg/sample_unit_tests.yaml",
+        BASE_TESTS_YAML.replace(
+            "    bh_p150:\n      timeout: 20\n", "    bh_p150:\n      timeout: 20\n      tier: deprecated\n"
+        ),
+    )
+    code, payload, _ = repo.scope()
+    assert code == 0
+    assert payload["status"] == "no_op"
+    assert payload["run_legs"] == []
+
+
+def test_deprecating_one_leg_still_runs_the_others(repo: Repo):
+    repo.write(
+        "tests/pipeline_reorg/sample_unit_tests.yaml",
+        BASE_TESTS_YAML.replace(
+            "    wh_n300_civ2:\n      timeout: 10\n", "    wh_n300_civ2:\n      timeout: 10\n      tier: deprecated\n"
+        ),
+    )
+    code, payload, _ = repo.scope()
+    assert code == 0
+    assert payload["status"] == "run"
+    assert [leg["sku"] for leg in payload["run_legs"]] == ["wh_n150_civ2"]
+
+
 def test_unsupported_sku_legs_do_not_pull_in_a_build(repo: Repo):
     """A dropped galaxy leg is never dispatched, so its build flavour is not needed."""
     repo.write("tests/pipeline_reorg/sample_galaxy_tests.yaml", BASE_GALAXY_YAML.replace("test_alpha", "test_beta"))

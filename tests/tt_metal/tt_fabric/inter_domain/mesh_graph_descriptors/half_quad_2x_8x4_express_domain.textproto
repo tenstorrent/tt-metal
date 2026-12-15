@@ -1,0 +1,28 @@
+# An inter-domain domain of half a Blackhole quad: two single-Galaxy 8x4 meshes with the dim-0 express-link pattern,
+# linked through Z (scale-out), as in express_links_quad_8x4. A quad holds two such domains, so the Z links between the
+# halves are its cables. VC2 spans the 64 chips as one mesh.
+
+mesh_descriptors {
+  name: "M_8x4"
+  arch: BLACKHOLE
+  device_topology { dims: [ 8, 4 ] dim_types: [ LINE, RING ] }
+  host_topology   { dims: [ 1, 1 ] }
+  channels { count: 2 policy: RELAXED }
+  express_links { dim_idx: 0 pattern { start: 2 step: 4 } }
+  express_links { dim_idx: 0 pattern { start: 0 step: 8 } }
+}
+
+graph_descriptors {
+  name: "G0"
+  type: "FABRIC"
+  instances { mesh { mesh_descriptor: "M_8x4" mesh_id: 0 } }
+  instances { mesh { mesh_descriptor: "M_8x4" mesh_id: 1 } }
+
+  connections {
+    nodes { mesh { mesh_descriptor: "M_8x4" mesh_id: 0 } }
+    nodes { mesh { mesh_descriptor: "M_8x4" mesh_id: 1 } }
+    channels { count: 8 policy: RELAXED }
+  }
+}
+
+top_level_instance { graph { graph_descriptor: "G0" graph_id: 0 } }

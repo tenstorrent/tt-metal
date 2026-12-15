@@ -4,14 +4,17 @@
 
 #include "slice_write_rm_interleaved_program_factory.hpp"
 
+#include <array>
 #include <cstdint>
-#include <tt-metalium/work_split.hpp>
-#include <tt-metalium/hal.hpp>
-#include <tt-metalium/host_api.hpp>
-#include <tt-metalium/tensor_accessor_args.hpp>
+#include <string>
+#include <tt-metalium/memory/buffer/mesh_buffer.hpp>
+#include <tt-metalium/utils/work_split.hpp>
+#include <tt-metalium/workload/specification/program_spec.hpp>
+#include <tt-metalium/workload/run_args/program_run_args.hpp>
 
 #include "slice_write_device_operation_types.hpp"
-#include "tt-metalium/math.hpp"
+#include "tt-metalium/utils/math.hpp"
+#include "ttnn/operations/core/data_movement_kernel/datamovement_kernel_config.hpp"
 #include "ttnn/operations/data_movement/slice/device/slice_device_operation.hpp"
 
 using namespace tt::tt_metal;
@@ -31,7 +34,7 @@ SliceWriteRuntimeArgs get_slice_write_runtime_args_rm(
     const CoreRangeSet& core_group_2,
     uint32_t num_sticks_per_core_group_1,
     uint32_t num_sticks_per_core_group_2,
-    uint32_t max_read_size) {
+    uint32_t num_read_per_barrier) {
     const auto* input_buffer = &input_tensor.mesh_buffer();
     const auto* output_buffer = &output_tensor.mesh_buffer();
     auto input_shape = input_tensor.padded_shape();
@@ -98,9 +101,7 @@ SliceWriteRuntimeArgs get_slice_write_runtime_args_rm(
     }
 
     using namespace tt::tt_metal::experimental;
-    auto src_buffer_alignment = input_tensor.memory_config().buffer_type() == tt::tt_metal::BufferType::DRAM
-                                    ? hal::get_dram_alignment()
-                                    : hal::get_l1_alignment();
+    auto src_buffer_alignment = input_tensor.mesh_buffer().alignment();
     uint32_t page_alignment_offset = (output_tensor_start[-1] * input_tensor.element_size()) % src_buffer_alignment;
     uint32_t input_row_size_bytes_offset =
         tt::round_up(input_row_size_bytes + page_alignment_offset, src_buffer_alignment);
@@ -137,14 +138,11 @@ SliceWriteRuntimeArgs get_slice_write_runtime_args_rm(
             num_sticks_per_core = 0;
         }
 
-        // issue more reads before calling barrier
-        uint32_t num_sticks_per_core_read = 0, num_read_per_barrier = 0;
-        if (num_sticks_per_core != 0) {
-            auto num_sticks_per_core_pad32 = num_sticks_per_core + ((32 - num_sticks_per_core % 32) % 32);
-            num_sticks_per_core_read =
-                tt::tt_metal::merge_num_sticks_to_read(num_sticks_per_core_pad32, input_row_size_bytes, max_read_size);
-            num_read_per_barrier = num_sticks_per_core_pad32 / num_sticks_per_core_read;
-        }
+        // Every core reads in batches of the program-wide num_read_per_barrier, the size the input dataflow
+        // buffer and the row scratchpad are built for. (The shared op works out a per-core batch size here, which
+        // can be larger than the buffer.)
+        const uint32_t num_sticks_per_core_read =
+            num_read_per_barrier == 0 ? 0 : tt::div_up(num_sticks_per_core, num_read_per_barrier);
         id_per_dim[0] = num_sticks_read %
                         num_input_sticks_per_dim[0];  // if num_input_sticks_per_dim[0] is always 1, this is always 0
         uint32_t unpadded_written =
@@ -184,14 +182,27 @@ SliceWriteRuntimeArgs get_slice_write_runtime_args_rm(
 }
 }  // namespace
 
-SliceWriteRMInterleavedProgramFactory::cached_program_t SliceWriteRMInterleavedProgramFactory::create(
+namespace {
+const TensorParamName SWI_IN{"slice_write_in"};
+const TensorParamName SWI_OUT{"slice_write_out"};
+const DFBSpecName SWI_IN_DFB{"slice_write_in_dfb"};
+const ScratchpadSpecName SWI_ROWS{"slice_write_rows"};
+const KernelSpecName SWI_READER{"slice_write_reader"};
+const KernelSpecName SWI_WRITER{"slice_write_writer"};
+// The writer's per-core argument vector ends with four num_dims-long blocks, which become these runtime
+// array args, in order.
+constexpr uint32_t kSwiWriterArraysBase = 9;
+const std::array<std::string, 4> kSwiWriterArrayNames = {
+    "num_unpadded_sticks", "num_padded_sticks", "id_per_dim", "rev_stride"};
+}  // namespace
+
+ttnn::device_operation::ProgramArtifacts SliceWriteRMInterleavedProgramFactory::create_program_artifacts(
     const SliceWriteParams& operation_attributes, const SliceWriteInputs& tensor_args, Tensor& tensor_return_value) {
     const auto& input = tensor_args.input;
     const auto& output = tensor_return_value;
     const auto& output_tensor_start = operation_attributes.slice_start;
     const auto& stride = operation_attributes.step;
 
-    tt::tt_metal::Program program = tt::tt_metal::CreateProgram();
     tt::tt_metal::distributed::MeshDevice* device = input.device();
     const auto& input_padded_shape = input.padded_shape();
 
@@ -206,91 +217,121 @@ SliceWriteRMInterleavedProgramFactory::cached_program_t SliceWriteRMInterleavedP
     auto [num_cores, all_cores, core_group_1, core_group_2, num_sticks_per_core_group_1, num_sticks_per_core_group_2] =
         tt::tt_metal::split_work_to_cores(compute_with_storage_grid_size, num_unpadded_sticks);
 
-    const auto* src0_buffer = &input.mesh_buffer();
-
-    tt::DataFormat cb_data_format = tt::tt_metal::datatype_to_dataformat_converter(input.dtype());
+    tt::DataFormat data_format = tt::tt_metal::datatype_to_dataformat_converter(input.dtype());
 
     uint32_t input_row_size_bytes = input_padded_shape[-1] * input.element_size();
+    const uint32_t output_row_size_bytes = output.padded_shape()[-1] * output.element_size();
 
-    const auto* dst_buffer = &output.mesh_buffer();
-    TT_ASSERT(dst_buffer != nullptr, "Output buffer should be allocated on device!");
+    const uint32_t max_read_size = 4096;
 
-    uint32_t max_read_size = 4096;
-
-    auto src_buffer_alignment = input.memory_config().buffer_type() == tt::tt_metal::BufferType::DRAM
-                                    ? hal::get_dram_alignment()
-                                    : hal::get_l1_alignment();
-    auto dst_buffer_alignment = output.memory_config().buffer_type() == tt::tt_metal::BufferType::DRAM
-                                    ? hal::get_dram_alignment()
-                                    : hal::get_l1_alignment();
+    auto src_buffer_alignment = input.mesh_buffer().alignment();
+    auto dst_buffer_alignment = output.mesh_buffer().alignment();
     auto alignment = std::max(src_buffer_alignment, dst_buffer_alignment);
 
-    // if begins is not aligned then we need to pad the cb size, so that we can read from the nearest aligned address
+    // If begins is not aligned, the DFB entries are padded so each stick can be shifted to the destination's
+    // alignment after it is read.
     uint32_t begins_bytes = output_tensor_start[-1] * input.element_size();
     uint32_t page_alignment_offset = begins_bytes % src_buffer_alignment;
 
-    // reader defines
-    std::map<std::string, std::string> reader_defines;
-    if (page_alignment_offset != 0) {
-        reader_defines["LAST_DIM"] = "1";
-    }
+    uint32_t dfb_entry_size = tt::round_up(input_row_size_bytes + page_alignment_offset, alignment);
 
-    const uint32_t src0_cb_index = tt::CBIndex::c_0;  // cb for reading in input
-    const uint32_t dst0_cb_index = tt::CBIndex::c_1;  // cb for reading in output pages for last dim striding
-    uint32_t cb_page_size = tt::round_up(input_row_size_bytes + page_alignment_offset, alignment);
-
-    uint32_t num_input_pages = num_sticks_per_core_group_1 > num_sticks_per_core_group_2 ? num_sticks_per_core_group_1
-                                                                                         : num_sticks_per_core_group_2;
-    uint32_t num_sticks_per_core_read = 0, num_read_per_barrier = 0;
+    uint32_t num_input_pages = std::max(num_sticks_per_core_group_1, num_sticks_per_core_group_2);
+    uint32_t num_read_per_barrier = 0;
     if (num_input_pages != 0) {
         // Round up num_input_pages so that it takes the max of both core groups.
         auto num_input_pages_pad32 = tt::round_up(num_input_pages, 32);
-        num_sticks_per_core_read =
-            tt::tt_metal::merge_num_sticks_to_read(num_input_pages_pad32, cb_page_size, max_read_size);
+        const uint32_t num_sticks_per_core_read =
+            tt::tt_metal::merge_num_sticks_to_read(num_input_pages_pad32, dfb_entry_size, max_read_size);
         num_read_per_barrier = num_input_pages_pad32 / num_sticks_per_core_read;
     }
-    tt::tt_metal::CircularBufferConfig cb_src0_config =
-        tt::tt_metal::CircularBufferConfig(num_read_per_barrier * 2 * cb_page_size, {{src0_cb_index, cb_data_format}})
-            .set_page_size(src0_cb_index, cb_page_size);
-    tt::tt_metal::CreateCircularBuffer(program, total_cores, cb_src0_config);
 
-    std::map<std::string, std::string> writer_defines;
-    if (stride[-1] != 1) {
-        writer_defines["LAST_DIM_STRIDED"] = "1";
-        uint32_t output_row_size_bytes = output.padded_shape()[-1] * output.element_size();
-        cb_page_size = tt::round_up(output_row_size_bytes, alignment);
-        tt::tt_metal::CircularBufferConfig cb_dst0_config =
-            tt::tt_metal::CircularBufferConfig(
-                num_read_per_barrier * 2 * cb_page_size,
-                {{dst0_cb_index, cb_data_format}})  // input/output data_formats should be the same
-                .set_page_size(dst0_cb_index, cb_page_size);
-        tt::tt_metal::CreateCircularBuffer(program, total_cores, cb_dst0_config);
-    }
+    const bool last_dim_strided = stride[-1] != 1;
+    const uint32_t num_dims = static_cast<uint32_t>(input_padded_shape.rank());
+    const uint32_t row_scratch_stride = tt::round_up(output_row_size_bytes, alignment);
 
-    std::vector<uint32_t> reader_compile_time_args_vec = {(std::uint32_t)src0_cb_index, page_alignment_offset};
-    std::vector<uint32_t> writer_compile_time_args_vec = {
-        (std::uint32_t)src0_cb_index,
-        page_alignment_offset,
-        (std::uint32_t)dst0_cb_index,
-        begins_bytes,
-        output.element_size()};
-    tt::tt_metal::TensorAccessorArgs(src0_buffer).append_to(reader_compile_time_args_vec);
-    tt::tt_metal::TensorAccessorArgs(dst_buffer).append_to(writer_compile_time_args_vec);
+    // ---- ProgramSpec ----
+    ProgramSpec spec;
+    spec.name = "slice_write_rm_interleaved";
+    spec.tensor_parameters = {
+        TensorParameter{.unique_id = SWI_IN, .spec = input.tensor_spec()},
+        TensorParameter{.unique_id = SWI_OUT, .spec = output.tensor_spec()},
+    };
 
-    tt::tt_metal::KernelHandle unary_reader_kernel_id = tt::tt_metal::CreateKernel(
-        program,
-        "ttnn/cpp/ttnn/operations/experimental/slice_write/device/kernels/dataflow/"
-        "slice_write_reader_interleaved.cpp",
-        total_cores,
-        tt::tt_metal::ReaderDataMovementConfig(reader_compile_time_args_vec, reader_defines));
+    // Input sticks: reader produces, writer drains (double-buffered worth of one barrier's reads).
+    spec.dataflow_buffers.push_back(DataflowBufferSpec{
+        .unique_id = SWI_IN_DFB,
+        .entry_size = dfb_entry_size,
+        .num_entries = std::max(num_read_per_barrier * 2, 1u),
+        .data_format_metadata = data_format,
+    });
 
-    tt::tt_metal::KernelHandle unary_writer_kernel_id = tt::tt_metal::CreateKernel(
-        program,
-        "ttnn/cpp/ttnn/operations/experimental/slice_write/device/kernels/dataflow/"
-        "slice_write_writer_interleaved_strided.cpp",
-        total_cores,
-        tt::tt_metal::WriterDataMovementConfig(writer_compile_time_args_vec, writer_defines));
+    // Output rows read back for a strided last dim. The writer both fills and drains them, so they live in a
+    // scratchpad rather than a dataflow buffer. Declared unconditionally because the kernel names
+    // `scratch::rows` in both `if constexpr` branches; tiny when the last dim isn't strided.
+    spec.scratchpads.push_back(ScratchpadSpec{
+        .unique_id = SWI_ROWS,
+        .size_per_node = last_dim_strided ? std::max(num_read_per_barrier, 1u) * row_scratch_stride
+                                          : static_cast<uint32_t>(alignment)});
 
+    KernelSpec reader{
+        .unique_id = SWI_READER,
+        .source =
+            "ttnn/cpp/ttnn/operations/experimental/quasar/slice_write/device/kernels/dataflow/"
+            "slice_write_reader_interleaved.cpp"};
+    reader.tensor_bindings = {TensorBinding{.tensor_parameter_name = SWI_IN, .accessor_name = "src"}};
+    reader.dfb_bindings = {
+        DFBBinding{.dfb_spec_name = SWI_IN_DFB, .accessor_name = "in0", .endpoint_type = DFBEndpointType::PRODUCER}};
+    reader.compile_time_args = {{"page_offset", page_alignment_offset}};
+    reader.runtime_arg_schema = {
+        .runtime_arg_names = {
+            "stick_size",
+            "stick_size_offset",
+            "num_sticks_per_core",
+            "num_sticks_per_core_read",
+            "num_read_per_barrier",
+            "start_id"}};
+    // Implicit sync stays off: the reader moves one stick (sub-tile) per NoC read, which stalls implicit
+    // credit accounting on Quasar (see create_reader_datamovement_config).
+    reader.hw_config = ttnn::create_reader_datamovement_config(/*disable_dfb_implicit_sync_for_all=*/true);
+
+    KernelSpec writer{
+        .unique_id = SWI_WRITER,
+        .source =
+            "ttnn/cpp/ttnn/operations/experimental/quasar/slice_write/device/kernels/dataflow/"
+            "slice_write_writer_interleaved_strided.cpp"};
+    writer.tensor_bindings = {TensorBinding{.tensor_parameter_name = SWI_OUT, .accessor_name = "dst"}};
+    writer.dfb_bindings = {
+        DFBBinding{.dfb_spec_name = SWI_IN_DFB, .accessor_name = "in0", .endpoint_type = DFBEndpointType::CONSUMER}};
+    writer.scratchpad_bindings = {ScratchpadBinding{.scratchpad_spec_name = SWI_ROWS, .accessor_name = "rows"}};
+    writer.compile_time_args = {
+        {"alignment_offset", page_alignment_offset},
+        {"page_begins_offset", begins_bytes},
+        {"element_size", static_cast<uint32_t>(output.element_size())},
+        {"last_dim_strided", last_dim_strided ? 1u : 0u},
+        {"row_scratch_stride", row_scratch_stride}};
+    writer.runtime_arg_schema = {
+        .runtime_arg_names =
+            {"output_stick_size",
+             "input_stick_size",
+             "stick_size_offset",
+             "num_dims",
+             "start_id",
+             "num_sticks_per_core",
+             "num_sticks_per_core_read",
+             "num_read_per_barrier"},
+        .runtime_array_args = {
+            {.name = kSwiWriterArrayNames[0], .size = num_dims},
+            {.name = kSwiWriterArrayNames[1], .size = num_dims},
+            {.name = kSwiWriterArrayNames[2], .size = num_dims},
+            {.name = kSwiWriterArrayNames[3], .size = num_dims}}};
+    // Implicit sync stays off for the same reason as the reader: the writer moves sticks, not tiles.
+    writer.hw_config = ttnn::create_writer_datamovement_config(/*disable_dfb_implicit_sync_for_all=*/true);
+
+    spec.kernels = {reader, writer};
+    spec.work_units = {
+        WorkUnitSpec{.name = "main", .kernels = {SWI_READER, SWI_WRITER}, .target_nodes = CoreRangeSet(total_cores)}};
+
+    // ---- Per-core runtime args ----
     auto all_runtime_args = get_slice_write_runtime_args_rm(
         input,
         output,
@@ -302,66 +343,51 @@ SliceWriteRMInterleavedProgramFactory::cached_program_t SliceWriteRMInterleavedP
         core_group_2,
         num_sticks_per_core_group_1,
         num_sticks_per_core_group_2,
-        max_read_size);
+        num_read_per_barrier);
 
+    ProgramRunArgs run_args;
+    KernelRunArgs reader_run{.kernel = SWI_READER};
+    KernelRunArgs writer_run{.kernel = SWI_WRITER};
     for (uint32_t i = 0; i < num_cores_total; i++) {
         CoreCoord core = {i / num_cores_y, i % num_cores_y};
-        tt::tt_metal::SetRuntimeArgs(program, unary_reader_kernel_id, core, all_runtime_args[i].first);
-        tt::tt_metal::SetRuntimeArgs(program, unary_writer_kernel_id, core, all_runtime_args[i].second);
-    }
-
-    return cached_program_t(
-        std::move(program),
-        shared_variables_t{
-            .unary_reader_kernel_id = unary_reader_kernel_id,
-            .unary_writer_kernel_id = unary_writer_kernel_id,
-            .compute_with_storage_grid_size = compute_with_storage_grid_size,
-            .max_read_size = max_read_size});
-}
-
-void SliceWriteRMInterleavedProgramFactory::override_runtime_arguments(
-    cached_program_t& cached_program,
-    const SliceWriteParams& operation_attributes,
-    const SliceWriteInputs& tensor_args,
-    Tensor& tensor_return_value) {
-    const auto& src_tensor = tensor_args.input;
-    const auto& dst_tensor = tensor_return_value;
-    uint32_t num_cores_x = cached_program.shared_variables.compute_with_storage_grid_size.x;
-    uint32_t num_cores_y = cached_program.shared_variables.compute_with_storage_grid_size.y;
-    uint32_t num_cores_total = num_cores_x * num_cores_y;
-    uint32_t num_unpadded_sticks = src_tensor.physical_volume() / src_tensor.padded_shape()[-1];
-    auto [num_cores, all_cores, core_group_1, core_group_2, num_sticks_per_core_group_1, num_sticks_per_core_group_2] =
-        tt::tt_metal::split_work_to_cores(
-            cached_program.shared_variables.compute_with_storage_grid_size, num_unpadded_sticks);
-
-    const auto& tensor_start = operation_attributes.slice_start;
-    const auto& stride = operation_attributes.step;
-    auto all_runtime_args = get_slice_write_runtime_args_rm(
-        src_tensor,
-        dst_tensor,
-        tensor_start,
-        stride,
-        num_cores_total,
-        num_cores_y,
-        core_group_1,
-        core_group_2,
-        num_sticks_per_core_group_1,
-        num_sticks_per_core_group_2,
-        cached_program.shared_variables.max_read_size);
-
-    for (uint32_t i = 0; i < num_cores_total; i++) {
-        CoreCoord core = {i / num_cores_y, i % num_cores_y};
-        SetRuntimeArgs(
-            cached_program.program,
-            cached_program.shared_variables.unary_reader_kernel_id,
+        // Reader vector: {src_addr, stick_size, stick_size_offset, num_sticks, num_sticks_read, num_per_barrier,
+        //   start_id, 0}.
+        const auto& r = all_runtime_args[i].first;
+        // Writer vector: {dst_addr, output_stick_size, input_stick_size, stick_size_offset, num_dims, start_id,
+        //   num_sticks, num_sticks_read, num_per_barrier, <4 * num_dims per-dim values>}.
+        const auto& w = all_runtime_args[i].second;
+        AddRuntimeArgsForNode(
+            reader_run.runtime_arg_values,
             core,
-            all_runtime_args[i].first);
-        SetRuntimeArgs(
-            cached_program.program,
-            cached_program.shared_variables.unary_writer_kernel_id,
+            {{"stick_size", r[1]},
+             {"stick_size_offset", r[2]},
+             {"num_sticks_per_core", r[3]},
+             {"num_sticks_per_core_read", r[4]},
+             {"num_read_per_barrier", r[5]},
+             {"start_id", r[6]}});
+        AddRuntimeArgsForNode(
+            writer_run.runtime_arg_values,
             core,
-            all_runtime_args[i].second);
+            {{"output_stick_size", w[1]},
+             {"input_stick_size", w[2]},
+             {"stick_size_offset", w[3]},
+             {"num_dims", w[4]},
+             {"start_id", w[5]},
+             {"num_sticks_per_core", w[6]},
+             {"num_sticks_per_core_read", w[7]},
+             {"num_read_per_barrier", w[8]}});
+        for (uint32_t k = 0; k < kSwiWriterArrayNames.size(); ++k) {
+            const auto first = w.begin() + kSwiWriterArraysBase + (k * num_dims);
+            writer_run.runtime_array_arg_values[kSwiWriterArrayNames[k]][core] =
+                std::vector<uint32_t>(first, first + num_dims);
+        }
     }
+    run_args.kernel_run_args.push_back(reader_run);
+    run_args.kernel_run_args.push_back(writer_run);
+    run_args.tensor_args.emplace(SWI_IN, TensorArgument{input.mesh_tensor()});
+    run_args.tensor_args.emplace(SWI_OUT, TensorArgument{output.mesh_tensor()});
+
+    return ttnn::device_operation::ProgramArtifacts{.spec = std::move(spec), .run_params = std::move(run_args)};
 }
 
 }  // namespace ttnn::prim::qsr

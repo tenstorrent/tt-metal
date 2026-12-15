@@ -15,7 +15,7 @@ TP sharding (following gpt-oss pattern):
 """
 
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Union
 
 import torch
@@ -24,6 +24,23 @@ import ttnn
 from models.demos.gemma4.config import MeshConfig
 from models.demos.gemma4.tt.decode_matmul import DecodeLinear, flag, pipeline_row_for
 from models.demos.gemma4.tt.dram_sharded import DramShardedLinear, can_dram_shard
+from models.demos.gemma4.tt.sdpa_pair_split import (
+    GROUP_SPLIT_ENV,
+    PAIR_SPLIT_ENV,
+    group_mask,
+    group_split_enabled,
+    group_split_parts,
+    k_from_v_enabled,
+    k_from_v_q_scale,
+    k_from_v_tiles,
+    log_once,
+    pair_heads,
+    pair_o_proj_weight,
+    pair_qkv_weight,
+    pair_selector,
+    pair_split_enabled,
+    pair_split_reason,
+)
 from models.demos.gemma4.utils.general_utils import get_cache_file_name
 
 # DRAM-width-sharded QKV / O-proj decode matmuls (same size as the interleaved
@@ -50,6 +67,25 @@ class AttentionWeights:
     # here from the ROW_MAJOR weights above and owned by this container for the model's lifetime.
     q_norm_tile: ttnn.Tensor = None
     k_norm_tile: ttnn.Tensor = None
+    # GEMMA4_SDPA_PAIR_SPLIT (tt/sdpa_pair_split.py): the decode view of a qualifying global layer -- this container
+    # with the pair QKV / o_proj (the q heads of the chip's whole KV group) and ``pair_selector``, the per-chip
+    # [1, tp, 1, 1] fp32 row picking ``lse_self - lse_partner`` out of the gathered LSEs. None: the 4-head path only.
+    pair: "AttentionWeights" = None
+    pair_selector: ttnn.Tensor = None
+    # GEMMA4_SDPA_GROUP_SPLIT (tt/sdpa_pair_split.py): the decode view of a global layer whose KV head sits on the G
+    # chips of a line mesh's TP axis (the 12B (1,4) row: G = 4; the 26B-A4B (4,1) column: G = 2) -- built like the pair
+    # view, kept apart from ``pair`` so the pair-only consumers (the prefix-LSE verify, GEMMA4_KV_PAIR_SHARD) never see
+    # it. A view carries its G (``split_parts``), the mesh axis of its TP group (``split_axis``) and, for G > 2 with
+    # several groups on the axis, ``group_mask`` (the [1, tp, 1, 1] fp32 row of the chip's group); G = 2 merges with
+    # ``pair_selector``.
+    group: "AttentionWeights" = None
+    group_mask: ttnn.Tensor = None
+    # GEMMA4_SDPA_K_FROM_V (pair / group view of a K=V-tied global layer): the K tiles the decode attention reads from
+    # the K cache, and the [1, 1, 1, D] q scale folding w_k into the others (tt/sdpa_pair_split.k_from_v_q_scale).
+    k_tiles: tuple = None
+    k_from_v_q_scale: ttnn.Tensor = None
+    split_parts: int = 2
+    split_axis: int = 1
 
 
 def load_attention_weights(
@@ -59,11 +95,15 @@ def load_attention_weights(
     mesh_config: MeshConfig,
     weight_dtype=ttnn.bfloat16,
     tensor_cache_path=None,
+    allow_pair_split=True,
 ) -> AttentionWeights:
     """
     Load and fuse attention weights with tensor parallelism.
 
     No Meta-format conversion needed — uses HF-style rotary_embedding.
+
+    ``allow_pair_split``: False keeps a layer off ``GEMMA4_SDPA_PAIR_SPLIT`` whatever the knob (the MTP drafter, whose
+    layers are KV-shared and never take that decode path, builds no pair copies).
     """
     is_global = config.use_kv_tying
     tp = mesh_config.tp
@@ -268,7 +308,7 @@ def load_attention_weights(
     def _norm_tile(w):
         return ttnn.to_layout(ttnn.reshape(w, (1, 1, 1, config.head_dim)), ttnn.TILE_LAYOUT)
 
-    return AttentionWeights(
+    weights = AttentionWeights(
         wqkv=wqkv,
         o_proj=o_proj,
         q_norm_weight=q_norm_weight,
@@ -277,4 +317,265 @@ def load_attention_weights(
         kv_replicated=kv_replicated,
         q_norm_tile=_norm_tile(q_norm_weight),
         k_norm_tile=_norm_tile(k_norm_weight),
+    )
+    if allow_pair_split and pair_split_enabled():
+        reason = pair_split_reason(
+            is_sliding=bool(config.is_sliding),
+            num_q_heads=config.num_attention_heads,
+            num_kv_heads=config.num_key_value_heads,
+            tp=tp,
+            mesh_shape=getattr(mesh_device, "shape", None),
+            tp_axis=getattr(mesh_config, "tp_axis", 1),
+            kv_replicated=kv_replicated,
+            fractured=fractured,
+        )
+        if reason is None:
+            weights = replace(
+                weights,
+                pair=_load_pair_weights(
+                    weights,
+                    mesh_device,
+                    config,
+                    state_dict,
+                    mesh_config,
+                    weight_dtype,
+                    tensor_cache_path,
+                    dram_shard=dram_shard,
+                    decode_1d=decode_1d,
+                    col_mapper=col_mapper,
+                    row_mapper=row_mapper,
+                    o_proj_pad_size=o_proj_pad_size,
+                    padded_local_hidden=padded_local_hidden,
+                    o_proj_cache_suffix=o_proj_cache_suffix,
+                    tp_suffix=tp_suffix,
+                    dtype_suffix=dtype_suffix,
+                ),
+            )
+        elif not config.is_sliding:
+            log_once(f"the global layers keep the 4-head decode attention: {reason}")
+    if allow_pair_split and weights.pair is None and group_split_enabled():
+        tp_axis = int(getattr(mesh_config, "tp_axis", 1))
+        parts, reason = group_split_parts(
+            is_sliding=bool(config.is_sliding),
+            num_q_heads=config.num_attention_heads,
+            num_kv_heads=config.num_key_value_heads,
+            tp=tp,
+            mesh_shape=getattr(mesh_device, "shape", None),
+            tp_axis=tp_axis,
+            kv_replicated=kv_replicated,
+            fractured=fractured,
+        )
+        if reason is None:
+            weights = replace(
+                weights,
+                group=_load_pair_weights(
+                    weights,
+                    mesh_device,
+                    config,
+                    state_dict,
+                    mesh_config,
+                    weight_dtype,
+                    tensor_cache_path,
+                    dram_shard=dram_shard,
+                    decode_1d=decode_1d,
+                    col_mapper=col_mapper,
+                    row_mapper=row_mapper,
+                    o_proj_pad_size=o_proj_pad_size,
+                    padded_local_hidden=padded_local_hidden,
+                    o_proj_cache_suffix=o_proj_cache_suffix,
+                    tp_suffix=tp_suffix,
+                    dtype_suffix=dtype_suffix,
+                    parts=parts,
+                    axis=tp_axis,
+                    env=GROUP_SPLIT_ENV,
+                ),
+            )
+        elif not config.is_sliding:
+            log_once(f"the global layers keep the 4-head decode attention: {reason}", GROUP_SPLIT_ENV)
+    return weights
+
+
+def k_from_v_q_scale_tensor(k_norm_tile, k_tiles, head_dim, mesh_device):
+    """The pair / group view's q scale for K from V (``pair_split_sdpa`` multiplies q by it): ``w_k`` read back
+    from the layer's k_norm tile (``[1, 1, 1, D]``, replicated: device 0's copy), 1 on ``k_tiles``
+    (``sdpa_pair_split.k_from_v_q_scale``), as a ``[1, 1, 1, D]`` bf16 TILE tensor replicated over the mesh."""
+    w_k = ttnn.to_torch(ttnn.get_device_tensors(k_norm_tile)[0]).float().reshape(-1)[:head_dim]
+    return ttnn.from_torch(
+        k_from_v_q_scale(w_k, k_tiles).reshape(1, 1, 1, head_dim),
+        dtype=ttnn.bfloat16,
+        layout=ttnn.TILE_LAYOUT,
+        device=mesh_device,
+        mesh_mapper=ttnn.ReplicateTensorToMesh(mesh_device),
+        memory_config=ttnn.DRAM_MEMORY_CONFIG,
+    )
+
+
+def _load_pair_weights(
+    weights,
+    mesh_device,
+    config,
+    state_dict,
+    mesh_config,
+    weight_dtype,
+    tensor_cache_path,
+    *,
+    dram_shard,
+    decode_1d,
+    col_mapper,
+    row_mapper,
+    o_proj_pad_size,
+    padded_local_hidden,
+    o_proj_cache_suffix,
+    tp_suffix,
+    dtype_suffix,
+    parts=2,
+    axis=1,
+    env=PAIR_SPLIT_ENV,
+) -> AttentionWeights:
+    """The ``GEMMA4_SDPA_PAIR_SPLIT`` decode view of a qualifying global layer: ``weights`` with the pair QKV / o_proj
+    (tt/sdpa_pair_split.py) and the partner selector, built like the 4-head pair above (DramShardedLinear where the
+    shard fits, else interleaved, with the same column / row mappers) under their own ``*_pair_*`` cache names.
+
+    Per device column i the fused QKV of the G = Hq / Hkv q heads of KV group i // 2 (natural head order) plus that
+    group's K and V (V = K under K=V tying), and the o_proj rows of the same G heads: the TP/2 per-chip shapes (31B:
+    5376 x 5120 and 4096 x 5376, its TP=4 shapes, so the DRAM-sharded pipeline rows are the TP/2 ones). They sit beside
+    the 4-head weights, which prefill, the spec verify and the MTP drafter keep using: (5376 x 5120 + 4096 x 5376)
+    bfloat8_b = ~52 MB per global layer per chip, ~0.5 GB per chip over the 31B's 10 global layers.
+
+    ``parts`` / ``axis``: the ``GEMMA4_SDPA_GROUP_SPLIT`` view of G = ``parts`` chips per KV head along mesh axis
+    ``axis`` (the same layout with device ``i`` of the TP axis on KV group ``i // G``, the TP/G per-chip shapes): G = 2
+    keeps the pair's tensorbin names and selector (the same tensors), G > 2 writes ``*_group{G}_*`` tensorbins and
+    merges through ``group_mask`` (none when G = tp)."""
+    tp = mesh_config.tp
+    hidden_size = config.hidden_size
+    head_dim = config.head_dim
+    layout_kw = dict(
+        num_q_heads=config.num_attention_heads, num_kv_heads=config.num_key_value_heads, head_dim=head_dim, tp=tp
+    )
+    group = pair_heads(config.num_attention_heads, config.num_key_value_heads)
+    qkv_n = (group + 2) * head_dim
+    oproj_k = group * head_dim
+    if state_dict:
+        k_w = state_dict["k_proj.weight"]
+        v_w = k_w if weights.is_global else state_dict["v_proj.weight"]
+        qkv = pair_qkv_weight(state_dict["q_proj.weight"], k_w, v_w, **layout_kw).unsqueeze(0).unsqueeze(0)
+        o_w = pair_o_proj_weight(state_dict["o_proj.weight"].transpose(-2, -1), **layout_kw)
+        if o_proj_pad_size > 0:
+            o_w = torch.nn.functional.pad(o_w, (0, padded_local_hidden * tp - hidden_size), "constant", 0.0)
+        o_w = o_w.unsqueeze(0).unsqueeze(0)
+    else:
+        qkv = None
+        o_w = None
+    parts = int(parts)
+    tag = "pair" if parts == 2 else f"group{parts}"
+    qkv_cache = get_cache_file_name(tensor_cache_path, f"wqkv_{tag}{tp_suffix}{dtype_suffix}")
+    oproj_cache = get_cache_file_name(tensor_cache_path, f"o_proj_{tag}{o_proj_cache_suffix}{tp_suffix}{dtype_suffix}")
+
+    if dram_shard and can_dram_shard(hidden_size, qkv_n, dtype=weight_dtype):
+        wqkv = DramShardedLinear(
+            qkv,
+            mesh_device,
+            col_mapper,
+            k=hidden_size,
+            n=qkv_n,
+            dtype=weight_dtype,
+            cache_file_name=(qkv_cache + ".ws") if qkv_cache else None,
+            pipeline_row=pipeline_row_for(mesh_device, hidden_size, "qkv", tp // parts),
+        )
+    else:
+        wqkv = ttnn.as_tensor(
+            qkv,
+            device=mesh_device,
+            dtype=weight_dtype,
+            layout=ttnn.TILE_LAYOUT,
+            mesh_mapper=col_mapper,
+            cache_file_name=qkv_cache,
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        )
+        if decode_1d:
+            wqkv = DecodeLinear(
+                wqkv,
+                mesh_device,
+                k=int(wqkv.shape[-2]),
+                n=int(wqkv.shape[-1]),
+                enabled=True,
+                max_block_w=_ATTN_DECODE_BLOCK_W,
+            )
+
+    if dram_shard and o_proj_pad_size == 0 and can_dram_shard(oproj_k, hidden_size, dtype=weight_dtype):
+        o_proj = DramShardedLinear(
+            o_w,
+            mesh_device,
+            row_mapper,
+            k=oproj_k,
+            n=hidden_size,
+            dtype=weight_dtype,
+            cache_file_name=(oproj_cache + ".ws") if oproj_cache else None,
+            pipeline_row=pipeline_row_for(mesh_device, hidden_size, "out_proj", tp // parts),
+        )
+    else:
+        o_proj = ttnn.as_tensor(
+            o_w,
+            device=mesh_device,
+            dtype=weight_dtype,
+            layout=ttnn.TILE_LAYOUT,
+            mesh_mapper=row_mapper,
+            cache_file_name=oproj_cache,
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        )
+        if decode_1d:
+            o_proj = DecodeLinear(
+                o_proj,
+                mesh_device,
+                k=int(o_proj.shape[-2]),
+                n=int(o_proj.shape[-1]),
+                enabled=True,
+                max_block_w=_ATTN_DECODE_BLOCK_W,
+            )
+
+    # Device column c holds e_c - e_{c^1} (G = 2) / its group's mask row (G > 2 with several groups): built once
+    # here, before any trace capture, and owned by the weights.
+    def _per_chip_row(t):
+        return ttnn.from_torch(
+            t,
+            dtype=ttnn.float32,
+            layout=ttnn.TILE_LAYOUT,
+            device=mesh_device,
+            mesh_mapper=mesh_config.shard_mapper(mesh_device, tensor_dim=1),
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        )
+
+    selector = _per_chip_row(pair_selector(tp)) if parts == 2 else None
+    mask = _per_chip_row(group_mask(tp, parts)) if 2 < parts < tp else None
+    k_tiles, q_scale = None, None
+    # K from V on the pair view (the 31B Galaxy line) and the group view (the 12B / 26B-A4B Galaxy engines)
+    if weights.is_global and k_from_v_enabled():
+        k_tiles = k_from_v_tiles(head_dim, float(config.partial_rotary_factor))
+        if k_tiles is None:
+            log_once(
+                f"K from V: the rotated dims of partial_rotary_factor {config.partial_rotary_factor} "
+                "are not whole tiles",
+                env,
+            )
+        else:
+            q_scale = k_from_v_q_scale_tensor(weights.k_norm_tile, k_tiles, head_dim, mesh_device)
+            log_once(f"K from V in the global layers' split attention: K tiles {k_tiles} of {head_dim // 32}", env)
+    if env == PAIR_SPLIT_ENV:
+        log_once(f"pair-split decode attention on the global layers: {group} q heads + 1 KV head per chip")
+    else:
+        log_once(
+            f"group-split decode attention on the global layers: {group} q heads + 1 KV head per chip, each KV head's "
+            f"keys split over {parts} chips of mesh axis {axis}",
+            env,
+        )
+    return replace(
+        weights,
+        wqkv=wqkv,
+        o_proj=o_proj,
+        pair_selector=selector,
+        group_mask=mask,
+        split_parts=parts,
+        split_axis=int(axis),
+        k_tiles=k_tiles,
+        k_from_v_q_scale=q_scale,
     )

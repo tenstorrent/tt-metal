@@ -6,7 +6,7 @@
 #include <cstdint>
 #include <optional>
 
-#include <tt-metalium/base_types.hpp>
+#include <tt-metalium/workload/specification/compute_modes.hpp>
 
 #include "ttnn/operations/ccl/ccl_common.hpp"
 #include "ttnn/tensor/tensor.hpp"
@@ -27,8 +27,12 @@ struct MatmulReduceScatterPrefillParams {
     tt::tt_metal::MathFidelity math_fidelity = tt::tt_metal::MathFidelity::HiFi2;
     bool math_approx_mode = false;
     tt::tt_metal::MemoryConfig output_memory_config;
+    // 0: one output. Otherwise the output splits by columns into two tensors: columns [0, split_width) in
+    // output_memory_config and the rest in split_memory_config.
+    uint32_t split_width = 0;
+    tt::tt_metal::MemoryConfig split_memory_config;
     // The plan's inputs, not the plan: the solve is a pure function of them (memoized by solve_plan), so the default
-    // program hash over these 15 scalars keys the program exactly, and a hot call neither copies nor hashes the plan's
+    // program hash over these 16 scalars keys the program exactly, and a hot call neither copies nor hashes the plan's
     // per-chip schedules. plan() looks the solved plan up.
     detail::PlanInputs plan_inputs;
 
