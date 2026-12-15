@@ -1079,3 +1079,28 @@ about 12:49 PST). The times promised in them stand.
 `cd tmp/land && ttp push --detach`; then the `landed:` note, serve file line 1 by rename, `ROWS hang fix:` note (own,
 `--reply 7879e336769ab439`), reply `aeee52ee9f426306`, `ttp obligation receipt o932`, box hours for p1, fB, fC; then
 the Flash packet and the second commit (`tmp/land2`, 7a44eab446a7; its own tell-first note `--reply e507442db34a726d`).
+
+## State at 16:15 PST (run 7542) — READ THIS ONE FIRST
+
+- p1 (broker job 377, the gate job on the exact land head 95f258fedcf1, split on by its key) ended rc 0 in 494 s with
+  **15 of 18 clips**. No hang: the test passed (1 passed in 477.84 s), the devices closed cleanly, row `clips_stop`
+  `{"before": 15, "left_s": 90, "need_s": 31}`: drive1891.py starts a clip only with 95 s left. Clips 1-14 took
+  14.25-14.42 s each, the voice encode 0.115-0.119 s (0.006 s on a repeated voice).
+- Why it ran short: a slow start. `audio_decode_warm` 133.6 s and clip 0 64.55 s (voice encode 42.4 s), against
+  51.4 s and 27.8 s in f4 (18 of 18 in 424 s). p1's kernel cache hit rate was 88.6 % (4391 of 4957; 566 kernels
+  compiled in the job: the split-on programs were new for build-91b739f8f40b). f4, f2c, f2b: 99.9-100 %.
+  p0b (same build, split off): 91.1 %, warm stage 134 s. `stacks-on.txt` of p1 is the 45 s watchdog dump during
+  clip 0's slow voice encode, not a hang.
+- The land driver (run 7542 `t1891-land`) stopped rc 3 at 16:05 PST: "p1 is not clean, nothing is pushed". Nothing
+  was pushed. Its `failure` progress line under key `t1891-land` is real (two earlier ones were dry tests, corrected).
+- Next: the same job again as **p1r2** (the kernels p1 compiled are now in the cache, so the start should be the
+  50 s + 28 s of f4), with `T1891_DL_SLACK=0` (8 s more). Chain script `tt-project/t1891/chainp1r2.sh`, started
+  detached; then `land1891.sh` again with `T1891_LAND_CH` on that chain and `T1891_LAND_OUT` unchanged;
+  `post1891.sh` as `on_pass_cmd` with the same two variables. If p1r2 hangs: stop, send nothing, write what the
+  broker shows, never reset the box.
+- Box hours still to record: p1 494 s (job 377), fA 160 s, fB 152 s (job 378), fC (job 380, queued 16:08 PST), p1r2.
+- Flash chain `runs/7523/t1891-flash9`: fA rc 0, fB rc 0, fC queued as job 380.
+- Order o943 (messages 6105, 6111) is for task 1917 only: acknowledged, nothing changes here.
+- The wake after the landing: serve file line 1 by rename (check line 1, 91b739f8f40b needs a rebuild, 866e64f2e43c's
+  own clip check), `ttp obligation receipt o932`, the Flash packet to ltx-rt-mac (`--reply aeee52ee9f426306`), then
+  the second commit `tmp/land2` 7a44eab446a7 with its tell-first note (`--reply e507442db34a726d`) or a `continue:`.
