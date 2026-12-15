@@ -1411,3 +1411,26 @@ tree's device test; every arm stops itself at DL - 110 s; an arm with less than 
   --idle-ok "waits on the yyz2-d30u08 broker" --step none -- bash tt-project/t1926/chain.sh`), then hand off `waiting`.
 - Gotcha: a background job of a non-interactive shell ignores SIGINT, so `timeout -s INT` cannot stop pytest; the
   enctest arm uses an alarm inside Python instead.
+
+## Driver decisions after compaction 6 (written 18:38 PST 12-14)
+
+Not done yet when written: enctest1926.py, chain.sh; judge.py and stage.sh are still task 1925's copies; nothing staged
+on the box, no job sent. Decisions:
+- enctest arm: a Python launcher `enctest1926.py` (the test has `@pytest.mark.timeout(600)`, which owns SIGALRM, and a
+  background job of a shell ignores SIGINT): a timer thread calls `_thread.interrupt_main()` at T1908_SELFSTOP; at the
+  limit it writes `warmstop-enctest` and exits 0; on rc 0 `done-enctest`.
+- job1926.sh: `MARGIN=${T1926_MARGIN:-110}` (NEED check and T1908_SELFSTOP=DL-MARGIN); QUIET_SH/QUIET_DIR/QUIET_TAG
+  pass through `env -i`; no `timeout -s INT`, no rc-124 line.
+- drive1926.py: `_encode_tries` calls `bash $QUIET_SH gate` (once a job), `mark start` before the tries, `mark end` after.
+- judge.py: arms ending in `d` expect the split on (`encoder_t_sharded` true, `t_factor=8`), the others off
+  (`t_factor=1`): else `VERDICT wrongsplit`; hashes cb3e5994dbb07653 / 6de36759eb4e705f else `VERDICT unequal`; an arm is
+  proven by a clip with 0 kernels compiled in the same pass; enctest by rc 0 and `1 passed`; prints TRY/SECS/LEFT/VERDICT.
+- stage.sh: Q=$T/t1926; tree from `git -C tmp/land archive 6e3ab229be9b ...` with `--link-dest=$T/t1891/tree-5b8e5dee0004`;
+  inputs read from $T/t1891/in; job.env = TT_METAL_HOME=$T/build-91b739f8f40b; files to $Q/bin.
+- chain.sh: cell `warm` = arms lazy,lazyd,enctest,first,firstd, up to 14 passes, T1926_NEED=60, margin 110, not quiet;
+  then proof as two quiet jobs (a warm `first` arm takes 252-335 s, so `first` and `firstd` cannot share one 540 s job):
+  `pa` = first,lazyd and `pb` = firstd,lazy, BROKER_BOX_QUIET=1, T1926_MARGIN=70, up to 3 passes each. rc 75 from
+  send.sh: sleep 90 and the same tag again, never removing the `.job` file. Job settings as job 398:
+  `bash $Q/bin/job1926.sh $TREE 6e3ab229be9b $T/build-91b739f8f40b <arms> voice serving lx 1 0`.
+- Launch: `ttp detach t1926-chain --idle-ok "waits on the yyz2-d30u08 broker" --step none -- bash tt-project/t1926/chain.sh`;
+  hand off `waiting` with the printed retry_when (standard wake). Results: tt-project/t1926/proof.log and rows/.
