@@ -180,15 +180,11 @@ XFAIL: dict[str, dict[str, str]] = {
         "00_2_u32_i-dram_4e274c": "DFB 'user_ids' format UInt32 unsupported on Quasar",
     },
     "ttnn.add": {
-        "01_2_bf16_i-dram_200658": "binary_ng Quasar gate: ADD bf16 ROW_MAJOR with b scalar, broadcast NONE",
         "02_1_i32_i-dram_9c556a": "binary_ng Quasar gate: ADD i32 ROW_MAJOR with b scalar, broadcast NONE",
-        "07_1x1x1x1x32_bf16_i-dram_d62990": "binary_ng Quasar gate: ADD bf16 ROW_MAJOR with b bf16 ROW_MAJOR, broadcast NONE",
         "08_1_i32_i-dram_7a168b": "binary_ng Quasar gate: ADD i32 ROW_MAJOR with b i32 ROW_MAJOR, broadcast NONE",
-        "21_1x1x8x32_f32_i-l1_486509": "binary_ng Quasar gate: ADD f32 TILE with b bf16 TILE, broadcast NONE",
         "24_1x1x32x32_i32_i-dram_6a6dae": "binary_ng Quasar gate: ADD i32 TILE with b i32 TILE, broadcast NONE",
         "25_1x1x32x32_i32_i-dram_69b722": "binary_ng Quasar gate: ADD i32 TILE with b i32 TILE, broadcast NONE",
         "26_1x1x32x32_i32_ws-l1_6a11cb": "binary_ng Quasar gate: ADD i32 TILE with b i32 TILE, broadcast NONE",
-        "33_1x2x2x8x32_bf16_i-dram_496871": "binary_ng Quasar gate: ADD bf16 TILE with b f32 TILE, broadcast ROW_B",
     },
     "ttnn.argmax": {
         "00_1x1x1x32_bf16_i-dram_7816a5": "Gen2 forbids self-looped DM DFB 'src0' (kernel 'reader0')",
@@ -211,14 +207,12 @@ XFAIL: dict[str, dict[str, str]] = {
     },
     "ttnn.divide": {
         "00_1x1x1x32_f32_i-dram_98b776": "Quasar divide binding has no rounding_mode",
-        "02_2_bf16_i-dram_08ab10": "binary_ng Quasar gate: DIV bf16 ROW_MAJOR with b bf16 ROW_MAJOR, broadcast NONE",
     },
     "ttnn.dram_prefetcher": {
         "00_1x1x64x64_bf16_ws-dram_6702a8": "dram_prefetcher sub-device managers need fast dispatch",
     },
     "ttnn.eq": {
         "03_1x1x32x32_i32_i-dram_c1ed36": "binary_ng Quasar gate: EQ i32 TILE with b i32 TILE, broadcast COL_B",
-        "04_2_bf16_i-dram_e10bc7": "binary_ng Quasar gate: EQ bf16 ROW_MAJOR with b bf16 ROW_MAJOR, broadcast NONE",
         "07_1x32_i32_i-dram_846562": "binary_ng Quasar gate: EQ i32 TILE with b i32 TILE, broadcast ROW_A_COL_B",
     },
     "ttnn.eq_": {
@@ -309,14 +303,12 @@ XFAIL: dict[str, dict[str, str]] = {
         "03_1x1x56x32_bf16_hs-l1_014307": "Gen2 forbids self-looped DM DFB 'in_shard' (kernel 'reader')",
     },
     "ttnn.group_norm": {
-        "01_1x1x58x32_bf16_i-dram_7fe2eb": "group_norm with H*W not tile-aligned gives wrong output (PCC -0.14)",
         "00_1x1x64x32_bf16_i-dram_e5b16b": "group_norm use_welford=True is Wormhole/Blackhole only",
     },
     "ttnn.gt": {
         "01_32x32_i32_i-dram_b06536": "binary_ng Quasar gate: GT i32 TILE with b scalar, broadcast NONE",
     },
     "ttnn.le": {
-        "00_2_bf16_i-dram_93ac81": "binary_ng Quasar gate: LE bf16 ROW_MAJOR with b bf16 ROW_MAJOR, broadcast NONE",
         "03_1x1x1x32_f32_i-dram_2c6f04": "binary_ng Quasar gate: LE f32 TILE with b f32 TILE, broadcast ROW_A_COL_B",
     },
     "ttnn.linear": {
@@ -330,12 +322,6 @@ XFAIL: dict[str, dict[str, str]] = {
         "12_1x1x1x64_bf16_i-l1_c9f03e": "Quasar 1D matmul fuses only RELU (SILU is an SFPU activation)",
         "18_1x1x1x32_mxfp8_ws-l1_431a89": "MXFP8 output magnitude 0.968x the reference (outside 1 +/- 0.02)",
         "19_1x1x16x64_mxfp8_ws-l1_4c5a9f": "1D matmul: local DFB cb_in0 has a producer but no consumer on an idle node",
-    },
-    "ttnn.logical_and": {
-        "00_2_bf16_i-dram_aa81c2": "binary_ng Quasar gate: LOGICAL_AND bf16 ROW_MAJOR with b bf16 ROW_MAJOR, broadcast NONE",
-    },
-    "ttnn.logical_or": {
-        "00_2_bf16_i-dram_40980b": "binary_ng Quasar gate: LOGICAL_OR bf16 ROW_MAJOR with b bf16 ROW_MAJOR, broadcast NONE",
     },
     "ttnn.matmul": {
         "00_1x1x32x64_bf16_ws-l1_9115e4": _DMK,
@@ -356,15 +342,8 @@ XFAIL: dict[str, dict[str, str]] = {
         "00_7e8363": "Gen2 forbids self-looped DM DFB 'fill_value_writer' (kernel 'writer')",
     },
     "ttnn.multiply": {
-        "00_2_bf16_i-dram_29d9ea": "binary_ng Quasar gate: MUL bf16 ROW_MAJOR with b scalar, broadcast NONE",
         "07_32x32_i32_i-dram_079011": "binary_ng Quasar gate: MUL i32 TILE with b scalar, broadcast NONE",
-        "16_1x2x32x32_bf16_i-dram_170f64": "binary_ng Quasar gate: MUL bf16 ROW_MAJOR with b bf16 ROW_MAJOR, broadcast NONE",
-        "17_32x32_bf16_i-dram_5d3465": "binary_ng Quasar gate: MUL bf16 ROW_MAJOR with b bf16 ROW_MAJOR, broadcast NONE",
-        "18__f32_i-dram_3b66ff": "binary_ng Quasar gate: MUL f32 ROW_MAJOR with b f32 ROW_MAJOR, broadcast NONE",
         "23_32x32_bf16_i-dram_1372ec": "binary_ng Quasar gate: MUL bf16 TILE with b bf16 TILE, broadcast NONE",
-        "38_1x1x1x32_bf16_i-dram_679328": "binary_ng Quasar gate: MUL bf16 TILE with b f32 TILE, broadcast NONE",
-        "47_1x2x2x8x32_bf16_i-dram_cc8037": "binary_ng Quasar gate: MUL bf16 TILE with b f32 TILE, broadcast ROW_B",
-        "48_1x1x2x2x32_bf16_i-dram_3f6b6a": "binary_ng Quasar gate: MUL bf16 TILE with b f32 TILE, broadcast ROW_B",
     },
     "ttnn.pad": {
         "00_1x18_u32_i-dram_49077a": "DFB 'data_in' format UInt32 unsupported on Quasar",
@@ -517,13 +496,8 @@ XFAIL: dict[str, dict[str, str]] = {
         "*": _BLACKHOLE_ONLY,
     },
     "ttnn.subtract": {
-        "00_32x32_bf16_i-dram_9da836": "binary_ng gate rejects SUB with a ROW_MAJOR input and a scalar",
         "03_8_i32_i-dram_10f7e0": "binary_ng gate rejects SUB with an INT32 input and a scalar",
         "04_19_u32_i-dram_50ea45": "binary_ng gate rejects SUB with a UINT32 input and a scalar",
-        "06_1x2_bf16_i-dram_d495ec": "binary_ng gate rejects SUB with ROW_MAJOR inputs",
-        "08_1x1x1x1x32_bf16_i-dram_008423": "binary_ng gate rejects SUB with mixed bf16/float32 inputs",
-        "11_1x1x2x2x32_bf16_i-dram_b04b97": "binary_ng gate rejects SUB with mixed bf16/float32 inputs (ROW_B broadcast)",
-        "12_1x1x1x32_f32_i-dram_2329f8": "binary_ng gate rejects SUB with ROW_MAJOR float32 inputs (SCALAR_B broadcast)",
     },
     "ttnn.swiglu": {
         "00_1x2x1x64_bf16_i-dram_72239f": _DMK,
