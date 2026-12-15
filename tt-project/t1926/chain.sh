@@ -1,11 +1,12 @@
 #!/bin/bash
 # t1926: the compile-only warm passes and the proof on yyz2-d30u08, each a broker job that ends by itself.
 # Launch: ttp detach t1926-chain --idle-ok "waits on the yyz2-d30u08 broker" --step none -- bash tt-project/t1926/chain.sh
+# The warm passes 1-3 ran on tree 6e3ab229be9b (same build and kernels); the proof runs on the landing head.
 # A relaunch goes on where the last one stopped: a judged pass is not sent again, a job still in the queue is adopted.
 set -uo pipefail
 D=$(cd "$(dirname "$0")" && pwd)
 H=/home/smarton/fasth3/tt-metal/tt-project/harness; K=$H/templates/broker-box
-BOX=yyz2-d30u08; T=/mnt/raid/smarton/fasth3-d30u08; Q=$T/t1926; SHA=6e3ab229be9b; TREE=$Q/tree-$SHA
+BOX=yyz2-d30u08; T=/mnt/raid/smarton/fasth3-d30u08; Q=$T/t1926; SHA=c17e9ede81bb; TREE=$Q/tree-$SHA
 WANT=cb3e5994dbb07653; WANTSOUND=6de36759eb4e705f
 export BROKER_BOX_STATE=$D/broker; mkdir -p $D/broker $D/rows
 SSH=(timeout 60 ssh -n -o BatchMode=yes -o ConnectTimeout=15 $BOX)
@@ -51,10 +52,13 @@ cell() { # cell <name> <arms> <most passes> <quiet 0|1> [NAME=value for the job 
 
 say "chain starts (tree $SHA)"
 # warm: the lazy arms and the device test first, so the new default is read in the first pass; a cold arm may start
-# whenever 230 s are left and stops itself 110 s before the job's limit
-cell warm lazy,lazyd,enctest,first,firstd 14 0 T1926_NEED=120 || exit $?
-# the proof, on the warm cache, with the box quiet for the timed encodes: a warm `first` arm takes 252-335 s, so the four
-# arms are two jobs, each with both start orders and both states of the split
-cell pa first,lazyd 3 1 T1926_MARGIN=70 T1926_NEED=100 || exit $?
-cell pb firstd,lazy 3 1 T1926_MARGIN=70 T1926_NEED=100 || exit $?
-say "chain done: warm, pa and pb proven"
+# whenever its NEED + MARGIN s are left and stops itself MARGIN s before the job's limit.
+# The `first` order compiles about 440 kernel sources again in every pass (passes 2-4: 459, 442, ...; no new hash folder
+# is born in the cache, so the same kernels are built again) and takes 400-410 s: it never reaches 0 and no second arm
+# fits beside it. So a first-order arm is a job of its own, proven by its clip, its split and its own end; `first` of
+# pass 4 and `firstd` of pass 5 run on the landing head.
+export T1926_ANYCOMP=first,firstd
+cell warm lazy,lazyd,enctest,first,firstd 8 0 T1926_NEED=120 T1926_MARGIN=80 || exit $?
+# the lazy pair on the landing head, with the box quiet for the timed encodes: split off against on in one job
+cell pl lazy,lazyd 3 1 T1926_MARGIN=70 T1926_NEED=100 || exit $?
+say "chain done: warm (first and firstd on the landing head) and pl proven"

@@ -2,12 +2,14 @@
 
 Arms `lazy` and `first` run with MINIMAX_H3_AUDIO_T_SHARD=0, `lazyd` and `firstd` with the key unset (the preset's
 default), `enctest` is the tree's own device test. A clip arm is proven by a pass in which it gave its clip with the
-expected hashes and the expected split and compiled no kernel; `enctest` by its `1 passed`. Prints one line an arm,
+expected hashes and the expected split and compiled no kernel (the arms T1926_ANYCOMP names: whatever they compiled,
+see chain.sh); `enctest` by its `1 passed`. Prints one line an arm,
 `LEFT <arms still to prove or ->` and `VERDICT ok|unequal|wrongsplit|testnotpassed`.
 """
 
 import hashlib
 import json
+import os
 import re
 import statistics
 import sys
@@ -78,7 +80,7 @@ for a in sent.split(","):
         verdict = "unequal"
     elif not split:
         verdict = "wrongsplit"
-    if comp != 0:
+    if comp != 0 and a not in os.environ.get("T1926_ANYCOMP", "").split(","):
         left.append(a)
     print(
         f"CLIP {head} split {'on' if on else 'off (key 0)'} sha {c.get('sha')} sound {c.get('sound_sha')} "

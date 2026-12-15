@@ -1,0 +1,9 @@
+CLIP warm p1 arm lazy split off (key 0) sha cb3e5994dbb07653 sound 6de36759eb4e705f EQUAL encoder_t_sharded False t_factor [1] as expected wall_s 46.6 arm_s 105 kernels compiled 0
+TRY warm p1 arm lazy new-voice encode_s [0.69, 0.685, 0.689, 0.688, 0.682, 0.694] median after the first 0.688 load_s [0.0, 0.0, 0.0, 0.0, 0.0, 0.0] lat 18d42b546302
+CLIP warm p1 arm lazyd split on sha cb3e5994dbb07653 sound 6de36759eb4e705f EQUAL encoder_t_sharded True t_factor [8] as expected wall_s 53.7 arm_s 104 kernels compiled 0
+TRY warm p1 arm lazyd new-voice encode_s [0.169, 0.163, 0.121, 0.135, 0.128, 0.156] median after the first 0.135 load_s [0.0, 0.0, 0.0, 0.0, 0.0, 0.0] lat 18d42b546302
+TEST warm p1 arm enctest 1 passed after 84 s, kernels compiled 210 | unsharded 0.7301 s; time_sharded 0.2540 s
+WARM warm p1 arm first stopped itself after 132.7 s, kernels compiled 215
+WARM warm p1 arm firstd did not run, kernels compiled ?
+LEFT first,firstd
+VERDICT ok

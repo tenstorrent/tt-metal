@@ -2,7 +2,7 @@
 # t1926: stage the tree of the land head and the job files on yyz2-d30u08 (copies only; no device). usage: stage.sh
 set -euo pipefail
 D=$(cd "$(dirname "$0")" && pwd); R=$(cd $D/../.. && pwd)
-BOX=yyz2-d30u08; T=/mnt/raid/smarton/fasth3-d30u08; Q=$T/t1926; C=6e3ab229be9b; L=$R/tmp/stage
+BOX=yyz2-d30u08; T=/mnt/raid/smarton/fasth3-d30u08; Q=$T/t1926; C=c17e9ede81bb; L=$R/tmp/stage
 RS=(nice -n 19 rsync -a --partial --timeout=120 --rsync-path="nice -n 19 ionice -c3 rsync" -e "ssh -o BatchMode=yes -o ConnectTimeout=15")
 SSH=(ssh -n -o BatchMode=yes -o ConnectTimeout=15 $BOX)
 rm -rf $L; mkdir -p $L/tree-$C

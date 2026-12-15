@@ -1,0 +1,52 @@
+{"arm": "lazy", "setup": "lazy", "req": "voice", "model": "lx", "task": "ref2va", "trace": false, "mesh": "serving", "kind": "pipeline", "trace_audio": true, "trace_denoise": false, "adaln_precompute": true, "adaln_curve": false, "key": null, "audio_t_shard": false, "shard_key": "0", "load_s": 26.1}
+{"arm": "lazy", "setup": "lazy", "req": "voice", "model": "lx", "task": "ref2va", "trace": false, "mesh": "serving", "kind": "norm1", "pc_before": 397, "pc_after": 398, "args": 0, "kwargs": {"dynamic_weight": "Tensor", "dynamic_bias": "Tensor", "dynamic_weight_includes_static": true, "dynamic_tile_row_map": "Tensor"}, "eps": 1e-05, "mesh_axis": 0, "fold": true, "dynamic_length": false, "gathers": 20, "projections": 1, "read_s": 10.4}
+{"arm": "lazy", "setup": "lazy", "req": "voice", "model": "lx", "task": "ref2va", "trace": false, "mesh": "serving", "kind": "clip", "wall_s": 46.6, "frames": [243, 1152, 1344], "sha": "cb3e5994dbb07653", "sound": [1, 2, 324000], "sound_sha": "6de36759eb4e705f", "adaln_precompute_end": true, "steps": 5, "reqenv": {}, "calls": {}, "pc_end": 722, "read_s": 10.4, "encoder_t_sharded": false}
+{"arm": "lazy", "setup": "lazy", "req": "voice", "model": "lx", "task": "ref2va", "trace": false, "mesh": "serving", "kind": "try", "i": 0, "voice": "female0", "load_s": 0.0, "encode_s": 0.69, "lat_sha": "231f7907efbd29ec", "encoder_t_sharded": false}
+{"arm": "lazy", "setup": "lazy", "req": "voice", "model": "lx", "task": "ref2va", "trace": false, "mesh": "serving", "kind": "try", "i": 1, "voice": "female6", "load_s": 0.0, "encode_s": 0.685, "lat_sha": "5e96ecb1b92021df", "encoder_t_sharded": false}
+{"arm": "lazy", "setup": "lazy", "req": "voice", "model": "lx", "task": "ref2va", "trace": false, "mesh": "serving", "kind": "try", "i": 2, "voice": "male1", "load_s": 0.0, "encode_s": 0.689, "lat_sha": "80983bc7c7f8cdef", "encoder_t_sharded": false}
+{"arm": "lazy", "setup": "lazy", "req": "voice", "model": "lx", "task": "ref2va", "trace": false, "mesh": "serving", "kind": "try", "i": 3, "voice": "female0", "load_s": 0.0, "encode_s": 0.688, "lat_sha": "f5d91b286ac5592c", "encoder_t_sharded": false}
+{"arm": "lazy", "setup": "lazy", "req": "voice", "model": "lx", "task": "ref2va", "trace": false, "mesh": "serving", "kind": "try", "i": 4, "voice": "female6", "load_s": 0.0, "encode_s": 0.682, "lat_sha": "f4bf30614bfd4dbf", "encoder_t_sharded": false}
+{"arm": "lazy", "setup": "lazy", "req": "voice", "model": "lx", "task": "ref2va", "trace": false, "mesh": "serving", "kind": "try", "i": 5, "voice": "male1", "load_s": 0.0, "encode_s": 0.694, "lat_sha": "59fc4ae301d82734", "encoder_t_sharded": false}
+{"arm": "lazyd", "setup": "lazy", "req": "voice", "model": "lx", "task": "ref2va", "trace": false, "mesh": "serving", "kind": "pipeline", "trace_audio": true, "trace_denoise": false, "adaln_precompute": true, "adaln_curve": false, "key": null, "audio_t_shard": true, "shard_key": null, "load_s": 24.3}
+{"arm": "lazyd", "setup": "lazy", "req": "voice", "model": "lx", "task": "ref2va", "trace": false, "mesh": "serving", "kind": "norm1", "pc_before": 445, "pc_after": 446, "args": 0, "kwargs": {"dynamic_weight": "Tensor", "dynamic_bias": "Tensor", "dynamic_weight_includes_static": true, "dynamic_tile_row_map": "Tensor"}, "eps": 1e-05, "mesh_axis": 0, "fold": true, "dynamic_length": false, "gathers": 20, "projections": 1, "read_s": 11.3}
+{"arm": "lazyd", "setup": "lazy", "req": "voice", "model": "lx", "task": "ref2va", "trace": false, "mesh": "serving", "kind": "clip", "wall_s": 53.7, "frames": [243, 1152, 1344], "sha": "cb3e5994dbb07653", "sound": [1, 2, 324000], "sound_sha": "6de36759eb4e705f", "adaln_precompute_end": true, "steps": 5, "reqenv": {}, "calls": {}, "pc_end": 769, "read_s": 11.3, "encoder_t_sharded": true}
+{"arm": "lazyd", "setup": "lazy", "req": "voice", "model": "lx", "task": "ref2va", "trace": false, "mesh": "serving", "kind": "try", "i": 0, "voice": "female0", "load_s": 0.0, "encode_s": 0.169, "lat_sha": "231f7907efbd29ec", "encoder_t_sharded": true}
+{"arm": "lazyd", "setup": "lazy", "req": "voice", "model": "lx", "task": "ref2va", "trace": false, "mesh": "serving", "kind": "try", "i": 1, "voice": "female6", "load_s": 0.0, "encode_s": 0.163, "lat_sha": "5e96ecb1b92021df", "encoder_t_sharded": true}
+{"arm": "lazyd", "setup": "lazy", "req": "voice", "model": "lx", "task": "ref2va", "trace": false, "mesh": "serving", "kind": "try", "i": 2, "voice": "male1", "load_s": 0.0, "encode_s": 0.121, "lat_sha": "80983bc7c7f8cdef", "encoder_t_sharded": true}
+{"arm": "lazyd", "setup": "lazy", "req": "voice", "model": "lx", "task": "ref2va", "trace": false, "mesh": "serving", "kind": "try", "i": 3, "voice": "female0", "load_s": 0.0, "encode_s": 0.135, "lat_sha": "f5d91b286ac5592c", "encoder_t_sharded": true}
+{"arm": "lazyd", "setup": "lazy", "req": "voice", "model": "lx", "task": "ref2va", "trace": false, "mesh": "serving", "kind": "try", "i": 4, "voice": "female6", "load_s": 0.0, "encode_s": 0.128, "lat_sha": "f4bf30614bfd4dbf", "encoder_t_sharded": true}
+{"arm": "lazyd", "setup": "lazy", "req": "voice", "model": "lx", "task": "ref2va", "trace": false, "mesh": "serving", "kind": "try", "i": 5, "voice": "male1", "load_s": 0.0, "encode_s": 0.156, "lat_sha": "59fc4ae301d82734", "encoder_t_sharded": true}
+{"arm": "first", "setup": "first", "req": "voice", "model": "lx", "task": "ref2va", "trace": false, "mesh": "serving", "kind": "pipeline", "trace_audio": true, "trace_denoise": false, "adaln_precompute": true, "adaln_curve": false, "key": null, "audio_t_shard": false, "shard_key": "0", "load_s": 23.2}
+{"arm": "first", "setup": "first", "req": "voice", "model": "lx", "task": "ref2va", "trace": false, "mesh": "serving", "kind": "warm_stop", "after_s": 132.7}
+job1926 tree 6e3ab229be9b build build-91b739f8f40b arms lazy,lazyd,enctest,first,firstd req voice mesh serving model lx left 540 s load 13.33
+=== arm lazy rc 0 after 105 s (share 540 s) log /mnt/raid/smarton/fasth3-d30u08/t1926/out/warm-p1/run-lazy-1214-185512.log
+models.tt_dit.pipelines.minimax_h3.pipeline_minimax_h3:_host_log:1610 - building the audio encoder (ref2va reference soundtracks, t_factor=1)
+models.tt_dit.utils.cache:_split_loading:466 - split load minimax-h3/vae_decoder_t7_h16_w16_pxdenorm: 145 tensors split (4620 MiB per chip, 1.53 s), 224 plain, 0 failed
+models.tt_dit.utils.cache:_split_loading:466 - split load minimax-h3/vae_encoder_t1_h256_w256_taps1_pxnorm_cin14c8c9dc: 13 tensors split (202 MiB per chip, 0.37 s), 153 plain, 0 failed
+=================== 1 passed, 3 warnings in 89.74s (0:01:29) ===================
+JIT cache stats lazy: 2306/2306 hits (100.0%) [2306 cached, 13765 build-once dedup, 0 merged artifacts, 0 merged genfile
+=================== 1 passed, 3 warnings in 89.74s (0:01:29) ===================
+=== arm lazyd rc 0 after 104 s (share 435 s) log /mnt/raid/smarton/fasth3-d30u08/t1926/out/warm-p1/run-lazyd-1214-185657.log
+models.tt_dit.pipelines.minimax_h3.pipeline_minimax_h3:_host_log:1610 - building the audio encoder (ref2va reference soundtracks, t_factor=8)
+models.tt_dit.utils.cache:_split_loading:466 - split load minimax-h3/vae_decoder_t7_h16_w16_pxdenorm: 145 tensors split (4620 MiB per chip, 1.62 s), 224 plain, 0 failed
+models.tt_dit.utils.cache:_split_loading:466 - split load minimax-h3/vae_encoder_t1_h256_w256_taps1_pxnorm_cin14c8c9dc: 13 tensors split (202 MiB per chip, 0.33 s), 153 plain, 0 failed
+=================== 1 passed, 3 warnings in 88.52s (0:01:28) ===================
+JIT cache stats lazyd: 2309/2309 hits (100.0%) [2309 cached, 16460 build-once dedup, 0 merged artifacts, 0 merged genfil
+=================== 1 passed, 3 warnings in 88.52s (0:01:28) ===================
+=== arm enctest rc 0 after 84 s (share 331 s) log /mnt/raid/smarton/fasth3-d30u08/t1926/out/warm-p1/run-enctest-1214-185841.log
+models.tt_dit.pipelines.minimax_h3.pipeline_minimax_h3:_host_log:1610 - building the audio encoder (ref2va reference soundtracks, t_factor=1)
+models.tt_dit.tests.models.minimax_h3.test_audio_minimax_h3:test_audio_encode_as_the_pipeline_builds_it:912 - PERF audio_encode pipeline build unsharded: 0.7301 s
+models.tt_dit.pipelines.minimax_h3.pipeline_minimax_h3:_host_log:1610 - building the audio encoder (ref2va reference soundtracks, t_factor=8)
+models.tt_dit.tests.models.minimax_h3.test_audio_minimax_h3:test_audio_encode_as_the_pipeline_builds_it:912 - PERF audio_encode pipeline build time_sharded: 0.2540 s
+models.tt_dit.tests.models.minimax_h3.test_audio_minimax_h3:test_audio_encode_as_the_pipeline_builds_it:922 - PERF audio_encode pipeline build: time-sharded mean PSNR vs unsharded inf dB
+================= 1 passed, 20 deselected in 72.10s (0:01:12) ==================
+JIT cache stats enctest: 812/1022 hits (79.5%) [812 cached, 3524 build-once dedup, 0 merged artifacts, 0 merged genfiles
+================= 1 passed, 20 deselected in 72.10s (0:01:12) ==================
+=== arm first rc 0 after 149 s (share 247 s) log /mnt/raid/smarton/fasth3-d30u08/t1926/out/warm-p1/run-first-1214-190005.log
+models.tt_dit.pipelines.minimax_h3.pipeline_minimax_h3:_host_log:1610 - building the audio encoder (ref2va reference soundtracks, t_factor=1)
+models.tt_dit.utils.cache:_split_loading:466 - split load minimax-h3/vae_decoder_t7_h16_w16_pxdenorm: 145 tensors split (4620 MiB per chip, 1.26 s), 224 plain, 0 failed
+======================== 1 passed in 133.38s (0:02:13) =========================
+JIT cache stats first: 1982/2197 hits (90.2%) [1982 cached, 48800 build-once dedup, 0 merged artifacts, 0 merged genfile
+======================== 1 passed in 133.38s (0:02:13) =========================
+job1926: arm first stopped itself at its limit; later arms not started
+job1926 ends after 442 s load 30.39

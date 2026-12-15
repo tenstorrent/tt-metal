@@ -1,0 +1,20 @@
+{"arm": "first", "setup": "first", "req": "voice", "model": "lx", "task": "ref2va", "trace": false, "mesh": "serving", "kind": "pipeline", "trace_audio": true, "trace_denoise": false, "adaln_precompute": true, "adaln_curve": false, "key": null, "audio_t_shard": false, "shard_key": "0", "load_s": 25.8}
+{"arm": "first", "setup": "first", "req": "voice", "model": "lx", "task": "ref2va", "trace": false, "mesh": "serving", "kind": "traces", "at_s": 314.6}
+{"arm": "first", "setup": "first", "req": "voice", "model": "lx", "task": "ref2va", "trace": false, "mesh": "serving", "kind": "norm1", "pc_before": 2613, "pc_after": 2614, "args": 0, "kwargs": {"dynamic_weight": "Tensor", "dynamic_bias": "Tensor", "dynamic_weight_includes_static": true, "dynamic_tile_row_map": "Tensor"}, "eps": 1e-05, "mesh_axis": 0, "fold": true, "dynamic_length": false, "gathers": 2, "projections": 8, "read_s": 10.1}
+{"arm": "first", "setup": "first", "req": "voice", "model": "lx", "task": "ref2va", "trace": false, "mesh": "serving", "kind": "clip", "wall_s": 52.5, "frames": [243, 1152, 1344], "sha": "cb3e5994dbb07653", "sound": [1, 2, 324000], "sound_sha": "6de36759eb4e705f", "adaln_precompute_end": false, "steps": 5, "reqenv": {}, "calls": {}, "pc_end": 2730, "read_s": 10.1, "encoder_t_sharded": false}
+{"arm": "first", "setup": "first", "req": "voice", "model": "lx", "task": "ref2va", "trace": false, "mesh": "serving", "kind": "try", "i": 0, "voice": "female0", "load_s": 0.0, "encode_s": 0.696, "lat_sha": "231f7907efbd29ec", "encoder_t_sharded": false}
+{"arm": "first", "setup": "first", "req": "voice", "model": "lx", "task": "ref2va", "trace": false, "mesh": "serving", "kind": "try", "i": 1, "voice": "female6", "load_s": 0.0, "encode_s": 0.686, "lat_sha": "5e96ecb1b92021df", "encoder_t_sharded": false}
+{"arm": "first", "setup": "first", "req": "voice", "model": "lx", "task": "ref2va", "trace": false, "mesh": "serving", "kind": "try", "i": 2, "voice": "male1", "load_s": 0.0, "encode_s": 0.697, "lat_sha": "80983bc7c7f8cdef", "encoder_t_sharded": false}
+{"arm": "first", "setup": "first", "req": "voice", "model": "lx", "task": "ref2va", "trace": false, "mesh": "serving", "kind": "try", "i": 3, "voice": "female0", "load_s": 0.0, "encode_s": 0.686, "lat_sha": "f5d91b286ac5592c", "encoder_t_sharded": false}
+{"arm": "first", "setup": "first", "req": "voice", "model": "lx", "task": "ref2va", "trace": false, "mesh": "serving", "kind": "try", "i": 4, "voice": "female6", "load_s": 0.0, "encode_s": 0.702, "lat_sha": "f4bf30614bfd4dbf", "encoder_t_sharded": false}
+{"arm": "first", "setup": "first", "req": "voice", "model": "lx", "task": "ref2va", "trace": false, "mesh": "serving", "kind": "try", "i": 5, "voice": "male1", "load_s": 0.0, "encode_s": 0.695, "lat_sha": "59fc4ae301d82734", "encoder_t_sharded": false}
+job1926 tree 6e3ab229be9b build build-91b739f8f40b arms first,firstd req voice mesh serving model lx left 540 s load 29.89
+=== arm first rc 0 after 400 s (share 540 s) log /mnt/raid/smarton/fasth3-d30u08/t1926/out/warm-p2/run-first-1214-190837.log
+models.tt_dit.pipelines.minimax_h3.pipeline_minimax_h3:_host_log:1610 - building the audio encoder (ref2va reference soundtracks, t_factor=1)
+models.tt_dit.utils.cache:_split_loading:466 - split load minimax-h3/vae_decoder_t7_h16_w16_pxdenorm: 145 tensors split (4620 MiB per chip, 1.65 s), 224 plain, 0 failed
+models.tt_dit.utils.cache:_split_loading:466 - split load minimax-h3/vae_encoder_t1_h256_w256_taps1_pxnorm_cin14c8c9dc: 13 tensors split (202 MiB per chip, 1.10 s), 153 plain, 0 failed
+================== 1 passed, 3 warnings in 382.79s (0:06:22) ===================
+JIT cache stats first: 4517/4976 hits (90.8%) [4517 cached, 86618 build-once dedup, 0 merged artifacts, 0 merged genfile
+================== 1 passed, 3 warnings in 382.79s (0:06:22) ===================
+job1926: arm firstd has only 140 s of 120 + 110; not started
+job1926 ends after 400 s load 33.88
