@@ -111,6 +111,22 @@ For all ordinary traffic cases each rank stops connecting its local ports at the
 return, `Connected` combines every rank's result across both domains before admitting traffic. The event deadline
 allows an additional 35 seconds per selected cable for a peer's connect and abort calls. The job timeout still applies.
 
+### Recovery after an idle failure
+
+Run one of these cases with one rank and one full mesh per domain. Both sides first verify traffic and finish
+all queued work. The MPI hosts remain alive. Domain 1 simulates the failure by default. Append `Reverse` to
+make domain 0 fail instead.
+
+| `TEST` | Failed domain before survivor cleanup |
+| --- | --- |
+| `InterDomainRecovery.IdleCrash` | Leaves the routers serving without sending a disconnect marker. |
+| `InterDomainRecovery.IdleForce` | Invokes peer cleanup on its own mesh. |
+| `InterDomainRecovery.IdleClose` | Closes its mesh without a graceful disconnect. |
+
+The survivor checks cleanup on every selected port. On multi-chip meshes the host supplies the missing marker
+counts. The failed side stays closed during the survivor transfer, then reopens for fresh bidirectional traffic
+and graceful disconnect. A single-chip survivor checks recovery and reconnect only.
+
 ### Cleanup tests
 
 Run one `InterDomainCleanup` case per job. These cases pause routers, inject requests or alter counters, so

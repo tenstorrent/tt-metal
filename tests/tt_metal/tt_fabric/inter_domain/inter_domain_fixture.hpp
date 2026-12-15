@@ -127,6 +127,12 @@ protected:
     // Both domains rebuild the cable and receive maps before connecting the current pair of epochs.
     void exchange_with_peer(bool expect_idle = true);
 
+    // Force the full peer set and verify the affected routers and their recorded drop counts.
+    void cleanup_all() const;
+
+    // Check for a confirmed wave on all selected routers, including ones confirmed by an earlier call.
+    void expect_confirmed() const;
+
     // Collective on the live domain. The receiver verifies the session payload before the peer may reopen.
     void verify_survivor_traffic(uint32_t round) const;
 

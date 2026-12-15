@@ -184,25 +184,6 @@ protected:
         return out;
     }
 
-    // Check for a confirmed wave on all selected routers, including ones confirmed by an earlier call.
-    void expect_confirmed() const {
-        for (size_t i : selected_) {
-            const auto c = get_inter_domain_control(ports_[i]);
-            ASSERT_EQ(c.state, InterDomainState::DRAIN) << ports_[i].node;
-            ASSERT_EQ(c.peer_domain_id, peer_domain_) << ports_[i].node;
-            ASSERT_EQ(c.marker_target, chips_.size()) << ports_[i].node << ": one count per chip";
-            ASSERT_EQ(c.marker_count, c.marker_target) << ports_[i].node << ": drain not confirmed";
-            ASSERT_EQ(c.confirmed_sender_drained_packets, c.sender_drained_packets) << ports_[i].node;
-            ASSERT_EQ(c.confirmed_drained_packets, c.drained_packets) << ports_[i].node;
-        }
-    }
-
-    // Force the full peer set and verify the affected routers and their recorded drop counts.
-    void cleanup_all() const {
-        EXPECT_EQ(keys(cleanup(*mesh_, ports_, peer_domain_)), selected_keys(selected_));
-        expect_confirmed();
-    }
-
     // Park or resume selected routers, failing if any transition takes more than five seconds.
     void set_routers(const std::vector<size_t>& cables, RouterCommand command) const {
         FabricCommandInterface routers(MetalContext::instance().get_control_plane());

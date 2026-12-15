@@ -457,6 +457,43 @@ void InterDomainFixture::exchange_with_peer(bool expect_idle) {
     }
 }
 
+void InterDomainFixture::cleanup_all() const {
+    std::vector<InterDomainPort> ports;
+    for (const auto& [_, cable] : cables_) {
+        ASSERT_TRUE(cable.port.has_value()) << "missing local port for ASIC " << cable.exit.asic;
+        ports.push_back(*cable.port);
+    }
+    const auto affected = cleanup(*mesh_, ports, peer_domain_);
+    ASSERT_EQ(affected.size(), ports.size()) << "domain " << domain_ << " expected cleanup on every cable";
+    for (const auto& port : ports) {
+        ASSERT_TRUE(std::ranges::any_of(
+            affected, [&](const auto& other) { return other.node == port.node && other.eth_chan == port.eth_chan; }))
+            << "cleanup missed " << port.node << " channel " << port.eth_chan;
+    }
+    expect_confirmed();
+    log_info(
+        tt::LogTest,
+        "domain {} sequence {} confirmed cleanup of {} ports",
+        domain_,
+        protocol_.sequence,
+        affected.size());
+}
+
+void InterDomainFixture::expect_confirmed() const {
+    for (const auto& [_, cable] : cables_) {
+        ASSERT_TRUE(cable.port.has_value()) << "missing local port for ASIC " << cable.exit.asic;
+        const auto& port = *cable.port;
+        const auto c = get_inter_domain_control(port);
+        ASSERT_EQ(c.state, InterDomainState::DRAIN) << port.node;
+        ASSERT_FALSE(inter_domain_request_pending(c.command, c.command_ack)) << port.node;
+        ASSERT_EQ(c.peer_domain_id, peer_domain_) << port.node;
+        ASSERT_EQ(c.marker_target, mesh_->num_devices()) << port.node << ": one count per chip";
+        ASSERT_EQ(c.marker_count, c.marker_target) << port.node << ": drain not confirmed";
+        ASSERT_EQ(c.confirmed_sender_drained_packets, c.sender_drained_packets) << port.node;
+        ASSERT_EQ(c.confirmed_drained_packets, c.drained_packets) << port.node;
+    }
+}
+
 void InterDomainFixture::verify_survivor_traffic(uint32_t round) const {
     ASSERT_TRUE(mesh_) << "domain " << domain_ << " has no survivor mesh";
     ASSERT_FALSE(local_rx_.empty()) << "domain " << domain_ << " has no receive chips";
@@ -1017,8 +1054,45 @@ protected:
             << protocol_.sequence << ", local epoch " << protocol_.epoch << ", peer epoch " << protocol_.peer_epoch;
     }
 
+    enum class Departure { Restart, Permanent, IdleCrash, IdleForce, IdleClose };
+
+    // Both hosts enter after traffic drains. A failed side stays unavailable until its survivor confirms cleanup.
+    void retire_peer(uint32_t leaving, Departure departure, uint32_t round) {
+        switch (departure) {
+            case Departure::Restart:
+            case Departure::Permanent:
+                if (domain_ == leaving) {
+                    protocol_.announce(Lifecycle::Leaving, Reply::None);
+                } else {
+                    await_peer(Lifecycle::Leaving);
+                }
+                disconnect_peer_domain(round);
+                return;
+            case Departure::IdleCrash: break;
+            case Departure::IdleForce:
+                if (domain_ == leaving) {
+                    cleanup_all();
+                }
+                break;
+            case Departure::IdleClose:
+                if (domain_ == leaving) {
+                    close_domain();
+                }
+                break;
+        }
+        protocol_.announce(Lifecycle::Hung);
+        if (domain_ != leaving) {
+            cleanup_all();
+        }
+        protocol_.announce(Lifecycle::Cleaned);
+    }
+
     // Each entry names the domain to close after a verified connection. A permanent departure ends the case.
-    void run_peer_restart(std::initializer_list<uint32_t> departures, bool permanent = false) {
+    void run_peer_restart(std::initializer_list<uint32_t> departures, Departure departure = Departure::Restart) {
+        const bool permanent = departure == Departure::Permanent;
+        if (!permanent && departure != Departure::Restart && *protocol_.world->size() != 2) {
+            GTEST_SKIP() << "peer cleanup requires one complete mesh per rank and one rank per domain";
+        }
         ASSERT_FALSE(std::empty(departures)) << "a restart requires a departing domain";
         ASSERT_TRUE(!permanent || departures.size() == 1) << "a permanent leave must end the case";
         protocol_.begin_attempt();
@@ -1027,14 +1101,11 @@ protected:
         for (uint32_t leaving : departures) {
             ASSERT_LT(leaving, 2u) << "departing domain must be 0 or 1";
             serve_traffic(Mode::Sanity, round);
+            retire_peer(leaving, departure, round);
             if (domain_ == leaving) {
-                protocol_.announce(Lifecycle::Leaving, Reply::None);
-            } else {
-                await_peer(Lifecycle::Leaving);
-            }
-            disconnect_peer_domain(round);
-            if (domain_ == leaving) {
-                close_domain();
+                if (mesh_) {
+                    close_domain();
+                }
                 protocol_.announce(Lifecycle::Down, Reply::None);
                 if (!permanent) {
                     await_peer(Lifecycle::Resume);
@@ -2064,6 +2135,18 @@ using InterDomainRecovery = InterDomain;
 
 TEST_F(InterDomainRecovery, PartialConnect) { run_partial_connect(); }
 
+TEST_F(InterDomainRecovery, IdleCrash) { run_peer_restart({1}, Departure::IdleCrash); }
+
+TEST_F(InterDomainRecovery, IdleCrashReverse) { run_peer_restart({0}, Departure::IdleCrash); }
+
+TEST_F(InterDomainRecovery, IdleForce) { run_peer_restart({1}, Departure::IdleForce); }
+
+TEST_F(InterDomainRecovery, IdleForceReverse) { run_peer_restart({0}, Departure::IdleForce); }
+
+TEST_F(InterDomainRecovery, IdleClose) { run_peer_restart({1}, Departure::IdleClose); }
+
+TEST_F(InterDomainRecovery, IdleCloseReverse) { run_peer_restart({0}, Departure::IdleClose); }
+
 TEST_F(InterDomain, Sanity) { run(Mode::Sanity); }
 
 TEST_F(InterDomain, RepeatedReconnect) {
@@ -2091,9 +2174,9 @@ TEST_F(InterDomain, LateJoin) { run_late_join(); }
 
 TEST_F(InterDomain, LateJoinReverse) { run_late_join(); }
 
-TEST_F(InterDomain, PermanentLeave) { run_peer_restart({0}, true); }
+TEST_F(InterDomain, PermanentLeave) { run_peer_restart({0}, Departure::Permanent); }
 
-TEST_F(InterDomain, PermanentLeaveReverse) { run_peer_restart({1}, true); }
+TEST_F(InterDomain, PermanentLeaveReverse) { run_peer_restart({1}, Departure::Permanent); }
 
 TEST_F(InterDomain, AllPairs) { run(Mode::AllPairs); }
 
