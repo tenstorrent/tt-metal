@@ -36,6 +36,7 @@
 // would then read.
 
 #include <cstdint>
+#include <type_traits>
 
 #include "api/dataflow/dataflow_api.h"
 #include "api/dataflow/noc.h"
@@ -123,8 +124,8 @@ static_assert(CHANNEL_TILES % CHUNK_TILES == 0, "the channels split into whole c
 // A shard's pages lie back to back in its L1, as corners c and c + 1 of a row do in the block, so
 // when a pass reads whole pages the two corners of one input row come in a single read, which
 // costs the reader less to issue than two.
+constexpr bool INPUT_IN_L1 = !input_args.is_dram;
 constexpr bool PAIR_CORNERS = INPUT_SHARDED && CHUNKS == 1 && input_page_nbytes == STICK_NBYTES;
-static_assert(!PAIR_CORNERS || STICK_NBYTES <= MEM_ZEROS_SIZE, "a paired gather zeros a stick in one read");
 
 // Tiles of geom_in_cb, per block, and of geom_kernel_cb, once, in compute's order: fp32
 // [row, kernel position].
@@ -140,6 +141,7 @@ constexpr uint32_t TILE_ELEMENTS = 32 * 32;
 
 static_assert(kernel_positions <= 32, "the geometry tiles hold one kernel position per column");
 static_assert((OFFSET_CLAMP & (OFFSET_CLAMP - 1)) == 0, "the offset clamp works on the bfloat16 exponent");
+static_assert(STICK_NBYTES <= MEM_ZEROS_SIZE, "a stick is zeroed in one read of the zero region");
 
 namespace {
 
@@ -172,15 +174,16 @@ inline uint32_t tile_element(uint32_t row, uint32_t col) {
     return ((row >> 4) * 2 + (col >> 4)) * 256 + (row & 15) * 16 + (col & 15);
 }
 
-// Zeros a stick with NoC reads of the core's zero region, which cost one read issue each where
-// storing the words would cost one store per word; corners outside the input are many on cores
-// whose rows lie along an image edge, and the slowest core sets the op's time.
-inline void zero_stick(uint32_t l1_addr) {
-    const uint64_t zeros = get_noc_addr(MEM_ZEROS_BASE);
-    for (uint32_t offset = 0; offset < STICK_NBYTES; offset += MEM_ZEROS_SIZE) {
-        const uint32_t nbytes = STICK_NBYTES - offset < MEM_ZEROS_SIZE ? STICK_NBYTES - offset : MEM_ZEROS_SIZE;
-        noc_async_read(zeros, l1_addr + offset, nbytes);
-    }
+// A read of nbytes of the core's input band at src_l1, kept out of line for an input in L1: inlined into the
+// per-corner gather next to the zero read, it slowed BEVFormer's interleaved-L1 layer4 call ~8%; out of line, a
+// call per read slows the small DRAM-interleaved shapes ~25%, so a DRAM input keeps the read inline.
+__attribute__((noinline)) void read_band(const Noc& noc, uint32_t src_l1, uint32_t dst_l1, uint32_t nbytes) {
+    noc.async_read<NocOptions::DEFAULT, NOC_MAX_BURST_SIZE>(
+        UnicastEndpoint{},
+        CoreLocalMem<uint32_t>(dst_l1),
+        nbytes,
+        {.noc_x = my_x[noc_index], .noc_y = my_y[noc_index], .addr = src_l1},
+        {});
 }
 
 inline uint32_t valid_rows_of(uint32_t block, uint32_t num_rows) {
@@ -226,6 +229,10 @@ void kernel_main() {
     const auto bias_acc = TensorAccessor(bias_args, bias_addr, tile_nbytes);
 
     Noc noc;
+    // The core's own L1 as a NoC source: the zero region, read in place of a corner outside the input, and the band.
+    const UnicastEndpoint own_l1;
+    const noc_traits_t<UnicastEndpoint>::src_args_type zeros{
+        .noc_x = my_x[noc_index], .noc_y = my_y[noc_index], .addr = MEM_ZEROS_BASE};
     CircularBuffer corner_block_cb(corner_block_cb_index);
     CircularBuffer scalar_tile_cb(scalar_tile_cb_index);
     CircularBuffer geom_in_cb(geom_in_cb_index);
@@ -388,22 +395,29 @@ void kernel_main() {
     uint32_t band_b_l1 = 0;
 
     // A sharded input's own shard and its two neighbours hold nearly every corner. Their pages lie
-    // back to back from a base the accessor resolves once here, so a corner in them costs an add
+    // back to back in a shard the accessor resolves once here, so a corner in them costs an add
     // rather than an accessor lookup. Corners in the previous shard go over NoC 0 and in the next over
     // NoC 1, so each neighbour's reads take that neighbour's short NoC direction.
     const uint32_t shard_first = core_start_block * TILE_ROWS;
     const uint32_t prev_first = shard_first - INPUT_SHARD_PAGES;
     const uint32_t next_first = shard_first + INPUT_SHARD_PAGES;
-    uint64_t own_base = 0, prev_base = 0, next_base = 0;
-    if constexpr (INPUT_SHARDED) {
-        own_base = get_noc_addr(input_addr);
-        if (core_start_block != 0) {
-            prev_base = input_acc.get_noc_addr(prev_first, 0, 0);
+    const bool has_prev = core_start_block != 0;
+    const bool has_next = next_first < num_rows;
+    const ShardView input_shards(input_acc);
+    // The shard holding page first_page, on read_noc. An interleaved input has no shards; its accessor
+    // stands in so that the sharded reads, which it never takes, still compile.
+    auto resolve_shard = [&](uint32_t first_page, uint8_t read_noc) {
+        if constexpr (INPUT_SHARDED) {
+            return input_shards.shard(first_page / INPUT_SHARD_PAGES, read_noc);
+        } else {
+            return input_acc;
         }
-        if (next_first < num_rows) {
-            next_base = input_acc.get_noc_addr(next_first, 0, 1);
-        }
-    }
+    };
+    // A core without blocks reads no corners; its lookups only need to name shards that exist.
+    const uint32_t own_first = core_num_blocks != 0 ? shard_first : 0;
+    const auto own_shard = resolve_shard(own_first, noc_index);
+    const auto prev_shard = resolve_shard(has_prev ? prev_first : own_first, 0);
+    const auto next_shard = resolve_shard(has_next ? next_first : own_first, 1);
 
     // A block's C_out-wide output, which compute hands over once the block is through its last pass.
     auto write_output = [&](uint32_t block) {
@@ -535,9 +549,13 @@ void kernel_main() {
                 // Corner c of row r, nbytes of it and of the corners after it in the same input row.
                 auto gather = [&](uint32_t c, uint32_t r, uint32_t nbytes) {
                     const uint32_t dst_l1 = block_l1 + r * BLOCK_ROW_NBYTES + c * STICK_NBYTES;
-                    // A zero weight also marks a corner outside the input, whose page is not one.
+                    const CoreLocalMem<uint32_t> dst(dst_l1);
+                    // A zero weight also marks a corner outside the input, whose page is not one. The
+                    // zero is a NoC read of the core's zero region, one issue where stores would take
+                    // one per word: corners outside the input are many on cores whose rows lie along
+                    // an image edge, and the slowest core sets the op's time.
                     if (((present[c] >> r) & 1) == 0) {
-                        zero_stick(dst_l1);
+                        noc.async_read<NocOptions::DEFAULT, NOC_MAX_BURST_SIZE>(own_l1, dst, STICK_NBYTES, zeros, {});
                         return;
                     }
                     const uint32_t page_id = page[r] + (c >> 1) * IN_W + (c & 1);
@@ -548,20 +566,39 @@ void kernel_main() {
                             chunk_offset + (in_band < band_half
                                                 ? band_a_l1 + in_band * input_page_nbytes
                                                 : band_b_l1 + (in_band - band_half) * input_page_nbytes);
-                        noc_async_read(get_noc_addr(src_l1), dst_l1, nbytes);
+                        if constexpr (INPUT_IN_L1) {
+                            read_band(noc, src_l1, dst_l1, nbytes);
+                        } else {
+                            noc.async_read<NocOptions::DEFAULT, NOC_MAX_BURST_SIZE>(
+                                own_l1, dst, nbytes, {.noc_x = zeros.noc_x, .noc_y = zeros.noc_y, .addr = src_l1}, {});
+                        }
                     } else if constexpr (INPUT_SHARDED) {
                         // Unsigned, so a page before a shard also falls outside it.
                         const uint32_t in_own = page_id - shard_first;
                         const uint32_t in_prev = page_id - prev_first;
                         const uint32_t in_next = page_id - next_first;
                         if (in_own < INPUT_SHARD_PAGES) {
-                            noc_async_read(own_base + in_own * input_page_nbytes + chunk_offset, dst_l1, nbytes);
-                        } else if (prev_base != 0 && in_prev < INPUT_SHARD_PAGES) {
-                            noc_async_read(prev_base + in_prev * input_page_nbytes + chunk_offset, dst_l1, nbytes, 0);
-                        } else if (next_base != 0 && in_next < INPUT_SHARD_PAGES) {
-                            noc_async_read(next_base + in_next * input_page_nbytes + chunk_offset, dst_l1, nbytes, 1);
+                            noc.async_read(
+                                own_shard,
+                                dst,
+                                nbytes,
+                                {.offset_bytes = in_own * input_page_nbytes + chunk_offset},
+                                {});
+                        } else if (has_prev && in_prev < INPUT_SHARD_PAGES) {
+                            Noc(0).async_read(
+                                prev_shard,
+                                dst,
+                                nbytes,
+                                {.offset_bytes = in_prev * input_page_nbytes + chunk_offset},
+                                {});
+                        } else if (has_next && in_next < INPUT_SHARD_PAGES) {
+                            Noc(1).async_read(
+                                next_shard,
+                                dst,
+                                nbytes,
+                                {.offset_bytes = in_next * input_page_nbytes + chunk_offset},
+                                {});
                         } else {
-                            CoreLocalMem<uint32_t> dst(dst_l1);
                             Noc(page_id < shard_first ? 0 : 1)
                                 .async_read(
                                     input_acc,
@@ -571,7 +608,6 @@ void kernel_main() {
                                     {.offset_bytes = 0});
                         }
                     } else {
-                        CoreLocalMem<uint32_t> dst(dst_l1);
                         noc.async_read(
                             input_acc,
                             dst,
@@ -581,34 +617,50 @@ void kernel_main() {
                     }
                 };
                 if constexpr (PAIR_CORNERS) {
-                    // The page's source and NoC, and its index within its shard. The core's own shard
-                    // and its neighbours hold nearly every corner; any other page goes through the
-                    // accessor and is never paired.
-                    auto locate = [&](uint32_t page_id, uint64_t& src, uint8_t& read_noc)
-                                      __attribute__((always_inline)) -> uint32_t {
+                    // Reads page page_id's stick and, with pair, the next page's after it when both lie
+                    // in one shard; returns whether it read both. The core's own shard and its
+                    // neighbours hold nearly every corner; any other page goes through the accessor and
+                    // is never paired.
+                    auto read_sticks = [&](uint32_t page_id, const CoreLocalMem<uint32_t>& dst, bool pair)
+                                           __attribute__((always_inline)) -> bool {
                         uint32_t in_shard = page_id - shard_first;
                         if (in_shard < INPUT_SHARD_PAGES) {
-                            src = own_base + in_shard * input_page_nbytes;
-                            read_noc = noc_index;
-                            return in_shard;
+                            pair = pair && in_shard + 1 < INPUT_SHARD_PAGES;
+                            noc.async_read<NocOptions::DEFAULT, NOC_MAX_BURST_SIZE>(
+                                own_shard,
+                                dst,
+                                pair ? 2 * STICK_NBYTES : STICK_NBYTES,
+                                {.offset_bytes = in_shard * input_page_nbytes},
+                                {});
+                            return pair;
                         }
                         in_shard = page_id - prev_first;
-                        if (prev_base != 0 && in_shard < INPUT_SHARD_PAGES) {
-                            src = prev_base + in_shard * input_page_nbytes;
-                            read_noc = 0;
-                            return in_shard;
+                        if (has_prev && in_shard < INPUT_SHARD_PAGES) {
+                            pair = pair && in_shard + 1 < INPUT_SHARD_PAGES;
+                            Noc(0).async_read<NocOptions::DEFAULT, NOC_MAX_BURST_SIZE>(
+                                prev_shard,
+                                dst,
+                                pair ? 2 * STICK_NBYTES : STICK_NBYTES,
+                                {.offset_bytes = in_shard * input_page_nbytes},
+                                {});
+                            return pair;
                         }
                         in_shard = page_id - next_first;
-                        if (next_base != 0 && in_shard < INPUT_SHARD_PAGES) {
-                            src = next_base + in_shard * input_page_nbytes;
-                            read_noc = 1;
-                            return in_shard;
+                        if (has_next && in_shard < INPUT_SHARD_PAGES) {
+                            pair = pair && in_shard + 1 < INPUT_SHARD_PAGES;
+                            Noc(1).async_read<NocOptions::DEFAULT, NOC_MAX_BURST_SIZE>(
+                                next_shard,
+                                dst,
+                                pair ? 2 * STICK_NBYTES : STICK_NBYTES,
+                                {.offset_bytes = in_shard * input_page_nbytes},
+                                {});
+                            return pair;
                         }
-                        read_noc = page_id < shard_first ? 0 : 1;
-                        src = input_acc.get_noc_addr(page_id, 0, read_noc);
-                        return INPUT_SHARD_PAGES - 1;
+                        Noc(page_id < shard_first ? 0 : 1)
+                            .async_read<NocOptions::DEFAULT, NOC_MAX_BURST_SIZE>(
+                                input_acc, dst, STICK_NBYTES, {.page_id = page_id}, {});
+                        return false;
                     };
-                    const uint64_t zeros = get_noc_addr(MEM_ZEROS_BASE);
                     // Corners 2 * y and 2 * y + 1 of a row are pages x0 and x0 + 1 of one input row.
                     for (uint32_t y = 0; y < 2; ++y) {
                         const uint32_t left_present = present[2 * y];
@@ -618,22 +670,20 @@ void kernel_main() {
                             const bool left = (left_present >> r) & 1;
                             const bool right = (right_present >> r) & 1;
                             const uint32_t left_page = page[r] + y * IN_W;
-                            uint64_t src = zeros;
-                            uint8_t read_noc = noc_index;
-                            if (left) {
-                                const uint32_t in_shard = locate(left_page, src, read_noc);
-                                if (right && in_shard + 1 < INPUT_SHARD_PAGES) {
-                                    noc_async_read<NOC_MAX_BURST_SIZE>(src, dst_l1, 2 * STICK_NBYTES, read_noc);
-                                    continue;
-                                }
+                            const CoreLocalMem<uint32_t> left_dst(dst_l1);
+                            const CoreLocalMem<uint32_t> right_dst(dst_l1 + STICK_NBYTES);
+                            if (!left) {
+                                noc.async_read<NocOptions::DEFAULT, NOC_MAX_BURST_SIZE>(
+                                    own_l1, left_dst, STICK_NBYTES, zeros, {});
+                            } else if (read_sticks(left_page, left_dst, right)) {
+                                continue;
                             }
-                            noc_async_read<NOC_MAX_BURST_SIZE>(src, dst_l1, STICK_NBYTES, read_noc);
-                            src = zeros;
-                            read_noc = noc_index;
                             if (right) {
-                                locate(left_page + 1, src, read_noc);
+                                read_sticks(left_page + 1, right_dst, false);
+                            } else {
+                                noc.async_read<NocOptions::DEFAULT, NOC_MAX_BURST_SIZE>(
+                                    own_l1, right_dst, STICK_NBYTES, zeros, {});
                             }
-                            noc_async_read<NOC_MAX_BURST_SIZE>(src, dst_l1 + STICK_NBYTES, STICK_NBYTES, read_noc);
                         }
                     }
                 } else {
