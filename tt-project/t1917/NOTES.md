@@ -338,3 +338,35 @@ adapter fl2v v1.3 on both sides in the rows. Half-precision twin on a box with r
   writes `/home/smarton/fasth3/private/t1917/r4-forward1.txt`, posts the ROWS note). Never put forward00.pt into
   `$Q/in/cpu-fl107/` before all four forwards exist (drive1917.py would try to load four).
 - After each device job: `bin/fasth3-box-hours add yyz2-d30u08 1917 <seconds> <what>` (j2a, j2b, r4a: not yet added).
+
+## 16:53 PST 12-14: run 7547, update 7553.2, job j2a read early, the wake probe
+
+- Update 7553.2 (16:45 PST) carried out: nothing of ours runs on yyz2-d35u02 (ended 16:26:39 PST, line sent to
+  the serving thread 750b74c51d7f93e1; serving names free cores after 19:30 PST); `R3 host:` note sent
+  (yyz2-c21u08 fine, `uptime -s` there is UTC, no restart); Quad's landing smoke on yyz2-c31u02 is likely
+  17:30-19:30 PST (a restart is possible: twin state mirrored by `t1917-mir-twin` to
+  `/home/smarton/fasth3/data/t1917/mirror/r4-bf16`); Quad's kill repro on yyz2-d26u08 starts 17:45 PST exactly.
+- `watchr4.sh` (job `t1917-r4row2`; the first try `t1917-r4row` was stopped): step 1 pulls R4 fp32's forward00.pt
+  from yyz2-d26u08 by itself as soon as it exists (to `/home/smarton/fasth3/data/t1917/r4/`, sha256 both sides,
+  a `ROWS per-forward read, times:` note), step 2 waits for the r4a sender and posts the R4 forward-1 row.
+  The block state comes off the box through `t1917-mir-r42` (`mirror/r4-fp32/`).
+- `twintime1917.sh` (job `t1917-twintime`): after 3 blocks of the twin on yyz2-c31u02 it posts the measured
+  forward-1 time as a `ROWS per-forward read, times:` note. Twin: python started 16:42:27 PST, 4 threads.
+- `wake1917.sh [cap unix]` is the hand-off's `retry_when`: exit 0 when the three row watchers have ended
+  (`runs/7547/t1917-j2r.rc`, `runs/7531/t1917-r3row.rc`, `runs/7547/t1917-r4row2.rc`), a CPU run's
+  progress.jsonl is stale, a box does not answer 3 probes in a row, `t1917-twintime` failed, or the cap
+  (default 18:50 PST 12-14) is reached. State in `/home/smarton/fasth3/private/t1917/wake-state/`.
+- Device jobs: j2a = broker job 388, 267 s, code 0 (box-hours added). j2b = broker job 394, sent 16:46:07 PST
+  behind 4 jobs of others. `t1917-r4a` sends r4a once `t1917-j2s.rc` exists. Box-hours for j2b and r4a: not yet.
+- j2a read early at 16:50 PST (`/home/smarton/fasth3/private/t1917/j2/cmp-j2a-early.txt`; readj2.sh writes
+  `cmp-j2a.txt` again when j2b ends and posts its own two notes). Video model output against fp32, PCC/rel RMS:
+  free (capture-first) forwards 1-4 0.8478/0.553, 0.8703/0.510, 0.8775/0.494, 0.8782/0.493, final latent
+  0.7538/0.699; fed 0.8478/0.553, 0.9973/0.074, 0.9993/0.036, 0.9997/0.025 (final 0.9996); CPU embeddings fed
+  0.8484/0.553, 0.9976, 0.9994, 0.9997. Latent after forward 1 (free) is 0.9998/0.022 from the CPU's, and the
+  free forward 2 from it gives 0.8703: small input differences grow about 23 times at these forwards.
+  Forward 1 by latent frames: (0,1) 0.9998, (1,12) 0.898, (12,43) 0.737, (43,71) 0.939, (71,72) 0.9995.
+  Sound, forward 1: 0.973/0.234 (0.9885/0.152 with CPU embeddings). Note 1b52902b87090ff9 to ltx-rt-mac.
+- o944 (user msg 6127, ErosMax fast aliasing) does not touch this task: nothing changed for it.
+- Next run: read the rows the watchers posted (j2b, R3 forward 1 about 18:07 PST, R4 forward 1), say which
+  reading they fit; o942 progress by 18:45 PST; restart rules of update 7553.2 if a box went down; fed-in
+  fl107 passes once all four R4 fp32 forwards exist (about 23:20 PST); R5; table and sheet; the receipt.
