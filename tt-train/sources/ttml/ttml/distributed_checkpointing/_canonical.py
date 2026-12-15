@@ -115,11 +115,14 @@ def _select(
     items: list[tuple[str, tuple[str, ...]]],
     prefix: str,
     wanted: list[str] | None,
+    *,
+    preserve_order: bool = False,
 ) -> tuple[list[tuple[str, list[str]]], list[str]]:
     """Resolve ``wanted`` names (without ``prefix``, including tied aliases from ``live_keys``) against ``items``
-    (``[(primary_key, live_keys), ...]``). Returns ``(selected, missing)`` where ``selected`` preserves the order of
-    ``wanted`` (or ``items`` when ``wanted`` is ``None``) and pairs each matched primary key with the requested names
-    that map to it."""
+    (``[(primary_key, live_keys), ...]``). Returns ``(selected, missing)`` where ``selected`` pairs each matched primary
+    key with the requested names that map to it. By default ``selected`` preserves ``items`` order with requested names
+    sorted per key (deterministic across ranks even when the caller passed a ``set``); pass ``preserve_order=True`` to
+    preserve ``wanted``'s order instead."""
     if wanted is None:
         return [(key, [key[len(prefix) :]]) for key, _ in items], []
     name_to_key = alias_map(((key, live_keys, key) for key, live_keys in items), prefix)
@@ -127,9 +130,13 @@ def _select(
     if missing:
         return [], missing
     requested_for: dict[str, list[str]] = {}
-    for name in wanted:
+    if preserve_order:
+        for name in wanted:
+            requested_for.setdefault(name_to_key[name], []).append(name)
+        return list(requested_for.items()), []
+    for name in sorted(wanted):
         requested_for.setdefault(name_to_key[name], []).append(name)
-    return list(requested_for.items()), []
+    return [(key, requested_for[key]) for key, _ in items if key in requested_for], []
 
 
 def _yield_aliases(names: list[str], canonical: np.ndarray) -> Iterator[tuple[str, np.ndarray]]:
@@ -222,11 +229,13 @@ def _read_live(live: LiveTensor, chunks: list[Chunk]) -> np.ndarray:
 
 
 def _canonical_parameters_from_live(
-    params: list[LiveTensor], names: Iterable[str] | None = None
+    params: list[LiveTensor], names: Iterable[str] | None = None, *, preserve_order: bool = False
 ) -> Iterator[tuple[str, np.ndarray]]:
     wanted = _validate_names(names)
     by_key = {live.key: live for live in params}
-    selected_keys, missing = _select([(live.key, live.info.live_keys) for live in params], MODEL_PREFIX, wanted)
+    selected_keys, missing = _select(
+        [(live.key, live.info.live_keys) for live in params], MODEL_PREFIX, wanted, preserve_order=preserve_order
+    )
     if missing:
         raise MissingKeyError(f"the model has no parameters named {missing}")
     selected = [(by_key[key], req_names) for key, req_names in selected_keys]
@@ -241,9 +250,7 @@ def _canonical_parameters_from_live(
 
 
 def canonical_parameters(model, names: Iterable[str] | None = None) -> Iterator[tuple[str, np.ndarray]]:
-    """``(name, canonical array)`` for every parameter of the live ``model``, in ``model.parameters()`` order (or in
-    ``names`` order when ``names`` is given, with multiple requested aliases of a tied parameter grouped at the first
-    requested alias).
+    """``(name, canonical array)`` for every parameter of the live ``model``, in ``model.parameters()`` order.
 
     ``name`` is the parameter's name as ``model.parameters()`` gives it; ``names`` keeps only those (any tied alias
     recorded in ``live_keys`` is accepted and yielded under the requested name, reading the weight once and yielding
@@ -516,6 +523,7 @@ def _iter_canonical_from_index(
     prefix: str = MODEL_PREFIX,
     role: str | None | _DefaultRole = _DEFAULT_ROLE,
     names: Iterable[str] | None = None,
+    preserve_order: bool = False,
 ) -> Iterator[tuple[str, np.ndarray]]:
     if role is _DEFAULT_ROLE:
         # Named keys are looked up in every role; the default role only trims a full listing.
@@ -535,7 +543,9 @@ def _iter_canonical_from_index(
             or (wanted is not None and any(alias.startswith(prefix) for alias in index.entries[key].live_keys))
         )
     ]
-    selected, missing = _select([(key, index.entries[key].live_keys) for key in keys], prefix, wanted)
+    selected, missing = _select(
+        [(key, index.entries[key].live_keys) for key in keys], prefix, wanted, preserve_order=preserve_order
+    )
     if missing:
         of_role = f" of role {effective_role!r}" if effective_role is not None else ""
         raise MissingKeyError(f"the checkpoint has no {prefix!r} entries{of_role} named {missing}")
@@ -564,16 +574,15 @@ def iter_canonical(
     names: Iterable[str] | None = None,
 ) -> Iterator[tuple[str, np.ndarray]]:
     """``(key without prefix, canonical array)`` for every entry whose key starts with ``prefix`` and matches ``role``,
-    in sorted key order (or in ``names`` order when ``names`` is given, with multiple requested aliases of a tied
-    parameter grouped at the first requested alias), read on the host with no device. When ``role`` is omitted, it
-    defaults to ``"param"`` for ``model/`` prefixes (skipping buffers and optimizer state) and ``None`` for other
-    prefixes (such as ``"optimizer/"``), except when ``names`` is given, in which case named keys are looked up across
-    every role. Passing ``role=None`` yields every role under ``prefix``; passing ``"param"``, ``"buffer"`` or
-    ``"optimizer_state"`` filters to that role (including when ``names`` is given). ``names`` (keys without the prefix,
-    including tied aliases recorded in ``live_keys``, reading the entry once and yielding independent copies when
-    multiple aliases are requested) keeps only those; naming one the checkpoint lacks raises ``MissingKeyError`` before
-    anything is read. The index is read once; each entry's bytes are read only when it is reached, and entries left out
-    are never read. One array is held at a time."""
+    in sorted key order, read on the host with no device. When ``role`` is omitted, it defaults to ``"param"`` for
+    ``model/`` prefixes (skipping buffers and optimizer state) and ``None`` for other prefixes (such as
+    ``"optimizer/"``), except when ``names`` is given, in which case named keys are looked up across every role. Passing
+    ``role=None`` yields every role under ``prefix``; passing ``"param"``, ``"buffer"`` or ``"optimizer_state"`` filters
+    to that role (including when ``names`` is given). ``names`` (keys without the prefix, including tied aliases
+    recorded in ``live_keys``, reading the entry once and yielding independent copies when multiple aliases are
+    requested) keeps only those; naming one the checkpoint lacks raises ``MissingKeyError`` before anything is read.
+    The index is read once; each entry's bytes are read only when it is reached, and entries left out are never read.
+    One array is held at a time."""
     if role is not _DEFAULT_ROLE and role is not None and (not isinstance(role, str) or role not in _VALID_ROLES):
         raise ValueError(f"role must be None or one of {sorted(_VALID_ROLES)}, got {role!r}")
     wanted = _validate_names(names)

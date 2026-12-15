@@ -31,7 +31,7 @@ import numpy as np
 
 import ttnn
 
-from ..._canonical import _canonical_parameters_from_live, _iter_canonical_from_index
+from ..._canonical import _BF16_RANGE_BLOCK, _canonical_parameters_from_live, _iter_canonical_from_index
 from ..._index import alias_map, read_index
 from ..._state_dict import MODEL_PREFIX, check_fsdp_resharded, collect_model
 from ._spec import (
@@ -40,6 +40,7 @@ from ._spec import (
     HfSpec,
     HfSpecProvider,
     HfTensors,
+    chain_config_patchers,
     check_canonical_shape,
     check_fused_layout,
     check_spec_kind,
@@ -95,6 +96,29 @@ def _export_dtype(dtype: np.dtype | type | None, stored: set[np.dtype]) -> np.dt
     return next(iter(stored))
 
 
+def _finite_range_f32_blocks(value: np.ndarray) -> tuple[np.float32 | None, np.float32 | None]:
+    """Finite min and max of a non-empty 2-byte float array computed in float32 blocks.
+
+    NumPy's reductions on ``ml_dtypes.bfloat16`` are unvectorised (~25x slower than casting); widening to float32 is
+    exact and bounds temporary memory to ``_BF16_RANGE_BLOCK`` elements.
+    """
+    flat = value.ravel(order="K") if (value.flags.c_contiguous or value.flags.f_contiguous) else value.flat
+    lo = hi = None
+    for s in range(0, value.size, _BF16_RANGE_BLOCK):
+        blk = flat[s : s + _BF16_RANGE_BLOCK].astype(np.float32)
+        blo, bhi = blk.min(), blk.max()
+        if not (np.isfinite(blo) and np.isfinite(bhi)):
+            finite = blk[np.isfinite(blk)]
+            if finite.size == 0:
+                continue
+            blo, bhi = finite.min(), finite.max()
+        if lo is None or blo < lo:
+            lo = blo
+        if hi is None or bhi > hi:
+            hi = bhi
+    return lo, hi
+
+
 def _cast_for_export(name: str, value: np.ndarray, target: np.dtype) -> np.ndarray:
     """Cast *value* to *target*, refusing non-real dtypes and narrowing casts that overflow finite values."""
     native = value.dtype if value.dtype.byteorder in ("=", "|") else value.dtype.newbyteorder("=")
@@ -104,15 +128,18 @@ def _cast_for_export(name: str, value: np.ndarray, target: np.dtype) -> np.ndarr
         raise ValueError(f"{name}: cannot export {value.dtype} tensor as {target}")
     if value.dtype == target:
         return value
-    if value.size > 0:
+    if value.size > 0 and not np.can_cast(native, target, "safe"):
         with np.errstate(over="ignore", invalid="ignore"):
-            lo, hi = value.min(), value.max()
-            if is_float and not (np.isfinite(lo) and np.isfinite(hi)):
-                finite = value[np.isfinite(value)]
-                if finite.size > 0:
-                    lo, hi = finite.min(), finite.max()
-                else:
-                    lo = hi = None
+            if is_float and native.itemsize == 2:
+                lo, hi = _finite_range_f32_blocks(value)
+            else:
+                lo, hi = value.min(), value.max()
+                if is_float and not (np.isfinite(lo) and np.isfinite(hi)):
+                    finite = value[np.isfinite(value)]
+                    if finite.size > 0:
+                        lo, hi = finite.min(), finite.max()
+                    else:
+                        lo = hi = None
             if lo is not None:
                 cast_lo = np.asarray(lo).astype(target)
                 cast_hi = np.asarray(hi).astype(target)
@@ -142,8 +169,9 @@ def _natural_key(name: str) -> tuple[tuple[int, int | str], ...]:
 
 
 def _layout_sort_key(item: tuple[str, HfTensors]) -> tuple[int, tuple[tuple[int, int | str], ...], str]:
-    """Order parameters deterministically like HF ``save_pretrained``: embeddings, layers in numeric index order,
-    final norm, lm_head, then any other tensors — so live and offline exports cut identical shards."""
+    """Order parameters deterministically, grouped like HF ``save_pretrained`` (embeddings, layers in numeric index
+    order, final norm, lm_head, then any other tensors; alphabetical within a layer) — so live and offline exports cut
+    identical shards."""
     param_name, held = item
     hf_name = held.tensors[0].name
     if any(tok in hf_name.split(".") for tok in ("embed_tokens", "wte", "wpe")):
@@ -211,9 +239,11 @@ def _validate_export(
     return _export_dtype(dtype, stored)
 
 
-def _sync_config_json(config_file: Path, written: np.dtype, patch_hf_config: ConfigPatcher | None) -> None:
-    """Keep copied ``config.json`` consistent with the exported weight dtype and model-specific patcher."""
-    original = json.loads(config_file.read_text(encoding="utf-8"))
+def _prepare_config_json(source_config: Path, written: np.dtype, patch_hf_config: ConfigPatcher | None) -> str | None:
+    """Read, sync, and serialize ``config.json`` up front so malformed JSON or patcher errors fail before any parameter
+    is read. Returns the serialized JSON text when the config changed, or ``None`` when the source file can be copied
+    verbatim."""
+    original = json.loads(source_config.read_text(encoding="utf-8"))
     if not isinstance(original, dict):
         raise ValueError(f"config.json must contain a JSON object, got {type(original).__name__}")
     patched = copy.deepcopy(original)
@@ -223,13 +253,17 @@ def _sync_config_json(config_file: Path, written: np.dtype, patch_hf_config: Con
     if "dtype" in patched:
         patched["dtype"] = dtype_name
     if patch_hf_config is not None:
-        result = patch_hf_config(patched)
-        if result is not None:
-            if not isinstance(result, Mapping):
-                raise TypeError(f"patch_hf_config must return a mapping or None, got {type(result).__name__}")
-            patched = dict(result)
+        patch_hf_config(patched)
+    else:
+        warnings.warn(
+            "hf_source_dir contains config.json but no patch_hf_config was provided; only dtype fields will be "
+            "synced (architecture fields such as tie_word_embeddings or num_hidden_layers will be copied unchanged)",
+            UserWarning,
+            stacklevel=3,
+        )
     if patched != original:
-        config_file.write_text(json.dumps(patched, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        return json.dumps(patched, indent=2, sort_keys=True) + "\n"
+    return None
 
 
 def _validate_out_dir(out_path: Path) -> Path:
@@ -288,9 +322,11 @@ def write(
     are in, so the host holds about one shard when the parameters come in *layout*'s order. The config and tokenizer
     files of *hf_source_dir* (the checkpoint the model was loaded from) are copied alongside, with ``config.json``
     updated when the exported dtype or *patch_hf_config* differs from the source, so the directory loads with
-    ``AutoModelForCausalLM.from_pretrained``. Output files are staged on the same filesystem and installed by
-    per-file replacement, rolled back on error.
+    ``AutoModelForCausalLM.from_pretrained``. Rank-0 / single-process only (raises ``RuntimeError`` on non-zero ranks in
+    a multi-rank distributed context). Output files are staged on the same filesystem and installed by per-file
+    replacement, rolled back on error.
     """
+    _check_rank_zero("write")
     from huggingface_hub import split_state_dict_into_shards_factory
     from safetensors.numpy import save_file
 
@@ -298,23 +334,8 @@ def write(
         names = ", ".join(sorted(item.name for item in _EXPORT_DTYPES))
         raise ValueError(f"write requires an explicit dtype ({names})")
     written = _export_dtype(dtype, set())
-    if not isinstance(layout, Mapping):
-        raise TypeError(f"layout must be a mapping of parameter names to HfTensors, got {type(layout).__name__}")
-    if not layout:
-        raise ValueError("layout must map at least one parameter")
-    if patch_hf_config is not None and not callable(patch_hf_config):
-        raise TypeError(f"patch_hf_config must be callable or None, got {type(patch_hf_config).__name__}")
-    shapes: dict[str, tuple[int, ...]] = {}
-    for key, held in layout.items():
-        if not isinstance(key, str) or not isinstance(held, HfTensors):
-            raise TypeError(
-                "layout must map str parameter names to HfTensors, "
-                f"got ({type(key).__name__}, {type(held).__name__})"
-            )
-        for tensor in held.tensors:
-            if tensor.name in shapes:
-                raise ValueError(f"duplicate HF tensor name in layout: {tensor.name}")
-            shapes[tensor.name] = tensor.shape
+    spec = HfSpec(layout=layout, patch_hf_config=patch_hf_config)
+    shapes = {tensor.name: tensor.shape for held in spec.layout.values() for tensor in held.tensors}
 
     out_path = Path(out_dir)
     resolved_out = _validate_out_dir(out_path)
@@ -352,6 +373,11 @@ def write(
     for candidate in [*(resolved_out / name for name in sorted(planned_names)), *stale]:
         if candidate.is_dir() and not candidate.is_symlink():
             raise IsADirectoryError(f"cannot replace directory in out_dir with exported file: {candidate}")
+
+    # Validate, patch, and serialize config.json up front before reading any parameter or writing any shard.
+    prepared_config_text: str | None = None
+    if source_dir is not None and "config.json" in source_config_files:
+        prepared_config_text = _prepare_config_json(source_dir / "config.json", written, spec.patch_hf_config)
 
     staging_parent = _choose_staging_parent(resolved_out)
     created_parents: list[Path] = []
@@ -407,11 +433,10 @@ def write(
             )
         if source_dir is not None:
             for file_name in source_config_files:
-                # copyfile (not copy2) so read-only 0444 source configs stay writable in staging for _sync_config_json.
-                shutil.copyfile(source_dir / file_name, staging_path / file_name)
-            config_file = staging_path / "config.json"
-            if config_file.is_file():
-                _sync_config_json(config_file, written, patch_hf_config)
+                if file_name == "config.json" and prepared_config_text is not None:
+                    (staging_path / file_name).write_text(prepared_config_text, encoding="utf-8")
+                else:
+                    shutil.copyfile(source_dir / file_name, staging_path / file_name)
 
         created_out = not resolved_out.exists()
         resolved_out.mkdir(parents=True, exist_ok=True)
@@ -448,10 +473,14 @@ def write(
                     os.replace(backup, target)
             except BaseException as restore_err:
                 keep_staging = True
-                raise RuntimeError(
-                    f"export install failed ({install_err}) and rollback failed ({restore_err}); "
+                msg = (
+                    f"export install failed ({install_err!r}) and rollback failed ({restore_err!r}); "
                     f"prior files are preserved in {backup_path}"
-                ) from restore_err
+                )
+                if isinstance(restore_err, KeyboardInterrupt):
+                    warnings.warn(msg, RuntimeWarning, stacklevel=2)
+                    raise
+                raise RuntimeError(msg) from restore_err
             raise
     except BaseException:
         if staging_path is not None and not keep_staging:
@@ -509,7 +538,9 @@ def export(
     as on one device. Rank-0 / single-process only (raises ``RuntimeError`` on non-zero ranks in a multi-rank
     distributed context); for multi-host or multi-rank jobs, save a dcp checkpoint and run
     :func:`export_from_checkpoint` on rank 0 or offline. The weights are written as *dtype* (float32, float16, or
-    bfloat16; by default the dtype the parameters are stored in).
+    bfloat16; by default the dtype the parameters are stored in). When *hf_source_dir* is given, *patch_hf_config*
+    (if provided) mutates the copied ``config.json`` dict in place after the model/spec's own config patcher; if
+    ``config.json`` is copied with no config patcher at all, a ``UserWarning`` is emitted.
 
     Raises, before anything is written:
         CheckpointError: an FSDP module is still gathered (call ``reshard()`` first).
@@ -535,9 +566,9 @@ def export(
     )
     written = _validate_export(resolved.layout, infos, dtype, source="model", caller="export")
     ordered = _order_layout(resolved.layout)
-    resolved_patch = resolved.patch_hf_config if patch_hf_config is None else patch_hf_config
+    resolved_patch = chain_config_patchers(resolved.patch_hf_config, patch_hf_config)
     return write(
-        _canonical_parameters_from_live(live_params, names=ordered),
+        _canonical_parameters_from_live(live_params, names=ordered, preserve_order=True),
         ordered,
         out_dir,
         dtype=written,
@@ -571,7 +602,9 @@ def export_from_checkpoint(
     :class:`HfSpec`, a layout mapping, a callable ``parameter_names -> HfSpec | layout``, or a model/config providing
     ``.hf_spec(parameter_names)`` or ``.hf_layout(parameter_names)``. By default the weights keep the dtype they were
     saved in. A fused parameter's segments, as the checkpoint recorded them, must agree with the layout
-    (``check_fused_layout``).
+    (``check_fused_layout``). When *hf_source_dir* is given, *patch_hf_config* (if provided) mutates the copied
+    ``config.json`` dict in place after *spec*'s own config patcher; if ``config.json`` is copied with no config patcher
+    at all, a ``UserWarning`` is emitted.
     """
     _check_rank_zero("export_from_checkpoint")
     index = read_index(str(ckpt_dir))
@@ -583,9 +616,9 @@ def export_from_checkpoint(
     resolved = resolve_spec(spec, tuple(params))
     written = _validate_export(resolved.layout, params, dtype, source="checkpoint", caller="export_from_checkpoint")
     ordered = _order_layout(resolved.layout)
-    resolved_patch = resolved.patch_hf_config if patch_hf_config is None else patch_hf_config
+    resolved_patch = chain_config_patchers(resolved.patch_hf_config, patch_hf_config)
     return write(
-        _iter_canonical_from_index(str(ckpt_dir), index, role="param", names=ordered),
+        _iter_canonical_from_index(str(ckpt_dir), index, role="param", names=ordered, preserve_order=True),
         ordered,
         out_dir,
         dtype=written,

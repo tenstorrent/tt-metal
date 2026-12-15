@@ -467,6 +467,58 @@ def hf_layout(config: LlamaConfig, parameter_names: Iterable[str] | None = None)
     }
 
 
+def _sync_llama_rope_config(config: LlamaConfig, hf_config: dict[str, Any]) -> None:
+    """Keep RoPE fields in ``hf_config`` consistent with *config*, mirroring ``LlamaConfig.from_hf``."""
+    rs = config.rope_scaling
+    has_llama3 = rs.scaling_factor != 0.0 and rs.original_context_length != 0
+    if isinstance(hf_config.get("rope_parameters"), dict):
+        cur = hf_config["rope_parameters"]
+        if has_llama3:
+            expected = {
+                "rope_type": "llama3",
+                "rope_theta": config.rope_theta,
+                "factor": rs.scaling_factor,
+                "high_freq_factor": rs.high_freq_factor,
+                "low_freq_factor": rs.low_freq_factor,
+                "original_max_position_embeddings": rs.original_context_length,
+            }
+            if any(cur.get(k) != v for k, v in expected.items()):
+                hf_config["rope_parameters"] = expected
+        else:
+            cur_type = cur.get("rope_type", cur.get("type", "default"))
+            if cur_type != "default" or cur.get("rope_theta") != config.rope_theta:
+                hf_config["rope_parameters"] = {"rope_type": "default", "rope_theta": config.rope_theta}
+        if "rope_theta" in hf_config and hf_config["rope_theta"] != config.rope_theta:
+            hf_config["rope_theta"] = config.rope_theta
+        return
+
+    if hf_config.get("rope_theta", 10000.0) != config.rope_theta:
+        hf_config["rope_theta"] = config.rope_theta
+    cur_scaling = hf_config.get("rope_scaling")
+    if has_llama3:
+        expected_scaling = {
+            "rope_type": "llama3",
+            "factor": rs.scaling_factor,
+            "high_freq_factor": rs.high_freq_factor,
+            "low_freq_factor": rs.low_freq_factor,
+            "original_max_position_embeddings": rs.original_context_length,
+        }
+        cur_is_matching = (
+            isinstance(cur_scaling, dict)
+            and cur_scaling.get("rope_type", cur_scaling.get("type")) == "llama3"
+            and cur_scaling.get("factor") == rs.scaling_factor
+            and cur_scaling.get("high_freq_factor") == rs.high_freq_factor
+            and cur_scaling.get("low_freq_factor") == rs.low_freq_factor
+            and cur_scaling.get("original_max_position_embeddings") == rs.original_context_length
+        )
+        if not cur_is_matching:
+            hf_config["rope_scaling"] = expected_scaling
+    elif (
+        isinstance(cur_scaling, dict) and cur_scaling.get("rope_type", cur_scaling.get("type", "default")) != "default"
+    ):
+        hf_config["rope_scaling"] = None
+
+
 def patch_hf_config(config: LlamaConfig, hf_config: dict[str, Any]) -> None:
     """Keep a copied Llama ``config.json`` consistent with the exported model weights."""
     tied = config.weight_tying == WeightTyingType.Enabled
@@ -488,6 +540,9 @@ def patch_hf_config(config: LlamaConfig, hf_config: dict[str, Any]) -> None:
             hf_config[key] = value
     if "head_dim" in hf_config and hf_config["head_dim"] != head_dim:
         hf_config["head_dim"] = head_dim
+    if hf_config.get("rms_norm_eps", 1e-6) != config.rms_norm_eps:
+        hf_config["rms_norm_eps"] = config.rms_norm_eps
+    _sync_llama_rope_config(config, hf_config)
 
 
 def hf_spec(config: LlamaConfig, parameter_names: Iterable[str] | None = None) -> HfSpec:
