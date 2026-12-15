@@ -1,0 +1,70 @@
+{
+  "note": "What the chunk256_unfused settings cost against baseline main (the 2x2 defaults: 256x512 chunks, fused all-gather-matmul) on the same machine, prompt and seeds. Report-only.",
+  "quality.psnr": {
+    "gate": "report",
+    "unit": "dB",
+    "baseline": 20.294654
+  },
+  "quality.pcc": {
+    "gate": "report",
+    "baseline": 0.912746
+  },
+  "time.speedup": {
+    "gate": "report",
+    "baseline": 0.958957
+  },
+  "time.speedup_denoising": {
+    "gate": "report",
+    "baseline": 0.958555
+  },
+  "quality.psnr_worst": {
+    "gate": "report",
+    "unit": "dB",
+    "note": "worst frame of any clip",
+    "baseline": 13.587831
+  },
+  "quality.ssim": {
+    "gate": "report",
+    "baseline": 0.849702
+  },
+  "quality.ssim_worst": {
+    "gate": "report",
+    "note": "worst frame of any clip",
+    "baseline": 0.629095
+  },
+  "quality.lpips": {
+    "gate": "report",
+    "note": "LPIPS (AlexNet); 0 is identical",
+    "baseline": 0.095347
+  },
+  "quality.lpips_worst": {
+    "gate": "report",
+    "note": "worst frame of any clip",
+    "baseline": 0.278591
+  },
+  "quality.temporal_drift": {
+    "gate": "report",
+    "note": "mean |frame change (test) - frame change (reference)|, luma levels",
+    "baseline": 9.343918
+  },
+  "artifact.flicker_ratio": {
+    "gate": "report",
+    "note": "test / reference; 1 is as the reference",
+    "baseline": 0.991808
+  },
+  "artifact.sharpness_ratio": {
+    "gate": "report",
+    "note": "test / reference; below 1 is softer",
+    "baseline": 1.009178
+  },
+  "artifact.spatial_seam_ratio": {
+    "gate": "report",
+    "note": "test / reference",
+    "baseline": 0.994702
+  },
+  "artifact.temporal_seam_ratio": {
+    "gate": "report",
+    "note": "test / reference",
+    "baseline": 1.008863
+  }
+}

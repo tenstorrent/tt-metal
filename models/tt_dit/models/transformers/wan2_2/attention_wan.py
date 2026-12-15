@@ -118,14 +118,13 @@ class WanAttention(Module):
 
         # On a Linear topology the projections gather their input separately, except at TP=2 (the
         # QuietBox 2x2), where the fused all-gather-matmul is validated and hides the gathers.
-        self.fuse_all_gather_on_linear = (
+        self.can_fuse_all_gather_on_linear = (
             ccl_manager is not None
             and ccl_manager.topology == ttnn.Topology.Linear
             and parallel_config.tensor_parallel.factor == 2
         )
-        if self.fuse_all_gather_on_linear:
-            for linear in (self.to_out, *((self.to_qkv,) if is_self else (self.to_q,))):
-                linear.fused_all_gather_on_linear = True
+        self._gathering_linears = (self.to_out, *((self.to_qkv,) if is_self else (self.to_q,)))
+        self.set_fused_all_gather_on_linear(True)
 
         self.dummy_joint_input = bf16_tensor(torch.zeros((1, self.n_local_heads, 0, self.head_dim)), device=mesh_device)
 
@@ -156,6 +155,8 @@ class WanAttention(Module):
             exp_approx_mode=False,  # NOTE: False is more correct
             min_blocked_pack_tiles=2,
         )
+
+        self.ring_sdpa_chunk_size = tuple(ring_sdpa_chunk_size)
 
         self.use_exp_ring_sdpa = (
             self.parallel_config.tensor_parallel.factor == 4 and self.parallel_config.sequence_parallel.factor == 32
@@ -195,6 +196,32 @@ class WanAttention(Module):
             fp32_dest_acc_en=True,
             packer_l1_acc=True,
         )
+
+    def set_fused_all_gather_on_linear(self, enabled: bool) -> None:
+        """Gather the projections' input inside the fused all-gather-matmul (Linear topology, TP=2 only;
+        elsewhere this stays off). Read at forward time, so it can change after construction."""
+        self.fuse_all_gather_on_linear = bool(enabled) and self.can_fuse_all_gather_on_linear
+        for linear in self._gathering_linears:
+            linear.fused_all_gather_on_linear = self.fuse_all_gather_on_linear
+
+    def set_ring_sdpa_chunk_size(self, q_chunk_size: int, k_chunk_size: int) -> None:
+        """Replace the ring SDPA's (q, k) chunk sizes chosen from sdpa_chunk_size_map."""
+        self.ring_sdpa_chunk_size = (q_chunk_size, k_chunk_size)
+        self.ring_sdpa_program_config = ttnn.SDPAProgramConfig(
+            compute_with_storage_grid_size=self.sdpa_worker_grid,
+            q_chunk_size=q_chunk_size,
+            k_chunk_size=k_chunk_size,
+            exp_approx_mode=False,
+            min_blocked_pack_tiles=2,
+        )
+        if self.use_exp_ring_sdpa:
+            self.exp_ring_sdpa_program_config = ttnn.SDPAProgramConfig(
+                compute_with_storage_grid_size=self.mesh_device.compute_with_storage_grid_size(),
+                q_chunk_size=q_chunk_size,
+                k_chunk_size=k_chunk_size,
+                exp_approx_mode=False,
+                min_blocked_pack_tiles=2,
+            )
 
     def _prepare_torch_state(self, state: dict[str, torch.Tensor]) -> None:
         rename_substate(state, "to_out.0", "to_out")

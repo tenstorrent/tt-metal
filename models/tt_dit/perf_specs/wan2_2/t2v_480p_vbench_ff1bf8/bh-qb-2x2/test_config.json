@@ -34,7 +34,12 @@
     "save": true,
     "metrics": [
       "sanity.*",
-      "quality.vbench.*"
+      "artifact.*",
+      "quality.vbench.*",
+      "quality.vbench.temporal_flickering",
+      "quality.vbench.aesthetic_quality",
+      "quality.vbench.overall_consistency",
+      "quality.clip"
     ]
   },
   "perf_spec": {
@@ -42,26 +47,26 @@
       "low": 0.01,
       "high": 0.16,
       "unit": "s",
-      "baseline": 0.021128
+      "baseline": 0.020116
     },
     "time.denoising_s": {
       "low": 270.0,
       "high": 530.0,
       "unit": "s",
-      "baseline": 300.098552
+      "baseline": 292.660004
     },
     "time.vae_s": {
       "low": 2.0,
       "high": 4.0,
       "unit": "s",
-      "baseline": 2.881631
+      "baseline": 2.8786
     },
     "time.total_s": {
       "low": 270.0,
       "high": 530.0,
       "unit": "s",
       "note": "common.py TIMING_LIMITS (t2v, 2x2, 480, bh), applied to the mean over seeds as for the gate clips today",
-      "baseline": 303.006557
+      "baseline": 295.563836
     },
     "quality.vbench.subject_consistency": {
       "low": 0.88,
@@ -94,6 +99,61 @@
     "sanity.mean_frame_delta": {
       "low": 0.5,
       "baseline": 10.61938
+    },
+    "quality.clip": {
+      "gate": "report",
+      "note": "CLIP score: how well the frames match the prompt; report-only until a bound is agreed",
+      "baseline": 37.297393
+    },
+    "sanity.frozen_fraction": {
+      "gate": "report",
+      "note": "share of consecutive frame pairs that are near-identical (dit-evals fails above 0.5)",
+      "baseline": 0.0
+    },
+    "sanity.blank_fraction": {
+      "gate": "report",
+      "note": "share of frames that are flat or >95% pure black/white",
+      "baseline": 0.0
+    },
+    "sanity.seed_similarity": {
+      "gate": "report",
+      "note": "highest thumbnail correlation between two seeds' clips; near 1 means stuck output",
+      "baseline": 0.669698
+    },
+    "artifact.flicker": {
+      "gate": "report",
+      "note": "mean temporal second difference of luma (levels)",
+      "baseline": 16.902271
+    },
+    "artifact.sharpness": {
+      "gate": "report",
+      "note": "mean variance of the luma Laplacian",
+      "baseline": 253.999249
+    },
+    "artifact.spatial_seam": {
+      "gate": "report",
+      "note": "gradient on the 16 px token grid over gradient elsewhere; 1 is no seam",
+      "baseline": 1.123263
+    },
+    "artifact.temporal_seam": {
+      "gate": "report",
+      "note": "frame change across the VAE's 4-frame latent groups over within them; 1 is no seam",
+      "baseline": 1.032093
+    },
+    "quality.vbench.temporal_flickering": {
+      "gate": "report",
+      "note": "VBench: 1 - mean frame-to-frame change / 255; meant for static scenes, so on moving video it mostly measures motion",
+      "baseline": 0.958609
+    },
+    "quality.vbench.aesthetic_quality": {
+      "gate": "report",
+      "note": "VBench: LAION aesthetic predictor on CLIP ViT-L/14, mean over frames / 10",
+      "baseline": 0.625513
+    },
+    "quality.vbench.overall_consistency": {
+      "gate": "report",
+      "note": "VBench: ViCLIP video-text cosine similarity with the prompt (prompt alignment)",
+      "baseline": 0.313359
     }
   }
 }

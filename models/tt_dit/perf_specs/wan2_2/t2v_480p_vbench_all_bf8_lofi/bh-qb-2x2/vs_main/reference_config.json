@@ -1,0 +1,35 @@
+{
+  "note": "bf16 intermediate (the default) on the same machine, prompt and seeds",
+  "model_name": "wan2.2",
+  "model_component": {
+    "name": "pipeline"
+  },
+  "accuracy_mode": {
+    "name": "nocache",
+    "dbcache": null
+  },
+  "machine_spec": "bh-qb-2x2",
+  "input_spec": {
+    "case": "t2v-480p-vbench",
+    "task": "t2v",
+    "prompt": "Two anthropomorphic cats in comfy boxing gear and bright gloves fight intensely on a spotlighted stage.",
+    "seeds": [
+      42,
+      43,
+      44,
+      45
+    ],
+    "width": 832,
+    "height": 480,
+    "num_frames": 81,
+    "num_inference_steps": 40
+  },
+  "output_spec": {
+    "kind": "video",
+    "save": true,
+    "metrics": [
+      "sanity.*"
+    ]
+  },
+  "perf_spec": {}
+}

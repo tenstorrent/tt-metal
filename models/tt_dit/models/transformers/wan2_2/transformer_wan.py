@@ -125,11 +125,12 @@ class WanTransformerBlock(Module):
         )
         # As in WanAttention: at TP=2 on a Linear topology ff1 gathers its input inside the fused
         # all-gather-matmul. ff2 keeps its separate reduce-scatter (the fused MM+RS is Ring-only).
-        self.fuse_ff1_all_gather_on_linear = (
+        self.can_fuse_ff1_all_gather_on_linear = (
             ccl_manager is not None
             and ccl_manager.topology == ttnn.Topology.Linear
             and parallel_config.tensor_parallel.factor == 2
         )
+        self.fuse_ff1_all_gather_on_linear = self.can_fuse_ff1_all_gather_on_linear
         self.ffn.ff1.fused_all_gather_on_linear = self.fuse_ff1_all_gather_on_linear
 
         self.norm3 = DistributedLayerNorm(
@@ -159,6 +160,14 @@ class WanTransformerBlock(Module):
 
         device_grid = self.mesh_device.compute_with_storage_grid_size()
         self.core_grid = ttnn.CoreGrid(x=device_grid.x, y=device_grid.y)
+
+    def set_fused_all_gather_on_linear(self, enabled: bool) -> None:
+        """Fuse the all-gathers into the QKV, Q, attention-out and ff1 matmuls (Linear topology, TP=2
+        only; elsewhere this stays off)."""
+        self.fuse_ff1_all_gather_on_linear = bool(enabled) and self.can_fuse_ff1_all_gather_on_linear
+        self.ffn.ff1.fused_all_gather_on_linear = self.fuse_ff1_all_gather_on_linear
+        self.attn1.set_fused_all_gather_on_linear(enabled)
+        self.attn2.set_fused_all_gather_on_linear(enabled)
 
     def _prepare_torch_state(self, state: dict[str, torch.Tensor]) -> None:
         rename_substate(state, "ffn.net.0.proj", "ffn.ff1")
