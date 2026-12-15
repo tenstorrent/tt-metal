@@ -129,6 +129,7 @@ def _config(test_name, case, ascending=None, loop_factor=1):
         test_name=test_name,
         formats=formats,
         templates=[
+            LOOP_FACTOR(loop_factor),
             DEST_SYNC(DestSync.Full),
             TOPK_XL(
                 k=K,
@@ -146,7 +147,6 @@ def _config(test_name, case, ascending=None, loop_factor=1):
             ),
         ],
         runtimes=[
-            LOOP_FACTOR(loop_factor),
             TILE_COUNT(tile_cnt=num_rows * num_chunks * tiles_per_seq),
         ],
         variant_stimuli=StimuliConfig(

@@ -195,6 +195,13 @@ SDPA_SPLITFREE_ENV = "GEMMA4_SDPA_DECODE_SPLITFREE"
 # line), off in every other profile; it is read at the weight build (the pair QKV / o_proj copies) and at the decode
 # call, both through decode_flag.
 SDPA_PAIR_SPLIT_ENV = "GEMMA4_SDPA_PAIR_SPLIT"
+# GEMMA4_SDPA_K_FROM_V: the pair / group split's decode attention reads only the K tiles RoPE rotates and takes
+# K = V * w_k (w_k the k_norm weight, folded into q) on the other head dims of the K=V-tied global layers
+# (custom_ops/sdpa_decode_lse/kernels/k_from_v.hpp), in every pair_split_sdpa call: the decode step's and the vision
+# rows' prefill recompute (attention/prefill.py). On in GALAXY_LINE_PAIR_ON with the pair split, off in every other
+# profile (the group-split engines take it from their catalog env, as they take GEMMA4_SDPA_GROUP_SPLIT); read at the
+# pair / group weight build.
+SDPA_K_FROM_V_ENV = "GEMMA4_SDPA_K_FROM_V"
 # GEMMA4_SDPA_GROUP_SPLIT: the same split over the G = TP / Hkv chips holding each global KV head on a 4-chip line
 # (tt/sdpa_pair_split.py: the 12B's one KV head on all 4 chips of the (1,4) row, G = 4; the 26B-A4B's two on the chip
 # pairs of the (4,1) column, G = 2). Off in every profile until a served A/B qualifies it; read at the weight build
@@ -211,6 +218,7 @@ DECODE_FUSION_OFF = {
         **DENSE_DECODE_FUSION_ON,
         SDPA_SPLITFREE_ENV: "0",
         SDPA_PAIR_SPLIT_ENV: "0",
+        SDPA_K_FROM_V_ENV: "0",
         SDPA_GROUP_SPLIT_ENV: "0",
         VERIFY_PREFIX_LSE_ENV: "0",
     }
@@ -272,9 +280,18 @@ def measured_shape_default(shape, measured_shapes, *, galaxy=None) -> bool:
 # set. Measured served on the 31B Galaxy row engines (2026-11-11, AgentX 256K c16 ci window, TIS 712dcec35): plain
 # b4 step 28.4..59.9 -> 29.6..46.4 ms over 0..262K, (5,3) verify at the 131K rung 78.6..82.9 -> 57.8..69.0 ms,
 # total 24,321 -> 28,154 tok/s, TPOT mean 50.6 -> 42.4 ms; needles 14/14 to 248K on every engine. Env overrides win.
+# K from V on top (2026-12-04, on the tt-metal#68247 stack): the traced (1,8) decode step at 32K / 86K / 131K, 8 rows
+# 33.58 / 39.01 / 44.47 -> 33.20 / 37.71 / 42.63 ms, 16 rows 39.03 / 53.3 / 63.10 -> 38.04 / 50.6 / 58.88 ms; served
+# AgentX 256K c32 total 55,650 -> 56,450 tok/s, TPOT mean 62.7 -> 59.7 ms, prefill steps unchanged; greedy needles at
+# 32K / 131K / 254K token-identical to off.
 # The prefill pair GEMMA4_PREFILL_SEQ_PARALLEL / GEMMA4_PREFILL_DIVISOR_SLAB comes with the dense set
 # (DENSE_DECODE_FUSION_ON, measurements there).
-GALAXY_LINE_PAIR_ON = {**DENSE_DECODE_FUSION_ON, SDPA_PAIR_SPLIT_ENV: "1", VERIFY_PREFIX_LSE_ENV: "1"}
+GALAXY_LINE_PAIR_ON = {
+    **DENSE_DECODE_FUSION_ON,
+    SDPA_PAIR_SPLIT_ENV: "1",
+    VERIFY_PREFIX_LSE_ENV: "1",
+    SDPA_K_FROM_V_ENV: "1",
+}
 # The Galaxy lane engine (the 26B-A4B on the (8,4) Blackhole mesh): the fused QKV norm + RoPE program on the lane
 # decode frame, the rest as before (the lane entry's catalog carries its own set). Window 13 (2026-10-25, lane layer
 # (2,4) gate fused vs composite pcc 0.999755; served): c1 32.4 -> 37.1 tok/s/user, c32 33.4 -> 36.3, c128 29.3 ->
