@@ -45,7 +45,7 @@ class CCLManager:
         self.num_links = num_links
         self.fabric_is_2d = ttnn.get_fabric_config(mesh_device) in _2D_FABRICS
         self._topologies = self._usable(topology)
-        # Ops that take one topology read this: Torus runs Ring, Mesh Linear, and None Ring if an axis rings.
+        # For ops that take a single topology: Torus becomes Ring, Mesh Linear, and None Ring if any axis rings.
         if topology is None:
             topology = ttnn.Topology.Ring if ttnn.Topology.Ring in self._topologies else ttnn.Topology.Linear
         self.topology = {ttnn.Topology.Torus: ttnn.Topology.Ring, ttnn.Topology.Mesh: ttnn.Topology.Linear}.get(
@@ -921,9 +921,11 @@ class CCLManager:
         )
 
     def _usable(self, topology):
-        # `topology` is a request. None: Ring on each axis the fabric wraps, else Linear. Linear and Mesh: Linear on
-        # every axis. Ring and Torus: Ring on each axis that wraps, with a warning for an axis that doesn't, and an
-        # error if none does. Mesh and Torus need a 2-D fabric.
+        # Per-axis topology for the requested one:
+        #   None: Ring where the fabric wraps the axis, Linear elsewhere.
+        #   Linear, Mesh: Linear everywhere.
+        #   Ring, Torus: Ring where the axis wraps; warns for an axis that doesn't, raises if none does.
+        # Mesh and Torus need a 2-D fabric.
         if topology is not None and topology not in _REQUESTS:
             raise ValueError(f"CCLManager can't take topology {topology}")
         fabric = ttnn.get_fabric_config(self.mesh_device)
@@ -941,7 +943,8 @@ class CCLManager:
             raise ValueError(f"CCLManager can't run {topology}: no axis of mesh {shape} wraps under {fabric}")
         if open_axes:
             logger.warning(
-                f"CCLManager runs {topology} as {wraps}: mesh axis {open_axes} of {shape} doesn't wrap under {fabric}"
+                f"CCLManager: requested {topology}, but mesh axis {open_axes} of {shape} has no wrap-around link under "
+                f"{fabric}, so it runs Linear on that axis ({wraps})"
             )
         return wraps
 
