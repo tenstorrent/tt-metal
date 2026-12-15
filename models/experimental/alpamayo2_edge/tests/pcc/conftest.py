@@ -2,24 +2,14 @@
 
 # SPDX-License-Identifier: Apache-2.0
 
-"""Fixtures of the block PCC tests: the weights they run, and the TT cache over the official prefix."""
+"""Fixtures of the block PCC tests: the weights they run on."""
 
 import pytest
-import torch
 
-import ttnn
 from models.experimental.alpamayo2_edge.common.config import load_config, resolve_model_dir
-from models.experimental.alpamayo2_edge.common.sampling import MAX_NEW_TOKENS
 from models.experimental.alpamayo2_edge.common.weights import make_random_checkpoint
-from models.experimental.alpamayo2_edge.tt.utils import round_up
-from models.experimental.alpamayo2_edge.tt.action import TtActionPath
-from models.experimental.alpamayo2_edge.tt.expert import ExpertFrame, make_expert_frame
 from models.experimental.alpamayo2_edge.tests.capture import load
 from models.experimental.alpamayo2_edge.validation import cases
-from models.experimental.alpamayo2_edge.tt.text import AlpamayoCache
-
-# Fills the cache rows between the prefix and p_pad: any attention weight that leaks onto them breaks the PCC.
-POISON = 1000.0
 
 
 def pytest_configure(config):
@@ -67,28 +57,3 @@ def cfg(model_dir):
 def blocks(weights) -> dict:
     """The official single-block goldens of `weights`, with their inputs."""
     return load(cases.BLOCKS, weights)
-
-
-@pytest.fixture
-def action_path(device, cfg) -> TtActionPath:
-    return TtActionPath.from_checkpoint(cfg, device=device)
-
-
-@pytest.fixture
-def expert_setup(device, cfg, sample_inputs, official) -> tuple[AlpamayoCache, ExpertFrame, int]:
-    """The official prefix of sample 0 in a TT cache with rows [prefix_len, p_pad) poisoned, the frame built over it,
-    and prefix_len."""
-    inputs = sample_inputs
-    n = cfg.action.n_waypoints
-    offsets = official["offsets"][:1]
-    prefix_len = int(offsets.max())
-    p_pad = round_up(prefix_len, ttnn.TILE_SIZE)
-    assert p_pad > prefix_len, "the sample must leave rows between the prefix and p_pad to poison"
-    size = AlpamayoCache.size_for(inputs.input_ids.shape[1], max_new_tokens=MAX_NEW_TOKENS, action_rows=n)
-
-    pad = (0, 0, 0, p_pad - prefix_len)
-    k = [torch.nn.functional.pad(k.float(), pad, value=POISON) for k in official["k"]]
-    v = [torch.nn.functional.pad(v.float(), pad, value=POISON) for v in official["v"]]
-    cache = AlpamayoCache.from_kv(k, v, size=size, device=device)
-    frame = make_expert_frame(offsets, inputs.rope_deltas, ecfg=cfg.expert, n_waypoints=n, device=device)
-    return cache, frame, prefix_len
