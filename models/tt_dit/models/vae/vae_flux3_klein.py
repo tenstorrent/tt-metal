@@ -60,11 +60,20 @@ def _full_k_fits(cin: int, cout: int) -> bool:
     return 2 * 9 * cin * (cout + 64) <= _CONV_FULL_K_L1_BYTES
 
 
+def _out_channel_slices(cin: int, cout: int, pixels: int) -> int:
+    """Output-channel slices of a decoder conv: 1 where its full-K weights fit in L1 or its input has fewer than
+    _OUT_CHANNEL_SPLIT_MIN_PIXELS pixels, else the fewest slices (of at least 32 channels) whose weights fit, or 1
+    if none do."""
+    if _full_k_fits(cin, cout) or pixels < _OUT_CHANNEL_SPLIT_MIN_PIXELS:
+        return 1
+    return next((n for n in (2, 4, 8, 16) if cout % n == 0 and cout // n >= 32 and _full_k_fits(cin, cout // n)), 1)
+
+
 def _decoder_conv_params(
     sizes, h_factor: int, w_factor: int
 ) -> tuple[dict[tuple[int, int, int, int], dict], dict[tuple[int, int, int, int], int]]:
     """Conv2dConfig fields and output-channel slices of the decoder's convs at square outputs of each size, by
-    per-device input: 64 activation rows per core (DECODER_CONV_ACT_BLOCK_H has the exceptions), double-buffered
+    per-device input: 64 activation rows per core (_DECODER_CONV_ACT_BLOCK_H has the exceptions), double-buffered
     activations and weights, and the full inner dimension height-sharded where a conv's full-K weights fit in L1.
     Where they do not, large inputs run as output-channel slices whose weights fit, small ones block-shard."""
     configs, splits = {}, {}
@@ -75,18 +84,8 @@ def _decoder_conv_params(
             local_w = w // w_factor + 2 if w_factor > 1 else w
             for cin, cout in level:
                 shape = (local_h, local_w, cin, cout)
-                fits = _full_k_fits(cin, cout)
-                parts = 1
-                if not fits and local_h * local_w >= _OUT_CHANNEL_SPLIT_MIN_PIXELS:
-                    parts = next(
-                        (
-                            n
-                            for n in (2, 4, 8, 16)
-                            if cout % n == 0 and cout // n >= 32 and _full_k_fits(cin, cout // n)
-                        ),
-                        1,
-                    )
-                full_k = fits or parts > 1
+                parts = _out_channel_slices(cin, cout, local_h * local_w)
+                full_k = parts > 1 or _full_k_fits(cin, cout)
                 double_buffer = shape not in _DECODER_SINGLE_BUFFER_CONVS
                 configs[shape] = {
                     "act_block_h_override": _DECODER_CONV_ACT_BLOCK_H.get(shape, 64),
