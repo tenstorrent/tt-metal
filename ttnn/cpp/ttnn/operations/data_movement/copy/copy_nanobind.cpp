@@ -49,6 +49,10 @@ void bind_copy(nb::module_& mod) {
 
                 On Blackhole, `input_a` and `input_b` can also be ``FP8_E4M3`` tensors in ROW_MAJOR layout.
 
+                On Quasar, `input_a` and `input_b` can also be ``MXFP8_E4M3``, ``MXFP8_E5M2``, ``MXFP6_E2M3``,
+                ``MXFP6_E3M2``, ``MXFP4``, ``MXINT8``, ``MXINT4`` or ``MXINT2`` tensors in TILE layout,
+                both of the same dtype.
+
             Memory Support:
                 - Interleaved: DRAM and L1
                 - Sharded: HEIGHT_SHARDED, WIDTH_SHARDED and BLOCK_SHARDED in L1
@@ -106,6 +110,10 @@ void bind_assign(nb::module_& mod) {
                 values are not NaN or -0.0.
 
                 On Blackhole, the input and the output can also be ``FP8_E4M3`` tensors in ROW_MAJOR layout.
+
+                On Quasar, the input and the output can also be ``MXFP8_E4M3``, ``MXFP8_E5M2``, ``MXFP6_E2M3``,
+                ``MXFP6_E3M2``, ``MXFP4``, ``MXINT8``, ``MXINT4`` or ``MXINT2`` tensors in TILE layout,
+                both of the same dtype.
 
             Memory Support:
                 - Interleaved: DRAM and L1

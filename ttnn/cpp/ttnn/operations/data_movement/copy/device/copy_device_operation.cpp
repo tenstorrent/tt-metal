@@ -79,25 +79,29 @@ void CopyDeviceOperation::validate_on_program_cache_miss(
     using namespace tt::constants;
 
     const Tensor& input_tensor_a = tensor_args.input;
+    const auto is_supported_dtype = [](DataType dtype) {
+        return dtype == DataType::BFLOAT16 or dtype == DataType::BFLOAT8_B or dtype == DataType::FLOAT32 or
+               dtype == DataType::BFLOAT4_B or dtype == DataType::UINT32 or dtype == DataType::INT32 or
+               dtype == DataType::UINT16 or dtype == DataType::UINT8 or dtype == DataType::FP8_E4M3 or
+               tt::tt_metal::is_mx(dtype);
+    };
     TT_FATAL(
-        input_tensor_a.dtype() == DataType::BFLOAT16 or input_tensor_a.dtype() == DataType::BFLOAT8_B or
-            input_tensor_a.dtype() == DataType::FLOAT32 or input_tensor_a.dtype() == DataType::BFLOAT4_B or
-            input_tensor_a.dtype() == DataType::UINT32 or input_tensor_a.dtype() == DataType::INT32 or
-            input_tensor_a.dtype() == DataType::UINT16 or input_tensor_a.dtype() == DataType::UINT8 or
-            input_tensor_a.dtype() == DataType::FP8_E4M3,
-        "ttnn.copy only supports float, bfloat, fp8_e4m3, int32, uint32, uint16 and uint8 inputs but got {}",
+        is_supported_dtype(input_tensor_a.dtype()),
+        "ttnn.copy only supports float, bfloat, fp8_e4m3, MX, int32, uint32, uint16 and uint8 inputs but got {}",
         input_tensor_a.dtype());
     TT_FATAL(
-        operation_attributes.output_dtype == DataType::BFLOAT16 or
-            operation_attributes.output_dtype == DataType::BFLOAT8_B or
-            operation_attributes.output_dtype == DataType::FLOAT32 or
-            operation_attributes.output_dtype == DataType::BFLOAT4_B or
-            operation_attributes.output_dtype == DataType::UINT32 or
-            operation_attributes.output_dtype == DataType::INT32 or
-            operation_attributes.output_dtype == DataType::UINT16 or
-            operation_attributes.output_dtype == DataType::UINT8 or
-            operation_attributes.output_dtype == DataType::FP8_E4M3,
-        "ttnn.copy only supports float, bfloat, fp8_e4m3, int32, uint32, uint16 and uint8 output tensors but got {}",
+        is_supported_dtype(operation_attributes.output_dtype),
+        "ttnn.copy only supports float, bfloat, fp8_e4m3, MX, int32, uint32, uint16 and uint8 outputs but got {}",
+        operation_attributes.output_dtype);
+    // An MX copy of the same dtype moves whole tiles from reader to writer. A change to or from MX would go through
+    // the compute kernel, which has no MX support here.
+    TT_FATAL(
+        input_tensor_a.dtype() == operation_attributes.output_dtype or
+            (not tt::tt_metal::is_mx(input_tensor_a.dtype()) and
+             not tt::tt_metal::is_mx(operation_attributes.output_dtype)),
+        "ttnn.copy cannot change the dtype to or from an MX dtype ({} -> {}); an MX tensor can only be copied into one "
+        "of the same dtype",
+        input_tensor_a.dtype(),
         operation_attributes.output_dtype);
     TT_FATAL(
         ttnn::operations::data_movement::is_datacopy_safe_dtype_conversion(
