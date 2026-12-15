@@ -1250,13 +1250,19 @@ RingJointSDPAResultSpec RingJointSDPADeviceOperation::compute_output_specs(
     // head dim as v head dim
     out_shape[3] = v_head_dim;
 
+    // With fp32 dest accumulation the non-streaming compute path keeps its statistics (running max, LSE) in fp32,
+    // and the stats tensor is the DRAM round-trip for the LSE between ring iterations, so it follows.
+    const bool fp32_dest_acc_en =
+        std::get<2>(get_compute_kernel_config_args(input.device()->arch(), args.compute_kernel_config));
+    const DataType stats_dtype = fp32_dest_acc_en ? DataType::FLOAT32 : DataType::BFLOAT16;
+
     return {
         tt::tt_metal::TensorSpec(
             out_shape, TensorLayout(DataType::BFLOAT16, PageConfig(Layout::TILE), args.output_memory_config)),
         tt::tt_metal::TensorSpec(
             joint_output_shape, TensorLayout(DataType::BFLOAT16, PageConfig(Layout::TILE), args.output_memory_config)),
         tt::tt_metal::TensorSpec(
-            stats_shape, TensorLayout(DataType::BFLOAT16, PageConfig(Layout::TILE), args.output_memory_config))};
+            stats_shape, TensorLayout(stats_dtype, PageConfig(Layout::TILE), args.output_memory_config))};
 }
 
 RingJointSDPAResult RingJointSDPADeviceOperation::create_output_tensors(
