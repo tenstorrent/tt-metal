@@ -146,12 +146,12 @@ def test_perf_unpack_reduce_col_tilizeA_strided_quasar_math_isolate_alone(
 # directives and compares: an edit that moves a zone, or a `#line` value that is out of step, fails here. Update the table
 # only when the marker ids are meant to change, and recompute all four `#line` values then.
 STRIDED_KERNEL_ZONE_LINES = {
-    ("LLK_TRISC_UNPACK", "INIT"): 43,
-    ("LLK_TRISC_UNPACK", "TILE_LOOP"): 61,
-    ("LLK_TRISC_MATH", "INIT"): 121,
-    ("LLK_TRISC_MATH", "TILE_LOOP"): 137,
-    ("LLK_TRISC_PACK", "INIT"): 198,
-    ("LLK_TRISC_PACK", "TILE_LOOP"): 219,
+    ("LLK_TRISC_UNPACK", "INIT"): 42,
+    ("LLK_TRISC_UNPACK", "TILE_LOOP"): 60,
+    ("LLK_TRISC_MATH", "INIT"): 119,
+    ("LLK_TRISC_MATH", "TILE_LOOP"): 135,
+    ("LLK_TRISC_PACK", "INIT"): 195,
+    ("LLK_TRISC_PACK", "TILE_LOOP"): 216,
 }
 
 

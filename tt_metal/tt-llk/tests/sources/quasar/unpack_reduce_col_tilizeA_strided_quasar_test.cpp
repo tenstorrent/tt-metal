@@ -72,7 +72,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
         // (here and at the start of the math and pack sections) go together: recompute all four when lines above them
         // change. perf_unpack_reduce_col_tilizeA_strided_quasar.py::test_strided_reduce_kernel_zone_lines checks the
         // resulting zone lines.
-#line 58
+#line 57
         PROFILER_SYNC();
     }
     {
@@ -116,7 +116,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
 
 #ifdef LLK_TRISC_MATH
 // Profiler marker ids hash __LINE__; this #line keeps the marker line numbers of the other run types.
-#line 100
+#line 99
 
 #include "llk_math_common.h"
 #include "llk_math_reduce.h"
@@ -158,7 +158,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
         }
         // Profiler marker ids hash __LINE__. This #line keeps the marker line numbers below the same in every run type
         // other than MATH_ISOLATE, so their ELFs do not depend on the lines of the block above.
-#line 134
+#line 132
         PROFILER_SYNC();
     }
     {
@@ -205,7 +205,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
 
 #ifdef LLK_TRISC_PACK
 // Profiler marker ids hash __LINE__; this #line keeps the marker line numbers of the other run types.
-#line 179
+#line 177
 
 #include "ckernel_buf_desc.h"
 #include "llk_pack.h"
