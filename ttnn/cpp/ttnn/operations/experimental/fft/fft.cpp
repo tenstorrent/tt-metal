@@ -1168,9 +1168,7 @@ static void preflight_fft_input(
     TT_FATAL(dev != nullptr, "{}: input tensor must reside on a device.", op_name);
     TT_FATAL(
         dev->arch() == tt::ARCH::WORMHOLE_B0 || dev->arch() == tt::ARCH::BLACKHOLE,
-        "{}: only Wormhole B0 and Blackhole are supported (got arch={}). "
-        "Grayskull is not supported. Blackhole is experimental and unmeasured "
-        "— first run on BH silicon may surface tuning or alignment issues.",
+        "{}: only Wormhole B0 and Blackhole are supported (got arch={}).",
         op_name,
         static_cast<int>(dev->arch()));
 
