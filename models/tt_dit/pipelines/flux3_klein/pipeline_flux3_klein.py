@@ -583,9 +583,9 @@ class Flux3KleinPipeline:
         return noise, x_host
 
     def _free_other_transformer_states(self, image_rows: int, reference_length: int | None = None) -> None:
-        """Frees the cached transformer states of every other layout (every other size without `cond_rows`): at the
-        largest size, the reference encoder and the denoise need their DRAM (a TP2 group holds twice the DiT weights).
-        """
+        """Frees the cached transformer states of every other layout (another size, or another reference length when
+        `reference_length` is set): at the largest size, the reference encoder and the denoise need their DRAM (a TP2
+        group holds twice the DiT weights)."""
         stale = [
             key
             for key in self._transformer_states

@@ -400,9 +400,9 @@ class Flux3KleinSequenceLayout:
 
     Each mode is a separate SP-sharded tensor of L_m rows rounded up to sp_factor * TILE. The single stage is
     [image | image_cond valid | text | image_cond pad | pad] with all alignment rows at the end, reached with one
-    all-gather of the per-device concat [img_d | cond_d | txt_d] and a row gather. Text rows past text_valid and
-    reference rows past cond_valid (a reference bucket's padding) are masked as attention keys: every masked row sits
-    after every attended one.
+    all-gather of the per-device concat [img_d | cond_d | txt_d] and a row gather. Text rows past
+    attended_text_length and reference rows past attended_reference_length (a reference bucket's padding) are masked as
+    attention keys: every masked row sits after every attended one.
     """
 
     sp_factor: int
@@ -414,7 +414,7 @@ class Flux3KleinSequenceLayout:
 
     def __post_init__(self) -> None:
         if self.attended_reference_length is None:
-            object.__setattr__(self, "cond_valid", self.lengths["image_cond"])
+            object.__setattr__(self, "attended_reference_length", self.lengths["image_cond"])
         assert 0 <= self.attended_reference_length <= self.lengths["image_cond"]
         padded = {m: ttnn.core.roundup(self.lengths[m], self.sp_factor * TILE) for m in TOKEN_MODES}
         object.__setattr__(self, "padded", padded)

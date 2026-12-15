@@ -5,9 +5,9 @@
 """Host-only checks of the single- and multi-reference rules and the reference token layout. No device needed.
 
 The canvas sizes are BFL's own (reference/src/flux3/pipeline.py reference_canvas and prepare_multi_reference, evaluated
-on these inputs). A reference
-padded to its token bucket must put every masked row (text past text_valid, the bucket's pad, alignment) after every
-attended row, and a reference that fills its bucket must keep the unpadded layout.
+on these inputs). A reference padded to its token bucket must put every masked row (text past attended_text_length,
+the bucket's pad, alignment) after every attended row, and a reference that fills its bucket must keep the unpadded
+layout.
 """
 
 from __future__ import annotations
