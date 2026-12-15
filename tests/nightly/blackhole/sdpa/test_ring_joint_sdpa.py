@@ -967,6 +967,7 @@ def run_ring_joint_sdpa(
     d_k=None,
     d_v=None,
     kv_dtype=None,
+    v_dtype=None,
     is_causal=False,
     is_balanced=False,
     pcc_threshold=DEFAULT_PCC_THRESHOLD,
@@ -993,6 +994,7 @@ def run_ring_joint_sdpa(
         d_k: Key head dimension (defaults to d_q)
         d_v: Value head dimension (defaults to d_q)
         kv_dtype: Data type for K/V tensors (defaults to q_dtype, can be ttnn.bfloat8_b for MLA)
+        v_dtype: Data type for V and its gather buffer (defaults to kv_dtype)
         is_causal: Whether to use causal attention mask
         is_balanced: Whether to use balanced zigzag work distribution (for causal attention)
         pcc_threshold: Pearson correlation threshold for accuracy
@@ -1009,12 +1011,14 @@ def run_ring_joint_sdpa(
         d_v = d_q
     if kv_dtype is None:
         kv_dtype = q_dtype
+    if v_dtype is None:
+        v_dtype = kv_dtype
 
     logger.debug(
         f"run_ring_joint_sdpa params: b={b}, nhq={nhq}, nhk={nhk}, nhv={nhv}, "
         f"sq={sq}, d_q={d_q}, d_k={d_k}, d_v={d_v}, "
         f"q_chunk={q_chunk_size}, k_chunk={k_chunk_size}, "
-        f"q_dtype={q_dtype}, kv_dtype={kv_dtype}, "
+        f"q_dtype={q_dtype}, kv_dtype={kv_dtype}, v_dtype={v_dtype}, "
         f"is_causal={is_causal}, is_balanced={is_balanced}, "
         f"pcc_threshold={pcc_threshold}, rmse_threshold={rmse_threshold}, "
         f"do_check={do_check}, num_iterations={num_iterations}"
@@ -1090,7 +1094,7 @@ def run_ring_joint_sdpa(
         )
         persistent_output_buffer_v = ttnn.from_torch(
             torch.zeros(b, nhv, expected_output_seq_len, d_v),
-            dtype=kv_dtype,
+            dtype=v_dtype,
             layout=ttnn.TILE_LAYOUT,
             device=mesh_device,
             mesh_mapper=ttnn.ShardTensor2dMesh(mesh_device, mesh_shape=tuple(mesh_device.shape), dims=kv_shard_dims),
@@ -1127,7 +1131,7 @@ def run_ring_joint_sdpa(
                 mesh_device, mesh_shape=tuple(mesh_device.shape), dims=sdpa_input_shard_dims
             ),
         )
-        # K, V tensors use kv_dtype (can be bfloat8_b for MLA)
+        # K, V tensors use kv_dtype (can be bfloat8_b for MLA); V may override it with v_dtype
         tt_K = ttnn.from_torch(
             K,
             dtype=kv_dtype,
@@ -1139,7 +1143,7 @@ def run_ring_joint_sdpa(
         )
         tt_V = ttnn.from_torch(
             V,
-            dtype=kv_dtype,
+            dtype=v_dtype,
             layout=ttnn.TILE_LAYOUT,
             device=mesh_device,
             mesh_mapper=ttnn.ShardTensor2dMesh(
@@ -5480,6 +5484,36 @@ def test_ring_joint_attention_logical_tensor_accuracy(is_causal, is_balanced):
         is_causal=is_causal,
         is_balanced=is_balanced,
         logical_as_tensor=True,
+    )
+
+
+# On an 8-chip ring this case measures PCC 0.9997 with bfloat8_b V and 0.992 with bfloat4_b V.
+BF4_V_PCC_THRESHOLD = 0.99
+
+
+def test_ring_joint_attention_gqa_bf4_v_accuracy():
+    """K in bfloat8_b and V in bfloat4_b: the fused all-gather moves each at its own page size."""
+    model = MODEL_CONFIGS["minimax3_gqa_smoke"]
+    nhq, nhk, nhv = scaled_model_heads_for_mesh(model, MESH_CONFIG)
+    run_ring_joint_sdpa(
+        MESH_CONFIG,
+        BATCH_SIZE,
+        nhq,
+        nhk,
+        model.seq_len * MESH_CONFIG.sp_size,
+        model.d_q,
+        model.q_chunk_sizes[0],
+        model.k_chunk_sizes[0],
+        model.q_dtype,
+        nhv=nhv,
+        d_k=model.d_k,
+        d_v=model.d_v,
+        kv_dtype=ttnn.bfloat8_b,
+        v_dtype=ttnn.bfloat4_b,
+        is_causal=True,
+        is_balanced=True,
+        pcc_threshold=BF4_V_PCC_THRESHOLD,
+        rmse_threshold=DEFAULT_RMSE_THRESHOLD,
     )
 
 

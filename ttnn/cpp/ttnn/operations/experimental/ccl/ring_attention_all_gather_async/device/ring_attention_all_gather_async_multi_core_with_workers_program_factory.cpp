@@ -266,23 +266,41 @@ constexpr uint32_t kContiguousPagesAdvanced = 1;
 constexpr bool kForwardDirection = true;
 constexpr bool kBackwardDirection = false;
 
+// Inputs may differ in page size. Every input's packets carry the same page count, sized for the largest page
+// (the transport page size), and each input's pages are packed at its own size.
+std::vector<uint32_t> get_input_page_sizes(const std::vector<Tensor>& input_tensors) {
+    std::vector<uint32_t> page_sizes;
+    page_sizes.reserve(input_tensors.size());
+    for (const auto& tensor : input_tensors) {
+        page_sizes.push_back(tensor.buffer()->page_size());
+    }
+    return page_sizes;
+}
+
+uint32_t get_transport_page_size(const std::vector<uint32_t>& page_sizes) {
+    return page_sizes.empty() ? 0 : *std::max_element(page_sizes.begin(), page_sizes.end());
+}
+
 bool supports_output_bank_owned_schedule(
-    const std::vector<Tensor>& output_tensors, int32_t dim, uint32_t transport_page_size) {
-    if (dim != kSequenceDimension || output_tensors.empty() || transport_page_size == 0) {
+    const std::vector<Tensor>& input_tensors, const std::vector<Tensor>& output_tensors, int32_t dim) {
+    const auto page_sizes = get_input_page_sizes(input_tensors);
+    const uint32_t max_page_size = get_transport_page_size(page_sizes);
+    if (dim != kSequenceDimension || output_tensors.empty() || output_tensors.size() != page_sizes.size() ||
+        std::find(page_sizes.begin(), page_sizes.end(), 0u) != page_sizes.end()) {
         return false;
     }
     const auto* device = output_tensors.front().device();
     const uint32_t num_dram_banks = device->allocator()->get_num_banks(tt::tt_metal::BufferType::DRAM);
+    for (size_t i = 0; i < output_tensors.size(); ++i) {
+        const auto& buffer = *output_tensors[i].buffer();
+        if (output_tensors[i].device() != device || !buffer.is_dram() ||
+            buffer.buffer_layout() != tt::tt_metal::TensorMemoryLayout::INTERLEAVED ||
+            buffer.aligned_page_size() != page_sizes[i]) {
+            return false;
+        }
+    }
     return device->arch() == tt::ARCH::BLACKHOLE && num_dram_banks > 0 &&
-           std::all_of(
-               output_tensors.begin(),
-               output_tensors.end(),
-               [transport_page_size, device](const Tensor& tensor) {
-                   return tensor.device() == device && tensor.buffer()->is_dram() &&
-                          tensor.buffer()->buffer_layout() == tt::tt_metal::TensorMemoryLayout::INTERLEAVED &&
-                          tensor.buffer()->aligned_page_size() == transport_page_size;
-               }) &&
-           tt::tt_fabric::get_tt_fabric_max_payload_size_bytes() / transport_page_size >= kMaxScatterPagesPerPacket;
+           tt::tt_fabric::get_tt_fabric_max_payload_size_bytes() / max_page_size >= kMaxScatterPagesPerPacket;
 }
 
 }  // namespace CMAKE_UNIQUE_NAMESPACE
@@ -290,8 +308,8 @@ bool supports_output_bank_owned_schedule(
 
 bool ring_attention_all_gather_async_detail::uses_output_bank_owned_schedule(
     const std::vector<Tensor>& input_tensors, const std::vector<Tensor>& output_tensors, int32_t dim) {
-    return !input_tensors.empty() && CMAKE_UNIQUE_NAMESPACE::supports_output_bank_owned_schedule(
-                                         output_tensors, dim, input_tensors.front().buffer()->page_size());
+    return !input_tensors.empty() &&
+           CMAKE_UNIQUE_NAMESPACE::supports_output_bank_owned_schedule(input_tensors, output_tensors, dim);
 }
 
 void ring_attention_neighbor_halo_exchange_helper(
@@ -322,6 +340,13 @@ void ring_attention_neighbor_halo_exchange_helper(
     using tt::tt_metal::WriterConfigDescriptor;
 
     TT_FATAL(!input_tensors.empty() && input_tensors.size() == output_tensors.size(), "Invalid halo tensor list");
+    for (const auto& input : input_tensors) {
+        TT_FATAL(
+            input.buffer()->page_size() == input_tensors.front().buffer()->page_size(),
+            "Neighbor halo requires every input to share one page size, got {} and {}",
+            input_tensors.front().buffer()->page_size(),
+            input.buffer()->page_size());
+    }
     TT_FATAL(
         semaphores.size() >= 3,
         "Neighbor halo requires three global semaphores: backward all-gather, forward all-gather, and dedicated halo. "
@@ -851,10 +876,6 @@ void ring_attention_all_gather_async_multi_core_with_workers_helper(
         fused_op_signaler_forward = fused_op_signaler.value();
     }
 
-    // Get OP Config, topology config
-    std::vector<Tensor> input_tensors = input_tensor;
-    const std::vector<Tensor>& output_tensors = output_tensor;
-    const auto& op_config = ttnn::ccl::CCLOpConfig(input_tensors, output_tensors, topology);
     auto [unicast_forward_args, unicast_backward_args] = ccl::get_forward_backward_line_unicast_configuration(
         target_device_coord, forward_device_coord, backward_device_coord, mesh_device);
     auto [num_targets_forward, num_targets_backward, dynamic_alternate] =
@@ -865,7 +886,8 @@ void ring_attention_all_gather_async_multi_core_with_workers_helper(
     }
     // L1 Scratch CB Creation
     const uint32_t max_payload_size_bytes = tt::tt_fabric::get_tt_fabric_max_payload_size_bytes();
-    const uint32_t l1_scratch_cb_page_size_bytes = op_config.get_page_size();
+    const std::vector<uint32_t> input_page_sizes = get_input_page_sizes(input_tensor);
+    const uint32_t l1_scratch_cb_page_size_bytes = get_transport_page_size(input_page_sizes);
     const uint32_t num_dram_banks = mesh_device->allocator()->get_num_banks(tt::tt_metal::BufferType::DRAM);
     const bool output_bank_owned_schedule =
         ring_attention_all_gather_async_detail::uses_output_bank_owned_schedule(input_tensor, output_tensor, dim);
@@ -941,7 +963,9 @@ void ring_attention_all_gather_async_multi_core_with_workers_helper(
     // Must be >= kDoubleBufferingFactor * prefetch_packets * num_pages_per_packet for deadlock-free buffering
     // (see PREFETCH_PACKETS in ring_attention_all_gather_reader.cpp).
     const uint32_t cb_num_pages = kDoubleBufferingFactor * kPrefetchPackets * num_pages_per_packet;
-    const tt::DataFormat df = tt::tt_metal::datatype_to_dataformat_converter(input_tensor[0].dtype());
+    const auto largest_page_input = static_cast<size_t>(
+        std::distance(input_page_sizes.begin(), std::max_element(input_page_sizes.begin(), input_page_sizes.end())));
+    const tt::DataFormat df = tt::tt_metal::datatype_to_dataformat_converter(input_tensor[largest_page_input].dtype());
 
     // CBs for transferring data between sender_reader and sender_writer
     uint32_t sender_forward_cb_index = tt::CB::c_in0;
@@ -1083,7 +1107,7 @@ void ring_attention_all_gather_async_multi_core_with_workers_helper(
             0,                                                  // kMyTransportRank (common arg 0)
             cb_index,                                           // kCbOutputId
             num_pages_per_packet,                               // kPacketSizeInPages
-            op_config.get_page_size(),                          // kInputTensorPageSize
+            l1_scratch_cb_page_size_bytes,                      // kCbPageSize
             0,                                                  // kNumTargetsForwardDirection (common arg 1)
             0,                                                  // kNumTargetsBackwardDirection (common arg 2)
             static_cast<uint32_t>(topology),                    // kTopology
@@ -1109,8 +1133,8 @@ void ring_attention_all_gather_async_multi_core_with_workers_helper(
         TT_FATAL(
             args.size() == ttnn::ring_attention_all_gather::kReaderFixedCompileTimeArgCount,
             "ring-attention reader fixed compile-time argument count changed unexpectedly");
-        // TensorAccessorArgs tuples expect one page-size entry per tensor before the accessor blocks.
-        args.insert(args.end(), num_inputs, op_config.get_page_size());
+        // One page-size entry per input before the accessor blocks: the kernels read input i's page size here.
+        args.insert(args.end(), input_page_sizes.begin(), input_page_sizes.end());
         for (const auto& tensor : input_tensor) {
             tt::tt_metal::TensorAccessorArgs(tensor.mesh_tensor()).append_to(args);
         }
@@ -1138,7 +1162,7 @@ void ring_attention_all_gather_async_multi_core_with_workers_helper(
             packet_header_cb_index,                             // kReservedPacketHeaderCbId
             cb_index,                                           // kCbOutputId
             num_pages_per_packet,                               // kPacketSizeInPages
-            op_config.get_page_size(),                          // kOutputPageSize
+            l1_scratch_cb_page_size_bytes,                      // kCbPageSize
             0,                                                  // kNumTargetsForwardDirection (common arg 1)
             0,                                                  // kNumTargetsBackwardDirection (common arg 2)
             static_cast<uint32_t>(fuse_op),                     // kFuseOp
@@ -1162,8 +1186,8 @@ void ring_attention_all_gather_async_multi_core_with_workers_helper(
         TT_FATAL(
             args.size() == ttnn::ring_attention_all_gather::kWriterFixedCompileTimeArgCount,
             "ring-attention writer fixed compile-time argument count changed unexpectedly");
-        // TensorAccessorArgs tuples expect one page-size entry per tensor before the accessor blocks.
-        args.insert(args.end(), num_inputs, op_config.get_page_size());
+        // One page-size entry per input before the accessor blocks: the kernels read input i's page size here.
+        args.insert(args.end(), input_page_sizes.begin(), input_page_sizes.end());
         for (const auto& tensor : output_tensor) {
             tt::tt_metal::TensorAccessorArgs(tensor.mesh_tensor()).append_to(args);
         }

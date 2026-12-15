@@ -14,11 +14,14 @@
 // Batch packetized DRAM reads into a CB while keeping multiple packets in flight. The caller
 // provides the source page mapping; this supports both the dense and neighbor-halo readers
 // without duplicating FIFO-wrap arithmetic.
+// Every helper here packs a packet's pages back to back at input_page_size and starts each packet on a
+// CB slot of packet_size_in_pages * cb_page_size bytes; an input with smaller pages leaves the slot tail unused.
 template <
     uint32_t input_page_size,
     uint32_t packet_size_in_pages,
     uint32_t prefetch_packets,
     uint32_t contig_pages_advanced,
+    uint32_t cb_page_size = input_page_size,
     typename Accessor,
     typename PageIdFn>
 FORCE_INLINE void prefetch_batch_read_tiles(
@@ -54,7 +57,7 @@ FORCE_INLINE void prefetch_batch_read_tiles(
                 l1_write_addr += payload_size_bytes;
                 tiles_read += contig_pages_advanced;
             }
-            l1_write_addr += (packet_size_in_pages - pages_to_read) * input_page_size;
+            l1_write_addr += packet_size_in_pages * cb_page_size - pages_to_read * input_page_size;
         }
         noc.async_read_barrier();
         for (uint32_t packet = 0; packet < batch_packets; ++packet) {
@@ -69,6 +72,7 @@ template <
     uint32_t input_page_size,
     uint32_t packet_size_in_pages,
     uint32_t prefetch_packets,
+    uint32_t cb_page_size = input_page_size,
     typename Accessor,
     typename NextPacketFn>
 FORCE_INLINE void prefetch_batch_read_physically_contiguous_packets(
@@ -97,7 +101,7 @@ FORCE_INLINE void prefetch_batch_read_physically_contiguous_packets(
                 pages_to_read * input_page_size,
                 {},
                 {});
-            l1_write_addr += packet_size_in_pages * input_page_size;
+            l1_write_addr += packet_size_in_pages * cb_page_size;
         }
         packets_read += batch_packets;
         noc.async_read_barrier();
@@ -113,6 +117,7 @@ template <
     uint32_t input_page_size,
     uint32_t packet_size_in_pages,
     uint32_t prefetch_packets,
+    uint32_t cb_page_size = input_page_size,
     typename Accessor,
     typename NextPacketFn,
     typename PacketPageIdFn>
@@ -145,7 +150,7 @@ FORCE_INLINE void prefetch_batch_read_packets(
                     {});
                 l1_write_addr += input_page_size;
             }
-            l1_write_addr += (packet_size_in_pages - pages_to_read) * input_page_size;
+            l1_write_addr += packet_size_in_pages * cb_page_size - pages_to_read * input_page_size;
         }
         packets_read += batch_packets;
         noc.async_read_barrier();
