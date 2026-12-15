@@ -384,3 +384,25 @@ adapter fl2v v1.3 on both sides in the rows. Half-precision twin on a box with r
   at the cut). Job `t1917-mir-r3b3` (12 h), first snapshot 16:53:10 PST, a round is about 11-13 min.
   The old job was stopped by its name with `ttp detach --stop`. mirror1917.sh's copy limit is now 1500 s.
 - wake1917.sh also wakes when `t1917-mir-r3b3` ended or no `block-ckpt.at` is there by 17:25 PST.
+
+## 17:25 PST 12-14: run 7565 (the update of 17:10 PST: files outside the task folder, the EMBEDS_PCC figure)
+
+- Update item 1 done: ledger entry 10699 (blx04) for `/home/smarton/fasth3/data/t1917` (ends 12-28, undo
+  `rm -rf` of that folder); `/tmp/t1917-stage.sha` moved to `/home/smarton/fasth3/data/t1917/stage/t1917-stage.sha`.
+  Every hand-off from now lists the paths written outside the task folder: `/home/smarton/fasth3/data/t1917/`
+  (stage/, mirror/r3b, mirror/r4-fp32, mirror/r4-bf16, r3/, r4/), `/home/smarton/fasth3/private/t1917/`, and the
+  box folders of ledger entries 10659 (yyz2-d30u08), 10678 (yyz2-c21u08), 10685 (yyz2-d26u08), 10690
+  (yyz2-d35u02), 10693 (yyz2-c31u02).
+- Update item 4, EMBEDS_PCC 0.788867: it is over the 2288 true prompt rows only (drive1917.py compares rows
+  [0, n_true) x 5120 channels, one PCC over all values; the device pads to 4096, those rows are not in it).
+  New script `embcmp1917.py` (CPU only, on yyz2-d30u08 as `$Q/bin/embcmp1917.py`), output in
+  `/home/smarton/fasth3/private/t1917/j2/embeds-rows.txt`: rel RMS 0.62; by token row PCC min 0.4945, p5 0.8833,
+  p25 0.9925, median 0.9988, p75 0.9996; 135 of 2288 rows under 0.9. Rows [0,286) are about 9 times larger
+  (rms device 29.3, CPU 34.4) and read 0.771; the later eighths 0.971 to 0.997. 8 of 5120 channels hold 95.5% of
+  the CPU's energy; without them 0.955. Sent: hosts note 17:21 PST and to ltx-rt-mac note b28c0a3037ebc6e6.
+- Box-hours: j2a, j2b and r4a were added by their senders; j2a stands twice (lines 236 and 237 of
+  `/home/smarton/fasth3/data/box-hours/2026-12-14.tsv`, 267 s counted double; left as it is, an append-only file).
+- 17:21 PST: R4 fp32 (yyz2-d26u08) block 45/50 of forward 1, 149 s a block: forward 1 about 17:33 PST;
+  R3 (yyz2-c21u08) block 36/50, 204 s: about 18:06 PST; twin (yyz2-c31u02) block 6/50, 327 s: about 21:24 PST.
+  Watchers `t1917-r3row` (runs/7531), `t1917-r4row2`, mirrors `t1917-mir-r3b3`, `t1917-mir-r42`,
+  `t1917-mir-twin` (runs/7547) alive.
