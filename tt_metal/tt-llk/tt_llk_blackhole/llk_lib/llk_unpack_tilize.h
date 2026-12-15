@@ -639,7 +639,7 @@ inline void _llk_unpack_tilizeA_B_(
         sync::semaphore::get<hal_lib::UNPACK_SYNC_SEM>();
 
         // Switch unpacker config context
-        hal_lib::switch_config_context(unp_cfg_context);
+        hal_lib::switch_config_context_branched(unp_cfg_context);
     };
 
     for (std::uint32_t n = 0; n + 1 < num_faces; n++)
