@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <cstdlib>
+#include <map>
 #include <optional>
 #include <utility>
 #include <vector>
@@ -17,7 +18,7 @@
 #include <enchantum/enchantum.hpp>
 
 #include <tt-metalium/execution/distributed.hpp>
-#include <tt-metalium/experimental/fabric/control_plane.hpp>
+#include "tt_metal/fabric/control_plane.hpp"
 #include <tt-metalium/experimental/fabric/fabric.hpp>
 #include <tt-metalium/mesh/mesh_device.hpp>
 #include <tt-metalium/discovery/system_mesh.hpp>
@@ -27,6 +28,7 @@
 #include "impl/context/metal_context.hpp"
 #include "llrt/tt_cluster.hpp"
 #include "tt_metal/fabric/graph/fabric_graph_inputs.hpp"
+#include "tt_metal/fabric/graph/fabric_wiring_rules.hpp"
 #include "tt_metal/fabric/fabric_builder_context.hpp"
 #include "tt_metal/fabric/fabric_context.hpp"
 #include "tt_metal/fabric/graph/graph_fabric_build_session.hpp"
@@ -127,7 +129,16 @@ protected:
 };
 
 TEST_F(GraphFabricInterDomain, PerimeterLeavesTheDomain) {
-    SetFabricConfig(FabricConfig::FABRIC_2D, FabricReliabilityMode::RELAXED_SYSTEM_HEALTH_SETUP_MODE);
+    // TT_INTER_DOMAIN_FABRIC: FABRIC_2D by default, or a torus
+    const char* fabric_env = std::getenv("TT_INTER_DOMAIN_FABRIC");
+    const auto fabric = enchantum::cast<FabricConfig>(fabric_env ? fabric_env : "FABRIC_2D");
+    ASSERT_TRUE(fabric.has_value()) << "unknown TT_INTER_DOMAIN_FABRIC " << fabric_env;
+    // TT_FABRIC_ROUTING_PLANES=<n> routes on fewer planes than there are links (scenario 3's split side)
+    const char* planes = std::getenv("TT_FABRIC_ROUTING_PLANES");
+    SetFabricConfig(
+        *fabric,
+        FabricReliabilityMode::RELAXED_SYSTEM_HEALTH_SETUP_MODE,
+        planes ? std::optional<uint8_t>(static_cast<uint8_t>(std::stoul(planes))) : std::nullopt);
     using namespace tt::tt_metal::distributed;
     auto mesh = MeshDevice::create(MeshDeviceConfig(SystemMesh::instance().shape()));
 
@@ -166,7 +177,30 @@ TEST_F(GraphFabricInterDomain, PerimeterLeavesTheDomain) {
 
     const auto api_ports = internal::get_inter_domain_ports(*mesh);
     EXPECT_EQ(api_ports.size(), ports.size());
+    // every routed port on a plane the domain routes on owns it
+    std::map<uint32_t, std::pair<size_t, size_t>> owned_by_plane;  // plane -> (routed, owning)
     for (const auto& port : api_ports) {
+        if (port.has_router) {
+            auto& [routed, owning] = owned_by_plane[port.plane];
+            ++routed;
+            owning += port.owns_plane;
+        }
+    }
+    for (const auto& [plane, counts] : owned_by_plane) {
+        std::cout << "plane " << plane << ": " << counts.first << " routed ports, " << counts.second << " own it"
+                  << std::endl;
+    }
+    if (const auto it = owned_by_plane.find(0); it != owned_by_plane.end()) {
+        EXPECT_EQ(it->second.second, it->second.first) << "a routed port on plane 0 owns no plane";
+    }
+    // a port on Z gets a router only where the stock inter-mesh boundary router it would reuse can be built
+    const bool z_ports_get_routers = stock_z_boundary_router_fits(
+        tt::tt_metal::MetalContext::instance().get_control_plane().get_fabric_context().get_builder_context()
+            .get_intermesh_vc_config());
+    for (const auto& port : api_ports) {
+        if (port.direction == RoutingDirection::Z && !z_ports_get_routers) {
+            EXPECT_FALSE(port.has_router) << port.node << " chan " << int(port.eth_chan) << " is on Z";
+        }
         if (!port.has_router) {
             continue;
         }

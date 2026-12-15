@@ -5,9 +5,12 @@
 #include <stdint.h>
 #include "api/dataflow/dataflow_api.h"
 #include "api/dataflow/noc.h"
-#include "api/dataflow/circular_buffer.h"
+#include "api/dataflow/dataflow_buffer.h"
 #include "api/dataflow/endpoints.h"
 #include "api/core_local_mem.h"
+#include "api/scratchpad.h"
+#include "api/tensor/noc_traits.h"
+#include "experimental/kernel_args.h"
 
 // Native sharded roll copy kernel — supports both L1-sharded and DRAM-sharded tensors.
 //
@@ -16,15 +19,19 @@
 // from a source shard (possibly on another core/bank) into the local output shard.
 //
 // L1 mode: segment offsets can be arbitrary (a within-row rotation produces unaligned runs),
-// so every segment is staged through a scratch CB: we NOC-read an alignment-padded superset
-// of the run into the scratch buffer, then copy the exact bytes out locally. The scratch CB
+// so every segment is staged through a scratchpad: we NOC-read an alignment-padded superset
+// of the run into the scratch buffer, then copy the exact bytes out locally. The scratchpad
 // is double-buffered so reads overlap copies.
 //
-// DRAM mode: source data is read from DRAM via get_noc_addr_from_bank_id; the result is
+// DRAM mode: source data is read from DRAM by bank id; the result is
 // staged in scratch L1. The destination is also DRAM, written back via NOC async write.
-// DRAM transfers are tile-aligned so no sub-alignment padding is needed. Both DRAM modes take the
-// input and output base addresses from common runtime args 0 and 1; per-core args carry only bank
-// ids and offsets from those bases.
+// DRAM transfers are tile-aligned so no sub-alignment padding is needed. Both DRAM modes address the
+// input and output through a BankView of each tensor; per-core args carry only bank ids and offsets
+// into each tensor's region of a bank.
+//
+// The mode is a define: ROLL_DRAM_RM, ROLL_DRAM_TILE, or neither for L1. Each mode binds different
+// resources, and a kernel may not name a resource it has not bound, so the mode branches are
+// preprocessor-gated.
 
 // Local copy of `copy_size` bytes. Prefers 32-bit word copies; falls back to bytes.
 inline void local_copy(uint32_t src_addr, uint32_t dst_addr, uint32_t copy_size) {
@@ -50,64 +57,60 @@ inline void local_copy(uint32_t src_addr, uint32_t dst_addr, uint32_t copy_size)
 }
 
 void kernel_main() {
-    constexpr uint32_t output_cb_id = get_compile_time_arg_val(0);
-    constexpr uint32_t scratch_cb_id = get_compile_time_arg_val(1);
-    constexpr uint32_t alignment = get_compile_time_arg_val(2);
-    constexpr uint32_t scratch_half = get_compile_time_arg_val(3);
-    constexpr uint32_t mode = get_compile_time_arg_val(4);             // 0=L1, 1=DRAM_TILE, 2=DRAM_RM
-    constexpr uint32_t shard_size = get_compile_time_arg_val(5);       // DRAM_RM: full shard bytes
-    constexpr uint32_t dram_src0_cb_id = get_compile_time_arg_val(6);  // DRAM_RM: staging slot 0
-    constexpr uint32_t dram_src1_cb_id = get_compile_time_arg_val(7);  // DRAM_RM: staging slot 1
-    constexpr uint32_t dram_dst_cb_id = get_compile_time_arg_val(8);   // DRAM_RM: dst assembly
+    constexpr uint32_t alignment = get_arg(args::alignment);
+    constexpr uint32_t scratch_half = get_arg(args::scratch_half);
+    constexpr uint32_t shard_size = get_arg(args::shard_size);  // DRAM_RM: full shard bytes
 
-    // Scratch CB is used by L1 mode (alignment padding) and DRAM TILE mode (staging).
+#if !defined(ROLL_DRAM_RM)
+    // Scratch is used by L1 mode (alignment padding) and DRAM TILE mode (staging).
     // Declared here so both branches can access it.
-    CircularBuffer scratch_cb(scratch_cb_id);
-    const uint32_t scratch_base = scratch_cb.get_write_ptr();
+    Scratchpad<uint8_t> scratch(scratch::scratch);
+    const uint32_t scratch_base = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(&scratch[0]));
+#endif
 
     Noc noc;
 
+    // Index into this core's vararg block (its transfers; DRAM_RM: its source bank ids first).
     uint32_t arg_idx = 0;
 
-    if constexpr (mode == 2) {
+#if defined(ROLL_DRAM_RM)
+    {
         // DRAM RM mode: read full source shard(s) from DRAM into L1 staging, assemble the
         // rolled result in L1 via local element copies, then write full shard to DRAM dst.
         // All DRAM NOC transfers are shard-sized (validated DRAM-alignment aligned) — no
         // sub-alignment issue. The host computes the staging row pitch using the DRAM alignment
         // (64B on Blackhole, 32B on Wormhole) so the staged layout matches the in-DRAM layout.
-        CircularBuffer src_cbs[2] = {CircularBuffer(dram_src0_cb_id), CircularBuffer(dram_src1_cb_id)};
-        CircularBuffer dst_cb(dram_dst_cb_id);
-        const uint32_t src_base[2] = {src_cbs[0].get_write_ptr(), src_cbs[1].get_write_ptr()};
-        const uint32_t dst_base = dst_cb.get_write_ptr();
+        Scratchpad<uint8_t> dram_src0(scratch::dram_src0);  // staging source 0
+        Scratchpad<uint8_t> dram_src1(scratch::dram_src1);  // staging source 1
+        Scratchpad<uint8_t> dram_dst(scratch::dram_dst);    // dst assembly
+        const uint32_t src_base[2] = {
+            static_cast<uint32_t>(reinterpret_cast<uintptr_t>(&dram_src0[0])),
+            static_cast<uint32_t>(reinterpret_cast<uintptr_t>(&dram_src1[0]))};
+        const uint32_t dst_base = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(&dram_dst[0]));
 
-        AllocatorBank<AllocatorBankType::DRAM> dram_bank;
-
-        // Each bank holds one shard, at the buffer's base address.
-        const uint32_t input_base = get_common_arg_val<uint32_t>(0);
-        const uint32_t output_base = get_common_arg_val<uint32_t>(1);
-        const uint32_t dst_bank_id = get_arg_val<uint32_t>(arg_idx++);
-        const uint32_t num_src = get_arg_val<uint32_t>(arg_idx++);
+        // Each bank holds one shard, at the start of the tensor's region of that bank.
+        const auto input = TensorAccessor(tensor::input);
+        const auto output = TensorAccessor(tensor::output);
+        const BankView input_bank(input);
+        const BankView output_bank(output);
+        const uint32_t dst_bank_id = get_arg(args::dst_bank_id);
+        const uint32_t num_src = get_arg(args::num_src);
 
         for (uint32_t s = 0; s < num_src; s++) {
-            const uint32_t bank_id = get_arg_val<uint32_t>(arg_idx++);
-            noc.async_read(
-                dram_bank,
-                CoreLocalMem<uint32_t>(src_base[s]),
-                shard_size,
-                {.bank_id = bank_id, .addr = input_base},
-                {});
+            const uint32_t bank_id = get_vararg(arg_idx++);
+            noc.async_read(input_bank, CoreLocalMem<uint32_t>(src_base[s]), shard_size, {.bank_id = bank_id}, {});
         }
         noc.async_read_barrier();
 
-        const uint32_t num_transfers = get_arg_val<uint32_t>(arg_idx++);
+        const uint32_t num_transfers = get_arg(args::num_transfers);
         for (uint32_t t = 0; t < num_transfers; t++) {
-            const uint32_t src_slot = get_arg_val<uint32_t>(arg_idx++);
-            uint32_t src_off = get_arg_val<uint32_t>(arg_idx++);
-            uint32_t dst_off = get_arg_val<uint32_t>(arg_idx++);
-            const uint32_t copy_sz = get_arg_val<uint32_t>(arg_idx++);
-            const uint32_t src_str = get_arg_val<uint32_t>(arg_idx++);
-            const uint32_t dst_str = get_arg_val<uint32_t>(arg_idx++);
-            const uint32_t num_rows = get_arg_val<uint32_t>(arg_idx++);
+            const uint32_t src_slot = get_vararg(arg_idx++);
+            uint32_t src_off = get_vararg(arg_idx++);
+            uint32_t dst_off = get_vararg(arg_idx++);
+            const uint32_t copy_sz = get_vararg(arg_idx++);
+            const uint32_t src_str = get_vararg(arg_idx++);
+            const uint32_t dst_str = get_vararg(arg_idx++);
+            const uint32_t num_rows = get_vararg(arg_idx++);
             for (uint32_t row = 0; row < num_rows; row++) {
                 local_copy(src_base[src_slot] + src_off, dst_base + dst_off, copy_sz);
                 src_off += src_str;
@@ -115,71 +118,72 @@ void kernel_main() {
             }
         }
 
-        noc.async_write(
-            CoreLocalMem<uint32_t>(dst_base), dram_bank, shard_size, {}, {.bank_id = dst_bank_id, .addr = output_base});
+        noc.async_write(CoreLocalMem<uint32_t>(dst_base), output_bank, shard_size, {}, {.bank_id = dst_bank_id});
         noc.async_write_barrier();
-
-    } else if constexpr (mode == 1) {
+    }
+#elif defined(ROLL_DRAM_TILE)
+    {
         // DRAM mode: source is a DRAM bank, destination is a DRAM bank.
-        // Per-core header: dst_bank_id. Each bank holds one shard, at the buffer's base address.
-        AllocatorBank<AllocatorBankType::DRAM> dram_bank;
-
-        const uint32_t input_base = get_common_arg_val<uint32_t>(0);
-        const uint32_t output_base = get_common_arg_val<uint32_t>(1);
-        const uint32_t dst_bank_id = get_arg_val<uint32_t>(arg_idx++);
-        const uint32_t num_transfers = get_arg_val<uint32_t>(arg_idx++);
+        // Per-core header: dst_bank_id. Each bank holds one shard, at the start of the tensor's region of that bank.
+        const auto input = TensorAccessor(tensor::input);
+        const auto output = TensorAccessor(tensor::output);
+        const BankView input_bank(input);
+        const BankView output_bank(output);
+        const uint32_t dst_bank_id = get_arg(args::dst_bank_id);
+        const uint32_t num_transfers = get_arg(args::num_transfers);
 
         for (uint32_t t = 0; t < num_transfers; t++) {
-            const uint32_t src_bank_id = get_arg_val<uint32_t>(arg_idx++);
-            uint32_t src_offset = get_arg_val<uint32_t>(arg_idx++);  // intra-shard, from input_base
-            uint32_t dst_offset = get_arg_val<uint32_t>(arg_idx++);
-            const uint32_t copy_size = get_arg_val<uint32_t>(arg_idx++);
-            const uint32_t src_stride = get_arg_val<uint32_t>(arg_idx++);
-            const uint32_t dst_stride = get_arg_val<uint32_t>(arg_idx++);
-            const uint32_t num_rows = get_arg_val<uint32_t>(arg_idx++);
+            const uint32_t src_bank_id = get_vararg(arg_idx++);
+            uint32_t src_offset = get_vararg(arg_idx++);  // intra-shard, into the input's bank region
+            uint32_t dst_offset = get_vararg(arg_idx++);
+            const uint32_t copy_size = get_vararg(arg_idx++);
+            const uint32_t src_stride = get_vararg(arg_idx++);
+            const uint32_t dst_stride = get_vararg(arg_idx++);
+            const uint32_t num_rows = get_vararg(arg_idx++);
 
             for (uint32_t row = 0; row < num_rows; row++) {
                 // Read tile-sized chunk from DRAM source into L1 scratch.
                 noc.async_read(
-                    dram_bank,
+                    input_bank,
                     CoreLocalMem<uint32_t>(scratch_base),
                     copy_size,
-                    {.bank_id = src_bank_id, .addr = input_base + src_offset},
+                    {.bank_id = src_bank_id, .offset_bytes = src_offset},
                     {});
                 noc.async_read_barrier();
 
                 // Write from L1 scratch to DRAM destination.
                 noc.async_write(
                     CoreLocalMem<uint32_t>(scratch_base),
-                    dram_bank,
+                    output_bank,
                     copy_size,
                     {},
-                    {.bank_id = dst_bank_id, .addr = output_base + dst_offset});
+                    {.bank_id = dst_bank_id, .offset_bytes = dst_offset});
                 noc.async_write_barrier();
 
                 src_offset += src_stride;
                 dst_offset += dst_stride;
             }
         }
-    } else {
+    }
+#else
+    {
         // L1 mode: source is an L1 shard on another core, destination is this core's L1.
-        CircularBuffer output_cb(output_cb_id);
-        const uint32_t dst_base = output_cb.get_write_ptr();
-        const uint32_t num_transfers = get_arg_val<uint32_t>(arg_idx++);
+        DataflowBuffer output_dfb(dfb::output);
+        const uint32_t dst_base = output_dfb.get_write_ptr();
+        DataflowBuffer src_dfb(dfb::input);
+        const uint32_t src_dfb_base = src_dfb.get_read_ptr();
+        const uint32_t num_transfers = get_arg(args::num_transfers);
 
         for (uint32_t t = 0; t < num_transfers; t++) {
-            const uint32_t src_noc_x = get_arg_val<uint32_t>(arg_idx++);
-            const uint32_t src_noc_y = get_arg_val<uint32_t>(arg_idx++);
-            const uint32_t src_cb_id = get_arg_val<uint32_t>(arg_idx++);
-            uint32_t src_l1_offset = get_arg_val<uint32_t>(arg_idx++);
-            uint32_t dst_offset = get_arg_val<uint32_t>(arg_idx++);
-            const uint32_t copy_size = get_arg_val<uint32_t>(arg_idx++);
-            const uint32_t src_stride = get_arg_val<uint32_t>(arg_idx++);
-            const uint32_t dst_stride = get_arg_val<uint32_t>(arg_idx++);
-            const uint32_t num_rows = get_arg_val<uint32_t>(arg_idx++);
-
-            CircularBuffer src_cb(src_cb_id);
-            const uint32_t src_cb_base = src_cb.get_read_ptr();
+            const uint32_t src_noc_x = get_vararg(arg_idx++);
+            const uint32_t src_noc_y = get_vararg(arg_idx++);
+            arg_idx++;  // the input CB id field: the source is always the input DFB
+            uint32_t src_l1_offset = get_vararg(arg_idx++);
+            uint32_t dst_offset = get_vararg(arg_idx++);
+            const uint32_t copy_size = get_vararg(arg_idx++);
+            const uint32_t src_stride = get_vararg(arg_idx++);
+            const uint32_t dst_stride = get_vararg(arg_idx++);
+            const uint32_t num_rows = get_vararg(arg_idx++);
 
             // Double-buffered pipeline: prefetch row+1 while copying row.
             auto issue_read = [&](uint32_t off, uint32_t half_base) -> uint32_t {
@@ -190,7 +194,7 @@ void kernel_main() {
                     UnicastEndpoint{},
                     CoreLocalMem<uint32_t>(half_base),
                     read_size,
-                    {.noc_x = src_noc_x, .noc_y = src_noc_y, .addr = src_cb_base + (off - pre_pad)},
+                    {.noc_x = src_noc_x, .noc_y = src_noc_y, .addr = src_dfb_base + (off - pre_pad)},
                     {});
                 return pre_pad;
             };
@@ -217,4 +221,5 @@ void kernel_main() {
             }
         }
     }
+#endif
 }

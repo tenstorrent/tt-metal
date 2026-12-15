@@ -480,17 +480,24 @@ void add_activation_defines(
     ttsl::Span<const unary::EltwiseUnaryWithParam> activations,
     std::string_view operand,
     std::optional<DataType> dtype) {
+    // As in unary::utils::get_block_defines, the ops after a TYPECAST are generated for its target dtype.
+    std::optional<DataType> op_dtype = dtype;
     defines[fmt::format("PROCESS_{}_ACTIVATIONS(i)", operand)] = std::accumulate(
         activations.begin(),
         activations.end(),
         std::string{},
         [&](std::string&& process, const unary::EltwiseUnaryWithParam& a) {
             const auto& [op_init, op_func] = std::visit(
-                [&](auto params) { return unary::utils::get_op_init_and_func(a.type(), params, "i", dtype); },
+                [&](auto params) { return unary::utils::get_op_init_and_func(a.type(), params, "i", op_dtype); },
                 a.get_params());
             process += op_init;
             process += op_func;
             unary::utils::update_macro_defines(a.type(), defines);
+            if (a.type() == unary::UnaryOpType::TYPECAST) {
+                if (const auto target_dtype = unary::utils::typecast_target_dtype(a)) {
+                    op_dtype = target_dtype;
+                }
+            }
             return std::move(process);
         });
 }
@@ -740,6 +747,7 @@ bool is_native_L1_sharding(
             case SubtileBroadcastType::ROW_A_COL_B:
             case SubtileBroadcastType::ROW_B_COL_A:
             case SubtileBroadcastType::NONE: break;
+            default: TT_THROW("Unsupported subtile broadcast type");
         }
     }
 
@@ -895,16 +903,17 @@ uint32_t native_compute_threads(const NativeTuning& tuning) {
     return tuning.compute_threads.env.value_or(kRuleComputeThreads);
 }
 
-uint32_t native_max_tiles_per_cycle(bool sfpu, bool dst_32bit) {
+uint32_t native_max_tiles_per_cycle(uint32_t dst_slots_per_tile, bool dst_32bit) {
+    TT_FATAL(dst_slots_per_tile > 0, "binary_ng Quasar-native: a tile takes at least one DST slot");
     // The factory's compute config runs half sync, the default, so a section is half of the DST.
-    return ttnn::get_dest_reg_count(ttnn::ComputeKernelConfig{.fp32_dest_acc_en = dst_32bit}) / (sfpu ? 2u : 1u);
+    return ttnn::get_dest_reg_count(ttnn::ComputeKernelConfig{.fp32_dest_acc_en = dst_32bit}) / dst_slots_per_tile;
 }
 
 NativeConfig resolve_native_config(const NativeTuning& tuning, NativeMoves moves) {
     // The rule: a reader thread per compute thread where an input moves, a writer thread per compute thread where the
     // output moves, within the 6 user DM cores that the readers leave; a role that moves nothing runs one thread. The
     // batch size is one DST section's tiles; the compute batches only where a compute thread owns one counter per ring.
-    const uint32_t max_batch = native_max_tiles_per_cycle(moves.sfpu, moves.dst_32bit);
+    const uint32_t max_batch = native_max_tiles_per_cycle(moves.dst_slots_per_tile, moves.dst_32bit);
     NativeConfig config;
     config.compute_threads = native_compute_threads(tuning);
     config.reader_threads = moves.inputs ? tuning.reader_threads.env.value_or(config.compute_threads) : 1u;
@@ -1027,9 +1036,13 @@ const NativeTuning& native_tuning() {
         const NativeConfig output_borrowed = resolve_native_config(t, {.inputs = true, .output = false});
         const NativeConfig inputs_borrowed = resolve_native_config(t, {.inputs = false, .output = true});
         const NativeConfig all_borrowed = resolve_native_config(t, {});
-        const NativeConfig noc_sfpu = resolve_native_config(t, {.inputs = true, .output = true, .sfpu = true});
-        const NativeConfig noc_sfpu_32bit =
-            resolve_native_config(t, {.inputs = true, .output = true, .sfpu = true, .dst_32bit = true});
+        const NativeConfig noc_sfpu =
+            resolve_native_config(t, {.inputs = true, .output = true, .dst_slots_per_tile = kNativeSfpuDstSlots});
+        const NativeConfig noc_sfpu_32bit = resolve_native_config(
+            t, {.inputs = true, .output = true, .dst_slots_per_tile = kNativeSfpuDstSlots, .dst_32bit = true});
+        // where runs bf16 operands only, so its DST is 16-bit.
+        const NativeConfig noc_where =
+            resolve_native_config(t, {.inputs = true, .output = true, .dst_slots_per_tile = kNativeWhereDstSlots});
         log_info(
             tt::LogOp,
             "binary_ng Quasar-native ENABLED. Where the operands move over the NoC: R={} C={} W={} "
@@ -1037,7 +1050,8 @@ const NativeTuning& native_tuning() {
             "R={} W=1 tiles_per_cycle={}. Where the inputs are borrowed and the output moves: R=1 W={} "
             "tiles_per_cycle={}. Where all of them are borrowed: R=1 W=1 tiles_per_cycle={}. Where the SFPU kernel "
             "runs over the NoC: entries_per_thread={} dm_batch={} tiles_per_cycle={} in a 16-bit DST, "
-            "entries_per_thread={} dm_batch={} tiles_per_cycle={} in a 32-bit DST. Sync is EXPLICIT.",
+            "entries_per_thread={} dm_batch={} tiles_per_cycle={} in a 32-bit DST. Where the where branch of the SFPU "
+            "kernel runs over the NoC: entries_per_thread={} dm_batch={} tiles_per_cycle={}. Sync is EXPLICIT.",
             describe_native_value(t.reader_threads, noc.reader_threads),
             describe_native_value(t.compute_threads, noc.compute_threads),
             describe_native_value(t.writer_threads, noc.writer_threads),
@@ -1054,7 +1068,10 @@ const NativeTuning& native_tuning() {
             describe_native_value(t.tiles_per_cycle, noc_sfpu.tiles_per_cycle),
             describe_native_value(t.entries_per_thread, noc_sfpu_32bit.entries_per_thread),
             describe_native_value(t.dm_batch, noc_sfpu_32bit.dm_batch),
-            describe_native_value(t.tiles_per_cycle, noc_sfpu_32bit.tiles_per_cycle));
+            describe_native_value(t.tiles_per_cycle, noc_sfpu_32bit.tiles_per_cycle),
+            describe_native_value(t.entries_per_thread, noc_where.entries_per_thread),
+            describe_native_value(t.dm_batch, noc_where.dm_batch),
+            describe_native_value(t.tiles_per_cycle, noc_where.tiles_per_cycle));
         return t;
     }();
     return tuning;

@@ -29,7 +29,8 @@ protected:
         const std::optional<BufferRegion>& region,
         ttsl::Span<const SubDeviceId> sub_device_ids = {},
         std::shared_ptr<experimental::PinnedMemory> pinned_memory = nullptr,
-        const tt::tt_metal::CoreRangeSet* logical_core_filter = nullptr) override;
+        const tt::tt_metal::CoreRangeSet* logical_core_filter = nullptr,
+        uint64_t host_page_stride = 0) override;
     void read_shard_from_device(
         const MeshBuffer& buffer,
         const MeshCoordinate& device_coord,
@@ -38,6 +39,7 @@ protected:
         const std::optional<BufferRegion>& region,
         std::unordered_map<IDevice*, uint32_t>& num_txns_per_device,
         ttsl::Span<const SubDeviceId> sub_device_ids = {}) override;
+    void prepare_shard_reads() override;
     void submit_memcpy_request(
         std::unordered_map<IDevice*, uint32_t>& num_txns_per_device,
         bool blocking,
@@ -55,6 +57,8 @@ public:
         std::function<std::lock_guard<std::mutex>()> lock_api_function,
         std::shared_ptr<distributed::multihost::DistributedContext> distributed_context);
     ~SDMeshCommandQueue() override;
+
+    bool should_pin_write(const MeshBuffer& buffer, size_t local_bytes, size_t max_shard_bytes) const override;
 
     std::optional<MeshTraceId> trace_id() const override;
 
