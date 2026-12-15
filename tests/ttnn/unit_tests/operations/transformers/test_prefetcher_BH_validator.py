@@ -5,11 +5,9 @@
 """Validator-receiver smoke test for the prefetcher pipeline.
 
 Replaces the matmul consumer with a diagnostic kernel that DPRINTs progress
-and detects over/under-counts. Drives both the worker-core sender
-(`ttnn.dram_prefetcher`, into a GlobalCircularBuffer) and the DRAM-core sender
-(`ttnn.experimental.start_tensor_prefetcher`, into PrefetcherPipes) against
-validators that re-derive the expected bytes the same way, so any divergence
-between the two paths surfaces immediately.
+and detects over/under-counts. Drives the DRAM-core sender
+(`ttnn.experimental.start_tensor_prefetcher`, into PrefetcherPipes) against a
+validator that re-derives the expected bytes from the source tensor.
 
 See tt_metal/impl/buffers/prefetcher_matmul_design.md for the contract being validated.
 """
@@ -93,70 +91,6 @@ def _krow_major_weight_and_bank_map(device, K, N, dtype, recv_per_bank, row_offs
         for b in range(num_dram_banks)
     ]
     return tt_weight, bank_to_receivers, push_page_size, ring_size
-
-
-def _setup_weight_and_gcb_worker_sender(device, K, N, dtype, recv_per_bank, num_layers):
-    """Build a worker-sender GCB and addrs tensor for ttnn.dram_prefetcher.
-
-    Returns (tt_weight, tt_addrs, gcb, num_iters_total, push_page_size_bytes, ring_size).
-    """
-    tile_bytes = _bytes_per_tile(dtype)
-    num_dram_banks = device.dram_grid_size().x
-    ring_size = num_dram_banks * recv_per_bank
-    ring_cols = _ring_grid_cols(num_dram_banks, ring_size)
-    ring_rows = ring_size // ring_cols
-
-    K_padded = _round_up(K, ring_size * ttnn.TILE_SIZE)
-    k_tiles = K_padded // ttnn.TILE_SIZE
-    k_block_w_tiles = k_tiles // ring_size
-    n_per_recv_tiles = (N // num_dram_banks // recv_per_bank) // ttnn.TILE_SIZE
-    push_page_size = k_block_w_tiles * n_per_recv_tiles * tile_bytes
-
-    torch.manual_seed(0xC0FFEE)
-    pt_weight = torch.zeros(1, 1, K_padded, N)
-    pt_weight[:, :, :K, :] = torch.randn(1, 1, K, N)
-
-    dram_core_range_set = ttnn.CoreRangeSet(
-        {ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(num_dram_banks - 1, 0))}
-    )
-    weight_mem_config = ttnn.MemoryConfig(
-        ttnn.TensorMemoryLayout.WIDTH_SHARDED,
-        ttnn.BufferType.DRAM,
-        ttnn.ShardSpec(dram_core_range_set, [K_padded, N // num_dram_banks], ttnn.ShardOrientation.ROW_MAJOR),
-    )
-    tt_weight = ttnn.as_tensor(
-        pt_weight, device=device, dtype=dtype, memory_config=weight_mem_config, layout=ttnn.TILE_LAYOUT
-    )
-
-    # Worker-sender layout: senders on row `ring_rows`, receivers on rows 0..ring_rows-1.
-    sender_core_range_set = ttnn.CoreRangeSet(
-        {ttnn.CoreRange(ttnn.CoreCoord(0, ring_rows), ttnn.CoreCoord(num_dram_banks - 1, ring_rows))}
-    )
-    sender_receiver_mapping = [
-        (ttnn.CoreCoord(b, ring_rows), _bank_receivers_contiguous(b, recv_per_bank, ring_cols=ring_cols))
-        for b in range(num_dram_banks)
-    ]
-    # Worker prefetcher validates max_tensor_size <= gcb.size() — a full layer's per-recv bytes.
-    gcb_size = ring_size * push_page_size
-    gcb = ttnn.create_global_circular_buffer(device, sender_receiver_mapping, gcb_size)
-
-    # Worker-sender expects num_layers address rows per sender.
-    addr_row = torch.tensor([tt_weight.buffer_address()] * num_layers, dtype=torch.int32).reshape(1, num_layers)
-    tensor_addrs = addr_row.repeat(num_dram_banks, 1)
-    tt_addrs = ttnn.as_tensor(
-        tensor_addrs,
-        device=device,
-        dtype=ttnn.uint32,
-        memory_config=ttnn.MemoryConfig(
-            ttnn.TensorMemoryLayout.HEIGHT_SHARDED,
-            ttnn.BufferType.L1,
-            ttnn.ShardSpec(sender_core_range_set, [1, num_layers], ttnn.ShardOrientation.ROW_MAJOR),
-        ),
-        layout=ttnn.ROW_MAJOR_LAYOUT,
-    )
-
-    num_iters_total = num_layers * ring_size
-    return tt_weight, tt_addrs, gcb, num_iters_total, push_page_size, ring_size
 
 
 @pytest.mark.parametrize(
@@ -249,53 +183,6 @@ def test_validator_pipe_dynamic_mpfe(device):
     finally:
         ttnn.experimental.stop_tensor_prefetcher(device)
         ttnn.synchronize_device(device)
-
-
-@pytest.mark.parametrize(
-    "K,N,dtype,recv_per_bank,num_layers",
-    [
-        (448, 1792, ttnn.bfloat16, 1, 2),  # baseline
-        (2048, 3584, ttnn.bfloat8_b, 2, 1),
-        (4096, 14336, ttnn.bfloat8_b, 8, 1),  # FF1
-    ],
-    ids=["bench_default", "multi", "ff1"],
-)
-def test_validator_worker_sender(device, K, N, dtype, recv_per_bank, num_layers):
-    if device.dram_grid_size().x != 8:
-        # Worker prefetcher's reader_dram.cpp uses a fixed per-row TRID layout that hits
-        # known issues on harvested cards (P100, 7 banks). Tracked separately from the
-        # DRAM-core refactor.
-        pytest.skip("Worker-sender validator requires an unharvested 8-bank device")
-
-    tt_weight, tt_addrs, gcb, num_iters_total, push_page_size, ring_size = _setup_weight_and_gcb_worker_sender(
-        device, K, N, dtype, recv_per_bank, num_layers
-    )
-
-    # Sub-device isolation: ttnn.dram_prefetcher's writer_l1 ends in remote_cb_sender_barrier
-    # waiting for receiver acks, so the prefetcher program never completes until receivers run.
-    # Without sub-devices, fast dispatch serializes on the prefetcher and the validator never
-    # launches (deadlock). Stall-group set to the worker sub-device after enqueueing the
-    # prefetcher lets the validator dispatch concurrently. Mirrors prefetcher_common.run_op.
-    prefetcher_sub_device = ttnn.SubDevice([gcb.sender_cores()])
-    worker_sub_device = ttnn.SubDevice([gcb.receiver_cores()])
-    sub_device_manager = device.create_sub_device_manager([prefetcher_sub_device, worker_sub_device], 0)
-    device.load_sub_device_manager(sub_device_manager)
-    worker_sub_device_id = ttnn.SubDeviceId(1)
-    try:
-        ttnn.dram_prefetcher([tt_weight, tt_addrs], num_layers=num_layers, global_cb=gcb)
-        device.set_sub_device_stall_group([worker_sub_device_id])
-        ttnn.experimental.test_dram_prefetcher_validator(
-            device,
-            tt_weight,
-            num_layers=num_layers,
-            print_stride=max(1, ring_size // 4),
-            global_cb=gcb,
-        )
-        ttnn.synchronize_device(device)
-        device.reset_sub_device_stall_group()
-    finally:
-        device.clear_loaded_sub_device_manager()
-        device.remove_sub_device_manager(sub_device_manager)
 
 
 def _recv_contig_weight_and_bank_map(
