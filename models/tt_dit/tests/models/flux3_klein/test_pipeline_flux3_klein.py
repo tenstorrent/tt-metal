@@ -17,6 +17,7 @@ import ttnn
 from ....pipelines.flux3_klein.dbcache_flux3_klein import flux3_klein_dbcache_config
 from ....pipelines.flux3_klein.pipeline_flux3_klein import (
     SIZES,
+    TRACE_REGION_BYTES,
     Flux3KleinPipeline,
     Flux3KleinRequest,
     _transformer_state_key,
@@ -76,3 +77,41 @@ def test_pipeline(*, mesh_device: ttnn.MeshDevice, model: str, dbcache: bool) ->
             assert (result.cached_steps > 0) == dbcache
             assert pipeline.generate(request).image.tobytes() == result.image.tobytes()
     pipeline.close()
+
+
+@pytest.mark.timeout(3600)
+@pytest.mark.parametrize(
+    "device_params",
+    [{**ring_params_8k, "l1_small_size": 65536, "trace_region_size": TRACE_REGION_BYTES}],
+    indirect=True,
+)
+@pytest.mark.parametrize("mesh_device", [(4, 8)], indirect=True)
+def test_traced_request_matches_eager(*, mesh_device: ttnn.MeshDevice) -> None:
+    """A text-only distilled 1024 request: traced, its image matches the eager one, and its second request replays with
+    no new programs."""
+    pipeline = Flux3KleinPipeline.create(mesh_device, trace=True)
+    try:
+        pipeline.warmup(sizes=(1024,))
+        request = Flux3KleinRequest(PROMPT, width=1024, height=1024, seed=0)
+        pipeline._trace = False
+        eager = pipeline.generate(request).image
+        pipeline._trace = True
+        traced = pipeline.generate(request).image
+        before = mesh_device.num_program_cache_entries()
+        replayed = pipeline.generate(request)
+        programs = mesh_device.num_program_cache_entries() - before
+        pipeline._trace = False
+        eager_after = pipeline.generate(request).image
+        psnr = _psnr(traced, eager)
+        logger.info(f"traced vs eager {psnr:.2f} dB, replay +{programs} programs, {replayed.timings}")
+        assert replayed.image.tobytes() == traced.tobytes()
+        assert programs == 0
+        assert psnr >= TRACE_MIN_PSNR_DB
+        assert eager_after.tobytes() == eager.tobytes()
+    finally:
+        pipeline.close()
+
+
+def _psnr(a: Image.Image, b: Image.Image) -> float:
+    mse = float(np.mean((np.asarray(a, dtype=np.float64) - np.asarray(b, dtype=np.float64)) ** 2))
+    return float("inf") if mse == 0 else 10 * np.log10(255.0**2 / mse)
