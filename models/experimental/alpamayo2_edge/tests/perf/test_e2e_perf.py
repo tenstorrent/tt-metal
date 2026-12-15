@@ -2,7 +2,7 @@
 
 # SPDX-License-Identifier: Apache-2.0
 
-"""Wall time of the whole model on the test sample, stage by stage.
+"""Wall time of the whole model on the test sample.
 
 Two runs compile every program and capture the prefill, decode and flow traces. Then `TIMED_RUNS` runs replay the
 traces, each with the same seed, so each draws the same CoT; their mean wall time is the end-to-end figure.
@@ -33,9 +33,8 @@ def test_e2e_perf(device, cfg, sample_inputs):
 
     tokens = expected.prediction.cot_tokens.shape[1]
     logger.info(f"prompt: {sample_inputs.input_ids.shape[1]} tokens; CoT: {tokens} tokens")
-    for stage in runs[0].timings:
-        seconds = [run.timings[stage] for run in runs]
-        logger.info(
-            f"{stage:6s} mean of {TIMED_RUNS} {sum(seconds) / TIMED_RUNS * 1e3:8.1f} ms "
-            f"(min {min(seconds) * 1e3:.1f}, max {max(seconds) * 1e3:.1f})"
-        )
+    seconds = [run.seconds for run in runs]
+    logger.info(
+        f"mean of {TIMED_RUNS} {sum(seconds) / TIMED_RUNS * 1e3:.1f} ms "
+        f"(min {min(seconds) * 1e3:.1f}, max {max(seconds) * 1e3:.1f})"
+    )

@@ -7,15 +7,13 @@
 The expert writes its action tokens' keys and values at the last ``n_waypoints`` rows of each layer's cache, the same
 rows for every prompt so its trace is prompt-independent; the chain of thought ends at a prompt-dependent row, so the
 mask, not the program, hides the rows between the two. ``TtExpertInputs`` builds both on device from where the decode
-left off; ``expert_cache_mask`` and ``expert_positions`` are their host definitions.
+left off.
 """
 
 import torch
 
 import ttnn
-from models.experimental.alpamayo2_edge.common.action import expert_position_ids
-from models.experimental.alpamayo2_edge.common.config import TextConfig
-from models.experimental.alpamayo2_edge.tt.text.positions import TtDecodePositions
+from models.experimental.alpamayo2_edge.tt.positions import TtDecodePositions
 from models.experimental.alpamayo2_edge.tt.text.rope import TtDecodeRope
 
 
@@ -25,36 +23,21 @@ def expert_cache_start(cache_len: int, n_waypoints: int) -> int:
     return cache_len - n_waypoints
 
 
-def expert_cache_mask(prefix_len: int, cache_len: int, n_waypoints: int) -> torch.Tensor:
-    """``[n_waypoints, cache_len]`` additive mask, bf16's lowest value where masked: the action tokens see the first
-    ``prefix_len`` cache rows, the prompt and its chain of thought, and their own rows, nothing between."""
-    start = expert_cache_start(cache_len, n_waypoints)
-    if prefix_len > start:
-        raise ValueError(f"a {prefix_len}-row prefix reaches the expert's cache rows at {start}")
-    mask = torch.full((n_waypoints, cache_len), torch.finfo(torch.bfloat16).min)
-    mask[:, :prefix_len] = 0
-    mask[:, start:] = 0
-    return mask
-
-
-def expert_positions(prefix_len: int, rope_delta: int, n_waypoints: int) -> torch.Tensor:
-    """The action tokens' M-RoPE positions ``[3, n_waypoints]``, equal on the three axes: they continue the text right
-    after the ``prefix_len``-row prefix."""
-    positions = expert_position_ids(torch.tensor([prefix_len]), torch.tensor([[rope_delta]]), n_waypoints)
-    return positions.expand(3, n_waypoints)
-
-
 class TtExpertInputs:
-    """``expert_positions``' rotary ``cos``, ``sin`` ``[1, 1, n_waypoints, head_dim]`` and ``expert_cache_mask``
-    ``[1, 1, n_waypoints, cache_len]`` bf16, built on device from ``TtDecodePositions`` once the anchor is decoded,
-    so the flow's trace reads where the chain of thought ended without the host."""
+    """The action tokens' rotary ``cos``, ``sin`` ``[1, 1, n_waypoints, head_dim]`` at
+    ``TtDecodePositions.expert_positions``, and their additive mask ``[1, 1, n_waypoints, cache_len]`` bf16: zero on
+    the cache rows before ``TtDecodePositions.cache_index``, the prompt and its chain of thought, and on their own rows,
+    bf16's lowest value between. Built on device once the anchor is decoded, so the flow's trace reads where the chain
+    of thought ended without the host.
+    """
 
-    def __init__(self, device, config: TextConfig, cache_len: int, n_waypoints: int):
-        # Expert positions stay below cache_len: the prefix ends by the action rows and the rope delta is at most 0.
-        self.rope = TtDecodeRope(device, config, cache_len)
+    def __init__(self, device, rope: TtDecodeRope, cache_len: int, n_waypoints: int):
+        # Expert positions stay inside the table: the prefix ends by the action rows and the rope delta is at most 0.
+        self.rope = rope
         start = expert_cache_start(cache_len, n_waypoints)
-        blocked = torch.zeros(n_waypoints, cache_len)
-        blocked[:, :start] = torch.finfo(torch.bfloat16).min
+        # Finite, unlike -inf: the mask multiplies it by zero on the rows it shows.
+        gap_value = torch.zeros(n_waypoints, cache_len)
+        gap_value[:, :start] = torch.finfo(torch.bfloat16).min
 
         def upload(t):
             return ttnn.from_torch(
@@ -67,7 +50,7 @@ class TtExpertInputs:
 
         # fp32, which holds every cache index exactly.
         self.columns = upload(torch.arange(cache_len, dtype=torch.float32).expand(n_waypoints, -1))
-        self.blocked = upload(blocked)
+        self.gap_value = upload(gap_value)
 
     def __call__(self, positions: TtDecodePositions) -> tuple[ttnn.Tensor, ttnn.Tensor, ttnn.Tensor]:
         """Device-only, so a trace can take it."""
@@ -77,8 +60,8 @@ class TtExpertInputs:
         )
         past_prefix = ttnn.ge(self.columns, prefix_len)
         ttnn.deallocate(prefix_len)
-        blocked = ttnn.multiply(past_prefix, self.blocked)
+        mask_fp32 = ttnn.multiply(past_prefix, self.gap_value)
         ttnn.deallocate(past_prefix)
-        mask = ttnn.typecast(blocked, ttnn.bfloat16)
-        ttnn.deallocate(blocked)
+        mask = ttnn.typecast(mask_fp32, ttnn.bfloat16)
+        ttnn.deallocate(mask_fp32)
         return cos, sin, mask

@@ -2,20 +2,11 @@
 
 # SPDX-License-Identifier: Apache-2.0
 
-"""Host-side layout of the vision tower's packed sequence, as the official SigLIP2 encoder builds it: the image
-boundaries and the learned position grid resized to each image."""
+"""Host-side position embeddings of the vision tower's packed sequence, as the official SigLIP2 encoder builds them:
+the learned position grid resized to each image."""
 
 import torch
 import torch.nn.functional as F
-
-
-def vision_cu_seqlens(grid_thw: torch.Tensor) -> list[int]:
-    """Cumulative patch counts delimiting each image or video frame in the packed sequence."""
-    cu = [0]
-    for t, h, w in grid_thw.tolist():
-        for _ in range(t):
-            cu.append(cu[-1] + h * w)
-    return cu
 
 
 def vision_position_embeddings(pos_weight: torch.Tensor, grid_thw: torch.Tensor, merge: int) -> torch.Tensor:

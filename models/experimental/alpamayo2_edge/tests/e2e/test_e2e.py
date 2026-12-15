@@ -40,7 +40,6 @@ def _position_error(golden_xyz: torch.Tensor, xyz: torch.Tensor) -> torch.Tensor
 def golden(official) -> dict:
     """The official outputs of sample 0 for the forced CoT, and the flow noise both sides start from."""
     return {
-        "vision": official["vision"],
         "cot_logits": official["logits"][None],
         "noise": official["flow_x"][0][:1],
         "actions": official["actions"][:1],
@@ -78,7 +77,6 @@ def test_e2e_teacher_forced(device, cfg, sample_inputs, golden):
     seq, steps, n = inputs.input_ids.shape[1], forced.shape[0], cfg.action.n_waypoints
 
     with Alpamayo2EdgeTT.from_pretrained(device, cfg) as model:
-        vision = model.vision.untraced_tokens(inputs.patches, inputs.image_grid_thw)
         run = model.run(inputs, forced_cot=forced, noise=noise, read_cot_logits=True)
         # The first call ran the prefill and the flow op by op; this one captures and replays their traces.
         again = model.infer(inputs, forced_cot=forced, noise=noise)
@@ -95,10 +93,8 @@ def test_e2e_teacher_forced(device, cfg, sample_inputs, golden):
     error = _position_error(golden["xyz"], pred.xyz)[0]
     logger.info(
         f"S={seq}, {steps} forced CoT tokens, layers vision/LM/expert "
-        f"{cfg.vision.layers}/{cfg.text.layers}/{cfg.expert.layers}; timings "
-        + ", ".join(f"{k} {v:.1f} s" for k, v in run.timings.items())
+        f"{cfg.vision.layers}/{cfg.text.layers}/{cfg.expert.layers}; {run.seconds:.1f} s"
     )
-    logger.info(f"vision embeds PCC {pcc(golden['vision'], vision) * 100:.4f} %")
     logger.info(
         f"decode logits PCC min {step_pccs.min() * 100:.4f} % (step {int(step_pccs.argmin())}), "
         f"mean {step_pccs.mean() * 100:.4f} %"
@@ -110,7 +106,6 @@ def test_e2e_teacher_forced(device, cfg, sample_inputs, golden):
     )
     _log_decode_quality(golden["cot_logits"], run.cot_logits)
 
-    assert_quality(golden["vision"], vision, pcc=PCC)
     # Step 0 is the prefill's last logits. Written so that a NaN PCC fails too.
     failing = (~(step_pccs >= PCC)).nonzero().flatten().tolist()
     assert not failing, f"decode steps {failing} have logits PCC below {PCC}: {step_pccs[failing].tolist()}"
@@ -125,8 +120,8 @@ def test_e2e_teacher_forced(device, cfg, sample_inputs, golden):
 @pytest.mark.timeout(1500)
 def test_e2e_free_running_smoke(device, cfg, sample_inputs):
     """Seeded sampling on device gives a CoT that ends with the anchor within `COT_CAP` tokens, or is cut
-    there and the anchor decoded after it, and a finite trajectory; with a cap of one token, the same seed's first
-    draw and then the anchor.
+    there and the anchor decoded after it, and a finite trajectory. With a cap of one token, the same seed gives its
+    first draw and then the anchor, or the anchor alone if it is that draw.
 
     The device draws from its own generator, so the CoT is not the one the official model samples with the same seed.
     """

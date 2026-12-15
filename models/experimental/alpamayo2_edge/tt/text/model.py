@@ -23,7 +23,8 @@ from models.experimental.alpamayo2_edge.tt.text.model_config import (
 )
 from models.experimental.alpamayo2_edge.tt.text.prefill import PrefillChunk
 from models.experimental.alpamayo2_edge.tt.text.rmsnorm import TtTextRMSNorm
-from models.experimental.alpamayo2_edge.tt.text.sampling import PendingToken, TtTokenSampler
+from models.experimental.alpamayo2_edge.tt.text.sampling import TtTokenSampler
+from models.experimental.alpamayo2_edge.tt.trace import PendingToken
 from models.experimental.alpamayo2_edge.tt.weights import linear_weight
 
 

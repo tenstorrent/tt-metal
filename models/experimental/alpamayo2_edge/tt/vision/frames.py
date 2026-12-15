@@ -32,15 +32,6 @@ def pad_frames(x: torch.Tensor, grid_thw: torch.Tensor) -> torch.Tensor:
     return torch.cat([F.pad(f, (0, 0, 0, round_up_to_tile(f.shape[0]) - f.shape[0])) for f in frames])
 
 
-def unpad_frames(x: torch.Tensor, grid_thw: torch.Tensor, patches_per_row: int = 1) -> torch.Tensor:
-    """Inverse of ``pad_frames`` when each row holds ``patches_per_row`` patches; rows past the frames are dropped."""
-    out, row = [], 0
-    for patches in frame_patches(grid_thw):
-        out.append(x[row : row + patches // patches_per_row])
-        row += round_up_to_tile(patches) // patches_per_row
-    return torch.cat(out)
-
-
 def pack_group(x: torch.Tensor, grid_thw: torch.Tensor) -> torch.Tensor:
     """A group's packed ``[sum(patches), d]`` -> ``[1, 1, GROUP_SEQ_LEN, d]`` as the tower lays it out."""
     x = pad_frames(x, grid_thw)
