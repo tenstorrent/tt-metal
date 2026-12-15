@@ -762,15 +762,19 @@ class Flux3KleinPipeline:
 
     def _denoise_traced(self, transformer, state, embedded, mask, steps: int, x_host: ttnn.Tensor) -> ttnn.Tensor:
         """The distilled no-reference denoise loop as replays of the state's step trace. A capture keeps the tensors it
-        was given as its inputs (`embedded` among them); later calls copy theirs in."""
+        was given as its inputs (`embedded` among them); a later request copies its text into that slot once, since a
+        replay can overwrite a tensor allocated after the capture."""
         tracer = self._step_tracer(transformer, state, mask)
+        slot = tracer.inputs.get("text_embedded") if tracer.trace_captured else None
+        if slot is not None:
+            ttnn.copy(embedded, slot)
+            ttnn.deallocate(embedded)
+            embedded = slot
         scheduler = Flux3KleinScheduler(steps)
         x = x_host
         for index in range(len(scheduler)):
             t_embed, t_next_embed, dt = self._step_scalars(transformer, scheduler.step(index), on_host=True)
             x = tracer(x=x, text_embedded=embedded, t_embed=t_embed, t_next_embed=t_next_embed, dt=dt)
-        if tracer.inputs["text_embedded"] is not embedded:
-            ttnn.deallocate(embedded)
         # the trace owns its output, and the decode frees the state it is given
         return ttnn.clone(x)
 
