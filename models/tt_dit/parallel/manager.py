@@ -163,7 +163,7 @@ class CCLManager:
             return_intermediate: True/False
 
         Returns:
-            [intermediate buffer, output buffer], each None if not requested.
+            [intermediate buffer, output buffer]
         """
         # Create cache key from the parameters
         dim = self.get_dim(dim, shape)
