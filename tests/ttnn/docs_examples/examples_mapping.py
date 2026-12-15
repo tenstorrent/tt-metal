@@ -469,7 +469,7 @@ FUNCTION_TO_EXAMPLES_MAPPING_DICT = {
     # "ttnn.experimental.conv3d": convolution.test_conv3d, # Lack of example
     # "ttnn.conv_transpose2d": convolution.test_conv_transpose2d, # Lack of example
     # "ttnn.prepare_conv_weights": convolution.test_prepare_conv_weights, # Lack of example
-    # "ttnn.prepare_conv_bias": convolution.test_prepare_conv_bias, # Lack of example
+    "ttnn.prepare_conv_bias": convolution.test_prepare_conv_bias,
     # "ttnn.prepare_conv_transpose2d_weights": convolution.test_prepare_conv_transpose2d_weights, # Lack of example
     # "ttnn.prepare_conv_transpose2d_bias": convolution.test_prepare_conv_transpose2d_bias, # Lack of example
     # Pooling
