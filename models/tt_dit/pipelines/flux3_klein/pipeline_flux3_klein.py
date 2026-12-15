@@ -311,7 +311,7 @@ class Flux3KleinPipeline:
             dit_ccl_manager=self._ccl,
             dit_sp_axis=sp_axis,
             sizes=SIZES,
-            tp_axis=tp_axis,
+            w_axis=tp_axis,
             h_axis=sp_axis,
         )
         self._null_text = None
@@ -887,21 +887,21 @@ class Flux3KleinPipeline:
             cond_embedded = transformer.embed_image_cond(tokens)
             ttnn.deallocate(tokens)
 
-        def sample(index: int, text_rows: ttnn.Tensor, text_ids: torch.Tensor, text_valid: int):
-            lengths = {"image": noise.shape[0], "image_cond": cond_rows, "text": text_rows.shape[-2]}
-            layout = Flux3KleinSequenceLayout(sp, lengths, text_valid, cond_valid)
+        def prepare_branch(branch: int, text_tokens: ttnn.Tensor, text_ids: torch.Tensor, attended_text_length: int):
+            lengths = {"image": noise.shape[0], "image_cond": cond_rows, "text": text_tokens.shape[-2]}
+            layout = Flux3KleinSequenceLayout(sp, lengths, attended_text_length, cond_valid)
             sample_ids = {"image": ids, "text": text_ids}
             if image_cond is not None:
                 sample_ids["image_cond"] = image_cond[1]
-            tokens = self._upload_rows(text_rows, sp)
+            tokens = self._upload_rows(text_tokens, sp)
             embedded = transformer.embed_text(tokens)
             ttnn.deallocate(tokens)
-            key = _plan_key(model, index, sp, lengths, text_valid, sample_ids)
-            return self._plan(key, transformer, layout, sample_ids, sample=index), embedded
+            key = _plan_key(model, branch, sp, lengths, attended_text_length, sample_ids)
+            return self._plan(key, transformer, layout, sample_ids, sample=branch), embedded
 
-        samples = [sample(0, *text)]
+        samples = [prepare_branch(0, *text)]
         if guidance is not None:
-            samples.append(sample(1, *self._null_text))
+            samples.append(prepare_branch(1, *self._null_text))
         x = ttnn.to_device(x_host, self._device, memory_config=ttnn.DRAM_MEMORY_CONFIG)
         mask = self._image_mask(noise.shape[0], sp)
         guidance_tt = self._scalar(torch.tensor([[guidance]])) if guidance is not None else None

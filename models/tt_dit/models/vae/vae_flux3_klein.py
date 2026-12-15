@@ -153,7 +153,7 @@ class Flux3KleinVae:
         dit_ccl_manager: CCLManager,
         dit_sp_axis: int,
         sizes: tuple[int, ...],
-        tp_axis: int = 0,
+        w_axis: int = 0,
         h_axis: int = 1,
     ) -> None:
         self._snapshot = Path(snapshot)
@@ -162,7 +162,7 @@ class Flux3KleinVae:
         self._dit_ccl = dit_ccl_manager
         self._dit_sp_axis = dit_sp_axis
         self.h_axis = h_axis
-        self.w_axis = tp_axis
+        self.w_axis = w_axis
         model_name = f"flux3_klein_vae_{cache.checkpoint_id(self._snapshot / SUBFOLDER / VAE_WEIGHTS)}"
         mesh_shape = tuple(device.shape)
         common = {
@@ -194,7 +194,7 @@ class Flux3KleinVae:
             )
             return module
 
-        parallel = Flux2VaeParallelConfig.from_axes(device, tp_axis=None, h_axis=h_axis, w_axis=tp_axis)
+        parallel = Flux2VaeParallelConfig.from_axes(device, tp_axis=None, h_axis=h_axis, w_axis=w_axis)
         self._decoder = KleinVaeDecoder(parallel_config=parallel, use_conv3d=False, **common)
         conv_configs, conv_splits = decoder_conv_params(sizes, self._decoder._ctx.h_factor, self._decoder._ctx.w_factor)
         configure_conv2d(
