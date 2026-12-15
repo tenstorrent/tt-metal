@@ -426,7 +426,7 @@ TEST(GroupNormPlanner, ResidentFitKeepsTheFirstChoice) {
     check_plan(in, plan);
 }
 
-// An L1 interleaved output takes its per-bank bytes off the budget: tiles on TILE, whole sticks on ROW_MAJOR.
+// An L1 interleaved output takes its per-bank bytes off the budget.
 TEST(GroupNormPlanner, L1OutputReservesItsBankBytes) {
     planner::PlanInputs in = interleaved(1 * MiB);
     in.HW = 32;
@@ -436,9 +436,6 @@ TEST(GroupNormPlanner, L1OutputReservesItsBankBytes) {
     in.l1_alignment = 16;
     // 64 tiles over 64 banks: one 2 KiB tile per bank.
     EXPECT_EQ(planner::solve_plan(in).l1_budget, (1 * MiB) - 2048);
-    // 32 sticks of 2048 bf16 over 64 banks: one 4 KiB stick per bank.
-    in.is_rm = true;
-    EXPECT_EQ(planner::solve_plan(in).l1_budget, (1 * MiB) - 4096);
 }
 
 // An output larger than the free window below the lowest live buffer cannot be allocated inside it, so the window
@@ -454,13 +451,12 @@ TEST(GroupNormPlanner, L1OutputLargerThanTheWindowLeavesTheBudget) {
     EXPECT_LE(plan.footprint, plan.l1_budget);
 }
 
-// Narrow ROW_MAJOR sticks are reserved at the allocator's L1 alignment, not at the 64 B shard alignment: 32768 sticks
-// of 8 bf16 (16 B) over 64 banks take 8 KiB per bank, which leaves room for the CBs in 96 KiB. At 64 B per stick the
-// same output takes 32 KiB per bank and nothing fits.
-TEST(GroupNormPlanner, L1OutputSticksUseTheAllocatorAlignment) {
-    planner::PlanInputs in = interleaved(96 * KiB);
-    in.HW = 32768;
-    in.C = 8;
+// The interleaved output of a ROW_MAJOR input is TILE, so it is reserved as tiles, not sticks. 32 sticks of 32 bf16
+// would take 64 B on one bank; the one 2 KiB tile they pad to takes 2 KiB.
+TEST(GroupNormPlanner, L1OutputOfARowMajorInputIsReservedAsTiles) {
+    planner::PlanInputs in = interleaved(1 * MiB);
+    in.HW = 32;
+    in.C = 32;
     in.G = 1;
     in.is_rm = true;
     in.has_gamma = false;
@@ -469,10 +465,18 @@ TEST(GroupNormPlanner, L1OutputSticksUseTheAllocatorAlignment) {
     in.l1_num_banks = 64;
     in.l1_alignment = 16;
     const planner::Plan plan = planner::solve_plan(in);
-    EXPECT_EQ(plan.l1_budget, (96 * KiB) - (8 * KiB));
+    EXPECT_EQ(plan.l1_budget, (1 * MiB) - 2048);
     check_plan(in, plan);
-    in.l1_alignment = 64;
-    EXPECT_THROW(planner::solve_plan(in), PlanNotImplemented);
+    // Ragged in both dims: 40 x 40 pads to 2 x 2 tiles, one per bank.
+    in.HW = 40;
+    in.C = 40;
+    in.G = 5;
+    EXPECT_EQ(planner::solve_plan(in).l1_budget, (1 * MiB) - 2048);
+    // More tiles than banks: 64 x 4 tiles over 64 banks, 4 per bank.
+    in.HW = 2048;
+    in.C = 128;
+    in.G = 4;
+    EXPECT_EQ(planner::solve_plan(in).l1_budget, (1 * MiB) - (4 * 2048));
 }
 
 // Each core of the shard grid takes one shard, so a grid with fewer cores than shards is refused, not half planned.
@@ -624,10 +628,15 @@ TEST_F(GroupNormStableBudget, OutsideCaptureIsTheLiveBudget) {
     }
 }
 
-TEST_F(GroupNormStableBudget, UnwarmedSignatureIsTheLiveBudget) {
+// With nothing recorded the store has no budget to hold steady, so it hands back the live budget as exhausted: the
+// caller must find that budget's program in the program cache, or refuse, rather than compile inside the capture.
+TEST_F(GroupNormStableBudget, UnwarmedSignatureIsTheLiveBudgetExhausted) {
     EXPECT_EQ(in_capture(1).budget, 1u);
-    EXPECT_EQ(in_capture(12345).budget, 12345u);
-    EXPECT_FALSE(in_capture(12345).warmed);
+    const planner::StableBudget got = in_capture(12345);
+    EXPECT_EQ(got.budget, 12345u);
+    EXPECT_FALSE(got.warmed);
+    EXPECT_TRUE(got.exhausted);
+    EXPECT_NE(got.refusal.find("no warm-up of this call was recorded"), std::string::npos) << got.refusal;
 }
 
 TEST_F(GroupNormStableBudget, FitReturnsTheWarmedBudget) {
@@ -751,6 +760,45 @@ TEST_F(GroupNormStableBudget, KeepsTheEightMostRecentWarmBudgets) {
     // 1000 (need 900) was the oldest of nine and is gone, so 900 free fits none of what is left.
     EXPECT_NE(error_of(900).find("(901 B)"), std::string::npos);
     EXPECT_EQ(in_capture(901).budget, 1001u);
+}
+
+TEST_F(GroupNormStableBudget, KeepsTheSixtyFourMostRecentlyCompiledSignatures) {
+    auto signature = [](uint32_t i) {
+        planner::PlanInputs in = interleaved(1000);
+        in.N = 1 + i;
+        return in;
+    };
+    for (uint32_t i = 0; i < 65; ++i) {
+        planner::record_budget(signature(i), 0, plan_with(1000, 900), false);
+    }
+    // The first of 65 signatures was evicted; the second and the last are still held.
+    EXPECT_TRUE(planner::stable_budget(signature(0), true, 0).exhausted);
+    EXPECT_TRUE(planner::stable_budget(signature(1), true, 0).warmed);
+    EXPECT_TRUE(planner::stable_budget(signature(64), true, 0).warmed);
+    // Recording again moves a signature to the front, so the next eviction takes the oldest other one.
+    planner::record_budget(signature(1), 0, plan_with(1000, 900), false);
+    planner::record_budget(signature(65), 0, plan_with(1000, 900), false);
+    EXPECT_TRUE(planner::stable_budget(signature(1), true, 0).warmed);
+    EXPECT_TRUE(planner::stable_budget(signature(2), true, 0).exhausted);
+}
+
+// A caller's output_tensor is already inside the measured budget, so the solve does not take its bytes off again.
+TEST(GroupNormPlanner, AnAllocatedOutputIsNotTakenOffTheBudget) {
+    planner::PlanInputs in = interleaved(1 * MiB);
+    in.HW = 32;
+    in.C = 2048;
+    in.out_l1 = true;
+    in.l1_num_banks = 64;
+    in.l1_alignment = 16;
+    EXPECT_EQ(planner::solve_plan(in).l1_budget, (1 * MiB) - 2048);
+    in.output_allocated = true;
+    EXPECT_EQ(planner::solve_plan(in).l1_budget, 1 * MiB);
+
+    planner::PlanInputs sh = sharded(1, 4096, 320, 32, true, 128, 320, 8, 4, 1 * MiB);
+    const uint64_t with_output = planner::solve_plan(sh).l1_budget;
+    sh.output_allocated = true;
+    // One 128 x 320 bf16 shard per core is no longer reserved.
+    EXPECT_EQ(planner::solve_plan(sh).l1_budget, with_output + (128 * 320 * 2));
 }
 
 TEST(GroupNormPlanner, PlanNeedIncludesTheOutputTheSolveTookOffTheBudget) {

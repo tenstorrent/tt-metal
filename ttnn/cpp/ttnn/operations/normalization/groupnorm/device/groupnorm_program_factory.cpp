@@ -80,16 +80,7 @@ CoreRangeSet merged(const std::vector<CoreCoord>& cores) {
 
 }  // namespace
 
-uint64_t l1_budget_before_output(const Tensor& input, const std::optional<Tensor>& output) {
-    // The budget is measured before the output exists. The entry runs before the prim allocates one, so only
-    // a caller's output_tensor exists yet: when it is an L1 buffer that is not the input, it is left out of the
-    // lowest-live-buffer scan.
-    const Buffer* exclude = nullptr;
-    if (output.has_value() && output->buffer() != input.buffer() && output->buffer()->buffer_type() == BufferType::L1) {
-        exclude = output->buffer();
-    }
-    return planner::l1_cb_budget(input.device(), exclude);
-}
+uint64_t l1_budget_before_output(const Tensor& input) { return planner::l1_cb_budget(input.device(), nullptr); }
 
 planner::PlanInputs plan_inputs(const GroupNormParams& attrs, const GroupNormInputs& t) {
     const Tensor& input = t.input;
@@ -107,6 +98,7 @@ planner::PlanInputs plan_inputs(const GroupNormParams& attrs, const GroupNormInp
         .gamma_one = !t.gamma.has_value() && t.beta.has_value(),
         .in_place = attrs.in_place,
         .out_l1 = attrs.out_l1,
+        .output_allocated = attrs.output_supplied,
         .fmt = planner::formats_of(input, t.gamma, t.beta),
         .grid_x = static_cast<uint32_t>(grid.x),
         .grid_y = static_cast<uint32_t>(grid.y),
