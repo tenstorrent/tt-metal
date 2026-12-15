@@ -135,8 +135,8 @@ const std::vector<ResolvedPerDeviceRuntimeArgsField>& resolve_per_device_runtime
 std::shared_ptr<const PerDeviceRuntimeArgs> snapshot_per_device_runtime_args(
     const PerDeviceRuntimeArgs& per_device_args);
 // The patches for the device at `coord_index`: each field's value on that device, or the sequence's own words. With
-// `committed`, the values of the last commit (MeshWorkloadImpl::per_device_runtime_args), which setting the same values
-// again leaves untouched.
+// `committed`, the values as of the last commit (MeshWorkloadImpl::per_device_runtime_args): setting the same values
+// again doesn't rewrite them.
 void per_device_runtime_args_patches(
     const std::vector<ResolvedPerDeviceRuntimeArgsField>& resolved,
     uint32_t coord_index,

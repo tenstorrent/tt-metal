@@ -443,8 +443,8 @@ void FDMeshCommandQueue::enqueue_mesh_workload(MeshWorkload& mesh_workload, bool
     }
 }
 
-// With `FanOut`, writes all devices, and the go signals to unused ones, in one parallel_for. Single-device programs
-// are updated by their worker, the rest here.
+// With `FanOut`, every device write, including the go signals to unused devices, runs in one parallel_for on the
+// dispatch pool.
 template <bool FanOut>
 void FDMeshCommandQueue::enqueue_mesh_workload(MeshWorkload& mesh_workload, bool blocking) {
     ZoneScopedN("EnqueueProgram");
@@ -634,7 +634,8 @@ void FDMeshCommandQueue::enqueue_mesh_workload(MeshWorkload& mesh_workload, bool
                 per_device_resolved = &entry;
             }
         }
-        // With host transfer stats on, update here so the counted bytes match the written ones.
+        // With the fan-out, a program on one device without per-device args is updated by that device's worker. With
+        // host transfer stats on, it's updated here, so the counted bytes match the written ones.
         bool update_on_worker = false;
         if constexpr (FanOut) {
             update_on_worker =
@@ -742,8 +743,8 @@ void FDMeshCommandQueue::enqueue_mesh_workload(MeshWorkload& mesh_workload, bool
                 static thread_local std::vector<RtaPatch> patches;
                 patches.clear();
                 if (write.resolved != nullptr) {
-                    // The committed values: the setters rewrite the others on every call, which would cost the caller
-                    // a cache miss per line the worker read.
+                    // The committed values, not the live ones: the setters rewrite the live values on every call, so
+                    // each line a worker read would cost the caller a cache miss.
                     per_device_runtime_args_patches(*write.resolved, write.coord_index, patches, /*committed=*/true);
                 }
                 if (write.program != nullptr) {

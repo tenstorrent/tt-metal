@@ -1251,8 +1251,8 @@ void kernel_main() {
         EXPECT_NE(per_device, nullptr);
         return per_device != nullptr ? per_device->device_images.rebuilds : 0;
     };
-    // With TT_METAL_WORKLOAD_FAN_OUT=1 each worker builds its device's command, without images: only the values are
-    // checked.
+    // With TT_METAL_WORKLOAD_FAN_OUT=1 the workers patch each device's command and build no images, so only the
+    // values are checked.
     const bool images = !mesh_device_->impl().metal_env().get_rtoptions().get_workload_fan_out();
     const uint64_t before = rebuilds();
     if (images) {

@@ -188,7 +188,7 @@ enum class EnvVarID {
     TT_METAL_NOC_DEBUG_WATERMARK_MARGIN_MS,        // NOC debug dump: mid-run watermark margin (ms)
     TT_METAL_DISPATCH_PROGRESS_UPDATE_MS,          // Dispatch kernel progress update period in milliseconds
     TT_METAL_DISPATCH_TELEMETRY_DISABLE,           // Dispatch telemetry
-    TT_METAL_WORKLOAD_FAN_OUT,                     // Write EnqueueMeshWorkload's devices in parallel
+    TT_METAL_WORKLOAD_FAN_OUT,                     // Write devices in parallel (workloads, trace replay, event waits)
 
     // ========================================
     // WATCHER SYSTEM

@@ -446,6 +446,8 @@ class RunTimeOptions {
 
     // Disable dispatch telemetry
     bool dispatch_telemetry_disabled = false;
+
+    // TT_METAL_WORKLOAD_FAN_OUT: write all devices in one parallel_for on the dispatch pool
     bool workload_fan_out = false;
 
     // Using MGD 2.0 syntax for mesh graph descriptor
