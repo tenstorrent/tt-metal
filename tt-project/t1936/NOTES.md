@@ -98,3 +98,53 @@ device-lint; launch chain detached; 4. measures + sheet; ROWS notes.
 4. ROWS note to the chat (under 900 characters) and rows to sulphur on thread c2bc2c99e45f7164 (under 860).
 5. Sheet under /home/smarton/fasth3/private/t1936-erosmax-aliasing/.
 6. A passing arm: seconds job (arm + base, one job), fasth3-score --device first read, keys to sulphur.
+
+## State of 12:10 PST (run 7679, after compaction 7): supersedes steps 2 and 3 above
+
+- Chain `chain1936` (launched 11:44 PST) still waits by itself: blx04 is held by a real user's stream (occupancy
+  read 11:58 PST: "f201's front door: a real user's stream clip 22532 is dispatched there"). No job sent yet.
+- Driver fix before any job ran: arm `full` is n=9 (not 11) with SAMPLER=lcm, LOWRES_STEPS=8, REFINE_STEPS=3: the
+  served two-pass recipe of serving's TWO_PASS_ENV as task 1760 read it (t1760/NOTES.md, Part C: num_inference_steps=9).
+- Measure kit (all compiled, dry-run on the reference clips):
+  - `export1936.py <out> <name>=<frames.npy>...`: `<name>-u00.mp4` (no sharpen) and `<name>-k25.mp4` (as served today).
+  - `rows1936.py <clips> <name>=<frames.npy>...` or `--ref <name>=<exported.mp4>...`: rows in `<clips>/measures.jsonl`.
+  - `table1936.py <clips>`: rule items 1, 3, 4, 5 per arm and seed, baseline condition first, to `<clips>/table.txt`.
+  - `measure1936.sh`: all of it in one run:
+    `ttp detach meas1936 --step none -- tt-project/harness/bin/fasth3-cpu bash tt-project/t1936/measure1936.sh`.
+  - Background reference of bg.jsonl is the full recipe's clip of the seed (arm `full`), not one-pass dense steps.
+- The owner's agent's sweater, mouth and wall scripts are not in /home/smarton/relayer-momo or /home/smarton/chat-run
+  (only its still-area flicker: relayer-momo/em/conv/bin/measure.py, one shared still mask over the clips of a run).
+  My measure is the records' S in rows1927.py's windows. Calibration on its own job clips (video_14568-14570, after the
+  export fix), mine / its figure, seeds 42 / 43 / 44:
+  - wall 0.101 / 0.106 / 0.101 against 0.098 / 0.103 / 0.101; still-area F 0.068 / 0.075 / 0.066 against the same;
+    F23 0.032 / 0.039 / 0.033 against 0.032 / 0.039 / 0.032: the same measure to 0.003.
+  - sweater 1.190 / 0.962 / 0.946 against 0.96 / 0.71 / 0.68; mouth 0.410 / 0.269 / 0.288 against
+    0.374 / 0.249 / 0.261: not its windows (mine reads 24-39 % higher on the sweater, 8-10 % on the mouth).
+- Reference rows (measures.jsonl; served exports, read only):
+  - lx2v-srv (served LightX2V, relayer-momo/momo_h3-lightx2v_s4x.mp4; its sharpen is not known): wall 0.081 / 0.069 /
+    0.077; sweater 0.457 / 0.354 / 0.373; mouth 0.262 / 0.324 / 0.183; F 0.036 / 0.035 / 0.036; teeth-pixel shimmer
+    5.52 / 7.64 / 4.80.
+  - emfast-srv (ErosMax fast as served): teeth-pixel shimmer 5.40 / 10.87 / 9.72.
+  - Seed 43: the served ErosMax fast mouth (0.269) is below our LightX2V's (0.324): if my own base clip agrees, the
+    baseline condition holds on seeds 42 and 44 only, and an arm must meet item 1 on both (table1936.py reads it so).
+- Reading of RULE.txt kept in table1936.py (RULE.txt itself untouched): LightX2V's figure per seed; baseline condition
+  per seed, arms read when it holds on 2 of 3 seeds; item 1 not met on a seed where it does not hold.
+- Card against what we run (records: t1760/NOTES.md Part C and card read, t1485/comfy-noise-read.md, t1033/NOTES.md,
+  t1037/NOTES.md; card https://huggingface.co/TenStrip/10Eros-Max):
+  - card: LCM/simple, 8-12 steps, an upscale pass "still optimal", first pass at 0.4-0.6 MP; its workflow: lcm,
+    pass 1 simple 8 steps, pass 2 linear_quadratic 3 steps at denoise 0.3 (sigmas 0.813, 0.618, 0.347, 0), shift 12
+    video / 3 audio, no CFG, learned 2D upscaler about 1.83x from 0.3 MP, fresh noise for pass 2.
+  - ErosMax fast: Euler (arms samp-*), 3 small forwards (not 8: the speed recipe; arm full is the 8+3 reference),
+    1 full forward at denoise 0.3 (arms noise-lo / noise-hi, refine3), learned upscaler 1.5x from 896x512 = 0.46 MP
+    (arm upscale-plain), shift as the card's.
+  - On record already: LCM against Euler on 3+1 (tasks 1923/1927: teeth-pixel shimmer 4.69/6.38/4.76 against
+    6.30/8.82/7.69, wall S level, mouth S higher under LCM); 3+2 costs +2.1 to +2.5 s (task 1923); denoise 0.2 only on
+    8+3 (task 1741, missed); trilinear against learned only on beta7 (task 808); speed defaults off only on one pass 4
+    (task 1422). None settles an arm of this task on 3+1, so none is dropped.
+
+## Exact next step (12:10 PST)
+
+1. `ttp detach --check .../state/runs/7679/chain1936.rc` (a later run: the rc file stays in run 7679's folder); read
+   /home/smarton/fasth3/data/t1936/chain-steps.log and out/arms/rows.jsonl as step 1 above.
+2. Clips there: start measure1936.sh detached (above); read clips/table.txt; teeth 3x crops (t1923/crops1923.py form).
+3. Steps 4-6 above. A ROWS note before 14:30 PST if the first rows slip (blx04 held by a stream since 11:42 PST).

@@ -58,7 +58,7 @@ ARMS = {
     "upscale-plain": (4, {**BASE, K + "LOWRES_UPSCALE": "trilinear"}),
     "refine3": (4, {**BASE, K + "REFINE_STEPS": "3"}),
     "noise-held": (4, {**BASE, X + "NOISE_HELD": "1"}),
-    "full": (11, {K + "SAMPLER": "lcm", K + "LOWRES_STEPS": "8", K + "REFINE_STEPS": "3"}),
+    "full": (9, {K + "SAMPLER": "lcm", K + "LOWRES_STEPS": "8", K + "REFINE_STEPS": "3"}),
 }
 ARM_KEYS = sorted({k for _, env in ARMS.values() for k in env} | set(COMMON))
 KEEP = (
