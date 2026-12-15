@@ -97,6 +97,71 @@ def test_mla_target_layer_ids_is_fail_closed(expect_error):
         DFlashDrafterConfig.from_hf_config(c_empty)
 
 
+@pytest.mark.parametrize("taps", [[83, 83], [7, 93], [-1, 91], [7.5, 91], [True, 91]])
+def test_invalid_fc_taps_rejected_before_partitioning(taps, expect_error):
+    with expect_error(ValueError, "target_layer_ids"):
+        DFlashDrafterConfig.from_hf_config(_hf_dflash2(dflash_config={"target_layer_ids": taps}))
+
+
+def test_k3_tap_ownership_uses_next_attention_input(expect_error):
+    from models.demos.deepseek_v3_d_p.tt.kimi_k3.runtime import TtKimiK3Runtime
+
+    rt = TtKimiK3Runtime.__new__(TtKimiK3Runtime)
+    rt.hf_config = SimpleNamespace(num_hidden_layers=93)
+    rt.config = SimpleNamespace(first_layer_idx=84, num_layers=9, is_last_rank=True, kv_only_last_layer=True)
+    cfg = kimi_k3_dflash2_mla_config(target_layer_ids=(7, 91, 83))
+    assert rt._dflash_owned_targets(cfg) == (91, 83)
+    # Target 92 is a valid verifier index, but its K3 tap would require a nonexistent layer 93.
+    rt.config.kv_only_last_layer = False
+    with expect_error(ValueError, "unavailable verifier layer 93"):
+        rt._dflash_owned_targets(kimi_k3_dflash2_mla_config(target_layer_ids=(7, 92)))
+
+
+def test_output_tap_requires_a_full_final_layer(expect_error):
+    from models.demos.deepseek_v3_d_p.tt.tt_prefill_runtime import TtPrefillRuntime
+
+    rt = TtPrefillRuntime.__new__(TtPrefillRuntime)
+    rt.hf_config = SimpleNamespace(num_hidden_layers=61)
+    rt.config = SimpleNamespace(first_layer_idx=48, num_layers=13, is_last_rank=True, kv_only_last_layer=True)
+    cfg = DFlashDrafterConfig(num_target_layers=61, target_layer_ids=(1, 60))
+    with expect_error(ValueError, "KV-only last layer"):
+        rt._dflash_owned_targets(cfg)
+    rt.config.kv_only_last_layer = False
+    assert rt._dflash_owned_targets(cfg) == (60,)
+
+
+@pytest.mark.parametrize("shape", [(64, 64), (64, 192), (128, 64), (1, 64, 128)])
+def test_fc_shape_checked_before_loading_rank_local_slice(shape, expect_error):
+    from models.demos.deepseek_v3_d_p.tt.dflash_prefill.tt_dflash_mla_drafter import TtDFlashMlaDrafter
+
+    drafter = TtDFlashMlaDrafter.__new__(TtDFlashMlaDrafter)
+    drafter.config = kimi_k3_dflash2_mla_config(hidden_size=64, target_layer_ids=(7, 91))
+    drafter.owned_target_layer_ids = (7,)
+    drafter.build_kv_tail = False
+    with expect_error(ValueError, "fc.weight shape"):
+        drafter._load_weights({"fc.weight": torch.empty(shape)})
+
+
+def test_warm_cache_checks_checkpoint_fc_shape(tmp_path, monkeypatch, expect_error):
+    from safetensors.torch import save_file
+
+    from models.demos.deepseek_v3_d_p.tt.tt_prefill_runtime import TtPrefillRuntime
+
+    monkeypatch.setenv("PREFILL_DFLASH_TTNN_CACHE", str(tmp_path / "cache"))
+    rt = TtPrefillRuntime.__new__(TtPrefillRuntime)
+    rt.config = SimpleNamespace(mesh_shape=(4, 4), tp_axis=1, tp_factor=4, is_last_rank=False)
+    cfg = kimi_k3_dflash2_mla_config(hidden_size=64, target_layer_ids=(7, 91))
+    cached = SimpleNamespace(check_cache_complete=lambda *args, **kwargs: True)
+
+    def resolve(width):
+        save_file({"fc.weight": torch.zeros(64, width)}, tmp_path / "model.safetensors")
+        return rt._resolve_dflash_weight_cache(str(tmp_path), cfg, cached, owned_target_layer_ids=(7,))
+
+    assert resolve(128)[1]
+    with expect_error(ValueError, "fc.weight shape"):
+        resolve(192)
+
+
 def test_dflash_tp_shard_kv_follows_verifier_mla_and_indexer():
     """With config.tp_shard_kv=None on a DSA model (K3.1), _dflash_tp_shard_kv must resolve True to match
     MLA.set_tp_shard_kv(None) instead of falling back to bool(None) == False."""
@@ -473,7 +538,7 @@ def test_drafter_weight_cache_complete_and_resolver(tmp_path, expect_error):
 
     # Missing weights with weight_cache_path=None fail closed instead of uploading uninitialized tensors.
     d = TtDFlashMlaDrafter.__new__(TtDFlashMlaDrafter)
-    d.config = cfg
+    d.config = kimi_k3_1_dflash2_mla_config(hidden_size=64, num_hidden_layers=2)
     d.weight_cache_path = None
     d.owned_target_layer_ids = owned
     d.build_kv_tail = True
@@ -485,7 +550,7 @@ def test_drafter_weight_cache_complete_and_resolver(tmp_path, expect_error):
     # A cold writable cache must never stand in for a missing checkpoint tensor.
     d.weight_cache_path = resolved
     for key in ("kv_a_proj_with_mqa", "kv_a_layernorm"):
-        sd = synthetic_prefill_state_dict(kimi_k3_dflash2_mla_config(hidden_size=64, num_hidden_layers=2))
+        sd = synthetic_prefill_state_dict(d.config)
         del sd[f"layers.1.self_attn.{key}.weight"]
         with expect_error(KeyError, key):
             d._load_weights(sd)

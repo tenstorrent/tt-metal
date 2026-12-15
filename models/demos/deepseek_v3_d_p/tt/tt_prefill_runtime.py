@@ -608,18 +608,7 @@ class TtPrefillRuntime:
             f"{self.hf_config.hidden_size}. Wrong DFLASH_HF_MODEL for this model."
         )
 
-        first = self.config.first_layer_idx
-        last_excl = first + self.config.num_layers
-        owned = tuple(t for t in dcfg.target_layer_ids if first <= self._dflash_tap_layer(t) < last_excl)
-        # A kv-only last layer returns before its post-FFN tap fires, so a target layer at that index would
-        # be silently dropped. Kimi is safe (targets <= 58); assert so a future layout can't regress it.
-        if self.config.kv_only_last_layer and self.config.is_last_rank and self.config.num_layers > 0:
-            kv_only_idx = last_excl - 1
-            assert kv_only_idx not in dcfg.target_layer_ids, (
-                f"drafter target layer {kv_only_idx} coincides with the kv-only last layer; its post-FFN tap "
-                "never fires. Move the tap off the last layer."
-            )
-
+        owned = self._dflash_owned_targets(dcfg)
         logger.info(
             f"Building DFlash drafter: owned_target_layers={owned} of {tuple(dcfg.target_layer_ids)}, "
             f"build_kv_tail={self.config.is_last_rank}, "
@@ -749,6 +738,11 @@ class TtPrefillRuntime:
             tp_axis=self.config.tp_axis,
         )
         if complete:
+            # Caches populated before FC validation may have silently discarded extra columns.
+            from safetensors import safe_open
+
+            with safe_open(Path(ckpt_path) / "model.safetensors", framework="pt") as weights:
+                dcfg.validate_fc_shape(weights.get_slice("fc.weight").get_shape())
             logger.info(f"DFlash TTNN weight cache complete at {cache_dir}; loading from disk")
             return cache_dir, True
         if len(self.mesh_device.get_device_ids()) < r * c:
@@ -803,6 +797,23 @@ class TtPrefillRuntime:
 
     def _dflash_owns_caches(self) -> bool:
         return self._dflash_latent_cache is not None or self._dflash_k_cache is not None
+
+    def _dflash_owned_targets(self, dcfg: DFlashDrafterConfig) -> tuple[int, ...]:
+        first = self.config.first_layer_idx
+        last_excl = first + self.config.num_layers
+        # K3 reads target t at the input of layer t+1. Validate against the entire verifier
+        # before selecting this stage's taps, so a missing read site cannot silently drop an FC block.
+        owned = []
+        for target in dcfg.target_layer_ids:
+            tap_layer = self._dflash_tap_layer(target)
+            if not 0 <= tap_layer < self.hf_config.num_hidden_layers:
+                raise ValueError(f"DFlash target {target} maps to unavailable verifier layer {tap_layer}")
+            if first <= tap_layer < last_excl:
+                owned.append(target)
+        # A KV-only final layer still exposes its attention input, but never produces a post-FFN output.
+        if self.config.kv_only_last_layer and self.config.is_last_rank and last_excl - 1 in owned:
+            raise ValueError(f"DFlash target {last_excl - 1} requires the missing output of the KV-only last layer")
+        return tuple(owned)
 
     def _dflash_tap_layer(self, target_layer_idx: int) -> int:
         """The layer whose forward fires the drafter tap for ``target_layer_idx``; the rank holding it owns

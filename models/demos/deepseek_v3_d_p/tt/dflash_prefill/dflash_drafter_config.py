@@ -81,6 +81,13 @@ class DFlashDrafterConfig:
     def __post_init__(self):
         if self.attention_mode not in ATTENTION_MODES:
             raise ValueError(f"attention_mode {self.attention_mode!r} must be one of {ATTENTION_MODES}")
+        taps = self.target_layer_ids
+        if not taps or any(type(t) is not int or t < 0 for t in taps):
+            raise ValueError(f"target_layer_ids must be a non-empty sequence of nonnegative integers, got {taps}")
+        if len(set(taps)) != len(taps):
+            raise ValueError(f"target_layer_ids must be unique, got {taps}")
+        if self.num_target_layers is not None and max(taps) >= self.num_target_layers:
+            raise ValueError(f"target_layer_ids must be within [0, {self.num_target_layers}), got {taps}")
         if self.layer_sliding_windows and len(self.layer_sliding_windows) != self.num_hidden_layers:
             raise ValueError(
                 f"layer_sliding_windows length {len(self.layer_sliding_windows)} != "
@@ -129,6 +136,12 @@ class DFlashDrafterConfig:
     @property
     def target_feature_size(self) -> int:
         return len(self.target_layer_ids) * self.hidden_size  # 6 * 7168 = 43008
+
+    def validate_fc_shape(self, shape) -> None:
+        """The checkpoint stores one full hidden-width column block per tap, in checkpoint order."""
+        expected = (self.hidden_size, self.target_feature_size)
+        if tuple(shape) != expected:
+            raise ValueError(f"fc.weight shape {tuple(shape)} must be {expected} for {len(self.target_layer_ids)} taps")
 
     @staticmethod
     def hf_attention_mode(c) -> str:
@@ -268,7 +281,7 @@ class DFlashDrafterConfig:
             mask_token_id=int(
                 dfc["mask_token_id"] if dfc.get("mask_token_id") is not None else get("mask_token_id", d.mask_token_id)
             ),
-            target_layer_ids=tuple(int(t) for t in taps),
+            target_layer_ids=tuple(taps),
             rope_theta=float(rope_theta),
             rope_factor=float(get_rs("factor", d.rope_factor)),
             rope_beta_fast=float(get_rs("beta_fast", d.rope_beta_fast)),

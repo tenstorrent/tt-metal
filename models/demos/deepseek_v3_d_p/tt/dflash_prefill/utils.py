@@ -57,6 +57,8 @@ def validate_drafter_weights(state_dict: dict, config: DFlashDrafterConfig, owne
     missing = sorted(required - state_dict.keys())
     if missing:
         raise KeyError(f"Missing drafter weights: {', '.join(missing)}")
+    if "fc.weight" in state_dict:
+        config.validate_fc_shape(state_dict["fc.weight"].shape)
 
 
 def load_drafter_state_dict(path: str, *, build_kv_tail: bool = True, attention_mode: str = "gqa") -> dict:
