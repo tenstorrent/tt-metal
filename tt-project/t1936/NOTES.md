@@ -309,3 +309,49 @@ Exact next step:
   shim.py end-pose figures (k25 and rawwin) in before the first arm clip is measured (see the entry below if done);
   (2) on wake: `ttp steer`, the serving project's answer, the boxes; arm jobs base first, then the two sampler and
   two noise arms; ROWS note after each job; sheet index.html saying whose windows are whose.
+
+## Run 7688, state at 13:30 PST 12-15 (hand-off of this run; compaction 8)
+
+Done since the entry above:
+- The measure route reads the rule on the shim.py scale before any arm clip exists (message id 6330): `shim1936.sh`
+  (shim.py on every `*-k25.mp4` and `*-rawwin.mp4` of a folder, lines in `<folder>/shim.txt`), `measure1936.sh` makes the
+  rawwin files locally and calls it, `table1936.py` reads items 1 and 3 from the shim.py figures (end pose, k25) with the
+  raw figure beside them and my own windows as a second column that decides nothing. Commit 86d8abcab89a.
+- Coordinator update of 13:18 PST: the order's time is 22:00 PST today; exabox to be checked; one cache question to the
+  serving project; ROWS note by 13:50 PST, then at first rows, then before 17:00 PST with the time for all rows and the sheet.
+- Sent 13:27 PST: cache question to the serving project, note d1647ca717d1c74d (reply on eecb16f47a714a7c; text in
+  `/home/smarton/fasth3/data/t1936/note-cache.txt`): may our guest jobs read its converted ErosMax leaf on om-f3-gbh02 in
+  place or copy it into /mnt/sulphur/fasth3. Not answered. d4e314a83552b2a9 (what a guest job reads to give way) is
+  delivered and not answered either. Nothing is sent to om-f3-gbh02 before that answer.
+- Sent 13:28 PST: ROWS note (`rows-1330b.txt`, 848 characters; the first copy `rows-1330.txt` was 925 and is replaced by it).
+
+Facts read (by subagents; not checked again by me):
+- om-f3-gbh02: the serving project's leaf `minimax-h3/comfy_pruned_v1t_40222982712_resident_adaln/TP4_0_SP8_1_mesh4x8_bf16`
+  (531 files, cache_dict.json) is under `/mnt/sulphur/tt_dit_cache/minimax-h3-v1` and `/mnt/sulphur/srv/tt_dit_cache/minimax-h3-v1`;
+  the name is what tree ba296b215de6 reads under `$TT_DIT_CACHE_DIR`; our lane cache `/mnt/sulphur/fasth3/cache/dit/minimax-h3/`
+  has no ErosMax leaf; ext4 (no reflink), 4.5T free. Its earlier word: never use or copy its cache (t1599/NOTES.md:190).
+- exabox (13:20 PST and my one read at 13:27 PST): tree `/data/smarton/fasth3/trees/t1451` at 9ef37adb150f (reads the four
+  recipe keys, `learned` too), `models/10eros-max/10Eros_Max_8stepTurbo_v1.0_hybrid.safetensors` (40,222,982,712 B),
+  `t1451/upscaler/upscaler.safetensors`, cache leaf `t1451/dit_cache/minimax-h3/comfy_pruned_v1t_40222982712_resident_adaln/...`
+  (531 files). Partition bh_wan_machines at 13:27 PST: 6 nodes allocated, 2 drained, 9 jobs pending, running jobs with
+  1 h 13 min, 2 d 5 h and 2 d 5 h left. `submit.sh` queues a job as a pending sbatch behind them.
+- exabox, the one line: not staged, because no node is free, 9 jobs wait ahead and only one running job ends within
+  days (1 h 13 min), so it cannot give first rows earlier than blx04 or om-f3-gbh02 would after opening; its tree is also
+  9ef37adb150f, older than ba296b215de6, and a newer one needs a sync and a build job of up to 30 min.
+
+State of the boxes at 13:28 PST: blx04 behind a user's stream (chain1936 of run 7679, pid 3733276, log 1 line, no rc,
+nothing submitted); f201, f202 warm-cover 75; om-f3-gbh02 warm-cover 0, waits on the answer; chain t1936-f302 not running.
+
+Next steps, in order:
+1. `bash tt-project/t1936/probe1936.sh` passes when chain1936 moved, the first rows are in the table, or 14:55 PST passed.
+   `ttp obligation progress o948` before 15:25 PST; ROWS note before 17:00 PST with the time for all rows and the sheet.
+2. blx04 opens: chain1936 runs by itself, `follow1936.sh` measures (shim.py figures included); ROWS note at first rows.
+3. The serving project answers d4e314a83552b2a9: put its signal into the start and mid-run check of
+   `tt-project/t1599/job1599.sh` (lines 56-72, 122), restage (`stage302.sh`), then one job with base and the two
+   sampler-per-pass arms (`T1936_STEPS`, without the arms that already have rows elsewhere). A yes on d1647ca717d1c74d:
+   point the lane job at its leaf (or copy it) and drop step `w`'s build.
+   The lane collects no frames npy: `rows1936.py` needs a route from the rawwin and k25 files there (not written).
+4. exabox: read `submit.sh nodes` once per run; when the queue has cleared, a job on tree t1451 needs no copy
+   (drive1936.py not tried on that tree). Never the same arm on two boxes: take it out of the other chain first.
+5. Sheet index.html, teeth 3x look, rows to the serving project on thread c2bc2c99e45f7164, hand-off; the lane files of
+   ledger #10846 are removed at the end unless a passing arm's landing needs them.
