@@ -89,6 +89,14 @@ def lora_b_layout(base_weight: Parameter) -> dict:
     return {kind: value for kind, value in declared.items() if int(value[0]) in (2, -2)}
 
 
+def lora_a_layout(base_weight: Parameter) -> dict:
+    """The checkpoint layout declarations of ``base_weight`` that describe its input columns (dim 3), such as a fused
+    segment order. Under row parallelism lora_A's columns are split like those columns, so it needs the same
+    declarations to reshard across TP sizes."""
+    declared = getattr(base_weight, "checkpoint_layout", None) or {}
+    return {kind: value for kind, value in declared.items() if int(value[0]) in (3, -1)}
+
+
 class LoraLinear(AbstractModuleBase):
     """LinearLayer with frozen base weights and a trainable low-rank path.
 
@@ -146,6 +154,7 @@ class LoraColumnParallelLinear(AbstractModuleBase):
         self.out_features = base_layer.out_features
         self.gather_output = base_layer.gather_output
         self.sequence_parallel = base_layer.sequence_parallel
+        self.replicate_input = base_layer.replicate_input
         self.axis_name = base_layer.axis_name
         self.cluster_axis = base_layer.cluster_axis
 
@@ -170,7 +179,8 @@ class LoraColumnParallelLinear(AbstractModuleBase):
 
     def forward(self, x):
         bias_t = self.bias.tensor if self.bias is not None else None
-        x = replicate_for_tp(x, self.cluster_axis, self.sequence_parallel)
+        if self.replicate_input:
+            x = replicate_for_tp(x, self.cluster_axis, self.sequence_parallel)
         base = ttml.ops.linear.linear(x, self.weight.tensor, bias_t)
         if self.gather_output:
             base = gather_features(base, self.cluster_axis)
@@ -216,6 +226,7 @@ class LoraRowParallelLinear(AbstractModuleBase):
 
         lora_A_mapper = ttml.mesh().axis_mapper(self.axis_name, tdim=3)
         self.lora_A = Parameter(_create_lora_A(self.in_features, config.rank, mapper=lora_A_mapper))
+        self.lora_A.checkpoint_layout = lora_a_layout(self.weight)
         self.lora_B = Parameter(_create_lora_B(config.rank, self.out_features))
         self.lora_B.checkpoint_layout = lora_b_layout(self.weight)
         if self.sequence_parallel:

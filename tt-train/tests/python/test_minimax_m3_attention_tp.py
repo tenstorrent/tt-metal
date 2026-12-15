@@ -35,8 +35,8 @@ SEED = 2026
 # M3.1's heads with a small hidden size. Under sequence parallelism each of 8 devices gets one tile of the sequence.
 BATCH, SEQ_LEN, HIDDEN = 2, 256, 512
 LORA_RANK = 8
-# Relative L2 error from bf16 rounding, as TP adds o_proj's partial products and the copied K|V and norm gradients in
-# another order than one device does: at most 0.0065 measured (tp=8 on 8 chips, DP4 x TP8 on a galaxy).
+# Relative L2 error from bf16 rounding, as TP adds o_proj's partial products and the copied K|V, norm and LoRA gradients
+# in another order than one device does: at most 0.0077 measured (LoRA at tp=8 with sequence parallelism, 8 chips).
 MAX_REL_ERROR = 0.02
 
 
@@ -155,17 +155,23 @@ def test_matches_the_layer_without_tp(tp_size, tp_strategy):
     _assert_grads_close(cfg, params, expected_params, tp_size, max_error)
 
 
-def _assert_grads_close(cfg: MiniMaxM3Config, params, expected_params, tp_size: int, max_error: float) -> None:
-    """The TP layer's synced gradients against the reference's, with the query heads in the TP order: rows of
-    q_proj, columns of o_proj."""
+def _in_tp_head_order(cfg: MiniMaxM3Config, name: str, array: np.ndarray, tp_size: int) -> np.ndarray:
+    """``array``, parameter ``name`` of the layer without TP, whole, with the query heads in the TP order: the rows of
+    q_proj and of its lora_B, the columns of o_proj and of its lora_A. Other parameters come back as they are."""
     order, head_dim = query_head_order(cfg.num_attention_heads, cfg.num_key_value_heads, tp_size), cfg.head_dim
+    if name in ("q_proj.weight", "q_proj.lora_B"):
+        return array.reshape(-1, head_dim, array.shape[-1])[order].reshape(array.shape)
+    if name in ("o_proj.weight", "o_proj.lora_A"):
+        return array.reshape(array.shape[-2], -1, head_dim)[:, order].reshape(array.shape)
+    return array
+
+
+def _assert_grads_close(cfg: MiniMaxM3Config, params, expected_params, tp_size: int, max_error: float) -> None:
+    """The TP layer's synced gradients of ``params`` against the reference's, with the query heads in the TP order."""
     for name, param in params.items():
         assert param.is_grad_initialized(), f"{name}: no gradient"
         expected = _first_copy(expected_params[name].get_grad(), expected_params[name])
-        if name == "q_proj.weight":
-            expected = expected.reshape(-1, head_dim, cfg.hidden_size)[order].reshape(expected.shape)
-        elif name == "o_proj.weight":
-            expected = expected.reshape(cfg.hidden_size, -1, head_dim)[:, order].reshape(expected.shape)
+        expected = _in_tp_head_order(cfg, name, expected, tp_size)
         assert_relative_error(gather_like(param.get_grad(), param), expected, max_error, f"{name} grad")
 
 
@@ -199,36 +205,44 @@ def test_dp4_tp8_matches_the_layer_without_tp(fresh_device_mesh):
 
 
 @pytest.mark.requires_device
-def test_lora_on_the_copied_kv_proj_matches_the_layer_without_tp(tp_size):
-    """LoRA on kv_proj, which every device copies under TP: the adapters' gradients are partial sums across the ``tp``
-    axis like kv_proj's own, so after ttml.sync_gradients they match the layer without TP on every device."""
+@pytest.mark.parametrize("tp_strategy", [TPStrategy.TENSOR, TPStrategy.TENSOR_SEQUENCE], ids=["tp", "sp"])
+def test_lora_matches_the_layer_without_tp(tp_size, tp_strategy):
+    """LoRA on all three projections. q_proj's lora_B is split by rows and o_proj's lora_A by columns, in the TP head
+    order and declared for checkpoints like the weights they adapt; the adapters every device copies (q_proj's lora_A,
+    kv_proj's) have gradients that are partial sums across ``tp``. After ttml.sync_gradients the layer matches the
+    layer without TP."""
     cfg = MiniMaxM3Config(hidden_size=HIDDEN, max_position_embeddings=SEQ_LEN)
-    tp_cfg = dataclasses.replace(cfg, tp_strategy=TPStrategy.TENSOR)
+    tp_cfg = dataclasses.replace(cfg, tp_strategy=tp_strategy)
     rng = np.random.default_rng(SEED)
     hf = hf_attention_weights(cfg, rng)
     x = to_bf16(rng.standard_normal((BATCH, 1, SEQ_LEN, HIDDEN)))
     upstream = to_bf16(rng.standard_normal(x.shape))
-    kv_out = 2 * cfg.num_key_value_heads * cfg.head_dim
+    q_out, kv_out = cfg.num_attention_heads * cfg.head_dim, 2 * cfg.num_key_value_heads * cfg.head_dim
+    features = {"q_proj": (HIDDEN, q_out), "kv_proj": (HIDDEN, kv_out), "o_proj": (q_out, HIDDEN)}
     # Nonzero adapters: lora_B starts at zero, which would leave lora_A's gradient zero.
-    adapters = {
-        "kv_proj.lora_A": to_bf16(rng.standard_normal((LORA_RANK, HIDDEN)) * 0.02),
-        "kv_proj.lora_B": to_bf16(rng.standard_normal((kv_out, LORA_RANK)) * 0.02),
-    }
-    lora = LoraConfig(rank=LORA_RANK, alpha=2.0 * LORA_RANK, target_modules=["kv_proj"])
+    adapters = {}
+    for proj, (in_features, out_features) in features.items():
+        adapters[f"{proj}.lora_A"] = to_bf16(rng.standard_normal((LORA_RANK, in_features)) * 0.02)
+        adapters[f"{proj}.lora_B"] = to_bf16(rng.standard_normal((out_features, LORA_RANK)) * 0.02)
+    lora = LoraConfig(rank=LORA_RANK, alpha=2.0 * LORA_RANK, target_modules=list(features))
     rope = build_rope_params_from_config(cfg, cfg.head_dim)
     max_error = 0.0 if tp_size == 1 else MAX_REL_ERROR
 
-    results = []
-    for layer_cfg, read in ((cfg, _first_copy), (tp_cfg, gather_like)):
-        attn = MiniMaxM3Attention(layer_cfg, layer_idx=0, rope_params=rope)
-        _load(attn, weights_from_hf(layer_cfg, hf))
-        LoraModel(attn, lora)
-        params = _load(attn, adapters)
-        out, dx = _run(attn, x, upstream, None, read)
-        results.append((out, dx, {name: read(params[name].get_grad(), params[name]) for name in adapters}))
+    reference = MiniMaxM3Attention(cfg, layer_idx=0, rope_params=rope)
+    _load(reference, weights_from_hf(cfg, hf))
+    LoraModel(reference, lora)
+    expected_params = _load(reference, adapters)
+    model = MiniMaxM3Attention(tp_cfg, layer_idx=0, rope_params=rope)
+    _load(model, weights_from_hf(tp_cfg, hf))
+    LoraModel(model, lora)
+    params = _load(model, {name: _in_tp_head_order(cfg, name, array, tp_size) for name, array in adapters.items()})
+    per_kv_head = (q_out // cfg.num_key_value_heads,) * cfg.num_key_value_heads
+    assert model.q_proj.lora_B.checkpoint_layout == {"fused": (2, per_kv_head)}
+    assert model.o_proj.lora_A.checkpoint_layout == {"fused": (3, per_kv_head)}
 
-    (expected_out, expected_dx, expected_grads), (out, dx, grads) = results
+    sequence_mapper = ttml.mesh().axis_mapper("tp", tdim=2) if tp_strategy.sequence_parallel else None
+    expected_out, expected_dx = _run(reference, x, upstream, None, _first_copy)
+    out, dx = _run(model, x, upstream, sequence_mapper, gather_like)
     assert_relative_error(out, expected_out, max_error, "output")
     assert_relative_error(dx, expected_dx, max_error, "input grad")
-    for name in adapters:
-        assert_relative_error(grads[name], expected_grads[name], max_error, f"{name} grad")
+    _assert_grads_close(cfg, {name: params[name] for name in adapters}, expected_params, tp_size, max_error)

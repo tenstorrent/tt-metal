@@ -111,16 +111,6 @@ def weights_from_hf(config, hf: Mapping[str, np.ndarray]) -> dict[str, np.ndarra
     }
 
 
-class _ColumnParallelMatmul(ColumnParallelLinear):
-    """A column-parallel projection on an input the attention already ran through ``replicate_for_tp``.
-
-    Q and the K|V projection share that one broadcast, whose backward sums the input gradients of both; a broadcast per
-    projection would cost one more all-reduce."""
-
-    def forward(self, x):
-        return ttml.ops.linear.linear(x, self.weight.tensor, self.bias.tensor if self.bias is not None else None)
-
-
 class MiniMaxM3Attention(Qwen3Attention):
     """Attention of one MiniMax-M3.1 layer, for sequences of up to 2,048 tokens.
 
@@ -134,7 +124,7 @@ class MiniMaxM3Attention(Qwen3Attention):
     ``q_proj``'s rows and ``o_proj``'s columns are declared as one fused segment per KV head, so
     ``ttml.distributed_checkpointing`` stores them in HF head order and loads them onto any TP size;
     ``ttml.checkpointing`` does not read the declaration and loads them correctly only onto the TP size they were
-    saved from.
+    saved from. LoRA adapters on them (``ttml.modules.LoraModel``) are split and declared the same way.
 
     Args:
         config: A ``MiniMaxM3Config``. Its ``tp_strategy``, ``TENSOR`` or ``TENSOR_SEQUENCE``, splits the layer across
@@ -192,8 +182,16 @@ class MiniMaxM3Attention(Qwen3Attention):
         bias, init, zeros = config.attention_bias, ttml.init.normal(0.0, 0.02), ttml.init.zeros()
         # Each device's rows of q_proj (and columns of o_proj) hold a piece of every KV head's query heads.
         per_kv_head = (q_out // config.num_key_value_heads,) * config.num_key_value_heads
-        q_proj = _ColumnParallelMatmul(
-            self.hidden_size, q_out, bias, weight_init=init, bias_init=zeros, fused_segments=per_kv_head
+        # forward() runs the input through replicate_for_tp once for q_proj and kv_proj, so one all-reduce sums the
+        # input gradients of both; a broadcast per projection would cost one more.
+        q_proj = ColumnParallelLinear(
+            self.hidden_size,
+            q_out,
+            bias,
+            weight_init=init,
+            bias_init=zeros,
+            fused_segments=per_kv_head,
+            replicate_input=False,
         )
         kv_proj = LinearLayer(self.hidden_size, 2 * kv_out, bias, weight_init=init, bias_init=zeros)
         o_proj = RowParallelLinear(
