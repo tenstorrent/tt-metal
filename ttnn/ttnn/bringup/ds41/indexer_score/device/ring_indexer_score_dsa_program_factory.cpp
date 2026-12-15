@@ -393,18 +393,15 @@ ProgramDescriptor build_ring_program_descriptor_impl(
     // Block maxima output: the reader's 1.0 reduce scaler, the writer's row-assembly scratch, and the pooled tiles of
     // one q-row of a unit (block_max_pooled_tiles(KC), each holding eight k-tiles' 32 row maxima).
     const bool has_block_max = tensors.has_block_max_output();
-    // The writer stages 32 rows of KC maxima, each at its destination's offset in a NoC write-alignment word (16 B,
-    // the L1 alignment): a row pitch of KC entries plus up to one word of lead, rounded to a word. The writer checks
-    // the pitch against its NoC's alignment.
-    const uint32_t align = tt::tt_metal::hal::get_l1_alignment();
-    const uint32_t scratch_pitch = has_block_max ? tt::round_up(KC * sizeof(uint16_t) + align - 2, align) : 0u;
+    // The writer's maxima scratch: a sender's staged runs (KC entries of 32 row maxima) and a slice core's row stages
+    // (indexer_ring_schedule::block_max_scratch_bytes; the writer checks the size).
+    const uint32_t scratch_bytes =
+        has_block_max ? indexer_ring_schedule::block_max_scratch_bytes(
+                            KC, indexer_ring_schedule::block_max_slice_entries(Tt, num_blocks * cols_used))
+                      : 0u;
     if (has_block_max) {
         make_cb(cb_scaler_arg, 1, tt::DataFormat::Float16_b, bf16_tile);
-        make_cb(
-            cb_pool_scratch_arg,
-            tt::div_up(tt::constants::TILE_HEIGHT * scratch_pitch, bf16_tile),
-            tt::DataFormat::Float16_b,
-            bf16_tile);
+        make_cb(cb_pool_scratch_arg, tt::div_up(scratch_bytes, bf16_tile), tt::DataFormat::Float16_b, bf16_tile);
         make_cb(
             cb_block_max_arg, indexer_ring_schedule::block_max_pooled_tiles(KC), tt::DataFormat::Float16_b, bf16_tile);
         // The core's maxima slice of the query rows its q-group row produces in up to two group phases.
@@ -419,9 +416,7 @@ ProgramDescriptor build_ring_program_descriptor_impl(
     // Bring-up fork block epilogue (opt-in): the writer's bias-window and block-max scratch, after every other CB so
     // the default program's CB indices and sizes are unchanged.
     const bool has_ep = tensors.has_block_epilogue();
-    // PB.FBM: the block maxes on the compute kernel (block_max_compute; block_keys 32, strip-major bf16 output)
-    const bool cmax = has_ep && args.block_max_compute && tensors.block_max_out.has_value();
-    uint32_t cb_ep_bias = 0, cb_ep_max = 0, cb_cmax_scaler = 0, cb_cmax_out = 0, cb_cmax_tmp = 0;
+    uint32_t cb_ep_bias = 0, cb_ep_max = 0;
     if (has_ep) {
         const uint32_t bk = args.block_keys;
         const uint32_t blocks_per_tile = tt::constants::TILE_WIDTH / bk;
@@ -442,36 +437,17 @@ ProgramDescriptor build_ring_program_descriptor_impl(
             make_scratch(cb_ep_bias, bias_slots * bf16_tile);
         }
         if (tensors.block_max_out.has_value()) {
-            // PB.FBM (block_max_compute): one 64-byte run of row maxes a tile; else the fp32 runs of every row
-            make_scratch(
-                cb_ep_max,
-                cmax ? KC * tt::constants::TILE_HEIGHT * 2u : tt::constants::TILE_HEIGHT * KC * blocks_per_tile * 4);
-        }
-        if (cmax) {  // PB.FBM: compute's 1.0 reduce scaler (from the reader) and its row-max tiles (to the writer)
-            const auto make_tiles = [&](uint32_t& slot, uint32_t ntiles) {
-                slot = next_cb_index++;
-                desc.cbs.push_back(CBDescriptor{
-                    .total_size = ntiles * bf16_tile,
-                    .core_ranges = core_ranges,
-                    .format_descriptors = {{CBFormatDescriptor{
-                        .buffer_index = static_cast<uint8_t>(slot),
-                        .data_format = tt::DataFormat::Float16_b,
-                        .page_size = bf16_tile}}}});
-            };
-            make_tiles(cb_cmax_scaler, 1);
-            // a whole unit's QC x KC max tiles, double-buffered: compute pushes them before the unit's untilize
-            make_tiles(cb_cmax_out, 2 * QC * KC);
-            make_tiles(cb_cmax_tmp, QC * KC);  // the unit's written bf16 scores as tiles (the reduce's input)
+            make_scratch(cb_ep_max, tt::constants::TILE_HEIGHT * KC * blocks_per_tile * 4);  // the fp32 runs a row
         }
     }
     // IL.1 qk_transposed: the unit's masked S^T tiles transposed to bf16 [q, k] tiles (the untilize's and the block
-    // max's input). With the compute block max it is that path's bf16 tile buffer (cb_cmax_tmp); else its own.
+    // maxima's input).
     TT_FATAL(
         !args.qk_transposed || (KC == 1 && qk_col_batch == 1),
         "indexer_score qk_transposed: k chunk 32 (the per-column head reduction) only; got KC {}",
         KC);
-    uint32_t cb_qkt = cb_cmax_tmp;
-    if (args.qk_transposed && !cmax) {
+    uint32_t cb_qkt = 0;
+    if (args.qk_transposed) {
         cb_qkt = next_cb_index++;
         desc.cbs.push_back(CBDescriptor{
             .total_size = QC * KC * bf16_tile,
@@ -536,7 +512,7 @@ ProgramDescriptor build_ring_program_descriptor_impl(
         /*block_tiles=*/0u,
         args.key_compression_ratio,
         has_block_max ? 1u : 0u,
-        scratch_pitch};
+        scratch_bytes};
     common_ct.insert(common_ct.end(), cb_id.begin(), cb_id.end());
 
     std::vector<uint32_t> reader_ct = common_ct;
@@ -655,7 +631,7 @@ ProgramDescriptor build_ring_program_descriptor_impl(
         writer_ct.push_back(cb_ep_bias);
         writer_ct.push_back(cb_ep_max);
         writer_ct.push_back(bias.has_value() ? bias->logical_shape()[-1] / tt::constants::TILE_WIDTH : 0u);
-        writer_ct.push_back(bmax.has_value() ? bmax->logical_shape()[-1] * (cmax ? 2u : 4u) : 0u);  // page bytes
+        writer_ct.push_back(bmax.has_value() ? bmax->logical_shape()[-1] * 4u : 0u);  // page bytes (fp32)
         tt::tt_metal::TensorAccessorArgs(bias.has_value() ? *bias->buffer() : *out.buffer()).append_to(writer_ct);
         tt::tt_metal::TensorAccessorArgs(bmax.has_value() ? *bmax->buffer() : *out.buffer()).append_to(writer_ct);
     }
@@ -742,22 +718,6 @@ ProgramDescriptor build_ring_program_descriptor_impl(
         reader_kernel.defines.emplace_back("INDEXER_SCORE_ZONES", "1");
         writer_kernel.defines.emplace_back("INDEXER_SCORE_ZONES", "1");
         compute_kernel.defines.emplace_back("INDEXER_SCORE_ZONES", "1");
-    }
-
-    if (cmax) {  // PB.FBM: compute max-reduces each score tile's rows; the reader makes its scaler; the writer copies
-        reader_kernel.defines.emplace_back("INDEXER_SCORE_BMAX_COMPUTE", "1");
-        writer_kernel.defines.emplace_back("INDEXER_SCORE_BMAX_COMPUTE", "1");
-        compute_kernel.defines.emplace_back("INDEXER_SCORE_BMAX_COMPUTE", "1");
-        reader_kernel.named_compile_time_args.emplace_back("cb_bmax_scaler", cb_cmax_scaler);
-        compute_kernel.named_compile_time_args.emplace_back("cb_bmax_scaler", cb_cmax_scaler);
-        compute_kernel.named_compile_time_args.emplace_back("cb_bmax_out", cb_cmax_out);
-        compute_kernel.named_compile_time_args.emplace_back("cb_bmax_tmp", cb_cmax_tmp);
-        writer_kernel.named_compile_time_args.emplace_back("cb_bmax_out", cb_cmax_out);
-        // block_max_out [1, 1, Sq / 32 x NB / 8, 256]: its pages a query strip
-        writer_kernel.named_compile_time_args.emplace_back(
-            "bmax_strip_pages",
-            static_cast<uint32_t>(tensors.block_max_out->logical_shape()[2]) /
-                (q.logical_shape()[2] / tt::constants::TILE_HEIGHT));
     }
 
     // Append uniform scalar fields to a kernel's common argument list, preserving order.

@@ -1142,7 +1142,7 @@ class GluedCall(OneCall):
         elif reidx:
             ep = dict(block_keys=ix.block, block_bias=bias_full)
         elif bsel:
-            ep = ix.bsel_epilogue(t)  # (PB.FBM: INDEXER_BMAX_COMPUTE picks the compute kernel's or the writer's maxes)
+            ep = ix.bsel_epilogue(t)  # (main's block maxima, block_max_output)
         profiler.signpost("indexer")
         gathered = bool(kargs.get("keys_gathered"))
         sems = ix.ccl.get_and_cycle_ag_semaphore_handles(cluster_axis=SP_AXIS)

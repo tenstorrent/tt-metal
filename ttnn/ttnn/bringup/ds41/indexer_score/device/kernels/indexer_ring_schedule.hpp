@@ -44,6 +44,15 @@ constexpr uint32_t block_max_slice_entries(uint32_t k_tiles, uint32_t lanes) {
     return (per_lane + entries_per_word - 1) / entries_per_word * entries_per_word;
 }
 
+// The writer's maxima scratch: a sender stages up to a unit's k_tiles entries of 32 row maxima (64 bytes each), a slice
+// core two stages of block_max_stage_rows row-major rows of its slice (the slot's entry-major rows, turned).
+constexpr uint32_t block_max_stage_rows = 8;
+constexpr uint32_t block_max_scratch_bytes(uint32_t k_tiles, uint32_t slice_entries) {
+    const uint32_t staged = k_tiles * 32 * sizeof(uint16_t);
+    const uint32_t stages = 2 * block_max_stage_rows * slice_entries * sizeof(uint16_t);
+    return staged > stages ? staged : stages;
+}
+
 // Global round-robin over arrival order: every (wave, unit, shard-of-wave) item gets one running index and
 // lane l takes the items whose index is l mod lane_count. Each wave starts where the previous one stopped, so
 // the lanes share the remainders of all waves and the busiest lane carries ceil(items / lanes) units. Restarting

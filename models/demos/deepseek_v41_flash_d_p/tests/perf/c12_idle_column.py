@@ -57,7 +57,7 @@ IDLE = ("MM", "CAP")  # column 11 idle
 # sections that exist today but not in the X.7 / X.8 rows (PB.BM, packed paths): their class
 NEW_SECTIONS = {
     "indexer_gather": "DM",  # block_gather (data movement, whole grid)
-    "indexer_bmax": "DM",  # block_max_bf16 (whole grid)
+    "indexer_bmax": "DM",  # (PB.FBM's block_max_bf16, removed by MW.1)
     "chunk_input": "DM",
     "history_gather": "CCL",  # packed: gathers on the gather sub-device (column 11) or serial
     "indexer_keys": "DM",  # packed: index-key decodes (DRAM-bound) + owned key sends

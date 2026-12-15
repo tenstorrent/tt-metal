@@ -194,15 +194,13 @@ class warm_topk_grids:
 
 
 # PB.BM (OWNER 2026-11-21, INDEXER_BLOCK_SELECT): the index top-k by block-max pre-selection, EXACT. Per query: the
-# max of each block of BSEL_BLOCK consecutive keys (the score op's writer writes the max of every SCORE_BLOCK keys,
-# block_max_out; ttnn.bringup.ds41.block_max_bf16 folds BSEL_BLOCK / SCORE_BLOCK of them into bf16), the top-512 blocks by
-# max, their keys' scores (ttnn.bringup.ds41.block_gather), the top-512 of those, back to key ids (ttnn.bringup.ds41.block_keys).
-# The top-512 keys always lie in the top-512 blocks by max (a key outside them would have 512 blocks each holding a key
-# >= it): the same SET as the plain top-k up to ties at the 512th value (which the plain op leaves undefined too).
-# IX.4 (INDEXER_BLOCK_TOPK): fbm = the above (PB.FBM's compute-kernel maxes, strip-major, + block_max_bf16); chain =
-# main's block maxima (the score op's block_max_output, #68623: [1, 1, Sq, T / 32] bf16) + the same chain; two_level =
-# main's block maxima + main's two-level topk_large_indices (block_max_tensor: the top 2048 blocks, then the top-k of
-# their keys, one op; the fork runs k 512 at K' 2048).
+# max of each block of BSEL_BLOCK consecutive keys (the score op's block maxima, main's block_max_output #68623:
+# [1, 1, Sq, T / 32] bf16, the writer's sends batched since MW.1), the top-512 blocks by max, their keys' scores
+# (ttnn.bringup.ds41.block_gather), the top-512 of those, back to key ids (ttnn.bringup.ds41.block_keys). The top-512 keys
+# always lie in the top-512 blocks by max (a key outside them would have 512 blocks each holding a key >= it): the same
+# SET as the plain top-k up to ties at the 512th value (which the plain op leaves undefined too).
+# INDEXER_BLOCK_TOPK: chain = the above; two_level = main's block maxima + main's two-level topk_large_indices
+# (block_max_tensor: the top 2048 blocks, then the top-k of their keys, one op; the fork runs k 512 at K' 2048).
 SCORE_BLOCK = 8  # the score writer's block (block_max_out needs block_keys <= 8)
 BSEL_BLOCK = 32  # the pre-selection's block (PB.BM probe at 1M: 32 -> 1.03 ms vs 8 -> 1.62 vs plain 3.22)
 _BSEL_FORCE = [None]  # runtime.compile: True = the block path whatever the length (both paths' programs warmed)
@@ -243,7 +241,7 @@ def block_select_on() -> bool:
 
 
 def block_topk_mode() -> str:
-    """INDEXER_BLOCK_TOPK (IX.4): fbm (PB.FBM, the default) / chain / two_level (main's block maxima, #68623)."""
+    """INDEXER_BLOCK_TOPK (IX.4, MW.1): chain (the default) / two_level, both on main's block maxima (#68623)."""
     return settings.get("INDEXER_BLOCK_TOPK")
 
 
@@ -254,14 +252,6 @@ TWO_LEVEL_WIDTH = (2048 * 32 + 32, 32 * 2048 * 32)
 def two_level_fits(t: int) -> bool:
     """Whether scores of capacity ``t`` keys take main's two-level top-k (whole 32-key blocks, its width range)."""
     return t % BSEL_BLOCK == 0 and TWO_LEVEL_WIDTH[0] <= t <= TWO_LEVEL_WIDTH[1]
-
-
-def bmax_compute_on() -> bool:
-    """INDEXER_BMAX_COMPUTE=on (PB.FBM; its only value since CU.1, which removed PB.BM's writer-core 8-key fp32 maxes +
-    the fold): the block path's 32-key block maxes made on the score op's compute kernel (a row reduce of each score
-    tile, ring_indexer_score block_max_compute: a strip-major bf16 tensor) and transposed by
-    ttnn.bringup.ds41.block_max_bf16(strip_major=True)."""
-    return True
 
 
 class force_block_select:
@@ -280,8 +270,8 @@ class force_block_select:
 
 
 def bsel_blocks(t: int) -> int:
-    """The block-max row's width a capacity of ``t`` keys: blocks of BSEL_BLOCK (the score writer's SCORE_BLOCK maxes
-    padded to whole 16-byte bf16 runs after the fold)."""
+    """The block-max row's width a capacity of ``t`` keys, blocks of BSEL_BLOCK, padded to whole 16-byte bf16 runs
+    (the pre-selection's room check; main's maxima rows are t / BSEL_BLOCK wide, TtIndexer.main_maxima)."""
     return -(-(t // SCORE_BLOCK) // 128) * 128 // (BSEL_BLOCK // SCORE_BLOCK)
 
 
@@ -297,12 +287,13 @@ def use_block_select(ix, kv_len: int, t: int, packed: bool = False) -> bool:
     return int(kv_len) >= bsel_min(packed)
 
 
-# INDEXER_BLOCK_SELECT_MIN / _MIN_PACKED "auto" (single, packed) by INDEXER_BMAX_COMPUTE on / off. Single: P1.2 (OWNER
+# INDEXER_BLOCK_SELECT_MIN / _MIN_PACKED "auto" (single, packed). Single: P1.2 (OWNER
 # 2026-11-30 Phase 1: the single-request path runs model_bringup's computation) takes model_bringup's MB.8 values
 # (262144 either way: the 8x4 5120 chunk's measured wall crossover, pooled block - plain +0.35 ms at 199168 keys, -0.16
 # at 264704); this branch's PB.FBM single values were 163840 / 131072 (set INDEXER_BLOCK_SELECT_MIN to one of them for
-# the path before P1.2). Packed: PB.FBM's measured crossover of the glued one-call ring (196608; off: never)
-BSEL_MIN_AUTO = (262144, 196608)  # (unpacked, packed) under INDEXER_BMAX_COMPUTE=on
+# the path before P1.2). Packed: PB.FBM's measured crossover of the glued one-call ring (196608; main's maxima with
+# MW.1's writer cost the same at 131k and 1M, so the crossover stands)
+BSEL_MIN_AUTO = (262144, 196608)  # (unpacked, packed)
 
 
 def bsel_min(packed: bool = False) -> int:
@@ -415,10 +406,8 @@ class TtIndexer:
         # PB.BM (INDEXER_BLOCK_SELECT): the block path's persistent buffers a capacity (setup); plain indexers only (the
         # candidate source's block maxes are pinned, the re-index layers' scores biased: neither is eligible)
         self.bsel_ok = type(self) is TtIndexer
-        # capacity T -> {"strip": the compute kernel's strip-major bf16 [1, 1, Sq / 32 x NB / 8, 256], "bm": bf16
-        # [1, 1, Sq, NB], "gath": gathered}
-        self._bsel = {}
-        self._bsel_main = {}  # IX.4: capacity T -> main's block maxima [1, 1, Sq, T / 32] bf16 (INDEXER_BLOCK_TOPK)
+        self._bsel = {}  # capacity T -> the gathered scores [1, 1, Sq, topk x BSEL_BLOCK] bf16 (the chain)
+        self._bsel_main = {}  # capacity T -> main's block maxima [1, 1, Sq, T / 32] bf16
 
     def share(self, memo, kv_src: int | None) -> None:
         """INDEXER_GLUE=on (P.16): the chunk's ChunkMemo and this layer's KV source (the tiled index keys are made once
@@ -440,34 +429,24 @@ class TtIndexer:
             )
         if self.bsel_ok and block_select_on() and bsel_blocks(t) >= self.topk:
             self.bsel_buffers(t)  # (PB.BM: at load; a later switch on allocates at its first call)
-            if block_topk_mode() != "fbm":
-                self.main_maxima(t)  # (IX.4: main's block maxima, likewise)
+            self.main_maxima(t)  # (main's block maxima, likewise)
 
-    def bsel_buffers(self, t: int):
-        """PB.BM: the block path's buffers for capacity ``t`` (setup at load; a buffer the other INDEXER_BMAX_COMPUTE
-        side needs at its first call): (the score op's block_max_out for the current side, bf16 maxes [1, 1, Sq, NB],
-        gathered scores)."""
+    def bsel_buffers(self, t: int) -> ttnn.Tensor:
+        """PB.BM: the chain's gathered-scores buffer for capacity ``t`` (setup at load; else at its first call)."""
         hit = self._bsel.get(t)
-        nb = bsel_blocks(t)
-        sq = self.sq
-        alloc = lambda shape, dt: ttnn.allocate_tensor_on_device(  # noqa: E731
-            ttnn.Shape(shape), dt, ttnn.ROW_MAJOR_LAYOUT, self.mesh, DRAM
-        )
         if hit is None:
-            hit = self._bsel[t] = {
-                "bm": alloc([1, 1, sq, nb], ttnn.bfloat16),
-                "gath": alloc([1, 1, sq, self.topk * BSEL_BLOCK], ttnn.bfloat16),
-            }
-        key = "strip"
-        if key not in hit:
-            # PB.FBM: the score op's compute-kernel maxes, strip-major (a block's 32 row maxes: 64 B), 512 B pages
-            assert sq % 32 == 0 and nb % 8 == 0, (sq, nb)
-            hit[key] = alloc([1, 1, sq // 32 * nb // 8, 256], ttnn.bfloat16)
-        return hit[key], hit["bm"], hit["gath"]
+            hit = self._bsel[t] = ttnn.allocate_tensor_on_device(
+                ttnn.Shape([1, 1, self.sq, self.topk * BSEL_BLOCK]),
+                ttnn.bfloat16,
+                ttnn.ROW_MAJOR_LAYOUT,
+                self.mesh,
+                DRAM,
+            )
+        return hit
 
     def main_maxima(self, t: int) -> ttnn.Tensor:
-        """IX.4 (INDEXER_BLOCK_TOPK chain / two_level): the score op's block maxima for capacity ``t``, main's
-        block_max_output (#68623) [1, 1, Sq, T / 32] bf16 row-major (setup at load; else at its first call)."""
+        """The score op's block maxima for capacity ``t``, main's block_max_output (#68623) [1, 1, Sq, T / 32] bf16
+        row-major (setup at load; else at its first call)."""
         hit = self._bsel_main.get(t)
         if hit is None:
             hit = self._bsel_main[t] = ttnn.allocate_tensor_on_device(
@@ -476,49 +455,40 @@ class TtIndexer:
         return hit
 
     def bsel_epilogue(self, t: int) -> dict:
-        """The score op's block epilogue of the block path. INDEXER_BLOCK_TOPK=fbm (PB.FBM): the compute kernel's
-        32-key maxes, strip-major bf16 (CU.1 / CU.2 removed the writer's 8-key fp32 maxes + block_max_bf16's fold);
-        chain / two_level (IX.4): main's block maxima, block_max_output."""
-        if block_topk_mode() != "fbm":
-            return dict(block_max_output=self.main_maxima(t))
-        return dict(block_keys=BSEL_BLOCK, block_max_out=self.bsel_buffers(t)[0], block_max_compute=True)
+        """The score op's block epilogue of the block path: main's block maxima (block_max_output, MW.1's batched
+        writer), [Sq, T / 32] bf16 into main_maxima(t)."""
+        return dict(block_max_output=self.main_maxima(t))
 
     def block_topk(
         self, logits: ttnn.Tensor, t: int, n: int | None = None, n_tensor=None, phase=None, keys_vl=None
     ) -> ttnn.Tensor:
         """PB.BM: the chip's top-k [1, 1, Sq, topk] uint32 of ``logits`` [1, 1, Sq, T] bf16 RM by block-max
-        pre-selection, from the block maxes the score op wrote into ``bsel_buffers(t)[0]`` (block_max_out: blocks of
-        SCORE_BLOCK, or with INDEXER_BMAX_COMPUTE=on the compute kernel's strip-major BSEL_BLOCK maxes). ``n`` / ``n_tensor``: the valid BSEL_BLOCK blocks (kv_len / BSEL_BLOCK; a runtime value or each
-        chip's [1] uint32 on the device). ``phase``: a row move applied to the bf16 block maxes (the glued path's roll
-        to the alone chip rows, as its scores were rolled). ``keys_vl``: the plain top-k's valid length (an int or the
-        chips' tensor) for BSEL_CHECK only (tests/test_indexer_block_select.py). The block ops (data movement) on
-        dm_grid (P1.4: the whole grid; inside a gather-hide region its compute sub-device, tt/gather_hide.py), the two
-        top-k on the whole grid too (CC.1: no matmul; sub_cores, the region's grid inside one)."""
-        src_max, bm, gath = self.bsel_buffers(t)
+        pre-selection, from the block maxima the score op wrote into ``main_maxima(t)`` (bsel_epilogue: main's
+        block_max_output, [Sq, T / BSEL_BLOCK] bf16). ``n`` / ``n_tensor``: the valid BSEL_BLOCK blocks (kv_len /
+        BSEL_BLOCK; a runtime value or each chip's [1] uint32 on the device). ``phase``: a row move applied to the bf16
+        block maxima (the glued path's roll to the alone chip rows, as its scores were rolled). ``keys_vl``: the plain
+        top-k's valid length (an int or the chips' tensor) for two_level and BSEL_CHECK (tests/test_indexer_block_select.py).
+        The block ops (data movement) on dm_grid (P1.4: the whole grid; inside a gather-hide region its compute
+        sub-device, tt/gather_hide.py), the two top-k on the whole grid too (CC.1: no matmul; sub_cores, the region's
+        grid inside one)."""
+        gath = self.bsel_buffers(t)
         mg = dm_grid()
-        kw = dict(n=int(n)) if n_tensor is None else dict(n_tensor=n_tensor)
-        mode = block_topk_mode()
-        if mode != "fbm":  # IX.4: main's block maxima (block_max_output) are already [Sq, T / 32]
-            bm = self.main_maxima(t)
-            if mode == "two_level" and phase is None and two_level_fits(t):
-                # main's two-level selection (#68623), every search length two-level (cutover 0: the host already
-                # chose the block path, use_block_select); the search length is the keys' valid length
-                if keys_vl is None:
-                    keys_vl = int(n) * BSEL_BLOCK
-                vlk = (
-                    dict(valid_length_tensor=keys_vl)
-                    if isinstance(keys_vl, ttnn.Tensor)
-                    else dict(valid_length=int(keys_vl))
-                )
-                profiler.signpost("indexer_topk")
-                out = topk_large_indices(logits, k=self.topk, block_max_tensor=bm, two_level_cutover=0, **vlk)
-                if BSEL_CHECK[0] is not None:
-                    BSEL_CHECK[0](self, logits, out, keys_vl)
-                return out
-        else:
-            profiler.signpost("indexer_bmax")  # (PB.BM's sections: the fold, the top-k's, the gather)
-            # PB.FBM: the compute kernel's strip-major maxes -> [Sq, NB] (a transpose)
-            ttnn.bringup.ds41.block_max_bf16(src_max, strip_major=True, output_tensor=bm, max_grid=mg, **kw)
+        bm = self.main_maxima(t)
+        if block_topk_mode() == "two_level" and phase is None and two_level_fits(t):
+            # main's two-level selection (#68623), every search length two-level (cutover 0: the host already chose the
+            # block path, use_block_select); the search length is the keys' valid length
+            if keys_vl is None:
+                keys_vl = int(n) * BSEL_BLOCK
+            vlk = (
+                dict(valid_length_tensor=keys_vl)
+                if isinstance(keys_vl, ttnn.Tensor)
+                else dict(valid_length=int(keys_vl))
+            )
+            profiler.signpost("indexer_topk")
+            out = topk_large_indices(logits, k=self.topk, block_max_tensor=bm, two_level_cutover=0, **vlk)
+            if BSEL_CHECK[0] is not None:
+                BSEL_CHECK[0](self, logits, out, keys_vl)
+            return out
         src = bm if phase is None else phase(bm)
         vl = dict(valid_length=int(n)) if n_tensor is None else dict(valid_length_tensor=n_tensor)
         profiler.signpost("indexer_topk")

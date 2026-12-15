@@ -82,27 +82,7 @@ constexpr auto ep_max_args = TensorAccessorArgs<ep_bias_args.next_compile_time_a
 static_assert(ep_block_keys > 0 && tt::constants::TILE_WIDTH % ep_block_keys == 0, "block_keys must divide 32");
 constexpr uint32_t ep_blocks_per_tile = tt::constants::TILE_WIDTH / ep_block_keys;
 constexpr uint32_t ep_max_tile_bytes = ep_blocks_per_tile * sizeof(uint32_t);  // a tile's max run (fp32)
-#ifdef INDEXER_SCORE_BMAX_COMPUTE
-// PB.FBM (block_max_compute): compute pushes, per strip, KC bf16 tiles whose column 0 holds each query row's max of
-// that key tile (one block = 32 keys); block_max_out is strip-major [Sq / 32 x NB / 8, 256] bf16 (512-byte pages of 8
-// blocks): a tile's 32 row maxes are one 64-byte run at byte (strip x NB + logical key tile) x 64.
-static_assert(ep_block_keys == tt::constants::TILE_WIDTH && !ep_pin && !ep_bias, "block_max_compute: block 32 only");
-constexpr uint32_t cb_ep_cmax = get_named_compile_time_arg_val("cb_bmax_out");
-constexpr uint32_t ep_cmax_run_bytes = tt::constants::TILE_HEIGHT * sizeof(uint16_t);  // 64 B: a tile's row maxes
-constexpr uint32_t ep_cmax_tile_bytes = tt::constants::TILE_HW * sizeof(uint16_t);
-static_assert(ep_cmax_run_bytes % NOC_DRAM_WRITE_ALIGNMENT_BYTES == 0, "block max run not write-aligned");
-constexpr uint32_t ep_cmax_page_blocks = ep_max_page_bytes / ep_cmax_run_bytes;  // blocks a page of block_max_out
-constexpr uint32_t ep_cmax_strip_pages = get_named_compile_time_arg_val("bmax_strip_pages");
-static_assert(ep_cmax_page_blocks > 0 && ep_max_page_bytes % ep_cmax_run_bytes == 0, "block_max_out page");
-/** A strip compute pushed whose maxes the writer does not write (no fragment): drain it. */
-inline void ep_cmax_drain() {
-    CircularBuffer bm(cb_ep_cmax);
-    bm.wait_front(k_tiles_per_unit);
-    bm.pop_front(k_tiles_per_unit);
-}
-#else
 static_assert(!ep_max || ep_max_tile_bytes % NOC_DRAM_WRITE_ALIGNMENT_BYTES == 0, "block max run not write-aligned");
-#endif
 constexpr uint32_t ep_bias_tile_bytes = tt::constants::TILE_HW * sizeof(uint16_t);  // one bf16 bias tile
 // Bias tiles a strip can touch: per fragment its blocks' tile span (+1 for a straddle), KC fragments at most.
 constexpr uint32_t ep_bias_slots =
@@ -199,56 +179,10 @@ inline void block_epilogue(Noc noc, CircularBuffer& cb, const EpCtx& ep, const E
             }
         }
     }
-#ifdef INDEXER_SCORE_BMAX_COMPUTE
-    if constexpr (ep_max) {
-        // PB.FBM: column 0 of each of the strip's KC max tiles (rows 0-15 in face 0, 16-31 in face 2, a face row
-        // every 16 values) -> one 64-byte run a tile in the scratch, then one write a fragment (its tiles are
-        // consecutive logical tiles: consecutive runs). The previous strip's writes drained before its pop.
-        CircularBuffer bm(cb_ep_cmax);
-        bm.wait_front(k_tiles_per_unit);
-        const uint32_t src = bm.get_read_ptr();
-        const uint32_t max_base = CircularBuffer(cb_ep_max).get_write_ptr();
-        // The previous strip's (non-posted) max writes have left the scratch before it is rewritten: the strip's own
-        // flush waits on the posted score writes only (#66265).
-        noc.async_writes_flushed();
-        for (uint32_t f = 0; f < fr.n; ++f) {
-            for (uint32_t t = 0; t < fr.width[f]; ++t) {
-                const uint32_t tile = fr.col[f] + t;
-                const volatile uint16_t* in =
-                    reinterpret_cast<const volatile uint16_t*>(src + tile * ep_cmax_tile_bytes);
-                volatile uint32_t* o = reinterpret_cast<volatile uint32_t*>(max_base + tile * ep_cmax_run_bytes);
-#pragma GCC unroll 16
-                for (uint32_t i = 0; i < tt::constants::TILE_HEIGHT / 2; ++i) {
-                    o[i] = uint32_t(in[ep_tile_offset(2 * i, 0)]) | (uint32_t(in[ep_tile_offset(2 * i + 1, 0)]) << 16);
-                }
-            }
-        }
-        bm.pop_front(k_tiles_per_unit);
-        // pages of ep_cmax_page_blocks blocks (512 B): page = strip x pages a strip + block / page blocks, so a strip's
-        // runs spread over the DRAM banks (one page a strip put every core of a query group on one bank)
-        const uint32_t page0 = (q_seq_row0 / tt::constants::TILE_HEIGHT) * ep_cmax_strip_pages;
-        for (uint32_t f = 0; f < fr.n; ++f) {
-            uint32_t t = 0;
-            while (t < fr.width[f]) {
-                const uint32_t blk = fr.logical[f] + t;
-                const uint32_t in_page = blk % ep_cmax_page_blocks;
-                uint32_t run = ep_cmax_page_blocks - in_page;
-                run = run < fr.width[f] - t ? run : fr.width[f] - t;
-                noc.async_write(
-                    CoreLocalMem<uint32_t>(max_base + (fr.col[f] + t) * ep_cmax_run_bytes),
-                    max_acc,
-                    run * ep_cmax_run_bytes,
-                    {},
-                    {.page_id = page0 + blk / ep_cmax_page_blocks, .offset_bytes = in_page * ep_cmax_run_bytes});
-                t += run;
-            }
-        }
-    }
-#else
     if constexpr (ep_max) {
         const uint32_t max_base = CircularBuffer(cb_ep_max).get_write_ptr();
         constexpr uint32_t max_row = k_tiles_per_unit * ep_max_tile_bytes;
-        noc.async_writes_flushed();  // the previous strip's max writes left the scratch (see the compute-max path)
+        noc.async_writes_flushed();  // the previous strip's max writes left the scratch (the score flush is posted)
         for (uint32_t rr = 0; rr < tt::constants::TILE_HEIGHT; ++rr) {
             uint32_t pin_block = 0xFFFFFFFFu;
             if constexpr (ep_pin) {
@@ -303,7 +237,6 @@ inline void block_epilogue(Noc noc, CircularBuffer& cb, const EpCtx& ep, const E
             }
         }
     }
-#endif
 }
 #else
 #define EP_PARAM
@@ -326,9 +259,6 @@ inline void write_strip(
         block_epilogue(noc, cb, ep, fr, q_seq_row0);  // waits for the strip
     } else {
         cb.wait_front(k_tiles_per_unit);
-#ifdef INDEXER_SCORE_BMAX_COMPUTE
-        ep_cmax_drain();
-#endif
     }
 #else
     cb.wait_front(k_tiles_per_unit);  // always pop the full KC strip
@@ -443,9 +373,6 @@ inline void write_shard_major_strip(
 #ifdef INDEXER_SCORE_BLOCK_EPILOGUE
     else {
         cb.wait_front(k_tiles_per_unit);
-#ifdef INDEXER_SCORE_BMAX_COMPUTE
-        ep_cmax_drain();
-#endif
     }
 #endif
     cb.pop_front(k_tiles_per_unit);
@@ -542,13 +469,8 @@ inline void write_pooled_strip(
 // ---- block maxima output (block_max_out) --------------------------------------------------------------------
 // Compute pushes each q-row's block_max_pooled_tiles(KC) tiles, k-tile c's maximum of row R at datum
 // block_max_datum(c, R). Maxima page = one score row, ceil(T/32) bf16 entries, so k-tile
-// t's maximum is entry t. A NoC write keeps each byte at its offset within the 16-byte write-alignment word: each
-// row's run is staged at its destination's offset in that word, in a scratch row of block_max_row_bytes (the host's
-// pitch, for which it sizes the scratch CB): whole words, room for a run and its lead.
-static_assert(
-    !block_max_out || (block_max_row_bytes % NOC_DRAM_WRITE_ALIGNMENT_BYTES == 0 &&
-                       block_max_row_bytes >= k_tiles_per_unit * sizeof(uint16_t) + NOC_DRAM_WRITE_ALIGNMENT_BYTES - 2),
-    "indexer_score: block maxima scratch pitch");
+// t's maximum is entry t. The lanes send them to the slice cores entry-major (below), staged in the scratch
+// (block_max_scratch_bytes, the host's size for it: the sender's staged runs and the slice core's row stages).
 
 // Waits for this RISC's stores to L1, the last of them to the word at `addr`, to land before the NoC reads them: the
 // fence drains the store queue, L1 serves the load after the stores, and using the loaded value waits for the load.
@@ -560,60 +482,112 @@ inline __attribute__((always_inline)) void wait_l1_store(uint32_t addr) {
 
 // The lanes of a q-group row (all cores with the same row_group) send their maxima to the row's slice cores over the
 // NoC; slice core l holds entries [l * slice_entries, (l + 1) * slice_entries) of each query row the row produces
-// (block_max_slice_entries), local row ((phase % slice phases) * q_tiles_per_unit + q_row) * TILE_HEIGHT + r. Once
-// every lane has signalled a phase's sends landed, the slice core writes each of its query rows' slice to DRAM in one
-// write.
+// (block_max_slice_entries of the valid length, a runtime value: every lane takes a share of any history; a slot is
+// sized for the whole k_len). A slot (one group phase) holds them entry-major per q-row tile, [q_row][entry][32 rows]:
+// an entry's 32 row maxima are one 64-byte run and a run of consecutive entries one contiguous write. Once every lane
+// has signalled a phase's sends landed, the slice core turns the slot into row-major rows (block_max_stage_rows at a
+// time) and writes each of its query rows' slice to DRAM in one write.
 template <uint32_t lanes>
 struct MaximaSlices {
-    static constexpr uint32_t entries = indexer_ring_schedule::block_max_slice_entries(k_len_tiles, lanes);
-    static constexpr uint32_t row_bytes = entries * sizeof(uint16_t);
-    uint32_t base;  // the slice CB, at the same address on every core
+    static constexpr uint32_t capacity = indexer_ring_schedule::block_max_slice_entries(k_len_tiles, lanes);
+    static constexpr uint32_t row_bytes = capacity * sizeof(uint16_t);
+    static constexpr uint32_t entry_bytes = tt::constants::TILE_HEIGHT * sizeof(uint16_t);
+    static constexpr uint32_t q_row_bytes = capacity * entry_bytes;  // one q-row tile's rows of a slot
+    uint32_t entries;  // a slice's entries: block_max_slice_entries(valid length, lanes) <= capacity
+    uint32_t base;     // the slice CB, at the same address on every core
     uint32_t x[lanes], y[lanes];
 };
 
 /** Send one q-row's block maxima to the slice cores: run i is the strip's tiles from runs.col[i], whose maxima are
- *  entries from runs.logical[i], runs.width[i] of them. A run crossing a slice boundary is sent in two pieces. */
+ *  entries from runs.logical[i], runs.width[i] of them. The runs are staged entry-major (32-bit copies of the pooled
+ *  rows 0-15 and 16-31), then each run is one write a slice core (two when it crosses a slice boundary). */
 template <uint32_t lanes>
 inline void send_block_maxima(
-    Noc noc, const MaximaSlices<lanes>& slices, uint32_t slice_row0, const LogicalRuns& runs) {
+    Noc noc, const MaximaSlices<lanes>& slices, uint32_t slot_q_row, const LogicalRuns& runs, uint32_t scratch_addr) {
     using Slices = MaximaSlices<lanes>;
     constexpr uint32_t pooled_tiles = indexer_ring_schedule::block_max_pooled_tiles(k_tiles_per_unit);
+    constexpr uint32_t half_words = tt::constants::TILE_HEIGHT / 2 * sizeof(uint16_t) / sizeof(uint32_t);
     CircularBuffer cb(cb_block_max);
     cb.wait_front(pooled_tiles);
-    const auto* src = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(cb.get_read_ptr());
-    const uint32_t scratch_addr = CircularBuffer(cb_pool_scratch).get_write_ptr();
+    const uint32_t src = cb.get_read_ptr();
+    uint32_t staged = 0;
     for (uint32_t run = 0; run < runs.count; ++run) {
-        const uint32_t lead = runs.logical[run] * sizeof(uint16_t) % NOC_L1_WRITE_ALIGNMENT_BYTES;
-        for (uint32_t rr = 0; rr < tt::constants::TILE_HEIGHT; ++rr) {
-            auto* row = reinterpret_cast<uint16_t*>(scratch_addr + rr * block_max_row_bytes + lead);
-            for (uint32_t i = 0; i < runs.width[run]; ++i) {
-                row[i] = src[indexer_ring_schedule::block_max_datum(runs.col[run] + i, rr)];
+        for (uint32_t i = 0; i < runs.width[run]; ++i) {
+            const uint32_t c = runs.col[run] + i;
+            const auto* lo = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(
+                src + indexer_ring_schedule::block_max_datum(c, 0) * sizeof(uint16_t));
+            const auto* hi = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(
+                src + indexer_ring_schedule::block_max_datum(c, tt::constants::TILE_HEIGHT / 2) * sizeof(uint16_t));
+            auto* dst =
+                reinterpret_cast<volatile tt_l1_ptr uint32_t*>(scratch_addr + (staged + i) * Slices::entry_bytes);
+            for (uint32_t w = 0; w < half_words; ++w) {
+                dst[w] = lo[w];
+                dst[half_words + w] = hi[w];
             }
         }
-        wait_l1_store(
-            scratch_addr + (tt::constants::TILE_HEIGHT - 1) * block_max_row_bytes + lead +
-            (runs.width[run] - 1) * sizeof(uint16_t));
+        staged += runs.width[run];
+    }
+    if (staged == 0) {
+        cb.pop_front(pooled_tiles);
+        return;
+    }
+    wait_l1_store(scratch_addr + staged * Slices::entry_bytes - sizeof(uint32_t));
+    const uint32_t slot = slices.base + slot_q_row * Slices::q_row_bytes;
+    staged = 0;
+    for (uint32_t run = 0; run < runs.count; ++run) {
         for (uint32_t done = 0; done < runs.width[run];) {
             const uint32_t entry = runs.logical[run] + done;
-            const uint32_t lane = entry / Slices::entries;
-            const uint32_t width = std::min(runs.width[run] - done, (lane + 1) * Slices::entries - entry);
-            const uint32_t dst =
-                slices.base + slice_row0 * Slices::row_bytes + (entry - lane * Slices::entries) * sizeof(uint16_t);
-            const uint32_t piece = scratch_addr + lead + done * sizeof(uint16_t);
-            for (uint32_t rr = 0; rr < tt::constants::TILE_HEIGHT; ++rr) {
-                noc.async_write(
-                    CoreLocalMem<uint32_t>(piece + rr * block_max_row_bytes),
-                    UnicastEndpoint{},
-                    width * sizeof(uint16_t),
-                    {},
-                    {.noc_x = slices.x[lane], .noc_y = slices.y[lane], .addr = dst + rr * Slices::row_bytes});
+            const uint32_t lane = entry / slices.entries;
+            if (lane >= lanes) {
+                break;  // past every slice: at or past the valid length, never written out
             }
+            const uint32_t width = std::min(runs.width[run] - done, (lane + 1) * slices.entries - entry);
+            noc.async_write(
+                CoreLocalMem<uint32_t>(scratch_addr + (staged + done) * Slices::entry_bytes),
+                UnicastEndpoint{},
+                width * Slices::entry_bytes,
+                {},
+                {.noc_x = slices.x[lane],
+                 .noc_y = slices.y[lane],
+                 .addr = slot + (entry - lane * slices.entries) * Slices::entry_bytes});
             done += width;
         }
-        // Sent before the scratch is restaged or the CB pages are released.
-        noc.async_writes_flushed();
+        staged += runs.width[run];
     }
+    // Sent before the scratch is restaged or the CB pages are released.
+    noc.async_writes_flushed();
     cb.pop_front(pooled_tiles);
+}
+
+/** Slice core: rows [row0, row0 + count) of a slot (phase-local rows; row0 and count even) as row-major rows of the
+ *  slot's first n entries at stage, pitch row_bytes: rows r, r + 1 of an entry are one word, so two entries of two
+ *  rows are two loads and two stores. */
+template <uint32_t lanes>
+inline void slot_rows_to_stage(uint32_t slot, uint32_t row0, uint32_t count, uint32_t n, uint32_t stage) {
+    using Slices = MaximaSlices<lanes>;
+    constexpr uint32_t entry_words = Slices::entry_bytes / sizeof(uint32_t);
+    // Plain (not volatile) accesses so the loads pipeline: the slot's NoC writes landed before the caller's
+    // invalidate_l1_cache, and the caller's wait_l1_store orders the stores before the NoC reads the stage.
+    for (uint32_t j = 0; j < count; j += 2) {
+        const uint32_t row = row0 + j;
+        const uint32_t* __restrict in = reinterpret_cast<const uint32_t*>(
+            slot + row / tt::constants::TILE_HEIGHT * Slices::q_row_bytes +
+            row % tt::constants::TILE_HEIGHT * sizeof(uint16_t));
+        uint32_t* __restrict out0 = reinterpret_cast<uint32_t*>(stage + j * Slices::row_bytes);
+        uint32_t* __restrict out1 = reinterpret_cast<uint32_t*>(stage + (j + 1) * Slices::row_bytes);
+        uint32_t e = 0;
+#pragma GCC unroll 4
+        for (; e + 1 < n; e += 2) {
+            const uint32_t a = in[e * entry_words], b = in[(e + 1) * entry_words];
+            out0[e / 2] = (a & 0xFFFFu) | (b << 16);
+            out1[e / 2] = (a >> 16) | (b & 0xFFFF0000u);
+        }
+        if (e < n) {
+            const uint32_t a = in[e * entry_words];
+            reinterpret_cast<uint16_t*>(out0)[e] = a & 0xFFFFu;
+            reinterpret_cast<uint16_t*>(out1)[e] = a >> 16;
+        }
+    }
 }
 
 void kernel_main() {
@@ -685,6 +659,13 @@ void kernel_main() {
     constexpr uint32_t phase_rows = q_tiles_per_unit * tt::constants::TILE_HEIGHT;
     using Slices = MaximaSlices<lanes>;
     Slices slices;
+    constexpr uint32_t stage_rows = indexer_ring_schedule::block_max_stage_rows;
+    static_assert(phase_rows % stage_rows == 0, "indexer_score: block maxima stage rows");
+    static_assert(
+        !block_max_out || block_max_scratch_bytes >=
+                              indexer_ring_schedule::block_max_scratch_bytes(k_tiles_per_unit, Slices::capacity),
+        "indexer_score: block maxima scratch size");
+    const uint32_t scratch_addr = block_max_out ? CircularBuffer(cb_pool_scratch).get_write_ptr() : 0;
     // After the maxima buffer: the landed and the freed semaphore of each slice slot (phase % slice_phases), then the
     // physical x of each column and y of each row. Per slot, so a count only ever covers the slot's current phase.
     const auto slice_semaphore = [](uint32_t arg) {
@@ -692,9 +673,11 @@ void kernel_main() {
     };
     Semaphore<> landed[2] = {slice_semaphore(max_arg0 + 1), slice_semaphore(max_arg0 + 2)};
     Semaphore<> freed[2] = {slice_semaphore(max_arg0 + 3), slice_semaphore(max_arg0 + 4)};
-    // This core's slice: entries [slice_first, slice_end) below the valid length.
-    const uint32_t slice_first = schedule.band_start * Slices::entries;
-    const uint32_t slice_end = std::min(slice_first + Slices::entries, std::min(kv_len_tiles, k_len_tiles));
+    // This core's slice: entries [slice_first, slice_end) below the valid length (slices sized by it, every core
+    // alike).
+    slices.entries = indexer_ring_schedule::block_max_slice_entries(std::min(kv_len_tiles, k_len_tiles), lanes);
+    const uint32_t slice_first = schedule.band_start * slices.entries;
+    const uint32_t slice_end = std::min(slice_first + slices.entries, std::min(kv_len_tiles, k_len_tiles));
     if constexpr (block_max_out) {
         constexpr uint32_t xs = max_arg0 + 5, ys = xs + schedule_cols;
         slices.base = CircularBuffer(cb_max_slice).get_write_ptr();
@@ -734,15 +717,25 @@ void kernel_main() {
     auto write_slice = [&](uint32_t phase) {
         landed[phase % slice_phases].wait_min(lanes * (phase / slice_phases + 1));
         if (slice_first < slice_end) {
+            invalidate_l1_cache();  // the lanes' NoC writes landed in the slot
             const uint32_t group = row_group0 + phase * group_stride;
             const uint32_t src = slices.base + (phase % slice_phases) * phase_rows * Slices::row_bytes;
-            for (uint32_t row = 0; row < phase_rows; ++row) {
-                noc.async_write<max_opts>(
-                    CoreLocalMem<uint32_t>(src + row * Slices::row_bytes),
-                    max_acc,
-                    (slice_end - slice_first) * sizeof(uint16_t),
-                    {},
-                    {.page_id = group * phase_rows + row, .offset_bytes = slice_first * sizeof(uint16_t)});
+            const uint32_t n = slice_end - slice_first;
+            // Two stages of block_max_stage_rows rows: a stage is refilled once the writes from it two blocks back
+            // are flushed (the flush before each block's writes).
+            for (uint32_t row0 = 0; row0 < phase_rows; row0 += stage_rows) {
+                const uint32_t stage = scratch_addr + (row0 / stage_rows % 2) * stage_rows * Slices::row_bytes;
+                slot_rows_to_stage<lanes>(src, row0, stage_rows, n, stage);
+                wait_l1_store(stage + (stage_rows - 1) * Slices::row_bytes + (n - 1) * sizeof(uint16_t));
+                noc.async_writes_flushed<max_opts>();
+                for (uint32_t j = 0; j < stage_rows; ++j) {
+                    noc.async_write<max_opts>(
+                        CoreLocalMem<uint32_t>(stage + j * Slices::row_bytes),
+                        max_acc,
+                        n * sizeof(uint16_t),
+                        {},
+                        {.page_id = group * phase_rows + row0 + j, .offset_bytes = slice_first * sizeof(uint16_t)});
+                }
             }
             noc.async_writes_flushed<max_opts>();
         }
@@ -810,10 +803,7 @@ void kernel_main() {
                 if (write_maxima) {
                     for (uint32_t q_row = 0; q_row < q_tiles_per_unit; ++q_row) {
                         send_block_maxima(
-                            noc,
-                            slices,
-                            ((phase % slice_phases) * q_tiles_per_unit + q_row) * tt::constants::TILE_HEIGHT,
-                            runs);
+                            noc, slices, (phase % slice_phases) * q_tiles_per_unit + q_row, runs, scratch_addr);
                     }
                 }
             }
@@ -865,16 +855,22 @@ void kernel_main() {
                 write_slice(phase);
             }
             // Posted writes return no acks: as for the scores (see posted_out), one non-posted write per DRAM bank
-            // after them -- the first rows of the last phase, rewritten from the slice -- covers them.
+            // after them -- the first rows of the last phase, restaged from the slot and rewritten -- covers them.
             if (max_opts == NocOptions::POSTED && slice_first < slice_end) {
+                static_assert(
+                    NUM_DRAM_BANKS <= 2 * indexer_ring_schedule::block_max_stage_rows, "fence rows exceed the stage");
+                constexpr uint32_t fence_rows = (NUM_DRAM_BANKS + 1) / 2 * 2;
+                constexpr uint32_t fence_entries = NOC_DRAM_WRITE_ALIGNMENT_BYTES / sizeof(uint16_t);
+                const uint32_t n = std::min<uint32_t>(slice_end - slice_first, fence_entries);
                 const uint32_t src = slices.base + ((num_groups - 1) % slice_phases) * phase_rows * Slices::row_bytes;
                 const uint32_t page0 = (row_group0 + (num_groups - 1) * group_stride) * phase_rows;
+                slot_rows_to_stage<lanes>(src, 0, fence_rows, n, scratch_addr);
+                wait_l1_store(scratch_addr + (fence_rows - 1) * Slices::row_bytes + (n - 1) * sizeof(uint16_t));
                 for (uint32_t rr = 0; rr < NUM_DRAM_BANKS; ++rr) {
                     noc.async_write(
-                        CoreLocalMem<uint32_t>(src + rr * Slices::row_bytes),
+                        CoreLocalMem<uint32_t>(scratch_addr + rr * Slices::row_bytes),
                         max_acc,
-                        std::min<uint32_t>(
-                            (slice_end - slice_first) * sizeof(uint16_t), NOC_DRAM_WRITE_ALIGNMENT_BYTES),
+                        n * sizeof(uint16_t),
                         {},
                         {.page_id = page0 + rr, .offset_bytes = slice_first * sizeof(uint16_t)});
                 }

@@ -11,8 +11,8 @@ Fork of `ttnn.experimental.indexer_score_dsa` / `ring_indexer_score_dsa` / `inde
 `05a10441d31` (IX.4: #67984 fence per DRAM bank, #68916 q.kT as one matmul_block_k, #68623 block maxima
 `block_max_output`; before: #65125, #66265, #67130) plus the deltas below. Main's `block_max_output` (each score row's
 32-key block maxima, [B, 1, Sq, T / 32] bf16, for topk_large_indices' two-level selection) is main's; with
-`qk_transposed` the fork pools them from the transposed-back bf16 tiles (exact). DeepSeek-V4.1's default block maxima
-stay the fork's `block_max_compute` (faster at its k chunk 32, IX.4). The fork adds:
+`qk_transposed` the fork pools them from the transposed-back bf16 tiles (exact); the writer sends them in batched runs
+(MW.1, below). They are DeepSeek-V4.1's block maxima. The fork adds:
 - fp32 DEST for DSA scoring: `compute_kernel_config.fp32_dest_acc_en=True` accepted by `indexer_score_dsa` /
   `ring_indexer_score_dsa` (num_groups 1, block_size 0, learned gates), with the mask srcA reconfig it needs. MSA and
   block pooling still refuse it.
@@ -120,27 +120,24 @@ Precision only: per-step checks or a measured end-to-end gap (rule 7):
   (11 x 10 on a capped Galaxy grid instead of 10 x 10). Same scores over [0, kv_len). Hashed. Measured (8x4, 4 x 2048
   rows at 1024000, kv_len 516096): 9.0-9.8 ms a call vs the ranges ring's 10.9-11.2.
 
-- `block_max_compute` (ring op, fork, opt-in, default False; PB.FBM): with `block_keys=32` and `block_max_out` a
-  STRIP-MAJOR `[1, 1, Sq / 32 * NB / 8, 256]` bf16 ROW_MAJOR tensor (512-byte pages of 8 blocks; NB >= the key
-  tiles, a multiple of 8): the COMPUTE kernel copies each masked score tile to a bf16 tile (the untilize's unpack and
-  packer: the written scores) and max-reduces its rows (reduce MAX / REDUCE_ROW, a reader-made 1.0 scaler) before the
-  untilize; the writer copies each tile's 32 row maxes (column 0) into one 64-byte run at byte (strip x NB + logical
-  key tile) x 64 (no RISC-V compare). Exact (byte-checked against the writer path and torch,
-  `tests/unit/test_block_max_compute.py`; a reduce straight from the fp32 accumulator was 1 ulp low, DS41-389). No pin / bias. `ttnn.bringup.ds41.block_max_bf16(strip_major=True)`
-  turns the output into `[Sq, NB]`. Hashed; works in the single, ranges and keys_gathered forms.
-
 - `block_max_output` / `block_max_from_length` (main's, #68623; ring op): each score row's 32-key block maxima,
   `[B, 1, Sq, T / 32]` bf16 ROW_MAJOR DRAM (one row a page), pooled on the compute kernel (block_maxima_pool.hpp)
-  and written by per-core L1 slices; works in the fork's single, ranges and keys_gathered forms. Fork delta: with
+  and written by per-core L1 slices; works in the fork's single, ranges and keys_gathered forms. Fork deltas: (a) with
   `qk_transposed` the pool reads the transposed-back bf16 [q, k] tiles (the written scores: exact, DS41-389); main's
   path pools the fp32 accumulator (its bf16 maxima can be 1 ulp below the written score there,
-  `tests/unit/test_block_max_output.py`). Measured slower than `block_max_compute` at k chunk 32 (IX.4, below).
+  `tests/unit/test_block_max_output.py`). (b) MW.1, the writer (an upstream candidate, writer + factory + two
+  headers): a slice slot holds its maxima entry-major per q-row tile ([q_row][entry][32 rows]: an entry's 32 row
+  maxima one 64-byte run), so a lane sends each run of consecutive entries as ONE write a slice core (staged with
+  32-bit copies) instead of one 2-byte write a query row; the slice core turns its slot into row-major rows (two rows
+  x two entries a pair of 32-bit loads and stores, 8 rows a stage, double-buffered) and writes main's DRAM rows
+  unchanged; the slices are sized by the runtime valid length (block_max_slice_entries(kv_len, lanes)), so every
+  lane shares the work of a short history. Output bytes unchanged.
 
 - `qk_transposed`, `qk_lofi` (ring op, fork, opt-in, default False; deepseek_v41_flash_d_p IL.1; k chunk 32
   only): `qk_transposed` scores transposed tiles S^T = k q^T (matmul in0 = the keys -> srcB, in1 = q -> srcA, q read
   into L1 as [Dt][heads] a row; the gates broadcast as rows, the reader expanding each gate column into a tile's first
   row; transposed causal masks), then copies each masked fp32 S^T tile once to a bf16 [q, k] tile (the unpacker
-  transposes it into srcA: the conversions the untilize applies) that the block max (`block_max_compute`) and the
+  transposes it into srcA: the conversions the untilize applies) that the block maxima (`block_max_output`) and the
   untilize read. `qk_lofi` (needs `qk_transposed`) runs the qk matmul alone at LoFi (the gate multiply keeps the
   compute config's fidelity): with q bfloat4_b (<= 2 explicit mantissa bits, srcA keeps 4) and keys bfloat8_b (<= 6,
   srcB keeps 6) every product is exact (K-30), so LoFi == HiFi2 in this order bit for bit. Hashed.
@@ -176,6 +173,10 @@ Precision only: per-step checks or a measured end-to-end gap (rule 7):
   (+0.7..+0.9 ms: at k chunk 32 a unit holds one key tile, so main's writer sends each query row's maxima as a
   2-byte NoC write, 32 a q-row a unit, where block_max_compute writes one 64-byte run a tile); 131072: 0.98-1.11 vs
   1.11-1.16 ms. Scores byte-identical to the committed fork (sha256 of every chip's visible scores, both epilogues).
+- MW.1 (the same setup, `models/demos/deepseek_v41_flash_d_p/tests/perf/test_mw1_probe.py`, median of 7): the score
+  with main's `block_max_output` and the batched writer 5.77-5.94 ms at 1024000 (plain 5.45-5.56), 1.00-1.08 at
+  131072 (plain 0.95-1.04); score + maxima + the block chain's top-k 6.42-6.59 / 1.52-1.60 ms, the same as PB.FBM's
+  block_max_compute + block_max_bf16 path it replaced (6.42-6.58 / 1.52-1.65); maxima bytes identical to it.
 
 ## Limits
 - fp32 DEST: DSA only (not MSA, not block pooling); `dst_full_sync_en` must stay False.
@@ -183,8 +184,8 @@ Precision only: per-step checks or a measured end-to-end gap (rule 7):
   `natural_query_rows`: the same; only the query geometry moves (the key stripes and the invP remap are the cache's).
 - Block epilogue: `ring_indexer_score_dsa` only, batch 1, one head-summed plane; the bias values are a mask (any
   nonzero bias masks the block; no general additive bias); block_max_out needs block_keys <= 8 (16-byte aligned fp32
-  runs per score tile); the writer does the block max on its RISC-V core (scalar, about 1 compare per score), except
-  with `block_max_compute` (blocks of 32 only, on the compute kernel).
+  runs per score tile); the writer does the block max on its RISC-V core (scalar, about 1 compare per score). Blocks
+  of 32 keys: `block_max_output`.
 - Source multi-device tests are not carried (they open FABRIC_1D / torus meshes); the ring op is covered by the
   fork's own 2x2 FABRIC_2D tests. `tests/unit/test_key_stride_ring.py` has a 2x4 case skipped on a 2x2 box.
 - Known source-test divergence: `test_indexer_score_rejects_fp32_dest_acc` fails on the fork by design (`tests/source.yaml`).

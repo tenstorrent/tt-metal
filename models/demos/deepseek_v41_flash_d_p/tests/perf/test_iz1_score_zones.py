@@ -7,8 +7,8 @@ The op as TtIndexer.scores calls it on the 8x4 (tt/indexer.py): q [8, 4 x 32 hea
 bfp4), the gathered key buffer and the SP-local keys bfloat8_b (INDEX_K_FORMAT bfp8), gates bf16, HiFi2 + fp32 DEST
 (attn_compute_config), q chunk 32 (DS41-117) x k chunk 32, head_group 0, the 11 x 10 matmul cap with the all-gather
 workers past it (score_config: ccl_beyond_grid), 2 links, Linear, the SP ring on axis 0, the TP query sub-shard on axis
-1, block-cyclic keys, natural query blocks; at 1M the block path (block_keys 32, block_max_compute, the strip-major
-bf16 buffer) as use_block_select picks it (kv_len >= 262144). Random data (timing only).
+1, block-cyclic keys, natural query blocks; at 1M the block path (main's block_max_output, [Sq, T / 32] bf16; PB.FBM's
+block_max_compute until MW.1) as use_block_select picks it (kv_len >= 262144). Random data (timing only).
 
 Cases (IZ1_CASES, comma-separated rows-a-chip@position): 160@131072 / 160@1024000 (the 5120 chunk: 5 query tiles a
 chip, 110 score cores) and 256@131072 / 256@1024000 (the packed 8192 chunk's rows a chip in the single form: 8 query
@@ -98,10 +98,9 @@ class Case:
         self.q = _put(mesh, q, mapper, ttnn.bfloat4_b)
         self.wt = _put(mesh, wt, mapper, ttnn.bfloat16)
         self.ep = {}
-        if self.block:  # tt/indexer.bsel_buffers: [1, 1, Sq / 32 x NB / 8, 256] bf16, NB = bsel_blocks(t)
-            nb = -(-(self.t // 8) // 128) * 128 // 4
-            strip = _put(mesh, torch.zeros(1, 1, sq // 32 * nb // 8, 256), rep, ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT)
-            self.ep = dict(block_keys=32, block_max_out=strip, block_max_compute=True)
+        if self.block:  # tt/indexer.main_maxima: [1, 1, Sq, T / 32] bf16
+            strip = _put(mesh, torch.zeros(1, 1, sq, self.t // 32), rep, ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT)
+            self.ep = dict(block_max_output=strip)
         g2 = mesh.compute_with_storage_grid_size()
         crs = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(g2.x - 1, g2.y - 1))])
         self.sems = [[ttnn.create_global_semaphore(mesh, crs, 0) for _ in range(2)] for _ in range(2)]

@@ -1,0 +1,8 @@
+{
+  "used": [],
+  "contradicted": [
+    {"id": "DS41-568", "evidence": "Out of date after MW.1: main's block_max_output with the batched writer (writer_indexer_score.cpp send_block_maxima / write_slice) is at parity with block_max_compute + block_max_bf16 (tests/perf/test_mw1_probe.py, /scratch/dnijemcevic/mw1/op_probe2.json: total -0.05..+0.013 ms a call at 131k / 1M); its Fix 'keep block_max_compute (INDEXER_BLOCK_TOPK=fbm)' no longer applies: fbm and block_max_compute were removed."}
+  ],
+  "missing": [],
+  "overseer": []
+}

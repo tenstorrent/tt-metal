@@ -10,11 +10,11 @@ runner's held model is used only for its indexer objects; no layer runs).
         the model's chunk (SP x TP natural query blocks, W = chunk / SP, Sq = W / TP, the model's heads, bfloat4_b q / k,
         ratio 2 and 1): every chip vs the float64 torch reference (future columns -inf, visible finite, rel L2 within
         the noise limit), the A, B, A x5 determinism repeats bit-identical;
-    (2) the fork's block-max checks on this mesh (check_block_max_compute: compute maxes == writer maxes == torch,
-        nothing past kv_len) with the model's compute config and max_grid;
+    (2) the fork's block-max checks on this mesh (check_block_max_output: main's block maxima == torch's max of the
+        written scores, nothing past kv_len) with the model's compute config and max_grid;
     (3) the model's own calls (TtIndexer.scores' arguments: the model's program / compute configs, 11 x 10 max_grid,
         dtypes, ring), random inputs from fixed seeds, a 1M-token slot: the single ring without an epilogue and with
-        the block-select epilogue (block_max_compute), and the packed ranges ring with keys_gathered, at several
+        the block-select epilogue (main's block_max_output), and the packed ranges ring with keys_gathered, at several
         histories (IXR_POS); every call repeated (bit-identical), the per-chip scores [0, kv_len) and valid block maxes hashed into
         IXR_DUMP (json); with IXR_BASE (an earlier dump, e.g. the pre-sync build's) every hash compared: metric
         ixr_hash_mismatch (0 = bit-identical before vs after). Also the host time of a cached call (enqueue, no sync)
@@ -121,7 +121,7 @@ def test_indexer_resync(mesh_device):
     import ttnn
     from models.demos.deepseek_v41_flash_d_p.tt.common import SP_AXIS, TP_AXIS
     from models.demos.deepseek_v41_flash_d_p.tt.cores import max_grid
-    from models.demos.deepseek_v41_flash_d_p.tt.indexer import BSEL_BLOCK, K_CHUNK, bsel_blocks
+    from models.demos.deepseek_v41_flash_d_p.tt.indexer import BSEL_BLOCK, K_CHUNK
 
     parts = os.environ.get("IXR_PARTS", "fork,bmax,model").split(",")
     layers = batch.run_layers(S, list(S.layers()), last_chunk=False)
@@ -147,12 +147,12 @@ def test_indexer_resync(mesh_device):
             metrics.record(f"ixr_fork_case_r{c['key_compression_ratio']}_pass", 1)
 
     if "bmax" in parts:
-        bmc = _load("unit/test_block_max_compute")
+        bmo = _load("unit/test_block_max_output")
         for ratio, ix in ixs.items():
-            r = bmc.check_block_max_compute(
+            r = bmo.check_block_max_output(
                 mesh, ratio=ratio, sq=64, ckc=ix.score_ckc, max_grid=None if mg is None else (mg.x, mg.y)
             )
-            print(f"IXR check_block_max_compute r{ratio}:", r)
+            print(f"IXR check_block_max_output r{ratio}:", r)
             metrics.record(f"ixr_bmax_cases_r{ratio}", r["cases"])
 
     if "model" not in parts:
@@ -192,8 +192,8 @@ def test_indexer_resync(mesh_device):
         k_local = up(torch.randn(sp, 1, T // sp, hd, generator=g), ix.k_dtype, (0, None))
         kbuf = rep(torch.randn(1, 1, T, hd, generator=g), ix.k_dtype)
         kfull = up(torch.randn(sp, 1, T, hd, generator=g), ix.k_dtype, (0, None))
-        nb = bsel_blocks(T)
-        strip = rep(torch.zeros(1, 1, R // 32 * nb // 8, 256), ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT)
+        nb = T // BSEL_BLOCK  # main's block_max_output [1, 1, Sq, T / 32] bf16
+        strip = rep(torch.zeros(1, 1, R, nb), ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT)
         qd = up(torch.randn(n, nh, R, hd, generator=g).view(sp, tp * nh, R, hd), q_dtype, (0, 1))
         wd = up((torch.randn(n, 1, R, nh, generator=g) / 64).view(sp, tp, R, nh), ttnn.bfloat16, (0, 1))
         cfg32 = ttnn.bringup.ds41.IndexerScoreProgramConfig(
@@ -223,10 +223,10 @@ def test_indexer_resync(mesh_device):
                 words += [1, 0, R, 0, start + (q % (n // 4)) * R, kv] + [0] * (RANGE_STRIDE - 6)
             forms = [
                 ("single", {}),
-                ("single_cmax", dict(block_keys=BSEL_BLOCK, block_max_out=strip, block_max_compute=True)),
+                ("single_bmax", dict(block_max_output=strip)),
             ]
             if h >= 51200:
-                forms.append(("ranges_cmax", dict(block_keys=BSEL_BLOCK, block_max_out=strip, block_max_compute=True)))
+                forms.append(("ranges_bmax", dict(block_max_output=strip)))
             for form, ep in forms:
 
                 def score(form=form, ep=ep):
@@ -265,8 +265,8 @@ def test_indexer_resync(mesh_device):
                 for i in range(3):  # the first call and 2 repeats: bit-identical
                     out = score()
                     parts_ = chips(out, R, kv)
-                    if ep:  # the strip-major maxes of the valid blocks only (later blocks keep earlier calls' values)
-                        parts_ += [c[:, : kv // BSEL_BLOCK * 32] for c in chips(strip, R // 32, nb * 32)]
+                    if ep:  # the maxima of the valid blocks only (later blocks keep earlier calls' values)
+                        parts_ += [c[:, : kv // BSEL_BLOCK] for c in chips(strip, R, nb)]
                     d = _digest(parts_)
                     ttnn.deallocate(out)
                     assert seen is None or d == seen, f"{key}: repeat {i} differs ({d} vs {seen})"

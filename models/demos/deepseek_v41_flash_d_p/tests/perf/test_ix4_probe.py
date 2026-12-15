@@ -225,7 +225,8 @@ def test_ix4_probe(mesh_device):
             # INDEXER_BLOCK_TOPK (IX.4) every value in this load (a held model's snapshot, flipped here); the
             # committed code has no such setting: one pass (its PB.FBM path)
             name = "INDEXER_BLOCK_TOPK"
-            modes = ["fbm", "chain", "two_level"] if name in _st.table else [None]
+            # (MW.1 removed fbm: the modes this code has)
+            modes = list(_st.table[name].choices) if name in _st.table else [None]
             blk_kw = dict(n_tensor=vl_blocks, keys_vl=vl_keys) if form != "ring" else dict(n=kv // 32, keys_vl=kv)
             vlk = dict(valid_length=kv) if form == "ring" else dict(valid_length_tensor=vl_keys)
             prev = _st.snap.get(name) if (_st.snap is not None and modes[0]) else None

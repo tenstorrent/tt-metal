@@ -39,7 +39,7 @@ BATCH_SHARED = True
 BATCH_LAYERS = "executed"
 BATCH_ITEM_VARS = ("IX4M_CELLS", "IX4M_N", "IX4M_OUT", "IX4M_SEED", "IX4M_LAYERS", "IX4M_KINDS")
 KEY = "INDEXER_BLOCK_TOPK"
-SIDES = ("fbm", "chain", "two_level")
+SIDES = ("chain", "two_level")  # (MW.1 removed fbm; the bytes reference is the first side)
 CELLS = ("4x2k|1024000", "1x8k|1024000", "4x2k|131072", "1x8k|131072")
 
 
@@ -115,10 +115,11 @@ def test_ix4_model_probe(mesh_device, monkeypatch):
                         with _pc.switch(KEY, side):
                             dig[side] = P._timed(cell, ws, "sync", it=0, digest="all")["digests"]
                     diff = {
-                        s: sum(1 for x, y in zip(dig["fbm"], dig[s]) if x != y) + abs(len(dig["fbm"]) - len(dig[s]))
+                        s: sum(1 for x, y in zip(dig[SIDES[0]], dig[s]) if x != y)
+                        + abs(len(dig[SIDES[0]]) - len(dig[s]))
                         for s in SIDES
                     }
-                    mism_chain += diff["chain"]
+                    mism_chain += diff.get("chain", 0)
                     e0 = cache_entries(mesh_device)
                     for _ in range(n_rounds):
                         for side in rng.sample(SIDES, len(SIDES)):
@@ -139,7 +140,7 @@ def test_ix4_model_probe(mesh_device, monkeypatch):
                     print(
                         f"IX4M {kind}|{name}: "
                         + "; ".join(f"{s} sync {m[s]['sync']:.2f} end {m[s]['end']:.2f}" for s in SIDES)
-                        + f"; layers differing from fbm {diff} of {len(dig['fbm'])}; builds {nb}",
+                        + f"; layers differing from fbm {diff} of {len(dig[SIDES[0]])}; builds {nb}",
                         flush=True,
                     )
                     with open(out, "w") as f:

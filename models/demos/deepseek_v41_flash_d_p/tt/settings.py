@@ -744,8 +744,8 @@ TABLE = {
         "PB.BM (OWNER 2026-11-21), read per call (CALL-TIME, listed in bringup/hooks.py batch_call_settings and "
         "refreshed in batch_call_apply). The plain indexers' top-512 (enc_source layers: TtIndexer; not the candidate "
         "source, whose block maxes are pinned, nor the re-index layers, whose scores are biased) by EXACT block-max "
-        "pre-selection: the score op's writer also writes each query's max over every 8 keys (block_max_out), "
-        "ttnn.bringup.ds41.block_max_bf16 folds them to blocks of 32 (bf16), the top-512 blocks by max "
+        "pre-selection: the score op also writes each query's max over every 32 keys (main's block_max_output, bf16), "
+        "the top-512 blocks by max "
         "(topk_large_indices), their 512 x 32 scores (ttnn.bringup.ds41.block_gather), the top-512 of those, back to key ids "
         "(ttnn.bringup.ds41.block_keys). The top-512 keys always lie in the top-512 blocks by max, so the selected SET is "
         "the plain top-k's up to ties at the 512th value (which the plain op leaves undefined too); the order of tied "
@@ -754,18 +754,16 @@ TABLE = {
         "top-k over every visible key (the path before)",
     ),
     "INDEXER_BLOCK_TOPK": Setting(
-        "fbm",
-        ("fbm", "chain", "two_level"),
-        "IX.4 (OWNER 2026-12-14: the indexer forks = latest main + a thin diff; a slowdown ships only with the owner's "
-        "word): where the block path (INDEXER_BLOCK_SELECT) gets its block maxima and how it selects. fbm = PB.FBM: the "
-        "score op's compute-kernel 32-key maxes (block_max_compute, strip-major) + block_max_bf16 + the chain (top-512 "
-        "blocks, block_gather, top-512, block_keys). chain = main's block maxima (#68623 block_max_output, [Sq, T / 32] "
-        "bf16) + the same chain (no block_max_bf16). two_level = main's block maxima + main's two-level "
-        "topk_large_indices (one op; the fork runs k 512 at K' 2048). All exact (the same SET as the plain top-k up to "
-        "ties at the 512th value; fbm and chain the same bytes). Op probe, 8x4, sync wall a call, score + top-k "
-        "(tests/perf/test_ix4_probe.py, results/IX.4_report.md): 1M fbm 6.39-6.44 ms, chain 7.01-7.16, two_level "
-        "7.14-7.28 (main's maxima cost +0.7..+0.9 ms in the score at k chunk 32: one 2-byte NoC write a row a unit); "
-        "131k 1.53-1.67 / 1.63-1.68 / 1.75-1.79. Load-time",
+        "chain",
+        ("chain", "two_level"),
+        "IX.4 / MW.1 (OWNER 2026-12-15: one maxima mechanism, main's): how the block path (INDEXER_BLOCK_SELECT) "
+        "selects from the score op's block maxima (main's #68623 block_max_output, [Sq, T / 32] bf16; MW.1: its writer "
+        "sends a run of entries a write, byte-identical). chain = the top-512 blocks (topk_large_indices), block_gather, "
+        "the top-512, block_keys. two_level = main's two-level topk_large_indices (one op; the fork runs k 512 at K' "
+        "2048). Both exact (the same SET as the plain top-k up to ties at the 512th value). Op probe, 8x4, sync wall a "
+        "call, score + maxima + block top-k (tests/perf/test_mw1_probe.py, results/MW.1_report.md): chain 1M "
+        "6.42-6.59 ms, 131k 1.52-1.60 (PB.FBM's compute maxes + block_max_bf16, removed by MW.1, measured the same: "
+        "6.42-6.58 / 1.52-1.65); two_level +0.1..+0.2 ms a call at k 512 (DS41-569). Load-time",
     ),
     "INDEXER_BLOCK_SELECT_MIN": Setting(
         "auto",

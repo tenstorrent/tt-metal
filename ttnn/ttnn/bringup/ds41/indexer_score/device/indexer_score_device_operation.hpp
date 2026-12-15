@@ -164,8 +164,6 @@ ttnn::Tensor ring_indexer_score_dsa(
     const std::vector<uint32_t>& lane_ranges = {},
     // Bring-up fork (PB.KR): every shard of the keys already in k (operation_attributes_t::keys_gathered).
     bool keys_gathered = false,
-    // Bring-up fork (PB.FBM): block maxes on the compute kernel (operation_attributes_t::block_max_compute).
-    bool block_max_compute = false,
     // Bring-up fork (IL.1): transposed score tiles / the qk matmul at LoFi
     // (operation_attributes_t::qk_transposed / qk_lofi).
     bool qk_transposed = false,

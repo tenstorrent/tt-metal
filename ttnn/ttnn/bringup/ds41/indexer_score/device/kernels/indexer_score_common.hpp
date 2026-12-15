@@ -27,10 +27,10 @@ constexpr uint32_t num_out_groups = get_compile_time_arg_val(7);    // output gr
 constexpr uint32_t block_tiles = get_compile_time_arg_val(8);       // block-max-pool width in k-tiles; 0 = no pooling
 constexpr uint32_t key_compression_ratio = get_compile_time_arg_val(9);  // query tokens represented by one K row
 // The fused ring factory's block maxima output: each k-tile of the unpooled score rows is also row-max reduced, one
-// maximum per 32-key block, for valid lengths from the BlockMaxFrom runtime arg. block_max_row_bytes: the writer's
-// scratch row pitch for them (see writer_indexer_score.cpp).
+// maximum per 32-key block, for valid lengths from the BlockMaxFrom runtime arg. block_max_scratch_bytes: the writer's
+// scratch for them (indexer_ring_schedule::block_max_scratch_bytes; see writer_indexer_score.cpp).
 constexpr bool block_max_out = get_compile_time_arg_val(10) != 0;
-constexpr uint32_t block_max_row_bytes = get_compile_time_arg_val(11);
+constexpr uint32_t block_max_scratch_bytes = get_compile_time_arg_val(11);
 constexpr uint32_t num_dim_args = 12;
 
 // Heads summed per output plane. num_out_groups==1 sums all heads into one plane; >1 partitions into

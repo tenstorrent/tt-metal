@@ -1,8 +1,8 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent AI ULC
 #
 # SPDX-License-Identifier: Apache-2.0
-"""ttnn.bringup.ds41.ring_indexer_score(block_max_output=...) (main's #68623 block maxima, in the fork since IX.4; DS41's
-default stays PB.FBM's block_max_compute, test_block_max_compute.py): each score row's 32-key block maxima,
+"""ttnn.bringup.ds41.ring_indexer_score(block_max_output=...) (main's #68623 block maxima, in the fork since IX.4, sent
+in batched runs since MW.1; DeepSeek-V4.1's block path): each score row's 32-key block maxima,
 [1, 1, Sq, T / 32] bf16 row-major. With
 qk_transposed + qk_lofi (deepseek_v41_flash_d_p IL.1, the fork's delta: the pool reads the transposed-back bf16 tiles)
 the maxima must be byte-identical to torch's max of the same call's written bf16 scores, on every chip, at several

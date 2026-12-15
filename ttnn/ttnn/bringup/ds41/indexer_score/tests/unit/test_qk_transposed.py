@@ -12,8 +12,9 @@ model's formats: q bfloat4_b, keys bfloat8_b, gates bf16, fp32 DEST, HiFi2), at 
    within one bf16 rounding (the FPU's in-tile sum order follows the operand roles: fp32 ulps, a few bf16 flips);
 3. both paths near the CPU score at the device's formats (rel L2 < 1.5e-2: the gate in srcB keeps 6 explicit bits at
    HiFi2, K-30);
-4. block_max_compute on the transposed path: each 32-key block max equals torch's max of the same call's written
-   scores (the maxes read the transposed bf16 tiles the untilize writes), blocks past kv_len untouched;
+4. main's block_max_output on the transposed path: each 32-key block max equals torch's max of the same call's written
+   scores (the maxima pool reads the transposed bf16 tiles the untilize writes, DS41-389), blocks past kv_len
+   untouched;
 5. deterministic (the same call twice: equal bytes);
 6. the writer's block epilogues on the transposed LoFi path (DeepSeek-V4.1 IL.2: the candidate source and the re-index
    layers), block_keys 8: (a) block_max_out fp32 + block_max_pin: the scores unchanged, each 8-key block max equal to
@@ -88,7 +89,6 @@ def check_qk_transposed(
     # the device's values (CPU reference at the device formats)
     q_dev = _bfp_round(qd, 3)
     k_dev = _bfp_round(k_nat, 7)
-    nb = -(-(t // 32) // 32) * 32
     ckc = ttnn.WormholeComputeKernelConfig(
         math_fidelity=ttnn.MathFidelity.HiFi2,
         math_approx_mode=False,
@@ -136,17 +136,11 @@ def check_qk_transposed(
         new_h2, _ = call(start, **T_)
         new_lf, _ = call(start, qk_transposed=True, qk_lofi=True)
         new_lf2, _ = call(start, qk_transposed=True, qk_lofi=True)
-        strip_prev = torch.zeros((1, 1, sq // 32 * nb // 8, 256), dtype=torch.bfloat16)
+        nbm = t // 32  # main's block_max_output: [1, 1, Sq, T / 32] bf16
+        strip_prev = torch.zeros((1, 1, sq, nbm), dtype=torch.bfloat16)
         bits(strip_prev).fill_(SENT)
         strip = _put(mesh, strip_prev, ttnn.ReplicateTensorToMesh(mesh), ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT)
-        new_bm, _ = call(
-            start,
-            qk_transposed=True,
-            qk_lofi=True,
-            block_keys=32,
-            block_max_out=strip,
-            block_max_compute=True,
-        )
+        new_bm, _ = call(start, qk_transposed=True, qk_lofi=True, block_max_output=strip)
         # 6. the writer epilogues on the transposed LoFi path (IL.2)
         nb8 = -(-(t // 8) // 32) * 32
         pin_buf = _put(
@@ -169,7 +163,7 @@ def check_qk_transposed(
                 (new_lf, (sq, t)),
                 (new_lf2, (sq, t)),
                 (new_bm, (sq, t)),
-                (strip, (sq // 32, nb * 32)),
+                (strip, (sq, nbm)),
             )
         )
         nbv = kv_len // 32
@@ -207,9 +201,8 @@ def check_qk_transposed(
             # 4. block maxes of the transposed bf16 tiles == torch's max of the written scores; scores unchanged
             assert torch.equal(bits(c_bm[i][:, :kv_len]), bits(lf)), (start, i, "bmax scores")
             want = c_lf[i][:, :kv_len].float().reshape(sq, nbv, 32).amax(-1).to(torch.bfloat16)
-            comp = c_strip[i].reshape(sq // 32, nb, 32).permute(0, 2, 1).reshape(sq, nb)
-            assert torch.equal(bits(comp[:, :nbv]), bits(want)), (start, i, "block maxes vs torch")
-            rest = bits(c_strip[i].reshape(sq // 32, nb, 32)[:, nbv:].reshape(-1))
+            assert torch.equal(bits(c_strip[i][:, :nbv]), bits(want)), (start, i, "block maxes vs torch")
+            rest = bits(c_strip[i][:, nbv:].reshape(-1))
             assert bool((rest == SENT).all()), (start, i, "block maxes written past kv_len")
             # 6a. pinned 8-key fp32 block maxes of the written scores
             assert torch.equal(bits(c_pin[i][:, :kv_len]), bits(lf)), (start, i, "pinned-max scores")

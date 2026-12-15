@@ -117,3 +117,30 @@ Mechanical copy changes (fork_op.py): C++ namespace `ttnn::operations::bringup::
   tests/unit/test_block_max_output.py (new), tests/unit/test_held_mesh.py,
   device/kernels/{indexer_ring_schedule,indexer_score_cb,indexer_score_common,indexer_score_runtime_args}.hpp
   (main's), device/kernels/indexer_score_zones.hpp, indexer_score_nanobind.cpp.
+
+### main's block maxima writer sends batched runs; block_max_compute removed (MW.1)
+- What: (1) writer_indexer_score.cpp (main's `block_max_output` path): a slice slot holds its maxima entry-major per
+  q-row tile, `[q_row][entry][32 rows]` (an entry's 32 row maxima = one 64-byte run); `send_block_maxima` stages a
+  unit's runs with 32-bit copies of the pooled rows 0-15 / 16-31 and sends each run of consecutive entries as one
+  write a slice core (main: one 2-byte NoC write a query row a unit at k chunk 32); `write_slice` turns the slot into
+  row-major rows (`slot_rows_to_stage`: rows r, r + 1 of two entries = two 32-bit loads and stores; 8 rows a stage,
+  two stages) and writes main's DRAM rows unchanged; the posted-write fence restages its rows the same way. The
+  slices are sized by the runtime valid length (`block_max_slice_entries(min(kv_len, T), lanes)`, every core alike),
+  so a short history spreads over every lane instead of the first few. ring factory: the writer scratch sized by
+  `indexer_ring_schedule::block_max_scratch_bytes(KC, slice entries)` (CT arg 11, now `block_max_scratch_bytes`);
+  indexer_ring_schedule.hpp: `block_max_stage_rows`, `block_max_scratch_bytes`. Output bytes unchanged (DS41-389
+  exact under qk_transposed; tests/unit/test_block_max_output.py, test_qk_transposed.py case 4).
+  (2) PB.FBM's `block_max_compute` (I2) removed: the compute kernel's row-max reduce, the reader's scaler, the writer's
+  strip-major copy, its CBs / defines / validation / hash entry and the `block_max_compute` argument;
+  tests/unit/test_block_max_compute.py deleted; test_qk_transposed.py case 4 checks main's `block_max_output` instead;
+  test_held_mesh.py runs test_block_max_output's checks only.
+- Why: OWNER 2026-12-15 (deepseek_v41_flash_d_p MW.1): one maxima mechanism, main's; the fix is the upstream PR of
+  main's writer. Measured (8x4, model shapes, tests/perf/test_mw1_probe.py): the score with main's maxima 6.40-6.55 ->
+  5.77-5.94 ms a call at 1M, 1.10-1.16 -> 1.00-1.08 at 131k; score + maxima + block top-k at parity with
+  block_max_compute + block_max_bf16 at every shape (-0.05..+0.013 ms a call), so block_max_compute went.
+- Needed by: deepseek_v41_flash_d_p MW.1.
+- Files: device/kernels/writer_indexer_score.cpp, device/kernels/compute_indexer_score.cpp,
+  device/kernels/reader_indexer_score.cpp, device/kernels/indexer_ring_schedule.hpp,
+  device/kernels/indexer_score_common.hpp, device/ring_indexer_score_dsa_program_factory.cpp,
+  device/indexer_score_device_operation{.cpp,.hpp,_types.hpp}, indexer_score_nanobind.cpp, README.md,
+  tests/unit/{test_block_max_compute.py (deleted), test_qk_transposed.py, test_held_mesh.py, test_block_max_output.py}.
