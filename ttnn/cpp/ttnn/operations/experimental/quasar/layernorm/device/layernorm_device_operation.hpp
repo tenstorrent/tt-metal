@@ -45,6 +45,7 @@ Tensor layer_norm(
     const DeviceComputeKernelConfig& compute_kernel_config,
     const std::optional<const Tensor>& recip_tensor = std::nullopt,
     const std::optional<tt::tt_metal::DataType>& dtype = std::nullopt,
-    const ThreadPlan& threads = {});
+    const ThreadPlan& threads = {},
+    ttnn::prim::LayerNormType norm_type = ttnn::prim::LayerNormType::LAYERNORM);
 
 }  // namespace ttnn::prim::qsr

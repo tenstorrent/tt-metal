@@ -181,6 +181,7 @@ ttnn::device_operation::ProgramArtifacts LayerNormWelfordProgramFactory::create_
     const bool split = threads.compute >= 2 && threads.reader == threads.compute && Wt_row % threads.compute == 0 &&
                        W_row % TILE_WIDTH == 0 && fp32_dest_acc_en &&
                        fused_fits(threads.compute, Wt_row / threads.compute);
+    const bool rms = operation_attributes.norm_type == ttnn::prim::LayerNormType::RMSNORM;
     const uint32_t Wt = split ? Wt_row / threads.compute : Wt_row;
     const uint32_t W = split ? W_row / threads.compute : W_row;
 
@@ -249,7 +250,7 @@ ttnn::device_operation::ProgramArtifacts LayerNormWelfordProgramFactory::create_
 
     // ---- ProgramSpec / ProgramRunArgs ----
     ProgramSpec spec;
-    spec.name = "quasar_layernorm_welford";
+    spec.name = rms ? "quasar_rmsnorm" : "quasar_layernorm_welford";
     ProgramRunArgs run_args;
 
     spec.tensor_parameters.push_back(TensorParameter{.unique_id = INPUT, .spec = input.tensor_spec()});
@@ -342,7 +343,7 @@ ttnn::device_operation::ProgramArtifacts LayerNormWelfordProgramFactory::create_
             spec.dataflow_buffers.push_back(
                 dfb(names.beta, datatype_to_dataformat_converter(beta->dtype()), stream_window));
         }
-        if (!split) {
+        if (!split && !rms) {
             spec.dataflow_buffers.push_back(dfb(names.ex, stats_df, 1));
         }
         spec.dataflow_buffers.push_back(dfb(names.ex2pe, stats_df, 1));
@@ -353,10 +354,12 @@ ttnn::device_operation::ProgramArtifacts LayerNormWelfordProgramFactory::create_
             spec.dataflow_buffers.push_back(dfb(names.pall, stats_df, 1));
         }
         if (fused) {
-            if (!split) {
+            if (!split && !rms) {
                 spec.dataflow_buffers.push_back(dfb(names.tmp, stats_df, 1));
             }
-            spec.dataflow_buffers.push_back(dfb(names.shift, stats_df, 1));
+            if (!rms) {
+                spec.dataflow_buffers.push_back(dfb(names.shift, stats_df, 1));
+            }
             if (gamma.has_value()) {
                 spec.dataflow_buffers.push_back(dfb(names.xmm, stats_df, Wt));
             }
@@ -384,6 +387,11 @@ ttnn::device_operation::ProgramArtifacts LayerNormWelfordProgramFactory::create_
         }
         if (split) {
             affine_defines.emplace("SPLIT", "1");
+        }
+        // rms_norm: the kernels accumulate a sum of squares instead of Welford statistics and have no mean, so
+        // none of them uses dfb::ex, and the fused and split-row kernels have no shift = mean * rstd either.
+        if (rms) {
+            affine_defines.emplace("RMSNORM", "1");
         }
 
         // Reader: implicit sync on the streamed rings; eps is RISC-filled and pushed explicitly.
@@ -445,14 +453,16 @@ ttnn::device_operation::ProgramArtifacts LayerNormWelfordProgramFactory::create_
         if (split) {
             compute_dfbs.push_back(ProducerOf(names.pstat, "pstat"));
             compute_dfbs.push_back(AllConsumerOf(names.pall, "pall"));
-        } else {
+        } else if (!rms) {
             self_loop(names.ex, "ex");
         }
         if (fused) {
-            if (!split) {
+            if (!split && !rms) {
                 self_loop(names.tmp, "tmp");
             }
-            self_loop(names.shift, "shift");
+            if (!rms) {
+                self_loop(names.shift, "shift");
+            }
             if (gamma.has_value()) {
                 self_loop(names.xmm, "xmm");
             }
@@ -476,14 +486,16 @@ ttnn::device_operation::ProgramArtifacts LayerNormWelfordProgramFactory::create_
         // would need an UnpackToSrc mode too, see tt-llk#1559.)
         if (stats_df == tt::DataFormat::Float32) {
             std::vector<DFBSpecName> fp32_rings{names.ex2pe};
-            if (!split) {
+            if (!split && !rms) {
                 fp32_rings.push_back(names.ex);
             }
             if (fused) {
-                if (!split) {
+                if (!split && !rms) {
                     fp32_rings.push_back(names.tmp);
                 }
-                fp32_rings.push_back(names.shift);
+                if (!rms) {
+                    fp32_rings.push_back(names.shift);
+                }
                 if (gamma.has_value()) {
                     fp32_rings.push_back(names.xmm);
                 }

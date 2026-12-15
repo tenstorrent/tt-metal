@@ -14,8 +14,8 @@
 
 namespace ttnn::prim::qsr {
 
-// Attributes of the Quasar layer_norm. Mirrors ttnn::prim::LayerNormParams minus the RMSNorm /
-// distributed / fused-activation knobs, which the Welford-only port does not carry.
+// Attributes of the Quasar layer_norm / rms_norm. Mirrors ttnn::prim::LayerNormParams minus the distributed /
+// fused-activation knobs, which this port does not carry.
 struct LayerNormParams {
     float eps = 0.0f;
     tt::tt_metal::MemoryConfig output_mem_config;
@@ -23,6 +23,7 @@ struct LayerNormParams {
     DeviceComputeKernelConfig compute_kernel_config;
     std::optional<tt::tt_metal::DataType> dtype;
     ThreadPlan threads;
+    ttnn::prim::LayerNormType norm_type = ttnn::prim::LayerNormType::LAYERNORM;  // RMSNORM: no mean subtraction
 };
 
 struct LayerNormInputs {

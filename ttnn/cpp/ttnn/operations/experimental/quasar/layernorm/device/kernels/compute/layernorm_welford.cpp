@@ -47,6 +47,12 @@
 //  * transpose_tile on Quasar does not support fp32 unpack-to-dest (tt-llk#1559), so dfb::in must be a
 //    16-bit format on Quasar for now.
 //  * On Quasar the pack destination is baked at pack_init; every pack-target switch re-inits.
+#ifdef RMSNORM
+//
+// RMSNORM: y = x * rsqrt(mean(x^2) + eps) [* gamma] [+ beta], no mean. Pass 1 is a sum of squares in the vector
+// unit (rmsnorm_sumsq.hpp) scaled by the compile-time 1 / W; pass 2 has no x - mean stage, its first stage is
+// x * rstd straight from dfb::in. dfb::ex is not used; dfb::xmm carries data only with gamma or beta.
+#endif
 
 #include <array>
 #include <cstdint>
@@ -65,6 +71,9 @@
 #include "api/dataflow/dataflow_buffer.h"
 #include "experimental/kernel_args.h"
 #include "ttnn/operations/experimental/quasar/layernorm/device/kernels/layernorm_welford_common.hpp"
+#ifdef RMSNORM
+#include "ttnn/operations/experimental/quasar/layernorm/device/kernels/rmsnorm_sumsq.hpp"
+#endif
 
 void kernel_main() {
     const uint32_t NCHt = get_arg(args::NCHt);
@@ -87,7 +96,9 @@ void kernel_main() {
 
     constexpr auto dfb_in = dfb::in;
     constexpr auto dfb_eps = dfb::eps;
+#ifndef RMSNORM
     constexpr auto dfb_ex = dfb::ex;        // mean, column-oriented
+#endif
     constexpr auto dfb_ex2 = dfb::ex2;      // var, column-oriented
     constexpr auto dfb_ex2pe = dfb::ex2pe;  // rstd = 1/sqrt(var + eps), column-oriented
     constexpr auto dfb_xmm = dfb::xmm;      // normalise / affine intermediate
@@ -110,7 +121,9 @@ void kernel_main() {
     // One object per buffer for the whole kernel (Quasar drains on ~DataflowBuffer, so no locals).
     DataflowBuffer in(dfb_in);
     DataflowBuffer eps(dfb_eps);
+#ifndef RMSNORM
     DataflowBuffer ex(dfb_ex);
+#endif
     DataflowBuffer ex2(dfb_ex2);
     DataflowBuffer ex2pe(dfb_ex2pe);
     DataflowBuffer xmm(dfb_xmm);
@@ -120,16 +133,24 @@ void kernel_main() {
 
     constexpr uint32_t dst0 = 0;
     constexpr uint32_t input_dst = 0;
+#ifndef RMSNORM
     constexpr uint32_t mean_dst = 1;
+#endif
     constexpr uint32_t var_dst = 2;
 
+#ifndef RMSNORM
     // No reciprocal lookup table (size 0): the LLK calculates each 1 / N with SFPU instructions.
     static constexpr std::array<uint32_t, 0> no_lut{};
+#endif
 
     // Every NEO runs the same number of rounds (see header).
     const uint32_t rounds = NCHt / C;
 
+#ifdef RMSNORM
+    compute_kernel_hw_startup(dfb_in, dfb_ex2);
+#else
     compute_kernel_hw_startup(dfb_in, dfb_ex);
+#endif
     eps.wait_front(1);  // pushed once by the reader, popped after its last use
 
     // Pack `nb` DST tiles (0..nb-1) into `dst_dfb` as one batch.
@@ -187,6 +208,47 @@ void kernel_main() {
     };
 
     for (uint32_t round = 0; round < rounds; ++round) {
+#ifdef RMSNORM
+        // ------------------------------------------------------------------ pass 1: mean of squares
+        reconfig_data_format_srca(dfb_in);
+        transpose_init(dfb_in);
+        rmsnorm_sumsq::init();  // fresh sums for this row
+
+        tile_regs_acquire();
+
+        // The row arrives in chunks of `tail` tiles (one DM0 ISR credit batch): wait for a chunk, fold its
+        // tiles, release it. The last chunk is not released: it stays resident for pass 2.
+        for (uint32_t c = 0; c < Wt; c += tail) {
+            in.wait_front(static_cast<uint16_t>(tail));
+            for (uint32_t j = 0; j < tail; ++j) {
+                transpose_tile(dfb_in, j /*itile*/, input_dst);
+                if (c + j == Wt - 1 && last_tile_rows != tile_width) {
+                    rmsnorm_sumsq::update_rows(input_dst, last_tile_rows);
+                } else {
+                    rmsnorm_sumsq::update(input_dst);
+                }
+            }
+            if (c + tail < Wt) {
+                in.pop_front(static_cast<uint16_t>(tail));
+            }
+        }
+
+        // mean of squares -> row 0 of var_dst, then rotate into column 0 so the pass-2 FPU ops can
+        // column-broadcast it.
+        rmsnorm_sumsq::finalize_to_row<W>(var_dst);
+        transpose_dest_init<DST_ACCUM_MODE>(dfb_in);
+        transpose_dest<DST_ACCUM_MODE>(var_dst);
+        tile_regs_commit();
+
+        ex2.reserve_back(1);
+        tile_regs_wait();
+        pack_reconfig_data_format(dfb_ex2);
+        pack_init(dfb_ex2);
+        pack_tile(var_dst, dfb_ex2);
+        tile_regs_release();
+        ex2.push_back(1);
+
+#else
         // ------------------------------------------------------------------ pass 1: Welford stats
         reconfig_data_format_srca(dfb_in);
         transpose_init(dfb_in);
@@ -236,6 +298,7 @@ void kernel_main() {
         ex.push_back(1);
         ex2.push_back(1);
 
+#endif
         // rstd = rsqrt(var + eps)
         ex2.wait_front(1);
         tile_regs_acquire();
@@ -254,13 +317,34 @@ void kernel_main() {
         // ------------------------------------------------------------ pass 2: normalise + affine
         // FIFO order is [tail tiles..., reloaded head tiles...]; blocks just walk it.
 
+#ifndef RMSNORM
         ex.wait_front(1);
+#endif
         ex2pe.wait_front(1);
 
 #ifdef XMM_ROW
         // One stage at a time over the whole row: dfb::xmm holds the row, so the operand formats, the op and
         // the pack destination are set once per stage per row, not once per block. Operands are waited on
         // and popped a block at a time.
+#ifdef RMSNORM
+        // norm = x * rstd   -> xmm if gamma / beta follow, else straight to out
+        reconfig_data_format(dfb_in, dfb_ex2pe);
+        mul_bcast_cols_init(dfb_in, dfb_ex2pe);
+        stage_target(std::bool_constant<(do_gamma || do_beta)>{});
+        for (uint32_t c = 0; c < Wt; c += tail) {
+            in.wait_front(static_cast<uint16_t>(tail));  // one chunk: the resident tail, then each reloaded batch
+            for (uint32_t b = 0; b < tail; b += blk) {
+                tile_regs_acquire();
+                for (uint32_t i = 0; i < blk; ++i) {
+                    mul_tiles_bcast_cols(dfb_in, dfb_ex2pe, b + i /*itile0*/, 0 /*itile1*/, i);
+                }
+                tile_regs_commit();
+                stage_pack(std::bool_constant<(do_gamma || do_beta)>{}, blk);
+            }
+            in.pop_front(static_cast<uint16_t>(tail));
+        }
+
+#else
         // xmm = x - mean
         reconfig_data_format(dfb_in, dfb_ex);
         sub_bcast_cols_init(dfb_in, dfb_ex);
@@ -295,6 +379,7 @@ void kernel_main() {
             stage_pack(std::bool_constant<(do_gamma || do_beta)>{}, blk);
         }
 
+#endif
         // * gamma  (row-broadcast)
         if constexpr (do_gamma) {
             reconfig_data_format(dfb_xmm, dfb_gamma);
@@ -337,6 +422,20 @@ void kernel_main() {
         for (uint32_t p = 0; p < Wt; p += blk) {
             const uint32_t nb = (Wt - p) < blk ? (Wt - p) : blk;
 
+#ifdef RMSNORM
+            // norm = x * rstd   -> xmm if gamma/beta follow, else straight to out
+            tile_regs_acquire();
+            reconfig_data_format(dfb_in, dfb_ex2pe);
+            mul_bcast_cols_init(dfb_in, dfb_ex2pe);
+            in.wait_front(static_cast<uint16_t>(nb));
+            for (uint32_t i = 0; i < nb; ++i) {
+                mul_tiles_bcast_cols(dfb_in, dfb_ex2pe, i /*itile0*/, 0 /*itile1*/, i);
+            }
+            in.pop_front(static_cast<uint16_t>(nb));
+            tile_regs_commit();
+            pack_stage(std::bool_constant<(do_gamma || do_beta)>{}, nb);
+
+#else
             // xmm = x - mean
             tile_regs_acquire();
             reconfig_data_format(dfb_in, dfb_ex);
@@ -361,6 +460,7 @@ void kernel_main() {
             tile_regs_commit();
             pack_stage(std::bool_constant<(do_gamma || do_beta)>{}, nb);
 
+#endif
             // * gamma  (row-broadcast; gamma tiles arrive in processing order)
             if constexpr (do_gamma) {
                 tile_regs_acquire();
@@ -396,7 +496,9 @@ void kernel_main() {
 
 #endif  // XMM_ROW
 
+#ifndef RMSNORM
         ex.pop_front(1);
+#endif
         ex2pe.pop_front(1);
     }
 }

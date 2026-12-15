@@ -60,8 +60,10 @@ void LayerNormDeviceOperation::validate_on_program_cache_miss(
     TT_FATAL(
         std::holds_alternative<ttnn::prim::LayerNormDefaultProgramConfig>(operation_attributes.program_config),
         "Quasar layer_norm only supports LayerNormDefaultProgramConfig (interleaved, non-sharded).");
+    // rms_norm has no Welford / non-Welford choice: its statistics are a sum of squares either way.
     TT_FATAL(
-        std::get<ttnn::prim::LayerNormDefaultProgramConfig>(operation_attributes.program_config).use_welford,
+        operation_attributes.norm_type == ttnn::prim::LayerNormType::RMSNORM ||
+            std::get<ttnn::prim::LayerNormDefaultProgramConfig>(operation_attributes.program_config).use_welford,
         "Quasar layer_norm only implements the Welford path; set use_welford=True.");
     TT_FATAL(!a.is_sharded(), "Quasar layer_norm does not support sharded input.");
     TT_FATAL(
@@ -158,7 +160,8 @@ Tensor layer_norm(
     const DeviceComputeKernelConfig& compute_kernel_config,
     const std::optional<const Tensor>& recip_tensor,
     const std::optional<DataType>& dtype,
-    const ThreadPlan& threads) {
+    const ThreadPlan& threads,
+    ttnn::prim::LayerNormType norm_type) {
     return ttnn::device_operation::launch<LayerNormDeviceOperation>(
         LayerNormParams{
             .eps = epsilon,
@@ -167,6 +170,7 @@ Tensor layer_norm(
             .compute_kernel_config = compute_kernel_config,
             .dtype = dtype,
             .threads = threads,
+            .norm_type = norm_type,
         },
         LayerNormInputs{
             .input = input_tensor,

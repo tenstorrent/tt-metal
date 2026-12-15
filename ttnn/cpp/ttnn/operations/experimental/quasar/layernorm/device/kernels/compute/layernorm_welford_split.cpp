@@ -40,8 +40,14 @@
 // Reader contract (dfb::pstat -> dfb::pall): per row, relay the statistics slots of 1 tile per unit.
 // Writer contract (dfb::out)   : per row, the unit's tiles in processing order.
 //
+//
+// RMSNORM (rms_norm): out = x * rsqrt(mean(x^2) + eps) [* gamma] [+ beta]. Pass 1 accumulates the sum of
+//   squares (rmsnorm_sumsq.hpp) instead of Welford; a unit ships its raw sum in slot 0 of its statistics
+//   tile; the combine adds the units' sums, scales by 1 / (row width), adds eps and takes the rsqrt. There
+//   is no mean, so no shift tile, no dfb::shift and no subtract in pass A.
+//
 // Compile-time args: Wt, W, cb_length, tail, block_size, compute_threads   Runtime args: NCHt, eps
-// Defines: FUSE_GAMMA, FUSE_BETA, FUSED, SPLIT
+// Defines: FUSE_GAMMA, FUSE_BETA, FUSED, SPLIT, RMSNORM
 
 #include <array>
 #include <cstdint>
@@ -60,10 +66,61 @@
 #include "api/dataflow/dataflow_buffer.h"
 #include "experimental/kernel_args.h"
 #include "ttnn/operations/experimental/quasar/layernorm/device/kernels/layernorm_welford_common.hpp"
+#ifdef RMSNORM
+#include "ttnn/operations/experimental/quasar/layernorm/device/kernels/rmsnorm_sumsq.hpp"
+#endif
 
 #ifdef TRISC_MATH
 // The statistics exchange between the compute units (slot layout, combine, rows): vector-unit code in the LLK.
 #include "ckernel_sfpu_welfords_exchange.h"
+
+#ifdef RMSNORM
+namespace qsr_layernorm_stats {
+constexpr std::uint32_t TILE = 64;  // Dest rows per 32x32 tile
+constexpr std::uint32_t EVEN = p_sfpu::col_offset::EVEN_COL;
+constexpr std::uint32_t ODD = p_sfpu::col_offset::ODD_COL;
+constexpr std::uint32_t RIGHT = FACE_R_DIM;  // face 1 of the pair
+
+// RMS norm. Dest tile t holds unit t's sum of squares in slot 0. Leaves rstd = rsqrt(sum / N + eps) as row 0
+// of tile 0 (the Row layout), N being the row's sample count: 1 / N is a compile-time constant.
+template <std::uint32_t C, std::uint32_t N, bool ACCURATE_RSQRT>
+inline void combine_rms_to_row(const std::uint32_t eps_bits) {
+    constexpr std::uint32_t T = TILE / 2;
+    {
+        sfpi::vFloat ms = sfpi::dst_reg[0];
+#pragma GCC unroll 4
+        for (std::uint32_t t = 1; t < C; ++t) {
+            sfpi::vFloat sum_t = sfpi::dst_reg[t * T];
+            ms = ms + sum_t;
+        }
+        const sfpi::vFloat inv_n = 1.0f / static_cast<float>(N);
+        ms = ms * inv_n;
+        const sfpi::vFloat eps = __builtin_bit_cast(float, eps_bits);
+        ms = ms + eps;
+        sfpi::dst_reg[0] = ms;  // parked: the rsqrt needs the registers
+    }
+    {
+        sfpi::vFloat x = sfpi::dst_reg[0];
+        sfpi::vFloat rstd;
+        if constexpr (ACCURATE_RSQRT) {
+            rstd = ckernel::sfpu::_sfpu_rsqrt_body_(x);
+        } else {
+            rstd = sfpi::approx_recip(sfpi::approx_sqrt(x));
+        }
+        sfpi::dst_reg[0] = rstd;
+    }
+    TTI_SFPLOAD(p_sfpu::LREG4, p_sfpu::sfpmem::DEFAULT, ADDR_MOD_7, 0 /* done */, 0);
+    TTI_SFPLOADI(p_sfpu::LREG5, sfpi::SFPLOADI_MOD0_FLOATB, 0);
+    TTI_SFPLOADI(p_sfpu::LREG6, sfpi::SFPLOADI_MOD0_FLOATB, 0);
+    TTI_SFPLOADI(p_sfpu::LREG7, sfpi::SFPLOADI_MOD0_FLOATB, 0);
+    TTI_SFPTRANSP;  // lane values -> rows: LREG4-7 hold rstd in row 0
+    TTI_SFPSTORE(p_sfpu::LREG4, p_sfpu::sfpmem::DEFAULT, ADDR_MOD_7, 0 /* done */, EVEN);
+    TTI_SFPSTORE(p_sfpu::LREG5, p_sfpu::sfpmem::DEFAULT, ADDR_MOD_7, 0 /* done */, ODD);
+    TTI_SFPSTORE(p_sfpu::LREG6, p_sfpu::sfpmem::DEFAULT, ADDR_MOD_7, 0 /* done */, RIGHT + EVEN);
+    TTI_SFPSTORE(p_sfpu::LREG7, p_sfpu::sfpmem::DEFAULT, ADDR_MOD_7, 0 /* done */, RIGHT + ODD);
+}
+}  // namespace qsr_layernorm_stats
+#endif
 #endif  // TRISC_MATH
 
 // flatten: every helper is inlined into the row loop, so no call or return sits between the instructions issued
@@ -86,13 +143,15 @@ __attribute__((flatten)) void kernel_main() {
     static_assert(DST_ACCUM_MODE, "the statistics slots are exchanged and combined as fp32");
 
     // Valid columns in the last tile of the row (rows after the transpose).
-    constexpr uint32_t last_tile_rows = (W % tile_width) == 0 ? tile_width : W % tile_width;
+    [[maybe_unused]] constexpr uint32_t last_tile_rows = (W % tile_width) == 0 ? tile_width : W % tile_width;
 
     constexpr auto dfb_in = dfb::in;
     constexpr auto dfb_pstat = dfb::pstat;  // this unit's statistics tile, to the relay
     constexpr auto dfb_pall = dfb::pall;    // every unit's statistics tile
     constexpr auto dfb_ex2pe = dfb::ex2pe;  // rstd = 1/sqrt(var + eps), column-oriented
+#ifndef RMSNORM
     constexpr auto dfb_shift = dfb::shift;  // mean * rstd, a whole tile
+#endif
     constexpr auto dfb_out = dfb::out;
 #ifdef FUSE_GAMMA
     constexpr bool do_gamma = true;
@@ -118,7 +177,9 @@ __attribute__((flatten)) void kernel_main() {
     DataflowBuffer pstat(dfb_pstat);
     DataflowBuffer pall(dfb_pall);
     DataflowBuffer ex2pe(dfb_ex2pe);
+#ifndef RMSNORM
     DataflowBuffer shift(dfb_shift);
+#endif
     DataflowBuffer xmm(dfb_xmm);
     DataflowBuffer out(dfb_out);
     DataflowBuffer gamma(dfb_gamma);
@@ -128,8 +189,12 @@ __attribute__((flatten)) void kernel_main() {
     constexpr uint32_t input_dst = 0;
     constexpr uint32_t stats_dst = 1;  // welford_finalize_to_face also writes the variance to the tile after it
 
+#ifdef RMSNORM
+    static_assert(W % tile_width == 0, "the split-row kernel takes whole tiles");
+#else
     // No reciprocal lookup table (size 0): the LLK calculates each 1 / N with SFPU instructions.
     static constexpr std::array<uint32_t, 0> no_lut{};
+#endif
 
     // Source tile of processing position q (shared with the reader and writer).
     [[maybe_unused]] constexpr auto src_of = qsr_layernorm::src_of<Wt, tail>;
@@ -180,11 +245,17 @@ __attribute__((flatten)) void kernel_main() {
         // ------------------------------------------------------------------ pass 1: Welford statistics
         reconfig_data_format_srca(dfb_in);
         transpose_init(dfb_in);
-        welford_init();          // ClearStats: fresh mean / M2 for this row
+#ifdef RMSNORM
+        rmsnorm_sumsq::init();  // fresh sum of squares for this row
+#else
+        welford_init();  // ClearStats: fresh mean / M2 for this row
+#endif
         pack_target(dfb_pstat);  // the packer is idle during pass 1: aimed now, not when the statistics are ready
 
         tile_regs_acquire();
+#ifndef RMSNORM
         uint32_t n = 0;  // samples consumed so far along W (indexes the LLK's 1/(n+1))
+#endif
 
         // The row arrives in chunks of `tail` tiles (one DM0 ISR credit batch): wait for a chunk, fold its
         // tiles, release it. The last chunk is not released: it stays resident for pass A.
@@ -192,6 +263,9 @@ __attribute__((flatten)) void kernel_main() {
             in.wait_front(static_cast<uint16_t>(tail));
             for (uint32_t j = 0; j < tail; ++j) {
                 transpose_tile(dfb_in, j /*itile*/, input_dst);
+#ifdef RMSNORM
+                rmsnorm_sumsq::update(input_dst);
+#else
                 const uint32_t rows = (c + j == Wt - 1) ? last_tile_rows : tile_width;
                 if (rows == tile_width) {
                     welford_update<0 /*reciprocal_size*/>(input_dst, n /*start_idx*/, no_lut);
@@ -200,6 +274,7 @@ __attribute__((flatten)) void kernel_main() {
                         input_dst, n /*start_idx*/, 0 /*start_row*/, rows, no_lut);
                 }
                 n += rows;
+#endif
             }
             if (c + tail < Wt) {
                 in.pop_front(static_cast<uint16_t>(tail));
@@ -208,9 +283,14 @@ __attribute__((flatten)) void kernel_main() {
 
         // This unit's mean and variance (scale 1 / its sample count) as the two slots of stats_dst, out to the
         // relay.
+#ifdef RMSNORM
+        // This unit's raw sum of squares as slot 0 of stats_dst.
+        rmsnorm_sumsq::finalize_to_slot<1>(stats_dst, 0 /*slot*/);
+#else
         welford_finalize_to_face<0 /*reciprocal_size*/>(stats_dst, W - 1 /*scale_idx*/, no_lut);
         MATH((_llk_math_eltwise_unary_sfpu_params_(
             ckernel::sfpu::welfords_exchange_store_var_slot, stats_dst, VectorMode::RC_custom)));
+#endif
         tile_regs_commit();
         pstat.reserve_back(1);
         tile_regs_wait();
@@ -244,6 +324,22 @@ __attribute__((flatten)) void kernel_main() {
             tile_regs_return<DstClient::MATH, DstClient::UNPACK>();
             pall.pop_front(1);
         }
+#ifdef RMSNORM
+        MATH((_llk_math_eltwise_unary_sfpu_params_(
+            qsr_layernorm_stats::combine_rms_to_row<C, W * C, accurate_rsqrt>,
+            0 /*dst_index*/,
+            VectorMode::RC_custom,
+            eps_bits)));
+        transpose_dest_init<DST_ACCUM_MODE>(dfb_in);
+        transpose_dest<DST_ACCUM_MODE>(0);  // rstd: row 0 -> column 0
+        tile_regs_commit();
+
+        ex2pe.reserve_back(1);
+        tile_regs_wait();
+        pack_tile(0, dfb_ex2pe);
+        tile_regs_release();
+        ex2pe.push_back(1);
+#else
         MATH((_llk_math_eltwise_unary_sfpu_params_(
             ckernel::sfpu::welfords_exchange_combine_to_rows<C, accurate_rsqrt>,
             0 /*dst_index*/,
@@ -263,8 +359,10 @@ __attribute__((flatten)) void kernel_main() {
         tile_regs_release();
         ex2pe.push_back(1);
         shift.push_back(1);
+#endif
 
         // ------------------------------------------------------------------ pass A: y = x * rstd - shift
+        // (RMSNORM: y = x * rstd)
         // x unpacks to SrcA; rstd, shift (and beta's tiles when they are added here) share one format and
         // unpack to SrcB, the dest-reuse ops moving DST to SrcA: no format change inside the pass.
         reconfig_data_format(dfb_in, dfb_ex2pe);
@@ -281,15 +379,19 @@ __attribute__((flatten)) void kernel_main() {
                 if (c == 0 && b == 0) {
                     // rstd and shift are still on their way from the packer: the pass's setup is done first.
                     ex2pe.wait_front(1);
+#ifndef RMSNORM
                     shift.wait_front(1);
+#endif
                 }
                 for (uint32_t i = 0; i < blk; ++i) {
                     mul_tiles_bcast_cols(dfb_in, dfb_ex2pe, b + i /*itile0*/, 0 /*itile1*/, i);
                 }
+#ifndef RMSNORM
                 sub_reuse_dest_init<EltwiseBinaryReuseDestType::DEST_TO_SRCA>(dfb_shift);
                 for (uint32_t i = 0; i < blk; ++i) {
                     sub_reuse_dest_tiles<EltwiseBinaryReuseDestType::DEST_TO_SRCA>(dfb_shift, 0 /*itile*/, i);
                 }
+#endif
                 if constexpr (do_beta && !do_gamma) {
                     add_reuse_dest_init<EltwiseBinaryReuseDestType::DEST_TO_SRCA>(dfb_betat);
                     for (uint32_t i = 0; i < blk; ++i) {
@@ -307,7 +409,9 @@ __attribute__((flatten)) void kernel_main() {
             in.pop_front(static_cast<uint16_t>(tail));
         }
         ex2pe.pop_front(1);
+#ifndef RMSNORM
         shift.pop_front(1);
+#endif
 
         // ------------------------------------------------------------------ pass B: out = y * gamma [+ beta]
         // y unpacks to SrcA; gamma and beta's tiles share one format and unpack to SrcB.
