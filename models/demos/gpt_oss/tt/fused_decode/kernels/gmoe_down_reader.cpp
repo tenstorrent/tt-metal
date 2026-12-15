@@ -67,7 +67,7 @@ void kernel_main() {
         cb_push_back(cb, 1);
     }
 
-    // weights of up to DEPTH units in flight (transaction id 1 + slot on both NOCs; slot = unit count % DEPTH: cb_w
+    // weights of up to INFLIGHT units in flight (transaction id 1 + slot on both NOCs; slot = unit count % DEPTH: cb_w
     // holds exactly DEPTH units, fresh at slot 0); an expert's A_g rows are loaded when its first unit's weights are
     // pushed (a whole MAXS-slot block: cb_a never holds a straddling block)
     constexpr uint32_t A_TRID = DEPTH + 1;

@@ -17,10 +17,8 @@
 #include "api/compute/pack.h"
 #include "api/compute/reconfig_data_format.h"
 #include "api/compute/tile_move_copy.h"
-#include "gmoe_swiglu.hpp"
-#ifdef GMOE_GU_GMAJOR
 #include "gmoe_common.hpp"
-#endif
+#include "gmoe_swiglu.hpp"
 
 // GMOE_W_TRANSPOSED: the weight tiles are stored transposed within themselves (the batched dense decode experts in
 // GPTQ, experts/weights.py DenseDecodeExpertWeights.tile_transposed); the matmuls transpose them back on unpack.
@@ -39,7 +37,7 @@ void kernel_main() {
     constexpr uint32_t KT = get_compile_time_arg_val(5);
     constexpr uint32_t NU = get_compile_time_arg_val(6);
     constexpr uint32_t E = 32;
-    constexpr uint32_t GROUP = 4;  // slots per in0 block (gmoe_gu_reader.cpp)
+    constexpr uint32_t GROUP = gmoe::GROUP;  // slots per in0 block (gmoe_gu_reader.cpp)
 
     compute_kernel_hw_startup<SrcOrder::Reverse>(cb_x, cb_w, cb_out);
 
@@ -89,7 +87,7 @@ void kernel_main() {
         for (uint32_t u = u0; u < u1; ++u) {
             uint32_t e, g, j;
             gmoe::fine_unit(p, NU, u, e, g, j);
-            const uint32_t key = e * 64 + g;
+            const uint32_t key = gmoe::group_key(e, g);
             if (key != loaded_key) {
                 if (loaded_key != NONE) {
                     cb_pop_front(cb_x, GROUP * KT);

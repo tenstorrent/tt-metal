@@ -53,6 +53,7 @@ void kernel_main() {
     constexpr uint32_t cb_scr = get_compile_time_arg_val(0);
     constexpr uint32_t RW = get_compile_time_arg_val(1);
     constexpr uint32_t MAX_SLOTS = get_compile_time_arg_val(2);
+    static_assert(MAX_SLOTS % GMOE_XG_R == 0);  // (X_g's slots dealt over its core rows: gmoe::xg_row)
     constexpr uint32_t NCORES = get_compile_time_arg_val(3);
     constexpr uint32_t SEM_ARRIVE = get_compile_time_arg_val(4);
     constexpr uint32_t SEM_GO = get_compile_time_arg_val(5);

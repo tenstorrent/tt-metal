@@ -10,16 +10,16 @@ each expert's routed rows are grouped into 32-row slots and only those are compu
 
   route   (fused_decode/kernels/gmoe_route.cpp): from the router's logits (dflash/batched.py _ResNorm), every row's
           routed experts (top-4, the 5th on a BF16 tie at the 4th logit, as the dense router), their softmax weights,
-          and the plan: expert e's rows fill slots base[e] .. base[e] + ceil(count_e / 32) - 1 (at most 72 slots);
-          writes P1T [72 x 32, 256] (one-hot gather), Pw [256, 72 x 32] (the routing weights, the combine; its last
-          slot the down bias's) and the slot table [tiles[E], base[E]]; copies the layer's down bias rows into Y_g's
-          last slot;
+          and the plan: expert e's rows fill slots base[e] .. base[e] + ceil(count_e / 32) - 1 (at most S slots,
+          max_slots: 72 up to 256 rows); writes P1T [S x 32, rows] (one-hot gather), Pw [rows, S x 32] (the routing
+          weights, the combine; its last slot the down bias's) and the slot table [tiles[E], base[E]]; copies the
+          layer's down bias rows into Y_g's last slot;
   gather  X_g = P1T x  (a matmul; one-hot at HiFi2 is an exact copy), block sharded as the gate|up reader loads it;
   gate_up (gmoe_gu_*.cpp): per (expert, column tile) the expert's slots x its gate / up columns + bias + SwiGLU ->
-          A_g [72 x 32, 23 x 32] (the expert's 23 local column tiles; its 16 padded columns are 0: zero weights and
+          A_g [S x 32, 23 x 32] (the expert's 23 local column tiles; its 16 padded columns are 0: zero weights and
           bias, and the SwiGLU of 0 is 0);
   down    (gmoe_down_*.cpp): per (expert, output column tile) A_g's slots x the expert's 23 down K tiles -> Y_g
-          [72 x 32, hidden] BFP8 (the padded K rows are zero);
+          [S x 32, hidden] BFP8 (the padded K rows are zero);
   combine out = Pw Y_g (each row's 4-5 expert outputs, weighted, plus the weighted down biases; a matmul).
 
 The grouped matmuls read the slot table and spread their (expert, column) units over the cores by cost (weight read +
@@ -59,7 +59,7 @@ def xg_rows(slots):
     return 10 if slots % 10 == 0 else 8
 
 
-GROUP = 4  # gate|up in0 block (slots)
+GROUP = 4  # gate|up in0 block (slots; gmoe::GROUP, static_asserted in gmoe_gu_reader.cpp)
 # Timed with the routing tables of all 24 layers of a real run injected: fewer outstanding DRAM reads are faster
 # (congestion): gate|up 1 unit in flight (vs 3: 240 -> 224 us per layer at 3 pages), down 2 (vs 6: 92 -> 86 us);
 # gate|up buffers 2 units (its compute overlaps the next unit's reads, still 1 in flight: 243 -> 237 us at 512 rows; 3
@@ -94,7 +94,7 @@ class GroupedMoE:
         """moe: per layer dict(gate, up [hidden, E x 736] BFP4, down [E x 736, hidden] BFP4, gate_bias / up_bias
         [1, E x 736], down_bias [E, hidden], optional tile_transposed: gate / up / down in transposed tiles,
         DenseDecodeExpertWeights.tile_transposed) on DRAM (BatchedVerify.moe); gate / up / down are only read here.
-        rows: the routed pass's rows (32 .. 256, a multiple of 32). share: another GroupedMoE whose relaid weights and
+        rows: the routed pass's rows (32 .. 1024, a multiple of 32). share: another GroupedMoE whose relaid weights and
         rows-independent buffers (table, A_g, Y_g) this one uses (passes of different row counts, run one at a time)."""
         assert rows % TILE == 0 and TILE <= rows <= 1024
         self.mesh, self.hidden, self.rows = mesh, hidden, rows
@@ -292,7 +292,7 @@ class GroupedMoE:
         ttnn.generic_op(io, ttnn.ProgramDescriptor(kernels=[k], semaphores=sems, cbs=cbs))
 
     def gather(self, x8):
-        """x8: [1, 1, rows, hidden] BFP8 -> X_g [1, 1, 72 x 32, hidden] BFP8 (L1, block sharded)."""
+        """x8: [1, 1, rows, hidden] BFP8 -> X_g [1, 1, S x 32, hidden] BFP8 (L1, block sharded)."""
         return ttnn.matmul(self.p1t, x8, program_config=self.gather_pc, compute_kernel_config=self.ck_hifi2,
                            dtype=ttnn.bfloat8_b, memory_config=self.xg_mc)  # fmt: skip
 
@@ -330,7 +330,7 @@ class GroupedMoE:
             ttnn.KernelDescriptor(
                 kernel_source=str(KERNEL_DIR / "gmoe_gu_reader.cpp"), core_ranges=cores, compile_time_args=rct,
                 runtime_args=[], common_runtime_args=rca,
-                defines=[("GMOE_DEPTH", str(GU_DEPTH)), ("GMOE_INFLIGHT", str(GU_INFLIGHT)),
+                defines=[("GMOE_DEPTH", str(GU_DEPTH)), ("GMOE_INFLIGHT", str(GU_INFLIGHT)), ("GMOE_GROUP", str(GROUP)),
                          ("GMOE_SPLIT", str(GU_SPLIT)), ("GMOE_XG_ARG", str(xg_arg)), ("GMOE_XG_SX", "10"),
                          ("GMOE_XG_RS", str(self.S // self.xr)), ("GMOE_XG_R", str(self.xr))]
                 + gmajor + mcast,

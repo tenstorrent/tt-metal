@@ -5,8 +5,9 @@
 // (expert e, local column tile j of 23); per unit the expert's slot rows of X_g (all K tiles, once per expert while
 // they fit 4 slots, else per 4-slot group per unit), the gate and up column tiles of global column tile(e, j)
 // interleaved [k][gate, up] (the relaid weights, gmoe_relayout.cpp: GMOE_SPLIT consecutive pages in consecutive DRAM
-// banks, alternating NOCs), and the two column tiles of the 32-row gate / up bias; GMOE_DEPTH units buffered, their
-// reads in flight together (dynamic NOC mode).
+// banks, alternating NOCs), and the two column tiles of the 32-row gate / up bias; GMOE_DEPTH units buffered,
+// GMOE_INFLIGHT of them with reads in flight (dynamic NOC mode). GMOE_GU_GMAJOR (512 / 1024-row passes): fine units
+// (expert, slot group, column tile), each loading its group's in0 block when the (expert, group) changes.
 //
 // GMOE_GU_MCAST: a core's first in0 block (a slot group's; expert units: a small expert's) multicast by the first
 // core of the run of cores starting with it (gmoe_mcast.hpp) instead of every core reading it from X_g; later blocks
@@ -50,7 +51,8 @@ void kernel_main() {
     constexpr uint32_t x_tile = 1088;       // BFP8_b
     constexpr uint32_t w_tile = 576;        // BFP4_b
     constexpr uint32_t b_tile = 2048;       // BF16
-    constexpr uint32_t GROUP = 4;           // slots per in0 load
+    constexpr uint32_t GROUP = gmoe::GROUP;  // slots per in0 load
+    static_assert(GMOE_GROUP == GROUP);      // (grouped_moe.py GROUP sizes cb_x: one block)
     constexpr uint32_t DEPTH = GMOE_DEPTH;  // units buffered (cb_w)
 #ifndef GMOE_INFLIGHT
 #define GMOE_INFLIGHT GMOE_DEPTH
@@ -91,8 +93,8 @@ void kernel_main() {
 
 #ifdef GMOE_GU_MCAST
     // this core's first block by multicast (gmoe_mcast.hpp; mc_key: its key). Fine units: the block of the first unit's
-    // slot group (key e * 64 + g); expert units: the first routed expert's block if it has at most GROUP slots (key e;
-    // a larger expert's blocks are read per unit)
+    // slot group (key gmoe::group_key(e, g)); expert units: the first routed expert's block if it has at most GROUP
+    // slots (key e; a larger expert's blocks are read per unit)
     uint32_t mc_key = 0xFFFFFFFFu;
     gmoe::McastRole mc;
 #ifdef GMOE_GU_GMAJOR
@@ -105,7 +107,7 @@ void kernel_main() {
             gmoe::unit_range_fine(p, NU, WC, CC, k, NC, a, b);
             return a < b && a >= ug0 && a < ug1;
         });
-        mc_key = e * 64 + g;
+        mc_key = gmoe::group_key(e, g);
     }
 #else
     // core k's first routed unit's expert (E: none)
@@ -138,10 +140,10 @@ void kernel_main() {
         // bits); 4 slots' 360 reads under one id wrapped it, and the wait returned before every tile had landed
         noc_async_read_set_trid(X_TRID, 0);
         noc_async_read_set_trid(X_TRID, 1);
-        // X_g block sharded over a GMOE_XG_SX x GMOE_XG_SY core grid (the gather matmul's own output): slot s's row
-        // tile is row s % RS of the shards of core row s / RS, its KT tiles KT / SX contiguous tiles in each core of
-        // that row (common args GMOE_XG_ARG..: the grid's NOC x per column, then NOC y per row): SX reads per slot,
-        // half on each NOC
+        // X_g block sharded over a GMOE_XG_SX x GMOE_XG_R core grid (the gather matmul's own output): slot s0 + i is
+        // X_g row tile s = xg_row(s0 + i), row s % RS of the shards of core row s / RS, its KT tiles KT / SX contiguous
+        // tiles in each core of that row (common args GMOE_XG_ARG..: the grid's NOC x per column, then NOC y per
+        // row): SX reads per slot, half on each NOC
         constexpr uint32_t SX = GMOE_XG_SX, CS = KT / SX, RS = GMOE_XG_RS;
         for (uint32_t i = 0; i < n; ++i) {
             const uint32_t s = gmoe::xg_row(s0 + i, GMOE_XG_R * RS, GMOE_XG_R);  // (X_g's row tile of slot s0 + i)
@@ -167,13 +169,13 @@ void kernel_main() {
 #endif
         cb_push_back(cb_x, GROUP * KT);
     };
-    // weights + bias of up to DEPTH units in flight (transaction id 1 + slot on both NOCs; slot = unit count % DEPTH:
-    // the CBs hold exactly DEPTH units, fresh at slot 0); a unit's in0 rows are loaded when its weights are pushed
-    // (loading them at issue could block on cb_x while the compute waits for those weights)
+    // weights + bias of up to INFLIGHT units in flight (transaction id 1 + slot on both NOCs; slot = unit count %
+    // DEPTH: the CBs hold exactly DEPTH units, fresh at slot 0); a unit's in0 rows are loaded when its weights are
+    // pushed (loading them at issue could block on cb_x while the compute waits for those weights)
     constexpr uint32_t PW = 2 * KT;  // weight tiles per unit
     const uint32_t wbase = get_write_ptr(cb_w), bbase = get_write_ptr(cb_b);
     uint32_t ring[DEPTH];
-    uint32_t issued = 0, pushed = 0, loaded = gmoe::E;
+    uint32_t issued = 0, pushed = 0;
 #ifdef GMOE_GU_GMAJOR
     // fine units (512 / 1024-row passes): every unit is at most GROUP slots (one in0 block), loaded when its (expert,
     // group) changes, as a small expert's block below
@@ -183,7 +185,7 @@ void kernel_main() {
         const uint32_t slot = pushed % DEPTH, u = ring[slot];
         uint32_t e, g, j;
         gmoe::fine_unit(p, NU, u, e, g, j);
-        const uint32_t key = e * 64 + g;
+        const uint32_t key = gmoe::group_key(e, g);
         if (key != loaded_key) {
 #ifdef GMOE_GU_MCAST
             if (key == mc_key && mc.follow) {
@@ -203,6 +205,7 @@ void kernel_main() {
         ++pushed;
     };
 #else
+    uint32_t loaded = gmoe::E;  // the expert whose single block cb_x holds (gmoe::E: none)
     auto push_one = [&]() {
         const uint32_t slot = pushed % DEPTH, u = ring[slot];
         const uint32_t e = u / NU, m = p.tiles[e];

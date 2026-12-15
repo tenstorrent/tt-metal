@@ -10,6 +10,9 @@ programs on identical rings, so any difference is a device-side race), and logs 
 The replicas share the kernel cache. The first replica runs alone first, so that the programs are compiled once
 (GALAXY_DP_WARM=0 skips it); GALAXY_DP_REPLICAS limits the number of replicas.
 
+Run by hand on a Galaxy: no CI workflow runs it (CI has no Blackhole Galaxy gpt-oss job; tests/test_dflash_batched.py
+runs on QuietBox 2 there). Off a Galaxy it skips.
+
     pytest models/demos/gpt_oss/tests/test_dflash_galaxy_dp.py -k users_32
 """
 
@@ -26,13 +29,13 @@ from loguru import logger
 from models.demos.gpt_oss.demo import galaxy_dp
 
 BATCHED_TEST = Path(__file__).parent / "test_dflash_batched.py"
-RESULT_ENV = "DFLASH_BATCHED_RESULT"  # (test_dflash_batched.RESULT_ENV, not imported: the parent opens no device)
-BARRIER_ENV = "DFLASH_BATCHED_BARRIER"  # (test_dflash_batched.BARRIER_ENV)
+RESULT_ENV, BARRIER_ENV = galaxy_dp.RESULT_ENV, galaxy_dp.BARRIER_ENV  # (shared with test_dflash_batched)
 MIN_OVERLAP = 0.9  # the replicas' common timed interval / their longest timed window (else a warning)
 
 
 def galaxy_rings():
-    """(The Galaxy's 2 x 2 rings, {chip: PCI address}), or skip (not a Blackhole Galaxy / no tt_umd)."""
+    """(The Galaxy's 2 x 2 rings, {chip: PCI address}); skips when this is not a Blackhole Galaxy (no tt_umd / no
+    devices / not 32 Blackhole chips) and fails when a Blackhole Galaxy does not tile into rings (a dead link, say)."""
     try:
         cluster = galaxy_dp.discover_cluster()
     except (ImportError, RuntimeError) as e:  # (no tt_umd bindings / no devices; any other error fails the test)
@@ -41,11 +44,9 @@ def galaxy_rings():
     if len(chips) != 32 or str(cluster.get_arch(next(iter(chips)))).split(".")[-1].upper() != "BLACKHOLE":
         pytest.skip("data-parallel DFlash runs on a Blackhole Galaxy (32 chips)")
     rings = galaxy_dp.find_rings(galaxy_dp.chip_links(cluster))
-    if not rings:
-        pytest.skip("the Galaxy's chips do not tile into 2 x 2 rings with 2 links per edge")
+    assert rings, "the Galaxy's chips do not tile into 2 x 2 rings with 2 links per edge (a dead Ethernet link?)"
     bdfs = galaxy_dp.chip_bdfs(cluster)
-    if not all(c in bdfs for r in rings for c in r):
-        pytest.skip("not every chip is on PCIe (TT_VISIBLE_DEVICES selects the replicas' chips by PCI address)")
+    assert all(c in bdfs for r in rings for c in r), "not every chip has a PCI address (TT_VISIBLE_DEVICES needs one)"
     return rings, bdfs
 
 
@@ -66,13 +67,16 @@ def run_replicas(rings, cpus, bdfs, users, out_dir):
             with open(log, "w") as f:
                 procs.append((subprocess.Popen(cmd, env=env, stdout=f, stderr=subprocess.STDOUT,
                                                preexec_fn=galaxy_dp.pin(share)), log))  # fmt: skip
-        # all replicas at once: a failed one stops the rest (finally below) instead of leaving them at the barrier
+        # all replicas at once: a failed one stops the rest (finally below) instead of leaving them at the barrier; so
+        # does one that exits 0 without a result (it skipped, so it never reaches the barrier)
         while True:
             rcs = [p.poll() for p, _ in procs]
             for i, rc in enumerate(rcs):
-                if rc not in (None, 0):
+                if rc not in (None, 0) or (rc == 0 and not (out_dir / f"replica{i}.json").exists()):
                     tail = procs[i][1].read_text()[-4000:]
-                    raise RuntimeError(f"replica {i} on {rings[i]} exited with {rc}:\n{tail}")
+                    raise RuntimeError(
+                        f"replica {i} on {rings[i]} exited with {rc}{'' if rc else ' without a result'}:\n{tail}"
+                    )
             if all(rc is not None for rc in rcs):
                 break
             time.sleep(0.5)

@@ -88,7 +88,7 @@ def test_cpu_shares(expect_error):
     shares = galaxy_dp.cpu_shares(8, cpus=range(64, 0, -1))
     assert shares == [list(range(1 + 8 * i, 9 + 8 * i)) for i in range(8)]
     assert galaxy_dp.cpu_shares(3, cpus=range(8)) == [[0, 1], [2, 3], [4, 5]]
-    with expect_error(AssertionError, "4 cores for 8 replicas"):
+    with expect_error(ValueError, "4 cores for 8 replicas"):
         galaxy_dp.cpu_shares(8, cpus=range(4))
 
 
@@ -100,8 +100,11 @@ def test_replica_env_selects_the_ring_by_pci_address():
     env = galaxy_dp.replica_env([4, 5, 6, 7], [8, 9, 10, 11], bdfs, base_env=base, tt_metal_home="/tt")
     assert env["TT_VISIBLE_DEVICES"] == "0000:bd:00.0,0000:bc:00.0,0000:bb:00.0,0000:ba:00.0"
     assert env["TT_MESH_GRAPH_DESC_PATH"] == f"/tt/{galaxy_dp.MESH_GRAPH_DESCRIPTOR}"
-    assert env["OMP_NUM_THREADS"] == env["MKL_NUM_THREADS"] == env["TORCH_NUM_THREADS"] == "4"
+    assert env["OMP_NUM_THREADS"] == env["MKL_NUM_THREADS"] == "4"
+    assert env["GPT_OSS_RELEASE_DEFAULTS"] == "1"  # (a QuietBox 2's release settings, as on a P300_X2 cluster)
     assert env["PATH"] == "/bin" and base["TT_VISIBLE_DEVICES"] == "0,1,2,3"  # (the base environment is not changed)
+    off = galaxy_dp.replica_env([4, 5, 6, 7], [8], bdfs, base_env={"GPT_OSS_RELEASE_DEFAULTS": "0"}, tt_metal_home="/")
+    assert off["GPT_OSS_RELEASE_DEFAULTS"] == "0"  # (an explicit setting is kept)
 
 
 def test_discover_cluster_closes_the_discovered_chips(monkeypatch):
