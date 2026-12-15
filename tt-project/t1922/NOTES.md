@@ -18,22 +18,20 @@ Flash on ex1: the plain start-picture kind against the reference kind, one broke
 - Chain state: tt-project/t1922/broker/ (ps-f6-x483329.job, .rec, .probe, .sends).
 - Expected start-noise hashes (job 368): seed 42 video 86f4a49fd5b0211e64e8, seed 43 video bf2f6280ec4b79603aa1.
 
+## Result (run 7562, 17:27 PST 12-14)
+Broker job 405 on yyz2-d30u08 (tag ps-f6-x483329, one send, rc 0), three clips written and fetched; rows in
+/home/smarton/fasth3/data/t1918/t1922/rows.md and rows.json, sheet look-all.png, strips dense-*.png.
+All three clips: noise hook on, video and first-picture noise hashes equal to the reference kind's at the same seed.
+Class by the look, RULE.txt as written:
+- plain-s42: PUSH-IN, frames 4-45 (frame 0 against 22/40/80/120: 72.0/70.7/69.3/68.9; peak 31.4 at 30).
+- plain-s43: CUT, hard, at frame 37, to a close-up of the mascot (8.1/76.3/78.0/78.9; peak 78.7 at 37).
+- ref-novoice-s43: CUT, a dissolve over frames 35-46, to a medium shot of mascot and car (7.4/37.2/66.5/66.7; peak 8.4 at 46).
+Reading: rule a (both plain clips leave): leaving the wide shot does not need the reference kind. Rule d: at seed 43
+the class (CUT) does not need the voice. Rule e: seed 42 both kinds PUSH-IN (plain earlier and faster), seed 43 both CUT.
+Limit found in the logs: with MINIMAX_H3_PROMPT_KEYFRAMES=1 the plain kind also encodes the start picture in the
+prompt (1289 presentation tokens, 1008 vision, "1 keyframe(s)"); the plain kind without that key was not run.
+Notes sent: FIRST, ROWS, replies ebd44cca78751474 (ltx-rt-mac), 0e8768b4ca884716 and 51193e7a39fffd8a (serving); texts in notes/.
+
 ## Next step
-State at 17:20 PST 12-14 (run 7562):
-- Sent: broker job 405 on yyz2-d30u08, tag ps-f6-x483329, 17:13 PST, by the detached chain `t1922-chainb`
-  (log and .rc in tt-project/state/runs/7562/; launched with `--step none`: the first wrapper `t1922-chain` waited on
-  blx04's occupancy and was stopped by me before it sent anything). Machine ledger entry #10698 (files on the box).
-- Sums lists job1922.sha256 and box.sha256, and the rows script rows1922.py, are in this folder.
-- Order o945 (17:15 PST) is task 1925's: nothing of it is mine.
-Left:
-1. Chain ended (`CHAIN DONE rc=0` at the end of t1922-chainb.log): look at broker/ps-f6-x483329.rec (RC line) and
-   .sends (more than one send is said in the rows). A failed job: its last 20 log lines and first error line first.
-2. `tt-project/harness/bin/fasth3-cpu /home/smarton/fasth3/tt-metal/python_env/bin/python tt-project/t1922/rows1922.py`
-   -> /home/smarton/fasth3/data/t1918/t1922/rows.md, rows.json, look-all.png; open look-all.png and the dense-*.png
-   strips of the three new clips; class each by RULE.txt as it is written (never rewrite it).
-3. Notes: `FIRST:` and `ROWS flash start-picture split:` (each under 900 characters, PST), the rows as replies to
-   e507442db34a726d (ltx-rt-mac), 3c9a6a880bf53886 and 95a5310762c5ba02 (serving; with the steps at 18 / 22 / 26 and
-   frame 0 against 22 and 40), each ending `[Authored by AI]`.
-4. result.json in the run folder of the run that finishes: message (the look, rows, reading), cells plain-s42,
-   plain-s43, ref-novoice-s43, no_push, ledger #10698. Not finished: `waiting`, wake_tier standard, retry_when
-   `/home/smarton/fasth3/tt-metal/tt-project/harness/bin/ttp detach --check /home/smarton/fasth3/tt-metal/tt-project/state/runs/7562/t1922-chainb.rc`.
+None for this task: hand-off written. No further device job on this question without ltx-rt-mac's or the owner's
+agent's word. Files on the box stay under machine ledger entry #10698 (expires in 7 days).

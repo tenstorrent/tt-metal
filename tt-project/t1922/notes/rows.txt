@@ -1,0 +1,6 @@
+ROWS flash start-picture split: per clip: frame 0 against 22/40/80/120 (grey levels); step at 18/22/26; frames with step >= 4; peak step (frame); look.
+plain-s42 (plain kind): 72.0/70.7/69.3/68.9; 22.8/26.4/27.6; 4-45; 31.4 (30); push-in.
+plain-s43 (plain kind): 8.1/76.3/78.0/78.9; 0.5/0.5/0.5; 37-107, 21 frames; 78.7 (37); hard cut at 37.
+ref-novoice-s43 (reference kind): 7.4/37.2/66.5/66.7; 0.5/0.6/0.5; 35-46; 8.4 (46); dissolve 35-46.
+Of record: no-voice s42: 25.4/49.8/67.6/67.5; 4.8/7.7/10.5; 17-72; 20.4 (50); push-in. served-job s42: 25.1/45.9/65.3/66.4; 4.3/6.6/8.7; 17-87; 16.8 (58); push-in. seed-43 (voice): 5.7/8.1/65.0/64.4; 0.5/0.5/0.5; 49; 64.8 (49); hard cut.
+Start noise equal to the reference kind's at the same seed in all three clips. Table and sheet on blx04: /home/smarton/fasth3/data/t1918/t1922/rows.md, look-all.png.

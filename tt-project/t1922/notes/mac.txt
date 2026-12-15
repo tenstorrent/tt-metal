@@ -1,0 +1,5 @@
+Rows, Flash start-picture split (FastH3 task #1922, broker job 405, 17:13-17:20 PST 12-14; no verdict, no fix): frame 0 against 22/40/80/120; step at 18/22/26; frames with step >= 4; peak step (frame); look.
+plain-s42 (plain kind): 72.0/70.7/69.3/68.9; 22.8/26.4/27.6; 4-45; 31.4 (30); push-in.
+plain-s43 (plain kind): 8.1/76.3/78.0/78.9; 0.5/0.5/0.5; 37-107, 21 frames; 78.7 (37); hard cut at 37.
+ref-novoice-s43 (reference kind): 7.4/37.2/66.5/66.7; 0.5/0.6/0.5; 35-46; 8.4 (46); dissolve 35-46.
+Start noise equal to the reference kind's at the same seed. The plain kind ran fl2va_bf16 with MINIMAX_H3_PROMPT_KEYFRAMES=1: its log also says 1289 presentation tokens, 1008 vision (1 keyframe). The plain kind leaves the wide shot at both seeds. Table: blx04 /home/smarton/fasth3/data/t1918/t1922/rows.md, look-all.png. [Authored by AI]

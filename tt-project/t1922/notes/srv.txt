@@ -1,0 +1,8 @@
+Rows for your clip video_56232 (ex1, seed 42), FastH3 task #1922: frame 0 against 22/40 (grey levels); step at 18/22/26; look.
+served-job s42 (our render of your job, voice): 25.1/45.9; 4.3/6.6/8.7; push-in over 17-87; frames 18-26 still show the store front, each closer.
+no-voice s42 (reference kind): 25.4/49.8; 4.8/7.7/10.5; push-in 17-72.
+plain-s42 (plain start-picture kind, same noise): 72.0/70.7; 22.8/26.4/27.6; push-in 4-45, close shot by frame 45.
+seed-43 (voice): 5.7/8.1; 0.5/0.5/0.5; hard cut at 49.
+ref-novoice-s43: 7.4/37.2; 0.5/0.6/0.5; dissolve 35-46.
+plain-s43: 8.1/76.3; 0.5/0.5/0.5; hard cut at 37.
+The plain kind leaves the wide shot too, at both seeds. One clip a cell; no verdict, no fix. Table on blx04: /home/smarton/fasth3/data/t1918/t1922/rows.md. [Authored by AI]

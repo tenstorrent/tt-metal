@@ -1,0 +1,9 @@
+| clip | kind | seed | weights | packed | start noise = reference kind's at this seed (video / first-picture rows) | frame 0 against 22 / 40 / 80 / 120 | step at 18 / 22 / 26 | frames with step >= 4 | peak step (frame) | row word |
+|---|---|---|---|---|---|---|---|---|---|---|
+| served-job | reference + voice (serving's job) | 42 | ref2va_bf16 | 76168 -> 76800 | yes / yes (hooked True, 86f4a49fd5b0) | 25.1 / 45.9 / 65.3 / 66.4 | 4.3 / 6.6 / 8.7 | 17-87 (71 frames) | 16.77 (58) | ends as far from the start as served-job |
+| no-voice | reference, no voice | 42 | ref2va_bf16 | 75683 -> 75776 | yes / yes (hooked True, 86f4a49fd5b0) | 25.4 / 49.8 / 67.6 / 67.5 | 4.8 / 7.7 / 10.5 | 17-72 (56 frames) | 20.36 (50) | ends as far from the start as served-job |
+| plain-s42 | plain start picture | 42 | fl2va_bf16 | 75683 -> 75776 | yes / yes (hooked True, 86f4a49fd5b0) | 72.0 / 70.7 / 69.3 / 68.9 | 22.8 / 26.4 / 27.6 | 4-45 (42 frames) | 31.35 (30) | ends as far from the start as served-job |
+| seed-43 | reference + voice (serving's job) | 43 | ref2va_bf16 | 76168 -> 76800 | yes / yes (hooked True, bf2f6280ec4b) | 5.7 / 8.1 / 65.0 / 64.4 | 0.5 / 0.5 / 0.5 | 49-49 (1 frames) | 64.76 (49) | ends as far from the start as served-job |
+| ref-novoice-s43 | reference, no voice | 43 | ref2va_bf16 | 75683 -> 75776 | yes / yes (hooked True, bf2f6280ec4b) | 7.4 / 37.2 / 66.5 / 66.7 | 0.5 / 0.6 / 0.5 | 35-46 (12 frames) | 8.41 (46) | ends as far from the start as served-job |
+| plain-s43 | plain start picture | 43 | fl2va_bf16 | 75683 -> 75776 | yes / yes (hooked True, bf2f6280ec4b) | 8.1 / 76.3 / 78.0 / 78.9 | 0.5 / 0.5 / 0.5 | 37-107 (21 frames) | 78.66 (37) | ends as far from the start as served-job |
+| other-voice | reference + another voice | 42 | ref2va_bf16 | 76168 -> 76800 | yes / yes (hooked True, 86f4a49fd5b0) | 29.6 / 47.6 / 63.4 / 64.2 | 6.4 / 8.8 / 11.1 | 14-80 (67 frames) | 21.2 (52) | ends as far from the start as served-job |
