@@ -42,7 +42,7 @@ def test_free_other_plans_keeps_the_request_layout():
         return types.SimpleNamespace(deallocate=lambda: freed.append(name))
 
     pipeline = object.__new__(Flux3KleinPipeline)
-    pipeline._traces = {}
+    pipeline._tracers = {}
     pipeline._transformer_states = OrderedDict(
         [(key(65536, 1024), state("same")), (key(4096, 1024), state("image")), (key(65536, 256), state("cond"))]
     )
