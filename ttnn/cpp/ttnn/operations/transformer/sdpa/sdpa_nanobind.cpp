@@ -197,7 +197,8 @@ ttnn::Tensor sparse_ring_sdpa_wrapper(
     uint32_t block_size,
     std::optional<uint32_t> q_blocks_per_pass,
     const std::optional<ttnn::Tensor>& block_counts,
-    const std::optional<ttnn::Tensor>& logical_n_tensor) {
+    const std::optional<ttnn::Tensor>& logical_n_tensor,
+    uint32_t mask_block_factor) {
     return ttnn::transformer::sparse_ring_sdpa(
         input_tensor_q,
         input_tensor_k,
@@ -224,7 +225,8 @@ ttnn::Tensor sparse_ring_sdpa_wrapper(
         block_size,
         q_blocks_per_pass,
         block_counts,
-        logical_n_tensor);
+        logical_n_tensor,
+        mask_block_factor);
 }
 
 std::tuple<ttnn::Tensor, ttnn::Tensor, ttnn::Tensor> exp_ring_joint_scaled_dot_product_attention_wrapper(
@@ -928,7 +930,10 @@ void bind_sdpa(nb::module_& mod) {
             persistent_output_buffer_v (ttnn.Tensor): gathered V buffer.
             logical_n (int): logical (unpadded) global sequence length.
             program_config (ttnn.SDPAProgramConfig): q_chunk_size must equal block_size; k_chunk_size sets the K/V
-                piece size and must be a multiple of block_size.
+                piece size and must be a multiple of block_size. k_chunk_size None (the default, unset): the op
+                derives it, the smallest multiple of block_size that fits the per-device rows in 128 pieces, at least
+                256 rows. With logical_n_tensor it is derived per call on device from the call's rows, under a ceiling
+                derived from the gathered capacity (which sizes the buffers); requires kept blocks only.
             scale (float, optional): defaults to D to the power of -0.5.
             compute_kernel_config (ttnn.DeviceComputeKernelConfig, optional).
             dim (int): all-gather dimension; must be the sequence dimension (2 or -2).
@@ -950,8 +955,18 @@ void bind_sdpa(nb::module_& mod) {
                 tails.
             logical_n_tensor (ttnn.Tensor, optional): [1, 1, 1, 1] uint32 in DRAM, replicated: the logical length,
                 read on device at every call (and trace replay), so the host may rewrite it in place
-                (ttnn.copy_host_to_device_tensor) between calls. logical_n is then only a placeholder and leaves the
-                program cache key: one program serves every length of the padded shape. Defaults to None.
+                (ttnn.copy_host_to_device_tensor) between calls. logical_n is then only a placeholder. The per-device
+                rows N/ring_size are then a runtime quantity too: neither the length nor the rows are in the program
+                cache key, so one program serves every length and every row count whose K/V fits the gathered
+                buffers (their capacity); a cache hit at a new row count rewrites the row-derived runtime args.
+                Requires interleaved Q/K/V with no padding past their rows (a multiple of 32), more than one head
+                per device, a gathered capacity of ring_size x a multiple of 32 rows, at most 128 K pieces per shard,
+                and block_mask, block_counts and pooled K/V laid out at one nb_pad for every row count (the
+                capacity's): blocks of a shard at or past its runtime block count are padding. Defaults to None.
+            mask_block_factor (int): F in {1, 2, 4}: each block_mask entry covers F x F blocks, F consecutive local
+                Q blocks by F consecutive K blocks of one shard (e.g. VSA's 128-token tiles: F = 2). block_mask is
+                then [1, H, nqb_pad / F, ring_size * nb_pad / F]: entry [0, h, qb // F, s * nb_pad / F + b // F];
+                block_counts stay per block. Kept blocks only: pooled_k / pooled_v must be omitted. Defaults to 1.
 
         Returns:
             ttnn.Tensor: [1, H, N/ring_size, D], same layout as input_tensor_q.
@@ -982,7 +997,8 @@ void bind_sdpa(nb::module_& mod) {
         nb::arg("block_size") = 64,
         nb::arg("q_blocks_per_pass") = nb::none(),
         nb::arg("block_counts").noconvert() = nb::none(),
-        nb::arg("logical_n_tensor").noconvert() = nb::none());
+        nb::arg("logical_n_tensor").noconvert() = nb::none(),
+        nb::arg("mask_block_factor") = 1);
 
     const auto* const ring_mla_doc = R"doc(
         Causal Ring MLA attention over a single KV tensor.
