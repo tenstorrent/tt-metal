@@ -730,3 +730,66 @@ def test_layer_build_qsa_lanes_and_gdn_k(monkeypatch, expect_error):
         ("c", {}),
         ("c", {"k": 4}),
     ]  # the k = 2 / 3 path calls the shard exactly as before
+
+
+# ---- the G1 runner's pieces on the fake device (tests/perf/wide/g1_run.py) -------------------------------------------------------------------------------------
+def g1_run():
+    import importlib.util
+    from pathlib import Path
+
+    p = Path(__file__).parent / "perf" / "wide" / "g1_run.py"
+    spec = importlib.util.spec_from_file_location("g1_run_under_test", p)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+@pytest.mark.parametrize("W", [4, 5, 6, 8])
+def test_g1_oracle_hook_sweeps_every_advance_and_keeps_the_greedy_ids(W):
+    g1 = g1_run()
+    B, K, n = 4, W - 1, 160
+    m = make_model(B, W)
+    prompts = prompts_of(B, 16, seed=W)
+    ref = [greedy(p, n + 2 * W) for p in prompts]
+    res = m.generate_wide(prompts, n, draft_hook=g1.oracle_hook(ref, B, K, vocab=1000))
+    assert res.tokens == [r[:n] for r in ref]
+    hist = g1.advance_histogram(res.rounds, W)
+    assert len(hist) == W and all(hist), hist  # advances 1 .. W all occur
+    assert g1.compare_tokens(res.tokens, ref, n)["ok"]
+
+
+def stamped(m, W, n=60, hook=None):
+    B = m.B
+    stamps, launch = [], []
+    prompts = prompts_of(B, 8)
+    res = m.generate_wide(
+        prompts, n, draft_hook=hook, on_round=lambda r, ro: (stamps.append(len(stamps)), launch.append(ro.wall_s))
+    )
+    return res, stamps, launch
+
+
+def test_round_us_and_stage_us_replay_the_captured_traces(expect_error):
+    B, W = 4, 8
+    m = make_model(B, W, widths=(4, 8), trace=True, check_pos=False)
+    m.stages = [SimpleNamespace(name=n, key=lambda ctx, n=n: (n, ctx.gdn_phase, None)) for n in ("A", "P", "B")]
+    with expect_error(KeyError, "not captured"):
+        m.round_us(8)
+    pos = np.zeros(B, dtype=np.int64)
+    for w in (4, 8):
+        m.round_wide(torch.zeros(B, dtype=torch.int64), torch.zeros(B, w - 1, dtype=torch.int64), pos, width=w)
+        m.commit_wide(pos, np.ones(B, dtype=np.int64))
+        for st in m.stages:  # what the real ``_run_stage`` stores on its first call at this width
+            m._traces[st.key(mtp_wide.StepCtx(0, w, w))] = (("stage", st.name, w), None)
+    m.driver.replays.clear()
+    rnd, com, rnd_min, com_min = m.round_us(8, reps=3, windows=2, with_min=True)
+    assert rnd >= rnd_min >= 0 and com >= com_min >= 0
+    stage_replays = [h for h in m.driver.replays if h[0] == "stage"]
+    assert len(stage_replays) == 3 * 2 * 3 and {h[2] for h in stage_replays} == {
+        8
+    }  # reps x windows x stages, width 8 only
+    assert m.driver.replays.count(m._cm[8]) == 3 * 2 and m._cm[4] not in m.driver.replays
+    m.driver.replays.clear()
+    per = m.stage_us(4, reps=2, windows=2)
+    assert len(per) == 3 and len(m.driver.replays) == 3 * 2 * 2 and {h[2] for h in m.driver.replays} == {4}
+    with expect_error(KeyError, "not captured"):
+        m.round_us(6)

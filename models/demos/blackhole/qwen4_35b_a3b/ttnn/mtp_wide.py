@@ -606,6 +606,49 @@ class MtpWideModel(MtpVkModel):
 
     commit = commit_wide
 
+    def _handles(self, w: int) -> list:
+        ctx = StepCtx(0, w, w)
+        out = []
+        for st in self.stages:
+            entry = self._traces.get(st.key(ctx))
+            if entry is None:
+                raise KeyError(
+                    f"variant {st.key(ctx)} of width {w} not captured yet (run rounds + commits at this width first)"
+                )
+            out.append(entry[0])
+        return out
+
+    def _timed(self, fn, reps: int, windows: int):
+        wins = []
+        for _ in range(windows):
+            self.driver.sync()
+            t0 = time.perf_counter()
+            for _ in range(reps):
+                fn()
+            self.driver.sync()
+            wins.append((time.perf_counter() - t0) / reps * 1e6)
+        wins.sort()
+        return wins[len(wins) // 2], wins[0]
+
+    def round_us(self, w=None, reps: int = 20, windows: int = 5, with_min: bool = False):
+        """Replay-only microseconds of (the stage traces of width ``w`` back to back, the commit trace of width ``w``): median over the windows, ``with_min`` appends the two minima.  Both must have been captured
+        (rounds + commits ran at that width); the G1 window's per-width numbers (the width slope = c)."""
+        w = self.W if w is None else int(w)
+        handles = self._handles(w)
+        if w not in self._cm:
+            raise KeyError(f"the commit trace of width {w} is not captured yet")
+        rnd, rnd_min = self._timed(lambda: [self.driver.replay(h, blocking=False) for h in handles], reps, windows)
+        com, com_min = self._timed(lambda: self.driver.replay(self._cm[w], blocking=False), reps, windows)
+        return (rnd, com, rnd_min, com_min) if with_min else (rnd, com)
+
+    def stage_us(self, w=None, reps: int = 10, windows: int = 3) -> list:
+        """Replay-only median microseconds of each stage trace of width ``w`` on its own (the per-stage split of ``round_us``'s first figure)."""
+        w = self.W if w is None else int(w)
+        return [
+            round(self._timed(lambda h=h: self.driver.replay(h, blocking=False), reps, windows)[0], 1)
+            for h in self._handles(w)
+        ]
+
     def reset_state(self):
         Qwen4Model.reset_state(self)
         self._pending = False
