@@ -70,12 +70,19 @@ transformer_config:
   embedding_placement: null         # optional TP Llama embedding layout (e.g. vocab_parallel; auto for tied Llama TP)
   max_sequence_length: 64           # every batch is padded to it; a multiple of 32
 device_config:
-  mesh_shape: [1, 1]                # with enable_ddp, enable_tp, device_ids
+  mesh_shape: [1, 1]                # with enable_ddp or enable_fsdp (+ fsdp_replicate_params), enable_tp, device_ids
 ```
 
 As in GRPO, the architecture comes from the model's HuggingFace config: `transformer_config`'s other keys (the sizes of
-a from-scratch model) are not read. `device_config.enable_fsdp`, `enable_cp`, `enable_sp`, a MoE axis and multihost runs
-are refused before a device opens.
+a from-scratch model) are not read.
+
+`device_config` splits each batch over a data-parallel axis (`enable_ddp`) or an FSDP one (`enable_fsdp`), and the
+layers over a tensor-parallel one (`enable_tp`). FSDP also shards every weight but those `fsdp_replicate_params`
+matches, as `train.py` does: the model is built as metadata, each block and then the model are `fully_shard`ed, and its
+weights are allocated already sharded and loaded into their shards, so no device holds the whole model. It runs full
+fine-tunes (LoRA under FSDP isn't supported yet). `enable_ddp` with `enable_fsdp` (HSDP), `enable_tp` with
+`enable_fsdp` (no test runs it yet), `enable_cp`, `enable_sp`, a MoE axis and multihost runs are refused before a
+device opens.
 
 ## Components
 
@@ -245,9 +252,19 @@ A HuggingFace model of a type ttml doesn't build yet:
 | `tt` | The dcp state alone: the weights the run trains (a LoRA run's adapters, or every weight), the optimizer state, the data position and the generators. The cheapest save: every device writes its own shards, nothing is gathered. | Any |
 
 A format that does not suit the run is refused before anything is downloaded or opened, and so are `peft` and `hf`
-for a model provider without an HF spec. A full fine-tune's `tt` checkpoint converts on the host, with no device, into
-a HuggingFace directory with
-`ttml.formats.hf.export_from_checkpoint(<ckpt>/state, (Llama, config), out_dir, hf_source_dir=base_hf_dir)`.
+for a model provider without an HF spec. A `tt` checkpoint converts on the host, with no device. A full fine-tune's
+becomes the HuggingFace directory an `hf` checkpoint of its step holds:
+
+```bash
+python -m ttml.jobs.export runs/full/ckpt-step-100 exported/model   # --plugin for a model from a plug-in
+```
+
+`ttml.jobs.export.export_training_checkpoint(checkpoint, out_dir)` finds the model the run trained in the state's
+header and builds its provider again with no device, for the `hf_spec` and the config and tokenizer files. A LoRA
+run's becomes a PEFT adapter with
+`ttml.formats.peft.export_peft_from_checkpoint(<ckpt>/state, hf_spec, out_dir, base_model, target_modules, lora_alpha)`,
+given the run's `sft_config.lora.target_modules` and `alpha` and the base model's spec
+(`ttml.models.check_hf(model_dir, max_sequence_length=...).hf_spec`).
 
 `<checkpoint_dir>/ckpt-step-<N>/` holds:
 
@@ -308,8 +325,9 @@ raises in any hook stops the run; `on_train_error` gets the exception, and `on_t
 The pieces the `hf` provider and the checkpoints use work on their own:
 
 - `ttml.models.check_hf(path, max_sequence_length=..., lora=LoraConfig(target_modules=[...]), model_type=None)` and
-  `ttml.models.from_hf(spec)` (or `from_hf(path, max_sequence_length=...)`): builds a built-in model (`llama`,
-  `qwen3`), its LoRA, and its `hf_spec`, loading every base weight through `ttml.formats.hf.load`.
+  `ttml.models.from_hf(spec, fsdp=None)` (or `from_hf(path, max_sequence_length=..., fsdp=None)`): builds a built-in
+  model (`llama`, `qwen3`), its LoRA, and its `hf_spec`, loading every base weight through `ttml.formats.hf.load`;
+  `fsdp` (the patterns to keep replicated) shards the model over the mesh's `"fsdp"` axis as it builds it.
 - `ttml.formats.hf.export(model, out_dir, hf_source_dir=base_hf_dir)`: any DP/FSDP/TP model as a HuggingFace directory
   (passing `hf_source_dir` copies `config.json` and tokenizer files alongside the weights).
 - `ttml.formats.peft.export_peft(model, hf_spec, out_dir, base_model_name_or_path=...)` and

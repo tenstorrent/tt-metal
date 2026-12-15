@@ -25,7 +25,7 @@
       runner_type: default        # memory_efficient: gradient checkpointing
       embedding_placement: vocab_parallel  # optional TP embedding layout (defaults to vocab_parallel for tied Llama)
       max_sequence_length: 64
-    device_config: {mesh_shape: [1, 1], enable_ddp: false, enable_tp: false}
+    device_config: {mesh_shape: [1, 1], enable_ddp: false, enable_fsdp: false, enable_tp: false}
 
 ``training_config`` and ``device_config`` mean what they mean to every tool that reads them, defaults included
 (matching ``TrainingConfig`` and ``DeviceConfig``). As in GRPO, the architecture comes from the model's HuggingFace
@@ -392,8 +392,9 @@ def _multi_rank_active() -> bool:
 
 
 def read_device(yaml_config: Mapping[str, Any]) -> Any:
-    """``device_config``, read with ``ttml.common.config.DeviceConfig``. The parallelism ``ttml.jobs`` doesn't run yet
-    is refused here, before a device opens."""
+    """``device_config``, read with ``ttml.common.config.DeviceConfig``: data parallel (``enable_ddp``), with tensor
+    parallel (``enable_tp``) or not, or FSDP (``enable_fsdp``, with ``fsdp_replicate_params``). The parallelism
+    ``ttml.jobs`` doesn't run yet is refused here, before a device opens: FSDP with tensor parallel has no test yet."""
     from ttml.common.config import DeviceConfig
     from ttml.common.utils import build_mesh
 
@@ -417,7 +418,8 @@ def read_device(yaml_config: Mapping[str, Any]) -> Any:
 
     device = DeviceConfig({"device_config": dc})
     refused = {
-        "device_config.enable_fsdp": device.enable_fsdp,
+        "device_config.enable_ddp with enable_fsdp (HSDP)": device.enable_ddp and device.enable_fsdp,
+        "device_config.enable_tp with enable_fsdp": device.enable_tp and device.enable_fsdp,
         "device_config.enable_cp": device.enable_cp,
         "device_config.enable_sp": device.enable_sp,
         "device_config.moe_axis": device.moe_axis >= 0,
@@ -425,17 +427,17 @@ def read_device(yaml_config: Mapping[str, Any]) -> Any:
         "multi-rank distributed context": _multi_rank_active(),
     }
     if on := [key for key, value in refused.items() if value]:
-        raise ValueError(f"ttml.jobs doesn't run {', '.join(on)} yet: train on a data- or tensor-parallel mesh")
+        raise ValueError(f"ttml.jobs doesn't run {', '.join(on)} yet")
     shape = device.mesh_shape
     if not isinstance(shape, (list, tuple)) or len(shape) != 2:
         raise ValueError(f"device_config.mesh_shape must be two sizes, got {shape!r}")
     dims = [_whole(size, "device_config.mesh_shape", 1) for size in shape]
     device.mesh_shape = dims
     total = dims[0] * dims[1]
-    if total > 1 and not (device.enable_ddp or device.enable_tp):
+    if total > 1 and not (device.enable_ddp or device.enable_tp or device.enable_fsdp):
         raise ValueError(
             f"device_config.mesh_shape {dims} opens {total} devices with no parallelism enabled: "
-            "set enable_ddp or enable_tp"
+            "set enable_ddp, enable_fsdp or enable_tp"
         )
     if device.device_ids is not None:
         if isinstance(device.device_ids, NON_SEQ_ITERABLES) or not isinstance(device.device_ids, Sequence):

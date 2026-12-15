@@ -5,8 +5,9 @@
 """The device mesh a run trains on, before it opens (``MeshPlan``): what the checks before a device opens see.
 
 The config's ``device_config`` describes it, read with ``ttml.common.config.DeviceConfig`` as train.py reads it:
-``mesh_shape`` and which parallelism its axes carry. Data parallel splits each batch over ``enable_ddp``'s axis;
-tensor parallel (Llama) the layers over ``enable_tp``'s."""
+``mesh_shape`` and which parallelism its axes carry. Data parallel splits each batch over ``enable_ddp``'s axis, and
+FSDP over ``enable_fsdp``'s, which also shards every weight not in ``fsdp_replicate_params``; tensor parallel (Llama)
+splits the layers over ``enable_tp``'s."""
 
 from __future__ import annotations
 
@@ -27,7 +28,22 @@ class MeshPlan:
 
     @property
     def data_parallel(self) -> bool:
-        return bool(self.device_config.enable_ddp)
+        """Whether each batch splits over the devices: data parallel or FSDP."""
+        return bool(self.device_config.enable_ddp or self.device_config.enable_fsdp)
+
+    @property
+    def fsdp(self) -> bool:
+        return bool(self.device_config.enable_fsdp)
+
+    @property
+    def fsdp_replicate(self) -> list[str]:
+        """The patterns of the parameters FSDP keeps whole on every device (``fsdp_replicate_params``)."""
+        return list(self.device_config.fsdp_replicate_params)
+
+    @property
+    def data_axis(self) -> str:
+        """The axis each batch splits over: ``"fsdp"`` under FSDP, else ``"dp"``."""
+        return "fsdp" if self.fsdp else "dp"
 
     @property
     def tp_strategy(self) -> Any:
@@ -43,11 +59,12 @@ class MeshPlan:
 
     @property
     def dp_size(self) -> int:
-        """How many devices the ``"dp"`` axis splits each batch over (1 without data parallel)."""
-        return self.mesh.axis_size("dp") if self.data_parallel else 1
+        """How many devices each batch splits over (1 without data parallel or FSDP)."""
+        return self.mesh.axis_size(self.data_axis) if self.data_parallel else 1
 
     def check_batch(self, batch_size: int, field: str) -> None:
-        """Refuse a batch the data-parallel devices can't split evenly: each takes ``batch_size / dp_size`` rows."""
+        """Refuse a batch the data-parallel (or FSDP) devices can't split evenly: each takes ``batch_size / dp_size``
+        rows."""
         if batch_size % self.dp_size:
             raise ValueError(
                 f"{field} ({batch_size}) must divide by the {self.dp_size} data-parallel devices of "
@@ -55,9 +72,9 @@ class MeshPlan:
             )
 
     def batch_mapper(self) -> Any:
-        """The mapper that splits a batch's rows over the data-parallel devices, or None without data parallel. Needs
-        the open mesh."""
-        return self.mesh.axis_mapper("dp", tdim=0) if self.data_parallel else None
+        """The mapper that splits a batch's rows over the data-parallel (or FSDP) devices, or None without either.
+        Needs the open mesh."""
+        return self.mesh.axis_mapper(self.data_axis, tdim=0) if self.data_parallel else None
 
     def open(self) -> None:
         import ttml

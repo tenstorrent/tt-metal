@@ -217,6 +217,12 @@ def read_sft(yaml_config: Mapping[str, Any]) -> SFTSettings:
             where=f"{BLOCK}.checkpoint",
             lora_where=f"{BLOCK}.lora",
         )
+    device = read_device(yaml_config)
+    if device.enable_fsdp and block.lora is not None:
+        raise ValueError(
+            f"LoRA under FSDP isn't supported yet: shard a full fine-tune (no {BLOCK}.lora), or train LoRA without "
+            "device_config.enable_fsdp"
+        )
     checkpoint = None
     if block.checkpoint is not None:
         raw_dir = raw.get("checkpoint_dir")
@@ -262,7 +268,7 @@ def read_sft(yaml_config: Mapping[str, Any]) -> SFTSettings:
             lora=lora_cfg,
             embedding_placement=transformer.embedding_placement,
         ),
-        device=read_device(yaml_config),
+        device=device,
         data=DataSettings(
             provider=block.data.provider,
             batch_size=batch_size,

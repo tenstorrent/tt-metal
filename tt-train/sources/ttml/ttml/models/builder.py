@@ -25,7 +25,7 @@ and applies LoRA when requested.
 from __future__ import annotations
 
 import os
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -178,15 +178,21 @@ def from_hf(
     tp_strategy: Any = None,
     lora: LoraConfig | None = None,
     model_type: str | None = None,
+    fsdp: Sequence[str] | None = None,
     **overrides: Any,
 ) -> HfModel:
     """Build the ttml model described by *hf_dir_or_spec*, load its weights through :func:`ttml.formats.hf.load`, and
     wrap it with LoRA adapters when *lora* is given (with HF projection names in ``lora.target_modules``; all base
     weights frozen).
 
+    *fsdp*, the patterns of parameters to keep replicated (``fully_shard``'s ``replicate``), shards the model over the
+    open mesh's ``"fsdp"`` axis: built lazily, each block and then the model ``fully_shard``ed, parameters allocated
+    already sharded, and weights streamed directly into their shards via ``ttml.formats.hf.load``. LoRA and tensor
+    parallel aren't supported with it yet.
+
     Pass either an :class:`HfModelSpec` returned by :func:`check_hf` (reusing its parsed config and LoRA setup with no
-    extra option kwargs) or a checkpoint directory with *max_sequence_length* and optional settings. In multi-rank
-    ``tt-run`` jobs, the checkpoint directory must be identically readable on every participating rank."""
+    extra option kwargs other than *fsdp*) or a checkpoint directory with *max_sequence_length* and optional settings.
+    In multi-rank ``tt-run`` jobs, the checkpoint directory must be identically readable on every participating rank."""
     from ttml.formats import hf as hf_format
     from ttml.modules import LoraModel
 
@@ -200,7 +206,19 @@ def from_hf(
         ):
             raise ValueError("pass either an HfModelSpec from check_hf or a directory with options, not both")
         spec = hf_dir_or_spec
+        if fsdp is not None and spec.lora is not None:
+            raise ValueError("LoRA under FSDP isn't supported yet: shard a full fine-tune, or train LoRA without fsdp")
+        if fsdp is not None and spec.tp_strategy is not None:
+            raise ValueError(
+                "FSDP with tensor parallel isn't supported yet: shard over the fsdp axis alone, or use tp_strategy"
+            )
     else:
+        if fsdp is not None and lora is not None:
+            raise ValueError("LoRA under FSDP isn't supported yet: shard a full fine-tune, or train LoRA without fsdp")
+        if fsdp is not None and tp_strategy is not None:
+            raise ValueError(
+                "FSDP with tensor parallel isn't supported yet: shard over the fsdp axis alone, or use tp_strategy"
+            )
         if max_sequence_length is None:
             raise TypeError("from_hf requires max_sequence_length when passed a checkpoint directory")
         spec = _resolve_spec(
@@ -213,13 +231,27 @@ def from_hf(
             require_tp_size=False,
             check_checkpoint=False,
         )
-    base = spec.model_cls(spec.config)
+    base = _sharded(spec.model_cls, spec.config, fsdp) if fsdp is not None else spec.model_cls(spec.config)
     live_hf_spec = spec.model_cls.hf_spec(spec.config, base.parameters())
     loaded = hf_format.load(base, spec.hf_dir, spec=live_hf_spec)
     lora_config = _build_lora_config(live_hf_spec, spec.lora) if spec.lora is not None else spec.lora_config
     spec = replace(spec, hf_spec=live_hf_spec, lora_config=lora_config)
     model = LoraModel(base, spec.lora_config) if spec.lora_config is not None else base
     return HfModel(model, base, spec, loaded)
+
+
+def _sharded(model_cls: type, config: Any, replicate: Sequence[str]) -> Any:
+    """The model, its parameters allocated already sharded over the ``"fsdp"`` axis: built as metadata, each block
+    (``model.blocks``, when it has them) and then the model ``fully_shard``ed, then materialized."""
+    import ttml
+
+    with ttml.lazy_init():
+        model = model_cls(config)
+    for block in getattr(model, "blocks", ()):
+        ttml.fsdp.fully_shard(block, replicate=list(replicate))
+    ttml.fsdp.fully_shard(model, replicate=list(replicate))
+    ttml.materialize_module(model)
+    return model
 
 
 __all__ = [

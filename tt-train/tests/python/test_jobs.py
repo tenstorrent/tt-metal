@@ -633,7 +633,7 @@ def test_tied_llama_defaults_to_vocab_parallel_under_tp(tied_hf_dir, expect_erro
     [
         (
             lambda c: c.update(device_config={"mesh_shape": [1, 2], "enable_fsdp": True}),
-            "doesn't run device_config.enable_fsdp yet",
+            "LoRA under FSDP isn't supported yet",
         ),
         (
             lambda c: c.update(device_config={"mesh_shape": [1, 2], "enable_cp": True}),
@@ -655,7 +655,7 @@ def test_tied_llama_defaults_to_vocab_parallel_under_tp(tied_hf_dir, expect_erro
         ),
     ],
     ids=[
-        "fsdp",
+        "lora under fsdp",
         "context parallel",
         "sequence parallel",
         "moe_axis",
