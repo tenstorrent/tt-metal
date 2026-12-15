@@ -4,6 +4,7 @@
 
 #pragma once
 
+#include "metal/common/glu_activation_common.hpp"
 #include "metal/ttnn_all_includes.hpp"
 
 namespace ttml::metal::ops::swigluoai_elemwise_fw::device {
@@ -11,8 +12,8 @@ namespace ttml::metal::ops::swigluoai_elemwise_fw::device {
 // h = (clamp(up, -limit, limit) + 1) * g * sigmoid(alpha * g), g = min(gate, limit). Both are compile-time
 // constants of the compute kernel, so each pair gets its own program.
 struct SwigluoaiElemwiseFwParams {
-    float alpha{1.702F};
-    float limit{7.0F};
+    float alpha{kSwigluOaiDefaultAlpha};
+    float limit{kSwigluOaiDefaultLimit};
 };
 
 struct SwigluoaiElemwiseFwInputs {

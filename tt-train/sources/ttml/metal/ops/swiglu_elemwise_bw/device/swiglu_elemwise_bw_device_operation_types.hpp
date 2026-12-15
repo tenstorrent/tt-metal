@@ -13,8 +13,8 @@ namespace ttml::metal::ops::swiglu_elemwise_bw::device {
 // constants of the compute kernel, so each pair gets its own program; for SiLU they keep their defaults.
 struct SwigluElemwiseBwParams {
     GluActivationKind activation{GluActivationKind::Silu};
-    float alpha{1.702F};
-    float limit{7.0F};
+    float alpha{kSwigluOaiDefaultAlpha};
+    float limit{kSwigluOaiDefaultLimit};
 };
 
 struct SwigluElemwiseBwInputs {

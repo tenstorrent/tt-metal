@@ -253,7 +253,7 @@ autograd::TensorPtr moe_ffn_swiglu_fw(
         // swigluoai that needs d_activated's pad rows to be zero, which they are when dY's are.
         // d_gate_proj aliases gate_proj (swiglu_bw writes in place).
         auto [d_gate_proj, d_up_proj] =
-            ttml::metal::swiglu_elemwise_bw(gate_proj, up_proj, d_activated, gate_proj, std::nullopt, activation);
+            ttml::metal::swiglu_elemwise_bw(gate_proj, up_proj, d_activated, activation, gate_proj);
         up_proj.deallocate();
         d_activated.deallocate();
 

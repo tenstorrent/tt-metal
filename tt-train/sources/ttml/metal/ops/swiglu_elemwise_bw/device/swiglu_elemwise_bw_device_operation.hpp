@@ -36,8 +36,8 @@ ttml_swiglu_elemwise_bw(
     const ttnn::Tensor& linear1,
     const ttnn::Tensor& gate,
     const ttnn::Tensor& dL_dprod,
+    const ttml::metal::GluActivation& activation = {},
     const std::optional<ttnn::Tensor>& preallocated_dL_dlinear1 = std::nullopt,
-    const std::optional<ttnn::Tensor>& preallocated_dL_dgate = std::nullopt,
-    const ttml::metal::GluActivation& activation = {});
+    const std::optional<ttnn::Tensor>& preallocated_dL_dgate = std::nullopt);
 
 }  // namespace ttnn::prim

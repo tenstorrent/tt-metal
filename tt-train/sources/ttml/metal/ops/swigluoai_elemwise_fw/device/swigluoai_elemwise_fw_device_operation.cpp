@@ -4,8 +4,7 @@
 
 #include "swigluoai_elemwise_fw_device_operation.hpp"
 
-#include <cmath>
-
+#include "metal/common/glu_activation.hpp"
 #include "metal/common/tensor_validation.hpp"
 #include "swigluoai_elemwise_fw_program_factory.hpp"
 #include "ttnn/device_operation.hpp"
@@ -18,8 +17,7 @@ constexpr std::string_view kOp = "SwigluoaiElemwiseFw";
 
 void SwigluoaiElemwiseFwDeviceOperation::validate_on_program_cache_miss(
     const operation_attributes_t& args, const tensor_args_t& tensor_args) {
-    TT_FATAL(std::isfinite(args.alpha) && args.alpha > 0.0F, "{}: alpha must be positive. Got: {}", kOp, args.alpha);
-    TT_FATAL(std::isfinite(args.limit) && args.limit > 0.0F, "{}: limit must be positive. Got: {}", kOp, args.limit);
+    check_swigluoai_constants(args.alpha, args.limit, kOp);
 
     const auto& gate = tensor_args.gate;
     const auto& up = tensor_args.up;

@@ -7,6 +7,7 @@
 
 #include "api/compute/common.h"
 #include "api/compute/compute_kernel_api.h"
+#include "tt-train/sources/ttml/metal/common/glu_activation_common.hpp"
 #include "tt-train/sources/ttml/metal/common/swigluoai_fw_compute.hpp"
 
 constexpr uint32_t num_rows_per_core = get_compile_time_arg_val(0);
@@ -19,11 +20,7 @@ constexpr uint32_t cb_gate = tt::CBIndex::c_0;
 constexpr uint32_t cb_up = tt::CBIndex::c_1;
 constexpr uint32_t cb_output = tt::CBIndex::c_2;
 
-// The activation's two numbers, as swigluoai_fw_tile reads them.
-struct Constants {
-    static constexpr float alpha = __builtin_bit_cast(float, alpha_bits);
-    static constexpr float limit = __builtin_bit_cast(float, limit_bits);
-};
+using Constants = ttml::metal::SwigluOaiConstants<alpha_bits, limit_bits>;
 
 void kernel_main() {
     compute_kernel_hw_startup(cb_gate, cb_up, cb_output);

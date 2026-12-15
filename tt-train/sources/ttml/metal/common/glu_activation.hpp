@@ -4,23 +4,22 @@
 
 #pragma once
 
-#include <cstdint>
+#include <cmath>
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <tt_stl/assert.hpp>
+
+#include "metal/common/glu_activation_common.hpp"
 
 namespace ttml::metal {
 
-// How a gated feed-forward block combines its gate and up branches into h:
-//   Silu       h = silu(gate) * up
-//   SwigluOai  h = (clamp(up, -limit, limit) + 1) * g * sigmoid(alpha * g),   g = min(gate, limit)
-enum class GluActivationKind : uint32_t { Silu = 0, SwigluOai = 1 };
-
+// A gated activation (see GluActivationKind) with its constants.
 struct GluActivation {
     GluActivationKind kind{GluActivationKind::Silu};
-    // SwigluOai's two constants, both positive. Silu does not read them.
-    float alpha{1.702F};
-    float limit{7.0F};
+    // SwigluOai's two constants (see check_swigluoai_constants). Silu does not read them.
+    float alpha{kSwigluOaiDefaultAlpha};
+    float limit{kSwigluOaiDefaultLimit};
 };
 
 // The activation named "silu" or "swigluoai"; alpha and limit are taken for "swigluoai" only.
@@ -33,6 +32,19 @@ inline GluActivation glu_activation_from_name(const std::string_view name, const
         return GluActivation{.kind = GluActivationKind::SwigluOai, .alpha = alpha, .limit = limit};
     }
     throw std::invalid_argument("Unknown activation '" + std::string(name) + "': expected 'silu' or 'swigluoai'");
+}
+
+// Fails unless the swigluoai kernels take these constants: alpha in [kSwigluOaiMinAlpha, kSwigluOaiMaxAlpha] and a
+// positive, finite limit. `op` names the caller in the message.
+inline void check_swigluoai_constants(const float alpha, const float limit, const std::string_view op) {
+    TT_FATAL(
+        alpha >= kSwigluOaiMinAlpha && alpha <= kSwigluOaiMaxAlpha,
+        "{}: alpha must be in [{}, {}]. Got: {}",
+        op,
+        kSwigluOaiMinAlpha,
+        kSwigluOaiMaxAlpha,
+        alpha);
+    TT_FATAL(std::isfinite(limit) && limit > 0.0F, "{}: limit must be positive. Got: {}", op, limit);
 }
 
 }  // namespace ttml::metal
