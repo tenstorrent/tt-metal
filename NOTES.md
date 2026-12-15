@@ -1335,3 +1335,6 @@ NEXT (the continuation): the preset commit's proof job and landing, see the foll
   5b8e5dee0004; never on for Flash): tell ltx-rt-mac first, independent review, compile-only warm passes until one compiles
   nothing, ONE proof job (both start orders, split off against on), then the landing. Open: ltx-rt-mac names where a copy of
   the packet goes.
+- 17:58 PST: the hand-off check asked for the new tests on their base commits. Halo tests on 03e000630779 with the fix's test
+  file: 7 failed (`KeyError: '_row_pieces'`). Preset test on 0ef5cfaa8ead with c1386094baad's test file: 1 failed
+  (`assert True is False`). Commands and the de-slop answers (two `64`, `_t_neighbor_pad` 65 -> 92 lines) are in result.json's self_check.
