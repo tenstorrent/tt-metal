@@ -1439,3 +1439,50 @@ def test_tilize_with_val_padding_docstring_dtype_conversions(input_dtype, output
     assert output.dtype == output_dtype
     assert output.layout == ttnn.TILE_LAYOUT
     assert_exact(ttnn.to_torch(input_tensor), ttnn.to_torch(output))
+
+
+# One case per tilize_with_val_padding program factory: (input shape, output padded shape, use_multicore, WIDTH_SHARDED
+# input). The block case pads to one row of 768 tiles, whose BFLOAT16 and FLOAT32 tiles (4.5 MiB) don't fit in L1 on
+# any arch, so the op splits the row into blocks. The sharded case has (50, 64) shards in L1 on cores (0, 0) and (1, 0)
+# and pads only the second-to-last dimension.
+_BFLOAT16_TO_FLOAT32_FACTORY_CASES = {
+    "default": ((2, 3, 50, 70), (2, 3, 64, 96), True, False),
+    "single_core": ((2, 3, 50, 70), (2, 3, 64, 96), False, False),
+    "block": ((1, 1, 30, 24576), (1, 1, 32, 24576), True, False),
+    "sharded": ((1, 1, 50, 128), (1, 1, 64, 128), True, True),
+}
+
+
+@pytest.mark.parametrize("case", list(_BFLOAT16_TO_FLOAT32_FACTORY_CASES))
+def test_tilize_with_val_padding_bfloat16_to_float32_each_factory(case, device):
+    """A BFLOAT16 input tilized to FLOAT32 through each program factory, with pad_value in the padding. On Quasar the
+    packer can't write a 16-bit Dest into a Float32 tile, so a FLOAT32 output needs a 32-bit Dest (#68925)."""
+    input_shape, padded_shape, use_multicore, sharded = _BFLOAT16_TO_FLOAT32_FACTORY_CASES[case]
+    memory_config = ttnn.DRAM_MEMORY_CONFIG
+    if sharded:
+        memory_config = ttnn.MemoryConfig(
+            ttnn.TensorMemoryLayout.WIDTH_SHARDED,
+            ttnn.BufferType.L1,
+            ttnn.ShardSpec(
+                ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(1, 0))}),
+                (50, 64),
+                ttnn.ShardOrientation.ROW_MAJOR,
+            ),
+        )
+    input_tensor = ttnn.from_torch(
+        convertible_input(input_shape, ttnn.bfloat16, ttnn.float32),
+        dtype=ttnn.bfloat16,
+        layout=ttnn.ROW_MAJOR_LAYOUT,
+        device=device,
+        memory_config=memory_config,
+    )
+    pad_value = 0.5
+    output = ttnn.tilize_with_val_padding(
+        input_tensor, padded_shape, pad_value, dtype=ttnn.float32, use_multicore=use_multicore
+    )
+
+    assert output.dtype == ttnn.float32
+    assert output.layout == ttnn.TILE_LAYOUT
+    expected = torch.full(padded_shape, pad_value, dtype=torch.float32)
+    expected[tuple(slice(0, size) for size in input_shape)] = ttnn.to_torch(input_tensor).float()
+    assert_exact(expected, ttnn.from_device(output).to_torch_with_padded_shape())
