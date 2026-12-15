@@ -4010,3 +4010,154 @@ tasks:
       scripts/run_safe_pytest.sh --run-all --no-precompile models/demos/deepseek_v41_flash_d_p/tests/packed/test_packed_walls.py
     metrics:
       ladder_lanes*_tok_s_p*: '> 0'
+- id: AB.2
+  title: 'OWNER 2026-12-15: paired, interleaved A/B of the shipped two-plan rule (GATHER_ENGINE_RULE=count) against the old rule (longest history >= 393216
+    only), to pin the 1-2 ms effect two ladders cannot resolve (measurement only)'
+  step: perf
+  role: perf
+  device: true
+  precheck: false
+  ab_mode: none
+  deps:
+  - LD.2
+  paths:
+  - models/demos/deepseek_v41_flash_d_p/tests/perf/test_gather_cutoff_probe.py
+  - models/demos/deepseek_v41_flash_d_p/bringup/BREADCRUMBS.md
+  - models/demos/deepseek_v41_flash_d_p/bringup/repo_map.md
+  brief:
+    details: 'OWNER 2026-12-15. CP.3 shipped GATHER_ENGINE_RULE=count; two full ladders (LD.1 / LD.2) differ by up to 1.2 ms steady and ~3 ms resumed on
+      the same code, so the rule''s 1-2 ms effect needs a paired measurement. Extend tests/perf/test_gather_cutoff_probe.py (an AB mode): one load, the
+      two rules switched in-process (GATHER_ENGINE_RULE=count vs =longest; cutoffs at their shipped defaults), 16 rounds a cell in seeded random order,
+      CP.1''s fresh-traffic rules, steady AND resumed walls, device ms from one profiled chunk a cell and plan, 0 builds, the plan each chunk took asserted.
+      Cells: only where the two rules choose differently plus two controls where they agree: 4x2k, 4x1792s, 8x1k at 229376, 262144, 327680 (equal histories);
+      8x1k with 4 and 8 requests at 262144 (the rest at 8192); controls 4x2k at 131072 and 1024000. Report results/AB.2_report.md: per cell the paired median
+      difference (count - longest) with its rounds-slower count and IQR, and the per-chunk effect on the serving path; whether the shipped rule is a clear
+      win, a tie or a loss in each cell. Measurement and code rules: NO change to the model''s code, settings defaults or forks in this task (investigation
+      only; a probe test and a report). Every change outside models/demos/deepseek_v41_flash_d_p and ttnn/ttnn/bringup/ds41 is a NON-MODEL CHANGE: list
+      it in the report and results/NONMODEL_inventory.md. No fork regression suites on the 8x4. Never tt-smi -r, never a dirty-file reset. One model load
+      on the resident runner; switch in-process. Before each device run, run the test''s Python once without a device (import / collect); wait on the devjob''s
+      rc file, never a /tmp log, and never a wait loop whose pattern can match its own command line. Commit-size rule: raw records under 500 KB go to results/
+      gzipped; larger ones stay in /scratch with their path in the report. Estimates in agent and device time; per-chunk ms on the serving path (DECODER_SKIP=decode,
+      4x2k steady unless said).'
+    prior_work: CP.1, CP.2 (the probe test and its paired method), CP.3 (the rule), LD.1 / LD.2 (the noise level).
+  gate:
+    cmd: BRINGUP_CHUNK=8192 DS41_PACKED=on DS41_PACKED_MOE=on DS41_PACKED_GATHER_HIDE=on DS41_PACKED_ATTN_ONECALL=on DS41_PACKED_HOST_FAST=on DS41_PACKED_LANE_BALANCE=on
+      DS41_PACKED_GLUED=on DS41_PACKED_GLUED_ONECALL=on DS41_PACKED_GLUED_DYNAMIC=on DS41_POS_DYNAMIC=on DS41_ENGRAM_TABLE=resident BRINGUP_POS_TOKENS=agentic_cc
+      DS41_DECODER_SKIP=decode scripts/run_safe_pytest.sh --run-all --no-precompile models/demos/deepseek_v41_flash_d_p/tests/perf/test_gather_cutoff_probe.py
+    metrics:
+      ab2_*_steady_ms: '> 0'
+- id: MI.1
+  title: 'OWNER 2026-12-15: investigate the MoE routed-experts + combine (18.8 ms of a 4x2k chunk, the largest op): where its time goes and the ranked options
+    to cut it (investigation only)'
+  step: perf
+  role: perf
+  device: true
+  precheck: false
+  ab_mode: none
+  deps:
+  - AB.2
+  paths:
+  - models/demos/deepseek_v41_flash_d_p/tests/perf/test_moe_combine_probe.py
+  - models/demos/deepseek_v41_flash_d_p/bringup/BREADCRUMBS.md
+  - models/demos/deepseek_v41_flash_d_p/bringup/repo_map.md
+  - models/demos/deepseek_v41_flash_d_p/bringup/known_issues.md
+  brief:
+    details: 'OWNER 2026-12-15 (the owner asked for this investigation; it changes NO MoE code: the owner''s word is needed for any MoE change). The op
+      breakdown (results/WD.6_tables.md, record /scratch/dnijemcevic/wd6/wd6.json.gz) shows moe_block.routed_experts_combine at 18.8 ms of a 4x2k steady
+      chunk (20 calls, ~0.94 ms each, chip 0), sparse_dispatch_2d 7.0, moe_head 5.4, moe_tail 1.8: the MoE is a third of the chunk. Answer, with measurements:
+      (1) inside routed_experts_combine, how the ~0.94 ms a call splits (expert matmuls w1/w3/w2 per expert at the real token counts, the combine / accumulate,
+      waits on dispatch data, fabric), using the op''s own device-side stamps or a per-kernel profile of ONE layer''s call on the held model (the device
+      profiler''s per-op mode only for this one call, never the whole model); (2) the roofline: bytes of expert weights read a chunk (bfp4, 12 experts a
+      chip, 2304 x 5120), FLOPs at the real routed-token histogram (the expert-load census from real text), and what fraction of DRAM bandwidth and matmul
+      peak the call reaches; (3) the load balance across chips and experts (the slowest chip sets the time); (4) ranked options with an estimated ms a chunk
+      each and the evidence (e.g. fusing w1/w3, weight layout / bank placement, fewer row chunks, overlapping combine with dispatch, expert placement for
+      balance, main''s newer MoE paths in ttnn), each marked whether it needs the owner''s MoE word. Write a probe test tests/perf/test_moe_combine_probe.py
+      and results/MI.1_report.md. Measurement and code rules: NO change to the model''s code, settings defaults or forks in this task (investigation only;
+      a probe test and a report). Every change outside models/demos/deepseek_v41_flash_d_p and ttnn/ttnn/bringup/ds41 is a NON-MODEL CHANGE: list it in
+      the report and results/NONMODEL_inventory.md. No fork regression suites on the 8x4. Never tt-smi -r, never a dirty-file reset. One model load on the
+      resident runner; switch in-process. Before each device run, run the test''s Python once without a device (import / collect); wait on the devjob''s
+      rc file, never a /tmp log, and never a wait loop whose pattern can match its own command line. Commit-size rule: raw records under 500 KB go to results/
+      gzipped; larger ones stay in /scratch with their path in the report. Estimates in agent and device time; per-chunk ms on the serving path (DECODER_SKIP=decode,
+      4x2k steady unless said).'
+    prior_work: MO.1 / MO.2 (the MoE fork on main), WD.5 / WD.6 (op breakdown), the expert-load census (tests/perf/test_expert_load_census.py), MOE_BLOCK.md.
+  gate:
+    cmd: BRINGUP_CHUNK=8192 DS41_PACKED=on DS41_PACKED_MOE=on DS41_PACKED_GATHER_HIDE=on DS41_PACKED_ATTN_ONECALL=on DS41_PACKED_HOST_FAST=on DS41_PACKED_LANE_BALANCE=on
+      DS41_PACKED_GLUED=on DS41_PACKED_GLUED_ONECALL=on DS41_PACKED_GLUED_DYNAMIC=on DS41_POS_DYNAMIC=on DS41_ENGRAM_TABLE=resident BRINGUP_POS_TOKENS=agentic_cc
+      DS41_DECODER_SKIP=decode scripts/run_safe_pytest.sh --run-all --no-precompile models/demos/deepseek_v41_flash_d_p/tests/perf/test_moe_combine_probe.py
+    metrics: {}
+- id: IX.5
+  title: 'OWNER 2026-12-15: investigate the indexer score at long history (15.2 ms of a 4x2k chunk at 1M, 3 calls of ~5.1 ms): where its time goes and the
+    ranked options to cut it (investigation only)'
+  step: perf
+  role: perf
+  device: true
+  precheck: false
+  ab_mode: none
+  deps:
+  - MB.1
+  paths:
+  - models/demos/deepseek_v41_flash_d_p/tests/perf/test_indexer_score_probe.py
+  - models/demos/deepseek_v41_flash_d_p/bringup/BREADCRUMBS.md
+  - models/demos/deepseek_v41_flash_d_p/bringup/repo_map.md
+  - models/demos/deepseek_v41_flash_d_p/bringup/known_issues.md
+  brief:
+    details: 'OWNER 2026-12-15. The op breakdown (results/WD.6_tables.md) shows ring_indexer_score at 15.2 ms of a 4x2k steady chunk at 1M (3 calls, ~5.1
+      ms each; 2.6 ms at 131k): the main reason 1M costs ~14 ms more than 131k. Each call scores the chip''s query rows (32 heads x 128, bfp4) against every
+      visible key (up to 1M keys, bfp8, ring over SP) at exact LoFi (queries in srcA, keys in srcB). Answer, with measurements on the held model and op
+      probes at the real shapes (131k, 262k, 524k, 1M): (1) how a call''s time splits (key streaming from DRAM, the ring transfers, the matmul, the relu
+      / head-weighted sum epilogue, the block-maxima write the two-level top-k reads), from the op''s device-side stamps or a per-kernel profile of ONE
+      call; (2) the roofline: key bytes read a call a chip, FLOPs, achieved fraction of DRAM bandwidth and matmul peak, scaling with history (fit ms = a
+      + b x keys); (3) ranked options with an estimated ms a chunk each at 262k and 1M and the evidence: e.g. a coarser pre-selection that scores only candidate
+      key blocks (as main''s two-level top-k already selects blocks), a narrower key format, more cores / better overlap of the ring with compute, reusing
+      one score across layers that share a source, main''s indexer paths, and what each does to accuracy (the indexer picks the attended rows: any approximation
+      is judged by the long-history golden and consistency tests). Write tests/perf/test_indexer_score_probe.py and results/IX.5_report.md. Measurement
+      and code rules: NO change to the model''s code, settings defaults or forks in this task (investigation only; a probe test and a report). Every change
+      outside models/demos/deepseek_v41_flash_d_p and ttnn/ttnn/bringup/ds41 is a NON-MODEL CHANGE: list it in the report and results/NONMODEL_inventory.md.
+      No fork regression suites on the 8x4. Never tt-smi -r, never a dirty-file reset. One model load on the resident runner; switch in-process. Before
+      each device run, run the test''s Python once without a device (import / collect); wait on the devjob''s rc file, never a /tmp log, and never a wait
+      loop whose pattern can match its own command line. Commit-size rule: raw records under 500 KB go to results/ gzipped; larger ones stay in /scratch
+      with their path in the report. Estimates in agent and device time; per-chunk ms on the serving path (DECODER_SKIP=decode, 4x2k steady unless said).'
+    prior_work: IX.4 (indexer/top-k on main), TK.1 (two-level top-k), MW.1 (block maxima writer), WD.5 / WD.6, LF.1 (long-history tests).
+  gate:
+    cmd: BRINGUP_CHUNK=8192 DS41_PACKED=on DS41_PACKED_MOE=on DS41_PACKED_GATHER_HIDE=on DS41_PACKED_ATTN_ONECALL=on DS41_PACKED_HOST_FAST=on DS41_PACKED_LANE_BALANCE=on
+      DS41_PACKED_GLUED=on DS41_PACKED_GLUED_ONECALL=on DS41_PACKED_GLUED_DYNAMIC=on DS41_POS_DYNAMIC=on DS41_ENGRAM_TABLE=resident BRINGUP_POS_TOKENS=agentic_cc
+      DS41_DECODER_SKIP=decode scripts/run_safe_pytest.sh --run-all --no-precompile models/demos/deepseek_v41_flash_d_p/tests/perf/test_indexer_score_probe.py
+    metrics: {}
+- id: MB.1
+  title: 'OWNER 2026-12-15: investigate MoE load balance: how unevenly real traffic spreads tokens over experts and chips, what the imbalance costs a chunk,
+    and the ranked options to even it (investigation only)'
+  step: perf
+  role: perf
+  device: true
+  precheck: false
+  ab_mode: none
+  deps:
+  - MI.1
+  paths:
+  - models/demos/deepseek_v41_flash_d_p/tests/perf/test_moe_balance_probe.py
+  - models/demos/deepseek_v41_flash_d_p/bringup/BREADCRUMBS.md
+  - models/demos/deepseek_v41_flash_d_p/bringup/repo_map.md
+  - models/demos/deepseek_v41_flash_d_p/bringup/known_issues.md
+  brief:
+    details: 'OWNER 2026-12-15 (investigation only; any MoE change needs the owner''s word). The MoE''s time is set by its slowest chip. Measure on real
+      traffic (agentic_cc text, the ladder''s packings 1x8k / 4x2k / 8x1k, histories 131k and 1M, many chunks so the distribution is stable): (1) per layer,
+      tokens per expert and per chip (12 experts a chip, 96 a mesh column), the max / mean ratio per chunk and its spread over chunks; (2) what the imbalance
+      costs: the combine / dispatch time of the slowest chip against the mean chip from device-side stamps of the held model (one profiled layer, not the
+      device profiler''s per-op mode over the whole model), and the ms a chunk an ideal balance would save; (3) whether packing several requests in a chunk
+      evens the load (4x2k / 8x1k vs 1x8k); (4) ranked options with estimated ms a chunk and the evidence: static expert placement from the measured co-activation
+      / frequency (which experts share a chip), expert replication of the hottest experts (the branch dnijemcevic/moe_replication holds replica work on
+      top of model_bringup: read it, measure nothing from it unless it applies cleanly as a probe, and say what it would give), capacity-aware dispatch,
+      and what main''s MoE offers. Reuse MI.1''s records where they answer a question (measurement reuse). Write tests/perf/test_moe_balance_probe.py and
+      results/MB.1_report.md. Measurement and code rules: NO change to the model''s code, settings defaults or forks in this task (investigation only; a
+      probe test and a report). Every change outside models/demos/deepseek_v41_flash_d_p and ttnn/ttnn/bringup/ds41 is a NON-MODEL CHANGE: list it in the
+      report and results/NONMODEL_inventory.md. No fork regression suites on the 8x4. Never tt-smi -r, never a dirty-file reset. One model load on the resident
+      runner; switch in-process. Before each device run, run the test''s Python once without a device (import / collect); wait on the devjob''s rc file,
+      never a /tmp log, and never a wait loop whose pattern can match its own command line. Commit-size rule: raw records under 500 KB go to results/ gzipped;
+      larger ones stay in /scratch with their path in the report. Estimates in agent and device time; per-chunk ms on the serving path (DECODER_SKIP=decode,
+      4x2k steady unless said).'
+    prior_work: MI.1 (combine breakdown), the expert-load census (tests/perf/test_expert_load_census.py), MO.1 / MO.2, MOE_BLOCK.md, branch dnijemcevic/moe_replication.
+  gate:
+    cmd: BRINGUP_CHUNK=8192 DS41_PACKED=on DS41_PACKED_MOE=on DS41_PACKED_GATHER_HIDE=on DS41_PACKED_ATTN_ONECALL=on DS41_PACKED_HOST_FAST=on DS41_PACKED_LANE_BALANCE=on
+      DS41_PACKED_GLUED=on DS41_PACKED_GLUED_ONECALL=on DS41_PACKED_GLUED_DYNAMIC=on DS41_POS_DYNAMIC=on DS41_ENGRAM_TABLE=resident BRINGUP_POS_TOKENS=agentic_cc
+      DS41_DECODER_SKIP=decode scripts/run_safe_pytest.sh --run-all --no-precompile models/demos/deepseek_v41_flash_d_p/tests/perf/test_moe_balance_probe.py
+    metrics: {}
