@@ -11,6 +11,7 @@
 //              | hang | ignore_sigterm | slow_exit
 //   collectives: barrier | barrier_skip | barrier_slow | barrier_dead_peer | recv_dead_peer | send_no_recv
 //                | recv_no_send | allgather_skip | split | split_slow | split_peer_throws | recover | sleep
+//                | barrier_timeout_recover
 
 #include <tt-metalium/mesh/multihost/distributed_context.hpp>
 #include "tt_run/mpi_rank_control.hpp"
@@ -373,6 +374,33 @@ void collectives(const DistributedContext& ctx, OperationTimeout timeout) {
                 sleep_s(0.5);  // Rank zero must actually wait on the recovered communicator.
             }
             timed("coll_barrier_after_shrink", barrier);
+        }
+    } else if (COLL == "barrier_timeout_recover") {
+        // The victim skips the timed barrier. The ranks that arrived learn its rank from the verdict, form a
+        // communicator without it and complete a timed barrier there. Everyone meets again at the untimed close.
+        if (is_victim()) {
+            mark("coll_skip: victim skips the barrier, sleeps 8 s");
+            sleep_s(8);
+        } else {
+            try {
+                ctx.barrier(timeout);
+                throw std::runtime_error("the barrier completed without the victim");
+            } catch (const BarrierTimeoutError& error) {
+                if (*error.rank() != rank || error.missing_ranks() != std::vector<Rank>{Rank{VICTIM}}) {
+                    throw std::runtime_error(
+                        std::string("BarrierTimeoutError did not name the victim: ") + error.what());
+                }
+                mark("barrier_timeout_missing=" + std::to_string(VICTIM));
+            }
+            std::vector<int> survivors;
+            for (int r = 0; r < g_size; ++r) {
+                if (r != VICTIM) {
+                    survivors.push_back(r);
+                }
+            }
+            auto sub = ctx.create_sub_context(ttsl::Span<int>(survivors.data(), survivors.size()), timeout);
+            mark("recover_size=" + std::to_string(*sub->size()) + " rank=" + std::to_string(*sub->rank()));
+            timed("coll_barrier_after_timeout", [&] { sub->barrier(timeout); });
         }
     } else if (COLL == "sleep") {
         if (!is_victim()) {

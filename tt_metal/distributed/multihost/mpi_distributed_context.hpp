@@ -5,6 +5,7 @@
 #pragma once
 
 #include <mpi.h>
+#include <atomic>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -157,16 +158,26 @@ public:
     std::size_t snoop_incoming_msg_size(Rank source, Tag tag, OperationTimeout timeout = std::nullopt) const override;
 
     /* ----------------- mpi constructors ---------------- */
+    // Collective over `comm`, like the call that created it: the timed barrier's channel is duplicated here.
     explicit MPIContext(MPI_Comm comm);
     explicit MPIContext(MPI_Comm comm, MPI_Group group);
     const MPI_Comm& comm() const { return comm_; }
     const MPI_Group& group() const { return group_; }
 
 private:
+    // The timed barrier runs over point-to-point messages on a duplicate of comm_ reserved for it, so its
+    // messages can never match application traffic on comm_. The channel is a context without a channel of its
+    // own; `sequence` keys each timed barrier's messages and advances in lockstep on every rank.
+    struct BarrierChannelTag {};
+    MPIContext(MPI_Comm comm, BarrierChannelTag);
+    void open_barrier_channel();
+
     MPI_Comm comm_{MPI_COMM_NULL};
     MPI_Group group_{MPI_GROUP_NULL};
     int rank_{0};
     int size_{0};
+    std::shared_ptr<MPIContext> barrier_channel_;
+    mutable std::atomic<unsigned> barrier_sequence_{0};
     // MPI cannot cancel or free a live nonblocking collective. Complete interrupted barriers after revoke.
     mutable std::mutex interrupted_barriers_mutex_;
     mutable std::vector<MPI_Request> interrupted_barriers_;

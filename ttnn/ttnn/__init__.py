@@ -105,6 +105,7 @@ from ttnn._ttnn.multi_device import (
     peer_exits as distributed_context_peer_exits,
     revoke_and_shrink as distributed_context_revoke_and_shrink,
     PeerExitError,
+    BarrierTimeoutError,
     allgather_int as distributed_context_allgather_int,
     send_bytes as distributed_context_send_bytes,
     recv_bytes as distributed_context_recv_bytes,

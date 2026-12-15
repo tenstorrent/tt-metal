@@ -459,6 +459,16 @@ TEST(DistributedContextException, PeerExitPublicInterface) {
     EXPECT_STREQ(failure.what(), "rank 1 exited");
 }
 
+TEST(DistributedContextException, BarrierTimeoutPublicInterface) {
+    const multihost::BarrierTimeoutError error(
+        multihost::Rank{2}, {multihost::Rank{1}, multihost::Rank{3}}, "ranks 1, 3 never arrived");
+    const multihost::DistributedException& failure = error;
+    EXPECT_EQ(*failure.rank(), 2);
+    EXPECT_EQ(failure.error_code(), ETIMEDOUT);
+    EXPECT_EQ(error.missing_ranks(), (std::vector<multihost::Rank>{multihost::Rank{1}, multihost::Rank{3}}));
+    EXPECT_STREQ(failure.what(), "ranks 1, 3 never arrived");
+}
+
 // Run these checks on the ranks themselves. The parent checks the job exit and MPI leftovers.
 class DistributedContextWait : public ::testing::Test {
 protected:
@@ -482,6 +492,72 @@ TEST_F(DistributedContextWait, LatePeerWithinDeadline) {
 TEST_F(DistributedContextWait, NoDeadlineWithMetalOperationTimeout) {
     ASSERT_STREQ(std::getenv("TT_METAL_OPERATION_TIMEOUT_SECONDS"), "0.2");
     DistributedContext::get_current_world()->barrier();
+}
+
+// Two timed barriers in a row: the first absorbs rank 1's late arrival, the second finds nothing left from it.
+TEST_F(DistributedContextWait, TwoTimedBarriersInARow) {
+    const auto& world = DistributedContext::get_current_world();
+    world->barrier(std::chrono::seconds{5});
+    world->barrier(std::chrono::seconds{5});
+}
+
+// Rank 1 never calls the timed barrier: rank 0 names it, and nothing is left pending for the barrier after it.
+TEST_F(DistributedContextWait, MissingPeerIsNamed) {
+    const auto& world = DistributedContext::get_current_world();
+    if (*world->rank() == 0) {
+        try {
+            world->barrier(std::chrono::milliseconds{500});
+            FAIL() << "the barrier completed without rank 1";
+        } catch (const multihost::BarrierTimeoutError& error) {
+            EXPECT_EQ(*error.rank(), 0);
+            EXPECT_EQ(error.missing_ranks(), std::vector<multihost::Rank>{multihost::Rank{1}});
+            EXPECT_NE(std::string_view(error.what()).find("rank 1 never arrived"), std::string_view::npos)
+                << error.what();
+        }
+    }
+    world->barrier();
+}
+
+// Rank 0 is the one that never arrives: rank 1 gets no verdict and names rank 0 after twice the timeout.
+TEST_F(DistributedContextWait, MissingRootIsNamed) {
+    const auto& world = DistributedContext::get_current_world();
+    if (*world->rank() == 1) {
+        const auto start = std::chrono::steady_clock::now();
+        try {
+            world->barrier(std::chrono::milliseconds{500});
+            FAIL() << "the barrier completed without rank 0";
+        } catch (const multihost::BarrierTimeoutError& error) {
+            EXPECT_EQ(*error.rank(), 1);
+            EXPECT_EQ(error.missing_ranks(), std::vector<multihost::Rank>{multihost::Rank{0}});
+            EXPECT_NE(
+                std::string_view(error.what()).find("rank 0 never arrived (no verdict from rank 0 within 1 s)"),
+                std::string_view::npos)
+                << error.what();
+            EXPECT_GE(std::chrono::steady_clock::now() - start, std::chrono::seconds{1});
+        }
+    } else {
+        std::this_thread::sleep_for(std::chrono::seconds{4});  // past rank 1's two-second start and its wait
+    }
+    world->barrier();
+}
+
+// The ranks that arrived go on without the missing one: a sub-context of the survivors, with a barrier of its own.
+TEST_F(DistributedContextWait, SurvivorsContinueWithoutMissingRank) {
+    const auto& world = DistributedContext::get_current_world();
+    if (*world->rank() == 0) {
+        std::vector<multihost::Rank> missing;
+        try {
+            world->barrier(std::chrono::milliseconds{500});
+        } catch (const multihost::BarrierTimeoutError& error) {
+            missing = error.missing_ranks();
+        }
+        ASSERT_EQ(missing, std::vector<multihost::Rank>{multihost::Rank{1}});
+        std::vector<int> survivors{0};
+        const auto survivors_context = world->create_sub_context(survivors, std::chrono::seconds{5});
+        EXPECT_EQ(*survivors_context->size(), 1);
+        survivors_context->barrier(std::chrono::seconds{1});
+    }
+    world->barrier();
 }
 
 }  // namespace

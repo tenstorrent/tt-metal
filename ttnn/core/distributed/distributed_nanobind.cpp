@@ -1199,6 +1199,25 @@ void py_module(nb::module_& mod) {
     using namespace tt::tt_metal::distributed::multihost;
 
     nb::exception<PeerExitError>(mod, "PeerExitError", PyExc_RuntimeError);
+    // BarrierTimeoutError carries the ranks that never arrived. Translated by hand, so the Python exception gets
+    // them as `missing_ranks`, a list of ints, next to the message. The type object lives as long as the module.
+    nb::exception<BarrierTimeoutError> barrier_timeout_type(mod, "BarrierTimeoutError", PyExc_RuntimeError);
+    nb::register_exception_translator(
+        [](const std::exception_ptr& pending, void* payload) {
+            try {
+                std::rethrow_exception(pending);
+            } catch (const BarrierTimeoutError& error) {
+                nb::handle type(static_cast<PyObject*>(payload));
+                nb::list missing;
+                for (const auto rank : error.missing_ranks()) {
+                    missing.append(*rank);
+                }
+                nb::object exception = type(error.what());
+                exception.attr("missing_ranks") = missing;
+                PyErr_SetObject(type.ptr(), exception.ptr());
+            }
+        },
+        barrier_timeout_type.inc_ref().ptr());
     mod.def(
         "peer_exits",
         []() {

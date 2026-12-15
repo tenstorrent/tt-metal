@@ -70,6 +70,8 @@ else()
 endif()
 # Also used by MPI builds when the process was not launched as part of an MPI job.
 list(APPEND DISTRIBUTED_SRC multihost/single_host_context.cpp)
+# The timed barrier's protocol: transport-independent, over a context's own point-to-point calls.
+list(APPEND DISTRIBUTED_SRC multihost/timed_barrier.cpp)
 
 # The host-to-host hop is MPI one-sided RMA and there is no version of it without one, so
 # these two follow USE_MPI while the device legs build unconditionally.

@@ -3,9 +3,11 @@
 
 #pragma once
 
+#include <cerrno>
 #include <exception>
 #include <string>
 #include <utility>
+#include <vector>
 #include <tt_stl/strong_type.hpp>
 
 namespace tt::tt_metal::distributed::multihost {
@@ -38,6 +40,27 @@ private:
     Rank rank_;
     int peer_rank_;
     int peer_code_;
+    std::string message_;
+};
+
+/// Thrown by a timed barrier when its deadline passed with some ranks still absent. Every rank that did arrive
+/// throws this with the same `missing_ranks()`, numbered as in the barrier's context, and the barrier leaves
+/// nothing pending on that context: the survivors can go on together, for example on a `create_sub_context()`
+/// without the missing ranks. The job is not stopped unless the exception is left uncaught.
+class BarrierTimeoutError : public DistributedException {
+public:
+    BarrierTimeoutError(Rank rank, std::vector<Rank> missing_ranks, std::string msg) :
+        rank_(rank), missing_ranks_(std::move(missing_ranks)), message_(std::move(msg)) {}
+    Rank rank() const noexcept override { return rank_; }
+    int error_code() const noexcept override { return ETIMEDOUT; }
+    const std::string& message() const noexcept override { return message_; }
+    const std::string& error_string() const noexcept override { return message_; }
+    /// The ranks that had not arrived at the deadline, in ascending order.
+    const std::vector<Rank>& missing_ranks() const noexcept { return missing_ranks_; }
+
+private:
+    Rank rank_;
+    std::vector<Rank> missing_ranks_;
     std::string message_;
 };
 
