@@ -16,6 +16,7 @@ from ....pipelines.minimax_h3.pipeline_minimax_h3_flash import (
     MiniMaxH3FlashTimeEmbedding,
     compact_blocks,
     densify_lowrank,
+    flash_digest,
     flash_state_to_base,
     pad_time_embed_dim,
 )
@@ -284,3 +285,28 @@ def test_an_explicit_flash_path_is_checked_for_the_partition(tmp_path, monkeypat
         resolve_snapshot(FLASH_REPO_ID, "ref2va_bf16", weights_dir=clone, **FLASH_SNAPSHOT)
     with expect_error(WeightsNotFoundError, "not a directory"):
         resolve_snapshot(FLASH_REPO_ID, "fl2va_bf16", weights_dir=tmp_path / "absent", **FLASH_SNAPSHOT)
+
+
+def _flash_partition(path):
+    path.mkdir()
+    (path / "config.json").write_text("{}")
+    (path / "model-00001.safetensors").write_bytes(b"a" * 8)
+    (path / "diffusion_pytorch_model.safetensors.index.json").write_text(
+        '{"weight_map": {"w": "model-00001.safetensors"}}'
+    )
+    return path
+
+
+def test_flash_digest_follows_the_shards(tmp_path):
+    partition = _flash_partition(tmp_path / "fl2va_bf16")
+    before = flash_digest(partition)
+    assert flash_digest(partition) == before
+    (partition / "model-00001.safetensors").write_bytes(b"b" * 16)
+    assert flash_digest(partition) != before
+
+
+def test_flash_digest_follows_the_config_and_index(tmp_path):
+    partition = _flash_partition(tmp_path / "fl2va_bf16")
+    before = flash_digest(partition)
+    (partition / "config.json").write_text('{"hyperflow_gate": 0.25}')
+    assert flash_digest(partition) != before

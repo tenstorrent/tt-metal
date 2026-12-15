@@ -8,6 +8,7 @@ import json
 import os
 import re
 from dataclasses import dataclass
+from pathlib import Path
 
 import torch
 from loguru import logger
@@ -15,6 +16,7 @@ from safetensors import safe_open
 
 import ttnn
 
+from ...utils.cache import checkpoint_id
 from .hyperflow_minimax_h3 import MiniMaxH3HyperFlow
 from .pipeline_minimax_h3 import AUDIO_SHIFT, VIDEO_SHIFT, MiniMaxH3Pipeline
 from .scheduler import MiniMaxH3Scheduler
@@ -169,6 +171,21 @@ def flash_state_to_base(
     return state, endpoint
 
 
+_INDEX_FILE = "diffusion_pytorch_model.safetensors.index.json"
+
+
+def flash_digest(directory: Path) -> str:
+    """Names a partition's content for the conversion cache: its config and index, and each indexed shard.
+
+    The shards are named by `checkpoint_id` (HF blob hash, else path, size and mtime), so replacing one in place
+    changes the key even when the config and index stay byte-identical.
+    """
+    index = directory / _INDEX_FILE
+    shards = sorted({directory / name for name in json.loads(index.read_text())["weight_map"].values()})
+    layout = hashlib.sha256((directory / "config.json").read_bytes() + index.read_bytes()).hexdigest()
+    return hashlib.sha256(f"{layout}:{checkpoint_id(*shards)}".encode()).hexdigest()
+
+
 class MiniMaxH3FlashPipeline(MiniMaxH3Pipeline):
     def __init__(self, *, flash_path: str | os.PathLike | None = None, **kwargs) -> None:
         task = kwargs.get("task", "t2va")
@@ -179,13 +196,7 @@ class MiniMaxH3FlashPipeline(MiniMaxH3Pipeline):
         directory = self.flash_dir / self.flash_subfolder
         self._flash_config = json.loads((directory / "config.json").read_text())
         self.flash_layout = MiniMaxH3FlashLayout.from_config(self._flash_config)
-        self._flash_digest = hashlib.sha256(
-            b"".join(
-                (directory / name).read_bytes()
-                for name in ("config.json", "diffusion_pytorch_model.safetensors.index.json")
-                if (directory / name).is_file()
-            )
-        ).hexdigest()
+        self._flash_digest = flash_digest(directory)
         self.densified_linears: int | None = None
         stored = self.read_flash_tensors(
             [f"{p}{k}" for p in ("time_embedder.", _ENDPOINT_PREFIX) for k in _TIME_EMBEDDER_KEYS]
@@ -305,6 +316,7 @@ __all__ = [
     "FLASH_PATH_ENV",
     "FLASH_SIGMA_GRIDS",
     "FLASH_SNAPSHOT",
+    "flash_digest",
     "FLASH_SUBFOLDERS",
     "MiniMaxH3FlashLayout",
     "MiniMaxH3FlashPipeline",
