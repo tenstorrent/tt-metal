@@ -80,3 +80,17 @@ T/t1686/out 13 G, T/out 9.6 G, T/t1757/out 5 G, fasth3-t1792/dev-out 4.6 G, T/t1
   ended 8828 that is all of them.
 - Order o948 (ErosMax fast teeth and lips) is task 1936's: nothing in this task changes for it.
 - Left: the coordinator's word on the options; end note; `ttp obligation receipt o950`; result.json.
+
+## State of 14:52 PST (run 7696): handed off `waiting`
+- End notes sent 14:47 PST (two ROWS notes). df 14:44 PST: 240,509 MiB free (234.9 G) with task 1936's raw file
+  (37.5 GiB) on the disk; its leaf of about 41 G is not written yet (3 transformer leaves in cache/dit). With it:
+  194-198 G, so 2-6 G under the 200 G of the coordinator's reading (update of 14:36 PST).
+- Options sent to the coordinator 14:41 PST (TABLE.md, last section); none taken; no answer by 14:52 PST.
+- Wait: probe1937.sh (a fourth leaf on the disk and quiet for 5 min, or 16:30 PST).
+- Exact next step on the wake: `ssh yyz2-c21u08 'df -BM --output=avail /mnt/raid | tail -1'`.
+  204,800 MiB or more with the leaf there: add the row to TABLE.md, note, hand off done.
+  Less: do only what a coordinator update names (option 1 is `fasth3-t1936/v1t.safetensors`, which task 1936's
+  KEEP.txt protects until that task or the coordinator says it may go; removal through rm1937.sh / rmfiles1937.sh
+  with the checks of message id 5106, path printed first, nice 19, ledger text after). No word: hand off done with
+  the row and the open options; remove nothing.
+- Nothing of this task runs on the box (pgrep count 0 at 14:44 PST); detached jobs all ended (t1937-asm2 rc 0).
