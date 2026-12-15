@@ -627,6 +627,17 @@ void stop_inter_domain_requests(
     }
 }
 
+InterDomainDrainMarker get_inter_domain_drain_marker(const InterDomainPort& port) {
+    TT_FATAL(port.has_router, "inter-domain: {} eth channel {} has no router", port.node, port.eth_chan);
+    const auto core = router_core(port);
+    const uint64_t ctrl = ctrl_addr(port);
+    return InterDomainDrainMarker{
+        .exit_node = port.node,
+        .router_core = tt::tt_metal::CoreCoord(core.x, core.y),
+        .payload_addr = static_cast<uint32_t>(ctrl + control_offset(port, ControlBlock::Field::marker_payload)),
+        .count_addr = static_cast<uint32_t>(ctrl + control_offset(port, ControlBlock::Field::marker_count))};
+}
+
 void append_inter_domain_connection_rt_args(
     const InterDomainPort& port,
     tt::tt_metal::Program& program,

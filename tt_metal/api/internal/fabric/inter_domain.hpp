@@ -147,6 +147,21 @@ std::vector<InterDomainPort> force_disconnect_inter_domain_peer(
     std::chrono::milliseconds timeout = std::chrono::seconds(30),
     std::span<const InterDomainRequestHandler> handlers = {});
 
+// Where one chip's drain marker for `port`'s wave is written. Fixed for the life of the fabric.
+struct InterDomainDrainMarker {
+    FabricNodeId exit_node{MeshId{0}, 0};  // the port's chip: the marker's fabric destination
+    tt::tt_metal::CoreCoord router_core;   // the port's router on that chip, virtual NoC coordinates
+    uint32_t payload_addr = 0;             // 16 bytes of any value are written here
+    uint32_t count_addr = 0;               // then this 32-bit counter is incremented by 1 over the NoC
+};
+
+// The marker of `port`. A chip other than `exit_node` posts it as one fused write and flushed atomic increment,
+// routed to `exit_node` for local delivery (not out the cable), on the connection and routing plane its requests
+// toward `port` use, after its last such request and only while the port's wave is pending. One per chip per wave:
+// a count above the target makes the cleanup and connect calls throw. The exit chip posts none; the cleanup counts
+// it. Reads no device memory. Throws std::runtime_error when inter-domain fabric is off or the port has no router.
+InterDomainDrainMarker get_inter_domain_drain_marker(const InterDomainPort& port);
+
 // Read on device with WorkerToFabricEdmSender::build_from_args.
 void append_inter_domain_connection_rt_args(
     const InterDomainPort& port,

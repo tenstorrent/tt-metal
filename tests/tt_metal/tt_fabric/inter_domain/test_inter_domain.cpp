@@ -61,14 +61,16 @@ const CoreCoord kCore{0, 0};           // receives; the senders are on the cores
 constexpr uint32_t kTableOffset = 1024;  // a sender core's InterDomainExitTable, past its packet header
 
 // A sender core's exit table, with the one exit `exit` toward `domain`, stored directly: these senders leave by ports
-// set_inter_domain_exit refuses (a relaying router, or a port another process holds). Returns the table's address.
-uint32_t store_exit_table(IDevice* dev, const CoreCoord& core, uint32_t domain, uint32_t exit) {
+// set_inter_domain_exit refuses (a relaying router, or a port another process holds). Appends the sender's arguments
+// that follow its route: the table's address, `domain`, and an empty drain marker group.
+void append_exit_args(
+    std::vector<uint32_t>& args, IDevice* dev, const CoreCoord& core, uint32_t domain, uint32_t exit) {
     const uint32_t addr = dev->allocator()->get_base_allocator_addr(HalMemType::L1) + kTableOffset;
     std::vector<uint32_t> table(sizeof(InterDomainExitTable) / sizeof(uint32_t), 0);
     table[0] = domain;
     table[1] = exit;
     tt::tt_metal::detail::WriteToDeviceL1(dev, core, addr, table);
-    return addr;
+    args.insert(args.end(), {addr, domain, 0, 0, 0, 0, 0, 0});
 }
 
 std::optional<uint32_t> env_u32(const char* name) {
@@ -470,14 +472,8 @@ void run(Mode mode) {
             } else if (exit.mesh == my_mesh) {
                 route = 1;
             }
-            std::vector<uint32_t> args = {
-                base + kSrcOffset,
-                base + kHeaderOffset,
-                kNumPackets,
-                kPacketSize,
-                route,
-                store_exit_table(dev, core, *peer_domain, exit.mesh | (exit.chip << 16) | (exit.action << 24)),
-                *peer_domain};
+            std::vector<uint32_t> args = {base + kSrcOffset, base + kHeaderOffset, kNumPackets, kPacketSize, route};
+            append_exit_args(args, dev, core, *peer_domain, inter_domain_exit_word(exit.mesh, exit.chip, exit.action));
             args.push_back(static_cast<uint32_t>(send.to.size()));
             for (uint64_t to : send.to) {
                 const auto& rx = peer.rx.at(to);
@@ -1199,15 +1195,10 @@ TEST(InterDomain, RelayingPlanes) {
             base + kHeaderOffset,
             kRelayPackets,
             kRelayPacketSize,
-            0,  // straight out of its chip
-            store_exit_table(dev, core, *peer_domain, *it->node.mesh_id | (it->node.chip_id << 16) | (action << 24)),
-            *peer_domain,
-            1,
-            to.x,
-            to.y,
-            to.addr + slot * kRelayBytes,
-            to.mesh,
-            to.chip};
+            0};  // straight out of its chip
+        append_exit_args(
+            args, dev, core, *peer_domain, inter_domain_exit_word(*it->node.mesh_id, it->node.chip_id, action));
+        args.insert(args.end(), {1, to.x, to.y, to.addr + slot * kRelayBytes, to.mesh, to.chip});
         append_inter_domain_connection_rt_args(*it, program, core, args);
         SetRuntimeArgs(program, kernel, core, args);
         distributed::MeshWorkload workload;
@@ -1324,8 +1315,8 @@ TEST(InterDomain, RelayingPlanes) {
             const uint64_t exit_asic = mine_routed[i].asic;
             const auto exit = node_of.at(exit_asic);
             // the exit chip and the cable's direction bit on it, as the packet header's InterDomainExit word
-            const uint32_t exit_word = *exit.mesh_id | (exit.chip_id << 16) |
-                                       ((1u << control_plane.routing_direction_to_eth_direction(port.direction)) << 24);
+            const uint32_t exit_word = inter_domain_exit_word(
+                *exit.mesh_id, exit.chip_id, 1u << control_plane.routing_direction_to_eth_direction(port.direction));
             auto add = [&](std::tuple<uint64_t, uint32_t, uint32_t> channel,
                            uint64_t asic,
                            uint64_t to_asic,
@@ -1357,19 +1348,10 @@ TEST(InterDomain, RelayingPlanes) {
                         .noc = NOC::RISCV_0_default,
                         .defines = {{"FABRIC_2D", "1"}}});
                 std::vector<uint32_t> args = {
-                    base + kRelaySrcOffset,
-                    base + kHeaderOffset,
-                    kRelayPackets,
-                    kRelayPacketSize,
-                    behind ? 1u : 0u,
-                    store_exit_table(dev, core, *peer_domain, exit_word),
-                    *peer_domain,
-                    1,  // one destination
-                    to.x,
-                    to.y,
-                    to.addr + slot * kRelayBytes,
-                    to.mesh,
-                    to.chip};
+                    base + kRelaySrcOffset, base + kHeaderOffset, kRelayPackets, kRelayPacketSize, behind ? 1u : 0u};
+                append_exit_args(args, dev, core, *peer_domain, exit_word);
+                // one destination
+                args.insert(args.end(), {1, to.x, to.y, to.addr + slot * kRelayBytes, to.mesh, to.chip});
                 connect(program, core, args);
                 SetRuntimeArgs(program, kernel, core, args);
                 streams.push_back(Stream{to_asic, slot});

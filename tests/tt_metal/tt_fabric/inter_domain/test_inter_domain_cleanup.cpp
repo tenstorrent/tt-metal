@@ -90,6 +90,7 @@ struct Requests {
     uint32_t count = 1;         // destinations per sender: regions first_region onward
     uint32_t first_region = 0;  // a region is a kSenderBytes slot per sending chip at the peer's receive address
     bool open_exit = true;      // open the cable's exit (Domain::open_exit) before the run
+    bool marker = false;        // after its requests, each sender posts the cable's drain marker
 };
 
 class Domain {
@@ -443,11 +444,13 @@ public:
                 continue;
             }
             const uint32_t base = dev->allocator()->get_base_allocator_addr(HalMemType::L1);
-            std::vector<uint32_t> data(requests.count * kSenderBytes / 4);
-            for (uint32_t w = 0; w < data.size(); ++w) {
-                data[w] = pattern(id, asic, batch, w % (kSenderBytes / 4));
+            if (requests.count != 0) {
+                std::vector<uint32_t> data(requests.count * kSenderBytes / 4);
+                for (uint32_t w = 0; w < data.size(); ++w) {
+                    data[w] = pattern(id, asic, batch, w % (kSenderBytes / 4));
+                }
+                tt::tt_metal::detail::WriteToDeviceL1(dev, kTxCore, base + kSrcOffset, data);
             }
-            tt::tt_metal::detail::WriteToDeviceL1(dev, kTxCore, base + kSrcOffset, data);
             Program program = CreateProgram();
             const auto kernel = CreateKernel(
                 program,
@@ -464,8 +467,21 @@ public:
                 kPacketSize,
                 from_exit_chip ? 0u : 1u,
                 static_cast<uint32_t>(handler_of.at(asic).table_addr),
-                peer,
-                requests.count};
+                peer};
+            if (requests.marker) {
+                const auto m = get_inter_domain_drain_marker(port);
+                args.insert(
+                    args.end(),
+                    {m.exit_node.chip_id,
+                     *m.exit_node.mesh_id,
+                     static_cast<uint32_t>(m.router_core.x),
+                     static_cast<uint32_t>(m.router_core.y),
+                     m.payload_addr,
+                     m.count_addr});
+            } else {
+                args.insert(args.end(), {0, 0, 0, 0, 0, 0});
+            }
+            args.push_back(requests.count);
             for (uint32_t r = 0; r < requests.count; ++r) {
                 const uint32_t region = requests.first_region + r;
                 args.insert(
@@ -1204,6 +1220,58 @@ TEST(InterDomain, CleanupStopsAtAStuckRouter) {
     }
     d.step("cleaned");
     if (d.is_failed()) {
+        EXPECT_EQ(keys(d.cleanup(d.peer)), keys(d, cables));
+        expect_confirmed(d, cables);
+    }
+    d.step("done");
+    d.close();
+}
+
+// The chips other than a port's exit chip confirm its drain wave themselves: each posts the port's drain marker on the
+// connection its requests took, after them, and the cleanup waits for the counts those markers raise.
+TEST(InterDomain, CleanupConfirmsWithSenderMarkers) {
+    START_OR_SKIP(d);
+    const size_t healthy_chips = d.is_failed() ? d.peer_rx.size() : d.my_rx.size();
+    if (healthy_chips < 2) {
+        d.close();
+        GTEST_SKIP() << "a domain of one chip confirms its wave with no marker";
+    }
+    const auto cables = d.cables();
+    ASSERT_FALSE(cables.empty()) << "no cable to domain " << d.peer;
+    const size_t cable = cables.front();
+    d.connect_all(cables);
+    d.step("connected");
+    if (d.is_failed()) {
+        d.set_routers(cables, RouterCommand::PAUSE);
+    }
+    d.step("hung");
+    if (!d.is_failed()) {
+        d.start_senders(cable, 0);
+        EXPECT_THAT(
+            error_of([&] { d.cleanup(d.peer, false, std::chrono::seconds(3), std::chrono::milliseconds(0), true); }),
+            HasSubstr("not confirmed within"));
+        for (size_t i : cables) {
+            const auto c = get_inter_domain_control(d.ports[i]);
+            EXPECT_EQ(c.marker_target, d.device_of.size()) << d.ports[i].node;
+            EXPECT_EQ(c.marker_count, 1u) << d.ports[i].node << ": counted before any marker";
+        }
+        EXPECT_TRUE(d.finished_within(kFinishDeadline)) << "the senders never finished after the cleanup";
+        for (size_t i : cables) {
+            d.start_senders(i, 0, false, {.count = 0, .open_exit = false, .marker = true});
+            EXPECT_TRUE(d.finished_within(kFinishDeadline)) << d.ports[i].node << ": the markers were never posted";
+        }
+        EXPECT_EQ(
+            keys(d.cleanup(d.peer, false, std::chrono::seconds(30), std::chrono::milliseconds(0), true)),
+            keys(d, cables));
+        expect_confirmed(d, cables);
+        d.start_senders(cable, 0, false, {.count = 0, .open_exit = false, .marker = true});
+        EXPECT_TRUE(d.finished_within(kFinishDeadline)) << "the extra markers were never posted";
+        EXPECT_THAT(
+            error_of([&] { d.cleanup(d.peer, false, std::chrono::seconds(3)); }), HasSubstr("more than its target"));
+    }
+    d.step("cleaned");
+    if (d.is_failed()) {
+        d.set_routers(cables, RouterCommand::RUN);
         EXPECT_EQ(keys(d.cleanup(d.peer)), keys(d, cables));
         expect_confirmed(d, cables);
     }
