@@ -649,3 +649,81 @@ the saved forwards in `.../full`.
 - Next step at the wake (forward 6 saved, or 03:30 PST): as in the section "the wait from here on". If forward 6
   is not saved at 03:30 PST and the job is alive: one times note, move `wake-by` to the new conservative end
   and wait again; do not start anything.
+
+### Added 22:40 PST 12-14 (run 7614): forward 5 in, the lock on yyz2-d30u08, new times
+
+- Woken 22:23 PST by the probe ("arm A has 5 rows") with pass1841.sh not run, because the spec had changed (Quad's
+  22:00-23:05 PST window; "give the new pace in your next times note").
+- State at 22:30 PST: yyz2-d26u08 up 1 day 15 min (no restart), load 35; arm A pid 2620952 alive, in forward 6 of
+  6. Forward 5 saved 22:20:33 PST (287.70 min). Its last blocks ran at 246-251 s a block (414 s earlier in that
+  forward, while task 1870's forward sat on the sibling threads until 21:36 PST).
+- New times: forward 6 saved about 01:50 PST 12-15 (50 blocks at about 250 s; forward 4 took 217 min), its row
+  about 02:00-02:45 PST, at the latest about 04:15 PST. `wake-by` stays 03:30 PST; o900 is due 05:00 PST.
+- The early read hung on `ttp lock --cpu yyz2-d30u08`: Quad task 15904 (run 47615) holds that lock exclusively
+  since 22:14 PST with a 12 h detached job. `bin/fasth3-lanes.txt` (BROKER BOXES): CPU-only work never waits on
+  that lock more than 5 minutes, then runs without it at nice 19 with a note. The first pass waited from 22:25
+  to 22:30 PST (I stopped my own waiting lock call by its pid). early1841.sh now tries the lock for 15 s
+  (`LOCKWAIT`) and then decodes without it (log line `NOLOCK`); said in the times note.
+- Timing of the pass by hand (pass1841b, rc 0, 419 s in all): before the lock 57 s with nothing new to copy (143 s
+  with a new forward's file), lock try 45 s then, decode 25 s, tracks back and over to yyz2-c21u08 100 s, the
+  measure 118 s, same-seconds read 60 s, notes 11 s. With a new file that is over the old 380 s limit, so
+  pass1841.sh now gives the early read 430 s and the same-seconds read 130 s (inside the daemon's 600 s). If the
+  forward-6 pass still exits 6: run `bash tt-project/t1841/pass1841.sh` by hand (the steps resume).
+- Forward 5, early read (seed 42, same seconds on both tracks):
+
+  | track | line 5.08-9.96 s | first 0-5 s | whole | dB line / first |
+  |---|---|---|---|---|
+  | authors, forward 5 | 0.559 | 0.510 | 0.584 | -15.3 / -15.9 |
+  | ours, forward 5 | 0.523 | 0.415 | 0.521 | |
+  | authors minus ours, forward 4 / 5 | +0.016 / +0.036 | +0.100 / +0.095 | +0.049 / +0.063 | |
+
+  The authors' line is word-perfect (wer 0.0); its first 5 s still give no real words ("The quick delivery of our
+  divers does we have Tark ..."). Reading: the authors' code misses 0.68 too (by 0.12), so the miss is not made
+  by our port alone; but at forward 5 it is 0.036 above ours on the line, over the 0.03 the spec takes as equal,
+  and 0.06-0.10 above on the whole clip and the first 5 s. If forward 6 keeps that, the verdict line is "higher:
+  a port fault to find" for a small part of the gap, beside "the model misses the line by itself". Candidates on
+  record (section of run 7320): Flash's audio velocity drift over forwards 2-4 (task 1843, ltx-rt-mac) and the end
+  of the encoded reference voice (rows 240-254 differ by 28 %). Nobody has listened yet.
+- Sent: the forward-5 row note and progress lines on o893 and o900 (pass1841b, 22:37 PST; progress.stamp 22:37
+  PST, next 2-hourly line about 00:32 PST by the wait itself); the times note (`ROWS flash voice authors,
+  times:`, 22:39 PST); the update to the serving project in its thread, note 483ee5390f0b64b4 (898 characters).
+- ROWS.md's EARLY section has the forward-5 row, the changed early reading and the new time;
+  `voice/early-authors-a2-s42-forward5.wav` and `voice/early-ours-a2-s42-forward5.wav` are beside it.
+- The wait is the same pair, five times: `beat1841.sh next due 1797334200` with pass1841.sh. Next wake: forward 6
+  saved (pass exits 10), or 03:30 PST. Steps then: as in "the wait from here on" and "Next steps"; the final reply
+  to the serving project goes in thread af2bdeceeab2b38a.
+
+### Added 22:55 PST 12-14 (run 7614): the 22:39 PST update (Quad's power cycle of yyz2-d26u08, the free note)
+
+- The coordinator's update of 22:39 PST (turn 7615.2; it wins over the spec). Quad's statement (data; its note
+  fc83d75a05794df0): yyz2-d26u08 lost chip 46:00.0 in a reset at 22:05 PST and needs a power cycle, "which we will
+  not run while your renders live"; CPU work may go on. The coordinator's answer to Quad (note 9221f48238353526):
+  our wish is the power cycle after the render ends; if an order of the owner cannot wait, Quad may cut after about
+  23:45 PST and writes 15 minutes ahead; the coordinator then wakes this task, and forward 6 is restarted from the
+  saved forward 5 (`bash ~/fasth3-t1841/bin/upd26-1841.sh` on the box; never from the beginning, never a second
+  copy beside a live one). Acked 22:44 PST.
+- Saved forward states off the box: `/home/smarton/fasth3/data/flash-voice-authors/full/` holds forward00-04.pt
+  (forwards 1-5), the three noise files, text-state.json, text-state.pt (176 MB, copied 22:47 PST, job ts1841 rc 0),
+  run.log and progress.jsonl; forwards 1-5 are on yyz2-d30u08 too (`/mnt/raid/smarton/fasth3-t1841/.../in/`).
+  forward05.pt (forward 6) is copied by early1841.sh in the pass that follows its saving (the probe looks every few
+  minutes), and again by free1841.sh at the end. A copy from the box runs at about 1 MB/s under the render's load.
+- The free note: `tt-project/t1841/free1841.sh` (one look; `wait`: a look every 3 minutes until the epoch END,
+  default 06:00 PST 12-15). Only when the job on the box is gone, no ref1841.py runs and DONE is there: it copies
+  the result files (the list of finish1841.sh, DONE last, so finish1841.sh then skips its own copy), looks for a
+  ref1917.py run of ours and sends once either the free note to Quad (`ttp note --reply fc83d75a05794df0`: the
+  time, "FastH3's renders on yyz2-d26u08 have ended ... the box is free for its power cycle") with marker
+  `flash-voice-authors/free.sent`, or, while a ref1917.py run is still there, a note that starts `ROWS flash voice
+  authors, times:` with marker `free.held` (the coordinator then handles the free note). A job gone without DONE
+  sends nothing. Exit codes are in its head. At 22:48 PST a ref1917.py run of ours was on the box (pid 1742777,
+  task 1917's `ref-fl107-s42-fp32`), so the `free.held` note is the likely one.
+  It runs now as the detached job `free1841` of run 7614 (`state/runs/7614/free1841.log`, `.rc`), with the
+  killscan stand-ins on PATH (`flash-voice-authors/shim`): killscan flags its two `pgrep` listings (lines 28-29);
+  they run on the box, only list pids for the note, and no pid of them is signalled. If the waiter is not alive at
+  a wake and neither marker exists: `bash tt-project/t1841/free1841.sh` by hand after the DONE row (it is safe to
+  run at any time: it sends nothing while the render runs). After a restart of the render the waiter needs
+  nothing: it reads the job's pid file at each look.
+- The decode on yyz2-d30u08 without the cpu lock (point 3 of the update): done before the update came (the section
+  above), said in the times note of 22:39 PST.
+- Forward 6: 4 blocks in 992 s (248 s a block, load 36-44 on the box); at that pace it is saved about 01:47 PST
+  12-15. The block pace of forward 6 goes in the next times note (sent in this run).
+

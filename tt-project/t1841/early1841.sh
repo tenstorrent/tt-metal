@@ -2,7 +2,7 @@
 # early1841.sh (task 1841): the early read of the authors' voice likeness, from the forwards arm A has saved so far.
 # For each saved forwardNN.pt of arm A (yyz2-d26u08) and for the same forwards of our port's device dump (arm a2,
 # seed 42): the model's clean-sound estimate at that forward (xa + sigma * va), decoded with the authors' audio
-# decoder in the rig on yyz2-d30u08 (CPU only, 4 threads, nice 19, under `ttp lock --cpu`), then the voice likeness
+# decoder in the rig on yyz2-d30u08 (CPU only, 4 threads, nice 19, under `ttp lock --cpu` if it is free within 15 s), then the voice likeness
 # on yyz2-c21u08 with the measure of task 1735 (as finish1841.sh does it). Our port's rows say how far an estimate at
 # forward k is from the final number (0.518): that is the calibration of the authors' early rows.
 # Run again after each new forward: finished decodes and measures are kept. Rows: EARLYROW <name> likeness ...
@@ -35,12 +35,17 @@ items="$items ours-a2-s42-dec=rows:$T/dev/out/a2-s42/final-audio.npy"
 $SSH $B "mkdir -p $E/in $E/wav" || { say "END no ssh to $B"; exit 75; }
 ttp copy -- rsync -a --timeout=300 -e "$SSH" --include='forward0?.pt' --exclude='*' $F/ $B:$E/in/ || { say "END copy to $B failed"; exit 3; }
 rsync -a --timeout=120 -e "$SSH" $P/t1841/early1841.py $B:$E/early1841.py || { say "END copy to $B failed"; exit 3; }
-ttp lock --cpu yyz2-d30u08 -- $SSH $B "cd $E && todo=''; for it in $items; do n=\${it%%=*}; [ -s wav/\$n.wav ] || todo=\"\$todo \$it\"; done; \
+rcmd="cd $E && todo=''; for it in $items; do n=\${it%%=*}; [ -s wav/\$n.wav ] || todo=\"\$todo \$it\"; done; \
   [ -z \"\$todo\" ] && { echo 'nothing new to decode'; exit 0; }; \
   nice -n 19 env -i PATH=/usr/bin:/bin HOME=$T/home LANG=C.UTF-8 OMP_NUM_THREADS=4 MKL_NUM_THREADS=4 \
   $T/venv/bin/python -I $E/early1841.py --audio-vae $T/model/audio_vae --out $E/wav \$todo >> $E/early.log 2> $E/early.err; rc=\$?; \
   grep EARLY $E/early.log | tail -n 20 | cut -c1-420; [ \$rc = 0 ] || { echo \"decode rc \$rc\"; tail -n 20 $E/early.err | cut -c1-300; }; exit \$rc"
-rc=$?; [ $rc = 0 ] || { say "END decode on $B: rc $rc"; exit $([ $rc = 75 ] && echo 75 || echo 3); }
+# The box lock only to start (bin/fasth3-lanes.txt, BROKER BOXES: CPU-only work never waits on it more than 5 minutes,
+# then runs without it at nice 19 with a note). Quad's 12 h job holds it since 22:14 PST 12-14 and run 7614 waited
+# over 5 min from 22:25 PST: from then on the wait here is 15 s (LOCKWAIT), so the read fits the daemon's 600 s.
+ttp lock --timeout ${LOCKWAIT:-15} --cpu yyz2-d30u08 -- $SSH $B "$rcmd"; rc=$?
+if [ $rc = 75 ]; then say "NOLOCK the lock of $B is busy: the decode runs without it (CPU only, 4 threads, nice 19)"; $SSH $B "$rcmd"; rc=$?; fi
+[ $rc = 0 ] || { say "END decode on $B: rc $rc"; exit $([ $rc = 75 ] && echo 75 || echo 3); }
 rsync -a --timeout=300 -e "$SSH" --include='*.wav' --exclude='*' $B:$E/wav/ $W/raw/ || { say "END no tracks back from $B"; exit 3; }
 rsync -a --timeout=60 -e "$SSH" $B:$E/early.log $W/early.log
 # 3. 16 kHz mono tracks, then the measure on yyz2-c21u08

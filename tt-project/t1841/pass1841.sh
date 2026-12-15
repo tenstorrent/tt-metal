@@ -6,7 +6,7 @@
 # lines printed here: arm A's job gone or failed, no answer from the box, the early read failed, or a row that needs
 # judging (the authors' likeness at 0.60 or more, more than 0.08 from ours at the same forward, or words wrong), or
 # forward 6 saved (exit 10: the final steps), or the clock past the epoch in snd-early/wake-by (exit 11). It must end
-# inside the daemon's 600 s for an on_pass_cmd: the early read has 380 s, the same-seconds read 150 s.
+# inside the daemon's 600 s for an on_pass_cmd: the early read has 430 s, the same-seconds read 130 s (run 7614: 348 s and 60 s measured, plus a new forward's copy).
 # Safe to run twice: a row is noted once (snd-early/pass-<k>.noted). DRY=1 prints the note instead of sending it;
 # FROM=<k> starts at forward k (a test).
 set -uo pipefail
@@ -24,17 +24,17 @@ prog() { [ -n "${DRY:-}" ] && { echo "DRY progress: $1"; return; }
   for ob in o893 o900; do $ttp obligation --task 1841 progress $ob "$1" > /dev/null 2>&1 || echo "t1841 pass: no progress line on $ob"; done; touch $W/progress.stamp; }
 # forward 6 is the final sound: its row is out, the rest needs the task (exit 10 wakes it)
 last6() { [ "${rows:-0}" -ge 6 ] 2> /dev/null && [ -z "${DRY:-}" ] && { echo "t1841 pass: forward 6 is saved and its row is out: the final steps need the task (NOTES.md: judge the row, the final ROWS note, the reply to the serving project, finish1841.sh once the DONE row is there)"; exit 10; }
-  [ -s $W/wake-by ] && [ -z "${DRY:-}" ] && [ "$(date +%s)" -ge "$(cat $W/wake-by)" ] 2> /dev/null && { echo "t1841 pass: the wake time in $W/wake-by has come ($rows forwards saved): o900 is due 04:00 PST 12-15, say what is delivered and the new time"; exit 11; }
+  [ -s $W/wake-by ] && [ -z "${DRY:-}" ] && [ "$(date +%s)" -ge "$(cat $W/wake-by)" ] 2> /dev/null && { echo "t1841 pass: the wake time in $W/wake-by has come ($rows forwards saved): o900 is due 05:00 PST 12-15, say what is delivered and the new time"; exit 11; }
   return 0; }
 new=""; for k in $(seq ${FROM:-4} 6); do [ "$k" -le "${rows:-0}" ] 2> /dev/null && { [ -n "${DRY:-}" ] || [ ! -e $W/pass-$k.noted ]; } && new="$new $k"; done
 if [ -z "$new" ]; then
   prog "$now: arm A alive on $A, $rows forwards saved, now at $(v last), host load $(v load)"
   echo "t1841 pass: nothing new saved ($rows forwards): progress recorded"; last6; exit 0
 fi
-timeout 380 bash $P/t1841/early1841.sh > $W/pass.log 2>&1; erc=$?
+timeout 430 bash $P/t1841/early1841.sh > $W/pass.log 2>&1; erc=$?
 [ $erc = 0 ] || { echo "t1841 pass: early1841.sh rc=$erc"; tail -n 6 $W/pass.log | cut -c1-300; exit 6; }
 # the same seconds on both tracks (span1841.py): without its rows the note says the windows differ
-timeout 150 bash $P/t1841/span1841.sh >> $W/pass.log 2>&1 || echo "t1841 pass: span1841.sh failed: the row is on each track's own window"
+timeout 130 bash $P/t1841/span1841.sh >> $W/pass.log 2>&1 || echo "t1841 pass: span1841.sh failed: the row is on each track's own window"
 judge=0
 for k in $new; do
   out=$(python3 -I - $W/measures.jsonl $k $W/span.jsonl << 'PY'
