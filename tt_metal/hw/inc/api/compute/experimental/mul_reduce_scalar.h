@@ -136,7 +136,7 @@ ALWI void mul_reduce_scalar_tile_impl(uint32_t icb0, uint32_t icb1, uint32_t ocb
     // Step 6: Perform column reduction for each product tile, accumulating into dest[0]
     // First iteration (i=0) - no move needed
 #ifdef ARCH_QUASAR
-    MATH((llk_math_mul_reduce_column<reduce_f>(0, icb0, icb1)));
+    MATH((llk_math_mul_reduce_column<reduce_f, is_fp32_dest_acc_en>(0, icb0, icb1)));
 #else
     MATH((llk_math_mul_reduce_column<reduce_f>(0, icb0)));
 #endif
@@ -146,7 +146,7 @@ ALWI void mul_reduce_scalar_tile_impl(uint32_t icb0, uint32_t icb1, uint32_t ocb
     for (uint32_t i = 1; i < product_tiles; i++) {
 #ifdef ARCH_QUASAR
         MATH((llk_math_mul_reduce_scalar_move_dest_to_src<EltwiseBinaryReuseDestType::DEST_TO_SRCA>(i, icb0)));
-        MATH((llk_math_mul_reduce_column<reduce_f>(0, icb0, icb1)));
+        MATH((llk_math_mul_reduce_column<reduce_f, is_fp32_dest_acc_en>(0, icb0, icb1)));
 #else
         MATH((llk_math_mul_reduce_scalar_move_dest_to_src<EltwiseBinaryReuseDestType::DEST_TO_SRCA>(i)));
         MATH((llk_math_mul_reduce_column<reduce_f>(0, icb0)));

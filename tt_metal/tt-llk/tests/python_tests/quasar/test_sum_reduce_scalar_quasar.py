@@ -73,6 +73,13 @@ def _tile_dimensions_for_format(formats):
     return ALL_TILE_DIMENSIONS
 
 
+def _fidelities_for_format(formats):
+    # With 32-bit DEST the pools run on Tf32, so a Float16_b input has HiFi phases to check too.
+    if dest_acc_for(formats.output_format) == DestAccumulation.Yes:
+        return list(MathFidelity)
+    return get_valid_math_fidelities(formats)
+
+
 def _num_tiles_for_format(formats):
     # One tile, and a full DEST half section
     return (
@@ -85,7 +92,7 @@ def _num_tiles_for_format(formats):
 @pytest.mark.quasar
 @parametrize(
     formats=FORMATS,
-    math_fidelity=lambda formats: get_valid_math_fidelities(formats),
+    math_fidelity=_fidelities_for_format,
     num_tiles=_num_tiles_for_format,
     tile_dimensions=_tile_dimensions_for_format,
     run_types=[[PerfRunType.L1_TO_L1]],

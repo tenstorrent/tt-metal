@@ -17,6 +17,31 @@
 // Every call takes what it needs as arguments, so nothing is shared between TRISCs of different Neos.
 
 /**
+ * @brief Format SrcA and SrcB hold during the pools.
+ *
+ * A 32-bit DEST datum moves to a source register with 10 mantissa bits, so the init programs Tf32 for
+ * both and the fidelity schedule covers those bits. A 16-bit DEST keeps the unpacked formats.
+ *
+ * @tparam EN_32BIT_DEST: Set when DEST holds 32-bit datums.
+ * @param unpacked_format: Format the unpacker programmed for the source register.
+ */
+template <bool EN_32BIT_DEST>
+constexpr DataFormat mul_reduce_scalar_pool_format_(const DataFormat unpacked_format)
+{
+    return EN_32BIT_DEST ? DataFormat::Tf32 : unpacked_format;
+}
+
+/**
+ * @brief Fidelity schedule of the pools for the unpacked SrcA and SrcB formats.
+ */
+template <ckernel::MathFidelity MATH_FIDELITY_TYPE, bool EN_32BIT_DEST>
+inline ckernel::math::MathFidelitySchedule mul_reduce_scalar_schedule_(const DataFormat srca_format, const DataFormat srcb_format)
+{
+    return ckernel::math::math_fidelity_schedule<MATH_FIDELITY_TYPE>(
+        mul_reduce_scalar_pool_format_<EN_32BIT_DEST>(srca_format), mul_reduce_scalar_pool_format_<EN_32BIT_DEST>(srcb_format));
+}
+
+/**
  * @brief Pool one 16x16 face over @p num_phases fidelity phases, ending with @p last_addr_mod.
  */
 inline void mul_reduce_scalar_pool_(const std::uint32_t num_phases, const std::uint8_t last_addr_mod)
@@ -32,18 +57,21 @@ inline void mul_reduce_scalar_pool_(const std::uint32_t num_phases, const std::u
 /**
  * @brief Initialize the reduce tail of mul_reduce_scalar.
  *
- * SrcA and SrcB keep the unpacker's formats, because MOVD2A and MOVD2B move only the top 16 bits of
- * a 32-bit DEST datum. The fidelity follows those formats.
+ * With 32-bit DEST it programs Tf32 for SrcA and SrcB (@ref mul_reduce_scalar_pool_format_). The
+ * fidelity follows the formats the pools see.
  *
  * @tparam MATH_FIDELITY_TYPE: Requested fidelity for both pool stages.
- * @param srca_format: Unpacked format of the reduced operand, which SrcA holds.
- * @param srcb_format: Unpacked format of the second operand, which SrcB and the scaler use.
+ * @tparam EN_32BIT_DEST: Set when DEST holds 32-bit datums.
+ * @param srca_format: Format the unpacker programmed for SrcA, from the reduced operand.
+ * @param srcb_format: Format the unpacker programmed for SrcB, from the second operand.
  * @param tensor_shape: Shape of the reduced tiles.
  * @note On the unpack thread, pair with @ref _llk_unpack_mul_reduce_scalar_switch_to_reduce_ (T0).
  * @note Call after the multiply or copy init, whose DEST tile stride the tail reuses. Pass the same
  *       formats and shape to the moves and pools that follow.
+ * @note With 32-bit DEST the ALU formats stay Tf32 afterwards. Rerun the multiply or copy init before
+ *       the next multiply or copy.
  */
-template <ckernel::MathFidelity MATH_FIDELITY_TYPE>
+template <ckernel::MathFidelity MATH_FIDELITY_TYPE, bool EN_32BIT_DEST>
 inline void _llk_math_mul_reduce_scalar_init_(const DataFormat srca_format, const DataFormat srcb_format, const ckernel::TensorShape& tensor_shape)
 {
     using namespace ckernel;
@@ -52,7 +80,15 @@ inline void _llk_math_mul_reduce_scalar_init_(const DataFormat srca_format, cons
     { return format == DataFormat::Float16 || format == DataFormat::Float16_b || format == DataFormat::Tf32 || format == DataFormat::Float32; };
     LLK_ASSERT(is_float_format(srca_format) && is_float_format(srcb_format), "mul_reduce_scalar pools float sources only");
 
-    const auto fidelity = math::math_fidelity_schedule<MATH_FIDELITY_TYPE>(srca_format, srcb_format);
+    if constexpr (EN_32BIT_DEST)
+    {
+        // Let the multiply or copy finish before its formats change.
+        TTI_STALLWAIT(p_stall::STALL_CFG, 0 /*wait_res_idx_2*/, p_stall::WAIT_SFPU, p_stall::MATH);
+        _configure_alu_cfg_<AluCfgType::DEFAULT, EN_32BIT_DEST>(
+            mul_reduce_scalar_pool_format_<EN_32BIT_DEST>(srca_format), mul_reduce_scalar_pool_format_<EN_32BIT_DEST>(srcb_format));
+    }
+
+    const auto fidelity = mul_reduce_scalar_schedule_<MATH_FIDELITY_TYPE, EN_32BIT_DEST>(srca_format, srcb_format);
 
     // Last phase of a pool, and every move
     addr_mod_t {.srca = {.incr = 0}, .srcb = {.incr = 0}, .dest = {.incr = 0}, .fidelity = {.incr = 0, .clr = 1}}.set(ADDR_MOD_0);
@@ -136,18 +172,19 @@ inline void _llk_math_mul_reduce_scalar_move_dest_to_src_(const std::uint32_t ti
  * @brief Add the column sums of the tile in SrcA to row 0 of DEST tile @p dst_index.
  *
  * @tparam MATH_FIDELITY_TYPE: Fidelity passed to the init.
+ * @tparam EN_32BIT_DEST: Set when DEST holds 32-bit datums.
  * @param dst_index: DEST tile that accumulates the column sums. Must be 0, the tile the final pool reads.
  * @param srca_format: SrcA format passed to the init.
  * @param srcb_format: SrcB format passed to the init.
  * @param tensor_shape: Shape of the reduced tile.
  */
-template <ckernel::MathFidelity MATH_FIDELITY_TYPE>
+template <ckernel::MathFidelity MATH_FIDELITY_TYPE, bool EN_32BIT_DEST>
 inline void _llk_math_mul_reduce_column_(
     const std::uint32_t dst_index, const DataFormat srca_format, const DataFormat srcb_format, const ckernel::TensorShape& tensor_shape)
 {
     using namespace ckernel;
     LLK_ASSERT(dst_index == 0, "mul_reduce_scalar accumulates in DEST tile 0, which the final pool reads");
-    const std::uint32_t num_phases = math::math_fidelity_schedule<MATH_FIDELITY_TYPE>(srca_format, srcb_format).phase_count;
+    const std::uint32_t num_phases = mul_reduce_scalar_schedule_<MATH_FIDELITY_TYPE, EN_32BIT_DEST>(srca_format, srcb_format).phase_count;
 
     // The pool adds into the row the SFPU just zeroed.
     TTI_STALLWAIT(p_stall::STALL_MATH, 0 /*wait_res_idx_2*/, 0 /*wait_res_idx_1*/, p_stall::WAIT_SFPU);
@@ -172,7 +209,7 @@ template <ckernel::MathFidelity MATH_FIDELITY_TYPE, bool EN_32BIT_DEST>
 inline void _llk_math_mul_reduce_scalar_(const DataFormat srca_format, const DataFormat srcb_format)
 {
     using namespace ckernel;
-    const std::uint32_t num_phases = math::math_fidelity_schedule<MATH_FIDELITY_TYPE>(srca_format, srcb_format).phase_count;
+    const std::uint32_t num_phases = mul_reduce_scalar_schedule_<MATH_FIDELITY_TYPE, EN_32BIT_DEST>(srca_format, srcb_format).phase_count;
 
     // Row 0 must be fully written before it is read back.
     TTI_STALLWAIT(p_stall::STALL_MATH, p_stall::MATH, p_stall::WAIT_SFPU, p_stall::SRCB_VLD);

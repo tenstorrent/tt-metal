@@ -54,7 +54,7 @@ inline DataFormat llk_math_mul_reduce_scalar_src_format(const std::uint32_t oper
 template <bool is_fp32_dest_acc_en, MathFidelity math_fidelity, bool enforce_fp32_accumulation = false>
 inline void llk_math_mul_reduce_scalar_reduce_init(const std::uint32_t operand_A, const std::uint32_t operand_B) {
     static_assert(!enforce_fp32_accumulation || is_fp32_dest_acc_en, "FP32 Dest must be enabled for FP32 accumulation");
-    _llk_math_mul_reduce_scalar_init_<math_fidelity>(
+    _llk_math_mul_reduce_scalar_init_<math_fidelity, is_fp32_dest_acc_en>(
         llk_math_mul_reduce_scalar_src_format(operand_A),
         llk_math_mul_reduce_scalar_src_format(operand_B),
         get_operand_tensor_shape(get_operand_id(operand_A)));
@@ -63,10 +63,10 @@ inline void llk_math_mul_reduce_scalar_reduce_init(const std::uint32_t operand_A
 /**
  * @brief Add the column sums of the tile in SrcA to DEST tile dst_index.
  */
-template <MathFidelity math_fidelity>
+template <MathFidelity math_fidelity, bool is_fp32_dest_acc_en = DST_ACCUM_MODE>
 inline void llk_math_mul_reduce_column(
     const std::uint32_t dst_index, const std::uint32_t operand_A, const std::uint32_t operand_B) {
-    _llk_math_mul_reduce_column_<math_fidelity>(
+    _llk_math_mul_reduce_column_<math_fidelity, is_fp32_dest_acc_en>(
         dst_index,
         llk_math_mul_reduce_scalar_src_format(operand_A),
         llk_math_mul_reduce_scalar_src_format(operand_B),

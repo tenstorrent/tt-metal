@@ -91,7 +91,7 @@ ALWI void sum_reduce_scalar_tile(uint32_t icb, uint32_t ocb, uint32_t num_tiles,
 
     // Step 3: Initialize reduce operation
 #ifdef ARCH_QUASAR
-    // Quasar picks the pool fidelity from the SrcA and SrcB formats. Both hold the input's format here.
+    // Quasar picks the pool fidelity from the unpacked SrcA and SrcB formats, both the input here.
     MATH((llk_math_mul_reduce_scalar_reduce_init<DST_ACCUM_MODE, MATH_FIDELITY>(icb, icb)));
 #else
     MATH((llk_math_mul_reduce_scalar_reduce_init<DST_ACCUM_MODE, MATH_FIDELITY>()));
