@@ -118,6 +118,8 @@ class DraftFused(DraftTT):
     def _anchors(self, anchors):
         if not self.o.ring:
             return super()._anchors(anchors)
+        if anchors is None:  # staged already (``stage_round(..., anchors=)``): the trace-replay entry, no host write
+            return self.P["anc"]
         self._stage(
             "anc",
             torch.as_tensor(anchors)
@@ -139,8 +141,8 @@ class DraftFused(DraftTT):
             h = ttnn.from_torch(x.reshape(tuple(t.shape)).to(torch.bfloat16), dtype=BF16, layout=TILE)
         ttnn.copy_host_to_device_tensor(h, t)
 
-    def stage_round(self, T: RoundTables, ids=None):
-        """Host -> the persistent tables of one round (D5 cos / sin + positions, D6 cos / sin / mask / positions, block ids). The only per-round H2D traffic of the fused path."""
+    def stage_round(self, T: RoundTables, ids=None, anchors=None):
+        """Host -> the persistent tables of one round (D5 cos / sin + positions, D6 cos / sin / mask / positions, block ids, the selector's anchor ids). The only per-round H2D traffic of the fused path."""
         B, qh, n = self.lanes, self.s.q_heads, self.n
         self.set_pos(self.pos_ctx, T.p_ctx)
         self.set_pos(self.pos_blk, T.p_blk)
@@ -159,6 +161,8 @@ class DraftFused(DraftTT):
         self._stage("mask", T.mask)
         if ids is not None:
             self._stage("ids", ids)
+        if anchors is not None:
+            self._anchors(anchors)
 
     # ------------------------------------------------------------------------------------------------------------------------ device position tables
     def _pos_tensor(self):
