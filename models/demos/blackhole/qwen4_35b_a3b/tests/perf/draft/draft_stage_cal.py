@@ -36,7 +36,7 @@ G0 = "/home/ttuser/ssinghal/qwen4_program/g0"
 ap = argparse.ArgumentParser()
 ap.add_argument("--label", required=True)
 ap.add_argument("--fused", default="v3,stage_pack,host_lean")
-ap.add_argument("--merge", default="dev", choices=["host", "dev"])
+ap.add_argument("--merge", default="dev", choices=["host", "dev", "devk"])
 ap.add_argument("--reps", type=int, default=50)
 ap.add_argument("--bench", type=int, default=60, help="step() rounds of the D loop")
 ap.add_argument("--k", type=int, default=7)
@@ -315,7 +315,7 @@ if a is not None and b is not None and a.tid is not None and b.tid is not None:
     )  # the device floor of a round (no host work between the two)
     T3["D_minus_floor_ms"] = round(T3["d_ms"] - T3["A_plus_B_pipelined_ms"], 4)
     # trace A of the HOST merge variant: the same ops without the device merge (persistent top-16 copies instead)
-    if args.merge == "dev":
+    if args.merge in ("dev", "devk"):
 
         def stage_a_host(t_, k_):
             dr.merge = "host"

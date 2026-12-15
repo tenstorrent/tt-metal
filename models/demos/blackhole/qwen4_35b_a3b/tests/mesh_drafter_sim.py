@@ -41,7 +41,7 @@ def main(argv=None):
     ap.add_argument(
         "--merge",
         default="host",
-        choices=["host", "dev", "check"],
+        choices=["host", "dev", "check", "devk", "checkk"],
         help="D-738 2b: the top-16 merge on the device (devmerge; the views stand-in concatenates the chips' keys on the one device) / both, compared per round",
     )
     ap.add_argument("--fused", default="v3")
@@ -243,7 +243,7 @@ def main(argv=None):
     print(f"carry (snapshot lane 0 equal to the reference's, restore): {carry_ok}", flush=True)
     if not carry_ok:
         bad.append(("carry",))
-    if a.merge == "check":
+    if a.merge in ("check", "checkk"):
         print(f"merge check: {mesh.merge_mismatch} mismatching rounds {mesh.merge_diff}", flush=True)
         if mesh.merge_mismatch and not a.mock:  # (mock: every read is zeros, nothing to compare)
             bad.append(("merge", mesh.merge_mismatch))

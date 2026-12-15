@@ -639,7 +639,7 @@ def parse(argv=None):
     ap.add_argument(
         "--draft-merge",
         default=os.environ.get("QWEN4_DRAFT_MERGE", "host"),
-        choices=["host", "dev", "check"],
+        choices=["host", "dev", "check", "devk", "checkk"],
         help="mesh drafter, D-738 2b (``draft/devmerge.py``): the per-chip top-16 merge on the host (measured) / on the device (all_gather + one top-k, trace A ends with trace B's inputs) / 'check' = host merge feeds B, the device merge is compared with it every round (merge_mismatch); env QWEN4_DRAFT_MERGE sets the default (a window's XENV)",
     )
     ap.add_argument(

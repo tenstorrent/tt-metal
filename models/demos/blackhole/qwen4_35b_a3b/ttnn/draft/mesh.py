@@ -26,6 +26,7 @@ import ttnn
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.dfl import iface
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.draft import trackernotes
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.draft.devmerge import DeviceMerge
+from models.demos.blackhole.qwen4_35b_a3b.ttnn.draft.devmergek import DeviceMergeK
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.draft.dflash2 import DRAM, RM, TILE
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.draft.drafter import LockstepDrafter
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.draft.lockstep import (
@@ -121,9 +122,14 @@ class MeshDrafter(LockstepDrafter):
         ``keep_hidden``: expose the block's hidden as ``last_hid`` (default: when not tracing; a traced A would have to return a capture-time tensor, see ``TraceStage``: the traced drafter's hidden is ``rows[k]``).
         ``merge`` (D-738 2b, ``devmerge``): ``host`` = the host merge (measured, default); ``dev`` = one all_gather + two top-ks + gathers (sort by global id; top-16 by value with the position as tie field) on the device, trace A ends with trace B's inputs (no host round trip between A and B);
         ``check`` = both: the host merge stays the one B reads, the device merge's results are compared with it every round (``merge_mismatch`` / ``merge_diff``).
+        ``devk`` / ``checkk`` (D-749 R1, default off): ``dev`` / ``check`` with the stock-op merge replaced by the two ``draft_merge`` single-core programs (``DeviceMergeK``: pack -> the same all_gather -> merge).
         """
-        if merge not in ("host", "dev", "check"):
-            raise ValueError(f"merge {merge!r}: host | dev | check")
+        if merge not in ("host", "dev", "check", "devk", "checkk"):
+            raise ValueError(f"merge {merge!r}: host | dev | check | devk | checkk")
+        self.mk = merge.endswith(
+            "k"
+        )  # D-749 R1: the merge as the two ``draft_merge`` kernels (``DeviceMergeK``) instead of the stock-op chain
+        merge = merge[:-1] if self.mk else merge
         super().__init__(ranks, W=W)
         r0 = ranks[0]
         self.spmd = len(ranks) == 1
@@ -174,7 +180,7 @@ class MeshDrafter(LockstepDrafter):
         if merge != "host":  # persistent constants / anchors of the device merge: allocated here, before any capture
             for k in self.ks:
                 self.dm[k] = [
-                    DeviceMerge(
+                    (DeviceMergeK if self.mk else DeviceMerge)(
                         r.place,
                         self.tp,
                         self.per,

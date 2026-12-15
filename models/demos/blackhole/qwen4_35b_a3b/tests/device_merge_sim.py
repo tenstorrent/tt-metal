@@ -20,6 +20,7 @@ import torch
 import ttnn
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.draft.dev import close_dev, open_dev
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.draft.devmerge import DeviceMerge
+from models.demos.blackhole.qwen4_35b_a3b.ttnn.draft.devmergek import DeviceMergeK
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.draft.lockstep import local_ids, merge_candidates, pred_ids
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.draft.place import ViewRank
 
@@ -103,10 +104,28 @@ def main():
     ap.add_argument(
         "--mutant",
         default="",
-        help="negative controls, the gate must FAIL: 'u16' = the merged ids pass through a uint16 dtype (the silicon failure of the first version: ids > 65535 saturate); 'nosort' = step 1 (sort by global id) skipped: ties follow each chip's own unstable order",
+        help="negative controls, the gate must FAIL: kernel mutants (implies --impl k) 'k1'..'k4' (merge kernel -DDM_MUTANT), 'p1' (pack kernel -DDP_MUTANT); stock-op mutants: 'u16' = the merged ids pass through a uint16 dtype (the silicon failure of the first version: ids > 65535 saturate); 'nosort' = step 1 (sort by global id) skipped: ties follow each chip's own unstable order",
+    )
+    ap.add_argument(
+        "--impl",
+        default="stock",
+        choices=["stock", "k"],
+        help="D-749 R1: 'k' = the two draft_merge kernels (devmergek.DeviceMergeK: pack -> the same concat stand-in of the all_gather -> merge) instead of the stock-op chain",
     )
     a = ap.parse_args()
     t0 = time.time()
+    if a.mutant:
+        if a.mutant in ("u16", "nosort"):
+            pass
+        elif a.mutant.startswith("k") or a.mutant == "p1":
+            a.impl = "k"  # kernel audit mutants: 'k1' ties keep the larger id, 'k2' no chip offset, 'k3' shard's last row off by one, 'k4' no previous-slot dependency, 'p1' pack: value not shifted
+            if a.mutant == "p1":
+                DeviceMergeK.pack_mutant = 1
+            else:
+                DeviceMergeK.mutant = int(a.mutant[1:])
+        else:
+            raise SystemExit(f"unknown --mutant {a.mutant}")
+    Impl = DeviceMergeK if a.impl == "k" else DeviceMerge
     if a.mutant == "u16":
         DeviceMerge._u32 = staticmethod(lambda f: ttnn.typecast(ttnn.typecast(f, ttnn.uint16), ttnn.uint32))
     elif a.mutant == "nosort":
@@ -157,7 +176,7 @@ def main():
                 pidx=vr.put(zero, ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT),
                 sidx=vr.put(zero, ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT),
             )
-            dms.append(DeviceMerge(vr, TP, PER, B, k, outs, topk=TK))
+            dms.append(Impl(vr, TP, PER, B, k, outs, topk=TK))
         for kind in a.kinds.split(","):
             vals, ids = chip_lists(rng, n, kind)
             x = rng.integers(0, TP * PER, size=B)
@@ -222,7 +241,7 @@ def main():
     close_dev(dev)
     vacuous = bool(tie_cases and not mut_differs) or big_ids == 0
     print(
-        f"SUMMARY sim=1 checks={n_cases} bad={len(bad)} tie_cases={tie_cases} mutant_differs={mut_differs} merged_ids_over_65535={big_ids}/{all_ids} vacuous={vacuous} {'PASS' if not bad and not vacuous else 'FAIL'} {time.time() - t0:.0f}s",
+        f"SUMMARY sim=1 impl={a.impl} mutant={a.mutant or '-'} checks={n_cases} bad={len(bad)} tie_cases={tie_cases} mutant_differs={mut_differs} merged_ids_over_65535={big_ids}/{all_ids} vacuous={vacuous} {'PASS' if not bad and not vacuous else 'FAIL'} {time.time() - t0:.0f}s",
         flush=True,
     )
     return 0 if not bad and not vacuous else 1
