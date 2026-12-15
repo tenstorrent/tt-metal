@@ -609,7 +609,13 @@ def run_sparse_mla_chunked_case(
         _, idx_pcc = assert_with_pcc(baseline_index[0, :seq_len], idx_nat[:seq_len], SPARSE_INDEX_PCC)
         logger.info(f"[{variant.name}] Chunked indexer cache PCC: {idx_pcc}")
     if indexer_cache_bits is not None:
-        pcc, nrmse, recall = {8: (0.999, 0.03, 0.95), 4: (0.99, 0.14, 0.90)}[indexer_cache_bits]
+        # GLM 8x4, seed 42, 2026-12-15: one run per format, 5 x 1024 rows, two 64-channel
+        # halves per chunk. Worst PCC / NRMSE and mean recall on the 3072 rows with >2048 keys.
+        # Allow about 2x the correlation loss, 1.5x the relative error and 1.7x the miss rate.
+        pcc, nrmse, recall = {
+            8: (0.9998, 0.020, 0.985),  # measured 0.999907 / 0.013809 / 0.991070
+            4: (0.9965, 0.085, 0.970),  # measured 0.998280 / 0.058629 / 0.982463
+        }[indexer_cache_bits]
         checks = []
         for s in range(0, seq_len, chunk):
             result = measure_index_keys(
