@@ -63,21 +63,26 @@ def test_kernel_off_path_is_the_old_code():
     assert re.search(r"#ifndef GDN_ROWS_STUB\s+#define GDN_ROWS_STUB 1\s+#endif", COMPUTE)
     assert "constexpr bool stub = rows_stub > 1;" in FLAT
     # the repetition loop exists only when the stub is on; the off path is a plain block with fin == true
-    assert re.search(r"#if GDN_ROWS_STUB > 1\s+for \(uint32_t rep = 0; rep < rows_stub; \+\+rep\) \{", COMPUTE)
+    assert re.search(
+        r"#if GDN_ROWS_STUB > 1\s+(if constexpr \(replay_n\) \{.*?\}\s+\}\s+)?for \(uint32_t rep = 0; rep < rows_stub; \+\+rep\) \{",
+        COMPUTE,
+        re.S,
+    )
     assert re.search(r"#else\s+\{\s+constexpr bool fin = true;\s+#endif", COMPUTE)
-    # every pop / push the repetitions must not do early is gated on fin, the ones the stub adds on stub
+    # every pop / push the repetitions must not do early is gated on fin, the ones the stub adds on stub (G-A0b: or on pr, a constexpr false unless QWEN4_GDN_ROWS_FULL)
     for needle in (
         "if (last && fin) { cb_pop(cb_qkv",
         "if (last && fin) { cb_pop(cb_krow",
         "if (last && fin) { cb_pop(cb_qrow",
         "if (last || stub) { cb_pop(cb_kcol",
         "if (first || stub) {",
-        "if (fin) { // the stub repetitions before the last keep the state",
+        "if (fin) { // the stub repetitions before the last keep the state and the scalars state_pop(); }",
+        "if (fin || pr) { // (G-A0b: the scalars of every repetition are its own)",
     ):
         assert needle in FLAT, needle
-    # only the last repetition hands the state and the o row to the writer
-    assert "const uint32_t o_cb = fin ? cb_osend : unused_o;" in FLAT
-    assert re.search(r"if \(fin\) \{\s+snew_to_outs\(\);\s+\} else \{\s+snew_drop\(\);", COMPUTE)
+    # only the last repetition hands the state and the o row to the writer (G-A0b: every repetition's o row, and with the V1 bit every repetition's state)
+    assert "const uint32_t o_cb = (fin || pr) ? cb_osend : unused_o;" in FLAT
+    assert re.search(r"if \(fin \|\| snap_on\) \{\s+snew_to_outs\(\);\s+\} else \{\s+snew_drop\(\);", COMPUTE)
 
 
 # ---------------------------------------------------------------- the K-A oracle (torch fp32)
