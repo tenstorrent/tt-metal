@@ -19,7 +19,8 @@ gtest counts a skip as a pass, so a direct run proves nothing.
 
 ### Host protocol tests
 
-`domain_protocol.hpp` is shared by the fabric fixture and `InterDomainProtocol.*` in `single_host_mp_tests`.
+`fabric_unit_tests` contains both the hardware fixture and the host-only `InterDomainProtocol.*` suite in
+[`test_domain_protocol.cpp`](test_domain_protocol.cpp). Both use [`domain_protocol.hpp`](domain_protocol.hpp).
 Every connection attempt consumes a sequence starting at 1, even when both mesh epochs stay unchanged.
 Lifecycle events carry the sequence and sender epoch. Record headers carry the sequence, both epochs in domain
 order, record kind and count. Before traffic or mesh retirement, both leaders confirm validation
@@ -29,16 +30,16 @@ The reopening side sends `Up` once before exchanging records, without waiting fo
 A missed lifecycle deadline stops the job. MPI may still own the receive buffer, so the rank cannot retry
 or unwind safely.
 
-Run the MPI checks without opening devices. Together these runs cover every split of two, four and five
-ranks into two nonempty domains, including 1+1, 1+3, 2+2 and 3+2.
+The seven host tests run without opening devices. With one rank, the payload and idle-count checks run and the
+five MPI exchange tests skip. The commands below exercise every split of two, four and five ranks into two
+nonempty domains, including 1+1, 1+3, 2+2 and 3+2.
 
 ```bash
 export TT_METAL_HOME="$PWD"
-cmake --build build --target single_host_mp_tests
-bash tests/tt_metal/multihost/run_single_host_multi_process_tests.sh
-for ranks in 2 5; do
+cmake --build build --target fabric_unit_tests
+for ranks in 2 4 5; do
     tests/tt_metal/multihost/mpirun_wrapper.sh --with-ft ulfm -np "$ranks" \
-        build/test/tt_metal/single_host_mp_tests --gtest_filter='InterDomainProtocol.*'
+        build/test/tt_metal/tt_fabric/fabric_unit_tests --gtest_filter='InterDomainProtocol.*'
 done
 ```
 
