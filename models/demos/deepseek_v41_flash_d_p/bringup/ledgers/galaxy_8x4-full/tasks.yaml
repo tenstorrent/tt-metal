@@ -3843,3 +3843,102 @@ tasks:
       BRINGUP_POS_TOKENS=agentic_cc DS41_DECODER_SKIP=decode WD1_POS=131072,1024000 WD1_CASES=4x2k WD1_KINDS=steady WD1_ENTRY=harness,serving WD1_PROF=4
       WD1_OUT=/scratch/dnijemcevic/wd5/wd5.json.gz scripts/run_safe_pytest.sh --run-all --no-precompile models/demos/deepseek_v41_flash_d_p/tests/perf/test_wd1_chunk_time.py
     metrics: {}
+- id: CP.2
+  title: 'OWNER 2026-12-15: sweep the basic-plan vs gather-engine crossover on the LONGEST per-request history, per packing, plus mixed-history chunks (measurement
+    only)'
+  step: perf
+  role: perf
+  device: true
+  precheck: false
+  ab_mode: none
+  deps:
+  - WD.5
+  paths:
+  - models/demos/deepseek_v41_flash_d_p/tests/perf/test_gather_cutoff_probe.py
+  - models/demos/deepseek_v41_flash_d_p/bringup/BREADCRUMBS.md
+  - models/demos/deepseek_v41_flash_d_p/bringup/repo_map.md
+  brief:
+    details: 'OWNER 2026-12-15: CP.1 (results/CP.1_report.md) showed long hiding wins nowhere, the deciding axis is the LONGEST per-request history (not
+      the sum), and the basic -> engine crossover lies between 131072 and 262144 per request (shipped GATHER_ENGINE_MIN_HIST 393216). Pin the crossover.
+      Measurement only, NO change to the model''s code or defaults. Extend tests/perf/test_gather_cutoff_probe.py (sweep mode, one load on the resident
+      runner, plans switched in-process as CP.1: basic = long hiding off + engine off; engine = GATHER_ENGINE_ALWAYS; long hiding only as a control at 229376
+      and 327680): (a) same history per request, 4x2k, 4x1792s, 8x1k at per-request h = 131072, 163840, 196608, 229376, 262144, 327680, and for 4x2k also
+      393216; (b) mixed chunks: 4x2k with one request at 524288 and three at 8192; 8x1k with one at 262144 and seven at 32768; 4x2k at 262144 / 131072 /
+      65536 / 16384; (c) 16 rounds per cell in seeded random plan order (CP.1''s fresh-traffic rules, steady AND resumed, 0 builds); assert per chunk which
+      plan ran. Record cp2_<case>_h<h>_<plan>_{steady,resumed,exposed}_ms and the paired per-round difference. Report results/CP.2_report.md: per packing
+      the crossover h (first h where the engine''s paired median beats basic in both kinds with <= 4/16 rounds slower), whether one value fits every packing
+      and the mixed chunks, and the recommended GATHER_ENGINE_MIN_HIST (a whole number of chunks). Gate: the sweep test only. Measurement and code rules:
+      Every change outside models/demos/deepseek_v41_flash_d_p and ttnn/ttnn/bringup/ds41 is a NON-MODEL CHANGE: list it in the report and results/NONMODEL_inventory.md.
+      Do not touch the MoE. No fork regression suites on the 8x4. Never tt-smi -r, never a dirty-file reset. Before each device run, run the test''s Python
+      once without a device (import / collect); wait on the devjob''s rc file, never a /tmp log, and never a wait loop whose pattern can match its own command
+      line.'
+    prior_work: CP.1 (the probe and its test), GE.1 / GZ.1, PB.6L, DS41-576.
+  gate:
+    cmd: BRINGUP_CHUNK=8192 DS41_PACKED=on DS41_PACKED_MOE=on DS41_PACKED_GATHER_HIDE=on DS41_PACKED_ATTN_ONECALL=on DS41_PACKED_HOST_FAST=on DS41_PACKED_LANE_BALANCE=on
+      DS41_PACKED_LONG_HIDE=on DS41_PACKED_GLUED=on DS41_PACKED_GLUED_ONECALL=on DS41_PACKED_GLUED_DYNAMIC=on DS41_POS_DYNAMIC=on DS41_ENGRAM_TABLE=resident
+      BRINGUP_POS_TOKENS=agentic_cc DS41_DECODER_SKIP=decode scripts/run_safe_pytest.sh --run-all --no-precompile models/demos/deepseek_v41_flash_d_p/tests/perf/test_gather_cutoff_probe.py
+    metrics:
+      cp2_*_steady_ms: '> 0'
+- id: CP.3
+  title: 'OWNER 2026-12-15: two packed history-transfer modes: delete long hiding (PACKED_LONG_HIDE) and set the gather engine''s cutoff on the longest
+    request history to CP.2''s measured crossover'
+  step: perf
+  role: perf
+  device: true
+  precheck: false
+  ab_mode: none
+  deps:
+  - CP.2
+  paths:
+  - models/demos/deepseek_v41_flash_d_p/tt
+  - models/demos/deepseek_v41_flash_d_p/tests
+  - models/demos/deepseek_v41_flash_d_p/bringup/hooks.py
+  - models/demos/deepseek_v41_flash_d_p/bringup/BREADCRUMBS.md
+  - models/demos/deepseek_v41_flash_d_p/bringup/repo_map.md
+  - models/demos/deepseek_v41_flash_d_p/bringup/known_issues.md
+  - models/demos/deepseek_v41_flash_d_p/bringup/PACKED_DESIGN.md
+  brief:
+    details: 'OWNER 2026-12-15 (''assess whether we can just use two modes, not 3''): CP.1 and CP.2 (results/CP.*_report.md) measured long hiding winning
+      nowhere. Make the packed history transfers two modes: the basic plan below a cutoff on the LONGEST request history, the gather engine at or above
+      it. (1) Set GATHER_ENGINE_MIN_HIST''s default to CP.2''s recommended value (settings.py, with the CP.2 evidence in its text). If CP.2 found that one
+      value does not fit every packing or the mixed chunks, STOP and report before changing anything. (2) Delete long hiding: the PACKED_LONG_HIDE setting
+      and every path only it reaches (gather_hide._long_plan / _long_items and the pieces'' planning, history_gather''s prefetch_prepare piece helpers,
+      index_keys'' wide decode grid if only long hiding selects it, hooks.py''s call-time entry), the tests'' and gates'' references (tests that force it:
+      drop that side, keep their other checks), and update PACKED_DESIGN.md / BREADCRUMBS / repo_map / known_issues (DS41-576 is then moot). Main''s ops
+      are untouched. The engine''s own path and the basic plan stay byte-for-byte as they are. (3) tasks.yaml gates still pass DS41_PACKED_LONG_HIDE=on:
+      an unknown switch must not fail; tell the overseer the env lines to clean (the overseer edits tasks.yaml). Gate: the golden chunk reference, the two
+      long-history tests, the light and served isolation tests, no-rebuild, and the 4x2k / 8x1k walls at 131072 / 262144 / 393216 / 1M (the band the change
+      moves plus the ends). Measurement and code rules: Every change outside models/demos/deepseek_v41_flash_d_p and ttnn/ttnn/bringup/ds41 is a NON-MODEL
+      CHANGE: list it in the report and results/NONMODEL_inventory.md. Do not touch the MoE. No fork regression suites on the 8x4. Never tt-smi -r, never
+      a dirty-file reset. Before each device run, run the test''s Python once without a device (import / collect); wait on the devjob''s rc file, never
+      a /tmp log, and never a wait loop whose pattern can match its own command line.'
+    prior_work: CP.1, CP.2, LF.1 (the long-history tests), PB.6L, GE.1, GZ.1.
+  isolation_reach:
+  - models.demos.deepseek_v41_flash_d_p.tt.gather_hide:Hide.__init__
+  gate:
+    cmd: BRINGUP_CHUNK=8192 scripts/run_safe_pytest.sh --run-all --no-precompile models/demos/deepseek_v41_flash_d_p/tests/packed/test_chunk8192_reference.py
+      && BRINGUP_CHUNK=8192 DS41_PACKED=on DS41_PACKED_MOE=on DS41_PACKED_GATHER_HIDE=on DS41_PACKED_ATTN_ONECALL=on DS41_PACKED_HOST_FAST=on DS41_PACKED_LANE_BALANCE=on
+      DS41_PACKED_LONG_HIDE=on DS41_PACKED_GLUED=on DS41_PACKED_GLUED_ONECALL=on DS41_PACKED_GLUED_DYNAMIC=on DS41_POS_DYNAMIC=on BRINGUP_POS_TOKENS=agentic_cc
+      DS41_DECODER_SKIP=decode scripts/run_safe_pytest.sh --run-all --no-precompile models/demos/deepseek_v41_flash_d_p/tests/packed/test_long_paths_forced_reference.py
+      && BRINGUP_CHUNK=8192 DS41_PACKED=on DS41_PACKED_MOE=on DS41_PACKED_GATHER_HIDE=on DS41_PACKED_ATTN_ONECALL=on DS41_PACKED_HOST_FAST=on DS41_PACKED_LANE_BALANCE=on
+      DS41_PACKED_LONG_HIDE=on DS41_PACKED_GLUED=on DS41_PACKED_GLUED_ONECALL=on DS41_PACKED_GLUED_DYNAMIC=on DS41_POS_DYNAMIC=on BRINGUP_POS_TOKENS=agentic_cc
+      DS41_DECODER_SKIP=decode scripts/run_safe_pytest.sh --run-all --no-precompile models/demos/deepseek_v41_flash_d_p/tests/packed/test_long_paths_consistency.py
+      && BRINGUP_CHUNK=8192 DS41_PACKED=on DS41_PACKED_MOE=on DS41_PACKED_GATHER_HIDE=on DS41_PACKED_ATTN_ONECALL=on DS41_PACKED_HOST_FAST=on DS41_PACKED_LANE_BALANCE=on
+      DS41_PACKED_LONG_HIDE=on DS41_PACKED_GLUED=on DS41_PACKED_GLUED_ONECALL=on DS41_PACKED_GLUED_DYNAMIC=on DS41_POS_DYNAMIC=on BRINGUP_POS_TOKENS=agentic_cc
+      DS41_DECODER_SKIP=decode scripts/run_safe_pytest.sh --run-all --no-precompile models/demos/deepseek_v41_flash_d_p/tests/packed/test_packed_fast_tier.py
+      && BRINGUP_CHUNK=8192 DS41_PACKED=on DS41_PACKED_MOE=on DS41_PACKED_GATHER_HIDE=on DS41_PACKED_ATTN_ONECALL=on DS41_PACKED_HOST_FAST=on DS41_PACKED_LANE_BALANCE=on
+      DS41_PACKED_LONG_HIDE=on DS41_PACKED_GLUED=on DS41_PACKED_GLUED_ONECALL=on DS41_PACKED_GLUED_DYNAMIC=on DS41_POS_DYNAMIC=on BRINGUP_POS_TOKENS=agentic_cc
+      DS41_DECODER_SKIP=decode scripts/run_safe_pytest.sh --run-all --no-precompile models/demos/deepseek_v41_flash_d_p/tests/packed/test_served_isolation.py
+      && NO_REBUILD_PACKED_STRICT=1 BRINGUP_CHUNK=8192 DS41_PACKED=on DS41_PACKED_MOE=on DS41_PACKED_GATHER_HIDE=on DS41_PACKED_ATTN_ONECALL=on DS41_PACKED_HOST_FAST=on
+      DS41_PACKED_LANE_BALANCE=on DS41_PACKED_LONG_HIDE=on DS41_PACKED_GLUED=on DS41_PACKED_GLUED_ONECALL=on DS41_PACKED_GLUED_DYNAMIC=on DS41_POS_DYNAMIC=on
+      DS41_ENGRAM_TABLE=resident BRINGUP_POS_TOKENS=agentic_cc DS41_DECODER_SKIP=decode scripts/run_safe_pytest.sh --run-all --no-precompile models/demos/deepseek_v41_flash_d_p/tests/test_no_rebuild.py
+      && BRINGUP_CHUNK=8192 DS41_PACKED=on DS41_PACKED_MOE=on DS41_PACKED_GATHER_HIDE=on DS41_PACKED_ATTN_ONECALL=on DS41_PACKED_HOST_FAST=on DS41_PACKED_LANE_BALANCE=on
+      DS41_PACKED_LONG_HIDE=on DS41_PACKED_GLUED=on DS41_PACKED_GLUED_ONECALL=on DS41_PACKED_GLUED_DYNAMIC=on DS41_POS_DYNAMIC=on DS41_ENGRAM_TABLE=resident
+      BRINGUP_POS_TOKENS=agentic_cc DS41_DECODER_SKIP=decode LADDER_POS=131072,262144,393216,1024000 LADDER_CASES=4x2k,8x1k scripts/run_safe_pytest.sh --run-all
+      --no-precompile models/demos/deepseek_v41_flash_d_p/tests/packed/test_packed_walls.py
+    metrics:
+      err_lf_seg*_final_hidden: <= limit
+      err_lf_seg*_layer_L*: <= limit
+      top5_overlap_lf_seg*: '>= limit'
+      lc_*_paths_on: == 1
+      ladder_lanes*_tok_s_p*: '> 0'
