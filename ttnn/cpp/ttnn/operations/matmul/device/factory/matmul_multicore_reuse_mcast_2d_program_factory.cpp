@@ -368,12 +368,14 @@ static ttnn::device_operation::ProgramArtifacts create_program_mcast_in0_in1_spe
     bool packer_l1_acc_en = packer_l1_acc && num_blocks > 1;
 
     // if fp32 enabled then we pack fp32 in l1, if not, then we pack fp16 in l1;
-    // MX output formats also keep Float16_b partials so cross-block reload never re-quantizes to MX.
+    // MX output formats also keep Float16_b partials when interm0 is read back
+    // (multi-block reload, fused bias, or untilize) so reload never re-quantizes to MX.
+    const bool mx_partials_read_back =
+        tt::tt_metal::is_mx(out_tensor.dtype()) && (num_blocks > 1 || bias_tensor.has_value() || untilize_out);
     tt::DataFormat interm0_data_format =
         fp32_dest_acc_en ? tt::DataFormat::Float32
-                         : ((packer_l1_acc_en || tt::tt_metal::is_mx(out_tensor.dtype()))
-                                ? tt::DataFormat::Float16_b
-                                : output_data_format);
+                         : ((packer_l1_acc_en || mx_partials_read_back) ? tt::DataFormat::Float16_b
+                                                                        : output_data_format);
 
     uint32_t in0_single_tile_size = in0_tile.get_tile_size(in0_data_format);
     uint32_t in1_single_tile_size = in1_tile.get_tile_size(in1_data_format);

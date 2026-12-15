@@ -420,3 +420,43 @@ def test_align_mxfp4_input_preserves_output_dtype(monkeypatch):
     _, cast_a = prefetch._align_mxfp4_input_a(bf16_a, mx_w, opt_out_kwargs)
     assert cast_a is True
     assert "dtype" not in opt_out_kwargs
+
+
+def test_topk_router_keeps_interleaved_weight_when_fused_op_enabled(monkeypatch):
+    """When TopKRouter uses the fused topk_router_gpt op (128 experts, non-BH), self.weight must stay
+    DRAM-interleaved even with PREFETCH_WITH_EXPERIMENTAL_MATMUL=1."""
+    from models.experimental.ops.quasar.gpt_oss.tt.topk import TopKRouter
+
+    fake_dev = SimpleNamespace(
+        arch=lambda: "quasar",
+        compute_with_storage_grid_size=lambda: SimpleNamespace(x=4, y=2),
+        dram_grid_size=lambda: SimpleNamespace(x=8, y=1),
+        get_num_devices=lambda: 1,
+    )
+    fake_nd_mem = SimpleNamespace(nd_shard_spec=("nd", "router"))
+    as_tensor_mem_cfgs = []
+
+    def _fake_as_tensor(*args, **kwargs):
+        as_tensor_mem_cfgs.append(kwargs.get("memory_config"))
+        return SimpleNamespace(memory_config=lambda: kwargs.get("memory_config"), deallocate=lambda *a, **k: None)
+
+    monkeypatch.setattr(ttnn.device, "is_blackhole", lambda dev: False)
+    monkeypatch.setattr(ttnn, "as_tensor", _fake_as_tensor)
+    monkeypatch.setattr(ttnn, "init_device_compute_kernel_config", lambda *a, **k: None)
+    monkeypatch.setattr(prefetch, "weight_memory_config_for_load", lambda *a, **k: fake_nd_mem)
+    monkeypatch.setattr(prefetch, "prepare_dense_weight", lambda w: SimpleNamespace(prepared_from=w))
+
+    # 128 experts -> use_fused_op=True -> self.weight loads on DRAM_MEMORY_CONFIG, prefetched copy separate.
+    hf_128 = SimpleNamespace(num_experts_per_tok=4, num_local_experts=128, hidden_size=2880)
+    router_128 = TopKRouter(fake_dev, hf_128, state_dict=None)
+    assert router_128.use_fused_op is True
+    assert as_tensor_mem_cfgs[0] == ttnn.DRAM_MEMORY_CONFIG
+    assert router_128.weight.memory_config() == ttnn.DRAM_MEMORY_CONFIG
+    assert router_128.prefetched_weight is not router_128.weight
+
+    # 32 experts -> use_fused_op=False -> loads directly into the prefetch NdShardSpec memory config.
+    as_tensor_mem_cfgs.clear()
+    hf_32 = SimpleNamespace(num_experts_per_tok=4, num_local_experts=32, hidden_size=2880)
+    router_32 = TopKRouter(fake_dev, hf_32, state_dict=None)
+    assert router_32.use_fused_op is False
+    assert as_tensor_mem_cfgs[0] is fake_nd_mem

@@ -238,12 +238,13 @@ ttnn::device_operation::ProgramArtifacts SparseMatmulMultiCoreReuseMcast1DProgra
     bool packer_l1_acc_en = packer_l1_acc && num_blocks > 1;
 
     // if fp32 enabled then we pack fp32 in l1, if not, then we pack fp16 in l1;
-    // MX output formats also keep Float16_b partials so cross-block reload never re-quantizes to MX.
+    // MX output formats also keep Float16_b partials when interm0 is read back
+    // (multi-block reload or fused bias) so reload never re-quantizes to MX.
+    const bool mx_partials_read_back = tt::tt_metal::is_mx(out_mesh_tensor.dtype()) && (num_blocks > 1 || use_bias);
     const auto interm0_data_format =
         fp32_dest_acc_en ? tt::DataFormat::Float32
-                         : ((packer_l1_acc_en || tt::tt_metal::is_mx(out_mesh_tensor.dtype()))
-                                ? tt::DataFormat::Float16_b
-                                : output_data_format);
+                         : ((packer_l1_acc_en || mx_partials_read_back) ? tt::DataFormat::Float16_b
+                                                                        : output_data_format);
     // interm0 entry size follows interm0_data_format, not the output dtype.
     const auto interm0_single_tile_size = output_tile.get_tile_size(interm0_data_format);
 
