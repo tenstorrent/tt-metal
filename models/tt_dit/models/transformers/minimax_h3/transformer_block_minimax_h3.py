@@ -42,6 +42,11 @@ NUM_MODULATION_PARAMS = 6
     _GATE_MLP,
 ) = range(NUM_MODULATION_PARAMS)
 
+# `temb` rows a projection call takes at most: one tile row, as a forward's few slots are. The resident-table write
+# (adaln_schedule_minimax_h3) and `prepare_modulation` project this many at once, so the time embedder and
+# `adaln_proj` see the tile shapes of a forward and a schedule costs a projection per block a write, not one per step.
+WRITE_SLOTS = 32
+
 
 def onehot_identity(rows: int, mesh_device: ttnn.MeshDevice) -> ttnn.Tensor:
     """The dynamic-length path's identity table of the one-hot gathers, padded to a tile width and ROW_MAJOR so
@@ -316,14 +321,15 @@ class MiniMaxH3TransformerBlock(Module):
         timesteps only, which the scheduler fixes before the first step, so the forwards project nothing.
         """
         self.release_modulation()
-        # A tile row a call, as a forward and the resident-table write (`WRITE_SLOTS`) project theirs: the linear
-        # picks its matmul op by the row count, and the two ops round a few cells one bf16 step apart, which a
-        # few-step denoise grows into another clip. So a step's rows have the same bytes on every path.
-        tile = ttnn.TILE_SIZE
+        # `WRITE_SLOTS` rows a call, as a forward and the resident-table write project theirs: the linear picks its
+        # matmul op by the row count, and the two ops round a few cells one bf16 step apart, which a few-step
+        # denoise grows into another clip. So a step's rows have the same bytes on every path.
         rows, width = temb_steps.shape[2], temb_steps.shape[3]
         parts = [
-            self._compute_adaln_projection(ttnn.slice(temb_steps, [0, 0, r, 0], [1, 1, min(r + tile, rows), width]))
-            for r in range(0, rows, tile)
+            self._compute_adaln_projection(
+                ttnn.slice(temb_steps, [0, 0, r, 0], [1, 1, min(r + WRITE_SLOTS, rows), width])
+            )
+            for r in range(0, rows, WRITE_SLOTS)
         ]
         projected = ttnn.concat(parts, dim=2) if len(parts) > 1 else parts[0]
         self._precomputed_adaln_projections = ttnn.reshape(projected, (projected.shape[2], projected.shape[3]))

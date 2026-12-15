@@ -44,16 +44,13 @@ from dataclasses import dataclass
 
 import torch
 
-from .transformer_block_minimax_h3 import MODALITY_NUM
+from .transformer_block_minimax_h3 import MODALITY_NUM, WRITE_SLOTS
 
 ADALN_PRECOMPUTE_ENV = "MINIMAX_H3_ADALN_PRECOMPUTE"
 ADALN_PRECOMPUTE_ROWS_ENV = "MINIMAX_H3_ADALN_PRECOMPUTE_ROWS"
 # 128 rows hold a 9-step schedule with three roles (81 rows) plus warmup's 2-step one (18). A row costs
 # 6 tables * hidden_local * 2 bytes per block: 128 rows are about 100 MB per device over 50 blocks at TP=4.
 DEFAULT_CAPACITY_ROWS = 128
-# A write projects this many `temb` slots at once: one tile row, as a forward's few slots are, so the time embedder
-# and `adaln_proj` see the tile shapes of a forward and a schedule costs one projection per block, not one per step.
-WRITE_SLOTS = 32
 
 
 def adaln_precompute_enabled() -> bool:

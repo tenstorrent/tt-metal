@@ -5393,11 +5393,11 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
             pdd_steps = self._pdd_device_heads(transformer, *self._pdd_active)
             if len(pdd_steps) != len(timesteps):
                 raise RuntimeError(f"PDD plan has {len(pdd_steps)} steps but the schedule has {len(timesteps)}")
-        # Every step's adaLN tables in one projection a block (one FSDP gather of its weight a denoise, not a step);
-        # each forward then picks its step's rows by an embedding lookup. The stacked rows are padded to
-        # ADALN_PREPARED_ROWS so the programs do not depend on the step count (the warmup compiles them). The
-        # prepared table is freed after every request, which a trace replay cannot follow, so a trace_denoise
-        # config projects once a step on every request, its untraced first one included.
+        # Every step's adaLN tables projected before the denoise, a block at a time and `WRITE_SLOTS` (32) rows a call
+        # (a denoise pays that once, not once a step); each forward then picks its step's rows by an embedding
+        # lookup. The stacked rows are padded to ADALN_PREPARED_ROWS so the programs do not depend on the step count
+        # (the warmup compiles them). The prepared table is freed after every request, which a trace replay cannot
+        # follow, so a trace_denoise config projects once a step on every request, its untraced first one included.
         precompute_adaln_modulation = (
             not self.trace_denoise
             and self.precompute_adaln_modulation
