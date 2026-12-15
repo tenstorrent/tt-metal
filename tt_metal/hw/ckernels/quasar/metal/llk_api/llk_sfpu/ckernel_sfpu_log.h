@@ -277,11 +277,11 @@ inline void calculate_log(std::uint32_t log_base_scale_factor) {
     }
     if constexpr (!FAST_APPROX) {
         for (int d = 0; d < ITERATIONS / 2; d++) {
-            calculate_log_rows<true, HAS_BASE_SCALING, is_fp32_dest_acc_en, IS_BASE_TWO>();
+            calculate_log_rows<true /*TWO_ROWS*/, HAS_BASE_SCALING, is_fp32_dest_acc_en, IS_BASE_TWO>();
             sfpi::dst_reg += 2;
         }
         if constexpr (ITERATIONS % 2) {
-            calculate_log_rows<false, HAS_BASE_SCALING, is_fp32_dest_acc_en, IS_BASE_TWO>();
+            calculate_log_rows<false /*TWO_ROWS*/, HAS_BASE_SCALING, is_fp32_dest_acc_en, IS_BASE_TWO>();
             sfpi::dst_reg++;
         }
     } else {
