@@ -8,7 +8,7 @@
 
 #include <cstdint>
 #include "api/compute/common_globals.h"
-#include "api/compute/experimental/2_0/internal/op_hooks.h"
+#include "ckernel_trisc_common.h"
 #include "api/compute/experimental/2_0/llk_operand.h"
 #include "experimental/2_0/llk_2_0.h"  // id-free Quasar LLK API
 
@@ -97,9 +97,13 @@ template <
 inline void pack_block(LLKOperand<Format, Shape> out, std::uint32_t ifrom_dst, std::uint32_t start_out_tile = 0) {
     detail::pack_check<is_fp32_dest_acc_en, Format, Shape>();
     constexpr std::uint32_t ntiles = ct_dim * rt_dim;
-    static_assert(ntiles <= detail::dest_section_tiles<is_fp32_dest_acc_en>(), "pack_block: block exceeds Dest");
+    static_assert(
+        ntiles <= trisc::get_dest_max_tiles<DST_SYNC_MODE, is_fp32_dest_acc_en, trisc::DstTileShape::Tile32x32>(),
+        "pack_block: block exceeds Dest");
     LLK_ASSERT(
-        ifrom_dst + ntiles <= detail::dest_section_tiles<is_fp32_dest_acc_en>(), "pack_block: block exceeds Dest");
+        (ifrom_dst + ntiles <=
+         trisc::get_dest_max_tiles<DST_SYNC_MODE, is_fp32_dest_acc_en, trisc::DstTileShape::Tile32x32>()),
+        "pack_block: block exceeds Dest");
     for (std::uint32_t i = 0; i < ntiles; ++i) {
         PACK((llk_2_0::pack<LLKOperand<Format, Shape>::descriptor>(
             out.l1_address, ifrom_dst + i, out.tile(start_out_tile + i))));

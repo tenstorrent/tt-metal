@@ -8,7 +8,7 @@
 
 #include <cstdint>
 #include "api/compute/common_globals.h"
-#include "api/compute/experimental/2_0/internal/op_hooks.h"
+#include "ckernel_trisc_common.h"
 #include "api/compute/reg_api.h"
 #include "api/compute/experimental/2_0/llk_operand.h"
 #include "experimental/2_0/llk_2_0.h"  // id-free Quasar LLK API
@@ -55,8 +55,13 @@ template <bool direct, bool is_fp32_dest_acc_en, std::uint32_t ntiles, DataForma
 inline void copy_tiles(LLKOperand<Format, Shape> src, std::uint32_t start_itile, std::uint32_t start_idst) {
     copy_check<direct, Format>();
     static_assert(is_fp32_dest_acc_en == DST_ACCUM_MODE, "copy: Dest mode is kernel-wide (DST_ACCUM_MODE)");
-    static_assert(ntiles <= dest_section_tiles<is_fp32_dest_acc_en>(), "copy: block exceeds the Dest section");
-    LLK_ASSERT(start_idst + ntiles <= dest_section_tiles<is_fp32_dest_acc_en>(), "copy: block exceeds Dest");
+    static_assert(
+        ntiles <= trisc::get_dest_max_tiles<DST_SYNC_MODE, is_fp32_dest_acc_en, trisc::DstTileShape::Tile32x32>(),
+        "copy: block exceeds the Dest section");
+    LLK_ASSERT(
+        (start_idst + ntiles <=
+         trisc::get_dest_max_tiles<DST_SYNC_MODE, is_fp32_dest_acc_en, trisc::DstTileShape::Tile32x32>()),
+        "copy: block exceeds Dest");
     if constexpr (direct) {
         _llk_tile_regs_borrow_<DstClient::MATH, DstClient::UNPACK>();
         for (std::uint32_t i = 0; i < ntiles; ++i) {
