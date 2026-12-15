@@ -3,16 +3,16 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 // x_injector_reader: reads every active expert's token rows of x from DRAM into the tilizer's row-major CB
-// Runs on: x helper relays (p.relays[NR..], one per gate/up rectangle), RISCV_0 (BRISC), NoC 1
+// Runs on: four x feeders (p.relay_cores), RISCV_0 (BRISC), NoC 1
 // Responsibilities:
 //  - reads x rows (dispatch buffer, or rows token_index[r] of x: flat_options::x_indexed) from DRAM over NoC 1, every
-//    NR-th super-block from its offset; rows past an expert's token count are skipped
+//    fourth super-block from its offset; rows past an expert's token count are skipped
 //  - writes 32-row x super-block-wide chunks into the row-major CB (x_row_major_cb) and its super-block count into CB 6
-//  - syncs only through those CBs with x_injector_tilize_compute; the tiles go on via x_injector_helper_writer
-// Note: x reads on NoC 1, the relay's sends (x_injector_helper_writer) on NoC 0: one NoC per RISC (dedicated-NoC
+//  - syncs only through those CBs with x_injector_tilize_compute; the tiles go on via x_injector_writer
+// Note: x reads on NoC 1, the relay's sends (x_injector_writer) on NoC 0: one NoC per RISC (dedicated-NoC
 //       mode). NoC 1 is also the fabric routers' NoC that wrote the dispatch buffer.
 
-// Flat expert x injector reader (an x helper relay's BRISC). Extracts every expert's tokens from the row-major bf16
+// Flat expert x injector reader (an x feeder's BRISC). Extracts every expert's tokens from the row-major bf16
 // dispatch buffer (one row per page, interleaved) and stages them for tilizing: for each virtual expert (a sub-block of
 // XR row tiles of expert e), each super-block of 32 K tiles (1024 columns) and each row tile m, one chunk of 32 rows x
 // 2 KB goes into the row-major CB (32 pages of 2 KB = 32 rows of 1024 bf16). Rows at or past the expert's token count
