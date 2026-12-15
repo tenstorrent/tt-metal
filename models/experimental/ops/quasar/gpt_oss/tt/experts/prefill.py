@@ -25,6 +25,29 @@ ROUTED_PREFILL_ENV = "GPT_OSS_ROUTED_PREFILL"
 EXPERT_PREFILL_CHUNK_ENV = "GPT_OSS_EXPERT_PREFILL_CHUNK_SIZE"
 EXPERT_DOWN_SPLIT_ENV = "GPT_OSS_EXPERT_DOWN_SPLIT_SIZE"
 _QUASAR_DEFAULT_EXPERT_CHUNK_SIZE = 1024
+_SATURN_PREFILL_INTERMEDIATE_BUDGET_BYTES = 37 * (1 << 20)
+
+
+def _tiles(rows: int, cols: int, tile: int = 32) -> int:
+    return (-(-rows // tile)) * (-(-cols // tile))
+
+
+def _activation_tile_bytes(dtype, quasar: bool | None = None) -> int:
+    """Return 32x32 tile size in bytes for MoE prefill activation buffers."""
+    on_quasar = is_quasar() if quasar is None else quasar
+    if on_quasar:
+        # On Quasar, block-float activation requests map to bfloat16 (see quasar_dtype.py).
+        if dtype in (None, ttnn.bfloat16, ttnn.bfloat8_b, ttnn.bfloat4_b):
+            return 2048
+        if dtype == getattr(ttnn, "mxfp8_e4m3", None) or dtype == getattr(ttnn, "mxfp8_e5m2", None):
+            return 1056
+        if dtype == getattr(ttnn, "mxfp4", None):
+            return 544
+    if dtype == ttnn.bfloat8_b:
+        return 1088
+    if dtype == ttnn.bfloat4_b:
+        return 576
+    return 2048
 
 
 def routed_prefill_enabled(quasar: bool | None = None) -> bool:
@@ -39,8 +62,22 @@ def routed_prefill_enabled(quasar: bool | None = None) -> bool:
     return is_quasar() if quasar is None else quasar
 
 
-def resolve_expert_prefill_chunk_size(program_config: ProgramConfig, quasar: bool | None = None) -> int:
-    """Resolve the MoE prefill sub-chunk size (positive multiple of 32)."""
+def resolve_expert_prefill_chunk_size(
+    program_config: ProgramConfig,
+    quasar: bool | None = None,
+    *,
+    num_experts: int | None = None,
+    intermediate_per_device: int | None = None,
+    hidden_size: int | None = None,
+    activation_tile_bytes: int | None = None,
+    budget_bytes: int = _SATURN_PREFILL_INTERMEDIATE_BUDGET_BYTES,
+) -> int:
+    """Resolve the MoE prefill sub-chunk size (positive multiple of 32).
+
+    On Quasar, when layer dimensions and tile bytes are supplied, caps the default to the largest
+    multiple of 32 (at least 32) whose simultaneous gate/SwiGLU intermediates and minimum-split
+    down-projection intermediates stay within ``budget_bytes`` (Saturn's 37 MiB L1+L3 cap).
+    """
     raw = os.getenv(EXPERT_PREFILL_CHUNK_ENV, "").strip()
     if raw:
         chunk = int(raw)
@@ -48,20 +85,82 @@ def resolve_expert_prefill_chunk_size(program_config: ProgramConfig, quasar: boo
             raise ValueError(f"{EXPERT_PREFILL_CHUNK_ENV} must be a positive multiple of 32, got {chunk}")
         return chunk
     on_quasar = is_quasar() if quasar is None else quasar
-    if on_quasar:
-        return min(program_config.sequence_chunk_size, _QUASAR_DEFAULT_EXPERT_CHUNK_SIZE)
-    return program_config.sequence_chunk_size
+    if not on_quasar:
+        return program_config.sequence_chunk_size
+
+    max_chunk = min(program_config.sequence_chunk_size, _QUASAR_DEFAULT_EXPERT_CHUNK_SIZE)
+    if (
+        num_experts is not None
+        and intermediate_per_device is not None
+        and hidden_size is not None
+        and activation_tile_bytes is not None
+    ):
+        for candidate in range(max_chunk, 0, -32):
+            est = estimate_prefill_peak_intermediate_bytes(
+                prefill_chunk_tokens=candidate,
+                expert_chunk_tokens=candidate,
+                down_split_tokens=32,
+                num_experts=num_experts,
+                intermediate_per_device=intermediate_per_device,
+                hidden_size=hidden_size,
+                local_qkv_dim=0,
+                activation_tile_bytes=activation_tile_bytes,
+            )
+            if max(est["moe_gate_up_bytes"], est["moe_down_bytes"]) <= budget_bytes:
+                return candidate
+        return 32
+    return max_chunk
 
 
-def resolve_expert_down_split_size(program_config: ProgramConfig, seq_len: int) -> int:
-    """Resolve the MoE prefill down-projection split size (positive multiple of 32)."""
+def resolve_expert_down_split_size(
+    program_config: ProgramConfig,
+    seq_len: int,
+    *,
+    quasar: bool | None = None,
+    num_experts: int | None = None,
+    intermediate_per_device: int | None = None,
+    hidden_size: int | None = None,
+    activation_tile_bytes: int | None = None,
+    budget_bytes: int = _SATURN_PREFILL_INTERMEDIATE_BUDGET_BYTES,
+) -> int:
+    """Resolve the MoE prefill down-projection split size (positive multiple of 32).
+
+    On Quasar, when layer dimensions and tile bytes are supplied, caps the default to the largest
+    multiple of 32 (at least 32) whose live down-input splits + active down output stay within
+    ``budget_bytes``.
+    """
     raw = os.getenv(EXPERT_DOWN_SPLIT_ENV, "").strip()
     if raw:
         split = int(raw)
         if split <= 0 or split % 32 != 0:
             raise ValueError(f"{EXPERT_DOWN_SPLIT_ENV} must be a positive multiple of 32, got {split}")
         return split
-    return program_config.get_down_split_size(seq_len)
+    default_split = program_config.get_down_split_size(seq_len)
+    on_quasar = is_quasar() if quasar is None else quasar
+    if (
+        on_quasar
+        and num_experts is not None
+        and intermediate_per_device is not None
+        and hidden_size is not None
+        and activation_tile_bytes is not None
+    ):
+        max_split = min(default_split, seq_len)
+        max_split = max(32, (max_split // 32) * 32)
+        for candidate in range(max_split, 0, -32):
+            est = estimate_prefill_peak_intermediate_bytes(
+                prefill_chunk_tokens=seq_len,
+                expert_chunk_tokens=seq_len,
+                down_split_tokens=candidate,
+                num_experts=num_experts,
+                intermediate_per_device=intermediate_per_device,
+                hidden_size=hidden_size,
+                local_qkv_dim=0,
+                activation_tile_bytes=activation_tile_bytes,
+            )
+            if est["moe_down_bytes"] <= budget_bytes:
+                return candidate
+        return 32
+    return default_split
 
 
 def estimate_prefill_peak_intermediate_bytes(
@@ -77,26 +176,30 @@ def estimate_prefill_peak_intermediate_bytes(
 ) -> dict[str, int]:
     """Estimate peak prefill intermediate tensor bytes for attention and MoE stages.
 
-    Used by Saturn L1+L3 (37 MiB) memory budget contract tests.
+    Accounts for simultaneously live buffers in ``_process_prefill_chunk``:
+    - Attention: ``hidden_states`` + ``xqkv`` + split ``(q, k, v)`` before K/V cache fill.
+    - MoE gate/SwiGLU: ``hidden_states_4D`` + ``gate``, ``gate_alpha``, and ``gate_sigmoid``
+      coexist during SwiGLU part 1 (3 expanded ``[E, chunk, I]`` buffers; strictly >= ``glu + up``
+      and >= ``down_input + down_input_list`` split overlap).
+    - MoE down: all ``down_input_list`` splits remain allocated when the first ``down`` projection
+      runs (``[E, chunk, I]`` + ``[E, eff_split, H]``).
     """
-    tile = 32
-
-    def _tiles(rows: int, cols: int) -> int:
-        return (-(-rows // tile)) * (-(-cols // tile))
-
     # Attention peak: input hidden_states + xqkv + split (q, k, v) before K/V fill.
     attn_bytes = (
         _tiles(prefill_chunk_tokens, hidden_size) + 2 * _tiles(prefill_chunk_tokens, local_qkv_dim)
     ) * activation_tile_bytes
 
-    # MoE gate+up peak: glu (from gate) + up live together before SwiGLU consumes them.
-    moe_gate_up_bytes = 2 * num_experts * _tiles(expert_chunk_tokens, intermediate_per_device) * activation_tile_bytes
+    # MoE gate+SwiGLU peak: hidden_states_4D + gate + gate_alpha + gate_sigmoid live together.
+    moe_gate_up_bytes = (
+        _tiles(expert_chunk_tokens, hidden_size)
+        + 3 * num_experts * _tiles(expert_chunk_tokens, intermediate_per_device)
+    ) * activation_tile_bytes
 
-    # MoE down peak: one split of down_input + down output live together before reduction.
+    # MoE down peak: all down_input_list splits remain live during the first down projection.
     eff_split = min(expert_chunk_tokens, down_split_tokens)
     moe_down_bytes = (
         num_experts
-        * (_tiles(eff_split, intermediate_per_device) + _tiles(eff_split, hidden_size))
+        * (_tiles(expert_chunk_tokens, intermediate_per_device) + _tiles(eff_split, hidden_size))
         * activation_tile_bytes
     )
 
@@ -297,7 +400,14 @@ def _process_prefill_chunk(
     routing_weights = ttnn.reshape(routing_weights, (batch_size, config.num_experts, seq_len, 1))
 
     # Process down projection in splits if needed
-    split_size = resolve_expert_down_split_size(program_config, seq_len)
+    split_size = resolve_expert_down_split_size(
+        program_config,
+        seq_len,
+        num_experts=config.num_experts,
+        intermediate_per_device=weights.intermediate_size_per_device,
+        hidden_size=config.hidden_size,
+        activation_tile_bytes=_activation_tile_bytes(activation_dtype),
+    )
     if seq_len > split_size:
         down_input_list = ttnn.split(down_input, split_size, dim=2)
         down_input.deallocate(True)
@@ -427,7 +537,13 @@ def prefill_forward(
         )
 
     # Chunk processing for very long sequences
-    chunk_size = resolve_expert_prefill_chunk_size(program_config)
+    chunk_size = resolve_expert_prefill_chunk_size(
+        program_config,
+        num_experts=config.num_experts,
+        intermediate_per_device=weights.intermediate_size_per_device,
+        hidden_size=config.hidden_size,
+        activation_tile_bytes=_activation_tile_bytes(activation_dtype),
+    )
     if hidden_states.shape[seq_dim] > chunk_size:
         hidden_states_chunks = ttnn.split(hidden_states, chunk_size, dim=seq_dim)
         hidden_states.deallocate(True)

@@ -118,6 +118,7 @@ class ModelArgs:
 
         # Add missing attributes that Generator expects
         self.max_prefill_chunk_size = resolve_max_prefill_chunk_size()
+        self.min_prefill_chunk_size = min(2048, self.max_prefill_chunk_size)
         self.model_name = Path(self.model_path).name
         assert self.model_name in [
             "gpt-oss-20b",

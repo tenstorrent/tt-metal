@@ -1147,14 +1147,15 @@ class Model:
             self._prefill_rope_slices[rope_key] = rot_mats_global
         rot_mats_local = None
 
-        # Prepare page tables if provided
-        tt_page_table = None
-        tt_chunk_page_table = None
-        if page_table is not None:
-            if self.users_row_sharded and page_table.shape[0] > 1:
+        # Prepare page tables if provided (both full and chunk tables share identical
+        # users_row_sharded masking so single-user chunk fills never overwrite inactive rows).
+        def _to_device_page_table(table):
+            if table is None:
+                return None
+            if self.users_row_sharded and table.shape[0] > 1:
                 # Multi-user prefill: shard page table across rows
-                tt_page_table = ttnn.from_torch(
-                    page_table,
+                return ttnn.from_torch(
+                    table,
                     device=device,
                     mesh_mapper=ttnn.ShardTensor2dMesh(
                         self.mesh_device, dims=(0, None), mesh_shape=self.mesh_device.shape
@@ -1162,7 +1163,7 @@ class Model:
                     dtype=ttnn.int32,
                     layout=ttnn.ROW_MAJOR_LAYOUT,
                 )
-            elif self.users_row_sharded and page_table.shape[0] == 1:
+            if self.users_row_sharded and table.shape[0] == 1:
                 # Single-user prefill with row-sharding: create page table with valid entries
                 # only on the target row to prevent KV cache corruption on other rows
                 assert (
@@ -1173,11 +1174,11 @@ class Model:
                 target_row = global_user_id // users_per_row
 
                 # Create page table with -1 (invalid) for all rows except target
-                full_page_table = torch.full((num_rows, page_table.shape[1]), -1, dtype=page_table.dtype)
-                full_page_table[target_row] = page_table[0]
+                full_table = torch.full((num_rows, table.shape[1]), -1, dtype=table.dtype)
+                full_table[target_row] = table[0]
 
-                tt_page_table = ttnn.from_torch(
-                    full_page_table,
+                return ttnn.from_torch(
+                    full_table,
                     device=device,
                     mesh_mapper=ttnn.ShardTensor2dMesh(
                         self.mesh_device, dims=(0, None), mesh_shape=self.mesh_device.shape
@@ -1185,24 +1186,17 @@ class Model:
                     dtype=ttnn.int32,
                     layout=ttnn.ROW_MAJOR_LAYOUT,
                 )
-            else:
-                # Single-user prefill or non-row-sharded: replicate page table
-                tt_page_table = ttnn.from_torch(
-                    page_table,
-                    device=device,
-                    mesh_mapper=ttnn.ReplicateTensorToMesh(self.mesh_device),
-                    dtype=ttnn.int32,
-                    layout=ttnn.ROW_MAJOR_LAYOUT,
-                )
-
-        if chunk_page_table is not None:
-            tt_chunk_page_table = ttnn.from_torch(
-                chunk_page_table,
+            # Single-user prefill or non-row-sharded: replicate page table
+            return ttnn.from_torch(
+                table,
                 device=device,
                 mesh_mapper=ttnn.ReplicateTensorToMesh(self.mesh_device),
                 dtype=ttnn.int32,
                 layout=ttnn.ROW_MAJOR_LAYOUT,
             )
+
+        tt_page_table = _to_device_page_table(page_table)
+        tt_chunk_page_table = _to_device_page_table(chunk_page_table)
 
         if chunk_start_idx is not None:
             tt_chunk_start_idx = ttnn.from_torch(
