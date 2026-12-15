@@ -30,7 +30,8 @@ from models.experimental.alpamayo2_edge.tt.model import Alpamayo2EdgeTT
 from models.experimental.alpamayo2_edge.tt.model_config import TRACE_REGION_SIZE
 from models.experimental.alpamayo2_edge.validation import cases
 
-# The first run compiles every program, the second captures the prefill and flow traces; later runs replay.
+# The first run compiles every program and captures the decode step's trace, the second captures the prefill's and
+# the flow's; later runs replay all three.
 WARMUP_RUNS = 2
 
 
