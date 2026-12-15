@@ -39,7 +39,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
     _llk_unpack_hw_configure_<is_fp32_dest_acc_en>(
         formats.unpack_A_src, formats.unpack_B_src, formats.unpack_A_dst, formats.unpack_B_dst, face_r_dim, face_r_dim, num_faces, num_faces);
 
-    _llk_unpack_tilizeA_B_init_wrapper_(formats.unpack_A_src, formats.unpack_A_dst, 1 /* ct_dim */, num_faces, face_r_dim);
+    _llk_unpack_tilizeA_B_init_wrapper_(formats.unpack_A_src, formats.unpack_A_dst, 1 /* ct_dim */, num_faces, face_r_dim, face_r_dim);
 
     // Teardown under test. No reconfig follows it.
     _llk_unpack_tilizeA_B_uninit_wrapper_(formats.unpack_A_dst, num_faces, face_r_dim);

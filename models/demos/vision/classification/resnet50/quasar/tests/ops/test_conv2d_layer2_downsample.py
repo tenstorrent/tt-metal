@@ -25,7 +25,7 @@ import torch
 
 import ttnn
 from models.common.utility_functions import is_wormhole_b0
-from tests.ttnn.utils_for_testing import assert_with_pcc
+from tt_py_test_utils_common.utils_for_testing import assert_with_pcc
 
 
 @pytest.mark.timeout(1200)
@@ -46,7 +46,8 @@ def test_quasar_layer2_module1_downsample(mesh_device, shard, monkeypatch):
     if is_wormhole_b0():
         pytest.xfail(
             "known layer2 downsample bugs: HEIGHT drops the 1x1-s2 channel expansion (256 vs 512); BLOCK PCC ~0.75. "
-            "Same as the test_conv2d_resnet_layers downsample xfails; downsamples host-fallbacked in the model."
+            "Same as the test_conv2d_resnet_layers downsample xfails; downsamples host-fallbacked in the model. "
+            "(#69466)"
         )
     device = mesh_device
     torch.manual_seed(0)

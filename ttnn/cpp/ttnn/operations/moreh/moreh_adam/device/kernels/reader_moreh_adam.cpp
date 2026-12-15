@@ -5,85 +5,56 @@
 #include <stdint.h>
 
 #include "api/dataflow/dataflow_api.h"
+#include "ttnn/kernel/dataflow/moreh_common.hpp"
 #include "api/dataflow/noc.h"
 #include "api/dataflow/dataflow_buffer.h"
-#include "api/core_local_mem.h"
 #include "api/tensor/noc_traits.h"
-
-void fill_cb_with_value(uint32_t cb_id, uint32_t value) {
-    DataflowBuffer dfb(cb_id);
-    dfb.reserve_back(1);
-
-#if defined FP32_DEST_ACC_EN
-    CoreLocalMem<uint32_t> ptr(dfb.get_write_ptr());
-    for (int j = 0; j < 1024; j++) {
-        ptr[j] = value;
-    }
-#else
-    CoreLocalMem<uint16_t> ptr(dfb.get_write_ptr());
-    for (int j = 0; j < 1024; j++) {
-        ptr[j] = uint16_t(value >> 16);
-    }
-#endif
-
-    dfb.push_back(1);
-}
+#include "experimental/kernel_args.h"
 
 void kernel_main() {
-    const auto param_addr = get_arg_val<uint32_t>(0);
-    const auto grad_addr = get_arg_val<uint32_t>(1);
-    const auto exp_avg_addr = get_arg_val<uint32_t>(2);
-    const auto exp_avg_sq_addr = get_arg_val<uint32_t>(3);
+    const auto lr = get_arg(args::lr);
+    const auto beta1 = get_arg(args::beta1);
+    const auto beta2 = get_arg(args::beta2);
+    const auto eps = get_arg(args::eps);
+    const auto weight_decay = get_arg(args::weight_decay);
 
-    const auto lr = get_arg_val<uint32_t>(5);
-    const auto beta1 = get_arg_val<uint32_t>(6);
-    const auto beta2 = get_arg_val<uint32_t>(7);
-    const auto eps = get_arg_val<uint32_t>(8);
-    const auto weight_decay = get_arg_val<uint32_t>(9);
+    const auto step = get_arg(args::step);
+    const auto amsgrad = get_arg(args::amsgrad) == 1;
+    const auto num_tiles_per_core = get_arg(args::num_tiles_per_core);
+    const auto start_id = get_arg(args::start_id);
 
-    const auto step = get_arg_val<uint32_t>(10);
-    const auto amsgrad = get_arg_val<uint32_t>(11) == 1;
-    const auto num_tiles_per_core = get_arg_val<uint32_t>(12);
-    const auto start_id = get_arg_val<uint32_t>(13);
-
-    constexpr uint32_t cb_id_param = tt::CBIndex::c_0;
-    constexpr uint32_t cb_id_grad = tt::CBIndex::c_1;
-    constexpr uint32_t cb_id_exp_avg = tt::CBIndex::c_2;
-    constexpr uint32_t cb_id_exp_avg_sq = tt::CBIndex::c_3;
+    constexpr auto cb_id_param = dfb::param_in;
+    constexpr auto cb_id_grad = dfb::grad;
+    constexpr auto cb_id_exp_avg = dfb::exp_avg_in;
+    constexpr auto cb_id_exp_avg_sq = dfb::exp_avg_sq_in;
 
     // lr, beta1, beta2, eps, weight_decay
-    constexpr uint32_t cb_scalar_args = tt::CBIndex::c_5;
-    constexpr uint32_t cb_id_one = tt::CBIndex::c_6;
+    constexpr auto cb_scalar_args = dfb::scalar_args;
+    constexpr auto cb_id_one = dfb::one;
 
-    constexpr auto param_args = TensorAccessorArgs<0>();
-    constexpr auto grad_args = TensorAccessorArgs<decltype(param_args)::next_compile_time_args_offset()>();
-    constexpr auto exp_avg_args = TensorAccessorArgs<decltype(grad_args)::next_compile_time_args_offset()>();
-    constexpr auto exp_avg_sq_args = TensorAccessorArgs<decltype(exp_avg_args)::next_compile_time_args_offset()>();
-
-    const auto param_addrg = TensorAccessor(param_args, param_addr);
-    const auto grad_addrg = TensorAccessor(grad_args, grad_addr);
-    const auto exp_avg_addrg = TensorAccessor(exp_avg_args, exp_avg_addr);
-    const auto exp_avg_sq_addrg = TensorAccessor(exp_avg_sq_args, exp_avg_sq_addr);
+    const auto param_addrg = TensorAccessor(tensor::param_in);
+    const auto grad_addrg = TensorAccessor(tensor::grad);
+    const auto exp_avg_addrg = TensorAccessor(tensor::exp_avg_in);
+    const auto exp_avg_sq_addrg = TensorAccessor(tensor::exp_avg_sq_in);
 
 #ifdef AMSGRAD
-    constexpr uint32_t cb_id_max_exp_avg_sq = tt::CBIndex::c_4;
-    const auto max_exp_avg_sq_addr = get_arg_val<uint32_t>(4);
-    constexpr auto max_exp_avg_sq_args =
-        TensorAccessorArgs<decltype(exp_avg_sq_args)::next_compile_time_args_offset()>();
-    const auto max_exp_avg_sq_addrg = TensorAccessor(max_exp_avg_sq_args, max_exp_avg_sq_addr);
+    constexpr auto cb_id_max_exp_avg_sq = dfb::max_exp_avg_sq_in;
+    const auto max_exp_avg_sq_addrg = TensorAccessor(tensor::max_exp_avg_sq_in);
 #endif
 
-    fill_cb_with_value(cb_scalar_args, lr);
-    fill_cb_with_value(cb_scalar_args, beta1);
-    fill_cb_with_value(cb_scalar_args, beta2);
-    fill_cb_with_value(cb_scalar_args, eps);
-    fill_cb_with_value(cb_scalar_args, weight_decay);
+    DataflowBuffer dfb_scalar(cb_scalar_args);
+    DataflowBuffer dfb_one(cb_id_one);
+    fill_cb_with_value(dfb_scalar, lr);
+    fill_cb_with_value(dfb_scalar, beta1);
+    fill_cb_with_value(dfb_scalar, beta2);
+    fill_cb_with_value(dfb_scalar, eps);
+    fill_cb_with_value(dfb_scalar, weight_decay);
     union {
         float f;
         uint32_t u;
     } scaler;
     scaler.f = 1.0f;
-    fill_cb_with_value(cb_id_one, scaler.u);
+    fill_cb_with_value(dfb_one, scaler.u);
 
     Noc noc;
     DataflowBuffer dfb_param(cb_id_param);
@@ -94,12 +65,12 @@ void kernel_main() {
     DataflowBuffer dfb_max_exp_avg_sq(cb_id_max_exp_avg_sq);
 #endif
 
-    const auto param_tile_bytes = get_tile_size(cb_id_param);
-    const auto grad_tile_bytes = get_tile_size(cb_id_grad);
-    const auto exp_avg_tile_bytes = get_tile_size(cb_id_exp_avg);
-    const auto exp_avg_sq_tile_bytes = get_tile_size(cb_id_exp_avg_sq);
+    const auto param_tile_bytes = dfb_param.get_tile_size();
+    const auto grad_tile_bytes = dfb_grad.get_tile_size();
+    const auto exp_avg_tile_bytes = dfb_exp_avg.get_tile_size();
+    const auto exp_avg_sq_tile_bytes = dfb_exp_avg_sq.get_tile_size();
 #ifdef AMSGRAD
-    const auto max_exp_avg_sq_tile_bytes = get_tile_size(cb_id_max_exp_avg_sq);
+    const auto max_exp_avg_sq_tile_bytes = dfb_max_exp_avg_sq.get_tile_size();
 #endif
 
     constexpr uint32_t onetile = 1;
