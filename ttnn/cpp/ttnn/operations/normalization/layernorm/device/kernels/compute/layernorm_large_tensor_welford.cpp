@@ -712,7 +712,6 @@ void kernel_main() {
             add_unary_tile(var_dst, eps_bits, VectorMode::C);
             rsqrt_tile_init();
             rsqrt_tile(var_dst, VectorMode::C);
-            sfpu_bcast_col_init();
             sfpu_bcast_col_fill<true>(mean_dst);
             sfpu_bcast_col_fill<false>(var_dst);
         }

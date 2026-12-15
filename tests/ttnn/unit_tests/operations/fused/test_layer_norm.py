@@ -1117,7 +1117,7 @@ def test_layer_norm_output_dtype_rejects_integer(device, expect_error):
         ((1, 1, 64, 4096), False, False, False, 1.5),
         ((1, 1, 64, 4096), True, True, False, 1.5),
         ((1, 1, 64, 4096), True, True, True, 1.5),
-        # >= 6 MiB DRAM I/O cases crossing kDualNocMinDramBytes (compact + large-tensor paths)
+        # Large DRAM shapes (compact + large-tensor paths)
         ((1, 1, 8192, 256), True, True, False, 1.5),
         ((1, 1, 256, 4096), True, True, True, 1.5),
     ],
@@ -1184,9 +1184,80 @@ def test_layer_norm_welford_true_fp32_accuracy(device, shape, has_weight, has_bi
 
 
 @run_for_wormhole_b0_or_blackhole()
-def test_layer_norm_welford_true_fp32_dual_noc_program_cache_repeat(device):
-    """Verify repeated calls (program-cache hit) on the >= 6 MiB dual-NOC FP32 Welford path."""
-    shape = (1, 1, 8192, 256)  # 16 MiB DRAM I/O (>= 6 MiB dual-NOC threshold)
+@pytest.mark.parametrize("shape", [(1, 1, 128, 256), (1, 1, 64, 8192)])
+@pytest.mark.parametrize(
+    "weight_dtype, bias_dtype",
+    [
+        (ttnn.float32, ttnn.bfloat16),
+        (ttnn.bfloat16, ttnn.float32),
+        (ttnn.bfloat16, ttnn.bfloat16),
+        (ttnn.bfloat16, None),
+        (None, ttnn.bfloat16),
+    ],
+)
+def test_layer_norm_welford_true_fp32_mixed_affine_dtypes(device, shape, weight_dtype, bias_dtype):
+    """FP32 input/output with BF16 gamma and/or beta takes the FPU affine fallback composed with pre-broadcast -mean."""
+    torch.manual_seed(0)
+    width = shape[-1]
+    eps = 1e-5
+    torch_input = torch.randn(shape, dtype=torch.float32) * 3.0 + 1.5
+    ref_input = torch_input.double()
+
+    ref_weight = None
+    tt_weight = None
+    if weight_dtype is not None:
+        torch_weight = torch.randn((width,), dtype=torch.float32) * 0.5 + 1.0
+        if weight_dtype == ttnn.bfloat16:
+            torch_weight = torch_weight.to(torch.bfloat16)
+        ref_weight = torch_weight.double()
+        tt_weight = ttnn.from_torch(torch_weight, dtype=weight_dtype, layout=ttnn.TILE_LAYOUT, device=device)
+
+    ref_bias = None
+    tt_bias = None
+    if bias_dtype is not None:
+        torch_bias = torch.randn((width,), dtype=torch.float32) * 0.5
+        if bias_dtype == ttnn.bfloat16:
+            torch_bias = torch_bias.to(torch.bfloat16)
+        ref_bias = torch_bias.double()
+        tt_bias = ttnn.from_torch(torch_bias, dtype=bias_dtype, layout=ttnn.TILE_LAYOUT, device=device)
+
+    expected = torch.nn.functional.layer_norm(
+        ref_input,
+        normalized_shape=[width],
+        weight=ref_weight,
+        bias=ref_bias,
+        eps=eps,
+    ).float()
+
+    tt_input = ttnn.from_torch(torch_input, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=device)
+    compute_kernel_config = ttnn.init_device_compute_kernel_config(
+        device.arch(),
+        math_fidelity=ttnn.MathFidelity.HiFi4,
+        math_approx_mode=False,
+        fp32_dest_acc_en=True,
+    )
+    output = ttnn.layer_norm(
+        tt_input,
+        epsilon=eps,
+        weight=tt_weight,
+        bias=tt_bias,
+        program_config=ttnn.LayerNormDefaultProgramConfig(use_welford=True),
+        compute_kernel_config=compute_kernel_config,
+        recip_tensor=create_recip_tensor(device, width, True),
+    )
+    actual = ttnn.to_torch(output).float()
+    assert torch.isfinite(actual).all(), f"shape={shape} ({weight_dtype}, {bias_dtype}): non-finite output"
+    rel_l2 = (torch.linalg.norm((actual - expected).double()) / torch.linalg.norm(expected.double())).item()
+    max_abs = (actual - expected).abs().max().item()
+    # FPU affine fallback unpacks normalized FP32 values via SrcA (TF32/BF16 precision); verify clean composition with -mean in dfb_ex.
+    assert rel_l2 < 3e-3, f"shape={shape} ({weight_dtype}, {bias_dtype}): rel_l2={rel_l2:.3e} >= 3e-3"
+    assert max_abs < 3e-2, f"shape={shape} ({weight_dtype}, {bias_dtype}): max_abs={max_abs:.3e} >= 3e-2"
+
+
+@run_for_wormhole_b0_or_blackhole()
+def test_layer_norm_welford_true_fp32_program_cache_repeat(device):
+    """Verify repeated calls hit the program cache on the large FP32 Welford path."""
+    shape = (1, 1, 8192, 256)
     width = shape[-1]
     eps = 1e-5
     compute_kernel_config = ttnn.init_device_compute_kernel_config(
@@ -1197,6 +1268,7 @@ def test_layer_norm_welford_true_fp32_dual_noc_program_cache_repeat(device):
     )
     recip_tensor = create_recip_tensor(device, width, True)
 
+    cache_entries_after_first = None
     for seed in (10, 20):
         torch.manual_seed(seed)
         torch_input = torch.randn(shape, dtype=torch.float32) * 3.0 + 1.5
@@ -1222,6 +1294,10 @@ def test_layer_norm_welford_true_fp32_dual_noc_program_cache_repeat(device):
             compute_kernel_config=compute_kernel_config,
             recip_tensor=recip_tensor,
         )
+        if cache_entries_after_first is None:
+            cache_entries_after_first = device.num_program_cache_entries()
+        else:
+            assert device.num_program_cache_entries() == cache_entries_after_first
         actual = ttnn.to_torch(output).float()
         rel_l2 = (torch.linalg.norm((actual - expected).double()) / torch.linalg.norm(expected.double())).item()
         max_abs = (actual - expected).abs().max().item()

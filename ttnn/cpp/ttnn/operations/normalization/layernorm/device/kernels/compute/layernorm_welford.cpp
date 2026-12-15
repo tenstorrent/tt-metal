@@ -333,7 +333,6 @@ void kernel_main() {
             add_unary_tile(var_dst, eps_bits, VectorMode::C);
             rsqrt_tile_init();
             rsqrt_tile(var_dst, VectorMode::C);
-            sfpu_bcast_col_init();
             sfpu_bcast_col_fill<true>(mean_dst);
             sfpu_bcast_col_fill<false>(var_dst);
         }
@@ -544,7 +543,13 @@ void kernel_main() {
 #ifndef FUSE_BETA
                 pack_reconfig_data_format(dfb_out);
 #endif
-                reconfig_data_format_srcb(dfb_ex2pe, dfb_gamma);
+                if constexpr (compact_fp32_finalizer) {
+                    // The compact FP32 normalize loop leaves srcA on dfb_x_welford (UnpackToDest)
+                    // and never configures srcB for FPU affine; reconfigure both before FPU bcast.
+                    reconfig_data_format(dfb_fusion, dfb_gamma);
+                } else {
+                    reconfig_data_format_srcb(dfb_ex2pe, dfb_gamma);
+                }
                 // gamma's product goes to the streaming intermediate when beta still has to be
                 // added, and straight to the output otherwise.
 #ifdef FUSE_BETA
@@ -583,7 +588,11 @@ void kernel_main() {
 #ifdef FUSE_GAMMA
                 reconfig_data_format_srcb(dfb_gamma, dfb_beta);
 #else
-                reconfig_data_format_srcb(dfb_ex2pe, dfb_beta);
+                if constexpr (compact_fp32_finalizer) {
+                    reconfig_data_format(dfb_fusion, dfb_beta);
+                } else {
+                    reconfig_data_format_srcb(dfb_ex2pe, dfb_beta);
+                }
 #endif
 
                 add_bcast_rows_init(dfb_fusion, dfb_beta);

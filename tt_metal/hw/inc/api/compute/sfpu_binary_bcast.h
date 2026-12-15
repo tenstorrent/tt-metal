@@ -35,7 +35,7 @@ inline void _sfpu_bcast_col_band_check_(uint32_t data_band, uint32_t bcast_band)
  * Initialize SFPU state for {add,sub,mul}-with-column-broadcast: the lane
  * mask in LREG6 (LREG_MASK) and the replay-buffer slot of the broadcast
  * helper. Call it before a run of column-broadcast ops (sfpu_*_bcast_col,
- * sfpu_*_bcast_col_band, sfpu_bcast_col_fill, the sfpu_*normalize_bcast_col*
+ * sfpu_*_bcast_col_band, the sfpu_*normalize_bcast_col*
  * forms); the state persists across them. Any other SFPU operation in between
  * (sfpu_*_bcast_row, sfpu_bcast_scalar_load, sfpu_normalize_bcast_scalar, any
  * sfpi-based op): call the init again before the next column-broadcast op.

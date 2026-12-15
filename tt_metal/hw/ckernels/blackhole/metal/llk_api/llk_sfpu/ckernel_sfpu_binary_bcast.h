@@ -932,7 +932,12 @@ inline void _calculate_sfpu_bcast_col_fill_(
     v_if(lane_in_subvec == 0u) { col0_mask = -1; }
     v_endif;
 
-    auto fill_half = [&](std::uint32_t left_face_base, std::uint32_t right_face_base) {
+    constexpr std::uint32_t kLeftFaces[2] = {FACE0_BASE, FACE2_BASE};
+    constexpr std::uint32_t kRightFaces[2] = {FACE1_BASE, FACE3_BASE};
+#pragma GCC unroll 2
+    for (std::uint32_t half = 0; half < 2; ++half) {
+        const std::uint32_t left_face_base = kLeftFaces[half];
+        const std::uint32_t right_face_base = kRightFaces[half];
 #pragma GCC unroll 4
         for (std::uint32_t band = 0; band < NUM_ROW_BANDS_PER_FACE_HALF; ++band) {
             const std::uint32_t band_offset = (band * ROW_BAND_STRIDE) / 2;
@@ -964,10 +969,7 @@ inline void _calculate_sfpu_bcast_col_fill_(
             sfpi::dst_reg[s2] = v;
             sfpi::dst_reg[s3] = v;
         }
-    };
-
-    fill_half(FACE0_BASE, FACE1_BASE);
-    fill_half(FACE2_BASE, FACE3_BASE);
+    }
 }
 
 sfpi_inline void _apply_prebcast_col_normalize_tile_band_(
