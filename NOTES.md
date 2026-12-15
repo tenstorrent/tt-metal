@@ -1455,3 +1455,42 @@ Next step, exactly:
 3. `bash tt-project/t1926/stage.sh`; `ttp machines change list yyz2-d30u08 | cut -c1-150 | tail -3`; `ttp occupancy yyz2-d30u08 --step test`; one broker status read.
 4. From the worktree root: `ttp detach t1926-chain --idle-ok "waits on the yyz2-d30u08 broker" --step none -- bash tt-project/t1926/chain.sh`; `ttp note` the launch; hand off `waiting` with the printed `retry_when` (standard wake).
 5. Next wake: read `tt-project/t1926/proof.log` and `rows/`; then the land commit's message, the tell-first note, the review, checks and the push (NOTES above).
+
+## Chain launched, review done (18:57 PST 12-14, run 7576, after compaction 8)
+
+- Staged: `tt-project/t1926/stage.sh` ran (rc 0). Box folder `/mnt/raid/smarton/fasth3-d30u08/t1926`
+  (tree-6e3ab229be9b, bin/, job.env with build-91b739f8f40b). Ledger entry #10718 on yyz2-d30u08
+  (undo: remove that folder; expires in 6 d).
+- Chain: `ttp detach t1926-chain --idle-ok "waits on the yyz2-d30u08 broker" --step none -- bash tt-project/t1926/chain.sh`,
+  launched 18:49 PST, pid 3662451. Log `state/runs/7576/t1926-chain.log`, rc `state/runs/7576/t1926-chain.rc`.
+  First pass `warm-p1` = broker job 443 (queued behind task 1925's job 440).
+  Wait check: `/home/smarton/fasth3/tt-metal/tt-project/harness/bin/ttp detach --check /home/smarton/fasth3/tt-metal/tt-project/state/runs/7576/t1926-chain.rc`
+- Results to read: `tt-project/t1926/proof.log` (one line a pass and its verdict), `rows/<cell>-p<N>.txt`
+  (job rows), `rows/<cell>-p<N>.judge` (TEST / WARM / CLIP / TRY / QUIET, LEFT, VERDICT), `rows/<cell>.ok`
+  (cell proven), `send.log`. Cells: `warm` (up to 14 passes, not quiet), `pa` = first,lazyd and
+  `pb` = firstd,lazy (quiet, up to 3 passes each). The chain stops on a failed job, on a verdict other
+  than ok (unequal, wrongsplit, testnotpassed), on 40 refusals (75) by send.sh, or passes used up.
+  A stop for 75 or passes: relaunch the same detach line (it resumes from `rows/`). A hung or failed
+  job: send no second one; quote the log's last 20 lines and first error line.
+- Launcher `enctest1926.py` fixed and retested (stop at +1 s outside a test: rc 0 with done + warmstop
+  files; stop in the test: rc 0, fixture closed once; full run: rc 0, `1 passed`). `judge.py` now says
+  `testnotpassed` when the device test ran to its end without `1 passed` (a skip too).
+- Independent review of land head 6e3ab229be9b (opus, fresh context; spec + message + diff):
+  **Ship, no block finding.** Record: `state/runs/7576/ponytail.json`. Notes: (1) the edited device
+  test has not run yet (the chain's enctest arm); (2) no host test covers `__init__` reading the key
+  (the proof's key-0 arms do, on a device); (3) after `adopt` the split encoder's ping-pong buffers
+  stay in `audio_ccl_manager` (bounded, in the commit message); (4) `audio_t_shard` is now a read-only
+  property: outside code that assigns it would raise AttributeError -> say it in the note to the
+  serving project. A later run's push needs a ponytail.json in ITS run folder naming the pushed head:
+  if the head is still 6e3ab229be9b, copy this record's content (same head); after a rebase, review again.
+- Decision: do not amend 6e3ab229be9b's message with device rows (review, proof and checks then name
+  one sha); the rows go into the notes to the serving project and ltx-rt-mac.
+
+### Exact next step (next wake)
+1. Read the chain: rc file, `proof.log`, `rows/*.judge`. Note the rows with `ttp note`.
+2. `git fetch origin ltx-rt`: if it moved (task 1925), rebase `tmp/land`, host tests, restage, one job
+   on the exact head, review again.
+3. Tell-first note to ltx-rt-mac (`ttp note --reply 81eb5034863063a5`), under 860 bytes, `[Authored by AI]`.
+4. In `tmp/land`: `ttp checks --target origin/ltx-rt`, `ttp push --detach`; then `landed:` note, rows to
+   the serving project (`--reply 94150c248a888034`) and ltx-rt-mac (`--reply aeee52ee9f426306`).
+5. Remove `tmp/base` worktree; final hand-off with `no_push` on this notes branch.
