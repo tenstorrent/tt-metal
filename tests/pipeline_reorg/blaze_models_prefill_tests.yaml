@@ -1,3 +1,28 @@
+- name: GLM-5.3 stages 2 and 3 on one RING RING carve, clocks by context
+  fabric_profile: torus_xy
+  cmd: |
+    mkdir -p "$PREFILL_SUMMARIES/routed_profiles"
+    export PROFILE_DIR="$PREFILL_SUMMARIES/routed_profiles"
+    mpirun --bind-to none --pernode --tag-output -x PROFILE_DIR bash -lc '
+      set -e
+      uv pip install -r models/demos/deepseek_v3/reference/deepseek/requirements.txt
+      bash models/demos/deepseek_v3_d_p/tests/perf/ci_pair.sh
+    '
+  test_type: moe_gate
+  test_tags:
+  - moe
+  - gate
+  test_group: module
+  skus:
+    bh_sc1:
+      timeout: 55
+      tier: 2
+      release_ready: false
+  artifact_subdir: routed_profiles
+  owner_id: U08RL15T4N8
+  team: models
+  budget_type: demo
+  sp_config: sc1
 - name: Distributed fused RMSNorm accuracy and trace replay
   fabric_profile: torus_xy
   cmd: |
@@ -1454,7 +1479,6 @@
   - glm53_trace
   - glm_packed
   - glm53_sc4_perf
-  - moe_gate
   test_group: disagg_prefill
   skus:
     bh_sc4:
