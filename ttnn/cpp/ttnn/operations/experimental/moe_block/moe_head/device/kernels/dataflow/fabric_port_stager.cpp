@@ -10,6 +10,7 @@
 // Note: in this op the reading side runs on BRISC (RISCV_0) and the sending side on NCRISC (RISCV_1), opposite to
 //  tt-metal's Reader/Writer config convention, on purpose; the fabric-landed shards are read on NoC 1, the fabric
 //  routers' NoC
+#include "ttnn/cpp/ttnn/operations/experimental/moe_block/moe_head/device/kernels/paired_down.hpp"
 #include <cstdint>
 #include "api/dataflow/dataflow_api.h"
 #include "ttnn/cpp/ttnn/operations/experimental/moe_block/common/kernels/tile_bytes.hpp"
@@ -24,7 +25,11 @@ constexpr auto x_accessor_args = TensorAccessorArgs<0>();
 constexpr uint32_t direct_packets = get_named_compile_time_arg_val(x_gather_names::kXDirectPackets);
 
 // This kernel's runtime args (head_gather_program.cpp ChipProgram::gather, `reader_args`), read once in kernel_main
+namespace pair = moe_head_pair;
+constexpr bool paired_down = get_named_compile_time_arg_val(pair::enabled) != 0;
+
 struct FabricPortStagerArgs {
+    const volatile tt_l1_ptr uint32_t* paired = nullptr;
     uint32_t x_address;                           // [0] x in DRAM (source_arg(SOURCE_X))
     uint32_t x_own_address;                       // [1] the matmul cores' x-own L1
     uint32_t gather_link;                         // [2] my fabric link
@@ -53,6 +58,11 @@ FORCE_INLINE FabricPortStagerArgs read_fabric_port_stager_args() {
     arg_index += XGatherDestinationTables::num_words;
     args.x_loaded_counter_address = moe_block_args::arg(arg_index++);
     args.x_loaded_count = moe_block_args::arg(arg_index++);
+    if constexpr (paired_down) {
+        // Direction, output half, Y address, relay rows and diagonal leaders.
+        args.paired = moe_block_args::arg_pointer(arg_index);
+        arg_index += 3 + pair::owners + 2 * pair::rows;
+    }
     args.reduce_scatter = read_reduce_scatter_args(arg_index);
     args.latent_all_to_all = read_latent_all_to_all_args(arg_index);
     if constexpr (skip_padding_chunks) {
@@ -62,6 +72,52 @@ FORCE_INLINE FabricPortStagerArgs read_fabric_port_stager_args() {
 }
 
 // One row block of this kernel's work: kernel_main below runs it once per block (row_block.hpp).
+// Two links supply each remote rank. Send the strips to the row leader,
+// then drain arriving output groups directly to their final DRAM pages.
+static void receive_paired(const FabricPortStagerArgs& args) {
+    const uint32_t link = args.gather_link, side = args.paired[1], forward = args.paired[0];
+    const uint32_t direct = get_semaphore(pair::direct_ready), far = get_semaphore(pair::far_ready),
+                   output = get_semaphore(pair::output_ready);
+    const uint32_t base = args.x_own_address + pair::wire_offset, gather = args.x_own_address + pair::hidden_offset,
+                   bytes = 2048;
+    const uint32_t arrived = pair::hidden_ready + 1;
+    auto word = [](uint32_t a) { return reinterpret_cast<volatile tt_l1_ptr uint32_t*>(a); };
+
+    // Each row's diagonal worker multicasts four input slices, starting with its own.
+    auto deliver = [&](uint32_t source, uint32_t rank, uint32_t row) {
+        const uint32_t x = args.paired[3 + pair::owners + 2 * row];
+        const uint32_t y = args.paired[3 + pair::owners + 2 * row + 1];
+        const uint32_t target = gather + (rank * 16 + link * 8) * bytes;
+        noc_async_write(base + source * bytes, get_noc_addr(x, y, target), 8 * bytes);
+        noc_async_write_barrier();
+        noc_semaphore_inc(get_noc_addr(x, y, get_semaphore(arrived + rank - 1)), 1);
+    };
+    for (uint32_t j = 0; j < 10; ++j) {
+        noc_semaphore_wait_min(word(direct), j + 1);
+        deliver(pair::direct + j * 8, forward ? 2 : 1, j);
+    }
+
+    for (uint32_t j = 0; j < 5; ++j) {
+        noc_semaphore_wait_min(word(far), j + 1);
+        deliver(pair::far + j * 8, 3, args.paired[3 + j]);
+    }
+
+    const uint32_t count = forward ? 2 : 3;
+    for (uint32_t j = 0; j < count; ++j) {
+        const uint32_t page = (j + (forward ? 0 : 2)) * 192 + (1 - side) * 96 + link * 48;
+        for (uint32_t i = 0; i < 48; ++i) {
+            if (i % 12 == 0) {
+                noc_semaphore_wait_min(word(output), j * 4 + i / 12 + 1);
+            }
+            const auto yo = TensorAccessor(x_accessor_args, args.paired[2], 2048);
+            noc_async_write_page(page + i, yo, base + (pair::incoming + 48 * j + i) * bytes);
+        }
+    }
+    noc_async_write_barrier();
+
+    noc_async_atomic_barrier();
+}
+
 void process_row_block(uint32_t block, const FabricPortStagerArgs& args) {
     x_gather_find_live_chunks(args.live_chunks);  // (a padded forward: the row chunks up to the last with a real row)
     volatile tt_l1_ptr uint32_t* x_loaded =
@@ -152,7 +208,7 @@ void process_row_block(uint32_t block, const FabricPortStagerArgs& args) {
             noc_semaphore_inc(get_noc_addr(reinterpret_cast<uint32_t>(x_loaded)), 0u - args.x_loaded_count);
             noc_async_atomic_barrier();
         }
-        const uint32_t reduce_scatter_target = reduce_scatter_chunks_after_gather(chunk);
+        const uint32_t reduce_scatter_target = paired_down ? 0 : reduce_scatter_chunks_after_gather(chunk);
         if (reduce_scatter_chunks < reduce_scatter_target) {
             for (; reduce_scatter_chunks < reduce_scatter_target; ++reduce_scatter_chunks) {
                 latent_all_to_all_gather(args.latent_all_to_all, packets_pushed, reduce_scatter_chunks);
@@ -167,6 +223,9 @@ void process_row_block(uint32_t block, const FabricPortStagerArgs& args) {
                 packets_pushed += pad;
             }
         }
+    }
+    if constexpr (paired_down) {
+        receive_paired(args);
     }
     if (relay_groups) {
         noc_semaphore_inc(get_noc_addr(args.arrival_counter_address), 0u - relay_groups);

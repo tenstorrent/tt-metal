@@ -9,6 +9,7 @@
 // buffers. The sender forwards credits and re-arms the port for the next call.
 // Note: in this op the reading side runs on BRISC (RISCV_0) and the sending side on NCRISC (RISCV_1), opposite to
 //  tt-metal's Reader/Writer config convention, on purpose
+#include "ttnn/cpp/ttnn/operations/experimental/moe_block/moe_head/device/kernels/paired_down.hpp"
 #include <cstdint>
 #include "api/dataflow/dataflow_api.h"
 #include "api/debug/kernel_profiler.hpp"
@@ -27,6 +28,9 @@ using namespace tt::tt_fabric;
 
 // Named compile-time args besides x_gather.hpp's (head_gather_program.cpp ChipProgram::gather): the router iterations
 // (1: one) - the logits of every iteration and a "started" round each; and whether the logits go ahead of the x gather
+namespace pair = moe_head_pair;
+constexpr bool paired_down = get_named_compile_time_arg_val(pair::enabled) != 0;
+
 namespace names = moe_head_named_args;
 constexpr uint32_t router_logits_iterations = get_named_compile_time_arg_val(names::kRouterIterations);
 constexpr bool iterating = router_logits_iterations > 1;
@@ -49,23 +53,24 @@ struct RouterLogitsFenceArgs {
 // This kernel's runtime args (head_gather_program.cpp ChipProgram::gather, `args`), read once in kernel_main. Words [4
 // .. 12] are 0 on a port without a peer (no neighbour in its direction).
 struct FabricPortSenderArgs {
-    uint32_t x_own_address;            // [0] the matmul cores' x-own L1 (the neighbour's: the same address)
-    uint32_t gather_link;              // [1] my fabric link
-    uint32_t ready_address;            // [2] the "ready" fence word
-    uint32_t wait_ready;               // [3] wait for my neighbour's "ready" (I have entries to send)
-    uint32_t send_ready;               // [4] tell the neighbour's port facing me "ready" (it has entries to send)
-    uint32_t facing_port_noc_x, facing_port_noc_y;          // [5], [6] the neighbour's port facing me
-    uint16_t neighbour_mesh_id, neighbour_chip_id;          // [7], [8]
-    uint32_t watcher_noc_x, watcher_noc_y;                  // [9], [10] the neighbour's watcher core
-    uint32_t watcher_counter_address;                       // [11] my counter there
-    uint32_t num_entries;                                   // [12]
-    XGatherEntries entries;                                 // [13 ..] num_entries x 3 words
-    XGatherDestinationTables destination_tables;            // then: the neighbour's (HeadModel::tables)
-    ReduceScatterArgs reduce_scatter;                       // then: reduce_scatter_block
-    RouterLogitsStreamArgs logits;                          // then: port_block
-    LatentAllToAllArgs latent_all_to_all;                   // then: latent_block
-    RouterLogitsFenceArgs logits_fence;                     // then: logits_block
-    RoutingExchangeSendArgs routing_exchange;               // then: send_block
+    const volatile tt_l1_ptr uint32_t* paired = nullptr;
+    uint32_t x_own_address;  // [0] the matmul cores' x-own L1 (the neighbour's: the same address)
+    uint32_t gather_link;    // [1] my fabric link
+    uint32_t ready_address;  // [2] the "ready" fence word
+    uint32_t wait_ready;     // [3] wait for my neighbour's "ready" (I have entries to send)
+    uint32_t send_ready;     // [4] tell the neighbour's port facing me "ready" (it has entries to send)
+    uint32_t facing_port_noc_x, facing_port_noc_y;  // [5], [6] the neighbour's port facing me
+    uint16_t neighbour_mesh_id, neighbour_chip_id;  // [7], [8]
+    uint32_t watcher_noc_x, watcher_noc_y;          // [9], [10] the neighbour's watcher core
+    uint32_t watcher_counter_address;               // [11] my counter there
+    uint32_t num_entries;                           // [12]
+    XGatherEntries entries;                         // [13 ..] num_entries x 3 words
+    XGatherDestinationTables destination_tables;    // then: the neighbour's (HeadModel::tables)
+    ReduceScatterArgs reduce_scatter;               // then: reduce_scatter_block
+    RouterLogitsStreamArgs logits;                  // then: port_block
+    LatentAllToAllArgs latent_all_to_all;           // then: latent_block
+    RouterLogitsFenceArgs logits_fence;             // then: logits_block
+    RoutingExchangeSendArgs routing_exchange;       // then: send_block
     // then (a port with a peer only: else past the args - read only when the port sends) the fabric connection, in
     // place: its eth channel, teardown and buffer-index semaphores
     size_t fabric_connection_arg;      // where build_from_args reads the connection's args (runtime args)
@@ -92,6 +97,11 @@ FORCE_INLINE FabricPortSenderArgs read_fabric_port_sender_args() {
     arg_index += 3 * args.num_entries;
     args.destination_tables.words = moe_block_args::arg_pointer(arg_index);
     arg_index += XGatherDestinationTables::num_words;
+    if constexpr (paired_down) {
+        // Peer port coordinates, direction and the strips for the second hop.
+        args.paired = moe_block_args::arg_pointer(arg_index);
+        arg_index += 3 + pair::owners;
+    }
     args.reduce_scatter = read_reduce_scatter_args(arg_index);
     args.logits = read_router_logits_stream_args(arg_index);
     args.latent_all_to_all = read_latent_all_to_all_args(arg_index);
@@ -186,7 +196,8 @@ void process_row_block(uint32_t block, const FabricPortSenderArgs& args, FabricP
                router_done_gates_latent = reduce_scatter.router_done_gates_latent();
     bool router_done_told = router_done_count == 0;
     uint32_t zone_credits_forwarded = 0;
-    RouterLogitsStream<get_named_compile_time_arg_val(names::kLogitsPrefixTiles)> logits_stream{args.logits};
+    RouterLogitsStream<get_named_compile_time_arg_val(names::kLogitsPrefixTiles), paired_down> logits_stream{
+        args.logits};
     // (the latent's end-to-end fence: my fence word, the "started" count my sends need (one a destination chip), then
     // the chips I tell "started" - their latent ports toward me)
     const FabricStartedTargets& latent_started_targets = latent.started_targets;
@@ -338,7 +349,7 @@ void process_row_block(uint32_t block, const FabricPortSenderArgs& args, FabricP
         uint32_t reduce_scatter_chunks = 0;  // (reduce-scatter chunks sent)
         for (uint32_t chunk = 0; chunk < x_gather_num_live_chunks; ++chunk) {
             for (uint32_t entry = 0; entry < args.num_entries; ++entry) {
-                if constexpr (!router_logits_first) {
+                if constexpr (paired_down || !router_logits_first) {
                     // The local shard has gone out. Send ready logits before the
                     // final relay so the router can score during the gather.
                     if (entry != 0 && entry + 1 == args.num_entries) {
@@ -451,7 +462,7 @@ void process_row_block(uint32_t block, const FabricPortSenderArgs& args, FabricP
                         }
                     });
             }
-            const uint32_t reduce_scatter_target = reduce_scatter_chunks_after_gather(chunk);
+            const uint32_t reduce_scatter_target = paired_down ? 0 : reduce_scatter_chunks_after_gather(chunk);
             if (reduce_scatter_chunks < reduce_scatter_target) {
                 poll_interleaved_sends();
                 for (; reduce_scatter_chunks < reduce_scatter_target; ++reduce_scatter_chunks) {
@@ -502,6 +513,68 @@ void process_row_block(uint32_t block, const FabricPortSenderArgs& args, FabricP
                 noc_semaphore_wait_min(logits_fence_word, logits_fence.fence_count);
             }
             logits_stream.poll(connection, logits_header, true);  // (whatever is left of the logits)
+        }
+        if constexpr (paired_down) {
+            const uint32_t x = args.paired[0], y = args.paired[1], forward = args.paired[2];
+            const uint32_t direct = get_semaphore(pair::direct_ready), far = get_semaphore(pair::far_ready),
+                           output = get_semaphore(pair::output_ready);
+            const uint32_t bytes = 2048, base = args.x_own_address + pair::wire_offset;
+            constexpr uint32_t group = packets_per_group;
+            auto& headers = packet_headers;
+
+            noc_async_writes_flushed();
+            auto wait = [&](uint32_t a, uint32_t n) {
+                auto* flag = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(a);
+                while (*flag < n) {
+                    invalidate_l1_cache();
+                    poll_interleaved_sends();
+                }
+            };
+            uint32_t slot = 0;
+            auto send = [&](uint32_t src, uint32_t dst, uint32_t tiles, uint32_t event) {
+                for (uint32_t i = 0; i < tiles; i += 3) {
+                    if (slot == group) {
+                        noc_async_writes_flushed();
+                        slot = 0;
+                    }
+                    auto* header = headers[slot++];
+                    const uint32_t count = tiles - i < 3 ? tiles - i : 3;
+                    const auto target = get_noc_addr(x, y, base + (dst + i) * bytes);
+                    if (i + count == tiles) {
+                        header->to_noc_fused_unicast_write_atomic_inc(
+                            NocUnicastAtomicIncFusedCommandHeader{target, get_noc_addr(x, y, event), 1, true},
+                            count * bytes);
+                    } else {
+                        header->to_noc_unicast_write(NocUnicastCommandHeader{target}, count * bytes);
+                    }
+                    connection.wait_for_empty_write_slot();
+                    connection.send_current_slot_non_blocking(
+                        src + i * bytes, count * bytes, reinterpret_cast<uint32_t>(header));
+                }
+            };
+
+            for (uint32_t j = 0; j < 10; ++j) {
+                wait(get_semaphore(pair::send_hidden + j / pair::group_rows), j == 9 ? 1 : 3);
+                send(base + j * 8 * bytes, pair::direct + j * 8, 8, direct);
+            }
+
+            for (uint32_t j = 0; j < 5; ++j) {
+                const uint32_t row = args.paired[3 + j];
+                wait(direct, row + 1);
+                send(base + (pair::direct + row * 8) * bytes, pair::far + j * 8, 8, far);
+            }
+
+            for (uint32_t j = 0; j < (forward ? 2u : 3u); ++j) {
+                wait(get_semaphore(pair::send_output + j), 48);
+                for (uint32_t t = 0; t < 48; t += 12) {
+                    send(
+                        (args.x_own_address + pair::output_offset) + (j * 48 + t) * bytes,
+                        pair::incoming + j * 48 + t,
+                        12,
+                        output);
+                }
+            }
+            noc_async_writes_flushed();
         }
         routing_exchange.poll(connection, routing_exchange_header, true, ROUTING_EXCHANGE_MY_CHIP);  // (the routing)
         noc_async_writes_flushed();

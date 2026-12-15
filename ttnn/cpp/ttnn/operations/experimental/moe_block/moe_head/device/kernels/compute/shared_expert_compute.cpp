@@ -4,6 +4,7 @@
 
 // The shared expert's matrix cores compute the router's logits, then per
 // row chunk gate / up with the activation (h), down + the reduce-scatter's adds, and the dispatch prep's untilize.
+#include "ttnn/cpp/ttnn/operations/experimental/moe_block/moe_head/device/kernels/paired_down.hpp"
 #include "ttnn/cpp/ttnn/operations/experimental/moe_block/moe_head/device/kernels/row_block.hpp"
 #include "ttnn/cpp/ttnn/operations/experimental/moe_block/moe_head/device/kernels/shared_expert.hpp"
 #include "ttnn/cpp/ttnn/operations/experimental/moe_block/moe_head/device/kernels/head_shared_words.hpp"
@@ -28,6 +29,10 @@ constexpr expert_activation::Kind activation =
 
 // Named compile-time args (head_engine_program.cpp engine(), head_named_args.hpp; the engine's three kernels take the
 // same list of the shared expert's values)
+namespace pair = moe_head_pair;
+constexpr bool paired_down = get_named_compile_time_arg_val(pair::enabled) != 0;
+constexpr uint32_t pair_base = get_named_compile_time_arg_val(pair::cb_base);
+
 namespace names = moe_head_named_args;
 // (row tiles of a chunk this core computes)
 constexpr uint32_t row_tiles_per_core = get_named_compile_time_arg_val(names::kRowTilesPerCore);
@@ -434,6 +439,110 @@ void finish_reduce_scatter_entry(
 // output_tiles_pushed: reduce_scatter_output_forward_cb tiles pushed over the whole call - its blocks end at multiples
 // of shared_expert_dest_tiles (the NCRISC reads it page by page, pack_tile does not wrap): a block's adds continue
 // where the last block's left it, as a chunk's do after the last chunk's.
+// Reproduce the two BF16 handoffs of the TP4 reduction on one core.
+// Ranks arrive in local, neighbor, neighbor, opposite order. The packed
+// slot permutation selects the two origins, the relay and the final owner.
+static void paired_projection() {
+    constexpr uint32_t h = pair_base + pair::Hidden, w = pair_base + pair::Weights, scratch = pair_base + pair::Scratch,
+                       held = pair_base + pair::Held, packed = pair_base + pair::Packed,
+                       relay = pair_base + pair::Relay, out = pair_base + pair::Output;
+    const uint32_t cols = moe_block_args::arg(gate_up_passes + 1), width = cols == 8 ? 4 : 3;
+    const uint32_t order = moe_block_args::arg(gate_up_passes + 2);
+    const bool forward = moe_block_args::arg(gate_up_passes + 3);
+    constexpr uint32_t k = 16, stride = 8, ranks = 4;
+    reconfig_data_format(w, h);
+    pack_reconfig_data_format(scratch);
+    cb_reserve_back(scratch, 2 * cols);
+    cb_reserve_back(held, 2 * cols);
+    matmul_block_init<true>(h, w, false, width, 1, 1);
+    for (uint32_t src = 0; src < ranks; src++) {
+        cb_wait_front(h, k * (src + 1));
+        const uint32_t r = (order >> (2 * src)) & 3;
+        const uint32_t dst = r < 2 ? scratch : held;
+        for (uint32_t step = 0; step < k; step += stride) {
+            cb_wait_front(w, (src * k + step + stride) * cols);
+            pack_reconfig_l1_acc(step != 0);
+            for (uint32_t c = 0; c < cols; c += width) {
+                tile_regs_acquire();
+                matmul_block_k<true, 1>(
+                    h, w, src * k + step, (src * k + step) * cols + c, 0, false, width, 1, 1, stride, cols);
+                tile_regs_commit();
+                tile_regs_wait();
+                for (uint32_t i = 0; i < width; i++) {
+                    pack_tile<true>(i, dst, (r % 2) * cols + c + i);
+                }
+                tile_regs_release();
+            }
+        }
+    }
+    pack_reconfig_l1_acc(0);
+    cb_push_back(scratch, 2 * cols);
+    cb_push_back(held, 2 * cols);
+    cb_wait_front(scratch, 2 * cols);
+    cb_reserve_back(packed, 2 * cols);
+    reconfig_data_format_srca(w, scratch);
+    copy_init(scratch);
+    pack_reconfig_data_format(packed);
+    for (uint32_t c = 0; c < 2 * cols; c += width) {
+        tile_regs_acquire();
+        for (uint32_t i = 0; i < width; i++) {
+            copy_tile(scratch, c + i, i);
+        }
+        tile_regs_commit();
+        tile_regs_wait();
+        for (uint32_t i = 0; i < width; i++) {
+            pack_tile<true>(i, packed, c + i);
+        }
+        tile_regs_release();
+    }
+    cb_push_back(packed, 2 * cols);
+    cb_wait_front(packed, 2 * cols);
+    cb_wait_front(held, 2 * cols);
+    reconfig_data_format(held, packed);
+    add_init(held, packed);
+    cb_reserve_back(relay, cols);
+    for (uint32_t c = 0; c < cols; c += width) {
+        tile_regs_acquire();
+        for (uint32_t i = 0; i < width; i++) {
+            add_tiles(held, packed, c + i, c + i, i);
+        }
+        tile_regs_commit();
+        tile_regs_wait();
+        for (uint32_t i = 0; i < width; i++) {
+            pack_tile<true>(i, relay, c + i);
+        }
+        tile_regs_release();
+    }
+    cb_push_back(relay, cols);
+    cb_wait_front(relay, cols);
+    cb_reserve_back(out, cols);
+    const uint32_t first = forward ? relay : packed, second = forward ? packed : relay;
+    for (uint32_t c = 0; c < cols; c += width) {
+        tile_regs_acquire();
+        add_init(held, first);
+        for (uint32_t i = 0; i < width; i++) {
+            add_tiles(held, first, cols + c + i, (forward ? 0 : cols) + c + i, i);
+        }
+        add_reuse_dest_init<EltwiseBinaryReuseDestType::DEST_TO_SRCA>(second);
+        for (uint32_t i = 0; i < width; i++) {
+            add_reuse_dest_tiles<EltwiseBinaryReuseDestType::DEST_TO_SRCA>(second, (forward ? cols : 0) + c + i, i);
+        }
+        tile_regs_commit();
+        tile_regs_wait();
+        for (uint32_t i = 0; i < width; i++) {
+            pack_tile<true>(i, out, c + i);
+        }
+        tile_regs_release();
+    }
+    cb_push_back(out, cols);
+    cb_pop_front(h, k * ranks);
+    cb_pop_front(w, k * ranks * cols);
+    cb_pop_front(scratch, 2 * cols);
+    cb_pop_front(held, 2 * cols);
+    cb_pop_front(packed, 2 * cols);
+    cb_pop_front(relay, cols);
+}
+
 void process_row_block(const SharedExpertComputeArgs& args, uint32_t& output_tiles_pushed) {
     router_logits(args.router_expert_tiles);
     expert_activation::init<activation>();
@@ -661,6 +770,9 @@ void process_row_block(const SharedExpertComputeArgs& args, uint32_t& output_til
         }
         {
             DeviceZoneScopedN("SE-DOWNRS");
+            if constexpr (paired_down) {
+                paired_projection();
+            }
             // (down + reduce-scatter) the host's program of ops: a down pass - wide, over h-gathered and the
             // streamed W_down; row r's tiles packed at its base: into reduce_scatter_hold_cb (fp32: an entry that adds
             // an arrival here) or reduce_scatter_final_block_cb (bf16: a start entry, exchanged as is); a hand-off -
@@ -680,6 +792,9 @@ void process_row_block(const SharedExpertComputeArgs& args, uint32_t& output_til
                 const OperationKind kind =
                     static_cast<OperationKind>(moe_head_reduce_scatter_words::kOperationKind.get(operation));
                 const uint32_t index = moe_head_reduce_scatter_words::kOperationIndex.get(operation);
+                if (paired_down && kind != OperationKind::DispatchPrep) {
+                    continue;
+                }
                 if (kind == OperationKind::DownPass) {
                     // (fp32 rows of the final block: in a scratch slot, packed bf16 after the last step)
                     const uint32_t down_pass = index;
@@ -873,7 +988,7 @@ void process_row_block(const SharedExpertComputeArgs& args, uint32_t& output_til
 // This core's args (SharedExpertComputeArgs), once: the views' places in the full list
 SharedExpertComputeArgs read_shared_expert_compute_args() {
     constexpr uint32_t router_width_at = gate_up_passes;
-    constexpr uint32_t operations_at = router_width_at + 1;
+    constexpr uint32_t operations_at = router_width_at + 1 + (paired_down ? 3 : 0);
     const uint32_t num_operations = moe_block_args::arg(operations_at);
     const uint32_t down_pass_table_at = operations_at + 1 + num_operations;
     const uint32_t entries_at = down_pass_table_at + down_passes * (1 + row_tiles_per_core);

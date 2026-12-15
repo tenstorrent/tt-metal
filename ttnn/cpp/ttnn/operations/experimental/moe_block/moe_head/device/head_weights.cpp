@@ -50,7 +50,9 @@ HeadDeviceWeights prepare_head_weights(
     const uint32_t banks = u32(mesh.dram_grid_size().x);
     const uint32_t num_regions = sizing.engine_columns * sizing.engine_rows,
                    regions_per_bank = (num_regions + banks - 1) / banks;
-    const uint32_t host_rows = regions_per_bank * u32(sizing.w_own_tiles) * 32, host_columns = banks * 32;
+    const bool paired = model.pack_paired_down() && banks == pair::banks;
+    const uint32_t bank_pages = regions_per_bank * u32(sizing.w_own_tiles) + (paired ? pair::weight_pages_per_bank : 0);
+    const uint32_t host_rows = bank_pages * 32, host_columns = banks * 32;
     const tt::tt_metal::MemoryConfig memory_config{
         TensorMemoryLayout::WIDTH_SHARDED,
         BufferType::DRAM,
@@ -146,6 +148,34 @@ HeadDeviceWeights prepare_head_weights(
                                         source == 0 ? gate_up_value(k_row, w_column)
                                                     : (source == 1 ? down_value(k_row, w_column)
                                                                    : latent_value(k_row, w_column));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if (paired) {
+            // One contiguous read per panel. Rotate the panel's bank across
+            // columns, ordering the input ranks as local, neighbors, opposite.
+            for (uint32_t x = 0; x < sizing.engine_columns; ++x) {
+                const auto first = pair::first_column(ring_position, x);
+                const auto width = pair::width(ring_position, x);
+                for (uint32_t panel = 0; panel < pair::panels; ++panel) {
+                    const auto bank = (x + panel) % banks;
+                    const auto start = model.pair_weight_start() + first * pair::panel;
+                    const auto src = (ring_position + pair::rank_order[panel / 2]) % pair::ranks;
+                    for (uint32_t k = 0; k < pair::panel; ++k) {
+                        for (uint32_t col = 0; col < width; ++col) {
+                            const uint32_t page = start + k * width + col;
+                            for (uint32_t r = 0; r < 32; ++r) {
+                                const size_t row = size_t(page) * 32 + r;
+                                const auto input =
+                                    src * intermediate_per_chip + ((panel % 2) * pair::panel + k) * 32 + r;
+                                const auto output = ((ring_position % 2) * pair::half_columns + first + col) * 32;
+                                for (uint32_t lane = 0; lane < 32; ++lane) {
+                                    host[row * host_columns + bank * 32 + lane] =
+                                        down[size_t(output + lane) * intermediate + input];
                                 }
                             }
                         }

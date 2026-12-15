@@ -335,6 +335,30 @@ std::vector<KernelDescriptor> ChipProgram::engine(std::vector<CBDescriptor>& cbs
         sizing.h_slots * row_tiles_per_core * sizing.shared_expert_tiles * kBf16TileBytes,
         bf16,
         kBf16TileBytes);
+    constexpr uint32_t pair_base = kReduceScatterFinalFreeCb + 1;
+    if (model.paired_down) {
+        auto buffer = [&](pair::Buffer index, uint32_t offset, uint32_t count, tt::DataFormat format, uint32_t bytes) {
+            cbs.push_back(
+                arena_cb(buffers[SOURCE_ARENA], pair_base + index, offset, count * bytes, format, bytes, all_cores));
+            return offset + count * bytes;
+        };
+        buffer(pair::Hidden, pair::hidden_offset, 64, bf16, kBf16TileBytes);
+        buffer(
+            pair::Weights,
+            pair::weights_offset,
+            64 * pair::max_width,
+            weight_format(model.config.w_dtype),
+            pair::weight_bytes);
+        uint32_t offset = pair::scratch_offset;
+        for (auto id : {pair::Scratch, pair::Held}) {
+            offset = buffer(id, offset, 2 * pair::max_width, fp32, kFp32TileBytes);
+        }
+        offset = buffer(pair::Packed, offset, 2 * pair::max_width, bf16, kBf16TileBytes);
+        for (auto id : {pair::Relay, pair::Output}) {
+            offset = buffer(id, offset, pair::max_width, bf16, kBf16TileBytes);
+        }
+        TT_FATAL(offset <= sizing.at("hown"), "paired projection overlaps the local gate/up result");
+    }
     auto reduce_scatter_size = [&](const std::string& name) { return region_bytes(sizing.reduce_scatter_sizes, name); };
     add_cb(kReduceScatterHoldCb, "hold", reduce_scatter_size("hold"), fp32, kFp32TileBytes);
     add_cb(kReduceScatterFinalBlockCb, "finb", reduce_scatter_size("finb"), bf16, kBf16TileBytes);
@@ -358,7 +382,16 @@ std::vector<KernelDescriptor> ChipProgram::engine(std::vector<CBDescriptor>& cbs
                                            int64_t(sizing.row_chunks - 1) * sizing.latent_pages * kBf16TileBytes
                                      : sizing.at("xown") + sizing.x_own_tiles * kBf16TileBytes;
         add_cb(kDispatchPrepUnitCb, prep_region, prep_end - sizing.at(prep_region), bf16, kBf16TileBytes);
-        add_cb(kDispatchPrepOutCb, "po", 2 * sizing.prep_full_column_tiles * kBf16TileBytes, bf16, kBf16TileBytes);
+
+        const uint32_t prep_bytes = 2 * sizing.prep_full_column_tiles * kBf16TileBytes;
+        cbs.push_back(arena_cb(
+            buffers[SOURCE_ARENA],
+            kDispatchPrepOutCb,
+            model.paired_down ? pair::prep_offset : sizing.at("po"),
+            prep_bytes,
+            bf16,
+            kBf16TileBytes,
+            all_cores));
         if (sizing.latent_tiles) {
             add_cb(kLatentReadyCb, "lrdy", sizing.latent_ready_bytes(), bf16, kFlagBytes);
         }
@@ -455,6 +488,38 @@ std::vector<KernelDescriptor> ChipProgram::engine(std::vector<CBDescriptor>& cbs
             add(brisc_args, sizing.column_pairs);
             add(brisc_args, tail);
             add(brisc_args, source_arg(SOURCE_Y));
+            if (model.paired_down) {
+                add(brisc_args,
+                    Args{position % 2, pair::first_column(position, core_x), pair::width(position, core_x)});
+                // Column zero sends local hidden rows. The next four columns
+                // each supply a port with half a row for its neighbor.
+                for (uint32_t j = 0; j < row_tiles_per_core; ++j) {
+                    uint32_t x = 0, y = 0, offset = 0, signal = 0;
+                    if (core_x <= 2 * pair::links) {
+                        const auto delta = core_x == 0 ? 0 : core_x <= pair::links ? 1 : 3;
+                        for (uint32_t r = 0; r < pair::rows; ++r) {
+                            if (pair::source_row((position + delta) % pair::ranks, r) !=
+                                core_y * row_tiles_per_core + j) {
+                                continue;
+                            }
+                            auto target = model.engine_virtual_core(r, r);
+                            offset = pair::hidden_offset;
+                            signal = pair::hidden_ready;
+                            if (core_x) {
+                                target = port_virtual_cores.at(
+                                    {delta == 1 ? XDirection::Forward : XDirection::Backward,
+                                     (core_x - 1) % pair::links});
+                                offset = pair::wire_offset + r * pair::strip * pair::tile_bytes;
+                                signal = pair::send_hidden + r / pair::group_rows;
+                            }
+                            x = u32(target.x);
+                            y = u32(target.y);
+                            break;
+                        }
+                    }
+                    add(brisc_args, Args{x, y, offset, signal});
+                }
+            }
             add(brisc_args, reduce_scatter_row_dataflow_args(core_x, core_y));
             add(brisc_args, latent_row_dataflow_args(core_x, core_y));
             // (the router logits' args)
@@ -495,6 +560,17 @@ std::vector<KernelDescriptor> ChipProgram::engine(std::vector<CBDescriptor>& cbs
             add(ncrisc_args, tail);
             add(ncrisc_args, reduce_scatter_column_dataflow_args(core_x, core_y));
             add(ncrisc_args, latent_column_dataflow_args(core_y));
+            if (model.paired_down) {
+                const auto panel = (core_x + core_y) % engine_rows;
+                const auto page = model.pair_weight_start() + pair::first_column(position, core_x) * pair::panel;
+                add(ncrisc_args,
+                    Args{
+                        pair::width(position, core_x),
+                        panel,
+                        (core_x + panel) % pair::banks,
+                        page * pair::weight_bytes,
+                        u32(model.engine_virtual_core(core_x, (core_y + 1) % engine_rows).y)});
+            }
             add(ncrisc_args, prep_column_dataflow_args(core_x, core_y));
             row_args.emplace_back(CoreCoord(core_x, core_y), brisc_args);
             column_args.emplace_back(CoreCoord(core_x, core_y), ncrisc_args);
@@ -512,6 +588,8 @@ std::vector<KernelDescriptor> ChipProgram::engine(std::vector<CBDescriptor>& cbs
     const bool owner_form = sizing.row_chunks > 1 && sizing.shards > 1;
     const bool latent = sizing.latent_tiles != 0;
     std::vector<std::pair<const char*, int64_t>> engine_named_args = {
+        {pair::enabled, model.paired_down},
+        {pair::cb_base, pair_base},
         // (the row / column dataflow's and the compute's grid and steps)
         {names::kEngineColumns, engine_columns},
         {names::kEngineRows, engine_rows},
@@ -664,6 +742,10 @@ std::vector<KernelDescriptor> ChipProgram::engine(std::vector<CBDescriptor>& cbs
         compute_config.unpack_to_dest_mode.assign(NUM_CIRCULAR_BUFFERS, tt::tt_metal::UnpackToDestMode::Default);
         compute_config.unpack_to_dest_mode[SHARED_EXPERT_CB_PARTIAL_SUMS] =
             tt::tt_metal::UnpackToDestMode::UnpackToDestFp32;
+        if (model.paired_down) {
+            compute_config.unpack_to_dest_mode[pair_base + pair::Scratch] =
+                tt::tt_metal::UnpackToDestMode::UnpackToDestFp32;
+        }
         auto compute = kernel("compute/shared_expert_compute.cpp", all_cores, compute_config);
         set_engine_named_args(compute);
         compute.named_compile_time_args.emplace_back(kExpertActivationArgName, activation_code);
@@ -677,6 +759,20 @@ std::vector<KernelDescriptor> ChipProgram::engine(std::vector<CBDescriptor>& cbs
                 Args full;
                 add(full, gate_up);
                 add(full, expert_start(column + 1) - expert_start(column));
+                if (model.paired_down) {
+                    // Recreate the original tree. The opposite rank rounds to BF16
+                    // before the relay and the owner sums the forward path first.
+                    const auto forward = position % 2 == 0 && column < 10;
+                    const auto delta = core_y < 5 ? 0u : core_y < 7 ? 1u : 3u;
+                    const uint32_t order[] = {2u, forward ? 1u : 3u, forward ? 3u : 1u, 0u};
+                    uint32_t slots = 0;
+                    for (uint32_t i = 0; i < pair::ranks; ++i) {
+                        const auto rank = (delta + order[i]) % pair::ranks;
+                        const auto slice = rank < 2 ? rank : 5 - rank;
+                        slots |= i << (2 * slice);
+                    }
+                    add(full, Args{pair::width(position, column), slots, u32(forward)});
+                }
                 add(full,
                     prep_compute(reduce_scatter.compute_args(position, column, core_y), full.size(), column, core_y));
                 set_runtime_args(compute, CoreCoord(column, core_y), full);

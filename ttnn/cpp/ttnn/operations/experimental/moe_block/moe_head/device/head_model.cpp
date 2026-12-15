@@ -671,6 +671,19 @@ std::shared_ptr<const HeadModel> make_head_model(
         2 * int64_t(model.max_y_packets) * model.routing_slot_capacity_bytes <= model.arena_bytes,
         "moe_head: the watcher core: no L1 for the Y buffers");
     // (the kernels' args blocks past every region: arena_cap_of kept kHeadArgsBytes free above the cap)
+    // Reserve the overlay only for complete 640-token SP shards. In particular
+    // neither a repeated block nor a chunk with padding may borrow these slots.
+    model.paired_down = model.pack_paired_down() && shape.rows == 640 && model.row_blocks == 1 && shape.splits == 1 &&
+                        (!shape.row_tokens || shape.row_tokens == shape.rows) && model.tiles_per_packet >= 3 &&
+                        mesh.dram_grid_size().x == pair::banks && sizing.args.arena_max >= pair::arena_bytes &&
+                        model.x_gather_cb_offset + model.x_gather_cb_bytes <= pair::output_offset &&
+                        sizing.at("wown") <= pair::scratch_offset &&
+                        sizing.at("hown") >= pair::scratch_offset + 108 * pair::tile_bytes &&
+                        sizing.at("words") + 256 <= pair::hidden_offset &&
+                        pair::prep_offset + 2 * sizing.prep_full_column_tiles * kBf16TileBytes <= pair::weights_offset;
+    if (model.paired_down) {
+        model.arena_bytes = std::max<int64_t>(model.arena_bytes, pair::arena_bytes);
+    }
     model.args_offset = align_to_64(model.arena_bytes);
     return model_pointer;
 }

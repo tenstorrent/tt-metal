@@ -17,6 +17,13 @@ ProgramDescriptor ChipProgram::build(HeadAddressArgs* address_args) {
         program_descriptor.semaphores.push_back(
             SemaphoreDescriptor{.id = i, .core_ranges = semaphore_cores, .initial_value = 0});
     }
+    if (model.paired_down) {
+        const auto all = model.engine_cores().merge(cells(model.all_ports()));
+        for (uint32_t i = pair::hidden_ready; i < pair::sem_end; ++i) {
+            program_descriptor.semaphores.push_back(
+                SemaphoreDescriptor{.id = i, .core_ranges = all, .initial_value = 0});
+        }
+    }
     std::vector<CBDescriptor> gather_cbs, router_cbs, engine_cbs;
     take_pushed();
     auto gather_kernels = gather(gather_cbs);

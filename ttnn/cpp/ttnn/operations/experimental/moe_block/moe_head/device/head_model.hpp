@@ -6,6 +6,7 @@
 // senders, the shared expert's sizing and reduce-scatter plan, the router and planner cores, the arena regions.
 // Built once a configuration (make_head_model, head_model.cpp). Internal to moe_head.
 #pragma once
+#include "kernels/paired_down.hpp"
 
 #include <array>
 
@@ -54,6 +55,7 @@ struct SendKey {
     }
 };
 
+namespace pair = moe_head_pair;
 class HeadModel {
 public:
     HeadProgramConfig config;
@@ -66,6 +68,20 @@ public:
     uint32_t payload = 0;
     std::optional<ReduceScatterPlan> reduce_scatter;
     std::optional<SharedExpertSizing> sizing;
+    // The FFN caches weights by grid, row tile count and K step across sequence
+    // lengths. Keep the ordinary down layout for longer calls sharing this key.
+    bool pack_paired_down() const {
+        const auto& shape = config.shape;
+        return mesh_rows == 4 && mesh_columns == 4 && ring && wrap_y && !shape.transposed && !shape.latent &&
+               shape.hidden_dim == 6144 && shape.shared_expert_dim == 512 && shape.router_candidates == 256 &&
+               shape.w_dtype == WeightDtype::Bf8 && gather_links == 2 && sizing->engine_columns == 11 &&
+               sizing->engine_rows == 10 && sizing->row_tiles_per_core == 2 && sizing->k_step_tiles == 6;
+    }
+    bool paired_down = false;
+    uint32_t pair_weight_start() const {
+        return ((sizing->engine_columns * sizing->engine_rows + pair::banks - 1) / pair::banks) *
+               u32(sizing->w_own_tiles);
+    }
     // gather
     uint32_t k_shard_tiles = 0, k_steps_per_shard = 0, tiles_per_packet = 0, group = 0;
     // The engine processes all passes of a segment before advancing to the next
@@ -147,18 +163,7 @@ public:
     // head_words' order
     static uint32_t word_index(const std::string& name) {
         static const std::vector<std::string> names = {
-            "mbox",
-            "arr",
-            "xg",
-            "rt",
-            "slot_words",
-            "ra_c",
-            "ra_p",
-            "ra_s",
-            "yhello",
-            "ewords",
-            "valid",
-            "rit"};
+            "mbox", "arr", "xg", "rt", "slot_words", "ra_c", "ra_p", "ra_s", "yhello", "ewords", "valid", "rit"};
         const auto found = std::find(names.begin(), names.end(), name);
         TT_FATAL(found != names.end(), "moe_head: no persistent words '{}'", name);
         return u32(found - names.begin());
