@@ -137,12 +137,12 @@ def test_sfpu_logit_softcap(
             test_name="sources/sfpu_logit_softcap_test.cpp",
             formats=formats,
             templates=[
+                LOOP_FACTOR(1),
                 ITERATIONS(32),
                 SFPU_UNARY_SCALAR(value_bits=fp32_bits(cap)),
                 LOGIT_SOFTCAP_POLYNOMIAL(logit_softcap_polynomial=polynomial),
             ],
             runtimes=[
-                LOOP_FACTOR(1),
                 TILE_COUNT(tile_count),
             ],
             variant_stimuli=StimuliConfig(
@@ -228,11 +228,12 @@ def test_sfpu_logit_softcap_polynomial_rounding(cap, input_range):
                     test_name="sources/sfpu_logit_softcap_test.cpp",
                     formats=InputOutputFormat(DataFormat.Float16_b, DataFormat.Float32),
                     templates=[
+                        LOOP_FACTOR(1),
                         ITERATIONS(32),
                         SFPU_UNARY_SCALAR(value_bits=fp32_bits(cap)),
                         LOGIT_SOFTCAP_POLYNOMIAL(),
                     ],
-                    runtimes=[LOOP_FACTOR(1), TILE_COUNT(3)],
+                    runtimes=[TILE_COUNT(3)],
                     variant_stimuli=StimuliConfig(
                         src,
                         DataFormat.Float16_b,
