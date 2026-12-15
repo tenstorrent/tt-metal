@@ -70,7 +70,7 @@ x264-params colorprim=bt709:transfer=bt709:colormatrix=smpte170m:range=tv:bframe
 - Next: export1923.py on the box (numpy hqdn3d + PyAV unsharp 0/0.25/0.10 + x264 crf 17), fetch mp4s, measures,
   crops, difference videos, page, notes (FIRST:, ROWS per point, reply to serving), o944 receipt, result.json.
 
-## 17:50 PST 12-14: job 410 done, export done, fetch chain running (run 7557 hands off waiting)
+## 17:38 PST 12-14: job 410 done, export done, fetch chain running (run 7557 hands off waiting)
 
 - Device job 410 on yyz2-d30u08 ended by itself: RC 0 after 263 s, one model load (28.9 s), all 18 clips saved raw
   (arms a, a0, b, c, d, e x seeds 42-44). Rows and log on the project host: `/home/smarton/fasth3/data/t1923/job/`.
@@ -86,7 +86,7 @@ x264-params colorprim=bt709:transfer=bt709:colormatrix=smpte170m:range=tv:bframe
 - Export (cell one-encode): `box/export1923.py` ran on the box's CPU at nice 19 (a raw clip is 376 MB, over the
   copy limit): numpy hqdn3d (bit for bit ffmpeg's, `check_hqdn3d.py`: 0 differing samples of 61,931,520 on 40
   frames), unsharp 0 / 0.25 / 0.10 through PyAV 17.1.0, libx264 veryfast crf 17 with serving's x264-params.
-  54 files in `$Q/out/export/` (5.7-6.9 MB each), about 8 s a clip. T1923 EXPORT DONE at about 17:45 PST.
+  54 files in `$Q/out/export/` (5.7-6.9 MB each), about 8 s a clip. T1923 EXPORT DONE at about 17:33 PST.
 - Fetch chain: `ttp detach t1923-fetch` runs `fetch1923.sh` (seed 42 first, 0.10 copies last; after each batch
   `rows1923.py` writes S, F, F23 per clip to `/home/smarton/fasth3/data/t1923/clips/measures.jsonl` and the crf 23
   copies to `clips/enc23/`). Wait probe: `tt-project/t1923/probe1923.sh` (36 rows of sharpen 0 and 0.25).
@@ -98,3 +98,14 @@ x264-params colorprim=bt709:transfer=bt709:colormatrix=smpte170m:range=tv:bframe
   (`$Q/out/main/frames-*.npy`, 6.8 GB) and close ledger #10700 when the folder is removed.
 - Order o945 (user msg 6143) is for task 1925: nothing changed here. The 17:25 PST fact on cold kernel caches:
   nothing changed (job 410 ended by itself on the warm build; no further device job planned).
+
+## 17:47 PST 12-14: FIRST note sent, result.json written (waiting)
+- `FIRST:` note sent (841 characters) with the seed-42 rows (S / F / F23): a at 0.25 0.133 / 0.078 / 0.032; a at 0
+  0.090 / 0.061 / 0.031; a0 0.094 / 0.063 / 0.031; b 0.095 / 0.068 / 0.034; c 0.085 / 0.060 / 0.034;
+  d 0.097 / 0.067 / 0.041; e 0.104 / 0.073 / 0.047. At 0.25, seed 42: a0 0.141, b 0.141, c 0.126, d 0.133, e 0.145.
+- First reading (seed 42 only, to be checked by RULE.txt on 3 seeds): the export sharpen is the part (a: 0.090 to
+  0.133, +47 %); sampler none (a0 vs b); second forward 10 % with Euler (a0 vs c), none with LCM (b vs d).
+- Seeds 43, 44 at sharpen 0 so far: a 0.096, 0.103; a0 0.098, 0.100; b 0.092, 0.096; c 0.089, 0.073.
+- The ack note for order 6143 (for task 1925, nothing changes here) is sent.
+- Next wake: as in the block above (table by RULE.txt from `measures.jsonl`, crops, difference videos, page,
+  ROWS notes for points 1 and 2, reply to serving, o944 receipt, final result.json, free the raw frames on the box).
