@@ -300,7 +300,7 @@ string get_l1_target_str(
 constexpr uint64_t watcher_ring_buf_sem_peek_addr =
     TENSIX_GLOBAL_REGS_SEMAPHORE_REGS_SEMAPHORE_31__REG_ADDR + 4 * (0 + 8);
 
-// A NOC sanitize record still partially written after this many consecutive polls is reported as corruption.
+// A NOC sanitize or assert record still partially written after this many consecutive polls is reported.
 constexpr uint32_t max_partial_sanitize_polls = 3;
 
 dev_msgs::launch_msg_t::ConstView get_valid_launch_message(dev_msgs::mailboxes_t::ConstView mbox_data) {
@@ -981,25 +981,31 @@ void WatcherDeviceReader::Core::DumpAssertStatus() const {
     const bool qsr_s1 = reader_.env.get_rtoptions().is_qsr_s1_simulator();
     const bool tolerant_record = qsr_s1;
     if (assert_status.tripped() == dev_msgs::DebugAssertOK) {
-        if (assert_status.line_num() != DEBUG_SANITIZE_SENTINEL_OK_16 ||
-            assert_status.which() != DEBUG_SANITIZE_SENTINEL_OK_8) {
-            if (tolerant_record) {
-                log_warning(
-                    tt::LogMetal,
-                    "Watcher assert record on {} reported OK with non-sentinel fields (which={} line=0x{:x}); ignoring "
-                    "(qsr.s1 simulator, partial record)",
-                    core_str_,
-                    assert_status.which(),
-                    assert_status.line_num());
-                return;
-            }
-            TT_THROW(
-                "Watcher unexpected assert state on core {}, reported OK but got processor {}, line {}.",
-                virtual_coord_.str(),
+        if (assert_status.line_num() == DEBUG_SANITIZE_SENTINEL_OK_16 &&
+            assert_status.which() == DEBUG_SANITIZE_SENTINEL_OK_8) {
+            reader_.partial_assert_polls_.erase(virtual_coord_);
+            return;  // no assert tripped, nothing to do
+        }
+        // assert_and_hang() writes tripped last, so a record read as OK with its other fields set may be one the
+        // device is still writing: read it again at the next dump.
+        if (++reader_.partial_assert_polls_[virtual_coord_] < max_partial_sanitize_polls) {
+            return;
+        }
+        if (tolerant_record) {
+            log_warning(
+                tt::LogMetal,
+                "Watcher assert record on {} reported OK with non-sentinel fields (which={} line=0x{:x}); ignoring "
+                "(qsr.s1 simulator, partial record)",
+                core_str_,
                 assert_status.which(),
                 assert_status.line_num());
+            return;
         }
-        return;  // no assert tripped, nothing to do
+        TT_THROW(
+            "Watcher unexpected assert state on core {}, reported OK but got processor {}, line {}.",
+            virtual_coord_.str(),
+            assert_status.which(),
+            assert_status.line_num());
     }
     if (tolerant_record) {
         // The firmware claims the record (claim == 0xDEADBEEF) before filling it, so a tripped record

@@ -371,7 +371,7 @@ public:
         if (hal_.quasar_arch_variant_ == IpVariant::HORIZON) {
             defines.push_back("IP_VARIANT_HORIZON");
         }
-        // ttsim does not model the tensix global semaphore registers.
+        // Gates only the NOC ATT builds' address-generator path, which ttsim does not model.
         if (params.rtoptions.is_ttsim_simulator()) {
             defines.push_back("TT_METAL_TTSIM");
         }
