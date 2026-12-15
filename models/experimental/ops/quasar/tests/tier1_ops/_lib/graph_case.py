@@ -1960,8 +1960,9 @@ def _ref_matmul(v):
 
 def _ref_minimal_matmul(v):
     a, w = v.first("input_tensor", "0"), v.first("weight_tensor", "1")
-    if a is None or w is None or v.kw("fuse_swiglu"):
-        return None  # fuse_swiglu: the gate / up column split is a kernel layout detail, not modelled
+    off = ttnn.experimental.SwigluMode.Off
+    if a is None or w is None or v.kw("swiglu_mode", off) != off:
+        return None  # swiglu_mode: the gate / up column split is a kernel layout detail, not modelled
     out = a @ w
     bias = v.first("bias_tensor", "bias")
     if bias is not None:
