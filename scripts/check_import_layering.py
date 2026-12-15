@@ -1542,14 +1542,19 @@ def _as_repo_path(arg):
     return path
 
 
+def _resolve_or_none(path):
+    # resolve() raises RuntimeError for a symlink cycle before Python 3.13.
+    try:
+        return path.resolve()
+    except (OSError, RuntimeError):
+        return None
+
+
 def _requests_full_audit(argv):
     triggers = {_SCRIPT, _PYTHON_IMPORTS}
     for arg in argv:
-        try:
-            if _as_repo_path(arg).resolve() in triggers:
-                return True
-        except OSError:
-            continue
+        if _resolve_or_none(_as_repo_path(arg)) in triggers:
+            return True
     return False
 
 
@@ -1580,10 +1585,9 @@ def _tracked_symlinks():
 def _symlinks_for_targets(targets):
     wanted = set()
     for path in targets:
-        try:
-            wanted.add(path.resolve())
-        except OSError:
-            continue
+        resolved = _resolve_or_none(path)
+        if resolved is not None:
+            wanted.add(resolved)
     if not wanted:
         return []
     links = _tracked_symlinks()
@@ -1591,11 +1595,8 @@ def _symlinks_for_targets(targets):
         return None
     matches = []
     for path in links:
-        try:
-            resolved = path.resolve()
-        except OSError:
-            continue
-        if resolved in wanted:
+        resolved = _resolve_or_none(path)
+        if resolved is not None and resolved in wanted:
             matches.append(path)
     return matches
 
@@ -2127,12 +2128,14 @@ def _hits_for_source(rel, suffix, text, forbidden):
 
 def _regular_file_in_checkout(path):
     # Follow a link only when it names a regular file inside this checkout.
-    try:
-        resolved = path.resolve()
-        resolved.relative_to(_REPO_ROOT)
-        return resolved.is_file()
-    except (OSError, ValueError):
+    resolved = _resolve_or_none(path)
+    if resolved is None:
         return False
+    try:
+        resolved.relative_to(_REPO_ROOT)
+    except ValueError:
+        return False
+    return resolved.is_file()
 
 
 def scan(argv):

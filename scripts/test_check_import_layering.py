@@ -2534,3 +2534,36 @@ def test_symlink_outside_the_checkout_or_not_a_regular_file_is_not_read(tmp_path
     assert not any("external.py" in message for message in messages)
     assert not any("piped.py" in message for message in messages)
     assert not any("nested.py" in message for message in messages)
+
+
+def test_symlink_cycle_is_skipped_instead_of_raising(tmp_path, monkeypatch, isolated_git_env):
+    repo = tmp_path / "repo"
+    (repo / "models").mkdir(parents=True)
+    (repo / "ttnn").mkdir()
+    left = repo / "models" / "left.py"
+    right = repo / "models" / "right.py"
+    left.symlink_to("right.py")
+    right.symlink_to("left.py")
+    good = repo / "models" / "good.py"
+    good.write_text("import tests\n", encoding="utf-8")
+    _git(repo, "init", "-q")
+    _git(repo, "add", "--", "models/left.py", "models/right.py", "models/good.py")
+    monkeypatch.setattr(chk, "_REPO_ROOT", repo)
+
+    assert chk._regular_file_in_checkout(left) is False
+    assert chk._requests_full_audit([str(left)]) is False
+    assert chk._requests_full_audit([str(left), os.path.abspath(chk.__file__)]) is True
+    assert chk._symlinks_for_targets([left]) == []
+    assert chk._symlinks_for_targets([good]) == []
+
+    grouped, errors = chk.scan([])
+    assert errors == []
+    messages = chk.messages_over_pin(grouped, {})
+    assert any(message.startswith("models/good.py") and "import tests" in message for message in messages)
+    assert not any("left.py" in message or "right.py" in message for message in messages)
+
+    grouped, errors = chk.scan([str(left), str(good)])
+    assert errors == []
+    messages = chk.messages_over_pin(grouped, {})
+    assert any(message.startswith("models/good.py") for message in messages)
+    assert not any("left.py" in message for message in messages)
