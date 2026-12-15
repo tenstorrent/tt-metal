@@ -1,0 +1,30 @@
+load1 at start 6.23; clock thread; reps 2000 x 7; one thread; the model round is free (adapter-only)
+mode   B  K  W  n  us/round      p90 rows  us/row
+plain  4  1  2  1      87.0     92.4    2   43.52
+plain  4  1  2  2      86.0     91.0    4   21.51
+plain  4  1  2  4      84.7     88.8    8   10.58
+plain  4  3  4  1      85.8     88.8    4   21.46
+plain  4  3  4  2      86.6     95.4    8   10.82
+plain  4  3  4  4      88.1     94.5   16    5.51
+plain  4  7  8  1      87.4     91.6    8   10.93
+plain  4  7  8  2      90.2     94.1   16    5.64
+plain  4  7  8  4      89.4     93.4   32    2.79
+plain  8  3  4  4      87.8     90.7   16    5.49
+plain  8  3  4  8      88.4     94.9   32    2.76
+plain 16  1  2  8      88.4     94.7   16    5.53
+plain 16  1  2 16      90.1     93.8   32    2.82
+kf     4  1  2  1      97.5    103.0    2   48.73
+kf     4  1  2  2      98.2    102.6    4   24.55
+kf     4  1  2  4      97.8    102.1    8   12.22
+kf     4  3  4  1      97.0    102.9    4   24.24
+kf     4  3  4  2      97.5    103.3    8   12.19
+kf     4  3  4  4      97.4    103.8   16    6.09
+kf     4  7  8  1      96.9    101.4    8   12.11
+kf     4  7  8  2      97.4    102.0   16    6.08
+kf     4  7  8  4      96.9    103.3   32    3.03
+kf     8  3  4  4      98.8    103.1   16    6.17
+kf     8  3  4  8      98.1    101.4   32    3.07
+kf    16  1  2  8      98.7    103.3   16    6.17
+kf    16  1  2 16      99.0    103.0   32    3.09
+plain B=4 n=4: 84.0 us + 0.72 us per extra column (c_adapter = 0.0007 ms per extra column = 0.18 us per extra verify row; the plan's c unit is the column)
+kf    B=4 n=4: 98.1 us + -0.15 us per extra column (c_adapter = -0.0002 ms per extra column = -0.04 us per extra verify row; the plan's c unit is the column)
