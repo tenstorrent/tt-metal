@@ -89,6 +89,7 @@ class LlamaForCausalLM:
         self.generator.set_sampling(
             top_k=params.top_k,
             top_p=params.top_p,
+            min_p=getattr(params, "min_p", None),
             temperature=params.temperature,
             seed=seed,
             seed_positions=positions,
@@ -118,7 +119,10 @@ class LlamaForCausalLM:
         positions[slots] = torch.tensor(lengths, dtype=torch.int32).clamp_max(131071)
         if sampling_params is not None:
             updates = {}
-            for name in ("top_k", "top_p", "temperature", "seed"):
+            names = ["top_k", "top_p", "temperature", "seed"]
+            if getattr(sampling_params, "min_p", None) is not None:
+                names.append("min_p")
+            for name in names:
                 values = getattr(sampling_params, name)
                 values = values if isinstance(values, list) else [values] * batch
                 padded = [values[0]] * self.max_batch_size

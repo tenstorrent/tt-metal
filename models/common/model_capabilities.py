@@ -44,6 +44,8 @@ class ModelCapabilitiesMixin:
         device-sampling admission through this capability dictionary. Callers
         use it to route larger requests to host sampling instead of clamping.
         A zero bound permits only temperature-zero requests on device.
+        Ordinary unbounded decode must implement per-row min_p. Bounded
+        samplers must declare their limit even on non-speculative steps.
     ``supports_device_grammar`` (bool)
         Decode logits can remain on device until the vLLM TT plugin supplies a
         packed grammar bitmask at sample time. Requires

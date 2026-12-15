@@ -259,7 +259,17 @@ class Gemma4Generator:
                 checked_tables.add(key)
 
     def configure_sampling(
-        self, *, top_k=1, top_p=0.0, temperature=1.0, seed=0, seed_positions=0, batch=1, do_sample=True, reset_seed=True
+        self,
+        *,
+        top_k=1,
+        top_p=0.0,
+        temperature=1.0,
+        seed=0,
+        seed_positions=0,
+        batch=1,
+        do_sample=True,
+        reset_seed=True,
+        min_p=None,
     ):
         """Request-boundary update of stable per-slot common-sampler buffers.
 
@@ -289,7 +299,10 @@ class Gemma4Generator:
             if wide is None and (not isinstance(seeds[i], int) or not 0 <= seeds[i] < 2**31):
                 raise ValueError("Seed must be an integer in [0,2**31)")
         self.sampler.reset_params(
-            k=ks + [1] * (32 - batch), p=ps + [0.0] * (32 - batch), temp=ts + [1.0] * (32 - batch)
+            k=ks + [1] * (32 - batch),
+            p=ps + [0.0] * (32 - batch),
+            temp=ts + [1.0] * (32 - batch),
+            min_p=None if min_p is None else rows(min_p) + [0.0] * (32 - batch),
         )
         self.counters["sampling_param_refreshes"] += 1
         if wide is not None:

@@ -215,7 +215,9 @@ class LlamaGenerator:
         if page_table is not None:
             self.refresh_page_table(page_table)
 
-    def set_sampling(self, *, top_k=1, top_p=0.0, temperature=1.0, seed=0, seed_positions=0, force_argmax=False):
+    def set_sampling(
+        self, *, top_k=1, top_p=0.0, temperature=1.0, seed=0, seed_positions=0, force_argmax=False, min_p=None
+    ):
         """Request-boundary parameter refresh; sampling and seed advance are traced."""
 
         def rows(value, dtype):
@@ -236,7 +238,9 @@ class LlamaGenerator:
             raise ValueError("Argmax comparison must be semantically greedy")
         # The TT kernel multiplies logits by temp. Match the common sampling
         # formatter: public temperature T therefore binds inverse temperature.
-        self.sampler.reset_params(k=k, p=p, temp=temp.reciprocal())
+        self.sampler.reset_params(
+            k=k, p=p, temp=temp.reciprocal(), min_p=None if min_p is None else rows(min_p, torch.float32).tolist()
+        )
         wide = self.sampler.ttnn_sampler
         if wide is not None:
             if seed is None:

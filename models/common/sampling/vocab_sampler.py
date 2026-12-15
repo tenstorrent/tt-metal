@@ -113,7 +113,7 @@ class FullVocabSampler:
         self.dirty = False
         self.active = [True] * 32
 
-    def set_params(self, k, p, inverse_temperature):
+    def set_params(self, k, p, inverse_temperature, *, min_p=None):
         # The common model formatter encodes greedy as k=1, p=0, inverse temperature=1.
         # Half the smallest positive FP32 subnormal rounds to zero (ties to
         # even). Handle Python cutoffs here before TTNN converts the controls
@@ -124,6 +124,7 @@ class FullVocabSampler:
             0.0 if limit == 1 or inv == 0 else 1.0 / float(inv)
             for limit, inv in zip(self.k, inverse_temperature, strict=True)
         ]
+        self.min_p = [0.0] * 32 if min_p is None else list(min_p)
         self.dirty = True
 
     def prepare(self, seeds, active_slots, *, prefill=False, counters=None):
@@ -145,7 +146,7 @@ class FullVocabSampler:
             top_k=self.k,
             top_p=self.p,
             temperature=self.temperature,
-            min_p=[0.0] * 32,
+            min_p=self.min_p,
             seeds=list(seeds) if fresh else [secrets.randbits(32) for _ in range(32)],
             counters=[0] * 32 if counters is None else counters,
             active=active,

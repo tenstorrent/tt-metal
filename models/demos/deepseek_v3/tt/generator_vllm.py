@@ -45,6 +45,8 @@ class DeepseekV3ForCausalLM(DeepseekGenerator):
     model_capabilities = {
         "supports_prefix_caching": False,
         "supports_sample_on_device": True,
+        # The row-sharded SamplingGenerator uses the bounded candidate sampler.
+        "max_device_top_k": 32,
     }
 
     def __init__(self, *args, **kwargs):
