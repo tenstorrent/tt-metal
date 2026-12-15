@@ -1,0 +1,23 @@
+{
+ "used": [],
+ "contradicted": [],
+ "missing": [],
+ "cited_only": [
+  "DS41-279",
+  "DS41-450"
+ ],
+ "meta": {
+  "model": "deepseek_v41_flash_d_p",
+  "run": "run1",
+  "task": "LF.1",
+  "role": "perf",
+  "attempt": 2,
+  "agent": "bringup-engineer",
+  "t": "2026-12-15T14:10:57",
+  "head": "55ab734a5c6",
+  "touched": [
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/LF.1.json",
+   "models/demos/deepseek_v41_flash_d_p/tests/packed/test_long_paths_consistency.py"
+  ]
+ }
+}

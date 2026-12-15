@@ -723,3 +723,39 @@
   244, a docstring-only hunk the check reads as code (DS41-575). block_topk_mode is dead in the model now but the frozen
   test_ix4_block_topk_isolation monkeypatches it (must exist). Not changed (F348): waiver asked in results/TK.1_report.md.
   Ladder vs MW.1: 1M tok/s +0.6..+1.5 % every cell, indexer_gather (0.9 ms a 1M chunk) gone, indexer_topk 0.75 -> 0.64.
+
+## LF.1 (perf role, test-only): long-history paths forced on, checked vs the golden in every gate
+- Expected saving per chunk: none (device 0 ms, host 0 ms): a test-only change; no model / fork code touched. ab_mode
+  none: no probe record (core/probe.is_perf_pick, F304).
+- Needs the full 40-layer accuracy load because the check is every layer + final norm + top-5 vs golden chunk_10 (as
+  test_packed_reference); it shares that load (BATCH_SHARED, no BATCH_MAX_SEQ: test_packed_reference's max_seq).
+
+## LF.1 (perf role, test-only, attempt 4): long-path consistency vs the served env; DS41-576 localised
+- OV-142: side s of tests/packed/test_long_paths_consistency.py is now the gate's env unchanged (the packed stack incl.
+  PACKED_LONG_HIDE=on); long hiding is back in the forced set of both tests (call-time PACKED_LONG_HIDE=on +
+  gather_hide.Hide._long_items -> True + index_keys.DECODE_WIDE_ROWS -> 0, module hooks, no reload).
+- Sides (all call-time, one load): a all off; c block forced (BSEL_CHECK tie check); s served; fe block + engine
+  (GATHER_ENGINE_ALWAYS); fl block + PB.6L; fla plain top-k + PB.6L; ag (when fla != a) all off with only the
+  in-region plain top-k calls of fla on the region grid (cores.nonmm_on_mm_grid), each tie-checked vs the whole grid.
+  262k single: c / fe force the block top-k and the single engine (3 / 3 eligible calls taken, engine 1).
+- DS41-576 finding (overseer's "real bug"): not data movement. fl == c byte for byte at 262k and 1M (the plan's pieces
+  move data exactly); fla == ag byte for byte; ag's 110-core vs 120-core top-k of the same scores: 124 of 8192 rows
+  differ, all 512th-value set ties, 0 mismatches (L2, the one plain top-k PB.6L puts in a ('topk', 2) region).
+  DS41-427 (tie order follows core count) is the cause; the brief allows tie-only differences, so the test passes
+  that case and fails any difference ag does not explain. Wide decodes: a no-op under POS_DYNAMIC=on (the decode is
+  whole-grid already, index_keys._decode `whole`); the glued path decodes through batched multi-target calls.
+- Bug fixed in my own test: the differing-record list was sorted by str, which hid L2 behind L10 ('out', 10 < 2).
+- Harness gotchas (fixed test-side): DS41-577 (BRINGUP_POS_TOKENS tags `<m>_limit` after `_limit`: record gated names
+  with it unset, `_rec` / `_untagged`, e2e_limits.check included); DS41-578 (glued chunk: lane_rows reads a short lane's
+  wrong rows; final norm through rd.lane_off + model_rows); BATCH_MAX_SEQ must stay a one-line literal (core/batch
+  SEQ_MARK; black wrapped it with a long comment -> shared load too small, NeedsFreshProcess); the resident drops test
+  modules from sys.modules, so `importlib.reload` of another test module fails at collection; the block-top-k checker
+  skips the packed chunk's padding rows (555 differ there, garbage queries).
+- Gate: `gate LF.1 --check` PASS (determinism 0.0; forced reference 321 s; consistency 627 s, lc_*_paths_on 1 x 4).
+  Numbers: results/LF.1_report.md.
+- forced_reference: runs def (gate env) / lf (block + engine) / lf_blk (block, checked) / lf_long (block + PB.6L
+  forced: plan, pieces, regions asserted); every layer on the decode-loaded model through _every_layer (host lists).
+- Per-chunk values (rule 20): none (tests only). Expected saving: none (test-only).
+- Re-run: `gate LF.1 --check` (devjob); DS41-576 reproducer: `LC_POS=262144 LC_CASES=4x2k <the gate env>
+  scripts/run_safe_pytest.sh --run-all --no-precompile models/demos/deepseek_v41_flash_d_p/tests/packed/test_long_paths_consistency.py`
+  through `resident submit --task LF.1` (~6 min on a held model).

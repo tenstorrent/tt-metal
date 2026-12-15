@@ -1818,6 +1818,88 @@
   },
   "waiting": null
  },
+ "LF.1": {
+  "agent": {
+   "defs": {
+    "models/demos/common/bringup/agents/bringup-engineer.md": {
+     "blob": "9c889be00dec1ce07c0e3b86ba27833801ce117e",
+     "dirty": false
+    },
+    "models/demos/common/bringup/briefs/brief.md": {
+     "blob": "a72ff1beb2fa0ffd78ba8438f67599c498d8554b",
+     "dirty": false
+    },
+    "models/demos/common/bringup/briefs/roles.yaml": {
+     "blob": "88294930a4c9b185d33b2985676c534e16c49d6a",
+     "dirty": false
+    }
+   },
+   "model": "claude-opus-5-5",
+   "session_id": "26044a95-c648-4bad-bcf9-b44b2b921c5f"
+  },
+  "attempt": 4,
+  "attempts": 0,
+  "duration_s": 2.7,
+  "history": [
+   {
+    "status": "ABORTED",
+    "t": "2026-12-15T13:43:09",
+    "why": "Owner 2026-12-15: LF.1 gets a second standing test in the same gate and model load (brief updated): the long-history self-consistency check at real 262k and 1M histories. Keep test_long_paths_forced_reference.py as written so far and continue."
+   },
+   {
+    "attempt": 1,
+    "from": "RUNNING",
+    "role": "perf",
+    "status": "RESUMED",
+    "t": "2026-12-15T13:44:01"
+   },
+   {
+    "status": "ABORTED",
+    "t": "2026-12-15T14:10:56",
+    "why": "Overseer 14:15: your wait loop greps /tmp/safe-pytest-stdout-3002949.log, which is gone; the unit finished at 14:06 rc 1 (gate --status; full log runs/.../logs/LF.1.units.log). Result: 1M single and 4x2k: block top-k + gather engine forced on match off up to ties (pass). FAIL only lc_4x2k_p262144: side b with the long plan (PACKED_LONG_HIDE) changes 36 records, layers 10-15 out, max abs 28.5. PACKED_LONG_HIDE is default OFF (settings.py), so the shipped path never reaches it. Do: (1) take PACKED_LONG_HIDE out of the forced set of both tests (force only paths the shipped settings can reach: block top-k, gather engine, single gather engine) and record the long-hide mismatch in known_issues.md with this evidence (do not fix it in this task); (2) at 262k your forcing turned nothing on (block 0 of 3 decisions, engine 0 on every side): make the on side really force block top-k and the engine at 262k, and make the test FAIL when a forced path did not run; (3) rerun only the failed unit with gate --check --unit, then the forced-reference unit, wait on the devjob rc file (generated/devjobs/<name>/rc), never on a /tmp log."
+   },
+   {
+    "status": "ABORTED",
+    "t": "2026-12-15T14:14:49",
+    "why": "Overseer 14:25, CORRECTION of OV-141 (it was wrong): PACKED_LONG_HIDE=on is in the env of 38 of 63 tasks' gates and ladders (every packed gate: MG.1..TK.1), so the measured serving configuration RUNS long hiding; settings.py's 'off' is not the served value (the whole packed stack is off there). Long hiding engages below GATHER_ENGINE_MIN_HIST (393216) when an item is longer than one attention phase: the 4x2k 262k ladder cell ran it. Your failing case lc_4x2k_p262144 (long plan on: 36 records differ, layers 10-15 out, max abs 28.5) is therefore a REAL BUG ON THE SERVED PATH. Do: (1) side 'a' (shipped) must be the gates' env (the packed stack incl. PACKED_LONG_HIDE=on), not settings.py defaults; keep long hiding in the forced set; (2) make the forcing real at 262k single (nothing turned on there) and fail when a forced path did not run; (3) do NOT loosen or drop the failing check: the gate must stay red until long hiding is fixed; (4) locate the difference: piece plan (_long_plan) vs whole-grid decode (index_keys DECODE_WIDE_ROWS): run 4x2k 262k with each part alone, find the first layer / tensor that differs, and write the finding (with the reproducer) to known_issues.md and your report. Do not fix it in this task; the fix is queued separately. Rerun only the failed unit (gate --check --unit), wait on generated/devjobs/<name>/rc, never on a /tmp log."
+   },
+   {
+    "reused": [
+     "LF.1#test_determinism",
+     "LF.1#test_long_paths_forced_reference",
+     "LF.1#test_long_paths_consistency"
+    ],
+    "s": 2.7,
+    "status": "PASS",
+    "t": "2026-12-15T15:46:08"
+   }
+  ],
+  "last_run": "2026-12-15T15:46:06",
+  "log": "/scratch/dnijemcevic/bringup/deepseek_v41_flash_d_p/runs/galaxy_8x4-full/run1/logs/LF.1.log",
+  "rc": 0,
+  "reason": [],
+  "role": "perf",
+  "stamp": {
+   "reused": [
+    "LF.1#test_determinism",
+    "LF.1#test_long_paths_forced_reference",
+    "LF.1#test_long_paths_consistency"
+   ],
+   "units": {
+    "LF.1#test_determinism": "dcc33f6b941feaed",
+    "LF.1#test_long_paths_consistency": "43d24b36eb9a9b93",
+    "LF.1#test_long_paths_forced_reference": "92b8b3e2f910b866"
+   }
+  },
+  "started": "2026-12-15T15:46:03",
+  "status": "PASS",
+  "units": {
+   "LF.1#test_determinism": "PASS",
+   "LF.1#test_long_paths_consistency": "PASS",
+   "LF.1#test_long_paths_forced_reference": "PASS"
+  },
+  "waiting": null
+ },
  "LS.1": {
   "agent": {
    "defs": {

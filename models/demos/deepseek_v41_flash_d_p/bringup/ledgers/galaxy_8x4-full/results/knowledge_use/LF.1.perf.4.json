@@ -1,0 +1,89 @@
+{
+ "used": [
+  {
+   "id": "DS41-427",
+   "how": "the index top-k's tie order follows its core count: built side ag (in-region plain top-k on the 110-core grid, tie-checked vs 120) and attributed the 262k 4x2k served difference to it",
+   "traced": null,
+   "cited": true
+  },
+  {
+   "id": "DS41-576",
+   "how": "rewritten: the 262k 4x2k PB.6L difference is DS41-427's grid ties (ag == fla, 124 tie rows, 0 mismatches; fl == c), not data movement; the old entry's 'shipped default never reaches it' was wrong (OV-142)",
+   "traced": null,
+   "cited": true
+  },
+  {
+   "id": "DS41-311",
+   "how": "patched both the indexer class's globals and sys.modules' indexer (use_block_select, topk_large_indices, BSEL_CHECK)",
+   "traced": true,
+   "cited": true
+  },
+  {
+   "id": "DS41-279",
+   "how": "raised target.seq for a lone-unit process; BATCH_MAX_SEQ declared for the shared load",
+   "traced": false,
+   "cited": true
+  },
+  {
+   "id": "DS41-450",
+   "how": "kept BATCH_MAX_SEQ a literal (and found it must also be one line: core/batch SEQ_MARK)",
+   "traced": true,
+   "cited": true
+  }
+ ],
+ "contradicted": [
+  {
+   "id": "DS41-576",
+   "evidence": "entry written in attempt 2 said 'Shipped default PACKED_LONG_HIDE=off never reaches it' and 'a gather / ordering bug inside the long plan': the gate env sets PACKED_LONG_HIDE=on (OV-142), and results/LF.1.json lc_4x2k_p262144_diff_records_fl 0, diff_records_ag_vs_fla 0, grid_tie_rows 124, grid_mismatches 0 show no data-movement bug; entry rewritten",
+   "cited": true
+  }
+ ],
+ "missing": [
+  "metrics.suffixed (BRINGUP_POS_TOKENS, F276) tags <metric>_limit after '_limit', so gate.check_metrics finds no limit and globs without a trailing * miss: added DS41-577",
+  "packed_common.lane_rows is wrong for a glued chunk's short lane (final norm readout): added DS41-578",
+  "core/batch SEQ_MARK reads only a one-line BATCH_MAX_SEQ literal; black wraps a long trailing comment into parentheses",
+  "the resident runner drops test modules from sys.modules between requests: importlib.reload of another test module fails at collection",
+  "under POS_DYNAMIC=on PB.6L's wide index-key decodes are a no-op (index_keys._decode already whole-grid)"
+ ],
+ "overseer": [
+  {
+   "id": "OV-3",
+   "answer": "n/a",
+   "evidence": "test-only change; nothing padded or inflated"
+  },
+  {
+   "id": "OV-140",
+   "answer": "done",
+   "evidence": "test_long_paths_forced_reference.py kept (extended with lf_long, fixed its final-hidden readout and metric names); test_long_paths_consistency.py is the second standing unit; same gate, one shared load (BATCH_MAX_SEQ 1032192)"
+  },
+  {
+   "id": "OV-142",
+   "answer": "disagree",
+   "evidence": "(1) done: side s is the gate's env unchanged (PACKED_LONG_HIDE=on recorded per side), long hiding is forced in both tests (fl, fla, lf_long). (2) done: at 262k single c / fe force the block top-k (3/3 eligible) and the single engine (1 chunk); every forced path is asserted to have run, else lc_*_paths_on = 0. (4) done: localised in layer order: the first difference is L2's output (1.95e-3), not L10. PB.6L's data movement is byte-exact (fl == c at 262k and 1M; no late piece). The whole served-vs-off difference is layer 2's plain top-k running in PB.6L's ('topk', 2) region on the 110-core grid: ag (no plan, only that top-k on the region grid) == fla byte for byte, and the region-grid top-k differs from the whole-grid one on the same scores in 124 of 8192 rows, all 512th-value ties, 0 mismatches (DS41-427). Wide decodes are a no-op under POS_DYNAMIC=on. (3) disagree: the brief allows top-k differences at exact score ties ('any difference NOT explained by a tie fails'), so the unit passes this case. It stays strict: any difference ag does not explain, any non-tie mismatch, or fe / fl != c byte for byte fails it. Reproducer and numbers: results/LF.1_report.md section 3, known_issues DS41-576"
+  }
+ ],
+ "cited_only": [
+  "DS41-381",
+  "DS41-577",
+  "DS41-578"
+ ],
+ "meta": {
+  "model": "deepseek_v41_flash_d_p",
+  "run": "run1",
+  "task": "LF.1",
+  "role": "perf",
+  "attempt": 4,
+  "agent": "bringup-engineer",
+  "t": "2026-12-15T15:46:01",
+  "head": "55ab734a5c6",
+  "touched": [
+   "models/demos/deepseek_v41_flash_d_p/bringup/BREADCRUMBS.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/known_issues.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/LF.1.json",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/LF.1_report.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/knowledge_use/LF.1.perf.4.json",
+   "models/demos/deepseek_v41_flash_d_p/tests/packed/test_long_paths_consistency.py",
+   "models/demos/deepseek_v41_flash_d_p/tests/packed/test_long_paths_forced_reference.py"
+  ]
+ }
+}
