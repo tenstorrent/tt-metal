@@ -96,11 +96,6 @@ class Linear(Module):
     ):
         super().__init__()
 
-        # Off (default): each row count gets its own matmul config. On: one config
-        # for every row count (`get_matmul_config(..., row_independent=True)`), for
-        # a layer whose row count follows the input size. Only the minimal_matmul
-        # paths honour it; the Ring paths (fused all-gather and reduce-scatter
-        # matmuls) pick their own configs.
         self._row_independent_matmul_config = row_independent_matmul_config
 
         self.in_features = in_features
@@ -207,11 +202,6 @@ class ColParallelLinear(Module):
     ):
         super().__init__()
 
-        # Off (default): each row count gets its own matmul config. On: one config
-        # for every row count (`get_matmul_config(..., row_independent=True)`), for
-        # a layer whose row count follows the input size. Only the minimal_matmul
-        # paths honour it; the Ring paths (fused all-gather and reduce-scatter
-        # matmuls) pick their own configs.
         self._row_independent_matmul_config = row_independent_matmul_config
 
         self.in_features = in_features
@@ -439,8 +429,7 @@ class ColParallelLinear(Module):
 
         parallel_config_tp = parallel_config.tensor_parallel.factor if parallel_config is not None else 1
         needs_gather = x.padded_shape[-1] != weight.padded_shape[-2]  # If gathered, switch to non fused AGMM
-        # the request, not get_topology(axis): a TP pair never rings, yet a Ring request (or None with a ringing
-        # axis) takes the fused op
+        # the request, not get_topology(axis): a TP pair never rings, yet a non-Linear request takes the fused op
         if parallel_config_tp > 1 and self.ccl_manager.topology != ttnn.Topology.Linear and needs_gather:
             if not use_persistent_buffer:
                 ttnn.synchronize_device(self.mesh_device)
@@ -538,9 +527,7 @@ class ColParallelLinear(Module):
             else:
                 output = outputs[0]
         else:
-            # K from the weight, since x may still be split over TP here and is
-            # gathered below.
-            M, K, N = x.padded_shape[-2], weight.padded_shape[-2], weight.padded_shape[-1]
+            M, K, N = x.padded_shape[-2], weight.padded_shape[-2], weight.padded_shape[-1]  # x may be gathered below
             core_grid = get_matmul_core_grid(self.mesh_device)
 
             # Gather if needed here. Helps cleanup upstream code
@@ -555,14 +542,8 @@ class ColParallelLinear(Module):
                 )
 
             if self.chunks is not None:
-                matmul_config = matmul_config or get_matmul_config(
-                    M,
-                    K,
-                    N,
-                    core_grid,
-                    default_block_size,
-                    row_independent=self._row_independent_matmul_config,
-                    mesh_shape=tuple(self.mesh_device.shape),
+                matmul_config = matmul_config or _matmul_config(
+                    self.mesh_device, M, K, N, core_grid, default_block_size, self._row_independent_matmul_config
                 )
                 outputs = ttnn.experimental.minimal_matmul_split(
                     x,
@@ -583,14 +564,8 @@ class ColParallelLinear(Module):
                 if self.fused_activation_fn is not None or self.fuse_swiglu:
                     msg = "fused addcmul is not supported alongside a fused activation on the minimal_matmul path"
                     raise ValueError(msg)
-                matmul_config = matmul_config or get_matmul_config(
-                    M,
-                    K,
-                    N,
-                    core_grid,
-                    default_block_size,
-                    row_independent=self._row_independent_matmul_config,
-                    mesh_shape=tuple(self.mesh_device.shape),
+                matmul_config = matmul_config or _matmul_config(
+                    self.mesh_device, M, K, N, core_grid, default_block_size, self._row_independent_matmul_config
                 )
                 output = ttnn.experimental.dit_minimal_matmul_addcmul_fused(
                     x,
@@ -644,11 +619,6 @@ class RowParallelLinear(Module):
     ):
         super().__init__()
 
-        # Off (default): each row count gets its own matmul config. On: one config
-        # for every row count (`get_matmul_config(..., row_independent=True)`), for
-        # a layer whose row count follows the input size. Only the minimal_matmul
-        # paths honour it; the Ring paths (fused all-gather and reduce-scatter
-        # matmuls) pick their own configs.
         self._row_independent_matmul_config = row_independent_matmul_config
 
         self.in_features = in_features
@@ -745,14 +715,8 @@ class RowParallelLinear(Module):
 
             if matmul_config is None:
                 core_grid = get_matmul_core_grid(self.mesh_device)
-                matmul_config = get_matmul_config(
-                    M,
-                    K,
-                    N,
-                    core_grid,
-                    default_block_size,
-                    row_independent=self._row_independent_matmul_config,
-                    mesh_shape=tuple(self.mesh_device.shape),
+                matmul_config = _matmul_config(
+                    self.mesh_device, M, K, N, core_grid, default_block_size, self._row_independent_matmul_config
                 )
             output = ttnn.experimental.minimal_matmul(
                 input_tensor=list(x),
@@ -909,6 +873,12 @@ class RowParallelLinear(Module):
 MAX_1D_MATMUL_ROWS = 128
 
 
+def _matmul_config(mesh_device, M, K, N, core_grid, default_block_size, row_independent):
+    return get_matmul_config(
+        M, K, N, core_grid, default_block_size, row_independent=row_independent, mesh_shape=tuple(mesh_device.shape)
+    )
+
+
 def _linear(
     x: ttnn.Tensor,
     weight: ttnn.Tensor,
@@ -926,7 +896,9 @@ def _linear(
     """Off (default): the config chosen for this row count, or ttnn.linear's 1D
     kernel where it applies. With `row_independent_matmul_config` the row count
     follows the input size, so take the shape's one config for every row count
-    (see `get_matmul_config`) and skip the 1D kernel, whose program depends on it."""
+    (see `get_matmul_config`) and skip the 1D kernel, whose program depends on it.
+    The layers' minimal_matmul paths honour the flag too; their Ring paths (fused
+    all-gather and reduce-scatter matmuls) pick their own configs."""
     core_grid = get_matmul_core_grid(mesh_device)
     *_, rows, in_features = x.padded_shape
     *_, out_features = weight.padded_shape
@@ -954,14 +926,8 @@ def _linear(
         weight_tensor=weight,
         bias_tensor=bias,
         config=matmul_config
-        or get_matmul_config(
-            rows,
-            in_features,
-            out_features,
-            core_grid,
-            default_block_size,
-            row_independent=row_independent_matmul_config,
-            mesh_shape=tuple(mesh_device.shape),
+        or _matmul_config(
+            mesh_device, rows, in_features, out_features, core_grid, default_block_size, row_independent_matmul_config
         ),
         fused_activation=fused_activation,
         compute_kernel_config=compute_kernel_config,
