@@ -1,18 +1,21 @@
 #!/bin/bash
 # Task 1936: the arm jobs on om-f3-gbh02 through the lane's own sender (tt-project/t1599/send1599.sh):
 # preemptable broker jobs of 570 s, each ending by itself; the sender runs the occupancy and warm-cover
-# checks before every submit. Pattern: tt-project/t1713/chain1713e.sh. Start:
+# checks before every submit, after this chain's own pre-send check (pre302.sh). Pattern: tt-project/t1713/chain1713e.sh. Start:
 #   ttp detach t1936-f302 --idle-ok "waits on the om-f3-gbh02 broker" --step none -- bash tt-project/t1936/chain302.sh
 set -uo pipefail
 P=/home/smarton/fasth3/tt-metal/tt-project; BOX=om-f3-gbh02; T=$(head -n 1 $P/t1599/LANE)
 D=/home/smarton/fasth3/data/t1936/f302; S=$P/t1599/send1599.sh; SENT=/home/smarton/fasth3/data/t1599/send/sent.log
 SSH="ssh -o BatchMode=yes -o ConnectTimeout=20"
 # step | plan | key file | label | jobs at most
-STEPS=${T1936_STEPS:-"w|build,warm|t1936b.env|t1936|5
-a|base,samp-euler-lcm,samp-lcm-euler,noise-lo,noise-hi|t1936.env|t1936|8
-b|base,upscale-plain,refine3,full|t1936.env|t1936|8
-s|base|t1936so.env|t1936so|5"}
-GEN=${T1936_GEN:-f}
+# The arms of this box (update of 13:35 PST 12-15): the two sampler-per-pass arms first, then the third full-size
+# forward and the full clip, then the speed defaults off. noise-lo, noise-hi and upscale-plain are exabox's
+# (tt-project/t1936/exa1936.sh): never the same arm on two boxes.
+STEPS=${T1936_STEPS:-"w|build,warm|t1936b.env|t1936|6
+a|base,samp-euler-lcm,samp-lcm-euler|t1936.env|t1936|8
+b|base,refine3,full|t1936.env|t1936|8
+s|base|t1936so.env|t1936so|6"}
+GEN=${T1936_GEN:-g}
 CAP=${T1936_CAP:-16200}      # the whole chain, seconds
 export TTP_TASK_ID=${TTP_TASK_ID:-1936}
 case $T in /mnt/sulphur/fasth3) ;; *) echo "chain302: lane folder $T"; exit 2 ;; esac
@@ -51,6 +54,11 @@ T0=$(date +%s); CPID=
 say "chain302 starts: box $BOX, lane $T"
 while IFS='|' read -r step plan more label sends <&3; do   # fd 3: ssh and rsync inside the loop read stdin
   [ -n "$step" ] || continue
+  case $step in   # one box per arm: an arm another box holds is left out here (claim1936.sh)
+    w) ;;
+    s) [ "$($P/t1936/claim1936.sh $BOX speed-off)" = speed-off ] || { say "STEP_SKIP $step: speed-off is another box's arm"; continue; } ;;
+    *) plan=$($P/t1936/claim1936.sh $BOX $plan); case $plan in ''|base) say "STEP_SKIP $step: its arms are another box's"; continue ;; esac ;;
+  esac
   export SEND1599_PLAN=$plan
   n=0; rc=; hb=0; prec=0
   while :; do
@@ -62,6 +70,10 @@ while IFS='|' read -r step plan more label sends <&3; do   # fd 3: ssh and rsync
       w0=$(date +%s); cause=
       while :; do   # the lane's own check, then the send (it runs the occupancy and warm-cover checks itself)
         over && fin 75 "the chain's $CAP s are over before $tag was sent: $cause"
+        # before each send, as the serving project asked (its note d47fb0cb72c3a90d): no customer pods, no user job,
+        # and the last generation of the box 600 s or more ago
+        pz=$($P/t1936/pre302.sh 2>&1 | tail -n 1 | cut -c1-200)
+        case $pz in PRE_GO*) ;; *) cause="pre: $pz"; say "$tag waits: $pz"; sleep 60; continue ;; esac
         c=$($S check 2>&1 | tail -n 1 | cut -c1-200)
         case $c in
           GO*)
@@ -86,14 +98,13 @@ while IFS='|' read -r step plan more label sends <&3; do   # fd 3: ssh and rsync
     collect $label $tag & CPID=$!
     case $R in
       DONE*) rc=0; break ;;
-      *"before the start"*) wait "$CPID" 2> /dev/null; CPID=; fin 9 "$tag stopped at its start check (${R:0:160}): nothing more is sent to $BOX until the lane's start check is settled with the serving project" ;;
       STOPPED*|'') ;;   # cut by its budget, or given back to a user job before it wrote a result: the next tag goes on
       *) wait "$CPID" 2> /dev/null; CPID=; fin 6 "$tag FAILED (${R:0:200}): nothing more is sent to $BOX" ;;
     esac
     nrec=$(box "ls $T/out/$label/done-*.json $T/out/$label/built $T/out/$label/warm-done 2> /dev/null | wc -l")
-    case $R in *"hold check busy"*) if [ "$nrec" = "$prec" ]; then hb=$((hb + 1)); else hb=0; fi ;; *) hb=0 ;; esac
+    case $R in *"hold check busy"*|*"before the start"*) if [ "$nrec" = "$prec" ]; then hb=$((hb + 1)); else hb=0; fi ;; *) hb=0 ;; esac
     prec=$nrec
-    [ $hb -ge 2 ] && fin 8 "two jobs in a row were stopped by the hold check of $BOX with no new record (the last: $tag, ${R:0:160}): nothing more is sent"
+    [ $hb -ge 4 ] && fin 8 "four jobs in a row were stopped by the hold check of $BOX with no new record (the last: $tag, ${R:0:160}): nothing more is sent"
   done
   say "STEP_END $step rc=$rc jobs=$n label=$label plan=$plan"
   [ "$rc" = 0 ] || { [ "$step" = w ] && fin 7 "the build and warm step did not end in $sends jobs: no arm job is sent"; }

@@ -16,6 +16,14 @@ for f in $DRV $W/COMMIT $W/pytest.ini $B/build_Release/lib $IN/home.png $IN/prom
     $V/upscaler.safetensors $LEAF/proj_in.weight.tensorbin $Q/dit_cache/minimax-h3/text_encoder $Q/job/unset.inc; do
   [ -e $f ] || { echo "T1936: missing $f"; exit 3; }
 done
+if [ "$CHECK" != check ]; then   # one box per arm: an arm another box holds is left out here (claim1936.sh)
+  if [ $MODE = speedoff ]; then
+    [ "$(bash $Q/job/claim1936.sh blx04 speed-off)" = speed-off ] || { echo "T1936 $L: speed-off is another box's arm, nothing to render here"; exit 0; }
+  else
+    ARMS=$(bash $Q/job/claim1936.sh blx04 $ARMS)
+    case $ARMS in ''|base) echo "T1936 $L: every arm of this step is another box's, nothing to render here"; exit 0 ;; esac
+  fi
+fi
 mkdir -p $Q/cwd $Q/tmp $Q/out/$L
 { [ ! -e $Q/cwd/ttnn ] && [ ! -e $Q/cwd/tt_metal ]; } || { echo "T1936: $Q/cwd holds a tree"; exit 3; }
 source /home/smarton/fasth3/tt-metal/python_env/bin/activate
