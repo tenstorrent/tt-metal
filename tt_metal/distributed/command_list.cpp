@@ -971,9 +971,10 @@ void CommandList::Impl::update_args(const CmdListArgPatch& patch, bool blocking)
                 };
                 TT_FATAL(
                     !has_other_side(&Side::before) || has_other_side(&Side::after),
-                    "update_args() would leave {} on a PrefetcherPipe with no {} in this command list. Move the "
-                    "senders and receivers of a pipe in one update_args() call",
+                    "update_args() would leave {} on a PrefetcherPipe with no {} in this command list, which its pipe "
+                    "had before the call. Move a {} to its new pipe in the same update_args() call",
                     side.name,
+                    wants_sender ? "sender" : "receiver",
                     wants_sender ? "sender" : "receiver");
             }
         }
