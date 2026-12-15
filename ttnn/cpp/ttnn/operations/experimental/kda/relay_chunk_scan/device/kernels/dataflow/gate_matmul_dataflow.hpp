@@ -301,6 +301,24 @@ struct Operands {
         // The K tiles of this rank's TP slice come from the local input.
         const uint32_t local_begin = get_common_arg_val<uint32_t>(common + 3) * local_k;
         return [=](uint32_t b, uint32_t slot) {
+            // With aligned TP boundaries the entire block has one source. Choose it before issuing any reads.
+            if constexpr (local_k % kb == 0) {
+                const auto read_block = [&](const auto& tensor, uint32_t stride, uint32_t offset) {
+                    for (uint32_t m = 0; m < rows; ++m) {
+                        for (uint32_t i = 0; i < kb; ++i) {
+                            noc_async_read_page(
+                                (first_row + m) * stride + offset + i, tensor, slot + (m * kb + i) * tile);
+                        }
+                    }
+                };
+                if (b * kb - local_begin < local_k) {
+                    read_block(local, local_k, b * kb - local_begin);
+                } else {
+                    read_block(input, k, b * kb);
+                }
+                return;
+            }
+            // A block straddling a TP boundary needs a per-tile choice.
             for (uint32_t m = 0; m < rows; ++m) {
                 for (uint32_t i = 0; i < kb; ++i) {
                     const uint32_t kk = b * kb + i;
