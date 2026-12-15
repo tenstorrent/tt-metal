@@ -253,3 +253,37 @@ as above; book box-hours. (4) R4: when `ref-fl107-s42-fp32/forward00.pt` exists 
 T1917_FL_LAST=last.png bash $Q/bin/job1917.sh fl2v=free,fed fl 107 6.0` through send.sh behind task 1916; name shift 6 and
 adapter fl2v v1.3 on both sides in the rows. Half-precision twin on a box with room (yyz2-c31u02 after Quad's free note).
 (5) R5 forward 1 of the small pass once cores are free. (6) R3 forwards 2-4, the sheet and rows table, receipt for o942.
+
+## 16:25 PST 12-14: run 7547 (update 6111: box of the second R3 copy, saved state of the CPU runs)
+
+- Second R3 copy **moved to yyz2-c31u02**: remote detach `t1917-r3d` (python pid 3396702 at the start), started 16:17 PST,
+  `T=/mnt/raid/smarton/fasth3-t1917/cpu1917 OUT=ref-lxr-fl-s44-bf16 CPUS=0,3,32,35 THREADS=4 DTYPE=bfloat16 REQ=lxr
+  FRAMES=243 LANE=/mnt/raid/smarton/fasth3-t1792/lane VENV=/mnt/raid/smarton/fasth3-t1895/venv
+  TEXT_STATE=$T/in/text-state-lxr-fp32run.pt`. Cores 0 and 3 are the only whole cores the renders of task 1895
+  (CPUs 4-17, 18-31 and siblings) leave; CPUs 1-2 are wekanode. Ledger entry 10693 (ends 12-16 04:16 PST; undo
+  `ssh yyz2-c31u02 rm -rf /mnt/raid/smarton/fasth3-t1917`). The lane there has only audio_vae and vae, so the rig
+  fetched the other parts with no token into `$T/dl-minimax-h3` (done 16:19 PST). At 4 threads it is insurance (a ready
+  rig), not a runner. Check: `ttp detach --check --host yyz2-c31u02 --mirror <run dir>
+  /mnt/raid/smarton/fasth3-t1917/cpu1917/detach/t1917-r3d`.
+- yyz2-d35u02 copy (R3c): serving's worker is pinned to CPUs 0,3-31, my copy's CPUs 40-63 are the second threads of
+  its cores 8-31, no whole core outside its set is free. Stop file set 16:19:39 PST; the run leaves with code 75 at its
+  block-10 save (about 16:30 PST). Its block-ckpt.pt stays there (ledger 10690). Nothing else of ours starts on
+  yyz2-d35u02 before about 19:30 PST, and then only pinned to whole cores outside the serving set after a note to serving.
+- Notes sent first: serving 1a02ea324f147d06 (reply to e00c88e630486bb4), Quad e4475c11d294cc11 (reply to 28543d53c0fafac7).
+- Saved state on the project host (update step 5): `mirror1917.sh <alias> <remote OUT> <local folder> 300` as local
+  detached jobs of run 7547, `t1917-mir-r3b2` (yyz2-c21u08 `/mnt/raid/smarton/fasth3-c21u08/cpu1917/ref-lxr-fl-s44-bf16`
+  to `/home/smarton/fasth3/data/t1917/mirror/r3b`) and `t1917-mir-r42` (yyz2-d26u08
+  `/home/smarton/fasth3-t1917/ref-fl107-s42-fp32` to `.../mirror/r4-fp32`). They pull block-ckpt.pt, forward*.pt and the
+  logs at about 1.2 MB/s (R3's block state is 1.67 GB: about 23 min a pull; R4's 0.79 GB: about 11 min). R4's
+  text-state.pt (sha256 33ae6974c92e0b78) is in `.../mirror/r4-fp32` too, so R4 can restart on another box with
+  `TEXT_STATE=` and no text encoder. They die with run 7547: a later run starts them again the same way.
+- A restart from a mirrored block state works only when the forward's input is bit for bit the same (the key in
+  block-ckpt.pt); else the rig starts that forward at block 0. forwardNN.pt files are taken as they are.
+- Lesson: a local `ttp detach` that touches no device waits on blx04's live stream unless it has `--step none`;
+  `--idle-ok` is refused together with `--remote`.
+- Job j2 (free + fed-in at the fp32 run's shift, sender `t1917-j2` of run 7531, gives up about 17:41 PST): not sent by
+  16:23 PST, task 1916's job 381 still ran on yyz2-d30u08 and 6 jobs of other owners queue; rows told for about 17:15 PST.
+- R4 half-precision twin: no whole free cores on an allowed box at 16:25 PST (yyz2-c31u02's two free cores hold r3d,
+  yyz2-d35u02 is closed until about 19:30 PST, yyz2-d26u08 holds R4 fp32). Not started.
+- Times told (ROWS notes 16:1x and 16:24 PST): R3 forward 1 about 18:10 PST, R4 fp32 forward 1 about 17:35 PST, j2 rows
+  about 17:15 PST. Obligation o942 progress recorded 16:24 PST (next by 18:24 PST).
