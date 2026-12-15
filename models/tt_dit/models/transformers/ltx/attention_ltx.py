@@ -486,7 +486,7 @@ class LTXAttention(Module):
                     strided_all_gather_core_grid_offset=fabric_cfg.ag_core_grid_offset,
                     num_links=self.ccl_manager.num_links,
                     memory_config_ag=dram,
-                    topology=self.ccl_manager.topology,
+                    topology=self.ccl_manager.get_topology(tp_axis),
                     cluster_axis=tp_axis,
                     bias=to_out.bias.data if to_out.bias is not None else None,
                     config=fabric_matmul_config,
