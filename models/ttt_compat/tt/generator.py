@@ -768,6 +768,7 @@ class Generator(ModelCapabilitiesMixin, WarmupForwardMixin):
     def _post_prefill_tail(self, model_id, logits, sampling_enabled):
         """The part of the post-prefill body that runs on already-computed logits."""
         if sampling_enabled:
+            assert logits.shape[-1] == 65536, ("UNEXPECTED_G4_SHARD_WIDTH", logits.shape)
             return self.model[model_id].sampling.sample(logits, enable_trace=False)
         return ttnn.untilize(logits, use_multicore=True)
 
