@@ -490,6 +490,130 @@ OzakiMatmulDeviceOperation::program_factory_t OzakiMatmulDeviceOperation::select
     return OzakiMatmulStreamingProgramFactory{};
 }
 
+ttsl::hash::hash_t OzakiMatmulDeviceOperation::compute_program_hash(
+    const operation_attributes_t& operation_attributes, const tensor_args_t& tensor_args) {
+    // Hash all static attributes EXCEPT `l1_budget_bytes` (which reflects live allocator state),
+    // plus the selected program factory and concrete tiling plan. Unrelated L1 allocations that
+    // do not change the selected plan therefore stay program-cache hits.
+    const auto base_hash = ttsl::hash::hash_objects_with_default_seed(
+        ttsl::hash::type_hash<OzakiMatmulDeviceOperation>,
+        operation_attributes.num_slices_a,
+        operation_attributes.num_slices_b,
+        operation_attributes.max_bit_sum,
+        operation_attributes.activation,
+        operation_attributes.transpose_a,
+        operation_attributes.inline_slice_b,
+        operation_attributes.transpose_b,
+        operation_attributes.output_mem_config,
+        operation_attributes.worker_core_grid,
+        tensor_args);
+
+    const auto& input = tensor_args.input_tensor;
+    const auto& weight = tensor_args.weight_sliced_tensor;
+    const uint32_t num_cores = static_cast<uint32_t>(operation_attributes.worker_core_grid.num_cores());
+    if (input.logical_shape().rank() < 2 || weight.logical_shape().rank() < 2 || num_cores == 0) {
+        return base_hash;
+    }
+
+    const uint32_t logical_m = resolve_logical_m(input.logical_shape(), operation_attributes.transpose_a);
+    const uint32_t logical_k = resolve_logical_k(input.logical_shape(), operation_attributes.transpose_a);
+    const uint32_t logical_n =
+        resolve_logical_n(weight.logical_shape(), operation_attributes.inline_slice_b, operation_attributes.transpose_b);
+    if (logical_m == 0 || logical_k == 0 || logical_n == 0) {
+        return base_hash;
+    }
+
+    const auto pairs = make_ozaki_pairs(
+        operation_attributes.num_slices_a,
+        operation_attributes.num_slices_b,
+        operation_attributes.max_bit_sum,
+        kDefaultBitsA,
+        kDefaultBitsB);
+    if (pairs.empty()) {
+        return base_hash;
+    }
+
+    const auto batch_info = compute_broadcast_batch_info(input.logical_shape(), weight.logical_shape());
+    const uint32_t m_tiles = tt::div_up(logical_m, TILE_HEIGHT);
+    const uint32_t k_tiles = tt::div_up(logical_k, TILE_WIDTH);
+    const uint32_t n_tiles = tt::div_up(logical_n, TILE_WIDTH);
+    const uint32_t num_pairs = static_cast<uint32_t>(pairs.size());
+    const bool has_bias = tensor_args.bias_tensor.has_value();
+    const bool bias_is_1row = bias_is_single_row(tensor_args.bias_tensor);
+    const bool has_gelu = (operation_attributes.activation == OzakiActivation::GELU);
+    const bool has_residual = tensor_args.residual_tensor.has_value();
+
+    if (!operation_attributes.inline_slice_b && !operation_attributes.transpose_a) {
+        const bool per_batch_partition =
+            (batch_info.b_batches > 1) || bias_has_batch_dims(tensor_args.bias_tensor) ||
+            (batch_info.a_batches != batch_info.total_batches);
+        const auto l1_plan = plan_l1_resident_grid(
+            batch_info.total_batches,
+            m_tiles,
+            k_tiles,
+            n_tiles,
+            operation_attributes.num_slices_a,
+            operation_attributes.num_slices_b,
+            num_pairs,
+            has_bias,
+            bias_is_1row,
+            has_gelu,
+            has_residual,
+            per_batch_partition,
+            num_cores,
+            operation_attributes.l1_budget_bytes);
+        if (l1_plan.feasible) {
+            constexpr uint32_t kL1ResidentFactoryTag = 0u;
+            return ttsl::hash::hash_objects_with_default_seed(
+                base_hash,
+                kL1ResidentFactoryTag,
+                l1_plan.col_groups,
+                l1_plan.row_groups,
+                l1_plan.max_cols_per_core,
+                l1_plan.min_cols_per_core,
+                l1_plan.k_tiles_per_core,
+                l1_plan.m_block_tiles,
+                l1_plan.a_read_rows,
+                l1_plan.use_ksplit,
+                l1_plan.use_pack_gelu_overlap,
+                l1_plan.overlap_chunk_cols,
+                l1_plan.per_batch_partition);
+        }
+    }
+
+    const uint64_t streaming_l1_budget_bytes =
+        std::min<uint64_t>(kMaxStreamingL1BudgetBytes, operation_attributes.l1_budget_bytes);
+    const auto stream_plan = plan_streaming_grid(
+        batch_info.total_batches,
+        m_tiles,
+        k_tiles,
+        n_tiles,
+        operation_attributes.num_slices_a,
+        operation_attributes.num_slices_b,
+        num_pairs,
+        has_bias,
+        bias_is_1row,
+        has_gelu,
+        has_residual,
+        operation_attributes.inline_slice_b,
+        num_cores,
+        streaming_l1_budget_bytes);
+    constexpr uint32_t kStreamingFactoryTag = 1u;
+    return ttsl::hash::hash_objects_with_default_seed(
+        base_hash,
+        kStreamingFactoryTag,
+        stream_plan.feasible,
+        stream_plan.m_blocks,
+        stream_plan.n_blocks,
+        stream_plan.m_block_tiles,
+        stream_plan.n_block_tiles,
+        stream_plan.k_block_tiles,
+        stream_plan.k_splits,
+        stream_plan.needs_k_accumulation,
+        stream_plan.use_direct_l1_acc,
+        stream_plan.use_dual_noc_a);
+}
+
 void OzakiMatmulDeviceOperation::validate_on_program_cache_hit(
     const operation_attributes_t& operation_attributes, const tensor_args_t& tensor_args) {
     validate_on_program_cache_miss(operation_attributes, tensor_args);
@@ -617,9 +741,11 @@ void OzakiMatmulDeviceOperation::validate_on_program_cache_miss(
         TT_FATAL(bias_shape[-1] == N, "ozaki_matmul: bias last dim ({}) must match N ({})", bias_shape[-1], N);
 
         if (bias_shape.rank() >= 2) {
+            // Height 1 is broadcast on-device across all M rows; height 32 is accepted as a pre-broadcast
+            // row bias tile whose 32 rows must be identical (added to every M tile without on-device broadcast).
             TT_FATAL(
                 bias_shape[-2] == 1 || bias_shape[-2] == TILE_HEIGHT,
-                "ozaki_matmul: bias height ({}) must be 1 or 32",
+                "ozaki_matmul: bias height ({}) must be 1 (row bias) or 32 (pre-broadcast identical-row bias)",
                 bias_shape[-2]);
         }
 

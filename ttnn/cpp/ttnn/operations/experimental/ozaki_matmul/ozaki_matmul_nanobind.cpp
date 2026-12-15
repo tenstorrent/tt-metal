@@ -64,6 +64,8 @@ void bind_ozaki_matmul(nb::module_& mod) {
             sliced on-device automatically.
         bias_tensor : Optional[ttnn.Tensor]
             Optional FLOAT32 TILE bias of shape [N], [1, N], [..., 1, N], or [..., 32, N].
+            The 32-row form is a pre-broadcast row bias whose 32 rows must be identical
+            (reused across every M tile without on-device row broadcasting).
         residual_tensor : Optional[ttnn.Tensor]
             Optional FLOAT32 TILE residual tensor matching the output shape, added after activation.
         activation : Optional[str]

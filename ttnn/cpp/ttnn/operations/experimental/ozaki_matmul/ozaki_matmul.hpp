@@ -34,6 +34,9 @@ ttnn::Tensor ozaki_slice_weight(
 //   - a pre-sliced BFLOAT16 TILE stack from ozaki_slice_weight ([..., num_slices_b * K_padded, N]), or
 //   - a dynamic FLOAT32 TILE tensor ([..., K, N], or [..., N, K] when transpose_b == true),
 //     which is sliced on-device automatically.
+// Optional bias is FLOAT32 TILE of shape [N], [..., 1, N], or [..., 32, N], where the 32-row
+// form is a pre-broadcast row bias whose 32 rows must be identical (added to every M tile
+// without on-device row broadcasting).
 ttnn::Tensor ozaki_matmul(
     const ttnn::Tensor& input_tensor,
     const ttnn::Tensor& weight_tensor,

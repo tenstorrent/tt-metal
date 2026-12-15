@@ -95,6 +95,7 @@ void kernel_main() {
             noc_semaphore_inc(get_noc_addr(peer_x, peer_y, data_sem_addr), 1);
         }
         a_slices_local_cb.pop_front(num_slices_a * m_block_tiles * k_tiles_to_slice);
+        noc_async_atomic_barrier();
 #else
         (void)block_idx;
 #endif

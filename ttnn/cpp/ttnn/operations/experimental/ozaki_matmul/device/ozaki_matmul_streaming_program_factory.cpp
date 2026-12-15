@@ -57,18 +57,7 @@ constexpr double kSplitKReduceBaseCyclesPerRow = 220.0;
 constexpr double kSplitKReduceCyclesPerColTile = 32.0;
 constexpr double kScoreTolerance = 1e-6;
 
-struct StreamingGridPlan {
-    bool feasible = false;
-    uint32_t m_blocks = 1;
-    uint32_t n_blocks = 1;
-    uint32_t m_block_tiles = 1;
-    uint32_t n_block_tiles = 1;
-    uint32_t k_block_tiles = 1;
-    uint32_t k_splits = 1;
-    bool needs_k_accumulation = false;
-    bool use_direct_l1_acc = false;
-    bool use_dual_noc_a = false;
-};
+}  // namespace
 
 StreamingGridPlan plan_streaming_grid(
     uint32_t total_batches,
@@ -303,11 +292,8 @@ StreamingGridPlan plan_streaming_grid(
         }
     }
 
-    TT_FATAL(best.feasible, "OzakiMatmulStreamingProgramFactory could not find a feasible L1 tiling plan");
     return best;
 }
-
-}  // namespace
 
 OzakiMatmulStreamingProgramFactory::cached_program_t OzakiMatmulStreamingProgramFactory::create(
     const OzakiMatmulParams& operation_attributes,
@@ -379,6 +365,7 @@ OzakiMatmulStreamingProgramFactory::cached_program_t OzakiMatmulStreamingProgram
         inline_slice_b,
         max_cores,
         l1_budget_bytes);
+    TT_FATAL(plan.feasible, "OzakiMatmulStreamingProgramFactory could not find a feasible L1 tiling plan");
 
     const uint32_t m_block_tiles = plan.m_block_tiles;
     const uint32_t n_block_tiles = plan.n_block_tiles;

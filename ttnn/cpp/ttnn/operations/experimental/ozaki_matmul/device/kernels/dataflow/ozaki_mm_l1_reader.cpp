@@ -173,6 +173,7 @@ void kernel_main() {
             const uint32_t peer_y = get_arg_val<uint32_t>(14 + 2 * peer_idx);
             noc_semaphore_inc(get_noc_addr(peer_x, peer_y, free_sem_addr), 1);
         }
+        noc_async_atomic_barrier();
 #endif
 
 #if HAS_RESID

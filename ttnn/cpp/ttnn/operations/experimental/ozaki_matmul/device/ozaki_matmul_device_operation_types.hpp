@@ -23,6 +23,8 @@ struct OzakiMatmulParams {
     bool transpose_b = false;
     MemoryConfig output_mem_config;
     CoreRangeSet worker_core_grid;
+    // Live per-core CB budget sampled in invoke(). Intentionally excluded from
+    // OzakiMatmulDeviceOperation::compute_program_hash; the selected factory and plan are hashed instead.
     uint64_t l1_budget_bytes = 1'260'000ULL;
 };
 

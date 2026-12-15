@@ -271,14 +271,39 @@ def test_ozaki_matmul_program_cache_hit(device, M, K, N):
     input_second = torch.randn(M, K, dtype=torch.float32) * 0.25
     weight_second = torch.randn(K, N, dtype=torch.float32) * 0.25
 
+    input_first_tt = _to_tt_fp32(input_first, device)
+    input_second_tt = _to_tt_fp32(input_second, device)
     sliced_weight_first = ttnn.experimental.ozaki_slice_weight(_to_tt_fp32(weight_first, device))
     sliced_weight_second = ttnn.experimental.ozaki_slice_weight(_to_tt_fp32(weight_second, device))
 
-    output_first = ttnn.experimental.ozaki_matmul(_to_tt_fp32(input_first, device), sliced_weight_first)
-    output_second = ttnn.experimental.ozaki_matmul(_to_tt_fp32(input_second, device), sliced_weight_second)
+    output_first = ttnn.experimental.ozaki_matmul(input_first_tt, sliced_weight_first)
+    entries_after_first = device.num_program_cache_entries()
+
+    output_second = ttnn.experimental.ozaki_matmul(input_second_tt, sliced_weight_second)
+    assert (
+        device.num_program_cache_entries() == entries_after_first
+    ), f"expected program cache hit on second call ({entries_after_first} -> {device.num_program_cache_entries()})"
+
+    # Allocate an unrelated L1 tensor (~192 KiB/bank) to shift live allocator L1 occupancy below
+    # kMaxStreamingL1BudgetBytes; the selected plan is unchanged so the op must still hit the cache.
+    num_l1_banks = device.compute_with_storage_grid_size().x * device.compute_with_storage_grid_size().y
+    l1_dummy = ttnn.from_torch(
+        torch.zeros(num_l1_banks * 32, 48 * 32, dtype=torch.float32),
+        dtype=ttnn.float32,
+        layout=ttnn.TILE_LAYOUT,
+        device=device,
+        memory_config=ttnn.L1_MEMORY_CONFIG,
+    )
+    entries_before_third = device.num_program_cache_entries()
+    output_third = ttnn.experimental.ozaki_matmul(input_second_tt, sliced_weight_second)
+    ttnn.deallocate(l1_dummy)
+    assert (
+        device.num_program_cache_entries() == entries_before_third
+    ), f"expected program cache hit after unrelated L1 alloc ({entries_before_third} -> {device.num_program_cache_entries()})"
 
     assert _rel_l2(ttnn.to_torch(output_first), _ref_fp64_matmul(input_first, weight_first)) < 2.5e-7
     assert _rel_l2(ttnn.to_torch(output_second), _ref_fp64_matmul(input_second, weight_second)) < 2.5e-7
+    assert _rel_l2(ttnn.to_torch(output_third), _ref_fp64_matmul(input_second, weight_second)) < 2.5e-7
 
 
 @pytest.mark.skipif(not is_blackhole(), reason="ozaki_matmul is implemented for Blackhole")
