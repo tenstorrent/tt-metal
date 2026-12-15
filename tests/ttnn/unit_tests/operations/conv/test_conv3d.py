@@ -7,7 +7,7 @@ import torch
 import pytest
 import ttnn
 import torch.nn as nn
-from tests.ttnn.utils_for_testing import check_with_pcc
+from tests.ttnn.utils_for_testing import assert_allclose, assert_with_pcc, check_with_pcc
 from tests.ttnn.utils.docstring_support import (
     check_readable,
     docstring_dtype_layout_params,
@@ -1004,6 +1004,11 @@ def test_conv3d_docstring_supported_inputs(device, dtype, layout, buffer_type):
 
     assert output.dtype == dtype
     assert output.layout == ttnn.ROW_MAJOR_LAYOUT
-    result = ttnn.to_torch(output).float().permute(0, 4, 1, 2, 3)
-    passed, message = check_with_pcc(torch.nn.functional.conv3d(x, w, b, padding=1), result, pcc=0.99)
-    assert passed, message
+    expected = torch.nn.functional.conv3d(x, w, b, padding=1)
+    actual = ttnn.to_torch(output).float().permute(0, 4, 1, 2, 3)
+    # Check each output channel on its own, so an error in a few channels can't hide behind the rest, and bound the
+    # largest error by a fraction of the largest output.
+    pcc, tolerance = 0.999, 0.04
+    for channel in range(expected.shape[1]):
+        assert_with_pcc(expected[:, channel], actual[:, channel], pcc)
+    assert_allclose(expected, actual, rtol=0, atol=tolerance * expected.abs().max().item())
