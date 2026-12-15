@@ -2,7 +2,6 @@
 
 # SPDX-License-Identifier: Apache-2.0
 
-import os
 import pytest
 import re
 import torch
@@ -1583,8 +1582,6 @@ def test_tilize_docstring_dtype_conversions(input_dtype, output_dtype, device):
     check_readable(input_dtype, output_dtype)
     if is_quasar() and output_dtype not in (ttnn.bfloat16, ttnn.float32, ttnn.int32):
         pytest.xfail("the docstring lists only BFLOAT16, FLOAT32 and INT32 outputs on Quasar")
-    if is_quasar() and os.getenv("TT_METAL_SIMULATOR") and (input_dtype, output_dtype) == (ttnn.bfloat16, ttnn.float32):
-        pytest.skip("Quasar ttsim does not model the BFLOAT16 to FLOAT32 packer conversion")
     shape = (2, 3, 64, 96)
     input_tensor = ttnn.from_torch(
         convertible_input(shape, input_dtype, output_dtype),
@@ -1775,3 +1772,44 @@ def test_tilize_retile_padded_shard_to_interleaved(
     tt_output = ttnn.tilize(tt_input, tile=ttnn.Tile([output_tile_height, 32]), memory_config=ttnn.L1_MEMORY_CONFIG)
     assert tt_output.memory_config().memory_layout == ttnn.TensorMemoryLayout.INTERLEAVED
     assert_equal(torch_input, ttnn.to_torch(tt_output))
+
+
+# One case per tilize program factory: (shape, use_multicore, HEIGHT_SHARDED input). The block case is one row of 768
+# tiles, whose BFLOAT16 and FLOAT32 tiles (4.5 MiB) don't fit in L1 on any arch, so tilize splits the row into blocks.
+# The sharded case has (64, 64) shards in L1 on cores (0, 0) and (1, 0).
+_BFLOAT16_TO_FLOAT32_FACTORY_CASES = {
+    "default": ((2, 3, 64, 96), True, False),
+    "single_core": ((2, 3, 64, 96), False, False),
+    "block": ((1, 1, 32, 24576), True, False),
+    "sharded": ((1, 1, 128, 64), True, True),
+}
+
+
+@pytest.mark.parametrize("case", list(_BFLOAT16_TO_FLOAT32_FACTORY_CASES))
+def test_tilize_bfloat16_to_float32_each_factory(case, device):
+    """A BFLOAT16 input tilized to FLOAT32 through each program factory. On Quasar the packer can't write a 16-bit Dest
+    into a Float32 tile, so a FLOAT32 output needs a 32-bit Dest (#68925)."""
+    shape, use_multicore, sharded = _BFLOAT16_TO_FLOAT32_FACTORY_CASES[case]
+    memory_config = ttnn.DRAM_MEMORY_CONFIG
+    if sharded:
+        memory_config = ttnn.MemoryConfig(
+            ttnn.TensorMemoryLayout.HEIGHT_SHARDED,
+            ttnn.BufferType.L1,
+            ttnn.ShardSpec(
+                ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(1, 0))}),
+                (64, 64),
+                ttnn.ShardOrientation.ROW_MAJOR,
+            ),
+        )
+    input_tensor = ttnn.from_torch(
+        convertible_input(shape, ttnn.bfloat16, ttnn.float32),
+        dtype=ttnn.bfloat16,
+        layout=ttnn.ROW_MAJOR_LAYOUT,
+        device=device,
+        memory_config=memory_config,
+    )
+    output = ttnn.tilize(input_tensor, dtype=ttnn.float32, use_multicore=use_multicore)
+
+    assert output.dtype == ttnn.float32
+    assert output.layout == ttnn.TILE_LAYOUT
+    assert_exact(ttnn.to_torch(input_tensor), ttnn.to_torch(output))
