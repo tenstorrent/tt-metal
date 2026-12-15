@@ -6,7 +6,10 @@
 set -u
 D=$1; SH=/home/smarton/relayer-momo/tools/shim.py; SPY=/home/smarton/sulphur/ltx-server/.venv/bin/python
 n=0; touch "$D/shim.txt"
-for f in "$D"/*-k25.mp4 "$D"/*-rawwin.mp4; do
+case ${SHIM_ONLY:-} in   # SHIM_ONLY=k25 or rawwin: only that kind (the exported figures first, meas1936.sh)
+  k25) set -- "$D"/*-k25.mp4 ;; rawwin) set -- "$D"/*-rawwin.mp4 ;; *) set -- "$D"/*-k25.mp4 "$D"/*-rawwin.mp4 ;;
+esac
+for f in "$@"; do
   [ -e "$f" ] || continue; b=$(basename "$f")
   grep -q "^$b " "$D/shim.txt" 2>/dev/null && continue
   r=$("$SPY" -I -B "$SH" "$f" 2>/dev/null | awk -v b="$b" 'NF==9 && $2+0==$2 && $9+0==$9 {print b, $2, $3, $4, $5, $6, $7, $8, $9}' | tail -n 1)

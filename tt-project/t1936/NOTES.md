@@ -430,3 +430,21 @@ Next step at a wake (`probe1936.sh` passed): read which driver moved (`tail -n 3
 is in the 14:05 entry above), rows per seed against the base of the same job and box, ROWS note. Then write what was
 read into `/home/smarton/fasth3/data/t1936/probe.seen` as `<lane post-*.ok count> <lines of chain-steps.log>` and each
 read rc file's path into `probe.rcseen`, and set `T1936_WAKE` in the retry_when for the next time note.
+
+## run 7694, added 14:21 PST 12-15: the measure watcher (read after the entry of 14:16 PST)
+
+- `meas1936.sh` runs detached as `t1936-meas` (log and rc in `tt-project/state/runs/7694/`, cap 6 h): for each lane
+  folder `<Q>/f302/out/<label>/` it runs `shim1936.sh` on clips with no line in `shim.txt`, the exported k25 clips
+  first (`SHIM_ONLY=k25`, then `rawwin`); after each blx04 job end (a new line in `<Q>/chain-steps.log`) it runs
+  `measure1936.sh` (exports, measures.jsonl, table.txt, shim.txt under `<Q>/out/arms/clips/`). One CPU batch at a
+  time under `fasth3-cpu`. After each batch it writes the time into `<Q>/meas.done`.
+- `probe1936.sh` now passes when `meas.done` is newer than the third number of `<Q>/probe.seen`, when clips sit 30
+  minutes with no batch, when one of the four rc files is new (lane chain, blx04 chain, download watcher, measure
+  watcher), or at `T1936_WAKE` (default 15:25 PST). The run that reads rows writes
+  `<lane post-*.ok count> <lines of chain-steps.log> <meas.done>` into `probe.seen` and read rc paths into `probe.rcseen`.
+- Lane clips have shim lines only (the rule's item 1 and the wall figure). The table of `table1936.py` (wall S,
+  flicker F, teeth, first frames, background) needs `measures.jsonl`, which only `measure1936.sh` makes, from the
+  frames of a blx04 job: for lane clips that route is still to write (from the mp4 files) before the rule's items 2-5
+  are read on them.
+- At 14:18 PST: no clip anywhere. Lane `t1936ia1` waits (users on om-f3-gbh02 about once every 1-4 minutes, the
+  rule wants 600 s); blx04 held by a live stream since 14:11 PST; yyz2-c21u08 94 G free against 137 G.
