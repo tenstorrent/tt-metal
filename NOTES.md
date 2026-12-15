@@ -1328,7 +1328,7 @@ NEXT (the continuation): the preset commit's proof job and landing, see the foll
   Base packet: `/home/smarton/fasth3/data/t1891/flashpacket-20261214/` (MANIFEST sha256 3a7a62af2341...).
   LIST.md's header says 'Written 17:55 PST'; it was written at 17:48 PST (folder left as it is, read-only and manifested).
 - Reply to ltx-rt-mac on thread 81eb5034863063a5: note 6af895f9db196869, 17:48 PST (stored 909 characters, 9 over: my miss).
-  `ROWS halo packet:` note sent 17:49 PST, its time corrected by a `ROWS halo packet, times:` note at 17:50 PST.
+  `ROWS halo packet:` note sent 17:49 PST, its time corrected by a `ROWS halo packet, times:` note at 17:49 PST.
 - Change ledger entry 10705 on blx04: both packet folders, ends 2026-12-28 (undo: chmod -R u+w, rm -rf of both).
 - result.json: the spec's cells are now `records, split-off-vs-on, tip, preset-landing, op-chip, hard-cut, real-fix`.
 - Step left (the `continue:` follow-up in result.json): the preset commit (tmp/land2, head 1768454c98be over bc8cee8b9d9e over
