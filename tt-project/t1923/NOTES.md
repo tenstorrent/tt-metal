@@ -60,3 +60,12 @@ x264-params colorprim=bt709:transfer=bt709:colormatrix=smpte170m:range=tv:bframe
 - Still open: box read-only checks, staging (bin/drive1923.py, job1923.sh, job.env) with a ledger entry,
   device-lint, the send; then export1923.py (numpy hqdn3d checked against ffmpeg on the project host), fetch,
   measures, page, ROWS notes (point 3 from the code read), reply to serving, receipt for o944.
+
+## 17:22 PST: device job sent
+- Sent 17:21:38 PST: broker job 410 on yyz2-d30u08, tag `main`, detach `t1923-j1`
+  (rc file `tt-project/state/runs/7557/t1923-j1.rc`, log beside it). Ledger #10700 (folder t1923 on the box).
+- Read it: `tt-project/harness/templates/broker-box/send.sh probe yyz2-d30u08 1923 main` (0 ended), then
+  `send.sh collect yyz2-d30u08 1923 main`; rows in `/mnt/raid/smarton/fasth3-d30u08/t1923/out/main/rows.jsonl`,
+  log `out/main/job.log`. rc 7: send again with the same tag (new detach name). rc 6: first error line + last 20 lines.
+- Next: export1923.py on the box (numpy hqdn3d + PyAV unsharp 0/0.25/0.10 + x264 crf 17), fetch mp4s, measures,
+  crops, difference videos, page, notes (FIRST:, ROWS per point, reply to serving), o944 receipt, result.json.
