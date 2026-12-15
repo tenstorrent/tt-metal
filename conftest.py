@@ -666,6 +666,8 @@ def mesh_device(request, silicon_arch_name, device_params):
             device_params["trace_region_size"] = override_trace_region_size
 
     updated_device_params = get_updated_device_params(device_params)
+    if os.environ.get("MOE_FLAT_DRISC_GU") == "1" and "l1_small_size" in updated_device_params:
+        updated_device_params["l1_small_size"] += 1024
     updated_device_params.pop("require_exact_physical_num_devices", False)
     fabric_config = updated_device_params.pop("fabric_config", None)
     fabric_tensix_config = updated_device_params.pop("fabric_tensix_config", None)
