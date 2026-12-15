@@ -6,7 +6,9 @@
 
 from __future__ import annotations
 
+import functools
 import itertools
+import math
 import re
 
 import numpy as np
@@ -15,9 +17,12 @@ import ttnn
 import ttml
 from gradient_sync_helpers import upload
 from tensor_helpers import relative_l2
+from tp_block import gather_like
 from ttml.common.utils import build_causal_mask
+from ttml.datasets import InMemoryDataloader, causal_lm_collate_fn
 from ttml.models.llama import Llama, LlamaConfig
 from ttml.modules import AbstractModuleBase, LinearLayer, LoraConfig, LoraModel
+from ttml.trainers import SFTConfig, SFTTrainer, TrainerCallback
 
 DIM = 64  # tile-aligned per device after a 2-way split
 NATIVE = ttml.autograd.PreferredPrecision.NATIVE
@@ -171,21 +176,123 @@ def tiny_llama(tp_strategy, *, lora: bool = False, fsdp_replicate=None) -> Abstr
     return model
 
 
-def llama_backward(model, data_axes: tuple[str, ...]) -> None:
-    """One forward and backward pass, with one sequence per device along ``data_axes``, batched as in train.py."""
+def _data_batch_and_mapper(data_axes: tuple[str, ...]) -> tuple:
+    """One sequence per device along ``data_axes``, batched as in train.py: the batch size and the mapper that shards
+    the batch over those axes (``None`` for no data axis)."""
     mesh = ttml.mesh()
     batch = int(np.prod([mesh.axis_size(axis) for axis in data_axes]))
     if not data_axes:
-        mapper = None
-    elif len(data_axes) == 1:
-        mapper = mesh.axis_mapper(data_axes[0], tdim=0)
-    else:
-        mapper = ttml.core.distributed.shard_tensor_to_mesh_mapper(_device(), 0, None)
+        return batch, None
+    if len(data_axes) == 1:
+        return batch, mesh.axis_mapper(data_axes[0], tdim=0)
+    return batch, ttml.core.distributed.shard_tensor_to_mesh_mapper(_device(), 0, None)
+
+
+def llama_backward(model, data_axes: tuple[str, ...]) -> None:
+    """One forward and backward pass, with one sequence per device along ``data_axes``, batched as in train.py."""
+    batch, mapper = _data_batch_and_mapper(data_axes)
     ids = np.random.default_rng(0).integers(0, LLAMA_VOCAB, (batch, 1, 1, LLAMA_SEQ_LEN)).astype(np.uint32)
     ids = ttml.autograd.Tensor.from_numpy(ids, ttnn.Layout.ROW_MAJOR, ttnn.DataType.UINT32, mapper)
     model.train()
     model(ids, build_causal_mask(LLAMA_SEQ_LEN, device=True)).backward(retain_graph=False)
     ttml.autograd.AutoContext.get_instance().reset_graph()
+
+
+# --- SFTTrainer's clipping on the same one-block Llama ---------------------------------------------------------------
+
+CLIP_ACCUMULATION = 2  # micro-batches per optimizer step
+CLIP_MAX_NORM = 1e-3  # far below the gradients' norm, so the clip scales every gradient
+# The coefficient is fp32; the scaled gradients are stored in bf16 and round to at most 2^-8 relative.
+CLIP_RTOL = 4e-3
+# A max_norm no norm reaches: the coefficient is exactly 1, so clip_grad_norm scales nothing and only returns the norm.
+NO_CLIP = 3e38
+
+
+def _clip_loader(data_axes: tuple[str, ...]) -> InMemoryDataloader:
+    """``CLIP_ACCUMULATION`` causal-LM batches for ``tiny_llama``, batched as ``llama_backward`` does, in a fixed
+    order."""
+    batch, mapper = _data_batch_and_mapper(data_axes)
+    rng = np.random.default_rng(0)
+    examples = []
+    for _ in range(batch * CLIP_ACCUMULATION):
+        tokens = rng.integers(0, LLAMA_VOCAB, LLAMA_SEQ_LEN + 1).tolist()
+        examples.append({"input_ids": tokens[:-1], "labels": tokens[1:]})
+    collate = functools.partial(causal_lm_collate_fn, seq_len=LLAMA_SEQ_LEN, mapper=mapper)
+    return InMemoryDataloader(examples, collate, batch)
+
+
+def _causal_lm_loss(logits, batch):
+    return ttml.parallel.cross_entropy_loss(logits, batch.labels, ttml.ops.ReduceType.MEAN)
+
+
+class _ClipInputs(TrainerCallback):
+    """What the trainer's clip gets, and what a clip before the sync would have taken.
+
+    ``pre_sync_norms``: each device's norm after the last micro-batch's backward, before the sync. ``synced``: each
+    trainable gradient after the sync and before the clip, assembled on the host as its parameter is laid out
+    (``gather_like`` checks that the copies on the replicated axes match)."""
+
+    def __init__(self) -> None:
+        self.backwards = 0
+        self.pre_sync_norms: list[float] = []
+        self.synced: dict = {}
+
+    def on_after_backward(self, trainer, batch) -> None:
+        self.backwards += 1
+        if self.backwards == CLIP_ACCUMULATION:
+            norm = ttml.core.clip_grad_norm(trainer.model.parameters(), NO_CLIP, 2.0, False)
+            self.pre_sync_norms = [float(shard.item()) for shard in _shards(norm.get_value(NATIVE))]
+
+    def on_before_optimizer_step(self, trainer) -> None:
+        self.synced = {
+            name: gather_like(t.get_grad(), t).astype(np.float64)
+            for name, t in trainer.model.parameters().items()
+            if t.get_requires_grad() and t.is_grad_initialized()
+        }
+
+
+def assert_sft_trainer_clips_by_whole_model_norm(model, data_axes: tuple[str, ...]) -> None:
+    """One ``SFTTrainer`` step with gradient accumulation and clipping scales every gradient, on every device, by
+    ``max_norm / norm`` for the fp64 norm of the whole model's synced gradients, computed on the host.
+
+    The case must be one where a clip before the sync would take another norm on some device: then that clip would
+    scale by another coefficient there and fail the check."""
+    inputs = _ClipInputs()
+    config = SFTConfig(
+        max_steps=1,
+        gradient_accumulation_steps=CLIP_ACCUMULATION,
+        eval_interval=0,
+        save_interval=0,
+        max_grad_norm=CLIP_MAX_NORM,
+        disable_progress_bar=True,
+    )
+    trainer = SFTTrainer(
+        model,
+        _clip_loader(data_axes),
+        None,
+        config,
+        {"type": "AdamW", "lr": 1e-3},
+        callbacks=[inputs],
+        compute_loss_func=_causal_lm_loss,
+        # The mask llama_backward passes, so the SDPA kernels its tests compiled are reused.
+        attention_mask=build_causal_mask(LLAMA_SEQ_LEN, device=True),
+    )
+    trainer.train()
+
+    norm = math.sqrt(sum(float(np.sum(g * g)) for g in inputs.synced.values()))
+    coef = CLIP_MAX_NORM / (norm + 1e-6)
+    assert coef < 0.1, f"premise: the gradients' norm ({norm:.3g}) is far above max_norm, so the clip scales them"
+    worst = max(abs(pre_sync / norm - 1.0) for pre_sync in inputs.pre_sync_norms)
+    assert worst > 2 * CLIP_RTOL, (
+        f"premise: a clip before the sync would take a norm off by more than 2 * CLIP_RTOL on some device, but the "
+        f"pre-sync norms {inputs.pre_sync_norms} are within {worst:.2%} of the synced norm {norm:.6g}"
+    )
+
+    # The trainer leaves its last step's clipped gradients in place: the next step's zero_grad would clear them.
+    params = model.parameters()
+    for name, expected in inputs.synced.items():
+        clipped = gather_like(params[name].get_grad(), params[name])
+        np.testing.assert_allclose(clipped, expected * coef, rtol=CLIP_RTOL, atol=0.0, err_msg=name)
 
 
 def reductions_by_rule(params, rules) -> dict:

@@ -1825,5 +1825,100 @@ TEST(FabricGraphReceiveRelay, AChipWithNoDomainRouterLandsEverything) {
     EXPECT_TRUE(find_problems(g, *rules, ValidationLimits{}).empty());
 }
 
+// ---------------------------------------------------------------- VC2 on the control plane's routing planes
+
+DomainLink link(uint32_t a, chan_id_t a_chan, uint32_t b, chan_id_t b_chan) {
+    return DomainLink{
+        .a = FabricNodeId(MeshId{0}, a), .a_chan = a_chan, .b = FabricNodeId(MeshId{0}, b), .b_chan = b_chan};
+}
+
+TEST(FabricGraphInterDomain, LinksOnPlanesKeepTheFirstPerPair) {
+    // chips 0-1 have four cables (one listed from chip 1's end), chips 1-2 two
+    const std::vector<DomainLink> links = {
+        link(0, 9, 1, 1), link(0, 8, 1, 2), link(1, 3, 0, 5), link(0, 4, 1, 4), link(1, 6, 2, 6), link(1, 7, 2, 7)};
+    const auto kept = links_on_planes(links, 2);
+    ASSERT_EQ(kept.size(), 4u);
+    std::set<chan_id_t> chip0;
+    for (const auto& l : kept) {
+        if (l.a.chip_id == 0 || l.b.chip_id == 0) {
+            chip0.insert(l.a.chip_id == 0 ? l.a_chan : l.b_chan);
+        }
+    }
+    EXPECT_EQ(chip0, (std::set<chan_id_t>{4, 5}));
+    EXPECT_ANY_THROW(links_on_planes(links, 3));
+}
+
+TEST(FabricGraphInterDomain, LinksBeyondThePlanesAreUnused) {
+    MeshGraph mesh_graph(kP300, metal_mgd("p300_mesh_graph_descriptor.textproto").string());
+    const auto domain = make_inter_domain_mesh(mesh_graph);
+    const auto ports = ports_from_mesh_graph(mesh_graph, {});
+    const uint32_t n = planes(ports);
+    // two more cables between the chips, as on a Galaxy's 4-link A8-A8
+    auto extra = ports;
+    for (const auto& p : ports) {
+        if (p.plane == 0 && domain.direction(p.node, p.peer)) {
+            for (uint32_t plane = n; plane < n + 2; ++plane) {
+                auto copy = p;
+                copy.plane = plane;
+                extra.push_back(copy);
+            }
+        }
+    }
+    EXPECT_ANY_THROW(check_vc2_planes(extra, domain, n));
+    const auto kept = on_vc2_planes(extra, domain, n);
+    EXPECT_EQ(kept.size(), ports.size());
+    EXPECT_NO_THROW(check_vc2_planes(kept, domain, n));
+    EXPECT_ANY_THROW(check_vc2_planes(kept, domain, n + 1));
+
+    auto vc_config = vc2_only();
+    vc_config.vc2_forwards = true;
+    const WiringOptions options{
+        .topology = Topology::Mesh, .vc_config = vc_config, .vc2_directions = vc2_directions(kept, domain)};
+    std::shared_ptr<WiringRules> rules = stock_wiring_rules(kept, options);
+    const auto g = lower_to_logical(kept, *rules);
+    EXPECT_NO_THROW(validate(g, *rules, ValidationLimits{}));
+    for (RouterIndex r = 0; r < g.routers.size(); ++r) {
+        EXPECT_LT(g.routers[r].port.plane, n) << g.routers[r].id;
+        EXPECT_TRUE(g.receiver(r, 2).has_value()) << g.routers[r].id;
+    }
+}
+
+TEST(FabricGraphInterDomain, WithoutAPlaneCountEachChipNeedsTheSameCountEachWay) {
+    MeshGraph mesh_graph(
+        tt::tt_metal::ClusterType::BLACKHOLE_GALAXY,
+        metal_mgd("single_bh_galaxy_mesh_graph_descriptor.textproto").string());
+    const auto domain = make_inter_domain_mesh(mesh_graph);
+    const auto ports = ports_from_mesh_graph(mesh_graph, {});
+    const uint32_t n = planes(ports);
+    // two more planes on every domain edge: still the same count each way
+    auto extra = ports;
+    for (const auto& p : ports) {
+        if (p.plane == 0 && domain.direction(p.node, p.peer)) {
+            for (uint32_t plane = n; plane < n + 2; ++plane) {
+                auto copy = p;
+                copy.plane = plane;
+                extra.push_back(copy);
+            }
+        }
+    }
+    EXPECT_EQ(on_vc2_planes(extra, domain, std::nullopt).size(), extra.size());
+    EXPECT_NO_THROW(check_vc2_planes(extra, domain, std::nullopt));
+    EXPECT_ANY_THROW(check_vc2_planes(extra, domain, n));
+
+    // one more plane toward a single neighbour of a chip with several
+    const auto many = std::find_if(ports.begin(), ports.end(), [&](const Port& p) {
+        return p.plane == 0 && domain.direction(p.node, p.peer) &&
+               std::count_if(ports.begin(), ports.end(), [&](const Port& q) {
+                   return q.node == p.node && q.plane == 0 && domain.direction(q.node, q.peer);
+               }) > 1;
+    });
+    ASSERT_NE(many, ports.end());
+    auto uneven = ports;
+    auto copy = *many;
+    copy.plane = n;
+    uneven.push_back(copy);
+    EXPECT_ANY_THROW(check_vc2_planes(uneven, domain, std::nullopt));
+}
+
 }  // namespace
 }  // namespace tt::tt_fabric::graph
