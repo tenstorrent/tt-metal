@@ -116,6 +116,7 @@ struct alignas(256) StreamState {
             uint32_t loads_addr;
             uint32_t expert_stride;
             uint32_t region_stride;
+            uint32_t ring_end;  // Exclusive, zero for region-addressed loads.
             uint32_t cur_src;
             uint32_t cur_dst;
             uint32_t first_off;
@@ -538,7 +539,9 @@ __attribute__((noinline, optimize("Os"))) void load_stream_desc(
     st.moe.c = init_seq;
     const uint32_t lw = *reinterpret_cast<const volatile uint32_t*>(st.moe.loads_addr);
     st.moe.cur_src = (lw & 0xFFu) * st.moe.expert_stride;
-    st.moe.cur_dst = st.desc.recv_l1_base + ((lw >> 8) & 0xFFu) * st.moe.region_stride;
+    const bool ring = (st.desc.stream_opts & abi::STREAM_OPT_MOE_RING) != 0;
+    st.moe.ring_end = ring ? st.desc.recv_l1_base + st.desc.max_coalesce * st.desc.block_bytes : 0u;
+    st.moe.cur_dst = st.desc.recv_l1_base + (ring ? 0u : ((lw >> 8) & 0xFFu) * st.moe.region_stride);
 }
 
 // Shared KRowMajor all-receiver credit watermark refresh (only scans all receivers when cached min_free_u runs dry).
@@ -850,20 +853,28 @@ __attribute__((noinline)) AcceptOutcome accept_moe_stream(
         } else {
             st.moe.first = 0u;
             st.moe.first_off = 0u;
+            // Advance once after the last scatter group, even across expert boundaries.
+            // c includes the previous calls' init_seq, while each new ring starts at zero.
             st.moe.c = c + 1u;
+            const uint32_t next_dst = st.moe.cur_dst + blk_bytes;
+            st.moe.cur_dst = next_dst == st.moe.ring_end ? st.desc.recv_l1_base : next_dst;
             const uint32_t next_ce = st.moe.ce + 1u;
             if (next_ce < st.desc.per_e) {
                 st.moe.ce = static_cast<uint16_t>(next_ce);
                 st.moe.cur_src += st.desc.dram_recv_stride;
-                st.moe.cur_dst += blk_bytes;
             } else {
                 st.moe.ce = 0u;
                 const uint32_t next_l = st.moe.l + 1u;
                 if (next_l < st.desc.n_load) {
                     st.moe.l = static_cast<uint16_t>(next_l);
-                    const uint32_t lw = *reinterpret_cast<const volatile uint32_t*>(st.moe.loads_addr + (next_l << 2));
+                    const bool packed = (st.desc.stream_opts & abi::STREAM_OPT_MOE_PACKED) != 0;
+                    const uint32_t word = packed ? next_l / 2u : next_l;
+                    const auto* loads = reinterpret_cast<const volatile uint32_t*>(st.moe.loads_addr);
+                    const uint32_t lw = loads[word] >> (packed ? ((next_l & 1u) << 4) : 0u);
                     st.moe.cur_src = (lw & 0xFFu) * st.moe.expert_stride;
-                    st.moe.cur_dst = st.desc.recv_l1_base + ((lw >> 8) & 0xFFu) * st.moe.region_stride;
+                    if (!st.moe.ring_end) {
+                        st.moe.cur_dst = st.desc.recv_l1_base + ((lw >> 8) & 0xFFu) * st.moe.region_stride;
+                    }
                 } else {
                     last = true;
                     st.all_issued = true;

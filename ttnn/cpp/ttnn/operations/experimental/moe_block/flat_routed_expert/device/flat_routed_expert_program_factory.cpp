@@ -1163,12 +1163,8 @@ FlatProgramHandles add_flat_routed_expert_program(
         if (svc_port) {
             const uint32_t RG = p.gate_up_cores_per_weight_slot;
             const uint32_t half = (RG + 1u) / 2u;  // (our seat 0 takes j < half, seat 1 the rest: the same split)
-            TT_FATAL(
-                p.gate_up_weight_ring_blocks % p.gate_up_k_blocks == 0,
-                "cmd-stream port: ring {} blocks is not whole experts of {} (CMD_STREAM has regions only)",
-                p.gate_up_weight_ring_blocks,
-                p.gate_up_k_blocks);
-            TT_FATAL(E <= ds::stream_max_loads, "cmd-stream port: {} local experts > STREAM_MAX_LOADS", E);
+            TT_FATAL(p.gate_up_weight_ring_blocks <= 0xffffu, "CMD_STREAM ring too large");
+            TT_FATAL(E <= 2u * ds::stream_max_loads, "cmd-stream port: {} local experts exceed load list capacity", E);
             TT_FATAL(half <= ds::stream_max_recv, "cmd-stream port: {} receivers a seat", half);
             std::vector<CoreCoord> lead_cores;
             std::vector<uint32_t> lead_bank, lead_ci;

@@ -111,7 +111,10 @@ struct GateUpSvcReads {
 
         // Guard against silent Tensix staging / DRISC L1 loads[] overflow and zero-load ABI violations.
         ASSERT(n_load > 0 && per_e > 0);
-        ASSERT(n_load <= gate_up_svc::abi_max_loads);
+        ASSERT(n_load <= 2u * gate_up_svc::abi_max_loads);
+        constexpr uint32_t ring = flat_options::gate_up_weight_ring_blocks;
+        constexpr bool stream_ring = ring % flat_options::gate_up_blocks_per_expert != 0;
+        const bool packed = n_load > gate_up_svc::abi_max_loads;
         ASSERT(n_recv <= gate_up_svc::abi_max_recv);
 
         // 1. 64B StreamDesc at staging + 0
@@ -125,14 +128,15 @@ struct GateUpSvcReads {
         sd[6] = blk;                               // block_bytes
         sd[7] = 0u;                                // window_blocks = 0 -> direct cumulative GRANT mode
         sd[8] = total;                             // total_blocks
-        sd[9] = (n_recv & 0xFFFFu);                // num_receivers | (max_coalesce=0 << 16)
+        sd[9] = n_recv | (stream_ring ? ring << 16 : 0u);
         volatile tt_l1_ptr uint16_t* xy16 = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(staging + 40u);
         for (uint32_t r = 0; r < gate_up_svc::abi_max_recv; ++r) {
             xy16[r] = r < n_recv ? static_cast<uint16_t>(moe_block_args::arg(svc_at + 10 + r)) : 0u;
         }
         sd[14] = (per_e & 0xFFFFu) | ((n_load & 0xFFFFu) << 16);
-        // scatter_fan=fan, pipe_flags=0, stream_opts=0, dma_read_cap=dma_cap (0 -> DRISC default 4)
-        sd[15] = (fan & 0xFFu) | ((dma_cap & 0xFFu) << 24);
+        // ABI STREAM_OPT_MOE_RING and STREAM_OPT_MOE_PACKED.
+        const uint32_t opts = (stream_ring ? 2u : 0u) | (packed ? 4u : 0u);
+        sd[15] = (fan & 0xFFu) | (opts << 16) | ((dma_cap & 0xFFu) << 24);
 
         // 2. 24B KernelCommand (CMD_STREAM) at staging + 64 + (q_off & 15) so src % 16 == dst % 16 on Blackhole NoC.
         const uint32_t desc_slot_off = (seq & 3u) * 64u;
@@ -148,13 +152,21 @@ struct GateUpSvcReads {
 
         // 3. Copy loads[0..n_load-1] to 16B-aligned staging + 96 (kc_l1 + 24 <= 96 always).
         volatile tt_l1_ptr uint32_t* ld = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(staging + 96u);
-        for (uint32_t i = 0; i < n_load; ++i) {
-            ld[i] = loads[i];
+        const uint32_t words = packed ? (n_load + 1u) / 2u : n_load;
+        if (packed) {
+            for (uint32_t i = 0; i < n_load; i += 2) {
+                const uint32_t high = i + 1u < n_load ? loads[i + 1u] << 16 : 0u;
+                ld[i / 2u] = (loads[i] & 0xffffu) | high;
+            }
+        } else {
+            for (uint32_t i = 0; i < n_load; ++i) {
+                ld[i] = loads[i];
+            }
         }
         (void)ld[0];
         asm volatile("fence" ::: "memory");
 
-        const uint32_t loads_bytes = ((n_load * 4u) + 15u) & ~15u;
+        const uint32_t loads_bytes = ((words * 4u) + 15u) & ~15u;
         noc_async_write_one_packet_with_trid(
             staging + 96u, loads_noc, loads_bytes, gate_up_svc::cmd_trid, write_cmd_buf, noc_index);
         noc_async_write_one_packet_with_trid(

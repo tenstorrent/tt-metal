@@ -16,7 +16,7 @@
 namespace tt::tt_metal::internal::drisc_service::abi {
 
 // Bump on any change to this file that the kernel and the host must agree on.
-inline constexpr uint32_t ABI_VERSION = 14;
+inline constexpr uint32_t ABI_VERSION = 15;
 
 // GDDR6 MC MPFE round-robin weight: 0 = hardware default, 1..7 = extra round-robin slots.
 // Only the bank's free seat (NoC1) accesses MC registers (SYSIP-400 single-writer rule), managing all 3 bank ports:
@@ -107,6 +107,11 @@ inline constexpr uint8_t STREAM_PIPE_WAIT_SIG = 1u << 4;   // Wait signal slot a
 
 inline constexpr uint8_t STREAM_OPT_NOC0 = 1u << 0;  // Route CMD_STREAM writes & SENT atomics via NIU0 (NOC0)
 
+// MoE only. Reuse max_coalesce for the ring length in blocks. Packed loads use
+// two 16-bit (expert | region << 8) entries per word in the same 128-byte list.
+inline constexpr uint8_t STREAM_OPT_MOE_RING = 1u << 1;
+inline constexpr uint8_t STREAM_OPT_MOE_PACKED = 1u << 2;
+
 struct StreamDesc {
     uint64_t dram_src_base;                 // bank-local GDDR base offset
     uint32_t dram_recv_stride;              // TP: slab stride | MoE: chunk_stride | Pipe KRow: row_stride
@@ -117,10 +122,10 @@ struct StreamDesc {
     uint32_t window_blocks;                 // TP/MoE: ring depth | WaitSig: forward_noc_xy (0=none)
     uint32_t total_blocks;                  // total blocks (chunks) to deliver per receiver
     uint16_t num_receivers;                 // 1..STREAM_MAX_RECV
-    uint16_t max_coalesce;                  // TP: max contiguous blocks per txn (0=auto)
+    uint16_t max_coalesce;                  // TP: max coalescing (0=auto) | MOE_RING: blocks
     uint16_t recv_noc_xy[STREAM_MAX_RECV];  // TP/MoE: (y << 6) | x | Pipe streaming: rotation[r]
     uint16_t per_e;                         // MoE: chunks per expert load (must be >= 1 for MoE CMD_STREAM)
-    uint16_t n_load;       // MoE: number of loads in loads[] (must be 1..STREAM_MAX_LOADS for MoE CMD_STREAM)
+    uint16_t n_load;       // MoE: 1..STREAM_MAX_LOADS, twice that capacity with MOE_PACKED
     uint8_t scatter_fan;   // MoE: contiguous scatter factor (0=auto floor(CHUNK_SIZE/block_bytes), 1..4=explicit)
     uint8_t pipe_flags;    // 0 = legacy TP/MoE; non-zero = STREAM_PIPE_* flags
     uint8_t stream_opts;   // STREAM_OPT_* flags (0 = use seat's noc_index)
