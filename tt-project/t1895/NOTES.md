@@ -724,3 +724,66 @@ After six: `bash author/final1895c.sh run`.
   receipt with the sha256 lists, mark cells author-refs and note-ltx-rt-mac done. (4) A long render moved to yyz2-c31u02
   needs first a ROWS times note with its end time.
 - Order o948 (ErosMax fast teeth, lips, knit) does not touch this task: nothing changed for it.
+
+## State at 12:35 PST 12-15 (run 7684; this section wins over every earlier one)
+
+What happened in this run (times PST 12-15):
+- About 11:50: yyz2-d26u08 was power-cycled by its broker's own recovery (tt-buddy's note 30a75fd61b1ce106). Both ex2
+  renders were lost in forward 1. FastH3's hold-list entry for the box is set until 17:54 PST 12-16
+  (`box-claim yyz2-d26u08 FastH3 --what other ...`, run from `/home/smarton/tt-buddy-work`); the one for yyz2-c31u02 was
+  set by the coordinator until 13:36. Ledger entry #10842 (blx04) covers `/home/smarton/fasth3/data/t1895-author`.
+- Thread count binds a saved forward: ex5 s45 on yyz2-c31u02, started again with 12 threads, computed forward 1 again
+  (its six forwards were made with 14 threads; the loop's input bits differ with the thread count). Stopped 12:02:45 by
+  its own process group; its six forwards and `final-latents.pt` are intact on the box and on the project host
+  (`state/ex5-s45/`, sha256 equal). It needs only its decode: `CPUS=6-17 THREADS=14 chain1895a.sh ex5 45` on
+  yyz2-c31u02, AFTER the coordinator passes on Quad's end note (Quad's window on that box, end 15:10 at the latest).
+  yyz2-c21u08 and yyz2-d26u08 have no free cores for it (30 of 32 run our renders, cores 1-2 carry the storage client,
+  CPU n and n+32 are one core). Within 2 minutes of its start run.log must say `read back`, never `computed again`.
+- The calibration watch runs as `calwatch2` of run 7684 (ex4-s46, ex2-s45, ex2-s46, ex5-s46; no ex5-s45 line, so a
+  stopped render gives no false FAILED). When the ex5 s45 decode runs: a one-case watch
+  `author/calib1895c.sh watch "ex5-s45:yyz2-c31u02"` (detached) and a line in the probe's render list.
+- Order 6316 (owner's word, 12:04): option (a), a state save after every transformer block.
+  - `author/ref1517.py` (copy of t1517's, sha256 e3c4f9ff...3182 at install) has `--block-state N`: after every N-th
+    block of a forward it saves `{forward, key, index, h, sha256}` as `blockstate-f<forward>-b<blocks done>.pt` (temp
+    name, fsync, rename, `.sha256` beside it; newest two kept; 1.67 GB, 5.5 s). At a forward's start the newest state of
+    that forward whose key (sha of the forward's inputs) equals the loop's is loaded: blocks before it are skipped, the
+    next one is the first computed; `RESUMED.txt` and a `resume` line in progress.jsonl name forward and block.
+    `author/job1895a.sh` passes `--block-state ${BLOCK_STATE:-1}`.
+  - Installed on yyz2-d26u08's rig only (`bin/*.pre6316` and `MANIFEST.sha256.pre6316` are the old ones). The rigs on
+    yyz2-c31u02 and yyz2-c21u08 still have the old two files: install them the same way (scp to `.new`, backup,
+    chmod --reference, mv, the two MANIFEST lines by temp file and mv) before the ex5 s45 decode and before any resume
+    of ex4 s46. ex4 s46 is NOT restarted for it.
+  - Both ex2 renders ended by their own process groups 12:13:20 and started again 12:13:24: `ref-ex2-s46w`
+    (`CPUS=17-31 THREADS=15`) and `ref-ex2-s45w`, now `ref-ex2-s45x` (`CPUS=0,3-16 THREADS=15`), run 7684.
+  - Proof of a faithful resume (ex2 s45, forward 1): block 2 computed straight (saved 12:23:34): tensor sha256
+    a96835f732377e010b2a740a82036f19711f916ff668c79a3e867f0c389b8971, file sha256
+    ea8854f73f3d0c58c67f1cb3bb62935d4223dd00195563fb95b20f09bb16b52d. Render stopped 12:23:43 (own process group
+    230045), that file moved to `ref-ex2-s45/proof/`, started again 12:23:53; run.log 12:24:55 `forward 1: goes on after
+    block 1 from blockstate-f1-b01.pt`; block 2 saved again 12:29:31 with the same tensor and file sha256; `cmp` of the
+    two files: equal bytes. So ex2 s45 WAS RESUMED once: forward 1, after block 1 (manifest line owed, below).
+  - Block time 272 s with the save. A forward (47 computed blocks) about 3.55 h; six about 21.3 h; decode about 2.2 h:
+    both ex2 clips about 12:00 PST 12-16.
+  - `author/blockcopy1895.sh` (job `blockcopy`, run 7684) brings the newest block state of each render in
+    `blockcopy1895.list` to `state/<case>/` on the project host (hard link in the render's `hold/`, rsync, sha256 against
+    the box, line in `BLOCK-SHA256`). The link gives 1.4 MB/s, so one state takes about 20 min and the host copy of a
+    render is up to 1 h old: for a resume the state on the box comes first, the host copy only if the box is gone.
+  - `author/blockwatch1895.sh` (job `blockwatch`, run 7684) writes `state/<case>/GONE` (box silent on 3 looks, no
+    process and no DONE on 2 looks, or nothing new for 3 block times); `probe1895.sh` wakes on it. On such a wake: start
+    the render again with the same CPUS and THREADS and a new job name (it resumes by itself), put the new job name in
+    the probe's list. A box that does not come back: one note to tt-buddy and Quad, then the pair on the host cores of
+    yyz2-c21u08 from the copied state (install the patched files there first; `ttp lock --cpu yyz2-c21u08` only to
+    start, never wait on it over 5 minutes). No reset and no power action by us.
+- Notes sent: yes to Quad e27531bdac6a7bff (answer 3a25638a2b0188fc: Quad starts after our ex5 s46 decode ends, ends
+  by 15:10); ROWS note for order 6316 at 12:31; times to ltx-rt-mac 0096567107a9fac8; reply to tt-buddy
+  10e3824ac4c4eaea.
+- Commit 0458c4c46d24 has the scripts.
+
+Next steps, in order:
+1. ex5 s46 (yyz2-c31u02): pipeline call done 12:31:34, export running. At its DONE: check that the watch has its R on the
+   rows rig and the project host has what is needed, send Quad the release line (`ttp note --reply 3a25638a2b0188fc`),
+   `box-claim yyz2-c31u02 FastH3 --release`. Start nothing on that box until Quad's end note is passed on.
+2. After Quad's end note: patched files onto yyz2-c31u02's rig, ex5 s45 decode, its watch, probe line, c31u02 hold entry.
+3. Manifest: when the author rows are bound, the manifest names `ex2-s45: resumed once, forward 1, after block 1 (proof
+   of order 6316; equal bytes)` and every later resume from `ref-<case>/RESUMED.txt`.
+4. As before: calibration per case (the watch), `finalwait` freezes RULE-v2-author at six `eps.json`, rows notes to
+   ltx-rt-mac under 900 characters via `--reply`, o937 receipt, release the d26u08 hold entry when the pair has ended.
