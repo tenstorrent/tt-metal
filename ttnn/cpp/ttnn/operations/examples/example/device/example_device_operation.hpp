@@ -65,14 +65,6 @@ struct ExampleDeviceOperation {
     // no shared_variables_t or override_runtime_arguments needed.
     // -------------------------------------------------------------------------
 
-    // Single-core: pins work to core {0,0}
-    struct SingleCore {
-        static tt::tt_metal::ProgramDescriptor create_descriptor(
-            const operation_attributes_t& operation_attributes,
-            const tensor_args_t& tensor_args,
-            tensor_return_value_t& tensor_return_value);
-    };
-
     // Multi-core: distributes tiles across all available cores
     struct MultiCore {
         static tt::tt_metal::ProgramDescriptor create_descriptor(
@@ -81,9 +73,7 @@ struct ExampleDeviceOperation {
             tensor_return_value_t& tensor_return_value);
     };
 
-    using program_factory_t = std::variant<SingleCore, MultiCore>;
-
-    static program_factory_t select_program_factory(const operation_attributes_t&, const tensor_args_t&);
+    using program_factory_t = std::variant<MultiCore>;
 
     // Validate the operation when it creates a program. Also called on cache hit by default.
     static void validate_on_program_cache_miss(const operation_attributes_t&, const tensor_args_t&);
