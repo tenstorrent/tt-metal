@@ -1625,3 +1625,16 @@ origin/ltx-rt` again, a new tell-first note to ltx-rt-mac, then the push. After 
   the final hand-off `done` with `no_push` and the first-order kernel rebuild follow-up.
   "not pushed": exit 3 rebase conflict (task 1925 landed first): resolve, host tests, one job on the new
   head, review and checks again; exit 4: hand off failed with the output; killed: rerun once.
+
+## Run 7592 (task #1926): landed
+
+- The push ended 20:37 PST 12-14: `ttp push: pushed c17e9ede81bb18ec97d2691628d8160468bdf4a9 to origin/ltx-rt`.
+  origin/ltx-rt after a fetch: c17e9ede81bb over 6e3ab229be9b over 5b8e5dee0004. Not rebased, so the
+  proof of 20:26 PST is on the exact landed head. No further device job.
+- Notes sent (20:40 PST): `landed:` note; serving 366299b34186e0e4 (reply to 94150c248a888034, stored
+  858 characters); ltx-rt-mac 6002b6bd8ba126bf (reply to aeee52ee9f426306, stored 833 characters, waits
+  for the Mac's daemon); `ROWS preset landed:` note.
+- tmp/base and tmp/land worktrees removed (the land branch stays).
+- Open, follow-up only (no work here): start order `first` compiles 442 kernels at every start
+  (jobs 450 and 452 on c17e9ede81bb: 391 s split off, 386 s split on; lazy order 42 then 0).
+- Nothing left in this task but the hand-off (done, no_push: the code is on ltx-rt by my own push).
