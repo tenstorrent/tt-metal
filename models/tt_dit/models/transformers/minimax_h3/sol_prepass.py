@@ -160,14 +160,14 @@ def build_constants(
             # gathers full blocks.)
             for b in range(nb):
                 start = s * geo.rows + b * geo.block
-                if _touches(sink, start, start + geo.block):
+                if _touches(sink, start, min(start + geo.block, (s + 1) * geo.rows)):
                     band_m[s, 0, b] = valid_row
     # Sink columns: blocks that touch the sink.
     sink_row = torch.zeros(1, 1, 1, nbg)
     for s in range(S):
         for b in range(nb):
             start = s * geo.rows + b * geo.block
-            if _touches(sink, start, start + geo.block) and lengths[s, b] > 0:
+            if _touches(sink, start, min(start + geo.block, (s + 1) * geo.rows)) and lengths[s, b] > 0:
                 sink_row[0, 0, 0, s * nbp + b] = 1.0
     # Forced columns: block 0 of every shard (every Q block computes at least one block per ring iteration)
     force_row = torch.zeros(1, 1, 1, nbg)

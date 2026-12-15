@@ -68,6 +68,15 @@ def test_a_sink_in_a_later_shard_marks_that_shards_blocks():
     assert consts["sink_row"].flatten().nonzero().flatten().tolist() == [geo.nb_pad + 0]
 
 
+def test_a_ragged_last_block_does_not_reach_into_the_next_shards_sink():
+    # 9184 rows is 143.5 blocks: shard 0's last block holds 32 rows and ends where shard 1 starts.
+    geo = SolGeometry(shards=2, rows=9184, logical_n=2 * 9184)
+    consts = _constants(geo, ((9184, 9185),))
+    assert consts["sink_row"].flatten().nonzero().flatten().tolist() == [geo.nb_pad]
+    band = consts["band"][0, 0]
+    assert not torch.equal(band[geo.nb - 1], consts["valid_row"].flatten())
+
+
 def test_dense_prefix_queries_follow_the_ranges():
     geo = SolGeometry(shards=1, rows=256, logical_n=256)
     consts = _constants(geo, ((128, 129),))
