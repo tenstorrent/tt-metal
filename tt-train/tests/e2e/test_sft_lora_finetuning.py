@@ -52,7 +52,7 @@ def test_the_recipe_trains_and_its_adapter_merges_with_peft(tmp_path):
     from ttml.training.__main__ import main
     from ttml.training.model import resolve_hf_dir
     from ttml.models import HfLora, from_hf
-    from ttml.models.peft import load_peft
+    from ttml.formats.peft import load_peft
 
     assert main([str(RECIPE), "--output-dir", str(tmp_path)]) == 0
     recipe = yaml.safe_load(RECIPE.read_text())
@@ -77,7 +77,7 @@ def test_the_recipe_trains_and_its_adapter_merges_with_peft(tmp_path):
         )
         built.model.eval()
         base = _ttml_logits(built.model, ids)  # lora_B starts at zero
-        load_peft(built.model, built.layout, adapter, base_model_name_or_path=training["model_source"])
+        load_peft(built.model, built.hf_spec, adapter, base_model_name_or_path=training["model_source"])
         moved = _ttml_logits(built.model, ids) - base
     finally:
         ttml.close_device_mesh()
