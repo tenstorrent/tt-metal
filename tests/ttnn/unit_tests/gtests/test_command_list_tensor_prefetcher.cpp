@@ -8,6 +8,7 @@
 // hangs on a mismatch. A replay that did not re-send the recorded request would leave it waiting on an empty pipe, so
 // every replay finishing is what shows the request went out again.
 
+#include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
 #include <cstdint>
@@ -15,16 +16,18 @@
 #include <memory>
 #include <optional>
 #include <random>
+#include <stdexcept>
 #include <utility>
 #include <vector>
 
+#include <tt_stl/cleanup.hpp>
 #include <tt-metalium/vocabulary/core_coord.hpp>
 #include <tt-metalium/execution/command_list.hpp>
 #include <tt-metalium/experimental/prefetcher_pipe.hpp>
 #include <tt-metalium/experimental/tensor_prefetcher.hpp>
 #include <tt-metalium/memory/buffer/mesh_buffer.hpp>
-#include <tt-metalium/workload/legacy/host_api.hpp>
 #include <tt-metalium/workload/mesh_workload.hpp>
+#include <tt-metalium/workload/specification/program_spec.hpp>
 
 #include "ttnn/operations/experimental/test/prefetcher_consumer/dram_prefetcher_validator.hpp"
 #include "ttnn/tensor/layout/tensor_layout.hpp"
@@ -35,7 +38,10 @@
 namespace ttnn::test::command_list_tensor_prefetcher {
 namespace {
 
+namespace m2 = ::tt::tt_metal;
 namespace metal_exp = ::tt::tt_metal::experimental;
+using ::testing::HasSubstr;
+using ::testing::ThrowsMessage;
 using ::tt::constants::TILE_HEIGHT;
 using ::tt::constants::TILE_WIDTH;
 using ::tt::tt_metal::BufferType;
@@ -285,34 +291,48 @@ TEST_F(CommandListTensorPrefetcherFixture, CheckedReplayRejectsAuxiliaryPrefetch
     std::optional<Tensor> selector_mask =
         Tensor::from_vector(std::vector<uint16_t>{1, 1, 1, 1}, mask_spec).to_device(device_);
 
-    // Build a minimal workload that does NOT bind grouped_weight or selector_mask as program TensorParameters,
-    // so only AddTensorPrefetcherRequest's auxiliary_buffer_regions track them.
-    tt::tt_metal::Program blank_program = tt::tt_metal::CreateProgram(*device_);
-    tt::tt_metal::CreateKernel(
-        blank_program,
-        "tt_metal/kernels/dataflow/blank.cpp",
-        CoreRange({0, 0}, {0, 0}),
-        tt::tt_metal::DataMovementConfig{
-            .processor = tt::tt_metal::DataMovementProcessor::RISCV_0, .noc = tt::tt_metal::NOC::RISCV_0_default});
-    tt::tt_metal::distributed::MeshWorkload blank_workload;
-    blank_workload.add_program(
-        tt::tt_metal::distributed::MeshCoordinateRange(device_->shape()), std::move(blank_program));
-
     const tt::tt_metal::DeviceAddr weight_addr = grouped_weight->mesh_tensor().mesh_buffer().address();
     const tt::tt_metal::DeviceAddr weight_size = grouped_weight->mesh_tensor().mesh_buffer().aligned_size_per_bank();
     const tt::tt_metal::DeviceAddr mask_addr = selector_mask->mesh_tensor().mesh_buffer().address();
     const tt::tt_metal::DeviceAddr mask_size = selector_mask->mesh_tensor().mesh_buffer().aligned_size_per_bank();
+    auto mask_padding = m2::distributed::MeshBuffer::create(
+        m2::distributed::ReplicatedBufferConfig{.size = mask_size * num_dram_banks},
+        m2::distributed::DeviceLocalBufferConfig{.page_size = mask_size, .buffer_type = BufferType::DRAM},
+        device_);
+    ASSERT_EQ(mask_addr, weight_addr + weight_size);
+    ASSERT_EQ(mask_padding->address(), mask_addr + mask_size);
+    ASSERT_EQ(mask_padding->aligned_size_per_bank(), mask_size);
+
+    // Neither tensor is bound by the program: only the request's auxiliary footprints can reject their overlaps.
+    const m2::KernelSpecName blank_kernel_name{"blank"};
+    const m2::ProgramSpec blank_spec{
+        .name = "auxiliary_prefetcher_overlap",
+        .kernels = {m2::KernelSpec{
+            .unique_id = blank_kernel_name,
+            .source = "tests/tt_metal/tt_metal/test_kernels/dataflow/blank.cpp",
+            .num_threads = 1,
+            .hw_config =
+                m2::DataMovementHardwareConfig{
+                    .config_1xx =
+                        m2::DataMovementHardwareConfig::DataMovement1XXConfig{
+                            .processor = m2::DataMovementProcessor::RISCV_0, .noc = m2::NOC::NOC_0}}}},
+        .work_units = {
+            m2::WorkUnitSpec{.name = "blank", .kernels = {blank_kernel_name}, .target_nodes = m2::NodeCoord{0, 0}}}};
+    m2::distributed::MeshWorkload blank_workload(*device_, blank_spec);
 
     metal_exp::StartTensorPrefetcher(*device_, {});
+    auto stop_prefetcher = ttsl::make_cleanup([&] { EXPECT_NO_THROW(metal_exp::StopTensorPrefetcher(*device_)); });
     {
-        CommandListBuilder builder(*device_);
-        const std::vector<metal_exp::TensorPrefetcherInput> inputs = {
-            {.tensor = grouped_weight->mesh_tensor(),
-             .block_count = prefetch->ring_size,
-             .group_selector = metal_exp::TensorPrefetcherGroupSelector{selector_mask->mesh_tensor()}}};
-        metal_exp::AddTensorPrefetcherRequest(builder, prefetch->pipe_refs(), std::nullopt, inputs);
-        builder.add(device_->mesh_command_queue(0), blank_workload);
-        auto command_list = builder.build(device_->mesh_command_queue(0));
+        auto command_list = [&] {
+            CommandListBuilder builder(*device_);
+            const std::vector<metal_exp::TensorPrefetcherInput> inputs = {
+                {.tensor = grouped_weight->mesh_tensor(),
+                 .block_count = prefetch->ring_size,
+                 .group_selector = metal_exp::TensorPrefetcherGroupSelector{selector_mask->mesh_tensor()}}};
+            metal_exp::AddTensorPrefetcherRequest(builder, prefetch->pipe_refs(), std::nullopt, inputs);
+            builder.add(device_->mesh_command_queue(0), blank_workload);
+            return builder.build(device_->mesh_command_queue(0));
+        }();
 
         // Free request-only weight and place a smaller DRAM buffer inside its freed range -> must throw.
         grouped_weight.reset();
@@ -322,26 +342,46 @@ TEST_F(CommandListTensorPrefetcherFixture, CheckedReplayRejectsAuxiliaryPrefetch
             tt::tt_metal::distributed::DeviceLocalBufferConfig{
                 .page_size = small_page, .buffer_type = BufferType::DRAM},
             device_);
+        ASSERT_EQ(weight_intruder->address(), weight_addr);
         ASSERT_LT(weight_intruder->aligned_size_per_bank(), weight_size);
         ASSERT_LT(weight_intruder->address(), weight_addr + weight_size);
         ASSERT_GT(weight_intruder->address() + weight_intruder->aligned_size_per_bank(), weight_addr);
-        EXPECT_ANY_THROW(EnqueueCommandList(
-            device_->mesh_command_queue(0), command_list, /*blocking=*/true, /*check_dram_overlap=*/true));
+        EXPECT_THAT(
+            [&] {
+                EnqueueCommandList(
+                    device_->mesh_command_queue(0), command_list, /*blocking=*/true, /*check_dram_overlap=*/true);
+            },
+            ThrowsMessage<std::runtime_error>(HasSubstr("Command-list DRAM range")));
         weight_intruder.reset();
+
+        // Fill the weight hole exactly so the selector intruder cannot land in it or fail on the weight footprint.
+        auto weight_replacement = m2::distributed::MeshBuffer::create(
+            m2::distributed::ReplicatedBufferConfig{.size = weight_size * num_dram_banks},
+            m2::distributed::DeviceLocalBufferConfig{.page_size = small_page, .buffer_type = BufferType::DRAM},
+            device_);
+        ASSERT_EQ(weight_replacement->address(), weight_addr);
+        ASSERT_EQ(weight_replacement->aligned_size_per_bank(), weight_size);
 
         // Free selector mask and place a larger DRAM buffer overlapping its freed range -> must throw.
         selector_mask.reset();
+        mask_padding.reset();
         auto mask_intruder = tt::tt_metal::distributed::MeshBuffer::create(
             tt::tt_metal::distributed::ReplicatedBufferConfig{.size = 2 * mask_size * num_dram_banks},
             tt::tt_metal::distributed::DeviceLocalBufferConfig{.page_size = mask_size, .buffer_type = BufferType::DRAM},
             device_);
+        ASSERT_EQ(mask_intruder->address(), mask_addr);
         ASSERT_GT(mask_intruder->aligned_size_per_bank(), mask_size);
         ASSERT_LT(mask_intruder->address(), mask_addr + mask_size);
         ASSERT_GT(mask_intruder->address() + mask_intruder->aligned_size_per_bank(), mask_addr);
-        EXPECT_ANY_THROW(EnqueueCommandList(
-            device_->mesh_command_queue(0), command_list, /*blocking=*/true, /*check_dram_overlap=*/true));
+        ASSERT_GE(
+            mask_intruder->address(), weight_replacement->address() + weight_replacement->aligned_size_per_bank());
+        EXPECT_THAT(
+            [&] {
+                EnqueueCommandList(
+                    device_->mesh_command_queue(0), command_list, /*blocking=*/true, /*check_dram_overlap=*/true);
+            },
+            ThrowsMessage<std::runtime_error>(HasSubstr("Command-list DRAM range")));
     }
-    metal_exp::StopTensorPrefetcher(*device_);
 }
 
 TEST_F(CommandListTensorPrefetcherFixture, CheckedReplayRejectsProgramDerivedDestroyedPrefetcherPipe) {

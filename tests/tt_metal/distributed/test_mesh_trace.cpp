@@ -1289,7 +1289,7 @@ TEST_F(MeshTraceTestSuite, ReplayRejectsL1BufferOverlappingStaticCircularBufferR
     CreateCircularBuffer(program, cores, cb_config);
     CreateKernel(
         program,
-        "tt_metal/kernels/dataflow/blank.cpp",
+        "tests/tt_metal/tt_metal/test_kernels/dataflow/blank.cpp",
         cores,
         DataMovementConfig{.processor = DataMovementProcessor::RISCV_0, .noc = NOC::RISCV_0_default});
 
@@ -1337,7 +1337,7 @@ TEST_F(MeshTraceTestSuite, ReplayRejectsL1OverlapAfterCircularBufferSizeMutatedB
     const CBHandle cb_handle = CreateCircularBuffer(program, cores, cb_config);
     CreateKernel(
         program,
-        "tt_metal/kernels/dataflow/blank.cpp",
+        "tests/tt_metal/tt_metal/test_kernels/dataflow/blank.cpp",
         cores,
         DataMovementConfig{.processor = DataMovementProcessor::RISCV_0, .noc = NOC::RISCV_0_default});
 
