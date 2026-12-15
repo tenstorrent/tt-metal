@@ -553,6 +553,15 @@ FORCE_INLINE uint32_t channels_with_packets(uint32_t* connection_semaphores = nu
     return channels_holding_packets<MASK>(registers);
 }
 
+// Inter-domain peers can restart independently. Only outstanding sends in this session can earn credits.
+FORCE_INLINE uint32_t credits_since(uint32_t reported, uint32_t taken, uint32_t sent) {
+    const uint32_t n = reported - taken;
+    if constexpr (is_inter_domain_router) {
+        return n <= sent - taken ? n : 0;
+    }
+    return n;
+}
+
 // ---------------------------------------------------------------------------------------------------------------------
 // Sending
 // ---------------------------------------------------------------------------------------------------------------------
@@ -625,7 +634,7 @@ FORCE_INLINE bool send(
     if constexpr (telemetry::counts_sent) {
         telemetry::note_sent(size);
     }
-    completions = reported - completed;
+    completions = credits_since(reported, completed, sent);
     if constexpr (SenderChannel<CH>::first_level_ack) {
         acks = reported_acks;
     }
@@ -734,7 +743,7 @@ FORCE_INLINE void visit_worker(
     }
     end_read_group();
     if (read_completions) {
-        completions = reported_completions - progress.completed;
+        completions = credits_since(reported_completions, progress.completed, progress.sent);
     }
     if (completions != 0) {
         remote.add_free_slots(completions);
@@ -744,9 +753,10 @@ FORCE_INLINE void visit_worker(
         }
     }
     if constexpr (SenderChannel<CH>::first_level_ack) {
-        if ((sent || read_acks) && reported_acks != progress.first_level_acked) {
-            const uint32_t acks = reported_acks - progress.first_level_acked;
-            progress.first_level_acked = reported_acks;
+        const uint32_t acks =
+            sent || read_acks ? credits_since(reported_acks, progress.first_level_acked, progress.sent) : 0;
+        if (acks != 0) {
+            progress.first_level_acked += acks;
             credit_slots<CH>(state, acks, progress.first_level_acked);
         }
     }
@@ -783,8 +793,10 @@ FORCE_INLINE void visit_channel_with_work(
         }
     }
     if (!did_send && sent != completed) {
-        completions =
-            *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(SenderChannel<CH>::completion_counter_addr) - completed;
+        completions = credits_since(
+            *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(SenderChannel<CH>::completion_counter_addr),
+            completed,
+            sent);
     }
     if (completions != 0) {
         remote.add_free_slots(completions);
@@ -801,7 +813,7 @@ FORCE_INLINE void visit_channel_with_work(
                 did_send
                     ? sent_acks
                     : *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(SenderChannel<CH>::first_level_ack_counter_addr);
-            const uint32_t acks = reported_acks - state.progress.first_level_acked;
+            const uint32_t acks = credits_since(reported_acks, state.progress.first_level_acked, sent);
             if (acks != 0) {
                 state.progress.first_level_acked += acks;
                 credit_slots<CH>(state, acks, state.progress.first_level_acked);

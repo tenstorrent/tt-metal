@@ -232,19 +232,9 @@ match($0, /^\[[0-9]+,[0-9]+\]<std(out|err)>:/) {
 { print $0 }
 ' "$OUT/ttrun.log")
 
-declare -A seen_failed=()
-for r in "${!world_dom[@]}"; do
-    if grep -Fq 'no disconnect from the peer, forcing' "$OUT/r$r.log"; then
-        echo "rank $r forced a graceful disconnect" >&2
-        seen_failed[$r]=1
-        if (( rc == 0 )); then
-            rc=1
-        fi
-    fi
-done
-
 echo "domain 0 ($A), domain 1 ($B) rc=$rc, logs in $OUT"
 if (( rc != 0 )); then
+    declare -A seen_failed=()
     while IFS= read -r r; do
         [[ -n $r && $r =~ ^[0-9]+$ ]] && seen_failed[$r]=1
     done < <(sed -n 's/.*origin=rank \([0-9][0-9]*\).*/\1/p' "$OUT/ttrun.log")

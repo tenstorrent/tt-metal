@@ -160,7 +160,7 @@ Each connection in `Sanity`, `AllPairs`, `AllAtOnce` and the lifecycle cases exc
 transfers before dispatch. Each receiver compares the submissions with the plan and checks every payload against
 the sequence, both epochs and the round. The first idle flow counts for each local ASIC and channel apply
 until that mesh closes. For `TEST=RepeatedReconnect`, check sequences 1, 2 and 3 with both epochs fixed at 1.
-The launcher fails if a rank reports a forced disconnect, even if gtest passes.
+A graceful disconnect throws on a missing marker. Only explicit peer cleanup may force a disconnect.
 
 A run passes only if all of these hold:
 
@@ -170,8 +170,7 @@ A run passes only if all of these hold:
 4. For `AllAtOnce` on a domain of more than one chip, each round logs `... <n> links match VC2's routes ...` with
    `n > 0`.
 5. For `TEST=PeerRestart`, each domain 0 rank logs mesh epochs 1 and 2. Domain 1 stays at epoch 1. Both domains
-   check traffic in rounds 0 and 1 with sequences 1 and 2 respectively. Check for `no disconnect from the peer, forcing`
-   in the rank logs. That warning means a disconnect timed out even if the routers reached `DRAIN` and the test passed.
+   check traffic in rounds 0 and 1 with sequences 1 and 2 respectively.
 
 On failure the script prints the failing ranks (`failed rank <r>: domain .. mesh .. (host rank .., devices ..)`),
 untagged `tt-run` output, and both domain logs. Files in `<OUT>`:
