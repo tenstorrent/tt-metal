@@ -632,9 +632,9 @@ ProgramArtifacts create_native_artifacts(
         add_activation_defines(compute_defines, lhs_activations, "LHS", a_dtype);
         add_activation_defines(compute_defines, rhs_activations, "RHS", b_dtype);
 
-        // PACK_RELU stays off beside a subtile broadcast: an expansion that packs into its own ring (the FPU kernel's
-        // staging ring, a held ring) reconfigures the packer and clears its ZERO_RELU state, which drops the RELU clip
-        // on the final pack. The SFPU kernel's ROW expansion packs nothing, but the guard holds there too.
+        // PACK_RELU stays off beside any subtile broadcast: the packer's RELU persists across pack_init and
+        // pack_reconfig_data_format, so a RELU set for the output would also clamp an expansion's pack into its own
+        // ring (the FPU kernel's staging ring, a held ring; the SFPU kernel's ROW expansion packs nothing).
         const bool is_subtile_broadcast = op.subtile_broadcast_type != SubtileBroadcastType::NONE;
 
         // PACK_RELU fast path (no-broadcast only). Other single post-acts expand to the SFPU post chain
@@ -1003,8 +1003,8 @@ ProgramArtifacts create_native_artifacts(
         (*defines)["HAS_MAIN_RING"] = has_main_ring ? "1" : "0";
     }
 
-    // A ROW, COL or SCALAR operand in fp32 is filled: unary_bcast takes no 32-bit operand on Quasar, so the reader
-    // expands it in software and the compute copies it, as production fills where its LLK lacks a format.
+    // A ROW, COL or SCALAR operand in fp32 is filled: the reader expands it in software and the compute copies it.
+    // Quasar's unary_bcast takes a 32-bit operand that unpacks to Dest, but this path does not use it yet.
     const auto filled = [](OperandMode mode, tt::DataFormat df) {
         return mode != OperandMode::FULL && mode != OperandMode::VALUE && df == tt::DataFormat::Float32;
     };

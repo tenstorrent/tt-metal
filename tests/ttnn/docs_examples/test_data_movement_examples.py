@@ -16,6 +16,16 @@ def test_unsqueeze_to_4D(device):
     logger.debug(f"Output Tensor Shape: {output_tensor.shape}")  # Shape([1, 1, 32, 64])
 
 
+def test_view(device):
+    # Create a TILE tensor of shape [2, 1, 64, 32]
+    input_tensor = ttnn.rand((2, 1, 64, 32), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device)
+
+    # View it as [128, 32]: the last dimension stays 32, and 64 and 128 are multiples of 32
+    output_tensor = ttnn.view(input_tensor, (128, 32))
+    logger.debug(f"View Shape: {output_tensor.shape}")  # Shape([128, 32])
+    logger.debug(f"Same buffer: {output_tensor.buffer_address() == input_tensor.buffer_address()}")  # True
+
+
 def test_concat(device):
     # Create two tensors to concatenate
     tensor1 = ttnn.rand([1, 1, 64, 32], dtype=ttnn.bfloat16, device=device)
@@ -159,6 +169,24 @@ def test_scatter_add(device):
     logger.debug(f"Scatter add operation result: {output}")
 
 
+def test_roll(device):
+    # Create a 2x4 tensor holding 0 to 7
+    input_tensor = ttnn.from_torch(torch.arange(8, dtype=torch.bfloat16).reshape(2, 4), device=device)
+
+    # Roll the last dimension by one place
+    output = ttnn.roll(input_tensor, 1, -1)
+    logger.debug(f"Rolled tensor: {ttnn.to_torch(output).tolist()}")  # [[3.0, 0.0, 1.0, 2.0], [7.0, 4.0, 5.0, 6.0]]
+
+    # Roll two dimensions at once
+    output = ttnn.roll(input_tensor, [1, -1], [0, 1])
+    logger.debug(f"Rolled tensor: {ttnn.to_torch(output).tolist()}")  # [[5.0, 6.0, 7.0, 4.0], [1.0, 2.0, 3.0, 0.0]]
+
+    # Without a dimension, roll the flattened tensor and keep the shape
+    output = ttnn.roll(input_tensor, 3)
+    logger.debug(f"Rolled tensor: {ttnn.to_torch(output).tolist()}")  # [[5.0, 6.0, 7.0, 0.0], [1.0, 2.0, 3.0, 4.0]]
+    logger.debug(f"Rolled tensor shape: {output.shape}")  # Shape([2, 4])
+
+
 def test_repeat(device):
     # Create a tensor to repeat
     input_tensor = torch.tensor([[1, 2], [3, 4]])
@@ -273,6 +301,16 @@ def test_tilize_with_val_padding(device):
     tilized_tensor = ttnn.tilize_with_val_padding(input_tensor, output_tensor_shape=[1, 1, 64, 64], pad_value=0.0)
     logger.debug(f"Tilized Tensor Shape: {tilized_tensor.shape}")  # Shape([1, 1, 64, 32])
     logger.debug(f"Tilized Tensor Padded Shape: {tilized_tensor.padded_shape}")  # Shape([1, 1, 64, 64])
+
+
+def test_tilize_with_zero_padding(device):
+    # Create a ROW_MAJOR tensor whose last two dimensions are not multiples of 32
+    input_tensor = ttnn.rand((1, 1, 50, 70), dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT, device=device)
+
+    # Tilize the tensor, padding its last two dimensions with zeros up to multiples of 32
+    tilized_tensor = ttnn.tilize_with_zero_padding(input_tensor)
+    logger.debug(f"Tilized Tensor Shape: {tilized_tensor.shape}")  # Shape([1, 1, 50, 70])
+    logger.debug(f"Tilized Tensor Padded Shape: {tilized_tensor.padded_shape}")  # Shape([1, 1, 64, 96])
 
 
 def test_fill_rm(device):

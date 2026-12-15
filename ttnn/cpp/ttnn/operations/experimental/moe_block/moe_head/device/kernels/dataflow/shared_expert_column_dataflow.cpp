@@ -646,6 +646,12 @@ void process_row_block(const ColumnDataflowArgs& args, uint32_t block, uint32_t&
         TensorAccessor(dispatch_buffer_args, args.dispatch_buffer_address, dispatch_prep_row_bytes);
     // (the last prep unit: the fence's source / rows - mine: nothing else writes them)
     uint32_t fence_source = 0, fence_row = 0, fence_column_offset = 0;
+    // (y's fence: each bank's last y tile - its NoC address, and its first word in the words region past the W-valid
+    // words, 16 B a bank - rewritten non-posted at the end, on the posted writes' VC: its ack means the bank's posted y
+    // writes all landed)
+    uint64_t y_fence_address[NUM_DRAM_BANKS] = {};
+    static_assert(64 + NUM_DRAM_BANKS * 16 <= 256, "y's fence words: the words region (head_sizing.cpp)");
+    const uint32_t y_fence_words = args.w_valid_words + 64;
     uint32_t prep_units_written = 0;
     while (router_out_pending || send_round < w_rounds || pushed_rounds < w_rounds || credited_rounds < w_rounds ||
            forward_slots_done < live_chunks * forward_arrival_slots ||
@@ -795,13 +801,20 @@ void process_row_block(const ColumnDataflowArgs& args, uint32_t block, uint32_t&
                          final_tile % final_width;
             }
             cb_wait_front(reduce_scatter_output_forward_cb, 1);
-            noc_async_write(
-                get_read_ptr(reduce_scatter_output_forward_cb),
-                y_accessor.get_noc_addr(y_tile),
-                moe_block_tiles::kBf16TileBytes);
-            noc_async_writes_flushed();  // (the page read out: free for the next final tiles - its ack is the kernel
-                                         // end's barrier; a barrier a tile serialized ~35 DRAM round trips behind the
-                                         // last final tile)
+            // (posted, as the dispatch prep's: non-posted DRAM writes on NOC1 - their acks - while the column's W
+            // multicasts go down NOC1 wedge the chip's NOC1; landed by y's fence at the end. The bank's last y tile:
+            // its address and first word, for the fence)
+            const uint32_t y_source = get_read_ptr(reduce_scatter_output_forward_cb);
+            const uint64_t y_noc_address = y_accessor.get_noc_addr(y_tile);
+            noc_async_write<NOC_MAX_BURST_SIZE + 1, true, true>(
+                y_source, y_noc_address, moe_block_tiles::kBf16TileBytes);
+            const uint32_t y_bank = y_tile % NUM_DRAM_BANKS;
+            invalidate_l1_cache();
+            *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(y_fence_words + y_bank * 16) =
+                *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(y_source);
+            y_fence_address[y_bank] = y_noc_address;
+            noc_async_posted_writes_flushed();  // (the page read out: free for the next final tiles - a barrier a
+                                                // tile serialized ~35 DRAM round trips behind the last final tile)
             cb_pop_front(reduce_scatter_output_forward_cb, 1);
             ++final_tiles_written;
         }
@@ -901,6 +914,11 @@ void process_row_block(const ColumnDataflowArgs& args, uint32_t block, uint32_t&
         }
     }
     w_rounds_before_block += w_rounds;
+    for (uint32_t bank = 0; bank < NUM_DRAM_BANKS; ++bank) {  // (y's fence: the barrier below waits for its acks)
+        if (y_fence_address[bank]) {
+            noc_async_write(y_fence_words + bank * 16, y_fence_address[bank], 4);
+        }
+    }
     if (prep_units_written) {  // (the prep's fence: a non-posted rewrite of 4 B in every DRAM bank - the last unit's
                                // rows, one a bank - after the posted writes on the same VC: its ack means they all
                                // landed)

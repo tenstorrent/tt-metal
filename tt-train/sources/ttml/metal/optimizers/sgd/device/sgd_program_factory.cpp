@@ -12,6 +12,7 @@
 #include <tt-metalium/workload/legacy/tensor_accessor_args.hpp>
 
 #include "metal/common/program_utils.hpp"
+#include "metal/common/tensor_validation.hpp"
 #include "sgd_device_operation.hpp"
 #include "sgd_device_operation_types.hpp"
 #include "tt-metalium/data_formats/bfloat16.hpp"
@@ -148,14 +149,7 @@ tt::tt_metal::ProgramDescriptor SGDProgramFactory::create_descriptor(
 
     // The compute kernels count 32x32 tiles (total_tiles_to_process), the reader and writer the param's own
     // (compute_tile_work_split): they agree only on 32x32 tiles.
-    const auto& param_tile = param.tensor_spec().tile();
-    TT_FATAL(
-        param_tile.get_height() == tt::constants::TILE_HEIGHT && param_tile.get_width() == tt::constants::TILE_WIDTH,
-        "Param tiles must be {}x{}, got {}x{}",
-        tt::constants::TILE_HEIGHT,
-        tt::constants::TILE_WIDTH,
-        param_tile.get_height(),
-        param_tile.get_width());
+    check_default_tile(param, "SGD", "param");
 
     uint32_t total_tiles_to_process = padded_tensor_volume / tt::constants::TILE_HW;
 
