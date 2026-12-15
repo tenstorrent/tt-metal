@@ -106,3 +106,21 @@ Exact next step (a wake): `tail -n 3 tt-project/t1932/chain.state`.
   stage copied first (tree, two builds, weights: check what is there under /mnt/raid/smarton) or hand off with the
   new time. Code 137 or a hung job: one urgent note to Quad with the last 20 log lines; never stop a device job.
 - Clips stay on the box: /mnt/raid/smarton/fasth3-d30u08/t1932/out/a2/a2/s<seed>/{frames.yuv,audio.wav}.
+
+## State (05:30 PST 12-15, run 7660): done
+
+- The chain ended `END ok` at 05:25 PST: broker job 523 on yyz2-d30u08, 128 device seconds, rc 0 (box-hours row
+  booked by the kit); decode, pull, tracks and measure done. The measure on yyz2-c21u08 ran without the cpu lock
+  (Quad task #15905 held it), CPU only at nice 19 on 2 x 8 threads (`post.log` line 10).
+- Table: `python3 tt-project/t1932/rows1932.py table` (inputs in `/home/smarton/fasth3/data/t1932/meas/` and
+  `stats.jsonl`).
+- Rows, seed 42 (43, 44), line window 5.08-9.96 s, no codec: tip 0.516 (0.527, 0.483); before the repair 0.519
+  (0.476, 0.466); authors 0.557. Seed 42 through the codec 0.540 (before 0.521) against the authors' export 0.568.
+  First 5 s 0.428 (before 0.414; authors 0.511). Whole clip 0.520 (before 0.524; authors 0.589).
+- Seeds 43 and 44 speak the line at the start: own line window 0.479 (6 of 11 words) and 0.488 (9 of 11; before
+  0.551 with 11 of 11). Seed 42 on the tip has 23 words before the line (0 before the repair).
+- Start noise same as task 1808 on all three seeds; serving's device set; Flash ran without the voice split.
+- Sent (texts in `sent/`): the ROWS note and the `ROWS ..., times:` note (run 7660 progress), the reply to
+  ltx-rt-mac (note 45333b3318216b8a, waits for the Mac's daemon to fetch it) and the reply to sulphur (note
+  27df3f916050696d).
+- Nothing is left to do. The clips stay on yyz2-d30u08 under `/mnt/raid/smarton/fasth3-d30u08/t1932/out/a2/a2/s<seed>/`.

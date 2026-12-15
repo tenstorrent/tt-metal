@@ -1,2 +1,5 @@
 [chain1932 05:18:10 PST] kit run 1: code 75
 [chain1932 05:18:10 PST] END device job code 75: no post step
+[chain1932 05:21:46 PST] kit run 1: code 0
+[chain1932 05:25:33 PST] post try 1 (target rows 810): rc 0: [post1932 05:25:33 PST] END ok: decode pull tracks measure
+[chain1932 05:25:33 PST] END ok
