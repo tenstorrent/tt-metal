@@ -26,16 +26,6 @@ _INTS = {
     ttnn.int8: (torch.int8, -(2**7), 2**7 - 1),
 }
 _BLOCK_FLOATS = (ttnn.bfloat8_b, ttnn.bfloat4_b)
-MX_DTYPES = (
-    ttnn.mxfp8_e4m3,
-    ttnn.mxfp8_e5m2,
-    ttnn.mxfp6_e2m3,
-    ttnn.mxfp6_e3m2,
-    ttnn.mxfp4,
-    ttnn.mxint8,
-    ttnn.mxint4,
-    ttnn.mxint2,
-)
 
 
 def full_range_input(shape, dtype, seed=0, nan=True, negative_zero=True):
@@ -75,7 +65,7 @@ def full_range_input(shape, dtype, seed=0, nan=True, negative_zero=True):
         values = torch.randint(low, high + 1, shape, dtype=torch.int64)
         values.view(-1)[:2] = torch.tensor([low, high])
         return values.to(torch_dtype)
-    if dtype in _BLOCK_FLOATS or dtype in MX_DTYPES:
+    if dtype in _BLOCK_FLOATS or dtype in ttnn.MX_DTYPES:
         return torch.randn(shape, dtype=torch.float32)
     raise ValueError(f"no input for {dtype}")
 

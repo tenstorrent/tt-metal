@@ -2988,16 +2988,17 @@ def test_assign_mx_dtype_change_refused(input_dtype, output_dtype, device, expec
     "strategy", [ttnn.ShardStrategy.HEIGHT, ttnn.ShardStrategy.WIDTH, ttnn.ShardStrategy.BLOCK], ids=lambda s: s.name
 )
 def test_copy_mx_sharded(dtype, strategy, device):
-    """Copies an MX tensor from interleaved DRAM into L1 shards, from shards into another tensor with the same shards,
-    and from shards back to interleaved DRAM, as the copy docstring's Memory Support allows. Values come back
+    """Moves an MX tensor through the sharded memory configurations the copy docstring lists: from interleaved DRAM
+    into L1 shards, into another tensor with the same shards, into ND shards in L1 and then in DRAM, and back to
+    interleaved DRAM. Each step copies between different memory configurations but the second, and values come back
     exactly."""
     if not is_quasar():
         pytest.skip("MX dtypes are Quasar only")
     shape = (1, 1, 128, 128)
-    sharded = ttnn.create_sharded_memory_config(shape, core_grid=ttnn.CoreGrid(y=2, x=2), strategy=strategy)
     input_tensor = ttnn.from_torch(full_range_input(shape, dtype), dtype=dtype, layout=ttnn.TILE_LAYOUT, device=device)
     expected = ttnn.to_torch(input_tensor)
 
+    sharded = ttnn.create_sharded_memory_config(shape, core_grid=ttnn.CoreGrid(y=2, x=2), strategy=strategy)
     shards = ttnn.assign(input_tensor, memory_config=sharded)
     assert shards.memory_config() == sharded
     assert_exact(expected, ttnn.to_torch(shards))
@@ -3012,7 +3013,20 @@ def test_copy_mx_sharded(dtype, strategy, device):
     ttnn.copy(shards, other_shards)
     assert_exact(expected, ttnn.to_torch(other_shards))
 
-    output = ttnn.assign(other_shards, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+    l1_grid = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(1, 1))])
+    nd_l1 = ttnn.MemoryConfig(ttnn.BufferType.L1, ttnn.NdShardSpec(ttnn.Shape([1, 1, 64, 64]), l1_grid))
+    nd_l1_shards = ttnn.assign(other_shards, memory_config=nd_l1)
+    assert nd_l1_shards.memory_config() == nd_l1
+    assert_exact(expected, ttnn.to_torch(nd_l1_shards))
+
+    nd_dram = ttnn.MemoryConfig(
+        ttnn.BufferType.DRAM, ttnn.NdShardSpec(ttnn.Shape([1, 1, 64, 64]), make_full_dram_core_range_set(device))
+    )
+    nd_dram_shards = ttnn.assign(nd_l1_shards, memory_config=nd_dram)
+    assert nd_dram_shards.memory_config() == nd_dram
+    assert_exact(expected, ttnn.to_torch(nd_dram_shards))
+
+    output = ttnn.assign(nd_dram_shards, memory_config=ttnn.DRAM_MEMORY_CONFIG)
     assert output.memory_config() == ttnn.DRAM_MEMORY_CONFIG
     assert_exact(expected, ttnn.to_torch(output))
 
