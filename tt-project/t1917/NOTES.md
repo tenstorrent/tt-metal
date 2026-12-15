@@ -276,7 +276,7 @@ adapter fl2v v1.3 on both sides in the rows. Half-precision twin on a box with r
   `/home/smarton/fasth3-t1917/ref-fl107-s42-fp32` to `.../mirror/r4-fp32`). They pull block-ckpt.pt, forward*.pt and the
   logs at about 1.2 MB/s (R3's block state is 1.67 GB: about 23 min a pull; R4's 0.79 GB: about 11 min). R4's
   text-state.pt (sha256 33ae6974c92e0b78) is in `.../mirror/r4-fp32` too, so R4 can restart on another box with
-  `TEXT_STATE=` and no text encoder. They die with run 7547: a later run starts them again the same way.
+  `TEXT_STATE=` and no text encoder. They are detached and outlive run 7547 (each ends when forward03.pt is local or after 14 h); a later run only starts one again if its rc file exists and the run it mirrors still goes.
 - A restart from a mirrored block state works only when the forward's input is bit for bit the same (the key in
   block-ckpt.pt); else the rig starts that forward at block 0. forwardNN.pt files are taken as they are.
 - Lesson: a local `ttp detach` that touches no device waits on blx04's live stream unless it has `--step none`;
@@ -287,3 +287,34 @@ adapter fl2v v1.3 on both sides in the rows. Half-precision twin on a box with r
   yyz2-d35u02 is closed until about 19:30 PST, yyz2-d26u08 holds R4 fp32). Not started.
 - Times told (ROWS notes 16:1x and 16:24 PST): R3 forward 1 about 18:10 PST, R4 fp32 forward 1 about 17:35 PST, j2 rows
   about 17:15 PST. Obligation o942 progress recorded 16:24 PST (next by 18:24 PST).
+
+## 16:35 PST 12-14: run 7547, update 7550.2 (coordinator, 16:26 PST): no second R3 copy; R4's half-precision twin on yyz2-c31u02
+
+- Update 7550.2: no second copy of R3 continues (no box has whole free cores for one that could beat the
+  first copy to forward 1); the two whole free cores of yyz2-c31u02 go to R4's half-precision twin; the
+  saved state of R3 is copied off yyz2-c21u08 so that it can go on elsewhere.
+- yyz2-d35u02 copy (R3c): left with code 75 at 16:26:39 PST at block 10 of forward 1. Its block-ckpt.pt
+  stays at /mnt/raid/smarton/fasth3-d35u02/cpu1917/ref-lxr-fl-s44-bf16/ (ledger 10690, ends 12-16).
+  Serving told (note 7e8713a155569ba0, reply to d97bfa452d982bf0): nothing of ours there before 19:30 PST.
+- yyz2-c31u02 copy `t1917-r3d`: stopped 16:31 PST with `ttp detach --stop`; its transformer_ref fetch
+  (65 GB), model link, out folder and claim file removed (disk gate of the rig: 250 GB free; was 247).
+- R4 half-precision twin: remote detach `t1917-r4-bf16` on yyz2-c31u02 since 16:33:42 PST, pid 1856962,
+  T=/mnt/raid/smarton/fasth3-t1917/cpu1917, OUT=ref-fl107-s42-bf16, CPUS=0,3,32,35 THREADS=4
+  DTYPE=bfloat16 REQ=fl FRAMES=107 SEED=42 VSHIFT=6 LANE=/mnt/raid/smarton/fasth3-t1792/lane
+  VENV=/mnt/raid/smarton/fasth3-t1895/venv, inputs `$T/r4in/fl/{text-state.pt,ex4-prompt.txt,first.png,
+  last.png}` and `$T/r4in/noise-fl-s42` (copied from the project host stage
+  /home/smarton/fasth3/data/t1917/stage/d26, 13 files sha256 equal, text state 33ae6974c92e0b78 = R4
+  fp32's). The rig fetches the base `transformer` part and the fl2v v1.3 adapter with no token.
+  Check: `ttp detach --check --host yyz2-c31u02 --mirror <run dir> $T/detach/t1917-r4-bf16`.
+  To do once it runs: its start.json noise hashes against R4 fp32's (mirror/r4-fp32/start.json), its
+  seconds a block, a `ROWS per-forward read, times:` note with its forward 1 time.
+  Quad told (note 5ae9be9f6abaf3f2, reply to 28543d53c0fafac7): stops on Quad's word (`touch $T/stop`).
+- Mirrors keep going (`t1917-mir-r3b2`, `t1917-mir-r42`, logs and rc in tt-project/state/runs/7547/):
+  R3's block state is 1.67 GB, a pull takes about 23 min at 1.2 MB/s, so the copy off yyz2-c21u08 is
+  about every 25-30 min, not 15. If yyz2-c21u08 restarts: `relaunch1917.sh` there at once + times note.
+- R4 device side, not sent yet (one job of mine at a time, behind task 1916 and j2):
+  `fl2v=free fl 107 6.0` through job1917.sh. Missing on yyz2-d30u08: ex4-prompt.txt, first.png, last.png
+  (take them from stage/d26/in/fl with `ttp copy`, then give them as T1917_FL_PROMPT/FIRST/LAST absolute
+  paths); `$Q/in/cpu-fl107/forward00.pt` must not exist until all four forwards do (drive1917.py loads
+  four); the forward-1 row against R4 fp32's forward00.pt needs a `--cond-rows` option in cmpcpu1917.py
+  (no final-latent file yet; do not break watchr3.sh's use of it at about 18:10 PST).
