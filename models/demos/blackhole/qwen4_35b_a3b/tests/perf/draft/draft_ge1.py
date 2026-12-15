@@ -70,10 +70,11 @@ say("tables + draft weights loaded")
 
 if not args.cpu:
     import ttnn
+    from models.demos.blackhole.qwen4_35b_a3b.ttnn.draft.dev import close_dev, open_dev
     from models.demos.blackhole.qwen4_35b_a3b.ttnn.draft.dflash2 import DraftTT, build_tables
     from models.demos.blackhole.qwen4_35b_a3b.ttnn.draft.lockstep import run_lockstep, selector_lockstep
 
-    dev = ttnn.open_device(device_id=0)
+    dev = open_dev()
     emb_t = ttnn.from_torch(
         emb.to(torch.bfloat16),
         dtype=ttnn.bfloat16,
@@ -161,7 +162,7 @@ for g, grp in enumerate(args.groups.split(";")):
             e = np.mean([r["eq"] for r in res if r["group"] == g and r["rnd"] == rnd])
             say(f"group {g} round {rnd}: proposals equal on {e:.2f} of the live lanes; p={p}")
 if not args.cpu:
-    ttnn.close_device(dev)
+    close_dev(dev)
 
 eq = float(np.mean([r["eq"] for r in res]))
 pos = np.mean([r["pos_eq"] for r in res], 0).round(3).tolist()

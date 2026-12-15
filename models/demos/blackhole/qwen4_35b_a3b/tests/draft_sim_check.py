@@ -22,6 +22,7 @@ import torch
 
 import ttnn
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.draft.config import LANE_ROWS, DraftConfig
+from models.demos.blackhole.qwen4_35b_a3b.ttnn.draft.dev import close_dev, open_dev
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.draft.dflash2 import DraftTT, build_tables
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.draft.lockstep import run_lockstep, selector_lockstep
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.draft.mirror import DraftMirror
@@ -117,7 +118,7 @@ def main(argv=None):
         raw, CFG, a.tp, embed, head, dt=torch.float32
     )  # the exact algebra: what both bf16 programs approximate
     mir32.new_rings(B)
-    dev = ttnn.open_device(device_id=0)
+    dev = open_dev()
     per = CFG.vocab // a.tp
     if a.bench_path:
         embed = ttnn.from_torch(
@@ -236,7 +237,7 @@ def main(argv=None):
         adv = [int(x) for x in rng.integers(1, 9, B)]
         d5(p, adv)
         p = [p[u] + adv[u] for u in range(B)]
-    ttnn.close_device(dev)
+    close_dev(dev)
     ok = min(r["pcc"] for r in rec) >= 0.995
     print(
         f"SUMMARY sim=1 ke_sim rounds={len(rec)} hidden_pcc_min={min(r['pcc'] for r in rec):.5f} proposals_equal={sum(bool(r['eq']) for r in rec)}/{len(rec)} device_walk_equal={sum(bool(r.get('eq_dev')) for r in rec)}/{len(rec)} {'PASS' if ok else 'FAIL'} {time.time() - t0:.0f}s"
