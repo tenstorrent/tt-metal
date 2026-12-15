@@ -885,6 +885,99 @@ def test_decorators_and_defaults_keep_definition_order():
     )
 
 
+def test_parameter_default_keeps_a_loader():
+    assert (
+        statements(
+            """
+        from importlib import import_module
+        def fetch(loader=import_module):
+            return loader("models")
+        """,
+            _TTNN,
+        )
+        == ["loader('models')"]
+    )
+    assert (
+        statements(
+            """
+        from importlib import import_module
+        def fetch(loader=import_module, /):
+            return loader("models")
+        """,
+            _TTNN,
+        )
+        == ["loader('models')"]
+    )
+    assert (
+        statements(
+            """
+        from importlib import import_module
+        def fetch(*, loader=import_module):
+            return loader("models")
+        """,
+            _TTNN,
+        )
+        == ["loader('models')"]
+    )
+    assert (
+        statements(
+            """
+        from importlib import import_module
+        fetch = lambda loader=import_module: loader("models")
+        """,
+            _TTNN,
+        )
+        == ["loader('models')"]
+    )
+    assert (
+        statements(
+            """
+        from importlib import import_module
+        def fetch(loader=import_module if flag else fallback):
+            return loader("models")
+        """,
+            _TTNN,
+        )
+        == ["loader('models')"]
+    )
+    assert (
+        statements(
+            """
+        load = str
+        def fetch(loader=load):
+            return loader("models")
+
+        from importlib import import_module as load
+        """,
+            _TTNN,
+        )
+        == []
+    )
+    assert (
+        statements(
+            """
+        from importlib import import_module as load
+        def fetch(load=other):
+            return load("models")
+        """,
+            _TTNN,
+        )
+        == []
+    )
+    assert (
+        statements(
+            """
+        from importlib import import_module
+        def fetch(loader=import_module):
+            loader = fallback
+            return loader("models")
+        """,
+            _TTNN,
+        )
+        == []
+    )
+
+
 def test_relative_dynamic_imports_use_loader_arguments():
     assert statements('__import__("tests", globals(), level=1)', _MODELS, package="models.sub") == []
     assert statements('__import__("tests", level=2)', _MODELS, package="models") == []
@@ -1588,6 +1681,74 @@ def test_empty_comprehension_keeps_a_loader():
     assert statements('[importlib.import_module("models") for item in items]', _TTNN) == [
         "importlib.import_module('models')"
     ]
+
+
+def test_generator_body_sees_a_later_loader():
+    assert (
+        statements(
+            """
+        load = str
+        pending = (load("models") for _ in (0,))
+        from importlib import import_module as load
+        next(pending)
+        """,
+            _TTNN,
+        )
+        == ["load('models')"]
+    )
+    assert (
+        statements(
+            """
+        load = str
+        pending = (item for item in load("models"))
+        from importlib import import_module as load
+        """,
+            _TTNN,
+        )
+        == []
+    )
+    assert (
+        statements(
+            """
+        load = str
+        pending = (item for _ in (0,) for item in load("models"))
+        from importlib import import_module as load
+        """,
+            _TTNN,
+        )
+        == ["load('models')"]
+    )
+    assert (
+        statements(
+            """
+        from importlib import import_module as load
+        pending = (load("models") for load in items)
+        """,
+            _TTNN,
+        )
+        == []
+    )
+    assert (
+        statements(
+            """
+        load = str
+        values = [load("models") for _ in (0,)]
+        from importlib import import_module as load
+        """,
+            _TTNN,
+        )
+        == []
+    )
+    assert (
+        statements(
+            """
+        from importlib import import_module as load
+        pending = (lambda: load("models") for _ in (0,))
+        """,
+            _TTNN,
+        )
+        == ["load('models')"]
+    )
 
 
 def test_next_iteration_sees_a_loader_bound_in_the_loop():

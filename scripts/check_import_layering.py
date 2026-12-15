@@ -447,6 +447,8 @@ class _ImportCollector(ast.NodeVisitor):
         self._finally_joining = None
         # A break or continue has left this straight-line path.
         self._terminated = False
+        # Kinds a default captured at the def, keyed by the function or lambda node.
+        self._default_kinds = {}
 
     def _add(self, lineno, package, statement):
         if self.cell is None:
@@ -545,10 +547,8 @@ class _ImportCollector(ast.NodeVisitor):
         self.scope = self.scope.parent
 
     def _visit_signature(self, node):
+        self._default_kinds[node] = self._capture_default_kinds(node.args)
         args = node.args
-        for default in [*args.defaults, *args.kw_defaults]:
-            if default is not None:
-                self.visit(default)
         for arg in [*args.posonlyargs, *args.args, *args.kwonlyargs, args.vararg, args.kwarg]:
             if arg is not None and arg.annotation is not None:
                 self.visit(arg.annotation)
@@ -556,10 +556,25 @@ class _ImportCollector(ast.NodeVisitor):
         if returns is not None:
             self.visit(returns)
 
-    def _bind_arguments(self, args):
+    def _capture_default_kinds(self, args):
+        # Defaults run at the def, so a parameter can still be that loader.
+        kinds = {}
+        positional = [*args.posonlyargs, *args.args]
+        first_default = len(positional) - len(args.defaults)
+        for arg, default in zip(positional[first_default:], args.defaults):
+            kinds[arg.arg] = self._visit_value_kind(default)
+        for arg, default in zip(args.kwonlyargs, args.kw_defaults):
+            if default is not None:
+                kinds[arg.arg] = self._visit_value_kind(default)
+        return kinds
+
+    def _bind_arguments(self, node):
+        # A default can capture a loader. A parameter with no default stays unknown.
+        kinds = self._default_kinds.get(node, {})
+        args = node.args
         for arg in [*args.posonlyargs, *args.args, *args.kwonlyargs, args.vararg, args.kwarg]:
             if arg is not None:
-                self._bind(arg.arg, "")
+                self._bind(arg.arg, kinds.get(arg.arg, ""))
 
     def _overlay_snapshot(self):
         merged = {}
@@ -651,14 +666,17 @@ class _ImportCollector(ast.NodeVisitor):
         self._anchor = defined_in
         self._terminated = False
         try:
-            self._push("function")
-            self._bind_arguments(node.args)
-            if isinstance(node, ast.Lambda):
-                self.visit(node.body)
+            if isinstance(node, ast.GeneratorExp):
+                self._visit_deferred_generator(node)
             else:
-                for statement in node.body:
-                    self.visit(statement)
-            self._flush(self.scope)
+                self._push("function")
+                self._bind_arguments(node)
+                if isinstance(node, ast.Lambda):
+                    self.visit(node.body)
+                else:
+                    for statement in node.body:
+                        self.visit(statement)
+                self._flush(self.scope)
         finally:
             if self.scope is not defined_in:
                 self._pop()
@@ -671,10 +689,12 @@ class _ImportCollector(ast.NodeVisitor):
             self._terminated = saved_terminated
 
     def _flush(self, scope):
-        pending = scope.deferred
-        scope.deferred = []
-        for defined_in, node, cell, snapshot, bindings in pending:
-            self._analyze_deferred(defined_in, node, cell, snapshot, bindings)
+        # A generator body can defer a nested callable onto this scope during the flush.
+        while scope.deferred:
+            pending = scope.deferred
+            scope.deferred = []
+            for defined_in, node, cell, snapshot, bindings in pending:
+                self._analyze_deferred(defined_in, node, cell, snapshot, bindings)
 
     def _finish(self):
         self._flush(self.scope)
@@ -1438,7 +1458,25 @@ class _ImportCollector(ast.NodeVisitor):
     visit_ListComp = _comprehension
     visit_SetComp = _comprehension
     visit_DictComp = _comprehension
-    visit_GeneratorExp = _comprehension
+
+    def visit_GeneratorExp(self, node):
+        # The leftmost iterable runs now. The rest runs when the generator is consumed.
+        if node.generators:
+            self.visit(node.generators[0].iter)
+        self._defer(node)
+
+    def _visit_deferred_generator(self, node):
+        self._push("comp")
+        for index, generator in enumerate(node.generators):
+            for name in _target_names(generator.target):
+                self._bind(name, "")
+            if index:
+                self.visit(generator.iter)
+            for condition in generator.ifs:
+                true_state, _false_state = self._condition_states(condition)
+                self._restore_state(true_state)
+        self.visit(node.elt)
+        self._flush(self.scope)
 
     def _visit_in_child(self, statements):
         # Timed code runs in a function: it can read kernel bindings, but its assignments stay local.
