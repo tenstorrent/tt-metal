@@ -62,6 +62,7 @@ void kernel_main() {
     constexpr uint32_t NUM_BLOCKS = get_named_compile_time_arg_val("num_blocks");
     constexpr bool PROF = get_named_compile_time_arg_val("prof") != 0;
     constexpr bool PREFETCH = get_named_compile_time_arg_val("prefetch") != 0;
+    constexpr uint32_t BATCHES = get_named_compile_time_arg_val("batches");  // work_queue.hpp; 0: none
     // slots: 2 waits for a gate / up block's room, 3 queue takes, 4 weight reads, 5 row id reads, 6 waits for x room,
     // 7 x gathers, 8 units, 9 row tiles, 10 unit_tiles
     expert_prof::Counters<PROF> pc;
@@ -86,14 +87,14 @@ void kernel_main() {
     cbqueue.reserve_back(1);
     const uint32_t slots_l1 = cbqueue.get_write_ptr();
     if (dealer) {
-        work_queue::clear_slots(slots_l1, num_cores);
+        work_queue::clear_slots(slots_l1, num_cores, BATCHES);
     }
 
-    // routing tables: counts [G], offsets [G], local -> global ids [E]; then per local expert rows, first row, tiles;
-    // then this core's work queue box (2 records)
+    // routing tables: counts [G], offsets [G], local -> global ids [E]; then per local expert rows, first row, tiles,
+    // batch; then this core's work queue box (2 records)
     cbrouting.reserve_back(1);
     const uint32_t routing_l1 = cbrouting.get_write_ptr();
-    const uint32_t box_l1 = routing_l1 + 6 * routing_stride;
+    const uint32_t box_l1 = routing_l1 + 7 * routing_stride;
     work_queue::Client client(get_noc_addr(dealer_x, dealer_y, slots_l1), me, box_l1);
     const auto table = [&](uint32_t i) {
         return reinterpret_cast<volatile tt_l1_ptr uint32_t*>(routing_l1 + i * routing_stride);
@@ -112,8 +113,11 @@ void kernel_main() {
     uint32_t* expert_rows = reinterpret_cast<uint32_t*>(routing_l1 + 3 * routing_stride);
     uint32_t* expert_first = reinterpret_cast<uint32_t*>(routing_l1 + 4 * routing_stride);
     uint32_t* expert_tiles = reinterpret_cast<uint32_t*>(routing_l1 + 5 * routing_stride);
+    uint32_t* expert_batch = reinterpret_cast<uint32_t*>(routing_l1 + 6 * routing_stride);
     for (uint32_t e = 0; e < num_experts; ++e) {
         const uint32_t g = global_id[e];
+        // batches: the global experts split into BATCHES equal ranges (e.g. one per head)
+        expert_batch[e] = BATCHES > 0 && g < num_global_experts ? g / (num_global_experts / BATCHES) : 0;
         const uint32_t c = g < num_global_experts ? counts[g] : 0;
         const uint32_t first = g < num_global_experts ? offsets[g] : 0;
         const uint32_t room = first < out_rows ? out_rows - first : 0;  // rows past the output are dropped
@@ -123,8 +127,10 @@ void kernel_main() {
         expert_first[e] = first;
         expert_tiles[e] = (rows + 31) >> 5;
     }
-    work_queue::Units<unit_tiles> queue(expert_tiles, num_experts);
-    // one unit page each for the compute and writer kernels: local expert, first output row, row tiles, valid rows
+    work_queue::Units<unit_tiles> queue(
+        expert_tiles, num_experts, BATCHES > 0 ? expert_batch : nullptr, BATCHES > 0 ? BATCHES : 1);
+    // one unit page each for the compute and writer kernels: local expert, first output row, row tiles, valid rows,
+    // batch
     const auto hand_on = [&](uint32_t e, uint32_t first, uint32_t mt, uint32_t rows) {
         cbplan.reserve_back(1);
         cbplanw.reserve_back(1);
@@ -136,6 +142,7 @@ void kernel_main() {
             page[1] = first;
             page[2] = mt;
             page[3] = rows;
+            page[4] = mt > 0 ? expert_batch[e] : 0;
         }
         asm volatile("fence" ::: "memory");  // the page's stores reach L1 before it is handed on
         cbplan.push_back(1);
@@ -171,6 +178,20 @@ void kernel_main() {
     if (dealer) {
         hand_on(0, 0, 0, 0);  // no units here
         work_queue::deal(slots_l1, num_cores, box_l1, work_queue::count_units<unit_tiles>(expert_tiles, num_experts));
+        if constexpr (BATCHES > 0) {
+            // each batch's rows all written: slot 11 + b (b < 4) the time from the kernel start (profiling)
+            uint32_t units[BATCHES > 0 ? BATCHES : 1];
+            for (uint32_t b = 0; b < BATCHES; ++b) {
+                units[b] = work_queue::count_units<unit_tiles>(expert_tiles, num_experts, expert_batch, b);
+            }
+            work_queue::wait_batches(slots_l1, num_cores, units, BATCHES, [&](uint32_t b) {
+                if constexpr (PROF) {
+                    if (b < 4) {
+                        pc.c[11 + b] = expert_prof::now() - pc.c[0];
+                    }
+                }
+            });
+        }
         pc.end();
         if constexpr (PROF) {
             EXPERT_PROF_EMIT(pc);

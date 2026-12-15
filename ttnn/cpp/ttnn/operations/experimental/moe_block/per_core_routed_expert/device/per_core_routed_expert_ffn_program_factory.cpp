@@ -51,9 +51,12 @@ constexpr uint32_t CB_OUT = tt::CBIndex::c_16;
 // valid rows.
 constexpr uint32_t UNIT_PAGE_BYTES = 64;
 constexpr uint32_t UNIT_PAGES = 4;
-// The work queue's records (work_queue.hpp): the dealer's slots (a request and a reply per core) and each core's box.
+// The work queue's records (work_queue.hpp): the dealer's slots (a request and a reply per core), then a counter
+// record per batch.
 constexpr uint32_t QUEUE_RECORD_BYTES = 16;
-uint32_t queue_bytes(uint32_t num_cores) { return tt::round_up(2 * num_cores * QUEUE_RECORD_BYTES, 64); }
+uint32_t queue_bytes(uint32_t num_cores, uint32_t batches) {
+    return tt::round_up((2 * num_cores + batches) * QUEUE_RECORD_BYTES, 64);
+}
 
 // The reader reads a unit's row ids from a 64-byte aligned start.
 uint32_t row_ids_bytes(uint32_t unit_tiles) { return tt::round_up(unit_tiles * TILE * 4 + 128, 64); }
@@ -63,6 +66,8 @@ constexpr uint32_t OPT_PROF = 1;      // per-core cycle counters (expert_prof.hp
 constexpr uint32_t OPT_PREFETCH = 2;  // the reader takes the next unit early and gathers its x rows meanwhile
 constexpr uint32_t OPT_PROF_FINE = 4;  // with OPT_PROF: per dest acquire matmul / activation / pack times (pipe drains)
 constexpr uint32_t OPT_UNIT_CAP_SHIFT = 8;  // bits 8-15: row tiles per unit at most (0: as many as L1 holds)
+constexpr uint32_t OPT_RESERVE_ROWS_SHIFT = 16;  // bits 16-19: grid rows left out (from the last), for other work
+constexpr uint32_t OPT_BATCHES_SHIFT = 24;  // bits 24-27: units dealt in batches of global experts (work_queue.hpp)
 
 }  // namespace
 
@@ -111,12 +116,21 @@ tt::tt_metal::ProgramDescriptor PerCoreRoutedExpertFfnProgramFactory::create_des
     const tt::DataFormat weight_format = tt::tt_metal::datatype_to_dataformat_converter(t.gate_proj.dtype());
     const uint32_t weight_tile_bytes = tt::tile_size(weight_format);
 
-    // Routing scratch: counts [G], offsets [G], ids [E], then per local expert rows, first row, row tiles; then the
-    // core's work queue box (2 records).
+    // Routing scratch: counts [G], offsets [G], ids [E], then per local expert rows, first row, row tiles, batch; then
+    // the core's work queue box (2 records).
     const uint32_t routing_stride = tt::round_up(std::max(num_global_experts, num_experts) * 4, 64);
-    const uint32_t routing_bytes = 6 * routing_stride + 64;
+    const uint32_t routing_bytes = 7 * routing_stride + 64;
 
-    const auto grid = device->compute_with_storage_grid_size();
+    const uint32_t batches = (options >> OPT_BATCHES_SHIFT) & 0xF;
+    TT_FATAL(
+        batches == 0 || num_global_experts % batches == 0,
+        "MOE_EXPERT_OPTS batches {} must divide the {} global experts",
+        batches,
+        num_global_experts);
+    const auto full_grid = device->compute_with_storage_grid_size();
+    const uint32_t reserve_rows = (options >> OPT_RESERVE_ROWS_SHIFT) & 0xF;
+    TT_FATAL(reserve_rows < full_grid.y, "MOE_EXPERT_OPTS leaves out {} of {} grid rows", reserve_rows, full_grid.y);
+    const CoreCoord grid(full_grid.x, full_grid.y - reserve_rows);
     const uint32_t num_cores = grid.x * grid.y;
 
     // Row tiles per unit: the most (up to MAX_UNIT_TILES) whose circular buffers fit in L1.
@@ -129,7 +143,7 @@ tt::tt_metal::ProgramDescriptor PerCoreRoutedExpertFfnProgramFactory::create_des
                + 1ull * unit_tiles * block_tiles * BF16_TILE_BYTES     // hidden
                + 1ull * unit_tiles * d_tiles * FP32_TILE_BYTES         // partials
                + 2ull * d_tiles * BF16_TILE_BYTES                      // output rows
-               + plan_bytes + routing_bytes + row_ids_bytes(unit_tiles) + queue_bytes(num_cores);
+               + plan_bytes + routing_bytes + row_ids_bytes(unit_tiles) + queue_bytes(num_cores, batches);
     };
     const uint32_t l1_free = l1_free_bytes(t);
     const uint64_t l1_budget = l1_free > L1_MARGIN ? l1_free - L1_MARGIN : 0;
@@ -166,7 +180,7 @@ tt::tt_metal::ProgramDescriptor PerCoreRoutedExpertFfnProgramFactory::create_des
     add_cb(CB_OUT, 2 * d_tiles, tt::DataFormat::Float16_b, BF16_TILE_BYTES);
     add_cb(CB_PLAN, UNIT_PAGES, tt::DataFormat::UInt32, UNIT_PAGE_BYTES);
     add_cb(CB_PLAN_WRITER, UNIT_PAGES, tt::DataFormat::UInt32, UNIT_PAGE_BYTES);
-    add_cb(CB_QUEUE, 1, tt::DataFormat::UInt32, queue_bytes(num_cores));
+    add_cb(CB_QUEUE, 1, tt::DataFormat::UInt32, queue_bytes(num_cores, batches));
     const CoreCoord dealer_core = device->worker_core_from_logical_core(CoreCoord(0, 0));
     add_cb(CB_ROUTING, 1, tt::DataFormat::UInt32, routing_bytes);
     add_cb(CB_ROW_IDS, 1, tt::DataFormat::UInt32, row_ids_bytes(unit_tiles));
@@ -211,6 +225,7 @@ tt::tt_metal::ProgramDescriptor PerCoreRoutedExpertFfnProgramFactory::create_des
         {"prof", (options & OPT_PROF) != 0 ? 1u : 0u},
         {"prefetch", (options & OPT_PREFETCH) != 0 ? 1u : 0u},
         {"prof_fine", (options & OPT_PROF_FINE) != 0 ? 1u : 0u},
+        {"batches", batches},
     };
 
     // Without x_row_index its accessor slot holds x's args and its address 0 (never read).

@@ -14,6 +14,7 @@
 #include "api/core_local_mem.h"
 #include "api/tensor/noc_traits.h"
 #include "expert_prof.hpp"
+#include "work_queue.hpp"
 
 void kernel_main() {
     constexpr uint32_t cb_down = get_named_compile_time_arg_val("cb_down");
@@ -39,16 +40,23 @@ void kernel_main() {
     // slots: 2 waits for a unit page, 3 waits for a down block's room, 4 down reads, 5 waits for output rows,
     // 6 output writes
     expert_prof::Counters<PROF> pc;
+    constexpr uint32_t BATCHES = get_named_compile_time_arg_val("batches");
+    constexpr uint32_t dealer_x = get_named_compile_time_arg_val("dealer_x");
+    constexpr uint32_t dealer_y = get_named_compile_time_arg_val("dealer_y");
+    constexpr uint32_t num_cores = get_named_compile_time_arg_val("num_cores");
 
     Noc noc;
     CircularBuffer cbdn(cb_down), cbo(cb_out), cbplan(cb_plan);
+    // the dealer's batch counters (work_queue.hpp): cb_queue sits at the same L1 address on every core
+    const uint32_t done_l1 =
+        CircularBuffer(get_named_compile_time_arg_val("cb_queue")).get_write_ptr() + work_queue::done_offset(num_cores);
     while (true) {
         pc.mark();
         cbplan.wait_front(1);
         pc.add(2);
         invalidate_l1_cache();  // the unit page was written by the reader (another RISC)
         volatile tt_l1_ptr uint32_t* unit = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(cbplan.get_read_ptr());
-        const uint32_t e = unit[0], first = unit[1], mt = unit[2], rows = unit[3];
+        const uint32_t e = unit[0], first = unit[1], mt = unit[2], rows = unit[3], batch = unit[4];
         cbplan.pop_front(1);
         if (mt == 0) {
             break;
@@ -80,6 +88,14 @@ void kernel_main() {
             cbo.pop_front(d_tiles);
             pc.add(6);
         }
+        if constexpr (BATCHES > 0) {
+            // the unit's rows have landed (write barrier above): count it on the dealer
+            noc_semaphore_inc(
+                get_noc_addr(dealer_x, dealer_y, done_l1 + batch * work_queue::kRecordBytes), 1);
+        }
+    }
+    if constexpr (BATCHES > 0) {
+        noc_async_atomic_barrier();
     }
     pc.end();
     if constexpr (PROF) {
