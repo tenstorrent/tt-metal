@@ -6,6 +6,7 @@
 #   3. first frames against the start picture (h3_clip_measures.py, tip tree) on the u00 clips -> first_frames.jsonl
 #   4. background stability of each arm against the full recipe's clip of the same seed (h3_bg_stability.py --pair,
 #      u00 clips) -> bg.jsonl
+#   -> shim1936.sh (the owner's agent's shim.py on the k25 and rawwin files) -> shim.txt -> table1936.py
 #   fasth3-cpu bash measure1936.sh [<Q>]
 set -u
 Q=${1:-/home/smarton/fasth3/data/t1936}; R=/home/smarton/fasth3/tt-metal; PY=$R/python_env/bin/python
@@ -35,5 +36,13 @@ for s in 42 43 44; do
   done
   $TTP progress report result --key "t1936-bg-$s" "background stability rows, seed $s" >/dev/null 2>&1
 done
+# the masked lossless windows (as the lane's post1936.py makes them) and shim.py on them and on the k25 exports:
+# the rule's sweater, mouth and wall figures (RULE.txt, line of 12:35 PST 12-15)
+for a in "${A[@]}"; do
+  n=${a%%=*}; [ -e "$D/$n-rawwin.mp4" ] && continue
+  PYTHONPATH="$K/box:$K:$R/tt-project/t1923/box:$R/tt-project/t1927/box" $PY -c 'import sys, post1936; post1936.rawwin(*sys.argv[1:4])' "$n" "${a#*=}" "$D" || echo "T1936 RAWWIN FAIL $n"
+done
+bash "$K/shim1936.sh" "$D"
+$TTP progress report result --key t1936-shim "shim.py lines of $(wc -l < "$D/shim.txt" 2>/dev/null) files" >/dev/null 2>&1
 echo "T1936 MEASURE done rows $(wc -l < "$D/measures.jsonl") bg $(wc -l < "$D/bg.jsonl" 2>/dev/null)"
 $PY -I "$R/tt-project/t1936/table1936.py" "$D" > "$D/table.txt" 2>&1; echo "T1936 TABLE rc $? ($D/table.txt)"
