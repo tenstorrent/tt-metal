@@ -44,7 +44,7 @@ FORCE_INLINE volatile uint32_t* noc_cmd_buf_base(uint32_t niu, uint32_t buf) {
 }
 
 // Initializes posted writer (write_reg_cmd_buf) and 32-bit atomic SENT increment writer (write_at_cmd_buf) on `niu`.
-__attribute__((noinline)) inline void noc_init_stream_niu(uint32_t niu) {
+__attribute__((noinline)) __attribute__((noinline, optimize("Os"))) inline void noc_init_stream_niu(uint32_t niu) {
     // Posted unicast writer on write_reg_cmd_buf for CMD_STREAM Tensix L1 payloads (same VC as write_at_cmd_buf).
     volatile uint32_t* const wr_cb = noc_cmd_buf_base(niu, write_reg_cmd_buf);
     while (wr_cb[(NOC_CMD_CTRL - NOC_REGS_START_ADDR) >> 2] != NOC_CTRL_STATUS_READY);
@@ -68,7 +68,7 @@ __attribute__((noinline)) inline void noc_init_stream_niu(uint32_t niu) {
 // Readies the NoC for this kernel. Sets both NIU modes to `noc2axi_niu_mask` as tt-metal's DRISC firmware does at its
 // boot (experimental/drisc_mode.h, "Who sets the mode"); the seat's NIU is one that layout leaves in stream mode
 // (bank_seats). The kernel writes NIU_CFG_0 nowhere else.
-inline void noc_boot(uint8_t noc2axi_niu_mask) {
+__attribute__((noinline, optimize("Os"))) inline void noc_boot(uint8_t noc2axi_niu_mask) {
     // Per-trid outstanding counts survive kernel relaunch, and an earlier kernel's multicast (one send, N acks)
     // leaves them nonzero.
     noc_clear_outstanding_req_cnt(noc_index, NOC_CLEAR_OUTSTANDING_REQ_MASK);

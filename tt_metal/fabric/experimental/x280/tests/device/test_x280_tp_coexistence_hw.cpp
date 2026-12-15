@@ -347,6 +347,185 @@ struct TpValidationHarness {
     }
 };
 
+// Byte-exact KRowMajor harness sized so sole chunk = 40 KB (5 rows * 4 recv * 2 KB -> 2-slot 48 KB sole plan with
+// wait_posted_depart) and shared chunk = 24 KB (3+2 row split). Exercises krow_switch_plan() sole <-> shared live.
+struct TpKRowValidationHarness {
+    static constexpr uint32_t kKRowRecvPerBank = 4;
+    static constexpr uint32_t kKRowKBlockWTiles = 5;
+    static constexpr uint32_t kKRowNPerRecvTiles = 1;
+    static constexpr uint32_t kKRowRingDepthPages = 4;
+
+    distributed::MeshDevice& mesh_device;
+    uint32_t num_banks = 0;
+    uint32_t ring_size = 0;
+    uint32_t page_bytes = 0;
+    std::vector<std::pair<uint32_t, CoreRangeSet>> bank_to_receivers;
+    std::vector<CoreCoord> receiver_order;  // ring_pos -> core
+    std::vector<uint32_t> recv_bank_id;
+    std::vector<uint32_t> recv_local_idx;
+    std::optional<experimental::PrefetcherPipeSpace> space;
+    std::vector<experimental::PrefetcherPipe> pipes;
+    std::optional<MeshTensor> weight;
+
+    explicit TpKRowValidationHarness(distributed::MeshDevice& md) : mesh_device(md) {
+        num_banks = mesh_device.dram_grid_size().x;
+        ring_size = num_banks * kKRowRecvPerBank;
+        const uint32_t tile_bytes = tile_size(DataType::BFLOAT16);
+        page_bytes = kKRowKBlockWTiles * kKRowNPerRecvTiles * tile_bytes;
+
+        const CoreCoord grid = mesh_device.compute_with_storage_grid_size();
+        TT_FATAL(grid.x * grid.y >= ring_size, "Need at least {} worker cores", ring_size);
+
+        // Contiguous per-bank mapping: ring_pos = b * kKRowRecvPerBank + r (matches WIDTH_SHARDED KRowMajor layout).
+        receiver_order.resize(ring_size);
+        recv_bank_id.resize(ring_size);
+        recv_local_idx.resize(ring_size);
+        CoreRangeSet receiver_domain;
+        bank_to_receivers.reserve(num_banks);
+        for (uint32_t b = 0; b < num_banks; ++b) {
+            std::vector<CoreRange> ranges;
+            for (uint32_t r = 0; r < kKRowRecvPerBank; ++r) {
+                const uint32_t ring_pos = b * kKRowRecvPerBank + r;
+                const CoreCoord core{ring_pos % grid.x, ring_pos / grid.x};
+                receiver_order[ring_pos] = core;
+                recv_bank_id[ring_pos] = b;
+                recv_local_idx[ring_pos] = r;
+                ranges.emplace_back(core, core);
+            }
+            CoreRangeSet bank_set(ranges);
+            receiver_domain = receiver_domain.merge(bank_set);
+            bank_to_receivers.emplace_back(b, std::move(bank_set));
+        }
+
+        space.emplace(experimental::CreatePrefetcherPipeSpace(
+            mesh_device.mesh_command_queue(0),
+            experimental::PrefetcherPipeSpaceConfig{
+                .sender_cores = {},
+                .num_dram_senders = num_banks,
+                .receiver_domain = receiver_domain,
+                .ring_size = page_bytes * kKRowRingDepthPages,
+                .max_receivers_per_pipe = kKRowRecvPerBank,
+                .buffer_type = BufferType::L1}));
+        pipes = experimental::CreatePrefetcherPipesForTensorPrefetcher(
+            *space, bank_to_receivers, /*support_multi_receiver_shards=*/true);
+
+        const uint32_t k_elems = ring_size * kKRowKBlockWTiles * kTileDim;
+        const uint32_t n_per_recv_elems = kKRowNPerRecvTiles * kTileDim;
+        const uint32_t n_per_bank_elems = kKRowRecvPerBank * n_per_recv_elems;
+        const uint32_t n_elems = num_banks * n_per_bank_elems;
+
+        ShardSpec shard_spec(
+            CoreRangeSet(CoreRange({0, 0}, {num_banks - 1, 0})),
+            {k_elems, n_per_bank_elems},
+            ShardOrientation::ROW_MAJOR);
+        TensorLayout layout(
+            DataType::BFLOAT16,
+            PageConfig(Layout::TILE),
+            MemoryConfig(TensorMemoryLayout::WIDTH_SHARDED, BufferType::DRAM, shard_spec));
+        TensorSpec spec(Shape{k_elems, n_elems}, layout);
+        weight.emplace(MeshTensor::allocate_on_device(mesh_device, spec));
+
+        const size_t total_elems = static_cast<size_t>(k_elems) * n_elems;
+        std::vector<bfloat16> host_vals(total_elems);
+        for (size_t i = 0; i < total_elems; ++i) {
+            const uint16_t bits = static_cast<uint16_t>(0x3F80u ^ ((i * 2654435761u) & 0x03FFu));
+            host_vals[i] = std::bit_cast<bfloat16>(bits);
+        }
+        auto host_tensor = HostTensor::from_vector(std::move(host_vals), spec);
+        mesh_device.mesh_command_queue(0).enqueue_write_tensor(host_tensor, *weight);
+        distributed::Finish(mesh_device.mesh_command_queue(0));
+    }
+
+    std::vector<std::reference_wrapper<const experimental::PrefetcherPipe>> pipe_refs() const {
+        return {pipes.begin(), pipes.end()};
+    }
+
+    void run_validated_prefetch(uint32_t num_layers = 6) {
+        std::vector<experimental::PrefetcherPipeParamName> pipe_names;
+        std::vector<experimental::PrefetcherPipeParameter> pipe_params;
+        ProgramRunArgs run_args;
+        for (size_t i = 0; i < pipes.size(); ++i) {
+            experimental::PrefetcherPipeParamName name{fmt::format("pipe_{}", i)};
+            pipe_names.push_back(name);
+            pipe_params.push_back(experimental::PrefetcherPipeParameter{
+                .unique_id = name,
+                .receivers = pipes[i].receiver_cores(),
+                .ring_size = pipes[i].ring_size(),
+                .entry_size = page_bytes});
+            run_args.advanced_options.prefetcher_pipe_args.emplace(
+                name, experimental::PrefetcherPipeArgument{pipes[i]});
+        }
+
+        const TensorParamName source_name{"source_tensor"};
+        const ScratchpadSpecName scratch_name{"expected"};
+        KernelSpec receiver{.unique_id = KernelSpecName{"receiver"}, .source = std::filesystem::path{kValidatorKernel}};
+        receiver.tensor_bindings = {{.tensor_parameter_name = source_name, .accessor_name = "source_tensor"}};
+        receiver.scratchpad_bindings = {{.scratchpad_spec_name = scratch_name, .accessor_name = "expected"}};
+        receiver.advanced_options.prefetcher_pipe_bindings = {
+            {.pipe_parameter_names = pipe_names, .accessor_name = "in"}};
+        receiver.compile_time_args = {
+            {"num_layers", num_layers},
+            {"num_blocks", ring_size},
+            {"print_stride", 0u},
+            {"streaming", 0u},
+            {"compare_word_stride", 1u}};
+        receiver.compile_time_array_args = {{"listed_groups", std::vector<uint32_t>{0u}}};
+        receiver.runtime_arg_schema.runtime_arg_names = {
+            "bank_id",
+            "recv_idx_in_bank",
+            "k_block_w_tiles",
+            "total_n_tiles",
+            "n_per_recv_tiles",
+            "n_col_start",
+            "lead_block"};
+        receiver.hw_config = DataMovementHardwareConfig{
+            .config_1xx = DataMovementHardwareConfig::DataMovement1XXConfig{
+                .processor = DataMovementProcessor::RISCV_0, .noc = NOC::NOC_0}};
+
+        ProgramSpec spec{
+            .name = "x280_tp_coex_validator_krow",
+            .kernels = {std::move(receiver)},
+            .scratchpads = {{.unique_id = scratch_name, .size_per_node = page_bytes}},
+            .tensor_parameters = {{.unique_id = source_name, .spec = weight->tensor_spec()}},
+            .work_units =
+                {{.name = "receiver_wu",
+                  .kernels = {KernelSpecName{"receiver"}},
+                  .target_nodes = experimental::GetPrefetcherPipeReceiverCores(pipe_refs())}},
+            .advanced_options = {.prefetcher_pipe_parameters = std::move(pipe_params)}};
+
+        Program program(mesh_device, spec);
+        ProgramRunArgs::KernelRunArgs kernel_args{.kernel = KernelSpecName{"receiver"}};
+        const uint32_t total_n_tiles = ring_size * kKRowNPerRecvTiles;
+        for (uint32_t pos = 0; pos < ring_size; ++pos) {
+            AddRuntimeArgsForNode(
+                kernel_args.runtime_arg_values,
+                receiver_order[pos],
+                {{"bank_id", recv_bank_id[pos]},
+                 {"recv_idx_in_bank", recv_local_idx[pos]},
+                 {"k_block_w_tiles", kKRowKBlockWTiles},
+                 {"total_n_tiles", total_n_tiles},
+                 {"n_per_recv_tiles", kKRowNPerRecvTiles},
+                 {"n_col_start", pos * kKRowNPerRecvTiles},
+                 {"lead_block", 0u}});
+        }
+        run_args.kernel_run_args.push_back(std::move(kernel_args));
+        run_args.tensor_args.emplace(source_name, TensorArgument{*weight});
+        program.set_program_run_args(run_args);
+
+        distributed::MeshWorkload workload;
+        workload.add_program(distributed::MeshCoordinateRange(mesh_device.shape()), std::move(program));
+
+        std::vector<experimental::TensorPrefetcherInput> inputs;
+        inputs.reserve(num_layers);
+        for (uint32_t l = 0; l < num_layers; ++l) {
+            inputs.push_back({.tensor = *weight, .block_count = ring_size, .rotation = {}});
+        }
+        experimental::QueueTensorPrefetcherRequest(mesh_device, pipe_refs(), std::nullopt, inputs);
+        distributed::EnqueueMeshWorkload(mesh_device.mesh_command_queue(0), workload, /*blocking=*/false);
+        distributed::Finish(mesh_device.mesh_command_queue(0));
+    }
+};
+
 class X280TpCoexistenceTest : public ::testing::Test {
 protected:
     static void SetUpTestSuite() {
@@ -437,6 +616,61 @@ TEST_F(X280TpCoexistenceTest, TpFirstThenHostJoinsLiveAndDetachesCleanly) {
         HostDriscBlaster fresh_host(*umd, chip);
         fresh_host.run_once_and_verify();
         EXPECT_EQ(fresh_host.verify_errors.load(), 0u);
+    }
+}
+
+
+TEST_F(X280TpCoexistenceTest, KRowMajorDynamicChunkPlanSwitchWithLiveHostDma) {
+    auto& md = *mesh_device_;
+    tt::umd::Cluster* umd = md.impl().metal_env().get_cluster().get_driver().get();
+    ASSERT_NE(umd, nullptr);
+    const tt::ChipId chip = md.get_devices().front()->id();
+
+    TpKRowValidationHarness tp(md);
+
+    // 1. TP starts alone in 40 KB sole KRowMajor mode (2-slot BounceArena ping-pong, wait_posted_depart=true).
+    experimental::StartTensorPrefetcher(md, {});
+    tp.run_validated_prefetch(/*num_layers=*/4);
+
+    // 2. Host drisc::Client joins live on bank 0 and blasts CMD_BATCH copies while KRowMajor runs 6-layer streams,
+    //    exercising live krow_switch_plan() transitions between 40 KB sole and 24 KB shared chunks.
+    {
+        HostDriscBlaster host(*umd, chip);
+        host.start();
+        while (host.batches_done[0].load(std::memory_order_relaxed) < 3 ||
+               host.batches_done[1].load(std::memory_order_relaxed) < 3) {
+            std::this_thread::sleep_for(1ms);
+        }
+        for (int round = 0; round < 4; ++round) {
+            tp.run_validated_prefetch(/*num_layers=*/6);
+        }
+        host.stop_and_join();
+        EXPECT_EQ(host.verify_errors.load(), 0u);
+        EXPECT_GE(host.batches_done[0].load(), 20u);
+        EXPECT_GE(host.batches_done[1].load(), 20u);
+    }
+
+    // 3. Host detached while TP stays active; KRowMajor returns cleanly to 40 KB sole mode.
+    tp.run_validated_prefetch(/*num_layers=*/4);
+    experimental::StopTensorPrefetcher(md);
+
+    // 4. Host-first attach order: host blasts before KRowMajor TP attaches, runs concurrently, then TP stops.
+    {
+        HostDriscBlaster host(*umd, chip);
+        host.start();
+        while (host.batches_done[0].load(std::memory_order_relaxed) < 3 ||
+               host.batches_done[1].load(std::memory_order_relaxed) < 3) {
+            std::this_thread::sleep_for(1ms);
+        }
+        experimental::StartTensorPrefetcher(md, {});
+        for (int round = 0; round < 3; ++round) {
+            tp.run_validated_prefetch(/*num_layers=*/6);
+        }
+        experimental::StopTensorPrefetcher(md);
+        host.stop_and_join();
+        EXPECT_EQ(host.verify_errors.load(), 0u);
+        EXPECT_GE(host.batches_done[0].load(), 15u);
+        EXPECT_GE(host.batches_done[1].load(), 15u);
     }
 }
 
