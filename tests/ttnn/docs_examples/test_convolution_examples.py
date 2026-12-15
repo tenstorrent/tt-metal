@@ -34,7 +34,7 @@ def test_conv2d(device):
     logger.debug(f"Output shape: {output.shape}, output height and width: {output_height}, {output_width}")
 
 
-@pytest.mark.parametrize("device_params", [{"l1_small_size": 16384}], indirect=True)
+@pytest.mark.parametrize("device_params", [dict(l1_small_size=16384)], indirect=True)
 def test_conv_transpose2d(device):
     # An [N, H, W, C] input and [in_channels, out_channels, kernel_height, kernel_width] weights,
     # as in torch.nn.ConvTranspose2d
