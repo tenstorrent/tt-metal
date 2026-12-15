@@ -11,6 +11,7 @@ import hashlib
 import json
 import os
 import signal
+import subprocess
 import time
 import traceback
 from pathlib import Path
@@ -357,6 +358,16 @@ def _encode_tries(pipeline, refs):
     tries = int(os.environ.get("T1926_TRIES") or 6)
     if REQ != "voice" or tries <= 0:
         return
+    qsh = os.environ.get("QUIET_SH")  # a timing job (send.sh with BROKER_BOX_QUIET=1): the gate once a job, then marks
+
+    def quiet(*words):
+        if qsh:
+            subprocess.run(["bash", qsh, *words], check=False, timeout=200)
+
+    marks = Path(os.environ.get("QUIET_DIR") or ".") / "state" / f"{os.environ.get('QUIET_TAG')}.marks"
+    if not (marks.exists() and any(line.startswith("start ") for line in marks.read_text().splitlines())):
+        quiet("gate")
+    quiet("mark", "start")
     for i in range(tries):
         voice = ("female0", "female6", "male1")[i % 3]
         wave_, rate = decode_reference_audio(str(IN / f"{voice}.wav"))
@@ -389,6 +400,7 @@ def _encode_tries(pipeline, refs):
                 "encoder_t_sharded": pipeline._audio_encoder_t_sharded,
             }
         )
+    quiet("mark", "end")
 
 
 def _run(mesh_device):

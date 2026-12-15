@@ -43,8 +43,10 @@ STOP=0; PID=; trap 'STOP=1; touch $O/stop; [ -n "$PID" ] && kill -TERM $PID 2> /
 PYT="$T/venv/bin/python -u -X faulthandler -m pytest -c $W/pytest.ini --rootdir=$W -p conftest -sv -p no:cacheprovider $DRV -k test_t1908"
 MENV="MINIMAX_H3_LOWRES_STEPS=0 MINIMAX_H3_VIDEO_SHIFT=12.0 MINIMAX_H3_AUDIO_SHIFT=3.0"
 bad=0
+[ -s $Q/bin/enctest1926.py ] || { echo "job1926: no enctest1926.py; nothing opened"; exit 75; }
 echo "job1926 tree $SHA build $(basename $B) arms $ARMS req $REQ mesh $MESH model $MODEL left $left s load $(cut -d" " -f1 /proc/loadavg)"
-LATER=$(echo $ARMS | tr , " " | wc -w)
+# the stop margin: 110 s for a pass that may compile kernels (a stop waits for the op at hand), less only on a warm cache
+MARGIN=${T1926_MARGIN:-110}
 for ARM in $(echo $ARMS | tr , " "); do
   [ $STOP = 0 ] || break
   OFF="MINIMAX_H3_AUDIO_T_SHARD=0"; KEY=; SETUP=$ARM; NEED=185
@@ -52,14 +54,14 @@ for ARM in $(echo $ARMS | tr , " "); do
     enctest) NEED=120 ;; *) echo "job1926: arm $ARM unknown"; exit 7 ;; esac
   NEED=${T1926_NEED:-$NEED}
   B1=$BIG; case $ARM in lazy | first) ;; *) B1=0 ;; esac # the full norm input and output as task 1891's job 398 had them
-  # every arm may run until 110 s before the job's limit, where it stops itself; one that needs more is not started
+  # every arm may run until MARGIN s before the job's limit, where it stops itself; one that needs more is not started
   now=$(date +%s); share=$((DL - now))
-  [ $share -ge $((NEED + 110)) ] || { echo "job1926: arm $ARM has only $share s of $NEED + 110; not started"; break; }
+  [ $share -ge $((NEED + MARGIN)) ] || { echo "job1926: arm $ARM has only $share s of $NEED + $MARGIN; not started"; break; }
   rm -f $O/failed-$ARM $O/done-$ARM $O/warmstop-$ARM  # a resend of a tag starts each arm clean (c3: a stale failed-lazy failed the rerun)
   RUNLOG=$O/run-$ARM-$(TZ=America/Los_Angeles date +%m%d-%H%M%S).log
   RUN="nice -n 5 $PYT --timeout=0"
-  # the tree's own device test has no stop of its own: SIGINT at the same limit (pytest then closes the device)
-  [ $ARM = enctest ] && RUN="timeout -s INT $((share - 110)) nice -n 5 $T/venv/bin/python -u -X faulthandler -m pytest -c $W/pytest.ini --rootdir=$W -sv -p no:cacheprovider --timeout=0 $W/models/tt_dit/tests/models/minimax_h3/test_audio_minimax_h3.py -k test_audio_encode_as_the_pipeline_builds_it"
+  # the tree's own device test has no stop of its own: enctest1926.py gives it one at the same limit
+  [ $ARM = enctest ] && RUN="nice -n 5 $T/venv/bin/python -u -X faulthandler $Q/bin/enctest1926.py -c $W/pytest.ini --rootdir=$W -sv -p no:cacheprovider --timeout=0 $W/models/tt_dit/tests/models/minimax_h3/test_audio_minimax_h3.py -k test_audio_encode_as_the_pipeline_builds_it"
   (cd $Q/cwd && exec env -i PATH=$T/venv/bin:/usr/local/bin:/usr/bin:/bin HOME=$Q/home TMPDIR=$T/tmp/job LANG=C.UTF-8 \
     LD_LIBRARY_PATH=$B/build_Release/lib TT_METAL_HOME=$HB TT_METAL_KERNEL_PATH=$KP PYTHONPATH=$W:$B/ttnn:$B/tools PYTHONDONTWRITEBYTECODE=1 \
     HF_HUB_OFFLINE=1 TT_METAL_CACHE=$T/cache/jit TT_DIT_CACHE_DIR=$T/cache/dit $MASK $RR \
@@ -67,7 +69,7 @@ for ARM in $(echo $ARMS | tr , " "); do
     $MENV TT_DIT_HOST_WEIGHT_CACHE=1 \
     TT_METAL_OPERATION_TIMEOUT_SECONDS=60 $KEY \
     T1908_ROOT=$O T1908_IN=$IN T1908_LORA=$LORA T1908_ARM=$ARM T1908_SETUP=$SETUP T1908_REQ=$REQ T1908_MESH=$MESH \
-    T1908_MODEL=$MODEL T1908_FLASH=$T/models/flash T1908_BIG=$B1 T1908_TRACE=$TRACE T1908_FRAMES=243 T1908_SELFSTOP=$((DL - 110)) T1926_TRIES=${T1926_TRIES:-6} \
+    T1908_MODEL=$MODEL T1908_FLASH=$T/models/flash T1908_BIG=$B1 T1908_TRACE=$TRACE T1908_FRAMES=243 T1908_SELFSTOP=$((DL - MARGIN)) QUIET_SH=${QUIET_SH:-} QUIET_DIR=${QUIET_DIR:-} QUIET_TAG=${QUIET_TAG:-} T1926_TRIES=${T1926_TRIES:-6} \
     $RUN > $RUNLOG 2>&1) &
   PID=$!; wait $PID; rc=$?; if [ $STOP = 1 ]; then wait $PID; rc=$?; fi; PID=
   echo "=== arm $ARM rc $rc after $(($(date +%s) - now)) s (share $share s) log $RUNLOG"
@@ -78,7 +80,6 @@ for ARM in $(echo $ARMS | tr , " "); do
   echo "--- last 12 lines"; tail -n 12 $RUNLOG | cut -c1-300
   if [ -e $O/failed-$ARM ] || { [ $rc != 0 ] && [ ! -e $O/done-$ARM ]; }; then bad=1; echo "job1926: arm $ARM failed; later arms not started"; break; fi
   # the arm stopped itself at its own limit (a cold kernel cache): the job ends here with 0 and is sent again
-  [ $ARM = enctest ] && { if [ $rc = 0 ]; then touch $O/done-$ARM; elif [ $rc = 124 ]; then touch $O/warmstop-$ARM; else bad=1; echo "job1926: arm enctest failed rc $rc"; break; fi; }
   [ -e $O/warmstop-$ARM ] && { echo "job1926: arm $ARM stopped itself at its limit; later arms not started"; break; }
 done
 echo "job1926 ends after $(($(date +%s) - NOW)) s load $(cut -d" " -f1 /proc/loadavg)"

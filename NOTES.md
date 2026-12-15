@@ -1434,3 +1434,24 @@ on the box, no job sent. Decisions:
   `bash $Q/bin/job1926.sh $TREE 6e3ab229be9b $T/build-91b739f8f40b <arms> voice serving lx 1 0`.
 - Launch: `ttp detach t1926-chain --idle-ok "waits on the yyz2-d30u08 broker" --step none -- bash tt-project/t1926/chain.sh`;
   hand off `waiting` with the printed retry_when (standard wake). Results: tt-project/t1926/proof.log and rows/.
+
+## Drivers written (18:46 PST 12-14, run 7576, after compaction 7)
+
+Nothing is staged on the box yet and no device job of mine has been sent.
+
+Files under `tt-project/t1926/` (notes branch only, never reach ltx-rt):
+- `drive1926.py`: the clip driver; around the new-voice encode tries it calls the kit's quiet gate and marks (QUIET_SH, QUIET_DIR, QUIET_TAG).
+- `enctest1926.py`: launcher of the device test `test_audio_encode_as_the_pipeline_builds_it` with a stop of its own (timer thread, `_thread.interrupt_main()`; pytest-timeout owns SIGALRM). A stop that comes while pytest still imports escaped `pytest.main` (exit 130, no `warmstop-enctest`): now caught (`except KeyboardInterrupt: rc = 2`). Retest: see below.
+- `job1926.sh`: args `tree sha build ARMS REQ MESH MODEL BIG TRACE [HB]`; arms `lazy` (key 0), `first` (key 0), `lazyd` and `firstd` (key unset = the new default), `enctest`; `T1926_MARGIN` (default 110) and `T1926_NEED`; an arm starts only with NEED + MARGIN s left and stops itself MARGIN s before the limit.
+- `judge.py <rows file> <cell> <pass> <clip sha> <sound sha> <arms sent>`: lines TEST / WARM / CLIP / TRY / QUIET, then `LEFT <arms or ->` and `VERDICT ok|unequal|wrongsplit`.
+- `stage.sh`: archives land head 6e3ab229be9b to `$T/t1926/tree-6e3ab229be9b` on yyz2-d30u08 (link-dest t1891's tree), copies the three scripts to `$T/t1926/bin`, writes job.env if missing. Four ssh/rsync calls.
+- `chain.sh`: cells `warm` (lazy,lazyd,enctest,first,firstd; up to 14 passes; NEED 120), `pa` (first,lazyd; quiet; margin 70, NEED 100), `pb` (firstd,lazy; quiet). Each pass a broker job through the kit's `send.sh run ... 570`, waits while a `/t1908/` job runs or waits, rows in `rows/<cell>-p<N>.txt`, verdicts in `rows/<cell>-p<N>.judge` and `proof.log`. Stops on a failed job, a verdict other than ok, or arms not proven in the passes.
+
+Decisions: BIG=0 on every arm (it only decides whether the recorder saves tensors to disk), so off and on differ only in the key. Build and cache settings as job 398: `build-91b739f8f40b`, no 10th argument. The proof is two jobs because a warm `first` arm takes 252-335 s: each job holds both start orders and both split states.
+
+Next step, exactly:
+1. Retest the launcher in `tmp/enct` (stop at +1 s, stop at +12 s, full run with X_LOOPS=5), then delete `tmp/enct` and the stray `run2.log` in the worktree root.
+2. `tt-project/harness/bin/fasth3-build --key 6e3ab229be9b` (expect 91b739f8f40b).
+3. `bash tt-project/t1926/stage.sh`; `ttp machines change list yyz2-d30u08 | cut -c1-150 | tail -3`; `ttp occupancy yyz2-d30u08 --step test`; one broker status read.
+4. From the worktree root: `ttp detach t1926-chain --idle-ok "waits on the yyz2-d30u08 broker" --step none -- bash tt-project/t1926/chain.sh`; `ttp note` the launch; hand off `waiting` with the printed `retry_when` (standard wake).
+5. Next wake: read `tt-project/t1926/proof.log` and `rows/`; then the land commit's message, the tell-first note, the review, checks and the push (NOTES above).
