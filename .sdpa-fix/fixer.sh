@@ -949,7 +949,7 @@ Per group on $bsku (limit vs real runtime, minutes, last 7 days, successful runs
 $(python3 "$FIX_HOME/fixlib.py" runtime-stats --yaml "$byaml" --sku "$bsku" --runs 6 2>>"$AGENT_ERR" \
     | jq -r '.groups[] | "- \(.group): limit \(.timeout), max \(.max_min // "?"), p90 \(.p90_min // "?"), runs \(.n), slack \(.slack_min // "?"), owner \(.owner)"')"
         done
-      done < <(gh api "repos/$REPO/actions/jobs/$vjob/logs" 2>/dev/null | tr -d '\000' | sed 's/^[0-9T:.Z-]* //' | grep -E ' -?[0-9]+ ! ')
+      done < <({ gh api --allow-escape-sequences "repos/$REPO/actions/jobs/$vjob/logs" 2>/dev/null || gh api "repos/$REPO/actions/jobs/$vjob/logs"; } 2>/dev/null | tr -d '\000' | sed 's/^[0-9T:.Z-]* //' | grep -E ' -?[0-9]+ ! ')
     fi
     prompt+="
 

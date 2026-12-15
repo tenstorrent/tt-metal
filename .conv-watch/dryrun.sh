@@ -31,7 +31,7 @@ echo ">>> in-scope failed jobs:" >&2; printf '%s\n' "$failed_jobs" | cut -f2 >&2
 logs=""
 while IFS=$'\t' read -r jid jname; do
   [[ -z "$jid" ]] && continue
-  full=$(gh api "repos/$REPO/actions/jobs/$jid/logs" 2>/dev/null)
+  full=$({ gh api --allow-escape-sequences "repos/$REPO/actions/jobs/$jid/logs" 2>/dev/null || gh api "repos/$REPO/actions/jobs/$jid/logs"; } 2>/dev/null)
   cut=$(printf '%s' "$full" | { grep -E -B 5 -A 100 '##\[error\]|FAILED |AssertionError|Traceback' || true; })
   [[ -z "$cut" ]] && cut=$(printf '%s' "$full" | tail -c 12000)
   logs+="=== JOB: $jname ===

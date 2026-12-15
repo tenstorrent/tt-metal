@@ -81,7 +81,7 @@ job_log_excerpt() {
   local jid="$1" dir="${SDPA_HOME:-$HOME/.sdpa-watch}/joblogs" full ex
   mkdir -p "$dir"
   if [[ -s "$dir/$jid.txt" ]]; then cat "$dir/$jid.txt"; return; fi
-  full=$(gh api "repos/$REPO/actions/jobs/$jid/logs" 2>/dev/null | tr -d '\000') || full=""
+  full=$({ gh api --allow-escape-sequences "repos/$REPO/actions/jobs/$jid/logs" 2>/dev/null || gh api "repos/$REPO/actions/jobs/$jid/logs"; } 2>/dev/null | tr -d '\000') || full=""
   ex=$(printf '%s' "$full" | { grep -E -B 5 -A 100 '##\[error\]|FAILED |AssertionError|Traceback' || true; })
   [[ -z "$ex" ]] && ex=$(printf '%s' "$full" | tail -c 12000)
   [[ -n "$full" ]] && printf '%s' "$ex" > "$dir/$jid.txt"

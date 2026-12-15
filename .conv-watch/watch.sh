@@ -59,7 +59,7 @@ fetch_failure_logs() {
   combined=""
   while IFS=$'\t' read -r jid jname; do
     [[ -z "$jid" ]] && continue
-    jlog_full=$(gh api "repos/$REPO/actions/jobs/$jid/logs" 2>/dev/null)
+    jlog_full=$({ gh api --allow-escape-sequences "repos/$REPO/actions/jobs/$jid/logs" 2>/dev/null || gh api "repos/$REPO/actions/jobs/$jid/logs"; } 2>/dev/null)
     # Long CI logs (10MB+) bury FAILED markers in the body while the last
     # 12k is post-job docker cleanup. Grep for failure patterns with
     # context; fall back to 12k tail if nothing matched.
