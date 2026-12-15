@@ -468,8 +468,8 @@ jobs:
           path: docker-job/bisect_nd_results.csv
           if-no-files-found: ignore
 
-  # Only for bisects started by runtime-perf-watch.yaml: post the outcome on its issue and,
-  # when a culprit was found, ask the autofix agent for a fix PR a person will review.
+  # Only for bisects started by runtime-perf-watch.yaml: post the outcome on its issue and, when a
+  # culprit was found, assign its author and ask the autofix agent for an analysis comment.
   report-to-issue:
     needs: [test-dispatch]
     if: ${{ always() && inputs.issue-number != '' }}
@@ -509,8 +509,10 @@ jobs:
             gh issue edit "$ISSUE" --repo "$GITHUB_REPOSITORY" --add-assignee "$login" ||
               echo "::warning::could not assign @${login} to #${ISSUE}"
           fi
-      - name: Ask the autofix agent for a fix PR
+      # Analysis only: a comment for the author. A fix PR starts later, from runtime-perf-watch.yaml, only if
+      # nobody acts on the issue within the grace period.
+      - name: Ask the autofix agent for an analysis
         if: ${{ needs.test-dispatch.outputs.culprit != '' }}
         run: |
           gh workflow run runtime-perf-autofix-agent.yaml --repo "$GITHUB_REPOSITORY" --ref main \
-            -f issue-number="$ISSUE" -f culprit="$CULPRIT"
+            -f issue-number="$ISSUE" -f culprit="$CULPRIT" -f mode=analysis

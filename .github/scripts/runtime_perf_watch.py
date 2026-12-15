@@ -9,12 +9,14 @@
             decision.json: which suites regressed in both runs, which recovered, which have the same cases
             faster than their golden (STALE) in both, and which no longer have STALE cases.
   act       opens, updates and closes one issue per regressed suite and environment, starts a bisect on a
-            perf runner for a new one, and alerts Slack. For STALE cases it opens, updates and closes a
+            perf runner for a new one, and alerts Slack. Once the bisect has named a culprit and nobody acted
+            within the grace period, it starts the autofix agent in fix mode. For STALE cases it opens, updates and closes a
             separate issue with the command a person runs to update the golden; golden updates never run in
             CI. With --dry-run it only reports what it would do, including the text of each issue.
   health    alerts Slack when no scheduled perf run passed in the last day, or when a runtime unit,
             integration or sanity run never started.
   metrics   summarizes green runs, time to detect, and autofix PR outcomes.
+  autofix-gate  checks, by rules, whether a drafted autofix PR is easy enough to verify.
 
 Used by .github/workflows/runtime-perf-watch.yaml. A regression or STALE case must repeat in two runs in a row,
 so one noisy run never opens an issue.
@@ -49,7 +51,13 @@ BISECT_WORKFLOW = "bisect-dispatch.yaml"
 ISSUE_LABEL = "runtime-perf-regression"
 STALE_LABEL = "runtime-perf-golden-update"
 LABEL_COLORS = {ISSUE_LABEL: "d93f0b", STALE_LABEL: "0e8a16"}
-AUTOFIX_BRANCH_PREFIX = "auto/runtime-perf-fix/"
+AUTOFIX_WORKFLOW = "runtime-perf-autofix-agent.yaml"
+AUTOFIX_BRANCH_PREFIX = "auto/runtime-perf-autofix-"
+# Paths an autofix diff may never touch: how the code is built, tested and measured in CI, and agent instructions.
+PROTECTED_PATHS = re.compile(
+    r"^(\.github/|\.gitmodules$|CODEOWNERS$|tests/perf/|tests/tt_metal/tt_metal/(perf_microbenchmark|jit_build)/"
+    r"|tt_metal/tools/mem_bench/)|(^|/)(goldens/|\.claude/|CLAUDE(\.local)?\.md$|AGENTS\.md$)"
+)
 # Bisects run only where the goldens were recorded on bare metal; VM environments get the issue without one.
 BISECT_RUNNERS = {"wh_n300_perf": "N300-perf", "bh_p150_perf": "P150-perf"}
 BISECT_LOOKBACK_RUNS = 18
@@ -373,6 +381,82 @@ def never_started(runs: list[Run], now: dt.datetime, hours: int, name: str) -> s
     return None
 
 
+def working_hours(start: dt.datetime, end: dt.datetime) -> float:
+    """Hours between ``start`` and ``end`` that fall on Monday to Friday, in UTC."""
+    total, t = 0.0, start
+    while t < end:
+        midnight = (t + dt.timedelta(days=1)).replace(hour=0, minute=0, second=0, microsecond=0)
+        stop = min(end, midnight)
+        if t.weekday() < 5:
+            total += (stop - t).total_seconds() / 3600
+        t = stop
+    return total
+
+
+def is_bot(user: dict | None) -> bool:
+    user = user or {}
+    return user.get("type") == "Bot" or user.get("login", "").endswith("[bot]")
+
+
+def autofix_state(labels: set[str], timeline: list[dict], now: dt.datetime, grace: int) -> tuple[str, str, str, int]:
+    """Whether to start the autofix agent in fix mode on a regression issue: (state, reason, culprit, hours).
+
+    state is "no_culprit", "started" (an autofix already started for this culprit), "skip" (label autofix:skip),
+    "acted" (someone acted after the bisect posted the culprit), "start" or "wait". hours counts only Monday to
+    Friday hours since the culprit comment.
+    """
+    comments = [e for e in timeline if e.get("event") == "commented"]
+    culprits = [
+        (c, sha)
+        for c in comments
+        if is_bot(c.get("user"))
+        for sha in markers_in(c.get("body", ""), "runtime-perf-culprit")
+    ]
+    if not culprits:
+        return "no_culprit", "the bisect has not posted a culprit", "", 0
+    posted, culprit = culprits[-1]
+    if any(culprit in markers_in(c.get("body", ""), "runtime-perf-autofix") for c in comments if is_bot(c.get("user"))):
+        return "started", "an autofix already started for this culprit", culprit, 0
+    if "autofix:skip" in labels:
+        return "skip", "labelled autofix:skip", culprit, 0
+    since = parse_time(posted["created_at"])
+    hours = int(working_hours(since, now))
+    if "autofix:now" in labels:
+        return "start", "labelled autofix:now", culprit, hours
+    for event in timeline:
+        if not event.get("created_at") or parse_time(event["created_at"]) <= since:
+            continue
+        kind = event.get("event")
+        if kind == "commented" and not is_bot(event.get("user")):
+            return "acted", f"@{event['user'].get('login')} commented", culprit, hours
+        if kind == "cross-referenced" and "pull_request" in ((event.get("source") or {}).get("issue") or {}):
+            return "acted", f"pull request #{event['source']['issue']['number']} links this issue", culprit, hours
+        if kind == "connected":
+            return "acted", "a pull request was connected to this issue", culprit, hours
+        if kind == "referenced" and event.get("commit_id"):
+            return "acted", f"commit {event['commit_id'][:11]} references this issue", culprit, hours
+    if hours >= grace:
+        return "start", f"{hours} working hours without action", culprit, hours
+    return "wait", f"{hours} of {grace} working hours without action", culprit, hours
+
+
+def easy_gate(decision: dict, lines: int, files: int, changed: list[str], max_lines: int, max_files: int) -> list[str]:
+    """Why a drafted autofix PR is not an easy case; empty when it may go on to verification."""
+    reasons = []
+    if decision.get("decision") not in ("fix", "revert"):
+        reasons.append(f"the decision is {decision.get('decision')}, not fix or revert")
+    if decision.get("confidence") != "high":
+        reasons.append(f"the agent's confidence is {decision.get('confidence')}, not high")
+    if decision.get("revert_failed"):
+        reasons.append("the revert does not apply cleanly")
+    protected = [path for path in changed if PROTECTED_PATHS.search(path)]
+    if protected:
+        reasons.append(f"it touches protected paths: {', '.join(protected[:5])}")
+    if decision.get("decision") == "fix" and (lines > max_lines or files > max_files):
+        reasons.append(f"it changes {lines} lines in {files} files, more than {max_lines} lines or {max_files} files")
+    return reasons
+
+
 def median_hours(pairs) -> float | None:
     hours = [(parse_time(end) - parse_time(start)).total_seconds() / 3600 for start, end in pairs if start and end]
     return statistics.median(hours) if hours else None
@@ -468,7 +552,7 @@ class GitHub:
             "--limit",
             "100",
             "--json",
-            "number,title,body",
+            "number,title,body,labels",
         )
         return json.loads(out or "[]")
 
@@ -543,6 +627,32 @@ class GitHub:
             "download-artifacts=true",
             "-f",
             f"issue-number={issue}",
+        )
+
+    def timeline(self, number: int) -> list[dict]:
+        """The issue's timeline events, comments included, oldest first."""
+        out = self.gh(
+            "api", "--paginate", f"repos/{self.repo}/issues/{int(number)}/timeline?per_page=100", "--jq", ".[]"
+        )
+        return [json.loads(line) for line in out.splitlines() if line.strip()]
+
+    def dispatch_autofix(self, issue: int, culprit: str, waited_hours: int) -> None:
+        self.gh(
+            "workflow",
+            "run",
+            AUTOFIX_WORKFLOW,
+            "--repo",
+            self.repo,
+            "--ref",
+            "main",
+            "-f",
+            f"issue-number={issue}",
+            "-f",
+            f"culprit={culprit}",
+            "-f",
+            "mode=fix",
+            "-f",
+            f"waited-hours={waited_hours}",
         )
 
 
@@ -693,10 +803,12 @@ def cmd_act(args) -> int:
         if not dry:
             gh.edit_issue(issue["number"], body)
             gh.comment(issue["number"], f"The regressed cases changed in [run {run.id}]({run.url}); see the table.")
+    closed = set()
     for suite, environment in decision["recovered"]:
         issue = open_issues.get(f"{suite}:{environment}")
         if issue is None:
             continue
+        closed.add(issue["number"])
         actions.append(f"close #{issue['number']}: `{suite}` on `{environment}` passed twice")
         if not dry:
             gh.close(
@@ -730,6 +842,30 @@ def cmd_act(args) -> int:
             gh.close(
                 issue["number"],
                 f"No STALE cases in [run {previous.id}]({previous.url}) and [run {run.id}]({run.url}); closing.",
+            )
+    now = dt.datetime.now(dt.timezone.utc)
+    for issue in {i["number"]: i for i in open_issues.values()}.values():
+        if issue["number"] in closed:
+            continue
+        try:
+            timeline = gh.timeline(issue["number"])
+        except subprocess.CalledProcessError as error:
+            if not dry:
+                raise
+            print(f"could not read the timeline of #{issue['number']} in dry run: {error}")
+            continue
+        labels = {label["name"] for label in issue.get("labels", [])}
+        state, reason, culprit, hours = autofix_state(labels, timeline, now, grace_hours())
+        if state != "start":
+            continue
+        actions.append(f"start autofix for #{issue['number']} at `{culprit[:11]}`: {reason}")
+        if not dry:
+            gh.dispatch_autofix(issue["number"], culprit, hours)
+            gh.comment(
+                issue["number"],
+                f"<!-- runtime-perf-autofix:{culprit} -->\nNobody has acted on the culprit yet ({reason}), so the "
+                "autofix agent was started. It may draft a fix or revert PR, which stays a draft until it passes "
+                "verification and a code owner reviews it.",
             )
     heading = "Would" if dry else "Did"
     write_summary(
@@ -780,6 +916,23 @@ def cmd_metrics(args) -> int:
     return 0
 
 
+def max_lines() -> int:
+    return int(os.environ.get("RUNTIME_PERF_AUTOFIX_MAX_LINES") or 60)
+
+
+def max_files() -> int:
+    return int(os.environ.get("RUNTIME_PERF_AUTOFIX_MAX_FILES") or 3)
+
+
+def cmd_autofix_gate(args) -> int:
+    decision = json.loads(Path(args.decision).read_text())
+    changed = [line for line in Path(args.changed_files).read_text().splitlines() if line]
+    reasons = easy_gate(decision, args.lines, args.files, changed, max_lines(), max_files())
+    write_outputs(gate="fail" if reasons else "pass", reason="; ".join(reasons))
+    print("easy gate: " + ("; ".join(reasons) if reasons else "passed"))
+    return 0
+
+
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--repo", default=os.environ.get("GITHUB_REPOSITORY", "tenstorrent/tt-metal"))
@@ -798,6 +951,12 @@ def main(argv=None) -> int:
     p.add_argument("--hours", type=int, default=24, help="window for the perf no-pass rule")
     p.add_argument("--dry-run", action="store_true", help="do not post to Slack")
     p.set_defaults(func=cmd_health)
+    p = sub.add_parser("autofix-gate", help="check whether a drafted autofix PR is an easy case")
+    p.add_argument("--decision", required=True, help="the agent's decision.json")
+    p.add_argument("--lines", type=int, required=True, help="changed lines")
+    p.add_argument("--files", type=int, required=True, help="changed files")
+    p.add_argument("--changed-files", required=True, help="file listing the changed paths, one per line")
+    p.set_defaults(func=cmd_autofix_gate)
     p = sub.add_parser("metrics", help="summarize the auto-fix metrics")
     p.add_argument("--days", type=int, default=7)
     p.set_defaults(func=cmd_metrics)

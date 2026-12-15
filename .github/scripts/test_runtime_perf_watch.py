@@ -212,8 +212,19 @@ class FakeGitHub:
     def records(self, run_id, cache):
         return []
 
+    def timeline(self, number):
+        return self.timelines.get(number, []) if hasattr(self, "timelines") else []
+
     def __getattr__(self, name):
-        if name in {"ensure_label", "create_issue", "edit_issue", "comment", "close", "dispatch_bisect"}:
+        if name in {
+            "ensure_label",
+            "create_issue",
+            "edit_issue",
+            "comment",
+            "close",
+            "dispatch_bisect",
+            "dispatch_autofix",
+        }:
             return lambda *args: self.writes.append((name, *args))
         raise AttributeError(name)
 
@@ -387,7 +398,7 @@ def test_metrics_markdown_counts_runs_issues_and_bot_prs():
     ]
     prs = [
         {
-            "headRefName": "auto/runtime-perf-fix/11",
+            "headRefName": "auto/runtime-perf-autofix-11",
             "state": "MERGED",
             "createdAt": "2026-12-01T00:00:00Z",
             "mergedAt": "2026-12-01T10:00:00Z",
@@ -401,7 +412,7 @@ def test_metrics_markdown_counts_runs_issues_and_bot_prs():
             "body": "",
         },
         {
-            "headRefName": "auto/runtime-perf-fix/12",
+            "headRefName": "auto/runtime-perf-autofix-12",
             "state": "CLOSED",
             "createdAt": "2026-12-01T00:00:00Z",
             "mergedAt": None,
@@ -413,3 +424,134 @@ def test_metrics_markdown_counts_runs_issues_and_bot_prs():
     assert "| Median time from first red run to issue | 6.0 h |" in text
     assert "| Autofix PRs | 2 opened, 1 merged, 1 closed unmerged, median 10.0 h to merge |" in text
     assert "Golden" not in text
+
+
+CULPRIT = "c" * 40
+BOT = {"login": "github-actions[bot]", "type": "Bot"}
+PERSON = {"login": "author", "type": "User"}
+# Friday 2026-12-04 12:00 UTC.
+POSTED = "2026-12-04T12:00:00Z"
+
+
+def utc(text):
+    return dt.datetime.fromisoformat(text.replace("Z", "+00:00"))
+
+
+def culprit_comment(created=POSTED):
+    return {
+        "event": "commented",
+        "user": BOT,
+        "created_at": created,
+        "body": f"<!-- runtime-perf-culprit:{CULPRIT} -->",
+    }
+
+
+def test_working_hours_count_only_monday_to_friday():
+    assert watch.working_hours(utc("2026-12-04T12:00:00Z"), utc("2026-12-07T12:00:00Z")) == 24
+    assert watch.working_hours(utc("2026-12-05T00:00:00Z"), utc("2026-12-07T00:00:00Z")) == 0
+    assert watch.working_hours(utc("2026-12-07T00:00:00Z"), utc("2026-12-09T00:00:00Z")) == 48
+
+
+def state(timeline, now="2026-12-08T12:00:00Z", labels=(), grace=48):
+    return watch.autofix_state(set(labels), timeline, utc(now), grace)
+
+
+def test_autofix_waits_for_the_grace_period_in_working_hours():
+    # Friday noon to Tuesday noon is 48 working hours; the weekend does not count.
+    assert state([culprit_comment()])[:3] == ("start", "48 working hours without action", CULPRIT)
+    assert state([culprit_comment()], now="2026-12-08T11:00:00Z")[0] == "wait"
+    assert state([culprit_comment()], now="2026-12-08T11:00:00Z", grace=47)[0] == "start"
+
+
+def test_autofix_needs_a_culprit_and_starts_only_once():
+    assert state([])[0] == "no_culprit"
+    started = {
+        "event": "commented",
+        "user": BOT,
+        "created_at": POSTED,
+        "body": f"<!-- runtime-perf-autofix:{CULPRIT} -->",
+    }
+    assert state([culprit_comment(), started])[0] == "started"
+    # A marker for an earlier culprit does not block a new one.
+    old = {**started, "body": "<!-- runtime-perf-autofix:" + "d" * 40 + " -->"}
+    assert state([culprit_comment(), old])[0] == "start"
+
+
+def test_labels_opt_out_or_skip_the_wait():
+    assert state([culprit_comment()], labels={"autofix:skip"})[0] == "skip"
+    assert state([culprit_comment()], now="2026-12-04T13:00:00Z", labels={"autofix:now"})[:2] == (
+        "start",
+        "labelled autofix:now",
+    )
+    assert state([culprit_comment()], labels={"autofix:skip", "autofix:now"})[0] == "skip"
+
+
+@pytest.mark.parametrize(
+    "event, reason",
+    [
+        ({"event": "commented", "user": PERSON}, "@author commented"),
+        ({"event": "cross-referenced", "source": {"issue": {"number": 5, "pull_request": {}}}}, "pull request #5"),
+        ({"event": "connected"}, "connected"),
+        ({"event": "referenced", "commit_id": "e" * 40}, "commit eeeeeeeeeee"),
+    ],
+)
+def test_the_author_acting_after_the_culprit_comment_stops_the_autofix(event, reason):
+    after = {**event, "created_at": "2026-12-04T13:00:00Z"}
+    result = state([culprit_comment(), after])
+    assert result[0] == "acted" and reason in result[1]
+    before = {**event, "created_at": "2026-12-04T11:00:00Z"}
+    assert state([before, culprit_comment()])[0] == "start"
+
+
+def test_bot_comments_and_issue_cross_references_are_not_action():
+    bot = {"event": "commented", "user": BOT, "created_at": "2026-12-04T13:00:00Z", "body": "analysis"}
+    issue_ref = {"event": "cross-referenced", "created_at": "2026-12-04T13:00:00Z", "source": {"issue": {"number": 6}}}
+    assert state([culprit_comment(), bot, issue_ref])[0] == "start"
+
+
+def regression_issue(number=11, labels=()):
+    body = watch.marker(*KEY)
+    return {"number": number, "title": "t", "body": body, "labels": [{"name": n} for n in labels]}
+
+
+def test_act_starts_the_autofix_after_the_grace_period(monkeypatch, tmp_path):
+    fake = FakeGitHub({watch.ISSUE_LABEL: [regression_issue()]})
+    fake.timelines = {11: [culprit_comment("2026-01-02T00:00:00Z")]}
+    summary = act(monkeypatch, tmp_path, {}, fake, dry_run=True)
+    assert "- start autofix for #11 at `ccccccccccc`" in summary and fake.writes == []
+    act(monkeypatch, tmp_path, {}, fake, dry_run=False)
+    dispatch, comment = fake.writes[2:]
+    assert dispatch[:3] == ("dispatch_autofix", 11, CULPRIT)
+    assert comment[:2] == ("comment", 11) and f"<!-- runtime-perf-autofix:{CULPRIT} -->" in comment[2]
+
+
+def test_act_does_not_start_the_autofix_on_an_issue_it_closes(monkeypatch, tmp_path):
+    fake = FakeGitHub({watch.ISSUE_LABEL: [regression_issue()]})
+    fake.timelines = {11: [culprit_comment("2026-01-02T00:00:00Z")]}
+    act(monkeypatch, tmp_path, {"recovered": [list(KEY)]}, fake, dry_run=False)
+    assert [w[0] for w in fake.writes[2:]] == ["close"]
+
+
+DECISION = {"decision": "fix", "confidence": "high"}
+
+
+def test_easy_gate_passes_a_small_confident_fix_or_a_clean_revert():
+    assert watch.easy_gate(DECISION, 60, 3, ["tt_metal/a.cpp"], 60, 3) == []
+    assert watch.easy_gate({**DECISION, "decision": "revert"}, 900, 12, ["tt_metal/a.cpp"], 60, 3) == []
+
+
+@pytest.mark.parametrize(
+    "decision, lines, files, changed, reason",
+    [
+        ({**DECISION, "decision": "no_fix"}, 0, 0, [], "not fix or revert"),
+        ({**DECISION, "confidence": "medium"}, 5, 1, ["a.cpp"], "confidence is medium"),
+        ({**DECISION, "decision": "revert", "revert_failed": True}, 0, 0, [], "does not apply cleanly"),
+        (DECISION, 5, 1, ["tests/perf/suites.yaml"], "protected paths: tests/perf/suites.yaml"),
+        (DECISION, 5, 1, ["x/goldens/a.json"], "protected paths"),
+        (DECISION, 61, 1, ["a.cpp"], "61 lines in 1 files"),
+        (DECISION, 10, 4, ["a.cpp"], "10 lines in 4 files"),
+    ],
+)
+def test_easy_gate_refuses(decision, lines, files, changed, reason):
+    reasons = watch.easy_gate(decision, lines, files, changed, 60, 3)
+    assert any(reason in r for r in reasons), reasons
