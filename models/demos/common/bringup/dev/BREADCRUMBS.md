@@ -3545,3 +3545,11 @@ folder, and every op it forks, copies to extend or copies to use as-is is create
 - MW.1 (a pre-F356 run: no keys recorded): the model's and forks' working files have mtime 10:11:18, two seconds
   after the ledger commit at 10:11:16 (its pre-commit stash / restore, as in F355), so the mtime check refuses its
   units; the run's resident request (active/20261215-073259-e918ef) carries its env.
+
+## F357: a docstring-only edit counted as a code change for the isolation reach (2026-12-15, DeepSeek-V4.1 TK.1)
+- TK.1 replaced one docstring line of indexer.py:block_topk_mode (body unchanged); every gate unit passed but the F339
+  reach check failed "not reached" and started an agent attempt (aborted). isolation.check skipped a hunk only when the
+  new lines AND the removed lines were blank / comment / docstring, but judged the removed lines with no docstring set,
+  so a replaced docstring line always looked like code. Removed lines now match the text of HEAD's docstring lines
+  (_old_docstring_texts / _gone_text_only). Selftest: test_isolation_reach.py::
+  test_a_docstring_only_change_of_an_unreached_function_passes (a real change of the same function still fails).

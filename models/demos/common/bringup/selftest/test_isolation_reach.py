@@ -87,6 +87,21 @@ def test_a_change_the_isolation_test_reaches_passes_and_one_it_does_not_fails(sa
     assert run_gate(sandbox.spec, led, "A.1").verdict == "PASS"
 
 
+def test_a_docstring_only_change_of_an_unreached_function_passes(sandbox):
+    """F357 (DeepSeek-V4.1 TK.1, 2026-12-15): a function whose docstring line was replaced (body unchanged) was
+    reported "not reached": the removed docstring line was judged as code. Removed lines now match HEAD's docstrings."""
+    toy(sandbox)
+    edit(sandbox, "def other(x):\n", 'def other(x):\n    """Old words."""\n')
+    sandbox.git("commit", "-q", "-am", "doc")
+    edit(sandbox, '"""Old words."""', '"""New words."""')
+    led = sandbox.tasks(task("A.1", RUN, paths=[TOY]))
+    res = run_gate(sandbox.spec, led, "A.1")
+    assert res.verdict == "PASS", res.summary()
+    edit(sandbox, "return x - 1", "return -1 + x")  # a real change of other(): still caught
+    res = run_gate(sandbox.spec, led, "A.1")
+    assert res.verdict == "FAIL" and any(f"{IMPL}:other" in ln for ln in res.lines), res.summary()
+
+
 def test_a_raise_only_hunk_needs_its_function_reached(sandbox):
     toy(sandbox)
     edit(sandbox, "raise ValueError(x)", "raise ValueError(f'negative {x}')")

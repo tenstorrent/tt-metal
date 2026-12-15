@@ -139,6 +139,25 @@ def _text_only(lines: list[str], docs: set, first: int | None = None) -> bool:
     )
 
 
+def _old_docstring_texts(repo: Path, rel: str) -> set:
+    """F357: the stripped text of every docstring line of HEAD's version of ``rel`` (a removed docstring line is not
+    a code change; the removed lines carry no line numbers, so they are matched by text)."""
+    r = subprocess.run(["git", "show", f"HEAD:{rel}"], cwd=repo, capture_output=True, text=True)
+    if r.returncode != 0:
+        return set()
+    try:
+        tree = ast.parse(r.stdout)
+    except SyntaxError:
+        return set()
+    old = r.stdout.splitlines()
+    return {old[i - 1].strip() for i in _docstring_lines(tree) if 0 < i <= len(old)}
+
+
+def _gone_text_only(gone: list[str], old_docs: set) -> bool:
+    """F357: removed lines that are blank, comments or lines of HEAD's docstrings."""
+    return all(not s.strip() or s.strip().startswith("#") or s.strip() in old_docs for s in gone)
+
+
 def _docstring_lines(tree) -> set:
     out = set()
     for node in ast.walk(tree):
@@ -267,9 +286,10 @@ def judge(spec, task: dict, p: dict, got: dict, units: list[tuple[str, str]]) ->
             missed.append(f"{f}: does not parse ({e})")
             continue
         got_f, src = hits.get(f) or set(), text.splitlines()
+        old_docs = _old_docstring_texts(repo, f)  # F357
         for a, b, gone in hunks(repo, f):
             lo, hi = (a, b) if b >= a else (a, a + 1)
-            if _text_only(src[a - 1 : b], docs, a) and _text_only(gone, set()):
+            if _text_only(src[a - 1 : b], docs, a) and _gone_text_only(gone, old_docs):
                 continue  # comments, blank lines, docstrings
             by_fn = {}
             for ln in range(lo, hi + 1) if b >= a else ():
