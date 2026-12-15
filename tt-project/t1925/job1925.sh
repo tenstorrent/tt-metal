@@ -62,7 +62,7 @@ for ARM in $(echo $ARMS | tr , " "); do
   # (a cold kernel cache: job 293's first arm compiled 255 sound-decode kernels and ran out of 260 s)
   LATER=$((LATER - 1)); now=$(date +%s); share=$((DL - now - 140 * LATER)); [ $share -ge $NEED ] || share=$((DL - now))
   [ $share -ge $NEED ] || { echo "job1925: arm $ARM has only $share s of $NEED; not started"; break; }
-  rm -f $O/failed-$ARM $O/done-$ARM  # a resend of a tag starts each arm clean (c3: a stale failed-lazy failed the rerun)
+  rm -f $O/failed-$ARM $O/done-$ARM $O/warmstop-$ARM  # a resend of a tag starts each arm clean (c3: a stale failed-lazy failed the rerun)
   RUNLOG=$O/run-$ARM-$(TZ=America/Los_Angeles date +%m%d-%H%M%S).log
   (cd $Q/cwd && exec env -i PATH=$T/venv/bin:/usr/local/bin:/usr/bin:/bin HOME=$Q/home TMPDIR=$T/tmp/job LANG=C.UTF-8 \
     LD_LIBRARY_PATH=$B/build_Release/lib TT_METAL_HOME=$HB TT_METAL_KERNEL_PATH=$KP PYTHONPATH=$W:$B/ttnn:$B/tools PYTHONDONTWRITEBYTECODE=1 \
@@ -71,15 +71,18 @@ for ARM in $(echo $ARMS | tr , " "); do
     $MENV TT_DIT_HOST_WEIGHT_CACHE=1 \
     TT_METAL_OPERATION_TIMEOUT_SECONDS=60 MINIMAX_H3_AUDIO_T_SHARD=0 $KEY \
     T1908_ROOT=$O T1908_IN=$IN T1908_LORA=$LORA T1908_ARM=$ARM T1908_SETUP=$SETUP T1908_REQ=$REQ T1908_MESH=$MESH \
-    T1908_MODEL=$MODEL T1908_FLASH=$T/models/flash T1908_BIG=$B1 T1908_TRACE=$TRACE T1908_FRAMES=${T1908_FRAMES:-243} \
+    T1908_MODEL=$MODEL T1908_FLASH=$T/models/flash T1908_BIG=$B1 T1908_TRACE=$TRACE T1908_FRAMES=${T1908_FRAMES:-243} T1908_SELFSTOP=$((now + ${T1925_STOP_AFTER:-$((share - 110))})) \
     nice -n 5 $PYT --timeout=0 > $RUNLOG 2>&1) &
   PID=$!; wait $PID; rc=$?; if [ $STOP = 1 ]; then wait $PID; rc=$?; fi; PID=
   echo "=== arm $ARM rc $rc after $(($(date +%s) - now)) s (share $share s) log $RUNLOG"
   echo "--- first error lines"; grep -n -m 3 -E "Error|FAILED|Traceback|refus|TIMEOUT" $RUNLOG | cut -c1-300
   echo "--- rows"; grep -E "T1908 (ROW|FAILED)" $RUNLOG | sed "s/^.*T1908 /T1908 /" | cut -c1-420 | head -n 12
   echo "--- adaln"; grep -m 3 -i "adaLN tables" $RUNLOG | cut -c1-200
+  echo "--- kernels"; grep -h "JIT cache stats" $RUNLOG | sed "s/^.*JIT cache stats/JIT cache stats $ARM/" | cut -c1-120
   echo "--- last 12 lines"; tail -n 12 $RUNLOG | cut -c1-300
   if [ -e $O/failed-$ARM ] || { [ $rc != 0 ] && [ ! -e $O/done-$ARM ]; }; then bad=1; echo "job1925: arm $ARM failed; later arms not started"; break; fi
+  # the arm stopped itself at its own limit (a cold kernel cache): the job ends here with 0 and is sent again
+  [ -e $O/warmstop-$ARM ] && { echo "job1925: arm $ARM stopped itself at its limit; later arms not started"; break; }
 done
 echo "job1925 ends after $(($(date +%s) - NOW)) s load $(cut -d" " -f1 /proc/loadavg)"
 [ $bad = 1 ] && exit 6

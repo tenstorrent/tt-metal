@@ -483,11 +483,41 @@ if os.environ.get("T1908_MESH") == "serving":
     ]
 
 
+class WarmStop(BaseException):
+    """The arm's own time limit (T1908_SELFSTOP, an epoch second). The tracer ends and releases an open capture on it."""
+
+
+T_START = time.time()
+
+
+def _arm_self_stop():
+    at = float(os.environ.get("T1908_SELFSTOP") or 0)
+    if not at:
+        return
+
+    def _raise(*_):
+        raise WarmStop
+
+    signal.signal(signal.SIGALRM, _raise)
+    signal.alarm(max(1, int(at - time.time())))
+
+
 @pytest.mark.parametrize(("mesh_device", "device_params"), _MESHES, indirect=["mesh_device", "device_params"])
 def test_t1908(mesh_device):
     signal.signal(signal.SIGTERM, lambda *_: (ROOT / "stop").touch())
+    _arm_self_stop()
     try:
-        _run(mesh_device)
+        try:
+            _run(mesh_device)
+        finally:
+            signal.alarm(0)
+    except WarmStop:
+        # the job's own limit: the fixture closes the device and the arm ends with rc 0 (a job that runs into the
+        # broker's limit is killed and the box is reset); what was compiled so far stays in the kernel cache
+        _append({"kind": "warm_stop", "after_s": round(time.time() - T_START, 1)})
+        logger.info("T1908 ROW warm_stop " + json.dumps({"after_s": round(time.time() - T_START, 1)}))
+        (ROOT / f"warmstop-{ARM}").touch()
+        (ROOT / f"done-{ARM}").touch()
     except Exception as exc:  # noqa: BLE001
         _append({"kind": "failed", "error": f"{type(exc).__name__}: {str(exc)[:400]}"})
         logger.error("T1908 FAILED\n" + traceback.format_exc()[-3000:])
