@@ -226,6 +226,28 @@ def _hooks(pipeline, transformer, st):
                     dtype=ttnn.bfloat16,
                     device=pipeline.mesh_device,
                 )
+            # the check that the feed took (run 7630): the held rows read back from the device after the feed, against
+            # the CPU's rows as bfloat16. rec["x"] above is taken before the feed, so it cannot show this.
+            try:
+                chk = {"forward": i + 1}
+                for name, held, rows, ch, n in (
+                    ("video", pipeline._tt_video, cpu["x"][0][st["nc"] :], st["c"], st["nv"]),
+                    ("sound", pipeline._tt_audio, cpu["xa"][0], st["ca"], st["na"]),
+                ):
+                    got = _host(held.value, ch, n)
+                    want = rows.detach().float().reshape(-1, ch)[:n].to(torch.bfloat16).cpu()
+                    d = got.double() - want.double()
+                    chk[name] = {
+                        "pcc": round(_pcc(got, want), 6),
+                        "rel_rms": round(float(d.norm() / (want.double().norm() + 1e-30)), 6),
+                        "equal": bool(torch.equal(got, want)),
+                        "rows": int(got.shape[0]),
+                        "sha_held": _tsha(got),
+                        "sha_cpu": _tsha(want),
+                    }
+                rec.setdefault("fed_check", []).append(chk)
+            except Exception as exc:  # noqa: BLE001  the pass counts without the check
+                rec.setdefault("fed_check", []).append({"forward": i + 1, "error": repr(exc)[:200]})
 
     def denoise(tr, layout, prompt_embeds, video_rows, audio_rows, scheduler, audio_scheduler, *a, **k):
         if not st.get("on"):
@@ -499,6 +521,8 @@ def _run(mesh_device):
         row = {"kind": "pass-cut" if cut else "pass", "pass": p, "setup": st["setup"], "s": round(time.perf_counter() - t1, 1)}
         row.update(forwards=len(rec["v"]), final="final" in rec, finala="finala" in rec, denoise_calls=st["calls"])
         row["fed_forwards"] = rec.get("fed_forwards", 0)
+        if rec.get("fed_check"):
+            row["fed_check"] = rec["fed_check"]
         row["adaln_precompute_end"] = getattr(pipeline, "_adaln_precompute", None)
         if "cpu" in st and len(rec["x"]) > 0 and len(rec["v"]) > 0:
             try:

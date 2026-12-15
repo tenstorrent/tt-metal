@@ -1,14 +1,37 @@
 #!/bin/bash
-# task 1917: one model-free progress line for obligation o942 at a set time (AT, epoch), with the last block line of the two
-# half-precision copies as evidence. Reads only. Ends early when the R3 row watcher has ended (it files its own progress).
+# tt-project/t1917/beat1917.sh: run 7630. A progress note with no model run every BEAT_EVERY seconds (100 minutes;
+# the spec wants one at least every 2 hours) while task 1917 waits on the route and the CPU runs. Facts only: which
+# boxes answer one `ssh <box> true`, which awaited rows are on the project host, which watchers are alive.
+# Run detached: ttp detach t1917-beat --step none --idle-ok "posts a progress note every 100 minutes" -- bash tt-project/t1917/beat1917.sh
+# It ends after BEAT_S seconds (10 h), or once /home/smarton/fasth3/private/t1917/beat.stop exists, or once every
+# watcher has ended. A later run of task 1917 may stop it by the pid in its .started file. BEAT_ONCE=1: one line, not posted.
 set -u
 cd /home/smarton/fasth3/tt-metal || exit 2
-AT=${AT:?epoch}; R=/home/smarton/fasth3/tt-metal/tt-project/state/runs/7531
-while [ "$(date +%s)" -lt "$AT" ]; do
-  [ -e $R/t1917-r3row.rc ] && { echo "beat: the R3 row watcher has ended"; exit 0; }
-  sleep 60
+P=/home/smarton/fasth3/private/t1917; D=/home/smarton/fasth3/data/t1917; R=tt-project/state/runs
+END=$(( $(date +%s) + ${BEAT_S:-36000} ))
+now() { TZ=America/Los_Angeles date '+%H:%M PST'; }
+have() { [ -s "$1" ] && echo "$2" || echo "not yet"; }
+ended() { [ -e "$1.rc" ] && echo "$2 (code $(tr -dc 0-9 < "$1.rc"))" || echo "not yet"; }
+line() {
+  local up="" down="" b w gone="" live=0
+  for b in yyz2-d30u08 yyz2-c21u08 yyz2-d35u02 yyz2-c31u02; do
+    if timeout 45 ssh -o BatchMode=yes -o ConnectTimeout=25 $b true 2> /dev/null; then up="$up $b"; else down="$down $b"; fi
+  done
+  for w in 7574/t1917-fw2-r3 7574/t1917-fw2-twin 7596/t1917-sheetw 7596/t1917-r5c 7581/t1917-r5-start 7630/t1917-r5d; do
+    [ -e $R/$w.rc ] && continue
+    if [ -s $R/$w.started ] && [ -d /proc/$(tr -dc 0-9 < $R/$w.started) ]; then live=$(( live + 1 )); else gone="$gone ${w#*/t1917-}"; fi
+  done
+  LIVE=$live
+  echo "ROWS per-forward read, progress: $(now), a timed note with no model run. Route from the project host, one ssh a box: answering:${up:- none}; not answering:${down:- none}. On the project host: lxr-fl half precision forward 4 $(have $D/r3/forward03.pt here), its sheet column $(ended $R/7596/t1917-sheetw ended); ErosMax stream half-precision bar $(have $P/note-r5-half.txt posted), its feed check (job r5d) $(have $P/note-r5d.txt posted); fl243 row $(ended $R/7596/t1917-r5c "sender ended"); fl107 half precision forwards 2-4 $(have $D/r4h/forward03.pt here). Each row posts by itself when its file arrives. Watchers alive: $live${gone:+; GONE with no exit code:$gone}."
+}
+if [ "${BEAT_ONCE:-0}" = 1 ]; then line; exit 0; fi
+while :; do
+  sleep ${BEAT_EVERY:-6000}
+  [ -e $P/beat.stop ] && exit 0
+  [ "$(date +%s)" -ge $END ] && exit 0
+  X=$(line); X=${X:0:880}
+  echo "$X"
+  ttp note "$X" > /dev/null 2>&1
+  ttp obligation progress o942 "timed progress note $(now): $(echo "$X" | cut -c60-400)" > /dev/null 2>&1
+  [ "$LIVE" = 0 ] && exit 0
 done
-line() { timeout 40 ssh -o BatchMode=yes -o ConnectTimeout=12 $1 "tail -c 4000 $2 | tr '\r' '\n' | grep -a 'block' | tail -1 | cut -c1-110" 2> /dev/null; }
-A=$(line yyz2-c21u08 /mnt/raid/smarton/fasth3-c21u08/cpu1917/detach/t1917-r3b.log)
-B=$(line yyz2-d35u02 /mnt/raid/smarton/fasth3-d35u02/cpu1917/detach/t1917-r3c.log)
-ttp obligation progress o942 "$(TZ=America/Los_Angeles date '+%H:%M PST'): half-precision run, forward 1 still going on both boxes. yyz2-c21u08: ${A:-no read}. yyz2-d35u02: ${B:-no read}"

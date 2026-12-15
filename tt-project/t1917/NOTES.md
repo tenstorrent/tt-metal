@@ -701,3 +701,52 @@ Next step (the table wake, when the probe passes, about 03:00-04:00 PST 12-15):
    (`ttp note --reply e507442db34a726d`), `ttp obligation receipt o942`; hand off done with all eight cells in `cells`
    or `cells_unrunnable`, or `continue:` follow-ups for what still runs (fl243's fp32 file about 05:30 PST then job
    r6a; R4's half-precision twin forwards 2-4 about 10:50 PST; closing the ledger entries).
+
+## Run 7630 (01:10 to about 01:30 PST 12-15): the route is down, the R5 input-row answer, the feed check (read this first)
+
+- The route from the project host to every yyz2 box (the access bridge, loopback forwards kept by the user's Mac)
+  is down since between 00:41 and 00:55 PST 12-15 ("Connection refused ... route (bridge or tunnel) down"; checked
+  01:13, 01:16, 01:20 PST). Not ours to repair: no tunnel, login, key or retry loop of our own. The CPU runs go on on
+  their boxes; all watchers here are alive and take up when it is back. The wake that woke this run was `down-r3`.
+- Coordinator's update on R5 (job r5b): its "input" row (-0.0001 / 1.414) is `rec["x"]`, which `drive1917e.py` takes
+  BEFORE the feed: at forward 1 the device's own start noise, and the R5 CPU run has its own noise. The feed ran by the
+  log (fed_forwards 1, prompt rows 0.999979) but no readback was on record. Answer posted to the coordinator 01:16 PST
+  (`note-r5-input-answer.txt`) and to ltx-rt-mac 01:24 PST (`note-r5-input-mac.txt`, id 2e416ff768cf06cd).
+- `drive1917e.py`: new `fed_check` in the pass row: after `held.update` the held video and sound rows are read back
+  and set against the CPU's rows as bfloat16 (pcc, rel_rms, equal, rows, sha_held, sha_cpu), one entry per fed forward.
+  The copy on yyz2-d30u08 (`$Q/bin/drive1917e.py`) is the old one until `sendr5d.sh` stages it (sha256 checked).
+- `sendr5d.sh`: detached as `t1917-r5d` (run 7630; log and rc `tt-project/state/runs/7630/t1917-r5d.{log,rc}`). Waits
+  for the route (cap 8 h from 01:15 PST, then code 75), stages the driver, waits for two broker reads 40 s apart with
+  no task-1916 job, sends job r5d (r5b again) through the broker, compares, and posts "ROWS per-forward read R5 feed
+  check: ..." to the coordinator and ltx-rt-mac (`note-r5d.txt`, `note-r5d.id`): "the feed took" when both PCC >=
+  0.9999, else "THE FEED DID NOT TAKE" (then the r5b row does not stand: rerun or explain). Codes 4, 6, 7 wake.
+  Job r6a (fl243, by `sendr5.sh c`) uses the same staged driver, so its row carries the check too once r5d went first.
+- `beat1917.sh`: detached as `t1917-beat` (run 7630; pid in `runs/7630/t1917-beat.started`). Every 100 minutes (first
+  about 03:03 PST) it posts "ROWS per-forward read, progress: ..." with no model run: which boxes answer, which awaited
+  rows are on the project host, how many watchers live; and `ttp obligation progress o942`. Ends after 10 h, or once
+  `/home/smarton/fasth3/private/t1917/beat.stop` exists, or once every watcher has ended. A run that posts its own
+  notes may stop it by that pid.
+- `wake1917c.sh <soft cap> <hard cap>`: calls wake1917b.sh (no cap) and adds the r5d sender (error codes, gone), a
+  "feed did not take" event, the `all` event (every watcher and sender ended: the full table) and the caps. The soft
+  cap wakes only once the route has answered for 40 minutes. Switched off in this run: `seen-down-r3`, `seen-down-r4`,
+  `seen-down-twin` (the route is known down). Probe: `bash tt-project/t1917/wake1917c.sh 1797334800 1797355200`
+  (soft 03:40 PST, hard 09:20 PST 12-15).
+- Watcher deadlines if the route stays down: `sendr5.sh c` 07:36 PST (then code 75: start it again with a longer
+  WAIT_S), sheet waiter 09:44 PST, row watchers r3 and twin 12:03 PST, r5d sender about 09:15 PST.
+- ROWS.md (state of 01:25 PST 12-15, 190 lines) now has: R3 forward 3 three ways (video and sound), fl107 free forward 4
+  with the final latent, fl107 fed in forwards 1-4 (job r4b), the ErosMax stream forward-1 row (job r5b) with the
+  note on its input row, the reading of 01:25 PST. Still missing: R3 forward 4, the final latent three ways,
+  pix-r3-half.txt and the sheet's third column; R5's half-precision bar (`note-r5-half.txt`) and feed check
+  (`note-r5d.txt`); fl243 (job r6a); fl107's half-precision forwards 2-4 (twin, about 10:50 PST).
+- Notes of this run: 01:16 PST R5 input-row answer; 01:17 PST times note (route down, told times shift by the
+  outage; R3's block pace on yyz2-c21u08 had not slowed: 207-231 s a block at 00:41 PST).
+
+Next step (when the probe passes):
+1. `tail -5 tt-project/state/runs/7630/t1917-{r5d,beat}.log`, then the 10-line tails of `runs/7574/t1917-fw2-{r3,twin}.log`,
+   `runs/7596/t1917-{r5c,sheetw}.log`, `runs/7581/t1917-r5-start.log`; `ls -t /home/smarton/fasth3/private/t1917 | head -20`.
+2. Put into ROWS.md what arrived (the list of "still missing" above), each with its file; bring the reading up to
+   date (three readings per job, no verdict). If `note-r5d.txt` says the feed did not take: say so plainly in the next
+   ROWS note and rerun the row.
+3. Post the ROWS note(s) and the rows-only reply to ltx-rt-mac (`ttp note --reply e507442db34a726d`, under 900
+   characters, "[Authored by AI]"). When R1-R4 are whole (R4 needs the twin's forwards 2-4): `ttp obligation receipt o942`,
+   `touch /home/smarton/fasth3/private/t1917/beat.stop`, hand off done with the eight cells, or `continue:` follow-ups.
