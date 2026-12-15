@@ -73,10 +73,7 @@ class ApiValidationTests(unittest.TestCase):
 
     def populate_prefixes(self):
         includes = [
-            {"tt-umd": "tt-umd/types/arch.hpp", "tt-umd-utils": "tt-umd-utils/semver.hpp"}.get(
-                prefix, f"{prefix}/example.hpp"
-            )
-            for prefix in ALLOWED_PREFIXES
+            {"tt-umd": "tt-umd/types/arch.hpp"}.get(prefix, f"{prefix}/example.hpp") for prefix in ALLOWED_PREFIXES
         ]
         return self.header(
             "internal/allowlist.hpp", "#pragma once\n" + "".join(f"#include <{name}>\n" for name in includes)
@@ -87,8 +84,17 @@ class ApiValidationTests(unittest.TestCase):
             "stable": "tt-metalium/stable.hpp",
             "experimental": "tt-metalium/experimental/feature.hpp",
             "internal": "internal/private.hpp",
+            "legacy": "tt-metalium/mesh/legacy/old.hpp",
         }
-        forbidden = {("stable", "experimental"), ("stable", "internal"), ("experimental", "internal")}
+        forbidden = {
+            ("stable", "experimental"),
+            ("stable", "internal"),
+            ("experimental", "internal"),
+            ("stable", "legacy"),
+            ("experimental", "legacy"),
+            ("legacy", "experimental"),
+            ("legacy", "internal"),
+        }
         for source_tier, source in paths.items():
             for target_tier, target in paths.items():
                 with self.subTest(source=source_tier, target=target_tier):

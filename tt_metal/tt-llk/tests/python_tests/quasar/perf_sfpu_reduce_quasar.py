@@ -30,8 +30,9 @@ def perf_input_dimensions(formats):
     16-bit, 4 at 32-bit, the same ceiling the functional sweep uses per format. The square is the
     one extra row-axis case: both factors of row_base = rt * block_ct_dim * REDUCE_TILE_STRIDE
     exceed one there. The single tile is the like-for-like point against Wormhole and Blackhole,
-    whose perf_sfpu_reduce runs only single 32x32 tiles ({Float32, Int32} x {ReduceRow,
-    ReduceColumn} x {Max, Sum, Average}, less Int32 row Average). The column axis reduces tile by
+    whose perf_sfpu_reduce runs it plus the dest-full blocks and the square wherever the
+    functional validity check accepts them ({Float32, Int32} x {ReduceRow, ReduceColumn} x
+    {Max, Sum, Average, Min}, less Int32 row Average); Float16_b is Quasar only. The column axis reduces tile by
     tile, so its rows across these shapes are knowingly duplicates.
     """
     dest_acc = dest_acc_for(formats.input_format)
@@ -67,7 +68,7 @@ PERF_INPUT_BOUNDS = (-100, 100)
     pool_type=PERF_POOLS,
     formats=PERF_FORMATS,
     mathop=get_supported_reduce_axes,
-    dimension_combinations=perf_input_dimensions,
+    input_dimensions=perf_input_dimensions,
     run_types=PERF_RUN_TYPES_QUASAR,
     loop_factor=[PERF_LOOP_FACTOR_QUASAR],
     is_perf=[True],
@@ -77,7 +78,7 @@ def test_perf_sfpu_reduce_quasar(
     pool_type,
     formats,
     mathop,
-    dimension_combinations,
+    input_dimensions,
     run_types,
     loop_factor,
     is_perf,
@@ -92,7 +93,7 @@ def test_perf_sfpu_reduce_quasar(
         mathop,
         pool_type,
         PERF_INPUT_BOUNDS,
-        dimension_combinations,
+        input_dimensions,
         TILE_DIM,
         run_types=run_types,
         loop_factor=loop_factor,

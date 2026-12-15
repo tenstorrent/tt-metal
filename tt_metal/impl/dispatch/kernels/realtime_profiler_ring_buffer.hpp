@@ -72,8 +72,8 @@ static_assert(offsetof(RtProfilerRingBuffer, data) == 64);
 #define RT_PROF_NCRISC_DBG_SET(rb, field, value) ((rb)->ncrisc_debug.field = (value))
 #define RT_PROF_NCRISC_DBG_INC(rb, field) ((rb)->ncrisc_debug.field++)
 #else
-#define RT_PROF_NCRISC_DBG_SET(rb, field, value) ((void)0)
-#define RT_PROF_NCRISC_DBG_INC(rb, field) ((void)0)
+#define RT_PROF_NCRISC_DBG_SET(rb, field, value) (void(sizeof(rb)), void(sizeof(value)))
+#define RT_PROF_NCRISC_DBG_INC(rb, field) (void(sizeof(rb)))
 #endif
 
 // Bytes reserved for the D2H sender socket config (sender_socket_md + bytes_acked +

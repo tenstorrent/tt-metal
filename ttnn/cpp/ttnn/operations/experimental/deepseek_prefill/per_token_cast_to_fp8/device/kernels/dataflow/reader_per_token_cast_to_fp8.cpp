@@ -20,6 +20,7 @@
 #include "api/dataflow/circular_buffer.h"
 #include "api/dataflow/noc.h"
 #include "api/tensor/noc_traits.h"
+#include "ttnn/cpp/ttnn/operations/experimental/deepseek_prefill/per_token_cast_to_fp8/device/kernels/dataflow/fp8_block_quant_dataflow.hpp"
 
 void kernel_main() {
 #ifdef INPUT_TILE_LAYOUT
@@ -42,11 +43,8 @@ void kernel_main() {
     constexpr uint32_t tile_w = get_compile_time_arg_val(4);
     constexpr uint32_t face_h = get_compile_time_arg_val(5);
     constexpr uint32_t face_w = get_compile_time_arg_val(6);
-    constexpr uint32_t ONE_F32_BITS = 0x3f800000u;  // 1.0f
-    constexpr uint32_t face_elems = face_h * face_w;                       // fp32 elements per face
-    constexpr uint32_t num_faces = (tile_h / face_h) * (tile_w / face_w);  // faces per tile
-    constexpr uint32_t block_w = 128;                                      // BlockW
-    constexpr uint32_t tiles_per_block = block_w / tile_w;                 // BlockWt (BlockHt = 1)
+    constexpr uint32_t block_w = 128;                       // BlockW
+    constexpr uint32_t tiles_per_block = block_w / tile_w;  // BlockWt (BlockHt = 1)
 #ifndef INPUT_TILE_LAYOUT
     constexpr uint32_t input_block_bytes = get_compile_time_arg_val(1);  // 128 * elem_size
     constexpr uint32_t elem_bytes = input_block_bytes / block_w;         // input element size
@@ -59,18 +57,7 @@ void kernel_main() {
     CircularBuffer cb_in_obj(cb_in);
     CircularBuffer cb_scaler_obj(cb_scaler);
 
-    // Fill the reduce scaler tile: zero, then 1.0 in row 0 of each face (reduce MAX layout).
-    cb_scaler_obj.reserve_back(1);
-    CoreLocalMem<volatile uint32_t> sc(cb_scaler_obj.get_write_ptr());
-    noc.async_write_zeros(cb_scaler_obj, get_tile_size(cb_scaler), {.offset_bytes = 0});
-    noc.write_zeros_l1_barrier();
-
-    for (uint32_t f = 0; f < num_faces; ++f) {
-        for (uint32_t j = 0; j < face_w; ++j) {  // row 0 of the face
-            sc[f * face_elems + j] = ONE_F32_BITS;
-        }
-    }
-    cb_scaler_obj.push_back(1);
+    fp8_block_quant::fill_reduce_max_scaler<tile_h, tile_w, face_h, face_w>(noc, cb_scaler_obj);
 
 #ifdef INPUT_TILE_LAYOUT
     // Tiles are dense in tile-index space and one tile-row is exactly scale_blocks_per_row blocks wide

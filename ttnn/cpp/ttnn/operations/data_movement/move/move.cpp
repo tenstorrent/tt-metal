@@ -12,8 +12,9 @@
 
 #include <algorithm>
 
-#include <tt-metalium/hal.hpp>
-#include <tt-metalium/allocator.hpp>
+#include <tt-metalium/experimental/mesh_device_properties.hpp>
+#include <tt-metalium/mesh/allocator.hpp>
+#include <tt-metalium/utils/math.hpp>
 #include <tt-metalium/experimental/distributed_tensor/distributed_tensor_apis.hpp>
 #include <tt-metalium/experimental/tensor_layout_apis_with_custom_alignment.hpp>
 
@@ -30,8 +31,8 @@ namespace ttnn::operations::data_movement {
  */
 Tensor create_ghost_tensor(const Tensor& input_tensor) {
     const auto& mesh_buffer = input_tensor.mesh_buffer();
-    auto ghost_mesh_buffer = tt::tt_metal::distributed::MeshBuffer::create(
-        mesh_buffer.global_config(), mesh_buffer.device_local_config(), mesh_buffer.device(), mesh_buffer.address());
+    auto ghost_mesh_buffer = tt::tt_metal::distributed::MeshBuffer::create_view(
+        mesh_buffer, mesh_buffer.device_local_config(), mesh_buffer.device(), mesh_buffer.address());
     return Tensor(mesh_tensor_from_buffer_with_topology(
         std::move(*ghost_mesh_buffer), input_tensor.tensor_spec(), input_tensor.tensor_topology()));
 }
@@ -96,7 +97,9 @@ inline Tensor move_impl(const Tensor& input_tensor, const std::optional<MemoryCo
         output_tensor.mesh_buffer().page_size(),
         num_l1_banks,
         std::max(
-            {hal::get_l1_alignment(), ghost_input_tensor.buffer()->alignment(), output_tensor.buffer()->alignment()}));
+            {tt::tt_metal::experimental::get_device_properties(*ghost_input_tensor.device()).node_local_mem_alignment(),
+             ghost_input_tensor.buffer()->alignment(),
+             output_tensor.buffer()->alignment()}));
 
     if (move_within_same_mem_space) {
         switch (input_mem_config.buffer_type()) {
@@ -111,19 +114,62 @@ inline Tensor move_impl(const Tensor& input_tensor, const std::optional<MemoryCo
         }
     }
 
-    bool fits_in_cb =
-        (output_tensor.device()->allocator()->get_base_allocator_addr(HalMemType::L1) + size_per_l1_bank) <=
-        (output_mem_config.buffer_type() == tt::tt_metal::BufferType::L1 ? output_tensor.mesh_buffer().address()
-                                                                         : output_tensor.device()->l1_size_per_core());
+    const uint32_t l1_base_addr = ttnn::prim::move_l1_program_local_base(output_tensor);
+    const uint32_t cb_limit = ttnn::prim::move_l1_cb_limit(ghost_input_tensor, output_tensor);
+    bool fits_in_cb = (l1_base_addr + size_per_l1_bank) <= cb_limit;
 
+    // The MULTI_CORE copy double-buffers each page in a CB, which must also stay clear of the input.
+    const uint32_t copy_cb_size =
+        2 * tt::align(
+                ghost_input_tensor.mesh_buffer().page_size(),
+                std::max(ghost_input_tensor.buffer()->alignment(), output_tensor.buffer()->alignment()));
+    bool copy_cb_fits = (l1_base_addr + copy_cb_size) <= cb_limit;
+
+    const bool output_interleaved = output_mem_config.memory_layout() == TensorMemoryLayout::INTERLEAVED;
     ttnn::prim::MoveOpParallelizationStrategy move_op_parallelization_strategy =
         ttnn::prim::MoveOpParallelizationStrategy::MULTI_CORE;
-    if ((not non_overlap) and fits_in_cb and compute_with_storage_grid_size.x > 1 and
-        compute_with_storage_grid_size.y > 1) {
-        move_op_parallelization_strategy = ttnn::prim::MoveOpParallelizationStrategy::MULTI_CORE_OVERLAP;
+    if (not non_overlap) {
+        // MULTI_CORE splits pages across cores without synchronization, so an overlapping move must either stage
+        // through L1 or copy each bank on a single core in a direction that reads every page before it is overwritten.
+        if (fits_in_cb and compute_with_storage_grid_size.x > 1 and compute_with_storage_grid_size.y > 1) {
+            move_op_parallelization_strategy = ttnn::prim::MoveOpParallelizationStrategy::MULTI_CORE_OVERLAP;
+        } else {
+            TT_FATAL(
+                output_interleaved,
+                "ttnn.move: the output overlaps the input and cannot be staged in L1 ({} B per core needed, {} B "
+                "free), and an overlapping move to a {} output is only supported through staging. The input has "
+                "already been deallocated.",
+                size_per_l1_bank,
+                cb_limit > l1_base_addr ? cb_limit - l1_base_addr : 0,
+                output_mem_config.memory_layout());
+            move_op_parallelization_strategy = ttnn::prim::MoveOpParallelizationStrategy::MULTI_CORE_BANK_SPLIT;
+        }
+    } else if (not copy_cb_fits) {
+        TT_FATAL(
+            output_interleaved,
+            "ttnn.move: the copy's {} B two-page CB would overlap the input or another L1 buffer (L1 base {}, lowest "
+            "buffer at {}), and the bank-split fallback doesn't support a {} output. The input has already been "
+            "deallocated.",
+            copy_cb_size,
+            l1_base_addr,
+            cb_limit,
+            output_mem_config.memory_layout());
+        move_op_parallelization_strategy = ttnn::prim::MoveOpParallelizationStrategy::MULTI_CORE_BANK_SPLIT;
     }
 
-    return ttnn::prim::move(ghost_input_tensor, output_tensor, output_mem_config, move_op_parallelization_strategy);
+    uint32_t bank_split_pages_per_batch = 1;
+    if (move_op_parallelization_strategy == ttnn::prim::MoveOpParallelizationStrategy::MULTI_CORE_BANK_SPLIT) {
+        bank_split_pages_per_batch = ttnn::prim::move_bank_split_pages_per_batch(ghost_input_tensor, output_tensor);
+        // Checked on every call: a cached program keeps its CB at the allocator base while the input address changes.
+        ttnn::prim::validate_move_bank_split_staging(ghost_input_tensor, output_tensor, bank_split_pages_per_batch);
+    }
+
+    return ttnn::prim::move(
+        ghost_input_tensor,
+        output_tensor,
+        output_mem_config,
+        move_op_parallelization_strategy,
+        bank_split_pages_per_batch);
 }
 
 inline Tensor move_sharded(const Tensor& input_tensor, const std::optional<MemoryConfig>& mem_config) {

@@ -2,18 +2,19 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
+// Metal 2.0 version: named runtime args, a DataflowBuffer binding "out" (producer) and a tensor binding "src_tensor"
+// (one page per stick). Referenced only by test_interleaved_layouts.cpp.
+
 #include <stdint.h>
 #include "api/dataflow/dataflow_api.h"
+#include "api/dataflow/dataflow_buffer.h"
+#include "api/dataflow/noc.h"
+#include "api/tensor/noc_traits.h"
+#include "experimental/kernel_args.h"
 
 void kernel_main() {
-    // Constexpr
-    constexpr uint32_t num_dram_channels = 8;
-    constexpr uint32_t log_base_2_of_num_dram_channels = 3;
-    constexpr uint32_t cb_id_in0 = 0;
-
-    const uint32_t src_addr = get_arg_val<uint32_t>(0);
-    const uint32_t num_sticks = get_arg_val<uint32_t>(1);
-    const uint32_t stick_size = get_arg_val<uint32_t>(2);
+    const uint32_t num_sticks = get_arg(args::num_sticks);
+    const uint32_t stick_size = get_arg(args::stick_size);
 
     // TODO(agrebenisan): This isn't good... here we are assuming
     // that the stick size dictates tiles c, but stick size
@@ -22,22 +23,20 @@ void kernel_main() {
     const uint32_t num_tiles_c = stick_size / 64;  // Assuming 2 bytes per datum, there are 64 bytes per tile row
     uint32_t stick_id = 0;
 
-    constexpr auto src_args = TensorAccessorArgs<0>();
-    const auto s = TensorAccessor(src_args, src_addr);
+    Noc noc;
+    DataflowBuffer dfb_out(dfb::out);
+    const auto s = TensorAccessor(tensor::src_tensor);
 
     for (uint32_t i = 0; i < num_sticks / 32; i++) {
         // We reserve back an entire tile row and issue a bunch of reads
-        cb_reserve_back(cb_id_in0, num_tiles_c);
-        uint32_t l1_write_addr = get_write_ptr(cb_id_in0);
+        dfb_out.reserve_back(num_tiles_c);
+        uint32_t dfb_write_offset = 0;
         for (uint32_t j = 0; j < 32; j++) {
-            uint64_t src_noc_addr = get_noc_addr(stick_id, s);
-
-            uint32_t bank_id = stick_id & (num_dram_channels - 1);
-            noc_async_read(src_noc_addr, l1_write_addr, stick_size);
-            l1_write_addr += stick_size;
+            noc.async_read(s, dfb_out, stick_size, {.page_id = stick_id}, {.offset_bytes = dfb_write_offset});
+            dfb_write_offset += stick_size;
             stick_id++;
         }
-        noc_async_read_barrier();
-        cb_push_back(cb_id_in0, num_tiles_c);
+        noc.async_read_barrier();
+        dfb_out.push_back(num_tiles_c);
     }
 }

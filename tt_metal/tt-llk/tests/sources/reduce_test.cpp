@@ -20,12 +20,16 @@ std::uint32_t math_sync_tile_dst_index = 0;
 
 static constexpr bool IS_SWAPPED_REDUCE_ROW = (REDUCE_DIM == ckernel::ReduceDim::REDUCE_ROW) && (POOL_TYPE != ckernel::PoolType::MAX);
 
-// Swapped 4-face REDUCE_ROW posts one SrcA/SrcB handoff per tile; every other path posts one per data face.
+// On Blackhole every reduce path posts one SrcA/SrcB handoff per tile.
 // Must match _llk_unpack_AB_reduce_mop_config_: the isolate-mode dvalid mocks are sized from it.
-inline std::uint32_t reduce_src_dvalids_per_tile(const ckernel::TensorShape& tensor_shape)
+inline std::uint32_t reduce_src_dvalids_per_tile([[maybe_unused]] const ckernel::TensorShape& tensor_shape)
 {
+#ifdef ARCH_BLACKHOLE
+    return 1;
+#else
     const std::uint32_t num_faces = tensor_shape.total_num_faces();
     return (IS_SWAPPED_REDUCE_ROW && num_faces == ckernel::MAX_NUM_FACES) ? 1 : num_faces;
+#endif
 }
 
 #ifdef LLK_TRISC_UNPACK
@@ -39,7 +43,6 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const FormatConfig& formats = params.formats;
 #endif
 #ifndef SPEED_OF_LIGHT
-    const std::uint32_t LOOP_FACTOR        = params.LOOP_FACTOR;
     const std::uint32_t TILE_CNT           = params.TILE_CNT;
     const std::uint32_t TILE_SIZE_UNPACK_A = params.TILE_SIZE_UNPACK_A;
     const std::uint32_t TILE_SIZE_UNPACK_B = params.TILE_SIZE_UNPACK_B;
@@ -128,7 +131,6 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const FormatConfig& formats = params.formats;
 #endif
 #ifndef SPEED_OF_LIGHT
-    const std::uint32_t LOOP_FACTOR        = params.LOOP_FACTOR;
     const std::uint32_t TILE_CNT           = params.TILE_CNT;
     const std::uint32_t NUM_TILES_IN_BLOCK = params.NUM_TILES_IN_BLOCK;
     const bool IS_REDUCE_TO_ONE            = params.IS_REDUCE_TO_ONE;
@@ -226,7 +228,6 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const FormatConfig& formats = params.formats;
 #endif
 #ifndef SPEED_OF_LIGHT
-    const std::uint32_t LOOP_FACTOR        = params.LOOP_FACTOR;
     const std::uint32_t NUM_TILES_IN_BLOCK = params.NUM_TILES_IN_BLOCK;
     const int OUTPUT_TILE_CNT              = params.OUTPUT_TILE_CNT;
     const int in0_face_r_dim               = params.in0_face_r_dim;

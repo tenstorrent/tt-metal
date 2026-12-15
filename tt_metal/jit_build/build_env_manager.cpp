@@ -16,7 +16,7 @@
 
 #include <tt_stl/assert.hpp>
 #include "common/stable_hash.hpp"
-#include <tt-metalium/hal_types.hpp>
+#include <tt-metalium/vocabulary/hal_types.hpp>
 #include "jit_build/build.hpp"
 #include "jit_build/precompiled.hpp"
 #include "jit_build/jit_device_config.hpp"
@@ -108,6 +108,9 @@ uint64_t compute_build_key(const JitDeviceConfig& config, const llrt::RunTimeOpt
     hasher.update(static_cast<uint32_t>(config.l1_banks_form_selector_run));
 
     hasher.update(rtoptions.get_compile_hash_string());
+    if (config.arch == tt::ARCH::QUASAR) {
+        hasher.update(rtoptions.get_riscv_pmc_dm_hash_string());
+    }
 
     return hasher.digest();
 }

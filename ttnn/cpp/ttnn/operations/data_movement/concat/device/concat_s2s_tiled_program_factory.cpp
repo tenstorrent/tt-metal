@@ -10,8 +10,8 @@
 
 #include "ttnn/tensor/tensor.hpp"
 #include "ttnn/operations/data_movement/common/common.hpp"
-#include <tt-metalium/constants.hpp>
-#include <tt-metalium/hal.hpp>
+#include <tt-metalium/data_formats/tile_constants.hpp>
+#include <tt-metalium/discovery/hal.hpp>
 #include <tt-metalium/workload/run_args/program_run_args.hpp>
 #include <tt-metalium/workload/specification/program_spec.hpp>
 
@@ -76,7 +76,6 @@ ttnn::device_operation::ProgramArtifacts ConcatS2STiledProgramFactory::create_pr
     const KernelSpecName COMPUTE{"compute"};
     const DFBSpecName INPUT0_DFB{"s2s_tiled_input0"};
     const DFBSpecName INPUT1_DFB{"s2s_tiled_input1"};
-    const DFBSpecName OUTPUT_DFB{"s2s_tiled_output"};
     const DFBSpecName INPUT0_TRANSPOSE_DFB{"s2s_tiled_input0_transpose"};
     const DFBSpecName INPUT1_TRANSPOSE_DFB{"s2s_tiled_input1_transpose"};
     const DFBSpecName CONCAT_DFB{"s2s_tiled_concat"};
@@ -113,13 +112,13 @@ ttnn::device_operation::ProgramArtifacts ConcatS2STiledProgramFactory::create_pr
         get_num_tiles_per_shard(output.shard_spec().value());
 
     TT_FATAL(inputs.at(0).get().dtype() == inputs.at(1).get().dtype(), "Input tensor data types must match");
-    const tt::DataFormat data_format = datatype_to_dataformat_converter(inputs.at(0).get().dtype());
+    const tt::DataFormat data_format = cb_dataformat_for(inputs.at(0).get().dtype());
     const uint32_t tile_size = tt::tile_size(data_format);
 
-    // The three tensor-backed buffers borrow their tensors' shard memory; the four below them are
-    // ordinary L1 scratch.
+    // The two input buffers borrow their tensors' shard memory; the four below them are ordinary L1
+    // scratch. The output shard is not a buffer: the writer reaches it as node-local tensor memory.
     Group<DataflowBufferSpec> dataflow_buffers;
-    dataflow_buffers.reserve(num_input_tensors + 5);
+    dataflow_buffers.reserve(num_input_tensors + 4);
 
     const std::array<DFBSpecName, 2> input_dfb_names = {INPUT0_DFB, INPUT1_DFB};
     const std::array<TensorParamName, 2> input_param_names = {INPUT_0, INPUT_1};
@@ -128,21 +127,19 @@ ttnn::device_operation::ProgramArtifacts ConcatS2STiledProgramFactory::create_pr
         const uint32_t total_num_tiles = get_total_num_tiles_per_shard(num_tiles_for_each_input_shard[idx]);
         dataflow_buffers.push_back(DataflowBufferSpec{
             .unique_id = input_dfb_names[idx],
-            .entry_size = tt::tile_size(datatype_to_dataformat_converter(input_tensor.dtype())),
+            .entry_size = tt::tile_size(cb_dataformat_for(input_tensor.dtype())),
             .num_entries = total_num_tiles,
-            .data_format_metadata = datatype_to_dataformat_converter(input_tensor.dtype()),
+            .data_format_metadata = cb_dataformat_for(input_tensor.dtype()),
             .borrowed_from = input_param_names[idx],
         });
     }
 
-    const uint32_t total_num_output_tiles = get_total_num_tiles_per_shard(num_tiles_for_output_shard);
-    dataflow_buffers.push_back(DataflowBufferSpec{
-        .unique_id = OUTPUT_DFB,
-        .entry_size = tt::tile_size(datatype_to_dataformat_converter(output.dtype())),
-        .num_entries = total_num_output_tiles,
-        .data_format_metadata = datatype_to_dataformat_converter(output.dtype()),
-        .borrowed_from = OUTPUT,
-    });
+    // The writer copies every concatenated row into the output shard, so the shard must hold them all.
+    TT_FATAL(
+        get_total_num_tiles_per_shard(num_tiles_for_output_shard) >=
+            num_tiles_for_each_input_shard[0].first *
+                (num_tiles_for_each_input_shard[0].second + num_tiles_for_each_input_shard[1].second),
+        "Output shard is too small to hold the concatenated input shards");
 
     tt::DataFormat dfb_data_format = data_format;
     uint32_t dfb_tile_size = tile_size;
@@ -187,7 +184,8 @@ ttnn::device_operation::ProgramArtifacts ConcatS2STiledProgramFactory::create_pr
     // >> (input_tensors[0].padded_shape()[-1] / groups % TILE_WIDTH == 0
     // >> && input_tensors[1].padded_shape()[-1] / groups % TILE_WIDTH == 0)
     constexpr uint32_t MAX_1_BYTE_TILES_PER_BATCH = 16;
-    // 32-bit Dest halves per-tile capacity; floor sub-2-byte elements at 2 to stay inside Dest when 8-bit ints are promoted.
+    // 32-bit Dest halves per-tile capacity; floor sub-2-byte elements at 2 to stay inside Dest when 8-bit ints are
+    // promoted.
     const uint32_t effective_element_size = ttnn::operations::data_movement::requires_32bit_dest(data_format)
                                                 ? std::max<uint32_t>(inputs[0].get().element_size(), 2u)
                                                 : inputs[0].get().element_size();
@@ -264,11 +262,10 @@ ttnn::device_operation::ProgramArtifacts ConcatS2STiledProgramFactory::create_pr
         .hw_config = ttnn::create_reader_datamovement_config(),
     };
 
-    // The writer is the only kernel that touches the output buffer: it packs into the resident
-    // output shard and nothing downstream drains it. A single toucher cannot present a producer and
-    // a consumer on distinct kernels, so bind this one kernel as both — a self-loop. On Gen1 the
-    // buffer lowers to a plain circular buffer that one RISC both fills and drains, so runtime
-    // behaviour is identical to the legacy circular buffer and the kernel code is untouched.
+    // The writer is the only kernel that touches the output shard, and nothing downstream drains it.
+    // It reaches the shard as node-local tensor memory (LocalTensorAccessor) rather than through a
+    // dataflow buffer it would have to both fill and drain: Quasar does not allow one data-movement
+    // kernel at both ends of a buffer.
     KernelSpec writer_spec{
         .unique_id = WRITER,
         .source =
@@ -277,21 +274,12 @@ ttnn::device_operation::ProgramArtifacts ConcatS2STiledProgramFactory::create_pr
         .dfb_bindings =
             {
                 DFBBinding{
-                    .dfb_spec_name = OUTPUT_DFB,
-                    .accessor_name = "output",
-                    .endpoint_type = DFBEndpointType::PRODUCER,
-                },
-                DFBBinding{
-                    .dfb_spec_name = OUTPUT_DFB,
-                    .accessor_name = "output",
-                    .endpoint_type = DFBEndpointType::CONSUMER,
-                },
-                DFBBinding{
                     .dfb_spec_name = OUTPUT_TRANSPOSE_DFB,
                     .accessor_name = "output_transpose",
                     .endpoint_type = DFBEndpointType::CONSUMER,
                 },
             },
+        .tensor_bindings = {TensorBinding{.tensor_parameter_name = OUTPUT, .accessor_name = "output"}},
         .compile_time_args = common_compile_time_args,
         .hw_config = ttnn::create_writer_datamovement_config(),
     };
@@ -373,9 +361,8 @@ ttnn::device_operation::ProgramArtifacts ConcatS2STiledProgramFactory::create_pr
     kernels.push_back(std::move(writer_spec));
     kernels.push_back(std::move(compute_spec));
 
-    // No kernel builds a TensorAccessor here, so no tensor is bound on a KernelSpec. The three
-    // parameters exist because the tensor-backed buffers above borrow their memory, which is a use
-    // in its own right: each buffer's L1 address resolves at run time from the matching argument.
+    // The input parameters back the borrowed input buffers above: each buffer's L1 address resolves
+    // at run time from the matching argument. The output parameter is bound to the writer.
     ProgramSpec spec{
         .name = "concat_s2s_tiled",
         .kernels = std::move(kernels),
@@ -396,8 +383,7 @@ ttnn::device_operation::ProgramArtifacts ConcatS2STiledProgramFactory::create_pr
             },
     };
 
-    // The factory sets no runtime args at all, so ProgramRunArgs carries only the tensor arguments
-    // the borrowed buffers resolve their addresses from.
+    // The factory sets no runtime args at all, so ProgramRunArgs carries only the tensor arguments.
     ProgramRunArgs run_args;
     run_args.tensor_args.emplace(INPUT_0, inputs[0].get());
     run_args.tensor_args.emplace(INPUT_1, inputs[1].get());

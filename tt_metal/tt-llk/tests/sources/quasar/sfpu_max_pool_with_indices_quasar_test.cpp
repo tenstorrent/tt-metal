@@ -36,7 +36,6 @@ void run_kernel(RUNTIME_PARAMETERS params)
 #endif
 #ifndef SPEED_OF_LIGHT
     const std::uint32_t TILE_CNT        = params.TILE_CNT;
-    const std::uint32_t LOOP_FACTOR     = params.LOOP_FACTOR;
     const std::uint32_t TEST_FACE_R_DIM = params.TEST_FACE_R_DIM;
     const std::uint32_t num_faces       = params.num_faces;
     const Operand& buffer_A             = params.buffer_A;
@@ -73,6 +72,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
 #include "llk_math_eltwise_unary_sfpu.h"
 #include "llk_sfpu/ckernel_sfpu_max_pool_indices.h"
 #include "llk_sfpu/llk_math_eltwise_binary_sfpu_macros.h"
+#include "llk_sfpu_common.h"
 #include "params.h"
 
 using namespace ckernel;
@@ -89,7 +89,6 @@ void run_kernel(RUNTIME_PARAMETERS params)
 #endif
 #ifndef SPEED_OF_LIGHT
     const std::uint32_t TILE_CNT       = params.TILE_CNT;
-    const std::uint32_t LOOP_FACTOR    = params.LOOP_FACTOR;
     const std::uint32_t SRC0_TILE_IDX  = params.SRC0_TILE_IDX;
     const std::uint32_t SRC1_TILE_IDX  = params.SRC1_TILE_IDX;
     const std::uint32_t MAX_POOL_CHUNK = params.MAX_POOL_CHUNK;
@@ -102,6 +101,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
         ZONE_SCOPED("INIT")
         set_up_unpack_to_sfpu_to_pack_dest_dvalid_chain<dest_dvalid_client::SFPU>();
         _llk_math_srcAB_hw_configure_<is_fp32_dest_acc_en>(math_format, math_format);
+        _llk_sfpu_hw_configure_<is_fp32_dest_acc_en>();
         _llk_math_eltwise_sfpu_init_();
         // After _llk_math_eltwise_sfpu_init_(), which resets the SFPU Control Register init sets.
         init_max_pool_with_indices<APPROX_MODE, MAX_POOL_LAYOUT>();
@@ -146,7 +146,6 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const FormatConfig& formats = params.formats;
 #endif
 #ifndef SPEED_OF_LIGHT
-    const std::uint32_t LOOP_FACTOR     = params.LOOP_FACTOR;
     const std::uint32_t DST_TILE_IDX    = params.DST_TILE_IDX;
     const std::uint32_t TEST_FACE_R_DIM = params.TEST_FACE_R_DIM;
     const std::uint32_t num_faces       = params.num_faces;

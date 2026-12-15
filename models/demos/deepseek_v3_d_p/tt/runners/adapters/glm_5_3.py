@@ -50,14 +50,12 @@ class GLM53Adapter(MLAPrefillAdapter):
         "/mnt/weka/model-cache/scratch/zai-org/GLM-5.3-Cache/golden_traces/vllm-glm53-indexer-kcache-55k"
     )
 
-    # Routing consumes 512 B; leave 256 B for sparse-MLA high-bandwidth-gather semaphores and rest for other needs.
-    # 1216: the tp_sharded fallback gather (used wherever the snake ring
-    # cannot close) adds two high_bw_all_gather programs at two 16 B/bank semaphores each.
-    # 1536: #58681 gave every all_gather multicast program a second (done) semaphore, which pushed the
-    # traced path one 16 B slot past 1216 (Blaze run 37730295536).
-    # 1664: the dense FFN's fused TP collectives (#66628) add seven 16 B/bank semaphores: three for its gather and four
-    # for matmul_reduce_scatter_prefill. Keep in sync with GLM_L1_SMALL_SIZE.
-    l1_small_size = 1664
+    # GLM53Config.L1_SMALL_SIZE: the model's own use - routing 512 B, sparse-MLA gather semaphores, the snake-ring
+    # fallback gathers, #58681's done semaphores, the dense FFN's fused TP collectives (#66628: seven 16 B/bank
+    # semaphores) - plus the MoE block's persistent words.
+    l1_small_size = GLM53Config.L1_SMALL_SIZE
+    # GLM-5.3's MoE layers run on the MoE block (moe_impl.py).
+    moe_impl = "block"
     routing_use_l1_small_for_semaphores = True
 
     supports_mtp = True
@@ -136,35 +134,46 @@ class GLM53Adapter(MLAPrefillAdapter):
         if params.mtp_levels:
             enable_mtp_indexer_slot(hf_config)
 
+        seq_len, bank_aligned = self.kv_cache_slot_rows(hf_config, params)
         kvpe_cache = init_mla_kv_cache(
             cache_format=self.resolve_sparse_kv_cache_format(params.sparse_kv_cache_format),
             hf_config=hf_config,
             mesh_device=mesh_device,
-            seq_len=params.max_seq_len,
+            seq_len=seq_len,
             mesh_shape=list(params.mesh_shape),
             sp_axis=params.sp_axis,
             num_kvpe_cache_layers=params.num_layers + mtp_levels,
             num_users=self.kv_cache_slots(params),
             tp_axis=kv_tp_axis,
-            bank_aligned=True,
+            bank_aligned=bank_aligned,
         )
         first_full = full_indexer_rank(hf_config, params.first_layer_idx)
         num_index_layers = (
             full_indexer_rank(hf_config, params.first_layer_idx + params.num_layers + mtp_levels) - first_full
         )
-        index_cache = init_kvpe_cache(
-            kvpe_cache_head_dim=hf_config.index_head_dim,
-            mesh_device=mesh_device,
-            seq_len=params.max_seq_len,
-            mesh_shape=list(params.mesh_shape),
-            sp_axis=params.sp_axis,
-            num_kvpe_cache_layers=num_index_layers,
-            num_users=self.kv_cache_slots(params),
-            dtype=ttnn.bfloat8_b,
-            tp_axis=kv_tp_axis,
-            bank_aligned=True,
+        # A stage of only shared layers (GLM-5.4's loop pass-2 stage) runs no indexer and owns no index cache.
+        index_cache = (
+            None
+            if num_index_layers == 0
+            else init_kvpe_cache(
+                kvpe_cache_head_dim=hf_config.index_head_dim,
+                mesh_device=mesh_device,
+                seq_len=seq_len,
+                mesh_shape=list(params.mesh_shape),
+                sp_axis=params.sp_axis,
+                num_kvpe_cache_layers=num_index_layers,
+                num_users=self.kv_cache_slots(params),
+                dtype=ttnn.bfloat8_b,
+                tp_axis=kv_tp_axis,
+                bank_aligned=bank_aligned,
+            )
         )
         return MlaKvCaches(kvpe=kvpe_cache, index=index_cache)
+
+    def kv_cache_slot_rows(self, hf_config, params) -> tuple[int, bool]:
+        """(positions per cache slot, whether each slot must start on DRAM bank 0): ``max_seq_len`` slots, aligned
+        for the paged KV migration that reads them."""
+        return params.max_seq_len, True
 
     @property
     def default_sparse_kv_cache_format(self):

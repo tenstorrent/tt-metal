@@ -1,0 +1,64 @@
+---
+# PR Gate train-smoke-tests: the tt-train C++ smoke tests from the
+# tt-ml-validation package on one p150b, against asan-build's packages.
+# GitHub runs it from /work, a sparse checkout without tt-train/sources, so the
+# kernels resolve to the installed packages (metal looks in the working
+# directory first). It runs here from a directory holding only
+# tt-train/tests/ops, so a kernel missing from a package fails here too.
+jobs:
+  - id: train-smoke-p150b-asan
+    name: tt-train smoke p150b (ASan)
+    description: "Run the PR Gate tt-train C++ smoke tests on one p150b with the ASan packages"
+    timeout: 1h30m
+    compiler-cache: ccache
+    runs-on:
+      kubernetes:
+        os: linux
+        arch: amd64
+        image:
+          from-job: ci-build-image
+          image: ci-build
+        accelerator:
+          type: p150b
+          count: 1
+        resources:
+          requests:
+            cpu: '8'
+            memory: 16Gi
+            ephemeral-storage: 30Gi
+          limits:
+            cpu: '8'
+            memory: 16Gi
+            ephemeral-storage: 30Gi
+    packages:
+      artifacts:
+        - from-job: asan-build
+          name: packages-ubuntu-24.04-amd64-ASan-x86_64-linux-clang-20-libstdcpp
+          install: [tt-metalium, tt-nn, tt-ml-validation]
+    env:
+      # Kernel JIT compiles go through ccache; a stable HOME outside CCACHE_BASEDIR keeps their compile lines identical every attempt.
+      TT_METAL_CCACHE_KERNEL_SUPPORT: '1'
+      CCACHE_COMPILERCHECK: content
+      CCACHE_NOHASHDIR: 'true'
+      CCACHE_COMPRESS: 'true'
+      CCACHE_COMPRESSLEVEL: '3'
+      CCACHE_BASEDIR: /workspace
+      TORRENTCI_RUNNER_STEP_HOME: stable
+      TT_METAL_CACHE: /tmp/tt-metal-cache
+      LOGURU_LEVEL: INFO
+      TT_LOGGER_LEVEL: warn
+      LSAN_OPTIONS: "suppressions=/usr/share/tt-metalium/lsan.supp"
+      UBSAN_OPTIONS: "print_stacktrace=1:halt_on_error=1"
+    steps:
+      - id: train-smoke
+        kind: shell
+        # Same limit as GitHub's leg, so a test over budget fails in both.
+        timeout: 10m
+        shell:
+          run:
+            - mkdir -p "$TT_METAL_CACHE" /tmp/work/tt-train/tests
+            - cp -a tt-train/tests/ops /tmp/work/tt-train/tests/
+            - >-
+              cd /tmp/work && mkdir -p generated/test_reports || exit 1;
+              tt-train/tests/ops/run_smoke_tests.sh
+              --gtest_output=xml:generated/test_reports/ctest_report.xml

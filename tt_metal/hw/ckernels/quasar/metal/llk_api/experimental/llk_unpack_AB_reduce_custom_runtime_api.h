@@ -41,6 +41,7 @@ inline void llk_unpack_AB_reduce_block_max_row_init_runtime(
     constexpr std::uint8_t bfd_a = ckernel::trisc::BFD_ID_UNP0;
     llk_unpack_program_bfd<ckernel::trisc::BFD_ID_UNP1>(operandB_id);
     constexpr std::uint8_t bfd_b = ckernel::trisc::BFD_ID_UNP1;
+    llk_unpack_set_unp1_format(operandB_id);
 
     _llk_unpack_AB_reduce_block_max_row_init_runtime_<is_fp32_dest_acc_en>(
         block_ct_dim, respect_trigger, bfd_a, bfd_b, tensor_shape);
@@ -81,9 +82,11 @@ inline void llk_unpack_AB_reduce_block_max_row_runtime(
     const std::uint32_t operandB_id = get_operand_id(operandB);
     const LocalDFBInterface& local_dfb_interface_a = get_local_dfb_interface(operandA_id);
     const LocalDFBInterface& local_dfb_interface_b = get_local_dfb_interface(operandB_id);
+    LLK_DFB_ASSERT_MY_CONSUMER(local_dfb_interface_a, "unpack_AB_reduce_block_max_row_runtime operandA");
+    LLK_DFB_ASSERT_MY_CONSUMER(local_dfb_interface_b, "unpack_AB_reduce_block_max_row_runtime operandB");
     const std::uint32_t l1_tile_index_a =
-        local_dfb_interface_a.tc_slots[local_dfb_interface_a.tc_idx].cursor_entry_idx + row_start_index;
-    const std::uint32_t l1_tile_index_b = local_dfb_interface_b.tc_slots[local_dfb_interface_b.tc_idx].cursor_entry_idx;
+        local_dfb_interface_a.tc_slots[local_dfb_interface_a.tc_idx].rd_entry_idx + row_start_index;
+    const std::uint32_t l1_tile_index_b = local_dfb_interface_b.tc_slots[local_dfb_interface_b.tc_idx].rd_entry_idx;
 
     WAYPOINT("URBW");
     // block_ct_dim is baked into the MOP by init; the lib ignores this execute-time argument.

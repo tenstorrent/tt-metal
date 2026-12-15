@@ -433,7 +433,7 @@ def test_gather_specless_sharded_output_grid_shrinks_height(device):
             _interleaved_l1,
             id="RM_height_to_interleaved",
         ),
-        # RM WIDTH-sharded regular (W tile-aligned) — per-shard page-size override engages.
+        # RM WIDTH-sharded regular (W tile-aligned): row reads are split across shards.
         pytest.param(
             (1, 1, 32, 128),
             (1, 1, 32, 64),
@@ -443,7 +443,7 @@ def test_gather_specless_sharded_output_grid_shrinks_height(device):
             lambda d: _width_sharded((1, 1, 32, 64), d, num_cores=4, layout=ttnn.ROW_MAJOR_LAYOUT),
             id="RM_width_regular_to_width",
         ),
-        # RM BLOCK-sharded regular — same per-shard page-size mechanism.
+        # RM BLOCK-sharded regular: row reads are split across shards too.
         pytest.param(
             (1, 1, 64, 128),
             (1, 1, 64, 64),
@@ -1031,7 +1031,7 @@ def test_gather_rm_irregular_width_composite_arm_writes_out(device, out_kind):
             lambda d: _height_sharded((1, 1, 8, 1024), d, num_cores=8, layout=ttnn.ROW_MAJOR_LAYOUT),
             id="RM_multicore_height_sharded",
         ),
-        # Wide W + WIDTH-sharded (regular) → multi-core + per-shard page-size override.
+        # Wide W + WIDTH-sharded (regular) → multi-core, with row reads split across shards.
         pytest.param(
             (1, 1, 8, 2048),
             (1, 1, 8, 1024),

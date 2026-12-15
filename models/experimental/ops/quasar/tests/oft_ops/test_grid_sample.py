@@ -91,7 +91,7 @@ def _run(mesh, in_shape, rows, sharded):
         kwargs["memory_config"] = U.resolve_memcfg(("hs", (U.TILE, K * c)), mesh)
 
     tt_inp = U.to_tt(inp, mesh, dtype=ttnn.float32, layout=ttnn.ROW_MAJOR_LAYOUT, memory_config=ttnn.L1_MEMORY_CONFIG)
-    out = ttnn.grid_sample(
+    out = U.op("grid_sample")(
         tt_inp,
         tt_grid,
         mode="nearest",
@@ -166,7 +166,7 @@ def _run_bilinear(mesh, in_shape, rows, out_mem):
     tt_grid = U.op("reshape")(tt_grid, (1, 1, rows, 6 * K))
 
     tt_inp = U.to_tt(inp, mesh, dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT, memory_config=ttnn.L1_MEMORY_CONFIG)
-    out = ttnn.grid_sample(
+    out = U.op("grid_sample")(
         tt_inp,
         tt_grid,
         use_precomputed_grid=True,

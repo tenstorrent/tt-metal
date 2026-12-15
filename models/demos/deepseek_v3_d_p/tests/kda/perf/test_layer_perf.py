@@ -43,17 +43,17 @@ pytestmark = [
 _TIMING_SAMPLES = 5
 # Host-time targets (ms) per (layout, mode), as tests/measure measures them: untraced fastest of 10 after 10 warm-up,
 # traced one replay, both with the CPU clock held. LoudBox SP8xTP1 and QuietBox SP4xTP1 report until a CI run gives
-# their targets with the fused relay.
+# their targets with the fused relay. SP4xTP4 (SP on mesh axis 0): one CI run on one host.
 _TARGETS_MS = {
-    ("SP8xTP4", "untraced"): 1.205,
-    ("SP8xTP4", "traced"): 1.116,
-    ("SP4xTP4", "untraced"): 1.23,
-    ("SP4xTP4", "traced"): 1.132,
-    ("SP4xTP4-subtorus", "untraced"): 1.184,
-    ("SP4xTP4-subtorus", "traced"): 1.109,
+    ("SP8xTP4", "untraced"): 1.150,
+    ("SP8xTP4", "traced"): 1.064,
+    ("SP4xTP4", "untraced"): 1.125,
+    ("SP4xTP4", "traced"): 1.025,
+    ("SP4xTP4-subtorus", "untraced"): 1.123,
+    ("SP4xTP4-subtorus", "traced"): 1.026,
 }
 # Galaxy-equivalent layouts outside CI: they report wall time but are not gated.
-_REPORT_ONLY_LAYOUTS = ("SP4xTP2", "SP2xTP2", "SP4xTP4-sp-axis0", "SP4xTP4-sp-axis0-subtorus")
+_REPORT_ONLY_LAYOUTS = ("SP4xTP2", "SP2xTP2")
 # Overrides the chunk's start position for investigation; the performance gates are skipped when it is set.
 _ACTUAL_START_OVERRIDE = os.environ.get("KDA_PERF_ACTUAL_START")
 _GALAXY_TP = 4
@@ -82,7 +82,7 @@ _LOUDBOX_ACTUAL_START = 2 * PREFILL_CHUNK_TOKENS_PER_CHIP + 320
 # LoudBox SP8xTP1 runs Galaxy's SP chain and chunk with Galaxy's 24 heads per chip. Its 8 chips close into a ring, as
 # Galaxy's SP axis does, and so do QuietBox SP4xTP1's 4; FABRIC_2D_TORUS_Y rings only mesh axis 0, so SP takes that axis.
 # As on QuietBox SP4xTP1, it skips the TP reduce-scatter.
-# 4x4 stage: Galaxy's per-chip workload on a 2560-token chunk. "-sp-axis0" swaps SP and TP axes.
+# 4x4 stage: Galaxy's per-chip workload on a 2560-token chunk.
 _STAGE_4X4_SEQUENCE = 4 * PREFILL_CHUNK_TOKENS_PER_CHIP
 _STAGE_4X4_ACTUAL_START = 2 * PREFILL_CHUNK_TOKENS_PER_CHIP + 320
 # Like the model's prefill tests, give CCL semaphores their own L1_SMALL region: allocated in L1 on the first call,
@@ -193,10 +193,10 @@ def _trace_wall_samples_ms(
     "mesh_device,tensor_parallel_axis,device_params",
     [
         pytest.param(
-            (2, 4),
-            0,
-            kda_device_params((2, 4), l1_small_size=_L1_SMALL_SIZE),
-            marks=pytest.mark.requires_mesh_topology(mesh_shape=(2, 4), topology="mesh-2x4"),
+            (4, 2),
+            1,
+            kda_device_params((4, 2), l1_small_size=_L1_SMALL_SIZE),
+            marks=pytest.mark.requires_mesh_topology(mesh_shape=(4, 2), topology="mesh-4x2"),
             id="SP4xTP2-fabric-2d",
         ),
         pytest.param(
@@ -229,17 +229,10 @@ def _trace_wall_samples_ms(
         ),
         pytest.param(
             (4, 4),
-            0,
-            kda_device_params((4, 4), l1_small_size=_L1_SMALL_SIZE),
-            marks=pytest.mark.requires_mesh_topology(mesh_shape=(4, 4), topology="mesh-4x4"),
-            id="SP4xTP4-torus-x-4x4",
-        ),
-        pytest.param(
-            (4, 4),
             1,
             kda_device_params((4, 4), l1_small_size=_L1_SMALL_SIZE),
             marks=pytest.mark.requires_mesh_topology(mesh_shape=(4, 4), topology="mesh-4x4"),
-            id="SP4xTP4-sp-axis0-4x4",
+            id="SP4xTP4-torus-x-4x4",
         ),
     ],
     indirect=["mesh_device", "device_params"],
@@ -255,8 +248,6 @@ def test_synthetic_kimi_k3_perf(
     mesh_shape = tuple(mesh_device.shape)
     sequence_parallel_axis = 1 - tensor_parallel_axis
     layout = f"SP{mesh_shape[sequence_parallel_axis]}xTP{mesh_shape[tensor_parallel_axis]}"
-    if mesh_shape == (4, 4) and sequence_parallel_axis == 0:
-        layout += "-sp-axis0"
     if mesh_shape == (4, 4) and is_4x4_subtorus():
         layout += "-subtorus"
     if layout.startswith(("SP8xTP4", "SP4xTP4")):
@@ -268,7 +259,6 @@ def test_synthetic_kimi_k3_perf(
         "SP2xTP2": (_QUIETBOX_SEQUENCE, _QUIETBOX_NUM_HEADS, _QUIETBOX_ACTUAL_START),
         "SP4xTP1": (_QUIETBOX_SP4_SEQUENCE, _QUIETBOX_SP4_NUM_HEADS, _QUIETBOX_SP4_ACTUAL_START),
         "SP4xTP4": (_STAGE_4X4_SEQUENCE, None, _STAGE_4X4_ACTUAL_START),
-        "SP4xTP4-sp-axis0": (_STAGE_4X4_SEQUENCE, None, _STAGE_4X4_ACTUAL_START),
     }[layout.removesuffix("-subtorus")]
     if _ACTUAL_START_OVERRIDE is not None:
         actual_start = int(_ACTUAL_START_OVERRIDE)

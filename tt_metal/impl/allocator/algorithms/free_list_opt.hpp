@@ -14,7 +14,7 @@
 
 #include "allocator_algorithm.hpp"
 #include "size_class_index.hpp"
-#include <tt-metalium/hal_types.hpp>
+#include <tt-metalium/vocabulary/hal_types.hpp>
 
 namespace tt::tt_metal::allocator {
 // Essentially the same free list algorithm as FreeList with BestFit policy, but with (IMO absurdly) optimized code.
@@ -101,7 +101,7 @@ private:
     // Given a block index, mark a chunk (from block start + offset to block start + offset + alloc_size) as allocated
     // Unused space is split into a new free block and retuened to the free list and the segregated list
     // NOTE: This function DOES NOT remove block_index from the segregated list. Caller should do that
-    size_t allocate_in_block(size_t block_index, DeviceAddr alloc_size, size_t offset);
+    void allocate_in_block(size_t block_index, DeviceAddr alloc_size, size_t offset);
 
     size_t find_block_to_shrink(DeviceAddr shrink_size, bool bottom_up) const;
 

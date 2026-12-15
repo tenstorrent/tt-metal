@@ -8,7 +8,7 @@
 #include <optional>
 #include <vector>
 
-#include <tt-metalium/program_descriptors.hpp>
+#include <tt-metalium/workload/legacy/program_descriptors.hpp>
 
 #include "minimal_matmul_device_operation_types.hpp"
 #include "ttnn/device_operation.hpp"
@@ -39,7 +39,9 @@ void minimal_matmul_fabric_bound_factory_helper_common(
     const std::optional<const Tensor>& fused_ternary_input_a = std::nullopt,
     const std::optional<const Tensor>& fused_ternary_input_b = std::nullopt,
     std::optional<ttnn::experimental::ccl::StridedReduceScatterFusedOpSignaler> srs_fused_op_signaler = std::nullopt,
-    bool fuse_swiglu = false);
+    bool fuse_swiglu = false,
+    bool gather_in1 = false,
+    bool transpose_b = false);
 
 // Cache-hit patch for a program built by minimal_matmul_fabric_bound_factory_helper_common starting at
 // `first_kernel_index`. Rewrites every tensor address by role; `ag_input_tensor` is the all-gather input read by

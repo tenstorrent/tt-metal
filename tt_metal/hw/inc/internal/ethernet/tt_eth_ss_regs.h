@@ -15,6 +15,8 @@
 #define NUM_ETH_QUEUES 2
 #endif
 
+// ETH_CORE_IRAM_LOAD is relative to this base, which is the first RX queue block on Blackhole. The RX queue blocks per
+// architecture are ETH_RXQ0_REGS_START below.
 #define ETH_CTRL_REGS_START 0xFFB94000
 // Write to start ERISC IRAM load.
 // Write value: word address for the start of binary in L1.
@@ -38,6 +40,13 @@
 
 //////////////////////////////
 // RX queue controllers
+#define ETH_RXQ0_REGS_START_BLACKHOLE 0xFFB94000
+#define ETH_RXQ0_REGS_START_WORMHOLE 0xFFB92000
+#ifdef ARCH_BLACKHOLE
+#define ETH_RXQ0_REGS_START ETH_RXQ0_REGS_START_BLACKHOLE
+#else
+#define ETH_RXQ0_REGS_START ETH_RXQ0_REGS_START_WORMHOLE
+#endif
 #define ETH_RXQ_REGS_SIZE 0x1000
 
 // TXQ_CTRL[0]: set to enable packet resend mode (must be set on both sides)
@@ -76,7 +85,7 @@
 #define ETH_TXQ_TRANSFER_CNT 0x30        // Number of issued transfers
 #define ETH_TXQ_PKT_START_CNT 0x34       // Number of issued packets
 #define ETH_TXQ_PKT_END_CNT 0x3C         // Number of sent packets
-#define ETH_TXQ_WORD_CNT 0x40            // Number of send 16-byte words
+#define ETH_TXQ_WORD_CNT 0x40            // Number of sent words (16 bytes on Wormhole, 96 bytes on Blackhole)
 #define ETH_TXQ_REMOTE_REG_DATA 0x44     // Write data for remote register write
 #define ETH_TXQ_REMOTE_SEQ_TIMEOUT 0x48  // Timeout for resend if no sequence number acks received
 #define ETH_TXQ_LOCAL_SEQ_UPDATE_TIMEOUT \
@@ -87,7 +96,7 @@
 #define ETH_TXQ_SRC_MAC_ADDR_LO 0x5C   // Source MAC address [31:0]
 #define ETH_TXQ_ETH_TYPE 0x60          // Type field for outgoing packets (used if TXQ_CTRL[2]=1)
 #define ETH_TXQ_MIN_PACKET_SIZE_WORDS \
-    0x64  // Minimal packet size (in 16-byte words); padding added (and dropped at destination) for smaller packets
+    0x64  // Minimal packet size (in words); padding added (and dropped at destination) for smaller packets
 #define ETH_TXQ_RESEND_CNT 0x68                // Number of resend start events
 #define ETH_TXQ_DATA_PACKET_ACCEPT_AHEAD 0x6C  // Number of packets to accept before previous ones sent
 

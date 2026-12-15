@@ -5,9 +5,9 @@
 #include <unordered_map>
 
 #include <tt-logger/tt-logger.hpp>
-#include <tt-metalium/mesh_device.hpp>
-#include <tt-metalium/mesh_workload.hpp>
-#include <tt-metalium/program.hpp>
+#include <tt-metalium/mesh/mesh_device.hpp>
+#include <tt-metalium/workload/mesh_workload.hpp>
+#include <tt-metalium/workload/program.hpp>
 #include <tt-metalium/workload/specification/program_spec.hpp>
 #include <tt_stl/fmt.hpp>
 
@@ -16,12 +16,15 @@
 #include "impl/context/metal_context.hpp"
 #include "impl/metal2_host_api/program_spec/collection/collect_metadata.hpp"
 #include "impl/metal2_host_api/program_spec/construction/construct_program.hpp"
+#include "impl/metal2_host_api/program_spec/program_spec_internal.hpp"
 #include "impl/metal2_host_api/program_spec/validation/validate_spec.hpp"
 #include "impl/program/program_impl.hpp"
 
 namespace tt::tt_metal {
 
-Program BuildProgramFromSpec(distributed::MeshDevice& mesh_device, const ProgramSpec& spec) {
+// Builds the Program of `spec` that runs on `devices` of `mesh_device`.
+Program BuildProgramFromSpec(
+    distributed::MeshDevice& mesh_device, const distributed::MeshCoordinateRange& devices, const ProgramSpec& spec) {
     log_debug(tt::LogMetal, "Creating Program from ProgramSpec ({})", spec.name);
     MetalContext& metal_ctx = mesh_device.impl().metal_context();
 
@@ -32,7 +35,7 @@ Program BuildProgramFromSpec(distributed::MeshDevice& mesh_device, const Program
     ValidateProgramSpec(spec, collected, metal_ctx, *mesh_device.allocator());
 
     // Step 2: Build the program
-    return BuildProgram(mesh_device, spec, collected, metal_ctx);
+    return BuildProgram(mesh_device, devices, spec, collected, metal_ctx);
 }
 
 // ============================================================================
@@ -40,7 +43,7 @@ Program BuildProgramFromSpec(distributed::MeshDevice& mesh_device, const Program
 // ============================================================================
 
 Program::Program(distributed::MeshDevice& mesh_device, const ProgramSpec& spec) :
-    Program(BuildProgramFromSpec(mesh_device, spec)) {
+    Program(BuildProgramFromSpec(mesh_device, distributed::MeshCoordinateRange(mesh_device.shape()), spec)) {
     impl().compile_and_allocate(&mesh_device, false);
 }
 
@@ -56,15 +59,15 @@ distributed::MeshWorkload::MeshWorkload(
             "Device range {} is outside MeshDevice shape {}",
             device_range,
             mesh_device.shape());
-        impl().add_program(device_range, BuildProgramFromSpec(mesh_device, program_spec));
+        impl().add_program(device_range, BuildProgramFromSpec(mesh_device, device_range, program_spec));
     }
     impl().compile(&mesh_device);
 }
 
 distributed::MeshWorkload::MeshWorkload(distributed::MeshDevice& mesh_device, const ProgramSpec& program_spec) :
     MeshWorkload() {
-    impl().add_program(
-        distributed::MeshCoordinateRange(mesh_device.shape()), BuildProgramFromSpec(mesh_device, program_spec));
+    const distributed::MeshCoordinateRange devices(mesh_device.shape());
+    impl().add_program(devices, BuildProgramFromSpec(mesh_device, devices, program_spec));
     impl().compile(&mesh_device);
 }
 

@@ -13,7 +13,7 @@
 #include <deque>
 
 #include <tt-metalium/experimental/pinned_memory.hpp>
-#include <tt-metalium/mesh_event.hpp>
+#include <tt-metalium/execution/mesh_event.hpp>
 
 namespace tt::umd {
 class SysmemBuffer;
@@ -108,7 +108,7 @@ private:
     // Offset from the aligned mapped base to the actual host buffer start
     size_t host_offset_ = 0;
 
-    // Mock/emulated devices have no SysmemManager (MockChip::get_sysmem_manager()
+    // Mock/emulated devices have no system memory allocator (MockChip::get_system_memory_allocator()
     // returns nullptr), so there is nothing to map host memory to. In that case we
     // keep the host pointer only and hand out dummy device/NOC addresses: this lets
     // H2D/D2H socket construction proceed (it just bakes these as compile-time args

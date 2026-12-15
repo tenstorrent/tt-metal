@@ -19,12 +19,6 @@
 #include "tt_metal/impl/dispatch/ringbuffer_cache.hpp"
 #include "tt_metal/impl/program/dispatch.hpp"
 
-// Forward declaration of the FDMeshCQTestAccessor class
-// This is used to access the system memory manager from cq test fixtures
-namespace tt::tt_metal::tt_dispatch_tests::Common {
-class FDMeshCQTestAccessor;
-}  // namespace tt::tt_metal::tt_dispatch_tests::Common
-
 #include "trace/trace_node.hpp"
 
 namespace tt::tt_metal {
@@ -55,9 +49,6 @@ struct MeshBufferPatch {
 
 class FDMeshCommandQueue final : public MeshCommandQueueBase {
 private:
-    // This class can now access private members of FDMeshCommandQueue
-    // This is used to access the system memory manager from cq test fixtures
-    friend class tt_dispatch_tests::Common::FDMeshCQTestAccessor;
     friend class SubDeviceSetupCacheTestAccessor;
 
     void populate_read_descriptor_queue();
@@ -254,7 +245,8 @@ protected:
         const std::optional<BufferRegion>& region,
         ttsl::Span<const SubDeviceId> sub_device_ids = {},
         std::shared_ptr<experimental::PinnedMemory> pinned_memory = nullptr,
-        const tt::tt_metal::CoreRangeSet* logical_core_filter = nullptr) override;
+        const tt::tt_metal::CoreRangeSet* logical_core_filter = nullptr,
+        uint64_t host_page_stride = 0) override;
     void read_shard_from_device(
         const MeshBuffer& buffer,
         const MeshCoordinate& device_coord,
@@ -272,6 +264,7 @@ protected:
         ttsl::Span<const SubDeviceId> sub_device_ids = {},
         const std::optional<MeshCoordinateRange>& device_range = std::nullopt) override;
     void invalidate_prefetcher_cache_after_pinned_write() override;
+    void prepare_shard_reads() override;
 
 public:
     FDMeshCommandQueue(

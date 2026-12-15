@@ -31,7 +31,6 @@ void kernel_main() {
 #endif
 
     uint32_t end_tile = start_tile + num_tiles_to_process;
-    uint32_t iteration = 0;
     for (uint32_t tile_idx = start_tile; tile_idx < end_tile; tile_idx += block_size) {
         uint32_t tiles_left = end_tile - tile_idx;
         uint32_t current_block_size = std::min(block_size, tiles_left);
@@ -52,6 +51,5 @@ void kernel_main() {
 #if USE_MOMENTUM
         cb_pop_front(cb_momentum_dram_idx, block_size);
 #endif
-        iteration++;
     }
 }

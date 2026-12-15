@@ -4,7 +4,7 @@
 
 #include <gtest/gtest.h>
 #include <gmock/gmock.h>
-#include <tt-metalium/experimental/fabric/control_plane.hpp>
+#include "tt_metal/fabric/control_plane.hpp"
 #include <tt-metalium/experimental/fabric/mesh_graph.hpp>
 #include <filesystem>
 #include <map>
@@ -21,20 +21,20 @@
 #include "t3k_mesh_descriptor_chip_mappings.hpp"
 #include "utils.hpp"
 #include <tt-metalium/experimental/fabric/fabric_types.hpp>
-#include <tt-metalium/mesh_coord.hpp>
+#include <tt-metalium/vocabulary/mesh_coord.hpp>
 #include "impl/context/metal_context.hpp"
-#include <tt-metalium/tt_metal.hpp>
-#include <tt-metalium/experimental/fabric/topology_mapper.hpp>
-#include <tt-metalium/experimental/fabric/physical_system_descriptor.hpp>
+#include <tt-metalium/execution/slow_dispatch.hpp>
+#include "tt_metal/fabric/topology_mapper.hpp"
+#include "tt_metal/fabric/physical_system_descriptor.hpp"
 #include "tt_metal/fabric/physical_system_discovery.hpp"
-#include <tt-metalium/experimental/fabric/routing_table_generator.hpp>
+#include "tt_metal/fabric/routing_table_generator.hpp"
 #include "tt_metal/fabric/fabric_host_utils.hpp"
 #include "tt_metal/fabric/axis_route_topology.hpp"
-#include <tt-metalium/distributed_context.hpp>
+#include <tt-metalium/mesh/multihost/distributed_context.hpp>
 #include <tt-logger/tt-logger.hpp>
 #include <fmt/format.h>
 #include <enchantum/enchantum.hpp>
-#include <tt-metalium/experimental/fabric/topology_mapper_utils.hpp>
+#include "tt_metal/fabric/topology_mapper_utils.hpp"
 #include <internal/blitz_decode_pipeline.hpp>
 
 namespace {
@@ -162,7 +162,7 @@ std::unique_ptr<tt::tt_fabric::ControlPlane> make_control_plane_1d(const std::fi
 
 // True if a mock descriptor was provided or live hardware is a Blackhole Galaxy; else the caller skips.
 bool express_link_cluster_available() {
-    if (tt::tt_metal::MetalContext::instance().rtoptions().get_mock_enabled()) {
+    if (tt::tt_metal::MetalContext::instance().rtoptions().has_mock_cluster_desc()) {
         return true;
     }
     return tt::tt_metal::MetalContext::instance().get_cluster().get_cluster_type() ==

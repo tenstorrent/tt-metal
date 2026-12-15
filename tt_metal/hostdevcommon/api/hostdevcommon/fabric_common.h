@@ -83,10 +83,41 @@ enum eth_chan_directions : std::uint8_t {
     COUNT = 5,
 };
 
+// ============================================================================
+// Fabric Router Stream Registers
+// ============================================================================
+// The router's stream-register tables and the packed words that go with them. The builder emits a table's named args
+// for every index below its size, and the kernel reads them by the same size.
+
+// An Ethernet core's NoC overlay stream registers (ETH_NOC_NUM_STREAMS in noc_overlay_parameters.h, which is
+// architecture-private): 32 on Wormhole, Blackhole and Quasar. Tensix cores have 64.
+constexpr uint32_t num_eth_stream_registers = 32;
+
 // Marks a consumer absent from the current configuration: the host writes it into the named CT args,
 // and the kernel skips initialising any entry reading it. Out of the 0..31 register range, so it can
 // never collide with a real register.
 static constexpr uint32_t k_unused_stream_id = 32;
+static_assert(k_unused_stream_id >= num_eth_stream_registers, "k_unused_stream_id must be outside the register range");
+
+// # of unique TO_RECEIVER_<c>_PKTS_SENT_ID names: one per receiver channel position.
+constexpr uint32_t num_receiver_pkts_sent_names = 3;
+// # of unique TO_SENDER_<p>_PKTS_ACKED_ID names, by the link peer's sender position: VC0's senders (including an
+// inter-domain fabric's sixth VC0 relay sender; VC1 and VC2 never have first-level acks).
+constexpr uint32_t num_pkts_acked_names = 6;
+// # of unique TO_SENDER_<p>_PKTS_COMPLETED_ID names, by the link peer's sender position: positions 0..8. Position 9 is
+// VC2's worker-type sender, with no router completion; positions 10..13 are a forwarding VC2's senders, which use
+// counters.
+constexpr uint32_t num_pkts_completed_names = 9;
+// # of unique VC<v>_FREE_SLOTS_FROM_DOWNSTREAM_EDGE_<e>_STREAM_ID names: one per direction a downstream router can be
+// in, named from 1.
+constexpr uint32_t num_downstream_free_slots_names_per_vc = 4;
+
+// DOWNSTREAM_VC<v>_SENDER_POSITIONS: for each downstream entry, the fabric position of the sender channel there that
+// takes this router's traffic, in a field of this many bits, entry 0 lowest.
+constexpr uint32_t downstream_sender_position_bits = 4;
+static_assert(
+    num_downstream_free_slots_names_per_vc * downstream_sender_position_bits <= 32,
+    "a VC's downstream sender positions must fit in one word");
 
 // Three-bit encodings for the packed first-hop direction tables. These are independent of the
 // destination-major 2D action maps below.
@@ -1117,6 +1148,15 @@ struct RouterStateManager {
         return command != RouterCommand::RUN;
     }
 };
+
+// An inter-domain router's control block and its command and state codes: defined in the HAL codegen schema
+// (fabric_telemetry_msgs.h), through which the host reads and writes the block.
+using ::InterDomainCommand;
+using ::InterDomainRouterControl;
+using ::InterDomainState;
+static_assert(sizeof(InterDomainRouterControl) == 80);
+static_assert(offsetof(InterDomainRouterControl, peer_marker) % 16 == 0);
+static_assert(offsetof(InterDomainRouterControl, marker) % 16 == 0);
 
 // Destination-major 2D routing state. Shares its L1 offset with the 1D routing-path table because a
 // fabric build uses exactly one routing mode. Regions are fixed-size; rows within action_vectors use

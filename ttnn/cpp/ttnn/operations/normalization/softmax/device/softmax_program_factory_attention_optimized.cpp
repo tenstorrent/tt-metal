@@ -7,8 +7,8 @@
 #include "ttnn/operations/core/data_movement_kernel/datamovement_kernel_config.hpp"
 
 #include <tt-logger/tt-logger.hpp>
-#include <tt-metalium/math.hpp>
-#include <tt-metalium/work_split.hpp>
+#include <tt-metalium/utils/math.hpp>
+#include <tt-metalium/utils/work_split.hpp>
 #include <tt-metalium/workload/specification/program_spec.hpp>
 #include <tt-metalium/workload/run_args/program_run_args.hpp>
 #include <ttnn/metal_v2_artifacts.hpp>
@@ -183,9 +183,9 @@ SoftmaxDeviceOperation::SoftmaxProgramFactoryAttentionOptimized::create_program_
         use_large_kernel = true;
         const std::uint32_t streamed_entry_bytes =
             in0_tile_size + (2 * im_tile_size) + (has_mask ? im_tile_size + mask_tile_size : 0);
-        const std::uint32_t single_entry_bytes = (out0_t * out0_tile_size) + (3 * acc_tile_size) +
-                                                 (2 * im_tile_size) + max_scaler_tile_size + sum_scaler_tile_size +
-                                                 mask_padded_tile_size + fused_attention_scale_tile_size;
+        const std::uint32_t single_entry_bytes = (out0_t * out0_tile_size) + (3 * acc_tile_size) + (2 * im_tile_size) +
+                                                 max_scaler_tile_size + sum_scaler_tile_size + mask_padded_tile_size +
+                                                 fused_attention_scale_tile_size;
         const std::uint32_t l1_free = device->allocator()->get_bank_size(BufferType::L1);
         const std::uint32_t entries_that_fit =
             l1_free > single_entry_bytes ? (l1_free - single_entry_bytes) / streamed_entry_bytes : 0;
@@ -372,6 +372,17 @@ SoftmaxDeviceOperation::SoftmaxProgramFactoryAttentionOptimized::create_program_
     if (!use_large_kernel && mask_padded_data) {
         compute_defines["MASK_PADDED_DATA"] = "1";
     }
+    // FP32 runs on the SFPU because the FPU reads FP32 through TF32 source registers. Quasar lacks the SFPU helpers;
+    // ttnn.experimental.quasar.softmax covers FP32 there.
+    const bool fp32_sfpu_pre_exp =
+        fp32_dest_acc_en && in0_cb_data_format == tt::DataFormat::Float32 && arch != tt::ARCH::QUASAR;
+    const bool fp32_sfpu_post_exp = fp32_sfpu_pre_exp && !attributes.fast_and_approximate_mode;
+    if (fp32_sfpu_pre_exp) {
+        compute_defines["FP32_SFPU_PRE_EXP"] = "1";
+    }
+    if (fp32_sfpu_post_exp) {
+        compute_defines["FP32_SFPU_POST_EXP"] = "1";
+    }
 
     // ---- Reader kernel ----
     Group<DFBBinding> reader_bindings = {
@@ -506,35 +517,36 @@ SoftmaxDeviceOperation::SoftmaxProgramFactoryAttentionOptimized::create_program_
     auto compute_hw = ttnn::to_compute_hardware_config(attributes.compute_kernel_config);
     if (fp32_dest_acc_en) {
         auto& gen1 = compute_hw;
-        auto add_unpack = [&](const DFBSpecName& name, tt::DataFormat fmt) {
+        auto add_unpack = [&](const DFBSpecName& name, tt::DataFormat fmt, bool to_dest = false) {
             if (fmt == tt::DataFormat::Float32) {
-                gen1.unpack_modes.insert({name, tt::tt_metal::UnpackMode::UnpackToSrc});
+                gen1.unpack_modes.insert(
+                    {name, to_dest ? tt::tt_metal::UnpackMode::UnpackToDest : tt::tt_metal::UnpackMode::UnpackToSrc});
             }
         };
         // Each DFB registers under the format it was declared with. The sum accumulators
         // follow acc_cb_data_format, the bulk buffers follow im_cb_data_format, and the two
         // differ for a non-fp32 input.
-        add_unpack(IN0, in0_cb_data_format);
+        add_unpack(IN0, in0_cb_data_format, fp32_sfpu_pre_exp);
         add_unpack(MAX_SCALER, max_scaler_cb_data_format);
         add_unpack(SUM_SCALER, sum_scaler_cb_data_format);
         add_unpack(MASK_PADDED, tt::DataFormat::Float16_b);
-        add_unpack(EXPS, im_cb_data_format);
-        add_unpack(RECIP_SUM_EXPS, acc_cb_data_format);
+        add_unpack(EXPS, im_cb_data_format, fp32_sfpu_post_exp);
+        add_unpack(RECIP_SUM_EXPS, acc_cb_data_format, fp32_sfpu_post_exp);
         if (has_mask) {
             add_unpack(FUSED_SCALE, tt::DataFormat::Float16_b);
-            add_unpack(FUSED_ATTN, mask_cb_data_format);
-            add_unpack(SCALE_MASK, im_cb_data_format);
+            add_unpack(FUSED_ATTN, mask_cb_data_format, fp32_sfpu_pre_exp);
+            add_unpack(SCALE_MASK, im_cb_data_format, fp32_sfpu_pre_exp);
         }
         if (attributes.numeric_stable) {
-            add_unpack(MAX, im_cb_data_format);
+            add_unpack(MAX, im_cb_data_format, fp32_sfpu_pre_exp);
         }
         if (alloc_cb_x) {
-            add_unpack(X, im_cb_data_format);
+            add_unpack(X, im_cb_data_format, fp32_sfpu_pre_exp);
         }
         if (use_large_kernel) {
-            add_unpack(PREV_REDUCE, acc_cb_data_format);
-            add_unpack(PREV_MAX, im_cb_data_format);
-            add_unpack(RECIP, acc_cb_data_format);
+            add_unpack(PREV_REDUCE, acc_cb_data_format, fp32_sfpu_post_exp);
+            add_unpack(PREV_MAX, im_cb_data_format, fp32_sfpu_pre_exp);
+            add_unpack(RECIP, acc_cb_data_format, fp32_sfpu_post_exp);
         }
     }
 

@@ -5,9 +5,9 @@
 // Down compute (TRISC): the down projection on a down core. For each sub-block of the schedule (a run of one expert's
 // token rows):
 //   y[sub-block rows, this core's y columns] = h[sub-block rows, :] @ W_down[:, this core's y columns]
-// one row tile at a time, accumulated in DST over all K tiles of h. h arrives K-tile-major ([K tiles][row tiles]: a
-// gate/up core's slice of it is one contiguous run). An expert's down weights stay in the in1 ring (filled by
-// down_weight_reader.cpp) for all its sub-blocks and are freed after the last one.
+// accumulated in DST over all K tiles of h (one row tile at a time, or two when 2 * pass_columns fits in DST). h
+// arrives K-tile-major ([K tiles][row tiles]: a gate/up core's slice of it is one contiguous run). An expert's down
+// weights stay in the in1 ring (filled by down_weight_reader.cpp) for all its sub-blocks and are freed after the last.
 //
 // y leaves as tiles (row tile after row tile of the sub-block) or, with flat_options::y_row_major, pack-untilized row
 // tile by row tile (y_row_major.hpp writes the rows).
@@ -60,24 +60,17 @@ constexpr uint32_t largest_divisor(uint32_t value, uint32_t cap) {
 }
 
 uint32_t blocks_freed = 0;
+uint32_t blocks_landed = 0;
 
-// The weight CB tile offset of stream block `block`, once it has landed. The blocks sit in the ring in stream order
-// (block b in ring slot b % ring_blocks) and are freed in that order.
-FORCE_INLINE uint32_t weight_block(uint32_t block) {
-    cb_wait_front(weight_cb, (block - blocks_freed + 1) * block_tiles);
-    return static_cast<uint32_t>(
-               static_cast<int32_t>(block % ring_blocks) - static_cast<int32_t>(blocks_freed % ring_blocks)) *
-           block_tiles;
+FORCE_INLINE void wait_weight_block(uint32_t block) {
+    if (block + 1 > blocks_landed) {
+        cb_wait_front(weight_cb, (block + 1 - blocks_freed) * block_tiles);
+        blocks_landed = block + 1;
+    }
 }
 
-// With down_weights_per_load: the weight CB tile offset of stream block `block` in ring slot `ring_slot`, once it has
-// landed. A load's blocks sit in its ring region and are freed by count after the load's last use (as
-// gate_up_compute.cpp's gate/up weight ring).
-FORCE_INLINE uint32_t weight_block_in_region(uint32_t block, uint32_t ring_slot) {
-    if (block + 1 > blocks_freed) {
-        cb_wait_front(weight_cb, (block + 1 - blocks_freed) * block_tiles);
-    }
-    return static_cast<uint32_t>(static_cast<int32_t>(ring_slot) - static_cast<int32_t>(blocks_freed % ring_blocks)) *
+FORCE_INLINE uint32_t slot_tile_offset(uint32_t slot) {
+    return static_cast<uint32_t>(static_cast<int32_t>(slot) - static_cast<int32_t>(blocks_freed % ring_blocks)) *
            block_tiles;
 }
 
@@ -89,17 +82,25 @@ void compute_schedule() {
         row_major_y ? largest_divisor(columns, dest_tiles) : (columns < dest_tiles ? columns : dest_tiles);
     static_assert(!row_major_y || columns % pass_columns == 0);
 
+    constexpr bool batch_two_rows =
+        (row_tiles >= 2) && (2 * pass_columns <= dest_tiles) && (!row_major_y || pass_columns == columns);
+#ifdef ARCH_BLACKHOLE
+    // On Blackhole: matmul_block_k<true> (row MOP) with coalesced K runs for single-row passes.
+    constexpr bool use_row_mop = !batch_two_rows;
+#else
+    constexpr bool use_row_mop = false;
+#endif
+    uint32_t configured_row_batch = batch_two_rows ? 2u : 1u;
     compute_kernel_hw_startup<SrcOrder::Reverse>(h_cb, weight_cb, out_cb);
-    matmul_block_init(h_cb, weight_cb, false, pass_columns, 1, in0_block_k_tiles);
+    matmul_block_init<use_row_mop>(
+        h_cb, weight_cb, false, pass_columns, configured_row_batch, batch_two_rows ? 1u : in0_block_k_tiles);
     if constexpr (row_major_y) {
         pack_untilize_dest_init<pass_columns, columns>(out_cb);
     }
-    // The schedule page (schedule_meta.hpp, from down_core_writer.cpp)
     cb_wait_front(schedule_cb, 1);
     auto page_word = [](uint32_t word) { return read_tile_value(schedule_cb, 0, word); };
     const uint32_t entries = page_word(schedule_page::kEntries);
     const uint32_t total_sub_blocks = page_word(schedule_page::kTotalSubBlocks);
-    // the current entry and its sub-block
     uint32_t entry = 0, sub_block = 0;
     uint32_t entry_sub_blocks = 0, entry_load_word = 0, entry_last_row_tiles = row_tiles;
     auto read_entry = [&]() {
@@ -110,69 +111,111 @@ void compute_schedule() {
     read_entry();
     for (uint32_t done = 0; done < total_sub_blocks; ++done) {
         const bool last_sub_block = sub_block + 1 == entry_sub_blocks;
-        // row tiles holding tokens (the rest are never written out)
         const uint32_t rows = last_sub_block ? entry_last_row_tiles : row_tiles;
-        // after this sub-block the weights go: the entry's last sub-block (per load: the load's last use)
         const bool frees_weights =
             last_sub_block && (!reads_per_load || schedule_page::load_word_last_use(entry_load_word));
         const uint32_t load = schedule_page::load_word_load(entry_load_word);
         const uint32_t region_first_slot = schedule_page::load_word_ring_region(entry_load_word) * blocks_per_expert;
+        const uint32_t base_block = (reads_per_load ? load : entry) * blocks_per_expert;
+        const uint32_t first_slot = reads_per_load ? region_first_slot : (base_block % ring_blocks);
         cb_wait_front(h_cb, h_tiles);
         if constexpr (!row_major_y) {
             cb_reserve_back(out_cb, row_tiles * columns);
         }
-        for (uint32_t row = 0; row < rows; ++row) {
-            if constexpr (row_major_y) {
+        for (uint32_t row = 0; row < rows;) {
+            const uint32_t row_batch = (batch_two_rows && row + 2 <= rows) ? 2u : 1u;
+            const bool last_row_batch = (row + row_batch == rows);
+            if constexpr (row_major_y && !batch_two_rows) {
                 cb_reserve_back(out_cb, columns);
             }
             for (uint32_t first_column = 0; first_column < columns; first_column += pass_columns) {
                 const uint32_t width = columns - first_column < pass_columns ? columns - first_column : pass_columns;
                 const bool last_pass = first_column + width == columns;
                 if constexpr (columns > pass_columns) {
-                    matmul_block_init(h_cb, weight_cb, false, width, 1, in0_block_k_tiles);
-                }
-                tile_regs_acquire();
-                uint32_t block_offset = 0;
-                for (uint32_t k = 0; k < k_tiles; ++k) {
-                    const uint32_t block = k / k_tiles_per_block;
-                    if (k % k_tiles_per_block == 0) {
-                        block_offset = reads_per_load ? weight_block_in_region(
-                                                            load * blocks_per_expert + block, region_first_slot + block)
-                                                      : weight_block(entry * blocks_per_expert + block);
+                    matmul_block_init<use_row_mop>(
+                        h_cb, weight_cb, false, width, row_batch, row_batch > 1 ? 1u : in0_block_k_tiles);
+                } else if constexpr (batch_two_rows) {
+                    if (row_batch != configured_row_batch) {
+                        matmul_block_init<use_row_mop>(
+                            h_cb, weight_cb, false, width, row_batch, row_batch > 1 ? 1u : in0_block_k_tiles);
+                        configured_row_batch = row_batch;
                     }
-                    matmul_block(
+                }
+                auto run_matmul_k = [&](uint32_t block_idx, uint32_t slot, uint32_t run_blocks) {
+                    const uint32_t in0_idx = row + block_idx * k_tiles_per_block * row_tiles;
+                    const uint32_t in1_idx = slot_tile_offset(slot) + first_column;
+                    const uint32_t k_steps = run_blocks * k_tiles_per_block;
+                    matmul_block_k<use_row_mop>(
                         h_cb,
                         weight_cb,
-                        row + k * row_tiles,
-                        block_offset + (k % k_tiles_per_block) * columns + first_column,
+                        in0_idx,
+                        in1_idx,
                         0,
                         false,
                         width,
-                        1,
-                        in0_block_k_tiles);
-                    // the weights' last row (final column pass): each block goes as soon as it is used, so the next
-                    // expert's blocks stream into the ring while this row still runs
-                    if (frees_weights && last_pass && row == rows - 1 &&
-                        k % k_tiles_per_block == k_tiles_per_block - 1) {
-                        cb_pop_front(weight_cb, block_tiles);
-                        ++blocks_freed;
+                        row_batch,
+                        row_batch > 1 ? 1u : in0_block_k_tiles,
+                        k_steps,
+                        columns,
+                        row_tiles);
+                };
+                tile_regs_acquire();
+                const bool all_landed = (blocks_landed >= base_block + blocks_per_expert);
+                const bool freeing = frees_weights && last_pass && last_row_batch;
+                if (all_landed && !freeing) {
+                    // All weight blocks for this load have landed: coalesce into 1 (or 2 across ring wrap) K-run calls.
+                    const uint32_t first_span_blocks =
+                        first_slot + blocks_per_expert <= ring_blocks ? blocks_per_expert : (ring_blocks - first_slot);
+                    run_matmul_k(0, first_slot, first_span_blocks);
+                    if (first_span_blocks < blocks_per_expert) {
+                        run_matmul_k(first_span_blocks, 0, blocks_per_expert - first_span_blocks);
+                    }
+                } else {
+                    constexpr uint32_t kFreeingRunBlocks = blocks_per_expert >= 4 ? 4u : 1u;
+                    for (uint32_t block = 0; block < blocks_per_expert;) {
+                        const uint32_t slot =
+                            reads_per_load ? (region_first_slot + block) : ((base_block + block) % ring_blocks);
+                        uint32_t run = all_landed ? kFreeingRunBlocks : 1u;
+                        if (block + run > blocks_per_expert) {
+                            run = blocks_per_expert - block;
+                        }
+                        if (slot + run > ring_blocks) {
+                            run = ring_blocks - slot;
+                        }
+                        wait_weight_block(base_block + block + run - 1u);
+                        run_matmul_k(block, slot, run);
+                        if (freeing) {
+                            cb_pop_front(weight_cb, run * block_tiles);
+                            blocks_freed += run;
+                        }
+                        block += run;
                     }
                 }
                 tile_regs_commit();
                 tile_regs_wait();
                 if constexpr (row_major_y) {
-                    pack_untilize_dest<pass_columns, columns>(out_cb, 1, first_column / pass_columns);
+                    if constexpr (batch_two_rows) {
+                        for (uint32_t r = 0; r < row_batch; ++r) {
+                            cb_reserve_back(out_cb, columns);
+                            pack_untilize_dest<pass_columns, columns>(out_cb, 1, 0, r * pass_columns);
+                            cb_push_back(out_cb, columns);
+                        }
+                    } else {
+                        pack_untilize_dest<pass_columns, columns>(out_cb, 1, first_column / pass_columns);
+                    }
                 } else {
-                    for (uint32_t column = 0; column < width; ++column) {
-                        // [row tiles x columns], row tile major
-                        pack_tile<true>(column, out_cb, row * columns + first_column + column);
+                    for (uint32_t r = 0; r < row_batch; ++r) {
+                        for (uint32_t column = 0; column < width; ++column) {
+                            pack_tile<true>(r * width + column, out_cb, (row + r) * columns + first_column + column);
+                        }
                     }
                 }
                 tile_regs_release();
             }
-            if constexpr (row_major_y) {
+            if constexpr (row_major_y && !batch_two_rows) {
                 cb_push_back(out_cb, columns);
             }
+            row += row_batch;
         }
         cb_pop_front(h_cb, h_tiles);
         if constexpr (!row_major_y) {

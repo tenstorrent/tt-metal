@@ -68,10 +68,12 @@ def test_dit_vs_pytorch(mesh_device):
     pt_model = model_pt.load_model()
     model_pt.pad_heads(pt_model)
     pt_out = model_pt.forward(pt_model, [latent], timestep.float(), cap_feats)[0]
-    del pt_model
 
     # --- TTNN ---
-    tt_model = ZImageTransformerTTNN(mesh_device)
+    # Build from the reference already in memory: a second read of the checkpoint
+    # from the network HF cache costs about 200 s when the host page cache is cold.
+    tt_model = ZImageTransformerTTNN(mesh_device, pt_model=pt_model)
+    del pt_model
     tt_model.set_cap_feats(cap_feats.unsqueeze(0))
 
     tt_lat = _to_device_bf16(latent, mesh_device)

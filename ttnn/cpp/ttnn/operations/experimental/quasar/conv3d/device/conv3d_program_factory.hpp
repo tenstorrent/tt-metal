@@ -4,9 +4,9 @@
 
 #pragma once
 
-#include <tt-metalium/program_descriptors.hpp>
 #include "conv3d_device_operation_types.hpp"
 #include "ttnn/device_operation.hpp"
+#include "ttnn/metal_v2_artifacts.hpp"
 
 namespace ttnn::experimental::prim::qsr {
 
@@ -71,11 +71,11 @@ Conv3dCbGeometry derive_cb_geometry(const Conv3dParams& operation_attributes, co
 Conv3dL1Plan plan_l1(const Conv3dCbGeometry& geometry, const Conv3dL1Budget& budget);
 Conv3dL1Budget conv3d_l1_cb_budget(const tt::tt_metal::IDevice* device);
 // derive_cb_geometry and plan_l1 against conv3d_l1_cb_budget: what validate_on_program_cache_miss checks and
-// what create_descriptor builds.
+// what create_program_artifacts builds.
 Conv3dL1Plan select_l1_plan(const Conv3dParams& operation_attributes, const Conv3dInputs& tensor_args);
 
 struct Conv3dProgramFactory {
-    static tt::tt_metal::ProgramDescriptor create_descriptor(
+    static ttnn::device_operation::ProgramArtifacts create_program_artifacts(
         const Conv3dParams& operation_attributes, const Conv3dInputs& tensor_args, Tensor& tensor_return_value);
 };
 

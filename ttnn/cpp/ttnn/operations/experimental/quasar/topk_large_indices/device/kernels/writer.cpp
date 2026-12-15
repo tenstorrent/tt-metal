@@ -2,19 +2,20 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-#include "topk_large_indices_runtime_args.hpp"
 #include "api/core_local_mem.h"
-#include "api/dataflow/circular_buffer.h"
 #include "api/dataflow/dataflow_api.h"
+#include "api/dataflow/dataflow_buffer.h"
 #include "api/dataflow/endpoints.h"
 #include "api/dataflow/noc.h"
-#include "api/dataflow/noc_semaphore.h"
+#include "api/semaphore.h"
 #include "api/tensor/noc_traits.h"
+#include "api/tensor/tensor_accessor.h"
+#include "experimental/kernel_args.h"
 
 namespace {
 
 template <uint32_t source_slices_per_row, uint32_t output_slices_per_row, uint32_t slice_bytes>
-FORCE_INLINE void copy_row_to_scratch(CircularBuffer& src_cb, CircularBuffer& scratch_cb, const Noc& noc) {
+FORCE_INLINE void copy_row_to_scratch(DataflowBuffer& src_cb, DataflowBuffer& scratch_cb, const Noc& noc) {
     static_assert(source_slices_per_row == 64 || source_slices_per_row == 128);
     static_assert(output_slices_per_row >= 1 && output_slices_per_row <= source_slices_per_row);
     constexpr uint32_t transfer_bytes = slice_bytes;
@@ -56,8 +57,8 @@ template <
     uint32_t slice_bytes,
     typename TensorAccessorT>
 FORCE_INLINE void issue_reordered_row_write(
-    CircularBuffer& src_cb,
-    CircularBuffer& scratch_cb,
+    DataflowBuffer& src_cb,
+    DataflowBuffer& scratch_cb,
     const Noc& noc,
     const TensorAccessorT& tensor,
     uint32_t row,
@@ -74,7 +75,7 @@ FORCE_INLINE void issue_reordered_row_write(
 
 template <typename TensorAccessorT>
 FORCE_INLINE void issue_contiguous_row_write(
-    CircularBuffer& src_cb, const Noc& noc, const TensorAccessorT& tensor, uint32_t row, uint32_t row_bytes) {
+    DataflowBuffer& src_cb, const Noc& noc, const TensorAccessorT& tensor, uint32_t row, uint32_t row_bytes) {
     src_cb.wait_front(1);
     noc.async_write(src_cb, tensor, row_bytes, {.offset_bytes = 0}, {.page_id = row, .offset_bytes = 0});
 }
@@ -85,8 +86,8 @@ template <
     uint32_t slice_bytes,
     typename TensorAccessorT>
 FORCE_INLINE void write_row_indices(
-    CircularBuffer& indices_cb,
-    CircularBuffer& indices_scratch_cb,
+    DataflowBuffer& indices_cb,
+    DataflowBuffer& indices_scratch_cb,
     const Noc& noc,
     const TensorAccessorT& indices,
     uint32_t row,
@@ -106,52 +107,54 @@ FORCE_INLINE void write_row_indices(
 }  // namespace
 
 void kernel_main() {
-    const uint32_t indices_addr = get_common_arg_val<uint32_t>(topk_common_args::output_address);
-    const uint32_t start_row = get_arg_val<uint32_t>(topk_core_args::writer_start_row);
-    const uint32_t num_rows = get_arg_val<uint32_t>(topk_core_args::writer_num_rows);
-    constexpr bool row_split = get_named_compile_time_arg_val("row_split") != 0;
-    const bool has_split = row_split && get_arg_val<uint32_t>(topk_core_args::writer_has_split) != 0;
-    const bool second_half = row_split && get_arg_val<uint32_t>(topk_core_args::writer_second_half) != 0;
+    const uint32_t start_row = get_arg(args::start_row);
+    const uint32_t num_rows = get_arg(args::num_rows);
+    constexpr bool row_split = ROW_SPLIT;
+#if ROW_SPLIT
+    const bool has_split = get_arg(args::has_split) != 0;
+    const bool second_half = get_arg(args::second_half) != 0;
     // The second half ships its survivor to the first, which merges it and writes the row.
     const bool receives_survivor = has_split && !second_half;
     const bool sends_survivor = has_split && second_half;
-    const uint32_t partner_noc_x = row_split ? get_arg_val<uint32_t>(topk_core_args::writer_partner_noc_x) : 0;
-    const uint32_t partner_noc_y = row_split ? get_arg_val<uint32_t>(topk_core_args::writer_partner_noc_y) : 0;
-    const uint32_t split_row = row_split ? get_arg_val<uint32_t>(topk_core_args::writer_split_row) : 0;
+    const uint32_t partner_noc_x = get_arg(args::partner_noc_x);
+    const uint32_t partner_noc_y = get_arg(args::partner_noc_y);
+    const uint32_t split_row = get_arg(args::split_row);
+#else
+    constexpr bool has_split = false;
+    constexpr uint32_t split_row = 0;
+#endif
 
-    constexpr uint32_t cb_indices = get_compile_time_arg_val(0);
-    constexpr uint32_t cb_indices_scratch = get_compile_time_arg_val(1);
-    constexpr uint32_t indices_page_bytes = get_compile_time_arg_val(2);
-    constexpr uint32_t source_slices_per_row = get_compile_time_arg_val(3);
-    constexpr uint32_t output_slices_per_row = get_compile_time_arg_val(4);
-    constexpr uint32_t indices_slice_bytes = get_compile_time_arg_val(5);
-    constexpr auto indices_args = TensorAccessorArgs<6>();
-    constexpr uint32_t split_args_base = indices_args.next_compile_time_args_offset();
-    constexpr uint32_t cb_landing = get_compile_time_arg_val(split_args_base);
-    constexpr uint32_t cb_send = get_compile_time_arg_val(split_args_base + 1);
-    constexpr uint32_t credit_sem_id = get_compile_time_arg_val(split_args_base + 2);
-    constexpr uint32_t data_sem_id = get_compile_time_arg_val(split_args_base + 3);
-    constexpr uint32_t survivor_tiles = get_compile_time_arg_val(split_args_base + 4);
-    constexpr uint32_t survivor_bytes = get_compile_time_arg_val(split_args_base + 5);
+    constexpr uint32_t indices_page_bytes = get_arg(args::indices_row_bytes);
+    constexpr uint32_t source_slices_per_row = get_arg(args::source_slices_per_row);
+    constexpr uint32_t output_slices_per_row = get_arg(args::output_slices_per_row);
+    constexpr uint32_t indices_slice_bytes = get_arg(args::indices_slice_bytes);
 
-    const auto indices = TensorAccessor(indices_args, indices_addr, indices_page_bytes);
-    CircularBuffer indices_cb(cb_indices);
-    CircularBuffer indices_scratch_cb(cb_indices_scratch);
-    CircularBuffer landing_cb(cb_landing);
-    CircularBuffer send_cb(cb_send);
-    Semaphore<> credit_sem(credit_sem_id);
-    Semaphore<> data_sem(data_sem_id);
+    const auto indices = TensorAccessor(tensor::indices);
+    DataflowBuffer indices_cb(dfb::indices);
+    // K' 512 writes the packed row as it is and binds no reorder scratch; its (unused) handle names the indices.
+    constexpr uint32_t indices_scratch_id = source_slices_per_row != 32
+                                                ? static_cast<uint32_t>(*dfb::get_token_if_present<"indices_scratch">())
+                                                : static_cast<uint32_t>(dfb::indices);
+    DataflowBuffer indices_scratch_cb(indices_scratch_id);
     Noc noc;
-
-    // The landing CB is one survivor slot cycled whole, so its base is the same address on every core -- every CB
-    // here is created over the whole grid, so the allocator gives each core the same layout.
-    const uint32_t landing_base = row_split ? landing_cb.get_write_ptr() : 0;
+#if ROW_SPLIT
+    constexpr uint32_t survivor_tiles = get_arg(args::survivor_tiles);
+    constexpr uint32_t survivor_bytes = get_arg(args::survivor_bytes);
+    DataflowBuffer landing_cb(dfb::landing);
+    DataflowBuffer send_cb(dfb::send);
+    Semaphore<> credit_sem(sem::credit);
+    Semaphore<> data_sem(sem::data);
+    // The landing buffer is one survivor entry set cycled whole, so its base is the same address on every core --
+    // every DFB here is placed over the whole grid, so each core gets the same layout.
+    const uint32_t landing_base = landing_cb.get_write_ptr();
+#endif
 
     const uint32_t num_whole_rows = has_split ? num_rows - 1 : num_rows;
     for (uint32_t local_row = 0; local_row < num_rows; ++local_row) {
         const bool is_split = has_split && local_row == num_whole_rows;
         const uint32_t row = is_split ? split_row : start_row + local_row;
 
+#if ROW_SPLIT
         if (is_split && receives_survivor) {
             // The slot is free once the compute has consumed it: tell the partner to write.
             landing_cb.reserve_back(survivor_tiles);
@@ -174,10 +177,11 @@ void kernel_main() {
             send_cb.pop_front(survivor_tiles);
             data_sem.up(noc, partner_noc_x, partner_noc_y, 1);
             noc.async_atomic_barrier();
-        } else {
-            write_row_indices<source_slices_per_row, output_slices_per_row, indices_slice_bytes>(
-                indices_cb, indices_scratch_cb, noc, indices, row, indices_page_bytes);
+            continue;
         }
+#endif
+        write_row_indices<source_slices_per_row, output_slices_per_row, indices_slice_bytes>(
+            indices_cb, indices_scratch_cb, noc, indices, row, indices_page_bytes);
     }
 
     noc.async_write_barrier();

@@ -8,12 +8,12 @@
 #include <random>
 #include <string>
 
-#include <tt-metalium/constants.hpp>
-#include <tt-metalium/host_api.hpp>
-#include <tt-metalium/work_split.hpp>
+#include <tt-metalium/data_formats/tile_constants.hpp>
+#include <tt-metalium/workload/legacy/host_api.hpp>
+#include <tt-metalium/utils/work_split.hpp>
 #include "ttnn/tensor/types.hpp"
 #include "uniform_device_operation.hpp"
-#include <tt-metalium/tensor_accessor_args.hpp>
+#include <tt-metalium/workload/legacy/tensor_accessor_args.hpp>
 
 namespace ttnn::operations::uniform {
 
@@ -140,7 +140,7 @@ ProgramDescriptor UniformDeviceOperation::UniformProgramFactory::create_descript
 
     // Writer kernel
     KernelDescriptor::CompileTimeArgs writer_ct_args{output_cb_id};
-    TensorAccessorArgs(output.buffer()).append_to(writer_ct_args);
+    TensorAccessorArgs(output.mesh_tensor()).append_to(writer_ct_args);
 
     KernelDescriptor writer_desc;
     writer_desc.kernel_source = WRITER_KERNEL_PATH;
@@ -182,7 +182,7 @@ ProgramDescriptor UniformDeviceOperation::UniformProgramFactory::create_descript
             core,
             KernelDescriptor::CoreRuntimeArgs{seed, lower_bound_bits, upper_bound_bits, tile_offset, units_per_core});
 
-        writer_desc.emplace_runtime_args(core, {output.buffer(), tile_offset, units_per_core});
+        writer_desc.emplace_runtime_args(core, {output.mesh_tensor(), tile_offset, units_per_core});
     }
 
     desc.kernels.push_back(std::move(writer_desc));

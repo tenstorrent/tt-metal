@@ -105,45 +105,6 @@ def test_linear_reuse_config_bias_broadcasts_into_optional_output(device, a_shap
     assert_with_pcc(expected, ttnn.to_torch(out).float(), 0.999)
 
 
-def test_sparse_matmul_rejects_multiple_m_blocks(device, expect_error):
-    """mcast_in0 sends one M block to every core, so per_core_M must cover all of M."""
-    torch.manual_seed(0)
-    m, k, n, experts = 64, 128, 512, 4
-    in0 = _dram(torch.randn(1, 1, m, k).bfloat16(), device)
-    in1 = _dram(torch.randn(1, experts, k, n).bfloat16(), device, dtype=ttnn.bfloat8_b)
-    sparsity = ttnn.from_torch(
-        torch.ones(1, 1, 1, experts).bfloat16(),
-        dtype=ttnn.bfloat16,
-        layout=ttnn.ROW_MAJOR_LAYOUT,
-        device=device,
-        memory_config=ttnn.DRAM_MEMORY_CONFIG,
-    )
-    program_config = qsr.MatmulMultiCoreReuseMultiCast1DProgramConfig(
-        compute_with_storage_grid_size=ttnn.CoreCoord(4, 4),
-        in0_block_w=1,
-        out_subblock_h=1,
-        out_subblock_w=1,
-        out_block_h=1,
-        out_block_w=1,
-        per_core_M=m // 32 // 2,
-        per_core_N=n // 32,
-        fuse_batch=False,
-        fused_activation=None,
-        mcast_in0=True,
-    )
-    with expect_error(RuntimeError, "requires num_blocks_y == 1"):
-        ttnn.experimental.quasar.sparse_matmul(
-            in0,
-            in1,
-            sparsity=sparsity,
-            nnz=experts,
-            is_input_a_sparse=False,
-            is_input_b_sparse=True,
-            memory_config=ttnn.DRAM_MEMORY_CONFIG,
-            program_config=program_config,
-        )
-
-
 def test_batched_dram_sharded_rejects_split_k_with_multi_row_m(device, expect_error):
     """The in0 reader reads each K block as one contiguous run, which needs per_core_M == 1 or one K block."""
     workers = device.get_optimal_dram_bank_to_logical_worker_assignment(ttnn.NOC.NOC_0)
@@ -187,9 +148,5 @@ def test_batched_dram_sharded_rejects_split_k_with_multi_row_m(device, expect_er
     params.output_mem_config = sharded(worker_grid, ttnn.BufferType.L1, (m, n))
     params.output_dtype = ttnn.bfloat16
     attributes = qsr.create_matmul_attributes(in0_t, in1_t, params, [])
-    tensor_args = qsr.MatmulInputs()
-    tensor_args.input_tensors = [in0_t, in1_t]
-    tensor_args.optional_input_tensors = [None]
-    output = qsr.MatmulDeviceOperation.create_output_tensors(attributes, tensor_args)
     with expect_error(RuntimeError, "in0_block_w \\(1\\) must equal K \\(2\\)"):
-        qsr.MatmulMultiCoreReuseBatchedHSDRAMShardedProgramFactory.create_descriptor(attributes, tensor_args, output)
+        qsr.MatmulDeviceOperation.invoke(in0_t, in1_t, None, attributes)

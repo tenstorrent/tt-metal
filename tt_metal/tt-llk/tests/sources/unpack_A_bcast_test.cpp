@@ -75,25 +75,30 @@ inline SrcValidsPerTile src_valids_per_tile(const std::uint32_t num_faces)
 
 // Fakes the absent side's valids for `tiles` tiles: sets them in place of unpack, clears them in place of math.
 // COL must alternate its paired and SrcB-only valid per tile; every other type posts one kind, issued in one call.
-template <bool set_valids>
+template <bool set_valids, PerfRunType RUN_TYPE>
 inline void fake_src_valids(const std::uint32_t tiles, const std::uint32_t num_faces)
 {
-    const SrcValidsPerTile valids      = src_valids_per_tile(num_faces);
-    constexpr bool per_tile            = (BROADCAST_TYPE == ckernel::BroadcastType::COL);
-    const std::uint32_t calls          = per_tile ? tiles : 1;
-    const std::uint32_t tiles_per_call = per_tile ? 1 : tiles;
-    for (std::uint32_t call = 0; call < calls; ++call)
+    const SrcValidsPerTile valids = src_valids_per_tile(num_faces);
+    if constexpr (BROADCAST_TYPE == ckernel::BroadcastType::COL)
     {
         if constexpr (set_valids)
         {
-            _perf_unpack_loop_set_valid<true /*set_a*/, true /*set_b*/>(tiles_per_call * valids.paired /*iterations*/);
-            _perf_unpack_loop_set_valid<false /*set_a*/, true /*set_b*/>(tiles_per_call * valids.b_only /*iterations*/);
+            _perf_unpack_stream_ab_then_b<RUN_TYPE>(valids.paired, valids.b_only, tiles);
         }
         else
         {
-            _perf_math_loop_clear_valid<true /*clear_a*/, true /*clear_b*/>(tiles_per_call * valids.paired /*iterations*/);
-            _perf_math_loop_clear_valid<false /*clear_a*/, true /*clear_b*/>(tiles_per_call * valids.b_only /*iterations*/);
+            _perf_math_stream_ab_then_b<RUN_TYPE>(valids.paired, valids.b_only, tiles);
         }
+    }
+    else if constexpr (set_valids)
+    {
+        _perf_unpack_stream_set_valid<true /*set_a*/, true /*set_b*/, RUN_TYPE>(tiles * valids.paired /*iterations*/);
+        _perf_unpack_stream_set_valid<false /*set_a*/, true /*set_b*/, RUN_TYPE>(tiles * valids.b_only /*iterations*/);
+    }
+    else
+    {
+        _perf_math_stream_clear_valid<true /*clear_a*/, true /*clear_b*/, RUN_TYPE>(tiles * valids.paired /*iterations*/);
+        _perf_math_stream_clear_valid<false /*clear_a*/, true /*clear_b*/, RUN_TYPE>(tiles * valids.b_only /*iterations*/);
     }
 }
 
@@ -112,7 +117,6 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const FormatConfig& formats = params.formats;
 #endif
 #ifndef SPEED_OF_LIGHT
-    const std::uint32_t LOOP_FACTOR        = params.LOOP_FACTOR;
     const std::uint32_t num_faces          = params.num_faces;
     const int NUM_BLOCKS                   = params.NUM_BLOCKS;
     const std::uint32_t NUM_TILES_IN_BLOCK = params.NUM_TILES_IN_BLOCK;
@@ -122,16 +126,20 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const int num_faces_c_dim_A            = params.num_faces_c_dim_A;
     const Operand& buffer_A                = params.buffer_A;
 #endif
-    const std::uint32_t num_tiles = NUM_BLOCKS * NUM_TILES_IN_BLOCK;
+    const std::uint32_t num_tiles           = NUM_BLOCKS * NUM_TILES_IN_BLOCK;
+    const ckernel::TensorShape tensor_shape = ckernel::make_tensor_shape(TEST_FACE_R_DIM, TEST_FACE_C_DIM, num_faces_r_dim_A, num_faces_c_dim_A);
+    const auto unpack_init                  = [&]()
+    {
+        _llk_unpack_A_init_<BROADCAST_TYPE, unpack_acc_to_dest, unpack_binary_reuse_dest, unpack_to_dest>(
+            0 /*transpose_of_faces*/, 0 /*within_face_16x16_transpose*/, tensor_shape, formats.unpack_A_src, formats.unpack_A_dst);
+    };
 
     {
         START_PERF_MEASURE("INIT")
         _llk_unpack_hw_configure_<is_fp32_dest_acc_en>(
             formats.unpack_A_src, formats.unpack_B_src, formats.unpack_A_dst, formats.unpack_B_dst, TEST_FACE_R_DIM, TEST_FACE_R_DIM, num_faces, num_faces);
         _llk_unpack_configure_stoch_rnd_<StochRndType::None>();
-        const ckernel::TensorShape tensor_shape = ckernel::make_tensor_shape(TEST_FACE_R_DIM, TEST_FACE_C_DIM, num_faces_r_dim_A, num_faces_c_dim_A);
-        _llk_unpack_A_init_<BROADCAST_TYPE, unpack_acc_to_dest, unpack_binary_reuse_dest, unpack_to_dest>(
-            0 /*transpose_of_faces*/, 0 /*within_face_16x16_transpose*/, tensor_shape, formats.unpack_A_src, formats.unpack_A_dst);
+        unpack_init();
         PROFILER_SYNC();
     }
     {
@@ -154,7 +162,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
                     if (ckernel::unpacker::is_32bit_input(formats.unpack_A_src, formats.unpack_A_dst))
                     {
                         // Blackhole's _llk_unpack_A_ also hands math one SrcB bank per such tile; the datacopy waits for it.
-                        TTI_UNPACR_NOP(SrcB, 0, 0, p_unpacr_nop::SET_DVALID, 0, p_unpacr_nop::WAIT_LIKE_UNPACR, 0, 0, p_unpacr_nop::UNP_ZEROSRC);
+                        TTI_UNPACR_NOP(p_srcs::SrcB, 0, 0, p_unpacr_nop::SET_DVALID, 0, p_unpacr_nop::WAIT_LIKE_UNPACR, 0, 0, p_unpacr_nop::UNP_ZEROSRC);
                     }
                 }
 #endif
@@ -162,7 +170,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
         }
         else if constexpr (PERF_RUN_TYPE == PerfRunType::MATH_ISOLATE)
         {
-            fake_src_valids<true /*set_valids*/>(LOOP_FACTOR * num_tiles /*tiles*/, num_faces);
+            fake_src_valids<true /*set_valids*/, PERF_RUN_TYPE>(LOOP_FACTOR * num_tiles /*tiles*/, num_faces);
         }
         else
         {
@@ -170,6 +178,11 @@ void run_kernel(RUNTIME_PARAMETERS params)
             {
                 for (std::uint32_t tile = 0; tile < num_tiles; ++tile)
                 {
+                    if constexpr (REINIT_PER_TILE)
+                    {
+                        // Production re-inits the broadcast before each tile it interleaves with other ops.
+                        unpack_init();
+                    }
                     _llk_unpack_A_<BROADCAST_TYPE, unpack_acc_to_dest, unpack_binary_reuse_dest, unpack_to_dest>(
                         L1_ADDRESS(buffer_A[tile]) /*address*/, formats.unpack_A_src, formats.unpack_A_dst);
                 }
@@ -194,7 +207,6 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const FormatConfig& formats = params.formats;
 #endif
 #ifndef SPEED_OF_LIGHT
-    const std::uint32_t LOOP_FACTOR        = params.LOOP_FACTOR;
     const std::uint32_t num_faces          = params.num_faces;
     const int NUM_BLOCKS                   = params.NUM_BLOCKS;
     const std::uint32_t NUM_TILES_IN_BLOCK = params.NUM_TILES_IN_BLOCK;
@@ -207,12 +219,28 @@ void run_kernel(RUNTIME_PARAMETERS params)
     // Broadcasts arrive in SrcB and copy B2D; the NONE datacopy (and unpack-to-dest) copies A2D.
     constexpr DataCopyType copy_type = (BROADCAST_TYPE == BroadcastType::NONE || unpack_to_dest) ? DataCopyType::A2D : DataCopyType::B2D;
 
+    const auto math_init = [&]()
+    {
+        _llk_math_eltwise_unary_datacopy_init_wrapper_<
+            copy_type,
+            is_fp32_dest_acc_en,
+            BROADCAST_TYPE,
+            false /*is_int_fpu_en*/,
+            PackMode::Default,
+            false /*acc_to_dest*/,
+            EXACT_COL_BCAST>(tensor_shape, formats.math);
+        if constexpr (!unpack_to_dest && (BROADCAST_TYPE == BroadcastType::ROW || BROADCAST_TYPE == BroadcastType::SCALAR || EXACT_COL_BCAST))
+        {
+            // unary_bcast_init's zero-flag step: MOVB2D keeps -0.0 only with the Src zero flag in its preserve state.
+            math::_configure_copy_zero_flag_state_(formats.math);
+        }
+    };
+
     {
         START_PERF_MEASURE("INIT")
         _llk_math_pack_sync_init_<dest_sync, is_fp32_dest_acc_en>();
         _llk_math_hw_configure_<is_fp32_dest_acc_en>(formats.math, formats.math);
-        _llk_math_eltwise_unary_datacopy_init_wrapper_<copy_type, is_fp32_dest_acc_en, BROADCAST_TYPE, false /*is_int_fpu_en*/, PackMode::Default>(
-            tensor_shape, formats.math);
+        math_init();
         PROFILER_SYNC();
     }
     {
@@ -249,7 +277,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
         }
         else if constexpr (PERF_RUN_TYPE == PerfRunType::UNPACK_ISOLATE)
         {
-            fake_src_valids<false /*set_valids*/>(LOOP_FACTOR * NUM_BLOCKS * NUM_TILES_IN_BLOCK /*tiles*/, num_faces);
+            fake_src_valids<false /*set_valids*/, PERF_RUN_TYPE>(LOOP_FACTOR * NUM_BLOCKS * NUM_TILES_IN_BLOCK /*tiles*/, num_faces);
         }
         else
         {
@@ -268,6 +296,14 @@ void run_kernel(RUNTIME_PARAMETERS params)
                         LLK_ASSERT(
                             (tile_in_block < get_dest_max_tiles<dest_sync, is_fp32_dest_acc_en, DstTileShape::Tile32x32>()),
                             "Block tile index exceeds maximum destination tiles");
+                        if constexpr (REINIT_PER_TILE)
+                        {
+                            // Paired with the unpacker's per-tile re-init; Python sets one tile per section.
+                            // The op production interleaves resets the zero flag, so drop the cached value and
+                            // make the re-init pay the flag write instead of skipping it.
+                            math::_invalidate_src_zero_flag_state_();
+                            math_init();
+                        }
                         _llk_math_eltwise_unary_datacopy_wrapper_<copy_type, dest_sync, is_fp32_dest_acc_en, BROADCAST_TYPE, unpack_to_dest>(
                             tile_in_block, formats.math, formats.math, tensor_shape);
                     }
@@ -296,7 +332,6 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const FormatConfig& formats = params.formats;
 #endif
 #ifndef SPEED_OF_LIGHT
-    const std::uint32_t LOOP_FACTOR        = params.LOOP_FACTOR;
     const std::uint32_t num_faces          = params.num_faces;
     const int NUM_BLOCKS                   = params.NUM_BLOCKS;
     const std::uint32_t NUM_TILES_IN_BLOCK = params.NUM_TILES_IN_BLOCK;

@@ -16,11 +16,11 @@
 
 #include "ttnn/kernel_lib/mcast/mcast_protocol.hpp"
 
-#include <tt-metalium/core_coord.hpp>
-#include <tt-metalium/mesh_device.hpp>
-#include <tt-metalium/kernel_types.hpp>
-#include <tt-metalium/program.hpp>
-#include <tt-metalium/program_descriptors.hpp>
+#include <tt-metalium/vocabulary/core_coord.hpp>
+#include <tt-metalium/mesh/mesh_device.hpp>
+#include <tt-metalium/workload/legacy/kernel_types.hpp>
+#include <tt-metalium/workload/program.hpp>
+#include <tt-metalium/workload/legacy/program_descriptors.hpp>
 #include <tt-metalium/workload/specification/kernel_spec.hpp>
 #include <tt-metalium/workload/run_args/program_run_args.hpp>
 #include <tt-metalium/workload/specification/program_spec.hpp>
@@ -145,12 +145,14 @@ public:
     Mcast& operator=(Mcast&&) noexcept;
 
     // ProgramDescriptor adapter: allocates descriptor semaphores and appends positional
-    // arguments plus named offsets to each target KernelDescriptor.
+    // arguments plus named offsets to each target KernelDescriptor. `observers` are kernels that only read the
+    // channel's flag (McastArgs::observe_signal()): they get its semaphores but no pipe roles, so any NoC.
     void attach(
         tt::tt_metal::ProgramDescriptor& descriptor,
         std::string_view prefix,
         std::span<const std::reference_wrapper<tt::tt_metal::KernelDescriptor>> kernels,
-        uint32_t first_semaphore_id) const;
+        uint32_t first_semaphore_id,
+        std::span<const std::reference_wrapper<tt::tt_metal::KernelDescriptor>> observers = {}) const;
     // Valid only after a successful ProgramDescriptor attachment.
     uint32_t next_semaphore_id() const;
 

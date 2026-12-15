@@ -3,18 +3,27 @@
 
 """Host-only: the runner's request loop over packed forwards, with the socket and runtime faked."""
 
+import os
+from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
+import torch
 
 from models.demos.common.prefill.prefill_chunk import (
     SHUTDOWN_WORD,
+    MediaRef,
     PrefillChunk,
     forward_metadata_words,
+    metadata_size_bytes,
+    pack_forward_metadata,
     pad_chunks,
+    sentinel_metadata,
     sentinel_words,
 )
 from models.demos.common.prefill.runners import prefill_runner as runner
+from models.demos.common.prefill.runners.layer_completion_ring_reader import LayerCompletionRingReader
+from models.demos.common.prefill.runners.stage_layout import StageLayout
 
 C, SP, F = 1024, 8, 4
 
@@ -57,11 +66,11 @@ def loop(monkeypatch):
         words.append(sentinel_words(SHUTDOWN_WORD, F))
         it = iter(words)
 
-        def socket_next(service, sockets, n_mtp=0, stage_metadata=None):
+        def socket_next(service, sockets, n_mtp=0, stage_metadata=None, before_read=None):
             return _Tensor(), None, runner._meta_from_words(next(it))
 
         monkeypatch.setattr(runner, "_socket_next", socket_next)
-        runner.run_request_loop(
+        return runner.run_request_loop(
             runtime,
             None,
             0,
@@ -91,6 +100,130 @@ def test_request_id_counts_forwards(loop):
         (1, FORWARDS[1]),
         (2, FORWARDS[2]),
     ]
+
+
+def test_request_loop_returns_each_slots_served_extent(loop):
+    # What the last rank's output check reads (tt/runners/output_check.py): every slot a real chunk reached, up to its
+    # largest end; empty chunk positions of a packed forward reach none.
+    extents = loop(_PackedRuntime(), FORWARDS, supports_packed_forward=True)
+    assert extents == {0: 2 * C, 1: 500, 2: C, 3: C, 4: C, 5: C, 6: 40}
+
+
+MEDIA_REFS = [[MediaRef(0, 100, 150, bytes(32))], [MediaRef(0, 10, 20, bytes(range(32)))]]
+
+
+class _MediaRuntime(_PackedRuntime):
+    def prefill_forward(self, inp, kv, chunks, request_id=0, d2h_service=None, *, metadata_msg=None, **kw):
+        self.calls.append(("prefill_forward", kw.get("media_refs"), metadata_msg))
+
+    def prefill_chunk(self, inp, kv, *, metadata_msg=None, **kw):
+        self.calls.append(("prefill_chunk", kw.get("media_refs"), metadata_msg))
+
+
+def _run_media_loop(monkeypatch, forward_chunks, sources, *, supports_packed_forward=True, d2h_service=None):
+    """The first rank's request loop over ``sources``, forward k carrying MEDIA_REFS[k] in its H2D metadata bytes.
+    Returns the runtime, the padded forwards, each forward's metadata bytes, the ack record and the ack words written
+    into it."""
+    _configure(monkeypatch, supports_packed_forward=supports_packed_forward)
+    monkeypatch.setattr(runner, "FORWARD_CHUNKS", forward_chunks)
+    monkeypatch.setattr(runner, "MEDIA_MAX_REFS", 2)
+    monkeypatch.setattr(runner, "CHUNK_METADATA_SIZE_BYTES", metadata_size_bytes(forward_chunks))
+    monkeypatch.setattr(runner.ttnn, "get_device_tensors", lambda raw: [raw])
+    monkeypatch.setattr(runner.ttnn, "to_torch", lambda raw: torch.frombuffer(bytearray(raw), dtype=torch.uint8))
+    forwards = [pad_chunks(f, forward_chunks) for f in sources]
+    raws = [pack_forward_metadata(chunks, forward_chunks, r, 2) for chunks, r in zip(forwards, MEDIA_REFS)]
+    drained = iter(raws + [sentinel_metadata(SHUTDOWN_WORD, forward_chunks, 2)])
+    monkeypatch.setattr(runner, "_h2d_drain_op", lambda service, sockets, n_mtp: (_Tensor(), next(drained)))
+    record, acks = _Tensor(), []
+
+    def device_record(words, dev):
+        acks.append(words.flatten().tolist())
+        return record
+
+    monkeypatch.setattr(runner, "_device_record", device_record)
+    monkeypatch.setattr(runner, "_fill_record", lambda rec, words: acks.append(words.flatten().tolist()))
+    runtime = _MediaRuntime()
+    runner.run_request_loop(
+        runtime,
+        None,
+        0,
+        1,
+        d2d_rows=0,
+        d2d_width=0,
+        h2d_service=object(),
+        d2h_service=d2h_service,
+        sockets=runner.SocketBuffers(metadata=None),
+    )
+    return runtime, forwards, raws, record, acks
+
+
+def test_first_rank_with_media_acks_one_chunk_with_its_record(monkeypatch):
+    """At one chunk per forward the request loop decodes each forward's refs from its H2D metadata bytes and passes
+    them to prefill_chunk with the chunk's 12 B D2H ack record, built on the first forward and refilled after."""
+    runtime, forwards, _, record, acks = _run_media_loop(
+        monkeypatch, 1, [FORWARDS[0][:1], FORWARDS[1]], d2h_service=object()
+    )
+    assert runtime.calls == [("prefill_chunk", MEDIA_REFS[k], record) for k in range(2)]
+    assert acks == [forward_metadata_words(chunks, 1) for chunks in forwards]
+    assert all(len(words) == 3 for words in acks)
+
+
+@pytest.mark.parametrize(
+    "forward_chunks, d2h_service",
+    [(F, None), (F, object()), (1, None)],
+    ids=["packed_host_acks", "packed_d2h_acks", "one_chunk_host_acks"],
+)
+def test_first_rank_with_media_passes_the_received_metadata(monkeypatch, forward_chunks, d2h_service):
+    """Unless one chunk per forward is acked over D2H, the runtime gets each forward's refs with the metadata it
+    received, and no ack record is built: a packed forward builds its per-chunk acks itself."""
+    sources = FORWARDS[:2] if forward_chunks > 1 else [FORWARDS[0][:1], FORWARDS[1]]
+    runtime, _, raws, _, acks = _run_media_loop(monkeypatch, forward_chunks, sources, d2h_service=d2h_service)
+    entry = "prefill_forward" if forward_chunks > 1 else "prefill_chunk"
+    assert runtime.calls == [(entry, MEDIA_REFS[k], raws[k]) for k in range(2)]
+    assert acks == []
+
+
+def test_per_chunk_forwards_pass_media_refs_from_the_loop(monkeypatch):
+    """Without packed forwards the loop runs each chunk through prefill_chunk with that chunk's refs, as chunk 0."""
+    monkeypatch.setattr(runner, "_chunk_rows", lambda inp, k, rows: _Tensor())
+    monkeypatch.setattr(runner, "_chunk_record", lambda bufs, k, chunk, dev: "chunk record")
+    runtime, *_ = _run_media_loop(monkeypatch, F, FORWARDS[:2], supports_packed_forward=False, d2h_service=object())
+    refs = [MEDIA_REFS[0], None, None, MEDIA_REFS[1]]  # forward 0's chunks 0-2, then forward 1's chunk 0
+    assert runtime.calls == [("prefill_chunk", r, "chunk record") for r in refs]
+
+
+@pytest.mark.parametrize("forward_chunks", [1, F])
+def test_first_rank_decodes_media_refs_from_the_metadata_bytes(monkeypatch, expect_error, forward_chunks):
+    monkeypatch.setattr(runner, "FORWARD_CHUNKS", forward_chunks)
+    monkeypatch.setattr(runner, "CHUNK_METADATA_SIZE_BYTES", metadata_size_bytes(forward_chunks))
+    monkeypatch.setattr(runner, "MEDIA_MAX_REFS", 2)
+    monkeypatch.setattr(runner.ttnn, "get_device_tensors", lambda raw: [raw])
+    monkeypatch.setattr(runner.ttnn, "to_torch", lambda raw: torch.frombuffer(bytearray(raw), dtype=torch.uint8))
+    chunks = pad_chunks([PrefillChunk(3, 0, C)], forward_chunks)
+
+    def decode(refs):
+        return runner._decode_metadata(pack_forward_metadata(chunks, forward_chunks, refs, 2), with_media=True)
+
+    refs = [MediaRef(0, 100, 150, bytes(32)), MediaRef(0, 900, 1100, bytes(range(32)))]
+    meta = decode(refs)
+    assert (meta["chunks"], meta["media_refs"]) == (chunks, refs)
+    assert "media_refs" not in runner._decode_metadata(
+        sentinel_metadata(SHUTDOWN_WORD, forward_chunks, 2), with_media=True
+    )
+    with expect_error(ValueError, "does not overlap"):
+        decode([MediaRef(0, C, C + 10, bytes(32))])
+    raw = bytearray(pack_forward_metadata(chunks, forward_chunks, refs, 2))
+    raw[metadata_size_bytes(forward_chunks)] = 3
+    with expect_error(ValueError, "n_refs=3"):
+        runner._decode_metadata(bytes(raw), with_media=True)
+
+
+def test_only_the_first_rank_acks_with_a_chunks_only_record(monkeypatch):
+    monkeypatch.setattr(runner, "MEDIA_MAX_REFS", 2)
+    sockets = runner.SocketBuffers(metadata=None)
+    sockets.metadata = "received record"
+    later_rank = SimpleNamespace(config=SimpleNamespace(is_first_rank=False))
+    assert runner._ack_metadata(later_rank, sockets, {}, d2h_service=object()) == "received record"
 
 
 def test_first_rank_refuses_a_bad_forward(loop, expect_error):
@@ -138,6 +271,82 @@ def test_a_refused_forward_shuts_down_the_next_rank(loop, monkeypatch, expect_er
     assert runtime.calls == []
 
 
+def test_d2d_timing_stamps_bracket_the_read_the_fence_and_the_forward(monkeypatch):
+    """PREFILL_D2D_TIMING on a fake clock: per chunk, post is stamped after the previous forward and its event, before
+    the metadata read; recv after that read; free after the lease reclaim and its event, before the forward. The
+    shutdown record's post ends the last forward. The summary's stage and boundary times are differences of these
+    stamps (ci/summarize_ci_run.py), so a stamp in the wrong place gives wrong times without failing."""
+    import re
+
+    from loguru import logger
+
+    _configure(monkeypatch, supports_packed_forward=True)
+    monkeypatch.setattr(runner, "D2D_TIMING", True)
+    now = [0]
+    events = []  # (what, clock value when it happened)
+
+    def perf_counter():
+        now[0] += 1
+        return float(now[0])
+
+    monkeypatch.setattr(runner, "time", SimpleNamespace(perf_counter=perf_counter, time=lambda: 0.0))
+    recorded, synced = [], []
+
+    def record_event(device):
+        recorded.append(object())
+        return recorded[-1]
+
+    monkeypatch.setattr(runner.ttnn, "record_event", record_event)
+    monkeypatch.setattr(runner.ttnn, "event_synchronize", synced.append)
+    monkeypatch.setattr(runner, "_lease_reclaim", lambda *a: events.append(("reclaim", now[0])))
+    words = iter(
+        [forward_metadata_words(pad_chunks(f, F), F) for f in FORWARDS[:2]] + [sentinel_words(SHUTDOWN_WORD, F)]
+    )
+
+    def socket_next(service, sockets, n_mtp=0, stage_metadata=None, before_read=None):
+        before_read()
+        events.append(("read", now[0]))
+        return _Tensor(), None, runner._meta_from_words(next(words))
+
+    monkeypatch.setattr(runner, "_socket_next", socket_next)
+
+    class _Timed(_PackedRuntime):
+        def prefill_forward(self, *args, **kwargs):
+            events.append(("forward", now[0]))
+
+    lines = []
+    sink = logger.add(lambda m: lines.append(m.record["message"]), format="{message}")
+    try:
+        runner.run_request_loop(
+            _Timed(),
+            None,
+            0,
+            2,
+            d2d_rows=0,
+            d2d_width=0,
+            h2d_service=object(),
+            sockets=runner.SocketBuffers(metadata=None),
+        )
+    finally:
+        logger.remove(sink)
+
+    stamps = [
+        tuple(float(v) for v in m.groups())
+        for m in (re.search(r"D2D_TIMING c=\d+ .* post=(\S+) recv=(\S+) free=(\S+)", line) for line in lines)
+        if m
+    ]
+    at = {kind: [t for k, t in events if k == kind] for kind in ("read", "reclaim", "forward")}
+    assert len(stamps) == 3 and len(at["read"]) == 3 and len(at["forward"]) == 2  # two forwards, then shutdown
+    for c, (post, recv, free) in enumerate(stamps):
+        if c:
+            assert at["forward"][c - 1] < post, f"chunk {c}: post stamped before the previous forward"
+        assert post <= at["read"][c] < recv <= at["reclaim"][c] < free, f"chunk {c}: stamps out of order"
+        if c < 2:
+            assert free <= at["forward"][c], f"chunk {c}: free stamped after the forward started"
+    # Each wait synchronizes on the event it means: post on the one recorded at the loop top, free on a fresh one.
+    assert synced == recorded and len(recorded) == 6
+
+
 def test_indexer_top_k_rides_the_activation_service_with_the_d2d_metadata(monkeypatch):
     made = []
 
@@ -151,7 +360,9 @@ def test_indexer_top_k_rides_the_activation_service_with_the_d2d_metadata(monkey
     monkeypatch.setattr(runner, "activation_global_spec", lambda *a: None)
     monkeypatch.setattr(runner, "D2D_METADATA_SIZE_BYTES", 16)
     tail = (("idx", runner.INDEX_MAPPER_CONFIG),)
-    runner.build_d2d_pipeline_endpoints(None, 1, 3, 32, 64, extra_specs=("ids",), inbound_tail=tail, outbound_tail=())
+    runner.build_d2d_pipeline_endpoints(
+        None, StageLayout.single_host(3), 1, 32, 64, extra_specs=("ids",), inbound_tail=tail, outbound_tail=()
+    )
     assert made == [(16, ["ids", "idx"]), (16, ["ids"])]
 
 
@@ -167,7 +378,7 @@ def test_receivers_reserve_links_only_when_a_sender_follows(monkeypatch, rank, r
     monkeypatch.setattr(runner.ttnn, "create_mesh_mapper", lambda *a: None)
     monkeypatch.setattr(runner, "d2d_worker_cores", lambda *a: None)
     monkeypatch.setattr(runner, "activation_global_spec", lambda *a: None)
-    runner.build_d2d_pipeline_endpoints(None, rank, 3, 32, 64)
+    runner.build_d2d_pipeline_endpoints(None, StageLayout.single_host(3), rank, 32, 64)
     assert reserved == [reserve]
 
 
@@ -210,6 +421,77 @@ def test_per_chunk_forwards_run_each_chunk_once(loop, monkeypatch):
     runtime = _PerChunkRuntime()
     loop(runtime, FORWARDS, supports_packed_forward=False)
     assert runtime.calls == list(zip(_request_ids(FORWARDS), (c for f in FORWARDS for c in f)))
+
+
+@pytest.mark.parametrize(
+    "max_refs, first_rank, has_hook, attached",
+    [(2, True, True, True), (0, True, True, False), (2, False, True, False), (2, True, False, False)],
+    ids=["first_rank_with_media", "no_media", "later_rank", "runtime_without_hook"],
+)
+def test_d2h_first_rank_with_media_gets_a_failure_sink(monkeypatch, max_refs, first_rank, has_hook, attached):
+    monkeypatch.setattr(runner, "MEDIA_MAX_REFS", max_refs)
+    sinks = []
+    runtime = SimpleNamespace(config=SimpleNamespace(is_first_rank=first_rank))
+    if has_hook:
+        runtime.set_chunk_failure_sink = sinks.append
+    producer = runner._attach_media_failure_sink(runtime, lambda: "producer")
+    assert [type(s) for s in sinks] == ([runner.LayerCompletionRingWriter] if attached else [])
+    assert producer == ("producer" if attached else None)
+
+
+def test_d2h_failed_record_and_device_acks_share_the_ring(monkeypatch):
+    """With D2H acks, stage 0's ring has two producers: the device's layer acks (LayerAckService) and the host writer
+    _attach_media_failure_sink connects, whose failed-chunk record goes before the forward's first layer. The reader
+    completes the failed chunk as failed with all its layers, and the other chunk as it is."""
+    from ttnn._experimental.layer_completion import LayerCompletionQueue
+
+    monkeypatch.setattr(runner, "MEDIA_MAX_REFS", 2)
+    name = f"/tt_lcq_failure_sink_test_{os.getpid()}"
+    if os.path.exists(f"/dev/shm{name}"):  # left by a killed run
+        os.remove(f"/dev/shm{name}")
+    queues = [LayerCompletionQueue.create(name, 4)]
+    ring = queues[0]
+    sinks = []
+    runtime = SimpleNamespace(config=SimpleNamespace(is_first_rank=True), set_chunk_failure_sink=sinks.append)
+
+    def connect():
+        queues.append(LayerCompletionQueue.connect(name, connect_timeout_ms=1000))
+        return queues[-1]
+
+    try:
+        runner._attach_media_failure_sink(runtime, connect)
+        device = connect()
+        sinks[0].chunk_failed(slot_id=5, pos_start=0, pos_end=C)
+        for layer in range(4):
+            for slot_id in (5, 6):
+                assert device.try_push(slot_id=slot_id, pos_start=0, pos_end=C, layer_start=layer, layer_end=layer + 1)
+        completed = []
+        reader = LayerCompletionRingReader(
+            ring, num_layers=4, on_chunk_complete=lambda key, cov: completed.append((key, cov.failed))
+        )
+        while reader.step():
+            pass
+    finally:
+        for queue in reversed(queues):  # the owner, shut down last, unlinks the segment
+            queue.shutdown()
+    assert completed == [((5, 0, C), True), ((6, 0, C), False)]
+
+
+def test_per_chunk_forwards_pass_each_chunk_its_media_refs(monkeypatch):
+    _configure(monkeypatch, supports_packed_forward=False)
+    monkeypatch.setattr(runner, "_chunk_rows", lambda inp, k, rows: _Tensor())
+    monkeypatch.setattr(runner, "_chunk_record", lambda bufs, k, chunk, dev: None)
+    image = MediaRef(0, C - 10, C + 20, bytes(32))
+
+    class MediaRuntime(_PackedRuntime):
+        def prefill_chunk(self, inp, kv, *, media_refs=None, **kw):
+            self.calls.append(media_refs)
+
+    runtime = MediaRuntime()
+    chunks = pad_chunks([PrefillChunk(0, 0, C), PrefillChunk(0, C, 2 * C), PrefillChunk(1, 0, 40)], F)
+    refs = [image, replace(image, chunk_index=1)]
+    runner._prefill_chunks(runtime, None, _Tensor(), chunks, 0, runner.PerChunkBuffers(), media_refs=refs)
+    assert runtime.calls == [[image], [image], None]
 
 
 class _Act:
@@ -290,7 +572,7 @@ def test_downstream_rank_writes_chunks_into_one_buffer_and_forwards_the_metadata
     monkeypatch.setattr(
         runner,
         "_d2d_recv",
-        lambda d2d_in, sockets, stage_metadata=None: (
+        lambda d2d_in, sockets, stage_metadata=None, before_read=None: (
             _Act([1, 1, F * rows, hidden]),
             [],
             runner._meta_from_words(next(it)),
@@ -412,7 +694,7 @@ def test_packed_forward_passes_each_chunks_mtp_input(loop, monkeypatch):
     forwards = FORWARDS[:2]
     levels_by_forward = iter([(1, 1, 0, 0), (1, 0, 0, 0)])
 
-    def socket_next(service, sockets, n_mtp=0, stage_metadata=None):
+    def socket_next(service, sockets, n_mtp=0, stage_metadata=None, before_read=None):
         return _Tensor(), mtp_tokens, runner._meta_from_words(next(words))
 
     _configure(monkeypatch, supports_packed_forward=True)
@@ -437,3 +719,58 @@ def test_packed_forward_passes_each_chunks_mtp_input(loop, monkeypatch):
         {"mtp_tokens": mtp_tokens, "provided_levels": (1, 1, 0, 0)},
         {"mtp_tokens": mtp_tokens, "provided_levels": (1, 0, 0, 0)},
     ]
+
+
+def _failing_release():
+    raise RuntimeError("release failed")
+
+
+def test_a_failed_serve_still_releases_the_trace_and_logs_a_failed_release(monkeypatch, expect_error):
+    logged = []
+    monkeypatch.setattr(runner, "logger", SimpleNamespace(exception=logged.append))
+
+    def serve(*args):
+        raise RuntimeError("serve failed")
+
+    monkeypatch.setattr(runner, "_serve_request", serve)
+    with expect_error(RuntimeError, "serve failed"):
+        runner._serve_then_release(SimpleNamespace(release_trace=_failing_release), None, None, None, None, 0, True)
+    assert logged == ["[prefill] release_trace after a failed serve"]
+
+
+def test_a_served_runtime_releases_the_trace_it_has_after_serving(monkeypatch):
+    released = []
+
+    def serve(runtime, *args):
+        runtime.release_trace = lambda: released.append(True)
+
+    monkeypatch.setattr(runner, "_serve_request", serve)
+    runner._serve_then_release(SimpleNamespace(), None, None, None, None, 0, True)
+    assert released == [True]
+
+
+def test_a_failed_release_after_a_served_runtime_raises(monkeypatch, expect_error):
+    monkeypatch.setattr(runner, "_serve_request", lambda *args: None)
+    with expect_error(RuntimeError, "release failed"):
+        runner._serve_then_release(SimpleNamespace(release_trace=_failing_release), None, None, None, None, 0, True)
+
+
+def test_ranks_with_different_media_max_refs_stop_the_run(monkeypatch, expect_error):
+    monkeypatch.setattr(runner, "ADAPTER", SimpleNamespace(name="minimax_m3", default_sparse_kv_cache_format=None))
+    monkeypatch.setattr(runner, "MEDIA_MAX_REFS", 8)
+    rank0 = []
+    monkeypatch.setattr(runner.ttnn, "distributed_context_allgather_int", lambda d: rank0.append(d) or [d, d])
+    runner._assert_ranks_agree_on_config(0, 2)
+    monkeypatch.setattr(runner, "MEDIA_MAX_REFS", 0)
+    monkeypatch.setattr(runner.ttnn, "distributed_context_allgather_int", lambda d: [rank0[0], d])
+    with expect_error(RuntimeError, "DIFFERENT prefill configs"):
+        runner._assert_ranks_agree_on_config(1, 2)
+
+
+def test_media_needs_the_first_stage_on_one_host(monkeypatch, expect_error):
+    monkeypatch.setattr(runner, "MEDIA_MAX_REFS", 4)
+    runner._check_media_first_stage_hosts(StageLayout((1, 2)))
+    with expect_error(RuntimeError, "needs the first stage on one host, not 2"):
+        runner._check_media_first_stage_hosts(StageLayout((2, 1)))
+    monkeypatch.setattr(runner, "MEDIA_MAX_REFS", 0)
+    runner._check_media_first_stage_hosts(StageLayout((2, 1)))

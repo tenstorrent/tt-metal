@@ -22,8 +22,6 @@ file(
     moreh_clip_grad_norm/moreh_clip_grad_norm_step1/device/kernels/*.cpp
     moreh_clip_grad_norm/moreh_clip_grad_norm_step2/device/kernels/*.cpp
     moreh_clip_grad_norm/moreh_clip_grad_norm_step3/device/kernels/*.cpp
-    moreh_dot/device/kernels/*.cpp
-    moreh_dot_backward/device/kernels/*.cpp
     moreh_fold/device/kernels/*.cpp
     moreh_getitem/device/moreh_getitem_kernels/*.cpp
     moreh_getitem/device/moreh_getitem_tilized_kernels/*.cpp
@@ -88,9 +86,6 @@ target_sources(
             moreh_arange/moreh_arange.hpp
             moreh_arange/moreh_arange_nanobind.hpp
             moreh_arange/device/moreh_arange_device_operation.hpp
-            # moreh_bmm/
-            moreh_bmm/moreh_bmm.hpp
-            moreh_bmm/moreh_bmm_nanobind.hpp
             # moreh_bmm_backward/
             moreh_bmm_backward/moreh_bmm_backward.hpp
             moreh_bmm_backward/moreh_bmm_backward_nanobind.hpp
@@ -103,14 +98,6 @@ target_sources(
             # moreh_cumsum/
             moreh_cumsum/moreh_cumsum.hpp
             moreh_cumsum/moreh_cumsum_nanobind.hpp
-            # moreh_dot/
-            moreh_dot/moreh_dot.hpp
-            moreh_dot/moreh_dot_nanobind.hpp
-            moreh_dot/device/moreh_dot_device_operation.hpp
-            # moreh_dot_backward/
-            moreh_dot_backward/moreh_dot_backward.hpp
-            moreh_dot_backward/moreh_dot_backward_nanobind.hpp
-            moreh_dot_backward/device/moreh_dot_backward_device_operation.hpp
             # moreh_fold/
             moreh_fold/fold.hpp
             moreh_fold/fold_nanobind.hpp
