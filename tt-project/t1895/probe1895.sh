@@ -1,5 +1,5 @@
 #!/bin/bash
-# Task 1895 wait probe (read only, model-free), as of run 7684 (2026-12-15 12:20 PST; order 6316: the ex2 pair on
+# Task 1895 wait probe (read only, model-free), as of run 7684 (2026-12-15 12:45 PST: ex5 s46 has ended and has no line any more, so nothing here connects to yyz2-c31u02 in the other project's window; 12:20 PST: order 6316: the ex2 pair on
 # yyz2-d26u08 saves a state after every block, jobs ref-ex2-s45x (after the resume proof) / ref-ex2-s46w of run 7684; the calibration watch is
 # calwatch2 of run 7684; ex5 s45 is stopped with its six forwards saved and gets its decode after Quad's window, so it
 # has no line in the list below). New wakes: a GONE file of the waiter (author/blockwatch1895.sh, job blockwatch of
@@ -49,7 +49,6 @@ done <<'LIST'
 yyz2-c21u08 7653 ref-ex4-s46d ex4-s46
 yyz2-d26u08 7684 ref-ex2-s45x ex2-s45
 yyz2-d26u08 7684 ref-ex2-s46w ex2-s46
-yyz2-c31u02 7675 ref-ex5-s46c ex5-s46
 LIST
 if [ -n "$gone" ]; then echo "task 1895: an author render job has ended or is dead:$gone"; exit 0; fi
 timeout 40 "$TTP" detach --check "$R/7675/copy1895b.rc" >/dev/null 2>&1; rc=$?
@@ -60,5 +59,5 @@ if [ ! -e /home/smarton/fasth3/data/flash-sol/a-fl-acceptance/remake/CHAIN-SEEN 
   if [ $rc -ne 1 ] && [ $rc -ne 255 ] && [ $rc -ne 124 ]; then echo "task 1895: the chain that makes the cohort clips again has ended and its note job too (check rc $rc), not all equal or not noted: read remake/*.check and the log of note1895c"; exit 0; fi
 fi
 if [ -n "$1" ] && [ "$(date +%s)" -ge "$1" ]; then echo "task 1895: time reached, read the renders"; exit 0; fi
-echo "task 1895: waits on its own author fp32 renders (ex2 pair on yyz2-d26u08, ex4 s46 on yyz2-c21u08, ex5 decodes on yyz2-c31u02), their calibration watch and the final step"
+echo "task 1895: waits on its own author fp32 renders (ex2 pair on yyz2-d26u08, ex4 s46 on yyz2-c21u08, ex5 s45 decode after the other project's window on yyz2-c31u02), their calibration watch and the final step"
 exit 1
