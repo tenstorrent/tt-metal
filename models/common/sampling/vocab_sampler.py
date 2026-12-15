@@ -99,10 +99,10 @@ class FullVocabSampler:
 
     def set_params(self, k, p, inverse_temperature):
         # The common model formatter encodes greedy as k=1, p=0, inverse temperature=1.
-        # A positive API top_p can also round to zero in the FP32 request
-        # buffer. Its nucleus contains only the first maximum. Canonicalize
-        # that row here and keep the TTNN operation's input validation strict.
-        self.k = [1 if float(prob) == 0 else int(limit) for limit, prob in zip(k, p, strict=True)]
+        # Half the smallest positive FP32 subnormal rounds to zero (ties to
+        # even). Handle Python cutoffs here before TTNN converts the controls
+        # to FP32 and rejects a zero cutoff.
+        self.k = [1 if 0.0 <= float(prob) <= 2.0**-150 else int(limit) for limit, prob in zip(k, p, strict=True)]
         self.p = [1.0 if limit == 1 else float(value) for limit, value in zip(self.k, p, strict=True)]
         self.temperature = [
             0.0 if limit == 1 or inv == 0 else 1.0 / float(inv)

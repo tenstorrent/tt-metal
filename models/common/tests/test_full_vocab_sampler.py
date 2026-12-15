@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Check model sampling controls and trace lifetime without hardware."""
 
+import math
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -35,6 +36,19 @@ def test_positive_top_p_underflow_keeps_only_first_maximum(sampler, k):
     assert controls["top_k"][:2] == [1, 32]
     assert controls["top_p"][:2] == [1.0, 0.75]
     assert controls["temperature"][:2] == [0.0, 1.0]
+
+
+def test_python_top_p_underflow_at_fp32_boundary(sampler):
+    # A Python float can reach the sampler before any FP32 conversion.
+    half = 2.0**-150
+    above = math.nextafter(half, math.inf)
+    sampler.set_params([65] * 32, [1e-46, half, above] + [1.0] * 29, [1.0] * 32)
+    sampler.prepare(None, [0, 1, 2])
+
+    controls = sampler.state.update.call_args.kwargs
+    assert controls["top_k"][:3] == [1, 1, 65]
+    assert controls["top_p"][:3] == [1.0, 1.0, above]
+    assert controls["temperature"][:3] == [0.0, 0.0, 1.0]
 
 
 def test_unset_mode_leaves_device_sampler_unallocated(monkeypatch):
