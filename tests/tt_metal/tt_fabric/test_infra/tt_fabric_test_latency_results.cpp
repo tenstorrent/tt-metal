@@ -633,9 +633,7 @@ void LatencyResultsManager::load_golden_csv() {
         return;
     }
 
-    // Columns are looked up by header name, so goldens written by the current
-    // summary writer (which has sender/responder columns before num_devices) and
-    // older 25-column goldens both parse. Optional columns default as below.
+    // Look up columns by header name; per_hop_* and tolerance_percent are optional.
     std::string line;
     if (!std::getline(golden_file, line)) {
         log_error(tt::LogTest, "Golden latency CSV file is empty: {}", golden_path.string());
