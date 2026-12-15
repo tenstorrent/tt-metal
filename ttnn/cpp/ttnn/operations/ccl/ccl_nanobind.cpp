@@ -78,7 +78,14 @@ void bind_common(nb::module_& mod) {
         "get_axis_topology",
         [](const tt::tt_metal::distributed::MeshDevice& mesh_device,
            tt::tt_fabric::FabricConfig fabric_config,
-           uint32_t cluster_axis) { return ttnn::ccl::get_axis_topology(mesh_device, fabric_config, cluster_axis); },
+           uint32_t cluster_axis) {
+            TT_FATAL(
+                cluster_axis < mesh_device.shape().dims(),
+                "Cluster axis {} is out of range for mesh shape {}",
+                cluster_axis,
+                mesh_device.shape());
+            return ttnn::ccl::get_axis_topology(mesh_device, fabric_config, cluster_axis);
+        },
         nb::arg("mesh_device"),
         nb::arg("fabric_config"),
         nb::arg("cluster_axis"),
@@ -88,7 +95,7 @@ void bind_common(nb::module_& mod) {
             Returns ``Ring`` only when ``fabric_config`` wraps ``cluster_axis`` (``FABRIC_1D_RING``, or a 2-D torus
             config that wraps the direction the axis runs along: ``TORUS_X`` east/west, ``TORUS_Y`` north/south) and
             the closing link along that axis is wired on this mesh; otherwise ``Linear``, also under ``MGD_DEFAULT``.
-            A 2-D fabric config, or a ring along an axis longer than two chips, needs a 2-D mesh.
+            A torus config, or a ring along an axis longer than two chips, needs a 2-D mesh.
             Unlike ``get_usable_topology`` it needs no tensor.
 
             Args:
