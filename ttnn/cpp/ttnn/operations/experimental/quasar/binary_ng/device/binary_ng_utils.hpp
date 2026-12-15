@@ -178,6 +178,8 @@ namespace utils {
 // One float32 and one bfloat16 operand, either way round. The native gate admits the pair, and the SFPU routing
 // sends it to the SFPU kernel, from this one predicate.
 bool is_fp32_bf16_pair(DataType a, DataType b);
+// Whether the op runs the SFPU kernel at these input dtypes; a tensor-scalar op passes a's dtype twice.
+bool is_binary_sfpu_op(BinaryOpType val, DataType a, DataType b, bool fast_and_approximate_mode = false);
 }  // namespace utils
 
 // What a program moves over the NoC, and how many DST slots a tile of its compute kernel takes in which DST mode. A
@@ -206,11 +208,6 @@ uint32_t native_compute_threads(const NativeTuning& tuning);
 // moves, else 1, whatever is set. The DM batch is native_max_tiles_per_cycle, and so is the compute batch where R <= C
 // and W <= C, else 1; ring depth is two batches per thread.
 NativeConfig resolve_native_config(const NativeTuning& tuning, NativeMoves moves);
-
-namespace utils {
-// Whether the op runs the SFPU kernel at these input dtypes; a tensor-scalar op passes a's dtype twice.
-bool is_binary_sfpu_op(BinaryOpType val, DataType a, DataType b, bool fast_and_approximate_mode = false);
-}  // namespace utils
 
 // The DST mode of a native program: 32-bit where an operand is Float32 or the op is a 32-bit integer op.
 bool native_dst_32bit(tt::DataFormat a, tt::DataFormat b, tt::DataFormat c);
