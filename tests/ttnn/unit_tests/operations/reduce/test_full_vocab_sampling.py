@@ -6,6 +6,7 @@ import pytest
 import torch
 
 import ttnn
+from tt_py_test_utils_common.utility_functions import skip_for_slow_dispatch
 
 
 def _draw(seed, counter):
@@ -44,6 +45,7 @@ _mesh_cases = pytest.mark.parametrize(
 
 
 @pytest.mark.merge_gate
+@skip_for_slow_dispatch()
 @_mesh_cases
 @pytest.mark.parametrize("short", [True, False])
 def test_full_vocab_sampling(mesh_device, short, expect_error):
@@ -178,6 +180,7 @@ def test_full_vocab_sampling(mesh_device, short, expect_error):
 
 
 @pytest.mark.merge_gate
+@skip_for_slow_dispatch()
 @_mesh_cases
 @pytest.mark.parametrize("short", [True, False])
 def test_full_vocab_tie_distribution(mesh_device, short):
