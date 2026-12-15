@@ -168,7 +168,7 @@ TEST(FabricHostSyncTest, NonRootRankStuck) {
     world->barrier();
     if (rank != 2) {
         const auto result = run_expecting_throw(*comm, "non-root-stuck", kConfig);
-        ASSERT_TRUE(result.threw) << "rank " << rank << " should have timed out";
+        EXPECT_TRUE(result.threw) << "rank " << rank << " should have timed out";
         EXPECT_GE(result.elapsed.count(), kConfig.hard_timeout.count()) << "rank " << rank << " threw before hard_timeout";
         EXPECT_NE(result.message.find("non-root-stuck"), std::string::npos) << result.message;
 
