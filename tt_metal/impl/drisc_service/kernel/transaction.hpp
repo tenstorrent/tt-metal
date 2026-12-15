@@ -12,23 +12,24 @@
 struct alignas(64) Transaction {
     abi::NocEndpoint dst;
     uint32_t l1_addr;
-    uint32_t payload_bytes;  // what the read and write legs move, at most CHUNK_SIZE
-    uint32_t alloc_bytes;    // what the arena charged, released on retire
-    bool last_of_cmd;
-    uint8_t client_slot;
-    bool dma_read_pending;         // a DMA read leg that has not landed
-    bool noc_read_pending;         // a NoC read leg that has not landed
-    bool dma_write;                // GDDR DMA write leg, addressed as a bank offset; else a TRID-tagged NOC write
-    uint8_t stream_recv;           // 0xFF = non-stream; 0..7 = CMD_STREAM first receiver index (posted write + SENT)
-    uint16_t stream_blocks;        // blocks coalesced into this stream transaction (MoE scatter: 1 per receiver)
+    uint32_t payload_bytes;        // what the read and write legs move, at most CHUNK_SIZE
+    uint32_t alloc_bytes;          // what the arena charged, released on retire
     uint32_t posted_sent_target;   // NIU_MST_POSTED_WR_REQ_SENT target once all packets depart L1
     uint32_t stream_sent_l1_addr;  // receiver SENT credit L1 address (decoupled from StreamState for pipelining)
+    uint32_t stream_blocks;        // blocks/units coalesced into this stream transaction (MoE scatter: 1 per receiver)
+    uint32_t scatter_blk_bytes;    // per-receiver slice size in bytes when stream_fan > 1
+    uint16_t scatter_xy[4];        // receiver NoC XY coords for scatter group (decoupled from StreamState)
+    uint8_t client_slot;
+    uint8_t stream_recv;           // 0xFF = non-stream; 0..7 = CMD_STREAM first receiver index (posted write + SENT)
     uint8_t stream_fan;            // 0/1 = single-receiver; 2..4 = contiguous scatter across stream_fan receivers
     uint8_t scatter_idx;           // next receiver [0..stream_fan) to write if NIU cmd buf stalled mid-scatter
     uint8_t stream_noc;            // NIU index (0 or 1) for CMD_STREAM posted writes & SENT atomics
-    uint8_t scatter_pad;
-    uint32_t scatter_blk_bytes;  // per-receiver slice size in bytes when stream_fan > 1
-    uint16_t scatter_xy[4];      // receiver NoC XY coords for scatter group (decoupled from StreamState)
+    bool last_of_cmd;
+    bool dma_read_pending;         // a DMA read leg that has not landed
+    bool noc_read_pending;         // a NoC read leg that has not landed
+    bool dma_write;                // GDDR DMA write leg, addressed as a bank offset; else a TRID-tagged NOC write
+    uint8_t krow_rows;             // 0 = not KRowMajor scatter; 1..255 = KRowMajor multi-receiver row count
+    uint8_t krow_row_idx;          // next row [0..krow_rows) if NIU cmd buf stalled mid-KRowMajor scatter
 };
 static_assert(sizeof(Transaction) == 64, "Transaction must be power-of-two sized for shift indexing");
 
