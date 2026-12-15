@@ -9,7 +9,7 @@
 //    (gate_up_weight_read.hpp), bumping DATA as chunks land
 //  - unicasts each arrived x piece (XARR) into the successor's x ring (transaction ids, DEPTH in flight) once its
 //    slot is free (SFREE), then bumps the successor's XARR
-//  - reports min(consumed, forwarded) blocks upstream: predecessor's SFREE or, on a snake head, the primary relay's
+//  - reports min(consumed, forwarded) blocks upstream: predecessor's SFREE or, on a snake head, each feeder's
 //    freed word (x_injector_writer); ends on gate_up_core_reader's end count (XEND)
 
 // Gate/up x forwarder (NCRISC) on a gate/up core, also its weight reads (gate_up_weight_read.hpp): x travels the
@@ -18,7 +18,7 @@
 // each piece as soon as it has arrived (XARR here, in pieces) into the successor's x ring, once the successor has freed
 // the block's slot (SFREE here), then bumps the successor's XARR after the write is acknowledged; and reports
 // min(consumed (XCONS, published by gate_up_core_reader), forwarded) blocks upstream - the predecessor's SFREE, or on a
-// chain head the relay's word. It ends once gate_up_core_reader has published its last count (XEND = blocks + 1) and
+// chain head each feeder's word. It ends once gate_up_core_reader has published its last count (XEND = blocks + 1) and
 // every block is forwarded and reported. Named CT args: x_forward_depth (DEPTH: pieces in flight at most),
 // x_forward_depth_shallow, x_forward_deep_row_tiles (below); flat_options:
 // X_SLOTS = x_ring_xblocks, X_BYTES = XR x x_block_k_tiles x x_tile_bytes, X_PIECES = x_chain_pieces, XARR_SEM =
@@ -26,7 +26,7 @@
 // sub-block) = super_blocks_per_sub_block x super_block_tiles / x_block_k_tiles, XR = x_row_tiles (an x block's row
 // tiles)
 // RT: 0 x ring address, 1 predecessor xy (0: chain head), 2 sem id of this core's free word on the predecessor,
-//     3 successor xy (0: chain tail), 4 relay xy, 5 the relay's word for this core (a chain head), 6.. the
+//     3 successor xy (0: chain tail), 4 relay xy, 5 each feeder's word for this core (a chain head), 6.. the
 //     gate_up_weight_read.hpp args
 #include "ttnn/cpp/ttnn/operations/experimental/moe_block/common/kernels/moe_block_args.hpp"
 #include <stdint.h>
@@ -59,8 +59,23 @@ void kernel_main() {
     const uint32_t x_ring = moe_block_args::arg(0);
     const uint32_t pxy = moe_block_args::arg(1), sxy = moe_block_args::arg(3);
     const uint64_t pred_free = get_noc_addr(pxy >> 16, pxy & 0xFFFF, get_semaphore(moe_block_args::arg(2)));
-    const uint32_t rxy = moe_block_args::arg(4);
-    const uint64_t relay_word = get_noc_addr(rxy >> 16, rxy & 0xFFFF, moe_block_args::arg(5));
+    const uint32_t snake_index = moe_block_args::arg(4);  // (0 or 1 on snake heads when pxy == 0)
+    const uint32_t feeder_freed_sem_addr =
+        get_semaphore(snake_index == 0 ? flat_options::x_head0_freed_sem : flat_options::x_head1_freed_sem);
+    const uint64_t feeder_freed[4] = {
+        get_noc_addr(flat_options::x_feeder0_xy >> 16, flat_options::x_feeder0_xy & 0xFFFF, feeder_freed_sem_addr),
+        get_noc_addr(flat_options::x_feeder1_xy >> 16, flat_options::x_feeder1_xy & 0xFFFF, feeder_freed_sem_addr),
+        get_noc_addr(flat_options::x_feeder2_xy >> 16, flat_options::x_feeder2_xy & 0xFFFF, feeder_freed_sem_addr),
+        get_noc_addr(flat_options::x_feeder3_xy >> 16, flat_options::x_feeder3_xy & 0xFFFF, feeder_freed_sem_addr),
+    };
+    volatile tt_l1_ptr uint32_t* feeder_arrived[4] = {
+        reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(flat_options::x_feeder0_arr_sem)),
+        reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(flat_options::x_feeder1_arr_sem)),
+        reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(flat_options::x_feeder2_arr_sem)),
+        reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(flat_options::x_feeder3_arr_sem)),
+    };
+    constexpr uint32_t blocks_per_super_block = flat_options::super_block_tiles / flat_options::x_block_k_tiles;
+    uint32_t head_super_blocks = 0;
     const uint64_t s_ring = get_noc_addr(sxy >> 16, sxy & 0xFFFF, x_ring);
     const uint64_t s_xarr = get_noc_addr(sxy >> 16, sxy & 0xFFFF, get_semaphore(xarr_id));
     auto sem = [](uint32_t id) { return reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(id)); };
@@ -69,7 +84,7 @@ void kernel_main() {
     volatile tt_l1_ptr uint32_t* xcons = sem(xcons_id);
     volatile tt_l1_ptr uint32_t* xend = sem(xend_id);
     uint32_t iss = 0, fwd = 0, rep = 0;  // pieces issued / acknowledged (+ XARR'd), blocks reported
-    // gate/up weights read from here (gate_up_weight_read.hpp, RT 6..), into the landing slots the receiver (BRISC)
+    // gate/up weights read from here (gate_up_weight_read.hpp, RT 5..), into the landing slots the receiver (BRISC)
     // grants; the loads list comes from the receiver (its mailbox word, then the list in this RISC's half of CB 7)
     GateUpWeightReads gr;
     bool g_done = true;
@@ -81,7 +96,7 @@ void kernel_main() {
             invalidate_l1_cache();
         }
         gr.init(
-            6,
+            5,
             flat_options::gate_up_block_bytes,
             flat_options::gate_up_blocks_per_expert,
             flat_options::gate_up_reads_in_flight,
@@ -107,6 +122,18 @@ void kernel_main() {
     set_np();
     while (true) {
         invalidate_l1_cache();
+        if (pxy == 0) {
+            bool advanced = false;
+            // Consume arrivals in super-block order, even if a later feeder ran ahead.
+            while (*feeder_arrived[head_super_blocks & 3u] >= (head_super_blocks >> 2u) + 1u) {
+                ++head_super_blocks;
+                advanced = true;
+            }
+            if (advanced) {
+                *xarr = head_super_blocks * blocks_per_super_block * xp;
+                asm volatile("fence" ::: "memory");
+            }
+        }
         if (!g_done) {
             g_done = gr.step();
         }
@@ -161,8 +188,16 @@ void kernel_main() {
         const uint32_t cons = *xcons;
         const uint32_t freed = sxy && fwd / xp < cons ? fwd / xp : cons;
         if (freed > rep) {
-            noc_semaphore_inc(pxy ? pred_free : relay_word, freed - rep);
-            rep = freed;
+            if (pxy) {
+                noc_semaphore_inc(pred_free, freed - rep);
+                rep = freed;
+            } else {
+                const uint32_t newly_freed = freed - rep;
+                for (uint32_t feeder = 0; feeder < 4u; ++feeder) {
+                    noc_semaphore_inc(feeder_freed[feeder], newly_freed);
+                }
+                rep = freed;
+            }
         }
         const uint32_t end = *xend;
         if (g_done && end && rep == end - 1 && (!sxy || fwd == (end - 1) * xp)) {
