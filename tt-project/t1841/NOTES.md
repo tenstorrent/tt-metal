@@ -600,3 +600,24 @@ the saved forwards in `.../full`.
   the chain and wakes the task (about 02:10-02:55 PST if forward 6 is not saved before).
 - Run 7571 was woken at 17:35 PST by the probe with its on_pass_cmd not run, because the spec had changed (the
   16:40 PST update): the daemon then hands the wait to the task.
+
+### Added 18:12 PST 12-14 (run 7571): the 18:03 PST update, and the first-5-s rows for the final note
+
+- Quad's kill test on yyz2-d26u08: 17:45 PST to about 21:45 PST at the latest; a host restart is possible at any
+  point in it. On a restart: go on from the last saved forward (`bash ~/fasth3-t1841/bin/upd26-1841.sh` on the box)
+  after Quad's free note (the coordinator passes it on), unless whole free cores with idle sibling threads exist at
+  that moment on yyz2-c31u02, yyz2-c21u08 or yyz2-d30u08. Not on yyz2-d35u02, never on yyz2-c31u08, not on the
+  project host. Say which in a `ROWS voice full run, times:` note (under 900 characters).
+- The voice packet task's matched forward on our cores' sibling threads ends about 21:45 PST; it is not moved.
+- The final note carries one more row with no verdict: the speech-like sound in the first 5 s before the line on
+  both tracks (the recogniser's words for 0-5 s and the level against the line's). span1841.py now writes the
+  level of each window (`db_first`, `db_line`, `db_whole`: RMS, dB of full scale); the authors' forward-5 and
+  forward-6 rows get it by themselves. Rows so far (span.jsonl, the later row of a name is the one with levels):
+
+  | track | first 5 s level | line level | words the recogniser gives for 0-5 s |
+  |---|---|---|---|
+  | authors, forward 4 | -16.2 dB | -15.5 dB | "The quick deliverer on Ivar's dolls we have Taric on an Andi gang tower and I think he has a rider ..." |
+  | ours, forward 4 | -16.2 dB | -15.1 dB | "The quest is a looming hero to have her stills be a target on DNA teller mrs. ..." |
+  | ours, decoded clip | -15.9 dB | -14.5 dB | "The quest is alluring, Herald -havers, dols vietar, gudy ondee nag teller mizindiz and weirlydee zirkinwish." |
+
+  So the first 5 s are 0.7 dB (authors) and 1.1-1.4 dB (ours) under the line: about as loud, no real words.

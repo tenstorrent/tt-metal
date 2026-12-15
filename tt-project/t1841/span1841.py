@@ -19,6 +19,12 @@ for p in sys.argv[7:]:
     for k, (a, b) in WIN.items():
         e = spk.emb(x[int(a * m.RATE):int(b * m.RATE)])
         row["sA_" + k] = round(m.cos(R["A"]["ref"]["emb"], e), 4); row["sB_" + k] = round(m.cos(R["B"]["ref"]["emb"], e), 4)
+        try:  # level of the window (dB of full scale, RMS): the first 5 s against the line's
+            import numpy as np
+            v = np.asarray(x[int(a * m.RATE):int(b * m.RATE)], dtype=np.float64)
+            row["db_" + k] = round(float(20 * np.log10(np.sqrt(np.mean(v * v)) + 1e-9)), 1)
+        except Exception:
+            row["db_" + k] = None
     for k in ("first", "line"):
         a, b = WIN[k]
         segs, _ = asr.transcribe(x[int(a * m.RATE):int(b * m.RATE)], language="en", beam_size=5, temperature=0.0,
