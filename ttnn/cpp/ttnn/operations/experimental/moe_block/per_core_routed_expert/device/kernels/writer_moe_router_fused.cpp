@@ -17,6 +17,7 @@
 #include "api/dataflow/circular_buffer.h"
 #include "api/core_local_mem.h"
 #include "api/tensor/noc_traits.h"
+#include "api/debug/kernel_profiler.hpp"
 
 namespace {
 
@@ -167,7 +168,10 @@ void kernel_main() {
         const uint32_t valid = valid_rows(u);
         const volatile tt_l1_ptr uint32_t* ids =
             reinterpret_cast<const volatile tt_l1_ptr uint32_t*>(ids_l1 + b * IDS_BYTES);
-        cbw.wait_front(top_k);
+        {
+            DeviceZoneScopedN("RT-WAIT-W");
+            cbw.wait_front(top_k);
+        }
         asm volatile("fence" ::: "memory");  // Blackhole: drop stale L1 cache lines of the pages
         const volatile tt_l1_ptr uint32_t* w = reinterpret_cast<const volatile tt_l1_ptr uint32_t*>(cbw.get_read_ptr());
         for (uint32_t i = 0; i < 32; ++i) {
@@ -196,9 +200,16 @@ void kernel_main() {
         const uint32_t u = start + n;
         const uint32_t head = u / RT;
         const uint32_t valid = valid_rows(u);
-        cbo.wait_front(ET);
-        cbo2.wait_front(ET);
-        cbsel.reserve_back(top_k);
+        {
+            DeviceZoneScopedN("RT-WAIT-SCORES");
+            cbo.wait_front(ET);
+            cbo2.wait_front(ET);
+        }
+        {
+            DeviceZoneScopedN("RT-WAIT-SEL");
+            cbsel.reserve_back(top_k);
+        }
+        DeviceZoneScopedN("RT-SELECT");
         asm volatile("fence" ::: "memory");
         // plain loads after the fence (the pages are not written while this unit holds them)
         const uint32_t* scores = reinterpret_cast<const uint32_t*>(cbo.get_read_ptr());

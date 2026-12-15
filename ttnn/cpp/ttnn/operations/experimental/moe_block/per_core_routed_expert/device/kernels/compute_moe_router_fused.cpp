@@ -25,6 +25,7 @@
 #include "api/compute/eltwise_unary/binop_with_scalar.h"
 #include "api/dataflow/circular_buffer.h"
 #include "moe_router_scores_sfpu.hpp"
+#include "api/debug/kernel_profiler.hpp"
 
 namespace {
 
@@ -83,7 +84,11 @@ FORCE_INLINE void pack_to(uint32_t slot, uint32_t cb) {
 // One unit's weights (compute_moe_router_topk.cpp, sigmoid scores)
 FORCE_INLINE void weights() {
     CircularBuffer cbsel(cb_selected), cbscale(cb_scale), cbw(cb_weights);
-    cbsel.wait_front(top_k);
+    {
+        DeviceZoneScopedN("RC-WAIT-SEL");
+        cbsel.wait_front(top_k);
+    }
+    DeviceZoneScopedN("RC-WEIGHTS");
     reconfig_data_format_srca(cb_selected);
     pack_reconfig_data_format(cb_scale);
     cbscale.reserve_back(1);
@@ -134,16 +139,19 @@ void kernel_main() {
     uint32_t current = 0xFFFFFFFFu;
     for (uint32_t u = start; u < start + count; ++u) {
         const uint32_t key = u / RT;  // the head
-        if (key != current) {
-            if (current != 0xFFFFFFFFu) {
-                cbg.pop_front(GATE_TILES);
-                cbb.pop_front(ET);
+        {
+            DeviceZoneScopedN("RC-WAIT-IN");
+            if (key != current) {
+                if (current != 0xFFFFFFFFu) {
+                    cbg.pop_front(GATE_TILES);
+                    cbb.pop_front(ET);
+                }
+                cbg.wait_front(GATE_TILES);
+                cbb.wait_front(ET);
+                current = key;
             }
-            cbg.wait_front(GATE_TILES);
-            cbb.wait_front(ET);
-            current = key;
+            cbx_.wait_front(DT);
         }
-        cbx_.wait_front(DT);
 
         // 1. K_0 of each row
         tile_regs_acquire();
@@ -208,8 +216,12 @@ void kernel_main() {
 
         // 3, 4. per pass of SG expert tiles: logits, scores, biased scores
         cbp.wait_front(NX * DT);
-        cbo.reserve_back(ET);
-        cbo2.reserve_back(ET);
+        {
+            DeviceZoneScopedN("RC-WAIT-OUT");
+            cbo.reserve_back(ET);
+            cbo2.reserve_back(ET);
+        }
+        DeviceZoneScopedN("RC-MATMUL");
         for (uint32_t g = 0; g < ET / SG; ++g) {
             reconfig_data_format(cb_gate, cb_pieces);
             matmul_block_init(cb_pieces, cb_gate, 0, SG, 1, NX * DT);
