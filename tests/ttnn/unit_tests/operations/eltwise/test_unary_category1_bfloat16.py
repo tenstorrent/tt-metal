@@ -357,6 +357,21 @@ def test_error_functions(device, ttnn_op, low, high):
     assert_with_pcc(golden, result, 0.999)
 
 
+def test_erfinv_error_bound(device):
+    # PCC misses a scaled result: bound every bf16 in [-0.95, 0.95] against the float64 erfinv with
+    # the unit_tests_llk erfinv tolerance, |err| <= max(0.02, 0.06 * |ref|). ±1 return signed inf.
+    x = generate_bfloat16_bits_in_range(-0.95, 0.95)
+    ref = torch.erfinv(x.double())
+    result = ttnn.to_torch(ttnn.erfinv(to_tt_tensor(x, device))).double()
+    err = (result - ref).abs()
+    assert torch.all(err <= torch.clamp(0.06 * ref.abs(), min=0.02)), err.max()
+
+    edges = torch.tensor([[1.0, -1.0] * 16], dtype=torch.bfloat16)
+    edge_result = ttnn.to_torch(ttnn.erfinv(to_tt_tensor(edges, device)))
+    assert torch.all(torch.isposinf(edge_result[:, 0::2])), edge_result
+    assert torch.all(torch.isneginf(edge_result[:, 1::2])), edge_result
+
+
 # ─────────────────────────────────────────────────────────────────────────────
 # reciprocal: 1/x, swept over both signs
 #
