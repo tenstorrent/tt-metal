@@ -532,6 +532,11 @@ ttnn::device_operation::ProgramArtifacts Conv2dCodegenPadgridProgramFactory::cre
         }
     }
     const bool stair = plan.stair;
+    TT_FATAL(
+        !stair || plan.stair_passes() <= cg::kPadgridStairMaxPasses,
+        "conv2d codegen: {} STAIR passes a NEO, the compute kernel's table holds {}",
+        plan.stair_passes(),
+        cg::kPadgridStairMaxPasses);
 
     tt::tt_metal::Group<DataflowBufferSpec> dfbs;
     dfbs.push_back(pad_ring("cb_band", plan.band_entries(), in_dtype));
@@ -755,7 +760,11 @@ ttnn::device_operation::ProgramArtifacts Conv2dCodegenPadgridProgramFactory::cre
              {"activation", static_cast<i64>(params.activation)},
              {"tag_threads", 0}});
         if (stair) {
-            pad_set_args(compute.compile_time_args, {{"stair_len", plan.stair_len()}});
+            pad_set_args(
+                compute.compile_time_args,
+                {{"stair_len", plan.stair_len()},
+                 {"stair_passes", plan.stair_passes()},
+                 {"stair_max_passes", cg::kPadgridStairMaxPasses}});
         }
         compute.runtime_arg_schema.runtime_arg_names = {"num_rounds", "row_start", "band_lo"};
         if (!head) {
@@ -831,6 +840,12 @@ ttnn::device_operation::ProgramArtifacts Conv2dCodegenPadgridProgramFactory::cre
         for (i64 m = 0; m < plan.g_m; ++m) {
             PadCoreArgs a;
             a.num_rounds = stair ? plan.stair_group_passes(m) : plan.group_rounds(m).second;
+            TT_FATAL(
+                !stair || a.num_rounds <= plan.stair_passes(),
+                "conv2d codegen: M group {} has {} STAIR passes, a whole group {}",
+                m,
+                a.num_rounds,
+                plan.stair_passes());
             a.row_start = plan.group_span(m).first;
             a.col_start = n * plan.n_b();
             std::tie(a.band_lo, a.band_count) = plan.band_of(m);
