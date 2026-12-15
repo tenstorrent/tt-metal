@@ -228,13 +228,16 @@ TEST_F(HorizonA2AFabricApiFixture, HorizonX2A2AScatterWriteStateless) {
         HorizonA2AUnicastCommon(*devices_[src], *devices_[dst], src, dst, NOC_UNICAST_SCATTER_WRITE);
     }
 }
+
+namespace {
+
 void HorizonA2AMcastCommon(
     distributed::MeshDevice& src_device,
     distributed::MeshDevice& tgt_device,
     ChipId src_chip,
     ChipId tgt_chip,
     uint32_t noc_packet_type) {
-    auto& cluster = src_device.get_device(0)->cluster();
+    auto& cluster = MetalContext::instance().get_cluster();
     distributed::MeshCommandQueue& src_cq = src_device.mesh_command_queue();
     distributed::MeshCommandQueue& tgt_cq = tgt_device.mesh_command_queue();
 
