@@ -606,11 +606,9 @@ grid_12_8_configs = {
     (128, 6144, 768): (4, 12, 4, (2, 2)),  # 87.4 µs, −2.2% vs 12×9 — attn to_out prompt
 }
 
-# Exact-shape rows: each matches one per-device shape and wins over every other resolution in the resolver that reads
-# it. A row is for the one call it was swept on (the same op variant, links and device): its key has no arch, grid or op
-# flags. ColParallelLinear's all-gather matmul reads the AGMM rows (fabric-bound shapes go to the fabric table first);
-# every minimal_matmul-family call that resolves through get_matmul_config reads the minimal_matmul rows, except the
-# fused to_out sites, which ask get_agmm_matmul_config and skip them.
+# Exact-shape rows: one per-device shape each, for the one call they were swept on (keys carry no arch, grid or op
+# flags); they win in the resolver that reads them: get_agmm_config (ColParallelLinear) and get_matmul_config (not
+# get_agmm_matmul_config, which the fused to_out sites use).
 # all_gather_minimal_matmul_async: (M, K, N, cluster_size) -> ((grid_x, grid_y), blocking, num_buffers_per_channel)
 agmm_shape_configs: dict[tuple[int, int, int, int], tuple] = {}
 # minimal_matmul: (M, K, N, grid_x, grid_y) -> blocking

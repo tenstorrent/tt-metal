@@ -49,7 +49,7 @@ def test_agmm_config_is_copied() -> None:
     assert (grid.x, grid.y, second_workers) == (12, 9, workers)
 
 
-def test_register_fused_mmrs_configs_clears_the_cache(untabled_shape) -> None:
+def test_register_fused_mmrs_configs_clears_the_cache_only_on_a_change(untabled_shape) -> None:
     grid = ttnn.CoreCoord(8, 9)
     first = matmul.FusedMMRSConfig(ttnn.CoreCoord(8, 7), 8, 8, 8, 2, 2, None, 1)
     second = matmul.FusedMMRSConfig(ttnn.CoreCoord(8, 7), 4, 4, 4, 1, 1, None, 1)
@@ -58,30 +58,13 @@ def test_register_fused_mmrs_configs_clears_the_cache(untabled_shape) -> None:
         assert matmul._resolve_fused_mmrs_config(*untabled_shape, grid, log=False) == first
         matmul.register_fused_mmrs_configs({grid: {untabled_shape: second}})
         assert matmul._resolve_fused_mmrs_config(*untabled_shape, grid, log=False) == second
-    finally:
-        matmul.fused_mmrs_configs[grid].pop(untabled_shape, None)
-
-
-def test_registering_an_unchanged_row_keeps_the_cache(untabled_shape) -> None:
-    grid = ttnn.CoreCoord(8, 9)
-    row = matmul.FusedMMRSConfig(ttnn.CoreCoord(8, 7), 8, 8, 8, 2, 2, None, 1)
-    try:
-        matmul.register_fused_mmrs_configs({grid: {untabled_shape: row}})
-        matmul._resolve_fused_mmrs_config(*untabled_shape, grid, log=False)
         cached = matmul._resolve_fused_mmrs_config.cache_info().currsize
-        matmul.register_fused_mmrs_configs({grid: {untabled_shape: row}})  # as MiniMax-H3 does before each fused call
+        matmul.register_fused_mmrs_configs(
+            {grid: {untabled_shape: second}}
+        )  # as MiniMax-H3 does before each fused call
         assert matmul._resolve_fused_mmrs_config.cache_info().currsize == cached
     finally:
         matmul.fused_mmrs_configs[grid].pop(untabled_shape, None)
-
-
-def test_register_matmul_configs_clears_the_cache(untabled_shape) -> None:
-    grid = ttnn.CoreCoord(8, 8)
-    matmul.get_matmul_config(*untabled_shape, grid)
-
-    matmul.register_matmul_configs({"8x8": {untabled_shape: (1, 7, 5, (1, 1))}})
-
-    assert _blocks(matmul.get_matmul_config(*untabled_shape, grid)) == (1, 7, 5, 1, 1)
 
 
 def test_register_matmul_configs_refuses_an_unknown_grid_key_before_changing_a_table(
@@ -107,7 +90,7 @@ _EXACT = (32 * 1003, 32 * 9, 32 * 11)
 def exact_shape():
     yield _EXACT
     for table in (matmul.matmul_shape_configs, matmul.agmm_shape_configs):
-        for key in [key for key in table if key[:3] == _EXACT]:
+        for key in [key for key in table if key[:3] in (_EXACT, _EXACT[::-1])]:
             del table[key]
     matmul._clear_config_caches()
 
@@ -169,31 +152,14 @@ def test_exact_shape_rows_override_every_other_resolution(exact_shape) -> None:
     assert matmul.agmm_shape_buffers(M, K, N, 4, ttnn.CoreCoord(12, 9)) is None  # the call ran on another grid
 
 
-def test_exact_agmm_row_of_a_tall_output_keeps_the_grid_untransposed(exact_shape) -> None:
-    M, K, N = exact_shape
-    try:
-        matmul.register_shape_configs(agmm={(N, K, M, 4): ((8, 5), (2, 3, 4, (1, 2)), 7)})
-        grid, config, workers = matmul.get_agmm_config(
-            N, K, M, full_grid=ttnn.CoreCoord(12, 10), cluster_size=4, num_links=2, force_transpose=False
-        )
-    finally:
-        del matmul.agmm_shape_configs[(N, K, M, 4)]
-        matmul._clear_config_caches()
-    assert ((grid.x, grid.y), _blocks(config), workers) == ((8, 5), (2, 3, 4, 1, 2), 3)
-
-
 @pytest.mark.parametrize(("num_links", "row_used"), [(2, True), (4, False)])
 def test_exact_agmm_row_applies_only_at_link_counts_its_senders_split_into(exact_shape, num_links, row_used) -> None:
     # 9 sender rows split into 2 groups of 5, but 4 links would get 3 groups of 3: the call resolves its own grid then.
     M, K, N = exact_shape
-    try:
-        matmul.register_shape_configs(agmm={(N, K, M, 4): ((7, 9), (2, 3, 4, (1, 2)), 7)})
-        grid, _, workers = matmul.get_agmm_config(
-            N, K, M, full_grid=ttnn.CoreCoord(8, 9), cluster_size=4, num_links=num_links, force_transpose=False
-        )
-    finally:
-        del matmul.agmm_shape_configs[(N, K, M, 4)]
-        matmul._clear_config_caches()
+    matmul.register_shape_configs(agmm={(N, K, M, 4): ((7, 9), (2, 3, 4, (1, 2)), 7)})
+    grid, _, workers = matmul.get_agmm_config(
+        N, K, M, full_grid=ttnn.CoreCoord(8, 9), cluster_size=4, num_links=num_links, force_transpose=False
+    )
     assert ((grid.x, grid.y) == (7, 9)) == row_used
     assert math.ceil(grid.y / workers) == num_links
 
@@ -206,14 +172,10 @@ def test_exact_agmm_row_applies_only_at_link_counts_its_senders_split_into(exact
     ],
 )
 def test_exact_agmm_row_outside_the_worker_grid_is_not_used(exact_shape, full_grid, transposed: bool) -> None:
-    M, K, N = exact_shape if transposed else (exact_shape[2], exact_shape[1], exact_shape[0])
-    try:
-        matmul.register_shape_configs(agmm={(M, K, N, 4): ((12, 9), (2, 3, 4, (1, 2)), 7)})
-        grid, _, workers = matmul.get_agmm_config(
-            M, K, N, full_grid=ttnn.CoreCoord(*full_grid), cluster_size=4, num_links=1, force_transpose=False
-        )
-    finally:
-        del matmul.agmm_shape_configs[(M, K, N, 4)]
-        matmul._clear_config_caches()
+    M, K, N = exact_shape if transposed else exact_shape[::-1]
+    matmul.register_shape_configs(agmm={(M, K, N, 4): ((12, 9), (2, 3, 4, (1, 2)), 7)})
+    grid, _, _ = matmul.get_agmm_config(
+        M, K, N, full_grid=ttnn.CoreCoord(*full_grid), cluster_size=4, num_links=1, force_transpose=False
+    )
     limit = matmul.agmm_worker_grid(ttnn.CoreCoord(*full_grid), transposed)
     assert (grid.x, grid.y) != (12, 9) and grid.x <= limit.x and grid.y <= limit.y

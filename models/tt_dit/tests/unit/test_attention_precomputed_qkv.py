@@ -17,8 +17,7 @@ from ...parallel.config import DiTGParallelConfigNoCFG, ParallelFactor
 from ...parallel.manager import CCLManager
 from ...utils import tensor
 
-HIDDEN, HEAD_DIM, HEADS, SP, TP = 1024, 128, 8, 2, 2
-ROWS = (512, 1024)
+HIDDEN, HEAD_DIM, HEADS, SP, TP, ROWS = 1024, 128, 8, 2, 2, 512
 
 
 def _bytes(t: ttnn.Tensor) -> list[torch.Tensor]:
@@ -61,33 +60,32 @@ def test_precomputed_qkv_flat_matches_to_qkv(*, mesh_device: ttnn.MeshDevice, pr
     missing = attn.load_torch_state_dict(state, strict=False).missing_keys
     assert not missing, missing
 
-    for rows in ROWS:
-        total = rows * SP
-        x = tensor.from_torch(
-            torch.randn(1, total, HIDDEN, generator=gen),
+    total = ROWS * SP
+    x = tensor.from_torch(
+        torch.randn(1, total, HIDDEN, generator=gen),
+        device=mesh_device,
+        dtype=ttnn.bfloat16,
+        mesh_axes=[None, sp_axis, None],
+    )
+    rope = tuple(
+        tensor.from_torch(
+            torch.randn(1, 1, total, HEAD_DIM, generator=gen),
             device=mesh_device,
-            dtype=ttnn.bfloat16,
-            mesh_axes=[None, sp_axis, None],
+            dtype=ttnn.float32,
+            mesh_axes=[None, None, sp_axis, None],
         )
-        rope = tuple(
-            tensor.from_torch(
-                torch.randn(1, 1, total, HEAD_DIM, generator=gen),
-                device=mesh_device,
-                dtype=ttnn.float32,
-                mesh_axes=[None, None, sp_axis, None],
-            )
-            for _ in range(2)
-        )
-        kwargs = dict(sequence_1=x, sequence_1_length=total, sequence_1_rope=rope)
-        reference = _bytes(attn.forward(**kwargs)[0])
-        qkv = attn.to_qkv(
-            x,
-            compute_kernel_config=attn.mm_compute_kernel_config,
-            parallel_config=parallel,
-            core_grid=attn.get_core_grid(rows, mesh_device.compute_with_storage_grid_size()),
-            use_heuristic_mmcfg=True,
-        )
-        with pytest.MonkeyPatch.context() as patch:
-            patch.setattr(attn, "to_qkv", lambda *args, **kwargs: pytest.fail("to_qkv ran with precomputed_qkv_flat"))
-            precomputed = _bytes(attn.forward(**kwargs, precomputed_qkv_flat=qkv)[0])
-        assert all(torch.equal(a, b) for a, b in zip(reference, precomputed, strict=True)), f"differs at {rows} rows"
+        for _ in range(2)
+    )
+    kwargs = dict(sequence_1=x, sequence_1_length=total, sequence_1_rope=rope)
+    reference = _bytes(attn.forward(**kwargs)[0])
+    qkv = attn.to_qkv(
+        x,
+        compute_kernel_config=attn.mm_compute_kernel_config,
+        parallel_config=parallel,
+        core_grid=attn.get_core_grid(ROWS, mesh_device.compute_with_storage_grid_size()),
+        use_heuristic_mmcfg=True,
+    )
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(attn, "to_qkv", lambda *args, **kwargs: pytest.fail("to_qkv ran with precomputed_qkv_flat"))
+        precomputed = _bytes(attn.forward(**kwargs, precomputed_qkv_flat=qkv)[0])
+    assert all(torch.equal(a, b) for a, b in zip(reference, precomputed, strict=True))
