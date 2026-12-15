@@ -25,6 +25,15 @@ if [ -e $r4b.rc ]; then
 elif [ -s $r4b.started ] && [ ! -d /proc/$(tr -dc 0-9 < $r4b.started) ]; then
   ev dead-r4b && { echo "task 1917: the sender of R4's fed-in device job is gone with no exit code"; exit 0; }
 fi
+for s in r5a r5b r5c; do  # run 7596: the senders of R5's and fl243's device jobs (sendr5.sh a|b|c); one that ended with 0 has posted its row itself
+  x=$R/7596/t1917-$s
+  if [ -e $x.rc ]; then
+    c=$(tr -dc 0-9 < $x.rc)
+    [ "$c" != 0 ] && ev rc-$s && { echo "task 1917: sender $s (sendr5.sh) ended with $c (4 a file is missing, 6 the device job failed, 7 no row from the compare, 75 the wait ran out): its log $x.log"; exit 0; }
+  elif [ -s $x.started ] && [ ! -d /proc/$(tr -dc 0-9 < $x.started) ]; then
+    ev dead-$s && { echo "task 1917: sender $s is gone with no exit code"; exit 0; }
+  fi
+done
 # the table wake: R3's four forwards are posted (watcher r3 ended) and R4's fed-in sender has ended
 [ -e $R/7574/t1917-fw2-r3.rc ] && [ -e $r4b.rc ] && ev table && { echo "task 1917: R3's watcher and R4's fed-in sender have ended (r3 $(tr -dc 0-9 < $R/7574/t1917-fw2-r3.rc), r4b $(tr -dc 0-9 < $r4b.rc)): the rows table is due"; exit 0; }
 r5=$R/7581/t1917-r5-start  # the detached start-and-watch job of R5 + fl243 on yyz2-d35u02 (r5start1917.sh; the run starts 23:30 PST 12-14)

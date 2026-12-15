@@ -645,17 +645,21 @@ Done: wake probe fix (307955b5caf0); the four /tmp files removed (coordinator's 
 every hand-off lists each path written outside the task folder); progress note and obligation progress at 21:20 PST
 (next by 23:20 PST).
 
-`drive1917e.py` (new, a copy of drive1917.py with edits; in work): T1917_MODEL lx|v1t, T1917_REQ eros (fl + serving's
-stream request keys), loads only the forwardNN.pt that exist, records and feeds only in the first `_denoise` call of a
-request (a two-pass request calls it three times), lends the CPU's prompt rows to a first-stage call in fede (the
-pipeline keeps its own tensor), and ends a pass by itself at a forward boundary when under T1917_STEP_MARGIN s (90) are
-left (`cut-<pass>-<arm>.pt`). The hook part is edited; the `_run` part (model switch with task 1886's weight-cache guard
-and `served_ladder`, request eros, CPU file load, pass loop with `_Deadline`) and `job1917e.sh` are next.
-v1t load env: tt-project/t1886/eros1886.sh:206-214 (no HOST_WEIGHT_CACHE, no AUDIO_T_SHARD, no load-time shift keys).
-
-Exact next step: finish `_run` in drive1917e.py, write job1917e.sh (copy of job1917.sh: DRV, model switch, CPU folder
-`$Q/in/cpu-eros243` / `$Q/in/cpu-fl243`), py_compile / bash -n, stage both and `in/eros/` on yyz2-d30u08 with
-`ttp copy rsync` (sha256 against /home/smarton/fasth3/data/t1917/r5-in/stage.sums), send the R5 `free` job (warm pass
-for the 896x512 shapes) through the broker from a detached sender, then detached senders for `fede` (R5, when
-forward00.pt + embeds.pt of the CPU run exist, about 01:00 PST) and fl243 (about 05:30 PST); extend wake1917b.sh for
-their rc files; tp-commit.
+`drive1917e.py` (c89e0cb0638d; a copy of drive1917.py with edits): T1917_MODEL lx|v1t (v1t: task 1886's weight-cache
+guard, `create_pipeline`, serving's ladder), T1917_REQ eros (the fl request + serving's stream request keys, set right
+before the pipeline call), loads only the forwardNN.pt that exist, records and feeds only in the first `_denoise` call
+of a request (a two-pass request calls it three times), lends the CPU's prompt rows to a first-stage call in fede, ends
+a pass by itself at a forward boundary when under T1917_STEP_MARGIN s (45) are left before its deadline
+(`cut-<pass>-<arm>.pt`, file `cut-<arm>`, rc 0), and ends a fed pass after the last forward the CPU has a file for
+(T1917_STOP_FED=1; the process ends there, so a fed pass with fewer than 4 CPU files goes last in its arm).
+`job1917e.sh` (same commit): job1917.sh for it; `T1917_MODEL=v1t` takes serving's load keys
+(tt-project/t1886/eros1886.sh:206-214), arm name `v1t*`, REQ `eros`; CPU folder `$Q/in/cpu-<REQ><FRAMES>`.
+Staged 21:32 PST on yyz2-d30u08 (sha256 equal): `$Q/bin/{drive1917e.py,job1917e.sh,cmpfw1917.py}`, `$Q/in/eros/{prompt.txt,
+first.png,last.png}`; made there: `$Q/in/cpu-eros243`, `$Q/in/cpu-fl243` (r5start1917.sh's watcher fills them and
+`in/cpu-eros243-bf16` with forward00.pt; marker files /home/smarton/fasth3/data/t1917/r5/{fp32,bf16,fl243}.ok).
+`sendr5.sh a|b|c` (5374a85037fb): a = job r5a (v1t free, the first device run of drive1917e.py); b = waits for fp32.ok,
+pulls embeds.pt from yyz2-d35u02, job r5b (v1t fede), compare with `--rows-per-frame 448 --cond-rows dev`, posts;
+c = waits for fl243.ok, job r6a (`fl2v=fed+fl2v-free=free fl 243 6.0`), compares forward 1, posts.
+wake1917b.sh wakes on a non-zero rc of t1917-r5a/-r5b/-r5c (run 7596).
+A failed job costs a broker reset and a 4-minute hold of the box: read `$Q/out/<tag>/job.log` and the run log beside it
+before sending again (`rm tt-project/t1917/broker/<tag>.*` first: a tag with a record is not sent again).
