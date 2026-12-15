@@ -576,3 +576,21 @@ Next steps (next run):
 - Next: ROWS note per part when its shim.txt is in (so-hifi4 about 16:10 PST, so-accurate about 16:25 PST), ROWS
   note at RAW_REMOVED with the free space, om-f3-gbh02 rows when in, sheet (sheet1936.sh), `ttp obligation progress
   o948` by 17:10 PST, then the hand-off.
+
+## Run 7715, state at 16:00 PST (12-15)
+- so-hifi4 (yyz2-c21u08 job 209) read and sent (ROWS note 15:58 PST): sweater 0.951/0.687/0.662 against base
+  0.978/0.722/0.696 (-2.8/-4.8/-4.9 %), mouth 0.407/0.242/0.237 against 0.398/0.251/0.266, wall 0.085/0.092/0.100,
+  F 0.059/0.067/0.069; detail frames 0-24 7-21 % over base (item 4 met 3 of 3); item 1 on 0 of 3, item 3 on 3 of 3.
+  Seconds steady 9.89 against 6.40 s (+3.49 s): small forwards 1228 against 706 ms a step, full pass 3.9 against 2.1 s,
+  decode unchanged. load1 21.4/19.7. Not clean.
+- so-accurate (job c21x1, label c21soa) rendered 15:57 PST; pull and measures pending at 16:00 PST. Rows promised
+  about 16:15 PST. After it the chain removes the raw file and logs RAW_REMOVED with /mnt/raid free: ROWS note owed.
+- Rule item 2 look, yyz2-c21u08 lane, seed 42 teeth stills (c/<arm>-s42-teeth.png): notches present in base, noise-lo,
+  noise-hi (harder gaps), upscale-plain (face distorted): not gone, not weaker. Seeds 43, 44 not looked at (no arm
+  meets item 1).
+- Sheet: yyz2-c21u08 lane encodes done (9 pairs, 15:57 PST). Parts sheet t1936-sheet-c21p (rc in runs/7715) running
+  on parts/c21-c21a -> <page>/yyz2-c21u08-parts for so-vae64, so-hifi4; rerun the same command after so-accurate's
+  measures are in (existing files are kept), then page1936.py <page>.
+- om-f3-gbh02: t1936-f302i was 25 s from its 600 s wait at 15:59 PST (4 clips owed), then t1936-f302k (x, h, v).
+- Next: parts1936.py with so-accurate=$O/c21-c21soa added; ROWS note; which part gives the 10 %; RAW_REMOVED note;
+  page; hand-off (waiting on the om-f3-gbh02 chains if they still render).
