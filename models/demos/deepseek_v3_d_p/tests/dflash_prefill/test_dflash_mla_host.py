@@ -146,7 +146,8 @@ def test_context_feature_uses_high_bw_all_gather_with_persistent_scratch(monkeyp
     monkeypatch.setattr(
         ttnn,
         "empty",
-        lambda shape, **kw: allocated.append(tuple(shape)) or _fake_tensor(tuple(shape), 2),
+        lambda shape, **kw: allocated.append(tuple(shape))
+        or SimpleNamespace(shape=shape, dtype=kw["dtype"], layout=kw["layout"]),
     )
     monkeypatch.setattr(ttnn, "deallocate", lambda t: deallocated.append(t))
     monkeypatch.setattr(
@@ -161,7 +162,7 @@ def test_context_feature_uses_high_bw_all_gather_with_persistent_scratch(monkeyp
     )
 
     d = TtDFlashDrafter.__new__(TtDFlashDrafter)
-    d.mesh_device = "mesh"
+    d.mesh_device = SimpleNamespace(shape=(4, 4))
     d.sp_factor, d.tp_factor, d.tp_axis, d.num_links, d.topology = 4, 4, 1, 2, "ring"
     d.cache_seq, d.chunk_size = 5120, 2560
     d._target_hidden_gathered = None
@@ -184,6 +185,17 @@ def test_context_feature_uses_high_bw_all_gather_with_persistent_scratch(monkeyp
     d._release_context_feature(out3)
     assert calls[-1][0] == "fallback"
     assert out3 in deallocated
+
+    # The sliding-window MLA path gathers BF8 latent rows across SP into a separate persistent buffer.
+    row = _fake_tensor((1, 1, 640, 576), 2)
+    row.dtype = ttnn.bfloat8_b
+    scratch = None
+    for _ in range(5):
+        gathered, scratch = d._gather_with_scratch(row, dim=2, axis=0, scratch=scratch)
+        assert gathered.wrapper_of is scratch
+        assert calls[-1] == ("high_bw", dict(dim=2, cluster_axis=0, output_tensor=scratch, num_links=2))
+    assert allocated[1:] == [(1, 1, 2560, 576)]
+    assert scratch not in deallocated
 
 
 def test_gqa_config_unchanged():
@@ -434,6 +446,11 @@ def test_drafter_weight_cache_complete_and_resolver(tmp_path, expect_error):
     ckpt = tmp_path / "ckpt"
     ckpt.mkdir()
     (ckpt / "config.json").write_text('{"hidden_size": 7168}')
+    weights = ckpt / "model.safetensors"
+    weights.write_bytes(b"first")
+    first_key = TtPrefillRuntime._dflash_checkpoint_key(ckpt)
+    weights.write_bytes(b"other")
+    assert TtPrefillRuntime._dflash_checkpoint_key(ckpt) != first_key
     verifier_cache = tmp_path / "model_cache" / "hash123" / "mesh4x4.tpaxis1"
     verifier_cache.mkdir(parents=True)
     rt = TtPrefillRuntime.__new__(TtPrefillRuntime)
@@ -464,6 +481,15 @@ def test_drafter_weight_cache_complete_and_resolver(tmp_path, expect_error):
     d._mesh_mappers = lambda: (None, None)
     with expect_error(KeyError, "fc.weight"):
         d._load_weights({})
+
+    # A cold writable cache must never stand in for a missing checkpoint tensor.
+    d.weight_cache_path = resolved
+    for key in ("kv_a_proj_with_mqa", "kv_a_layernorm"):
+        sd = synthetic_prefill_state_dict(kimi_k3_dflash2_mla_config(hidden_size=64, num_hidden_layers=2))
+        del sd[f"layers.1.self_attn.{key}.weight"]
+        with expect_error(KeyError, key):
+            d._load_weights(sd)
+    assert not list(resolved.iterdir())
 
 
 def test_separate_segment_zero_copy_d2d_handoff_and_in_place_finalize(monkeypatch):
@@ -554,6 +580,7 @@ def test_uniform_sliding_window_and_snapshot_spec(monkeypatch):
 
     cfg = kimi_k3_1_dflash2_mla_config()
     assert cfg.uniform_sliding_window == 1024
+    assert kimi_k3_1_dflash2_mla_config(target_layer_ids=(7,)).target_layer_ids == (7,)
     assert TtPrefillRuntime._dflash_sliding_window(cfg) == 1024
 
     mixed = replace(cfg, layer_sliding_windows=(1024, 1024, 1024, 1024, None))

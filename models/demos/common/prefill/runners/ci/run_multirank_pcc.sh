@@ -352,16 +352,22 @@ case "${MODEL}" in
       esac
       MANIFEST="${MANIFEST_DIR}/kimi_k3_1_packed.json"
     elif [ "${VARIANT}" = _dflash ]; then
-      # DFlash 2 MLA drafter (5 draft layers, 6 taps, dflash_latent published on table layers 93..97). Full 93-layer
-      # 4x4 SC4 pipeline only: the drafter tail lives on stage 7 (last stage), and 58 slots fit R7's 1M latent cache.
+      # Only the ring/ring layout has a measured DFlash2 baseline. Keep sc4 available for calibration.
       case "${CONFIG}" in
-        sc4|sc4_rr) ;;
+        sc4_rr) ;;
+        sc4)
+          if [ "${PREFILL_REQUIRE_BASELINE:-1}" = 1 ]; then
+            echo "sc4_dflash has no baseline. Use sc4_rr or set PREFILL_REQUIRE_BASELINE=0 for calibration." >&2
+            exit 2
+          fi ;;
         *) echo "${MODEL} --variant dflash runs the 4x4 SC4 configs (sc4, sc4_rr) only" >&2; exit 2 ;;
       esac
       DFLASH=1
       MANIFEST="${MANIFEST_DIR}/kimi_k3_1_dflash.json"
       DFLASH_PCC_THRESHOLD="${PREFILL_DFLASH_PCC:-0.85}"
       PRODUCER_ENV="export PREFILL_DFLASH_PCC=${DFLASH_PCC_THRESHOLD};"
+      # Keep the captured prompt's final window in a spare slot through the 1M timing run.
+      PRODUCER_ENV+=" export PREFILL_DFLASH_PCC_TOKENS=8192;"
     fi
     SC1_NUM_LAYERS=24
     # The checkpoint keys the weight cache, so the runner gets the one the pre-launch check keys (tt-run does not

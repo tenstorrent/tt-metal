@@ -92,7 +92,7 @@ class DFlashDrafterConfig:
         return self.attention_mode == "mla"
 
     @property
-    def uniform_sliding_window(self) -> Optional[int]:
+    def uniform_sliding_window(self) -> int | None:
         """Shared sliding window (tokens) when every draft layer uses the same sliding window, else None."""
         if (
             self.layer_sliding_windows
@@ -338,12 +338,12 @@ def kimi_k3_1_dflash2_mla_config(**overrides) -> DFlashDrafterConfig:
     five MLA layers all attending a 1024-token sliding window, 96 heads, six taps 7/23/51/67/83/91 of the
     93-layer Kimi-K3.1-Pro verifier, YaRN theta 50000 / factor 32 / original 32768 / mscale 1."""
     n_layers = overrides.get("num_hidden_layers", 5)
-    windows = overrides.get("layer_sliding_windows", (1024,) * n_layers)
-    return kimi_k3_dflash2_mla_config(
+    defaults = dict(
         num_attention_heads=96,
         block_size=5,
         context_len=1024,
         mask_token_id=163824,
         target_layer_ids=(7, 23, 51, 67, 83, 91),
-        **{**overrides, "layer_sliding_windows": windows},
+        layer_sliding_windows=(1024,) * n_layers,
     )
+    return kimi_k3_dflash2_mla_config(**(defaults | overrides))

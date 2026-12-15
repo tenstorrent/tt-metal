@@ -17,6 +17,8 @@ only the draft BLOCK's rows and is decode-only, so prefill skips it exactly as t
 
 Compared to :class:`TtDFlashDrafter` (GQA), only the per-draft-layer tail differs:
 
+  * for K3.1 sliding attention, gather the rows across SP, then write the last window to a replicated
+    ring on every chip. Migration reads one replica. The full-context path below stays sharded.
   * no K/V split and no head axis: one latent row per token serves as K and V (absorbed MLA), so there is
     ONE cache, ``[users * layers, 1, seq/(sp[*tp]), 576]``, laid out exactly like the verifier's KVPE cache;
   * RoPE rotates only k_pe (64 dims) in the Meta-interleaved pairing TorchSpec uses -- the same pairing the
@@ -71,11 +73,18 @@ class TtDFlashMlaDrafter(TtDFlashDrafter):
         owned_target_layer_ids: Optional[tuple] = None,
         build_kv_tail: bool = True,
         tp_shard_kv: bool = False,
+        sliding_window: Optional[int] = None,
         weight_cache_path: Optional[Path] = None,
     ):
         """``tp_shard_kv``: write the latent cache TP-deduped (each chip holds seq/(sp*tp) rows), matching a
         cache allocated by ``allocate_dflash_mla_kv_cache(..., tp_shard_kv=True)``. Follows the verifier's
-        KVPE setting in the runtime so both caches share one migration-table layout."""
+        KVPE setting in the runtime so both caches share one migration-table layout.
+        Set ``sliding_window`` for a replicated ring. A linear shard can have the same height as a ring."""
+        if sliding_window is not None and sliding_window != config.uniform_sliding_window:
+            raise ValueError("The ring size must match the uniform drafter sliding window")
+        self.sliding_window = sliding_window
+        # Reuse one full chunk across all draft layers and trace replays.
+        self._latent_gathered = None
         tp_factor = mesh_device.shape[tp_axis]
         self.kv_tp_axis = tp_axis if (tp_shard_kv and tp_factor > 1) else None
         super().__init__(
@@ -154,7 +163,7 @@ class TtDFlashMlaDrafter(TtDFlashDrafter):
             fused_activation=None,
         )
 
-    def _load_tail_weights(self, state_dict: dict) -> None:
+    def _load_tail_weights(self, state_dict: Optional[dict]) -> None:
         """Per draft layer: kv_a_proj_with_mqa [576, H] (replicated) and kv_a_layernorm [512] (replicated).
 
         Raw checkpoint weights. blaze folds input_layernorm into kv_a for DECODE (the block rows pass through
@@ -167,7 +176,7 @@ class TtDFlashMlaDrafter(TtDFlashDrafter):
         self.kv_a_proj, self.kv_a_norm = [], []
         for i in range(cfg.num_hidden_layers):
             proj_key = self._KV_A_PROJ.format(i=i)
-            if proj_key in state_dict:
+            if state_dict is not None:
                 kv_a = state_dict[proj_key]  # [576, H]: rows 0..511 c_kv, 512..575 k_pe
                 assert tuple(kv_a.shape) == (
                     r + rope,
@@ -179,10 +188,8 @@ class TtDFlashMlaDrafter(TtDFlashDrafter):
                     kv_a = kv_a.float().clone()
                     kv_a[r:] *= amplitude
                 kv_a_t = kv_a.transpose(-2, -1).contiguous()  # [H, 576]
-            elif self.weight_cache_path is not None:
-                kv_a_t = torch.empty(cfg.hidden_size, r + rope)
             else:
-                raise KeyError(f"{proj_key} missing from drafter state_dict (and weight_cache_path is None)")
+                kv_a_t = torch.empty(cfg.hidden_size, r + rope, device="meta")
             self.kv_a_proj.append(
                 ttnn.as_tensor(
                     kv_a_t,
@@ -196,13 +203,11 @@ class TtDFlashMlaDrafter(TtDFlashDrafter):
                 )
             )
             norm_key = self._KV_A_NORM.format(i=i)
-            if norm_key in state_dict:
+            if state_dict is not None:
                 kn = state_dict[norm_key]
                 assert kn.numel() == r, f"{norm_key} has {kn.numel()} elements, expected {r}"
-            elif self.weight_cache_path is not None:
-                kn = torch.empty(r)
             else:
-                raise KeyError(f"{norm_key} missing from drafter state_dict (and weight_cache_path is None)")
+                kn = torch.empty(r, device="meta")
             self.kv_a_norm.append(self._norm_w(kn, cache_name=self._cache_name(f"layer_{i}.kv_a_layernorm")))
 
     # ------------------------------------------------------------------ forward
@@ -236,10 +241,10 @@ class TtDFlashMlaDrafter(TtDFlashDrafter):
         assert (
             latent_cache.shape[-1] == cfg.latent_dim
         ), f"latent cache row width {latent_cache.shape[-1]} != kv_lora_rank + qk_rope_head_dim = {cfg.latent_dim}"
-        ring_window = cfg.uniform_sliding_window
-        is_sliding_ring = ring_window is not None and latent_cache.shape[2] == ring_window
-        if not is_sliding_ring:
+        if self.sliding_window is None:
             self._check_cache_dedup(latent_cache)
+        elif latent_cache.shape[2] != self.sliding_window:
+            raise ValueError(f"Expected a {self.sliding_window}-row ring, got {latent_cache.shape[2]} rows")
 
         target_hidden = self._context_feature(kv_actual_global, actual_end=actual_end, metadata=metadata)
         seq = target_hidden.shape[2]
@@ -274,7 +279,9 @@ class TtDFlashMlaDrafter(TtDFlashDrafter):
             # k_pe is ONE rope head [1, 1, seq, 64], exactly the verifier MLA's tt_kv_rope operand.
             k_pe_roped = self._rope_indexed(k_pe, kv_actual_global, metadata)
             ttnn.deallocate(k_pe)
-            row = ttnn.concat([c_kv_normed, k_pe_roped], dim=-1)  # [1, 1, seq, 576]
+            row = ttnn.concat(
+                [c_kv_normed, k_pe_roped], dim=-1, memory_config=ttnn.DRAM_MEMORY_CONFIG
+            )  # [1, 1, seq, 576]
             ttnn.deallocate(c_kv_normed)
             ttnn.deallocate(k_pe_roped)
             # update_padded_kv_cache / write_sliding_window_kv_cache require matching bfloat8_b dtype.
@@ -282,14 +289,12 @@ class TtDFlashMlaDrafter(TtDFlashDrafter):
                 cast = ttnn.typecast(row, latent_cache.dtype)
                 ttnn.deallocate(row)
                 row = cast
-            if is_sliding_ring:
-                gathered = (
-                    ttnn.all_gather(
-                        row, dim=2, cluster_axis=self.sp_axis, num_links=self.num_links, topology=self.topology
+            if self.sliding_window is not None:
+                gathered = row
+                if self.sp_factor > 1:
+                    gathered, self._latent_gathered = self._gather_with_scratch(
+                        row, dim=2, axis=self.sp_axis, scratch=self._latent_gathered
                     )
-                    if self.sp_factor > 1
-                    else row
-                )
                 if metadata is not None:
                     ttnn.experimental.deepseek_prefill.write_sliding_window_kv_cache(
                         latent_cache,
@@ -299,6 +304,7 @@ class TtDFlashMlaDrafter(TtDFlashDrafter):
                         metadata[2],  # valid_global
                         layer_idx=i,
                         num_layers=L,
+                        sp_factor=self.sp_factor,
                     )
                 else:
                     valid_end = actual_end if actual_end is not None else kv_actual_global + self.chunk_size
@@ -308,10 +314,11 @@ class TtDFlashMlaDrafter(TtDFlashDrafter):
                         slot_idx=slot_idx,
                         layer_idx=i,
                         num_layers=L,
+                        sp_factor=self.sp_factor,
                         kv_actual_global=kv_actual_global,
                         valid_global=valid_end,
                     )
-                if gathered is not row:
+                if gathered is not row and self._latent_gathered is None:
                     ttnn.deallocate(gathered)
             else:
                 self._write_cache(

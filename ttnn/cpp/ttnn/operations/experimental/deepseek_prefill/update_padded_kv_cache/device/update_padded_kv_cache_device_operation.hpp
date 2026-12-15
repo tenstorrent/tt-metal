@@ -132,6 +132,7 @@ struct WriteSlidingWindowKvCacheDeviceOperation {
         uint32_t valid_global;      // scalar path only
         uint32_t layer_idx;
         uint32_t num_layers;
+        uint32_t sp_factor;
     };
 
     struct tensor_args_t {
@@ -226,6 +227,7 @@ ttnn::Tensor write_sliding_window_kv_cache(
     uint32_t kv_actual_global,
     uint32_t valid_global,
     uint32_t layer_idx,
-    uint32_t num_layers);
+    uint32_t num_layers,
+    uint32_t sp_factor);
 
 }  // namespace ttnn::prim

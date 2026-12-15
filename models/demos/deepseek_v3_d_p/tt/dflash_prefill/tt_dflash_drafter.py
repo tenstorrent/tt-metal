@@ -32,7 +32,7 @@ import torch
 
 import ttnn
 from models.demos.deepseek_v3_d_p.tt.dflash_prefill.dflash_drafter_config import DFlashDrafterConfig
-from models.demos.deepseek_v3_d_p.tt.dflash_prefill.utils import build_drafter_rope_hf_config
+from models.demos.deepseek_v3_d_p.tt.dflash_prefill.utils import build_drafter_rope_hf_config, validate_drafter_weights
 from models.demos.deepseek_v3_d_p.tt.mla.rope import RotarySetup, interleaved_to_halfsplit_perm
 from models.demos.deepseek_v3_d_p.tt.tt_distributed_rms_norm import TtDistributedRmsNorm, _supports_high_bw_all_gather
 from models.demos.deepseek_v3_d_p.utils.weight_cache_dump import weight_cache_dump_mode
@@ -71,8 +71,7 @@ class TtDFlashDrafter:
         self.sp_factor = mesh_device.shape[sp_axis]
         self.num_links = num_links
         self.weight_cache_path = Path(weight_cache_path) if weight_cache_path is not None else None
-        # `topology` may arrive per-axis (2-tuple) from the runner; all of this drafter's ccl ops run along
-        # tp_axis, so collapse to that axis's scalar. Tests pass a scalar directly (isinstance guard).
+        # The tap and distributed norm use the TP topology. The SP gather resolves its own axis.
         self.topology = topology[tp_axis] if isinstance(topology, tuple) else topology
         # Pipeline distribution: each rank taps only the target layers it owns (default = ALL, for single-rank),
         # and only the KV-tail rank (build_kv_tail) builds hidden_norm + the per-draft-layer k/v tail.
@@ -85,8 +84,7 @@ class TtDFlashDrafter:
             f"config.target_layer_ids {tuple(config.target_layer_ids)}"
         )
         self.build_kv_tail = build_kv_tail
-        # Prefill builds drafter KV for the FULL chunk the verifier hands it (e.g. 5120 tokens), so the
-        # cache is sized to max_seq_len — NOT capped at 4k.
+        # Global positions span max_seq_len, including for drafters with a shorter physical cache.
         self.cache_seq = max_seq_len if max_seq_len is not None else config.context_len
         self.chunk_size = chunk_size
 
@@ -112,7 +110,21 @@ class TtDFlashDrafter:
             raise NotImplementedError(
                 f"rope_convention={config.rope_convention!r} is not supported for DFlash: use 'interleaved'"
             )
-        self._load_weights(state_dict or {})
+        if state_dict is None and self.weight_cache_path is not None:
+            if not self.check_cache_complete(
+                self.weight_cache_path,
+                config,
+                owned_target_layer_ids=self.owned_target_layer_ids,
+                build_kv_tail=self.build_kv_tail,
+                tp_factor=self.tp_factor,
+                tp_axis=self.tp_axis,
+            ):
+                raise FileNotFoundError(f"Incomplete drafter cache at {self.weight_cache_path}")
+            # Shape-only tensors have no storage to serialize if a file disappears during the load.
+            with ttnn.as_tensor_cache_repair(False):
+                self._load_weights(None)
+        else:
+            self._load_weights(state_dict or {})
         self._rope: Optional[dict] = None
         if self.build_kv_tail:
             assert self.chunk_size is not None, "chunk_size is required to build the drafter rope table (KV-tail rank)"
@@ -205,13 +217,12 @@ class TtDFlashDrafter:
         for target_id in owned_target_layer_ids:
             if not cls._cache_file(
                 cache_path, cls._fc_cache_key(target_id, tp_factor, tp_axis), WEIGHT_DTYPE, ttnn.TILE_LAYOUT
-            ).exists():
+            ).is_file():
                 return False
         if not build_kv_tail:
             return True
-        if not any(cache_path.glob("dflash.hidden_norm_weight*.tensorbin")):
-            return False
-        return all(p.exists() for p in cls._tail_cache_files(cache_path, config))
+        hidden = cls._cache_file(cache_path, "hidden_norm_weight", NORM_WEIGHT_DTYPE, ttnn.ROW_MAJOR_LAYOUT)
+        return hidden.is_file() and all(p.is_file() for p in cls._tail_cache_files(cache_path, config))
 
     def _linear_w(self, torch_w: torch.Tensor, mapper, cache_name: Optional[str] = None) -> ttnn.Tensor:
         """HF Linear weight [out, in] -> device [in, out] (what ttnn.linear wants), bf8, DRAM."""
@@ -241,8 +252,10 @@ class TtDFlashDrafter:
             cache_dump_mode=weight_cache_dump_mode(),
         )
 
-    def _load_weights(self, state_dict: dict):
+    def _load_weights(self, state_dict: Optional[dict]):
         cfg = self.config
+        if state_dict is not None:
+            validate_drafter_weights(state_dict, cfg, self.owned_target_layer_ids, self.build_kv_tail)
         H = cfg.hidden_size
         mapper_row, _ = self._mesh_mappers()
         _linear_w = self._linear_w
@@ -250,16 +263,14 @@ class TtDFlashDrafter:
         # FC context projection, one row-parallel block per target layer: fc(concat[h_1..h_n]) == Σ_i fc_slice_i
         # @ h_i, so it accumulates at tap time. Build only this rank's owned blocks (columns keyed by target id).
         all_targets = list(cfg.target_layer_ids)
-        fc_full = state_dict.get("fc.weight")  # [H, n*H] (absent when loading from a complete TTNN cache)
-        if fc_full is None and self.weight_cache_path is None and self.owned_target_layer_ids:
-            raise KeyError("fc.weight missing from drafter state_dict (and weight_cache_path is None)")
+        fc_full = state_dict.get("fc.weight") if state_dict is not None else None
         self.fc_slices = {}  # global_layer_idx -> device tensor [H(in), H(out)]
         for global_idx in self.owned_target_layer_ids:
             if fc_full is not None:
                 pos = all_targets.index(global_idx)  # this layer's column block within the full fc
                 sl = fc_full[:, pos * H : (pos + 1) * H]  # [H(out), H(in)]
             else:
-                sl = torch.empty(H, H)
+                sl = torch.empty(H, H, device="meta")
             cache_name = self._cache_name(self._fc_cache_key(global_idx, self.tp_factor, self.tp_axis))
             self.fc_slices[global_idx] = _linear_w(sl, mapper_row, cache_name=cache_name)
 
@@ -274,9 +285,7 @@ class TtDFlashDrafter:
         # like the model's attn_norm/ffn_norm. A plain ttnn.rms_norm over the replicated 7168 forces
         # one core to hold 7168-wide (224-tile) CBs and overflows L1. cluster_axis=tp_axis matches the
         # H/tp shard it consumes (see tap(): fused reduce-scatter; forward(): norm -> all_gather).
-        hidden_norm_w = state_dict.get("hidden_norm.weight")
-        if hidden_norm_w is None and self.weight_cache_path is None:
-            raise KeyError("hidden_norm.weight missing from drafter state_dict (and weight_cache_path is None)")
+        hidden_norm_w = state_dict["hidden_norm.weight"] if state_dict is not None else torch.empty(H, device="meta")
         self.hidden_norm = TtDistributedRmsNorm(
             mesh_device=self.mesh_device,
             emb_dim=cfg.hidden_size,
@@ -294,7 +303,7 @@ class TtDFlashDrafter:
         """Non-tail ranks hold no per-draft-layer tensors."""
         self.k_proj, self.v_proj, self.k_norm = [], [], []
 
-    def _load_tail_weights(self, state_dict: dict) -> None:
+    def _load_tail_weights(self, state_dict: Optional[dict]) -> None:
         """Per-draft-layer GQA tail: k/v proj column-parallel (KV heads split across TP), k_norm replicated."""
         cfg = self.config
         H, kv_dim, D = cfg.hidden_size, cfg.kv_dim, cfg.head_dim
@@ -306,7 +315,7 @@ class TtDFlashDrafter:
         self.k_proj, self.v_proj, self.k_norm = [], [], []
         for i in range(cfg.num_hidden_layers):
             k_key, v_key, n_key = self._K_PROJ.format(i=i), self._V_PROJ.format(i=i), self._K_NORM.format(i=i)
-            if k_key in state_dict:
+            if state_dict is not None:
                 kw = state_dict[k_key]  # [kv_dim, H]; output rows are per-head head_dim blocks
                 vw = state_dict[v_key]
                 kn = state_dict[n_key]  # [head_dim], shared across heads, applied before rope
@@ -318,12 +327,10 @@ class TtDFlashDrafter:
                     # exactly into the gain.
                     dspark_attention_factor = 0.1 * math.log(cfg.rope_factor) + 1.0
                     kn = kn * dspark_attention_factor
-            elif self.weight_cache_path is not None:
-                kw = torch.empty(kv_dim, H)
-                vw = torch.empty(kv_dim, H)
-                kn = torch.empty(D)
             else:
-                raise KeyError(f"{k_key} missing from drafter state_dict (and weight_cache_path is None)")
+                kw = torch.empty(kv_dim, H, device="meta")
+                vw = torch.empty(kv_dim, H, device="meta")
+                kn = torch.empty(D, device="meta")
             self.k_proj.append(_linear_w(kw, mapper_col, cache_name=self._cache_name(f"layer_{i}.k_proj")))
             self.v_proj.append(_linear_w(vw, mapper_col, cache_name=self._cache_name(f"layer_{i}.v_proj")))
             self.k_norm.append(_norm_w(kn, cache_name=self._cache_name(f"layer_{i}.k_norm")))
@@ -588,6 +595,35 @@ class TtDFlashDrafter:
         )
         assert d2h_service is None or metadata_msg is not None, "metadata_msg required when d2h_service is set"
 
+    def _gather_with_scratch(self, tensor, *, dim: int, axis: int, scratch):
+        """Return the gathered tensor and its persistent buffer (None for a transient result)."""
+        if not _supports_high_bw_all_gather(tensor, axis):
+            if scratch is not None:
+                ttnn.deallocate(scratch)
+            return ttnn.all_gather(tensor, dim=dim, cluster_axis=axis), None
+
+        shape = list(tensor.shape)
+        shape[dim] *= self.mesh_device.shape[axis]
+        if (
+            scratch is None
+            or list(scratch.shape) != shape
+            or scratch.dtype != tensor.dtype
+            or scratch.layout != tensor.layout
+        ):
+            if scratch is not None:
+                ttnn.deallocate(scratch)
+            scratch = ttnn.empty(
+                shape,
+                dtype=tensor.dtype,
+                layout=tensor.layout,
+                device=self.mesh_device,
+                memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            )
+        gathered = ttnn.experimental.high_bw_all_gather(
+            tensor, dim=dim, cluster_axis=axis, output_tensor=scratch, num_links=self.num_links
+        )
+        return gathered, scratch
+
     def _context_feature(
         self, kv_actual_global: int, *, actual_end: Optional[int], metadata: Optional[tuple]
     ) -> ttnn.Tensor:
@@ -640,36 +676,10 @@ class TtDFlashDrafter:
             ttnn.deallocate(reduced)
         self._target_hidden_from_scratch = False
         if self.tp_factor > 1:
-            if _supports_high_bw_all_gather(target_hidden, self.tp_axis):
-                gathered_shape = list(target_hidden.shape)
-                gathered_shape[3] *= self.tp_factor
-                if (
-                    self._target_hidden_gathered is None
-                    or list(self._target_hidden_gathered.shape) != gathered_shape
-                    or self._target_hidden_gathered.dtype != target_hidden.dtype
-                    or self._target_hidden_gathered.layout != target_hidden.layout
-                ):
-                    if self._target_hidden_gathered is not None:
-                        ttnn.deallocate(self._target_hidden_gathered)
-                    self._target_hidden_gathered = ttnn.empty(
-                        gathered_shape,
-                        dtype=target_hidden.dtype,
-                        layout=target_hidden.layout,
-                        device=self.mesh_device,
-                        memory_config=ttnn.DRAM_MEMORY_CONFIG,
-                    )
-                gathered = ttnn.experimental.high_bw_all_gather(
-                    target_hidden,
-                    dim=3,
-                    output_tensor=self._target_hidden_gathered,
-                    cluster_axis=self.tp_axis,
-                    num_links=self.num_links,
-                )
-                self._target_hidden_from_scratch = True
-            else:
-                gathered = ttnn.all_gather(
-                    target_hidden, dim=3, cluster_axis=self.tp_axis, num_links=self.num_links, topology=self.topology
-                )
+            gathered, self._target_hidden_gathered = self._gather_with_scratch(
+                target_hidden, dim=3, axis=self.tp_axis, scratch=self._target_hidden_gathered
+            )
+            self._target_hidden_from_scratch = self._target_hidden_gathered is not None
             ttnn.deallocate(target_hidden)
             target_hidden = gathered  # [1,1,seq,H] replicated on TP
 

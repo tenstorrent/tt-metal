@@ -58,7 +58,9 @@ void run_ring_writer() {
     constexpr uint32_t cb_dst_id = get_compile_time_arg_val(1);
     // [2] is has_meta (consumed as HasMeta).
     constexpr uint32_t cb_meta_id = get_compile_time_arg_val(3);
-    constexpr auto src_args = TensorAccessorArgs<4>();
+    constexpr uint32_t sp_factor = get_compile_time_arg_val(4);
+    constexpr uint32_t num_slots = get_compile_time_arg_val(5);
+    constexpr auto src_args = TensorAccessorArgs<6>();
     constexpr auto dst_args = TensorAccessorArgs<src_args.next_compile_time_args_offset()>();
 
     const uint32_t layer_idx = get_common_arg_val<uint32_t>(0);
@@ -92,16 +94,12 @@ void run_ring_writer() {
         chunk_end = get_common_arg_val<uint32_t>(6);
     }
 
-    if (chunk_end <= chunk_start || col_count == 0) {
+    constexpr uint32_t kTileH = 32;
+    if (chunk_end <= chunk_start || col_count == 0 || slot_idx >= num_slots || chunk_start % kTileH != 0 ||
+        chunk_end - chunk_start > input_Ht * kTileH) {
         return;
     }
-
-    constexpr uint32_t kTileH = 32;
     const uint32_t ring_size = cache_Ht * kTileH;
-    const uint32_t max_chunk_end = chunk_start + input_Ht * kTileH;
-    if (chunk_end > max_chunk_end) {
-        chunk_end = max_chunk_end;
-    }
 
     const uint32_t tail_start =
         (chunk_end > ring_size && chunk_end - ring_size > chunk_start) ? (chunk_end - ring_size) : chunk_start;
@@ -131,9 +129,21 @@ void run_ring_writer() {
         const uint32_t dst_tile_row = (tile_global_start % ring_size) / kTileH;
         const bool needs_splice = (keep_lo > 0 || keep_hi < kTileH) && (chunk_end > ring_size);
 
+        // Invert rotate_chunk_tokens after gathering the SP shards in chip order. Only the
+        // shard containing chunk_start wraps within its own block on a mid-chunk resume.
+        uint32_t gathered_tile = src_tile;
+        if constexpr (sp_factor > 1) {
+            const uint32_t local = input_Ht / sp_factor;
+            const uint32_t start = (chunk_start / kTileH) % input_Ht;
+            const uint32_t pos = (start + src_tile) % input_Ht;
+            gathered_tile = pos;
+            if (pos / local == start / local) {
+                gathered_tile = (start / local) * local + (pos + local - start) % local;
+            }
+        }
         for (uint32_t c = 0; c < col_count; ++c) {
             const uint32_t col = col_start + c;
-            const uint32_t src_page = src_tile * Wt + col;
+            const uint32_t src_page = gathered_tile * Wt + col;
             const uint32_t dst_page = dst_base_tile + dst_tile_row * Wt + col;
 
             noc.async_read(src_accessor, cb_src, page_bytes, {.page_id = src_page}, {.offset_bytes = 0});

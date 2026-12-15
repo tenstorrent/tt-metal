@@ -20,12 +20,31 @@ import pytest
 import torch
 
 import ttnn
+from models.demos.common.prefill.chunk_layout import rotate_chunk_tokens
 from models.demos.common.prefill.runners.migration import allgather_kv_stage_layout
+from models.demos.deepseek_v3_d_p.reference.deepseek_v3_config import DeepSeekV3Config
+from models.demos.deepseek_v3_d_p.tests.fabric_profiles import torus_x_device_params
 from models.demos.deepseek_v3_d_p.tt.dflash_prefill.dflash_drafter_config import kimi_k3_1_dflash2_mla_config
 from models.demos.deepseek_v3_d_p.utils.kv_cache_utils import (
     allocate_dflash_mla_sliding_window_kv_cache,
     populate_kv_chunk_address_table_dflash_snapshot,
 )
+
+
+pytestmark = [
+    pytest.mark.requires_mesh_topology(mesh_shape=(4, 4), topology="mesh-4x4"),
+    pytest.mark.parametrize(
+        "mesh_device, device_params",
+        [
+            pytest.param(
+                (4, 4),
+                torus_x_device_params(fabric_payload_size=DeepSeekV3Config.FABRIC_PAYLOAD_SIZE),
+                id="torus-x-4x4",
+            )
+        ],
+        indirect=True,
+    ),
+]
 
 
 def _meta_u32(val: int, mesh_device: ttnn.MeshDevice) -> ttnn.Tensor:
@@ -63,10 +82,21 @@ def _reference_ring_update(
         [(0, 2560), (2560, 2725)],
         # Multi-chunk wrapping multiple times, ending on non-32-aligned 100005
         [(97280, 99840), (99840, 100005)],
+        # Resume within a chip's block, crossing the end of a slab or retaining older rows.
+        [(0, 672), (672, 2901)],
+        [(0, 1248), (1248, 1413)],
     ],
-    ids=["short_165", "exact_1024", "wrap_1029", "chunk2560_plus_165", "high_pos_100005"],
+    ids=[
+        "short_165",
+        "exact_1024",
+        "wrap_1029",
+        "chunk2560_plus_165",
+        "high_pos_100005",
+        "resume_wrap",
+        "resume_short",
+    ],
 )
-def test_write_sliding_window_kv_cache_bit_exact(mesh_device, chunks, use_metadata_tensors):
+def test_write_sliding_window_kv_cache_bit_exact(mesh_device, device_params, chunks, use_metadata_tensors):
     cfg = kimi_k3_1_dflash2_mla_config()
     ring_size = cfg.uniform_sliding_window
     assert ring_size == 1024
@@ -84,8 +114,9 @@ def test_write_sliding_window_kv_cache_bit_exact(mesh_device, chunks, use_metada
 
     for step, (c_start, c_end) in enumerate(chunks):
         raw = torch.randn(1, 1, chunk_size, width, dtype=torch.bfloat16) * (0.5 + 0.1 * step)
+        order = rotate_chunk_tokens(list(range(chunk_size)), c_start, 4)
         inp = ttnn.from_torch(
-            raw,
+            raw[:, :, order, :],
             dtype=ttnn.bfloat8_b,
             layout=ttnn.TILE_LAYOUT,
             device=mesh_device,
@@ -94,6 +125,7 @@ def test_write_sliding_window_kv_cache_bit_exact(mesh_device, chunks, use_metada
         )
         # Round-trip input through BFP8 to get the exact quantized rows the kernel sees.
         inp_bfp8 = ttnn.to_torch(inp, mesh_composer=ttnn.ConcatMeshToTensor(mesh_device, dim=0))[0, 0]
+        inp_bfp8 = inp_bfp8[torch.argsort(torch.tensor(order))]
         _reference_ring_update(ref, inp_bfp8, chunk_start=c_start, chunk_end=c_end, ring_size=ring_size)
 
         if use_metadata_tensors:
@@ -101,7 +133,7 @@ def test_write_sliding_window_kv_cache_bit_exact(mesh_device, chunks, use_metada
             t_start = _meta_u32(c_start, mesh_device)
             t_end = _meta_u32(c_end, mesh_device)
             ttnn.experimental.deepseek_prefill.write_sliding_window_kv_cache(
-                cache, inp, t_slot, t_start, t_end, layer_idx=target_layer, num_layers=num_layers
+                cache, inp, t_slot, t_start, t_end, layer_idx=target_layer, num_layers=num_layers, sp_factor=4
             )
             ttnn.deallocate(t_slot)
             ttnn.deallocate(t_start)
@@ -115,6 +147,7 @@ def test_write_sliding_window_kv_cache_bit_exact(mesh_device, chunks, use_metada
                 num_layers=num_layers,
                 kv_actual_global=c_start,
                 valid_global=c_end,
+                sp_factor=4,
             )
         ttnn.deallocate(inp)
 
@@ -171,3 +204,27 @@ def test_write_sliding_window_kv_cache_bit_exact(mesh_device, chunks, use_metada
     assert loc0.size_bytes == 19584 and loc31.size_bytes == 19584
     assert loc0.device_group_index == loc31.device_group_index
     ttnn.deallocate(cache)
+
+
+def test_ring_rejects_transposed_tiles_on_program_reuse(mesh_device, device_params, expect_error):
+    def allocate(transposed):
+        return ttnn.from_torch(
+            torch.zeros(1, 1, 32, 576, dtype=torch.bfloat16),
+            dtype=ttnn.bfloat8_b,
+            layout=ttnn.TILE_LAYOUT,
+            tile=ttnn.Tile([32, 32], transpose_tile=transposed),
+            device=mesh_device,
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        )
+
+    cache, rows, transposed = allocate(False), allocate(False), allocate(True)
+
+    def write(dst, src):
+        ttnn.experimental.deepseek_prefill.write_sliding_window_kv_cache(
+            dst, src, slot_idx=0, layer_idx=0, num_layers=1, kv_actual_global=0, valid_global=32
+        )
+
+    write(cache, rows)
+    for dst, src in [(cache, transposed), (transposed, rows)]:
+        with expect_error(RuntimeError, "standard 32x32"):
+            write(dst, src)

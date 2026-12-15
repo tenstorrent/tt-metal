@@ -274,7 +274,7 @@ def dflash_kv_table_pcc_check(
     """Validate the drafter's context K/V for one slot against the golden by reading it back through the
     published KV chunk table (the same path migration uses), returning the minimum per-(layer, head) PCC
     or None when there is nothing to check. Table-based counterpart of ``dflash_kv_cache_pcc_check`` that
-    never raises. ``rope_convention`` reindexes the golden K to the device's stored-K convention (see
+    reports the measured score. ``rope_convention`` reindexes the golden K to the device's stored-K convention (see
     :func:`_load_golden_kv`)."""
     from ..runners.kv_chunk_table import DFLASH_LATENT_CONFIG_NAME
 
@@ -376,12 +376,27 @@ LATENT_GOLDEN_FILE = "latent_cache.safetensors"
 LATENT_GOLDEN_KEY = "latent_cache"
 
 
+def _snapshot_indices(end: int, window: int) -> torch.Tensor:
+    """Physical ring rows for the retained suffix, in increasing absolute token order."""
+    if end <= 0 or window <= 0:
+        raise ValueError(f"Invalid drafter snapshot end={end}, window={window}")
+    return torch.arange(max(0, end - window), end) % window
+
+
 def read_slot_dflash_latent(
-    mesh_device, cache, *, chunk_size_global: int, num_layers: int, slot_id: int, out_len: int
+    mesh_device,
+    cache,
+    *,
+    chunk_size_global: int,
+    num_layers: int,
+    slot_id: int,
+    out_len: int,
+    sliding_window: int | None = None,
 ) -> torch.Tensor:
     """Read one slot of the MLA drafter latent cache back as ``[num_layers, out_len, latent_dim]`` fp32 in natural
     token order, undoing the user-major slot fold, the block-cyclic SP layout and (when deduped) the TP split.
 
+    For a replicated snapshot return only the last min(sliding_window, out_len) real rows.
     Per-device reconstruction (the cache's declared topology differs between the replicated and deduped
     allocations, so a mesh composer cannot cover both): chip (row r, col c) of an sp x tp mesh holds, per
     chunk, the ``chunk_local / cols`` tokens starting at ``chunk * chunk_global + r * chunk_local + c * width``,
@@ -390,10 +405,23 @@ def read_slot_dflash_latent(
     from models.demos.deepseek_v3_d_p.utils.kv_cache_utils import is_tp_deduped_kv_cache
 
     sp, tp = tuple(mesh_device.shape)
+    s = list(cache.shape)  # per-device: [users * layers, 1, rows_local, latent_dim]
+    assert 0 <= slot_id and (slot_id + 1) * num_layers <= s[0], f"slot {slot_id} outside cache dim0 {s[0]}"
+    sl = ttnn.slice(
+        cache,
+        [slot_id * num_layers, 0, 0, 0],
+        [(slot_id + 1) * num_layers, s[1], s[2], s[3]],
+        memory_config=ttnn.DRAM_MEMORY_CONFIG,
+    )
+    shards = ttnn.get_device_tensors(sl)  # row-major over the mesh
+    if sliding_window is not None:
+        if s[2] != sliding_window:
+            raise ValueError(f"Expected a {sliding_window}-row drafter ring, got {s[2]} rows")
+        rows = _snapshot_indices(out_len, sliding_window)
+        # All chips hold the same snapshot. Read a single local replica.
+        return ttnn.to_torch(shards[0])[:, 0].float().index_select(1, rows)
     deduped = is_tp_deduped_kv_cache(cache, (sp, tp))
     cols = tp if deduped else 1
-    s = list(cache.shape)  # per-device: [users * layers, 1, rows_local, latent_dim]
-    assert (slot_id + 1) * num_layers <= s[0], f"slot {slot_id} x {num_layers} layers exceeds cache dim0 {s[0]}"
     chunk_local = chunk_size_global // sp
     assert chunk_local % cols == 0, f"chunk_local {chunk_local} does not split across {cols} TP columns"
     width = chunk_local // cols
@@ -402,13 +430,6 @@ def read_slot_dflash_latent(
     cache_len = rows_local * sp * cols
     assert out_len <= cache_len, f"out_len {out_len} exceeds drafter latent cache_len {cache_len}"
 
-    sl = ttnn.slice(
-        cache,
-        [slot_id * num_layers, 0, 0, 0],
-        [(slot_id + 1) * num_layers, s[1], s[2], s[3]],
-        memory_config=ttnn.DRAM_MEMORY_CONFIG,
-    )
-    shards = ttnn.get_device_tensors(sl)  # row-major over the mesh
     natural = torch.zeros(num_layers, cache_len, s[3], dtype=torch.float32)
     lr = torch.arange(rows_local)
     for r in range(sp):
@@ -416,11 +437,12 @@ def read_slot_dflash_latent(
             host = ttnn.to_torch(shards[r * tp + c]).float()[:, 0]  # [layers, rows_local, latent_dim]
             pos = (lr // width) * chunk_size_global + r * chunk_local + c * width + lr % width
             natural[:, pos, :] = host
-    ttnn.deallocate(sl)
     return natural[:, :out_len, :]
 
 
-def _load_golden_latent(golden_dir: Path, *, num_layers: int, latent_dim: int, out_len: int, clamp: bool = False):
+def _load_golden_latent(
+    golden_dir: Path, *, num_layers: int, latent_dim: int, out_len: int, clamp: bool = False, start: int = 0
+):
     from safetensors import safe_open
 
     path = golden_dir / LATENT_GOLDEN_FILE
@@ -433,8 +455,9 @@ def _load_golden_latent(golden_dir: Path, *, num_layers: int, latent_dim: int, o
             shape[0] == num_layers and shape[2] == latent_dim
         ), f"{LATENT_GOLDEN_KEY} shape {shape} does not match (draft_layer={num_layers}, seq, latent={latent_dim})"
         n = min(out_len, shape[1]) if clamp else out_len
-        assert shape[1] >= n, f"{LATENT_GOLDEN_KEY} has only {shape[1]} positions, need {n}"
-        golden = sl[:, :n, :].to(torch.float32)
+        if shape[1] < n or start >= n:
+            raise ValueError(f"{LATENT_GOLDEN_KEY} covers [0,{shape[1]}), need positions [{start},{n})")
+        golden = sl[:, start:n, :].to(torch.float32)
     logger.info(f"[dflash-pcc] golden latent {tuple(golden.shape)} from {golden_dir}")
     return golden
 
@@ -468,6 +491,7 @@ def dflash_latent_cache_pcc_check(
     golden_dir=None,
     threshold: float = None,
     record_only: bool = False,
+    sliding_window: int | None = None,
 ) -> float:
     """MLA counterpart of :func:`dflash_kv_cache_pcc_check`: PCC one slot of the device latent cache against
     the golden, c_kv before k_pe. Returns the minimum PCC (1.0 unmeasured when no golden is present); raises
@@ -479,7 +503,8 @@ def dflash_latent_cache_pcc_check(
     if threshold is None:
         threshold = float(os.environ.get(PCC_ENV, DEFAULT_PCC))
     latent_dim = latent_cache.shape[-1]
-    golden = _load_golden_latent(golden_dir, num_layers=num_layers, latent_dim=latent_dim, out_len=out_len)
+    start = max(0, out_len - sliding_window) if sliding_window is not None else 0
+    golden = _load_golden_latent(golden_dir, num_layers=num_layers, latent_dim=latent_dim, out_len=out_len, start=start)
     actual = read_slot_dflash_latent(
         mesh_device,
         latent_cache,
@@ -487,6 +512,7 @@ def dflash_latent_cache_pcc_check(
         num_layers=num_layers,
         slot_id=slot_id,
         out_len=out_len,
+        sliding_window=sliding_window,
     )
     failures: list = []
     worst = _pcc_latent(f"drafter-latent (slot {slot_id})", golden, actual, kv_lora_rank, threshold, failures)
@@ -540,8 +566,8 @@ def dflash_latent_table_pcc_check(
 ) -> float | None:
     """Table-readback counterpart of :func:`dflash_latent_cache_pcc_check`: read the latent cache back THROUGH
     the published ``dflash_latent`` config (the migration path) and PCC it. When ``read_config_slice_masked``
-    is supplied (two-host seam stage on sc4_rr), scores the rows residing on this host's chips. Never raises;
-    None when unchecked."""
+    is supplied (two-host seam stage on sc4_rr), scores the rows residing on this host's chips.
+    Returns None when unchecked. A snapshot requires a golden covering the retained positions."""
     from ..runners.kv_chunk_table import DFLASH_LATENT_CONFIG_NAME
 
     golden_dir = golden_dir or os.environ.get(GOLDEN_KV_ENV, "").strip()
@@ -559,19 +585,30 @@ def dflash_latent_table_pcc_check(
     cfg = table.config(config_id)
     layer_rows = _dflash_layer_rows(table, config_id, slot_id)
     latent_dim = (cfg.chunk_size_bytes // _BFP8_TILE_BYTES) * 32
+    snapshot = cfg.tensor_type == ttnn.experimental.disaggregation.KvChunkTensorType.Snapshot
+    window = int(cfg.max_sequence_length)
+    start = max(0, real_len - window) if snapshot else 0
+    # A snapshot has already evicted its prefix. Clamping to a shorter golden would compare
+    # different absolute positions even if the two tensors happened to have the same length.
     golden = _load_golden_latent(
-        Path(golden_dir), num_layers=len(layer_rows), latent_dim=latent_dim, out_len=real_len, clamp=True
+        Path(golden_dir),
+        num_layers=len(layer_rows),
+        latent_dim=latent_dim,
+        out_len=real_len,
+        clamp=not snapshot,
+        start=start,
     )
     cmp_len = golden.shape[1]
     read_len = ((cmp_len + _KV_BLOCK_TOKENS - 1) // _KV_BLOCK_TOKENS) * _KV_BLOCK_TOKENS
     if read_len > cfg.max_sequence_length:
         raise RuntimeError(f"drafter latent max_sequence_length {cfg.max_sequence_length} < {read_len} to read")
+    order = _snapshot_indices(real_len, window) if snapshot else slice(0, cmp_len)
     if read_config_slice_masked is not None:
         actual_layers, golden_layers = [], []
         for idx, layer in enumerate(layer_rows):
             rows, avail = read_config_slice_masked(config_id, layer, slot_id, read_len, latent_dim)
-            rows = rows[:cmp_len].float()
-            avail = avail[:cmp_len]
+            rows = rows[order].float()
+            avail = avail[order]
             if not bool(avail.any()):
                 raise RuntimeError(
                     f"drafter latent layer {layer}: none of {cmp_len} rows lie on this host's chips, nothing to score"
@@ -588,7 +625,7 @@ def dflash_latent_table_pcc_check(
         golden = torch.stack(golden_layers)
     else:
         actual = torch.stack(
-            [read_config_slice(config_id, layer, slot_id, read_len, latent_dim)[:cmp_len] for layer in layer_rows]
+            [read_config_slice(config_id, layer, slot_id, read_len, latent_dim)[order] for layer in layer_rows]
         ).float()
     c_kv_rank = _resolve_mla_kv_lora_rank(latent_dim, kv_lora_rank)
     failures: list = []
@@ -596,9 +633,11 @@ def dflash_latent_table_pcc_check(
     min_pcc = min(worst.values())
     if failures:
         logger.error(
-            f"[dflash-pcc] slot {slot_id}: drafter latent over [0,{cmp_len}) below {threshold}: "
+            f"[dflash-pcc] slot {slot_id}: drafter latent over [{start},{start + cmp_len}) below {threshold}: "
             + "; ".join(failures[:8])
         )
     else:
-        logger.success(f"[dflash-pcc] slot {slot_id} drafter latent over [0,{cmp_len}) PASSED: min PCC {min_pcc:.6f}")
+        logger.success(
+            f"[dflash-pcc] slot {slot_id} drafter latent over [{start},{start + cmp_len}) PASSED: min PCC {min_pcc:.6f}"
+        )
     return min_pcc

@@ -1708,11 +1708,11 @@ def _write_pcc_verdict(
 def _dflash_caches_are_local(kv_table, device_map: dict, *, slot_id: int) -> bool:
     """Whether this host owns the DFlash drafter caches the table describes.
 
-    The drafter is built on ONE rank (the KV tail), so its caches live on ONE host, but every rank sees
-    its configs because the table is shared. ``read_dram_umd`` is local-PCIe only, so a rank elsewhere
+    The KV tail may span two hosts. Sharded caches can publish rows on both hosts, while a snapshot
+    publishes a single replica. ``read_dram_umd`` is local-PCIe only, so a rank elsewhere
     would resolve a chip it cannot read and abort inside umd_dram_reader
     (``TT_FATAL: it != uid_to_chip.end()``) rather than skip. Probing one config is enough: all of them
-    describe the drafter's caches (K and V, or the one MLA latent) on the same host.
+    describe the drafter's caches (K and V, or the one MLA latent) on the same stage.
 
     The KVPE reader has the equivalent behaviour inline (``except KeyError: continue`` per layer); the
     drafter needs it hoisted because its reader checks every (layer, head) as one unit.
@@ -1736,6 +1736,42 @@ def _dflash_caches_are_local(kv_table, device_map: dict, *, slot_id: int) -> boo
         except KeyError:
             continue
     return False
+
+
+def _dflash_snapshot_probe(table) -> tuple[int, int] | None:
+    """Optional untimed prompt for CI. Its slot must survive the measured request until all ranks read it."""
+    tokens = int(os.environ.get("PREFILL_DFLASH_PCC_TOKENS", "0"))
+    if not tokens or table is None:
+        return None
+    cfg = table.config(table.config_id_of("dflash_latent"))
+    if cfg.tensor_type != ttnn.experimental.disaggregation.KvChunkTensorType.Snapshot:
+        return None
+    if not 0 < tokens <= MAX_SEQ_LEN:
+        raise ValueError(f"Invalid PREFILL_DFLASH_PCC_TOKENS={tokens} for max sequence length {MAX_SEQ_LEN}")
+    return int(cfg.num_slots) - 1, tokens
+
+
+def _warmup_pushes(cfg, kv_table, slot_traces, pools_by_trace) -> list[ChunkPush]:
+    """Preserve a snapshot in a spare slot when the timed request will evict the golden rows."""
+    warmup_chunks = int(os.environ.get("PREFILL_PRODUCER_WARMUP_CHUNKS", "0"))
+    warmup = [
+        ChunkPush(0, cidx, cidx * CHUNK_SIZE, (cidx + 1) * CHUNK_SIZE, warmup_chunks * CHUNK_SIZE)
+        for cidx in range(warmup_chunks)
+    ]
+    probe = _dflash_snapshot_probe(kv_table)
+    if probe is not None:
+        slot, tokens = probe
+        if slot < cfg.num_users or FORWARD_CHUNKS != 1:
+            raise ValueError("DFlash snapshot PCC requires a spare slot and one chunk per forward")
+        slot_traces[slot] = slot_traces[0]
+        if len(pools_by_trace[slot_traces[slot]]) < tokens:
+            raise ValueError("DFlash snapshot PCC prompt exceeds the loaded token pool")
+        logger.info(f"[producer] preserving DFlash snapshot for {tokens} tokens on slot {slot}")
+        warmup.extend(
+            ChunkPush(slot, idx, start, min(start + CHUNK_SIZE, tokens), tokens)
+            for idx, start in enumerate(range(0, tokens, CHUNK_SIZE))
+        )
+    return warmup
 
 
 def _verify_resident_slots(
@@ -1778,6 +1814,7 @@ def _verify_resident_slots(
     min_pcc_overall = 1.0
     per_cache = {}
     min_dflash_overall = None
+    probe = _dflash_snapshot_probe(kv_table) if check_dflash else None
     checked = 0
     failures = []
     dflash_failures = []
@@ -1800,11 +1837,12 @@ def _verify_resident_slots(
         }
         if below:
             failures.append((slot_id, real_len, min(below.values())))
-        if check_dflash:
+        if check_dflash and (probe is None or slot_id == 0):
+            draft_slot, draft_len = probe or (slot_id, real_len)
             dflash_pcc = dflash_kv_table_pcc_check(
                 kv_table,
-                slot_id,
-                real_len,
+                draft_slot,
+                draft_len,
                 read_config_slice=read_dflash_slice,
                 read_config_slice_masked=read_dflash_slice_masked,
                 golden_dir=os.environ.get("PREFILL_DFLASH_GOLDEN_KV_DIR") or ADAPTER.dflash_golden_default,
@@ -1814,7 +1852,7 @@ def _verify_resident_slots(
             if dflash_pcc is not None:
                 min_dflash_overall = dflash_pcc if min_dflash_overall is None else min(min_dflash_overall, dflash_pcc)
                 if dflash_pcc < dflash_threshold:
-                    dflash_failures.append((slot_id, real_len, dflash_pcc))
+                    dflash_failures.append((draft_slot, draft_len, dflash_pcc))
 
     dflash_field = "" if min_dflash_overall is None else f" min_dflash_pcc={min_dflash_overall:.6f}"
     per_cache_field = "".join(f" {cache}_pcc={value:.6f}" for cache, value in per_cache.items())
@@ -2083,18 +2121,14 @@ def main() -> None:
         on_chunk_complete=lambda key, cov: retire_clock.on_retire(key, time.perf_counter()),
     )
     try:
-        warmup_chunks = int(os.environ.get("PREFILL_PRODUCER_WARMUP_CHUNKS", "0"))
-        if warmup_chunks > 0:
-            logger.info(f"[producer] warmup: {warmup_chunks} throwaway chunk(s) on slot 0 (not timed, not verified)")
+        warmup = _warmup_pushes(cfg, kv_table, slot_traces, pools_by_trace)
+        if warmup:
+            logger.info(f"[producer] warmup: {len(warmup)} untimed chunk(s)")
             retire_clock.warmup = True
-            warmup = [
-                ChunkPush(0, cidx, cidx * CHUNK_SIZE, (cidx + 1) * CHUNK_SIZE, warmup_chunks * CHUNK_SIZE)
-                for cidx in range(warmup_chunks)
-            ]
-            for i in range(0, warmup_chunks, FORWARD_CHUNKS):
+            for i in range(0, len(warmup), FORWARD_CHUNKS):
                 push_forward(warmup[i : i + FORWARD_CHUNKS])
             service.barrier()
-            wait_for_layer_completions(drain, chunk_layers * warmup_chunks)
+            wait_for_layer_completions(drain, chunk_layers * len(warmup))
             retire_clock.warmup = False
             logger.info("[producer] warmup complete; starting the measured request")
 
@@ -2102,7 +2136,7 @@ def main() -> None:
         service.barrier()
         # One completion per layer per chunk; chunk_layers is what the runner emits (KV-writing layers plus
         # MTP/DFlash extras), not NUM_LAYERS. The count is cumulative, so it includes the warm-up.
-        expected_completions = chunk_layers * (max(warmup_chunks, 0) + stats.total_chunks)
+        expected_completions = chunk_layers * (len(warmup) + stats.total_chunks)
         received_completions = wait_for_layer_completions(drain, expected_completions)
     finally:
         if drain is not None:

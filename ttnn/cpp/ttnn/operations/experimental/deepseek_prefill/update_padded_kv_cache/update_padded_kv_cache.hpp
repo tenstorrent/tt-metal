@@ -94,7 +94,8 @@ ttnn::Tensor write_sliding_window_kv_cache(
     uint32_t layer_idx,
     uint32_t num_layers,
     uint32_t kv_actual_global,
-    uint32_t valid_global);
+    uint32_t valid_global,
+    uint32_t sp_factor = 1);
 
 ttnn::Tensor write_sliding_window_kv_cache(
     const ttnn::Tensor& cache,
@@ -103,7 +104,8 @@ ttnn::Tensor write_sliding_window_kv_cache(
     const ttnn::Tensor& kv_actual_global,
     const ttnn::Tensor& valid_global,
     uint32_t layer_idx,
-    uint32_t num_layers);
+    uint32_t num_layers,
+    uint32_t sp_factor = 1);
 
 }  // namespace ttnn::operations::experimental::deepseek_prefill::update_padded_kv_cache
 

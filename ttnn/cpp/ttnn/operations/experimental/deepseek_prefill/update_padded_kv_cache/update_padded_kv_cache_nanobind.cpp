@@ -213,11 +213,13 @@ void bind_write_sliding_window_kv_cache(nb::module_& mod) {
             and ``valid_global % 32 != 0``, the shared boundary tile is spliced bit-exact in bfloat8_b so
             neither older in-window tokens nor newer tokens are clobbered. In place: returns ``cache``.
 
+            Use sp_factor=1 for natural token order. For an SP all-gather of rotated prefill rows,
+            pass the number of gathered shards so a mid-chunk resume is mapped back to token order.
             Supports both scalar (eager) and 1-element uint32 DRAM tensor (traceable) metadata overloads.
         )doc",
         // Scalar form (eager).
         ttnn::overload_t(
-            nb::overload_cast<const Tensor&, const Tensor&, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t>(
+            nb::overload_cast<const Tensor&, const Tensor&, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t>(
                 &write_sliding_window_kv_cache),
             nb::arg("cache").noconvert(),
             nb::arg("input").noconvert(),
@@ -225,7 +227,8 @@ void bind_write_sliding_window_kv_cache(nb::module_& mod) {
             nb::arg("layer_idx"),
             nb::arg("num_layers"),
             nb::arg("kv_actual_global"),
-            nb::arg("valid_global")),
+            nb::arg("valid_global"),
+            nb::arg("sp_factor") = 1),
         // Tensor form (traceable).
         ttnn::overload_t(
             nb::overload_cast<
@@ -235,6 +238,7 @@ void bind_write_sliding_window_kv_cache(nb::module_& mod) {
                 const Tensor&,
                 const Tensor&,
                 uint32_t,
+                uint32_t,
                 uint32_t>(&write_sliding_window_kv_cache),
             nb::arg("cache").noconvert(),
             nb::arg("input").noconvert(),
@@ -242,7 +246,8 @@ void bind_write_sliding_window_kv_cache(nb::module_& mod) {
             nb::arg("kv_actual_global").noconvert(),
             nb::arg("valid_global").noconvert(),
             nb::arg("layer_idx"),
-            nb::arg("num_layers")));
+            nb::arg("num_layers"),
+            nb::arg("sp_factor") = 1));
 }
 
 }  // namespace ttnn::operations::experimental::deepseek_prefill::update_padded_kv_cache::detail

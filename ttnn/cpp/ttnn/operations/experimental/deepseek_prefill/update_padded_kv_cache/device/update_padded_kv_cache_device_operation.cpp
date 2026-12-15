@@ -1020,6 +1020,16 @@ void validate_ring_structure(const RingOp::operation_attributes_t& args, const R
         "write_sliding_window_kv_cache requires bfloat8_b tensors (got cache={}, input={})",
         cache.dtype(),
         input.dtype());
+    for (const auto* tensor : {&cache, &input}) {
+        const auto tile = tensor->tensor_spec().tile();
+        TT_FATAL(
+            tile.get_height() == TILE_HEIGHT && tile.get_width() == TILE_WIDTH && !tile.get_transpose_within_face() &&
+                !tile.get_transpose_of_faces(),
+            "write_sliding_window_kv_cache requires standard 32x32 tiles in ordinary face order");
+        TT_FATAL(
+            tensor->logical_shape() == tensor->padded_shape(),
+            "write_sliding_window_kv_cache requires unpadded tensors");
+    }
     const auto& cshape = cache.padded_shape();
     const auto& ishape = input.padded_shape();
     TT_FATAL(cshape.rank() == 4 && cshape[1] == 1, "cache must be [entries, 1, ring_size, width], got {}", cshape);
@@ -1040,6 +1050,10 @@ void validate_ring_structure(const RingOp::operation_attributes_t& args, const R
         args.layer_idx,
         args.num_layers,
         cshape[0]);
+    TT_FATAL(
+        args.sp_factor > 0 && (ishape[-2] / TILE_HEIGHT) % args.sp_factor == 0,
+        "input tile rows must divide evenly across {} SP shards",
+        args.sp_factor);
     const bool has_slot = tensor_args.slot_idx.has_value();
     const bool has_actual = tensor_args.kv_actual_global.has_value();
     const bool has_valid = tensor_args.valid_global.has_value();
@@ -1057,6 +1071,10 @@ void validate_ring_runtime(const RingOp::operation_attributes_t& args, const Rin
         validate_kv_cache_metadata_tensor(*tensor_args.kv_actual_global, cache, meta_mem, "kv_actual_global");
         validate_kv_cache_metadata_tensor(*tensor_args.valid_global, cache, meta_mem, "valid_global");
     } else {
+        TT_FATAL(
+            args.valid_global >= args.kv_actual_global &&
+                args.valid_global - args.kv_actual_global <= tensor_args.input.logical_shape()[-2],
+            "valid_global must be within the input chunk");
         const uint32_t num_slots = cache.padded_shape()[0] / args.num_layers;
         TT_FATAL(args.slot_idx < num_slots, "slot_idx {} out of range [0, {})", args.slot_idx, num_slots);
         TT_FATAL(
@@ -1078,6 +1096,8 @@ void RingOp::validate_on_program_cache_miss(const operation_attributes_t& args, 
 }
 
 void RingOp::validate_on_program_cache_hit(const operation_attributes_t& args, const tensor_args_t& tensor_args) {
+    // Tile geometry and face order are absent from the program hash.
+    validate_ring_structure(args, tensor_args);
     validate_ring_runtime(args, tensor_args);
 }
 
@@ -1103,6 +1123,7 @@ ttsl::hash::hash_t RingOp::compute_program_hash(const operation_attributes_t& ar
     return tt::tt_metal::operation::hash_operation<RingOp>(
         args.layer_idx,
         args.num_layers,
+        args.sp_factor,
         has_meta,
         cache.dtype(),
         cache.layout(),
@@ -1169,7 +1190,13 @@ tt::tt_metal::ProgramDescriptor RingOp::ProgramFactory::create_descriptor(
     kernel.source_type = KernelDescriptor::SourceType::FILE_PATH;
     kernel.core_ranges = all_cores;
     kernel.config = ReaderConfigDescriptor{};
-    kernel.compile_time_args = {kRingSrcCbIndex, kRingDstCbIndex, has_meta ? 1u : 0u, kRingMetaCbIndex};
+    kernel.compile_time_args = {
+        kRingSrcCbIndex,
+        kRingDstCbIndex,
+        has_meta ? 1u : 0u,
+        kRingMetaCbIndex,
+        args.sp_factor,
+        cache.padded_shape()[0] / args.num_layers};
     TensorAccessorArgs(input.buffer()).append_to(kernel.compile_time_args);
     TensorAccessorArgs(cache.buffer()).append_to(kernel.compile_time_args);
     if (has_meta) {
@@ -1284,7 +1311,8 @@ ttnn::Tensor write_sliding_window_kv_cache(
     uint32_t kv_actual_global,
     uint32_t valid_global,
     uint32_t layer_idx,
-    uint32_t num_layers) {
+    uint32_t num_layers,
+    uint32_t sp_factor) {
     using OperationType = ttnn::operations::experimental::deepseek_prefill::update_padded_kv_cache::
         WriteSlidingWindowKvCacheDeviceOperation;
     auto attrs = OperationType::operation_attributes_t{
@@ -1293,6 +1321,7 @@ ttnn::Tensor write_sliding_window_kv_cache(
         .valid_global = valid_global,
         .layer_idx = layer_idx,
         .num_layers = num_layers,
+        .sp_factor = sp_factor,
     };
     auto tensor_args = OperationType::tensor_args_t{
         .cache = cache,

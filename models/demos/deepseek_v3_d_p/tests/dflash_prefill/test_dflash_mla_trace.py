@@ -8,7 +8,7 @@ Production prefill runs ``TtDFlashMlaDrafter.tap()`` and ``forward(metadata=...)
 verifier trace using on-device uint32 metadata scalars ``(slot_idx, actual_start, actual_end)``. This runs
 the identical 3-chunk sequence (with slot 1 of 2, changing offsets, and a partial final chunk) twice against
 two separate bank-aligned latent caches: once eager with host scalars, once captured and replayed with
-refreshed metadata tensors, across both TP-replicated and TP-deduped caches. The two caches must be
+refreshed metadata tensors, across TP-replicated, TP-deduped and sliding-window caches. The two caches must be
 BIT-IDENTICAL (0 differing elements).
 
     MESH_DEVICE=8x4 pytest models/demos/deepseek_v3_d_p/tests/dflash_prefill/test_dflash_mla_trace.py -svv
@@ -23,11 +23,17 @@ from models.demos.deepseek_v3_d_p.reference.deepseek_v3_config import DeepSeekV3
 from models.demos.deepseek_v3_d_p.reference.dflash_prefill.mla_latent import synthetic_prefill_state_dict
 from models.demos.deepseek_v3_d_p.tests.dflash_prefill.test_dflash_mla import _bank_aligned_cache_seq
 from models.demos.deepseek_v3_d_p.tests.fabric_profiles import torus_x_device_params, torus_xy_device_params
-from models.demos.deepseek_v3_d_p.tt.dflash_prefill.dflash_drafter_config import kimi_k3_dflash2_mla_config
+from models.demos.deepseek_v3_d_p.tt.dflash_prefill.dflash_drafter_config import (
+    kimi_k3_1_dflash2_mla_config,
+    kimi_k3_dflash2_mla_config,
+)
 from models.demos.deepseek_v3_d_p.tt.dflash_prefill.tt_dflash_mla_drafter import TtDFlashMlaDrafter
 from models.demos.deepseek_v3_d_p.tt.tt_ccl import per_axis_topology
 from models.demos.deepseek_v3_d_p.utils.chunk_config import PREFILL_CHUNK_TOKENS
-from models.demos.deepseek_v3_d_p.utils.kv_cache_utils import allocate_dflash_mla_kv_cache
+from models.demos.deepseek_v3_d_p.utils.kv_cache_utils import (
+    allocate_dflash_mla_kv_cache,
+    allocate_dflash_mla_sliding_window_kv_cache,
+)
 
 TRACE_REGION_SIZE = 64 * 1024 * 1024
 
@@ -50,7 +56,7 @@ def _raw_device_shards(cache) -> list[torch.Tensor]:
 
 
 @pytest.mark.timeout(0)
-@pytest.mark.parametrize("tp_shard_kv", [False, True], ids=["tp-replicated", "tp-dedup"])
+@pytest.mark.parametrize("cache_mode", ["tp-replicated", "tp-dedup", "snapshot"])
 @pytest.mark.parametrize(
     "mesh_device, device_params, num_links, chunk_global",
     [
@@ -79,10 +85,12 @@ def _raw_device_shards(cache) -> list[torch.Tensor]:
     ],
     indirect=["mesh_device", "device_params"],
 )
-def test_dflash_mla_finalize_trace_matches_eager(mesh_device, device_params, num_links, chunk_global, tp_shard_kv):
+def test_dflash_mla_finalize_trace_matches_eager(mesh_device, device_params, num_links, chunk_global, cache_mode):
     """Taps + MLA latent finalize captured with device metadata must match eager bit-exactly on every chip."""
     topology = per_axis_topology(device_params["fabric_config"])[1]
-    cfg = kimi_k3_dflash2_mla_config()
+    snapshot = cache_mode == "snapshot"
+    tp_shard_kv = cache_mode != "tp-replicated"
+    cfg = kimi_k3_1_dflash2_mla_config() if snapshot else kimi_k3_dflash2_mla_config()
     sd = synthetic_prefill_state_dict(cfg)
     mesh_shape = tuple(mesh_device.shape)
     sp_axis, tp_axis = 0, 1
@@ -107,6 +115,7 @@ def test_dflash_mla_finalize_trace_matches_eager(mesh_device, device_params, num
         num_links=num_links,
         topology=topology,
         tp_shard_kv=tp_shard_kv,
+        sliding_window=cfg.uniform_sliding_window if snapshot else None,
     )
 
     mapper = ttnn.ShardTensor2dMesh(mesh_device, mesh_shape=mesh_shape, dims=(2, 3))
@@ -126,6 +135,10 @@ def test_dflash_mla_finalize_trace_matches_eager(mesh_device, device_params, num
         )
 
     def alloc_cache():
+        if snapshot:
+            return allocate_dflash_mla_sliding_window_kv_cache(
+                mesh_device, cfg, cfg.uniform_sliding_window, num_users=num_users
+            )
         return allocate_dflash_mla_kv_cache(
             mesh_device,
             cfg,
@@ -199,6 +212,8 @@ def test_dflash_mla_finalize_trace_matches_eager(mesh_device, device_params, num
     assert total_written > 0, "the traced MLA pass wrote nothing at all"
 
     for chip_idx, (a, b) in enumerate(zip(eager_shards, traced_shards)):
+        if snapshot:
+            assert torch.equal(b, traced_shards[0]), f"snapshot differs on chip {chip_idx}"
         diff = (a != b).sum().item()
         assert diff == 0, (
             f"chip {chip_idx} traced MLA finalize != eager (tp_shard_kv={tp_shard_kv}): {diff} of {a.numel()} "

@@ -868,8 +868,7 @@ class MultirankPccHarnessTests(unittest.TestCase):
                 self.assertFalse([r for r in records if r["kind"] in ("runner", "producer")])
 
     def test_kimi_k3_1_dflash_sc4_rr_and_refusals(self):
-        """kimi_k3_1 --variant dflash runs on 4x4 SC4 configs (sc4, sc4_rr) with kimi_k3_1_dflash.json (58 users)
-        and refuses sc1 / 8x4 configs before launch."""
+        """Only the calibrated sc4_rr layout may launch the K3.1 DFlash2 CI leg."""
         result, records = self.run_harness(
             "kimi_k3_1", config="sc4_rr", hosts=self.SC4_HOSTS, args=["--variant", "dflash"]
         )
@@ -881,8 +880,27 @@ class MultirankPccHarnessTests(unittest.TestCase):
         producer = self.one_record(records, "producer")["env"]
         self.assertIn("DFLASH_HF_MODEL", producer)
         self.assertEqual(producer["PREFILL_DFLASH_PCC"], "0.85")
+        self.assertEqual(producer["PREFILL_DFLASH_PCC_TOKENS"], "8192")
         self.assertEqual(len([r for r in records if r["kind"] == "dflash_table_check"]), 1)
         self.assertIn("PCC GATE PASS", result.stdout)
+        cold, launches = self.run_harness(
+            "kimi_k3_1",
+            config="sc4",
+            hosts=self.SC4_HOSTS,
+            args=["--variant", "dflash"],
+            extra_env={"PREFILL_REQUIRE_BASELINE": None},
+        )
+        self.assertEqual(cold.returncode, 2)
+        self.assertIn("sc4_dflash has no baseline", cold.stderr)
+        self.assertFalse([r for r in launches if r["kind"] in ("runner", "producer")])
+        calibration, _ = self.run_harness(
+            "kimi_k3_1",
+            config="sc4",
+            hosts=self.SC4_HOSTS,
+            args=["--variant", "dflash"],
+            extra_env={"PREFILL_REQUIRE_BASELINE": "0"},
+        )
+        self.assertEqual(calibration.returncode, 0, calibration.stdout + calibration.stderr)
         for config in ("sc1", "sc1_8x4", "sc4_8x4"):
             with self.subTest(config=config):
                 bad, bad_records = self.run_harness(

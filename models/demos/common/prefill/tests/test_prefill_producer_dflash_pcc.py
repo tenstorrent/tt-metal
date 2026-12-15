@@ -178,3 +178,103 @@ def test_dflash_latent_table_pcc_skips_gqa_golden_dir(tmp_path):
         )
         is None
     )
+
+
+@pytest.mark.parametrize("end", [17, 64, 101])
+@pytest.mark.parametrize("masked", [False, True])
+def test_dflash_snapshot_scores_only_resident_suffix(tmp_path, monkeypatch, expect_error, end, masked):
+    from models.demos.deepseek_v3_d_p.tt.dflash_prefill.dflash_kv_validation import (
+        dflash_latent_table_pcc_check,
+        read_slot_dflash_latent,
+    )
+
+    disagg = ttnn.experimental.disaggregation
+    cfg = disagg.KvChunkAddressTableConfig()
+    cfg.num_slots, cfg.num_layers = 2, 2
+    cfg.max_sequence_length, cfg.chunk_n_tokens, cfg.chunk_size_bytes = 64, 32, 19584
+    cfg.tensor_type = disagg.KvChunkTensorType.Snapshot
+    table = disagg.KvChunkAddressTable({"dflash_latent": cfg})
+    location = disagg.KvCacheLocation()
+    location.device_group_index = table.add_device_group([ttnn.FabricNodeId(ttnn.MeshId(0), 0)])
+    location.noc_addr, location.size_bytes = 0x1000, 19584
+    for layer in range(2):
+        for pos in (0, 32):
+            table.set(layer, pos, 1, location, 0)
+
+    monkeypatch.setenv("PREFILL_DFLASH_PCC_TOKENS", str(end))
+    monkeypatch.setattr(prefill_producer, "MAX_SEQ_LEN", 256, raising=False)
+    monkeypatch.setattr(prefill_producer, "CHUNK_SIZE", 32, raising=False)
+    monkeypatch.setattr(prefill_producer, "FORWARD_CHUNKS", 1, raising=False)
+    monkeypatch.setenv("PREFILL_PRODUCER_WARMUP_CHUNKS", "1")
+    traces = {0: tmp_path}
+    pushes = prefill_producer._warmup_pushes(SimpleNamespace(num_users=1), table, traces, {tmp_path: range(256)})
+    assert traces[1] == traces[0]
+    assert [(p.slot_id, p.actual_start, p.actual_end) for p in pushes] == [
+        (0, 0, 32),
+        *((1, i, min(i + 32, end)) for i in range(0, end, 32)),
+    ]
+    with expect_error(ValueError, "spare slot"):
+        prefill_producer._warmup_pushes(SimpleNamespace(num_users=2), table, traces, {tmp_path: range(256)})
+
+    golden = torch.randn(2, end, 576, generator=torch.Generator().manual_seed(21))
+    save_file({"latent_cache": golden}, tmp_path / "latent_cache.safetensors")
+    cache = torch.full((4, 1, 64, 576), torch.nan)
+    ring = cache[2:, 0]
+    for pos in range(end):
+        ring[:, pos % 64] = golden[:, pos]
+
+    monkeypatch.setattr(ttnn, "get_device_tensors", lambda t: [t])
+    monkeypatch.setattr(ttnn, "slice", lambda t, lo, hi, **kw: t[lo[0] : hi[0]])
+    monkeypatch.setattr(ttnn, "to_torch", lambda t: t)
+    actual = read_slot_dflash_latent(
+        SimpleNamespace(shape=(4, 4)),
+        cache,
+        chunk_size_global=2560,
+        num_layers=2,
+        slot_id=1,
+        out_len=end,
+        sliding_window=64,
+    )
+    assert torch.equal(actual, golden[:, -64:])
+
+    def read(config, layer, slot, length, width):
+        assert (config, slot, width) == (0, 1, 576)
+        assert length == (32 if end < 32 else 64)
+        rows = ring[layer, :length]
+        if masked:
+            avail = torch.arange(length) % 3 != 0
+            return rows.masked_fill(~avail[:, None], torch.nan), avail
+        return rows
+
+    def score(real_len):
+        return dflash_latent_table_pcc_check(
+            table,
+            slot_id=1,
+            real_len=real_len,
+            read_config_slice=read,
+            read_config_slice_masked=read if masked else None,
+            threshold=0.99,
+            golden_dir=tmp_path,
+        )
+
+    def verify_probe():
+        # The verifier still checks the measured slot. The drafter's golden ends before that request does.
+        monkeypatch.setattr(prefill_producer, "ADAPTER", get_adapter("kimi_k3_1"))
+        monkeypatch.setattr(prefill_producer, "_read_device_map", lambda *args, **kw: {0: 0})
+        monkeypatch.setattr(prefill_producer, "_resolve_unique_id", lambda *args: 0)
+        monkeypatch.setattr(prefill_producer, "_read_slot_kv_and_check_pcc", lambda *args, **kw: {"target": 1.0})
+        monkeypatch.setattr(prefill_producer, "_read_kv_slice_masked", lambda table, devices, *args: read(*args[:-1]))
+        monkeypatch.setenv("PREFILL_DFLASH_GOLDEN_KV_DIR", str(tmp_path))
+        monkeypatch.setenv("PREFILL_PCC_SUMMARY_DIR", str(tmp_path))
+        stats = SimpleNamespace(resident={0: SimpleNamespace(real_len=256)})
+        return prefill_producer._verify_resident_slots(table, stats, 0.99, {0: tmp_path})
+
+    assert score(end) > 0.999
+    if masked:
+        assert verify_probe()
+    ring[-1, :, 512:].neg_()
+    assert score(end) < 0.99
+    if masked:
+        assert not verify_probe()
+    with expect_error(ValueError, "need positions"):
+        score(end + 64)

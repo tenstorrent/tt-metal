@@ -630,15 +630,13 @@ class TtPrefillRuntime:
             path, dcfg, drafter_cls, owned_target_layer_ids=owned
         )
         state_dict = (
-            {}
+            None
             if cache_complete
             else load_drafter_state_dict(
                 path, build_kv_tail=self.config.is_last_rank, attention_mode=dcfg.attention_mode
             )
         )
-        # The drafter's context cache and rope table span the FULL per-user sequence, like the verifier's
-        # kvpe cache: chunked prefill writes chunk c at global offset actual_start, and multi-turn resumes a
-        # slot mid-sequence, so neither can be expressed by a chunk_size-deep cache (issue #50725).
+        # RoPE uses global positions even when the context cache is a fixed-size ring.
         dflash_seq = self.config.max_seq_len
         drafter_kwargs = dict(
             sp_axis=self.config.sp_axis,
@@ -659,6 +657,7 @@ class TtPrefillRuntime:
                 dcfg,
                 state_dict=state_dict,
                 tp_shard_kv=self._dflash_tp_shard_kv(),
+                sliding_window=self._dflash_sliding_window(dcfg),
                 **drafter_kwargs,
             )
         else:
@@ -675,7 +674,7 @@ class TtPrefillRuntime:
 
         # Only the last rank finalizes the drafter KV → allocate the caller-owned context caches it fills.
         if self.config.is_last_rank and dcfg.is_mla:
-            ring_window = self._dflash_sliding_window(dcfg)
+            ring_window = self.drafter.sliding_window
             if ring_window is not None:
                 self._dflash_latent_cache = allocate_dflash_mla_sliding_window_kv_cache(
                     self.mesh_device,
@@ -705,14 +704,16 @@ class TtPrefillRuntime:
 
     @staticmethod
     def _dflash_checkpoint_key(ckpt_path: str) -> str:
-        """Short deterministic hash identifying a drafter checkpoint (config.json + safetensors files/sizes)."""
+        """Hash the config and weights. Two training revisions can have identical file sizes."""
         root = Path(ckpt_path)
         h = hashlib.sha256()
         cfg_file = root / "config.json"
         if cfg_file.is_file():
             h.update(cfg_file.read_bytes())
-        for sf in sorted(root.glob("*.safetensors")):
-            h.update(f"{sf.name}:{sf.stat().st_size}\n".encode())
+        # The drafter loader consumes only model.safetensors. Stream it to bound host memory.
+        with (root / "model.safetensors").open("rb") as weights:
+            for block in iter(lambda: weights.read(4 * 1024 * 1024), b""):
+                h.update(block)
         return h.hexdigest()[:16]
 
     def _resolve_dflash_weight_cache(
@@ -2913,7 +2914,7 @@ class TtPrefillRuntime:
             latent_dim=dcfg.latent_dim,
             stage_layout=latent_layout,
             tp_deduped=self._dflash_tp_shard_kv(),
-            sliding_window=self._dflash_sliding_window(dcfg),
+            sliding_window=self.drafter.sliding_window,
         )
         return stage_layouts, None, spec, dflash_first_layer
 
@@ -3041,6 +3042,7 @@ class TtPrefillRuntime:
                 chunk_size_global=self.config.chunk_size,
                 num_layers=dcfg.num_hidden_layers,
                 kv_lora_rank=dcfg.kv_lora_rank,
+                sliding_window=self.drafter.sliding_window,
                 slot_id=slot_id,
                 out_len=out_len,
                 golden_dir=golden_dir,

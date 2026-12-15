@@ -684,7 +684,7 @@
         python3 -m pytest models/demos/deepseek_v3_d_p/tests/dflash_prefill/test_dflash_trace.py -vvv --tb=short
         python3 -m pytest models/demos/deepseek_v3_d_p/tests/dflash_prefill/test_dflash.py::test_dflash_golden_pcc -vvv --tb=short
         # DFlash2 (MLA) latent context cache: synthetic weights, so no checkpoint or golden is needed.
-        python3 -m pytest models/demos/deepseek_v3_d_p/tests/dflash_prefill/test_dflash_mla_host.py models/demos/deepseek_v3_d_p/tests/test_kv_chunk_table.py::test_dflash_latent_forwards_non_default_chunk_size_global -vvv --tb=short
+        python3 -m pytest models/demos/deepseek_v3_d_p/tests/dflash_prefill/test_dflash_mla_host.py models/demos/common/prefill/tests/test_prefill_producer_dflash_pcc.py models/demos/deepseek_v3_d_p/tests/test_kv_chunk_table.py::test_dflash_latent_forwards_non_default_chunk_size_global -vvv --tb=short
         python3 -m pytest models/demos/deepseek_v3_d_p/tests/dflash_prefill/test_dflash_mla.py -k "torus-xy-8x4" -vvv --tb=short --timeout=600
         python3 -m pytest models/demos/deepseek_v3_d_p/tests/dflash_prefill/test_dflash_mla_trace.py -k "torus-xy-8x4" -vvv --tb=short --timeout=600
       '
@@ -710,6 +710,7 @@
       timeout -k 2m 15m models/demos/deepseek_v3_d_p/tests/run_4x4_stage_tests.sh --half top -- \
         models/demos/deepseek_v3_d_p/tests/dflash_prefill/test_dflash_mla.py \
         models/demos/deepseek_v3_d_p/tests/dflash_prefill/test_dflash_mla_trace.py \
+        models/demos/deepseek_v3_d_p/tests/dflash_prefill/test_dflash_sliding_window_snapshot.py \
         -k "torus-x-4x4 and not chunk5120 and not chunk10240" -vvv --tb=short --timeout=600
     )
 

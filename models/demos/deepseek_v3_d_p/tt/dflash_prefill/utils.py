@@ -44,6 +44,21 @@ _TAIL_PROJ = {
 }
 
 
+def validate_drafter_weights(state_dict: dict, config: DFlashDrafterConfig, owned_targets: tuple, build_kv_tail: bool):
+    """Reject incomplete checkpoints before any rank-local tensor is converted or cached."""
+    required = {"fc.weight"} if owned_targets else set()
+    if build_kv_tail:
+        required.add("hidden_norm.weight")
+        required.update(
+            f"layers.{i}.self_attn.{name}.weight"
+            for i in range(config.num_hidden_layers)
+            for name in _TAIL_PROJ[config.attention_mode]
+        )
+    missing = sorted(required - state_dict.keys())
+    if missing:
+        raise KeyError(f"Missing drafter weights: {', '.join(missing)}")
+
+
 def load_drafter_state_dict(path: str, *, build_kv_tail: bool = True, attention_mode: str = "gqa") -> dict:
     """Load exactly the prefill-subset weights the device drafter consumes from
     ``$DFLASH_HF_MODEL/model.safetensors`` (see ``TtDFlashDrafter._load_weights``):

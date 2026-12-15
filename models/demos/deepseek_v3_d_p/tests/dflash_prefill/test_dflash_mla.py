@@ -33,6 +33,7 @@ from models.demos.deepseek_v3_d_p.reference.dflash_prefill.mla_latent import (
 from models.demos.deepseek_v3_d_p.tests.fabric_profiles import torus_x_device_params, torus_xy_device_params
 from models.demos.deepseek_v3_d_p.tt.dflash_prefill.dflash_drafter_config import (
     DFlashDrafterConfig,
+    kimi_k3_1_dflash2_mla_config,
     kimi_k3_dflash2_mla_config,
 )
 from models.demos.deepseek_v3_d_p.tt.dflash_prefill.dflash_kv_validation import read_slot_dflash_latent
@@ -40,7 +41,10 @@ from models.demos.deepseek_v3_d_p.tt.dflash_prefill.tt_dflash_mla_drafter import
 from models.demos.deepseek_v3_d_p.tt.dflash_prefill.utils import load_drafter_state_dict
 from models.demos.deepseek_v3_d_p.tt.tt_ccl import per_axis_topology
 from models.demos.deepseek_v3_d_p.utils.chunk_config import PREFILL_CHUNK_TOKENS
-from models.demos.deepseek_v3_d_p.utils.kv_cache_utils import allocate_dflash_mla_kv_cache
+from models.demos.deepseek_v3_d_p.utils.kv_cache_utils import (
+    allocate_dflash_mla_kv_cache,
+    allocate_dflash_mla_sliding_window_kv_cache,
+)
 from models.demos.deepseek_v3_d_p.utils.prefill_summary_utils import emit_perf_metrics
 from tt_py_test_utils_common.utils_for_testing import comp_pcc
 
@@ -181,23 +185,19 @@ def _load_k31_dflash2(*, require_real: bool):
         return cfg, sd, True
     if require_real:
         pytest.skip(f"Kimi-K3.1 DFlash2 checkpoint not found (set DFLASH_HF_MODEL; default {K31_DFLASH2_DEFAULT})")
-    cfg = kimi_k3_dflash2_mla_config(
-        num_attention_heads=96,
-        block_size=5,
-        mask_token_id=163824,
-        target_layer_ids=(7, 23, 51, 67, 83, 91),
-    )
+    cfg = kimi_k3_1_dflash2_mla_config()
     return cfg, synthetic_prefill_state_dict(cfg), False
 
 
 @pytest.mark.timeout(0)
 @pytest.mark.parametrize(
-    "first_chunk, n_chunks",
+    "first_chunk, n_chunks, snapshot",
     [
-        pytest.param(0, 2, id="ctx5k-offset0"),
+        pytest.param(0, 2, False, id="ctx5k-offset0"),
+        pytest.param(0, 2, True, id="ctx5k-snapshot"),
         # Resumes at 51,200 tokens (past YaRN original_max_position_embeddings=32,768) to validate real-weight
         # long-context RoPE and deep bank-aligned cache offsets without paying CPU reference cost for 0..51200.
-        pytest.param(20, 22, id="ctx56k-resume51k"),
+        pytest.param(20, 22, False, id="ctx56k-resume51k"),
     ],
 )
 @pytest.mark.parametrize(
@@ -213,9 +213,12 @@ def _load_k31_dflash2(*, require_real: bool):
     ],
     indirect=["mesh_device", "device_params"],
 )
-def test_dflash_mla_k31_real_weights_4x4_pcc(mesh_device, device_params, num_links, first_chunk, n_chunks):
+def test_dflash_mla_k31_real_weights_4x4_pcc(mesh_device, device_params, num_links, first_chunk, n_chunks, snapshot):
     """Real Kimi-K3.1-Dflash2-Preview weights on the production 4x4 (SP=4, TP=4, chunk=2560, TP-deduped) stage."""
     cfg, sd, _ = _load_k31_dflash2(require_real=True)
+    window = cfg.uniform_sliding_window if snapshot else None
+    if snapshot:
+        assert window == 1024
     topology = per_axis_topology(device_params["fabric_config"])[1]
     start_pos = first_chunk * CHUNK_GLOBAL_4X4
     ctx_len = n_chunks * CHUNK_GLOBAL_4X4
@@ -237,8 +240,13 @@ def test_dflash_mla_k31_real_weights_4x4_pcc(mesh_device, device_params, num_lin
         num_links=num_links,
         topology=topology,
         tp_shard_kv=True,
+        sliding_window=window,
     )
-    cache = allocate_dflash_mla_kv_cache(mesh_device, cfg, cache_seq, num_users=1, tp_shard_kv=True, bank_aligned=True)
+    cache = (
+        allocate_dflash_mla_sliding_window_kv_cache(mesh_device, cfg, window)
+        if snapshot
+        else allocate_dflash_mla_kv_cache(mesh_device, cfg, cache_seq, num_users=1, tp_shard_kv=True, bank_aligned=True)
+    )
     for c in range(first_chunk, n_chunks):
         lo = c * CHUNK_GLOBAL_4X4
         _tap_chunk(mesh_device, drafter, cfg, taps, lo - start_pos, CHUNK_GLOBAL_4X4)
@@ -252,7 +260,12 @@ def test_dflash_mla_k31_real_weights_4x4_pcc(mesh_device, device_params, num_lin
         num_layers=cfg.num_hidden_layers,
         slot_id=0,
         out_len=ctx_len,
+        sliding_window=window,
     )
+    if snapshot:
+        assert drafter._latent_gathered is not None
+        _check(expected[:, -window:], actual, "k31-real-4x4-snapshot", kv_lora_rank=cfg.kv_lora_rank)
+        return
     if start_pos:
         assert actual[:, :start_pos].abs().max() == 0, "resume wrote below start_pos"
     _check(expected, actual[:, start_pos:], f"k31-real-4x4-off{start_pos}", kv_lora_rank=cfg.kv_lora_rank)
@@ -361,8 +374,10 @@ def test_dflash_mla_k31_4x4_perf(mesh_device, device_params, num_links, chunk_gl
         owned_target_layer_ids=tail_taps,
         build_kv_tail=True,
         tp_shard_kv=True,
+        sliding_window=cfg.uniform_sliding_window,
     )
-    cache = allocate_dflash_mla_kv_cache(mesh_device, cfg, ctx_len, num_users=1, tp_shard_kv=True, bank_aligned=True)
+    assert cfg.uniform_sliding_window == 1024
+    cache = allocate_dflash_mla_sliding_window_kv_cache(mesh_device, cfg, cfg.uniform_sliding_window)
 
     def _step_tail():
         tail_drafter.reset()
@@ -381,7 +396,7 @@ def test_dflash_mla_k31_4x4_perf(mesh_device, device_params, num_links, chunk_gl
         ),
         (
             f"kimi_k3_1_dflash2_tail_5l_4x4_chunk{chunk_global}",
-            f"Kimi-K3.1 DFlash2 Stage-7 2-tap + 5L tail perf (4x4, chunk={chunk_global}, traced)",
+            f"Kimi-K3.1 DFlash2 Stage-7 2-tap + 5L snapshot tail perf (4x4, chunk={chunk_global}, traced)",
             tail_samples,
         ),
     ):
