@@ -40,6 +40,10 @@ LAUNCH = (
     "to_layout",
     "fused_dyn_conv",
     "fused_draft_ring",
+    "fused_head_shuffle",
+    "fused_sdpa",
+    "addcmul",
+    "scaled_dot_product_attention",
 )
 VIEW = ("reshape",)
 
@@ -67,8 +71,14 @@ def count_fused_ops(cnt):
     """Count the launches of the fused ops (one generic_op program each) under the calling method, like the ttnn proxy does."""
     from models.demos.blackhole.qwen4_35b_a3b.ttnn.fused.draft_ring import DraftRingWrite
     from models.demos.blackhole.qwen4_35b_a3b.ttnn.fused.dyn_conv import DynConv
+    from models.demos.blackhole.qwen4_35b_a3b.ttnn.fused.head_shuffle import HeadShuffle
 
-    for cls, meth, name in ((DynConv, "apply", "fused_dyn_conv"), (DraftRingWrite, "write", "fused_draft_ring")):
+    for cls, meth, name in (
+        (DynConv, "apply", "fused_dyn_conv"),
+        (DraftRingWrite, "write", "fused_draft_ring"),
+        (HeadShuffle, "split", "fused_head_shuffle"),
+        (HeadShuffle, "merge", "fused_head_shuffle"),
+    ):
         orig = getattr(cls, meth)
 
         def w(self, *a, _o=orig, _n=name, **k):
@@ -76,6 +86,13 @@ def count_fused_ops(cnt):
             return _o(self, *a, **k)
 
         setattr(cls, meth, w)
+    sdpa = ttnn.transformer.scaled_dot_product_attention
+
+    def w_sdpa(*a, **k):
+        cnt.counts[(sys._getframe(1).f_code.co_name, "scaled_dot_product_attention")] += 1
+        return sdpa(*a, **k)
+
+    ttnn.transformer.scaled_dot_product_attention = w_sdpa
 
 
 def main(out, layers=2, fused=""):

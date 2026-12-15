@@ -4,6 +4,7 @@
 ``draft_ring_sim.py`` / ``draft_conv_sim.py`` on ttsim):
 
 * the op oracles (``reference_ring_write``, ``reference_apply``) against the host models they replace (``ring.HostRing`` slot writes, ``DraftMirror._conv_core`` in fp32 with ``conv_exact``);
+* ``head_shuffle`` split / merge: oracle properties (inverse pair, 8-row slabs) and the compile at tp 4 (4 heads) / tp 1 (16 heads); the stock SDPA the fused attention calls compiles at the real ring geometry;
 * the descriptors build and every kernel JIT-compiles at the REAL geometry (hidden 2048, conv_gs 16, ring 2080 x 128 per lane, B = 4 and 8).
 
 Run: env -u TT_VISIBLE_DEVICES python -m pytest --noconftest <this file>   (``PROGRAM`` holds g0/draft/config.json for the tiny mirror fixture)
@@ -32,6 +33,7 @@ from models.demos.blackhole.qwen4_35b_a3b.ttnn.draft.mirror import DraftMirror, 
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.draft.weights import load_raw, synth_draft
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.fused.draft_ring import DraftRingWrite, reference_ring_write
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.fused.dyn_conv import DynConv, reference_apply
+from models.demos.blackhole.qwen4_35b_a3b.ttnn.fused.head_shuffle import HeadShuffle, reference_merge, reference_split
 
 torch.set_num_threads(1)
 PROGRAM = Path(os.environ.get("PROGRAM", "/home/ttuser/ssinghal/qwen4_program"))
@@ -193,3 +195,65 @@ def test_dyn_conv_rejects_bad_inputs(mesh):
         except ValueError:
             continue
         raise AssertionError("bad apply args must be rejected")
+
+
+# ------------------------------------------------------------------------------------------------------------------------- head_shuffle / SDPA
+@pytest.mark.parametrize("B,nh", [(4, 4), (4, 16), (2, 4), (1, 8)])
+def test_head_shuffle_reference_is_an_inverse_pair(B, nh):
+    hd = 128
+    g = torch.Generator().manual_seed(B * 100 + nh)
+    x = torch.randn(32, 2 * nh * hd, generator=g).numpy()
+    x[B * LANE_ROWS :] = 0
+    s = reference_split(x, B, nh, hd, col0=nh * hd // 2)  # from a column offset (a q | k | v matmul output)
+    assert s.shape == (B, nh * LANE_ROWS, hd)
+    for u in range(
+        B
+    ):  # row h * 8 + j of lane u = head h of block row j: the lane's 8 rows are never mixed with another lane's
+        for h in range(nh):
+            assert np.array_equal(s[u, h * 8 + 3], x[u * 8 + 3, nh * hd // 2 + h * hd : nh * hd // 2 + (h + 1) * hd])
+    assert np.array_equal(reference_merge(s, B, nh, hd), x[:, nh * hd // 2 : nh * hd // 2 + nh * hd])
+
+
+@pytest.mark.parametrize("B,nh", [(4, 4), (4, 16)])
+def test_head_shuffle_compiles(mesh, B, nh):
+    op = HeadShuffle(mesh, B, nh, 128)
+    qv = up(mesh, torch.randn(1, 1, 32, nh * 128 + 128).bfloat16(), BF, TILE)  # q | v
+    q4 = op.split(qv, 0)
+    assert tuple(q4.shape) == (B, 1, nh * 8, 128)
+    assert tuple(op.merge(q4).shape) == (1, 1, 32, nh * 128)
+    for bad in (dict(off=nh * 4 + 1),):  # runs past the row
+        try:
+            op.split(qv, bad["off"])
+        except ValueError:
+            continue
+        raise AssertionError("an offset past the row must be rejected")
+    try:
+        HeadShuffle(mesh, 4, 6, 128)
+    except ValueError:
+        return
+    raise AssertionError("nh 6 must be rejected")
+
+
+def test_sdpa_compiles_at_the_real_ring_geometry(mesh):
+    """The stock SDPA of the fused attention: q [B, 1, 32, 128] (rows (head, j)), the ring K / V [B, 1, 2080, 128], the additive mask [B, 1, 32, 2080]; k_chunk 416 = the largest 32-multiple <= 416 dividing 2080."""
+    B, RS = 4, 2080
+    kc = max(c for c in range(32, 417, 32) if RS % c == 0)
+    assert kc == 416
+    g = mesh.compute_with_storage_grid_size()
+    pc = ttnn.SDPAProgramConfig(
+        compute_with_storage_grid_size=(g.x, g.y), q_chunk_size=32, k_chunk_size=kc, exp_approx_mode=False
+    )
+    ckc = ttnn.init_device_compute_kernel_config(
+        mesh.arch(),
+        math_fidelity=ttnn.MathFidelity.HiFi4,
+        math_approx_mode=False,
+        fp32_dest_acc_en=True,
+        packer_l1_acc=False,
+    )
+    q = up(mesh, torch.randn(B, 1, 32, 128).bfloat16(), BF, TILE)
+    k, v = (up(mesh, torch.randn(B, 1, RS, 128).bfloat16(), BF, TILE) for _ in range(2))
+    m = up(mesh, torch.zeros(B, 1, 32, RS).bfloat16(), BF, TILE)
+    o = ttnn.transformer.scaled_dot_product_attention(
+        q, k, v, attn_mask=m, is_causal=False, scale=128**-0.5, program_config=pc, compute_kernel_config=ckc
+    )
+    assert tuple(o.shape) == (B, 1, 32, 128)
