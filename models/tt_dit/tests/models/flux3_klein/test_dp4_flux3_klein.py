@@ -13,15 +13,18 @@ import ttnn
 from ....layers.module import Module
 from ....models.transformers.flux3_klein import transformer_flux3_klein
 from ....models.transformers.flux3_klein.transformer_block_flux3_klein import (
-    LINEAR1_N_CORES,
+    FUSED_QKV_MLP_IN_GRID_Y,
     Flux3KleinTransformerBlock,
 )
-from ....models.transformers.flux3_klein.matmul_configs_flux3_klein import DP4_MLP_ROWS, register_layout_shape_configs
+from ....models.transformers.flux3_klein.matmul_configs_flux3_klein import (
+    SP4_TP2_LOCAL_ROWS,
+    register_layout_shape_configs,
+)
 from ....models.transformers.flux3_klein.transformer_flux3_klein import Flux3KleinSequenceLayout
 from ....parallel.manager import CCLManager
-from ....pipelines.flux3_klein.packing import TEXT_BUCKETS, TEXT_BUCKETS_BY_LAYOUT
+from ....pipelines.flux3_klein.packing import TEXT_BUCKETS, TEXT_BUCKETS_BY_SIDE_AND_REFERENCE_LENGTH
 from ....pipelines.flux3_klein.pipeline_flux3_klein import (
-    PAIR_FREEING_FROM_SIZE,
+    _FREE_CCL_BUFFERS_FROM_SIDE_BY_MESH_SHAPE,
     REFERENCE_TOKEN_BUCKETS,
     SIZES,
     Flux3KleinPipeline,
@@ -64,20 +67,20 @@ def _parallel(mesh_shape: tuple[int, int], tp_axis: int) -> SimpleNamespace:
 
 def _block(ccl, mesh_shape: tuple[int, int], tp_axis: int) -> Flux3KleinTransformerBlock:
     return Flux3KleinTransformerBlock(
-        device=SimpleNamespace(compute_with_storage_grid_size=lambda: ttnn.CoreCoord(12, LINEAR1_N_CORES - 1)),
+        device=SimpleNamespace(compute_with_storage_grid_size=lambda: ttnn.CoreCoord(12, FUSED_QKV_MLP_IN_GRID_Y - 1)),
         ccl_manager=ccl(mesh_shape, tp_axis),
         parallel_config=_parallel(mesh_shape, tp_axis),
-        linear1=True,
+        fuse_qkv_mlp_in=True,
     )
 
 
 def test_linear1_rejects_a_two_chip_tp_axis(ccl, expect_error) -> None:
-    with expect_error(ValueError, "linear1 needs a ring TP axis"):
+    with expect_error(ValueError, "fuse_qkv_mlp_in needs a ring TP axis"):
         _block(ccl, (4, 2), tp_axis=1)
 
 
 def test_linear1_takes_a_ring_tp_axis(ccl, expect_error) -> None:
-    # past the topology check: the stub grid, one row short of LINEAR1_N_CORES, stops it at the core-count check
+    # past the topology check: the stub grid, one row short of FUSED_QKV_MLP_IN_GRID_Y, stops it at the core-count check
     with expect_error(ValueError, "rows of cores"):
         _block(ccl, (4, 8), tp_axis=0)
 
@@ -137,12 +140,12 @@ def test_early_stacks_clone_only_after_a_fused_proj_out(monkeypatch, ccl, mesh_s
 
     monkeypatch.setattr(transformer_flux3_klein, "Flux3KleinTransformerBlock", Block)
     monkeypatch.setattr(ttnn, "clone", lambda x: ("clone", x))
-    stacks = transformer_flux3_klein.Flux3KleinEarlyStacks(
+    stacks = transformer_flux3_klein.Flux3KleinModeBlocks(
         device=None,
         ccl_manager=ccl(mesh_shape, tp_axis),
         parallel_config=_parallel(mesh_shape, tp_axis),
         is_fsdp=False,
-        linear1=False,
+        fuse_qkv_mlp_in=False,
     )
     assert stacks.forward("image", "x") == (("clone", "x") if fused else "x")
 
@@ -151,12 +154,12 @@ def test_dp4_mlp_rows_are_the_served_layouts() -> None:
     rows = set()
     for size in SIZES:
         for ref in (0, *REFERENCE_TOKEN_BUCKETS):
-            for text in TEXT_BUCKETS_BY_LAYOUT.get((size, ref), TEXT_BUCKETS):
+            for text in TEXT_BUCKETS_BY_SIDE_AND_REFERENCE_LENGTH.get((size, ref), TEXT_BUCKETS):
                 layout = Flux3KleinSequenceLayout(
                     SP, {"image": (size // 16) ** 2, "image_cond": ref, "text": text}, 1, ref
                 )
                 rows |= {sum(layout.rows.values()), layout.rows["image"]}
-    assert tuple(sorted(m for m in rows if m >= 2048)) == DP4_MLP_ROWS
+    assert tuple(sorted(m for m in rows if m >= 2048)) == SP4_TP2_LOCAL_ROWS
 
 
 def test_dp4_mlp_rows_have_blockings(monkeypatch) -> None:
@@ -165,7 +168,7 @@ def test_dp4_mlp_rows_have_blockings(monkeypatch) -> None:
     monkeypatch.setattr(matmul, "matmul_shape_configs", {})
     try:
         register_layout_shape_configs(4, 2)
-        for m in DP4_MLP_ROWS:
+        for m in SP4_TP2_LOCAL_ROWS:
             assert (m, 3072, 9216) in matmul.grid_12_9_configs, m
             if m not in (2048, 2304):
                 assert (m, 3072, 4608) in matmul.grid_12_9_configs, m
@@ -192,10 +195,10 @@ def test_claim_pairs_frees_only_pairs_other_largest_size_layouts_used(monkeypatc
     ccl.take_used_ping_pong_keys = take_used
     ccl.free_ping_pong_buffers = free
     pipe = Flux3KleinPipeline.__new__(Flux3KleinPipeline)
-    pipe._device, pipe._ccl_managers, pipe._pair_users, pipe._last_layout = None, (ccl,), {}, None
+    pipe._device, pipe._ccl_managers, pipe._ccl_buffer_users, pipe._last_request_shape = None, (ccl,), {}, None
 
     def render(layout, *keys):
-        pipe._claim_pairs(layout, free_others=layout[1] == 4096)
+        pipe._free_unused_ccl_buffers(layout, free_others=layout[1] == 4096)
         ccl.live.update(keys)
         ccl.used.update(keys)
 
@@ -227,11 +230,11 @@ def test_a_size_switch_frees_only_pairs_other_sizes_used(monkeypatch) -> None:
     ccl.take_used_ping_pong_keys = take_used
     ccl.free_ping_pong_buffers = free
     pipe = Flux3KleinPipeline.__new__(Flux3KleinPipeline)
-    pipe._device, pipe._ccl_managers, pipe._pair_users, pipe._last_layout = None, (ccl,), {}, None
+    pipe._device, pipe._ccl_managers, pipe._ccl_buffer_users, pipe._last_request_shape = None, (ccl,), {}, None
 
     def render(layout, *keys):
-        switched = pipe._last_layout is not None and pipe._last_layout[1] != layout[1]
-        pipe._claim_pairs(layout, free_others=False, free_other_sizes=switched)
+        switched = pipe._last_request_shape is not None and pipe._last_request_shape[1] != layout[1]
+        pipe._free_unused_ccl_buffers(layout, free_others=False, free_other_sizes=switched)
         ccl.live.update(keys)
         ccl.used.update(keys)
 
@@ -247,4 +250,4 @@ def test_a_size_switch_frees_only_pairs_other_sizes_used(monkeypatch) -> None:
 
 
 def test_pairs_are_freed_from_4096_on_dp4_and_from_2048_on_dp8() -> None:
-    assert PAIR_FREEING_FROM_SIZE == {(4, 2): max(SIZES), (2, 2): 2048}
+    assert _FREE_CCL_BUFFERS_FROM_SIDE_BY_MESH_SHAPE == {(4, 2): max(SIZES), (2, 2): 2048}

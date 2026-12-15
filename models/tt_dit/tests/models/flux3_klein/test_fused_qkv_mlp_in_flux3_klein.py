@@ -2,11 +2,11 @@
 
 # SPDX-License-Identifier: Apache-2.0
 
-"""FLUX 3 Klein's linear1 (QKV + MLP-in as one all-gather matmul, swiglu_last_chunk + grouped N) at the 4096 row counts:
-its MLP output byte-identical to the separate proj_mlp call and q / k / v equal to to_qkv but for one rounding of the
-last K block on a few elements (to_qkv packs it straight from the fp32 dest, linear1 accumulates it in L1; measured:
-at most 1.4e-6 of the elements, by at most 2^-5), and a block with linear1 (and the TP barrier before proj_out)
-byte-identical call after call and matching the same block without it."""
+"""FLUX 3 Klein's fuse_qkv_mlp_in (QKV + MLP-in as one all-gather matmul, swiglu_last_chunk + grouped N) at the 4096 row
+counts: its MLP output byte-identical to the separate proj_mlp call and q / k / v equal to to_qkv but for one rounding
+of the last K block on a few elements (to_qkv packs it straight from the fp32 dest, fuse_qkv_mlp_in accumulates it in
+L1; measured: at most 1.4e-6 of the elements, by at most 2^-5), and a block with fuse_qkv_mlp_in (and the TP barrier
+before proj_out) byte-identical call after call and matching the same block without it."""
 
 from __future__ import annotations
 
@@ -73,13 +73,13 @@ def test_linear1(*, mesh_device: ttnn.MeshDevice) -> None:
     )
     state = _random_state(torch.Generator().manual_seed(0))
     blocks = {}
-    for linear1 in (False, True):
+    for fuse_qkv_mlp_in in (False, True):
         block = Flux3KleinTransformerBlock(
-            device=mesh_device, ccl_manager=ccl, parallel_config=parallel, linear1=linear1
+            device=mesh_device, ccl_manager=ccl, parallel_config=parallel, fuse_qkv_mlp_in=fuse_qkv_mlp_in
         )
         missing = block.load_torch_state_dict(dict(state), strict=False).missing_keys
         assert not missing, missing
-        blocks[linear1] = block
+        blocks[fuse_qkv_mlp_in] = block
     plain, fused_block = blocks[False], blocks[True]
     full = mesh_device.compute_with_storage_grid_size()
     gen = torch.Generator().manual_seed(1)
@@ -108,14 +108,14 @@ def test_linear1(*, mesh_device: ttnn.MeshDevice) -> None:
             use_heuristic_mmcfg=True,
         )
         mlp = plain.proj_mlp(x, parallel_config=parallel, use_heuristic_mmcfg=True, core_grid=grid)
-        k_block = fused_block._linear1_k_block(rows)
+        k_block = fused_block._fused_qkv_mlp_in_k_block(rows)
         assert k_block is not None, f"QKV and MLP-in resolve different K blocks at {rows} rows"
-        fused = fused_block._linear1_qkv_mlp(x, k_block)
+        fused = fused_block._fused_qkv_mlp_in(x, k_block)
         diffs = {name: _diff(a, b) for name, a, b in zip(("q", "k", "v"), (q, k, v), fused)}
-        logger.info(f"linear1 vs separate at {rows} rows (max |diff|, differing fraction): {diffs}")
+        logger.info(f"fuse_qkv_mlp_in vs separate at {rows} rows (max |diff|, differing fraction): {diffs}")
         for name, (worst, frac) in diffs.items():
-            assert worst <= 2**-3 and frac <= 1e-5, f"linear1 {name} differs beyond rounding at {rows} rows"
-        assert _same(mlp, fused[3]), f"linear1 mlp differs from the separate op at {rows} rows"
+            assert worst <= 2**-3 and frac <= 1e-5, f"fuse_qkv_mlp_in {name} differs beyond rounding at {rows} rows"
+        assert _same(mlp, fused[3]), f"fuse_qkv_mlp_in mlp differs from the separate op at {rows} rows"
 
         def run_block(block, rope=rope, total=total, hosts=(x_host, shift_host, scale_host, gate_host)):
             # fresh inputs per call; the output lives in proj_out's persistent RS buffer, so copy it out right away
@@ -127,5 +127,7 @@ def test_linear1(*, mesh_device: ttnn.MeshDevice) -> None:
         values = lambda out: torch.cat([d.view(torch.bfloat16) for d in out]).float()
         assert_quality(values(reference), values(first), pcc=0.9999)
         for i in range(CALLS):
-            assert _same(first, run_block(fused_block)), f"linear1 block not deterministic at {rows} rows (call {i})"
+            assert _same(
+                first, run_block(fused_block)
+            ), f"fuse_qkv_mlp_in block not deterministic at {rows} rows (call {i})"
         assert _same(reference, run_block(plain)), f"plain block not deterministic at {rows} rows"

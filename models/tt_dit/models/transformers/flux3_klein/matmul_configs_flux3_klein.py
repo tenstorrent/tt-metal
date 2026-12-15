@@ -38,7 +38,7 @@ register_fused_mmrs_configs(
 )
 
 
-DP4_MLP_ROWS = (
+SP4_TP2_LOCAL_ROWS = (
     2048,
     2304,
     2560,
@@ -67,7 +67,7 @@ DP4_MLP_ROWS = (
 # single stage's rows per device: (image + reference bucket + text bucket) / 8, e.g. 4608 = 2048 output + a 4 MP
 # reference bucket + 4096 text rows, 10368 = 4096 output + a 4 MP reference bucket + 1024 text rows; the blockings
 # follow the neighbouring shapes
-SP8_MLP_BLOCKINGS = {
+SP8_TP4_QKV_MLP_IN_BLOCKINGS = {
     (2560, 3072, 4608): (4, 8, 16, (1, 4)),
     (3072, 3072, 4608): (4, 8, 16, (1, 4)),
     (4224, 3072, 2304): (4, 8, 8, (1, 4)),
@@ -91,16 +91,16 @@ SP8_MLP_BLOCKINGS = {
     (10752, 3072, 2304): (8, 8, 8, (1, 4)),
     (10752, 3072, 4608): (6, 8, 16, (1, 4)),
 }
-register_matmul_configs({"12x9": SP8_MLP_BLOCKINGS})
+register_matmul_configs({"12x9": SP8_TP4_QKV_MLP_IN_BLOCKINGS})
 # SP4 x TP2 (DP4 groups, (4, 2) submeshes): M_block 6 at the single-stage row counts of the served sizes, reference and
 # text buckets, and at the 4096 / 16384 image rows, where SP8 x TP4 has no entry of the same shape; N 4608 leaves the
 # rows 2048 / 2304 on the heuristic. Registered for SP4 x TP2 only (register_layout_shape_configs): DP4's QKV shares
 # N 4608 with SP8 x TP4's MLP-in.
-DP4_MLP_BLOCKINGS = {
+SP4_TP2_QKV_MLP_IN_BLOCKINGS = {
     (m, 3072, n): (6, 8, 16, (1, 4))
-    for m in DP4_MLP_ROWS
+    for m in SP4_TP2_LOCAL_ROWS
     for n in (4608, 9216)
-    if (n == 9216 or m not in (2048, 2304)) and (m, 3072, n) not in SP8_MLP_BLOCKINGS
+    if (n == 9216 or m not in (2048, 2304)) and (m, 3072, n) not in SP8_TP4_QKV_MLP_IN_BLOCKINGS
 }
 
 
@@ -112,7 +112,7 @@ L1_FIT_BLOCK_TILES = 272
 L1_CUT_BLOCK_TILES = 240
 
 
-def fitting_blocking(m: int, k: int, n: int) -> tuple | None:
+def _l1_capped_blocking(m: int, k: int, n: int) -> tuple | None:
     mb, kb, nb, (_, sub_w) = _compute_heuristic_blocking(m, k, n, 12, 9)
     if mb * kb + kb * nb + mb * nb <= L1_FIT_BLOCK_TILES:
         return None
@@ -127,13 +127,13 @@ register_matmul_configs(
             for n in (2304, 4608, 9216)
             if (m, 3072, n) not in grid_12_9_configs
             and _same_m_per_core_match(grid_12_9_configs, m, 3072, n, 12) is None
-            and (blocking := fitting_blocking(m, 3072, n)) is not None
+            and (blocking := _l1_capped_blocking(m, 3072, n)) is not None
         }
     }
 )
 # SP8 x TP4 only (keyed by TP, so the transformer registers them for that layout): all-gather matmul configs for the
-# exact per-device shape, same output as today's config (same K block). QKV (N 2304) and MLP-in (N 4608) at the
-# text, reference and image rows of 1024 / 2048 / 4096, mostly 10 of the 12 M cores with N block 8 on QKV, and linear1
+# exact per-device shape, same output as today's config (same K block). QKV (N 2304) and MLP-in (N 4608) at the text,
+# reference and image rows of 1024 / 2048 / 4096, mostly 10 of the 12 M cores with N block 8 on QKV, and fuse_qkv_mlp_in
 # (N 6912) at 13440 rows.
 SP8_AGMM_SHAPE_CONFIGS = {
     (128, 3072, 2304, 4): ((12, 9), (1, 8, 8, (1, 2)), 16),
@@ -158,7 +158,7 @@ SP8_AGMM_SHAPE_CONFIGS = {
 # groups): configs for the exact shape, same output as today's config (same K block). QKV (N 4608) and MLP-in
 # (N 9216) at the text, reference and single-stage rows of 1024 / 2048 with 0-10 references and 4096 with 1-4, and
 # proj_out's matmul (K 6144).
-DP4_AGMM_SHAPE_CONFIGS = {
+SP4_TP2_AGMM_SHAPE_CONFIGS = {
     (256, 3072, 4608, 2): ((10, 9), (1, 8, 8, (1, 4)), 24),
     (256, 3072, 9216, 2): ((10, 9), (1, 8, 8, (1, 4)), 8),
     (512, 3072, 4608, 2): ((10, 9), (2, 8, 8, (1, 4)), 24),
@@ -180,7 +180,7 @@ DP4_AGMM_SHAPE_CONFIGS = {
     (14592, 3072, 4608, 2): ((11, 9), (6, 8, 16, (2, 2)), 24),
     (14592, 3072, 9216, 2): ((12, 9), (6, 8, 16, (1, 4)), 24),
 }
-DP4_MATMUL_SHAPE_CONFIGS = {
+SP4_TP2_PROJ_OUT_MATMUL_CONFIGS = {
     (2048, 6144, 3072, 12, 10): (4, 8, 8, (4, 1)),
     (3328, 6144, 3072, 12, 10): (10, 8, 8, (1, 4)),
     (4096, 6144, 3072, 12, 10): (6, 8, 8, (1, 4)),
@@ -195,5 +195,5 @@ def register_layout_shape_configs(sp_factor: int, tp_factor: int) -> None:
     if (sp_factor, tp_factor) == (8, 4):
         register_shape_configs(agmm=SP8_AGMM_SHAPE_CONFIGS)
     elif (sp_factor, tp_factor) == (4, 2):
-        register_matmul_configs({"12x9": DP4_MLP_BLOCKINGS})
-        register_shape_configs(agmm=DP4_AGMM_SHAPE_CONFIGS, matmul=DP4_MATMUL_SHAPE_CONFIGS)
+        register_matmul_configs({"12x9": SP4_TP2_QKV_MLP_IN_BLOCKINGS})
+        register_shape_configs(agmm=SP4_TP2_AGMM_SHAPE_CONFIGS, matmul=SP4_TP2_PROJ_OUT_MATMUL_CONFIGS)

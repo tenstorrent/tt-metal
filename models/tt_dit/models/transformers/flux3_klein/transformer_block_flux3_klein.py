@@ -92,9 +92,10 @@ SP2_TP2_RING_SDPA_CHUNKS_BY_LOCAL_ROWS: dict[int, tuple[int, int]] = {
 HEADS_IN_ROW_SPLITS = {(8, 4), (4, 2), (2, 2)}
 # The ring all-gather keeps the CCL row's cores x < 4 with 2 links
 RING_SDPA_CCL_ROW_START_X = 4
-# linear1 (QKV + MLP-in as one all-gather matmul): N cores of its transposed grid, and the rows from which it runs
-LINEAR1_N_CORES = 9
-LINEAR1_MIN_ROWS = 8192
+# fuse_qkv_mlp_in (QKV + MLP-in as one all-gather matmul): N cores of its transposed grid, and the rows from which it
+# runs
+FUSED_QKV_MLP_IN_GRID_Y = 9
+FUSED_QKV_MLP_IN_MIN_LOCAL_ROWS = 8192
 # Gather once: at these (SP, TP) splits and per-device row counts a block all-gathers x_norm over TP once, then runs QKV
 # (split into q, k, v) and MLP-in (fused SwiGLU) as plain matmuls on the full grid with these (M, K, N, subblock h,
 # subblock w) blocks. The two all-gather matmuls it replaces do not overlap their gathers with compute. Same HiFi2 /
@@ -163,9 +164,10 @@ class Flux3KleinTransformerBlock(Module):
     """Single-stream block: one LayerNorm modulated by (shift, scale + 1), QKV + SwiGLU MLP from the same input,
     and one output projection over [attn | mlp] gated back into the residual.
 
-    ``linear1`` (default off: QKV and MLP-in run as their own ops) runs them as one all-gather matmul over
-    [W_qkv | W_mlp] (swiglu_last_chunk, grouped N split) from LINEAR1_MIN_ROWS rows on, where the two resolve the same
-    K block: byte-identical to the two ops, which still run below those rows or where the K blocks differ."""
+    ``fuse_qkv_mlp_in`` (default off: QKV and MLP-in run as their own ops) runs them as one all-gather matmul over
+    [W_qkv | W_mlp] (swiglu_last_chunk, grouped N split) from FUSED_QKV_MLP_IN_MIN_LOCAL_ROWS rows on, where the two
+    resolve the same K block: byte-identical to the two ops, which still run below those rows or where the K blocks
+    differ."""
 
     def __init__(
         self,
@@ -174,14 +176,14 @@ class Flux3KleinTransformerBlock(Module):
         ccl_manager: CCLManager,
         parallel_config: DiTParallelConfig,
         is_fsdp: bool = False,
-        linear1: bool = False,
+        fuse_qkv_mlp_in: bool = False,
     ) -> None:
         super().__init__()
         tp_ring = ccl_manager.get_topology(parallel_config.tensor_parallel.mesh_axis) == ttnn.Topology.Ring
-        if linear1 and (is_fsdp or not tp_ring):
-            raise ValueError("linear1 needs a ring TP axis and resident (non-FSDP) weights")
-        if linear1 and device.compute_with_storage_grid_size().y < LINEAR1_N_CORES:
-            raise ValueError(f"linear1 needs {LINEAR1_N_CORES} rows of cores")
+        if fuse_qkv_mlp_in and (is_fsdp or not tp_ring):
+            raise ValueError("fuse_qkv_mlp_in needs a ring TP axis and resident (non-FSDP) weights")
+        if fuse_qkv_mlp_in and device.compute_with_storage_grid_size().y < FUSED_QKV_MLP_IN_GRID_Y:
+            raise ValueError(f"fuse_qkv_mlp_in needs {FUSED_QKV_MLP_IN_GRID_Y} rows of cores")
 
         tp_axis = parallel_config.tensor_parallel.mesh_axis
         mlp_hidden_dim = MLP_RATIO * HIDDEN
@@ -243,17 +245,17 @@ class Flux3KleinTransformerBlock(Module):
         self._ccl_manager = ccl_manager
         self._parallel_config = parallel_config
         self._mesh_device = device
-        self._linear1 = linear1
-        self._linear1_k_blocks: dict[int, int | None] = {}
-        self._linear1_weight = None
+        self._fuse_qkv_mlp_in = fuse_qkv_mlp_in
+        self._fused_qkv_mlp_in_k_blocks: dict[int, int | None] = {}
+        self._qkv_mlp_in_weight = None
         self._barrier_tile = None
-        self.register_eviction_hook(self._deallocate_linear1)
+        self.register_eviction_hook(self._deallocate_fused_buffers)
 
-    def _deallocate_linear1(self) -> None:
-        for t in (self._linear1_weight, self._barrier_tile):
+    def _deallocate_fused_buffers(self) -> None:
+        for t in (self._qkv_mlp_in_weight, self._barrier_tile):
             if t is not None:
                 ttnn.deallocate(t)
-        self._linear1_weight = self._barrier_tile = None
+        self._qkv_mlp_in_weight = self._barrier_tile = None
 
     def _tp_barrier(self) -> None:
         """A one-tile all-gather over the TP axis: no device of the group gets past it until every device reached it."""
@@ -283,28 +285,31 @@ class Flux3KleinTransformerBlock(Module):
             **kwargs,
         )
 
-    def _linear1_k_block(self, rows: int) -> int | None:
-        """The K block QKV and MLP-in resolve at this row count, None where they differ (linear1 does not run)."""
-        if rows not in self._linear1_k_blocks:
+    def _fused_qkv_mlp_in_k_block(self, rows: int) -> int | None:
+        """The K block QKV and MLP-in resolve at this row count, None where they differ (fuse_qkv_mlp_in does not
+        run)."""
+        if rows not in self._fused_qkv_mlp_in_k_blocks:
             grid = Attention.get_core_grid(rows, self._mesh_device.compute_with_storage_grid_size())
             _, cfg_q, _ = self._agmm_config(rows, self.attn.to_qkv.weight.data.padded_shape[-1], grid)
             _, cfg_m, _ = self._agmm_config(
                 rows, self.proj_mlp.weight.data.padded_shape[-1], grid, fuse_swiglu=self.proj_mlp.fuse_swiglu
             )
-            self._linear1_k_blocks[rows] = cfg_q.K_block_size if cfg_q.K_block_size == cfg_m.K_block_size else None
-        return self._linear1_k_blocks[rows]
+            self._fused_qkv_mlp_in_k_blocks[rows] = (
+                cfg_q.K_block_size if cfg_q.K_block_size == cfg_m.K_block_size else None
+            )
+        return self._fused_qkv_mlp_in_k_blocks[rows]
 
-    def _linear1_qkv_mlp(self, x_norm: ttnn.Tensor, k_block: int) -> list[ttnn.Tensor]:
+    def _fused_qkv_mlp_in(self, x_norm: ttnn.Tensor, k_block: int) -> list[ttnn.Tensor]:
         """[q, k, v, mlp] from one all-gather matmul with QKV's blocking (at the shared K block) and MLP-in's compute
-        config, on LINEAR1_N_CORES N cores so the 72 QKV / 144 MLP tiles per device split evenly."""
+        config, on FUSED_QKV_MLP_IN_GRID_Y N cores so the 72 QKV / 144 MLP tiles per device split evenly."""
         attn = self.attn
-        if self._linear1_weight is None:
-            self._linear1_weight = ttnn.concat([attn.to_qkv.weight.data, self.proj_mlp.weight.data], dim=-1)
+        if self._qkv_mlp_in_weight is None:
+            self._qkv_mlp_in_weight = ttnn.concat([attn.to_qkv.weight.data, self.proj_mlp.weight.data], dim=-1)
         tp = self._parallel_config.tensor_parallel
         n_qkv = attn.to_qkv.weight.data.padded_shape[-1]
         n_mlp = self.proj_mlp.weight.data.padded_shape[-1]
         rows = int(x_norm.padded_shape[-2])
-        grid = ttnn.CoreCoord(self._mesh_device.compute_with_storage_grid_size().x, LINEAR1_N_CORES)
+        grid = ttnn.CoreCoord(self._mesh_device.compute_with_storage_grid_size().x, FUSED_QKV_MLP_IN_GRID_Y)
         buffers = agmm_shape_buffers(rows, HIDDEN, n_qkv + n_mlp, tp.factor)
         if buffers is not None:  # this exact shape's registered grid, blocking (same K block) and buffers per channel
             _, cfg, workers = self._agmm_config(rows, n_qkv + n_mlp, grid)
@@ -323,7 +328,7 @@ class Flux3KleinTransformerBlock(Module):
         return list(
             ttnn.experimental.all_gather_minimal_matmul_async(
                 input_tensor=x_norm,
-                weight_tensor=self._linear1_weight,
+                weight_tensor=self._qkv_mlp_in_weight,
                 bias_tensor=None,
                 config=cfg,
                 compute_kernel_config=self.proj_mlp.compute_config,
@@ -407,12 +412,16 @@ class Flux3KleinTransformerBlock(Module):
         )
 
     def _precomputed_qkv_mlp(self, x_norm: ttnn.Tensor) -> tuple[ttnn.Tensor, ...] | None:
-        """(q, k, v, mlp) from linear1 or the gather-once matmuls where this row count takes one, else None: the
+        """(q, k, v, mlp) from fuse_qkv_mlp_in or the gather-once matmuls where this row count takes one, else None: the
         attention projects QKV itself and MLP-in runs as its own op."""
         rows = int(x_norm.padded_shape[-2])
-        k_block = self._linear1_k_block(rows) if self._linear1 and rows >= LINEAR1_MIN_ROWS else None
+        k_block = (
+            self._fused_qkv_mlp_in_k_block(rows)
+            if self._fuse_qkv_mlp_in and rows >= FUSED_QKV_MLP_IN_MIN_LOCAL_ROWS
+            else None
+        )
         if k_block is not None:
-            return tuple(self._linear1_qkv_mlp(x_norm, k_block))
+            return tuple(self._fused_qkv_mlp_in(x_norm, k_block))
         blocks = self._gather_once_blocks(rows)
         return None if blocks is None else self._gather_once_qkv_mlp(x_norm, blocks)
 

@@ -29,7 +29,7 @@ from ...models.transformers.flux3_klein.transformer_flux3_klein import (
     IN_CHANNELS,
     SINGLE_DEPTH,
     TILE,
-    Flux3KleinPlan,
+    Flux3KleinTransformerState,
     Flux3KleinSequenceLayout,
     Flux3KleinTransformer,
     timestep_inputs,
@@ -46,7 +46,7 @@ from .packing import (
     DOWNSAMPLING_RATIO,
     MAX_TEXT_LENGTH,
     TEXT_BUCKETS,
-    TEXT_BUCKETS_BY_LAYOUT,
+    TEXT_BUCKETS_BY_SIDE_AND_REFERENCE_LENGTH,
     image_ids,
     latent_shape,
     pad_rows,
@@ -86,9 +86,10 @@ PLAN_CACHE_SIZE = 8
 # group mesh opens with for them
 TRACE_CACHE_SIZE = 8
 TRACE_REGION_BYTES = 1 << 30
-# Meshes whose pipelines free other layouts' CCL pairs (_claim_pairs), from this size on: DP4's (4, 2) groups at 4096,
-# DP8's (2, 2) groups from 2048 (its 2048 warm-up ran out of DRAM on them); smaller sizes and other meshes keep them.
-PAIR_FREEING_FROM_SIZE = {(4, 2): 4096, (2, 2): 2048}
+# Meshes whose pipelines free other layouts' CCL pairs (_free_unused_ccl_buffers), from this size on: DP4's (4, 2)
+# groups at 4096, DP8's (2, 2) groups from 2048 (its 2048 warm-up ran out of DRAM on them); smaller sizes and other
+# meshes keep them.
+_FREE_CCL_BUFFERS_FROM_SIDE_BY_MESH_SHAPE = {(4, 2): 4096, (2, 2): 2048}
 
 
 @dataclass(frozen=True)
@@ -289,7 +290,7 @@ class Flux3KleinPipeline:
                 device=mesh_device,
                 ccl_manager=self._ccl,
                 parallel_config=parallel,
-                linear1=self._ccl.get_topology(tp_axis) == ttnn.Topology.Ring,
+                fuse_qkv_mlp_in=self._ccl.get_topology(tp_axis) == ttnn.Topology.Ring,
             )
             cache.load_model(
                 transformer,
@@ -317,11 +318,11 @@ class Flux3KleinPipeline:
         if "base" in snapshots:
             null_rows = ttnn.core.roundup(self._prompt_encoder.tokenize("")[2], mesh_shape[sp_axis] * TILE)
             self._null_text = self._prompt_encoder.encode("", null_rows)
-        self._plan_cache: OrderedDict[tuple, Flux3KleinPlan] = OrderedDict()
+        self._plan_cache: OrderedDict[tuple, Flux3KleinTransformerState] = OrderedDict()
         self._ccl_managers = (encoder_ccl, self._ccl, vae_ccl)
-        self._pair_users: dict[tuple, set] = {}
-        self._last_layout = None
-        self._pair_freeing_size = PAIR_FREEING_FROM_SIZE.get(tuple(mesh_device.shape))
+        self._ccl_buffer_users: dict[tuple, set] = {}
+        self._last_request_shape = None
+        self._free_ccl_buffers_from_side = _FREE_CCL_BUFFERS_FROM_SIDE_BY_MESH_SHAPE.get(tuple(mesh_device.shape))
         self._free_other_sizes = free_other_sizes
         self._mask_cache: dict[tuple[int, int], ttnn.Tensor] = {}
         self._upsampler = Flux3KleinSharedUpsampler(mesh_device) if upsample else None
@@ -334,7 +335,7 @@ class Flux3KleinPipeline:
         # (TRACE_REGION_BYTES). Batched text encodes are eager-only: with `trace` they are off, so nothing allocated
         # between replays outlives a request. Other requests run eager.
         self._trace = trace
-        self._traces: OrderedDict[tuple, tuple[Tracer, Flux3KleinPlan]] = OrderedDict()
+        self._traces: OrderedDict[tuple, tuple[Tracer, Flux3KleinTransformerState]] = OrderedDict()
         self._trace_scalars: dict[tuple[str, int], list] = {}
         if trace:
             self._text_batch = 1
@@ -378,7 +379,7 @@ class Flux3KleinPipeline:
                     request = Flux3KleinRequest(
                         WARMUP_PROMPT, model=model, width=size, height=size, seed=0, images=images, steps=2
                     )
-                    for text_rows in TEXT_BUCKETS_BY_LAYOUT.get((size, bucket or 0), TEXT_BUCKETS):
+                    for text_rows in TEXT_BUCKETS_BY_SIDE_AND_REFERENCE_LENGTH.get((size, bucket or 0), TEXT_BUCKETS):
                         self._generate(request, text_rows)
         if self._text_batch > 1:
             tokens = self._prompt_encoder.tokenize(WARMUP_PROMPT, TEXT_BUCKETS[0])
@@ -400,7 +401,7 @@ class Flux3KleinPipeline:
             raise ValueError("the distilled model takes no guidance")
 
     def _text_rows(self, prompt: str, size: int, ref_bucket: int) -> int:
-        buckets = TEXT_BUCKETS_BY_LAYOUT.get((size, ref_bucket), TEXT_BUCKETS)
+        buckets = TEXT_BUCKETS_BY_SIDE_AND_REFERENCE_LENGTH.get((size, ref_bucket), TEXT_BUCKETS)
         return text_bucket(self._prompt_encoder.tokenize(prompt, MAX_TEXT_LENGTH)[2], buckets)
 
     def generate(self, request: Flux3KleinRequest) -> Flux3KleinResult:
@@ -558,10 +559,10 @@ class Flux3KleinPipeline:
         length = int(input_ids.shape[-1])
 
         t0 = time.time()
-        if self._pair_freeing_size or self._free_other_sizes:
+        if self._free_ccl_buffers_from_side or self._free_other_sizes:
             # frees nothing. A new text layout's pairs are allocated during its capture, after the plan miss below has
             # released every earlier trace; a layout whose plan an eager request built already has its pairs
-            self._claim_pairs((model, size, 0, prepared.text_rows), free_others=False)
+            self._free_unused_ccl_buffers((model, size, 0, prepared.text_rows), free_others=False)
         lengths = {"image": h * w, "image_cond": 0, "text": length}
         sample_ids = {"image": image_ids(h, w), "text": text_ids(length)}
         key = _plan_key(model, 0, sp, lengths, valid, sample_ids)
@@ -578,7 +579,7 @@ class Flux3KleinPipeline:
         if modulation is None:
             self._release_traces()
             modulation = plan.step_modulation[steps] = [
-                transformer.modulation_rows(t_embed, t_ref_embed, plan) for t_embed, t_ref_embed, _ in scalars
+                transformer.modulation_rows(t_embed, t_next_embed, plan) for t_embed, t_next_embed, _ in scalars
             ]
 
         trace_key = (key, size, steps)
@@ -602,7 +603,7 @@ class Flux3KleinPipeline:
                 ttnn.deallocate(tokens)
                 embedded = transformer.embed_text(part)
                 ttnn.deallocate(part)
-                for index, ((t_embed, t_ref_embed, dt), step_modulation) in enumerate(zip(scalars, modulation)):
+                for index, ((t_embed, t_next_embed, dt), step_modulation) in enumerate(zip(scalars, modulation)):
                     image_tokens = ttnn.typecast(x, ttnn.bfloat16)
                     velocity = transformer(
                         plan=plan,
@@ -610,7 +611,7 @@ class Flux3KleinPipeline:
                         image_cond_embedded=None,
                         image_tokens=image_tokens,
                         t_embed=t_embed,
-                        t_ref_embed=t_ref_embed,
+                        t_next_embed=t_next_embed,
                         modulation=step_modulation,
                     )
                     ttnn.deallocate(image_tokens)
@@ -664,11 +665,13 @@ class Flux3KleinPipeline:
         h, w = latent_shape(size, size)
 
         t0 = time.time()
-        switched = self._free_other_sizes and self._last_layout is not None and self._last_layout[1] != size
-        if self._pair_freeing_size or self._free_other_sizes:
-            self._claim_pairs(
+        switched = (
+            self._free_other_sizes and self._last_request_shape is not None and self._last_request_shape[1] != size
+        )
+        if self._free_ccl_buffers_from_side or self._free_other_sizes:
+            self._free_unused_ccl_buffers(
                 (request.model, size, ref_bucket, prepared.text_rows),
-                free_others=size >= (self._pair_freeing_size or math.inf),
+                free_others=size >= (self._free_ccl_buffers_from_side or math.inf),
                 free_other_sizes=switched,
             )
         if switched:
@@ -738,7 +741,7 @@ class Flux3KleinPipeline:
             image=image, prompt=prepared.prompt, seed=prepared.seed, timings=timings, cached_steps=cached_steps
         )
 
-    def _claim_pairs(self, layout: tuple, free_others: bool, free_other_sizes: bool = False) -> None:
+    def _free_unused_ccl_buffers(self, layout: tuple, free_others: bool, free_other_sizes: bool = False) -> None:
         """Credits the CCL ping-pong pairs (keyed by shape, never evicted) the previous request used to its layout and,
         with `free_others`, frees the allocated pairs only other layouts of its size have used, as _free_other_plans
         does for plans: a DP4 group warmed on every 4096 layout otherwise runs out of DRAM on them. Pairs of a shape the
@@ -746,14 +749,14 @@ class Flux3KleinPipeline:
         mid-render on its next request), unless `free_other_sizes` frees every pair no layout of this size used."""
         for index, ccl in enumerate(self._ccl_managers):
             for key in ccl.take_used_ping_pong_keys():
-                self._pair_users.setdefault((index, key), set()).add(self._last_layout)
-        self._last_layout = layout
+                self._ccl_buffer_users.setdefault((index, key), set()).add(self._last_request_shape)
+        self._last_request_shape = layout
         if not free_others and not free_other_sizes:
             return
         live = [ccl.ping_pong_keys() for ccl in self._ccl_managers]
         stale = [
             (i, key)
-            for (i, key), users in self._pair_users.items()
+            for (i, key), users in self._ccl_buffer_users.items()
             if key in live[i]
             and (
                 (free_others and layout not in users and all(user is None or user[1] == layout[1] for user in users))
@@ -804,12 +807,12 @@ class Flux3KleinPipeline:
         self, transformer: Flux3KleinTransformer, step
     ) -> tuple[ttnn.Tensor, ttnn.Tensor | None, ttnn.Tensor]:
         """A scheduler step's device scalars: the timestep embedding input, the flow map's next one, and dt."""
-        t_embed, t_ref_embed = timestep_inputs(
+        t_embed, t_next_embed = timestep_inputs(
             step.embedding_t, step.embedding_t_next if transformer.flow_map else None
         )
         return (
             self._scalar(t_embed),
-            self._scalar(t_ref_embed) if t_ref_embed is not None else None,
+            self._scalar(t_next_embed) if t_next_embed is not None else None,
             self._scalar(torch.full((1, 1), step.dt)),
         )
 
@@ -819,7 +822,7 @@ class Flux3KleinPipeline:
         plan = self._plan_cache.get(key)
         if plan is None:
             self._release_traces()
-            plan = self._plan_cache[key] = transformer.prepare_plan(layout, sample_ids, sample=sample)
+            plan = self._plan_cache[key] = transformer.prepare_state(layout, sample_ids, sample=sample)
             if len(self._plan_cache) > PLAN_CACHE_SIZE:
                 self._plan_cache.popitem(last=False)[1].deallocate()
         else:
@@ -915,18 +918,18 @@ class Flux3KleinPipeline:
 
         scheduler = Flux3KleinScheduler(steps)
         for index in range(len(scheduler)):
-            t_embed, t_ref_embed, dt = self._step_scalars(transformer, scheduler.step(index))
+            t_embed, t_next_embed, dt = self._step_scalars(transformer, scheduler.step(index))
 
             step_inputs = {
                 "image_tokens": ttnn.typecast(x, ttnn.bfloat16),
                 "t_embed": t_embed,
-                "t_ref_embed": t_ref_embed,
+                "t_next_embed": t_next_embed,
             }
             velocity = self._velocity(
                 transformer, samples, cond_embedded, step_inputs, dbcache, diff_masks, guidance_tt
             )
             x_new = euler_update(x, velocity, dt, mask)
-            for t in (x, velocity, t_embed, t_ref_embed, dt):
+            for t in (x, velocity, t_embed, t_next_embed, dt):
                 if t is not None:
                     ttnn.deallocate(t)
             x = x_new

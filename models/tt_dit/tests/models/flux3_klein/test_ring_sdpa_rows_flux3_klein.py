@@ -26,7 +26,7 @@ from ....models.transformers.flux3_klein.transformer_block_flux3_klein import (
     Flux3KleinAttention,
 )
 from ....models.transformers.flux3_klein.transformer_flux3_klein import Flux3KleinSequenceLayout
-from ....pipelines.flux3_klein.packing import TEXT_BUCKETS, TEXT_BUCKETS_BY_LAYOUT
+from ....pipelines.flux3_klein.packing import TEXT_BUCKETS, TEXT_BUCKETS_BY_SIDE_AND_REFERENCE_LENGTH
 from ....pipelines.flux3_klein.pipeline_flux3_klein import REFERENCE_TOKEN_BUCKETS, SIZES
 
 SP8_ROWS = {
@@ -44,7 +44,7 @@ def _lengths(sp: int, size: int) -> set[int]:
     """Every ring SDPA length (all devices) of a size's layouts."""
     lengths = set()
     for ref in (0, *REFERENCE_TOKEN_BUCKETS):
-        for text in TEXT_BUCKETS_BY_LAYOUT.get((size, ref), TEXT_BUCKETS):
+        for text in TEXT_BUCKETS_BY_SIDE_AND_REFERENCE_LENGTH.get((size, ref), TEXT_BUCKETS):
             layout = Flux3KleinSequenceLayout(sp, {"image": (size // 16) ** 2, "image_cond": ref, "text": text}, 1, ref)
             lengths |= {layout.padded[m] for m in layout.modes} | {layout.total_padded}
     return lengths
@@ -95,7 +95,7 @@ def test_dp4_picks_a_512_k_chunk_and_its_tables(size):
 def test_dp4_4096_image_and_single_stage_rows_are_listed():
     rows = set()
     for ref in (0, *REFERENCE_TOKEN_BUCKETS):
-        for text in TEXT_BUCKETS_BY_LAYOUT.get((4096, ref), TEXT_BUCKETS):
+        for text in TEXT_BUCKETS_BY_SIDE_AND_REFERENCE_LENGTH.get((4096, ref), TEXT_BUCKETS):
             layout = Flux3KleinSequenceLayout(4, {"image": 256 * 256, "image_cond": ref, "text": text}, 1, ref)
             rows |= {layout.rows["image"], layout.total_padded // 4}
     assert rows == set(SP4_TP2_RING_SDPA_CHUNKS_BY_LOCAL_ROWS)

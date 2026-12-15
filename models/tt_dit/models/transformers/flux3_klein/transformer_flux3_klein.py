@@ -172,9 +172,9 @@ def modulation_indices(mode_ids: torch.Tensor, stage: str) -> tuple[torch.Tensor
     return tuple(out)
 
 
-def timestep_inputs(t_embed: float, t_ref_embed: float | None) -> tuple[torch.Tensor, torch.Tensor | None]:
+def timestep_inputs(t_embed: float, t_next_embed: float | None) -> tuple[torch.Tensor, torch.Tensor | None]:
     t = torch.tensor([[t_embed], [0.0], [0.0]], dtype=torch.float32)
-    t_ref = torch.tensor([[t_ref_embed]], dtype=torch.float32) if t_ref_embed is not None else None
+    t_ref = torch.tensor([[t_next_embed]], dtype=torch.float32) if t_next_embed is not None else None
     return t, t_ref
 
 
@@ -239,7 +239,7 @@ class Flux3KleinModulation(Module):
         return ttnn.typecast(ttnn.typecast(self.time_proj(t), ttnn.bfloat16), ttnn.float32)
 
     def forward(
-        self, t_embed: ttnn.Tensor, t_ref_embed: ttnn.Tensor | None
+        self, t_embed: ttnn.Tensor, t_next_embed: ttnn.Tensor | None
     ) -> tuple[ttnn.Tensor, tuple[ttnn.Tensor, ttnn.Tensor]]:
         if self._row_mask is None:
             mask = torch.tensor([[1.0], [1.0], [0.0]]).expand(MOD_VEC_ROWS, HIDDEN).contiguous()
@@ -248,7 +248,7 @@ class Flux3KleinModulation(Module):
             )
         vec = self.time_in(self._sinusoid(t_embed))
         if self.ref_time_in is not None:
-            vec = ttnn.add(vec, self.ref_time_in(self._sinusoid(t_ref_embed)))
+            vec = ttnn.add(vec, self.ref_time_in(self._sinusoid(t_next_embed)))
         vec = ttnn.reshape(vec, (1, vec.shape[-2], HIDDEN))
         act = ttnn.typecast(ttnn.multiply(ttnn.silu(vec), self._row_mask), ttnn.bfloat16)
         chunks = self.lin(act, parallel_config=self.parallel_config, dtype=ttnn.bfloat16)
@@ -263,7 +263,7 @@ class Flux3KleinModulation(Module):
         return table, (row0(chunks[MOD_FINAL_SHIFT_CHUNK]), row0(chunks[MOD_FINAL_SCALE_CHUNK]))
 
 
-class Flux3KleinEarlyStacks(Module):
+class Flux3KleinModeBlocks(Module):
     """The per-mode blocks that run before the modes are joined."""
 
     def __init__(
@@ -273,7 +273,7 @@ class Flux3KleinEarlyStacks(Module):
         ccl_manager: CCLManager,
         parallel_config: DiTParallelConfig,
         is_fsdp: bool,
-        linear1: bool,
+        fuse_qkv_mlp_in: bool,
     ) -> None:
         super().__init__()
         for mode in MODES:
@@ -286,7 +286,7 @@ class Flux3KleinEarlyStacks(Module):
                         ccl_manager=ccl_manager,
                         parallel_config=parallel_config,
                         is_fsdp=is_fsdp,
-                        linear1=linear1,
+                        fuse_qkv_mlp_in=fuse_qkv_mlp_in,
                     )
                     for _ in range(EARLY_DEPTH)
                 ),
@@ -311,7 +311,7 @@ class Flux3KleinEarlyStacks(Module):
 
 
 @dataclass
-class Flux3KleinPlan:
+class Flux3KleinTransformerState:
     """Device-side per-request constants: RoPE tables, modulation row indices and row gathers."""
 
     layout: Flux3KleinSequenceLayout
@@ -380,7 +380,7 @@ class Flux3KleinTransformer(Module):
         ccl_manager: CCLManager,
         parallel_config: DiTParallelConfig,
         is_fsdp: bool = False,
-        linear1: bool = False,
+        fuse_qkv_mlp_in: bool = False,
     ) -> None:
         super().__init__()
         tp_axis = parallel_config.tensor_parallel.mesh_axis
@@ -404,8 +404,12 @@ class Flux3KleinTransformer(Module):
         self.modulation = Flux3KleinModulation(
             flow_map=flow_map, device=device, ccl_manager=ccl_manager, parallel_config=parallel_config
         )
-        self.early = Flux3KleinEarlyStacks(
-            device=device, ccl_manager=ccl_manager, parallel_config=parallel_config, is_fsdp=is_fsdp, linear1=linear1
+        self.early = Flux3KleinModeBlocks(
+            device=device,
+            ccl_manager=ccl_manager,
+            parallel_config=parallel_config,
+            is_fsdp=is_fsdp,
+            fuse_qkv_mlp_in=fuse_qkv_mlp_in,
         )
         self.single_blocks = ModuleList(
             Flux3KleinTransformerBlock(
@@ -413,7 +417,7 @@ class Flux3KleinTransformer(Module):
                 ccl_manager=ccl_manager,
                 parallel_config=parallel_config,
                 is_fsdp=is_fsdp,
-                linear1=linear1,
+                fuse_qkv_mlp_in=fuse_qkv_mlp_in,
             )
             for _ in range(SINGLE_DEPTH)
         )
@@ -453,7 +457,7 @@ class Flux3KleinTransformer(Module):
         ttnn.copy_host_to_device_tensor(self._logical_n_tensor(n, on_host=True), buffer)
         return buffer
 
-    def write_logical_n(self, plan: Flux3KleinPlan, *, sample: int) -> None:
+    def write_logical_n(self, plan: Flux3KleinTransformerState, *, sample: int) -> None:
         """Write ``plan``'s attended lengths into the logical_n buffers it refers to. A plan reused across requests
         keeps the buffers, not their values: another request with other lengths may have written them since."""
         layout = plan.layout
@@ -465,9 +469,9 @@ class Flux3KleinTransformer(Module):
         for src, dst in STATE_PREFIXES:
             rename_substate(state, src, dst)
 
-    def prepare_plan(
+    def prepare_state(
         self, layout: Flux3KleinSequenceLayout, ids: dict[str, torch.Tensor], *, sample: int = 0
-    ) -> Flux3KleinPlan:
+    ) -> Flux3KleinTransformerState:
         """``sample`` picks the logical_n buffers: samples of one request that run interleaved need different ones."""
 
         def rope(mode_ids: torch.Tensor, padded: int) -> tuple[ttnn.Tensor, ttnn.Tensor]:
@@ -491,7 +495,7 @@ class Flux3KleinTransformer(Module):
         ids = {m: ids[m][: layout.lengths[m]].float() for m in modes}
         ids = {m: torch.nn.functional.pad(t, (0, 0, 0, layout.lengths[m] - t.shape[0])) for m, t in ids.items()}
         single_ids = torch.stack([ids[m][i] for m, i in layout.single_rows()])
-        return Flux3KleinPlan(
+        return Flux3KleinTransformerState(
             layout=layout,
             early_rope={m: rope(ids[m], layout.padded[m]) for m in modes},
             early_mod={m: tuple(indices(i) for i in modulation_indices(layout.mode_ids(m), "early")) for m in modes},
@@ -527,15 +531,15 @@ class Flux3KleinTransformer(Module):
         text_embedded: ttnn.Tensor,
         image_cond_embedded: ttnn.Tensor | None,
         t_embed: ttnn.Tensor,
-        t_ref_embed: ttnn.Tensor | None,
-        plan: Flux3KleinPlan,
+        t_next_embed: ttnn.Tensor | None,
+        plan: Flux3KleinTransformerState,
         modulation: Flux3KleinModulationRows | None = None,
     ) -> tuple[ttnn.Tensor, Flux3KleinCarry]:
-        """``modulation``: this step's rows from `modulation_rows` (t_embed / t_ref_embed then go unused); None
+        """``modulation``: this step's rows from `modulation_rows` (t_embed / t_next_embed then go unused); None
         computes them here."""
         layout = plan.layout
         if modulation is None:
-            modulation = self.modulation_rows(t_embed, t_ref_embed, plan)
+            modulation = self.modulation_rows(t_embed, t_next_embed, plan)
 
         x = {"image": self.emb_in_image(image_tokens, parallel_config=self._parallel_config), "text": text_embedded}
         if image_cond_embedded is not None:
@@ -561,10 +565,10 @@ class Flux3KleinTransformer(Module):
         )
 
     def modulation_rows(
-        self, t_embed: ttnn.Tensor, t_ref_embed: ttnn.Tensor | None, plan: Flux3KleinPlan
+        self, t_embed: ttnn.Tensor, t_next_embed: ttnn.Tensor | None, plan: Flux3KleinTransformerState
     ) -> Flux3KleinModulationRows:
         """A step's modulation table gathered into the plan's per-row (shift, scale + 1, gate) for every stage."""
-        table, (final_shift, final_scale_plus_one) = self.modulation(t_embed, t_ref_embed)
+        table, (final_shift, final_scale_plus_one) = self.modulation(t_embed, t_next_embed)
         return Flux3KleinModulationRows(
             early={mode: tuple(gather_rows(table, idx) for idx in plan.early_mod[mode]) for mode in plan.layout.modes},
             single=tuple(gather_rows(table, idx) for idx in plan.single_mod),

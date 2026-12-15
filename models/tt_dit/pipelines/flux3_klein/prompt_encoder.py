@@ -18,7 +18,7 @@ from ...encoders.qwen3vl.model_qwen3vl import Qwen3VlTextEncoder
 from ...parallel.manager import CCLManager
 from ...utils import tensor
 from ...utils.tensor import bf16_tensor
-from .packing import MAX_TEXT_LENGTH, padded_text_length, text_ids
+from .packing import MAX_TEXT_LENGTH, attended_text_length, text_ids
 
 ROPE_CACHE_SIZE = 8
 
@@ -43,7 +43,7 @@ class Flux3KleinPromptEncoder:
         tokenizer = self._processor.tokenizer
         max_length = length or MAX_TEXT_LENGTH
         real = tokenizer(text, return_tensors="pt", truncation=True, max_length=max_length)["input_ids"].shape[1]
-        valid = min(padded_text_length(real), max_length)
+        valid = min(attended_text_length(real), max_length)
         inputs = tokenizer(text, return_tensors="pt", padding="max_length", truncation=True, max_length=length or valid)
         return inputs["input_ids"], inputs["attention_mask"], valid
 

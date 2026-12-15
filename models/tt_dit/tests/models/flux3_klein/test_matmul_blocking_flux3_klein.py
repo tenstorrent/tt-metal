@@ -83,7 +83,10 @@ def shape_tables(monkeypatch):  # empty, as an import leaves them; a transformer
 register = matmul_configs_flux3_klein.register_layout_shape_configs
 LAYOUT_TABLES = {
     (8, 4): (matmul_configs_flux3_klein.SP8_AGMM_SHAPE_CONFIGS, {}),
-    (4, 2): (matmul_configs_flux3_klein.DP4_AGMM_SHAPE_CONFIGS, matmul_configs_flux3_klein.DP4_MATMUL_SHAPE_CONFIGS),
+    (4, 2): (
+        matmul_configs_flux3_klein.SP4_TP2_AGMM_SHAPE_CONFIGS,
+        matmul_configs_flux3_klein.SP4_TP2_PROJ_OUT_MATMUL_CONFIGS,
+    ),
 }
 
 
@@ -121,7 +124,7 @@ def test_every_other_shape_resolves_as_without_the_entries(shape_tables, layout)
     swept = {(m, n, tp) for m, _, n, tp in agmm_table}
     # DP4's 12x9 MLP blockings are keyed (M, K, N), so they reach both TP sizes and every M of the same M per core
     if layout == (4, 2):
-        dp4 = matmul_configs_flux3_klein.DP4_MLP_BLOCKINGS
+        dp4 = matmul_configs_flux3_klein.SP4_TP2_QKV_MLP_IN_BLOCKINGS
         near = matmul._same_m_per_core_match
         swept |= {(m, n, tp) for m, n, tp in agmm_shapes if (m, 3072, n) in dp4 or near(dp4, m, 3072, n, 12)}
     swept_mm = {(m, k, n, tuple(grid)) for m, k, n, *grid in mm_table}
