@@ -66,6 +66,26 @@ def test_reduce_scatter_buffers_keep_output_only_pairs_apart(monkeypatch, fused_
     assert len(manager._ping_pong_buffer_cache) == 2
 
 
+@pytest.mark.parametrize(
+    ("fabric", "is_2d"),
+    [
+        (ttnn.FabricConfig.FABRIC_1D, False),
+        (ttnn.FabricConfig.FABRIC_1D_RING, False),
+        (ttnn.FabricConfig.FABRIC_2D, True),
+        (ttnn.FabricConfig.FABRIC_2D_TORUS_X, True),
+        (ttnn.FabricConfig.MGD_DEFAULT, True),
+    ],
+    ids=["fabric_1d", "fabric_1d_ring", "fabric_2d", "torus_x", "mgd_default"],
+)
+def test_fabric_is_2d(monkeypatch, fabric, is_2d) -> None:
+    monkeypatch.setattr(ttnn, "get_fabric_config", lambda mesh_device: fabric)
+    monkeypatch.setattr(ttnn, "synchronize_device", lambda mesh_device: None)
+    monkeypatch.setattr(CCLManager, "_usable", lambda self, topology: [Ring, Linear])
+    for name in ("_init_subdevice", "_init_semaphores"):
+        monkeypatch.setattr(CCLManager, name, lambda self: None)
+    assert CCLManager(SimpleNamespace()).fabric_is_2d == is_2d
+
+
 @pytest.mark.parametrize("topology", ["ring", ttnn.FabricType.TORUS_X], ids=["str", "fabric_type"])
 def test_manager_refuses_an_unknown_topology(expect_error, topology) -> None:
     with expect_error(ValueError, "can't take topology"):
