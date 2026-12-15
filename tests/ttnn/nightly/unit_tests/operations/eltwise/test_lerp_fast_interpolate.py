@@ -297,14 +297,15 @@ def test_lerp_fast_interpolate_fallback_matches_default(device, capfd, fallback,
     """The composite fallback ignores fast_interpolate (with a one-time warning) and returns the default result.
 
     The warning is logged once per process (std::call_once), so an earlier case or test may already have logged it and
-    its presence can't be asserted per case. The default call must never log it.
+    its presence can't be asserted per case. The default call must never log it; it runs first, so it would log the
+    warning if the flag were still unused.
     """
     input_tensor, end_tensor, weight = _fallback_inputs(device, fallback, use_scalar_weight)
 
-    fast = ttnn.to_torch(ttnn.lerp(input_tensor, end_tensor, weight, fast_interpolate=True))
     capfd.readouterr()
     default = ttnn.to_torch(ttnn.lerp(input_tensor, end_tensor, weight))
     default_log = "".join(capfd.readouterr())
+    fast = ttnn.to_torch(ttnn.lerp(input_tensor, end_tensor, weight, fast_interpolate=True))
 
     assert FALLBACK_WARNING not in default_log, "fast_interpolate=False must not warn"
     assert torch.equal(fast, default)
