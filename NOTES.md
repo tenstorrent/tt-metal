@@ -1338,3 +1338,34 @@ NEXT (the continuation): the preset commit's proof job and landing, see the foll
 - 17:58 PST: the hand-off check asked for the new tests on their base commits. Halo tests on 03e000630779 with the fix's test
   file: 7 failed (`KeyError: '_row_pieces'`). Preset test on 0ef5cfaa8ead with c1386094baad's test file: 1 failed
   (`assert True is False`). Commands and the de-slop answers (two `64`, `_t_neighbor_pad` 65 -> 92 lines) are in result.json's self_check.
+
+## Run 7576 (task #1926), from 18:03 PST 12-14
+
+Land worktree: `tmp/land`, branch `ttp/t1926-continue-the-4x8-preset-turns-the-refere-land`, ONE commit over
+origin/ltx-rt 5b8e5dee0004: **6e3ab229be9b** (tree 85563797911c; 150 added lines). The message gets its device
+rows by `git commit --amend` before the push (tree unchanged). Commit there with
+`SKIP=check-models-do-not-import-tests` (the hook fails on ltx-rt's own models/tt_dit/tools/diffvae_bench.py).
+
+Step 1, review of draft 1768454c98be: done 18:25 PST.
+- on_evict: the drop now goes through the table: new `Residency.evict(module)` (the loop `load` had), called by
+  `load` and by `_prepare_audio_encoder` (`_ensure_residency_entry(stale)` first). Weights freed, entry's
+  `on_evict` run (`()` co-resident, else `release_traces`).
+- CCL buffers: an eviction frees none either; the BH presets keep them by design (traced, persistent); the manager
+  has no per-owner record. Left as is, said in the code comment and the commit message.
+- Key: read once at the build again (`_audio_t_shard_key`, set in `__init__`); the property asks the class only
+  for `_audio_t_shard_off_meshes`.
+- Device test at test_audio_minimax_h3.py:905: to run as its own broker job after the warm passes.
+- `adopt` has no caller here: host tests only. New real-table test
+  `test_audio_encoder_built_for_the_other_split_is_evicted_and_built_again[True|False]` in
+  test_transformer_switch_minimax_h3.py; `test_evict_follows_the_modules_entry` in unit/test_residency.py.
+- Host tests on 6e3ab229be9b (build 91b739f8f40b): test_residency + test_flash + test_pipeline +
+  test_transformer_switch (-k "not renders_each_way"): 157 passed, 84 skipped.
+- On base 5b8e5dee0004 (worktree tmp/base, the four test files copied in), -k "test_evict_follows_the_modules_entry
+  or test_reference_voice_encoder_split_by_model_and_mesh or test_adopt_and_release_build_the_reference_voice_encoder_again
+  or test_build_audio_encoder_time_shards_over_the_columns or test_audio_encoder_built_for_the_other_split":
+  10 failed (AttributeError: 'Residency' object has no attribute 'evict'; ... has no attribute 'audio_t_shard').
+- `ttp slop --diff origin/ltx-rt..HEAD`: "models: magic +2 (longest function now 3728 lines)": the two are the
+  mesh shape `(4, 8)` in Flash's `_audio_t_shard_off_meshes` (the preset tables' own key) and the key value "1";
+  the long function is `__init__` (+1 line, the key read).
+
+Next: step 2 (warm passes on yyz2-d30u08 through its broker; read the broker's status first, one ssh call).
