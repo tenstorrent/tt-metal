@@ -250,8 +250,10 @@ ttnn::device_operation::ProgramArtifacts LayerNormWelfordProgramFactory::create_
         // dfb::xmm to hold a row when there is a gamma, and a row-sized ring of whole-tile beta when there is a
         // beta. Used whenever those fit.
         const tt::DataFormat betat_df = gamma.has_value() ? datatype_to_dataformat_converter(gamma->dtype()) : stats_df;
+        // Four one-tile statistics rings either way: ex, ex2pe, tmp and shift in the fused kernel; ex2pe, shift,
+        // pstat and pall in the split-row kernel, which computes mean * rstd in DEST and exchanges one
+        // statistics tile per compute unit.
         const uint64_t fused_fixed_bytes = 4 * ring_bytes(stats_df, 1) + ring_bytes(out_df, stream_window) +
-                                           (split ? 2 * ring_bytes(stats_df, 2) : 0) +
                                            (gamma.has_value() ? ring_bytes(stats_df, Wt) : 0) +
                                            (beta.has_value() ? ring_bytes(betat_df, Wt) : 0);
         const bool fused = fused_fixed_bytes + affine_bytes + ring_bytes(in_df, 2 * batch) <= l1_budget;
@@ -306,15 +308,20 @@ ttnn::device_operation::ProgramArtifacts LayerNormWelfordProgramFactory::create_
             spec.dataflow_buffers.push_back(
                 dfb(names.beta, datatype_to_dataformat_converter(beta->dtype()), stream_window));
         }
-        spec.dataflow_buffers.push_back(dfb(names.ex, stats_df, 1));
+        if (!split) {
+            spec.dataflow_buffers.push_back(dfb(names.ex, stats_df, 1));
+        }
         spec.dataflow_buffers.push_back(dfb(names.ex2pe, stats_df, 1));
         spec.dataflow_buffers.push_back(dfb(names.out, out_df, stream_window));
         if (split) {
-            spec.dataflow_buffers.push_back(dfb(names.pstat, stats_df, 2));
-            spec.dataflow_buffers.push_back(dfb(names.pall, stats_df, 2));
+            // One tile per compute unit and row: its mean and variance, as two slots of the tile.
+            spec.dataflow_buffers.push_back(dfb(names.pstat, stats_df, 1));
+            spec.dataflow_buffers.push_back(dfb(names.pall, stats_df, 1));
         }
         if (fused) {
-            spec.dataflow_buffers.push_back(dfb(names.tmp, stats_df, 1));
+            if (!split) {
+                spec.dataflow_buffers.push_back(dfb(names.tmp, stats_df, 1));
+            }
             spec.dataflow_buffers.push_back(dfb(names.shift, stats_df, 1));
             if (gamma.has_value()) {
                 spec.dataflow_buffers.push_back(dfb(names.xmm, stats_df, Wt));
@@ -393,8 +400,6 @@ ttnn::device_operation::ProgramArtifacts LayerNormWelfordProgramFactory::create_
         // Compute: C NEOs.
         Group<DFBBinding> compute_dfbs{
             ConsumerOf(names.in, "in"),
-            ProducerOf(names.ex, "ex"),
-            ConsumerOf(names.ex, "ex"),
             ProducerOf(names.ex2pe, "ex2pe"),
             ConsumerOf(names.ex2pe, "ex2pe"),
             ProducerOf(names.out, "out"),
@@ -406,9 +411,13 @@ ttnn::device_operation::ProgramArtifacts LayerNormWelfordProgramFactory::create_
         if (split) {
             compute_dfbs.push_back(ProducerOf(names.pstat, "pstat"));
             compute_dfbs.push_back(AllConsumerOf(names.pall, "pall"));
+        } else {
+            self_loop(names.ex, "ex");
         }
         if (fused) {
-            self_loop(names.tmp, "tmp");
+            if (!split) {
+                self_loop(names.tmp, "tmp");
+            }
             self_loop(names.shift, "shift");
             if (gamma.has_value()) {
                 self_loop(names.xmm, "xmm");
@@ -432,9 +441,14 @@ ttnn::device_operation::ProgramArtifacts LayerNormWelfordProgramFactory::create_
         // bcast ops unpack to SRC. (Input and gamma / beta are pinned to BFLOAT16 by validate; fp32 input
         // would need an UnpackToSrc mode too, see tt-llk#1559.)
         if (stats_df == tt::DataFormat::Float32) {
-            std::vector<DFBSpecName> fp32_rings{names.ex, names.ex2pe};
+            std::vector<DFBSpecName> fp32_rings{names.ex2pe};
+            if (!split) {
+                fp32_rings.push_back(names.ex);
+            }
             if (fused) {
-                fp32_rings.push_back(names.tmp);
+                if (!split) {
+                    fp32_rings.push_back(names.tmp);
+                }
                 fp32_rings.push_back(names.shift);
                 if (gamma.has_value()) {
                     fp32_rings.push_back(names.xmm);

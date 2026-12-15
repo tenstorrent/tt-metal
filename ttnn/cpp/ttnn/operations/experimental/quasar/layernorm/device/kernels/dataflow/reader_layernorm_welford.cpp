@@ -2,13 +2,13 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-// Quasar layer_norm (Welford) reader: R DM harts feed C NEOs through STRIDED rings.
+// Quasar layer_norm (Welford) reader: R DM harts feed C compute units through STRIDED rings.
 //
 // Ring geometry (host): dfb::in / gamma / beta have R producers and C consumers, so producer hart p owns
 // entries p, p+R, ... and its k-th push lands with consumer (p + (k mod C/R) * R). Hart p therefore feeds
-// NEOs p, p+R, p+2R, ... in strict rotation, one tile each, and keeps those NEOs' streams in lock-step.
-// Every NEO runs rounds = NCHt / C rows (the host deals rows in groups of C); NEO t's round-k row is
-// row_start + k*C + t.
+// compute units p, p+R, p+2R, ... in strict rotation, one tile each, and keeps those units' streams in
+// lock-step. Without SPLIT every unit runs rounds = NCHt / C rows (the host deals rows in groups of C); unit
+// t's round-k row is row_start + k*C + t.
 //
 // Per row, in the order the compute consumes:
 //   pass 1:  in <- tiles 0..Wt-1
@@ -18,13 +18,26 @@
 //   where tail (host compile-time arg) = cb_length / 2, a divisor of Wt and src(p) = (Wt - tail + p) mod Wt; both
 //   mappings live in layernorm_welford_common.hpp, shared with the compute and writer kernels.
 //
-// in / gamma / beta use DFB implicit sync (noc.async_read<TXN_ID>, DM0 ISR posts credits in half-window
-// batches); eps is filled by the RISC and pushed explicitly, so the host opts it out of implicit sync.
+// With SPLIT (a row is split across the compute units: unit t's tiles are t, t + C, ... of the row) the order is:
+//   once   :  in <- the first row's tiles, issued before the rest of the set-up (the compute units are already
+//             waiting for them), then the other accessors and rings
+//   per row:  in <- tiles 0..Wt-1 (rows after the first)
+//             beta <- tiles 0..Wt-1, after the first row only (the compute expands beta once, after that
+//             row's pass 1)
+//             relay: for each unit of this hart, one tile dfb::pstat -> dfb::pall. Only the head of the tile
+//             holds data (the unit's mean and variance, stats_tile_bytes / 8), so only that much is copied.
+//             pass 2 as above (stage by stage: the reloaded head, then gamma)
 //
-// Compile-time args: Wt, cb_length, tail, block_size, compute_threads   Runtime args: row_start, NCHt, eps
+// in / gamma / beta use DFB implicit sync (noc.async_read<TXN_ID>, DM0 ISR posts credits in half-window
+// batches); eps is filled by the RISC and pushed explicitly, so the host opts it out of implicit sync, as it
+// does dfb::pstat and dfb::pall (1 entry per compute unit each).
+//
+// Compile-time args: Wt, cb_length, tail, block_size, compute_threads, stats_tile_bytes (SPLIT: bytes of a
+//                    whole dfb::pstat / dfb::pall tile)
+// Runtime args: row_start, NCHt, eps
 // Defines: FUSE_GAMMA, FUSE_BETA, XMM_ROW (pass 2 stage by stage: reload, gamma, beta in turn),
 //          FUSED (the fused / split compute kernels: no eps tile, beta once per kernel),
-//          SPLIT (a row is split across the NEOs: NEO t's tiles are t, t + C, ...; relay their statistics)
+//          SPLIT (the split compute kernel: see above)
 
 #include <cstdint>
 
@@ -53,9 +66,9 @@ void kernel_main() {
 
     const uint32_t p = get_my_thread_id();
     const uint32_t R = get_num_threads();
-    const uint32_t group = C / R;  // NEOs fed by this hart: p, p+R, ...
+    const uint32_t group = C / R;  // compute units fed by this hart: p, p+R, ...
 #ifdef SPLIT
-    const uint32_t rounds = NCHt;  // every NEO works on every row: NEO t takes tiles t, t + C, ... of it
+    const uint32_t rounds = NCHt;  // every compute unit works on every row: unit t takes tiles t, t + C, ... of it
 #else
     const uint32_t rounds = NCHt / C;  // the host deals rows in groups of C
 #endif
@@ -63,10 +76,40 @@ void kernel_main() {
     Noc noc;
     const auto in_acc = TensorAccessor(tensor::input);
     DataflowBuffer in(dfb::in);
+
+    // Row of compute unit t in round k, and source tile of processing position q (shared definitions).
+    [[maybe_unused]] auto row_of = [&](uint32_t t, uint32_t k) __attribute__((always_inline)) {
+        return qsr_layernorm::row_of(row_start, C, t, k);
+    };
+    constexpr auto src_of = qsr_layernorm::src_of<Wt, tail>;
+    // DRAM page of tile `tile` (0..Wt-1 of the unit's share) of unit u's round-k row, and of its gamma / beta tile.
 #ifdef SPLIT
+    auto in_page = [&](uint32_t u, uint32_t k, uint32_t tile)
+                       __attribute__((always_inline)) { return (row_start + k) * (Wt * C) + tile * C + u; };
+    auto affine_page = [&](uint32_t u, uint32_t tile) __attribute__((always_inline)) { return tile * C + u; };
+#else
+    auto in_page = [&](uint32_t u, uint32_t k, uint32_t tile)
+                       __attribute__((always_inline)) { return row_of(u, k) * Wt + tile; };
+    auto affine_page = [&]([[maybe_unused]] uint32_t u, uint32_t tile) __attribute__((always_inline)) { return tile; };
+#endif
+
+    // pass 1 of round k: the whole row, rotating over the group per tile
+    auto read_row = [&](uint32_t k) __attribute__((always_inline)) {
+        for (uint32_t w = 0; w < Wt; ++w) {
+            for (uint32_t j = 0; j < group; ++j) {
+                noc.async_read<NocOptions::TXN_ID>(in_acc, in, {.page_id = in_page(p + j * R, k, w)}, {});
+            }
+        }
+    };
+#ifdef SPLIT
+    // The first row's input goes out before the rest of the set-up: the compute units are already waiting for it.
+    read_row(0);
+
     constexpr uint32_t stats_tile_bytes = get_arg(args::stats_tile_bytes);
     DataflowBuffer pstat(dfb::pstat);
     DataflowBuffer pall(dfb::pall);
+    // A unit's mean and variance are Dest rows 0..7 of face 0 of its tile: the first eighth of the tile.
+    constexpr uint32_t relay_bytes = stats_tile_bytes / 8;
     const uint32_t relay_trid = 1 + get_my_thread_id();  // user transaction ids are [1, USER_TXN_ID_MAX]
 #endif
 #ifndef FUSED
@@ -81,57 +124,49 @@ void kernel_main() {
     DataflowBuffer beta(dfb::beta);
 #endif
 
-    // Row of NEO t in round k, and source tile of processing position q (shared definitions).
-    [[maybe_unused]] auto row_of = [&](uint32_t t, uint32_t k) __attribute__((always_inline)) {
-        return qsr_layernorm::row_of(row_start, C, t, k);
-    };
-    constexpr auto src_of = qsr_layernorm::src_of<Wt, tail>;
-    // DRAM page of tile `tile` (0..Wt-1 of the NEO's share) of NEO u's round-k row, and of its gamma / beta tile.
-#ifdef SPLIT
-    auto in_page = [&](uint32_t u, uint32_t k, uint32_t tile)
-                       __attribute__((always_inline)) { return (row_start + k) * (Wt * C) + tile * C + u; };
-    auto affine_page = [&](uint32_t u, uint32_t tile) __attribute__((always_inline)) { return tile * C + u; };
-#else
-    auto in_page = [&](uint32_t u, uint32_t k, uint32_t tile)
-                       __attribute__((always_inline)) { return row_of(u, k) * Wt + tile; };
-    auto affine_page = [&]([[maybe_unused]] uint32_t u, uint32_t tile) __attribute__((always_inline)) { return tile; };
-#endif
-
-    // One eps column-scalar tile per NEO in this hart's group (explicit sync, pushed in rotation order).
+    // One eps column-scalar tile per compute unit in this hart's group (explicit sync, pushed in rotation order).
 #ifndef FUSED
     for (uint32_t j = 0; j < group; ++j) {
         generate_bcast_col_scalar(eps, eps_bits);
     }
 #endif
 #if defined(FUSED) && defined(FUSE_BETA)
-    // The fused compute kernel expands beta to whole tiles once: Wt tiles per NEO, in tile order, once.
-    for (uint32_t w = 0; w < Wt; ++w) {
-        for (uint32_t j = 0; j < group; ++j) {
-            noc.async_read<NocOptions::TXN_ID>(beta_acc, beta, {.page_id = affine_page(p + j * R, w)}, {});
+    // The fused and split compute kernels expand beta to whole tiles once: Wt tiles per compute unit, in tile
+    // order, once. The fused kernel does it before the first row, the split kernel after the first row's pass 1.
+    auto read_beta = [&]() __attribute__((always_inline)) {
+        for (uint32_t w = 0; w < Wt; ++w) {
+            for (uint32_t j = 0; j < group; ++j) {
+                noc.async_read<NocOptions::TXN_ID>(beta_acc, beta, {.page_id = affine_page(p + j * R, w)}, {});
+            }
         }
-    }
+    };
+#ifndef SPLIT
+    read_beta();
+#endif
 #endif
 
     for (uint32_t k = 0; k < rounds; ++k) {
-        // pass 1: the whole row, rotating over the group per tile
-        for (uint32_t w = 0; w < Wt; ++w) {
-            for (uint32_t j = 0; j < group; ++j) {
-                noc.async_read<NocOptions::TXN_ID>(in_acc, in, {.page_id = in_page(p + j * R, k, w)}, {});
-            }
-        }
 #ifdef SPLIT
-        // Relay the partial statistics of this hart's NEOs (mean then var each, in rotation order) into the
-        // ring every NEO reads whole: with every hart relaying, entries 0..C-1 are the means and C..2C-1 the
-        // variances.
-        for (uint32_t s = 0; s < 2 * group; ++s) {
-            pstat.wait_front(1);
+        if (k > 0) {
+            read_row(k);
+        }
+#ifdef FUSE_BETA
+        if (k == 0) {
+            read_beta();
+        }
+#endif
+        // Relay the statistics tile of each of this hart's compute units (in rotation order) into the ring
+        // every unit reads whole. The entry in dfb::pall is reserved first, so nothing but the copy follows
+        // the arrival of the statistics.
+        for (uint32_t s = 0; s < group; ++s) {
             pall.reserve_back(1);
+            pstat.wait_front(1);
             // A tagged local read under an id of this hart's own: an untagged transfer issued after the
             // implicit-sync reads would go out under their sticky transaction id and be credited to their ring.
             noc.async_read<NocOptions::TXN_ID>(
                 UnicastEndpoint{},
                 pall,
-                stats_tile_bytes,
+                relay_bytes,
                 {.noc_x = static_cast<uint32_t>(my_x[noc.get_noc_id()]),
                  .noc_y = static_cast<uint32_t>(my_y[noc.get_noc_id()]),
                  .addr = pstat.get_read_ptr()},
@@ -141,6 +176,8 @@ void kernel_main() {
             pall.push_back(1);
             pstat.pop_front(1);
         }
+#else
+        read_row(k);
 #endif
 #ifdef XMM_ROW
         // pass 2 runs stage by stage over the row: all the reloaded head tiles, then all of gamma, then all

@@ -96,6 +96,17 @@ inline void _welfords_load_recip_(
 }
 
 /**
+ * @brief Table-free 1/(idx+1) for a sample count known to fit one immediate: three instructions, no branch.
+ * @note Always inlined: called once per tile row, where a call, its return and the range check of
+ *       @ref _welfords_load_recip_ cost more math-thread cycles than the three instructions themselves.
+ */
+__attribute__((always_inline)) inline void _welfords_load_recip_narrow_(const std::uint32_t idx) {
+    TT_SFPLOADI(WELFORDS_RECIP_REG, sfpi::SFPLOADI_MOD0_USHORT, idx + 1 /* imm16: N, zero-extended */);
+    TTI_SFPCAST(WELFORDS_RECIP_REG, WELFORDS_RECIP_REG, WELFORDS_CAST_INT32_TO_FP32_RNE);
+    TTI_SFPNONLINEAR(WELFORDS_RECIP_REG, WELFORDS_RECIP_REG, p_sfpnonlinear::RECIP_MODE);  // 1/N
+}
+
+/**
  * @brief Fold one tile row into the running mean and M2; expects 1/(N+1) in WELFORDS_RECIP_REG.
  * @note Dependent MADs are interlocked by hardware, so no SFPNOP sits between them.
  */
@@ -151,13 +162,27 @@ inline void _welfords_load_quad_() {
     TTI_SFPTRANSP;
 }
 
-/** @brief Fold all four rows of quad (I, J); start_idx is the sample index of tile row 0. */
-template <std::size_t RECIPROCAL_SIZE, std::uint32_t I, std::uint32_t J>
+/**
+ * @brief Fold all four rows of quad (I, J); start_idx is the sample index of tile row 0.
+ * @tparam NARROW: table-free only; every sample count of the tile fits one immediate (the caller checked).
+ */
+template <std::size_t RECIPROCAL_SIZE, bool NARROW, std::uint32_t I, std::uint32_t J>
 inline void _calculate_welfords_quad_(
     const std::uint32_t start_idx, const std::array<std::uint32_t, RECIPROCAL_SIZE>& reciprocal_lut) {
     constexpr std::uint32_t QUAD_IDX = (I * FACE_R_DIM) + (J * WELFORDS_QUAD_ROWS);
 
     _welfords_load_quad_<I, J>();
+    if constexpr (NARROW) {
+        _welfords_load_recip_narrow_(start_idx + QUAD_IDX + 0);
+        _welfords_replay_row_<p_sfpu::LREG0 /* INPUT_LREG */>();
+        _welfords_load_recip_narrow_(start_idx + QUAD_IDX + 1);
+        _welfords_replay_row_<p_sfpu::LREG1 /* INPUT_LREG */>();
+        _welfords_load_recip_narrow_(start_idx + QUAD_IDX + 2);
+        _welfords_replay_row_<p_sfpu::LREG2 /* INPUT_LREG */>();
+        _welfords_load_recip_narrow_(start_idx + QUAD_IDX + 3);
+        _welfords_replay_row_<p_sfpu::LREG3 /* INPUT_LREG */>();
+        return;
+    }
     _welfords_load_recip_<RECIPROCAL_SIZE>(start_idx + QUAD_IDX + 0, reciprocal_lut);
     _welfords_replay_row_<p_sfpu::LREG0 /* INPUT_LREG */>();
     _welfords_load_recip_<RECIPROCAL_SIZE>(start_idx + QUAD_IDX + 1, reciprocal_lut);
@@ -209,15 +234,16 @@ inline void _calculate_welfords_quad_rows_(
  * @brief Fold every quad of the tile, top to bottom (Q is the flat quad index).
  * @note Unrolled at compile time because each quad addresses Dest with its own immediate.
  */
-template <std::size_t RECIPROCAL_SIZE, std::uint32_t Q = 0>
+template <std::size_t RECIPROCAL_SIZE, bool NARROW = false, std::uint32_t Q = 0>
 inline void _calculate_welfords_all_quads_(
     const std::uint32_t start_idx, const std::array<std::uint32_t, RECIPROCAL_SIZE>& reciprocal_lut) {
     if constexpr (Q < WELFORDS_QUADS_PER_TILE) {
         _calculate_welfords_quad_<
             RECIPROCAL_SIZE,
+            NARROW,
             Q / WELFORDS_QUADS_PER_FACE_PAIR /* I */,
             Q % WELFORDS_QUADS_PER_FACE_PAIR /* J */>(start_idx, reciprocal_lut);
-        _calculate_welfords_all_quads_<RECIPROCAL_SIZE, Q + 1>(start_idx, reciprocal_lut);
+        _calculate_welfords_all_quads_<RECIPROCAL_SIZE, NARROW, Q + 1>(start_idx, reciprocal_lut);
     }
 }
 
@@ -269,7 +295,16 @@ inline void calculate_welfords(
     [[maybe_unused]] const std::uint32_t start_row = 0,
     [[maybe_unused]] const std::uint32_t num_rows = TILE_R_DIM) {
     if constexpr (!PARTIAL_TILE) {
-        _calculate_welfords_all_quads_<RECIPROCAL_SIZE>(start_idx, reciprocal_lut);
+        if constexpr (RECIPROCAL_SIZE == 0) {
+            // One range check per tile instead of one per row: the tile's last sample count is start_idx + 32.
+            if (start_idx <= WELFORDS_UINT16_MAX - TILE_R_DIM) {
+                _calculate_welfords_all_quads_<RECIPROCAL_SIZE, true /* NARROW */>(start_idx, reciprocal_lut);
+            } else {
+                _calculate_welfords_all_quads_<RECIPROCAL_SIZE>(start_idx, reciprocal_lut);
+            }
+        } else {
+            _calculate_welfords_all_quads_<RECIPROCAL_SIZE>(start_idx, reciprocal_lut);
+        }
     } else {
         if (num_rows == 0) {
             return;
