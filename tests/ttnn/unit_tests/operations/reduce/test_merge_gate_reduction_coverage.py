@@ -123,6 +123,30 @@ def test_int32_max_min_batch_dims_with_negatives(device, op_name, dim):
     assert_equal(expected, got)
 
 
+@pytest.mark.parametrize("op_name", ["max", "min"], ids=["max", "min"])
+def test_int32_max_min_h_sign_split_columns(device, op_name):
+    """INT32 max/min over H. The SFPU column reduce picks each column's result by the sign of its
+    extremes, so neighbouring columns mix all-negative, all-non-negative and mixed data."""
+    torch.manual_seed(0)
+    int32_min = torch.iinfo(torch.int32).min
+    int32_max = torch.iinfo(torch.int32).max
+    ranges = [(int32_min, -1), (0, int32_max), (int32_min, int32_max), (-1, 0)]
+    torch_input = torch.empty((2, 64, 64), dtype=torch.int32)
+    for col in range(64):
+        low, high = ranges[(col // 2) % len(ranges)]
+        torch_input[:, :, col] = torch.randint(low, high, (2, 64), dtype=torch.int64).to(torch.int32)
+        torch_input[col % 2, (5 * col + 3) % 64, col] = low
+        torch_input[(col + 1) % 2, (7 * col + 1) % 64, col] = high
+
+    torch_op = torch.amax if op_name == "max" else torch.amin
+    ttnn_op = ttnn.max if op_name == "max" else ttnn.min
+    expected = torch_op(torch_input, dim=-2)
+
+    tt_input = ttnn.from_torch(torch_input, dtype=ttnn.int32, layout=ttnn.TILE_LAYOUT, device=device)
+    got = ttnn.to_torch(ttnn_op(tt_input, dim=-2))
+    assert_equal(expected, got)
+
+
 def test_bf16_sort_reconfig_indices_include_256(device):
     """bf16 sort at W=512 switches value tiles and UInt16 index tiles.
 
