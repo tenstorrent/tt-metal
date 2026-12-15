@@ -35,8 +35,8 @@ def run_lockstep(ranks, ids, T):
         parts = nxt
 
 
-def selector_lockstep(ranks, hid, anchors, k):
-    """proposals torch [B, k] from HID with the tp ranks' vocab shards (see the module docstring)."""
+def selector_lockstep(ranks, hid, anchors, k, read=True):
+    """proposals torch [B, k] from HID with the tp ranks' vocab shards (see the module docstring); ``read=False``: the device words [1, 1, 1, 32] of the walk instead."""
     r0 = ranks[0]
     cfg, B = r0.cfg, r0.lanes
     rows = r0.select_rows(hid, k)
@@ -69,4 +69,4 @@ def selector_lockstep(ranks, hid, anchors, k):
         return acc
 
     pc, sc = gathered(lambda r: r.pred_cb, pred), gathered(lambda r: r.succ_cb, cand)
-    return r0.finish_proposals(rows, vals_t, cand_t, anchors, k, pc_sc=(pc, sc))
+    return r0.finish_proposals(rows, vals_t, cand_t, anchors, k, pc_sc=(pc, sc), read=read)

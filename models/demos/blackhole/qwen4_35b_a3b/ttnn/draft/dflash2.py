@@ -66,8 +66,9 @@ def _hit_keep(rows_lane, rows_slot, lanes, rs, dt=torch.bfloat16):
     return hit.to(dt), keep.to(dt)
 
 
-def build_tables(cfg: DraftConfig, lanes: int, p_ctx, p_blk, q_heads: int, dt=torch.bfloat16) -> RoundTables:
-    """p_ctx [lanes]: anchor positions of the verify round whose taps are appended (D5); p_blk [lanes]: anchors p' of the draft block (p' = p + ADV)."""
+def build_tables(cfg: DraftConfig, lanes: int, p_ctx, p_blk, q_heads: int, dt=torch.bfloat16, lo=None) -> RoundTables:
+    """p_ctx [lanes]: anchor positions of the verify round whose taps are appended (D5); p_blk [lanes]: anchors p' of the draft block (p' = p + ADV); lo [lanes]: first position each lane's ring holds keys
+    for (None = 0; a cold lane that started generating at P passes P, see ``ring.vis_mask``)."""
     rs, n = cfg.ring_slots, lanes * LANE_ROWS
     cpos = np.array([p_ctx[r % lanes] + r // lanes for r in range(n)])  # verify layout
     bpos = np.array([p_blk[r // LANE_ROWS] + r % LANE_ROWS for r in range(n)])  # lane-major
@@ -75,7 +76,7 @@ def build_tables(cfg: DraftConfig, lanes: int, p_ctx, p_blk, q_heads: int, dt=to
     bc, bs = R.rope_rows(bpos, cfg.hd, cfg.theta, dt)
     ch, ck = _hit_keep([r % lanes for r in range(n)], R.slot(cpos, rs), lanes, rs, dt)
     bh, bk = _hit_keep([r // LANE_ROWS for r in range(n)], R.slot(bpos, rs), lanes, rs, dt)
-    mask = R.additive_mask(list(p_blk), LANE_ROWS, rs, cfg.window, heads=q_heads, dtype=dt).unsqueeze(1)
+    mask = R.additive_mask(list(p_blk), LANE_ROWS, rs, cfg.window, heads=q_heads, dtype=dt, lo=lo).unsqueeze(1)
     return RoundTables(cc, cs, ch, ck, bc, bs, bh, bk, mask, tuple(int(x) for x in p_ctx), tuple(int(x) for x in p_blk))
 
 
@@ -131,6 +132,7 @@ class DraftTT:
         self.succ_cb = ttnn.from_torch(
             torch.cat([rank.succ_cb, zero]), dtype=BF16, layout=RM, device=dev, memory_config=DRAM
         )
+        self._sel = {}
         self.L = []
         for ls in rank.layers:
             wq, wk, wv = ls.w_qkv[:, :qd], ls.w_qkv[:, qd : qd + hd], ls.w_qkv[:, qd + hd :]
@@ -396,13 +398,15 @@ class DraftTT:
     def select_rows(self, hid, k):
         """The K proposal rows (j = 1..k) of every lane out of HID [1,1,32,hidden] -> [1,1,B*k,hidden] (a 0/1 selection matmul: exact)."""
         B = self.lanes
-        sel = torch.zeros(B * k, self.n)
-        for u in range(B):
-            for j in range(k):
-                sel[u * k + j, u * LANE_ROWS + 1 + j] = 1.0
-        return ttnn.matmul(self.up(sel), hid, dtype=BF16, memory_config=DRAM, compute_kernel_config=self.ckc)
+        if k not in self._sel:  # one persistent selection matrix per compiled K (a traced round must not allocate)
+            sel = torch.zeros(B * k, self.n)
+            for u in range(B):
+                for j in range(k):
+                    sel[u * k + j, u * LANE_ROWS + 1 + j] = 1.0
+            self._sel[k] = self.up(sel)
+        return ttnn.matmul(self._sel[k], hid, dtype=BF16, memory_config=DRAM, compute_kernel_config=self.ckc)
 
-    def propose_device(self, hid, anchors, k):
+    def propose_device(self, hid, anchors, k, read=True):
         """The whole selector as ONE batched pass + ONE single-core walk op (no host step): hid [1,1,32,hidden] -> proposals torch [B, k].
 
         batched stage (all B * k proposal slots at once): sel matmul -> lm_head shard -> top-16 -> candidate ids -> predecessor ids (previous slot's candidates, the anchor for
@@ -413,21 +417,35 @@ class DraftTT:
         rows = self.select_rows(hid, k)
         vals, idx = ttnn.topk(self.mm(rows, self.head), k=cfg.topk, dim=-1, largest=True, sorted=True)  # [1,1,rows,16]
         cand = ttnn.reshape(ttnn.to_layout(ttnn.typecast(idx, ttnn.uint32), RM), (self.lanes * k, cfg.topk))
-        return self.finish_proposals(rows, vals, cand, anchors, k)
+        return self.finish_proposals(rows, vals, cand, anchors, k, read=read)
 
-    def finish_proposals(self, rows, vals, cand, anchors, k, pc_sc=None):
-        """From the top-16 (vals bf16 [1,1,B*k,16], cand uint32 RM [B*k,16]) to the proposals: pred ids, codebook gathers (``pc_sc`` = (pc, sc) when the tp ranks gathered them),
-        edge matmul, bf16 round, unary add, the walk op."""
-        cfg, B = self.cfg, self.lanes
-        rows_n = B * k
-        c3 = ttnn.reshape(cand, (B, k, cfg.topk))
-        anc = ttnn.from_torch(
-            torch.as_tensor(anchors).to(torch.int32).reshape(B, 1, 1).expand(B, 1, cfg.topk).contiguous(),
+    def _anchors(self, anchors):
+        """[B, 1, topk] uint32 RM anchor ids (the predecessor of proposal slot 0): a fresh tensor here, a persistent one in ``DraftFused``."""
+        B, topk = self.lanes, self.cfg.topk
+        return ttnn.from_torch(
+            torch.as_tensor(anchors).to(torch.int32).reshape(B, 1, 1).expand(B, 1, topk).contiguous(),
             dtype=ttnn.uint32,
             layout=RM,
             device=self.dev,
             memory_config=DRAM,
         )
+
+    def _walk_out(self):
+        return ttnn.from_torch(
+            torch.zeros(1, 1, 1, 32, dtype=torch.int32),
+            dtype=ttnn.uint32,
+            layout=RM,
+            device=self.dev,
+            memory_config=DRAM,
+        )
+
+    def finish_proposals(self, rows, vals, cand, anchors, k, pc_sc=None, read=True):
+        """From the top-16 (vals bf16 [1,1,B*k,16], cand uint32 RM [B*k,16]) to the proposals: pred ids, codebook gathers (``pc_sc`` = (pc, sc) when the tp ranks gathered them),
+        edge matmul, bf16 round, unary add, the walk op."""
+        cfg, B = self.cfg, self.lanes
+        rows_n = B * k
+        c3 = ttnn.reshape(cand, (B, k, cfg.topk))
+        anc = self._anchors(anchors)
         pred = anc if k == 1 else ttnn.concat([anc, ttnn.slice(c3, (0, 0, 0), (B, k - 1, cfg.topk))], dim=1)
         pred = ttnn.reshape(pred, (rows_n, cfg.topk))
         pc, sc = (
@@ -446,16 +464,12 @@ class DraftTT:
         if cfg.mult != 1.0:
             unary = ttnn.multiply(unary, cfg.mult, dtype=FP32, memory_config=DRAM)
         edges = ttnn.to_layout(ttnn.add(trans, unary, dtype=FP32, memory_config=DRAM), RM)
-        out = ttnn.from_torch(
-            torch.zeros(1, 1, 1, 32, dtype=torch.int32),
-            dtype=ttnn.uint32,
-            layout=RM,
-            device=self.dev,
-            memory_config=DRAM,
-        )
+        out = self._walk_out()
         DraftWalk(
             self.dev, B, k, edges, cand, out
-        ).run()  # rebuilt per call (fresh buffers); a traced round uses persistent ones
+        ).run()  # rebuilt per call (the buffers are the call's); ``read=False`` returns the DEVICE words [1, 1, 1, 32] uint32 (word j B + u = proposal j + 1 of lane u)
+        if not read:
+            return out
         words = ttnn.to_torch(out).reshape(-1).to(torch.int64) & 0xFFFFFFFF
         return words[: k * B].reshape(k, B).t().contiguous()
 

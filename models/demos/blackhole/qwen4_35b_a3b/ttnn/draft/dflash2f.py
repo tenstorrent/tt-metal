@@ -97,7 +97,37 @@ class DraftFused(DraftTT):
             ids=ttnn.from_torch(
                 torch.zeros(1, n, dtype=torch.int32), dtype=ttnn.uint32, layout=RM, device=self.dev, memory_config=DRAM
             ),
+            anc=ttnn.from_torch(
+                torch.zeros(B, 1, cfg.topk, dtype=torch.int32),
+                dtype=ttnn.uint32,
+                layout=RM,
+                device=self.dev,
+                memory_config=DRAM,
+            ),  # the anchors as the predecessor ids of the selector's slot 0
+            walk=ttnn.from_torch(
+                torch.zeros(1, 1, 1, 32, dtype=torch.int32),
+                dtype=ttnn.uint32,
+                layout=RM,
+                device=self.dev,
+                memory_config=DRAM,
+            ),  # the walk op's output words
         )
+
+    def _anchors(self, anchors):
+        if not self.o.ring:
+            return super()._anchors(anchors)
+        self._stage(
+            "anc",
+            torch.as_tensor(anchors)
+            .to(torch.int32)
+            .reshape(self.lanes, 1, 1)
+            .expand(self.lanes, 1, self.cfg.topk)
+            .contiguous(),
+        )
+        return self.P["anc"]
+
+    def _walk_out(self):
+        return super()._walk_out() if not self.o.ring else self.P["walk"]
 
     def _stage(self, name, x):
         t = self.P[name]

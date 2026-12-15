@@ -232,7 +232,7 @@ class DraftMirror:
             parts.append(mm(act, L.w_down))
         return allreduce(parts, self.ar_mode)
 
-    def block(self, anchors, p):
+    def block(self, anchors, p, lo=None):
         """Draft block for lane anchors [lanes] (token ids) at anchor positions p [lanes]; returns hid [lanes, 8, hidden] (post final norm).
         All 8 rows are computed (the device runs a whole 8-row group per lane); a caller may use only 1 + K of them (exact truncation: everything is causal).
         """
@@ -242,8 +242,8 @@ class DraftMirror:
         pos = np.array([p[u] + j for u in range(B) for j in range(LANE_ROWS)])
         cos, sin = R.rope_rows(pos, c.hd, c.theta, self.rope_dt)
         mask = R.additive_mask(
-            p, LANE_ROWS, c.ring_slots, c.window, heads=1, dtype=dt
-        )  # [lanes, 8, rs] (rows = block rows; shared by the heads)
+            p, LANE_ROWS, c.ring_slots, c.window, heads=1, dtype=dt, lo=lo
+        )  # [lanes, 8, rs] (rows = block rows; shared by the heads); lo = first valid position per lane (cold lanes)
         res = self.embed[ids.reshape(-1)]
         r0, h = self.ranks[0], None
         for l in range(c.layers):
