@@ -46,16 +46,43 @@ class Hy4Checkpoint:
     def __init__(self, model_dir):
         self.model_dir = Path(model_dir)
         raw = json.loads((self.model_dir / "config.json").read_text())
-        self.config = Hy4RefConfig.from_dict(raw)
+        self.raw_config = raw
+        self.config = Hy4RefConfig.from_any(raw)  # Hy4 (hy_v4_vl: its text backbone) or Hy4-preview (hy_v4)
         q = raw.get("quantization_config") or {}
         self.quant_algo = (q.get("quantization") or {}).get("quant_algo") or q.get("quant_algo")
+        if q and q.get("quant_method") == "compressed-tensors":
+            raise NotImplementedError("compressed-tensors block FP8 (tencent/Hy4-FP8) is not read by this reference")
         index = self.model_dir / "model.safetensors.index.json"
+        self.index_total_size = None
         if index.exists():
-            self.weight_map = json.loads(index.read_text())["weight_map"]
+            index_json = json.loads(index.read_text())
+            self.weight_map = index_json["weight_map"]
+            self.index_total_size = (index_json.get("metadata") or {}).get("total_size")
         else:
             single = self.model_dir / "model.safetensors"
             with safe_open(str(single), framework="pt") as f:
                 self.weight_map = {k: single.name for k in f.keys()}
+
+    def stamp(self, repo_id: str | None = None, revision: str | None = None) -> dict:
+        """What names this checkpoint, for every file built from it (#68937): the HF repo and revision, the config's
+        identity and the index's total size. ``revision`` defaults to the one ``hf download`` recorded in
+        ``.cache/huggingface/download/config.json.metadata`` (first line), ``repo_id`` to the release the config is."""
+        if revision is None:
+            meta = self.model_dir / ".cache" / "huggingface" / "download" / "config.json.metadata"
+            revision = meta.read_text().split("\n", 1)[0].strip() if meta.exists() else None
+        if repo_id is None:
+            repo_id = {"hy4": "tencent/Hy4", "hy4_preview": "tencent/Hy4-preview"}[self.config.model_family]
+            repo_id += "-FP8" if self.precision != "bf16" else ""
+        return {
+            "repo_id": repo_id,
+            "revision": revision,
+            "model_type": self.raw_config.get("model_type"),
+            "architectures": self.raw_config.get("architectures"),
+            "model_family": self.config.model_family,
+            "index_total_size": self.index_total_size,
+            "path": str(self.model_dir),
+            "precision": self.precision,
+        }
 
     @property
     def precision(self) -> str:

@@ -138,6 +138,19 @@ class PrefixTraceSink:
 
 
 # -------------------------------------------------------------------------------------------- main
+def _code_commit() -> str | None:
+    """The git commit of the tree this module runs from (``+dirty`` with uncommitted changes), or None."""
+    import subprocess
+
+    here = Path(__file__).resolve().parent
+    try:
+        head = subprocess.run(["git", "-C", str(here), "rev-parse", "HEAD"], capture_output=True, text=True, check=True)
+        dirty = subprocess.run(["git", "-C", str(here), "status", "--porcelain", "."], capture_output=True, text=True)
+        return head.stdout.strip() + ("+dirty" if dirty.stdout.strip() else "")
+    except (OSError, subprocess.CalledProcessError):
+        return None
+
+
 def main(argv=None) -> int:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--seq-lens", default="4096", help="comma-separated prompt lengths, e.g. 4096,32768,131072")
@@ -167,6 +180,10 @@ def main(argv=None) -> int:
     p.add_argument("--threads", type=int, default=0, help="torch threads (0 = all cores)")
     p.add_argument("--state-every", type=int, default=0, help="save resumable state every N layers (0 = never)")
     p.add_argument("--resume", action="store_true", help="continue from <longest trace>/" + STATE_FILE)
+    p.add_argument("--hf-repo-id", default=None, help="stamp: the checkpoint's HF repo (default: from its config)")
+    p.add_argument(
+        "--hf-revision", default=None, help="stamp: the checkpoint's HF revision (default: from .cache/huggingface)"
+    )
     args = p.parse_args(argv)
 
     if args.threads:
@@ -215,19 +232,38 @@ def main(argv=None) -> int:
         return (Path(args.out_root) if args.out_root else golden_root()) / name
 
     dtype = torch.float32 if args.kv_dtype == "float32" else torch.bfloat16
+    reference_family = "Hy4 (hy_v4_vl text backbone)" if cfg.model_family == "hy4" else "HF hy_v4"
     provenance = {
         "checkpoint": str(model_dir) if not args.random_tiny else "random-tiny",
         "precision": precision,
         "prompt_source": source,
         "bos_prepended": bos is not None,
         "generator": "models.demos.deepseek_v3_d_p.reference.hy4.generate_golden",
-        "reference": "Hy4PrefillReference fp32 (HF hy_v4 semantics, RoPE paired interleaved; rope angles fp64)",
+        "reference": f"Hy4PrefillReference fp32 ({reference_family} semantics, RoPE paired interleaved; rope angles fp64)",
         "norm_eps": {"rms_norm_eps": cfg.rms_norm_eps, "low_rank_norm_eps": cfg.low_rank_norm_eps},
         "host": socket.gethostname(),
         "started_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         "prefix_of_longest": len(lens) > 1,
     }
     rope_pairing = "interleaved"  # Hy4's checkpoint pairing (reference/hy4/model.py)
+    stamp = None
+    if not args.random_tiny:
+        stamp = {
+            "checkpoint": ckpt.stamp(args.hf_repo_id, args.hf_revision),
+            "reference": {
+                "name": "Hy4PrefillReference",
+                "dtype": "float32 math on the checkpoint's bf16 weights",
+                "rope_pairing": rope_pairing,
+                "rope_angles": "fp64, rounded once to fp32",
+                "positions": "one axis, 0..S-1 (text-only prompt)",
+                "rms_norm_eps": cfg.rms_norm_eps,
+                "low_rank_norm_eps": cfg.low_rank_norm_eps,
+                "index_k_norm_eps": cfg.rms_norm_eps,
+                "kv_dtype": args.kv_dtype,
+                "model_family": cfg.model_family,
+                "code_commit": _code_commit(),
+            },
+        }
     writers = {}
     for n in lens:
         d = out_dir(n)
@@ -247,6 +283,7 @@ def main(argv=None) -> int:
             save_topk=not args.no_topk,
             extra_metadata=provenance,
             rope_pairing=rope_pairing,
+            stamp=stamp,
         )
         if prev is not None:
             w.meta["layers_written"] = list(prev.get("layers_written", []))
