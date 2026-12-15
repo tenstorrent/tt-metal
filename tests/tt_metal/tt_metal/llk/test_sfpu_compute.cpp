@@ -17,6 +17,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <functional>
+#include <iterator>
 #include <limits>
 #include <map>
 #include <numeric>
@@ -3475,6 +3476,91 @@ bool run_sfpu_all_same_buffer(distributed::MeshDevice& mesh_device, const SfpuCo
     return ok;
 }
 
+// The inputs exp_nonpositive_tile supports: 0, -0, -inf, NaN, every binade from the smallest subnormal to -2^7, a fine
+// grid across exp's underflow (-87 .. -104), and random values in [-100, 0].
+std::vector<float> nonpositive_exp_inputs(size_t n, int seed) {
+    std::vector<float> v = {
+        0.0f,
+        -0.0f,
+        -std::numeric_limits<float>::infinity(),
+        std::numeric_limits<float>::quiet_NaN(),
+        -std::numeric_limits<float>::quiet_NaN(),
+        -std::numeric_limits<float>::max()};
+    for (int e = -149; e <= 7; ++e) {
+        v.push_back(-std::ldexp(1.0f, e));
+        v.push_back(-std::ldexp(1.5f, e));
+    }
+    for (int i = 0; i <= 512; ++i) {
+        v.push_back(-87.0f - (17.0f * static_cast<float>(i) / 512.0f));
+    }
+    std::mt19937 rng(seed);
+    std::uniform_real_distribution<float> dist(-100.0f, 0.0f);
+    while (v.size() < n) {
+        v.push_back(dist(rng));
+    }
+    v.resize(n);
+    return v;
+}
+
+// exp_nonpositive_tile against exp_tile<false> on nonpositive_exp_inputs, on the DEST this config sets up: every
+// element the same bits, or NaN in both.
+bool run_sfpu_exp_nonpositive(distributed::MeshDevice& mesh_device, const SfpuConfig& test_config) {
+    const bool is_fp32 = test_config.l1_input_data_format == tt::DataFormat::Float32;
+    const auto values = nonpositive_exp_inputs(test_config.num_tiles * 32 * 32, sfpu_test_seed);
+    std::vector<uint32_t> packed_input;
+    if (is_fp32) {
+        std::transform(values.begin(), values.end(), std::back_inserter(packed_input), [](float f) {
+            return std::bit_cast<uint32_t>(f);
+        });
+    } else {
+        std::vector<bfloat16> bf16(values.size());
+        std::transform(values.begin(), values.end(), bf16.begin(), [](float f) { return bfloat16(f); });
+        packed_input = pack_vector<uint32_t, bfloat16>(bf16);
+    }
+    const auto run = [&](const std::string& chain) {
+        return run_sfpu_pipeline(
+            mesh_device,
+            test_config,
+            {{"SFPU_UNARY_OP", "1"}, {"SFPU_OP_EXP_INCLUDE", "1"}, {"SFPU_OP_CHAIN_0", chain}},
+            packed_input);
+    };
+    const auto got = run("exp_tile_init<false>(); exp_nonpositive_tile(0);");
+    const auto want = run("exp_tile_init<false>(); exp_tile<false>(0);");
+    if (got.size() != want.size()) {
+        return false;
+    }
+    size_t mismatches = 0;
+    const auto check = [&](size_t i, uint32_t a, uint32_t b, float fa, float fb) {
+        if (a == b || (std::isnan(fa) && std::isnan(fb))) {
+            return;
+        }
+        if (mismatches++ < 8) {
+            log_error(tt::LogTest, "element {} (input {}): got {} want {}", i, values[i], fa, fb);
+        }
+    };
+    if (is_fp32) {
+        for (size_t i = 0; i < got.size(); ++i) {
+            check(i, got[i], want[i], std::bit_cast<float>(got[i]), std::bit_cast<float>(want[i]));
+        }
+    } else {
+        const auto g = unpack_vector<bfloat16, uint32_t>(got);
+        const auto w = unpack_vector<bfloat16, uint32_t>(want);
+        for (size_t i = 0; i < g.size(); ++i) {
+            check(
+                i,
+                std::bit_cast<uint16_t>(g[i]),
+                std::bit_cast<uint16_t>(w[i]),
+                static_cast<float>(g[i]),
+                static_cast<float>(w[i]));
+        }
+    }
+    if (mismatches > 0) {
+        log_error(
+            tt::LogTest, "exp_nonpositive_tile: {} of {} elements differ from exp_tile<false>", mismatches, got.size());
+    }
+    return mismatches == 0;
+}
+
 /// Int32 unary SFPU ops: Int8 L1 -> 32-bit Dest -> Int32 L1, compared exactly. Inputs are non-negative,
 /// except for the signed ops (is_signed_int32_unary_op), which get every other nonzero value negated, and the
 /// native Int32 ops (is_native_int32_unary_op), which read two's-complement Int32 L1 through unpack-to-dest.
@@ -5253,6 +5339,44 @@ TEST_F(LLKMeshDeviceFixture, TensixSfpuExpExactColumnFp32) {
         EXPECT_TRUE(unit_tests::compute::sfpu::run_sfpu_all_same_buffer(*device, test_config));
     }
 }
+// exp_nonpositive_tile is exp_tile<false> for x <= 0, -inf and NaN: fp32 in and out on an fp32 DEST (the input
+// unpacked straight into DEST), and bf16 in and out on an fp32 and on a 16-bit DEST.
+class SfpuExpNonpositiveFixture : public LLKMeshDeviceFixture,
+                                  public testing::WithParamInterface<std::tuple<tt::DataFormat, bool>> {};
+
+TEST_P(SfpuExpNonpositiveFixture, TensixSfpuExpNonpositive) {
+    const auto [data_format, en_32bit_dest] = GetParam();
+    const bool is_fp32 = data_format == tt::DataFormat::Float32;
+    if (is_fp32 && arch_ != tt::ARCH::WORMHOLE_B0 && arch_ != tt::ARCH::BLACKHOLE) {
+        GTEST_SKIP() << "fp32 unpack-to-DEST SFPU path: Wormhole and Blackhole";
+    }
+    CoreRange core_range({0, 0}, {0, 0});
+    unit_tests::compute::sfpu::SfpuConfig test_config = {
+        .num_tiles = 2,
+        .tile_byte_size = (is_fp32 ? 4u : 2u) * 32 * 32,
+        .l1_input_data_format = data_format,
+        .l1_output_data_format = data_format,
+        .cores = CoreRangeSet({core_range}),
+        .sfpu_op = "exp_nonpositive",
+        .approx_mode = false,
+        .unpack_to_dest = is_fp32,
+        .en_32bit_dest = en_32bit_dest};
+    for (auto& device : this->devices_) {
+        EXPECT_TRUE(unit_tests::compute::sfpu::run_sfpu_exp_nonpositive(*device, test_config));
+    }
+}
+INSTANTIATE_TEST_SUITE_P(
+    ExpNonpositive,
+    SfpuExpNonpositiveFixture,
+    ::testing::Values(
+        std::make_tuple(tt::DataFormat::Float32, true),
+        std::make_tuple(tt::DataFormat::Float16_b, true),
+        std::make_tuple(tt::DataFormat::Float16_b, false)),
+    [](const testing::TestParamInfo<std::tuple<tt::DataFormat, bool>>& info) {
+        const bool fp32 = std::get<0>(info.param) == tt::DataFormat::Float32;
+        return std::string(fp32 ? "Float32" : "Float16_b") + (std::get<1>(info.param) ? "_fp32_dest" : "_16bit_dest");
+    });
+
 // fill_rows_tile over a 32-bit Dest: the same cases.
 INSTANTIATE_TEST_SUITE_P(
     FillRows,

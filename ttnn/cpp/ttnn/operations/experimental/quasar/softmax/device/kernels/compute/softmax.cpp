@@ -231,6 +231,7 @@ void kernel_main() {
     };
 
     // Dest tile `out` = the statistic in Dest tile `stat`, broadcast across the whole tile.
+    constexpr uint32_t bcast_dst = 1;  // where the row max and 1 / sum are spread before they are packed
     auto broadcast_stat = [&](uint32_t out, uint32_t stat) __attribute__((always_inline)) {
         fill_tile_init();
         fill_tile(out, 0.0f);
@@ -252,9 +253,9 @@ void kernel_main() {
         }
         sfpu_reduce_init<PoolType::MAX, DataFormat::Float32>();
         sfpu_reduce<PoolType::MAX, DataFormat::Float32, kReduceDim>(0);
-        broadcast_stat(1, 0);
+        broadcast_stat(bcast_dst, 0);
         tile_regs_commit();
-        pack_batch(dfb_rowmax, rowmax, 1, 1);
+        pack_batch(dfb_rowmax, rowmax, 1, bcast_dst);
         rowmax.wait_front(1);
     };
 #endif
@@ -288,11 +289,11 @@ void kernel_main() {
                 sfpu_reduce<PoolType::SUM, DataFormat::Float32, kReduceDim>(0);
                 recip_tile_init();
                 recip_tile(0);
-                broadcast_stat(1, 0);
+                broadcast_stat(bcast_dst, 0);
             }
             tile_regs_commit();
             if (last) {
-                pack_batch(dfb_rsum, rsum, 1, 1);
+                pack_batch(dfb_rsum, rsum, 1, bcast_dst);
             } else {
                 pack_batch(dfb_rowsum, rowsum, 1);
             }

@@ -12,32 +12,6 @@
 #include "api/compute/eltwise_unary/exp.h"
 #include "api/compute/eltwise_binary_sfpu.h"
 #include "api/compute/sfpu_binary_bcast.h"
-#include "api/compute/eltwise_unary/fill.h"
-
-// Column 0 of Dest tile `col_dst` spread across all 32 columns of Dest tile `out_dst` (out = 0 + bcast_col(col)).
-ALWI void broadcast_col_to_full(std::uint32_t out_dst, std::uint32_t col_dst) {
-    fill_tile_init();
-    fill_tile(out_dst, 0.0f);
-    sfpu_bcast_col_init();
-    sfpu_add_bcast_col(out_dst, col_dst);
-}
-
-// Replace the 1-tile column vector at the front of `dfb` (column 0 valid) with the full tile: every column = column 0.
-template <std::uint32_t dfb_id, typename DFB>
-ALWI void broadcast_col_in_place(DFB& dfb_obj) {
-    dfb_obj.wait_front(1);
-    tile_regs_acquire();
-    copy_init(dfb_id);
-    copy_tile(dfb_id, 0, 1);
-    broadcast_col_to_full(0, 1);
-    tile_regs_commit();
-    dfb_obj.pop_front(1);
-    dfb_obj.reserve_back(1);
-    tile_regs_wait();
-    pack_tile(0, dfb_id);
-    tile_regs_release();
-    dfb_obj.push_back(1);
-}
 #include "api/dataflow/dataflow_buffer.h"
 #include "experimental/kernel_args.h"
 #include "ttnn/cpp/ttnn/kernel_lib/reduce_helpers_compute.hpp"
@@ -45,6 +19,7 @@ ALWI void broadcast_col_in_place(DFB& dfb_obj) {
 #include "ttnn/cpp/ttnn/kernel_lib/eltwise/api/convenience.hpp"
 #include "ttnn/cpp/ttnn/kernel_lib/eltwise/unary/math.hpp"
 #include "ttnn/cpp/ttnn/kernel_lib/eltwise/core/optional.hpp"
+#include "ttnn/cpp/ttnn/operations/normalization/softmax/device/kernels/attention/compute/softmax_sfpu_helpers.hpp"
 
 namespace ckl = compute_kernel_lib;
 
@@ -53,19 +28,6 @@ constexpr auto max_fp32_mode = ReduceFp32Mode::Accurate;
 #else
 constexpr auto max_fp32_mode = ReduceFp32Mode::Fast;
 #endif
-// exp of x - max(x), which is <= 0 or NaN: exp_nonpositive_tile gives exp_tile<false>'s result there, faster.
-ALWI void exp_sub_max_tile(std::uint32_t idst) {
-    if constexpr (EXP_APPROX) {
-        exp_tile<true>(idst);
-    } else {
-        exp_nonpositive_tile(idst);
-    }
-}
-// exp_sub_max_tile as an eltwise_chain op.
-struct ExpSubMax : ckl::UnaryOp<ExpSubMax, ckl::Dst::D0> {
-    static ALWI void init() { exp_tile_init<EXP_APPROX>(); }
-    static ALWI void exec_impl(uint32_t slot_offset) { exp_sub_max_tile(slot_offset); }
-};
 #ifdef FP32_SFPU_POST_EXP
 constexpr auto sum_fp32_mode = ReduceFp32Mode::Accurate;
 #else
@@ -84,6 +46,7 @@ template <
     const auto& dfb_max_scaler,
     const auto& dfb_max,
     const auto& dfb_out,
+    const auto& dfb_acc,
     typename DFB0,
     typename DFB1,
     typename DFB2,
@@ -122,8 +85,11 @@ void calc_numeric_stable(
 #ifdef FP32_SFPU_PRE_EXP
     // x and max unpack straight to Dest and are subtracted on the SFPU, so neither is truncated to TF32.
     constexpr std::uint32_t max_dst = compute_kernel_lib::DEST_AUTO_LIMIT - 1;
+    const bool full = bcast_full_tile(Wt);
     dfb_in_obj.wait_front(static_cast<uint16_t>(Wt));  // the cumulative max fold leaves the row waited, not popped
-    broadcast_col_in_place<dfb_max>(dfb_max_obj);
+    if (full) {
+        broadcast_col_in_place(dfb_max_obj);
+    }
     dfb_max_obj.wait_front(1);
     for (std::uint32_t wt = 0; wt < Wt; wt += max_dst) {
         const std::uint32_t n = std::min(max_dst, Wt - wt);
@@ -134,47 +100,56 @@ void calc_numeric_stable(
         }
         copy_init(dfb_max);
         copy_tile(dfb_max, 0, max_dst);
-        sub_binary_tile_init();
-        for (std::uint32_t i = 0; i < n; ++i) {
-            sub_binary_tile(i, max_dst, i);
-        }
+        apply_col<ColOp::Sub>(n, max_dst, full);
         exp_tile_init<EXP_APPROX>();
         for (std::uint32_t i = 0; i < n; ++i) {
             exp_sub_max_tile(i);
         }
 #ifdef FP32_SFPU_POST_EXP
-        // Running row sum in the max slot (free after the subtract): 0 + e0 + e1 + ... in tile order, the order
-        // of the reduce fold it replaces. It is carried between groups through recip_sum_exps.
-        constexpr auto dfb_acc = dfb::recip_sum_exps;
+        // Running row sum in the max slot (free after the subtract): e0 + e1 + ... in tile order, the order of the
+        // reduce fold it replaces. It is carried between groups through dfb_acc; a one-tile row's sum is e0, the
+        // exps tile itself, so it is not packed again.
+        std::uint32_t sum_dst = max_dst;
+        std::uint32_t next = 0;
         if (wt == 0) {
-            fill_tile_init();
-            fill_tile(max_dst, 0.0f);
+            sum_dst = 0;
+            next = 1;
         } else {
             dfb_acc_obj.wait_front(1);
             copy_init(dfb_acc);
             copy_tile(dfb_acc, 0, max_dst);
             dfb_acc_obj.pop_front(1);
         }
-        add_binary_tile_init();
-        for (std::uint32_t i = 0; i < n; ++i) {
-            add_binary_tile(max_dst, i, max_dst);
+        if (next < n) {
+            add_binary_tile_init();
+            for (std::uint32_t i = next; i < n; ++i) {
+                add_binary_tile(sum_dst, i, max_dst);
+                sum_dst = max_dst;
+            }
         }
 #endif
         tile_regs_commit();
 #ifdef FP32_SFPU_POST_EXP
-        dfb_acc_obj.reserve_back(1);
+        const bool pack_sum = Wt > 1;
+        if (pack_sum) {
+            dfb_acc_obj.reserve_back(1);
+        }
 #endif
         dfb_out_obj.reserve_back(static_cast<uint16_t>(n));
         tile_regs_wait();
 #ifdef FP32_SFPU_POST_EXP
-        pack_tile(max_dst, dfb::recip_sum_exps);
+        if (pack_sum) {
+            pack_tile(sum_dst, dfb_acc);
+        }
 #endif
         for (std::uint32_t i = 0; i < n; ++i) {
             pack_tile(i, dfb_out);
         }
         tile_regs_release();
 #ifdef FP32_SFPU_POST_EXP
-        dfb_acc_obj.push_back(1);
+        if (pack_sum) {
+            dfb_acc_obj.push_back(1);
+        }
 #endif
         dfb_out_obj.push_back(static_cast<uint16_t>(n));
     }
@@ -506,7 +481,7 @@ void kernel_main() {
 // add numeric_stable
 // fuse exp with sub tiles
 #ifdef NUMERIC_STABLE
-        calc_numeric_stable<dfb_x, dfb_max_scaler, dfb_max, dfb_exps>(
+        calc_numeric_stable<dfb_x, dfb_max_scaler, dfb_max, dfb_exps, dfb::recip_sum_exps>(
             dfb_x_obj, dfb_max_scaler_obj, dfb_max_obj, dfb_exps_obj, dfb_recipsumexps_obj, Wt, ndst);
 #endif
 
@@ -605,7 +580,7 @@ void kernel_main() {
 // add numeric_stable
 // fuse exp with sub tiles
 #ifdef NUMERIC_STABLE
-            calc_numeric_stable<dfb_x, dfb_max_scaler, dfb_max, dfb_exps>(
+            calc_numeric_stable<dfb_x, dfb_max_scaler, dfb_max, dfb_exps, dfb::recip_sum_exps>(
                 dfb_x_obj, dfb_max_scaler_obj, dfb_max_obj, dfb_exps_obj, dfb_recipsumexps_obj, Wt, ndst);
 #endif
         }
@@ -614,7 +589,7 @@ void kernel_main() {
 // add numeric_stable
 // fuse exp with sub tiles
 #ifdef NUMERIC_STABLE
-            calc_numeric_stable<dfb_in0, dfb_max_scaler, dfb_max, dfb_exps>(
+            calc_numeric_stable<dfb_in0, dfb_max_scaler, dfb_max, dfb_exps, dfb::recip_sum_exps>(
                 dfb_in0_obj, dfb_max_scaler_obj, dfb_max_obj, dfb_exps_obj, dfb_recipsumexps_obj, Wt, ndst);
 #else
             ckl::unary<
@@ -637,27 +612,11 @@ void kernel_main() {
         pack_init(dfb_recipsumexps);  // Quasar: retarget the packer to the reduce output (see calc_numeric_stable)
 #endif
 #if defined(FP32_SFPU_POST_EXP) && defined(NUMERIC_STABLE)
-        // The exp pass left sum_k exps[k] (elementwise) in recip_sum_exps: reduce it along the row, take 1/sum,
-        // and spread it across the tile for the plain SFPU multiply below.
-        {
-            dfb_recipsumexps_obj.wait_front(1);
-            reconfig_data_format_srca(dfb_recipsumexps);
-            pack_reconfig_data_format(dfb_recipsumexps);
-            tile_regs_acquire();
-            copy_init(dfb_recipsumexps);
-            copy_tile(dfb_recipsumexps, 0, 0);
-            sfpu_reduce_init<PoolType::SUM, DataFormat::Float32>();
-            sfpu_reduce<PoolType::SUM, DataFormat::Float32, ReduceDim::REDUCE_ROW>(0, 1, 1);
-            recip_tile_init<ReciprocalDestAcc::FP32, ReciprocalApproxMode::Precise>();
-            recip_tile<ReciprocalDestAcc::FP32, ReciprocalApproxMode::Precise>(0);
-            broadcast_col_to_full(1, 0);
-            tile_regs_commit();
-            dfb_recipsumexps_obj.pop_front(1);
-            dfb_recipsumexps_obj.reserve_back(1);
-            tile_regs_wait();
-            pack_tile(1, dfb_recipsumexps);
-            tile_regs_release();
-            dfb_recipsumexps_obj.push_back(1);
+        // The exp pass left sum_k exps[k] (elementwise) in recip_sum_exps, or in the exps tile of a one-tile row.
+        if (Wt > 1) {
+            finish_recip_sum(dfb_recipsumexps_obj, dfb_recipsumexps_obj, bcast_full_tile(Wt));
+        } else {
+            finish_recip_sum(dfb_exps_obj, dfb_recipsumexps_obj, false);
         }
 #else
         compute_kernel_lib::reduce<
@@ -695,10 +654,12 @@ void kernel_main() {
         // exps * (1/sum) on the SFPU from operands unpacked to Dest; output groups stay inside the writer's blocks.
         {
             constexpr std::uint32_t recip_dst = compute_kernel_lib::DEST_AUTO_LIMIT - 1;
+            const bool full = bcast_full_tile(Wt);
 #ifndef NUMERIC_STABLE
-            // Without NUMERIC_STABLE the sum came from the reduce helper (column 0 only): spread it across the tile.
-            reconfig_data_format_srca(dfb_recipsumexps);
-            broadcast_col_in_place<dfb_recipsumexps>(dfb_recipsumexps_obj);
+            // Without NUMERIC_STABLE the sum came from the reduce helper (column 0 only).
+            if (full) {
+                broadcast_col_in_place(dfb_recipsumexps_obj);
+            }
 #endif
             dfb_exps_obj.wait_front(static_cast<uint16_t>(Wt));
             dfb_recipsumexps_obj.wait_front(1);
@@ -715,10 +676,7 @@ void kernel_main() {
                     }
                     copy_init(dfb_recipsumexps);
                     copy_tile(dfb_recipsumexps, 0, recip_dst);
-                    mul_binary_tile_init();
-                    for (std::uint32_t i = 0; i < n; ++i) {
-                        mul_binary_tile(i, recip_dst, i);
-                    }
+                    apply_col<ColOp::Mul>(n, recip_dst, full);
                     tile_regs_commit();
                     dfb_out0_obj.reserve_back(static_cast<uint16_t>(n));
                     tile_regs_wait();

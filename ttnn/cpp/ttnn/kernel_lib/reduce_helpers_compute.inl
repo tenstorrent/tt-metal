@@ -389,6 +389,9 @@ ALWI void reduce(
         "Accumulate with PoolType::MAX + REDUCE_SCALAR is not supported: the pack edge mask "
         "keeps only DST(0,0), but GMPOOL needs that running max broadcast across face-0 row 4 "
         "on the reload pass, which the current copy_tile reload cannot reproduce.");
+    static_assert(
+        !waits_cumulative(input_policy) || reduce_dim == ReduceDim::REDUCE_ROW,
+        "WaitCumulativeNoPop is REDUCE_ROW only");
 #ifdef ARCH_QUASAR
     // The MAX + REDUCE_ROW accumulator reload relies on a within-16x16-face transpose during
     // copy_init (see reload_accumulator_if_needed). That transpose is rejected

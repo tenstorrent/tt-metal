@@ -31,7 +31,8 @@ enum class InputClamping : uint8_t {
  *
  * Also programs the SFPU state that exp_tile's body reads: the shared programmable constants
  * (vConstFloatPrgm0..2, LREG12..14) and, in approx mode, the load macros. Which of them each path
- * reads is in the note on exp_tile.
+ * reads is in the note on exp_tile. On Quasar, the accurate init with an fp32 DEST programs
+ * vConstFloatPrgm0..3 instead, which only exp_nonpositive_tile reads.
  */
 template <
     bool approx = false,
@@ -95,10 +96,24 @@ ALWI void exp_tile(uint32_t idst, VectorMode vector_mode = VectorMode::RC, uint1
 
 // clang-format off
 /**
- * exp_tile (accurate mode) for inputs that are <= 0, -inf or NaN, such as x - max(x) in softmax. The result equals
- * exp_tile<false>'s for those inputs; positive inputs are not supported. Call exp_tile_init<false>() first.
- * On Wormhole and Quasar with an fp32 DEST it loads the polynomial coefficients once per call instead of on every
- * row, and on Wormhole it also skips the overflow infinity. Otherwise it is exp_tile<false>.
+ * exp_tile<false> for inputs that are <= 0, -inf or NaN, such as x - max(x) in softmax: for those inputs the result
+ * equals exp_tile<false>'s. Positive inputs are not supported and their result is undefined: on Wormhole with an fp32
+ * DEST the overflow fix-up is left out, so an input that overflows returns 0, not +inf.
+ *
+ * Call exp_tile_init<false, scale, input_clamping, is_fp32_dest_acc_en>() first, with the same is_fp32_dest_acc_en,
+ * and again after any other SFPU init. With an fp32 DEST:
+ * - Wormhole: the polynomial coefficients are loaded once per call instead of on every row; it reads the same
+ *   programmable constants as exp_tile.
+ * - Quasar: log2(e), -ln2 and one coefficient come from vConstFloatPrgm0..3, which exp_tile_init programs, and the
+ *   other coefficients are loaded once per call.
+ * Otherwise (Blackhole, or a bf16 DEST) it is exp_tile<false>.
+ *
+ * Return value: None
+ *
+ * | Template Parameter  | Description                                                    | Type | Valid Range      | Default        |
+ * |---------------------|----------------------------------------------------------------|------|------------------|----------------|
+ * | iterations          | Number of iterations over 32-SFPU lanes to run                 | int  | Positive integer | 8              |
+ * | is_fp32_dest_acc_en | Whether DEST is fp32; must match the exp_tile_init call        | bool | true, false      | DST_ACCUM_MODE |
  *
  * | Argument    | Description                                                                | Type     | Valid Range                                           | Required |
  * |-------------|----------------------------------------------------------------------------|----------|-------------------------------------------------------|----------|

@@ -226,12 +226,12 @@ constexpr auto EXP_FP32_LOG2E_LREG = sfpi::vConstFloatPrgm0;       // LREG12
 constexpr auto EXP_FP32_NEG_LN2_HI_LREG = sfpi::vConstFloatPrgm1;  // LREG13
 constexpr auto EXP_FP32_NEG_LN2_LO_LREG = sfpi::vConstFloatPrgm2;  // LREG14
 
-// Coefficients of the polynomial for exp(f) on [-ln2/2, ln2/2], after the leading 1.37805939e-3f. Typed arguments, so a
-// row loop can keep them in LRegs: each costs two SFPLOADIs per row as a literal.
-constexpr float EXP_FP32_C5 = 8.37312452e-3f;  // 0x1.125edcp-7
-constexpr float EXP_FP32_C4 = 4.16695364e-2f;  // 0x1.555b5ap-5
+// Coefficients of the polynomial for exp(f) on [-ln2/2, ln2/2], named as on Blackhole: P0 = 1.37805939e-3f leads, then
+// P1, C2, C3, C4. Typed arguments, so a row loop can keep them in LRegs: each costs two SFPLOADIs per row as a literal.
+constexpr float EXP_FP32_P1 = 8.37312452e-3f;  // 0x1.125edcp-7
+constexpr float EXP_FP32_C2 = 4.16695364e-2f;  // 0x1.555b5ap-5
 constexpr float EXP_FP32_C3 = 1.66664720e-1f;  // 0x1.555450p-3
-constexpr float EXP_FP32_C2 = 4.99999851e-1f;  // 0x1.fffff6p-2
+constexpr float EXP_FP32_C4 = 4.99999851e-1f;  // 0x1.fffff6p-2
 
 // nonpositive = true requires a <= 0, -inf or NaN: such a cannot overflow (e < 255 unless a is NaN, and then the
 // underflow result is already NaN), so the infinity is not added.
@@ -242,19 +242,19 @@ template <
     typename K0 = float,
     typename K1 = float,
     typename K2 = float,
-    typename C5 = float,
-    typename C4 = float,
+    typename P1 = float,
+    typename C2 = float,
     typename C3 = float,
-    typename C2 = float>
+    typename C4 = float>
 sfpi_inline sfpi::vFloat _sfpu_exp_fp32_accurate_(
     sfpi::vFloat a,
     K0 k_log2e = EXP_FP32_LOG2E,
     K1 k_neg_ln2_hi = EXP_FP32_NEG_LN2_HI,
     K2 k_neg_ln2_lo = EXP_FP32_NEG_LN2_LO,
-    C5 c5 = EXP_FP32_C5,
-    C4 c4 = EXP_FP32_C4,
+    P1 p1 = EXP_FP32_P1,
+    C2 c2 = EXP_FP32_C2,
     C3 c3 = EXP_FP32_C3,
-    C2 c2 = EXP_FP32_C2) {
+    C4 c4 = EXP_FP32_C4) {
     sfpi::vInt i, e;
     sfpi::vFloat f, r, j, y;
     sfpi::vSMag16 sm;
@@ -280,10 +280,10 @@ sfpi_inline sfpi::vFloat _sfpu_exp_fp32_accurate_(
 
     // approximate r = exp(f) on [-ln2/2, ln2/2]
     // interleaved with conversion of i from sign-mag to two's complement via abs and copysgn
-    r = r * f + c5;
-    r = r * f + c4;
-    r = r * f + c3;
+    r = r * f + p1;
     r = r * f + c2;
+    r = r * f + c3;
+    r = r * f + c4;
     i = sfpi::abs(sfpi::as<sfpi::vInt>(sm));
     y = r * f + 1.0f;
     i = sfpi::as<sfpi::vInt>(sfpi::copysgn(sfpi::as<sfpi::vFloat>(i), j));
@@ -752,28 +752,22 @@ void calculate_exponential(const std::uint32_t exp_base_scale_factor = p_sfpu::k
 }
 
 // Accurate exp for inputs <= 0, -inf or NaN, such as x - max(x): equal to calculate_exponential<false, ...> on those
-// inputs. With an fp32 DEST it skips the overflow infinity and loads the polynomial coefficients once, not on every row.
+// inputs. With an fp32 DEST it skips the overflow infinity and loads the polynomial coefficients once, not on every
+// row.
 template <bool is_fp32_dest_acc_en, int ITERATIONS = 8>
 void calculate_exponential_nonpositive() {
     if constexpr (!is_fp32_dest_acc_en) {
         calculate_exponential<false, false, false, ITERATIONS>();
     } else {
-        const sfpi::vFloat c5 = EXP_FP32_C5;
-        const sfpi::vFloat c4 = EXP_FP32_C4;
-        const sfpi::vFloat c3 = EXP_FP32_C3;
+        const sfpi::vFloat p1 = EXP_FP32_P1;
         const sfpi::vFloat c2 = EXP_FP32_C2;
+        const sfpi::vFloat c3 = EXP_FP32_C3;
+        const sfpi::vFloat c4 = EXP_FP32_C4;
 #pragma GCC unroll 0
         for (int d = 0; d < ITERATIONS; d++) {
             sfpi::vFloat val = sfpi::dst_reg[0];
             sfpi::dst_reg[0] = _sfpu_exp_fp32_accurate_<false, false, true>(
-                val,
-                EXP_FP32_LOG2E_LREG,
-                EXP_FP32_NEG_LN2_HI_LREG,
-                EXP_FP32_NEG_LN2_LO_LREG,
-                c5,
-                c4,
-                c3,
-                c2);
+                val, EXP_FP32_LOG2E_LREG, EXP_FP32_NEG_LN2_HI_LREG, EXP_FP32_NEG_LN2_LO_LREG, p1, c2, c3, c4);
             sfpi::dst_reg++;
         }
     }

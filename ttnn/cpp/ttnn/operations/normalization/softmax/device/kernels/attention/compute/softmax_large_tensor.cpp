@@ -13,13 +13,12 @@
 #include "api/compute/eltwise_unary/eltwise_unary.h"
 #include "api/compute/sfpu_binary_bcast.h"
 #ifndef ARCH_QUASAR
-// Unused by this kernel; their SFPU LLKs (int_sum, fill) have no Quasar port, so the headers do not
-// compile there. WH/BH keep the includes untouched.
+// Unused by this kernel; WH/BH keep the include untouched.
 #include "api/compute/eltwise_unary/sfpu_int_sum.h"
-#include "api/compute/eltwise_unary/fill.h"
 #endif
 #include "api/compute/compute_kernel_api.h"
 #include "ttnn/cpp/ttnn/kernel_lib/reduce_helpers_compute.hpp"
+#include "ttnn/cpp/ttnn/operations/normalization/softmax/device/kernels/attention/compute/softmax_sfpu_helpers.hpp"
 
 #include "api/debug/assert.h"
 #include "api/dataflow/dataflow_buffer.h"
@@ -134,15 +133,6 @@ ALWI void drain_dfb_pad(DFB& dfb, std::uint32_t pad) {
     dfb.pop_front(static_cast<uint16_t>(pad));
 }
 
-// exp of x - max(x), which is <= 0 or NaN: exp_nonpositive_tile gives exp_tile<false>'s result there, faster.
-ALWI void exp_sub_max_tile(std::uint32_t idst) {
-    if constexpr (EXP_APPROX) {
-        exp_tile<true>(idst);
-    } else {
-        exp_nonpositive_tile(idst);
-    }
-}
-
 #ifdef FP32_SFPU_PRE_EXP
 // Dest tiles 0..aux_dst-1 hold data; aux_dst holds a broadcast or mask operand.
 constexpr std::uint32_t aux_dst = compute_kernel_lib::DEST_AUTO_LIMIT - 1;
@@ -189,35 +179,6 @@ ALWI void sfpu_add_mask_padded(MaskPaddedDFB& dfb_mask_padded_obj, std::uint32_t
     copy_tile(dfb_mask_padded, 0, aux_dst);
     sfpu_bcast_row_init();
     sfpu_add_bcast_row(dst, aux_dst);
-}
-
-// Column 0 of Dest tile `col_dst` spread across all 32 columns of Dest tile `out_dst` (0 + bcast_col(col)), so the
-// per-tile steps can use a plain elementwise SFPU op instead of rebuilding the column broadcast for every tile.
-ALWI void broadcast_col_to_full(std::uint32_t out_dst, std::uint32_t col_dst) {
-    fill_tile_init();
-    fill_tile(out_dst, 0.0f);
-    sfpu_bcast_col_init();
-    sfpu_add_bcast_col(out_dst, col_dst);
-}
-
-// Replaces the 1-tile column vector at the front of `dfb` (column 0 valid) with the full broadcast tile.
-template <typename DFB>
-ALWI void broadcast_col_in_place(DFB& dfb_obj) {
-    const std::uint32_t dfb = dfb_obj.get_id();
-    dfb_obj.wait_front(1);
-    reconfig_data_format_srca(dfb);
-    pack_reconfig_data_format(dfb);
-    tile_regs_acquire();
-    copy_init(dfb);
-    copy_tile(dfb, 0, 1);
-    broadcast_col_to_full(0, 1);
-    tile_regs_commit();
-    dfb_obj.pop_front(1);
-    dfb_obj.reserve_back(1);
-    tile_regs_wait();
-    pack_tile(0, dfb);
-    tile_regs_release();
-    dfb_obj.push_back(1);
 }
 
 // Dest tiles 0..n-1 = exp(x - max), the max a full broadcast tile (see broadcast_col_in_place), loaded to aux_dst.
@@ -288,15 +249,16 @@ void exp_sum_pass(
             }
             if (last) {
                 sfpu_reduce_init<PoolType::SUM, DataFormat::Float32>();
-                sfpu_reduce<PoolType::SUM, DataFormat::Float32, ReduceDim::REDUCE_ROW>(aux_dst, 1, 1);
+                sfpu_reduce<PoolType::SUM, DataFormat::Float32, ReduceDim::REDUCE_ROW>(aux_dst);
                 if (use_prev) {
+                    constexpr std::uint32_t prev_dst = 0;  // free: its exp is already in the sum
                     dfb_pass_sum_obj.wait_front(1);
                     reconfig_data_format_srca(dfb_pass_sum);
                     copy_init(dfb_pass_sum);
-                    copy_tile(dfb_pass_sum, 0, 0);
+                    copy_tile(dfb_pass_sum, 0, prev_dst);
                     dfb_pass_sum_obj.pop_front(1);
                     add_binary_tile_init();
-                    add_binary_tile(aux_dst, 0, aux_dst);  // this pass + earlier passes, as reduce_cb
+                    add_binary_tile(aux_dst, prev_dst, aux_dst);  // this pass + earlier passes, as reduce_cb
                 }
             }
             tile_regs_commit();

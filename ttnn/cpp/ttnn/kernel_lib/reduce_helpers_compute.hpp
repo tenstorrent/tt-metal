@@ -110,6 +110,9 @@ enum class ReduceDataFormatReconfigMode { NONE, INPUT, OUTPUT, INPUT_AND_OUTPUT 
  * - NoWaitNoPop: Caller manages wait/pop externally (preloaded, tiles already in CB).
  *   For REDUCE_COL tiles are accessed in row-major order, same as WaitUpfrontNoPop.
  *
+ * - WaitCumulativeNoPop: Wait tile by tile (cumulative count), don't pop (the caller pops), so the fold
+ *   overlaps the producer and the row stays in the CB for reuse. REDUCE_ROW only; the whole row must fit in the CB.
+ *
  * Output synchronization is independent of the input policy: each output tile is
  * reserved and pushed individually.
  */
