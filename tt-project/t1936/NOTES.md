@@ -455,3 +455,19 @@ read rc file's path into `probe.rcseen`, and set `T1936_WAKE` in the retry_when 
   first job's clip, and say which in the rows.
 - At 14:18 PST: no clip anywhere. Lane `t1936ia1` waits (users on om-f3-gbh02 about once every 1-4 minutes, the
   rule wants 600 s); blx04 held by a live stream since 14:11 PST; yyz2-c21u08 94 G free against 137 G.
+
+## Run 7705 (14:37 PST 12-15 on): yyz2-c21u08 by the broker kit (updates of 14:40 and 14:45 PST)
+- Orders: arms on yyz2-c21u08 through tt-buddy's broker now (kit: templates/broker-box/send.sh + job.sh, 570 s bodies),
+  om-f3-gbh02 and blx04 only as a bonus; exabox: nothing more today. Exported clips (the -k25.mp4 files) of seeds 42-44
+  go to /home/smarton/relayer-momo/em4 on blx04 with a README like em2's, by `ttp copy -- rsync`, as soon as the first
+  exist; a ROWS note (under 900 characters) the minute they are there. em4 is the only folder there we may write.
+- Box facts: lane /mnt/raid/smarton/fasth3-c21u08 (tree-ba296b215de6, build-f1d42f712847, venv, models, cache/dit with
+  no ErosMax leaf), v1t.safetensors in /mnt/raid/smarton/fasth3-t1936 (public file, anonymous https 14:23:47-14:34:44 PST,
+  sha256 204b9a5de0284e15... equal to ours). No kernel cache for build f1d42f712847: ours is t1936/cache/jit-f1d42f712847 (cold).
+- Files of this run: job1936c.sh (box side, job1599's body and stop path for the kit; exits 0 done, 7 stopped, 75 nothing
+  opened, 6 failed), stage1936c.sh (stages /mnt/raid/smarton/fasth3-c21u08/t1936), chain1936c.sh (detached as t1936-c21),
+  em4_1936.sh (clips and README into em4).
+- Claims at 14:55 PST: the om chain sent its job t1936ia1 (base, samp-euler-lcm, samp-lcm-euler) as its gap opened, so
+  those two arms stay om's; yyz2-c21u08 takes the arms no box has rendered or sent a job for, checked right before each send.
+- Next step after a wake: read the chain's log (state/runs/<run>/t1936-c21.log), `send.sh probe yyz2-c21u08 1936 <tag>`,
+  then measures (shim1936.sh, lane1936.sh) on /home/smarton/fasth3/data/t1936/c21/out/<label>.
