@@ -81,6 +81,25 @@ class TestCompPccNonFinitePositions:
         assert passing
         assert pcc_val > 0.99
 
+    def test_finite_value_does_not_match_inf_after_cast(self):
+        golden = torch.tensor([float("inf"), 1.0, 2.0], dtype=torch.float16)
+        calculated = torch.tensor([65536.0, 1.0, 2.0], dtype=torch.float32)
+
+        assert comp_pcc(golden, calculated) == (False, 0.0)
+
+    def test_overflow_in_cast_is_not_masked(self):
+        golden = _ramp().to(torch.float16)
+        calculated = _ramp()
+        calculated[0] = 70000.0
+
+        assert comp_pcc(golden, calculated) == (False, 0.0)
+
+    def test_nan_does_not_match_integer_golden_after_cast(self):
+        golden = torch.tensor([0, 1, 2], dtype=torch.int32)
+        calculated = torch.tensor([float("nan"), 1.0, 2.0], dtype=torch.float32)
+
+        assert comp_pcc(golden, calculated) == (False, 0.0)
+
     def test_one_all_nan_tensor_still_fails(self):
         golden = torch.full((16, 16), float("nan"))
         calculated = torch.ones((16, 16))

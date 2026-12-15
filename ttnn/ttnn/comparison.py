@@ -60,6 +60,15 @@ def _comp_nonfinite(golden, calculated):
     return torch.equal(golden_inf, calculated_inf)
 
 
+def _all_finite(tensor):
+    import torch
+
+    # torch has no isfinite for the FP8 dtypes.
+    if tensor.dtype in (torch.float8_e4m3fn, torch.float8_e5m2):
+        tensor = tensor.to(torch.float32)
+    return bool(torch.isfinite(tensor).all())
+
+
 def comp_pcc(golden, calculated, pcc=0.99, rtol=1e-05, atol=1e-04):
     import torch
 
@@ -81,6 +90,14 @@ def comp_pcc(golden, calculated, pcc=0.99, rtol=1e-05, atol=1e-04):
     ]
     if sixteen_bit_eps:
         fallback_rtol = max(rtol, 4 * max(sixteen_bit_eps))
+
+    # Compare NaN and Inf positions on the original values: the dtype cast below can turn a finite value into Inf
+    # (float32 65536 -> float16) or drop a NaN (float -> int), and the masking further down would hide a difference.
+    # The masks are only compared when a non-finite value is present, so the all-finite path stays cheap.
+    if not (_all_finite(golden) and _all_finite(calculated)):
+        if golden.numel() != calculated.numel() or not _comp_nonfinite(golden.flatten(), calculated.flatten()):
+            logger.error("Tensors do not have nan/inf values at the same positions.")
+            return False, 0.0
 
     if golden.dtype != calculated.dtype:
         calculated = calculated.type(golden.dtype)
@@ -118,11 +135,9 @@ def comp_pcc(golden, calculated, pcc=0.99, rtol=1e-05, atol=1e-04):
         # present; on the common all-finite path the tensors stay as views and no copy is
         # made (this short-circuit is what keeps peak memory near 1x of one input).
         if not bool((torch.isfinite(golden) & torch.isfinite(calculated)).all()):
-            # A NaN or Inf in one tensor and a finite value at the same position in the other is
-            # a difference the caller must see, not something to mask away: zeroing both and
-            # correlating the rest turned a partially-NaN output into a passing PCC.
+            # The cast above can push a finite value out of the golden dtype's range. Masking that Inf would hide it.
             if not _comp_nonfinite(golden, calculated):
-                logger.error("Tensors do not have nan/inf values at the same positions.")
+                logger.error("A calculated value does not fit in the golden dtype.")
                 return False, 0.0
             golden = torch.nan_to_num(golden, nan=0.0, posinf=0.0, neginf=0.0)
             calculated = torch.nan_to_num(calculated, nan=0.0, posinf=0.0, neginf=0.0)
