@@ -867,6 +867,32 @@ TEST_F(SubDeviceSplitTest, AFailedLoadLeavesNoSplit) {
     EXPECT_EQ(m_device->num_sub_devices(), 2U);
 }
 
+// A split takes the whole device: a second split, even one made directly, or a sub-device manager of the device's own
+// would lose its sub-devices to it.
+TEST_F(SubDeviceSplitTest, ASplitLoadsOnlyOverTheDefaultManager) {
+    EXPECT_THAT(thrown_message([&] { core::SubDeviceSplit second(*m_device, m_cores); }), HasSubstr("already loaded"));
+    EXPECT_EQ(core::sub_device_id(*m_device), SubDeviceId{0});
+    autograd::ctx().unload_sub_devices();
+    const auto own = m_device->create_sub_device_manager({tt::tt_metal::SubDevice(std::array{m_cores[0]})}, 0);
+    m_device->load_sub_device_manager(own);
+    EXPECT_THAT(
+        thrown_message([&] { autograd::ctx().load_sub_devices(m_cores); }), HasSubstr("clear that manager first"));
+    EXPECT_EQ(autograd::ctx().get_sub_device_split(), nullptr);
+    EXPECT_EQ(m_device->get_active_sub_device_manager_id(), own);
+    m_device->clear_loaded_sub_device_manager();
+    m_device->remove_sub_device_manager(own);
+}
+
+TEST_F(SubDeviceSplitTest, AnUnloadedSplitServesNoThread) {
+    autograd::ctx().unload_sub_devices();
+    core::SubDeviceSplit split(*m_device, m_cores);
+    EXPECT_TRUE(split.serves_calling_thread());
+    split.unload();
+    EXPECT_FALSE(split.serves_calling_thread());
+    EXPECT_THAT(thrown_message([&] { split.synchronize(); }), HasSubstr("is unloaded"));
+    EXPECT_THAT(thrown_message([&] { (void)split.active_sub_device(); }), HasSubstr("is unloaded"));
+}
+
 TEST_F(SubDeviceSplitTest, AScopeClosedOnAnotherThreadStaysOpen) {
     // Only the loading thread can touch the split, so the scope stays open, and the split can't be unloaded.
     auto scope = std::make_unique<core::SubDeviceScope>(SubDeviceId{1});
@@ -977,9 +1003,21 @@ TEST_F(SubDeviceSplitTwoQueuesTest, ASplitOrdersTheQueueItWasLoadedOn) {
     }
 }
 
+// Whether the build can keep the device busy enough for the overlap tests' timings to hold. Unoptimized builds can't,
+// nor can sanitized ones, which start from RelWithDebInfo's flags, NDEBUG included.
+#ifndef __has_feature
+#define __has_feature(x) 0
+#endif
+#if !defined(NDEBUG) || defined(__SANITIZE_ADDRESS__) || defined(__SANITIZE_THREAD__) || \
+    __has_feature(address_sanitizer) || __has_feature(thread_sanitizer)
+constexpr bool kTimingsHold = false;
+#else
+constexpr bool kTimingsHold = true;
+#endif
+
 // Collectives beside compute on a 1x2 mesh: on each chip, the last two columns gather across the fabric while the rest
 // multiply matrices. The suite keeps one mesh open, and each test loads its own split.
-class SubDeviceOverlapTest : public test_utils::Mesh1x2SuiteFixture {
+class Mesh1x2SubDeviceOverlapTest : public test_utils::Mesh1x2SuiteFixture {
 protected:
     void SetUp() override {
         Mesh1x2SuiteFixture::SetUp();
@@ -1071,6 +1109,15 @@ protected:
         return {values, waits};
     }
 
+    // Overlap is timed against the same work, on the same split, with a wait at each switch of sub-device: that is
+    // what the split decides. How it compares with the whole grid depends on how many cores the split takes from the
+    // matmuls, so the tests only print that. Where the timings can't hold, they print both.
+    static void expect_faster(double milliseconds, double bound) {
+        if constexpr (kTimingsHold) {
+            EXPECT_LT(milliseconds, bound);
+        }
+    }
+
     // x gathered: both devices' pieces of x, joined along the last dimension.
     [[nodiscard]] xt::xarray<float> x_gathered() const {
         const auto x = pieces(m_x);
@@ -1086,7 +1133,7 @@ protected:
 
 // The gathers read and write nothing the matmuls touch, so the queue never waits and the two overlap. The same work
 // with a wait at each switch of sub-device gives the same results, more slowly. So does the same work without a split.
-TEST_F(SubDeviceOverlapTest, GathersOverlapMatmuls) {
+TEST_F(Mesh1x2SubDeviceOverlapTest, GathersOverlapMatmuls) {
     constexpr int kGathers = 8;
     constexpr int kMatmulsPerGather = 2;
     const auto work = [&](bool wait_at_each_switch) {
@@ -1129,13 +1176,12 @@ TEST_F(SubDeviceOverlapTest, GathersOverlapMatmuls) {
         overlapped_ms,
         serialized_ms,
         whole_grid_ms);
-    EXPECT_LT(overlapped_ms, 0.85 * serialized_ms);
-    EXPECT_LT(overlapped_ms, 0.85 * whole_grid_ms);
+    expect_faster(overlapped_ms, 0.85 * serialized_ms);
 }
 
 // A chain of matmuls whose outputs are gathered as they appear. Each gather reads what the matmul before it wrote, so
 // the queue waits for that matmul, but the next matmul runs while the gather does.
-TEST_F(SubDeviceOverlapTest, AChainOverlapsTheGathersOfItsOutputs) {
+TEST_F(Mesh1x2SubDeviceOverlapTest, AChainOverlapsTheGathersOfItsOutputs) {
     constexpr int kSteps = 16;
     const auto work = [&](bool wait_at_each_switch) {
         std::vector<ttnn::Tensor> outputs;
@@ -1178,12 +1224,11 @@ TEST_F(SubDeviceOverlapTest, AChainOverlapsTheGathersOfItsOutputs) {
         overlapped_ms,
         serialized_ms,
         whole_grid_ms);
-    EXPECT_LT(overlapped_ms, 0.9 * serialized_ms);
-    EXPECT_LT(overlapped_ms, 0.95 * whole_grid_ms);
+    expect_faster(overlapped_ms, 0.9 * serialized_ms);
 }
 
 // As OperationsListTheirTensorsInputsFirst, for all_gather.
-TEST_F(SubDeviceOverlapTest, GathersListTheirTensorsInputsFirst) {
+TEST_F(Mesh1x2SubDeviceOverlapTest, GathersListTheirTensorsInputsFirst) {
     core::SubDeviceScope scope(SubDeviceId{1});
     const auto output = placed_gather(m_x);
     OperationTensorsRecorder recorder;
@@ -1205,7 +1250,7 @@ TEST_F(SubDeviceOverlapTest, GathersListTheirTensorsInputsFirst) {
 }
 
 // Collectives on different sub-devices would share the fabric, so the second waits for the first.
-TEST_F(SubDeviceOverlapTest, CollectivesTakeTurns) {
+TEST_F(Mesh1x2SubDeviceOverlapTest, CollectivesTakeTurns) {
     ttnn::Tensor on_last_columns;
     {
         core::SubDeviceScope scope(SubDeviceId{1});

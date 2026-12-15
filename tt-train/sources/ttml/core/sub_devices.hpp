@@ -4,6 +4,7 @@
 
 #pragma once
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <optional>
@@ -61,7 +62,8 @@ class LaunchGuard;
 class SubDeviceSplit {
 public:
     // Waits for the device to finish its work, then loads one sub-device per core set. With more than one, the sets
-    // must hold every Tensix core between them.
+    // must hold every Tensix core between them. Only one split can be loaded at a time, and the device must have its
+    // default sub-device manager loaded.
     SubDeviceSplit(tt::tt_metal::distributed::MeshDevice& device, std::vector<tt::tt_metal::CoreRangeSet> cores);
     // Unloads the split unless unload() already ran. Logs errors instead of throwing them.
     ~SubDeviceSplit();
@@ -72,7 +74,7 @@ public:
 
     // Waits for the device to finish its work, then forgets that work's footprints, so later work doesn't wait for it.
     // Otherwise a footprint is only forgotten when the queue waits for its sub-device. Only the loading thread can call
-    // it.
+    // it, and only while the split is loaded.
     void synchronize();
 
     // Waits for the device to finish its work, then gives it back its whole grid. Does nothing if called again. If it
@@ -87,10 +89,10 @@ public:
     // How many times the split has made the queue wait for other sub-devices' work. Work between waits can overlap.
     [[nodiscard]] std::size_t waits() const;
 
-    // True on the thread that loaded the split, the only thread whose work it checks and orders.
+    // True on the thread that loaded the split, the only thread whose work it checks and orders, until it is unloaded.
     [[nodiscard]] bool serves_calling_thread() const;
 
-    // The sub-device the calling thread's work runs on. Throws on other threads.
+    // The sub-device the calling thread's work runs on. Throws on other threads, and once the split is unloaded.
     [[nodiscard]] tt::tt_metal::SubDeviceId active_sub_device() const;
 
 private:
@@ -122,7 +124,8 @@ private:
     // The open scopes and their sub-devices, innermost last. Only the loading thread can open them, so they are the
     // split's, not a thread's.
     std::vector<std::pair<const SubDeviceScope*, tt::tt_metal::SubDeviceId>> m_scopes;
-    bool m_loaded = false;
+    // Read by serves_calling_thread, which any thread may call, while the loading thread or another unloads.
+    std::atomic<bool> m_loaded = false;
 };
 
 // Runs the calling thread's work on `sub_device` until the scope closes. Only the thread that loaded the split can open

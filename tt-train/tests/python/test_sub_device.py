@@ -51,6 +51,15 @@ def test_placement_follows_the_scope(device):
     assert ttml.core.sub_core_grids(device) is None
 
 
+def test_a_scope_takes_the_sub_device_it_handed_out(device):
+    # For example, to run a backward pass where its forward pass ran.
+    with _split(device):
+        with ttml.core.sub_device(1):
+            sub_device = ttml.core.sub_device_id(device)
+        with ttml.core.sub_device(sub_device):
+            assert ttml.core.sub_device_id(device) == ttnn.SubDeviceId(1)
+
+
 def test_a_scope_object_opens_once(device, expect_error):
     with _split(device):
         scope = ttml.core.sub_device(1)

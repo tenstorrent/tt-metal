@@ -228,6 +228,11 @@ void py_module(nb::module_& m) {
         nb::arg("sub_device"),
         "A context manager that runs this thread's work on a sub-device of the loaded split. Scopes nest, and the "
         "innermost one wins.");
+    // Takes what sub_device_id returns too, so a pass can run where an earlier one did.
+    m.def(
+        "sub_device",
+        [](tt::tt_metal::SubDeviceId sub_device) { return SubDeviceScopeContext(sub_device); },
+        nb::arg("sub_device"));
     m.def(
         "sub_core_grids",
         &ttml::core::sub_core_grids,

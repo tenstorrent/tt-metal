@@ -25,7 +25,8 @@ ctx.unload_sub_devices()
 hold every Tensix core between them: programs can keep circular buffers and semaphores on cores they run no kernels on,
 and the split couldn't tell which programs share those. `load_sub_devices` waits for the device to finish its work
 before splitting it. Only one split can be loaded at a time, and it lasts until `unload_sub_devices` or
-`close_device`. In C++, the same calls are on `autograd::ctx()`.
+`close_device`. The device must not have a sub-device manager of its own loaded. In C++, the same calls are on
+`autograd::ctx()`.
 
 ## Choosing a sub-device
 
@@ -44,7 +45,10 @@ with ttml.core.sub_device(1):
 ```
 
 Scopes nest, and the innermost one wins. A scope only affects work issued while it is open, so ops called inside a
-scope run their backward pass on whichever sub-device is current when `backward()` is called.
+scope run their backward pass on whichever sub-device is current when `backward()` is called, all of it on that one.
+To run it where a forward pass ran, keep `ttml.core.sub_device_id(device)` from the forward pass and open
+`ttml.core.sub_device` on it around `backward()`. Without a split, `sub_device_id` returns `None`, so skip the scope
+then. A forward pass that used several sub-devices can't have its backward pass follow it: it runs on one of them.
 
 ## Telling ops where to run
 
@@ -148,7 +152,8 @@ neither checks nor orders work from other threads, work on other devices (submes
 work enqueued outside TTNN ops, such as socket services and command-list replays. That work can race the loading
 thread's work.
 
-Another thread may unload the split or close the device, but only while the loading thread issues no work.
+Another thread may unload the split or close the device, but only while the loading thread makes no ttml or TTNN
+calls: no ops, scopes or placement queries.
 
 ## Unloading
 
@@ -156,4 +161,6 @@ Another thread may unload the split or close the device, but only while the load
 are open. `close_device` unloads the split even if scopes are open, and those scopes then have no effect.
 
 Loading and unloading clear the program cache. Some ops build programs for the loaded sub-devices without including
-them in the cache key, so a cached program could be for the wrong cores.
+them in the cache key, so a cached program could be for the wrong cores. Clearing it also frees the kernel binaries of
+any trace captured before the split was loaded, so release such traces before loading a split; don't replay them
+after.

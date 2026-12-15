@@ -183,15 +183,24 @@ const Tensors* device_operation_tensors(std::span<tt::tt_metal::TrackedArgument>
     return tensors == nullptr ? nullptr : &tensors->get();
 }
 
-// What a device operation the split knows touches through its tensors.
+// What a device operation the split knows touches through its tensors. A tensor on another device may lie on the
+// split's chips, as one on a submesh does, without a buffer the split can read, as one on another host's submesh has
+// none here, so the operation is taken to touch everything. Ops take their tensors on one device, so that happens only
+// when one is misused.
 DeviceFootprint tensors_footprint(const Tensors& all, const KnownOp& op, const SubDeviceSplit& split) {
     DeviceFootprint footprint;
     for (std::size_t i = 0; i < all.size(); ++i) {
         const ttnn::Tensor& tensor = all[i].get();
-        if (tensor.storage_type() != ttnn::StorageType::DEVICE || !tensor.is_allocated()) {
+        const auto* device = tensor.device();
+        if (device == nullptr) {  // On the host, or not allocated yet.
             continue;
         }
-        (i < op.reads ? footprint.reads : footprint.writes).add_buffer(*tensor.buffer(), split.grid());
+        DeviceResources& touched = i < op.reads ? footprint.reads : footprint.writes;
+        if (device != &split.device()) {
+            touched.add(DeviceResources::everything());
+        } else {
+            touched.add_buffer(*tensor.buffer(), split.grid());
+        }
     }
     if (op.fabric) {
         footprint.writes.add_fabric();
@@ -223,7 +232,15 @@ public:
         const Tensors* tensors = device_operation_tensors(arguments);
         frame.device_operation = tensors != nullptr;
         if (const auto op = tensors == nullptr ? std::nullopt : known_op(function_name, arguments[0].value)) {
-            frame.footprint = tensors_footprint(*tensors, *op, *split);
+            // TTNN calls this while it starts tracking the function, which must not throw, or the processors before
+            // this one would see a start without an end. A footprint the split can't work out is unknown, so the op's
+            // programs wait for everything.
+            try {
+                frame.footprint = tensors_footprint(*tensors, *op, *split);
+            } catch (const std::exception& error) {
+                log_debug(
+                    tt::LogAlways, "The sub-device split can't tell what {} touches: {}", function_name, error.what());
+            }
         }
     }
 
@@ -310,6 +327,12 @@ CoreCoord origin_grid(const CoreRangeSet& cores) {
 
 SubDeviceSplit::SubDeviceSplit(tt::tt_metal::distributed::MeshDevice& device, std::vector<CoreRangeSet> cores) :
     m_device(&device), m_cores(std::move(cores)), m_queue(ttnn::get_current_command_queue_id_for_thread()) {
+    TT_FATAL(g_split.load() == nullptr, "A sub-device split is already loaded. Only one can be loaded at a time.");
+    TT_FATAL(
+        device.get_active_sub_device_manager_id() == device.get_default_sub_device_manager_id(),
+        "The device has sub-device manager {} loaded. A split brings its own and gives the device back its whole grid "
+        "when unloaded, so clear that manager first.",
+        *device.get_active_sub_device_manager_id());
     TT_FATAL(!m_cores.empty(), "A split needs at least one sub-device.");
     for (std::size_t i = 0; i < m_cores.size(); ++i) {
         TT_FATAL(!m_cores[i].empty(), "Sub-device {} of the split has no cores.", i);
@@ -370,10 +393,9 @@ SubDeviceSplit::~SubDeviceSplit() {
 }
 
 void SubDeviceSplit::unload() {
-    if (!m_loaded) {
+    if (!m_loaded.exchange(false)) {
         return;
     }
-    m_loaded = false;
     const tt::tt_metal::distributed::MeshDevice* split_device = m_device;
     g_split_device.compare_exchange_strong(split_device, nullptr);
     SubDeviceSplit* split = this;
@@ -420,10 +442,11 @@ std::size_t SubDeviceSplit::waits() const {
 }
 
 bool SubDeviceSplit::serves_calling_thread() const {
-    return t_loaded_split == m_manager;
+    return m_loaded && t_loaded_split == m_manager;
 }
 
 void SubDeviceSplit::check_thread() const {
+    TT_FATAL(m_loaded, "The sub-device split is unloaded.");
     TT_FATAL(serves_calling_thread(), "Only the thread that loaded the sub-device split can use it.");
 }
 
@@ -481,7 +504,8 @@ void SubDeviceSplit::admit(
         "The device's stall group leaves out some of the split's sub-devices, so host transfers wouldn't wait for "
         "work on them. Restore the default with reset_sub_device_stall_group.");
     // A program refused above changes nothing. In a workload of several programs, those admitted before it may have
-    // added waits.
+    // added waits. Metal may still refuse the program once admitted, for example for a circular buffer on another
+    // sub-device's cores. Its footprint then stays pending, which costs waits that weren't needed, never order.
 
     // Every program writes the L1 of its own sub-device: circular buffers, semaphores and kernel configs.
     footprint.writes.add_l1(allowed);
