@@ -22,7 +22,7 @@ namespace ttnn::operations::experimental::moe_block::per_core_routed_expert {
 // x [H, T, d] bf16 TILE, gate pieces [H, kGatePieces * d, E] bf16 TILE, bias [H, 1, E] fp32 TILE ->
 // (scores, biased scores) [H, T, E] fp32 TILE.
 // top_k > 0 (sigmoid scores only; router_topk_fused_supported): the top-k and the weights in the same program, the
-// scores never leave L1: (routing, routing), the packed routing [H, T, 3 top_k] UINT16 TILE of moe_router_topk.
+// scores never leave L1: (routing, an unused tile), the packed routing [H, T, 3 top_k] UINT16 TILE of moe_router_topk.
 struct MoeRouterScoresDeviceOperation {
     struct operation_attributes_t {
         bool apply_sigmoid = true;

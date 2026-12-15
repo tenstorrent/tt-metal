@@ -173,9 +173,12 @@ void MoeRouterScoresDeviceOperation::validate_on_program_cache_miss(
 MoeRouterScoresDeviceOperation::spec_return_value_t MoeRouterScoresDeviceOperation::compute_output_specs(
     const operation_attributes_t& op, const tensor_args_t& t) {
     const auto& xs = t.x.logical_shape();
-    if (op.top_k > 0) {  // the packed routing (moe_router_topk's packed spec), in both slots
-        const auto routing = tiles_spec(ttnn::Shape({xs[0], xs[1], 3 * op.top_k}), DataType::UINT16);
-        return {routing, routing};
+    if (op.top_k > 0) {
+        // the packed routing (moe_router_topk's packed spec), and one unused tile: the program cache patches
+        // buffer addresses per tensor slot, so the two slots must not share a buffer
+        return {
+            tiles_spec(ttnn::Shape({xs[0], xs[1], 3 * op.top_k}), DataType::UINT16),
+            tiles_spec(ttnn::Shape({1, TILE_DIM, TILE_DIM}), DataType::UINT16)};
     }
     const TensorSpec spec(
         ttnn::Shape({xs[0], xs[1], t.gate.logical_shape()[-1]}),
@@ -189,10 +192,6 @@ MoeRouterScoresDeviceOperation::spec_return_value_t MoeRouterScoresDeviceOperati
 MoeRouterScoresDeviceOperation::tensor_return_value_t MoeRouterScoresDeviceOperation::create_output_tensors(
     const operation_attributes_t& op, const tensor_args_t& t) {
     const auto [spec, biased_spec] = compute_output_specs(op, t);
-    if (op.top_k > 0) {
-        auto routing = create_device_tensor(spec, t.x.device());
-        return {routing, routing};
-    }
     return {create_device_tensor(spec, t.x.device()), create_device_tensor(biased_spec, t.x.device())};
 }
 
