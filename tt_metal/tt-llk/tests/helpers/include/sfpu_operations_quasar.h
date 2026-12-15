@@ -308,7 +308,7 @@ inline constexpr bool unary_sfpu_init_runs_sfpu_init(SfpuType op)
 {
     return is_isinf_isnan_op(op) || op == SfpuType::hardmish || op == SfpuType::hardshrink || op == SfpuType::threshold ||
            op == SfpuType::power_iterative || op == SfpuType::i0 || op == SfpuType::bitwise_and || op == SfpuType::bitwise_or ||
-           op == SfpuType::bitwise_xor || op == SfpuType::tiled_prod;
+           op == SfpuType::bitwise_xor || op == SfpuType::tiled_prod || (op == SfpuType::exponential && kComputeApiKernels);
 }
 
 /**
@@ -661,9 +661,9 @@ void init_unary_sfpu_operation_quasar()
     else if constexpr (OPERATION == SfpuType::exponential)
     {
         // calculate_exponential's fp32-accurate path reads coefficients that exp_init loads.
-        if constexpr (kComputeApiKernels && is_fp32_dest_acc_en && !APPROX)
+        if constexpr (kComputeApiKernels)
         {
-            _init_exp_fp32_();
+            exp_init<APPROX, 0x3F800000 /*scale*/, true /*CLAMP_NEGATIVE*/, is_fp32_dest_acc_en>();
         }
     }
     // rsub_scalar_int32 is stateless: its compute API init is SFPU_UNARY_INIT(unused).

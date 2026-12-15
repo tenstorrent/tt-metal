@@ -166,10 +166,18 @@ def _erf_fp32_table(mathop, formats):
     return mathop == MathOperation.Erf and formats.input_format == DataFormat.Float32
 
 
+_INP_FLOAT32_OPS = (
+    MathOperation.Digamma,
+    MathOperation.Elu,
+    MathOperation.Celu,
+    MathOperation.Selu,
+)
+
+
 def _inp_float32(mathop, formats):
-    # Digamma's fp32 table and its x > 102 series also sit behind INP_FLOAT32.
+    # Digamma's fp32 table and x > 102 series, and the fp32 expm1 of elu, celu and selu, also sit behind INP_FLOAT32.
     return _erf_fp32_table(mathop, formats) or (
-        mathop == MathOperation.Digamma and formats.input_format == DataFormat.Float32
+        mathop in _INP_FLOAT32_OPS and formats.input_format == DataFormat.Float32
     )
 
 
@@ -566,8 +574,13 @@ def prepare_inputs_for_operation(
         max_val = 10.0
         src_A = min_val + src_A.to(torch.float32) * (max_val - min_val)
         src_A = src_A.to(torch_format)
-    elif mathop == MathOperation.Hardmish:
-        # for_op spans the piecewise region [-2, 0] and both linear sides.
+    elif mathop in (
+        MathOperation.Hardmish,
+        MathOperation.Elu,
+        MathOperation.Celu,
+        MathOperation.Selu,
+    ):
+        # for_op spans hardmish's piecewise region [-2, 0] and both linear sides, and the x < 0 branch of the rest.
         spec = for_op(mathop, input_format).spec_A
         src_A = spec.low + src_A.to(torch.float32) * (spec.high - spec.low)
         src_A = src_A.to(torch_format)
@@ -2734,8 +2747,8 @@ def test_eltwise_unary_sfpu_quasar(
 
 
 # Not multiples of four: sigmoid's one-, two- and three-pair tail groups, alone and after a full group; the odd
-# counts also run silu's single-pair tail group and the single-row remainder of expm1, exp2 and exp, alone (1) and
-# after full groups (3, 5, 7).
+# counts also run silu's single-pair tail group and the single-row remainder of the exp family, alone (1) and after
+# full groups (3, 5, 7).
 SFPU_TAIL_ITERATIONS = [1, 2, 3, 5, 6, 7]
 
 
@@ -2745,6 +2758,9 @@ SFPU_TAIL_ITERATIONS = [1, 2, 3, 5, 6, 7]
         MathOperation.Sigmoid,
         MathOperation.Silu,
         MathOperation.Expm1,
+        MathOperation.Elu,
+        MathOperation.Celu,
+        MathOperation.Selu,
         MathOperation.Exp2,
         MathOperation.Exp,
     ],
