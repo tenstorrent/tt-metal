@@ -433,8 +433,9 @@ class Flux3KleinPipeline:
             if len(self._tracers) >= TRACE_CACHE_SIZE:
                 ttnn.synchronize_device(self._device)
                 self._tracers.popitem(last=False)[1].release_trace()
+            # the prep run (one eager step) compiles the programs and allocates the CCL pairs a capture cannot
             step = functools.partial(_denoise_step, transformer, state, mask)
-            tracer = self._tracers[id(state)] = Tracer(step, device=self._device, prep_run=False)
+            tracer = self._tracers[id(state)] = Tracer(step, device=self._device)
         else:
             self._tracers.move_to_end(id(state))
         return tracer
@@ -717,7 +718,7 @@ class Flux3KleinPipeline:
         if guidance is not None:
             branches.append(prepare_branch(1, *self._empty_prompt_text))
         mask = self._image_mask(noise.shape[0], sp)
-        if traced:
+        if traced:  # distilled: one branch, no CFG
             return self._denoise_traced(transformer, *branches[0], mask, steps, x_host), 0
         x = ttnn.to_device(x_host, self._device, memory_config=ttnn.DRAM_MEMORY_CONFIG)
         guidance_tt = self._scalar(torch.tensor([[guidance]])) if guidance is not None else None
