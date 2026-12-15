@@ -253,6 +253,28 @@ template <sfpi::DataLayout LAYOUT, auto DFB_ID>
 inline constexpr bool sfpu_l1_out_packs_from = pack::is_quasar_pack_reconfig_pair_supported(
     static_cast<std::uint32_t>(sfpu::SrcsLayout<LAYOUT>::format), static_cast<std::uint32_t>(pack_dst_format[DFB_ID]));
 
+// Debug check of "call init() again after any other SFPU init": the op type whose SfpuOp::init() ran last on this
+// thread. Only LLK_ASSERT_BLOCK writes it and LLK_ASSERT reads it, like quant_assert_body_key, so without
+// ENABLE_LLK_ASSERT it is declared, never defined, and no code is made for it.
+#ifdef ENABLE_LLK_ASSERT
+inline const void* sfpu_op_assert_last_init = nullptr;
+#else
+extern const void* sfpu_op_assert_last_init;
+#endif
+template <typename OP_TYPE>
+inline char sfpu_op_assert_key = 0;  // one address per op type
+
+template <typename OP_TYPE>
+ALWI void sfpu_op_note_init() {
+    LLK_ASSERT_BLOCK(sfpu_op_assert_last_init = &sfpu_op_assert_key<OP_TYPE>);
+}
+template <typename OP_TYPE>
+ALWI void sfpu_op_check_init() {
+    LLK_ASSERT(
+        sfpu_op_assert_last_init == &sfpu_op_assert_key<OP_TYPE>,
+        "SfpuOp: init() of this op must be the last SfpuOp::init() before its tile()");
+}
+
 // Debug check: the DFB passed to unpack() or pack() is the one the alias names.
 template <typename DFB>
 ALWI void sfpu_srcs_check_dfb(const DFB& dfb, const std::uint32_t dfb_id) {
@@ -299,6 +321,7 @@ struct SfpuOp<OP, SfpuReg::Dest, DEST> {
     template <typename... VALUES>
     ALWI static void init([[maybe_unused]] VALUES... values) {
         SFPU((Op::init()));
+        SFPU((detail::sfpu_op_note_init<Op>()));
         SFPU((detail::sfpu_op_init_program<sfpu::math_for_t<OP, layout>>(values...)));
     }
 
@@ -325,6 +348,7 @@ struct SfpuOp<OP, SfpuReg::Dest, DEST> {
         static_assert(inputs <= 1, "this op takes two Dest tiles: tile(idst0, idst1, odst)");
         static_assert(takes_values<VALUES...>, "SfpuOp::tile(): wrong run-time values for this op tag");
 #endif
+        SFPU((detail::sfpu_op_check_init<Op>()));
         SFPU((Op::template run<DST_SYNC_MODE, DST_ACCUM_MODE>(idst, vector_mode, values...)));
     }
 
@@ -359,8 +383,16 @@ struct SfpuOp<OP, SfpuReg::Dest, DEST> {
         static_assert(inputs == 2, "this op takes one Dest tile: tile(idst)");
         static_assert(takes_values<VALUES...>, "SfpuOp::tile(): wrong run-time values for this op tag");
 #endif
+        SFPU((detail::sfpu_op_check_init<Op>()));
         SFPU((Op::template run<DST_SYNC_MODE, DST_ACCUM_MODE>(idst0, idst1, odst, vector_mode, values...)));
     }
+
+    // The layout the op leaves its result in. The next op of a chain names its tiles Dest<ThisOp::out_layout>.
+#ifdef TRISC_ISOLATE_SFPU
+    static constexpr sfpi::DataLayout out_layout = sfpu::op_out_layout<OP, detail::sfpu_dest_tiles<DEST>::layout>;
+#else
+    static constexpr sfpi::DataLayout out_layout = sfpi::DataLayout::None;  // the math is on the SFPU thread only
+#endif
 
 #ifdef TRISC_ISOLATE_SFPU
 
@@ -391,6 +423,7 @@ struct SfpuOp<OP, SfpuReg::SrcS, Unpack<IN_DFB_IDS...>, Pack<OUT_DFB_ID>> {
     template <typename... VALUES>
     ALWI static void init([[maybe_unused]] VALUES... values) {
         SFPU((Op::init()));
+        SFPU((detail::sfpu_op_note_init<Op>()));
         SFPU((detail::sfpu_op_init_program<sfpu::math_for_t<OP, sfpu::srcs_math_layout<layout>>>(values...)));
     }
 
@@ -426,6 +459,7 @@ struct SfpuOp<OP, SfpuReg::SrcS, Unpack<IN_DFB_IDS...>, Pack<OUT_DFB_ID>> {
 #ifdef TRISC_ISOLATE_SFPU
         static_assert(takes_values<VALUES...>, "SfpuOp::tile(): wrong run-time values for this op tag");
 #endif
+        SFPU((detail::sfpu_op_check_init<Op>()));
         SFPU((Op::run(1 /*num_tiles*/, values...)));
     }
 
@@ -475,6 +509,7 @@ struct SfpuOp<OP, SfpuReg::SrcS, DEST, Unpack<IN_DFB_ID>, Pack<OUT_DFB_ID>> {
     template <typename... VALUES>
     ALWI static void init([[maybe_unused]] VALUES... values) {
         SFPU((Op::init()));
+        SFPU((detail::sfpu_op_note_init<Op>()));
         SFPU((detail::sfpu_op_init_program<sfpu::math_for_t<OP, layout>>(values...)));
     }
 
@@ -510,6 +545,7 @@ struct SfpuOp<OP, SfpuReg::SrcS, DEST, Unpack<IN_DFB_ID>, Pack<OUT_DFB_ID>> {
 #ifdef TRISC_ISOLATE_SFPU
         static_assert(takes_values<VALUES...>, "SfpuOp::tile(): wrong run-time values for this op tag");
 #endif
+        SFPU((detail::sfpu_op_check_init<Op>()));
         SFPU((Op::template run<DST_SYNC_MODE, DST_ACCUM_MODE>(idst, values...)));
     }
 

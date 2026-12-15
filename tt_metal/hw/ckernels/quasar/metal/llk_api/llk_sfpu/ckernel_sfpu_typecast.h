@@ -340,8 +340,27 @@ struct SfpuDestOp<
     static constexpr trisc::DstTileShape tile_shape = TILE_SHAPE;
 
     static void init_op() { init_typecast(); }
-    static void calculate() { calculate_typecast<SRC_FMT, DST_FMT, EN_32BIT_DEST, ITERATIONS>(); }
+    // F32 and I32 tiles say Dest is 32-bit: a bf16 result is stored as fp32 there.
+    static constexpr bool bf16_as_fp32 =
+        DST_FMT == DataFormat::Float16_b && (LAYOUT == sfpi::DataLayout::F32 || LAYOUT == sfpi::DataLayout::I32);
+    static void calculate() { calculate_typecast<SRC_FMT, DST_FMT, EN_32BIT_DEST || bf16_as_fp32, ITERATIONS>(); }
 };
+
+/** @brief Dest typecast op type from SM32 tiles to bf16: SM32 tiles say Dest is 32-bit, so the result is stored as
+ *         fp32, as above. */
+template <bool EN_32BIT_DEST, int ITERATIONS, trisc::DstTileShape TILE_SHAPE>
+struct SfpuDestOp<
+    TypecastMath<DataFormat::Int32, DataFormat::Float16_b, true /*SIGN_MAGNITUDE_FORMAT*/, EN_32BIT_DEST>,
+    sfpi::DataLayout::I32,
+    ITERATIONS,
+    TILE_SHAPE,
+    sfpi::DataLayout::F16b>
+    : SfpuDestOp<
+          TypecastMath<DataFormat::Int32, DataFormat::Float16_b, true /*SIGN_MAGNITUDE_FORMAT*/, EN_32BIT_DEST>,
+          sfpi::DataLayout::I32,
+          ITERATIONS,
+          TILE_SHAPE,
+          sfpi::DataLayout::F32> {};
 
 }  // namespace sfpu
 }  // namespace ckernel

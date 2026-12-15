@@ -29,7 +29,6 @@ void run_kernel(RUNTIME_PARAMETERS params)
 #endif
 #ifndef SPEED_OF_LIGHT
     const std::uint32_t TILE_CNT        = params.TILE_CNT;
-    const std::uint32_t LOOP_FACTOR     = params.LOOP_FACTOR;
     const std::uint32_t TEST_FACE_R_DIM = params.TEST_FACE_R_DIM;
     const std::uint32_t num_faces       = params.num_faces;
     const Operand& buffer_A             = params.buffer_A;
@@ -146,7 +145,6 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const FormatConfig& formats = params.formats;
 #endif
 #ifndef SPEED_OF_LIGHT
-    const std::uint32_t LOOP_FACTOR     = params.LOOP_FACTOR;
     const std::uint32_t TILE_CNT        = params.TILE_CNT;
     const std::uint32_t TEST_FACE_R_DIM = params.TEST_FACE_R_DIM;
     const std::uint32_t num_faces       = params.num_faces;
@@ -232,11 +230,21 @@ constexpr int ADD_INT32_MODE = 5;
 constexpr int SUB_INT32_MODE = 6;
 
 /**
- * @brief Run the scalar binop SFPU_BINOP_MODE selects on one Dest tile, as the Compute API's
- * add/sub/mul/div/rsub_unary_tile and add/sub_unary_tile_int32 do.
+ * @brief Run the scalar binop SFPU_BINOP_MODE selects on one Dest tile.
+ *
+ * SFPU_COMPUTE_API_KERNELS (set by the test, and by every perf id) runs the kernels the Compute API's
+ * add/sub/mul/div/rsub_unary_tile and add/sub_unary_tile_int32 call by name. Without it the op runs through its Dest
+ * op type, dest_op_t<op::BinopWithScalar<mode>, layout>: I32 for the int32 selectors, F32 on a 32-bit Dest and the
+ * HW-implied layout on a 16-bit one.
  */
 inline void call_binop_with_scalar(const std::uint32_t dst_index)
 {
+#ifndef SFPU_COMPUTE_API_KERNELS
+    constexpr bool is_int32_mode      = SFPU_BINOP_MODE == ADD_INT32_MODE || SFPU_BINOP_MODE == SUB_INT32_MODE;
+    constexpr int mode                = SFPU_BINOP_MODE == ADD_INT32_MODE ? ADD : SFPU_BINOP_MODE == SUB_INT32_MODE ? SUB : SFPU_BINOP_MODE;
+    constexpr sfpi::DataLayout layout = is_int32_mode ? sfpi::DataLayout::I32 : is_fp32_dest_acc_en ? sfpi::DataLayout::F32 : sfpi::DataLayout::Default;
+    dest_op_t<op::BinopWithScalar<mode>, layout, SFPU_ITERATIONS>::template run<dest_sync, is_fp32_dest_acc_en>(dst_index, VectorMode::RC, SFPU_UNARY_SCALAR);
+#else
     if constexpr (SFPU_BINOP_MODE == ADD_INT32_MODE)
     {
         SFPU_UNARY_CALL(dest_sync, is_fp32_dest_acc_en, calculate_add_int32, (APPROX_MODE, SFPU_ITERATIONS), dst_index, VectorMode::RC, SFPU_UNARY_SCALAR);
@@ -256,6 +264,7 @@ inline void call_binop_with_scalar(const std::uint32_t dst_index)
             VectorMode::RC,
             SFPU_UNARY_SCALAR);
     }
+#endif
 }
 
 void run_kernel(RUNTIME_PARAMETERS params)
@@ -264,9 +273,8 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const FormatConfig& formats = params.formats;
 #endif
 #ifndef SPEED_OF_LIGHT
-    const std::uint32_t LOOP_FACTOR = params.LOOP_FACTOR;
-    const std::uint32_t TILE_CNT    = params.TILE_CNT;
-    const std::uint32_t DST_INDEX   = params.DST_INDEX;
+    const std::uint32_t TILE_CNT  = params.TILE_CNT;
+    const std::uint32_t DST_INDEX = params.DST_INDEX;
 #endif
     const std::uint32_t section_tiles = tiles_per_dest_section<dest_sync, is_fp32_dest_acc_en>(TILE_CNT);
     const std::uint32_t num_sections  = dest_section_count(TILE_CNT, section_tiles);
@@ -344,7 +352,6 @@ void run_kernel(RUNTIME_PARAMETERS params)
 #endif
 #ifndef SPEED_OF_LIGHT
     const std::uint32_t TILE_CNT        = params.TILE_CNT;
-    const std::uint32_t LOOP_FACTOR     = params.LOOP_FACTOR;
     const std::uint32_t DST_INDEX       = params.DST_INDEX;
     const std::uint32_t TEST_FACE_R_DIM = params.TEST_FACE_R_DIM;
     const std::uint32_t num_faces       = params.num_faces;

@@ -86,7 +86,7 @@ CASES = [
         "args": [
             {
                 "k": "t",
-                "shape": [1, 1, 32, 32],
+                "shape": [2, 1, 64, 128],
                 "dtype": "BFLOAT16",
                 "layout": "TILE",
                 "mem": {
@@ -100,7 +100,7 @@ CASES = [
             "dim": {"k": "lit", "v": 2},
             "output_tensor": {
                 "k": "t",
-                "shape": [1, 1, 3840, 128],
+                "shape": [1, 1, 192, 128],
                 "dtype": "BFLOAT16",
                 "layout": "TILE",
                 "mem": {"layout": "INTERLEAVED", "buffer": "DRAM", "shard": None},
@@ -108,12 +108,12 @@ CASES = [
             "cluster_axis": {"k": "lit", "v": 1},
             "num_links": {"k": "lit", "v": 2},
             "input_batch_index": {"k": "lit", "v": 1},
-            "gathered_dim_size": {"k": "lit", "v": 2560},
+            "gathered_dim_size": {"k": "lit", "v": 96},
         },
         "outs": [
             {
                 "k": "t",
-                "shape": [1, 1, 3840, 128],
+                "shape": [1, 1, 192, 128],
                 "dtype": "BFLOAT16",
                 "layout": "TILE",
                 "mem": {"layout": "INTERLEAVED", "buffer": "DRAM", "shard": None},
@@ -122,10 +122,11 @@ CASES = [
         "notes": (
             "persistent output buffer = CCLManager.get_high_bw_gather_buffer (ttnn.zeros DRAM"
             "); TP-dedup index_k: TP-inner gather (FABRIC_1D route) | shrink: mesh [8, 4]->[1"
-            ", 3] ring 4->3"
+            ", 3] ring 4->3 | shrink: coupled per-device shapes cut (nd-sharded input [2,1,64"
+            ",128] -> out [1, 1, 192, 128], gathered_dim_size 96)"
         ),
         "ccl": {"cluster_axis": 1, "topology": "Linear", "num_links": 2, "dim": 2, "ring_size": 3, "wraps": True},
-        "id": "01_1x1x32x32_bf16_nd-dram_mesh1x3_e0847e",
+        "id": "01_2x1x64x128_bf16_nd-dram_mesh1x3_e0847e",
         "kernel_key": [
             "HighBwAllGatherFabricFactory",
             "axis_line",
@@ -152,7 +153,7 @@ CASES = [
         "args": [
             {
                 "k": "t",
-                "shape": [1, 1, 32, 32],
+                "shape": [1, 1, 64, 128],
                 "dtype": "BFLOAT16",
                 "layout": "TILE",
                 "mem": {
@@ -166,7 +167,7 @@ CASES = [
             "dim": {"k": "lit", "v": 2},
             "output_tensor": {
                 "k": "t",
-                "shape": [1, 1, 96, 32],
+                "shape": [1, 1, 192, 128],
                 "dtype": "BFLOAT16",
                 "layout": "TILE",
                 "mem": {"layout": "INTERLEAVED", "buffer": "DRAM", "shard": None},
@@ -174,12 +175,12 @@ CASES = [
             "cluster_axis": {"k": "lit", "v": 1},
             "num_links": {"k": "lit", "v": 2},
             "input_batch_index": {"k": "lit", "v": 0},
-            "gathered_dim_size": {"k": "lit", "v": 128},
+            "gathered_dim_size": {"k": "lit", "v": 96},
         },
         "outs": [
             {
                 "k": "t",
-                "shape": [1, 1, 96, 32],
+                "shape": [1, 1, 192, 128],
                 "dtype": "BFLOAT16",
                 "layout": "TILE",
                 "mem": {"layout": "INTERLEAVED", "buffer": "DRAM", "shard": None},
@@ -188,10 +189,11 @@ CASES = [
         "notes": (
             "persistent output buffer = CCLManager.get_high_bw_gather_buffer (ttnn.zeros DRAM"
             "); TP-dedup index_k: TP-inner gather (FABRIC_1D route) | shrink: mesh [8, 4]->[1"
-            ", 3] ring 4->3"
+            ", 3] ring 4->3 | shrink: coupled per-device shapes cut (nd-sharded input [1,1,64"
+            ",128] -> out [1, 1, 192, 128], gathered_dim_size 96)"
         ),
         "ccl": {"cluster_axis": 1, "topology": "Linear", "num_links": 2, "dim": 2, "ring_size": 3, "wraps": True},
-        "id": "02_1x1x32x32_bf16_nd-dram_mesh1x3_647fa9",
+        "id": "02_1x1x64x128_bf16_nd-dram_mesh1x3_647fa9",
         "kernel_key": ["HighBwAllGatherFabricFactory", "axis_line", "axis1", "nd_sharded_in", "TILE", []],
         "covers": {
             "models": ["minimax-m3"],

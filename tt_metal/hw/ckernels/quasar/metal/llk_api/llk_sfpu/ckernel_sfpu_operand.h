@@ -68,11 +68,45 @@ struct function_arity<RESULT (*)(ARGS...)> : std::integral_constant<int, sizeof.
     }
 };
 
-// MATH::setup(): the values a math policy keeps for a whole row loop. False when the policy has none.
-template <typename MATH, typename = void>
-inline constexpr bool has_setup = false;
+// True when MATH has a member named init_op or setup, whatever its form. A struct that inherits the name from MATH
+// and from a second base cannot name it, so the name is in MATH exactly when &Probe::name is ill-formed.
+struct NamesInitOp {
+    int init_op;
+};
+struct NamesSetup {
+    int setup;
+};
 template <typename MATH>
-inline constexpr bool has_setup<MATH, std::void_t<decltype(&MATH::setup)>> = true;
+struct InitOpNameProbe : MATH, NamesInitOp {};
+template <typename MATH>
+struct SetupNameProbe : MATH, NamesSetup {};
+template <typename MATH, typename = void>
+inline constexpr bool names_init_op = true;
+template <typename MATH>
+inline constexpr bool names_init_op<MATH, std::void_t<decltype(&InitOpNameProbe<MATH>::init_op)>> = false;
+template <typename MATH, typename = void>
+inline constexpr bool names_setup = true;
+template <typename MATH>
+inline constexpr bool names_setup<MATH, std::void_t<decltype(&SetupNameProbe<MATH>::setup)>> = false;
+
+// True when &MATH::setup names one function: setup is neither a template nor overloaded.
+template <typename MATH, typename = void>
+inline constexpr bool has_plain_setup = false;
+template <typename MATH>
+inline constexpr bool has_plain_setup<MATH, std::void_t<decltype(&MATH::setup)>> = true;
+
+// A setup() that is a template or has two forms would be skipped without a word: reject it.
+template <typename MATH>
+struct setup_hook {
+    static_assert(
+        names_setup<MATH> == has_plain_setup<MATH>,
+        "MATH::setup must be one plain static function: not a template, not overloaded");
+    static constexpr bool value = has_plain_setup<MATH>;
+};
+
+// MATH::setup(): the values a math policy keeps for a whole row loop. False when the policy has none.
+template <typename MATH>
+inline constexpr bool has_setup = setup_hook<MATH>::value;
 
 struct NoSetup {};
 
@@ -128,11 +162,24 @@ struct math_arity_of : math_arity_deduced<MATH> {};
 template <typename MATH>
 struct math_arity_of<MATH, true> : std::integral_constant<int, MATH::arity> {};
 
-// MATH::init_op(): programs the constants apply() reads. False when the math policy has none.
+// True when &MATH::init_op names one function: init_op is neither a template nor overloaded.
 template <typename MATH, typename = void>
-inline constexpr bool has_init_op = false;
+inline constexpr bool has_plain_init_op = false;
 template <typename MATH>
-inline constexpr bool has_init_op<MATH, std::void_t<decltype(&MATH::init_op)>> = true;
+inline constexpr bool has_plain_init_op<MATH, std::void_t<decltype(&MATH::init_op)>> = true;
+
+// An init_op() that is a template or has two forms would be skipped without a word: reject it.
+template <typename MATH>
+struct init_op_hook {
+    static_assert(
+        names_init_op<MATH> == has_plain_init_op<MATH>,
+        "MATH::init_op must be one plain static function: not a template, not overloaded");
+    static constexpr bool value = has_plain_init_op<MATH>;
+};
+
+// MATH::init_op(): programs the constants apply() reads. False when the math policy has none.
+template <typename MATH>
+inline constexpr bool has_init_op = init_op_hook<MATH>::value;
 
 // MATH::apply on one row; a policy with setup() takes its value as the first argument.
 template <typename MATH, typename Setup, typename... Values>

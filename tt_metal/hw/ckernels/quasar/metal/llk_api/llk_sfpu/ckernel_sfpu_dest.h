@@ -78,14 +78,17 @@ struct SfpuDestOpBase : SfpuDestOpCommon<Op> {
     static void run(
         const std::uint32_t dst_index, const VectorMode vector_mode = VectorMode::RC, const Params... params) {
         _sfpu_check_<DST_SYNC, DST_ACCUM, Op::tile_shape>(dst_index, vector_mode);
+        // The section base stays at the start of the section, as in the two-input run: the Dest counter picks the tile.
+        _llk_math_eltwise_sfpu_start_<Op::tile_shape>(0);
+        TT_SETRWC(p_setrwc::CLR_NONE, 0, dst_index << trisc::get_dest_tile_size_log2(Op::tile_shape), p_setrwc::SET_D);
         if constexpr (sizeof...(Params) == 0) {
             // No run-time values: the face walk takes the function itself, not a lambda wrapper.
-            _llk_math_eltwise_unary_sfpu_params_<Op::tile_shape>(
-                *static_cast<void (*)()>(&Op::calculate), dst_index, vector_mode);
+            _llk_math_eltwise_sfpu_apply_vector_mode_(*static_cast<void (*)()>(&Op::calculate), vector_mode);
         } else {
-            _llk_math_eltwise_unary_sfpu_params_<Op::tile_shape>(
-                [](const auto... values) { Op::calculate(values...); }, dst_index, vector_mode, params...);
+            _llk_math_eltwise_sfpu_apply_vector_mode_(
+                [](const auto... values) { Op::calculate(values...); }, vector_mode, params...);
         }
+        _llk_math_eltwise_sfpu_done_();
     }
 };
 

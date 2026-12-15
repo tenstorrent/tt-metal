@@ -263,7 +263,7 @@ ProgramDescriptor IndexerFusedProgramFactory::create_descriptor(
         c[ct::ROPE_ROWS] = plan.q_out_rows;
         c[ct::CS_DEPTH] = plan.q_out_depth;
         c[ct::ROW_BLOCKS] = row_blocks;
-        TensorAccessorArgs(*qr.buffer()).append_to(c);
+        TensorAccessorArgs(qr.mesh_tensor()).append_to(c);
         TensorAccessorArgs(*pos_ta).append_to(c);
         TensorAccessorArgs(*cos_ta).append_to(c);
         TensorAccessorArgs(*sin_ta).append_to(c);
@@ -319,7 +319,7 @@ ProgramDescriptor IndexerFusedProgramFactory::create_descriptor(
             c[ct::ROPE_ROWS] = plan.q_out_rows;
             c[ct::COL_STRIDE] = plan.col_stride;
             c[ct::ROW_BLOCKS] = row_blocks;
-            TensorAccessorArgs(*wq_b.buffer()).append_to(c);
+            TensorAccessorArgs(wq_b.mesh_tensor()).append_to(c);
             rd.compile_time_args = std::move(c);
             ArgVec common(ifa::q_reader_common::COUNT, 0u);
             common[ifa::q_reader_common::WQB_ADDR] = wq_b.buffer();
@@ -340,7 +340,7 @@ ProgramDescriptor IndexerFusedProgramFactory::create_descriptor(
             c[ct::Q_TILE_BYTES] = bf8_tile;
             c[ct::OUT_ROWS] = q_wr_rows;
             c[ct::COL_STRIDE] = plan.col_stride;
-            TensorAccessorArgs(*q_out.buffer()).append_to(c);
+            TensorAccessorArgs(q_out.mesh_tensor()).append_to(c);
             wr.compile_time_args = std::move(c);
             ArgVec common(ifa::q_writer_common::COUNT, 0u);
             common[ifa::q_writer_common::Q_ADDR] = q_out.buffer();
@@ -411,8 +411,8 @@ ProgramDescriptor IndexerFusedProgramFactory::create_descriptor(
         c[ct::ROPE_TILE_BYTES] = rope_tile;
         c[ct::DEPTH_WP] = depth_wp;
         c[ct::ROW_BLOCKS] = row_blocks;
-        TensorAccessorArgs(*wk.buffer()).append_to(c);
-        TensorAccessorArgs(*wp.buffer()).append_to(c);
+        TensorAccessorArgs(wk.mesh_tensor()).append_to(c);
+        TensorAccessorArgs(wp.mesh_tensor()).append_to(c);
         TensorAccessorArgs(*rot_ta).append_to(c);
         TensorAccessorArgs(*trans_ta).append_to(c);
         kw_inj.compile_time_args = std::move(c);
@@ -462,9 +462,9 @@ ProgramDescriptor IndexerFusedProgramFactory::create_descriptor(
         c[ct::CB_TRANS] = ifa::cb::A_TRANS;
         c[ct::ROPE_TILE_BYTES] = rope_tile;
         c[ct::ROW_BLOCKS] = row_blocks;
-        TensorAccessorArgs(*hidden.buffer()).append_to(c);
-        TensorAccessorArgs(*gamma.buffer()).append_to(c);
-        TensorAccessorArgs(*beta.buffer()).append_to(c);
+        TensorAccessorArgs(hidden.mesh_tensor()).append_to(c);
+        TensorAccessorArgs(gamma.mesh_tensor()).append_to(c);
+        TensorAccessorArgs(beta.mesh_tensor()).append_to(c);
         TensorAccessorArgs(*pos_ta).append_to(c);
         TensorAccessorArgs(*cos_ta).append_to(c);
         TensorAccessorArgs(*sin_ta).append_to(c);
@@ -561,8 +561,8 @@ ProgramDescriptor IndexerFusedProgramFactory::create_descriptor(
         c[ct::META_STRIDE] = pl::kMetaStride;
         c[ct::CB_LAND_FIRST] = ifa::cb::LAND_K_FWD;
         c[ct::ROW_BLOCKS] = row_blocks;
-        TensorAccessorArgs(*cache.buffer()).append_to(c);
-        TensorAccessorArgs(*w_out.buffer()).append_to(c);
+        TensorAccessorArgs(cache.mesh_tensor()).append_to(c);
+        TensorAccessorArgs(w_out.mesh_tensor()).append_to(c);
         TensorAccessorArgs(*pos_ta).append_to(c);
         a_writer.compile_time_args = std::move(c);
         ArgVec common(cm::PORTS, 0u);

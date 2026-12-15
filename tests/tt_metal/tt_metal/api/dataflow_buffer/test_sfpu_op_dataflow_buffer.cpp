@@ -56,11 +56,14 @@ struct SfpuOpData {
     bool dest_32bit;  // 32-bit Dest; a 32-bit input the unpacker reads is then unpacked straight to Dest
 
     static const SfpuOpData Bfloat16;     // bfloat16 tiles in and out, compared with a tolerance
+    static const SfpuOpData Float32;      // Float32 tiles in and out through a 32-bit Dest, compared with a tolerance
     static const SfpuOpData Int8ToInt32;  // Int8 tiles in, sign-magnitude Int32 in a 32-bit Dest, Int32 tiles out,
                                           // compared exactly
 };
 inline constexpr SfpuOpData SfpuOpData::Bfloat16{
     SfpuOpFormat::Bfloat16, SfpuOpFormat::Bfloat16, SfpuOpFormat::Bfloat16, false};
+inline constexpr SfpuOpData SfpuOpData::Float32{
+    SfpuOpFormat::Float32, SfpuOpFormat::Float32, SfpuOpFormat::Float32, true};
 inline constexpr SfpuOpData SfpuOpData::Int8ToInt32{
     SfpuOpFormat::Int8, SfpuOpFormat::Int8, SfpuOpFormat::Int32SignMag, true};
 
@@ -283,6 +286,7 @@ double exp_of_in(double in, double /*in1*/) { return std::exp(static_cast<float>
 double exp_of_2in(double in, double /*in1*/) { return std::exp(2.0f * static_cast<float>(in)); }
 double in_plus_in1(double in, double in1) { return in + in1; }
 double two_in_plus_in1(double in, double in1) { return 2.0 * in + in1; }
+double exp_of_in_minus_in1(double in, double in1) { return std::exp(static_cast<float>(in)) - in1; }
 
 void run_sfpu_op_dfb_case(distributed::MeshDevice& mesh_device, const SfpuOpDfbCase& test_case) {
     constexpr uint32_t elements_per_tile = 32 * 32;
@@ -521,6 +525,32 @@ SFPU_OP_DFB_TEST(SfpuOpSrcsAdd, "sfpu_add_srcs_dfb_quasar.cpp", SrcsTwoInputs, i
 // Two-input SrcS op: input 0 is the FPU result, read straight from Dest; input 1 is a tile trisc3 unpacks from L1.
 SFPU_OP_DFB_TEST(
     SfpuOpSrcsAddDestAndL1Inputs, "fpu_add_sfpu_add_srcs_quasar.cpp", FpuDestAndL1ToSrcs, two_in_plus_in1, 8, 8)
+// SFPU op on Dest, then a two-input SrcS op on its result: exp in place on the Dest tile, which is then input 0 of a
+// sub whose input 1 trisc3 unpacks from L1. Sub is not commutative, so swapped inputs show up as wrong data.
+SFPU_OP_DFB_TEST(
+    SfpuOpDestExpThenSrcsSubDestAndL1Inputs,
+    "sfpu_exp_dest_sfpu_sub_srcs_quasar.cpp",
+    FpuDestAndL1ToSrcs,
+    exp_of_in_minus_in1,
+    8,
+    8)
+// The same on Float32 tiles: in is unpacked straight to a 32-bit Dest, in1 and out are Float32 in SrcS.
+SFPU_OP_DFB_TEST_DATA(
+    SfpuOpDestExpThenSrcsSubDestAndL1InputsFloat32,
+    "sfpu_exp_dest_sfpu_sub_srcs_quasar.cpp",
+    FpuDestAndL1ToSrcs,
+    Float32,
+    exp_of_in_minus_in1,
+    8,
+    8)
+// The same with rings smaller than the run: the Dest op and the SrcS op take turns on every tile.
+SFPU_OP_DFB_TEST(
+    SfpuOpDestExpThenSrcsSubDestAndL1InputsRingPressure,
+    "sfpu_exp_dest_sfpu_sub_srcs_quasar.cpp",
+    FpuDestAndL1ToSrcs,
+    exp_of_in_minus_in1,
+    2,
+    8)
 
 #undef SFPU_OP_DFB_TEST
 #undef SFPU_OP_DFB_TEST_DATA
@@ -1377,6 +1407,10 @@ std::vector<SfpuOpTagCase> sfpu_op_tag_cases() {
     add("d4", typecast_spec("F32", Format::Int32, Format::Float32, true), Place::Dest, Layout::I32);
     add("d4", typecast_spec("F32", Format::Int32SignMag, Format::Float32, true), Place::Dest, Layout::SM32);
     add("d4", typecast_spec("F16b", Format::UInt16, Format::Bfloat16, false), Place::Dest, Layout::U16);
+    // A bfloat16 result on a 32-bit Dest is stored as fp32; the packer converts it.
+    add("d4", typecast_spec("F16b", Format::Float32, Format::Bfloat16, true), Place::Dest, Layout::F32);
+    add("d4", typecast_spec("F16b", Format::Int32, Format::Bfloat16, true), Place::Dest, Layout::I32);
+    add("d4", typecast_spec("F16b", Format::Int32SignMag, Format::Bfloat16, true), Place::Dest, Layout::SM32);
     add("d4", typecast_spec("F32", Format::Int32SignMag, Format::Float32, false), Place::Srcs, Layout::SM32);
     add("d4", quant_spec("SM32", Format::Int32SignMag), Place::Dest, Layout::F32);
     add("d4", requant_spec(Format::Int32), Place::Dest, Layout::I32);

@@ -15,6 +15,25 @@ namespace ckernel::sfpu
 {
 
 /**
+ * @brief True when @p OP has a SrcS op type on @p LAYOUT: its math takes the layout (an I32 slice is sign-magnitude,
+ *        @ref srcs_math_layout) and its result has the width of the input, the one width a SrcS kernel has.
+ */
+template <typename OP, sfpi::DataLayout LAYOUT>
+constexpr bool srcs_op_takes_layout()
+{
+    constexpr sfpi::DataLayout math_layout = srcs_math_layout<LAYOUT>;
+    if constexpr (op_takes_layout<OP, math_layout>)
+    {
+        constexpr sfpi::DataLayout out = op_out_layout<OP, math_layout>;
+        return SrcsLayout<LAYOUT>::is_32bit == (out == sfpi::DataLayout::F32 || out == sfpi::DataLayout::I32 || out == sfpi::DataLayout::SM32);
+    }
+    else
+    {
+        return false;
+    }
+}
+
+/**
  * @brief Call fn(op) with the SrcS op type of the op tag @p OP for the LAYOUT matching the runtime SrcS format,
  *        once outside the tile loop. Only the layouts OP takes are compiled in.
  *
@@ -38,19 +57,19 @@ sfpi_inline void dispatch_sfpu_srcs_op(const DataFormat unpack_S_dst_format, con
             handled = true;
         }
     };
-    if constexpr (op_takes_layout<OP, sfpi::DataLayout::F16a>)
+    if constexpr (srcs_op_takes_layout<OP, sfpi::DataLayout::F16a>())
     {
         try_layout(srcs_op_t<OP, sfpi::DataLayout::F16a, IMPL> {});
     }
-    if constexpr (op_takes_layout<OP, sfpi::DataLayout::F16b>)
+    if constexpr (srcs_op_takes_layout<OP, sfpi::DataLayout::F16b>())
     {
         try_layout(srcs_op_t<OP, sfpi::DataLayout::F16b, IMPL> {});
     }
-    if constexpr (op_takes_layout<OP, sfpi::DataLayout::F32>)
+    if constexpr (srcs_op_takes_layout<OP, sfpi::DataLayout::F32>())
     {
         try_layout(srcs_op_t<OP, sfpi::DataLayout::F32, IMPL> {});
     }
-    if constexpr (op_takes_layout<OP, sfpi::DataLayout::I32>)
+    if constexpr (srcs_op_takes_layout<OP, sfpi::DataLayout::I32>())
     {
         try_layout(srcs_op_t<OP, sfpi::DataLayout::I32, IMPL> {});
     }
