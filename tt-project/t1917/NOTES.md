@@ -856,3 +856,34 @@ Next step (when the probe passes):
 4. When R1-R4 are whole: final ROWS note(s), rows-only reply to ltx-rt-mac (`ttp note --reply e507442db34a726d`),
    `ttp obligation receipt o942 "<evidence>"`, `touch /home/smarton/fasth3/private/t1917/beat.stop`, hand off done
    with the eight cells (or `cells_unrunnable` / `continue:` follow-ups). Due 14:00 PST 12-15.
+
+## Run 7674 (12-15, from about 10:25 PST)
+
+State at 10:55 PST:
+- yyz2-d30u08 and yyz2-d35u02 are gone for good (owner's word, message id 6290): no connection of any kind, no host key. The
+  device pass files that were only there (`out/r4a/free-fl2v.pt` among them) are lost: no new device-against-half cell without
+  a device rerun (name it in the hand-off, do not start it: r4a again, plain LightX2V first + last, 107 frames, seed 42, free
+  pass, under 600 s, on a broker box after staging tree, weights and a warm kernel cache).
+- fl107 half-precision twin (R4 bar): forwards 1-3 done, rows in `$P/ROWS.md` (forward 3: half 0.9955 / 0.095, device against
+  half 0.9909 / 0.135). The run on yyz2-c31u02 was cut 10:23 PST by Quad's reboot in forward 4 at block 40 of 50.
+  - `$D/r4h/forward00-02.pt`: the states after forwards 1-3 (project host).
+  - `$D/r4h/block-ckpt.pt`: c31u02's block 40 of forward 4 (saved 10:18 PST), pulled 10:47 PST, sha256
+    f272474821b2e964afe02a7648a0578c9798545e8a78cfcecfbc0da9b2719b05 equal to the box's. Logs: `$D/r4h/c31-logs/`.
+  - A restart of mine ran on yyz2-d26u08 10:37-10:49 PST (patched rig `ref1917c.py` + `cpu1917c.sh`, env `r4h-d26.env`,
+    `--adopt-saved-input 2016` because the picture tokens differ between boxes by 2.3e-6). Task 1895's ex2 renders came
+    onto the same cores 10:39 PST, so I paused it with the stop file at forward 4 block 10 (rc 75; state in
+    `yyz2-d26u08:/home/smarton/fasth3-t1917/ref-fl107-s42-bf16/`; stop file removed). Nothing of mine runs there.
+    Do not start it again while task 1895's renders hold those cores (update of 10:46 PST: only on free physical cores
+    that slow no other FastH3 render; never both boxes).
+- Update of 10:46 PST (binding): no CPU job on yyz2-c31u02 before the coordinator passes on Quad's free note (window about
+  10:25-12:30 PST; a box that answers ssh is not free). Inside the window only file copies of my own state and logs.
+  Restart there right after the free note, on the cores the run had before, from the block-40 state (10 blocks, about
+  325 s each = about 55 min); then pull forward03.pt and final-latent-video.pt, compare on the project host
+  (`cmpfw1917.py --ref $D/r4 --half $D/r4h --k 3`, `cmpcpu1917.py --ref $D/r4 --half $D/r4h`), a ROWS note, the same rows
+  to ltx-rt-mac (`ttp note --reply e507442db34a726d`), then hand off. Not free by 13:30 PST or the restart fails: a
+  ROWS note with the new time. From the forward-3 state alone it is 50 blocks, about 4.5 h.
+- The correctness item goes to ltx-rt-mac before 14:00 PST with every row in hand, naming the bar still to come.
+- Notes sent this run: `ROWS t1917 twin cut:` and `ROWS t1917 boxes:` (10:42 PST), `ROWS t1917 twin cut:` (10:51 PST, the
+  new plan), the `update:` ack (10:53 PST).
+- The sheet `$P/sheet-lxr-fl.jpg` already has the third column (half precision): no rebuild.
+- `watchd26-1917.sh` (watcher for the d26 run) ended with 3 when the render was paused: not in use now.
