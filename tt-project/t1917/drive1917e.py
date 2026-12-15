@@ -29,8 +29,11 @@ drive1917e.py (run 7596) is drive1917.py for two more cells, with these differen
   two passes   a request that calls _denoise more than once (small pass, full pass, refine) is recorded and fed in its
                first _denoise call only; `final` is kept only when the request had one _denoise call. In fede the CPU's
                prompt rows are lent to a first-stage call (the pipeline keeps its own tensor for the later stages).
-  deadline     no new forward starts with under T1917_STEP_MARGIN s (90) to T1917_DEADLINE: the pass ends there by
+  deadline     no new forward starts with under T1917_STEP_MARGIN s (45) to T1917_DEADLINE: the pass ends there by
                itself, what it recorded is saved as cut-<pass>-<arm>.pt, and no later pass runs.
+  fed passes   with T1917_STOP_FED=1 (the default) a fed pass whose CPU files end before its forwards do ends by itself
+               after the fed forwards (the device runs nothing the read does not use); it is saved under its own name,
+               and no later pass runs in the process: such a pass goes last.
 """
 
 import hashlib
@@ -60,7 +63,8 @@ LORA = os.environ["T1917_LORA"]
 ARM = os.environ["T1917_ARM"]
 REQ = os.environ.get("T1917_REQ", "a44")
 MODEL = os.environ.get("T1917_MODEL", "lx")
-STEP_MARGIN = float(os.environ.get("T1917_STEP_MARGIN", "90"))
+STEP_MARGIN = float(os.environ.get("T1917_STEP_MARGIN", "45"))
+STOP_FED = os.environ.get("T1917_STOP_FED", "1") == "1"
 # serving's request keys of the ErosMax stream recipe (4 small + 2 full): TWO_PASS_ENV and MINIMAX_H3_LOWRES_STEPS of
 # tt-project/t1886/orig/drive1856.py:143-219, the keyframe key of R5-PLAN.md, prompt reuse off as that driver sets it
 STREAM = {
@@ -77,6 +81,10 @@ H3_BUCKET_STEP, H3_DENSE_TOP = 2048, 131072
 
 class _Deadline(Exception):
     """Raised between forwards when the job's time is nearly over: the pass ends there by itself."""
+
+
+class _FedDone(Exception):
+    """Raised before the first forward that has no CPU file, in a fed pass: the read needs nothing after it."""
 PASSES = [p for p in os.environ.get("T1917_PASSES", "free").split(",") if p]
 CPU = Path(os.environ["T1917_CPU"]) if os.environ.get("T1917_CPU") else None
 FRAMES = int(os.environ.get("T1917_FRAMES", "243"))
@@ -141,6 +149,45 @@ def _a44_noise():
     pm.draw_request_latents = draw
 
 
+def _guard_cache():
+    """tt-project/t1886/orig/drive1856.py's guard: the served file's weights load from the cache or the job fails."""
+    load0 = pm.cache.load_model
+
+    def load(tt_model, **kw):
+        sub, get0 = str(kw.get("subfolder", "")), kw.get("get_torch_state_dict")
+        if not (sub.startswith("transformer") or sub.startswith("comfy_pruned")) or get0 is None or tt_model.is_loaded():
+            return load0(tt_model, **kw)
+
+        def get():
+            raise RuntimeError(f"the cached weights of {sub} did not load as a cache hit: nothing converted, nothing written")
+
+        kw["get_torch_state_dict"] = get
+        kw["create_cache"] = False
+        return load0(tt_model, **kw)
+
+    pm.cache.load_model = load
+
+
+def _served_ladder(pipeline):
+    """Serving's dense ladder (served_ladder of tt-project/t1886/orig/drive1856.py:439): what it did, as a row part."""
+    ladder, sp = getattr(pipeline, "bucket_ladder", None), getattr(pipeline, "sp_factor", None)
+    step = H3_BUCKET_STEP
+    if (
+        not ladder
+        or not isinstance(sp, int)
+        or getattr(pipeline, "trace_denoise", False)
+        or not getattr(pipeline, "bucket_denoise", False)
+        or getattr(pipeline, "dynamic_length", False)
+        or step % (sp * 32)
+    ):
+        return {"applied": False, "rungs": len(ladder) if ladder else 0}
+    top = min(H3_DENSE_TOP, ladder[-1])
+    extra = {r for r in range(step * -(-ladder[0] // step), top + 1, step)} - set(ladder)
+    if extra:
+        pipeline.bucket_ladder = tuple(sorted(set(ladder) | extra))
+    return {"applied": True, "added": len(extra), "rungs": len(pipeline.bucket_ladder)}
+
+
 def _hooks(pipeline, transformer, st):
     """st: pass, on, rec, cpu (the CPU run's forward files), and the row counts the denoise wrapper fills in."""
     fwd0, bs0, dn0 = transformer.forward, pipeline._before_step, pipeline._denoise
@@ -166,6 +213,8 @@ def _hooks(pipeline, transformer, st):
         # what the device holds: its input to forward i (free), the latent after the fed-in step i - 1 (fed passes)
         rec["x"].append(_host(pipeline._tt_video.value, st["c"], st["nv"]))
         rec["xa"].append(_host(pipeline._tt_audio.value, st["ca"], st["na"]))
+        if st["pass"].startswith("fed") and i >= len(st["cpu"]) and STOP_FED:
+            raise _FedDone(f"forwards 1-{i} were fed; the CPU run has no file for forward {i + 1}")
         if st["pass"].startswith("fed") and i < len(st["cpu"]):
             rec["fed_forwards"] = i + 1
             cpu = st["cpu"][i]
@@ -229,7 +278,7 @@ def _hooks(pipeline, transformer, st):
             print(f"\nEMBEDS_PCC {val:.6f} rows={rows}{note} arm={ARM} pass={st['pass']}", flush=True)
         if st.get("cpu"):
             info["cpu_rows"] = [list(st["cpu"][0]["x"].shape), list(st["cpu"][0]["xa"].shape)]
-            if info["cpu_rows"][0][1] != nc + st["nv"] or info["cpu_rows"][1][1] != st["na"]:
+            if info["cpu_rows"][0][1] != nc + st["nv"] or info["cpu_rows"][1][1] not in (st["na"], st["na"] + nca):
                 if st["pass"] not in OWN:
                     raise RuntimeError(f"the CPU files hold rows {info['cpu_rows']}, the device {nc} + {st['nv']} and {st['na']}")
                 info["cpu_rows_differ"] = True
@@ -304,25 +353,47 @@ def _run(mesh_device):
     if odd or "first" in PASSES[1:]:
         raise RuntimeError(f"passes {PASSES}: unknown {odd}; first sets the process up and can only lead")
     t0 = time.perf_counter()
-    pipeline = pt.MiniMaxH3TurboPipeline.create_pipeline(
-        lora_path=LORA,
-        lora_strength=1.0,
-        mesh_device=mesh_device,
-        weights_dir=weights_dir("text_encoder", "vae", "audio_vae"),
-        task=TASK,
-        vae_output_type="yuv420",
-        warmup=False,
-        dit_fsdp=False,
-    )
+    ladder = None
+    if MODEL == "v1t":
+        _guard_cache()
+        pipeline = pm.MiniMaxH3Pipeline.create_pipeline(
+            mesh_device=mesh_device,
+            weights_dir=weights_dir("transformer", "text_encoder", "vae", "audio_vae"),
+            task=TASK,
+            vae_output_type="yuv420",
+            warmup=False,
+        )
+        ladder = _served_ladder(pipeline)
+    elif MODEL == "lx":
+        pipeline = pt.MiniMaxH3TurboPipeline.create_pipeline(
+            lora_path=LORA,
+            lora_strength=1.0,
+            mesh_device=mesh_device,
+            weights_dir=weights_dir("text_encoder", "vae", "audio_vae"),
+            task=TASK,
+            vae_output_type="yuv420",
+            warmup=False,
+            dit_fsdp=False,
+        )
+    else:
+        raise RuntimeError(f"T1917_MODEL {MODEL}: lx or v1t")
     transformer = pipeline._prepare_transformer()
     keys = ("MINIMAX_H3_DYNAMIC_LENGTH", "LTX_TRACED", "H3_SOL_ATTN", "MINIMAX_H3_LOWRES_STEPS", "MINIMAX_H3_VIDEO_SHIFT")
     keys += ("MINIMAX_H3_AUDIO_SHIFT", "MINIMAX_H3_ADALN_PRECOMPUTE", "MINIMAX_H3_ADALN_MIXED_TILES")
     keys += ("MINIMAX_H3_FOLD_NORM_WEIGHT", "MINIMAX_H3_PROMPT_REUSE", "MINIMAX_H3_KEYFRAME_REUSE", "MINIMAX_H3_AGMM_MODE")
     keys += ("MINIMAX_H3_QKV_MM_FIDELITY", "MINIMAX_H3_FF_UP_MM_FIDELITY", "MINIMAX_H3_SDPA_MM_FIDELITY", "MINIMAX_H3_SAMPLER")
+    keys += ("H3_TRANSFORMER_LAYOUT", "H3_VAE_TILE_OVERLAP", "MINIMAX_H3_LOWRES_UPSCALER", "TT_DIT_HOST_WEIGHT_CACHE")
     _append(
         {
             "kind": "pipeline",
-            "lora": Path(LORA).name,
+            "model": MODEL,
+            "lora": Path(LORA).name if MODEL == "lx" else None,
+            "file": Path(os.environ.get("H3_TRANSFORMER_FILE", "")).name or None,
+            "ladder": ladder,
+            "bucket_denoise": getattr(pipeline, "bucket_denoise", None),
+            "dynamic_length": getattr(pipeline, "dynamic_length", None),
+            "shift": [str(getattr(pipeline, n, None)) for n in ("video_shift", "audio_shift")],
+            "request_env": STREAM if REQ == "eros" else None,
             "passes": PASSES,
             "load_s": round(time.perf_counter() - t0, 1),
             "trace_audio": pipeline.trace_audio,
@@ -356,7 +427,10 @@ def _run(mesh_device):
     )
     st = {"on": False, "setup": "forward-first", "cpu_emb_why": "no embeds.pt"}
     if CPU is not None and (CPU / "forward00.pt").exists():
-        st["cpu"] = [torch.load(CPU / f"forward{k:02d}.pt", map_location="cpu", weights_only=True) for k in range(4)]
+        have = [k for k in range(4) if (CPU / f"forward{k:02d}.pt").exists()]
+        have = have[: next((i for i, k in enumerate(have) if k != i), len(have))]  # forward 1 on, with no gap
+        st["cpu"] = [torch.load(CPU / f"forward{k:02d}.pt", map_location="cpu", weights_only=True) for k in have]
+        _append({"kind": "cpu-files", "folder": CPU.name, "forwards": len(have)})
     if CPU is not None and (CPU / "embeds.pt").exists():
         try:
             cpu_emb = torch.load(CPU / "embeds.pt", map_location="cpu", weights_only=True).float()
@@ -394,10 +468,18 @@ def _run(mesh_device):
         if p == "fede" and "cpu_emb" not in st:
             _append({"kind": "pass-skipped", "pass": p, "why": st["cpu_emb_why"]})
             continue
-        st.update({"pass": p, "on": True, "rec": {"v": [], "va": [], "x": [], "xa": [], "setup": st["setup"]}})
+        st.update({"pass": p, "on": True, "live": False, "calls": 0})
+        st["rec"] = {"v": [], "va": [], "x": [], "xa": [], "setup": st["setup"]}
+        if REQ == "eros":
+            os.environ.update(STREAM)
         t1 = time.perf_counter()
+        cut = ended = None
         try:
             result = pipeline(prompt, seed=seed, num_inference_steps=5, num_frames=FRAMES, height=H, width=W, **kwargs)
+        except _Deadline as exc:  # between two forwards: what the pass recorded so far is kept, nothing more runs
+            cut = str(exc)
+        except _FedDone as exc:
+            ended = str(exc)
         except Exception as exc:  # noqa: BLE001
             if p in OWN:
                 raise
@@ -406,14 +488,29 @@ def _run(mesh_device):
             break
         finally:
             st["on"] = False
+            for t in st.pop("lent", []):
+                try:
+                    ttnn.deallocate(t)
+                except Exception as exc:  # noqa: BLE001
+                    _append({"kind": "lent-not-freed", "error": repr(exc)[:200]})
         rec = st["rec"]
-        torch.save(rec, ROOT / f"{p}-{ARM}.pt")
-        row = {"kind": "pass", "pass": p, "setup": st["setup"], "s": round(time.perf_counter() - t1, 1)}
-        row.update(forwards=len(rec["v"]), final="final" in rec, finala="finala" in rec)
+        rec["denoise_calls"] = st["calls"]
+        torch.save(rec, ROOT / (f"cut-{p}-{ARM}.pt" if cut else f"{p}-{ARM}.pt"))
+        row = {"kind": "pass-cut" if cut else "pass", "pass": p, "setup": st["setup"], "s": round(time.perf_counter() - t1, 1)}
+        row.update(forwards=len(rec["v"]), final="final" in rec, finala="finala" in rec, denoise_calls=st["calls"])
+        row["fed_forwards"] = rec.get("fed_forwards", 0)
         row["adaln_precompute_end"] = getattr(pipeline, "_adaln_precompute", None)
-        if "cpu" in st and len(rec["x"]) > 0:
-            row["noise_pcc_cpu"] = round(_pcc(rec["x"][0], st["cpu"][0]["x"][0][st["nc"] :]), 6)
-            row["v0_pcc_cpu"] = round(_pcc(rec["v"][0], st["cpu"][0]["v"][0][st["nc"] :]), 6)
+        if "cpu" in st and len(rec["x"]) > 0 and len(rec["v"]) > 0:
+            try:
+                row["noise_pcc_cpu"] = round(_pcc(rec["x"][0], st["cpu"][0]["x"][0][st["nc"] :]), 6)
+                row["v0_pcc_cpu"] = round(_pcc(rec["v"][0], st["cpu"][0]["v"][0][st["nc"] :]), 6)
+            except Exception as exc:  # noqa: BLE001  the saved pass counts without these two
+                row["pcc_cpu_error"] = repr(exc)[:200]
+        if cut or ended:
+            row["why"] = cut or ended
+            _append(row)
+            (ROOT / (f"cut-{ARM}" if cut else f"done-{p}-{ARM}")).touch()
+            break
         if p in OWN:
             frames = np.asarray(result.video)
             np.save(ROOT / (f"frames-{ARM}.npy" if p == "free" else f"frames-{p}-{ARM}.npy"), frames)
