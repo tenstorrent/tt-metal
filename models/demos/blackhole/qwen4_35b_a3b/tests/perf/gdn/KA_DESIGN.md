@@ -1,4 +1,4 @@
-# KA_DESIGN: the real K-A kernel (multi-row GDN verify, W <= 8, B = 4 first), written at G-A0b (D-711, 2026-12-15, fork, host-only, no chip)
+# KA_DESIGN: the real K-A kernel (multi-row GDN verify, W <= 8, B = 4 first), v1 at G-A0b (D-711), v2 at G-A0c (D-719, 2026-12-15, fork, host-only, no chip)
 
 Worktree `/home/ttuser/ssinghal/wt/qwen4_dfl_ka` (ssinghal/qwen4-dfl-ka). Copy in the tree: `models/demos/blackhole/qwen4_35b_a3b/tests/perf/gdn/KA_DESIGN.md`. Evidence tags: [M] measured (silicon G-A0, ttsim, host torch), [E] modelled, nothing here is a chip number for the new kernel.
 
@@ -6,12 +6,12 @@ Worktree `/home/ttuser/ssinghal/wt/qwen4_dfl_ka` (ssinghal/qwen4-dfl-ka). Copy i
 
 1. PRIMARY design = **chunked / WY batched form + V2 deferred write-back** (D-717, D-716). One launch per layer per round, the state S_0 of a (lane, head) item is read once into L1, written once, never re-read per row.
    The W rows are solved together with a (W x W) unit-lower-triangular system, not W dependent state updates.
-2. Modelled per layer, B = 4 [E]: t(W=4) 77.6 us, t(W=5) 78.4, t(W=8) 80.2 (band 69 .. 91 at +-40 % on the modelled terms) vs today's t1 = 65.86 [M] and the serial stub t8 = 156.81 [M]. Near flat in W.
-   Slope (t8 - t1)/7 = 2.05 us/row/layer (band 0.45 .. 3.6); (t8 - t2)/6 = 0.68 (band 0.3 .. 1.5). Target <= 6, stop > 13: the model clears the line by 3x at the centre and 1.7x at the +40 % edge.
+2. Modelled per layer, B = 4 [E], v2 = the census of the G-A0c stub (section 3): t(W=4) 84.7 us, t(W=5) 85.8, t(W=8) 87.6 (band 76 .. 100 at +-40 % on the 29.4 .. 30 us chunk side) vs today's t1 = 65.86 [M] and the serial stub t8 = 156.81 [M]. Near flat in W (0.72 us/row from W = 4 to 8).
+   Slope (t8 - t1)/7 = 3.1 us/row/layer (band 1.4 .. 4.8); W = 4: (t4 - t1)/3 = 6.3 (band 2.3 .. 10.2: ON the 6 line), W = 5: 5.0. Target <= 6, stop > 13: the model clears the line at W = 8 by 1.9x at the centre and 1.25x at the +40 % edge; at W = 4 it does not clear it. v1 said 80.2 / 2.05: the real pipeline needs 106 packs, not 25 (+6.9 us).
 3. SERIAL per-row form (`gdn_step` repeated, or its G-A0b multi-row proxy) stays as fallback AND as the bit-level oracle. Its slope is 13.0 [M] (stub) or 7 .. 9 (optimised sequential [E]): it CANNOT meet <= 6 by construction.
-4. The price of the batched form: results are no longer bit-identical to the serial chain (fp32 reassociation + tf32 operands). Measured on the host oracle: o and S within 5.1e-4 / 9.8e-4 of fp64 (serial tf32 chain: 5.0e-4 / 4.8e-4); no accumulation over 128 rounds. A token-identity A/B gate is mandatory (section 7).
+4. The price of the batched form: results are no longer bit-identical to the serial chain (fp32 reassociation + tf32 operands). Operand ladder (section 7.1, 128 rounds): tf32 matmuls + tf32 solve = 1.45x the serial chain's own tf32 error vs fp64 (o 1.3e-3, S 1.0e-3 vs 9.4e-4 / 7.8e-4), no growth with W or rounds; it is the cheapest set that qualifies and the only affordable one (fp32-class = 3-pass, t8 = 115). A token-identity A/B gate (TI, section 7.1) is mandatory and needs the user's sign-off.
 5. V2 is primary (K-B1, D-718: V1 commit 442 us/round vs V2 128 us at B = 4, W = 8; D-716: no S_1..S_{W-1} writes: 7 x 64 KB x 32 items = 14.7 MB/layer/chip = 32 us/layer = ~1 ms/round of snapshot traffic alone). V1 = fallback only.
-6. Next gate recommended: **G-A0c** (timing census stub of the chunked form, section 9) before the numerics-bearing kernel is written; G-A0b (this commit) measures the V2 record / replay extras and V1-vs-V2 in-kernel.
+6. **G-A0c is built** (host part DONE, section 9 / 11): the census stub of the chunked form is a REAL chunk on real data (ttsim PASS against the serial chain at B = 4 R = 4, 5, 8 and B = 8 R = 4, Neumann and SFPU solve), window script `rows_full_ga0bc_window.sh` (G-A0b then G-A0c on ONE chip, <= 40 min, NOT run). Pass t8 <= 100 us, stop > 150.
 
 ## 1. Contract with K-B1 / K-H / K-F (frozen; `ttnn/dfl/iface.py`, `ttnn/dfl/commit.py` on ssinghal/qwen4-wide-b 8b1ef27f45a; NOT redefined here)
 
@@ -38,25 +38,39 @@ Compute stages (the census is in section 3):
 
 `U` rows are exactly the serial `u_j` (prefix property: U[:n] does not depend on rows >= n, oracle test), which is why the records of the batched form are interchangeable with the serial chain's and the serial replay in the oracle stays bit-equal.
 
-## 3. Op census and modelled cost (per layer, per item = per core, units calibrated so one serial `gdn_step` recurrence row = 136 ops = 13.0 us [M, G-A0])
+## 3. Op census and modelled cost (per layer, per item = per core, units calibrated so one serial `gdn_step` recurrence row = 136 ops = 13.0 us [M, G-A0]); v2 = the census of the G-A0c stub (`chunked_round`, loop-expanded)
 
-Unit costs used (calibrated on the stub, not on the new ops): MM 0.12 us, SFPU / copy 0.075, pack (PK) 0.08, transpose (TR) 0.10.
+Unit costs used (calibrated on the stub, not on the new ops): MM 0.12 us, SFPU / copy (CP, SF) and FPU broadcast (FP) 0.075, pack (PK) 0.08, transpose (TR) 0.10. v1 of this section (G-A0b) used 25 packs for the verify core; the stub's real pipeline needs 106 (every stage hands a tile set to the next through a circular buffer) and the conv-shift stage needs 36 packs too: +6.9 us over v1.
 
-| stage | MM | SFPU/copy | PK | TR | us |
-|---|---|---|---|---|---|
-| conv shift matmuls (W-independent) | 36 | | | | 4.3 |
-| verify core, W 5 .. 8 (W <= 4: -2 MM, -2 SFPU) | 53 | 40 | 25 | 5 | 11.9 |
-| V2 commit / replay pass (16 state tiles) | 16 | 32 + aux | 16 | 4 | 6.3 |
-| per-row RISC side (a/b/z reads, o merge, out rows, record + ring-role writes) | | | | | 0.6 / row |
+| stage (stub op sequence, W <= 4; W 5 .. 8 adds 1 MM, 1 CP, 1 SF, 2 PK in the solve) | MM | CP | SF | FP | TR | PK | us |
+|---|---|---|---|---|---|---|---|
+| conv shifts (12 tiles x 3 selection matmuls; dummy operands, the real conv replaces the tap gathers) | 36 | | | | | 36 | 7.20 |
+| V2 commit pass: k^T (4 TR + 4 PK), then 16 state tiles (copy, x g, += K^T U on the matmul unit, pack) | 16 | 22 | 16 | | 4 | 20 | 6.77 |
+| K S_0 and Q S_0 straight from the state in cb_snew (the pass's result is also the DRAM write) | 32 | | | | | 8 | 4.48 |
+| grams: K^T, G = K K^T, QK = Q K^T | 8 | | | | 4 | 6 | 1.84 |
+| gate vectors: ln g, head column select (x one-hot), cum = M_incl ln g, cum^T, e^cum, beta e^cum | 3 | 4 | 4 | | 1 | 7 | 1.62 |
+| E = exp(cum_j - cum_i) on the lane block, exponent masked BEFORE the exp, strict / inclusive masks | | 2 | 5 | 2 | | 2 | 0.84 |
+| L = beta_j E G (strict), QKE = QK x E | | 3 | 2 | 1 | | 2 | 0.61 |
+| (I + L)^-1 = (I - L)(I + L^2)(I + L^4): 2 products (W <= 4), 4 (W > 4); the L^2 / I + L^2 / I - L steps | 2 | 3 | 2 | | | 4 | 0.94 |
+| R = beta V - beta e^cum KS, U = (I + L)^-1 R | 4 | | 4 | 8 | | 8 | 2.02 |
+| o = e^cum QS + QKE U, x 128^-0.5 | 4 | | 8 | 4 | | 4 | 1.70 |
+| V2 records out: k, U, g (the record_pack of G-A0b) | | 9 | | | | 9 | 1.40 |
+| **total chunk side, W <= 4** | **105** | **43** | **41** | **15** | **9** | **106** | **29.40** |
+| total, W 5 .. 8 | 107 | 44 | 42 | 15 | 9 | 108 | 29.95 |
+| per-row RISC side (a/b/z reads, o merge, out rows, record + ring-role writes) | | | | | | | 0.6 / row |
 
-Round totals: chunk core + commit = 17.7 (W = 2), 18.0 (W = 4), 18.2 (W = 5 .. 8). Non-recurrence part of today's launch = 52.86 us [M] (t1 65.86 - 13.0).
+The SFPU solve (`chunked=2`, `triangle_solve_tile`, exact fp32, 4 RHS tiles) replaces the solve row and the 4 U matmuls with 4 calls of X us each (unmeasured: the RISC splats the 496 strict-lower entries per call): t(chunk2) - t(chunk) = 4 X - ~1.1 (W <= 4) / 1.7 (W > 4); it pays only if X < ~0.3 us. The window measures it.
 
-| W | t(W) = 52.86 + 4.3 + chunk + 0.6 W, us | (t - t1)/(W - 1), us/row/layer |
-|---|---|---|
-| 2 | 76.1 | 10.2 (W = 2 has nothing to amortise: the plain serial pair is 78.9) |
-| 4 | 77.6 | 3.9 |
-| 5 | 78.4 | 3.1 |
-| 8 | 80.2 (band 69 .. 91 at +-40 % on the 4.3 + chunk terms) | 2.05 (band 0.45 .. 3.6); (t8 - t2)/6 = 0.68 (band 0.3 .. 1.5) |
+Non-recurrence part of today's launch = 52.86 us [M] (t1 65.86 - 13.0). The stub keeps the old conv in that part and ADDS the 7.2 us shift stage, so the stub is an UPPER bound of the real kernel on the conv (the real conv drops the per-row tap gathers).
+
+| W | t(W) = 52.86 + chunk side + 0.6 W, us | (t - t1)/(W - 1), us/row/layer | band (+-40 % on the chunk side, +-11.9 us) |
+|---|---|---|---|
+| 2 | 83.5 | 17.6 (W = 2 has nothing to amortise: the plain serial pair is 78.9) | |
+| 4 | **84.7** | **6.3** (on the 6 line) | t 72.8 .. 96.6; slope 2.3 .. 10.2 |
+| 5 | **85.8** | **5.0** | t 73.9 .. 97.7; slope 2.0 .. 8.0 |
+| 8 | **87.6** | **3.1** | t 75.7 .. 99.5; slope 1.4 .. 4.8 |
+
+t(W) is nearly flat (slope 0.72 us/row between W = 4 and 8: only the 2 extra Neumann products and the 0.6 RISC per row depend on W). The G-A0c pass line (t8 <= 100) is exactly the +40 % edge of the model: a measured t8 above ~100 us means the unit costs are > 40 % optimistic. The window reads the slope band from t4 / t5 / t8 (`ga0c` record: fit slope + intercept).
 
 Per-layer comparison, B = 4 (slope = (t8 - t1)/7, us/row/layer; x 30 layers / 1000 = ms/row):
 
@@ -65,7 +79,7 @@ Per-layer comparison, B = 4 (slope = (t8 - t1)/7, us/row/layer; x 30 layers / 10
 | serial `gdn_step` stub (G-A0) [M] | 156.81 | 12.99 | 0.39 | no |
 | G-A0b sequential proxy with per-row work (13 + the per-row extras; NOT measured yet) | > 157 | > 13 | > 0.39 | no (the proxy is a timing instrument for the extras, it is not the design) |
 | optimised SEQUENTIAL (state in L1, q;k stacked, per-row records, no lazy decay: the lazy-decay variant overflows, test) [E] | 115 .. 129 | 7 .. 9 | 0.21 .. 0.27 | no |
-| **chunked / WY V2 (this design)** [E] | **80.2** | **2.05** (0.45 .. 3.6) | **0.06** (0.014 .. 0.11) | **yes** |
+| **chunked / WY V2 (this design, stub census)** [E] | **87.6** | **3.1** (1.4 .. 4.8) | **0.09** (0.04 .. 0.14) | **yes** (t8 line for G-A1: 107.9) |
 
 Why the sequential form cannot win: each row needs `k S`, the delta, the rank-1 update and `q S` on the SAME full state (4 dependent tile-MM waves + 16 state tiles of SFPU decay / add per row); only the batching removes the per-row state sweeps (S_0 is swept 3 times per round in the chunked form: `KS`, `QS`, commit; about 3 W times in the sequential form).
 Serial-dependency latency of the chunked form is already in the census (the Neumann products and the exp chain are issued in order; the model sums issue costs, it does not assume overlap between TRISCs).
@@ -83,11 +97,11 @@ D-249 precedent (honest caveat): the WY K1 variant at W = 2 FALSIFIED on silicon
 | records replay read (worst case adv = W) | 34,816 | | | 0.077 | DRAM |
 | **per-row DRAM total** | **118,912** | | | **0.26** | 4 % of the 6 us line |
 | verify + commit MACs per row (3 state sweeps 3 x 16,384 + grams / solve ~3 K) x 32 items | | ~1.7 M (3.4 MFLOP) | | negligible: the work is ISSUE bound (tile ops pad W rows to a 32-row tile) | issue |
-| tile ops per round per item (W-independent) | | | 105 MM + ~70 SFPU/copy/PK/TR | 4.3 + 11.9 + 6.3 = 22.5 | issue |
+| tile ops per round per item (W-independent) | | | 105 MM + 43 CP + 41 SF + 15 FP + 9 TR + 106 PK = 319 | 29.4 (30.0 at W > 4) | issue |
 | per-row RISC work | | | 6 reads / 3 writes | 0.6 | RISC |
 | launches | | | **1 per layer per round** (serial chain: W per layer) | in t1's fixed part | |
 
-Slope composition at W = 8 vs t1: replacing the 13.0 us recurrence by chunk + commit = +5.2, conv shift matmuls +4.3, per-row RISC 8 x 0.6 = +4.8: total +14.3 us over 7 extra rows = 2.05 per row.
+Slope composition at W = 8 vs t1: replacing the 13.0 us recurrence by the chunk side (conv shifts 7.2 + commit 6.8 + verify core and records 16.0 = 29.95) = +16.95, per-row RISC 8 x 0.6 = +4.8: total +21.75 us over 7 extra rows = 3.1 per row.
 
 ## 5. Reuse, new buffers, L1 budget
 
@@ -101,7 +115,9 @@ Static CB bytes per core (`gdn_step.l1_bytes`, p3 preset, [M] host arithmetic):
 | shipped p3 (DEPTH_OUT 2, DEPTH_IN 3) | 753,664 (CB region ends at 866,240 = 112,576 + 753,664) |
 | DEPTH_OUT 1, state-in 1 deep (the stub's requirement) | 557,056 |
 | + packed taps (E1: cb_t 5,184 B) | 463,936 |
-| new buffers, NO reuse: KS, QS 32,768 | U 16,384 | gram / solve 8 tiles 32,768 | shift consts 6,144 | record out 9 tiles 36,864 | rk, ru 32,768 | +157,696 |
+| new buffers, NO reuse (v1 estimate): KS, QS 32,768 | U 16,384 | gram / solve 8 tiles 32,768 | shift consts 6,144 | record out 9 tiles 36,864 | rk, ru 32,768 | +157,696 |
+| the G-A0c STUB as built (22 new CBs, 39 fp32 tiles = 159,744 B, not lifetime-pooled) + rk / ru 32,768 + record out 36,864 | 557,056 + 229,376 = **786,432** (mock compile / ttsim accept it) |
+| the real kernel, tiles pooled by lifetime (masks 5, QS 4, R 4, U 4, grams 2, gate vectors 5, solve chain 3, L / QKE 2 live at once ~ 24 tiles = 98,304 B) [E] | ~ 557,056 + 98,304 + 69,632 = ~725,000 |
 | **K-A real kernel, worst case** (557,056 + 157,696) | **714,752 (38,912 B under the shipped region)** |
 | cb_t (48 x 2 KiB = 98,304 B in the stub) reduced to the 12-tile stack (24,576 B) | 641,024 |
 | and rk / ru aliased onto cb_krow / cb_deltab | 608,256 |
@@ -130,7 +146,41 @@ DEPTH_OUT 1 means the new-state CB (snew / outs) is single buffered: the replay 
 
 Reading: the batched form adds at most about 2x the serial recurrence's own operand error (it reassociates `g_j .. g_i` into exp of differences and sums the W rank-1 terms in one fp32 pass), and the delta rule is contractive so the error does not accumulate (the 128-round test).
 Risks: (1) one bf16 ulp of `o` is 3.9e-3, the tf32 difference 5.8e-4 is ~15 % of an ulp: ~10 .. 15 % of bf16 output elements may round one ulp differently from the serial chain, so greedy token streams are NOT guaranteed bit-identical to non-speculative AR on near-ties (the bit-exactness contract of KSPEC_KERNEL_PLAN / `gdn_step` is relaxed for the chunked path; V2's serial replay and V1 stay bit-exact). (2) slowly decaying heads (g -> 1) keep errors longer: the 128-round test used the real-shape random gates; the G-A1 chip run must repeat it with the real layer weights. (3) D-249: the previous WY attempt lost in situ at W = 2.
-Gates (pre-registered; to be written into the G-A1 checker): vs the fp64 serial chain on a tf32-operand oracle, o rel <= 1e-3 and S rel <= 1.5e-3 per round, 32-round state drift S rel <= 3e-3; chunked-vs-serial (tf32) <= 2e-3; strong-decay finite; NaN-poisoned idle lane bit-unchanged; and an AgentX token-identity A/B (same prompts, K = 7 vs non-speculative greedy: token streams identical on >= N prompts, or the divergences all trace to documented near-ties) before the chunked path becomes the default. Fallback if the A/B fails and the bits matter: V2 with the SERIAL replay (bit-exact, `replay_pass` of this commit) while the verify rows use the chunked form for o only; cost +~6 us/replayed row/layer (modelled, D-708).
+Gates (v1, superseded by the ladder definition in 7.1: o <= 2.0e-3, S <= 1.6e-3 = 2 x B1): vs the fp64 serial chain on a tf32-operand oracle, o rel <= 1e-3 and S rel <= 1.5e-3 per round, 32-round state drift S rel <= 3e-3; chunked-vs-serial (tf32) <= 2e-3; strong-decay finite; NaN-poisoned idle lane bit-unchanged; and an AgentX token-identity A/B (same prompts, K = 7 vs non-speculative greedy: token streams identical on >= N prompts, or the divergences all trace to documented near-ties) before the chunked path becomes the default. Fallback if the A/B fails and the bits matter: V2 with the SERIAL replay (bit-exact, `replay_pass` of this commit) while the verify rows use the chunked form for o only; cost +~6 us/replayed row/layer (modelled, D-708).
+
+### 7.1 Operand ladder for the chunked round (G-A0c, D-719; `tests/perf/gdn/chunk_numerics_ladder.py`, result file `chunk_numerics_ladder.json`, host torch, 128 rounds x 2 seeds, W = 4, 5, 8)
+
+Two kinds of matrix products: `matmuls` (K S_0, Q S_0, the grams, the cumulative sum of ln g, the o term, the commit K^T diag(gamma) U) and the `solve` ((I - L)(I + L^2)(I + L^4) and U = (I + L)^-1 R). Options: `tf32` (one pass, operands cut to 10 mantissa bits, fp32 accumulate: what `gdn_step` runs today at HiFi4), `bf16` (LoFi), `fp32x3` (three tf32 passes on a hi / lo split: ~fp32), and for the solve `sfpu` (`triangle_solve_tile`, exact fp32). Everything elementwise is fp32 on the SFPU in every row. Reference = the serial chain in fp64; each cell = worst over 128 rounds (random accepted prefix n in 1 .. W, state carried) and seeds of o rel / S rel (max |d| / max |ref|). Baselines: **B1 = the serial chain at tf32 operands (what runs today)**, B2 = the serial chain at exact fp32 (idealised; the kernel cannot run it: the matmul unit has tf32 source registers). Modelled us = the chunk side of the round at W = 8 from the stub census (section 3), matmul unit 0.05 (bf16) / 0.12 (tf32) / 0.51 (fp32x3 = 3 passes + hi / lo split) us [E].
+
+| operands (matmuls / solve) | W=4 o, S | W=5 o, S | W=8 o, S | worst ratio vs B1 | vs B2 | chunk us (W=8) | within 2x of B1 |
+|---|---|---|---|---|---|---|---|
+| serial chain, tf32 operands (B1: today) | 9.4e-04, 7.8e-04 | 9.4e-04, 7.0e-04 | 9.6e-04, 7.8e-04 | - | - | - | - |
+| serial chain, exact fp32 (B2) | 2.5e-07, 2.4e-07 | 2.7e-07, 2.3e-07 | 3.1e-07, 2.3e-07 | - | - | - | - |
+| tf32 / tf32 | 1.3e-03, 9.9e-04 | 1.1e-03, 1.0e-03 | 1.1e-03, 9.7e-04 | 1.45x | 5.17e+03x | 30.0 | yes |
+| tf32 / bf16 | 3.8e-03, 4.1e-03 | 3.9e-03, 3.8e-03 | 4.5e-03, 4.2e-03 | 5.45x | 1.78e+04x | 29.4 | no |
+| tf32 / fp32x3 | 8.9e-04, 7.8e-04 | 9.7e-04, 7.6e-04 | 9.4e-04, 7.8e-04 | 1.09x | 3.59e+03x | 33.1 | yes |
+| tf32 / sfpu | 8.9e-04, 7.8e-04 | 9.7e-04, 7.6e-04 | 9.4e-04, 7.8e-04 | 1.09x | 3.59e+03x | 4 X + 28.3 | yes |
+| bf16 / tf32 | 8.1e-03, 6.2e-03 | 8.0e-03, 6.6e-03 | 7.9e-03, 7.0e-03 | 9.54x | 3.26e+04x | 25.5 | no |
+| bf16 / bf16 | 1.5e-02, 7.2e-03 | 9.8e-03, 8.6e-03 | 1.5e-02, 7.4e-03 | 15.9x | 5.99e+04x | 25.0 | no |
+| bf16 / fp32x3 | 8.1e-03, 6.2e-03 | 7.4e-03, 6.6e-03 | 7.9e-03, 7.0e-03 | 9.54x | 3.26e+04x | 28.7 | no |
+| bf16 / sfpu | 8.1e-03, 6.2e-03 | 7.4e-03, 6.6e-03 | 7.9e-03, 7.0e-03 | 9.54x | 3.26e+04x | 4 X + 23.8 | no |
+| fp32x3 / tf32 | 4.6e-04, 4.8e-04 | 5.6e-04, 4.9e-04 | 4.6e-04, 5.0e-04 | 0.698x | 2.13e+03x | 54.5 | yes |
+| fp32x3 / bf16 | 3.9e-03, 3.7e-03 | 3.6e-03, 3.7e-03 | 3.9e-03, 3.9e-03 | 5.25x | 1.66e+04x | 54.0 | no |
+| fp32x3 / fp32x3 | 6.1e-07, 4.3e-07 | 6.8e-07, 7.1e-07 | 8.7e-07, 5.6e-07 | 0.00103x | 3.05x | 57.6 | yes |
+| fp32x3 / sfpu | 6.1e-07, 4.3e-07 | 5.8e-07, 7.1e-07 | 8.7e-07, 5.6e-07 | 0.00103x | 3.05x | 4 X + 52.8 | yes |
+
+cheapest set within 2x of B1 (modelled): **tf32 matmuls / tf32 solve** = 30.0 us per round at W=8, 1.45x B1, 5171x B2
+sets within 2x of B2 (exact fp32 serial): none (best fp32x3 / fp32x3 at 3.1x)
+
+Reading:
+- **Pick: tf32 matmuls + tf32 solve** (the stub as built): o 1.1 .. 1.3e-3, S 1.0e-3 vs B1 9.4e-4 / 7.8e-4 = **1.45x B1** (within the 2x budget), 30.0 us at W = 8. It is also the cheapest set at all: bf16 anywhere (matmuls or solve) is 5 .. 16x B1 and fails, and saves at most 5 us (bf16 / bf16 25.0 vs 30.0).
+- The solve precision is cheap to buy: tf32 matmuls + fp32x3 solve (3 passes on 6 .. 8 products) is **1.09x B1 for +3.1 us/layer** (33.1 vs 30.0); with the SFPU solve (exact) the same error for 4 X - 1.7 us (X unmeasured, chunk2 window cell). That removes the solve's share of the error but not the matmuls' (B1 itself is tf32-class).
+- Nothing is within 2x of B2: the best cell (fp32x3 matmuls + fp32x3 solve) is 3.05x B2 (6e-7 .. 9e-7 vs 2.5e-7 .. 3.1e-7) and costs 57.6 us (t8 = 115, slope 7.1 > 6, over the G-A1 line 107.9). **An fp32-class chunked round does not fit the budget; only tf32 qualifies.** Against the serial chain AS IT RUNS (B1) the chunked round is not worse than 1.5x, and the error does not grow with W (W = 4 .. 8 the same) or with rounds (no trend over 128).
+- tf32 is exactly the class of the serial chain, but the rounding pattern is different (grams, cumulative sums and the commit as ONE matmul instead of W rank-1 updates): the token streams are not guaranteed identical to the serial / non-speculative path. That is a numerics-contract change that needs the user's sign-off:
+
+**Token-identity gate TI (proposal; numbers to be confirmed by the user before the chunked path is the default):** AgentX A/B on ONE prompt set, greedy (temperature 0), same weights / chips / KV format, arm A = non-speculative AR decode, arm B = Dflash2 K = 7 with the chunked verify + V2 commit; >= 100 prompts x >= 256 new tokens (and the long-context set, where S carries the most history). PASS = (1) the first 32 tokens of every prompt identical to arm A; (2) token agreement over all prompts >= 99.5 %; (3) every divergence is a near-tie of arm A (its top-2 logit gap at the first divergent position < 0.1, i.e. inside bf16 noise); (4) the acceptance rate of arm B within 2 % (absolute) of the same arm with the SERIAL verify + serial V2 replay (a precision loss must not silently cost speed); (5) no NaN / Inf, an idle lane's state bit-unchanged. FAIL -> fallback 1 of section 8 (chunked verify for o only, serial V2 replay for the state, +~6 us per replayed row per layer). Optional insurance if (3) fails narrowly: the fp32x3 solve (+3.1 us) first, the 3-pass matmuls (+24 us, over the budget) last.
+
+Pre-registered numeric gates for G-A1 (replaces the v1 absolute 1e-3 / 1.5e-3 by the ladder's definition): per round vs the fp64 serial chain, o rel <= 2.0e-3 and S rel <= 1.6e-3 (2 x B1's worst over 128 rounds, 9.6e-4 / 7.8e-4), 32-round state drift S rel <= 3e-3, chunked-vs-serial(tf32) <= 2e-3, strong-decay finite, NaN-poisoned idle lane bit-unchanged, then TI.
 
 ## 8. Fallbacks, ordered
 
@@ -142,7 +192,7 @@ Gates (pre-registered; to be written into the G-A1 checker): vs the fp64 serial 
 ## 9. Gates
 
 - **G-A0b (this commit, host-only part DONE)**: ttsim ladder PASS (B = 4 R = 4, 6, 8; B = 8 R = 4; modes per-row, + V2 records, + V1 snapshots, + both, + replay of 3 / 5 / 7 pending records; V1 also at DEPTH_OUT 2), off-path ELF proof PASS (reader ncrisc, writer brisc, compute trisc0 .. 2 byte-identical to ssinghal/qwen4-1m-integ with the flag off), 39 host tests, mock compile of every variant. **Chip window written, NOT run**: `rows_full_ga0b_window.sh` (one chip, ~15 min). It measures the per-row extras of the SEQUENTIAL proxy (records, replay, V1) and V1 vs V2 in-kernel. It cannot test the primary design: the proxy repeats the recurrence R times (expected slope 13 + extras).
-- **G-A0c (proposed, not built)**: timing census stub of the chunked form: the section 3 ops (69 MM + 36 conv MM + ~70 other tile ops per item, dummy numerics, same CB / NoC structure as `gdn_step`) behind the same default-off flag. One chip, 15 min. Pass: t8 <= 100 us at B = 4 (modelled 80.2, band 69 .. 91) i.e. slope vs t1 <= 5; stop: slope > 13. This is the cheapest test of the model that matters; recommended before the numerics are written (est. 2 .. 3 days host work).
+- **G-A0c (BUILT at D-719, host part DONE; window written, NOT run)**: the census stub of the chunked / WY form behind `QWEN4_GDN_ROWS_CHUNKED_STUB` (1 = Neumann solve, 2 = SFPU `triangle_solve_tile`; default off, the off path is byte-identical to the base, ELF proof; needs `QWEN4_GDN_OUTLINE=1` for the TRISC text to fit) with the real structure of section 3 (105 MM + 214 other tile ops, real data flow, the V2 record write, ONE state read + ONE state write per item, 22 new CBs) at B = 4 W = 4, 5, 8 and B = 8 W = 4. Window `rows_full_ga0bc_window.sh`: G-A0b (sequential proxy, the control) then G-A0c back to back on ONE chip, <= 40 min (budget guard, optional V1 bench last), cells stub / 3:1 (control at the same OUTLINE) / chunk / chunk2. **Pass: t8 <= 100 us per layer at B = 4; stop: t8 > 150; AMBER between**; the slope band is read from t4 / t5 / t8 (`ga0c` record: least-squares slope + intercept vs the model 84.7 / 85.8 / 87.6, band +-11.9; D-716 line: (t8 - t1)/7 <= 6).
 - **G-A1 (real kernel on chip)**: PASS slope (t8 - t1)/7 <= 6 us/row/layer (t8 <= ~108 us at B = 4, the 0.20 ms/row GDN budget of D-716) AND the section 7 numeric gates; STOP > 13 (the stub's slope). A miss in (6, 13] allows one redesign iteration (fallback 1 / 2).
 - **G-A2**: K = 7 end-to-end with K-B1's commit (V2 pending mode), token-identity A/B on AgentX.
 
@@ -151,5 +201,16 @@ Gates (pre-registered; to be written into the G-A1 checker): vs the fp64 serial 
 1. tf32 MM cost 0.12 us (calibrated on the stub's mixed ops) may be optimistic for the 16-tile accumulate chains; +40 % still passes. G-A0c is the test.
 2. Aliasing cb_snew as verify operand and DRAM source (section 5); fallback +1.2 us.
 3. B = 8 W = 8 (64 rows) is outside this design; B = 8 W = 4 fits (32 rows).
-4. The numerics contract change needs the user's sign-off before the chunked path is the default (section 7).
+4. The numerics contract change needs the user's sign-off before the chunked path is the default (section 7.1: gate TI).
 5. The G-A0b proxy's V1 writes to separate tensors, K-B1's slab is dense: addressing only.
+6. (D-719) The stub is an UPPER bound on the conv (it keeps the old tap gathers and adds the 7.2 us shift stage) and builds its 5 mask tiles on the reader RISC (5,120 words, ~15 k instructions = ~11 us rolled, overlapped with the conv / norm stage; the real kernel keeps constants). It is a LOWER bound on dependency stalls: the model and the stub both issue the stages in order; the window number includes them.
+7. (D-719) TRISC text: the stub does not fit the kernel config buffer without `QWEN4_GDN_OUTLINE=1` (72,096 B vs 70,688 B at OUTLINE 0, 2,480 B over; trisc0 / 1 / 2 = 18.0 / 22.7 / 21.0 KB). The real kernel has no dead stub code but the same 105 MM / 319 tile-op sequence: it needs OUTLINE >= 1 or the pooled / looped stages of section 5 (every KB of TRISC text costs ~0.17 us of binary load, D-249).
+8. (D-719) W = 4 (K = 3) sits ON the 6 line (modelled slope 6.3); the case for K = 7 (W = 8, slope 3.1) is stronger than for K = 4. If the window shows t8 in 100 .. 150 (AMBER) the redesign levers are: fewer packs (alias the gate-vector chain into one stage, -20 PK), the Neumann products on 2 instead of 4 matmuls at W <= 6, the SFPU solve if X < 0.3 us.
+9. (D-719) `triangle_solve_tile` (exact fp32 forward substitution) is supported by ttsim and compiles at OUTLINE 1; its cost X per tile is unmeasured and is the main unknown of the numerics-vs-time trade (chunk2 window cell).
+
+## 11. G-A0c host results (D-719; worktree commit 7e8546ce2fe (code, tests, scripts; this file's copy is the next commit on ssinghal/qwen4-dfl-ka); all host-only, no chip)
+
+- **ttsim ladder (`rows_full_chunk_sim.sh`) 6 / 6 PASS**: B = 4 R = 4, 5, 8, B = 8 R = 4 with the Neumann solve, B = 4 R = 4, 8 with the SFPU solve. The stub is a real chunk, so it is checked against the SERIAL chain on real data: pre-filled pending record replayed (state written = g_r S_0 + k_r u_r^T, PCC 0.99999996 at B = 4 R = 4), the R gated rows = the serial chain from that state (PCC 0.99999154), new records (k, U, g) = the serial chain's (k PCC 0.999996, u PCC 0.9999998, g max rel 9.3e-4: the stub copies g through the FPU, tf32), ring slot exact. This validates the census as the real algorithm, not just op counts (the WY structure, the exponent clamp, the Neumann inverse, the V2 record contract `S_j = g_j S_{j-1} + k_j u_j^T`).
+- Found while building it (would have been silent on silicon): an FPU op reading a copy-only (unpack-to-dest) CB is undefined behaviour in ttsim (`cb_vread` = 22 as a bcast operand); the real kernel's FP32_COPY_CBS (5, 7, 18, 19, 22) must never feed an FPU op.
+- Off-path ELF proof PASS (`rows_full_offpath.sh`: reader / writer / compute byte-identical to ssinghal/qwen4-1m-integ with the flags off; the chunked build differs from the same-OUTLINE G-A0b 3:1 build in every kernel); G-A0b ttsim ladder re-run on the final tree (see D-719); mock compile of every variant (B = 4 W = 4, 5, 8, B = 8 W = 4, both solves) and of all 18 bench programs (`rows_full_bench.py --compile-only`); host tests 14 (new `test_gdn_rows_chunked_no_device.py`: flag plumbing, CB ids / bytes, off path, static op fingerprint of `chunked_round`, census model, the committed ladder conclusions, the ladder code) + 39 + 12.
+- Window `rows_full_ga0bc_window.sh` (NOT run; W-B0 holds the chips until ~13:00Z): `chips.sh acquire ga0bc 45 2`, `chips.sh run ga0bc -- bash tests/perf/gdn/rows_full_ga0bc_window.sh`, `chips.sh release ga0bc`.
