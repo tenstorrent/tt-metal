@@ -17,6 +17,12 @@ for s in r3 r4 twin; do
     ev dead-$s && { echo "task 1917: row watcher $s is gone with no exit code"; exit 0; }
   fi
 done
+r5=$R/7581/t1917-r5-start  # the detached start-and-watch job of R5 + fl243 on yyz2-d35u02 (r5start1917.sh; the run starts 23:30 PST 12-14)
+if [ -e $r5.rc ]; then
+  ev rc-r5 && { echo "task 1917: the R5 job on yyz2-d35u02 ended with $(tr -dc 0-9 < $r5.rc) (0: R5's half-precision row is posted and fl243's forward-1 file is here, the device jobs are due; 20 to 24: no start there, R5 follows R3's cores; other: its log)"; exit 0; }
+elif [ -s $r5.started ] && [ ! -d /proc/$(tr -dc 0-9 < $r5.started) ]; then
+  ev dead-r5 && { echo "task 1917: the watcher of the R5 job is gone with no exit code"; exit 0; }
+fi
 [ -e $P/note-fw-twin-forward1.txt ] && ev twin1 && { echo "task 1917: the half-precision bar of R4 has its forward-1 row"; exit 0; }
 [ -e $R/7547/t1917-mir-r3b3.rc ] && ev mir-r3 && { echo "task 1917: the copy job of R3's state ended with $(cat $R/7547/t1917-mir-r3b3.rc)"; exit 0; }
 te=$R/7574/t1917-te-bf16b  # watcher started again 18:55 PST (the first one took the launch ssh timeout for a failed launch); the authors' text encoder alone in bfloat16 (te1917.sh, order of 18:35 PST 12-14)

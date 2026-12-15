@@ -569,3 +569,44 @@ yyz2-d26u08; four forwards about 23:20 PST), R4 half-precision twin (yyz2-c31u02
 
 Next steps after this run: R4 fed-in device job on yyz2-d30u08 once R4 fp32 has four forwards (broker, device-lint, behind task 1916);
 R5 device side (not written); fl243 forward 1 and its device clip; ROWS.md and the side-by-side sheet; o942 receipt.
+
+## 20:00 PST 12-14: run 7581, hand-off state (read this first). R5 starts 23:30 PST by a detached job
+
+The coordinator's update of 19:36 PST wins over the lines above: R5 on yyz2-d35u02 starts **23:30 PST, not 21:00 PST**
+(the serving project's note 32f237f57f82f716; our answer 4c11a0562188cf3e; times note to the coordinator sent 19:50 PST).
+
+Done in this part:
+- Text encoder (3), the Flash voice job's prompt (2293 rows), posted 19:40 PST (ltx-rt-mac note 8250cd69b8621eef). The token tags of
+  the bf16 and fp32 text states are equal (checked 19:58 PST), so the rows compare like with like.
+  Files: /home/smarton/fasth3/private/t1917/j2/te-rows-flash.txt, note-te-rows3.txt.
+- cpu1917.sh has `STOP_AFTER=<k>` (forward 1 only for fl243; the launcher then ends with 10 and no DONE), commit 56a5ca544ecb.
+- R5 + fl243 rig: `r5chain1917.sh` (on the box: R5 fp32, R5 bf16 with fp32's text state, then fl243 fp32 forward 1; `--stop <T>`
+  ends it), `r5start1917.sh <epoch>` (project host, detached as `t1917-r5-start` in run 7581, pid in its .started file:
+  sleeps to 23:30 PST, one box check, occupancy, staged files by sha256 against /home/smarton/fasth3/data/t1917/r5-in/stage.sums,
+  12 whole idle cores from a 30 s /proc/stat sample (cores 31 down to 3), starts the chain, sends the times note, pulls each
+  forward-1 file to /home/smarton/fasth3/data/t1917/r5/{fp32,bf16,fl243}/, pushes to yyz2-d30u08 `$Q/in/cpu-eros243`,
+  `-bf16`, `cpu-fl243`, runs cmpfw1917.py (--rows-per-frame 448, --cond-rows rows-32256) and posts R5's half-precision row to the
+  coordinator and to ltx-rt-mac (note-r5-half.txt/.id)), `r5stop1917.sh ["why"]` (ends it at once on the serving project's word,
+  sets the hold file /home/smarton/fasth3/private/t1917/r5-hold), `stage1917f.sh` (the copies; done, rc 0),
+  `scratch/r5test1917.sh` (dry test with stand-ins: passed 19:53 PST).
+  An earlier start, if the coordinator passes on that the serving project ended sooner: `touch /home/smarton/fasth3/private/t1917/r5-go`.
+  Exit codes of r5start1917.sh: 0 all pulled; 20 box silent; 21 a live stream held it 30 min; 22 a staged file differs;
+  23 fewer than 12 whole idle cores; 24 launch failed; 30 its 10 h limit; 31 chain gone; else the chain's code.
+- Ledger: #10731 (yyz2-d35u02, expires 12-17), #10732 (yyz2-d30u08 compare inputs, expires 12-17); earlier #10727, #10728.
+- Staged on yyz2-d35u02 under /mnt/raid/smarton/fasth3-d35u02/cpu1917: bin/r5chain1917.sh, bin/cpu1917.sh (new), in/fl/text-state.pt
+  (R4's text state, sha256 33ae6974...; hashed there only at the start).
+- wake1917b.sh: events rc-r5 / dead-r5 on tt-project/state/runs/7581/t1917-r5-start.{rc,started}; twin1 switched off.
+
+Times told (19:50 PST): R5 fp32 forward-1 file about 01:00 PST 12-15, bf16 and the half-precision row about 02:30 PST,
+fl243 forward-1 file about 05:30 PST (estimates: no earlier run of this rig). R4 fp32 four forwards about 23:46 PST
+(forward 2 took 7519 s at host load 55). R3 forwards 2/3/4 about 21:05, 00:00, 02:55 PST. R4 half-precision bar forward 1 about 21:24 PST.
+
+Exact next steps (next wake, by `bash tt-project/t1917/wake1917b.sh <cap>`):
+1. rc-r4 (watcher r4 ended with 0, about 23:46 PST): R4's fed-in device job on yyz2-d30u08 through its broker (device-lint first,
+   behind task 1916's jobs, at most 600 s), then its compare and the `ROWS per-forward read R4 fed-in` note. `touch .../wake-state-b/seen-rc-r4`.
+2. rc-r5 = 0: R5's CPU row is posted. Not done and not written: R5's device side (drive1917e.py / job1917e.sh, arm `fede`,
+   CPU=$Q/in/cpu-eros243) and fl243's device job (one broker job) with its compare against $Q/in/cpu-fl243/forward00.pt.
+   rc-r5 20 to 24: R5 follows R3's cores on yyz2-c21u08 (CPUs 40-63, free about 02:55 PST): stage the same files there and run
+   r5chain1917.sh by hand with that box's T, LANE and VENV.
+3. When R3 has four forwards: the final latent three ways. Then ROWS.md + the side-by-side sheet under /home/smarton/fasth3/private/t1917/,
+   `ttp obligation receipt o942`, hand off done. Budget left for the task at 20:00 PST: about $34.
