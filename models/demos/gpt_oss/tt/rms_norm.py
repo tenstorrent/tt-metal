@@ -118,7 +118,7 @@ class RMSNorm(nn.Module):
             ttnn.deallocate(tt_gathered_stats)
             return tt_output
         elif self.small_w is not None and not x.is_sharded():
-            return ttnn.rms_norm(x, weight=self.small_w, epsilon=self.eps, compute_kernel_config=PREFILL_NORM_COMPUTE)
+            return ttnn.rms_norm(x, weight=self.small_w, epsilon=self.eps, compute_kernel_config=self.prefill_compute)
         else:
             tt_output = ttnn.rms_norm(
                 x,
