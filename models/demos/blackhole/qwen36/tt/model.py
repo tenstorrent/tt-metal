@@ -150,6 +150,7 @@ class Qwen36Model:
                 if self.num_devices > 1
                 else {}
             ),
+            e4c=self.num_devices > 1,  # E4x norm switch point (no effect unless set)
         )
         # Speculative-decode feed contract (see spec_feed_rows): the MTP drafter is fed the OUTPUT of
         # this final norm, not the residual stream before it. spec_norm is that norm with the

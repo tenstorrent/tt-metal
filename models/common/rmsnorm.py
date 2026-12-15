@@ -55,8 +55,12 @@ class RMSNorm(LightweightModule):
         ccl_topology=ttnn.Topology.Ring,
         tt_ccl=None,
         fp32_dest_acc_en=True,
+        e4c=False,
     ):
         super().__init__()
+        # E4x (qwen38-gptq study, private checkout): only the qwen36 demo's norms pass e4c=True; with the E4x norm
+        # switch off they run exactly as before. Other models never import the qwen36 switches.
+        self._e4c = e4c
         self.device = device
         self.eps = eps
         self._short_prefill_configs = {}
@@ -110,6 +114,24 @@ class RMSNorm(LightweightModule):
                     else None
                 ),
             )
+
+        if e4c and self.is_distributed:
+            from models.demos.blackhole.qwen36.tt import e4c as _e4c
+
+            if _e4c.CFG.load_aux:
+                # E4x: fp32 (1+w), as HF's Qwen3_5RMSNorm (1.0 + weight.float()); same layout/sharding as the bf16
+                # gamma (ROW_MAJOR [1,1,dim/32,32], sharded on dim 2); not cached on disk
+                w32 = state_dict[weight_name].float().reshape([1, 1, dim // SHARD_HEIGHT, SHARD_HEIGHT])
+                if add_unit_offset:
+                    w32 = w32 + 1.0
+                self.weight_distributed32 = _e4c.as_tensor_fp32(
+                    w32,
+                    device,
+                    ttnn.ShardTensor2dMesh(device, dims=(None, 2), mesh_shape=list(device.shape))
+                    if is_mesh_device
+                    else None,
+                    layout=ttnn.ROW_MAJOR_LAYOUT,
+                )
 
         self.sharded_output_config = sharded_output_config
         self.sharded_program_config = sharded_program_config
@@ -185,7 +207,21 @@ class RMSNorm(LightweightModule):
         else:
             assert not out_sharded, "Non-sharded version of RMSNorm cannot output a sharded tensor"
 
-        if distributed:
+        e4x_norm = False
+        if distributed and self._e4c:
+            from models.demos.blackhole.qwen36.tt import e4c as _e4c
+
+            e4x_norm = _e4c.CFG.norm
+        if e4x_norm:  # E4x norm: HiFi4/fp32, fp32 stats and stats all-gather, fp32 gamma (1+w)
+            x = self._distributed_rmsnorm(
+                x,
+                epsilon=self.eps,
+                weight=self.weight_distributed32,
+                compute_kernel_config=_e4c.NORM_CFG,
+                output_memory_config=distributed_out_mc,
+                stats_dtype=ttnn.float32,
+            )
+        elif distributed:
             x = self._distributed_rmsnorm(
                 x,
                 epsilon=self.eps,
@@ -269,6 +305,7 @@ class RMSNorm(LightweightModule):
         memory_config=None,
         compute_kernel_config=None,
         output_memory_config=None,
+        stats_dtype=ttnn.bfloat16,  # E4x: fp32 with the norm switch; stock bf16
     ):
         assert program_config is None, "Distributed RMSNorm does not support sharded inputs"
         assert memory_config is None, "Distributed RMSNorm does not support sharded outputs"
@@ -279,7 +316,7 @@ class RMSNorm(LightweightModule):
 
         # Run distributed rmsnorm part 1
         tt_stats = ttnn.rms_norm_pre_all_gather(
-            inp, compute_kernel_config=compute_kernel_config, dtype=ttnn.bfloat16, memory_config=mc
+            inp, compute_kernel_config=compute_kernel_config, dtype=stats_dtype, memory_config=mc
         )
         # AllGather stats
         tt_stats = ttnn.experimental.all_gather_async(
