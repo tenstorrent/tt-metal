@@ -80,8 +80,8 @@ public:
             // pair together to avoid extra notifications on the shared link.
             return sizing->row_chunks == 1 && x_segment_steps == steps_per_pair ? 1 : x_segment_steps;
         }
-        // Split a whole shard only into complete X0/X1 pairs. Bound the total
-        // owner signals across both halves by a broadcast to every column.
+        // For short shards, release the first half early when both halves
+        // contain complete X0/X1 pairs.
         const bool split = x_segment_steps <= sizing->engine_columns && x_segment_steps % (2 * steps_per_pair) == 0;
         return split ? x_segment_steps / 2 : x_segment_steps;
     }

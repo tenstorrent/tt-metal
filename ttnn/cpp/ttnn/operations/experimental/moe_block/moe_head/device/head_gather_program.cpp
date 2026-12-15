@@ -458,19 +458,10 @@ std::vector<KernelDescriptor> ChipProgram::gather(std::vector<CBDescriptor>& cbs
                     entry_index * groups_per_shard + shard_group,
                     num_entries * groups_per_shard});
         }
-        // Multicast ownership follows consumption order, independent of the
-        // physical shard id. A column may own several steps of one group.
-        std::vector<uint32_t> owners;
-        for (uint32_t step = 0; step < group_steps; ++step) {
-            const uint32_t column = std::get<0>(sizing.owner(group * group_steps + step));
-            if (std::find(owners.begin(), owners.end(), column) == owners.end()) {
-                owners.push_back(column);
-            }
-        }
-        rank_stream_args.push_back(u32(owners.size()));
-        for (uint32_t column : owners) {
-            rank_stream_args.push_back(u32(model.engine_virtual_core(column, 0).x));
-        }
+        // The first multicast releases the row. All later owners see it
+        // before they can read their own steps from this group.
+        const uint32_t first_owner = std::get<0>(sizing.owner(group * group_steps));
+        rank_stream_args.push_back(u32(model.engine_virtual_core(first_owner, 0).x));
     }
     for (XDirection direction : {XDirection::Forward, XDirection::Backward}) {
         const auto& upstream = direction == XDirection::Forward ? gather_ring.previous : gather_ring.next;
@@ -488,8 +479,7 @@ std::vector<KernelDescriptor> ChipProgram::gather(std::vector<CBDescriptor>& cbs
     for (const auto& [counter, count] : finals) {
         add(watcher_args, Args{counter, count});
     }
-    // Only the column owning an X step reads its ready semaphore. List the NoC
-    // row coordinates once, then the stream counters and owner columns per group.
+    // List row coordinates once, then the stream counters and first owner per group.
     for (uint32_t row = 0; row < sizing.engine_rows; ++row) {
         watcher_args.push_back(u32(model.engine_virtual_core(0, row).y));
     }

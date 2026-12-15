@@ -43,7 +43,7 @@ constexpr uint32_t h_gathered_tiles = h_step_tiles * get_named_compile_time_arg_
 constexpr uint32_t family_0_columns = get_named_compile_time_arg_val(names::kFamily0Columns);
 constexpr uint32_t family_1_columns = get_named_compile_time_arg_val(names::kFamily1Columns);
 constexpr uint32_t x_ready_semaphore_id = get_named_compile_time_arg_val(names::kXReadySemaphoreId);
-// Local segments come first. XREADY counts only the remote groups of X steps this core supplies,
+// Local segments come first. XREADY counts only the remote groups this core starts,
 // in consumption order (x_gather_watcher).
 constexpr uint32_t x_gather_steps = get_named_compile_time_arg_val(names::kXGatherSteps);
 constexpr uint32_t x_segments_per_shard = get_named_compile_time_arg_val(names::kXSegmentsPerShard);
@@ -441,9 +441,6 @@ void process_row_block(const RowDataflowArgs& args, uint32_t block, uint32_t& re
             // segment-major: each segment (own first, then as each lands) through every pass before the next
             for (uint32_t shard = 0; shard < shards; ++shard) {
                 for (uint32_t pass = 0; pass < gate_up_passes; ++pass) {
-                    // Only the first pass consumes arrival credits. An owner absent from
-                    // its last group must not carry a pending wait into the next pass.
-                    bool need_ready = false;
                     if constexpr (latent_enabled && gate_up_holds_dest) {
                         if (shard + 1 == shards && latent_pending &&
                             cb_pages_available_at_front(latent_cb, (chunk + 1) * latent_pages)) {
@@ -468,17 +465,14 @@ void process_row_block(const RowDataflowArgs& args, uint32_t block, uint32_t& re
                             cb_push_back(cb_x, row_tiles_per_core * k_step_tiles);
                             continue;
                         }
-                        if (pass == 0 && step % x_gather_steps == 0) {
-                            need_ready = shard >= x_segments_per_shard;
-                        }
                         const uint32_t sender = owner_column(position);
                         const uint32_t slot = position % stream_slots;
                         credit_row(sender);
                         if (args.column == sender) {
-                            // The watcher credits each owner once, even if it supplies several steps.
-                            if (need_ready) {
+                            // The watcher releases a complete group. Every later sender
+                            // has already waited for the preceding multicast on this row.
+                            if (pass == 0 && shard >= x_segments_per_shard && step % x_gather_steps == 0) {
                                 noc_semaphore_wait_min(x_ready, ++remote_groups);
-                                need_ready = false;
                             }
                             multicast_row(own_address(chunk, position), get_write_ptr(cb_x), step_bytes, slot);
                         }
@@ -587,7 +581,7 @@ void process_row_block(const RowDataflowArgs& args, uint32_t block, uint32_t& re
 void kernel_main() {
     moe_block_args::load();  // (this core's args from the DRAM table; a compute kernel waits for its page)
     const RowDataflowArgs args = read_row_dataflow_args();
-    // XREADY counts only the remote groups this column owns in live chunks, across the entire launch.
+    // XREADY counts only the remote groups this column starts in live chunks, across the entire launch.
     uint32_t remote_groups = 0;
     for (uint32_t block = 0; block < row_block::BLOCKS; ++block) {
         row_block::begin(block);

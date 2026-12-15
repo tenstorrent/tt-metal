@@ -6,7 +6,7 @@
 // Runs on: the watcher core (one a chip), RISCV_1 (NCRISC), NoC 1 (RISCV_1_default)
 // Responsibilities:
 //  - polls its L1 counters, which the upstream fabric_port_sender cores increment over the fabric (a shard a stream)
-//  - once every stream carrying peer group k of chunk m counted it: +1 on XREADY on the owners of its X steps
+//  - once every stream carrying peer group k of chunk m counted it: +1 on XREADY on the first owner in each row
 //    (shared_expert_row_dataflow waits on it); re-arms the counters
 //  - with a second Y direction (WATCHER_ROUTING_ARGS_OFFSET: a per-chip define - the args' offset is a chip value, and
 //    it selects the fabric headers included): that direction's routing exchange send, once the planner instances are
@@ -31,7 +31,7 @@ using namespace tt::tt_fabric;
 
 // This kernel's runtime args (head_gather_program.cpp ChipProgram::gather, `watcher_args`), read once in kernel_main.
 // Each incoming stream counts groups in wire order. Wait for all streams
-// carrying a group, then notify its multicast owners in consumption order.
+// carrying a group, then notify the first sender in each row.
 struct XGatherWatcherArgs {
     uint32_t num_chunks;                        // [0] the call's row chunks
     uint32_t x_ready_semaphore_address;         // [1] XREADY (its semaphore id: get_semaphore)
@@ -41,7 +41,7 @@ struct XGatherWatcherArgs {
     volatile tt_l1_ptr uint32_t* counters;      // in place: num_counters x (counter address, its count a call)
     volatile tt_l1_ptr uint32_t* row_y;         // engine_rows NoC y coordinates
     // in place, per peer group: its streams n, then n x (the stream's counter address, its count's index in a
-    // chunk, its counts a chunk), then the number of owner columns and their NoC x coordinates
+    // chunk, its counts a chunk), then the first owner column's NoC x coordinate
     volatile tt_l1_ptr uint32_t* rank_streams;
     // (skip_padding_chunks only; common args: ChipProgram::live_args) padded_rows.hpp's LiveChunkArgs; [10] rounded up
     // to 64 B: the metadata is read into it
@@ -115,12 +115,9 @@ void process_row_block(uint32_t block, const XGatherWatcherArgs& args) {
                     reinterpret_cast<volatile tt_l1_ptr uint32_t*>(args.rank_streams[word]),
                     chunk * args.rank_streams[word + 2] + args.rank_streams[word + 1] + 1);
             }
-            const uint32_t owners = args.rank_streams[word++];
-            for (uint32_t column = 0; column < owners; ++column) {
-                const uint32_t owner = args.rank_streams[word++];
-                for (uint32_t row = 0; row < args.engine_rows; ++row) {
-                    noc_semaphore_inc(get_noc_addr(owner, args.row_y[row], args.x_ready_semaphore_address), 1);
-                }
+            const uint32_t owner = args.rank_streams[word++];
+            for (uint32_t row = 0; row < args.engine_rows; ++row) {
+                noc_semaphore_inc(get_noc_addr(owner, args.row_y[row], args.x_ready_semaphore_address), 1);
             }
         }
     }
