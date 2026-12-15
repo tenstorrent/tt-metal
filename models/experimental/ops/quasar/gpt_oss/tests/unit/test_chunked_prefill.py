@@ -166,9 +166,7 @@ def test_quasar_chunked_sdpa_matches_unchunked(mesh_device, sliding_window, tota
     )
     # Reverse physical block mapping so the page table indirection is exercised.
     pt_blocks = torch.arange(num_blocks - 1, -1, -1, dtype=torch.int32).unsqueeze(0)
-    tt_page_table = ttnn.from_torch(
-        pt_blocks, device=mesh_device, dtype=ttnn.int32, layout=ttnn.ROW_MAJOR_LAYOUT
-    )
+    tt_page_table = ttnn.from_torch(pt_blocks, device=mesh_device, dtype=ttnn.int32, layout=ttnn.ROW_MAJOR_LAYOUT)
 
     chunk_outputs = []
     for c in range(num_chunks):
