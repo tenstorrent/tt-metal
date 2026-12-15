@@ -60,12 +60,15 @@ sfpi_inline void _sfpu_rsqrt_fp32_rows_(sfpi::vFloat& x0, sfpi::vFloat& x1) {
     x1 = y1;
 }
 
-// Stores Dest row ROW, scaling the result of a subnormal input by 2^75 (see _sfpu_rsqrt_fp32_rows_). The
+// A subnormal x runs as x' = x 2^150 (_sfpu_rsqrt_fp32_rows_), so rsqrt(x) = rsqrt(x') 2^75.
+constexpr int RSQRT_SUBNORMAL_RESCALE_EXP = 75;
+
+// Stores Dest row ROW, scaling the result of a subnormal input by 2^RSQRT_SUBNORMAL_RESCALE_EXP. The
 // other inputs below the threshold (x <= 0, negative NaN) have an inf or NaN result, which addexp keeps.
 template <int ROW>
 sfpi_inline void _sfpu_rsqrt_fp32_store_(sfpi::vFloat y) {
     sfpi::vFloat x = sfpi::dst_reg[ROW];
-    v_if(sfpi::as<sfpi::vInt>(x) < sfpi::vConstIntPrgm1) { y = sfpi::addexp(y, 75); }
+    v_if(sfpi::as<sfpi::vInt>(x) < sfpi::vConstIntPrgm1) { y = sfpi::addexp(y, RSQRT_SUBNORMAL_RESCALE_EXP); }
     v_endif;
     sfpi::dst_reg[ROW] = y;
 }
