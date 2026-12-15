@@ -1161,7 +1161,9 @@ class DeepseekV41ForCausalLM(SupportsMultiModal):
         if AS.TL:
             AS.tl_mark("pf_enter")
         if AS.ON:
-            AS.flush_must()  # (a pre-bind queued at the step before binds ahead of this step's pieces, as it would have before that step's forward)
+            AS.flush_must(
+                self._admit_sync
+            )  # (a pre-bind queued at the step before binds ahead of this step's pieces, as it would have before that step's forward)
         hostopt.PF.bump()
         self._resolve_tail()
         if hostopt.ACTIVE["WARM"]:
@@ -1967,7 +1969,7 @@ class DeepseekV41ForCausalLM(SupportsMultiModal):
             out = self._fresh_rows_via_spec(tokens, start_pos, args, kwargs)
             if out is not None:
                 if AS.ON:
-                    AS.flush_must()
+                    AS.flush_must(self._admit_sync)
                 return out
         out = self._decode_forward_impl(tokens, start_pos, *args, **kwargs)
         if self.spec is not None and kwargs.get("spec_mode") is None and kwargs.get("num_valid_drafts") is None:
@@ -1979,7 +1981,9 @@ class DeepseekV41ForCausalLM(SupportsMultiModal):
                 self.spec_has[p] = False
                 self.spec_last[p] = int(out[i, 0]) if out.dim() == 2 and out.dtype in (torch.int32, torch.int64) else -1
         if AS.ON:
-            AS.flush_must()  # (a pre-bind this step's round did not run: before the rebuild pieces, as without the shadow)
+            AS.flush_must(
+                self._admit_sync
+            )  # (a pre-bind this step's round did not run: before the rebuild pieces, as without the shadow)
         if AS.TL and "pf_exit" in AS._TL:
             AS.tl_mark("dec_exit")
             m = AS.tl_take()
@@ -2183,6 +2187,14 @@ class DeepseekV41ForCausalLM(SupportsMultiModal):
         """The plugin forwards vLLM's reset_prefix_cache: drop every snapshot of the model."""
         if hasattr(self.m, "reset_prefix_cache"):
             self.m.reset_prefix_cache()
+
+    def _admit_sync(self):
+        """DSV41_ADMIT_SHADOW_ORDERED: the device sync in front of a queued pre-bind (admit_shadow.flush_must)"""
+        import ttnn
+
+        md = getattr(getattr(self, "spec", None), "md", None) or getattr(getattr(self, "m", None), "md", None)
+        if md is not None:
+            ttnn.synchronize_device(md)
 
     def pone_prebind(self, rid, user, hit, total):
         """pone (store lever 4 pre-bind; sched's plugin runner hand_prebinds, before the forward): tt/pone_driver.prebind_hook.

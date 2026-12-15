@@ -43,6 +43,13 @@ def peek_cache_on():
     return _env_on("DSV41_ADMIT_PEEK_CACHE")
 
 
+def shadow_ordered_on():
+    """DSV41_ADMIT_SHADOW_ORDERED (default off): a queued pre-bind never runs while its round is on the device. Its host-to-device
+    writes (key restore, carry, page table) are not ordered behind a trace that is still executing, and that round's idle rows write
+    base-0 positions of the same user; the pre-bind runs at the forward's flush instead, after a device sync."""
+    return _env_on("DSV41_ADMIT_SHADOW_ORDERED")
+
+
 def tl_on():
     return _env_on("DSV41_ADMIT_TL")
 
@@ -79,6 +86,7 @@ class ShadowQueue:
             "wait_ms": 0.0,
             "overrun_ms": 0.0,
             "deferred": 0,
+            "held_ordered": 0,
         }
 
     def __len__(self):
@@ -128,9 +136,13 @@ class ShadowQueue:
         b = self.budget if budget_ms is None else float(budget_ms)
         t0 = self.clock()
         self.stats["passes"] += 1
+        ordered = shadow_ordered_on()
         for key in list(self.items):
             it = self.items.get(key)
             if it is None:
+                continue
+            if it.must and ordered:
+                self.stats["held_ordered"] += 1
                 continue
             left = b - 1e3 * (self.clock() - t0)
             in_budget = (not it.must) or self.must_in_budget
@@ -151,10 +163,15 @@ class ShadowQueue:
         self.stats["wait_ms"] += wait_ms
         self.budget = max(0.0, min(self.cap, spent_ms + wait_ms - self.guard))
 
-    def flush_must(self):
-        """run every queued must item now (a forward that has no round shadow before the work is needed) -> how many ran"""
+    def flush_must(self, sync=None):
+        """run every queued must item now (a forward that has no round shadow before the work is needed) -> how many ran.
+        ``sync``: with DSV41_ADMIT_SHADOW_ORDERED, called once first (the device sync that puts the items behind the last round).
+        """
         n = 0
-        for key in [k for k, it in self.items.items() if it.must]:
+        keys = [k for k, it in self.items.items() if it.must]
+        if keys and sync is not None and shadow_ordered_on():
+            sync()
+        for key in keys:
             it = self.items.pop(key)
             self._run_one(it, flush=True)
             n += 1
@@ -192,10 +209,10 @@ def round_waited(tok):
         Q.log(Q.line())
 
 
-def flush_must():
+def flush_must(sync=None):
     if Q is None or not Q.items:
         return 0
-    return Q.flush_must()
+    return Q.flush_must(sync)
 
 
 def reset(cap_ms=None, guard_ms=None, must_in_budget=None, on=True, log=None):

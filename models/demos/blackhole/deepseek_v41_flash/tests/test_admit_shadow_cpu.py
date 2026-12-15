@@ -343,3 +343,54 @@ def test_p_slot_watchdog_logs_a_holder_that_never_gets_a_chunk(monkeypatch):
     for _ in range(10):
         pp.run([(6, toks, C, 2 * C)], {6: 2 * C}, {6: True}, {6: "X"}, None, False)
     assert not watch()
+
+
+def test_shadow_ordered_holds_a_prebind_until_the_synced_flush(monkeypatch):
+    """DSV41_ADMIT_SHADOW_ORDERED: the round's shadow pass leaves a pre-bind queued (optional work still runs); the forward's flush
+    syncs the device once and then runs it. Off: the pass runs it and the flush never syncs."""
+    clk = Clock()
+    log, syncs = [], []
+    for ordered in (True, False):
+        monkeypatch.setenv("DSV41_ADMIT_SHADOW_ORDERED", "1" if ordered else "0")
+        log.clear(), syncs.clear()
+        q = AS.ShadowQueue(cap_ms=8, guard_ms=0.5, must_in_budget=False, clock=clk)
+        q.add(("prebind", "r"), "prebind", clk.work(3, log, "pb"), must=True)
+        q.add(("prehash", "w"), "prehash", clk.work(1, log, "ph"))
+        q.run()
+        assert log == (["ph"] if ordered else ["pb", "ph"])
+        assert q.stats["held_ordered"] == int(ordered)
+        n = q.flush_must(sync=lambda: syncs.append(len(log)))
+        assert n == int(ordered) and syncs == ([1] if ordered else [])
+        assert log == (["ph", "pb"] if ordered else ["pb", "ph"])
+        assert q.flush_must(sync=lambda: syncs.append("again")) == 0 and "again" not in syncs
+
+
+def test_prebind_park_parks_prebound_users_at_their_bound_position(monkeypatch):
+    """DSV41_ADMIT_PREBIND_PARK: a pone pre-bound user that is not live in a verify call runs at its bound position (where its first
+    P chunk starts) instead of base 0; users bound and already chunking (no longer pre-bound) and live rows are untouched
+    """
+    pytest.importorskip("torch")
+    import torch
+
+    from models.demos.blackhole.deepseek_v41_flash.tt import generator_vllm as G
+
+    monkeypatch.delenv("DSV41_ADMIT_PREBIND_PARK", raising=False)
+    assert G._prebind_park_on() is False
+    monkeypatch.setenv("DSV41_ADMIT_PREBIND_PARK", "1")
+    assert G._prebind_park_on() is True
+
+    class PP:
+        _prebound = {3: "R", 5: "S", 6: "T"}
+        pos = {3: 4608, 5: 8192}  # (6: its life went: position None)
+
+        def position(self, u):
+            return self.pos.get(u)
+
+    assert G.prebound_parked(PP()) == {3: 4608, 5: 8192}
+    assert G.prebound_parked(None) == {}
+    base = torch.zeros(8, dtype=torch.long)
+    base[5] = 9000  # (user 5 is live in this call)
+    parked = {**{1: 7680}, **G.prebound_parked(PP())}
+    out = G.park_idle_rows(base, live_rows=[5], parked=parked)
+    assert base.tolist() == [0, 7680, 0, 4608, 0, 9000, 0, 0]
+    assert sorted(out) == [(1, 1, 7680), (3, 3, 4608)]
