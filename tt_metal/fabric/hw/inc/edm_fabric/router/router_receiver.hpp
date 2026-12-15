@@ -173,10 +173,14 @@ constexpr bool any_first_level_ack_channel = [] {
 }();
 
 // The remote sender channel that sent a packet. In Tensix mux mode the remote router sends everything from its worker
-// channel and leaves the header field as the previous hop wrote it, so the field is not used.
+// channel and leaves the header field as the previous hop wrote it, so the field is not used. The result indexes the
+// credit counters (NUM_SENDER_CHANNELS of them). An inter-domain peer's field is not trusted: a value past the counters
+// credits the packet's slot to sender channel 0.
 FORCE_INLINE uint8_t source_channel(uint8_t header_src_ch_id) {
     if constexpr (skip_src_ch_id_update) {
         return 0;
+    } else if constexpr (is_inter_domain_router) {
+        return header_src_ch_id < NUM_SENDER_CHANNELS ? header_src_ch_id : 0;
     } else {
         return header_src_ch_id;
     }
