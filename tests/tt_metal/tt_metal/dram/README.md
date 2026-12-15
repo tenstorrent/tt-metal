@@ -2743,6 +2743,8 @@ Results that differ from 2026-11-19: `CceCache/MimirCacheCoherenceRace.DirtyLine
 
 Final: 331 of 331 cases: 264 pass, 40 fail, 27 skip.
 
+**2026-12-15 — CCE atomics.** The Zalrsc guard in `cce_amo_ops.cpp` caused 29 compile failures (the kernel compile case and 14 tests on both CCEs). Since sfpi 8.5.0 the target has Zaamo but not Zalrsc. This says nothing about CCE hardware support. LR/SC and CAS last ran on 2026-12-07 and passed. Locked adds and acquire rounds do not cover CAS success, failure or no-write-on-mismatch; LR/SC failure counts, retry bounds or wrap; CAS retries and starvation; or CAS mixed with other AMOs in Storm and Soak. With the locked adds the 29 cases pass: see the rerun of 2026-12-15 below.
+
 Run against `c6cf36b085e`: the 2026-12-07 branch rebased onto `kstevens/enable_mimir` (`6de35409762`) plus the include-path fixup, with UMD `d334b610c` (`sagarwal/dram-core-index` rebased onto `kstevens/grendel-emu-additions`), in the Debug build (`build_Debug`). Emulator `models/mimir`, each session after `bringup_mimir_1x1.py`: soc-c-24, soc-c-28. `TT_METAL_OPERATION_TIMEOUT_SECONDS=600`. Results, logs, the order and the runner are in `/localdev/sagarwal/mimir_random_2026-12-14/` (`results.tsv`, `logs/`, `plan.json`, `run.py`).
 
 Changes from the run order:
@@ -3089,3 +3091,62 @@ Results that differ from 2026-12-07: `CceCache/MimirCacheCoherenceRace.DirtyLine
 | 74 | 3b | `LocalDram/MimirLocalDram.SizeAlignmentMatrix/Cce0` | pass | pass | 2 h 32 min |
 | 330 | 3b | `LocalDram/MimirLocalDram.SizeAlignmentMatrix/Cce1` | pass | pass | 2 h 49 min |
 | 331 | 2c | `MimirFwLoadNegative.SkipLoadNeverDone` | fail: Failed Device open succeeded without loading CCE firmware ../tests/tt_metal/tt_metal/dram/test_mimir_fw_load.cpp:393: Failure Expected equality of these values: read_go_signal(cluster, kFwLoadChip, cce_index) | fail | 23 s |
+
+## Rerun of the CCE atomics on `mimir_1x1` after the locked-add change, 2026-12-15
+
+Final: 31 of 31 runs: 31 pass.
+
+The 29 cases that failed at the Zalrsc guard on 2026-12-14, run again after the kernel stopped issuing LR/SC. `LrScCas` is now `LockedAdd`, and the LR/SC and CAS increments are locked adds; the 2026-12-15 note in the section above lists the coverage that went with them. `Soak` ran twice on each CCE, which makes 31 runs. Run against `3bede1ca271` plus the locked-add change to `cce_amo_ops.cpp`, `cce_amo_ops_abi.h` and `test_mimir_atomics.cpp`, uncommitted then and committed afterwards as `789132306d2`, with UMD `d334b610c`, in the Debug build (`build_Debug`). Emulator `models/mimir` after `bringup_mimir_1x1.py`: one session on soc-zebu-03, no restarts. `TT_METAL_OPERATION_TIMEOUT_SECONDS=600`. One case per process with `--gtest_output=xml`, in the order of the table. Kernels were built from a frozen copy of `test_kernels/cce`, `dataflow` and `misc`. The compile case ran first with `TT_METAL_LOG_KERNELS_COMPILE_COMMANDS=1`, so its log holds the real compile and link commands. Every run passed on its first attempt and none skipped. Not rerun: the other 11 cases that failed on 2026-12-14, and the rows marked 2x only. Results, logs, XML and the runner are in `/localdev/sagarwal/mimir_atomics_2026-12-15/` (`results.tsv`, `logs/`, `xml/`, `plan.json`, `run.py`).
+
+`Soak` takes its layout and hart count from the gtest seed. `--gtest_random_seed=1` gave 7 harts on disjoint words and `--gtest_random_seed=257` gave 3 harts on shared words. On 2026-12-07 each CCE ran once at the process seed, and both runs drew disjoint words.
+
+`LockedAdd` on both CCEs, from the XML properties:
+- Acquire rounds (8 harts, 64 rounds, one exchange per hart per round): every round had exactly one winner, with the plain-store release and with the `amoswap.w.rl` release.
+- 8-hart lock adds (8 x 512 adds of 1 to one word): 0 lock breaches in all 8 legs. Between 4074 and 4088 of the 4096 returns were interleaved, so the harts overlapped. Acquire spins per leg on Cce0 and Cce1: `lock_w` 28646 and 28584, `lock_d` 22334 and 19055, `lock_amo_w` 18474 and 18460, `lock_amo_d` 17186 and 17195.
+- Longest wait for one add: in each of the four 8-hart `lock_amo_*` legs two or three harts waited 2464 to 3067 spins for a single add, and the other harts at most 38. The `lock_w` and `lock_d` legs peaked at 21 to 45 spins. `Wrap` shows the same split in its 8-hart `lock_amo_*` legs (64 adds per hart): two or three harts at 251 to 384 spins, the others at most 36. The cause is not investigated.
+- The slowest hart took 1011913 cycles of the 16777216-cycle budget (`kLongBudgetCycles`).
+- 1-hart legs: 0 spins and 0 breaches.
+
+The all-AMO lock add in the other tests counted 0 lock breaches. Acquire spins: `TwoHartAmo` 3 on each CCE; `Wrap` 8-hart lock legs 2235 to 2347; `Storm` shared layout 69 and 68; `Soak` shared layout 3 and 1.
+
+Can-fail check, not counted above and not committed: `LockedAdd/Cce0` ran once more from a kernel copy in which every lock exchange counts as a grant (the swap still executes; its return is masked to 0). It failed in 2 min 57 s with 11 gtest failures:
+- Both acquire-round legs: "round 0 had 8 winners, expected 1". Every hart won all 64 rounds.
+- `lock_w_harts8` counted 264 lock breaches, `lock_d_harts8` 8 and `lock_amo_d_harts8` 11. Each also failed its return sum and its totals.
+- `lock_amo_w_harts8` passed with 0 breaches and a correct total, although all 8 harts ran the body without the lock (0 spins, 4088 interleaved returns).
+- The 1-hart legs passed, as they must.
+
+So the acquire round is the deterministic detector of a broken grant, and the 8-hart lock adds detect it only when another hart's write lands between a hart's read and its write. `TwoHartAmo`, `Wrap`, `Storm` and `Soak` use the all-AMO lock add, the variant with the leg that passed here, so their passes add little evidence that the lock holds. Not run: the same check on Cce1, and a kernel with the release removed.
+
+| Row | Test | Result | 2026-12-14 | 2026-12-07 | Time |
+|---|---|---|---|---|---|
+| 81 | `CceKernelCompile/MimirCceTestKernelCompile.Kernel/cce_amo_ops` | pass | fail | pass | 9.3 s |
+| 84 | `CceAtomics/MimirAtomicProbe.TwoHartAmo/Cce0` | pass | fail | pass | 9.9 s |
+| 84 | `CceAtomics/MimirAtomicProbe.TwoHartAmo/Cce1` | pass | fail | pass | 9.7 s |
+| 110 | `CceAtomics/MimirAtomicLocal.OpMatrix/Cce0` | pass | fail | pass | 8.2 s |
+| 110 | `CceAtomics/MimirAtomicLocal.OpMatrix/Cce1` | pass | fail | pass | 8.5 s |
+| 110 | `CceAtomics/MimirAtomicLocal.LockedAdd/Cce0` | pass | fail (as `LrScCas`) | pass (as `LrScCas`) | 2 min 40 s |
+| 110 | `CceAtomics/MimirAtomicLocal.LockedAdd/Cce1` | pass | fail (as `LrScCas`) | pass (as `LrScCas`) | 2 min 46 s |
+| 110 | `CceAtomics/MimirAtomicLocal.Wrap/Cce0` | pass | fail | pass | 1 min 43 s |
+| 110 | `CceAtomics/MimirAtomicLocal.Wrap/Cce1` | pass | fail | pass | 1 min 48 s |
+| 110 | `CceAtomics/MimirAtomicLocal.Hotspot/Cce0` | pass | fail | pass | 51 s |
+| 110 | `CceAtomics/MimirAtomicLocal.Hotspot/Cce1` | pass | fail | pass | 48 s |
+| 110 | `CceAtomics/MimirAtomicLocal.Distributed/Cce0` | pass | fail | pass | 1 min 9 s |
+| 110 | `CceAtomics/MimirAtomicLocal.Distributed/Cce1` | pass | fail | pass | 1 min 7 s |
+| 110 | `CceAtomics/MimirAtomicLocal.Ordering/Cce0` | pass | fail | pass | 15 s |
+| 110 | `CceAtomics/MimirAtomicLocal.Ordering/Cce1` | pass | fail | pass | 15 s |
+| 110 | `CceAtomics/MimirAtomicLocal.CleanDirtyLine/Cce0` | pass | fail | pass | 24 s |
+| 110 | `CceAtomics/MimirAtomicLocal.CleanDirtyLine/Cce1` | pass | fail | pass | 24 s |
+| 112 | `CceAtomics/MimirAtomicLocal.CleanDirtyLineSnoopedWrite/Cce0` | pass | fail | pass | 14 s |
+| 112 | `CceAtomics/MimirAtomicLocal.CleanDirtyLineSnoopedWrite/Cce1` | pass | fail | pass | 12 s |
+| 110 | `CceAtomics/MimirAtomicLocal.Storm/Cce0` | pass | fail | pass | 55 s |
+| 110 | `CceAtomics/MimirAtomicLocal.Storm/Cce1` | pass | fail | pass | 57 s |
+| 110 | `CceAtomics/MimirAtomicLocal.NeighbourWriteRace/Cce0` | pass | fail | pass | 25 s |
+| 110 | `CceAtomics/MimirAtomicLocal.NeighbourWriteRace/Cce1` | pass | fail | pass | 26 s |
+| 111 | `CceAtomics/MimirAtomicItnControl.SiblingWriteThenAmo/Cce0` | pass | fail | pass | 9.6 s |
+| 111 | `CceAtomics/MimirAtomicItnControl.SiblingWriteThenAmo/Cce1` | pass | fail | pass | 10 s |
+| 128 | `CceAtomics/MimirAtomicIdmaAccum.SequentialAmoAccumulateAmo/Cce0` | pass | fail | pass | 13 s |
+| 128 | `CceAtomics/MimirAtomicIdmaAccum.SequentialAmoAccumulateAmo/Cce1` | pass | fail | pass | 14 s |
+| 110 | `CceAtomics/MimirAtomicLocal.Soak/Cce0`, `--gtest_random_seed=1` | pass: 7 harts on disjoint words | fail | pass | 29 s |
+| 110 | `CceAtomics/MimirAtomicLocal.Soak/Cce1`, `--gtest_random_seed=1` | pass: 7 harts on disjoint words | fail | pass | 29 s |
+| 110 | `CceAtomics/MimirAtomicLocal.Soak/Cce0`, `--gtest_random_seed=257` | pass: 3 harts on shared words | fail | pass | 14 s |
+| 110 | `CceAtomics/MimirAtomicLocal.Soak/Cce1`, `--gtest_random_seed=257` | pass: 3 harts on shared words | fail | pass | 17 s |
