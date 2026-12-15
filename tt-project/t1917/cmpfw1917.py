@@ -89,8 +89,22 @@ if rec is not None and k < len(rec["v"]):
         o = row(f"device video model output of forward {k + 1} against half", dv * sv, hv, nlf)
         oa = row(f"device sound model output of forward {k + 1} against half", dva * sa, hva)
         note.append(f"device against half precision: video model output {o[0]}, sound {oa[0]}.")
-if k == 3 and H is not None and (R / "final-latent-video.pt").exists() and (H / "final-latent-video.pt").exists():
+if k == 3 and (R / "final-latent-video.pt").exists():  # the final latent the same three ways
     c = r["x"].shape[-1]
-    f = row("half final video latent", ld(H / "final-latent-video.pt").reshape(-1, c), ld(R / "final-latent-video.pt").reshape(-1, c), nlf)
-    note.append(f"Final video latent, half precision against fp32: {f[0]} (by span {' '.join(f[1:])}).")
+    rf = ld(R / "final-latent-video.pt").reshape(-1, c)
+    hf = ld(H / "final-latent-video.pt").reshape(-1, c) if H is not None and (H / "final-latent-video.pt").exists() else None
+    df = rec.get("final") if rec is not None else None
+    df = df.float().reshape(-1, c) if df is not None else None
+    fin = []
+    if hf is not None:
+        f = row("half final video latent", hf, rf, nlf)
+        fin.append(f"half against fp32 {f[0]}")
+    if df is not None:
+        f = row("device final video latent", df, rf, nlf)
+        fin.append(f"device against fp32 {f[0]}")
+        if hf is not None:
+            f = row("device final video latent against half", df, hf, nlf)
+            fin.append(f"device against half {f[0]}")
+    if fin:
+        note.append("Final video latent (spans in the file): " + ", ".join(fin) + ".")
 print("NOTE " + " ".join(note))
