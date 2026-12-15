@@ -102,7 +102,7 @@ namespace ttnn::prim {
 // The reduce-scatter's output [B, 1, T / ring, d] (B = num_batches, T = rows / B). The semaphores are the caller's and
 // must be dedicated to this op (see moe_routing.hpp).
 ttnn::Tensor moe_routed_combine_reduce_scatter(
-    const std::vector<ttnn::Tensor>& expert_outputs,
+    const ttnn::Tensor& expert_output,
     const ttnn::Tensor& combine_row_index,
     const ttnn::Tensor& weights,
     tt::tt_metal::DataType output_dtype,
@@ -111,9 +111,6 @@ ttnn::Tensor moe_routed_combine_reduce_scatter(
     const std::vector<GlobalSemaphore>& multi_device_global_semaphore,
     const GlobalSemaphore& barrier_semaphore,
     uint32_t num_links,
-    ttnn::ccl::Topology topology,
-    std::optional<uint32_t> chunks_per_sync,
-    std::optional<uint32_t> num_workers_per_link,
-    std::optional<uint32_t> num_buffers_per_channel);
+    ttnn::ccl::Topology topology);
 
 }  // namespace ttnn::prim

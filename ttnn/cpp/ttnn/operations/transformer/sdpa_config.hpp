@@ -22,17 +22,28 @@ struct SDPAProgramConfig {
     // Ring joint chunked prefill only (ignored where Q is as long as the local K/V): bands of cores that split each
     // (head, Q chunk) unit along K; 1 disables. The op refuses a count it cannot apply and names the most it can.
     uint32_t k_splits = 1;
-    // Ring joint streaming compute only: fidelity of the QK^T and softmax @ V matmuls; the rest of the kernel keeps
-    // the compute kernel config's.
+    // Ring joint streaming compute only (not with streaming_fp32_dest): fidelity of the QK^T and softmax @ V matmuls;
+    // the rest of the kernel keeps the compute kernel config's.
     std::optional<tt::tt_metal::MathFidelity> matmul_math_fidelity;
     // Ring joint chunked prefill only (ignored where Q is as long as the local K/V): per-ring-iteration accumulation,
     // so no bf16 running sum spans the whole prefix. Refused with a K split, a sliding window, or several Q chunks
     // per core (raise q_chunk_size).
     bool segmented_accumulation = false;
-    // sdpa, ring joint and exp ring joint SDPA, streaming compute only (fp32_dest_acc_en off; ignored otherwise): the
-    // narrowest pack, in tiles, that goes out as one block rather than tile by tile. Unset keeps the architecture
-    // default, 8 on Wormhole and 2 on Blackhole.
+    // sdpa, ring joint and exp ring joint SDPA, streaming compute only (fp32_dest_acc_en off, or streaming_fp32_dest;
+    // ignored otherwise): the narrowest pack, in tiles, that goes out as one block rather than tile by tile. Unset
+    // keeps the architecture default, 8 on Wormhole and 2 on Blackhole.
     std::optional<uint32_t> min_blocked_pack_tiles;
+    // Ring joint only, requires fp32_dest_acc_en: take the streaming compute path (fp32 dest; the score block and the
+    // running sums are packed as bf16) instead of compute_common.hpp. Not bit-identical to it. Non-causal,
+    // unbalanced MHA self-attention only: no joint inputs, latent V, cross attention, sliding window, KV cache,
+    // dynamic_local_n, K splits, segmented accumulation or matmul_math_fidelity.
+    bool streaming_fp32_dest = false;
+    // Ring joint only: also run SDPA on the cores (x .. grid.x - 1, grid.y) of the CCL row below the grid that the
+    // fused all-gather does not use (it takes num_links * 2 cores from ccl_core_grid_offset, row-major on that row;
+    // every CCL-row core must be in the op's sub-device). Only the core a (head, Q chunk) unit runs on changes: outputs
+    // are byte-identical to the rectangle. Non-causal, unbalanced MHA self-attention only: no joint inputs, K splits,
+    // GQA / shared-K multicast, cross attention, sliding window, dynamic_local_n or KV cache.
+    std::optional<uint32_t> ccl_row_sdpa_start_x = std::nullopt;
     // Ring joint SDPA, non-causal, Blackhole: a bound B with |scale * q.k| <= B for every score, in (0, 40], lets the
     // softmax skip the running row max. A score past B gives wrong results without an error. Leave it unset (online
     // softmax) without such a bound, e.g. without q/k norms.

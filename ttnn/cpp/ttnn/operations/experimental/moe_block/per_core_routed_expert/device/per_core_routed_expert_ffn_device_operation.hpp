@@ -42,13 +42,10 @@ ttnn::Tensor per_core_routed_expert_moe(
     const ttnn::Tensor& counts,
     const ttnn::Tensor& global_expert_idx_table,
     const ttnn::Tensor& expert_region_offsets,
-    const ttnn::Tensor& output,
-    const std::optional<ttnn::Tensor>& x_row_index,
+    const ttnn::Tensor& x_row_index,
     uint32_t max_rows_per_expert,
     ttnn::operations::experimental::moe_block::per_core_routed_expert::RoutedExpertActivation activation,
     tt::tt_metal::MathFidelity math_fidelity,
-    uint32_t hidden_offset,
-    uint32_t hidden_size,
-    const std::optional<ttnn::Tensor>& x_tail = std::nullopt);
+    const std::optional<ttnn::Tensor>& x_tail);
 
 }  // namespace ttnn::prim

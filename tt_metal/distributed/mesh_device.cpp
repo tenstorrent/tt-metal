@@ -77,16 +77,13 @@
 #include "llrt/metal_soc_descriptor.hpp"
 #include <tt-umd/types/xy_pair.hpp>
 #include "context/metal_context.hpp"
-#include <experimental/context/metal_env.hpp>
+#include <tt-metalium/discovery/metal_env.hpp>
 #include "dispatch/host_cq.hpp"
 #include <llrt/tt_cluster.hpp>
 #include <tt-umd/types/core_coordinates.hpp>
 #include "mesh_device_view_impl.hpp"
 #include "dummy_mesh_command_queue.hpp"
 #include "impl/context/metal_env_accessor.hpp"
-#ifdef TT_METAL_USE_EMULE
-#include "emule_mesh_command_queue.hpp"
-#endif
 
 namespace tt::tt_metal::program_cache::detail {
 struct ProgramCache;
@@ -1003,10 +1000,7 @@ tt_fabric::FabricNodeId MeshDeviceImpl::get_fabric_node_id(const MeshCoordinate&
     return view_->get_fabric_node_id(coord);
 }
 
-MeshCommandQueue& MeshDeviceImpl::mesh_command_queue(std::optional<uint8_t> cq_id) const {
-    // An explicit id never consults the (deprecated) thread-local selection.
-    const uint8_t id = cq_id.has_value() ? *cq_id : MetalContext::current_command_queue_id_for_thread();
-
+MeshCommandQueue& MeshDeviceImpl::mesh_command_queue(uint8_t id) const {
     // If the mesh device has no local devices, return the dummy mesh command queue.
     if (local_devices_.empty()) {
         return *mesh_command_queues_[0];
@@ -1018,10 +1012,7 @@ MeshCommandQueue& MeshDeviceImpl::mesh_command_queue(std::optional<uint8_t> cq_i
     return *command_queue;
 }
 
-MeshCommandQueueBase& MeshDeviceImpl::mesh_command_queue_base(std::optional<uint8_t> cq_id) const {
-    // An explicit id never consults the (deprecated) thread-local selection.
-    const uint8_t id = cq_id.has_value() ? *cq_id : MetalContext::current_command_queue_id_for_thread();
-
+MeshCommandQueueBase& MeshDeviceImpl::mesh_command_queue_base(uint8_t id) const {
     // If the mesh device has no local devices, return the dummy mesh command queue.
     if (local_devices_.empty()) {
         return *mesh_command_queues_[0];
@@ -1933,15 +1924,6 @@ bool MeshDeviceImpl::initialize_impl(
     mesh_command_queues_.reserve(this->num_hw_cqs());
     if (metal_env().get_rtoptions().get_fast_dispatch()) {
         for (std::size_t cq_id = 0; cq_id < this->num_hw_cqs(); cq_id++) {
-#ifdef TT_METAL_USE_EMULE
-            // Emulated devices have no dispatch firmware or sysmem command rings; tt-emule's queue gives the
-            // fast-dispatch semantics instead.
-            if (metal_env().get_cluster().get_target_device_type() == tt::TargetDevice::Emule) {
-                mesh_command_queues_.push_back(emule::create_mesh_command_queue(
-                    pimpl_wrapper, cq_id, std::bind(&MeshDeviceImpl::lock_api, this), active_distributed_context_));
-                continue;
-            }
-#endif
             mesh_command_queues_.push_back(std::make_unique<FDMeshCommandQueue>(
                 pimpl_wrapper,
                 cq_id,
@@ -2432,8 +2414,10 @@ std::shared_ptr<MeshDevice> MeshDevice::create_submesh(
 std::vector<std::shared_ptr<MeshDevice>> MeshDevice::create_submeshes(const MeshShape& submesh_shape) {
     return pimpl_->create_submeshes(shared_from_this(), submesh_shape);
 }
+MeshCommandQueue& MeshDevice::mesh_command_queue(uint8_t cq_id) const { return pimpl_->mesh_command_queue(cq_id); }
 MeshCommandQueue& MeshDevice::mesh_command_queue(std::optional<uint8_t> cq_id) const {
-    return pimpl_->mesh_command_queue(cq_id);
+    // Deprecated implicit selection; the thread-local lookup lives only here and is removed with this overload.
+    return pimpl_->mesh_command_queue(cq_id.has_value() ? *cq_id : MetalContext::current_command_queue_id_for_thread());
 }
 void MeshDevice::enqueue_to_thread_pool(ttsl::move_only_function<void()>&& f) {
     pimpl_->enqueue_to_thread_pool(std::move(f));

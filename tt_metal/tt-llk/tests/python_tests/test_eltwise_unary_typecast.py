@@ -631,6 +631,7 @@ def _build_typecast_config(
     )
 
     templates = [
+        LOOP_FACTOR(loop_factor),
         APPROX_MODE(approx_mode),
         # Emits SFPU_UNARY_OPERATION = SfpuType::typecast so the kernel goes
         # through the shared unary-SFPU dispatch; TYPECAST_FORMATS supplies the
@@ -644,7 +645,6 @@ def _build_typecast_config(
     ]
     runtimes = [
         TILE_COUNT(tile_cnt_A),
-        LOOP_FACTOR(loop_factor),
         NUM_FACES(num_faces=faces_to_generate),
         UNPACK_TRANS_FACES(Transpose.No),
         UNPACK_TRANS_WITHIN_FACE(Transpose.No),

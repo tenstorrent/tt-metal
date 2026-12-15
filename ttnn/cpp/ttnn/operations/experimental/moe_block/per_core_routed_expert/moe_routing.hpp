@@ -39,9 +39,11 @@ ttnn::Tensor prepare_moe_router_gate(const ttnn::Tensor& gate);
 //   logits ("softmax"); the top n_activated_experts experts by scores + bias (ttnn.topk, stable: ties go to the lower
 //   expert), in descending order; weights = route_scale * s_j / sum_j s_j of their unbiased scores (softmax: s_j =
 //   exp(logit_j - logit_0), the softmax over the selected experts).
-// Returns (weights fp32, indices uint32), ROW_MAJOR [T, k] or [H, T, k]; head h's ids are h * E + e (global over the
-// heads, as moe_routing_index takes them).
-std::tuple<ttnn::Tensor, ttnn::Tensor> moe_router(
+// Returns the routing, packed for a tile transport: one UINT16 TILE tensor [T, 3 k] or [H, T, 3 k] (2 KB per 32 rows
+// for k <= 10), the ids in columns [0, k) (head h's are h * E + e, global over the heads; heads x experts < 65535;
+// 0xFFFF: no row), the weights' upper fp32 halves in [k, 2 k) and lower halves in [2 k, 3 k) (the weights exactly).
+// moe_routing_index takes it as its indices and moe_routed_combine as its weights.
+ttnn::Tensor moe_router(
     const ttnn::Tensor& x,
     const ttnn::Tensor& gate,
     const ttnn::Tensor& bias,
@@ -49,24 +51,12 @@ std::tuple<ttnn::Tensor, ttnn::Tensor> moe_router(
     float route_scale = 1.0f,
     const std::string& score_func = "sigmoid");
 
-// moe_router with the routing packed for a tile transport: one UINT16 TILE tensor [T, 3 k] or [H, T, 3 k] (2 KB per
-// 32 rows for k <= 10), the ids in columns [0, k) (heads x experts < 65535; 0xFFFF: no row), the weights' upper fp32
-// halves in [k, 2 k) and lower halves in [2 k, 3 k) (the weights exactly). moe_routing_index takes it as its indices
-// and moe_routed_combine as its weights.
-ttnn::Tensor moe_router_packed(
-    const ttnn::Tensor& x,
-    const ttnn::Tensor& gate,
-    const ttnn::Tensor& bias,
-    uint32_t n_activated_experts,
-    float route_scale = 1.0f,
-    const std::string& score_func = "sigmoid");
-
-// moe_router_packed and an all-gather of `rows` (e.g. a part of the packed x) in one program for the router scores
+// moe_router and an all-gather of `rows` (e.g. a part of the packed x) in one program for the router scores
 // (Blackhole): the all-gather (all_gather_async's minimal default, on its worker and mux cores in the last rows of the
 // grid) moves the rows while the router scores run on the other cores; the top-k and the weights follow as in
-// moe_router_packed. The routing is moe_router_packed's exactly. The all-gather takes all_gather_async's arguments.
+// moe_router. The routing is moe_router's exactly. The all-gather takes all_gather_async's arguments.
 // Returns (routing, gathered rows).
-std::tuple<ttnn::Tensor, ttnn::Tensor> moe_router_packed_all_gather(
+std::tuple<ttnn::Tensor, ttnn::Tensor> moe_router_all_gather(
     const ttnn::Tensor& x,
     const ttnn::Tensor& gate,
     const ttnn::Tensor& bias,
@@ -84,14 +74,15 @@ std::tuple<ttnn::Tensor, ttnn::Tensor> moe_router_packed_all_gather(
     std::optional<uint32_t> num_workers_per_link = std::nullopt,
     std::optional<uint32_t> num_buffers_per_channel = std::nullopt);
 
-// Routing index (Blackhole): indices [..., k] uint32 ROW_MAJOR (row r = token row r of the expert input x; an id >=
-// num_experts is not routed), global_expert_idx_table [L] (local expert -> global expert, as for
-// per_core_routed_expert_moe). Returns, uint32 ROW_MAJOR:
-//   expert_token_counts [1, num_experts], expert_region_offsets [1, num_experts]: the rows each local expert computes
-//     here and its first output row (regions packed, 16-row aligned; 0 for the other experts),
-//   x_row_index [1, entries]: per output row, the token row it reads (rows of an expert in token order),
-//   combine_row_index [..., k]: per (row, choice) its output row, or 0xFFFFFFFF if it is not computed here (UINT32
-//     TILE when the indices are moe_router_packed's tiled routing).
+// Routing index (Blackhole): indices: moe_router's routing [..., T, 3 k] (row r = token row r of the expert input x;
+// an id >= num_experts is not routed), global_expert_idx_table [L] (local expert -> global expert, as for
+// per_core_routed_expert_moe). Returns:
+//   expert_token_counts [1, num_experts], expert_region_offsets [1, num_experts] (uint32 ROW_MAJOR): the rows each
+//     local expert computes here and its first output row (regions packed, 16-row aligned; 0 for the other experts),
+//   x_row_index [1, entries] (uint32 ROW_MAJOR): per output row, the token row it reads (rows of an expert in token
+//     order),
+//   combine_row_index [..., T, k] (uint32 TILE): per (row, choice) its output row, or 0xFFFFFFFF if it is not computed
+//     here.
 // ring_size > 1: ring balancing. Global expert g belongs to device (g / experts_per_device) % ring_size; each device's
 // table lists its own experts first, then its ring predecessor's (whose weights it also holds), and indices hold every
 // row's routing (the same on all devices). Per call a ring flow over the devices' loads moves the largest whole
@@ -125,19 +116,16 @@ std::tuple<ttnn::Tensor, ttnn::Tensor, ttnn::Tensor, ttnn::Tensor, ttnn::Tensor>
     std::optional<uint32_t> num_workers_per_link = std::nullopt,
     std::optional<uint32_t> num_buffers_per_channel = std::nullopt);
 
-// Combine (Blackhole): out[r] = sum_j weights[r, j] * sum_s expert_outputs[s][combine_row_index[r, j]] over the pairs
-// whose row index is inside the expert outputs (rows past them are not read). expert_outputs: bf16 ROW_MAJOR
-// [rows, d] partial outputs with the same rows (hidden slices of the experts: each pair's partial rows get its
-// weight), or one full output. combine_row_index / weights [..., k] uint32 / fp32 ROW_MAJOR (or moe_routing_index's
-// tiled combine_row_index, moe_router_packed's routing as the weights). On the matrix unit: per 32 rows W @ Y over
+// Combine (Blackhole): out[r] = sum_j weights[r, j] * expert_output[combine_row_index[r, j]] over the pairs whose row
+// index is inside expert_output (rows past it are not read). expert_output: bf16 ROW_MAJOR [rows, d];
+// combine_row_index: moe_routing_index's; weights: moe_router's routing. On the matrix unit: per 32 rows W @ Y over
 // their routed rows (the weights to the source register's 10 mantissa bits, as tf32), fp32 accumulation. Returns
-// [N, d] TILE (N = rows of combine_row_index), bf16 or fp32.
+// [N, d] TILE (N = rows of combine_row_index), bf16 or fp32, DRAM.
 ttnn::Tensor moe_routed_combine(
-    const std::vector<ttnn::Tensor>& expert_outputs,
+    const ttnn::Tensor& expert_output,
     const ttnn::Tensor& combine_row_index,
     const ttnn::Tensor& weights,
-    const std::optional<tt::tt_metal::DataType>& dtype = std::nullopt,
-    const std::optional<tt::tt_metal::MemoryConfig>& memory_config = std::nullopt);
+    const std::optional<tt::tt_metal::DataType>& dtype = std::nullopt);
 
 // moe_routed_combine and a reduce-scatter of its output in one program (Blackhole): the combine writes num_batches
 // batches ([B, 1, T, d]) and the reduce-scatter reduces each along T while the next is combined. Returns
@@ -145,7 +133,7 @@ ttnn::Tensor moe_routed_combine(
 // The semaphores must be dedicated to this op (created once over the whole compute grid, initial value 0): the ring
 // kernels count on them being 0 when a call starts, which another op's counts on the same addresses would break.
 ttnn::Tensor moe_routed_combine_reduce_scatter(
-    const std::vector<ttnn::Tensor>& expert_outputs,
+    const ttnn::Tensor& expert_output,
     const ttnn::Tensor& combine_row_index,
     const ttnn::Tensor& weights,
     uint32_t cluster_axis,
@@ -154,22 +142,6 @@ ttnn::Tensor moe_routed_combine_reduce_scatter(
     uint32_t num_links = 1,
     ttnn::ccl::Topology topology = ttnn::ccl::Topology::Ring,
     uint32_t num_batches = 1,
-    const std::optional<tt::tt_metal::DataType>& dtype = std::nullopt,
-    std::optional<uint32_t> chunks_per_sync = std::nullopt,
-    std::optional<uint32_t> num_workers_per_link = std::nullopt,
-    std::optional<uint32_t> num_buffers_per_channel = std::nullopt);
+    const std::optional<tt::tt_metal::DataType>& dtype = std::nullopt);
 
 }  // namespace ttnn::operations::experimental::moe_block::per_core_routed_expert
-
-namespace ttnn {
-using operations::experimental::moe_block::per_core_routed_expert::moe_pack_rows;
-using operations::experimental::moe_block::per_core_routed_expert::moe_pack_rows_split;
-using operations::experimental::moe_block::per_core_routed_expert::moe_routed_combine;
-using operations::experimental::moe_block::per_core_routed_expert::moe_routed_combine_reduce_scatter;
-using operations::experimental::moe_block::per_core_routed_expert::moe_router;
-using operations::experimental::moe_block::per_core_routed_expert::moe_router_packed;
-using operations::experimental::moe_block::per_core_routed_expert::moe_router_packed_all_gather;
-using operations::experimental::moe_block::per_core_routed_expert::moe_routing_index;
-using operations::experimental::moe_block::per_core_routed_expert::moe_routing_index_all_gather;
-using operations::experimental::moe_block::per_core_routed_expert::prepare_moe_router_gate;
-}  // namespace ttnn

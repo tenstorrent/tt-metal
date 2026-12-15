@@ -105,9 +105,8 @@ inline Tensor permute_with_subaligned_output(
         if (!mc.has_value() || !mc->is_sharded() || !mc->shard_spec().has_value()) {
             return false;
         }
-        const auto props = tt::tt_metal::experimental::get_device_properties(*a.device());
         const uint32_t alignment =
-            mc->buffer_type() == BufferType::DRAM ? props.dram_alignment() : props.node_local_mem_alignment();
+            tt::tt_metal::experimental::get_device_properties(*a.device()).alignment(mc->buffer_type());
         return (mc->shard_spec()->shape[1] * a.element_size()) % alignment != 0;
     };
 
@@ -428,10 +427,8 @@ ttnn::Tensor transpose_impl(
                     memory_config_arg->buffer_type(),
                     input_orientation_hint,
                     OutputTiling::RowMajor);
-                const auto props = tt::tt_metal::experimental::get_device_properties(*input_tensor.device());
-                const uint32_t alignment = memory_config_arg->buffer_type() == tt::tt_metal::BufferType::DRAM
-                                               ? props.dram_alignment()
-                                               : props.node_local_mem_alignment();
+                const uint32_t alignment = tt::tt_metal::experimental::get_device_properties(*input_tensor.device())
+                                               .alignment(memory_config_arg->buffer_type());
                 const bool subaligned_synth_row = (spec.shape[1] * input_tensor.element_size()) % alignment != 0;
                 auto synthesized_mc = tt::tt_metal::MemoryConfig(
                     memory_config_arg->memory_layout(), memory_config_arg->buffer_type(), std::move(spec));

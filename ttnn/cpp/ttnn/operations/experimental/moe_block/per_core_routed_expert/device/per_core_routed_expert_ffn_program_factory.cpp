@@ -18,6 +18,7 @@
 #include <tt-metalium/workload/legacy/tensor_accessor_args.hpp>
 #include <tt-metalium/utils/math.hpp>
 
+#include "ttnn/operations/experimental/moe_block/common/moe_block_config.hpp"
 
 namespace ttnn::operations::experimental::moe_block::per_core_routed_expert {
 
@@ -73,7 +74,6 @@ tt::tt_metal::ProgramDescriptor PerCoreRoutedExpertFfnProgramFactory::create_des
     auto* device = t.x.device();
 
     const auto& gate_shape = t.gate_proj.padded_shape();
-    const bool blocked = gate_shape.rank() == 4;
     const uint32_t num_experts = gate_shape[0];
     const uint32_t d = gate_shape[-2];
     const uint32_t hidden = t.down_proj.padded_shape()[1];
@@ -82,17 +82,12 @@ tt::tt_metal::ProgramDescriptor PerCoreRoutedExpertFfnProgramFactory::create_des
     const uint32_t num_global_experts = t.counts.logical_shape()[-1];
     const uint32_t x_head_rows = t.x.logical_shape().volume() / d;  // rows in x; the rest are x_tail's
     const uint32_t x_rows = x_head_rows + (t.x_tail.has_value() ? t.x_tail->logical_shape().volume() / d : 0);
-    const uint32_t out_rows = t.output.logical_shape().volume() / d;
-    // rows per page of x: one (ROW_MAJOR), or moe_pack_rows's 2 KB pages of 1024 / d rows (TILE)
-    const uint32_t x_page_rows = t.x.layout() == Layout::TILE ? 1024 / d : 1;
-    const uint32_t row_index_bytes = op.x_indexed ? t.x_row_index->logical_shape()[-1] * 4 : 4;
+    const uint32_t out_rows = output.logical_shape().volume() / d;
+    const uint32_t row_index_bytes = t.x_row_index.logical_shape()[-1] * 4;
 
-    // Hidden tiles per weight block: an even count (the gate / up matmul fills dest with two hidden tiles' gate and up
-    // tiles at a time), 4 where it divides. Down output tiles per dest acquire: up to 4 (fp32 dest, half sync).
-    const uint32_t offset_tiles = op.hidden_offset / TILE;
-    const uint32_t slice_tiles = op.hidden_size / TILE;
-    const uint32_t block_tiles =
-        blocked ? gate_shape[3] / TILE : (slice_tiles % 4 == 0 && offset_tiles % 4 == 0 ? 4 : 2);
+    // Hidden tiles per weight block (even: the gate / up matmul fills dest with two hidden tiles' gate and up tiles at
+    // a time). Down output tiles per dest acquire: up to 4 (fp32 dest, half sync).
+    const uint32_t block_tiles = gate_shape[3] / TILE;
     const uint32_t down_pack_tiles = d_tiles % 4 == 0 ? 4 : (d_tiles % 2 == 0 ? 2 : 1);
 
     const tt::DataFormat weight_format = tt::tt_metal::datatype_to_dataformat_converter(t.gate_proj.dtype());
@@ -157,7 +152,7 @@ tt::tt_metal::ProgramDescriptor PerCoreRoutedExpertFfnProgramFactory::create_des
     add_cb(CB_ROUTING, 1, tt::DataFormat::UInt32, routing_bytes);
     add_cb(CB_ROW_IDS, 1, tt::DataFormat::UInt32, row_ids_bytes(unit_tiles));
 
-    const KernelDescriptor::NamedCompileTimeArgs named_args = {
+    KernelDescriptor::NamedCompileTimeArgs named_args = {
         {"cb_x_rm", CB_X_RM},
         {"cb_gate_up", CB_GATE_UP},
         {"cb_down", CB_DOWN},
@@ -174,9 +169,6 @@ tt::tt_metal::ProgramDescriptor PerCoreRoutedExpertFfnProgramFactory::create_des
         {"d_tiles", d_tiles},
         {"hidden_tiles", hidden_tiles},
         {"block_tiles", block_tiles},
-        {"blocked_gate_up", blocked ? 1u : 0u},
-        {"first_block", offset_tiles / block_tiles},
-        {"num_blocks", slice_tiles / block_tiles},
         {"unit_tiles", unit_tiles},
         {"down_pack_tiles", down_pack_tiles},
         {"cb_queue", CB_QUEUE},
@@ -188,16 +180,17 @@ tt::tt_metal::ProgramDescriptor PerCoreRoutedExpertFfnProgramFactory::create_des
         {"x_rows", x_rows},
         {"out_rows", out_rows},
         {"x_head_rows", x_head_rows},
-        {"x_page_rows", x_page_rows},
-        {"x_indexed", op.x_indexed ? 1u : 0u},
         {"row_index_bytes", row_index_bytes},
         {"weight_tile_bytes", weight_tile_bytes},
         {"routing_stride", routing_stride},
-        {"swiglu_oai", op.activation == RoutedExpertActivation::SwiGluOai ? 1u : 0u},
     };
-
-    // Without x_row_index its accessor slot holds x's args and its address 0 (never read).
-    auto* row_index_buffer = op.x_indexed ? t.x_row_index->buffer() : nullptr;
+    // the activation (common/kernels/expert_activation.hpp; RoutedExpertActivation's codes are its kinds) with its
+    // default constants
+    const uint32_t activation = static_cast<uint32_t>(op.activation);
+    named_args.emplace_back(kExpertActivationArgName, activation);
+    for (const auto& arg : expert_activation_constant_args(default_expert_activation(activation))) {
+        named_args.push_back(arg);
+    }
 
     KernelDescriptor reader;
     reader.kernel_source =
@@ -212,7 +205,7 @@ tt::tt_metal::ProgramDescriptor PerCoreRoutedExpertFfnProgramFactory::create_des
           t.expert_region_offsets.buffer(),
           t.gate_proj.buffer(),
           t.up_proj.buffer(),
-          op.x_indexed ? row_index_buffer : t.x.buffer(),
+          t.x_row_index.buffer(),
           t.x_tail.has_value() ? t.x_tail->buffer() : t.x.buffer()}) {
         tt::tt_metal::TensorAccessorArgs(buffer).append_to(reader.compile_time_args);
     }
@@ -223,11 +216,7 @@ tt::tt_metal::ProgramDescriptor PerCoreRoutedExpertFfnProgramFactory::create_des
     reader_args.push_back(t.expert_region_offsets.buffer());
     reader_args.push_back(t.gate_proj.buffer());
     reader_args.push_back(t.up_proj.buffer());
-    if (op.x_indexed) {
-        reader_args.push_back(row_index_buffer);
-    } else {
-        reader_args.push_back(0u);
-    }
+    reader_args.push_back(t.x_row_index.buffer());
     // without x_tail its slot holds x (never read past x's rows)
     reader_args.push_back(t.x_tail.has_value() ? t.x_tail->buffer() : t.x.buffer());
     reader.emplace_common_runtime_args(reader_args);
