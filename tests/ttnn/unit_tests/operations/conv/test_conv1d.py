@@ -1194,8 +1194,10 @@ def _docstring_conv1d(
     weights_dtype=None,
     output_dtype=ttnn.bfloat16,
     output_layout=ttnn.TILE_LAYOUT,
+    prepared=None,
 ):
-    """Runs a size-3 ttnn.conv1d with a bias and returns the weights and bias it prepared."""
+    """Runs a size-3 ttnn.conv1d with a bias, given on the host or as `prepared` device tensors, and returns the weights
+    and bias it prepared."""
     torch.manual_seed(0)
     x = torch.randn(_DOC_BATCH, in_channels, _DOC_LENGTH)
     w = torch.randn(_DOC_OUT_CHANNELS, in_channels, 3)
@@ -1208,8 +1210,12 @@ def _docstring_conv1d(
     )
     output, output_length, (weights, bias) = ttnn.conv1d(
         input_tensor=input_tensor,
-        weight_tensor=ttnn.from_torch(w, dtype=host_weights_dtype, layout=host_weights_layout),
-        bias_tensor=ttnn.from_torch(b.reshape(1, 1, 1, -1), dtype=host_weights_dtype, layout=host_weights_layout),
+        weight_tensor=prepared[0]
+        if prepared
+        else ttnn.from_torch(w, dtype=host_weights_dtype, layout=host_weights_layout),
+        bias_tensor=prepared[1]
+        if prepared
+        else ttnn.from_torch(b.reshape(1, 1, 1, -1), dtype=host_weights_dtype, layout=host_weights_layout),
         device=device,
         in_channels=in_channels,
         out_channels=_DOC_OUT_CHANNELS,
@@ -1288,3 +1294,5 @@ def test_conv1d_docstring_prepared_weights(device, dtype, layout):
     weights, bias = _docstring_conv1d(device, weights_dtype=dtype)
     assert (weights.dtype, weights.layout) == (dtype, layout)
     assert (bias.dtype, bias.layout) == (dtype, layout)
+    # The prepared weights and bias work as inputs to a later call with the same arguments.
+    _docstring_conv1d(device, weights_dtype=dtype, prepared=(weights, bias))
