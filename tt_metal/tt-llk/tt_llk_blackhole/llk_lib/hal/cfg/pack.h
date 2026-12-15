@@ -7,6 +7,7 @@
 
 #include <cstdint>
 
+#include "../utils/helpers.h"
 #include "detail/for_each.h"
 #include "detail/invalid_index.h"
 #include "field.h"
@@ -126,7 +127,7 @@ public:
 
     constexpr PackerAddrCtrlEntry operator[](PackerReg reg) const
     {
-        return (*this)[static_cast<std::uint32_t>(reg)];
+        return (*this)[hal::to_underlying(reg)];
     }
 
     constexpr PackerAddrCtrlEntry operator[](std::uint32_t reg) const
@@ -167,7 +168,7 @@ public:
 
     constexpr const Field& operator[](PackerReg reg) const
     {
-        return (*this)[static_cast<std::uint32_t>(reg)];
+        return (*this)[hal::to_underlying(reg)];
     }
 
     constexpr const Field& operator[](std::uint32_t reg) const

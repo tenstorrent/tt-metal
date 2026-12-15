@@ -11,14 +11,14 @@
 #include <vector>
 
 #include <gtest/gtest.h>
-#include <tt-metalium/device.hpp>
-#include <tt-metalium/distributed.hpp>
-#include <tt-metalium/host_api.hpp>
-#include <tt-metalium/tt_metal.hpp>
-#include <tt-metalium/mesh_workload.hpp>
+#include <tt-metalium/mesh/legacy/device.hpp>
+#include <tt-metalium/execution/distributed.hpp>
+#include <tt-metalium/workload/legacy/host_api.hpp>
+#include <tt-metalium/execution/slow_dispatch.hpp>
+#include <tt-metalium/workload/mesh_workload.hpp>
 #include <tt-metalium/workload/run_args/program_run_args.hpp>
 #include <tt-metalium/workload/specification/program_spec.hpp>
-#include <tt-metalium/tensor/mesh_tensor.hpp>
+#include <tt-metalium/memory/tensor/mesh_tensor.hpp>
 
 #include "device_fixture.hpp"
 #include "dfb_test_common.hpp"
@@ -356,7 +356,7 @@ TEST_F(UnitMeshAnyDispatchFixture, HalfGrid16Plus16DFBsOnDevice) {
         {.kernel = KernelSpecName{"cons_b"}, .runtime_arg_values = cons_rtas(NodeCoord{1, 0})},
     };
     program.set_program_run_args(params);
-    distributed::EnqueueMeshWorkload(this->device().mesh_command_queue(), workload, /*blocking=*/true);
+    distributed::EnqueueMeshWorkload(this->device().mesh_command_queue(0), workload, /*blocking=*/true);
 
     std::vector<uint32_t> left_slots(per_half), right_slots(per_half);
     for (uint32_t i = 0; i < per_half; ++i) {
@@ -607,7 +607,7 @@ TEST_F(UnitMeshAnyDispatchFixture, CoordinatorWorkerSlotReuseOnDevice) {
     program.set_program_run_args(params);
     distributed::MeshWorkload coord_worker_workload;
     coord_worker_workload.add_program(distributed::MeshCoordinateRange(this->device().shape()), std::move(program));
-    distributed::EnqueueMeshWorkload(this->device().mesh_command_queue(), coord_worker_workload, /*blocking=*/true);
+    distributed::EnqueueMeshWorkload(this->device().mesh_command_queue(0), coord_worker_workload, /*blocking=*/true);
 
     expect_touch_results(
         this->device(),
@@ -703,7 +703,7 @@ TEST_F(UnitMeshAnyDispatchFixture, CoordinatorWorkerGappedSlotsOnDevice) {
     program.set_program_run_args(params);
     distributed::MeshWorkload coord_worker_workload;
     coord_worker_workload.add_program(distributed::MeshCoordinateRange(this->device().shape()), std::move(program));
-    distributed::EnqueueMeshWorkload(this->device().mesh_command_queue(), coord_worker_workload, /*blocking=*/true);
+    distributed::EnqueueMeshWorkload(this->device().mesh_command_queue(0), coord_worker_workload, /*blocking=*/true);
 
     // Coordinator: slots 0 (coord-only) and 3 (wide); 1 and 2 unused.
     expect_touch_results(

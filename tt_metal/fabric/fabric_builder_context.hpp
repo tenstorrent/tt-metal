@@ -4,7 +4,9 @@
 
 #pragma once
 
+#include <internal/fabric/inter_domain.hpp>
 #include <tt-metalium/experimental/fabric/fabric_types.hpp>
+#include <tt-metalium/experimental/fabric/mesh_graph.hpp>
 #include <tt-umd/types/cluster_descriptor_types.hpp>  // ChipId
 #include "erisc_datamover_builder.hpp"
 #include "tt_metal/fabric/builder/fabric_stream_assignment.hpp"
@@ -54,6 +56,8 @@ struct IntermeshVCConfig {
     bool requires_vc1_full_mesh = false;            // True if VC1 needed throughout mesh (not just edges)
     bool requires_vc1_mesh_pass_through = false;    // True if VC1 must support inter-mesh pass-through
     bool requires_vc2 = false;                      // True if VC2 needed (Blackhole + 2D + no UDM/mux)
+    bool requires_host_rdma = false;                // TT_METAL_ENABLE_FABRIC_HOST_RDMA=1 to enable
+    bool vc2_forwards = false;
     // TT_METAL_FABRIC_DISABLE_INTERMESH_VC=1: inter-mesh traffic lands on VC0 and goes only N or S from the
     // landing chip. Deadlock-free only for traffic that cannot form a buffer cycle across meshes.
     bool intermesh_vc_disabled = false;
@@ -102,6 +106,10 @@ struct IntermeshVCConfig {
     // interface array (their own VC1 steps are compiled out — see vc1_serviced_for).
     bool vc0_crossover_to_vc1_for(bool is_inter_mesh) const { return is_inter_mesh && requires_vc1_full_mesh; }
 };
+
+// True when some pair of meshes is more than one inter-mesh hop apart. A direct neighbor is one hop, so
+// traffic between those two meshes does not cross a third. Edges are treated as undirected.
+bool intermesh_graph_exceeds_one_hop(const InterMeshConnectivity& connectivity);
 
 /**
  * FabricBuilderContext
@@ -193,6 +201,12 @@ public:
         return router_channel_layouts_.peer(node, eth_chan);
     }
 
+    // ============ Inter-domain ============
+    void set_inter_domain_ports(std::vector<internal::InterDomainPort> ports) {
+        inter_domain_ports_ = std::move(ports);
+    }
+    const std::vector<internal::InterDomainPort>& get_inter_domain_ports() const { return inter_domain_ports_; }
+
     // ============ Diagnostic Buffer Map ============
     /** Returns the diagnostic buffer locations for all routers.
      *  The layout is identical across all router cores in the fabric. */
@@ -215,6 +229,7 @@ public:
     bool requires_intermesh_vc_full_mesh() const { return intermesh_vc_config_.requires_vc1_full_mesh; }
     bool requires_intermesh_vc_mesh_pass_through() const { return intermesh_vc_config_.requires_vc1_mesh_pass_through; }
     bool requires_vc2() const { return intermesh_vc_config_.requires_vc2; }
+    bool requires_host_rdma() const { return intermesh_vc_config_.requires_host_rdma; }
 
 private:
 
@@ -259,6 +274,8 @@ private:
     std::vector<uint32_t> num_initialized_routers_;
 
     RouterChannelLayouts router_channel_layouts_;
+
+    std::vector<internal::InterDomainPort> inter_domain_ports_;
 
     // Helper to create EDM config with given options
     std::unique_ptr<FabricEriscDatamoverConfig> create_edm_config(

@@ -8,20 +8,22 @@
 #include <string>
 #include <vector>
 
-#include <tt-metalium/circular_buffer_config.hpp>
-#include <tt-metalium/constants.hpp>
-#include <tt-metalium/hal.hpp>
-#include <tt-metalium/host_api.hpp>
-#include <tt-metalium/kernel_types.hpp>
-#include <tt-metalium/math.hpp>
-#include <tt-metalium/program_descriptors.hpp>
-#include <tt-metalium/tensor_accessor_args.hpp>
-#include <tt-metalium/work_split.hpp>
+#include <tt-metalium/memory/buffer/mesh_buffer.hpp>
+#include <tt-metalium/workload/legacy/circular_buffer_config.hpp>
+#include <tt-metalium/data_formats/tile_constants.hpp>
+#include <tt-metalium/experimental/mesh_device_properties.hpp>
+#include <tt-metalium/workload/legacy/host_api.hpp>
+#include <tt-metalium/workload/legacy/kernel_types.hpp>
+#include <tt-metalium/utils/math.hpp>
+#include <tt-metalium/workload/legacy/program_descriptors.hpp>
+#include <tt-metalium/workload/legacy/tensor_accessor_args.hpp>
+#include <tt-metalium/utils/work_split.hpp>
 #include "hostdevcommon/kernel_structs.h"
 
 #include "fused_msda_device_operation.hpp"
 #include "ttnn/operations/experimental/fused_msda/device/kernels/msda_tiled_geometry.hpp"
 #include "ttnn/operations/experimental/fused_msda/device/kernels/msda_work_list.hpp"
+#include "ttnn/operations/experimental/fused_msda/device/kernels/msda_value_layout.hpp"
 
 namespace ttnn::operations::experimental::fused_msda {
 
@@ -31,13 +33,14 @@ namespace {
 
 constexpr std::string_view kKernelDir = "ttnn/cpp/ttnn/operations/experimental/fused_msda/device/kernels/";
 
-uint32_t buffer_alignment(BufferType buffer_type) {
-    return buffer_type == BufferType::DRAM ? tt::tt_metal::hal::get_dram_alignment()
-                                           : tt::tt_metal::hal::get_l1_alignment();
+uint32_t aligned_page_size(
+    const tt::tt_metal::distributed::MeshDevice& device, uint32_t raw_bytes, BufferType buffer_type) {
+    // Takes the buffer type rather than a tensor: the L1 fit check plans value's CBs for L1 before value moves there.
+    return tt::align(raw_bytes, tt::tt_metal::experimental::get_device_properties(device).alignment(buffer_type));
 }
 
-uint32_t aligned_page_size(uint32_t raw_bytes, BufferType buffer_type) {
-    return tt::round_up(raw_bytes, buffer_alignment(buffer_type));
+uint32_t aligned_page_size(const Tensor& tensor, uint32_t raw_bytes) {
+    return tt::align(raw_bytes, tensor.mesh_buffer().alignment());
 }
 
 // One unit of work: up to 32 consecutive queries of a single (batch, head).
@@ -156,6 +159,9 @@ AxisConstants axis_constants(uint32_t extent, bool align_corners, bool grid_spac
 constexpr uint32_t kGeomCbPages = 4;    // reader -> compute operand tiles
 constexpr uint32_t kCornerCbPages = 3;  // compute -> reader corner words
 constexpr uint32_t kScalarCbPages = 8;  // two points of four corners each
+// The geometry reserves a point's four scalar pages in one reservation, which
+// must not wrap the CB.
+static_assert(kScalarCbPages >= 8 && kScalarCbPages % 4 == 0);
 constexpr uint32_t kInputCbGroups = 8;  // ditto, in corner groups of n_d_tiles
 // The tiled geometry's depths are in msda_tiled_geometry.hpp, which the
 // kernels read too.
@@ -450,14 +456,15 @@ MSDACircularBufferPlan derive_circular_buffer_plan(
         (s.weights_packed ? s.num_levels * s.num_points : s.num_points) * attn.element_size();
     const uint32_t loc_stick_raw = (s.locations_packed ? s.num_levels * s.num_points * 2u : 2u) * loc.element_size();
 
-    const uint32_t value_stick_aligned = aligned_page_size(value_stick_raw, value_buffer_type);
-    const uint32_t attn_stick_aligned = aligned_page_size(attn_stick_raw, attn.buffer()->buffer_type());
-    const uint32_t loc_stick_aligned = aligned_page_size(loc_stick_raw, loc.buffer()->buffer_type());
+    const auto& device = *value.device();
+    const uint32_t value_stick_aligned = aligned_page_size(device, value_stick_raw, value_buffer_type);
+    const uint32_t attn_stick_aligned = aligned_page_size(attn, attn_stick_raw);
+    const uint32_t loc_stick_aligned = aligned_page_size(loc, loc_stick_raw);
 
     uint32_t ref_stick_aligned = 0;
     if (attrs.from_offsets) {
         const auto& ref = *args.reference_points;
-        ref_stick_aligned = aligned_page_size(2u * ref.element_size(), ref.buffer()->buffer_type());
+        ref_stick_aligned = aligned_page_size(ref, 2u * ref.element_size());
     }
 
     const auto data_format = datatype_to_dataformat_converter(DataType::BFLOAT16);
@@ -552,13 +559,14 @@ MSDACircularBufferPlan derive_circular_buffer_plan(
         push(gather_mailbox_cb, 1, kGatherMailboxNbytes, tt::DataFormat::UInt32);
     }
     if (attrs.device_valid_counts) {
-        const uint32_t counts_page =
-            tt::round_up(s.batch * static_cast<uint32_t>(sizeof(uint32_t)), tt::tt_metal::hal::get_l1_alignment());
+        const uint32_t l1_alignment =
+            tt::tt_metal::experimental::get_device_properties(device).node_local_mem_alignment();
+        const uint32_t counts_page = tt::align(s.batch * static_cast<uint32_t>(sizeof(uint32_t)), l1_alignment);
         push(reader_counts_cb, 1, counts_page, tt::DataFormat::UInt32);
         push(writer_counts_cb, 1, counts_page, tt::DataFormat::UInt32);
         // UInt32: compute reads the count with read_tile_value, whose indexing
         // follows the CB format; a float format would misread the raw word.
-        push(tile_count_cb, 1, tt::tt_metal::hal::get_l1_alignment(), tt::DataFormat::UInt32);
+        push(tile_count_cb, 1, l1_alignment, tt::DataFormat::UInt32);
     }
     return plan;
 }
@@ -597,13 +605,12 @@ ProgramDescriptor FusedMSDAOperation::ProgramFactory::create_descriptor(
     const uint32_t value_stick_aligned = page_size_for_cb(cb_plan, value_scratch_cb);
     // Not read back from the plan: the tiled geometry allocates no attn / offset
     // arena, but its reader still reads sticks of these sizes.
-    const uint32_t attn_stick_aligned = aligned_page_size(
-        (s.weights_packed ? s.num_levels * s.num_points : s.num_points) * attn.element_size(),
-        attn.buffer()->buffer_type());
-    const uint32_t loc_stick_aligned = aligned_page_size(
-        (s.locations_packed ? s.num_levels * s.num_points * 2u : 2u) * loc.element_size(), loc.buffer()->buffer_type());
+    const uint32_t attn_stick_aligned =
+        aligned_page_size(attn, (s.weights_packed ? s.num_levels * s.num_points : s.num_points) * attn.element_size());
+    const uint32_t loc_stick_aligned =
+        aligned_page_size(loc, (s.locations_packed ? s.num_levels * s.num_points * 2u : 2u) * loc.element_size());
     const uint32_t ref_stick_aligned = attrs.from_offsets ? page_size_for_cb(cb_plan, ref_scratch_cb) : 0;
-    const uint32_t output_page_aligned = aligned_page_size(output_page_raw, output.buffer()->buffer_type());
+    const uint32_t output_page_aligned = aligned_page_size(output, output_page_raw);
 
     // Packed value stores the heads back to back in one (b, s) page, so head h
     // is read at byte offset h * D * elem_size, which must be a multiple of
@@ -612,13 +619,23 @@ ProgramDescriptor FusedMSDAOperation::ProgramFactory::create_descriptor(
     // derive_shapes on a DRAM value it has yet to stage in L1. The writer's
     // per-head output offsets need only the NoC write alignment, which
     // writer_msda.cpp static_asserts.
-    if (s.num_heads > 1 && s.value_packed) {
+    if (s.num_heads > 1 && s.value_layout == ValueLayout::Packed) {
         TT_FATAL(
             value_stick_aligned == value_stick_raw,
             "fused_msda: packed value (B, S, H*D) reads head h at byte offset h * {} B, which must be a multiple "
             "of value's {} B buffer alignment; pass value as (B, S, H, D) or place it in L1",
             value_stick_raw,
-            buffer_alignment(value.buffer()->buffer_type()));
+            value.mesh_buffer().alignment());
+    }
+    if (s.value_layout == ValueLayout::HeadMajor) {
+        // Keys sit back to back inside a page, so a key's read starts at a
+        // multiple of the raw stick: that has to be a legal NoC source address.
+        TT_FATAL(
+            value_stick_aligned == value_stick_raw,
+            "fused_msda: head-major value stores keys back to back, so each key's D*2 = {} B must be a multiple of "
+            "value's {} B buffer alignment; place value in L1, or pass it as (B, S, H, D)",
+            value_stick_raw,
+            value.mesh_buffer().alignment());
     }
 
     // ---- circular buffers (see README.md §6) ----
@@ -654,6 +671,8 @@ ProgramDescriptor FusedMSDAOperation::ProgramFactory::create_descriptor(
             .id = gather_done_sem, .core_type = tt::CoreType::WORKER, .core_ranges = all_cores, .initial_value = 0});
     }
 
+    const auto value_layout = static_cast<uint32_t>(s.value_layout);
+
     // ---- reader ----
     // Compile-time arg order is fixed by fused_msda_reader_common.hpp; both
     // readers read the same indices.
@@ -677,9 +696,10 @@ ProgramDescriptor FusedMSDAOperation::ProgramFactory::create_descriptor(
         static_cast<uint32_t>(s.locations_packed),
         static_cast<uint32_t>(s.weights_packed),
         static_cast<uint32_t>(attrs.reference_mode == MSDAReferenceMode::Level ? 0 : 1),
-        static_cast<uint32_t>(s.value_packed),
+        value_layout,
         // Must match the tensor's DRAM page size, not the D-wide scratch stick.
-        // Packed value is one (B, S) stick of H*D; canonical is one (B, S, H) stick of D.
+        // Packed value is one (B, S) stick of H*D; canonical is one (B, S, H) stick of D; head-major is
+        // 32 keys of one head.
         static_cast<uint32_t>(value.buffer()->page_size()),
         static_cast<uint32_t>(attrs.from_offsets),
         geom_x_cb,
@@ -807,7 +827,7 @@ ProgramDescriptor FusedMSDAOperation::ProgramFactory::create_descriptor(
         s.num_levels * s.num_points,
         s.num_heads,
         s.num_keys,
-        static_cast<uint32_t>(s.value_packed),
+        value_layout,
         value_stick_aligned,
         static_cast<uint32_t>(value.buffer()->page_size()),
     };

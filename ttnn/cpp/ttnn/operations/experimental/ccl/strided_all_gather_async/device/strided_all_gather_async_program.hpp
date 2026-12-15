@@ -8,8 +8,8 @@
 #include <optional>
 #include <vector>
 
-#include <tt-metalium/mesh_coord.hpp>
-#include <tt-metalium/program_descriptors.hpp>
+#include <tt-metalium/vocabulary/mesh_coord.hpp>
+#include <tt-metalium/workload/legacy/program_descriptors.hpp>
 
 #include "strided_all_gather_async_device_operation_types.hpp"
 #include "ttnn/device_operation.hpp"
@@ -58,7 +58,8 @@ void strided_all_gather_async_minimal_default_helper(
     std::optional<uint32_t> mm_block_ht,
     std::optional<uint32_t> mm_block_wt,
     CoreCoord core_grid_offset = CoreCoord(0, 0),
-    MMSignalAggregatorMode mm_signal_aggregator_mode = MMSignalAggregatorMode::Auto);
+    MMSignalAggregatorMode mm_signal_aggregator_mode = MMSignalAggregatorMode::Auto,
+    bool transposed_input = false);
 
 // Cache-hit patch for a program built by strided_all_gather_async_minimal_default_helper starting at
 // `first_kernel_index`: rewrites the input/output addresses and every caller-supplied semaphore address

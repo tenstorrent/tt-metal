@@ -6,8 +6,8 @@
 #include <cstdint>
 #include <string>
 
-#include <tt-metalium/core_coord.hpp>
-#include <tt-metalium/program_descriptors.hpp>
+#include <tt-metalium/vocabulary/core_coord.hpp>
+#include <tt-metalium/workload/legacy/program_descriptors.hpp>
 #include "ttnn/tensor/tensor.hpp"
 
 namespace ttnn::operations::experimental::deepseek_prefill::hybrid_routed_expert_ffn {
@@ -86,6 +86,7 @@ struct MergeReport {
 // weights_from_table). The merge gives it an L1 page past both halves' buffers and hands the
 // reader its address; see kernels/hybrid_weight_table.hpp.
 tt::tt_metal::ProgramDescriptor merge_halves(
+    const tt::tt_metal::distributed::MeshDevice& device,
     tt::tt_metal::ProgramDescriptor fused,
     tt::tt_metal::ProgramDescriptor unified,
     const MergedKernelSources& sources,
