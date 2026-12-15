@@ -102,6 +102,9 @@ inline void router_topk_key() {
 // construct the key in one pass, leaving the unmodified score in tile 0.
 template <uint32_t id_mask>
 inline void router_biased_key(uint32_t tile) {
+    // The lane supplies bits 0-1, the vector supplies bits 2-4, and the tile
+    // supplies the remaining bits. No generated ID extends into the score.
+    static_assert(expert_tiles * 32 <= id_mask + 1);
     TOPK_SFPENCC_ALL_LANES_ON();
     const sfpi::vUInt id_bits = id_mask;
     const sfpi::vUInt score_bits = ~id_bits;
@@ -112,7 +115,7 @@ inline void router_biased_key(uint32_t tile) {
         sfpi::vFloat bias = sfpi::dst_reg[2 * kRouterVectorsPerTile];
         sfpi::vUInt score = sfpi::as<sfpi::vUInt>(weight + bias);
         sfpi::vUInt id = row + (vector / 16 * 16 + vector % 8 / 2 * 4);
-        sfpi::dst_reg[kRouterVectorsPerTile].mode<sfpi::DataLayout::U32>() = (score & score_bits) | (id & id_bits);
+        sfpi::dst_reg[kRouterVectorsPerTile].mode<sfpi::DataLayout::U32>() = (score & score_bits) | id;
         sfpi::dst_reg++;
     }
 }
@@ -335,10 +338,12 @@ void process_row_block(const RouterComputeArgs& args) {
                     sigmoid_tile_init();
                     sigmoid_tile(0);
 #endif
+                    // The output-owner path copies only FP32 tiles. The SFPU
+                    // operations above leave the logits copy setup intact.
                     if constexpr (!owner_down) {
                         reconfig_data_format_srca(remote_sources ? cb_arrivals : cb_logits, cb_bias);
+                        copy_init(cb_bias);
                     }
-                    copy_init(cb_bias);
                     copy_tile(cb_bias, tile, 2);
                     if constexpr (owner_down) {
                         MATH((_llk_math_eltwise_unary_sfpu_params_(
