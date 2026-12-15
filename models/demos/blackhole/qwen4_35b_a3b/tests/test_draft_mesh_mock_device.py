@@ -32,7 +32,10 @@ PY = os.environ.get("PY", "/home/ttuser/ssinghal/main/tt-metal/python_env/bin/py
 
 # the bare ``ttnn.to_torch(`` calls that are fine: place.py (Single.read, Mesh.read of ONE device tensor, read_ranks per device), mesh.py (the ViewRank stand-in branch of ``_read_topk``: one device).
 # (``DraftOutput``'s default reader ``ttnn.to_torch`` is a reference, not a call: ``LockstepDrafter.step`` always passes ``place.read``)
-ALLOWED = {"place.py": 3, "mesh.py": 2}
+ALLOWED = {
+    "place.py": 4,
+    "mesh.py": 2,
+}  # place.py: Single.read, Mesh.read, Mesh.read_ranks (the composer read + the QWEN4_DRAFT_READ=each loop)
 
 
 def test_no_bare_to_torch_in_the_draft_package():

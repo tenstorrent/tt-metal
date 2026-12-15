@@ -1,0 +1,117 @@
+Found 3 device buffer(s) still alive before trace replay. These will be corrupted on replay.
+Buffer 90478 [op: ttnn.allocate_tensor_on_device]
+  allocated at:
+  File "/home/ttuser/ssinghal/wt/qwen4_wide_g2b/models/demos/blackhole/qwen4_35b_a3b/tests/perf/wide/g2_run.py", line 809, in <module>
+    sys.exit(main())
+  File "/home/ttuser/ssinghal/wt/qwen4_wide_g2b/models/demos/blackhole/qwen4_35b_a3b/tests/perf/wide/g2_run.py", line 805, in main
+    return run(parse(sys.argv[1:] if argv is None else argv))
+  File "/home/ttuser/ssinghal/wt/qwen4_wide_g2b/models/demos/blackhole/qwen4_35b_a3b/tests/perf/wide/g2_run.py", line 785, in run
+    return run_batches(model, loop, batches, a, ti, rec, W)
+  File "/home/ttuser/ssinghal/wt/qwen4_wide_g2b/models/demos/blackhole/qwen4_35b_a3b/tests/perf/wide/g2_run.py", line 504, in run_batches
+    res = model.generate_wide(b["prompts"], a.new_tokens, width=W, draft_hook=loop.hook, on_round=loop.on_round)
+  File "/home/ttuser/ssinghal/wt/qwen4_wide_g2b/models/demos/blackhole/qwen4_35b_a3b/ttnn/mtp_wide.py", line 922, in generate_wide
+    ro, ctx_after = self.round(x, d, pos, width=w)
+  File "/home/ttuser/ssinghal/wt/qwen4_wide_g2b/models/demos/blackhole/qwen4_35b_a3b/tests/perf/wide/g2_run.py", line 184, in _round
+    out = self._orig["round"](x, d, pos, width=width)
+  File "/home/ttuser/ssinghal/wt/qwen4_wide_g2b/models/demos/blackhole/qwen4_35b_a3b/ttnn/mtp_wide.py", line 755, in round
+    h = self.launch_wide(x, d, pos, width=width)
+  File "/home/ttuser/ssinghal/wt/qwen4_wide_g2b/models/demos/blackhole/qwen4_35b_a3b/ttnn/mtp_wide.py", line 691, in launch_wide
+    flags = [self._run_stage(st, ctx)[1] for st in self.stages]
+  File "/home/ttuser/ssinghal/wt/qwen4_wide_g2b/models/demos/blackhole/qwen4_35b_a3b/ttnn/mtp_v2.py", line 845, in _run_stage
+    return super()._run_stage(st, ctx)
+  File "/home/ttuser/ssinghal/wt/qwen4_wide_g2b/models/demos/blackhole/qwen4_35b_a3b/ttnn/model.py", line 712, in _run_stage
+    self._drive(self._stage_body(st, ctx))  # eager: compile + a real step
+  File "/home/ttuser/ssinghal/wt/qwen4_wide_g2b/models/demos/blackhole/qwen4_35b_a3b/ttnn/model.py", line 677, in _drive
+    seam = gen.send(self._hook(seam))
+  File "/home/ttuser/ssinghal/wt/qwen4_wide_g2b/models/demos/blackhole/qwen4_35b_a3b/ttnn/model.py", line 671, in _hook
+    return self.hooks.candidate_gather(seam.payload, seam)
+  File "/home/ttuser/ssinghal/wt/qwen4_wide_g2b/models/demos/blackhole/qwen4_35b_a3b/ttnn/model.py", line 483, in candidate_gather
+    return ttnn.all_gather(candidates, dim=3, cluster_axis=self.axis, topology=self.topology)
+Buffer 90660 [op: ttnn.allocate_tensor_on_device]
+  allocated at:
+  File "/home/ttuser/ssinghal/wt/qwen4_wide_g2b/models/demos/blackhole/qwen4_35b_a3b/tests/perf/wide/g2_run.py", line 809, in <module>
+    sys.exit(main())
+  File "/home/ttuser/ssinghal/wt/qwen4_wide_g2b/models/demos/blackhole/qwen4_35b_a3b/tests/perf/wide/g2_run.py", line 805, in main
+    return run(parse(sys.argv[1:] if argv is None else argv))
+  File "/home/ttuser/ssinghal/wt/qwen4_wide_g2b/models/demos/blackhole/qwen4_35b_a3b/tests/perf/wide/g2_run.py", line 785, in run
+    return run_batches(model, loop, batches, a, ti, rec, W)
+  File "/home/ttuser/ssinghal/wt/qwen4_wide_g2b/models/demos/blackhole/qwen4_35b_a3b/tests/perf/wide/g2_run.py", line 504, in run_batches
+    res = model.generate_wide(b["prompts"], a.new_tokens, width=W, draft_hook=loop.hook, on_round=loop.on_round)
+  File "/home/ttuser/ssinghal/wt/qwen4_wide_g2b/models/demos/blackhole/qwen4_35b_a3b/ttnn/mtp_wide.py", line 922, in generate_wide
+    ro, ctx_after = self.round(x, d, pos, width=w)
+  File "/home/ttuser/ssinghal/wt/qwen4_wide_g2b/models/demos/blackhole/qwen4_35b_a3b/tests/perf/wide/g2_run.py", line 184, in _round
+    out = self._orig["round"](x, d, pos, width=width)
+  File "/home/ttuser/ssinghal/wt/qwen4_wide_g2b/models/demos/blackhole/qwen4_35b_a3b/ttnn/mtp_wide.py", line 755, in round
+    h = self.launch_wide(x, d, pos, width=width)
+  File "/home/ttuser/ssinghal/wt/qwen4_wide_g2b/models/demos/blackhole/qwen4_35b_a3b/ttnn/mtp_wide.py", line 691, in launch_wide
+    flags = [self._run_stage(st, ctx)[1] for st in self.stages]
+  File "/home/ttuser/ssinghal/wt/qwen4_wide_g2b/models/demos/blackhole/qwen4_35b_a3b/ttnn/mtp_v2.py", line 845, in _run_stage
+    return super()._run_stage(st, ctx)
+  File "/home/ttuser/ssinghal/wt/qwen4_wide_g2b/models/demos/blackhole/qwen4_35b_a3b/ttnn/model.py", line 721, in _run_stage
+    handle, _ = self.driver.capture(lambda: self._drive(self._stage_body(st, ctx)))
+  File "/home/ttuser/ssinghal/wt/qwen4_wide_g2b/models/demos/blackhole/qwen4_35b_a3b/ttnn/model.py", line 498, in capture
+    out = fn()
+  File "/home/ttuser/ssinghal/wt/qwen4_wide_g2b/models/demos/blackhole/qwen4_35b_a3b/ttnn/model.py", line 721, in <lambda>
+    handle, _ = self.driver.capture(lambda: self._drive(self._stage_body(st, ctx)))
+  File "/home/ttuser/ssinghal/wt/qwen4_wide_g2b/models/demos/blackhole/qwen4_35b_a3b/ttnn/model.py", line 677, in _drive
+    seam = gen.send(self._hook(seam))
+  File "/home/ttuser/ssinghal/wt/qwen4_wide_g2b/models/demos/blackhole/qwen4_35b_a3b/ttnn/mtp_wide.py", line 557, in _stage_body
+    R = chain.write(layer, "mlp", reduced, R, coef)
+  File "/home/ttuser/ssinghal/wt/qwen4_wide_g2b/models/demos/blackhole/qwen4_35b_a3b/ttnn/hc_chain.py", line 41, in write
+    return layer.hc_write(which, reduced, R, coef)
+  File "/home/ttuser/ssinghal/wt/qwen4_wide_g2b/models/demos/blackhole/qwen4_35b_a3b/ttnn/model_build.py", line 643, in hc_write
+    return self.hc[which].write(
+  File "/home/ttuser/ssinghal/wt/qwen4_wide_g2b/models/demos/blackhole/qwen4_35b_a3b/ttnn/layer.py", line 160, in write
+    return gr_write(block_output, residual, coef, memory_config=memory_config)
+  File "/home/ttuser/ssinghal/wt/qwen4_wide_g2b/models/demos/blackhole/qwen4_35b_a3b/ttnn/fused/gr_write/__init__.py", line 164, in gr_write
+    output = fp.allocate((1, BRANCHES, rows, HIDDEN), BF16, ttnn.TILE_LAYOUT, mesh, memory_config)
+  File "/home/ttuser/ssinghal/wt/qwen4_wide_g2b/models/demos/blackhole/qwen4_35b_a3b/ttnn/fused/hc_program.py", line 235, in allocate
+    return ttnn.allocate_tensor_on_device(ttnn.Shape(list(shape)), dtype, layout, mesh, memory_config)
+Buffer 90700 [op: ttnn.allocate_tensor_on_device]
+  allocated at:
+  File "/home/ttuser/ssinghal/wt/qwen4_wide_g2b/models/demos/blackhole/qwen4_35b_a3b/tests/perf/wide/g2_run.py", line 809, in <module>
+    sys.exit(main())
+  File "/home/ttuser/ssinghal/wt/qwen4_wide_g2b/models/demos/blackhole/qwen4_35b_a3b/tests/perf/wide/g2_run.py", line 805, in main
+    return run(parse(sys.argv[1:] if argv is None else argv))
+  File "/home/ttuser/ssinghal/wt/qwen4_wide_g2b/models/demos/blackhole/qwen4_35b_a3b/tests/perf/wide/g2_run.py", line 785, in run
+    return run_batches(model, loop, batches, a, ti, rec, W)
+  File "/home/ttuser/ssinghal/wt/qwen4_wide_g2b/models/demos/blackhole/qwen4_35b_a3b/tests/perf/wide/g2_run.py", line 504, in run_batches
+    res = model.generate_wide(b["prompts"], a.new_tokens, width=W, draft_hook=loop.hook, on_round=loop.on_round)
+  File "/home/ttuser/ssinghal/wt/qwen4_wide_g2b/models/demos/blackhole/qwen4_35b_a3b/ttnn/mtp_wide.py", line 922, in generate_wide
+    ro, ctx_after = self.round(x, d, pos, width=w)
+  File "/home/ttuser/ssinghal/wt/qwen4_wide_g2b/models/demos/blackhole/qwen4_35b_a3b/tests/perf/wide/g2_run.py", line 184, in _round
+    out = self._orig["round"](x, d, pos, width=width)
+  File "/home/ttuser/ssinghal/wt/qwen4_wide_g2b/models/demos/blackhole/qwen4_35b_a3b/ttnn/mtp_wide.py", line 755, in round
+    h = self.launch_wide(x, d, pos, width=width)
+  File "/home/ttuser/ssinghal/wt/qwen4_wide_g2b/models/demos/blackhole/qwen4_35b_a3b/ttnn/mtp_wide.py", line 691, in launch_wide
+    flags = [self._run_stage(st, ctx)[1] for st in self.stages]
+  File "/home/ttuser/ssinghal/wt/qwen4_wide_g2b/models/demos/blackhole/qwen4_35b_a3b/ttnn/mtp_v2.py", line 845, in _run_stage
+    return super()._run_stage(st, ctx)
+  File "/home/ttuser/ssinghal/wt/qwen4_wide_g2b/models/demos/blackhole/qwen4_35b_a3b/ttnn/model.py", line 721, in _run_stage
+    handle, _ = self.driver.capture(lambda: self._drive(self._stage_body(st, ctx)))
+  File "/home/ttuser/ssinghal/wt/qwen4_wide_g2b/models/demos/blackhole/qwen4_35b_a3b/ttnn/model.py", line 498, in capture
+    out = fn()
+  File "/home/ttuser/ssinghal/wt/qwen4_wide_g2b/models/demos/blackhole/qwen4_35b_a3b/ttnn/model.py", line 721, in <lambda>
+    handle, _ = self.driver.capture(lambda: self._drive(self._stage_body(st, ctx)))
+  File "/home/ttuser/ssinghal/wt/qwen4_wide_g2b/models/demos/blackhole/qwen4_35b_a3b/ttnn/model.py", line 677, in _drive
+    seam = gen.send(self._hook(seam))
+  File "/home/ttuser/ssinghal/wt/qwen4_wide_g2b/models/demos/blackhole/qwen4_35b_a3b/ttnn/model.py", line 671, in _hook
+    return self.hooks.candidate_gather(seam.payload, seam)
+  File "/home/ttuser/ssinghal/wt/qwen4_wide_g2b/models/demos/blackhole/qwen4_35b_a3b/ttnn/model.py", line 483, in candidate_gather
+    return ttnn.all_gather(candidates, dim=3, cluster_axis=self.axis, topology=self.topology)
+
+--- Python referrer analysis ---
+
+[scan stats] threads=1, frames=14, locals=204, objects_traversed=14969, tensors_seen=496, uid_ok=495, uid_none=1, uid_exc=0, matched=3
+[buffer IDs seen (493 unique)] [419, 425, 430, 435, 440, 445, 450, 455, 465, 470, 475, 480, 485, 490, 495, 500, 505, 510, 515, 520, 525, 530, 535, 540, 1095, 1100, 1105, 1110, 1115, 1120]
+[looking for IDs (3)] [90478, 90660, 90700]...
+
+Buffer 90478: found in 1 Python reference(s)
+  'self._cand', shape=Shape([1, 1, 32, 64])
+
+Buffer 90660: found in 1 Python reference(s)
+  'self.R_head', shape=Shape([1, 4, 32, 2048])
+
+Buffer 90700: found in 1 Python reference(s)
+  'self._traces[('B', 8, None)][1]', shape=Shape([1, 1, 32, 64])
+Use ttnn.tools.trace_allocation_tracker.corruptible_allocation_scope() for acknowledged-corruptible tensors, or ensure temporary tensors are freed before replay.

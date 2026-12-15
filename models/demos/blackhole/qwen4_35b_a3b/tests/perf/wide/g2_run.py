@@ -447,6 +447,22 @@ def draft_warm(a, batches, W: int) -> int:
     return pre + DRAFT_WARM_DECODE
 
 
+def tracker_lines(say):
+    """TT_METAL_TRACE_ALLOC_TRACKING=1 (``draft.trackernotes``): the hazards (drafter-owned buffers alive at a replay, anything alive at a drafter replay but the model's by-design holders) and the model's own known post-capture buffers, with
+    the allocating op / code site / holding names. Printed even when the run dies (the first lines of the log tell WHICH tensor).
+    """
+    from models.demos.blackhole.qwen4_35b_a3b.ttnn.draft import trackernotes
+
+    n = trackernotes.NOTES
+    if not n.installed:
+        return
+    say(f"TRACKER flagged replays {n.flagged} hazard_replays {n.hazard_replays}")
+    for line in n.hazards(6):
+        say(f"TRACKER HAZARD {line}")
+    for line in n.known():
+        say(f"TRACKER known (verify model, by design) {line}")
+
+
 def build_mesh(model, mesh, a, K, say):
     """The MESH drafter (see the module docstring): ``MeshDrafter`` of the real draft on the model's own ring mesh. ``a.drafter_embed`` = ``model`` shares ``model.parts.emb.table`` (replicated bf16 [vocab, hidden] on every chip),
     ``own`` uploads a private replicated table. Returns (drafter, mesh, cfg); the taps are ``model.taps.slots`` as they are.
@@ -574,7 +590,7 @@ def run_batches(model, loop, batches, a, ti, rec, W) -> int:
         else ""
     )
     rec(ev="verdict", draft_split_ms=split, drafter=getattr(a, "drafter", "lockstep"), pooled=tot, projection=proj, al_gate=a.al_gate, al_ok=al_ok, tokens_ok=None if not ti_ok else not gate_bad, token_gate="info" if info else "hard",
-        ids_ref_ok=ids_ok, ids_ref_prompts=len(ids_cmp), trace_error=getattr(drafter, "trace_error", None), trace_unsafe=list(getattr(drafter, "trace_unsafe", (0, []))), traces_live=getattr(drafter, "traces_live", None),
+        ids_ref_ok=ids_ok, ids_ref_prompts=len(ids_cmp), trace_error=getattr(drafter, "trace_error", None), trace_unsafe=list(getattr(drafter, "trace_unsafe", (0, []))), trace_known=list(getattr(drafter, "trace_known", [])), traces_live=getattr(drafter, "traces_live", None),
         line=f"G2 {'PASS' if al_ok and not fail_tokens else 'FAIL'}: pooled AL {tot.get('al')} (gate >= {a.al_gate}) on {len(batches)} quartets ({','.join(kinds) or 'all'}), ring={a.ring}, "
         f"round {tot.get('loop_ms')} ms = verify {tot.get('verify_ms')} + commit {tot.get('commit_ms')} + draft {tot.get('draft_ms')} ({'mesh drafter: D' if getattr(a, 'drafter', 'lockstep') == 'mesh' else 'serial lockstep'}) + host {tot.get('host_ms')}, tok/s/user {tot.get('tok_s_user')}; "
         f"tokens vs TI arm A/B: {'n/a (no arm files)' if not ti_ok else (('DIFFER (informational)' if info else 'FAIL') if gate_bad else 'equal')}"
@@ -782,7 +798,10 @@ def run(a) -> int:
             feed = SubmeshTapsFeed(model.taps, ddev, dcfg.hidden)
         sync = None if a.drafter == "mesh" or a.no_quiesce else mesh.quiesce_devices
         loop = DraftInLoop(model, drafter, K, B, ring=a.ring, taps_feed=feed, sync=sync).install()
-        return run_batches(model, loop, batches, a, ti, rec, W)
+        try:
+            return run_batches(model, loop, batches, a, ti, rec, W)
+        finally:
+            tracker_lines(say)
     finally:
         if loop is not None:
             loop.uninstall()

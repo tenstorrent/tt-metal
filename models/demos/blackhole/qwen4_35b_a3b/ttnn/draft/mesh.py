@@ -24,6 +24,7 @@ import torch
 
 import ttnn
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.dfl import iface
+from models.demos.blackhole.qwen4_35b_a3b.ttnn.draft import trackernotes
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.draft.dflash2 import DRAM, RM, TILE
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.draft.drafter import LockstepDrafter
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.draft.lockstep import (
@@ -62,7 +63,6 @@ class TraceStage:
         self.dev, self.fn, self.trace, self.warm = dev, fn, trace, warm
         self.tid = self.out = self.key = self.error = None
         self.calls = 0
-        self.unsafe, self.unsafe_n = [], 0  # the allocation tracker's reports (first two) / the replays it refused
 
     def __call__(self, *args):
         self.calls += 1
@@ -86,23 +86,18 @@ class TraceStage:
                 self.error = f"{type(e).__name__}: {msg[0][:300] if msg else ''}"
                 return self.fn(*args)
             self.tid, self.out, self.key = tid, out, key
+            trackernotes.NOTES.mine.add(
+                tid
+            )  # (TT_METAL_TRACE_ALLOC_TRACKING=1: the tracker's flags at this trace's replays are the drafter's, see ``trackernotes``)
         elif key != self.key:
             raise RuntimeError("TraceStage: the argument tensors changed since the capture (persistent buffers only)")
-        try:
-            ttnn.execute_trace(self.dev, self.tid, cq_id=0, blocking=False)
-        except RuntimeError as e:
-            # TT_METAL_TRACE_ALLOC_TRACKING=1: the tracker refuses a replay while a buffer allocated after a capture is alive. Diagnostic here: keep its report (op, allocation stack, referrers) and replay anyway.
-            if "still alive before trace replay" not in str(e):
-                raise
-            self.unsafe_n += 1
-            if len(self.unsafe) < 2:
-                self.unsafe.append(str(e))
-            getattr(ttnn, "_ttnn_execute_trace", ttnn.execute_trace)(self.dev, self.tid, cq_id=0, blocking=False)
+        ttnn.execute_trace(self.dev, self.tid, cq_id=0, blocking=False)
         return self.out
 
     def release(self):
         if self.tid is not None:
             ttnn.release_trace(self.dev, self.tid)
+            trackernotes.NOTES.mine.discard(self.tid)
             self.tid = None
 
 
@@ -165,6 +160,8 @@ class MeshDrafter(LockstepDrafter):
                 self.tkv[k] = [r.up(z16.to(torch.bfloat16)) for r in ranks]
                 self.tki[k] = [r.place.put(z16, ttnn.uint16, TILE) for r in ranks]
         self._a, self._b = {}, {}
+        if trace:
+            trackernotes.install()  # no-op unless the process runs with TT_METAL_TRACE_ALLOC_TRACKING=1
         self.prof = []  # per round: host split in ms (enqueue of A, read + merge + stage, enqueue of B)
         self.profile = False
 
@@ -204,9 +201,15 @@ class MeshDrafter(LockstepDrafter):
 
     @property
     def trace_unsafe(self):
-        """(replays the allocation tracker (TT_METAL_TRACE_ALLOC_TRACKING=1) flagged, its first reports): a live buffer allocated after a capture is overwritten by the replay. Empty without the tracker."""
-        st = list(self._a.values()) + list(self._b.values())
-        return sum(s.unsafe_n for s in st), [r for s in st for r in s.unsafe][:3]
+        """(replays with a HAZARD buffer, the first hazards as text): TT_METAL_TRACE_ALLOC_TRACKING=1 (``trackernotes``): a buffer of the drafter's code alive at any replay, or any buffer alive at a replay of the drafter's traces that
+        is not one of the verify model's by-design holders: the replay overwrites it. Each line names the allocating op, its code site and the Python names holding it. (0, []) without the tracker.
+        """
+        return trackernotes.NOTES.hazard_replays, trackernotes.NOTES.hazards(3)
+
+    @property
+    def trace_known(self):
+        """The verify model's own post-capture buffers the tracker flagged (K-H's by-design ``_cand`` / ``R_head`` / ``_traces[..]``): report only."""
+        return trackernotes.NOTES.known()
 
     def prof_summary(self, skip: int = 5):
         """Median host split (ms) of the steady rounds recorded with ``profile = True``: enqueue of A, read + merge + stage (= read_ms + cpu_ms + stage_ms), enqueue of B."""

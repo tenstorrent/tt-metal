@@ -15,6 +15,7 @@ every rank stays one plain tensor: replicated)."""
 from __future__ import annotations
 
 import dataclasses
+import os
 
 import torch
 
@@ -185,5 +186,12 @@ class Mesh(Single):
         return ttnn.to_torch(ttnn.get_device_tensors(t)[0])
 
     def read_ranks(self, t, dim):
-        """Every device's copy of ``t`` concatenated on ``dim`` (the host merge of the selector reads the top-16 of all ranks)."""
-        return torch.cat([ttnn.to_torch(d) for d in ttnn.get_device_tensors(t)], dim)
+        """Every device's copy of ``t`` concatenated on ``dim`` (the host merge of the selector reads the top-16 of all ranks). Default: one blocking read + conversion per device (4 x 2 tensors per round; the measured G-E4 path).
+        D-738 (2a) ``QWEN4_DRAFT_READ=mesh`` (OPT-IN, not yet run on silicon): ONE mesh read through the composer (the 4 shards' reads are issued together and finished once, then one host conversion): ~0.65 ms of the 3.45 ms
+        ``read_ms`` of G-E4 [E, modelled]."""
+        if os.environ.get("QWEN4_DRAFT_READ", "each") != "mesh":
+            return torch.cat([ttnn.to_torch(d) for d in ttnn.get_device_tensors(t)], dim)
+        host = ttnn.to_torch(
+            t, mesh_composer=ttnn.ConcatMeshToTensor(self.dev, dim=0)
+        )  # the repo's composer pattern (kv_pool, model_build): dim 0, then the device axis is split off
+        return torch.cat(list(host.reshape(self.n, *t.shape).unbind(0)), dim)

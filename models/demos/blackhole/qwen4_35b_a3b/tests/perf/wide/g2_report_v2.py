@@ -66,7 +66,13 @@ def report(label: str, recs: list) -> list:
     tu = v.get("trace_unsafe") or [0, []]
     lines.append(
         f"{label}: trace_error={v.get('trace_error')} trace_unsafe_replays={tu[0]} draft_split_ms={v.get('draft_split_ms')}"
-        + ("".join(f"\n{label}:   tracker: {str(r)[:400]}" for r in tu[1][:2]))
+        + ("".join(f"\n{label}:   tracker HAZARD: {str(r)[:400]}" for r in tu[1][:3]))
+        + (
+            "".join(
+                f"\n{label}:   tracker known (verify model, by design): {str(r)[:300]}"
+                for r in (v.get("trace_known") or [])[:4]
+            )
+        )
     )
     lines.append(f"{label}: {v.get('line')}")
     return lines
@@ -88,7 +94,9 @@ def smoke_check(path: str, traced: bool = False) -> int:
                 bad.append(f"trace_error {v['trace_error']}")
             tu = v.get("trace_unsafe") or [0, []]
             if tu[0]:
-                bad.append(f"{tu[0]} replay(s) flagged by the allocation tracker: {str(tu[1][:1])[:500]}")
+                bad.append(
+                    f"{tu[0]} replay(s) with a hazard buffer by the allocation tracker: {' | '.join(str(x) for x in tu[1][:3])[:900]}"
+                )
             if (v.get("traces_live") or 0) < 2:
                 bad.append(f"traces_live={v.get('traces_live')} (< 2: the traces never captured: the smoke is vacuous)")
             if v.get("ids_ref_ok") is False:

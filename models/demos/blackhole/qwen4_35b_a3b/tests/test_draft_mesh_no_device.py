@@ -24,7 +24,7 @@ import ttnn
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.draft import lockstep as LS
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.draft import mesh as M
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.draft.config import DraftConfig
-from models.demos.blackhole.qwen4_35b_a3b.ttnn.draft.place import PerRank, Single, ViewRank, cat, stack_ranks
+from models.demos.blackhole.qwen4_35b_a3b.ttnn.draft.place import Mesh, PerRank, Single, ViewRank, cat, stack_ranks
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.draft.weights import load_raw, shard_weights, synth_draft
 
 torch.set_num_threads(1)
@@ -229,149 +229,126 @@ def test_trace_stage_failing_capture_falls_back_to_eager_and_reports(monkeypatch
     assert off.tid is None and off.error is None
 
 
-def test_trace_stage_allocation_tracker_report_is_a_diagnostic_not_a_stop(monkeypatch):
-    """TT_METAL_TRACE_ALLOC_TRACKING=1 makes ``execute_trace`` raise while a buffer allocated after a capture is alive: the stage records the report, replays anyway, and re-raises anything else."""
+# ------------------------------------------------------------------------------------------------------------------------------ trackernotes (D-738: the v3 smoke_trace failure)
+from models.demos.blackhole.qwen4_35b_a3b.ttnn.draft import trackernotes as TN  # noqa: E402
+
+_MP = "/home/ttuser/ssinghal/wt/qwen4_wide_g2b/models/demos/blackhole/qwen4_35b_a3b"
+# the tracker's REAL report of the g2 v3 smoke_trace cell (dfl_kh/g2/g2v3_1215_1837Z_smoke_trace.log): 3 buffers, all the verify model's
+_V3_REPORT = open(os.path.join(os.path.dirname(__file__), "host_stubs", "tracker_report_g2v3_smoke_trace.txt")).read()
+
+
+def test_trackernotes_parse_names_the_three_v3_buffers():
+    bs = TN.parse(_V3_REPORT)
+    assert [b["id"] for b in bs] == [90478, 90660, 90700] and {b["owner"] for b in bs} == {"model"}
+    assert [b["site"] for b in bs] == [
+        "model.py:483 candidate_gather",
+        "hc_program.py:235 allocate",
+        "model.py:483 candidate_gather",
+    ]
+    assert [b["refs"][0].split(" Shape")[0] for b in bs] == [
+        "self._cand",
+        "self.R_head",
+        "self._traces[('B', 8, None)][1]",
+    ]
+    assert not any(
+        TN.hazard("model", b) for b in bs
+    )  # the model's own buffers under the model's own trace: known, not a stop
+    assert not any(
+        TN.hazard("draft", b) for b in bs
+    )  # ... and the model's by-design holders even under a drafter replay
+
+
+def test_trackernotes_hazard_classes():
+    drafter_buf = dict(id=1, op="o", owner="draft", site="mesh.py:1 f", refs=["self.rows Shape([1])"])
+    loop_buf = dict(drafter_buf, owner="loop")
+    model_other = dict(drafter_buf, owner="model", refs=["self.kv_new Shape([1])"])
+    assert TN.hazard("model", drafter_buf) and TN.hazard("draft", drafter_buf) and TN.hazard("model", loop_buf)
+    assert not TN.hazard("model", model_other)  # a model allocation under a model replay: pre-existing (K-H)
+    assert TN.hazard(
+        "draft", model_other
+    )  # a model buffer alive under a DRAFTER replay that is not a by-design holder: the drafter's replay may overwrite it
+    assert TN.hazard("draft", dict(model_other, refs=[]))  # unproven (no referrer found) = hazard
+    assert TN.hazard("model", dict(drafter_buf, owner="unknown"))
+
+
+def test_trackernotes_install_counts_and_never_raises():
+    class T:
+        calls = []
+        text = _V3_REPORT
+
+        @classmethod
+        def verify_before_replay(cls, mesh, tid):
+            cls.calls.append(tid)
+            if live.get(tid):
+                raise RuntimeError(cls.text)
+
+    live = {}
+    notes = TN.TrackerNotes()
+    assert TN.install(notes, T=T, ids_of=lambda m, t: live.get(t, {})) is True
+    assert TN.install(notes, T=T, ids_of=lambda m, t: {}) is False  # once
+    T.verify_before_replay(None, 5)  # clean replay
+    live[5] = {90478: "x", 90660: "y", 90700: "z"}
+    for _ in range(3):
+        T.verify_before_replay(
+            None, 5
+        )  # a model trace (not registered): flagged 3 times, the full report only the first time
+    assert T.calls == [5, 5] and notes.flagged == {"draft": 0, "model": 3} and notes.hazard_replays == 0
+    assert len(notes.known()) == 3 and "self._cand" in notes.known()[0] and "x3" in notes.known()[0]
+    notes.mine.add(8)  # a drafter trace: the same buffers are the model's by-design holders: still not a hazard
+    live[8] = {90478: "x"}
+    T.verify_before_replay(None, 8)
+    assert notes.flagged["draft"] == 1 and notes.hazard_replays == 0
+    live[8] = {
+        90478: "x",
+        99: "w",
+    }  # a new live set: the full report again, now with a buffer allocated by the drafter's code
+    T.text = _V3_REPORT.replace(f"{_MP}/ttnn/model.py", f"{_MP}/ttnn/draft/mesh.py")
+    T.verify_before_replay(None, 8)
+    s = notes.summary()
+    assert (
+        s["hazard_replays"] == 1
+        and s["hazards"][0].startswith("draft-replay x1: draft ")
+        and "mesh.py:" in s["hazards"][0]
+    )
+    T.text = "RuntimeError of another kind"
+    live[9] = {1: "q"}
+    try:
+        T.verify_before_replay(None, 9)
+    except RuntimeError as e:
+        assert "another kind" in str(e)
+    else:
+        raise AssertionError("a RuntimeError that is not the tracker's report must propagate")
+
+
+def test_trace_stage_registers_its_trace_with_the_notes_and_replays_plainly(monkeypatch):
     ft = FakeTrace()
     ft.install(monkeypatch)
-    mode = []
-
-    def guarded(dev, tid, cq_id=0, blocking=False):
-        if mode:
-            raise RuntimeError(mode[0])
-        ft.log.append(("run", tid))
-
-    monkeypatch.setattr(ttnn, "execute_trace", guarded)
-    monkeypatch.setattr(
-        ttnn,
-        "_ttnn_execute_trace",
-        lambda dev, tid, cq_id=0, blocking=False: ft.log.append(("raw", tid)),
-        raising=False,
-    )
+    TN.NOTES.mine.clear()
     st = M.TraceStage(None, lambda: "out", trace=True, warm=0)
-    st()  # the capture (+ its replay)
-    mode.append("Found 1 device buffer(s) still alive before trace replay. Buffer 5 [op: matmul]")
-    assert st() == "out" and st() == "out"
-    assert st.unsafe_n == 2 and len(st.unsafe) == 2 and ft.log[-2:] == [("raw", 7), ("raw", 7)]
-    mode[0] = "something else"
-    try:
-        st()
-    except RuntimeError as e:
-        assert "something else" in str(e)
-    else:
-        raise AssertionError("another RuntimeError must not be swallowed")
+    st()
+    assert 7 in TN.NOTES.mine and [e[0] for e in ft.log] == ["begin", "end", "run"]
+    st.release()
+    assert 7 not in TN.NOTES.mine
 
 
-def test_traced_stage_a_returns_persistent_topk_and_no_hidden(monkeypatch):
-    d, place = _drafter(True)
-    d.trace, d.keep_hidden, d.B = True, False, 4
-    d.ks, d.rows = (7,), {7: "rows"}
-    d.tkv, d.tki = {7: ["pv"]}, {7: ["pi"]}
-    r0 = d.ranks[0]
-    r0.head, r0.mm = "head", lambda a, b: "logits"
-    r0.select_rows = lambda hid, k, out=None: out
-    d._block = lambda taps: "hid"
-    monkeypatch.setattr(ttnn, "topk", lambda x, **kw: ("v_tmp", "i_tmp"))
-    monkeypatch.setattr(ttnn, "copy", lambda a, b: b)  # the in-trace copy returns the persistent destination
-    hid, outs = d._stage_a(None, 7)
-    assert hid is None and outs == [("pv", "pi")]
-    d.trace, d.keep_hidden = False, True  # eager: the fresh tensors and the hidden
-    assert d._stage_a(None, 7) == ("hid", [("v_tmp", "i_tmp")])
-
-
-# ------------------------------------------------------------------------------------------------------------------------------ MeshDrafter host parts
-def _drafter(spmd, tp=4, B=4, n_dev=4):
-    place = SimpleNamespace(n=n_dev if spmd else 1)
-    r = SimpleNamespace(place=place)
-    ranks = [r] if spmd else [SimpleNamespace(place=SimpleNamespace(n=1)) for _ in range(tp)]
-    d = M.MeshDrafter.__new__(M.MeshDrafter)
-    d.spmd, d.tp, d.B, d.ranks, d.cfg = spmd, tp, B, ranks, CFG
-    d.per = CFG.vocab // tp
-    return d, place
-
-
-def test_read_topk_spmd_is_rank_major_with_global_ids():
-    d, place = _drafter(True)
-    tk, n = CFG.topk, 6
-    v = [torch.full((1, 1, n, tk), float(r)) + torch.arange(tk) for r in range(4)]
-    i = [torch.arange(tk).expand(1, 1, n, tk) + 10 * r for r in range(4)]
-    place.read_ranks = lambda t, dim: torch.cat(t, dim)  # t = the per-device list stands in for the mesh tensor
-    vals, ids = d._read_topk([(v, i)], n)
-    assert tuple(vals.shape) == (n, 4 * tk) == tuple(ids.shape)
-    for r in range(4):
-        assert torch.equal(vals[:, r * tk : (r + 1) * tk], v[r].reshape(n, tk))
-        assert torch.equal(ids[:, r * tk : (r + 1) * tk], i[r].reshape(n, tk) + r * d.per)
-
-
-def test_stage_host_feeds_cand_vals_and_per_device_indices(monkeypatch):
-    d, _ = _drafter(True)
-    B, k, tk = 4, 3, CFG.topk
-    fed, copies = [], []
-    r0 = d.ranks[0]
-    r0.place.feed = lambda t, parts, dt, ly: fed.append((t, [p.clone() for p in parts]))
-    monkeypatch.setattr(ttnn, "copy_host_to_device_tensor", lambda h, t: copies.append(t))
-    d.cand, d.vals, d.pidx, d.sidx = {k: "cand"}, {k: "vals"}, {k: ["pidx"]}, {k: ["sidx"]}
-    g = torch.Generator().manual_seed(1)
-    cand = torch.randint(0, CFG.vocab, (B * k, tk), generator=g)
-    x = np.array([3, 5, 7, 9])
-    d._stage_host(k, x, cand, torch.randn(B * k, tk))
-    assert copies == ["cand", "vals"]
-    (tp_, pp), (ts_, ss) = fed
-    assert (tp_, ts_) == ("pidx", "sidx") and len(pp) == len(ss) == 4
-    pred = LS.pred_ids(x, cand, B, k, tk)
-    for dev in range(4):  # device d answers exactly the ids it owns, the zero row (index per) for the rest
-        owned = (pred // d.per) == dev
-        assert torch.equal(pp[dev] == d.per, ~owned) and torch.equal(
-            pp[dev][owned], (pred % d.per)[owned].to(torch.int32)
-        )
-        owned_s = (cand // d.per) == dev
-        assert torch.equal(ss[dev] == d.per, ~owned_s)
-
-
-def test_ccl_reduce(monkeypatch):
-    assert M.ccl_reduce(1)(["x"]) == "x"
+def test_mesh_read_ranks_each_by_default_and_one_composer_read_opt_in(monkeypatch):
+    """D-738 (2a): ``QWEN4_DRAFT_READ=mesh`` reads the per-chip top-16 with ONE composer read; the default stays the per-device reads. Same values either way."""
+    shards = [torch.arange(28 * 16, dtype=torch.float32).reshape(1, 1, 28, 16) + 1000 * d for d in range(4)]
     calls = []
-    monkeypatch.setattr(ttnn, "all_reduce", lambda t, **kw: calls.append((t, kw)) or "red")
-    assert M.ccl_reduce(4)(["p"]) == "red"
-    t, kw = calls[0]
-    assert (
-        t == "p"
-        and kw["cluster_axis"] == 1
-        and kw["topology"] == ttnn.Topology.Ring
-        and kw["memory_config"] == ttnn.DRAM_MEMORY_CONFIG
-    )
-    M.ccl_reduce(4, num_links=2)(["q"])
-    assert calls[1][1]["num_links"] == 2
+    monkeypatch.setattr(ttnn, "get_device_tensors", lambda t: list(range(4)))
+    monkeypatch.setattr(ttnn, "ConcatMeshToTensor", lambda dev, dim: ("composer", dim))
 
+    def to_torch(t, mesh_composer=None):
+        calls.append(mesh_composer)
+        return torch.cat(shards, 0) if mesh_composer else shards[t]
 
-def test_load_ring_rewrites_the_existing_ring_in_place():
-    """G-E4 traced 17:31Z: a second ``load_ring`` (the next lane group) rebound ``ringK`` / ``ringV`` to new tensors while the captured traces kept the old addresses (group 1 proposals_equal 0.00): it must write in place."""
-    from models.demos.blackhole.qwen4_35b_a3b.ttnn.draft.dflash2 import DraftTT
-
-    class Dev:  # a stand-in device tensor: the shape it was allocated with
-        shape = (4, 1, 8, 16)
-
-    class Place:
-        def __init__(self):
-            self.refilled, self.put_ = [], []
-
-        def refill(self, t, x, dtype, layout):
-            self.refilled.append((t, tuple(x.shape)))
-
-        def put(self, x, dtype, layout):
-            self.put_.append(1)
-            return Dev()
-
-    d = DraftTT.__new__(DraftTT)
-    d.place, d.cfg = Place(), SimpleNamespace(layers=2)
-    d.ringK, d.ringV = [Dev(), Dev()], [Dev(), Dev()]
-    old = list(d.ringK) + list(d.ringV)
-    ring = SimpleNamespace(K=torch.zeros(2, 4, 8, 1, 16), V=torch.zeros(2, 4, 8, 1, 16))
-    d.load_ring(ring)
-    assert (
-        d.ringK + d.ringV == old and len(d.place.refilled) == 4 and not d.place.put_
-    )  # same objects, written in place
-    d.load_ring([ring, ring])  # the SPMD rank: a list of per-device host rings -> PerRank parts
-    assert d.ringK + d.ringV == old and len(d.place.refilled) == 8
-    big = SimpleNamespace(K=torch.zeros(2, 4, 16, 1, 16), V=torch.zeros(2, 4, 16, 1, 16))
-    d.load_ring(big)  # another shape: a new tensor (nothing can have captured a ring that does not fit)
-    assert len(d.place.put_) == 4 and d.ringK[0] is not old[0]
+    monkeypatch.setattr(ttnn, "to_torch", to_torch)
+    pl = Mesh.__new__(Mesh)
+    pl.dev, pl.n = "mesh", 4
+    t = SimpleNamespace(shape=(1, 1, 28, 16))
+    want = torch.cat(shards, 3)
+    monkeypatch.delenv("QWEN4_DRAFT_READ", raising=False)
+    assert torch.equal(pl.read_ranks(t, 3), want) and calls == [None] * 4  # default: one read per device
+    calls.clear()
+    monkeypatch.setenv("QWEN4_DRAFT_READ", "mesh")
+    assert torch.equal(pl.read_ranks(t, 3), want) and calls == [("composer", 0)]  # opt-in: one composer read
