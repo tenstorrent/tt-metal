@@ -294,6 +294,12 @@ std::vector<Args> ChipProgram::engine_destinations() const {
 std::vector<KernelDescriptor> ChipProgram::engine(std::vector<CBDescriptor>& cbs) {
     const uint32_t engine_columns = sizing.engine_columns, engine_rows = sizing.engine_rows,
                    row_tiles_per_core = sizing.row_tiles_per_core;
+    // Balance contiguous expert ranges across the columns. The first columns
+    // multicast H first, so give them the shorter router projections.
+    const auto expert_start = [&](uint32_t column) {
+        const uint32_t padding = sizing.router_expert_tiles_per_column * engine_columns - model.expert_tiles;
+        return column * sizing.router_expert_tiles_per_column - std::min(column, padding);
+    };
     const auto all_cores = model.engine_cores();
     Buffer* x_buffer = buffers[SOURCE_X];
     const Arg x_address = source_arg(SOURCE_X);
@@ -465,11 +471,8 @@ std::vector<KernelDescriptor> ChipProgram::engine(std::vector<CBDescriptor>& cbs
             add(brisc_args, reduce_scatter_row_dataflow_args(core_x, core_y));
             add(brisc_args, latent_row_dataflow_args(core_x, core_y));
             // (the router logits' args)
-            const uint32_t first_expert_tile = core_x * sizing.router_expert_tiles_per_column;
-            const uint32_t num_expert_tiles = u32(std::max<int64_t>(
-                0,
-                std::min<int64_t>(
-                    sizing.router_expert_tiles_per_column, int64_t(model.expert_tiles) - first_expert_tile)));
+            const uint32_t first_expert_tile = expert_start(core_x);
+            const uint32_t num_expert_tiles = expert_start(core_x + 1) - first_expert_tile;
             Args router_logits_args = {source_arg(SOURCE_ROUTER_W), num_expert_tiles, first_expert_tile};
             for (uint32_t row_tile = 0; row_tile < row_tiles_per_core * sizing.row_chunks; ++row_tile) {
                 add(router_logits_args,
@@ -680,15 +683,15 @@ std::vector<KernelDescriptor> ChipProgram::engine(std::vector<CBDescriptor>& cbs
         compute.named_compile_time_args.insert(
             compute.named_compile_time_args.end(), activation_constant_args.begin(), activation_constant_args.end());
 
-        // Gate/up widths and rank-specific down passes are per-core runtime arguments.
+        // Gate/up widths, router widths and rank-specific down passes are per-core runtime arguments.
         for (uint32_t column = 0; column < engine_columns; ++column) {
             const auto gate_up = sizing.gate_up_pass_words(column);
             for (uint32_t core_y = 0; core_y < engine_rows; ++core_y) {
                 Args full;
                 add(full, gate_up);
+                add(full, expert_start(column + 1) - expert_start(column));
                 add(full,
-                    prep_compute(
-                        reduce_scatter.compute_args(position, column, core_y), gate_up.size(), column, core_y));
+                    prep_compute(reduce_scatter.compute_args(position, column, core_y), full.size(), column, core_y));
                 set_runtime_args(compute, CoreCoord(column, core_y), full);
             }
         }
