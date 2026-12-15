@@ -42,3 +42,27 @@ Measure task, `no_push`. Rows are due in chat about 06:15 PST, latest 07:30 PST 
   codec (copy of t1841/early1841.py, on the box's CPUs at nice 19) and measure on yyz2-c21u08 (measure1735.py clips
   + span1841.py), tip tracks and task 1808's pre-repair tracks of seeds 42-44. Code 7 from the kit: send again with
   the same tag (kept seeds are skipped).
+
+## State (05:09 PST 12-15, run 7655, after the 5th compaction)
+
+Done:
+- Job 509 on yyz2-d30u08 sent 05:05 PST through the kit, detached as `t1932-a2`
+  (log `tt-project/state/runs/7655/t1932-a2.log`, rc file `.../t1932-a2.rc`;
+  check: `tt-project/harness/bin/ttp detach --check tt-project/state/runs/7655/t1932-a2.rc`;
+  kit probe: `tt-project/harness/templates/broker-box/send.sh probe yyz2-d30u08 1932 a2`).
+  Code 7 = stopped on time: send again with the same tag (kept seeds are skipped).
+- `stats1932.py`: level rows of a wav (clipped = |x| >= 32767 over both channels; matches task 1841's 59 for the
+  authors' track). Rows before the repair: authors s42 59 clipped, -15.5 dB, -12.8 LUFS; ours s42 88, -15.1, -12.4;
+  ours s43 51, -15.4, -12.7; ours s44 99, -14.9, -12.2.
+- `post1932.sh` (project host: decode on the box with task 1841's early1841.py, pull, codec + 16 kHz tracks, level
+  rows, start of the measure, pull of its rows) and `meas1932.sh` (yyz2-c21u08: span1841.py and the clips mode of
+  measure1735.py side by side). Written, syntax checked, not yet run.
+
+Next:
+1. When the job has ended with code 0: read `T1932 DUMP` lines in `$Q/out/a2/job.log` on the box
+   (`noise_same_as_t1808` per seed, `target_audio_rows` -> `TR=<rows>`).
+2. Ledger entries before the new folders: `/home/smarton/fasth3/data/t1932` (project host) and
+   `/mnt/raid/smarton/fasth3-t1932` (yyz2-c21u08), each with an end date.
+3. `ttp detach t1932-post --idle-ok "waits on the scoring host" -- env TR=<rows> bash tt-project/t1932/post1932.sh`.
+4. Table from `/home/smarton/fasth3/data/t1932/meas/{span.jsonl,measures.jsonl}` and `stats.jsonl`; ROWS note,
+   times note, the two replies (e507442db34a726d to ltx-rt-mac, af2bdeceeab2b38a to serving), result.json.
