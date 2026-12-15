@@ -248,7 +248,11 @@ def test_axis_topology_refuses_an_axis_the_mesh_lacks(mesh_device: ttnn.MeshDevi
 )
 def test_wrap_check_refuses_a_1d_mesh(expect_error, fabric_config) -> None:
     """A wrapping config refuses a 1-D mesh; one that never wraps answers Linear without looking at it."""
-    if ttnn.get_num_devices() < 8:
+    try:
+        chips = ttnn.get_num_devices()
+    except RuntimeError:  # no chips at all: the count itself raises
+        chips = 0
+    if chips < 8:
         pytest.skip("needs 8 chips")
     mesh_device = ttnn.open_mesh_device(ttnn.MeshShape([8]))  # fabric off: the rank check runs before any link query
     try:
