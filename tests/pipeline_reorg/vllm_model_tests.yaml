@@ -834,3 +834,24 @@
   owner_id: U088413NP0Q # Ashai Reddy
   team: models
   budget_type: vllm
+
+- name: "Gemma4-31B (P150x4) stock sampler with layout correction DP1"
+  model: google/gemma-4-31B-it
+  coherence-test: true
+  server-timeout: 20
+  benchmark-timeout: 5
+  mesh-device: P150x4
+  arch: arch-blackhole
+  tt-config: '{"sample_on_device_mode": "all", "fabric_config": "FABRIC_1D", "trace_region_size": 512000000}'
+  server-default-top-k: 64
+  sampling-probe: stock
+  extra-env: "GEMMA4_SAMPLING_TRACE=1"
+  additional-server-args: "--max_model_len 262144 --max_num_seqs 32 --enable_chunked_prefill --max_num_batched_tokens 2048 --long_prefill_token_threshold 2048 --async-scheduling"
+  multimodal: false
+  skus:
+    bh_quietbox_2:
+      timeout: 35
+      tier: 3
+  owner_id: U08TJ70UFRT # Harry Andrews
+  team: models
+  budget_type: vllm
