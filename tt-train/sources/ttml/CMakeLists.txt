@@ -23,31 +23,22 @@ set(SOURCES
     ${CMAKE_CURRENT_SOURCE_DIR}/init/cpu_initializers.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/init/tensor_initializers.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/models/common/transformer_common.cpp
-    ${CMAKE_CURRENT_SOURCE_DIR}/models/distributed/llama.cpp
-    ${CMAKE_CURRENT_SOURCE_DIR}/models/distributed/pipeline_parallel_llama.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/models/linear_regression.cpp
-    ${CMAKE_CURRENT_SOURCE_DIR}/models/llama.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/models/mlp.cpp
-    ${CMAKE_CURRENT_SOURCE_DIR}/modules/distributed/grouped_query_attention.cpp
-    ${CMAKE_CURRENT_SOURCE_DIR}/modules/distributed/linear.cpp
-    ${CMAKE_CURRENT_SOURCE_DIR}/modules/distributed/llama_block.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/modules/dropout_module.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/modules/embedding_module.cpp
-    ${CMAKE_CURRENT_SOURCE_DIR}/modules/grouped_query_attention.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/modules/layer_norm_module.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/modules/linear_module.cpp
-    ${CMAKE_CURRENT_SOURCE_DIR}/modules/llama_block.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/modules/module_base.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/modules/multi_layer_perceptron.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/modules/rms_norm_module.cpp
-    ${CMAKE_CURRENT_SOURCE_DIR}/modules/rotary_embedding.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/ops/binary_ops.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/ops/chunk_gated_delta_rule_composite.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/ops/concat_slice_op.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/ops/conv3d_op.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/ops/distributed/comm_ops.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/ops/distributed/losses.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/ops/distributed/losses.hpp
-    ${CMAKE_CURRENT_SOURCE_DIR}/ops/distributed/pipeline_parallel_comm_ops.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/ops/distributed/ring_attention_sdpa.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/ops/distributed/ring_attention_sdpa.hpp
     ${CMAKE_CURRENT_SOURCE_DIR}/ops/distributed/ring_attention_utils.cpp
@@ -88,7 +79,6 @@ set(SOURCES
     ${CMAKE_CURRENT_SOURCE_DIR}/optimizers/muon_composite.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/optimizers/muon_composite.hpp
     ${CMAKE_CURRENT_SOURCE_DIR}/optimizers/optimizer_base.cpp
-    ${CMAKE_CURRENT_SOURCE_DIR}/optimizers/remote_optimizer.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/optimizers/sgd_composite.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/optimizers/adamw.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/optimizers/no_op.cpp
@@ -188,6 +178,7 @@ set(METAL_OPS_FILES
     ${CMAKE_CURRENT_SOURCE_DIR}/metal/ops/swiglu_packed_bw/device/swiglu_packed_bw_program_factory.cpp
     # SDPA Forward
     ${CMAKE_CURRENT_SOURCE_DIR}/metal/ops/sdpa_fw/sdpa_fw.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/metal/ops/sdpa_fw/device/sdpa_fw_config.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/metal/ops/sdpa_fw/device/sdpa_fw_device_operation.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/metal/ops/sdpa_fw/device/sdpa_fw_program_factory.cpp
     # Ring SDPA Forward (for ring attention / context parallelism)
@@ -226,6 +217,12 @@ set(METAL_OPS_FILES
     ${CMAKE_CURRENT_SOURCE_DIR}/metal/optimizers/adamw/adamw.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/metal/optimizers/adamw/device/adamw_device_operation.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/metal/optimizers/adamw/device/adamw_program_factory.cpp
+    # Gradient clipping: grad_pow_sum and clip_grads
+    ${CMAKE_CURRENT_SOURCE_DIR}/metal/ops/clip_grad_norm/clip_grad_norm.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/metal/ops/clip_grad_norm/device/grad_pow_sum_device_operation.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/metal/ops/clip_grad_norm/device/grad_pow_sum_program_factory.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/metal/ops/clip_grad_norm/device/clip_grads_device_operation.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/metal/ops/clip_grad_norm/device/clip_grads_program_factory.cpp
     # Frobenius Normalize
     ${CMAKE_CURRENT_SOURCE_DIR}/metal/ops/frobenius_normalize/frobenius_normalize.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/metal/ops/frobenius_normalize/device/frobenius_normalize_device_operation.cpp

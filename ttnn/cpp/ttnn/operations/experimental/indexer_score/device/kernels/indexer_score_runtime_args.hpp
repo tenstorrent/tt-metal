@@ -26,10 +26,11 @@ enum : uint32_t {
 };
 }
 namespace writer {
-enum : uint32_t { Output, KvLength, ChunkStart, StraddleQ, StraddleJump, Count };
+// BlockMaxFrom: the valid length (tiles) from which the block maxima are written (block maxima output only).
+enum : uint32_t { Output, KvLength, ChunkStart, StraddleQ, StraddleJump, BlockMaxFrom, Count };
 }
 namespace compute {
-enum : uint32_t { KvLength, ChunkStart, StraddleQ, StraddleJump, Count };
+enum : uint32_t { KvLength, ChunkStart, StraddleQ, StraddleJump, BlockMaxFrom, Count };
 }
 }  // namespace indexer_common
 

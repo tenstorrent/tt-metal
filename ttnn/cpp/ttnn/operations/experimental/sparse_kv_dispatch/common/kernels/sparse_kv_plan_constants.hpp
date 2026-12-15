@@ -71,20 +71,7 @@ constexpr uint32_t plan_pad_words(uint32_t words) {
     return (words + kPlanArrayPadWords - 1) / kPlanArrayPadWords * kPlanArrayPadWords;
 }
 
-// Circular buffers (L1 buffers of every plan core).
-enum PlanCb : uint32_t {
-    kPlanTableImage = 0,   // this core's bitmap image (a header's room, then the whole bitmap)
-    kPlanIdx = 1,          // this core's indices, rewritten in place
-    kPlanDirtyChunks = 2,  // one flag byte per chunk this core touched
-    kPlanDirtyMaps = 3,    // the PlanDirtyMap arrays below
-    kPlanScratch = 4,      // as a reducer: the chunk copies the other cores pushed
-    kPlanPartials = 5,     // [range][owner]: the owner's needed rows in the range
-    kPlanMisc = 6,         // single words shared by the workers (kPlanMisc* below)
-    kPlanBuckets = 7,      // step 1's buckets, then step 2's copy lists
-    kPlanWordRanks = 8,    // [word]: the owner's needed rows before the word, within its range
-};
-
-// kPlanDirtyMaps: three arrays of plan_dirty_array_words(cores) words.
+// The dirty-maps CB: three arrays of plan_dirty_array_words(cores) words.
 enum PlanDirtyMap : uint32_t {
     kPlanMyDirtyMap = 0,  // [reducer]: bit k set if this core dirtied the reducer's k-th chunk
     kPlanColumn = 1,      // [core]: that core's map word for this core, added in by the core
@@ -93,7 +80,7 @@ enum PlanDirtyMap : uint32_t {
 };
 constexpr uint32_t plan_dirty_array_words(uint32_t cores) { return plan_pad_words(cores); }
 
-// Words of kPlanMisc. Each group starts on a 16-word (64 B) boundary, so it can be a NoC transfer source or target.
+// Words of the misc CB. Each group starts on a 16-word (64 B) boundary, so it can be a NoC transfer source or target.
 constexpr uint32_t kPlanMiscActiveBlocks = 0;  // BRISC -> workers: blocks with any needed row
 constexpr uint32_t kPlanMiscChunks = 1;        // BRISC -> workers: how many reduce chunks this core owns
 constexpr uint32_t kPlanMiscRanges = 2;        // BRISC -> workers: rank ranges over the active blocks
