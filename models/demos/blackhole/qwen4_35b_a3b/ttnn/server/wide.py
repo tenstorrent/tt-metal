@@ -23,6 +23,7 @@ from typing import Any
 import numpy as np
 
 ENV = "QWEN4_DFL_K"  # K drafts per verify (width W = 1 + K); unset / '' / '0' = off
+ENV_DRAFTER = "QWEN4_DFL_DRAFTER"  # 1 with QWEN4_DFL_K=1: W = 2 fed by the Dflash2 drafter (the only width a B = 16 tile holds), not by the in-model MTP head
 ENV_KBR = "QWEN4_DFL_KBR"  # optional per-concurrency draft cap, "max_rows:k,..." ascending ("4:7,8:3" = K 7 up to 4 live rows, 3 up to 8): ``SpecPlan.k_by_rows``
 TILE_ROWS = 32  # one verify round holds B x W rows in the 32-row tile (B = 4: W <= 8, B = 8: W <= 4, B = 16: W <= 2)
 
@@ -38,6 +39,15 @@ def dfl_k(environ=None):
         k = 0
     if k < 1:
         raise ValueError(f"{ENV}={raw!r}: an integer number of drafts K >= 1 (unset or 0 = off)")
+    return k
+
+
+def spec_k(environ=None):
+    """K of the drafter-fed served round (the K-draft model: no MTP head, the mesh drafter, 10 pool layers): ``QWEN4_DFL_K`` >= 2, or K = 1 with ``QWEN4_DFL_DRAFTER=1``; None = today's MTP / flag off.  The one predicate every K-S server site asks."""
+    env = os.environ if environ is None else environ
+    k = dfl_k(env)
+    if k is None or (k == 1 and str(env.get(ENV_DRAFTER, "0")).strip() != "1"):
+        return None
     return k
 
 

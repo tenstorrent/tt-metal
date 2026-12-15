@@ -402,13 +402,12 @@ class Qwen4MTPForCausalLM:
             dram.check(
                 cls.model_options(max_batch_size, max_seq_len)
             )  # pool + slab + arena + the rest fit the catalog's free DRAM per chip, before anything is loaded
-        if wide.dfl_k() not in (
-            None,
-            1,
+        if (
+            wide.spec_k() is not None
         ):  # K-S: the drafter's own refusals (B, K, checkpoint dir, taps) before the multi-minute build, not after it
             from models.demos.blackhole.qwen4_35b_a3b.ttnn.server import spec_build
 
-            spec_build.check_boot(max_batch_size, wide.dfl_k())
+            spec_build.check_boot(max_batch_size, wide.spec_k())
         return cls._build(hf_config, mesh_device, max_batch_size, max_seq_len)
 
     @staticmethod
@@ -472,9 +471,8 @@ class Qwen4MTPForCausalLM:
         from models.demos.blackhole.qwen4_35b_a3b.ttnn.mtp_v2 import MtpV2Model
         from models.demos.blackhole.qwen4_35b_a3b.ttnn.prefill import entry
 
-        wide_on = wide.dfl_k() not in (
-            None,
-            1,
+        wide_on = (
+            wide.spec_k() is not None
         )  # K-H: K >= 2 = the W-row model (no in-model MTP head: the drafts come from the drafter), K = 1 / unset = today's V2 round
         if wide_on:
             from models.demos.blackhole.qwen4_35b_a3b.ttnn.dfl import wide_plan
@@ -516,7 +514,7 @@ class Qwen4MTPForCausalLM:
         ):  # K-S: the mesh drafter on the model's mesh, the per-chunk ring hook armed, the ring carry for the prefix records (spec_build.py); the drafter must exist before the first capture
             from models.demos.blackhole.qwen4_35b_a3b.ttnn.server import spec_build
 
-            drafter, carry = spec_build.attach(model, mesh, driver, B, wide.dfl_k())
+            drafter, carry = spec_build.attach(model, mesh, driver, B, wide.spec_k())
         boot_facts.note(logger, mesh, "drafter_built")
         prefix = cls._make_prefix(model, driver, context, draft=carry) if prefix_enabled() else None
         if boot_facts.on():

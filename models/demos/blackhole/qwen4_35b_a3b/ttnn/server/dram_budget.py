@@ -60,7 +60,7 @@ def spec_on() -> bool:
     """K-S: the K-draft (Dflash2) model with its drafter (``QWEN4_DFL_K`` >= 2)."""
     from models.demos.blackhole.qwen4_35b_a3b.ttnn.server import wide
 
-    return wide.dfl_k() not in (None, 1)
+    return wide.spec_k() is not None
 
 
 def draft_bytes(B: int = 4) -> int:

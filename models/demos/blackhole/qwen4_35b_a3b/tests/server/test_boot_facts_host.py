@@ -102,6 +102,6 @@ def test_check_boot_refuses_before_the_build(tmp_path, expect_error):
     sb.check_boot(4, 7, env)
     with expect_error(ValueError, "QWEN4_DFL_TAPS=1 is required"):
         sb.check_boot(4, 7, {sb.sd.ENV_ROOT: str(tmp_path)})
-    with expect_error(ValueError, "B = 4 lanes"):
+    with expect_error(ValueError, "not a compiled verify geometry"):
         sb.check_boot(8, 7, env)
     assert wide.dfl_k.__name__

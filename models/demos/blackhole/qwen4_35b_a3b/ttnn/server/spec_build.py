@@ -19,17 +19,35 @@ import os
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.server import serve_drafter as sd
 
 HF_SNAPSHOTS = "~/.cache/huggingface/hub/models--Qwen--Qwen4-35B-A3B/snapshots/*"  # a local read of the cached files: no login, no network
-MESH_B = 4  # the drafter's lane count (LockstepDrafter: 8 rows per lane in a 32-row tile)
+
+
+def lane_rows(B: int) -> int:
+    """Block rows per lane the drafter builds at ``B`` lanes: K-E's rule (D-760, ``build_mesh_drafter(lane_rows=)``): 8 at B <= 4, else 32 // B (B = 8: 4, B = 16: 2), once the drafter takes ``lane_rows``; a drafter without it builds 8 rows per lane (B <= 4)."""
+    import inspect
+
+    from models.demos.blackhole.qwen4_35b_a3b.ttnn.draft.mesh import build_mesh_drafter
+
+    if "lane_rows" not in inspect.signature(build_mesh_drafter).parameters:
+        return 8
+    return 8 if int(B) <= 4 else 32 // int(B)
 
 
 def check_config(B: int, K: int) -> None:
-    """F-6: what the real drafter serves (``dfl.iface.K_SET``, B = 4); the adapter would otherwise build and fail at the first draft."""
+    """What the served spec round can run (D-759: B = 4 | 8 | 16): ``(B, K)`` must be a compiled verify geometry (``dfl.iface.SERVED``, K-H's table: B x (K + 1) <= 32 rows and users per pair x W <= 16 QSA lanes) AND the drafter must fit B lanes
+    of ``lane_rows(B)`` rows in its own 32-row tile.  Both are read, not copied: when K-H adds (16, 1) to ``SERVED`` and the drafter takes ``lane_rows`` (K-E D-760) the refusal lifts by itself; until then the message names the missing piece (the adapter would otherwise build and fail at the first draft).
+    """
     from models.demos.blackhole.qwen4_35b_a3b.ttnn.dfl import iface
 
-    if int(B) != MESH_B:
-        raise ValueError(f"the Dflash2 drafter serves B = {MESH_B} lanes, this server has B = {B}")
-    if int(K) not in iface.K_SET:
-        raise ValueError(f"QWEN4_DFL_K={K}: the drafter serves K in {iface.K_SET} (one W = 8 draft, truncated)")
+    B, K = int(B), int(K)
+    if (B, K) not in iface.SERVED:
+        raise ValueError(
+            f"B = {B}, QWEN4_DFL_K={K}: not a compiled verify geometry; served (B, K): {iface.SERVED} (K-H: iface.SERVED; B x (K + 1) <= {iface.TILE_ROWS} rows)"
+        )
+    rows = lane_rows(B)
+    if B * rows > iface.TILE_ROWS or K > rows - 1:
+        raise ValueError(
+            f"B = {B}, K = {K}: the drafter builds {rows} block rows per lane = {B * rows} rows (tile {iface.TILE_ROWS}) and serves K <= {rows - 1} (K-E D-760: build_mesh_drafter(lane_rows=) = 32 // B; today's drafter has no lane_rows: B <= 4)"
+        )
 
 
 def check_boot(B: int, K: int, env=None) -> None:
