@@ -536,6 +536,46 @@ class Layer:
                 )
         return times
 
+    def beside_stage_times(self, expert_rows=None, rounds=2):
+        """The experts and the back (combine + reduce-scatter) one after the other, and in one program (the back on
+        the rows below the experts; wait 1: after every expert core, 2: per group in the reduce-scatter's order), with
+        the experts alone on the same rows (MOE_EXPERT_OPTS leaving the back's rows out); the one-program outputs
+        against the two ops, bit for bit. The index's pair lists as the step's MOE_COMBINE_OPTS says."""
+        x = self.x
+        x_first, x_rest = ops.moe_pack_rows_split(x, 1)
+        routing, x_first_all = self.router_gather_rows(x, x_first, 2)
+        routing_all = self.gather_rows(ttnn.reshape(routing, [1, HEADS_PER_DEVICE, self.rows, 3 * TOP_K]))
+        index, x_rest_all = self.index_gather_rows(routing_all, x_rest)
+        grid_y = self.mesh.compute_with_storage_grid_size().y
+        experts = lambda: self.experts(x_first_all, index, x_tail=x_rest_all)  # noqa: E731
+        y = experts()
+        ref = self.to_host(self.combine_reduce_scatter(y, index, routing_all)).float()
+        t = lambda fn: traced_ms(self.mesh, fn)  # noqa: E731
+        times = {}
+        for r in range(rounds):
+            times[f"experts, full grid (round {r})"] = t(experts)
+            times[f"combine + reduce-scatter (fused) alone (round {r})"] = t(
+                lambda: self.combine_reduce_scatter(y, index, routing_all)
+            )
+            times[f"experts, then combine + reduce-scatter (fused) (round {r})"] = t(
+                lambda: self.combine_reduce_scatter(experts(), index, routing_all)
+            )
+            for er in expert_rows or EXPERT_ROWS:
+                times[f"experts alone on {er} grid rows (round {r})"] = t(
+                    with_env({"MOE_EXPERT_OPTS": str((grid_y - er) << 16)}, experts)
+                )
+                for w in (1, 2):
+                    one = lambda er=er, w=w: self.experts_back(  # noqa: E731
+                        x_first_all, index, routing_all, x_tail=x_rest_all, expert_rows=er, expert_wait=w
+                    )
+                    if r == 0:
+                        same = torch.equal(self.to_host(one()).float(), ref)
+                        times[f"one program, {er} expert rows, wait {w}: bit-identical"] = str(same)
+                    times[f"experts + combine + reduce-scatter, one program, {er} expert rows, wait {w} (round {r})"] = t(
+                        one
+                    )
+        return times
+
     def to_host(self, out):
         dims = [None, None]
         dims[HEAD_AXIS], dims[RING_AXIS] = 1, 2
@@ -569,7 +609,11 @@ VARIANTS = {
         lambda layer, x: layer.layer_split_front(x, split=1, num_workers_per_link=2, fuse_back=True),
     ),
     # the split front, then the experts, the combine and the reduce-scatter in one program
-    "split_experts_back":lambda layer, x: layer.layer_split_front(x, split=1, num_workers_per_link=2, experts_back={}),
+    "split_experts_back": lambda layer, x: layer.layer_split_front(x, split=1, num_workers_per_link=2, experts_back={}),
+    # the same, the back starting per group of rows the experts finish (RS step order)
+    "split_experts_back2": lambda layer, x: layer.layer_split_front(
+        x, split=1, num_workers_per_link=2, experts_back={"expert_wait": 2}
+    ),
     # split_fuse with the router's top-k fused into the router scores' program (MOE_ROUTER_FUSED_TOPK=1)
     "split_fuse_ft": with_env(
         FUSED_TOPK, lambda layer, x: layer.layer_split_front(x, split=1, num_workers_per_link=2, fuse_back=True)
@@ -662,6 +706,7 @@ def pcc_rmse(got, want):
         "split_fuse,split_fuse_pn,split_fuse_ss,split_fuse_sspn",
         "base,all,split_front,fuse_back,split_fuse,split_experts_back",
         "split_fuse,split_fuse_cp,split_fuse_cpw",
+        "split_fuse,split_experts_back,split_experts_back2",
     ],
     ids=[
         "baseline_stages",
@@ -676,6 +721,7 @@ def pcc_rmse(got, want):
         "frontkeep",
         "back_opt",
         "backpairs",
+        "beside",
     ],
 )
 # (7264 rows a device: one CFG sequence; 14528: MAGI-2's preview pass, both CFG sequences in one set of rows)
@@ -716,6 +762,8 @@ def test_moe_layer_perf(mesh_device, device_params, rows, variants):
         stages = layer.stage_times()
     elif "split_fuse_cp" in names:
         stages = layer.back_stage_times()
+    elif "split_experts_back2" in names:
+        stages = layer.beside_stage_times()
     elif "split_fuse_best" in names or "split_fuse_sspn" in names:  # layer times only (rounds interleaved by the job)
         stages = {}
     elif "split_fuse_ft" in names:

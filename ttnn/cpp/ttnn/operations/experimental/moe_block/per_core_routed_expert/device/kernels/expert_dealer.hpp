@@ -10,7 +10,8 @@
 // A row's slice: its x row id's token t = id % rows_per_head, slice t / (rows_per_head / R); an expert's rows are in
 // increasing x row id (checked: an expert whose ids are not is put whole in the last group).
 // The writers count each finished unit per group on the dealer (work_queue.hpp); the dealer reports groups strictly in
-// order once all their units have landed.
+// order once all their units have landed, checking between its sweeps of the request slots (so a group is reported
+// while later groups are still dealt).
 
 #pragma once
 
@@ -149,10 +150,28 @@ void deal(
         built = true;
     };
 
+    // groups are reported while dealing, strictly in order, once every unit of the group has landed; a group's unit
+    // count is final once it is listed (batches 0 .. B - 2 up front, the last batch's groups once built)
+    const uint32_t done_l1 = slots_l1 + work_queue::done_offset(num_cores);
+    uint32_t reported = 0;
+    const auto report = [&]() {
+        const uint32_t listed = built ? Gr::G : B - 1;
+        while (reported < listed) {
+            volatile tt_l1_ptr uint32_t* count =
+                reinterpret_cast<volatile tt_l1_ptr uint32_t*>(done_l1 + reported * work_queue::kRecordBytes);
+            invalidate_l1_cache();
+            if (count[0] < group_units[reported]) {
+                return;
+            }
+            on_done(reported++);
+        }
+    };
+
     const uint32_t replies_l1 = slots_l1 + num_cores * work_queue::kRecordBytes;
     uint32_t next = 0;
     uint32_t ended = 0;
     while (ended + 1 < num_cores) {
+        report();
         if (!built) {
             scan_one();
         }
@@ -190,7 +209,12 @@ void deal(
         }
     }
     noc_async_write_barrier();
-    work_queue::wait_batches(slots_l1, num_cores, group_units, Gr::G, on_done);
+    while (!built) {
+        scan_one();
+    }
+    while (reported < Gr::G) {
+        report();
+    }
 }
 
 }  // namespace expert_dealer

@@ -141,16 +141,34 @@ tt::tt_metal::ProgramDescriptor build_program_descriptor(
     if (!with_experts) {
         return tt::tt_metal::merge_program_descriptors({rs_desc, combine_desc});
     }
+    Tensor y_out = t.expert_outputs.front();
+    auto* device = combined.device();
+    if (op.expert_wait == 2) {
+        // the experts deal their units in the combine's group order (expert_dealer.hpp: heads 0 .. B - 2 whole, the
+        // last head by ring step) and the dealer increments the combine cores' semaphore per finished group
+        PerCoreRoutedExpertFfnGroupSignal group_signal{
+            .grid = CoreCoord(grid.x, y0),
+            .semaphore_id = expert_sem,
+            .ring_index = ring_index,
+            .ring_size = rs.ring_size,
+            .batches = op.num_batches};
+        for (uint32_t x = 0; x < grid.x; ++x) {
+            for (uint32_t y = y0; y < rows; ++y) {
+                group_signal.consumer_cores.push_back(CoreCoord(x, y));
+            }
+        }
+        const auto expert_desc =
+            PerCoreRoutedExpertFfnProgramFactory::create_descriptor(*op.experts, t.expert_args(), y_out, group_signal);
+        return tt::tt_metal::merge_program_descriptors({rs_desc, combine_desc, expert_desc});
+    }
     // the experts on rows [0, y0); every expert core signals the combine cores (expert_wait 1)
     ExpertConsumerSignal consumer{.grid = CoreCoord(grid.x, y0), .semaphore = expert_sem};
-    auto* device = combined.device();
     for (uint32_t x = 0; x < grid.x; ++x) {
         for (uint32_t y = y0; y < rows; ++y) {
             const auto c = device->worker_core_from_logical_core(CoreCoord(x, y));
             consumer.cores.push_back(static_cast<uint32_t>(c.x | (c.y << 16)));
         }
     }
-    Tensor y_out = t.expert_outputs.front();
     const auto expert_desc =
         PerCoreRoutedExpertFfnProgramFactory::create_descriptor_beside(*op.experts, t.expert_args(), y_out, consumer);
     return tt::tt_metal::merge_program_descriptors({rs_desc, combine_desc, expert_desc});
