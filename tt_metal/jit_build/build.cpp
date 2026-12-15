@@ -872,8 +872,32 @@ void JitBuildState::compile_one(const string& out_dir, const JitBuildSettings* s
 
     // Add the machine-local PCH here so exported recipes remain portable.
     // Exclude build-map dump flags from the PCH profile.
-    const std::string pch = tt::jit_build::ensure_pch(
-        env_.gpp_, recipe.compiler_opt_level, recipe.cflags, recipe.pch_umbrella, fs::path(env_.out_root_) / "pch");
+    // Blackhole compute kernels use the compute PCH (STL, ckernel.h and the HAL); everything else, or a failed build,
+    // uses the STL PCH. The JIT compile server only builds the recipe's STL PCH.
+    std::string pch;
+    std::string pch_umbrella = recipe.pch_umbrella;
+    std::string pch_header_hashes;
+    if (this->is_compute_ && !this->is_fw_ && env_.get_arch() == tt::ARCH::BLACKHOLE) {
+        const std::string umbrella = (fs::path(env_.root_) / jit_build::COMPUTE_PCH_UMBRELLA).string();
+        pch = tt::jit_build::ensure_pch(
+            env_.gpp_,
+            recipe.compiler_opt_level,
+            recipe.cflags,
+            umbrella,
+            fs::path(env_.out_root_) / "pch",
+            includes_,
+            defines_);
+        if (!pch.empty()) {
+            // Read before the compile, so a concurrent rebuild of the PCH cannot give this object the new hashes.
+            std::ifstream hashes(pch + std::string(jit_build::PCH_DEPHASH_SUFFIX));
+            pch_header_hashes.assign(std::istreambuf_iterator<char>(hashes), std::istreambuf_iterator<char>());
+            pch_umbrella = umbrella;
+        }
+    }
+    if (pch.empty()) {
+        pch = tt::jit_build::ensure_pch(
+            env_.gpp_, recipe.compiler_opt_level, recipe.cflags, recipe.pch_umbrella, fs::path(env_.out_root_) / "pch");
+    }
 
     // Preserve the recipe's defines for watcher logging.
     std::vector<std::string> defines = recipe.defines;
@@ -931,7 +955,8 @@ void JitBuildState::compile_one(const string& out_dir, const JitBuildSettings* s
     fs::remove(log_file.path());
     bool result = tt::jit_build::utils::exec_command(args, out_dir, log_file.path());
     report_result(this->target_name_, "compile", fmt::format("{}", fmt::join(args, " ")), log_file.path(), result);
-    jit_build::write_dependency_hashes(out_dir, obj_temp_path, obj_temp_path + ".dephash", recipe.pch_umbrella);
+    jit_build::write_dependency_hashes(
+        out_dir, obj_temp_path, obj_temp_path + ".dephash", pch_umbrella, pch_header_hashes);
     fs::remove(temp_d_path);  // .d file not needed after hash is written
 }
 
