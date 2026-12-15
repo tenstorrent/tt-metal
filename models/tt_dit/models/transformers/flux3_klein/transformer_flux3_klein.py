@@ -329,7 +329,7 @@ class Flux3KleinTransformerState:
     mode_logical_n: dict[str, int | ttnn.Tensor]
     single_logical_n: int | ttnn.Tensor
     # Per schedule (a key such as the step count): each step's modulation rows, computed once (Flux3KleinTransformer.
-    # modulation_rows) by a caller whose timestep inputs stay the same tensors for the plan's lifetime
+    # modulation_rows) by a caller whose timestep inputs stay the same tensors for the transformer state's lifetime
     step_modulation: dict[object, list[Flux3KleinModulationRows]] = field(default_factory=dict)
 
     def deallocate(self) -> None:
@@ -351,8 +351,9 @@ class Flux3KleinTransformerState:
 
 
 class Flux3KleinModulationRows(NamedTuple):
-    """One step's modulation for a plan: each early mode's and the single stage's per-row (shift, scale + 1, gate),
-    and the output layer's shift and scale + 1. Depends only on the step's timestep inputs and the plan."""
+    """One step's modulation for a transformer state: each early mode's and the single stage's per-row (shift, scale +
+    1, gate), and the output layer's shift and scale + 1. Depends only on the step's timestep inputs and the transformer
+    state."""
 
     early: dict[str, tuple[ttnn.Tensor, ...]]
     single: tuple[ttnn.Tensor, ...]
@@ -465,11 +466,11 @@ class Flux3KleinTransformer(Module):
         ttnn.copy_host_to_device_tensor(self._logical_n_tensor(n, on_host=True), buffer)
         return buffer
 
-    def write_logical_n(self, plan: Flux3KleinTransformerState, *, sample: int) -> None:
-        """Write ``plan``'s attended lengths into the logical_n buffers it refers to. A plan reused across requests
-        keeps the buffers, not their values: another request with other lengths may have written them since."""
-        layout = plan.layout
-        for mode in plan.mode_logical_n:
+    def write_logical_n(self, state: Flux3KleinTransformerState, *, sample: int) -> None:
+        """Write ``state``'s attended lengths into the logical_n buffers it refers to. A transformer state reused across
+        requests keeps the buffers, not their values: another request with other lengths may have written them since."""
+        layout = state.layout
+        for mode in state.mode_logical_n:
             self._write_logical_n(sample, mode, layout.attended(mode))
         self._write_logical_n(sample, "single", layout.attended())
 
@@ -542,49 +543,50 @@ class Flux3KleinTransformer(Module):
         image_cond_embedded: ttnn.Tensor | None,
         t_embed: ttnn.Tensor,
         t_next_embed: ttnn.Tensor | None,
-        plan: Flux3KleinTransformerState,
+        state: Flux3KleinTransformerState,
         modulation: Flux3KleinModulationRows | None = None,
     ) -> tuple[ttnn.Tensor, Flux3KleinCarry]:
         """``modulation``: this step's rows from `modulation_rows` (t_embed / t_next_embed then go unused); None
         computes them here."""
-        layout = plan.layout
+        layout = state.layout
         if modulation is None:
-            modulation = self.modulation_rows(t_embed, t_next_embed, plan)
+            modulation = self.modulation_rows(t_embed, t_next_embed, state)
 
         x = {"image": self.emb_in_image(image_tokens, parallel_config=self._parallel_config), "text": text_embedded}
         if image_cond_embedded is not None:
             x["image_cond"] = image_cond_embedded
         for mode in layout.modes:
             mod = modulation.early[mode]
-            logical_length = plan.mode_logical_n.get(mode, layout.attended(mode))
-            x[mode] = self.early(mode, x[mode], rope=plan.mode_rope[mode], mod=mod, logical_length=logical_length)
+            logical_length = state.mode_logical_n.get(mode, layout.attended(mode))
+            x[mode] = self.early(mode, x[mode], rope=state.mode_rope[mode], mod=mod, logical_length=logical_length)
 
         parts = [x[m] for m in layout.modes]
         local = parts[0] if len(parts) == 1 else ttnn.concat(parts, dim=1)
-        h = gather_rows_over_sp(local, plan.assembly, ccl_manager=self._ccl_manager, sp_axis=self._sp_axis)
+        h = gather_rows_over_sp(local, state.assembly, ccl_manager=self._ccl_manager, sp_axis=self._sp_axis)
         for part in parts:
             ttnn.deallocate(part)
 
         return h, Flux3KleinCarry(
-            plan.single_rope,
+            state.single_rope,
             modulation.single,
-            plan.single_logical_n,
+            state.single_logical_n,
             modulation.final_shift,
             modulation.final_scale_plus_one,
-            plan.image_out,
+            state.image_out,
         )
 
     def modulation_rows(
-        self, t_embed: ttnn.Tensor, t_next_embed: ttnn.Tensor | None, plan: Flux3KleinTransformerState
+        self, t_embed: ttnn.Tensor, t_next_embed: ttnn.Tensor | None, state: Flux3KleinTransformerState
     ) -> Flux3KleinModulationRows:
-        """A step's modulation table gathered into the plan's per-row (shift, scale + 1, gate) for every stage."""
+        """A step's modulation table gathered into the transformer state's per-row (shift, scale + 1, gate) for every
+        stage."""
         table, (final_shift, final_scale_plus_one) = self.modulation(t_embed, t_next_embed)
         return Flux3KleinModulationRows(
             early={
-                mode: tuple(gather_rows(table, idx) for idx in plan.mode_modulation_indices[mode])
-                for mode in plan.layout.modes
+                mode: tuple(gather_rows(table, idx) for idx in state.mode_modulation_indices[mode])
+                for mode in state.layout.modes
             },
-            single=tuple(gather_rows(table, idx) for idx in plan.single_modulation_indices),
+            single=tuple(gather_rows(table, idx) for idx in state.single_modulation_indices),
             final_shift=final_shift,
             final_scale_plus_one=final_scale_plus_one,
         )

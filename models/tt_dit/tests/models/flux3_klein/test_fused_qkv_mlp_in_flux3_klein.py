@@ -64,7 +64,7 @@ def _diff(a: ttnn.Tensor, b: ttnn.Tensor) -> tuple[float, float]:
 
 @pytest.mark.parametrize("device_params", [{**ring_params_8k, "l1_small_size": 65536}], indirect=True)
 @pytest.mark.parametrize("mesh_device", [(TP, SP)], indirect=True)
-def test_linear1(*, mesh_device: ttnn.MeshDevice) -> None:
+def test_fused_qkv_mlp_in(*, mesh_device: ttnn.MeshDevice) -> None:
     tp_axis, sp_axis = 0, 1
     ccl = CCLManager(mesh_device=mesh_device, num_links=2, topology=ttnn.Topology.Ring)
     parallel = DiTGParallelConfigNoCFG(

@@ -172,9 +172,9 @@ def open_groups(
     sizes: Sequence[int] | None = None,
     **pipeline_kwargs,
 ):
-    """In a process: its mesh and one pipeline per group, built one after another (they share the weight cache).
-    Returns (mesh, pipelines); close each pipeline, then the mesh. Raises with nothing left open. Groups that serve
-    more than one size (`sizes`, every size by default) free the other sizes' CCL pairs and plans on a size switch
+    """In a process: its mesh and one pipeline per group, built one after another (they share the weight cache). Returns
+    (mesh, pipelines); close each pipeline, then the mesh. Raises with nothing left open. Groups that serve more than
+    one size (`sizes`, every size by default) free the other sizes' CCL pairs and transformer states on a size switch
     (free_other_sizes): a DP4 group holds one size's working set, not every size's."""
     import ttnn
 

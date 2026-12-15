@@ -74,12 +74,12 @@ def _block(ccl, mesh_shape: tuple[int, int], tp_axis: int) -> Flux3KleinTransfor
     )
 
 
-def test_linear1_rejects_a_two_chip_tp_axis(ccl, expect_error) -> None:
+def test_fused_qkv_mlp_in_rejects_a_two_chip_tp_axis(ccl, expect_error) -> None:
     with expect_error(ValueError, "fuse_qkv_mlp_in needs a ring TP axis"):
         _block(ccl, (4, 2), tp_axis=1)
 
 
-def test_linear1_takes_a_ring_tp_axis(ccl, expect_error) -> None:
+def test_fused_qkv_mlp_in_takes_a_ring_tp_axis(ccl, expect_error) -> None:
     # past the topology check: the stub grid, one row short of FUSED_QKV_MLP_IN_GRID_Y, stops it at the core-count check
     with expect_error(ValueError, "rows of cores"):
         _block(ccl, (4, 8), tp_axis=0)
@@ -126,7 +126,7 @@ def test_proj_out_fuses_its_reduce_scatter_on_a_ring_tp_axis_or_a_tabled_pair(
 
 
 @pytest.mark.parametrize(("mesh_shape", "tp_axis", "fused"), [((4, 8), 0, True), ((4, 2), 1, False), ((2, 2), 1, True)])
-def test_early_stacks_clone_only_after_a_fused_proj_out(monkeypatch, ccl, mesh_shape, tp_axis, fused) -> None:
+def test_mode_blocks_clone_only_after_a_fused_proj_out(monkeypatch, ccl, mesh_shape, tp_axis, fused) -> None:
     class Block(Module):
         fuses_proj_out = Flux3KleinTransformerBlock.fuses_proj_out
         proj_out_mmrs_config = Flux3KleinTransformerBlock.proj_out_mmrs_config

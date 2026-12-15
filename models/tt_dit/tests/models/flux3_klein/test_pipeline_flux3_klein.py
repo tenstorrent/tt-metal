@@ -39,13 +39,13 @@ def test_free_other_plans_keeps_the_request_layout():
             "distilled", 0, 4, {"image": image_rows, "image_cond": cond_rows, "text": 512}, 7, ids
         )
 
-    def plan(name):
+    def state(name):
         return types.SimpleNamespace(deallocate=lambda: freed.append(name))
 
     pipeline = object.__new__(Flux3KleinPipeline)
     pipeline._traces = {}
     pipeline._transformer_states = OrderedDict(
-        [(key(65536, 1024), plan("same")), (key(4096, 1024), plan("image")), (key(65536, 256), plan("cond"))]
+        [(key(65536, 1024), state("same")), (key(4096, 1024), state("image")), (key(65536, 256), state("cond"))]
     )
     pipeline._free_other_transformer_states(65536, 1024)
     assert list(pipeline._transformer_states) == [key(65536, 1024)] and sorted(freed) == ["cond", "image"]
