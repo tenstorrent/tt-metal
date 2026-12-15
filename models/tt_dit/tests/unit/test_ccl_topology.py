@@ -12,7 +12,7 @@ import ttnn
 
 from ...layers.linear import RowParallelLinear
 from ...models.transformers.ltx.transformer_ltx import LTXTransformerBlock
-from ...parallel.manager import CCLManager, CCLOp
+from ...parallel.manager import _2D_FABRICS, CCLManager, CCLOp
 from ...utils import tensor
 from ...utils.check import assert_quality
 
@@ -42,6 +42,12 @@ def test_set_topology_refuses_an_op_or_axis_it_does_not_know(expect_error, op, a
         _manager([Ring, Linear]).set_topology(op, Linear, axis)
 
 
+@pytest.mark.parametrize("topology", [ttnn.Topology.Mesh, ttnn.Topology.Torus, "ring"], ids=["mesh", "torus", "str"])
+def test_set_topology_takes_only_ring_or_linear(expect_error, topology) -> None:
+    with expect_error(ValueError, "takes Ring or Linear"):
+        _manager([Ring, Linear]).set_topology(CCLOp.REDUCE_SCATTER, topology, 0)
+
+
 def test_set_topology_refuses_a_topology_the_axis_cannot_run(expect_error) -> None:
     manager = _manager([Ring, Linear])
     with expect_error(ValueError, "can't run"):
@@ -64,6 +70,32 @@ def test_reduce_scatter_buffers_keep_output_only_pairs_apart(monkeypatch, fused_
     assert fused[0] is None and plain[0] is not None
     assert fused[1] is not plain[1]
     assert len(manager._ping_pong_buffer_cache) == 2
+
+
+@pytest.mark.parametrize(
+    ("fabric", "is_2d"),
+    [
+        (ttnn.FabricConfig.FABRIC_1D, False),
+        (ttnn.FabricConfig.FABRIC_1D_RING, False),
+        (ttnn.FabricConfig.FABRIC_2D, True),
+        (ttnn.FabricConfig.FABRIC_2D_TORUS_X, True),
+        (ttnn.FabricConfig.MGD_DEFAULT, True),
+    ],
+    ids=["fabric_1d", "fabric_1d_ring", "fabric_2d", "torus_x", "mgd_default"],
+)
+def test_fabric_is_2d(monkeypatch, fabric, is_2d) -> None:
+    monkeypatch.setattr(ttnn, "get_fabric_config", lambda mesh_device: fabric)
+    monkeypatch.setattr(ttnn, "synchronize_device", lambda mesh_device: None)
+    monkeypatch.setattr(CCLManager, "_usable", lambda self, topology: [Ring, Linear])
+    for name in ("_init_subdevice", "_init_semaphores"):
+        monkeypatch.setattr(CCLManager, name, lambda self: None)
+    assert CCLManager(SimpleNamespace()).fabric_is_2d == is_2d
+
+
+def test_2d_fabrics_match_the_fabric_layer() -> None:
+    """The manager's 2-D set is is_2d_fabric_config's (fabric.cpp): every FABRIC_2D* config and MGD_DEFAULT."""
+    configs = ttnn.FabricConfig.__members__
+    assert _2D_FABRICS == {f for name, f in configs.items() if name.startswith("FABRIC_2D") or name == "MGD_DEFAULT"}
 
 
 @pytest.mark.parametrize("topology", ["ring", ttnn.FabricType.TORUS_X], ids=["str", "fabric_type"])
@@ -228,7 +260,11 @@ def test_axis_topology_refuses_an_axis_the_mesh_lacks(mesh_device: ttnn.MeshDevi
 )
 def test_wrap_check_refuses_a_1d_mesh(expect_error, fabric_config) -> None:
     """A wrapping config refuses a 1-D mesh; one that never wraps answers Linear without looking at it."""
-    if ttnn.get_num_devices() < 8:
+    try:
+        chips = ttnn.get_num_devices()
+    except RuntimeError:  # no chips at all: the count itself raises
+        chips = 0
+    if chips < 8:
         pytest.skip("needs 8 chips")
     mesh_device = ttnn.open_mesh_device(ttnn.MeshShape([8]))  # fabric off: the rank check runs before any link query
     try:
