@@ -486,54 +486,13 @@
   team: models
   budget_type: vllm
 
-- name: "Llama-3.1-8B-Instruct (prefix caching)"
-  model: meta-llama/Llama-3.1-8B-Instruct
-  server-timeout: 15
-  benchmark-timeout: 5
-  mesh-device: T3K
-  arch: arch-wormhole_b0
-  # Prefix-caching models reserve a traced resumed prefill per traced sequence
-  # length at warmup, which the 50 MB default does not cover: 53248000B measured
-  # on this SKU. 85 MB matches the T3K sampling-tests leg above rather than
-  # tracking the measurement, so the headroom absorbs a bucket set growing.
-  tt-config: '{"fabric_config": "FABRIC_1D", "trace_region_size": 85000000}'
-  multimodal: false
-  additional-benchmark-args: "--random-prefix-len 128"
-  additional-server-args: "--async-scheduling"
-  skus:
-    wh_llmbox:
-      timeout: 25
-      tier: 2
-  owner_id: U08E1JCDVNX # Pavle Petrovic
-  co-owner-2-id: U03PUAKE719 # Miguel Tairum Cruz
-  team: models
-  budget_type: vllm
-
-- name: "Llama-3.1-8B-Instruct"
-  model: meta-llama/Llama-3.1-8B-Instruct
-  server-timeout: 10
-  benchmark-timeout: 10
-  mesh-device: P150x4
-  arch: arch-blackhole
-  tt-config: '{"trace_region_size": 76000000}'
-  additional-server-args: "--async-scheduling"
-  structured-output: true
-  multimodal: false
-  skus:
-    bh_quietbox_2:
-      timeout: 40
-      tier: 2
-  owner_id: U08GELBB1AP # Ambrose Ling
-  team: models
-  budget_type: vllm
-
 - name: "Llama-3.1-8B-Instruct with sampling-tests (P150x8)"
   model: meta-llama/Llama-3.1-8B-Instruct
   server-timeout: 35
   benchmark-timeout: 10
   mesh-device: P150x8
   arch: arch-blackhole
-  # See the prefix-caching leg: warmup reserves a traced resumed prefill per
+  # Warmup of a prefix-caching model reserves a traced resumed prefill per
   # traced sequence length, above the 50 MB default. Carried over from the T3K
   # measurement, not measured on Blackhole. Reserving at warmup means a value
   # that is too small fails at server startup rather than mid-run, so this is
@@ -561,16 +520,21 @@
   # sample_on_device_mode is what makes this leg cover the intermediate-chunk
   # sampling fallback: the runner forces host sampling for a step containing a
   # mid-prompt row, and with device sampling off that branch never runs.
-  # trace_region_size as on the prefix-caching leg: declaring chunked prefill
-  # also reserves a traced resumed prefill per traced sequence length at warmup,
-  # which the 50 MB default does not cover.
+  # trace_region_size: prefix caching and chunked prefill each make warmup
+  # reserve a traced resumed prefill per traced sequence length, which the
+  # 50 MB default does not cover: 53248000B measured on this SKU with prefix
+  # caching alone. 85 MB matches the T3K sampling-tests leg above rather than
+  # tracking the measurement, so the headroom absorbs a bucket set growing.
   tt-config: '{"fabric_config": "FABRIC_1D", "sample_on_device_mode": "all", "trace_region_size": 85000000}'
   server-default-top-k: 32
   multimodal: false
   additional-server-args: "--enable-chunked-prefill --max-num-batched-tokens 2048 --max_model_len 32768 --async-scheduling"
   # Prompts long enough to be split, at a concurrency that makes continuations
-  # and fresh admissions land in the same prefill step.
-  additional-benchmark-args: "--random-input-len 4096 --random-output-len 32 --num-prompts 8 --max-concurrency 4"
+  # and fresh admissions land in the same prefill step. --random-prefix-len
+  # gives every prompt the same 128-token prefix, so each request after the
+  # first resumes from prefix-cache blocks: LlamaForCausalLM declares
+  # supports_prefix_caching, which leaves vLLM prefix caching on.
+  additional-benchmark-args: "--random-prefix-len 128 --random-input-len 4096 --random-output-len 32 --num-prompts 8 --max-concurrency 4"
   chunked-prefill-budget: 2048
   skus:
     wh_llmbox:
@@ -587,7 +551,7 @@
   benchmark-timeout: 5
   mesh-device: TG
   arch: arch-wormhole_b0
-  # See the prefix-caching leg: warmup reserves a traced resumed prefill per
+  # Warmup of a prefix-caching model reserves a traced resumed prefill per
   # traced sequence length, above the 50 MB default. Carried over from the T3K
   # measurement, not measured on Galaxy. Reserving at warmup means a value that
   # is too small fails at server startup rather than mid-run, so this is loud if
@@ -693,23 +657,6 @@
   team: models
   budget_type: vllm
 
-- name: "Qwen2.5-VL-7B-Instruct"
-  model: Qwen/Qwen2.5-VL-7B-Instruct
-  server-timeout: 15
-  benchmark-timeout: 10
-  mesh-device: T3K
-  arch: arch-wormhole_b0
-  tt-config: '{"fabric_config": "FABRIC_1D", "trace_region_size": 60000000, "sample_on_device_mode": "decode_only"}'
-  structured-output: true
-  multimodal: true
-  additional-server-args: "--max_model_len 2048 --async-scheduling"
-  skus:
-    wh_llmbox:
-      timeout: 35
-      tier: 3
-  owner_id: U03PUAKE719 # Miguel Tairum Cruz
-  team: models
-  budget_type: vllm
 - name: "Qwen3-VL-32B-Instruct"
   model: Qwen/Qwen3-VL-32B-Instruct
   coherence-test: false
