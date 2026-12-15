@@ -8,13 +8,13 @@
 #include <tt-metalium/mesh/multihost/distributed_context.hpp>
 #include <utility>
 
-#include "tt-metalium/mesh/legacy/device.hpp"
-#include "tt-metalium/mesh/mesh_device.hpp"
+#include <tt-metalium/mesh/legacy/device.hpp>
+#include <tt-metalium/mesh/mesh_device.hpp>
 #include "mesh_device_impl.hpp"
 #include "mesh_event_impl.hpp"
 #include "mesh_command_queue_base.hpp"
 #include "mesh_workload_impl.hpp"
-#include "tt-metalium/workload/program.hpp"
+#include <tt-metalium/workload/program.hpp>
 #include "dispatch/host_cq.hpp"
 #include <internal/service/service_core_manager.hpp>
 #include "impl/internal/service/service_core_manager_impl.hpp"

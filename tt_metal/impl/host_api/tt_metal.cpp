@@ -20,7 +20,7 @@
 #include <tt-metalium/workload/legacy/host_api.hpp>
 #include <tt-metalium/discovery/cluster.hpp>
 #include <tt-metalium/utils/runtime_config.hpp>
-#include <experimental/dispatch_context.hpp>
+#include <tt-metalium/experimental/dispatch_context.hpp>
 #include <enchantum/enchantum.hpp>
 #include <memory>
 #include <tt-metalium/execution/slow_dispatch.hpp>
@@ -34,20 +34,20 @@
 #include <type_traits>
 #include <variant>
 
-#include "tt-metalium/memory/buffer/buffer_types.hpp"
-#include "tt-metalium/workload/legacy/circular_buffer_config.hpp"
+#include <tt-metalium/memory/buffer/buffer_types.hpp>
+#include <tt-metalium/workload/legacy/circular_buffer_config.hpp>
 #include "llrt/tt_cluster.hpp"
 #include <tt-umd-workload/cluster.hpp>
 #include <tt-umd/cluster_descriptor.hpp>
 #include <filesystem>
-#include "tt-metalium/mesh/legacy/device.hpp"
+#include <tt-metalium/mesh/legacy/device.hpp>
 #include "context/metal_context.hpp"
 #include "kernels/kernel.hpp"
 #include "dispatch/dispatch_settings.hpp"
 #include "device/device_impl.hpp"
 #include "distributed/mesh_device_impl.hpp"
 #include <tt-metalium/vocabulary/hal_types.hpp>
-#include "tt-metalium/workload/legacy/kernel_types.hpp"
+#include <tt-metalium/workload/legacy/kernel_types.hpp>
 #include "lightmetal/host_api_capture_helpers.hpp"
 #include "lightmetal/lightmetal_capture.hpp"
 #include <tt-metalium/experimental/lightmetal/lightmetal_binary.hpp>

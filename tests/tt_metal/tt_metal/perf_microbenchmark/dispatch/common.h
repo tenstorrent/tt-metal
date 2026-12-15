@@ -14,7 +14,7 @@
 #include <tt-metalium/mesh/legacy/device.hpp>
 #include <tt-metalium/mesh/allocator.hpp>
 
-#include "tt-metalium/execution/slow_dispatch.hpp"
+#include <tt-metalium/execution/slow_dispatch.hpp>
 #include "tt_metal/impl/dispatch/kernels/cq_commands.hpp"
 #include "tt_metal/impl/dispatch/command_queue_common.hpp"
 
