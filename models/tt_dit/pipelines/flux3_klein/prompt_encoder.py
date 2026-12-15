@@ -70,7 +70,7 @@ class Flux3KleinPromptEncoder:
 
         return prompt_embeds, text_ids(prompt_embeds.shape[-2]), valid
 
-    def _rope_rows(self, attention_mask: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    def rope_rows(self, attention_mask: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         """One prompt's bf16 cos / sin on the host (what `_rope` uploads)."""
         cos, sin = self._encoder.create_rope_tensors(1, int(attention_mask.shape[-1]), attention_mask)
         return cos.to(torch.bfloat16), sin.to(torch.bfloat16)
@@ -81,7 +81,7 @@ class Flux3KleinPromptEncoder:
             self._rope_cache.move_to_end(key)
             return self._rope_cache[key]
         pair = self._rope_cache[key] = tuple(
-            bf16_tensor(x, device=self._device) for x in self._rope_rows(attention_mask)
+            bf16_tensor(x, device=self._device) for x in self.rope_rows(attention_mask)
         )
         if len(self._rope_cache) > _ROPE_CACHE_SIZE:
             for t in self._rope_cache.popitem(last=False)[1]:
