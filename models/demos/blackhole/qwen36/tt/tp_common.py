@@ -12,6 +12,7 @@ import torch
 
 import ttnn
 from models.common.utility_functions import is_blackhole
+from models.demos.blackhole.qwen36.tt import e4c  # E4m precision switches (private checkout; defaults = stock)
 from models.tt_transformers.tt.ccl import tt_all_reduce
 
 # Hardware constants
@@ -451,7 +452,7 @@ def shard_w(torch_tensor, mesh, dim, memory_config, cache_path, dtype=ttnn.bfloa
     return ttnn.as_tensor(
         torch_tensor,
         preprocess=lambda t: t.to(torch.bfloat16).T.contiguous(),
-        dtype=dtype,
+        dtype=e4c.wdtype(dtype),
         device=mesh,
         mesh_mapper=tp_shard_mapper(mesh, dim),
         layout=ttnn.TILE_LAYOUT,
@@ -665,7 +666,7 @@ def all_gather_matmul_prefill(
         weight_tensor=weight,
         config=cfg,
         fused_activation=fused_activation,
-        compute_kernel_config=compute_cfg,
+        compute_kernel_config=e4c.mm(compute_cfg),
         multi_device_global_semaphore=tt_ccl.get_and_cycle_ag_semaphore_handles(cluster_axis),
         num_links=num_links,
         topology=topology,
@@ -709,12 +710,16 @@ def all_gather_swiglu_prefill(
     bf8_tmp, gather_buf = None, None
     if act_bf8:
         x4, gather_buf, bf8_tmp = _agmm_bf8_inputs(x4, tt_ccl, None)
-    cfg, num_links, workers = _agmm_launch_config(K_local, grid, 8, 16, config_override)
+    # E4m: BF16 weights double the in1 CB; N blocking only groups output tiles (the per-tile K accumulation is
+    # unchanged), so 8 is numerically identical and keeps the CBs in L1 (as E4c). Stock (bfp4 weights): 16.
+    cfg, num_links, workers = _agmm_launch_config(
+        K_local, grid, 8, 8 if weight.dtype == ttnn.bfloat16 else 16, config_override
+    )
     out = ttnn.experimental.all_gather_minimal_matmul_async(
         input_tensor=x4,
         weight_tensor=weight,
         config=cfg,
-        compute_kernel_config=compute_cfg,
+        compute_kernel_config=e4c.mm(compute_cfg),
         multi_device_global_semaphore=tt_ccl.get_and_cycle_ag_semaphore_handles(cluster_axis),
         num_links=num_links,
         topology=topology,
@@ -933,7 +938,7 @@ def matmul_reduce_scatter_prefill(x, weight, tt_ccl, compute_cfg, topology, nd, 
         subdevice_id=None,
         memory_config_mm=ttnn.DRAM_MEMORY_CONFIG,
         program_config=pc,
-        compute_kernel_config=compute_cfg,
+        compute_kernel_config=e4c.mm(compute_cfg),
     )
     return ttnn.clone(rs, memory_config=ttnn.DRAM_MEMORY_CONFIG)
 
@@ -971,7 +976,7 @@ def sharded_decode_matmul(
         return ttnn.to_memory_config(out, decode_out_memory_config)
     pc = prefill_progcfg_fn(seq, prefill_k, weight.shape[-1])
     return ttnn.linear(
-        x, weight, compute_kernel_config=compute_cfg, program_config=pc, memory_config=ttnn.DRAM_MEMORY_CONFIG
+        x, weight, compute_kernel_config=e4c.mm(compute_cfg), program_config=pc, memory_config=ttnn.DRAM_MEMORY_CONFIG
     )
 
 

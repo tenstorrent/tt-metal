@@ -10,6 +10,7 @@ import os
 from dataclasses import dataclass
 
 import ttnn
+from models.demos.blackhole.qwen36.tt import e4c  # E4m precision switches (private checkout; defaults = stock)
 
 
 @dataclass(frozen=True)
@@ -39,7 +40,7 @@ def _build_gate_up(gate_w, up_w, mesh, tp, cache_path):
     return ttnn.as_tensor(
         gate_w,
         preprocess=pack,
-        dtype=ttnn.bfloat4_b,
+        dtype=e4c.wdtype(ttnn.bfloat4_b),
         device=mesh,
         mesh_mapper=tpc.tp_shard_mapper(mesh, -1),
         layout=ttnn.TILE_LAYOUT,
@@ -82,6 +83,22 @@ def load_mlp_weights(mesh_device, state_dict, tensor_cache_path=None, args=None,
             if tpc.mlp_gateup_agmm_enabled(tp) and use_gateup_agmm
             else None
         )
+
+        # E4m: BF16 weights -> skip the decode-only w1/w3 copies (prefill uses w_gate_up); ~5.7 GB/chip.
+        if e4c.CFG.weights_bf16 and wgu is not None:
+            return MLPWeights(
+                w1=None,
+                w3=None,
+                w2=tpc.shard_w(
+                    state_dict["down_proj.weight"],
+                    mesh_device,
+                    dim=0,
+                    memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                    cache_path=cache("down_proj"),
+                    dtype=ttnn.bfloat8_b,
+                ),
+                w_gate_up=wgu,
+            )
 
         if dram_sharded:
             return MLPWeights(
@@ -378,6 +395,22 @@ class Qwen36MLP:
                 hidden = ttnn.mul(w1_act, w3_out, memory_config=mc_out)
                 ttnn.deallocate(w1_act)
             ttnn.deallocate(w3_out)
+        if e4c.CFG.matmul and hidden.shape[-2] > ttnn.TILE_SIZE:
+            # E4m (as E4c): fp32 partials + fp32 reduce-scatter through the fused matmul + reduce-scatter path
+            # (HiFi4, fp32 dest). The op's output dtype is its input's: cast the BF16 activation to fp32 (lossless).
+            h32 = ttnn.typecast(hidden, ttnn.float32, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+            ttnn.deallocate(hidden)
+            out = tpc.matmul_reduce_scatter_prefill(
+                ttnn.reshape(h32, (1, 1, h32.shape[-2], h32.shape[-1])),
+                w.w2,
+                self.tt_ccl,
+                e4c.HIFI4_FP32,
+                args.ccl_topology(),
+                self.num_devices,
+                ttnn.float32,
+            )
+            ttnn.deallocate(h32)
+            return out
         # Prefill w2: 2D progcfg on (8,10); decode (M<=32) keeps ttnn-auto.
         w2_pc = None
         if self._mlp_1d_decode and hidden.shape[-2] <= ttnn.TILE_SIZE:
