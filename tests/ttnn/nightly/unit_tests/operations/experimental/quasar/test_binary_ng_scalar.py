@@ -12,8 +12,8 @@ the compute waits on in1 once and reuses tile index 0. This is the make-or-break
 plain cacheable fill would leave the consumer reading zeros (out ~ a / ~ 0) or corrupt the neighbor DFB.
 
 add/subtract are bf16-FPU. The metal_v2 / DFB tensor-scalar path is arch-portable -- CB-backed on
-Wormhole/Blackhole, overlay-backed on Quasar -- and the is_scalar gate admits interleaved + sharded
-scalar ops to it with no arch check, so these tests run on all three.
+Wormhole/Blackhole, overlay-backed on Quasar, where it runs only with TTNN_QSR_NATIVE=0 -- so these tests
+run on all three.
 
 Routing: every case here runs a DFB factory: on Quasar the native factory by default, and the Metal 2.0 factory with
 TTNN_QSR_NATIVE=0 or off Quasar; an op outside their slices throws. The program-cache test below guards the property
@@ -74,12 +74,8 @@ def test_scalar_fp32_interleaved(device, op_name, scalar):
     # (non-commutative) guards an a/scalar operand swap; two scalars exercise the program-hash scalar fold.
     # Reuses _run_scalar (fp32 is exact enough for the file's _PCC[float32] = 0.9999).
     #
-    # int32 tensor-scalar is intentionally NOT covered here: although the gate's format invariant would
-    # admit int32 add/multiply (their RHS derives to int32 == a, and add_int_sfpu / mul_int_sfpu are in
-    # the SFPU scalar kernel), the int32 SFPU tile ops do NOT produce correct results on the Quasar DFB
-    # compute path (empirically: scalar add/mul return all-zero tiles, int32 tensor-tensor returns
-    # garbage) -- a compute/sim-level gap, not a format issue. The gate refuses every int32 op, so
-    # this stays out of the suite until the int32 DFB compute path is fixed.
+    # int32 tensor-scalar is not covered: the gate refuses every int32 op, because the Metal 2.0 factory
+    # unpacks Int32 through SrcA, and Quasar cannot do that (32-bit data unpacks only to Dest or SrcS).
     _run_scalar(device, op_name, ttnn.DRAM_MEMORY_CONFIG, ttnn.float32, [2, 1, 64, 128], scalar)
 
 

@@ -4,7 +4,7 @@
 #include <tt_stl/reflection.hpp>
 
 #include "fabric_command_interface.hpp"
-#include <tt-metalium/experimental/fabric/control_plane.hpp>
+#include "tt_metal/fabric/control_plane.hpp"
 #include "impl/context/metal_context.hpp"
 #include <llrt/tt_cluster.hpp>
 #include <thread>

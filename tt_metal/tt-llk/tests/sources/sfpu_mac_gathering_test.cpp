@@ -3,7 +3,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // Build-only driver: instantiates mac_init under ENABLE_GATHERING so test_gathering_config.py can
-// inspect its replay record in the math ELF (the harness has no mac test; ttnn drives the kernel).
+// inspect its replay record in the math ELF (sfpu_ternary_test.cpp runs mac without gathering).
 
 #ifndef ENABLE_GATHERING
 #define ENABLE_GATHERING

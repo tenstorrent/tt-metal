@@ -3,6 +3,9 @@
 ## Overview
 This repository contains a high-performance training framework developed in C++ designed to efficiently leverage the computational capabilities of Tenstorrent hardware. The framework is optimized to accelerate model training tasks, providing a seamless interface for training deep learning models on Tenstorrent's advanced hardware architecture.
 
+## Supported hardware
+tt-train supports Blackhole only: P100, P150 and P300 cards, LoudBox, QuietBox and Galaxy. Wormhole is not supported. tt-train's CI runs on Blackhole only, and some of its kernels, such as the fused SwiGLU backward, build only for Blackhole.
+
 # Prerequisites
 
 tt-train is built as part of tt-metal. Before building, ensure you have:
@@ -41,42 +44,36 @@ tt-train is built using the `build_metal.sh` script from the tt-metal root direc
 
 # Run
 ## MNIST
-### Training
-```
-# Navigate to the root directory of the repository
-./build/sources/examples/mnist_mlp/mnist_mlp --model_path mnist_mlp.msgpack --num_epochs 10
-```
-### Evaluation
-```
-# Navigate to the root directory of the repository
-./build/sources/examples/mnist_mlp/mnist_mlp --model_path mnist_mlp.msgpack -e 1
-```
+The MNIST example is a Python notebook: [`sources/examples/mnist_mlp/mnist_example.ipynb`](sources/examples/mnist_mlp/mnist_example.ipynb).
 
 ## NanoGPT Shakespeare
 ### Training
 ```
 # Navigate to the root directory of the repository
-TT_LOGGER_LEVEL=FATAL ./build/sources/examples/nano_gpt/nano_gpt
+export TT_METAL_RUNTIME_ROOT="$PWD"
+TT_LOGGER_LEVEL=FATAL python tt-train/sources/examples/train/train.py \
+    --config tt-train/configs/training_configs/training_shakespeare_nanogpt_char.yaml
 ```
+
+This character-level config uses `data/shakespeare.txt`, downloaded by the
+TT-Train CMake configuration, without a separate tokenization step.
 
 Training loss example from [wandb project](https://wandb.ai/tenstorrent-ml/tt_train_nano_gpt):
 ![NanoGPT training wandb chart](./images/nano-gpt-training-example.png)
 
-
-For more information on training with the C++ version, please see the [NanoGPT Example README](sources/examples/nano_gpt/README.md).
-
-For both training and evaluation, we encourage you to use the Python version of NanoGPT, which can be used via Jupyter Notebook found in the NanoGPT example directory.
-
 More information on available configuration options can be found in the [configs directory](configs/README.md).
 
 ### Nightly only tests
-If CI fails, but local tests pass as expected, please consider changing the
-is_nightly_tt_train_tests_enabled in the nano_gpt_test.cpp
-TT-Train nightly tests are all tests with "NIGHTLY_" in the name.
-To run it in github please search for `Nightly tt-metal L2 tests`.
+TT-Train nightly tests are gtests whose names contain `NIGHTLY_` (for example
+SDPA, MoE, and optimizer tests). They run in the Blackhole nightly legs via
+`--gtest_filter=*NIGHTLY_*` in `tests/pipeline_reorg/train_unit_tests.yaml`.
+
+If CI fails but local runs pass, confirm the gtest filter and SKU before changing
+expected values or thresholds. To run them in GitHub Actions, search for
+`Nightly tt-metal L2 tests`.
 
 ### wandb support
-If you don't have an account to wandb (or don't want to use it), use `-w 0` argument or run `wandb offline` beforehand (creates `wandb/settings` file)
+The NanoGPT example (Python `train.py`) does not log to wandb and has no wandb flag. Built-in wandb logging is available only in the GRPO trainer (`report_to="wandb"`); see [GRPO_TRAINER.md](docs/GRPO_TRAINER.md).
 
 ### GPU baseline
 [This repository](https://github.com/philei-tt/tt-train_nanoGPT-gpu-baseline) can be used to compare speed and accuracy to GPU implementation of nanoGPT and gpt2s

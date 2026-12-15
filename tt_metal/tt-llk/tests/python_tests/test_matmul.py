@@ -3,14 +3,16 @@
 
 from typing import List
 
+import pytest
 import torch
 from helpers.device import BootMode
 from helpers.format_config import DataFormat, FormatConfig, is_dest_acc_needed
-from helpers.golden_generators import MatmulGolden, get_golden_generator
+from helpers.golden_generators import TILE_DIM, MatmulGolden, get_golden_generator
 from helpers.llk_params import (
     ALL_MATH_FIDELITIES,
     DEST_ACC_MODES,
     DestAccumulation,
+    DestSync,
     PerfRunType,
     Transpose,
     format_dict,
@@ -18,21 +20,35 @@ from helpers.llk_params import (
 from helpers.matmul_sweep import (
     generate_matmul_dimension_combinations,
     generate_tile_dims,
+    matmul_fits_l1,
 )
-from helpers.param_config import input_output_formats, max_dest_tiles, parametrize
+from helpers.param_config import (
+    flat_axes,
+    input_output_formats,
+    max_dest_tiles,
+    parametrize,
+)
+from helpers.perf.blaze import compile_only
 from helpers.stimuli_config import StimuliConfig
 from helpers.stimuli_generator import StimuliSpec, generate_stimuli
 from helpers.test_config import TestConfig
 from helpers.test_variant_parameters import (
     CRK_TILE_DIMM,
+    DEST_INDEX,
     DEST_SYNC,
+    IN_TILE_DIMS,
     LOOP_FACTOR,
     MATH_FIDELITY,
+    MATMUL_ROW_MOP,
+    NUM_BLOCKS,
     NUM_FACES,
+    NUM_TILES_IN_BLOCK,
+    PARTIAL_FACE,
     PERF_RUN_TYPE,
     THROTTLE_LEVEL,
     TILE_COUNT,
     UNPACK_TRANS_FACES,
+    UNPACK_TRANS_WITHIN_FACE,
 )
 from helpers.tilize_untilize import tilize_block
 from helpers.utils import passed_test
@@ -51,7 +67,7 @@ def generate_format_aware_matmul_combinations(
     3. When dest_acc=Yes: max 4 tiles (32-bit dest register)
     4. When dest_acc=No: max 8 tiles (16-bit dest register)
 
-    Returns: List of (format, dest_acc, dimensions) tuples
+    Returns: List of (formats, dest_acc, ct_dim, rt_dim, kt_dim) tuples
     """
     combinations = []
 
@@ -61,7 +77,18 @@ def generate_format_aware_matmul_combinations(
                 dest_acc == DestAccumulation.Yes or is_dest_acc_needed(fmt)
             )
             dimensions_list = generate_matmul_dimension_combinations(max_tiles)
-            combinations.extend([(fmt, dest_acc, dims) for dims in dimensions_list])
+            combinations.extend(
+                [
+                    (
+                        fmt,
+                        dest_acc,
+                        input_B_dims[1] // TILE_DIM,
+                        input_A_dims[0] // TILE_DIM,
+                        input_A_dims[1] // TILE_DIM,
+                    )
+                    for input_A_dims, input_B_dims in dimensions_list
+                ]
+            )
 
     return combinations
 
@@ -76,22 +103,31 @@ ALL_MATMUL_COMBINATIONS = generate_format_aware_matmul_combinations(
 )
 
 
+MATMUL_AXIS_NAMES = ("formats", "dest_acc", "ct_dim", "rt_dim", "kt_dim")
+
+
 @parametrize(
     math_fidelity=ALL_MATH_FIDELITIES,
-    format_dest_acc_and_dims=ALL_MATMUL_COMBINATIONS,
+    **flat_axes(MATMUL_AXIS_NAMES, ALL_MATMUL_COMBINATIONS),
 )
 # Note: this test is used to test boot modes, that is why it has them piped as default arguments to the test itself
 def test_matmul(
     math_fidelity,
-    format_dest_acc_and_dims,
+    formats,
+    dest_acc,
+    ct_dim,
+    rt_dim,
+    kt_dim,
     boot_mode=BootMode.DEFAULT,
 ):
-    torch_format = format_dict[format_dest_acc_and_dims[0].output_format]
+    torch_format = format_dict[formats.output_format]
 
-    formats = format_dest_acc_and_dims[0]
-    dest_acc = format_dest_acc_and_dims[1]
-    input_A_dimensions = format_dest_acc_and_dims[2][0]
-    input_B_dimensions = format_dest_acc_and_dims[2][1]
+    # A, B and the result are addressed through their real L1 buffers
+    if not matmul_fits_l1(formats, rt_dim, ct_dim, kt_dim):
+        pytest.skip(f"matmul {rt_dim}x{ct_dim}x{kt_dim} does not fit in L1")
+
+    input_A_dimensions = [rt_dim * TILE_DIM, kt_dim * TILE_DIM]
+    input_B_dimensions = [kt_dim * TILE_DIM, ct_dim * TILE_DIM]
 
     sfpu_false_spec = StimuliSpec.uniform(low=0.0, high=1.0)
     src_A, tile_cnt_A, src_B, tile_cnt_B = generate_stimuli(
@@ -132,21 +168,30 @@ def test_matmul(
         tilized_A = src_A
         tilized_B = src_B
 
+    # The kernel also reads the dest index, block, tile-shape and partial-face params; the perf report has no
+    # columns for them, so they stay compile-only. Parameters with one value per variant are templates.
     configuration = TestConfig(
         "sources/matmul_test.cpp",
         formats,
         templates=[
             MATH_FIDELITY(math_fidelity),
-            PERF_RUN_TYPE(PerfRunType.L1_TO_L1),
-            DEST_SYNC(),
+            DEST_SYNC(DestSync.Half),
             THROTTLE_LEVEL(),
-        ],
-        runtimes=[
-            NUM_FACES(),
-            TILE_COUNT(matmul_dims.output_tile_cnt),
-            CRK_TILE_DIMM(matmul_dims.ct_dim, matmul_dims.rt_dim, matmul_dims.kt_dim),
+            compile_only(MATMUL_ROW_MOP()),
             LOOP_FACTOR(1),
             UNPACK_TRANS_FACES(Transpose.No),
+            NUM_FACES(),
+            compile_only(DEST_INDEX()),
+            compile_only(PARTIAL_FACE()),
+            compile_only(IN_TILE_DIMS()),
+            compile_only(NUM_BLOCKS()),
+            PERF_RUN_TYPE(PerfRunType.L1_TO_L1),
+        ],
+        runtimes=[
+            TILE_COUNT(matmul_dims.rt_dim * matmul_dims.ct_dim * matmul_dims.kt_dim),
+            compile_only(UNPACK_TRANS_WITHIN_FACE(Transpose.No)),
+            compile_only(NUM_TILES_IN_BLOCK(matmul_dims.rt_dim * matmul_dims.ct_dim)),
+            CRK_TILE_DIMM(matmul_dims.ct_dim, matmul_dims.rt_dim, matmul_dims.kt_dim),
         ],
         variant_stimuli=StimuliConfig(
             tilized_A.flatten(),

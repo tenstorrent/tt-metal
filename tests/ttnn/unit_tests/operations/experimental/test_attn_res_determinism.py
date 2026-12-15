@@ -6,7 +6,7 @@
 The ops' accuracy is gated in their own test files; this one only asks whether a run repeats. Each
 test builds its inputs, persistent buffers and semaphores once, the way the model holds them, keeps
 the first run's outputs on device as the reference, and folds every later run's exact mismatch into
-one device marker read back at the end (`device_determinism.py`). Without a sync the chips drift
+one device marker read back at the end. Without a sync the chips drift
 apart, which is what exposes a buffer or a semaphore reused before a slow peer is done with it.
 
 Shapes are K3's: `d = 7168` over TP4, so 1792 columns per chip, and the 5120-token chunk over the SP
@@ -23,15 +23,19 @@ import torch
 from loguru import logger
 
 import ttnn
-from models.common.utility_functions import run_for_blackhole
-from models.demos.deepseek_v3_d_p.tests.attn_res.device_determinism import (
+from tt_py_test_utils_common.utility_functions import run_for_blackhole
+from tests.ttnn.unit_tests.operations.experimental.device_determinism import (
     deterministic_input,
     device_mismatch_marker_is_set,
     fold_mismatches,
     mismatch_report,
 )
-from models.demos.deepseek_v3_d_p.tt.attn_res.attn_res import STATS_FIDELITY
-from models.demos.deepseek_v3_d_p.tt.tt_ccl import get_num_links, per_axis_topology
+from tests.ttnn.unit_tests.operations.experimental.fabric_topology import get_num_links, per_axis_topology
+
+# Mirrors models/demos/deepseek_v3_d_p/tt/attn_res/attn_res.py.
+STATS_FIDELITY = ttnn.WormholeComputeKernelConfig(
+    math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True, packer_l1_acc=True
+)
 
 pytestmark = run_for_blackhole()
 
@@ -120,7 +124,7 @@ def _block_stats(mesh_device, sealed, queries, gathered, semaphore):
         gathered=gathered,
         cluster_axis=TP_AXIS,
         semaphore=semaphore,
-        topology=per_axis_topology()[TP_AXIS],
+        topology=per_axis_topology(mesh_device=mesh_device)[TP_AXIS],
         num_links=_num_links(mesh_device),
         compute_kernel_config=STATS_FIDELITY,
     )
@@ -246,7 +250,7 @@ def test_attn_res_gather_softmax_repeats(mesh_device, device_params):
                 semaphore,
                 site=site,
                 cluster_axis=TP_AXIS,
-                topology=per_axis_topology()[TP_AXIS],
+                topology=per_axis_topology(mesh_device=mesh_device)[TP_AXIS],
                 inv_hidden_size=1.0 / HIDDEN_SIZE,
                 eps=EPS,
                 pending=pending,
