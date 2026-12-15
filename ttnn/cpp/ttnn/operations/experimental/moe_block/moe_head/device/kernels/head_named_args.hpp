@@ -58,6 +58,7 @@ inline constexpr const char* kXStepsCached = "x_steps_cached";
 inline constexpr const char* kKStepsPerShard = "k_steps_per_shard";
 // the x segments a shard: a shard is gathered, counted ready and processed in segments of k_steps_per_shard / it K
 // steps (HeadModel::x_segments_per_shard)
+inline constexpr const char* kXDirectPackets = "x_direct_packets";
 inline constexpr const char* kXGatherSteps = "x_gather_steps";
 inline constexpr const char* kXSegmentsPerShard = "x_segments_per_shard";
 inline constexpr const char* kTilesPerPacket = "tiles_per_packet";

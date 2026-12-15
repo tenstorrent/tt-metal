@@ -391,11 +391,13 @@ std::vector<KernelDescriptor> ChipProgram::engine(std::vector<CBDescriptor>& cbs
     const int64_t router_scratch_bytes = std::min(sizing.at("rx"), int64_t(x_offset)) - sizing.at("wown");
     const bool cache_router_weights = router_weight_bytes <= router_scratch_bytes;
     const uint32_t logit_bytes = sizing.router_expert_tiles_per_column * router_core_row_tiles * kFp32TileBytes;
-    // When all receivers can retain W, use the vacated W slots for the earlier logits.
-    // Keep the last iteration at ro since it may stay live during gate/up.
+    // With the full local X shard resident, keep its router weights resident
+    // too so the column can stream them without waiting for slot credits.
+    // Multiple iterations can reuse the weights and store earlier logits
+    // in the vacated slots. Keep the final logits at ro during gate/up.
     const int64_t earlier_logit_bytes = int64_t(model.router_iterations - 1) * logit_bytes;
-    const bool retain_router_weights =
-        model.router_iterations > 1 && cache_router_weights && earlier_logit_bytes <= sizing.at("ro") - sizing.at("rw");
+    const bool retain_router_weights = (reuse_router_x || model.router_iterations > 1) && cache_router_weights &&
+                                       earlier_logit_bytes <= sizing.at("ro") - sizing.at("rw");
     const uint32_t output_prefix = retain_router_weights ? u32(earlier_logit_bytes) : 0;
     add_cb(
         kRouterWCb,

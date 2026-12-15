@@ -550,7 +550,9 @@ void process_row_block(const ColumnDataflowArgs& args, uint32_t block, uint32_t&
                 // The full K slice occupies one CB traversal. Republish the same pages
                 // after each traversal, then reclaim the storage for the W stream.
                 constexpr uint32_t pages = router_expert_tiles_per_column * router_k_tiles;
-                if (iteration + 1 == router_iterations) {
+                // With a single iteration the first shared reads would compete
+                // with the last router weights. Let the normal stream start them.
+                if (iterating && iteration + 1 == router_iterations) {
                     prefetch_w_blocks(0, /*reclaim_router=*/true);
                 }
                 cb_reserve_back(router_w_cb, pages);

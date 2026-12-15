@@ -21,6 +21,7 @@
 
 // (x's accessor args: the kernel's only positional compile-time args, from 0 - the rest are named: x_gather.hpp)
 constexpr auto x_accessor_args = TensorAccessorArgs<0>();
+constexpr uint32_t direct_packets = get_named_compile_time_arg_val(x_gather_names::kXDirectPackets);
 
 // An entry of my x gather: a shard this port sends on (entry 0: my chip's own; then the relayed ones), in place - 4
 // words each (head_gather_program.cpp ChipProgram::gather, `reader_entries`)
@@ -116,11 +117,7 @@ void process_row_block(uint32_t block, const FabricPortStagerArgs& args) {
                     }
                     const uint32_t cb_address =
                         write_address + batch_packets * tiles_per_packet * moe_block_tiles::kBf16TileBytes;
-                    // Read one staging group per release in the first segment directly
-                    // from X while the matrix cores load their local shards.
-                    constexpr uint32_t leading_packets = packets_per_group * (x_segment_steps / x_gather_steps);
-                    const bool leading_group =
-                        x_segments_per_shard > 1 && chunk == 0 && entry == 0 && packets_staged < leading_packets;
+                    const bool leading_group = chunk == 0 && entry == 0 && packets_staged < direct_packets;
                     if (entry != 0) {
                         noc_semaphore_wait_min(
                             arrived,

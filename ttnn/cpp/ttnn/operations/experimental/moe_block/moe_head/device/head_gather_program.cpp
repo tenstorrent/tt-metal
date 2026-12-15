@@ -359,6 +359,12 @@ std::vector<KernelDescriptor> ChipProgram::gather(std::vector<CBDescriptor>& cbs
         data_movement(DataMovementProcessor::RISCV_0, NOC::RISCV_1_default));
     append_accessor(reader.compile_time_args, buffers[SOURCE_X]);
     set_port_named_args(reader);
+    // Stage one group per release while the engine loads X. For a split whole shard,
+    // overlap these extra DRAM reads only when every column has router work.
+    const uint32_t releases = model.x_segment_steps / model.x_gather_steps();
+    const bool overlap_router = sizing.row_chunks == 1 && releases > 1 && model.expert_tiles >= sizing.engine_columns;
+    const uint32_t direct_packets = model.x_segments_per_shard > 1 || overlap_router ? model.group * releases : 0;
+    named_arg(reader, names::kXDirectPackets, direct_packets);
     auto sender = kernel(
         "dataflow/fabric_port_sender.cpp",
         port_core_set,
