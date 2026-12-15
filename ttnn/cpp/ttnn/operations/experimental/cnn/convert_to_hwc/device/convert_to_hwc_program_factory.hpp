@@ -6,7 +6,7 @@
 
 #include "convert_to_hwc_device_operation_types.hpp"
 
-#include <tt-metalium/program_descriptors.hpp>
+#include <tt-metalium/workload/legacy/program_descriptors.hpp>
 
 namespace ttnn::experimental::prim {
 
@@ -69,6 +69,6 @@ struct ConvertToHWCProgramFactory {
         Tensor& tensor_return_value);
 };
 
-uint32_t compute_alignment_requirement_in_elements(tt::tt_metal::DataType output_dtype);
+uint32_t compute_alignment_requirement_in_elements(tt::tt_metal::DataType output_dtype, uint32_t l1_alignment_bytes);
 
 }  // namespace ttnn::experimental::prim
