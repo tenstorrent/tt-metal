@@ -134,13 +134,13 @@ def test_sum_reduce_scalar_quasar(
             MATH_FIDELITY(math_fidelity),
             DEST_SYNC(DestSync.Half),
             SFPU_UNARY_SCALAR(value_bits=fp32_bits(scaler)),
+            LOOP_FACTOR(NUM_PASSES),
         ],
         "runtimes": [
             TILE_COUNT(num_tiles),
             NUM_FACES_R_DIM(tile_shape.num_faces_r_dim),
             NUM_FACES_C_DIM(tile_shape.num_faces_c_dim),
             TEST_FACE_DIMS(face_r_dim=tile_shape.face_r_dim),
-            LOOP_FACTOR(NUM_PASSES),
         ],
         "variant_stimuli": StimuliConfig(
             torch.cat([src_A, poison]),
