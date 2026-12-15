@@ -511,7 +511,7 @@ class DraftTT:
             memory_config=DRAM,
         )
 
-    def finish_proposals(self, rows, vals, cand, anchors, k, pc_sc=None, read=True):
+    def finish_proposals(self, rows, vals, cand, anchors, k, pc_sc=None, read=True, out=None):
         """From the top-16 (vals bf16 [1,1,B*k,16], cand uint32 RM [B*k,16]) to the proposals: pred ids, codebook gathers (``pc_sc`` = (pc, sc) when the tp ranks gathered them),
         edge matmul, bf16 round, unary add, the walk op."""
         cfg, B = self.cfg, self.lanes
@@ -537,7 +537,9 @@ class DraftTT:
         if cfg.mult != 1.0:
             unary = ttnn.multiply(unary, cfg.mult, dtype=FP32, memory_config=DRAM)
         edges = ttnn.to_layout(ttnn.add(trans, unary, dtype=FP32, memory_config=DRAM), RM)
-        out = self._walk_out()
+        out = (
+            self._walk_out() if out is None else out
+        )  # ``out``: a persistent words buffer (a traced stage must not allocate a tensor that outlives its capture)
         DraftWalk(
             self.dev, B, k, edges, cand, out
         ).run()  # rebuilt per call (the buffers are the call's); ``read=False`` returns the DEVICE words [1, 1, 1, 32] uint32 (word j B + u = proposal j + 1 of lane u)

@@ -44,7 +44,7 @@ def report(label: str, recs: list) -> list:
     lines = [head]
     lines.append(
         f"{label}: in-loop AL {p.get('al')} (gate >= {v.get('al_gate')}: {'ok' if v.get('al_ok') else 'BELOW'}) over {p.get('rounds')} rounds; "
-        f"steady round {p.get('loop_ms')} ms = verify {p.get('verify_ms')} + commit {p.get('commit_ms')} + draft {p.get('draft_ms')} (D of the {v.get('drafter')} drafter as run) + host {p.get('host_ms')} (the two quiesce hand-offs of the lockstep drafter: {p.get('sync_ms')} ms, inside draft / host); tok/s/user {p.get('tok_s_user')}"
+        f"steady round {p.get('loop_ms')} ms = verify {p.get('verify_ms')} + commit {p.get('commit_ms')} + draft {p.get('draft_ms')} (D of the {v.get('drafter')} drafter as run) + host {p.get('host_ms')} {'(the two quiesce hand-offs of the lockstep drafter: ' + str(p.get('sync_ms')) + ' ms, inside draft / host)' if v.get('drafter') == 'lockstep' else ''}; tok/s/user {p.get('tok_s_user')}"
     )
     lines.append(
         f"{label}: per lane (mean over the {len(batches)} batches): AL {_mean_lists([b.get('al_users') for b in batches])}  tok/s/user {_mean_lists([b.get('tok_s_users') for b in batches])}"
@@ -63,12 +63,70 @@ def report(label: str, recs: list) -> list:
         lines.append(
             f"{label}: cold ring: AL {cl['al_cold']} vs {cl['al_main']} on the same {cl['quartets']} quartets ({cl['loss_pct']} % loss)"
         )
-    lines.append(f"{label}: trace_error={v.get('trace_error')} draft_split_ms={v.get('draft_split_ms')}")
+    tu = v.get("trace_unsafe") or [0, []]
+    lines.append(
+        f"{label}: trace_error={v.get('trace_error')} trace_unsafe_replays={tu[0]} draft_split_ms={v.get('draft_split_ms')}"
+        + ("".join(f"\n{label}:   tracker: {str(r)[:400]}" for r in tu[1][:2]))
+    )
     lines.append(f"{label}: {v.get('line')}")
     return lines
 
 
+def smoke_check(path: str, traced: bool = False) -> int:
+    """D-738 smoke gate of one ``g2_run`` smoke jsonl: a verdict, two batches, and (``traced``) the drafter's traces captured and replaying with no trace error, no tracker flag and the committed ids equal to the eager cell's."""
+    recs = load(path)
+    v = next((r for r in reversed(recs) if r["ev"] == "verdict"), None)
+    batches = [r for r in recs if r["ev"] == "batch"]
+    bad = []
+    if v is None:
+        bad.append("no verdict")
+    else:
+        if len(batches) < 2:
+            bad.append(f"{len(batches)} batch(es): the second-batch reset is not exercised")
+        if traced:
+            if v.get("trace_error"):
+                bad.append(f"trace_error {v['trace_error']}")
+            tu = v.get("trace_unsafe") or [0, []]
+            if tu[0]:
+                bad.append(f"{tu[0]} replay(s) flagged by the allocation tracker: {str(tu[1][:1])[:500]}")
+            if (v.get("traces_live") or 0) < 2:
+                bad.append(f"traces_live={v.get('traces_live')} (< 2: the traces never captured: the smoke is vacuous)")
+            if v.get("ids_ref_ok") is False:
+                bad.append("committed ids differ from the eager cell's")
+            if v.get("ids_ref_ok") is None:
+                bad.append("ids were not compared with the eager cell")
+    print(
+        f"smokechk {'traced' if traced else 'eager'}: {'OK' if not bad else 'FAIL: ' + '; '.join(bad)} ({len(batches)} batches, traces_live={None if v is None else v.get('traces_live')})"
+    )
+    return 1 if bad else 0
+
+
+def cmp_rounds(a: str, b: str) -> int:
+    """D-738 smoke gate: two ``g2_run --rounds-out`` files (eager vs traced drafter, same prompts): the per-round ``adv`` / ``acc`` of every (batch, round) must be identical (traced == eager numerics, no clobbered state across the second batch).
+    Exit 0 identical, 1 not."""
+    ra, rb = load(a), load(b)
+    key = lambda r: (r["batch"], r["round"])
+    da, db = {key(r): (r["adv"], r["acc"]) for r in ra}, {key(r): (r["adv"], r["acc"]) for r in rb}
+    bad = sorted(k for k in set(da) | set(db) if da.get(k) != db.get(k))
+    batches = sorted({k[0] for k in da})
+    if not da or not db:
+        print(f"cmp: EMPTY rounds file(s) ({len(da)} / {len(db)} rounds)")
+        return 1
+    if bad:
+        k = bad[0]
+        print(
+            f"cmp: DIFFER on {len(bad)} of {len(set(da) | set(db))} rounds; first (batch {k[0]}, round {k[1]}): eager {da.get(k)} vs traced {db.get(k)}"
+        )
+        return 1
+    print(f"cmp: {len(da)} rounds in {len(batches)} batches identical (adv / acc per lane)")
+    return 0
+
+
 def main(argv: list) -> int:
+    if argv and argv[0] == "cmp":
+        return cmp_rounds(argv[1], argv[2])
+    if argv and argv[0] == "smokechk":
+        return smoke_check(argv[1], len(argv) > 2 and argv[2] == "traced")
     label, files = argv[0], argv[1:]
     ok = True
     for f in files:

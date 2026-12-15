@@ -409,3 +409,70 @@ def test_sync_runs_at_both_hand_offs_before_the_feed_and_after_the_read():
     assert all("sync_ms" in r for r in loop.rec)
     s = g2.summarize(loop.rec, skip=1)
     assert "sync_ms" in s or s.get("steady", 0) == 0
+
+
+# ---- D-738: the mesh drafter's capture order + the v3 window's smoke gates ---------------------------------------------------------------------------------------
+def test_draft_warm_captures_after_the_models_first_decode_rounds():
+    """D-738 capture-order rule: the mesh drafter's traces are captured after the prefill rounds of the first batch (one drafter step each) + DRAFT_WARM_DECODE decode rounds (the verify model captures its own traces in
+    its first decode rounds); the cold ring has no prefill steps; ``--draft-warm`` overrides."""
+    a = g2.parse(["--drafter", "mesh"])
+    assert a.draft_warm == -1
+    batches = [dict(prompts=[[1] * 768] * 4), dict(prompts=[[1] * 100] * 4)]
+    assert g2.draft_warm(a, batches, 8) == 96 + g2.DRAFT_WARM_DECODE  # only the FIRST batch counts
+    batches = [dict(prompts=[[1] * 19] * 4)]
+    assert g2.draft_warm(a, batches, 8) == 3 + g2.DRAFT_WARM_DECODE  # a tail round: ceil(19 / 8)
+    a.ring = "cold"
+    assert g2.draft_warm(a, batches, 8) == g2.DRAFT_WARM_DECODE
+    a.draft_warm = 0
+    assert g2.draft_warm(a, batches, 8) == 0
+
+
+def _load_report():
+    spec = importlib.util.spec_from_file_location(
+        "g2_report_v2", Path(__file__).parent / "perf" / "wide" / "g2_report_v2.py"
+    )
+    R = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(R)
+    return R
+
+
+def _rec(path, rows):
+    path.write_text("".join(json.dumps(r) + "\n" for r in rows))
+
+
+def test_report_cmp_and_smokechk_gate_the_traced_smoke(tmp_path):
+    rep = _load_report()
+    rd = lambda adv: [
+        dict(batch=b, round=i, adv=a, acc=[x - 1 for x in a]) for b, rr in enumerate(adv) for i, a in enumerate(rr)
+    ]
+    e, t, t2 = tmp_path / "e.jsonl", tmp_path / "t.jsonl", tmp_path / "t2.jsonl"
+    same = [[[1, 2, 3, 4], [2, 2, 2, 2]], [[5, 5, 5, 5]]]
+    _rec(e, rd(same))
+    _rec(t, rd(same))
+    assert rep.cmp_rounds(str(e), str(t)) == 0
+    other = [[[1, 2, 3, 4], [2, 2, 2, 3]], [[5, 5, 5, 5]]]  # one lane advanced differently in batch 0 round 1
+    _rec(t2, rd(other))
+    assert rep.cmp_rounds(str(e), str(t2)) == 1
+    _rec(t2, [])
+    assert rep.cmp_rounds(str(e), str(t2)) == 1  # an empty rounds file is a failure, not an equality
+
+    def smoke(path, **v):
+        base = dict(ev="verdict", trace_error=None, trace_unsafe=[0, []], traces_live=2, ids_ref_ok=True)
+        _rec(path, [dict(ev="batch")] * 2 + [dict(base, **v)])
+
+    s = tmp_path / "s.jsonl"
+    smoke(s)
+    assert rep.smoke_check(str(s), traced=True) == 0
+    for bad in (
+        dict(trace_error="TT_FATAL"),
+        dict(trace_unsafe=[3, ["unsafe"]]),
+        dict(traces_live=0),
+        dict(ids_ref_ok=False),
+        dict(ids_ref_ok=None),
+    ):
+        smoke(s, **bad)
+        assert rep.smoke_check(str(s), traced=True) == 1, bad
+    smoke(s, traces_live=None, ids_ref_ok=None)
+    assert rep.smoke_check(str(s), traced=False) == 0  # the eager cell has no trace fields to gate
+    _rec(s, [dict(ev="batch"), dict(ev="verdict")])
+    assert rep.smoke_check(str(s)) == 1  # one batch: the second-batch reset is not exercised

@@ -140,7 +140,7 @@ class MeshDrafter(LockstepDrafter):
             )
         cfg, B = self.cfg, self.B
         self.per = cfg.vocab // self.tp
-        self.rows, self.cand, self.vals, self.pidx, self.sidx = {}, {}, {}, {}, {}
+        self.rows, self.cand, self.vals, self.pidx, self.sidx, self.words = {}, {}, {}, {}, {}, {}
         self.tkv, self.tki = (
             {},
             {},
@@ -157,7 +157,10 @@ class MeshDrafter(LockstepDrafter):
             self.vals[k] = r0.up(torch.zeros(1, 1, n, cfg.topk))
             self.pidx[k] = [r.place.put(zeros, U32, RM) for r in ranks]
             self.sidx[k] = [r.place.put(zeros, U32, RM) for r in ranks]
-            if trace:
+            if (
+                trace
+            ):  # D-738: the words (trace B's result) are persistent too: allocated HERE, before any capture of the model's traces or ours
+                self.words[k] = r0.place.put(torch.zeros(1, 1, 1, 32, dtype=torch.int32), U32, RM)
                 z16 = torch.zeros(1, 1, n, cfg.topk, dtype=torch.int32)
                 self.tkv[k] = [r.up(z16.to(torch.bfloat16)) for r in ranks]
                 self.tki[k] = [r.place.put(z16, ttnn.uint16, TILE) for r in ranks]
@@ -195,16 +198,24 @@ class MeshDrafter(LockstepDrafter):
         return "; ".join(self.trace_errors) or None
 
     @property
+    def traces_live(self):
+        """Captured traces (stage A per K + stage B per K): 2 per K served once both have captured and are replaying."""
+        return sum(s.tid is not None for s in list(self._a.values()) + list(self._b.values()))
+
+    @property
     def trace_unsafe(self):
         """(replays the allocation tracker (TT_METAL_TRACE_ALLOC_TRACKING=1) flagged, its first reports): a live buffer allocated after a capture is overwritten by the replay. Empty without the tracker."""
         st = list(self._a.values()) + list(self._b.values())
         return sum(s.unsafe_n for s in st), [r for s in st for r in s.unsafe][:3]
 
     def prof_summary(self, skip: int = 5):
-        """Median host split (ms) of the steady rounds recorded with ``profile = True``: enqueue of A, read + merge + stage, enqueue of B."""
+        """Median host split (ms) of the steady rounds recorded with ``profile = True``: enqueue of A, read + merge + stage (= read_ms + cpu_ms + stage_ms), enqueue of B."""
         rows = self.prof[skip:] or self.prof
         return (
-            {k: round(sorted(r[k] for r in rows)[len(rows) // 2], 3) for k in ("a_ms", "merge_ms", "b_ms")}
+            {
+                k: round(sorted(r[k] for r in rows)[len(rows) // 2], 3)
+                for k in ("a_ms", "merge_ms", "b_ms", "read_ms", "cpu_ms", "stage_ms")
+            }
             if rows
             else None
         )
@@ -237,7 +248,9 @@ class MeshDrafter(LockstepDrafter):
         ranks = self.ranks
         pc = self.reduce([r._gather(r.pred_cb, self.pidx[k][i]) for i, r in enumerate(ranks)])
         sc = self.reduce([r._gather(r.succ_cb, self.sidx[k][i]) for i, r in enumerate(ranks)])
-        return ranks[0].finish_proposals(self.rows[k], self.vals[k], self.cand[k], None, k, pc_sc=(pc, sc), read=False)
+        return ranks[0].finish_proposals(
+            self.rows[k], self.vals[k], self.cand[k], None, k, pc_sc=(pc, sc), read=False, out=self.words.get(k)
+        )
 
     def _read_topk(self, outs, n):
         """Every chip's top-16 on the host: (vals [n, tp * 16] float, GLOBAL ids [n, tp * 16] int64), rank-major."""

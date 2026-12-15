@@ -433,6 +433,20 @@ def build_drafter(mesh, a, say):
     return dr, dev, cfg
 
 
+DRAFT_WARM_DECODE = 12  # eager drafter steps after the first decode round before its traces are captured (the model's own captures: one per stage variant in the first decode rounds)
+
+
+def draft_warm(a, batches, W: int) -> int:
+    """Eager steps of the MESH drafter before its traces (A, B) are captured. D-738 capture-order rule: the verify model captures its traces in its first decode rounds (``generate_wide`` runs the prefill rounds eager), and a tensor
+    allocated after a capture that is alive at that trace's replay can be overwritten by it (tt-metal's 'unsafe allocation'; the load_ring bug class): the drafter captures AFTER the model, and allocates nothing that outlives its capture
+    (every tensor it holds across a replay is allocated at build, before the model's first capture). So: ``warm`` = the prefill rounds of the first batch (ring prefill; one drafter step each) + ``DRAFT_WARM_DECODE`` decode rounds;
+    ``--draft-warm N`` overrides (0 = capture at once)."""
+    if a.draft_warm >= 0:
+        return a.draft_warm
+    pre = -(-len(batches[0]["prompts"][0]) // W) if a.ring == "prefill" else 0
+    return pre + DRAFT_WARM_DECODE
+
+
 def build_mesh(model, mesh, a, K, say):
     """The MESH drafter (see the module docstring): ``MeshDrafter`` of the real draft on the model's own ring mesh. ``a.drafter_embed`` = ``model`` shares ``model.parts.emb.table`` (replicated bf16 [vocab, hidden] on every chip),
     ``own`` uploads a private replicated table. Returns (drafter, mesh, cfg); the taps are ``model.taps.slots`` as they are.
@@ -560,7 +574,7 @@ def run_batches(model, loop, batches, a, ti, rec, W) -> int:
         else ""
     )
     rec(ev="verdict", draft_split_ms=split, drafter=getattr(a, "drafter", "lockstep"), pooled=tot, projection=proj, al_gate=a.al_gate, al_ok=al_ok, tokens_ok=None if not ti_ok else not gate_bad, token_gate="info" if info else "hard",
-        ids_ref_ok=ids_ok, ids_ref_prompts=len(ids_cmp), trace_error=getattr(drafter, "trace_error", None),
+        ids_ref_ok=ids_ok, ids_ref_prompts=len(ids_cmp), trace_error=getattr(drafter, "trace_error", None), trace_unsafe=list(getattr(drafter, "trace_unsafe", (0, []))), traces_live=getattr(drafter, "traces_live", None),
         line=f"G2 {'PASS' if al_ok and not fail_tokens else 'FAIL'}: pooled AL {tot.get('al')} (gate >= {a.al_gate}) on {len(batches)} quartets ({','.join(kinds) or 'all'}), ring={a.ring}, "
         f"round {tot.get('loop_ms')} ms = verify {tot.get('verify_ms')} + commit {tot.get('commit_ms')} + draft {tot.get('draft_ms')} ({'mesh drafter: D' if getattr(a, 'drafter', 'lockstep') == 'mesh' else 'serial lockstep'}) + host {tot.get('host_ms')}, tok/s/user {tot.get('tok_s_user')}; "
         f"tokens vs TI arm A/B: {'n/a (no arm files)' if not ti_ok else (('DIFFER (informational)' if info else 'FAIL') if gate_bad else 'equal')}"
@@ -639,6 +653,12 @@ def parse(argv=None):
     )
     ap.add_argument("--g0", default=G0)
     ap.add_argument("--trace-mb", type=int, default=768)
+    ap.add_argument(
+        "--draft-warm",
+        type=int,
+        default=-1,
+        help="mesh drafter: eager steps before its traces are captured (-1 = after the model's first decode rounds, see draft_warm)",
+    )
     ap.add_argument(
         "--no-quiesce",
         action="store_true",
@@ -754,6 +774,8 @@ def run(a) -> int:
             gdn=os.environ.get("QWEN4_WIDE_GDN", "serial"), plan_env={k: os.environ.get(k) for k, _ in PLAN_ENV}, ti_refs=ti_ok, fused=a.fused, trace_draft=a.trace_draft, drafter=a.drafter)  # fmt: skip
         if a.drafter == "mesh":
             drafter, ddev, dcfg = build_mesh(model, mesh, a, K, say)
+            drafter.warm = draft_warm(a, batches, W)
+            say(f"mesh drafter: traces captured after {drafter.warm} eager steps (trace={a.trace_draft})")
             feed = None  # the slots of the verify model ARE the drafter's taps (same mesh, no host hop)
         else:
             drafter, ddev, dcfg = build_drafter(mesh, a, say)
