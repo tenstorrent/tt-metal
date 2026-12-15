@@ -517,9 +517,10 @@ class KimiK3Adapter(MLAPrefillAdapter):
 
             return MooncakeEmbeddingReader.open(media_store_config)
         if os.environ.get("PREFILL_MEDIA_STUB_EMBEDDINGS") == "1":
-            from models.demos.deepseek_v3_d_p.tt.kimi_k3.media_stub_reader import StubEmbeddingReader
+            from models.demos.common.prefill.media.stub_reader import StubEmbeddingReader
+            from models.experimental.kimi_k3_moonvit_v2.service import format as media_format
 
-            return StubEmbeddingReader(hf_config.hidden_size)
+            return StubEmbeddingReader(media_format, hf_config.hidden_size)
         raise ValueError(
             "PREFILL_MEDIA_MAX_REFS > 0 needs the media embedding store (PREFILL_MEDIA_STORE_MASTER) "
             "or PREFILL_MEDIA_STUB_EMBEDDINGS=1"
