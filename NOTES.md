@@ -1538,3 +1538,25 @@ tell-first note) before any push; (3) when the chain says "chain done": read `pr
 tests, restage, one job on the exact head, review again; (5) in `tmp/land`: `ttp checks --target origin/ltx-rt`,
 `ttp push --detach`; (6) `landed:` note, rows to the serving project (`--reply 94150c248a888034`) and to ltx-rt-mac
 (`--reply aeee52ee9f426306`); (7) remove `tmp/base`.
+
+## Run 7583, hand-off state (written 19:42 PST 12-14)
+
+- Notes sent: `ROWS preset gap:` (stored 877 bytes); reply and tell-first note to ltx-rt-mac
+  (`--reply 72d013482ae29cd5`, filed as 137ca1c0ab6c2567, stored 895 characters). No second tell-first note is needed
+  unless the head changes.
+- Broker job 450 (warm-p4: `first`, key 0, tree c17e9ede81bb) was `running` at 19:40 PST (log name
+  `2026-12-15_032926_450.log`, sent 19:29 PST). Driver `t1926-chain3` waits on it; then pass 5 `firstd`, then cell `pl`.
+- `ttp checks --target origin/ltx-rt --detach` started 19:40 PST on c17e9ede81bb from `tmp/land` (pid 3831879): result
+  with `ttp checks --result /home/smarton/fasth3/tt-metal/tt-project/state/runs/7583`, output in that folder's
+  `checks.out`, exit code in `checks.rc`.
+- `ttp slop --diff origin/ltx-rt..HEAD` on c17e9ede81bb: `models: magic +2 (longest function now 3728 lines)` (the same
+  finding as on 6e3ab229be9b; the preset change adds two literals in the pipeline's long function, no new function).
+- origin/ltx-rt at 19:40 PST: 5b8e5dee0004 (unchanged). 177 added, 35 deleted against it.
+
+Exact next step for the next run: `tail -20 tt-project/t1926/proof.log`; the chain's last line is
+"chain done: warm (first and firstd on the landing head) and pl proven" when all passed. Then read
+`rows/warm-p4.judge`, `rows/warm-p5.judge`, `rows/pl-p1.judge` (clips EQUAL on all four arms, `t_factor` 1 with key 0
+and 8 by default, `QUIET ... clean: yes` in pl, encode seconds off against on from pl), `ttp checks --result` of run
+7583, `git fetch origin ltx-rt`, then `ttp push --detach` in `tmp/land` and the notes of the spec's step 4.
+If the chain stopped: its last lines in `proof.log` say why; a failed job: its last 20 log lines and first error line;
+after a hang send no second job.
