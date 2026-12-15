@@ -17,6 +17,7 @@ from types import SimpleNamespace
 
 import numpy as np
 import pytest
+import torch
 
 from ....models.transformers.minimax_h3 import convert_comfy_minimax_h3 as comfy_h3
 from ....pipelines.minimax_h3 import pipeline_minimax_h3 as pm
@@ -27,6 +28,7 @@ from ....utils.tracing import StateTensor
 from ...unit.test_residency import _StubModule as _Module
 from .common import GALAXY_MESHES, create_fractal_image
 from .common_av import weights_dir
+from .test_policy_minimax_h3 import _encode_voice, _VoiceEncoder
 
 SWITCH_FILES = [Path(f) for f in os.environ.get("MINIMAX_H3_SWITCH_FILES", "").split(",") if f]
 PROMPT = "a hedgehog walks along a mossy log in a sunlit forest, shallow depth of field"
@@ -260,6 +262,31 @@ def test_audio_encoder_built_for_the_other_split_is_evicted_and_built_again(tmp_
     ]
     assert unsplit is built[1] and pipeline._prepare_audio_encoder() is unsplit
     assert unsplit in pipeline.residency._entries and split not in pipeline.residency._entries
+
+
+def test_voice_repeated_after_the_split_key_changed_reads_kept_rows_of_the_split_in_force(tmp_path, monkeypatch):
+    """`MINIMAX_H3_AUDIO_T_SHARD` counts as the build found it: turned on in the live process it leaves the split off,
+    so the rows a repeated voice finds kept are never those of another split."""
+    log: list = []
+    pipeline, _ = _built_pipeline(tmp_path, monkeypatch, log, coresident=True)
+    pipeline.trace_denoise, pipeline._preset_audio_t_shard, pipeline._audio_t_shard_key = False, True, "0"
+    pipeline._audio_encoder_spec = lambda: {"subfolder": "audio_encoder"}
+    built: list = []  # the split of each encoder built
+
+    def build():
+        built.append(pipeline.audio_t_shard)
+        pipeline._audio_encoder, pipeline._audio_encoder_t_sharded = _Module("audio_encoder", log), built[-1]
+
+    def prepare(*_):  # as the pipeline's `encode_audio`: only a voice whose rows are not kept prepares the encoder
+        pipeline._prepare_audio_encoder()
+
+    monkeypatch.setattr(pipeline, "_build_audio_encoder", build)
+    waveform, voice_encoder, kept = torch.randn(2, 2000), _VoiceEncoder(4), {}
+    voice_encoder.register_forward_pre_hook(prepare)
+    rows = _encode_voice(waveform, voice_encoder, kept=kept)[0]
+    monkeypatch.setenv("MINIMAX_H3_AUDIO_T_SHARD", "1")
+    assert not pipeline.audio_t_shard and torch.equal(_encode_voice(waveform, voice_encoder, kept=kept)[0], rows)
+    assert built == [False] and len(voice_encoder.seen) == 1, "one encoder, one encode: the split never changed"
 
 
 needs_switch_files = pytest.mark.skipif(
