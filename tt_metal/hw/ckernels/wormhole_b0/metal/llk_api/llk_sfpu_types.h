@@ -177,4 +177,6 @@ enum class SfpuType {
     sqrt_custom,
     tanh_derivative_lut,
     expm1_cw,
+    sum_int_col,
+    sum_int_row,
 };

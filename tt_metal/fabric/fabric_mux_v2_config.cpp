@@ -12,7 +12,7 @@
 #include <tt-metalium/workload/legacy/host_api.hpp>
 #include <tt-metalium/workload/legacy/program_descriptors.hpp>
 #include <hostdevcommon/fabric_mux_v2_common.h>
-#include <tt-metalium/experimental/fabric/control_plane.hpp>
+#include "tt_metal/fabric/control_plane.hpp"
 #include <tt-metalium/mesh/mesh_device.hpp>
 
 #include "distributed/mesh_device_impl.hpp"

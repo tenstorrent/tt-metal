@@ -1,0 +1,71 @@
+---
+# Merge Gate runtime smoke, cpu-only leg: the CPU_* cases on a mock cluster,
+# against tsan-build's packages. Runs as a VM guest for the reason tsan-build
+# does: a TSan binary re-execs itself without ASLR, which a Pod's seccomp
+# profile refuses. GitHub runs this leg unconfined for the same call.
+jobs:
+  - id: smoke-cpu-tsan
+    name: Runtime smoke, CPU only (TSan)
+    checkout: false
+    description: "Run the Merge Gate runtime validation smoke cpu-only test (CPU_* cases, mock cluster) on the TSan packages"
+    # GitHub's caps: smoke.yaml's 30 min job, runtime_validation_merge_gate_tests.yaml's 10 min test.
+    timeout: 30m
+    compiler-cache: ccache
+    runs-on:
+      kubernetes:
+        os: linux
+        arch: amd64
+        image:
+          from-job: dev-image
+          image: dev
+        resources:
+          requests:
+            cpu: '4'
+            memory: 16Gi
+            ephemeral-storage: 40Gi
+          limits:
+            cpu: '4'
+            memory: 16Gi
+            ephemeral-storage: 40Gi
+    packages:
+      artifacts:
+        - from-job: tsan-build
+          name: packages-ubuntu-24.04-amd64-TSan-x86_64-linux-clang-20-libstdcpp
+          install: [tt-metalium, tt-metalium-validation]
+      # Puts the job on the VM path (tenstorrent/torrentci#5662 has no explicit selector).
+      distro: [zstd]
+    # GitHub uploads the gtest XML (test_reports_*); gtest names it after the binary.
+    artifacts:
+      publish:
+        - name: smoke-cpu-tsan-test-report
+          path: test-reports/tt-metalium-validation-smoke.xml
+          content-type: application/junit+xml
+          when: always
+    env:
+      ASAN_OPTIONS: color=always
+      TSAN_OPTIONS: color=always
+      UBSAN_OPTIONS: color=always:print_stacktrace=1:halt_on_error=1
+      GTEST_COLOR: 'yes'
+      TT_METAL_WATCHER_TEST_MODE: '1'
+      # The mock device JIT-builds firmware and fabric kernels through ccache, so a warm run skips the compiles.
+      TT_METAL_CCACHE_KERNEL_SUPPORT: '1'
+      CCACHE_COMPILERCHECK: content
+      CCACHE_NOHASHDIR: 'true'
+      CCACHE_COMPRESS: 'true'
+      CCACHE_COMPRESSLEVEL: '3'
+      CCACHE_BASEDIR: /workspace
+      # A stable HOME outside CCACHE_BASEDIR: the same kernel compile lines every attempt.
+      TORRENTCI_RUNNER_STEP_HOME: stable
+      TT_LOGGER_LEVEL: warn
+      LSAN_OPTIONS: suppressions=/usr/share/tt-metalium/lsan.supp
+    steps:
+      - id: smoke-cpu
+        kind: shell
+        # Same limit as GitHub's leg, so a test over budget fails in both.
+        timeout: 10m
+        shell:
+          run:
+            - mkdir -p test-reports
+            - >-
+              TT_METAL_MOCK_CLUSTER_DESC_PATH=/usr/libexec/tt-metalium/tt_metal/third_party/umd/descriptors/cluster_descriptor_examples/wormhole_N150.yaml
+              /usr/bin/tt-metalium-validation-smoke --gtest_filter='*CPU_*' --gtest_output=xml:test-reports/

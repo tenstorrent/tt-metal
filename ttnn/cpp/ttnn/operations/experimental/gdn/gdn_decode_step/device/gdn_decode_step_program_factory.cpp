@@ -212,6 +212,7 @@ ttnn::device_operation::ProgramArtifacts GdnDecodeStepProgramFactory::create_pro
         .unique_id = READER,
         .source = std::string(kDir) + (a.fast_mode ? "dataflow/reader_gdn_decode_step_conv_fast.cpp"
                                                    : "dataflow/reader_gdn_decode_step_conv.cpp"),
+        .compiler_options = {.opt_level = KernelBuildOptLevel::Os},  // code size (kernel config buffer)
         .runtime_arg_schema = {.runtime_arg_names = {"head", "u0", "nu"}},
         .hw_config = ttnn::create_reader_datamovement_config(),
     };
@@ -242,6 +243,7 @@ ttnn::device_operation::ProgramArtifacts GdnDecodeStepProgramFactory::create_pro
     m2::KernelSpec writer{
         .unique_id = WRITER,
         .source = std::string(kDir) + "dataflow/writer_gdn_decode_step_conv.cpp",
+        .compiler_options = {.opt_level = KernelBuildOptLevel::Os},  // code size (kernel config buffer)
         .dfb_bindings = {bind("hnew", EP::CONSUMER), bind("out", EP::CONSUMER)},
         .tensor_bindings =
             {m2::TensorBinding{STATE, "state_out"},
@@ -308,7 +310,7 @@ ttnn::device_operation::ProgramArtifacts GdnDecodeStepProgramFactory::create_pro
         .unique_id = COMPUTE,
         .source = std::string(kDir) +
                   (a.fast_mode ? "compute/gdn_decode_step_conv_fast.cpp" : "compute/gdn_decode_step_conv.cpp"),
-        .compiler_options = {.opt_level = KernelBuildOptLevel::O2},
+        .compiler_options = {.opt_level = KernelBuildOptLevel::O3},
         .compile_time_args =
             {{"Kt", Kt},
              {"Vt", Vt},

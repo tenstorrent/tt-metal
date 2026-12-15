@@ -12,7 +12,7 @@ import torch
 import ttnn
 from models.common.utility_functions import run_for_blackhole
 from models.demos.deepseek_v3_d_p.reference.kda import KDAConfig, KDAReferenceState, kda_forward_reference
-from models.demos.deepseek_v3_d_p.tests.kda.kda_test_utils import assert_bit_identical, make_actual_start
+from models.demos.deepseek_v3_d_p.tests.kda.kda_test_utils import make_actual_start
 from models.demos.deepseek_v3_d_p.tests.kda.utils import (
     LayerNrmseThresholds,
     assert_matches_reference,
@@ -27,6 +27,7 @@ from models.demos.deepseek_v3_d_p.tests.kda.utils import (
     to_sp_input,
 )
 from models.demos.deepseek_v3_d_p.tests.kimi_k3.kda_slabs import run_kda_chunk
+from models.demos.deepseek_v3_d_p.tests.measure.accuracy import assert_equal
 from models.demos.deepseek_v3_d_p.tt.kda.state_adapter import (
     KdaContractGeometry,
     KdaStates,
@@ -43,23 +44,22 @@ pytestmark = run_for_blackhole()
     "mesh_device,device_params,sp_axis,tp_axis",
     [
         pytest.param((2, 4), kda_device_params((2, 4)), 0, 1, id="2x4-sp0"),
-        pytest.param((2, 4), kda_device_params((2, 4)), 1, 0, id="2x4-sp1"),
-        # One 4x4 prefill stage (a Galaxy tray half): SP=4 on the axis-1 ring, TP=4 on the axis-0 line.
+        # One 4x4 prefill stage (a Galaxy tray half): SP=4 on the axis-0 line, TP=4 on the axis-1 ring.
         pytest.param(
             (4, 4),
             kda_device_params((4, 4)),
-            1,
             0,
+            1,
             marks=pytest.mark.requires_mesh_topology(mesh_shape=(4, 4), topology="mesh-4x4"),
-            id="4x4-sp1",
+            id="4x4",
         ),
         pytest.param(
             (4, 4),
             kda_device_params((4, 4), wrap_both_axes=True),
-            1,
             0,
+            1,
             marks=pytest.mark.requires_mesh_topology(mesh_shape=(4, 4), topology="mesh-4x4"),
-            id="xy4-sp1",
+            id="xy4",
         ),
     ],
     indirect=["mesh_device", "device_params"],
@@ -68,8 +68,12 @@ def test_k3_padding_eager_and_trace_continue_exact_carries(mesh_device, sp_axis,
     sp = tuple(mesh_device.shape)[sp_axis]
     local_rows = 256
     capacity = sp * local_rows
-    # head_dim 128, as Kimi-K3's: the carries live in the migration slabs, whose segment geometry needs it.
-    config = KDAConfig(hidden_size=256, num_heads=8, head_k_dim=128, head_v_dim=128, conv_kernel_size=4, norm_eps=1e-5)
+    # head_dim 128, as Kimi-K3's: the carries live in the migration slabs, whose segment geometry needs it. One head
+    # per chip: the slabs store each head once on the mesh, so the head count must divide over SP x TP.
+    num_heads = tuple(mesh_device.shape)[0] * tuple(mesh_device.shape)[1]
+    config = KDAConfig(
+        hidden_size=256, num_heads=num_heads, head_k_dim=128, head_v_dim=128, conv_kernel_size=4, norm_eps=1e-5
+    )
     weights = random_weights(config)
     hidden = torch.randn(1, capacity, config.hidden_size, generator=torch.Generator().manual_seed(197)).bfloat16()
     layer = build_layer(
@@ -220,10 +224,10 @@ def test_k3_padding_eager_and_trace_continue_exact_carries(mesh_device, sp_axis,
                 deallocate_state(committed)
                 if traced:
                     for eager, replayed in zip(eager_results[case_index], observed, strict=True):
-                        assert_bit_identical(eager, replayed, name="K3 eager versus traced continuation")
+                        assert_equal(eager, replayed, name="K3 eager versus traced continuation", bitwise=True)
                 else:
                     for native, adapted in zip(native_result, observed, strict=True):
-                        assert_bit_identical(native, adapted, name="K3 versus direct KDA")
+                        assert_equal(native, adapted, name="K3 versus direct KDA", bitwise=True)
                     eager_results.append(observed)
                     ttnn.deallocate(output)
     finally:

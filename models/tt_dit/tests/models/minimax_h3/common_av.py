@@ -1110,7 +1110,7 @@ def run_user_generations(
                     num_frames=num_frames,
                     height=height,
                     width=width,
-                    aspect_ratio=aspect_ratio,
+                    aspect_ratio=aspect_ratio if image is None and last is None else None,
                     num_inference_steps=num_steps,
                     seed=seed,
                     on_event=profiler_event_callback(profiler, 0),

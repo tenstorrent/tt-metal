@@ -5,6 +5,7 @@
 #include "attn_matmul_device_operation.hpp"
 #include "attn_matmul_program_factory.hpp"
 #include "ttnn/operations/core/core.hpp"
+#include "ttnn/operations/matmul/device/matmul_device_operation_types.hpp"
 #include "ttnn/tensor/tensor_ops.hpp"
 #include "ttnn/tensor/tensor_utils.hpp"
 #include <tt-metalium/utils/work_split.hpp>
@@ -18,6 +19,8 @@ void AttnMatmulDeviceOperation::validate_on_program_cache_miss(
     // input_b: [batch, kv_heads, head_dim, kv_len]
     // intermediate: [q_heads, batch, batch, kv_len]
     // output: [q_len, q_heads, batch, kv_len]
+
+    ttnn::operations::matmul::validate_matmul_output_dtype(args.output_dtype);
 
     const auto& input_tensor_a = tensor_args.input_tensor_a;
     const auto& input_tensor_b = tensor_args.input_tensor_b;
@@ -74,10 +77,14 @@ void AttnMatmulDeviceOperation::validate_on_program_cache_miss(
         "attn_matmul: compute_with_storage_grid_size must be non-zero, got ({}, {})",
         args.compute_with_storage_grid_size.x,
         args.compute_with_storage_grid_size.y);
-    TT_ASSERT(
+    TT_FATAL(
         (args.compute_with_storage_grid_size.x <= device_compute_with_storage_grid_size.x &&
          args.compute_with_storage_grid_size.y <= device_compute_with_storage_grid_size.y),
-        "Unsupported grid shape");
+        "compute_with_storage_grid_size ({}, {}) should fit in the device grid ({}, {}) but doesn't",
+        args.compute_with_storage_grid_size.x,
+        args.compute_with_storage_grid_size.y,
+        device_compute_with_storage_grid_size.x,
+        device_compute_with_storage_grid_size.y);
 }
 
 AttnMatmulDeviceOperation::spec_return_value_t AttnMatmulDeviceOperation::compute_output_specs(

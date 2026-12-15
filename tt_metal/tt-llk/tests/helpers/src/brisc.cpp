@@ -78,6 +78,7 @@ int main()
     {
         (void)ckernel::load_blocking(pc_buf);
     }
+    llk_perf::finish_from_brisc();
     for (std::uint32_t i = 0; i < GPR_DUMP_WORDS; i++)
     {
         ckernel::store_blocking(gpr_dump + i, ckernel::regfile[i]);

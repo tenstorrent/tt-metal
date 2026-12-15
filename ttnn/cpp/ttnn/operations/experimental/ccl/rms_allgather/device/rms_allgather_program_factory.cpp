@@ -1101,7 +1101,7 @@ ProgramDescriptor build_rms_allgather_program_descriptor(
                 current_storage_core += 1;        // Move to next storage core
                 current_storage_core_offset = 0;  // Reset offset on new storage core
 
-                TT_ASSERT(
+                TT_FATAL(
                     current_storage_core <= num_storage_cores,
                     "current_storage_core {} is exceeding number of storage cores {}",
                     current_storage_core,
@@ -1301,7 +1301,11 @@ void RMSAllGatherProgramFactory::override_runtime_arguments(
                 args[dyn::kWriterStatsAddrArg] = stats_address;
                 // args[0] holds the start of the post arguments.
                 const uint32_t gamma_arg = args[0] + dyn::kWriterPostGammaAddrOffset;
-                TT_ASSERT(gamma_arg < args.size(), "rms_allgather writer gamma arg {} out of range", gamma_arg);
+                TT_FATAL(
+                    gamma_arg < args.size(),
+                    "rms_allgather writer gamma arg {} is out of range for runtime args of size {}",
+                    gamma_arg,
+                    args.size());
                 args[gamma_arg] = gamma_address;
             }
         }

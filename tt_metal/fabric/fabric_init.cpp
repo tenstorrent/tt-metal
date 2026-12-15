@@ -9,7 +9,8 @@
 #include "tt_metal/fabric/fabric_builder_context.hpp"
 #include "tt_metal/fabric/fabric_builder.hpp"
 #include "tt_metal/fabric/fabric_init.hpp"
-#include <tt-metalium/experimental/fabric/control_plane.hpp>
+#include "tt_metal/fabric/mcast_reverse_tree.hpp"
+#include "tt_metal/fabric/control_plane.hpp"
 #include "impl/context/context_types.hpp"
 #include "impl/context/metal_env_impl.hpp"
 #include "impl/dispatch/dispatch_core_common.hpp"
@@ -17,6 +18,8 @@
 #include "llrt/metal_soc_descriptor.hpp"
 #include "tt-metalium/mesh/multihost/distributed_context.hpp"
 #include <tt-logger/tt-logger.hpp>
+#include <cstring>
+#include <algorithm>
 #include <string>
 
 // hack for test_basic_fabric_apis.cpp
@@ -33,6 +36,7 @@ std::unique_ptr<FabricBuildSession> begin_fabric_build_session(tt::tt_metal::Met
     }
     auto& fabric_context = env_impl.get_control_plane().get_fabric_context();
     fabric_context.get_builder_context().clear_router_channel_layouts();
+    fabric_context.get_builder_context().set_inter_domain_ports({});
     return create_fabric_build_session(fabric_context);
 }
 
@@ -117,9 +121,65 @@ void configure_fabric_cores(tt::tt_metal::MetalEnvImpl& env_impl, tt::tt_metal::
     }
     const auto& control_plane = env_impl.get_control_plane();
     const auto fabric_node_id = control_plane.get_fabric_node_id_from_physical_chip_id(device->id());
-    const auto router_chans_and_direction = control_plane.get_active_fabric_eth_channels(fabric_node_id);
+    auto router_chans_and_direction = control_plane.get_active_fabric_eth_channels(fabric_node_id);
     const auto& fabric_context = control_plane.get_fabric_context();
     const auto& builder_context = fabric_context.get_builder_context();
+    const auto routing_table_addr = env_impl.get_hal().get_dev_addr(
+        tt::tt_metal::HalProgrammableCoreType::ACTIVE_ETH, tt::tt_metal::HalL1MemAddrType::ROUTING_TABLE);
+    std::vector<uint32_t> vc2_route_table;
+    std::vector<uint32_t> vc2_chip_map;
+    for (const auto& port : builder_context.get_inter_domain_ports()) {
+        if (port.node == fabric_node_id && port.has_router) {
+            router_chans_and_direction.insert({port.eth_chan, eth_chan_directions::COUNT});
+            // VC2 routes over the domain as a 2D mesh: no wraps, so no dateline needed
+            if (vc2_route_table.empty()) {
+                const auto& domain = fabric_context.get_inter_domain_mesh();
+                const auto chip = domain.domain_chip.at(fabric_node_id);
+                const auto cols = domain.shape()[1];
+                const auto table = line_route_table_2d(
+                    *domain.mesh_graph, MeshId{0}, static_cast<int>(chip / cols), static_cast<int>(chip % cols));
+                vc2_route_table.resize(sizeof(table) / sizeof(uint32_t));
+                std::memcpy(vc2_route_table.data(), &table, sizeof(table));
+                // each mesh's offset, then its chips' domain ids, in exit_node_table
+                const auto meshes = control_plane.get_mesh_graph().get_mesh_ids();
+                if (domain.translates()) {
+                    std::vector<uint8_t> map(**std::max_element(meshes.begin(), meshes.end()) + 1);
+                    for (const auto& [node, domain_chip] : domain.domain_chip) {
+                        if (node.chip_id == 0) {
+                            map[*node.mesh_id] = static_cast<uint8_t>(map.size());
+                        }
+                        map.push_back(static_cast<uint8_t>(domain_chip));
+                    }
+                    TT_FATAL(map.size() <= 256, "inter-domain: {} meshes and chips exceed the chip map", map.size());
+                    vc2_chip_map.resize((map.size() + 3) / 4);
+                    std::memcpy(vc2_chip_map.data(), map.data(), map.size());
+                }
+            }
+            const auto core = soc_desc.get_eth_core_for_channel(port.eth_chan, CoordSystem::LOGICAL);
+            tt::tt_metal::detail::WriteToDeviceL1(
+                device,
+                core,
+                routing_table_addr + offsetof(routing_l1_info_t, route_table_2d),
+                vc2_route_table,
+                CoreType::ETH);
+            if (!vc2_chip_map.empty()) {
+                tt::tt_metal::detail::WriteToDeviceL1(
+                    device,
+                    core,
+                    routing_table_addr + offsetof(routing_l1_info_t, exit_node_table),
+                    vc2_chip_map,
+                    CoreType::ETH);
+            }
+        }
+    }
+    if (builder_context.get_intermesh_vc_config().vc2_forwards) {
+        for (const auto& l : fabric_context.get_inter_domain_mesh().vc2_links) {
+            if (l.a == fabric_node_id || l.b == fabric_node_id) {
+                router_chans_and_direction.insert(
+                    {l.a == fabric_node_id ? l.a_chan : l.b_chan, eth_chan_directions::COUNT});
+            }
+        }
+    }
     const auto addresses_to_clear = builder_context.get_fabric_router_addresses_to_clear();
     const auto& router_config = builder_context.get_fabric_router_config();
     std::vector<uint32_t> router_zero_buf(router_config.router_buffer_clear_size_words, 0);
@@ -140,6 +200,11 @@ void configure_fabric_cores(tt::tt_metal::MetalEnvImpl& env_impl, tt::tt_metal::
             router_config.sender_channels_bookkeeping_start,
             sender_bookkeeping_zeros,
             CoreType::ETH);
+        if (router_config.inter_domain_ctrl_address != 0) {
+            std::vector<uint32_t> ctrl_zeros(router_config.inter_domain_ctrl_size / sizeof(uint32_t), 0);
+            tt::tt_metal::detail::WriteToDeviceL1(
+                device, router_logical_core, router_config.inter_domain_ctrl_address, ctrl_zeros, CoreType::ETH);
+        }
     }
 }
 

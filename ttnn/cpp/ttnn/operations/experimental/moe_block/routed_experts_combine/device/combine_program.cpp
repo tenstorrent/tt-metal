@@ -200,17 +200,38 @@ std::shared_ptr<const CombinePlan> make_combine_plan(
     plan->snap_step_bits = cfg.snap_step_bits();
     plan->home_tokens = in.home_tokens;
     plan->row_elements = in.row_elements;
+    // an accumulator writes a token out (its sum -> bf16 -> the output) as soon as it has added the token's top-k rows
+    plan->top_k = resources.dims().top_k;
+    TT_FATAL(
+        plan->top_k >= 1 && plan->top_k < 256,
+        "routed_experts_combine: top-k {} must be in [1, 255]: the accumulator counts a token's rows in a byte",
+        plan->top_k);
     const uint32_t N = mesh.topo.num_chips();
     TT_FATAL(N <= kMaxChips, "routed_experts_combine: {} chips > {}", N, kMaxChips);
     plan->row_slot = row_slot(in.row_elements);
-    // (the L1 hand-off's y writers write a row's columns at slot + column offset and its trailer at slot + row bytes:
-    // one fabric packet a row, so the payload must hold a row + 32 B, else the combine waits for trailers that never
-    // come)
-    TT_FATAL(
-        resources.fabric_max_payload_bytes() >= plan->row_slot.row_bytes + 32,
-        "routed_experts_combine: the fabric payload {} B < a row + its trailer ({} B)",
-        resources.fabric_max_payload_bytes(),
-        plan->row_slot.row_bytes + 32);
+    // (the L1 hand-off's y writers write a row's columns at slot + column offset and its trailer at slot + row bytes)
+    // Split rows: a row goes as row_pieces fabric packets on its one route, equal 64 B-multiple pieces, the trailer
+    // with the last (in order on the route, so the trailer lands last): 1 when a row + 32 B fit the payload, else the
+    // fewest that do (any fabric payload: e.g. the default 4352 B takes a GLM-5.3 row in 3; MOE_BLOCK_SPLIT_ROWS,
+    // moe_impl.py). A port then has row_header_count(row_pieces) rotating headers a destination.
+    {
+        const uint32_t row_bytes = plan->row_slot.row_bytes;
+        const size_t payload = resources.fabric_max_payload_bytes();
+        uint32_t pieces = 1;
+        while (pieces <= kNumHeadersSplit &&
+               (row_bytes % pieces != 0 || (row_bytes / pieces) % 64 != 0 || row_bytes / pieces + 32 > payload)) {
+            ++pieces;
+        }
+        TT_FATAL(
+            pieces <= kNumHeadersSplit,
+            "routed_experts_combine: a row of {} B + its trailer does not split into <= {} pieces of the "
+            "fabric payload {} B",
+            row_bytes,
+            kNumHeadersSplit,
+            payload);
+        plan->row_pieces = pieces;
+        plan->row_headers = row_header_count(pieces);
+    }
 
     // the cores: the flat plan's free ones; the port count the ports-apart accumulators lose (combine_port_count)
     const auto grid = mesh_device.compute_with_storage_grid_size();
@@ -286,7 +307,8 @@ std::shared_ptr<const CombinePlan> make_combine_plan(
             in.accumulator_count.value_or(kAccMax),
             in.mode,
             l,
-            pool_slots);
+            pool_slots,
+            plan->row_headers);
     };
     // no landing given: the rings in the accumulators' L1 or on the flat expert cores, whichever ranks higher
     // (combine_choice_key). 2x4 GLM-5.3-Flash experts + combine: chunk 5120 with 1 landing slot a source and an 8-slot
@@ -423,7 +445,7 @@ std::shared_ptr<const CombinePlan> make_combine_plan(
     }
 
     // the layout (the arena budget's sizing, as sparse_combine_rf_prepare)
-    plan->state = state_layout(N, A, plan->shared_landing ? kGrants : 0);
+    plan->state = state_layout(N, A, plan->shared_landing ? kGrants : 0, plan->row_headers);
     const uint32_t slot_bytes = plan->row_slot.slot_bytes;
     plan->row_depth = landing_on_flat_expert_cores ? kPoolRows : 2u;
     uint32_t accumulator_cb_bytes = acc_cb_bytes(in.home_tokens, A, plan->row_slot.row_tiles, plan->row_depth);
@@ -504,6 +526,8 @@ std::shared_ptr<const CombinePlan> make_combine_plan(
     plan->accumulator_fp32_offset = take(plan->max_tokens_per_accumulator * row_tiles * 4096);
     plan->output_cb_offset = take(2 * row_tiles * kTile);
     plan->weight_cb_offset = take(plan->row_depth * kTile);
+    plan->finished_cb_offset = take(kFinishedCbPages * 32);
+    plan->sync_cb_offset = take(32);
     plan->local_ring_offset = e;
     TT_FATAL(
         std::max(e, plan->accumulators_on_ports ? 0u : plan->port_table_cb_offset + kTabCbBytes) <= in.arena_bytes,
@@ -655,6 +679,8 @@ CombineHandles add_combine_program(
         4096);
     arena_cb(kCbOut, aset, plan.output_cb_offset, 2 * NT * kTile, tt::DataFormat::Float16_b, kTile);
     arena_cb(kCbW, aset, plan.weight_cb_offset, plan.row_depth * kTile, tt::DataFormat::Float16_b, kTile);
+    arena_cb(kCbFinished, aset, plan.finished_cb_offset, kFinishedCbPages * 32, tt::DataFormat::UInt32, 32);
+    arena_cb(kCbSync, aset, plan.sync_cb_offset, 32, tt::DataFormat::UInt32, 32);
 
     // the zero gate: accumulator 0 releases every combine core once the zeroing kernels counted in (ports' senders
     // unless they share an accumulator's core, the accumulators' readers, the flat expert's y writers)
@@ -770,13 +796,15 @@ CombineHandles add_combine_program(
             {names::kReturnCreditsAfterRows, plan.credit_policy.return_credits_after_rows},
             {names::kIdleSnapshotRows, plan.credit_policy.idle_snapshot_rows},
             {names::kIdleSnapshotAgeCycles, plan.credit_policy.idle_snapshot_age_cycles},
-            {names::kRowHeaderCount, kNumHeaders},
+            {names::kRowHeaderCount, plan.row_headers},
+            {names::kRowPieces, plan.row_pieces},
             {names::kRowHeaderStride, kHeaderStride},
             {names::kBarrierCallSlot, s_slot},
             {names::kYWriterWordsOffset, words_off},
             {names::kAccumulatorTableOffset, plan.accumulator_table_offset},
             {names::kAccumulatorTableBytes, plan.accumulator_table_bytes},
             {names::kOutputCb, kCbOut},
+            {names::kFinishedCb, kCbFinished},
             {names::kRowTiles, NT}};
         // (positional compile-time args: the accessor args - the output's, the device plan's, the routed-header
         // cache's and the per-chip accumulator table's; without per_chip_accumulator_table the plan's stands in,
@@ -953,7 +981,10 @@ CombineHandles add_combine_program(
             {names::kRowTiles, NT},
             {names::kMaxTokensPerAccumulator, plan.max_tokens_per_accumulator},
             {names::kWeightCb, kCbW},
-            {names::kSnapStepBits, plan.snap_step_bits}};
+            {names::kSnapStepBits, plan.snap_step_bits},
+            {names::kTopK, plan.top_k},
+            {names::kFinishedCb, kCbFinished},
+            {names::kSyncCb, kCbSync}};
         compute_kernel.opt_level = tt::tt_metal::KernelBuildOptLevel::O3;  // (ComputeConfig's default)
         compute_kernel.config = tt::tt_metal::ComputeConfigDescriptor{
             .math_fidelity = tt::tt_metal::MathFidelity::HiFi4, .fp32_dest_acc_en = true, .unpack_to_dest_mode = u2d};
@@ -962,6 +993,7 @@ CombineHandles add_combine_program(
         std::vector<uint32_t> aw_ct;
         NamedArgs aw_named = {
             {names::kOutputCb, kCbOut},
+            {names::kFinishedCb, kCbFinished},
             {names::kRowBytes, pc.row_bytes},
             {names::kRowTiles, NT},
             {names::kAccumulatorCount, A}};
@@ -1117,7 +1149,7 @@ CombineHandles add_combine_program(
     lit(ISLOT);
     at(CombineBuf::Table, 0);
     at(CombineBuf::Arena, words_off);
-    lit(0);  // (the writer index: per writer)
+    lit(0);  // (the trailer writers: the flat program's y writer count, set_flat_combine_report fills it)
     lit(static_cast<uint32_t>(gate.x) | static_cast<uint32_t>(gate.y) << 16);
     at(CombineBuf::Bar, 0);
     lit(kWriterWordsRows * 64);  // (words to zero, then count in on the gate)

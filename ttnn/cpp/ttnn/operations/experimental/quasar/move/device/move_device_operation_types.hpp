@@ -16,6 +16,9 @@ struct MoveOperationAttributes {
     tt::tt_metal::MemoryConfig output_mem_config;
     MoveOpParallelizationStrategy move_op_parallelization_strategy;
     bool backwards = false;
+    // MULTI_CORE only: run on one core because src and dst overlap. Splitting an overlapping move across cores
+    // lets one core overwrite src pages that another core has not read yet.
+    bool single_core = false;
 };
 
 // Tensor arguments - tensor parameters

@@ -96,7 +96,7 @@ inline void _calculate_fill_rows_(const std::uint32_t row_begin, const std::uint
 // The same with the rows as template constants. One function per band: a band outside the range compiles to
 // nothing, one inside to its four stores or four lane-masked stores with immediate bounds, so the whole fill is
 // the stores alone. (Unrolling the run-time loop above instead does not compile: its run-time bounds would have to
-// live across the unrolled bands, and sfpi cannot spill a vector object.)
+// live across the unrolled bands, and sfpi would fail with "there are too few lregs to hold live values".)
 template <std::uint32_t ROW_BEGIN, std::uint32_t ROW_END, std::uint32_t BAND>
 sfpi_inline void _fill_rows_band_ct_(const sfpi::vFloat fill_val) {
     constexpr std::uint32_t r0 = 4 * BAND;

@@ -45,6 +45,7 @@ __attribute__((always_inline)) inline vFloat correction_exp_leaf(vFloat x, Mult 
     vFloat xlog2;
     if constexpr (SplitScaleBias) {
         // An explicit MAD(product, 1, bias) keeps the compiler from contracting the MUL into it.
+        // See tenstorrent/tt-metal#67153.
         vFloat multiplier = MULT;
         xlog2 = __builtin_rvtt_sfpmul(x.get(), multiplier.get(), SFPMAD_MOD1_OFFSET_NONE);
         vFloat one = 1.0f;
