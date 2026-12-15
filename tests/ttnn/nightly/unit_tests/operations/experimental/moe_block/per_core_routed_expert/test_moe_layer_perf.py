@@ -456,8 +456,13 @@ class Layer:
                 env = {"MOE_ROUTER_SELECT_OPTS": opts}
                 times[f"packed router, select opts {opts} (round {r})"] = t(with_env(env, router))
                 times[f"packed router + x[:1] all-gather, select opts {opts} (round {r})"] = t(with_env(env, router_ag))
-        times["index + x[1:] all-gather"] = t(lambda: self.index_gather_rows(routing_all, x_rest))
-        times["index alone"] = t(lambda: self.index(routing_all))
+        for r in range(2):
+            for opts in ("0", "1"):
+                env = {"MOE_INDEX_OPTS": opts}
+                times[f"index + x[1:] all-gather, index opts {opts} (round {r})"] = t(
+                    with_env(env, lambda: self.index_gather_rows(routing_all, x_rest))
+                )
+                times[f"index alone, index opts {opts} (round {r})"] = t(with_env(env, lambda: self.index(routing_all)))
         times["x[1:] all-gather alone"] = t(lambda: self.gather_rows(x_rest))
         return times
 
@@ -547,6 +552,16 @@ for _name, _opts in (("split_fuse_sc", "1"), ("split_fuse_gm", "2"), ("split_fus
         {"MOE_ROUTER_SELECT_OPTS": _opts},
         lambda layer, x: layer.layer_split_front(x, split=1, num_workers_per_link=2, fuse_back=True),
     )
+# the index's per-pair passes on local-RAM tables with the L0 data cache (MOE_INDEX_OPTS=1), alone and with the
+# router's group maxima + cache (MOE_ROUTER_SELECT_OPTS=3)
+VARIANTS["split_fuse_ix1"] = with_env(
+    {"MOE_INDEX_OPTS": "1"},
+    lambda layer, x: layer.layer_split_front(x, split=1, num_workers_per_link=2, fuse_back=True),
+)
+VARIANTS["split_fuse_gcix"] = with_env(
+    {"MOE_ROUTER_SELECT_OPTS": "3", "MOE_INDEX_OPTS": "1"},
+    lambda layer, x: layer.layer_split_front(x, split=1, num_workers_per_link=2, fuse_back=True),
+)
 # the split stages timed with each split variant: (split, num_workers_per_link)
 SPLIT_STAGES = {
     "split_front": (1, 2),
@@ -579,6 +594,8 @@ def pcc_rmse(got, want):
         "split_fuse,split_fuse_pn,split_fuse_ss,split_fuse_sspn",
         "split_fuse,split_fuse_sc,split_fuse_gm,split_fuse_gc",
         "split_fuse,split_fuse_sc,split_fuse_gm,split_fuse_gc,stages",
+        "split_fuse,split_fuse_gc,split_fuse_ix1,split_fuse_gcix",
+        "split_fuse,split_fuse_gc,split_fuse_ix1,split_fuse_gcix,stages",
     ],
     ids=[
         "baseline_stages",
@@ -593,6 +610,8 @@ def pcc_rmse(got, want):
         "frontkeep",
         "selab",
         "selstages",
+        "ixab",
+        "ixstages",
     ],
 )
 # (7264 rows a device: one CFG sequence; 14528: MAGI-2's preview pass, both CFG sequences in one set of rows)

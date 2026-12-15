@@ -77,6 +77,11 @@ bool router_split_select_requested();
 // maxima threshold (bit-identical selection).
 uint32_t router_select_opts_requested();
 
+// MOE_INDEX_OPTS (read per call; an op attribute, in the hash; default 0): bit 0 moe_routing_index's per-pair passes
+// with the slot map, counts and running positions in the data-movement RISC's local data RAM and its L0 data cache on
+// while it reads the ids (same outputs).
+uint32_t routing_index_opts_requested();
+
 // Whether the fused router (scores + top-k + weights in one program) runs this shape on grid_size's cores: sigmoid
 // scores, top_k <= 16, its CBs (the whole head's gate pieces resident) within L1.
 bool router_topk_fused_supported(
@@ -123,9 +128,15 @@ struct MoeRoutingIndexDeviceOperation {
         uint32_t num_experts = 0;
         uint32_t ring_size = 1;
         uint32_t experts_per_device = 1;
+        // MOE_INDEX_OPTS (routing_index_opts_requested): bit 0 the per-pair passes with their tables in the RISC's
+        // local data RAM and the L0 data cache on (same outputs)
+        uint32_t index_opts = 0;
 
-        static constexpr auto attribute_names = std::forward_as_tuple("num_experts", "ring_size", "experts_per_device");
-        auto attribute_values() const { return std::forward_as_tuple(num_experts, ring_size, experts_per_device); }
+        static constexpr auto attribute_names =
+            std::forward_as_tuple("num_experts", "ring_size", "experts_per_device", "index_opts");
+        auto attribute_values() const {
+            return std::forward_as_tuple(num_experts, ring_size, experts_per_device, index_opts);
+        }
     };
     struct tensor_args_t {
         Tensor indices;

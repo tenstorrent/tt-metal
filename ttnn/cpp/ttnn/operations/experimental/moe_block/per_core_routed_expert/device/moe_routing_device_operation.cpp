@@ -234,6 +234,11 @@ uint32_t router_select_opts_requested() {
     return v == nullptr ? 0u : static_cast<uint32_t>(std::strtoul(v, nullptr, 0)) & 3u;
 }
 
+uint32_t routing_index_opts_requested() {
+    const char* v = std::getenv("MOE_INDEX_OPTS");
+    return v == nullptr ? 0u : static_cast<uint32_t>(std::strtoul(v, nullptr, 0)) & 1u;
+}
+
 bool router_topk_fused_supported(
     const Tensor& x, const Tensor& gate, uint32_t top_k, bool apply_sigmoid, CoreCoord grid_size) {
     const auto& xs = x.padded_shape();
@@ -1029,6 +1034,10 @@ ProgramDescriptor routing_index_descriptor(
         {"ids_tiled", t.indices.layout() == Layout::TILE ? 1u : 0u},
         {"ids_rows", static_cast<uint32_t>(t.indices.logical_shape()[-2])},
         {"cri_page_bytes", static_cast<uint32_t>(combine_row_index.buffer()->aligned_page_size())},
+        // the per-pair passes' tables in local data RAM (a byte per expert, counts, running positions) and the L0
+        // data cache on while they read the ids and slots
+        {"fast",
+         (op.index_opts & 1u) != 0 && experts <= 2048 && local < 255 && count_row_words <= 512 ? 1u : 0u},
         {"risc", 0u},
     };
 
@@ -1457,7 +1466,10 @@ std::tuple<ttnn::Tensor, ttnn::Tensor, ttnn::Tensor, ttnn::Tensor> moe_routing_i
     using Op = pc::MoeRoutingIndexDeviceOperation;
     return ttnn::device_operation::launch<Op>(
         Op::operation_attributes_t{
-            .num_experts = num_experts, .ring_size = ring_size, .experts_per_device = experts_per_device},
+            .num_experts = num_experts,
+            .ring_size = ring_size,
+            .experts_per_device = experts_per_device,
+            .index_opts = pc::routing_index_opts_requested()},
         Op::tensor_args_t{.indices = indices, .global_expert_idx_table = global_expert_idx_table});
 }
 

@@ -92,6 +92,27 @@ constexpr uint32_t SKIP = 0xFFFFFFFFu;
 FORCE_INLINE uint32_t owner(uint32_t g) { return (g / D) % R; }
 FORCE_INLINE uint32_t round16(uint32_t n) { return (n + 15) & ~15u; }
 
+// fast (MOE_INDEX_OPTS bit 0): the per-pair passes' tables in this RISC's local data RAM (2-cycle loads; L1 loads take
+// 8+ cycles with the L0 data cache off, tt-metal's default) -- the slot of each expert as a byte (L < 255), the
+// chunk's counts and the slots' running positions -- and the L0 data cache on while the passes read the ids and
+// pair slots (L1 that nothing else writes meanwhile; a fence flushes the cache when it goes on and off).
+constexpr bool FAST = get_named_compile_time_arg_val("fast") != 0;
+constexpr uint8_t NO_SLOT8 = 0xFF;
+uint8_t local_slot[FAST ? G : 1];
+uint32_t local_counts[FAST ? W : 1];
+uint32_t local_run[FAST ? L : 1];
+
+FORCE_INLINE void cache_on() {
+    if constexpr (FAST) {
+        asm volatile("fence\n\tcsrrc zero, 0x7c0, %0\n\tfence" ::"r"(8u) : "memory");
+    }
+}
+FORCE_INLINE void cache_off() {
+    if constexpr (FAST) {
+        asm volatile("fence\n\tcsrrs zero, 0x7c0, %0\n\tfence" ::"r"(8u) : "memory");
+    }
+}
+
 }  // namespace
 
 void kernel_main() {
@@ -144,6 +165,16 @@ void kernel_main() {
             slot_of[table[s]] = s;
         }
     }
+    if constexpr (FAST) {
+        for (uint32_t g = 0; g < G; ++g) {
+            local_slot[g] = NO_SLOT8;
+        }
+        for (uint32_t s = 0; s < L; ++s) {
+            if (table[s] < G) {
+                local_slot[table[s]] = static_cast<uint8_t>(s);
+            }
+        }
+    }
 
     const uint32_t me = (get_absolute_logical_x() * GRID_Y + get_absolute_logical_y()) * 2 + RISC;
     const uint32_t row0 = me * C;
@@ -153,6 +184,9 @@ void kernel_main() {
     // ---- 1. scan: each pair's slot, the counts
     for (uint32_t w = 0; w < W; ++w) {
         counts[w] = 0;
+        if constexpr (FAST) {
+            local_counts[w] = 0;
+        }
     }
     {
     DeviceZoneScopedN("IDX-SCAN");
@@ -194,6 +228,31 @@ void kernel_main() {
         noc.async_read_barrier();
         asm volatile("fence" ::: "memory");
         uint16_t* ps = pslot + (r - row0) * K;
+        if constexpr (FAST) {
+            cache_on();
+            for (uint32_t i = 0; i < n; ++i) {
+                const uint32_t* ids = reinterpret_cast<const uint32_t*>(base + O_IDS + i * ROW_STRIDE);
+                const uint16_t* ids16 = reinterpret_cast<const uint16_t*>(
+                    IDS_FACES ? base + O_IDS + i * 32 : base + O_IDS + i * ROW_STRIDE + ((r + i) % IDS_T % 2) * 32);
+#pragma GCC unroll 8
+                for (uint32_t j = 0; j < K; ++j) {
+                    const uint32_t g = IDS_TILED ? ids16[j] : ids[j];
+                    uint32_t s = NO_SLOT;
+                    if (g < G) {
+                        if constexpr (R > 1) {
+                            local_counts[L + owner(g)]++;
+                        }
+                        const uint32_t s8 = local_slot[g];
+                        if (s8 != NO_SLOT8) {
+                            s = s8;
+                            local_counts[s]++;
+                        }
+                    }
+                    ps[i * K + j] = s;
+                }
+            }
+            cache_off();
+        } else {
         for (uint32_t i = 0; i < n; ++i) {
             const uint32_t* ids = reinterpret_cast<const uint32_t*>(base + O_IDS + i * ROW_STRIDE);
             const uint16_t* ids16 = reinterpret_cast<const uint16_t*>(
@@ -213,14 +272,36 @@ void kernel_main() {
                 ps[i * K + j] = s;
             }
         }
+        }
     }
+    }
+    if constexpr (FAST) {  // the counts to L1 for the other workers
+        for (uint32_t w = 0; w < W; ++w) {
+            counts[w] = local_counts[w];
+        }
     }
     // the lists: slot after slot, each slot's rows in order
     for (uint32_t s = 0, p = 0; s < L; ++s) {
         starts[s] = p;
         run[s] = p;
+        if constexpr (FAST) {
+            local_run[s] = p;
+        }
         p += counts[s];
     }
+    if constexpr (FAST) {
+        cache_on();
+        for (uint32_t o = 0; o < rows; ++o) {
+#pragma GCC unroll 8
+            for (uint32_t j = 0; j < K; ++j) {
+                const uint32_t s = pslot[o * K + j];
+                if (s != NO_SLOT) {
+                    lists[local_run[s]++] = o;
+                }
+            }
+        }
+        cache_off();
+    } else {
     for (uint32_t o = 0; o < rows; ++o) {
         for (uint32_t j = 0; j < K; ++j) {
             const uint32_t s = pslot[o * K + j];
@@ -228,6 +309,7 @@ void kernel_main() {
                 lists[run[s]++] = o;
             }
         }
+    }
     }
 
     // ---- barrier over all workers (round 1, 2, ...): what each wrote before it is in place after it
@@ -428,17 +510,36 @@ void kernel_main() {
     DeviceZoneScopedN("IDX-CRI");
     for (uint32_t s = 0; s < L; ++s) {
         run[s] = offset[s] + before[s];
+        if constexpr (FAST) {  // (SKIP: the slot's experts run on the other device)
+            local_run[s] = here[s] > 0 ? offset[s] + before[s] : SKIP;
+        }
     }
     const uint32_t staging = base + O_OUT_ROWS;
+    cache_on();
     for (uint32_t o = 0; o < rows; ++o) {
         if (o % 32 == 0) {
             noc.async_write_barrier();  // the previous batch's rows have left the staging rows
         }
         const uint32_t staged = staging + (o % 32) * ROW_STRIDE;
         uint32_t* out = reinterpret_cast<uint32_t*>(staged);
+        if constexpr (FAST) {
+#pragma GCC unroll 8
+            for (uint32_t j = 0; j < K; ++j) {
+                const uint32_t s = pslot[o * K + j];
+                uint32_t v = SKIP;
+                if (s != NO_SLOT) {
+                    v = local_run[s];
+                    if (v != SKIP) {
+                        local_run[s] = v + 1;
+                    }
+                }
+                out[j] = v;
+            }
+        } else {
         for (uint32_t j = 0; j < K; ++j) {
             const uint32_t s = pslot[o * K + j];
             out[j] = s != NO_SLOT && here[s] > 0 ? run[s]++ : SKIP;
+        }
         }
         const uint32_t row = row0 + o;
         if constexpr (IDS_FACES) {
@@ -473,6 +574,7 @@ void kernel_main() {
             noc.async_write(CoreLocalMem<uint32_t>(staged), cri_acc, K * 4, {}, {.page_id = row});
         }
     }
+    cache_off();
     noc.async_write_barrier();
     noc_async_atomic_barrier();
 }

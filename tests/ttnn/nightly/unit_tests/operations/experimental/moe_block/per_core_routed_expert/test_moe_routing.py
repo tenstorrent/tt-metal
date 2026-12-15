@@ -235,14 +235,27 @@ INDEX_CASES = {
 }
 
 
+@pytest.fixture(params=["0", "1"], ids=["opts0", "opts1"])
+def index_opts(request):
+    """MOE_INDEX_OPTS for the test (1: the index's per-pair passes on local-RAM tables with the L0 data cache)."""
+    old = os.environ.get("MOE_INDEX_OPTS")
+    os.environ["MOE_INDEX_OPTS"] = request.param
+    yield request.param
+    if old is None:
+        os.environ.pop("MOE_INDEX_OPTS", None)
+    else:
+        os.environ["MOE_INDEX_OPTS"] = old
+
+
 @pytest.mark.parametrize("case", ci_subset(list(INDEX_CASES), {"uneven_empty"}))
 @pytest.mark.parametrize("mesh_device, device_params", SINGLE_CHIP, indirect=["mesh_device", "device_params"])
-def test_moe_routing_index(mesh_device, device_params, case):
+def test_moe_routing_index(mesh_device, device_params, case, index_opts):
     tokens, top_k, experts, table, zipf = INDEX_CASES[case]
     gen = torch.Generator().manual_seed(2)
     ids = zipf_routing(tokens, experts, top_k, zipf, gen)
     ids[::7, -1] = experts + 3  # unrouted pairs (e.g. padding rows)
     counts = check_index(mesh_device, ids, table, experts)
+    check_index(mesh_device, ids, table, experts)  # a program-cache hit
     logger.info(f"{case}: local counts {[counts[g] for g in table][:16]}...")
 
 
@@ -250,7 +263,7 @@ def test_moe_routing_index(mesh_device, device_params, case):
     "ring_size, experts_per_device, heads", ci_subset([(4, 8, 1), (2, 4, 2), (8, 2, 1)], {(2, 4, 2)})
 )
 @pytest.mark.parametrize("mesh_device, device_params", SINGLE_CHIP, indirect=["mesh_device", "device_params"])
-def test_moe_routing_index_ring(mesh_device, device_params, ring_size, experts_per_device, heads):
+def test_moe_routing_index_ring(mesh_device, device_params, ring_size, experts_per_device, heads, index_opts):
     per_head = ring_size * experts_per_device
     experts = heads * per_head
     gen = torch.Generator().manual_seed(3)

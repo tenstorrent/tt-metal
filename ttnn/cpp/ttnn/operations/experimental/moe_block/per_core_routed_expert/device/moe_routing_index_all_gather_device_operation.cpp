@@ -236,6 +236,7 @@ ttsl::hash::hash_t MoeRoutingIndexAllGatherDeviceOperation::compute_program_hash
         op.index.num_experts,
         op.index.ring_size,
         op.index.experts_per_device,
+        op.index.index_opts,
         ag.dim,
         ag.num_links,
         ag.ring_size,
@@ -285,7 +286,11 @@ std::vector<ttnn::Tensor> moe_routing_index_all_gather(
         num_buffers_per_channel);
     return ttnn::device_operation::launch<Op>(
         Op::operation_attributes_t{
-            .index = {.num_experts = num_experts, .ring_size = ring_size, .experts_per_device = experts_per_device},
+            .index =
+                {.num_experts = num_experts,
+                 .ring_size = ring_size,
+                 .experts_per_device = experts_per_device,
+                 .index_opts = pc::routing_index_opts_requested()},
             .all_gather = std::move(ag),
             .all_gather_inputs = std::move(ag_inputs)},
         Op::tensor_args_t{

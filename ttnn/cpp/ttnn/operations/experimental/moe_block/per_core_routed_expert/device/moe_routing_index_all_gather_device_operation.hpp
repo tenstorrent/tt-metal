@@ -58,9 +58,10 @@ struct MoeRoutingIndexAllGatherParams {
     ttnn::experimental::prim::AllGatherAsyncParams all_gather;
     ttnn::experimental::prim::AllGatherAsyncInputs all_gather_inputs;
 
-    static constexpr auto attribute_names = std::forward_as_tuple("num_experts", "ring_size", "experts_per_device");
+    static constexpr auto attribute_names =
+        std::forward_as_tuple("num_experts", "ring_size", "experts_per_device", "index_opts");
     auto attribute_values() const {
-        return std::forward_as_tuple(index.num_experts, index.ring_size, index.experts_per_device);
+        return std::forward_as_tuple(index.num_experts, index.ring_size, index.experts_per_device, index.index_opts);
     }
 };
 
