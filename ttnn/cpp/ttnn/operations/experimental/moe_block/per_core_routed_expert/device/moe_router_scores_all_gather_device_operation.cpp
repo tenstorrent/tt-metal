@@ -23,7 +23,7 @@ MoeRouterScoresDeviceOperation::tensor_args_t scores_args(const MoeRouterScoresA
     return {.x = t.x, .gate = t.gate, .bias = t.bias};
 }
 
-constexpr const char* KERNELS = "ttnn/cpp/ttnn/operations/experimental/moe_block/per_core_routed_expert/device/kernels/";
+constexpr const char* PHASED_KERNELS ="ttnn/cpp/ttnn/operations/experimental/moe_block/per_core_routed_expert/device/kernels/";
 
 // The routing's all-gather as a second phase of the all-gather's workers (moe_ag_phased_reader / _writer.cpp): their
 // kernels swapped for the phased copies and given the routing's tensors; the fused router's writers signal the
@@ -41,8 +41,8 @@ void add_routing_phase(
         reader.kernel_source.ends_with("minimal_default_reader.cpp") &&
             writer.kernel_source.ends_with("minimal_default_writer.cpp"),
         "moe_router_scores_all_gather: the all-gather's reader / writer must be kernels 0 and 1");
-    reader.kernel_source = std::string(KERNELS) + "moe_ag_phased_reader.cpp";
-    writer.kernel_source = std::string(KERNELS) + "moe_ag_phased_writer.cpp";
+    reader.kernel_source = std::string(PHASED_KERNELS) + "moe_ag_phased_reader.cpp";
+    writer.kernel_source = std::string(PHASED_KERNELS) + "moe_ag_phased_writer.cpp";
     const auto& rs = routing.padded_shape();  // [H, T, 3 top_k]
     constexpr uint32_t TILE = 32;
     const uint32_t ready_sem = ttnn::experimental::ccl::add_semaphore_descriptor(desc, reader.core_ranges);
