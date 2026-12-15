@@ -43,6 +43,14 @@ Times PST (host clock UTC: PST = UTC - 8). Run 7622 started 00:03 PST 12-15. Row
 
 ## State
 
-- 00:2x PST: files written and committed. Next: ledger entry, stage on the box, send
-  `send.sh run yyz2-d30u08 1931 parity 570 ...` under `ttp detach`, read rows, notes, reply e16d18e49f772bd9, result.json.
-- Temp files to delete at the end: `/dev/shm/.t1931-*.py` (7 files, copies of ltx-rt sources read for Do 1).
+- 00:21 PST: broker job 485 on yyz2-d30u08 (tag parity, budget 570) sent with `ttp detach t1931-parity` (log and rc in
+  run folder 7622; check: `tt-project/harness/bin/ttp detach --check tt-project/state/runs/7622/t1931-parity.rc`).
+  Queued behind the broker's health gate (Quad's job 484 yielded 00:21).
+- Read: `ssh yyz2-d30u08 cat /mnt/raid/smarton/fasth3-d30u08/t1931/out/parity/rows.jsonl > <local>` then
+  `python3 tt-project/t1931/table1931.py <local>`; job log `out/parity/job.log`.
+- Code 7 (stopped on time): send the same command again with the same tag (done builds are skipped).
+- Then: notes `ROWS voice split parity: ...` and `ROWS voice split parity, times: ...`, the reply
+  `ttp note --reply e16d18e49f772bd9`, result.json (cells control-10s, short-windows, uneven-length, repeated-encode,
+  answer-sent; `message` = the chat answer; no_push).
+- /dev/shm temp files of the read: deleted 00:22 PST.
+- Written outside the task folder: only `/mnt/raid/smarton/fasth3-d30u08/t1931` on the box (ledger #10764, ends 12-22).
