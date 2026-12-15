@@ -13,8 +13,10 @@
 
 namespace ckernel::sfpu {
 
-// The Wormhole and Blackhole kernel, unchanged, so that api/compute/hypot.h builds for Quasar. Quasar's binary_ng still
-// lowers HYPOT to the SQUARE chain and never calls hypot_binary_tile, and this copy has not run on Quasar.
+// The Wormhole and Blackhole kernel, unchanged, so that api/compute/hypot.h builds for Quasar. It does not run there:
+// Quasar takes hypot through ttnn.experimental.quasar.hypot, whose binary_ng still lowers HYPOT to the SQUARE chain,
+// and the main binary_ng that calls hypot_binary_tile cannot build its program on Quasar (its data movement kernels are
+// not Quasar kernels).
 
 // hypot(a, b) = sqrt(a^2 + b^2) without forming a^2 or b^2 at a's and b's own scale. a^2 alone flushes to zero below
 // 2^-63 and overflows from 2^64, although hypot is a normal value over the whole float range up to its own overflow.
