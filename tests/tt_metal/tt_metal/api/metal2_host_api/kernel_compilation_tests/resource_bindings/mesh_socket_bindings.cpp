@@ -18,6 +18,7 @@
 
 namespace tt::tt_metal::experimental {
 namespace {
+namespace CMAKE_UNIQUE_NAMESPACE {
 
 using test_helpers::MakeMinimalGen1DMKernel;
 using test_helpers::MakeMinimalWorkUnit;
@@ -53,5 +54,6 @@ TEST_F(ProgramSpecTestGen1, CPU_MeshSocketBindingJITSmoke) {
     EXPECT_NO_THROW(program.impl().compile(mesh_device_.get()));
 }
 
+}  // namespace CMAKE_UNIQUE_NAMESPACE
 }  // namespace
 }  // namespace tt::tt_metal::experimental

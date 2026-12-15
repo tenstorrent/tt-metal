@@ -27,6 +27,7 @@
 
 namespace tt::tt_metal {
 namespace {
+namespace CMAKE_UNIQUE_NAMESPACE {
 
 using distributed::MeshBuffer;
 using distributed::MeshCoordinate;
@@ -302,5 +303,6 @@ TEST_F(MeshSocketMetal2Test, SocketWhoseEndpointIsNotOnTheKernelNodeFails) {
         ThrowsMessage<std::runtime_error>(HasSubstr("is not an endpoint core of the supplied MeshSocket")));
 }
 
+}  // namespace CMAKE_UNIQUE_NAMESPACE
 }  // namespace
 }  // namespace tt::tt_metal

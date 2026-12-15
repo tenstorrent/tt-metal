@@ -18,6 +18,7 @@
 
 namespace tt::tt_metal::experimental {
 namespace {
+namespace CMAKE_UNIQUE_NAMESPACE {
 
 using test_helpers::MakeMinimalGen1DMKernel;
 using test_helpers::MakeMinimalGen1ValidProgramSpec;
@@ -161,5 +162,6 @@ TEST_F(ProgramSpecTestGen1, CPU_InvalidMeshSocketAccessorNameFails) {
         ::testing::ThrowsMessage<std::runtime_error>(::testing::HasSubstr("must be a valid C++ identifier")));
 }
 
+}  // namespace CMAKE_UNIQUE_NAMESPACE
 }  // namespace
 }  // namespace tt::tt_metal::experimental
