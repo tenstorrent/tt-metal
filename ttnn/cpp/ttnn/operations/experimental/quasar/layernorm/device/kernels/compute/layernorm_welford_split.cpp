@@ -87,6 +87,8 @@ constexpr std::uint32_t RIGHT = FACE_R_DIM;  // face 1 of the pair
 template <std::uint32_t C, std::uint32_t N, bool ACCURATE_RSQRT>
 inline void combine_rms_to_row(const std::uint32_t eps_bits) {
     constexpr std::uint32_t T = TILE / 2;
+    // Quasar needs one instruction between a Dest store and a reload of the same slot
+    // (tenstorrent/tt-metal#51345). The mean square stays in a register through the rsqrt, so nothing is parked.
     {
         sfpi::vFloat ms = sfpi::dst_reg[0];
 #pragma GCC unroll 4
@@ -98,22 +100,19 @@ inline void combine_rms_to_row(const std::uint32_t eps_bits) {
         ms = ms * inv_n;
         const sfpi::vFloat eps = __builtin_bit_cast(float, eps_bits);
         ms = ms + eps;
-        sfpi::dst_reg[0] = ms;  // parked: the rsqrt needs the registers
-    }
-    {
-        sfpi::vFloat x = sfpi::dst_reg[0];
         sfpi::vFloat rstd;
         if constexpr (ACCURATE_RSQRT) {
-            rstd = ckernel::sfpu::_sfpu_rsqrt_body_(x);
+            rstd = ckernel::sfpu::_sfpu_rsqrt_body_(ms);
         } else {
-            rstd = sfpi::approx_recip(sfpi::approx_sqrt(x));
+            rstd = sfpi::approx_recip(sfpi::approx_sqrt(ms));
         }
         sfpi::dst_reg[0] = rstd;
     }
-    TTI_SFPLOAD(p_sfpu::LREG4, p_sfpu::sfpmem::DEFAULT, ADDR_MOD_7, 0 /* done */, 0);
+    // The three immediates sit between the store of rstd above and its reload.
     TTI_SFPLOADI(p_sfpu::LREG5, sfpi::SFPLOADI_MOD0_FLOATB, 0);
     TTI_SFPLOADI(p_sfpu::LREG6, sfpi::SFPLOADI_MOD0_FLOATB, 0);
     TTI_SFPLOADI(p_sfpu::LREG7, sfpi::SFPLOADI_MOD0_FLOATB, 0);
+    TTI_SFPLOAD(p_sfpu::LREG4, p_sfpu::sfpmem::DEFAULT, ADDR_MOD_7, 0 /* done */, 0);
     TTI_SFPTRANSP;  // lane values -> rows: LREG4-7 hold rstd in row 0
     TTI_SFPSTORE(p_sfpu::LREG4, p_sfpu::sfpmem::DEFAULT, ADDR_MOD_7, 0 /* done */, EVEN);
     TTI_SFPSTORE(p_sfpu::LREG5, p_sfpu::sfpmem::DEFAULT, ADDR_MOD_7, 0 /* done */, ODD);
