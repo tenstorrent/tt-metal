@@ -284,6 +284,73 @@ def test_mesh_partition_rm(
 
 
 @pytest.mark.parametrize(
+    "device_params",
+    [
+        {
+            "trace_region_size": 16384,
+            "dispatch_core_type": ttnn.DispatchCoreType.WORKER,
+            "dispatch_core_axis": ttnn.DispatchCoreAxis.ROW,
+        }
+    ],
+    indirect=True,
+)
+@pytest.mark.parametrize("trace_mode", [True, False])
+@pytest.mark.parametrize(
+    "mesh_shape, mesh_device", [pytest.param((2, 4), (2, 4), id="2x4_grid")], indirect=["mesh_device"]
+)
+# Row-major split on the last dim: each device's slice starts at a different byte offset within a row, so the
+# per-device slice programs differ in compile-time args and buffer sizes, not only in runtime args.
+# 64 bf16 = 128 B per device piece, so every start is L1-aligned. 36 bf16 = 72 B, so only even-indexed devices start
+# L1-aligned; with sharding, aligned and misaligned devices take different slice program factories.
+@pytest.mark.parametrize(
+    "per_device_output_shape", [(1, 1, 8, 64), (1, 1, 8, 36)], ids=["w_begin_aligned", "w_begin_misaligned"]
+)
+@pytest.mark.parametrize("dim", [3])
+@pytest.mark.parametrize("dtype", [ttnn.bfloat16])
+@pytest.mark.parametrize("layout", [ttnn.ROW_MAJOR_LAYOUT])
+@pytest.mark.parametrize("cluster_axis", [0, 1, None])
+@pytest.mark.parametrize("mesh_axes", [[0, 1]])
+@pytest.mark.parametrize("use_sharding", [False, True])
+def test_mesh_partition_rm_last_dim(
+    mesh_device,
+    mesh_shape,
+    trace_mode,
+    per_device_output_shape,
+    dim,
+    dtype,
+    layout,
+    cluster_axis,
+    mesh_axes,
+    use_sharding,
+):
+    input_memory_config, output_memory_config = ttnn.L1_MEMORY_CONFIG, ttnn.L1_MEMORY_CONFIG
+    if use_sharding:
+        input_shape = list(per_device_output_shape)
+        input_shape[dim] *= mesh_device.get_num_devices() if cluster_axis is None else mesh_shape[cluster_axis]
+        input_memory_config, output_memory_config = [
+            ttnn.create_sharded_memory_config(shape, ttnn.CoreGrid(y=1, x=8), ttnn.ShardStrategy.HEIGHT)
+            for shape in (input_shape, per_device_output_shape)
+        ]
+
+    run_mesh_partition_test(
+        mesh_device,
+        per_device_output_shape,
+        dim,
+        2,  # num_iters
+        0,  # warmup_iters
+        trace_mode,
+        dtype,
+        layout,
+        cluster_axis,
+        mesh_axes,
+        mesh_shape,
+        input_memory_config,
+        output_memory_config,
+        scheme="random",
+    )
+
+
+@pytest.mark.parametrize(
     "mesh_shape, mesh_device", [pytest.param((2, 4), (2, 4), id="2x4_grid")], indirect=["mesh_device"]
 )
 @pytest.mark.parametrize("per_device_output_shape, dim", [((1, 4, 1, 576), 1), ((1, 4, 1, 576), 3)])
