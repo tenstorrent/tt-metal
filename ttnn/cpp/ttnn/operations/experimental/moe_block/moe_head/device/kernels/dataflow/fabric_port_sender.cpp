@@ -127,11 +127,55 @@ FORCE_INLINE FabricPortSenderArgs read_fabric_port_sender_args() {
     return args;
 }
 
-// One row block of this kernel's work: kernel_main below runs it once per block (row_block.hpp).
-void process_row_block(uint32_t block, const FabricPortSenderArgs& args) {
-    // (row blocks: every block allocates its packet headers anew - the last block's packets were flushed by its
-    // connection's close)
-    PacketHeaderPool::reset();
+// One sender owns the link for this launch. Keep its producer cursor and the
+// fixed routes across row blocks. A port with no work never opens a connection.
+struct FabricPort {
+    using Header = volatile tt_l1_ptr PACKET_HEADER_TYPE*;
+    static constexpr uint32_t max_latent_destinations = moe_head_port_headers::kMaxLatentDestinations;
+    WorkerToFabricEdmSender connection;
+    Header packet_headers[packets_per_group + 1 + max_latent_destinations];
+    Header routing_exchange_header, logits_header, latent_started_header;
+    bool active = false;
+
+    void open(const FabricPortSenderArgs& args) {
+        if (active) {
+            return;
+        }
+        size_t fabric_arg = args.fabric_connection_arg;
+        connection = WorkerToFabricEdmSender::build_from_args<ProgrammableCoreType::TENSIX>(fabric_arg);
+        connection.open_start();
+        PacketHeaderPool::reset();
+        // Reserve the group and one blocking header for the neighbour. Latent
+        // data has a fixed route per destination. Control traffic reroutes its
+        // own headers on each send.
+        static_assert(
+            MEM_PACKET_HEADER_POOL_SIZE / MaxDMProcessorsPerCoreType / PACKET_HEADER_MAX_SIZE ==
+                moe_head_port_headers::kHeadersPerRisc,
+            "moe_head_port_headers::kHeadersPerRisc must be the packet header pool's per-RISC capacity");
+        static_assert(
+            packets_per_group + moe_head_port_headers::headers_besides_group(0) <=
+                moe_head_port_headers::kHeadersPerRisc,
+            "the port's packet group must leave its other headers");
+        for (uint32_t header = 0; header <= packets_per_group; ++header) {
+            packet_headers[header] = PacketHeaderPool::allocate_header();
+            (void)fabric_set_unicast_route(packet_headers[header], args.neighbour_chip_id, args.neighbour_mesh_id);
+        }
+        routing_exchange_header = PacketHeaderPool::allocate_header();
+        logits_header = PacketHeaderPool::allocate_header();
+        const auto& latent = args.latent_all_to_all;
+        for (uint32_t unit = 0; unit < latent.num_units && unit < max_latent_destinations; ++unit) {
+            const LatentAllToAllUnit target = latent.unit(unit);
+            auto& header = packet_headers[packets_per_group + 1 + unit];
+            header = PacketHeaderPool::allocate_header();
+            (void)fabric_set_unicast_route(header, target.chip_id(), static_cast<uint16_t>(target.mesh_id));
+        }
+        latent_started_header = latent.started_targets.count ? PacketHeaderPool::allocate_header() : nullptr;
+        connection.open_finish();
+        active = true;
+    }
+};
+
+void process_row_block(uint32_t block, const FabricPortSenderArgs& args, FabricPort& port) {
     x_gather_find_live_chunks(args.live_chunks);  // (a padded forward: the row chunks up to the last with a real row)
     const ReduceScatterArgs& reduce_scatter = args.reduce_scatter;
     const LatentAllToAllArgs& latent = args.latent_all_to_all;
@@ -171,43 +215,14 @@ void process_row_block(uint32_t block, const FabricPortSenderArgs& args) {
     if (args.num_entries > 0 || args.send_ready || reduce_scatter.num_units > 0 || args.logits.num_units > 0 ||
         latent.num_units > 0 || latent_started_targets.count > 0 || logits_started_targets.count > 0 ||
         !routing_exchange.done || zone_credits_to_forward || (router_done_gates_zone && zone_free_signals)) {
-        size_t fabric_arg = args.fabric_connection_arg;
-        auto connection = WorkerToFabricEdmSender::build_from_args<ProgrammableCoreType::TENSIX>(fabric_arg);
-        // Overlap the connection handshake with header allocation and routing.
-        connection.open_start();
-        // (packets_per_group data headers, the blocking header, then one a latent destination; the routing-exchange,
-        // logits and latent "started" headers come from the pool below: moe_head_port_headers::headers_besides_group)
-        constexpr uint32_t max_latent_destinations = moe_head_port_headers::kMaxLatentDestinations;  // 3
-        // (the pool overflows into a spin, not an error: the planner's budget must be the pool's)
-        static_assert(
-            MEM_PACKET_HEADER_POOL_SIZE / MaxDMProcessorsPerCoreType / PACKET_HEADER_MAX_SIZE ==
-                moe_head_port_headers::kHeadersPerRisc,
-            "moe_head_port_headers::kHeadersPerRisc must be the packet header pool's per-RISC capacity");
-        static_assert(
-            packets_per_group + moe_head_port_headers::headers_besides_group(0) <=
-                moe_head_port_headers::kHeadersPerRisc,
-            "the port's packet group must leave its other headers");
-        volatile tt_l1_ptr PACKET_HEADER_TYPE* packet_headers[packets_per_group + 1 + max_latent_destinations];
-        for (uint32_t header = 0; header <= packets_per_group; ++header) {
-            packet_headers[header] = PacketHeaderPool::allocate_header();
-            (void)fabric_set_unicast_route(packet_headers[header], args.neighbour_chip_id, args.neighbour_mesh_id);
-        }
-        // (the blocking header: fences, credits, the watcher's count, a padding tile's arrival count)
-        volatile tt_l1_ptr PACKET_HEADER_TYPE* blocking_header = packet_headers[packets_per_group];
-        volatile tt_l1_ptr PACKET_HEADER_TYPE* routing_exchange_header =
-            PacketHeaderPool::allocate_header();  // (routing: routed a packet)
-        volatile tt_l1_ptr PACKET_HEADER_TYPE* logits_header =
-            PacketHeaderPool::allocate_header();  // (logits: routed a unit)
-        // (the latent's destinations)
-        for (uint32_t unit = 0; unit < latent.num_units && unit < max_latent_destinations; ++unit) {
-            const LatentAllToAllUnit latent_unit = latent.unit(unit);
-            packet_headers[packets_per_group + 1 + unit] = PacketHeaderPool::allocate_header();
-            (void)fabric_set_unicast_route(
-                packet_headers[packets_per_group + 1 + unit],
-                latent_unit.chip_id(),
-                static_cast<uint16_t>(latent_unit.mesh_id));
-        }
-        connection.open_finish();
+        // All buffer credits and ready messages still belong to this block.
+        // Only connection state and header storage survive the chip barrier.
+        port.open(args);
+        auto& connection = port.connection;
+        auto& packet_headers = port.packet_headers;
+        auto* blocking_header = packet_headers[packets_per_group];
+        auto* logits_header = port.logits_header;
+        auto* routing_exchange_header = port.routing_exchange_header;
         // a fabric atomic increment of the word at `noc_address` through `header`, flushed blocking
         auto send_increment = [&](volatile tt_l1_ptr PACKET_HEADER_TYPE* header, uint64_t noc_address) {
             header->to_noc_unicast_atomic_inc(NocUnicastAtomicIncCommandHeader{noc_address, 1, true});
@@ -228,11 +243,9 @@ void process_row_block(uint32_t block, const FabricPortSenderArgs& args) {
             send_increment(
                 blocking_header, get_noc_addr(args.facing_port_noc_x, args.facing_port_noc_y, args.ready_address));
         }
-        volatile tt_l1_ptr PACKET_HEADER_TYPE* latent_started_header =
-            latent_started_targets.count > 0 ? PacketHeaderPool::allocate_header() : nullptr;
         // (every chip sending me latent may write my LATZ - its latent port's fence word)
         auto send_latent_started = [&]() {
-            tell_started(latent_started_header, latent_started_targets, latent.fence_address);
+            tell_started(port.latent_started_header, latent_started_targets, latent.fence_address);
         };
         if (!router_done_gates_latent) {
             send_latent_started();  // (I started this call: LATZ is free - no router buffers over it)
@@ -518,7 +531,10 @@ void process_row_block(uint32_t block, const FabricPortSenderArgs& args) {
                 0u - logits_fence.fence_count * logits_started_rounds_per_call);
         }
         noc_async_atomic_barrier();
-        connection.close();
+    }
+    // After the last send, overlap link teardown with the local counter resets.
+    if (row_block::is_last() && port.active) {
+        port.connection.close_start();
     }
     if constexpr (iterating) {
         // (re-arm: my chip's router cores counted every iteration but the last here - also on a port with nothing to
@@ -547,14 +563,18 @@ void process_row_block(uint32_t block, const FabricPortSenderArgs& args) {
         noc_semaphore_inc(get_noc_addr(args.arrival_counter_address), 0u - live_arrivals);
         noc_async_atomic_barrier();
     }
+    if (row_block::is_last() && port.active) {
+        port.connection.close_finish();
+    }
 }
 
 void kernel_main() {
     moe_block_args::load();  // (this core's args from the DRAM table; a compute kernel waits for its page)
     const FabricPortSenderArgs args = read_fabric_port_sender_args();
+    FabricPort port;
     for (uint32_t block = 0; block < row_block::BLOCKS; ++block) {
         row_block::begin(block);
-        process_row_block(block, args);
+        process_row_block(block, args, port);
         row_block::end(block);
     }
 }

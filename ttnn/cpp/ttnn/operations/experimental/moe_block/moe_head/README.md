@@ -92,9 +92,14 @@ For a padded chunk the planner counts only real tokens from each block
 router's buffers. The host builds block 0's program; a cache miss also builds block 1's and the last block's and checks
 that every argument that differs by the block is one of those deltas (`row_block_detail::check_row_block_args`).
 
-CBs advance across blocks as they do across row chunks. Between blocks, `row_block::end` waits for all cores to
-finish, then waits again for each core's lead to reset its program semaphores. At each phase the coordinator sets
-its own go word and multicasts the value to disjoint rectangles covering the other participating workers.
+CBs advance across blocks as they do across row chunks. Between blocks, `row_block::end` drains outstanding
+operations and runs one chip barrier. Each core's lead waits for its local processors and signals the coordinator.
+The coordinator releases the next block by multicasting the block number to the participating cores.
+
+Each X port opens its fabric connection on first use and keeps the connection and packet headers until the end
+of the launch. Neighbor and latent destinations stay fixed. The sender updates routing and logits headers as
+destinations change. Each block still exchanges readiness signals and returns buffer credits before reuse.
+After the final send, the port overlaps connection teardown with resetting its local counters.
 
 With multiple chunks per block and at least two cached X steps, the row BRISC can start the next block's first
 chunk after the last live chunk exchanges H. It stages the first local step of each X family in the last two
