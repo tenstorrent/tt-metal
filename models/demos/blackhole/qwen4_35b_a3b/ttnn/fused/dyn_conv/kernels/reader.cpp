@@ -32,6 +32,9 @@ FORCE_INLINE uint32_t face_row(uint32_t r) { return (r >> 4) * 512 + (r & 15) * 
 void kernel_main() {
     constexpr uint32_t GS = get_named_compile_time_arg_val("gs");
     constexpr uint32_t G = get_named_compile_time_arg_val("groups");
+    constexpr uint32_t LANE_R = get_named_compile_time_arg_val(
+        "lane_rows");  // block rows per lane R (8 = B 4, 4 = B 8, 2 = B 16: D-759), a power of two
+    static_assert(LANE_R >= 1 && LANE_R <= 32 && (LANE_R & (LANE_R - 1)) == 0, "lane rows: a power of two");
     constexpr uint32_t cb_x = get_named_compile_time_arg_val("cb_x");
     constexpr uint32_t cb_xs = get_named_compile_time_arg_val("cb_xs");
     constexpr uint32_t cb_e0 = get_named_compile_time_arg_val("cb_e0");
@@ -118,13 +121,13 @@ void kernel_main() {
             b1w[i] = sb1[i];
             b1w[128 + i] = sb1[8 + i];
         }
-        // XS: row r <- x row r - 1 unless r starts an 8-row lane block (then 0); bf16 words: row r of a face half is 8
-        // words
+        // XS: row r <- x row r - 1 unless r starts a lane block of R rows (8 / 4 / 2) (then 0); bf16 words: row r of a
+        // face half is 8 words
         const CoreLocalMem<volatile uint32_t> xw(X.get_write_ptr()), xsw(XS.get_write_ptr());
         for (uint32_t r = 0; r < 32; ++r) {
             const uint32_t drow = face_row(r) / 2;
             for (uint32_t h = 0; h < 2; ++h) {
-                if ((r & 7) == 0) {
+                if ((r & (LANE_R - 1)) == 0) {
                     for (uint32_t i = 0; i < 8; ++i) {
                         xsw[drow + h * 128 + i] = 0;
                     }

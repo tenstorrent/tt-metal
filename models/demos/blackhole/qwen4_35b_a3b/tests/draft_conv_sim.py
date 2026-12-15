@@ -22,6 +22,12 @@ ap = argparse.ArgumentParser()
 ap.add_argument("--hidden", type=int, default=512)
 ap.add_argument("--gs", type=int, default=16)
 ap.add_argument("--cores", type=int, default=None)
+ap.add_argument("--rows", type=int, default=8, help="D-759: block rows per lane R (8 = B 4, 4 = B 8, 2 = B 16)")
+ap.add_argument(
+    "--mutant",
+    default="",
+    help="'rows8' = the kernel built for 8-row lanes whatever --rows says (must FAIL for --rows < 8)",
+)
 a = ap.parse_args()
 H, GS = a.hidden, a.gs
 G = H // GS
@@ -32,7 +38,9 @@ up = lambda x, dt, layout: ttnn.from_torch(
     x, dtype=dt, layout=layout, device=dev, memory_config=ttnn.DRAM_MEMORY_CONFIG
 )
 base = (torch.randn(4, H, generator=g)).to(torch.bfloat16)
-op = DynConv(dev, H, GS, up(base.reshape(1, 1, 4, H), ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT), cores=a.cores)
+op = DynConv(dev, H, GS, up(base.reshape(1, 1, 4, H), ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT), cores=a.cores, rows=a.rows)
+if a.mutant == "rows8":
+    op.kernel_rows = 8
 bad, rows = [], []
 for case in range(3):
     x = (torch.randn(32, H, generator=g) * (1 + case)).to(torch.bfloat16)
@@ -45,7 +53,7 @@ for case in range(3):
                 m,
             )
         ).reshape(32, H)
-        ref = reference_apply(x, D, base, m, GS)
+        ref = reference_apply(x, D, base, m, GS, rows=a.rows)
         exact = bool(torch.equal(got, ref))
         err = float((got.float() - ref.float()).abs().max())
         gi, ri = got.view(torch.int16).int(), ref.view(torch.int16).int()
@@ -57,6 +65,6 @@ close_dev(dev)
 n_exact = sum(r[2] for r in rows)
 ok = not bad
 print(
-    f"SUMMARY sim=1 dyn_conv H={H} gs={GS} cases={len(rows)} bit_exact={n_exact} max_ulp={max(r[4] for r in rows)} differing_frac={max(r[5] for r in rows):.4f} max_abs_err={max(r[3] for r in rows):.3g} {'PASS' if ok else 'FAIL'} {time.time() - t0:.0f}s"
+    f"SUMMARY sim=1 dyn_conv rows={a.rows} mutant={a.mutant or '-'} H={H} gs={GS} cases={len(rows)} bit_exact={n_exact} max_ulp={max(r[4] for r in rows)} differing_frac={max(r[5] for r in rows):.4f} max_abs_err={max(r[3] for r in rows):.3g} {'PASS' if ok else 'FAIL'} {time.time() - t0:.0f}s"
 )
 sys.exit(0 if ok else 1)

@@ -3,8 +3,8 @@
 //
 // head_shuffle: the lane-major row layout of the draft's projections <-> the attention layout, as ONE data-movement
 // program (K-E phase 2).
-//   projections: [1, 1, 32, W]       row u * 8 + j (lane u, block row j), the heads of a row side by side (head h =
-//   tile columns off + h * HT .. + HT - 1) attention  : [B, 1, NH * 8, hd]  batch = lane u, row h * 8 + j (head h,
+//   projections: [1, 1, 32, W]       row u * R + j (lane u, block row j), the heads of a row side by side (head h =
+//   tile columns off + h * HT .. + HT - 1) attention  : [B, 1, NH * R, hd]  batch = lane u, row h * R + j (head h,
 //   block row j): the Q of one stock SDPA with a per-lane ring (K / V [B, 1, RS, hd]) and mask
 // MODE 0 (split):  attention <- projections (columns from tile column SRC_OFF), unit = destination tile (u, tile row rt
 // = (h / 4), tile column c): 4 source tiles
@@ -12,8 +12,8 @@
 // MODE 1 (merge):  projections <- attention, unit = destination tile (h, c): B source tiles (u = 0 .. B - 1, tile row h
 // / 4) -> rows u * 8 + j; rows >= B * 8 are zero. A destination tile is written whole by ONE unit (no cross-core
 // read-modify-write); the tiles are bf16, a row's 32 columns = two 16-element face pieces. Compile-time args: 0 MODE, 1
-// B, 2 NH, 3 HT (= hd / 32), 4 SRC_OFF, then TensorAccessorArgs of src, dst. Runtime args: 0 src address, 1 dst
-// address, 2 unit.
+// B, 2 NH, 3 HT (= hd / 32), 4 SRC_OFF, then TensorAccessorArgs of src, dst, then R (rows per lane: 8 = today; 4 / 2 =
+// B 8 / 16, D-759). Runtime args: 0 src address, 1 dst address, 2 unit.
 
 #include <cstdint>
 
@@ -32,8 +32,13 @@ void kernel_main() {
     constexpr uint32_t SRC_OFF = get_compile_time_arg_val(4);
     constexpr auto src_args = TensorAccessorArgs<5>();
     constexpr auto dst_args = TensorAccessorArgs<src_args.next_compile_time_args_offset()>();
-    static_assert(NH % 4 == 0 && B >= 1 && B <= 4, "4 heads of 8 rows per tile");
-    constexpr uint32_t NRT = NH / 4, rows = 8, tile_bytes = 2048, l1_align = 64;
+    constexpr uint32_t ROWS = get_compile_time_arg_val(
+        dst_args.next_compile_time_args_offset());  // rows per lane R (8: B = 4; 4: B = 8; 2: B = 16)
+    static_assert(
+        ROWS >= 1 && 32 % ROWS == 0 && B >= 1 && B * ROWS <= 32, "B lanes of R rows fill (at most) one 32-row tile");
+    constexpr uint32_t HPT = 32 / ROWS;  // heads per attention tile (rows h * R + j of a 32-row tile)
+    constexpr uint32_t NRT = (NH + HPT - 1) / HPT, rows = ROWS, tile_bytes = 2048, l1_align = 64;
+    constexpr uint32_t MAXSRC = HPT > B ? HPT : B;
 
     const auto src = TensorAccessor(src_args, get_arg_val<uint32_t>(0));
     const auto dst = TensorAccessor(dst_args, get_arg_val<uint32_t>(1));
@@ -45,7 +50,6 @@ void kernel_main() {
     cb.reserve_back(1);
     const uint32_t base = (cb.get_write_ptr() + l1_align - 1) & ~(l1_align - 1);
     const CoreLocalMem<volatile uint32_t> d(base);
-    const uint32_t nsrc = MODE == 0 ? 4 : B;
     for (uint32_t unit = unit0; unit < unit0 + count; ++unit) {
         uint32_t dst_page, a, b;  // MODE 0: a = u, b = rt; MODE 1: a = h
         if (MODE == 0) {
@@ -56,8 +60,11 @@ void kernel_main() {
             b = 0;
         }
         const uint32_t c = unit % HT;
+        // MODE 0: the heads b * HPT .. of this tile row (the last tile row may hold fewer); MODE 1: one source tile per
+        // lane
+        const uint32_t nsrc = MODE == 0 ? (NH - b * HPT < HPT ? NH - b * HPT : HPT) : B;
         for (uint32_t i = 0; i < nsrc; ++i) {
-            const uint32_t page = MODE == 0 ? SRC_OFF + (b * 4 + i) * HT + c : (i * NRT + a / 4) * HT + c;
+            const uint32_t page = MODE == 0 ? SRC_OFF + (b * HPT + i) * HT + c : (i * NRT + a / HPT) * HT + c;
             noc.async_read(
                 src,
                 CoreLocalMem<uint32_t>(base + (1 + i) * tile_bytes),
@@ -76,7 +83,7 @@ void kernel_main() {
         for (uint32_t i = 0; i < nsrc; ++i) {
             const CoreLocalMem<volatile uint32_t> s(base + (1 + i) * tile_bytes);
             for (uint32_t j = 0; j < rows; ++j) {
-                const uint32_t rs = MODE == 0 ? a * rows + j : (a % 4) * rows + j;  // source row
+                const uint32_t rs = MODE == 0 ? a * rows + j : (a % HPT) * rows + j;  // source row
                 const uint32_t rd = MODE == 0 ? i * rows + j : i * rows + j;        // destination row
                 const uint32_t so = ((rs >> 4) * 512 + (rs & 15) * 16) / 2,
                                dof = ((rd >> 4) * 512 + (rd & 15) * 16) / 2;
