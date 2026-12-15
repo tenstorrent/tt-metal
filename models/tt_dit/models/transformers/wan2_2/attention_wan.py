@@ -144,6 +144,7 @@ class WanAttention(Module):
             min_blocked_pack_tiles=2,
         )
 
+        # exp_ring_joint_sdpa runs Ring only; an SP axis that doesn't ring uses ring_joint_sdpa.
         self.use_exp_ring_sdpa = (
             self.parallel_config.tensor_parallel.factor == 4
             and self.parallel_config.sequence_parallel.factor == 32

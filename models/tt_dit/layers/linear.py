@@ -743,7 +743,7 @@ class RowParallelLinear(Module):
     ) -> ttnn.Tensor:
         """Fused RowParallel matmul + reduce-scatter + addcmul at the RS final write step.
 
-        Ring only: raises on an axis whose reduce-scatter is not Ring (``CCLManager.get_topology``).
+        Needs a Ring reduce-scatter on the mesh axis and raises ValueError otherwise.
 
         Computes: output = addcmul_a + scalar * rs_result * addcmul_b
 

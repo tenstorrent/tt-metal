@@ -200,8 +200,7 @@ tt::tt_fabric::Topology get_axis_topology(
     const tt::tt_metal::distributed::MeshDevice& mesh_device,
     tt::tt_fabric::FabricConfig fabric_config,
     uint32_t axis) {
-    // Whether the fabric wraps this axis into a ring/torus. Only a wrapping config looks at the axis (FABRIC_1D_RING in
-    // is_axis_wrap_wired), so the others answer Linear for any mesh and axis.
+    // Only FABRIC_1D_RING and the torus configs can wrap an axis; every other config returns Linear.
     using tt::tt_fabric::FabricConfig;
     bool axis_can_wrap = fabric_config == FabricConfig::FABRIC_1D_RING;
     if (fabric_config == FabricConfig::FABRIC_2D_TORUS_X || fabric_config == FabricConfig::FABRIC_2D_TORUS_Y ||
@@ -220,18 +219,20 @@ tt::tt_fabric::Topology get_axis_topology(
         if (fabric_config == FabricConfig::FABRIC_2D_TORUS_XY) {
             axis_can_wrap = is_axis_straight(mesh_device, axis);
         } else {
-            // The torus flags name fabric directions (TORUS_X east/west, TORUS_Y north/south). A straight view axis
-            // runs one way, either one (a rotated Galaxy view swaps them), so take its direction from its first hop.
+            // TORUS_X wraps the east/west links and TORUS_Y the north/south ones. Which direction a mesh axis runs
+            // depends on how the mesh is laid out on the chips, so check the link between this axis's first two chips.
             const auto nodes =
                 axis == 0 ? mesh_view.get_fabric_node_ids_on_column(0) : mesh_view.get_fabric_node_ids_on_row(0);
             const auto directions = nodes.size() < 2
                                         ? std::vector<tt::tt_fabric::eth_chan_directions>{}
                                         : tt::tt_fabric::get_neighbor_eth_directions(mesh_device, nodes[0], nodes[1]);
-            const bool east_west =
+            const bool axis_runs_east_west =
                 !directions.empty() && (directions.front() == tt::tt_fabric::eth_chan_directions::EAST ||
                                         directions.front() == tt::tt_fabric::eth_chan_directions::WEST);
-            const auto axis_torus = east_west ? FabricConfig::FABRIC_2D_TORUS_X : FabricConfig::FABRIC_2D_TORUS_Y;
-            axis_can_wrap = !directions.empty() && fabric_config == axis_torus && is_axis_straight(mesh_device, axis);
+            const auto torus_config_for_axis =
+                axis_runs_east_west ? FabricConfig::FABRIC_2D_TORUS_X : FabricConfig::FABRIC_2D_TORUS_Y;
+            axis_can_wrap =
+                !directions.empty() && fabric_config == torus_config_for_axis && is_axis_straight(mesh_device, axis);
         }
     }
 

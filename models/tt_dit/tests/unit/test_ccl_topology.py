@@ -20,7 +20,8 @@ Ring, Linear = ttnn.Topology.Ring, ttnn.Topology.Linear
 
 
 def _manager(ring: list, shape: tuple = (4, 8), topology=None) -> CCLManager:
-    """No device: `ring` is what the fabric resolves per axis (Linear on a 2-chip axis); Linear stays Linear."""
+    """A manager without a device. `ring` is the per-axis topology for a None request; any other request applies to
+    every axis."""
     manager = CCLManager.__new__(CCLManager)
     manager.mesh_device, manager.topology = SimpleNamespace(shape=shape), topology
     manager._usable = lambda topology: list(ring) if topology is None else [topology] * len(ring)
@@ -108,7 +109,8 @@ def test_manager_refuses_an_unknown_topology(expect_error, topology) -> None:
     ("mesh_axis", "reduce_scatter"), [(1, None), (0, Linear)], ids=["line_axis", "linear_reduce_scatter"]
 )
 def test_fused_addcmul_raises_on_a_linear_axis(expect_error, mesh_axis, reduce_scatter) -> None:
-    linear = RowParallelLinear.__new__(RowParallelLinear)  # no device: it raises before any op
+    # No device needed: it raises before running any op.
+    linear = RowParallelLinear.__new__(RowParallelLinear)
     linear.ccl_manager = _manager([Ring, Linear])
     if reduce_scatter is not None:
         linear.ccl_manager.set_topology(CCLOp.REDUCE_SCATTER, reduce_scatter, mesh_axis)
@@ -128,7 +130,8 @@ class _FeedForward:
 @pytest.mark.parametrize(("reduce_scatter", "path"), [(None, "fused"), (Linear, "unfused")], ids=["ring", "linear"])
 def test_block_takes_the_unfused_path_on_a_linear_reduce_scatter(monkeypatch, reduce_scatter, path) -> None:
     """A block picks fusion from its tensor-parallel axis's reduce-scatter topology, not the global Ring."""
-    block = LTXTransformerBlock.__new__(LTXTransformerBlock)  # no device: the ops are stubs
+    # No device needed: the ops are stubs.
+    block = LTXTransformerBlock.__new__(LTXTransformerBlock)
     block.ccl_manager = _manager([Ring, Linear])
     block.ccl_manager.topology = Ring
     if reduce_scatter is not None:
@@ -139,9 +142,8 @@ def test_block_takes_the_unfused_path_on_a_linear_reduce_scatter(monkeypatch, re
     assert block._modulated_ffn(_FeedForward(), lambda x: x, "x", "shift", "scale", "gate") == path
 
 
-# A Galaxy and its submeshes, each axis longer than one chip. An axis rings only where it spans the whole Galaxy axis:
-# (4, 4) and (2, 4) axis 1 are 4 of the 8 Galaxy columns, no wrap link, so both answer Linear; a 2-chip axis never
-# rings (ccl_common.cpp is_genuine_torus_dim).
+# A Galaxy and its submeshes. An axis rings only if it spans the whole Galaxy axis, since only then is the wrap link
+# there. So axis 1 of (4, 4) and (2, 4) is Linear, and a 2-chip axis is always Linear.
 _GALAXY = (4, 8)
 _SUBMESHES = [(4, 8), (4, 4), (4, 2), (2, 8), (2, 4), (2, 2), (1, 8)]
 _CELLS = [
@@ -158,9 +160,11 @@ _CELLS = [
 def test_get_topology_matches_the_ops(
     mesh_device: ttnn.MeshDevice, submesh_shape, axis, topology, expect_error
 ) -> None:
-    """The manager's topology on `axis` is `topology`, set_topology takes Ring only where that is Ring, a Ring request
-    warns about an axis that doesn't ring and raises when none does, and a reduce-scatter through the persistent
-    buffers it sizes sums correctly."""
+    """Checks, on each submesh:
+    - the manager resolves `axis` to `topology`;
+    - set_topology accepts Ring only on an axis that rings;
+    - a Ring request warns about an axis that doesn't ring, and raises if none does;
+    - a reduce-scatter through the manager's persistent buffers sums correctly."""
     submesh = mesh_device.create_submesh(ttnn.MeshShape(*submesh_shape))
     if any(n == g for n, g in zip(submesh_shape, _GALAXY)):
         warnings = []
@@ -169,9 +173,10 @@ def test_get_topology_matches_the_ops(
             manager = CCLManager(submesh, num_links=1, topology=Ring)
         finally:
             logger.remove(sink)
-        assert CCLManager(submesh, num_links=1).topology == Ring  # None: Ring for ops taking one, as an axis rings
+        # Some axis rings, so a None request gives Ring to ops that take a single topology.
+        assert CCLManager(submesh, num_links=1).topology == Ring
         open_axis = any(n > 1 and n != g for n, g in zip(submesh_shape, _GALAXY))
-        assert any("doesn't wrap" in warning for warning in warnings) == open_axis
+        assert any("no wrap-around link" in warning for warning in warnings) == open_axis
     else:
         with expect_error(ValueError, "no axis"):
             CCLManager(submesh, topology=Ring)
@@ -189,7 +194,8 @@ def test_get_topology_matches_the_ops(
             manager.set_topology(CCLOp.REDUCE_SCATTER, Ring, axis)
     out = manager.reduce_scatter(tt_x, dim=3, mesh_axis=axis, use_persistent_buffer=True)
     expected = n * x.bfloat16().float()
-    for i, chip in enumerate(ttnn.get_device_tensors(out)):  # row-major over the submesh: slice k on coordinate k
+    # Chips come row-major; the chip at coordinate k along `axis` holds slice k.
+    for i, chip in enumerate(ttnn.get_device_tensors(out)):
         k = divmod(i, submesh_shape[1])[axis]
         assert_quality(expected[..., 32 * k : 32 * (k + 1)], ttnn.to_torch(chip).float(), pcc=0.999, ccc=0.999)
 
@@ -262,11 +268,13 @@ def test_wrap_check_refuses_a_1d_mesh(expect_error, fabric_config) -> None:
     """A wrapping config refuses a 1-D mesh; one that never wraps answers Linear without looking at it."""
     try:
         chips = ttnn.get_num_devices()
-    except RuntimeError:  # no chips at all: the count itself raises
+    except RuntimeError:
+        # With no chips at all, the count itself raises.
         chips = 0
     if chips < 8:
         pytest.skip("needs 8 chips")
-    mesh_device = ttnn.open_mesh_device(ttnn.MeshShape([8]))  # fabric off: the rank check runs before any link query
+    # Fabric is off; the mesh-rank check runs before any link query.
+    mesh_device = ttnn.open_mesh_device(ttnn.MeshShape([8]))
     try:
         if fabric_config == ttnn.FabricConfig.FABRIC_2D:
             assert ttnn.get_axis_topology(mesh_device, fabric_config, 0) == Linear
