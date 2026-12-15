@@ -69,3 +69,32 @@ x264-params colorprim=bt709:transfer=bt709:colormatrix=smpte170m:range=tv:bframe
   log `out/main/job.log`. rc 7: send again with the same tag (new detach name). rc 6: first error line + last 20 lines.
 - Next: export1923.py on the box (numpy hqdn3d + PyAV unsharp 0/0.25/0.10 + x264 crf 17), fetch mp4s, measures,
   crops, difference videos, page, notes (FIRST:, ROWS per point, reply to serving), o944 receipt, result.json.
+
+## 17:50 PST 12-14: job 410 done, export done, fetch chain running (run 7557 hands off waiting)
+
+- Device job 410 on yyz2-d30u08 ended by itself: RC 0 after 263 s, one model load (28.9 s), all 18 clips saved raw
+  (arms a, a0, b, c, d, e x seeds 42-44). Rows and log on the project host: `/home/smarton/fasth3/data/t1923/job/`.
+- QUIET row: clean: no (the box's 1-minute load was 11-18 during the timed clips, 27 at the job's start; other
+  owners' processes, AICLK 1350 MHz at the start, 1231-1350 during clips). The seconds are posted as not clean with
+  both loads. They are steady all the same (each arm's two timed clips within 0.07 s).
+- Seconds of the pipeline call, no export (`secs1923.py`, mean of the timed clips of seeds 43 and 44):
+  a 6.23 = small 2.42 + upscaler 0.35 + full 2.19 + decode 1.27; a0 6.21; b 6.45 (small 2.65, full 2.21);
+  c 8.34 (full 4.30); d 8.74 (small 2.66, full 4.49); e 7.88 (small 1.85, full 4.44).
+  A full forward is about 2.1 s, a small one about 0.71 s (Euler) or 0.77 s (LCM). By RULE.txt 'at the fast
+  recipe's time' (within 0.3 s of a): a0 and b yes; c, d, e no (+2.1, +2.5, +1.65 s).
+- Arm b's limit: one sampler for every stage (pipeline_minimax_h3.py:5171); b ran LCM in both stages.
+- Export (cell one-encode): `box/export1923.py` ran on the box's CPU at nice 19 (a raw clip is 376 MB, over the
+  copy limit): numpy hqdn3d (bit for bit ffmpeg's, `check_hqdn3d.py`: 0 differing samples of 61,931,520 on 40
+  frames), unsharp 0 / 0.25 / 0.10 through PyAV 17.1.0, libx264 veryfast crf 17 with serving's x264-params.
+  54 files in `$Q/out/export/` (5.7-6.9 MB each), about 8 s a clip. T1923 EXPORT DONE at about 17:45 PST.
+- Fetch chain: `ttp detach t1923-fetch` runs `fetch1923.sh` (seed 42 first, 0.10 copies last; after each batch
+  `rows1923.py` writes S, F, F23 per clip to `/home/smarton/fasth3/data/t1923/clips/measures.jsonl` and the crf 23
+  copies to `clips/enc23/`). Wait probe: `tt-project/t1923/probe1923.sh` (36 rows of sharpen 0 and 0.25).
+- Next wake: read measures.jsonl; table by RULE.txt (parts, shares, the split's look, comparable to the agent's
+  rows); FIRST: note with the seed-42 row; 3x crops (teeth, lips, knit at a low-motion frame of seed 42), the
+  difference videos (x8) under the colour videos, the page `/home/smarton/fasth3/private/erosmax-fast-aliasing/`;
+  ROWS notes for points 1-3; reply to serving (`ttp note --reply 29b59f3e15810926`); `ttp obligation receipt o944`;
+  result.json with `message`, `cells`, `no_push`. After the table is final: free the raw frames on the box
+  (`$Q/out/main/frames-*.npy`, 6.8 GB) and close ledger #10700 when the folder is removed.
+- Order o945 (user msg 6143) is for task 1925: nothing changed here. The 17:25 PST fact on cold kernel caches:
+  nothing changed (job 410 ended by itself on the warm build; no further device job planned).
