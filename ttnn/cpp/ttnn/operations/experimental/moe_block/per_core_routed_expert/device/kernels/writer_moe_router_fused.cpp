@@ -54,30 +54,43 @@ FORCE_INLINE uint32_t at32(uint32_t row, uint32_t col) {
 
 // Row `row`'s top_k experts (ids in descending order of biased score, ties: the lower expert first). Experts are
 // scanned in increasing order and a later expert only displaces an earlier one with a strictly larger key.
+// The scan's common case is one load and one compare: while the k-th key is a non-negative float, a value passes
+// only if its bits, as a signed integer, exceed the k-th value's (negative floats are negative integers; the same
+// order as the keys, -0 below +0 included); otherwise (a negative k-th value, rare) the keys are compared.
 FORCE_INLINE void select_row(const uint32_t* biased, uint32_t row, uint32_t* id) {
     uint32_t key[top_k];
     uint32_t n = 0, threshold = 0;
+    int32_t bound = 0;     // the k-th value's bits, while it is non-negative
+    bool fast = false;     // the k-th value is non-negative
     const uint32_t face_row = (row >> 4) * 512 + (row & 15) * 16;
-    for (uint32_t t = 0; t < ET; ++t) {
-        for (uint32_t f = 0; f < 2; ++f) {
-            const uint32_t* v = biased + t * TILE_WORDS + face_row + f * 256;
-            const uint32_t id0 = t * 32 + f * 16;
+    const auto insert = [&](uint32_t bits, uint32_t e) {
+        const uint32_t k = order_key(bits);
+        uint32_t p = n < top_k ? n++ : top_k - 1;
+        while (p > 0 && key[p - 1] < k) {
+            key[p] = key[p - 1];
+            id[p] = id[p - 1];
+            --p;
+        }
+        key[p] = k;
+        id[p] = e;
+        threshold = key[top_k - 1];
+        fast = n == top_k && threshold >= 0x80000000u;
+        bound = static_cast<int32_t>(threshold & 0x7FFFFFFFu);
+    };
+    for (uint32_t s = 0; s < 2 * ET; ++s) {  // 16 experts at a time, in expert order
+        const uint32_t* v = biased + (s >> 1) * TILE_WORDS + face_row + (s & 1) * 256;
+        const uint32_t e0 = s * 16;
 #pragma GCC unroll 16
-            for (uint32_t c = 0; c < 16; ++c) {
-                const uint32_t k = order_key(v[c]);
-                if (n == top_k && k <= threshold) {
+        for (uint32_t c = 0; c < 16; ++c) {
+            const uint32_t b = v[c];
+            if (fast) {
+                if (static_cast<int32_t>(b) <= bound) {
                     continue;
                 }
-                uint32_t p = n < top_k ? n++ : top_k - 1;
-                while (p > 0 && key[p - 1] < k) {
-                    key[p] = key[p - 1];
-                    id[p] = id[p - 1];
-                    --p;
-                }
-                key[p] = k;
-                id[p] = id0 + c;
-                threshold = key[top_k - 1];
+            } else if (n == top_k && order_key(b) <= threshold) {
+                continue;
             }
+            insert(b, e0 + c);
         }
     }
 }
