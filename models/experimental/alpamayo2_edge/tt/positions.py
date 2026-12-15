@@ -7,13 +7,16 @@ import torch
 import ttnn
 from models.experimental.alpamayo2_edge.tt.text.kv_cache import TtLayerKVCache
 from models.experimental.alpamayo2_edge.tt.text.rope import TtDecodeRope
+from models.experimental.alpamayo2_edge.tt.trace import copy_to_device
 
 
 class TtDecodePositions:
-    """Where the next decode step puts its token, on device: ``cache_index`` (int32 ``[1]``), its cache row;
-    ``rope_position`` (``TtDecodeRope.host_position``), that row plus the prompt's rope delta; and
-    ``expert_positions`` (uint32 ``[1, n_waypoints]``), the action tokens' positions if the chain of thought
-    ended before that row.
+    """Where the chain of thought stands, on device, for the decode and for the expert after it.
+
+    ``cache_index`` (int32 ``[1]``) is the next decoded token's cache row, and ``rope_position``
+    (``TtDecodeRope.host_position``) that row plus the prompt's rope delta. ``expert_positions`` (uint32
+    ``[1, n_waypoints]``) are the rotary positions the action tokens would take if the chain of thought
+    ended right before that row.
 
     The host writes them once per prompt and every decode step adds one to each inside its trace, so after
     the step that decodes the anchor, ``cache_index`` is the prefix length the expert attends over and
@@ -39,8 +42,8 @@ class TtDecodePositions:
         return [self.cache_index, self.rope_position, self.expert_positions]
 
     def write(self, cache_index: int, rope_delta: int):
-        for host, device_tensor in zip(self._host(cache_index, rope_delta), self.tensors(), strict=True):
-            ttnn.copy_host_to_device_tensor(host, device_tensor)
+        """Makes the next decode step decode at ``cache_index`` of a prompt with ``rope_delta``."""
+        copy_to_device(self._host(cache_index, rope_delta), self.tensors())
 
     def advance(self):
         """Device-only, so a trace can take it."""

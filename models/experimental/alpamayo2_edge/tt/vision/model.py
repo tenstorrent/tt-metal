@@ -24,7 +24,7 @@ from models.experimental.alpamayo2_edge.tt.vision.attention import heads_width
 from models.experimental.alpamayo2_edge.tt.vision.attention_layout import FrameLayout, FrameLayoutCache
 from models.experimental.alpamayo2_edge.tt.vision.embeddings import TtVisionEmbeddings
 from models.experimental.alpamayo2_edge.tt.vision.encoder import TtVisionEncoder
-from models.experimental.alpamayo2_edge.tt.vision.frames import pack_group, plan_groups, token_rows, unpad_frames
+from models.experimental.alpamayo2_edge.tt.vision.frames import pack_group, plan_groups, token_rows
 from models.experimental.alpamayo2_edge.tt.vision.layernorm import TtVisionLayerNorm
 from models.experimental.alpamayo2_edge.tt.vision.model_config import (
     ACTIVATION_MEMORY_CONFIG,
@@ -73,11 +73,10 @@ class TtVisionModel(LightweightModule):
 class TtVisionTower(LightweightModule):
     """The vision model followed by the patch merger.
 
-    ``prepare_inputs`` groups and uploads the frames for one run. An owner that keeps the patch
-    buffers, to overwrite them per prompt under a trace, builds the host tiles with ``host_patches``
-    and wraps its device copies with ``group_inputs``. Position embeddings and frame layouts are
-    built once per set of frame grids. ``forward`` runs the groups and does not consume their
-    inputs, so it can run again on the same ``GroupInputs``. ``tokens_to_torch`` drops the padding.
+    Its owner keeps the patch buffers, to overwrite them per prompt under a trace: it builds the host
+    tiles with ``host_patches`` and wraps its device copies with ``group_inputs``. Position embeddings
+    and frame layouts are built once per set of frame grids. ``forward`` runs the groups and does not
+    consume their inputs, so it can run again on the same ``GroupInputs``.
     """
 
     def __init__(
@@ -117,14 +116,6 @@ class TtVisionTower(LightweightModule):
             for g in plan_groups(grid_thw)
         ]
 
-    def prepare_inputs(self, pixel_values: torch.Tensor, grid_thw: torch.Tensor) -> list[GroupInputs]:
-        """Group, pad and upload packed patches ``[n, patch_dim]`` and their frame layout."""
-        patches = [
-            ttnn.to_device(p, self.device, memory_config=ttnn.DRAM_MEMORY_CONFIG)
-            for p in self.host_patches(pixel_values, grid_thw)
-        ]
-        return self.group_inputs(patches, grid_thw)
-
     def group_inputs(self, patches: list[ttnn.Tensor], grid_thw: torch.Tensor) -> list[GroupInputs]:
         """The groups of frames ``grid_thw`` whose packed ``patches`` are on device, one tensor per group."""
         grids = [grid_thw[g.frame_start : g.frame_end] for g in plan_groups(grid_thw)]
@@ -146,29 +137,6 @@ class TtVisionTower(LightweightModule):
         """One padded token tensor per group, in frame order; ``token_rows`` locates the real tokens."""
         return [self.forward_group(inputs) for inputs in groups]
 
-    def untraced_tokens(self, pixel_values: torch.Tensor, grid_thw: torch.Tensor) -> torch.Tensor:
-        """``tokens_to_torch`` of one op-by-op run on packed patches ``[n, patch_dim]``; frees what it uploads."""
-        groups = self.prepare_inputs(pixel_values, grid_thw)
-        outputs = self(groups)
-        tokens = self.tokens_to_torch(outputs, grid_thw)
-        for t in [*outputs, *(group.patches for group in groups)]:
-            ttnn.deallocate(t)
-        return tokens
-
     def token_rows(self, grid_thw: torch.Tensor) -> torch.Tensor:
         """Row of every image token of frames ``grid_thw`` in ``forward``'s outputs stacked along rows."""
         return token_rows(grid_thw, PATCHES_PER_TOKEN)
-
-    def tokens_to_torch(self, outputs: list[ttnn.Tensor], grid_thw: torch.Tensor) -> torch.Tensor:
-        """The image tokens ``[num_tokens, text_hidden]`` of frames ``grid_thw`` on host, in frame order,
-        padding dropped."""
-        return torch.cat(
-            [
-                unpad_frames(
-                    ttnn.to_torch(out).reshape(-1, out.shape[-1]),
-                    grid_thw[group.frame_start : group.frame_end],
-                    PATCHES_PER_TOKEN,
-                )
-                for out, group in zip(outputs, plan_groups(grid_thw))
-            ]
-        )

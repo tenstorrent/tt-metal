@@ -5,13 +5,13 @@
 """Alpamayo 2 Edge driving inference on device: vision tower and LM prefill -> CoT decode -> expert flow ->
 trajectory.
 
-Each stage replays a trace over device inputs the host overwrites before it starts: the prefill
-(``TtTracedPrefill``), one decode step (``TtTracedDecode``) and the expert's whole flow (``TtTracedFlow``).
-Every token of the chain of thought is drawn on device (``TtTokenSampler``) and stays there as the next
-step's input, and each step advances the cache index, rotary positions and seed on device
-(``TtDecodePositions``), where the flow reads them. The host reads the drawn tokens back, a step behind the
-device, only to stop at the anchor. A forced chain of thought is written to the step's input instead.
-``action_to_traj`` runs on the host.
+Each stage replays a trace: the prefill (``TtTracedPrefill``), one decode step (``TtTracedDecode``) and
+the expert's whole flow (``TtTracedFlow``). The host writes a prompt's inputs, the sampling seed, the decode
+positions and the flow's noise before the prefill starts. Every token of the chain of thought is then drawn
+on device (``TtTokenSampler``, which also advances its seed) and stays there as the next step's input, and
+each step advances the cache index and rotary positions on device (``TtDecodePositions``), where the flow
+reads them. The host reads the drawn tokens back, a step behind the device, only to stop at the anchor. A
+forced chain of thought is written to the step's input instead. ``action_to_traj`` runs on the host.
 """
 
 from __future__ import annotations
@@ -24,21 +24,22 @@ import torch
 from models.experimental.alpamayo2_edge.common.action import action_to_traj
 from models.experimental.alpamayo2_edge.common.config import Alpamayo2EdgeConfig, load_config, resolve_model_dir
 from models.experimental.alpamayo2_edge.common.inputs import ModelInputs
-from models.experimental.alpamayo2_edge.tt.expert.inputs import expert_cache_start
+from models.experimental.alpamayo2_edge.tt.expert.inputs import TtExpertInputs, expert_cache_start
 from models.experimental.alpamayo2_edge.tt.expert.model import TtActionExpert
 from models.experimental.alpamayo2_edge.tt.expert.traced_flow import TtTracedFlow
 from models.experimental.alpamayo2_edge.tt.text.model import TtLanguageModel
 from models.experimental.alpamayo2_edge.tt.text.model_config import MAX_CACHE_LEN, prefill_rows
-from models.experimental.alpamayo2_edge.tt.text.positions import TtDecodePositions
+from models.experimental.alpamayo2_edge.tt.positions import TtDecodePositions
 from models.experimental.alpamayo2_edge.tt.text.rope import TtDecodeRope
-from models.experimental.alpamayo2_edge.tt.text.sampling import PendingToken, TtTokenSampler
+from models.experimental.alpamayo2_edge.tt.text.sampling import TtTokenSampler
 from models.experimental.alpamayo2_edge.tt.text.traced_decode import TtTracedDecode
+from models.experimental.alpamayo2_edge.tt.trace import PendingToken
 from models.experimental.alpamayo2_edge.tt.traced_prefill import TtTracedPrefill, prompt_len
 from models.experimental.alpamayo2_edge.tt.vision.model import TtVisionTower
 
 
-# Sampled CoT tokens before the anchor is decoded in place of the next draw: a bound on the decode steps per
-# decision, below upstream's MAX_NEW_TOKENS, which the capture keeps.
+# The default cap on sampled CoT tokens; past it the anchor is decoded in place of the next draw. It bounds the
+# decode steps per decision. The official capture keeps upstream's larger MAX_NEW_TOKENS.
 COT_CAP = 8
 
 
@@ -55,8 +56,9 @@ class TtRun:
     prediction: Prediction
     # [1, T, vocab]: the logits each forced CoT token follows, with `read_cot_logits`.
     cot_logits: torch.Tensor | None
-    # Wall seconds per stage: cot (vision, prefill and decode), flow, and total.
-    timings: dict[str, float]
+    # Wall seconds from the prompt's first write to the trajectory on the host. The stages are queued without
+    # waiting for one another, so only the whole run has a wall time.
+    seconds: float
 
 
 class Alpamayo2EdgeTT:
@@ -77,12 +79,17 @@ class Alpamayo2EdgeTT:
         # A prompt's rope delta is at most zero (an image advances the position by max(h, w), no more than its
         # h * w tokens), so a table of max_cache_len positions covers every cache index.
         rope = TtDecodeRope(device, cfg.text, max_cache_len)
-        positions = TtDecodePositions(device, cfg.action.n_waypoints)
+        self.positions = TtDecodePositions(device, cfg.action.n_waypoints)
         self.prefill_step = TtTracedPrefill(device, self.vision, language_model, cfg.text, sampler)
-        self.decode_step = TtTracedDecode(device, language_model, rope, sampler, positions)
+        self.decode_step = TtTracedDecode(device, language_model, rope, sampler, self.positions)
+        # The action tokens' positions are text positions, equal on the three M-RoPE axes, so the decode's table
+        # serves them when the expert rotates with the language model's frequencies.
+        if (cfg.expert.head_dim, cfg.expert.rope_theta) != (cfg.text.head_dim, cfg.text.rope_theta):
+            raise ValueError("the action expert must rotate with the language model's rotary frequencies")
+        expert_inputs = TtExpertInputs(device, rope, max_cache_len, cfg.action.n_waypoints)
         # The flow allocates its inputs here, before any trace is captured, so no replay overwrites them.
         expert = TtActionExpert.from_checkpoint(device, cfg)
-        self.flow = TtTracedFlow(device, expert, cfg.expert, cfg.action, language_model.caches, positions)
+        self.flow = TtTracedFlow(device, expert, cfg.action, language_model.caches, self.positions, expert_inputs)
         self.max_chain_rows = expert_cache_start(max_cache_len, cfg.action.n_waypoints)
 
     @classmethod
@@ -111,7 +118,7 @@ class Alpamayo2EdgeTT:
         max_new_tokens: int = COT_CAP,
         read_cot_logits: bool = False,
     ) -> TtRun:
-        """The trajectory of one prompt, with its CoT and stage timings.
+        """The trajectory of one prompt, with its CoT and wall time.
 
         Args:
             inp: A single unpadded prompt, as the official package prepares it.
@@ -126,44 +133,36 @@ class Alpamayo2EdgeTT:
             ValueError: Arguments that do not fit the prompt or the cache, checked before any device work.
         """
         n = prompt_len(inp)
-        noise = self._check_args(n, forced_cot, noise, seed, max_new_tokens, read_cot_logits)
-        rope_delta = int(inp.rope_deltas.reshape(-1)[0])
-        seeds = torch.Generator().manual_seed(seed)
+        self._check_args(n, forced_cot, noise, max_new_tokens, read_cot_logits)
+        if noise is None:
+            acfg = self.cfg.action
+            noise = torch.randn(1, acfg.n_waypoints, acfg.action_dim, generator=torch.Generator().manual_seed(seed))
+        sampling_seed = int(torch.randint(0, 2**31, (1,), generator=torch.Generator().manual_seed(seed)))
 
-        timings = {}
         start = time.perf_counter()
         if self.prefill_step.needs_new_inputs(inp):
             # Their replays would overwrite the prefill's new inputs.
             self.decode_step.release()
             self.flow.release()
-        # Every host write of the prompt goes in before the prefill starts; the rest runs on device, the host
-        # only reading the drawn tokens back to find the anchor.
+        # Command queue 0 runs these writes after the previous prompt's flow and before this prompt's prefill;
+        # once the prefill starts, the host writes nothing but forced tokens.
         self.flow.set_noise(noise[0])
-        logits, first = self.prefill_step(
-            inp, seed=_next_seed(seeds), read_logits=read_cot_logits, wait=read_cot_logits
-        )
-        self.decode_step.start(n, rope_delta, _next_seed(seeds))
+        self.positions.write(n, int(inp.rope_deltas.reshape(-1)[0]))
         if forced_cot is not None:
             tokens = forced_cot.tolist()
-            cot_logits = self._decode_forced(tokens, logits, read_cot_logits)
+            cot_logits = self._decode_forced(inp, sampling_seed, tokens, read_cot_logits)
         else:
-            tokens, cot_logits = self._decode_sampled(first, max_new_tokens), None
-        timings["cot"] = time.perf_counter() - start
-
-        mark = time.perf_counter()
+            tokens, cot_logits = self._decode_sampled(inp, sampling_seed, max_new_tokens), None
         actions = self.flow()[None]
-        timings["flow"] = time.perf_counter() - mark
-
         xyz, rot = action_to_traj(actions, inp.ego_history_xyz, inp.ego_history_rot, self.cfg.action)
-        timings["total"] = time.perf_counter() - start
         return TtRun(
             prediction=Prediction(xyz=xyz, rot=rot, cot_tokens=torch.tensor([tokens]), actions=actions),
             cot_logits=cot_logits,
-            timings=timings,
+            seconds=time.perf_counter() - start,
         )
 
-    def _check_args(self, n, forced_cot, noise, seed, max_new_tokens, read_cot_logits) -> torch.Tensor:
-        """Raises on arguments `run` cannot serve; returns the flow's starting noise."""
+    def _check_args(self, n, forced_cot, noise, max_new_tokens, read_cot_logits):
+        """Raises on arguments `run` cannot serve."""
         acfg = self.cfg.action
         anchor = self.cfg.tokens.future_start
         if forced_cot is not None:
@@ -184,28 +183,26 @@ class Alpamayo2EdgeTT:
         if prefill_rows(n) > self.max_cache_len:
             raise ValueError(f"a {n}-token prompt does not fit the {self.max_cache_len}-row KV cache")
         noise_shape = (1, acfg.n_waypoints, acfg.action_dim)
-        if noise is None:
-            return torch.randn(*noise_shape, generator=torch.Generator().manual_seed(seed))
-        if tuple(noise.shape) != noise_shape:
+        if noise is not None and tuple(noise.shape) != noise_shape:
             raise ValueError(f"noise must be {list(noise_shape)}, got {list(noise.shape)}")
-        return noise
 
-    def _decode_forced(self, tokens: list[int], first_logits, read_logits: bool) -> torch.Tensor | None:
-        """Decodes every forced token; with `read_logits`, returns the `[1, T, vocab]` logits each one follows,
-        the prefill's `first_logits` first."""
+    def _decode_forced(self, inp: ModelInputs, seed: int, tokens: list[int], read_logits: bool) -> torch.Tensor | None:
+        """Prefills `inp` and decodes every forced token; with `read_logits`, returns the `[1, T, vocab]` logits
+        each one follows, the prefill's first."""
         if not read_logits:
-            pending = [self.decode_step.launch(token) for token in tokens]
-            pending[-1].result()
+            self.prefill_step.queue(inp, seed=seed)
+            for token in tokens:
+                self.decode_step.queue(token)
             return None
-        logits = [first_logits]
+        logits = [self.prefill_step(inp, seed=seed, read_logits=True)[0]]
         for token in tokens[:-1]:
             logits.append(self.decode_step(token=token, read_logits=True)[0])
         # The anchor's own row goes to the cache for the expert; nothing reads what follows it.
-        self.decode_step(token=tokens[-1])
+        self.decode_step.queue(tokens[-1])
         return torch.stack(logits)[None]
 
-    def _decode_sampled(self, first: PendingToken, max_new_tokens: int) -> list[int]:
-        """Decodes the drawn tokens from the prefill's `first` until the anchor, which is decoded too, or until
+    def _decode_sampled(self, inp: ModelInputs, seed: int, max_new_tokens: int) -> list[int]:
+        """Prefills `inp` and decodes the drawn tokens until the anchor, which is decoded too, or until
         `max_new_tokens`, after which the anchor is decoded in place of the next draw.
 
         Step i decodes token i and draws token i + 1. Each step is queued before the host reads the token the
@@ -213,16 +210,17 @@ class Alpamayo2EdgeTT:
         step already queued is the one that decodes it.
         """
         anchor = self.cfg.tokens.future_start
-        pending = self.decode_step.launch()
+        first = self.prefill_step.launch(inp, seed=seed)
+        # The draw of the step that decodes tokens[-1].
+        pending: PendingToken = self.decode_step.launch()
         tokens = [first.result()]
         while tokens[-1] != anchor:
             if len(tokens) == max_new_tokens:
-                self.decode_step(token=anchor)
+                self.decode_step.queue(anchor)
                 return tokens + [anchor]
             queued = self.decode_step.launch()
             tokens.append(pending.result())
             pending = queued
-        pending.result()
         return tokens
 
     def infer(self, inp: ModelInputs, **kwargs) -> Prediction:
@@ -234,7 +232,3 @@ class Alpamayo2EdgeTT:
         self.prefill_step.release()
         self.decode_step.release()
         self.flow.release()
-
-
-def _next_seed(seeds: torch.Generator) -> int:
-    return int(torch.randint(0, 2**31, (1,), generator=seeds))

@@ -19,15 +19,13 @@
 """Host math of the Alpamayo 2 Edge action path, checked against the official model's capture.
 
 Ported from NVlabs alpamayo2-edge: the Fourier features of the per-waypoint action input projection
-(`action_in_proj.py`), the Euler flow-matching sampler (`diffusion/flow_matching.py`), the expert position ids and
-attention mask (`expert_utils.py`), and the course-heading unicycle decoder
-(`action_space/unicycle_accel_curvature{,_course}.py`, `action_space/utils.py`, `geometry/rotation.py`). The TT model
-builds its flow's inputs with the Fourier frequencies, flow times and position ids here, and decodes its actions with
-`action_to_traj`.
+(`action_in_proj.py`), the Euler flow-matching sampler's times (`diffusion/flow_matching.py`), and the course-heading
+unicycle decoder (`action_space/unicycle_accel_curvature{,_course}.py`, `action_space/utils.py`,
+`geometry/rotation.py`). The TT model builds its flow's inputs with the Fourier frequencies and flow times here, and
+decodes its actions with `action_to_traj`.
 """
 
 import math
-from typing import Callable
 
 import torch
 
@@ -50,65 +48,10 @@ def fourier_features(x: torch.Tensor, dim: int, max_freq: float) -> torch.Tensor
     return torch.cat([torch.sin(arg), torch.cos(arg)], -1) * math.sqrt(2)
 
 
-def action_features(x: torch.Tensor, t: torch.Tensor, acfg: ActionConfig) -> torch.Tensor:
-    """fp32 Fourier features of actions x [B, N, action_dim] at flow time t [B, 1, 1].
-
-    Returns [B, N, (action_dim + 1) * fourier_feats], laid out as the official `PerWaypointActionInProjV2`'s trunk
-    input: each action dim's [sin | cos], then the timestep's.
-    """
-    batch, n, dims = x.shape
-    if dims != acfg.action_dim:
-        raise ValueError(f"expected {acfg.action_dim} action dims, got x {tuple(x.shape)}")
-    if tuple(t.shape) != (batch, 1, 1):
-        raise ValueError(f"expected flow time [{batch}, 1, 1], got {tuple(t.shape)}")
-    x, t = x.float(), t.float()
-    action = [fourier_features(x[:, :, i], acfg.fourier_feats, acfg.max_freq) for i in range(dims)]
-    timestep = fourier_features(t[..., -1], acfg.fourier_feats, acfg.max_freq).repeat(1, n, 1)
-    return torch.cat([*action, timestep], dim=-1)
-
-
 def flow_times(steps: int) -> torch.Tensor:
     """The Euler steps' start times and the end time, [steps + 1] fp32 from `linspace(0, 1)`: the step sizes are not
     exactly 1 / steps, as in `FlowMatching._euler`."""
     return torch.linspace(0.0, 1.0, steps + 1)
-
-
-def euler_sample(
-    step_fn: Callable[[torch.Tensor, torch.Tensor], torch.Tensor], noise: torch.Tensor, steps: int
-) -> torch.Tensor:
-    """Integrate the flow from `noise` (t = 0) to actions (t = 1) with `steps` fixed Euler steps.
-
-    `step_fn(x, t)` gets t as [B, 1, ..., 1] at the start of each step; t and dt come from `flow_times`.
-    """
-    batch, n_dim = noise.shape[0], noise.ndim - 1
-    time_steps = flow_times(steps).to(noise.device)
-    x = noise
-    for i in range(steps):
-        dt = (time_steps[i + 1] - time_steps[i]).view(1, *[1] * n_dim).expand(batch, *[1] * n_dim)
-        t_start = time_steps[i].view(1, *[1] * n_dim).expand(batch, *[1] * n_dim)
-        x = x + dt * step_fn(x, t_start)
-    return x
-
-
-def expert_position_ids(offsets: torch.Tensor, rope_deltas: torch.Tensor, n: int) -> torch.Tensor:
-    """[B, n] positions of the action tokens: they continue each row's text right after its anchor.
-
-    Upstream builds [3, B, n] M-RoPE positions; its three axes are equal, as for any text token.
-    """
-    return torch.arange(n, device=offsets.device) + (rope_deltas + offsets[:, None]).to(offsets.device)
-
-
-def expert_mask(offsets: torch.Tensor, prefix_len: int, n: int) -> torch.Tensor:
-    """Additive fp32 mask [B, 1, n, prefix_len + n] for the non-causal expert over the shared cache of an unpadded
-    prompt.
-
-    Cache columns at or past a row's offset (text after its anchor) are masked; the n action tokens see each other.
-    """
-    batch = offsets.shape[0]
-    mask = torch.zeros(batch, 1, n, prefix_len + n, dtype=torch.float32, device=offsets.device)
-    invalid = torch.arange(prefix_len, device=offsets.device)[None, :] >= offsets[:, None]
-    mask[..., :prefix_len].masked_fill_(invalid[:, None, None, :], torch.finfo(mask.dtype).min)
-    return mask
 
 
 # ---------------------------------------------------------------------------------------------------------------------

@@ -10,14 +10,14 @@ from loguru import logger
 
 import ttnn
 from models.experimental.alpamayo2_edge.common.inputs import inputs_from
-from models.experimental.alpamayo2_edge.common.vision import vision_cu_seqlens
 from models.experimental.alpamayo2_edge.common.weights import load_weights
 from models.experimental.alpamayo2_edge.tests._util import pcc
 from models.experimental.alpamayo2_edge.tests.capture import load
+from models.experimental.alpamayo2_edge.tt.text.model_config import PREFILL_INPUT_MEMORY_CONFIG
 from models.experimental.alpamayo2_edge.tt.vision.attention import heads_width
 from models.experimental.alpamayo2_edge.tt.vision.attention_layout import FrameLayoutCache
 from models.experimental.alpamayo2_edge.tt.vision.encoder_layer import TtVisionEncoderLayer
-from models.experimental.alpamayo2_edge.tt.vision.frames import pack_group, unpad_frames
+from models.experimental.alpamayo2_edge.tt.vision.frames import pack_group, token_rows
 from models.experimental.alpamayo2_edge.tt.vision.model import TtVisionTower
 from models.experimental.alpamayo2_edge.tt.vision.model_config import residual_grid, sharded_memory_config
 from models.experimental.alpamayo2_edge.tt.vision.patch_merger import TtPatchMerger
@@ -40,9 +40,20 @@ def _group(x: torch.Tensor, device, memory_config=ttnn.DRAM_MEMORY_CONFIG) -> tt
     )
 
 
+def _tower_tokens(device, tower: TtVisionTower, patches: torch.Tensor, grid: torch.Tensor) -> torch.Tensor:
+    """The image tokens `[num_tokens, text_hidden]` of one op-by-op tower run, prepared and gathered as the
+    prefill prepares and gathers them."""
+    uploaded = [
+        ttnn.to_device(p, device, memory_config=PREFILL_INPUT_MEMORY_CONFIG) for p in tower.host_patches(patches, grid)
+    ]
+    outputs = tower(tower.group_inputs(uploaded, grid))
+    stacked = torch.cat([ttnn.to_torch(out).reshape(-1, out.shape[-1]) for out in outputs])
+    return stacked[tower.token_rows(grid)].float()
+
+
 def test_vision_block(device, cfg, model_dir, blocks):
     """Block 0 over two images whose frames are not tile-aligned, each its own attention segment."""
-    assert vision_cu_seqlens(BLOCK_GRIDS) == list(cases.BLOCK_CU_SEQLENS)
+    assert [0, *BLOCK_GRIDS.prod(-1).cumsum(0).tolist()] == list(cases.BLOCK_CU_SEQLENS)
     golden = blocks["vision_block"]
     vcfg = cfg.vision
     state = load_weights(model_dir, "vlm.model.visual.", num_layers=1)
@@ -51,7 +62,7 @@ def test_vision_block(device, cfg, model_dir, blocks):
     residual = sharded_memory_config(x.shape[-2], x.shape[-1], residual_grid(device, vcfg.hidden))
     layout = FrameLayoutCache(device, heads_width(vcfg)).layout(BLOCK_GRIDS)
     out = block(ttnn.to_memory_config(x, residual), layout)
-    host = unpad_frames(ttnn.to_torch(out).reshape(-1, vcfg.hidden).float(), BLOCK_GRIDS)
+    host = ttnn.to_torch(out).reshape(-1, vcfg.hidden).float()[token_rows(BLOCK_GRIDS, 1)]
     assert_quality(golden["out"], host, pcc=PCC)
 
 
@@ -59,7 +70,7 @@ def test_projector(device, cfg, model_dir, blocks):
     golden = blocks["projector"]
     projector = TtPatchMerger(device, cfg.vision, cfg.projector, load_weights(model_dir, "vlm.model.projector."))
     out = projector(_group(golden["x"], device, ttnn.L1_MEMORY_CONFIG))
-    host = unpad_frames(ttnn.to_torch(out).reshape(-1, cfg.projector.out).float(), BLOCK_GRIDS, cfg.vision.merge**2)
+    host = ttnn.to_torch(out).reshape(-1, cfg.projector.out).float()[token_rows(BLOCK_GRIDS, cfg.vision.merge**2)]
     assert host.shape == (cases.BLOCK_CU_SEQLENS[-1] // cfg.vision.merge**2, cfg.projector.out)
     assert_quality(golden["out"], host, pcc=PCC)
 
@@ -75,7 +86,7 @@ def test_vision_tower(device, cfg, weights, aspect):
         f"{inputs.patches.shape[0]} patches, {grid.shape[0]} images"
     )
 
-    out = TtVisionTower.from_checkpoint(device, cfg).untraced_tokens(inputs.patches, grid)
+    out = _tower_tokens(device, TtVisionTower.from_checkpoint(device, cfg), inputs.patches, grid)
     assert out.shape == golden.shape
     logger.info(f"{aspect} tower+projector PCC {pcc(golden, out) * 100:.4f} %")
     assert_quality(golden, out, pcc=PCC)

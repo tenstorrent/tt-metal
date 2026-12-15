@@ -2,10 +2,9 @@
 
 # SPDX-License-Identifier: Apache-2.0
 
-"""`TtTokenSampler` replayed from a trace as the decode step replays it: on the logits of the official processor
-chain's capture every draw is a token the official chain keeps, the seed the host writes between replays takes
-effect, and the drawn token is left as the next step's input; on two-token logits the temperature and top-p
-settings decide what it draws."""
+"""`TtTokenSampler` replayed from a trace: on the logits of the official processor chain's capture every draw is a
+token the official chain keeps, a seed the host writes before a replay takes effect, and the drawn token is left as
+the next step's input; on two-token logits the temperature and top-p settings decide what it draws."""
 
 import pytest
 import torch

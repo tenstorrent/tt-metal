@@ -6,12 +6,12 @@ import torch
 
 import ttnn
 from models.experimental.alpamayo2_edge.common.action import flow_times
-from models.experimental.alpamayo2_edge.common.config import ActionConfig, TextConfig
+from models.experimental.alpamayo2_edge.common.config import ActionConfig
 from models.experimental.alpamayo2_edge.tt.expert.inputs import TtExpertInputs
 from models.experimental.alpamayo2_edge.tt.expert.model import TtActionExpert
 from models.experimental.alpamayo2_edge.tt.expert.model_config import ACTION_DTYPE, EXPERT_MEMORY_CONFIG
 from models.experimental.alpamayo2_edge.tt.text.kv_cache import TtLayerKVCache
-from models.experimental.alpamayo2_edge.tt.text.positions import TtDecodePositions
+from models.experimental.alpamayo2_edge.tt.positions import TtDecodePositions
 from models.experimental.alpamayo2_edge.tt.trace import TtTrace
 
 
@@ -27,16 +27,16 @@ class TtTracedFlow:
         self,
         device,
         expert: TtActionExpert,
-        expert_config: TextConfig,
         action_config: ActionConfig,
         caches: list[TtLayerKVCache],
         positions: TtDecodePositions,
+        expert_inputs: TtExpertInputs,
     ):
         self.expert = expert
         self.caches = caches
         self.positions = positions
+        self.expert_inputs = expert_inputs
         n = action_config.n_waypoints
-        self.expert_inputs = TtExpertInputs(device, expert_config, caches[0].keys.shape[2], n)
         times = flow_times(action_config.steps)
         # fp32 step sizes, as upstream's: not exactly 1 / steps.
         self.step_sizes = [float(dt) for dt in times[1:] - times[:-1]]

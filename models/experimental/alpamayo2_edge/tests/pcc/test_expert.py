@@ -18,18 +18,14 @@ from models.experimental.alpamayo2_edge.common.weights import load_weights
 from models.experimental.alpamayo2_edge.tests._util import checkpoint_only, pcc, traced_model
 from models.experimental.alpamayo2_edge.tt.expert.action_in_proj import TtActionInProj
 from models.experimental.alpamayo2_edge.common.rope import mrope_cos_sin
-from models.experimental.alpamayo2_edge.tt.expert.inputs import (
-    TtExpertInputs,
-    expert_cache_mask,
-    expert_cache_start,
-    expert_positions,
-)
+from models.experimental.alpamayo2_edge.tt.expert.inputs import TtExpertInputs, expert_cache_start
 from models.experimental.alpamayo2_edge.tt.expert.model import TtActionExpert
 from models.experimental.alpamayo2_edge.tt.expert.model_config import ACTION_DTYPE
 from models.experimental.alpamayo2_edge.tt.expert.traced_flow import TtTracedFlow
 from models.experimental.alpamayo2_edge.tt.text.kv_cache import TtLayerKVCache
 from models.experimental.alpamayo2_edge.tt.text.model_config import MAX_CACHE_LEN
-from models.experimental.alpamayo2_edge.tt.text.positions import TtDecodePositions
+from models.experimental.alpamayo2_edge.tt.text.rope import TtDecodeRope
+from models.experimental.alpamayo2_edge.tt.positions import TtDecodePositions
 from models.experimental.alpamayo2_edge.validation import cases
 from models.experimental.alpamayo2_edge.validation.cases import PCC
 from models.tt_dit.utils.check import assert_quality
@@ -56,11 +52,18 @@ def prefix_caches(device, cfg, official) -> tuple[list[TtLayerKVCache], int]:
     return caches, prefix_len
 
 
+def _expert_inputs(device, cfg) -> TtExpertInputs:
+    """As the model builds them, over the language model's rotary table."""
+    rope = TtDecodeRope(device, cfg.text, MAX_CACHE_LEN)
+    return TtExpertInputs(device, rope, MAX_CACHE_LEN, cfg.action.n_waypoints)
+
+
 # Weight-independent.
 @checkpoint_only
 def test_expert_inputs(device, cfg, sample_inputs, official):
-    """Decode steps advance the positions on device, and the expert's mask and rotary built from where they stop
-    are the host definitions at the official prefix."""
+    """Decode steps advance the positions on device to the official prefix. The expert's mask built from them shows
+    the action tokens what the official mask over the prefix and the action tokens does, and nothing between, and its
+    rotary tables are those of the official action positions."""
     prefix_len, n = int(official["offsets"][0]), cfg.action.n_waypoints
     rope_delta = int(sample_inputs.rope_deltas.reshape(-1)[0])
     steps = 5
@@ -71,11 +74,14 @@ def test_expert_inputs(device, cfg, sample_inputs, official):
     assert int(ttnn.to_torch(positions.cache_index).reshape(-1)[0]) == prefix_len
     assert (ttnn.to_torch(positions.rope_position) == prefix_len + rope_delta).all()
 
-    cos, sin, mask = (
-        ttnn.to_torch(t)[0, 0].float() for t in TtExpertInputs(device, cfg.expert, MAX_CACHE_LEN, n)(positions)
-    )
-    golden_cos, golden_sin = mrope_cos_sin(cfg.expert, expert_positions(prefix_len, rope_delta, n))
-    assert torch.equal(mask, expert_cache_mask(prefix_len, MAX_CACHE_LEN, n))
+    cos, sin, mask = (ttnn.to_torch(t)[0, 0].float() for t in _expert_inputs(device, cfg)(positions))
+    official_visible = official["expert_attention_mask"][0, 0] == 0
+    visible = mask == 0
+    assert torch.equal(visible[:, :prefix_len], official_visible[:, :prefix_len])
+    assert torch.equal(visible[:, -n:], official_visible[:, prefix_len:])
+    assert not visible[:, prefix_len:-n].any()
+    assert (mask[~visible] == torch.finfo(torch.bfloat16).min).all()
+    golden_cos, golden_sin = mrope_cos_sin(cfg.expert, official["expert_position_ids"][:, 0])
     # Both sides are bf16 rows of the same fp32 tables.
     torch.testing.assert_close(cos, golden_cos.bfloat16().float(), rtol=0, atol=0)
     torch.testing.assert_close(sin, golden_sin.bfloat16().float(), rtol=0, atol=0)
@@ -103,7 +109,7 @@ def test_velocity_every_step(device, cfg, sample_inputs, official, prefix_caches
     expert = TtActionExpert.from_checkpoint(device, cfg)
     positions = TtDecodePositions(device, n)
     positions.write(prefix_len, int(sample_inputs.rope_deltas.reshape(-1)[0]))
-    cos, sin, mask = TtExpertInputs(device, cfg.expert, MAX_CACHE_LEN, n)(positions)
+    cos, sin, mask = _expert_inputs(device, cfg)(positions)
 
     velocities = []
     for step, x in enumerate(official["flow_x"]):
@@ -130,7 +136,8 @@ def test_flow(device, cfg, sample_inputs, official, prefix_caches):
     noise, golden = official["flow_x"][0][0], official["actions"][:1]
     positions = TtDecodePositions(device, acfg.n_waypoints)
     positions.write(prefix_len, int(inputs.rope_deltas.reshape(-1)[0]))
-    flow = TtTracedFlow(device, TtActionExpert.from_checkpoint(device, cfg), cfg.expert, acfg, caches, positions)
+    expert = TtActionExpert.from_checkpoint(device, cfg)
+    flow = TtTracedFlow(device, expert, acfg, caches, positions, _expert_inputs(device, cfg))
     flow.set_noise(noise)
     try:
         runs = [flow()[None] for _ in range(3)]

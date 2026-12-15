@@ -8,8 +8,8 @@ sampling draws it.
 Trajectory codes and end-of-text are masked out, so the chain of thought ends only at the anchor. The token
 is drawn from the 32 most likely ones, with temperature and nucleus (top-p) applied to them; upstream draws
 from the nucleus of the whole vocabulary, which those 32 cover unless the nucleus is larger. Temperature 0
-keeps only the most likely token. The device's generator is seeded every step from a seed the host writes,
-so a given seed repeats its tokens, but not upstream's.
+keeps only the most likely token. Each draw seeds the device's generator from a device seed and then adds
+one to it, so the host writes a seed once per prompt and a given seed repeats its tokens, but not upstream's.
 """
 
 import torch
@@ -55,9 +55,9 @@ class TtTokenSampler:
     ``[1, DECODE_ROWS]`` uint32, the token repeated over the rows, as ``embed`` reads it, so the next
     decode step reads it on device. ``temperature`` 0 draws the most likely token.
 
-    Its device inputs are written from the host through ``set_seed`` (before every step) and
-    ``set_token`` (a token of the host's own); every one is allocated here, before any trace that reads
-    it is captured.
+    The host writes ``seed`` through ``set_seed``, before the first draw of a prompt; each draw then adds
+    one to it on device. ``set_token`` makes a token of the host's own the next step's input. Every device
+    input is allocated here, before any trace that reads it is captured.
     """
 
     def __init__(self, device, tokens: TokenIds, vocab: int, temperature: float = TEMPERATURE, top_p: float = TOP_P):
@@ -90,10 +90,12 @@ class TtTokenSampler:
         ttnn.copy_host_to_device_tensor(host, self.token)
 
     def __call__(self, logits: ttnn.Tensor) -> ttnn.Tensor:
-        """Writes the token to ``token`` and returns a copy ``[1, DECODE_ROWS]``. Does not consume ``logits``."""
+        """Writes the token to ``token``, advances ``seed`` and returns a copy of the token ``[1, DECODE_ROWS]``.
+        Does not consume ``logits``."""
         row = ttnn.add(logits, self.mask, memory_config=DECODE_MEMORY_CONFIG)
         ids = self._draw(row)
         ttnn.deallocate(row)
+        ttnn.plus_one(self.seed)
         token = ttnn.repeat(ttnn.reshape(ids, (1, 1)), (1, DECODE_ROWS))
         ttnn.deallocate(ids)
         ttnn.copy(token, self.token)
@@ -123,16 +125,3 @@ class TtTokenSampler:
         ttnn.deallocate(flat_values)
         ttnn.deallocate(flat_ids)
         return token
-
-
-class PendingToken:
-    """A drawn token on its way to the host. The read is queued behind the step on command queue 0, so it
-    completes before any later replay overwrites the token; ``result`` waits for it."""
-
-    def __init__(self, token: ttnn.Tensor):
-        self.host = token.cpu(blocking=False, cq_id=0)
-        self.event = ttnn.record_event(token.device(), 0)
-
-    def result(self) -> int:
-        ttnn.event_synchronize(self.event)
-        return int(ttnn.to_torch(self.host).reshape(-1)[0])
