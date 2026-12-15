@@ -159,14 +159,13 @@ class CCLManager:
             shape: Tensor shape tuple
             dim: Dimension for the operation
             mesh_axis: Mesh axis for parallelization
-            return_output_buffer: Allocate the output buffer (else None in its place)
-            return_intermediate: Allocate the intermediate buffer (else None in its place)
+            return_output_buffer: True/False
+            return_intermediate: True/False
 
         Returns:
-            Current ping pong buffer [intermediate, output] (alternates between two buffers)
+            [intermediate buffer, output buffer], each None if not requested.
         """
-        # Create cache key from the parameters. Each set of requested buffers gets its own pair,
-        # since a pair allocated without the intermediate cannot serve a plain reduce-scatter.
+        # Create cache key from the parameters
         dim = self.get_dim(dim, shape)
         cache_key = (tuple(shape), dim, mesh_axis, return_output_buffer, return_intermediate)
 
