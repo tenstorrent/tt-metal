@@ -73,9 +73,13 @@ void MinimalMatmulDeviceOperation::validate_on_program_cache_miss(
     }
 
     const uint32_t M = a_logical[-2];
-    const uint32_t K = a_logical[-1];
+    const uint32_t K_raw = a_logical[-1];
     const uint32_t K_w = w_logical[-2];
     const uint32_t N = w_logical[-1];
+    const bool fuse_concat_heads =
+        (!tensor_args.optional_input_tensor.has_value() && a_logical.rank() == 4 && a_logical[1] > 1 &&
+         K_raw * a_logical[1] == K_w);
+    const uint32_t K = fuse_concat_heads ? K_w : K_raw;
 
     if (tensor_args.optional_input_tensor.has_value()) {
         // Fused concat: in0's K = input_tensor (prefix) + optional_input_tensor (suffix); the split
@@ -133,7 +137,8 @@ void MinimalMatmulDeviceOperation::validate_on_program_cache_miss(
     const int32_t chunks = operation_attributes.chunks;
     const int32_t dim = operation_attributes.dim;
     TT_FATAL(chunks >= 1, "minimal_matmul requires chunks >= 1, got chunks={}", chunks);
-    TT_FATAL(dim == -1, "minimal_matmul currently only supports dim=-1, got dim={}", dim);
+    // dim == -1: standard split along last dim; dim < -1: fused split-heads with H = -dim
+    TT_FATAL(dim <= -1, "minimal_matmul currently only supports dim<=-1, got dim={}", dim);
 
     // Validate fused SwiGLU constraints. The weight packs gate/up tile-pairs along N, so
     // its width must be an even number of tiles; the matmul output collapses each pair to
@@ -247,6 +252,38 @@ void MinimalMatmulDeviceOperation::validate_on_program_cache_miss(
             N,
             ternary_b_logical[-2],
             ternary_b_logical[-1]);
+    } else if (tensor_args.fused_ternary_input_a.has_value()) {
+        TT_FATAL(
+            !tensor_args.fused_ternary_input_b.has_value(),
+            "fused_ternary_input_b cannot be set without fused_ternary_scalar");
+        TT_FATAL(
+            !operation_attributes.fused_activation.has_value() && !operation_attributes.fuse_swiglu,
+            "minimal_matmul fused residual cannot be combined with fused_activation or fuse_swiglu");
+        TT_FATAL(chunks == 1, "minimal_matmul fused residual requires chunks == 1");
+        const auto& res = tensor_args.fused_ternary_input_a.value();
+        TT_FATAL(res.storage_type() == StorageType::DEVICE && res.buffer() != nullptr, "residual_tensor must be on device");
+        TT_FATAL(res.device() == act_tensor.device(), "residual_tensor must be on same device");
+        TT_FATAL(res.layout() == Layout::TILE, "residual_tensor must be TILE layout");
+        TT_FATAL(dtype_supported(res.dtype()), "residual_tensor must have supported dtype");
+        const auto& res_logical = res.logical_shape();
+        TT_FATAL(
+            res_logical[-2] == M && res_logical[-1] == N,
+            "residual_tensor shape must match output [..., M={}, N={}], got [..., {}, {}]",
+            M,
+            N,
+            res_logical[-2],
+            res_logical[-1]);
+    }
+
+    if (operation_attributes.fuse_rmsnorm) {
+        TT_FATAL(tensor_args.norm_weight.has_value(), "minimal_matmul fuse_rmsnorm requires norm_weight");
+        TT_FATAL(chunks == 1 && !operation_attributes.fuse_swiglu && !operation_attributes.fused_activation.has_value() &&
+                     !operation_attributes.fused_ternary_scalar.has_value(),
+                 "minimal_matmul fuse_rmsnorm requires chunks==1 and no activation/swiglu/ternary");
+        const auto& nw = tensor_args.norm_weight.value();
+        TT_FATAL(nw.storage_type() == StorageType::DEVICE && nw.buffer() != nullptr && nw.layout() == Layout::TILE,
+                 "norm_weight must be a TILE tensor on device");
+        TT_FATAL(nw.logical_shape()[-1] == N, "norm_weight width must equal N ({}), got {}", N, nw.logical_shape()[-1]);
     }
 
     // Config constraints
@@ -301,10 +338,34 @@ MinimalMatmulDeviceOperation::spec_return_value_t MinimalMatmulDeviceOperation::
     std::vector<tt::tt_metal::TensorSpec> output_specs;
     output_specs.reserve(chunks);
 
+    const bool fuse_concat_heads =
+        (!tensor_args.optional_input_tensor.has_value() && in0_input_tensor_shape.rank() == 4 &&
+         in0_input_tensor_shape[1] > 1 && in0_input_tensor_shape[-1] * in0_input_tensor_shape[1] == in1_input_tensor_shape[-2]);
+    if (operation_attributes.fuse_rmsnorm) {
+        ttnn::Shape output_shape = fuse_concat_heads
+                                       ? ttnn::Shape({in0_input_tensor_shape[0], 1, in0_input_tensor_shape[2], N})
+                                       : ttnn::Shape(in0_input_tensor_shape);
+        output_shape[-1] = N;
+        auto h_dtype = operation_attributes.norm_output_dtype.value_or(DataType::BFLOAT8_B);
+        output_specs.push_back(
+            tt::tt_metal::TensorSpec(output_shape, TensorLayout(dtype, PageConfig(Layout::TILE), memory_config)));
+        output_specs.push_back(
+            tt::tt_metal::TensorSpec(output_shape, TensorLayout(h_dtype, PageConfig(Layout::TILE), memory_config)));
+        return output_specs;
+    }
+
     const uint32_t N_per_chunk = N / chunks;
+    const uint32_t split_heads_h = (operation_attributes.dim < -1) ? static_cast<uint32_t>(-operation_attributes.dim) : 1u;
     for (int32_t i = 0; i < chunks; ++i) {
-        ttnn::Shape output_shape(in0_input_tensor_shape);
-        output_shape[-1] = N_per_chunk;
+        ttnn::Shape output_shape = fuse_concat_heads
+                                       ? ttnn::Shape({in0_input_tensor_shape[0], 1, in0_input_tensor_shape[2], N_per_chunk})
+                                       : ttnn::Shape(in0_input_tensor_shape);
+        if (split_heads_h > 1u && output_shape.rank() == 4 && output_shape[1] == 1) {
+            output_shape[1] = split_heads_h;
+            output_shape[-1] = N_per_chunk / split_heads_h;
+        } else {
+            output_shape[-1] = N_per_chunk;
+        }
         output_specs.push_back(
             tt::tt_metal::TensorSpec(output_shape, TensorLayout(dtype, PageConfig(Layout::TILE), memory_config)));
     }
@@ -346,7 +407,11 @@ std::vector<Tensor> minimal_matmul(
     const std::optional<Tensor>& fused_ternary_input_a,
     const std::optional<Tensor>& fused_ternary_input_b,
     bool fuse_swiglu,
-    const std::optional<Tensor>& optional_input_tensor) {
+    const std::optional<Tensor>& optional_input_tensor,
+    bool fuse_rmsnorm,
+    const std::optional<Tensor>& norm_weight,
+    float norm_eps,
+    std::optional<const DataType> norm_output_dtype) {
     using OperationType = experimental::prim::MinimalMatmulDeviceOperation;
     const auto arch = input_tensor.device()->arch();
     auto kernel_config_val = init_device_compute_kernel_config(
@@ -368,14 +433,18 @@ std::vector<Tensor> minimal_matmul(
             .compute_kernel_config = kernel_config_val,
             .chunks = chunks,
             .dim = dim,
-            .fuse_swiglu = fuse_swiglu},
+            .fuse_swiglu = fuse_swiglu,
+            .fuse_rmsnorm = fuse_rmsnorm,
+            .norm_eps = norm_eps,
+            .norm_output_dtype = norm_output_dtype},
         OperationType::tensor_args_t{
             .input_tensor = input_tensor,
             .weight_tensor = weight_tensor,
             .bias_tensor = bias_tensor,
             .optional_input_tensor = optional_input_tensor,
             .fused_ternary_input_a = fused_ternary_input_a,
-            .fused_ternary_input_b = fused_ternary_input_b});
+            .fused_ternary_input_b = fused_ternary_input_b,
+            .norm_weight = norm_weight});
 }
 
 }  // namespace ttnn::prim

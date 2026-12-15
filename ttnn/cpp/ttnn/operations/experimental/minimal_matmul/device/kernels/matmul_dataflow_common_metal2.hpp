@@ -79,6 +79,38 @@ void read_in0_block_sync(
     Noc noc;
     const uint32_t dfb_base_write_ptr = dfb_in0.get_write_ptr();
     uint32_t write_ptr = dfb_base_write_ptr;
+#ifdef IN0_CONCAT_HEADS_H
+    constexpr uint32_t H_ch = IN0_CONCAT_HEADS_H;
+    constexpr uint32_t Ht_ch = IN0_CONCAT_HEADS_HT;
+    constexpr uint32_t hdt_ch = IN0_CONCAT_HEADS_HDT;
+    constexpr uint32_t b_stride = H_ch * Ht_ch * hdt_ch;
+    constexpr uint32_t h_stride = Ht_ch * hdt_ch;
+    for (uint32_t i = d0_start; i < d0_end; i++) {
+        if (i >= shape.logical_d0) {
+            break;
+        }
+        const uint32_t b = i / Ht_ch;
+        const uint32_t ht = i - b * Ht_ch;
+        const uint32_t i_base = b * b_stride + ht * hdt_ch;
+        uint32_t h = d1_start / hdt_ch;
+        uint32_t hc = d1_start - h * hdt_ch;
+        for (uint32_t j = d1_start; j < d1_end; j++) {
+            if (j < shape.logical_d1) {
+                const uint32_t tile_id = i_base + h * h_stride + hc;
+                noc.async_read(
+                    tensor_accessor, CoreLocalMem<uint32_t>(write_ptr), tile_size_bytes, {.page_id = tile_id}, {});
+                if (++hc == hdt_ch) {
+                    hc = 0;
+                    ++h;
+                }
+            } else {
+                fill_zeros_async(noc, dfb_in0, tile_size_bytes, write_ptr - dfb_base_write_ptr);
+            }
+            write_ptr += tile_size_bytes;
+        }
+        write_ptr += (K_block_tiles - (d1_end - d1_start)) * tile_size_bytes;
+    }
+#else
     for (uint32_t i = d0_start; i < d0_end; i++) {
         if (i >= shape.logical_d0) {
             break;
@@ -115,6 +147,7 @@ void read_in0_block_sync(
         // finish up incrementing write_ptr if (d1_end - d1_start) < K_block_tiles
         write_ptr += (K_block_tiles - (d1_end - d1_start)) * tile_size_bytes;
     }
+#endif
     noc.async_read_barrier();
     noc.write_zeros_l1_barrier();
 }
@@ -314,6 +347,52 @@ void read_ternary_blocks_sync(
     }
 }
 
+template <uint32_t M_block_tiles, uint32_t N_block_tiles, typename TensorAccessorA>
+void read_residual_block_sync(
+    const TensorAccessorA& residual_accessor,
+    const TensorShape2D& shape,
+    DataflowBuffer& dfb_residual,
+    uint32_t tile_size_bytes,
+    uint32_t d0_start,
+    uint32_t d0_end,
+    uint32_t d1_start,
+    uint32_t d1_end) {
+    Noc noc;
+#ifdef RES_ROWS_PER_BATCH
+    constexpr uint32_t RPB = RES_ROWS_PER_BATCH;
+#else
+    constexpr uint32_t RPB = 1u;
+#endif
+    for (uint32_t m_id = 0; m_id < M_block_tiles; m_id += RPB) {
+        const uint32_t rcnt = (m_id + RPB <= M_block_tiles) ? RPB : (M_block_tiles - m_id);
+        const uint32_t batch_tiles = rcnt * N_block_tiles;
+        dfb_residual.reserve_back(batch_tiles);
+        uint32_t write_ptr = dfb_residual.get_write_ptr();
+        bool issued_any = false;
+        for (uint32_t r = 0; r < rcnt; ++r) {
+            const uint32_t i = d0_start + m_id + r;
+            if (i < d0_end && i < shape.logical_d0) {
+                uint32_t row_ptr = write_ptr;
+                for (uint32_t j = d1_start; j < d1_end; j++) {
+                    if (j >= shape.logical_d1) {
+                        break;
+                    }
+                    uint32_t tile_id = i * shape.logical_d1 + j;
+                    noc.async_read(
+                        residual_accessor, CoreLocalMem<uint32_t>(row_ptr), tile_size_bytes, {.page_id = tile_id}, {});
+                    row_ptr += tile_size_bytes;
+                    issued_any = true;
+                }
+            }
+            write_ptr += N_block_tiles * tile_size_bytes;
+        }
+        if (issued_any) {
+            noc.async_read_barrier();
+        }
+        dfb_residual.push_back(batch_tiles);
+    }
+}
+
 /**
  * This write method is more granular, waiting on a row of output tiles
  * in the output DFB before writing those out, rather than waiting on the entire block.
@@ -425,7 +504,18 @@ void write_block_sync_split(
                 continue;
             }
 
+#ifdef OUT_SPLIT_HEADS_H
+            constexpr uint32_t out_H = OUT_SPLIT_HEADS_H;
+            constexpr uint32_t out_Ht = OUT_SPLIT_HEADS_HT;
+            constexpr uint32_t out_hdt = OUT_SPLIT_HEADS_HDT;
+            const uint32_t out_b = i / out_Ht;
+            const uint32_t out_ht = i - out_b * out_Ht;
+            const uint32_t out_h = tile_idx_in_chunk / out_hdt;
+            const uint32_t out_hc = tile_idx_in_chunk - out_h * out_hdt;
+            uint32_t tile_id_in_chunk = ((out_b * out_H + out_h) * out_Ht + out_ht) * out_hdt + out_hc;
+#else
             uint32_t tile_id_in_chunk = i * chunk_shape.logical_d1 + tile_idx_in_chunk;
+#endif
 
             // Compile-time dispatch preserving concrete types
             write_tile_to_chunk(
@@ -487,7 +577,18 @@ void write_block_sync_granular_split(
                     break;
                 }
 
+#ifdef OUT_SPLIT_HEADS_H
+                constexpr uint32_t out_H = OUT_SPLIT_HEADS_H;
+                constexpr uint32_t out_Ht = OUT_SPLIT_HEADS_HT;
+                constexpr uint32_t out_hdt = OUT_SPLIT_HEADS_HDT;
+                const uint32_t out_b = m_tile / out_Ht;
+                const uint32_t out_ht = m_tile - out_b * out_Ht;
+                const uint32_t out_h = tile_idx_in_chunk / out_hdt;
+                const uint32_t out_hc = tile_idx_in_chunk - out_h * out_hdt;
+                uint32_t tile_id = ((out_b * out_H + out_h) * out_Ht + out_ht) * out_hdt + out_hc;
+#else
                 uint32_t tile_id = m_tile * chunk_shape.logical_d1 + tile_idx_in_chunk;
+#endif
                 // Compile-time dispatch preserving concrete types
                 write_tile_to_chunk(
                     noc,

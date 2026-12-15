@@ -138,6 +138,14 @@ const DFBSpecName DFB_INTERMEDIATE{"intermediate"};
 const DFBSpecName DFB_IN2{"in2"};
 const DFBSpecName DFB_TERNARY_A{"ternary_a"};
 const DFBSpecName DFB_TERNARY_B{"ternary_b"};
+const DFBSpecName DFB_NORM_W{"norm_w"};
+const DFBSpecName DFB_ONES{"ones"};
+const DFBSpecName DFB_SQ{"sq"};
+const DFBSpecName DFB_PSQ{"psq"};
+const DFBSpecName DFB_PSQ_GATHER{"psq_gather"};
+const DFBSpecName DFB_INV_TX{"inv_tx"};
+const DFBSpecName DFB_INV{"inv"};
+const DFBSpecName DFB_H_OUT{"h_out"};
 
 // Tensor parameter names (also the kernel-side tensor:: accessor names).
 const TensorParamName TP_IN0{"in0"};
@@ -146,6 +154,7 @@ const TensorParamName TP_IN2{"in2"};
 const TensorParamName TP_IN3{"in3"};
 const TensorParamName TP_TERNARY_A{"ternary_a"};
 const TensorParamName TP_TERNARY_B{"ternary_b"};
+const TensorParamName TP_NORM_W{"norm_w"};
 
 // Kernel spec names.
 const KernelSpecName K_IN0_SENDER{"in0_sender"};
@@ -184,12 +193,14 @@ ttnn::device_operation::ProgramArtifacts MinimalMatmulDeviceOperation::ProgramFa
     const std::optional<Tensor>& optional_input_tensor = tensor_args.optional_input_tensor;
     const std::optional<Tensor>& fused_ternary_input_a = tensor_args.fused_ternary_input_a;
     const std::optional<Tensor>& fused_ternary_input_b = tensor_args.fused_ternary_input_b;
+    const std::optional<Tensor>& norm_weight = tensor_args.norm_weight;
     const std::vector<Tensor>& output_tensors = tensor_return_value;
 
     const auto& fused_activation = operation_attributes.fused_activation;
     const auto& config = operation_attributes.config;
     const auto& compute_kernel_config = operation_attributes.compute_kernel_config;
     const bool fuse_swiglu = operation_attributes.fuse_swiglu;
+    const bool use_fused_rmsnorm = operation_attributes.fuse_rmsnorm;
     const uint32_t N_chunks = static_cast<uint32_t>(operation_attributes.chunks);
 
     auto* device = input_tensor.device();
@@ -210,6 +221,7 @@ ttnn::device_operation::ProgramArtifacts MinimalMatmulDeviceOperation::ProgramFa
 
     bool use_bias = bias_tensor.has_value();
     bool use_fused_ternary = fused_ternary_input_a.has_value() && fused_ternary_input_b.has_value();
+    bool use_fused_residual = fused_ternary_input_a.has_value() && !fused_ternary_input_b.has_value();
 
     /**
      * Determine dataformats, compute kernel config
@@ -220,6 +232,9 @@ ttnn::device_operation::ProgramArtifacts MinimalMatmulDeviceOperation::ProgramFa
     auto in1_tile_size = tt::tile_size(in1_data_format);
     auto output_data_format = tt::tt_metal::datatype_to_dataformat_converter(output_tensors[0].dtype());
     auto out_tile_size = tt::tile_size(output_data_format);
+    auto h_out_data_format =
+        use_fused_rmsnorm ? tt::tt_metal::datatype_to_dataformat_converter(output_tensors[1].dtype()) : output_data_format;
+    auto h_out_tile_size = tt::tile_size(h_out_data_format);
 
     auto in2_data_format =
         use_bias ? tt::tt_metal::datatype_to_dataformat_converter(bias_tensor.value().dtype()) : in1_data_format;
@@ -252,8 +267,11 @@ ttnn::device_operation::ProgramArtifacts MinimalMatmulDeviceOperation::ProgramFa
     // M is derived from input_tensor's OWN K width (K_in); for fused concat that's only the prefix
     // half, so the matmul contraction K must instead span the full weight K (both concat halves).
     uint32_t K_in = in0_tensor_shape[-1];
-    uint32_t M = input_tensor.physical_volume() / K_in;
-    uint32_t K = two_input_split ? static_cast<uint32_t>(in1_tensor_shape[-2]) : K_in;
+    const bool fuse_concat_heads =
+        (!two_input_split && in0_tensor_shape.rank() == 4 && in0_tensor_shape[1] > 1 &&
+         K_in * in0_tensor_shape[1] == in1_tensor_shape[-2]);
+    uint32_t K = (two_input_split || fuse_concat_heads) ? static_cast<uint32_t>(in1_tensor_shape[-2]) : K_in;
+    uint32_t M = fuse_concat_heads ? (input_tensor.physical_volume() / K) : (input_tensor.physical_volume() / K_in);
     uint32_t N = in1_tensor_shape[-1];
 
     uint32_t M_tiles = M / tt::constants::TILE_HEIGHT;
@@ -358,21 +376,71 @@ ttnn::device_operation::ProgramArtifacts MinimalMatmulDeviceOperation::ProgramFa
     log_debug(tt::LogOp, "M_blocks_per_core: {}", M_blocks_per_core);
     log_debug(tt::LogOp, "N_blocks_per_core: {}", N_blocks_per_core);
 
+    if (use_fused_rmsnorm) {
+        TT_FATAL(
+            transpose_core_grid && N_blocks_per_core == 1 && N_tiles_per_core == N_block_tiles &&
+                in1_parallel_axis_cores == grid_size.y && grid_size.y > 1,
+            "minimal_matmul fuse_rmsnorm requires transpose_core_grid (M>N), N_blocks_per_core==1, and N_tiles_per_core==N_block_tiles");
+    }
+
+    const bool use_hw_mcast =
+        (grid_size.x > 1 && grid_size.y > 1) && !use_fused_rmsnorm && (std::getenv("MM_NO_MCAST") == nullptr);
+
+    const bool direct_dst =
+        (K_blocks == 1) &&
+        !use_fused_ternary &&
+        !use_fused_rmsnorm &&
+        (subblock_w == N_block_tiles) &&
+        (subblock_h * subblock_w <= (fp32_dest_acc_en ? 4u : 8u)) &&
+        (N_tiles % in1_parallel_axis_cores == 0) &&
+        (N_tiles_per_core % N_block_tiles == 0) &&
+        (!fuse_swiglu || (N_block_tiles % 2 == 0));
+    const bool reuse_in1_across_m = direct_dst && (N_blocks_per_core == 1) && (M_blocks_per_core > 1);
+
     uint32_t in0_block_num_tiles = M_block_tiles * K_block_tiles;
     uint32_t in1_block_num_tiles = K_block_tiles * N_block_tiles;
     uint32_t out_block_num_tiles = M_block_tiles * N_block_tiles;
     uint32_t in2_block_num_tiles = N_block_tiles;
 
     const uint32_t double_buffer_factor = 2;
-    uint32_t in0_cb_num_tiles = in0_block_num_tiles * double_buffer_factor;
-    uint32_t in1_cb_num_tiles = in1_block_num_tiles * double_buffer_factor;
-    // TODO: consider not double buffering the output
     // SwiGLU emits half the N tiles per block (one per gate/up pair), so the output DFB only
-    // needs to hold half a block. The intermediate DFB still holds the full (2N) block.
+    // needs to hold half a block. In DIRECT_DST mode, output streams row-by-row with zero intermediate DFB.
+    uint32_t out_N_block_tiles_eff = fuse_swiglu ? (N_block_tiles / 2) : N_block_tiles;
     uint32_t out_block_num_tiles_written = fuse_swiglu ? (out_block_num_tiles / 2) : out_block_num_tiles;
-    uint32_t out_cb_num_tiles = out_block_num_tiles_written * double_buffer_factor;
-    uint32_t interm_cb_num_tiles = out_block_num_tiles;  // not double buffered
-    uint32_t in2_cb_num_tiles = in2_block_num_tiles;     // not double buffered
+    const uint32_t est_ddst_db_in1_bytes =
+        in0_block_num_tiles * in0_tile_size + (in1_block_num_tiles * double_buffer_factor) * in1_tile_size +
+        out_block_num_tiles_written * out_tile_size +
+        (use_bias ? (in2_block_num_tiles * double_buffer_factor) * in2_tile_size : 0u);
+    const bool direct_dst_db_in1 =
+        direct_dst && !reuse_in1_across_m && use_hw_mcast && !use_fused_residual && !use_fused_ternary &&
+        (N_blocks_per_core > 1u) && (est_ddst_db_in1_bytes <= 1430000u);
+
+    uint32_t in1_cb_num_tiles =
+        (direct_dst && !direct_dst_db_in1) ? in1_block_num_tiles : (in1_block_num_tiles * double_buffer_factor);
+    uint32_t out_cb_num_tiles =
+        direct_dst_db_in1
+            ? out_block_num_tiles_written
+            : (direct_dst
+                   ? (std::max(4u, 2u * subblock_h) * out_N_block_tiles_eff)
+                   : (use_fused_rmsnorm ? out_block_num_tiles : (out_block_num_tiles_written * double_buffer_factor)));
+    uint32_t interm_cb_num_tiles = direct_dst ? 0u : out_block_num_tiles;  // not double buffered
+    uint32_t in2_cb_num_tiles =
+        direct_dst_db_in1 ? (in2_block_num_tiles * double_buffer_factor) : in2_block_num_tiles;
+
+    uint32_t in0_cb_num_tiles = in0_block_num_tiles * double_buffer_factor;
+    if (direct_dst) {
+        uint32_t res_bytes = use_fused_residual
+                                 ? (std::max(2u, 2u * subblock_h) * N_block_tiles *
+                                    tt::tile_size(tt::tt_metal::datatype_to_dataformat_converter(
+                                        fused_ternary_input_a.value().dtype())))
+                                 : 0u;
+        uint32_t est_l1_db = in0_cb_num_tiles * in0_tile_size + in1_cb_num_tiles * in1_tile_size +
+                             out_cb_num_tiles * out_tile_size + (use_bias ? in2_cb_num_tiles * in2_tile_size : 0u) +
+                             res_bytes;
+        if (est_l1_db > 1350000u) {
+            in0_cb_num_tiles = in0_block_num_tiles;
+        }
+    }
 
     auto core_0_0 = CoreCoord{0, 0};
     auto core_0_1 = CoreCoord{0, 1};
@@ -394,6 +462,9 @@ ttnn::device_operation::ProgramArtifacts MinimalMatmulDeviceOperation::ProgramFa
     const SemaphoreSpecName SEM_IN1_SENDER{"in1_sender"};
     const SemaphoreSpecName SEM_IN1_RECEIVER{"in1_receiver"};
     const SemaphoreSpecName SEM_IN1_VALID{"in1_valid"};
+    const SemaphoreSpecName SEM_RMS_ARRIVE{"rms_arrive"};
+    const SemaphoreSpecName SEM_RMS_INV_READY{"rms_inv_ready"};
+    const SemaphoreSpecName SEM_RMS_INV_VALID{"rms_inv_valid"};
 
     for (const auto& [name, initial_value] : std::initializer_list<std::pair<SemaphoreSpecName, uint32_t>>{
              {SEM_IN0_SENDER, INVALID},
@@ -409,6 +480,16 @@ ttnn::device_operation::ProgramArtifacts MinimalMatmulDeviceOperation::ProgramFa
         };
         sem.advanced_options.initial_value = initial_value;
         spec.semaphores.push_back(std::move(sem));
+    }
+    if (use_fused_rmsnorm) {
+        for (const auto& name : {SEM_RMS_ARRIVE, SEM_RMS_INV_READY, SEM_RMS_INV_VALID}) {
+            SemaphoreSpec sem{
+                .unique_id = name,
+                .target_nodes = CoreRangeSet(core_grid),
+            };
+            sem.advanced_options.initial_value = 0u;
+            spec.semaphores.push_back(std::move(sem));
+        }
     }
 
     /**
@@ -426,7 +507,9 @@ ttnn::device_operation::ProgramArtifacts MinimalMatmulDeviceOperation::ProgramFa
     push_dfb(DFB_IN0, in0_tile_size, in0_cb_num_tiles, in0_data_format);
     push_dfb(DFB_IN1, in1_tile_size, in1_cb_num_tiles, in1_data_format);
     push_dfb(DFB_OUT, out_tile_size, out_cb_num_tiles, output_data_format);
-    push_dfb(DFB_INTERMEDIATE, intermediate_tile_size, interm_cb_num_tiles, intermediate_data_format);
+    if (!direct_dst) {
+        push_dfb(DFB_INTERMEDIATE, intermediate_tile_size, interm_cb_num_tiles, intermediate_data_format);
+    }
 
     if (use_bias) {
         push_dfb(DFB_IN2, in2_tile_size, in2_cb_num_tiles, in2_data_format);
@@ -435,6 +518,11 @@ ttnn::device_operation::ProgramArtifacts MinimalMatmulDeviceOperation::ProgramFa
     // Dataflow buffers for fused ternary inputs
     auto ternary_a_data_format = in1_data_format;
     auto ternary_c_data_format = in1_data_format;
+    const uint32_t res_rows_per_batch =
+        (use_fused_residual && !direct_dst && !use_fused_rmsnorm && !fp32_dest_acc_en && N_block_tiles <= 4u &&
+         (M_block_tiles % 2u == 0u))
+            ? 2u
+            : 1u;
     if (use_fused_ternary) {
         ternary_a_data_format = tt::tt_metal::datatype_to_dataformat_converter(fused_ternary_input_a.value().dtype());
         auto ternary_a_tile_size = tt::tile_size(ternary_a_data_format);
@@ -450,6 +538,25 @@ ttnn::device_operation::ProgramArtifacts MinimalMatmulDeviceOperation::ProgramFa
         uint32_t ternary_c_num_tiles = N_block_tiles;  // Single row (like bias), broadcast across M
 
         push_dfb(DFB_TERNARY_B, ternary_c_tile_size, ternary_c_num_tiles, ternary_c_data_format);
+    } else if (use_fused_residual) {
+        ternary_a_data_format = tt::tt_metal::datatype_to_dataformat_converter(fused_ternary_input_a.value().dtype());
+        auto ternary_a_tile_size = tt::tile_size(ternary_a_data_format);
+        uint32_t ternary_a_num_tiles =
+            (direct_dst ? std::max(2u, 2u * subblock_h) : (2u * res_rows_per_batch)) * N_block_tiles;
+
+        push_dfb(DFB_TERNARY_A, ternary_a_tile_size, ternary_a_num_tiles, ternary_a_data_format);
+    }
+    if (use_fused_rmsnorm) {
+        const auto bf16_df = tt::DataFormat::Float16_b;
+        const uint32_t bf16_tb = tt::tile_size(bf16_df);
+        push_dfb(DFB_NORM_W, bf16_tb, N_block_tiles, bf16_df);
+        push_dfb(DFB_ONES, bf16_tb, 1, bf16_df);
+        push_dfb(DFB_SQ, bf16_tb, 8, bf16_df);
+        push_dfb(DFB_PSQ, bf16_tb, M_block_tiles, bf16_df);
+        push_dfb(DFB_PSQ_GATHER, bf16_tb, grid_size.y * M_block_tiles, bf16_df);
+        push_dfb(DFB_INV_TX, bf16_tb, M_block_tiles, bf16_df);
+        push_dfb(DFB_INV, bf16_tb, M_block_tiles, bf16_df);
+        push_dfb(DFB_H_OUT, h_out_tile_size, out_block_num_tiles, h_out_data_format);
     }
 
     /**
@@ -471,6 +578,13 @@ ttnn::device_operation::ProgramArtifacts MinimalMatmulDeviceOperation::ProgramFa
             TensorParameter{.unique_id = TP_TERNARY_A, .spec = fused_ternary_input_a.value().tensor_spec()});
         spec.tensor_parameters.push_back(
             TensorParameter{.unique_id = TP_TERNARY_B, .spec = fused_ternary_input_b.value().tensor_spec()});
+    } else if (use_fused_residual) {
+        spec.tensor_parameters.push_back(
+            TensorParameter{.unique_id = TP_TERNARY_A, .spec = fused_ternary_input_a.value().tensor_spec()});
+    }
+    if (use_fused_rmsnorm) {
+        spec.tensor_parameters.push_back(
+            TensorParameter{.unique_id = TP_NORM_W, .spec = norm_weight.value().tensor_spec()});
     }
     std::vector<std::string> output_accessor_names;
     output_accessor_names.reserve(output_tensors.size());
@@ -482,6 +596,18 @@ ttnn::device_operation::ProgramArtifacts MinimalMatmulDeviceOperation::ProgramFa
     }
 
     std::map<std::string, std::string> defines;
+    if (use_hw_mcast) {
+        defines["USE_HW_MCAST"] = "1";
+    }
+    if (direct_dst) {
+        defines["DIRECT_DST"] = "1";
+    }
+    if (direct_dst_db_in1) {
+        defines["DIRECT_DST_DB_IN1"] = "1";
+    }
+    if (reuse_in1_across_m) {
+        defines["REUSE_IN1_ACROSS_M"] = "1";
+    }
     if (use_bias) {
         defines["FUSE_BIAS"] = "1";
     }
@@ -499,6 +625,27 @@ ttnn::device_operation::ProgramArtifacts MinimalMatmulDeviceOperation::ProgramFa
         if (fused_ternary_input_b.value().dtype() == DataType::FLOAT32) {
             defines["TERNARY_B_IS_FLOAT32"] = "1";
         }
+    } else if (use_fused_residual) {
+        defines["FUSE_RESIDUAL"] = "1";
+        if (res_rows_per_batch > 1u) {
+            defines["RES_ROWS_PER_BATCH"] = std::to_string(res_rows_per_batch);
+        }
+    }
+    if (use_fused_rmsnorm) {
+        defines["FUSE_RMSNORM"] = "1";
+    }
+    if (fuse_concat_heads) {
+        defines["IN0_CONCAT_HEADS_H"] = std::to_string(in0_tensor_shape[1]);
+        defines["IN0_CONCAT_HEADS_HT"] = std::to_string(in0_tensor_shape[2] / tt::constants::TILE_HEIGHT);
+        defines["IN0_CONCAT_HEADS_HDT"] = std::to_string(in0_tensor_shape[3] / tt::constants::TILE_WIDTH);
+    }
+    if (operation_attributes.dim < -1 && N_chunks > 1 && in0_tensor_shape.rank() == 4 && in0_tensor_shape[1] == 1) {
+        const uint32_t out_h = static_cast<uint32_t>(-operation_attributes.dim);
+        const uint32_t out_ht = in0_tensor_shape[2] / tt::constants::TILE_HEIGHT;
+        const uint32_t out_hdt = N_tiles_per_chunk / out_h;
+        defines["OUT_SPLIT_HEADS_H"] = std::to_string(out_h);
+        defines["OUT_SPLIT_HEADS_HT"] = std::to_string(out_ht);
+        defines["OUT_SPLIT_HEADS_HDT"] = std::to_string(out_hdt);
     }
 
     // Fused concatenation of in0: only the in0 SENDER reads from the two source buffers; the
@@ -550,6 +697,8 @@ ttnn::device_operation::ProgramArtifacts MinimalMatmulDeviceOperation::ProgramFa
                 {"is_injector_core", static_cast<uint32_t>(is_injector_core)},
                 {"N_chunks", N_chunks},
                 {"N_tiles_per_chunk", N_tiles_per_chunk},
+                {"h_out_tile_size", h_out_tile_size},
+                {"rms_col_cores", static_cast<uint32_t>(grid_size.y)},
                 {input_tile_size_name, input_tile_size},
             };
         };
@@ -571,8 +720,24 @@ ttnn::device_operation::ProgramArtifacts MinimalMatmulDeviceOperation::ProgramFa
             "defer_write_k_block",
             "max_defer_write_k_block",
         };
+        if (use_hw_mcast) {
+            schema.runtime_arg_names.push_back(prefix + "_mcast_x0");
+            schema.runtime_arg_names.push_back(prefix + "_mcast_y0");
+            schema.runtime_arg_names.push_back(prefix + "_mcast_x1");
+            schema.runtime_arg_names.push_back(prefix + "_mcast_y1");
+            schema.runtime_arg_names.push_back(prefix + "_mcast_num_dests");
+        }
         if (use_fused_ternary) {
             schema.runtime_arg_names.push_back("broadcast_ternary_b");
+        }
+        if (use_fused_rmsnorm) {
+            schema.runtime_arg_names.push_back("rms_col_idx");
+            schema.runtime_arg_names.push_back("rms_root_x");
+            schema.runtime_arg_names.push_back("rms_root_y");
+            schema.runtime_arg_names.push_back("rms_mcast_x0");
+            schema.runtime_arg_names.push_back("rms_mcast_y0");
+            schema.runtime_arg_names.push_back("rms_mcast_x1");
+            schema.runtime_arg_names.push_back("rms_mcast_y1");
         }
         return schema;
     };
@@ -591,6 +756,11 @@ ttnn::device_operation::ProgramArtifacts MinimalMatmulDeviceOperation::ProgramFa
         if (use_fused_ternary) {
             bindings.push_back(TensorBinding{.tensor_parameter_name = TP_TERNARY_A, .accessor_name = *TP_TERNARY_A});
             bindings.push_back(TensorBinding{.tensor_parameter_name = TP_TERNARY_B, .accessor_name = *TP_TERNARY_B});
+        } else if (use_fused_residual) {
+            bindings.push_back(TensorBinding{.tensor_parameter_name = TP_TERNARY_A, .accessor_name = *TP_TERNARY_A});
+        }
+        if (use_fused_rmsnorm) {
+            bindings.push_back(TensorBinding{.tensor_parameter_name = TP_NORM_W, .accessor_name = *TP_NORM_W});
         }
         for (const auto& name : output_accessor_names) {
             bindings.push_back(TensorBinding{.tensor_parameter_name = TensorParamName{name}, .accessor_name = name});
@@ -605,6 +775,13 @@ ttnn::device_operation::ProgramArtifacts MinimalMatmulDeviceOperation::ProgramFa
         bindings.push_back(producer_of(own_input));
         if (is_output_writer) {
             bindings.push_back(consumer_of(DFB_OUT));
+            if (use_fused_rmsnorm) {
+                bindings.push_back(consumer_of(DFB_PSQ));
+                bindings.push_back(producer_of(DFB_PSQ_GATHER));
+                bindings.push_back(consumer_of(DFB_INV_TX));
+                bindings.push_back(producer_of(DFB_INV));
+                bindings.push_back(consumer_of(DFB_H_OUT));
+            }
         } else {
             if (use_bias) {
                 bindings.push_back(producer_of(DFB_IN2));
@@ -612,17 +789,34 @@ ttnn::device_operation::ProgramArtifacts MinimalMatmulDeviceOperation::ProgramFa
             if (use_fused_ternary) {
                 bindings.push_back(producer_of(DFB_TERNARY_A));
                 bindings.push_back(producer_of(DFB_TERNARY_B));
+            } else if (use_fused_residual) {
+                bindings.push_back(producer_of(DFB_TERNARY_A));
+            }
+            if (use_fused_rmsnorm) {
+                bindings.push_back(producer_of(DFB_NORM_W));
+                bindings.push_back(producer_of(DFB_ONES));
             }
         }
         return bindings;
     };
 
     auto dm_semaphore_bindings =
-        [](const SemaphoreSpecName& sender, const SemaphoreSpecName& receiver, const SemaphoreSpecName& valid) {
+        [&](const SemaphoreSpecName& sender,
+            const SemaphoreSpecName& receiver,
+            const SemaphoreSpecName& valid,
+            bool is_output_writer) {
             Group<SemaphoreBinding> bindings;
             bindings.push_back(SemaphoreBinding{.semaphore_spec_name = sender, .accessor_name = *sender});
             bindings.push_back(SemaphoreBinding{.semaphore_spec_name = receiver, .accessor_name = *receiver});
             bindings.push_back(SemaphoreBinding{.semaphore_spec_name = valid, .accessor_name = *valid});
+            if (use_fused_rmsnorm && is_output_writer) {
+                bindings.push_back(
+                    SemaphoreBinding{.semaphore_spec_name = SEM_RMS_ARRIVE, .accessor_name = *SEM_RMS_ARRIVE});
+                bindings.push_back(
+                    SemaphoreBinding{.semaphore_spec_name = SEM_RMS_INV_READY, .accessor_name = *SEM_RMS_INV_READY});
+                bindings.push_back(
+                    SemaphoreBinding{.semaphore_spec_name = SEM_RMS_INV_VALID, .accessor_name = *SEM_RMS_INV_VALID});
+            }
             return bindings;
         };
 
@@ -654,7 +848,7 @@ ttnn::device_operation::ProgramArtifacts MinimalMatmulDeviceOperation::ProgramFa
             .source = std::filesystem::path(source),
             .compiler_options = {.defines = dm_defines(is_output_writer, base_defines)},
             .dfb_bindings = dm_dfb_bindings(own_input, is_output_writer),
-            .semaphore_bindings = dm_semaphore_bindings(sem_sender, sem_receiver, sem_valid),
+            .semaphore_bindings = dm_semaphore_bindings(sem_sender, sem_receiver, sem_valid, is_output_writer),
             .tensor_bindings = dm_tensor_bindings(own_input_tensor, bind_in3),
             .compile_time_args = std::move(cta),
             .runtime_arg_schema = dm_runtime_arg_names(rt_prefix),
@@ -740,12 +934,16 @@ ttnn::device_operation::ProgramArtifacts MinimalMatmulDeviceOperation::ProgramFa
     auto compute_defines = defines;
     std::map<std::string, std::string> compute_activation_defines;
     if (fused_activation.has_value()) {
-        compute_activation_defines = ttnn::operations::unary::utils::get_defines(
-            fused_activation.value().op_type,
-            fused_activation.value().params,
-            "ACTIVATION",
-            "fused_act_dst_id",
-            output_tensors[0].dtype());
+        if (fused_activation.value().op_type == ttnn::operations::unary::UnaryOpType::SILU) {
+            compute_defines["FUSE_SILU_LUT"] = "1";
+        } else {
+            compute_activation_defines = ttnn::operations::unary::utils::get_defines(
+                fused_activation.value().op_type,
+                fused_activation.value().params,
+                "ACTIVATION",
+                "fused_act_dst_id",
+                output_tensors[0].dtype());
+        }
     }
     compute_defines.merge(compute_activation_defines);
     ttnn::operations::compute_throttle_utils::throttle_mm_perf(
@@ -766,9 +964,10 @@ ttnn::device_operation::ProgramArtifacts MinimalMatmulDeviceOperation::ProgramFa
         auto& compute_unpack_modes = unpack_modes(compute_hw);
         for (const auto& [dfb, format] : compute_consumed) {
             // Only DFBs this kernel actually binds may appear in unpack_modes.
-            const bool bound = (dfb == DFB_IN0 || dfb == DFB_IN1 || dfb == DFB_INTERMEDIATE) ||
+            const bool bound = (dfb == DFB_IN0 || dfb == DFB_IN1 || (dfb == DFB_INTERMEDIATE && !direct_dst)) ||
                                (dfb == DFB_IN2 && use_bias) ||
-                               ((dfb == DFB_TERNARY_A || dfb == DFB_TERNARY_B) && use_fused_ternary);
+                               ((dfb == DFB_TERNARY_A || dfb == DFB_TERNARY_B) && use_fused_ternary) ||
+                               (dfb == DFB_TERNARY_A && use_fused_residual);
             if (bound && format == tt::DataFormat::Float32) {
                 compute_unpack_modes.emplace(dfb, tt::tt_metal::UnpackMode::UnpackToSrc);
             }
@@ -779,15 +978,30 @@ ttnn::device_operation::ProgramArtifacts MinimalMatmulDeviceOperation::ProgramFa
     compute_dfb_bindings.push_back(consumer_of(DFB_IN0));
     compute_dfb_bindings.push_back(consumer_of(DFB_IN1));
     compute_dfb_bindings.push_back(producer_of(DFB_OUT));
-    // The intermediate accumulator is touched only by this kernel: self-loop it.
-    compute_dfb_bindings.push_back(producer_of(DFB_INTERMEDIATE));
-    compute_dfb_bindings.push_back(consumer_of(DFB_INTERMEDIATE));
+    if (!direct_dst) {
+        // The intermediate accumulator is touched only by this kernel: self-loop it.
+        compute_dfb_bindings.push_back(producer_of(DFB_INTERMEDIATE));
+        compute_dfb_bindings.push_back(consumer_of(DFB_INTERMEDIATE));
+    }
     if (use_bias) {
         compute_dfb_bindings.push_back(consumer_of(DFB_IN2));
     }
     if (use_fused_ternary) {
         compute_dfb_bindings.push_back(consumer_of(DFB_TERNARY_A));
         compute_dfb_bindings.push_back(consumer_of(DFB_TERNARY_B));
+    } else if (use_fused_residual) {
+        compute_dfb_bindings.push_back(consumer_of(DFB_TERNARY_A));
+    }
+    if (use_fused_rmsnorm) {
+        compute_dfb_bindings.push_back(consumer_of(DFB_NORM_W));
+        compute_dfb_bindings.push_back(consumer_of(DFB_ONES));
+        compute_dfb_bindings.push_back(producer_of(DFB_SQ));
+        compute_dfb_bindings.push_back(consumer_of(DFB_SQ));
+        compute_dfb_bindings.push_back(producer_of(DFB_PSQ));
+        compute_dfb_bindings.push_back(consumer_of(DFB_PSQ_GATHER));
+        compute_dfb_bindings.push_back(producer_of(DFB_INV_TX));
+        compute_dfb_bindings.push_back(consumer_of(DFB_INV));
+        compute_dfb_bindings.push_back(producer_of(DFB_H_OUT));
     }
 
     KernelSpec::RuntimeArgSchema compute_schema;
@@ -796,7 +1010,11 @@ ttnn::device_operation::ProgramArtifacts MinimalMatmulDeviceOperation::ProgramFa
         compute_schema.runtime_arg_names.push_back("fused_ternary_scalar");
         compute_schema.runtime_arg_names.push_back("broadcast_ternary_b");
     }
+    if (use_fused_rmsnorm) {
+        compute_schema.runtime_arg_names.push_back("rms_col_idx");
+    }
 
+    const float rms_inv_d = 1.0f / static_cast<float>(N);
     spec.kernels.push_back(KernelSpec{
         .unique_id = K_COMPUTE,
         .source = std::filesystem::path(
@@ -815,6 +1033,9 @@ ttnn::device_operation::ProgramArtifacts MinimalMatmulDeviceOperation::ProgramFa
                 {"N_blocks_per_core", N_blocks_per_core},
                 {"subblock_h", subblock_h},
                 {"subblock_w", subblock_w},
+                {"rms_col_cores", static_cast<uint32_t>(grid_size.y)},
+                {"rms_inv_d_u32", std::bit_cast<uint32_t>(rms_inv_d)},
+                {"rms_eps_u32", std::bit_cast<uint32_t>(operation_attributes.norm_eps)},
             },
         .runtime_arg_schema = compute_schema,
         .hw_config = compute_hw,
@@ -922,6 +1143,40 @@ ttnn::device_operation::ProgramArtifacts MinimalMatmulDeviceOperation::ProgramFa
         auto in1_prev_core_physical = device->worker_core_from_logical_core(in1_prev_core);
         auto in1_next_core_physical = device->worker_core_from_logical_core(in1_next_core);
 
+        uint32_t in0_mx0 = 0, in0_my0 = 0, in0_mx1 = 0, in0_my1 = 0, in0_mnd = 0;
+        uint32_t in1_mx0 = 0, in1_my0 = 0, in1_mx1 = 0, in1_my1 = 0, in1_mnd = 0;
+        if (use_hw_mcast) {
+            CoreCoord in0_inj = transpose_core_grid ? CoreCoord{core.x, 0} : CoreCoord{0, core.y};
+            CoreCoord in0_r0 = transpose_core_grid ? CoreCoord{core.x, 1} : CoreCoord{1, core.y};
+            CoreCoord in0_r1 = transpose_core_grid ? CoreCoord{core.x, grid_size.y - 1} : CoreCoord{grid_size.x - 1, core.y};
+            in0_prev_core_physical = device->worker_core_from_logical_core(in0_inj);
+            CoreCoord p0 = device->worker_core_from_logical_core(in0_r0);
+            CoreCoord p1 = device->worker_core_from_logical_core(in0_r1);
+            uint32_t mnx = std::min(p0.x, p1.x), mny = std::min(p0.y, p1.y);
+            uint32_t mxx = std::max(p0.x, p1.x), mxy = std::max(p0.y, p1.y);
+            bool in0_noc1 = (in0_noc == tt::tt_metal::NOC::NOC_1);
+            in0_mx0 = in0_noc1 ? mxx : mnx;
+            in0_my0 = in0_noc1 ? mxy : mny;
+            in0_mx1 = in0_noc1 ? mnx : mxx;
+            in0_my1 = in0_noc1 ? mny : mxy;
+            in0_mnd = (transpose_core_grid ? grid_size.y : grid_size.x) - 1;
+
+            CoreCoord in1_inj = transpose_core_grid ? CoreCoord{0, core.y} : CoreCoord{core.x, 0};
+            CoreCoord in1_r0 = transpose_core_grid ? CoreCoord{1, core.y} : CoreCoord{core.x, 1};
+            CoreCoord in1_r1 = transpose_core_grid ? CoreCoord{grid_size.x - 1, core.y} : CoreCoord{core.x, grid_size.y - 1};
+            in1_prev_core_physical = device->worker_core_from_logical_core(in1_inj);
+            CoreCoord q0 = device->worker_core_from_logical_core(in1_r0);
+            CoreCoord q1 = device->worker_core_from_logical_core(in1_r1);
+            uint32_t qnx = std::min(q0.x, q1.x), qny = std::min(q0.y, q1.y);
+            uint32_t qxx = std::max(q0.x, q1.x), qxy = std::max(q0.y, q1.y);
+            bool in1_noc1 = (in1_noc == tt::tt_metal::NOC::NOC_1);
+            in1_mx0 = in1_noc1 ? qxx : qnx;
+            in1_my0 = in1_noc1 ? qxy : qny;
+            in1_mx1 = in1_noc1 ? qnx : qxx;
+            in1_my1 = in1_noc1 ? qny : qxy;
+            in1_mnd = (transpose_core_grid ? grid_size.x : grid_size.y) - 1;
+        }
+
         /**
          * NOTE: Some cores are doing unnecessary work, on blocks which are processed just to make
          * the total number of blocks divisible by the number of cores.
@@ -933,9 +1188,13 @@ ttnn::device_operation::ProgramArtifacts MinimalMatmulDeviceOperation::ProgramFa
         uint32_t N_start_tile = N_tiles_per_core * in1_idx;
         uint32_t N_end_tile = N_tiles_per_core * (in1_idx + 1);
 
-        // Defer write to K block with same coordinate as core
-        // The writer receiver cores always have core.x > 0
-        uint32_t defer_write_k_block = std::min(static_cast<uint32_t>(core.y) * k_blocks_per_core, K_blocks - 1);
+        // Defer write to K block with same coordinate as core (in HW multicast mode, injector core
+        // also defers its write to k_block=1 so it immediately feeds k_block=0 to all receivers!).
+        uint32_t defer_write_k_block =
+            std::min(static_cast<uint32_t>(core.y) * k_blocks_per_core, K_blocks - 1);
+        if (use_hw_mcast && defer_write_k_block == 0u && K_blocks > 1u) {
+            defer_write_k_block = 1u;
+        }
 
         bool is_in0_sink = core == in0_core_order.back();
         bool is_in1_sink = core == in1_core_order.back();
@@ -982,6 +1241,24 @@ ttnn::device_operation::ProgramArtifacts MinimalMatmulDeviceOperation::ProgramFa
              {"N_start_tile", N_start_tile},
              {"N_end_tile", N_end_tile}});
 
+        if (use_hw_mcast) {
+            AddRuntimeArgsForNode(
+                in0_rt,
+                core,
+                {{"in0_mcast_x0", in0_mx0},
+                 {"in0_mcast_y0", in0_my0},
+                 {"in0_mcast_x1", in0_mx1},
+                 {"in0_mcast_y1", in0_my1},
+                 {"in0_mcast_num_dests", in0_mnd}});
+            AddRuntimeArgsForNode(
+                in1_rt,
+                core,
+                {{"in1_mcast_x0", in1_mx0},
+                 {"in1_mcast_y0", in1_my0},
+                 {"in1_mcast_x1", in1_mx1},
+                 {"in1_mcast_y1", in1_my1},
+                 {"in1_mcast_num_dests", in1_mnd}});
+        }
         if (use_fused_ternary) {
             AddRuntimeArgsForNode(in0_rt, core, {{"broadcast_ternary_b", ternary_b_broadcast}});
             AddRuntimeArgsForNode(in1_rt, core, {{"broadcast_ternary_b", ternary_b_broadcast}});
@@ -992,6 +1269,34 @@ ttnn::device_operation::ProgramArtifacts MinimalMatmulDeviceOperation::ProgramFa
                 core,
                 {{"fused_ternary_scalar", std::bit_cast<uint32_t>(operation_attributes.fused_ternary_scalar.value())},
                  {"broadcast_ternary_b", ternary_b_broadcast}});
+        }
+        if (use_fused_rmsnorm) {
+            const CoreCoord col_root_phys = device->worker_core_from_logical_core({core.x, 0});
+            const CoreCoord col_w1_phys = device->worker_core_from_logical_core({core.x, 1});
+            const CoreCoord col_wend_phys = device->worker_core_from_logical_core({core.x, grid_size.y - 1});
+            const uint32_t min_x = static_cast<uint32_t>(std::min(col_w1_phys.x, col_wend_phys.x));
+            const uint32_t min_y = static_cast<uint32_t>(std::min(col_w1_phys.y, col_wend_phys.y));
+            const uint32_t max_x = static_cast<uint32_t>(std::max(col_w1_phys.x, col_wend_phys.x));
+            const uint32_t max_y = static_cast<uint32_t>(std::max(col_w1_phys.y, col_wend_phys.y));
+            // WH/BH torus: NOC_0 mcast runs low->high; NOC_1 mcast runs high->low!
+            const bool is_noc1 = (in1_noc == tt::tt_metal::NOC::NOC_1);
+            const uint32_t mx0 = is_noc1 ? max_x : min_x;
+            const uint32_t my0 = is_noc1 ? max_y : min_y;
+            const uint32_t mx1 = is_noc1 ? min_x : max_x;
+            const uint32_t my1 = is_noc1 ? min_y : max_y;
+            const std::initializer_list<std::pair<std::string, uint32_t>> rms_rt = {
+                {"rms_col_idx", static_cast<uint32_t>(core.y)},
+                {"rms_root_x", static_cast<uint32_t>(col_root_phys.x)},
+                {"rms_root_y", static_cast<uint32_t>(col_root_phys.y)},
+                {"rms_mcast_x0", mx0},
+                {"rms_mcast_y0", my0},
+                {"rms_mcast_x1", mx1},
+                {"rms_mcast_y1", my1},
+            };
+            AddRuntimeArgsForNode(in0_rt, core, rms_rt);
+            AddRuntimeArgsForNode(in1_rt, core, rms_rt);
+            AddRuntimeArgsForNode(
+                compute_args.runtime_arg_values, core, {{"rms_col_idx", static_cast<uint32_t>(core.y)}});
         }
     }
 
@@ -1014,6 +1319,11 @@ ttnn::device_operation::ProgramArtifacts MinimalMatmulDeviceOperation::ProgramFa
     if (use_fused_ternary) {
         run_args.tensor_args.insert({TP_TERNARY_A, fused_ternary_input_a.value().mesh_tensor()});
         run_args.tensor_args.insert({TP_TERNARY_B, fused_ternary_input_b.value().mesh_tensor()});
+    } else if (use_fused_residual) {
+        run_args.tensor_args.insert({TP_TERNARY_A, fused_ternary_input_a.value().mesh_tensor()});
+    }
+    if (use_fused_rmsnorm) {
+        run_args.tensor_args.insert({TP_NORM_W, norm_weight.value().mesh_tensor()});
     }
     for (uint32_t chunk = 0; chunk < output_tensors.size(); ++chunk) {
         run_args.tensor_args.insert({TensorParamName{output_param_name(chunk)}, output_tensors[chunk].mesh_tensor()});

@@ -64,6 +64,13 @@ void kernel_main() {
     const auto N_end_tile = get_arg(args::N_end_tile);
     const auto defer_write_k_block = get_arg(args::defer_write_k_block);
     const auto max_defer_write_k_block = get_arg(args::max_defer_write_k_block);
+#ifdef USE_HW_MCAST
+    const auto in0_mcast_x0 = get_arg(args::in0_mcast_x0);
+    const auto in0_mcast_y0 = get_arg(args::in0_mcast_y0);
+    const auto in0_mcast_x1 = get_arg(args::in0_mcast_x1);
+    const auto in0_mcast_y1 = get_arg(args::in0_mcast_y1);
+    const auto in0_mcast_num_dests = get_arg(args::in0_mcast_num_dests);
+#endif
 
 #ifdef FUSE_TERNARY
     const auto broadcast_ternary_b = get_arg(args::broadcast_ternary_b);
@@ -82,7 +89,12 @@ void kernel_main() {
 #ifdef FUSE_TERNARY
     const auto ternary_a_reader = TensorAccessor(tensor::ternary_a);
     const auto ternary_b_reader = TensorAccessor(tensor::ternary_b);
+#elif defined(FUSE_RESIDUAL)
+    const auto ternary_a_reader = TensorAccessor(tensor::ternary_a);
 #endif  // FUSE_TERNARY
+#ifdef FUSE_RMSNORM
+    const auto norm_w_reader = TensorAccessor(tensor::norm_w);
+#endif
 
     const TensorShape2D in0_shape(M_tiles, K_tiles, padded_M_tiles, padded_K_tiles);
 #ifdef MM_WINDOW_BLOCKS
@@ -126,6 +138,30 @@ void kernel_main() {
     // (a member getter cannot produce a constant expression).
     constexpr uint32_t ternary_a_tile_size = get_tile_size(dfb::ternary_a);
     constexpr uint32_t ternary_b_tile_size = get_tile_size(dfb::ternary_b);
+#elif defined(FUSE_RESIDUAL) && !defined(IS_OUTPUT_WRITER)
+    DataflowBuffer dfb_ternary_a(dfb::ternary_a);
+    constexpr uint32_t ternary_a_tile_size = get_tile_size(dfb::ternary_a);
+#endif
+#if defined(FUSE_RMSNORM) && !defined(IS_OUTPUT_WRITER)
+    DataflowBuffer dfb_norm_w(dfb::norm_w);
+    DataflowBuffer dfb_ones(dfb::ones);
+    {
+        constexpr uint32_t bf16_tb = 2048u;
+        dfb_norm_w.reserve_back(N_block_tiles);
+        dfb_ones.reserve_back(1);
+        uint32_t nw_l1 = dfb_norm_w.get_write_ptr();
+        for (uint32_t n_tile_id = N_start_tile; n_tile_id < N_end_tile; ++n_tile_id) {
+            noc.async_read(norm_w_reader, CoreLocalMem<uint32_t>(nw_l1), bf16_tb, {.page_id = n_tile_id}, {});
+            nw_l1 += bf16_tb;
+        }
+        volatile tt_l1_ptr uint32_t* ones_u32 = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(dfb_ones.get_write_ptr());
+        for (uint32_t k = 0; k < 512u; ++k) {
+            ones_u32[k] = 0x3F803F80u;
+        }
+        noc.async_read_barrier();
+        dfb_norm_w.push_back(N_block_tiles);
+        dfb_ones.push_back(1);
+    }
 #endif
 
 #ifdef FUSE_AG
@@ -205,6 +241,9 @@ void kernel_main() {
     uint32_t defer_write_n_tile = 0;
     uint32_t defer_write_n_tile_end = 0;
     bool defer_write = false;
+#if defined(USE_HW_MCAST) && !defined(DIRECT_DST)
+    bool in0_mcast_in_flight = false;
+#endif
 
     for (uint32_t m_block_iter = 0; m_block_iter < M_blocks_per_core; m_block_iter++) {
         uint32_t m_tile = M_start_tile + m_block_iter * M_block_tiles;
@@ -365,6 +404,47 @@ void kernel_main() {
                 // This frees sender to start next read earlier
                 dfb_in0.push_back(in0_block_num_tiles);
 
+#ifdef USE_HW_MCAST
+                if constexpr (is_injector_core) {
+                    in0_sender_semaphore.wait(in0_mcast_num_dests);
+                    in0_sender_semaphore.set(0);
+#if defined(ARCH_BLACKHOLE) && !defined(DIRECT_DST)
+                    if (in0_mcast_in_flight) {
+                        noc.async_writes_flushed();
+                        in0_mcast_in_flight = false;
+                    }
+#endif
+                    const MulticastEndpoint mcast_dst;
+                    noc.async_write_multicast(
+                        CoreLocalMem<uint32_t>(in0_start_address),
+                        mcast_dst,
+                        current_block_bytes,
+                        in0_mcast_num_dests,
+                        {},
+                        {.noc_x_start = in0_mcast_x0,
+                         .noc_y_start = in0_mcast_y0,
+                         .noc_x_end = in0_mcast_x1,
+                         .noc_y_end = in0_mcast_y1,
+                         .addr = in0_start_address},
+                        true);
+                    in0_valid_semaphore.relay_multicast(
+                        noc,
+                        in0_receiver_semaphore,
+                        in0_mcast_x0,
+                        in0_mcast_y0,
+                        in0_mcast_x1,
+                        in0_mcast_y1,
+                        in0_mcast_num_dests,
+                        false);
+#ifdef ARCH_BLACKHOLE
+#ifdef DIRECT_DST
+                    noc.async_writes_flushed();
+#else
+                    in0_mcast_in_flight = true;
+#endif
+#endif
+                }
+#else
                 if (!is_sink_core) {
                     in0_sender_semaphore.wait(1);
                     in0_sender_semaphore.set(0);
@@ -386,6 +466,7 @@ void kernel_main() {
 
                     in0_valid_semaphore.relay_unicast(noc, in0_receiver_semaphore, in0_dest_noc_x, in0_dest_noc_y);
                 }
+#endif
 #ifdef SRS_FUSE_OP_SIGNALER
                 if constexpr (is_output_writer) {
                     // Deferred-write path only (guarded by defer_write, which is false on the fused RS path).
@@ -428,6 +509,18 @@ void kernel_main() {
                 n_tile,
                 n_tile_end);
 #endif  // !IS_OUTPUT_WRITER
+#elif defined(FUSE_RESIDUAL)
+#ifndef IS_OUTPUT_WRITER
+            read_residual_block_sync<M_block_tiles, N_block_tiles>(
+                ternary_a_reader,
+                out_shape,
+                dfb_ternary_a,
+                ternary_a_tile_size,
+                m_tile,
+                m_tile_end,
+                n_tile,
+                n_tile_end);
+#endif  // !IS_OUTPUT_WRITER
 #endif
 
             k_forward = !k_forward;
@@ -442,9 +535,11 @@ void kernel_main() {
              * If this isn't the last output block, defer writing until the defer_k_write_block iteration
              * of the next output block.
              */
-#ifdef SRS_FUSE_OP_SIGNALER
-            // Fused RS path: write each block promptly
+#if defined(SRS_FUSE_OP_SIGNALER) || defined(DIRECT_DST)
+            // Fused RS or Direct-DST path: write each block promptly (granular row-by-row)
             defer_write = false;
+#elif defined(USE_HW_MCAST)
+            defer_write = !is_last_block;
 #else
             defer_write = !is_last_block;
             defer_write = defer_write && !is_injector_core;

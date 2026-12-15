@@ -38,6 +38,9 @@ struct MinimalMatmulParams {
     // Fused SwiGLU: the weight is a tile-pair-interleaved [gate|up] matrix of width 2N.
     // The op emits silu(gate) * up of width N (half the weight width) in a single matmul.
     bool fuse_swiglu = false;
+    bool fuse_rmsnorm = false;
+    float norm_eps = 1e-5f;
+    std::optional<tt::tt_metal::DataType> norm_output_dtype;
 };
 
 struct MinimalMatmulInputs {
@@ -51,6 +54,7 @@ struct MinimalMatmulInputs {
     // Fused addcmul: ternary_a + scalar * matmul_output * ternary_b
     std::optional<Tensor> fused_ternary_input_a;  // residual/base (broadcast like bias)
     std::optional<Tensor> fused_ternary_input_b;  // gate/multiplier (full MxN shape)
+    std::optional<Tensor> norm_weight;            // RMSNorm gamma [1, 1, 32, N] when fuse_rmsnorm=true
 };
 
 }  // namespace ttnn::experimental::prim

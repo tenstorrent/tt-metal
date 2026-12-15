@@ -1132,7 +1132,11 @@ static void apply_provided_mask_streaming(
     uint32_t mask_cb, uint32_t out_cb, uint32_t out_q_subblock, uint32_t active_Sk) {
     for (uint32_t row = 0; row < sbh; row++) {
         const uint32_t out_offset = (out_q_subblock * sbh + row) * out_stride;
+#ifdef BROADCAST_MASK_Q
+        const uint32_t mask_offset = 0;
+#else
         const uint32_t mask_offset = row * mask_stride;
+#endif
         l1_acc_tile_run(mask_cb, mask_offset, out_cb, out_offset, active_Sk);
     }
 }
@@ -1429,12 +1433,22 @@ static void sdpa_inner_loop_step(
         // non-causal attention with no mask at all (uses_lightweight_mask == false).
         // uses_lightweight_mask hoisted above the kt loop.
         if constexpr (use_provided_mask) {
-            // Dense user-provided mask: the full per-position mask, applied on every K chunk (no
-            // chunk skipping); the user mask defines the visible region. begin_mask_l1_accumulate
-            // reconfigs srcA to the mask format so block-float (bfp8/bfp4) masks decode correctly.
-            // The reader streams the mask one Q-tile-row at a time; wait for / pop just this
-            // subblock's row group so the wait overlaps the reader, and the mask front then sits at
-            // this subblock's first row (apply indexes it mask-base 0).
+#ifdef BROADCAST_MASK_Q
+            if (q_subblock == 0) {
+                CircularBuffer(cb_mask_in).wait_front(Sk_chunk_t);
+            }
+            begin_mask_l1_accumulate<true>(cb_qkt_im, cb_mask_in);
+            apply_provided_mask_streaming<qkt_subblock_h, KT_stride, Sk_chunk_t>(
+                cb_mask_in,
+                cb_qkt_im,
+                q_subblock,
+                active_Sk);
+            end_mask_l1_accumulate();
+            reconfig_data_format_srca(cb_mask_in, cb_qkt_im);
+            if (q_subblock + 1 == q_num_subblocks) {
+                CircularBuffer(cb_mask_in).pop_front(Sk_chunk_t);
+            }
+#else
             constexpr uint32_t mask_subblock_tiles = qkt_subblock_h * Sk_chunk_t;
             CircularBuffer(cb_mask_in).wait_front(mask_subblock_tiles);
             begin_mask_l1_accumulate<true>(cb_qkt_im, cb_mask_in);
@@ -1447,6 +1461,7 @@ static void sdpa_inner_loop_step(
             // Restore srcA to fp16 for the following max reduce / next-subblock Q@KT.
             reconfig_data_format_srca(cb_mask_in, cb_qkt_im);
             CircularBuffer(cb_mask_in).pop_front(mask_subblock_tiles);
+#endif
         } else if constexpr (uses_lightweight_mask) {
             // Lightweight stamp: causal and/or padding masks. Active for ring, causal non-ring, or
             // non-causal padded with a partial-tile mask (single-chip streaming partial-K case).

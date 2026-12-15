@@ -85,5 +85,161 @@ void bind_conv1d(nb::module_& mod) {
         nb::arg("slice_config") = nb::none(),
         nb::arg("return_output_dim") = false,
         nb::arg("return_weights_and_bias") = false);
+
+    ttnn::bind_function<"fused_glu_dwconv1d_silu">(
+        mod,
+        "Fused GLU + row_mask + depthwise Conv1d (k=9, pad=4) + SiLU for Conformer conv sublayer.",
+        &ttnn::fused_glu_dwconv1d_silu,
+        nb::arg("a"),
+        nb::arg("b"),
+        nb::arg("row_mask"),
+        nb::arg("dw_w"),
+        nb::arg("dw_b"),
+        nb::arg("shift_mats"),
+        nb::kw_only(),
+        nb::arg("output_dtype") = nb::none(),
+        nb::arg("memory_config") = nb::none());
+
+    ttnn::bind_function<"fused_subsampler_conv0_dw0">(
+        mod,
+        "Fused Subsampler conv0(3x3 s2) + SiLU + mask0 + dw0(3x3 s2) + mask1 directly from ROW_MAJOR mel.",
+        &ttnn::fused_subsampler_conv0_dw0,
+        nb::arg("mel"),
+        nb::arg("w0_b0"),
+        nb::arg("dw0_w"),
+        nb::arg("dw0_b"),
+        nb::arg("dw_shift_mats"),
+        nb::arg("sub_lens"),
+        nb::kw_only(),
+        nb::arg("output_dtype") = nb::none(),
+        nb::arg("memory_config") = nb::none());
+
+    ttnn::bind_function<"fused_subsampler_dw1">(
+        mod,
+        "Fused Subsampler mask1 + dw1(3x3 s2) + mask2 over [B, 896, 32, 256] TILE -> [B, 1, 7168, 256] TILE.",
+        &ttnn::fused_subsampler_dw1,
+        nb::arg("x_in"),
+        nb::arg("dw1_w"),
+        nb::arg("dw1_b"),
+        nb::arg("dw1_shift_mats"),
+        nb::arg("sub_lens"),
+        nb::kw_only(),
+        nb::arg("memory_config") = nb::none());
+
+    ttnn::bind_function<"fused_qkv_split_norm_rope">(
+        mod,
+        "Fused QKV head split + QK RMSNorm + Interleaved Llama RoPE returning (qr, kr, v). If k_in is provided, qkv=q_in [B,H,Tp,hd] and V is skipped.",
+        &ttnn::fused_qkv_split_norm_rope,
+        nb::arg("qkv"),
+        nb::arg("q_norm_w"),
+        nb::arg("k_norm_w"),
+        nb::arg("cos"),
+        nb::arg("sin"),
+        nb::arg("trans_mat"),
+        nb::kw_only(),
+        nb::arg("num_heads") = 8,
+        nb::arg("eps") = 1e-5f,
+        nb::arg("output_dtype") = nb::none(),
+        nb::arg("memory_config") = nb::none(),
+        nb::arg("k_in") = nb::none());
+
+    ttnn::bind_function<"fused_rmsnorm">(
+        mod,
+        "Single-pass L1 FP32 RMSNorm with direct BFP8 or BF16 output.",
+        &ttnn::fused_rmsnorm,
+        nb::arg("x"),
+        nb::arg("weight"),
+        nb::kw_only(),
+        nb::arg("eps") = 1e-5f,
+        nb::arg("output_dtype") = nb::none(),
+        nb::arg("memory_config") = nb::none());
+
+    ttnn::bind_function<"fused_cross_kv_norm_fill">(
+        mod,
+        "Fused Cross-KV split + K-RMSNorm + BFP8 paged cache fill directly into k_pool and v_pool.",
+        &ttnn::fused_cross_kv_norm_fill,
+        nb::arg("ckv"),
+        nb::arg("k_norm_w"),
+        nb::arg("bidx"),
+        nb::arg("k_pool"),
+        nb::arg("v_pool"),
+        nb::kw_only(),
+        nb::arg("num_heads") = 8,
+        nb::arg("eps") = 1e-5f,
+        nb::arg("blocks_per_chunk") = 0);
+
+    ttnn::bind_function<"fused_dec_concat_heads">(
+        mod,
+        "Fused Decoder concat heads [1, B_dec, H, hd] L1 TILE -> [1, 1, B_dec, H*hd] L1 TILE.",
+        &ttnn::fused_dec_concat_heads,
+        nb::arg("x"),
+        nb::kw_only(),
+        nb::arg("num_heads") = 8,
+        nb::arg("memory_config") = nb::none());
+
+    ttnn::bind_function<"fused_dec_tiled_argmax">(
+        mod,
+        "Fused Decoder tiled argmax [1, 1, B_dec, V] TILE BF16 -> out_tok [1, 1, B_dec] uint32 in-place.",
+        &ttnn::fused_dec_tiled_argmax,
+        nb::arg("logits"),
+        nb::arg("out_tok"));
+
+    ttnn::bind_function<"fused_dec_self_qkv_norm_rope">(
+        mod,
+        "Fused Decoder Self-Attn QKV head gather + Q/K RMSNorm + Llama RoPE (+ optional direct KV-pool write).",
+        &ttnn::fused_dec_self_qkv_norm_rope,
+        nb::arg("q_lin"),
+        nb::arg("k_lin"),
+        nb::arg("v_lin"),
+        nb::arg("q_norm_w"),
+        nb::arg("k_norm_w"),
+        nb::arg("pos_i32"),
+        nb::arg("cos_tab"),
+        nb::arg("sin_tab"),
+        nb::arg("trans_mat"),
+        nb::arg("q_mem"),
+        nb::kw_only(),
+        nb::arg("num_heads") = 8,
+        nb::arg("num_kv_heads") = 4,
+        nb::arg("eps") = 1e-5f,
+        nb::arg("k_pool") = nb::none(),
+        nb::arg("v_pool") = nb::none(),
+        nb::arg("blocks_per_user") = 0,
+        nb::arg("slot_idx") = nb::none());
+
+    ttnn::bind_function<"fused_dec_cross_q_norm">(
+        mod,
+        "Fused Decoder Cross-Attn Q head gather + RMSNorm -> HEIGHT-sharded cq_s.",
+        &ttnn::fused_dec_cross_q_norm,
+        nb::arg("cq_lin"),
+        nb::arg("cq_norm_w"),
+        nb::arg("q_mem"),
+        nb::kw_only(),
+        nb::arg("num_heads") = 8,
+        nb::arg("eps") = 1e-5f);
+
+    ttnn::bind_function<"fused_subsampler_repack">(
+        mod,
+        "Fused Subsampler tiled repack [B, 1, Tp*16, 256] -> [B, 1, Tp, 4096] with valid-len zeroing.",
+        &ttnn::fused_subsampler_repack,
+        nb::arg("x"),
+        nb::arg("sub_lens"),
+        nb::kw_only(),
+        nb::arg("Tp") = 448,
+        nb::arg("memory_config") = nb::none());
+
+    ttnn::bind_function<"fused_dec_cross_sdpa">(
+        mod,
+        "Fused Decoder Cross-Attention SDPA with dual-NOC parallel K/V streaming (zero page table!).",
+        &ttnn::fused_dec_cross_sdpa,
+        nb::arg("q"),
+        nb::arg("k_pool"),
+        nb::arg("v_pool"),
+        nb::arg("slot_idx"),
+        nb::arg("valid_pos"),
+        nb::kw_only(),
+        nb::arg("blocks_per_chunk") = 14,
+        nb::arg("scale") = 0.08838834764831845f,
+        nb::arg("memory_config") = nb::none());
 }
 }  // namespace ttnn::operations::conv::conv1d

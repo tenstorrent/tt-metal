@@ -361,6 +361,8 @@ ProgramDescriptor SDPAOperation::SDPAProgramFactory::create_descriptor(
     const bool use_provided_mask = attn_mask.has_value();
     const bool broadcast_provided_mask_batch = use_provided_mask ? (attn_mask.value().logical_shape()[0] == 1) : false;
     const bool broadcast_provided_mask_heads = use_provided_mask ? (attn_mask.value().logical_shape()[1] == 1) : false;
+    const bool broadcast_provided_mask_q =
+        use_provided_mask ? (attn_mask.value().logical_shape()[2] == TILE_HEIGHT && Sq > TILE_HEIGHT) : false;
     // Windowed mode synthesizes the mask in the writer; the compute consumes it through the provided-mask
     // path even though there is no attn_mask tensor (and the reader does not read one).
     const bool compute_use_provided_mask = use_provided_mask || is_windowed;
@@ -504,7 +506,7 @@ ProgramDescriptor SDPAOperation::SDPAProgramFactory::create_descriptor(
     uint32_t v_tiles = Sk_chunk_t * vDHt * 2;  // double buffer
     uint32_t mask_tiles = lightweight_mask
                               ? lightweight_mask_tile_count(is_causal, has_sliding_window, lw_partial_active)
-                              : Sq_chunk_t * Sk_chunk_t * 2;  // double buffer
+                              : (broadcast_provided_mask_q ? Sk_chunk_t * 2 : Sq_chunk_t * Sk_chunk_t * 2);  // double buffer
     uint32_t qk_tiles = Sq_chunk_t * Sk_chunk_t;
     uint32_t out_im_tiles = Sq_chunk_t * vDHt;
     uint32_t out0_t = Sq_chunk_t * vDHt;  // finalized below once out_out_subblock_h is known
@@ -756,6 +758,9 @@ ProgramDescriptor SDPAOperation::SDPAProgramFactory::create_descriptor(
     defines_map["DHT_GRANULARITY"] = std::to_string(dht_granularity);
     defines_map["REDUCE_GRANULARITY"] = std::to_string(reduce_granularity);
     defines_map["EXP_APPROX_MODE"] = std::to_string(exp_approx_mode);
+    if (broadcast_provided_mask_q) {
+        defines_map["BROADCAST_MASK_Q"] = "1";
+    }
     log_debug(tt::LogOp, "use_zigzag_balancing: {}", use_zigzag_balancing);
 
     KernelDescriptor::Defines defines(defines_map.begin(), defines_map.end());

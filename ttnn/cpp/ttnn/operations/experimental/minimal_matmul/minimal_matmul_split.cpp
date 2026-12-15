@@ -25,20 +25,28 @@ std::vector<ttnn::Tensor> minimal_matmul_split(
     const std::optional<MemoryConfig>& memory_config,
     std::optional<const DataType> dtype,
     std::optional<DeviceComputeKernelConfig> compute_kernel_config,
-    bool fuse_swiglu) {
-    // Validate chunks
-    TT_FATAL(chunks >= 1, "minimal_matmul_split requires chunks >= 1, got chunks={}", chunks);
+    bool fuse_swiglu,
+    const std::optional<ttnn::Tensor>& residual_tensor,
+    const std::optional<ttnn::Tensor>& norm_weight,
+    float norm_eps,
+    std::optional<const DataType> norm_output_dtype) {
+    const bool fuse_rmsnorm = norm_weight.has_value();
+    const int32_t eff_chunks = fuse_rmsnorm ? 1 : chunks;
+    const int32_t eff_dim = fuse_rmsnorm ? -1 : dim;
 
-    // Validate dim
-    TT_FATAL(dim == -1, "minimal_matmul_split currently only supports dim=-1, got dim={}", dim);
+    // Validate chunks
+    TT_FATAL(eff_chunks >= 1, "minimal_matmul_split requires chunks >= 1, got chunks={}", eff_chunks);
+
+    // Validate dim: -1 for standard split, or dim < -1 (-H) for fused split-heads [B, H, Tp, N/(chunks*H)]
+    TT_FATAL(eff_dim <= -1, "minimal_matmul_split currently only supports dim<=-1, got dim={}", eff_dim);
 
     // Validate that N is divisible by chunks
     const auto& weight_shape = weight_tensor.logical_shape();
     const uint32_t N = weight_shape[-1];
-    TT_FATAL(N % chunks == 0, "Output width N={} must be divisible by chunks={}", N, chunks);
+    TT_FATAL(N % eff_chunks == 0, "Output width N={} must be divisible by chunks={}", N, eff_chunks);
 
     // Validate that each chunk is tile-aligned (N/chunks must be multiple of TILE_WIDTH=32)
-    const uint32_t N_per_chunk = N / chunks;
+    const uint32_t N_per_chunk = N / eff_chunks;
     TT_FATAL(
         N_per_chunk % tt::constants::TILE_WIDTH == 0,
         "Each chunk size N/chunks={} must be a multiple of TILE_WIDTH={}",
@@ -55,12 +63,17 @@ std::vector<ttnn::Tensor> minimal_matmul_split(
         memory_config,
         dtype,
         compute_kernel_config,
-        chunks,
-        dim,
+        eff_chunks,
+        eff_dim,
         /*fused_ternary_scalar=*/std::nullopt,
-        /*fused_ternary_input_a=*/std::nullopt,
+        /*fused_ternary_input_a=*/residual_tensor,
         /*fused_ternary_input_b=*/std::nullopt,
-        fuse_swiglu);
+        fuse_swiglu,
+        /*optional_input_tensor=*/std::nullopt,
+        fuse_rmsnorm,
+        norm_weight,
+        norm_eps,
+        norm_output_dtype);
 }
 
 }  // namespace ttnn::experimental

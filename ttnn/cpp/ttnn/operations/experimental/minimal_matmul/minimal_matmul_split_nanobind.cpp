@@ -124,7 +124,11 @@ void bind_minimal_matmul_split(nb::module_& mod) {
         nb::arg("memory_config") = nb::none(),
         nb::arg("dtype") = nb::none(),
         nb::arg("compute_kernel_config") = nb::none(),
-        nb::arg("fuse_swiglu") = false);
+        nb::arg("fuse_swiglu") = false,
+        nb::arg("residual_tensor") = nb::none(),
+        nb::arg("norm_weight") = nb::none(),
+        nb::arg("norm_eps") = 1e-5f,
+        nb::arg("norm_output_dtype") = nb::none());
 }
 
 }  // namespace ttnn::operations::experimental::minimal_matmul::detail

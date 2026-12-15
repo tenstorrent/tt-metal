@@ -166,7 +166,9 @@ void SDPAOperation::validate_on_program_cache_miss(const SDPAParams& attrs, cons
             TT_FATAL(
                 mask_shape[1] == 1 || mask_shape[1] == q_shape[1],
                 "Mask num_heads must either be 1 (to be broadcasted across all heads) or must match Q heads dimension");
-            TT_FATAL(mask_shape[2] == q_shape[2], "Mask sequence length must match Q sequence length");
+            TT_FATAL(
+                mask_shape[2] == q_shape[2] || mask_shape[2] == tt::constants::TILE_HEIGHT,
+                "Mask sequence length must match Q sequence length or be TILE_HEIGHT (32) for Q-broadcast");
             TT_FATAL(mask_shape[3] == k_shape[2], "Mask sequence length must match K sequence length");
         }
 
