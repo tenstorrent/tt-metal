@@ -65,11 +65,13 @@ def local_ids(ids, lo, per):
     return torch.where((ids >= lo) & (ids < lo + per), ids - lo, torch.full_like(ids, per))
 
 
-def selector_lockstep(ranks, hid, anchors, k, read=True):
-    """proposals torch [B, k] from HID with the tp ranks' vocab shards (see the module docstring); ``read=False``: the device words [1, 1, 1, 32] of the walk instead."""
+def selector_lockstep(ranks, hid, anchors, k, read=True, rows=None):
+    """proposals torch [B, k] from HID with the tp ranks' vocab shards (see the module docstring); ``read=False``: the device words [1, 1, 1, 32] of the walk instead; ``rows``: the selected rows [1, 1, B k, hidden]
+    when the caller already has them (the mesh drafter's persistent ``rows[k]``: ``hid`` is then unused)."""
     r0 = ranks[0]
     cfg, B = r0.cfg, r0.lanes
-    rows = r0.select_rows(hid, k)
+    if rows is None:
+        rows = r0.select_rows(hid, k)
     n = B * k
     vals_all, ids_all = [], []
     for r in ranks:

@@ -9,8 +9,8 @@
 is the split one (per-chip top-16 read, host merge, per-chip codebook rows, device words): everything the SPMD drafter runs except the mesh calls. ``--mode spmd1``: tp 1, ONE rank object on the 1 x 1 MESH device of the simulator
 (``place.Mesh``: ``PerDevice`` uploads, replicated tensors, SPMD ops, no all-reduce). ``--mode mesh4`` (SILICON, the first cell of ``ke_ge4_window.sh``: the REAL 1 x 4 ring, tp 4 fixture): ONE SPMD rank object
 on the 4 chips, ``ttnn.all_reduce`` on the ring, per-chip top-16 read; the reference is a ``LockstepDrafter`` whose 4 ranks are replicated on every chip (each chip runs the whole lockstep), gates: hidden PCC >= 0.999
-(the ring all-reduce adds in another order than the lockstep sum: not bit-equal) and the SELECTOR bit-equal on one shared hidden (the reference's ``selector_lockstep`` fed the mesh drafter's hidden gives the mesh drafter's
-proposals); the plain ref-vs-mesh proposals fraction is reported only (the random fixture's scores are near-tied: isolated flips). ``--mock``: a MOCK 1 x 4 cluster, host API only. Reference in all modes: ``LockstepDrafter`` built the stock way (``shard_weights`` per rank, ``selector_lockstep``).
+(the ring all-reduce adds in another order than the lockstep sum: not bit-equal) and the SELECTOR bit-equal on one shared hidden (the reference's ``selector_lockstep`` fed the mesh drafter's selected rows gives the mesh drafter's
+proposals; with --trace the hidden is judged on those rows); the plain ref-vs-mesh proposals fraction is reported only (the random fixture's scores are near-tied: isolated flips). ``--mock``: a MOCK 1 x 4 cluster, host API only. Reference in all modes: ``LockstepDrafter`` built the stock way (``shard_weights`` per rank, ``selector_lockstep``).
 Same lanes / rounds as ``drafter_sim_check`` (first draft without taps, random ADV, K cycling 7 / 3 / 5 / 4, one dead lane round, a cold lane at position 40, slot-list taps on even rounds); per round the proposals must be EQUAL
 and the block hidden BIT-EQUAL, DLEN equal. One SUMMARY line, exit 0 iff all rounds pass."""
 
@@ -44,6 +44,11 @@ def main(argv=None):
         "--trace",
         action="store_true",
         help="MeshDrafter(trace=True): the sim refuses the capture, the stages must fall back to eager and say so",
+    )
+    ap.add_argument(
+        "--persistent-taps",
+        action="store_true",
+        help="the five tap slots are allocated once and rewritten in place every round (the K-G form; implied by --trace: a trace captures their addresses)",
     )
     ap.add_argument(
         "--mock",
@@ -96,6 +101,7 @@ def main(argv=None):
     p = list(start)
     rng = np.random.default_rng(5)
     bad, res = [], []
+    slots = None
     ks = [a.k] if a.k else [7, 3, 5, 4, 7, 5]
     for rnd in range(a.rounds):
         k = ks[rnd % len(ks)]
@@ -117,7 +123,21 @@ def main(argv=None):
                 device=dev,
                 memory_config=ttnn.DRAM_MEMORY_CONFIG,
             )
-            if rnd % 2 == 0:
+            if a.trace or a.persistent_taps:
+                if slots is None:
+                    slots = [mk(rows[j], (1, 1, B * LANE_ROWS, CFG_.hidden)) for j in range(CFG_.ntaps)]
+                else:
+                    for j, sl in enumerate(slots):
+                        ttnn.copy_host_to_device_tensor(
+                            ttnn.from_torch(
+                                rows[j].reshape(1, 1, B * LANE_ROWS, CFG_.hidden).contiguous(),
+                                dtype=ttnn.bfloat16,
+                                layout=ttnn.TILE_LAYOUT,
+                            ),
+                            sl,
+                        )
+                tap_dev = slots
+            elif rnd % 2 == 0:
                 tap_dev = [mk(rows[j], (1, 1, B * LANE_ROWS, CFG_.hidden)) for j in range(CFG_.ntaps)]
             else:
                 tap_dev = mk(rows, (CFG_.ntaps, 1, B * LANE_ROWS, CFG_.hidden))
@@ -132,14 +152,24 @@ def main(argv=None):
             eq = hid_eq = True
         elif a.mode == "mesh4":
             # the block is not bit-equal (the ring all-reduce adds in another order): hidden PCC >= 0.999. The proposals of the two drafters then differ at near-tied scores of the random fixture
-            # (isolated flips that cascade through the walk; informational: ``prop_frac``). The SELECTOR (per-chip top-16, host merge, codebook rows + their all-reduce, walk) is judged on ONE shared hidden:
-            # the reference's selector fed the mesh drafter's own hidden must give the mesh drafter's proposals BIT-EQUAL (the codebook all-reduce adds zero rows: exact in any order).
-            pcc = float(torch.corrcoef(torch.stack([h_r.float().flatten(), h_m.float().flatten()]))[0, 1])
-            hid_eq = pcc >= 0.999
-            sel = np.asarray(selector_lockstep(ref.ranks, mesh.last_hid, x_next, k))
+            # (isolated flips that cascade through the walk; informational: ``prop_frac``). The SELECTOR (per-chip top-16, host merge, codebook rows + their all-reduce, walk) is judged on ONE shared input:
+            # the reference's selector fed the mesh drafter's own selected rows must give the mesh drafter's proposals BIT-EQUAL (the codebook all-reduce adds zero rows: exact in any order).
+            # With --trace the full hidden ``last_hid`` is an intermediate of trace A (its buffer may be reused by trace B's replay: G-E4 smoke attempt 4 read junk there while the proposals were right), so the
+            # hidden is judged on ``rows[k]`` (the persistent selected rows B reads: exactly what the production round consumes) and ``last_hid`` is informational.
+            def pcc_of(x, y):
+                return float(torch.corrcoef(torch.stack([x.float().flatten(), y.float().flatten()]))[0, 1])
+
+            r0 = ref.ranks[0]
+            pcc_hid = pcc_of(h_r, h_m)
+            pcc_rows = pcc_of(r0.place.read(r0.select_rows(ref.last_hid, k)), mesh.ranks[0].place.read(mesh.rows[k]))
+            hid_eq = pcc_rows >= 0.999 and (pcc_hid >= 0.999 or a.trace)
+            sel = np.asarray(selector_lockstep(ref.ranks, None, x_next, k, rows=mesh.rows[k]))
             eq = bool((sel[live] == dm_[live]).all())
             prop_frac = float((dr_[live] == dm_[live]).mean())
-            extra = f" hidden_pcc={pcc:.5f} selector_bit_equal_on_shared_hidden={eq} ref_vs_mesh_proposals_equal_frac={prop_frac:.3f}"
+            extra = (
+                f" hidden_pcc={pcc_hid:.5f} rows_pcc={pcc_rows:.5f} selector_bit_equal_on_shared_rows={eq}"
+                f" ref_vs_mesh_proposals_equal_frac={prop_frac:.3f}"
+            )
         else:
             eq = bool((dr_[live] == dm_[live]).all())
             hid_eq = bool(torch.equal(h_r, h_m))
