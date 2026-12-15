@@ -75,7 +75,8 @@ using tt::tt_metal::CoreCoord;
 struct SvcSeats {
     std::vector<std::unique_ptr<ds::Client>> clients;
     std::shared_ptr<tt::tt_metal::distributed::MeshBuffer> pages;
-    std::vector<ds::DeviceSeat> seat;
+    // Same logical receivers, but DRISC slot addresses and seat coordinates are per chip.
+    std::vector<std::vector<ds::DeviceSeat>> seats;
     std::vector<uint32_t> page_addr;
     uint32_t persist_addr = 0;  // per-SvcSeats 64B Tensix-only persist line [call_base, seq], zeroed at attach
 };
@@ -133,11 +134,12 @@ std::shared_ptr<SvcSeats> svc_seats_for(
     // Never erase prior SvcSeats entries on this mesh while it is open: cached programs in TTNN's Program Cache
     // still reference their DRISC slot, h->pages control page, and persist_addr until MeshDevice::close().
     const auto devices = mesh_device.get_devices();
-    TT_FATAL(
-        mesh_device.num_devices() == 1 && devices.size() == 1,
-        "flat svc_gu: expected single local chip, got num_devices={} local={}",
-        mesh_device.num_devices(),
-        devices.size());
+    TT_FATAL(!devices.empty() && devices.size() == mesh_device.num_devices(), "svc_gu requires a local mesh");
+    rlimit limit{};
+    if (::getrlimit(RLIMIT_NOFILE, &limit) == 0 && limit.rlim_cur < limit.rlim_max) {
+        limit.rlim_cur = std::min(limit.rlim_max, std::max<rlim_t>(limit.rlim_cur, 65536));
+        ::setrlimit(RLIMIT_NOFILE, &limit);
+    }
 
     std::vector<std::vector<uint32_t>> in_bank(banks);
     for (uint32_t d = 0; d < lead_cores.size(); ++d) {
@@ -181,62 +183,65 @@ std::shared_ptr<SvcSeats> svc_seats_for(
         }
     }
     uint32_t next_spare = 0;
-    h->seat.resize(lead_cores.size());
+    h->seats.reserve(devices.size());
     h->page_addr.resize(lead_cores.size());
     auto& cluster = ds::metal_umd_cluster();
     std::vector<uint32_t> all_banks(banks);
     for (uint32_t b = 0; b < banks; ++b) {
         all_banks[b] = b;
     }
-    auto* dev = devices.front();
-    for (uint32_t c = 0; c < C; ++c) {
-        std::map<std::pair<uint32_t, uint32_t>, std::pair<CoreCoord, int>> who;
-        for (uint32_t b = 0; b < banks; ++b) {
-            for (uint32_t noc = 0; noc < 2; ++noc) {
-                const uint32_t i = 2 * c + noc;
-                if (i < in_bank[b].size()) {
-                    who[{b, noc}] = {lead_cores[in_bank[b][i]], int(in_bank[b][i])};
-                } else {
-                    who[{b, noc}] = {spare.at(next_spare++), -1};
+    for (auto* dev : devices) {
+        auto& seats = h->seats.emplace_back(lead_cores.size());
+        next_spare = 0;
+        for (uint32_t c = 0; c < C; ++c) {
+            std::map<std::pair<uint32_t, uint32_t>, std::pair<CoreCoord, int>> who;
+            for (uint32_t b = 0; b < banks; ++b) {
+                for (uint32_t noc = 0; noc < 2; ++noc) {
+                    const uint32_t i = 2 * c + noc;
+                    if (i < in_bank[b].size()) {
+                        who[{b, noc}] = {lead_cores[in_bank[b][i]], int(in_bank[b][i])};
+                    } else {
+                        who[{b, noc}] = {spare.at(next_spare++), -1};
+                    }
                 }
             }
-        }
-        auto page = [&](uint32_t bank, uint32_t noc) -> std::optional<ds::DeviceControlPage> {
-            const auto v = mesh_device.worker_core_from_logical_core(who.at({bank, noc}).first);
-            return ds::DeviceControlPage{base + 64ull * c, static_cast<uint32_t>((v.y << 6) | v.x)};
-        };
-        const char* no_mpfe = std::getenv("FLAT_SVC_NO_MPFE");
-        ds::MpfeWeights mpfe_weights = (no_mpfe != nullptr && std::strtoul(no_mpfe, nullptr, 0) != 0u)
-                                           ? ds::MpfeWeights{0, 0, 0}
-                                           : (y_row_major ? ds::MpfeWeights{1, 0, 2} : ds::MpfeWeights{1, 0, 0});
-        if (const char* mpfe_env = std::getenv("FLAT_SVC_MPFE"); mpfe_env != nullptr && *mpfe_env != '\0') {
-            unsigned int w0 = 0, w1 = 0, w2 = 0;
-            if (std::sscanf(mpfe_env, "%u,%u,%u", &w0, &w1, &w2) >= 2) {
-                mpfe_weights =
-                    ds::MpfeWeights{static_cast<uint8_t>(w0), static_cast<uint8_t>(w1), static_cast<uint8_t>(w2)};
+            auto page = [&](uint32_t bank, uint32_t noc) -> std::optional<ds::DeviceControlPage> {
+                const auto v = dev->worker_core_from_logical_core(who.at({bank, noc}).first);
+                return ds::DeviceControlPage{base + 64ull * c, static_cast<uint32_t>((v.y << 6) | v.x)};
+            };
+            const char* no_mpfe = std::getenv("FLAT_SVC_NO_MPFE");
+            ds::MpfeWeights mpfe_weights = (no_mpfe != nullptr && std::strtoul(no_mpfe, nullptr, 0) != 0u)
+                                               ? ds::MpfeWeights{0, 0, 0}
+                                               : (y_row_major ? ds::MpfeWeights{1, 0, 2} : ds::MpfeWeights{1, 0, 0});
+            if (const char* mpfe_env = std::getenv("FLAT_SVC_MPFE"); mpfe_env != nullptr && *mpfe_env != '\0') {
+                unsigned int w0 = 0, w1 = 0, w2 = 0;
+                if (std::sscanf(mpfe_env, "%u,%u,%u", &w0, &w1, &w2) >= 2) {
+                    mpfe_weights =
+                        ds::MpfeWeights{static_cast<uint8_t>(w0), static_cast<uint8_t>(w1), static_cast<uint8_t>(w2)};
+                }
             }
-        }
-        h->clients.push_back(
-            std::make_unique<ds::Client>(cluster, dev->id(), all_banks, ds::IssuePath::Window, mpfe_weights, page));
-        if (c == 0) {
-            std::string line = fmt::format(
-                "svc_gu chip={} weights={{{},{},{}}} mpfe_status:",
-                dev->id(),
-                mpfe_weights[0],
-                mpfe_weights[1],
-                mpfe_weights[2]);
-            for (uint32_t b = 0; b < banks; ++b) {
-                const auto st = h->clients.back()->seat(b, 1).mpfe_status();
-                line += fmt::format(" b{}=({:#x},{:#x},{:#x})", b, st[0], st[1], st[2]);
+            h->clients.push_back(
+                std::make_unique<ds::Client>(cluster, dev->id(), all_banks, ds::IssuePath::Window, mpfe_weights, page));
+            if (c == 0) {
+                std::string line = fmt::format(
+                    "svc_gu chip={} weights={{{},{},{}}} mpfe_status:",
+                    dev->id(),
+                    mpfe_weights[0],
+                    mpfe_weights[1],
+                    mpfe_weights[2]);
+                for (uint32_t b = 0; b < banks; ++b) {
+                    const auto st = h->clients.back()->seat(b, 1).mpfe_status();
+                    line += fmt::format(" b{}=({:#x},{:#x},{:#x})", b, st[0], st[1], st[2]);
+                }
+                log_info(tt::LogMetal, "{}", line);
             }
-            log_info(tt::LogMetal, "{}", line);
-        }
-        for (const auto& [bn, cd] : who) {
-            if (cd.second < 0) {
-                continue;
+            for (const auto& [bn, cd] : who) {
+                if (cd.second < 0) {
+                    continue;
+                }
+                seats[cd.second] = h->clients.back()->seat(bn.first, bn.second).device_seat();
+                h->page_addr[cd.second] = base + 64 * c;
             }
-            h->seat[cd.second] = h->clients.back()->seat(bn.first, bn.second).device_seat();
-            h->page_addr[cd.second] = base + 64 * c;
         }
     }
 
@@ -451,7 +456,8 @@ FlatProgramHandles add_flat_routed_expert_program(
     const FlatRoutedExpertConfig& cfg,
     const FlatRoutedExpertPlan& p,
     const FlatRoutedExpertInputs& t,
-    ttsl::optional_reference<const tt::tt_metal::MeshTensor> y_table) {
+    ttsl::optional_reference<const tt::tt_metal::MeshTensor> y_table,
+    uint32_t mesh_index) {
     using namespace tt::tt_metal;
     auto* device = &mesh_device;
     FlatProgramHandles sv;
@@ -1178,6 +1184,10 @@ FlatProgramHandles add_flat_routed_expert_program(
                 }
             }
             auto svc = svc_seats_for(mesh_device, p.gate_up_cores, lead_cores, lead_bank, n_slots, RG, cfg.y_row_major);
+            TT_FATAL(cfg.y_l1 || mesh_device.num_devices() == 1,
+                     "svc_gu on a mesh requires per-chip combine descriptors");
+            const auto& seats = svc->seats.at(mesh_index);
+            const auto* svc_dev = mesh_device.get_devices().at(mesh_index);
             const uint32_t staging = svc_staging_for(mesh_device);
             const uint32_t fan = bench_env_u32("FLAT_SVC_GU_FAN", 0u);
             const uint32_t dma_cap = bench_env_u32("FLAT_SVC_GU_DMA_CAP", 2u);
@@ -1190,7 +1200,7 @@ FlatProgramHandles add_flat_routed_expert_program(
                 p.gate_up_weight_ring_blocks,
                 p.gate_up_k_blocks);
             auto xy_of = [&](uint32_t ci) {
-                const auto v = phys(p.gate_up_cores[ci]);
+                const auto v = svc_dev->worker_core_from_logical_core(p.gate_up_cores[ci]);
                 return static_cast<uint32_t>((v.y << 6) | v.x);
             };
             std::map<uint32_t, uint32_t> client_of;
@@ -1204,7 +1214,7 @@ FlatProgramHandles add_flat_routed_expert_program(
                     const uint32_t lead_j = (j < half) ? 0u : half;
                     const uint32_t r_in_seat = j - lead_j;
                     const uint32_t c = client_of.at(p.gate_up_core_index(r, lead_j));
-                    const auto& st = svc->seat[c];
+                    const auto& st = seats[c];
                     std::vector<uint32_t> sa = {
                         st.drisc_x,
                         st.drisc_y,

@@ -93,7 +93,8 @@ FlatProgramHandles add_flat_routed_expert_program(
     const FlatRoutedExpertConfig& cfg,
     const FlatRoutedExpertPlan& p,
     const FlatRoutedExpertInputs& t,
-    ttsl::optional_reference<const tt::tt_metal::MeshTensor> y_table = std::nullopt);
+    ttsl::optional_reference<const tt::tt_metal::MeshTensor> y_table = std::nullopt,
+    uint32_t mesh_index = 0);
 
 // `cfg` for a combine overlap: row-major bf16 y, the report args after the writers' own (cmb_rt), cumulative
 // counts in slot order without a go handshake; `y_l1`: the writers hand rows to the combine's L1 instead of DRAM.
