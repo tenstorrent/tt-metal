@@ -1,0 +1,48 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+#
+# SPDX-License-Identifier: Apache-2.0
+
+"""HuggingFace safetensors format built on ``ttml.formats`` and ``ttml.distributed_checkpointing``'s public API.
+
+Models declare their HuggingFace conversion spec as a ``@classmethod`` ``Model.hf_spec(config, parameter_names=None)``
+returning an :class:`HfSpec`; this package owns writing HuggingFace model directories from live models (:func:`export`)
+or offline from DCP checkpoints (:func:`export_from_checkpoint`).
+"""
+
+from ._spec import (
+    HF_DTYPE_NAMES,
+    HF_FLOAT_DTYPES,
+    ConfigPatcher,
+    HfSpec,
+    HfSpecLike,
+    HfSpecProvider,
+    check_fused_layout,
+    sync_rope_config,
+    sync_tie_word_embeddings,
+)
+from ._writer import (
+    HF_CONFIG_FILES,
+    WEIGHTS_INDEX_NAME,
+    WEIGHTS_NAME,
+    export,
+    export_from_checkpoint,
+    write,
+)
+
+__all__ = [
+    "ConfigPatcher",
+    "HF_CONFIG_FILES",
+    "HF_DTYPE_NAMES",
+    "HF_FLOAT_DTYPES",
+    "HfSpec",
+    "HfSpecLike",
+    "HfSpecProvider",
+    "WEIGHTS_INDEX_NAME",
+    "WEIGHTS_NAME",
+    "check_fused_layout",
+    "export",
+    "export_from_checkpoint",
+    "sync_rope_config",
+    "sync_tie_word_embeddings",
+    "write",
+]

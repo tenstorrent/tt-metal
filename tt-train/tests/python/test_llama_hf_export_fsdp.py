@@ -27,7 +27,7 @@ from llama_safetensors_helpers import (
     write_hf_checkpoint,
 )
 from ttml.common.utils import build_causal_mask
-from ttml.distributed_checkpointing.formats import hf
+from ttml.formats import hf
 from ttml.fsdp import _ShardedState
 from ttml.models.llama import Llama, load_from_safetensors
 
@@ -68,7 +68,7 @@ def test_fsdp_fp32_gathered_model_refuses_until_resharded_then_exports_fp32(fsdp
     assert_same_tensors(read_safetensors_dir(export), hf_expected)
 
     dcp.save(str(tmp_path / "ckpt"), model=model)
-    offline = hf.export_from_checkpoint(tmp_path / "ckpt", model.config, tmp_path / "offline")
+    offline = hf.export_from_checkpoint(tmp_path / "ckpt", (Llama, model.config), tmp_path / "offline")
     assert_same_tensors(read_safetensors_dir(offline), hf_expected)
 
 
@@ -84,5 +84,5 @@ def test_fsdp_bf16_model_and_checkpoint_export_bit_for_bit(fsdp_mesh, tmp_path):
     assert_same_tensors(read_safetensors_dir(hf.export(model, tmp_path / "export")), hf_expected)
 
     dcp.save(str(tmp_path / "ckpt"), model=model)
-    offline = hf.export_from_checkpoint(tmp_path / "ckpt", model.config, tmp_path / "offline")
+    offline = hf.export_from_checkpoint(tmp_path / "ckpt", (Llama, model.config), tmp_path / "offline")
     assert_same_tensors(read_safetensors_dir(offline), hf_expected)

@@ -871,9 +871,9 @@ def test_yield_aliases_releases_array_reference_before_next_yield():
     assert ref() is None
 
 
-def test_iter_canonical_default_order_is_sorted_and_preserve_order_is_opt_in(tmp_path, monkeypatch):
+def test_iter_canonical_default_order_is_sorted_and_preserve_order_is_opt_in(tmp_path, monkeypatch, expect_error):
     """Public ``iter_canonical`` keeps deterministic sorted key order even when ``names`` is a set or reversed list;
-    ``preserve_order=True`` on the internal helpers streams in ``names`` order and releases each array before the next.
+    ``preserve_order=True`` streams in ``names`` order, rejects unordered sets, and releases each array before the next.
     """
     import weakref
 
@@ -897,10 +897,11 @@ def test_iter_canonical_default_order_is_sorted_and_preserve_order_is_opt_in(tmp
         "blocks/2/w",
         "tok_emb",
     ]
+    with expect_error(TypeError, "ordered iterable"):
+        dcp.iter_canonical(path, names=set(requested), preserve_order=True)
 
-    # Internal _iter_canonical_from_index(..., preserve_order=True) preserves names order on real chunk files
-    # and releases each yielded array's reference before the next entry is read.
-    index = canonical_module.read_index(path)
+    # Public iter_canonical(..., preserve_order=True, index=...) preserves names order and releases each array promptly.
+    index = dcp.read_index(path)
     refs: dict[str, weakref.ref] = {}
     orig_read_chunks = canonical_module._read_chunks
 
@@ -910,7 +911,7 @@ def test_iter_canonical_default_order_is_sorted_and_preserve_order_is_opt_in(tmp
         return arr
 
     monkeypatch.setattr(canonical_module, "_read_chunks", tracking_read_chunks)
-    gen = canonical_module._iter_canonical_from_index(path, index, role="param", names=requested, preserve_order=True)
+    gen = dcp.iter_canonical(path, role="param", names=requested, preserve_order=True, index=index)
     got_names: list[str] = []
     for name, arr in gen:
         got_names.append(name)
@@ -918,7 +919,18 @@ def test_iter_canonical_default_order_is_sorted_and_preserve_order_is_opt_in(tmp
         assert refs[f"model/{name}"]() is None
     assert got_names == requested
 
-    # Internal _canonical_parameters_from_live respects preserve_order=False (live order) vs True (names order).
+    # Public canonical_parameters and inspect_model respect roles and preserve_order.
+    buf_info = dcp.TensorInfo(
+        key="model/buf",
+        role="buffer",
+        dtype="F32",
+        layout="TILE",
+        label=TP2_ROWS,
+        local_shape=(1, 1, 16, 32),
+        transform=Identity(),
+        live_keys=("model/buf",),
+        tp_split=(1, 1, 2, 1),
+    )
     live_items = [
         LiveTensor(
             key="model/blocks/10/w",
@@ -938,18 +950,41 @@ def test_iter_canonical_default_order_is_sorted_and_preserve_order_is_opt_in(tmp
             info=info("model/tok_emb", TP2_ROWS, a.shape, Identity()),
             fused_name=False,
         ),
+        LiveTensor(key="model/buf", tensor=None, info=buf_info, fused_name=False),
     ]
-    by_key = {"model/blocks/10/w": c, "model/blocks/2/w": b, "model/tok_emb": a}
+    by_key = {"model/blocks/10/w": c, "model/blocks/2/w": b, "model/tok_emb": a, "model/buf": a}
+    monkeypatch.setattr(canonical_module, "check_fsdp_resharded", lambda m: None)
+    monkeypatch.setattr(canonical_module, "collect_model", lambda m: live_items)
     monkeypatch.setattr(canonical_module, "local_coords", lambda: [(0, 0), (0, 1)])
     monkeypatch.setattr(canonical_module, "_read_live", lambda live, chunks: by_key[live.key].copy())
 
-    default_order = [name for name, _ in canonical_module._canonical_parameters_from_live(live_items, names=requested)]
+    assert sorted(dcp.inspect_model(object())) == ["blocks/10/w", "blocks/2/w", "tok_emb"]
+    assert sorted(dcp.inspect_model(object(), roles=("param", "buffer"))) == [
+        "blocks/10/w",
+        "blocks/2/w",
+        "buf",
+        "tok_emb",
+    ]
+    with expect_error(TypeError, "iterable of role names"):
+        dcp.inspect_model(object(), roles="param")
+    with expect_error(ValueError, "roles elements"):
+        dcp.inspect_model(object(), roles=("bogus",))
+    with expect_error(ValueError, "non-empty"):
+        dcp.inspect_model(object(), roles=())
+
+    default_order = [name for name, _ in dcp.canonical_parameters(object(), names=requested)]
     assert default_order == ["blocks/10/w", "blocks/2/w", "tok_emb"]
 
-    preserved_order = [
+    preserved_order = [name for name, _ in dcp.canonical_parameters(object(), names=requested, preserve_order=True)]
+    assert preserved_order == requested
+
+    with_buf = [
         name
-        for name, _ in canonical_module._canonical_parameters_from_live(
-            live_items, names=requested, preserve_order=True
+        for name, _ in dcp.canonical_parameters(
+            object(), names=["buf", "tok_emb"], roles=("param", "buffer"), preserve_order=True
         )
     ]
-    assert preserved_order == requested
+    assert with_buf == ["buf", "tok_emb"]
+
+    with expect_error(TypeError, "ordered iterable"):
+        dcp.canonical_parameters(object(), names=set(requested), preserve_order=True)

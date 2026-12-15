@@ -184,31 +184,45 @@ def _proj_rows_per_head(w: np.ndarray, n_heads: int, *, require_even: bool = Tru
     return per_head
 
 
-def unpermute_proj_rows(w: np.ndarray, n_heads: int, rotary_dim: int | None = None) -> np.ndarray:
-    """Reorder axis 0 from HF's per-head ``[first_half, second_half]`` to the interleaved pairs TTML's
-    RoPE expects: ``[0, half, 1, half + 1, ...]``. Other axes are unchanged.
-
-    With ``rotary_dim``, only the first ``rotary_dim`` rows of each head are reordered (``half = rotary_dim // 2``)
-    and the other rows keep their place, for models whose RoPE turns only part of each head."""
+def _apply_rotary_slice(w: np.ndarray, n_heads: int, rotary_dim: int | None, fn) -> np.ndarray:
+    """Apply per-head RoPE permutation *fn* to all rows (when *rotary_dim* is None) or the first *rotary_dim* rows."""
     per_head = _proj_rows_per_head(w, n_heads, require_even=rotary_dim is None)
     if rotary_dim is not None and rotary_dim != per_head:
         if rotary_dim % 2 != 0 or not 0 < rotary_dim < per_head:
             raise RuntimeError(f"rotary_dim {rotary_dim} must be even and in (0, rows per head {per_head})")
         tail = w.shape[1:]
         heads = w.reshape(n_heads, per_head, *tail)
-        rotated = unpermute_proj_rows(heads[:, :rotary_dim].reshape(n_heads * rotary_dim, *tail), n_heads)
+        rotated = fn(heads[:, :rotary_dim].reshape(n_heads * rotary_dim, *tail), n_heads, rotary_dim)
         out = np.concatenate([rotated.reshape(n_heads, rotary_dim, *tail), heads[:, rotary_dim:]], axis=1)
         return out.reshape(w.shape)
     if per_head % 2 != 0:
         raise RuntimeError(f"rows per head {per_head} must be even")
-    return w.reshape(n_heads, 2, per_head // 2, *w.shape[1:]).swapaxes(1, 2).reshape(w.shape)
+    return fn(w, n_heads, per_head)
 
 
-def permute_proj_rows(w: np.ndarray, n_heads: int) -> np.ndarray:
+def unpermute_proj_rows(w: np.ndarray, n_heads: int, rotary_dim: int | None = None) -> np.ndarray:
+    """Reorder axis 0 from HF's per-head ``[first_half, second_half]`` to the interleaved pairs TTML's
+    RoPE expects: ``[0, half, 1, half + 1, ...]``. Other axes are unchanged.
+
+    With ``rotary_dim``, only the first ``rotary_dim`` rows of each head are reordered (``half = rotary_dim // 2``)
+    and the other rows keep their place, for models whose RoPE turns only part of each head."""
+    return _apply_rotary_slice(
+        w,
+        n_heads,
+        rotary_dim,
+        lambda arr, heads, dim: arr.reshape(heads, 2, dim // 2, *arr.shape[1:]).swapaxes(1, 2).reshape(arr.shape),
+    )
+
+
+def permute_proj_rows(w: np.ndarray, n_heads: int, rotary_dim: int | None = None) -> np.ndarray:
     """Reorder axis 0 from TTML's interleaved RoPE pairs back to HF's per-head ``[first_half, second_half]``:
     the inverse of :func:`unpermute_proj_rows`. Other axes are unchanged."""
-    per_head = _proj_rows_per_head(w, n_heads)
-    return w.reshape(n_heads, per_head // 2, 2, *w.shape[1:]).swapaxes(1, 2).reshape(w.shape)
+    return _apply_rotary_slice(
+        w,
+        n_heads,
+        rotary_dim,
+        lambda arr, heads, dim: arr.reshape(heads, dim // 2, 2, *arr.shape[1:]).swapaxes(1, 2).reshape(arr.shape),
+    )
 
 
 def initialize_device(yaml_config: dict):
