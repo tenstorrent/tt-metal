@@ -404,6 +404,19 @@ __attribute__((noinline)) void init_receive_relay_target(const InterDomainReceiv
     t.free_slots = 0;
 }
 
+// Whether a packet off an inter-domain router's link (its VC2 channel) claims more than a slot holds. Its copy would
+// read past its slot and overrun the slot it is copied into (a downstream router's, or the owner's relay ring), so it
+// is dropped: not forwarded, relayed or delivered, its slot retired and credited as any other. The owner's receive
+// relay is not tested again: the aux router that fills it already was.
+template <size_t VC>
+FORCE_INLINE bool oversized(uint32_t payload_size_bytes) {
+    if constexpr (is_inter_domain_router && VC == 2) {
+        return payload_size_bytes > buffer_slot::max_payload_size_bytes;
+    } else {
+        return false;
+    }
+}
+
 // The aux router's step on a VC2 arrival: the packet into the owner's next ring slot, tagged with its own slot's
 // completion ID (so the usual completion proof credits the far sender once the copy has left), then +1 on the owner's
 // packets-received register. Nothing is decoded or landed here. Returns false while the owner's ring is full.
@@ -469,11 +482,15 @@ FORCE_INLINE bool handle(
     Connections& downstreams,
     uint32_t header_word,
     uint32_t route_word) {
+    const auto packet = PACKET_HEADER_TYPE::PackedPayloadAndSendType::unpack(header_word);
+    if (oversized<VC>(packet.payload_size_bytes)) {
+        retire<VC>(progress, sources, source_channel(packet.src_ch_id));
+        return true;
+    }
     if constexpr (VC == 2 && is_inter_domain_rx_relay) {
         return relay_to_owner<VC>(progress, sources, header_word);  // an aux router lands nothing itself
     }
     using Routing = typename ReceiverChannel<VC>::Routing;
-    const auto packet = PACKET_HEADER_TYPE::PackedPayloadAndSendType::unpack(header_word);
     auto* const header = reinterpret_cast<tt_l1_ptr PACKET_HEADER_TYPE*>(progress.next_slot_addr);
     if constexpr (ReceiverChannel<VC>::forwards) {
         auto& routers = downstreams.template of<ReceiverChannel<VC>::forwards_on_vc>();
