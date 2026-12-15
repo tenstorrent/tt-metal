@@ -261,6 +261,8 @@ MATRIX_CASES = [
     # kernel-size ladder @ C=64 (7/8/9 are chunked large kernels; single-core to bound halo volume).
     # sim_skip cases fail identically at num_threads=1 on craq-sim but pass exact-PCC on WH
     # silicon (verified 2026-09-01, full matrix) — same open sim bug class as the C>=384 sweep skips.
+    # Windows of <= 8 sticks with more than 16 channels (k2x2_s2 and the two cases after it): on Quasar a face
+    # shorter than 16 rows loses channels 16..31 of every 32-channel tile.
     (
         "k2x2_s2",
         dict(
@@ -269,9 +271,6 @@ MATRIX_CASES = [
             padding=(0, 0),
         ),
     ),
-    # Windows of <= 8 sticks with more than 16 channels: on Quasar a face shorter than 16 rows loses
-    # channels 16..31 of every 32-channel tile.
-    ("k2x2_s2_c64", dict(channels=64, kernel=(2, 2), stride=(2, 2), padding=(0, 0))),
     ("k1x1_s1_c64", dict(channels=64, in_h=8, in_w=8, kernel=(1, 1), stride=(1, 1), padding=(0, 0))),
     ("avg_k2x2_s2_c64", dict(pool="avg", channels=64, kernel=(2, 2), stride=(2, 2), padding=(0, 0))),
     ("k3x3_s1", dict(in_h=8, in_w=8, kernel=(3, 3), stride=(1, 1), padding=(1, 1))),
