@@ -25,7 +25,7 @@ if [ -e $r4b.rc ]; then
 elif [ -s $r4b.started ] && [ ! -d /proc/$(tr -dc 0-9 < $r4b.started) ]; then
   ev dead-r4b && { echo "task 1917: the sender of R4's fed-in device job is gone with no exit code"; exit 0; }
 fi
-for s in r5a r5b r5c; do  # run 7596: the senders of R5's and fl243's device jobs (sendr5.sh a|b|c); one that ended with 0 has posted its row itself
+for s in r5a r5b r5c sheetw; do  # run 7596: the senders of R5's and fl243's device jobs (sendr5.sh a|b|c; one that ended with 0 has posted its row itself) and the sheet waiter (sheetwait1917.sh)
   x=$R/7596/t1917-$s
   if [ -e $x.rc ]; then
     c=$(tr -dc 0-9 < $x.rc)
@@ -34,8 +34,8 @@ for s in r5a r5b r5c; do  # run 7596: the senders of R5's and fl243's device job
     ev dead-$s && { echo "task 1917: sender $s is gone with no exit code"; exit 0; }
   fi
 done
-# the table wake: R3's four forwards are posted (watcher r3 ended) and R4's fed-in sender has ended
-[ -e $R/7574/t1917-fw2-r3.rc ] && [ -e $r4b.rc ] && ev table && { echo "task 1917: R3's watcher and R4's fed-in sender have ended (r3 $(tr -dc 0-9 < $R/7574/t1917-fw2-r3.rc), r4b $(tr -dc 0-9 < $r4b.rc)): the rows table is due"; exit 0; }
+# the table wake: R3's four forwards are posted (watcher r3 ended), R4's fed-in sender has ended and the sheet waiter has ended (0: the sheet has its half-precision column)
+[ -e $R/7574/t1917-fw2-r3.rc ] && [ -e $r4b.rc ] && [ -e $R/7596/t1917-sheetw.rc ] && ev table && { echo "task 1917: R3's watcher and R4's fed-in sender have ended (r3 $(tr -dc 0-9 < $R/7574/t1917-fw2-r3.rc), r4b $(tr -dc 0-9 < $r4b.rc)) and the sheet has its third column: the rows table is due"; exit 0; }
 r5=$R/7581/t1917-r5-start  # the detached start-and-watch job of R5 + fl243 on yyz2-d35u02 (r5start1917.sh; the run starts 23:30 PST 12-14)
 if [ -e $r5.rc ]; then
   [ "$(tr -dc 0-9 < $r5.rc)" != 0 ] && ev rc-r5 && { echo "task 1917: the R5 job on yyz2-d35u02 ended with $(tr -dc 0-9 < $r5.rc) (0: R5's half-precision row is posted and fl243's forward-1 file is here, the device jobs are due; 20 to 24: no start there, R5 follows R3's cores; other: its log)"; exit 0; }

@@ -663,3 +663,41 @@ c = waits for fl243.ok, job r6a (`fl2v=fed+fl2v-free=free fl 243 6.0`), compares
 wake1917b.sh wakes on a non-zero rc of t1917-r5a/-r5b/-r5c (run 7596).
 A failed job costs a broker reset and a 4-minute hold of the box: read `$Q/out/<tag>/job.log` and the run log beside it
 before sending again (`rm tt-project/t1917/broker/<tag>.*` first: a tag with a record is not sent again).
+
+## 21:46 PST 12-14, run 7596, second part: r5a ran, the sheet, the table wake
+
+- Job r5a (broker job 472 on yyz2-d30u08): code 0, 79 s. The v1t path of drive1917e.py is proven on the device: the
+  ladder is applied (added 48, rungs 74), the small pass has 896 condition rows + 32,256 target rows and 4 forwards,
+  then two denoise calls at full size (74,592 rows each); decode [243, 1152, 1344]. Files: `$Q/out/r5a/` (done-v1t,
+  frames-v1t.npy 376 MB, free-v1t.pt, job.log, rows.jsonl); rows here: /home/smarton/fasth3/private/t1917/r5a-rows.txt.
+- Sheet (264eedac53f5): `sheet1917.py` (the tool, staged at `$Q/bin/`), `sheet1917.sh` (the runner: copies R3's frames
+  once its decode is done, builds the sheet and the window sheet on the box at nice 19 on CPUs 60-63, pulls them).
+  Two-column sheet written 21:43 PST: /home/smarton/fasth3/private/t1917/sheet-lxr-fl.jpg, sheet-lxr-fl-window.jpg,
+  sheet-lxr-fl.txt (device against fp32, luma: frame 0 42.47 dB, 8 24.22, 24 17.30, 60 14.15, 120 14.15, 180 24.49,
+  234 29.61, 242 43.01). Viewed: colours right, both clips sharp and whole; the middle differs in motion (the device's
+  camera moves in at frames 60 and 120).
+- `sheetwait1917.sh`: detached as `t1917-sheetw` (run 7596). Waits (a check every 300 s, cap 12 h, then code 75) for
+  R3's `cpu.mp4` and 243 PNG frames on yyz2-c21u08, then runs sheet1917.sh: the third column (half precision) and
+  `pix-r3-half.txt` (half precision against fp32 in pixels). R3's decode follows its forward 4 (about 02:55 PST 12-15).
+- `wake1917b.sh`: a non-zero rc of t1917-sheetw wakes too; the table event now waits for R3's watcher, r4b AND the
+  sheet waiter. Probe: `bash tt-project/t1917/wake1917b.sh 1797336000` (cap 04:00 PST 12-15).
+- ROWS.md (/home/smarton/fasth3/private/t1917/ROWS.md, 78 lines at 21:45 PST) has: lxr-fl R1, R2, embeddings, the R3
+  table (forwards 1 and 2), the sheet section, the fl107 table (device forwards 1-3, half bar forward 1), fl243 and
+  erosmax-stream as "what runs". Missing: the reading section, the text-encoder rows, R3 forwards 3-4 and the final
+  latent three ways with pix-r3-half.txt, R4 forward 4 and fed in, R5 rows, the three-column sheet.
+- Rows posted since the last section: R4 forward 3, device against fp32 0.9921 / 0.125 (input 0.9998 / 0.022, sound
+  0.9589 / 0.287), 21:44 PST.
+- Box seconds: send.sh `collect` books each broker job's row itself (r5a is booked); the senders need no line of
+  their own.
+
+Next step (the table wake, when the probe passes, about 03:00-04:00 PST 12-15):
+1. Tails of `tt-project/state/runs/7574/t1917-fw2-{r3,r4,twin}.log`, `runs/7581/t1917-{r5-start,r4b}.log`,
+   `runs/7596/t1917-{r5b,r5c,sheetw}.log` (10 lines each) and the files under /home/smarton/fasth3/private/t1917/.
+2. Finish ROWS.md: R3 forwards 3-4 and the final latent three ways (device/fp32, half/fp32, device/half), the pixel
+   row of pix-r3-half.txt beside the device's 16 dB, R4 forward 4 and its fed-in rows, R5 rows (r5b; the half-precision
+   row of the CPU chain), the three-column sheet; then the reading: for each job which of the three readings its rows
+   fit (one forward is off / the error builds / as far in the authors' own half precision). No verdict of ours.
+3. Post: `ttp note "ROWS per-forward read ..."`, the rows-only reply to ltx-rt-mac
+   (`ttp note --reply e507442db34a726d`), `ttp obligation receipt o942`; hand off done with all eight cells in `cells`
+   or `cells_unrunnable`, or `continue:` follow-ups for what still runs (fl243's fp32 file about 05:30 PST then job
+   r6a; R4's half-precision twin forwards 2-4 about 10:50 PST; closing the ledger entries).
