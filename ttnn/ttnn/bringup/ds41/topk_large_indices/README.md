@@ -11,7 +11,8 @@ files @ `05a10441d31` plus a thin diff (IX.4, CHANGELOG): the k largest values' 
 tensor, uint32, descending (Blackhole only). Main's #68623 two-level selection (`block_max_tensor`: the caller's 32-key
 block maxima, e.g. indexer_score's `block_max_output`; `two_level_cutover`) is main's; the fork lets it run for any k up
 to 2048 (main: k in (1024, 2048]): a two-level program selects at K' 2048 and returns the first k ranks of its exact top
-2048 (`selection_k`). It runs main's own top-k LLK (`api/compute/experimental/topk_xl.h`, tt-llk `ckernel_sfpu_topk_xl*.h`:
+2048 (`selection_k`), and for k <= 512 narrows it (TK.1): 512 blocks selected, their 16,384 keys sorted at K' 512 (the
+kernels' geometry from the define TOPK_TWO_LEVEL_CHUNK_KEYS, the program's K'; physical widths [16416, 524288]). It runs main's own top-k LLK (`api/compute/experimental/topk_xl.h`, tt-llk `ckernel_sfpu_topk_xl*.h`:
 the row split across MATH and PACK and across core pairs, fused macros at K' 1024 / 2048, #63538's fused join) and
 adds the K' 512 port of the split segmented body: k 512 rows longer than one fused segment (32 x 512) take the fused
 segmented body split across MATH and PACK, as K' 2048 does (upstream: Classic). The one LLK routine main hard-wires to
@@ -66,6 +67,11 @@ host-bound). Accuracy: the 4 indexer component tests and the 8 whole-block swap 
 for line; ladder rung last: layer errors within 0.001 of the stock op's (tied bf16 scores pick other ids), s4096 and
 s55296 (27 chunks) pass.
 
+Two-level at k 512 (TK.1, Galaxy 8x4, DeepSeek-V4.1's index top-k, 256 rows a chip, capacity 524288 keys, sync wall
+a call, median of 7; `models/demos/deepseek_v41_flash_d_p/tests/perf/test_mw1_probe.py`): narrow program 0.24 ms at
+69632 keys (131k positions), 0.44 ms at 516096 keys (1M); the K' 2048 program 0.63 / 0.81 (IX.4); PB.BM's chain
+(top-512 blocks, block_gather, top-512, block_keys) 0.52 / 0.65; the plain top-k 0.52 / 3.30.
+
 ## Limits
 - As the source: Blackhole only, bf16 ROW_MAJOR input, k 16-2048 (a multiple of 16).
 - Source tests (`tests/source.yaml`, the stock nightly file, 154): 150 pass on the fork. The 4 others are upstream's
@@ -81,7 +87,8 @@ Tests: `tests/unit/` (one card), `tests/source.yaml` (`fork_source --fork ds41/t
 `tests/test_topk_large_indices.py` (`cases.py`, random inputs, determinism).
 
 ## Used by
-deepseek_v41_flash_d_p (DS41-151): the indexers' top-k (`tt/indexer.py`, setting INDEX_TOPK_OP).
+deepseek_v41_flash_d_p (DS41-151): the indexers' top-k (`tt/indexer.py`, setting INDEX_TOPK_OP), and the block path's
+two-level top-k at k 512 (`TtIndexer.block_topk`, INDEXER_BLOCK_SELECT / INDEXER_BLOCK_TOPK=two_level, TK.1).
 
 ## History
 CHANGELOG.md

@@ -97,12 +97,21 @@ bool split_whole_rows(uint32_t k, uint32_t num_rows, uint32_t input_last_dim, ui
 constexpr uint32_t two_level_block_keys = topk_two_level::block_keys;
 constexpr uint32_t two_level_min_width = topk_two_level::min_width;
 constexpr uint32_t two_level_max_width = topk_two_level::max_width;
-// Rows past the candidate set are long rows: the K' 2048 split body that stage 3's halves need.
+// Rows past the candidate set are long rows: the K' 2048 / 512 split body that stage 3's halves need.
 static_assert(two_level_min_width > max_fused_chunks * topk_two_level::chunk_keys);
+static_assert(
+    topk_two_level::min_width_for(topk_two_level::narrow_chunk_keys) >
+    max_fused_chunks * topk_two_level::narrow_chunk_keys);
 // Whether k and the physical width take two-level selection.
 bool two_level_supported(uint32_t k, uint32_t input_last_dim);
 // The k a program's selection runs at: a two-level program selects at K' 2048 and returns the first k ranks of its
-// exact top 2048 (bring-up fork: any k up to 2048), else k itself. Every K'-dependent choice takes it.
-constexpr uint32_t selection_k(uint32_t k, bool two_level) { return two_level ? topk_two_level::chunk_keys : k; }
+// exact top 2048 (bring-up fork: any k up to 2048); for k <= 512 it selects 512 blocks and sorts at K' 512 (narrow).
+// Else k itself. Every K'-dependent choice takes it.
+constexpr uint32_t selection_k(uint32_t k, bool two_level) {
+    if (!two_level) {
+        return k;
+    }
+    return k <= topk_two_level::narrow_chunk_keys ? topk_two_level::narrow_chunk_keys : topk_two_level::wide_chunk_keys;
+}
 
 }  // namespace ttnn::operations::bringup::ds41::topk_large_indices::program

@@ -745,25 +745,23 @@ TABLE = {
         "refreshed in batch_call_apply). The plain indexers' top-512 (enc_source layers: TtIndexer; not the candidate "
         "source, whose block maxes are pinned, nor the re-index layers, whose scores are biased) by EXACT block-max "
         "pre-selection: the score op also writes each query's max over every 32 keys (main's block_max_output, bf16), "
-        "the top-512 blocks by max "
-        "(topk_large_indices), their 512 x 32 scores (ttnn.bringup.ds41.block_gather), the top-512 of those, back to key ids "
-        "(ttnn.bringup.ds41.block_keys). The top-512 keys always lie in the top-512 blocks by max, so the selected SET is "
+        "the top-512 blocks by max, "
+        "then the top-512 of their keys (one two-level topk_large_indices, INDEXER_BLOCK_TOPK). The top-512 keys always lie in the top-512 blocks by max, so the selected SET is "
         "the plain top-k's up to ties at the 512th value (which the plain op leaves undefined too); the order of tied "
         "keys may differ. Taken when the chunk's key count is >= INDEXER_BLOCK_SELECT_MIN (a host decision on the "
         "length; both paths' programs depend on shapes only and runtime.compile warms both). off = the plain "
         "top-k over every visible key (the path before)",
     ),
     "INDEXER_BLOCK_TOPK": Setting(
-        "chain",
-        ("chain", "two_level"),
-        "IX.4 / MW.1 (OWNER 2026-12-15: one maxima mechanism, main's): how the block path (INDEXER_BLOCK_SELECT) "
+        "two_level",
+        ("two_level",),
+        "IX.4 / MW.1 / TK.1 (OWNER 2026-12-15: one mechanism, main's): how the block path (INDEXER_BLOCK_SELECT) "
         "selects from the score op's block maxima (main's #68623 block_max_output, [Sq, T / 32] bf16; MW.1: its writer "
-        "sends a run of entries a write, byte-identical). chain = the top-512 blocks (topk_large_indices), block_gather, "
-        "the top-512, block_keys. two_level = main's two-level topk_large_indices (one op; the fork runs k 512 at K' "
-        "2048). Both exact (the same SET as the plain top-k up to ties at the 512th value). Op probe, 8x4, sync wall a "
-        "call, score + maxima + block top-k (tests/perf/test_mw1_probe.py, results/MW.1_report.md): chain 1M "
-        "6.42-6.59 ms, 131k 1.52-1.60 (PB.FBM's compute maxes + block_max_bf16, removed by MW.1, measured the same: "
-        "6.42-6.58 / 1.52-1.65); two_level +0.1..+0.2 ms a call at k 512 (DS41-569). Load-time",
+        "sends a run of entries a write, byte-identical). two_level = main's two-level topk_large_indices (one op, "
+        "block_max_tensor); TK.1: the fork's narrow selection for k <= 512 (512 blocks, 16384 candidates sorted at K' "
+        "512). Exact (the same SET as the plain top-k up to ties at the 512th value). Op probe, 8x4, sync wall a call, "
+        "the block top-k (tests/perf/test_mw1_probe.py, results/TK.1_report.md): 131k 0.24 ms, 1M 0.44 ms; the PB.BM "
+        "chain it replaced (top-512 blocks, block_gather, top-512, block_keys; removed by TK.1) 0.52 / 0.65. Load-time",
     ),
     "INDEXER_BLOCK_SELECT_MIN": Setting(
         "auto",

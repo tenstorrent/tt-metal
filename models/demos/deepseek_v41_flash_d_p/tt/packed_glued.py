@@ -1202,12 +1202,13 @@ class GluedCall(OneCall):
         tabs = douts[-1]
         c = Call(g, 0, list(dict.fromkeys(e[0] for e in (g.entry(qq, 0) for qq in range(g.n)) if e is not None)))
         vl = douts[0]  # (each chip's valid length: its segment's; a chip without one reads its first tile only)
-        vlb = douts[GLUED_SEGS] if bsel else None  # (each chip's valid length in blocks: the derived lens / BSEL_BLOCK)
+        # (bsel: the derive also writes each chip's valid length in blocks, douts[GLUED_SEGS]; unused since TK.1 removed
+        # the chain, whose first top-k read it: the two-level top-k takes the keys' valid length)
         got = {}
 
         def topk_step(_):
-            if vlb is not None:
-                got["top"] = ix.block_topk(logits, t, n_tensor=vlb, keys_vl=vl)
+            if bsel:
+                got["top"] = ix.block_topk(logits, t, keys_vl=vl)
             else:
                 profiler.signpost("indexer_topk")  # (PB.BM: the top-k its own section, on and off alike)
                 got["top"] = topk_large_indices(logits, k=ix.topk, valid_length_tensor=vl)

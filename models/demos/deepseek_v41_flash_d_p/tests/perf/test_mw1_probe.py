@@ -219,7 +219,7 @@ def test_mw1_probe(mesh_device):
             # (fbm, the recorded probe's "off" side, was removed by MW.1 after it: only the modes this code has)
             modes = [m for m in os.environ.get("MW1_MODES", "fbm,chain").split(",") if m in _st.table[name].choices]
             fbm_max = None  # fbm's maxima bytes per chip [Sq, kv / 32] (block_max_bf16's output)
-            blk_kw = dict(n_tensor=vl_blocks, keys_vl=vl_keys) if form != "ring" else dict(n=kv // 32, keys_vl=kv)
+            blk_kw = dict(keys_vl=vl_keys) if form != "ring" else dict(keys_vl=kv)  # (TK.1: one two-level op)
             vlk = dict(valid_length=kv) if form == "ring" else dict(valid_length_tensor=vl_keys)
             prev = _st.snap.get(name) if (_st.snap is not None and modes[0]) else None
             for mode in modes:

@@ -195,12 +195,12 @@ class warm_topk_grids:
 
 # PB.BM (OWNER 2026-11-21, INDEXER_BLOCK_SELECT): the index top-k by block-max pre-selection, EXACT. Per query: the
 # max of each block of BSEL_BLOCK consecutive keys (the score op's block maxima, main's block_max_output #68623:
-# [1, 1, Sq, T / 32] bf16, the writer's sends batched since MW.1), the top-512 blocks by max, their keys' scores
-# (ttnn.bringup.ds41.block_gather), the top-512 of those, back to key ids (ttnn.bringup.ds41.block_keys). The top-512 keys
-# always lie in the top-512 blocks by max (a key outside them would have 512 blocks each holding a key >= it): the same
-# SET as the plain top-k up to ties at the 512th value (which the plain op leaves undefined too).
-# INDEXER_BLOCK_TOPK: chain = the above; two_level = main's block maxima + main's two-level topk_large_indices
-# (block_max_tensor: the top 2048 blocks, then the top-k of their keys, one op; the fork runs k 512 at K' 2048).
+# [1, 1, Sq, T / 32] bf16, the writer's sends batched since MW.1), the top-512 blocks by max, the top-512 of their keys.
+# The top-512 keys always lie in the top-512 blocks by max (a key outside them would have 512 blocks each holding a key
+# >= it): the same SET as the plain top-k up to ties at the 512th value (which the plain op leaves undefined too).
+# INDEXER_BLOCK_TOPK two_level (TK.1, the only value): main's two-level topk_large_indices (block_max_tensor), one op;
+# the fork's narrow selection for k <= 512 (512 blocks, 16384 candidates at K' 512). PB.BM's chain (top blocks,
+# block_gather, top-k, block_keys) was removed by TK.1 (two_level 0.24 / 0.44 ms a call at 131k / 1M vs 0.52 / 0.65).
 SCORE_BLOCK = 8  # the score writer's block (block_max_out needs block_keys <= 8)
 BSEL_BLOCK = 32  # the pre-selection's block (PB.BM probe at 1M: 32 -> 1.03 ms vs 8 -> 1.62 vs plain 3.22)
 _BSEL_FORCE = [None]  # runtime.compile: True = the block path whatever the length (both paths' programs warmed)
@@ -241,17 +241,21 @@ def block_select_on() -> bool:
 
 
 def block_topk_mode() -> str:
-    """INDEXER_BLOCK_TOPK (IX.4, MW.1): chain (the default) / two_level, both on main's block maxima (#68623)."""
+    """INDEXER_BLOCK_TOPK (IX.4, MW.1, TK.1): two_level (main's block maxima #68623 + main's two-level top-k)."""
     return settings.get("INDEXER_BLOCK_TOPK")
 
 
-# main's two-level topk_large_indices (#68623): the physical widths it takes (topk_two_level::min_width / max_width)
-TWO_LEVEL_WIDTH = (2048 * 32 + 32, 32 * 2048 * 32)
+def two_level_width(k: int) -> tuple[int, int]:
+    """The physical widths main's two-level topk_large_indices takes at ``k`` (topk_two_level::min_width_for /
+    max_width_for of the program's K': 512 for k <= 512, the fork's narrow selection (TK.1), else 2048)."""
+    kk = 512 if k <= 512 else 2048
+    return kk * 32 + 32, 32 * kk * 32
 
 
-def two_level_fits(t: int) -> bool:
-    """Whether scores of capacity ``t`` keys take main's two-level top-k (whole 32-key blocks, its width range)."""
-    return t % BSEL_BLOCK == 0 and TWO_LEVEL_WIDTH[0] <= t <= TWO_LEVEL_WIDTH[1]
+def two_level_fits(t: int, k: int = 512) -> bool:
+    """Whether scores of capacity ``t`` keys take main's two-level top-k at ``k`` (whole 32-key blocks, its width range)."""
+    lo, hi = two_level_width(k)
+    return t % BSEL_BLOCK == 0 and lo <= t <= hi
 
 
 class force_block_select:
@@ -281,6 +285,10 @@ def use_block_select(ix, kv_len: int, t: int, packed: bool = False) -> bool:
     one-call ring: INDEXER_BLOCK_SELECT_MIN_PACKED) (a host decision on the chunk's length: both paths' programs
     depend on shapes only, so neither is built on the request path)."""
     if not block_select_on() or not getattr(ix, "bsel_ok", False) or bsel_blocks(t) < ix.topk:
+        return False
+    if not two_level_fits(
+        t, ix.topk
+    ):  # (TK.1: a capacity outside the two-level program's widths takes the plain top-k)
         return False
     if _BSEL_FORCE[0] is not None:
         return bool(_BSEL_FORCE[0])
@@ -406,7 +414,6 @@ class TtIndexer:
         # PB.BM (INDEXER_BLOCK_SELECT): the block path's persistent buffers a capacity (setup); plain indexers only (the
         # candidate source's block maxes are pinned, the re-index layers' scores biased: neither is eligible)
         self.bsel_ok = type(self) is TtIndexer
-        self._bsel = {}  # capacity T -> the gathered scores [1, 1, Sq, topk x BSEL_BLOCK] bf16 (the chain)
         self._bsel_main = {}  # capacity T -> main's block maxima [1, 1, Sq, T / 32] bf16
 
     def share(self, memo, kv_src: int | None) -> None:
@@ -427,22 +434,8 @@ class TtIndexer:
                 memory_config=DRAM,
                 mesh_mapper=ttnn.ReplicateTensorToMesh(self.mesh),
             )
-        if self.bsel_ok and block_select_on() and bsel_blocks(t) >= self.topk:
-            self.bsel_buffers(t)  # (PB.BM: at load; a later switch on allocates at its first call)
-            self.main_maxima(t)  # (main's block maxima, likewise)
-
-    def bsel_buffers(self, t: int) -> ttnn.Tensor:
-        """PB.BM: the chain's gathered-scores buffer for capacity ``t`` (setup at load; else at its first call)."""
-        hit = self._bsel.get(t)
-        if hit is None:
-            hit = self._bsel[t] = ttnn.allocate_tensor_on_device(
-                ttnn.Shape([1, 1, self.sq, self.topk * BSEL_BLOCK]),
-                ttnn.bfloat16,
-                ttnn.ROW_MAJOR_LAYOUT,
-                self.mesh,
-                DRAM,
-            )
-        return hit
+        if self.bsel_ok and block_select_on() and bsel_blocks(t) >= self.topk and two_level_fits(t, self.topk):
+            self.main_maxima(t)  # (main's block maxima: at load; a later switch on allocates at its first call)
 
     def main_maxima(self, t: int) -> ttnn.Tensor:
         """The score op's block maxima for capacity ``t``, main's block_max_output (#68623) [1, 1, Sq, T / 32] bf16
@@ -459,51 +452,19 @@ class TtIndexer:
         writer), [Sq, T / 32] bf16 into main_maxima(t)."""
         return dict(block_max_output=self.main_maxima(t))
 
-    def block_topk(
-        self, logits: ttnn.Tensor, t: int, n: int | None = None, n_tensor=None, phase=None, keys_vl=None
-    ) -> ttnn.Tensor:
+    def block_topk(self, logits: ttnn.Tensor, t: int, keys_vl) -> ttnn.Tensor:
         """PB.BM: the chip's top-k [1, 1, Sq, topk] uint32 of ``logits`` [1, 1, Sq, T] bf16 RM by block-max
         pre-selection, from the block maxima the score op wrote into ``main_maxima(t)`` (bsel_epilogue: main's
-        block_max_output, [Sq, T / BSEL_BLOCK] bf16). ``n`` / ``n_tensor``: the valid BSEL_BLOCK blocks (kv_len /
-        BSEL_BLOCK; a runtime value or each chip's [1] uint32 on the device). ``phase``: a row move applied to the bf16
-        block maxima (the glued path's roll to the alone chip rows, as its scores were rolled). ``keys_vl``: the plain
-        top-k's valid length (an int or the chips' tensor) for two_level and BSEL_CHECK (tests/test_indexer_block_select.py).
-        The block ops (data movement) on dm_grid (P1.4: the whole grid; inside a gather-hide region its compute
-        sub-device, tt/gather_hide.py), the two top-k on the whole grid too (CC.1: no matmul; sub_cores, the region's
-        grid inside one)."""
-        gath = self.bsel_buffers(t)
-        mg = dm_grid()
-        bm = self.main_maxima(t)
-        if block_topk_mode() == "two_level" and phase is None and two_level_fits(t):
-            # main's two-level selection (#68623), every search length two-level (cutover 0: the host already chose the
-            # block path, use_block_select); the search length is the keys' valid length
-            if keys_vl is None:
-                keys_vl = int(n) * BSEL_BLOCK
-            vlk = (
-                dict(valid_length_tensor=keys_vl)
-                if isinstance(keys_vl, ttnn.Tensor)
-                else dict(valid_length=int(keys_vl))
-            )
-            profiler.signpost("indexer_topk")
-            out = topk_large_indices(logits, k=self.topk, block_max_tensor=bm, two_level_cutover=0, **vlk)
-            if BSEL_CHECK[0] is not None:
-                BSEL_CHECK[0](self, logits, out, keys_vl)
-            return out
-        src = bm if phase is None else phase(bm)
-        vl = dict(valid_length=int(n)) if n_tensor is None else dict(valid_length_tensor=n_tensor)
+        block_max_output, [Sq, T / BSEL_BLOCK] bf16): main's two-level topk_large_indices (#68623; k <= 512: the fork's
+        narrow program, TK.1), every search length two-level (cutover 0: the host already chose the block path,
+        use_block_select). ``keys_vl``: the keys' valid length (an int or the chips' [1] uint32 on the device), also
+        BSEL_CHECK's (tests/test_indexer_block_select.py). On the whole grid (CC.1: no matmul; sub_cores, the
+        region's grid inside a gather-hide region)."""
+        vlk = dict(valid_length_tensor=keys_vl) if isinstance(keys_vl, ttnn.Tensor) else dict(valid_length=int(keys_vl))
         profiler.signpost("indexer_topk")
-        ids = topk_large_indices(src, k=self.topk, **vl)  # the top blocks (none: 0xFFFFFFFF)
-        if src is not bm:
-            dealloc(src)
-        profiler.signpost("indexer_gather")
-        g = ttnn.bringup.ds41.block_gather(logits, ids, block=BSEL_BLOCK, output_tensor=gath, max_grid=mg)
-        profiler.signpost("indexer_topk")
-        pos = topk_large_indices(g, k=self.topk)  # positions in the gathered row (-inf: 0xFFFFFFFF)
-        out = ttnn.bringup.ds41.block_keys(pos, ids, block=BSEL_BLOCK, width=int(logits.shape[-1]), max_grid=mg)
-        dealloc(pos)
-        dealloc(ids)
+        out = topk_large_indices(logits, k=self.topk, block_max_tensor=self.main_maxima(t), two_level_cutover=0, **vlk)
         if BSEL_CHECK[0] is not None:  # (tests only: the plain top-k of the same scores beside it)
-            BSEL_CHECK[0](self, logits, out, n * BSEL_BLOCK if keys_vl is None and n is not None else keys_vl)
+            BSEL_CHECK[0](self, logits, out, keys_vl)
         return out
 
     def _capacity(self, cache) -> int:
@@ -739,7 +700,7 @@ class TtIndexer:
         the chip's own [1, 1, Sq, topk]). ``bsel_t`` (PB.BM): the capacity whose block maxes the score op wrote: the
         block path."""
         if bsel_t is not None:
-            local = self.block_topk(logits, bsel_t, n=kv_len // BSEL_BLOCK, keys_vl=kv_len)
+            local = self.block_topk(logits, bsel_t, keys_vl=kv_len)
         else:
             profiler.signpost("indexer_topk")  # (PB.BM: the top-k its own section, on and off alike)
             local = topk_large_indices(logits, k=self.topk, valid_length=kv_len)

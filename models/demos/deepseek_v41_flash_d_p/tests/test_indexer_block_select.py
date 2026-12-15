@@ -15,8 +15,8 @@ INDEXER_BLOCK_SELECT_MIN). At each point P (IDX_BSEL_POS, default 139264 and 102
 
 and for every block top-k of those chunks (every plain indexer layer, every chip, every query row, the rows each chip
 scored), beside it on the same scores: the plain top-k (topk_large_indices over the keys' valid length, the off path)
-and the scores at both id lists (ttnn.bringup.ds41.block_gather, block 1). On the host, per row: the two id sets (the
-0xFFFFFFFF tail dropped); when they differ, their sorted score lists: equal = the sets differ only by keys tied at the
+read to the host. Per row: the two id sets (the 0xFFFFFFFF tail dropped); when they differ, the chip's scores are read
+and the two sets' sorted score lists: equal = the sets differ only by keys tied at the
 512th value (a tie row, counted); else every id outside the other set is a mismatch.
 
 Metrics (gated ``idx_block_select_set_mismatches*`` == 0): idx_block_select_set_mismatches_<single|packed>_p<P> and
@@ -67,67 +67,52 @@ def _u32(t: torch.Tensor) -> torch.Tensor:
 
 
 class Checker:
-    """BSEL_CHECK: after every block top-k, the plain top-k of the same scores and both lists' scores (device), kept
-    until ``collect`` reads them after the chunk."""
+    """BSEL_CHECK: after every block top-k, the plain top-k of the same scores (device); both id lists read at once, and
+    a chip's scores read only when one of its rows' sets differ (TK.1: the block_gather / block_keys ops that gathered
+    the scores on the device were removed with the chain); ``collect`` returns the counts after the chunk."""
 
     def __init__(self):
-        self.pending = []
         self.on = False
-        self.iota = {}  # (rows, k) -> [1, 1, rows, k] uint32 0..k-1 (replicated): block_keys at block 1 copies ids
+        self._reset()
+
+    def _reset(self):
+        self.acc = dict(mismatches=0, tie_rows=0, rows=0, calls=0)
 
     def __call__(self, ix, logits, out, keys_vl):
         import ttnn
-        from models.demos.deepseek_v41_flash_d_p.tt.cores import max_grid
         from models.demos.deepseek_v41_flash_d_p.tt.indexer import topk_large_indices
 
         if not self.on:
             return
         vl = dict(valid_length=int(keys_vl)) if isinstance(keys_vl, int) else dict(valid_length_tensor=keys_vl)
         plain = topk_large_indices(logits, k=ix.topk, **vl)
-        mg = max_grid()
-        # (a copy of the block path's ids on the matmul grid: inside a gather-hide region only the compute sub-device
-        # runs programs, ttnn.clone takes the whole grid; block_keys at block 1 over 0..k-1 is ids[p] exactly)
-        iota = self.iota[(int(out.shape[-2]), int(out.shape[-1]))]  # (made before the chunks: prep)
-        mine = ttnn.bringup.ds41.block_keys(iota, out, block=1, width=int(logits.shape[-1]), max_grid=mg)
-        vm = ttnn.bringup.ds41.block_gather(logits, mine, block=1, max_grid=mg)
-        vp = ttnn.bringup.ds41.block_gather(logits, plain, block=1, max_grid=mg)
-        self.pending.append((ix, mine, plain, vm, vp))
-
-    def prep(self, mesh, rows: int, k: int) -> None:
-        import ttnn
-
-        self.iota[(rows, k)] = ttnn.from_torch(
-            torch.arange(k, dtype=torch.int32).view(1, 1, 1, k).expand(1, 1, rows, k).contiguous(),
-            dtype=ttnn.uint32,
-            layout=ttnn.ROW_MAJOR_LAYOUT,
-            device=mesh,
-            memory_config=ttnn.DRAM_MEMORY_CONFIG,
-            mesh_mapper=ttnn.ReplicateTensorToMesh(mesh),
-        )
+        acc = self.acc
+        acc["calls"] += 1
+        mine_c = [_u32(ttnn.to_torch(d).reshape(-1, d.shape[-1])) for d in ttnn.get_device_tensors(out)]
+        plain_c = [_u32(ttnn.to_torch(d).reshape(-1, d.shape[-1])) for d in ttnn.get_device_tensors(plain)]
+        ttnn.deallocate(plain)
+        chips = ttnn.get_device_tensors(logits)
+        for c, (mine, pl) in enumerate(zip(mine_c, plain_c)):
+            scores = None
+            for r in range(mine.shape[0]):
+                a, b = mine[r], pl[r]
+                ka, kb = a != SENT, b != SENT
+                sa, sb = set(a[ka].tolist()), set(b[kb].tolist())
+                acc["rows"] += 1
+                if sa == sb:
+                    continue
+                if scores is None:  # (this chip's scores, once)
+                    scores = ttnn.to_torch(chips[c]).reshape(mine.shape[0], -1).float()
+                va = torch.sort(scores[r, a[ka]], descending=True).values
+                vb = torch.sort(scores[r, b[kb]], descending=True).values
+                if va.shape == vb.shape and torch.equal(va, vb):
+                    acc["tie_rows"] += 1
+                else:
+                    acc["mismatches"] += len(sa ^ sb)
 
     def collect(self) -> dict:
-        import ttnn
-
-        out = dict(mismatches=0, tie_rows=0, rows=0, calls=len(self.pending))
-        for ix, *ts in self.pending:
-            per = [[ttnn.to_torch(d).reshape(-1, d.shape[-1]) for d in ttnn.get_device_tensors(t)] for t in ts]
-            for mine, plain, vm, vp in zip(*per):
-                for r in range(mine.shape[0]):
-                    a, b = _u32(mine[r]), _u32(plain[r])
-                    ka, kb = a != SENT, b != SENT
-                    sa, sb = set(a[ka].tolist()), set(b[kb].tolist())
-                    out["rows"] += 1
-                    if sa == sb:
-                        continue
-                    va = torch.sort(vm[r][ka].float(), descending=True).values
-                    vb = torch.sort(vp[r][kb].float(), descending=True).values
-                    if va.shape == vb.shape and torch.equal(va, vb):
-                        out["tie_rows"] += 1
-                    else:
-                        out["mismatches"] += len(sa ^ sb)
-            for t in ts:
-                ttnn.deallocate(t)
-        self.pending = []
+        out = dict(self.acc)
+        self._reset()
         return out
 
 
@@ -167,8 +152,6 @@ def test_indexer_block_select(mesh_device):
     gl = [type(model.blocks[idx_layers[0]].indexer).block_topk.__globals__, vars(sys.modules[IX.__name__])]
     gl = list({id(g): g for g in gl}.values())  # (the instances' module and the current one, when they differ)
     chk = Checker()
-    ix0 = model.blocks[idx_layers[0]].indexer
-    chk.prep(model.mesh, int(ix0.sq), int(ix0.topk))
     for g in gl:
         g["BSEL_CHECK"][0] = chk
     res = {}

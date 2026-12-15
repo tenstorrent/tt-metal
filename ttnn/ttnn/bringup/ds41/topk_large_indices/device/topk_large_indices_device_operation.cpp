@@ -183,8 +183,8 @@ void validate_runtime_args(const operation_attributes_t& attrs, const tensor_arg
             "topk_large_indices two-level selection (block_max_tensor) needs k <= {} and a last dimension in "
             "[{}, {}] that is a multiple of {} (got k = {}, last dimension {})",
             max_supported_k,
-            program::two_level_min_width,
-            program::two_level_max_width,
+            topk_two_level::min_width_for(program::selection_k(attrs.k, true)),
+            topk_two_level::max_width_for(program::selection_k(attrs.k, true)),
             program::two_level_block_keys,
             attrs.k,
             n);

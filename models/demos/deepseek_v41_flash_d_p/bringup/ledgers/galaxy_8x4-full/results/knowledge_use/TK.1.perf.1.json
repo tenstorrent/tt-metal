@@ -1,0 +1,128 @@
+{
+ "used": [
+  {
+   "id": "DS41-569",
+   "how": "the K' 2048 cause (2048 blocks, 65536 candidates) set the design: narrow to 512 blocks / 16384 candidates at K' 512, the chain's width",
+   "traced": true,
+   "cited": true
+  },
+  {
+   "id": "DS41-382",
+   "how": "the block top-k stays on sub_cores (the region's compute sub-device inside a gather-hide region); the block_select test's device id copy was replaced by host reads",
+   "traced": true,
+   "cited": false
+  },
+  {
+   "id": "DS41-379",
+   "how": "the two-level reader's block gather (64-byte reads into the input CB) replaces block_gather, the op this entry introduced; deleted with the chain",
+   "traced": true,
+   "cited": false
+  },
+  {
+   "id": "DS41-571",
+   "how": "rebuilt with build_metal.sh after every host-source edit (incl. the clang-format wrap) so the .so and the JIT kernels match",
+   "traced": null,
+   "cited": false
+  },
+  {
+   "id": "DS41-570",
+   "how": "probed both sides through the existing MW.1 probes' per-call setting flip in one load (no fresh load)",
+   "traced": true,
+   "cited": false
+  }
+ ],
+ "contradicted": [
+  {
+   "id": "DS41-569",
+   "evidence": "TK.1 op probe /scratch/dnijemcevic/tk1/op_probe.json: the narrowed two-level block top-k 0.24 / 0.44 ms a call at 131k / 1M vs the chain 0.52 / 0.65: main's two-level is now faster than the chain at k 512; its Fix 'the chain' updated in known_issues.md (chain removed)",
+   "cited": true
+  }
+ ],
+ "missing": [
+  "a mesh op test for the resident runner must be a models/.../tests file with BATCH_SHARED (core/batch.shareable); fork tests under ttnn/ttnn/bringup are refused (added DS41-574)",
+  "at K' 512 the topk_large_indices index row is untilized in rank order (32 slices), unlike K' 1024 / 2048's face-pair order (DS41-573)",
+  "core/isolation.judge reads a deleted docstring line as code, so a docstring-only edit of an unreached function fails F339 (added DS41-575)"
+ ],
+ "overseer": [
+  {
+   "id": "OV-3",
+   "answer": "done",
+   "evidence": "no padding or inflated work: the narrow program selects exactly 512 blocks and sorts 16384 candidates (the chain's work) by extending main's two-level kernels (geometry from K'), not by padding to K' 2048"
+  }
+ ],
+ "cited_only": [
+  "DS41-573",
+  "DS41-575"
+ ],
+ "meta": {
+  "model": "deepseek_v41_flash_d_p",
+  "run": "run1",
+  "task": "TK.1",
+  "role": "perf",
+  "attempt": 1,
+  "agent": "bringup-engineer",
+  "t": "2026-12-15T13:16:27",
+  "head": "c7390ca4bde",
+  "touched": [
+   "models/demos/deepseek_v41_flash_d_p/bringup/BREADCRUMBS.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/known_issues.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/NONMODEL_inventory.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/TK.1.json",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/TK.1_report.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/knowledge_use/TK.1.perf.1.json",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/probes/TK.1.json",
+   "models/demos/deepseek_v41_flash_d_p/bringup/repo_map.md",
+   "models/demos/deepseek_v41_flash_d_p/tests/perf/test_ix4_model_probe.py",
+   "models/demos/deepseek_v41_flash_d_p/tests/perf/test_ix4_probe.py",
+   "models/demos/deepseek_v41_flash_d_p/tests/perf/test_mw1_model_probe.py",
+   "models/demos/deepseek_v41_flash_d_p/tests/perf/test_mw1_probe.py",
+   "models/demos/deepseek_v41_flash_d_p/tests/test_indexer_block_select.py",
+   "models/demos/deepseek_v41_flash_d_p/tests/test_tk1_two_level_narrow.py",
+   "models/demos/deepseek_v41_flash_d_p/tt/indexer.py",
+   "models/demos/deepseek_v41_flash_d_p/tt/packed_glued.py",
+   "models/demos/deepseek_v41_flash_d_p/tt/settings.py",
+   "ttnn/ttnn/bringup/INDEX.md",
+   "ttnn/ttnn/bringup/ds41/block_gather/CHANGELOG.md",
+   "ttnn/ttnn/bringup/ds41/block_gather/CMakeLists.txt",
+   "ttnn/ttnn/bringup/ds41/block_gather/README.md",
+   "ttnn/ttnn/bringup/ds41/block_gather/block_gather.cpp",
+   "ttnn/ttnn/bringup/ds41/block_gather/block_gather.hpp",
+   "ttnn/ttnn/bringup/ds41/block_gather/block_gather_nanobind.cpp",
+   "ttnn/ttnn/bringup/ds41/block_gather/block_gather_nanobind.hpp",
+   "ttnn/ttnn/bringup/ds41/block_gather/device/block_gather_device_operation.cpp",
+   "ttnn/ttnn/bringup/ds41/block_gather/device/block_gather_device_operation.hpp",
+   "ttnn/ttnn/bringup/ds41/block_gather/device/block_gather_device_operation_types.hpp",
+   "ttnn/ttnn/bringup/ds41/block_gather/device/block_gather_program_factory.cpp",
+   "ttnn/ttnn/bringup/ds41/block_gather/device/block_gather_program_factory.hpp",
+   "ttnn/ttnn/bringup/ds41/block_gather/device/kernels/block_gather.cpp",
+   "ttnn/ttnn/bringup/ds41/block_gather/device/kernels/block_gather_args.hpp",
+   "ttnn/ttnn/bringup/ds41/block_gather/sources.cmake",
+   "ttnn/ttnn/bringup/ds41/block_gather/tests/__init__.py",
+   "ttnn/ttnn/bringup/ds41/block_gather/tests/unit/__init__.py",
+   "ttnn/ttnn/bringup/ds41/block_gather/tests/unit/test_block_select.py",
+   "ttnn/ttnn/bringup/ds41/block_keys/CHANGELOG.md",
+   "ttnn/ttnn/bringup/ds41/block_keys/CMakeLists.txt",
+   "ttnn/ttnn/bringup/ds41/block_keys/README.md",
+   "ttnn/ttnn/bringup/ds41/block_keys/block_keys.cpp",
+   "ttnn/ttnn/bringup/ds41/block_keys/block_keys.hpp",
+   "ttnn/ttnn/bringup/ds41/block_keys/block_keys_nanobind.cpp",
+   "ttnn/ttnn/bringup/ds41/block_keys/block_keys_nanobind.hpp",
+   "ttnn/ttnn/bringup/ds41/block_keys/device/block_keys_device_operation.cpp",
+   "ttnn/ttnn/bringup/ds41/block_keys/device/block_keys_device_operation.hpp",
+   "ttnn/ttnn/bringup/ds41/block_keys/device/block_keys_device_operation_types.hpp",
+   "ttnn/ttnn/bringup/ds41/block_keys/device/block_keys_program_factory.cpp",
+   "ttnn/ttnn/bringup/ds41/block_keys/device/block_keys_program_factory.hpp",
+   "ttnn/ttnn/bringup/ds41/block_keys/device/kernels/block_keys.cpp",
+   "ttnn/ttnn/bringup/ds41/block_keys/device/kernels/block_keys_args.hpp",
+   "ttnn/ttnn/bringup/ds41/block_keys/sources.cmake",
+   "ttnn/ttnn/bringup/ds41/namespace_nanobind.cpp",
+   "ttnn/ttnn/bringup/ds41/topk_large_indices/CHANGELOG.md",
+   "ttnn/ttnn/bringup/ds41/topk_large_indices/README.md",
+   "ttnn/ttnn/bringup/ds41/topk_large_indices/device/kernels/topk_large_indices_two_level.hpp",
+   "ttnn/ttnn/bringup/ds41/topk_large_indices/device/topk_large_indices_device_operation.cpp",
+   "ttnn/ttnn/bringup/ds41/topk_large_indices/device/topk_large_indices_program_factory.cpp",
+   "ttnn/ttnn/bringup/ds41/topk_large_indices/device/topk_large_indices_program_factory.hpp",
+   "ttnn/ttnn/bringup/ds41/topk_large_indices/tests/unit/test_two_level_narrow.py"
+  ]
+ }
+}

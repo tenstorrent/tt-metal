@@ -3241,6 +3241,126 @@
   },
   "waiting": null
  },
+ "TK.1": {
+  "agent": {
+   "defs": {
+    "models/demos/common/bringup/agents/bringup-engineer.md": {
+     "blob": "9c889be00dec1ce07c0e3b86ba27833801ce117e",
+     "dirty": false
+    },
+    "models/demos/common/bringup/briefs/brief.md": {
+     "blob": "a72ff1beb2fa0ffd78ba8438f67599c498d8554b",
+     "dirty": false
+    },
+    "models/demos/common/bringup/briefs/roles.yaml": {
+     "blob": "88294930a4c9b185d33b2985676c534e16c49d6a",
+     "dirty": false
+    }
+   },
+   "model": "claude-opus-5-5",
+   "session_id": "976936cc-9909-46ef-8490-886e2235f4eb"
+  },
+  "attempt": 2,
+  "attempts": 1,
+  "duration_s": 3.0,
+  "history": [
+   {
+    "reused": [
+     "TK.1#test_determinism",
+     "TK.1#test_chunk8192_reference",
+     "TK.1#test_packed_fast_tier",
+     "TK.1#test_packed_deep_sweep",
+     "TK.1#test_no_rebuild",
+     "TK.1#test_packed_walls",
+     "TK.1#test_packed_walls.6.0",
+     "TK.1#test_packed_walls.7.0",
+     "TK.1#test_packed_walls.8.0",
+     "TK.1#test_skip_positions",
+     "TK.1#test_served_isolation",
+     "TK.1#test_ix4_block_topk_isolation"
+    ],
+    "s": 3.2,
+    "status": "FAIL",
+    "t": "2026-12-15T13:16:38"
+   },
+   {
+    "status": "ABORTED",
+    "t": "2026-12-15T13:17:10",
+    "why": "Overseer: every gate unit passed; only the isolation-reach check fails on indexer.py:block_topk_mode (a settings read the isolation test patches). Do not edit tests or code: that would re-run the whole gate (F355). The overseer handles it."
+   },
+   {
+    "reused": [
+     "TK.1#test_determinism",
+     "TK.1#test_chunk8192_reference",
+     "TK.1#test_packed_fast_tier",
+     "TK.1#test_packed_deep_sweep",
+     "TK.1#test_no_rebuild",
+     "TK.1#test_packed_walls",
+     "TK.1#test_packed_walls.6.0",
+     "TK.1#test_packed_walls.7.0",
+     "TK.1#test_packed_walls.8.0",
+     "TK.1#test_skip_positions",
+     "TK.1#test_served_isolation",
+     "TK.1#test_ix4_block_topk_isolation"
+    ],
+    "s": 3.0,
+    "status": "PASS",
+    "t": "2026-12-15T13:18:32"
+   }
+  ],
+  "last_run": "2026-12-15T13:18:30",
+  "log": "/scratch/dnijemcevic/bringup/deepseek_v41_flash_d_p/runs/galaxy_8x4-full/run1/logs/TK.1.log",
+  "rc": 0,
+  "reason": [],
+  "role": "perf",
+  "stamp": {
+   "reused": [
+    "TK.1#test_determinism",
+    "TK.1#test_chunk8192_reference",
+    "TK.1#test_packed_fast_tier",
+    "TK.1#test_packed_deep_sweep",
+    "TK.1#test_no_rebuild",
+    "TK.1#test_packed_walls",
+    "TK.1#test_packed_walls.6.0",
+    "TK.1#test_packed_walls.7.0",
+    "TK.1#test_packed_walls.8.0",
+    "TK.1#test_skip_positions",
+    "TK.1#test_served_isolation",
+    "TK.1#test_ix4_block_topk_isolation"
+   ],
+   "units": {
+    "TK.1#test_chunk8192_reference": "00cb862023d1f09b",
+    "TK.1#test_determinism": "9e42eea0aa2489ec",
+    "TK.1#test_ix4_block_topk_isolation": "7e504e3437587849",
+    "TK.1#test_no_rebuild": "771f88568e0bbd35",
+    "TK.1#test_packed_deep_sweep": "374289924d5af930",
+    "TK.1#test_packed_fast_tier": "4ccc347f129d1c57",
+    "TK.1#test_packed_walls": "4a0c78d8bfcd531e",
+    "TK.1#test_packed_walls.6.0": "3d1aac33043d262b",
+    "TK.1#test_packed_walls.7.0": "857b637a91117bff",
+    "TK.1#test_packed_walls.8.0": "5dfa259908c87c5e",
+    "TK.1#test_served_isolation": "ecde585343aaf8af",
+    "TK.1#test_skip_positions": "db013b1a86114b15"
+   }
+  },
+  "started": "2026-12-15T13:18:26",
+  "status": "PASS",
+  "units": {
+   "TK.1#test_chunk8192_reference": "PASS",
+   "TK.1#test_determinism": "PASS",
+   "TK.1#test_ix4_block_topk_isolation": "PASS",
+   "TK.1#test_no_rebuild": "PASS",
+   "TK.1#test_packed_deep_sweep": "PASS",
+   "TK.1#test_packed_fast_tier": "PASS",
+   "TK.1#test_packed_walls": "PASS",
+   "TK.1#test_packed_walls.6.0": "PASS",
+   "TK.1#test_packed_walls.7.0": "PASS",
+   "TK.1#test_packed_walls.8.0": "PASS",
+   "TK.1#test_served_isolation": "PASS",
+   "TK.1#test_skip_positions": "PASS"
+  },
+  "waiting": null
+ },
  "UC.1": {
   "ab_pending": null,
   "agent": {

@@ -55,12 +55,6 @@ void bind_grouped_matmul_operation(nb::module_& mod);
 namespace ttnn::operations::bringup::ds41::ckv_bfp4_rows {
 void bind_ckv_bfp4_rows_operation(nb::module_& mod);
 }
-namespace ttnn::operations::bringup::ds41::block_keys {
-void bind_block_keys_operation(nb::module_& mod);
-}
-namespace ttnn::operations::bringup::ds41::block_gather {
-void bind_block_gather_operation(nb::module_& mod);
-}
 namespace ttnn::operations::bringup::ds41::unpack_fp8_rows {
 void bind_unpack_fp8_rows_operation(nb::module_& mod);
 }
@@ -174,8 +168,6 @@ void py_module(nb::module_& mod) {
     ::ttnn::operations::bringup::ds41::fabric_reduce_scatter::bind_fabric_reduce_scatter_operation(mod);
     ::ttnn::operations::bringup::ds41::grouped_matmul::bind_grouped_matmul_operation(mod);
     ::ttnn::operations::bringup::ds41::ckv_bfp4_rows::bind_ckv_bfp4_rows_operation(mod);
-    ::ttnn::operations::bringup::ds41::block_keys::bind_block_keys_operation(mod);
-    ::ttnn::operations::bringup::ds41::block_gather::bind_block_gather_operation(mod);
     ::ttnn::operations::bringup::ds41::unpack_fp8_rows::bind_unpack_fp8_rows_operation(mod);
     ::ttnn::operations::bringup::ds41::pack_fp8_rows::bind_pack_fp8_rows_operation(mod);
     ::ttnn::operations::bringup::ds41::pair_pool::bind_pair_pool_operation(mod);

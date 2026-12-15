@@ -674,3 +674,52 @@
   models/demos/deepseek_v41_flash_d_p/tests/perf/test_mw1_probe.py"`; model: the same with test_mw1_model_probe.py;
   fork checks: tests/perf/test_il1_fork_check.py; gate: `PYTHONPATH=$PWD python -m models.demos.common.bringup gate
   MW.1 --spec $BRINGUP_SPEC --check`.
+
+## TK.1 (perf, attempt 1): main's two-level topk_large_indices narrowed for k <= 512
+
+- Expected saving (written before measuring): the chain (top-512 of the [Sq, T / 32] maxima, block_gather of 512 x 32
+  scores to a [Sq, 16384] DRAM row, top-512 of it, block_keys) is 4 launches and a DRAM round trip of the gathered
+  scores (256 rows x 32 KB = 8 MB a chip a call); the narrowed two-level program does the same selection in one
+  launch (stage 2 at K' 512 on the maxima, the gather into the compute's input CB, stage 3 at K' 512 on 16384
+  candidates, the remap in the writer). DS41-569's 0.81 ms (K' 2048: 2048 blocks, 65536 candidates) should fall to
+  ~0.45-0.55 ms a call at 1M (chain 0.65) and ~0.40-0.45 at 131k (chain 0.52). Per 1M chunk (3 plain indexer layers
+  on the block path, 1x8k / 4x2k): device -0.3..-0.6 ms, host -3 launches a call (~-0.1..-0.3 ms a chunk). 0 below
+  the block path's 196608-key threshold.
+- What (fork ds41/topk_large_indices, the upstream PR shape: two_level.hpp +29 -12, program_factory.cpp +23 -9 (+ the
+  clang-format wrap), program_factory.hpp +12 -3, device_operation.cpp +2 -2): `selection_k(k, true)` = 512 for k <= 512
+  (else 2048); topk_two_level::chunk_keys = the kernel define TOPK_TWO_LEVEL_CHUNK_KEYS (the program's K', default 2048),
+  everything derived from it unchanged in form; host-side `min_width_for` / `max_width_for` / `table_page_bytes_for` /
+  `staging_bytes_for`(K'); the stage-3 remap reads a K' 512 index row slice for slice (it is untilized in rank order,
+  32 slices); the scratch CB exists for every two-level program. Main's kernels otherwise untouched; the K' 512 stages
+  run on the fork's K' 512 split segmented body (IX.4 delta T1). Widths at K' 512: [16416, 524288] (DS41's 1M capacity
+  is 524288 at ratio 2 / chunk 8192: exactly the top).
+- Then (probe pays at every shape): INDEXER_BLOCK_TOPK = two_level (its only value); deleted: the chain in
+  TtIndexer.block_topk (signature now (logits, t, keys_vl)), bsel_buffers / _bsel (the gathered-scores buffer),
+  ttnn.bringup.ds41.block_gather and block_keys (folders, their tests, nanobind registrations, INDEX.md entries);
+  use_block_select and setup also require two_level_fits(t, topk) (outside the narrow widths: the plain top-k; every
+  DS41 box's capacity fits). tests/test_indexer_block_select.py now reads both id lists to the host and a chip's scores
+  only when a row's sets differ (it used block_gather / block_keys block 1 as device gathers). IX.4 / MW.1 probe tests:
+  block_topk's new keyword, sides filtered by the setting's choices.
+- Left as is (follow-ups): the glued derive still writes each chip's valid length in blocks (douts[GLUED_SEGS], the
+  chain's first top-k read it; a native derive section, chunk_program) - unused now; gather_hide's TOPK_COVER_A 0.6 /
+  BSEL_TOPK_COVER_MS 0.5 were measured on the chain (0.62-0.64 ms of steps at 1M; the block top-k is now ~0.44 ms):
+  a re-tune candidate. The legacy native ttnn/cpp/ttnn/operations/block_gather, block_keys: not DS41's (F327).
+- Probe (F340): op tests/perf/test_mw1_probe.py MW1_MODES=chain,two_level (/scratch/dnijemcevic/tk1/op_probe.json),
+  model tests/perf/test_mw1_model_probe.py MW1M_SIDES=chain,two_level (/scratch/dnijemcevic/tk1/model_probe.json), both
+  in one submit before the deletion; record results/probes/TK.1.json (pays). Op test: tests/test_tk1_two_level_narrow.py
+  (wraps the fork's tests/unit/test_two_level_narrow.py: 12 cases, 17 s on the held mesh).
+- Per-chunk values (rule 20): the keys' valid length (valid_length int on the single path, the derived per-chip
+  valid_length_tensor on the glued path) is a runtime arg / device data as before; K' and the width are hashed program
+  attributes fixed by k and the capacity (load-time shapes): 0 builds after warm-up in every probe cell.
+- Core map (rule 18): no matmul; the top-k on the whole grid (sub_cores; a gather-hide region's compute sub-device), as
+  the chain's top-k / gather / keys ops were.
+- Re-run: op `python -m models.demos.common.bringup.resident submit --spec $BRINGUP_SPEC --task TK.1 --cmd
+  "scripts/run_safe_pytest.sh --run-all --no-precompile models/demos/deepseek_v41_flash_d_p/tests/test_tk1_two_level_narrow.py"`;
+  probe (the chain side needs the pre-TK.1 tree): `MW1_OUT=<json> MW1_MODES=chain,two_level <test_packed_walls' env>
+  scripts/run_safe_pytest.sh --run-all --no-precompile models/demos/deepseek_v41_flash_d_p/tests/perf/test_mw1_probe.py`;
+  gate: `PYTHONPATH=$PWD python -m models.demos.common.bringup gate TK.1 --spec $BRINGUP_SPEC --check` (devjob).
+- Gate (`gate TK.1 --check`, one run after the hooks): every unit's metrics pass (determinism 0.0, 0 builds after
+  warm-up, all err / top5 limits, isolation outputs 0); FAIL only on F339 reach: tt/indexer.py:block_topk_mode line
+  244, a docstring-only hunk the check reads as code (DS41-575). block_topk_mode is dead in the model now but the frozen
+  test_ix4_block_topk_isolation monkeypatches it (must exist). Not changed (F348): waiver asked in results/TK.1_report.md.
+  Ladder vs MW.1: 1M tok/s +0.6..+1.5 % every cell, indexer_gather (0.9 ms a 1M chunk) gone, indexer_topk 0.75 -> 0.64.

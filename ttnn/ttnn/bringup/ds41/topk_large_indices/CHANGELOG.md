@@ -43,3 +43,21 @@ Mechanical copy changes (fork_op.py): C++ namespace `ttnn::operations::bringup::
 - Files: CMakeLists.txt, device/kernels/{compute,reader,writer}.cpp, device/kernels/topk_large_indices_two_level.hpp
   (main's), device/kernels/topk_large_indices_runtime_args.hpp (main's), device/topk_large_indices_device_operation*,
   device/topk_large_indices_program_factory*, topk_large_indices_nanobind.cpp (main's).
+
+### Narrow two-level selection for k <= 512 (TK.1)
+- What: a two-level program (block_max_tensor) at k <= 512 selects 512 blocks and sorts its 16,384 candidates at K'
+  512 (main / IX.4: 2048 blocks, 65,536 candidates at K' 2048 for every k). `selection_k(k, true)` is 512 for k <= 512,
+  else 2048; the two-level geometry (topk_two_level::chunk_keys and everything derived from it: table pages, staging,
+  width range) comes from the kernel define TOPK_TWO_LEVEL_CHUNK_KEYS (the program's K'; default 2048) and, on the
+  host, from the `*_for(K')` functions; the width range at K' 512 is [16416, 524288]. The K' 512 indices row is
+  untilized in rank order, so the stage-3 remap reads it slice for slice (two_level_map_slices); a two-level K' 512
+  program creates the scratch CB the remap writes into. Main's kernels otherwise unchanged; stage 2 / 3 run on the
+  fork's K' 512 split segmented body (delta 1).
+- Why: OWNER 2026-12-15: one mechanism, main's. DeepSeek-V4.1's index top-k (k 512) took 0.81 ms a call at 1M on the
+  K' 2048 program (DS41-569) vs 0.65 for PB.BM's chain (top blocks + block_gather + top-k + block_keys). Narrowed:
+  0.24 / 0.44 ms a call at 131k / 1M (chain 0.52 / 0.65; 8x4, tests/perf/test_mw1_probe.py), ids equal to the chain's
+  up to ties at the 512th value; the chain and ttnn.bringup.ds41.block_gather / block_keys were deleted.
+- Needed by: deepseek_v41_flash_d_p TK.1 (INDEXER_BLOCK_TOPK=two_level).
+- Files: device/kernels/topk_large_indices_two_level.hpp, device/topk_large_indices_program_factory.{hpp,cpp},
+  device/topk_large_indices_device_operation.cpp; tests/unit/test_two_level_narrow.py (mesh test; run on the resident
+  runner through models/demos/deepseek_v41_flash_d_p/tests/test_tk1_two_level_narrow.py).

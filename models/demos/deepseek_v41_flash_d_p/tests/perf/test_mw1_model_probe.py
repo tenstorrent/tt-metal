@@ -40,7 +40,14 @@ BATCH_LAYERS = "executed"
 BATCH_ITEM_VARS = ("MW1M_CELLS", "MW1M_N", "MW1M_OUT", "MW1M_SEED", "MW1M_LAYERS", "MW1M_KINDS", "MW1M_SIDES")
 KEY = "INDEXER_BLOCK_TOPK"
 # (fbm, the "off" side of the recorded probe, was removed by MW.1 after it: the sides this code has)
-SIDES = tuple(x for x in os.environ.get("MW1M_SIDES", "chain,two_level").split(",") if x)
+# (TK.1 removed the chain: the sides this code has)
+SIDES = tuple(
+    x
+    for x in os.environ.get("MW1M_SIDES", "chain,two_level").split(",")
+    if x
+    and x
+    in __import__("models.demos.deepseek_v41_flash_d_p.tt.settings", fromlist=["settings"]).settings.table[KEY].choices
+)
 CELLS = ("4x2k|1024000", "1x8k|1024000", "4x2k|131072", "1x8k|131072")
 
 

@@ -39,7 +39,13 @@ BATCH_SHARED = True
 BATCH_LAYERS = "executed"
 BATCH_ITEM_VARS = ("IX4M_CELLS", "IX4M_N", "IX4M_OUT", "IX4M_SEED", "IX4M_LAYERS", "IX4M_KINDS")
 KEY = "INDEXER_BLOCK_TOPK"
-SIDES = ("chain", "two_level")  # (MW.1 removed fbm; the bytes reference is the first side)
+# (MW.1 removed fbm, TK.1 the chain; the bytes reference is the first side: the values this code has)
+SIDES = tuple(
+    x
+    for x in ("chain", "two_level")
+    if x
+    in __import__("models.demos.deepseek_v41_flash_d_p.tt.settings", fromlist=["settings"]).settings.table[KEY].choices
+)
 CELLS = ("4x2k|1024000", "1x8k|1024000", "4x2k|131072", "1x8k|131072")
 
 
