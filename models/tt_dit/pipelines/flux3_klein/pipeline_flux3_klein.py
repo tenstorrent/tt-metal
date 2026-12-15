@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import functools
 import hashlib
+import itertools
 import math
 import time
 from collections import OrderedDict
@@ -350,22 +351,13 @@ class Flux3KleinPipeline:
         multi = [b for b in MULTI_REFERENCE_TOKEN_BUCKETS if b not in REFERENCE_TOKEN_BUCKETS]
         for size in WARMUP_REFERENCE_SIZES:
             self._vae.encode(Image.new("RGB", size))
-        for model in self._transformers:
-            for size in sizes:
-                for bucket in (None, *REFERENCE_TOKEN_BUCKETS, *multi):
-                    images = ()
-                    if bucket in multi:
-                        n = bucket // MULTI_REFERENCE_TOKEN_BUCKETS[0]
-                        side = math.isqrt(MULTI_REFERENCE_TOKEN_BUCKETS[0]) * DOWNSAMPLING_RATIO
-                        images = (Image.new("RGB", (side, side)),) * n
-                    elif bucket is not None:
-                        side = math.isqrt(bucket) * DOWNSAMPLING_RATIO
-                        images = (Image.new("RGB", (side, side)),)
-                    request = Flux3KleinRequest(
-                        WARMUP_PROMPT, model=model, width=size, height=size, seed=0, images=images, steps=2
-                    )
-                    for text_rows in TEXT_BUCKETS_BY_SIDE_AND_REFERENCE_LENGTH.get((size, bucket or 0), TEXT_BUCKETS):
-                        self._generate(request, text_rows)
+        buckets = (None, *REFERENCE_TOKEN_BUCKETS, *multi)
+        for model, size, bucket in itertools.product(self._transformers, sizes, buckets):
+            request = Flux3KleinRequest(
+                WARMUP_PROMPT, model=model, width=size, height=size, seed=0, images=_warmup_references(bucket), steps=2
+            )
+            for text_rows in TEXT_BUCKETS_BY_SIDE_AND_REFERENCE_LENGTH.get((size, bucket or 0), TEXT_BUCKETS):
+                self._generate(request, text_rows)
 
     def validate_request(self, request: Flux3KleinRequest) -> None:
         if request.model not in self._transformers:
@@ -808,6 +800,18 @@ class Flux3KleinPipeline:
             ttnn.deallocate(mask)
         self._transformer_states.clear()
         self._mask_cache.clear()
+
+
+def _warmup_references(bucket: int | None) -> tuple[Image.Image, ...]:
+    """Square references that fill `bucket`: one for a single-reference bucket, 1 MP ones for a multi-reference one."""
+    if bucket is None:
+        return ()
+    if bucket in REFERENCE_TOKEN_BUCKETS:
+        count, tokens = 1, bucket
+    else:
+        count, tokens = bucket // MULTI_REFERENCE_TOKEN_BUCKETS[0], MULTI_REFERENCE_TOKEN_BUCKETS[0]
+    side = math.isqrt(tokens) * DOWNSAMPLING_RATIO
+    return (Image.new("RGB", (side, side)),) * count
 
 
 def _denoise_step(transformer, state, mask: ttnn.Tensor, *, x, text_embedded, t_embed, t_next_embed, dt) -> ttnn.Tensor:
