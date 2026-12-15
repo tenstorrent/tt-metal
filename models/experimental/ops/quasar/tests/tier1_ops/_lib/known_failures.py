@@ -166,7 +166,9 @@ XFAIL: dict[str, dict[str, str]] = {
         "*": _SA_DMK + "transformer/sdpa/device/sparse_ring_sdpa_program_factory.cpp:1512",
     },
     "ttnn.sampling": {
-        "*": "sampling needs INT32 k / input_indices (no UInt32 tiles); the model passes UINT32",
+        "00_1x1x1x32_bf16_i-dram_543be4": "sampling compute kernel fails to build: '_init_sfpu_config_reg' is not in ckernel::sfpu",
+        "01_1x1x1x32_bf16_i-dram_997beb": "sampling compute kernel fails to build: '_init_sfpu_config_reg' is not in ckernel::sfpu",
+        "02_1x1x32x64_bf16_i-dram_49f12c": "sampling needs at least num_users (32) cores in the sub-core grid",
     },
     "ttnn.addcmul": {
         "01_1x1x32x32_f32_i-dram_3d34a7": "FLOAT32 ternary addcmul gives wrong output (PCC 0)",
@@ -176,8 +178,14 @@ XFAIL: dict[str, dict[str, str]] = {
         "01_1x1x32x32_f32_i-dram_d15199": "FLOAT32 ternary lerp with scalar broadcast gives wrong output (PCC 0)",
     },
     # ---- single cases -----------------------------------------------------------------------------------
+    "ttnn.experimental.deepseek_prefill.extract": {
+        "00_64x64_bf16_i-dram_cff082": "extract index tensors must be UINT32; the tests run uint32 / uint16 as INT32",
+    },
+    "ttnn.experimental.deepseek_prefill.insert": {
+        "00_64x64_bf16_i-dram_88ea0d": "insert index tensors must be UINT32; the tests run uint32 / uint16 as INT32",
+    },
     "ttnn.manual_seed": {
-        "00_2_u32_i-dram_4e274c": "DFB 'user_ids' format UInt32 unsupported on Quasar",
+        "00_2_u32_i-dram_4e274c": "manual_seed user_ids must be UINT32; the tests run uint32 / uint16 as INT32",
     },
     "ttnn.add": {
         "02_1_i32_i-dram_9c556a": "binary_ng Quasar gate: ADD i32 ROW_MAJOR with b scalar, broadcast NONE",
@@ -198,12 +206,8 @@ XFAIL: dict[str, dict[str, str]] = {
     "ttnn.clamped_silu_glu": {
         "00_1x1x32x32_bf16_i-dram_707f7d": _DMK,
     },
-    "ttnn.clone": {
-        "00_1x1x2x36_u16_i-dram_583405": "DFB 'src' format UInt16 unsupported on Quasar",
-    },
     "ttnn.cumsum": {
         "01_8_i32_i-dram_500b4d": "cumsum INT32 output wrong on Quasar (7/8 values differ)",
-        "02_19_u32_i-dram_e29f4e": "DFB 'cb_in' format UInt32 unsupported on Quasar",
     },
     "ttnn.divide": {
         "00_1x1x1x32_f32_i-dram_98b776": "Quasar divide binding has no rounding_mode",
@@ -222,10 +226,10 @@ XFAIL: dict[str, dict[str, str]] = {
         "00_1x1x2x2x32_bf16_i-dram_3910c9": "conv3d multicasts on NOC_1; Quasar has one NoC",
     },
     "ttnn.experimental.deepseek.moe.deepseek_moe_gate": {
-        "00_2x16x16_bf16_hs-l1_8c5c22": "DFB 'out' format UInt16 unsupported on Quasar",
+        "00_2x16x16_bf16_hs-l1_8c5c22": "deepseek_moe_gate input_indices_tensor must be UINT16; the tests run uint32 / uint16 as INT32",
     },
     "ttnn.experimental.deepseek_prefill.masked_bincount": {
-        "00_128x4_u16_i-dram_54b83f": "kernel 'reader_masked_bincount' fails to compile for Quasar",
+        "00_128x4_u16_i-dram_54b83f": "masked_bincount input must be UINT16; the tests run uint32 / uint16 as INT32",
     },
     "ttnn.experimental.deepseek_prefill.moe_grouped_topk": {
         "00_64x128_f32_i-l1_ad1ea2": _DMK,
@@ -276,7 +280,7 @@ XFAIL: dict[str, dict[str, str]] = {
         + "experimental/ccl/dit_fused_distributed_rmsnorm/device/dit_fused_distributed_rmsnorm_program_factory.cpp:1311",
     },
     "ttnn.experimental.kda.recurrent_chunk_scan": {
-        "00_1x1x32x64_f32_i-dram_d1a134": "DFB 'chronology_compute' format UInt32 unsupported on Quasar",
+        "00_1x1x32x64_f32_i-dram_d1a134": "recurrent_chunk_scan actual_start must be UINT32; the tests run uint32 / uint16 as INT32",
         "00_1x1x32x64_f32_i-l1_mesh1x2_35b048": _SA_CHRONOLOGY_U32,
     },
     "ttnn.experimental.dit_rms_norm_unary_fused": {
@@ -296,8 +300,9 @@ XFAIL: dict[str, dict[str, str]] = {
         "01_3x2x32x32_bf16_i-dram_c224c9": _DMK,
     },
     "ttnn.gather": {
-        "00_1x1x32x1952_bf16_i-dram_32e81b": "Quasar gather needs a tile-aligned UINT16/UINT32 index tensor",
-        "01_1x1x32x256_bf16_i-l1_7092dc": "Quasar gather needs a tile-aligned UINT16/UINT32 index tensor",
+        "00_1x1x32x1952_bf16_i-dram_32e81b": "fill_implicit_tile_padding rejects the INT32 index tensor on Quasar (where_tile is float-only, #69015)",
+        "01_1x1x32x256_bf16_i-l1_7092dc": "fill_implicit_tile_padding rejects the INT32 index tensor on Quasar (where_tile is float-only, #69015)",
+        "02_1x1x32x64_u32_i-dram_1f88e5": "gather index tensor must be UINT32 or UINT16; the tests run uint32 / uint16 as INT32",
     },
     "ttnn.gelu": {
         "03_1x1x56x32_bf16_hs-l1_014307": "Gen2 forbids self-looped DM DFB 'in_shard' (kernel 'reader')",
@@ -332,9 +337,6 @@ XFAIL: dict[str, dict[str, str]] = {
     "ttnn.min": {
         "01_1x1x32x32_i32_i-dram_724442": "kernel 'reduce' fails to compile for Quasar",
     },
-    "ttnn.minimum": {
-        "01_1x1x32_u32_i-dram_630b5a": "DFB 'in' format UInt32 unsupported on Quasar",
-    },
     "ttnn.moe_routing_remap": {
         "00_1x32_bf16_i-dram_6a3697": _DMK,
     },
@@ -346,9 +348,9 @@ XFAIL: dict[str, dict[str, str]] = {
         "23_32x32_bf16_i-dram_1372ec": "binary_ng Quasar gate: MUL bf16 TILE with b bf16 TILE, broadcast NONE",
     },
     "ttnn.pad": {
-        "00_1x18_u32_i-dram_49077a": "DFB 'data_in' format UInt32 unsupported on Quasar",
-        "01_1x2_u32_i-dram_ef82a7": "DFB 'data_in' format UInt32 unsupported on Quasar",
-        "02_1x1x1x1_u32_i-dram_d27c32": "DFB 'cb_in0' format UInt32 unsupported on Quasar",
+        "00_1x18_u32_i-dram_49077a": "fill_implicit_tile_padding rejects INT32 on Quasar (where_tile is float-only, #69015)",
+        "01_1x2_u32_i-dram_ef82a7": "fill_implicit_tile_padding rejects INT32 on Quasar (where_tile is float-only, #69015)",
+        "02_1x1x1x1_u32_i-dram_d27c32": "Gen2 forbids self-looped DM DFB 'cb_pad' (kernel 'reader')",
         "03_1x32_bf16_i-dram_bdc80a": "Gen2 forbids self-looped DM DFB 'cb_pad' (kernel 'reader')",
         "04_1x32x32_bf16_i-dram_82e8d0": "Gen2 forbids self-looped DM DFB 'cb_pad' (kernel 'writer')",
     },
@@ -360,9 +362,6 @@ XFAIL: dict[str, dict[str, str]] = {
     "ttnn.rms_norm_pre_all_gather": {
         "00_1x1x1x256_bf16_i-dram_597dde": "layernorm_distributed builds Gen1 compute configs only",
         "01_1x1x64x256_bf16_i-dram_01f7ad": "layernorm_distributed builds Gen1 compute configs only",
-    },
-    "ttnn.to_memory_config": {
-        "10_1x2x64_u16_hs-l1_45c98f": "DFB 's2i_input' format UInt16 unsupported on Quasar",
     },
     "ttnn.topk": {
         "03_1x1x32x64_f32_i-dram_239699": "Quasar topk supports BFLOAT16 input only (#63025)",
@@ -382,7 +381,7 @@ XFAIL: dict[str, dict[str, str]] = {
         "*": "factory self-loops 10 compute DFBs on one Neo = 20 tile counters; Quasar has 16 (dataflow_buffer.cpp:1222)",
     },
     "ttnn.transformer.paged_scaled_dot_product_attention_decode": {
-        "08_1x2x8x128_bf16_hs-l1_a2988d": "DFB 'page_table' format UInt16 unsupported on Quasar",
+        "08_1x2x8x128_bf16_hs-l1_a2988d": "sharded paged SDPA decode page_table must be UINT16; the tests run uint32 / uint16 as INT32",
     },
     "ttnn.transformer.scaled_dot_product_attention": {
         "02_1x2x32x64_bf16_i-dram_b9ab0a": "Quasar SDPA copy has no output_concat_heads",
@@ -406,46 +405,9 @@ XFAIL: dict[str, dict[str, str]] = {
     "ttnn.triu": {
         "00_19x19_bf16_i-dram_f1998a": _DMK,
     },
-    "ttnn.untilize": {
-        "07_1x1x32x32_u32_i-dram_a39f4f": "DFB 'in' format UInt32 unsupported on Quasar",
-        "02_1x1x64x32_u32_i-dram_90b15f": "DFB 'in' format UInt32 unsupported on Quasar",
-    },
-    "ttnn.untilize_with_unpadding": {
-        "00_1x1x64x4_u16_i-l1_51d3de": "DFB 'in' format UInt16 unsupported on Quasar",
-    },
-    "ttnn.to_layout": {
-        "05_1x1x64x32_u32_i-dram_926c3d": "DFB 'in' format UInt32 unsupported on Quasar",
-        "11_1x1x16x1_u32_i-dram_04fe9a": "DFB 'in' format UInt32 unsupported on Quasar",
-        "15_1x1x64x32_u32_i-dram_90ccb1": "DFB 'in' format UInt32 unsupported on Quasar",
-        "19_1x1056_u32_i-dram_423eb6": "DFB 'in' format UInt32 unsupported on Quasar",
-        "21_1x1x1x32_u32_i-dram_531603": "DFB 'in' format UInt32 unsupported on Quasar",
-    },
-    "ttnn.typecast": {
-        "08_1x1x32x8_f32_i-dram_725720": "Quasar typecast rejects UINT32/UINT16 output (typecast_device_op.cpp:129)",
-        "09_1x1x1x32_f32_i-dram_b320b9": "Quasar typecast rejects UINT32/UINT16 output (typecast_device_op.cpp:129)",
-        "13_1x16x16_i32_i-l1_eb438b": "Quasar typecast rejects UINT32/UINT16 output (typecast_device_op.cpp:129)",
-        "14_1x32_i32_i-dram_bbcdf3": "Quasar typecast rejects UINT32/UINT16 output (typecast_device_op.cpp:129)",
-        "25_1_i32_i-dram_027705": "Quasar typecast rejects UINT32/UINT16 output (typecast_device_op.cpp:129)",
-        "15_1x1x32x8_u16_i-dram_f55890": "DFB 'in' format UInt16 unsupported on Quasar",
-        "16_2x32x32_u16_hs-l1_2f9dcd": "DFB 'in' format UInt16 unsupported on Quasar",
-        "17_1x1x32x32_u16_i-dram_f5f047": "DFB 'in' format UInt16 unsupported on Quasar",
-        "18_2x16x16_u16_hs-l1_1eb72d": "DFB 'out' format UInt16 unsupported on Quasar",
-        "19_1x1x32x32_u16_i-dram_f38565": "Quasar typecast rejects UINT32/UINT16 output (typecast_device_op.cpp:129)",
-        "20_1x1x1x32_u32_i-dram_dfbab1": "DFB 'in' format UInt32 unsupported on Quasar",
-        "21_1x1x1x32_u32_i-dram_f75976": "DFB 'in' format UInt32 unsupported on Quasar",
-        "22_1x1x32x32_u32_i-dram_d42289": "DFB 'in' format UInt32 unsupported on Quasar",
-        "24_1x1x1x32_f32_i-dram_644a5c": "Quasar typecast rejects UINT32/UINT16 output (typecast_device_op.cpp:129)",
-        "26_1x1x1x32_u32_i-dram_be16a4": "DFB 'in' format UInt32 unsupported on Quasar",
-        "29_1x1x1x32_f32_i-dram_7ea3e7": "Quasar typecast rejects UINT32/UINT16 output (typecast_device_op.cpp:129)",
-        "31_1x1x32x32_u16_i-dram_a67fa9": "DFB 'in' format UInt16 unsupported on Quasar",
-        "32_1x1x32x32_u16_i-dram_ee37cf": "Quasar typecast rejects UINT32/UINT16 output (typecast_device_op.cpp:129)",
-        "33_1x1x1x32_u32_i-dram_dec2b2": "DFB 'in' format UInt32 unsupported on Quasar",
-        "34_1x1x32x32_u32_i-dram_119156": "DFB 'in' format UInt32 unsupported on Quasar",
-    },
     "ttnn.where": {
         "00_1x1x32x1_f32_i-dram_f33f03": "binary_ng gate rejects WHERE_TTS with a float32 subtile column broadcast (COL_A)",
         "01_32x32_bf16_i-dram_21322c": "binary_ng gate rejects WHERE_TTS with a bf16 subtile column broadcast (COL_B)",
-        "06_1x1x16x1_u32_i-dram_a363aa": "DFB 'in' format UInt32 unsupported on Quasar",
     },
     "ttnn.conv2d": {
         "01_1x1x209x8_bf16_hs-l1_f963d4": "HEIGHT_SHARDED activation reuse (4x4 kernel) gives wrong output on Quasar (PCC ~0)",
@@ -462,9 +424,6 @@ XFAIL: dict[str, dict[str, str]] = {
         "40_1x1x64x64_bf16_hs-l1_7cb15f": "PCC 0.9889 < 0.99 on Quasar (conv2d, LoFi)",
         "41_1x1x64x64_bf16_bs-l1_bf7029": "PCC 0.9882 < 0.99 on Quasar (conv2d, LoFi)",
     },
-    "ttnn.fill": {
-        "04_19_u32_i-dram_6e29e3": "DFB 'in' format UInt32 unsupported on Quasar",
-    },
     "ttnn.experimental.gdn.gdn_decode_step": {
         "00_1x1x772_bf16_i-l1_adb5b3": "DFB 'pidx_r' format UInt32 unsupported on Quasar",
     },
@@ -472,16 +431,13 @@ XFAIL: dict[str, dict[str, str]] = {
         "01_1x4x16x512_bf16_i-dram_83dd62": "record incomplete: K cache and head_dim_v not captured (glm53 dsa.py:2281); TypeError at the call",
     },
     "ttnn.experimental.paged_fused_update_cache": {
-        "03_8x1x64x128_mxfp8_i-dram_260eef": "DFB 'page_table' format UInt16 unsupported on Quasar",
+        "03_8x1x64x128_mxfp8_i-dram_260eef": "paged_fused_update_cache page_table must be UINT16; the tests run uint32 / uint16 as INT32",
     },
     "ttnn.plus_one": {
         "04_32_i32_hs-l1_163293": "Gen2 forbids self-looped DM DFB 'in0' (kernel 'reader')",
     },
     "ttnn.experimental.rotary_embedding": {
         "00_1x1x2x256_bf16_i-dram_59c0d0": "DFB 'untilized_cos' uses allow_instance_multi_binding (Gen1 only)",
-    },
-    "ttnn.slice": {
-        "14_2x16x16_u16_hs-l1_a36df4": "DFB 'out' format UInt16 unsupported on Quasar",
     },
     "ttnn.softcap": {
         "*": "SOFTCAP is implemented for Blackhole only (unary_device_operation.cpp:264)",
@@ -497,7 +453,7 @@ XFAIL: dict[str, dict[str, str]] = {
     },
     "ttnn.subtract": {
         "03_8_i32_i-dram_10f7e0": "binary_ng gate rejects SUB with an INT32 input and a scalar",
-        "04_19_u32_i-dram_50ea45": "binary_ng gate rejects SUB with a UINT32 input and a scalar",
+        "04_19_u32_i-dram_50ea45": "binary_ng gate rejects SUB with an INT32 input and a scalar",
     },
     "ttnn.swiglu": {
         "00_1x2x1x64_bf16_i-dram_72239f": _DMK,
