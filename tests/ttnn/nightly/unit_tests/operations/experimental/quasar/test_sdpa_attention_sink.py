@@ -260,11 +260,12 @@ def test_sdpa_decode_attention_sink(device, cur_pos, sliding_window):
     _check(_decode_ref(q, k, v, sink, [cur_pos] * batch, sliding_window), out.float())
 
 
+@pytest.mark.parametrize("cur_pos", DECODE_POSITIONS, ids=[f"pos{p}" for p in DECODE_POSITIONS])
 @pytest.mark.parametrize("sliding_window", [None, 128], ids=["full", "sw128"])
-def test_paged_sdpa_decode_attention_sink_tp8_nh8(device, sliding_window):
+def test_paged_sdpa_decode_attention_sink_tp8_nh8(device, cur_pos, sliding_window):
     """Regression test for num_q_heads <= 16 (GPT-OSS-120B TP=8: 8 Q heads, 1 KV head per chip)."""
     batch = 1
-    nh, nkv, cur_pos = 8, 1, 63
+    nh, nkv = 8, 1
     torch.manual_seed(4322)
     q = torch.randn(1, batch, nh, HEAD_DIM).bfloat16()
     k = torch.randn(batch, nkv, CACHE_SEQ, HEAD_DIM).bfloat16()
