@@ -50,6 +50,11 @@ ap.add_argument("--trace-mb", type=int, default=256)
 ap.add_argument("--l1-small", type=int, default=4096)
 ap.add_argument("--d-target", type=float, default=3.5, help="ms: the median bench D that meets the budget")
 ap.add_argument("--tiny", action="store_true")
+ap.add_argument(
+    "--spmd",
+    action="store_true",
+    help="with --tiny: the REAL arrangement (one SPMD rank on the 1 x 4 ring: silicon, or the MOCK 4xP150 cluster) instead of the ViewRank stand-in on one device",
+)
 args = ap.parse_args()
 B, K, TP = 4, args.k, 4
 t0 = time.time()
@@ -123,9 +128,9 @@ def user_data(u):
 
 mir = DraftMirror(raw, cfg, TP, emb, head, dt=torch.bfloat16, ar_mode="seq", conv_exact=True, score_fp32=True)
 say("tables + draft weights loaded")
-mesh = open_dev() if args.tiny else open_ring(args.trace_mb if args.trace else 0, args.l1_small)
+mesh = open_dev() if args.tiny and not args.spmd else open_ring(args.trace_mb if args.trace else 0, args.l1_small)
 say("device open", mesh)
-spmd = not args.tiny
+spmd = not args.tiny or args.spmd
 emb_t = ttnn.from_torch(
     emb.to(torch.bfloat16),
     dtype=ttnn.bfloat16,
@@ -253,7 +258,7 @@ if args.bench:
 trace_errors = dr.trace_errors
 for stage in list(dr._a.values()) + list(dr._b.values()):
     stage.release()
-(close_dev if args.tiny else close_ring)(mesh)
+(close_dev if args.tiny and not args.spmd else close_ring)(mesh)
 
 
 def stats(x, skip):

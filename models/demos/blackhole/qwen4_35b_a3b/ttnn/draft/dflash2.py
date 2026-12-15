@@ -430,9 +430,9 @@ class DraftTT:
         )  # [1,1,B*K,hidden]
         logits = self.mm(rows, self.head)  # [1,1,B*K,vocab_per]
         vals, idx = ttnn.topk(logits, k=cfg.topk, dim=-1, largest=True, sorted=True)
-        cand = ttnn.to_torch(idx).reshape(B * k, cfg.topk).to(torch.long)
-        val = ttnn.to_torch(vals).reshape(B * k, cfg.topk).float()
-        hp = ttnn.to_torch(self.mm(rows, self.sel_proj)).reshape(B * k, cfg.rank)
+        cand = self.place.read(idx).reshape(B * k, cfg.topk).to(torch.long)
+        val = self.place.read(vals).reshape(B * k, cfg.topk).float()
+        hp = self.place.read(self.mm(rows, self.sel_proj)).reshape(B * k, cfg.rank)
         pred = torch.cat(
             [
                 torch.as_tensor(anchors).repeat_interleave(cfg.topk).view(B, 1, cfg.topk),
@@ -446,7 +446,7 @@ class DraftTT:
         trans = ttnn.matmul(
             ctx, ttnn.transpose(sc, -2, -1), dtype=FP32, memory_config=DRAM, compute_kernel_config=self.ckc
         )
-        trans = ttnn.to_torch(trans).reshape(B * k, cfg.topk, cfg.topk).float()
+        trans = self.place.read(trans).reshape(B * k, cfg.topk, cfg.topk).float()
         return cand, val * cfg.mult, trans
 
     def prep_k(self, k):
