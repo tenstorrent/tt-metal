@@ -924,17 +924,32 @@ FORCE_INLINE void plan_instance(const InstanceArgs& args, uint32_t region_base) 
     const uint32_t first_expert = expert_boundary(instance), end_expert = expert_boundary(instance + 1);
     const uint32_t first_row = first_expert < experts_per_chip ? expert_regions[first_expert] : region_end,
                    end_row = end_expert < experts_per_chip ? expert_regions[end_expert] : region_end;
-    // my experts' entries only: per source, per slice, its run of my experts (a slice is sorted by expert) - each read
-    // keeps its source's 64 B alignment. Each run is indexed relative to the start of its slice. An
-    // instance's entries are at most total_entries / instances + one expert's (the boundaries are the nearest expert
-    // edges): entries_capacity, the build's worst case - packed routing included (the rest of the chip's entries are
-    // other instances')
+    // The run pointers always refer to the start of a slice. Placement applies
+    // the expert prefixes to those pointers, regardless of how much we read.
     uint32_t* runs = reinterpret_cast<uint32_t*>(region_base + layout.runs_offset);
     {
         uint32_t entries_read = 0, read_pointer = region_base + layout.entries_offset;
         for (uint32_t source = 0; source < num_chips; ++source) {
             const uint32_t header = region_base + layout.headers_offset + source * header_bytes;
             const uint32_t* slice_totals = reinterpret_cast<const uint32_t*>(header);
+            // If the whole chip's entries fit this planner, fetch each source's
+            // payload in one read. The per-slice alignment allowance in runs_offset
+            // covers rounding up once per source. Empty slices have equal prefixes.
+            if (total_entries <= layout.entries_capacity) {
+                uint32_t source_entries = 0;
+                for (uint32_t slice = 0; slice < instances; ++slice) {
+                    runs[source * instances + slice] = read_pointer + 4 * source_entries;
+                    source_entries += slice_totals[slice];
+                }
+                if (source_entries) {
+                    const uint32_t bytes = align(4 * source_entries, moe_head_alignment::kAlignBytes);
+                    noc_async_read(packet_source(source) + header_bytes, read_pointer, bytes);
+                    read_pointer += bytes;
+                }
+                continue;
+            }
+            // A busy chip can exceed one planner's capacity. Read only our
+            // experts in each slice, preserving the source's 64-byte alignment.
             for (uint32_t slice = 0, slice_first = 0; slice < instances; slice_first += slice_totals[slice], ++slice) {
                 const uint16_t* prefix = reinterpret_cast<const uint16_t*>(
                     header + 64 + expert_count_block_bytes + slice * instance_block_bytes);
