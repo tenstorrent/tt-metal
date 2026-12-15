@@ -289,6 +289,12 @@ ERF_ERFC_SPECIAL_VALUES = {
 }
 
 
+def _abs_err(got: torch.Tensor, want: torch.Tensor) -> torch.Tensor:
+    """|got - want| in float64, 0 where equal: an infinite lane a tail run leaves unchanged is not NaN."""
+    got, want = got.to(torch.float64), want.to(torch.float64)
+    return torch.where(got == want, 0.0, (got - want).abs())
+
+
 def _plant_erf_special_values(src_A: torch.Tensor, mathop) -> torch.Tensor:
     values = ERF_ERFC_SPECIAL_VALUES[mathop]
     flat = src_A.flatten().clone()
@@ -2573,12 +2579,7 @@ def run_eltwise_unary_sfpu_quasar(
         ), "tan is more than two output steps from the golden"
 
     if mathop in (MathOperation.Erf, MathOperation.Erfc):
-        err = (
-            (res_tensor.to(torch.float64) - golden_tensor.to(torch.float64))
-            .abs()
-            .max()
-            .item()
-        )
+        err = _abs_err(res_tensor, golden_tensor).max().item()
         assert err <= _erf_erfc_atol(
             mathop, approx_mode, formats
         ), f"{mathop.name} is {err} from the golden"
@@ -2588,7 +2589,7 @@ def run_eltwise_unary_sfpu_quasar(
         n = len(values)
         got = res_tensor.flatten()[:n].to(torch.float64)
         want = golden_tensor.flatten()[:n].to(torch.float64)
-        bad = ~((got - want).abs() <= _erf_erfc_atol(mathop, approx_mode, formats))
+        bad = ~(_abs_err(got, want) <= _erf_erfc_atol(mathop, approx_mode, formats))
         assert not bool(
             bad.any()
         ), f"{mathop.name} special inputs {[values[i] for i in torch.nonzero(bad).flatten().tolist()]}: got {got[bad].tolist()}, want {want[bad].tolist()}"
@@ -2753,15 +2754,16 @@ def test_eltwise_unary_sfpu_quasar(
 
 
 # Not multiples of four: sigmoid's one-, two- and three-pair tail groups, alone and after a full group; the odd
-# counts also run silu's single-pair tail group, alone (1) and after full groups (3, 5, 7).
+# counts also run silu's single-pair tail group and erf's single-row pass, alone (1) and after full groups (3, 5, 7).
 SFPU_TAIL_ITERATIONS = [1, 2, 3, 5, 6, 7]
 
 
 @pytest.mark.quasar
 @parametrize(
-    mathop=[MathOperation.Sigmoid, MathOperation.Silu],
+    mathop=[MathOperation.Sigmoid, MathOperation.Silu, MathOperation.Erf],
     formats=_float_formats_for_mathop,
     dest_acc=_dest_acc_for_mathop_formats,
+    approx_mode=_approx_modes_for_mathop,
     sfpu_iterations=SFPU_TAIL_ITERATIONS,
     input_dimensions=runtime([[32, 32]]),
 )
@@ -2769,6 +2771,7 @@ def test_eltwise_unary_sfpu_tail_iterations_quasar(
     mathop,
     formats,
     dest_acc,
+    approx_mode,
     sfpu_iterations,
     input_dimensions,
 ):
@@ -2777,7 +2780,7 @@ def test_eltwise_unary_sfpu_tail_iterations_quasar(
         formats,
         dest_acc,
         mathop,
-        ApproximationMode.No,
+        approx_mode,
         input_dimensions,
         sfpu_iterations=sfpu_iterations,
     )
