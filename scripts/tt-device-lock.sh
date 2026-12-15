@@ -59,7 +59,18 @@ _tt_device_pick_lock_dir() {
     done
     TT_DEVICE_LOCK_DIR=/tmp
 }
-[[ -n "${TT_DEVICE_LOCK_DIR:-}" ]] || _tt_device_pick_lock_dir
+# The pick is per host: a directory picked on another host and inherited through the environment (a login node's
+# runner starting its children on reserved nodes through xrun / srun) is that host's choice, not this one's: pick again
+# (12-15: a LoudBox's /tmp/tt-device.lock belonged to another user, and the golden shards there inherited /tmp from the
+# login node, failed to lock, and their tests went unrun). A directory set by the caller (no TT_DEVICE_LOCK_DIR_HOST) stays.
+if [[ -n "${TT_DEVICE_LOCK_DIR_HOST:-}" && "$TT_DEVICE_LOCK_DIR_HOST" != "$(hostname)" ]]; then
+    unset TT_DEVICE_LOCK_DIR
+fi
+if [[ -z "${TT_DEVICE_LOCK_DIR:-}" ]]; then
+    _tt_device_pick_lock_dir
+    TT_DEVICE_LOCK_DIR_HOST="$(hostname)"
+    export TT_DEVICE_LOCK_DIR_HOST
+fi
 export TT_DEVICE_LOCK_DIR
 
 tt_device_lock_setup() {
