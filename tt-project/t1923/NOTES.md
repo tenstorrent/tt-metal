@@ -167,3 +167,31 @@ note, the reply to serving, the o944 receipt, free the raw frames on the box, re
 - Draft answers: point 1 = the export sharpen (8-bit unsharp floors; 82 % of the S gap), teeth by look = Euler with one
   refine forward; point 2 = not shown by the rule at the fast recipe's time; proposal for stream clips is the fast recipe
   changed (sharpen off or not flooring), not a split recipe.
+
+## Run 7573, state at 18:15 PST 12-14 (after the 4th compaction)
+
+Done since 18:02 PST:
+- Region rows (knit, mouth; `clips/regions.jsonl`), detail rows against the start picture
+  (`clips/first_frames.jsonl`, `clips/first_frames_sharp.jsonl`), background rows (`clips/bg.jsonl`),
+  difference videos (39, page folder `diff/`).
+- Sharpen variants, second generation, arm a seeds 42 and 44 (`sharp/sharp.jsonl`, `sharp/regions_g2.jsonl`):
+  wall S / F / knit S / detail at frame 0
+  - g2-00 no filter: 0.100, 0.111 / 0.061, 0.069 / 0.960, 0.741 / 0.801, 0.819
+  - g2-u25 8-bit unsharp 0.25: 0.134, 0.155 / 0.0695, 0.079 / 1.131, 0.885 / 1.049, 1.075
+  - g2-u10 8-bit unsharp 0.10: 0.134, 0.149 / 0.069, 0.079 / 1.037, 0.805 / 0.893, 0.915
+  - g2-h25 unsharp on 10-bit: 0.111, 0.127 / 0.065, 0.073 / 0.981, 0.755 / 0.822, 0.839
+  - g2-x25 unsharp on 16-bit: 0.099, 0.117 / 0.061, 0.070 / 0.959, 0.740 / 0.801, 0.819
+  - g2-c25 convolution kernel (rounds to nearest): 0.0975, 0.117 / 0.061, 0.070 / 1.125, 0.882 / 1.012, 1.036
+- Reading: ffmpeg's unsharp on 10-bit and 16-bit frames does not sharpen in this build (detail unchanged),
+  so it is no fix. The 8-bit unsharp floors (`>> 16`), so about 15 % of flat-wall pixels drop one grey
+  level in a pattern that changes each frame, at 0.10 as at 0.25. The same 0.25 sharpen as one 5x5
+  kernel through the `convolution` filter rounds to nearest: wall S and F as with no filter (99 % of
+  wall pixels unchanged, shift +0.003), detail 1.01-1.04 of the picture, knit S as the 8-bit 0.25.
+- Proposal for stream clips: the fast recipe changed (its export sharpen), not a split recipe.
+
+Left, in order:
+1. `answer.html`, then `page1923.py <data> <page folder>`; check counts.
+2. Notes: `ROWS erosmax fast, point 2:`; reply to serving (`ttp note --reply 29b59f3e15810926`).
+3. `ttp obligation receipt o944`.
+4. Free `out/main/frames-*.npy` on yyz2-d30u08 (one ssh call).
+5. `tp-commit --check`, result.json with the full `message`.

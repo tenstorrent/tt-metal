@@ -69,14 +69,22 @@ if sh:
     out.append("<h2>The sharpen, second generation</h2><p>The no-sharpen export of arm a decoded and exported again with each filter; shares and shift are of the wall patch at frame 230 against no filter.</p>")
     out.append(table(["clip", "filter", "S", "F", "pixels -1", "pixels +1", "mean shift"],
                      [[r["clip"], html.escape(r["vf"] or "none"), f"{r['S']:.3f}", f"{r['F']:.3f}", r.get("patch_px_share", {}).get("-1", ""), r.get("patch_px_share", {}).get("1", ""), r.get("patch_mean_shift", "")] for r in sh]))
-ff = rows(os.path.join(DATA, "clips", "first_frames.jsonl"))
+ff = rows(os.path.join(DATA, "clips", "first_frames.jsonl")) + rows(os.path.join(DATA, "clips", "first_frames_sharp.jsonl"))
 if ff:
-    out.append("<h2>First frames against the start picture</h2><p>luma lines are read on raw clips; the serving host corrects them for users</p><pre>" +
-               html.escape("\n".join(json.dumps({**r, "clip": os.path.basename(r["clip"])}) for r in ff)) + "</pre>")
+    out.append("<h2>First frames against the start picture (h3_clip_measures.py first_frames)</h2><p>luma lines are read on raw clips; the serving host corrects them for users</p>"
+               "<p>Detail: Laplacian energy of the frame over the start picture's (1.0 = as detailed as the picture). Luma: frame minus frame 0, grey levels.</p>")
+    out.append(table(["clip", "detail f0", "f1", "f8", "f24", "luma f0", "f8 - f0", "f24 - f0", "f120 - f0"],
+                     [[os.path.basename(r["clip"])[:-4]] + [f"{r['soft'][k]:.3f}" for k in ("0", "1", "8", "24")] + [f"{r['luma0']:.1f}"] + [f"{r['luma_delta'][k]:+.2f}" for k in ("8", "24", "120")] for r in ff]))
+g2 = rows(os.path.join(DATA, "sharp", "regions_g2.jsonl"))
+if g2:
+    out.append("<h2>The sharpen variants in the knit and mouth boxes (second generation)</h2>" + table(["clip", "S knit", "S mouth", "S wall"], [[r["clip"], r["S_knit"], r["S_mouth"], r["S_wall"]] for r in g2]))
 bg = rows(os.path.join(DATA, "clips", "bg.jsonl"))
 if bg:
-    out.append("<h2>Background stability (h3_bg_stability.py), each arm against arm d of the same seed</h2><pre>" +
-               html.escape("\n".join(json.dumps({**r, "dense_clip": os.path.basename(r["dense_clip"]), "arm_clip": os.path.basename(r["arm_clip"])}) for r in bg)) + "</pre>")
+    out.append("<h2>Background stability (h3_bg_stability.py), each arm against arm d (3+2 LCM, no sharpen) of the same seed</h2>"
+               "<p>swim: residual motion of the background after the camera fit, pixels; ratio: arm over arm d in d's mask (1.0 = as stable as d).</p>")
+    out.append(table(["arm clip", "swim arm", "swim d", "ratio", "ratio in own mask", "warp err arm", "warp err d"],
+                     [[os.path.basename(r["arm_clip"])[:-4], r.get("arm", {}).get("swim_mean", ""), r.get("dense", {}).get("swim_mean", ""), r.get("ratio_mean", ""), r.get("ratio_own", ""),
+                       r.get("arm", {}).get("warp_err", ""), r.get("dense", {}).get("warp_err", "")] for r in bg]))
 out.append("<h2>The rule, written before the clips</h2><pre>" + html.escape(open(os.path.join(HERE, "RULE.txt")).read()) + "</pre>")
 cj = json.load(open(os.path.join(DATA, "crops", "crops.json")))
 out.append("<h2>3x crops (nearest neighbour)</h2><p>Mouth: the frame with the most teeth in every arm. Knit: the seed's low-motion frame. Under each sheet the same crops as 2 s videos around that frame.</p>")
