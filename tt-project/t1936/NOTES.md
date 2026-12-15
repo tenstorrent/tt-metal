@@ -548,3 +548,31 @@ Next steps (next run):
 5. Sheet (sheet1936.sh, under /home/smarton/fasth3/private/): promised 17:00-17:30 PST.
 6. If chain d fails with the quiet option, start it again with QUIET=0 and say so. At the task's end remove my staged
    files on om-f3-gbh02. A landing follow-up only if an arm passes RULE.txt.
+
+## Run 7715, state at 15:56 PST (12-15)
+
+- Updates of 15:25, 15:35, 15:45 and 15:50 PST taken and acked. f302 parts chain restarted as `t1936-f302k`
+  (order x, h, v: the reverse of yyz2-c21u08; rc file `tt-project/state/runs/7715/t1936-f302k.rc`); it waits for
+  `t1936-f302i` (runs/7694), which still owes 4 clips of noise-lo / noise-hi / upscale-plain and waits for 600 s
+  without a user generation on the box (the 15:50 update: the serving project's own guest jobs, t9485 / t11193, are
+  not users' jobs; pre302.sh reads only the serving worker's /health, so they do not hold it).
+- yyz2-c21u08 chain `t1936-c21d` (rc file in runs/7705): base + three arms done (job 207, ROWS note sent 15:49 PST:
+  none passes RULE.txt); so-vae64 done (job 208, ROWS note 15:55 PST); so-hifi4 rendered 15:53 PST (job 209), its
+  pull runs; so-accurate after it; then the raw file is removed (`RAW_REMOVED` in the chain log; /mnt/raid had 192 G
+  free at 15:53 PST, the owner wants 200 G).
+- New tool `parts1936.py <base lane folder> <arm>=<part folder> ...`: view folder
+  `/home/smarton/fasth3/data/t1936/parts/<base folder name>/` (table.txt by table1936.py) and SEC / STEADY / DELTA
+  lines (seconds per clip and stage from rows.jsonl; first clip of a process is cold). Call for yyz2-c21u08:
+  `O=/home/smarton/fasth3/data/t1936/f302/out; python3 -I tt-project/t1936/parts1936.py $O/c21-c21a so-vae64=$O/c21-c21sov so-hifi4=$O/c21-c21soh so-accurate=$O/c21-c21soa`
+  For om-f3-gbh02 the base folder is `$O/t1936` and the part folders are `$O/t1936soa`, `t1936soh`, `t1936sov`
+  (check the names with `ls $O` once chain302 has collected them).
+- so-vae64 on yyz2-c21u08 (seeds 42/43/44; base in brackets): sweater 0.934/0.674/0.649 (0.978/0.722/0.696), mouth
+  0.380/0.246/0.260 (0.398/0.251/0.266), wall 0.085/0.091/0.098, F 0.0625/0.0721/0.071; detail at frames 0/8/24
+  3-4 % under base (item 4 not met on 3 of 3); item 1 on 0 of 3. Seconds steady: 6.70 against 6.40 s a clip; VAE
+  decode 1.27 against 1.09 s on the device (13 waves / 392 units against 11 / 336); 699 against 706 ms a step.
+  Not clean: load1 18-20, the QUIET rows (on the box, `/mnt/raid/smarton/fasth3-c21u08/quiet/rows.log`, tag
+  t1936-<job tag>) say `clean: no` because job1936c.sh has no gate or clip wraps; the quiet option paused one
+  FastH3 CPU render (pid 2093622) for each job's window and continued it by its trap.
+- Next: ROWS note per part when its shim.txt is in (so-hifi4 about 16:10 PST, so-accurate about 16:25 PST), ROWS
+  note at RAW_REMOVED with the free space, om-f3-gbh02 rows when in, sheet (sheet1936.sh), `ttp obligation progress
+  o948` by 17:10 PST, then the hand-off.
