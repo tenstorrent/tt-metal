@@ -151,13 +151,18 @@ ALWI void tilize_init_short_with_dt(uint32_t old_icb, uint32_t new_icb, uint32_t
  *
  * Return value: None
  *
- * | Param Type | Name             | Description                              | Type     | Valid Range | Required |
- * |----------- |------------------|------------------------------------------|----------|-------------|----------|
- * | Function   | icb              | Input circular buffer identifier         | uint32_t | 0 to 31     | True     |
- * | Function   | block            | Size of tile block to work on            | uint32_t | > 0         | True     |
- * | Function   | ocb              | Output circular buffer identifier        | uint32_t | 0 to 31     | True     |
- * | Function   | input_tile_index | Index of the input tile in the icb       | uint32_t | >= 0        | False    |
- * | Function   | output_tile_index| Index of the output tile in the ocb      | uint32_t | >= 0        | False    |
+ * | Param Type | Name                | Description                              | Type     | Valid Range | Required |
+ * |----------- |---------------------|------------------------------------------|----------|-------------|----------|
+ * | Template   | is_fp32_dest_acc_en | Dest is 32-bit (fp32 accumulation)       | bool     | true/false  | False    |
+ * | Function   | icb                 | Input circular buffer identifier         | uint32_t | 0 to 31     | True     |
+ * | Function   | block               | Size of tile block to work on            | uint32_t | > 0         | True     |
+ * | Function   | ocb                 | Output circular buffer identifier        | uint32_t | 0 to 31     | True     |
+ * | Function   | input_tile_index    | Index of the input tile in the icb       | uint32_t | >= 0        | False    |
+ * | Function   | output_tile_index   | Index of the output tile in the ocb      | uint32_t | >= 0        | False    |
+ *
+ * Quasar: is_fp32_dest_acc_en must equal DST_ACCUM_MODE, the Dest width the kernel is built with (a static_assert
+ * fails the build otherwise). DEST is taken in chunks of tiles, up to the section capacity, instead of one tile per
+ * section; the output order does not depend on the chunking.
  */
 // clang-format on
 template <bool is_fp32_dest_acc_en = DST_ACCUM_MODE>
