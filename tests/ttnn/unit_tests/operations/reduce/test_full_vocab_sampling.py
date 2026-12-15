@@ -43,6 +43,7 @@ _mesh_cases = pytest.mark.parametrize(
 )
 
 
+@pytest.mark.merge_gate
 @_mesh_cases
 @pytest.mark.parametrize("short", [True, False])
 def test_full_vocab_sampling(mesh_device, short, expect_error):
@@ -176,6 +177,7 @@ def test_full_vocab_sampling(mesh_device, short, expect_error):
         ttnn.release_trace(mesh_device, tid)
 
 
+@pytest.mark.merge_gate
 @_mesh_cases
 @pytest.mark.parametrize("short", [True, False])
 def test_full_vocab_tie_distribution(mesh_device, short):
@@ -235,6 +237,7 @@ def test_full_vocab_tie_distribution(mesh_device, short):
         ttnn.release_trace(mesh_device, tid)
 
 
+@pytest.mark.merge_gate
 @pytest.mark.parametrize(
     "blackhole,cores,shape,padded,expected",
     [
