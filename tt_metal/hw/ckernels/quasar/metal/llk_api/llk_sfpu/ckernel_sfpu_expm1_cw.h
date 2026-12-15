@@ -139,8 +139,8 @@ sfpi_inline sfpi::vFloat expm1_cw_finish(sfpi::vFloat t, sfpi::vFloat p, sfpi::v
 // exp(x) - 1 of one row, for callers outside the elu family (tt-llk's expm1_cw test).
 sfpi_inline sfpi::vFloat expm1_cw_clamped(sfpi::vFloat x) {
     sfpi::vFloat x1 = 0.0f, t, t1 = 0.0f, p, p1 = 0.0f;
-    expm1_cw_clamp<false>(x, x1);
-    expm1_cw_rows<false>(CW_INV_LN2, x, x1, t, t1, p, p1);
+    expm1_cw_clamp<false /*TWO*/>(x, x1);
+    expm1_cw_rows<false /*TWO*/>(CW_INV_LN2, x, x1, t, t1, p, p1);
     return expm1_cw_finish(t, p, x);
 }
 

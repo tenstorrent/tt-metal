@@ -689,6 +689,8 @@ ALWI void exp2_tile(uint32_t idst) {
 
 /**
  * Please refer to documentation for any_init.
+ * On Quasar, exp2_tile reads LREG12..14 (vConstFloatPrgm0..2), which this init and other SFPU inits program:
+ * call exp2_tile_init again after any other SFPU init before the next exp2_tile.
  */
 template <bool is_fp32_dest_acc_en = DST_ACCUM_MODE>
 ALWI void exp2_tile_init() {

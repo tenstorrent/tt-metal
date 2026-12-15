@@ -48,9 +48,9 @@ sfpi_inline void elu_rows(sfpi::vFloat inv_ln2, sfpi::vFloat alpha) {
     }
     expm1_cw_clamp<TWO>(x0, x1);
     expm1_cw_rows<TWO>(inv_ln2, x0, x1, t0, t1, p0, p1);
-    elu_finish<is_fp32_dest_acc_en, UNIT_SLOPE, 0>(alpha, t0, p0, x0);
+    elu_finish<is_fp32_dest_acc_en, UNIT_SLOPE, 0 /*ROW*/>(alpha, t0, p0, x0);
     if constexpr (TWO) {
-        elu_finish<is_fp32_dest_acc_en, UNIT_SLOPE, 1>(alpha, t1, p1, x1);
+        elu_finish<is_fp32_dest_acc_en, UNIT_SLOPE, 1 /*ROW*/>(alpha, t1, p1, x1);
     }
 }
 
@@ -64,7 +64,7 @@ sfpi_inline void elu_loop(sfpi::vFloat alpha) {
         sfpi::dst_reg += EXPM1_CW_ROWS;
     }
     if constexpr (ITERATIONS % EXPM1_CW_ROWS) {
-        elu_rows<is_fp32_dest_acc_en, false, UNIT_SLOPE>(inv_ln2, alpha);
+        elu_rows<is_fp32_dest_acc_en, false /*TWO*/, UNIT_SLOPE>(inv_ln2, alpha);
         sfpi::dst_reg++;
     }
 }
@@ -73,9 +73,9 @@ template <bool APPROXIMATION_MODE, bool is_fp32_dest_acc_en, int ITERATIONS = 8>
 inline void calculate_elu(uint slope) {
     // slope 1 (the default) skips the alpha multiply.
     if (slope == 0x3f800000u) {
-        elu_loop<is_fp32_dest_acc_en, true, ITERATIONS>(1.0f);
+        elu_loop<is_fp32_dest_acc_en, true /*UNIT_SLOPE*/, ITERATIONS>(1.0f /*alpha*/);
     } else {
-        elu_loop<is_fp32_dest_acc_en, false, ITERATIONS>(Converter::as_float(slope));
+        elu_loop<is_fp32_dest_acc_en, false /*UNIT_SLOPE*/, ITERATIONS>(Converter::as_float(slope));
     }
 }
 

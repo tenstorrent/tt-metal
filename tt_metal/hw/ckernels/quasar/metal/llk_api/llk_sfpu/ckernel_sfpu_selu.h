@@ -46,9 +46,9 @@ sfpi_inline void selu_rows(float scale, sfpi::vFloat scale_alpha) {
         x1 = expm1_cw_finish(t1, p1, x1);
     }
     const sfpi::vFloat s = scale;
-    selu_finish<is_fp32_dest_acc_en, 0>(s, scale_alpha, x0);
+    selu_finish<is_fp32_dest_acc_en, 0 /*ROW*/>(s, scale_alpha, x0);
     if constexpr (TWO) {
-        selu_finish<is_fp32_dest_acc_en, 1>(s, scale_alpha, x1);
+        selu_finish<is_fp32_dest_acc_en, 1 /*ROW*/>(s, scale_alpha, x1);
     }
 }
 
@@ -63,7 +63,7 @@ inline void calculate_selu(uint32_t scale, uint32_t alpha) {
         sfpi::dst_reg += EXPM1_CW_ROWS;
     }
     if constexpr (ITERATIONS % EXPM1_CW_ROWS) {
-        selu_rows<is_fp32_dest_acc_en, false>(scale_val, scale_alpha);
+        selu_rows<is_fp32_dest_acc_en, false /*TWO*/>(scale_val, scale_alpha);
         sfpi::dst_reg++;
     }
 }

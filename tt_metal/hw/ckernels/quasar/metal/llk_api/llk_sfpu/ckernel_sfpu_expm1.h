@@ -42,6 +42,11 @@
 
 namespace ckernel::sfpu {
 
+// The rounding bias (Prgm2) is 1.5 * 2**23 + 126: the low bits of j + bias are i + 126, so shifting them
+// left by 23 gives the bits of t = 0.5 * 2**i. No init writes vConstFloatPrgm3: that is LREG11, the -1
+// constant, reset per launch and not per op.
+constexpr float EXPM1_ROUNDING_BIAS = 12582912.f + 126.f;  // 1.5 * 2**23 + 126
+
 /*
  * i = rint(a / log(2)), f = a - i * log(2). Then
  * expm1(a) = 2**i * (expm1(f) + 1) - 1.
@@ -55,12 +60,7 @@ namespace ckernel::sfpu {
  *
  * This approach avoids underflow for tiny values, and overflow for huge
  * values.
- *
- * The rounding bias (Prgm2) is 1.5 * 2**23 + 126: the low bits of j + bias are i + 126, so shifting them
- * left by 23 gives the bits of t = 0.5 * 2**i. No init writes vConstFloatPrgm3: that is LREG11, the -1
- * constant, reset per launch and not per op.
  */
-constexpr float EXPM1_ROUNDING_BIAS = 12582912.f + 126.f;  // 1.5 * 2**23 + 126
 
 // Reconstruction of one row from r = expm1(f) and j = i (as a float).
 template <bool is_fp32_dest_acc_en>
@@ -223,11 +223,11 @@ template <bool APPROXIMATION_MODE, bool is_fp32_dest_acc_en, int ITERATIONS>
 inline void calculate_expm1() {
     // Two rows a pass: a coefficient load serves both, and their chains fill each other's SFPMAD latency.
     for (int d = 0; d < ITERATIONS / 2; d++) {
-        _sfpu_expm1_rows_<is_fp32_dest_acc_en, true>();
+        _sfpu_expm1_rows_<is_fp32_dest_acc_en, true /*TWO*/>();
         sfpi::dst_reg += 2;
     }
     if constexpr (ITERATIONS % 2) {
-        _sfpu_expm1_rows_<is_fp32_dest_acc_en, false>();
+        _sfpu_expm1_rows_<is_fp32_dest_acc_en, false /*TWO*/>();
         sfpi::dst_reg++;
     }
 }

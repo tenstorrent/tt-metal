@@ -46,9 +46,9 @@ sfpi_inline void celu_rows(sfpi::vFloat alpha, float alpha_recip) {
     }
     expm1_cw_clamp<TWO>(x0, x1);
     expm1_cw_rows<TWO>(CW_INV_LN2, x0, x1, t0, t1, p0, p1);
-    celu_finish<is_fp32_dest_acc_en, 0>(alpha, t0, p0, x0);
+    celu_finish<is_fp32_dest_acc_en, 0 /*ROW*/>(alpha, t0, p0, x0);
     if constexpr (TWO) {
-        celu_finish<is_fp32_dest_acc_en, 1>(alpha, t1, p1, x1);
+        celu_finish<is_fp32_dest_acc_en, 1 /*ROW*/>(alpha, t1, p1, x1);
     }
 }
 
@@ -63,7 +63,7 @@ inline void calculate_celu(std::uint32_t param0, std::uint32_t param1) {
         sfpi::dst_reg += EXPM1_CW_ROWS;
     }
     if constexpr (ITERATIONS % EXPM1_CW_ROWS) {
-        celu_rows<is_fp32_dest_acc_en, false>(alpha, alpha_recip);
+        celu_rows<is_fp32_dest_acc_en, false /*TWO*/>(alpha, alpha_recip);
         sfpi::dst_reg++;
     }
 }

@@ -213,6 +213,18 @@ sfpi_inline sfpi::vFloat _sfpu_exp_21f_bf16_(sfpi::vFloat val) {
  * (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
  * OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
  */
+constexpr float EXP_FP32_LOG2E = 1.442695f;
+constexpr float EXP_FP32_NEG_LN2_HI = -6.93145752e-1f;
+constexpr float EXP_FP32_NEG_LN2_LO = -1.42860677e-6f;
+// exp(f) on [-ln2/2, ln2/2]: degree-6 minimax polynomial, coefficients of f^6 down to f^2; f^1 and f^0 are 1.
+constexpr float EXP_FP32_COEFFS[] = {
+    1.37805939e-3f,
+    8.37312452e-3f,  // 0x1.125edcp-7
+    4.16695364e-2f,  // 0x1.555b5ap-5
+    1.66664720e-1f,  // 0x1.555450p-3
+    4.99999851e-1f,  // 0x1.fffff6p-2
+};
+
 // Non-finite behaviour of this path:
 //   +-NaN -> NaN    +Inf -> +Inf    -Inf -> 0
 // unsafe = true drops the overflow/underflow guards, as the Blackhole template of the same name does;
@@ -227,25 +239,25 @@ sfpi_inline sfpi::vFloat _sfpu_exp_fp32_accurate_(sfpi::vFloat a) {
     sfpi::vInt i;
     sfpi::vFloat f, r, j;
 
-    r = 1.37805939e-3f;
+    r = EXP_FP32_COEFFS[0];
     if constexpr (base_two) {
         // j = round(a) and i = the same value as an integer, f = (a - j) * ln2.
         j = _sfpu_round_to_nearest_int32_(a, i);
         f = (a - j) * 6.93147182e-1f;
     } else {
         // j = round(a / ln2) (as a float) and i = the same value as an integer.
-        j = _sfpu_round_to_nearest_int32_(1.442695f * a, i);
+        j = _sfpu_round_to_nearest_int32_(EXP_FP32_LOG2E * a, i);
 
         // f = a - j*ln2 (two-part Cody-Waite).
-        f = j * -6.93145752e-1f + a;
-        f = j * -1.42860677e-6f + f;
+        f = j * EXP_FP32_NEG_LN2_HI + a;
+        f = j * EXP_FP32_NEG_LN2_LO + f;
     }
 
-    // r = exp(f) on [-ln2/2, ln2/2] via a degree-6 minimax polynomial in Horner form.
-    r = r * f + 8.37312452e-3f;  // 0x1.125edcp-7
-    r = r * f + 4.16695364e-2f;  // 0x1.555b5ap-5
-    r = r * f + 1.66664720e-1f;  // 0x1.555450p-3
-    r = r * f + 4.99999851e-1f;  // 0x1.fffff6p-2
+    // r = exp(f) in Horner form.
+    r = r * f + EXP_FP32_COEFFS[1];
+    r = r * f + EXP_FP32_COEFFS[2];
+    r = r * f + EXP_FP32_COEFFS[3];
+    r = r * f + EXP_FP32_COEFFS[4];
     r = r * f + 1.0f;
     r = r * f + 1.0f;
 
@@ -337,7 +349,7 @@ sfpi_inline void _exp_fp32_rows_() {
         a[k] = sfpi::dst_reg[k];
     }
     {
-        const sfpi::vFloat log2e = 1.442695f;
+        const sfpi::vFloat log2e = EXP_FP32_LOG2E;
         const sfpi::vFloat c231 = 12582912.0f;
 #pragma GCC unroll 2
         for (int k = 0; k < N; k++) {
@@ -350,21 +362,21 @@ sfpi_inline void _exp_fp32_rows_() {
         }
     }
     {
-        const sfpi::vFloat ln2_hi = -6.93145752e-1f;
+        const sfpi::vFloat ln2_hi = EXP_FP32_NEG_LN2_HI;
 #pragma GCC unroll 2
         for (int k = 0; k < N; k++) {
             f[k] = r[k] * ln2_hi + a[k];
         }
     }
     {
-        const sfpi::vFloat ln2_lo = -1.42860677e-6f;
+        const sfpi::vFloat ln2_lo = EXP_FP32_NEG_LN2_LO;
 #pragma GCC unroll 2
         for (int k = 0; k < N; k++) {
             f[k] = r[k] * ln2_lo + f[k];
         }
     }
     {
-        const sfpi::vFloat c6 = 1.37805939e-3f;
+        const sfpi::vFloat c6 = EXP_FP32_COEFFS[0];
 #pragma GCC unroll 2
         for (int k = 0; k < N; k++) {
             r[k] = c6 * f[k] + sfpi::vConstFloatPrgm0;
@@ -379,7 +391,7 @@ sfpi_inline void _exp_fp32_rows_() {
         r[k] = r[k] * f[k] + sfpi::vConstFloatPrgm2;
     }
     {
-        const sfpi::vFloat c2 = 4.99999851e-1f;
+        const sfpi::vFloat c2 = EXP_FP32_COEFFS[4];
 #pragma GCC unroll 2
         for (int k = 0; k < N; k++) {
             r[k] = r[k] * f[k] + c2;
@@ -412,19 +424,19 @@ sfpi_inline void _exp_fp32_rows_() {
 
 /** @brief The polynomial coefficients _calculate_exp_fp32_ reads from vConstFloatPrgm0..2. */
 inline void _init_exp_fp32_() {
-    sfpi::vConstFloatPrgm0 = 8.37312452e-3f;
-    sfpi::vConstFloatPrgm1 = 4.16695364e-2f;
-    sfpi::vConstFloatPrgm2 = 1.66664720e-1f;
+    sfpi::vConstFloatPrgm0 = EXP_FP32_COEFFS[1];
+    sfpi::vConstFloatPrgm1 = EXP_FP32_COEFFS[2];
+    sfpi::vConstFloatPrgm2 = EXP_FP32_COEFFS[3];
 }
 
 template <int ITERATIONS>
 inline void _calculate_exp_fp32_() {
     for (int d = 0; d < ITERATIONS / 2; d++) {
-        _exp_fp32_rows_<true>();
+        _exp_fp32_rows_<true /*TWO*/>();
         sfpi::dst_reg += 2;
     }
     if constexpr (ITERATIONS % 2) {
-        _exp_fp32_rows_<false>();
+        _exp_fp32_rows_<false /*TWO*/>();
         sfpi::dst_reg++;
     }
 }

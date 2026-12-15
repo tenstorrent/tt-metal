@@ -178,11 +178,11 @@ inline void calculate_exp2() {
         }
     } else {
         for (int d = 0; d < ITERATIONS / 2; d++) {
-            _exp2_bf16_rows_<true>();
+            _exp2_bf16_rows_<true /*TWO*/>();
             sfpi::dst_reg += 2;
         }
         if constexpr (ITERATIONS % 2) {
-            _exp2_bf16_rows_<false>();
+            _exp2_bf16_rows_<false /*TWO*/>();
             sfpi::dst_reg++;
         }
     }
