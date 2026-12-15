@@ -1046,3 +1046,27 @@ def test_typecast_bfloat8_b_ignores_reciprocal_tile_padding(device, width):
 
     # Every real lane is a power of two, so its reciprocal and both encodings are exact.
     _assert_ignores_tile_padding(result, expected, atol=1e-6)
+
+
+def test_typecast_bfloat16_to_float32_is_exact_for_every_bit_pattern(device):
+    """bfloat16 is the top half of float32, so widening is exact: -0.0, NaN, infinities and subnormals included."""
+    bits = torch.arange(-(2**15), 2**15, dtype=torch.int32).to(torch.int16)
+    torch_input = bits.view(torch.bfloat16).reshape(1, 1, 256, 256)
+    expected = torch_input.float().view(torch.int32)
+
+    input_tensor = ttnn.from_torch(torch_input, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device)
+    output = ttnn.to_torch(ttnn.typecast(input_tensor, ttnn.float32)).view(torch.int32)
+
+    mismatch = output != expected
+    assert not mismatch.any(), (
+        f"{mismatch.sum().item()} of 65536 patterns differ, e.g. bf16 0x{expected[mismatch][0].item() >> 16 & 0xFFFF:04x} "
+        f"-> 0x{output[mismatch][0].item() & 0xFFFFFFFF:08x}"
+    )
+
+
+def test_divide_keeps_the_sign_of_a_bfloat16_negative_zero(device):
+    torch_input = torch.full([1, 1, 32, 32], -0.0, dtype=torch.bfloat16)
+    input_tensor = ttnn.from_torch(torch_input, layout=ttnn.TILE_LAYOUT, device=device)
+    ones = ttnn.from_torch(torch.ones_like(torch_input), layout=ttnn.TILE_LAYOUT, device=device)
+    output = ttnn.to_torch(ttnn.divide(ones, input_tensor, dtype=ttnn.float32))
+    assert torch.equal(output, torch.full_like(output, -float("inf")))

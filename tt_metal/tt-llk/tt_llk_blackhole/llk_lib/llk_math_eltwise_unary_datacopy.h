@@ -449,10 +449,22 @@ inline void eltwise_unary_configure_addrmod(const std::uint32_t dst_format)
     }
 }
 
+// An A2D copy into an FP32 Dst moves with MOVA2D when SrcA holds an 8-bit-exponent float. With fp32 accumulation
+// enabled, Blackhole's MOVA2D reads SrcA as TF32 and writes each datum to Dst32b bit for bit, so -0.0, NaN and
+// subnormals survive; the ELWADD (0 + x) it replaces turns them into +0.0, inf and 0. FP16 keeps ELWADD: its 5-bit
+// exponent does not read as TF32.
+inline bool eltwise_unary_a2d_fp32_uses_mova2d(const std::uint32_t dst_format)
+{
+    const std::uint32_t fmt = masked_data_format(dst_format);
+    return fmt == to_underlying(DataFormat::Float16_b) || fmt == to_underlying(DataFormat::Tf32) || fmt == to_underlying(DataFormat::Float32) ||
+           fmt == to_underlying(DataFormat::Bfp8_b) || fmt == to_underlying(DataFormat::Bfp4_b) || fmt == to_underlying(DataFormat::Bfp2_b);
+}
+
 /**
  * @brief Program the datacopy MOP, selecting the move instruction (MOVA2D/MOVB2D/ELWADD) per direction, format, and broadcast.
  *
- * A2D normally uses MOVA2D but falls back to ELWADD when dest is FP32/INT (except UInt16, which stays on MOVA2D) or the datum is UInt8; B2D uses
+ * A2D normally uses MOVA2D but falls back to ELWADD when dest is FP32/INT (except UInt16 and the 8-bit-exponent floats of
+ * eltwise_unary_a2d_fp32_uses_mova2d, which stay on MOVA2D) or the datum is UInt8; B2D uses
  * MOVB2D (or ELWADD for column broadcast without exact_col_bcast, column/scalar broadcast into an FP32 dest, and every broadcast with
  * acc_to_dest) with loop counts derived from the broadcast type.
  *
@@ -487,7 +499,14 @@ inline void eltwise_unary_configure_mop(
         std::uint32_t innerloop = (rows_per_inst == p_mova2d::MOV_1_ROW) ? total_rows : (total_rows >> 3);
         std::uint32_t outerloop = tilize ? 1 : num_faces;
 
-        if (((is_fp32_dest_acc_en || is_int_fpu_en) && !(dst_format == to_underlying(DataFormat::UInt16))) || (dst_format == to_underlying(DataFormat::UInt8)))
+        if (is_fp32_dest_acc_en && eltwise_unary_a2d_fp32_uses_mova2d(dst_format))
+        {
+            ckernel_template tmp(outerloop, innerloop, TT_OP_MOVA2D(p_mov::DEST_NORM, 0, ADDR_MOD_2, p_mova2d::MOV_8_ROWS, 0));
+            tmp.set_end_op(TT_OP_SETRWC(p_setrwc::CLR_AB, 0, 0, 0, 0, p_setrwc::SET_AB));
+            tmp.program();
+        }
+        else if (
+            ((is_fp32_dest_acc_en || is_int_fpu_en) && !(dst_format == to_underlying(DataFormat::UInt16))) || (dst_format == to_underlying(DataFormat::UInt8)))
         {
             // use elwadd to handle unpacking data into src A as fp16, but dest is in fp32 mode OR to handle uint8 datums
             ckernel_template tmp(outerloop, innerloop, TT_OP_ELWADD(0, 0, p_elwise::SRCB_NO_BCAST, ADDR_MOD_2, 0));
