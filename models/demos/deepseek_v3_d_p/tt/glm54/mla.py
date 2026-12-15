@@ -28,11 +28,15 @@ class TtGlm54LoopMLA(ttMLA):
         super().__init__(*args, **kwargs)
         self._two_bank = self._build_two_bank_index()
 
+    def _pass2_distinct_rows(self) -> int:
+        """Each pass-2 query can select its window in addition to the pass-1 top-k."""
+        _, _, query_rows, topk = self.indexer_indices_shape()
+        return query_rows * (int(self.config.loop_window_size) + topk)
+
     def _sparse_kv_gather_rows(self) -> int:
         """ttMLA's rows, and pass 2's compact buffer (window ids beside the top-k), which the dense buffer holds as one
         of pass 2's two parities (_pass2_buffer)."""
-        _, _, query_rows, topk = self.indexer_indices_shape()
-        pass2_rows = query_rows * (int(self.config.loop_window_size) + topk)
+        pass2_rows = self._pass2_distinct_rows()
         slab = self.active_seq_len
         return min(self.max_seq_len, max(super()._sparse_kv_gather_rows(), -(-pass2_rows // slab) * slab))
 
@@ -62,9 +66,7 @@ class TtGlm54LoopMLA(ttMLA):
             )
         _, _, query_rows, topk = self.indexer_indices_shape()
         window = int(self.config.loop_window_size)
-        self._pass2_dispatch_geometry = dict(
-            self._dispatch_geometry, distinct_rows=query_rows * (window + topk)  # window ids beside the top-k
-        )
+        self._pass2_dispatch_geometry = dict(self._dispatch_geometry, distinct_rows=self._pass2_distinct_rows())
         # Pass 2 runs no full layer, so the dense gather buffer is idle while it runs and holds one of its two compact
         # buffers (as GLM-5.3's shared layers do, _dispatch_parity). Safe because the layers use the buffer serially
         # (pass 1 is done before pass 2 writes it) and pass2_attention calls self._dispatch.invalidate() whenever it

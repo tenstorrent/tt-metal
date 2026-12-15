@@ -164,13 +164,8 @@ class SparseKvDispatchPlanner:
         self.prefetched = {}
         # Pre-sends on/off, for comparing against sending every row in line (tests).
         self.presend = True
-        # Full (indexer) layers send their rows with the dispatch, not the KV gather, for chunks starting at or past
-        # this row (set from config.sparse_kv_full_layers_from): their top-k, then the dispatch of every needed row into
-        # a compact buffer, instead of top-k beside the gather, which is faster at shorter caches. None: full layers
-        # always gather.
-        self.full_layers_from = None
-        # On while the runtime warms and captures its traced forwards with a chunk at or past full_layers_from (read
-        # only with device metadata): their full layers dispatch every chunk. Off, they gather.
+        # Set only while warming or capturing a trace in which all full layers dispatch. The cutoff used to
+        # select that trace belongs to the runtime, since several runtimes can share this mesh.
         self.full_layers_dispatch = False
         # Sends enqueued by part name (ALL / PREFIX / REST), counted on the host as they are enqueued.
         self.dispatches = Counter()

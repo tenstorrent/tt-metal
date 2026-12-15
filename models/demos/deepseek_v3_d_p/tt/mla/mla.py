@@ -871,7 +871,6 @@ class ttMLA:
             and sparse_kv_dispatch_supported(mesh_device, dispatch_stripe_chunk, self.max_seq_len, self.ccl_num_links)
         ):
             self._dispatch = self.tt_ccl.get_sparse_kv_dispatch_planner(self.ccl_num_links)
-            self._dispatch.full_layers_from = full_layers_from
             if own_is_full:
                 # From the cutoff on the layer sends the rows its top-k selected into a compact buffer instead of
                 # gathering the prefix (_full_layer_dispatches), so its gathers stop below the cutoff.

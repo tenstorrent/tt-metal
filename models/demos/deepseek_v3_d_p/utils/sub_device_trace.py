@@ -179,14 +179,11 @@ class SubDeviceTraceController:
                 self._current_tid = ttnn.begin_trace_capture(self.mesh_device, cq_id=self.cq_id)
                 variants[name]()
                 self._end_segment()
-        except BaseException:
-            # Every list back under the outer program; the failing variant's open segment stays the current one, which
-            # abort_capture() ends after it (release() walks it under the manager that variant left loaded).
-            outer.append((self._VARIANTS, recorded))
+        finally:
+            # Keep even a failed variant reachable so release() visits its manager transitions before the
+            # open segment that abort_capture() closes.
             self._program = outer
-            raise
-        self._program = outer
-        self._program.append((self._VARIANTS, recorded))
+            outer.append((self._VARIANTS, recorded))
 
     def _split(self, kind, payload):
         # Close the current segment, perform the real host action (load/clear only; ACK has no

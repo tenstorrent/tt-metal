@@ -6,6 +6,7 @@ import contextlib
 import os
 import time
 from dataclasses import dataclass
+from functools import cached_property
 from pathlib import Path
 from typing import Optional, Tuple, Union
 
@@ -289,7 +290,7 @@ class TtPrefillRuntime:
         # Traced packed forward: {n: controller of the capture for n real chunks} for n < forward_chunks (the capture
         # for a full forward stays in _controller). Every capture writes the same _trace_output / _trace_indices_out.
         self._controllers_by_real_count = {}
-        # The captures replayed for forwards with a chunk at or past the dispatch planner's full_layers_from (their full
+        # The captures replayed for forwards with a chunk at or past this runtime's full-layer cutoff (their full
         # layers dispatch every chunk): (controller, packed captures by real-chunk count); None when there are none.
         self._dispatch_captures = None
         # Whether the captured full layers gather into a buffer with fewer rows than their cache (capture_trace).
@@ -1036,8 +1037,7 @@ class TtPrefillRuntime:
             prev_sink = self._layer_completion_sink
             self._layer_completion_sink = NullLayerCompletionSink()
             # A chunk at the full-layer dispatch cutoff compiles the dispatching forward too.
-            planner = self._full_layers_planner()
-            starts = [0] if planner is None else [0, planner.full_layers_from]
+            starts = [0] if self._full_layers_from is None else [0, self._full_layers_from]
             try:
                 for start in starts:
                     self.prefill_chunk(
@@ -1086,10 +1086,9 @@ class TtPrefillRuntime:
             [PrefillChunk(0, cache_read_start, cache_read_start + chunk)] + [empty] * (n - 1),
             [PrefillChunk(0, cache_read_start, cache_read_start + chunk // 2)] + [empty] * (n - 1),
         ]
-        planner = self._full_layers_planner()
-        if planner is not None:
+        start = self._full_layers_from
+        if start is not None:
             # A forward at the full-layer dispatch cutoff: the dispatching programs.
-            start = planner.full_layers_from
             plan.append([PrefillChunk(0, start, start + chunk)] + [empty] * (n - 1))
         logger.info(f"TtPrefillRuntime.compile() — warming first / cache-read / ragged packed forwards ({n} x {chunk})")
         prev_sink = self._layer_completion_sink
@@ -1417,52 +1416,43 @@ class TtPrefillRuntime:
         if idx is not None:
             self.model.last_indexer_indices = self._trace_indices_out if capture else None
 
-    def _full_layers_planner(self):
-        """The sparse KV dispatch planner when its full layers dispatch from a cache-length cutoff a whole chunk of this
-        runtime can reach, else None (then no dispatching forward is warmed or captured; a ragged last chunk past the
-        cutoff gathers)."""
-        planner = getattr(get_tt_ccl(self.mesh_device), "sparse_kv_dispatch_planner", None)
-        if planner is None or planner.full_layers_from is None:
-            return None
-        return planner if planner.full_layers_from + self.config.chunk_size <= self.config.max_seq_len else None
-
-    def _dispatches_at(self, start: Optional[int]) -> bool:
-        """Whether a forward whose deepest chunk starts at `start` runs with its full layers dispatching every chunk; a
-        forward with every chunk before the cutoff gathers."""
-        planner = self._full_layers_planner()
-        return planner is not None and start is not None and start >= planner.full_layers_from
-
-    def _chunk_replays_dispatching(self, actual_start: Optional[int]) -> bool:
-        """Whether a one-chunk traced forward replays the capture with full layers dispatching. Without a host start
-        (it is only in metadata_msg), it does when the gather buffer may hold too few rows for the prefix: its full
-        layers serve every start."""
-        if self._dispatch_captures is None:
-            return False
-        if actual_start is None:
-            return self._full_layer_gathers_bounded
-        return self._dispatches_at(actual_start)
-
-    def _full_layer_gather_buffer_bounded(self) -> bool:
-        """Whether a full layer of this model with the dispatch cutoff gathers into a buffer with fewer rows than its
-        cache: then a forward with a chunk past the cutoff must replay the dispatching capture."""
-        if self._full_layers_planner() is None:
-            return False
+    def _dispatching_full_layers(self):
+        """Full MLAs on this rank whose dispatch cutoff a whole chunk can reach."""
         # The MTP predictor can be the only full indexer on the last rank.
         trace_blocks = getattr(self.model, "_trace_blocks", None)
         blocks = trace_blocks() if trace_blocks is not None else getattr(self.model, "layers", ())
         for block in blocks:
-            mla = getattr(block, "mla", None) or getattr(block, "attention", None)  # (Kimi K3 blocks: attention)
-            mla = getattr(mla, "mla", mla)  # (Kimi K3's TtK3MlaAttention wraps the ttMLA)
-            if getattr(mla, "_full_layers_from", None) is None:
-                continue
-            if mla._sparse_kv_gather_buffer.shape[2] < mla._sparse_kv_gather_spec["seq_len"]:
-                return True
-        return False
+            mla = getattr(block, "mla", None) or getattr(block, "attention", None)
+            mla = getattr(mla, "mla", mla)  # Kimi K3's TtK3MlaAttention wraps the ttMLA.
+            cutoff = getattr(mla, "_full_layers_from", None)
+            if cutoff is not None and cutoff + self.config.chunk_size <= self.config.max_seq_len:
+                yield mla
+
+    @cached_property
+    def _full_layers_from(self) -> Optional[int]:
+        """The first start requiring dispatch here. Other runtimes on the mesh share the planner but may have
+        different cutoffs. A dispatching trace serves every full layer once any of them needs it."""
+        return min((mla._full_layers_from for mla in self._dispatching_full_layers()), default=None)
+
+    def _full_layer_gather_buffer_bounded(self) -> bool:
+        """Check the actual buffer at capture time, after all layers have reserved their rows."""
+        return any(
+            mla._sparse_kv_gather_buffer.shape[2] < mla._sparse_kv_gather_spec["seq_len"]
+            for mla in self._dispatching_full_layers()
+        )
+
+    def _replays_dispatching(self, start: Optional[int]) -> bool:
+        """Use the deepest chunk's start. If only device metadata has it, dispatch whenever a prefix might be clipped."""
+        if self._dispatch_captures is None or self._full_layers_from is None:
+            return False
+        if start is None:
+            return self._full_layer_gathers_bounded
+        return start >= self._full_layers_from
 
     def _set_full_layers_dispatch(self, on: bool) -> None:
         """Makes the traced forwards that follow dispatch every chunk in their full layers (on) or gather (off); eager
         forwards decide from the chunk start on the host."""
-        self._full_layers_planner().full_layers_dispatch = on
+        get_tt_ccl(self.mesh_device).sparse_kv_dispatch_planner.full_layers_dispatch = on
 
     def _trace_room(self) -> int:
         """The largest contiguous free run of the trace region (bytes per device): what one more capture can take."""
@@ -1474,7 +1464,7 @@ class TtPrefillRuntime:
         full forward's capture). The dispatching capture also records each full layer's plan and dispatch (measured
         about 5% more on GLM-5.3's 39-layer stages, not bounded), and a capture that does not fit is fatal, so it
         needs a quarter more than the gathering one."""
-        if self._full_layers_planner() is None:
+        if self._full_layers_from is None:
             return False
         # Its copies into the first capture's outputs must not follow the MTP predictor's variant region, which ends a
         # capture: the predictor runs on the last rank, which has no outputs.
@@ -1501,7 +1491,7 @@ class TtPrefillRuntime:
     def _warm_dispatching(self, kv_caches: MlaKvCaches) -> None:
         """Warms the traced forwards with full layers dispatching (each real-chunk count's too, packed), before the
         gathering warm pass, whose outputs compile() ends with."""
-        if self._full_layers_planner() is None:
+        if self._full_layers_from is None:
             return
         self._set_full_layers_dispatch(True)
         try:
@@ -1552,7 +1542,7 @@ class TtPrefillRuntime:
         self._dispatch_captures = (dispatching, {})
         logger.info(
             f"[trace] captured the forward with full layers dispatching (forwards from "
-            f"{self._full_layers_planner().full_layers_from}); trace region in use "
+            f"{self._full_layers_from}); trace region in use "
             f"{self._controller.trace_bytes() / 2**20:.2f} MB"
         )
         return dispatching_bytes
@@ -2187,7 +2177,7 @@ class TtPrefillRuntime:
             start = max(c.actual_start for c in chunks if not c.is_empty)
             controller, by_real_count = (
                 self._dispatch_captures
-                if self._dispatch_captures is not None and self._dispatches_at(start)
+                if self._replays_dispatching(start)
                 else (self._controller, self._controllers_by_real_count)
             )
             by_real_count.get(n_real, controller).replay(variant=mtp_variant)
@@ -2438,9 +2428,8 @@ class TtPrefillRuntime:
                 else:
                     ttnn.copy(indexer_indices, self._trace_indices_in)
                     ttnn.deallocate(indexer_indices)
-            (self._dispatch_captures[0] if self._chunk_replays_dispatching(actual_start) else self._controller).replay(
-                variant=mtp_variant
-            )
+            controller = self._dispatch_captures[0] if self._replays_dispatching(actual_start) else self._controller
+            controller.replay(variant=mtp_variant)
 
             # Non-last rank: return the persistent output activation (replay just refreshed it) for the
             # driver to forward downstream over D2D. Last/single rank: the populated KV cache is the output.
