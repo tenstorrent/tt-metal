@@ -42,7 +42,6 @@ from helpers.test_config import BuildMode, TestConfig
 from helpers.test_variant_parameters import (
     ACC_TO_DEST,
     BROADCAST_TYPE,
-    DISABLE_SRC_ZERO_FLAG,
     INPUT_DIMENSIONS,
     LOOP_FACTOR,
     NUM_BLOCKS,
@@ -50,7 +49,6 @@ from helpers.test_variant_parameters import (
     NUM_FACES_C_DIM,
     NUM_FACES_R_DIM,
     NUM_TILES_IN_BLOCK,
-    PARTIAL_FACE,
     REUSE_DEST_TYPE,
     STOCHASTIC_ROUNDING,
     TEST_FACE_DIMS,
@@ -74,8 +72,9 @@ broadcast_types = [
 ]
 dest_acc = [DestAccumulation.Yes, DestAccumulation.No]
 # NOTE: disable_src_zero_flag is no longer an unpack hw_configure parameter - the Src zero-substitution
-# flag is owned by the math-side data-format state tracker. This list is kept as a
-# single value to preserve the test-variant wiring; full removal of the parameter is tracked in #47001.
+# flag is owned by the math-side data-format state tracker. This list is kept as a single value to
+# preserve the test ids only; unpack_A_test.cpp does not read it, so it is not passed to the kernel.
+# Full removal of the parameter is tracked in #47001.
 disable_src_zero_flags = [False]
 acc_to_dest_flags = [False, True]
 stochastic_rnd = [StochasticRounding.No]
@@ -390,7 +389,6 @@ def test_unpack_comprehensive(
 ):
 
     # torch.manual_seed(0.0)
-    partial_face = face_r_dim < 16
     num_faces_r_dim, num_faces_c_dim = legacy_num_faces_to_grid(num_faces)
 
     src_A, tile_cnt_A, src_B, tile_cnt_B = generate_stimuli(
@@ -540,13 +538,6 @@ def test_unpack_comprehensive(
                 BROADCAST_TYPE(broadcast_type),
                 ACC_TO_DEST(acc_to_dest),
                 REUSE_DEST_TYPE(reuse_dest),
-                PARTIAL_FACE(
-                    partial_a=partial_face,
-                    partial_face_pack=partial_face,
-                    partial_b=partial_face,
-                    partial_face_math=partial_face,
-                ),
-                DISABLE_SRC_ZERO_FLAG(disable_src_zero),
                 LOOP_FACTOR(1),
             ],
             runtimes=[
@@ -700,13 +691,6 @@ def test_unpack_A_targeted_tensor_shape_coverage(
                 BROADCAST_TYPE(BroadcastType.None_),
                 ACC_TO_DEST(False),
                 REUSE_DEST_TYPE(EltwiseBinaryReuseDestType.NONE),
-                PARTIAL_FACE(
-                    partial_a=face_r_dim < 16,
-                    partial_face_pack=face_r_dim < 16,
-                    partial_b=face_r_dim < 16,
-                    partial_face_math=face_r_dim < 16,
-                ),
-                DISABLE_SRC_ZERO_FLAG(False),
                 LOOP_FACTOR(1),
             ],
             runtimes=[
@@ -752,6 +736,7 @@ def test_unpack_A_targeted_tensor_shape_coverage(
 
 
 # Face transpose with Float32 unpack to dest (the compute API transpose_init path). Shared with perf_unpack_A.py.
+# Only 32x32 reorders faces; 16x16 is one face, so it is an identity copy that checks the assert accepts the mode.
 UNPACK_A_TRANSPOSE_OF_FACES_SWEEP = dict(
     tile_dimensions=[[FACE_DIM, FACE_DIM], [TILE_DIM, TILE_DIM]]
 )
@@ -807,13 +792,6 @@ def _run_unpack_A_transpose_of_faces_unpack_to_dest(
                 BROADCAST_TYPE(BroadcastType.None_),
                 ACC_TO_DEST(False),
                 REUSE_DEST_TYPE(EltwiseBinaryReuseDestType.NONE),
-                PARTIAL_FACE(
-                    partial_a=False,
-                    partial_face_pack=False,
-                    partial_b=False,
-                    partial_face_math=False,
-                ),
-                DISABLE_SRC_ZERO_FLAG(False),
                 LOOP_FACTOR(loop_factor),
             ],
             "runtimes": [
