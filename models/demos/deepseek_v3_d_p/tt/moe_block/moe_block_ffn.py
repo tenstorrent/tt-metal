@@ -274,6 +274,23 @@ class TtMoEBlockFfn:
             dtypes = moe_block_utils.MoEDtypes()
             t0 = time.time()
             res = moe_block_utils.MoEBlockResources(self.mesh, self.dims, cfg, dtypes)
+            combine = _combine_config(opts)
+            # GLM on a 4x4 stage, packed prefill with split fabric rows. The automatic
+            # layout dedicates eight cores to ports and leaves twelve for reduction.
+            # Running the port writers on accumulator cores keeps all twenty reducers.
+            if (
+                combine is None
+                and tuple(self.mesh.shape) == (4, 4)
+                and (chunk, int(forward_chunks)) in ((5120, 2), (7680, 3), (8192, 4), (9728, 4))
+                and opts.sp_axis == 0
+                and opts.combine_snap is None
+                and (self.dims.num_experts, self.dims.top_k) == (256, 8)
+                and (self.dims.routed_width, self.dims.routed_expert_hidden_dim) == (6144, 2048)
+                and ttnn.get_tt_fabric_max_payload_size_bytes() == 6208
+            ):
+                combine = moe_block_utils.CombineConfig()
+                combine.mode = moe_block_utils.CombineMode.AccOnPorts
+                combine.landing = moe_block_utils.CombineLanding.FlatCores
             block = MoEBlock(
                 self.mesh,
                 res,
@@ -282,7 +299,7 @@ class TtMoEBlockFfn:
                 # (the flat plan's own choices: the gate/up read pieces from its weight block's bytes, the sub-blocks
                 # fitted into the combine's arena)
                 layout=moe_block_utils.FlatLayoutOptions(),
-                combine=_combine_config(opts),
+                combine=combine,
             )
             logger.info(f"MoE block: {opts}, flat layout {block.expert_kw['layout']}")
             logger.info(
