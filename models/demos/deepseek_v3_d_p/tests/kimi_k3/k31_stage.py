@@ -5,7 +5,7 @@
 measured user capacity of each layout, and any stage of either layout built with the K3 manifest's knobs.
 
 Two layouts: PP4 (one 8x4 stage per galaxy, SP=8 on axis 0, 5120-token chunks), and the manifest's default, K3's
-4x4 stages (two per galaxy, SP=4 on axis 1, TP=4 on axis 0, 2560-token chunks), eight of them for the 93 layers.
+4x4 stages (two per galaxy, SP=4 on axis 0, TP=4 on axis 1, 2560-token chunks), eight of them for the 93 layers.
 `STAGE_LAYOUTS` holds both; it is the one owner of the layouts in the tests (synthetic.py derives from it)."""
 
 from __future__ import annotations
@@ -17,7 +17,7 @@ import pytest
 from loguru import logger
 
 from models.demos.common.prefill.adapter import PrefillRunParams, get_adapter
-from models.demos.common.prefill.runners.runner_utils import compute_layer_split
+from models.demos.common.prefill.runners.runner_utils import SP_AXIS, compute_layer_split
 from models.demos.deepseek_v3_d_p.reference.kimi_k3_1_config import KimiK31Config
 from models.demos.deepseek_v3_d_p.tests.fabric_profiles import torus_x_device_params, torus_xy_device_params
 from models.demos.deepseek_v3_d_p.tt.moe_impl import moe_block_fabric_payload_size
@@ -42,12 +42,16 @@ PP4_MAX_USERS = 76
 # 4x4 count was (#61481): 96 serves one full 1,049,600-token request; 97 fails in compile, the DSA indexer's score
 # buffer (42.6 MB per DRAM bank) finding no contiguous block (largest 38.4 MB of 63.3 MB free): fragmentation, not
 # total DRAM. 98 fails there too, 100 at the MoE dispatch buffer, 104 at the KDA slabs, 112 and up at the kvpe cache.
-# K3 allocates two slots under its limit (127 of 129); K3.1 allocates its measured maximum, at 4x4 and 8x4.
-STAGE0_4X4_MAX_USERS = 96
+# With the KDA state SP-sharded (#66430), stage 0 fits 103.
+STAGE0_4X4_MAX_USERS = 103
+# The users kimi_k3_1.json allocates for the 4x4 layout, below stage 0's maximum: SC4's stages 4-6 carry more AttnRes
+# history than stage 0 and bound the count (before sharding, 96 ran them out of DRAM on the first chunk, CI run
+# 45061518673). #67553 sets 100 from a per-bank DRAM model of stages 4-6 (100.96-101.04) after sharding. The 8x4 layout
+# keeps its measured maximum (PP4_MAX_USERS).
+MANIFEST_4X4_USERS = 100
 
-# The 4x4 stage of kimi_k3_1.json: SP on the tray half's axis-1 ring, TP on axis 0.
+# The 4x4 stage of kimi_k3_1.json: SP on axis 0 and TP on the tray half's axis-1 ring, as the runner places them.
 MESH_4X4 = (4, 4)
-SP_AXIS_4X4, TP_AXIS_4X4 = 1, 0
 CHUNK_4X4 = 2560
 NUM_STAGES_4X4 = 8
 # (first layer, layer count) of each 4x4 stage: twelve layers (one AttnRes block) each, nine on the last.
@@ -74,15 +78,14 @@ class StageLayout:
 
 # Mesh shape -> layout: one Galaxy as one 8x4 stage, or one tray half as one 4x4 stage.
 STAGE_LAYOUTS = {
-    MESH: StageLayout(sp_axis=0, chunk=CHUNK, stages=tuple(STAGES)),
-    MESH_4X4: StageLayout(sp_axis=SP_AXIS_4X4, chunk=CHUNK_4X4, stages=tuple(STAGES_4X4)),
+    MESH: StageLayout(sp_axis=SP_AXIS, chunk=CHUNK, stages=tuple(STAGES)),
+    MESH_4X4: StageLayout(sp_axis=SP_AXIS, chunk=CHUNK_4X4, stages=tuple(STAGES_4X4)),
 }
-assert STAGE_LAYOUTS[MESH_4X4].tp_axis == TP_AXIS_4X4
 
 # The runner's mesh for each layout, at the adapter's fabric payload (raised to one combine row of the MoE block, K3.1's
 # MoE, as the runner raises it) and L1_SMALL and the default trace region:
-# 8x4 Ring/Ring; 4x4 Linear/Ring (FABRIC_2D_TORUS_X), which the runner opens for an SP-on-axis-1 rank. The 4x4
-# row needs the Galaxy narrowed to one tray half (TT_VISIBLE_DEVICES and the 4x4 descriptor, set by
+# 8x4 Ring/Ring; 4x4 Linear/Ring (FABRIC_2D_TORUS_X), the wraps of the runner's 4x4 descriptor.
+# The 4x4 row needs the Galaxy narrowed to one tray half (TT_VISIBLE_DEVICES and the 4x4 descriptor, set by
 # tests/run_4x4_stage_tests.sh); unnarrowed, the system mesh is 8x4 and requires_mesh_topology skips it.
 PLACEMENT = [
     pytest.param(
@@ -103,7 +106,7 @@ PLACEMENT = [
             trace_region_size=TRACE_REGION_SIZE,
         ),
         marks=pytest.mark.requires_mesh_topology(mesh_shape=MESH_4X4, topology="mesh-4x4"),
-        id="4x4-sp1",
+        id="4x4",
     ),
 ]
 

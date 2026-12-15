@@ -14,17 +14,17 @@
 #include <utility>
 #include <vector>
 
-#include <tt-metalium/core_coord.hpp>
-#include <tt-metalium/distributed.hpp>
+#include <tt-metalium/vocabulary/core_coord.hpp>
+#include <tt-metalium/execution/distributed.hpp>
 #include <tt-metalium/experimental/forge_backdoor/global_semaphore.hpp>
 #include <tt-metalium/experimental/global_circular_buffer.hpp>
 #include <tt-metalium/experimental/inspector.hpp>
 #include <tt-metalium/experimental/prefetcher_pipe.hpp>
-#include <tt-metalium/global_circular_buffer.hpp>
-#include <tt-metalium/global_semaphore.hpp>
-#include <tt-metalium/host_api.hpp>
-#include <tt-metalium/mesh_command_queue.hpp>
-#include <tt-metalium/mesh_device.hpp>
+#include <tt-metalium/memory/cross_program/global_circular_buffer.hpp>
+#include <tt-metalium/memory/cross_program/global_semaphore.hpp>
+#include <tt-metalium/workload/legacy/host_api.hpp>
+#include <tt-metalium/execution/mesh_command_queue.hpp>
+#include <tt-metalium/mesh/mesh_device.hpp>
 
 #include "impl/context/metal_context.hpp"
 #include "impl/dataflow_buffer/prefetcher_pipe.hpp"
@@ -226,6 +226,8 @@ TEST_F(ExplicitCqTest, DeprecatedThreadLocalSelectionStillHonoredWhenIdOmitted) 
     EXPECT_EQ(GetCurrentCommandQueueIdForThread(), 1);
     EXPECT_EQ(mesh_device->mesh_command_queue().id(), 1);
     EXPECT_EQ(mesh_device->mesh_command_queue(0).id(), 0);  // explicit id wins
+    EXPECT_EQ(mesh_device->mesh_command_queue(std::nullopt).id(), 1);
+    EXPECT_EQ(mesh_device->mesh_command_queue(std::optional<uint8_t>{0}).id(), 0);
     EXPECT_EQ(PopCurrentCommandQueueIdForThread(), 1);
 
     EXPECT_EQ(mesh_device->mesh_command_queue().id(), 0);

@@ -15,11 +15,11 @@
 #include <vector>
 
 #include <tt-metalium/workload/specification/program_spec.hpp>
-#include <tt-metalium/mesh_workload.hpp>
+#include <tt-metalium/workload/mesh_workload.hpp>
 #include <tt-metalium/workload/run_args/program_run_args.hpp>
 #include <tt-metalium/experimental/prefetcher_pipe.hpp>
-#include <tt-metalium/distributed.hpp>
-#include <tt-metalium/experimental/context/metal_env.hpp>
+#include <tt-metalium/execution/distributed.hpp>
+#include <tt-metalium/discovery/metal_env.hpp>
 #include <tt-metalium/experimental/mock_device/mock_device.hpp>
 
 #include "impl/dataflow_buffer/prefetcher_pipe.hpp"

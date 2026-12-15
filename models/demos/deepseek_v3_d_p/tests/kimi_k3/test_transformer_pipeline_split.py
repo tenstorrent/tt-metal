@@ -34,7 +34,7 @@ from loguru import logger
 import ttnn
 from models.common.utility_functions import comp_pcc
 from models.demos.deepseek_v3_d_p.reference.kimi_k3_config import KimiK3Config, kimi_k3_hf_config
-from models.demos.deepseek_v3_d_p.tests.fabric_profiles import torus_x_device_params
+from models.demos.deepseek_v3_d_p.tests.fabric_profiles import torus_x_device_params, torus_xy_device_params
 from models.demos.deepseek_v3_d_p.tests.kda.checkpoint_utils import resolve_model_root
 from models.demos.deepseek_v3_d_p.tests.kimi_k3.golden import TRACE_1M, resolve_checkpoint, resolve_trace
 from models.demos.deepseek_v3_d_p.tests.kimi_k3.kda_slabs import attach_kda_states
@@ -82,17 +82,25 @@ PLACEMENTS = [
         marks=pytest.mark.requires_mesh_topology(mesh_shape=(8, 4), topology="mesh-8x4"),
         id="torus-xy-8x4",
     ),
-    # Two 4x4 stages (SP=4 on the axis-1 ring, TP=4 on the axis-0 line) run back to back on one
+    # Two 4x4 stages (SP=4 on the axis-0 line, TP=4 on the axis-1 ring) run back to back on one
     # tray half: the boundary is the one between a Galaxy's top and bottom stages. Needs the Galaxy
     # narrowed to one tray half (TT_VISIBLE_DEVICES and the 4x4 descriptor, set by
     # tests/run_4x4_stage_tests.sh); unnarrowed, the system mesh is 8x4 and requires_mesh_topology skips it.
     pytest.param(
         (4, 4),
         moe_block_device_params(KimiK3Config, torus_x_device_params(l1_small_size=KimiK3Config.L1_SMALL_SIZE)),
-        1,
         0,
+        1,
         marks=pytest.mark.requires_mesh_topology(mesh_shape=(4, 4), topology="mesh-4x4"),
-        id="4x4-sp1",
+        id="4x4",
+    ),
+    pytest.param(
+        (4, 4),
+        torus_xy_device_params(l1_small_size=KimiK3Config.L1_SMALL_SIZE),
+        0,
+        1,
+        marks=pytest.mark.requires_mesh_topology(mesh_shape=(4, 4), topology="mesh-4x4"),
+        id="xy4",
     ),
 ]
 
@@ -313,7 +321,8 @@ def _worst_shard_pcc(want, got, sp_shards: int) -> float:
 
 # Bar for everything rank 1 produces (layers 12-15, the layer-15 caches, the final output). Measured on 8x4
 # (bh-glx-120-b08u02, 2026-11-16): worst shard 0.99949 (kvpe cache of layer 15), layers 0.99956-0.99967.
-# Re-measured on 4x4-sp1 (2560-token chunk, 4 shards of 640; top tray half of a Blackhole Galaxy, 2026-11-18):
+# Re-measured on 4x4 with SP on mesh axis 1, before the stage moved SP to axis 0 (2560-token chunk, 4 shards of 640;
+# top tray half of a Blackhole Galaxy, 2026-11-18):
 # worst shard 0.99950 (kvpe cache of layer 15), layers 0.99957-0.99968, index cache 0.99971, output 0.99981;
 # the same margin as 8x4, so one bar serves both. The test is deterministic, so the bar's margin is for numerics moving, not noise: 0.998 admits ~4x the measured
 # 1 - PCC. A rank that lost the inherited sealed set is expected, not measured on these weights, to land far

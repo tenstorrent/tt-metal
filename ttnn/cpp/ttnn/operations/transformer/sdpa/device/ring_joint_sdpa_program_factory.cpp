@@ -30,13 +30,13 @@
 #include <deque>
 #include <limits>
 
-#include <tt-metalium/buffer.hpp>
-#include <tt-metalium/constants.hpp>
-#include <tt-metalium/math.hpp>
-#include <tt-metalium/kernel_types.hpp>
-#include <tt-metalium/host_api.hpp>
-#include <tt-metalium/program_descriptors.hpp>
-#include <tt-metalium/tensor_accessor_args.hpp>
+#include <tt-metalium/memory/buffer/buffer.hpp>
+#include <tt-metalium/data_formats/tile_constants.hpp>
+#include <tt-metalium/utils/math.hpp>
+#include <tt-metalium/workload/legacy/kernel_types.hpp>
+#include <tt-metalium/workload/legacy/host_api.hpp>
+#include <tt-metalium/workload/legacy/program_descriptors.hpp>
+#include <tt-metalium/workload/legacy/tensor_accessor_args.hpp>
 #include <hostdevcommon/common_values.hpp>
 #include <unordered_map>
 
@@ -688,6 +688,8 @@ ag_dyn::SemaphoreArgPatch record_ring_joint_semaphore_arg_patch(
     return patch;
 }
 
+// Per-coordinate cache-hit patches. A merged program never gets here (merges_per_device_programs), so a config that
+// needs a patch here must also be excluded from the merge there.
 void apply_ring_joint_scalar_runtime_args(
     Program& program,
     const ttnn::prim::RingJointSDPAParams& args,
@@ -4056,10 +4058,12 @@ void apply_dynamic_local_n_runtime_args(
 
 // Ring-joint SDPA returns a WorkloadDescriptor with one ProgramDescriptor per coord:
 // transport rank / forward_coord / backward_coord (used by the all-gather portion) all
-// depend on the mesh coordinate, so descriptors cannot be shared across coords. Returning
-// a WorkloadDescriptor (rather than a per-coord ProgramDescriptor) keeps the framework on
-// its no-rebuild cache-hit fast path; the dynamic scalar runtime args (indexed kv-cache /
-// kv-pad rotation) are still re-applied every dispatch by override_runtime_arguments below.
+// depend on the mesh coordinate. They are runtime args, so the adapter merges each range's
+// descriptors into one program with per-device args when the cache hit re-derives nothing per
+// coordinate (see merges_per_device_programs). Returning a WorkloadDescriptor (rather than a
+// per-coord ProgramDescriptor) keeps the framework on its no-rebuild cache-hit fast path; the
+// dynamic scalar runtime args (indexed kv-cache / kv-pad rotation) are still re-applied every
+// dispatch by override_runtime_arguments below.
 namespace {
 namespace CMAKE_UNIQUE_NAMESPACE {
 
@@ -4103,6 +4107,13 @@ std::optional<FullMeshRoute> prove_full_mesh_route(const RingJointSDPAParams& ar
     return FullMeshRoute{route->topology, route->plan.orientation, *route->plan.route_plan_hash};
 }
 
+// The cache hit re-derives per-coordinate runtime args for an indexed kv-cache, kv-pad rotation, a sliding halo and
+// dynamic_local_n, so those keep one program per coordinate; every other hit writes the same values on every chip.
+bool merges_per_device_programs(const RingJointSDPAParams& args) {
+    return !args.has_indexed_kv_cache() && !args.has_kv_pad_rotation() && !args.has_sliding_window() &&
+           !args.dynamic_local_n;
+}
+
 RingJointSDPAParams with_full_mesh_route(const RingJointSDPAParams& args, const Tensor& q) {
     auto resolved = args;
     if (const auto route = prove_full_mesh_route(args, q)) {
@@ -4142,7 +4153,10 @@ RingJointSDPAMeshWorkloadFactory::cached_mesh_workload_t RingJointSDPAMeshWorklo
         CMAKE_UNIQUE_NAMESPACE::apply_full_mesh_route(args, *route);
     }
     auto descriptor_cached =
-        descriptor_adapter_t::create_mesh_workload(args, tensor_coords, tensor_args, output_tensors);
+        CMAKE_UNIQUE_NAMESPACE::merges_per_device_programs(args)
+            ? descriptor_adapter_t::create_mesh_workload(
+                  args, tensor_coords, tensor_args, output_tensors, ttnn::MergePerDevicePrograms{})
+            : descriptor_adapter_t::create_mesh_workload(args, tensor_coords, tensor_args, output_tensors);
     std::unordered_map<ttnn::MeshCoordinateRange, shared_variables_t> shared_variables;
     for (auto& [range, program] : descriptor_cached.workload.get_programs()) {
         auto& shared = shared_variables[range];
@@ -4176,6 +4190,22 @@ void RingJointSDPAMeshWorkloadFactory::override_runtime_arguments(
         auto& shared = cached_workload.shared_variables.at(coordinate_range);
         if (!shared.descriptor.resolved_bindings.empty()) {
             tt::tt_metal::apply_resolved_bindings(program, shared.descriptor.resolved_bindings, collected.buffers);
+        } else if (!shared.descriptor.unpatchable_buffer_addresses.empty()) {
+            // As the adapter checks for an op without an override: an entry built from a call that passed one buffer in
+            // two tensor slots cannot be re-patched, so a hit must bring the buffers it was built with.
+            TT_FATAL(
+                descriptor_adapter_t::buffer_addresses(collected.buffers) ==
+                    shared.descriptor.unpatchable_buffer_addresses,
+                "ring_joint_sdpa: program cache hit on an entry built from a call that passed the same buffer in more "
+                "than one tensor slot. Pass distinct tensors to the first call (for example a clone of the repeated "
+                "tensor).");
+        }
+        // A global semaphore has the same address on every chip, so the word is not a per-device field and this one
+        // write reaches every chip of a merged program.
+        ag_dyn::apply_semaphore_arg_patch(
+            shared.semaphore_patch, program, hit_args.all_gather_operation_attributes.semaphore);
+        if (CMAKE_UNIQUE_NAMESPACE::merges_per_device_programs(hit_args)) {
+            continue;
         }
         const ttnn::MeshCoordinate coord = coordinate_range.start_coord();
         TT_FATAL(
@@ -4183,8 +4213,6 @@ void RingJointSDPAMeshWorkloadFactory::override_runtime_arguments(
             "Expected RingJointSDPA cached programs to cover a single coordinate, got range {} to {}",
             coord,
             coordinate_range.end_coord());
-        ag_dyn::apply_semaphore_arg_patch(
-            shared.semaphore_patch, program, hit_args.all_gather_operation_attributes.semaphore);
         apply_ring_joint_scalar_runtime_args(program, hit_args, tensor_args, coord);
         if (hit_args.dynamic_local_n) {
             apply_dynamic_local_n_runtime_args(program, hit_args, tensor_args);

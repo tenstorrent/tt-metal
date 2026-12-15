@@ -5,7 +5,7 @@
 #pragma once
 
 #include <variant>
-#include <tt-metalium/core_coord.hpp>
+#include <tt-metalium/vocabulary/core_coord.hpp>
 #include "ttnn/operations/eltwise/unary/common/unary_op_types.hpp"
 #include "ttnn/operations/experimental/quasar/matmul/device/config/matmul_program_config_types.hpp"
 #include "ttnn/operations/core/compute_kernel/compute_kernel_config.hpp"
@@ -97,23 +97,6 @@ Tensor addmm(
     std::optional<const CoreGrid> core_grid = std::nullopt,
     const std::optional<const tt::tt_metal::Tile>& output_tile = std::nullopt,
     std::optional<Tensor> optional_output_tensor = std::nullopt);
-
-Tensor sparse_matmul(
-    const Tensor& input_tensor_a,
-    const Tensor& input_tensor_b,
-    const Tensor& sparsity,
-    const MatmulProgramConfig& program_config,
-    std::optional<uint32_t> nnz = std::nullopt,
-    bool is_input_a_sparse = false,
-    bool is_input_b_sparse = true,
-    const std::optional<const MemoryConfig>& memory_config = std::nullopt,
-    std::optional<const DataType> dtype = std::nullopt,
-    std::optional<const DeviceComputeKernelConfig> compute_kernel_config = std::nullopt,
-    std::optional<const CoreGrid> core_grid = std::nullopt,
-    const std::optional<const tt::tt_metal::Tile>& output_tile = std::nullopt,
-    const std::optional<Tensor>& optional_output_tensor = std::nullopt,
-    const std::optional<const GlobalCircularBuffer>& global_cb = std::nullopt,
-    const std::optional<tt::tt_metal::SubDeviceId>& sub_device_id = std::nullopt);
 
 }  // namespace operations::experimental::quasar::matmul
 

@@ -200,11 +200,11 @@ public:
             params.core_type == HalProgrammableCoreType::IDLE_ETH) {
             cflags += "-fno-tree-loop-distribute-patterns ";  // don't use memcpy for cpy loops
         }
-        // We need to disable -mtt-fix-whbhebreak for asserts using ebreak.
+        // We need to disable -mtt-fix-ebreak for asserts using ebreak.
         // After asserts, we don't want to continue code execution, so we don't need 8 nops after ebreak (as it will
         // unnecessarily grow code size).
         if (params.rtoptions.get_lightweight_kernel_asserts() || params.rtoptions.get_llk_asserts()) {
-            cflags += "-mno-tt-fix-whbhebreak ";
+            cflags += "-mno-tt-fix-ebreak ";
         }
         return cflags;
     }
@@ -373,6 +373,7 @@ void Hal::initialize_wh(
     this->noc_addr_local_bits_ = NOC_ADDR_LOCAL_BITS;
     this->noc_addr_node_id_bits_ = NOC_ADDR_NODE_ID_BITS;
     this->noc_max_burst_size_bytes_ = NOC_MAX_BURST_SIZE;
+    this->noc_max_bytes_in_packet_ = NOC_MAX_BURST_SIZE;  // no overlay packetization below the burst size
     this->noc_encoding_reg_ = COORDINATE_VIRTUALIZATION_ENABLED ? NOC_CFG(NOC_ID_LOGICAL) : NOC_NODE_ID;
     this->noc_coord_reg_offset_ = NOC_COORD_REG_OFFSET;
     this->noc_overlay_start_addr_ = NOC_OVERLAY_START_ADDR;

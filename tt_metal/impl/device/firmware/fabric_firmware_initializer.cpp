@@ -15,7 +15,7 @@
 #include <tt_stl/assert.hpp>
 #include <tt-logger/tt-logger.hpp>
 #include <llrt/tt_cluster.hpp>
-#include <tt_metal.hpp>
+#include <tt-metalium/execution/slow_dispatch.hpp>
 #include "device/device_impl.hpp"
 #include "common/executor.hpp"
 #include "impl/context/context_descriptor.hpp"
@@ -26,7 +26,7 @@
 #include "program/slow_dispatch.hpp"
 #include "tt_metal/fabric/fabric_init.hpp"
 
-#include <experimental/fabric/control_plane.hpp>
+#include "tt_metal/fabric/control_plane.hpp"
 #include <experimental/fabric/fabric_types.hpp>
 #include "fabric/fabric_host_utils.hpp"
 #include "fabric/fabric_context.hpp"
@@ -335,7 +335,7 @@ void FabricFirmwareInitializer::init(
         const size_t num_hosts = mesh_graph.get_host_ranks(local_mesh_ids.front()).size();
         const size_t num_meshes = mesh_graph.get_mesh_ids().size();
         TT_FATAL(
-            devices_.size() > 1 || num_hosts > 1 || num_meshes > 1,
+            devices_.size() > 1 || num_hosts > 1 || num_meshes > 1 || rtoptions_.get_fabric_inter_domain(),
             "Fabric config {} requires at least 2 participating chips, but the opened mesh has {} "
             "local device(s) on a single host. Either open a larger mesh (e.g. a MeshShape with >= 2 "
             "devices) or call SetFabricConfig(FabricConfig::DISABLED) before opening a 1-chip mesh.",

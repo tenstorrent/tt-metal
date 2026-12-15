@@ -12,8 +12,8 @@
 #include <limits>
 #include <variant>
 
-#include <tt-metalium/constants.hpp>
-#include <tt-metalium/math.hpp>
+#include <tt-metalium/data_formats/tile_constants.hpp>
+#include <tt-metalium/utils/math.hpp>
 #include "ttnn/tensor/tensor.hpp"
 #include "ttnn/operation.hpp"
 #include "ttnn/device.hpp"
@@ -602,7 +602,8 @@ void RingJointSDPADeviceOperation::validate_on_program_cache_miss(
 
     if (tensor_args.attention_sink.has_value()) {
         const auto& attention_sink = tensor_args.attention_sink.value();
-        TT_FATAL(args.is_causal, "RingJointSDPA attention_sink is supported only for causal attention");
+        // The sink enters once, in the final normalization, so it does not depend on the mask.
+        TT_FATAL(!args.is_cross, "RingJointSDPA attention_sink is not supported for cross attention");
         TT_FATAL(!has_joint_tensors, "RingJointSDPA attention_sink does not support joint attention tensors");
         TT_FATAL(!has_latent_v, "RingJointSDPA attention_sink does not support latent-V / Ring-MLA attention");
         TT_FATAL(attention_sink.storage_type() == StorageType::DEVICE, "Attention sink tensor must be on device");
@@ -687,12 +688,16 @@ void RingJointSDPADeviceOperation::validate_on_program_cache_miss(
 
     const auto dtype = input_tensor_q.dtype();
     if ((!args.is_causal && !is_chunked) || args.is_cross) {
-        for (const auto& tensor : sdpa_input_tensors) {
+        // Each input CB has its own data format, so bf16 Q with bf8 K / V works here as on the causal path.
+        const bool bf8_kv = !args.is_cross && !has_joint_tensors && dtype == DataType::BFLOAT16 &&
+                            gathered_input_tensor_k.dtype() == DataType::BFLOAT8_B;
+        for (size_t i = 0; i < sdpa_input_tensors.size(); ++i) {
+            const DataType expected = (i > 0 && bf8_kv) ? DataType::BFLOAT8_B : dtype;
             TT_FATAL(
-                tensor.dtype() == dtype,
-                "All tensors must have the same dtype. Expected {}, got {}",
-                dtype,
-                tensor.dtype());
+                sdpa_input_tensors[i].dtype() == expected,
+                "All tensors must have the same dtype (or bf16 Q with bf8 K / V). Expected {}, got {}",
+                expected,
+                sdpa_input_tensors[i].dtype());
         }
     }
 
@@ -1512,6 +1517,7 @@ RingJointSDPAResult ring_joint_scaled_dot_product_attention(
     const bool dynamic_local_n) {
     using OperationType = ttnn::prim::RingJointSDPADeviceOperation;
 
+    ttnn::verify_numerical_configuration(input_tensor_q.device()->arch(), compute_kernel_config);
     auto kernel_config_val = init_device_compute_kernel_config(
         input_tensor_q.device()->arch(), compute_kernel_config, tt::tt_metal::MathFidelity::HiFi2, true, false, false);
 

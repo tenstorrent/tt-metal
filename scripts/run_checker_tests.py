@@ -53,6 +53,16 @@ CHECKS = (
         ),
     ),
     (
+        "scripts/test_check_ttnn_tests_do_not_import_shared_helpers.py",
+        frozenset(
+            {
+                RUNNER,
+                "scripts/check_ttnn_tests_do_not_import_shared_helpers.py",
+                "scripts/test_check_ttnn_tests_do_not_import_shared_helpers.py",
+            }
+        ),
+    ),
+    (
         "tt_metal/tt-llk/infra/tests/test_check_dest_to_src_wait.py",
         frozenset(
             {

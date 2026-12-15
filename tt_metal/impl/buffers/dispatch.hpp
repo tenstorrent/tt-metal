@@ -5,15 +5,15 @@
 #pragma once
 
 #include <stdint.h>
-#include <sub_device_types.hpp>
+#include <tt-metalium/mesh/sub_device_types.hpp>
 #include <atomic>
 #include <memory>
 #include <variant>
 
-#include "buffer.hpp"
-#include <tt-metalium/core_coord.hpp>
+#include "tt-metalium/memory/buffer/buffer.hpp"
+#include <tt-metalium/vocabulary/core_coord.hpp>
 #include <tt_stl/span.hpp>
-#include "dispatch/system_memory_manager.hpp"
+#include "dispatch/host_cq.hpp"
 
 #include <tt-umd/types/core_coordinates.hpp>
 
@@ -106,6 +106,8 @@ struct ShardedBufferReadDispatchParams : BufferReadDispatchParams {
 
 // Returns true if pinned memory was used for the transfer
 // If logical_core_filter is non-null, only cores contained in the set are written (sharded buffers only).
+// A nonzero src_page_stride is the bytes from one page to the next in src (unpinned writes to interleaved buffers
+// only); such a write is copied through the command queue page by page.
 bool write_to_device_buffer(
     const void* src,
     Buffer& buffer,
@@ -114,7 +116,8 @@ bool write_to_device_buffer(
     CoreType dispatch_core_type,
     ttsl::Span<const SubDeviceId> sub_device_ids,
     const std::shared_ptr<experimental::PinnedMemory>& pinned_memory = nullptr,
-    const CoreRangeSet* logical_core_filter = nullptr);
+    const CoreRangeSet* logical_core_filter = nullptr,
+    uint64_t src_page_stride = 0);
 
 ShardedBufferReadDispatchParams initialize_sharded_buf_read_dispatch_params(
     Buffer& buffer, uint32_t cq_id, ttsl::Span<const uint32_t> expected_num_workers_completed);
@@ -140,12 +143,7 @@ void copy_interleaved_buffer_to_completion_queue(
     const std::shared_ptr<experimental::PinnedMemory>& pinned_memory = nullptr);
 
 void copy_completion_queue_data_into_user_space(
-    const ReadBufferDescriptor& read_buffer_descriptor,
-    ChipId mmio_device_id,
-    uint16_t channel,
-    uint32_t cq_id,
-    SystemMemoryManager& sysmem_manager,
-    std::atomic<bool>& exit_condition);
+    const ReadBufferDescriptor& read_buffer_descriptor, HostCq& cq, std::atomic<bool>& exit_condition);
 
 // Selects all sub-devices in the sub device stall group if none are specified
 ttsl::Span<const SubDeviceId> select_sub_device_ids(

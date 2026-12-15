@@ -45,7 +45,7 @@
 #include <yaml-cpp/yaml.h>
 
 #include "context/metal_env_impl.hpp"
-#include "tt_metal/api/tt-metalium/experimental/fabric/control_plane.hpp"
+#include "tt_metal/fabric/control_plane.hpp"
 #include <tt-metalium/experimental/fabric/mesh_graph.hpp>
 #include "tt_metal/fabric/builder/fabric_builder_config.hpp"
 #include "tt_metal/fabric/channel_trimming_io.hpp"
@@ -64,8 +64,10 @@ namespace tt::tt_fabric {
 
 namespace {
 
-using CaptureResults =
-    FabricDatapathUsageL1Results<true, builder_config::MAX_NUM_VCS, builder_config::num_max_sender_channels>;
+using CaptureResults = FabricDatapathUsageL1Results<
+    true,
+    builder_config::MAX_NUM_VCS,
+    builder_config::num_max_sender_channels_without_vc2_forwarding>;
 
 const char* noc_send_type_to_string(uint8_t type) {
     switch (type) {
@@ -103,7 +105,7 @@ void emit_sender_channels(
     emitter << YAML::Key << "sender_channels" << YAML::Value << YAML::BeginSeq;
     std::vector<size_t> forwarded_from_vcs;
     forwarded_from_vcs.reserve(builder_config::MAX_NUM_VCS);
-    for (size_t ch = 0; ch < builder_config::num_max_sender_channels; ch++) {
+    for (size_t ch = 0; ch < builder_config::num_max_sender_channels_without_vc2_forwarding; ch++) {
         if (!(used_bitfield & (1u << ch))) {
             continue;
         }

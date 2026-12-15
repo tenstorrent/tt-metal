@@ -7,20 +7,22 @@
 #include <map>
 #include <string_view>
 
+#include "ttnn/core.hpp"
 #include "ttnn/device_operation.hpp"
 #include "ttnn/global_circular_buffer.hpp"
 #include "ttnn/mesh_device_operation_utils.hpp"
 #include "ttnn/prefetcher_pipe.hpp"
 #include "ttnn/tensor/tensor_ops.hpp"
 #include "ttnn/operations/data_movement/common/synthesize_output_shard_spec.hpp"
+#include "ttnn/operations/matmul/device/matmul_device_operation_types.hpp"
 #include "ttnn/operations/experimental/quasar/matmul/device/config/matmul_program_config.hpp"
 #include "ttnn/operations/experimental/quasar/matmul/device/config/matmul_unified_plan.hpp"
 #include "ttnn/operations/experimental/quasar/matmul/device/utilities/matmul_utilities.hpp"
-#include "tt-metalium/hal_types.hpp"
+#include "tt-metalium/vocabulary/hal_types.hpp"
 #include "tt-metalium/experimental/global_circular_buffer.hpp"
 #include "tt-metalium/experimental/prefetcher_pipe.hpp"
 #include "tt-metalium/experimental/tensor_prefetcher.hpp"
-#include "tt-metalium/work_split.hpp"
+#include "tt-metalium/utils/work_split.hpp"
 #include "tt_stl/unreachable.hpp"
 
 namespace ttnn::prim::qsr {
@@ -900,7 +902,7 @@ void queue_B_tensor_prefetcher_request(const MatmulParams& attributes, const Mat
         pipes,
         devices,
         {{input_tensor_b.mesh_tensor(), K_tiles / K_chunk_tiles}},
-        &mesh_device->mesh_command_queue());
+        &ttnn::core::current_mesh_command_queue(*mesh_device));
 }
 
 }  // namespace
@@ -964,6 +966,10 @@ void MatmulDeviceOperation::validate_on_program_cache_miss(
     const auto& input_tensor_b = args.input_tensors.at(1);
     const auto& optional_output_tensors = args.optional_output_tensors;
     const auto& optional_input_tensors = args.optional_input_tensors;
+
+    if (attributes.output_dtype.has_value()) {
+        ttnn::operations::matmul::validate_matmul_output_dtype(attributes.output_dtype.value());
+    }
 
     const auto& a_shape = operations::experimental::quasar::matmul::utilities::get_matmul_tensor_logical_shape(
         input_tensor_a, attributes.transpose_a);
