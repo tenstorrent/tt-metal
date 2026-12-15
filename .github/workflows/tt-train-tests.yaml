@@ -177,7 +177,7 @@ jobs:
         working-directory: /work
     steps:
       - name: 🧬 Checkout Repository
-        uses: tenstorrent/tt-metal/.github/actions/cachew-checkout@7586e1e528b173057dbaa828c9ae1fa945fd2a9f # cachew checkout
+        uses: tenstorrent/tt-github-actions/.github/actions/cachew-checkout@789ec8278160fa0da06b8f2c0a397e5dd6ca6462 # cachew checkout
         timeout-minutes: 20
         with:
           ref: ${{ inputs.ref || github.sha }}
@@ -230,7 +230,7 @@ jobs:
         if: ${{ inputs.test-category == 'perf' }}
         run: |
           uv pip list
-          uv pip install "gitpython==3.1.55" "pydantic==2.9.2" "numpy>=1.24.4,<2" "pyyaml>=5.4"
+          uv pip install "gitpython==3.2.1" "pydantic==2.9.2" "numpy>=1.24.4,<2" "pyyaml>=5.4"
 
       # Only schedule and workflow_dispatch runs on main get a token; other runs warn and
       # continue without one.

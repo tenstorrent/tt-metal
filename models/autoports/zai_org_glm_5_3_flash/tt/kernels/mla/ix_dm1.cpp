@@ -127,7 +127,8 @@ void kernel_main() {
     static_assert(MLA_DSA_SLOT_STRIDE >= 2 && MLA_DSA_SLOT_STRIDE <= 16, "MLA_DSA_SLOT_STRIDE: 2..16 slots per row");
 #endif
 #if defined(MLA_DSA_ONE_SLOT)
-#if !defined(MLA_DSA_IX_ROWS) || (defined(MLA_ATT_LANES) && !defined(MLA_DSA_ONE_SLOT_BATON))
+#if !defined(MLA_DSA_IX_ROWS) || \
+    (defined(MLA_ATT_LANES) && !defined(MLA_DSA_ONE_SLOT_BATON) && !defined(MLA_DSA_ONE_SLOT_NOBATON))
 #error "MLA_DSA_ONE_SLOT: the row-granular index writes on one index core (or the lane baton)"
 #endif
     int32_t q0 = -1;  // the first active row's pool: its ring rows are rows 0..3
@@ -204,6 +205,47 @@ void kernel_main() {
         noc_async_atomic_barrier();
     };
 #endif
+#if defined(MLA_DSA_ONE_SLOT_NOBATON)
+#if !defined(MLA_DSA_ONE_SLOT) || !defined(MLA_DSA_SHARD) || !defined(MLA_ATT_LANES) || !defined(MLA_DSA_IX_ROWS)
+#error "MLA_DSA_ONE_SLOT_NOBATON: the one-slot verify on the shard with token lanes and row-granular index writes"
+#endif
+#if defined(MLA_DSA_ONE_SLOT_BATON)
+#error "MLA_DSA_ONE_SLOT_NOBATON replaces MLA_DSA_ONE_SLOT_BATON"
+#endif
+    // MLA_DSA_ONE_SLOT_NOBATON (GLM53_MLA_DSA_NOBATON=1): the verify's lanes write their rows without the baton. A
+    // row's ring view = its group's ring rows as read (ring rows of positions outside this launch are never written
+    // during it; each lane writes only its own ring row) with this launch's earlier rows of the same pool copied over
+    // from rowl1 (every index core holds all T rows' LayerNorm output), in position order -- the bytes the baton order
+    // gave it. A later row's own-row write may land before the read: only a pool's last row writes the pooled key (the
+    // baton's last write), and its view has no later row. A lane signals its owners after its own rows and, on a chip
+    // that owns a pool another lane's row closes in this launch, after that lane's increment (sent after the pool's
+    // key landed). The owners read whole 32-pool tiles -- an open pool's row, or one a later row closes, may be
+    // mid-write -- and keep the pools closed at their row only (att_dsa_shard_dm1.cpp: the columns below n_closed),
+    // which landed before the signal.
+#if defined(MLA_DSA_SHARD_LINE)
+    constexpr uint32_t BT0 = SH1 + 6;  // after rank, C, y_ag, q_asm, AGC, QASM (the baton's args)
+#else
+    constexpr uint32_t BT0 = SH1 + 2;  // after rank, C
+#endif
+    volatile tt_l1_ptr uint32_t* nbsem =
+        reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(MLA_DSA_BATON_SEM));
+    auto pos_at = [&](uint32_t u) { return reinterpret_cast<volatile tt_l1_ptr int32_t*>(cur_l1)[u]; };
+#if defined(MLA_DSA_GROUP_ROWS)
+    auto slot_lo = [&](uint32_t t) { return (t / GR) * GR; };
+    auto slot_hi = [&](uint32_t t) { return (t / GR + 1) * GR < t_rows ? (t / GR + 1) * GR : t_rows; };
+#else
+    auto slot_lo = [&](uint32_t) { return 0u; };
+    auto slot_hi = [&](uint32_t) { return t_rows; };
+#endif
+    uint32_t nb_need = 0;  // pools of this chip closed by OTHER lanes' rows in this launch (one increment each)
+    for (uint32_t u = 0; u < t_rows; ++u) {
+        const int32_t q = pos_at(u);
+        if (u % mlaatt::LANES != t0 && q >= 0 && q % 4 == 3 &&
+            mlashard::owner(static_cast<uint32_t>(q), nchips) == rank) {
+            ++nb_need;
+        }
+    }
+#endif
     cb_wait_front(CB_ROW, RING_TILES);
     const uint32_t rowl1 = get_read_ptr(CB_ROW);
     auto index_row = [&](uint32_t t) {
@@ -244,6 +286,20 @@ void kernel_main() {
         }
         noc_async_read_barrier();
         invalidate_l1_cache();
+#if defined(MLA_DSA_ONE_SLOT_NOBATON)
+        for (uint32_t u = slot_lo(t); u < t; ++u) {  // this launch's earlier rows of the same pool (its ring rows)
+            const int32_t pu = pos_at(u);
+            if (pu < 0 || pu / 4 != p / 4) {
+                continue;
+            }
+            for (uint32_t i = 0; i < RING_TILES; ++i) {
+                const uint32_t s = rowl1 + i * TB + mla::row_off(u),
+                               d = rl1 + i * TB + mla::row_off(static_cast<uint32_t>(pu) % 4);
+                mla::copy_row32(s, d);
+                mla::copy_row32(s + 512, d + 512);
+            }
+        }
+#endif
         for (uint32_t i = 0; i < RING_TILES; ++i) {
             const uint32_t s = rowl1 + i * TB + mla::row_off(t), d = rl1 + i * TB + mla::row_off(r);
             mla::copy_row32(s, d);
@@ -252,13 +308,34 @@ void kernel_main() {
         invalidate_l1_cache();
         for (uint32_t i = 0; i < RING_TILES; ++i) {
             const uint64_t a = ring.get_noc_addr(slot * RING_TILES + i, roff);
+#if defined(MLA_DSA_ONE_SLOT_NOBATON)  // only this row (32 B per face): rows of different lanes share no 16-B
+                                       // unit (one 64-B DRAM unit may hold two lanes' rows: byte-masked writes,
+                                       // the concurrent-writer note at att_dsa_shard_dm1.cpp's owner pack)
+            noc_async_write(rl1 + i * TB + mla::row_off(r), a + mla::row_off(r), 32);
+            noc_async_write(rl1 + i * TB + 512 + mla::row_off(r), a + 512 + mla::row_off(r), 32);
+#else
             noc_async_write(rl1 + i * TB, a, 128);
             noc_async_write(rl1 + i * TB + 512, a + 512, 128);
+#endif
         }
         noc_async_write_barrier();
         cb_push_back(CB_RING, RING_TILES);
+#if defined(MLA_DSA_ONE_SLOT_NOBATON)
+        // no later row of the launch in this pool (the baton's last write of the pooled key). Two lanes' key rows of
+        // pools q and q + 1 (one closing, the other the next pool's last row) may share a 64-B DRAM unit: byte-masked
+        // 32-B writes, the concurrent-writer property att_dsa_shard_dm1.cpp's owner pack relies on
+        bool last = true;
+        for (uint32_t u = t + 1; u < slot_hi(t); ++u) {
+            const int32_t pu = pos_at(u);
+            last = last && !(pu >= 0 && pu / 4 == p / 4);
+        }
+#endif
 #if defined(MLA_DSA_SHARD)  // kernels/mla/dsa_shard.hpp: only the owner of the pool writes it, at its local row
+#if defined(MLA_DSA_ONE_SLOT_NOBATON)
+        if (mlashard::owner(static_cast<uint32_t>(p), nchips) != rank || !last) {
+#else
         if (mlashard::owner(static_cast<uint32_t>(p), nchips) != rank) {
+#endif
             cb_wait_front(CB_POOL, POOL_TILES);  // the compute's pooled key is consumed either way
             cb_pop_front(CB_POOL, POOL_TILES);
             return;
@@ -300,6 +377,19 @@ void kernel_main() {
         }
         noc_async_write_barrier();
         cb_pop_front(CB_POOL, POOL_TILES);
+#if defined(MLA_DSA_ONE_SLOT_NOBATON)
+        // a pool of this chip closed (its key landed): tell the other lanes (their owners may read it)
+        if (static_cast<uint32_t>(p) % 4 == 3) {
+            for (uint32_t l = 0; l < mlaatt::LANES; ++l) {
+                if (l != t0) {
+                    const uint32_t x = get_arg_val<uint32_t>(BT0 + 2 + 2 * l),
+                                   y = get_arg_val<uint32_t>(BT0 + 3 + 2 * l);
+                    noc_semaphore_inc(get_noc_addr(x, y, get_semaphore(MLA_DSA_BATON_SEM)), 1);
+                }
+            }
+            noc_async_atomic_barrier();
+        }
+#endif
 #else
         cb_reserve_back(CB_RING, RING_TILES);
         const uint32_t rl1 = get_write_ptr(CB_RING);
@@ -382,6 +472,17 @@ void kernel_main() {
 #endif
         noc_async_atomic_barrier();
     }
+#endif
+#if defined(MLA_DSA_ONE_SLOT_NOBATON)
+    // the other lanes' closing pools landed; the count taken back before the signal: no increment of the next layer
+    // can arrive first (its rows wait on CB_ROW, which needs every lane's owners -- this lane's included -- signalled)
+    if (nb_need > 0) {
+        noc_semaphore_wait_min(nbsem, nb_need);
+        noc_semaphore_inc(
+            get_noc_addr(my_x[noc_index], my_y[noc_index], get_semaphore(MLA_DSA_BATON_SEM)), 0u - nb_need);
+        noc_async_atomic_barrier();
+    }
+    invalidate_l1_cache();
 #endif
     MK_MARK();  // probe (rev 45): every row's ring row + pooled key written
     cb_pop_front(CB_ROW, RING_TILES);

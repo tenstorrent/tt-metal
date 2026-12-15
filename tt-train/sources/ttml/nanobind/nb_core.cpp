@@ -10,6 +10,7 @@
 #include <nanobind/stl/shared_ptr.h>
 #include <nanobind/stl/string.h>
 #include <nanobind/stl/unique_ptr.h>
+#include <nanobind/stl/variant.h>
 #include <nanobind/stl/vector.h>
 
 #include <iomanip>
@@ -30,6 +31,7 @@ NB_MAKE_OPAQUE(ttml::serialization::NamedParameters)
 
 #include <nanobind/stl/unordered_map.h>
 
+#include "autograd/auto_context.hpp"
 #include "autograd/tensor.hpp"
 #include "core/clip_grad_norm.hpp"
 #include "core/distributed/distributed.hpp"
@@ -42,6 +44,19 @@ NB_MAKE_OPAQUE(ttml::serialization::NamedParameters)
 #include "utils/memory_utils.hpp"
 
 namespace ttml::nanobind::core {
+
+namespace {
+
+// `placements` as a list of ttnn's Python placement objects (ttnn.PlacementShard / ttnn.PlacementReplicate).
+nb::list placements_list(const ttsl::SmallVector<tt::tt_metal::distributed::MeshMapperConfig::Placement>& placements) {
+    nb::list result;
+    for (const auto& placement : placements) {
+        std::visit([&result](const auto& p) { result.append(nb::cast(p, nb::rv_policy::copy)); }, placement);
+    }
+    return result;
+}
+
+}  // namespace
 
 void py_module_types(nb::module_& m) {
     m.def_submodule("distributed");
@@ -126,7 +141,9 @@ void py_module(nb::module_& m) {
         nb::arg("max_norm"),
         nb::arg("p_norm_type") = 2.0f,
         nb::arg("error_if_nonfinite") = false,
-        "Clip gradients of parameters to a maximum norm. Returns the total norm after clipping.");
+        "Clip gradients of parameters to a maximum norm in place. Returns the total norm before clipping. On a mesh, "
+        "each gradient is reduced over the mesh axes its parameter is sharded on, so replicated gradients, which must "
+        "be identical on every device (all-reduce partial-sum grads first), are counted once.");
 
     // Parameter precision (training_config.precision.master_dtype)
     m.def(
@@ -181,6 +198,29 @@ void py_module(nb::module_& m) {
             "Destroy the process-global MetalContext and the MetalEnv it owns, so the next "
             "device access rebuilds both from the current environment. Raises if any device "
             "is still open.");
+        py_distributed.def(
+            "shard_sequence",
+            [](nb::object array,
+               uint32_t seq_dim,
+               tt::tt_metal::Layout layout,
+               std::optional<tt::tt_metal::DataType> new_type) {
+                auto& context = ttml::autograd::ctx();
+                const auto& pctx = context.get_parallelism_context();
+                const auto shape = nb::cast<nb::tuple>(array.attr("shape"));
+                TT_FATAL(seq_dim < shape.size(), "seq_dim {} is out of range for a {}-d array", seq_dim, shape.size());
+                const auto seq_len = nb::cast<uint32_t>(shape[seq_dim]);
+                const auto reordered = nb::cast<nb::ndarray<nb::numpy, nb::ro>>(
+                    array.attr("take")(nb::cast(pctx.cp_token_order(seq_len)), nb::arg("axis") = seq_dim));
+                const auto mapper = pctx.sequence_mapper(context.get_device(), seq_dim);
+                return ttml::autograd::create_tensor(
+                    ttml::nanobind::util::make_metal_tensor(reordered, layout, new_type, mapper.get()));
+            },
+            nb::arg("array"),
+            nb::arg("seq_dim"),
+            nb::arg("layout"),
+            nb::arg("new_type") = nb::none(),
+            "A natural-order numpy batch (uint32, int32 or float32) as a mesh tensor in the parallelism context's "
+            "layout: seq_dim reordered into cp_token_order and sharded over the CP axis.");
 
         // Returns std::unique_ptr<TensorToMesh>
         py_distributed.def(
@@ -310,6 +350,25 @@ void py_module(nb::module_& m) {
             nb::arg("cluster_axis") = nb::none(),
             "Raw all_reduce without autograd tracking. Returns a new ttnn::Tensor.");
 
+        py_distributed.def(
+            "placements_per_axis",
+            [](const ttnn::Tensor& tensor) {
+                return placements_list(ttml::core::distributed::placements_per_axis(tensor));
+            },
+            nb::arg("tensor"),
+            "`tensor`'s placement on each mesh axis.");
+        py_distributed.def(
+            "set_placements_per_axis",
+            [](ttnn::Tensor& tensor,
+               const std::vector<tt::tt_metal::distributed::MeshMapperConfig::Placement>& placements) {
+                ttml::core::distributed::set_placements_per_axis(
+                    tensor,
+                    ttsl::SmallVector<tt::tt_metal::distributed::MeshMapperConfig::Placement>(
+                        placements.begin(), placements.end()));
+            },
+            nb::arg("tensor"),
+            nb::arg("placements"),
+            "Relabels `tensor` with `placements`, one per axis of its device mesh.");
         py_distributed.def(
             "is_sharded_on_axis",
             &ttml::core::distributed::is_sharded_on_axis,

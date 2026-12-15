@@ -6,6 +6,7 @@
 
 #include <chrono>
 #include <cstdint>
+#include <optional>
 #include <vector>
 
 #include <hostdevcommon/fabric_common.h>
@@ -30,6 +31,10 @@ struct InterDomainPort {
     uint64_t peer_asic = 0;
     chan_id_t peer_chan = 0;
     int context = 0;
+    // its chip has a domain router on its plane (else an aux router: more live links than the domain has planes)
+    bool owns_plane = true;
+    // an aux router that takes a split: the eth channel of the same-side router owning a plane that splits onto it
+    std::optional<chan_id_t> split_owner_chan;
 };
 
 // What two peers swap before they connect.

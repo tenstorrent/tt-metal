@@ -19,7 +19,7 @@ holds the devices and a second, bare UMD cluster pins 1 GiB of host memory per c
       'models/demos/deepseek_v3_d_p/tests/kimi_k3/test_kda_migration_readback.py::test_published_kda_state_reads_back[blackhole-kimi_k3-torus-xy-8x4-L4]' -vv -s
 
 ``test_published_kda_state_reads_back_4x4`` runs the same check on one 4x4 stage (a Galaxy tray half,
-run_4x4_stage_tests.sh: SP=4 on the axis-1 ring, TP=4 on axis 0, 2560-token chunks) for Kimi-K3 (22 chunks, the
+run_4x4_stage_tests.sh: SP=4 on the axis-0 line, TP=4 on the axis-1 ring, 2560-token chunks) for Kimi-K3 (22 chunks, the
 same 56320 tokens and golden row) and Kimi-K3.1 (3 chunks of its 8192-token prompt; K3.1 has no KDA state golden,
 so only the exact read-back runs). Each reads its weight cache from the adapter's default path.
 """
@@ -255,7 +255,7 @@ def _prefill_publish_and_read_back(
     assert not failed, f"layer states below {PCC_BAR}: {failed}"
 
 
-# One 4x4 stage: SP on the tray half's axis-1 ring, 2560-token chunks (640 tokens per chip, as on 8x4). The KV cache
+# One 4x4 stage: SP on the tray half's axis-0 line, 2560-token chunks (640 tokens per chip, as on 8x4). The KV cache
 # length is a multiple of the chunk, of 8192 and of the 16 TP-deduped stripes' 20480 (synthetic.py).
 CHUNK_4X4 = 2560
 MAX_SEQ_LEN_4X4 = 81920
@@ -280,7 +280,7 @@ _MODELS_4X4 = {
             ),
             model,
             marks=pytest.mark.requires_mesh_topology(mesh_shape=(4, 4), topology="mesh-4x4"),
-            id=f"4x4-sp1-{model}",
+            id=f"4x4-{model}",
         )
         for model, (config, _) in _MODELS_4X4.items()
     ],
@@ -289,7 +289,7 @@ _MODELS_4X4 = {
 @pytest.mark.skipif(not is_blackhole(), reason="Kimi-K3 requires Blackhole")
 @pytest.mark.timeout(0)
 def test_published_kda_state_reads_back_4x4(mesh_device, device_params, model, num_layers, tmp_path):
-    sp_axis, mesh_shape = 1, (4, 4)
+    sp_axis, mesh_shape = SP_AXIS, (4, 4)
     adapter = get_adapter(model)
     model_cfg, num_chunks = _MODELS_4X4[model]
     weight_cache_path = adapter.weight_cache_path(mesh_shape, sp_axis)

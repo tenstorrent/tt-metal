@@ -10,7 +10,8 @@
 #include "ttnn/operations/data_movement/reshape_view/reshape.hpp"
 #include "ttnn/tensor/tensor_ops.hpp"
 
-#include <tt-metalium/discovery/hal.hpp>
+#include <tt-metalium/experimental/mesh_device_properties.hpp>
+#include <tt-metalium/experimental/tensor_layout_apis_with_custom_alignment.hpp>
 
 using namespace tt::tt_metal;
 
@@ -72,6 +73,37 @@ void validate_input_on_device(const ttnn::Tensor& input_tensor) {
     TT_FATAL(input_tensor.is_allocated(), "Operands need to be allocated in buffers on device!");
 }
 
+// Empty tensors skip the device op, so this repeats its output spec: the input's logical shape with
+// output_padded_shape as the padded shape, and its dtype default and per-dimension size check.
+ttnn::Tensor create_empty_tilized_tensor(
+    const ttnn::Tensor& input_tensor,
+    const ttnn::Shape& output_padded_shape,
+    const std::optional<MemoryConfig>& memory_config,
+    const std::optional<DataType>& output_dtype) {
+    const auto& logical_shape = input_tensor.logical_shape();
+    if (logical_shape.rank() > 1) {
+        for (size_t i = 0; i < logical_shape.rank(); i++) {
+            TT_FATAL(
+                logical_shape[i] <= output_padded_shape[i],
+                "Output tensor shape {} must be greater than or equal to input shape {} in each dimension, but is "
+                "smaller in dimension {}",
+                output_padded_shape,
+                logical_shape,
+                i);
+        }
+    }
+    const auto default_dtype = input_tensor.dtype() == DataType::FP8_E4M3 ? DataType::FLOAT32 : input_tensor.dtype();
+    const tt::tt_metal::TensorSpec spec(
+        logical_shape,
+        tt::tt_metal::experimental::tensor_layout_from_padded_shape(
+            output_dtype.value_or(default_dtype),
+            PageConfig(Layout::TILE),
+            memory_config.value_or(input_tensor.memory_config()),
+            logical_shape,
+            output_padded_shape));
+    return create_device_tensor(spec, input_tensor.device());
+}
+
 }  // namespace
 
 }  // namespace ttnn::operations::data_movement
@@ -86,6 +118,7 @@ ttnn::Tensor tilize_with_val_padding(
     std::optional<DataType> output_dtype,
     bool use_multicore,
     const std::optional<CoreRangeSet>& sub_core_grids) {
+    operations::data_movement::validate_sub_core_grids_not_empty(sub_core_grids);
     // FP8_E4M3 is ROW_MAJOR-only, so it can never be the TILE output dtype. When the caller doesn't
     // request a specific output dtype, default an FP8 input to FLOAT32 (the format it unpacks to in
     // DEST) so every downstream value_or() below resolves to a legal TILE dtype.
@@ -101,14 +134,8 @@ ttnn::Tensor tilize_with_val_padding(
 
     // Handle empty tensors - no tiling needed for tensors with no data
     if (input_tensor.physical_volume() == 0) {
-        // Create output tensor with same properties
-        tt::tt_metal::TensorSpec spec(
-            output_padded_shape,
-            TensorLayout(
-                output_dtype.value_or(input_tensor.dtype()),
-                PageConfig(Layout::TILE),
-                memory_config.value_or(input_tensor.memory_config())));
-        return create_device_tensor(spec, input_tensor.device());
+        return operations::data_movement::create_empty_tilized_tensor(
+            input_tensor, output_padded_shape, memory_config, output_dtype);
     }
 
     tt::DataFormat input_cb_data_format = tt::tt_metal::datatype_to_dataformat_converter(input_tensor.dtype());
@@ -120,7 +147,8 @@ ttnn::Tensor tilize_with_val_padding(
     uint32_t num_tiles_per_row = output_padded_shape[-1] / tt::constants::TILE_WIDTH;
 
     // Fold in the block factory's c_1 staging CB so routing sees the true CB budget.
-    const uint32_t dram_alignment = tt::tt_metal::hal::get_dram_alignment();
+    const uint32_t dram_alignment =
+        tt::tt_metal::experimental::get_device_properties(*input_tensor.device()).dram_alignment();
     const uint32_t staging_bytes_per_tile = input_single_tile_size / tt::constants::TILE_HEIGHT;
     const uint32_t fixed_staging_bytes = 2 * dram_alignment;
 
@@ -191,17 +219,12 @@ ttnn::Tensor tilize_with_val_padding(
     std::optional<DataType> output_dtype,
     bool use_multicore,
     const std::optional<CoreRangeSet>& sub_core_grids) {
+    operations::data_movement::validate_sub_core_grids_not_empty(sub_core_grids);
     // Handle empty tensors - no tiling needed for tensors with no data
     if (input_tensor.physical_volume() == 0) {
         operations::data_movement::validate_input_on_device(input_tensor);
-        // Create output tensor with same properties
-        tt::tt_metal::TensorSpec spec(
-            ttnn::Shape{output_padded_shape},
-            TensorLayout(
-                output_dtype.value_or(input_tensor.dtype()),
-                PageConfig(Layout::TILE),
-                memory_config.value_or(input_tensor.memory_config())));
-        return create_device_tensor(spec, input_tensor.device());
+        return operations::data_movement::create_empty_tilized_tensor(
+            input_tensor, ttnn::Shape{output_padded_shape}, memory_config, output_dtype);
     }
 
     return tilize_with_val_padding(
@@ -234,14 +257,8 @@ ttnn::Tensor tilize_with_zero_padding(
     // Handle empty tensors - no tiling needed for tensors with no data
     if (input_tensor.physical_volume() == 0) {
         operations::data_movement::validate_input_on_device(input_tensor);
-        // Create output tensor with same properties
-        tt::tt_metal::TensorSpec spec(
-            padded_shape,
-            TensorLayout(
-                output_dtype.value_or(input_tensor.dtype()),
-                PageConfig(Layout::TILE),
-                memory_config.value_or(input_tensor.memory_config())));
-        return create_device_tensor(spec, input_tensor.device());
+        return operations::data_movement::create_empty_tilized_tensor(
+            input_tensor, padded_shape, memory_config, output_dtype);
     }
 
     ttnn::PadValue pad_value;

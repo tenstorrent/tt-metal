@@ -324,7 +324,13 @@ void kernel_main() {
     constexpr uint32_t out_subblock_num_tiles = get_arg(args::out_subblock_num_tiles);
     constexpr bool height_sharded = get_arg(args::height_sharded);
     constexpr bool untilize_out = get_arg(args::untilize_out);
+#ifdef SKIP_ACT_MCAST
+    // Block-sharded with the act mcast skipped: there is no ACT DFB; the matmul reads the block this kernel
+    // just tilized into ACT_TILIZED (the legacy factory overlapped ACT onto ACT_TILIZED for this case).
+    constexpr uint32_t in0_cb_id = dfb::act_tilized;
+#else
     constexpr uint32_t in0_cb_id = dfb::act;
+#endif
     constexpr uint32_t in1_cb_id = dfb::weights;
     // in0_pretilize_cb_id is the row-major tilize input, used only on the !height_sharded (mcast) path.
     // The factory binds dfb::act_row_major and defines HAS_ACT_ROW_MAJOR only on that path; on the
@@ -385,7 +391,12 @@ void kernel_main() {
         (split_reader && !split_reader_cb_shared) ? reader_num_h_subblocks / 2 : 0;
     constexpr uint32_t in0_num_subblocks_read = reader_num_h_subblocks - in0_num_subblocks_read_last;
 
+    DataflowBuffer cb_tilized_in0(tilized_in0_cb_id);
+#ifdef SKIP_ACT_MCAST
+    auto& cb_in0 = cb_tilized_in0;  // one object per DFB, so producer and consumer share its ring state
+#else
     DataflowBuffer cb_in0(in0_cb_id);
+#endif
 #ifdef SPLIT_READER
     DataflowBuffer cb_in0_second_reader(in0_cb_second_reader_id);
 #endif
@@ -394,7 +405,6 @@ void kernel_main() {
 #else
     auto& cb_in0_pretilize = cb_in0;
 #endif
-    DataflowBuffer cb_tilized_in0(tilized_in0_cb_id);
     auto& cb_mm_in0 = height_sharded ? cb_tilized_in0 : cb_in0;
     DataflowBuffer cb_in1(in1_cb_id);
     DataflowBuffer cb_matmul_partials(matmul_partials_cb);

@@ -15,17 +15,7 @@ set(TTNN_OP_MOREH_SRCS
     moreh_arange/device/moreh_arange_program_factory.cpp
     moreh_arange/moreh_arange.cpp
     moreh_bmm_backward/moreh_bmm_backward.cpp
-    moreh_bmm/moreh_bmm.cpp
     moreh_cumsum/moreh_cumsum.cpp
-    moreh_dot_backward/device/moreh_dot_backward_device_operation.cpp
-    moreh_dot_backward/device/moreh_dot_backward_program_factory.cpp
-    moreh_dot_backward/moreh_dot_backward.cpp
-    moreh_dot/device/moreh_dot_device_operation.cpp
-    moreh_dot/device/moreh_dot_device_operation.cpp
-    moreh_dot/device/moreh_dot_program_factory.cpp
-    moreh_dot/device/moreh_dot_program_factory.cpp
-    moreh_dot/moreh_dot.cpp
-    moreh_dot/moreh_dot.cpp
     moreh_getitem/device/moreh_getitem_device_operation.cpp
     moreh_getitem/device/moreh_getitem_rm_factory.cpp
     moreh_getitem/device/moreh_getitem_tilized_factory.cpp
@@ -161,13 +151,9 @@ set(TTNN_OP_MOREH_NANOBIND_SRCS
     moreh_adam/moreh_adam_nanobind.cpp
     moreh_adamw/moreh_adamw_nanobind.cpp
     moreh_arange/moreh_arange_nanobind.cpp
-    moreh_bmm/moreh_bmm_nanobind.cpp
     moreh_bmm_backward/moreh_bmm_backward_nanobind.cpp
     moreh_clip_grad_norm/moreh_clip_grad_norm_nanobind.cpp
     moreh_cumsum/moreh_cumsum_nanobind.cpp
-    moreh_dot/moreh_dot_nanobind.cpp
-    moreh_dot/moreh_dot_nanobind.cpp
-    moreh_dot_backward/moreh_dot_backward_nanobind.cpp
     moreh_fold/fold_nanobind.cpp
     moreh_getitem/moreh_getitem_nanobind.cpp
     moreh_group_norm/moreh_group_norm_nanobind.cpp
