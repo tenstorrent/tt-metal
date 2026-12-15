@@ -143,7 +143,9 @@ def make_inputs(case: Case, seed: int):
     return grouped, w_gate, w_up, w_down, d_y
 
 
-def run_on_device(case: Case, seed: int, activation: str = "silu") -> tuple[Tensors, Stored]:
+def run_on_device(
+    case: Case, seed: int, activation: str = "silu", alpha: float = ALPHA, limit: float = CLAMP_LIMIT
+) -> tuple[Tensors, Stored]:
     """Run the op forward and backward on `case`; returns its results and the inputs as stored."""
     grouped_np, w_gate_np, w_up_np, w_down_np, d_y_np = make_inputs(case, seed)
 
@@ -162,7 +164,7 @@ def run_on_device(case: Case, seed: int, activation: str = "silu") -> tuple[Tens
     d_y = to_device(d_y_np[None, None])
 
     out = ttml.ops.moe.moe_ffn_swiglu_fw(
-        grouped, offsets.get_value(NATIVE), w_gate, w_up, w_down, activation, ALPHA, CLAMP_LIMIT
+        grouped, offsets.get_value(NATIVE), w_gate, w_up, w_down, activation, alpha, limit
     )
     y = host(out)
     out.set_grad_from_tensor(d_y)
@@ -190,15 +192,17 @@ def run_on_device(case: Case, seed: int, activation: str = "silu") -> tuple[Tens
     return got, stored
 
 
-def glu(gate: torch.Tensor, up: torch.Tensor, activation: str) -> torch.Tensor:
+def glu(gate: torch.Tensor, up: torch.Tensor, activation: str, alpha: float, limit: float) -> torch.Tensor:
     if activation == "silu":
         return torch.nn.functional.silu(gate) * up
-    gate = gate.clamp(max=CLAMP_LIMIT)
-    up = up.clamp(min=-CLAMP_LIMIT, max=CLAMP_LIMIT)
-    return (up + 1.0) * (gate * torch.sigmoid(ALPHA * gate))
+    gate = gate.clamp(max=limit)
+    up = up.clamp(min=-limit, max=limit)
+    return (up + 1.0) * (gate * torch.sigmoid(alpha * gate))
 
 
-def reference(case: Case, stored: Stored, activation: str = "silu") -> Tensors:
+def reference(
+    case: Case, stored: Stored, activation: str = "silu", alpha: float = ALPHA, limit: float = CLAMP_LIMIT
+) -> Tensors:
     """The op in PyTorch float64: every expert on its real rows, gradients by autograd for the upstream `d_y`."""
     grouped = torch.from_numpy(stored.grouped).requires_grad_(True)
     w_gate, w_up, w_down = (
@@ -211,7 +215,7 @@ def reference(case: Case, stored: Stored, activation: str = "silu") -> Tensors:
             continue
         rows = slice(case.offsets[e], case.offsets[e] + count)
         x = grouped[rows]
-        y[rows] = glu(x @ w_gate[e].T, x @ w_up[e].T, activation) @ w_down[e].T
+        y[rows] = glu(x @ w_gate[e].T, x @ w_up[e].T, activation, alpha, limit) @ w_down[e].T
     (y * torch.from_numpy(stored.d_y)).sum().backward()
 
     def grad(tensor):
@@ -282,6 +286,8 @@ class TestAgainstPyTorch:
     @pytest.mark.parametrize("weight", ["d_w_gate", "d_w_up", "d_w_down"])
     def test_expert_without_tokens_gets_zero_gradients(self, run, weight):
         case, got, _, _ = run
+        if 0 not in case.counts:
+            pytest.skip("every expert of this case has tokens")
         for e, count in enumerate(case.counts):
             if count == 0:
                 assert not getattr(got, weight)[e].any(), f"{case.name} {weight}[{e}] is not zero"
@@ -289,6 +295,8 @@ class TestAgainstPyTorch:
     def test_rows_without_a_token_stay_zero(self, run):
         case, got, _, _ = run
         unused = outside_real_rows(case)
+        if not unused.any():
+            pytest.skip("every row of this case holds a token")
         assert not got.y[unused].any(), f"{case.name}: y is not zero in padding or tail rows"
         assert not got.d_grouped[unused].any(), f"{case.name}: d_grouped is not zero in padding or tail rows"
 
@@ -328,6 +336,32 @@ class TestInputs:
             ("up", up, -CLAMP_LIMIT),
         ):
             assert (array[0] == value).any(), f"{case.name}: no {name} element is exactly {value}"
+
+
+class TestConstants:
+    """alpha and limit reach both kernels through the op."""
+
+    def test_other_constants_match_pytorch(self):
+        alpha, limit = 1.0, 4.0
+        case = Case("other_constants", hidden=64, inter=128, counts=(48, 16), exact=True)
+        got, stored = run_on_device(case, seed=2000, activation="swigluoai", alpha=alpha, limit=limit)
+        expected = reference(case, stored, "swigluoai", alpha, limit)
+
+        gate, up = gate_and_up(case, stored)
+        assert (gate > limit).mean() > 0.01 and (np.abs(up) > limit).mean() > 0.01, "no value beyond the limit"
+        with_defaults = reference(case, stored, "swigluoai")
+        difference = np.linalg.norm(with_defaults.y - expected.y) / np.linalg.norm(expected.y)
+        assert difference > 10.0 * MAX_REL_L2, "the case cannot tell these constants from the default ones"
+
+        assert_close(got.y, expected.y, "y")
+        assert_close(got.d_grouped, expected.d_grouped, "d_grouped")
+        for weight in ("d_w_gate", "d_w_up", "d_w_down"):
+            for e in range(len(case.counts)):
+                assert_close(getattr(got, weight)[e], getattr(expected, weight)[e], f"{weight}[{e}]")
+
+    def test_rejects_an_unknown_activation(self, expect_error):
+        with expect_error(ValueError, "Unknown activation 'gelu'"):
+            run_on_device(CASES[0], seed=1, activation="gelu")
 
 
 if __name__ == "__main__":

@@ -406,12 +406,13 @@ void py_module(nb::module_& m) {
             nb::arg("w_up"),
             nb::arg("w_down"),
             nb::arg("activation") = "silu",
-            nb::arg("alpha") = 1.702F,
-            nb::arg("limit") = 7.0F,
+            nb::arg("alpha") = ttml::metal::kSwigluOaiDefaultAlpha,
+            nb::arg("limit") = ttml::metal::kSwigluOaiDefaultLimit,
             "Per-expert gated FFN on grouped layout. For each local expert e:\n"
             "  Y_e = act(X_e @ W_gate_e, X_e @ W_up_e) @ W_down_e\n"
             "where X_e = grouped[offsets[e] : offsets[e+1], :] and act is \"silu\" (SiLU(gate) * up) or\n"
-            "\"swigluoai\" ((clamp(up, -limit, limit) + 1) * g * sigmoid(alpha * g), g = min(gate, limit)).\n"
+            "\"swigluoai\" ((clamp(up, -limit, limit) + 1) * g * sigmoid(alpha * g), g = min(gate, limit));\n"
+            "alpha and limit are read for \"swigluoai\" only.\n"
             "Returns Y [1, 1, T_cap, H] with autograd through grouped and the\n"
             "per-expert weight lists.");
     }

@@ -254,18 +254,28 @@ void print_footer() {
 }  // namespace
 
 // Optional arguments, in any order: "silu" or "swigluoai" picks the experts' activation (silu by default, swigluoai
-// with alpha 1.702 and limit 7); any other argument runs only the cases whose name contains it.
+// with its default alpha and limit); one other argument runs only the cases whose name contains it. It fails when
+// that argument matches no case, which is also what a mistyped activation does.
 int main(int argc, char** argv) {
     try {
         constexpr uint32_t num_warmup = 3U;
         constexpr uint32_t num_measure = 10U;
+        constexpr auto usage = "usage: moe_ffn_swiglu_benchmark [silu|swigluoai] [part of a case name]";
         std::string filter;
         std::string activation_name = "silu";
         for (int i = 1; i < argc; ++i) {
             const std::string arg = argv[i];
-            (arg == "silu" || arg == "swigluoai" ? activation_name : filter) = arg;
+            if (arg == "silu" || arg == "swigluoai") {
+                activation_name = arg;
+            } else if (filter.empty()) {
+                filter = arg;
+            } else {
+                fmt::print(stderr, "Two case filters given: '{}' and '{}'\n{}\n", filter, arg, usage);
+                return 1;
+            }
         }
-        const auto activation = ttml::metal::glu_activation_from_name(activation_name, 1.702F, 7.0F);
+        const auto activation = ttml::metal::glu_activation_from_name(
+            activation_name, ttml::metal::kSwigluOaiDefaultAlpha, ttml::metal::kSwigluOaiDefaultLimit);
 
         const tt::tt_metal::distributed::MeshShape mesh(1, 1);
         ttml::autograd::ctx().open_device(mesh);
@@ -350,9 +360,16 @@ int main(int argc, char** argv) {
             {"m31_e16_g128_uniform_8ktok_cap", 16, 6144, 3072, m31_8k, moe_group_slack_tiles(device, m31_8k, 8192, 4)},
         };
 
+        const auto selected = [&filter](const Case& c) { return c.name.find(filter) != std::string::npos; };
+        if (std::none_of(cases.begin(), cases.end(), selected)) {
+            fmt::print(stderr, "No case name contains '{}'\n{}\n", filter, usage);
+            ttml::autograd::ctx().close_device();
+            return 1;
+        }
+
         print_header();
         for (const auto& c : cases) {
-            if (c.name.find(filter) == std::string::npos) {
+            if (!selected(c)) {
                 continue;
             }
             const auto r = run_case(c, activation, num_warmup, num_measure);

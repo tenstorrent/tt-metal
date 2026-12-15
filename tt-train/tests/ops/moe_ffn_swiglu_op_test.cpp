@@ -384,8 +384,8 @@ constexpr float kExactWeight = 8.0F;
 
 using Matrix = xt::xarray<double>;
 
-ttml::metal::GluActivation swigluoai() {
-    return {.kind = ttml::metal::GluActivationKind::SwigluOai, .alpha = 1.702F, .limit = kLimit};
+ttml::metal::GluActivation swigluoai(float alpha = 1.702F, float limit = kLimit) {
+    return {.kind = ttml::metal::GluActivationKind::SwigluOai, .alpha = alpha, .limit = limit};
 }
 
 struct ExpertCase {
@@ -542,6 +542,9 @@ struct GateUpStats {
     double largest = 0.0;  // the largest |gate| or |up|
     std::size_t beyond = 0U;
     std::size_t total = 0U;
+    std::size_t gate_at_limit = 0U;  // exactly at the limit: not clamped, the gradient passes
+    std::size_t up_at_limit = 0U;
+    std::size_t up_at_minus_limit = 0U;
 };
 
 // The op in float64: every expert on its real rows, gradients by the chain rule for the gradient d_y that arrives.
@@ -582,6 +585,9 @@ ExpertTensors expert_reference(
             stats.largest = std::max({stats.largest, std::abs(g), std::abs(u)});
             stats.beyond += (g > limit ? 1U : 0U) + (std::abs(u) > limit ? 1U : 0U);
             stats.total += 2U;
+            stats.gate_at_limit += g == limit ? 1U : 0U;
+            stats.up_at_limit += u == limit ? 1U : 0U;
+            stats.up_at_minus_limit += u == -limit ? 1U : 0U;
             if (oai) {
                 const double gc = std::min(g, limit);
                 const double uc = std::clamp(u, -limit, limit);
@@ -618,8 +624,10 @@ void expect_close(const Matrix& got, const Matrix& expected, const std::string& 
     EXPECT_LE(rel_l2, kMaxRelL2) << label << ": relative L2 error " << rel_l2;
 }
 
+// Counts the elements that are not zero rather than taking a maximum, which would skip a NaN.
 void expect_all_zero(const Matrix& got, const std::string& label) {
-    EXPECT_EQ(xt::amax(xt::abs(got))(), 0.0) << label << " is not zero";
+    const auto not_zero = std::count_if(got.begin(), got.end(), [](double value) { return !(value == 0.0); });
+    EXPECT_EQ(not_zero, 0) << label << " is not zero";
 }
 
 void check_expert_op(const ExpertCase& c, const ttml::metal::GluActivation& activation, uint32_t seed) {
@@ -628,8 +636,11 @@ void check_expert_op(const ExpertCase& c, const ttml::metal::GluActivation& acti
     const auto expected = expert_reference(c, stored, activation, stats);
     if (c.exact) {
         ASSERT_GT(stats.beyond * 50U, stats.total) << "an exact case must send gate and up beyond the limit";
+        ASSERT_GT(stats.gate_at_limit, 0U) << "an exact case must put a gate exactly at the limit";
+        ASSERT_GT(stats.up_at_limit, 0U) << "an exact case must put an up exactly at the limit";
+        ASSERT_GT(stats.up_at_minus_limit, 0U) << "an exact case must put an up exactly at minus the limit";
     } else {
-        ASSERT_LE(stats.largest, static_cast<double>(kLimit) - 1.0)
+        ASSERT_LE(stats.largest, static_cast<double>(activation.limit) - 1.0)
             << "a dense case must keep gate and up inside the limits, or bf16 rounding decides a clamp";
     }
 
@@ -669,7 +680,7 @@ TEST_F(MoeFfnSwigluBackwardTest, SwigluOai_MatchesReference_E2_H64_I128) {
 }
 
 // gate and up on both sides of the clamps and exactly at them.
-TEST_F(MoeFfnSwigluBackwardTest, SwigluOai_ClampedValues_E2_H64_I128) {
+TEST_F(MoeFfnSwigluBackwardTest, NIGHTLY_SwigluOai_ClampedValues_E2_H64_I128) {
     check_expert_op({.H = 64U, .I = 128U, .counts = {48U, 16U}, .exact = true}, swigluoai(), 1200U);
 }
 
@@ -677,6 +688,11 @@ TEST_F(MoeFfnSwigluBackwardTest, NIGHTLY_SwigluOai_EmptyExpertAndUnusedTail_E4_H
     check_expert_op({.H = 64U, .I = 128U, .counts = {1U, 0U, 100U, 33U}, .tail_tiles = 2U}, swigluoai(), 1300U);
     check_expert_op(
         {.H = 64U, .I = 128U, .counts = {1U, 0U, 100U, 33U}, .tail_tiles = 2U, .exact = true}, swigluoai(), 1400U);
+}
+
+// alpha and limit reach both kernels through the op: another pair gives the reference's result for that pair.
+TEST_F(MoeFfnSwigluBackwardTest, NIGHTLY_SwigluOai_OtherConstants_E2_H64_I128) {
+    check_expert_op({.H = 64U, .I = 128U, .counts = {48U, 16U}, .exact = true}, swigluoai(1.0F, 4.0F), 1900U);
 }
 
 // Two experts of MiniMax-M3.1's shape.
@@ -690,7 +706,7 @@ TEST_F(MoeFfnSwigluBackwardTest, NIGHTLY_SwigluOai_M31ExpertClampedValues_E2_H61
 
 // Another split of the tokens over the experts fills the same buffer differently: no program may be compiled for it.
 // Both splits take a buffer of 160 rows: 48 + 16 rows with two unused tile-rows, then 20 + 70 rows with one.
-TEST_F(MoeFfnSwigluBackwardTest, SwigluOai_ReusesItsProgramsWhenTheCountsChange) {
+TEST_F(MoeFfnSwigluBackwardTest, NIGHTLY_SwigluOai_ReusesItsProgramsWhenTheCountsChange) {
     auto& device = ttml::test_utils::device_with_empty_program_cache();
     check_expert_op({.H = 64U, .I = 128U, .counts = {48U, 16U}, .tail_tiles = 2U}, swigluoai(), 1700U);
     const auto entries = device.num_program_cache_entries();
