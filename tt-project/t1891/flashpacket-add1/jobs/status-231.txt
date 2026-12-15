@@ -1,0 +1,7 @@
+Job:     231
+Owner:   smarton
+Status:  failed
+Command: bash /mnt/raid/smarton/fasth3-d30u08/t1891/job.sh run g5 570 /mnt/raid/smarton/fasth3-d30u08/t1891 -- bash /mnt/raid/smarton/fasth3-d30u08/t1891/quiet.sh job --dir /mnt/raid/smarton/fasth3-d30u08/quiet --tag t1891-g5 -- env T1891_LOAD=dit,traces T1891_TIMEOUT=60 T1891_CLIPS=20 T1891_SEEDS=41,42,42,42,43 T1891_VOICES=female6,male0,male0,female0,male1 T1891_UNTIMED=1 T1891_FIRST_CLIP_S=80 T1891_KEYS=TT_DIT_WARM_BUILD_ONLY=1,TT_METAL_KERNEL_PREWARM=1,TT_DIT_CACHE_VERIFY=1,T1891_KEEP=1,T1891_NEWVOICE=1,T1891_TAIL=40,T1891_TAIL_WHOLE=0,T1891_MESH=serving,TT_METAL_DISPATCH_TIMEOUT_COMMAND_TO_EXECUTE=/mnt/raid/smarton/fasth3-d30u08/t1891/bin/triage1891.sh,TT_METAL_INSPECTOR_RPC_SERVER_ADDRESS=localhost:50991 CHAINH_QUIET=0 bash /mnt/raid/smarton/fasth3-d30u08/t1891/bin/job1891.sh /mnt/raid/smarton/fasth3-d30u08/t1891/tree-c1386094baad c1386094baad /mnt/raid/smarton/fasth3-d30u08/build-a29b7b89691c on1 0
+Exit:    6
+Runtime: 316.6s
+Log:     /var/log/tt-device-broker/2026-12-14_162302_231.log

@@ -1,0 +1,7 @@
+Job:     398
+Owner:   smarton
+Status:  preempted
+Command: bash /mnt/raid/smarton/fasth3-d30u08/t1891/job.sh run s1 570 /mnt/raid/smarton/fasth3-d30u08/t1891 -- bash /mnt/raid/smarton/fasth3-d30u08/t1891/quiet.sh job --dir /mnt/raid/smarton/fasth3-d30u08/quiet --tag t1891-s1 -- bash /mnt/raid/smarton/fasth3-d30u08/t1891/bin/job1891s.sh /mnt/raid/smarton/fasth3-d30u08/t1891/tree-5b8e5dee0004 5b8e5dee0004 /mnt/raid/smarton/fasth3-d30u08/build-91b739f8f40b lazy,lazys,first voice serving lx 1 0
+Exit:    143
+Runtime: 671.2s
+Log:     /var/log/tt-device-broker/2026-12-15_005611_398.log
