@@ -638,3 +638,24 @@ Next run (the table wake, about 03:00 PST 12-15):
    (`$Q/in/cpu-fl243/forward00.pt`, `job1917.sh fl2v=first,fed fl 243 6.0`), and closing the ledger entries.
 Stop R5 at once on the serving project's word: `bash tt-project/t1917/r5stop1917.sh`. Earlier start on the coordinator's
 word: `touch /home/smarton/fasth3/private/t1917/r5-go`.
+
+## Run 7596 (21:09 PST 12-14 on): R5's and fl243's device side
+
+Done: wake probe fix (307955b5caf0); the four /tmp files removed (coordinator's order of 21:19 PST: nothing in /tmp,
+every hand-off lists each path written outside the task folder); progress note and obligation progress at 21:20 PST
+(next by 23:20 PST).
+
+`drive1917e.py` (new, a copy of drive1917.py with edits; in work): T1917_MODEL lx|v1t, T1917_REQ eros (fl + serving's
+stream request keys), loads only the forwardNN.pt that exist, records and feeds only in the first `_denoise` call of a
+request (a two-pass request calls it three times), lends the CPU's prompt rows to a first-stage call in fede (the
+pipeline keeps its own tensor), and ends a pass by itself at a forward boundary when under T1917_STEP_MARGIN s (90) are
+left (`cut-<pass>-<arm>.pt`). The hook part is edited; the `_run` part (model switch with task 1886's weight-cache guard
+and `served_ladder`, request eros, CPU file load, pass loop with `_Deadline`) and `job1917e.sh` are next.
+v1t load env: tt-project/t1886/eros1886.sh:206-214 (no HOST_WEIGHT_CACHE, no AUDIO_T_SHARD, no load-time shift keys).
+
+Exact next step: finish `_run` in drive1917e.py, write job1917e.sh (copy of job1917.sh: DRV, model switch, CPU folder
+`$Q/in/cpu-eros243` / `$Q/in/cpu-fl243`), py_compile / bash -n, stage both and `in/eros/` on yyz2-d30u08 with
+`ttp copy rsync` (sha256 against /home/smarton/fasth3/data/t1917/r5-in/stage.sums), send the R5 `free` job (warm pass
+for the 896x512 shapes) through the broker from a detached sender, then detached senders for `fede` (R5, when
+forward00.pt + embeds.pt of the CPU run exist, about 01:00 PST) and fl243 (about 05:30 PST); extend wake1917b.sh for
+their rc files; tp-commit.
