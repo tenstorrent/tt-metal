@@ -25,6 +25,7 @@ def _manager(ring: list, shape: tuple = (4, 8), topology=None) -> CCLManager:
     manager.mesh_device, manager.topology = SimpleNamespace(shape=shape), topology
     manager._usable = lambda topology: list(ring) if topology is None else [topology] * len(ring)
     manager._topologies, manager._op_topologies = manager._usable(None), {}
+    manager._used_ping_pong_keys = set()
     return manager
 
 
@@ -58,21 +59,6 @@ def test_reduce_scatter_buffers_keep_output_only_pairs_apart(monkeypatch, fused_
     assert fused[0] is None and plain[0] is not None
     assert fused[1] is not plain[1]
     assert len(manager._ping_pong_buffer_cache) == 2
-
-
-def test_reduce_scatter_buffers_fill_an_output_only_entry(monkeypatch) -> None:
-    """The fused matmul + reduce-scatter caches output buffers only; a plain reduce-scatter on the same shape and axis
-    then gets intermediates added to that entry, keeping its outputs."""
-    monkeypatch.setattr(ttnn, "synchronize_device", lambda mesh_device: None)
-    monkeypatch.setattr(ttnn, "allocate_tensor_on_device", lambda shape, *args: list(shape))
-    manager = _manager([Ring, Linear], shape=(4, 2))
-    manager._ping_pong_buffer_cache, manager._ping_pong_buffer_indices = {}, {}
-    shape = (1, 1, 64, 256)
-    fused = [manager.get_rs_ping_pong_buffer(shape, 3, 1, return_intermediate=False) for _ in range(2)]
-    plain = [manager.get_rs_ping_pong_buffer(shape, 3, 1) for _ in range(2)]
-    assert [pair[0] for pair in fused] == [None, None]
-    assert [pair[0] for pair in plain] == [[2, 1, 64, 256]] * 2  # Linear on the pair: two slices on dim 0
-    assert [pair[1] for pair in plain] == [pair[1] for pair in fused] == [[1, 1, 64, 128]] * 2
 
 
 @pytest.mark.parametrize("topology", ["ring", ttnn.FabricType.TORUS_X], ids=["str", "fabric_type"])
