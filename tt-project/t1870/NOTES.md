@@ -631,3 +631,38 @@ Exact next step (a later wake, once `retry_when` passes):
    `ttp machines change close 10697`.
 retry_when: `/home/smarton/fasth3/tt-metal/tt-project/harness/bin/ttp detach --check --host yyz2-d26u08 --mirror
 /home/smarton/fasth3/tt-metal/tt-project/state/runs/7556 /home/smarton/fasth3-t1870/detach/match1870`
+
+## 17:42 PST 12-14 (run 7568, after the 1st compaction): Quad's kill test on yyz2-d26u08 from 17:45 PST
+
+Why this run: the coordinator's update of 17:25 PST. Quad's kill repro on yyz2-d26u08 starts 17:45 PST and may take the
+host down; the matched forward (match1870, render pid 2991730, CPUs 40-63) runs there and saves nothing inside the forward.
+
+Done in this run:
+- The run's saved start files (10 files: `matched-start.json`, `layout.json`, `start-rows.pt`, `noise-*.pt`, `text-state.*`,
+  `progress.jsonl`, `run.log`, `node`) are in `/home/smarton/fasth3/data/flash-fl-voice-cpu-ref/match-R/`; sha256 equal the
+  box (`box-saved.sha256`, 17:39 PST). Script: `tt-project/t1870/savematch1870.sh` (a rerun is safe). Its inputs (the job
+  dump, seed, pictures, voice) all came from blx04; nothing exists only on that box except the forward's own output.
+- /tmp: 14 files of earlier runs moved to `/home/smarton/fasth3/data/flash-fl-voice-cpu-ref/scratch-from-tmp/`; nothing of
+  this task is left in /tmp.
+- Change ledger #10703 on blx04 for `/home/smarton/fasth3/data/flash-fl-voice-cpu-ref` (undo removes only that folder; ends
+  2026-12-28). #10697 (yyz2-d26u08: `dump-p1/`, `ref-match-R-s42/`) stays open until the forward file is local.
+- `tt-project/t1870/probe1870.sh`: the wait probe. Exit 0 when `detach/match1870.rc` exists, when pid 2991730 no longer runs
+  ref1870.py, or when the box has not answered for 20 min; exit 1 while it runs.
+- Notes sent 17:37 PST: `update:` and `ROWS voice matched ref, times:` (block 4 of 50 at 1307 s, about 327 s a block, end
+  about 21:45 PST, conservative 23:15 PST).
+
+If the probe says ended: steps 1-4 of the 17:15 PST section (`bash tt-project/t1870/pullmatch1870.sh` first).
+
+If the probe says gone or no answer (the host restarted): start the forward again from block 0 on another box and send a
+new `ROWS voice matched ref, times:` note at once. What each box has (read 17:36-17:40 PST):
+- yyz2-c31u02: load 34 of 64, 375 GB free memory, /mnt/raid 248 GB free. All 32 cores carry a FastH3 render (CPUs 0, 3-32,
+  35); thread ids 33-34 and 36-63 are the second threads of busy cores. No reference-twin weights there (26 GB; they cannot
+  be copied at 250 KiB/s). Task 1895's environment `/mnt/raid/smarton/fasth3-t1895` (venv, model, src-flash) is there.
+- yyz2-c21u08: load 50 of 64; CPUs 0, 3-31 and 40-63 busy (tasks 1895, 1917). `/mnt/raid/smarton/fasth3-t1841` has venv,
+  model link, src-flash, seed; its `q/flash` is EMPTY (weights removed), only `wchk/ref2va_bf16` (check sums). 52 GB free.
+- yyz2-d30u08: load 37 of 64, /mnt/raid 18 T free. Has the weights the device job itself read:
+  `/mnt/raid/smarton/fasth3-t1793/flash/ref2va_bf16` (check against `/mnt/raid/smarton/fasth3-d30u08/t1870/sums/ref2va_bf16.check`).
+  So d30u08 is the one box where a restart needs no 26 GB fetch; timing jobs there pause FastH3's CPU runs.
+- `cpujob1870.sh` refuses any `$T` but `/home/smarton/fasth3-t1870` and takes `E1841=<environment folder>`, `MATCH=R`,
+  `CPUS`, `THREADS` (at most 24). A restart stages bin/, `dump-p1/` (from `job-dump/p1/dump` here, with
+  `SHA256SUMS.staged`), seed/ and in/ as `stagematch1870.sh` does, plus a ledger entry with an end date.
