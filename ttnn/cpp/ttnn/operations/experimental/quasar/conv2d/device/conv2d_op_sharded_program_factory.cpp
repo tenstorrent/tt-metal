@@ -40,6 +40,7 @@
 #include <tt-logger/tt-logger.hpp>
 #include <tt-metalium/utils/work_split.hpp>
 #include <tt-metalium/data_formats/tile_constants.hpp>
+#include <tt-metalium/experimental/mesh_device_properties.hpp>
 #include <tt-metalium/data_formats/tile.hpp>
 #include <tt-metalium/execution/slow_dispatch.hpp>
 #include <tt-metalium/workload/legacy/host_api.hpp>
@@ -678,6 +679,9 @@ ttnn::device_operation::ProgramArtifacts Conv2dShardedProgramFactory::create_pro
 
     const bool block_sharded = a.memory_config().memory_layout() == TensorMemoryLayout::BLOCK_SHARDED;
     const bool height_sharded = a.memory_config().memory_layout() == TensorMemoryLayout::HEIGHT_SHARDED;
+    // Block-sharded with only one core along the act-mcast direction: the reader skips the act mcast
+    // (SKIP_MCAST) and get_cb_info() overlaps ACT onto ACT_TILIZED (ACT gets 0 pages).
+    const bool block_sharded_skip_act_mcast = block_sharded && skip_activation_mcast;
 
     // [#47797] Force full DEST sync on the block-sharded 2D-mcast path. With half-sync DEST the BH MATH
     // coprocessor overlaps and backs up at the height-block boundary (h's matmul/output DEST not drained
@@ -793,7 +797,8 @@ ttnn::device_operation::ProgramArtifacts Conv2dShardedProgramFactory::create_pro
         input_channels_padded,
         filter_w,
         dilation_w,
-        a.dtype());
+        a.dtype(),
+        device->arch());
     TT_FATAL(
         !coalesce_1d_depthwise_kw_reads || filter_h == 1,
         "Coalesced 1D depthwise reads require filter_h == 1, got {}",
@@ -815,6 +820,7 @@ ttnn::device_operation::ProgramArtifacts Conv2dShardedProgramFactory::create_pro
             input_channels_padded,
             filter_w,
             device->arch(),
+            tt::tt_metal::experimental::get_device_properties(*device).node_local_mem_alignment(),
             a.dtype(),
             parallelization_config.per_core_out_matrix_width_ntile * block_config.act_block_w_ntiles,
             tt::tile_size(tt::tt_metal::datatype_to_dataformat_converter(b.dtype())),
@@ -1161,9 +1167,9 @@ ttnn::device_operation::ProgramArtifacts Conv2dShardedProgramFactory::create_pro
         (tt::round_up(act_block_w_logical_scalars, tt::constants::TILE_WIDTH) - act_block_w_logical_scalars) *
         a.element_size();
     const uint32_t act_block_w_extra_align_scalars = act_block_w_extra_align_bytes / a.element_size();
-    // When using block float format, we must handle cases where the data doesn't align to 16-scalar boundaries.
-    const bool needs_act_block_zero_out =
-        act_block_w_extra_align_scalars % 16 != 0 && tt::tt_metal::is_block_float(output.dtype());
+    // The reader fills only the logical part of each act row, so zero the CB once up front whenever the row is
+    // padded to the tile width. Stale L1 in the pad meets zero weights in the matmul, but 0 * NaN is NaN.
+    const bool needs_act_block_zero_out = act_block_w_extra_align_scalars != 0;
 
     const uint32_t tilized_act_tile_size = tt::tile_size(tilized_act_df);
 
@@ -1225,6 +1231,7 @@ ttnn::device_operation::ProgramArtifacts Conv2dShardedProgramFactory::create_pro
 
     // ---- Query CB sizing/format/backing via the shared conv2d helper ----
     std::vector<CBInfo> cb_info = get_cb_info(
+        *device,
         compute_kernel_config,
         block_config,
         parallelization_config,
@@ -1485,7 +1492,13 @@ ttnn::device_operation::ProgramArtifacts Conv2dShardedProgramFactory::create_pro
     };
 
     // ACT: real FIFO (height-sharded direct reader->compute, or block-sharded mcast result).
-    spec.dataflow_buffers.push_back(make_dfb(DFB_ACT, Conv2dCb::ACT));
+    // Block-sharded with the act mcast skipped (one core along the mcast direction): get_cb_info() gives
+    // ACT 0 pages and overlaps it onto ACT_TILIZED, so the legacy factory's matmul read the tilized block
+    // in place. A 0-entry DFB is rejected, so here there is no ACT DFB at all: compute matmuls ACT_TILIZED
+    // directly (SKIP_ACT_MCAST define), as on the height-sharded path.
+    if (!block_sharded_skip_act_mcast) {
+        spec.dataflow_buffers.push_back(make_dfb(DFB_ACT, Conv2dCb::ACT));
+    }
     // WEIGHTS: weights reader/writer -> compute.  (Program A / tilize-only has no matmul: no weights/bias.)
     if (!split_program_tilize_only) {
         spec.dataflow_buffers.push_back(make_dfb(DFB_WEIGHTS, Conv2dCb::WEIGHTS));
@@ -1691,13 +1704,17 @@ ttnn::device_operation::ProgramArtifacts Conv2dShardedProgramFactory::create_pro
                 .dfb_spec_name = DFB_ACT_RM,
                 .accessor_name = "act_row_major",
                 .endpoint_type = m2::DFBEndpointType::PRODUCER},
-            m2::DFBBinding{
-                .dfb_spec_name = DFB_ACT, .accessor_name = "act", .endpoint_type = m2::DFBEndpointType::PRODUCER},
-            m2::DFBBinding{
+        };
+        // With the act mcast skipped (SKIP_MCAST) the reader never touches ACT or ACT_TILIZED: compute
+        // both produces and consumes ACT_TILIZED (see the compute bindings).
+        if (!block_sharded_skip_act_mcast) {
+            reader_dfb_bindings.push_back(m2::DFBBinding{
+                .dfb_spec_name = DFB_ACT, .accessor_name = "act", .endpoint_type = m2::DFBEndpointType::PRODUCER});
+            reader_dfb_bindings.push_back(m2::DFBBinding{
                 .dfb_spec_name = DFB_ACT_TILIZED,
                 .accessor_name = "act_tilized",
-                .endpoint_type = m2::DFBEndpointType::CONSUMER},
-        };
+                .endpoint_type = m2::DFBEndpointType::CONSUMER});
+        }
         reader_sem_bindings = {
             m2::SemaphoreBinding{.semaphore_spec_name = SEM_ACT_MCAST_SENDER, .accessor_name = "act_mcast_sender"},
             m2::SemaphoreBinding{.semaphore_spec_name = SEM_ACT_MCAST_RECEIVER, .accessor_name = "act_mcast_receiver"},
@@ -2218,8 +2235,6 @@ ttnn::device_operation::ProgramArtifacts Conv2dShardedProgramFactory::create_pro
     } else {
         compute_dfb_bindings = {
             m2::DFBBinding{
-                .dfb_spec_name = DFB_ACT, .accessor_name = "act", .endpoint_type = m2::DFBEndpointType::CONSUMER},
-            m2::DFBBinding{
                 .dfb_spec_name = DFB_WEIGHTS,
                 .accessor_name = "weights",
                 .endpoint_type = m2::DFBEndpointType::CONSUMER},
@@ -2241,6 +2256,10 @@ ttnn::device_operation::ProgramArtifacts Conv2dShardedProgramFactory::create_pro
         // OUT: compute packs the borrowed OUTPUT shard in place (degenerate self-consumer).
         compute_dfb_bindings.push_back(m2::DFBBinding{
             .dfb_spec_name = DFB_OUT, .accessor_name = "out", .endpoint_type = m2::DFBEndpointType::CONSUMER});
+        if (!block_sharded_skip_act_mcast) {
+            compute_dfb_bindings.push_back(m2::DFBBinding{
+                .dfb_spec_name = DFB_ACT, .accessor_name = "act", .endpoint_type = m2::DFBEndpointType::CONSUMER});
+        }
         if (block_sharded) {
             // 2D path: compute consumes ACT_ROW_MAJOR (tilize input) and PRODUCES ACT_TILIZED; the READER
             // consumes ACT_TILIZED (mcast source).  So ACT_TILIZED is producer-only on compute here (the
@@ -2249,6 +2268,14 @@ ttnn::device_operation::ProgramArtifacts Conv2dShardedProgramFactory::create_pro
                 .dfb_spec_name = DFB_ACT_RM,
                 .accessor_name = "act_row_major",
                 .endpoint_type = m2::DFBEndpointType::CONSUMER});
+            if (block_sharded_skip_act_mcast) {
+                // No act mcast: compute matmuls the block it just tilized, so it also consumes ACT_TILIZED
+                // (INTRA self-loop, as on the height-sharded path below).
+                compute_dfb_bindings.push_back(m2::DFBBinding{
+                    .dfb_spec_name = DFB_ACT_TILIZED,
+                    .accessor_name = "act_tilized",
+                    .endpoint_type = m2::DFBEndpointType::CONSUMER});
+            }
         } else {
             // Height-sharded path: compute tilizes ACT -> ACT_TILIZED then matmuls ACT_TILIZED, so compute is
             // BOTH producer and consumer of ACT_TILIZED (INTRA self-loop; the reader produces ACT directly).
@@ -2263,12 +2290,23 @@ ttnn::device_operation::ProgramArtifacts Conv2dShardedProgramFactory::create_pro
         }
     }
 
+    // Every DFB the conv compute kernel consumes is read through SrcA/SrcB (matmul, tilize, partials
+    // reload, untilize copy, bias add); none is unpacked straight into Dest. Metal 2.0 requires an explicit unpack mode
+    // for each consumed Float32 DFB when 32-bit Dest is on, so state UnpackToSrc (the TT-1.x default) for
+    // all of them. UnpackToDest would be wrong here: on Quasar it switches every unpack in the kernel to Dest.
+    auto compute_hw_config = ttnn::to_compute_hardware_config(compute_kernel_config);
+    for (const auto& binding : compute_dfb_bindings) {
+        if (binding.endpoint_type == m2::DFBEndpointType::CONSUMER) {
+            compute_hw_config.unpack_modes.emplace(binding.dfb_spec_name, m2::UnpackMode::UnpackToSrc);
+        }
+    }
+
     m2::KernelSpec compute_kernel_spec{
         .unique_id = KERNEL_COMPUTE,
         .source = std::filesystem::path(compute_kernel),
         .compiler_options = {.defines = m2::KernelSpec::CompilerOptions::Defines(compute_defines)},
         .dfb_bindings = std::move(compute_dfb_bindings),
-        .hw_config = ttnn::to_compute_hardware_config(compute_kernel_config),
+        .hw_config = std::move(compute_hw_config),
     };
 
     if (is_conv_1d_depthwise_conv) {
@@ -2347,6 +2385,9 @@ ttnn::device_operation::ProgramArtifacts Conv2dShardedProgramFactory::create_pro
             // the kernel's in0_pretilize_cb_id = dfb::act_row_major reference (height-sharded has no
             // act_row_major DFB and tilizes dfb::act directly).
             compute_kernel_spec.compiler_options.defines.insert({"HAS_ACT_ROW_MAJOR", "1"});
+        }
+        if (block_sharded_skip_act_mcast) {
+            compute_kernel_spec.compiler_options.defines.insert({"SKIP_ACT_MCAST", "1"});
         }
         if (enable_split_reader) {
             compute_kernel_spec.compiler_options.defines.insert({"SPLIT_READER", "1"});

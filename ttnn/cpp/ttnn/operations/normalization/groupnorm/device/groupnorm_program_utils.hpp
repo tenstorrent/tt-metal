@@ -12,7 +12,10 @@
 #include <tt-metalium/vocabulary/core_coord.hpp>
 #include <tt-metalium/workload/legacy/program_descriptors.hpp>
 #include <tt-metalium/data_formats/data_format.hpp>
+#include <tt-metalium/workload/run_args/program_run_args.hpp>
+#include <tt-metalium/workload/specification/program_spec.hpp>
 #include "ttnn/tensor/tensor.hpp"  // ttnn::Tensor, tt::tt_metal::DataType
+#include "groupnorm_device_operation_types.hpp"
 
 namespace ttnn::prim {
 
@@ -51,6 +54,30 @@ inline bool group_norm_core_owns_pad_tile(uint32_t m_index, uint32_t num_cores_p
     return (m_index % num_cores_per_batch) == (num_cores_per_batch - 1);
 }
 
+// Optional mean/rstd outputs (interleaved tile-reduction path). Both helpers are no-ops when neither is
+// requested, so the default kernels compile as before.
+// Adds the mean/rstd tensors, their one-tile mean_out / rstd_out DFBs (compute produces, writer consumes),
+// the writer bindings and runtime-arg names, and the MEAN_OUT / RSTD_OUT defines.
+void add_group_norm_mean_rstd_spec(
+    tt::tt_metal::ProgramSpec& spec,
+    tt::tt_metal::ProgramRunArgs& run_args,
+    const std::vector<tt::tt_metal::KernelSpec*>& writers,
+    const std::vector<tt::tt_metal::KernelSpec*>& computes,
+    const GroupNormInputs& tensor_args,
+    uint32_t tile_size,
+    tt::DataFormat data_format);
+
+// Only the first core of a batch writes: cores splitting a batch's rows hold the same statistics.
+void add_group_norm_mean_rstd_writer_args(
+    tt::tt_metal::ProgramRunArgs::KernelRunArgs::RuntimeArgValues& values,
+    const tt::tt_metal::CoreCoord& core,
+    const GroupNormInputs& tensor_args,
+    uint32_t out_tile_start_id,
+    uint32_t width_tiles,
+    uint32_t height_tiles_per_batch,
+    uint32_t channels_per_group,
+    uint32_t tile_width);
+
 // True when any reconfig-relevant CB format is fp32, so the compute kernel must run its
 // reconfig_data_format calls. When all are bf16 those calls are no-ops and the kernel skips them.
 bool groupnorm_needs_fp32_reconfig(std::initializer_list<tt::DataFormat> reconfig_formats);
@@ -58,6 +85,12 @@ bool groupnorm_needs_fp32_reconfig(std::initializer_list<tt::DataFormat> reconfi
 // The SFPU local statistics combiner is shared by Wormhole and Blackhole. Quasar does not support
 // the two-pass GroupNorm path.
 bool groupnorm_use_sfpu_local_combine(bool use_welford, tt::ARCH arch, bool fp32_dest_acc_en, uint32_t tile_width);
+
+// Welford row_stats_normalize CB (c_1); the replay-plan footprint must use the same condition.
+inline bool groupnorm_uses_row_stats_cb(
+    bool use_welford, bool fp32_sfpu_normalizer, uint32_t channels_per_group, uint32_t tile_width) {
+    return use_welford && !fp32_sfpu_normalizer && channels_per_group < tile_width;
+}
 
 // Geometry shared by the interleaved program factories and their replay selector. Keeping these
 // values together ensures the program hash prices the same per-core workload that the descriptor
@@ -122,9 +155,10 @@ struct GroupNormInterleavedCbFootprint {
     std::uint64_t partial_stats = 0;
     std::uint64_t global_stats = 0;
     std::uint64_t normalisation_stats = 0;
+    std::uint64_t row_stats = 0;
     constexpr std::uint64_t total_with_input(std::uint64_t input) const {
         return input + output + input_staging + untilize_output + epsilon + gamma + beta + input_mask + repack + x +
-               xmm + xmm3 + partial_stats + global_stats + normalisation_stats;
+               xmm + xmm3 + partial_stats + global_stats + normalisation_stats + row_stats;
     }
 };
 
@@ -222,9 +256,9 @@ struct GroupNormShardedStaticCbSizes {
     uint32_t repack_CB_size = 0;            // c_11/c_12 repack
     uint32_t x_CB_size = 0;                 // c_13 x
     uint32_t ex_partial_CB_size = 0;        // c_8  ex_partial
-    uint32_t ex_global_CB_size = 0;         // c_9/c_15 ex_global
+    uint32_t ex_global_CB_size = 0;         // c_15 ex_global (c_9 aliases it under Welford)
     uint32_t ex2pe_CB_size = 0;             // c_17 ex2pe
-    uint32_t single_tile_size = 0;          // c_10 ex_external
+    uint32_t single_tile_size = 0;          // c_10 ex_external, and c_9 ex when !welford
     uint32_t scalar_tile_size = 0;          // c_26 ones -- bf16 even on the legacy fp32 path
     uint32_t rowvalid_CB_size = 0;          // c_18, bf16, 1 tile, pad correction only
     uint32_t composed_mask_CB_size = 0;     // c_19, bf16, block_wt tiles, pad correction only

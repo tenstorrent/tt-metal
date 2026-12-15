@@ -55,6 +55,23 @@ std::string build_waypoint_string(uint32_t n) {
     return result;
 }
 
+// Polls the watcher log until it has all of poll_strings. The bound is in watcher dumps, not wall time: a simulator
+// advances only while the host (here, the watcher) accesses it. ttsim Quasar needs ~370 dumps under fast dispatch.
+bool WaitForWatcherLog(MeshWatcherFixture* fixture, const std::vector<std::string>& poll_strings) {
+    constexpr int max_dumps = 600;
+    const auto& watcher_server = MetalContext::instance().watcher_server();
+    const int first_dump = watcher_server->dump_count();
+    while (!FileContainsAllStrings(fixture->log_file_name, poll_strings, /*report_missing=*/false)) {
+        if (watcher_server->dump_count() - first_dump >= max_dumps || watcher_server->killed_due_to_error()) {
+            FileContainsAllStrings(fixture->log_file_name, poll_strings);  // logs what's missing, and the file
+            return false;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(1000));
+    }
+    log_info(tt::LogTest, "All patterns found after {} watcher dumps", watcher_server->dump_count() - first_dump);
+    return true;
+}
+
 void RunTest(MeshWatcherFixture* fixture, const std::shared_ptr<distributed::MeshDevice>& mesh_device) {
     // Set up program
     distributed::MeshWorkload workload;
@@ -151,7 +168,7 @@ void RunTest(MeshWatcherFixture* fixture, const std::shared_ptr<distributed::Mes
     workload.add_program(device_range, std::move(program));
 
     // Dispatch non-blocking: kernels post waypoint then spin on sync flag
-    distributed::EnqueueMeshWorkload(mesh_device->mesh_command_queue(), workload, false);
+    distributed::EnqueueMeshWorkload(mesh_device->mesh_command_queue(0), workload, false);
 
     // Get processor counts from HAL and build expected waypoint strings.
     uint32_t num_tensix = hal.get_num_risc_processors(HalProgrammableCoreType::TENSIX);
@@ -174,27 +191,17 @@ void RunTest(MeshWatcherFixture* fixture, const std::shared_ptr<distributed::Mes
     }
     log_info(tt::LogTest, "Polling for {} patterns", poll_strings.size());
 
-    constexpr int timeout_ms = 30000;
-    auto start = std::chrono::steady_clock::now();
-    while (!FileContainsAllStrings(fixture->log_file_name, poll_strings, /*report_missing=*/false)) {
-        auto elapsed =
-            std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start).count();
-        if (elapsed >= timeout_ms) {
-            FileContainsAllStrings(fixture->log_file_name, poll_strings);  // logs what's missing, and the file
-        }
-        ASSERT_LT(elapsed, timeout_ms) << "Timed out waiting for watcher to log " << waypoint << " waypoints";
-        std::this_thread::sleep_for(std::chrono::milliseconds(1000));
-    }
-    log_info(tt::LogTest, "All patterns found!");
+    const bool found = WaitForWatcherLog(fixture, poll_strings);
 
-    // Release all cores
+    // Release all cores, also after a timeout, so that device close doesn't wait on them forever
     std::vector<uint32_t> release_data = {1};
     for (uint32_t x = xy_start.x; x <= xy_end.x; x++) {
         for (uint32_t y = xy_start.y; y <= xy_end.y; y++) {
             slow_dispatch::WriteToL1(*mesh_device, CoreCoord{x, y}, tensix_sync_addr, release_data);
         }
     }
-    distributed::Finish(mesh_device->mesh_command_queue());
+    distributed::Finish(mesh_device->mesh_command_queue(0));
+    ASSERT_TRUE(found) << "Timed out waiting for watcher to log " << waypoint << " waypoints";
 
     log_info(tt::LogTest, "Verifying: {} waypoints/TENSIX", num_tensix);
 
@@ -249,14 +256,17 @@ void RunEthTest(MeshWatcherFixture* fixture, const std::shared_ptr<distributed::
     }
 
     const std::string kernel_path = "tests/tt_metal/tt_metal/test_kernels/misc/watcher_waypoints.cpp";
+    uint32_t active_eth_sync_addr = hal.get_dev_addr(HalProgrammableCoreType::ACTIVE_ETH, HalL1MemAddrType::UNRESERVED);
     uint32_t idle_eth_sync_addr = hal.get_dev_addr(HalProgrammableCoreType::IDLE_ETH, HalL1MemAddrType::UNRESERVED);
     std::vector<uint32_t> zero_data = {0};
+    for (const auto& core : device->get_active_ethernet_cores(true)) {
+        tt::tt_metal::detail::WriteToDeviceL1(device, core, active_eth_sync_addr, zero_data, CoreType::ETH);
+    }
     for (const auto& core : device->get_inactive_ethernet_cores()) {
         tt::tt_metal::detail::WriteToDeviceL1(device, core, idle_eth_sync_addr, zero_data, CoreType::ETH);
     }
 
-    uint32_t clk_mhz = MetalContext::instance().get_cluster().get_device_aiclk(device->id());
-    std::vector<uint32_t> active_eth_args = {clk_mhz * 3000000};  // 3 seconds
+    std::vector<uint32_t> active_eth_args = {active_eth_sync_addr};
     std::vector<uint32_t> idle_eth_args = {idle_eth_sync_addr};
     Program program = CreateProgram(*mesh_device);
 
@@ -289,7 +299,7 @@ void RunEthTest(MeshWatcherFixture* fixture, const std::shared_ptr<distributed::
     distributed::MeshWorkload workload;
     auto zero_coord = distributed::MeshCoordinate(0, 0);
     workload.add_program(distributed::MeshCoordinateRange(zero_coord, zero_coord), std::move(program));
-    distributed::EnqueueMeshWorkload(mesh_device->mesh_command_queue(), workload, false);
+    distributed::EnqueueMeshWorkload(mesh_device->mesh_command_queue(0), workload, false);
 
     uint32_t num_idle_eth = hal.get_num_risc_processors(HalProgrammableCoreType::IDLE_ETH);
     std::string idle_eth_waypoints = build_waypoint_string(num_idle_eth);
@@ -305,25 +315,19 @@ void RunEthTest(MeshWatcherFixture* fixture, const std::shared_ptr<distributed::
         }
     }
 
-    constexpr int timeout_ms = 30000;
-    auto start = std::chrono::steady_clock::now();
-    while (!FileContainsAllStrings(fixture->log_file_name, poll_strings, /*report_missing=*/false)) {
-        auto elapsed =
-            std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start).count();
-        if (elapsed >= timeout_ms) {
-            FileContainsAllStrings(fixture->log_file_name, poll_strings);  // logs what's missing, and the file
-        }
-        ASSERT_LT(elapsed, timeout_ms) << "Timed out waiting for watcher to log ETH waypoints";
-        std::this_thread::sleep_for(std::chrono::milliseconds(1000));
-    }
+    const bool found = WaitForWatcherLog(fixture, poll_strings);
 
+    std::vector<uint32_t> release_data = {1};
+    for (const auto& core : device->get_active_ethernet_cores(true)) {
+        tt::tt_metal::detail::WriteToDeviceL1(device, core, active_eth_sync_addr, release_data, CoreType::ETH);
+    }
     if (has_idle_eth_cores) {
-        std::vector<uint32_t> release_data = {1};
         for (const auto& core : device->get_inactive_ethernet_cores()) {
             tt::tt_metal::detail::WriteToDeviceL1(device, core, idle_eth_sync_addr, release_data, CoreType::ETH);
         }
     }
-    distributed::Finish(mesh_device->mesh_command_queue());
+    distributed::Finish(mesh_device->mesh_command_queue(0));
+    ASSERT_TRUE(found) << "Timed out waiting for watcher to log ETH waypoints";
 
     auto check_core = [&](const CoreCoord& logical_core,
                           const CoreCoord& virtual_core,

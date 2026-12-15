@@ -58,16 +58,20 @@ def _is_metric(col):
 
 MODULE_COL = "test_module"
 
+# Raw cycles scale with these; helpers/perf/core.py reads a missing one as 1.
+COUNT_COLUMNS = frozenset({"loop_factor", "tile_cnt"})
+
 
 _HISTORY = None
 
 
 def _naming_history():
-    """``({old test name: current}, {current test: {old column: current column}})``.
+    """``({old test name: current}, {current test: {old column: current column}},
+    {current test: {column: value a run without it measured}})``.
 
-    Read from the schema catalog, the one place a rename is recorded. Without it
-    a renamed test or column would match no baseline point and pass unchecked, so
-    a missing catalog stops the run instead of being skipped.
+    Read from the schema catalog, the one place a rename or a new column's default
+    is recorded. Without it a renamed test or column would match no baseline point
+    and pass unchecked, so a missing catalog stops the run instead of being skipped.
     """
     global _HISTORY
     if _HISTORY is None:
@@ -77,7 +81,7 @@ def _naming_history():
                 "to match renamed tests and columns against the baseline"
             )
         catalog = runpy.run_path(str(SCHEMA_CATALOG))
-        tests, columns = {}, {}
+        tests, columns, defaults = {}, {}, {}
         for name in ("PERF_TEST_SCHEMAS", "PERF_TEST_SCHEMAS_QSR"):
             for current, entry in catalog[name].items():
                 tests.update(entry.get("test_name_aliases", {}))
@@ -88,7 +92,8 @@ def _naming_history():
                     for old, new in entry.get("aliases", {}).items()
                     if old not in live
                 }
-        _HISTORY = tests, columns
+                defaults[current] = dict(entry.get("column_defaults", {}))
+        _HISTORY = tests, columns, defaults
     return _HISTORY
 
 
@@ -121,6 +126,24 @@ def _canonical_columns(frame):
             if c in frame.columns and frame[c].isna().all()
         ]
     )
+
+
+def _fill_column_defaults(frame):
+    """Give a test's rows the catalog default of a column its run did not record.
+
+    A run from before the column existed measured the default, so it matches the
+    current run's default point instead of every point reading as new and missing.
+    """
+    column_defaults = _naming_history()[2]
+    for module in frame[MODULE_COL].dropna().unique():
+        rows = frame[MODULE_COL] == module
+        for col, value in column_defaults.get(module, {}).items():
+            if col not in frame.columns:
+                frame[col] = pd.NA
+            if frame.loc[rows, col].isna().all():
+                frame[col] = frame[col].astype(object)
+                frame.loc[rows, col] = value
+    return frame
 
 
 def _is_ignored(col):
@@ -212,7 +235,7 @@ def _read_frames(paths):
         if MODULE_COL not in frame.columns:
             frame[MODULE_COL] = _module_of(path)
         frame[MODULE_COL] = frame[MODULE_COL].map(_canonical_module)
-        frames.append(_canonical_columns(frame))
+        frames.append(_fill_column_defaults(_canonical_columns(frame)))
     return frames
 
 
@@ -243,17 +266,33 @@ def _one_sided_constants(mine, theirs):
     return drop
 
 
+def _fill_count(frames, module, col):
+    for frame in frames:
+        rows = frame[MODULE_COL] == module
+        if not rows.any():
+            continue
+        if col not in frame.columns:
+            frame[col] = float("nan")
+        frame.loc[rows, col] = frame.loc[rows, col].fillna(1)
+
+
 def _drop_one_sided_constants(cur_frames, base_frames):
     """A column one side added with a single value keeps the other points comparable.
 
     Without this a new parameter rewrites the identity of every row of its test,
     so nothing matches and a whole module reads as new and missing at once.
+
+    A count column (``loop_factor``, ``tile_cnt``) is not dropped: it scales the
+    raw cycles. The side without it gets 1, the value helpers/perf/core.py assumes,
+    so ``loop_factor=32`` against a test that never looped stays unmatched.
     """
     for mine, theirs in ((cur_frames, base_frames), (base_frames, cur_frames)):
         for module, cols in _one_sided_constants(mine, theirs).items():
+            for col in cols & COUNT_COLUMNS:
+                _fill_count(theirs, module, col)
             for frame in mine:
                 rows = frame[MODULE_COL] == module
-                for col in cols & set(frame.columns):
+                for col in (cols - COUNT_COLUMNS) & set(frame.columns):
                     frame[col] = frame[col].astype(object).mask(rows)
 
 

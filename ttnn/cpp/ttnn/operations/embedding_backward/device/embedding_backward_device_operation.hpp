@@ -4,11 +4,13 @@
 
 #pragma once
 
+#include <variant>
+
 #include "ttnn/tensor/tensor.hpp"
 #include "ttnn/device_operation.hpp"
 
 #include "embedding_backward_device_operation_types.hpp"
-#include <tt-metalium/workload/legacy/program_descriptors.hpp>
+#include "ttnn/metal_v2_artifacts.hpp"
 #include "ttnn/operations/core/core.hpp"
 
 namespace ttnn::prim {
@@ -19,10 +21,13 @@ struct EmbeddingBackwardDeviceOperation {
     using spec_return_value_t = tt::tt_metal::TensorSpec;
     using tensor_return_value_t = Tensor;
 
-    static tt::tt_metal::ProgramDescriptor create_descriptor(
-        const operation_attributes_t& operation_attributes,
-        const tensor_args_t& tensor_args,
-        tensor_return_value_t& tensor_return_value);
+    struct EmbeddingBackwardProgramFactory {
+        static ttnn::device_operation::ProgramArtifacts create_program_artifacts(
+            const operation_attributes_t& operation_attributes,
+            const tensor_args_t& tensor_args,
+            tensor_return_value_t& tensor_return_value);
+    };
+    using program_factory_t = std::variant<EmbeddingBackwardProgramFactory>;
 
     static void validate_on_program_cache_miss(const operation_attributes_t&, const tensor_args_t&);
 

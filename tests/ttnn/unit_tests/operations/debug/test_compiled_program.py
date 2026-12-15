@@ -49,6 +49,16 @@ def plain_cb():
     )
 
 
+def l1_backed_cb(device):
+    """CB 0 backed by an L1 tensor sharded over CORES (two tiles per core), and that tensor."""
+    shard_spec = ttnn.ShardSpec(CORES, [64, 32], ttnn.ShardOrientation.ROW_MAJOR)
+    memory_config = ttnn.MemoryConfig(ttnn.TensorMemoryLayout.HEIGHT_SHARDED, ttnn.BufferType.L1, shard_spec)
+    tensor = ttnn.allocate_tensor_on_device(
+        ttnn.Shape([1, 1, 64 * CORES.num_cores(), 32]), ttnn.bfloat16, ttnn.TILE_LAYOUT, device, memory_config
+    )
+    return ttnn.cb_descriptor_from_sharded_tensor(0, tensor), tensor
+
+
 def copy_descriptor(input_tensor, output_tensor, cb, compile_time_arg=0):
     """A DRAM-to-DRAM copy of NUM_TILES tiles over CORES: a reader and a writer sharing CB 0 (`cb`).
 
@@ -128,16 +138,26 @@ def test_run_rejects_a_different_program(device, expect_error):
 
 @needs_kernel_config_buffer
 @pytest.mark.parametrize("bottom_up", [False, True])
-def test_run_from_kernel_config_buffer(device, bottom_up):
-    data, input_tensor, output_tensor = make_io(device)
-    io_tensors = [input_tensor, output_tensor]
-    descriptor = copy_descriptor(input_tensor, output_tensor, plain_cb())
+def test_run_from_kernel_config_buffer(mesh_device, bottom_up):
+    data, input_tensor, output_tensor = make_io(mesh_device)
+    # A bottom-up buffer takes the bottom of L1, where static CBs go, so the CB lives in an L1 tensor.
+    cb, cb_tensor = l1_backed_cb(mesh_device)
+    io_tensors = [input_tensor, cb_tensor, output_tensor]
+    # A program per device, so a mesh of several devices compiles them in parallel.
+    descriptor = ttnn.MeshProgramDescriptor(
+        {
+            ttnn.MeshCoordinateRange(coord, coord): copy_descriptor(input_tensor, output_tensor, cb)
+            for coord in ttnn.MeshCoordinateRange(mesh_device.shape)
+        }
+    )
     compiled = ttnn.experimental.compile_generic_op(io_tensors, descriptor)
-    buffer = ttnn.experimental.create_kernel_config_buffer(device, compiled, bottom_up=bottom_up)
+    buffer = ttnn.experimental.create_kernel_config_buffer(mesh_device, compiled, bottom_up=bottom_up)
     assert buffer.max_size > 0
 
     ttnn.experimental.run_compiled_program(compiled, io_tensors, descriptor, kernel_config_buffer=buffer)
-    assert torch.equal(output_of(device, output_tensor), data)
+    ttnn.synchronize_device(mesh_device)
+    for device_output in ttnn.get_device_tensors(output_tensor):
+        assert torch.equal(ttnn.to_torch(device_output), data)
 
 
 @skip_for_slow_dispatch()

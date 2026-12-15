@@ -269,7 +269,7 @@ def _assert_one_column_set_per_file(column_sets, arch):
 def test_one_column_set_per_perf_test_file():
     column_sets = derive_perf_test_column_sets(quasar=False)
     assert sum(map(len, column_sets["perf_eltwise_binary_sfpu"].values())) >= 4
-    assert sum(map(len, column_sets["perf_eltwise_binary"].values())) >= 2
+    assert {"perf_eltwise_binary", "perf_eltwise_binary_reuse_dest"} <= set(column_sets)
     _assert_one_column_set_per_file(column_sets, "WH/BH")
 
 
@@ -287,6 +287,19 @@ def _synthetic_column_sets(source):
         helper_returned_param_calls(specs),
         class_post_init_copies(),
     )
+
+
+def test_compile_only_params_add_no_columns():
+    groups = _synthetic_column_sets(
+        """
+def _run():
+    return PerfConfig(
+        "sources/a.cpp",
+        templates=[LOOP_FACTOR(1), compile_only(NUM_FACES())],
+    )
+"""
+    )
+    assert list(groups) == [frozenset({"loop_factor"})]
 
 
 def test_nested_helper_folds_into_its_parent():
@@ -752,6 +765,14 @@ def _configs_with_duplicate_param_types():
                     for elt in kw.value.elts:
                         if not isinstance(elt, ast.Call):
                             continue
+                        # compile_only(X(...)) is the parameter X
+                        if (
+                            isinstance(elt.func, ast.Name)
+                            and elt.func.id == "compile_only"
+                            and len(elt.args) == 1
+                            and isinstance(elt.args[0], ast.Call)
+                        ):
+                            elt = elt.args[0]
                         # X(...) -> "X";  module.X(...) -> "X"
                         if isinstance(elt.func, ast.Name):
                             names.append(elt.func.id)

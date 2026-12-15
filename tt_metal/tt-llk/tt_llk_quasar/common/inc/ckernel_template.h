@@ -160,6 +160,7 @@ public:
     //EMC1 static constexpr uint DEF_B_instr = TT_OP_UNPACR(1, 0b01, 0, 0, 0, 0, 1, p_unpacr::RAREFYB_DISABLE, 0, 0, 0, 0, 1);
     static constexpr std::uint32_t DEF_B_instr = TT_OP_UNPACR1(0, 0b01, 0, 0, 0, 1, 0, 0, 0, 0, 1);
     // MM Dec 28 2023 stupid compiler workaround until we decide what to do with the TDMA kernels
+    // See tenstorrent/tt-metal#67163.
     static constexpr std::uint32_t DEF_B_cntx_ovrd_instr = DEF_B_instr;
     static constexpr std::uint32_t DEF_B_cntx_ovrd_no_z_inc_instr = DEF_B_instr;
     static constexpr std::uint32_t DEF_B_rarefy_cntx_ovrd_instr = DEF_B_instr;

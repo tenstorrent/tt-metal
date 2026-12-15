@@ -23,8 +23,7 @@ topology with ``per_axis_topology`` instead of carrying a second parameter.
 Test-id naming convention
 -------------------------
 - Local IDs are `fabric2d-mesh-2x2`, `fabric2d-mesh-2x4`, the existing
-  one-link/two-link 4x2 diagnostics, TorusY Nx1 proxies, and their transposed TorusX 1xN
-  twins (the SP-on-axis-1 proxies for 4x4 stages, where the SP ring runs along mesh axis 1).
+  one-link/two-link 4x2 diagnostics and the TorusY Nx1 proxies.
 - Production IDs are `fabric2d-torus-xy-8x4-{1,2}link`.
 """
 
@@ -132,25 +131,6 @@ ALL_MESH_CONFIGS = [
         "fabric2d-torus-y-4x1-2link",
         reliability_mode=ttnn.FabricReliabilityMode.RELAXED_INIT,
     ),
-    # The same QuietBox ring with the SP axis on mesh axis 1.
-    _mesh_param(
-        (1, 4),
-        ttnn.FabricConfig.FABRIC_2D_TORUS_X,
-        get_max_payload_size(),
-        1,
-        "ring",
-        "fabric2d-torus-x-1x4-1link",
-        reliability_mode=ttnn.FabricReliabilityMode.RELAXED_INIT,
-    ),
-    _mesh_param(
-        (1, 4),
-        ttnn.FabricConfig.FABRIC_2D_TORUS_X,
-        get_max_payload_size(),
-        2,
-        "ring",
-        "fabric2d-torus-x-1x4-2link",
-        reliability_mode=ttnn.FabricReliabilityMode.RELAXED_INIT,
-    ),
     # Existing LoudBox SP proxy, migrated from the former linear/ring Fabric1d siblings.
     _mesh_param(
         (8, 1),
@@ -170,26 +150,8 @@ ALL_MESH_CONFIGS = [
         "fabric2d-torus-y-8x1-2link",
         reliability_mode=ttnn.FabricReliabilityMode.RELAXED_INIT,
     ),
-    # The same LoudBox ring with the SP axis on mesh axis 1.
-    _mesh_param(
-        (1, 8),
-        ttnn.FabricConfig.FABRIC_2D_TORUS_X,
-        get_max_payload_size(),
-        1,
-        "ring",
-        "fabric2d-torus-x-1x8-1link",
-        reliability_mode=ttnn.FabricReliabilityMode.RELAXED_INIT,
-    ),
-    _mesh_param(
-        (1, 8),
-        ttnn.FabricConfig.FABRIC_2D_TORUS_X,
-        get_max_payload_size(),
-        2,
-        "ring",
-        "fabric2d-torus-x-1x8-2link",
-        reliability_mode=ttnn.FabricReliabilityMode.RELAXED_INIT,
-    ),
-    # One 4x4 prefill stage: a single Galaxy tray half, Ring on mesh axis 1 only. Runs only when the
+    # One 4x4 prefill stage: a single Galaxy tray half, Ring on mesh axis 1 only (TP's; SP runs on the axis-0
+    # line). Runs only when the
     # half is pinned with TT_VISIBLE_DEVICES and TT_MESH_GRAPH_DESC_PATH names a [LINE, RING] 4x4
     # descriptor (single_4x4_sp1_mgd.textproto).
     _mesh_param(
@@ -201,6 +163,8 @@ ALL_MESH_CONFIGS = [
         "fabric2d-torus-x-4x4-2link",
         reliability_mode=ttnn.FabricReliabilityMode.RELAXED_INIT,
     ),
+    # One 4x4 [RING, RING] prefill stage: one Galaxy tray half pair, or a seam stage that two hosts share (rows 0-1
+    # on one host, rows 2-3 on the other). Needs a 4x4 [RING, RING] descriptor in TT_MESH_GRAPH_DESC_PATH.
     _mesh_param(
         (4, 4),
         ttnn.FabricConfig.FABRIC_2D_TORUS_XY,
